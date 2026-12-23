@@ -1,0 +1,709 @@
+namespace zondad
+
+fn find_cmd(commands: Vec<CommandDescriptor>, id: str) -> Option<CommandDescriptor> {
+    for c in commands {
+        if c.id == id {
+            return .Some(c.clone())
+        }
+    }
+    .None
+}
+
+fn find_arg_default(desc: CommandDescriptor, arg_name: str) -> Option<str> {
+    for a in desc.args {
+        if a.name == arg_name {
+            return a.default_value.clone()
+        }
+    }
+    .None
+}
+
+fn repeat_str(unit: str, count: u64) -> str {
+    let buf = std.bytes.Bytes.with_capacity(unit.len() * count)
+    for _ in 0..count {
+        buf.push_str(unit)
+    }
+    buf.to_str() ?? ""
+}
+
+test "snapshot computes dynamic enabled flags deterministically" {
+    let reg = CommandRegistry.with_builtin_commands()
+    let snap = command_registry_snapshot(reg, .Some("/tmp/a"), true, false, [])
+    assert snap.schema_version == COMMAND_REGISTRY_SCHEMA_VERSION
+
+    let .Some(undo) = find_cmd(snap.commands, "edit.undo") else { assert false; return }
+    let .Some(redo) = find_cmd(snap.commands, "edit.redo") else { assert false; return }
+    let .Some(sw) = find_cmd(snap.commands, "project.switch") else { assert false; return }
+    assert undo.enabled
+    assert !redo.enabled
+    assert !sw.enabled
+
+    // Brand Kit built-in command is omitted per #214.
+    assert find_cmd(snap.commands, "brand_kit.apply") == .None
+}
+
+test "custom command requiring project respects active project presence" {
+    let reg = CommandRegistry.new()
+    reg.register(CommandDescriptor {
+        id: "canvas.center",
+        title_key: "cmd-canvas-center",
+        category_key: "cmd-category-view",
+        keywords: ["center"],
+        shortcut: .None,
+        enabled: true,
+        requires_project: true,
+        args: [],
+    })?
+
+    let without_proj = command_registry_snapshot(reg, .None, false, false, [])
+    assert !without_proj.commands[0].enabled
+
+    let with_proj = command_registry_snapshot(reg, .Some("/tmp/p"), false, false, [])
+    assert with_proj.commands[0].enabled
+}
+
+test "command registry is extensible and validates descriptors" {
+    let reg = CommandRegistry.with_builtin_commands()
+    let initial_len = reg.descriptors().len()
+    assert initial_len == 10
+
+    let custom = CommandDescriptor {
+        id: "canvas.zoom_fit",
+        title_key: "cmd-canvas-zoom-fit",
+        category_key: "cmd-category-view",
+        keywords: ["zoom", "fit"],
+        shortcut: .Some("Mod+0"),
+        enabled: true,
+        requires_project: true,
+        args: [
+            CommandArgSpec {
+                name: "padding_px",
+                label_key: "cmd-arg-padding",
+                kind: .String,
+                required: false,
+                default_value: .Some("24"),
+            },
+        ],
+    }
+    reg.register(custom.clone())?
+    assert reg.descriptors().len() == initial_len + 1
+
+    // Duplicate ID rejected
+    assert (try reg.register(move custom)).is_err()
+
+    // Invalid empty/unsafe IDs rejected
+    for bad_id in ["", "   ", "bad id", "../escape", "UPPER", "a..b"] {
+        let bad = CommandDescriptor {
+            id: bad_id.clone(),
+            title_key: "cmd-valid",
+            category_key: "cmd-cat",
+            enabled: true,
+            requires_project: false,
+        }
+        assert (try reg.register(move bad)).is_err()
+    }
+
+    let empty_title = CommandDescriptor {
+        id: "view.grid",
+        title_key: "  ",
+        category_key: "cmd-cat",
+        enabled: true,
+        requires_project: false,
+    }
+    assert (try reg.register(move empty_title)).is_err()
+}
+
+test "allocate unique command id disambiguates collisions and never overwrites on exhaustion" {
+    let map: Map<str, CommandDescriptor> = Map.new()
+    let .Some(first) = allocate_unique_command_id(map, "platform_preset.apply.", "9:16") else {
+        assert false
+        return
+    }
+    assert first == "platform_preset.apply.9-16"
+    map.insert(first.clone(), CommandDescriptor {
+        id: first,
+        title_key: "cmd-valid",
+        category_key: "cmd-cat",
+        enabled: true,
+        requires_project: false,
+    })
+
+    let .Some(second) = allocate_unique_command_id(map, "platform_preset.apply.", "9-16") else {
+        assert false
+        return
+    }
+    assert second == "platform_preset.apply.9-16-2"
+    map.insert(second.clone(), CommandDescriptor {
+        id: second,
+        title_key: "cmd-valid",
+        category_key: "cmd-cat",
+        enabled: true,
+        requires_project: false,
+    })
+
+    // Exhaust all 2..=999 suffixes and verify None is returned rather than overwriting `9-16`.
+    for idx: u32 in 3..1000 {
+        let id = "platform_preset.apply.9-16-${idx}"
+        map.insert(id.clone(), CommandDescriptor {
+            id,
+            title_key: "cmd-valid",
+            category_key: "cmd-cat",
+            enabled: true,
+            requires_project: false,
+        })
+    }
+    assert allocate_unique_command_id(map, "platform_preset.apply.", "9/16") == .None
+}
+
+test "command validation and plugin snapshot enforce string and pack id bounds" {
+    // Oversized keyword, too many keywords, and oversized arg default_value are rejected.
+    let oversized_kw = CommandDescriptor {
+        id: "test.oversized",
+        title_key: "cmd-title",
+        category_key: "cmd-cat",
+        keywords: [repeat_str("k", MAX_COMMAND_KEYWORD_BYTES + 1)],
+        enabled: true,
+        requires_project: false,
+    }
+    assert (try oversized_kw.validate()).is_err()
+
+    let many: Vec<str> = []
+    for i: u64 in 0..MAX_COMMAND_KEYWORDS + 1 {
+        many.push("kw-${i}")
+    }
+    let too_many_kws = CommandDescriptor {
+        id: "test.many",
+        title_key: "cmd-title",
+        category_key: "cmd-cat",
+        keywords: move many,
+        enabled: true,
+        requires_project: false,
+    }
+    assert (try too_many_kws.validate()).is_err()
+
+    let oversized_arg = CommandDescriptor {
+        id: "test.arg",
+        title_key: "cmd-title",
+        category_key: "cmd-cat",
+        enabled: true,
+        requires_project: false,
+        args: [
+            CommandArgSpec {
+                name: "preset_name",
+                label_key: "cmd-arg-preset-name",
+                kind: .String,
+                required: false,
+                default_value: .Some(repeat_str("x", MAX_COMMAND_ARG_DEFAULT_BYTES + 1)),
+            },
+        ],
+    }
+    assert (try oversized_arg.validate()).is_err()
+
+    // Leading-dot, trailing-dot, slash, control, and >128-byte pack IDs are rejected.
+    assert !is_valid_pack_id(".preset.id")
+    assert !is_valid_pack_id("preset.id.")
+    assert !is_valid_pack_id("a..b")
+    assert !is_valid_pack_id("a/b")
+    assert !is_valid_pack_id(repeat_str("a", MAX_PACK_ID_BYTES + 1))
+    assert is_valid_pack_id("zonda.preset.custom-wide")
+    assert is_valid_pack_id("9:16")
+
+    // snapshot_with_plugins bounds huge UTF-8 names and skips unsafe/oversized pack IDs.
+    let plugin_snap = PluginCommandSnapshot {
+        platform_presets: [
+            PlatformPresetSummary {
+                id: ".leading.dot",
+                name: "Leading Dot Preset",
+                aspect_ratio: "16:9",
+                width: 1920,
+                height: 1080,
+                platforms: ["YouTube"],
+            },
+            PlatformPresetSummary {
+                id: repeat_str("b", MAX_PACK_ID_BYTES + 10),
+                name: "Oversized ID Preset",
+                aspect_ratio: "16:9",
+                width: 1920,
+                height: 1080,
+                platforms: ["YouTube"],
+            },
+            PlatformPresetSummary {
+                id: "valid.huge.name",
+                name: repeat_str("É", 4000),
+                aspect_ratio: "16:9",
+                width: 1920,
+                height: 1080,
+                platforms: ["YouTube"],
+            },
+        ],
+        has_matte_segment_tool: false,
+    }
+    let reg = CommandRegistry.with_builtin_commands()
+    let snap = reg.snapshot_with_plugins(
+        CommandState {
+            active_project: .Some("/tmp/proj"),
+            has_composition: true,
+            can_undo: false,
+            can_redo: false,
+        },
+        [],
+        .Some(plugin_snap),
+    )
+
+    for c in snap.commands {
+        assert find_arg_default(c, "preset_id") != .Some(".leading.dot")
+        assert !c.id.contains(repeat_str("b", 50))
+    }
+
+    let .Some(bounded_cmd) = find_cmd(snap.commands, "platform_preset.apply.valid.huge.name") else {
+        assert false
+        return
+    }
+    bounded_cmd.validate()?
+    let .Some(name_default) = find_arg_default(bounded_cmd, "preset_name") else {
+        assert false
+        return
+    }
+    assert name_default.len() <= MAX_PACK_NAME_BYTES
+    assert bounded_cmd.keywords.len() <= MAX_COMMAND_KEYWORDS
+    for kw in bounded_cmd.keywords {
+        assert kw.len() <= MAX_COMMAND_KEYWORD_BYTES
+    }
+}
+
+test "time travel and plugins.reload commands respect dynamic gating" {
+    let reg = CommandRegistry.with_builtin_commands()
+    let without_proj = command_registry_snapshot(reg, .None, false, false, [])
+    for cid in ["snapshot.open", "snapshot.create", "snapshot.restore"] {
+        let .Some(c) = find_cmd(without_proj.commands, cid) else { assert false; return }
+        assert c.requires_project
+        assert !c.enabled
+    }
+    let .Some(reload_no_proj) = find_cmd(without_proj.commands, "plugins.reload") else { assert false; return }
+    assert !reload_no_proj.requires_project
+    assert reload_no_proj.enabled
+
+    let with_proj = command_registry_snapshot(reg, .Some("/tmp/studio"), false, false, [])
+    for cid in ["snapshot.open", "snapshot.create", "snapshot.restore"] {
+        let .Some(c) = find_cmd(with_proj.commands, cid) else { assert false; return }
+        assert c.enabled
+    }
+    let .Some(reload_with_proj) = find_cmd(with_proj.commands, "plugins.reload") else { assert false; return }
+    assert reload_with_proj.enabled
+}
+
+fn write_project_json(dir: str, title: str, with_composition: bool) needs { std.sys.Fs } fails { std.sys.IoError, zonda.doc.DocError } {
+    std.sys.Fs.make_dir_all(dir)?
+    let proj = zonda.doc.Project.new(title, "2026-12-15T00:00:00Z")?
+    if with_composition {
+        let page = zonda.doc.Page {
+            id: "page-1",
+            name: "Slide 1",
+            width: 800,
+            height: 600,
+            background: zonda.doc.ColorRgba.from_u8(16, 20, 28, 255),
+            layers: [],
+        }
+        let comp = zonda.doc.Composition {
+            id: "comp-1",
+            name: "Main Canvas",
+            body: .Static { pages: [move page] },
+        }
+        proj.compositions.insert("comp-1", move comp)
+    }
+    let json = proj.to_json_pretty()?
+    let _ = zonda.doc.write_atomic(dir, zonda.doc.PROJECT_FILE_NAME, json)?
+}
+
+fn write_custom_preset_pack(project_dir: str, pack_dir: str, plugin_id: str, preset_id: str, preset_name: str) needs { std.sys.Fs } fails { std.sys.IoError } {
+    let dir = std.path.join(std.path.join(project_dir, "plugins"), pack_dir)
+    std.sys.Fs.make_dir_all(dir)?
+    let manifest = "{\"schema_version\":1,\"id\":\"${plugin_id}\",\"name\":\"Custom Pack\",\"version\":\"1.0.0\",\"platform_presets\":[{\"id\":\"${preset_id}\",\"name\":\"${preset_name}\",\"aspect_ratio\":\"21:9\",\"width\":2560,\"height\":1080,\"platforms\":[\"Cinema\"],\"export_defaults\":{\"format\":\"png\",\"frame_rate\":{\"num\":30,\"den\":1}},\"safe_zones\":{\"action_safe\":{\"x\":0.05,\"y\":0.05,\"width\":0.9,\"height\":0.9},\"title_safe\":{\"x\":0.1,\"y\":0.1,\"width\":0.8,\"height\":0.8}}}]}"
+    std.sys.write_text(std.path.join(dir, "plugin.json"), manifest)?
+}
+
+fn write_matte_tool(project_dir: str, pack_dir: str, tool_id: str) needs { std.sys.Fs } fails { std.sys.IoError } {
+    let dir = std.path.join(std.path.join(project_dir, "plugins"), pack_dir)
+    std.sys.Fs.make_dir_all(dir)?
+    let manifest = "{\"schema_version\":1,\"id\":\"${tool_id}\",\"name\":\"Mock Matte\",\"version\":\"1.0.0\",\"kind\":\"matte_segment\",\"output_format\":\"binary_artifact\",\"backend\":{\"type\":\"subprocess\",\"binary\":\"/usr/bin/true\",\"args_template\":[\"--in\",\"{input_image_path}\",\"--out\",\"{output_path}\"],\"timeout_ms\":30000,\"max_output_bytes\":1048576}}"
+    std.sys.write_text(std.path.join(dir, "tool.json"), manifest)?
+}
+
+fn decode_response_commands(body: str) -> Vec<std.json.Value> fails { std.json.Bad } {
+    let v = std.json.Value.parse(body)?
+    let cmds = v.get("commands") ?? return []
+    let out: Vec<std.json.Value> = []
+    for i in 0..cmds.len() {
+        if (try cmds.at(i)) is .Ok(item) {
+            out.push(move item)
+        }
+    }
+    out
+}
+
+fn find_json_cmd(cmds: Vec<std.json.Value>, id: str) -> Option<std.json.Value> {
+    for c in cmds {
+        let got_id = (c.get("id") ?? std.json.Value.Null).as_str() ?? ""
+        if got_id == id {
+            return .Some(c.clone())
+        }
+    }
+    .None
+}
+
+/// Translated platform-preset half of `acceptance_command_registry_brand_presets.rs` (skipping
+/// dropped Brand Kit assertions per #214) plus custom preset packs, adversarial malformed/oversized
+/// manifests, and `layer.remove_background` gating — served directly in Blood.
+test "GET /v1/commands exposes built-in and custom platform presets with dynamic composition gating and tolerates hostile manifests" {
+    provide { std.sys.Host } {
+        let td = std.test.TempDir.with_prefix("zondad_cmd_presets_")?
+        defer std.test.TempDir.close_quiet(move td)
+        let cfg = std.path.join(td.path(), "cfg")
+        std.sys.Fs.make_dir_all(cfg)?
+
+        // 1. Without an active project: canonical + all 4 built-in presets exist and are disabled;
+        //    no brand_kit commands are advertised.
+        let r_none = answer_no_lock("commands", asked(.Get, "/v1/commands"), Facts { pid: 1, stopping: false, config_dir: cfg.clone() })
+        assert r_none.status == 200
+        let cmds_none = decode_response_commands(r_none.body)?
+        assert find_json_cmd(cmds_none, "brand_kit.apply") == .None
+
+        let .Some(preset_base) = find_json_cmd(cmds_none, "platform_preset.apply") else { assert false; return }
+        assert (preset_base.get("requires_project")?.as_bool() ?? false)
+        assert !(preset_base.get("enabled")?.as_bool() ?? true)
+
+        for expected in [
+            ("platform_preset.apply.9-16", "9:16", "1080x1920"),
+            ("platform_preset.apply.4-5", "4:5", "1080x1350"),
+            ("platform_preset.apply.1-1", "1:1", "1080x1080"),
+            ("platform_preset.apply.16-9", "16:9", "1920x1080"),
+        ] {
+            let .Some(desc) = find_json_cmd(cmds_none, expected.0) else { assert false; return }
+            assert (desc.get("requires_project")?.as_bool() ?? false)
+            assert !(desc.get("enabled")?.as_bool() ?? true)
+            let raw_desc = desc.encode()
+            assert raw_desc.contains("\"default_value\":\"${expected.1}\"")
+            assert raw_desc.contains("\"default_value\":\"${expected.2}\"")
+        }
+
+        // 2. Active project with ZERO compositions: Platform Presets stay disabled.
+        let no_comp_dir = std.path.join(td.path(), "no-comp")
+        write_project_json(no_comp_dir, "No Comps Yet", false)?
+        let r_no_comp = answer_no_lock(
+            "commands",
+            asked_with_query(.Get, "/v1/commands", "project=${no_comp_dir}&config_dir=${cfg}"),
+            Facts { pid: 1, stopping: false, config_dir: cfg.clone() },
+        )
+        assert r_no_comp.status == 200
+        let cmds_no_comp = decode_response_commands(r_no_comp.body)?
+        for cid in [
+            "platform_preset.apply",
+            "platform_preset.apply.9-16",
+            "platform_preset.apply.4-5",
+            "platform_preset.apply.1-1",
+            "platform_preset.apply.16-9",
+        ] {
+            let .Some(desc) = find_json_cmd(cmds_no_comp, cid) else { assert false; return }
+            assert !(desc.get("enabled")?.as_bool() ?? true)
+        }
+
+        // 3. Active project WITH a composition: all Platform Presets become enabled.
+        let with_comp_dir = std.path.join(td.path(), "with-comp")
+        write_project_json(with_comp_dir, "With Comp", true)?
+        let r_with_comp = answer_no_lock(
+            "commands",
+            asked_with_query(.Get, "/v1/commands", "project=${with_comp_dir}&config_dir=${cfg}"),
+            Facts { pid: 1, stopping: false, config_dir: cfg.clone() },
+        )
+        assert r_with_comp.status == 200
+        let cmds_with_comp = decode_response_commands(r_with_comp.body)?
+        for cid in [
+            "platform_preset.apply",
+            "platform_preset.apply.9-16",
+            "platform_preset.apply.4-5",
+            "platform_preset.apply.1-1",
+            "platform_preset.apply.16-9",
+        ] {
+            let .Some(desc) = find_json_cmd(cmds_with_comp, cid) else { assert false; return }
+            assert (desc.get("enabled")?.as_bool() ?? false)
+        }
+        // Without a matte_segment tool, layer.remove_background remains disabled.
+        let .Some(rm_bg_before) = find_json_cmd(cmds_with_comp, "layer.remove_background") else { assert false; return }
+        assert !(rm_bg_before.get("enabled")?.as_bool() ?? true)
+
+        // 4. Custom project-local Platform Preset + valid matte_segment tool + hostile/oversized manifests.
+        write_custom_preset_pack(with_comp_dir, "cinema-pack", "acme.presets.cinema", "21:9", "Ultrawide Cinema")?
+        write_matte_tool(with_comp_dir, "matte-pack", "local.matte.cutout")?
+
+        let bad_dir = std.path.join(std.path.join(with_comp_dir, "plugins"), "bad-pack")
+        std.sys.Fs.make_dir_all(bad_dir)?
+        std.sys.write_text(std.path.join(bad_dir, "plugin.json"), "{ not valid json")?
+
+        let huge_dir = std.path.join(std.path.join(with_comp_dir, "plugins"), "huge-pack")
+        std.sys.Fs.make_dir_all(huge_dir)?
+        std.sys.write_text(std.path.join(huge_dir, "plugin.json"), repeat_str("x", 300 * 1024))?
+
+        let r_custom = answer_no_lock(
+            "commands",
+            asked_with_query(.Get, "/v1/commands", "project=${with_comp_dir}&config_dir=${cfg}"),
+            Facts { pid: 1, stopping: false, config_dir: cfg.clone() },
+        )
+        assert r_custom.status == 200
+        let cmds_custom = decode_response_commands(r_custom.body)?
+        let .Some(cinema) = find_json_cmd(cmds_custom, "platform_preset.apply.21-9") else { assert false; return }
+        assert (cinema.get("enabled")?.as_bool() ?? false)
+        assert cinema.encode().contains("\"default_value\":\"2560x1080\"")
+
+        let .Some(rm_bg_after) = find_json_cmd(cmds_custom, "layer.remove_background") else { assert false; return }
+        assert (rm_bg_after.get("enabled")?.as_bool() ?? false)
+
+        // 5. Query / method / path error handling
+        assert answer_no_lock("commands", asked(.Post, "/v1/commands"), Facts { pid: 1, stopping: false, config_dir: cfg.clone() }).status == 405
+        assert answer_no_lock("commands", asked_with_query(.Get, "/v1/commands", "unexpected=1"), Facts { pid: 1, stopping: false, config_dir: cfg.clone() }).status == 400
+        assert answer_no_lock("commands", asked_with_query(.Get, "/v1/commands", "project=%2Ftmp%2Fa%2F..%2Fb"), Facts { pid: 1, stopping: false, config_dir: cfg.clone() }).status == 400
+        assert answer_no_lock("commands", asked_with_query(.Get, "/v1/commands", "config_dir=%2Ftmp%2Fa%2F..%2Fb"), Facts { pid: 1, stopping: false, config_dir: cfg.clone() }).status == 400
+        assert answer_no_lock("commands", asked_with_query(.Get, "/v1/commands", "project=${td.path()}/missing-proj"), Facts { pid: 1, stopping: false, config_dir: cfg }).status == 404
+    }
+}
+
+test "plugin discovery returns immediately on writerless FIFO manifests without hanging" {
+    provide { std.sys.Host } {
+        let td = std.test.TempDir.with_prefix("zondad_plugin_fifo_")?
+        defer std.test.TempDir.close_quiet(move td)
+        let cfg = std.path.join(td.path(), "cfg")
+        let proj = std.path.join(td.path(), "proj")
+        std.sys.Fs.make_dir_all(cfg)?
+        write_project_json(proj, "Fifo Project", true)?
+
+        let pack_dir = std.path.join(std.path.join(proj, "plugins"), "fifo-pack")
+        std.sys.Fs.make_dir_all(pack_dir)?
+        for fifo_path in [
+            std.path.join(pack_dir, "plugin.json"),
+            std.path.join(pack_dir, "tool.json"),
+            std.path.join(std.path.join(proj, "plugins"), "top.json"),
+        ] {
+            let cmd = std.sys.command("/usr/bin/mkfifo")
+            std.sys.arg(mut cmd, fifo_path)
+            let ran = std.sys.Process.run_status(cmd)?
+            assert ran.status is std.sys.Exit.Code { code: 0 }
+        }
+
+        // Valid preset alongside FIFOs is still discovered and GET /v1/commands returns immediately.
+        write_custom_preset_pack(proj, "good-pack", "acme.presets.good", "21:9", "Good Cinema")?
+        let reply = answer_no_lock(
+            "commands",
+            asked_with_query(.Get, "/v1/commands", "project=${proj}&config_dir=${cfg}"),
+            Facts { pid: 1, stopping: false, config_dir: cfg },
+        )
+        assert reply.status == 200
+        let cmds = decode_response_commands(reply.body)?
+        assert find_json_cmd(cmds, "platform_preset.apply.21-9") is .Some(_)
+        let .Some(rm_bg) = find_json_cmd(cmds, "layer.remove_background") else { assert false; return }
+        assert !(rm_bg.get("enabled")?.as_bool() ?? true)
+    }
+}
+
+test "plugin and media tool manifests reject lone UTF-16 surrogates, duplicate keys, and depth over 32" {
+    provide { std.sys.Host } {
+        assert MAX_PLUGIN_MANIFEST_DEPTH == 32
+        assert MAX_PLUGIN_FILES == 256
+
+        let td = std.test.TempDir.with_prefix("zondad_plugin_strict_")?
+        defer std.test.TempDir.close_quiet(move td)
+        let cfg = std.path.join(td.path(), "cfg")
+        let proj = std.path.join(td.path(), "proj")
+        std.sys.Fs.make_dir_all(cfg)?
+        write_project_json(proj, "Strict Json Project", true)?
+
+        let plugins_dir = std.path.join(proj, "plugins")
+        std.sys.Fs.make_dir_all(plugins_dir)?
+
+        // 1. Plugin manifest with lone UTF-16 surrogate in name -> rejected, emits no preset.
+        let surr_dir = std.path.join(plugins_dir, "surr-pack")
+        std.sys.Fs.make_dir_all(surr_dir)?
+        std.sys.write_text(
+            std.path.join(surr_dir, "plugin.json"),
+            "{\"schema_version\":1,\"id\":\"acme.surrogate\",\"name\":\"Bad \\ud800 Name\",\"version\":\"1.0.0\",\"platform_presets\":[{\"id\":\"surr-preset\",\"name\":\"Surr\",\"aspect_ratio\":\"21:9\",\"width\":2560,\"height\":1080,\"platforms\":[\"Web\"],\"export_defaults\":{\"format\":\"png\",\"frame_rate\":{\"num\":30,\"den\":1}},\"safe_zones\":{\"action_safe\":{\"x\":0.05,\"y\":0.05,\"width\":0.9,\"height\":0.9},\"title_safe\":{\"x\":0.1,\"y\":0.1,\"width\":0.8,\"height\":0.8}}}]}",
+        )?
+
+        // 2. Plugin manifest with duplicate top-level schema_version key -> rejected, emits no preset.
+        let dup_dir = std.path.join(plugins_dir, "dup-pack")
+        std.sys.Fs.make_dir_all(dup_dir)?
+        std.sys.write_text(
+            std.path.join(dup_dir, "plugin.json"),
+            "{\"schema_version\":1,\"schema_version\":99,\"id\":\"acme.dup\",\"name\":\"Dup\",\"version\":\"1.0.0\",\"platform_presets\":[{\"id\":\"dup-preset\",\"name\":\"Dup\",\"aspect_ratio\":\"21:9\",\"width\":2560,\"height\":1080,\"platforms\":[\"Web\"],\"export_defaults\":{\"format\":\"png\",\"frame_rate\":{\"num\":30,\"den\":1}},\"safe_zones\":{\"action_safe\":{\"x\":0.05,\"y\":0.05,\"width\":0.9,\"height\":0.9},\"title_safe\":{\"x\":0.1,\"y\":0.1,\"width\":0.8,\"height\":0.8}}}]}",
+        )?
+
+        // 3. Media tool manifest with lone surrogate or duplicate key -> rejected, does not enable matte.
+        let tool_surr_dir = std.path.join(plugins_dir, "tool-surr")
+        std.sys.Fs.make_dir_all(tool_surr_dir)?
+        std.sys.write_text(
+            std.path.join(tool_surr_dir, "tool.json"),
+            "{\"schema_version\":1,\"id\":\"acme.tool.surr\",\"name\":\"Bad \\ud800 Tool\",\"version\":\"1.0.0\",\"kind\":\"matte_segment\",\"backend\":{\"type\":\"subprocess\",\"binary\":\"/usr/bin/true\",\"args_template\":[\"{input_image_path}\"],\"timeout_ms\":30000,\"max_output_bytes\":1048576}}",
+        )?
+
+        let tool_dup_dir = std.path.join(plugins_dir, "tool-dup")
+        std.sys.Fs.make_dir_all(tool_dup_dir)?
+        std.sys.write_text(
+            std.path.join(tool_dup_dir, "tool.json"),
+            "{\"schema_version\":1,\"schema_version\":1,\"id\":\"acme.tool.dup\",\"name\":\"Dup Tool\",\"version\":\"1.0.0\",\"kind\":\"matte_segment\",\"backend\":{\"type\":\"subprocess\",\"binary\":\"/usr/bin/true\",\"args_template\":[\"{input_image_path}\"],\"timeout_ms\":30000,\"max_output_bytes\":1048576}}",
+        )?
+
+        // 4. Depth-40 manifest (exceeds Rust limit of 32, even though < 64) -> rejected.
+        let deep_open = repeat_str("[", 36)
+        let deep_close = repeat_str("]", 36)
+        let deep_tool_dir = std.path.join(plugins_dir, "deep-40")
+        std.sys.Fs.make_dir_all(deep_tool_dir)?
+        let deep_manifest = "{\"schema_version\":1,\"id\":\"acme.deep.matte\",\"name\":\"Deep Matte\",\"version\":\"1.0.0\",\"kind\":\"matte_segment\",\"backend\":{\"type\":\"http_async\",\"submit\":{\"url\":\"https://api.example.com/v1/matte\",\"body_template\":${deep_open}1${deep_close}},\"result\":{\"result_url_path\":\"url\",\"output_extension\":\"png\"},\"timeout_ms\":30000,\"max_response_bytes\":1048576,\"max_download_bytes\":1048576}}"
+        let deep_path = std.path.join(deep_tool_dir, "tool.json")
+        std.sys.write_text(deep_path, deep_manifest)?
+        assert read_bounded_plugin_json_text(deep_path) == .None
+
+        let reply = answer_no_lock(
+            "commands",
+            asked_with_query(.Get, "/v1/commands", "project=${proj}&config_dir=${cfg}"),
+            Facts { pid: 1, stopping: false, config_dir: cfg },
+        )
+        assert reply.status == 200
+        let cmds = decode_response_commands(reply.body)?
+        assert find_json_cmd(cmds, "platform_preset.apply.surr-preset") == .None
+        assert find_json_cmd(cmds, "platform_preset.apply.dup-preset") == .None
+        let .Some(rm_bg) = find_json_cmd(cmds, "layer.remove_background") else { assert false; return }
+        assert !(rm_bg.get("enabled")?.as_bool() ?? true)
+    }
+}
+
+test "plugin identifier validation rejects double-dot segments and ASCII or Unicode whitespace" {
+    assert is_valid_plugin_identifier("acme.presets.cinema")
+    assert is_valid_plugin_identifier("9:16")
+    assert !is_valid_plugin_identifier("acme..pack")
+    assert !is_valid_plugin_identifier("acme pack")
+    assert !is_valid_plugin_identifier("acme\tpack")
+    assert !is_valid_plugin_identifier("acme\u{00A0}pack")
+
+    // Manifest with invalid plugin ID is rejected.
+    let bad_id_manifest = "{\"schema_version\":1,\"id\":\"acme..pack\",\"name\":\"Bad ID\",\"version\":\"1.0.0\",\"platform_presets\":[]}"
+    assert parse_preset_plugin_manifest(bad_id_manifest, TIER_PROJECT) is .None
+    let space_id_manifest = "{\"schema_version\":1,\"id\":\"acme pack\",\"name\":\"Space ID\",\"version\":\"1.0.0\",\"platform_presets\":[]}"
+    assert parse_preset_plugin_manifest(space_id_manifest, TIER_PROJECT) is .None
+}
+
+test "PlatformPreset validates export_defaults and safe_zones fields strictly" {
+    // Valid baseline preset passes.
+    let good = "{\"schema_version\":1,\"id\":\"acme.valid\",\"name\":\"Valid\",\"version\":\"1.0.0\",\"platform_presets\":[{\"id\":\"p1\",\"name\":\"P1\",\"aspect_ratio\":\"16:9\",\"width\":1920,\"height\":1080,\"platforms\":[\"YouTube\"],\"export_defaults\":{\"format\":\"mp4\",\"frame_rate\":{\"num\":24000,\"den\":1001}},\"safe_zones\":{\"action_safe\":{\"x\":0.05,\"y\":0.05,\"width\":0.9,\"height\":0.9},\"title_safe\":{\"x\":0.1,\"y\":0.1,\"width\":0.8,\"height\":0.8}}}]}"
+    assert parse_preset_plugin_manifest(good, TIER_PROJECT) is .Some(_)
+
+    // Empty export_defaults, invalid format, zero fps, empty safe_zones, out-of-bounds safe_zones all rejected.
+    let bad_cases = [
+        // Empty export_defaults
+        "{\"schema_version\":1,\"id\":\"acme.b1\",\"name\":\"B1\",\"version\":\"1.0.0\",\"platform_presets\":[{\"id\":\"p1\",\"name\":\"P1\",\"aspect_ratio\":\"16:9\",\"width\":1920,\"height\":1080,\"platforms\":[\"YT\"],\"export_defaults\":{},\"safe_zones\":{\"action_safe\":{\"x\":0.05,\"y\":0.05,\"width\":0.9,\"height\":0.9},\"title_safe\":{\"x\":0.1,\"y\":0.1,\"width\":0.8,\"height\":0.8}}}]}",
+        // Invalid export format
+        "{\"schema_version\":1,\"id\":\"acme.b2\",\"name\":\"B2\",\"version\":\"1.0.0\",\"platform_presets\":[{\"id\":\"p1\",\"name\":\"P1\",\"aspect_ratio\":\"16:9\",\"width\":1920,\"height\":1080,\"platforms\":[\"YT\"],\"export_defaults\":{\"format\":\"gif\",\"frame_rate\":{\"num\":30,\"den\":1}},\"safe_zones\":{\"action_safe\":{\"x\":0.05,\"y\":0.05,\"width\":0.9,\"height\":0.9},\"title_safe\":{\"x\":0.1,\"y\":0.1,\"width\":0.8,\"height\":0.8}}}]}",
+        // Zero fps num
+        "{\"schema_version\":1,\"id\":\"acme.b3\",\"name\":\"B3\",\"version\":\"1.0.0\",\"platform_presets\":[{\"id\":\"p1\",\"name\":\"P1\",\"aspect_ratio\":\"16:9\",\"width\":1920,\"height\":1080,\"platforms\":[\"YT\"],\"export_defaults\":{\"format\":\"png\",\"frame_rate\":{\"num\":0,\"den\":1}},\"safe_zones\":{\"action_safe\":{\"x\":0.05,\"y\":0.05,\"width\":0.9,\"height\":0.9},\"title_safe\":{\"x\":0.1,\"y\":0.1,\"width\":0.8,\"height\":0.8}}}]}",
+        // Zero fps den
+        "{\"schema_version\":1,\"id\":\"acme.b4\",\"name\":\"B4\",\"version\":\"1.0.0\",\"platform_presets\":[{\"id\":\"p1\",\"name\":\"P1\",\"aspect_ratio\":\"16:9\",\"width\":1920,\"height\":1080,\"platforms\":[\"YT\"],\"export_defaults\":{\"format\":\"png\",\"frame_rate\":{\"num\":30,\"den\":0}},\"safe_zones\":{\"action_safe\":{\"x\":0.05,\"y\":0.05,\"width\":0.9,\"height\":0.9},\"title_safe\":{\"x\":0.1,\"y\":0.1,\"width\":0.8,\"height\":0.8}}}]}",
+        // Empty safe_zones
+        "{\"schema_version\":1,\"id\":\"acme.b5\",\"name\":\"B5\",\"version\":\"1.0.0\",\"platform_presets\":[{\"id\":\"p1\",\"name\":\"P1\",\"aspect_ratio\":\"16:9\",\"width\":1920,\"height\":1080,\"platforms\":[\"YT\"],\"export_defaults\":{\"format\":\"png\",\"frame_rate\":{\"num\":30,\"den\":1}},\"safe_zones\":{}}]}",
+        // Out-of-bounds safe_zones (x + width > 1.0)
+        "{\"schema_version\":1,\"id\":\"acme.b6\",\"name\":\"B6\",\"version\":\"1.0.0\",\"platform_presets\":[{\"id\":\"p1\",\"name\":\"P1\",\"aspect_ratio\":\"16:9\",\"width\":1920,\"height\":1080,\"platforms\":[\"YT\"],\"export_defaults\":{\"format\":\"png\",\"frame_rate\":{\"num\":30,\"den\":1}},\"safe_zones\":{\"action_safe\":{\"x\":0.5,\"y\":0.05,\"width\":0.6,\"height\":0.9},\"title_safe\":{\"x\":0.1,\"y\":0.1,\"width\":0.8,\"height\":0.8}}}]}",
+        // Zero width safe_zone
+        "{\"schema_version\":1,\"id\":\"acme.b7\",\"name\":\"B7\",\"version\":\"1.0.0\",\"platform_presets\":[{\"id\":\"p1\",\"name\":\"P1\",\"aspect_ratio\":\"16:9\",\"width\":1920,\"height\":1080,\"platforms\":[\"YT\"],\"export_defaults\":{\"format\":\"png\",\"frame_rate\":{\"num\":30,\"den\":1}},\"safe_zones\":{\"action_safe\":{\"x\":0.05,\"y\":0.05,\"width\":0.0,\"height\":0.9},\"title_safe\":{\"x\":0.1,\"y\":0.1,\"width\":0.8,\"height\":0.8}}}]}",
+    ]
+    for raw in bad_cases {
+        assert parse_preset_plugin_manifest(raw, TIER_PROJECT) is .None
+    }
+}
+
+test "matte_segment manifest validation, discovery locations, and project-local tier override match Rust" {
+    provide { std.sys.Host } {
+        // 1. Default output_format (omitted -> whisper_json) is accepted for matte_segment.
+        let default_fmt = "{\"schema_version\":1,\"id\":\"acme.matte.default\",\"name\":\"Default Fmt Matte\",\"version\":\"1.0.0\",\"kind\":\"matte_segment\",\"backend\":{\"type\":\"subprocess\",\"binary\":\"/usr/bin/true\",\"args_template\":[\"{input_image_path}\"],\"timeout_ms\":30000,\"max_output_bytes\":1048576}}"
+        assert parse_media_tool_manifest(default_fmt, TIER_PROJECT) is .Some(t) && t.kind == "matte_segment"
+
+        // 2. Reject empty `{}` backend, shell interpreter binary, and traversal binary.
+        let bad_tools = [
+            // Empty backend object
+            "{\"schema_version\":1,\"id\":\"acme.empty.be\",\"name\":\"Empty BE\",\"version\":\"1.0.0\",\"kind\":\"matte_segment\",\"backend\":{}}",
+            // Shell binary in subprocess backend
+            "{\"schema_version\":1,\"id\":\"acme.sh.be\",\"name\":\"Sh BE\",\"version\":\"1.0.0\",\"kind\":\"matte_segment\",\"backend\":{\"type\":\"subprocess\",\"binary\":\"sh\",\"args_template\":[\"-c\",\"echo\"],\"timeout_ms\":30000,\"max_output_bytes\":1048576}}",
+            // Traversal binary in subprocess backend
+            "{\"schema_version\":1,\"id\":\"acme.trav.be\",\"name\":\"Trav BE\",\"version\":\"1.0.0\",\"kind\":\"matte_segment\",\"backend\":{\"type\":\"subprocess\",\"binary\":\"../evil\",\"args_template\":[\"{input_image_path}\"],\"timeout_ms\":30000,\"max_output_bytes\":1048576}}",
+            // Legacy flat shell binary
+            "{\"schema_version\":1,\"id\":\"acme.sh.flat\",\"name\":\"Sh Flat\",\"version\":\"1.0.0\",\"kind\":\"matte_segment\",\"binary\":\"/bin/bash\",\"args_template\":[\"{audio_path}\"]}",
+            // Legacy flat traversal binary
+            "{\"schema_version\":1,\"id\":\"acme.trav.flat\",\"name\":\"Trav Flat\",\"version\":\"1.0.0\",\"kind\":\"matte_segment\",\"binary\":\"../evil\",\"args_template\":[\"{audio_path}\"]}",
+        ]
+        for raw in bad_tools {
+            assert parse_media_tool_manifest(raw, TIER_PROJECT) is .None
+        }
+
+        // 3. Discovery from top-level `plugins/*.json` and `plugins/<pack>/plugin.json`.
+        let td = std.test.TempDir.with_prefix("zondad_matte_disc_")?
+        defer std.test.TempDir.close_quiet(move td)
+        let cfg = std.path.join(td.path(), "cfg")
+        std.sys.Fs.make_dir_all(cfg)?
+
+        let proj_top = std.path.join(td.path(), "proj-top")
+        write_project_json(proj_top, "Top JSON Matte", true)?
+        let top_plugins = std.path.join(proj_top, "plugins")
+        std.sys.Fs.make_dir_all(top_plugins)?
+        std.sys.write_text(std.path.join(top_plugins, "matte_top.json"), default_fmt)?
+        let snap_top = discover_command_plugins(cfg, .Some(proj_top))
+        assert snap_top.has_matte_segment_tool
+
+        let proj_pjson = std.path.join(td.path(), "proj-pjson")
+        write_project_json(proj_pjson, "Plugin JSON Matte", true)?
+        let pack_dir = std.path.join(std.path.join(proj_pjson, "plugins"), "matte-in-plugin")
+        std.sys.Fs.make_dir_all(pack_dir)?
+        std.sys.write_text(std.path.join(pack_dir, "plugin.json"), default_fmt)?
+        let snap_pjson = discover_command_plugins(cfg, .Some(proj_pjson))
+        assert snap_pjson.has_matte_segment_tool
+
+        // 4. Global matte_segment tool overridden by project-local non-matte tool with same ID
+        //    disables `layer.remove_background`.
+        let cfg_override = std.path.join(td.path(), "cfg-override")
+        let global_pack = std.path.join(std.path.join(cfg_override, "plugins"), "global-bg")
+        std.sys.Fs.make_dir_all(global_pack)?
+        std.sys.write_text(
+            std.path.join(global_pack, "tool.json"),
+            "{\"schema_version\":1,\"id\":\"shared.tool.bg\",\"name\":\"Global Matte\",\"version\":\"1.0.0\",\"kind\":\"matte_segment\",\"backend\":{\"type\":\"subprocess\",\"binary\":\"/usr/bin/true\",\"args_template\":[\"{input_image_path}\"],\"timeout_ms\":30000,\"max_output_bytes\":1048576}}",
+        )?
+
+        let proj_override = std.path.join(td.path(), "proj-override")
+        write_project_json(proj_override, "Override Project", true)?
+
+        // Before project override: global matte_segment enables layer.remove_background.
+        let r_before = answer_no_lock(
+            "commands",
+            asked_with_query(.Get, "/v1/commands", "project=${proj_override}&config_dir=${cfg_override}"),
+            Facts { pid: 1, stopping: false, config_dir: cfg_override.clone() },
+        )
+        assert r_before.status == 200
+        let .Some(cmd_before) = find_json_cmd(decode_response_commands(r_before.body)?, "layer.remove_background") else { assert false; return }
+        assert (cmd_before.get("enabled")?.as_bool() ?? false)
+
+        // Add project-local non-matte tool with identical ID `shared.tool.bg`.
+        let proj_pack = std.path.join(std.path.join(proj_override, "plugins"), "local-override")
+        std.sys.Fs.make_dir_all(proj_pack)?
+        std.sys.write_text(
+            std.path.join(proj_pack, "tool.json"),
+            "{\"schema_version\":1,\"id\":\"shared.tool.bg\",\"name\":\"Local Transcribe Override\",\"version\":\"1.0.0\",\"kind\":\"transcribe\",\"binary\":\"/usr/bin/true\",\"args_template\":[\"{audio_path}\"]}",
+        )?
+
+        let r_after = answer_no_lock(
+            "commands",
+            asked_with_query(.Get, "/v1/commands", "project=${proj_override}&config_dir=${cfg_override}"),
+            Facts { pid: 1, stopping: false, config_dir: cfg_override },
+        )
+        assert r_after.status == 200
+        let .Some(cmd_after) = find_json_cmd(decode_response_commands(r_after.body)?, "layer.remove_background") else { assert false; return }
+        assert !(cmd_after.get("enabled")?.as_bool() ?? true)
+    }
+}
+
+priv fn answer_no_lock(group: str, request: Request, facts: Facts) -> Reply needs { std.sys.Clock, std.sys.Fs } {
+    let lock = std.sync.Shared.new_mutex<u8>(0u8)
+    defer { std.sync.Shared.release_mutex<u8>(move lock) }
+    answer(group, request, facts, lock)
+}

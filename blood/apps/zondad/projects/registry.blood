@@ -1,0 +1,433 @@
+/// Recent-project registry (`projects.json`) with bounded reads, traversal/symlink guards,
+/// atomic persistence, and recency ordering, ported from `crates/zondad/src/registry.rs`.
+namespace zondad
+
+pub const REGISTRY_FILE_NAME: str = "projects.json"
+pub const REGISTRY_SCHEMA_VERSION: u32 = 1
+
+/// Structured errors from project registry resolution, loading, validation, and saving.
+@derive(Eq, Show)
+pub enum RegistryError {
+    Doc(zonda.doc.DocError),
+    UnsupportedRegistryVersion { found: u32, expected: u32 },
+    InvalidRegistryEntry { field: str, reason: str },
+    NotAFile { path: str },
+    InvalidUtf8 { detail: str },
+    MalformedJson { detail: str },
+    MissingHomeDir,
+    Io { path: str, kind: std.sys.IoKind, detail: str },
+}
+
+pub fn RegistryError.status(err: RegistryError) -> u16 {
+    match err {
+        .Doc(.FileTooLarge { .. }) => 413,
+        .Doc(.Io { kind: "NotFound", .. }) => 404,
+        .Doc(_) => 400,
+        .UnsupportedRegistryVersion { .. }
+        | .InvalidRegistryEntry { .. }
+        | .NotAFile { .. }
+        | .InvalidUtf8 { .. }
+        | .MalformedJson { .. }
+        | .MissingHomeDir => 400,
+        .Io { kind: .NotFound, .. } => 404,
+        .Io { .. } => 500,
+    }
+}
+
+pub fn RegistryError.message(err: RegistryError) -> str {
+    match err {
+        .Doc(doc_err) => doc_err.message(),
+        .UnsupportedRegistryVersion { found, expected } => {
+            "unsupported projects.json schema_version ${found} (expected ${expected})"
+        },
+        .InvalidRegistryEntry { field, reason } => {
+            "invalid registry entry field `${field}`: ${reason}"
+        },
+        .NotAFile { path } => "expected a regular file at ${path}",
+        .InvalidUtf8 { detail } => "invalid UTF-8 in JSON payload: ${detail}",
+        .MalformedJson { detail } => "malformed JSON payload: ${detail}",
+        .MissingHomeDir => "unable to determine default home directory; pass --runtime-dir / --config-dir / --projects-dir",
+        .Io { path, detail, .. } => "I/O error at ${path}: ${detail}",
+    }
+}
+
+pub fn RegistryError.to_reply(err: RegistryError) -> Reply {
+    Reply.error(err.status(), err.message())
+}
+
+/// One recent-project record stored in `<config_dir>/projects.json`.
+@derive(Eq, Show)
+pub struct RegistryEntry {
+    pub path: str,
+    pub title: str,
+    pub last_opened: str,
+}
+
+pub fn RegistryEntry.validate(entry: RegistryEntry) fails { RegistryError } {
+    if zonda.doc.is_blank(entry.path) {
+        fail .InvalidRegistryEntry {
+            field: "path",
+            reason: "entry path cannot be empty",
+        }
+    }
+    if zonda.doc.is_blank(entry.title) {
+        fail .InvalidRegistryEntry {
+            field: "title",
+            reason: "entry title cannot be empty",
+        }
+    }
+    if zonda.doc.is_blank(entry.last_opened) {
+        fail .InvalidRegistryEntry {
+            field: "last_opened",
+            reason: "entry timestamp cannot be empty",
+        }
+    }
+}
+
+/// Hybrid Project registry listing recently created or opened Zonda Projects.
+@derive(Eq, Show)
+pub struct ProjectRegistry {
+    pub schema_version: u32,
+    pub projects: Vec<RegistryEntry>,
+}
+
+pub fn ProjectRegistry.empty() -> ProjectRegistry {
+    ProjectRegistry {
+        schema_version: REGISTRY_SCHEMA_VERSION,
+        projects: [],
+    }
+}
+
+pub fn ProjectRegistry.validate(reg: ProjectRegistry) fails { RegistryError } {
+    if reg.schema_version != REGISTRY_SCHEMA_VERSION {
+        fail .UnsupportedRegistryVersion {
+            found: reg.schema_version,
+            expected: REGISTRY_SCHEMA_VERSION,
+        }
+    }
+    for entry in reg.projects {
+        entry.validate()?
+    }
+}
+
+/// Loads `projects.json` from `config_dir` with default pre-decode size and depth bounds.
+/// Returns an empty registry if `config_dir` or `projects.json` does not yet exist.
+pub fn ProjectRegistry.load(config_dir: str) -> ProjectRegistry needs { std.sys.Fs } fails { RegistryError } {
+    ProjectRegistry.load_with_limits(config_dir, zonda.doc.ParseLimits.default())?
+}
+
+/// Loads `projects.json` from `config_dir` with explicit pre-decode `ParseLimits`.
+pub fn ProjectRegistry.load_with_limits(
+    config_dir: str,
+    limits: zonda.doc.ParseLimits,
+) -> ProjectRegistry needs { std.sys.Fs } fails { RegistryError } {
+    try { zonda.doc.validate_no_traversal_str(config_dir)? } catch { e => fail .Doc(e) }
+
+    if !path_exists_follow(config_dir) {
+        return ProjectRegistry.empty()
+    }
+
+    let canonical_cfg = try {
+        zonda.doc.canonicalize_existing(config_dir)?
+    } catch {
+        e => fail .Doc(e),
+    }
+    if !registry_path_is_dir(canonical_cfg) {
+        fail .Doc(.NotADirectory { path: canonical_cfg })
+    }
+
+    let maybe_path = try {
+        zonda.doc.verify_existing_child_within_root(canonical_cfg, REGISTRY_FILE_NAME)?
+    } catch {
+        e => fail .Doc(e),
+    }
+    let .Some(registry_path) = maybe_path else {
+        return ProjectRegistry.empty()
+    }
+    let bytes = read_bounded_regular_file(registry_path, limits.max_bytes)?
+    try { zonda.doc.validate_json_depth(bytes, limits.max_depth)? } catch { e => fail .Doc(e) }
+
+    let text = try {
+        std.text.from_utf8_slice(bytes)?
+    } catch {
+        std.Malformed { at } => fail .InvalidUtf8 { detail: "invalid utf-8 sequence at byte ${at}" },
+    }
+    let registry = decode_project_registry(text)?
+    registry.validate()?
+    registry
+}
+
+/// Looks up a registered Project entry by its canonical path.
+priv fn registry_find_by_path(reg: ProjectRegistry, canonical_path: str) -> Option<RegistryEntry> {
+    for entry in reg.projects {
+        if entry.path == canonical_path {
+            return .Some(entry.clone())
+        }
+    }
+    .None
+}
+
+/// Inserts or refreshes a recent project entry at the front (most recently opened first).
+priv fn registry_record_opened(
+    mut reg: ProjectRegistry,
+    canonical_path: str,
+    title: str,
+    timestamp: str,
+) {
+    let next: Vec<RegistryEntry> = [
+        RegistryEntry {
+            path: canonical_path.clone(),
+            title: title.clone(),
+            last_opened: timestamp.clone(),
+        },
+    ]
+    for entry in reg.projects {
+        if entry.path != canonical_path {
+            next.push(entry.clone())
+        }
+    }
+    reg.projects = move next
+}
+
+/// Removes every entry matching `canonical_path`, returning the first removed entry if present.
+priv fn registry_remove_project(
+    mut reg: ProjectRegistry,
+    canonical_path: str,
+) -> Option<RegistryEntry> {
+    let removed: Option<RegistryEntry> = .None
+    let kept: Vec<RegistryEntry> = []
+    for entry in reg.projects {
+        if entry.path == canonical_path {
+            if removed is .None {
+                removed = .Some(entry.clone())
+            }
+        } else {
+            kept.push(entry.clone())
+        }
+    }
+    reg.projects = move kept
+    removed
+}
+
+/// Serializes `ProjectRegistry` as compact JSON for HTTP responses.
+pub fn ProjectRegistry.to_json(reg: ProjectRegistry) -> str {
+    let w = std.json.Writer.new()
+    write_project_registry(reg, mut w)
+    w.finish()
+}
+
+/// Serializes `ProjectRegistry` as pretty-printed JSON with a trailing newline for `projects.json`.
+priv fn registry_to_json_pretty(reg: ProjectRegistry) -> str fails { RegistryError } {
+    try {
+        zonda.doc.format_pretty_newline(reg.to_json())?
+    } catch {
+        e => fail .MalformedJson { detail: e.message() },
+    }
+}
+
+/// Atomically persists the registry to `<config_dir>/projects.json`.
+priv fn registry_save(
+    reg: ProjectRegistry,
+    config_dir: str,
+) -> str needs { std.sys.Fs } fails { RegistryError } {
+    try { zonda.doc.validate_no_traversal_str(config_dir)? } catch { e => fail .Doc(e) }
+    reg.validate()?
+
+    try {
+        std.sys.Fs.make_dir_all(config_dir)?
+    } catch {
+        std.sys.IoError { kind, .. } => fail .Io { path: config_dir.clone(), kind, detail: kind.message() },
+    }
+    let canonical_cfg = try {
+        zonda.doc.canonicalize_existing(config_dir)?
+    } catch {
+        e => fail .Doc(e),
+    }
+    if !registry_path_is_dir(canonical_cfg) {
+        fail .Doc(.NotADirectory { path: canonical_cfg })
+    }
+
+    let existing = try {
+        zonda.doc.verify_existing_child_within_root(canonical_cfg, REGISTRY_FILE_NAME)?
+    } catch {
+        e => fail .Doc(e),
+    }
+    if existing is .Some(path) && !registry_path_is_file(path) {
+        fail .NotAFile { path }
+    }
+
+    let rendered = registry_to_json_pretty(reg)?
+    try {
+        zonda.doc.write_atomic(canonical_cfg, REGISTRY_FILE_NAME, rendered)?
+    } catch {
+        e => fail .Doc(e),
+    }
+}
+
+priv fn write_project_registry(reg: ProjectRegistry, mut w: std.json.Writer) {
+    w.begin_object()
+    w.field_u64("schema_version", reg.schema_version.to_u64())
+    w.key("projects")
+    w.begin_array()
+    for entry in reg.projects {
+        w.begin_object()
+        w.field_str("path", entry.path)
+        w.field_str("title", entry.title)
+        w.field_str("last_opened", entry.last_opened)
+        w.end_object()
+    }
+    w.end_array()
+    w.end_object()
+}
+
+priv fn decode_project_registry(text: str) -> ProjectRegistry fails { RegistryError } {
+    let r = zonda.doc.JsonReader.new(text)
+    try { r.begin_object()? } catch { e => fail .MalformedJson { detail: e.message() } }
+    let schema_version: Option<u32> = .None
+    let projects: Option<Vec<RegistryEntry>> = .None
+    let first = true
+    loop {
+        let next = try { r.next_key(first)? } catch { e => fail .MalformedJson { detail: e.message() } }
+        let .Some(key) = next else { break }
+        first = false
+        match key {
+            "schema_version" => {
+                if schema_version is .Some(_) {
+                    fail .MalformedJson { detail: "duplicate field `schema_version`" }
+                }
+                let v = try { r.read_u32()? } catch { e => fail .MalformedJson { detail: e.message() } }
+                schema_version = .Some(v)
+            },
+            "projects" => {
+                if projects is .Some(_) {
+                    fail .MalformedJson { detail: "duplicate field `projects`" }
+                }
+                projects = .Some(decode_registry_entries(mut r)?)
+            },
+            _ => fail .MalformedJson { detail: "unknown field `${key}`" },
+        }
+    }
+    try { r.expect_eof()? } catch { e => fail .MalformedJson { detail: e.message() } }
+    let .Some(sv) = schema_version else {
+        fail .MalformedJson { detail: "missing field `schema_version`" }
+    }
+    let .Some(entries) = projects else {
+        fail .MalformedJson { detail: "missing field `projects`" }
+    }
+    ProjectRegistry { schema_version: sv, projects: move entries }
+}
+
+priv fn decode_registry_entries(mut r: zonda.doc.JsonReader) -> Vec<RegistryEntry> fails { RegistryError } {
+    try { r.begin_array()? } catch { e => fail .MalformedJson { detail: e.message() } }
+    let list: Vec<RegistryEntry> = []
+    let first = true
+    loop {
+        let more = try { r.next_elem(first)? } catch { e => fail .MalformedJson { detail: e.message() } }
+        if !more { break }
+        first = false
+        list.push(decode_registry_entry(mut r)?)
+    }
+    list
+}
+
+priv fn decode_registry_entry(mut r: zonda.doc.JsonReader) -> RegistryEntry fails { RegistryError } {
+    try { r.begin_object()? } catch { e => fail .MalformedJson { detail: e.message() } }
+    let path: Option<str> = .None
+    let title: Option<str> = .None
+    let last_opened: Option<str> = .None
+    let first = true
+    loop {
+        let next = try { r.next_key(first)? } catch { e => fail .MalformedJson { detail: e.message() } }
+        let .Some(key) = next else { break }
+        first = false
+        match key {
+            "path" => {
+                if path is .Some(_) { fail .MalformedJson { detail: "duplicate field `path`" } }
+                let v = try { r.read_str()? } catch { e => fail .MalformedJson { detail: e.message() } }
+                path = .Some(v)
+            },
+            "title" => {
+                if title is .Some(_) { fail .MalformedJson { detail: "duplicate field `title`" } }
+                let v = try { r.read_str()? } catch { e => fail .MalformedJson { detail: e.message() } }
+                title = .Some(v)
+            },
+            "last_opened" => {
+                if last_opened is .Some(_) { fail .MalformedJson { detail: "duplicate field `last_opened`" } }
+                let v = try { r.read_str()? } catch { e => fail .MalformedJson { detail: e.message() } }
+                last_opened = .Some(v)
+            },
+            _ => fail .MalformedJson { detail: "unknown field `${key}`" },
+        }
+    }
+    let .Some(p) = path else { fail .MalformedJson { detail: "missing field `path`" } }
+    let .Some(t) = title else { fail .MalformedJson { detail: "missing field `title`" } }
+    let .Some(lo) = last_opened else { fail .MalformedJson { detail: "missing field `last_opened`" } }
+    RegistryEntry { path: p, title: t, last_opened: lo }
+}
+
+/// Opens `path` non-blockingly without following symlinks (`O_NONBLOCK | O_NOFOLLOW`),
+/// verifies on the opened descriptor that it is a regular file within `max_bytes`, and
+/// reads at most `max_bytes + 1` bytes to guard against concurrent growth or writerless FIFOs.
+pub fn read_bounded_regular_file(
+    path: str,
+    max_bytes: u64,
+) -> Vec<u8> needs { std.sys.Fs } fails { RegistryError } {
+    let fd = try {
+        std.sys.Fs.open(path, .ReadNonBlockNoFollow)?
+    } catch {
+        std.sys.IoError { kind, .. } => {
+            if kind is .Other { code } && code == std.os.ELOOP {
+                fail .Doc(.PathTraversal { path: path.clone() })
+            }
+            fail .Io { path: path.clone(), kind, detail: kind.message() }
+        },
+    }
+    defer std.sys.Fs.close_quiet(move fd)
+
+    let st = try {
+        std.sys.Fs.stat_fd(fd)?
+    } catch {
+        std.sys.IoError { kind, .. } => fail .Io { path: path.clone(), kind, detail: kind.message() },
+    }
+    if !(st.kind is .File) {
+        fail .NotAFile { path: path.clone() }
+    }
+    if st.len > max_bytes {
+        fail .Doc(.FileTooLarge { actual: st.len, max: max_bytes })
+    }
+
+    let initial_cap = if st.len < max_bytes { st.len } else { max_bytes }
+    let cap = if initial_cap < 65_536 { initial_cap } else { 65_536 }
+    let buf = std.bytes.Bytes.with_capacity(cap)
+    let read_cap = if max_bytes == std.u64.MAX { max_bytes } else { max_bytes + 1 }
+    let total: u64 = 0
+    while total < read_cap {
+        let got = try {
+            std.sys.Fs.read_some_max(fd, mut buf, read_cap - total)?
+        } catch {
+            std.sys.IoError { kind, .. } => fail .Io { path: path.clone(), kind, detail: kind.message() },
+        }
+        if got == 0 { break }
+        total += got
+    }
+    let bytes = std.bytes.Bytes.into_vec(move buf)
+    if bytes.len() > max_bytes {
+        fail .Doc(.FileTooLarge { actual: bytes.len(), max: max_bytes })
+    }
+    bytes
+}
+
+priv fn path_exists_follow(path: str) -> bool needs { std.sys.Fs } {
+    let res = try std.sys.Fs.stat_follow_os(std.path.OsPath.from_str(path))
+    res.is_ok()
+}
+
+priv fn registry_path_is_dir(path: str) -> bool needs { std.sys.Fs } {
+    let stat = try { std.sys.Fs.stat(path)? } catch { std.sys.IoError { .. } => return false }
+    stat.kind is .Dir
+}
+
+priv fn registry_path_is_file(path: str) -> bool needs { std.sys.Fs } {
+    let stat = try { std.sys.Fs.stat(path)? } catch { std.sys.IoError { .. } => return false }
+    stat.kind is .File
+}
