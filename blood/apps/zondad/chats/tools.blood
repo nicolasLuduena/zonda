@@ -1,237 +1,20 @@
-/// Lets agents use Zonda's tools, which the Rust daemon carries out, and keeps the snapshots
-/// before and after a turn that changed the project with them.
-///
-/// The tokens of agents are Blood's, and the Rust daemon knows nothing of them. It gets the calls
-/// under its own token, which opens every project, so all that a session token may not do is
-/// refused here (`dispatch_mcp_tool_call` of `crates/zondad/src/mcp.rs`). What is passed on is
-/// written anew from what was checked: one text can mean different things to two JSON readers.
+/// Keeps the snapshots before and after a turn whose agent changed the project with Zonda's tools.
 namespace zondad
-
-/// Whether what a tool changes belongs to the turn it is used in.
-fn changes_turn(tool: str) -> bool {
-    for one in [
-        "dispatch_transaction", "run_media_tool", "apply_platform_preset", "apply_caption_style", "apply_shader_filter", "apply_clip_transition",
-        "transcribe_media", "import_media", "relink_media", "consolidate_media", "undo", "redo", "restore_snapshot", "generate_image",
-        "matte_segment", "audio_synth", "video_gen", "inpaint_edit",
-    ] { if one == tool { return true } }
-    false
-}
-
-/// Whether such a tool may still be at work when it answers.
-fn is_slow_tool(tool: str) -> bool {
-    for one in ["run_media_tool", "transcribe_media", "generate_image", "matte_segment", "audio_synth", "video_gen", "inpaint_edit"] { if one == tool { return true } }
-    false
-}
-
-/// Whether a tool opens or makes other projects than the agent's own.
-fn is_project_tool(tool: str) -> bool { tool == "create_project" || tool == "open_project" || tool == "switch_project" }
-
-const DELETE_TOOL: str = "delete_project"
-const MAX_TOOL_ANSWER: u64 = 67_108_864
-
-/// What an agent may be told instead of its tool's result.
-enum ToolError { Tool { message: str }, Params { message: str }, Body { message: str } }
 
 /// What the turn's snapshots say of it.
 struct Receipt { link: zonda.snapshots.TurnSnapshotLink, summary: zonda.snapshots.TurnDiffSummary }
 
-/// Whether the loop may pass a request to `/v1/mcp` on without [[ChatDesk.use_tool]]. One from the
-/// holder of the daemon's token may, unless it deletes a project.
-fn is_plain_tool_call(agent: str, body: [u8]) -> bool {
-    agent == "" && std.bytes.find(body, 0, body.len(), b"delete_") == body.len() && std.bytes.find_byte(body, 0, body.len(), '\\') == body.len()
-}
-
-/// Carries out a request to `/v1/mcp`, of an agent or, when `token` is empty, of the user.
-fn ChatDesk.use_tool(d: ChatDesk, who: u64, token: str, request: Request) needs { std.sys.Clock, std.sys.Fs, std.sys.Net, std.sys.Stdio } {
-    let seat: Option<(u64, str, str)> = .None
-    if token != "" { seat = d.chats.with { mut c => c.seat_of(token) } }
-    if token != "" && seat is .None { d.report(.Tooled { who, reply: Reply.error(401, "invalid bearer token") }); return }
-    let room: u64 = 0
-    let project = ""
-    if seat is .Some((id, folder, _)) { room = id; project = folder }
-    let reply = if !(request.method is .Post) { d.forward(who, request, request.body.view_of()) } else {
-        match (try tool_call(request.body.view_of(), project)) {
-            .Err(.Body { message }) => malformed(message).to_reply(),
-            .Err(.Params { message }) => tool_reply(request.body.view_of(), "\"error\":{\"code\":-32602,\"message\":${quoted(message)}}"),
-            .Err(.Tool { message }) => refused_tool(request.body.view_of(), message),
-            .Ok(call) if call.name == DELETE_TOOL && call.target != "" => d.delete_project(who, request, call),
-            .Ok(call) => {
-                let counts = room != 0 && call.has_id && changes_turn(call.name)
-                let turn = if counts { d.note_before(room, project, is_slow_tool(call.name)) } else { "" }
-                let answer = d.forward(who, request, std.bytes.of_str(call.body))
-                // Before the agent hears of it, so that the turn cannot end first.
-                if turn != "" { d.note_changes(room, project, turn) }
-                answer
-            }
-        }
-    }
-    d.report(.Tooled { who, reply })
-}
-
-// ---- What a session token may do ----
-
-/// A checked call. `name` is empty for anything but the use of a tool.
-struct RustCall { name: str, has_id: bool, body: str, target: str, title: str }
-
-/// Checks a request and binds it to `project`, the agent's own; `""` is the user, who may do all.
-fn tool_call(body: [u8], project: str) -> RustCall needs { std.sys.Fs } fails { ToolError } {
-    let sent = try { parse_json_object(body)? } catch { Failure { message } => fail ToolError.Body { message } }
-    // Of a name that comes twice, the Rust daemon takes the last. So does this.
-    let once = std.json.Value.parse(zonda.acp.encode_json_value_canonical(sent)) ?? fail ToolError.Body { message: "malformed JSON payload" }
-    let method = once.get_view("method")
-    let .Some(verb) = method else { fail ToolError.Body { message: "missing field `method`" } }
-    let has_id = once.get_view("id") is .Some(id) && !id.is_null()
-    if (verb.as_str() ?? fail ToolError.Body { message: "expected string for `method`" }) != "tools/call" {
-        return RustCall { name: "", has_id, body: once.encode(), target: "", title: "" }
-    }
-    // The Rust daemon would read a list as an object's values.
-    let .Some(params) = once.get_view("params") else { fail ToolError.Params { message: "invalid tools/call params: missing field `name`" } }
-    if !params.is_object() { fail ToolError.Params { message: "invalid tools/call params: expected an object" } }
-    let name = ""
-    if params.get_view("name") is .Some(n) { name = n.as_str() ?? "" }
-    if name == "" { fail ToolError.Params { message: "invalid tools/call params: missing field `name`" } }
-    let args = std.json.object().finish()
-    if params.get_view("arguments") is .Some(given) && !given.is_null() { args = given.to_owned() }
-    if !args.is_object() { fail ToolError.Tool { message: "MCP tool arguments must be a JSON object" } }
-    let target = text_argument(args, "project_dir")? ?? ""
-    let call = RustCall { name: name.clone(), has_id, body: once.encode(), target, title: text_argument(args, "confirm_title")? ?? "" }
-    if project == "" || is_project_tool(name) { return call }
-    if name == DELETE_TOOL {
-        if call.target != "" && (std.sys.Fs.resolve(call.target) ?? "") == project { fail ToolError.Tool { message: "cannot delete the MCP session token's own bound Project" } }
-        return call
-    }
-    if args.get_view("project_dir") is .Some(v) && !v.is_null() { is_own_project(call.target, project)? }
-    if name == "transcribe_media" || name == "import_media" { is_own_media(args, "source_path", project)? }
-    if name == "relink_media" { is_own_media(args, "new_source_path", project)? }
-    if name == "run_media_tool" && args.get_view("args") is .Some(nested) && nested.is_object() { is_own_media(nested, "source_path", project)? }
-    let bound = with_field(args, "project_dir", std.json.Value.Str { value: project.clone() })
-    call.body = with_field(once, "params", with_field(params, "arguments", bound)).encode()
-    call
-}
-
-fn text_argument(args: std.json.Value, name: str) -> Option<str> fails { ToolError } {
-    let .Some(v) = args.get_view(name) else { return .None }
-    if v.is_null() { return .None }
-    .Some(v.as_str() ?? fail ToolError.Tool { message: "argument `${name}` must be a string" })
-}
-
-fn is_own_project(path: str, project: str) needs { std.sys.Fs } fails { ToolError } {
-    try { zonda.doc.validate_no_traversal_str(path)? } catch { e => fail ToolError.Tool { message: e.message() } }
-    let real = try { std.sys.Fs.resolve(path)? } catch { std.sys.IoError { kind, .. } => fail ToolError.Tool { message: "invalid project_dir `${path}`: ${kind.message()}" } }
-    if real != project { fail ToolError.Tool { message: "MCP session token is scoped strictly to its bound Project directory" } }
-}
-
-/// Agents may bring in only what is in their project already.
-fn is_own_media(args: std.json.Value, field: str, project: str) needs { std.sys.Fs } fails { ToolError } {
-    let .Some(path) = text_argument(args, field)? else { return }
-    try { zonda.doc.validate_no_traversal_str(path)? } catch { e => fail ToolError.Tool { message: e.message() } }
-    if !path.starts_with("/") { fail ToolError.Tool { message: "session-scoped MCP token requires absolute `${field}` inside its bound Project directory" } }
-    let real = try { std.sys.Fs.resolve(path)? } catch { std.sys.IoError { kind, .. } => fail ToolError.Tool { message: "invalid `${field}` `${path}`: ${kind.message()}" } }
-    if real != project && !real.starts_with("${project}/") {
-        fail ToolError.Tool { message: "MCP session token cannot access media outside its bound Project directory via `${field}`" }
-    }
-}
-
-/// `object` with `name` set to `value`.
-fn with_field(object: std.json.Value, name: str, value: std.json.Value) -> std.json.Value {
-    let made = std.json.object()
-    if object is .Object { keys, values } {
-        for i in 0..keys.len() { if keys[i] != name { made.push(keys[i], values[i]) } }
-    }
-    made.push(name, value)
-    made.finish()
-}
-
-/// Has the Rust daemon delete a project, unless a chat is at work in it. Everything else that
-/// speaks against it the Rust daemon and [[Front.guard_delete]] know.
-fn ChatDesk.delete_project(d: ChatDesk, who: u64, request: Request, call: RustCall) -> Reply needs { std.sys.Clock, std.sys.Fs, std.sys.Net } {
-    let project = std.sys.Fs.resolve(call.target) ?? return d.forward(who, request, std.bytes.of_str(call.body))
-    let why = begin_delete(d.chats, project)
-    if why is .None {
-        let token = d.chats.with { mut c => c.has_active_mcp_token(project) }
-        if token { end_delete(d.chats, project, false); why = .Some("project has an active MCP session token") }
-    }
-    if why is .Some(reason) {
-        return refused_tool(request.body.view_of(), zonda.acp.AcpError.HostRejected { reason: "project `${project}` is currently active and cannot be deleted: ${reason}" }.message())
-    }
-    let answer = d.forward(who, request, std.bytes.of_str(call.body))
-    end_delete(d.chats, project, tool_succeeded(answer))
-    answer
-}
-
-/// Whether the tool that `reply` is about did what it was asked.
-fn tool_succeeded(reply: Reply) -> bool {
-    if reply.status != 200 { return false }
-    try { !std.json.Cursor.new(std.bytes.of_str(reply.body)).field("result")?.bool_or("isError", true)? } catch { std.json.Bad { .. } => false }
-}
-
-fn refused_tool(body: [u8], message: str) -> Reply {
-    tool_reply(body, "\"result\":{\"content\":[{\"type\":\"text\",\"text\":${quoted(message)}}],\"isError\":true}")
-}
-
-/// A JSON-RPC answer to `body`. A request without an id is told that it needs one.
-fn tool_reply(body: [u8], outcome: str) -> Reply {
-    let id = "null"
-    let known = try { parse_json_object(body)? }
-    if known is .Ok(sent) && sent.get_view("id") is .Some(v) && !v.is_null() { id = v.encode() }
-    if id == "null" { return Reply { status: 200, body: "{\"jsonrpc\":\"2.0\",\"id\":null,\"error\":{\"code\":-32600,\"message\":\"method `tools/call` requires a JSON-RPC id\"}}" } }
-    Reply { status: 200, body: "{\"jsonrpc\":\"2.0\",\"id\":${id},${outcome}}" }
-}
-
-// ---- The Rust daemon ----
-
-/// Has the Rust daemon carry out `request` with `body`, however long that takes. When client `who`
-/// leaves, it is told to stop, and this waits until it has.
-fn ChatDesk.forward(d: ChatDesk, who: u64, request: Request, body: [u8]) -> Reply needs { std.sys.Clock, std.sys.Net } {
-    let gone = Reply.error(502, "the Rust daemon did not answer")
-    let socket = std.sys.Net.connect(d.rust.addr, .Some(std.os.Timespec { sec: 5, nsec: 0 })) ?? return gone
-    std.sys.Net.set_nonblocking(socket, true) ?? ()
-    let fd = std.os.into_raw(move socket)
-    defer { sockets().close(fd) }
-    let tx = std.bytes.Bytes.new()
-    tx.push_str("${request.method_text} ${request.target} HTTP/1.1\r\nHost: 127.0.0.1:${d.rust.port}\r\nAuthorization: Bearer ${d.rust.token}\r\nConnection: close\r\nContent-Length: ${body.len()}\r\n")
-    tx.push_bytes(request.headers.view_of())
-    tx.push_str("\r\n")
-    tx.push_bytes(body)
-    let rx = std.bytes.Bytes.new()
-    let sent: u64 = 0
-    let nap: i64 = 1
-    let has_left = false
-    loop {
-        let moved = false
-        if sent < tx.len() && sockets().write(fd, tx, sent) is .Moved { n } { sent += n; moved = true }
-        match receive(fd, mut rx, READ_SIZE) {
-            .Moved { .. } => moved = true,
-            .Blocked => (),
-            .Ended | .Failed => break,
-        }
-        if rx.len() > MAX_TOOL_ANSWER { return Reply.error(502, "the answer of the Rust daemon is too large") }
-        if moved { nap = 1; continue }
-        if !has_left && (d.chats.with { mut c => c.left.contains(who) }) {
-            has_left = true
-            sockets().shutdown_write(fd)
-        }
-        std.sys.Clock.sleep(std.time.millis(nap))
-        nap = std.num.min<i64>(nap * 2, 40)
-    }
-    let bytes = rx.view_of()
-    let head = std.bytes.find(bytes, 0, bytes.len(), b"\r\n\r\n") + 4
-    if head > bytes.len() || !std.bytes.starts_with(bytes, b"HTTP/1.1 ") { return gone }
-    let status = std.num.parse_u64(std.text.from_utf8_slice(bytes[9..12]) ?? "") ?? return gone
-    Reply { status: status.to_u16(), body: std.text.from_utf8_lossy(bytes[head..bytes.len()]) }
-}
-
 // ---- What a turn changes ----
 
 /// Remembers the project as it is before a tool may change it, unless that is known already.
-/// Answers the running turn, or `""` when there is none.
-fn ChatDesk.note_before(d: ChatDesk, room: u64, project: str, is_slow: bool) -> str needs { std.sys.Clock, std.sys.Fs } {
+/// Answers the running turn, or `""` when there is none, or it is not the one called `during`.
+fn ChatDesk.note_before(d: ChatDesk, room: u64, project: str, during: Option<str> = .None) -> str needs { std.sys.Clock, std.sys.Fs } {
     d.hold_file(project, changes_of(room))
     defer { d.let_go(project, changes_of(room)) }
     let live = d.chats.with { mut c => c.live_turn(room) }
     let .Some(turn) = live else { return "" }
+    if during is .Some(wanted) && wanted != turn { return "" }
     let changes = d.chats.with { mut c => c.take_changes(room) }
-    if is_slow { changes.pending = true }
     if changes.before is .None && changes.snapshot == "" { changes.before = open_steady(project) }
     d.chats.with { mut c => c.keep_changes(room, move changes) }
     turn
@@ -252,18 +35,22 @@ fn ChatDesk.note_changes(d: ChatDesk, room: u64, project: str, turn: str) needs 
     d.chats.with { mut c => c.keep_changes(room, move changes) }
 }
 
+/// Looks at what a tool did. When it changed nothing, the state before it is forgotten: somebody else
+/// may edit the project before the agent does, and undoing the turn must leave that alone
+/// (`commit_with_turn_context`).
 fn TurnChanges.look(mut t: TurnChanges, project: str, thread: str, turn: str) needs { std.sys.Clock, std.sys.Fs, std.sys.Stdio } {
     if t.snapshot != "" { return }
     let .Some(before) = std.mem.replace(mut t.before, .None) else { return }
-    if (try project_hashes(project)) is .Ok(now) && now == before.seen { t.before = .Some(move before); return }
-    let revision = before.store.revision()
-    if open_steady(project) is .Some(now) && now.store.revision() > revision {
-        match (try before.snapshot("AI turn ${thread} (${turn}): pre-turn", .Auto, zonda.secrets.now_rfc3339())) {
-            .Ok(taken) => t.snapshot = taken.snapshot_id,
-            .Err(e) => std.sys.Stdio.eprintln("zondad error: failed to keep the project before a turn of thread `${thread}`: ${e.to_reply().body}"),
+    if (try project_hashes(project)) is .Ok(now) && now == before.seen { return }
+    if open_steady(project) is .Some(now) && now.store.revision() <= before.store.revision() { return }
+    match (try before.snapshot("AI turn ${thread} (${turn}): pre-turn", .Auto, zonda.secrets.now_rfc3339())) {
+        .Ok(taken) => t.snapshot = taken.snapshot_id,
+        .Err(e) => {
+            std.sys.Stdio.eprintln("zondad error: failed to keep the project before a turn of thread `${thread}`: ${e.to_reply().body}")
+            // The change is made, so the next one tries again.
+            t.before = .Some(move before)
         }
     }
-    t.before = .Some(move before)
 }
 
 /// Opens the project once nobody is writing its files.
@@ -272,7 +59,7 @@ fn open_steady(project: str) -> Option<Session> needs { std.sys.Clock, std.sys.F
         let found = try {
             let before = project_hashes(project)?
             let session = Session.open(project)?
-            if session.seen != before { fail EditError.NotOurs { reason: "the project keeps changing" } }
+            if session.seen != before { fail EditError.Busy { reason: "the project keeps changing" } }
             session
         }
         if move found is .Ok(session) { return .Some(move session) }
@@ -287,7 +74,6 @@ fn ChatDesk.receipt(d: ChatDesk, key: RoomKey, turn: str) -> Option<Receipt> nee
     d.hold_file(key.project, changes_of(key.id))
     defer { d.let_go(key.project, changes_of(key.id)) }
     let changes = d.chats.with { mut c => c.take_changes(key.id) }
-    if changes.pending { changes.look(key.project, key.thread, turn) }
     if changes.snapshot == "" { return .None }
     let .Some(now) = open_steady(key.project) else { return .None }
     match (try now.after_turn(AgentTurn { thread: key.thread.clone(), id: turn.clone(), before: changes.snapshot }, zonda.secrets.now_rfc3339())) {

@@ -1,4 +1,4 @@
-/// `zondad`: Zonda's local daemon, a drop-in for the Rust one. It takes the same arguments,
+/// `zondad`: Zonda's local daemon, a drop-in for the Rust version. It takes the same arguments,
 /// writes the same `daemon.json` and speaks the same HTTP and WebSocket API.
 namespace zondad
 
@@ -29,7 +29,6 @@ pub fn main() -> u8 {
         std.Unsafe
     } {
         let args = std.os.args()
-        if args.len() > 0 && args[0] == CHILD_ARG { return become_rust_daemon(args.slice(1, args.len())) }
         if args.len() > 0 && args[0] == AGENT_ARG { return become_agent(args.slice(1, args.len())) }
         if args.contains("--help") || args.contains("-h") {
             std.sys.Stdio.write_out(std.bytes.of_str("${USAGE}\n")) ?? ()
@@ -81,14 +80,6 @@ fn loopback(text: str) -> std.sys.SocketAddr fails { Failure } {
     addr
 }
 
-/// Where the Rust daemon listens: on our port, at another of this machine's own addresses. It
-/// tells the agents it starts to call `127.0.0.1` at its port, and so they call us and wait their
-/// turn like every other client.
-fn rust_address(ours: std.sys.SocketAddr, port: u16) -> std.sys.SocketAddr {
-    let last: u32 = if ours is .V4 { ip, .. } && ip.addr == 0x7f00_0002 { 3 } else { 2 }
-    .V4 { ip: std.sys.Ipv4Addr { addr: 0x7f00_0000 | last }, port }
-}
-
 /// Runs the daemon until it is asked to stop, or returns at once when another one already
 /// answers for this runtime folder.
 fn start(o: Options) needs {
@@ -127,31 +118,26 @@ fn serve(addr: std.sys.SocketAddr, folder: str, o: Options) needs {
     let listening = std.os.into_raw(move listener)
     defer { if listening >= 0 { sockets().close(listening) } }
 
-    let passed: Vec<str> = []
-    if o.config_dir != "" { passed.push("--config-dir"); passed.push(o.config_dir.clone()) }
-    if o.projects_dir != "" { passed.push("--projects-dir"); passed.push(o.projects_dir.clone()) }
     let socket = std.os.from_raw(listening)
     let port = std.sys.Net.local_port(socket) ?? 0
     std.sys.Net.set_nonblocking(socket, true) ?? ()
     let _ = std.os.into_raw(move socket)
-    let child = Child.start(rust_program()?, folder, rust_address(addr, port), passed)?
-    defer { child.finish() }
     let me = Discovery { pid: std.sys.Process.pid(), port, token: new_token()?, protocol_version: PROTOCOL }
+    let own_token = new_token()?
     let poller = std.sys.Poll.open() ?? fail Failure { message: "cannot wait for sockets" }
     let cfg_dir = config_folder(o.config_dir)
     let default_config_dir = default_config_folder(o.config_dir)
     let agents_dir = agents_folder(o.config_dir)
     let user_secrets = resolve_user_secrets_for_session(cfg_dir)
     let f = Front {
-        poller, listener: listening, accepting: false, gate: Gate.new(port, me.token, child.token), lines: routes(), pid: me.pid,
+        poller, listener: listening, accepting: false, gate: Gate.new(port, me.token, own_token), lines: routes(), pid: me.pid,
         config_dir: cfg_dir, default_config_dir, agents_dir, secret_cache: SecretCache.new(user_secrets),
-        port: child.port, rust: rust_address(addr, port), projects_dir: projects_folder(o.projects_dir), token: child.token.clone(), clients: [], feeds: [], turns: Turns.new(), jobs: [],
+        projects_dir: projects_folder(o.projects_dir), clients: [], feeds: [], jobs: [],
         http_policy: endpoint_policy(), now: http.Now { ms: 0, date: [0u8; 37] }, stopping: false,
     }
     write_discovery(folder, me)?
     defer { remove_discovery(folder, me) }
     listening = -1
-    let own = RustSide { port, addr: match addr { .V4 { ip, .. } => .V4 { ip, port }, .V6 { .. } => std.sys.SocketAddr.V6 { ip: std.sys.Ipv6Addr.LOCALHOST, port } }, token: me.token.clone() }
-    let clean = run(mut f, mut child, signals, folder, me, own)?
-    if !clean { fail Failure { message: "the Rust daemon ended unexpectedly" } }
+    let own = OwnDoor { port, addr: match addr { .V4 { ip, .. } => .V4 { ip, port }, .V6 { .. } => std.sys.SocketAddr.V6 { ip: std.sys.Ipv6Addr.LOCALHOST, port } }, token: own_token }
+    run(mut f, signals, folder, me, own)?
 }

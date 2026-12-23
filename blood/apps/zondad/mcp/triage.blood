@@ -1,5 +1,5 @@
-/// Deciding what becomes of an MCP request: Blood answers at once, does the work in the project's
-/// queue or in a job beside it, or passes the request on. A worker of its own reads each request,
+/// Deciding what becomes of an MCP request: it is answered at once, or its work is done in the
+/// project's queue, in a job beside it, or by the event loop. A worker of its own reads each request,
 /// because the arguments may name files.
 namespace zondad
 
@@ -11,13 +11,22 @@ struct ToolJob { who: u64, agent: str, request: Request, settings: PlanSettings 
 /// What becomes of it.
 enum Sorted {
     Answered { reply: Reply },
-    /// For the Rust daemon. `project` is canonical, or `""` when the call names none.
-    Rust { project: str },
     /// For the queue of `project`, a canonical path.
     Queued { project: str, call: ToolCall },
-    /// A job of ours in `project`. It takes no turn. The caller `waits` for what it makes, or else
+    /// For the event loop. The answer to request `id` is what it says about `work`.
+    Asked { id: str, work: LoopWork },
+    /// A job in `project`. It takes no turn. The caller `waits` for what it makes, or else
     /// only gets to know the job.
     Job { id: str, project: str, spec: MediaJobSpec, waits: bool },
+}
+
+/// What the event loop does for a tool, which is the same as for a request over HTTP.
+enum LoopWork {
+    Export_start { plan: ExportStartPlan },
+    Export_list { project: str },
+    Export_get { project: str, job_id: str },
+    Export_cancel { project: str, job_id: str },
+    Jobs { plan: MediaPlan },
 }
 
 fn work_tools(
@@ -42,8 +51,7 @@ fn work_tools(
 }
 
 fn sort_request(request: Request, caller: Caller, settings: PlanSettings) -> Sorted needs { std.sys.Fs } {
-    // Anything but a `POST` is refused by the Rust daemon.
-    if !(request.method is .Post) { return .Rust { project: "" } }
+    if !(request.method is .Post) { return .Answered { reply: Reply.only_allows("POST") } }
     sort_call(request.body.view_of(), caller, settings)
 }
 
@@ -82,22 +90,44 @@ fn sort_tool(rpc: RpcCall, caller: Caller, settings: PlanSettings) -> Sorted nee
     match tool_home(tool, if tool == "run_media_tool" { args.text_if_any("tool_name") ?? "" } else { "" }) {
         .Nobody => .Answered { reply: rpc_error(rpc.id, RPC_INVALID_PARAMS, "unknown MCP tool `${tool}`") },
         .Job => plan_agent_job(rpc.id, tool, args, caller, settings)?,
-        .Rust => {
-            // [[ChatDesk.use_tool]] and the Rust daemon judge these arguments. Which project it is
-            // only decides about turns.
-            let project = match caller { .Agent { project: own, .. } => own, .Owner => asked ?? "" }
-            .Rust { project: canonical_if_there(project) }
-        }
-        .Blood if tool == "describe_commands" => {
+        .Loop => read_loop_tool(rpc.id, tool, args, caller)?,
+        .Turn if tool == "describe_commands" => {
             args.only(["project_dir", "filter"])?
             let _ = caller.project_if_any(asked)?
             .Answered { reply: tool_answer(rpc.id, zonda.data.command_schema(args.text("filter")?)) }
         }
-        .Blood => {
-            let .Some(call) = read_tool(rpc.id, tool, args, caller)? else { return .Rust { project: canonical_if_there(asked ?? "") } }
+        .Turn => {
+            let .Some(call) = read_tool(rpc.id, tool, args, caller)? else { return .Answered { reply: rpc_error(rpc.id, RPC_INVALID_PARAMS, "unknown MCP tool `${tool}`") } }
             .Queued { project: canonical_if_there(call.project), call: move call }
         }
     }
+}
+
+/// Reads a call of a tool about exports or media jobs, and opens the project it names
+/// (`mcp_media_export.rs`).
+fn read_loop_tool(id: str, tool: str, args: ToolArgs, caller: Caller) -> Sorted needs { std.sys.Fs } fails { Failure } {
+    let asked = args.text("project_dir")?
+    args.only(if tool == "export_start" { ["project_dir", "deliverable_id", "format", "output_name"] } else { ["project_dir", "job_id"] })?
+    let project = caller.project(asked)?
+    if tool == "export_start" {
+        let deliverable = args.needed("deliverable_id")?
+        let format = args.text("format")?
+        let name = args.text("output_name")?
+        let plan = try { export_start_tool(project, deliverable, format, name)? } catch { e => fail Failure { message: tool_error(e.to_edit_error()) } }
+        return .Asked { id: id.clone(), work: .Export_start { plan } }
+    }
+    let job: Option<str> = if tool == "export_cancel" || tool == "media_job_cancel" { .Some(args.needed("job_id")?) } else { args.text("job_id")? }
+    if tool == "media_job_status" || tool == "media_job_cancel" {
+        let path = if tool == "media_job_cancel" { MEDIA_CANCEL_PATH } else if job is .Some(_) { MEDIA_GET_PATH } else { MEDIA_LIST_PATH }
+        let plan = try { plan_job_look(path, project, job ?? "")? } catch { e => fail Failure { message: job_refusal(e.message) } }
+        return .Asked { id: id.clone(), work: .Jobs { plan } }
+    }
+    let (canonical, _) = try { open_export_project(project)? } catch { e => fail Failure { message: tool_error(e.to_edit_error()) } }
+    let work: LoopWork = match job {
+        .None => .Export_list { project: canonical },
+        .Some(job_id) => if tool == "export_cancel" { .Export_cancel { project: canonical, job_id } } else { .Export_get { project: canonical, job_id } },
+    }
+    .Asked { id: id.clone(), work }
 }
 
 /// The name and the arguments of a `tools/call`.
@@ -118,24 +148,23 @@ fn Front.ask_tool(mut f: Front, i: u64, move request: Request) {
 }
 
 /// A worker has read an MCP request.
-fn Front.sorted(mut f: Front, who: u64, move request: Request, move sorted: Sorted) needs { std.sys.Clock, std.sys.Net, std.sys.Poll } {
+fn Front.sorted(mut f: Front, who: u64, move request: Request, move sorted: Sorted, cancel: std.sync.Shared<std.sync.Atomic<u8>>) needs { std.sys.Clock, std.sys.Net, std.sys.Poll } {
     let .Some(i) = f.find(who) else { return }
-    f.clients[i].writes = true
     match move sorted {
         .Answered { reply } => f.answer(i, reply),
-        .Rust { project } => {
-            f.mind_our_jobs(i, project, mut request)
-            f.clients[i].request = .Some(move request)
-            // A tool may work on another project than the one it names, or on their list.
-            f.enter_rust(i, project, true)
+        .Asked { id, work } => {
+            f.clients[i].call_id = id
+            match move work {
+                .Export_start { plan } => f.export_started(who, move plan, cancel),
+                .Export_list { project } => f.export_list(who, project),
+                .Export_get { project, job_id } => f.export_get(who, project, job_id),
+                .Export_cancel { project, job_id } => f.export_cancel(who, project, job_id, cancel),
+                .Jobs { plan } => f.media_planned(i, plan),
+            }
         }
         .Job { id, spec, waits, .. } => f.start_agent_job(i, id, spec, waits),
         .Queued { project, call } => {
-            // The Rust daemon may get it after all.
-            if call.work is .Delete_project { .. } { f.mind_our_jobs(i, project, mut request) }
             f.clients[i].request = .Some(move request)
-            f.clients[i].edits = true
-            f.clients[i].writes = call.work.writes()
             f.clients[i].tool = .Some(move call)
             f.place(i, project)
         }

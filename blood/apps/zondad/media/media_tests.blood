@@ -289,7 +289,7 @@ test "media handlers import image/video/fonts, undo/redo, and reject invalid sou
     }
 }
 
-test "media status, relink, and consolidate handlers and MCP tool helpers work end-to-end" {
+test "media status, relink, and consolidate work end-to-end, over HTTP and MCP" {
     provide {
         Machine, std.tasks.PoolTasks, media_import.MediaImportFfi,
         render.Wgpu, render.Memory, render.WgpuCallbacks,
@@ -391,52 +391,25 @@ test "media status, relink, and consolidate handlers and MCP tool helpers work e
         assert co2.body.contains("\"already_local_count\":1")
         assert !co2.body.contains("\"diff\"")
 
-        // 7. Exported MCP tool helpers with pre-turn snapshot capture.
+        // 7. The same over MCP, where a relinked file always has to be the same one.
+        let lock = std.sync.Shared.new_mutex<u8>(0u8)
+        defer { std.sync.Shared.release_mutex<u8>(move lock) }
+        let facts = Facts { pid: 1, stopping: false }
+        let here = "\"project_dir\":${quoted(folder)}"
         let quad = copy_fixture_to("a2_sample_quad.png", std.path.join(dir_b, "mcp_quad.png"))?
-        let imp_tool = import_media_tool(
-            mut d,
-            folder,
-            quad,
-            .Some("mcp-img"),
-            .Some("AI turn t1 (turn-1): pre-turn"),
-            false,
-        )?
-        assert imp_tool.change is .Some(_) && imp_tool.pre_snapshot_id is .Some(_)
-        assert imp_tool.json.contains("\"id\":\"mcp-img\"")
+        let (imported, ch_import) = d.called_with("import_media", "{${here},\"source_path\":${quoted(quad)},\"media_id\":\"mcp-img\"}", .Owner, facts, lock)?
+        assert ch_import is .Some(_) && imported.contains("\"id\":\"mcp-img\"")
+        let (status, ch_status) = d.called_with("media_status", "{${here}}", .Owner, facts, lock)?
+        assert ch_status is .None && status.contains("\"total_media\":2")
 
-        let status_tool = media_status_tool(mut d, folder, false)?
-        assert status_tool.change is .None && status_tool.json.contains("\"total_media\":2")
-
-        // relink_media_tool enforces require_checksum_match=true and rejects wrong checksum.
-        let av_vid = copy_fixture_to("p5_av_sample.mp4", std.path.join(dir_b, "different.mp4"))?
-        let wrong_relink = try relink_media_tool(mut d, folder, "media-cam-a", av_vid, .None, false)
-        assert wrong_relink is .Err(e) && e.to_reply().status == 400
-
-        // relink_media_tool succeeds with matching checksum file and captures pre-turn snapshot.
-        let ok_relink = relink_media_tool(
-            mut d,
-            folder,
-            "media-cam-a",
-            vid_moved,
-            .Some("AI turn t1 (turn-2): pre-turn"),
-            false,
-        )?
-        assert ok_relink.change is .Some(_) && ok_relink.pre_snapshot_id is .Some(_)
-
-        // consolidate_media_tool consolidates the single relinked media_id back into assets/.
-        let ok_cons = consolidate_media_tool(
-            mut d,
-            folder,
-            .Some("media-cam-a"),
-            .Some("AI turn t1 (turn-3): pre-turn"),
-            false,
-        )?
-        assert ok_cons.change is .Some(_) && ok_cons.pre_snapshot_id is .Some(_)
-
-        // export_status_tool validates project_dir and job_id.
-        let (exp_dir, exp_id) = export_status_tool(mut d, folder, .Some("export-1"), false)?
-        assert exp_dir == folder && exp_id == .Some("export-1")
-        assert (try export_status_tool(mut d, folder, .Some("../bad"), false)) is .Err(e) && e.to_reply().status == 400
+        let other = copy_fixture_to("p5_av_sample.mp4", std.path.join(dir_b, "different.mp4"))?
+        let (wrong, ch_wrong) = d.called_with("relink_media", "{${here},\"media_id\":\"media-cam-a\",\"new_source_path\":${quoted(other)}}", .Owner, facts, lock)?
+        assert ch_wrong is .None && wrong.contains("refused: ")
+        let (_, ch_relink) = d.called_with("relink_media", "{${here},\"media_id\":\"media-cam-a\",\"new_source_path\":${quoted(vid_moved)}}", .Owner, facts, lock)?
+        assert ch_relink is .Some(_)
+        let (_, ch_cons) = d.called_with("consolidate_media", "{${here},\"media_id\":\"media-cam-a\"}", .Owner, facts, lock)?
+        assert ch_cons is .Some(_)
+        assert rpc(call_text("import_media", "{${here}}"), .Owner) == refusal("missing required string argument `source_path`")
     }
 }
 

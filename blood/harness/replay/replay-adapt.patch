@@ -1040,3 +1040,368 @@
      );
 
      // 5. Render LIVE vs HISTORICAL timed video tick 0 via HTTP POST /v1/projects/render-frame.
+--- a/crates/zondad/tests/acceptance_campaign_pack_e2e.rs
++++ b/crates/zondad/tests/acceptance_campaign_pack_e2e.rs
+@@ -18,7 +18,7 @@
+     AudioClip, AudioTrack, Clip, ColorRgba, Composition, CompositionKind, CopyDoc, DOCS_DIR_NAME,
+     Deliverable, EXPORTS_DIR_NAME, ExportFormat, Layer, LayerKind, LayerProperty,
+     PROJECT_FILE_NAME, Page, ShaderParamValue, TextAlignment, TextStyle, Timeline, Track,
+-    TrackKind, Transform2D, eval_deliverable_at, load_project_dir,
++    TrackKind, Transform2D, Variable, VariableId, VariableValue, eval_deliverable_at, load_project_dir,
+     load_transcript_asset, resolve_smart_media_path, sha256_file,
+ };
+ use zonda_engine::{ProjectEngine, SnapshotKind};
+@@ -27,19 +27,18 @@
+     probe_audio, probe_video,
+ };
+ use zonda_plugin::{
+-    ApplyCaptionStyleOptions, ApplyShaderFilterOptions, BUILTIN_BRAND_KIT_STUDIO_ID,
++    ApplyCaptionStyleOptions, ApplyShaderFilterOptions,
+     BUILTIN_WHISPER_TOOL_ID, CAPTION_STYLE_WORD_HIGHLIGHT_ID, MEDIA_TOOL_MANIFEST_FILE_NAME,
+     MediaToolKind, MediaToolManifest, MediaToolOutputFormat, PLUGIN_MANIFEST_SCHEMA_VERSION,
+     PLUGINS_DIR_NAME, PRESET_ID_4_5, PRESET_ID_9_16, PluginRegistry, PluginSource,
+     SHADER_FILTER_COLOR_GRADE_ID, SKILL_ID_HOOK_WRITER, SKILL_ID_REPURPOSER,
+-    SKILL_ID_VISUAL_BRAND_QA, ShaderFilterTarget, brand_kit_color_variable_id,
+-    brand_kit_font_variable_id, find_mock_whisper_binary, read_applied_brand_kit,
++    SKILL_ID_VISUAL_BRAND_QA, ShaderFilterTarget, find_mock_whisper_binary,
+     read_applied_caption_styles, read_applied_platform_preset,
+ };
+ use zonda_proto::{Command as ProtoCommand, Transaction};
+ use zonda_render::{
+     OffscreenGpu, RgbaImageBuffer, SceneRenderer, Yuv420pPlaneData, YuvColorRange, YuvColorSpace,
+-    compare_rgba_images, decode_png_bytes, inspect_pdf_bytes, yuv_layer_cache_key,
++    compare_rgba_images, decode_png_bytes, yuv_layer_cache_key,
+ };
+ use zonda_time::{FrameRate, Rational, Ticks};
+ use zondad::{
+@@ -54,6 +53,12 @@
+ const CAROUSEL_EXPORT_HEIGHT: u32 = 480;
+ const QA_REEL_TICKS_MS: i64 = 300;
+ const QA_REEL_LATE_MS: i64 = 650;
++/// Background of the Reel and of carousel slide 1.
++const SLIDE_1_BACKGROUND: [u8; 4] = [15, 20, 25, 255];
++const SLIDE_2_BACKGROUND: [u8; 4] = [26, 34, 44, 255];
++/// The row above which an exported picture has no text.
++const REEL_TEXT_TOP: u32 = 480;
++const SLIDE_TEXT_TOP: u32 = 300;
+ 
+ fn repo_root() -> PathBuf {
+     let manifest_dir = Path::new(env!("CARGO_MANIFEST_DIR"));
+@@ -403,7 +408,79 @@
+     }
+ }
+ 
+-fn verify_or_update_golden(golden_name: &str, actual: &RgbaImageBuffer, exact_only: bool) {
++fn mean_abs_channel_delta(actual: &RgbaImageBuffer, reference: &RgbaImageBuffer) -> f64 {
++    assert_eq!(actual.width, reference.width);
++    assert_eq!(actual.height, reference.height);
++    assert_eq!(actual.pixels.len(), reference.pixels.len());
++    let total: u64 = actual
++        .pixels
++        .iter()
++        .zip(reference.pixels.iter())
++        .map(|(&a, &b)| u64::from(a.abs_diff(b)))
++        .sum();
++    total as f64 / actual.pixels.len() as f64
++}
++
++fn non_background_bbox(
++    image: &RgbaImageBuffer,
++    background: [u8; 4],
++) -> Option<(u32, u32, u32, u32)> {
++    let mut bbox: Option<(u32, u32, u32, u32)> = None;
++    for y in 0..image.height {
++        for x in 0..image.width {
++            let at = ((u64::from(y) * u64::from(image.width) + u64::from(x)) * 4) as usize;
++            if image.pixels[at..at + 4] != background {
++                bbox = Some(match bbox {
++                    None => (x, y, x, y),
++                    Some((x0, y0, x1, y1)) => (x0.min(x), y0.min(y), x1.max(x), y1.max(y)),
++                });
++            }
++        }
++    }
++    bbox
++}
++
++fn assert_text_edge_parity(
++    actual: &RgbaImageBuffer,
++    reference: &RgbaImageBuffer,
++    background: [u8; 4],
++    text_top: u32,
++    label: &str,
++) {
++    // ADR-0008: Blood rasterizes the text of a canvas without hinting, while Rust's swash hints it.
++    // Layout and everything but the edges of letters must be the same, and a missing text fails.
++    let above_text = (text_top * actual.width * 4) as usize;
++    assert!(
++        actual.pixels[..above_text] == reference.pixels[..above_text],
++        "{label}: the first {text_top} rows have no text and must be the same pixel-for-pixel"
++    );
++    let parity = compare_rgba_images(actual, reference).expect("compare text edge parity");
++    let mean_abs_delta = mean_abs_channel_delta(actual, reference);
++    assert!(
++        mean_abs_delta < 2.0,
++        "{label}: ADR-0008 text-edge mean abs delta must be < 2.0 (got {mean_abs_delta:.3}, {parity:?})"
++    );
++    assert!(
++        parity.psnr_db >= 30.0,
++        "{label}: ADR-0008 text-edge PSNR must be >= 30.0 dB (got {:.3} dB, {parity:?})",
++        parity.psnr_db
++    );
++    let actual_bbox = non_background_bbox(actual, background).expect("actual non-background bbox");
++    let reference_bbox =
++        non_background_bbox(reference, background).expect("reference non-background bbox");
++    let deltas = [
++        actual_bbox.0.abs_diff(reference_bbox.0),
++        actual_bbox.1.abs_diff(reference_bbox.1),
++        actual_bbox.2.abs_diff(reference_bbox.2),
++        actual_bbox.3.abs_diff(reference_bbox.3),
++    ];
++    assert!(
++        deltas.iter().all(|delta| *delta <= 2),
++        "{label}: non-background bbox differs by {deltas:?} (>2 px): actual={actual_bbox:?} reference={reference_bbox:?}"
++    );
++}
++
++fn verify_or_update_golden(golden_name: &str, actual: &RgbaImageBuffer, background: [u8; 4], text_top: u32) {
+     let golden_path = repo_root()
+         .join("tests")
+         .join("snapshots")
+@@ -419,21 +496,7 @@
+     );
+     let golden =
+         decode_png_bytes(&fs::read(&golden_path).expect("read golden png")).expect("decode golden");
+-    let metrics = compare_rgba_images(actual, &golden).expect("compare against golden");
+-    if exact_only {
+-        assert_eq!(
+-            metrics.max_channel_delta, 0,
+-            "golden `{golden_name}` exact pixel mismatch (max_delta={})",
+-            metrics.max_channel_delta
+-        );
+-    } else {
+-        assert!(
+-            metrics.max_channel_delta <= 2 || metrics.psnr_db >= 45.0,
+-            "golden `{golden_name}` drifted: max_delta={}/255, psnr={:.2} dB",
+-            metrics.max_channel_delta,
+-            metrics.psnr_db
+-        );
+-    }
++    assert_text_edge_parity(actual, &golden, background, text_top, golden_name);
+ }
+ 
+ struct CampaignLocaleCopy {
+@@ -466,6 +529,20 @@
+     expected_transcript_substrings: &["¡Hola", "niño,", "acción", "rápida,", "días", "música", "¿qué?"],
+ };
+ 
++/// The two colors that the starter Brand Kit gave the headlines, as Variables of the project's own.
++fn headline_color_variables() -> [Variable; 2] {
++    [
++        ("color.primary", "Primary", ColorRgba::from_u8(230, 45, 58, 255)),
++        ("color.accent", "Accent", ColorRgba::from_u8(244, 162, 97, 255)),
++    ]
++    .map(|(id, name, color)| Variable {
++        id: VariableId::new(id).expect("variable id"),
++        name: Some(name.to_string()),
++        value: VariableValue::Color(color),
++        ext: BTreeMap::new(),
++    })
++}
++
+ fn build_campaign_pack_agent_transaction(
+     pre_turn_project: &zonda_doc::Project,
+     caption_track_id: &str,
+@@ -507,7 +584,7 @@
+         .expect("build animated caption style commands");
+     commands.extend(caption_cmds);
+ 
+-    // 3. Multi-page static 4:5 carousel Composition + Deliverable bound to Brand Kit tokens.
++    // 3. Multi-page static 4:5 carousel Composition + Deliverable bound to color Variables.
+     let carousel_comp = Composition {
+         id: "comp-carousel".to_string(),
+         name: "Campaign Carousel 4:5".to_string(),
+@@ -641,9 +718,8 @@
+         .expect("build 4:5 preset commands");
+     commands.extend(preset_cmds);
+ 
+-    // Bind carousel headline colors directly to Brand Kit Core Variables (`brand.color.primary` & `brand.color.accent`).
+-    let primary_var = brand_kit_color_variable_id("primary").expect("primary id");
+-    let accent_var = brand_kit_color_variable_id("accent").expect("accent id");
++    // Bind carousel headline colors directly to Core Variables (`color.primary` & `color.accent`).
++    let [primary_var, accent_var] = headline_color_variables().map(|variable| variable.id);
+     commands.push(ProtoCommand::BindLayerVariable {
+         composition_id: "comp-carousel".to_string(),
+         page_id: "slide-1".to_string(),
+@@ -745,27 +821,22 @@
+         .expect("mock whisper media tool must appear after reload");
+     assert_eq!(whisper_tool.source, PluginSource::ProjectLocal);
+ 
+-    // 3. Activate starter Brand Kit (`zonda.brand.studio-ember`) via zondad -> Core Variables + ext.
+-    let _brand_tx = client
+-        .apply_brand_kit(&project_dir, BUILTIN_BRAND_KIT_STUDIO_ID, Some(config_dir))
+-        .await
+-        .expect("apply starter brand kit");
+-
+-    let (_, after_brand) = load_project_dir(&project_dir).expect("load project after brand kit");
+-    let applied_brand = read_applied_brand_kit(&after_brand)
+-        .expect("read applied brand kit")
+-        .expect("brand kit metadata must exist in Project.ext");
+-    assert_eq!(applied_brand.brand_kit_id, BUILTIN_BRAND_KIT_STUDIO_ID);
+-    let primary_key = brand_kit_color_variable_id("primary").expect("primary key");
+-    let heading_key = brand_kit_font_variable_id("heading").expect("heading key");
+-    assert!(
+-        after_brand.variables.contains_key(primary_key.as_str()),
+-        "Brand Kit must populate Core Variable `{primary_key}`"
+-    );
+-    assert!(
+-        after_brand.variables.contains_key(heading_key.as_str()),
+-        "Brand Kit must populate Core Variable `{heading_key}`"
+-    );
++    // 3. Define the headline colors as Core Variables (Brand Kits are left out, #214).
++    let colors_tx = Transaction::new(
++        "Define headline colors",
++        headline_color_variables()
++            .map(|variable| ProtoCommand::DefineVariable { variable })
++            .to_vec(),
++    )
++    .expect("headline colors tx");
++    client
++        .dispatch_tx(&project_dir, colors_tx)
++        .await
++        .expect("commit headline colors tx");
++    let (_, after_colors) = load_project_dir(&project_dir).expect("load project after colors");
++    for variable in headline_color_variables() {
++        assert_eq!(after_colors.variables.get(variable.id.as_str()), Some(&variable));
++    }
+ 
+     // 4. Smart Media Import for both sample video + sample image via zondad.
+     let imported_video = client
+@@ -964,7 +1035,7 @@
+     let pre_turn_zonda_json = fs::read(&zonda_json_path).expect("read pre-turn zonda.json");
+     let (_, pre_turn_project) = load_project_dir(&project_dir).expect("load pre-turn project");
+ 
+-    // 7. Scripted ACP agent turn receiving active Skills + Brand Kit context and calling Zonda's MCP server.
++    // 7. Scripted ACP agent turn receiving active Skills context and calling Zonda's MCP server.
+     let agent_tx =
+         build_campaign_pack_agent_transaction(&pre_turn_project, &transcribe_resp.track_id, copy);
+     let qa_reel_tick = Ticks::from_millis(QA_REEL_TICKS_MS)
+@@ -975,7 +1046,6 @@
+     let script_payload = json!({
+         "require_context": {
+             "locale": locale,
+-            "brand_kit_id": BUILTIN_BRAND_KIT_STUDIO_ID,
+             "required_skills": [
+                 SKILL_ID_HOOK_WRITER,
+                 SKILL_ID_REPURPOSER,
+@@ -1288,7 +1358,7 @@
+     video_fp.assert_unchanged("Time Travel restore and redo");
+     image_fp.assert_unchanged("Time Travel restore and redo");
+ 
+-    // 9. Parity-verified exports via zondad Export Jobs: 9:16 MP4 (H.264 + AAC), static PNG, static PDF.
++    // 9. Parity-verified exports via zondad Export Jobs: 9:16 MP4 (H.264 + AAC), static PNG.
+     let mp4_start = client
+         .start_export(&ExportStartRequest {
+             project_dir: project_str.clone(),
+@@ -1371,7 +1441,7 @@
+ 
+     // Check golden PNG for the lossless Reel frame & verify decoded MP4 >= 32 dB vs frozen golden!
+     let reel_golden_name = format!("i1_reel_frame_{locale}_golden.png");
+-    verify_or_update_golden(&reel_golden_name, &qa_reel_clean_img, false);
++    verify_or_update_golden(&reel_golden_name, &qa_reel_clean_img, SLIDE_1_BACKGROUND, REEL_TEXT_TOP);
+     let reel_golden_path = repo_root()
+         .join("tests")
+         .join("snapshots")
+@@ -1403,7 +1473,7 @@
+         "timed MP4 Reel must animate video/captions over time ({locale})"
+     );
+ 
+-    // Exact same-process same-format parity: direct zonda-render offscreen Reel frame vs MCP render_frame QA PNG!
++    // Same-format parity: direct zonda-render offscreen Reel frame vs MCP render_frame QA PNG!
+     let offscreen_gpu = OffscreenGpu::new().expect("init offscreen gpu");
+     let mut offscreen_renderer = SceneRenderer::new();
+     offscreen_renderer.ensure_device(offscreen_gpu.device_key(), offscreen_gpu.device());
+@@ -1446,15 +1516,15 @@
+     let direct_reel_rgba = offscreen_gpu
+         .render_frame_rgba(&mut offscreen_renderer, &project_dir, &eval_reel_frame)
+         .expect("render direct offscreen reel frame");
+-    let reel_exact_parity = compare_rgba_images(&direct_reel_rgba, &qa_reel_clean_img)
+-        .expect("compare direct offscreen vs render_frame");
+-    assert_eq!(
+-        reel_exact_parity.max_channel_delta, 0,
+-        "same-format zonda-render offscreen Reel frame must match MCP render_frame pixel-for-pixel (max_delta={})",
+-        reel_exact_parity.max_channel_delta
++    assert_text_edge_parity(
++        &qa_reel_clean_img,
++        &direct_reel_rgba,
++        SLIDE_1_BACKGROUND,
++        REEL_TEXT_TOP,
++        "same-format zonda-render offscreen Reel frame vs MCP render_frame",
+     );
+ 
+-    // Export static multi-page 4:5 Carousel Deliverable to PNG + PDF via zondad Export Jobs.
++    // Export static multi-page 4:5 Carousel Deliverable to PNG via zondad Export Jobs.
+     let png_start = client
+         .start_export(&ExportStartRequest {
+             project_dir: project_str.clone(),
+@@ -1489,14 +1559,14 @@
+     assert_non_blank_image(&export_p1, "carousel p1");
+     assert_ne!(export_p0.pixels, export_p1.pixels);
+ 
+-    // Brand Kit Studio Ember colors must be visibly rendered via bound Core Variables!
++    // The headline colors must be visibly rendered via bound Core Variables!
+     assert!(
+         count_brand_ember_accent_pixels(&export_p0) >= 80,
+-        "carousel slide 1 ({locale}) must render Studio Ember Brand Kit primary crimson text"
++        "carousel slide 1 ({locale}) must render primary crimson text"
+     );
+     assert!(
+         count_brand_ember_accent_pixels(&export_p1) >= 80,
+-        "carousel slide 2 ({locale}) must render Studio Ember Brand Kit warm amber text"
++        "carousel slide 2 ({locale}) must render warm amber text"
+     );
+ 
+     // Exact pixel equality between zondad headless PNG export and MCP render_frame QA PNG!
+@@ -1555,30 +1625,25 @@
+     );
+ 
+     // Compare exported Carousel pages against committed PNG goldens.
+-    verify_or_update_golden(&format!("i1_carousel_p1_{locale}_golden.png"), &export_p0, false);
+-    verify_or_update_golden(&format!("i1_carousel_p2_{locale}_golden.png"), &export_p1, false);
++    verify_or_update_golden(&format!("i1_carousel_p1_{locale}_golden.png"), &export_p0, SLIDE_1_BACKGROUND, SLIDE_TEXT_TOP);
++    verify_or_update_golden(&format!("i1_carousel_p2_{locale}_golden.png"), &export_p1, SLIDE_2_BACKGROUND, SLIDE_TEXT_TOP);
+ 
+-    // Export static multi-page 4:5 Carousel Deliverable to PDF via zondad Export Jobs.
+-    let pdf_start = client
++    // PDF export is left out (#212): it is refused and writes nothing.
++    let pdf_name = format!("campaign-carousel-{locale}.pdf");
++    let refused = client
+         .start_export(&ExportStartRequest {
+             project_dir: project_str.clone(),
+             deliverable_id: "deliv-carousel".to_string(),
+             format: Some(ExportFormat::Pdf),
+-            output_name: Some(format!("campaign-carousel-{locale}.pdf")),
++            output_name: Some(pdf_name.clone()),
+         })
+         .await
+-        .expect("start carousel PDF export");
+-    let pdf_job = wait_for_export_completion(&mut ws, &project_str, &pdf_start.job.job_id).await;
+-    assert_eq!(
+-        pdf_job.progress.state,
+-        ExportJobState::Completed,
+-        "carousel PDF export ({locale}) failed: {:?}",
+-        pdf_job.progress.error
+-    );
+-    assert_eq!(pdf_job.output_paths.len(), 1);
+-    let pdf_bytes = fs::read(&pdf_job.output_paths[0]).expect("read exported PDF");
+-    let pdf_info = inspect_pdf_bytes(&pdf_bytes).expect("inspect valid PDF document");
+-    assert_eq!(pdf_info.page_count, 2);
++        .expect_err("PDF export must be refused");
++    assert!(
++        refused.to_string().contains("PDF export is not supported in this version"),
++        "carousel PDF export ({locale}) was refused for another reason: {refused}"
++    );
++    assert!(!project_dir.join(EXPORTS_DIR_NAME).join(&pdf_name).exists());
+ 
+     // Final non-destructive Smart Media integrity check after full lifecycle through export!
+     video_fp.assert_unchanged("full Campaign Pack lifecycle through export");

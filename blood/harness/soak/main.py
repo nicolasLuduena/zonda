@@ -13,7 +13,6 @@ from soak import soak
 parser = argparse.ArgumentParser(prog="run")
 parser.add_argument("what", choices=("check", "soak"))
 parser.add_argument("zondad", type=os.path.abspath, help="the Blood daemon")
-parser.add_argument("rust", type=os.path.abspath, help="the Rust daemon it runs (`replay/run build-rust` makes one)")
 parser.add_argument("--minutes", type=float, default=10)
 parser.add_argument("--projects", type=int, default=2)
 parser.add_argument("--seed", type=int, default=1)

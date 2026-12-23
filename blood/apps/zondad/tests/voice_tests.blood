@@ -260,7 +260,7 @@ test "AudioSynthRequest, AudioSynthResult, and AudioSynthDaemonRequest enforce s
 
     // AudioSynthResult validation & roundtrip.
     let res = AudioSynthResult {
-        job_id: "media-job-local-1",
+        job_id: "media-job-1",
         tool_id: "mock.tts.inline",
         asset_id: "gen-tts-1",
         relative_path: "assets/gen-tts-1.wav",
@@ -302,23 +302,23 @@ test "AudioSynthRequest, AudioSynthResult, and AudioSynthDaemonRequest enforce s
 // --- 2. URL path voice_id validation & dot segment guard ---
 
 test "validate_url_path_voice_id rejects traversal/control/delimiters and percent-encodes safe extras" {
-    assert (try validate_url_path_voice_id(.None)).is_err()
-    assert (try validate_url_path_voice_id(.Some(""))).is_err()
+    assert (try zonda.https_client.validate_url_path_voice_id(.None)).is_err()
+    assert (try zonda.https_client.validate_url_path_voice_id(.Some(""))).is_err()
     for bad in [
         ".", "..", "a..b", "$${secret:key}", "a/b", "a\\b", "a?x=1", "a#frag",
         "a%20b", "user@host", "{id}", "a}b", "a b", "a\tb", "a\nb", "a\0b",
         "a\x7fb", "voix-é", std.text.repeat("v", MAX_AUDIO_SYNTH_VOICE_ID_BYTES + 1),
     ] {
-        assert (try validate_url_path_voice_id(.Some(bad.clone()))).is_err()
+        assert (try zonda.https_client.validate_url_path_voice_id(.Some(bad.clone()))).is_err()
     }
-    assert validate_url_path_voice_id(.Some("voice.v2_en-US~1"))? == "voice.v2_en-US~1"
-    assert validate_url_path_voice_id(.Some("studio:en+hq!"))? == "studio%3Aen%2Bhq%21"
+    assert zonda.https_client.validate_url_path_voice_id(.Some("voice.v2_en-US~1"))? == "voice.v2_en-US~1"
+    assert zonda.https_client.validate_url_path_voice_id(.Some("studio:en+hq!"))? == "studio%3Aen%2Bhq%21"
 
-    assert (try validate_no_dot_url_path_segments("https://api.example.com/v1/tts/.")).is_err()
-    assert (try validate_no_dot_url_path_segments("https://api.example.com/v1/./tts")).is_err()
-    assert (try validate_no_dot_url_path_segments("https://api.example.com/v1/../tts")).is_err()
-    validate_no_dot_url_path_segments("https://api.example.com/v1/tts/voice.v2")?
-    validate_no_dot_url_path_segments("https://api.example.com/v1/tts/voice?dot=..")?
+    assert (try zonda.https_client.validate_no_dot_url_path_segments("https://api.example.com/v1/tts/.")).is_err()
+    assert (try zonda.https_client.validate_no_dot_url_path_segments("https://api.example.com/v1/./tts")).is_err()
+    assert (try zonda.https_client.validate_no_dot_url_path_segments("https://api.example.com/v1/../tts")).is_err()
+    zonda.https_client.validate_no_dot_url_path_segments("https://api.example.com/v1/tts/voice.v2")?
+    zonda.https_client.validate_no_dot_url_path_segments("https://api.example.com/v1/tts/voice?dot=..")?
 }
 
 // --- 3. Error sanitization & secret redaction ---
@@ -501,7 +501,7 @@ test "read_copy_doc_for_synth rejects traversal, symlinks, FIFOs, oversized, bla
     }
 }
 
-test "plan_voice_call resolves subprocess vs HttpAsync tools and refuses invalid targets early" {
+test "plan_voice_call finds the tool and refuses invalid targets early" {
     provide { std.sys.Host } {
         let td = std.test.TempDir.with_prefix("zondad_voice_plan_")?
         defer std.test.TempDir.close_quiet(move td)
@@ -516,23 +516,23 @@ test "plan_voice_call resolves subprocess vs HttpAsync tools and refuses invalid
         put_text(std.path.join(cfg, "plugins/sub_a.json"), sub_a.to_json_str())?
         put_text(std.path.join(cfg, "plugins/img.json"), img.to_json_str())?
 
-        let folders = PluginFolders {}
+        let settings = PlanSettings { folders: PluginFolders {}, policy: zonda.tools.HttpEndpointPolicy.strict() }
         // Auto-selects lexicographically first audio_synth tool (`a.tts.sub`).
         let auto_body = "{\"project_dir\":\"${dir}\",\"config_dir\":\"${cfg}\",\"request\":{\"text\":\"hi\",\"language\":\"en\"}}"
-        let plan1 = plan_voice_call(std.bytes.of_str(auto_body), folders, .None, zonda.tools.HttpEndpointPolicy.strict())
+        let plan1 = plan_voice_call(std.bytes.of_str(auto_body), settings)
         assert plan1 is .Start(MediaJobSpec { tool: zonda.tools.MediaToolManifest { id: "a.tts.sub", .. }, .. })
 
         // Wrong tool kind -> 400.
         let wrong_body = "{\"project_dir\":\"${dir}\",\"config_dir\":\"${cfg}\",\"request\":{\"text\":\"hi\",\"language\":\"en\",\"tool_id\":\"test.image\"}}"
-        assert plan_voice_call(std.bytes.of_str(wrong_body), folders, .None, zonda.tools.HttpEndpointPolicy.strict()) is .Refuse(Reply { status: 400, .. })
+        assert plan_voice_call(std.bytes.of_str(wrong_body), settings) is .Refuse(Reply { status: 400, .. })
 
         // Unknown tool -> 404.
         let missing_body = "{\"project_dir\":\"${dir}\",\"config_dir\":\"${cfg}\",\"request\":{\"text\":\"hi\",\"language\":\"en\",\"tool_id\":\"no.such.tool\"}}"
-        assert plan_voice_call(std.bytes.of_str(missing_body), folders, .None, zonda.tools.HttpEndpointPolicy.strict()) is .Refuse(Reply { status: 404, .. })
+        assert plan_voice_call(std.bytes.of_str(missing_body), settings) is .Refuse(Reply { status: 404, .. })
 
         // Static composition -> 400.
         let static_body = "{\"project_dir\":\"${dir}\",\"config_dir\":\"${cfg}\",\"request\":{\"text\":\"hi\",\"language\":\"en\",\"tool_id\":\"a.tts.sub\",\"deliverable_id\":\"deliv-static\"}}"
-        assert plan_voice_call(std.bytes.of_str(static_body), folders, .None, zonda.tools.HttpEndpointPolicy.strict()) is .Refuse(Reply { status: 400, .. })
+        assert plan_voice_call(std.bytes.of_str(static_body), settings) is .Refuse(Reply { status: 400, .. })
     }
 }
 
@@ -596,7 +596,7 @@ fn run_voice_scenario(
     let expects = tx_status != ""
     let ((outcome, voice_outcome), asked) = scope {
         let server = fork { if expects { stand_in(listener, tx_status, tx_body) } else { "" } }
-        let pair = run_media_job_full(spec, RustSide { port, addr: std.sys.SocketAddr.localhost(port), token: std.text.repeat("ab", 32) }, lock, || false, |_v: f32| ())
+        let pair = run_media_job_full(spec, OwnDoor { port, addr: std.sys.SocketAddr.localhost(port), token: std.text.repeat("ab", 32) }, lock, || false, |_v: f32| ())
         (pair, std.tasks.Task.join_ok(move server))
     }
     let assets = count_files(std.path.join(project, "assets"))
@@ -621,8 +621,8 @@ test "voiceover job synthesizes WAV, probes exact ticks, imports, places AudioTr
             td.path(), "good", WAV_TOOL_SCRIPT, ["{output_path}", "500"],
             req, .None, "Say ${VOICE_TEST_SECRET}", "200 OK", tx_reply,
         )?
-        let .Succeeded { asset_id, relative_path, revision } = run.outcome else { assert false; return }
-        assert revision == 2 && relative_path == "assets/${asset_id}.wav"
+        let .Succeeded { asset_id, relative_path, .. } = run.outcome else { assert false; return }
+        assert relative_path == "assets/${asset_id}.wav"
         assert run.assets == 1 && run.left_cache == 0
         assert run.asked.contains("\"add_smart_media\"") && run.asked.contains("\"add_audio_track\"")
         assert run.asked.contains("audio-voiceover-1") && run.asked.contains("Voiceover (ja)")
@@ -632,7 +632,7 @@ test "voiceover job synthesizes WAV, probes exact ticks, imports, places AudioTr
         assert cur.u64_or("base_revision", 0)? == 1 && cur.u64_or("revision", 0)? == 2
         let res_raw = std.text.from_utf8_slice(cur.field("result")?.raw()?)?
         let parsed = decode_test_audio_synth_result(std.bytes.of_str(res_raw))?
-        assert parsed.job_id == "media-job-local-1"
+        assert parsed.job_id == "media-job-1"
         assert parsed.duration_ticks == zonda.time.Ticks.from_millis(500)?
         assert parsed.deliverable_id == .Some("deliv-video")
         assert parsed.composition_id == .Some("comp-video")
@@ -657,7 +657,7 @@ test "voiceover job with Copy Doc stages text_file_path and records source_copy_
             td.path(), "copy", WAV_TOOL_SCRIPT, ["{output_path}", "600", "{text_file_path}", "Hola"],
             req, .Some("docs/es/locucion.md"), "# Guion\n\nHola desde Zonda!\n", "200 OK", tx_reply,
         )?
-        assert run.outcome is .Succeeded { revision: 3, .. }
+        assert run.outcome is .Succeeded { .. }
         assert run.asked.contains("\"source_copy_doc_path\":\"docs/es/locucion.md\"")
         assert run.asked.contains("track-es")
         assert run.assets == 1 && run.left_cache == 0
@@ -718,14 +718,14 @@ test "corrupt WAV, timeline overflow, refused tx, and symlink/FIFO outputs fail 
 
 // --- 7. Provenance race repair, uncertain commit recovery, delete guards, and error wording ---
 
-/// Stands in for the Rust daemon for voice commits: `mode` selects a normal answer, an injected
+/// Stands in for our own front door for voice commits: `mode` selects a normal answer, an injected
 /// provenance race, or a lost/malformed answer after committing.
 fn serve_voice_tx(
     listener: std.os.Fd,
     project: str,
     turn: std.sync.Channel<()>,
     picture: zonda.doc.SmartMedia,
-    rust_id: str,
+    other_id: str,
     requests: u64,
     mode: str,
 ) -> u64 needs { std.sys.Fs, std.sys.Net } {
@@ -740,7 +740,7 @@ fn serve_voice_tx(
             if n == 0 { break }
             if start < rx.len() && (try std.json.Cursor.new(rx.view_range(start, rx.len())).raw()).is_ok() { break }
         }
-        if served == 0 && mode == "race" { let _ = rust_job_ends(project, turn, picture, rust_id) }
+        if served == 0 && mode == "race" { let _ = other_edit(project, turn, picture, other_id) }
         let tx: Option<zonda.proto.Transaction> = try { zonda.proto.Transaction.from_json_bytes(std.json.Cursor.new(rx.view_range(start, rx.len())).field("transaction")?.raw()?)? }
         let answer = match tx { .Some(tx) => commit_alone(project, turn, |_store: zonda.engine.ProjectStore| tx.clone()), .None => "" }
         if served == 0 && mode == "lost500" {
@@ -823,8 +823,8 @@ fn run_voice_against_server(
     defer { std.sys.Net.close(move listener) ?? () }
     let port = std.sys.Net.local_port(listener)?
     let ((outcome, voice_outcome), served) = scope {
-        let server = fork { serve_voice_tx(listener, project.clone(), turn, picture, "rust-between", requests, mode) }
-        let pair = run_media_job_full(spec, RustSide { port, addr: std.sys.SocketAddr.localhost(port), token: std.text.repeat("ab", 32) }, lock, || false, |_v: f32| ())
+        let server = fork { serve_voice_tx(listener, project.clone(), turn, picture, "between", requests, mode) }
+        let pair = run_media_job_full(spec, OwnDoor { port, addr: std.sys.SocketAddr.localhost(port), token: std.text.repeat("ab", 32) }, lock, || false, |_v: f32| ())
         (pair, std.tasks.Task.join_ok(move server))
     }
     VoiceHttpRun { outcome, voice_outcome, project, served }
@@ -842,7 +842,7 @@ test "voice commits detect and repair provenance overwritten between read and tr
         let record = provenance_of(after)?
         assert after.media.len() == 2
         assert record.entries.len() == 2
-        assert record.entries.contains("rust-between")
+        assert record.entries.contains("between")
         for id in after.media.keys_view() { assert record.entries.contains(id) }
     }
 }
@@ -880,39 +880,32 @@ fn voice_spec_for(project: str) -> MediaJobSpec {
     }
 }
 
-test "voice jobs refuse to start while a project is being deleted and follow active projects" {
+test "a voice is made in no project that is being deleted, and is told to whom asked when it is done" {
     provide { std.sys.Host } {
-        let f = job_front()?
-        asks_delete(mut f, 0, "/p")
-        f.clients.push(Client {
-            conn: http.Conn.open(LIMITS, 0),
-            stage: .Waiting,
-            request: .Some(post_request(VOICE_SYNTH_PATH, "{}")),
-        })
-        f.voice_planned(1, .Start(voice_spec_for("/p")))
-        assert f.media.queue.is_empty() && f.media.store.occupied().is_empty()
-        let reply = std.text.from_utf8_slice(f.clients[1].conn.tx.view_of()) ?? ""
-        assert reply.contains("409") && reply.contains("project `/p` is being deleted")
-
-        let f2 = job_front()?
-        let listener = std.sys.Net.listen(.V4 { ip: std.sys.Ipv4Addr.LOCALHOST, port: 0 }, std.sys.ListenOptions {})?
+        let listener = any_port()?
         defer { std.sys.Net.close(move listener) ?? () }
-        f2.port = std.sys.Net.local_port(listener)?
-        f2.clients.push(Client {
-            conn: http.Conn.open(LIMITS, 0),
-            stage: .Waiting,
-            request: .Some(post_request(VOICE_SYNTH_PATH, "{}")),
-        })
-        f2.voice_planned(0, .Start(voice_spec_for("/q")))
-        assert f2.media.store.active_in("/q")
-        assert f2.media.queue.len() == 1
-        assert f2.clients[0].request is .None
-        let followed = for feed in f2.feeds {
-            if feed.project is .Some(p) && p == "/q" { break true }
-        } else { false }
-        assert followed
-        f2.job_ended(1, .Cancelled)
-        assert !f2.media.store.active_in("/q")
+        let f = job_front()?
+        f.edits.deleting.push(("/p", 7))
+        let i = f.new_client(listener)?
+        f.media_planned(i, .Start(voice_spec_for("/p")))
+        f.settle(i)
+        assert f.media.queue.is_empty() && f.media.store.occupied().is_empty()
+        let refused = sent_to(listener)?
+        assert refused.starts_with("HTTP/1.1 409 ") && refused.contains("project `/p` is being deleted")
+
+        // The user's programs hear of the change too, and agents only of the audio.
+        let made = "{\"result\":{\"asset_id\":\"a\"},\"diff\":{\"revision\":4}}"
+        for by_agent in [false, true] {
+            let g = job_front()?
+            let who = g.new_client(listener)?
+            if by_agent { g.start_agent_job(who, "9", voice_spec_for("/q"), true) } else { g.media_planned(who, .Start(voice_spec_for("/q"))) }
+            assert g.media.store.active_in("/q") && g.media.queue.len() == 1 && g.media.waiting.is_empty()
+            g.job_ended(1, .Succeeded { asset_id: "a", relative_path: "assets/a.wav", made: .Nothing }, g.media.queue[0].caller, .Some(.Ok { json: made.clone() }))
+            assert !g.media.store.active_in("/q")
+            let told = sent_to(listener)?
+            assert told.starts_with("HTTP/1.1 200 ") && told.contains("\"revision\":4") != by_agent
+            if by_agent { assert told.contains("\"id\":9") && told.contains("\"structuredContent\":{\"asset_id\":\"a\"}") }
+        }
     }
 }
 

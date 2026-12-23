@@ -48,8 +48,7 @@ def read_project(folder):
         return json.load(f)
 
 
-# The commands. Blood's engine has all but `replace` and `reload`, which wait for `zonda.engine` to restore
-# snapshots. A transaction with one of those goes to the Rust daemon whole.
+# The commands.
 
 def split(track, clip, at, new):
     return {"type": "split_clip", "composition_id": "c", "track_id": track, "clip_id": clip, "split_at": at, "new_clip_id": new}

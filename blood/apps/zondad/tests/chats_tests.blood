@@ -1,5 +1,5 @@
 /// Whole chats, with `host_chats` as the daemon runs it and agents that are shell scripts. They
-/// cover what `crates/zondad/tests` cannot, because it runs the Rust daemon beside this one: the
+/// cover what `crates/zondad/tests` cannot, because it knows features that this version lacks: the
 /// skills and languages of `acp_context_injection_and_reload.rs` without its brand kits, and
 /// `set_config_mid_turn_scrubs_active_session_secret_after_disable_and_rotation` without external
 /// MCP servers. The rest is a quick form of what those tests check with real daemons.
@@ -50,7 +50,7 @@ struct Talk {
 fn Talk.listen(mut t: Talk) fails { Failure } {
     let .Ok(news) = t.done.recv_timeout(PATIENCE_NS) else { fail Failure { message: "nothing happens. Events: ${std.text.join(t.events, "\n")}" } }
     match move news {
-        .Answered { who, reply, .. } | .Tooled { who, reply } => t.answers.push(Heard { who, status: reply.status, body: reply.body.clone() }),
+        .Answered { who, reply, .. } => t.answers.push(Heard { who, status: reply.status, body: reply.body.clone() }),
         .ChatEvent { event, .. } => t.events.push(event),
         .ChatTurn { change, .. } => t.turns += change,
         .ChatsEnded => t.ended = true,
@@ -100,11 +100,9 @@ fn Talk.prompt(mut t: Talk, thread: str, text: str) -> Heard fails { Failure } {
 
 fn Talk.read(mut t: Talk, thread: str) -> str fails { Failure } { t.ask(GET_PATH, ",\"thread_id\":${quoted(thread)}")?.body }
 
-/// Calls a tool as the agent with `token` does.
-fn Talk.use_tool(mut t: Talk, token: str, body: str) -> Heard fails { Failure } {
-    t.asked += 1
-    let _ = t.jobs.send(.Tool { who: t.asked, token: token.clone(), request: post_request(MCP_PATH, body) })
-    t.answer(t.asked)?
+/// The project that the agent with `token` may use tools in, or `""` when nobody has that token.
+fn Talk.owner_of(t: Talk, token: str) -> str {
+    match t.chats.with({ mut c => c.caller(token) }) { .Some(.Agent { project, .. }) => project, _ => "" }
 }
 
 fn Talk.file(t: Talk, thread: str) -> str { "${t.project}/.zonda/chats/${thread}.json" }
@@ -161,7 +159,7 @@ fn Scene.play(s: Scene, mut t: Talk) needs { std.sys.Clock, std.sys.Fs } fails {
 }
 
 /// Plays `scene` with the chats of a daemon that has one project in a new folder, and then closes them.
-fn with_chats(scene: Scene) needs { std.sys.Clock, std.sys.Env, std.sys.Fs, std.sys.Net, std.sys.Poll, std.sys.Process, std.sys.Random, std.sys.Stdio, std.tasks.Tasks } fails { Failure, std.sys.IoError, zonda.doc.DocError } {
+fn with_chats(scene: Scene) needs { std.sys.Clock, std.sys.Env, std.sys.Fs, std.sys.Poll, std.sys.Process, std.sys.Random, std.sys.Stdio, std.tasks.Tasks } fails { Failure, std.sys.IoError, zonda.doc.DocError } {
     let folder = std.test.TempDir.new_in("/tmp", "zonda-chats-")?
     defer std.test.TempDir.close_quiet(move folder)
     let project = "${std.sys.Fs.resolve(folder.path())?}/project"
@@ -176,7 +174,7 @@ fn with_chats(scene: Scene) needs { std.sys.Clock, std.sys.Env, std.sys.Fs, std.
     let chats = std.sync.Mutex.new(Chats.new())
     defer { Chats.release(std.sync.Mutex.into_inner(move chats)) }
     let outcome = scope {
-        let host = fork { host_chats(chats, done, waker, RustSide { port: 1, addr: std.sys.SocketAddr.localhost(1), token: "" }, 1, "", jobs) }
+        let host = fork { host_chats(chats, done, waker, 1, "", jobs) }
         let talk = Talk { chats, jobs, done, project, config: "${folder.path()}/config" }
         let said: Option<str> = try { scene.play(mut talk)?; .None } catch {
             Failure { message } => .Some(message),
@@ -607,43 +605,7 @@ fn play_unsaved(mut t: Talk) needs { std.sys.Fs } fails { Failure, std.sys.IoErr
 
 // ---- What an agent's token opens ----
 
-fn tool_text(name: str, args: str) -> str { "{\"jsonrpc\":\"2.0\",\"id\":1,\"method\":\"tools/call\",\"params\":{\"name\":\"${name}\",\"arguments\":${args}}}" }
-
-test "an agent's token opens its own project only" {
-    provide { Machine } {
-        let folder = std.test.TempDir.new_in("/tmp", "zonda-scope-")?
-        defer std.test.TempDir.close_quiet(move folder)
-        let root = std.sys.Fs.resolve(folder.path())?
-        std.sys.Fs.make_dir_all("${root}/own")?
-        std.sys.Fs.make_dir_all("${root}/other")?
-        std.sys.write_text("${root}/own/clip.mp4", "")?
-        std.sys.write_text("${root}/other/clip.mp4", "")?
-        let own = "${root}/own"
-
-        let plain = tool_call(std.bytes.of_str(tool_text("get_project", "{}")), own)?
-        assert plain.body.contains("\"project_dir\":${quoted(own)}")
-        let elsewhere = try tool_call(std.bytes.of_str(tool_text("get_project", "{\"project_dir\":\"${root}/other\"}")), own)
-        assert elsewhere is .Err(.Tool { message }) && message.contains("scoped strictly")
-        // Of two folders the last one counts, here and for the Rust daemon.
-        let twice = try tool_call(std.bytes.of_str(tool_text("get_project", "{\"project_dir\":${quoted(own)},\"project_dir\":\"${root}/other\"}")), own)
-        assert twice is .Err(_)
-        let up = try tool_call(std.bytes.of_str(tool_text("get_project", "{\"project_dir\":\"${root}/own/../other\"}")), own)
-        assert up is .Err(_)
-        assert (try tool_call(std.bytes.of_str(tool_text("import_media", "{\"source_path\":\"${root}/own/clip.mp4\"}")), own)) is .Ok(_)
-        assert (try tool_call(std.bytes.of_str(tool_text("import_media", "{\"source_path\":\"${root}/other/clip.mp4\"}")), own)) is .Err(_)
-        assert (try tool_call(std.bytes.of_str(tool_text("import_media", "{\"source_path\":\"clip.mp4\"}")), own)) is .Err(_)
-        assert (try tool_call(std.bytes.of_str(tool_text("delete_project", "{\"project_dir\":${quoted(own)}}")), own)) is .Err(_)
-        // The person may do all of it.
-        assert tool_call(std.bytes.of_str(tool_text("get_project", "{\"project_dir\":\"${root}/other\"}")), "")?.body.contains("/other")
-
-        assert is_plain_tool_call("", std.bytes.of_str(tool_text("get_project", "{}")))
-        assert !is_plain_tool_call("", std.bytes.of_str(tool_text("delete_project", "{}")))
-        assert !is_plain_tool_call("", b"{\"method\":\"tools/call\",\"params\":{\"name\":\"\\u0064elete_project\"}}")
-        assert !is_plain_tool_call("token", std.bytes.of_str(tool_text("get_project", "{}")))
-    }
-}
-
-test "an agent's token is good while its chat is open" {
+test "an agent's token opens its project while its chat is open" {
     provide { Machine, std.tasks.PoolTasks } { with_chats(.Token)? }
 }
 
@@ -656,11 +618,20 @@ fn play_token(mut t: Talk) needs { std.sys.Fs } fails { Failure, std.sys.IoError
     let given = std.sys.Fs.read_text("${folder}/heard")?.split("Bearer ")
     sure(given.len() == 2, "the agent got a token")?
     let token = given[1].split("\"")[0].clone()
-    let abroad = tool_text("get_project", "{\"project_dir\":\"/\"}")
-    t.use_tool("made-up", abroad)?.is(401, "token")?
-    t.use_tool(token, abroad)?.is(200, "scoped strictly")?
+    sure(t.owner_of("made-up") == "", "only its token opens the project")?
+    sure(t.owner_of(token) == t.project, "the token opens the agent's project")?
     t.ask(CLOSE_PATH, ",\"thread_id\":\"chat\"")?.is(200, "\"closed\":true")?
-    t.use_tool(token, abroad)?.is(401, "token")?
+    sure(t.owner_of(token) == "", "the token is worth nothing any more")?
+}
+
+/// `object` with `name` set to `value`.
+fn with_field(object: std.json.Value, name: str, value: std.json.Value) -> std.json.Value {
+    let made = std.json.object()
+    if object is .Object { keys, values } {
+        for i in 0..keys.len() { if keys[i] != name { made.push(keys[i], values[i]) } }
+    }
+    made.push(name, value)
+    made.finish()
 }
 
 // ---- Skills and languages (`acp_context_injection_and_reload.rs`) ----

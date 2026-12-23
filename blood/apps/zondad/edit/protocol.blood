@@ -12,8 +12,8 @@ fn EditBody.text(b: EditBody, name: str) -> str { b.texts.get_cloned(name) ?? ""
 const TRANSACTION: str = "transaction"
 
 /// A request body as text, within the limits on its size and depth.
-fn bounded_text(body: [u8]) -> str fails { EditError } {
-    if body.len > MAX_BODY { fail EditError.Proto(.PayloadTooLarge { actual: body.len, max: MAX_BODY }) }
+fn bounded_text(body: [u8], limit: u64 = MAX_BODY) -> str fails { EditError } {
+    if body.len > limit { fail EditError.Proto(.PayloadTooLarge { actual: body.len, max: limit }) }
     try { zonda.doc.validate_json_depth(body, zonda.proto.DEFAULT_MAX_PROTO_JSON_DEPTH)? } catch {
         e => fail EditError.Doc(e),
     }
@@ -22,19 +22,22 @@ fn bounded_text(body: [u8]) -> str fails { EditError } {
 
 /// Reads a JSON object that has every field of `required`, may have those of `optional`, and no
 /// others (`decode_bounded_json`).
-fn read_edit_body(body: [u8], required: Vec<str>, optional: Vec<str>) -> EditBody fails { EditError } {
-    let text = bounded_text(body)?
+fn read_edit_body(body: [u8], required: Vec<str>, optional: Vec<str>, limit: u64 = MAX_BODY) -> EditBody fails { EditError } {
+    let text = bounded_text(body, limit)?
     let found = try { read_fields(text, required, optional)? } catch { e => fail bad_json(e) }
     let transaction: Option<zonda.proto.Transaction> = .None
     if found.texts.remove(TRANSACTION) is .Some(raw) {
         // The size and depth of the whole body are within the limits, so these are too.
-        transaction = .Some(try { zonda.proto.Transaction.from_json_bytes(std.bytes.of_str(raw))? } catch {
+        transaction = .Some(try { zonda.proto.Transaction.from_json_bytes_with_limits(std.bytes.of_str(raw), tx_limits(limit))? } catch {
             zonda.proto.ProtoError.MalformedJson { detail, .. } => fail EditError.Refused { status: 400, message: "malformed JSON payload: ${detail}" },
             e => fail EditError.Proto(e),
         })
     }
     EditBody { texts: found.texts, transaction }
 }
+
+/// The limits on a transaction inside a body of at most `limit` bytes.
+fn tx_limits(limit: u64) -> zonda.proto.ProtoParseLimits { zonda.proto.ProtoParseLimits { max_bytes: limit } }
 
 fn bad_json(e: zonda.doc.DocError) -> EditError {
     let detail = match e { .MalformedJson { detail, .. } => detail, other => other.message() }
@@ -164,7 +167,7 @@ pub struct Change {
     /// Events sent to every follower, such as `ProjectsListUpdated` and `SwitchProjectRequested`.
     broadcast: Vec<str> = [],
     everywhere: bool = false,
-    /// The project folder moved away; the loop drops its cached standing and session.
+    /// The project folder moved away; the loop drops its session.
     forget_project: bool = false,
 }
 
@@ -185,7 +188,7 @@ pub fn Change.project_events(project: str, events: Vec<str>) -> Change {
 }
 
 /// Events for every follower after a Project folder moved into trash. The event loop also
-/// forgets the Project's cached standing and session so no worker writes through the old path.
+/// forgets the Project's session so no worker writes through the old path.
 pub fn Change.project_deleted(project: str, events: Vec<str>) -> Change {
     Change { project: project.clone(), base: 0, revision: 0, event: "", broadcast: events.clone(), everywhere: true, forget_project: true }
 }

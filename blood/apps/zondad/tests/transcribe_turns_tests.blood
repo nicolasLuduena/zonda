@@ -1,0 +1,461 @@
+// What the project's queue does around a transcription, a deletion and an agent's turn, with the real
+// workers and a stand-in for Whisper that listens until a test lets it go.
+namespace zondad
+
+const SLOW_WHISPER: str = r#"
+import os, sys, time
+gate = sys.argv[2]
+open(f"{gate}/started-{os.getpid()}", "w").close()
+while not os.path.exists(f"{gate}/go"): time.sleep(0.005)
+print('{"result":{"language":"en"},"transcription":[{"offsets":{"from":100,"to":500},"text":" Hallo "},{"offsets":{"from":600,"to":1000},"text":" Welt "}]}')
+"#
+
+/// The event loop's side of the workers, and what they answered.
+struct ListenStage {
+    edits: view std.sync.Channel<EditJob>,
+    transcripts: view std.sync.Channel<TranscriptJob>,
+    stop: view std.sync.Channel<()>,
+    done: view std.sync.Channel<Done>,
+    cancel: view std.sync.Shared<std.sync.Atomic<u8>>,
+    chats: view std.sync.Mutex<Chats>,
+    root: str,
+    answers: Vec<(u64, Reply)> = [],
+}
+
+/// Does one round of the loop: hands out work, and takes in the next result there is.
+fn ListenStage.round(mut s: ListenStage, mut f: Front) needs { std.sys.Clock, std.sys.Net, std.sys.Poll } fails { Failure } {
+    f.give_edits(s.edits)
+    let given = std.mem.take(mut f.transcript_jobs)
+    for job in move given { let _ = s.transcripts.send(move job) }
+    let .Ok(result) = s.done.recv_timeout(PATIENCE_NS) else { fail Failure { message: "no worker finishes anything" } }
+    match result {
+        .Edited { done } if done.transcription is .None => s.answers.push((done.who, done.reply.clone())),
+        .Heard { work, heard: .Err(e), .. } => s.answers.push((work.who, transcript_refusal(work.tool, e))),
+        _ => (),
+    }
+    f.finished(move result, s.cancel)
+}
+
+fn ListenStage.answered(s: ListenStage, who: u64) -> Option<Reply> {
+    for (whose, reply) in s.answers { if whose == who { return .Some(reply.clone()) } }
+    .None
+}
+
+fn ListenStage.wait(mut s: ListenStage, mut f: Front, who: u64) -> Reply needs { std.sys.Clock, std.sys.Net, std.sys.Poll } fails { Failure } {
+    loop {
+        if s.answered(who) is .Some(reply) { return reply }
+        s.round(mut f)?
+    }
+}
+
+/// Puts a request in the queue of `project`, and answers who waits for it.
+fn ask(mut f: Front, project: str, move request: Request, tool: Option<ToolCall> = .None) -> u64 needs { std.sys.Net, std.sys.Poll } {
+    let i = f.clients.len()
+    f.clients.push(Client { conn: http.Conn.open(LIMITS, 0), stage: .Waiting, serial: 5, request: .Some(move request), tool: tool.clone() })
+    f.place(i, project)
+    f.name(i)
+}
+
+fn ask_tool(mut f: Front, project: str, tool: str, args: str, caller: Caller) -> u64 needs { std.sys.Fs, std.sys.Net, std.sys.Poll } fails { Failure } {
+    let text = call_text(tool, args)
+    let call = match sort_call(std.bytes.of_str(text), caller, no_settings()) {
+        .Queued { call, .. } => call,
+        .Answered { reply } => fail Failure { message: reply.body },
+        _ => fail Failure { message: "`${tool}` is not for the queue" },
+    }
+    ask(mut f, project, posted(MCP_PATH, text), .Some(call))
+}
+
+fn titled(mut f: Front, project: str, title: str) -> u64 needs { std.sys.Net, std.sys.Poll } {
+    ask(mut f, project, posted("/v1/projects/tx", "{\"project_dir\":${quoted(project)},\"transaction\":${title_change(title)}}"))
+}
+
+fn title_change(title: str) -> str { "{\"label\":\"Title\",\"commands\":[{\"type\":\"set_project_title\",\"title\":${quoted(title)}}]}" }
+
+/// A project that has the slow stand-in for Whisper, whose gate is `<root>/<name>-gate`.
+fn ListenStage.project(s: ListenStage, name: str) -> str needs { std.sys.Fs } fails { EditError, std.sys.IoError } {
+    let folder = timed_project(s.root, name)?
+    write_silence("${folder}/sound.wav")?
+    std.sys.Fs.make_dir_all(s.gate(name))?
+    std.sys.Fs.make_dir_all(std.path.join(folder, "plugins"))?
+    std.sys.write_text(std.path.join(folder, "plugins/slow.json"),
+        "{\"schema_version\":1,\"id\":\"slow.whisper\",\"name\":\"Slow\",\"version\":\"1.0.0\",\"kind\":\"transcribe\",\"binary\":\"${PYTHON}\",\"args_template\":[${quoted(s.script())},\"{audio_path}\",${quoted(s.gate(name))}],\"timeout_ms\":60000,\"max_output_bytes\":65536,\"output_format\":\"whisper_json\",\"default_model_path\":null}")?
+    folder
+}
+
+fn ListenStage.gate(s: ListenStage, name: str) -> str { "${s.root}/${name}-gate" }
+fn ListenStage.script(s: ListenStage) -> str { "${s.root}/whisper.py" }
+fn ListenStage.let_go(s: ListenStage, name: str) needs { std.sys.Fs } fails { std.sys.IoError } { std.sys.write_text("${s.gate(name)}/go", "")? }
+
+/// The process that listens for project `name`, or 0.
+fn ListenStage.listener(s: ListenStage, name: str) -> u64 needs { std.sys.Fs } fails { std.sys.IoError } {
+    for entry in std.sys.Fs.list(s.gate(name))? {
+        if entry.name.starts_with("started-") { return std.num.parse_u64(entry.name["started-".len()..entry.name.len()]) ?? 0 }
+    }
+    0
+}
+
+/// Asks for a transcription, and goes on until its program listens.
+fn ListenStage.begin(mut s: ListenStage, mut f: Front, project: str, name: str, caller: Option<Caller>, fields: str = "") -> u64 needs { std.sys.Clock, std.sys.Fs, std.sys.Net, std.sys.Poll } fails { Failure, std.sys.IoError } {
+    let about = "\"composition_id\":\"c\",\"language\":\"en\",\"source_path\":${quoted("${project}/sound.wav")},\"tool_id\":\"slow.whisper\"${fields}"
+    let who = match caller {
+        .Some(agent) => ask_tool(mut f, project, "transcribe_media", "{\"project_dir\":${quoted(project)},${about}}", agent)?,
+        .None => ask(mut f, project, posted(TRANSCRIBE_PATH, "{\"project_dir\":${quoted(project)},${about}}")),
+    }
+    s.round(mut f)?
+    if s.answered(who) is .Some(reply) { fail Failure { message: reply.body } }
+    let given = std.mem.take(mut f.transcript_jobs)
+    for job in move given { let _ = s.transcripts.send(move job) }
+    let limit = std.sys.Clock.now() + PATIENCE_NS
+    while s.listener(name)? == 0 {
+        if std.sys.Clock.now() > limit { fail Failure { message: "nobody listens for ${name}" } }
+        std.sys.Clock.sleep(std.time.millis(5))
+    }
+    who
+}
+
+/// Half a second of silence.
+fn write_silence(path: str) needs { std.sys.Fs } fails { std.sys.IoError } {
+    let size: u32 = 16_000
+    let b = std.bytes.Bytes.new()
+    b.push_str("RIFF")
+    b.push_u32_le(36 + size)
+    b.push_str("WAVEfmt ")
+    b.push_u32_le(16)
+    b.push_u16_le(1)
+    b.push_u16_le(1)
+    b.push_u32_le(16_000)
+    b.push_u32_le(32_000)
+    b.push_u16_le(2)
+    b.push_u16_le(16)
+    b.push_str("data")
+    b.push_u32_le(size)
+    for _ in 0..size { b.push_byte(0) }
+    std.sys.Fs.write(path, std.bytes.Bytes.into_vec(move b))?
+}
+
+/// What a test does with a [[ListenStage]]. A closure cannot run beside a task.
+@derive(Copy)
+enum Act { Same_project, Fifth_project, Changed_meanwhile, Stopped, Unchanged_turn, Turn_of_captions }
+
+fn Act.play(a: Act, mut s: ListenStage, mut f: Front) needs { std.sys.Clock, std.sys.Fs, std.sys.Net, std.sys.Poll, std.sys.Process, std.sys.Stdio } fails { Failure, EditError, std.sys.IoError } {
+    match a {
+        .Same_project => play_same_project(mut s, mut f)?,
+        .Fifth_project => play_fifth_project(mut s, mut f)?,
+        .Changed_meanwhile => play_changed_meanwhile(mut s, mut f)?,
+        .Stopped => play_stopped(mut s, mut f)?,
+        .Unchanged_turn => play_unchanged_turn(mut s, mut f)?,
+        .Turn_of_captions => play_turn_of_captions(mut s, mut f)?,
+    }
+}
+
+fn on_stage(act: Act) needs {
+    std.sys.Clock, std.sys.Env, std.sys.Fs, std.sys.Net, std.sys.Poll, std.sys.Process, std.sys.Random, std.sys.Stdio, std.tasks.Tasks,
+    media_import.MediaImportFfi, render.Wgpu, render.Memory, render.WgpuCallbacks, text.TextFfi, frames.FramesFfi, std.Unsafe
+} fails { Failure, std.sys.IoError } {
+    let td = std.test.TempDir.with_prefix("zondad_stage_")?
+    defer std.test.TempDir.close_quiet(move td)
+    let root = std.sys.Fs.resolve(td.path())?
+    let f = job_front()?
+    f.default_config_dir = .Some("${root}/config")
+    let waker = f.poller.waker(token(KIND_WAKE, 0, 0))?
+    defer { std.sys.Waker.release(move waker) }
+    let edits = std.sync.Channel.new<EditJob>(0)
+    defer { std.sync.Channel.release(move edits) }
+    let transcripts = std.sync.Channel.new<TranscriptJob>(0)
+    defer { std.sync.Channel.release(move transcripts) }
+    let stop = std.sync.Channel.new<()>(1)
+    defer { std.sync.Channel.release(move stop) }
+    let done = std.sync.Channel.new<Done>(0)
+    defer { std.sync.Channel.release(move done) }
+    let cancel = std.sync.Shared.new_atomic<u8>(0u8)
+    defer { std.sync.Shared.release_atomic<u8>(move cancel) }
+    let registry_lock = std.sync.Shared.new_mutex<u8>(0u8)
+    defer { std.sync.Shared.release_mutex<u8>(move registry_lock) }
+    let skills_lock = std.sync.Shared.new_mutex<u8>(0u8)
+    defer { std.sync.Shared.release_mutex<u8>(move skills_lock) }
+    let cache = std.sync.Shared.new_mutex<PluginCache>(PluginCache.new(false))
+    defer { std.sync.Shared.release_mutex<PluginCache>(move cache) }
+    let chats = std.sync.Mutex.new(Chats.new())
+    defer { Chats.release(std.sync.Mutex.into_inner(move chats)) }
+    let trouble: Option<str> = scope {
+        let workers = Vec.new_linear<std.tasks.Task<(), std.tasks.NoError>>()
+        for _ in 0..EDIT_WORKERS {
+            workers.push_linear(fork {
+                let lk = registry_lock.share()
+                defer { std.sync.Shared.release_mutex<u8>(move lk) }
+                let sk = skills_lock.share()
+                defer { std.sync.Shared.release_mutex<u8>(move sk) }
+                let pc = cache.share()
+                defer { std.sync.Shared.release_mutex<PluginCache>(move pc) }
+                work_edits(edits, done, lk, sk, pc, chats, waker)
+            })
+        }
+        workers.push_linear(fork { host_transcripts(transcripts, done, stop, waker) })
+        let s = ListenStage { edits, transcripts, stop, done, cancel, chats, root: root.clone() }
+        let said: Option<str> = try {
+            std.sys.Fs.make_dir_all("${root}/config")?
+            std.sys.write_text(s.script(), SLOW_WHISPER)?
+            act.play(mut s, mut f)?
+            .None
+        } catch {
+            Failure { message } => .Some(message),
+            std.sys.IoError { kind, .. } => .Some(kind.message()),
+            e => .Some(e.to_reply().body),
+        }
+        std.sync.Channel.close(edits)
+        std.sync.Channel.close(stop)
+        std.sync.Channel.close(transcripts)
+        for w in move workers { std.tasks.Task.join_ok(move w) }
+        said
+    }
+    if trouble is .Some(message) { std.sys.Stdio.eprintln(message); fail Failure { message } }
+}
+
+/// The project on disk.
+fn saved_project(folder: str) -> zonda.doc.Project needs { std.sys.Fs } fails { Failure } {
+    try { zonda.doc.load_project_dir(folder)? } catch { e => fail Failure { message: e.message() } }
+}
+
+fn track_ids(project: zonda.doc.Project) -> Vec<str> {
+    let .Some(composition) = project.compositions.get_cloned("c") else { return [] }
+    match composition.body { .Timed { timeline } => [track.id.clone() for track in timeline.tracks], .Static { .. } => [] }
+}
+
+test "edits and commits of media jobs go on in a project while a transcription listens" {
+    provide {
+        Machine, std.tasks.PoolTasks, media_import.MediaImportFfi, render.Wgpu, render.Memory, render.WgpuCallbacks,
+        text.HarfBuzz, text.Memory, text.Pens, text.BundledFiles, frames.FramesFfi, std.Unsafe
+    } { on_stage(.Same_project)? }
+}
+
+fn play_same_project(mut s: ListenStage, mut f: Front) needs { std.sys.Clock, std.sys.Fs, std.sys.Net, std.sys.Poll } fails { Failure, EditError, std.sys.IoError } {
+    for (name, by_agent) in [("over-http", false), ("by-agent", true)] {
+        let p = s.project(name)?
+        let caller: Option<Caller> = if by_agent { .Some(.Agent { project: p.clone(), room: 0 }) } else { .None }
+        let listening = s.begin(mut f, p, name, caller)?
+        // This is the request with which a media job commits (`post_change`).
+        let edit = titled(mut f, p, "Meanwhile")
+        let reply = s.wait(mut f, edit)?
+        sure(reply.status == 200 && s.answered(listening) is .None, "the edit is made while the program listens: ${reply.body}")?
+        sure(saved_project(p)?.title == "Meanwhile" && f.edits.open == 1, "and is on disk")?
+        s.let_go(name)?
+        let heard = s.wait(mut f, listening)?
+        sure(heard.status == 200 && heard.body.contains("\"clip_count\":2") && heard.body.contains("\"base_revision\":1"), "the captions come on top: ${heard.body}")?
+        sure(heard.body.contains("structuredContent") == by_agent, "each hears of it in its own way")?
+        let after = saved_project(p)?
+        sure(after.title == "Meanwhile" && after.transcripts.len() == 1 && track_ids(after).len() == 2, "both changes are kept")?
+        sure(std.sys.Fs.list("${p}/.zonda/cache/audio")?.len() == 0 && f.edits.open == 0, "and nothing is left over")?
+    }
+}
+
+test "four transcriptions leave the edit workers to other projects" {
+    provide {
+        Machine, std.tasks.PoolTasks, media_import.MediaImportFfi, render.Wgpu, render.Memory, render.WgpuCallbacks,
+        text.HarfBuzz, text.Memory, text.Pens, text.BundledFiles, frames.FramesFfi, std.Unsafe
+    } { on_stage(.Fifth_project)? }
+}
+
+fn play_fifth_project(mut s: ListenStage, mut f: Front) needs { std.sys.Clock, std.sys.Fs, std.sys.Net, std.sys.Poll } fails { Failure, EditError, std.sys.IoError } {
+    let names = ["one", "two", "three", "four"]
+    let listening: Vec<u64> = []
+    for name in names { listening.push(s.begin(mut f, s.project(name)?, name, .None)?) }
+    let fifth = s.project("five")?
+    let edit = titled(mut f, fifth, "At once")
+    let reply = s.wait(mut f, edit)?
+    sure(reply.status == 200 && saved_project(fifth)?.title == "At once", "the fifth project is edited: ${reply.body}")?
+    for who in listening { sure(s.answered(who) is .None, "all four still listen")? }
+    for name in names { s.let_go(name)? }
+    for who in listening { sure(s.wait(mut f, who)?.status == 200, "and all four end well")? }
+}
+
+test "a project that was changed or moved while a transcription listened is looked at again" {
+    provide {
+        Machine, std.tasks.PoolTasks, media_import.MediaImportFfi, render.Wgpu, render.Memory, render.WgpuCallbacks,
+        text.HarfBuzz, text.Memory, text.Pens, text.BundledFiles, frames.FramesFfi, std.Unsafe
+    } { on_stage(.Changed_meanwhile)? }
+}
+
+fn play_changed_meanwhile(mut s: ListenStage, mut f: Front) needs { std.sys.Clock, std.sys.Fs, std.sys.Net, std.sys.Poll } fails { Failure, EditError, std.sys.IoError } {
+    let p = s.project("taken")?
+    let listening = s.begin(mut f, p, "taken", .None, ",\"transcript_id\":\"tr\",\"track_id\":\"captions\"")?
+    let add = "{\"label\":\"Track\",\"commands\":[{\"type\":\"add_track\",\"composition_id\":\"c\",\"track\":{\"id\":\"captions\",\"name\":\"Mine\",\"kind\":\"caption\",\"visible\":true,\"clips\":[]}}]}"
+    let edit = ask(mut f, p, posted("/v1/projects/tx", "{\"project_dir\":${quoted(p)},\"transaction\":${add}}"))
+    let made = s.wait(mut f, edit)?
+    sure(made.status == 200, "somebody else takes the track's name: ${made.body}")?
+    s.let_go("taken")?
+    let refused = s.wait(mut f, listening)?
+    sure(refused.status == 400 && refused.body.contains("captions"), "the captions are refused: ${refused.body}")?
+    sure(!std.sys.Fs.exists("${p}/assets/transcripts/tr.json")? && saved_project(p)?.transcripts.is_empty(), "and leave nothing")?
+
+    let q = s.project("moved")?
+    let late = s.begin(mut f, q, "moved", .None)?
+    std.sys.Fs.rename(q, "${q}-away")?
+    s.let_go("moved")?
+    let gone = s.wait(mut f, late)?
+    sure(gone.status == 404 && !std.sys.Fs.exists(q)?, "nothing comes back to life: ${gone.body}")?
+    sure(f.edits.open == 0, "every request is over")?
+}
+
+test "when the daemon stops, no transcription goes on or begins" {
+    provide {
+        Machine, std.tasks.PoolTasks, media_import.MediaImportFfi, render.Wgpu, render.Memory, render.WgpuCallbacks,
+        text.HarfBuzz, text.Memory, text.Pens, text.BundledFiles, frames.FramesFfi, std.Unsafe
+    } { on_stage(.Stopped)? }
+}
+
+fn play_stopped(mut s: ListenStage, mut f: Front) needs { std.sys.Clock, std.sys.Fs, std.sys.Net, std.sys.Poll, std.sys.Process } fails { Failure, EditError, std.sys.IoError } {
+    let waiting: Vec<u64> = []
+    let programs: Vec<u64> = []
+    for name in ["one", "two", "three", "four"] {
+        waiting.push(s.begin(mut f, s.project(name)?, name, .None)?)
+        programs.push(s.listener(name)?)
+    }
+    let p = s.project("five")?
+    let last = ask(mut f, p, posted(TRANSCRIBE_PATH, "{\"project_dir\":${quoted(p)},\"composition_id\":\"c\",\"language\":\"en\",\"source_path\":${quoted("${p}/sound.wav")},\"tool_id\":\"slow.whisper\"}"))
+    waiting.push(last)
+    s.round(mut f)?
+    let began = std.sys.Clock.now()
+    let _ = s.stop.send(())
+    for who in waiting {
+        let reply = s.wait(mut f, who)?
+        sure(reply.status == 503 && reply.body.contains("the daemon is stopping"), "it is refused: ${reply.body}")?
+    }
+    sure(std.sys.Clock.now() - began < 5_000_000_000, "that does not take long")?
+    sure(f.edits.open == 0 && s.listener("five")? == 0, "nobody waits, and the last one never began")?
+    for pid in programs { sure((try std.sys.Process.kill(pid, 0)) is .Err(_), "the program has ended")? }
+}
+
+/// Opens a chat whose turn `id` runs, and says who its agent is.
+fn ListenStage.turn(s: ListenStage, project: str, id: str) -> Caller {
+    let turn = zonda.chats.ChatTurn { turn_id: id.clone(), turn_index: 1, prompt: "p", assistant_text: "", status: .Running, started_at: NOW }
+    let room = s.chats.with { mut c =>
+        let i = c.room_for(project, "chat-1")
+        c.rooms[i].live = .Some(LiveTurn.new(turn, 1_000, []))
+        c.rooms[i].changes = TurnChanges {}
+        c.rooms[i].id
+    }
+    .Agent { project: project.clone(), room }
+}
+
+/// Saves a chat in which `turn-1` has ended with the change `link`.
+fn save_turn(project: str, link: zonda.snapshots.TurnSnapshotLink) needs { std.sys.Fs } fails { zonda.acp.AcpError } {
+    let chat = zonda.chats.ChatThread.new("chat-1", project, .Mock, .None, NOW)?
+    chat.turns.push(zonda.chats.ChatTurn { turn_id: "turn-1", turn_index: 1, prompt: "p", assistant_text: "", status: .Completed, started_at: NOW, completed_at: .Some(NOW), snapshot_link: .Some(saved_link(link)) })
+    let _ = zonda.chats.ChatStore.new(project)?.save_thread(chat)?
+}
+
+/// What the turn `id` of `agent` changed, as its receipt says it.
+fn ListenStage.receipt(s: ListenStage, mut f: Front, agent: Caller, id: str) -> Option<Receipt> needs { std.sys.Clock, std.sys.Fs, std.sys.Stdio } fails { std.sys.IoError } {
+    let .Agent { project, room } = agent else { return .None }
+    let waker = f.poller.waker(token(KIND_WAKE, 0, 0))?
+    defer { std.sys.Waker.release(move waker) }
+    let desk = ChatDesk { chats: s.chats, done: s.done, waker, port: 0, guard: "" }
+    desk.receipt(RoomKey { id: room, project: project.clone(), thread: "chat-1" }, id)
+}
+
+test "undoing a turn keeps what the user changed before the agent did" {
+    provide {
+        Machine, std.tasks.PoolTasks, media_import.MediaImportFfi, render.Wgpu, render.Memory, render.WgpuCallbacks,
+        text.HarfBuzz, text.Memory, text.Pens, text.BundledFiles, frames.FramesFfi, std.Unsafe
+    } { on_stage(.Unchanged_turn)? }
+}
+
+fn play_unchanged_turn(mut s: ListenStage, mut f: Front) needs { std.sys.Clock, std.sys.Fs, std.sys.Net, std.sys.Poll, std.sys.Stdio } fails { Failure, EditError, std.sys.IoError } {
+    let p = s.project("turn")?
+    let agent = s.turn(p, "turn-1")
+    let idle = ask_tool(mut f, p, "undo", "{\"project_dir\":${quoted(p)}}", agent)?
+    sure(s.wait(mut f, idle)?.body.contains("nothing to undo"), "the agent's first call changes nothing")?
+    let mine = titled(mut f, p, "Mine")
+    sure(s.wait(mut f, mine)?.status == 200, "the user names the project")?
+    let work = ask_tool(mut f, p, "dispatch_transaction", "{\"project_dir\":${quoted(p)},\"transaction\":${SPLIT}}", agent)?
+    let split = s.wait(mut f, work)?
+    sure(split.body.contains("clip-b"), "the agent splits a clip: ${split.body}")?
+    // A later call that changes nothing takes nothing away from that.
+    let again = ask_tool(mut f, p, "redo", "{\"project_dir\":${quoted(p)}}", agent)?
+    sure(s.wait(mut f, again)?.body.contains("nothing to redo"), "and then does nothing again")?
+
+    let .Some(receipt) = s.receipt(mut f, agent, "turn-1")? else { fail Failure { message: "the turn has no receipt" } }
+    sure(receipt.link.pre_revision == 1 && receipt.link.post_revision == 2, "the turn is only the agent's own change")?
+    try { save_turn(p, receipt.link)? } catch { e => fail Failure { message: e.message() } }
+    let undo = ask(mut f, p, posted("/v1/chats/undo-turn", "{\"project_dir\":${quoted(p)},\"thread_id\":\"chat-1\",\"turn_id\":\"turn-1\"}"))
+    let undone = s.wait(mut f, undo)?
+    sure(undone.status == 200, "the turn is undone: ${undone.body}")?
+    let after = saved_project(p)?
+    sure(after.title == "Mine" && !(std.sys.Fs.read_text("${p}/zonda.json") ?? "clip-b").contains("clip-b"), "the user's title stays, and the agent's clip goes")?
+}
+
+test "captions count for the turn they were asked for in, and for no later one" {
+    provide {
+        Machine, std.tasks.PoolTasks, media_import.MediaImportFfi, render.Wgpu, render.Memory, render.WgpuCallbacks,
+        text.HarfBuzz, text.Memory, text.Pens, text.BundledFiles, frames.FramesFfi, std.Unsafe
+    } { on_stage(.Turn_of_captions)? }
+}
+
+fn play_turn_of_captions(mut s: ListenStage, mut f: Front) needs { std.sys.Clock, std.sys.Fs, std.sys.Net, std.sys.Poll, std.sys.Stdio } fails { Failure, EditError, std.sys.IoError } {
+    for (name, later) in [("same", false), ("later", true)] {
+        let p = s.project(name)?
+        let agent = s.turn(p, "turn-1")
+        let listening = s.begin(mut f, p, name, .Some(agent.clone()))?
+        let mine = titled(mut f, p, "Mine")
+        sure(s.wait(mut f, mine)?.status == 200, "the user edits meanwhile")?
+        if later { let _ = s.turn(p, "turn-2") }
+        s.let_go(name)?
+        sure(s.wait(mut f, listening)?.body.contains("clip_count"), "the captions are added")?
+        match s.receipt(mut f, agent, if later { "turn-2" } else { "turn-1" })? {
+            .Some(r) => sure(!later && r.link.pre_revision == 1 && r.link.post_revision == 2, "the turn made the captions and nothing else")?,
+            .None => sure(later, "the turn has a receipt")?,
+        }
+    }
+}
+
+test "who comes to a project while its deletion waits still keeps it" {
+    provide {
+        Machine, std.tasks.PoolTasks, media_import.MediaImportFfi, render.Wgpu, render.Memory, render.WgpuCallbacks,
+        text.HarfBuzz, text.Memory, text.Pens, text.BundledFiles, frames.FramesFfi, std.Unsafe
+    } {
+        let td = std.test.TempDir.with_prefix("zondad_late_ws_")?
+        defer std.test.TempDir.close_quiet(move td)
+        let root = std.sys.Fs.resolve(td.path())?
+        let lock = std.sync.Shared.new_mutex<u8>(0u8)
+        defer { std.sync.Shared.release_mutex<u8>(move lock) }
+        let cache = std.sync.Shared.new_mutex<PluginCache>(PluginCache.new(false))
+        defer { std.sync.Shared.release_mutex<PluginCache>(move cache) }
+        let chats = std.sync.Mutex.new(Chats.new())
+        defer { Chats.release(std.sync.Mutex.into_inner(move chats)) }
+        let edits = std.sync.Channel.new<EditJob>(0)
+        defer { std.sync.Channel.release(move edits) }
+        let facts = project_facts("${root}/config", "${root}/projects")
+        // First behind an edit of the same project, then behind the edits of others, when every
+        // worker is busy.
+        for (title, others) in [("Queued", 0u64), ("Crowded", EDIT_WORKERS)] {
+            let maker = empty_desk()
+            let _ = maker.create_project_result(facts, lock, title)?
+            let p = maker.project.clone()
+            let f = job_front()?
+            f.default_config_dir = facts.default_config_dir.clone()
+            f.projects_dir = facts.projects_dir.clone()
+            if others == 0 { let _ = titled(mut f, p, "Before") }
+            for i in 0..others { let _ = titled(mut f, "/other-${i}", "Before") }
+            let who = ask_tool(mut f, p, "delete_project", "{\"project_dir\":${quoted(p)},\"confirm_title\":${quoted(title)}}", .Owner)?
+            f.give_edits(edits)
+            let .Ok(first) = edits.try_recv() else { fail Failure { message: "nothing is given out" } }
+            for _ in 1..others { assert (edits.try_recv()) is .Ok(j) && j.work.tool is .None }
+            assert (edits.try_recv()) is .Err(_)
+
+            f.feeds.push(Feed { open: true, project: .Some(p.clone()) })
+            f.exports.insert(p, exp_record("export-1", p, 2u64))
+            f.edited(EditDone { project: first.project.clone(), folder: first.project.clone(), session: .None, who: first.work.who, turn: first.work.turn, reply: Reply { status: 200, body: "{}" }, change: .None, reread: .None })
+            f.give_edits(edits)
+            let .Ok(job) = edits.try_recv() else { fail Failure { message: "the deletion is not given out" } }
+            assert job.work.who == who && job.project == p && job.work.facts.has_export && !job.work.facts.has_media_job
+            // Another export or job may end while the deletion waits, but this client stays.
+            job.work.facts.has_export = false
+            let .Some(call) = job.work.tool else { assert false; return }
+            let desk = Desk { project: p.clone(), session: .None }
+            let (reply, change) = desk.use_tool(call, job.work.facts, lock, cache, chats)
+            assert reply.body.contains("project is currently open in a connected WebSocket client session") && change is .None
+            assert std.sys.Fs.exists(p)?
+        }
+    }
+}

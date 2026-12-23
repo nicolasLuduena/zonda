@@ -99,8 +99,8 @@ class Run:
         return answer["project"]
 
 
-def supported(rng, project, track, names):
-    """A command for `track` that Blood's engine has, likely to be possible."""
+def on_track(rng, project, track, names):
+    """A command for `track` that is likely to be possible."""
     state = essence(project)
     clips = sorted(state["clips"][track].items(), key=lambda c: c[1])
     at = rng.randrange(len(clips))
@@ -117,16 +117,16 @@ def supported(rng, project, track, names):
 
 
 def variable(rng, project, mine):
-    """A change to one of 12 variables, which Blood's engine has too."""
+    """A change to one of 12 variables."""
     name = f"{mine}.{rng.randrange(12)}"
     if name not in essence(project)["variables"]:
         return define(name, str(rng.random()))
     return forget(name) if rng.random() < 0.2 else assign(name, str(rng.random()))
 
 
-def unsupported(rng, project, mine):
-    """Commands that go to the Rust daemon, because it alone has one of them. Now and then that is the whole
-    project as it was read, which undoes what others did since."""
+def with_reload(rng, project, mine):
+    """Commands with a whole transcript or project in them. Now and then that is the project as it was read,
+    which undoes what others did since."""
     if rng.random() < 0.1:
         return [replace(project, **{f"{mine}.0": str(rng.random())})]
     return [variable(rng, project, mine), reload()]
@@ -143,10 +143,10 @@ def editor(run, who, project, seed, track, pause, choose):
 
 
 def agent(run, who, project, seed, track, pause):
-    """Edits as an agent does, with a tool of the Rust daemon."""
+    """Edits as an agent does, with a tool."""
     rng, client, names = random.Random(seed), run.client(), iter(range(1, 1 << 40))
     while not run.over.is_set():
-        tx = run.transaction(who, [supported(rng, run.read(client, project), track, names)])
+        tx = run.transaction(who, [on_track(rng, run.read(client, project), track, names)])
         before = project.acknowledged
         worked, text = client.tool("dispatch_transaction", {"project_dir": project.folder, "transaction": tx})
         if worked:
@@ -192,7 +192,7 @@ def command_line(run, program, project, seed, track, pause):
     while not run.over.is_set():
         seen = run.read(client, project)
         kind = rng.choice(("tx", "tx", "tx", "undo", "redo"))
-        tx = run.transaction(who, rng.choice((lambda: [supported(rng, seen, track, names)], lambda: unsupported(rng, seen, track)))())
+        tx = run.transaction(who, rng.choice((lambda: [on_track(rng, seen, track, names)], lambda: with_reload(rng, seen, track)))())
         words = ["tx", "apply", "--inline", json.dumps(tx)] if kind == "tx" else [kind]
         before = project.acknowledged
         done = subprocess.run([program, *words, "--project", project.folder, "--json", *folders], stdin=subprocess.DEVNULL,
@@ -250,17 +250,16 @@ def verify(run, project):
     expect(history["revision"] == model.revision, "the history has another revision")
     body = {"project_dir": project.folder}
     for path in ("/v1/projects/snapshot", "/v1/projects/snapshots/list"):
-        ours, theirs = run.daemon.client().post(path, body), run.daemon.rust_client().post(path, body)
-        expect(ours == theirs and ours[0] == 200, f"{path}: the two daemons answer differently")
+        answer = run.daemon.client().ok(path, body)
         if path.endswith("snapshot"):
-            expect(ours[1]["project"] == disk and ours[1]["revision"] == model.revision, "the daemons do not have what is on disk")
+            expect(answer["project"] == disk and answer["revision"] == model.revision, "the daemon does not have what is on disk")
         else:
-            expect({s["snapshot_id"]: s["revision"] for s in ours[1]["snapshots"]} == project.snapshots, "the list of snapshots is another one")
+            expect({s["snapshot_id"]: s["revision"] for s in answer["snapshots"]} == project.snapshots, "the list of snapshots is another one")
     return len(edits)
 
 
 def soak(args, scratch):
-    with Daemon(args.zondad, args.rust, scratch) as daemon:
+    with Daemon(args.zondad, scratch) as daemon:
         client, projects = daemon.client(), []
         for i in range(args.projects):
             folder = create(client, f"Soak {i}")
@@ -274,12 +273,12 @@ def soak(args, scratch):
         clients = []
         for n, p in enumerate(projects):
             seed = args.seed * 1000 + n * 100
-            one = lambda rng, seen, track, names: [supported(rng, seen, track, names)]
-            clients += [run.guard(editor, run, "supported", p, seed + i, f"t{i}", 0.05, one) for i in range(3)]
-            clients += [run.guard(editor, run, "forwarded", p, seed + 10 + i, f"f{i}", 0.2,
-                                  lambda rng, seen, mine, _: unsupported(rng, seen, mine)) for i in range(2)]
+            one = lambda rng, seen, track, names: [on_track(rng, seen, track, names)]
+            clients += [run.guard(editor, run, "clips", p, seed + i, f"t{i}", 0.05, one) for i in range(3)]
+            clients += [run.guard(editor, run, "reload", p, seed + 10 + i, f"f{i}", 0.2,
+                                  lambda rng, seen, mine, _: with_reload(rng, seen, mine)) for i in range(2)]
             clients.append(run.guard(editor, run, "mixed", p, seed + 20, "t3", 0.3, lambda rng, seen, track, names:
-                                     [supported(rng, seen, track, names), variable(rng, seen, track), reload()]))
+                                     [on_track(rng, seen, track, names), variable(rng, seen, track), reload()]))
             clients.append(run.guard(agent, run, "agent", p, seed + 30, "t4", 0.5))
             clients.append(run.guard(historian, run, "history", p, seed + 40, 0.5))
             clients.append(run.guard(traveller, run, "time travel", p, seed + 50, 3))
@@ -300,8 +299,8 @@ def soak(args, scratch):
         expect(not run.problems, "; ".join(run.problems) + f"; the longest waits: {waits}")
         edits = [verify(run, p) for p in projects]
         final = [client.ok("/v1/projects/snapshot", {"project_dir": p.folder}) for p in projects]
-    expect(not running(daemon.process.pid) and not running(daemon.child), "a daemon is still running")
-    with Daemon(args.zondad, args.rust, os.path.join(scratch, "again")) as daemon:
+    expect(not running(daemon.process.pid), "a daemon is still running")
+    with Daemon(args.zondad, os.path.join(scratch, "again")) as daemon:
         for p, state in zip(projects, final):
             expect(daemon.client().ok("/v1/projects/snapshot", {"project_dir": p.folder}) == state, "a restart changed a project")
     print(f"soak: {took:.0f} s, seed {args.seed}, {len(projects)} projects, {len(clients)} editing clients, {len(followers)} followers")

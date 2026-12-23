@@ -1,18 +1,22 @@
 /// Works out what a request for a picture or a video comes down to, before anything runs, in the
 /// order of `start_image_gen_job_for_state` and `start_video_gen_for_state` of
-/// `crates/zondad/src/server.rs`. Like [[plan_media_start]], it leaves to the Rust daemon whatever
-/// that one runs itself: tools behind HTTP, and projects that do not open.
+/// `crates/zondad/src/server.rs`.
 namespace zondad
 
 /// Whom a request concerns, and the folder of settings it names.
 struct JobPlace { project_dir: str, config_dir: Option<str> = .None }
 
-/// Fails for a request that is ours to refuse.
+/// Fails when one of the folders leads out of where it seems to be.
+fn JobPlace.check(p: JobPlace) fails { JobError } {
+    for path in [p.project_dir.clone(), (p.config_dir ?? p.project_dir).clone()] { try { zonda.doc.validate_no_traversal_str(path)? } catch { e => fail job_doc_error(e) } }
+}
+
+/// Plans a job that makes a picture.
 fn plan_image(place: JobPlace, request: ImageGenRequest, settings: PlanSettings) -> MediaPlan needs { std.sys.Fs } fails { JobError } {
     try { request.validate()? } catch { e => fail JobError { status: 400, message: e.message() } }
-    let .Some(site) = open_job_site(place, settings) else { return .Pass_on }
+    place.check()?
+    let site = open_job_site(place, settings)?
     let tool = image_tool(request.tool_id, site.tools)?
-    if !site.takes(tool) { return .Pass_on }
 
     let references: Vec<str> = []
     for id in request.reference_asset_ids {
@@ -33,17 +37,16 @@ fn plan_image(place: JobPlace, request: ImageGenRequest, settings: PlanSettings)
     let first: Option<str> = if references.is_empty() { .None } else { .Some(references[0].clone()) }
     .Start(MediaJobSpec {
         project_dir: site.project_dir, config_dir: site.config_dir, tool, params, recorded: .Some(recorded), media_path: first, references,
-        purpose: .Image { placement: request.placement.clone() },
+        policy: settings.policy, purpose: .Image { placement: request.placement.clone() },
     })
 }
 
 /// The same for a video.
 fn plan_video(place: JobPlace, request: VideoGenRequest, settings: PlanSettings) -> MediaPlan needs { std.sys.Fs } fails { JobError } {
-    for path in [place.project_dir.clone(), (place.config_dir ?? place.project_dir).clone()] { try { zonda.doc.validate_no_traversal_str(path)? } catch { e => fail job_doc_error(e) } }
+    place.check()?
     try { request.validate()? } catch { e => fail JobError { status: 400, message: e.message() } }
-    let .Some(site) = open_job_site(place, settings) else { return .Pass_on }
+    let site = open_job_site(place, settings)?
     let tool = video_tool(request.tool_id, site.tools)?
-    if !site.takes(tool) { return .Pass_on }
     try { zonda.tools.validate_video_gen_manifest(tool, settings.policy)? } catch { e => fail JobError { status: 400, message: e.message() } }
 
     let reference_image = frame_path(site, request.reference_image_asset_id)?
@@ -51,24 +54,19 @@ fn plan_video(place: JobPlace, request: VideoGenRequest, settings: PlanSettings)
     check_video_place(site.project, request)?
     .Start(MediaJobSpec {
         project_dir: site.project_dir, config_dir: site.config_dir, tool, params: video_params(request, false), recorded: .Some(video_params(request, true)),
-        media_path: reference_image.clone(), reference_image, end_frame, purpose: .Video { request: request.clone() },
+        media_path: reference_image.clone(), reference_image, end_frame, policy: settings.policy, purpose: .Video { request: request.clone() },
     })
 }
 
 /// A project that a job may run in, and the tools there are for it.
 struct JobSite { project_dir: str, config_dir: str, project: zonda.doc.Project, tools: Vec<InstalledTool> }
 
-fn open_job_site(place: JobPlace, settings: PlanSettings) -> Option<JobSite> needs { std.sys.Fs } {
-    let project_dir = real_project(place.project_dir) ?? return .None
-    let .Some(config_dir) = settings.config_dir_for(place.config_dir, place.project_dir, project_dir) else { return .None }
-    let project = zonda.doc.load_project_dir(project_dir) ?? return .None
+fn open_job_site(place: JobPlace, settings: PlanSettings) -> JobSite needs { std.sys.Fs } fails { JobError } {
+    let (project_dir, project) = open_job_project(place.project_dir)?
+    let config_dir = settings.config_dir_for(place.config_dir, place.project_dir, project_dir)?
     let tools = installed_media_tools(config_dir, project_dir, settings.policy)
-    .Some(JobSite { project_dir, config_dir, project, tools })
+    JobSite { project_dir, config_dir, project, tools }
 }
-
-/// Whether a job of `tool` that these requests start runs here. Tools behind HTTP do so only when
-/// `/v1/media-jobs/start` starts them ([[plan_media_start]]).
-fn JobSite.takes(s: JobSite, tool: zonda.tools.MediaToolManifest) -> bool { tool.backend_kind() is .Subprocess && record_fits(s.project) }
 
 fn tool_not_found(id: str) -> JobError { JobError { status: 404, message: "media tool `${id}` not found" } }
 

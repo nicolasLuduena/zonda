@@ -1,4 +1,4 @@
-// Unit tests for the S6 transcript routes: strict request decoding, MCP argument parsing,
+// Unit tests for the S6 transcript routes: strict request decoding, the words of agents,
 // path validation, Media Tool discovery, transcript cut responses, and synchronous transcription
 // request validation.
 namespace zondad
@@ -7,9 +7,14 @@ const TT_NOW: str = "2026-12-20T12:00:00Z"
 
 fn tt_ms(ms: i64) -> zonda.time.Ticks { zonda.time.Ticks.new(ms * 705_600) }
 
-fn tt_transcribe(mut d: Desk, body: str, cfg: str) -> Reply needs { media_import.MediaImportFfi, std.sys.Clock, std.sys.Env, std.sys.Fs, std.sys.Net, std.sys.Poll, std.sys.Process, std.sys.Random } fails { EditError } {
-    let req = posted(TRANSCRIBE_PATH, body)
-    let (reply, _) = transcribe_request(mut d, req.body.view_of(), Facts { pid: 1, stopping: false, config_dir: cfg.clone() }, false)?
+/// Does all of a transcription at once.
+fn tt_transcribe(mut d: Desk, body: str, cfg: str) -> Reply needs { media_import.MediaImportFfi, std.sys.Clock, std.sys.Env, std.sys.Fs, std.sys.Process, std.sys.Random } fails { EditError } {
+    let work = EditWork { who: 0, turn: 0, request: posted(TRANSCRIBE_PATH, body), facts: Facts { pid: 1, stopping: false, config_dir: cfg.clone() } }
+    let cache = std.sync.Shared.new_mutex<PluginCache>(PluginCache.new(false))
+    defer { std.sync.Shared.release_mutex<PluginCache>(move cache) }
+    let plan = d.plan_transcription(work, "", cache)?
+    let doc = plan.listen()?
+    let (reply, _) = d.add_transcript(HeardTranscript { plan, doc })?
     reply
 }
 
@@ -51,19 +56,25 @@ test "transcribe and transcript-cut requests are decoded with Rust's strict fiel
     }
 }
 
-test "MCP transcribe_media arguments parse with Rust's required and optional fields" {
-    let parsed = parse_transcribe_mcp_args("{\"composition_id\":\"comp-1\",\"language\":\"es-419\",\"media_id\":\"m\",\"source_path\":null,\"tool_id\":\"zonda.tool.whisper\",\"model_path\":\"/m.bin\"}")?
-    assert parsed.composition_id == "comp-1" && parsed.language == "es-419"
-    assert parsed.media_id == .Some("m") && parsed.source_path == .None
-    assert parsed.tool_id == .Some("zonda.tool.whisper") && parsed.model_path == .Some("/m.bin")
-    assert parsed.transcript_id is .None && parsed.track_id is .None && parsed.track_name is .None
+test "an agent's words for a transcription are checked, and its files are its project's" {
+    provide { std.sys.Host } {
+        let td = std.test.TempDir.with_prefix("zondad_tr_agent_")?
+        defer std.test.TempDir.close_quiet(move td)
+        let root = std.sys.Fs.resolve(td.path())?
+        let own = std.path.join(root, "own")
+        std.sys.Fs.make_dir_all(own)?
+        for name in ["own/a.wav", "b.wav"] { std.sys.write_text(std.path.join(root, name), "x")? }
+        let agent: Caller = .Agent { project: own.clone(), room: 0 }
+        let call = sort_call(std.bytes.of_str(call_text("transcribe_media", "{\"composition_id\":\"comp-1\",\"language\":\"es-419\",\"source_path\":\"${own}/a.wav\",\"tool_id\":\"zonda.tool.whisper\"}")), agent, no_settings())
+        let .Queued { project, call: ToolCall { work: .Transcribe_media { request }, .. } } = call else { assert false; return }
+        assert project == own && request.project_dir == own && request.composition_id == "comp-1" && request.language == "es-419"
+        assert request.source_path == .Some("${own}/a.wav") && request.media_id is .None && request.tool_id == .Some("zonda.tool.whisper") && request.track_name is .None
 
-    let res = try parse_transcribe_mcp_args("{\"language\":\"en\"}")
-    assert res is .Err(e) && e.message.contains("missing required string argument `composition_id`")
-    let res2 = try parse_transcribe_mcp_args("{\"composition_id\":\"c\",\"language\":\"en\",\"x\":1}")
-    assert res2 is .Err(e) && e.message.contains("unknown argument `x`")
-    let res3 = try parse_transcribe_mcp_args("[]")
-    assert res3 is .Err(e) && e.message.contains("invalid transcribe_media args")
+        assert rpc(call_text("transcribe_media", "{\"language\":\"en\"}"), agent) == refusal("missing required string argument `composition_id`")
+        assert rpc(call_text("transcribe_media", "{\"composition_id\":\"c\",\"language\":\"en\",\"x\":1}"), agent) == refusal("unexpected argument `x`")
+        assert rpc(call_text("transcribe_media", "{\"composition_id\":\"c\",\"language\":\"en\",\"source_path\":\"${root}/b.wav\"}"), agent)
+            == refusal("MCP session token cannot access media outside its bound Project directory via `source_path`")
+    }
 }
 
 test "model and source paths reject traversal, symlinks, folders and blank values" {
@@ -294,29 +305,27 @@ test "transcription request validation rejects bad inputs before audio extractio
         std.sys.Fs.make_dir_all(cfg)?
         let plain = tt_project(root, "plain", false)?
         let timed = tt_project(root, "timed", true)?
-        let nobody = RustSide { port: 1, addr: std.sys.SocketAddr.localhost(1), token: "" }
-
-        let d1 = Desk { project: plain.clone(), session: .Some(Session.open(plain)?), rust: nobody.clone(), news: News {} }
+        let d1 = Desk { project: plain.clone(), session: .Some(Session.open(plain)?) }
         let hostile = "{\"project_dir\":${quoted(plain)},\"composition_id\":\"c\",\"language\":\"en; touch /tmp/pwn\"}"
         let bad_lang = try { tt_transcribe(mut d1, hostile, cfg)? }
         assert bad_lang is .Err(e) && e.to_reply().status == 400 && std.text.ascii_lower_str(e.to_reply().body).contains("language")
 
-        let d2 = Desk { project: plain.clone(), session: .Some(Session.open(plain)?), rust: nobody.clone(), news: News {} }
+        let d2 = Desk { project: plain.clone(), session: .Some(Session.open(plain)?) }
         let both = "{\"project_dir\":${quoted(plain)},\"composition_id\":\"c\",\"language\":\"en\",\"media_id\":\"m\",\"source_path\":\"/tmp/a.wav\"}"
         let bad_both = try { tt_transcribe(mut d2, both, cfg)? }
         assert bad_both is .Err(e) && e.to_reply().body.contains("not both")
 
-        let d3 = Desk { project: plain.clone(), session: .Some(Session.open(plain)?), rust: nobody.clone(), news: News {} }
+        let d3 = Desk { project: plain.clone(), session: .Some(Session.open(plain)?) }
         let model = "{\"project_dir\":${quoted(plain)},\"composition_id\":\"c\",\"language\":\"en\",\"media_id\":\"m\",\"model_path\":\"../escape.bin\"}"
         let bad_model = try { tt_transcribe(mut d3, model, cfg)? }
         assert bad_model is .Err(.Doc(.PathTraversal { .. }))
 
-        let d4 = Desk { project: plain.clone(), session: .Some(Session.open(plain)?), rust: nobody.clone(), news: News {} }
+        let d4 = Desk { project: plain.clone(), session: .Some(Session.open(plain)?) }
         let unknown = "{\"project_dir\":${quoted(plain)},\"composition_id\":\"c\",\"language\":\"en\",\"media_id\":\"m\",\"tool_id\":\"missing.tool\"}"
         let missing_tool = try { tt_transcribe(mut d4, unknown, cfg)? }
         assert missing_tool is .Err(e) && e.to_reply().status == 404 && e.to_reply().body.contains("media tool `missing.tool` not found")
 
-        let d5 = Desk { project: timed.clone(), session: .Some(Session.open(timed)?), rust: nobody.clone(), news: News {} }
+        let d5 = Desk { project: timed.clone(), session: .Some(Session.open(timed)?) }
         let static_comp = "{\"project_dir\":${quoted(timed)},\"composition_id\":\"nope\",\"language\":\"en\",\"media_id\":\"m\"}"
         let bad_comp = try { tt_transcribe(mut d5, static_comp, cfg)? }
         assert bad_comp is .Err(e) && e.to_reply().status == 400

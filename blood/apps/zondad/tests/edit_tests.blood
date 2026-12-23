@@ -23,17 +23,22 @@ fn replacing(folder: str) -> str needs { std.sys.Fs } fails { EditError } {
 fn posted(path: str, body: str) -> Request {
     let bytes = std.bytes.Bytes.new()
     bytes.push_str(body)
-    Request { method: .Post, method_text: "POST", target: path.clone(), path: path.clone(), query: "", headers: std.bytes.Bytes.new(), socket_key: "", body: move bytes }
+    Request { method: .Post, path: path.clone(), query: "", socket_key: "", body: move bytes }
 }
 
-/// A desk whose project is open already, so that it never asks a Rust daemon.
+/// A desk whose project is open already.
 fn desk_for(folder: str) -> Desk needs { std.sys.Fs } fails { EditError } {
-    let nobody = RustSide { port: 1, addr: std.sys.SocketAddr.localhost(1), token: "" }
-    Desk { project: folder.clone(), session: .Some(Session.open(folder)?), rust: nobody, news: News {} }
+    Desk { project: folder.clone(), session: .Some(Session.open(folder)?) }
+}
+
+/// Whether its session is still open and its files are as that left them.
+fn Desk.is_as_it_left_it(d: Desk) -> bool needs { std.sys.Fs } fails { EditError } {
+    let .Some(s) = d.session else { return false }
+    s.seen == project_hashes(d.project)?
 }
 
 fn Desk.told(mut d: Desk, path: str, body: str) -> (Reply, Option<Change>) needs {
-    std.sys.Clock, std.sys.Fs, std.sys.Net, std.sys.Poll, std.sys.Process, std.sys.Random, std.sys.Stdio,
+    std.sys.Clock, std.sys.Fs, std.sys.Process, std.sys.Random, std.sys.Stdio,
     media_import.MediaImportFfi, render.Wgpu, render.Memory, render.WgpuCallbacks, text.TextFfi, frames.FramesFfi, std.Unsafe
 } fails { EditError } {
     let lock = std.sync.Shared.new_mutex<u8>(0u8)
@@ -42,7 +47,7 @@ fn Desk.told(mut d: Desk, path: str, body: str) -> (Reply, Option<Change>) needs
     defer { std.sync.Shared.release_mutex<u8>(move skills_lock) }
     let cache = std.sync.Shared.new_mutex<PluginCache>(PluginCache.new(false))
     defer { std.sync.Shared.release_mutex<PluginCache>(move cache) }
-    d.answer(posted(path, body), Facts { pid: 1, stopping: false }, false, lock, skills_lock, cache)?
+    d.answer(posted(path, body), Facts { pid: 1, stopping: false }, lock, skills_lock, cache)?
 }
 
 test "a project created here has the files the Rust daemon makes, and is not created twice" {
@@ -83,19 +88,49 @@ test "an edit changes the files, the session and the event alike, and undo and r
         assert c.base == 0 && c.revision == 1 && c.project == folder
         // The event is the answer with a type, as both are the same struct in Rust.
         assert c.event == "{\"type\":\"diff\",${reply.body[1..reply.body.len()]}"
-        assert d.news.wrote && d.session is .Some(_) && d.is_as_blood_left_it()
+        assert d.is_as_it_left_it()?
         let (undone, _) = d.told("/v1/projects/undo", "{\"project_dir\":${quoted(folder)}}")?
         assert undone.body.contains("\"revision\":2,")
         let (redone, _) = d.told("/v1/projects/redo", "{\"project_dir\":${quoted(folder)}}")?
         assert redone.body.contains("\"revision\":3,")
         let nothing = try d.told("/v1/projects/redo", "{\"project_dir\":${quoted(folder)}}")
         assert nothing is .Err(e) && e.to_reply().status == 400 && e.to_reply().body == "{\"error\":\"nothing to redo\"}"
-        assert !d.news.wrote && d.is_as_blood_left_it()
+        assert d.is_as_it_left_it()?
         let (state, _) = d.told("/v1/projects/snapshot", "{\"project_dir\":${quoted(folder)}}")?
         assert state.body.contains("\"revision\":3,\"can_undo\":true,\"can_redo\":false,\"project\":{")
         assert state.body.contains("\"clip-b\"") && state.body.contains("\"missing_media\":[{\"media_id\":\"m\",\"kind\":\"video\",\"storage\":\"copied_asset\"")
         let fresh = Session.open(folder)?
         assert fresh.store.revision() == 3
+    }
+}
+
+test "a new project is watched for changes by others before anyone opens it" {
+    provide {
+        Machine, std.tasks.PoolTasks, media_import.MediaImportFfi,
+        render.Wgpu, render.Memory, render.WgpuCallbacks,
+        text.HarfBuzz, text.Memory, text.Pens, text.BundledFiles,
+        frames.FramesFfi, std.Unsafe
+    } {
+        let td = std.test.TempDir.with_prefix("zondad_edit_watch_")?
+        defer std.test.TempDir.close_quiet(move td)
+        let folder = std.path.join(std.sys.Fs.resolve(td.path())?, "new")
+        let maker = Desk { project: "", session: .None }
+        let (made, _) = maker.told("/v1/projects/new", "{\"name\":\"new\",\"dir\":${quoted(folder)},\"config_dir\":${quoted(std.path.join(td.path(), "config"))}}")?
+        assert made.status == 200 && maker.project == folder
+
+        // The loop keeps the session, unless the project has one by now.
+        let edits = Edits {}
+        edits.adopt("", .None)
+        assert edits.standings.is_empty()
+        edits.adopt(folder, std.mem.take(mut maker.session))
+        let session = std.mem.take(mut edits.take(folder).session)
+        assert session is .Some(_)
+
+        let path = std.path.join(folder, "zonda.json")
+        std.sys.Fs.write(path, std.bytes.of_str(std.sys.Fs.read_text(path)?.replace("\"title\": \"new\"", "\"title\": \"by hand\"")))?
+        let d = Desk { project: folder.clone(), session: move session }
+        let (state, _) = d.told("/v1/projects/snapshot", "{\"project_dir\":${quoted(folder)}}")?
+        assert state.body.contains("by hand") && d.reread == .Some(0)
     }
 }
 
@@ -112,11 +147,11 @@ test "restore_document transaction is applied natively in Blood" {
         let d = desk_for(folder)?
         let (reply, _) = d.told("/v1/projects/tx", "{\"project_dir\":${quoted(folder)},\"transaction\":${replacing(folder)?}}")?
         assert reply.status == 200 && reply.body.contains("\"revision\":1")
-        assert d.news.wrote && d.is_as_blood_left_it()
+        assert d.is_as_it_left_it()?
     }
 }
 
-test "what the engine lacks is left to the Rust daemon with nothing changed" {
+test "a change that the engine does not know is refused with nothing changed" {
     provide {
         Machine, std.tasks.PoolTasks, media_import.MediaImportFfi,
         render.Wgpu, render.Memory, render.WgpuCallbacks,
@@ -134,8 +169,8 @@ test "what the engine lacks is left to the Rust daemon with nothing changed" {
         d = desk_for(folder)?
         let before = project_hashes(folder)?
         let refused = try d.told("/v1/projects/undo", "{\"project_dir\":${quoted(folder)}}")
-        assert refused is .Err(.NotOurs { .. })
-        assert project_hashes(folder)? == before && !d.news.wrote && d.is_as_blood_left_it()
+        assert refused is .Err(.Engine(_))
+        assert project_hashes(folder)? == before && d.is_as_it_left_it()?
     }
 }
 
@@ -203,14 +238,14 @@ test "a snapshot is kept, listed, and restored natively in Blood" {
         let (after, _) = d.told("/v1/projects/snapshot", "{\"project_dir\":${quoted(folder)}}")?
         assert !after.body.contains("\"clip-b\"")
         let missing = try d.told("/v1/projects/snapshots/restore", "{\"project_dir\":${quoted(folder)},\"snapshot_id\":\"${before}0\"}")
-        assert missing is .Err(e) && !(e is .NotOurs { .. })
-        assert d.is_as_blood_left_it()
+        assert missing is .Err(_)
+        assert d.is_as_it_left_it()?
     }
 }
 
 /// The words of transcript `tr` as the session has them, or `""`.
 fn heard(mut d: Desk) -> str needs {
-    std.sys.Clock, std.sys.Fs, std.sys.Net, std.sys.Poll, std.sys.Process, std.sys.Random, std.sys.Stdio,
+    std.sys.Clock, std.sys.Fs, std.sys.Process, std.sys.Random, std.sys.Stdio,
     media_import.MediaImportFfi, render.Wgpu, render.Memory, render.WgpuCallbacks, text.TextFfi, frames.FramesFfi, std.Unsafe
 } fails { EditError } {
     let (reply, _) = d.told("/v1/projects/transcript/doc", "{\"project_dir\":${quoted(d.project)},\"transcript_id\":\"tr\"}")?
@@ -221,7 +256,7 @@ fn heard(mut d: Desk) -> str needs {
 
 /// The transcripts in a Time Travel Snapshot taken now.
 fn kept_transcripts(mut d: Desk) -> Map<str, str> needs {
-    std.sys.Clock, std.sys.Fs, std.sys.Net, std.sys.Poll, std.sys.Process, std.sys.Random, std.sys.Stdio,
+    std.sys.Clock, std.sys.Fs, std.sys.Process, std.sys.Random, std.sys.Stdio,
     media_import.MediaImportFfi, render.Wgpu, render.Memory, render.WgpuCallbacks, text.TextFfi, frames.FramesFfi, std.Unsafe
 } fails { EditError } {
     let _ = d.told("/v1/projects/snapshots/create", "{\"project_dir\":${quoted(d.project)},\"label\":\"now\"}")?
@@ -294,63 +329,6 @@ test "a pipe in place of .gitignore is refused and not waited for" {
     }
 }
 
-test "only a tool that changes the list of projects is counted as changing it" {
-    for (body, lists) in [
-        ("{\"method\":\"tools/call\",\"params\":{\"name\":\"create_project\",\"arguments\":{\"name\":\"x\"}}}", true),
-        ("{\"method\":\"tools/call\",\"params\":{\"name\":\"delete_project\"}}", true),
-        ("{\"method\":\"tools/call\",\"params\":{\"name\":\"dispatch_transaction\"}}", false),
-        ("{\"method\":\"tools/list\"}", false),
-        ("[{\"method\":\"tools/list\"}]", true),
-    ] { assert posted(MCP_PATH, body).lists_project() == lists }
-    assert posted("/v1/projects/new", "{}").lists_project() && !posted("/v1/plugins/reload", "{}").lists_project()
-}
-
-test "before a request that may touch any project, the Rust daemon is told of all that Blood changed" {
-    let e = Edits {}
-    e.keep("/a", Standing { ahead: true, rust_has_it: true })
-    e.keep("/b", Standing { rust_has_it: true })
-    e.keep("/c", Standing { ahead: true, rust_has_it: true })
-    e.keep("/d", Standing { ahead: true })
-    assert e.outdated("/b", false) == []
-    assert e.outdated("/a", false) == ["/a"]
-    assert e.outdated("", false) == []
-    assert e.outdated("", true) == ["/a", "/c"]
-    // It opens `/d` as the files are.
-    assert e.standings.get_view("/d") is .Some(d) && !d.ahead
-}
-
-test "a running media job is seen, and an answer that makes no sense counts as one" {
-    assert !has_running_job(b"{\"project_dir\":\"/a\",\"jobs\":[]}")
-    assert !has_running_job(b"{\"jobs\":[{\"job_id\":\"1\",\"state\":{\"state\":\"succeeded\",\"asset_id\":\"x\"}},{\"state\":{\"state\":\"failed\"}},{\"state\":{\"state\":\"cancelled\"}}]}")
-    assert has_running_job(b"{\"jobs\":[{\"state\":{\"state\":\"running\",\"progress\":0.5}}]}")
-    assert has_running_job(b"{\"jobs\":[{\"state\":{\"state\":\"queued\"}}]}")
-    assert has_running_job(b"nonsense")
-}
-
-test "a feed leaves out the notice of Blood's own change once, and only that one" {
-    let feed = Feed {}
-    let notice = b"{\"type\":\"resync_required\",\"project_dir\":\"/a\",\"latest_revision\":4}"
-    feed.expected.insert("/a", Notice { revision: 4, until: 100 })
-    assert !feed.is_news(.Some("resync_required"), notice, 50)
-    assert feed.is_news(.Some("resync_required"), notice, 51)
-    assert feed.seen.lookup("/a") == .Some(4)
-    feed.expected.insert("/a", Notice { revision: 5, until: 100 })
-    assert feed.is_news(.Some("resync_required"), notice, 52)
-    feed.expected.insert("/a", Notice { revision: 4, until: 100 })
-    assert feed.is_news(.Some("resync_required"), notice, 101)
-    feed.expected.insert("/a", Notice { revision: 5, until: 100 })
-    assert feed.is_news(.Some("diff"), b"{\"type\":\"diff\",\"project_dir\":\"/a\",\"base_revision\":4,\"revision\":5}", 60)
-    assert feed.expected.len() == 0 && feed.seen.lookup("/a") == .Some(5)
-    assert feed.is_news(.Some("agent_event"), b"{}", 60)
-}
-
-test "the Rust daemon is given an address of its own at our port" {
-    let own = std.sys.SocketAddr.parse("127.0.0.1:7000")?
-    assert "${rust_address(own, 7000)}" == "127.0.0.2:7000"
-    assert "${rust_address(std.sys.SocketAddr.parse("127.0.0.2:0")?, 7001)}" == "127.0.0.3:7001"
-    assert "${rust_address(std.sys.SocketAddr.parse("[::1]:0")?, 7002)}" == "127.0.0.2:7002"
-}
-
 test "a request's project is found in its query too" {
     assert named_project(asked_with_query(.Get, "/v1/plugins", "config_dir=%2Fc&project=%2Fa+b")) == "/a b"
     assert named_project(asked(.Get, "/v1/plugins")) == ""
@@ -369,38 +347,28 @@ test "a change that is on disk counts, even when the files can't be looked at af
         defer std.sys.Fs.remove_tree(docs) ?? ()
         assert (try project_hashes(folder)) is .Err(_)
         let diff = d.apply(.Commit { tx: zonda.proto.Transaction.from_json_bytes(std.bytes.of_str(SPLIT))? })?
-        assert diff.revision == 1 && d.news.wrote && d.session is .None
+        assert diff.revision == 1 && d.session is .None
         assert zonda.doc.load_project_dir(folder)?.to_json_pretty()?.contains("clip-b")
     }
 }
 
-test "project-list MCP tools are registry writers" {
-    assert lists_project_tool(.Create_project { name: "A" })
-    assert lists_project_tool(.Open_project { target: "/p" })
-    assert lists_project_tool(.Switch_project { target: "/p" })
-    assert lists_project_tool(.Delete_project { target: "/p", confirm_title: "P" })
-    assert !lists_project_tool(.List_projects)
-    assert !lists_project_tool(.Inspect_project)
-    assert !lists_project_tool(.Dispatch { tx: zonda.proto.Transaction { label: "x", commands: [] } })
-}
-
-test "a deleted project's cached standing and session are forgotten" {
+test "a deleted project's session is forgotten" {
     provide { Machine, std.tasks.PoolTasks } {
         let td = std.test.TempDir.with_prefix("zondad_edit_forget_")?
         defer std.test.TempDir.close_quiet(move td)
         let folder = timed_project(td.path(), "forget")?
         let e = Edits {}
         e.keep(folder.clone(), Standing {
-            session: .Some(Session.open(folder)?), ahead: true, rust_has_it: true, uncertain: false, rust_wrote_at: 9,
+            session: .Some(Session.open(folder)?),
         })
         e.forget(folder)
         assert e.standings.get_view(folder) is .None
 
         e.keep(folder.clone(), Standing {
-            session: .Some(Session.open(folder)?), ahead: true, rust_has_it: true, uncertain: false, working: true,
+            session: .Some(Session.open(folder)?), working: true,
         })
         e.forget(folder)
         let .Some(kept) = e.standings.get_view(folder) else { fail Failure { message: "standing lost" } }
-        assert kept.session is .None && kept.uncertain && !kept.ahead && !kept.rust_has_it && kept.working
+        assert kept.session is .None && kept.working
     }
 }

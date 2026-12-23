@@ -4,6 +4,11 @@ Runs Rust's frozen daemon (`crates/zondad/tests/`) and command-line (`crates/zon
 integration tests against any external `zondad` or `zonda` binary, without modifying anything in
 `crates/` or `tests/`.
 
+No Rust daemon and no Rust CLI is built, started or looked for: the programs under test are on
+their own. What is built from the frozen sources is the tests, the library types they use, and the
+stand-ins for agents and for Whisper (`zonda-mock-acp`, `zonda-mock-acp-left-out`,
+`zonda-mock-whisper`).
+
 ## How it works
 
 `blood/harness/replay/` is its own Cargo workspace referring to `../../../crates/zonda-*` by path.
@@ -17,17 +22,10 @@ workspace (only writing files whose bytes changed, so Cargo mtimes stay untouche
   left to `$ZT_DAEMON` itself so security tests actually exercise the program under test.
 - **CLI shim (`crates/zonda/`):** replaces the `zonda` binary (`CARGO_BIN_EXE_zonda`) with a tiny
   `exec` wrapper that launches `$ZT_ZONDA`.
-- **Reference Rust binaries (`crates/zondad-real`, `crates/zonda-rust`):** `build-rust` compiles
-  `zondad-rust` (the frozen Rust `zondad` with `ZT_LOOPBACK=1` support) and `zonda-rust` (the
-  frozen Rust `zonda` CLI) into `$CARGO_TARGET_DIR/debug/`.
+- **Frozen library (`crates/zondad-real/`):** `crates/zondad` as a library only, for the client and
+  the types that the tests use.
 
 ## Usage
-
-Build the reference Rust binaries first if you want to verify against Rust:
-
-```bash
-blood/harness/replay/run build-rust
-```
 
 Run the full daemon or CLI suite against any binary:
 
@@ -35,6 +33,10 @@ Run the full daemon or CLI suite against any binary:
 blood/harness/replay/run daemon /path/to/zondad
 blood/harness/replay/run cli    /path/to/zonda
 ```
+
+The CLI starts a daemon, and `acceptance_campaign_pack_e2e` exports with the CLI as well. `run`
+takes the other program from the folder of `PROGRAM`, or from `ZONDA_DAEMON_BIN` or
+`ZONDA_CLI_BIN`, and stops with exit code 2 when there is none.
 
 ### Running only a ticket's test files
 
@@ -72,19 +74,21 @@ blood/harness/replay/run cli    --left-out /path/to/blood-zonda
 
 When `--left-out` is set:
 
-1. Tests listed in [`skip.tsv`](./skip.tsv) (23 daemon tests) are skipped via
+1. Tests listed in [`skip.tsv`](./skip.tsv) (22 daemon tests) are skipped via
    `--skip <test_name>`.
 2. For daemon runs, [`replay-adapt.patch`](./replay-adapt.patch) is applied with `--fuzz=0` to fresh
-   scratch copies of `zonda-mock-acp`, `chat_support` and the 11 affected daemon test files (saving
-   24 tests from the skip list: allowing the 40 kept MCP tools, leaving the brand kit step out of
+   scratch copies of `zonda-mock-acp`, `chat_support` and the 12 affected daemon test files (saving
+   25 tests from the skip list: allowing the 40 kept MCP tools, leaving the brand kit step out of
    two whole agent turns, rewriting the export jobs WS test without PDF, rewriting the
    built-in-effects half of the shader reload test, leaving the dropped brand kit and social copy
-   tools out of the MCP plugin test, looking for a refused brand kit among all plugins, and planting
+   tools out of the MCP plugin test, giving the campaign from video to exports two color Variables of
+   its own in place of the brand kit's and expecting its PDF export to be refused, looking for a refused brand kit among all plugins, and planting
    test secrets through `/v1/secrets/set` instead of `/v1/external-mcp/upsert`).
-   `acceptance_render_frame_mcp` and `acceptance_turn_diff_and_snapshot_render` compare pictures
+   `acceptance_campaign_pack_e2e`, `acceptance_render_frame_mcp` and
+   `acceptance_turn_diff_and_snapshot_render` compare pictures
    with bundled-font text by the ADR-0008 tolerance (same bounding box within 2 px, mean difference
    under 2, PSNR of at least 30 dB); pictures without text must still match Rust's PNG byte for
-   byte. If any hunk no longer fits, `run` stops immediately with exit code 2.
+   byte, and in the campaign so must every pixel above the text. If any hunk no longer fits, `run` stops immediately with exit code 2.
 3. For CLI runs, [`cli-adapt.patch`](./cli-adapt.patch) is applied with `--fuzz=0` to fresh scratch
    copies of three CLI test files: the multi-page export test without PDF (#212), the WGSL
    render-frame test with a built-in effect (#209), and the text export test with the tolerance for
@@ -113,8 +117,7 @@ media providers on `127.0.0.1` and call `start_daemon_with_http_policy(..., Http
 
 The shim sets `ZT_LOOPBACK=1` in the daemon's environment **only** when the test requests
 `allow_loopback_for_tests()`, and explicitly unsets `ZT_LOOPBACK` for every strict-policy daemon
-launch so SSRF checks remain enforced. Any daemon tested with `run daemon` (such as `zondad-rust`
-or the Blood `zondad`) must allow loopback HTTP media endpoints when `ZT_LOOPBACK=1` is set and
+launch so SSRF checks remain enforced. Any daemon tested with `run daemon` must allow loopback HTTP media endpoints when `ZT_LOOPBACK=1` is set and
 refuse them otherwise.
 
 ## Warm cache and no-rebuild behavior
@@ -141,7 +144,8 @@ refuse them otherwise.
 | `ZONDA_REPLAY_JOBS` | `8` | Parallelism passed to `cargo -j` |
 | `ZONDA_REPLAY_TEST_THREADS` | `6` | Threads passed to each test binary (`--test-threads`) |
 | `ZONDA_REPLAY_TIMEOUT` | `300` | Per-test-file timeout in seconds |
-| `ZONDA_DAEMON_BIN` | auto | For `run cli`, overrides which `zondad` binary the CLI auto-spawns |
+| `ZONDA_DAEMON_BIN` | `zondad` beside `PROGRAM` | For `run cli`, the `zondad` that the CLI starts |
+| `ZONDA_CLI_BIN` | `zonda` beside `PROGRAM` | For `run daemon`, the `zonda` that the campaign test runs |
 
 ## Flaky test handling
 

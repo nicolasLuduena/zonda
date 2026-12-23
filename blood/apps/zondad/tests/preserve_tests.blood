@@ -1,0 +1,121 @@
+namespace zondad
+
+// Zonda no longer runs custom shaders (#209) or brand kits (#214), nor writes PDFs (#212). A project
+// that has them must come back byte for byte, whatever is done to the rest of it.
+
+const KEPT_SHADERS: str = "{\"layer_filters\":{\"still\":{\"p1\":{\"box\":[{\"enabled\":true,\"id\":\"fb-1\",\"params\":{\"gain\":{\"type\":\"float\",\"value\":1.75}},\"shader_id\":\"sh-file\"},{\"enabled\":false,\"id\":\"fb-2\",\"shader_id\":\"sh-inline\"}]}}},\"schema_version\":1,\"shaders\":{\"sh-file\":{\"id\":\"sh-file\",\"kind\":\"filter\",\"name\":\"Grade\",\"params\":[{\"component\":0,\"default\":{\"type\":\"float\",\"value\":1.0},\"max\":4.0,\"min\":0.0,\"name\":\"gain\",\"slot\":0}],\"sha256\":\"de839bf453c0497cd7a65e0bcbf0f06d201327e503c802d736c2613102166b7d\",\"source\":{\"path\":\"assets/shaders/grade.wgsl\",\"storage\":\"asset_file\"}},\"sh-inline\":{\"id\":\"sh-inline\",\"kind\":\"filter\",\"name\":\"Half é\",\"sha256\":\"6ecd165b44d8d4c5d4605f4f5c03456597e0bf803f1f54fa3c4069e5599b6160\",\"source\":{\"storage\":\"inline\",\"wgsl\":\"fn fs_filter(c: vec4<f32>) -> vec4<f32> {\\n    return c * 0.5; // half\\n}\\n\"}}}}"
+const KEPT_KIT: str = "{\"bound_variables\":[\"color.background\",\"color.primary\"],\"brand_kit_id\":\"acme\",\"font_sizes\":{\"heading\":64.0},\"logo_path\":\"assets/mark.png\",\"name\":\"Acme\",\"palette\":{\"background\":{\"a\":1.0,\"b\":0.10000000149011612,\"g\":0.05000000074505806,\"r\":0.05000000074505806},\"primary\":{\"a\":1.0,\"b\":1.0,\"g\":0.5,\"r\":0.0}},\"plugin_id\":\"campaign-brand\",\"typography\":{\"body\":\"Inter\",\"heading\":\"Fraunces\"},\"version\":\"2.0.0\",\"voice_notes\":\"Playful, \\\"concise\\\";\\nen español también.\"}"
+const KEPT_VARIABLES: str = "{\"color.primary\":{\"id\":\"color.primary\",\"name\":\"Primary\",\"value\":{\"type\":\"color\",\"value\":{\"r\":0.0,\"g\":0.5,\"b\":1.0,\"a\":1.0}},\"ext\":{\"zonda.brand_kit\":{\"brand_kit_id\":\"acme\",\"plugin_id\":\"campaign-brand\",\"role\":\"primary\"}}}}"
+const KEPT_DELIVERABLES: str = "{\"print\":{\"id\":\"print\",\"name\":\"Print\",\"composition_id\":\"still\",\"format\":\"pdf\",\"width\":64,\"height\":64}}"
+const STILL: str = "\"still\":{\"id\":\"still\",\"name\":\"Still\",\"body\":{\"kind\":\"static\",\"pages\":[{\"id\":\"p1\",\"name\":\"P1\",\"width\":64,\"height\":64,\"background\":{\"r\":0.0,\"g\":0.0,\"b\":0.0,\"a\":1.0},\"layers\":[{\"id\":\"box\",\"name\":\"Box\",\"visible\":true,\"opacity\":1.0,\"transform\":{\"x\":0.0,\"y\":0.0,\"scale_x\":1.0,\"scale_y\":1.0,\"rotation_deg\":0.0},\"content\":{\"kind\":\"shape\",\"geometry\":{\"primitive\":\"rect\",\"width\":10.0,\"height\":10.0,\"corner_radius\":0.0},\"fill\":{\"kind\":\"none\"}}}]}]}}"
+
+/// The files beside `zonda.json` that belong to those features, with bytes nothing should tidy up.
+fn left_out_files() -> Vec<(str, str)> {
+    [
+        ("assets/shaders/grade.wgsl", "fn fs_filter() {}\r\n// kept as it is\n"),
+        ("plugins/campaign-brand/brand-kit.json", "{\n    \"schema_version\": 1,\n  \"id\": \"acme\", \"name\": \"Acme\", \"version\": \"2.0.0\",\n  \"palette\": { \"primary\": \"#0080FF\" }, \"logo_path\": \"assets/mark.png\"\n}"),
+        ("plugins/campaign-brand/assets/mark.png", "\u{1}not really a picture\u{0}"),
+    ]
+}
+
+/// The project of `timed_project`, to which every left-out feature has added something.
+fn left_out_project(root: str) -> str needs { std.sys.Fs } fails { EditError, std.sys.IoError, std.NotFound, zonda.doc.DocError } {
+    let folder = timed_project(root, "kept")?
+    let text = zonda.doc.load_project_dir(folder)?.to_json_pretty()?
+    let more = text
+        .replace("\"compositions\": {", "\"variables\": ${KEPT_VARIABLES}, \"deliverables\": ${KEPT_DELIVERABLES}, \"compositions\": {${STILL},")
+        .replace("\"ext\": {}", "\"ext\": {\"zonda.brand_kit\": ${KEPT_KIT}, \"zonda.shader_effects\": ${KEPT_SHADERS}}")
+    let _ = zonda.doc.save_project_dir(folder, zonda.doc.Project.from_json_bytes(std.bytes.of_str(more))?)?
+    for (name, bytes) in left_out_files() {
+        let path = std.path.join(folder, name)
+        std.sys.Fs.make_dir_all(std.path.parent(path))?
+        std.sys.Fs.write(path, std.bytes.of_str(bytes))?
+    }
+    folder
+}
+
+/// The lines of top-level `key` in a `zonda.json`, or `""` without it.
+fn section_of(text: str, key: str) -> str {
+    let .Ok(from) = try text.find("\n  \"$key\": {\n") else { return "" }
+    let rest = text[from..text.len()]
+    let .Ok(end) = try rest.find("\n  }") else { return "" }
+    "${rest[..end]}"
+}
+
+/// Everything of the left-out features that is on disk, as one text.
+fn left_out_on_disk(folder: str) -> str needs { std.sys.Fs } fails { std.sys.IoError, std.Malformed } {
+    let text = std.sys.Fs.read_text(std.path.join(folder, "zonda.json"))?
+    let all = std.bytes.Bytes.new()
+    for key in ["variables", "deliverables", "ext"] { all.push_str(section_of(text, key)) }
+    for (name, _) in left_out_files() { all.push_str(std.sys.Fs.read_text(std.path.join(folder, name))?) }
+    all.to_str()?
+}
+
+/// Whether the project that the daemon hands out has the left-out records exactly as they were written.
+fn has_left_out(state: str) -> bool {
+    state.contains("\"variables\":${KEPT_VARIABLES}")
+        && state.contains("\"deliverables\":${KEPT_DELIVERABLES}")
+        && state.contains("\"ext\":{\"zonda.brand_kit\":${KEPT_KIT},\"zonda.shader_effects\":${KEPT_SHADERS}}")
+}
+
+test "shaders, brand kits and PDF deliverables come back byte for byte after edits elsewhere" {
+    provide {
+        Machine, std.tasks.PoolTasks, media_import.MediaImportFfi,
+        render.Wgpu, render.Memory, render.WgpuCallbacks,
+        text.HarfBuzz, text.Memory, text.Pens, text.BundledFiles,
+        frames.FramesFfi, std.Unsafe
+    } {
+        let td = std.test.TempDir.with_prefix("zondad_preserve_")?
+        defer std.test.TempDir.close_quiet(move td)
+        let folder = left_out_project(td.path())?
+        let here = "{\"project_dir\":${quoted(folder)}"
+        let before = left_out_on_disk(folder)?
+        // Otherwise the comparisons below would compare nothing with nothing.
+        for key in ["sh-file", "sh-inline", "zonda.brand_kit", "\"format\": \"pdf\"", "color.primary", "kept as it is"] {
+            assert before.contains(key)
+        }
+        let title = "{\"label\":\"Title\",\"commands\":[{\"type\":\"set_project_title\",\"title\":\"Another\"}]}"
+        let drop = "{\"label\":\"Drop\",\"commands\":[{\"type\":\"remove_deliverable\",\"deliverable_id\":\"print\"},{\"type\":\"set_project_ext\",\"namespace\":\"zonda.brand_kit\",\"value\":null},{\"type\":\"set_project_ext\",\"namespace\":\"zonda.shader_effects\",\"value\":null}]}"
+
+        let d = desk_for(folder)?
+        // What each step posts, and whether the left-out records are there after it.
+        let steps = [
+            ("tx", ",\"transaction\":${SPLIT}}", true),
+            ("tx", ",\"transaction\":${title}}", true),
+            ("undo", "}", true),
+            ("undo", "}", true),
+            ("redo", "}", true),
+            ("redo", "}", true),
+            ("snapshots/create", ",\"label\":\"kept\"}", true),
+            // They come back too when an edit took them away.
+            ("tx", ",\"transaction\":${drop}}", false),
+            ("undo", "}", true),
+            ("redo", "}", false),
+        ]
+        for (path, rest, kept) in steps {
+            let (reply, _) = d.told("/v1/projects/$path", "${here}${rest}")?
+            if reply.status != 200 || (left_out_on_disk(folder)? == before) != kept {
+                fail Failure { message: "after $path$rest" }
+            }
+        }
+
+        let snapshot = zonda.snapshots.list_snapshots(folder)?[0].snapshot_id.clone()
+        let (restored, _) = d.told("/v1/projects/snapshots/restore", "${here},\"snapshot_id\":${quoted(snapshot)}}")?
+        assert restored.status == 200
+        assert left_out_on_disk(folder)? == before
+        let (state, _) = d.told("/v1/projects/snapshot", "${here}}")?
+        assert has_left_out(state.body)
+
+        // Opened again from its files, and edited once more.
+        let again = desk_for(folder)?
+        let (reopened, _) = again.told("/v1/projects/snapshot", "${here}}")?
+        assert has_left_out(reopened.body) && reopened.body.contains("\"clip-b\"")
+        let (undone, _) = again.told("/v1/projects/undo", "${here}}")?
+        let (edited, _) = again.told("/v1/projects/tx", "${here},\"transaction\":${title}}")?
+        assert undone.status == 200 && edited.status == 200
+        // Undoing the restore brings back the project without them, on which only the title changed.
+        assert left_out_on_disk(folder)? != before
+        let (back, _) = again.told("/v1/projects/snapshots/restore", "${here},\"snapshot_id\":${quoted(snapshot)}}")?
+        assert back.status == 200 && left_out_on_disk(folder)? == before
+    }
+}

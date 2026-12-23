@@ -4,6 +4,7 @@
 namespace zondad
 
 pub const VOICE_SYNTH_PATH: str = "/v1/media-tools/audio-synth"
+const VOICE_TOOL: str = "audio_synth"
 
 /// Route group for voiceover synthesis (`POST /v1/media-tools/audio-synth`).
 pub fn voice() -> Group {
@@ -11,17 +12,6 @@ pub fn voice() -> Group {
         name: "voice",
         paths: [VOICE_SYNTH_PATH],
     }
-}
-
-/// Outcome of planning a `POST /v1/media-tools/audio-synth` request on a general worker.
-pub enum VoicePlan {
-    /// Hand off to the Rust daemon (e.g. `HttpAsync` cloud TTS tools or oversized provenance).
-    Pass_on,
-    /// Reject immediately with exact HTTP status and JSON error body.
-    Refuse(Reply),
-    /// Run as a tracked local `MediaJob` on the job worker pool, replying to the waiting HTTP client
-    /// once complete.
-    Start(MediaJobSpec),
 }
 
 /// Discovers all valid `MediaToolManifest`s in precedence order (built-in -> `config_dir/plugins`
@@ -154,33 +144,37 @@ pub fn read_copy_doc_for_synth(
     (text, normalized)
 }
 
-/// Plans a `POST /v1/media-tools/audio-synth` request on a general worker thread.
-pub fn plan_voice_call(
-    body: [u8],
-    folders: PluginFolders,
-    default_config_dir: Option<str>,
-    policy: zonda.tools.HttpEndpointPolicy,
-) -> VoicePlan needs { std.sys.Fs } {
-    let planned = try plan_voice_inner(body, folders, default_config_dir, policy)
-    match planned {
-        .Ok(plan) => plan,
-        .Err(err) => .Refuse(err.to_reply()),
+/// Works out what a `POST /v1/media-tools/audio-synth` asks for.
+pub fn plan_voice_call(body: [u8], settings: PlanSettings) -> MediaPlan needs { std.sys.Fs } {
+    let planned = try {
+        let asked = decode_audio_synth_daemon_request(body)?
+        plan_voice(JobPlace { project_dir: asked.project_dir, config_dir: asked.config_dir }, asked.request, settings)?
+    }
+    match move planned { .Ok(spec) => .Start(spec), .Err(err) => .Refuse(err.to_reply()) }
+}
+
+/// [[plan_agent_job]] for the tool `audio_synth`. The agent waits for the audio.
+fn plan_agent_voice_job(id: str, args: ToolArgs, caller: Caller, settings: PlanSettings) -> Sorted needs { std.sys.Fs } fails { Failure } {
+    let asked = args.text("project_dir")?
+    args.only(["project_dir", "text", "copy_doc_path", "language", "tool_id", "voice_id", "speed", "deliverable_id", "track_id", "timeline_start_ticks"])?
+    let project = canonical_if_there(caller.project(asked)?)
+    let fields = args.fields.clone()
+    let _ = fields.remove("project_dir")
+    // As in Rust, what is wrong first in the order of the names is told.
+    let request = try { AudioSynthRequest.from_json_str(as_value(raw_object(fields), false))? } catch { e => fail Failure { message: "invalid audio_synth arguments: ${proto_detail(e)}" } }
+    try { request.validate()? } catch { e => fail Failure { message: e.message() } }
+    let planned = try plan_voice(JobPlace { project_dir: project.clone() }, request, settings)
+    match move planned {
+        .Ok(spec) => .Job { id: id.clone(), project, spec, waits: true },
+        .Err(e) => fail Failure { message: job_refusal(e.message()) },
     }
 }
 
-fn plan_voice_inner(
-    body: [u8],
-    folders: PluginFolders,
-    default_config_dir: Option<str>,
-    policy: zonda.tools.HttpEndpointPolicy,
-) -> VoicePlan needs { std.sys.Fs } fails { VoiceError } {
-    let daemon_req = decode_audio_synth_daemon_request(body)?
-    let request = daemon_req.request
-    try { request.validate()? } catch { pe => fail .Proto(pe) }
+fn voice_job_error(e: JobError) -> VoiceError { VoiceError.Plugin { message: e.message.clone(), status: e.status } }
 
-    try { zonda.doc.validate_no_traversal_str(daemon_req.project_dir)? } catch { de => fail .Doc(de) }
-    let canonical_dir = try { zonda.doc.canonicalize_existing(daemon_req.project_dir)? } catch { de => fail .Doc(de) }
-    let project = try { zonda.doc.load_project_dir(canonical_dir)? } catch { de => fail .Doc(de) }
+fn plan_voice(place: JobPlace, request: AudioSynthRequest, settings: PlanSettings) -> MediaJobSpec needs { std.sys.Fs } fails { VoiceError } {
+    try { request.validate()? } catch { pe => fail .Proto(pe) }
+    let (canonical_dir, project) = try { open_job_project(place.project_dir)? } catch { e => fail voice_job_error(e) }
 
     let (resolved_text, source_copy_doc_path): (str, Option<str>) = match (request.text, request.copy_doc_path) {
         (.Some(inline), .None) => (inline.clone(), .None),
@@ -195,49 +189,12 @@ fn plan_voice_inner(
         }
     }
 
-    let config_dir = match daemon_req.config_dir {
-        .Some(raw) => {
-            try { zonda.doc.validate_no_traversal_str(raw)? } catch { de => fail .Doc(de) }
-            raw.clone()
-        }
-        .None => {
-            let remembered = folders.find(daemon_req.project_dir, canonical_dir)
-            if remembered is .Some(dir) {
-                dir
-            } else if default_config_dir is .Some(dir) {
-                try { zonda.doc.validate_no_traversal_str(dir)? } catch { de => fail .Doc(de) }
-                dir.clone()
-            } else {
-                return .Pass_on
-            }
-        }
-    }
+    let config_dir = try { settings.config_dir_for(place.config_dir, place.project_dir, canonical_dir)? } catch { e => fail voice_job_error(e) }
+    let resolved_tool = resolve_audio_synth_tool(request.tool_id, config_dir, canonical_dir, settings.policy)?
 
-    let resolved_tool = resolve_audio_synth_tool(request.tool_id, config_dir, canonical_dir, policy)?
-
-    // Fail fast on invalid timeline placement before running any tool or handing off to Rust.
+    // Fail fast on invalid timeline placement before running any tool.
     precheck_audio_synth_placement(project, request)?
-
-    // Like the typed requests for pictures, this one leaves tools behind HTTP to the Rust daemon.
-    if !(resolved_tool.backend_kind() is .Subprocess) {
-        // Still pre-validate `{voice_id}` path segment security when present in submit.url.
-        if resolved_tool.effective_backend() is .HttpAsync(cfg) && cfg.submit.url.contains("{voice_id}") {
-            let encoded_voice = validate_url_path_voice_id(request.voice_id)?
-            let expanded = voice_replace_all(cfg.submit.url, "{voice_id}", encoded_voice)
-            validate_no_dot_url_path_segments(expanded)?
-        }
-        return .Pass_on
-    }
-
-    // Validate subprocess tool manifest and audio_synth output extension.
-    try { resolved_tool.validate_with_policy(policy)? } catch {
-        te => fail .Plugin { message: te.message(), status: 400 },
-    }
-    if project.ext.get_view(zonda.tools.MEDIA_PROVENANCE_EXT_NAMESPACE) is .Some(record)
-        && record.len() > MAX_LOCAL_PROVENANCE_BYTES
-    {
-        return .Pass_on
-    }
+    try { resolved_tool.validate_with_policy(settings.policy)? } catch { te => fail .Plugin { message: te.message(), status: 400 } }
 
     let params: Map<str, std.json.Value> = Map.new()
     params.insert("text", .Str { value: resolved_text })
@@ -245,59 +202,12 @@ fn plan_voice_inner(
     params.insert("voice_id", .Str { value: request.voice_id.clone() ?? "" })
     params.insert("speed", clean_f32_json_value(request.speed ?? 1.0f32))
 
-    .Start(MediaJobSpec {
+    MediaJobSpec {
         project_dir: canonical_dir,
         config_dir,
         tool: resolved_tool,
         params,
-        voice: .Some(VoiceSynthJobSpec {
-            request,
-            source_copy_doc_path,
-        }),
-    })
-}
-
-priv fn voice_replace_all(haystack: str, needle: str, replacement: str) -> str {
-    if needle.is_empty() { return haystack.clone() }
-    let parts = haystack.split(needle)
-    let out = ""
-    for i in 0..parts.len() {
-        if i > 0 { out.push(replacement) }
-        out.push(parts[i])
-    }
-    out
-}
-
-/// Hands a `POST /v1/media-tools/audio-synth` request to a general worker for planning.
-fn Front.ask_voice_synth(mut f: Front, i: u64, move request: Request) needs { std.sys.Net, std.sys.Poll } {
-    if !(request.method is .Post) { f.to_rust(i, move request); return }
-    let body = std.bytes.Bytes.new()
-    body.push_bytes(request.body.view_of())
-    f.jobs.push(Job.Plan_voice {
-        who: f.name(i),
-        body,
-        folders: f.media.folders.clone(),
-        default_config_dir: f.default_config_dir.clone(),
-        policy: f.http_policy,
-    })
-    f.clients[i].request = .Some(move request)
-}
-
-/// Carries out the planned `audio_synth` action: passes HttpAsync tools on to Rust, refuses
-/// invalid requests immediately, or starts a tracked local job and keeps client `i` waiting until
-/// the job finishes.
-fn Front.voice_planned(mut f: Front, i: u64, plan: VoicePlan) needs { std.sys.Clock, std.sys.Net, std.sys.Poll } {
-    match plan {
-        .Pass_on => f.to_rust_waiting(i),
-        .Refuse(reply) => f.answer(i, reply),
-        .Start(planned) => {
-            let spec = planned.clone()
-            spec.caller = f.name(i)
-            let started = try f.start_job(mut spec)
-            match started {
-                .Ok(_) => f.clients[i].request = .None,
-                .Err(e) => f.answer(i, Reply.error(e.status, e.message)),
-            }
-        }
+        policy: settings.policy,
+        voice: .Some(VoiceSynthJobSpec { request: request.clone(), source_copy_doc_path }),
     }
 }

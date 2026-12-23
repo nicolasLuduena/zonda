@@ -4,7 +4,7 @@ namespace zondad
 fn rpc(message: str, caller: Caller) -> str needs { std.sys.Fs } {
     match sort_call(std.bytes.of_str(message), caller, no_settings()) {
         .Answered { reply } => "${reply.status} ${reply.body}",
-        .Rust { project } => "rust ${project}",
+        .Asked { .. } => "asked",
         .Queued { project, .. } => "queued ${project}",
         .Job { project, .. } => "job ${project}",
     }
@@ -18,9 +18,9 @@ fn refusal(message: str) -> str { "200 ${tool_refusal("7", message).body}" }
 
 /// Calls a tool on an open project and answers its `structuredContent`, or the text of its refusal.
 fn Desk.called(mut d: Desk, tool: str, args: str) -> (str, Option<Change>) needs {
-    std.sys.Clock, std.sys.Fs, std.sys.Net, std.sys.Poll, std.sys.Process, std.sys.Random, std.sys.Stdio,
-    render.Wgpu, render.Memory, render.WgpuCallbacks, text.TextFfi, frames.FramesFfi, std.Unsafe
-} fails { EditError, Failure } {
+    std.sys.Clock, std.sys.Fs, std.sys.Process, std.sys.Random, std.sys.Stdio,
+    media_import.MediaImportFfi, render.Wgpu, render.Memory, render.WgpuCallbacks, text.TextFfi, frames.FramesFfi, std.Unsafe
+} fails { Failure } {
     let lock = std.sync.Shared.new_mutex<u8>(0u8)
     defer { std.sync.Shared.release_mutex<u8>(move lock) }
     let caller = Caller.Agent { project: d.project.clone(), room: 0 }
@@ -35,9 +35,9 @@ fn Desk.called_with(
     facts: Facts,
     lock: view std.sync.Shared<std.sync.Mutex<u8>>,
 ) -> (str, Option<Change>) needs {
-    std.sys.Clock, std.sys.Fs, std.sys.Net, std.sys.Poll, std.sys.Process, std.sys.Random, std.sys.Stdio,
-    render.Wgpu, render.Memory, render.WgpuCallbacks, text.TextFfi, frames.FramesFfi, std.Unsafe
-} fails { EditError, Failure } {
+    std.sys.Clock, std.sys.Fs, std.sys.Process, std.sys.Random, std.sys.Stdio,
+    media_import.MediaImportFfi, render.Wgpu, render.Memory, render.WgpuCallbacks, text.TextFfi, frames.FramesFfi, std.Unsafe
+} fails { Failure } {
     let chats = std.sync.Mutex.new(Chats.new())
     defer { Chats.release(std.sync.Mutex.into_inner(move chats)) }
     d.called_beside(tool, args, caller, facts, lock, chats)?
@@ -53,19 +53,19 @@ fn Desk.called_beside(
     lock: view std.sync.Shared<std.sync.Mutex<u8>>,
     chats: std.sync.Mutex<Chats>,
 ) -> (str, Option<Change>) needs {
-    std.sys.Clock, std.sys.Fs, std.sys.Net, std.sys.Poll, std.sys.Process, std.sys.Random, std.sys.Stdio,
-    render.Wgpu, render.Memory, render.WgpuCallbacks, text.TextFfi, frames.FramesFfi, std.Unsafe
-} fails { EditError, Failure } {
+    std.sys.Clock, std.sys.Fs, std.sys.Process, std.sys.Random, std.sys.Stdio,
+    media_import.MediaImportFfi, render.Wgpu, render.Memory, render.WgpuCallbacks, text.TextFfi, frames.FramesFfi, std.Unsafe
+} fails { Failure } {
     let cache = std.sync.Shared.new_mutex<PluginCache>(PluginCache.new(false))
     defer { std.sync.Shared.release_mutex<PluginCache>(move cache) }
     match sort_call(std.bytes.of_str(call_text(tool, args)), caller, no_settings()) {
         .Queued { call, project, .. } => {
             if project != "" && project != d.project { d.project = project }
-            let (reply, change) = d.use_tool(call, false, facts, lock, cache, chats)?
+            let (reply, change) = d.use_tool(call, facts, lock, cache, chats)
             (content_of(reply.body)?, change)
         }
         .Answered { reply } => (content_of(reply.body)?, .None),
-        .Rust { .. } | .Job { .. } => fail Failure { message: "`${tool}` is not one for the project's queue" },
+        .Asked { .. } | .Job { .. } => fail Failure { message: "`${tool}` is not one for the project's queue" },
     }
 }
 
@@ -129,22 +129,26 @@ test "the list has the forty tools, and each of them has a home" {
             assert rpc(call_text(gone, "{}"), .Owner)
                 == "200 {\"error\":{\"code\":-32602,\"message\":\"unknown MCP tool `${gone}`\"},\"id\":7,\"jsonrpc\":\"2.0\"}"
         }
-        assert tool_home("run_media_tool", "list_media") is .Blood
+        assert tool_home("run_media_tool", "list_media") is .Turn
         assert tool_home("run_media_tool", "image_gen") is .Job && tool_home("generate_image", "") is .Job && tool_home("video_gen", "") is .Job
-        for other in ["transcribe_media", "start_media_job", "nonsense", ""] { assert tool_home("run_media_tool", other) is .Rust }
+        assert tool_home("run_media_tool", "start_media_job") is .Job
+        for job in ["audio_synth", "matte_segment", "inpaint_edit"] { assert tool_home(job, "") is .Job }
+        // The other names it says something about in the project's turn.
+        for other in ["transcribe_media", "nonsense", ""] { assert tool_home("run_media_tool", other) is .Turn }
+        for asked in ["export_start", "export_status", "export_cancel", "media_job_status", "media_job_cancel"] { assert tool_home(asked, "") is .Loop }
         for project_tool in ["list_projects", "create_project", "open_project", "switch_project", "delete_project"] {
-            assert tool_home(project_tool, "") is .Blood
+            assert tool_home(project_tool, "") is .Turn
         }
     }
 }
 
-test "plugin tools are Blood's and their arguments are checked in Rust's order" {
+test "the arguments of plugin tools are checked in Rust's order" {
     provide { Machine } {
         for name in [
             "list_plugins", "reload_plugins", "apply_platform_preset",
             "apply_caption_style", "apply_shader_filter", "apply_clip_transition",
         ] {
-            assert tool_home(name, "") is .Blood
+            assert tool_home(name, "") is .Turn
         }
         let none: Caller = .Owner
         assert rpc(call_text("list_plugins", "{\"kind\":3}"), none)
@@ -194,7 +198,7 @@ test "arguments are refused in the order and the words of the Rust daemon" {
         assert rpc(call_text("create_project", "{\"name\":\"A\"}"), none) == "queued "
         assert rpc(call_text("open_project", "null"), none) == refusal("missing required string argument `project_dir`")
         assert rpc(call_text("delete_project", "{\"project_dir\":\"/p\"}"), none) == refusal("missing required string argument `confirm_title`")
-        assert rpc(call_text("run_media_tool", "{\"project_dir\":\"/nowhere/p\",\"tool_name\":\"image_gen\",\"args\":{\"prompt\":\"x\"}}"), none) == "rust /nowhere/p"
+        assert rpc(call_text("run_media_tool", "{\"project_dir\":\"/nowhere/p\",\"tool_name\":\"image_gen\",\"args\":{\"prompt\":\"x\"}}"), none) == refusal("AgentHost rejected operation: I/O error at /nowhere/p: No such file or directory")
     }
 }
 
@@ -308,7 +312,7 @@ fn loaded_registry(config: str) -> ProjectRegistry needs { std.sys.Fs } fails { 
 
 test "history half of the frozen plugins and history test, without dropped features" {
     provide {
-        Machine, std.tasks.PoolTasks,
+        Machine, std.tasks.PoolTasks, media_import.MediaImportFfi,
         render.Wgpu, render.Memory, render.WgpuCallbacks,
         text.HarfBuzz, text.Memory, text.Pens, text.BundledFiles,
         frames.FramesFfi, std.Unsafe
@@ -396,14 +400,14 @@ test "an agent reaches its own project and no other" {
 
         std.sys.write_text(std.path.join(own, "a.mp4"), "a")?
         std.sys.write_text(std.path.join(other, "b.mp4"), "b")?
-        check_media_path(agent, "${own}/a.mp4", "source_path")?
-        check_media_path(.Owner, "relative/../x", "source_path")?
+        agent.check_media_path("${own}/a.mp4", "source_path")?
+        Caller.Owner.check_media_path("relative/../x", "source_path")?
         for path in ["${other}/b.mp4", "${own}/out/b.mp4"] {
-            assert (try check_media_path(agent, path, "source_path")) is .Err(Failure { message: "MCP session token cannot access media outside its bound Project directory via `source_path`" })
+            assert (try agent.check_media_path(path, "source_path")) is .Err(Failure { message: "MCP session token cannot access media outside its bound Project directory via `source_path`" })
         }
-        assert (try check_media_path(agent, "a.mp4", "source_path")) is .Err(Failure { message: "session-scoped MCP token requires absolute `source_path` inside its bound Project directory" })
-        assert (try check_media_path(agent, "${own}/none", "source_path")) is .Err(Failure { message: m }) && m == "invalid `source_path` `${own}/none`: No such file or directory (os error 2)"
-        assert (try check_media_path(agent, "${own}/../x", "source_path")).is_err()
+        assert (try agent.check_media_path("a.mp4", "source_path")) is .Err(Failure { message: "session-scoped MCP token requires absolute `source_path` inside its bound Project directory" })
+        assert (try agent.check_media_path("${own}/none", "source_path")) is .Err(Failure { message: m }) && m == "invalid `source_path` `${own}/none`: No such file or directory (os error 2)"
+        assert (try agent.check_media_path("${own}/../x", "source_path")).is_err()
     }
 }
 
@@ -417,7 +421,7 @@ test "fractions of a project are widened like in Rust, and foreign values are no
 
 test "tools look at a project, edit it, and go through its history" {
     provide {
-        Machine, std.tasks.PoolTasks,
+        Machine, std.tasks.PoolTasks, media_import.MediaImportFfi,
         render.Wgpu, render.Memory, render.WgpuCallbacks,
         text.HarfBuzz, text.Memory, text.Pens, text.BundledFiles,
         frames.FramesFfi, std.Unsafe
@@ -434,7 +438,6 @@ test "tools look at a project, edit it, and go through its history" {
         // The bare diff, unlike the answers of the history tools.
         assert diff.starts_with("{\"base_revision\":0,") && diff.contains("\"clip-b\"") && !diff.contains("project_dir")
         assert change is .Some(c) && c.base == 0 && c.revision == 1 && c.event.starts_with("{\"type\":\"diff\",")
-        assert d.news.wrote
         let (undone, change2) = d.called("undo", "{}")?
         assert undone.contains("\"project_dir\":${quoted(folder)}") && undone.contains("\"revision\":2}") && change2 is .Some(_)
         let (_, change3) = d.called("redo", "{}")?
@@ -461,7 +464,7 @@ test "tools look at a project, edit it, and go through its history" {
 
 test "tools show Copy Docs, transcripts and media, and stay inside the project" {
     provide {
-        Machine, std.tasks.PoolTasks,
+        Machine, std.tasks.PoolTasks, media_import.MediaImportFfi,
         render.Wgpu, render.Memory, render.WgpuCallbacks,
         text.HarfBuzz, text.Memory, text.Pens, text.BundledFiles,
         frames.FramesFfi, std.Unsafe
@@ -507,30 +510,6 @@ test "tools show Copy Docs, transcripts and media, and stay inside the project" 
         assert probed.contains("\"disk_bytes\":3") && probed.contains("\"size_bytes\":4096")
         assert d.called("run_media_tool", "{\"tool_name\":\"probe_media\"}")?.0.contains("probe_media requires string `args.media_id`")
         assert d.called("run_media_tool", "{\"tool_name\":\"verify_media\",\"args\":{\"media_id\":\"q\"}}")?.0.contains("Smart Media `q` not found")
-    }
-}
-
-test "a tool goes on to the Rust daemon when Blood cannot tell what that one is doing" {
-    provide {
-        Machine, std.tasks.PoolTasks,
-        render.Wgpu, render.Memory, render.WgpuCallbacks,
-        text.HarfBuzz, text.Memory, text.Pens, text.BundledFiles,
-        frames.FramesFfi, std.Unsafe
-    } {
-        let td = std.test.TempDir.with_prefix("zondad_mcp_unsure_")?
-        defer std.test.TempDir.close_quiet(move td)
-        let folder = timed_project(td.path(), "unsure")?
-        let d = desk_for(folder)?
-        // Nobody answers for the Rust daemon here, and this time it has to be asked.
-        let undo = ToolCall { id: "1", project: folder.clone(), work: .Undo }
-        let lock = std.sync.Shared.new_mutex<u8>(0u8)
-        defer std.sync.Shared.release_mutex<u8>(move lock)
-        let cache = std.sync.Shared.new_mutex<PluginCache>(PluginCache.new(false))
-        defer { std.sync.Shared.release_mutex<PluginCache>(move cache) }
-        let chats = std.sync.Mutex.new(Chats.new())
-        defer { Chats.release(std.sync.Mutex.into_inner(move chats)) }
-        assert (try d.use_tool(undo, true, Facts { pid: 1, stopping: false }, lock, cache, chats)) is .Err(EditError.NotOurs { .. })
-        assert !d.news.wrote && d.is_as_blood_left_it()
     }
 }
 
@@ -585,8 +564,7 @@ fn png_head(width: u32, height: u32) -> std.bytes.Bytes {
 }
 
 fn empty_desk() -> Desk {
-    let nobody = RustSide { port: 1, addr: std.sys.SocketAddr.localhost(1), token: "" }
-    Desk { project: "", session: .None, rust: nobody, news: News {} }
+    Desk { project: "", session: .None }
 }
 
 fn project_facts(config: str, projects: str) -> Facts {
@@ -632,9 +610,9 @@ test "the trash folder is created safely and keeps deleted projects" {
         let facts = project_facts(cfg, projects)
         let lock = std.sync.Shared.new_mutex<u8>(0u8)
         defer std.sync.Shared.release_mutex<u8>(move lock)
-        let nobody = RustSide { port: 1, addr: std.sys.SocketAddr.localhost(1), token: "" }
 
-        let (created, change) = create_project_result(facts, lock, nobody, "Trash Me")?
+        let maker = Desk { project: "", session: .None }
+        let (created, change) = maker.create_project_result(facts, lock, "Trash Me")?
         assert created.contains("\"title\":\"Trash Me\"") && created.contains("\"revision\":0")
         assert change.everywhere && change.broadcast.len() == 1
         let .Some(created_dir_raw) = find_value(created, "project_dir") else { fail Failure { message: "no project_dir" } }
@@ -678,16 +656,11 @@ test "trash names are bounded lowercase ASCII slugs" {
     assert sanitize_trash_slug("Été 2026") == "t-2026"
     assert compact_timestamp_for_filename("2026-12-23T15:40:18Z") == "20261223T154018Z"
     assert compact_timestamp_for_filename("") == "0"
-    assert !has_active_export(b"{\"project_dir\":\"/a\",\"jobs\":[]}")
-    assert !has_active_export(b"{\"jobs\":[{\"progress\":{\"state\":\"completed\"}},{\"progress\":{\"state\":\"failed\"}},{\"progress\":{\"state\":\"cancelled\"}}]}")
-    assert has_active_export(b"{\"jobs\":[{\"progress\":{\"state\":\"running\"}}]}")
-    assert has_active_export(b"{\"jobs\":[{\"progress\":{\"state\":\"queued\"}}]}")
-    assert has_active_export(b"nonsense")
 }
 
 test "project tools list, create, open and switch over MCP" {
     provide {
-        Machine, std.tasks.PoolTasks,
+        Machine, std.tasks.PoolTasks, media_import.MediaImportFfi,
         render.Wgpu, render.Memory, render.WgpuCallbacks,
         text.HarfBuzz, text.Memory, text.Pens, text.BundledFiles,
         frames.FramesFfi, std.Unsafe
@@ -761,52 +734,24 @@ test "project tools list, create, open and switch over MCP" {
     }
 }
 
-fn close_listener_quiet(move fd: std.os.Fd) needs { std.sys.Net } {
-    let _ = try std.sys.Net.close(move fd)
-}
-
-/// A minimal Rust daemon for deletes, which ask it for its exports and its media jobs: it has none.
-fn idle_rust_answers(listener: std.os.Fd, count: u64) needs { std.sys.Net } {
-    let ok = "HTTP/1.1 200 OK\r\nContent-Length: 11\r\nConnection: close\r\n\r\n{\"jobs\":[]}"
-    for _ in 0..count {
-        let conn_opt: Option<std.os.Fd> = try { .Some(std.sys.Net.accept(listener)?) } catch {
-            std.sys.IoError { .. } => .None,
-        }
-        match move conn_opt {
-            .Some(conn) => {
-                let heard = std.bytes.Bytes.new()
-                let _ = try std.sys.Net.recv_upto(conn, mut heard, 65_536u64)
-                let _ = try std.sys.Net.send(conn, ok)
-                let _ = try std.sys.Net.close(move conn)
-            }
-            .None => (),
-        }
-    }
-}
-
-/// How many requests [[run_delete_checks]] sends to the Rust daemon: two for each delete that gets
-/// past what Blood knows itself, and one when only a media job of Blood's is in the way.
-const DELETE_QUESTIONS: u64 = 7
-
 fn run_delete_checks(
     cfg: str,
     projects: str,
     created_dir: str,
     other_dir: str,
-    rust: RustSide,
     lock: view std.sync.Shared<std.sync.Mutex<u8>>,
 ) -> bool needs {
-    std.sys.Clock, std.sys.Fs, std.sys.Net, std.sys.Poll, std.sys.Process, std.sys.Random, std.sys.Stdio,
-    render.Wgpu, render.Memory, render.WgpuCallbacks, text.TextFfi, frames.FramesFfi, std.Unsafe
+    std.sys.Clock, std.sys.Fs, std.sys.Process, std.sys.Random, std.sys.Stdio,
+    media_import.MediaImportFfi, render.Wgpu, render.Memory, render.WgpuCallbacks, text.TextFfi, frames.FramesFfi, std.Unsafe
 } fails { EditError, Failure } {
     // A live filtered feed for the target Project blocks deletion.
-    let filtered_feeds: Vec<Feed> = [Feed { stage: .Live, project: .Some(created_dir.clone()) }]
+    let filtered_feeds: Vec<Feed> = [Feed { open: true, project: .Some(created_dir.clone()) }]
     let filtered_facts = Facts {
         pid: 1, stopping: false, config_dir: cfg.clone(), default_config_dir: .Some(cfg.clone()), projects_dir: .Some(projects.clone()),
         ws_subscribers: ws_subscribed_projects(filtered_feeds),
     }
     let args = "{\"project_dir\":${quoted(created_dir)},\"confirm_title\":\"Delete Me\"}"
-    let desk = Desk { project: "", session: .None, rust: rust.clone(), news: News {} }
+    let desk = Desk { project: "", session: .None }
     let chats = std.sync.Mutex.new(Chats.new())
     defer { Chats.release(std.sync.Mutex.into_inner(move chats)) }
 
@@ -836,9 +781,9 @@ fn run_delete_checks(
 
     // Unfiltered feeds, feeds for another Project and closed feeds do not count as subscribers.
     let other_feeds: Vec<Feed> = [
-        Feed { stage: .Live, project: .None },
-        Feed { stage: .Greeting, project: .Some(other_dir.clone()) },
-        Feed { stage: .Free, project: .Some(created_dir.clone()) },
+        Feed { open: true, project: .None },
+        Feed { open: true, project: .Some(other_dir.clone()) },
+        Feed { project: .Some(created_dir.clone()) },
     ]
     let other_facts = Facts {
         pid: 1, stopping: false, config_dir: cfg.clone(), default_config_dir: .Some(cfg.clone()), projects_dir: .Some(projects.clone()),
@@ -848,10 +793,10 @@ fn run_delete_checks(
         .Queued { call, .. } => call,
         _ => return false,
     }
-    let open_desk = Desk { project: created_dir.clone(), session: .Some(Session.open(created_dir)?), rust: rust.clone(), news: News {} }
+    let open_desk = Desk { project: created_dir.clone(), session: .Some(Session.open(created_dir)?) }
     let cache = std.sync.Shared.new_mutex<PluginCache>(PluginCache.new(false))
     defer { std.sync.Shared.release_mutex<PluginCache>(move cache) }
-    let (reply, change) = open_desk.use_tool(call, false, other_facts, lock, cache, chats)?
+    let (reply, change) = open_desk.use_tool(call, other_facts, lock, cache, chats)
     // Its chats go with it.
     let rooms = chats.with { mut c => c.rooms.len() + c.deleting.len() }
     if rooms != 0 { return false }
@@ -865,48 +810,26 @@ fn run_delete_checks(
 }
 
 fn delete_project_scenarios(cfg: str, projects: str, root: str) -> bool needs {
-    std.sys.Clock, std.sys.Fs, std.sys.Net, std.sys.Poll, std.sys.Process, std.sys.Random, std.sys.Stdio, std.tasks.Tasks,
-    render.Wgpu, render.Memory, render.WgpuCallbacks, text.TextFfi, frames.FramesFfi, std.Unsafe
-} fails { EditError, Failure, std.sys.IoError } {
+    std.sys.Clock, std.sys.Fs, std.sys.Process, std.sys.Random, std.sys.Stdio,
+    media_import.MediaImportFfi, render.Wgpu, render.Memory, render.WgpuCallbacks, text.TextFfi, frames.FramesFfi, std.Unsafe
+} fails { EditError, Failure } {
     let lock = std.sync.Shared.new_mutex<u8>(0u8)
     defer std.sync.Shared.release_mutex<u8>(move lock)
-    let nobody = RustSide { port: 1, addr: std.sys.SocketAddr.localhost(1), token: "" }
     let create_facts = Facts {
         pid: 1, stopping: false, config_dir: cfg.clone(), default_config_dir: .Some(cfg.clone()), projects_dir: .Some(projects.clone()),
     }
-    let (created, _) = create_project_result(create_facts, lock, nobody, "Delete Me")?
+    let maker = Desk { project: "", session: .None }
+    let (created, _) = maker.create_project_result(create_facts, lock, "Delete Me")?
     let .Some(created_raw) = find_value(created, "project_dir") else { fail Failure { message: "no project_dir" } }
     let created_dir = json_unquote(created_raw)
     let other_dir = init_project_in(std.path.join(root, "other"), "Other", NOW)?
 
-    let listener: std.os.Fd = std.sys.Net.listen(
-        std.sys.SocketAddr.V4 { ip: std.sys.Ipv4Addr.LOCALHOST, port: 0u16 },
-        std.sys.ListenOptions {},
-    )?
-    defer close_listener_quiet(move listener)
-    let port: u16 = std.sys.Net.local_port(listener)?
-    let rust = RustSide { port, addr: std.sys.SocketAddr.localhost(port), token: "t" }
-
-    let checked: Result<bool, Failure> = scope {
-        let srv = fork { idle_rust_answers(listener, DELETE_QUESTIONS) }
-        let outcome: Result<bool, Failure> = try {
-            .Ok(run_delete_checks(cfg, projects, created_dir, other_dir, rust, lock)?)
-        } catch {
-            Failure { message } => .Err(Failure { message }),
-            _ => .Err(Failure { message: "delete_project checks failed" }),
-        }
-        let _ = std.tasks.Task.join_ok(move srv)
-        outcome
-    }
-    match checked {
-        .Ok(good) => good,
-        .Err(e) => fail e,
-    }
+    run_delete_checks(cfg, projects, created_dir, other_dir, lock)?
 }
 
 test "delete_project refuses while anything is at work in the project, and succeeds with only other feeds" {
     provide {
-        Machine, std.tasks.PoolTasks,
+        Machine, std.tasks.PoolTasks, media_import.MediaImportFfi,
         render.Wgpu, render.Memory, render.WgpuCallbacks,
         text.HarfBuzz, text.Memory, text.Pens, text.BundledFiles,
         frames.FramesFfi, std.Unsafe

@@ -86,29 +86,13 @@ test "every path of the Rust daemon is in one line of the table, and nothing els
     }
 }
 
-test "a left-out group has words for its answer, and reads are paths of their group" {
-    for line in routes() {
-        if line.owner is .Left_out { assert line.group.feature != "" }
-        for read in line.group.reads {
-            let known = false
-            for p in line.group.paths { if covers(p, read) { known = true } }
-            assert known
-        }
-    }
+test "a left-out group has words for its answer" {
+    for line in routes() { assert (line.owner is .Left_out) == (line.group.feature != "") }
 }
 
-test "a request writes unless its method or its group says otherwise" {
-    assert edits().writes(.Post, "/v1/projects/tx")
-    assert !edits().writes(.Post, "/v1/projects/snapshot")
-    assert !projects_list().writes(.Get, "/v1/projects")
-    assert !commands().writes(.Get, "/v1/commands")
-    assert chats().writes(.Post, "/v1/chats/something-new")
-}
-
-test "the project of a request is found in its body, also inside an MCP call" {
+test "the project of a request is found in its body" {
     assert project_of(b"{\"base_revision\":3,\"project_dir\":\"/a \\u00e9\"}") == "/a é"
     assert project_of(b"{\"path\":\"/b\"}") == "/b"
-    assert project_of(b"{\"jsonrpc\":\"2.0\",\"method\":\"tools/call\",\"params\":{\"name\":\"x\",\"arguments\":{\"project_dir\":\"/c\"}}}") == "/c"
     for body in ["", "[]", "{}", "{\"project_dir\":3}", "{\"project_dir\":", "nonsense", "{\"params\":{}}"] { assert project_of(std.bytes.of_str(body)) == "" }
 }
 
@@ -125,9 +109,7 @@ fn asked(method: http.Method, path: str) -> Request {
 }
 
 fn asked_with_query(method: http.Method, path: str, query: str) -> Request {
-    let none = std.bytes.Bytes.new()
-    let target = if query == "" { path.clone() } else { "${path}?${query}" }
-    Request { method, method_text: "", target, path: path.clone(), query: query.clone(), headers: none, socket_key: "", body: std.bytes.Bytes.new() }
+    Request { method, path: path.clone(), query: query.clone(), socket_key: "", body: std.bytes.Bytes.new() }
 }
 
 test "health names this daemon, and only a request to stop stops it" {
@@ -152,7 +134,7 @@ test "health names this daemon, and only a request to stop stops it" {
     }
 }
 
-test "GET /v1/projects and GET /v1/commands are owned and answered directly by Blood without Rust" {
+test "GET /v1/projects and GET /v1/commands are answered by their groups" {
     provide { std.sys.Host } {
         let lines = routes()
         let .Some(ci) = find_route(lines, "/v1/commands") else { assert false; return }
@@ -194,17 +176,19 @@ test "an error has the Rust daemon's shape" {
     assert text.ends_with("\r\n\r\n{\"error\":\"a \\\"quoted\\\" thing\"}")
 }
 
-/// What the loop makes of a request whose head announces `size` bytes of body.
-fn announced(size: str) -> str {
-    let conn = http.Conn.open(LIMITS, 0)
+/// What the loop makes of a request whose head announces `size` bytes of body, from someone who may
+/// send `limit`.
+fn announced(size: str, limit: u64 = MAX_BODY) -> str {
+    let conn = http.Conn.open(LIMITS, 0).with_limits(http.ConnLimits { max_head: MAX_HEAD, max_headers: 100, max_body: limit })
     conn.rx.push_str("POST /v1/projects/tx HTTP/1.1\r\nHost: 127.0.0.1:4321\r\nContent-Length: ${size}\r\n\r\n")
-    let taker = Taker { request: .None }
+    let taker = Taker { request: .None, limit }
     http.received_with(mut conn, mut taker, LIMITS, http.Now { ms: 0, date: [32u8; 37] })
     conn.tx.to_str() ?? ""
 }
 
-test "a body over 1 MiB is refused from its head, before it is sent" {
+test "a body over 1 MiB is refused from its head, unless it comes from one of our workers" {
     assert announced("1048576") == ""
+    assert announced("1048577", MAX_WORKER_BODY) == ""
     let refusal = announced("1048577")
     assert refusal.starts_with("HTTP/1.1 413 ")
     assert refusal.ends_with("{\"error\":\"request payload exceeds maximum allowed size (1048577 bytes > 1048576 bytes)\"}")
