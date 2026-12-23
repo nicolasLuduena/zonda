@@ -1,0 +1,932 @@
+/// Full project export pipelines:
+/// - Static single/multi-page PNG/JPEG/WebP export (rejecting PDF #212 with `InvalidField`),
+/// - Single-frame static/timed rendering & PNG export with optional guide overlays,
+/// - Timed H.264/AAC MP4 export with streaming frame-by-frame decode/render/encode, bounded video
+///   decoder cache, multi-track 48 kHz stereo audio mixing, OOM guards, progress & cancellation,
+///   and atomic/symlink-safe/traversal-safe output writing.
+namespace export
+
+// ============================================================================
+// Internal helpers
+// ============================================================================
+
+priv fn canonicalize_project_dir(project_dir: str) -> str needs { std.sys.Fs } fails { ExportError } {
+    try { zonda.doc.validate_no_traversal_str(project_dir)? } catch { e => fail ExportError.Doc(e) }
+    let canonical = try { std.sys.Fs.resolve(project_dir)? } catch {
+        e => fail ExportError.Io { path: project_dir.clone(), message: e.kind.message() },
+    }
+    let st = try { std.sys.Fs.stat(canonical)? } catch {
+        e => fail ExportError.Io { path: canonical.clone(), message: e.kind.message() },
+    }
+    if !(st.kind is .Dir) {
+        fail ExportError.Doc(zonda.doc.DocError.NotADirectory { path: canonical })
+    }
+    canonical
+}
+
+priv fn split_parent_and_name(validated_path: str, err_path: str) -> (str, str) fails { ExportError } {
+    let parent = try { std.path.parent(validated_path)? } catch {
+        _ => fail ExportError.Doc(zonda.doc.DocError.PathTraversal { path: err_path.clone() }),
+    }
+    let file_name = try { std.path.file_name(validated_path)? } catch {
+        _ => fail ExportError.Doc(zonda.doc.DocError.PathTraversal { path: err_path.clone() }),
+    }
+    if file_name.is_empty() || file_name == "." || file_name == ".." {
+        fail ExportError.Doc(zonda.doc.DocError.PathTraversal { path: err_path.clone() })
+    }
+    (parent, file_name)
+}
+
+priv fn cleanup_written_paths(paths: [str]) -> u64 needs { std.sys.Fs } {
+    let removed: u64 = 0u64
+    for p in paths {
+        let ok = try {
+            std.sys.Fs.remove(p)?
+            true
+        } catch {
+            std.sys.IoError { .. } => false,
+        }
+        if ok { removed += 1u64 }
+    }
+    removed
+}
+
+priv fn write_export_bytes_safe(
+    parent_dir: str,
+    file_name: str,
+    target_path: str,
+    bytes: [u8],
+) -> str needs { std.sys.Fs } fails { ExportError } {
+    let lst_res = try std.sys.Fs.lstat(target_path)
+    match lst_res {
+        .Ok(st) => {
+            if st.kind is .Symlink {
+                fail ExportError.Doc(zonda.doc.DocError.PathTraversal { path: target_path.clone() })
+            }
+            if st.kind is .Dir {
+                fail ExportError.Io { path: target_path.clone(), message: "export target path is a directory" }
+            }
+            if !(st.kind is .File) {
+                fail ExportError.Io { path: target_path.clone(), message: "export target path is not a regular file" }
+            }
+        },
+        .Err(e) => {
+            if !(e.kind is .NotFound) {
+                fail ExportError.Io { path: target_path.clone(), message: e.kind.message() }
+            }
+        },
+    }
+    let written = try {
+        zonda.doc.write_atomic(parent_dir, file_name, bytes)?
+    } catch { e => fail ExportError.Doc(e) }
+    let canon_res = try std.sys.Fs.resolve(written)
+    match canon_res {
+        .Ok(c) => c,
+        .Err(_) => written,
+    }
+}
+
+priv fn push_unique_skipped(
+    mut acc: Vec<zonda.doc.SkippedEffect>,
+    mut seen: Set<str>,
+    items: [zonda.doc.SkippedEffect],
+) {
+    for item in items {
+        let role_tag = match item.role {
+            .LayerFilter => "lf",
+            .ClipFilter => "cf",
+            .Transition => "ct",
+        }
+        let key = "${role_tag}:${item.shader_id}:${item.binding_id}"
+        if seen.insert(move key) {
+            acc.push(item.clone())
+        }
+    }
+}
+
+/// Evaluates all pages of a static deliverable under `policy`, mirroring `zonda.doc.eval_deliverable_pages`
+/// (applying deliverable `(width, height)` when all pages share identical dimensions, preserving
+/// per-page dimensions for heterogeneous multi-page decks).
+pub fn eval_deliverable_pages_with_policy(
+    project: zonda.doc.Project,
+    deliverable_id: str,
+    policy: zonda.doc.EffectPolicy,
+) -> zonda.doc.EvaluatedPagesWithSkipped fails { ExportError } {
+    try { project.validate()? } catch { e => fail ExportError.Doc(e) }
+    let .Some(deliverable) = project.deliverables.get_view(deliverable_id) else {
+        fail ExportError.Doc(zonda.doc.DocError.MissingReference {
+            kind: "deliverable",
+            id: deliverable_id.clone(),
+        })
+    }
+    let .Some(composition) = project.compositions.get_view(deliverable.composition_id) else {
+        fail ExportError.Doc(zonda.doc.DocError.MissingReference {
+            kind: "composition",
+            id: deliverable.composition_id.clone(),
+        })
+    }
+    let uniform_page_dims = match composition.body {
+        .Static { pages } => {
+            if pages.is_empty() {
+                false
+            } else {
+                let fw = pages[0].width
+                let fh = pages[0].height
+                for p in pages {
+                    if p.width != fw || p.height != fh {
+                        break false
+                    }
+                } else {
+                    true
+                }
+            }
+        },
+        .Timed { .. } => fail ExportError.Doc(zonda.doc.DocError.InvalidField {
+            field: "composition.body",
+            reason: "timed compositions must be evaluated with eval(doc, id, t)",
+        }),
+    }
+
+    let raw = try {
+        zonda.doc.eval_static_composition_pages_with_policy(project, deliverable.composition_id, policy)?
+    } catch { e => fail ExportError.Doc(e) }
+
+    if !uniform_page_dims {
+        return raw
+    }
+
+    let adjusted: Vec<zonda.doc.EvaluatedScene> = Vec.with_capacity(raw.scenes.len())
+    for sc in raw.scenes {
+        adjusted.push(zonda.doc.EvaluatedScene {
+            time_ticks: sc.time_ticks,
+            composition_id: sc.composition_id.clone(),
+            page_id: sc.page_id.clone(),
+            canvas_width: sc.canvas_width,
+            canvas_height: sc.canvas_height,
+            output_width: deliverable.width,
+            output_height: deliverable.height,
+            background: sc.background,
+            layers: sc.layers.clone(),
+        })
+    }
+    zonda.doc.EvaluatedPagesWithSkipped {
+        scenes: move adjusted,
+        skipped_effects: raw.skipped_effects,
+    }
+}
+
+// ============================================================================
+// Bounded video decoder cache (at most `MAX_CACHED_VIDEO_DECODERS` open sessions)
+// ============================================================================
+
+priv linear struct DecoderEntry {
+    path: str
+    session: frames.VideoDecoderSession
+}
+
+priv linear struct DecoderCache {
+    entries: Vec<DecoderEntry>
+}
+
+priv fn DecoderCache.new() -> DecoderCache {
+    DecoderCache { entries: [] }
+}
+
+priv fn DecoderCache.close(move cache: DecoderCache) needs { frames.FramesFfi } {
+    let DecoderCache { entries } = cache
+    for entry in move entries {
+        let DecoderEntry { path: _, session } = entry
+        session.close()
+    }
+}
+
+priv fn DecoderCache.clear(mut cache: DecoderCache) needs { frames.FramesFfi } {
+    for entry in move std.mem.replace(mut cache.entries, []) {
+        let DecoderEntry { path: _, session } = entry
+        session.close()
+    }
+}
+
+priv fn DecoderCache.decode_at(
+    mut cache: DecoderCache,
+    source_path: str,
+    source_time: zonda.time.Ticks,
+) -> frames.VideoFrame needs { frames.FramesFfi } fails { ExportError } {
+    let found_idx: Option<u64> = .None
+    let idx: u64 = 0u64
+    while idx < cache.entries.len() {
+        if cache.entries[idx].path == source_path {
+            found_idx = .Some(idx)
+            break
+        }
+        idx += 1u64
+    }
+
+    if found_idx is .Some(i) {
+        let res = try cache.entries[i].session.decode_at(source_time)
+        match res {
+            .Ok(vf) => return vf,
+            .Err(e) => fail ExportError.Frame(e),
+        }
+    }
+
+    if cache.entries.len() >= MAX_CACHED_VIDEO_DECODERS {
+        cache.clear()
+    }
+    let session = try {
+        frames.VideoDecoderSession.open(source_path)?
+    } catch { e => fail ExportError.Frame(e) }
+    let dec_res = try session.decode_at(source_time)
+    match dec_res {
+        .Ok(vf) => {
+            cache.entries.push(DecoderEntry {
+                path: source_path.clone(),
+                session: move session,
+            })
+            vf
+        },
+        .Err(e) => {
+            session.close()
+            fail ExportError.Frame(e)
+        },
+    }
+}
+
+priv fn upload_frame_video_layers(
+    mut cache: DecoderCache,
+    mut renderer: render.SceneRenderer,
+    queue: u64,
+    canonical_dir: str,
+    project: zonda.doc.Project,
+    doc_frame: zonda.doc.EvaluatedFrame,
+) needs {
+    frames.FramesFfi,
+    render.Wgpu, render.WgpuCallbacks,
+    std.Unsafe, std.sys.Fs
+} fails { ExportError } {
+    let vlayers = doc_frame.video_layers()
+    for vlayer in vlayers {
+        let .Some(media) = project.media.get_view(vlayer.media_id) else {
+            fail ExportError.Doc(zonda.doc.DocError.MissingReference {
+                kind: "smart_media",
+                id: vlayer.media_id.clone(),
+            })
+        }
+        let source_path = try {
+            zonda.doc.resolve_smart_media_path(canonical_dir, media)?
+        } catch { e => fail ExportError.Doc(e) }
+        let decoded = cache.decode_at(source_path, vlayer.source_time)?
+        let color_space: render.YuvColorSpace = match decoded.color_space {
+            .Bt709 => .Bt709,
+            .Bt601 => .Bt601,
+        }
+        let color_range: render.YuvColorRange = match decoded.color_range {
+            .Limited => .Limited,
+            .Full => .Full,
+        }
+        let yuv_key = render.yuv_layer_cache_key(vlayer.track_id, vlayer.clip_id)
+        let plane_data = render.Yuv420pPlaneData {
+            width: decoded.width,
+            height: decoded.height,
+            y_plane: decoded.y_plane,
+            u_plane: decoded.u_plane,
+            v_plane: decoded.v_plane,
+            y_stride: decoded.y_stride,
+            uv_stride: decoded.uv_stride,
+            color_space,
+            color_range,
+        }
+        try {
+            renderer.upload_yuv420p(queue, yuv_key, plane_data)?
+        } catch { e => fail ExportError.Render(e) }
+    }
+}
+
+// ============================================================================
+// 1. Static Project Export (single / multi-page PNG, JPEG, WebP; rejects PDF #212)
+// ============================================================================
+
+/// Exports a static composition or deliverable to PNG, JPG, or WebP files (single or multi-page),
+/// rejecting PDF export (#212) cleanly with `DocError.InvalidField` before rendering or writing
+/// any files, validating every target path up front, supporting optional guides, progress
+/// callbacks, cancellation, `SceneRenderer.for_export()` image-snapshot pinning, and atomic writes.
+pub fn run_static_export(
+    mut gpu: render.OffscreenGpu,
+    req: StaticExportRequest,
+) -> StaticExportOutcome needs {
+    ExportControl,
+    render.Wgpu, render.Memory, render.WgpuCallbacks,
+    text.TextFfi,
+    std.Unsafe, std.sys.Fs, std.sys.Stdio
+} fails { ExportError } {
+    try { req.project.validate()? } catch { e => fail ExportError.Doc(e) }
+    if req.guides is .Some(cfg) {
+        let _ = try { cfg.validate_active()? } catch { e => fail ExportError.Render(e) }
+    }
+
+    if req.format is .Mp4 {
+        fail ExportError.Doc(zonda.doc.DocError.InvalidField {
+            field: "export.format",
+            reason: "MP4 export requires the timed video export pipeline",
+        })
+    }
+
+    let canonical_dir = canonicalize_project_dir(req.project_dir)?
+
+    let (target_id, eval_res) = match (req.deliverable_id, req.composition_id) {
+        (.Some(_), .Some(_)) => fail ExportError.InvalidExportRequest {
+            reason: "cannot specify both deliverable_id and composition_id",
+        },
+        (.None, .None) => fail ExportError.InvalidExportRequest {
+            reason: "must specify either deliverable_id or composition_id",
+        },
+        (.Some(deliv_id), .None) => {
+            try { zonda.doc.validate_identifier(deliv_id, "deliverable_id")? } catch { e => fail ExportError.Doc(e) }
+            let pages = eval_deliverable_pages_with_policy(req.project, deliv_id, req.effect_policy)?
+            (deliv_id.clone(), move pages)
+        },
+        (.None, .Some(comp_id)) => {
+            try { zonda.doc.validate_identifier(comp_id, "composition_id")? } catch { e => fail ExportError.Doc(e) }
+            let pages = try {
+                zonda.doc.eval_static_composition_pages_with_policy(req.project, comp_id, req.effect_policy)?
+            } catch { e => fail ExportError.Doc(e) }
+            (comp_id.clone(), move pages)
+        },
+    }
+
+    let doc_scenes = eval_res.scenes
+    let skipped_effects = eval_res.skipped_effects
+    let page_count = doc_scenes.len()
+    if page_count == 0u64 {
+        fail ExportError.Doc(zonda.doc.DocError.InvalidField {
+            field: "composition.pages",
+            reason: "cannot export 0 pages",
+        })
+    }
+
+    let base_rel_out = match req.base_rel_out {
+        .Some(raw) => raw.clone(),
+        .None => resolve_base_output_name(.None, target_id, req.format, page_count)?,
+    }
+
+    let planned_file_count = if req.format is .Pdf { 1u64 } else { page_count }
+
+    // 1. Pre-validate EVERY output path strictly before rendering or creating directories.
+    let target_paths: Vec<str> = Vec.with_capacity(planned_file_count)
+    let file_idx: u64 = 0u64
+    while file_idx < planned_file_count {
+        let rel = try {
+            zonda.doc.format_export_page_rel_path(base_rel_out, req.format, file_idx, page_count)?
+        } catch { e => fail ExportError.Doc(e) }
+        let resolved = match req.out_dir {
+            .Some(dir) => try {
+                render.resolve_explicit_export_target_path(dir, rel)?
+            } catch { e => fail ExportError.Render(e) },
+            .None => try {
+                render.resolve_export_target_path(canonical_dir, rel)?
+            } catch { e => fail ExportError.Render(e) },
+        }
+        target_paths.push(move resolved)
+        file_idx += 1u64
+    }
+
+    // 2. Dropped feature #212: reject PDF export cleanly AFTER path validation so path traversal
+    //    attempts still fail with PathTraversal, and valid PDF requests fail before rendering or
+    //    creating `exports/`.
+    if req.format is .Pdf {
+        fail ExportError.Doc(zonda.doc.DocError.InvalidField {
+            field: "export.format",
+            reason: "PDF export is not supported (dropped feature #212); use PNG, JPG, or WebP",
+        })
+    }
+
+    if ExportControl.is_cancelled() {
+        return .Cancelled { current_page: 0u64, total_pages: page_count }
+    }
+
+    // 3. Render every page through `SceneRenderer.for_export()` (pinning first-loaded images so
+    //    mid-export file rewrites cannot mix versions across pages) and encode into memory before
+    //    touching the filesystem.
+    let renderer = render.SceneRenderer.for_export()
+    let _ = renderer.load_project_fonts(canonical_dir, req.project)
+    defer {
+        renderer.release_gpu()
+        renderer.close_text_engine()
+    }
+
+    let payloads: Vec<Vec<u8>> = Vec.with_capacity(page_count)
+    let page_dimensions: Vec<(u32, u32)> = Vec.with_capacity(page_count)
+    let idx: u64 = 0u64
+    while idx < page_count {
+        if ExportControl.is_cancelled() {
+            return .Cancelled { current_page: idx, total_pages: page_count }
+        }
+        let render_scene = render.EvaluatedScene.from_doc(doc_scenes[idx])
+        let rendered = try {
+            gpu.render_scene_rgba_with_guides(mut renderer, canonical_dir, render_scene, req.guides)?
+        } catch { e => fail ExportError.Render(e) }
+        let dims = (rendered.width, rendered.height)
+        let encoded = match req.format {
+            .Png => try { render.encode_png_rgba8_bytes(rendered)? } catch { e => fail ExportError.Render(e) },
+            .Jpg => try { render.encode_jpg_bytes(rendered, req.jpg_quality)? } catch { e => fail ExportError.Render(e) },
+            .Webp => try { render.encode_webp_bytes(rendered)? } catch { e => fail ExportError.Render(e) },
+            .Pdf => fail ExportError.Doc(zonda.doc.DocError.InvalidField {
+                field: "export.format",
+                reason: "PDF export is not supported (dropped feature #212); use PNG, JPG, or WebP",
+            }),
+            .Mp4 => fail ExportError.Doc(zonda.doc.DocError.InvalidField {
+                field: "export.format",
+                reason: "MP4 export requires the timed video export pipeline",
+            }),
+        }
+        payloads.push(move encoded)
+        page_dimensions.push(dims)
+        idx += 1u64
+        ExportControl.on_progress(idx, page_count)
+    }
+
+    if ExportControl.is_cancelled() {
+        return .Cancelled { current_page: page_count, total_pages: page_count }
+    }
+
+    // 4. Create validated parent directories and write every output atomically, rolling back
+    //    partial batch files on cancellation or error.
+    let written_paths: Vec<str> = Vec.with_capacity(target_paths.len())
+    let widx: u64 = 0u64
+    while widx < target_paths.len() {
+        if ExportControl.is_cancelled() {
+            let _ = cleanup_written_paths(written_paths.view_of())
+            return .Cancelled { current_page: page_count, total_pages: page_count }
+        }
+        let target_path = target_paths[widx]
+        let split_res = try split_parent_and_name(target_path, target_path)
+        let (parent_dir, file_name) = match split_res {
+            .Ok(pair) => pair,
+            .Err(err) => {
+                let _ = cleanup_written_paths(written_paths.view_of())
+                fail err
+            },
+        }
+        let dir_res = match req.out_dir {
+            .Some(dir) => try render.ensure_explicit_export_parent_dirs(dir, parent_dir),
+            .None => try render.ensure_export_parent_dirs(canonical_dir, parent_dir),
+        }
+        if dir_res is .Err(rerr) {
+            let _ = cleanup_written_paths(written_paths.view_of())
+            fail ExportError.Render(rerr)
+        }
+        let write_res = try write_export_bytes_safe(
+            parent_dir,
+            file_name,
+            target_path,
+            payloads[widx].view_of(),
+        )
+        match write_res {
+            .Ok(canon_written) => written_paths.push(move canon_written),
+            .Err(err) => {
+                let _ = cleanup_written_paths(written_paths.view_of())
+                fail err
+            },
+        }
+        widx += 1u64
+    }
+
+    .Completed(StaticExportReport {
+        target_id,
+        format: req.format,
+        output_paths: move written_paths,
+        page_dimensions: move page_dimensions,
+        progress: encode.ExportJobProgress.completed(page_count),
+        skipped_effects: move skipped_effects,
+    })
+}
+
+// ============================================================================
+// 2. Single-Frame Render & PNG Export (for `render-frame` CLI, MCP QA, goldens)
+// ============================================================================
+
+/// Renders a single static or timed frame at `req.time` (decoding any active video layers,
+/// uploading planar YUV420p, and drawing optional guides).
+pub fn render_project_frame(
+    mut gpu: render.OffscreenGpu,
+    req: FrameRenderRequest,
+) -> FrameRenderResult needs {
+    frames.FramesFfi,
+    render.Wgpu, render.Memory, render.WgpuCallbacks,
+    text.TextFfi,
+    std.Unsafe, std.sys.Fs, std.sys.Stdio
+} fails { ExportError } {
+    try { req.project.validate()? } catch { e => fail ExportError.Doc(e) }
+    if req.guides is .Some(cfg) {
+        let _ = try { cfg.validate_active()? } catch { e => fail ExportError.Render(e) }
+    }
+    let canonical_dir = canonicalize_project_dir(req.project_dir)?
+
+    let eval_res = match (req.deliverable_id, req.composition_id) {
+        (.Some(_), .Some(_)) => fail ExportError.InvalidExportRequest {
+            reason: "cannot specify both deliverable_id and composition_id",
+        },
+        (.None, .None) => fail ExportError.InvalidExportRequest {
+            reason: "must specify either deliverable_id or composition_id",
+        },
+        (.Some(deliv_id), .None) => try {
+            zonda.doc.eval_deliverable_at_with_policy(req.project, deliv_id, req.time, req.effect_policy)?
+        } catch { e => fail ExportError.Doc(e) },
+        (.None, .Some(comp_id)) => try {
+            zonda.doc.eval_with_policy(req.project, comp_id, req.time, req.effect_policy)?
+        } catch { e => fail ExportError.Doc(e) },
+    }
+
+    let renderer = render.SceneRenderer.for_export()
+    let _ = renderer.load_project_fonts(canonical_dir, req.project)
+    let _ = renderer.ensure_device(gpu.device_key(), gpu.device())
+    let decoders = DecoderCache.new()
+    defer {
+        renderer.release_gpu()
+        renderer.close_text_engine()
+    }
+
+    let upload_res = try upload_frame_video_layers(
+        mut decoders,
+        mut renderer,
+        gpu.queue(),
+        canonical_dir,
+        req.project,
+        eval_res.frame,
+    )
+    decoders.close()
+    upload_res?
+
+    let render_frame = render.EvaluatedFrame.from_doc(eval_res.frame)
+    let image = try {
+        gpu.render_frame_rgba_with_guides(mut renderer, canonical_dir, render_frame, req.guides)?
+    } catch { e => fail ExportError.Render(e) }
+
+    FrameRenderResult {
+        image: move image,
+        output_path: .None,
+        skipped_effects: eval_res.skipped_effects,
+    }
+}
+
+/// Renders a single static or timed frame at `req.time` and atomically writes a PNG file to
+/// `<project>/exports/<rel_out>` (or `<out_dir>/<rel_out>`).
+pub fn export_project_frame_png(
+    mut gpu: render.OffscreenGpu,
+    req: FrameRenderRequest,
+    rel_out: str,
+    out_dir: Option<str>,
+) -> FrameRenderResult needs {
+    frames.FramesFfi,
+    render.Wgpu, render.Memory, render.WgpuCallbacks,
+    text.TextFfi,
+    std.Unsafe, std.sys.Fs, std.sys.Stdio
+} fails { ExportError } {
+    let canonical_dir = canonicalize_project_dir(req.project_dir)?
+    let validated = match out_dir {
+        .Some(dir) => try {
+            render.resolve_explicit_export_target_path(dir, rel_out)?
+        } catch { e => fail ExportError.Render(e) },
+        .None => try {
+            render.resolve_export_target_path(canonical_dir, rel_out)?
+        } catch { e => fail ExportError.Render(e) },
+    }
+    let (parent_dir, file_name) = split_parent_and_name(validated, rel_out)?
+
+    let res = render_project_frame(mut gpu, req)?
+    let png_bytes = try {
+        render.encode_png_rgba8_bytes(res.image)?
+    } catch { e => fail ExportError.Render(e) }
+
+    match out_dir {
+        .Some(dir) => try {
+            render.ensure_explicit_export_parent_dirs(dir, parent_dir)?
+        } catch { e => fail ExportError.Render(e) },
+        .None => try {
+            render.ensure_export_parent_dirs(canonical_dir, parent_dir)?
+        } catch { e => fail ExportError.Render(e) },
+    }
+    let canon_written = write_export_bytes_safe(parent_dir, file_name, validated, png_bytes.view_of())?
+
+    FrameRenderResult {
+        image: res.image,
+        output_path: .Some(canon_written),
+        skipped_effects: res.skipped_effects,
+    }
+}
+
+// ============================================================================
+// 3. Timed Video + Multi-Track Audio MP4 Export (streaming, bounded memory)
+// ============================================================================
+
+@derive(Copy)
+priv enum TimedLoopStatus {
+    Finished
+    CancelledAt(u64)
+}
+
+priv fn run_timed_mp4_frame_loop(
+    mut gpu: render.OffscreenGpu,
+    mut renderer: render.SceneRenderer,
+    mut target: ReusableOffscreenTarget,
+    mut decoders: DecoderCache,
+    mut encoder: encode.Mp4Encoder,
+    canonical_dir: str,
+    req: TimedMp4ExportRequest,
+    timeline: zonda.doc.Timeline,
+    total_frames: u64,
+    mixed_audio: Option<mix.StereoPcmBuffer>,
+    mut skipped_effects: Vec<zonda.doc.SkippedEffect>,
+) -> TimedLoopStatus needs {
+    ExportControl,
+    ExportFastFfi,
+    frames.FramesFfi,
+    mix.MixFfi,
+    encode.EncodeFfi,
+    render.Wgpu, render.Memory, render.WgpuCallbacks,
+    text.TextFfi,
+    std.Unsafe, std.sys.Fs, std.sys.Stdio
+} fails { ExportError } {
+    let seen_skipped: Set<str> = Set.new()
+    let audio_frames_fed: u64 = 0u64
+
+    let frame_idx: u64 = 0u64
+    while frame_idx < total_frames {
+        if ExportControl.is_cancelled() {
+            return .CancelledAt(frame_idx)
+        }
+
+        let ticks = try {
+            timeline.frame_tick(frame_idx)?
+        } catch { e => fail ExportError.Doc(e) }
+
+        let eval_res = match req.deliverable_id {
+            .Some(deliv_id) => try {
+                zonda.doc.eval_deliverable_at_with_policy(req.project, deliv_id, ticks, req.effect_policy)?
+            } catch { e => fail ExportError.Doc(e) },
+            .None => try {
+                zonda.doc.eval_with_policy(req.project, req.composition_id, ticks, req.effect_policy)?
+            } catch { e => fail ExportError.Doc(e) },
+        }
+        if !eval_res.skipped_effects.is_empty() {
+            push_unique_skipped(mut skipped_effects, mut seen_skipped, eval_res.skipped_effects.view_of())
+        }
+
+        upload_frame_video_layers(
+            mut decoders,
+            mut renderer,
+            gpu.queue(),
+            canonical_dir,
+            req.project,
+            eval_res.frame,
+        )?
+
+        let render_frame = render.EvaluatedFrame.from_doc(eval_res.frame)
+        target.render_frame(mut gpu, mut renderer, canonical_dir, render_frame, req.guides)?
+
+        try {
+            encoder.encode_rgba_frame(target.pixels(), frame_idx)?
+        } catch { e => fail ExportError.Encode(e) }
+
+        if mixed_audio is .Some(pcm) {
+            let next_ticks = try {
+                timeline.frame_tick(frame_idx + 1u64)?
+            } catch { e => fail ExportError.Doc(e) }
+            let raw_target_audio = try {
+                mix.ticks_to_sample_floor(next_ticks, mix.TARGET_AUDIO_SAMPLE_RATE)?
+            } catch { e => fail ExportError.Mix(e) }
+            let pcm_frames = pcm.frame_count()
+            let target_audio_frames = std.num.min(raw_target_audio, pcm_frames)
+            if target_audio_frames > audio_frames_fed {
+                let start_idx = audio_frames_fed * 2u64
+                let end_idx = target_audio_frames * 2u64
+                if end_idx <= pcm.samples.len() {
+                    try {
+                        encoder.encode_audio_pcm_f32(pcm.samples.view_of()[start_idx..end_idx])?
+                    } catch { e => fail ExportError.Encode(e) }
+                }
+                audio_frames_fed = target_audio_frames
+            }
+        }
+
+        frame_idx += 1u64
+        ExportControl.on_progress(frame_idx, total_frames)
+    }
+
+    if ExportControl.is_cancelled() {
+        return .CancelledAt(total_frames)
+    }
+
+    // Flush any remaining audio frames after the final video frame.
+    if mixed_audio is .Some(pcm) {
+        let pcm_frames = pcm.frame_count()
+        if audio_frames_fed < pcm_frames {
+            let start_idx = audio_frames_fed * 2u64
+            let end_idx = pcm.samples.len()
+            if start_idx < end_idx {
+                try {
+                    encoder.encode_audio_pcm_f32(pcm.samples.view_of()[start_idx..end_idx])?
+                } catch { e => fail ExportError.Encode(e) }
+            }
+        }
+    }
+
+    if ExportControl.is_cancelled() {
+        return .CancelledAt(total_frames)
+    }
+
+    .Finished
+}
+
+/// Executes the full timed H.264/AAC MP4 render-and-encode pipeline:
+/// - Validates project, composition, dimensions, frame rate, and output path before creating dirs.
+/// - Evaluates and mixes multi-track 48 kHz stereo audio with `MAX_AUDIO_MIX_SAMPLES` OOM guard
+///   and silence padding to exact video duration.
+/// - Streams frames one-by-one with a reusable offscreen GPU target + staging buffer and a
+///   bounded `MAX_CACHED_VIDEO_DECODERS` video decoder cache (zero memory growth over long runs).
+/// - Feeds interleaved audio chunks synchronized to frame ticks, flushes any remaining tail,
+///   and atomically commits the staged MP4 (or cleans up completely on cancellation/error).
+pub fn run_timed_mp4_export(
+    mut gpu: render.OffscreenGpu,
+    req: TimedMp4ExportRequest,
+) -> TimedMp4ExportOutcome needs {
+    ExportControl,
+    ExportFastFfi,
+    frames.FramesFfi,
+    mix.MixFfi,
+    encode.EncodeFfi,
+    render.Wgpu, render.Memory, render.WgpuCallbacks,
+    text.TextFfi,
+    std.Unsafe, std.sys.Fs, std.sys.Stdio
+} fails { ExportError } {
+    try { req.project.validate()? } catch { e => fail ExportError.Doc(e) }
+    if req.guides is .Some(cfg) {
+        let _ = try { cfg.validate_active()? } catch { e => fail ExportError.Render(e) }
+    }
+    let canonical_dir = canonicalize_project_dir(req.project_dir)?
+
+    let .Some(comp) = req.project.compositions.get_view(req.composition_id) else {
+        fail ExportError.Doc(zonda.doc.DocError.MissingReference {
+            kind: "composition",
+            id: req.composition_id.clone(),
+        })
+    }
+    let timeline = match comp.body {
+        .Timed { timeline } => timeline,
+        .Static { .. } => fail ExportError.Doc(zonda.doc.DocError.InvalidField {
+            field: "composition.body",
+            reason: "MP4 export requires a timed composition",
+        }),
+    }
+
+    let total_frames = try { timeline.frame_count()? } catch { e => fail ExportError.Doc(e) }
+    let enc_fps = encode.FrameRate {
+        num: timeline.frame_rate.num,
+        den: timeline.frame_rate.den,
+    }
+    let encode_config = encode.Mp4EncodeConfig {
+        width: req.output_width,
+        height: req.output_height,
+        frame_rate: enc_fps,
+        total_frames,
+        crf: req.crf,
+        audio: .None,
+    }
+    try { encode_config.validate()? } catch { e => fail ExportError.Encode(e) }
+
+    // Pre-validate output path strictly before creating directories, mixing audio, or opening FFmpeg.
+    match req.out_dir {
+        .Some(dir) => {
+            let _ = try {
+                render.resolve_explicit_export_target_path(dir, req.rel_out)?
+            } catch { e => fail ExportError.Render(e) }
+        },
+        .None => {
+            let _ = try {
+                render.resolve_export_target_path(canonical_dir, req.rel_out)?
+            } catch { e => fail ExportError.Render(e) }
+        },
+    }
+
+    if ExportControl.is_cancelled() {
+        return .Cancelled { current_frame: 0u64, total_frames }
+    }
+
+    // Evaluate and mix multi-track 48 kHz stereo audio plan (if any active/explicit audio).
+    let audio_plan = try {
+        zonda.doc.eval_audio_plan(req.project, req.composition_id)?
+    } catch { e => fail ExportError.Doc(e) }
+    let mixed_audio = try {
+        mix.mix_audio_plan(canonical_dir, req.project, audio_plan)?
+    } catch { e => fail ExportError.Mix(e) }
+
+    let has_audio = false
+    mixed_audio = match move mixed_audio {
+        .Some(pcm) => {
+            let video_duration = try {
+                timeline.frame_tick(total_frames)?
+            } catch { e => fail ExportError.Doc(e) }
+            let target_frames_u64 = try {
+                mix.ticks_to_sample_ceil(video_duration, mix.TARGET_AUDIO_SAMPLE_RATE)?
+            } catch { e => fail ExportError.Mix(e) }
+            if target_frames_u64 > mix.MAX_AUDIO_MIX_SAMPLES {
+                fail ExportError.Mix(mix.MixError.EncodeFailed {
+                    message: "audio mix sample count ${target_frames_u64} exceeds maximum supported limit (${mix.MAX_AUDIO_MIX_SAMPLES})",
+                })
+            }
+            let target_samples = try {
+                target_frames_u64.checked_mul(2u64)?
+            } catch {
+                std.Overflow { .. } => fail ExportError.Mix(mix.MixError.EncodeFailed {
+                    message: "audio mix buffer length overflow",
+                }),
+            }
+            if pcm.samples.len() < target_samples {
+                let pad_count = target_samples - pcm.samples.len()
+                let pi: u64 = 0u64
+                while pi < pad_count {
+                    pcm.samples.push(0.0f32)
+                    pi += 1u64
+                }
+            }
+            has_audio = true
+            .Some(move pcm)
+        },
+        .None => .None,
+    }
+    if has_audio {
+        encode_config = encode_config.with_audio(encode.AudioEncodeConfig.stereo_48khz())
+        try { encode_config.validate()? } catch { e => fail ExportError.Encode(e) }
+    }
+
+    if ExportControl.is_cancelled() {
+        return .Cancelled { current_frame: 0u64, total_frames }
+    }
+
+    let encoder = match req.out_dir {
+        .Some(dir) => try {
+            encode.open_h264_mp4_encoder_in_dir(dir, req.rel_out, encode_config)?
+        } catch { e => fail ExportError.Encode(e) },
+        .None => try {
+            encode.open_project_h264_mp4_encoder(canonical_dir, req.rel_out, encode_config)?
+        } catch { e => fail ExportError.Encode(e) },
+    }
+
+    let target_res = try ReusableOffscreenTarget.new(mut gpu, req.output_width, req.output_height)
+    let target = match move target_res {
+        .Ok(t) => t,
+        .Err(err) => {
+            encoder.abort()
+            fail err
+        },
+    }
+
+    let renderer = render.SceneRenderer.for_export()
+    let _ = renderer.load_project_fonts(canonical_dir, req.project)
+    let _ = renderer.ensure_device(gpu.device_key(), gpu.device())
+    let decoders = DecoderCache.new()
+    let skipped_effects: Vec<zonda.doc.SkippedEffect> = []
+
+    let loop_res = try run_timed_mp4_frame_loop(
+        mut gpu,
+        mut renderer,
+        mut target,
+        mut decoders,
+        mut encoder,
+        canonical_dir,
+        req,
+        timeline,
+        total_frames,
+        mixed_audio,
+        mut skipped_effects,
+    )
+
+    decoders.close()
+    target.close()
+    renderer.release_gpu()
+    renderer.close_text_engine()
+
+    let status = try {
+        loop_res?
+    } catch {
+        e => {
+            encoder.abort()
+            fail e
+        },
+    }
+    match status {
+        .CancelledAt(cf) => {
+            encoder.abort()
+            .Cancelled { current_frame: cf, total_frames }
+        },
+        .Finished => {
+            let encode_report = try {
+                encoder.finish()?
+            } catch { e => fail ExportError.Encode(e) }
+            .Completed(TimedMp4ExportReport {
+                encode_report: move encode_report,
+                skipped_effects: move skipped_effects,
+            })
+        },
+    }
+}
