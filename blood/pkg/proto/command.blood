@@ -1,0 +1,339 @@
+// Typed `Command` and `Transaction` protocol payloads and validation,
+// ported from `crates/zonda-proto/src/command.rs`.
+namespace zonda.proto
+
+/// A single typed, validated intent describing one atomic edit operation against a Zonda document.
+/// Phase 1 models `SplitClip` (Ticket 3); Ticket 7 adds `TrimClip`.
+@derive(Eq, Show)
+pub enum Command {
+    SplitClip {
+        composition_id: str
+        track_id: str
+        clip_id: str
+        split_at: zonda.time.Ticks
+        new_clip_id: str
+        new_clip_name: Option<str> = .None
+    }
+}
+
+pub fn Command.validate(cmd: Command) fails { ProtoError } {
+    match cmd {
+        .SplitClip {
+            composition_id,
+            track_id,
+            clip_id,
+            split_at,
+            new_clip_id,
+            new_clip_name,
+        } => {
+            try { zonda.doc.validate_identifier(composition_id, "command.composition_id")? } catch { e => fail .Doc(e) }
+            try { zonda.doc.validate_identifier(track_id, "command.track_id")? } catch { e => fail .Doc(e) }
+            try { zonda.doc.validate_identifier(clip_id, "command.clip_id")? } catch { e => fail .Doc(e) }
+            if split_at < zonda.time.ZERO {
+                fail .InvalidField {
+                    field: "command.split_at",
+                    reason: "split_at tick cannot be negative",
+                }
+            }
+            try { zonda.doc.validate_identifier(new_clip_id, "command.new_clip_id")? } catch { e => fail .Doc(e) }
+            if new_clip_id == clip_id {
+                fail .InvalidField {
+                    field: "command.new_clip_id",
+                    reason: "new_clip_id must differ from source clip_id",
+                }
+            }
+            if new_clip_name is .Some(name) {
+                try { zonda.doc.validate_label(name, "command.new_clip_name")? } catch { e => fail .Doc(e) }
+            }
+        },
+    }
+}
+
+pub fn Command.to_json_pretty(cmd: Command) -> str fails { ProtoError } {
+    cmd.validate()?
+    let w = std.json.Writer.new()
+    write_command(cmd, mut w)
+    try { zonda.doc.format_pretty_newline(w.finish())? } catch { e => fail map_reader_doc_err(e) }
+}
+
+pub fn Command.from_json_bytes(bytes: [u8]) -> Command fails { ProtoError } {
+    Command.from_json_bytes_with_limits(bytes, ProtoParseLimits.default())?
+}
+
+pub fn Command.from_json_bytes_with_limits(bytes: [u8], limits: ProtoParseLimits) -> Command fails { ProtoError } {
+    let text = check_proto_bytes_and_utf8(bytes, limits)?
+    let r = zonda.doc.JsonReader.new(text)
+    let cmd = decode_command(mut r)?
+    try { r.expect_eof()? } catch { e => fail map_reader_doc_err(e) }
+    cmd.validate()?
+    cmd
+}
+
+pub fn Command.from_json_str(input: str) -> Command fails { ProtoError } {
+    Command.from_json_bytes(input)?
+}
+
+pub fn write_command(cmd: Command, mut w: std.json.Writer) {
+    w.begin_object()
+    match cmd {
+        .SplitClip {
+            composition_id,
+            track_id,
+            clip_id,
+            split_at,
+            new_clip_id,
+            new_clip_name,
+        } => {
+            w.field_str("type", "split_clip")
+            w.field_str("composition_id", composition_id)
+            w.field_str("track_id", track_id)
+            w.field_str("clip_id", clip_id)
+            w.field_i64("split_at", split_at.as_i64())
+            w.field_str("new_clip_id", new_clip_id)
+            if new_clip_name is .Some(name) {
+                w.field_str("new_clip_name", name)
+            }
+        },
+    }
+    w.end_object()
+}
+
+pub fn decode_command(mut r: zonda.doc.JsonReader) -> Command fails { ProtoError } {
+    let fields = read_tagged_object_fields(mut r)?
+    let tag: Option<str> = .None
+    for entry in fields {
+        if entry.0 == "type" {
+            if tag is .Some(_) { fail proto_malformed(.Data, "duplicate field `type`") }
+            tag = .Some(parse_raw_str(entry.1)?)
+        }
+    }
+    let .Some(kind) = tag else { fail proto_malformed(.Data, "missing field `type`") }
+    match kind {
+        "split_clip" => decode_split_clip_fields(fields)?,
+        _ => fail proto_malformed(.Data, "unknown Command variant `$kind`"),
+    }
+}
+
+priv fn decode_split_clip_fields(fields: Vec<(str, str)>) -> Command fails { ProtoError } {
+    let composition_id: Option<str> = .None
+    let track_id: Option<str> = .None
+    let clip_id: Option<str> = .None
+    let split_at: Option<zonda.time.Ticks> = .None
+    let new_clip_id: Option<str> = .None
+    let seen_new_clip_name = false
+    let new_clip_name: Option<str> = .None
+    for entry in fields {
+        let key = entry.0
+        let raw = entry.1
+        match key {
+            "type" => {},
+            "composition_id" => {
+                if composition_id is .Some(_) { fail proto_malformed(.Data, "duplicate field `composition_id`") }
+                composition_id = .Some(parse_raw_str(raw)?)
+            },
+            "track_id" => {
+                if track_id is .Some(_) { fail proto_malformed(.Data, "duplicate field `track_id`") }
+                track_id = .Some(parse_raw_str(raw)?)
+            },
+            "clip_id" => {
+                if clip_id is .Some(_) { fail proto_malformed(.Data, "duplicate field `clip_id`") }
+                clip_id = .Some(parse_raw_str(raw)?)
+            },
+            "split_at" => {
+                if split_at is .Some(_) { fail proto_malformed(.Data, "duplicate field `split_at`") }
+                split_at = .Some(zonda.time.Ticks.new(parse_raw_i64(raw)?))
+            },
+            "new_clip_id" => {
+                if new_clip_id is .Some(_) { fail proto_malformed(.Data, "duplicate field `new_clip_id`") }
+                new_clip_id = .Some(parse_raw_str(raw)?)
+            },
+            "new_clip_name" => {
+                if seen_new_clip_name { fail proto_malformed(.Data, "duplicate field `new_clip_name`") }
+                seen_new_clip_name = true
+                new_clip_name = parse_raw_opt_str(raw)?
+            },
+            _ => fail proto_malformed(.Data, "unknown field `$key`"),
+        }
+    }
+    let .Some(cid) = composition_id else { fail proto_malformed(.Data, "missing field `composition_id`") }
+    let .Some(tid) = track_id else { fail proto_malformed(.Data, "missing field `track_id`") }
+    let .Some(kid) = clip_id else { fail proto_malformed(.Data, "missing field `clip_id`") }
+    let .Some(sat) = split_at else { fail proto_malformed(.Data, "missing field `split_at`") }
+    let .Some(nid) = new_clip_id else { fail proto_malformed(.Data, "missing field `new_clip_id`") }
+    Command.SplitClip {
+        composition_id: move cid,
+        track_id: move tid,
+        clip_id: move kid,
+        split_at: sat,
+        new_clip_id: move nid,
+        new_clip_name: move new_clip_name,
+    }
+}
+
+/// An atomic, all-or-nothing batch of one or more `Command`s executed through `zonda.engine`.
+@derive(Eq, Show)
+pub struct Transaction {
+    pub label: str
+    pub commands: Vec<Command>
+}
+
+pub fn Transaction.new(label: str, move commands: Vec<Command>) -> Transaction fails { ProtoError } {
+    let tx = Transaction { label: label.clone(), commands: move commands }
+    tx.validate()?
+    tx
+}
+
+pub fn Transaction.single(label: str, move command: Command) -> Transaction fails { ProtoError } {
+    Transaction.new(label, [move command])?
+}
+
+pub fn Transaction.validate(tx: Transaction) fails { ProtoError } {
+    tx.validate_with_limits(ProtoParseLimits.default())?
+}
+
+pub fn Transaction.validate_with_limits(tx: Transaction, limits: ProtoParseLimits) fails { ProtoError } {
+    try { zonda.doc.validate_label(tx.label, "transaction.label")? } catch { e => fail .Doc(e) }
+    if tx.commands.is_empty() {
+        fail .EmptyTransaction
+    }
+    if tx.commands.len() > limits.max_commands {
+        fail .TooManyCommands { actual: tx.commands.len(), max: limits.max_commands }
+    }
+    for cmd in tx.commands {
+        cmd.validate()?
+    }
+}
+
+pub fn Transaction.to_json_pretty(tx: Transaction) -> str fails { ProtoError } {
+    tx.validate()?
+    let w = std.json.Writer.new()
+    w.begin_object()
+    w.field_str("label", tx.label)
+    w.key("commands")
+    w.begin_array()
+    for cmd in tx.commands {
+        write_command(cmd, mut w)
+    }
+    w.end_array()
+    w.end_object()
+    try { zonda.doc.format_pretty_newline(w.finish())? } catch { e => fail map_reader_doc_err(e) }
+}
+
+pub fn Transaction.from_json_bytes(bytes: [u8]) -> Transaction fails { ProtoError } {
+    Transaction.from_json_bytes_with_limits(bytes, ProtoParseLimits.default())?
+}
+
+pub fn Transaction.from_json_bytes_with_limits(
+    bytes: [u8],
+    limits: ProtoParseLimits,
+) -> Transaction fails { ProtoError } {
+    let text = check_proto_bytes_and_utf8(bytes, limits)?
+    let tx = decode_transaction(text)?
+    tx.validate_with_limits(limits)?
+    tx
+}
+
+pub fn Transaction.from_json_str(input: str) -> Transaction fails { ProtoError } {
+    Transaction.from_json_bytes(input)?
+}
+
+priv fn decode_transaction(text: str) -> Transaction fails { ProtoError } {
+    let r = zonda.doc.JsonReader.new(text)
+    try { r.begin_object()? } catch { e => fail map_reader_doc_err(e) }
+    let label: Option<str> = .None
+    let commands: Option<Vec<Command>> = .None
+    let first = true
+    loop {
+        let next = try { r.next_key(first)? } catch { e => fail map_reader_doc_err(e) }
+        let .Some(key) = next else { break }
+        first = false
+        match key {
+            "label" => {
+                if label is .Some(_) { fail proto_malformed(.Data, "duplicate field `label`") }
+                let s = try { r.read_str()? } catch { e => fail map_reader_doc_err(e) }
+                label = .Some(move s)
+            },
+            "commands" => {
+                if commands is .Some(_) { fail proto_malformed(.Data, "duplicate field `commands`") }
+                try { r.begin_array()? } catch { e => fail map_reader_doc_err(e) }
+                let list: Vec<Command> = []
+                let first_c = true
+                loop {
+                    let more = try { r.next_elem(first_c)? } catch { e => fail map_reader_doc_err(e) }
+                    if !more { break }
+                    first_c = false
+                    list.push(decode_command(mut r)?)
+                }
+                commands = .Some(move list)
+            },
+            _ => fail proto_malformed(.Data, "unknown field `$key`"),
+        }
+    }
+    try { r.expect_eof()? } catch { e => fail map_reader_doc_err(e) }
+    let .Some(lv) = label else { fail proto_malformed(.Data, "missing field `label`") }
+    let .Some(cv) = commands else { fail proto_malformed(.Data, "missing field `commands`") }
+    Transaction { label: move lv, commands: move cv }
+}
+
+/// Static bounds check for clip timing fields, matching `command.rs:validate_clip_bounds_static`.
+/// Shared with `DiffOp` validation and Ticket 7's `TrimClip`.
+pub fn validate_clip_bounds_static(
+    timeline_in: zonda.time.Ticks,
+    duration: zonda.time.Ticks,
+    source_in: zonda.time.Ticks,
+    prefix: str,
+) -> zonda.time.TimeRange fails { ProtoError } {
+    if timeline_in < zonda.time.ZERO {
+        fail .InvalidField { field: prefix.clone(), reason: "clip timeline_in cannot be negative" }
+    }
+    if duration <= zonda.time.ZERO {
+        fail .InvalidField { field: prefix.clone(), reason: "clip duration must be strictly positive" }
+    }
+    if source_in < zonda.time.ZERO {
+        fail .InvalidField { field: prefix.clone(), reason: "clip source_in cannot be negative" }
+    }
+    try {
+        zonda.time.TimeRange.from_start_duration(timeline_in, duration)?
+    } catch {
+        te => fail .Doc(.Time(te)),
+    }
+}
+
+/// Static validation of a `Clip` payload carried inside a protocol command or diff,
+/// matching `command.rs:validate_clip_static`.
+pub fn validate_clip_static(clip: zonda.doc.Clip) -> zonda.time.TimeRange fails { ProtoError } {
+    try { zonda.doc.validate_identifier(clip.id, "clip.id")? } catch { e => fail .Doc(e) }
+    try { zonda.doc.validate_label(clip.name, "clip.name")? } catch { e => fail .Doc(e) }
+    try { zonda.doc.validate_identifier(clip.media_id, "clip.media_id")? } catch { e => fail .Doc(e) }
+    let range = validate_clip_bounds_static(clip.timeline_in, clip.duration, clip.source_in, "clip")?
+    if !clip.playback_rate.is_positive() {
+        fail .InvalidField {
+            field: "clip.playback_rate",
+            reason: "clip playback_rate must be strictly positive",
+        }
+    }
+    if !zonda.doc.is_finite_f32(clip.opacity) || clip.opacity < 0.0f32 || clip.opacity > 1.0f32 {
+        fail .InvalidField {
+            field: "clip.opacity",
+            reason: "opacity must be finite and within [0.0, 1.0]",
+        }
+    }
+    try { clip.transform.validate()? } catch { e => fail .Doc(e) }
+    let scaled_dur = try {
+        clip.duration.checked_mul_rational(clip.playback_rate)?
+    } catch {
+        te => fail .Doc(.Time(te)),
+    }
+    if scaled_dur <= zonda.time.ZERO {
+        fail .InvalidField {
+            field: "clip.duration",
+            reason: "clip source span must be strictly positive",
+        }
+    }
+    let _ = try {
+        clip.source_in.checked_add(scaled_dur)?
+    } catch {
+        te => fail .Doc(.Time(te)),
+    }
+    range
+}

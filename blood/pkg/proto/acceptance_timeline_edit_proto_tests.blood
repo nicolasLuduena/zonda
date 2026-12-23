@@ -1,0 +1,189 @@
+// Translated from `crates/zonda-proto/tests/acceptance_timeline_edit_proto.rs` (:29 and :139, split parts)
+// plus unit tests for `ProtoParseLimits`, `DocumentDiff`, and error classification.
+namespace zonda.proto
+
+priv fn sample_clip(
+    id: str,
+    timeline_in: zonda.time.Ticks,
+    duration: zonda.time.Ticks,
+    source_in: zonda.time.Ticks,
+) -> zonda.doc.Clip fails { zonda.time.TimeError } {
+    zonda.doc.Clip {
+        id: id.clone(),
+        name: "Clip $id",
+        media_id: "media-v1",
+        timeline_in,
+        duration,
+        source_in,
+        playback_rate: zonda.time.Rational.new(1, 1)?,
+        opacity: 1.0f32,
+        transform: zonda.doc.Transform2D {
+            x: 64.0f32,
+            y: 48.0f32,
+            scale_x: 1.0f32,
+            scale_y: 1.0f32,
+            rotation_deg: 0.0f32,
+        },
+    }
+}
+
+test "acceptance: split clip command and diffs roundtrip with exact ticks" {
+    let f10 = zonda.time.Ticks.new(235_200_000)
+    let f20 = zonda.time.Ticks.new(470_400_000)
+    let one_sec = zonda.time.Ticks.from_seconds(1)?
+
+    let tx = Transaction.new(
+        "Timeline edit sequence",
+        [
+            Command.SplitClip {
+                composition_id: "comp-video",
+                track_id: "track-v1",
+                clip_id: "clip-main",
+                split_at: f10,
+                new_clip_id: "clip-right",
+                new_clip_name: .Some("Right Half"),
+            },
+            Command.SplitClip {
+                composition_id: "comp-video",
+                track_id: "track-v1",
+                clip_id: "clip-right",
+                split_at: f20,
+                new_clip_id: "clip-tail",
+                new_clip_name: .None,
+            },
+        ],
+    )?
+
+    let rendered = tx.to_json_pretty()?
+    assert rendered.ends_with("\n")
+    assert rendered.contains("\"new_clip_name\": \"Right Half\"")
+    let parsed = Transaction.from_json_str(rendered)?
+    assert parsed == tx
+    assert parsed.to_json_pretty()? == rendered
+
+    let diff = DocumentDiff {
+        base_revision: 0,
+        revision: 1,
+        kind: .Commit,
+        label: "Timeline edit diffs",
+        ops: [
+            DiffOp.ClipSplit {
+                composition_id: "comp-video",
+                track_id: "track-v1",
+                clip_id: "clip-main",
+                clip_index: 0,
+                old_duration: one_sec,
+                left_duration: f10,
+                right_clip: sample_clip("clip-right", f10, f20, f10)?,
+            },
+        ],
+    }
+    let diff_json = diff.to_json_pretty()?
+    let diff_parsed = DocumentDiff.from_json_str(diff_json)?
+    assert diff_parsed == diff
+    assert diff_parsed.to_json_pretty()? == diff_json
+
+    let revert_diff = DocumentDiff {
+        base_revision: 1,
+        revision: 2,
+        kind: .Undo,
+        label: "Timeline edit diffs",
+        ops: [
+            DiffOp.ClipSplitReverted {
+                composition_id: "comp-video",
+                track_id: "track-v1",
+                clip_id: "clip-main",
+                clip_index: 0,
+                left_duration: f10,
+                restored_duration: one_sec,
+                right_clip_id: "clip-right",
+            },
+        ],
+    }
+    let revert_json = revert_diff.to_json_pretty()?
+    assert DocumentDiff.from_json_str(revert_json)? == revert_diff
+}
+
+test "acceptance: adversarial split_clip commands reject floats, negative ticks, bad ids, unknown fields, and bounds" {
+    // 1. Raw floating-point timestamps must never be accepted in JSON.
+    let float_payload = "{\"type\":\"split_clip\",\"composition_id\":\"c1\",\"track_id\":\"t1\",\"clip_id\":\"k1\",\"split_at\":0.5,\"new_clip_id\":\"k2\"}"
+    let float_res = try Command.from_json_str(float_payload)
+    assert float_res is .Err(.MalformedJson { class: .Data, .. })
+
+    // 2. Negative split_at, path traversal id, same id, and blank new_clip_name.
+    let invalid_commands = [
+        Command.SplitClip {
+            composition_id: "c1",
+            track_id: "t1",
+            clip_id: "k1",
+            split_at: zonda.time.Ticks.new(-1),
+            new_clip_id: "k2",
+            new_clip_name: .None,
+        },
+        Command.SplitClip {
+            composition_id: "c1",
+            track_id: "t1",
+            clip_id: "k1",
+            split_at: zonda.time.Ticks.new(100),
+            new_clip_id: "../escape",
+            new_clip_name: .None,
+        },
+        Command.SplitClip {
+            composition_id: "c1",
+            track_id: "t1",
+            clip_id: "k1",
+            split_at: zonda.time.Ticks.new(100),
+            new_clip_id: "k1",
+            new_clip_name: .None,
+        },
+        Command.SplitClip {
+            composition_id: "c1",
+            track_id: "t1",
+            clip_id: "k1",
+            split_at: zonda.time.Ticks.new(100),
+            new_clip_id: "k2",
+            new_clip_name: .Some("   "),
+        },
+    ]
+    for cmd in invalid_commands {
+        assert (try cmd.validate()) is .Err(_)
+    }
+
+    // 3. Unknown fields and duplicate fields rejected at JSON parse time.
+    let unknown_field = "{\"type\":\"split_clip\",\"composition_id\":\"c1\",\"track_id\":\"t1\",\"clip_id\":\"k1\",\"split_at\":10,\"new_clip_id\":\"k2\",\"extra\":true}"
+    assert (try Command.from_json_str(unknown_field)) is .Err(.MalformedJson { class: .Data, .. })
+
+    let dup_field = "{\"type\":\"split_clip\",\"composition_id\":\"c1\",\"composition_id\":\"c2\",\"track_id\":\"t1\",\"clip_id\":\"k1\",\"split_at\":10,\"new_clip_id\":\"k2\"}"
+    assert (try Command.from_json_str(dup_field)) is .Err(.MalformedJson { class: .Data, .. })
+
+    // 4. Bounded size, depth, command count, and UTF-8 limits.
+    let small_limits = ProtoParseLimits { max_bytes: 32, max_depth: 16, max_commands: 2 }
+    let valid_json = "{\"type\":\"split_clip\",\"composition_id\":\"c1\",\"track_id\":\"t1\",\"clip_id\":\"k1\",\"split_at\":10,\"new_clip_id\":\"k2\"}"
+    assert (try Command.from_json_bytes_with_limits(valid_json, small_limits)) is .Err(.PayloadTooLarge { .. })
+
+    let deep = "[".repeat(17)
+    assert (try Transaction.from_json_bytes_with_limits(deep, small_limits)) is .Err(.NestingTooDeep { max_depth: 16 })
+
+    let bad_utf8: Vec<u8> = [0x7Bu8, 0xFFu8]
+    assert (try Transaction.from_json_bytes(bad_utf8)) is .Err(.InvalidUtf8 { valid_up_to: 1, .. })
+
+    let empty_tx = "{\"label\":\"Empty\",\"commands\":[]}"
+    assert (try Transaction.from_json_str(empty_tx)) is .Err(.EmptyTransaction)
+
+    let three_cmds = "{\"label\":\"Many\",\"commands\":[$valid_json,$valid_json,$valid_json]}"
+    let big_bytes_limits = ProtoParseLimits { max_bytes: 4096, max_depth: 16, max_commands: 2 }
+    assert (try Transaction.from_json_bytes_with_limits(three_cmds, big_bytes_limits)) is .Err(.TooManyCommands { actual: 3, max: 2 })
+}
+
+test "decode_diff_op rejects unknown ops while decode_diff_op_or_raw preserves them verbatim" {
+    let raw = "{\"op\":\"page_renamed\",\"composition_id\":\"comp-main\",\"page_id\":\"page-1\",\"old_name\":\"One\",\"new_name\":\"Two\"}"
+    let r1 = zonda.doc.JsonReader.new(raw)
+    assert (try decode_diff_op(mut r1)) is .Err(.MalformedJson { class: .Data, .. })
+
+    let r2 = zonda.doc.JsonReader.new(raw)
+    let op = decode_diff_op_or_raw(mut r2)?
+    assert op == DiffOp.Raw { op: "page_renamed", raw_json: raw.clone() }
+    let w = std.json.Writer.new()
+    write_diff_op(op, mut w)?
+    assert w.finish() == raw
+}
