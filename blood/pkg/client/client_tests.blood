@@ -254,11 +254,20 @@ test "real filesystem discovery rejects bad perms, wrong owner, symlinks, unknow
         let sym_f: Result<DiscoveryInfo, ClientError> = try DiscoveryInfo.read_from_dir(rt_sym_file)
         assert sym_f is .Err(ClientError.SymlinkRejected { .. })
 
-        // 6. Symlinked runtime_dir is refused.
+        // 6. Symlinked runtime_dir is refused (both bare and with trailing slashes).
         let rt_sym_dir: str = std.path.join(root, "rt-sym-dir")
         std.os.symlink(rt_ok, rt_sym_dir)?
         let sym_d: Result<DiscoveryInfo, ClientError> = try DiscoveryInfo.read_from_dir(rt_sym_dir)
         assert sym_d is .Err(ClientError.SymlinkRejected { .. })
+        let sym_d_slash: Result<DiscoveryInfo, ClientError> = try DiscoveryInfo.read_from_dir("${rt_sym_dir}/")
+        assert sym_d_slash is .Err(ClientError.SymlinkRejected { .. })
+        let sym_d_multi: Result<DiscoveryInfo, ClientError> = try DiscoveryInfo.read_from_dir("${rt_sym_dir}///")
+        assert sym_d_multi is .Err(ClientError.SymlinkRejected { .. })
+        let sym_d_dot: Result<DiscoveryInfo, ClientError> = try DiscoveryInfo.read_from_dir("${rt_sym_dir}/.")
+        assert sym_d_dot is .Err(ClientError.SymlinkRejected { .. })
+        // Real directory with trailing slash still succeeds.
+        let ok_slash: DiscoveryInfo = DiscoveryInfo.read_from_dir("${rt_ok}/")?
+        assert ok_slash.pid == 4242u32
 
         // 7. Unknown field in daemon.json is refused (deny_unknown_fields).
         let rt_unk: str = std.path.join(root, "rt-unk")
@@ -724,5 +733,358 @@ test "DaemonPaths.resolve honors overrides and rejects path traversal" {
             is .Err(ClientError.PathTraversal { .. })
         assert (try DaemonPaths.resolve(.Some("/rt"), .Some("/cfg"), .Some("/proj"), .Some("../zondad")))
             is .Err(ClientError.PathTraversal { .. })
+    }
+}
+
+test "M1: bounded transcript fetch enforces 64-doc cap, 16 MiB cap, identifier check, and error policy" {
+    // 0. Direct validate_identifier checks matching zonda_doc::validate_identifier.
+    validate_identifier("tr-01_ok.v1", "transcript_id")?
+    assert (try validate_identifier("", "transcript_id")) is .Err(ClientError.InvalidIdentifier { .. })
+    assert (try validate_identifier("   ", "transcript_id")) is .Err(ClientError.InvalidIdentifier { .. })
+    assert (try validate_identifier(".", "transcript_id")) is .Err(ClientError.InvalidIdentifier { .. })
+    assert (try validate_identifier("..", "transcript_id")) is .Err(ClientError.InvalidIdentifier { .. })
+    assert (try validate_identifier("bad/id", "transcript_id")) is .Err(ClientError.InvalidIdentifier { .. })
+    assert (try validate_identifier("bad\\id", "transcript_id")) is .Err(ClientError.InvalidIdentifier { .. })
+    assert (try validate_identifier("bad\nid", "transcript_id")) is .Err(ClientError.InvalidIdentifier { .. })
+
+    // 1. >64 transcript docs -> stops strictly at MAX_MIRROR_TRANSCRIPT_DOCS (64).
+    let proj_70: std.bytes.Bytes = std.bytes.Bytes.new()
+    proj_70.push_str("{\"transcripts\":{")
+    for i: u64 in 0u64..70u64 {
+        if i > 0u64 { proj_70.push_str(",") }
+        proj_70.push_str("\"tr-${i}\":{\"size_bytes\":16}")
+    }
+    proj_70.push_str("}}")
+    let proj_70_str: str = proj_70.to_str()?
+    let fetch_count_70: u64 = 0u64
+    let docs_64: Map<str, str> = fetch_transcript_docs_with(
+        proj_70_str,
+        MAX_MIRROR_TRANSCRIPT_DOCS,
+        MAX_MIRROR_TRANSCRIPT_TOTAL_BYTES,
+        |tid: str| -> Result<Option<str>, ClientError> {
+            fetch_count_70 += 1u64
+            Result<Option<str>, ClientError>.Ok(.Some("{\"id\":\"$tid\"}"))
+        },
+    )?
+    assert docs_64.len() == MAX_MIRROR_TRANSCRIPT_DOCS
+    assert fetch_count_70 == MAX_MIRROR_TRANSCRIPT_DOCS
+
+    // 2. >16 MiB cumulative cap: both pre-fetch (size_bytes) and post-fetch (actual JSON len) enforced.
+    let proj_budget: str = "{\"transcripts\":{\"tr-big-1\":{\"size_bytes\":16777200},\"tr-over-prefetched\":{\"size_bytes\":100},\"tr-over-actual\":{\"size_bytes\":0},\"tr-fits-last\":{\"size_bytes\":0}}}"
+    let saw_prefetched_over: bool = false
+    let docs_budget: Map<str, str> = fetch_transcript_docs_with(
+        proj_budget,
+        MAX_MIRROR_TRANSCRIPT_DOCS,
+        MAX_MIRROR_TRANSCRIPT_TOTAL_BYTES,
+        |tid: str| -> Result<Option<str>, ClientError> {
+            if tid == "tr-over-prefetched" {
+                saw_prefetched_over = true
+            }
+            if tid == "tr-over-actual" {
+                // 32 bytes exceeds remaining 16-byte budget after tr-big-1 (16_777_200 of 16_777_216).
+                return Result<Option<str>, ClientError>.Ok(.Some("{\"id\":\"tr-over-actual-exceeds\"}"))
+            }
+            Result<Option<str>, ClientError>.Ok(.Some("{\"ok\":1}"))
+        },
+    )?
+    assert !saw_prefetched_over
+    assert docs_budget.len() == 2u64
+    assert (try docs_budget.get("tr-big-1")) is .Ok(_)
+    assert (try docs_budget.get("tr-over-prefetched")) is .Err(_)
+    assert (try docs_budget.get("tr-over-actual")) is .Err(_)
+    assert (try docs_budget.get("tr-fits-last")) is .Ok(_)
+
+    // 3. Single malformed / HTTP-error transcript skipped while healthy siblings load.
+    let proj_corrupt: str = "{\"transcripts\":{\"tr-ok-1\":{\"size_bytes\":16},\"tr-bad-http\":{\"size_bytes\":16},\"tr-bad-json\":{\"size_bytes\":16},\"tr-bad-raw\":{\"size_bytes\":16},\"tr-ok-2\":{\"size_bytes\":16}}}"
+    let docs_corrupt: Map<str, str> = fetch_transcript_docs_with(
+        proj_corrupt,
+        MAX_MIRROR_TRANSCRIPT_DOCS,
+        MAX_MIRROR_TRANSCRIPT_TOTAL_BYTES,
+        |tid: str| -> Result<Option<str>, ClientError> {
+            if tid == "tr-bad-http" {
+                return Result<Option<str>, ClientError>.Err(
+                    ClientError.HttpStatus { status: 400u16, message: "corrupt transcript" },
+                )
+            }
+            if tid == "tr-bad-json" {
+                return Result<Option<str>, ClientError>.Err(
+                    ClientError.MalformedJson { detail: "corrupt" },
+                )
+            }
+            if tid == "tr-bad-raw" {
+                return Result<Option<str>, ClientError>.Ok(.Some("not-json{"))
+            }
+            Result<Option<str>, ClientError>.Ok(.Some("{\"id\":\"$tid\"}"))
+        },
+    )?
+    assert docs_corrupt.len() == 2u64
+    assert (try docs_corrupt.get("tr-ok-1")) is .Ok(_)
+    assert (try docs_corrupt.get("tr-ok-2")) is .Ok(_)
+    assert (try docs_corrupt.get("tr-bad-http")) is .Err(_)
+    assert (try docs_corrupt.get("tr-bad-json")) is .Err(_)
+    assert (try docs_corrupt.get("tr-bad-raw")) is .Err(_)
+
+    // 4. Invalid transcript IDs skipped before requesting them.
+    let proj_ids: str = "{\"transcripts\":{\"../escape\":{\"size_bytes\":10},\"a/b\":{\"size_bytes\":10},\"\":{\"size_bytes\":10},\".\":{\"size_bytes\":10},\"..\":{\"size_bytes\":10},\"tr-valid\":{\"size_bytes\":10}}}"
+    let requested_ids: Vec<str> = []
+    let docs_ids: Map<str, str> = fetch_transcript_docs_with(
+        proj_ids,
+        MAX_MIRROR_TRANSCRIPT_DOCS,
+        MAX_MIRROR_TRANSCRIPT_TOTAL_BYTES,
+        |tid: str| -> Result<Option<str>, ClientError> {
+            requested_ids.push(tid.clone())
+            Result<Option<str>, ClientError>.Ok(.Some("{\"id\":\"$tid\"}"))
+        },
+    )?
+    assert requested_ids.len() == 1u64
+    assert requested_ids[0u64] == "tr-valid"
+    assert docs_ids.len() == 1u64
+    assert (try docs_ids.get("tr-valid")) is .Ok(_)
+
+    // 5. Transport error propagates immediately.
+    let proj_tx: str = "{\"transcripts\":{\"tr-1\":{\"size_bytes\":10}}}"
+    let tx_err: Result<Map<str, str>, ClientError> = try fetch_transcript_docs_with(
+        proj_tx,
+        MAX_MIRROR_TRANSCRIPT_DOCS,
+        MAX_MIRROR_TRANSCRIPT_TOTAL_BYTES,
+        |_tid: str| -> Result<Option<str>, ClientError> {
+            Result<Option<str>, ClientError>.Err(ClientError.Transport { reason: "daemon socket closed" })
+        },
+    )
+    assert tx_err is .Err(ClientError.Transport { .. })
+}
+
+test "M2: bearer token never leaks through parser errors in HTTP headers or WS events" {
+    provide { std.sys.Host, std.tasks.PoolTasks } {
+        // 1. 64-hex token echoed in Transfer-Encoding header -> never appears in ClientError.message().
+        let l1: std.os.Fd = std.sys.Net.listen(
+            std.sys.SocketAddr.V4 { ip: std.sys.Ipv4Addr.LOCALHOST, port: 0u16 },
+            std.sys.ListenOptions {},
+        )?
+        defer close_net_quiet(move l1)
+        let p1: u16 = std.sys.Net.local_port(l1)?
+        let c1: DaemonClient = DaemonClient.from_endpoint("127.0.0.1:$p1", TEST_TOKEN_A)?
+        let r1: Result<str, ClientError> = scope {
+            let srv = fork {
+                accept_and_send_once(
+                    l1,
+                    "HTTP/1.1 200 OK\r\nTransfer-Encoding: $TEST_TOKEN_A\r\nConnection: close\r\n\r\n",
+                )
+            }
+            let r: Result<str, ClientError> = try c1.call("/v1/health", .None)
+            let _ = std.tasks.Task.join_ok(move srv)
+            r
+        }
+        match r1 {
+            .Err(err) => {
+                assert err is ClientError.Transport { .. }
+                assert !err.message().contains(TEST_TOKEN_A)
+            },
+            .Ok(_) => assert false,
+        }
+
+        // 2. 64-hex token echoed in invalid Content-Length header -> never appears in ClientError.message().
+        let l2: std.os.Fd = std.sys.Net.listen(
+            std.sys.SocketAddr.V4 { ip: std.sys.Ipv4Addr.LOCALHOST, port: 0u16 },
+            std.sys.ListenOptions {},
+        )?
+        defer close_net_quiet(move l2)
+        let p2: u16 = std.sys.Net.local_port(l2)?
+        let c2: DaemonClient = DaemonClient.from_endpoint("127.0.0.1:$p2", TEST_TOKEN_A)?
+        let r2: Result<str, ClientError> = scope {
+            let srv = fork {
+                accept_and_send_once(
+                    l2,
+                    "HTTP/1.1 200 OK\r\nContent-Length: $TEST_TOKEN_A\r\nConnection: close\r\n\r\n",
+                )
+            }
+            let r: Result<str, ClientError> = try c2.call("/v1/health", .None)
+            let _ = std.tasks.Task.join_ok(move srv)
+            r
+        }
+        match r2 {
+            .Err(err) => {
+                assert err is ClientError.Transport { .. }
+                assert !err.message().contains(TEST_TOKEN_A)
+            },
+            .Ok(_) => assert false,
+        }
+
+        // 3. 64-hex token in WS event `type` -> never appears in ClientError.message().
+        let ws_type_err: Result<WsEvent, ClientError> = try parse_ws_event("{\"type\":\"$TEST_TOKEN_A\"}")
+        match ws_type_err {
+            .Err(err) => {
+                assert err is ClientError.MalformedJson { .. }
+                assert !err.message().contains(TEST_TOKEN_A)
+            },
+            .Ok(_) => assert false,
+        }
+
+        // 4. 64-hex token in WS unknown field -> never appears in ClientError.message().
+        let ws_field_err: Result<WsEvent, ClientError> =
+            try parse_ws_event("{\"type\":\"hello\",\"protocol_version\":1,\"$TEST_TOKEN_A\":true}")
+        match ws_field_err {
+            .Err(err) => {
+                assert err is ClientError.MalformedJson { .. }
+                assert !err.message().contains(TEST_TOKEN_A)
+            },
+            .Ok(_) => assert false,
+        }
+        let ws_field_err2: Result<WsEvent, ClientError> =
+            try parse_ws_event("{\"type\":\"projects_list_updated\",\"$TEST_TOKEN_A\":1}")
+        match ws_field_err2 {
+            .Err(err) => {
+                assert err is ClientError.MalformedJson { .. }
+                assert !err.message().contains(TEST_TOKEN_A)
+            },
+            .Ok(_) => assert false,
+        }
+    }
+}
+
+test "L5: WS handshake deadline uses saturating addition and clamps to ClientTimeouts.total_ms" {
+    // 1. Pure deadline calculation clamps to total_ms and saturates without overflow.
+    let start: u64 = 1_000_000_000u64
+    let dl_clamped: u64 = ws_handshake_deadline(start, ClientTimeouts {
+        connect_ms: 2_000u64,
+        headers_ms: 2_000u64,
+        read_ms: 2_000u64,
+        total_ms: 150u64,
+    })
+    assert dl_clamped == start + 150_000_000u64
+
+    let dl_sat: u64 = ws_handshake_deadline(start, ClientTimeouts {
+        connect_ms: std.u64.MAX,
+        headers_ms: 1_000u64,
+        read_ms: 1_000u64,
+        total_ms: 250u64,
+    })
+    assert dl_sat == start + 250_000_000u64
+
+    // 2. Live stalling WS server times out at total_ms (< connect_ms + headers_ms).
+    provide { std.sys.Host, std.tasks.PoolTasks } {
+        let l: std.os.Fd = std.sys.Net.listen(
+            std.sys.SocketAddr.V4 { ip: std.sys.Ipv4Addr.LOCALHOST, port: 0u16 },
+            std.sys.ListenOptions {},
+        )?
+        defer close_net_quiet(move l)
+        let port: u16 = std.sys.Net.local_port(l)?
+        let client: DaemonClient = DaemonClient.from_endpoint("127.0.0.1:$port", TEST_TOKEN_A)?
+            .with_timeouts(ClientTimeouts {
+                connect_ms: 2_000u64,
+                headers_ms: 2_000u64,
+                read_ms: 2_000u64,
+                total_ms: 150u64,
+            })
+
+        let t0: u64 = std.sys.Clock.now()
+        let ws_res: Result<WsStream, ClientError> = scope {
+            let srv = fork { accept_and_stall_forever(l, 600u64) }
+            let r: Result<WsStream, ClientError> = try client.connect_ws(.None)
+            let _ = std.tasks.Task.join_ok(move srv)
+            r
+        }
+        let elapsed_ms: u64 = (std.sys.Clock.now() - t0) / 1_000_000u64
+        match move ws_res {
+            .Ok(ws) => {
+                ws.abort()
+                assert false
+            },
+            .Err(ClientError.Timeout { .. }) => assert elapsed_ms < 1_500u64,
+            .Err(_) => assert false,
+        }
+    }
+}
+
+test "L6: strict RFC 9112 HTTP framing and deny_unknown_fields on snapshots, tx, and transcripts" {
+    provide { std.sys.Host, std.tasks.PoolTasks } {
+        // 1. Content-Length with leading `+` or non-ASCII-digit characters rejected.
+        let bad_responses: Vec<str> = [
+            "HTTP/1.1 200 OK\r\nContent-Length: +2\r\nConnection: close\r\n\r\n{}",
+            "HTTP/1.1 200 OK\r\nContent-Length: -2\r\nConnection: close\r\n\r\n{}",
+            "HTTP/1.1 200 OK\r\nContent-Length: 2a\r\nConnection: close\r\n\r\n{}",
+            "HTTP/1.1 200 OK\r\nTransfer-Encoding: chunked, gzip\r\nConnection: close\r\n\r\n2\r\n{}\r\n0\r\n\r\n",
+            "HTTP/1.1 200 OK\r\nTransfer-Encoding: gzip, chunked\r\nConnection: close\r\n\r\n2\r\n{}\r\n0\r\n\r\n",
+            "HTTP/1.1 200 OK\r\nTransfer-Encoding: chunked, chunked\r\nConnection: close\r\n\r\n2\r\n{}\r\n0\r\n\r\n",
+            "HTTP/1.1 200 OK\r\nTransfer-Encoding: chunked\r\nTransfer-Encoding: chunked\r\nConnection: close\r\n\r\n2\r\n{}\r\n0\r\n\r\n",
+            "HTTP/1.1 200 OK\r\nTransfer-Encoding: xchunked\r\nConnection: close\r\n\r\n2\r\n{}\r\n0\r\n\r\n",
+            "HTTP/1.1 200 OK\r\nTransfer-Encoding: \r\nConnection: close\r\n\r\n{}",
+        ]
+        for i: u64 in 0u64..bad_responses.len() {
+            let l: std.os.Fd = std.sys.Net.listen(
+                std.sys.SocketAddr.V4 { ip: std.sys.Ipv4Addr.LOCALHOST, port: 0u16 },
+                std.sys.ListenOptions {},
+            )?
+            defer close_net_quiet(move l)
+            let port: u16 = std.sys.Net.local_port(l)?
+            let c: DaemonClient = DaemonClient.from_endpoint("127.0.0.1:$port", TEST_TOKEN_A)?
+            let payload: str = bad_responses[i]
+            let r: Result<str, ClientError> = scope {
+                let srv = fork { accept_and_send_once(l, payload) }
+                let res: Result<str, ClientError> = try c.call("/v1/health", .None)
+                let _ = std.tasks.Task.join_ok(move srv)
+                res
+            }
+            assert r is .Err(ClientError.Transport { .. })
+        }
+
+        // 2. Valid case-insensitive Transfer-Encoding: CHUNKED still succeeds.
+        let l_ok: std.os.Fd = std.sys.Net.listen(
+            std.sys.SocketAddr.V4 { ip: std.sys.Ipv4Addr.LOCALHOST, port: 0u16 },
+            std.sys.ListenOptions {},
+        )?
+        defer close_net_quiet(move l_ok)
+        let p_ok: u16 = std.sys.Net.local_port(l_ok)?
+        let c_ok: DaemonClient = DaemonClient.from_endpoint("127.0.0.1:$p_ok", TEST_TOKEN_A)?
+        let r_ok: Result<str, ClientError> = scope {
+            let srv = fork {
+                accept_and_send_once(
+                    l_ok,
+                    "HTTP/1.1 200 OK\r\nTransfer-Encoding: CHUNKED\r\nConnection: close\r\n\r\n2\r\n{}\r\n0\r\n\r\n",
+                )
+            }
+            let res: Result<str, ClientError> = try c_ok.call("/v1/health", .None)
+            let _ = std.tasks.Task.join_ok(move srv)
+            res
+        }
+        assert r_ok == .Ok("{}")
+
+        // 3. parse_project_snapshot enforces deny_unknown_fields.
+        let valid_snap: ProjectSnapshot = parse_project_snapshot(
+            "{\"project_dir\":\"/p\",\"revision\":3,\"can_undo\":true,\"can_redo\":false,\"project\":{\"title\":\"Demo\"}}",
+        )?
+        assert valid_snap.revision == 3u64
+        assert valid_snap.can_undo
+        assert !valid_snap.can_redo
+        assert (try parse_project_snapshot(
+            "{\"project_dir\":\"/p\",\"revision\":3,\"can_undo\":true,\"can_redo\":false,\"project\":{},\"rogue\":1}",
+        )) is .Err(ClientError.MalformedJson { .. })
+
+        // 4. parse_tx_response & reconcile_tx_response_with enforce deny_unknown_fields.
+        let valid_tx: TxResponse = parse_tx_response(
+            "{\"project_dir\":\"/p\",\"base_revision\":0,\"revision\":1,\"diff\":{\"base_revision\":0,\"revision\":1}}",
+        )?
+        assert valid_tx.revision == 1u64
+        assert (try parse_tx_response(
+            "{\"project_dir\":\"/p\",\"base_revision\":0,\"revision\":1,\"diff\":{},\"extra\":true}",
+        )) is .Err(ClientError.MalformedJson { .. })
+
+        let m: ReadOnlyMirror = ReadOnlyMirror.from_parts("/p", 0u64, "{}")
+        let dummy_c: DaemonClient = DaemonClient.from_endpoint("127.0.0.1:1", TEST_TOKEN_A)?
+        let rec_err: Result<MirrorSyncOutcome, ClientError> = try m.reconcile_tx_response_with(
+            dummy_c,
+            "{\"project_dir\":\"/p\",\"base_revision\":0,\"revision\":1,\"diff\":{\"base_revision\":0,\"revision\":1},\"rogue\":1}",
+            |_p: str, _d: str| -> Option<str> { .Some("{}") },
+        )
+        assert rec_err is .Err(ClientError.MalformedJson { .. })
+
+        // 5. parse_transcript_doc_response enforces deny_unknown_fields.
+        let valid_tr: Option<str> = parse_transcript_doc_response(
+            "{\"project_dir\":\"/p\",\"transcript_id\":\"tr-1\",\"transcript\":{\"id\":\"tr-1\"}}",
+        )?
+        assert valid_tr == .Some("{\"id\":\"tr-1\"}")
+        assert (try parse_transcript_doc_response(
+            "{\"project_dir\":\"/p\",\"transcript_id\":\"tr-1\",\"transcript\":null,\"extra\":1}",
+        )) is .Err(ClientError.MalformedJson { .. })
     }
 }

@@ -170,6 +170,9 @@ pub fn http_exchange(
 
     match move res {
         .Ok(resp) => resp,
+        .Err(ClientError.Transport { reason }) => fail ClientError.Transport {
+            reason: redact_token(reason, token),
+        },
         .Err(err) => fail err,
     }
 }
@@ -431,6 +434,29 @@ priv fn map_socket_err(
     ClientError.Transport { reason: "HTTP $phase I/O error: ${err.kind}" }
 }
 
+priv fn is_all_ascii_digits(s: str) -> bool {
+    if s.is_empty() {
+        return false
+    }
+    for i: u64 in 0u64..s.len() {
+        let b: u8 = s.byte(i)
+        if b < 48u8 || b > 57u8 {
+            return false
+        }
+    }
+    true
+}
+
+priv fn parse_strict_content_length(val: str) -> u64 fails { ClientError } {
+    if val.is_empty() || val.len() > 20u64 || !is_all_ascii_digits(val) {
+        fail ClientError.Transport { reason: "invalid Content-Length header" }
+    }
+    try { std.num.parse_u64(val)? } catch {
+        std.Malformed { .. } | std.Overflow { .. } =>
+            fail ClientError.Transport { reason: "invalid Content-Length header" },
+    }
+}
+
 priv fn parse_response_head(head_bytes: [u8], max_response_bytes: u64) -> ParsedHead fails { ClientError } {
     let head_str: str = try { std.text.from_utf8_slice(head_bytes)? } catch {
         std.Malformed { at } => fail ClientError.InvalidUtf8 { at },
@@ -444,9 +470,12 @@ priv fn parse_response_head(head_bytes: [u8], max_response_bytes: u64) -> Parsed
         fail ClientError.Transport { reason: "malformed HTTP/1.x status line" }
     }
     let code_str: str = "${status_line[9u64..12u64]}"
+    if !is_all_ascii_digits(code_str) {
+        fail ClientError.Transport { reason: "invalid HTTP status code" }
+    }
     let code_u64: u64 = try { std.num.parse_u64(code_str)? } catch {
         std.Malformed { .. } | std.Overflow { .. } =>
-            fail ClientError.Transport { reason: "invalid HTTP status code `$code_str`" },
+            fail ClientError.Transport { reason: "invalid HTTP status code" },
     }
     if code_u64 < 100u64 || code_u64 > 599u64 {
         fail ClientError.Transport { reason: "out-of-range HTTP status code $code_u64" }
@@ -454,7 +483,8 @@ priv fn parse_response_head(head_bytes: [u8], max_response_bytes: u64) -> Parsed
     let status: u16 = code_u64.to_u16()
 
     let content_length: Option<u64> = .None
-    let is_chunked: bool = false
+    let saw_transfer_encoding: bool = false
+    let chunked_seen: bool = false
     for i: u64 in 1u64..lines.len() {
         let line: str = lines[i]
         if line.is_empty() { break }
@@ -467,16 +497,33 @@ priv fn parse_response_head(head_bytes: [u8], max_response_bytes: u64) -> Parsed
         let name: str = "${line[0u64..colon]}".trim()
         let val: str = "${line[colon + 1u64..line.len()]}".trim()
         if std.text.eq_ignore_ascii_case(name, "transfer-encoding") {
-            if std.text.lower(val).contains("chunked") {
-                is_chunked = true
-            } else {
-                fail ClientError.Transport { reason: "unsupported Transfer-Encoding `$val`" }
+            saw_transfer_encoding = true
+            let parts: Vec<str> = val.split(",")
+            if parts.len() == 0u64 {
+                fail ClientError.Transport { reason: "unsupported Transfer-Encoding header" }
+            }
+            for j: u64 in 0u64..parts.len() {
+                let tok: str = parts[j].trim()
+                if tok.is_empty() {
+                    fail ClientError.Transport { reason: "unsupported Transfer-Encoding header" }
+                }
+                let lower_tok: str = std.text.lower(tok)
+                if lower_tok == "chunked" {
+                    if chunked_seen {
+                        fail ClientError.Transport { reason: "duplicate chunked Transfer-Encoding header" }
+                    }
+                    chunked_seen = true
+                } else {
+                    if chunked_seen {
+                        fail ClientError.Transport {
+                            reason: "Transfer-Encoding chunked must be the final encoding",
+                        }
+                    }
+                    fail ClientError.Transport { reason: "unsupported Transfer-Encoding header" }
+                }
             }
         } else if std.text.eq_ignore_ascii_case(name, "content-length") {
-            let parsed_len: u64 = try { std.num.parse_u64(val)? } catch {
-                std.Malformed { .. } | std.Overflow { .. } =>
-                    fail ClientError.Transport { reason: "invalid Content-Length header `$val`" },
-            }
+            let parsed_len: u64 = parse_strict_content_length(val)?
             if content_length is .Some(prev) {
                 if prev != parsed_len {
                     fail ClientError.Transport { reason: "conflicting duplicate Content-Length headers" }
@@ -485,6 +532,11 @@ priv fn parse_response_head(head_bytes: [u8], max_response_bytes: u64) -> Parsed
             content_length = .Some(parsed_len)
         }
     }
+
+    if saw_transfer_encoding && !chunked_seen {
+        fail ClientError.Transport { reason: "unsupported Transfer-Encoding header" }
+    }
+    let is_chunked: bool = chunked_seen
 
     if is_chunked && (content_length is .Some { .. }) {
         fail ClientError.Transport { reason: "conflicting Transfer-Encoding and Content-Length headers" }
@@ -506,12 +558,22 @@ priv fn parse_response_head(head_bytes: [u8], max_response_bytes: u64) -> Parsed
     ParsedHead { status, framing }
 }
 
+/// Computes the clamped WebSocket handshake deadline (`min(start + sat(connect + headers), start + total)`).
+pub fn ws_handshake_deadline(start_ns: u64, timeouts: ClientTimeouts) -> u64 {
+    let connect_plus_headers_ms: u64 = saturating_add_u64(timeouts.connect_ms, timeouts.headers_ms)
+    min_u64(
+        deadline_after(start_ns, connect_plus_headers_ms),
+        deadline_after(start_ns, timeouts.total_ms),
+    )
+}
+
 /// Authenticated loopback WebSocket stream receiving [`WsEvent`] frames from `zondad`.
 ///
 /// Linear wrapper around `http.WsConn`: consume with `WsStream.close` or `WsStream.abort`.
 pub struct WsStream {
     priv conn: http.WsConn
     priv max_message_bytes: u64
+    priv token: str
 }
 
 /// Opens an authenticated loopback WebSocket stream to `/v1/ws` (optionally scoped to `project_dir`).
@@ -533,8 +595,9 @@ pub fn open_ws_stream(
     }
 
     let start_ns: u64 = std.sys.Clock.now()
-    let handshake_dl: u64 = deadline_after(start_ns, timeouts.connect_ms + timeouts.headers_ms)
-    let (fd, host_header): (std.os.Fd, str) = dial_loopback(explicit_endpoint, port, timeouts.connect_ms)?
+    let handshake_dl: u64 = ws_handshake_deadline(start_ns, timeouts)
+    let effective_connect_ms: u64 = min_u64(timeouts.connect_ms, timeouts.total_ms)
+    let (fd, host_header): (std.os.Fd, str) = dial_loopback(explicit_endpoint, port, effective_connect_ms)?
 
     let sock: http.Socket = try { http.Socket.from_fd(move fd)? } catch {
         err => fail ClientError.Transport { reason: "failed to wrap WS socket: ${err.kind}" },
@@ -586,7 +649,7 @@ pub fn open_ws_stream(
     } catch {
         err => fail map_ws_conn_error(err, "websocket handshake", max_message_bytes, token),
     }
-    WsStream { conn: move conn, max_message_bytes }
+    WsStream { conn: move conn, max_message_bytes, token: token.clone() }
 }
 
 /// Reads the next decoded [`WsEvent`] from `ws` within `timeout_ms`, transparently handling
@@ -601,7 +664,7 @@ pub fn WsStream.next_event(
     let deadline: u64 = deadline_after(std.sys.Clock.now(), timeout_ms)
     loop {
         let ev_opt: Option<http.WsEvent> = try { ws.conn.next_event(deadline)? } catch {
-            err => fail map_ws_conn_error(err, "websocket read", ws.max_message_bytes, ""),
+            err => fail map_ws_conn_error(err, "websocket read", ws.max_message_bytes, ws.token),
         }
         let .Some(ev) = ev_opt else { return .None }
         match move ev {

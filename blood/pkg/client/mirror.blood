@@ -24,6 +24,15 @@ pub struct LocalTxEcho {
     pub revision: u64
 }
 
+/// Decoded response returned by `POST /v1/projects/tx`, `/undo`, and `/redo`.
+@derive(Eq, Show)
+pub struct TxResponse {
+    pub project_dir: str
+    pub base_revision: u64
+    pub revision: u64
+    pub diff_json: str
+}
+
 /// Decoded full-state snapshot returned by `POST /v1/projects/snapshot`.
 @derive(Eq, Show)
 pub struct ProjectSnapshot {
@@ -233,6 +242,69 @@ pub fn ReadOnlyMirror.reconcile_tx_response(
     })?
 }
 
+/// Strictly parses a `TxResponse` JSON payload returned by `POST /v1/projects/tx`, `/undo`, or
+/// `/redo`, enforcing `deny_unknown_fields` (matching `TxResponse` in `crates/zonda-ui/src/daemon.rs`).
+pub fn parse_tx_response(tx_response_json: str) -> TxResponse fails { ClientError } {
+    validate_json_depth(tx_response_json, DEFAULT_MAX_PROTO_JSON_DEPTH)?
+    let cur: std.json.Cursor = std.json.Cursor.new(tx_response_json)
+    let kind: std.json.Kind = try { cur.kind()? } catch {
+        std.json.Bad { .. } => fail ClientError.MalformedJson { detail: "invalid JSON in tx response" },
+    }
+    if !(kind is .Object) {
+        fail ClientError.MalformedJson { detail: "tx response must be a JSON object" }
+    }
+
+    let project_dir: Option<str> = .None
+    let base_revision: Option<u64> = .None
+    let revision: Option<u64> = .None
+    let diff_json: Option<str> = .None
+    let iter: std.json.Cursor = cur
+    loop {
+        let nf: Option<std.json.Field> = try { iter.next_field()? } catch {
+            std.json.Bad { .. } => fail ClientError.MalformedJson { detail: "malformed tx response object" },
+        }
+        let .Some(f) = nf else { break }
+        if f.key_eq("project_dir") {
+            let v: str = try { f.value.as_str()? } catch {
+                std.json.Bad { .. } => fail ClientError.MalformedJson { detail: "tx response invalid project_dir" },
+            }
+            project_dir = .Some(v)
+        } else if f.key_eq("base_revision") {
+            let v: u64 = try { f.value.as_u64()? } catch {
+                std.json.Bad { .. } => fail ClientError.MalformedJson { detail: "tx response invalid base_revision" },
+            }
+            base_revision = .Some(v)
+        } else if f.key_eq("revision") {
+            let v: u64 = try { f.value.as_u64()? } catch {
+                std.json.Bad { .. } => fail ClientError.MalformedJson { detail: "tx response invalid revision" },
+            }
+            revision = .Some(v)
+        } else if f.key_eq("diff") {
+            let dk: std.json.Kind = try { f.value.kind()? } catch {
+                std.json.Bad { .. } => fail ClientError.MalformedJson { detail: "tx response invalid diff" },
+            }
+            if !(dk is .Object) {
+                fail ClientError.MalformedJson { detail: "tx response diff must be a JSON object" }
+            }
+            let diff_raw: [u8] = try { f.value.raw()? } catch {
+                std.json.Bad { .. } => fail ClientError.MalformedJson { detail: "tx response invalid diff" },
+            }
+            let dj: str = try { std.text.from_utf8_slice(diff_raw)? } catch {
+                std.Malformed { at } => fail ClientError.InvalidUtf8 { at },
+            }
+            diff_json = .Some(dj)
+        } else {
+            fail ClientError.MalformedJson { detail: "unknown field in tx response" }
+        }
+    }
+
+    let .Some(pd) = project_dir else { fail ClientError.MalformedJson { detail: "tx response missing project_dir" } }
+    let .Some(br) = base_revision else { fail ClientError.MalformedJson { detail: "tx response missing base_revision" } }
+    let .Some(rv) = revision else { fail ClientError.MalformedJson { detail: "tx response missing revision" } }
+    let .Some(dj) = diff_json else { fail ClientError.MalformedJson { detail: "tx response missing diff" } }
+    TxResponse { project_dir: pd, base_revision: br, revision: rv, diff_json: dj }
+}
+
 /// Reconciles a JSON response returned by `POST /v1/projects/tx`, `/undo`, or `/redo` directly
 /// against `m` with a caller-provided incremental diff applier callback.
 pub fn ReadOnlyMirror.reconcile_tx_response_with(
@@ -241,26 +313,15 @@ pub fn ReadOnlyMirror.reconcile_tx_response_with(
     tx_response_json: str,
     apply_diff: |str, str| -> Option<str>,
 ) -> MirrorSyncOutcome needs { std.sys.Net, std.sys.Poll, std.sys.Clock } fails { ClientError } {
-    validate_json_depth(tx_response_json, DEFAULT_MAX_PROTO_JSON_DEPTH)?
-    let cur: std.json.Cursor = std.json.Cursor.new(tx_response_json)
-    let project_dir: str = try { cur.field("project_dir")?.as_str()? } catch {
-        std.json.Bad { .. } => fail ClientError.MalformedJson { detail: "tx response missing project_dir" },
+    let parsed: TxResponse = parse_tx_response(tx_response_json)?
+    let ev: WsEvent = WsEvent.Diff {
+        project_dir: parsed.project_dir.clone(),
+        base_revision: parsed.base_revision,
+        revision: parsed.revision,
+        diff_json: parsed.diff_json,
     }
-    let base_revision: u64 = try { cur.field("base_revision")?.as_u64()? } catch {
-        std.json.Bad { .. } => fail ClientError.MalformedJson { detail: "tx response missing base_revision" },
-    }
-    let revision: u64 = try { cur.field("revision")?.as_u64()? } catch {
-        std.json.Bad { .. } => fail ClientError.MalformedJson { detail: "tx response missing revision" },
-    }
-    let diff_raw: [u8] = try { cur.field("diff")?.raw()? } catch {
-        std.json.Bad { .. } => fail ClientError.MalformedJson { detail: "tx response missing diff" },
-    }
-    let diff_json: str = try { std.text.from_utf8_slice(diff_raw)? } catch {
-        std.Malformed { at } => fail ClientError.InvalidUtf8 { at },
-    }
-    let ev: WsEvent = WsEvent.Diff { project_dir: project_dir.clone(), base_revision, revision, diff_json }
     let outcome_opt: Option<MirrorSyncOutcome> = m.reconcile_ws_event_with(client, ev, apply_diff)?
-    m.record_local_tx_echo(project_dir, base_revision, revision)
+    m.record_local_tx_echo(parsed.project_dir, parsed.base_revision, parsed.revision)
     match outcome_opt {
         .Some(outcome) => outcome,
         .None => fail ClientError.MirrorApply {
@@ -312,71 +373,295 @@ pub fn fetch_project_snapshot(
     parse_project_snapshot(resp_json)?
 }
 
-/// Parses a `ProjectSnapshot` JSON payload returned by `POST /v1/projects/snapshot`.
+/// Parses a `ProjectSnapshot` JSON payload returned by `POST /v1/projects/snapshot`,
+/// enforcing `deny_unknown_fields` (matching `ProjectSnapshot` in `crates/zonda-ui/src/daemon.rs`).
 pub fn parse_project_snapshot(resp_json: str) -> ProjectSnapshot fails { ClientError } {
     validate_json_depth(resp_json, DEFAULT_MAX_PROTO_JSON_DEPTH)?
     let cur: std.json.Cursor = std.json.Cursor.new(resp_json)
-    let project_dir: str = try { cur.field("project_dir")?.as_str()? } catch {
-        std.json.Bad { .. } => fail ClientError.MalformedJson { detail: "snapshot missing project_dir" },
+    let kind: std.json.Kind = try { cur.kind()? } catch {
+        std.json.Bad { .. } => fail ClientError.MalformedJson { detail: "invalid JSON in project snapshot" },
     }
-    let revision: u64 = try { cur.field("revision")?.as_u64()? } catch {
-        std.json.Bad { .. } => fail ClientError.MalformedJson { detail: "snapshot missing revision" },
-    }
-    let can_undo: bool = try { cur.bool_or("can_undo", false)? } catch {
-        std.json.Bad { .. } => fail ClientError.MalformedJson { detail: "snapshot invalid can_undo" },
-    }
-    let can_redo: bool = try { cur.bool_or("can_redo", false)? } catch {
-        std.json.Bad { .. } => fail ClientError.MalformedJson { detail: "snapshot invalid can_redo" },
-    }
-    let project_raw: [u8] = try { cur.field("project")?.raw()? } catch {
-        std.json.Bad { .. } => fail ClientError.MalformedJson { detail: "snapshot missing project" },
-    }
-    let project_json: str = try { std.text.from_utf8_slice(project_raw)? } catch {
-        std.Malformed { at } => fail ClientError.InvalidUtf8 { at },
+    if !(kind is .Object) {
+        fail ClientError.MalformedJson { detail: "project snapshot must be a JSON object" }
     }
 
+    let project_dir: Option<str> = .None
+    let revision: Option<u64> = .None
+    let can_undo: Option<bool> = .None
+    let can_redo: Option<bool> = .None
+    let project_json: Option<str> = .None
     let copy_docs: Map<str, str> = Map.new()
-    let cd_opt: Option<std.json.Cursor> = try { cur.get_field("copy_docs")? } catch {
-        std.json.Bad { .. } => .None,
-    }
-    if cd_opt is .Some(cd_cur) {
-        let iter: std.json.Cursor = cd_cur
-        loop {
-            let nf: Option<std.json.Field> = try { iter.next_field()? } catch {
+    let missing_media_json: str = "[]"
+
+    let iter: std.json.Cursor = cur
+    loop {
+        let nf: Option<std.json.Field> = try { iter.next_field()? } catch {
+            std.json.Bad { .. } => fail ClientError.MalformedJson { detail: "malformed project snapshot object" },
+        }
+        let .Some(f) = nf else { break }
+        if f.key_eq("project_dir") {
+            let v: str = try { f.value.as_str()? } catch {
+                std.json.Bad { .. } => fail ClientError.MalformedJson { detail: "snapshot invalid project_dir" },
+            }
+            project_dir = .Some(v)
+        } else if f.key_eq("revision") {
+            let v: u64 = try { f.value.as_u64()? } catch {
+                std.json.Bad { .. } => fail ClientError.MalformedJson { detail: "snapshot invalid revision" },
+            }
+            revision = .Some(v)
+        } else if f.key_eq("can_undo") {
+            let v: bool = try { f.value.as_bool()? } catch {
+                std.json.Bad { .. } => fail ClientError.MalformedJson { detail: "snapshot invalid can_undo" },
+            }
+            can_undo = .Some(v)
+        } else if f.key_eq("can_redo") {
+            let v: bool = try { f.value.as_bool()? } catch {
+                std.json.Bad { .. } => fail ClientError.MalformedJson { detail: "snapshot invalid can_redo" },
+            }
+            can_redo = .Some(v)
+        } else if f.key_eq("project") {
+            let pk: std.json.Kind = try { f.value.kind()? } catch {
+                std.json.Bad { .. } => fail ClientError.MalformedJson { detail: "snapshot invalid project" },
+            }
+            if !(pk is .Object) {
+                fail ClientError.MalformedJson { detail: "snapshot project must be a JSON object" }
+            }
+            let project_raw: [u8] = try { f.value.raw()? } catch {
+                std.json.Bad { .. } => fail ClientError.MalformedJson { detail: "snapshot invalid project" },
+            }
+            let pj: str = try { std.text.from_utf8_slice(project_raw)? } catch {
+                std.Malformed { at } => fail ClientError.InvalidUtf8 { at },
+            }
+            project_json = .Some(pj)
+        } else if f.key_eq("copy_docs") {
+            let ck: std.json.Kind = try { f.value.kind()? } catch {
                 std.json.Bad { .. } => fail ClientError.MalformedJson { detail: "snapshot invalid copy_docs" },
             }
-            let .Some(f) = nf else { break }
-            let k: str = try { f.key_str()? } catch {
-                std.json.Bad { .. } => fail ClientError.MalformedJson { detail: "snapshot invalid copy_docs key" },
+            if !(ck is .Object) {
+                fail ClientError.MalformedJson { detail: "snapshot copy_docs must be a JSON object" }
             }
-            let v: str = try { f.value.as_str()? } catch {
-                std.json.Bad { .. } => fail ClientError.MalformedJson { detail: "snapshot invalid copy_docs value" },
+            let cd_iter: std.json.Cursor = f.value
+            loop {
+                let cnf: Option<std.json.Field> = try { cd_iter.next_field()? } catch {
+                    std.json.Bad { .. } => fail ClientError.MalformedJson { detail: "snapshot invalid copy_docs" },
+                }
+                let .Some(cf) = cnf else { break }
+                let k: str = try { cf.key_str()? } catch {
+                    std.json.Bad { .. } => fail ClientError.MalformedJson { detail: "snapshot invalid copy_docs key" },
+                }
+                let v: str = try { cf.value.as_str()? } catch {
+                    std.json.Bad { .. } => fail ClientError.MalformedJson { detail: "snapshot invalid copy_docs value" },
+                }
+                copy_docs.insert(move k, move v)
             }
-            copy_docs.insert(move k, move v)
+        } else if f.key_eq("missing_media") {
+            let mk: std.json.Kind = try { f.value.kind()? } catch {
+                std.json.Bad { .. } => fail ClientError.MalformedJson { detail: "snapshot invalid missing_media" },
+            }
+            if !(mk is .Array) {
+                fail ClientError.MalformedJson { detail: "snapshot missing_media must be a JSON array" }
+            }
+            let mm_raw: [u8] = try { f.value.raw()? } catch {
+                std.json.Bad { .. } => fail ClientError.MalformedJson { detail: "snapshot invalid missing_media" },
+            }
+            missing_media_json = try { std.text.from_utf8_slice(mm_raw)? } catch {
+                std.Malformed { at } => fail ClientError.InvalidUtf8 { at },
+            }
+        } else {
+            fail ClientError.MalformedJson { detail: "unknown field in project snapshot" }
         }
     }
 
-    let missing_media_json: str = match (try { cur.get_field("missing_media")? } catch { std.json.Bad { .. } => .None }) {
-        .Some(mm_cur) => {
-            let mm_raw: [u8] = try { mm_cur.raw()? } catch {
-                std.json.Bad { .. } => fail ClientError.MalformedJson { detail: "snapshot invalid missing_media" },
-            }
-            try { std.text.from_utf8_slice(mm_raw)? } catch {
-                std.Malformed { at } => fail ClientError.InvalidUtf8 { at },
-            }
-        },
-        .None => "[]",
-    }
+    let .Some(pd) = project_dir else { fail ClientError.MalformedJson { detail: "snapshot missing project_dir" } }
+    let .Some(rv) = revision else { fail ClientError.MalformedJson { detail: "snapshot missing revision" } }
+    let .Some(cu) = can_undo else { fail ClientError.MalformedJson { detail: "snapshot missing can_undo" } }
+    let .Some(cr) = can_redo else { fail ClientError.MalformedJson { detail: "snapshot missing can_redo" } }
+    let .Some(pj) = project_json else { fail ClientError.MalformedJson { detail: "snapshot missing project" } }
 
     ProjectSnapshot {
-        project_dir,
-        revision,
-        can_undo,
-        can_redo,
-        project_json,
+        project_dir: pd,
+        revision: rv,
+        can_undo: cu,
+        can_redo: cr,
+        project_json: pj,
         copy_docs,
         missing_media_json,
     }
+}
+
+/// Strictly parses a `TranscriptDocResponse` JSON payload (`deny_unknown_fields`).
+pub fn parse_transcript_doc_response(resp_json: str) -> Option<str> fails { ClientError } {
+    validate_json_depth(resp_json, DEFAULT_MAX_PROTO_JSON_DEPTH)?
+    let cur: std.json.Cursor = std.json.Cursor.new(resp_json)
+    let kind: std.json.Kind = try { cur.kind()? } catch {
+        std.json.Bad { .. } => fail ClientError.MalformedJson { detail: "invalid JSON in transcript doc response" },
+    }
+    if !(kind is .Object) {
+        fail ClientError.MalformedJson { detail: "transcript doc response must be a JSON object" }
+    }
+
+    let project_dir: Option<str> = .None
+    let transcript_id: Option<str> = .None
+    let transcript: Option<str> = .None
+    let iter: std.json.Cursor = cur
+    loop {
+        let nf: Option<std.json.Field> = try { iter.next_field()? } catch {
+            std.json.Bad { .. } => fail ClientError.MalformedJson { detail: "malformed transcript doc response" },
+        }
+        let .Some(f) = nf else { break }
+        if f.key_eq("project_dir") {
+            let v: str = try { f.value.as_str()? } catch {
+                std.json.Bad { .. } => fail ClientError.MalformedJson { detail: "transcript doc response invalid project_dir" },
+            }
+            project_dir = .Some(v)
+        } else if f.key_eq("transcript_id") {
+            let v: str = try { f.value.as_str()? } catch {
+                std.json.Bad { .. } => fail ClientError.MalformedJson { detail: "transcript doc response invalid transcript_id" },
+            }
+            transcript_id = .Some(v)
+        } else if f.key_eq("transcript") {
+            let tk: std.json.Kind = try { f.value.kind()? } catch {
+                std.json.Bad { .. } => fail ClientError.MalformedJson { detail: "invalid transcript doc" },
+            }
+            if tk is .Null {
+                transcript = .None
+            } else if tk is .Object {
+                let raw: [u8] = try { f.value.raw()? } catch {
+                    std.json.Bad { .. } => fail ClientError.MalformedJson { detail: "invalid transcript doc" },
+                }
+                let raw_str: str = try { std.text.from_utf8_slice(raw)? } catch {
+                    std.Malformed { at } => fail ClientError.InvalidUtf8 { at },
+                }
+                transcript = .Some(raw_str)
+            } else {
+                fail ClientError.MalformedJson { detail: "transcript doc must be a JSON object or null" }
+            }
+        } else {
+            fail ClientError.MalformedJson { detail: "unknown field in transcript doc response" }
+        }
+    }
+
+    let .Some(_) = project_dir else {
+        fail ClientError.MalformedJson { detail: "transcript doc response missing project_dir" }
+    }
+    let .Some(_) = transcript_id else {
+        fail ClientError.MalformedJson { detail: "transcript doc response missing transcript_id" }
+    }
+    transcript
+}
+
+/// Fetches transcript documents referenced by `project_json["transcripts"]` under strict count
+/// (`max_docs`) and cumulative byte (`max_total_bytes`) budgets, matching Rust's
+/// `fetch_transcript_docs_with` (`crates/zonda-ui/src/daemon.rs:3550`).
+///
+/// - Stops once `max_docs` documents have been cached.
+/// - Validates each `transcript_id` with `validate_identifier` before calling `fetcher` (skipping invalid IDs).
+/// - Skips entries whose declared `size_bytes` or actual JSON length would exceed `max_total_bytes`.
+/// - Propagates only `ClientError.Transport`; skips individual malformed/non-Transport failures.
+pub fn fetch_transcript_docs_with(
+    project_json: str,
+    max_docs: u64,
+    max_total_bytes: u64,
+    fetcher: |str| -> Result<Option<str>, ClientError>,
+) -> Map<str, str> fails { ClientError } {
+    let docs: Map<str, str> = Map.new()
+    let total_bytes: u64 = 0u64
+    let cur: std.json.Cursor = std.json.Cursor.new(project_json)
+    let tr_opt: Option<std.json.Cursor> = try { cur.get_field("transcripts")? } catch {
+        std.json.Bad { .. } => .None,
+    }
+    let .Some(tr_cur) = tr_opt else { return docs }
+    let tr_kind: std.json.Kind = try { tr_cur.kind()? } catch {
+        std.json.Bad { .. } => return docs,
+    }
+    if !(tr_kind is .Object) {
+        return docs
+    }
+
+    let iter: std.json.Cursor = tr_cur
+    loop {
+        if docs.len() >= max_docs {
+            break
+        }
+        let nf: Option<std.json.Field> = try { iter.next_field()? } catch {
+            std.json.Bad { .. } => break,
+        }
+        let .Some(f) = nf else { break }
+        let tid: str = try { f.key_str()? } catch { std.json.Bad { .. } => continue }
+        if (try docs.get(tid)) is .Ok(_) {
+            continue
+        }
+        if (try validate_identifier(tid, "transcript_id")) is .Err(_) {
+            continue
+        }
+        let asset_bytes: u64 = read_transcript_asset_size_bytes(f.value)
+        if saturating_add_u64(total_bytes, asset_bytes) > max_total_bytes {
+            continue
+        }
+        match fetcher(tid.clone()) {
+            .Ok(.Some(doc_json)) => {
+                if (try validate_transcript_doc_json(doc_json)) is .Err(_) {
+                    continue
+                }
+                let doc_bytes: u64 = if doc_json.len() > asset_bytes { doc_json.len() } else { asset_bytes }
+                if saturating_add_u64(total_bytes, doc_bytes) > max_total_bytes {
+                    continue
+                }
+                total_bytes = saturating_add_u64(total_bytes, doc_bytes)
+                docs.insert(move tid, move doc_json)
+            },
+            .Ok(.None) => (),
+            .Err(ClientError.Transport { reason }) => fail ClientError.Transport { reason },
+            .Err(_) => (),
+        }
+    }
+    docs
+}
+
+priv fn read_transcript_asset_size_bytes(val: std.json.Cursor) -> u64 {
+    let k: std.json.Kind = try { val.kind()? } catch { std.json.Bad { .. } => return 0u64 }
+    if !(k is .Object) {
+        return 0u64
+    }
+    let sz_opt: Option<u64> = try { val.opt_u64("size_bytes")? } catch { std.json.Bad { .. } => .None }
+    match sz_opt {
+        .Some(sz) => sz,
+        .None => 0u64,
+    }
+}
+
+priv fn validate_transcript_doc_json(doc_json: str) fails { ClientError } {
+    validate_json_depth(doc_json, DEFAULT_MAX_PROTO_JSON_DEPTH)?
+    let cur: std.json.Cursor = std.json.Cursor.new(doc_json)
+    let k: std.json.Kind = try { cur.kind()? } catch {
+        std.json.Bad { .. } => fail ClientError.MalformedJson { detail: "malformed transcript document JSON" },
+    }
+    if !(k is .Object) {
+        fail ClientError.MalformedJson { detail: "transcript document must be a JSON object" }
+    }
+    let _ = try { cur.raw()? } catch {
+        std.json.Bad { .. } => fail ClientError.MalformedJson { detail: "malformed transcript document JSON" },
+    }
+}
+
+priv fn fetch_single_transcript_doc(
+    client: DaemonClient,
+    project_dir: str,
+    tid: str,
+) -> Option<str> needs { std.sys.Net, std.sys.Poll, std.sys.Clock } fails { ClientError } {
+    validate_no_traversal(project_dir)?
+    validate_identifier(tid, "transcript_id")?
+    let req_buf: std.bytes.Bytes = std.bytes.Bytes.with_capacity(project_dir.len() + tid.len() + 64u64)
+    req_buf.push_str("{\"project_dir\":")
+    std.json.push_str(mut req_buf, project_dir)
+    req_buf.push_str(",\"transcript_id\":")
+    std.json.push_str(mut req_buf, tid)
+    req_buf.push_str("}")
+    let req_str: str = try { req_buf.to_str()? } catch {
+        std.Malformed { at } => fail ClientError.InvalidUtf8 { at },
+    }
+    let resp: str = client.call("/v1/projects/transcript/doc", .Some(req_str))?
+    parse_transcript_doc_response(resp)?
 }
 
 priv fn fetch_transcript_docs_bounded(
@@ -385,43 +670,59 @@ priv fn fetch_transcript_docs_bounded(
     project_json: str,
 ) -> Map<str, str> needs { std.sys.Net, std.sys.Poll, std.sys.Clock } fails { ClientError } {
     let docs: Map<str, str> = Map.new()
+    let total_bytes: u64 = 0u64
     let cur: std.json.Cursor = std.json.Cursor.new(project_json)
     let tr_opt: Option<std.json.Cursor> = try { cur.get_field("transcripts")? } catch {
         std.json.Bad { .. } => .None,
     }
     let .Some(tr_cur) = tr_opt else { return docs }
+    let tr_kind: std.json.Kind = try { tr_cur.kind()? } catch {
+        std.json.Bad { .. } => return docs,
+    }
+    if !(tr_kind is .Object) {
+        return docs
+    }
+
     let iter: std.json.Cursor = tr_cur
     loop {
+        if docs.len() >= MAX_MIRROR_TRANSCRIPT_DOCS {
+            break
+        }
         let nf: Option<std.json.Field> = try { iter.next_field()? } catch {
             std.json.Bad { .. } => break,
         }
         let .Some(f) = nf else { break }
         let tid: str = try { f.key_str()? } catch { std.json.Bad { .. } => continue }
-        let req_buf: std.bytes.Bytes = std.bytes.Bytes.with_capacity(project_dir.len() + tid.len() + 64u64)
-        req_buf.push_str("{\"project_dir\":")
-        std.json.push_str(mut req_buf, project_dir)
-        req_buf.push_str(",\"transcript_id\":")
-        std.json.push_str(mut req_buf, tid)
-        req_buf.push_str("}")
-        let req_str: str = try { req_buf.to_str()? } catch {
-            std.Malformed { at } => fail ClientError.InvalidUtf8 { at },
+        if (try docs.get(tid)) is .Ok(_) {
+            continue
         }
-        let resp: str = client.call("/v1/projects/transcript/doc", .Some(req_str))?
-        let rcur: std.json.Cursor = std.json.Cursor.new(resp)
-        let tdoc_opt: Option<std.json.Cursor> = try { rcur.get_field("transcript")? } catch {
-            std.json.Bad { .. } => .None,
+        if (try validate_identifier(tid, "transcript_id")) is .Err(_) {
+            continue
         }
-        if tdoc_opt is .Some(tdoc_cur) {
-            let tk: std.json.Kind = try { tdoc_cur.kind()? } catch { std.json.Bad { .. } => std.json.Kind.Null }
-            if !(tk is .Null) {
-                let raw: [u8] = try { tdoc_cur.raw()? } catch {
-                    std.json.Bad { .. } => fail ClientError.MalformedJson { detail: "invalid transcript doc" },
+        let asset_bytes: u64 = read_transcript_asset_size_bytes(f.value)
+        if saturating_add_u64(total_bytes, asset_bytes) > MAX_MIRROR_TRANSCRIPT_TOTAL_BYTES {
+            continue
+        }
+        let fetched: Result<Option<str>, ClientError> = try {
+            Result<Option<str>, ClientError>.Ok(fetch_single_transcript_doc(client, project_dir, tid)?)
+        } catch {
+            err => Result<Option<str>, ClientError>.Err(err),
+        }
+        match fetched {
+            .Ok(.Some(doc_json)) => {
+                if (try validate_transcript_doc_json(doc_json)) is .Err(_) {
+                    continue
                 }
-                let raw_str: str = try { std.text.from_utf8_slice(raw)? } catch {
-                    std.Malformed { at } => fail ClientError.InvalidUtf8 { at },
+                let doc_bytes: u64 = if doc_json.len() > asset_bytes { doc_json.len() } else { asset_bytes }
+                if saturating_add_u64(total_bytes, doc_bytes) > MAX_MIRROR_TRANSCRIPT_TOTAL_BYTES {
+                    continue
                 }
-                docs.insert(move tid, move raw_str)
-            }
+                total_bytes = saturating_add_u64(total_bytes, doc_bytes)
+                docs.insert(move tid, move doc_json)
+            },
+            .Ok(.None) => (),
+            .Err(ClientError.Transport { reason }) => fail ClientError.Transport { reason },
+            .Err(_) => (),
         }
     }
     docs

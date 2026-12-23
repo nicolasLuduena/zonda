@@ -45,6 +45,17 @@ pub const AUTO_SPAWN_POLL_MS: u64 = 25u64
 /// Maximum number of local transaction echoes tracked for duplicate WS suppression.
 pub const MAX_LOCAL_TX_ECHOES: u64 = 16u64
 
+/// Maximum number of transcript documents cached simultaneously inside a single [`ReadOnlyMirror`].
+pub const MAX_MIRROR_TRANSCRIPT_DOCS: u64 = 64u64
+
+/// Maximum cumulative JSON byte budget across all cached transcripts in a single [`ReadOnlyMirror`] (16 MiB).
+pub const MAX_MIRROR_TRANSCRIPT_TOTAL_BYTES: u64 = 16_777_216u64
+
+/// Saturating `u64` addition (`a + b`, clamped at `std.u64.MAX`).
+pub fn saturating_add_u64(a: u64, b: u64) -> u64 {
+    if std.u64.MAX - a <= b { std.u64.MAX } else { a + b }
+}
+
 /// Strict loopback host family allowed for daemon connections.
 @derive(Copy, Eq, Show)
 pub enum LoopbackHost {
@@ -176,6 +187,72 @@ pub fn validate_no_traversal(path: str) fails { ClientError } {
 
 priv fn is_parent_segment(path: str, start: u64, end: u64) -> bool {
     end - start == 2u64 && path.byte(start) == 46u8 && path.byte(start + 1u64) == 46u8
+}
+
+/// Strips trailing path separators (`/` and `\`) and trailing `/.` segments while preserving
+/// bare root `"/"` and `"."` so `lstat` on a symlinked directory cannot be bypassed by `"rt-link/"`.
+pub fn strip_trailing_dir_separators(path: str) -> str {
+    let end: u64 = path.len()
+    loop {
+        let prev: u64 = end
+        while end > 1u64 && (path.byte(end - 1u64) == 47u8 || path.byte(end - 1u64) == 92u8) {
+            end -= 1u64
+        }
+        if end > 2u64
+            && path.byte(end - 1u64) == 46u8
+            && (path.byte(end - 2u64) == 47u8 || path.byte(end - 2u64) == 92u8) {
+            end -= 2u64
+        }
+        if end == prev {
+            break
+        }
+    }
+    "${path[0u64..end]}"
+}
+
+/// Validates a Zonda document/transcript identifier (matching `zonda_doc::validate_identifier`).
+///
+/// Rejects empty/whitespace-only strings, NUL/control characters (ASCII C0/DEL and Unicode C1),
+/// path separators (`/` and `\`), and relative path segments (`.` and `..`).
+pub fn validate_identifier(id: str, field: str = "identifier") fails { ClientError } {
+    if id.trim().is_empty() {
+        fail ClientError.InvalidIdentifier {
+            field: field.clone(),
+            reason: "identifier cannot be empty or whitespace",
+        }
+    }
+    if id == "." || id == ".." {
+        fail ClientError.InvalidIdentifier {
+            field: field.clone(),
+            reason: "identifier cannot contain path separators or relative segments",
+        }
+    }
+    let n: u64 = id.len()
+    for i: u64 in 0u64..n {
+        let b: u8 = id.byte(i)
+        if b < 32u8 || b == 127u8 {
+            fail ClientError.InvalidIdentifier {
+                field: field.clone(),
+                reason: "identifier cannot contain NUL or control characters",
+            }
+        }
+        // Reject Unicode C1 control characters U+0080..=U+009F (UTF-8: 0xC2 0x80..=0x9F).
+        if b == 0xC2u8 && i + 1u64 < n {
+            let next_b: u8 = id.byte(i + 1u64)
+            if next_b >= 0x80u8 && next_b <= 0x9Fu8 {
+                fail ClientError.InvalidIdentifier {
+                    field: field.clone(),
+                    reason: "identifier cannot contain NUL or control characters",
+                }
+            }
+        }
+        if b == 47u8 || b == 92u8 {
+            fail ClientError.InvalidIdentifier {
+                field: field.clone(),
+                reason: "identifier cannot contain path separators or relative segments",
+            }
+        }
+    }
 }
 
 /// Validates an HTTP route (`path` with optional `?query`) for loopback daemon requests.
