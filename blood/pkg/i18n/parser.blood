@@ -1,0 +1,432 @@
+namespace zonda.i18n
+
+/// Parses one `.ftl` source in the supported subset:
+/// - `#` comment lines (ignored, as `parse_runtime` ignores them);
+/// - messages `id = pattern` with a single-line pattern;
+/// - `{ $variable }`, `{ "string literal" }` (with Fluent escapes), and
+/// - `{ $variable -> [key] pattern ... *[key] pattern ... }` select expressions.
+/// Anything else (attributes, terms, message references, functions, number literals or keys,
+/// multi-line text, nested placeables) is refused with `Error.ParseFtl` naming file and line.
+pub fn parse_ftl(locale: str, file: str, source: str) -> Vec<Message> fails { Error } {
+    let messages: Vec<Message> = []
+    let at: u64 = 0
+    skip_blank_block(source, mut at)
+    while at < source.len() {
+        let entry_start = at
+        let b = source.byte(at)
+        if b == '#' {
+            skip_comment(source, mut at)
+        } else if b == '-' {
+            fail unsupported(locale, file, source, at, "terms are not supported")
+        } else if !is_ident_start(b) {
+            fail syntax(locale, file, source, at, "Expected one of \"a-zA-Z\"")
+        } else {
+            let id = parse_identifier(source, locale, file, mut at)?
+            skip_spaces(source, mut at)
+            if at >= source.len() || source.byte(at) != '=' {
+                fail syntax(locale, file, source, at, "Expected a token starting with \"=\"")
+            }
+            at += 1
+            let pattern = parse_pattern(source, locale, file, mut at)?
+            skip_blank_block(source, mut at)
+            if at < source.len() {
+                let probe = at
+                skip_spaces(source, mut probe)
+                if probe < source.len() && source.byte(probe) == '.' {
+                    fail unsupported(locale, file, source, probe, "attributes are not supported")
+                }
+            }
+            let .Some(value) = pattern else {
+                fail syntax(locale, file, source, entry_start, "Expected a message field for \"$id\"")
+            }
+            messages.push(Message { id, value })
+        }
+        skip_blank_block(source, mut at)
+    }
+    messages
+}
+
+/// Line number (1-based) of byte `at`.
+pub fn line_of(source: str, at: u64) -> u64 {
+    let limit = if at < source.len() { at } else { source.len() }
+    let line: u64 = 1
+    for i in 0..limit {
+        if source.byte(i) == '\n' { line += 1 }
+    }
+    line
+}
+
+pub fn syntax_reason(locale: str, file: str, source: str, at: u64, reason: str) -> Error {
+    Error.ParseFtl { locale: locale.clone(), file: file.clone(), line: line_of(source, at), reason: reason.clone() }
+}
+
+priv fn syntax(locale: str, file: str, source: str, at: u64, reason: str) -> Error {
+    syntax_reason(locale, file, source, at, reason)
+}
+
+priv fn unsupported(locale: str, file: str, source: str, at: u64, what: str) -> Error {
+    syntax_reason(locale, file, source, at, "unsupported construct: $what")
+}
+
+priv fn is_ident_start(b: u8) -> bool {
+    (b >= 'a' && b <= 'z') || (b >= 'A' && b <= 'Z')
+}
+
+priv fn is_ident_char(b: u8) -> bool {
+    is_ident_start(b) || (b >= '0' && b <= '9') || b == '-' || b == '_'
+}
+
+priv fn parse_identifier(source: str, locale: str, file: str, mut at: u64) -> str fails { Error } {
+    if at >= source.len() || !is_ident_start(source.byte(at)) {
+        fail syntax(locale, file, source, at, "Expected one of \"a-zA-Z\"")
+    }
+    let start = at
+    at += 1
+    while at < source.len() && is_ident_char(source.byte(at)) { at += 1 }
+    "${source[start..at]}"
+}
+
+/// `parse_runtime`'s comment skip: a `#` line and any consecutive `#` lines right after it.
+priv fn skip_comment(source: str, mut at: u64) {
+    loop {
+        while at < source.len() && !is_eol_at(source, at) { at += 1 }
+        if at < source.len() { at += 1 }
+        if at < source.len() && source.byte(at) == '#' {
+            at += 1
+        } else {
+            break
+        }
+    }
+}
+
+priv fn is_eol_at(source: str, at: u64) -> bool {
+    if at >= source.len() { return true }
+    let b = source.byte(at)
+    if b == '\n' { return true }
+    if b == '\r' && at + 1 < source.len() && source.byte(at + 1) == '\n' { return true }
+    false
+}
+
+priv fn skip_eol(source: str, mut at: u64) -> bool {
+    if at >= source.len() { return false }
+    let b = source.byte(at)
+    if b == '\n' {
+        at += 1
+        return true
+    }
+    if b == '\r' && at + 1 < source.len() && source.byte(at + 1) == '\n' {
+        at += 2
+        return true
+    }
+    false
+}
+
+/// Fluent's `skip_blank_inline`: spaces only.
+priv fn skip_spaces(source: str, mut at: u64) {
+    while at < source.len() && source.byte(at) == ' ' { at += 1 }
+}
+
+/// Fluent's `skip_blank`: spaces, LF and CRLF (not tabs).
+priv fn skip_blank(source: str, mut at: u64) {
+    while at < source.len() {
+        let b = source.byte(at)
+        if b == ' ' || b == '\n' {
+            at += 1
+        } else if b == '\r' && at + 1 < source.len() && source.byte(at + 1) == '\n' {
+            at += 2
+        } else {
+            break
+        }
+    }
+}
+
+/// Fluent's `skip_blank_block`: blank lines (spaces then EOL), repeated. Returns how many.
+priv fn skip_blank_block(source: str, mut at: u64) -> u64 {
+    let count: u64 = 0
+    loop {
+        let start = at
+        skip_spaces(source, mut at)
+        if !skip_eol(source, mut at) {
+            at = start
+            break
+        }
+        count += 1
+    }
+    count
+}
+
+/// `get_pattern` for the supported one-line patterns and select-variant patterns. Leaves `at`
+/// after the line's newline (or at EOF). Returns `None` when there is no value, as Fluent does.
+priv fn parse_pattern(source: str, locale: str, file: str, mut at: u64) -> Option<Pattern> fails { Error } {
+    skip_spaces(source, mut at)
+    if skip_eol(source, mut at) {
+        skip_blank_block(source, mut at)
+        if at >= source.len() { return .None }
+        let line_start = at
+        let probe = at
+        while probe < source.len() && source.byte(probe) == ' ' { probe += 1 }
+        if probe < source.len() {
+            let b = source.byte(probe)
+            let continuation = !(b == '.' || b == '}' || b == '[' || b == '*')
+            if continuation {
+                fail unsupported(locale, file, source, line_start, "multi-line text patterns are not supported")
+            }
+        }
+        return .None
+    }
+    let elements: Vec<Element> = []
+    let last_non_blank: Option<u64> = .None
+    let ended = false
+    while at < source.len() && !ended {
+        if source.byte(at) == '{' {
+            let element = parse_placeable(source, locale, file, mut at)?
+            last_non_blank = .Some(elements.len())
+            elements.push(element)
+        } else {
+            let start = at
+            while at < source.len() {
+                let b = source.byte(at)
+                if b == '{' || b == '}' || b == '\n' { break }
+                at += 1
+            }
+            if at < source.len() && source.byte(at) == '}' {
+                fail syntax(locale, file, source, at, "Unbalanced closing brace")
+            }
+            let chunk = "${source[start..at]}"
+            let text = if at < source.len() && source.byte(at) == '\n' && chunk.len() > 0 && chunk.byte(chunk.len() - 1) == '\r' {
+                "${chunk[0..chunk.len() - 1]}"
+            } else {
+                chunk
+            }
+            let at_line_end = at < source.len() && source.byte(at) == '\n'
+            if text.len() > 0 {
+                if nonblank(text) {
+                    last_non_blank = .Some(elements.len())
+                }
+                elements.push(Element.Text { value: text })
+            }
+            if at_line_end {
+                at += 1
+                ended = true
+            } else if at >= source.len() {
+                ended = true
+            }
+        }
+    }
+    if at < source.len() && at > 0 && source.byte(at) == ' ' && source.byte(at - 1) == '\n' {
+        let probe = at
+        skip_spaces(source, mut probe)
+        if probe < source.len() && source.byte(probe) != '\n' {
+            let b = source.byte(probe)
+            let continuation = !(b == '.' || b == '}' || b == '[' || b == '*')
+            if continuation {
+                fail unsupported(locale, file, source, at, "multi-line text patterns are not supported")
+            }
+        }
+    }
+    let .Some(last) = last_non_blank else { return .None }
+    let keep = last + 1
+    elements.truncate(keep)
+    let last_element = try { elements.pop()? } catch { std.NotFound {} => return .None }
+    match last_element {
+        .Text { value } => elements.push(Element.Text { value: trim_fluent_end(value) }),
+        other => elements.push(other),
+    }
+    .Some(Pattern { elements })
+}
+
+priv fn nonblank(text: str) -> bool {
+    for i in 0..text.len() {
+        if text.byte(i) != ' ' { return true }
+    }
+    false
+}
+
+/// `Slice::trim` in Fluent removes trailing `' '`, `'\r'` and `'\n'` only.
+priv fn trim_fluent_end(text: str) -> str {
+    let end = text.len()
+    while end > 0 {
+        let b = text.byte(end - 1)
+        if b == ' ' || b == '\r' || b == '\n' { end -= 1 } else { break }
+    }
+    "${text[0..end]}"
+}
+
+/// `get_placeable`: consumes `{`, the expression, and `}`.
+priv fn parse_placeable(source: str, locale: str, file: str, mut at: u64) -> Element fails { Error } {
+    at += 1 // {
+    skip_blank(source, mut at)
+    if at >= source.len() {
+        fail syntax(locale, file, source, at, "Expected an inline expression")
+    }
+    let b = source.byte(at)
+    if b == '$' {
+        at += 1
+        let name = parse_identifier(source, locale, file, mut at)?
+        skip_blank(source, mut at)
+        if at + 1 < source.len() && source.byte(at) == '-' && source.byte(at + 1) == '>' {
+            return parse_select(source, locale, file, mut at, name)?
+        }
+        skip_spaces(source, mut at)
+        if at >= source.len() || source.byte(at) != '}' {
+            fail syntax(locale, file, source, at, "Expected a token starting with \"}\"")
+        }
+        at += 1
+        return Element.Variable { name }
+    }
+    if b == '"' {
+        let value = parse_string_literal(source, locale, file, mut at)?
+        skip_blank(source, mut at)
+        if at + 1 < source.len() && source.byte(at) == '-' && source.byte(at + 1) == '>' {
+            fail unsupported(locale, file, source, at, "string-literal selectors are not supported")
+        }
+        skip_spaces(source, mut at)
+        if at >= source.len() || source.byte(at) != '}' {
+            fail syntax(locale, file, source, at, "Expected a token starting with \"}\"")
+        }
+        at += 1
+        return Element.Literal { value }
+    }
+    if b == '-' || (b >= '0' && b <= '9') {
+        fail unsupported(locale, file, source, at, "number literals and terms are not supported")
+    }
+    if is_ident_start(b) {
+        fail unsupported(locale, file, source, at, "message references and functions are not supported")
+    }
+    if b == '{' {
+        fail unsupported(locale, file, source, at, "nested placeables are not supported")
+    }
+    fail syntax(locale, file, source, at, "Expected an inline expression")
+}
+
+/// Parses `"..."` with Fluent's escapes and unescapes as `fluent_syntax::unicode` does.
+priv fn parse_string_literal(source: str, locale: str, file: str, mut at: u64) -> str fails { Error } {
+    at += 1 // opening quote
+    let value: str = ""
+    let chunk_start = at
+    let closed = false
+    while at < source.len() {
+        let b = source.byte(at)
+        if b == '"' {
+            if at > chunk_start { value.push(source[chunk_start..at]) }
+            at += 1
+            closed = true
+            break
+        }
+        if b == '\n' {
+            fail syntax(locale, file, source, at, "Unterminated string literal")
+        }
+        if b == '\\' {
+            if at > chunk_start { value.push(source[chunk_start..at]) }
+            if at + 1 >= source.len() {
+                fail syntax(locale, file, source, at, "Unknown escape sequence")
+            }
+            let next = source.byte(at + 1)
+            if next == '\\' {
+                value.push("\\")
+                at += 2
+            } else if next == '"' {
+                value.push("\"")
+                at += 2
+            } else if next == '{' {
+                // Fluent parses `\{` but its unescaper maps it to U+FFFD; match that exactly.
+                std.text.push_scalar(mut value, 0xFFFD)
+                at += 2
+            } else if next == 'u' || next == 'U' {
+                let count: u64 = if next == 'u' { 4 } else { 6 }
+                let hex_start = at + 2
+                let p = hex_start
+                let taken: u64 = 0
+                while taken < count && p < source.len() && is_hex(source.byte(p)) {
+                    p += 1
+                    taken += 1
+                }
+                if taken != count {
+                    let end = if p >= source.len() { p } else { p + 1 }
+                    let seq = "${source[hex_start..end]}"
+                    let reason = "Invalid unicode escape sequence, \"$seq\""
+                    fail syntax(locale, file, source, p, reason)
+                }
+                let cp: u32 = 0
+                for j in hex_start..hex_start + count {
+                    cp = cp * 16 + hex_value(source.byte(j))
+                }
+                if cp < 0xD800 || (cp > 0xDFFF && cp < 0x110000) {
+                    std.text.push_scalar(mut value, cp)
+                } else {
+                    std.text.push_scalar(mut value, 0xFFFD)
+                }
+                at = hex_start + count
+            } else {
+                fail syntax(locale, file, source, at, "Unknown escape sequence")
+            }
+            chunk_start = at
+        } else {
+            at += 1
+        }
+    }
+    if !closed {
+        fail syntax(locale, file, source, at, "Expected a token starting with \"\\\"\"")
+    }
+    value
+}
+
+priv fn is_hex(b: u8) -> bool {
+    (b >= '0' && b <= '9') || (b >= 'a' && b <= 'f') || (b >= 'A' && b <= 'F')
+}
+
+priv fn hex_value(b: u8) -> u32 {
+    if b >= '0' && b <= '9' { (b - '0').to_u32() }
+    else if b >= 'a' && b <= 'f' { (b - 'a' + 10).to_u32() }
+    else { (b - 'A' + 10).to_u32() }
+}
+
+/// Parses a select expression; `at` points at the `->` after the selector variable.
+priv fn parse_select(source: str, locale: str, file: str, mut at: u64, name: str) -> Element fails { Error } {
+    at += 2 // ->
+    skip_spaces(source, mut at)
+    if !skip_eol(source, mut at) {
+        fail syntax(locale, file, source, at, "Expected one of \"\n | \r\n\"")
+    }
+    skip_blank(source, mut at)
+    let variants: Vec<Variant> = []
+    let has_default = false
+    loop {
+        let default = false
+        if at < source.len() && source.byte(at) == '*' {
+            at += 1
+            default = true
+            if has_default {
+                fail syntax(locale, file, source, at, "A select expression can only have one default variant")
+            }
+            has_default = true
+        }
+        if at >= source.len() || source.byte(at) != '[' { break }
+        at += 1
+        skip_blank(source, mut at)
+        if at < source.len() && ((source.byte(at) >= '0' && source.byte(at) <= '9') || source.byte(at) == '-') {
+            fail unsupported(locale, file, source, at, "number variant keys are not supported")
+        }
+        let key = parse_identifier(source, locale, file, mut at)?
+        skip_blank(source, mut at)
+        if at >= source.len() || source.byte(at) != ']' {
+            fail syntax(locale, file, source, at, "Expected a token starting with \"]\"")
+        }
+        at += 1
+        let pattern = parse_pattern(source, locale, file, mut at)?
+        let .Some(value) = pattern else {
+            fail syntax(locale, file, source, at, "Expected a value")
+        }
+        variants.push(Variant { key, default, value })
+        skip_blank(source, mut at)
+    }
+    if !has_default {
+        fail syntax(locale, file, source, at, "The select expression must have a default variant")
+    }
+    skip_spaces(source, mut at)
+    if at >= source.len() || source.byte(at) != '}' {
+        fail syntax(locale, file, source, at, "Expected a token starting with \"}\"")
+    }
+    at += 1
+    Element.Select { name: name.clone(), variants }
+}
