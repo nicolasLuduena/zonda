@@ -525,6 +525,66 @@ test "media_actions_dismiss_active_compare_overlay_and_generate_triggers_work" {
     assert s.app.panels.media.has_configured_video_gen_trigger()
 }
 
+test "stale_media_tools_reply_from_previous_project_is_ignored_and_fifo_drains" {
+    let s = media_stage(zonda_ui.LaunchConfig {})?
+    let proj_a = "/projects/zonda-test-media-tools-a"
+    let proj_b = "/projects/zonda-test-media-tools-b"
+    s.app.take_in(.Connected { pid: 1u32, port: 2u16, picture: make_test_picture(.Some(make_test_mirror(proj_a, "Tools A")?)) })
+    s.app.errands.clear()
+    assert s.app.panels.media.media_tools_pending_projects.len() == 1
+    assert s.app.panels.media.media_tools_pending_projects[0] == .Some(proj_a.clone())
+
+    // Switching projects keeps A's in-flight FIFO entry and queues B behind it.
+    s.app.take_in(.Connected { pid: 2u32, port: 2u16, picture: make_test_picture(.Some(make_test_mirror(proj_b, "Tools B")?)) })
+    s.app.errands.clear()
+    assert s.app.panels.media.media_tools_pending_projects.len() == 2
+    assert s.app.panels.media.media_tools_pending_projects[0] == .Some(proj_a.clone())
+    assert s.app.panels.media.media_tools_pending_projects[1] == .Some(proj_b.clone())
+
+    let stale_json = "{\"media_tools\":[{\"source\":\"global\",\"tool\":{\"id\":\"stale-img\",\"name\":\"Stale Img\",\"kind\":\"image_gen\"}},{\"source\":\"project_local\",\"tool\":{\"id\":\"stale-vid\",\"name\":\"Stale Vid\",\"kind\":\"video_gen\"}}]}"
+    let stale_out = zonda_ui.Out.new()
+    hear(mut s.app.panels.media, .Answer { tag: "media-list-media-tools", result: .Ok(stale_json) }, s.app.desk, mut stale_out)
+    assert !s.app.panels.media.has_image_gen_tools
+    assert !s.app.panels.media.has_custom_video_gen_tool
+    assert s.app.panels.media.media_tools_pending_projects.len() == 1
+    assert s.app.panels.media.media_tools_pending_projects[0] == .Some(proj_b.clone())
+
+    let proj_b_json = "{\"media_tools\":[{\"source\":\"global\",\"tool\":{\"id\":\"img-b\",\"name\":\"Img B\",\"kind\":\"image_gen\"}}]}"
+    let fresh_out = zonda_ui.Out.new()
+    hear(mut s.app.panels.media, .Answer { tag: "media-list-media-tools", result: .Ok(proj_b_json) }, s.app.desk, mut fresh_out)
+    assert s.app.panels.media.has_image_gen_tools
+    assert !s.app.panels.media.has_custom_video_gen_tool
+    assert s.app.panels.media.media_tools_pending_projects.is_empty()
+}
+
+test "shell_bridges_providers_video_gen_secret_into_media_panel" {
+    let s = media_stage(zonda_ui.LaunchConfig {})?
+    assert !s.app.panels.media.has_video_gen_secret
+    let with_secret = "{\"secrets\":[{\"key\":\"VIDEO_GEN_API_KEY\",\"present\":true,\"masked_preview\":\"••••••••\",\"updated_at\":\"2026-12-21T00:00:00Z\"}]}"
+    let out = zonda_ui.Out.new()
+    zonda_ui.panels.providers.hear(
+        mut s.app.panels.providers
+        .Answer { tag: "providers-list-secrets", result: .Ok(with_secret) }
+        s.app.desk
+        mut out
+    )
+    s.app.take_in(.Missed)
+    assert s.app.panels.media.has_video_gen_secret
+    assert s.app.panels.media.has_configured_video_gen_trigger()
+
+    let empty = "{\"secrets\":[]}"
+    let out2 = zonda_ui.Out.new()
+    zonda_ui.panels.providers.hear(
+        mut s.app.panels.providers
+        .Answer { tag: "providers-list-secrets", result: .Ok(empty) }
+        s.app.desk
+        mut out2
+    )
+    s.app.take_in(.Missed)
+    assert !s.app.panels.media.has_video_gen_secret
+    assert !s.app.panels.media.has_configured_video_gen_trigger()
+}
+
 // --- Live daemon + headless E2E tests (translated from acceptance_smart_media_sidebar.rs) ---
 
 struct MediaLab { root: str, zondad: str }
@@ -994,5 +1054,46 @@ test "headless_smart_media_sidebar_missing_relink_consolidate_en_es_e2e" {
         let persisted = zonda.doc.Project.from_json_str(std.sys.Fs.read_text(std.path.join(fix.project_dir, "zonda.json"))?)?
         assert persisted.media.len() == 4
         assert persisted.media.get_view("media-linked-cam") is .Some(m) && (m.storage == .CopiedAsset || m.storage == .ReflinkedAsset)
+    }
+}
+
+test "single_file_relink_fallback_relinks_missing_media_live_e2e" {
+    provide {
+        ui.WindowHost, ui.LinuxDesktop, std.os.Libc, std.tasks.PoolTasks, std.sys.Env.Snapshot, std.sys.SystemFs, std.sys.SystemStdio
+        std.sys.SystemProcess, std.sys.Clock.Live, std.sys.Net.Live, std.sys.Poll.Live, std.sys.Random.Live
+    } {
+        let .Some(lab) = MediaLab.open("single-file-relink")? else { return }
+        defer lab.close()
+        let fix = prepare_smart_media_project(lab, lab.at("ZondaProjects/SingleFileRelink"), "singlefile")?
+
+        let script = """
+            [
+              {"t": 0.04, "type": "tap", "key": "projects-switcher-trigger", "hold": 0.02},
+              {"t": 0.10, "type": "tap", "key": "resource-slot-media", "hold": 0.02},
+              {"t": 0.18, "type": "tap", "key": "btn-media-relink", "hold": 0.02}
+            ]
+            """
+        let launch = zonda_ui.LaunchConfig {
+            runtime_dir: .Some(lab.at("runtime"))
+            config_dir: .Some(lab.at("config"))
+            projects_dir: .Some(lab.at("ZondaProjects"))
+            project: .Some(fix.project_dir.clone())
+            layout: .Some(.ChatFirst)
+            locale: .Some("en")
+            media_relink_path: .Some(fix.relocated_video.clone())
+        }
+        assert run_media_ui(lab, "single-file-relink", script, launch, ["--at", "0.62"])? == 0
+        let after = probe.Tree.parse(std.sys.Fs.read_text(lab.at("single-file-relink.json"))?)?
+        assert after.warnings == []
+        assert after.find("media-panel-error") is .None
+        assert after.find("missing-media-banner") is .None
+        assert after.find("media-missing-badge-media-linked-cam") is .None
+        assert after.find("btn-media-consolidate-project") is .Some(_)
+        let en_cat = zonda.i18n.bundled()?
+        let none = zonda.i18n.Args.new()
+        assert element_visible_text(after, "media-storage-badge-media-linked-cam") == en_cat.format_key("media-storage-linked", none)
+
+        let persisted = zonda.doc.Project.from_json_str(std.sys.Fs.read_text(std.path.join(fix.project_dir, "zonda.json"))?)?
+        assert persisted.media.get_view("media-linked-cam") is .Some(m) && m.asset_path == fix.relocated_video
     }
 }

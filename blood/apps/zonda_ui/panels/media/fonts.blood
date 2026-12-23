@@ -59,9 +59,7 @@ priv fn ProjectFontsState.content_hashes(s: ProjectFontsState) -> Vec<str> {
 
 /// Loads/refreshes Project fonts from disk when the project or its font records changed.
 /// Returns `true` when the loaded set changed.
-///
-/// NOTE: Marked `priv` until `Shell.pump_end` in `shell.blood` wires `s.panels.media.sync_fonts(s.desk)`.
-priv fn ProjectFontsState.sync(
+pub fn ProjectFontsState.sync(
     mut s: ProjectFontsState,
     project_dir: str,
     project: zonda.doc.Project,
@@ -533,11 +531,7 @@ test "importing_a_font_in_the_app_shows_its_family_and_marks_it_when_another_com
                 plan
                 probe.Look { title: app.desk.say("app-window-title"), width: zonda_ui.WINDOW_W, height: zonda_ui.WINDOW_H }
                 mut app
-            ) { mut app, mut sh, _now =>
-                let pumped = app.pump(orders, news, mut sh)
-                let synced = if app.desk.mirror is .Some(m) { app.panels.media.fonts.sync(m.project_dir, m.project) } else { false }
-                pumped || synced
-            }
+            ) { mut app, mut sh, _now => app.pump(orders, news, mut sh) }
             std.sync.Channel.close(orders)
             std.tasks.Task.join_ok(move side)
             code
@@ -556,5 +550,70 @@ test "importing_a_font_in_the_app_shows_its_family_and_marks_it_when_another_com
         let used = text_in_element(tree, "media-item-font-block")
         assert used.contains("Zonda Fixture Block")
         assert !used.contains(unused)
+    }
+}
+
+test "preexisting_project_fonts_load_through_shell_pump" {
+    provide {
+        ui.WindowHost, ui.LinuxDesktop, std.os.Libc, std.tasks.PoolTasks, std.sys.Env.Snapshot, std.sys.SystemFs, std.sys.SystemStdio
+        std.sys.SystemProcess, std.sys.Clock.Live, std.sys.Net.Live, std.sys.Poll.Live, std.sys.Random.Live
+    } {
+        let .Some(lab) = FontLab.open("fonts-preexisting")? else { return }
+        defer lab.close()
+
+        let proj_dir = lab.at("ZondaProjects/PreexistingFonts")
+        std.sys.Fs.make_dir_all(proj_dir)?
+        let canonical = std.sys.Fs.resolve(proj_dir)?
+        let project = zonda.doc.Project.new("Preexisting Fonts", "2026-12-21T10:00:00Z")?
+        let block = seed_font_media(canonical, SeedFontSpec { fixture_name: "zonda-fixture-block.ttf", media_id: "font-block", asset_name: "zonda-fixture-block.ttf" })?
+        project.media.insert(block.id.clone(), move block)
+        std.sys.write_text(std.path.join(canonical, "zonda.json"), project.to_json_pretty()?)?
+
+        let script = """
+            [
+              {"t": 0.04, "type": "tap", "key": "projects-switcher-trigger", "hold": 0.02},
+              {"t": 0.10, "type": "tap", "key": "resource-slot-media", "hold": 0.02}
+            ]
+            """
+        std.sys.write_text(lab.at("script.json"), script)?
+        let tree_path = lab.at("panel.json")
+
+        let launch = zonda_ui.LaunchConfig {
+            runtime_dir: .Some(lab.at("runtime"))
+            config_dir: .Some(lab.at("config"))
+            projects_dir: .Some(lab.at("ZondaProjects"))
+            project: .Some(canonical)
+            layout: .Some(.ChatFirst)
+            locale: .Some("en")
+        }
+        let plan = probe.Plan.parse(["--script", lab.at("script.json"), "--tree", tree_path.clone(), "--fps", "120", "--at", "0.40", "--scale", "2"])?
+        let paths = lab.paths()
+        let app = zonda_ui.Shell.new(launch, plan.headless)?
+        let orders = std.sync.Channel.new<zonda_ui.Request>(0)
+        defer { std.sync.Channel.release(move orders) }
+        let news = std.sync.Channel.new<zonda_ui.News>(0)
+        defer { std.sync.Channel.release(move news) }
+        let status = scope {
+            let side = fork { zonda_ui.work(orders, news, paths, launch) }
+            let code = probe.run(
+                plan
+                probe.Look { title: app.desk.say("app-window-title"), width: zonda_ui.WINDOW_W, height: zonda_ui.WINDOW_H }
+                mut app
+            ) { mut app, mut sh, _now => app.pump(orders, news, mut sh) }
+            std.sync.Channel.close(orders)
+            std.tasks.Task.join_ok(move side)
+            code
+        }
+        assert status == 0
+
+        let tree = probe.Tree.parse(std.sys.Fs.read_text(tree_path)?)?
+        assert tree.warnings == []
+        let catalog = zonda.i18n.bundled()?
+        let not_loaded = catalog.format_key("media-font-not-loaded-badge", zonda.i18n.Args.new())
+        assert tree.find("media-item-font-block") is .Some(_)
+        let rendered = text_in_element(tree, "media-item-font-block")
+        assert rendered.contains("Zonda Fixture Block")
+        assert !rendered.contains(not_loaded)
+        assert tree.find("media-font-badge-font-block") is .None
     }
 }
