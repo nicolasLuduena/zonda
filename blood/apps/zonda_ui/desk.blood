@@ -1,0 +1,244 @@
+/// What the frame and the panels share: the `Desk` that everyone reads, what a panel can ask for,
+/// and what it hears back. A panel changes nothing here itself; it asks through its `Out`.
+namespace zonda_ui
+
+pub enum DaemonStatus {
+    Connecting
+    Connected { pid: u32, port: u16 }
+    Disconnected { reason: str }
+}
+
+@derive(Eq, Show)
+pub struct Recent { path: str, title: str }
+
+/// The open project, as the daemon has it.
+pub struct Mirror {
+    project_dir: str
+    revision: u64
+    can_undo: bool = false
+    can_redo: bool = false
+    project: zonda.doc.Project
+    /// The same project as JSON, for what `zonda.doc` has no field for.
+    project_json: str = ""
+    /// The text of each copy doc by its path in the project.
+    copy_docs: Map<str, str> = Map.new()
+    transcript_docs: Map<str, str> = Map.new()
+    missing_media: u64 = 0
+    missing_media_json: str = "[]"
+}
+
+/// What lies over the whole window. Only one is open at a time.
+@derive(Copy, Eq, Show)
+pub enum Overlay { Palette, Export, TimeTravel, Providers, ImageGen, VideoGen }
+
+/// What lies over the canvas only.
+@derive(Copy, Eq, Show)
+pub enum OverCanvas { Mask, Compare }
+
+/// The message above the chat pane.
+pub struct Notice {
+    text: str
+    /// The project that an edit was refused for, when the message is about that.
+    refused_for: Option<str> = .None
+    /// The message says that the refused text is kept as a draft.
+    keeps_draft: bool = false
+    /// Whether a frame has shown it.
+    seen: bool = false
+}
+
+pub struct Desk {
+    i18n: zonda.i18n.Catalog
+    theme: kit.Theme
+    /// The panes, and what is selected: deliverable, layer, resource section and chat tab.
+    layout: zonda.layout.WorkspaceLayout
+    launch: LaunchConfig
+    /// There is no window; `probe` drives.
+    headless: bool = false
+    status: DaemonStatus = .Connecting
+    /// The daemon tells us about changes as they happen.
+    ws_live: bool = false
+    recent: Vec<Recent> = []
+    mirror: Option<Mirror> = .None
+    /// The daemon's list of commands (`GET /v1/commands`), as it came.
+    commands_json: str = ""
+    /// The ids of those that can run now.
+    enabled_commands: Vec<str> = []
+    composition_id: Option<str> = .None
+    page_id: Option<str> = .None
+    notice: Option<Notice> = .None
+    overlay: Option<Overlay> = .None
+    over_canvas: Option<OverCanvas> = .None
+    switcher_open: bool = true
+}
+
+pub fn Desk.new(launch: LaunchConfig, headless: bool) -> Desk fails { zonda.i18n.Error } {
+    let i18n = zonda.i18n.bundled()?
+    let layout = zonda.layout.WorkspaceLayout.new(WINDOW_W)
+    if launch.layout is .Some(mode) { layout.set_mode(mode) }
+    layout.selection.selected_deliverable_id = launch.deliverable.clone()
+    Desk { i18n, theme: kit.theme(), layout, launch: launch.clone(), headless, composition_id: launch.composition.clone(), page_id: launch.page.clone() }
+}
+
+/// The message with this key in the chosen language.
+pub fn Desk.say(d: Desk, key: str) -> str { d.i18n.format_key(key, zonda.i18n.Args.new()) }
+
+pub fn Desk.say_with(d: Desk, key: str, args: zonda.i18n.Args) -> str { d.i18n.format_key(key, args) }
+
+/// The message with this key and one text in it.
+pub fn Desk.say_about(d: Desk, key: str, name: str, value: str) -> str {
+    let args = zonda.i18n.Args.new()
+    args.text(name, value)
+    d.i18n.format_key(key, args)
+}
+
+pub fn Desk.is_connected(d: Desk) -> bool { d.status is .Connected { .. } }
+
+/// Something over the window takes the keys, so what lies below must ignore them.
+pub fn Desk.has_blocking_modal(d: Desk) -> bool { d.overlay is .Some(_) }
+
+pub fn Desk.has_open_drawer(d: Desk) -> bool { d.overlay is .Some(o) && o != .Palette }
+
+pub fn Desk.is_command_enabled(d: Desk, id: str) -> bool { d.enabled_commands.contains(id) }
+
+pub fn Desk.project_dir(d: Desk) -> Option<str> { if d.mirror is .Some(m) { .Some(m.project_dir.clone()) } else { .None } }
+
+pub fn Desk.is_open(d: Desk, project_dir: str) -> bool { d.mirror is .Some(m) && m.project_dir == project_dir }
+
+/// The first key in order. Rust's maps are sorted, and "the first deliverable" means that one.
+pub fn first_key<V>(m: Map<str, V>) -> Option<str> {
+    let first: Option<u64> = .None
+    let keys = m.keys_view()
+    for i in 0..keys.len() {
+        if first is .Some(at) && !(keys[i] < keys[at]) { continue }
+        first = .Some(i)
+    }
+    if first is .Some(at) { .Some(keys[at].clone()) } else { .None }
+}
+
+/// The deliverable being worked on: the selected one while it exists, else the first.
+pub fn Desk.deliverable_id(d: Desk) -> Option<str> {
+    let .Some(m) = d.mirror else { return .None }
+    if d.layout.selection.selected_deliverable_id is .Some(id) && m.project.deliverables.contains(id) { return .Some(id.clone()) }
+    first_key(m.project.deliverables)
+}
+
+/// The composition on the canvas: that of the selected deliverable, else the one picked by hand,
+/// else that of the first deliverable that has one, else the first.
+pub fn Desk.active_composition_id(d: Desk) -> Option<str> {
+    let .Some(m) = d.mirror else { return .None }
+    let p = m.project
+    if d.layout.selection.selected_deliverable_id is .Some(id) && p.deliverables.get_view(id) is .Some(one) && p.compositions.contains(one.composition_id) {
+        return .Some(one.composition_id.clone())
+    }
+    if d.composition_id is .Some(id) && p.compositions.contains(id) { return .Some(id.clone()) }
+    let ids = p.deliverables.keys()
+    ids.sort()
+    for id in ids {
+        if p.deliverables.get_view(id) is .Some(one) && p.compositions.contains(one.composition_id) { return .Some(one.composition_id.clone()) }
+    }
+    first_key(p.compositions)
+}
+
+/// Whether this composition runs in time. One that doesn't exist counts as still.
+pub fn Desk.is_timed(d: Desk, composition_id: str) -> bool {
+    let .Some(m) = d.mirror else { return false }
+    m.project.compositions.get_view(composition_id) is .Some(c) && c.body is .Timed { .. }
+}
+
+/// What a panel wants done.
+pub enum Ask {
+    /// One request to the daemon: GET without a body, else POST. `.Answer` or `.Refused` comes back
+    /// under `tag`. With a `project_dir` it is refused once another project is open, so an answer
+    /// or an edit never lands in the wrong one.
+    Call { tag: str, route: str, body: Option<str>, project_dir: Option<str> }
+    /// A transaction on the open project, as JSON for `POST /v1/projects/tx`. After it the mirror is
+    /// up to date before `.Answer` comes.
+    Edit { tag: str, transaction: str }
+    Undo
+    Redo
+    /// With a blank name the project is called `untitled`, or `untitled 2` and so on.
+    NewProject { name: str, untitled: str }
+    OpenProject { path: str }
+    /// The system's dialog. `.Picked` comes back, unless nothing was chosen.
+    PickFolder { tag: str, title: str }
+    PickFiles { tag: str, title: str, extensions: Vec<str>, many: bool }
+    Show(Overlay)
+    CoverCanvas(OverCanvas)
+    /// Closes whatever lies over the window or the canvas.
+    Close
+    ShowTab(zonda.layout.ChatPaneTab)
+    ShowSection(zonda.layout.ResourceSection)
+    SelectDeliverable(Option<str>)
+    SelectComposition { id: Option<str>, page_id: Option<str> }
+    SelectLayer(Option<str>)
+    SetMode(zonda.layout.WorkspaceMode)
+    SetLocale(str)
+    /// Shows a message above the chat pane. An empty one removes it.
+    Say(str)
+    /// Says that an edit was refused because `project_dir` is no longer open, and whether its text
+    /// is kept as a draft.
+    SayRefused { project_dir: str, keeps_draft: bool }
+}
+
+/// What a panel hears. `Answer`, `Refused` and `Picked` go only to the panel that asked.
+pub enum Event {
+    /// Another project is open, or none. Forget everything about the last one.
+    ProjectChanged
+    /// The mirror is newer. `ours` when this window made the change.
+    Synced { ours: bool }
+    /// Nothing that was asked for will be answered.
+    Disconnected
+    Connected
+    /// `ok` holds the reply's body, `err` what went wrong in words.
+    Answer { tag: str, result: Result<str, str> }
+    /// The project that this was asked for is no longer the open one. The daemon never got it.
+    Refused { tag: str, project_dir: str }
+    Picked { tag: str, paths: Vec<str> }
+    /// From the daemon's event stream, for the open project: chat, export, media, receipts.
+    Live { event: zonda.client.WsEvent }
+    /// Events may have been lost, so ask again for what you follow.
+    EventsMissed
+    LocaleChanged
+}
+
+/// Where a panel leaves what it asks. The frame reads it as soon as the panel returns.
+pub struct Out {
+    priv from: PanelId
+    priv asks: Vec<(PanelId, Ask)> = []
+}
+
+pub fn Out.new() -> Out { Out { from: .Projects } }
+
+pub fn Out.ask(mut o: Out, move ask: Ask) { o.asks.push((o.from, move ask)) }
+
+/// Asks the daemon something that has nothing to do with the open project.
+pub fn Out.call(mut o: Out, tag: str, route: str, body: Option<str> = .None) {
+    o.ask(.Call { tag: tag.clone(), route: route.clone(), body: body.clone(), project_dir: .None })
+}
+
+/// Asks something about the open project. Does nothing without one.
+pub fn Out.call_project(mut o: Out, desk: Desk, tag: str, route: str, body: Option<str> = .None) {
+    if desk.project_dir() is .Some(dir) {
+        o.ask(.Call { tag: tag.clone(), route: route.clone(), body: body.clone(), project_dir: .Some(dir) })
+    }
+}
+
+fn Out.speak_for(mut o: Out, from: PanelId) { o.from = from }
+
+fn Out.take(mut o: Out) -> Vec<(PanelId, Ask)> { std.mem.replace(mut o.asks, []) }
+
+/// `text` as a JSON string, with its quotes.
+pub fn json_text(text: str) -> str {
+    let b = std.bytes.Bytes.with_capacity(text.len() + 2)
+    std.json.push_str(mut b, text)
+    std.text.from_utf8_lossy(b.view_of())
+}
+
+/// The last part of a path: how a project's folder is called.
+pub fn folder_name(path: str) -> str {
+    let end = path.len()
+    while end > 0 && path.byte(end - 1) == '/' { end -= 1 }
+    let start = end
+    while start > 0 && path.byte(start - 1) != '/' { start -= 1 }
+    "${path[start..end]}"
+}
