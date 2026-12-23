@@ -5,6 +5,7 @@
 mod acp;
 mod doc;
 mod doc_layers;
+mod doc_media;
 mod engine;
 mod i18n;
 mod proto;
@@ -25,6 +26,7 @@ const TABLES: &[Table] = &[
     acp::OPS,
     doc::OPS,
     doc_layers::OPS,
+    doc_media::OPS,
     engine::OPS,
     i18n::OPS,
     proto::OPS,

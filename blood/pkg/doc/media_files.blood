@@ -1,0 +1,467 @@
+// Smart Media files on disk: hashes, missing-media diagnostics, safe asset import and
+// image copy destination naming, ported from `crates/zonda-doc/src/media.rs`.
+namespace zonda.doc
+
+/// Maximum file size eligible for Smart Media copy import into `<project>/assets/` (25 MiB).
+pub const MAX_COPY_IMPORT_BYTES: u64 = 25 * 1024 * 1024
+
+/// Computes the lowercase 64-character SHA-256 hex digest of `bytes`.
+pub fn sha256_bytes(bytes: [u8]) -> str {
+    std.enc.hex_32(std.crypto.sha256(bytes))
+}
+
+priv fn lstat_for_inspect(path: str) -> std.sys.Stat needs { std.sys.Fs } fails { MissingMediaReason } {
+    let res = try {
+        std.sys.Fs.stat(path)?
+    } catch {
+        err => {
+            if err.kind is .NotFound { fail .NotFound }
+            fail .Unreadable
+        },
+    }
+    res
+}
+
+priv fn resolve_existing_for_inspect(path: str) -> str needs { std.sys.Fs } fails { MissingMediaReason } {
+    let resolved = try {
+        std.sys.Fs.resolve(path)?
+    } catch {
+        _ => fail .Unreadable
+    }
+    let _ = try {
+        std.sys.Fs.stat(resolved)?
+    } catch {
+        _ => fail .Unreadable
+    }
+    resolved
+}
+
+/// Streams a regular file (never a symlink) read-only from disk and returns its lowercase SHA-256
+/// hex digest.
+pub fn sha256_file(path: str) -> str needs { std.sys.Fs } fails { DocError } {
+    let .Some((fd, _meta)) = open_regular_file(path)? else {
+        fail .InvalidField {
+            field: "path",
+            reason: "only regular files have a checksum",
+        }
+    }
+    defer std.sys.Fs.close_quiet(move fd)
+    let hasher = std.crypto.Sha256.new()
+    let chunk = std.bytes.Bytes.with_capacity(65_536)
+    loop {
+        let got = try {
+            std.sys.Fs.read_some_max(fd, mut chunk, 65_536)?
+        } catch {
+            err => fail io_error(path, err)
+        }
+        if got == 0 { break }
+        hasher.update(chunk.view_of())
+        chunk.clear()
+    }
+    std.enc.hex_32(hasher.finish())
+}
+
+/// Reason why a `SmartMedia` asset's backing file could not be resolved on disk.
+@derive(Copy, Eq, Show)
+pub enum MissingMediaReason {
+    /// Backing file does not exist at the expected path (deleted or moved).
+    NotFound
+    /// Target path is a symlink or escapes canonical bounds (forbidden for Smart Media).
+    UnsafePath
+    /// Target path exists but is not a regular file (for example, replaced by a directory).
+    NotAFile
+    /// Target file could not be opened for reading (for example, permission denied or I/O error).
+    Unreadable
+}
+
+pub fn MissingMediaReason.as_str(r: MissingMediaReason) -> str {
+    match r {
+        .NotFound => "not_found",
+        .UnsafePath => "unsafe_path",
+        .NotAFile => "not_a_file",
+        .Unreadable => "unreadable",
+    }
+}
+
+/// Structured diagnostic reporting a missing or inaccessible `SmartMedia` backing file.
+@derive(Eq, Show)
+pub struct MissingMedia {
+    /// Identifier of the affected `SmartMedia` record in `Project.media`.
+    pub media_id: str
+    /// Media classification (`image`, `video`, `audio`, or `font`).
+    pub kind: MediaKind
+    /// Storage mode recorded in `zonda.json`.
+    pub storage: MediaStorage
+    /// Expected path stored on the `SmartMedia` record.
+    pub expected_path: str
+    /// Last known lowercase 64-character SHA-256 checksum recorded in `zonda.json`.
+    pub last_known_sha256: str
+    /// Last known byte size recorded in `zonda.json`.
+    pub last_known_size_bytes: u64
+    /// Classification of why the backing file could not be resolved.
+    pub reason: MissingMediaReason
+}
+
+priv fn missing_diag(media: SmartMedia, reason: MissingMediaReason) -> MissingMedia {
+    MissingMedia {
+        media_id: media.id.clone(),
+        kind: media.kind,
+        storage: media.storage,
+        expected_path: media.asset_path.clone(),
+        last_known_sha256: media.sha256.clone(),
+        last_known_size_bytes: media.size_bytes,
+        reason,
+    }
+}
+
+/// Inspects every `SmartMedia` record in `project` (in deterministic `media_id` order) without
+/// panicking or mutating any files on disk.
+pub fn inspect_missing_media(
+    project_dir: str,
+    project: Project,
+) -> Vec<MissingMedia> needs { std.sys.Fs } fails { DocError } {
+    validate_no_traversal_str(project_dir)?
+    let canonical_project = canonicalize_existing(project_dir)?
+    if !path_is_dir(canonical_project) {
+        fail .NotADirectory { path: canonical_project.clone() }
+    }
+    let missing: Vec<MissingMedia> = []
+    for key in sorted_keys(project.media) {
+        let .Some(media) = project.media.get_cloned(key) else { continue }
+        if inspect_single_smart_media(canonical_project, media) is .Some(diag) {
+            missing.push(move diag)
+        }
+    }
+    missing
+}
+
+priv fn inspect_single_smart_media(
+    canonical_project: str,
+    media: SmartMedia,
+) -> Option<MissingMedia> needs { std.sys.Fs } {
+    let resolved = try {
+        match media.storage {
+            .CopiedAsset | .ReflinkedAsset => {
+                resolve_copied_for_inspect(canonical_project, media)?
+            },
+            .PathReference => resolve_reference_for_inspect(media)?,
+        }
+    } catch {
+        reason => return .Some(missing_diag(media, reason)),
+    }
+
+    let opened: Option<bool> = try {
+        let fd = std.sys.Fs.open(resolved, .Read)?
+        std.sys.Fs.close_quiet(move fd)
+        .Some(true)
+    } catch {
+        std.sys.IoError { kind, .. } if kind is .NotFound => .Some(false),
+        std.sys.IoError { .. } => .None,
+    }
+    if opened is .Some(false) { return .Some(missing_diag(media, .NotFound)) }
+    if opened is .None { return .Some(missing_diag(media, .Unreadable)) }
+    .None
+}
+
+priv fn resolve_copied_for_inspect(
+    canonical_project: str,
+    media: SmartMedia,
+) -> str needs { std.sys.Fs } fails { MissingMediaReason } {
+    let _ = try {
+        validate_relative_asset_path(media.asset_path)?
+    } catch {
+        _ => fail .UnsafePath
+    }
+    let segments = asset_path_segments(media.asset_path)
+    let assets_candidate = join_path(canonical_project, ASSETS_DIR_NAME)
+    let assets_lstat = lstat_for_inspect(assets_candidate)?
+    if assets_lstat.kind is .Symlink { fail .UnsafePath }
+    if !(assets_lstat.kind is .Dir) { fail .NotAFile }
+    let canonical_assets = resolve_existing_for_inspect(assets_candidate)?
+    if !path_starts_with(canonical_assets, canonical_project) { fail .UnsafePath }
+
+    let rest_len = if segments.len() > 1 { segments.len() - 1 } else { 0 }
+    let last_idx = if rest_len > 0 { rest_len - 1 } else { 0 }
+    let current = canonical_assets.clone()
+    for idx in 0..rest_len {
+        let seg = segments[idx + 1].clone()
+        let next_candidate = join_path(current, seg)
+        let lstat = lstat_for_inspect(next_candidate)?
+        if lstat.kind is .Symlink { fail .UnsafePath }
+        if idx < last_idx {
+            if !(lstat.kind is .Dir) { fail .NotFound }
+        } else if !(lstat.kind is .File) {
+            fail .NotAFile
+        }
+        let canonical_next = resolve_existing_for_inspect(next_candidate)?
+        if !path_starts_with(canonical_next, canonical_assets) { fail .UnsafePath }
+        current = canonical_next
+    }
+    current
+}
+
+priv fn resolve_reference_for_inspect(
+    media: SmartMedia,
+) -> str needs { std.sys.Fs } fails { MissingMediaReason } {
+    let _ = try {
+        validate_path_reference(media.asset_path)?
+    } catch {
+        _ => fail .UnsafePath
+    }
+    let path = media.asset_path.clone()
+    let lstat = lstat_for_inspect(path)?
+    if lstat.kind is .Symlink { fail .UnsafePath }
+    if !(lstat.kind is .File) { fail .NotAFile }
+    let canonical = try {
+        std.sys.Fs.resolve(path)?
+    } catch {
+        err => {
+            if err.kind is .NotFound { fail .NotFound }
+            fail .Unreadable
+        },
+    }
+    canonical
+}
+
+/// Opens a source file read-only, or returns `None` when it is not a regular file.
+///
+/// Symlinks are rejected with `DocError::PathTraversal`. Opening is non-blocking so a named pipe
+/// replacing the file cannot block.
+pub fn open_regular_file(path: str) -> Option<(std.os.Fd, std.sys.Stat)> needs { std.sys.Fs } fails { DocError } {
+    validate_no_traversal_str(path)?
+    let lstat = try {
+        std.sys.Fs.stat(path)?
+    } catch {
+        err => fail io_error(path, err)
+    }
+    if lstat.kind is .Symlink {
+        fail .PathTraversal { path: path.clone() }
+    }
+    if !(lstat.kind is .File) {
+        return .None
+    }
+    let fd = try {
+        std.sys.Fs.open(path, .ReadNonBlockNoFollow)?
+    } catch {
+        err => fail io_error(path, err)
+    }
+    let stat: std.sys.Stat = try {
+        std.sys.Fs.stat_fd(fd)?
+    } catch {
+        err => {
+            std.sys.Fs.close_quiet(move fd)
+            fail io_error(path, err)
+        },
+    }
+    if stat.kind is .File {
+        .Some((fd, stat))
+    } else {
+        std.sys.Fs.close_quiet(move fd)
+        .None
+    }
+}
+
+/// Reads at most `max` bytes from `fd`, appending until it reaches `max` or end of file.
+priv fn read_fd_at_most(
+    fd: std.os.Fd,
+    max: u64,
+    path: str,
+) -> Vec<u8> needs { std.sys.Fs } fails { DocError } {
+    let cap = if max < 65_536 { max } else { 65_536 }
+    let buf = std.bytes.Bytes.with_capacity(cap)
+    let total: u64 = 0
+    while total < max {
+        let want = max - total
+        let got = try {
+            std.sys.Fs.read_some_max(fd, mut buf, want)?
+        } catch {
+            err => fail io_error(path, err)
+        }
+        if got == 0 { break }
+        total += got
+    }
+    std.bytes.Bytes.into_vec(move buf)
+}
+
+/// Last path component as Rust's `Path::file_name` sees it, if it is UTF-8.
+priv fn file_name_of(path: str) -> Option<str> {
+    let scan = path.len()
+    loop {
+        while scan > 0 && path.byte(scan - 1) == '/' { scan -= 1 }
+        if scan == 0 { return .None }
+        let seg_end = scan
+        while scan > 0 && path.byte(scan - 1) != '/' { scan -= 1 }
+        let name = "${path[scan..seg_end]}"
+        if name == "." { continue }
+        if name == ".." { return .None }
+        return .Some(name)
+    }
+}
+
+/// Validates a single asset file name (no separators, traversal or NUL bytes).
+pub fn validate_asset_file_name(name: str) -> str fails { DocError } {
+    if is_blank(name) {
+        fail .InvalidField {
+            field: "asset_file_name",
+            reason: "asset file name cannot be empty or whitespace",
+        }
+    }
+    if name == "."
+        || name == ".."
+        || name.contains("..")
+        || name.contains("/")
+        || name.contains("\\")
+        || contains_nul(name)
+    {
+        fail .PathTraversal { path: name.clone() }
+    }
+    name.clone()
+}
+
+priv fn disambiguate_file_name(file_name: str, sha256: str) -> str {
+    let prefix = if sha256.len() >= 8 { "${sha256[..8]}" } else { "copy" }
+    let last_dot: Option<u64> = .None
+    let n = file_name.len()
+    let i: u64 = 0
+    while i < n {
+        if file_name.byte(i) == '.' { last_dot = .Some(i) }
+        i += 1
+    }
+    if last_dot is .Some(at) && at > 0 && at + 1 < n {
+        let stem = "${file_name[..at]}"
+        let ext = "${file_name[at + 1..]}"
+        if !stem.is_empty() && !ext.is_empty() {
+            return "$stem-$prefix.$ext"
+        }
+    }
+    "$file_name-$prefix"
+}
+
+priv fn write_atomic_media(
+    dir: str,
+    file_name: str,
+    bytes: [u8],
+) needs { std.sys.Fs } fails { DocError } {
+    let target = join_path(dir, file_name)
+    let _ = try {
+        std.sys.Fs.write_atomic(target, bytes)?
+    } catch {
+        err => fail io_error(target, err)
+    }
+}
+
+/// Copies a small, complete image (`<= 25 MiB`, not a symlink) into `<project>/assets/` without
+/// mutating the source file on disk, returning the probed `SmartMedia` record.
+pub fn import_image_copy(
+    project_dir: str,
+    source_path: str,
+    media_id: str,
+    asset_file_name: Option<str>,
+) -> SmartMedia needs { std.sys.Fs } fails { DocError } {
+    validate_no_traversal_str(project_dir)?
+    validate_no_traversal_str(source_path)?
+    validate_identifier(media_id, "media.id")?
+
+    let canonical_project = canonicalize_existing(project_dir)?
+    if !path_is_dir(canonical_project) {
+        fail .NotADirectory { path: canonical_project.clone() }
+    }
+
+    let explicit = asset_file_name is .Some(_)
+    let requested_name = match asset_file_name {
+        .Some(explicit_name) => validate_asset_file_name(explicit_name)?,
+        .None => {
+            let .Some(inferred) = file_name_of(source_path) else {
+                fail .InvalidField {
+                    field: "asset_file_name",
+                    reason: "source path must end with a valid UTF-8 file name",
+                }
+            }
+            validate_asset_file_name(inferred)?
+        },
+    }
+
+    let (bytes, width, height, sha256) = read_complete_image(source_path)?
+    let size_bytes = bytes.len()
+
+    // Ensure `<project>/assets/` exists and cannot escape via symlink.
+    let canonical_assets = match verify_existing_child_within_root(canonical_project, ASSETS_DIR_NAME)? {
+        .Some(existing) => {
+            if !path_is_dir(existing) {
+                fail .NotADirectory { path: existing.clone() }
+            }
+            existing
+        },
+        .None => {
+            let assets_dir = join_path(canonical_project, ASSETS_DIR_NAME)
+            let _ = try {
+                std.sys.Fs.create_dir_mode(assets_dir, 511u32)?
+            } catch {
+                err => fail io_error(assets_dir, err)
+            }
+            canonicalize_existing(assets_dir)?
+        },
+    }
+
+    // Determine final filename inside `assets/` without colliding with distinct content.
+    let final_name = match verify_existing_child_within_root(canonical_assets, requested_name)? {
+        .Some(existing_path) => {
+            if !path_is_file(existing_path) {
+                fail .InvalidImage {
+                    path: existing_path.clone(),
+                    reason: "existing asset path is not a regular file",
+                }
+            }
+            let existing_sha = sha256_file(existing_path)?
+            if existing_sha == sha256 {
+                requested_name
+            } else if explicit {
+                fail .InvalidField {
+                    field: "asset_file_name",
+                    reason: "asset name already in use with different content",
+                }
+            } else {
+                let disambiguated = disambiguate_file_name(requested_name, sha256)
+                match verify_existing_child_within_root(canonical_assets, disambiguated)? {
+                    .Some(existing_disambig) => {
+                        if !path_is_file(existing_disambig) {
+                            fail .InvalidImage {
+                                path: existing_disambig.clone(),
+                                reason: "existing disambiguated asset path is not a regular file",
+                            }
+                        }
+                        if sha256_file(existing_disambig)? != sha256 {
+                            fail .InvalidField {
+                                field: "asset_file_name",
+                                reason: "disambiguated asset name already in use with different content",
+                            }
+                        }
+                        disambiguated
+                    },
+                    .None => {
+                        write_atomic_media(canonical_assets, disambiguated, bytes.view_of())?
+                        disambiguated
+                    },
+                }
+            }
+        },
+        .None => {
+            write_atomic_media(canonical_assets, requested_name, bytes.view_of())?
+            requested_name
+        },
+    }
+
+    let media = SmartMedia {
+        id: media_id.clone(),
+        kind: .Image,
+        storage: .CopiedAsset,
+        asset_path: "${ASSETS_DIR_NAME}/$final_name",
+        sha256: sha256.clone(),
+        size_bytes,
+        width,
+        height,
+        duration: .None,
+    }
+    media.validate()?
+    media
+}

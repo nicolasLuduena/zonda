@@ -1,0 +1,418 @@
+// Tests for font file probing and validation, ported from `crates/zonda-doc/src/font.rs`
+// and checked against `tests/fixtures/fonts`.
+namespace zonda.doc
+
+test "fixture_fonts_report_expected_family_names_and_probe_fields" {
+    provide { std.sys.Host } {
+        let td = std.test.TempDir.new_in("/tmp", "zonda_font_probe")?
+        defer std.test.TempDir.close_quiet(move td)
+        let expected_pairs = [
+            ("zonda-fixture-block.ttf", "Zonda Fixture Block"),
+            ("zonda-fixture-block-alt.ttf", "Zonda Fixture Block"),
+            ("zonda-fixture-slab.otf", "Zonda Fixture Slab"),
+        ]
+        for pair in expected_pairs {
+            let (name, want) = pair
+            let path = join_path(td.path(), name)
+            let bytes = fixture_bytes("fonts/$name")?
+            write_bytes_file(path, bytes.view_of())?
+            let probe = probe_font_file(path)?
+            assert probe.family_name == want
+            assert probe.size_bytes == bytes.len()
+            assert probe.sha256 == sha256_bytes(bytes.view_of())
+            assert font_family_name(bytes.view_of())? == want
+        }
+    }
+}
+
+test "trailing_bytes_are_ignored_by_font_validation" {
+    provide { std.sys.Host } {
+        let bytes = fixture_bytes("fonts/zonda-fixture-block.ttf")?
+        let out = std.bytes.Bytes.new()
+        out.push_bytes(bytes.view_of())
+        out.push_bytes(std.bytes.of_str("changes").view_of())
+        let extended = std.bytes.Bytes.into_vec(move out)
+        assert font_family_name(extended.view_of())? == "Zonda Fixture Block"
+    }
+}
+
+test "read_font_file_rejects_empty_oversized_symlinked_and_wrong_size_fonts" {
+    provide { std.sys.Host } {
+        let td = std.test.TempDir.new_in("/tmp", "zonda_font_read")?
+        defer std.test.TempDir.close_quiet(move td)
+
+        let empty = join_path(td.path(), "empty.ttf")
+        write_bytes_file(empty, [])?
+        let e = try read_font_file(empty, .None)
+        assert e is .Err(.InvalidFont { reason: "font file is empty" })
+
+        let garbage = join_path(td.path(), "garbage.ttf")
+        write_bytes_file(garbage, std.bytes.of_str("not a font").view_of())?
+        let bad = try font_family_name(read_file_bytes(garbage)?.view_of())
+        assert bad is .Err(.InvalidFont { reason: "only TrueType and OpenType fonts are supported" })
+
+        let short = join_path(td.path(), "short.ttf")
+        write_bytes_file(short, [0x00u8, 0x01u8, 0x00u8, 0x00u8])?
+        let bad2 = try font_family_name(read_file_bytes(short)?.view_of())
+        assert bad2 is .Err(.InvalidFont { reason: "table directory is malformed" })
+
+        let dir_err = try read_font_file(".", .None)
+        assert dir_err is .Err(.InvalidFont { reason: "font must be a regular file" })
+
+        let real = join_path(td.path(), "real.ttf")
+        write_bytes_file(real, fixture_bytes("fonts/zonda-fixture-block.ttf")?.view_of())?
+        let mismatch = try read_font_file(real, .Some(1u64))
+        assert mismatch is .Err(.InvalidFont { reason: "font file size differs from its Smart Media record" })
+        let link = join_path(td.path(), "link.ttf")
+        std.sys.Fs.symlink(real, link)?
+        let link_err = try read_font_file(link, .None)
+        assert link_err is .Err(.PathTraversal { .. })
+
+        let huge = join_path(td.path(), "huge.ttf")
+        let fd = std.sys.Fs.open(huge, .ReadWriteCreate)?
+        defer std.sys.Fs.close_quiet(move fd)
+        std.sys.Fs.truncate(fd, MAX_FONT_FILE_BYTES + 1)?
+        let huge_err = try read_font_file(huge, .None)
+        assert huge_err is .Err(.AssetTooLarge { actual, max }) && actual > max
+    }
+}
+
+test "is_font_candidate_matches_extensions_and_magics" {
+    assert is_font_candidate("font.ttf", [])
+    assert is_font_candidate("FONT.OTF", [])
+    assert is_font_candidate("f.woff2", [])
+    assert is_font_candidate("f.ttc", [])
+    assert is_font_candidate("f.otc", [])
+    assert is_font_candidate("f.woff", [])
+    assert is_font_candidate("dir/font.ttf/.", [])
+    assert is_font_candidate("dir/font.ttf/./", [])
+    assert !is_font_candidate("dir/font.ttf/..", [])
+    assert !is_font_candidate("image.png", [])
+    assert !is_font_candidate("noext", [0x89u8, 0x50u8, 0x4Eu8, 0x47u8])
+    assert is_font_candidate("noext", [0x4Fu8, 0x54u8, 0x54u8, 0x4Fu8])
+    assert is_font_candidate("noext", [0x74u8, 0x72u8, 0x75u8, 0x65u8])
+    assert is_font_candidate("noext", [0x74u8, 0x74u8, 0x63u8, 0x66u8])
+    assert is_font_candidate("noext", [0x77u8, 0x4Fu8, 0x46u8, 0x46u8])
+    assert is_font_candidate("noext", [0x77u8, 0x4Fu8, 0x46u8, 0x32u8])
+}
+
+test "text_measurement_from_size_matches_rust_conversion" {
+    let m = TextMeasurement.from([12.5f32, 7.0f32])
+    assert m.size[0] == 12.5f32 && m.size[1] == 7.0f32
+    assert m.visual_bounds[0] == 0.0f32 && m.visual_bounds[1] == 0.0f32
+    assert m.visual_bounds[2] == 12.5f32 && m.visual_bounds[3] == 7.0f32
+    assert m.font_fallback is .None
+}
+
+
+priv fn put_u32_be_vec(mut v: Vec<u8>, at: u64, x: u32) {
+    v[at] = ((x >> 24) & 0xFFu32).to_u8()
+    v[at + 1] = ((x >> 16) & 0xFFu32).to_u8()
+    v[at + 2] = ((x >> 8) & 0xFFu32).to_u8()
+    v[at + 3] = (x & 0xFFu32).to_u8()
+}
+
+test "tables_that_share_data_are_refused_when_loading_would_multiply_it" {
+    provide { std.sys.Host } {
+        let font = fixture_bytes("fonts/zonda-fixture-block.ttf")?
+        assert font_family_name(font.view_of())? == "Zonda Fixture Block"
+        let num_tables = read_be_u16(font.view_of(), 4) ?? 0u16
+        let everything_len = (font.len() - 12).to_u32()
+        let i: u64 = 0
+        while i < num_tables.to_u64() {
+            let rec = 12 + i * 16
+            if bytes_match_at(font.view_of(), rec, [0x4Fu8, 0x53u8, 0x2Fu8, 0x32u8])
+                || bytes_match_at(font.view_of(), rec, [0x70u8, 0x6Fu8, 0x73u8, 0x74u8])
+            {
+                put_u32_be_vec(mut font, rec + 8, 12u32)
+                put_u32_be_vec(mut font, rec + 12, everything_len)
+            }
+            i += 1
+        }
+        let err = try font_family_name(font.view_of())
+        assert err is .Err(.InvalidFont { reason: "tables overlap" })
+    }
+}
+
+priv fn utf16_be_bytes(text: str) -> Vec<u8> {
+    let b = std.bytes.Bytes.new()
+    for cp in text.chars() { b.push_u16_be(cp.to_u16()) }
+    std.bytes.Bytes.into_vec(move b)
+}
+
+priv fn font_with_last_family_scalar(last_cp: u32) -> Vec<u8> needs { std.sys.Fs } fails { std.sys.IoError } {
+    let font = fixture_bytes("fonts/zonda-fixture-block.ttf")?
+    let .Some((name_start, name_len)) = font_table_range(font.view_of(), "name") else {
+        assert false
+        return font
+    }
+    let from = utf16_be_bytes("Block")
+    let to_b = std.bytes.Bytes.new()
+    to_b.push_bytes(utf16_be_bytes("Bloc").view_of())
+    to_b.push_u16_be(last_cp.to_u16())
+    let to = std.bytes.Bytes.into_vec(move to_b)
+    let mut_pos: u64 = 0
+    while mut_pos + from.len() <= name_len {
+        let abs = name_start + mut_pos
+        if bytes_match_at(font.view_of(), abs, from.view_of()) {
+            let j: u64 = 0
+            while j < to.len() {
+                font[abs + j] = to[j]
+                j += 1
+            }
+        }
+        mut_pos += 1
+    }
+    let block = [0x42u8, 0x6Cu8, 0x6Fu8, 0x63u8, 0x6Bu8]
+    let ascii_pos: u64 = 0
+    while ascii_pos + 5 <= name_len {
+        let abs = name_start + ascii_pos
+        if bytes_match_at(font.view_of(), abs, block) {
+            let j: u64 = 0
+            while j < 5 {
+                font[abs + j] = 0u8
+                j += 1
+            }
+        }
+        ascii_pos += 1
+    }
+    font
+}
+
+test "a_family_name_with_hidden_or_reordering_characters_is_not_usable" {
+    provide { std.sys.Host } {
+        let with_e = font_with_last_family_scalar(0x00E9u32)?
+        assert font_family_name(with_e.view_of())? == "Zonda Fixture Blocé"
+        let with_zwj = font_with_last_family_scalar(0x200Du32)?
+        let r = try font_family_name(with_zwj.view_of())
+        assert r.is_ok()
+        for hidden_cp in [0x202Eu32, 0x2066u32, 0x200Bu32, 0xFEFFu32, 0x00ADu32, 0x3164u32, 0x115Fu32, 0xFE0Fu32] {
+            let font = font_with_last_family_scalar(hidden_cp)?
+            let res = try font_family_name(font.view_of())
+            assert res is .Err(.InvalidFont { reason: "font has no usable family name" })
+        }
+    }
+}
+
+test "family_name_trim_matches_rust_unicode_whitespace" {
+    assert trim_unicode_whitespace("\u{00A0} Zonda \u{3000}") == "Zonda"
+    assert trim_unicode_whitespace("  ") == ""
+    assert trim_unicode_whitespace("Zonda") == "Zonda"
+}
+
+priv fn fixture_font_tables(name: str) -> Map<str, Vec<u8>> needs { std.sys.Fs } fails { std.sys.IoError } {
+    let bytes = fixture_bytes("fonts/$name")?
+    let tables: Map<str, Vec<u8>> = Map.new()
+    let num_tables = read_be_u16(bytes.view_of(), 4) ?? 0u16
+    let i: u64 = 0
+    while i < num_tables.to_u64() {
+        let rec = 12 + i * 16
+        let tag = "${std.text.from_utf8_lossy(bytes.view_of()[rec..rec + 4])}"
+        let offset = (read_be_u32(bytes.view_of(), rec + 8) ?? 0u32).to_u64()
+        let length = (read_be_u32(bytes.view_of(), rec + 12) ?? 0u32).to_u64()
+        let data = bytes.slice(offset, offset + length)
+        tables.insert(move tag, move data)
+        i += 1
+    }
+    tables
+}
+
+priv fn write_font_tables(tables: Map<str, Vec<u8>>) -> Vec<u8> {
+    let keys = sorted_keys(tables)
+    let count = keys.len()
+    let header = std.bytes.Bytes.new()
+    if tables.contains("glyf") {
+        header.push_bytes([0x00u8, 0x01u8, 0x00u8, 0x00u8])
+    } else {
+        header.push_bytes([0x4Fu8, 0x54u8, 0x54u8, 0x4Fu8])
+    }
+    header.push_u16_be(count.to_u16())
+    header.push_u16_be(0u16)
+    header.push_u16_be(0u16)
+    header.push_u16_be(0u16)
+    let data = std.bytes.Bytes.new()
+    for key in keys {
+        let .Some(table) = tables.lookup(key) else { continue }
+        for j in 0..4 { header.push_byte(key.byte(j)) }
+        header.push_u32_be(0u32)
+        header.push_u32_be((12u64 + 16u64 * count + data.len()).to_u32())
+        header.push_u32_be(table.len().to_u32())
+        data.push_bytes(table.view_of())
+        while data.len() % 4 != 0 { data.push_byte(0u8) }
+    }
+    header.push_bytes(data.view_of())
+    std.bytes.Bytes.into_vec(move header)
+}
+
+/// Like `write_font_tables` without padding between tables, so an adjacent table follows
+/// immediately after the previous table's last byte.
+priv fn write_font_tables_tight(tables: Map<str, Vec<u8>>) -> Vec<u8> {
+    let keys = sorted_keys(tables)
+    let count = keys.len()
+    let header = std.bytes.Bytes.new()
+    if tables.contains("glyf") {
+        header.push_bytes([0x00u8, 0x01u8, 0x00u8, 0x00u8])
+    } else {
+        header.push_bytes([0x4Fu8, 0x54u8, 0x54u8, 0x4Fu8])
+    }
+    header.push_u16_be(count.to_u16())
+    header.push_u16_be(0u16)
+    header.push_u16_be(0u16)
+    header.push_u16_be(0u16)
+    let data = std.bytes.Bytes.new()
+    for key in keys {
+        let .Some(table) = tables.lookup(key) else { continue }
+        for j in 0..4 { header.push_byte(key.byte(j)) }
+        header.push_u32_be(0u32)
+        header.push_u32_be((12u64 + 16u64 * count + data.len()).to_u32())
+        header.push_u32_be(table.len().to_u32())
+        data.push_bytes(table.view_of())
+    }
+    header.push_bytes(data.view_of())
+    std.bytes.Bytes.into_vec(move header)
+}
+
+priv fn weight_axis_table() -> Vec<u8> {
+    let b = std.bytes.Bytes.new()
+    for v in [1u16, 0u16, 16u16, 2u16, 1u16, 20u16, 0u16, 8u16] { b.push_u16_be(v) }
+    b.push_bytes([0x77u8, 0x67u8, 0x68u8, 0x74u8])
+    for v in [100u16, 0u16, 100u16, 0u16, 900u16, 0u16, 0u16, 256u16] { b.push_u16_be(v) }
+    std.bytes.Bytes.into_vec(move b)
+}
+
+priv fn variation_store_table(regions: u16) -> Vec<u8> {
+    let b = std.bytes.Bytes.new()
+    for v in [1u16, 0u16, 12u16, 1u16, 0u16, 22u16] { b.push_u16_be(v) }
+    for v in [1u16, 1u16, 0u16, 0x4000u16, 0x4000u16] { b.push_u16_be(v) }
+    for v in [0u16, 0u16, regions] { b.push_u16_be(v) }
+    b.resize(b.len() + 2u64 * regions.to_u64(), 0u8)
+    std.bytes.Bytes.into_vec(move b)
+}
+
+priv fn avar_table(regions: u16) -> Vec<u8> {
+    let b = std.bytes.Bytes.new()
+    for v in [2u16, 0u16, 0u16, 1u16, 0u16, 0u16, 0u16, 0u16, 18u16] { b.push_u16_be(v) }
+    let store = variation_store_table(regions)
+    b.push_bytes(store.view_of())
+    std.bytes.Bytes.into_vec(move b)
+}
+
+priv fn mvar_table(regions: u16) -> Vec<u8> {
+    let b = std.bytes.Bytes.new()
+    for v in [1u16, 0u16, 0u16, 8u16, 0u16, 12u16] { b.push_u16_be(v) }
+    let store = variation_store_table(regions)
+    b.push_bytes(store.view_of())
+    std.bytes.Bytes.into_vec(move b)
+}
+
+priv fn fvar_table(axes: u16) -> Vec<u8> {
+    let b = std.bytes.Bytes.new()
+    let axis_size: u16 = 4u16 + 4u16 * axes
+    for v in [1u16, 0u16, 16u16, 2u16, axes, 20u16, 0u16, axis_size] { b.push_u16_be(v) }
+    let axis = std.bytes.Bytes.new()
+    axis.push_bytes([0x77u8, 0x67u8, 0x68u8, 0x74u8])
+    for v in [100u16, 0u16, 100u16, 0u16, 900u16, 0u16, 0u16, 256u16] { axis.push_u16_be(v) }
+    let axis_vec = std.bytes.Bytes.into_vec(move axis)
+    for _ in 0..axes { b.push_bytes(axis_vec.view_of()) }
+    std.bytes.Bytes.into_vec(move b)
+}
+
+priv fn kern_table(subtables: u16) -> Vec<u8> {
+    let b = std.bytes.Bytes.new()
+    b.push_u16_be(0u16)
+    b.push_u16_be(subtables)
+    for _ in 0..subtables {
+        for v in [0u16, 14u16, 1u16, 0u16, 0u16, 0u16, 0u16] { b.push_u16_be(v) }
+    }
+    std.bytes.Bytes.into_vec(move b)
+}
+
+priv fn font_with_table(tag: str, table: Vec<u8>) -> Vec<u8> needs { std.sys.Fs } fails { std.sys.IoError } {
+    let tables = fixture_font_tables("zonda-fixture-block.ttf")?
+    tables.insert("fvar", weight_axis_table())
+    tables.insert(tag.clone(), table.clone())
+    write_font_tables(tables)
+}
+
+priv fn avar_v2_without_var_store_offset() -> Vec<u8> {
+    let b = std.bytes.Bytes.new()
+    b.push_u16_be(2u16)
+    b.push_u16_be(1u16)
+    b.push_u16_be(0u16)
+    b.push_u16_be(1u16)
+    b.push_u16_be(3u16)
+    b.push_u32_be(16u32)
+    b.push_u32_be(0u32)
+    b.push_u32_be(0u32)
+    b.push_u16_be(65u16)
+    b.push_u16_be(0u16)
+    b.push_u16_be(0u16)
+    std.bytes.Bytes.into_vec(move b)
+}
+
+test "v2_avar_does_not_read_a_store_offset_from_adjacent_avaz_table" {
+    provide { std.sys.Host } {
+        let tables = fixture_font_tables("zonda-fixture-block.ttf")?
+        tables.insert("fvar", weight_axis_table())
+        tables.insert("avar", avar_v2_without_var_store_offset())
+        let avaz = std.bytes.Bytes.new()
+        avaz.push_u16_be(2u16)
+        avaz.push_u16_be(0u16)
+        tables.insert("avaz", std.bytes.Bytes.into_vec(move avaz))
+        let font = write_font_tables(tables)
+        assert font_family_name(font.view_of())? == "Zonda Fixture Block"
+    }
+}
+
+priv fn kern_with_64_subtables_tail_and_forged_count() -> Vec<u8> {
+    let b = std.bytes.Bytes.new()
+    b.push_u16_be(0u16)
+    b.push_u16_be(66u16)
+    for _ in 0..64u64 {
+        for v in [0u16, 14u16, 1u16, 0u16, 0u16, 0u16, 0u16] { b.push_u16_be(v) }
+    }
+    b.push_u16_be(0u16)
+    std.bytes.Bytes.into_vec(move b)
+}
+
+test "kern_with_64_subtables_tail_does_not_read_adjacent_kero_table" {
+    provide { std.sys.Host } {
+        let tables = fixture_font_tables("zonda-fixture-block.ttf")?
+        tables.insert("fvar", weight_axis_table())
+        tables.insert("kern", kern_with_64_subtables_tail_and_forged_count())
+        let kero = std.bytes.Bytes.new()
+        kero.push_u16_be(2u16)
+        kero.push_u16_be(0u16)
+        tables.insert("kero", std.bytes.Bytes.into_vec(move kero))
+        let font = write_font_tables_tight(tables)
+        assert font_family_name(font.view_of())? == "Zonda Fixture Block"
+    }
+}
+
+test "variations_that_slow_down_the_whole_font_are_refused_at_import" {
+    provide { std.sys.Host } {
+        let avar_ok = font_with_table("avar", avar_table(16_384u16))?
+        assert font_family_name(avar_ok.view_of())? == "Zonda Fixture Block"
+        let avar_bad = font_with_table("avar", avar_table(16_385u16))?
+        let e1 = try font_family_name(avar_bad.view_of())
+        assert e1 is .Err(.InvalidFont { reason }) && reason.contains("variation regions")
+
+        let mvar_ok = font_with_table("MVAR", mvar_table(16_384u16))?
+        assert font_family_name(mvar_ok.view_of())? == "Zonda Fixture Block"
+        let mvar_bad = font_with_table("MVAR", mvar_table(16_385u16))?
+        let e2 = try font_family_name(mvar_bad.view_of())
+        assert e2 is .Err(.InvalidFont { reason }) && reason.contains("variation regions")
+
+        let fvar_ok = font_with_table("fvar", fvar_table(64u16))?
+        assert font_family_name(fvar_ok.view_of())? == "Zonda Fixture Block"
+        let fvar_bad = font_with_table("fvar", fvar_table(65u16))?
+        let e3 = try font_family_name(fvar_bad.view_of())
+        assert e3 is .Err(.InvalidFont { reason }) && reason.contains("variation axes")
+
+        let kern_ok = font_with_table("kern", kern_table(64u16))?
+        assert font_family_name(kern_ok.view_of())? == "Zonda Fixture Block"
+        let kern_bad = font_with_table("kern", kern_table(65u16))?
+        let e4 = try font_family_name(kern_bad.view_of())
+        assert e4 is .Err(.InvalidFont { reason }) && reason.contains("kerning tables")
+    }
+}

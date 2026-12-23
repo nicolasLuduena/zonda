@@ -1,0 +1,467 @@
+// Export output path naming, validation and safe directory resolution, ported from the
+// export-path half of `crates/zonda-doc/src/media.rs`.
+namespace zonda.doc
+
+/// Project subdirectory holding rendered export outputs.
+pub const EXPORTS_DIR_NAME: str = "exports"
+
+priv fn ends_with_ascii_ci(s: str, suffix: str) -> bool {
+    if s.len() < suffix.len() { return false }
+    let start = s.len() - suffix.len()
+    for i in 0..suffix.len() {
+        let a = s.byte(start + i)
+        let b = suffix.byte(i)
+        let al = if a >= 'A' && a <= 'Z' { a + 32u8 } else { a }
+        let bl = if b >= 'A' && b <= 'Z' { b + 32u8 } else { b }
+        if al != bl { return false }
+    }
+    true
+}
+
+priv fn strip_format_extension(file_name: str, format: ExportFormat) -> str {
+    let suffix_len: u64 = match format {
+        .Png => if ends_with_ascii_ci(file_name, ".png") { 4 } else { 0 },
+        .Jpg => if ends_with_ascii_ci(file_name, ".jpg") {
+            4
+        } else if ends_with_ascii_ci(file_name, ".jpeg") {
+            5
+        } else {
+            0
+        },
+        .Webp => if ends_with_ascii_ci(file_name, ".webp") { 5 } else { 0 },
+        .Pdf => if ends_with_ascii_ci(file_name, ".pdf") { 4 } else { 0 },
+        .Mp4 => if ends_with_ascii_ci(file_name, ".mp4") { 4 } else { 0 },
+    }
+    if suffix_len > 0 {
+        let keep = file_name.len().saturating_sub(suffix_len)
+        "${file_name[..keep]}"
+    } else {
+        file_name.clone()
+    }
+}
+
+/// Validates a relative export path into its normalized normal segments.
+priv fn validate_export_relative_segments(export_rel_path: str) -> Vec<str> fails { DocError } {
+    if export_rel_path.is_empty()
+        || contains_nul(export_rel_path)
+        || export_rel_path.contains("\\")
+    {
+        fail .PathTraversal { path: export_rel_path.clone() }
+    }
+    if export_rel_path.starts_with("/") {
+        fail .PathTraversal { path: export_rel_path.clone() }
+    }
+    let segments: Vec<str> = []
+    let n = export_rel_path.len()
+    let i: u64 = 0
+    let saw_first = false
+    while i < n {
+        while i < n && export_rel_path.byte(i) == '/' { i += 1 }
+        if i >= n { break }
+        let start = i
+        while i < n && export_rel_path.byte(i) != '/' { i += 1 }
+        let seg = "${export_rel_path[start..i]}"
+        if !saw_first {
+            saw_first = true
+            if seg == "." {
+                fail .PathTraversal { path: export_rel_path.clone() }
+            }
+        }
+        if seg == ".." {
+            fail .PathTraversal { path: export_rel_path.clone() }
+        }
+        if seg == "." {
+            continue
+        }
+        if is_blank(seg) {
+            fail .PathTraversal { path: export_rel_path.clone() }
+        }
+        segments.push(move seg)
+    }
+    if segments.is_empty() {
+        fail .PathTraversal { path: export_rel_path.clone() }
+    }
+    segments
+}
+
+priv fn join_rel_segments(segments: Vec<str>) -> str {
+    std.text.join(segments, "/")
+}
+
+priv fn pad_page_number(num: u64, width: u64) -> str {
+    let digits: str = "$num"
+    let out: str = ""
+    let need = if width > digits.len() { width - digits.len() } else { 0 }
+    while need > 0 {
+        out.push("0")
+        need -= 1
+    }
+    out.push(digits)
+    out
+}
+
+/// Computes a deterministic, traversal-checked relative export path for a given page index.
+pub fn format_export_page_rel_path(
+    base_rel_path: str,
+    format: ExportFormat,
+    page_index: u64,
+    page_count: u64,
+) -> str fails { DocError } {
+    let segments = validate_export_relative_segments(base_rel_path)?
+    if page_count == 0 || page_index >= page_count {
+        fail .InvalidField {
+            field: "export.page_index",
+            reason: "page index out of bounds for export",
+        }
+    }
+    let ext = format.extension()
+    let seg_len = segments.len()
+    let last_seg = segments[seg_len - 1].clone()
+    if last_seg.starts_with(".") {
+        fail .PathTraversal { path: base_rel_path.clone() }
+    }
+
+    let final_name: str = if format is .Pdf || format is .Mp4 || page_count == 1 {
+        let stem = strip_format_extension(last_seg, format)
+        if is_blank(stem) || stem == "." || stem == ".." {
+            fail .PathTraversal { path: base_rel_path.clone() }
+        }
+        if last_seg.contains(".") {
+            last_seg.clone()
+        } else {
+            "$last_seg.$ext"
+        }
+    } else {
+        let stem = strip_format_extension(last_seg, format)
+        if is_blank(stem) || stem == "." || stem == ".." {
+            fail .PathTraversal { path: base_rel_path.clone() }
+        }
+        let width_digits: u64 = "$page_count".len()
+        let pad_width = if width_digits > 2 { width_digits } else { 2 }
+        let page_num = page_index + 1
+        let padded = pad_page_number(page_num, pad_width)
+        "$stem-page-$padded.$ext"
+    }
+
+    segments[seg_len - 1] = move final_name
+    join_rel_segments(segments)
+}
+
+/// Validates and resolves an export output path strictly inside canonical `<project>/exports/`.
+pub fn resolve_project_export_path(
+    project_dir: str,
+    export_rel_path: str,
+) -> str needs { std.sys.Fs } fails { DocError } {
+    validate_no_traversal_str(project_dir)?
+    let segments = validate_export_relative_segments(export_rel_path)?
+
+    let canonical_project = canonicalize_existing(project_dir)?
+    if !path_is_dir(canonical_project) {
+        fail .NotADirectory { path: canonical_project.clone() }
+    }
+
+    let exports_candidate = join_path(canonical_project, EXPORTS_DIR_NAME)
+    if lstat_is_symlink(exports_candidate) {
+        fail .PathTraversal { path: exports_candidate.clone() }
+    }
+    let exports_root = match verify_existing_child_within_root(canonical_project, EXPORTS_DIR_NAME)? {
+        .Some(existing) => {
+            if !path_is_dir(existing) {
+                fail .NotADirectory { path: existing.clone() }
+            }
+            existing
+        },
+        .None => exports_candidate,
+    }
+
+    resolve_segments_within_root(exports_root, segments, export_rel_path)?
+}
+
+/// Ensures `parent_dir` exists strictly inside `<project_dir>/exports/`, creating missing
+/// directories component by component while rejecting symlinks.
+pub fn ensure_project_export_parent_dirs(
+    project_dir: str,
+    parent_dir: str,
+) needs { std.sys.Fs } fails { DocError } {
+    validate_no_traversal_str(project_dir)?
+    validate_no_traversal_str(parent_dir)?
+
+    let canonical_project = canonicalize_existing(project_dir)?
+    if !path_is_dir(canonical_project) {
+        fail .NotADirectory { path: canonical_project.clone() }
+    }
+
+    let exports_candidate = join_path(canonical_project, EXPORTS_DIR_NAME)
+    if lstat_is_symlink(exports_candidate) {
+        fail .PathTraversal { path: exports_candidate.clone() }
+    }
+
+    let exports_root = match verify_existing_child_within_root(canonical_project, EXPORTS_DIR_NAME)? {
+        .Some(existing) => {
+            if !path_is_dir(existing) {
+                fail .NotADirectory { path: existing.clone() }
+            }
+            existing
+        },
+        .None => {
+            let _ = try {
+                std.sys.Fs.create_dir_mode(exports_candidate, 511u32)?
+            } catch {
+                err => fail io_error(exports_candidate, err)
+            }
+            if lstat_is_symlink(exports_candidate) {
+                fail .PathTraversal { path: exports_candidate.clone() }
+            }
+            let found = verify_existing_child_within_root(canonical_project, EXPORTS_DIR_NAME)?
+            let .Some(root) = found else {
+                fail .PathTraversal { path: exports_candidate.clone() }
+            }
+            root
+        },
+    }
+
+    let .Some(rel_components) = strip_prefix_components(parent_dir, exports_root) else {
+        fail .PathTraversal { path: parent_dir.clone() }
+    }
+
+    let current = exports_root.clone()
+    for seg in rel_components {
+        let child_candidate = join_path(current, seg)
+        if lstat_is_symlink(child_candidate) {
+            fail .PathTraversal { path: child_candidate.clone() }
+        }
+        match verify_existing_child_within_root(current, seg)? {
+            .Some(existing) => {
+                if !path_is_dir(existing) {
+                    fail .NotADirectory { path: existing.clone() }
+                }
+                current = existing
+            },
+            .None => {
+                let _ = try {
+                    std.sys.Fs.create_dir_mode(child_candidate, 511u32)?
+                } catch {
+                    err => fail io_error(child_candidate, err)
+                }
+                if lstat_is_symlink(child_candidate) {
+                    fail .PathTraversal { path: child_candidate.clone() }
+                }
+                let found = verify_existing_child_within_root(current, seg)?
+                let .Some(created) = found else {
+                    fail .PathTraversal { path: child_candidate.clone() }
+                }
+                current = created
+            },
+        }
+    }
+    ()
+}
+
+/// Validates and resolves a relative export output path strictly inside an explicit validated
+/// `output_dir` without creating any directories or files.
+pub fn resolve_export_path_in_dir(
+    output_dir: str,
+    export_rel_path: str,
+) -> str needs { std.sys.Fs } fails { DocError } {
+    validate_no_traversal_str(output_dir)?
+    let segments = validate_export_relative_segments(export_rel_path)?
+
+    let lstat: Option<std.sys.Stat> = try {
+        .Some(std.sys.Fs.stat(output_dir)?)
+    } catch {
+        std.sys.IoError { kind, .. } if kind is .NotFound => .None,
+        err => fail io_error(output_dir, err),
+    }
+
+    let resolved_base = match lstat {
+        .Some(_) => {
+            let resolved = try {
+                std.sys.Fs.resolve(output_dir)?
+            } catch {
+                err => {
+                    if err.kind is .NotFound {
+                        fail .PathTraversal { path: output_dir.clone() }
+                    }
+                    fail io_error(output_dir, err)
+                },
+            }
+            let stat = try {
+                std.sys.Fs.stat(resolved)?
+            } catch {
+                err => {
+                    if err.kind is .NotFound {
+                        fail .PathTraversal { path: output_dir.clone() }
+                    }
+                    fail io_error(output_dir, err)
+                },
+            }
+            if !(stat.kind is .Dir) {
+                fail .NotADirectory { path: resolved.clone() }
+            }
+            resolved
+        },
+        .None => resolve_nonexistent_dir_anchor(output_dir)?,
+    }
+    resolve_segments_within_root(resolved_base, segments, export_rel_path)?
+}
+
+priv fn resolve_nonexistent_dir_anchor(target_dir: str) -> str needs { std.sys.Fs } fails { DocError } {
+    let missing_tail: Vec<str> = []
+    let cursor = target_dir.clone()
+    loop {
+        let lstat: Option<std.sys.Stat> = try {
+            .Some(std.sys.Fs.stat(cursor)?)
+        } catch {
+            std.sys.IoError { kind, .. } if kind is .NotFound => .None,
+            err => fail io_error(cursor, err),
+        }
+        if lstat is .Some(_) {
+            let resolved = try {
+                std.sys.Fs.resolve(cursor)?
+            } catch {
+                err => {
+                    if err.kind is .NotFound {
+                        fail .PathTraversal { path: cursor.clone() }
+                    }
+                    fail io_error(cursor, err)
+                },
+            }
+            let stat = try {
+                std.sys.Fs.stat(resolved)?
+            } catch {
+                err => {
+                    if err.kind is .NotFound {
+                        fail .PathTraversal { path: cursor.clone() }
+                    }
+                    fail io_error(cursor, err)
+                },
+            }
+            if !(stat.kind is .Dir) {
+                fail .NotADirectory { path: resolved.clone() }
+            }
+            let anchored = resolved.clone()
+            let count = missing_tail.len()
+            let i = count
+            while i > 0 {
+                i -= 1
+                anchored = join_path(anchored, missing_tail[i].clone())
+            }
+            return anchored
+        }
+        let .Some(name) = file_name_of(cursor) else {
+            fail .PathTraversal { path: target_dir.clone() }
+        }
+        missing_tail.push(move name)
+        let .Some(parent) = path_pop(cursor) else {
+            fail .PathTraversal { path: target_dir.clone() }
+        }
+        cursor = parent
+    }
+    target_dir
+}
+
+priv fn resolve_segments_within_root(
+    root_dir: str,
+    segments: Vec<str>,
+    original_rel: str,
+) -> str needs { std.sys.Fs } fails { DocError } {
+    let current = root_dir.clone()
+    let last_idx = segments.len().saturating_sub(1)
+    let missing_ancestor = !path_exists_for_export(root_dir)
+    for idx in 0..segments.len() {
+        let seg = segments[idx].clone()
+        if missing_ancestor {
+            current = join_path(current, seg)
+            continue
+        }
+        match verify_existing_child_within_root(current, seg)? {
+            .Some(existing) => {
+                if !path_starts_with(existing, root_dir) {
+                    fail .PathTraversal { path: original_rel.clone() }
+                }
+                if idx < last_idx && !path_is_dir(existing) {
+                    fail .NotADirectory { path: existing.clone() }
+                }
+                current = existing
+            },
+            .None => {
+                missing_ancestor = true
+                current = join_path(current, seg)
+            },
+        }
+    }
+    current
+}
+
+priv fn lstat_is_symlink(path: str) -> bool needs { std.sys.Fs } {
+    let stat: Option<std.sys.Stat> = try {
+        .Some(std.sys.Fs.stat(path)?)
+    } catch {
+        std.sys.IoError { .. } => .None,
+    }
+    if stat is .Some(s) && s.kind is .Symlink { true } else { false }
+}
+
+priv fn path_exists_for_export(path: str) -> bool needs { std.sys.Fs } {
+    let ok = try {
+        let _ = std.sys.Fs.stat(path)?
+        true
+    } catch {
+        std.sys.IoError { .. } => false,
+    }
+    ok
+}
+
+/// Component-wise prefix removal matching `Path::strip_prefix` on normalized Unix components.
+priv fn strip_prefix_components(path: str, root: str) -> Option<Vec<str>> {
+    let path_abs = path.starts_with("/")
+    let root_abs = root.starts_with("/")
+    if path_abs != root_abs { return .None }
+    let path_parts = split_normal_components(path)
+    let root_parts = split_normal_components(root)
+    if root_parts.len() > path_parts.len() { return .None }
+    for i in 0..root_parts.len() {
+        if path_parts[i] != root_parts[i] { return .None }
+    }
+    let out: Vec<str> = []
+    for i in root_parts.len()..path_parts.len() {
+        out.push(path_parts[i].clone())
+    }
+    .Some(out)
+}
+
+priv fn split_normal_components(path: str) -> Vec<str> {
+    let out: Vec<str> = []
+    let n = path.len()
+    let i: u64 = 0
+    while i < n {
+        while i < n && path.byte(i) == '/' { i += 1 }
+        if i >= n { break }
+        let start = i
+        while i < n && path.byte(i) != '/' { i += 1 }
+        let seg = "${path[start..i]}"
+        if seg == "." { continue }
+        out.push(move seg)
+    }
+    out
+}
+
+/// `PathBuf::pop` on an absolute or normalized relative path string.
+priv fn path_pop(path: str) -> Option<str> {
+    let n = path.len()
+    if n == 0 { return .None }
+    let scan = n
+    loop {
+        while scan > 0 && path.byte(scan - 1) == '/' { scan -= 1 }
+        if scan == 0 { return .None }
+        let seg_end = scan
+        while scan > 0 && path.byte(scan - 1) != '/' { scan -= 1 }
+        let name = "${path[scan..seg_end]}"
+        if name == "." { continue }
+        if scan == 0 { return .Some(".") }
+        let cut = scan
+        while cut > 0 && path.byte(cut - 1) == '/' { cut -= 1 }
+        if cut == 0 { return .Some("/") }
+        return .Some("${path[..cut]}")
+    }
+}
