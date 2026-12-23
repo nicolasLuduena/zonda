@@ -77,9 +77,9 @@ class Steps:
         self.edit("move", [move("t0", "t0-1", 20 * SECOND)])
         self.agree("after Blood's own edits")
 
-        self.edit("a command the engine lacks", [define("v", "1")])
-        self.agree("after a command the engine lacks")
-        self.edit("a supported command after it", [split("t1", "t1-0", 8 * SECOND, "t1-1")])
+        self.edit("a command of another family", [define("v", "1")])
+        self.agree("after a command of another family")
+        self.edit("a timeline command after it", [split("t1", "t1-0", 8 * SECOND, "t1-1")])
         self.edit("both kinds in one transaction", [split("t2", "t2-0", 8 * SECOND, "t2-1"), assign("v", "2")])
         self.agree("after both kinds")
 
@@ -121,7 +121,10 @@ class Steps:
         self.edit("an edit on top of a change by hand", [split("t0", "t0-0", 4 * SECOND, "hand")], events=["resync_required", "diff"])
         state = self.agree("after a change by hand")
         expect(essence(state["project"])["clips"]["t0"]["hand"] == (4 * SECOND, CLIP - 4 * SECOND, 4 * SECOND), "the edit is lost")
-        self.edit("a command the engine lacks, last", [define("w", "1")])
+        self.edit("a variable, last", [define("w", "1")])
+        # The Rust daemon does this one, so nothing of Blood's is left for it to notice when [[same_view]]
+        # asks it behind Blood's back.
+        self.step("what the engine lacks, last", "/v1/projects/snapshots/restore", {"snapshot_id": self.names[0]}, events=["diff"])
         self.agree("at the end")
 
 
@@ -140,7 +143,7 @@ def without_rust(steps):
         revision = json.loads(read(folder, FILES[1]))["revision"]
 
         waiting = daemon.client()
-        waiting.send("/v1/projects/tx", {"project_dir": folder, "transaction": {"label": "waits", "commands": [define("waits", "1")]}})
+        waiting.send("/v1/projects/snapshots/restore", {"project_dir": folder, "snapshot_id": steps.names[0]})
         time.sleep(1)
         expect(json.loads(read(folder, FILES[1]))["revision"] == revision, "the engine did what it cannot")
     finally:
@@ -151,7 +154,7 @@ def without_rust(steps):
     expect(events == [("diff", revision + 1)], f"told {events} about the edit that waited")
     steps.all.rest()
     state = steps.agree("after Rust woke up")
-    expect(state["revision"] == revision + 1 and "waits" in state["project"]["variables"], "the edit that waited is lost")
+    expect(state["revision"] == revision + 1 and "t7-1" not in essence(state["project"])["clips"]["t7"], "the edit that waited is lost")
 
 
 def same_view(steps):
