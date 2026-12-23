@@ -1,0 +1,155 @@
+/// Translated tests from `crates/zonda-ui/tests/time_travel_edge_cases.rs`.
+namespace zonda_ui.panels.time_travel
+
+priv const INITIAL_SCRIPT_COPY: str = "# Reel Script\n\nHook V1.\n"
+priv const MUTATED_SCRIPT_COPY: str = "# Reel Script\n\nHook V2 after split.\n"
+
+priv const TIMED_PROJECT_JSON: str = """
+    {"schema_version":1,"title":"Timed Restore Studio","created_at":"2026-12-15T00:00:00Z","updated_at":"2026-12-15T00:00:00Z",
+     "media":{"media-overlay":{"id":"media-overlay","kind":"image","storage":"copied_asset","asset_path":"assets/overlay.png","sha256":"0000000000000000000000000000000000000000000000000000000000000000","width":16,"height":16,"size_bytes":64}},
+     "compositions":{
+       "comp-reel":{"id":"comp-reel","name":"Launch Reel","body":{"kind":"timed","timeline":{
+         "frame_rate":{"num":30,"den":1},
+         "duration":1411200000,
+         "width":1080,"height":1920,
+         "background":{"r":0.07,"g":0.07,"b":0.08,"a":1.0},
+         "tracks":[{"id":"track-overlay","name":"Overlay","kind":"overlay","visible":true,"clips":[
+           {"id":"clip-1","name":"Opening Hook","media_id":"media-overlay","timeline_in":0,"duration":1411200000,"source_in":0,"playback_rate":{"num":1,"den":1},"opacity":1.0,"transform":{"x":0.0,"y":0.0,"scale_x":1.0,"scale_y":1.0,"rotation_deg":0.0}}
+         ]}]
+       }}}
+     },
+     "deliverables":{
+       "deliv-reel":{"id":"deliv-reel","name":"Reel Master","composition_id":"comp-reel","format":"mp4","width":1080,"height":1920,
+         "copy_docs":[{"id":"copy-script","title":"Reel Script","path":"docs/script.md","language":"en"}]}
+     }}
+    """
+
+test "checkpoint validation errors localize cleanly in Spanish without English leakage" {
+    let catalog = zonda.i18n.bundled()?
+    let _ = catalog.set_locale("es")?
+
+    for bad in ["   ", "bad\nlabel", "a".repeat(MAX_CHECKPOINT_LABEL_BYTES + 1)] {
+        let .Some(key) = checkpoint_label_error_key(bad) else { assert false; return }
+        let reason = catalog.format_key(key, zonda.i18n.Args.new())
+        assert reason != key
+        let args = zonda.i18n.Args.new()
+        args.text("reason", reason)
+        let full_msg = catalog.format_key("time-travel-invalid-label", args)
+        assert !full_msg.contains("checkpoint label")
+    }
+
+    assert format_snapshot_timestamp("2026-12-15T14:30:45-03:00") == "2026-12-15 14:30:45 -03:00"
+}
+
+test "stale project responses and refused edits clear in-flight state cleanly" {
+    let desk = zonda_ui.Desk.new(zonda_ui.LaunchConfig { locale: .Some("es") }, true)?
+    let out = zonda_ui.Out.new()
+    let proj = zonda.doc.Project.new("Active", "2026-12-15T00:00:00Z")?
+    desk.mirror = .Some(zonda_ui.Mirror { project_dir: "/projects/Active", revision: 1u64, project: move proj })
+    desk.status = .Connected { pid: 1u32, port: 2u16 }
+
+    let s = State {}
+    s.list_in_flight = true
+    s.restore_in_flight = true
+    s.pending_restore_id = .Some("snap-1")
+
+    // Refused events clear in-flight flags without clobbering state
+    hear(mut s, .Refused { tag: "time-travel-list", project_dir: "/projects/Old" }, desk, mut out)
+    hear(mut s, .Refused { tag: "time-travel-restore", project_dir: "/projects/Old" }, desk, mut out)
+    assert !s.list_in_flight && !s.restore_in_flight && s.pending_restore_id is .None
+
+    // A late list answer for a different project_dir is ignored
+    let stale_list = "{\"project_dir\":\"/projects/Old\",\"snapshots\":[{\"snapshot_id\":\"snap-old\",\"label\":\"Old\",\"kind\":\"named\",\"created_at\":\"2026-12-15T00:00:00Z\",\"revision\":0,\"uncompressed_bytes\":10,\"compressed_bytes\":5,\"payload_sha256\":\"aa\"}]}"
+    hear(mut s, .Answer { tag: "time-travel-list", result: .Ok(stale_list) }, desk, mut out)
+    assert s.snapshots.is_empty()
+
+    // Invalid restore ID sets localized Spanish error without issuing a network call
+    let cmds = ui.Cmds.new<zonda_ui.Msg>()
+    on(mut s, .Restore("../escape"), desk, mut out, mut cmds)
+    assert s.error is .Some(err) && !err.contains("snapshot_id") && !s.restore_in_flight
+
+    // Invalid create label (control char) sets localized Spanish error without clearing input
+    s.label_input = "bad\nlabel"
+    on(mut s, .Create, desk, mut out, mut cmds)
+    assert s.error is .Some(err2) && !err2.contains("checkpoint label")
+    assert s.label_input == "bad\nlabel"
+
+    // Blank label generates default localized label and clears input
+    s.label_input = "   "
+    on(mut s, .Create, desk, mut out, mut cmds)
+    assert s.error is .None && s.label_input == ""
+}
+
+test "timed composition and copy doc revert live on snapshot restore via WS" {
+    provide {
+        std.os.Libc, std.sys.Env.Snapshot, std.sys.SystemFs, std.sys.SystemStdio
+        std.sys.SystemProcess, std.sys.Clock.Live, std.sys.Net.Live, std.sys.Poll.Live, std.sys.Random.Live
+    } {
+        let .Some(lab) = DaemonLab.open("edge")? else { return }
+        let root = lab.root
+        let runtime_dir = std.path.join(root, "rt")
+        let config_dir = std.path.join(root, "cfg")
+        let projects_dir = std.path.join(root, "projects")
+        let proj_dir = std.path.join(projects_dir, "timed-restore-studio")
+        std.sys.Fs.make_dir_all(std.path.join(proj_dir, "docs"))?
+        std.sys.Fs.make_dir_all(std.path.join(proj_dir, "assets"))?
+        let pixels: Vec<u8> = Vec.with_capacity(16 * 16 * 4)
+        for _ in 0u64..(16u64 * 16u64) {
+            pixels.push(245u8)
+            pixels.push(158u8)
+            pixels.push(11u8)
+            pixels.push(255u8)
+        }
+        let png = zonda.picture.encode_png_bytes(zonda.picture.RgbaImageBuffer.new(16u32, 16u32, move pixels)?)?
+        std.sys.Fs.write(std.path.join(proj_dir, "assets/overlay.png"), png)?
+        std.sys.write_text(std.path.join(proj_dir, "zonda.json"), TIMED_PROJECT_JSON)?
+        std.sys.write_text(std.path.join(proj_dir, "docs/script.md"), INITIAL_SCRIPT_COPY)?
+        let canonical = std.sys.Fs.resolve(proj_dir)?
+        defer {
+            shutdown_lab_daemon(runtime_dir)
+            let _ = try std.sys.Fs.remove_tree(root)
+        }
+
+        let paths = zonda.client.DaemonPaths {
+            runtime_dir: runtime_dir.clone(),
+            config_dir: config_dir.clone(),
+            projects_dir: projects_dir.clone(),
+            daemon_bin_override: .Some(lab.zondad),
+        }
+        let conn = zonda.client.DaemonClient.connect_or_spawn(paths)?
+        let _ = conn.call("/v1/projects/open", .Some("{\"path\":${zonda_ui.json_text(canonical)},\"config_dir\":${zonda_ui.json_text(config_dir)}}"))?
+        let ws = conn.connect_ws(.Some(canonical.clone()))?
+        defer ws.close()
+        let _ = ws.next_event(5_000)?
+
+        let mirror = zonda.client.ReadOnlyMirror.baseline(conn, canonical)?
+        assert mirror.project_json.contains("clip-1") && !mirror.project_json.contains("clip-2")
+        assert mirror.copy_docs.get_view("docs/script.md") == .Some(INITIAL_SCRIPT_COPY)
+
+        // Create checkpoint before Timeline split + Copy Doc edit
+        let cp_raw = conn.call("/v1/projects/snapshots/create", .Some(create_request_body(canonical, "Before Reel Split")))?
+        let .Ok(cp) = parse_snapshot_create_response(cp_raw) else { assert false; return }
+
+        // Mutate BOTH Timeline (SplitClip at 1s = 705600000 ticks) and Copy Doc (UpdateCopyDoc)
+        let edit_tx = """
+            {"label":"Split hook and revise script","commands":[
+              {"type":"split_clip","composition_id":"comp-reel","track_id":"track-overlay","clip_id":"clip-1","split_at":705600000,"new_clip_id":"clip-2","new_clip_name":"Hook Part 2"},
+              {"type":"update_copy_doc","deliverable_id":"deliv-reel","copy_doc_id":"copy-script","content":${zonda_ui.json_text(MUTATED_SCRIPT_COPY)}}
+            ]}
+            """
+        let _ = conn.call("/v1/projects/tx", .Some("{\"project_dir\":${zonda_ui.json_text(canonical)},\"transaction\":$edit_tx}"))?
+        let .Some(ws_edit) = ws.next_event(5_000)? else { assert false; return }
+        let _ = mirror.reconcile_ws_event(conn, ws_edit)?
+        assert mirror.revision == 1
+        assert mirror.project_json.contains("clip-2")
+        assert mirror.copy_docs.get_view("docs/script.md") == .Some(MUTATED_SCRIPT_COPY)
+
+        // Restore checkpoint -> reverts BOTH Timeline clips and Copy Doc live over WS diff
+        let _ = conn.call("/v1/projects/snapshots/restore", .Some(restore_request_body(canonical, cp.snapshot.snapshot_id)))?
+        let .Some(ws_restore) = ws.next_event(5_000)? else { assert false; return }
+        let _ = mirror.reconcile_ws_event(conn, ws_restore)?
+        assert mirror.revision == 2
+        assert mirror.project_json.contains("clip-1") && !mirror.project_json.contains("clip-2")
+        assert mirror.copy_docs.get_view("docs/script.md") == .Some(INITIAL_SCRIPT_COPY)
+    }
+}
