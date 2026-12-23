@@ -1,0 +1,803 @@
+// Wire types, strict JSON codecs, and validation for layout diagnostics,
+// ported from `crates/zonda-proto/src/layout_diagnostics.rs`.
+namespace zonda.diagnostics
+
+/// Maximum number of `LayoutDiagnostic` entries returned in a single `LayoutDiagnosticReport`.
+pub const MAX_LAYOUT_DIAGNOSTICS: u64 = 64
+
+/// Default proportional safe text margin inset from each canvas edge (5%).
+pub const DEFAULT_TEXT_SAFE_MARGIN_RATIO: f32 = 0.05f32
+
+/// Default minimum intersection-to-smaller-area overlap ratio required to flag a
+/// `LayoutDiagnostic.TextShapeCollision` between two visible text layers (25%).
+pub const DEFAULT_COLLISION_OVERLAP_RATIO: f32 = 0.25f32
+
+priv const ZONE_EPSILON: f32 = 1e-4f32
+priv const MAX_DIAG_LAYER_ID_BYTES: u64 = 1_024
+
+/// Canvas boundary edge exceeded by a `LayoutDiagnostic.OutOfBounds` layer.
+@derive(Copy, Eq, Show)
+pub enum CanvasEdge {
+    Left
+    Right
+    Top
+    Bottom
+}
+
+pub fn CanvasEdge.as_str(e: CanvasEdge) -> str {
+    match e {
+        .Left => "left",
+        .Right => "right",
+        .Top => "top",
+        .Bottom => "bottom",
+    }
+}
+
+pub fn parse_canvas_edge(s: str) -> CanvasEdge fails { zonda.proto.ProtoError } {
+    match s {
+        "left" => .Left,
+        "right" => .Right,
+        "top" => .Top,
+        "bottom" => .Bottom,
+        _ => fail zonda.proto.proto_malformed(.Data, "unknown CanvasEdge variant `$s`"),
+    }
+}
+
+/// Safe-zone rectangle kind checked for `LayoutDiagnostic.SafeZoneViolation`.
+@derive(Copy, Eq, Show)
+pub enum SafeZoneKind {
+    ActionSafe
+    TitleSafe
+}
+
+pub fn SafeZoneKind.as_str(k: SafeZoneKind) -> str {
+    match k {
+        .ActionSafe => "action_safe",
+        .TitleSafe => "title_safe",
+    }
+}
+
+pub fn parse_safe_zone_kind(s: str) -> SafeZoneKind fails { zonda.proto.ProtoError } {
+    match s {
+        "action_safe" => .ActionSafe,
+        "title_safe" => .TitleSafe,
+        _ => fail zonda.proto.proto_malformed(.Data, "unknown SafeZoneKind variant `$s`"),
+    }
+}
+
+/// Generic normalized rectangle `[x, y, width, height]` in `[0.0, 1.0]` canvas coordinates.
+@derive(Copy, Eq, Show)
+pub struct NormalizedZoneRect {
+    pub x: f32
+    pub y: f32
+    pub width: f32
+    pub height: f32
+}
+
+/// Validates that coordinates are finite, non-negative in origin, positive in size, and within
+/// `[0.0, 1.0]` canvas bounds.
+pub fn NormalizedZoneRect.validate(r: NormalizedZoneRect) fails { zonda.proto.ProtoError } {
+    if !std.f32.is_finite(r.x)
+        || !std.f32.is_finite(r.y)
+        || !std.f32.is_finite(r.width)
+        || !std.f32.is_finite(r.height)
+    {
+        fail .InvalidField {
+            field: "safe_zone",
+            reason: "normalized zone rectangle coordinates must be finite",
+        }
+    }
+    if r.x < 0.0f32 || r.y < 0.0f32 || r.width <= 0.0f32 || r.height <= 0.0f32 {
+        fail .InvalidField {
+            field: "safe_zone",
+            reason: "normalized zone rectangle must have non-negative origin and positive dimensions",
+        }
+    }
+    if r.x + r.width > 1.0f32 + ZONE_EPSILON || r.y + r.height > 1.0f32 + ZONE_EPSILON {
+        fail .InvalidField {
+            field: "safe_zone",
+            reason: "normalized zone rectangle must remain within [0.0, 1.0] bounds",
+        }
+    }
+}
+
+pub fn NormalizedZoneRect.to_json_str(r: NormalizedZoneRect) -> str {
+    let w = std.json.Writer.new()
+    write_normalized_zone_rect(r, mut w)
+    w.finish()
+}
+
+pub fn NormalizedZoneRect.from_json_str(input: str) -> NormalizedZoneRect fails { zonda.proto.ProtoError } {
+    let r = zonda.doc.JsonReader.new(input)
+    let rect = decode_normalized_zone_rect(mut r)?
+    expect_eof_proto(mut r)?
+    rect
+}
+
+pub fn write_normalized_zone_rect(r: NormalizedZoneRect, mut w: std.json.Writer) {
+    w.begin_object()
+    w.field_f32("x", r.x)
+    w.field_f32("y", r.y)
+    w.field_f32("width", r.width)
+    w.field_f32("height", r.height)
+    w.end_object()
+}
+
+pub fn decode_normalized_zone_rect(mut r: zonda.doc.JsonReader) -> NormalizedZoneRect fails { zonda.proto.ProtoError } {
+    begin_object_proto(mut r)?
+    let x: Option<f32> = .None
+    let y: Option<f32> = .None
+    let width: Option<f32> = .None
+    let height: Option<f32> = .None
+    let first = true
+    while next_key_proto(mut r, first)? is .Some(key) {
+        first = false
+        match key {
+            "x" => {
+                if x is .Some(_) { fail zonda.proto.proto_malformed(.Data, "duplicate field `x`") }
+                x = .Some(read_f32_proto(mut r)?)
+            },
+            "y" => {
+                if y is .Some(_) { fail zonda.proto.proto_malformed(.Data, "duplicate field `y`") }
+                y = .Some(read_f32_proto(mut r)?)
+            },
+            "width" => {
+                if width is .Some(_) { fail zonda.proto.proto_malformed(.Data, "duplicate field `width`") }
+                width = .Some(read_f32_proto(mut r)?)
+            },
+            "height" => {
+                if height is .Some(_) { fail zonda.proto.proto_malformed(.Data, "duplicate field `height`") }
+                height = .Some(read_f32_proto(mut r)?)
+            },
+            _ => fail zonda.proto.proto_malformed(.Data, "unknown field `$key`"),
+        }
+    }
+    let .Some(xv) = x else { fail zonda.proto.proto_malformed(.Data, "missing field `x`") }
+    let .Some(yv) = y else { fail zonda.proto.proto_malformed(.Data, "missing field `y`") }
+    let .Some(wv) = width else { fail zonda.proto.proto_malformed(.Data, "missing field `width`") }
+    let .Some(hv) = height else { fail zonda.proto.proto_malformed(.Data, "missing field `height`") }
+    NormalizedZoneRect { x: xv, y: yv, width: wv, height: hv }
+}
+
+/// Generic normalized action-safe and title-safe bounds supplied to the layout diagnostics engine
+/// from an active Platform Preset (keeping `zonda.doc` Core free of platform/marketing nouns).
+@derive(Copy, Eq, Show)
+pub struct SafeZoneBounds {
+    pub action_safe: NormalizedZoneRect
+    pub title_safe: NormalizedZoneRect
+}
+
+/// Canonical centered 90% action-safe and 80% title-safe normalized rectangles.
+pub fn SafeZoneBounds.standard_90_80() -> SafeZoneBounds {
+    SafeZoneBounds {
+        action_safe: NormalizedZoneRect {
+            x: 0.05f32,
+            y: 0.05f32,
+            width: 0.90f32,
+            height: 0.90f32,
+        },
+        title_safe: NormalizedZoneRect {
+            x: 0.10f32,
+            y: 0.10f32,
+            width: 0.80f32,
+            height: 0.80f32,
+        },
+    }
+}
+
+/// Validates both action-safe and title-safe normalized rectangles.
+pub fn SafeZoneBounds.validate(b: SafeZoneBounds) fails { zonda.proto.ProtoError } {
+    b.action_safe.validate()?
+    b.title_safe.validate()?
+}
+
+pub fn SafeZoneBounds.to_json_str(b: SafeZoneBounds) -> str {
+    let w = std.json.Writer.new()
+    write_safe_zone_bounds(b, mut w)
+    w.finish()
+}
+
+pub fn SafeZoneBounds.from_json_str(input: str) -> SafeZoneBounds fails { zonda.proto.ProtoError } {
+    let r = zonda.doc.JsonReader.new(input)
+    let b = decode_safe_zone_bounds(mut r)?
+    expect_eof_proto(mut r)?
+    b
+}
+
+pub fn write_safe_zone_bounds(b: SafeZoneBounds, mut w: std.json.Writer) {
+    w.begin_object()
+    w.key("action_safe")
+    write_normalized_zone_rect(b.action_safe, mut w)
+    w.key("title_safe")
+    write_normalized_zone_rect(b.title_safe, mut w)
+    w.end_object()
+}
+
+pub fn decode_safe_zone_bounds(mut r: zonda.doc.JsonReader) -> SafeZoneBounds fails { zonda.proto.ProtoError } {
+    begin_object_proto(mut r)?
+    let action_safe: Option<NormalizedZoneRect> = .None
+    let title_safe: Option<NormalizedZoneRect> = .None
+    let first = true
+    while next_key_proto(mut r, first)? is .Some(key) {
+        first = false
+        match key {
+            "action_safe" => {
+                if action_safe is .Some(_) { fail zonda.proto.proto_malformed(.Data, "duplicate field `action_safe`") }
+                action_safe = .Some(decode_normalized_zone_rect(mut r)?)
+            },
+            "title_safe" => {
+                if title_safe is .Some(_) { fail zonda.proto.proto_malformed(.Data, "duplicate field `title_safe`") }
+                title_safe = .Some(decode_normalized_zone_rect(mut r)?)
+            },
+            _ => fail zonda.proto.proto_malformed(.Data, "unknown field `$key`"),
+        }
+    }
+    let .Some(asv) = action_safe else { fail zonda.proto.proto_malformed(.Data, "missing field `action_safe`") }
+    let .Some(tsv) = title_safe else { fail zonda.proto.proto_malformed(.Data, "missing field `title_safe`") }
+    SafeZoneBounds { action_safe: asv, title_safe: tsv }
+}
+
+/// Deterministic, typed layout diagnostic finding with exact pixel deltas.
+@derive(Eq, Show)
+pub enum LayoutDiagnostic {
+    /// Text rendered in `resolved` because the Project has no usable font named `requested`, or
+    /// because that font lacks some of the characters.
+    FontFallback {
+        layer_id: str
+        requested: str
+        resolved: str
+    }
+    TextOverflow {
+        layer_id: str
+        overflow_x_px: f32
+        overflow_y_px: f32
+    }
+    OutOfBounds {
+        layer_id: str
+        edge: CanvasEdge
+        overshoot_px: f32
+    }
+    SafeZoneViolation {
+        layer_id: str
+        zone_kind: SafeZoneKind
+        overlap_px: f32
+    }
+    TextShapeCollision {
+        layer_id: str
+        other_layer_id: str
+        overlap_area_px: f32
+        overlap_ratio: f32
+    }
+}
+
+/// Returns the primary `layer_id` associated with this diagnostic finding.
+pub fn LayoutDiagnostic.layer_id(d: LayoutDiagnostic) -> str {
+    match d {
+        .FontFallback { layer_id, .. }
+        | .TextOverflow { layer_id, .. }
+        | .OutOfBounds { layer_id, .. }
+        | .SafeZoneViolation { layer_id, .. }
+        | .TextShapeCollision { layer_id, .. } => layer_id.clone(),
+    }
+}
+
+/// Exhaustively validates all identifiers and numeric invariants of this diagnostic.
+pub fn LayoutDiagnostic.validate(d: LayoutDiagnostic) fails { zonda.proto.ProtoError } {
+    match d {
+        .FontFallback { layer_id, requested, resolved } => {
+            validate_diag_layer_id(layer_id, "layout_diagnostic.layer_id")?
+            if zonda.doc.is_blank(requested) || requested.len() > zonda.doc.MAX_FONT_FAMILY_BYTES {
+                fail .InvalidField {
+                    field: "layout_diagnostic.requested",
+                    reason: "font family must be non-empty and within MAX_FONT_FAMILY_BYTES",
+                }
+            }
+            if zonda.doc.is_blank(resolved) || resolved.len() > zonda.doc.MAX_FONT_FAMILY_BYTES {
+                fail .InvalidField {
+                    field: "layout_diagnostic.resolved",
+                    reason: "font family must be non-empty and within MAX_FONT_FAMILY_BYTES",
+                }
+            }
+        },
+        .TextOverflow { layer_id, overflow_x_px, overflow_y_px } => {
+            validate_diag_layer_id(layer_id, "layout_diagnostic.layer_id")?
+            if !std.f32.is_finite(overflow_x_px)
+                || !std.f32.is_finite(overflow_y_px)
+                || overflow_x_px < 0.0f32
+                || overflow_y_px < 0.0f32
+            {
+                fail .InvalidField {
+                    field: "layout_diagnostic.overflow",
+                    reason: "text overflow pixel deltas must be finite and non-negative",
+                }
+            }
+            if overflow_x_px <= 0.0f32 && overflow_y_px <= 0.0f32 {
+                fail .InvalidField {
+                    field: "layout_diagnostic.overflow",
+                    reason: "text overflow must report at least one strictly positive delta",
+                }
+            }
+        },
+        .OutOfBounds { layer_id, edge, overshoot_px } => {
+            validate_diag_layer_id(layer_id, "layout_diagnostic.layer_id")?
+            match edge {
+                .Left | .Right | .Top | .Bottom => {},
+            }
+            if !std.f32.is_finite(overshoot_px) || overshoot_px <= 0.0f32 {
+                fail .InvalidField {
+                    field: "layout_diagnostic.overshoot_px",
+                    reason: "out-of-bounds overshoot_px must be finite and strictly positive",
+                }
+            }
+        },
+        .SafeZoneViolation { layer_id, zone_kind, overlap_px } => {
+            validate_diag_layer_id(layer_id, "layout_diagnostic.layer_id")?
+            match zone_kind {
+                .ActionSafe | .TitleSafe => {},
+            }
+            if !std.f32.is_finite(overlap_px) || overlap_px <= 0.0f32 {
+                fail .InvalidField {
+                    field: "layout_diagnostic.overlap_px",
+                    reason: "safe-zone overlap_px must be finite and strictly positive",
+                }
+            }
+        },
+        .TextShapeCollision { layer_id, other_layer_id, overlap_area_px, overlap_ratio } => {
+            validate_diag_layer_id(layer_id, "layout_diagnostic.layer_id")?
+            validate_diag_layer_id(other_layer_id, "layout_diagnostic.other_layer_id")?
+            if layer_id == other_layer_id {
+                fail .InvalidField {
+                    field: "layout_diagnostic.other_layer_id",
+                    reason: "collision must reference two distinct layers",
+                }
+            }
+            if !std.f32.is_finite(overlap_area_px) || overlap_area_px <= 0.0f32 {
+                fail .InvalidField {
+                    field: "layout_diagnostic.overlap_area_px",
+                    reason: "collision overlap_area_px must be finite and strictly positive",
+                }
+            }
+            if !std.f32.is_finite(overlap_ratio) || overlap_ratio <= 0.0f32 || overlap_ratio > 1.0f32 {
+                fail .InvalidField {
+                    field: "layout_diagnostic.overlap_ratio",
+                    reason: "collision overlap_ratio must be finite and within (0.0, 1.0]",
+                }
+            }
+        },
+    }
+}
+
+pub fn LayoutDiagnostic.to_json_str(d: LayoutDiagnostic) -> str {
+    let w = std.json.Writer.new()
+    write_layout_diagnostic(d, mut w)
+    w.finish()
+}
+
+pub fn LayoutDiagnostic.from_json_str(input: str) -> LayoutDiagnostic fails { zonda.proto.ProtoError } {
+    let r = zonda.doc.JsonReader.new(input)
+    let d = decode_layout_diagnostic(mut r)?
+    expect_eof_proto(mut r)?
+    d
+}
+
+pub fn write_layout_diagnostic(d: LayoutDiagnostic, mut w: std.json.Writer) {
+    w.begin_object()
+    match d {
+        .FontFallback { layer_id, requested, resolved } => {
+            w.field_str("kind", "font_fallback")
+            w.field_str("layer_id", layer_id)
+            w.field_str("requested", requested)
+            w.field_str("resolved", resolved)
+        },
+        .TextOverflow { layer_id, overflow_x_px, overflow_y_px } => {
+            w.field_str("kind", "text_overflow")
+            w.field_str("layer_id", layer_id)
+            w.field_f32("overflow_x_px", overflow_x_px)
+            w.field_f32("overflow_y_px", overflow_y_px)
+        },
+        .OutOfBounds { layer_id, edge, overshoot_px } => {
+            w.field_str("kind", "out_of_bounds")
+            w.field_str("layer_id", layer_id)
+            w.field_str("edge", edge.as_str())
+            w.field_f32("overshoot_px", overshoot_px)
+        },
+        .SafeZoneViolation { layer_id, zone_kind, overlap_px } => {
+            w.field_str("kind", "safe_zone_violation")
+            w.field_str("layer_id", layer_id)
+            w.field_str("zone_kind", zone_kind.as_str())
+            w.field_f32("overlap_px", overlap_px)
+        },
+        .TextShapeCollision { layer_id, other_layer_id, overlap_area_px, overlap_ratio } => {
+            w.field_str("kind", "text_shape_collision")
+            w.field_str("layer_id", layer_id)
+            w.field_str("other_layer_id", other_layer_id)
+            w.field_f32("overlap_area_px", overlap_area_px)
+            w.field_f32("overlap_ratio", overlap_ratio)
+        },
+    }
+    w.end_object()
+}
+
+pub fn decode_layout_diagnostic(mut r: zonda.doc.JsonReader) -> LayoutDiagnostic fails { zonda.proto.ProtoError } {
+    begin_object_proto(mut r)?
+    let kind: Option<str> = .None
+    let layer_id: Option<str> = .None
+    let requested: Option<str> = .None
+    let resolved: Option<str> = .None
+    let overflow_x_px: Option<f32> = .None
+    let overflow_y_px: Option<f32> = .None
+    let edge: Option<CanvasEdge> = .None
+    let overshoot_px: Option<f32> = .None
+    let zone_kind: Option<SafeZoneKind> = .None
+    let overlap_px: Option<f32> = .None
+    let other_layer_id: Option<str> = .None
+    let overlap_area_px: Option<f32> = .None
+    let overlap_ratio: Option<f32> = .None
+
+    let first = true
+    while next_key_proto(mut r, first)? is .Some(key) {
+        first = false
+        match key {
+            "kind" => {
+                if kind is .Some(_) { fail zonda.proto.proto_malformed(.Data, "duplicate field `kind`") }
+                kind = .Some(read_str_proto(mut r)?)
+            },
+            "layer_id" => {
+                if layer_id is .Some(_) { fail zonda.proto.proto_malformed(.Data, "duplicate field `layer_id`") }
+                layer_id = .Some(read_str_proto(mut r)?)
+            },
+            "requested" => {
+                if requested is .Some(_) { fail zonda.proto.proto_malformed(.Data, "duplicate field `requested`") }
+                requested = .Some(read_str_proto(mut r)?)
+            },
+            "resolved" => {
+                if resolved is .Some(_) { fail zonda.proto.proto_malformed(.Data, "duplicate field `resolved`") }
+                resolved = .Some(read_str_proto(mut r)?)
+            },
+            "overflow_x_px" => {
+                if overflow_x_px is .Some(_) { fail zonda.proto.proto_malformed(.Data, "duplicate field `overflow_x_px`") }
+                overflow_x_px = .Some(read_f32_proto(mut r)?)
+            },
+            "overflow_y_px" => {
+                if overflow_y_px is .Some(_) { fail zonda.proto.proto_malformed(.Data, "duplicate field `overflow_y_px`") }
+                overflow_y_px = .Some(read_f32_proto(mut r)?)
+            },
+            "edge" => {
+                if edge is .Some(_) { fail zonda.proto.proto_malformed(.Data, "duplicate field `edge`") }
+                edge = .Some(parse_canvas_edge(read_str_proto(mut r)?)?)
+            },
+            "overshoot_px" => {
+                if overshoot_px is .Some(_) { fail zonda.proto.proto_malformed(.Data, "duplicate field `overshoot_px`") }
+                overshoot_px = .Some(read_f32_proto(mut r)?)
+            },
+            "zone_kind" => {
+                if zone_kind is .Some(_) { fail zonda.proto.proto_malformed(.Data, "duplicate field `zone_kind`") }
+                zone_kind = .Some(parse_safe_zone_kind(read_str_proto(mut r)?)?)
+            },
+            "overlap_px" => {
+                if overlap_px is .Some(_) { fail zonda.proto.proto_malformed(.Data, "duplicate field `overlap_px`") }
+                overlap_px = .Some(read_f32_proto(mut r)?)
+            },
+            "other_layer_id" => {
+                if other_layer_id is .Some(_) { fail zonda.proto.proto_malformed(.Data, "duplicate field `other_layer_id`") }
+                other_layer_id = .Some(read_str_proto(mut r)?)
+            },
+            "overlap_area_px" => {
+                if overlap_area_px is .Some(_) { fail zonda.proto.proto_malformed(.Data, "duplicate field `overlap_area_px`") }
+                overlap_area_px = .Some(read_f32_proto(mut r)?)
+            },
+            "overlap_ratio" => {
+                if overlap_ratio is .Some(_) { fail zonda.proto.proto_malformed(.Data, "duplicate field `overlap_ratio`") }
+                overlap_ratio = .Some(read_f32_proto(mut r)?)
+            },
+            _ => fail zonda.proto.proto_malformed(.Data, "unknown field `$key`"),
+        }
+    }
+
+    let .Some(k) = kind else { fail zonda.proto.proto_malformed(.Data, "missing field `kind`") }
+    match k {
+        "font_fallback" => {
+            if overflow_x_px is .Some(_) || overflow_y_px is .Some(_) || edge is .Some(_)
+                || overshoot_px is .Some(_) || zone_kind is .Some(_) || overlap_px is .Some(_)
+                || other_layer_id is .Some(_) || overlap_area_px is .Some(_) || overlap_ratio is .Some(_)
+            {
+                fail zonda.proto.proto_malformed(.Data, "unknown field for `font_fallback`")
+            }
+            let .Some(lid) = layer_id else { fail zonda.proto.proto_malformed(.Data, "missing field `layer_id`") }
+            let .Some(req) = requested else { fail zonda.proto.proto_malformed(.Data, "missing field `requested`") }
+            let .Some(res) = resolved else { fail zonda.proto.proto_malformed(.Data, "missing field `resolved`") }
+            .FontFallback { layer_id: move lid, requested: move req, resolved: move res }
+        },
+        "text_overflow" => {
+            if requested is .Some(_) || resolved is .Some(_) || edge is .Some(_)
+                || overshoot_px is .Some(_) || zone_kind is .Some(_) || overlap_px is .Some(_)
+                || other_layer_id is .Some(_) || overlap_area_px is .Some(_) || overlap_ratio is .Some(_)
+            {
+                fail zonda.proto.proto_malformed(.Data, "unknown field for `text_overflow`")
+            }
+            let .Some(lid) = layer_id else { fail zonda.proto.proto_malformed(.Data, "missing field `layer_id`") }
+            let .Some(ox) = overflow_x_px else { fail zonda.proto.proto_malformed(.Data, "missing field `overflow_x_px`") }
+            let .Some(oy) = overflow_y_px else { fail zonda.proto.proto_malformed(.Data, "missing field `overflow_y_px`") }
+            .TextOverflow { layer_id: move lid, overflow_x_px: ox, overflow_y_px: oy }
+        },
+        "out_of_bounds" => {
+            if requested is .Some(_) || resolved is .Some(_) || overflow_x_px is .Some(_)
+                || overflow_y_px is .Some(_) || zone_kind is .Some(_) || overlap_px is .Some(_)
+                || other_layer_id is .Some(_) || overlap_area_px is .Some(_) || overlap_ratio is .Some(_)
+            {
+                fail zonda.proto.proto_malformed(.Data, "unknown field for `out_of_bounds`")
+            }
+            let .Some(lid) = layer_id else { fail zonda.proto.proto_malformed(.Data, "missing field `layer_id`") }
+            let .Some(ev) = edge else { fail zonda.proto.proto_malformed(.Data, "missing field `edge`") }
+            let .Some(ov) = overshoot_px else { fail zonda.proto.proto_malformed(.Data, "missing field `overshoot_px`") }
+            .OutOfBounds { layer_id: move lid, edge: ev, overshoot_px: ov }
+        },
+        "safe_zone_violation" => {
+            if requested is .Some(_) || resolved is .Some(_) || overflow_x_px is .Some(_)
+                || overflow_y_px is .Some(_) || edge is .Some(_) || overshoot_px is .Some(_)
+                || other_layer_id is .Some(_) || overlap_area_px is .Some(_) || overlap_ratio is .Some(_)
+            {
+                fail zonda.proto.proto_malformed(.Data, "unknown field for `safe_zone_violation`")
+            }
+            let .Some(lid) = layer_id else { fail zonda.proto.proto_malformed(.Data, "missing field `layer_id`") }
+            let .Some(zk) = zone_kind else { fail zonda.proto.proto_malformed(.Data, "missing field `zone_kind`") }
+            let .Some(op) = overlap_px else { fail zonda.proto.proto_malformed(.Data, "missing field `overlap_px`") }
+            .SafeZoneViolation { layer_id: move lid, zone_kind: zk, overlap_px: op }
+        },
+        "text_shape_collision" => {
+            if requested is .Some(_) || resolved is .Some(_) || overflow_x_px is .Some(_)
+                || overflow_y_px is .Some(_) || edge is .Some(_) || overshoot_px is .Some(_)
+                || zone_kind is .Some(_) || overlap_px is .Some(_)
+            {
+                fail zonda.proto.proto_malformed(.Data, "unknown field for `text_shape_collision`")
+            }
+            let .Some(lid) = layer_id else { fail zonda.proto.proto_malformed(.Data, "missing field `layer_id`") }
+            let .Some(olid) = other_layer_id else { fail zonda.proto.proto_malformed(.Data, "missing field `other_layer_id`") }
+            let .Some(oa) = overlap_area_px else { fail zonda.proto.proto_malformed(.Data, "missing field `overlap_area_px`") }
+            let .Some(or) = overlap_ratio else { fail zonda.proto.proto_malformed(.Data, "missing field `overlap_ratio`") }
+            .TextShapeCollision {
+                layer_id: move lid,
+                other_layer_id: move olid,
+                overlap_area_px: oa,
+                overlap_ratio: or,
+            }
+        },
+        _ => fail zonda.proto.proto_malformed(.Data, "unknown LayoutDiagnostic variant `$k`"),
+    }
+}
+
+/// Bounded, deterministic report of layout diagnostics for a single evaluated Page or timed frame.
+@derive(Eq, Show)
+pub struct LayoutDiagnosticReport {
+    pub canvas_width: u32
+    pub canvas_height: u32
+    pub diagnostics: Vec<LayoutDiagnostic>
+    pub truncated: bool
+    pub total_count: u64
+}
+
+/// Validates canvas bounds, bounded diagnostic counts, truncation consistency, and every item.
+pub fn LayoutDiagnosticReport.validate(r: LayoutDiagnosticReport) fails { zonda.proto.ProtoError } {
+    if r.canvas_width == 0
+        || r.canvas_height == 0
+        || r.canvas_width > zonda.doc.MAX_CANVAS_DIMENSION
+        || r.canvas_height > zonda.doc.MAX_CANVAS_DIMENSION
+    {
+        fail .InvalidField {
+            field: "layout_diagnostic_report.canvas",
+            reason: "canvas dimensions must be within 1..=MAX_CANVAS_DIMENSION",
+        }
+    }
+    if r.diagnostics.len() > MAX_LAYOUT_DIAGNOSTICS {
+        fail .InvalidField {
+            field: "layout_diagnostic_report.diagnostics",
+            reason: "diagnostics exceed MAX_LAYOUT_DIAGNOSTICS",
+        }
+    }
+    if r.truncated {
+        if r.total_count < r.diagnostics.len() {
+            fail .InvalidField {
+                field: "layout_diagnostic_report.total_count",
+                reason: "truncated report must have total_count >= diagnostics.len()",
+            }
+        }
+    } else if r.total_count != r.diagnostics.len() {
+        fail .InvalidField {
+            field: "layout_diagnostic_report.total_count",
+            reason: "non-truncated report must have total_count == diagnostics.len()",
+        }
+    }
+    for diag in r.diagnostics {
+        diag.validate()?
+    }
+}
+
+/// Returns `true` when at least one layout diagnostic was detected.
+pub fn LayoutDiagnosticReport.has_errors(r: LayoutDiagnosticReport) -> bool {
+    !r.diagnostics.is_empty()
+}
+
+pub fn LayoutDiagnosticReport.to_json_str(r: LayoutDiagnosticReport) -> str {
+    let w = std.json.Writer.new()
+    write_layout_diagnostic_report(r, mut w)
+    w.finish()
+}
+
+pub fn LayoutDiagnosticReport.from_json_str(input: str) -> LayoutDiagnosticReport fails { zonda.proto.ProtoError } {
+    let r = zonda.doc.JsonReader.new(input)
+    let report = decode_layout_diagnostic_report(mut r)?
+    expect_eof_proto(mut r)?
+    report
+}
+
+pub fn write_layout_diagnostic_report(r: LayoutDiagnosticReport, mut w: std.json.Writer) {
+    w.begin_object()
+    w.field_u64("canvas_width", r.canvas_width.to_u64())
+    w.field_u64("canvas_height", r.canvas_height.to_u64())
+    w.key("diagnostics")
+    w.begin_array()
+    for diag in r.diagnostics {
+        write_layout_diagnostic(diag, mut w)
+    }
+    w.end_array()
+    w.field_bool("truncated", r.truncated)
+    w.field_u64("total_count", r.total_count)
+    w.end_object()
+}
+
+pub fn decode_layout_diagnostic_report(mut r: zonda.doc.JsonReader) -> LayoutDiagnosticReport fails { zonda.proto.ProtoError } {
+    begin_object_proto(mut r)?
+    let canvas_width: Option<u32> = .None
+    let canvas_height: Option<u32> = .None
+    let diagnostics: Option<Vec<LayoutDiagnostic>> = .None
+    let truncated: Option<bool> = .None
+    let total_count: Option<u64> = .None
+    let first = true
+    while next_key_proto(mut r, first)? is .Some(key) {
+        first = false
+        match key {
+            "canvas_width" => {
+                if canvas_width is .Some(_) { fail zonda.proto.proto_malformed(.Data, "duplicate field `canvas_width`") }
+                canvas_width = .Some(read_u32_proto(mut r)?)
+            },
+            "canvas_height" => {
+                if canvas_height is .Some(_) { fail zonda.proto.proto_malformed(.Data, "duplicate field `canvas_height`") }
+                canvas_height = .Some(read_u32_proto(mut r)?)
+            },
+            "diagnostics" => {
+                if diagnostics is .Some(_) { fail zonda.proto.proto_malformed(.Data, "duplicate field `diagnostics`") }
+                begin_array_proto(mut r)?
+                let items: Vec<LayoutDiagnostic> = []
+                let elem_first = true
+                while next_element_proto(mut r, elem_first)? {
+                    elem_first = false
+                    items.push(decode_layout_diagnostic(mut r)?)
+                }
+                diagnostics = .Some(move items)
+            },
+            "truncated" => {
+                if truncated is .Some(_) { fail zonda.proto.proto_malformed(.Data, "duplicate field `truncated`") }
+                truncated = .Some(read_bool_proto(mut r)?)
+            },
+            "total_count" => {
+                if total_count is .Some(_) { fail zonda.proto.proto_malformed(.Data, "duplicate field `total_count`") }
+                total_count = .Some(read_u64_proto(mut r)?)
+            },
+            _ => fail zonda.proto.proto_malformed(.Data, "unknown field `$key`"),
+        }
+    }
+    let .Some(cw) = canvas_width else { fail zonda.proto.proto_malformed(.Data, "missing field `canvas_width`") }
+    let .Some(ch) = canvas_height else { fail zonda.proto.proto_malformed(.Data, "missing field `canvas_height`") }
+    let .Some(diags) = diagnostics else { fail zonda.proto.proto_malformed(.Data, "missing field `diagnostics`") }
+    let .Some(trunc) = truncated else { fail zonda.proto.proto_malformed(.Data, "missing field `truncated`") }
+    let .Some(tc) = total_count else { fail zonda.proto.proto_malformed(.Data, "missing field `total_count`") }
+    LayoutDiagnosticReport {
+        canvas_width: cw,
+        canvas_height: ch,
+        diagnostics: move diags,
+        truncated: trunc,
+        total_count: tc,
+    }
+}
+
+/// Configuration controlling safe-zone checks, proportional safe text margin, overlap threshold,
+/// and diagnostic count cap.
+@derive(Copy, Eq, Show)
+pub struct LayoutDiagnosticsConfig {
+    pub safe_zones: Option<SafeZoneBounds> = .None
+    pub text_safe_margin_ratio: f32 = DEFAULT_TEXT_SAFE_MARGIN_RATIO
+    pub collision_overlap_ratio: f32 = DEFAULT_COLLISION_OVERLAP_RATIO
+    pub max_diagnostics: u64 = MAX_LAYOUT_DIAGNOSTICS
+}
+
+pub fn LayoutDiagnosticsConfig.default() -> LayoutDiagnosticsConfig {
+    LayoutDiagnosticsConfig {}
+}
+
+/// Validates every threshold and bound in this configuration.
+pub fn LayoutDiagnosticsConfig.validate(c: LayoutDiagnosticsConfig) fails { zonda.proto.ProtoError } {
+    if c.safe_zones is .Some(zones) {
+        zones.validate()?
+    }
+    if !std.f32.is_finite(c.text_safe_margin_ratio)
+        || c.text_safe_margin_ratio < 0.0f32
+        || c.text_safe_margin_ratio >= 0.5f32
+    {
+        fail .InvalidField {
+            field: "layout_diagnostics_config.text_safe_margin_ratio",
+            reason: "text_safe_margin_ratio must be finite and within [0.0, 0.5)",
+        }
+    }
+    if !std.f32.is_finite(c.collision_overlap_ratio)
+        || c.collision_overlap_ratio <= 0.0f32
+        || c.collision_overlap_ratio > 1.0f32
+    {
+        fail .InvalidField {
+            field: "layout_diagnostics_config.collision_overlap_ratio",
+            reason: "collision_overlap_ratio must be finite and within (0.0, 1.0]",
+        }
+    }
+    if c.max_diagnostics == 0 || c.max_diagnostics > MAX_LAYOUT_DIAGNOSTICS {
+        fail .InvalidField {
+            field: "layout_diagnostics_config.max_diagnostics",
+            reason: "max_diagnostics must be within 1..=MAX_LAYOUT_DIAGNOSTICS",
+        }
+    }
+}
+
+priv fn validate_diag_layer_id(id: str, field: str) fails { zonda.proto.ProtoError } {
+    if id.len() > MAX_DIAG_LAYER_ID_BYTES || id.contains("..") {
+        fail .InvalidField {
+            field: field.clone(),
+            reason: "layer_id must be a valid bounded identifier without path traversal",
+        }
+    }
+    try { zonda.doc.validate_identifier(id, field)? } catch {
+        _ => fail .InvalidField {
+            field: field.clone(),
+            reason: "layer_id must be a valid bounded identifier without path traversal",
+        },
+    }
+}
+
+// --- Thin ProtoError-mapping wrappers around `zonda.doc.JsonReader` ---
+
+priv fn begin_object_proto(mut r: zonda.doc.JsonReader) fails { zonda.proto.ProtoError } {
+    try { r.begin_object()? } catch { e => fail zonda.proto.map_reader_doc_err(e) }
+}
+
+priv fn next_key_proto(mut r: zonda.doc.JsonReader, first: bool) -> Option<str> fails { zonda.proto.ProtoError } {
+    try { r.next_key(first)? } catch { e => fail zonda.proto.map_reader_doc_err(e) }
+}
+
+priv fn begin_array_proto(mut r: zonda.doc.JsonReader) fails { zonda.proto.ProtoError } {
+    try { r.begin_array()? } catch { e => fail zonda.proto.map_reader_doc_err(e) }
+}
+
+priv fn next_element_proto(mut r: zonda.doc.JsonReader, first: bool) -> bool fails { zonda.proto.ProtoError } {
+    try { r.next_elem(first)? } catch { e => fail zonda.proto.map_reader_doc_err(e) }
+}
+
+priv fn read_str_proto(mut r: zonda.doc.JsonReader) -> str fails { zonda.proto.ProtoError } {
+    try { r.read_str()? } catch { e => fail zonda.proto.map_reader_doc_err(e) }
+}
+
+priv fn read_bool_proto(mut r: zonda.doc.JsonReader) -> bool fails { zonda.proto.ProtoError } {
+    try { r.read_bool()? } catch { e => fail zonda.proto.map_reader_doc_err(e) }
+}
+
+priv fn read_f32_proto(mut r: zonda.doc.JsonReader) -> f32 fails { zonda.proto.ProtoError } {
+    try { r.read_f32()? } catch { e => fail zonda.proto.map_reader_doc_err(e) }
+}
+
+priv fn read_u64_proto(mut r: zonda.doc.JsonReader) -> u64 fails { zonda.proto.ProtoError } {
+    try { r.read_u64()? } catch { e => fail zonda.proto.map_reader_doc_err(e) }
+}
+
+priv fn read_u32_proto(mut r: zonda.doc.JsonReader) -> u32 fails { zonda.proto.ProtoError } {
+    try { r.read_u32()? } catch { e => fail zonda.proto.map_reader_doc_err(e) }
+}
+
+priv fn expect_eof_proto(mut r: zonda.doc.JsonReader) fails { zonda.proto.ProtoError } {
+    try { r.expect_eof()? } catch { e => fail zonda.proto.map_reader_doc_err(e) }
+}

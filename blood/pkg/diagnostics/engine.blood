@@ -1,0 +1,1205 @@
+// Pure deterministic layout diagnostics engine for static `EvaluatedScene` and timed
+// `EvaluatedFrame` layers, ported from `crates/zonda-proto/src/layout_diagnostics.rs`.
+namespace zonda.diagnostics
+
+priv const DIAGNOSTIC_PIXEL_EPSILON: f32 = 1e-3f32
+priv const FULL_BLEED_AREA_RATIO: f64 = 0.95
+priv const MIN_COLLISION_AREA_PX: f64 = 1.0
+priv const DIRECT_COLLISION_THRESHOLD: u64 = 256
+priv const MAX_COLLISION_PAIR_CHECKS: u64 = 65_536
+priv const MAX_TEXT_LINES: u64 = 2_048
+
+/// Purely evaluates deterministic layout diagnostics for a static `EvaluatedScene` using an
+/// injected `measure_text` callback.
+pub fn evaluate_scene_layout_diagnostics(
+    scene: zonda.doc.EvaluatedScene,
+    config: LayoutDiagnosticsConfig,
+    measure_text: |str, str, zonda.doc.TextStyle| -> [f32; 2] fails E,
+) -> LayoutDiagnosticReport fails { zonda.proto.ProtoError, E } {
+    evaluate_layers_layout_diagnostics(
+        scene.canvas_width,
+        scene.canvas_height,
+        scene.layers,
+        config,
+        false,
+        { text, language, style => zonda.doc.TextMeasurement.from(measure_text(text, language, style)?) },
+        { _cap => zonda.doc.TextMeasurement.from([1.0f32, 1.0f32]) },
+    )?
+}
+
+/// Purely evaluates deterministic layout diagnostics for a static `EvaluatedScene` using
+/// dedicated `measure_text` and `measure_caption` callbacks.
+pub fn evaluate_scene_layout_diagnostics_with_captions(
+    scene: zonda.doc.EvaluatedScene,
+    config: LayoutDiagnosticsConfig,
+    measure_text: |str, str, zonda.doc.TextStyle| -> zonda.doc.TextMeasurement fails E,
+    measure_caption: |zonda.doc.EvaluatedCaptionLayer| -> zonda.doc.TextMeasurement fails E,
+) -> LayoutDiagnosticReport fails { zonda.proto.ProtoError, E } {
+    evaluate_layers_layout_diagnostics(
+        scene.canvas_width,
+        scene.canvas_height,
+        scene.layers,
+        config,
+        true,
+        measure_text,
+        measure_caption,
+    )?
+}
+
+/// Purely evaluates deterministic layout diagnostics for a static or timed `EvaluatedFrame`
+/// using an injected `measure_text` callback.
+pub fn evaluate_frame_layout_diagnostics(
+    frame: zonda.doc.EvaluatedFrame,
+    config: LayoutDiagnosticsConfig,
+    measure_text: |str, str, zonda.doc.TextStyle| -> [f32; 2] fails E,
+) -> LayoutDiagnosticReport fails { zonda.proto.ProtoError, E } {
+    evaluate_layers_layout_diagnostics(
+        frame.canvas_width,
+        frame.canvas_height,
+        frame.layers,
+        config,
+        false,
+        { text, language, style => zonda.doc.TextMeasurement.from(measure_text(text, language, style)?) },
+        { _cap => zonda.doc.TextMeasurement.from([1.0f32, 1.0f32]) },
+    )?
+}
+
+/// Purely evaluates deterministic layout diagnostics for a static or timed `EvaluatedFrame`
+/// using dedicated `measure_text` and `measure_caption` callbacks so per-word animated caption
+/// `scale` and `font_weight` shaping matches the renderer exactly.
+pub fn evaluate_frame_layout_diagnostics_with_captions(
+    frame: zonda.doc.EvaluatedFrame,
+    config: LayoutDiagnosticsConfig,
+    measure_text: |str, str, zonda.doc.TextStyle| -> zonda.doc.TextMeasurement fails E,
+    measure_caption: |zonda.doc.EvaluatedCaptionLayer| -> zonda.doc.TextMeasurement fails E,
+) -> LayoutDiagnosticReport fails { zonda.proto.ProtoError, E } {
+    evaluate_layers_layout_diagnostics(
+        frame.canvas_width,
+        frame.canvas_height,
+        frame.layers,
+        config,
+        true,
+        measure_text,
+        measure_caption,
+    )?
+}
+
+@derive(Copy, Eq, Show)
+priv struct Aabb {
+    min_x: f64
+    min_y: f64
+    max_x: f64
+    max_y: f64
+}
+
+priv fn Aabb.width(a: Aabb) -> f64 {
+    max_f64(a.max_x - a.min_x, 0.0)
+}
+
+priv fn Aabb.height(a: Aabb) -> f64 {
+    max_f64(a.max_y - a.min_y, 0.0)
+}
+
+priv fn Aabb.area(a: Aabb) -> f64 {
+    a.width() * a.height()
+}
+
+priv struct MeasuredTextBox {
+    layer_id: str
+    aabb: Aabb
+    transition_group: Option<u64>
+}
+
+priv struct DiagnosticCollector {
+    diagnostics: Vec<LayoutDiagnostic>
+    max_diagnostics: u64
+    total_count: u64
+    truncated: bool
+}
+
+priv fn DiagnosticCollector.new(max_diagnostics: u64) -> DiagnosticCollector {
+    let cap = if max_diagnostics < MAX_LAYOUT_DIAGNOSTICS { max_diagnostics } else { MAX_LAYOUT_DIAGNOSTICS }
+    DiagnosticCollector {
+        diagnostics: Vec.with_capacity(cap),
+        max_diagnostics,
+        total_count: 0,
+        truncated: false,
+    }
+}
+
+priv fn DiagnosticCollector.push(mut c: DiagnosticCollector, move diag: LayoutDiagnostic) {
+    c.total_count = std.u64.saturating_add(c.total_count, 1)
+    if c.diagnostics.len() < c.max_diagnostics {
+        c.diagnostics.push(move diag)
+    } else {
+        c.truncated = true
+    }
+}
+
+priv fn DiagnosticCollector.mark_truncated(mut c: DiagnosticCollector) {
+    c.truncated = true
+}
+
+priv fn DiagnosticCollector.is_truncated(c: DiagnosticCollector) -> bool {
+    c.truncated || c.total_count > c.max_diagnostics
+}
+
+priv struct EvalState {
+    canvas_w: f64
+    canvas_h: f64
+    config: LayoutDiagnosticsConfig
+    collector: DiagnosticCollector
+    text_boxes: Vec<MeasuredTextBox>
+}
+
+priv fn evaluate_layers_layout_diagnostics(
+    canvas_width: u32,
+    canvas_height: u32,
+    layers: Vec<zonda.doc.EvaluatedLayer>,
+    config: LayoutDiagnosticsConfig,
+    has_caption_measurer: bool,
+    measure_text: |str, str, zonda.doc.TextStyle| -> zonda.doc.TextMeasurement fails E,
+    measure_caption: |zonda.doc.EvaluatedCaptionLayer| -> zonda.doc.TextMeasurement fails E,
+) -> LayoutDiagnosticReport fails { zonda.proto.ProtoError, E } {
+    config.validate()?
+    if canvas_width == 0
+        || canvas_height == 0
+        || canvas_width > zonda.doc.MAX_CANVAS_DIMENSION
+        || canvas_height > zonda.doc.MAX_CANVAS_DIMENSION
+    {
+        fail .InvalidField {
+            field: "layout_diagnostics.canvas",
+            reason: "canvas dimensions must be within 1..=MAX_CANVAS_DIMENSION",
+        }
+    }
+
+    let state = EvalState {
+        canvas_w: canvas_width.to_f64(),
+        canvas_h: canvas_height.to_f64(),
+        config,
+        collector: DiagnosticCollector.new(config.max_diagnostics),
+        text_boxes: [],
+    }
+    let next_transition_group: u64 = 0
+
+    for layer in layers {
+        match layer {
+            .Audio(_) => {},
+            .Image(img) => {
+                evaluate_image_layer(img, mut state)?
+            },
+            .Video(vid) => {
+                evaluate_video_layer(vid, mut state)?
+            },
+            .Text(txt) => {
+                evaluate_text_layer(txt, mut state, .None, measure_text)?
+            },
+            .Caption(cap) => {
+                evaluate_caption_layer(cap, mut state, .None, has_caption_measurer, measure_text, measure_caption)?
+            },
+            .Shape(shp) => {
+                evaluate_shape_layer(shp, mut state)?
+            },
+            .Filtered(filtered) => {
+                evaluate_visual_source(filtered.source, mut state, .None, has_caption_measurer, measure_text, measure_caption)?
+            },
+            .Transition(tr) => {
+                let group = next_transition_group
+                next_transition_group = std.u64.saturating_add(next_transition_group, 1)
+                evaluate_visual_source(tr.from.source, mut state, .Some(group), has_caption_measurer, measure_text, measure_caption)?
+                evaluate_visual_source(tr.to.source, mut state, .Some(group), has_caption_measurer, measure_text, measure_caption)?
+            },
+        }
+    }
+
+    // Bounded pairwise text-vs-text substantial overlap heuristic.
+    detect_text_shape_collisions(state.text_boxes, state.config, mut state.collector)
+
+    let truncated = state.collector.is_truncated()
+    let total_count = state.collector.total_count
+    let report = LayoutDiagnosticReport {
+        canvas_width,
+        canvas_height,
+        diagnostics: move state.collector.diagnostics,
+        truncated,
+        total_count,
+    }
+    report.validate()?
+    report
+}
+
+priv fn check_text_box_pair_collision(
+    first: MeasuredTextBox,
+    second: MeasuredTextBox,
+    config: LayoutDiagnosticsConfig,
+    mut collector: DiagnosticCollector,
+) {
+    if first.layer_id == second.layer_id {
+        return
+    }
+    if first.transition_group is .Some(ga) && second.transition_group is .Some(gb) && ga == gb {
+        return
+    }
+    let ix0 = max_f64(first.aabb.min_x, second.aabb.min_x)
+    let iy0 = max_f64(first.aabb.min_y, second.aabb.min_y)
+    let ix1 = min_f64(first.aabb.max_x, second.aabb.max_x)
+    let iy1 = min_f64(first.aabb.max_y, second.aabb.max_y)
+    let iw = max_f64(ix1 - ix0, 0.0)
+    let ih = max_f64(iy1 - iy0, 0.0)
+    let overlap_area = iw * ih
+    let min_area = min_f64(first.aabb.area(), second.aabb.area())
+    if overlap_area <= MIN_COLLISION_AREA_PX || min_area <= 0.0 {
+        return
+    }
+    let ratio = clamp_f64(overlap_area / min_area, 0.0, 1.0)
+    if ratio + 1e-6 >= config.collision_overlap_ratio.to_f64() {
+        let area_f32 = clean_positive(overlap_area)
+        let ratio_f32 = clamp_f32(ratio.to_f32(), std.f32.MIN_POSITIVE, 1.0f32)
+        if area_f32 > 0.0f32 && std.f32.is_finite(ratio_f32) {
+            collector.push(.TextShapeCollision {
+                layer_id: first.layer_id.clone(),
+                other_layer_id: second.layer_id.clone(),
+                overlap_area_px: area_f32,
+                overlap_ratio: ratio_f32,
+            })
+        }
+    }
+}
+
+priv fn detect_text_shape_collisions(
+    text_boxes: Vec<MeasuredTextBox>,
+    config: LayoutDiagnosticsConfig,
+    mut collector: DiagnosticCollector,
+) {
+    let n = text_boxes.len()
+    if n < 2 || collector.is_truncated() {
+        return
+    }
+
+    if n <= DIRECT_COLLISION_THRESHOLD {
+        for i in 0..n {
+            let a = text_boxes[i]
+            for j in (i + 1)..n {
+                check_text_box_pair_collision(a, text_boxes[j], config, mut collector)
+                if collector.is_truncated() {
+                    return
+                }
+            }
+        }
+        return
+    }
+
+    // For large untrusted scenes, sweep-and-prune along the axis with lower average normalized
+    // box density and enforce a hard pairwise check budget so crafted inputs cannot cause O(N^2)
+    // CPU blowups.
+    let min_x = std.f64.INFINITY
+    let max_x = std.f64.NEG_INFINITY
+    let min_y = std.f64.INFINITY
+    let max_y = std.f64.NEG_INFINITY
+    let sum_w = 0.0
+    let sum_h = 0.0
+    for b in text_boxes {
+        min_x = min_f64(min_x, b.aabb.min_x)
+        max_x = max_f64(max_x, b.aabb.max_x)
+        min_y = min_f64(min_y, b.aabb.min_y)
+        max_y = max_f64(max_y, b.aabb.max_y)
+        sum_w = sum_w + b.aabb.width()
+        sum_h = sum_h + b.aabb.height()
+    }
+    let span_x = max_f64(max_x - min_x, 1.0)
+    let span_y = max_f64(max_y - min_y, 1.0)
+    let sweep_y = (sum_h / span_y) < (sum_w / span_x)
+
+    let order: Vec<u64> = Vec.with_capacity(n)
+    for i in 0..n {
+        order.push(i)
+    }
+    order.sort_by { ia, ib =>
+        let ka = if sweep_y { text_boxes[ia].aabb.min_y } else { text_boxes[ia].aabb.min_x }
+        let kb = if sweep_y { text_boxes[ib].aabb.min_y } else { text_boxes[ib].aabb.min_x }
+        let ord = total_cmp_f64(ka, kb)
+        if ord is .Equal {
+            cmp_u64(ia, ib)
+        } else {
+            ord
+        }
+    }
+
+    let pair_checks: u64 = 0
+    for pos in 0..n {
+        let idx_a = order[pos]
+        let a = text_boxes[idx_a]
+        let a_end = if sweep_y { a.aabb.max_y } else { a.aabb.max_x }
+        for pos_b in (pos + 1)..n {
+            let idx_b = order[pos_b]
+            let b = text_boxes[idx_b]
+            let b_start = if sweep_y { b.aabb.min_y } else { b.aabb.min_x }
+            if b_start >= a_end {
+                break
+            }
+            if pair_checks >= MAX_COLLISION_PAIR_CHECKS {
+                collector.mark_truncated()
+                return
+            }
+            pair_checks = std.u64.saturating_add(pair_checks, 1)
+            if idx_a < idx_b {
+                check_text_box_pair_collision(a, b, config, mut collector)
+            } else {
+                check_text_box_pair_collision(b, a, config, mut collector)
+            }
+            if collector.is_truncated() {
+                return
+            }
+        }
+    }
+}
+
+priv fn evaluate_visual_source(
+    source: zonda.doc.EvaluatedVisualSource,
+    mut state: EvalState,
+    transition_group: Option<u64>,
+    has_caption_measurer: bool,
+    measure_text: |str, str, zonda.doc.TextStyle| -> zonda.doc.TextMeasurement fails E,
+    measure_caption: |zonda.doc.EvaluatedCaptionLayer| -> zonda.doc.TextMeasurement fails E,
+) fails { zonda.proto.ProtoError, E } {
+    match source {
+        .Image(img) => evaluate_image_layer(img, mut state)?,
+        .Video(vid) => evaluate_video_layer(vid, mut state)?,
+        .Text(txt) => evaluate_text_layer(txt, mut state, transition_group, measure_text)?,
+        .Caption(cap) => evaluate_caption_layer(cap, mut state, transition_group, has_caption_measurer, measure_text, measure_caption)?,
+        .Shape(shp) => evaluate_shape_layer(shp, mut state)?,
+    }
+}
+
+priv fn evaluate_shape_layer(
+    shp: zonda.doc.EvaluatedShapeLayer,
+    mut state: EvalState,
+) fails { zonda.proto.ProtoError } {
+    if !is_visible_opacity(shp.opacity)? {
+        return
+    }
+    validate_diag_layer_id(shp.layer_id, "shape_layer.layer_id")?
+    try { shp.shape.geometry.validate()? } catch {
+        _ => fail .InvalidField {
+            field: "shape_layer.geometry",
+            reason: "shape geometry must be finite, positive, and within canvas bounds",
+        },
+    }
+    if shp.shape.stroke is .Some(stroke) {
+        try { stroke.validate()? } catch {
+            _ => fail .InvalidField {
+                field: "shape_layer.stroke",
+                reason: "shape stroke must have a finite, positive, and bounded width and a valid color",
+            },
+        }
+    }
+    // A horizontal or vertical Line without a stroke has no height or no width.
+    let painted = shp.shape.painted_size()
+    let aabb = compute_rect_aabb(centered_rect(painted[0], painted[1]), shp.transform)?
+    push_out_of_bounds(shp.layer_id, aabb, mut state)
+    push_foreground_safe_zone(shp.layer_id, aabb, mut state)
+}
+
+priv fn evaluate_image_layer(
+    img: zonda.doc.EvaluatedImageLayer,
+    mut state: EvalState,
+) fails { zonda.proto.ProtoError } {
+    if !is_visible_opacity(img.opacity)? {
+        return
+    }
+    validate_diag_layer_id(img.layer_id, "image_layer.layer_id")?
+    if img.source_width == 0 || img.source_height == 0 {
+        fail .InvalidField {
+            field: "image_layer.dimensions",
+            reason: "image layer dimensions must be strictly positive",
+        }
+    }
+    let aabb = compute_layer_aabb(
+        [img.source_width.to_f32(), img.source_height.to_f32()],
+        img.transform,
+    )?
+    push_out_of_bounds(img.layer_id, aabb, mut state)
+    push_foreground_safe_zone(img.layer_id, aabb, mut state)
+}
+
+priv fn evaluate_video_layer(
+    vid: zonda.doc.EvaluatedVideoLayer,
+    mut state: EvalState,
+) fails { zonda.proto.ProtoError } {
+    if !is_visible_opacity(vid.opacity)? {
+        return
+    }
+    validate_diag_layer_id(vid.clip_id, "video_layer.clip_id")?
+    if vid.source_width == 0 || vid.source_height == 0 {
+        fail .InvalidField {
+            field: "video_layer.dimensions",
+            reason: "video layer dimensions must be strictly positive",
+        }
+    }
+    let aabb = compute_layer_aabb(
+        [vid.source_width.to_f32(), vid.source_height.to_f32()],
+        vid.transform,
+    )?
+    push_out_of_bounds(vid.clip_id, aabb, mut state)
+    push_foreground_safe_zone(vid.clip_id, aabb, mut state)
+}
+
+priv fn evaluate_text_layer(
+    txt: zonda.doc.EvaluatedTextLayer,
+    mut state: EvalState,
+    transition_group: Option<u64>,
+    measure_text: |str, str, zonda.doc.TextStyle| -> zonda.doc.TextMeasurement fails E,
+) fails { zonda.proto.ProtoError, E } {
+    if !is_visible_opacity(txt.opacity)? {
+        return
+    }
+    if zonda.doc.is_blank(txt.text) {
+        return
+    }
+    validate_diag_layer_id(txt.layer_id, "text_layer.layer_id")?
+    let measured = measure_text(txt.text, txt.language, txt.style)?
+    let mw = measured.size[0]
+    let mh = measured.size[1]
+    validate_measured_size([mw, mh])?
+    push_font_fallback(txt.layer_id, move measured.font_fallback, mut state)
+    let aabb = compute_layer_aabb([mw, mh], txt.transform)?
+
+    push_text_overflow(
+        txt.layer_id,
+        [mw, mh],
+        txt.style.max_width,
+        txt.transform,
+        aabb,
+        mut state,
+    )
+    push_out_of_bounds(txt.layer_id, aabb, mut state)
+    push_title_safe_zone(txt.layer_id, aabb, mut state)
+    if !state.collector.is_truncated() {
+        state.text_boxes.push(MeasuredTextBox {
+            layer_id: txt.layer_id.clone(),
+            aabb,
+            transition_group,
+        })
+    }
+}
+
+priv fn evaluate_caption_layer(
+    cap: zonda.doc.EvaluatedCaptionLayer,
+    mut state: EvalState,
+    transition_group: Option<u64>,
+    has_caption_measurer: bool,
+    measure_text: |str, str, zonda.doc.TextStyle| -> zonda.doc.TextMeasurement fails E,
+    measure_caption: |zonda.doc.EvaluatedCaptionLayer| -> zonda.doc.TextMeasurement fails E,
+) fails { zonda.proto.ProtoError, E } {
+    if !is_visible_opacity(cap.opacity)? {
+        return
+    }
+    if zonda.doc.is_blank(cap.full_text) {
+        return
+    }
+    let layer_id = match cap.active_clip_id {
+        .Some(cid) => cid.clone(),
+        .None => cap.track_id.clone(),
+    }
+    validate_diag_layer_id(layer_id, "caption_layer.layer_id")?
+
+    validate_caption_bounds(cap)?
+    let measured = if has_caption_measurer {
+        measure_caption(cap)?
+    } else {
+        let size = measure_caption_via_text_callback(cap, { t, l, s =>
+            let m = measure_text(t, l, s)?
+            m.size
+        })?
+        zonda.doc.TextMeasurement {
+            size,
+            visual_bounds: cap.estimate_visual_bounds(size),
+            font_fallback: .None,
+        }
+    }
+    let mw = measured.size[0]
+    let mh = measured.size[1]
+    validate_measured_size([mw, mh])?
+    push_font_fallback(layer_id, move measured.font_fallback, mut state)
+
+    // Overflow is about the words. Every other check is about what the viewer sees, which includes
+    // the pill, outline and shadow.
+    let layout_aabb = compute_layer_aabb([mw, mh], cap.transform)?
+    push_text_overflow(
+        layer_id,
+        [mw, mh],
+        cap.max_width,
+        cap.transform,
+        layout_aabb,
+        mut state,
+    )
+    let half_w = 0.5 * mw.to_f64()
+    let half_h = 0.5 * mh.to_f64()
+    let left = measured.visual_bounds[0]
+    let top = measured.visual_bounds[1]
+    let right = measured.visual_bounds[2]
+    let bottom = measured.visual_bounds[3]
+    let aabb = compute_rect_aabb(
+        [
+            left.to_f64() - half_w,
+            top.to_f64() - half_h,
+            right.to_f64() - half_w,
+            bottom.to_f64() - half_h,
+        ],
+        cap.transform,
+    )?
+    push_out_of_bounds(layer_id, aabb, mut state)
+    push_title_safe_zone(layer_id, aabb, mut state)
+    if !state.collector.is_truncated() {
+        state.text_boxes.push(MeasuredTextBox {
+            layer_id: move layer_id,
+            aabb,
+            transition_group,
+        })
+    }
+}
+
+priv fn count_explicit_lines(text: str) -> u64 {
+    if text.is_empty() {
+        return 0
+    }
+    let lines: u64 = 1
+    let n = text.len()
+    let at: u64 = 0
+    while at < n {
+        let dec = std.text.decode_char(text, at)
+        let cp = dec.c
+        at = at + dec.len
+        if cp == 0x000Du32 {
+            if at < n && text.byte(at) == '\n' {
+                at = at + 1
+            }
+            lines = std.u64.saturating_add(lines, 1)
+        } else if cp == 0x000Au32
+            || cp == 0x000Bu32
+            || cp == 0x000Cu32
+            || cp == 0x0085u32
+            || cp == 0x2028u32
+            || cp == 0x2029u32
+        {
+            lines = std.u64.saturating_add(lines, 1)
+        }
+    }
+    lines
+}
+
+priv fn validate_caption_bounds(cap: zonda.doc.EvaluatedCaptionLayer) fails { zonda.proto.ProtoError } {
+    if cap.full_text.len() > zonda.doc.MAX_TEXT_LAYER_BYTES || zonda.doc.contains_nul(cap.full_text) {
+        fail .InvalidField {
+            field: "caption_layer.full_text",
+            reason: "caption text must be within MAX_TEXT_LAYER_BYTES and contain no NUL bytes",
+        }
+    }
+    if count_explicit_lines(cap.full_text) > MAX_TEXT_LINES {
+        fail .InvalidField {
+            field: "caption_layer.full_text",
+            reason: "caption text exceeds maximum supported line count (MAX_TEXT_LINES)",
+        }
+    }
+    try { zonda.doc.validate_bcp47_language_tag(cap.language)? } catch {
+        _ => fail .InvalidField {
+            field: "caption_layer.language",
+            reason: "caption language must be a valid BCP-47 tag",
+        },
+    }
+    if zonda.doc.is_blank(cap.font_family)
+        || cap.font_family.len() > zonda.doc.MAX_FONT_FAMILY_BYTES
+        || zonda.doc.contains_nul(cap.font_family)
+        || zonda.doc.contains_control(cap.font_family)
+    {
+        fail .InvalidField {
+            field: "caption_layer.font_family",
+            reason: "caption font_family is invalid",
+        }
+    }
+    if !std.f32.is_finite(cap.font_size)
+        || cap.font_size < zonda.doc.MIN_FONT_SIZE
+        || cap.font_size > zonda.doc.MAX_FONT_SIZE
+    {
+        fail .InvalidField {
+            field: "caption_layer.font_size",
+            reason: "caption font_size must be finite and within [MIN_FONT_SIZE, MAX_FONT_SIZE]",
+        }
+    }
+    if cap.max_width is .Some(mw) {
+        if !std.f32.is_finite(mw) || mw <= 0.0f32 || mw > zonda.doc.MAX_CANVAS_DIMENSION.to_f32() {
+            fail .InvalidField {
+                field: "caption_layer.max_width",
+                reason: "caption max_width must be finite, positive, and within canvas bounds",
+            }
+        }
+    }
+    if cap.words.len() > zonda.doc.MAX_CAPTION_WORDS_PER_LINE.to_u64() {
+        fail .InvalidField {
+            field: "caption_layer.words",
+            reason: "caption layer exceeds MAX_CAPTION_WORDS_PER_LINE",
+        }
+    }
+}
+
+@derive(Copy)
+priv struct CaptionWrapState {
+    max_line_w: f32
+    total_h: f32
+    cur_line_w: f32
+    cur_line_h: f32
+    pending_gap_w: f32
+    pending_gap_h: f32
+}
+
+priv fn push_caption_span(
+    cap: zonda.doc.EvaluatedCaptionLayer,
+    slice: str,
+    font_size: f32,
+    font_weight: u16,
+    is_word: bool,
+    max_line_limit: Option<f32>,
+    mut ws: CaptionWrapState,
+    measure_text: |str, str, zonda.doc.TextStyle| -> [f32; 2] fails E,
+) fails { zonda.proto.ProtoError, E } {
+    if slice.is_empty() {
+        return
+    }
+    let span_style = zonda.doc.TextStyle {
+        font_family: cap.font_family.clone(),
+        font_size,
+        font_weight,
+        color: cap.base_color,
+        alignment: cap.alignment,
+        max_width: .None,
+    }
+    let segments = split_lf(slice)
+    for line_idx in 0..segments.len() {
+        let segment = segments[line_idx]
+        if line_idx > 0 {
+            ws.max_line_w = max_f32(ws.max_line_w, ws.cur_line_w)
+            ws.total_h = ws.total_h + if ws.cur_line_h > 0.0f32 { ws.cur_line_h } else { cap.font_size }
+            ws.cur_line_w = 0.0f32
+            ws.cur_line_h = 0.0f32
+            ws.pending_gap_w = 0.0f32
+            ws.pending_gap_h = 0.0f32
+        }
+        if segment.is_empty() {
+            continue
+        }
+        if !is_word {
+            let trimmed_end_len = unicode_trim_end_len(segment)
+            let trimmed_end = "${segment[..trimmed_end_len]}"
+            let trailing_ws = "${segment[trimmed_end_len..]}"
+            if !trimmed_end.is_empty() {
+                let sz = measure_text(trimmed_end, cap.language, span_style)?
+                validate_measured_size(sz)?
+                let sw = sz[0]
+                let sh = sz[1]
+                let exceeds = match max_line_limit {
+                    .Some(limit) => ws.cur_line_w + ws.pending_gap_w + sw > limit,
+                    .None => false,
+                }
+                if ws.cur_line_w > 0.0f32 && exceeds {
+                    ws.max_line_w = max_f32(ws.max_line_w, ws.cur_line_w)
+                    ws.total_h = ws.total_h + ws.cur_line_h
+                    let trim_start_off = unicode_trim_start_offset(trimmed_end)
+                    let wrapped = "${trimmed_end[trim_start_off..]}"
+                    let next_w = sw
+                    let next_h = sh
+                    if !wrapped.is_empty() && wrapped.len() < trimmed_end.len() {
+                        let wsz = measure_text(wrapped, cap.language, span_style)?
+                        validate_measured_size(wsz)?
+                        next_w = wsz[0]
+                        next_h = wsz[1]
+                    }
+                    ws.cur_line_w = next_w
+                    ws.cur_line_h = next_h
+                    ws.pending_gap_w = 0.0f32
+                    ws.pending_gap_h = 0.0f32
+                } else {
+                    ws.cur_line_w = ws.cur_line_w + ws.pending_gap_w + sw
+                    ws.cur_line_h = max_f32(max_f32(ws.cur_line_h, ws.pending_gap_h), sh)
+                    ws.pending_gap_w = 0.0f32
+                    ws.pending_gap_h = 0.0f32
+                }
+            }
+            if !trailing_ws.is_empty() {
+                let gsz = measure_text(trailing_ws, cap.language, span_style)?
+                validate_measured_size(gsz)?
+                ws.pending_gap_w = ws.pending_gap_w + gsz[0]
+                ws.pending_gap_h = max_f32(ws.pending_gap_h, gsz[1])
+            }
+            continue
+        }
+        let sz = measure_text(segment, cap.language, span_style)?
+        validate_measured_size(sz)?
+        let sw = sz[0]
+        let sh = sz[1]
+        let exceeds = match max_line_limit {
+            .Some(limit) => ws.cur_line_w + ws.pending_gap_w + sw > limit,
+            .None => false,
+        }
+        if ws.cur_line_w > 0.0f32 && exceeds {
+            ws.max_line_w = max_f32(ws.max_line_w, ws.cur_line_w)
+            ws.total_h = ws.total_h + ws.cur_line_h
+            ws.cur_line_w = sw
+            ws.cur_line_h = sh
+            ws.pending_gap_w = 0.0f32
+            ws.pending_gap_h = 0.0f32
+        } else {
+            ws.cur_line_w = ws.cur_line_w + ws.pending_gap_w + sw
+            ws.cur_line_h = max_f32(max_f32(ws.cur_line_h, ws.pending_gap_h), sh)
+            ws.pending_gap_w = 0.0f32
+            ws.pending_gap_h = 0.0f32
+        }
+    }
+}
+
+priv fn measure_caption_via_text_callback(
+    cap: zonda.doc.EvaluatedCaptionLayer,
+    measure_text: |str, str, zonda.doc.TextStyle| -> [f32; 2] fails E,
+) -> [f32; 2] fails { zonda.proto.ProtoError, E } {
+    validate_caption_bounds(cap)?
+    let default_weight: u16 = if cap.words.is_empty() { 700u16 } else { cap.words[0].font_weight }
+    let has_per_word_overrides = false
+    let prev_end: u64 = 0
+
+    for word in cap.words {
+        if !std.f32.is_finite(word.scale)
+            || word.scale < zonda.doc.MIN_CAPTION_SCALE
+            || word.scale > zonda.doc.MAX_CAPTION_SCALE
+        {
+            fail .InvalidField {
+                field: "caption_layer.word.scale",
+                reason: "caption word scale must be finite and within [MIN_CAPTION_SCALE, MAX_CAPTION_SCALE]",
+            }
+        }
+        if word.font_weight < zonda.doc.MIN_FONT_WEIGHT || word.font_weight > zonda.doc.MAX_FONT_WEIGHT {
+            fail .InvalidField {
+                field: "caption_layer.word.font_weight",
+                reason: "caption word font_weight must be within [MIN_FONT_WEIGHT, MAX_FONT_WEIGHT]",
+            }
+        }
+        if !std.f32.is_finite(word.progress) || word.progress < 0.0f32 || word.progress > 1.0f32 {
+            fail .InvalidField {
+                field: "caption_layer.word.progress",
+                reason: "caption word progress must be finite and within [0.0, 1.0]",
+            }
+        }
+        if word.byte_start >= word.byte_end
+            || word.byte_end > cap.full_text.len()
+            || !cap.full_text.is_char_boundary(word.byte_start)
+            || !cap.full_text.is_char_boundary(word.byte_end)
+            || word.byte_start < prev_end
+        {
+            fail .InvalidField {
+                field: "caption_layer.word.range",
+                reason: "caption word byte ranges must be non-empty, valid, sorted, and non-overlapping",
+            }
+        }
+        prev_end = word.byte_end
+        if std.f32.abs(word.scale - 1.0f32) > 1e-6f32 || word.font_weight != default_weight {
+            has_per_word_overrides = true
+        }
+    }
+
+    if !has_per_word_overrides {
+        let style = zonda.doc.TextStyle {
+            font_family: cap.font_family.clone(),
+            font_size: cap.font_size,
+            font_weight: default_weight,
+            color: cap.base_color,
+            alignment: cap.alignment,
+            max_width: cap.max_width,
+        }
+        return measure_text(cap.full_text, cap.language, style)?
+    }
+
+    let max_line_limit: Option<f32> = match cap.max_width {
+        .Some(mw) if std.f32.is_finite(mw) && mw > 0.0f32 => .Some(mw),
+        _ => .None,
+    }
+
+    let ws = CaptionWrapState {
+        max_line_w: 0.0f32,
+        total_h: 0.0f32,
+        cur_line_w: 0.0f32,
+        cur_line_h: 0.0f32,
+        pending_gap_w: 0.0f32,
+        pending_gap_h: 0.0f32,
+    }
+    let cursor: u64 = 0
+
+    for word in cap.words {
+        if word.byte_start > cursor && word.byte_start <= cap.full_text.len() {
+            let gap = "${cap.full_text[cursor..word.byte_start]}"
+            push_caption_span(cap, gap, cap.font_size, default_weight, false, max_line_limit, mut ws, measure_text)?
+        }
+        if word.byte_start <= word.byte_end && word.byte_end <= cap.full_text.len() {
+            let word_slice = "${cap.full_text[word.byte_start..word.byte_end]}"
+            let word_size = clamp_f32(cap.font_size * word.scale, zonda.doc.MIN_FONT_SIZE, zonda.doc.MAX_FONT_SIZE)
+            push_caption_span(cap, word_slice, word_size, word.font_weight, true, max_line_limit, mut ws, measure_text)?
+        }
+        cursor = word.byte_end
+    }
+    if cursor < cap.full_text.len() {
+        let tail = "${cap.full_text[cursor..]}"
+        push_caption_span(cap, tail, cap.font_size, default_weight, false, max_line_limit, mut ws, measure_text)?
+    }
+
+    ws.max_line_w = max_f32(ws.max_line_w, ws.cur_line_w)
+    ws.total_h = ws.total_h + ws.cur_line_h
+
+    let final_w_raw = match max_line_limit {
+        .Some(mw) => max_f32(mw, ws.max_line_w),
+        .None => ws.max_line_w,
+    }
+    let final_w = max_f32(final_w_raw, 1.0f32)
+    let final_h = max_f32(ws.total_h, 1.0f32)
+    [final_w, final_h]
+}
+
+priv fn push_font_fallback(
+    layer_id: str,
+    move font_fallback: Option<zonda.doc.FontFallback>,
+    mut state: EvalState,
+) {
+    if move font_fallback is .Some(fb) {
+        state.collector.push(.FontFallback {
+            layer_id: layer_id.clone(),
+            requested: move fb.requested,
+            resolved: move fb.resolved,
+        })
+    }
+}
+
+priv fn push_text_overflow(
+    layer_id: str,
+    measured: [f32; 2],
+    max_width: Option<f32>,
+    transform: zonda.doc.Transform2D,
+    aabb: Aabb,
+    mut state: EvalState,
+) {
+    let mw = measured[0]
+    let box_overflow_x = match max_width {
+        .Some(declared_w) if std.f32.is_finite(declared_w) && declared_w > 0.0f32 => {
+            max_f64(mw.to_f64() - declared_w.to_f64(), 0.0) * std.f32.abs(transform.scale_x).to_f64()
+        },
+        _ => 0.0,
+    }
+
+    let ratio = state.config.text_safe_margin_ratio.to_f64()
+    let margin_x = state.canvas_w * ratio
+    let margin_y = state.canvas_h * ratio
+    let safe_left = margin_x
+    let safe_right = state.canvas_w - margin_x
+    let safe_top = margin_y
+    let safe_bottom = state.canvas_h - margin_y
+
+    let margin_overflow_x = max_f64(safe_left - aabb.min_x, 0.0) + max_f64(aabb.max_x - safe_right, 0.0)
+    let margin_overflow_y = max_f64(safe_top - aabb.min_y, 0.0) + max_f64(aabb.max_y - safe_bottom, 0.0)
+
+    let overflow_x_px = clean_positive(max_f64(box_overflow_x, margin_overflow_x))
+    let overflow_y_px = clean_positive(margin_overflow_y)
+
+    if overflow_x_px > 0.0f32 || overflow_y_px > 0.0f32 {
+        state.collector.push(.TextOverflow {
+            layer_id: layer_id.clone(),
+            overflow_x_px,
+            overflow_y_px,
+        })
+    }
+}
+
+priv fn push_out_of_bounds(layer_id: str, aabb: Aabb, mut state: EvalState) {
+    let edges: [(CanvasEdge, f64); 4] = [
+        (.Left, -aabb.min_x),
+        (.Right, aabb.max_x - state.canvas_w),
+        (.Top, -aabb.min_y),
+        (.Bottom, aabb.max_y - state.canvas_h),
+    ]
+    for item in edges {
+        let overshoot_px = clean_positive(item.1)
+        if overshoot_px > 0.0f32 {
+            state.collector.push(.OutOfBounds {
+                layer_id: layer_id.clone(),
+                edge: item.0,
+                overshoot_px,
+            })
+        }
+    }
+}
+
+priv fn push_title_safe_zone(layer_id: str, aabb: Aabb, mut state: EvalState) {
+    let .Some(zones) = state.config.safe_zones else { return }
+    let overlap_px = zone_protrusion_px(aabb, zones.title_safe, state.canvas_w, state.canvas_h)
+    if overlap_px > 0.0f32 {
+        state.collector.push(.SafeZoneViolation {
+            layer_id: layer_id.clone(),
+            zone_kind: .TitleSafe,
+            overlap_px,
+        })
+    }
+}
+
+priv fn push_foreground_safe_zone(layer_id: str, aabb: Aabb, mut state: EvalState) {
+    let .Some(zones) = state.config.safe_zones else { return }
+    let canvas_area = state.canvas_w * state.canvas_h
+    if canvas_area > 0.0 && aabb.area() >= canvas_area * FULL_BLEED_AREA_RATIO {
+        return
+    }
+    let overlap_px = zone_protrusion_px(aabb, zones.action_safe, state.canvas_w, state.canvas_h)
+    if overlap_px > 0.0f32 {
+        state.collector.push(.SafeZoneViolation {
+            layer_id: layer_id.clone(),
+            zone_kind: .ActionSafe,
+            overlap_px,
+        })
+    }
+}
+
+priv fn zone_protrusion_px(aabb: Aabb, zone: NormalizedZoneRect, canvas_w: f64, canvas_h: f64) -> f32 {
+    let z_left = zone.x.to_f64() * canvas_w
+    let z_right = (zone.x.to_f64() + zone.width.to_f64()) * canvas_w
+    let z_top = zone.y.to_f64() * canvas_h
+    let z_bottom = (zone.y.to_f64() + zone.height.to_f64()) * canvas_h
+
+    let p_left = max_f64(z_left - aabb.min_x, 0.0)
+    let p_right = max_f64(aabb.max_x - z_right, 0.0)
+    let p_top = max_f64(z_top - aabb.min_y, 0.0)
+    let p_bottom = max_f64(aabb.max_y - z_bottom, 0.0)
+    let max_protrusion = max_f64(max_f64(p_left, p_right), max_f64(p_top, p_bottom))
+    clean_positive(max_protrusion)
+}
+
+priv fn clean_positive(value: f64) -> f32 {
+    if !std.f64.is_finite(value) || value <= DIAGNOSTIC_PIXEL_EPSILON.to_f64() {
+        0.0f32
+    } else if value >= std.f32.MAX.to_f64() {
+        std.f32.MAX
+    } else {
+        let out = value.to_f32()
+        if std.f32.is_finite(out) && out > 0.0f32 {
+            out
+        } else {
+            std.f32.MAX
+        }
+    }
+}
+
+priv fn is_visible_opacity(opacity: f32) -> bool fails { zonda.proto.ProtoError } {
+    if !std.f32.is_finite(opacity) || opacity < 0.0f32 || opacity > 1.0f32 {
+        fail .InvalidField {
+            field: "layer.opacity",
+            reason: "layer opacity must be finite and within [0.0, 1.0]",
+        }
+    }
+    opacity > 0.0f32
+}
+
+priv fn validate_measured_size(size: [f32; 2]) fails { zonda.proto.ProtoError } {
+    let mw = size[0]
+    let mh = size[1]
+    if !std.f32.is_finite(mw) || !std.f32.is_finite(mh) || mw <= 0.0f32 || mh <= 0.0f32 {
+        fail .InvalidField {
+            field: "text.measured_size",
+            reason: "measured text bounds must be finite and strictly positive",
+        }
+    }
+}
+
+priv fn compute_layer_aabb(
+    natural_size: [f32; 2],
+    transform: zonda.doc.Transform2D,
+) -> Aabb fails { zonda.proto.ProtoError } {
+    let nw = natural_size[0]
+    let nh = natural_size[1]
+    if !std.f32.is_finite(nw) || !std.f32.is_finite(nh) || nw <= 0.0f32 || nh <= 0.0f32 {
+        fail .InvalidField {
+            field: "layer.natural_size",
+            reason: "layer natural dimensions must be finite and strictly positive",
+        }
+    }
+    compute_rect_aabb(centered_rect(nw, nh), transform)?
+}
+
+priv fn centered_rect(width: f32, height: f32) -> [f64; 4] {
+    let half_w = 0.5 * width.to_f64()
+    let half_h = 0.5 * height.to_f64()
+    [-half_w, -half_h, half_w, half_h]
+}
+
+/// Box on the canvas around `[left, top, right, bottom]`, given from the layer's own center.
+priv fn compute_rect_aabb(
+    rect: [f64; 4],
+    transform: zonda.doc.Transform2D,
+) -> Aabb fails { zonda.proto.ProtoError } {
+    let x = transform.x
+    let y = transform.y
+    let scale_x = transform.scale_x
+    let scale_y = transform.scale_y
+    let rotation_deg = transform.rotation_deg
+
+    if !std.f32.is_finite(x)
+        || !std.f32.is_finite(y)
+        || !std.f32.is_finite(scale_x)
+        || !std.f32.is_finite(scale_y)
+        || !std.f32.is_finite(rotation_deg)
+    {
+        fail .InvalidField {
+            field: "layer.transform",
+            reason: "layer transform components must be finite",
+        }
+    }
+    if std.f32.abs(scale_x) <= 0.0f32 || std.f32.abs(scale_y) <= 0.0f32 {
+        fail .InvalidField {
+            field: "layer.transform.scale",
+            reason: "layer transform scale_x and scale_y must be non-zero",
+        }
+    }
+
+    let left = rect[0] * scale_x.to_f64()
+    let top = rect[1] * scale_y.to_f64()
+    let right = rect[2] * scale_x.to_f64()
+    let bottom = rect[3] * scale_y.to_f64()
+    let sc = exact_sin_cos_deg(rotation_deg.to_f64())
+    let sin_t = sc.0
+    let cos_t = sc.1
+    let cx = x.to_f64()
+    let cy = y.to_f64()
+
+    let local_corners: [(f64, f64); 4] = [
+        (left, top),
+        (right, top),
+        (left, bottom),
+        (right, bottom),
+    ]
+
+    let min_x = std.f64.INFINITY
+    let min_y = std.f64.INFINITY
+    let max_x = std.f64.NEG_INFINITY
+    let max_y = std.f64.NEG_INFINITY
+    for corner in local_corners {
+        let lx = corner.0
+        let ly = corner.1
+        let px = cx + (lx * cos_t - ly * sin_t)
+        let py = cy + (lx * sin_t + ly * cos_t)
+        if !std.f64.is_finite(px) || !std.f64.is_finite(py) {
+            fail .InvalidField {
+                field: "layer.transform",
+                reason: "computed layer bounding box is non-finite",
+            }
+        }
+        min_x = min_f64(min_x, px)
+        min_y = min_f64(min_y, py)
+        max_x = max_f64(max_x, px)
+        max_y = max_f64(max_y, py)
+    }
+
+    Aabb { min_x, min_y, max_x, max_y }
+}
+
+priv fn exact_sin_cos_deg(deg: f64) -> (f64, f64) {
+    let rem = std.f64.rem_euclid(deg, 360.0)
+    if std.f64.abs(rem - 0.0) < 1e-9 || std.f64.abs(rem - 360.0) < 1e-9 {
+        (0.0, 1.0)
+    } else if std.f64.abs(rem - 90.0) < 1e-9 {
+        (1.0, 0.0)
+    } else if std.f64.abs(rem - 180.0) < 1e-9 {
+        (0.0, -1.0)
+    } else if std.f64.abs(rem - 270.0) < 1e-9 {
+        (-1.0, 0.0)
+    } else {
+        let rad = rem * (std.f64.PI / 180.0)
+        (std.f64.sin(rad), std.f64.cos(rad))
+    }
+}
+
+// --- Pure numeric & UTF-8 helpers matching Rust semantics ---
+
+priv fn min_f64(a: f64, b: f64) -> f64 {
+    if a < b { a } else { b }
+}
+
+priv fn max_f64(a: f64, b: f64) -> f64 {
+    if a > b { a } else { b }
+}
+
+priv fn max_f32(a: f32, b: f32) -> f32 {
+    if a > b { a } else { b }
+}
+
+priv fn clamp_f64(x: f64, lo: f64, hi: f64) -> f64 {
+    if x < lo { lo } else if x > hi { hi } else { x }
+}
+
+priv fn clamp_f32(x: f32, lo: f32, hi: f32) -> f32 {
+    if x < lo { lo } else if x > hi { hi } else { x }
+}
+
+priv fn total_cmp_f64(a: f64, b: f64) -> std.Ordering {
+    if a < b {
+        .Less
+    } else if a > b {
+        .Greater
+    } else if a == b {
+        // Distinguish -0.0 < +0.0 as in Rust's `f64::total_cmp`.
+        let sa = std.f64.copysign(1.0, a)
+        let sb = std.f64.copysign(1.0, b)
+        if sa < sb { .Less } else if sa > sb { .Greater } else { .Equal }
+    } else {
+        // NaN fallback (never reached for validated finite AABBs).
+        if std.f64.is_nan(a) && std.f64.is_nan(b) { .Equal } else if std.f64.is_nan(a) { .Greater } else { .Less }
+    }
+}
+
+priv fn cmp_u64(a: u64, b: u64) -> std.Ordering {
+    if a < b { .Less } else if a > b { .Greater } else { .Equal }
+}
+
+/// Splits strictly on ASCII `'\n'`, matching Rust `str::split('\n')`.
+priv fn split_lf(s: str) -> Vec<str> {
+    let out: Vec<str> = []
+    let n = s.len()
+    let start: u64 = 0
+    for i in 0..n {
+        if s.byte(i) == '\n' {
+            out.push("${s[start..i]}")
+            start = i + 1
+        }
+    }
+    out.push("${s[start..n]}")
+    out
+}
+
+/// Byte offset of the first non-Unicode-whitespace scalar (or `s.len()`), matching `str::trim_start`.
+priv fn unicode_trim_start_offset(s: str) -> u64 {
+    let n = s.len()
+    let at: u64 = 0
+    while at < n {
+        let dec = std.text.decode_char(s, at)
+        if !zonda.doc.is_unicode_whitespace(dec.c) {
+            return at
+        }
+        at = at + dec.len
+    }
+    n
+}
+
+/// Byte length after stripping trailing Unicode whitespace, matching `str::trim_end`.
+priv fn unicode_trim_end_len(s: str) -> u64 {
+    let n = s.len()
+    let at: u64 = 0
+    let last_non_ws_end: u64 = 0
+    while at < n {
+        let dec = std.text.decode_char(s, at)
+        let next = at + dec.len
+        if !zonda.doc.is_unicode_whitespace(dec.c) {
+            last_non_ws_end = next
+        }
+        at = next
+    }
+    last_non_ws_end
+}

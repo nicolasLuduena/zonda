@@ -1,0 +1,549 @@
+// Frozen acceptance tests ported from `crates/zonda-proto/tests/acceptance_layout_diagnostics.rs`.
+namespace zonda.diagnostics
+
+priv fn ald_default_text_style(font_size: f32, max_width: Option<f32>) -> zonda.doc.TextStyle {
+    zonda.doc.TextStyle {
+        font_family: "Liberation Sans",
+        font_size,
+        font_weight: 700,
+        color: zonda.doc.ColorRgba.from_u8(255, 255, 255, 255),
+        alignment: .Center,
+        max_width,
+    }
+}
+
+priv fn ald_make_text_layer(id: str, text: str, x: f32, y: f32, max_width: Option<f32>) -> zonda.doc.EvaluatedLayer {
+    .Text(zonda.doc.EvaluatedTextLayer {
+        layer_id: id.clone(),
+        text: text.clone(),
+        language: "en",
+        style: ald_default_text_style(24.0f32, max_width),
+        transform: zonda.doc.Transform2D {
+            x,
+            y,
+            scale_x: 1.0f32,
+            scale_y: 1.0f32,
+            rotation_deg: 0.0f32,
+        },
+        opacity: 1.0f32,
+    })
+}
+
+priv fn ald_make_image_layer(id: str, w: u32, h: u32, x: f32, y: f32) -> zonda.doc.EvaluatedLayer {
+    .Image(zonda.doc.EvaluatedImageLayer {
+        layer_id: id.clone(),
+        media_id: "media-$id",
+        asset_path: "assets/$id.png",
+        source_width: w,
+        source_height: h,
+        transform: zonda.doc.Transform2D {
+            x,
+            y,
+            scale_x: 1.0f32,
+            scale_y: 1.0f32,
+            rotation_deg: 0.0f32,
+        },
+        opacity: 1.0f32,
+    })
+}
+
+priv fn ald_make_scene(width: u32, height: u32, move layers: Vec<zonda.doc.EvaluatedLayer>) -> zonda.doc.EvaluatedScene {
+    zonda.doc.EvaluatedScene {
+        time_ticks: 0,
+        composition_id: "comp-diag",
+        page_id: "page-1",
+        canvas_width: width,
+        canvas_height: height,
+        output_width: width,
+        output_height: height,
+        background: zonda.doc.ColorRgba.from_u8(15, 20, 30, 255),
+        layers: move layers,
+    }
+}
+
+priv fn ald_ascii_lower(s: str) -> str {
+    let b = std.bytes.Bytes.with_capacity(s.len())
+    for i in 0..s.len() {
+        let c = s.byte(i)
+        if c >= 'A' && c <= 'Z' {
+            b.push_byte(c + 32u8)
+        } else {
+            b.push_byte(c)
+        }
+    }
+    b.to_str() ?? s.clone()
+}
+
+test "layout diagnostic schema roundtrip and strict validation" {
+    assert MAX_LAYOUT_DIAGNOSTICS == 64
+    assert std.f32.abs(DEFAULT_TEXT_SAFE_MARGIN_RATIO - 0.05f32) < 1e-6f32
+    assert std.f32.abs(DEFAULT_COLLISION_OVERLAP_RATIO - 0.25f32) < 1e-6f32
+
+    let safe_zones = SafeZoneBounds.standard_90_80()
+    safe_zones.validate()?
+    assert std.f32.abs(safe_zones.action_safe.x - 0.05f32) < 1e-6f32
+    assert std.f32.abs(safe_zones.action_safe.width - 0.90f32) < 1e-6f32
+    assert std.f32.abs(safe_zones.title_safe.x - 0.10f32) < 1e-6f32
+    assert std.f32.abs(safe_zones.title_safe.width - 0.80f32) < 1e-6f32
+
+    let diagnostics: Vec<LayoutDiagnostic> = [
+        .TextOverflow {
+            layer_id: "layer-title",
+            overflow_x_px: 42.5f32,
+            overflow_y_px: 12.0f32,
+        },
+        .OutOfBounds {
+            layer_id: "layer-logo",
+            edge: .Right,
+            overshoot_px: 18.0f32,
+        },
+        .SafeZoneViolation {
+            layer_id: "layer-caption",
+            zone_kind: .TitleSafe,
+            overlap_px: 24.0f32,
+        },
+        .TextShapeCollision {
+            layer_id: "layer-title",
+            other_layer_id: "layer-sub",
+            overlap_area_px: 1_200.0f32,
+            overlap_ratio: 0.5f32,
+        },
+    ]
+
+    assert diagnostics[0].layer_id() == "layer-title"
+    assert diagnostics[1].layer_id() == "layer-logo"
+    assert diagnostics[2].layer_id() == "layer-caption"
+    assert diagnostics[3].layer_id() == "layer-title"
+
+    for diag in diagnostics {
+        diag.validate()?
+        let wire = diag.to_json_str()
+        let decoded = LayoutDiagnostic.from_json_str(wire)?
+        assert decoded == diag
+
+        // Must deny unknown fields on every tagged variant.
+        let bad = "${wire[..(wire.len() - 1)]},\"unexpected_extra\":1}"
+        assert (try LayoutDiagnostic.from_json_str(bad)) is .Err(.MalformedJson { .. })
+    }
+
+    // Verify canonical snake_case tags.
+    assert diagnostics[0].to_json_str().contains("\"kind\":\"text_overflow\"")
+    assert diagnostics[1].to_json_str().contains("\"kind\":\"out_of_bounds\"")
+    assert diagnostics[1].to_json_str().contains("\"edge\":\"right\"")
+    assert diagnostics[2].to_json_str().contains("\"kind\":\"safe_zone_violation\"")
+    assert diagnostics[2].to_json_str().contains("\"zone_kind\":\"title_safe\"")
+    assert diagnostics[3].to_json_str().contains("\"kind\":\"text_shape_collision\"")
+
+    let report = LayoutDiagnosticReport {
+        canvas_width: 1080,
+        canvas_height: 1080,
+        diagnostics: diagnostics.clone(),
+        truncated: false,
+        total_count: diagnostics.len(),
+    }
+    report.validate()?
+    assert report.has_errors()
+
+    let report_json = report.to_json_str()
+    let report_rt = LayoutDiagnosticReport.from_json_str(report_json)?
+    assert report_rt == report
+
+    let bad_report_json = "${report_json[..(report_json.len() - 1)]},\"extra\":true}"
+    assert (try LayoutDiagnosticReport.from_json_str(bad_report_json)) is .Err(.MalformedJson { .. })
+
+    // Adversarial validation rejections.
+    let invalid_diags: Vec<LayoutDiagnostic> = [
+        .TextOverflow { layer_id: "../escape", overflow_x_px: 10.0f32, overflow_y_px: 0.0f32 },
+        .TextOverflow { layer_id: "layer-a", overflow_x_px: std.f32.NAN, overflow_y_px: 0.0f32 },
+        .TextOverflow { layer_id: "layer-a", overflow_x_px: -5.0f32, overflow_y_px: 0.0f32 },
+        .TextOverflow { layer_id: "layer-a", overflow_x_px: 0.0f32, overflow_y_px: 0.0f32 },
+        .OutOfBounds { layer_id: "layer-a", edge: .Left, overshoot_px: 0.0f32 },
+        .OutOfBounds { layer_id: "layer-a", edge: .Top, overshoot_px: std.f32.INFINITY },
+        .SafeZoneViolation { layer_id: "layer-a", zone_kind: .ActionSafe, overlap_px: -1.0f32 },
+        .TextShapeCollision { layer_id: "layer-a", other_layer_id: "layer-a", overlap_area_px: 100.0f32, overlap_ratio: 0.5f32 },
+        .TextShapeCollision { layer_id: "layer-a", other_layer_id: "layer-b", overlap_area_px: 100.0f32, overlap_ratio: 1.5f32 },
+    ]
+    for bad in invalid_diags {
+        assert (try bad.validate()) is .Err(.InvalidField { .. })
+    }
+
+    let bad_zone = NormalizedZoneRect {
+        x: 0.5f32,
+        y: 0.1f32,
+        width: 0.8f32,
+        height: 0.5f32,
+    }
+    assert (try bad_zone.validate()) is .Err(.InvalidField { .. })
+
+    let inconsistent_report = LayoutDiagnosticReport {
+        canvas_width: 1080,
+        canvas_height: 1080,
+        diagnostics: [diagnostics[0].clone()],
+        truncated: false,
+        total_count: 5,
+    }
+    assert (try inconsistent_report.validate()) is .Err(.InvalidField { .. })
+}
+
+test "text overflow detects declared box and safe margin overflow and clears when shrunk or emptied" {
+    let config = LayoutDiagnosticsConfig.default()
+
+    // 1. Declared max_width exceeded horizontally (210px > 120px).
+    let scene_box_overflow = ald_make_scene(
+        800,
+        600,
+        [ald_make_text_layer("layer-headline", "SUPERLONGUNBREAKABLETOKEN", 400.0f32, 300.0f32, .Some(120.0f32))],
+    )
+    let report = evaluate_scene_layout_diagnostics(scene_box_overflow, config, { text, _l, _s =>
+        if text.len() > 15 { [210.0f32, 32.0f32] } else { [90.0f32, 32.0f32] }
+    })?
+    let saw_box = false
+    for d in report.diagnostics {
+        if d is .TextOverflow { layer_id, overflow_x_px, overflow_y_px } && layer_id == "layer-headline" {
+            assert std.f32.abs(overflow_x_px - 90.0f32) <= 0.5f32
+            assert overflow_y_px <= 0.5f32
+            saw_box = true
+        }
+    }
+    assert saw_box
+
+    // 2. Vertical safe-margin overflow (400x300, 5% = 15px -> 30px vertical overflow).
+    let scene_tall = ald_make_scene(
+        400,
+        300,
+        [ald_make_text_layer("layer-tall", "Very tall multi-line paragraph", 200.0f32, 150.0f32, .Some(200.0f32))],
+    )
+    let tall_report = evaluate_scene_layout_diagnostics(scene_tall, config, { _t, _l, _s => [200.0f32, 300.0f32] })?
+    let saw_tall = false
+    for d in tall_report.diagnostics {
+        if d is .TextOverflow { layer_id, overflow_x_px, overflow_y_px } && layer_id == "layer-tall" {
+            assert overflow_x_px <= 0.5f32
+            assert std.f32.abs(overflow_y_px - 30.0f32) <= 0.5f32
+            saw_tall = true
+        }
+    }
+    assert saw_tall
+
+    // 3. Shrinking the text clears TextOverflow.
+    let scene_shrunk = ald_make_scene(
+        800,
+        600,
+        [ald_make_text_layer("layer-headline", "Short", 400.0f32, 300.0f32, .Some(120.0f32))],
+    )
+    let shrunk_report = evaluate_scene_layout_diagnostics(scene_shrunk, config, { _t, _l, _s => [120.0f32, 28.0f32] })?
+    assert shrunk_report.diagnostics.is_empty()
+    assert !shrunk_report.has_errors()
+
+    // 4. Clearing text to empty or whitespace clears TextOverflow completely.
+    let empties: [str; 2] = ["", "   \n\t  "]
+    for empty_text in empties {
+        let scene_empty = ald_make_scene(
+            400,
+            300,
+            [ald_make_text_layer("layer-headline", empty_text, 200.0f32, 150.0f32, .Some(390.0f32))],
+        )
+        let empty_report = evaluate_scene_layout_diagnostics(scene_empty, config, { _t, _l, _s => [390.0f32, 40.0f32] })?
+        assert empty_report.diagnostics.is_empty()
+    }
+
+    // 5. Zero-opacity text layers are invisible and emit zero diagnostics.
+    let invisible = zonda.doc.EvaluatedLayer.Text(zonda.doc.EvaluatedTextLayer {
+        layer_id: "layer-invisible",
+        text: "Huge",
+        language: "en",
+        style: ald_default_text_style(24.0f32, .Some(100.0f32)),
+        transform: zonda.doc.Transform2D {
+            x: 200.0f32,
+            y: 150.0f32,
+            scale_x: 1.0f32,
+            scale_y: 1.0f32,
+            rotation_deg: 0.0f32,
+        },
+        opacity: 0.0f32,
+    })
+    let invis_report = evaluate_scene_layout_diagnostics(
+        ald_make_scene(400, 300, [move invisible]),
+        config,
+        { _t, _l, _s => [500.0f32, 400.0f32] },
+    )?
+    assert invis_report.diagnostics.is_empty()
+}
+
+test "out of bounds safe zone violation and text collision are deterministic" {
+    let config = LayoutDiagnosticsConfig {
+        safe_zones: .Some(SafeZoneBounds.standard_90_80()),
+        ..LayoutDiagnosticsConfig.default()
+    }
+
+    let scene = ald_make_scene(
+        1000,
+        1000,
+        [
+            ald_make_image_layer("layer-bg", 1000, 1000, 500.0f32, 500.0f32),
+            ald_make_image_layer("layer-oob-img", 200, 100, 40.0f32, 20.0f32),
+            ald_make_text_layer("layer-edge-text", "Near Edge", 160.0f32, 200.0f32, .Some(200.0f32)),
+            ald_make_text_layer("layer-collide-a", "Title A", 500.0f32, 500.0f32, .Some(200.0f32)),
+            ald_make_text_layer("layer-collide-b", "Title B", 520.0f32, 510.0f32, .Some(200.0f32)),
+            ald_make_text_layer("layer-clean-text", "Footer", 500.0f32, 750.0f32, .Some(200.0f32)),
+        ],
+    )
+
+    let report1 = evaluate_scene_layout_diagnostics(scene, config, { text, _l, _s =>
+        match text {
+            "Near Edge" => [200.0f32, 40.0f32],
+            "Title A" | "Title B" => [200.0f32, 60.0f32],
+            _ => [160.0f32, 36.0f32],
+        }
+    })?
+    let report2 = evaluate_scene_layout_diagnostics(scene, config, { text, _l, _s =>
+        match text {
+            "Near Edge" => [200.0f32, 40.0f32],
+            "Title A" | "Title B" => [200.0f32, 60.0f32],
+            _ => [160.0f32, 36.0f32],
+        }
+    })?
+    assert report1 == report2
+    report1.validate()?
+
+    let saw_bg = false
+    let saw_clean = false
+    let saw_left_oob = false
+    let saw_top_oob = false
+    let saw_action_safe = false
+    let saw_title_safe = false
+    let saw_collision = false
+    for d in report1.diagnostics {
+        if d.layer_id() == "layer-bg" { saw_bg = true }
+        if d.layer_id() == "layer-clean-text" { saw_clean = true }
+        match d {
+            .OutOfBounds { layer_id, edge: .Left, overshoot_px } => {
+                if layer_id == "layer-oob-img" && std.f32.abs(overshoot_px - 60.0f32) <= 0.5f32 {
+                    saw_left_oob = true
+                }
+            },
+            .OutOfBounds { layer_id, edge: .Top, overshoot_px } => {
+                if layer_id == "layer-oob-img" && std.f32.abs(overshoot_px - 30.0f32) <= 0.5f32 {
+                    saw_top_oob = true
+                }
+            },
+            .SafeZoneViolation { layer_id, zone_kind: .ActionSafe, overlap_px } => {
+                if layer_id == "layer-oob-img" && overlap_px > 100.0f32 {
+                    saw_action_safe = true
+                }
+            },
+            .SafeZoneViolation { layer_id, zone_kind: .TitleSafe, overlap_px } => {
+                if layer_id == "layer-edge-text" && std.f32.abs(overlap_px - 40.0f32) <= 0.5f32 {
+                    saw_title_safe = true
+                }
+            },
+            .TextShapeCollision { layer_id, other_layer_id, overlap_area_px, overlap_ratio } => {
+                if layer_id == "layer-collide-a"
+                    && other_layer_id == "layer-collide-b"
+                    && std.f32.abs(overlap_area_px - 9_000.0f32) <= 1.0f32
+                    && std.f32.abs(overlap_ratio - 0.75f32) <= 0.02f32
+                {
+                    saw_collision = true
+                }
+            },
+            _ => {},
+        }
+    }
+    assert !saw_bg
+    assert !saw_clean
+    assert saw_left_oob
+    assert saw_top_oob
+    assert saw_action_safe
+    assert saw_title_safe
+    assert saw_collision
+
+    // Timed EvaluatedFrame (Video + Caption + Audio).
+    let timed_frame = zonda.doc.EvaluatedFrame {
+        time: zonda.time.Ticks.from_seconds(1)?,
+        composition_id: "comp-timed",
+        page_id: .None,
+        canvas_width: 1080,
+        canvas_height: 1920,
+        output_width: 1080,
+        output_height: 1920,
+        background: zonda.doc.ColorRgba.from_u8(0, 0, 0, 255),
+        layers: [
+            .Video(zonda.doc.EvaluatedVideoLayer {
+                track_id: "track-v1",
+                clip_id: "clip-oob",
+                media_id: "media-v1",
+                storage: .CopiedAsset,
+                asset_path: "assets/v1.mp4",
+                source_time: zonda.time.ZERO,
+                source_width: 400,
+                source_height: 300,
+                transform: zonda.doc.Transform2D {
+                    x: 1000.0f32,
+                    y: 960.0f32,
+                    scale_x: 1.0f32,
+                    scale_y: 1.0f32,
+                    rotation_deg: 0.0f32,
+                },
+                opacity: 1.0f32,
+            }),
+            .Caption(zonda.doc.EvaluatedCaptionLayer {
+                track_id: "track-cap",
+                active_clip_id: .Some("clip-cap-1"),
+                active_word_index: .None,
+                full_text: "Caption crossing bottom title safe",
+                language: "en",
+                mode: .Karaoke,
+                font_family: "Liberation Sans",
+                font_size: 48.0f32,
+                alignment: .Center,
+                max_width: .Some(800.0f32),
+                base_color: zonda.doc.ColorRgba.from_u8(255, 255, 255, 255),
+                active_color: zonda.doc.ColorRgba.from_u8(255, 220, 0, 255),
+                spoken_color: zonda.doc.ColorRgba.from_u8(255, 240, 120, 255),
+                background_pill: .None,
+                outline: .None,
+                shadow: .None,
+                words: [],
+                transform: zonda.doc.Transform2D {
+                    x: 540.0f32,
+                    y: 1850.0f32,
+                    scale_x: 1.0f32,
+                    scale_y: 1.0f32,
+                    rotation_deg: 0.0f32,
+                },
+                opacity: 1.0f32,
+            }),
+            .Audio(zonda.doc.EvaluatedAudioLayer {
+                track_id: "track-a1",
+                clip_id: "clip-a1",
+                media_id: "media-a1",
+                storage: .CopiedAsset,
+                asset_path: "assets/a1.wav",
+                source_time: zonda.time.ZERO,
+                timeline_in: zonda.time.ZERO,
+                duration: zonda.time.Ticks.from_seconds(2)?,
+                source_in: zonda.time.ZERO,
+                playback_rate: zonda.time.Rational.new(1, 1)?,
+                effective_gain: 1.0f32,
+            }),
+        ],
+    }
+
+    let timed_report = evaluate_frame_layout_diagnostics(timed_frame, config, { _t, _l, _s => [600.0f32, 80.0f32] })?
+    let saw_video_oob = false
+    let saw_cap_safe = false
+    let saw_audio = false
+    for d in timed_report.diagnostics {
+        if d.layer_id() == "clip-a1" { saw_audio = true }
+        match d {
+            .OutOfBounds { layer_id, edge: .Right, overshoot_px } => {
+                if layer_id == "clip-oob" && std.f32.abs(overshoot_px - 120.0f32) <= 0.5f32 {
+                    saw_video_oob = true
+                }
+            },
+            .SafeZoneViolation { layer_id, zone_kind: .TitleSafe, .. } => {
+                if layer_id == "clip-cap-1" { saw_cap_safe = true }
+            },
+            _ => {},
+        }
+    }
+    assert saw_video_oob
+    assert saw_cap_safe
+    assert !saw_audio
+}
+
+test "adversarial invalid transforms nonfinite measurements and bounded truncation" {
+    let config = LayoutDiagnosticsConfig.default()
+
+    // 1. NaN / Inf / zero-scale layer transforms fail cleanly with ProtoError.InvalidField.
+    let bad_transforms: [zonda.doc.Transform2D; 4] = [
+        zonda.doc.Transform2D { x: std.f32.NAN, y: 100.0f32, scale_x: 1.0f32, scale_y: 1.0f32, rotation_deg: 0.0f32 },
+        zonda.doc.Transform2D { x: 100.0f32, y: std.f32.INFINITY, scale_x: 1.0f32, scale_y: 1.0f32, rotation_deg: 0.0f32 },
+        zonda.doc.Transform2D { x: 100.0f32, y: 100.0f32, scale_x: 0.0f32, scale_y: 1.0f32, rotation_deg: 0.0f32 },
+        zonda.doc.Transform2D { x: 100.0f32, y: 100.0f32, scale_x: 1.0f32, scale_y: 1.0f32, rotation_deg: std.f32.NEG_INFINITY },
+    ]
+    for bad_transform in bad_transforms {
+        let layer = zonda.doc.EvaluatedLayer.Text(zonda.doc.EvaluatedTextLayer {
+            layer_id: "layer-bad",
+            text: "Hello",
+            language: "en",
+            style: ald_default_text_style(24.0f32, .Some(100.0f32)),
+            transform: bad_transform,
+            opacity: 1.0f32,
+        })
+        let res = try evaluate_scene_layout_diagnostics(
+            ald_make_scene(400, 300, [move layer]),
+            config,
+            { _t, _l, _s => [80.0f32, 24.0f32] },
+        )
+        assert res is .Err(.InvalidField { .. })
+    }
+
+    // 2. Non-finite or non-positive text measurement fails cleanly.
+    let simple_scene = ald_make_scene(400, 300, [ald_make_text_layer("layer-t", "Hello", 200.0f32, 150.0f32, .None)])
+    let bad_measures: [[f32; 2]; 4] = [
+        [std.f32.NAN, 20.0f32],
+        [20.0f32, std.f32.INFINITY],
+        [0.0f32, 20.0f32],
+        [-5.0f32, 20.0f32],
+    ]
+    for bad_measure in bad_measures {
+        let res = try evaluate_scene_layout_diagnostics(simple_scene, config, { _t, _l, _s => bad_measure })
+        assert res is .Err(.InvalidField { .. })
+    }
+
+    // 3. Invalid config values rejected cleanly.
+    let bad_cfgs: [LayoutDiagnosticsConfig; 5] = [
+        LayoutDiagnosticsConfig { text_safe_margin_ratio: -0.1f32, ..LayoutDiagnosticsConfig.default() },
+        LayoutDiagnosticsConfig { text_safe_margin_ratio: 0.5f32, ..LayoutDiagnosticsConfig.default() },
+        LayoutDiagnosticsConfig { collision_overlap_ratio: std.f32.NAN, ..LayoutDiagnosticsConfig.default() },
+        LayoutDiagnosticsConfig { max_diagnostics: 0, ..LayoutDiagnosticsConfig.default() },
+        LayoutDiagnosticsConfig { max_diagnostics: MAX_LAYOUT_DIAGNOSTICS + 1, ..LayoutDiagnosticsConfig.default() },
+    ]
+    for bad_cfg in bad_cfgs {
+        let res = try evaluate_scene_layout_diagnostics(simple_scene, bad_cfg, { _t, _l, _s => [80.0f32, 24.0f32] })
+        assert res is .Err(.InvalidField { .. })
+    }
+
+    // 4. Bounded truncation when a scene produces > MAX_LAYOUT_DIAGNOSTICS findings.
+    let many_layers: Vec<zonda.doc.EvaluatedLayer> = Vec.with_capacity(80)
+    for i in 0..80u64 {
+        many_layers.push(ald_make_image_layer("layer-oob-$i", 100, 100, -20.0f32, -20.0f32))
+    }
+    let bounded = evaluate_scene_layout_diagnostics(
+        ald_make_scene(400, 300, move many_layers),
+        config,
+        { _t, _l, _s => [50.0f32, 20.0f32] },
+    )?
+    bounded.validate()?
+    assert bounded.diagnostics.len() == MAX_LAYOUT_DIAGNOSTICS
+    assert bounded.truncated
+    assert bounded.total_count > MAX_LAYOUT_DIAGNOSTICS
+
+    // 5. Layer firewall: `zonda.doc` Core must stay free of platform/marketing nouns and renderer deps.
+    provide { std.sys.SystemFs } {
+        let doc_dir = if std.sys.Fs.exists("doc/package.blood")? { "doc" } else { "pkg/doc" }
+        let doc_pkg_path = "$doc_dir/package.blood"
+        assert std.sys.Fs.exists(doc_pkg_path)?
+        let pkg_text = ald_ascii_lower(std.sys.Fs.read_text(doc_pkg_path)?)
+        let forbidden_deps: [str; 5] = ["parley", "wgpu", "zonda.render", "zonda.plugin", "rune"]
+        for f in forbidden_deps {
+            assert !pkg_text.contains(f)
+        }
+        let entries = std.sys.Fs.list(doc_dir)?
+        for entry in entries {
+            if !entry.name.ends_with(".blood") || entry.name.ends_with("_tests.blood") {
+                continue
+            }
+            let body = std.sys.Fs.read_text("$doc_dir/${entry.name}")?
+            for line in body.lines() {
+                let trimmed = line.trim()
+                if trimmed.starts_with("//") { continue }
+                let lower = ald_ascii_lower(trimmed)
+                let forbidden_terms: [str; 5] = ["platform_preset", "title_safe", "action_safe", "parley", "wgpu"]
+                for f in forbidden_terms {
+                    assert !lower.contains(f)
+                }
+            }
+        }
+    }
+}
