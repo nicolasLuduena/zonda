@@ -1,0 +1,211 @@
+/// Zonda's shape renderer: `ensure_shape_pipeline`, `build_shape_uniforms` and `canvas_point_to_ndc`
+/// of `crates/zonda-render/src/renderer.rs`. It borrows a device and a queue, so it draws the same
+/// on a window's device as on one of its own, and it knows nothing about `ui`.
+namespace gpu_route
+
+const FLOATS: u64 = 116 // ShapeUniforms: 29 vec4<f32>
+const STRIDE: u64 = 128 // the same, at the 256-byte alignment that dynamic offsets need
+const MAX_SHAPES: u64 = 64
+
+@derive(Copy)
+struct Rgba { r: f32, g: f32, b: f32, a: f32 }
+fn rgb8(r: u8, g: u8, b: u8) -> Rgba {
+    Rgba { r: r.to_f32() / 255.0, g: g.to_f32() / 255.0, b: b.to_f32() / 255.0, a: 1.0 }
+}
+
+@derive(Copy)
+enum Geometry { Rect { w: f32, h: f32, radius: f32 }, Ellipse { w: f32, h: f32 }, Line { x2: f32, y2: f32 } }
+@derive(Copy)
+enum Fill { Clear, Solid(Rgba), Gradient { angle_deg: f64, from: Rgba, to: Rgba } }
+
+@derive(Copy)
+struct Shape {
+    geometry: Geometry
+    fill: Fill = Fill.Clear
+    stroke: Rgba = Rgba { r: 0.0, g: 0.0, b: 0.0, a: 0.0 }
+    stroke_w: f32 = 0.0
+    x: f32
+    y: f32
+    scale_x: f32 = 1.0
+    scale_y: f32 = 1.0
+    rotation_deg: f64 = 0.0
+    opacity: f32 = 1.0
+}
+
+/// A canvas `w` by `h` with shapes back to front.
+struct Canvas { w: f64, h: f64, background: Rgba, shapes: Vec<Shape> }
+
+/// What a `Renderer` draws into. Any format it was made for.
+@derive(Copy)
+struct Target { texture: u64, view: u64, w: u32, h: u32 }
+
+struct Renderer {
+    device: u64
+    queue: u64
+    format: u32
+    pipeline: u64
+    uniforms: u64
+    group: u64
+    floats: Vec<f32>
+    scratch: Scratch
+}
+
+/// Everything here belongs to `device`: make a new `Renderer` when the window's device changes.
+fn Renderer.new(device: u64, queue: u64, format: u32) -> Renderer needs { Wgpu, Memory, std.Unsafe } {
+    let s = Scratch.new()
+    let code = s.text(SHAPE_WGSL)
+    let module = Wgpu.shader(device, ShaderModuleDesc { next: s.put(ShaderSourceWgsl { code }) })
+    let entry = BindGroupLayoutEntry { binding: 0, visibility: 3, buffer: BufferLayout { kind: 2, dynamic: 1, min_size: FLOATS * 4 } }
+    let layout = Wgpu.bind_group_layout(device, BindGroupLayoutDesc { count: 1, entries: s.put(entry) })
+    let pipeline_layout = Wgpu.pipeline_layout(device, PipelineLayoutDesc { count: 1, layouts: s.put(layout) })
+    let target = ColorTarget { format, blend: s.put(BlendState {}) }
+    let fragment = FragmentState { module, entry: s.text("fs_main"), targets: s.put(target) }
+    let pipeline = Wgpu.render_pipeline(device, RenderPipelineDesc {
+        layout: pipeline_layout
+        vertex: VertexState { module, entry: s.text("vs_main") }
+        fragment: s.put(fragment)
+    })
+    let uniforms = Wgpu.buffer(device, BufferDesc { usage: BUFFER_UNIFORM | BUFFER_COPY_DST, size: MAX_SHAPES * STRIDE * 4 })
+    let group = Wgpu.bind_group(device, BindGroupDesc { layout, count: 1, entries: s.put(BindGroupEntry { binding: 0, buffer: uniforms, size: FLOATS * 4 }) })
+    Wgpu.drop_shader(module)
+    Wgpu.drop_bind_group_layout(layout)
+    Wgpu.drop_pipeline_layout(pipeline_layout)
+    s.used = 0
+    Renderer { device, queue, format, pipeline, uniforms, group, floats: [], scratch: s }
+}
+
+fn Renderer.close(mut r: Renderer) needs { Wgpu } {
+    Wgpu.drop_bind_group(r.group)
+    Wgpu.drop_buffer(r.uniforms)
+    Wgpu.drop_pipeline(r.pipeline)
+}
+
+fn Renderer.target(r: Renderer, w: u32, h: u32) -> Target needs { Wgpu } {
+    let usage = USE_RENDER_ATTACHMENT | USE_TEXTURE_BINDING | USE_COPY_SRC
+    let texture = Wgpu.texture(r.device, TextureDesc { usage, size: Extent3d { w, h }, format: r.format })
+    Target { texture, view: Wgpu.view(texture, 0), w, h }
+}
+
+/// Safe while frames that read it are in flight, and while a window still shows it.
+fn Target.close(t: Target) needs { Wgpu } {
+    Wgpu.drop_view(t.view)
+    Wgpu.drop_texture(t.texture)
+}
+
+/// Draws `canvas` over all of `into`, as premultiplied sRGB-encoded values (`srgb_blend = true`).
+fn Renderer.render(mut r: Renderer, canvas: Canvas, into: Target) needs { Wgpu, std.Unsafe } {
+    let n = canvas.shapes.len()
+    assert n <= MAX_SHAPES
+    r.floats.clear()
+    for shape in canvas.shapes { push_uniforms(mut r.floats, shape, canvas) }
+    if n > 0 { Wgpu.write_buffer(r.queue, r.uniforms, 0, r.floats.view_of(), r.floats.len() * 4) }
+
+    let bg = canvas.background
+    let color = r.scratch.put(ColorAttachment { view: into.view, r: bg.r.to_f64(), g: bg.g.to_f64(), b: bg.b.to_f64(), a: bg.a.to_f64() })
+    let encoder = Wgpu.encoder(r.device, 0)
+    let pass = Wgpu.begin_pass(encoder, RenderPassDesc { colors: color })
+    Wgpu.set_pipeline(pass, r.pipeline)
+    let i: u64 = 0
+    while i < n {
+        let offset: [u32; 1] = [(i * STRIDE * 4).to_u32()]
+        Wgpu.set_bind_group(pass, 0, r.group, 1, offset)
+        Wgpu.draw(pass, 6, 1, 0, 0)
+        i += 1
+    }
+    Wgpu.end_pass(pass)
+    Wgpu.drop_pass(pass)
+    submit(r.queue, encoder)
+    r.scratch.used = 0
+}
+
+fn submit(queue: u64, encoder: u64) needs { Wgpu } {
+    let commands: [u64; 1] = [Wgpu.finish(encoder, 0)]
+    Wgpu.submit(queue, 1, commands)
+    Wgpu.drop_commands(commands[0])
+    Wgpu.drop_encoder(encoder)
+}
+
+/// Exact on the four right angles, as in Rust.
+@derive(Copy)
+struct Turn { sin: f64, cos: f64 }
+fn turn(deg: f64) -> Turn {
+    let n = std.f64.rem_euclid(deg, 360.0)
+    if n == 0.0 { Turn { sin: 0.0, cos: 1.0 } }
+    else if n == 90.0 { Turn { sin: 1.0, cos: 0.0 } }
+    else if n == 180.0 { Turn { sin: 0.0, cos: -1.0 } }
+    else if n == 270.0 { Turn { sin: -1.0, cos: 0.0 } }
+    else {
+        let rad = deg * (std.f64.PI / 180.0)
+        Turn { sin: rad.sin(), cos: rad.cos() }
+    }
+}
+
+fn put4(mut out: Vec<f32>, a: f32, b: f32, c: f32, d: f32) { out.push(a); out.push(b); out.push(c); out.push(d) }
+fn put_rgba(mut out: Vec<f32>, c: Rgba) { put4(mut out, c.r, c.g, c.b, c.a) }
+
+/// Appends one `ShapeUniforms`, padded to `STRIDE`.
+fn push_uniforms(mut out: Vec<f32>, s: Shape, canvas: Canvas) {
+    let start = out.len()
+    let kind: f32 = 0.0
+    let half_w: f32 = 0.0
+    let half_h: f32 = 0.0
+    let radius: f32 = 0.0
+    match s.geometry {
+        .Rect { w, h, radius: r } => { half_w = w * 0.5; half_h = h * 0.5; radius = r }
+        .Ellipse { w, h } => { kind = 1.0; half_w = w * 0.5; half_h = h * 0.5 }
+        .Line { x2, y2 } => { kind = 2.0; half_w = x2 * 0.5; half_h = y2 * 0.5 }
+    }
+    let box_w = std.f32.abs(half_w)
+    let box_h = std.f32.abs(half_h)
+
+    let pad_x = std.f32.clamp(3.0 / std.f32.max(std.f32.abs(s.scale_x), 0.05), 3.0, 64.0)
+    let pad_y = std.f32.clamp(3.0 / std.f32.max(std.f32.abs(s.scale_y), 0.05), 3.0, 64.0)
+    let quad_w = (box_w + s.stroke_w * 0.5 + pad_x).to_f64()
+    let quad_h = (box_h + s.stroke_w * 0.5 + pad_y).to_f64()
+    let t = turn(s.rotation_deg)
+    let corner: u64 = 0
+    while corner < 4 {
+        let lx = if corner % 2 == 0 { -quad_w } else { quad_w }
+        let ly = if corner < 2 { -quad_h } else { quad_h }
+        let sx = lx * s.scale_x.to_f64()
+        let sy = ly * s.scale_y.to_f64()
+        let cx = s.x.to_f64() + sx * t.cos - sy * t.sin
+        let cy = s.y.to_f64() + sx * t.sin + sy * t.cos
+        put4(mut out, (cx / canvas.w * 2.0 - 1.0).to_f32(), (1.0 - cy / canvas.h * 2.0).to_f32(), lx.to_f32(), ly.to_f32())
+        corner += 1
+    }
+
+    let none = Rgba { r: 0.0, g: 0.0, b: 0.0, a: 0.0 }
+    let fill_kind: f32 = 0.0
+    let stops: f32 = 0.0
+    let solid = none
+    let from = none
+    let to = none
+    let dir_x: f32 = 1.0
+    let dir_y: f32 = 0.0
+    let extent = std.f32.max(box_w, 0.0001)
+    match s.fill {
+        .Clear => {}
+        .Solid(c) => { fill_kind = 1.0; solid = c }
+        .Gradient { angle_deg, from: a, to: b } => {
+            fill_kind = 2.0
+            stops = 2.0
+            from = a
+            to = b
+            let g = turn(angle_deg)
+            dir_x = g.cos.to_f32()
+            dir_y = g.sin.to_f32()
+            extent = std.f32.max(box_w * std.f32.abs(dir_x) + box_h * std.f32.abs(dir_y), 0.0001)
+        }
+    }
+    put4(mut out, kind, fill_kind, stops, 1.0)
+    put4(mut out, half_w, half_h, radius, s.opacity)
+    put_rgba(mut out, s.stroke)
+    put4(mut out, s.stroke_w, dir_x, dir_y, extent)
+    put_rgba(mut out, solid)
+    put_rgba(mut out, from)
+    put_rgba(mut out, to)
+    while out.len() < start + 25 * 4 { out.push(0.0) }
+    put4(mut out, 0.0, 1.0, 0.0, 0.0)
+    while out.len() < start + STRIDE { out.push(0.0) }
+}

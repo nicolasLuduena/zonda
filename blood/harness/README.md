@@ -22,7 +22,7 @@ case, both outputs, the first difference and the command that replays it. The se
 printed; the default seed is 1, so two plain runs do the same work.
 
 Builds and work files go to `$ZONDA_HARNESS_SCRATCH` (default
-`/home/batman/orca/scratch/zonda/phase0-harness`). Two runs at once need two such folders. Every
+`~/.cache/zonda/harness`). Two runs at once need two such folders. Every
 `zonda` runs with its own home, config, runtime and project folders below it, and the harness stops
 the daemons it started.
 
@@ -45,10 +45,10 @@ which.
 For `doc.parse_color`, say:
 
 1. `oracle/src/ops.rs`: a row in `OPS`, `("doc.parse_color", |a| answer(Color::parse(text(a, "text")?)))`.
-2. `subject/ops.blood`: an arm in `run` with the same name, that returns the same JSON or fails with
+2. `../pkg/subject/ops.blood`: an arm in `run` with the same name, that returns the same JSON or fails with
    `Fail.Domain { kind, message }`. `kind` is the path of Rust variant names, such as
    `Doc.Time.Overflow`.
-3. `driver/ops.blood`: a row in `ops`, `Op { name: "doc.parse_color", ported: true, share: 10 }`, and an
+3. `../pkg/compare/ops.blood`: a row in `ops`, `Op { name: "doc.parse_color", ported: true, share: 10 }`, and an
    arm in `generate` that returns the arguments as JSON. `share: 0` means committed cases only.
 4. Optional: named cases in `cases/doc.jsonl`, one `{"name":..,"op":..,"args":{..}}` a line.
 
@@ -57,7 +57,7 @@ counts the successes and every error kind, so a kind that never appears was neve
 
 To port one that is already listed, do step 2 and set `ported: true`. The harness fails when the Blood
 side answers an operation that isn't marked. A scenario that is ported also needs the path of the
-Blood `zonda` in `settings` of `driver/main.blood`.
+Blood `zonda` in `settings` of `../pkg/compare/main.blood`.
 
 ## Normalisations
 
@@ -66,9 +66,9 @@ are not already equal, and the summary counts how often each was needed.
 
 | Name | What is ignored | Why | Where |
 |---|---|---|---|
-| root path | a side's own work folder becomes `$ROOT` | the sides work in different folders | `driver/normalise.blood` |
-| foreign text | the wording of an error from serde_json, SQLite or the OS; its class (`json Eof`, `io NotFound`) must match | Blood has other libraries | `driver/normalise.blood` |
-| compressed_bytes | the number after this key in an answer | depends on the compressor | `driver/normalise.blood` |
+| root path | a side's own work folder becomes `$ROOT` | the sides work in different folders | `../pkg/compare/normalise.blood` |
+| foreign text | the wording of an error from serde_json, SQLite or the OS; its class (`json Eof`, `io NotFound`) must match | Blood has other libraries | `../pkg/compare/normalise.blood` |
+| compressed_bytes | the number after this key in an answer | depends on the compressor | `../pkg/compare/normalise.blood` |
 | sqlite | page layout and row order; schema, pragmas, journal format and every row must match | the same database can have many byte forms | `oracle/src/files.rs` |
 | gzip | the compressed bytes of a snapshot; the unpacked text must match and the stored size must be true | as above | `oracle/src/files.rs` |
 | png | the compressed `IDAT` data; the pixels and every other chunk must match | as above | `oracle/src/files.rs` |

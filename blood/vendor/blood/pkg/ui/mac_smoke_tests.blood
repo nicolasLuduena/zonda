@@ -1,0 +1,201 @@
+/// The Mac host judged from outside: Apple clang compiles `shell_mac.m` and `metal_mac.m` with
+/// `-fobjc-arc -Wall -Wextra -Werror` and refuses them without ARC (they release by assignment, so
+/// manual retain/release would leak every texture), and links them with `mac/smoke_mac.m`, which
+/// drives every `blood_ui_*` entry headless through real Metal and checks the PNG it renders.
+/// It also judges `shaders.metal.inc` with Apple's own Metal compiler. Off macOS there is no AppKit or
+/// Metal to judge, so these tests pass without running.
+namespace ui.mac_smoke_tests
+
+priv fn run(argv: Vec<str>) -> std.sys.Output needs { std.sys.Process } fails { std.sys.IoError } {
+    let cmd = std.sys.command(argv[0u64])
+    for i in 1..argv.len() { std.sys.arg(mut cmd, argv[i]) }
+    std.sys.Process.run_status(cmd)?
+}
+
+test "shell_mac.m, metal_mac.m and smoke_mac.m compile under Apple clang -fobjc-arc -Wall -Wextra -Werror and refuse to build without ARC" {
+    if std.os.target_os() != 1u8 { return }
+    provide { std.sys.FsSys, std.sys.SystemFs, std.sys.SystemProcess } {
+        for file in ["pkg/ui/mac/shell_mac.m", "pkg/ui/mac/metal_mac.m", "pkg/ui/mac/a11y_mac.m", "pkg/ui/mac/smoke_mac.m"] {
+            let out = run(["xcrun", "clang", "-std=c23", "-fobjc-arc", "-Wall", "-Wextra", "-Werror", "-fsyntax-only", file.clone()])?
+            assert out.status is std.sys.Exit.Code { code: 0 }
+            let mrc = run(["xcrun", "clang", "-std=c23", "-fno-objc-arc", "-fsyntax-only", file.clone()])?
+            assert !(mrc.status is std.sys.Exit.Code { code: 0 }) && mrc.stderr.contains("pkg/ui/mac requires -fobjc-arc")
+        }
+    }
+}
+
+test "the embedded macOS Metal library is current with both its ABI and its shader source" {
+    if std.os.target_os() != 1 { return }
+    provide { std.sys.SystemProcess } {
+        let out = run(["sh", "pkg/ui/mac/build-metallib.sh", "--check"])?
+        assert out.status is std.sys.Exit.Code { code: 0 }
+    }
+}
+
+test "shaders.metal.inc compiles under xcrun metal -Wall -Werror" {
+    if std.os.target_os() != 1u8 { return }
+    provide { std.sys.FsSys, std.sys.SystemFs, std.sys.SystemEnv, std.sys.SystemProcess } {
+        let td = std.r#test.TempDir.with_prefix("ui_mac_smoke_metal")?
+        defer std.r#test.TempDir.close_quiet(move td)
+        let air: str = td.join("shaders.air")?
+        let out = run(["xcrun", "-sdk", "macosx", "metal", "-x", "metal", "-Wall", "-Werror", "-c", "pkg/ui/mac/shaders.metal.inc", "-o", air])?
+        if !(out.status is std.sys.Exit.Code { code: 0 }) && out.stderr.contains("missing Metal Toolchain") { return }
+        assert out.status is std.sys.Exit.Code { code: 0 }
+    }
+}
+
+test "the headless Mac host renders fonts, an uploaded image and moving strokes, and keeps, replaces, drops and fires hotkeys, through real Metal into a checked PNG" {
+    if std.os.target_os() != 1u8 { return }
+    provide { std.sys.FsSys, std.sys.SystemFs, std.sys.SystemEnv, std.sys.SystemProcess } {
+        let td = std.r#test.TempDir.with_prefix("ui_mac_smoke")?
+        defer std.r#test.TempDir.close_quiet(move td)
+        let bin: str = td.join("smoke.bin")?
+        let png: str = td.join("smoke.png")?
+        let built = run([
+            "xcrun", "clang", "-std=c23", "-Wall", "-Wextra", "-Werror", "-fobjc-arc", "-DUI_METAL_TEST",
+            "pkg/ui/mac/smoke_mac.m", "pkg/ui/mac/shell_mac.m", "pkg/ui/mac/metal_mac.m", "pkg/ui/mac/a11y_mac.m",
+            "-framework", "Cocoa", "-framework", "Metal", "-framework", "QuartzCore", "-framework", "CoreText",
+            "-framework", "ImageIO", "-framework", "UniformTypeIdentifiers", "-framework", "Carbon",
+            "-framework", "CoreVideo", "-framework", "IOSurface", "-o", bin.clone(),
+        ])?
+        assert built.status is std.sys.Exit.Code { code: 0 }
+        let startup = run([bin.clone(), "--metal-startup"])?
+        assert startup.stdout.contains("metallib_reload=ok instance_growth=ok")
+        assert startup.stdout.contains("label_changes=ok font_concurrency=ok")
+        assert startup.stdout.contains("overlay_lifecycle=ok")
+        assert startup.status is std.sys.Exit.Code { code: 0 }
+        let out = run([bin.clone(), "--headless-render", png.clone(), "--frames", "180"])?
+        assert out.stdout.contains("keys=6 ") && out.stdout.contains("frames=180 ")
+        assert out.stdout.contains("hotkey_lifecycle=ok hotkeys=1 ")
+        assert out.stdout.contains("glass_knobs=ok ext_slots=ok ") && out.stdout.contains("cleared_px=0 frost=ok ")
+        assert out.stdout.contains("chrome=ok icons=ok ") && out.stdout.contains("text_shift=ok ") && out.stdout.contains("evicted=1 -> ok")
+        assert out.stdout.contains("text_phase1: font_metrics=ok exact_size=ok tabular_colon=ok frame_cache=ok raster_scratch=ok")
+        assert out.status is std.sys.Exit.Code { code: 0 }
+        let large_cmd = std.sys.command(bin)
+        std.sys.arg(mut large_cmd, "--headless-render")
+        std.sys.arg(mut large_cmd, png)
+        std.sys.arg(mut large_cmd, "--large-glyphs")
+        let large = std.sys.Process.run_status(large_cmd)?
+        assert large.stdout.contains("size=76 scale=2 every_glyph=ok small_pixels=ok single_bin=ok")
+        assert large.stdout.contains("size=200 scale=2 every_glyph=ok small_pixels=ok single_bin=ok")
+        assert large.stdout.contains("size=512 scale=2 every_glyph=ok small_pixels=ok single_bin=ok")
+        assert large.stdout.contains("pressure=ok fallback=ok") && large.stdout.contains("oversized=ok")
+        assert large.status is std.sys.Exit.Code { code: 0 }
+    }
+}
+
+test "ios/BloodViewController.m compiles and links all UIKit WindowHost ABI symbols including blood_ui_font_metrics" {
+    if std.os.target_os() != 1u8 { return }
+    provide { std.sys.FsSys, std.sys.SystemFs, std.sys.SystemEnv, std.sys.SystemProcess } {
+        let sdk = run(["xcrun", "--sdk", "iphonesimulator", "--show-sdk-path"])?
+        if !(sdk.status is std.sys.Exit.Code { code: 0 }) { return }
+        let td = std.r#test.TempDir.with_prefix("ui_ios_abi_link")?
+        defer std.r#test.TempDir.close_quiet(move td)
+        let inc: str = td.join(".")?
+        let hdr: str = td.join("BloodApp.h")?
+        let drv: str = td.join("ios_abi_check.m")?
+        let bin: str = td.join("ios_abi_check.bin")?
+        std.sys.write_text(hdr,
+            "#include <stdbool.h>\n#include <stdint.h>\nuint64_t blood_ios_open(const void *p, uint64_t n);\nbool blood_ios_close(uint64_t h);\nuint32_t blood_ios_event(uint64_t h, uint32_t k, uint32_t m, int32_t a, int32_t b, uint64_t now, bool r, const void *t, uint64_t tn);\nuint64_t blood_ios_snapshot(uint64_t h, void *out, uint64_t cap);\nuint64_t blood_last_trap_code(void);\nconst char *blood_last_trap_msg(void);\n"
+        )?
+        std.sys.write_text(drv,
+            "#import <UIKit/UIKit.h>\n#include \"BloodApp.h\"\n#include \"ui_host_abi.h\"\nuint64_t blood_ios_open(const void *p, uint64_t n) { (void)p; (void)n; return 1; }\nbool blood_ios_close(uint64_t h) { (void)h; return true; }\nuint32_t blood_ios_event(uint64_t h, uint32_t k, uint32_t m, int32_t a, int32_t b, uint64_t now, bool r, const void *t, uint64_t tn) { (void)h; (void)k; (void)m; (void)a; (void)b; (void)now; (void)r; (void)t; (void)tn; return 0; }\nuint64_t blood_ios_snapshot(uint64_t h, void *out, uint64_t cap) { (void)h; (void)out; (void)cap; return 0; }\nuint64_t blood_last_trap_code(void) { return 0; }\nconst char *blood_last_trap_msg(void) { return \"\"; }\nint main(void) {\n    float fm[4] = { 0 };\n    uint64_t n = blood_ui_font_metrics(0, 13.0f, 0, fm, 4);\n    float w = blood_ui_measure_text(0, (const uint8_t *)\"Hi\", 2, 13.0f, 0, NULL, 0);\n    uint64_t fs = blood_ui_toggle_fullscreen(0);\n    uint64_t pf = blood_ui_present_frame(0, NULL, 0, NULL, 0, NULL, 0, NULL, 0, NULL, 0, NULL, 0, NULL, 0, NULL, 0, 0, 0);\n    uint64_t a11y = blood_ui_a11y_update(0, NULL, 0, NULL, 0, NULL, 0, 0, 0);\n    uint64_t ann = blood_ui_a11y_announce(0, NULL, 0, 1);\n    return (n == 0 && w == 0.0f && fs == 0 && pf == 0 && a11y == 0 && ann == 0) ? 0 : 1;\n}\n"
+        )?
+        let built = run([
+            "xcrun", "--sdk", "iphonesimulator", "clang", "-std=c23", "-fobjc-arc",
+            "-Wall", "-Wextra", "-Werror", "-target", "arm64-apple-ios17.0-simulator",
+            "-I", inc, "-I", "pkg/ui", "-I", "pkg/ui/ios", "-I", "pkg/ui/mac",
+            drv, "pkg/ui/ios/BloodViewController.m", "pkg/ui/mac/metal_mac.m",
+            "-framework", "UIKit", "-framework", "Metal", "-framework", "QuartzCore",
+            "-framework", "CoreText", "-framework", "CoreGraphics", "-framework", "ImageIO",
+            "-framework", "UniformTypeIdentifiers", "-framework", "CoreVideo", "-framework", "IOSurface",
+            "-o", bin,
+        ])?
+        assert built.status is std.sys.Exit.Code { code: 0 }
+    }
+}
+
+test "ios/BloodViewController.m grants switch/checkbox nodes toggle-button activation traits for VoiceOver" {
+    provide { std.sys.FsSys, std.sys.SystemFs } {
+        let bvc: str = std.sys.Fs.read_text("pkg/ui/ios/BloodViewController.m")?
+        for row in [
+            "static UIAccessibilityTraits a11yTraitsForNode(const UiA11yNode *node)",
+            "if (node->role == UI_A11Y_ROLE_BUTTON || node->role == UI_A11Y_ROLE_SWITCH)",
+            "traits = UIAccessibilityTraitButton;",
+            "if (node->role == UI_A11Y_ROLE_SWITCH)",
+            "if (@available(iOS 17.0, *))",
+            "traits |= UIAccessibilityTraitToggleButton;",
+            "UIAccessibilityTraitNotEnabled",
+            "!(self.accessibilityTraits & UIAccessibilityTraitButton)",
+            "e.accessibilityTraits = a11yTraitsForNode(node);",
+        ] { assert bvc.contains(row) }
+    }
+}
+
+test "macOS Metal drops clip-needing text runs and clipped icons when MAX_CLIPS is exhausted while preserving fitting/deduped runs and unclipped icons" {
+    if std.os.target_os() != 1u8 { return }
+    provide { std.sys.FsSys, std.sys.SystemFs, std.sys.SystemEnv, std.sys.SystemProcess } {
+        let td = std.r#test.TempDir.with_prefix("ui_mac_clip_exhaust")?
+        defer std.r#test.TempDir.close_quiet(move td)
+        let mpath: str = td.join("mac_clip_exhaust.m")?
+        let bpath: str = td.join("mac_clip_exhaust.bin")?
+        let m_src: str = "#import <Foundation/Foundation.h>\n#include <math.h>\n#include <stdint.h>\n#include <stdlib.h>\n#include <string.h>\n#include \"pkg/ui/ui_clips.h\"\n#include \"pkg/ui/mac/ui_abi.h\"\nstatic size_t lit_box(const uint8_t *bgra, uint32_t w, uint32_t h, uint32_t x0, uint32_t y0, uint32_t bw, uint32_t bh) {\n    size_t n = 0;\n    for (uint32_t y = y0; y < y0 + bh && y < h; y++) {\n        for (uint32_t x = x0; x < x0 + bw && x < w; x++) {\n            const uint8_t *p = bgra + ((size_t)y * w + x) * 4u;\n            if (p[0] > 48u || p[1] > 48u || p[2] > 48u) n++;\n        }\n    }\n    return n;\n}\nint main(void) {\n    const uint32_t W = 256u, H = 128u;\n    const char *title = \"clip-exhaust\";\n    uint64_t host = blood_ui_open(W, H, (const uint8_t *)title, strlen(title), UI_WINDOW_HEADLESS_DAEMON | UI_WINDOW_SCALE_1X);\n    if (!host) return 1;\n    const char *bytes_s = \"ClipTextstar.fill\";\n    const uint8_t *bytes = (const uint8_t *)bytes_s;\n    uint64_t blen = (uint64_t)strlen(bytes_s);\n    ClipRect *clips = calloc(UI_CLIP_CAP, sizeof(ClipRect));\n    uint8_t *px = calloc((size_t)W * H * 4u, 1u);\n    if (!clips || !px) { blood_ui_close(host); return 2; }\n    for (uint32_t i = 0u; i < UI_CLIP_CAP; i++) { clips[i].rect = (blood_f32x4){ 0.0f, 0.0f, (float)W, (float)H }; }\n    TextRun tr;\n    memset(&tr, 0, sizeof(tr));\n    tr.rect = (blood_f32x4){ 12.0f, 12.0f, 16.0f, 32.0f };\n    tr.byte_off = 0u; tr.byte_len = 8u; tr.size_milli = (uint16_t)(18u * 16u);\n    tr.rgba[0] = 255u; tr.rgba[1] = 255u; tr.rgba[2] = 255u; tr.rgba[3] = 255u;\n    TextRun tr_fit = tr;\n    tr_fit.rect = (blood_f32x4){ 120.0f, 12.0f, 120.0f, 32.0f };\n    TextRun tr_fade = tr_fit;\n    tr_fade.rect = (blood_f32x4){ 12.0f, 44.0f, 96.0f, 18.0f };\n    tr_fade.clip = tr_fade.rect;\n    tr_fade.fade_y = 4.0f;\n    IconRun ic_clipped, ic_unclipped, ic_clipped2;\n    memset(&ic_clipped, 0, sizeof(ic_clipped));\n    ic_clipped.rect = (blood_f32x4){ 16.0f, 64.0f, 32.0f, 32.0f };\n    ic_clipped.clip = (blood_f32x4){ 16.0f, 64.0f, 32.0f, 32.0f };\n    ic_clipped.byte_off = 8u; ic_clipped.byte_len = 9u; ic_clipped.size_milli = (uint16_t)(24u * 16u);\n    ic_clipped.kind = UI_ICON_SYMBOL; ic_clipped.weight = 2u;\n    ic_clipped.rgba[0] = 40u; ic_clipped.rgba[1] = 240u; ic_clipped.rgba[2] = 255u; ic_clipped.rgba[3] = 255u;\n    ic_unclipped = ic_clipped;\n    ic_unclipped.rect = (blood_f32x4){ 80.0f, 64.0f, 32.0f, 32.0f };\n    ic_unclipped.clip = (blood_f32x4){ 0.0f, 0.0f, 0.0f, 0.0f };\n    ic_clipped2 = ic_clipped;\n    ic_clipped2.rect = (blood_f32x4){ 144.0f, 64.0f, 32.0f, 32.0f };\n    ic_clipped2.clip = (blood_f32x4){ 144.0f, 64.0f, 32.0f, 32.0f };\n    IconRun pair[2] = { ic_clipped, ic_unclipped };\n    TextRun trs[3] = { tr, tr_fit, tr_fade };\n    blood_ui_present_frame(host, NULL, 0, NULL, 0, pair, 2, trs, 3, bytes, blen, NULL, 0, NULL, 0, clips, UI_CLIP_CAP, UI_PRESENT_OFFSCREEN, 0);\n    if (blood_ui_read_pixels(host, px, (uint64_t)W * H * 4u) != (uint64_t)W * H * 4u) return 3;\n    if (lit_box(px, W, H, 12, 12, 96, 32) != 0u) return 4;\n    if (lit_box(px, W, H, 120, 12, 120, 32) == 0u) return 14;\n    if (lit_box(px, W, H, 12, 44, 96, 18) != 0u) return 15;\n    if (lit_box(px, W, H, 16, 64, 32, 32) != 0u) return 5;\n    if (lit_box(px, W, H, 80, 64, 32, 32) == 0u) return 6;\n    clips[1].rect = (blood_f32x4){ 160.0f, 44.0f, 16.0f, 18.0f };\n    TextRun tr_ref = tr;\n    tr_ref.rect = (blood_f32x4){ 160.0f, 44.0f, 16.0f, 18.0f };\n    tr_ref.align = UI_RUN_CLIP_INDEX;\n    uint32_t r1 = 1u; memcpy(&tr_ref.clip, &r1, sizeof(r1));\n    blood_ui_present_frame(host, NULL, 0, NULL, 0, NULL, 0, &tr_ref, 1, bytes, blen, NULL, 0, NULL, 0, clips, UI_CLIP_CAP, UI_PRESENT_OFFSCREEN, 0);\n    if (blood_ui_read_pixels(host, px, (uint64_t)W * H * 4u) != (uint64_t)W * H * 4u) return 16;\n    if (lit_box(px, W, H, 160, 44, 16, 18) == 0u || lit_box(px, W, H, 178, 44, 60, 18) != 0u) return 17;\n    TextRun tr_dup1 = tr; tr_dup1.rgba[1] = 0u; tr_dup1.rgba[2] = 0u;\n    TextRun tr_dup2 = tr; tr_dup2.rgba[0] = 0u; tr_dup2.rgba[1] = 0u; tr_dup2.rgba[2] = 255u;\n    TextRun tr_extra = tr; tr_extra.rect = (blood_f32x4){ 48.0f, 12.0f, 16.0f, 32.0f };\n    TextRun dtrs[3] = { tr_dup1, tr_dup2, tr_extra };\n    blood_ui_present_frame(host, NULL, 0, NULL, 0, NULL, 0, dtrs, 3, bytes, blen, NULL, 0, NULL, 0, clips, UI_CLIP_CAP - 1u, UI_PRESENT_OFFSCREEN, 0);\n    if (blood_ui_read_pixels(host, px, (uint64_t)W * H * 4u) != (uint64_t)W * H * 4u) return 18;\n    size_t blue_px = 0;\n    for (uint32_t y = 12; y < 44; y++) for (uint32_t x = 12; x < 28; x++) if (px[(y * W + x) * 4u + 0u] > 48u) blue_px++;\n    if (blue_px == 0u || lit_box(px, W, H, 48, 12, 48, 32) != 0u) return 19;\n    IconRun two_clipped[2] = { ic_clipped, ic_clipped2 };\n    blood_ui_present_frame(host, NULL, 0, NULL, 0, two_clipped, 2, &tr, 1, bytes, blen, NULL, 0, NULL, 0, clips, UI_CLIP_CAP - 1u, UI_PRESENT_OFFSCREEN, 0);\n    if (blood_ui_read_pixels(host, px, (uint64_t)W * H * 4u) != (uint64_t)W * H * 4u) return 7;\n    if (lit_box(px, W, H, 16, 64, 32, 32) == 0u) return 8;\n    if (lit_box(px, W, H, 144, 64, 32, 32) != 0u) return 9;\n    if (lit_box(px, W, H, 12, 12, 96, 32) != 0u) return 10;\n    IconRun ic_nan = ic_clipped;\n    ic_nan.clip = (blood_f32x4){ 16.0f, 64.0f, NAN, 32.0f };\n    TextRun tr_nan = tr;\n    tr_nan.clip = (blood_f32x4){ NAN, 0.0f, 200.0f, 32.0f };\n    blood_ui_present_frame(host, NULL, 0, NULL, 0, &ic_nan, 1, &tr_nan, 1, bytes, blen, NULL, 0, NULL, 0, NULL, 0, UI_PRESENT_OFFSCREEN, 0);\n    if (blood_ui_read_pixels(host, px, (uint64_t)W * H * 4u) != (uint64_t)W * H * 4u) return 11;\n    if (lit_box(px, W, H, 16, 64, 32, 32) != 0u) return 12;\n    if (lit_box(px, W, H, 12, 12, 200, 32) != 0u) return 13;\n    free(px); free(clips);\n    blood_ui_close(host);\n    return 0;\n}\n"
+        std.sys.write_text(mpath, m_src)?
+        let built = run([
+            "xcrun", "clang", "-std=c23", "-Wall", "-Wextra", "-Werror", "-fobjc-arc",
+            "-I.", "-Ipkg/ui", "-Ipkg/ui/mac",
+            mpath, "pkg/ui/mac/shell_mac.m", "pkg/ui/mac/metal_mac.m", "pkg/ui/mac/a11y_mac.m",
+            "-framework", "Cocoa", "-framework", "Metal", "-framework", "QuartzCore", "-framework", "CoreText",
+            "-framework", "ImageIO", "-framework", "UniformTypeIdentifiers", "-framework", "Carbon",
+            "-framework", "CoreVideo", "-framework", "IOSurface", "-o", bpath.clone(),
+        ])?
+        assert built.status is std.sys.Exit.Code { code: 0 }
+        let ran = run([bpath])?
+        assert ran.status is std.sys.Exit.Code { code: 0 }
+    }
+}
+test "macOS Metal centers RUN_TRIM_CAP text on cap height within 1 px and caps explicit-pt SF Symbol scale" {
+    if std.os.target_os() != 1u8 { return }
+    provide { std.sys.FsSys, std.sys.SystemFs, std.sys.SystemEnv, std.sys.SystemProcess } {
+        let td = std.r#test.TempDir.with_prefix("ui_mac_trim_cap")?
+        defer std.r#test.TempDir.close_quiet(move td)
+        let mpath: str = td.join("mac_trim_cap.m")?
+        let bpath: str = td.join("mac_trim_cap.bin")?
+        let m_src: str = "#import <Foundation/Foundation.h>\n#include <stdint.h>\n#include <stdio.h>\n#include <stdlib.h>\n#include <string.h>\n#include \"pkg/ui/ui_clips.h\"\n#include \"pkg/ui/mac/ui_abi.h\"\nstatic int check_case(const uint8_t *bgra, uint32_t stride_w, uint32_t bx, uint32_t by, uint32_t bw, uint32_t bh, bool check_x, const char *label) {\n    int x0 = (int)bw, x1 = -1, y0 = (int)bh, y1 = -1;\n    for (uint32_t y = 0; y < bh; y++) {\n        for (uint32_t x = 0; x < bw; x++) {\n            const uint8_t *p = bgra + ((size_t)(by + y) * stride_w + (bx + x)) * 4u;\n            if (p[0] > 96u || p[1] > 96u || p[2] > 96u) {\n                if ((int)x < x0) x0 = (int)x; if ((int)x > x1) x1 = (int)x;\n                if ((int)y < y0) y0 = (int)y; if ((int)y > y1) y1 = (int)y;\n            }\n        }\n    }\n    if (x1 < 0 || y1 < 0) { fprintf(stderr, \"%s: empty\\n\", label); return 1; }\n    int tg = y0, bg = (int)bh - 1 - y1, lg = x0, rg = (int)bw - 1 - x1;\n    if (abs(tg - bg) > 1) { fprintf(stderr, \"%s: vertical off tg=%d bg=%d\\n\", label, tg, bg); return 2; }\n    if (check_x && abs(lg - rg) > 1) { fprintf(stderr, \"%s: horizontal off lg=%d rg=%d\\n\", label, lg, rg); return 3; }\n    return 0;\n}\nint main(void) {\n    const uint32_t W = 256u, H = 128u;\n    const char *title = \"trim-cap\";\n    uint64_t host = blood_ui_open(W, H, (const uint8_t *)title, strlen(title), UI_WINDOW_HEADLESS_DAEMON);\n    if (!host) return 10;\n    uint32_t pw = W * 2u, ph = H * 2u;\n    uint8_t *px = calloc((size_t)pw * ph * 4u, 1u);\n    if (!px) { blood_ui_close(host); return 11; }\n    const char *bytes_s = \"NEWSENDDA12BLOODplus\";\n    const uint8_t *bytes = (const uint8_t *)bytes_s;\n    uint64_t blen = (uint64_t)strlen(bytes_s);\n    struct { float x, y, w, h, pt; uint32_t off, len; uint8_t face; bool cx; const char *lbl; } cases[] = {\n        { 10, 10, 44, 18, 11.0f, 0, 3, 2, true, \"NEW\" },\n        { 64, 10, 58, 26, 13.0f, 3, 4, 2, true, \"SEND\" },\n        { 132, 10, 36, 36, 13.0f, 7, 2, 2, true, \"DA\" },\n        { 178, 10, 18, 18, 11.0f, 9, 1, 2, true, \"1\" },\n        { 204, 10, 18, 18, 11.0f, 10, 1, 2, true, \"2\" },\n        { 10, 56, 60, 26, 10.5f, 11, 5, 4, true, \"BLOOD\" },\n    };\n    TextRun runs[6];\n    memset(runs, 0, sizeof(runs));\n    for (int i = 0; i < 6; i++) {\n        runs[i].rect = (blood_f32x4){ cases[i].x, cases[i].y, cases[i].w, cases[i].h };\n        runs[i].byte_off = cases[i].off; runs[i].byte_len = cases[i].len;\n        runs[i].size_milli = (uint16_t)(cases[i].pt * 16.0f + 0.5f);\n        runs[i].face = cases[i].face;\n        runs[i].align = 1u | UI_RUN_TRIM_CAP | UI_RUN_ON_DARK;\n        runs[i].rgba[0] = 255u; runs[i].rgba[1] = 255u; runs[i].rgba[2] = 255u; runs[i].rgba[3] = 255u;\n    }\n    IconRun ic;\n    memset(&ic, 0, sizeof(ic));\n    ic.rect = (blood_f32x4){ 90, 56, 32, 32 };\n    ic.byte_off = 16; ic.byte_len = 4; ic.size_milli = (uint16_t)(7.0f * 16.0f);\n    ic.kind = UI_ICON_SYMBOL; ic.weight = 0;\n    ic.rgba[0] = 255u; ic.rgba[1] = 255u; ic.rgba[2] = 255u; ic.rgba[3] = 255u;\n    blood_ui_present_frame(host, NULL, 0, NULL, 0, &ic, 1, runs, 6, bytes, blen, NULL, 0, NULL, 0, NULL, 0, UI_PRESENT_OFFSCREEN, 0);\n    uint64_t got = blood_ui_read_pixels(host, px, (uint64_t)pw * ph * 4u);\n    uint32_t sc = (got == (uint64_t)W * H * 4u) ? 1u : 2u;\n    uint32_t sw = W * sc;\n    int rc = 0;\n    for (int i = 0; i < 6 && rc == 0; i++) {\n        rc = check_case(px, sw, (uint32_t)cases[i].x * sc, (uint32_t)cases[i].y * sc, (uint32_t)cases[i].w * sc, (uint32_t)cases[i].h * sc, cases[i].cx, cases[i].lbl);\n    }\n    if (rc == 0) {\n        int iy0 = 64, iy1 = -1;\n        for (uint32_t y = 0; y < 32u * sc; y++) {\n            for (uint32_t x = 0; x < 32u * sc; x++) {\n                const uint8_t *p = px + ((size_t)(56u * sc + y) * sw + (90u * sc + x)) * 4u;\n                if (p[0] > 96u) { if ((int)y < iy0) iy0 = (int)y; if ((int)y > iy1) iy1 = (int)y; }\n            }\n        }\n        int ih = iy1 - iy0 + 1;\n        if (iy1 < 0 || ih > (int)(12u * sc)) { fprintf(stderr, \"plus 7pt upscaled: h=%d sc=%u\\n\", ih, sc); rc = 4; }\n    }\n    free(px); blood_ui_close(host);\n    return rc;\n}\n"
+        std.sys.write_text(mpath, m_src)?
+        let built = run([
+            "xcrun", "clang", "-std=c23", "-Wall", "-Wextra", "-Werror", "-fobjc-arc",
+            "-I.", "-Ipkg/ui", "-Ipkg/ui/mac",
+            mpath, "pkg/ui/mac/shell_mac.m", "pkg/ui/mac/metal_mac.m", "pkg/ui/mac/a11y_mac.m",
+            "-framework", "Cocoa", "-framework", "Metal", "-framework", "QuartzCore", "-framework", "CoreText",
+            "-framework", "ImageIO", "-framework", "UniformTypeIdentifiers", "-framework", "Carbon",
+            "-framework", "CoreVideo", "-framework", "IOSurface", "-o", bpath.clone(),
+        ])?
+        assert built.status is std.sys.Exit.Code { code: 0 }
+        let ran = run([bpath])?
+        assert ran.status is std.sys.Exit.Code { code: 0 }
+    }
+}
+
+test "macOS Metal interleaves overlay quads and images by ascending draw band across sorted and unsorted direct frames" {
+    if std.os.target_os() != 1u8 { return }
+    provide { std.sys.FsSys, std.sys.SystemFs, std.sys.SystemEnv, std.sys.SystemProcess } {
+        let td = std.r#test.TempDir.with_prefix("ui_mac_ov_band")?
+        defer std.r#test.TempDir.close_quiet(move td)
+        let mpath: str = td.join("mac_ov_band.m")?
+        let bpath: str = td.join("mac_ov_band.bin")?
+        let m_src: str = "#import <Foundation/Foundation.h>\n#include <stdint.h>\n#include <stdlib.h>\n#include <string.h>\n#include \"pkg/ui/ui_clips.h\"\n#include \"pkg/ui/mac/ui_abi.h\"\nstatic QuadInst mkq(float inset, float side, uint32_t band, float r, float g, float b) {\n    QuadInst q; memset(&q, 0, sizeof(q));\n    q.rect = (blood_f32x4){ inset, inset, side, side };\n    q.kind = 0u;\n    q.flags = UI_FLAG_OVERLAY | ((band & UI_MAX_OVERLAY_BAND) << UI_FLAG_OVERLAY_BAND_SHIFT);\n    q.fill = (blood_f16x4){ (_Float16)r, (_Float16)g, (_Float16)b, (_Float16)1.0f };\n    return q;\n}\nstatic ImageInst mki(float inset, float side, uint32_t img, uint32_t band) {\n    ImageInst im; memset(&im, 0, sizeof(im));\n    im.rect = (blood_f32x4){ inset, inset, side, side };\n    im.uv = (blood_f32x4){ 0.0f, 0.0f, 1.0f, 1.0f };\n    im.tint = (blood_f16x4){ (_Float16)1.0f, (_Float16)1.0f, (_Float16)1.0f, (_Float16)1.0f };\n    im.image = img;\n    im.flags = UI_FLAG_OVERLAY | ((band & UI_MAX_OVERLAY_BAND) << UI_FLAG_OVERLAY_BAND_SHIFT);\n    return im;\n}\nstatic int is_rgb(const uint8_t *bgra, uint32_t w, uint32_t x, uint32_t y, int r, int g, int b) {\n    const uint8_t *p = bgra + ((size_t)y * w + x) * 4u;\n    int br = p[2], bg = p[1], bb = p[0];\n    return (r ? br > 200 : br < 40) && (g ? bg > 200 : bg < 40) && (b ? bb > 200 : bb < 40);\n}\nstatic int check_rings(const uint8_t *px, uint32_t w) {\n    if (!is_rgb(px, w, 5, 5, 1, 0, 0)) return 1;\n    if (!is_rgb(px, w, 15, 15, 0, 1, 0)) return 2;\n    if (!is_rgb(px, w, 25, 25, 0, 0, 1)) return 3;\n    if (!is_rgb(px, w, 35, 35, 1, 1, 0)) return 4;\n    if (!is_rgb(px, w, 45, 45, 1, 1, 1)) return 5;\n    if (!is_rgb(px, w, 55, 55, 0, 1, 1)) return 6;\n    if (!is_rgb(px, w, 60, 72, 1, 0, 1)) return 7;\n    return 0;\n}\nint main(void) {\n    const uint32_t W = 128u, H = 128u;\n    const char *title = \"ov-band\";\n    int exit_code = 0;\n    uint8_t *px = NULL;\n    uint64_t host = blood_ui_open(W, H, (const uint8_t *)title, strlen(title), UI_WINDOW_HEADLESS_DAEMON | UI_WINDOW_SCALE_1X);\n    if (!host) return 10;\n    uint8_t green_px[16], yellow_px[16];\n    for (int i = 0; i < 4; i++) {\n        green_px[i*4+0] = 0; green_px[i*4+1] = 255; green_px[i*4+2] = 0; green_px[i*4+3] = 255;\n        yellow_px[i*4+0] = 255; yellow_px[i*4+1] = 255; yellow_px[i*4+2] = 0; yellow_px[i*4+3] = 255;\n    }\n    uint32_t ig = (uint32_t)blood_ui_image(host, 0, green_px, sizeof(green_px), 2, 2);\n    uint32_t iy = (uint32_t)blood_ui_image(host, 0, yellow_px, sizeof(yellow_px), 2, 2);\n    if (!ig || !iy) { exit_code = 11; goto done; }\n    px = calloc((size_t)W * H * 4u, 1u);\n    if (!px) { exit_code = 12; goto done; }\n    TriInst tri; memset(&tri, 0, sizeof(tri));\n    tri.a = (blood_f32x2){ 50.0f, 50.0f };\n    tri.b = (blood_f32x2){ 70.0f, 50.0f };\n    tri.c = (blood_f32x2){ 50.0f, 70.0f };\n    blood_f16x4 cyan = (blood_f16x4){ (_Float16)0.0f, (_Float16)1.0f, (_Float16)1.0f, (_Float16)1.0f };\n    tri.ink_a = cyan; tri.ink_b = cyan; tri.ink_c = cyan;\n    tri.meta = (blood_u32x4){ UI_NO_CLIP, UI_FLAG_OVERLAY | (5u << UI_TRI_BAND_SHIFT), 0u, 0u };\n    StrokeInst st; memset(&st, 0, sizeof(st));\n    st.ctrl = (blood_f32x4){ 50.0f, 72.0f, 60.0f, 72.0f };\n    st.end_w = (blood_f32x4){ 70.0f, 72.0f, 3.0f, 20.0f };\n    st.arc = (blood_f16x4){ (_Float16)0.0f, (_Float16)20.0f, (_Float16)0.0f, (_Float16)0.0f };\n    st.ink = (blood_f16x4){ (_Float16)1.0f, (_Float16)0.0f, (_Float16)1.0f, (_Float16)1.0f };\n    st.meta = (blood_u32x4){ UI_NO_CLIP, 0u, UI_STROKE_OVERLAY | (5u << UI_STROKE_BAND_SHIFT), 0u };\n    QuadInst qs_sorted[3] = { mkq(0, 120, 0, 1, 0, 0), mkq(20, 80, 1, 0, 0, 1), mkq(40, 40, 5, 1, 1, 1) };\n    ImageInst is_sorted[2] = { mki(10, 100, ig, 0), mki(30, 60, iy, 1) };\n    blood_ui_present_frame(host, qs_sorted, 3, &tri, 1, NULL, 0, NULL, 0, NULL, 0, &st, 1, is_sorted, 2, NULL, 0, UI_PRESENT_OFFSCREEN, 0);\n    if (blood_ui_read_pixels(host, px, (uint64_t)W * H * 4u) != (uint64_t)W * H * 4u) { exit_code = 13; goto done; }\n    int rc = check_rings(px, W);\n    if (rc) { exit_code = 20 + rc; goto done; }\n    QuadInst qs_rev[3] = { qs_sorted[2], qs_sorted[1], qs_sorted[0] };\n    ImageInst is_rev[2] = { is_sorted[1], is_sorted[0] };\n    blood_ui_present_frame(host, qs_rev, 3, &tri, 1, NULL, 0, NULL, 0, NULL, 0, &st, 1, is_rev, 2, NULL, 0, UI_PRESENT_OFFSCREEN, 0);\n    memset(px, 0, (size_t)W * H * 4u);\n    if (blood_ui_read_pixels(host, px, (uint64_t)W * H * 4u) != (uint64_t)W * H * 4u) { exit_code = 14; goto done; }\n    rc = check_rings(px, W);\n    if (rc) { exit_code = 30 + rc; goto done; }\ndone:\n    free(px);\n    blood_ui_close(host);\n    return exit_code;\n}\n"
+        std.sys.write_text(mpath, m_src)?
+        let built = run([
+            "xcrun", "clang", "-std=c23", "-Wall", "-Wextra", "-Werror", "-fobjc-arc",
+            "-I.", "-Ipkg/ui", "-Ipkg/ui/mac",
+            mpath, "pkg/ui/mac/shell_mac.m", "pkg/ui/mac/metal_mac.m", "pkg/ui/mac/a11y_mac.m",
+            "-framework", "Cocoa", "-framework", "Metal", "-framework", "QuartzCore", "-framework", "CoreText",
+            "-framework", "ImageIO", "-framework", "UniformTypeIdentifiers", "-framework", "Carbon",
+            "-framework", "CoreVideo", "-framework", "IOSurface", "-o", bpath.clone(),
+        ])?
+        assert built.status is std.sys.Exit.Code { code: 0 }
+        let ran = run([bpath])?
+        assert ran.status is std.sys.Exit.Code { code: 0 }
+    }
+}

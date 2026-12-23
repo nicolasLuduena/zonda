@@ -1,0 +1,232 @@
+/// `gpu_route`: Zonda's shape shader, rendered off-screen every frame and shown in a `ui` window on
+/// the window's own GPU device.
+///
+///   gpu_route                    opens a window (Escape closes it)
+///   gpu_route --window-bench N   same, and prints frame timing after N frames
+///   gpu_route --bench N          off-screen, paced to 120 Hz; prints frame timing
+///   ... --wait                   off-screen: also waits for the GPU each frame, and times that
+///   ... --size W H               texture size in pixels (default 960 720)
+///   ... --float                  Rgba16Float instead of Bgra8Unorm
+///   ... --still                  one fixed moment, drawn again every frame
+///   ... --clear                  a transparent background, so the window shows through
+///   ... --resize                 a new texture of another size every frame
+///   ... --shot out.png           off-screen: saves the window's last frame
+///   ... --dump out.bin           saves the texture itself (the only mode that reads the GPU back)
+namespace gpu_route
+
+const SLOT: u32 = 1
+const BAR: f32 = 40.0
+const REFRESH_NS: u64 = 8333333
+const WARMUP: u64 = 10
+
+/// What our patch adds to ui's Linux host (vendor/blood/pkg/ui/linux/ui_linux.h).
+extern service HostGpu {
+    fn lend(host: u64, mut device: u64, mut queue: u64) -> u64 = "blood_linux_lend_gpu"
+    fn show(host: u64, slot: u64, view: u64) -> u64 = "blood_linux_show_texture"
+}
+extern service Sleep { fn us(n: u32) -> i32 = "usleep" }
+
+@derive(Eq, Show, Copy)
+enum Msg { Quit }
+
+/// `tex_*` is the texture's size and `win_w` the window's width, all in device pixels.
+@derive(Copy)
+struct App { tex_w: f32, tex_h: f32, win_w: f32, label: u64 = 0 }
+
+impl ui.App<Msg> for App {
+    fn draw(s: App, mut v: ui.View<Msg>) {
+        let t = ui.Theme.dark()
+        let bar = v.style(ui.Style { bg: .Some(t.surface), pad: ui.Insets.all(10.0) })
+        v.col("root", ui.Box { w: .Fill, h: .Fill }) { mut v =>
+            v.key(ui.KeyIn.Escape, ui.Mods {}, .Quit)
+            // One texel to one device pixel, whatever the display's scale.
+            let scale = s.win_w / v.width()
+            v.image("canvas", ui.Size { w: s.tex_w / scale, h: s.tex_h / scale }, ui.ImageId.external(ui.ExternalSlot { raw: SLOT }))
+            v.row("bar", ui.Box { w: .Fill, h: .Fixed(BAR), style: bar }) { mut v =>
+                v.text("label", "shape.wgsl on the window's GPU device, frame ${s.label}", v.style(ui.Style { font: ui.Font.body() }))
+            }
+        }
+    }
+    fn on(mut _s: App, _msg: Msg, mut cmds: ui.Cmds<Msg>) { cmds.quit() }
+}
+
+/// The scene of `crates/zonda-render/tests/acceptance_shape_rendering_and_parity.rs`, moving with
+/// `turns`; at 0 it is exactly that scene.
+fn scene(turns: f64, clear: bool) -> Canvas {
+    let deg = turns * 360.0
+    let swing = (turns * std.f64.TAU).sin().to_f32()
+    Canvas {
+        w: 320.0, h: 240.0
+        background: if clear { Rgba { r: 0.0, g: 0.0, b: 0.0, a: 0.0 } } else { rgb8(16, 20, 28) }
+        shapes: [
+            Shape { geometry: .Rect { w: 120.0, h: 80.0, radius: 24.0 }, fill: .Solid(rgb8(230, 80, 60)), stroke: rgb8(250, 250, 255), stroke_w: 4.0, x: 90.0, y: 70.0, rotation_deg: deg }
+            Shape { geometry: .Rect { w: 120.0, h: 80.0, radius: 8.0 }, fill: .Gradient { angle_deg: deg, from: rgb8(240, 40, 40), to: rgb8(40, 80, 240) }, x: 240.0, y: 70.0 }
+            Shape { geometry: .Ellipse { w: 100.0, h: 80.0 }, fill: .Solid(rgb8(40, 210, 120)), stroke: rgb8(231, 164, 59), stroke_w: 3.0, x: 90.0 + swing * 30.0, y: 175.0, scale_x: 1.1, scale_y: 0.9, opacity: 0.85 }
+            Shape { geometry: .Line { x2: 110.0, y2: 0.0 }, stroke: rgb8(255, 225, 80), stroke_w: 6.0, x: 240.0, y: 175.0, rotation_deg: 20.0 + deg }
+        ]
+    }
+}
+
+struct Options {
+    bench: u64 = 0
+    offscreen: bool = false
+    wait: bool = false
+    still: bool = false
+    clear: bool = false
+    resize: bool = false
+    format: u32 = BGRA8_UNORM
+    w: u32 = 960
+    h: u32 = 720
+    shot: str = ""
+    dump: str = ""
+}
+
+fn number(i: u64) -> Option<u64> needs { std.sys.Env } {
+    let .Some(arg) = std.sys.Env.arg(i) else { return .None }
+    try { Option<u64>.Some(arg.parse_u64()?) } catch { _ => .None }
+}
+
+fn parse() -> Option<Options> needs { std.sys.Env } {
+    let o = Options {}
+    let i: u64 = 0
+    while std.sys.Env.arg(i) is .Some(arg) {
+        i += 1
+        if arg == "--bench" || arg == "--window-bench" {
+            o.offscreen = arg == "--bench"
+            o.bench = number(i)?
+            i += 1
+        } else if arg == "--size" {
+            o.w = number(i)?.to_u32()
+            o.h = number(i + 1)?.to_u32()
+            i += 2
+        } else if arg == "--shot" { o.shot = std.sys.Env.arg(i)?; i += 1 }
+        else if arg == "--dump" { o.dump = std.sys.Env.arg(i)?; i += 1 }
+        else if arg == "--wait" { o.wait = true }
+        else if arg == "--still" { o.still = true }
+        else if arg == "--clear" { o.clear = true }
+        else if arg == "--resize" { o.resize = true }
+        else if arg == "--float" { o.format = RGBA16_FLOAT }
+        else { return .None }
+    }
+    .Some(o)
+}
+
+fn say(line: str) needs { std.sys.Stdio } { try { std.sys.Stdio.write_out("${line}\n")? } catch { std.sys.IoError { .. } => {} } }
+
+fn ms3(ns: u64) -> str {
+    let us = ns / 1000
+    let frac = us % 1000
+    "${us / 1000}.${if frac < 10 { "00" } else if frac < 100 { "0" } else { "" }}${frac}"
+}
+
+/// The value `percent` of the way through sorted `xs`.
+fn at(xs: [u64], percent: u64) -> str { ms3(xs[std.num.min(xs.len() * percent / 100, xs.len() - 1)]) }
+
+fn line(name: str, mut xs: Vec<u64>) needs { std.sys.Stdio } {
+    if xs.is_empty() { return }
+    xs.sort()
+    say("${name}: p50 ${at(xs, 50)}  p95 ${at(xs, 95)}  p99 ${at(xs, 99)}  max ${at(xs, 100)} ms")
+}
+
+pub fn main() -> u8 {
+    provide { ui.WindowHost, Wgpu, Memory, Callbacks, HostGpu, Sleep, std.Unsafe, std.sys.SystemEnv, std.sys.SystemStdio, std.sys.FsSys, std.sys.SystemFs } {
+        let .Some(o) = parse() else {
+            std.sys.Stdio.eprintln("usage: gpu_route [--bench N [--wait] | --window-bench N] [--size W H] [--float] [--still] [--clear] [--resize] [--shot out.png] [--dump out.bin]")
+            return 2
+        }
+        run(o)
+    }
+}
+
+fn run(o: Options) -> u8 needs { ui.WindowHost, Wgpu, Memory, Callbacks, HostGpu, Sleep, std.Unsafe, std.sys.Stdio, std.sys.Fs } {
+    let win_w = o.w.to_f32()
+    let win_h = o.h.to_f32() + BAR
+    let mode = if o.offscreen { ui.SurfaceMode.Headless { scale: .Scale1x } } else { ui.SurfaceMode.Standard {} }
+    let sh = ui.Window.open(win_w, win_h, "gpu_route", ui.tokens.Theme.Dark, mode)
+    if !sh.is_open() { std.sys.Stdio.eprintln("gpu_route: no window"); return 1 }
+
+    let device: u64 = 0
+    let queue: u64 = 0
+    let gpu_id = HostGpu.lend(sh.host_handle(), mut device, mut queue)
+    // Binds the slot in ui's render plan; from here only the texture behind it changes.
+    let bound = sh.upload_external(ui.ExternalSlot { raw: SLOT }, ui.engine.shell_bytes("\u{0}\u{0}\u{0}\u{1}").view_of(), 1, 1, .Rgba8)
+    if gpu_id == 0 || !bound { std.sys.Stdio.eprintln("gpu_route: the window has no GPU to lend"); sh.close(); return 1 }
+
+    let renderer = Renderer.new(device, queue, o.format)
+    let target = renderer.target(o.w, o.h)
+    if HostGpu.show(sh.host_handle(), SLOT.to_u64(), target.view) == 0 { std.sys.Stdio.eprintln("gpu_route: could not show the texture"); return 1 }
+
+    let app = App { tex_w: o.w.to_f32(), tex_h: o.h.to_f32(), win_w }
+    let w = ui.Scene.open<Msg>(64, win_w, win_h)
+    let ev: buf<ui.engine.HostEvent> = std.buf.filled<ui.engine.HostEvent>(16, ui.engine.HostEvent { kind: 0u32, mods: 0u32, a: 0, b: 0, t_ns: 0u64 })
+    let text = ui.OutlineText { advance: 8.5 }
+
+    let gaps: Vec<u64> = []
+    let ours: Vec<u64> = []
+    let cpu: Vec<u64> = []
+    let done: Vec<u64> = []
+    let frames: u64 = 0
+    let last_ns: u64 = 0
+    let begun = ui.WindowHost.now_ns()
+    let deadline = begun
+    loop {
+        let into: [ui.engine.HostEvent] = std.buf.slice_mut<ui.engine.HostEvent>(mut ev, 0u64, 16u64)
+        if !sh.poll_inputs(0, mut into, mut w, mut app, text) { break }
+        if o.offscreen {
+            deadline += REFRESH_NS
+            let now = ui.WindowHost.now_ns()
+            if now < deadline { let _ = Sleep.us(((deadline - now) / 1000).to_u32()) }
+        }
+        let t0 = ui.WindowHost.now_ns()
+        w.input(mut app, ui.Input.Tick { now_ns: t0 })
+        if o.resize {
+            target.close()
+            target = renderer.target(o.w - (frames % 200).to_u32(), o.h - (frames % 100).to_u32())
+            let _ = HostGpu.show(sh.host_handle(), SLOT.to_u64(), target.view)
+            app.tex_w = target.w.to_f32()
+            app.tex_h = target.h.to_f32()
+        }
+        let turns = if o.still { 0.0 } else { (t0 - begun).to_f64() / 8.0e9 }
+        renderer.render(scene(turns, o.clear), target)
+        let t1 = ui.WindowHost.now_ns()
+        app.label = frames
+        app.win_w = sh.pixel_size().w.to_f32()
+        w.invalidate()
+        let kind = w.step(app, mut sh, text)
+        let t2 = ui.WindowHost.now_ns()
+        let gpu_us = sh.present(mut w, kind, true)
+        if gpu_us == 0 { continue }
+        let now = ui.WindowHost.now_ns()
+        if o.wait { let _ = Wgpu.poll(device, 1, 0) }
+        frames += 1
+        if o.bench == 0 { continue }
+        let stamp = if o.offscreen { t0 } else { now }
+        if frames > WARMUP {
+            gaps.push(stamp - last_ns)
+            ours.push(t1 - t0)
+            // A window's `present` also waits for the display, so count what the host reports.
+            cpu.push((t2 - t0) + gpu_us * 1000)
+            if o.wait { done.push(ui.WindowHost.now_ns() - t0) }
+        }
+        last_ns = stamp
+        if frames == WARMUP + o.bench { break }
+    }
+    if o.bench > 0 {
+        say("${o.bench} frames, ${o.w}x${o.h} texture, drawn again for each")
+        line("frame gap", mut gaps)
+        line("our render (cpu)", mut ours)
+        line("whole frame (cpu + submit)", mut cpu)
+        line("until the GPU is done", mut done)
+    }
+    let ok = true
+    if o.shot != "" { ok = sh.screenshot(o.shot) }
+    if o.dump != "" {
+        let bytes = read_back(renderer, target, if o.format == RGBA16_FLOAT { 8 } else { 4 })
+        ok = ok && !bytes.is_empty() && (try { std.sys.Fs.write_atomic(o.dump, bytes.view_of())?; true } catch { std.sys.IoError { .. } => false })
+    }
+    if HostGpu.lend(sh.host_handle(), mut device, mut queue) != gpu_id { std.sys.Stdio.eprintln("gpu_route: the device changed"); ok = false }
+    target.close()
+    renderer.close()
+    sh.close()
+    if ok { 0 } else { 1 }
+}
