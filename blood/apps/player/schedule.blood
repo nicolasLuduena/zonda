@@ -1,0 +1,106 @@
+/// What plays when: pure arithmetic on ticks, with no files, sound or window. Playback goes round
+/// the timeline for ever, so times here keep counting: the second round starts at `duration`.
+namespace player
+
+/// A part of a file on the timeline: from `timeline_in` on it plays `duration` of the file, which
+/// starts at `source_in`. Picture and sound count from the start of their own stream, as in Rust.
+@derive(Eq, Show)
+pub struct Span {
+    path: str
+    timeline_in: zonda.time.Ticks
+    duration: zonda.time.Ticks
+    source_in: zonda.time.Ticks
+}
+
+/// Why a list of spans can't be played. `at` is the first bad one.
+@derive(Copy, Eq, Show)
+pub enum BadSpans {
+    NoDuration
+    /// It is empty, starts before its file does, or runs past the end of the timeline.
+    OutOfRange { at: u64 }
+    /// It starts before the one in front of it ends.
+    Overlap { at: u64 }
+}
+
+/// Ticks in one sample at 48 kHz. It divides exactly.
+pub const SAMPLE: i64 = 14_700
+
+pub struct Schedule { spans: Vec<Span>, duration: i64 }
+
+/// One pass over a span, on the clock that keeps counting.
+@derive(Copy, Eq, Show)
+pub struct Turn { span: u64, start: i64, end: i64 }
+
+/// The samples of `span` from `from` on, or silence.
+@derive(Copy, Eq, Show)
+pub struct Window { span: Option<u64>, from: i64, count: i64 }
+
+/// How far the sound has been handed to the decoder: `sample` on the timeline, and the next turn.
+@derive(Copy)
+pub struct SoundCursor { sample: i64 = 0, turn: u64 = 0 }
+
+pub fn Schedule.new(move spans: Vec<Span>, duration: zonda.time.Ticks) -> Schedule fails { BadSpans } {
+    if duration.value <= 0 { fail .NoDuration }
+    let end: i64 = 0
+    for i in 0..spans.len() {
+        let s = spans[i]
+        if s.duration.value <= 0 || s.source_in.value < 0 || s.timeline_in.value < 0 { fail .OutOfRange { at: i } }
+        if s.timeline_in.value > duration.value - s.duration.value { fail .OutOfRange { at: i } }
+        if s.source_in.value > std.i64.MAX - s.duration.value { fail .OutOfRange { at: i } }
+        if s.timeline_in.value < end { fail .Overlap { at: i } }
+        end = s.timeline_in.value + s.duration.value
+    }
+    Schedule { spans, duration: duration.value }
+}
+
+/// The `n`th turn, counted from 0 across all rounds. There must be a span.
+pub fn Schedule.turn(s: Schedule, n: u64) -> Turn {
+    let span = n % s.spans.len()
+    let start = (n / s.spans.len()).to_i64() * s.duration + s.spans[span].timeline_in.value
+    Turn { span, start, end: start + s.spans[span].duration.value }
+}
+
+/// The turn that is on at `t`, or `.None` in a gap.
+pub fn Schedule.at(s: Schedule, t: i64) -> Option<u64> {
+    if t < 0 { return .None }
+    let round = t / s.duration
+    let within = t - round * s.duration
+    for i in 0..s.spans.len() {
+        let start = s.spans[i].timeline_in.value
+        if within >= start && within < start + s.spans[i].duration.value { return .Some(round.to_u64() * s.spans.len() + i) }
+    }
+    .None
+}
+
+/// The place in its file that turn `n` shows at `t`.
+pub fn Schedule.source_time(s: Schedule, n: u64, t: i64) -> i64 {
+    let turn = s.turn(n)
+    s.spans[turn.span].source_in.value + (t - turn.start)
+}
+
+/// The next samples to decode. A span owns the samples between the whole samples at or before its
+/// two ends, and reads from the one at or before `source_in`: `compute_span_source_window` in Rust.
+pub fn Schedule.next_window(s: Schedule, mut c: SoundCursor) -> Window {
+    if s.spans.is_empty() {
+        c.sample += 48_000
+        return Window { span: .None, from: 0, count: 48_000 }
+    }
+    loop {
+        let turn = s.turn(c.turn)
+        let start = turn.start / SAMPLE
+        if start > c.sample {
+            let count = start - c.sample
+            c.sample = start
+            return Window { span: .None, from: 0, count }
+        }
+        let count = turn.end / SAMPLE - start
+        c.turn += 1
+        if count > 0 {
+            c.sample = start + count
+            return Window { span: .Some(turn.span), from: s.spans[turn.span].source_in.value / SAMPLE, count }
+        }
+    }
+}
+
+/// Ticks in `ns` nanoseconds, up to eight months of them.
+pub fn ticks_in(ns: i64) -> i64 { ns * 441 / 625 }

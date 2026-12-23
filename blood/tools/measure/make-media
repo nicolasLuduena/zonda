@@ -1,0 +1,34 @@
+#!/bin/bash
+# make-media DIR: makes the clips that spans-check, bench and sync need, once. Every picture is
+# different from its neighbours, so a frame that is off by one can't pass for the right one.
+set -euo pipefail
+mkdir -p "$1"; cd "$1"
+make() { # make NAME FFMPEG_ARGS...: writes under another name first, so a stopped run leaves nothing
+    [[ -f $1 ]] && return
+    ffmpeg -nostdin -v error -y "${@:2}" "part-$1"; mv "part-$1" "$1"
+}
+picture() { echo "testsrc2=s=${3:-640x360}:r=$1:d=$2,format=yuv420p"; }
+# A chord that never repeats exactly, so samples can't match at the wrong place.
+sound() { echo "aevalsrc=0.3*sin(2*PI*(220+7*t)*t)+0.2*sin(2*PI*997*t)|0.3*sin(2*PI*(330+5*t)*t)+0.1*random(0):s=$1:d=$2"; }
+x264=(-c:v libx264 -preset veryfast -threads 4 -sc_threshold 0)
+
+# Keyframes every second, B-frames between them.
+make plain-30.mp4 -f lavfi -i "$(picture 30 12)" -f lavfi -i "$(sound 48000 12)" "${x264[@]}" -g 30 -bf 2 -c:a aac -b:a 160k
+# AAC may store noise as "some noise here", which every decoding run fills in differently. Not this one.
+make aac-exact.mp4 -f lavfi -i "$(picture 30 12)" -f lavfi -i "$(sound 48000 12)" "${x264[@]}" -g 30 -bf 2 -c:a aac -b:a 160k -aac_pns 0
+make plain-2997.mp4 -f lavfi -i "$(picture 30000/1001 12)" -f lavfi -i "$(sound 48000 12)" "${x264[@]}" -g 45 -bf 3 -c:a aac
+make sound-441.mp4 -f lavfi -i "$(picture 25 12)" -f lavfi -i "$(sound 44100 12)" "${x264[@]}" -g 50 -bf 2 -c:a aac
+make sound-lossless-48.mkv -f lavfi -i "$(picture 30 12)" -f lavfi -i "$(sound 48000 12)" "${x264[@]}" -g 60 -bf 2 -c:a flac
+make sound-lossless-441.mkv -f lavfi -i "$(picture 30 12)" -f lavfi -i "$(sound 44100 12)" "${x264[@]}" -g 60 -bf 2 -c:a flac
+make silent-30.mp4 -f lavfi -i "$(picture 30 12)" "${x264[@]}" -g 30 -bf 2
+# One keyframe in 12 s, open groups of pictures, and a stream that starts 27 hours in.
+make one-keyframe.mp4 -f lavfi -i "$(picture 30 12)" -f lavfi -i "$(sound 48000 12)" "${x264[@]}" -g 9999 -bf 3 -c:a aac
+make open-gop.mkv -f lavfi -i "$(picture 30 12)" -f lavfi -i "$(sound 48000 12)" "${x264[@]}" -g 60 -bf 3 -x264-params open-gop=1 -c:a aac
+make far-start.mkv -i plain-30.mp4 -c copy -output_ts_offset 100000
+# Louder than full scale, to reach the mixer's soft limit.
+make loud.mkv -f lavfi -i "$(picture 30 4)" -f lavfi -i "sine=440:r=48000:d=4,aformat=sample_fmts=flt:channel_layouts=stereo,volume=16" "${x264[@]}" -g 30 -c:a pcm_f32le
+# For bench: full HD at 60 frames a second, with film grain so that it costs what real footage does.
+make bench-1080p60.mp4 -f lavfi -i "$(picture 60 20 1920x1080),noise=alls=12:allf=t" -f lavfi -i "$(sound 48000 20)" "${x264[@]}" -g 120 -bf 2 -b:v 12M -maxrate 14M -bufsize 14M -c:a aac
+# For sync: 0.1 s of white picture and a beep at the start of every second.
+make flash-and-beep.mp4 -f lavfi -i "color=black:s=1280x720:r=60:d=20,format=yuv420p,geq=lum='if(lt(mod(T,1),0.1),235,16)':cb=128:cr=128" \
+    -f lavfi -i "aevalsrc=if(lt(mod(t\,1)\,0.1)\,0.5*sin(2*PI*1000*t+0.5)\,0):s=48000:d=20" "${x264[@]}" -g 60 -c:a aac -ac 2

@@ -1,0 +1,100 @@
+namespace player
+
+fn t(value: i64) -> zonda.time.Ticks { zonda.time.Ticks.new(value) }
+
+/// 1 s from second 5 of a file, a gap of 0.5 s, 2 s from the start of another, 0.5 s of nothing.
+fn two() -> Schedule fails { BadSpans } {
+    let s = zonda.time.TICKS_PER_SECOND
+    Schedule.new([
+        Span { path: "a", timeline_in: t(0), duration: t(s), source_in: t(5 * s) },
+        Span { path: "b", timeline_in: t(s * 3 / 2), duration: t(2 * s), source_in: t(0) },
+    ], t(4 * s))?
+}
+
+test "a clip starts on its first tick and ends before its last" {
+    let s = two()?
+    let second = zonda.time.TICKS_PER_SECOND
+    assert s.at(-1) == .None
+    assert s.at(-second) == .None
+    assert s.at(0) == .Some(0)
+    assert s.at(second - 1) == .Some(0)
+    assert s.at(second) == .None
+    assert s.at(second * 3 / 2 - 1) == .None
+    assert s.at(second * 3 / 2) == .Some(1)
+    assert s.at(second * 7 / 2) == .None
+    assert s.source_time(0, 7) == 5 * second + 7
+}
+
+test "after the end it goes round again" {
+    let s = two()?
+    let second = zonda.time.TICKS_PER_SECOND
+    assert s.at(4 * second) == .Some(2)
+    assert s.turn(2) == Turn { span: 0, start: 4 * second, end: 5 * second }
+    assert s.at(400 * second) == .Some(200)
+    assert s.source_time(200, 400 * second + 9) == 5 * second + 9
+}
+
+test "windows of sound follow each other without a hole" {
+    let s = two()?
+    let c = SoundCursor {}
+    assert s.next_window(mut c) == Window { span: .Some(0), from: 240_000, count: 48_000 }
+    assert s.next_window(mut c) == Window { span: .None, from: 0, count: 24_000 }
+    assert s.next_window(mut c) == Window { span: .Some(1), from: 0, count: 96_000 }
+    assert s.next_window(mut c) == Window { span: .None, from: 0, count: 24_000 }
+    assert s.next_window(mut c) == Window { span: .Some(0), from: 240_000, count: 48_000 }
+}
+
+test "ends inside a sample round down, and rounds of the timeline do not drift" {
+    // 101.5 samples per round: a round starts on the whole sample before it.
+    let d = SAMPLE * 101 + SAMPLE / 2
+    let s = Schedule.new([
+        Span { path: "a", timeline_in: t(0), duration: t(SAMPLE * 10 + 1), source_in: t(SAMPLE * 3 - 1) },
+        Span { path: "a", timeline_in: t(SAMPLE * 10 + 1), duration: t(d - SAMPLE * 10 - 1), source_in: t(0) },
+    ], t(d))?
+    let c = SoundCursor {}
+    assert s.next_window(mut c) == Window { span: .Some(0), from: 2, count: 10 }
+    assert s.next_window(mut c) == Window { span: .Some(1), from: 0, count: 91 }
+    assert s.next_window(mut c) == Window { span: .Some(0), from: 2, count: 10 }
+    assert s.next_window(mut c) == Window { span: .Some(1), from: 0, count: 92 }
+    for _ in 0..200 { let _ = s.next_window(mut c) }
+    assert c.sample == d * 102 / SAMPLE
+}
+
+test "clips shorter than a sample make no sound but keep their place" {
+    let s = Schedule.new([Span { path: "a", timeline_in: t(10), duration: t(5), source_in: t(0) }], t(SAMPLE * 2))?
+    let c = SoundCursor {}
+    assert s.next_window(mut c) == Window { span: .None, from: 0, count: 2 }
+    assert s.next_window(mut c) == Window { span: .None, from: 0, count: 2 }
+}
+
+test "a timeline without clips is silent" {
+    let s = Schedule.new([], t(1))?
+    let c = SoundCursor {}
+    assert s.at(5) == .None
+    assert s.next_window(mut c) == Window { span: .None, from: 0, count: 48_000 }
+}
+
+fn refusal(timeline_in: i64, duration: i64, source_in: i64) -> Option<BadSpans> {
+    let first = Span { path: "a", timeline_in: t(0), duration: t(10), source_in: t(0) }
+    let span = Span { path: "b", timeline_in: t(timeline_in), duration: t(duration), source_in: t(source_in) }
+    let made = try Schedule.new([first, span], t(100))
+    if made is .Err(why) { .Some(why) } else { .None }
+}
+
+test "spans that cannot be played are refused" {
+    assert refusal(10, 90, 0) == .None
+    assert refusal(9, 10, 0) == .Some(.Overlap { at: 1 })
+    assert refusal(10, 91, 0) == .Some(.OutOfRange { at: 1 })
+    assert refusal(10, 0, 0) == .Some(.OutOfRange { at: 1 })
+    assert refusal(10, 5, -1) == .Some(.OutOfRange { at: 1 })
+    assert refusal(10, 10, std.i64.MAX - 7) == .Some(.OutOfRange { at: 1 })
+    assert refusal(10, 10, std.i64.MAX - 9) == .Some(.OutOfRange { at: 1 })
+    assert refusal(10, 10, std.i64.MAX - 10) == .None
+    let empty = try Schedule.new([], t(0))
+    assert empty is .Err(.NoDuration)
+}
+
+test "a second of nanoseconds is a second of ticks" {
+    assert ticks_in(1_000_000_000) == zonda.time.TICKS_PER_SECOND
+    assert ticks_in(-625) == -441
+}
