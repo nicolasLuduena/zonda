@@ -1,0 +1,849 @@
+/// Safe-zone preset metadata validation, aspect-ratio inference, guide overlay config,
+/// and viewport pixel-space projection.
+/// Ported from `crates/zonda-ui/src/safe_zones.rs` and `crates/zonda-render/src/renderer.rs`.
+namespace zonda_ui.panels.canvas
+
+/// Canonical `Project.ext` namespace prefix for per-composition applied Platform Preset metadata.
+pub const PLATFORM_PRESET_EXT_NAMESPACE: str = "zonda.platform_preset"
+
+/// Stable widget key for the viewport toolbar safe-zone guides toggle button.
+pub const SAFE_ZONE_TOGGLE_BTN_KEY: str = "btn-viewport-safe-zones"
+
+/// Stable widget key for the active viewport safe-zone guide legend/indicator badge.
+pub const SAFE_ZONE_INDICATOR_KEY: str = "viewport-safe-zone-indicator"
+
+/// Height of the safe-zone legend caption sitting inside the stage's top margin.
+pub const SAFE_ZONE_INDICATOR_H: f32 = 12.0
+
+/// Canonical Command Palette action identifier for toggling viewport safe-zone guides.
+pub const PALETTE_CMD_TOGGLE_SAFE_ZONES_ID: str = "view.toggle_safe_zones"
+
+/// Action-safe guide stroke color matching `zonda_render::GuideOverlayConfig::safe_zones` (`#00E5FF`).
+pub const RGB_ACTION_SAFE: u32 = 0x00E5FFu32
+
+/// Title-safe guide stroke color matching `zonda_render::GuideOverlayConfig::safe_zones` (`#FFD54F`).
+pub const RGB_TITLE_SAFE: u32 = 0xFFD54Fu32
+
+priv const RECT_EPSILON: f32 = 1.0e-4
+priv const MAX_COMPOSITION_ID_BYTES: u64 = 128
+priv const MAX_PRESET_ID_BYTES: u64 = 128
+priv const MAX_LABEL_BYTES: u64 = 256
+priv const MAX_ASPECT_RATIO_BYTES: u64 = 32
+priv const MAX_PLATFORMS_PER_PRESET: u64 = 32
+priv const MAX_EXT_METADATA_JSON_BYTES: u64 = 64 * 1024
+priv const MAX_EXT_METADATA_NODES: u64 = 4096
+priv const MAX_SAFE_ZONE_COORD: f32 = 1.0e18
+
+/// Structured error returned when validating or parsing untrusted safe-zone preset metadata.
+@derive(Eq, Show)
+pub enum SafeZoneError {
+    InvalidCompositionId { composition_id: str, reason: str }
+    MalformedMetadata { key: str, reason: str }
+    InvalidRect { field: str, reason: str }
+    InvalidField { field: str, reason: str }
+}
+
+/// Normalized rectangle `[x, y, width, height]` in `[0.0, 1.0]` relative to canvas dimensions.
+@derive(Copy, Eq, Show)
+pub struct NormalizedSafeRect {
+    pub x: f32
+    pub y: f32
+    pub width: f32
+    pub height: f32
+}
+
+/// Returns `[x, y, width, height]` suitable for `GuideOverlayConfig.safe_zones`.
+pub fn NormalizedSafeRect.as_array(r: NormalizedSafeRect) -> [f32; 4] {
+    [r.x, r.y, r.width, r.height]
+}
+
+/// Validates that coordinates are finite, positive in size, and contained within `[0.0, 1.0]`.
+pub fn NormalizedSafeRect.validate(r: NormalizedSafeRect) fails { SafeZoneError } {
+    r.validate_field("normalized_safe_rect")?
+}
+
+pub fn NormalizedSafeRect.validate_field(r: NormalizedSafeRect, field: str) fails { SafeZoneError } {
+    if !std.f32.is_finite(r.x)
+        || !std.f32.is_finite(r.y)
+        || !std.f32.is_finite(r.width)
+        || !std.f32.is_finite(r.height) {
+        fail .InvalidRect {
+            field: field.clone(),
+            reason: "safe-zone rectangle coordinates must be finite",
+        }
+    }
+    if r.x < 0.0 || r.y < 0.0 || r.width <= 0.0 || r.height <= 0.0 {
+        fail .InvalidRect {
+            field: field.clone(),
+            reason: "safe-zone rectangle must have non-negative origin and positive dimensions",
+        }
+    }
+    if r.x + r.width > 1.0 + RECT_EPSILON || r.y + r.height > 1.0 + RECT_EPSILON {
+        fail .InvalidRect {
+            field: field.clone(),
+            reason: "safe-zone rectangle must stay within [0.0, 1.0] canvas bounds",
+        }
+    }
+}
+
+/// Projects this normalized safe-zone rectangle into viewport device pixels relative to
+/// `fitted_canvas_rect = [x, y, width, height]`.
+pub fn NormalizedSafeRect.to_pixel_rect(r: NormalizedSafeRect, fitted_canvas_rect: [f32; 4]) -> Option<[f32; 4]> {
+    if (try r.validate()) is .Err(_) { return .None }
+    for i in 0u64..4 {
+        if !std.f32.is_finite(fitted_canvas_rect[i]) { return .None }
+    }
+    let rx = fitted_canvas_rect[0]
+    let ry = fitted_canvas_rect[1]
+    let rw = fitted_canvas_rect[2]
+    let rh = fitted_canvas_rect[3]
+    if rw <= 0.0 || rh <= 0.0 { return .None }
+    let px = rx.to_f64() + r.x.to_f64() * rw.to_f64()
+    let py = ry.to_f64() + r.y.to_f64() * rh.to_f64()
+    let pw = r.width.to_f64() * rw.to_f64()
+    let ph = r.height.to_f64() * rh.to_f64()
+    let out = [px.to_f32(), py.to_f32(), pw.to_f32(), ph.to_f32()]
+    for i in 0u64..4 {
+        if !std.f32.is_finite(out[i]) || std.f32.abs(out[i]) > MAX_SAFE_ZONE_COORD {
+            return .None
+        }
+    }
+    if out[2] <= 0.0 || out[3] <= 0.0 { return .None }
+    .Some(out)
+}
+
+/// Pair of action-safe (90% standard) and title-safe (80% standard) normalized rectangles.
+@derive(Copy, Eq, Show)
+pub struct SafeZoneRects {
+    pub action_safe: NormalizedSafeRect
+    pub title_safe: NormalizedSafeRect
+}
+
+/// Canonical P1 90% action-safe and 80% title-safe normalized rectangles.
+pub fn SafeZoneRects.standard_90_80() -> SafeZoneRects {
+    SafeZoneRects {
+        action_safe: NormalizedSafeRect { x: 0.05, y: 0.05, width: 0.90, height: 0.90 },
+        title_safe: NormalizedSafeRect { x: 0.10, y: 0.10, width: 0.80, height: 0.80 },
+    }
+}
+
+/// Validates both action-safe and title-safe rectangles.
+pub fn SafeZoneRects.validate(z: SafeZoneRects) fails { SafeZoneError } {
+    z.action_safe.validate_field("safe_zones.action_safe")?
+    z.title_safe.validate_field("safe_zones.title_safe")?
+}
+
+/// Origin of a resolved safe-zone preset configuration.
+@derive(Copy, Eq, Show)
+pub enum SafeZoneSource {
+    /// Read from validated `Project.ext["zonda.platform_preset.<composition_id>"]` metadata.
+    AppliedPreset
+    /// Inferred from the active canvas aspect ratio with P1 standard 90% / 80% safe zones.
+    InferredCanvasAspect
+}
+
+/// Resolved Platform Preset safe-zone configuration for the active Composition.
+@derive(Eq, Show)
+pub struct ResolvedSafeZonePreset {
+    pub preset_id: str
+    pub name: Option<str>
+    pub aspect_ratio: str
+    pub width: u32
+    pub height: u32
+    pub safe_zones: SafeZoneRects
+    pub source: SafeZoneSource
+    pub action_safe: [f32; 4]
+    pub title_safe: [f32; 4]
+    pub from_applied_preset: bool
+}
+
+/// Constructs a `ResolvedSafeZonePreset`, keeping legacy array/bool aliases synchronized.
+pub fn ResolvedSafeZonePreset.new(
+    preset_id: str,
+    name: Option<str>,
+    aspect_ratio: str,
+    width: u32,
+    height: u32,
+    safe_zones: SafeZoneRects,
+    source: SafeZoneSource,
+) -> ResolvedSafeZonePreset {
+    ResolvedSafeZonePreset {
+        preset_id: preset_id.clone(),
+        name: name.clone(),
+        aspect_ratio: aspect_ratio.clone(),
+        width,
+        height,
+        safe_zones,
+        source,
+        action_safe: safe_zones.action_safe.as_array(),
+        title_safe: safe_zones.title_safe.as_array(),
+        from_applied_preset: source == .AppliedPreset,
+    }
+}
+
+/// Viewport pixel-space projections of the fitted canvas and its safe-zone overlay rectangles.
+@derive(Copy, Eq, Show)
+pub struct ScaledSafeZoneOverlay {
+    pub canvas_rect: [f32; 4]
+    pub action_safe_px: [f32; 4]
+    pub title_safe_px: [f32; 4]
+}
+
+/// Single geometric guide rectangle matching `zonda_render::GuideRect`.
+@derive(Copy, Eq, Show)
+pub struct GuideRect {
+    pub x: f32
+    pub y: f32
+    pub width: f32
+    pub height: f32
+    pub color: zonda.doc.ColorRgba
+    pub stroke_px: f32
+}
+
+/// Toggleable set of geometric guide overlays matching `zonda_render::GuideOverlayConfig`.
+@derive(Eq, Show)
+pub struct GuideOverlayConfig {
+    pub enabled: bool
+    pub rects: Vec<GuideRect>
+}
+
+/// Returns a disabled guide overlay configuration (zero draws, bit-identical to guides-off).
+pub fn GuideOverlayConfig.disabled() -> GuideOverlayConfig {
+    GuideOverlayConfig { enabled: false, rects: [] }
+}
+
+/// Constructs an enabled overlay configuration for action-safe and title-safe normalized
+/// rectangles `[x, y, width, height]` in `[0.0, 1.0]` with visually distinct colors.
+pub fn GuideOverlayConfig.safe_zones(action_safe: [f32; 4], title_safe: [f32; 4]) -> GuideOverlayConfig {
+    GuideOverlayConfig {
+        enabled: true,
+        rects: [
+            GuideRect {
+                x: action_safe[0],
+                y: action_safe[1],
+                width: action_safe[2],
+                height: action_safe[3],
+                color: zonda.doc.ColorRgba.from_u8(0u8, 229u8, 255u8, 220u8),
+                stroke_px: 2.0,
+            },
+            GuideRect {
+                x: title_safe[0],
+                y: title_safe[1],
+                width: title_safe[2],
+                height: title_safe[3],
+                color: zonda.doc.ColorRgba.from_u8(255u8, 213u8, 79u8, 230u8),
+                stroke_px: 2.0,
+            },
+        ],
+    }
+}
+
+/// Canonical standard 90% action-safe normalized rect.
+pub fn standard_action_safe() -> [f32; 4] { [0.05, 0.05, 0.90, 0.90] }
+
+/// Canonical standard 80% title-safe normalized rect.
+pub fn standard_title_safe() -> [f32; 4] { [0.10, 0.10, 0.80, 0.80] }
+
+/// Validates that a normalized safe-zone rectangle `[x, y, width, height]` stays within `[0.0, 1.0]`.
+pub fn is_valid_safe_rect(r: [f32; 4]) -> bool {
+    let nr = NormalizedSafeRect { x: r[0], y: r[1], width: r[2], height: r[3] }
+    (try nr.validate()) is .Ok(_)
+}
+
+priv fn gcd_u32(a: u32, b: u32) -> u32 {
+    let x = a
+    let y = b
+    while y != 0 {
+        let r = x % y
+        x = y
+        y = r
+    }
+    if x == 0 { 1u32 } else { x }
+}
+
+priv fn is_forbidden_text_char(cp: u32) -> bool {
+    zonda.doc.is_control(cp)
+        || cp == 0x200Eu32
+        || cp == 0x200Fu32
+        || (cp >= 0x202Au32 && cp <= 0x202Eu32)
+        || (cp >= 0x2066u32 && cp <= 0x2069u32)
+}
+
+priv fn validate_safe_text(value: str, field: str, max_bytes: u64) fails { SafeZoneError } {
+    if zonda.doc.is_blank(value) || value.len() > max_bytes {
+        fail .InvalidField {
+            field: field.clone(),
+            reason: "field must be non-empty and within length bounds",
+        }
+    }
+    for cp in value.chars() {
+        if is_forbidden_text_char(cp) {
+            fail .InvalidField {
+                field: field.clone(),
+                reason: "field cannot contain control or Unicode bidirectional override characters",
+            }
+        }
+    }
+}
+
+priv fn validate_preset_id(value: str, field: str) fails { SafeZoneError } {
+    validate_safe_text(value, field, MAX_PRESET_ID_BYTES)?
+    if (try zonda.doc.validate_identifier(value, field)) is .Err(_) || value.contains("..") {
+        fail .InvalidField {
+            field: field.clone(),
+            reason: "identifier failed validation or contains whitespace, path separators, or traversal segments",
+        }
+    }
+    for cp in value.chars() {
+        if zonda.doc.is_unicode_whitespace(cp) {
+            fail .InvalidField {
+                field: field.clone(),
+                reason: "identifier failed validation or contains whitespace, path separators, or traversal segments",
+            }
+        }
+    }
+}
+
+/// Builds and validates the canonical `Project.ext` key for a composition's applied Platform Preset.
+pub fn preset_ext_key(composition_id: str) -> str fails { SafeZoneError } {
+    if composition_id.is_empty() || composition_id.len() > MAX_COMPOSITION_ID_BYTES {
+        fail .InvalidCompositionId {
+            composition_id: composition_id.clone(),
+            reason: "composition_id must be non-empty and at most 128 bytes",
+        }
+    }
+    let has_ws = for cp in composition_id.chars() {
+        if zonda.doc.is_unicode_whitespace(cp) { break true }
+    } else {
+        false
+    }
+    if zonda.doc.contains_nul(composition_id)
+        || has_ws
+        || composition_id.contains("..")
+        || composition_id.contains("/")
+        || composition_id.contains("\\")
+        || composition_id.starts_with(".")
+        || composition_id.ends_with(".") {
+        fail .InvalidCompositionId {
+            composition_id: composition_id.clone(),
+            reason: "composition_id cannot contain NUL, whitespace, path separators, or relative dot segments",
+        }
+    }
+    if (try zonda.doc.validate_identifier(composition_id, "composition_id")) is .Err(_) {
+        fail .InvalidCompositionId {
+            composition_id: composition_id.clone(),
+            reason: "composition_id failed identifier validation",
+        }
+    }
+    "$PLATFORM_PRESET_EXT_NAMESPACE.$composition_id"
+}
+
+/// Single-pass non-recursive JSON node budget check rejecting shallow wide arrays or objects
+/// exceeding `max_nodes` before deserialization.
+priv fn ensure_json_within_node_budget(raw: str, key: str, max_nodes: u64) fails { SafeZoneError } {
+    if max_nodes == 0 {
+        fail .MalformedMetadata {
+            key: key.clone(),
+            reason: "preset metadata exceeds maximum JSON node budget",
+        }
+    }
+    let n = raw.len()
+    let i: u64 = 0
+    let nodes: u64 = 0
+    // `true` = inside JSON object, `false` = inside JSON array.
+    let stack: Vec<bool> = []
+    let expect_obj_key = false
+
+    while i < n {
+        let b = raw.byte(i)
+        if b == ' ' || b == '\t' || b == '\n' || b == '\r' {
+            i += 1
+            continue
+        }
+        if b == ':' {
+            expect_obj_key = false
+            i += 1
+            continue
+        }
+        if b == ',' {
+            if !stack.is_empty() && stack[stack.len() - 1] {
+                expect_obj_key = true
+            }
+            i += 1
+            continue
+        }
+        if b == '}' || b == ']' {
+            let _ = stack.try_pop()
+            expect_obj_key = false
+            i += 1
+            continue
+        }
+        if b == '"' {
+            // Skip string literal respecting backslash escapes.
+            let counting = !expect_obj_key
+            i += 1
+            while i < n {
+                let c = raw.byte(i)
+                if c == '\\' {
+                    i += 2
+                    continue
+                }
+                if c == '"' {
+                    i += 1
+                    break
+                }
+                i += 1
+            }
+            if counting {
+                nodes += 1
+                if nodes > max_nodes {
+                    fail .MalformedMetadata {
+                        key: key.clone(),
+                        reason: "preset metadata exceeds maximum JSON node budget",
+                    }
+                }
+            }
+            expect_obj_key = false
+            continue
+        }
+        if b == '{' {
+            nodes += 1
+            if nodes > max_nodes {
+                fail .MalformedMetadata {
+                    key: key.clone(),
+                    reason: "preset metadata exceeds maximum JSON node budget",
+                }
+            }
+            stack.push(true)
+            expect_obj_key = true
+            i += 1
+            continue
+        }
+        if b == '[' {
+            nodes += 1
+            if nodes > max_nodes {
+                fail .MalformedMetadata {
+                    key: key.clone(),
+                    reason: "preset metadata exceeds maximum JSON node budget",
+                }
+            }
+            stack.push(false)
+            expect_obj_key = false
+            i += 1
+            continue
+        }
+        // Primitive scalar token (number, true, false, null).
+        nodes += 1
+        if nodes > max_nodes {
+            fail .MalformedMetadata {
+                key: key.clone(),
+                reason: "preset metadata exceeds maximum JSON node budget",
+            }
+        }
+        i += 1
+        while i < n {
+            let c = raw.byte(i)
+            if c == ' ' || c == '\t' || c == '\n' || c == '\r'
+                || c == ',' || c == '}' || c == ']' || c == ':' {
+                break
+            }
+            i += 1
+        }
+    }
+}
+
+priv fn parse_normalized_safe_rect_cursor(
+    mut cur: std.json.Cursor,
+    key: str,
+) -> NormalizedSafeRect fails { SafeZoneError } {
+    let x: Option<f32> = .None
+    let y: Option<f32> = .None
+    let w: Option<f32> = .None
+    let h: Option<f32> = .None
+    let bad = false
+    let parsed = try {
+        while cur.next_field()? is .Some(f) {
+            if f.key_eq("x") {
+                if x is .Some(_) { bad = true; break }
+                x = .Some(f.value.as_f64()?.to_f32())
+            } else if f.key_eq("y") {
+                if y is .Some(_) { bad = true; break }
+                y = .Some(f.value.as_f64()?.to_f32())
+            } else if f.key_eq("width") {
+                if w is .Some(_) { bad = true; break }
+                w = .Some(f.value.as_f64()?.to_f32())
+            } else if f.key_eq("height") {
+                if h is .Some(_) { bad = true; break }
+                h = .Some(f.value.as_f64()?.to_f32())
+            } else {
+                bad = true
+                break
+            }
+        }
+        !bad
+    }
+    if !(parsed is .Ok(true)) {
+        fail .MalformedMetadata { key: key.clone(), reason: "malformed safe-zone rectangle JSON" }
+    }
+    let (.Some(xv), .Some(yv), .Some(wv), .Some(hv)) = (x, y, w, h) else {
+        fail .MalformedMetadata { key: key.clone(), reason: "missing required safe-zone rectangle field" }
+    }
+    NormalizedSafeRect { x: xv, y: yv, width: wv, height: hv }
+}
+
+priv fn parse_export_defaults_cursor(
+    mut cur: std.json.Cursor,
+    key: str,
+) fails { SafeZoneError } {
+    let fmt: Option<str> = .None
+    let fr_num: Option<u64> = .None
+    let fr_den: Option<u64> = .None
+    let saw_fr = false
+    let bad = false
+    let ok = try {
+        while cur.next_field()? is .Some(f) {
+            if f.key_eq("format") {
+                if fmt is .Some(_) { bad = true; break }
+                fmt = .Some(f.value.as_str()?)
+            } else if f.key_eq("frame_rate") {
+                if saw_fr { bad = true; break }
+                saw_fr = true
+                while f.value.next_field()? is .Some(rf) {
+                    if rf.key_eq("num") {
+                        if fr_num is .Some(_) { bad = true; break }
+                        fr_num = .Some(rf.value.as_u64()?)
+                    } else if rf.key_eq("den") {
+                        if fr_den is .Some(_) { bad = true; break }
+                        fr_den = .Some(rf.value.as_u64()?)
+                    } else {
+                        bad = true
+                        break
+                    }
+                }
+                if bad { break }
+            } else {
+                bad = true
+                break
+            }
+        }
+        !bad
+    }
+    if !(ok is .Ok(true)) {
+        fail .MalformedMetadata { key: key.clone(), reason: "malformed export_defaults JSON" }
+    }
+    let .Some(fval) = fmt else {
+        fail .MalformedMetadata { key: key.clone(), reason: "missing export_defaults.format" }
+    }
+    if !(fval == "png" || fval == "jpg" || fval == "webp" || fval == "pdf" || fval == "mp4") {
+        fail .MalformedMetadata { key: key.clone(), reason: "unsupported export_defaults.format" }
+    }
+    if !saw_fr {
+        fail .MalformedMetadata { key: key.clone(), reason: "missing export_defaults.frame_rate" }
+    }
+    let (.Some(n), .Some(d)) = (fr_num, fr_den) else {
+        fail .MalformedMetadata { key: key.clone(), reason: "missing export_defaults.frame_rate num/den" }
+    }
+    if n == 0 || d == 0 {
+        fail .InvalidField {
+            field: "applied_preset.export_defaults.frame_rate",
+            reason: "frame_rate numerator and denominator must be strictly positive",
+        }
+    }
+}
+
+/// Strictly parses and validates `Project.ext["zonda.platform_preset.<composition_id>"]`.
+///
+/// Returns `.Ok(.None)` when no preset metadata is stored for `composition_id`, or fails with
+/// `SafeZoneError` when `composition_id` is invalid or the stored JSON payload is malformed or
+/// out of bounds.
+pub fn parse_applied_preset_metadata(
+    project: zonda.doc.Project,
+    composition_id: str,
+) -> Option<ResolvedSafeZonePreset> fails { SafeZoneError } {
+    let key = preset_ext_key(composition_id)?
+    let .Some(raw) = project.ext.get_view(key) else { return .None }
+    let trimmed = raw.trim()
+    if !trimmed.starts_with("{") {
+        fail .MalformedMetadata {
+            key: key.clone(),
+            reason: "preset metadata must be a JSON object",
+        }
+    }
+    if raw.len() > MAX_EXT_METADATA_JSON_BYTES {
+        fail .MalformedMetadata {
+            key: key.clone(),
+            reason: "preset metadata exceeds maximum allowed size",
+        }
+    }
+    if (try zonda.doc.validate_json_depth(std.bytes.of_str(raw), zonda.doc.DEFAULT_MAX_JSON_DEPTH)) is .Err(_) {
+        fail .MalformedMetadata {
+            key: key.clone(),
+            reason: "preset metadata exceeds maximum JSON nesting depth",
+        }
+    }
+    ensure_json_within_node_budget(raw, key, MAX_EXT_METADATA_NODES)?
+
+    let cur = std.json.Cursor.new(raw)
+    let preset_id: Option<str> = .None
+    let plugin_id: Option<str> = .None
+    let name: Option<str> = .None
+    let aspect_ratio: Option<str> = .None
+    let width: Option<u64> = .None
+    let height: Option<u64> = .None
+    let platforms: Option<Vec<str>> = .None
+    let action_safe: Option<NormalizedSafeRect> = .None
+    let title_safe: Option<NormalizedSafeRect> = .None
+    let saw_export_defaults = false
+    let saw_safe_zones = false
+    let inner_err: Option<SafeZoneError> = .None
+    let bad = false
+
+    let parsed = try {
+        while cur.next_field()? is .Some(f) {
+            if f.key_eq("preset_id") {
+                if preset_id is .Some(_) { bad = true; break }
+                preset_id = .Some(f.value.as_str()?)
+            } else if f.key_eq("plugin_id") {
+                if plugin_id is .Some(_) { bad = true; break }
+                plugin_id = .Some(f.value.as_str()?)
+            } else if f.key_eq("name") {
+                if name is .Some(_) { bad = true; break }
+                name = .Some(f.value.as_str()?)
+            } else if f.key_eq("aspect_ratio") {
+                if aspect_ratio is .Some(_) { bad = true; break }
+                aspect_ratio = .Some(f.value.as_str()?)
+            } else if f.key_eq("width") {
+                if width is .Some(_) { bad = true; break }
+                width = .Some(f.value.as_u64()?)
+            } else if f.key_eq("height") {
+                if height is .Some(_) { bad = true; break }
+                height = .Some(f.value.as_u64()?)
+            } else if f.key_eq("platforms") {
+                if platforms is .Some(_) { bad = true; break }
+                let list: Vec<str> = []
+                while f.value.next_elem()? is .Some(item) {
+                    list.push(item.as_str()?)
+                }
+                platforms = .Some(move list)
+            } else if f.key_eq("export_defaults") {
+                if saw_export_defaults { bad = true; break }
+                saw_export_defaults = true
+                let ec = f.value
+                let res = try parse_export_defaults_cursor(mut ec, key)
+                if res is .Err(e) {
+                    inner_err = .Some(move e)
+                    break
+                }
+            } else if f.key_eq("safe_zones") {
+                if saw_safe_zones { bad = true; break }
+                saw_safe_zones = true
+                while f.value.next_field()? is .Some(sf) {
+                    if sf.key_eq("action_safe") {
+                        if action_safe is .Some(_) { bad = true; break }
+                        let sc = sf.value
+                        match (try parse_normalized_safe_rect_cursor(mut sc, key)) {
+                            .Ok(r) => action_safe = .Some(r),
+                            .Err(e) => { inner_err = .Some(move e); break },
+                        }
+                    } else if sf.key_eq("title_safe") {
+                        if title_safe is .Some(_) { bad = true; break }
+                        let sc = sf.value
+                        match (try parse_normalized_safe_rect_cursor(mut sc, key)) {
+                            .Ok(r) => title_safe = .Some(r),
+                            .Err(e) => { inner_err = .Some(move e); break },
+                        }
+                    } else {
+                        bad = true
+                        break
+                    }
+                }
+                if bad || inner_err is .Some(_) { break }
+            } else {
+                bad = true
+                break
+            }
+        }
+        !bad
+    }
+    if move inner_err is .Some(e) { fail move e }
+    if !(parsed is .Ok(true)) {
+        fail .MalformedMetadata {
+            key: key.clone(),
+            reason: "malformed applied preset metadata JSON",
+        }
+    }
+
+    let .Some(pid) = preset_id else {
+        fail .MalformedMetadata { key: key.clone(), reason: "missing field `preset_id`" }
+    }
+    let .Some(plid) = plugin_id else {
+        fail .MalformedMetadata { key: key.clone(), reason: "missing field `plugin_id`" }
+    }
+    let .Some(nm) = name else {
+        fail .MalformedMetadata { key: key.clone(), reason: "missing field `name`" }
+    }
+    let .Some(ar) = aspect_ratio else {
+        fail .MalformedMetadata { key: key.clone(), reason: "missing field `aspect_ratio`" }
+    }
+    let .Some(w64) = width else {
+        fail .MalformedMetadata { key: key.clone(), reason: "missing field `width`" }
+    }
+    let .Some(h64) = height else {
+        fail .MalformedMetadata { key: key.clone(), reason: "missing field `height`" }
+    }
+    let .Some(plats) = platforms else {
+        fail .MalformedMetadata { key: key.clone(), reason: "missing field `platforms`" }
+    }
+    if !saw_export_defaults {
+        fail .MalformedMetadata { key: key.clone(), reason: "missing field `export_defaults`" }
+    }
+    if !saw_safe_zones {
+        fail .MalformedMetadata { key: key.clone(), reason: "missing field `safe_zones`" }
+    }
+    let .Some(asafe) = action_safe else {
+        fail .MalformedMetadata { key: key.clone(), reason: "missing field `safe_zones.action_safe`" }
+    }
+    let .Some(tsafe) = title_safe else {
+        fail .MalformedMetadata { key: key.clone(), reason: "missing field `safe_zones.title_safe`" }
+    }
+
+    validate_preset_id(pid, "applied_preset.preset_id")?
+    validate_preset_id(plid, "applied_preset.plugin_id")?
+    validate_safe_text(nm, "applied_preset.name", MAX_LABEL_BYTES)?
+    validate_safe_text(ar, "applied_preset.aspect_ratio", MAX_ASPECT_RATIO_BYTES)?
+    if w64 == 0
+        || h64 == 0
+        || w64 > zonda.doc.MAX_CANVAS_DIMENSION.to_u64()
+        || h64 > zonda.doc.MAX_CANVAS_DIMENSION.to_u64() {
+        fail .InvalidField {
+            field: "applied_preset.dimensions",
+            reason: "dimensions must be in 1..=MAX_CANVAS_DIMENSION",
+        }
+    }
+    if plats.is_empty() || plats.len() > MAX_PLATFORMS_PER_PRESET {
+        fail .InvalidField {
+            field: "applied_preset.platforms",
+            reason: "platforms must list between 1 and 32 target platforms",
+        }
+    }
+    for plat in plats {
+        validate_safe_text(plat, "applied_preset.platforms", MAX_LABEL_BYTES)?
+    }
+    let zones = SafeZoneRects { action_safe: asafe, title_safe: tsafe }
+    zones.validate()?
+
+    .Some(ResolvedSafeZonePreset.new(
+        pid,
+        .Some(nm),
+        ar,
+        w64.to_u32(),
+        h64.to_u32(),
+        zones,
+        .AppliedPreset,
+    ))
+}
+
+/// Infers a canonical aspect-ratio preset (`9:16`, `4:5`, `1:1`, `16:9`, or reduced `w:h`)
+/// with standard 90% action-safe and 80% title-safe rectangles from canvas pixel dimensions.
+pub fn infer_preset_from_dimensions(canvas_width: u32, canvas_height: u32) -> Option<ResolvedSafeZonePreset> {
+    if canvas_width == 0 || canvas_height == 0 { return .None }
+    let g = gcd_u32(canvas_width, canvas_height)
+    let rw = canvas_width / g
+    let rh = canvas_height / g
+    let aspect_ratio = "$rw:$rh"
+    .Some(ResolvedSafeZonePreset.new(
+        aspect_ratio,
+        .None,
+        aspect_ratio,
+        canvas_width,
+        canvas_height,
+        SafeZoneRects.standard_90_80(),
+        .InferredCanvasAspect,
+    ))
+}
+
+/// Resolves the active safe-zone preset for `composition_id`, preferring validated
+/// `Project.ext["zonda.platform_preset.<composition_id>"]` metadata when its dimensions match
+/// the active canvas and falling back safely to aspect-inferred standard 90% / 80% safe zones when
+/// absent, tampered, or stale after a canvas resize.
+pub fn resolve_composition_safe_zones(
+    project: zonda.doc.Project,
+    composition_id: str,
+    canvas_width: u32,
+    canvas_height: u32,
+) -> Option<ResolvedSafeZonePreset> {
+    let parsed = try parse_applied_preset_metadata(project, composition_id)
+    if move parsed is .Ok(.Some(applied))
+        && applied.width == canvas_width
+        && applied.height == canvas_height {
+        return .Some(move applied)
+    }
+    infer_preset_from_dimensions(canvas_width, canvas_height)
+}
+
+/// Converts the UI toggle flag and resolved preset into a validated `GuideOverlayConfig`.
+///
+/// Returns `.None` when guides are disabled, no preset is active, or the preset fails validation.
+pub fn build_guide_overlay_config(
+    enabled: bool,
+    preset: Option<ResolvedSafeZonePreset>,
+) -> Option<GuideOverlayConfig> {
+    if !enabled { return .None }
+    let .Some(p) = preset else { return .None }
+    if (try p.safe_zones.validate()) is .Err(_) { return .None }
+    .Some(GuideOverlayConfig.safe_zones(
+        p.safe_zones.action_safe.as_array(),
+        p.safe_zones.title_safe.as_array(),
+    ))
+}
+
+/// Projects a normalized safe-zone rect `[x, y, w, h]` into viewport coordinates relative to
+/// `fitted_canvas_rect`.
+pub fn project_safe_rect_to_viewport(norm: [f32; 4], fitted_canvas_rect: [f32; 4]) -> Option<[f32; 4]> {
+    let nr = NormalizedSafeRect { x: norm[0], y: norm[1], width: norm[2], height: norm[3] }
+    nr.to_pixel_rect(fitted_canvas_rect)
+}
+
+/// Projects the fitted canvas rectangle and its action-safe / title-safe rectangles into viewport
+/// device pixels for a given `slot_rect`, canvas size, and `zoom` factor.
+pub fn compute_scaled_safe_zones(
+    slot_rect: [f32; 4],
+    canvas_width: u32,
+    canvas_height: u32,
+    zoom: f32,
+    safe_zones: SafeZoneRects,
+) -> Option<ScaledSafeZoneOverlay> {
+    if (try safe_zones.validate()) is .Err(_) { return .None }
+    let .Some(canvas_rect) = fit_canvas_rect_in_slot_with_zoom(slot_rect, canvas_width, canvas_height, zoom) else {
+        return .None
+    }
+    let .Some(action_safe_px) = safe_zones.action_safe.to_pixel_rect(canvas_rect) else {
+        return .None
+    }
+    let .Some(title_safe_px) = safe_zones.title_safe.to_pixel_rect(canvas_rect) else {
+        return .None
+    }
+    .Some(ScaledSafeZoneOverlay { canvas_rect, action_safe_px, title_safe_px })
+}
+
+/// Formats the localized HUD heading for the active safe-zone preset using an `I18nCatalog`,
+/// falling back to the localized generic safe-zones label rather than a hardcoded aspect ratio
+/// when `preset` is `.None`.
+pub fn format_safe_zone_indicator_label_with_catalog(
+    catalog: zonda.i18n.Catalog,
+    preset: Option<ResolvedSafeZonePreset>,
+) -> str {
+    match preset {
+        .Some(p) => {
+            let args = zonda.i18n.Args.new()
+            args.text("preset", p.aspect_ratio)
+            catalog.format_key("viewport-safe-zones-indicator", args)
+        }
+        .None => catalog.format_key("viewport-safe-zones-toggle", zonda.i18n.Args.new()),
+    }
+}
+
+/// Formats the localized HUD heading for the active safe-zone preset from `desk`.
+pub fn format_safe_zone_indicator_label(desk: zonda_ui.Desk, preset: Option<ResolvedSafeZonePreset>) -> str {
+    format_safe_zone_indicator_label_with_catalog(desk.i18n, preset)
+}

@@ -21,7 +21,10 @@ pub fn view(mut v: ui.View<Msg>, s: State, desk: zonda_ui.Desk) {
         let page_idx = active_page_index_in(resolved.pages.view_of(), desk.page_id)
         let page = resolved.pages[page_idx].clone()
         let skipped = skipped_effect_names_for_active(proj, resolved.id, .Some(page.id.clone()))
-        let preset = resolve_composition_safe_zones(proj, resolved.id, page.width, page.height)
+        let preset: Option<ResolvedSafeZonePreset> = match s.active_safe_zone_preset() {
+            .Some(p) if p.width == page.width && p.height == page.height => .Some(p),
+            _ => resolve_composition_safe_zones(proj, resolved.id, page.width, page.height),
+        }
         view_static_viewport(mut v, s, desk, m.project_dir, resolved, page_idx, page, preset, skipped)
         return
     }
@@ -31,7 +34,10 @@ pub fn view(mut v: ui.View<Msg>, s: State, desk: zonda_ui.Desk) {
             match comp.body {
                 .Timed { timeline } => {
                     let skipped = skipped_effect_names_for_active(proj, comp.id, .None)
-                    let preset = resolve_composition_safe_zones(proj, comp.id, timeline.width, timeline.height)
+                    let preset: Option<ResolvedSafeZonePreset> = match s.active_safe_zone_preset() {
+                        .Some(p) if p.width == timeline.width && p.height == timeline.height => .Some(p),
+                        _ => resolve_composition_safe_zones(proj, comp.id, timeline.width, timeline.height),
+                    }
                     view_timed_viewport(mut v, s, desk, comp.name, timeline.width, timeline.height, timeline.background, preset, skipped)
                 }
                 .Static { .. } => {}
@@ -122,7 +128,11 @@ priv fn view_static_viewport(
 
             v.row("canvas-viewport-bar-left", ui.Box { w: .Fill, h: .Hug, gap: 10.0, align: .Center }) { mut v =>
                 probe.name(mut v, "canvas-viewport-bar-left")
-                let badge_room = if show_comp_name { std.num.min(260.0, left_room * 0.65) } else { left_room }
+                let badge_room = if show_comp_name {
+                    std.num.min(260.0, std.num.max(left_room - 48.0, left_room * 0.65))
+                } else {
+                    left_room
+                }
                 zonda_ui.deliverable_badge(mut v, desk, "canvas-active-deliverable-badge", badge_room)
                 if show_comp_name {
                     let comp_room = std.num.max(left_room - badge_room - 10.0, 24.0)
@@ -175,11 +185,6 @@ priv fn view_static_viewport(
         }
 
         // --- Preview stage (`slot-canvas-viewport-surface` -> `canvas-gpu-viewport`) ---
-        let skipped_h = if skipped_effects.is_empty() { 0.0 } else { SKIPPED_EFFECTS_BAR_H }
-        let slot_w = std.num.max(pane_w - STAGE_PAD * 2.0, 1.0)
-        let slot_h = std.num.max(v.height() - zonda_ui.TOP_BAR_H - VIEWPORT_BAR_H - SLIDE_STRIP_H - skipped_h - STAGE_PAD * 2.0, 116.0)
-        let aria_label = desk.say("viewport-gpu-aria-label")
-        let static_help = desk.say("viewport-static-badge")
         let active_deliv: Option<str> = if desk.mirror is .Some(mm) {
             resolve_render_deliverable_id(
                 mm.project,
@@ -189,15 +194,85 @@ priv fn view_static_viewport(
         } else {
             .None
         }
-        let draw_uploaded_image = !s.uploaded_image.is_none()
-            && s.rendered_key is .Some(rk)
+        let matching_rendered_page = s.rendered_key is .Some(rk)
             && rk.project_dir == project_dir
             && active_deliv == .Some(rk.deliverable_id.clone())
             && rk.composition_id == resolved.id
             && rk.page_id == page.id
+        let matching_rendered_revision = matching_rendered_page
+            && desk.mirror is .Some(mm)
+            && s.rendered_key is .Some(rk)
+            && rk.revision == mm.revision
+        let draw_uploaded_image = !s.uploaded_image.is_none() && matching_rendered_page
         let baked_safe_zones = draw_uploaded_image
             && s.rendered_key is .Some(rk)
             && rk.show_safe_zones
+
+        // Measure visible Text layers once to drive both safe-margin frames and the overflow strip.
+        let daemon_ovs: Option<[LayerTextOverflow]> = if matching_rendered_revision {
+            .Some(s.rendered_text_overflows.view_of())
+        } else {
+            .None
+        }
+        let text_measurements: Map<str, EvaluatedTextMeasurement> = if desk.over_canvas != .Some(.Compare)
+            && desk.mirror is .Some(mm) {
+            measure_page_text_layers_in_view(
+                mut v,
+                mm.project,
+                .Some(resolved.id.clone()),
+                page,
+                .None,
+                daemon_ovs,
+            )
+        } else {
+            Map.new()
+        }
+        let overflow_badges: Vec<(str, str)> = []
+        if desk.over_canvas != .Some(.Compare) {
+            for layer in page.layers {
+                if text_measurements.get_view(layer.id) is .Some(tm)
+                    && tm.overflow is .Some(ov) {
+                    let badge_args = zonda.i18n.Args.new()
+                    badge_args.number("dx", std.f32.ceil(ov.overflow_x_px).to_i64())
+                    badge_args.number("dy", std.f32.ceil(ov.overflow_y_px).to_i64())
+                    let badge_text = desk.say_with("canvas-text-overflow-badge", badge_args)
+                    overflow_badges.push((text_overflow_badge_key(layer.id), badge_text))
+                }
+            }
+        }
+
+        let skipped_h = if skipped_effects.is_empty() { 0.0 } else { SKIPPED_EFFECTS_BAR_H }
+        let overflow_h = if overflow_badges.is_empty() { 0.0 } else { TEXT_OVERFLOW_STRIP_H }
+        let slot_w = std.num.max(pane_w - STAGE_PAD * 2.0, 1.0)
+        let slot_h = std.num.max(v.height() - zonda_ui.TOP_BAR_H - VIEWPORT_BAR_H - SLIDE_STRIP_H - skipped_h - overflow_h - STAGE_PAD * 2.0, 116.0)
+        let vp_opt = if !s.is_zoomed_or_panned() {
+            CanvasViewportTransform.fit([0.0, 0.0, slot_w, slot_h], page.width, page.height)
+        } else {
+            CanvasViewportTransform.new(
+                [0.0, 0.0, slot_w, slot_h],
+                page.width,
+                page.height,
+                s.zoom,
+                [s.pan_x, s.pan_y],
+                [0.0, 0.0],
+                1.0,
+            )
+        }
+        let text_overlays: Vec<TextSafeMarginOverlay> = if desk.over_canvas != .Some(.Compare)
+            && vp_opt is .Some(vp) {
+            compute_text_safe_margin_overlays_from_measurements(
+                page,
+                desk.layout.selection.selected_layer_id,
+                .None,
+                vp,
+                text_measurements,
+            )
+        } else {
+            []
+        }
+
+        let aria_label = desk.say("viewport-gpu-aria-label")
+        let static_help = desk.say("viewport-static-badge")
 
         view_viewport_surface(
             mut v,
@@ -214,7 +289,12 @@ priv fn view_static_viewport(
             preset,
             draw_uploaded_image,
             baked_safe_zones,
+            text_overlays.view_of(),
         )
+
+        if !overflow_badges.is_empty() {
+            view_text_overflow_strip(mut v, overflow_badges.view_of(), desk, pane_w)
+        }
 
         if !skipped_effects.is_empty() {
             view_skipped_effects_strip(mut v, skipped_effects.view_of(), desk, pane_w)
@@ -281,6 +361,7 @@ priv fn view_timed_viewport(
         let slot_h = std.num.max(v.height() - zonda_ui.TOP_BAR_H - VIEWPORT_BAR_H - 248.0 - skipped_h - STAGE_PAD * 2.0, 100.0)
         let aria_label = desk.say("viewport-video-aria-label")
 
+        let empty_text_ovs: Vec<TextSafeMarginOverlay> = []
         view_viewport_surface(
             mut v,
             s,
@@ -296,6 +377,7 @@ priv fn view_timed_viewport(
             preset,
             false,
             false,
+            empty_text_ovs.view_of(),
         )
 
         if !skipped_effects.is_empty() {
@@ -360,7 +442,7 @@ priv fn view_safe_zone_toggle(mut v: ui.View<Msg>, enabled: bool, desk: zonda_ui
     let least = std.f32.ceil(v.measure_text(toggle_label, font)) + 16.0
     let flags: u8 = if enabled { ui.SELECTABLE | ui.SELECTED } else { ui.SELECTABLE }
 
-    v.row("btn-viewport-safe-zones", ui.Box {
+    v.row(SAFE_ZONE_TOGGLE_BTN_KEY, ui.Box {
         w: .Hug
         h: .Fixed { pt: 24.0 }
         min_w: least
@@ -369,7 +451,7 @@ priv fn view_safe_zone_toggle(mut v: ui.View<Msg>, enabled: bool, desk: zonda_ui
         style: v.style(look)
     }) { mut v =>
         v.on_click(Msg.ToggleSafeZones)
-        probe.name(mut v, "btn-viewport-safe-zones")
+        probe.name(mut v, SAFE_ZONE_TOGGLE_BTN_KEY)
         probe.note(mut v, .Role, "button")
         probe.note(mut v, .Label, toggle_aria)
         probe.note(mut v, .Help, toggle_tooltip)
@@ -395,6 +477,7 @@ priv fn view_viewport_surface(
     preset: Option<ResolvedSafeZonePreset>,
     draw_uploaded_image: bool,
     baked_safe_zones: bool,
+    text_overlays: [TextSafeMarginOverlay],
 ) {
     v.stack("slot-canvas-viewport-surface", ui.Box {
         w: .Fill
@@ -409,27 +492,37 @@ priv fn view_viewport_surface(
             h: .Fill
             style: v.style(ui.Style { pad: ui.Insets.all(STAGE_PAD), clip_children: true })
         }) { mut v =>
-            v.stack("canvas-gpu-viewport", ui.Box {
+            v.stack("viewport-layer", ui.Box {
                 w: .Fill
                 h: .Fill
                 min_h: 116.0
                 style: v.style(ui.Style { clip_children: true })
             }) { mut v =>
-                probe.name(mut v, "canvas-gpu-viewport")
-                probe.note(mut v, .Label, aria_label)
-                if help_text is .Some(h) { probe.note(mut v, .Help, h) }
-                view_fitted_canvas_artwork(
-                    mut v,
-                    s,
-                    slot_w,
-                    slot_h,
-                    canvas_w,
-                    canvas_h,
-                    background,
-                    preset,
-                    draw_uploaded_image,
-                    baked_safe_zones,
-                )
+                v.stack("canvas-gpu-viewport", ui.Box {
+                    w: .Fill
+                    h: .Fill
+                    min_h: 116.0
+                    style: v.style(ui.Style { clip_children: true })
+                }) { mut v =>
+                    probe.name(mut v, "canvas-gpu-viewport")
+                    probe.note(mut v, .Label, aria_label)
+                    if help_text is .Some(h) { probe.note(mut v, .Help, h) }
+                    view_fitted_canvas_artwork(
+                        mut v,
+                        s,
+                        slot_w,
+                        slot_h,
+                        canvas_w,
+                        canvas_h,
+                        background,
+                        preset,
+                        draw_uploaded_image,
+                        baked_safe_zones,
+                    )
+                }
+                for text_ov in text_overlays {
+                    view_text_safe_margin_frame(mut v, desk, text_ov)
+                }
             }
         }
 
@@ -498,23 +591,23 @@ priv fn view_fitted_canvas_artwork(
     // preserving negative offsets via `Justify.End` so zoomed (>100%) and left/up-panned
     // artwork stays smooth and centered rather than clamping to `(0, 0)`.
     let (x_box, trail_x) = if left >= 0.0 {
-        (ui.Box { w: .Fill, h: .Fill, justify: .Start, style: v.style(ui.Style { pad: ui.Insets { left } }) }, 0.0f32)
+        (ui.Box { w: .Fill, h: .Fill, justify: .Start, style: v.style(ui.Style { pad: ui.Insets { left }, clip_children: true }) }, 0.0f32)
     } else {
         let right_edge = fw + left
         if right_edge >= 0.0 {
-            (ui.Box { w: .Fixed { pt: right_edge }, h: .Fill, justify: .End }, 0.0f32)
+            (ui.Box { w: .Fixed { pt: right_edge }, h: .Fill, justify: .End, style: v.style(ui.Style { clip_children: true }) }, 0.0f32)
         } else {
-            (ui.Box { w: .Fixed { pt: 0.0 }, h: .Fill, justify: .End }, -right_edge)
+            (ui.Box { w: .Fixed { pt: 0.0 }, h: .Fill, justify: .End, style: v.style(ui.Style { clip_children: true }) }, -right_edge)
         }
     }
     let (y_box, trail_y) = if top >= 0.0 {
-        (ui.Box { w: .Fixed { pt: fw }, h: .Fill, justify: .Start, style: v.style(ui.Style { pad: ui.Insets { top } }) }, 0.0f32)
+        (ui.Box { w: .Fixed { pt: fw }, h: .Fill, justify: .Start, style: v.style(ui.Style { pad: ui.Insets { top }, clip_children: true }) }, 0.0f32)
     } else {
         let bottom_edge = fh + top
         if bottom_edge >= 0.0 {
-            (ui.Box { w: .Fixed { pt: fw }, h: .Fixed { pt: bottom_edge }, justify: .End }, 0.0f32)
+            (ui.Box { w: .Fixed { pt: fw }, h: .Fixed { pt: bottom_edge }, justify: .End, style: v.style(ui.Style { clip_children: true }) }, 0.0f32)
         } else {
-            (ui.Box { w: .Fixed { pt: fw }, h: .Fixed { pt: 0.0 }, justify: .End }, -bottom_edge)
+            (ui.Box { w: .Fixed { pt: fw }, h: .Fixed { pt: 0.0 }, justify: .End, style: v.style(ui.Style { clip_children: true }) }, -bottom_edge)
         }
     }
 
@@ -530,12 +623,26 @@ priv fn view_fitted_canvas_artwork(
                     v.image("art-img", ui.Size { w: fw, h: fh }, s.uploaded_image)
                 }
                 if s.safe_zones_enabled && !baked_safe_zones {
-                    // Draw crisp 90% action-safe and 80% title-safe rectangles when no GPU texture has
-                    // baked them in yet.
-                    let action_norm = if preset is .Some(p) { p.action_safe } else { standard_action_safe() }
-                    let title_norm = if preset is .Some(p) { p.title_safe } else { standard_title_safe() }
-                    view_guide_rect(mut v, "guide-action", fw, fh, action_norm, ui.Color.from_rgb(RGB_ACTION_SAFE, 0.85))
-                    view_guide_rect(mut v, "guide-title", fw, fh, title_norm, ui.Color.from_rgb(RGB_TITLE_SAFE, 0.85))
+                    // Draw crisp action-safe and title-safe rectangles using the validated
+                    // `GuideOverlayConfig` and `compute_scaled_safe_zones` projection when no
+                    // GPU texture has baked them in yet.
+                    let guide_cfg: Option<GuideOverlayConfig> = match s.active_guide_overlay() {
+                        .Some(g) => .Some(g),
+                        .None => build_guide_overlay_config(true, preset),
+                    }
+                    let zones = if preset is .Some(p) { p.safe_zones } else { SafeZoneRects.standard_90_80() }
+                    if guide_cfg is .Some(g) && g.enabled && g.rects.len() >= 2
+                        && compute_scaled_safe_zones([0.0, 0.0, fw, fh], canvas_w, canvas_h, 1.0, zones) is .Some(scaled) {
+                        let ac = g.rects[0].color
+                        let tc = g.rects[1].color
+                        view_guide_px_rect(mut v, "guide-action", scaled.action_safe_px, kit.doc_color_to_ui(ac.r, ac.g, ac.b, ac.a))
+                        view_guide_px_rect(mut v, "guide-title", scaled.title_safe_px, kit.doc_color_to_ui(tc.r, tc.g, tc.b, tc.a))
+                    } else {
+                        let action_norm = if preset is .Some(p) { p.action_safe } else { standard_action_safe() }
+                        let title_norm = if preset is .Some(p) { p.title_safe } else { standard_title_safe() }
+                        view_guide_rect(mut v, "guide-action", fw, fh, action_norm, ui.Color.from_rgb(RGB_ACTION_SAFE, 0.85))
+                        view_guide_rect(mut v, "guide-title", fw, fh, title_norm, ui.Color.from_rgb(RGB_TITLE_SAFE, 0.85))
+                    }
                 }
             }
             if trail_y > 0.0 {
@@ -548,11 +655,11 @@ priv fn view_fitted_canvas_artwork(
     }
 }
 
-priv fn view_guide_rect(mut v: ui.View<Msg>, key: str, fw: f32, fh: f32, norm: [f32; 4], color: ui.Color) {
-    let gx = norm[0] * fw
-    let gy = norm[1] * fh
-    let gw = std.num.max(norm[2] * fw, 2.0)
-    let gh = std.num.max(norm[3] * fh, 2.0)
+priv fn view_guide_px_rect(mut v: ui.View<Msg>, key: str, rect: [f32; 4], color: ui.Color) {
+    let gx = rect[0]
+    let gy = rect[1]
+    let gw = std.num.max(rect[2], 2.0)
+    let gh = std.num.max(rect[3], 2.0)
     v.col("$key-pos", ui.Box { w: .Fill, h: .Fill, style: v.style(ui.Style { pad: ui.Insets { left: gx, top: gy } }) }) { mut v =>
         v.rect(key, ui.Box {
             w: .Fixed { pt: gw }
@@ -563,15 +670,92 @@ priv fn view_guide_rect(mut v: ui.View<Msg>, key: str, fw: f32, fh: f32, norm: [
     }
 }
 
-/// Formats the localized HUD heading for the active safe-zone preset.
-pub fn format_safe_zone_indicator_label(desk: zonda_ui.Desk, preset: Option<ResolvedSafeZonePreset>) -> str {
-    match preset {
-        .Some(p) => {
-            let args = zonda.i18n.Args.new()
-            args.text("preset", p.aspect_ratio)
-            desk.say_with("viewport-safe-zones-indicator", args)
+priv fn view_guide_rect(mut v: ui.View<Msg>, key: str, fw: f32, fh: f32, norm: [f32; 4], color: ui.Color) {
+    view_guide_px_rect(mut v, key, [norm[0] * fw, norm[1] * fh, norm[2] * fw, norm[3] * fh], color)
+}
+
+priv fn view_text_safe_margin_frame(
+    mut v: ui.View<Msg>,
+    desk: zonda_ui.Desk,
+    text_ov: TextSafeMarginOverlay,
+) {
+    let t = desk.theme
+    let left = text_ov.frame_slot_local[0]
+    let top = text_ov.frame_slot_local[1]
+    let fw = std.num.max(text_ov.frame_slot_local[2], 2.0)
+    let fh = std.num.max(text_ov.frame_slot_local[3], 2.0)
+    let is_warning = text_ov.status == .OverflowWarning
+    let frame_key = text_safe_margin_frame_key(text_ov.layer_id)
+    let frame_label = desk.say(if is_warning {
+        "canvas-text-overflow-warning-label"
+    } else {
+        "canvas-text-safe-margin-label"
+    })
+    let border_color = if is_warning { t.status_error } else { t.status_ok }
+    let border_w: f32 = if is_warning { 2.0 } else { 1.0 }
+
+    let (x_box, trail_x) = if left >= 0.0 {
+        (ui.Box { w: .Fill, h: .Fill, justify: .Start, style: v.style(ui.Style { pad: ui.Insets { left }, clip_children: true }) }, 0.0f32)
+    } else {
+        let right_edge = fw + left
+        if right_edge >= 0.0 {
+            (ui.Box { w: .Fixed { pt: right_edge }, h: .Fill, justify: .End, style: v.style(ui.Style { clip_children: true }) }, 0.0f32)
+        } else {
+            (ui.Box { w: .Fixed { pt: 0.0 }, h: .Fill, justify: .End, style: v.style(ui.Style { clip_children: true }) }, -right_edge)
         }
-        .None => desk.say("viewport-safe-zones-toggle"),
+    }
+    let (y_box, trail_y) = if top >= 0.0 {
+        (ui.Box { w: .Fixed { pt: fw }, h: .Fill, justify: .Start, style: v.style(ui.Style { pad: ui.Insets { top }, clip_children: true }) }, 0.0f32)
+    } else {
+        let bottom_edge = fh + top
+        if bottom_edge >= 0.0 {
+            (ui.Box { w: .Fixed { pt: fw }, h: .Fixed { pt: bottom_edge }, justify: .End, style: v.style(ui.Style { clip_children: true }) }, 0.0f32)
+        } else {
+            (ui.Box { w: .Fixed { pt: fw }, h: .Fixed { pt: 0.0 }, justify: .End, style: v.style(ui.Style { clip_children: true }) }, -bottom_edge)
+        }
+    }
+
+    v.row("$frame_key-x", x_box) { mut v =>
+        v.col("$frame_key-y", y_box) { mut v =>
+            v.rect(frame_key, ui.Box {
+                w: .Fixed { pt: fw }
+                h: .Fixed { pt: fh }
+                style: v.style(ui.Style { border_w, border: .Some(border_color), corners: .Sharp })
+            })
+            probe.name(mut v, frame_key)
+            probe.note(mut v, .Label, frame_label)
+            if trail_y > 0.0 {
+                v.spacer("$frame_key-ty", .Fixed { pt: 1.0 }, .Fixed { pt: trail_y })
+            }
+        }
+        if trail_x > 0.0 {
+            v.spacer("$frame_key-tx", .Fixed { pt: trail_x }, .Fixed { pt: 1.0 })
+        }
+    }
+}
+
+priv fn view_text_overflow_strip(
+    mut v: ui.View<Msg>,
+    badges: [(str, str)],
+    desk: zonda_ui.Desk,
+    pane_w: f32,
+) {
+    let t = desk.theme
+    let room = std.num.max(pane_w - 28.0, 40.0)
+    let font = kit.sans(11.0, ui.FACE_REGULAR)
+    v.row(TEXT_OVERFLOW_STRIP_KEY, ui.Box {
+        w: .Fill
+        h: .Fixed { pt: TEXT_OVERFLOW_STRIP_H }
+        align: .Center
+        gap: 12.0
+        style: v.style(ui.Style { pad: ui.Insets.xy(14.0, 0.0), clip_children: true })
+    }) { mut v =>
+        probe.name(mut v, TEXT_OVERFLOW_STRIP_KEY)
+        for badge in badges {
+            let (badge_key, badge_text) = badge
+            zonda_ui.line(mut v, badge_key, badge_text, font, t.status_error, room)
+            probe.name(mut v, badge_key)
+        }
     }
 }
 
@@ -588,8 +772,8 @@ priv fn view_safe_zone_indicator(
     let title_color = ui.Color.from_rgb(RGB_TITLE_SAFE, 1.0)
     let font = kit.mono_tabular(9.0)
 
-    v.row("viewport-safe-zone-indicator", ui.Box { w: .Hug, h: .Fixed { pt: SAFE_ZONE_INDICATOR_H }, align: .Center, gap: 10.0 }) { mut v =>
-        probe.name(mut v, "viewport-safe-zone-indicator")
+    v.row(SAFE_ZONE_INDICATOR_KEY, ui.Box { w: .Hug, h: .Fixed { pt: SAFE_ZONE_INDICATOR_H }, align: .Center, gap: 10.0 }) { mut v =>
+        probe.name(mut v, SAFE_ZONE_INDICATOR_KEY)
         zonda_ui.line(mut v, "viewport-safe-zone-preset-label", indicator_label, font, t.text_secondary, 120.0)
         probe.name(mut v, "viewport-safe-zone-preset-label")
 
