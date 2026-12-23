@@ -26,7 +26,7 @@ Commit new files before timing a build: uncommitted ones make checks several tim
 
 ## Sharing the machine
 
-- **Heavy commands run one at a time**: any cargo build, the harness's first run in a worktree, and whole-package test runs over about 1,000 tests (10 GB each, whatever `BLOOD_JOBS` says). Prefix them with `tools/heavy` (from `blood/`; `../tools/heavy` from `blood/pkg/`), which locks a single fixed path (`/tmp/zonda-heavy-<uid>.lock`) regardless of `ZONDA_BLOOD_CACHE`.
+- **Heavy commands run one at a time**: any cargo build, the harness's first run in a worktree, and whole-package test runs over about 1,000 tests (10 GB each, whatever `BLOOD_JOBS` says). Prefix them with `tools/heavy` (from `blood/`; `../tools/heavy` from `blood/pkg/`), which locks a single fixed path (`/run/user/<uid>/zonda-heavy.lock`, falling back to `/tmp/zonda-heavy-<uid>.lock`) regardless of `ZONDA_BLOOD_CACHE` or `XDG_RUNTIME_DIR`.
 - Keep the workspace small. Loading all of upstream Blood peaks at 18 GB; our workspace needs under 4 GB.
 - Two harness runs at once need different `ZONDA_HARNESS_SCRATCH` folders.
 - Save the PID of every process you start and stop it by that PID. The private test servers share names with the user's real ones, and `pgrep -f` matches your own shell.

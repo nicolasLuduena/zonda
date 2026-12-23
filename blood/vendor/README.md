@@ -46,6 +46,19 @@ The last four are skipped upstream on machines without wgpu-native, which is why
 running `update` or `finish`. It merges three ways in a per-worktree folder: the old commit, our
 tree, and the new commit. On conflicts it stops and names that folder; resolve and commit there,
 then run `blood/tools/vendor-blood finish` (which refuses unless both our changes and the new
-upstream commit are in `HEAD`). Another `update` is refused while one is pending; run
-`blood/tools/vendor-blood abort` to abandon a pending update. After finishing, run the tests above
-and rebuild the apps. Do this in a ticket of its own.
+upstream commit are in `HEAD`, refuses if a changed file dropped either our patch or upstream's
+change unless `--allow-dropped` is passed, and prints a before/after patch summary). Another
+`update` is refused while one is pending; run `blood/tools/vendor-blood abort` to abandon a
+pending update. After finishing, run the tests above and rebuild the apps. Do this in a ticket of
+its own.
+
+**Ignored files during an update:** `.blood/` build stores (anywhere under `vendor/blood/`) and
+`pkg/ui/linux/third_party/lib/` (the fetched `libwgpu_native.a` and its `.wgpu.stamp`) survive an
+update. Other gitignored files inside `vendor/blood/` (such as editor backups like `*.swp` or `*~`)
+do not block an update and are not preserved across it.
+
+**Recovering from an interrupted install:** If `update` or `finish` is killed or runs out of disk
+space while installing, the pending merge and your resolution are kept. Re-run
+`blood/tools/vendor-blood finish` to restore tracked files and complete the install, or run
+`blood/tools/vendor-blood abort` to restore the previous `vendor/blood` and `vendor/blood.commit`
+while keeping `.blood/` and `pkg/ui/linux/third_party/lib/`.
