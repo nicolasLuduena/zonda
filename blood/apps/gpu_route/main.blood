@@ -14,16 +14,11 @@
 ///   ... --dump out.bin           saves the texture itself (the only mode that reads the GPU back)
 namespace gpu_route
 
-const SLOT: u32 = 1
+const SLOT: ui.ExternalSlot = ui.ExternalSlot { raw: 1 }
 const BAR: f32 = 40.0
 const REFRESH_NS: u64 = 8333333
 const WARMUP: u64 = 10
 
-/// What our patch adds to ui's Linux host (vendor/blood/pkg/ui/linux/ui_linux.h).
-extern service HostGpu {
-    fn lend(host: u64, mut device: u64, mut queue: u64) -> u64 = "blood_linux_lend_gpu"
-    fn show(host: u64, slot: u64, view: u64) -> u64 = "blood_linux_show_texture"
-}
 extern service Sleep { fn us(n: u32) -> i32 = "usleep" }
 
 @derive(Eq, Show, Copy)
@@ -41,7 +36,7 @@ impl ui.App<Msg> for App {
             v.key(ui.KeyIn.Escape, ui.Mods {}, .Quit)
             // One texel to one device pixel, whatever the display's scale.
             let scale = s.win_w / v.width()
-            v.image("canvas", ui.Size { w: s.tex_w / scale, h: s.tex_h / scale }, ui.ImageId.external(ui.ExternalSlot { raw: SLOT }))
+            v.image("canvas", ui.Size { w: s.tex_w / scale, h: s.tex_h / scale }, ui.ImageId.external(SLOT))
             v.row("bar", ui.Box { w: .Fill, h: .Fixed(BAR), style: bar }) { mut v =>
                 v.text("label", "shape.wgsl on the window's GPU device, frame ${s.label}", v.style(ui.Style { font: ui.Font.body() }))
             }
@@ -129,7 +124,7 @@ fn line(name: str, mut xs: Vec<u64>) needs { std.sys.Stdio } {
 }
 
 pub fn main() -> u8 {
-    provide { ui.WindowHost, Wgpu, Memory, Callbacks, HostGpu, Sleep, std.Unsafe, std.sys.SystemEnv, std.sys.SystemStdio, std.sys.FsSys, std.sys.SystemFs } {
+    provide { ui.WindowHost, Wgpu, Memory, Callbacks, ui.LinuxGpu, Sleep, std.Unsafe, std.sys.SystemEnv, std.sys.SystemStdio, std.sys.FsSys, std.sys.SystemFs } {
         let .Some(o) = parse() else {
             std.sys.Stdio.eprintln("usage: gpu_route [--bench N [--wait] | --window-bench N] [--size W H] [--float] [--still] [--clear] [--resize] [--shot out.png] [--dump out.bin]")
             return 2
@@ -138,23 +133,17 @@ pub fn main() -> u8 {
     }
 }
 
-fn run(o: Options) -> u8 needs { ui.WindowHost, Wgpu, Memory, Callbacks, HostGpu, Sleep, std.Unsafe, std.sys.Stdio, std.sys.Fs } {
+fn run(o: Options) -> u8 needs { ui.WindowHost, Wgpu, Memory, Callbacks, ui.LinuxGpu, Sleep, std.Unsafe, std.sys.Stdio, std.sys.Fs } {
     let win_w = o.w.to_f32()
     let win_h = o.h.to_f32() + BAR
     let mode = if o.offscreen { ui.SurfaceMode.Headless { scale: .Scale1x } } else { ui.SurfaceMode.Standard {} }
     let sh = ui.Window.open(win_w, win_h, "gpu_route", ui.tokens.Theme.Dark, mode)
     if !sh.is_open() { std.sys.Stdio.eprintln("gpu_route: no window"); return 1 }
 
-    let device: u64 = 0
-    let queue: u64 = 0
-    let gpu_id = HostGpu.lend(sh.host_handle(), mut device, mut queue)
-    // Binds the slot in ui's render plan; from here only the texture behind it changes.
-    let bound = sh.upload_external(ui.ExternalSlot { raw: SLOT }, ui.engine.shell_bytes("\u{0}\u{0}\u{0}\u{1}").view_of(), 1, 1, .Rgba8)
-    if gpu_id == 0 || !bound { std.sys.Stdio.eprintln("gpu_route: the window has no GPU to lend"); sh.close(); return 1 }
-
-    let renderer = Renderer.new(device, queue, o.format)
+    let .Some(gpu) = sh.lend_gpu() else { std.sys.Stdio.eprintln("gpu_route: the window has no GPU to lend"); sh.close(); return 1 }
+    let renderer = Renderer.new(gpu.device, gpu.queue, o.format)
     let target = renderer.target(o.w, o.h)
-    if HostGpu.show(sh.host_handle(), SLOT.to_u64(), target.view) == 0 { std.sys.Stdio.eprintln("gpu_route: could not show the texture"); return 1 }
+    if !sh.show_texture(SLOT, target.texture) { std.sys.Stdio.eprintln("gpu_route: could not show the texture"); sh.close(); return 1 }
 
     let app = App { tex_w: o.w.to_f32(), tex_h: o.h.to_f32(), win_w }
     let w = ui.Scene.open<Msg>(64, win_w, win_h)
@@ -172,6 +161,7 @@ fn run(o: Options) -> u8 needs { ui.WindowHost, Wgpu, Memory, Callbacks, HostGpu
     loop {
         let into: [ui.engine.HostEvent] = std.buf.slice_mut<ui.engine.HostEvent>(mut ev, 0u64, 16u64)
         if !sh.poll_inputs(0, mut into, mut w, mut app, text) { break }
+        if sh.lend_gpu() != .Some(gpu) { break }
         if o.offscreen {
             deadline += REFRESH_NS
             let now = ui.WindowHost.now_ns()
@@ -182,7 +172,7 @@ fn run(o: Options) -> u8 needs { ui.WindowHost, Wgpu, Memory, Callbacks, HostGpu
         if o.resize {
             target.close()
             target = renderer.target(o.w - (frames % 200).to_u32(), o.h - (frames % 100).to_u32())
-            let _ = HostGpu.show(sh.host_handle(), SLOT.to_u64(), target.view)
+            if !sh.show_texture(SLOT, target.texture) { break }
             app.tex_w = target.w.to_f32()
             app.tex_h = target.h.to_f32()
         }
@@ -197,7 +187,7 @@ fn run(o: Options) -> u8 needs { ui.WindowHost, Wgpu, Memory, Callbacks, HostGpu
         let gpu_us = sh.present(mut w, kind, true)
         if gpu_us == 0 { continue }
         let now = ui.WindowHost.now_ns()
-        if o.wait { let _ = Wgpu.poll(device, 1, 0) }
+        if o.wait { let _ = Wgpu.poll(gpu.device, 1, 0) }
         frames += 1
         if o.bench == 0 { continue }
         let stamp = if o.offscreen { t0 } else { now }
@@ -220,11 +210,11 @@ fn run(o: Options) -> u8 needs { ui.WindowHost, Wgpu, Memory, Callbacks, HostGpu
     }
     let ok = true
     if o.shot != "" { ok = sh.screenshot(o.shot) }
-    if o.dump != "" {
+    if o.dump != "" && ok {
         let bytes = read_back(renderer, target, if o.format == RGBA16_FLOAT { 8 } else { 4 })
         ok = ok && !bytes.is_empty() && (try { std.sys.Fs.write_atomic(o.dump, bytes.view_of())?; true } catch { std.sys.IoError { .. } => false })
     }
-    if HostGpu.lend(sh.host_handle(), mut device, mut queue) != gpu_id { std.sys.Stdio.eprintln("gpu_route: the device changed"); ok = false }
+    if sh.lend_gpu() != .Some(gpu) { std.sys.Stdio.eprintln("gpu_route: the window lost its GPU"); ok = false }
     target.close()
     renderer.close()
     sh.close()

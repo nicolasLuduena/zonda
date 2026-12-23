@@ -10,7 +10,7 @@ Zonda needs three things that Blood's Linux window host (`pkg/ui/linux`) lacks: 
 ## Decision
 
 - Use the released 0.0.19 toolchain, and take `pkg/ui` from one pinned `dev` commit, `fc0695b`. The hash is in `vendor/blood.commit`.
-- Keep our changes as edits to the vendored host: 276 added lines of C and 41 of WGSL, plus unmodified headers from wgpu-native v29.0.1.1 and a generated Wayland protocol. `tools/vendor-blood diff` prints them.
+- Keep our changes as edits to the vendored host: 430 added lines of C and 41 of WGSL (25 upstream lines go), and 30 lines of Blood in a file of our own, `pkg/ui/window/linux_gpu.blood`. Besides those there are unmodified headers from wgpu-native v29.0.1.1 and a generated Wayland protocol. `tools/vendor-blood diff` prints them.
 - Move the pin on purpose, in a ticket of its own, with `tools/vendor-blood update COMMIT`, then rerun ui's tests, `gpu_route` and the video measurements.
 - Link wgpu-native statically. With the shared library, `blood test` starts most test programs without `LD_LIBRARY_PATH` and they die before their first line. The static one needs no path at run time, builds no slower, and adds about 7 MB to a program.
 
@@ -25,4 +25,4 @@ Zonda needs three things that Blood's Linux window host (`pkg/ui/linux`) lacks: 
 
 - Each update can conflict in the files we touch. Moving to `b0327e2`, 68 commits on, merged cleanly and gave the same ui test results.
 - A newer pin may use language features 0.0.19 lacks; then the toolchain has to move with it.
-- We own the bugs in our lines. Two were found here: the host did not link without wgpu headers, and a window's pixel size read as zero.
+- We own the bugs in our lines. A review found several that no ui test covers: a bad texture ended the program, a hidden window's uploads piled up in memory, and a dropped frame spoiled the display clock. `apps/gpu_route/host_test.c` now checks the host's C calls. It lives outside `vendor/`, so an update cannot drop it: run it after every update.

@@ -304,6 +304,7 @@ UI_LINUX_INTERNAL bool     wayland_wait(LinuxShell *s, int timeout);
 UI_LINUX_INTERNAL void     wayland_dispatch_pending(LinuxShell *s);
 UI_LINUX_INTERNAL void     wayland_request_frame(LinuxShell *s);
 UI_LINUX_INTERNAL void     wayland_drop_frame(LinuxShell *s);
+UI_LINUX_INTERNAL void     wayland_uncount_frame(LinuxShell *s);
 UI_LINUX_INTERNAL uint64_t wayland_next_shown_ns(LinuxShell *s, uint64_t *refresh_ns);
 UI_LINUX_INTERNAL bool     wayland_frame_ready(LinuxShell *s);
 UI_LINUX_INTERNAL uint64_t wayland_set_visible(LinuxShell *s);
