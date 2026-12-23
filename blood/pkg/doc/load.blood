@@ -1,0 +1,220 @@
+// Safe project-folder loading, bounded file reads, and filesystem path guards,
+// ported from `crates/zonda-doc/src/project.rs`, `bounds.rs`, and `paths.rs`.
+namespace zonda.doc
+
+/// Maps a `std.sys.IoKind` to the Rust `std::io::ErrorKind` debug name used by
+/// `DocError::foreign_class` (`io NotFound`, `io NotADirectory`, ...).
+priv fn io_kind_name(kind: std.sys.IoKind) -> str {
+    match kind {
+        .NotFound => "NotFound",
+        .Denied => "PermissionDenied",
+        .Exists => "AlreadyExists",
+        .NotDir => "NotADirectory",
+        .IsDir => "IsADirectory",
+        .Invalid => "InvalidInput",
+        .Other { code } => {
+            if code == std.os.ELOOP {
+                "FilesystemLoop"
+            } else if code == std.os.ENAMETOOLONG {
+                "InvalidFilename"
+            } else if code == std.os.EROFS {
+                "ReadOnlyFilesystem"
+            } else {
+                "Other"
+            }
+        },
+        .NotEmpty => "DirectoryNotEmpty",
+        .TimedOut => "TimedOut",
+        .BrokenPipe => "BrokenPipe",
+        .UnexpectedEof => "UnexpectedEof",
+        .WouldBlock => "WouldBlock",
+    }
+}
+
+/// Builds `DocError::Io` from a host `std.sys.IoError` at the path Rust reports.
+priv fn io_error(path: str, err: std.sys.IoError) -> DocError {
+    let kind = err.kind
+    DocError.Io {
+        path: path.clone(),
+        kind: io_kind_name(kind),
+        detail: kind.message(),
+    }
+}
+
+/// Joins a directory and a normal child name with `/`.
+priv fn join_path(dir: str, child: str) -> str {
+    if dir.ends_with("/") {
+        "$dir$child"
+    } else {
+        "$dir/$child"
+    }
+}
+
+/// Component-wise `Path::starts_with` for canonical absolute paths.
+priv fn path_starts_with(path: str, root: str) -> bool {
+    if root == "" {
+        return false
+    }
+    let end = root.len()
+    while end > 1 && root.byte(end - 1) == '/' {
+        end -= 1
+    }
+    let normalized = "${root[..end]}"
+    if normalized == "/" {
+        path.starts_with("/")
+    } else if path == normalized {
+        true
+    } else {
+        path.starts_with("$normalized/")
+    }
+}
+
+/// True when `path` resolves (without following a final link) to a directory.
+priv fn path_is_dir(path: str) -> bool needs { std.sys.Fs } {
+    let stat = try { std.sys.Fs.stat(path)? } catch { std.sys.IoError { .. } => return false }
+    stat.kind is .Dir
+}
+
+/// True when `path` resolves (without following a final link) to a regular file.
+priv fn path_is_file(path: str) -> bool needs { std.sys.Fs } {
+    let stat = try { std.sys.Fs.stat(path)? } catch { std.sys.IoError { .. } => return false }
+    stat.kind is .File
+}
+
+/// Canonicalizes `path` as `std::fs::canonicalize` does: every component must exist and
+/// symlinks are expanded. `Fs.resolve` leaves missing trailing components folded, so an
+/// existence check on the original path is required to keep Rust's `NotFound` and
+/// `NotADirectory` errors (including a trailing `/` on a regular file or symlink target).
+pub fn canonicalize_existing(path: str) -> str needs { std.sys.Fs } fails { DocError } {
+    let resolved = try { std.sys.Fs.resolve(path)? } catch { err => fail io_error(path, err) }
+    let _ = try { std.sys.Fs.stat_follow_os(std.path.OsPath.from_str(path))? } catch { err => fail io_error(path, err) }
+    resolved
+}
+
+/// Validates a single-component project name suitable for creating a folder under a projects root.
+pub fn validate_project_name(name: str) -> str fails { DocError } {
+    if is_blank(name) {
+        fail .InvalidProjectName {
+            name: name.clone(),
+            reason: "project name cannot be empty or whitespace",
+        }
+    }
+    if contains_nul(name) {
+        fail .InvalidProjectName {
+            name: name.clone(),
+            reason: "project name cannot contain NUL bytes",
+        }
+    }
+    if name.contains("/") || name.contains("\\") {
+        fail .InvalidProjectName {
+            name: name.clone(),
+            reason: "project name cannot contain path separators",
+        }
+    }
+    if name == "." || name == ".." {
+        fail .InvalidProjectName {
+            name: name.clone(),
+            reason: "project name cannot be a relative directory segment",
+        }
+    }
+    name.clone()
+}
+
+/// Verifies that an existing child entry inside `root_canonical` does not escape `root_canonical`
+/// via symlinks. If the child does not yet exist, returns `.None`.
+pub fn verify_existing_child_within_root(
+    root_canonical: str,
+    child_name: str,
+) -> Option<str> needs { std.sys.Fs } fails { DocError } {
+    let candidate = join_path(root_canonical, child_name)
+    let _ = try { std.sys.Fs.stat(candidate)? } catch { err => {
+        if err.kind is .NotFound { return .None }
+        fail io_error(candidate, err)
+    }}
+    let canonical = try { std.sys.Fs.resolve(candidate)? } catch { err => {
+        if err.kind is .NotFound {
+            fail .PathTraversal { path: candidate.clone() }
+        }
+        fail io_error(candidate, err)
+    }}
+    let _ = try { std.sys.Fs.stat_follow_os(std.path.OsPath.from_str(candidate))? } catch { err => {
+        if err.kind is .NotFound {
+            fail .PathTraversal { path: candidate.clone() }
+        }
+        fail io_error(candidate, err)
+    }}
+    if !path_starts_with(canonical, root_canonical) {
+        fail .PathTraversal { path: candidate.clone() }
+    }
+    .Some(canonical)
+}
+
+/// Reads a file from disk while enforcing `limits.max_bytes` prior to full allocation
+/// via both descriptor metadata and a bounded read limit.
+pub fn read_bounded_file(path: str, limits: ParseLimits) -> Vec<u8> needs { std.sys.Fs } fails { DocError } {
+    let fd = try { std.sys.Fs.open(path, .Read)? } catch { err => fail io_error(path, err) }
+    defer std.sys.Fs.close_quiet(move fd)
+    let stat = try { std.sys.Fs.stat_fd(fd)? } catch { err => fail io_error(path, err) }
+    let max = limits.max_bytes
+    if stat.len > max {
+        fail .FileTooLarge { actual: stat.len, max }
+    }
+    let cap = if stat.len < max { stat.len } else { max }
+    let buf = std.bytes.Bytes.with_capacity(cap)
+    let read_cap = if max == std.u64.MAX { max } else { max + 1 }
+    let total: u64 = 0
+    while total < read_cap {
+        let got = try { std.sys.Fs.read_some_max(fd, mut buf, read_cap - total)? } catch { err => fail io_error(path, err) }
+        if got == 0 { break }
+        total += got
+    }
+    let bytes = std.bytes.Bytes.into_vec(move buf)
+    if bytes.len() > max {
+        fail .FileTooLarge { actual: bytes.len(), max }
+    }
+    bytes
+}
+
+/// Validates, loads, and returns the `Project` from an existing project folder
+/// using [`ParseLimits::default`].
+pub fn load_project_dir(dir: str) -> Project needs { std.sys.Fs } fails { DocError } {
+    load_project_dir_with_limits(dir, ParseLimits.default())?
+}
+
+/// Validates, loads, and returns the `Project` from an existing project folder
+/// using explicit [`ParseLimits`].
+pub fn load_project_dir_with_limits(dir: str, limits: ParseLimits) -> Project needs { std.sys.Fs } fails { DocError } {
+    validate_no_traversal_str(dir)?
+
+    let canonical_dir = canonicalize_existing(dir)?
+    if !path_is_dir(canonical_dir) {
+        fail .NotADirectory { path: canonical_dir.clone() }
+    }
+
+    let .Some(json_path) = verify_existing_child_within_root(canonical_dir, PROJECT_FILE_NAME)? else {
+        fail .MissingProjectFile { path: join_path(canonical_dir, PROJECT_FILE_NAME) }
+    }
+    if !path_is_file(json_path) {
+        fail .MissingProjectFile { path: json_path.clone() }
+    }
+
+    let bytes = read_bounded_file(json_path, limits)?
+    let project = Project.from_json_bytes_with_limits(bytes, limits)?
+    ensure_internals_dir(canonical_dir)?
+    project
+}
+
+/// Creates `.zonda/` when missing, rejecting a symlink escape or a non-directory entry.
+priv fn ensure_internals_dir(canonical_dir: str) needs { std.sys.Fs } fails { DocError } {
+    match verify_existing_child_within_root(canonical_dir, INTERNALS_DIR_NAME)? {
+        .Some(existing) => {
+            if !path_is_dir(existing) {
+                fail .NotADirectory { path: existing }
+            }
+        },
+        .None => {
+            let internals = join_path(canonical_dir, INTERNALS_DIR_NAME)
+            let _ = try { std.sys.Fs.create_dir_mode(internals, 511u32)? } catch { err => fail io_error(internals, err) }
+        },
+    }
+}

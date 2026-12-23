@@ -1,0 +1,566 @@
+// Tests for safe project-folder loading and media path resolution, ported from
+// `crates/zonda-doc/tests/acceptance_project_persistence.rs` (:149, :185, :256 opening-only, :301)
+// and the path guards in `acceptance_timed_composition_and_eval.rs` (:359-401).
+namespace zonda.doc
+
+priv fn test_project_json(title: str) -> str fails { DocError } {
+    let project = Project.new(title, "2026-12-15T10:00:00Z")?
+    project.to_json_pretty()?
+}
+
+priv fn test_write(path: str, text: str) needs { std.sys.Fs } fails { std.sys.IoError } {
+    std.sys.Fs.write(path, std.bytes.of_str(text))?
+}
+
+priv fn test_video_media(id: str, storage: MediaStorage, asset_path: str, size_bytes: u64) -> SmartMedia {
+    SmartMedia {
+        id: id.clone(),
+        kind: .Video,
+        storage,
+        asset_path: asset_path.clone(),
+        sha256: "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
+        size_bytes,
+        width: 128,
+        height: 96,
+        duration: .None,
+    }
+}
+
+test "load_project_dir recreates missing .zonda and writes nothing else" {
+    provide { std.sys.Host } {
+        let td = std.test.TempDir.new_in("/tmp", "zonda_load")?
+        defer std.test.TempDir.close_quiet(move td)
+        let project_dir = "${td.path()}/cloned-project"
+        std.sys.Fs.create_dir_mode(project_dir, 511u32)?
+
+        let original_json = test_project_json("Cloned Project")?
+        test_write("$project_dir/zonda.json", original_json)?
+
+        let before = std.sys.Fs.list(project_dir)?
+        assert before.len() == 1
+        assert before[0].name == "zonda.json"
+
+        let loaded = load_project_dir(project_dir)?
+        assert loaded.title == "Cloned Project"
+        assert loaded.created_at == "2026-12-15T10:00:00Z"
+        assert loaded.updated_at == "2026-12-15T10:00:00Z"
+        assert loaded.to_json_pretty()? == original_json
+
+        let entries = std.sys.Fs.list(project_dir)?
+        assert entries.len() == 2
+        assert entries[0].name == ".zonda" && entries[0].kind is .Dir
+        assert entries[1].name == "zonda.json" && entries[1].kind is .File
+        let internals = std.sys.Fs.list("$project_dir/.zonda")?
+        assert internals.len() == 0
+        assert std.sys.Fs.read_text("$project_dir/zonda.json")? == original_json
+    }
+}
+
+test "load_project_dir rejects a non-directory .zonda entry" {
+    provide { std.sys.Host } {
+        let td = std.test.TempDir.new_in("/tmp", "zonda_load")?
+        defer std.test.TempDir.close_quiet(move td)
+        let project_dir = "${td.path()}/file-internals"
+        std.sys.Fs.create_dir_mode(project_dir, 511u32)?
+        test_write("$project_dir/zonda.json", test_project_json("File Internals")?)?
+        test_write("$project_dir/.zonda", "not a directory")?
+
+        let err = try load_project_dir(project_dir)
+        assert err is .Err(.NotADirectory { path }) && path == "$project_dir/.zonda"
+    }
+}
+
+test "disk load rejects oversized zonda.json before decoding and with custom limits" {
+    provide { std.sys.Host } {
+        let td = std.test.TempDir.new_in("/tmp", "zonda_load")?
+        defer std.test.TempDir.close_quiet(move td)
+
+        let huge_dir = "${td.path()}/huge-project"
+        std.sys.Fs.create_dir_mode(huge_dir, 511u32)?
+        let oversized = " ".repeat(DEFAULT_MAX_JSON_BYTES + 1)
+        std.sys.Fs.write("$huge_dir/zonda.json", std.bytes.of_str(oversized))?
+        let err = try load_project_dir(huge_dir)
+        assert err is .Err(.FileTooLarge { actual, max }) && actual > max
+        let huge_internals = std.sys.Fs.exists("$huge_dir/.zonda")?
+        assert !huge_internals
+
+        let small_dir = "${td.path()}/custom-limit"
+        std.sys.Fs.create_dir_mode(small_dir, 511u32)?
+        test_write("$small_dir/zonda.json", test_project_json("Custom Limit")?)?
+        let custom_err = try load_project_dir_with_limits(
+            small_dir,
+            ParseLimits { max_bytes: 16, max_depth: DEFAULT_MAX_JSON_DEPTH },
+        )
+        assert custom_err is .Err(.FileTooLarge { actual, max }) && actual > max
+        let small_internals = std.sys.Fs.exists("$small_dir/.zonda")?
+        assert !small_internals
+    }
+}
+
+test "disk load returns Rust parse errors for malformed invalid utf8 and deep zonda.json" {
+    provide { std.sys.Host } {
+        let td = std.test.TempDir.new_in("/tmp", "zonda_load")?
+        defer std.test.TempDir.close_quiet(move td)
+
+        let malformed_dir = "${td.path()}/malformed"
+        std.sys.Fs.create_dir_mode(malformed_dir, 511u32)?
+        test_write("$malformed_dir/zonda.json", "{not valid json")?
+        let malformed_err = try load_project_dir(malformed_dir)
+        assert malformed_err is .Err(.MalformedJson { .. })
+        assert !std.sys.Fs.exists("$malformed_dir/.zonda")?
+
+        let utf8_dir = "${td.path()}/bad-utf8"
+        std.sys.Fs.create_dir_mode(utf8_dir, 511u32)?
+        let bad_utf8: Vec<u8> = Vec.with_capacity(3)
+        bad_utf8.push(0xffu8)
+        bad_utf8.push(0xfeu8)
+        bad_utf8.push(0xfdu8)
+        std.sys.Fs.write("$utf8_dir/zonda.json", bad_utf8)?
+        let utf8_err = try load_project_dir(utf8_dir)
+        assert utf8_err is .Err(.InvalidUtf8 { .. })
+        assert !std.sys.Fs.exists("$utf8_dir/.zonda")?
+
+        let deep_dir = "${td.path()}/deep"
+        std.sys.Fs.create_dir_mode(deep_dir, 511u32)?
+        test_write("$deep_dir/zonda.json", "{".repeat(DEFAULT_MAX_JSON_DEPTH + 1))?
+        let deep_err = try load_project_dir(deep_dir)
+        assert deep_err is .Err(.NestingTooDeep { max_depth }) && max_depth == DEFAULT_MAX_JSON_DEPTH
+        assert !std.sys.Fs.exists("$deep_dir/.zonda")?
+    }
+}
+
+test "load_project_dir rejects traversal, missing directory, non-directory and missing zonda.json" {
+    provide { std.sys.Host } {
+        let td = std.test.TempDir.new_in("/tmp", "zonda_load")?
+        defer std.test.TempDir.close_quiet(move td)
+
+        let valid_dir = "${td.path()}/valid"
+        std.sys.Fs.create_dir_mode(valid_dir, 511u32)?
+        test_write("$valid_dir/zonda.json", test_project_json("Valid")?)?
+
+        let traversal_dir = "$valid_dir/../valid"
+        let traversal_err = try load_project_dir(traversal_dir)
+        assert traversal_err is .Err(.PathTraversal { .. })
+
+        let missing_dir = "${td.path()}/missing"
+        let missing_err = try load_project_dir(missing_dir)
+        assert missing_err is .Err(.Io { path, kind, .. }) && path == missing_dir && kind == "NotFound"
+
+        let file_path = "${td.path()}/not-a-dir.txt"
+        test_write(file_path, "hello")?
+        let not_dir_err = try load_project_dir(file_path)
+        assert not_dir_err is .Err(.NotADirectory { path }) && path == file_path
+
+        let empty_dir = "${td.path()}/empty"
+        std.sys.Fs.create_dir_mode(empty_dir, 511u32)?
+        let missing_json_err = try load_project_dir(empty_dir)
+        assert missing_json_err is .Err(.MissingProjectFile { path }) && path == "$empty_dir/zonda.json"
+
+        let folder_json_dir = "${td.path()}/folder-json"
+        std.sys.Fs.create_dir_mode(folder_json_dir, 511u32)?
+        std.sys.Fs.create_dir_mode("$folder_json_dir/zonda.json", 511u32)?
+        let folder_json_err = try load_project_dir(folder_json_dir)
+        assert folder_json_err is .Err(.MissingProjectFile { path }) && path == "$folder_json_dir/zonda.json"
+    }
+}
+
+test "load_project_dir rejects symlinked zonda.json and .zonda escaping the project" {
+    provide { std.sys.Host } {
+        let td = std.test.TempDir.new_in("/tmp", "zonda_load")?
+        defer std.test.TempDir.close_quiet(move td)
+
+        let outside_dir = "${td.path()}/outside"
+        std.sys.Fs.create_dir_mode(outside_dir, 511u32)?
+        test_write("$outside_dir/zonda.json", test_project_json("Outside Secret")?)?
+
+        // 1. Project folder whose zonda.json symlinks outside the project root.
+        let evil_json_dir = "${td.path()}/evil-json"
+        std.sys.Fs.create_dir_mode(evil_json_dir, 511u32)?
+        std.sys.Fs.symlink("$outside_dir/zonda.json", "$evil_json_dir/zonda.json")?
+        let json_err = try load_project_dir(evil_json_dir)
+        assert json_err is .Err(.PathTraversal { path }) && path == "$evil_json_dir/zonda.json"
+
+        // 2. Project folder whose .zonda symlinks outside the project root.
+        let evil_internals_dir = "${td.path()}/evil-internals"
+        std.sys.Fs.create_dir_mode(evil_internals_dir, 511u32)?
+        test_write("$evil_internals_dir/zonda.json", test_project_json("Evil Internals")?)?
+        std.sys.Fs.symlink(outside_dir, "$evil_internals_dir/.zonda")?
+        let internals_err = try load_project_dir(evil_internals_dir)
+        assert internals_err is .Err(.PathTraversal { path }) && path == "$evil_internals_dir/.zonda"
+    }
+}
+
+test "media path resolution accepts safe paths and rejects traversal, symlinks and folders" {
+    provide { std.sys.Host } {
+        let td = std.test.TempDir.new_in("/tmp", "zonda_load")?
+        defer std.test.TempDir.close_quiet(move td)
+
+        let project_dir = "${td.path()}/project"
+        std.sys.Fs.create_dir_mode(project_dir, 511u32)?
+        std.sys.Fs.create_dir_mode("$project_dir/assets", 511u32)?
+        test_write("$project_dir/assets/clip.mp4", "asset")?
+
+        let copied = test_video_media("v-copy", .CopiedAsset, "assets/clip.mp4", 1024)
+        let resolved = resolve_smart_media_path(project_dir, copied)?
+        assert resolved == "$project_dir/assets/clip.mp4"
+
+        let odd = test_video_media("v-odd", .CopiedAsset, "assets//./clip.mp4", 1024)
+        let resolved_odd = resolve_smart_media_path(project_dir, odd)?
+        assert resolved_odd == resolved
+
+        // `..`, absolute, wrong-root and NUL asset paths are rejected before disk access.
+        for bad in [
+            "../zonda.json",
+            "assets/../zonda.json",
+            "/etc/passwd",
+            "exports/foo.png",
+            "assets/bad\0.png",
+            "",
+        ] {
+            let media = test_video_media("v-bad", .CopiedAsset, bad, 1024)
+            let result = try resolve_smart_media_path(project_dir, media)
+            assert result is .Err(.PathTraversal { .. })
+        }
+
+        let missing_media = test_video_media("v-missing", .CopiedAsset, "assets/missing.mp4", 1024)
+        let missing_err = try resolve_smart_media_path(project_dir, missing_media)
+        assert missing_err is .Err(.Io { path, kind, .. })
+            && path == "$project_dir/assets/missing.mp4"
+            && kind == "NotFound"
+
+        // PathReference to a real regular file resolves to its canonical path.
+        let external_file = "${td.path()}/external.mp4"
+        test_write(external_file, "placeholder")?
+        let ref_media = test_video_media("v-ref", .PathReference, external_file, 30 * 1024 * 1024)
+        ref_media.validate()?
+        let resolved_ref = resolve_smart_media_path(project_dir, ref_media)?
+        assert resolved_ref == external_file
+
+        // PathReference to a folder is an InvalidField, not a traversal.
+        let external_dir = "${td.path()}/folder-ref"
+        std.sys.Fs.create_dir_mode(external_dir, 511u32)?
+        let folder_media = test_video_media("v-folder", .PathReference, external_dir, 1024)
+        let folder_err = try resolve_smart_media_path(project_dir, folder_media)
+        assert folder_err is .Err(.InvalidField { field, reason })
+            && field == "media.asset_path"
+            && reason == "path reference target must be a regular file"
+
+        // A PathReference with `..` or a symlink is rejected.
+        let traversal_ref = test_video_media(
+            "v-traversal-ref",
+            .PathReference,
+            "${project_dir}/../outside.mp4",
+            1024,
+        )
+        let traversal_ref_err = try resolve_smart_media_path(project_dir, traversal_ref)
+        assert traversal_ref_err is .Err(.PathTraversal { .. })
+
+        let symlink_path = "${td.path()}/symlink.mp4"
+        std.sys.Fs.symlink(external_file, symlink_path)?
+        let sym_media = test_video_media("v-sym", .PathReference, symlink_path, 1024)
+        let sym_err = try resolve_smart_media_path(project_dir, sym_media)
+        assert sym_err is .Err(.PathTraversal { path }) && path == symlink_path
+
+        // A symlinked asset file escaping assets/ is rejected.
+        let outside_asset = "${td.path()}/outside.mp4"
+        test_write(outside_asset, "outside")?
+        std.sys.Fs.symlink(outside_asset, "$project_dir/assets/escape.mp4")?
+        let escape_media = test_video_media("v-escape", .CopiedAsset, "assets/escape.mp4", 1024)
+        let escape_err = try resolve_smart_media_path(project_dir, escape_media)
+        assert escape_err is .Err(.PathTraversal { path })
+            && path == "$project_dir/assets/escape.mp4"
+
+        // A symlinked assets/ directory escaping the project is rejected.
+        let project_two = "${td.path()}/project-two"
+        std.sys.Fs.create_dir_mode(project_two, 511u32)?
+        let outside_assets = "${td.path()}/outside-assets"
+        std.sys.Fs.create_dir_mode(outside_assets, 511u32)?
+        test_write("$outside_assets/clip.mp4", "outside")?
+        std.sys.Fs.symlink(outside_assets, "$project_two/assets")?
+        let dir_media = test_video_media("v-dir", .CopiedAsset, "assets/clip.mp4", 1024)
+        let dir_err = try resolve_smart_media_path(project_two, dir_media)
+        assert dir_err is .Err(.PathTraversal { path }) && path == "$project_two/assets"
+
+        // Missing assets/ directory and missing project directory surface as Io at Rust's paths.
+        let no_assets_dir = "${td.path()}/project-no-assets"
+        std.sys.Fs.create_dir_mode(no_assets_dir, 511u32)?
+        let no_assets_err = try resolve_project_asset_path(no_assets_dir, "assets/clip.mp4")
+        assert no_assets_err is .Err(.Io { path, kind, detail })
+            && path == "$no_assets_dir/assets/clip.mp4"
+            && kind == "NotFound"
+            && detail == "assets directory missing"
+
+        let missing_project = "${td.path()}/no-such-project"
+        let no_project_err = try resolve_project_asset_path(missing_project, "assets/clip.mp4")
+        assert no_project_err is .Err(.Io { path, kind, .. })
+            && path == missing_project
+            && kind == "NotFound"
+    }
+}
+
+test "validate_project_name matches Rust path component guards" {
+    assert validate_project_name("My Film 2026")? == "My Film 2026"
+    for bad in ["", "   ", ".", "..", "../escape", "nested/name", "nested\\name", "bad\0name"] {
+        let result = try validate_project_name(bad)
+        assert result is .Err(.InvalidProjectName { .. })
+    }
+}
+
+test "verify_existing_child_within_root normalizes root and rejects empty root and sibling prefixes" {
+    provide { std.sys.Host } {
+        let td = std.test.TempDir.new_in("/tmp", "zonda_load")?
+        defer std.test.TempDir.close_quiet(move td)
+
+        let root = "${td.path()}/proj"
+        std.sys.Fs.create_dir_mode(root, 511u32)?
+        test_write("$root/zonda.json", "{}")?
+        let canonical_root = canonicalize_existing(root)?
+
+        let found = verify_existing_child_within_root("$canonical_root/", "zonda.json")?
+        assert found is .Some(path) && path == "$canonical_root/zonda.json"
+
+        let empty_err = try verify_existing_child_within_root("", "tmp")
+        assert empty_err is .Err(.PathTraversal { .. })
+
+        assert path_starts_with("/tmp/proj", "/tmp/proj")
+        assert path_starts_with("/tmp/proj/x", "/tmp/proj")
+        assert path_starts_with("/tmp/proj/x", "/tmp/proj/")
+        assert path_starts_with("/tmp/proj/x", "/tmp/proj///")
+        assert path_starts_with("/anything", "/")
+        assert !path_starts_with("/tmp/proj2", "/tmp/proj")
+        assert !path_starts_with("/tmp/proj2/x", "/tmp/proj")
+        assert !path_starts_with("/tmp/proj_evil/x", "/tmp/proj")
+        assert !path_starts_with("/tmp/proj/x", "")
+        assert !path_starts_with("", "/")
+
+        let proj2 = "${td.path()}/proj2"
+        std.sys.Fs.create_dir_mode(proj2, 511u32)?
+        test_write("$proj2/zonda.json", "{}")?
+        let proj_evil = "${td.path()}/proj_evil"
+        std.sys.Fs.create_dir_mode(proj_evil, 511u32)?
+        test_write("$proj_evil/zonda.json", "{}")?
+        std.sys.Fs.symlink("$proj2/zonda.json", "$canonical_root/link2")?
+        std.sys.Fs.symlink("$proj_evil/zonda.json", "$canonical_root/link_evil")?
+
+        let err2 = try verify_existing_child_within_root(canonical_root, "link2")
+        assert err2 is .Err(.PathTraversal { path }) && path == "$canonical_root/link2"
+        let err_evil = try verify_existing_child_within_root(canonical_root, "link_evil")
+        assert err_evil is .Err(.PathTraversal { path }) && path == "$canonical_root/link_evil"
+    }
+}
+
+test "dangling symlinks are rejected as traversal or Io at Rust paths" {
+    provide { std.sys.Host } {
+        let td = std.test.TempDir.new_in("/tmp", "zonda_load")?
+        defer std.test.TempDir.close_quiet(move td)
+
+        let dangling_json_dir = "${td.path()}/dangling-json"
+        std.sys.Fs.create_dir_mode(dangling_json_dir, 511u32)?
+        std.sys.Fs.symlink("${td.path()}/missing-zonda.json", "$dangling_json_dir/zonda.json")?
+        let json_err = try load_project_dir(dangling_json_dir)
+        assert json_err is .Err(.PathTraversal { path }) && path == "$dangling_json_dir/zonda.json"
+
+        let dangling_internals_dir = "${td.path()}/dangling-internals"
+        std.sys.Fs.create_dir_mode(dangling_internals_dir, 511u32)?
+        test_write("$dangling_internals_dir/zonda.json", test_project_json("Dangling Internals")?)?
+        std.sys.Fs.symlink("${td.path()}/missing-internals", "$dangling_internals_dir/.zonda")?
+        let internals_err = try load_project_dir(dangling_internals_dir)
+        assert internals_err is .Err(.PathTraversal { path }) && path == "$dangling_internals_dir/.zonda"
+
+        let project = "${td.path()}/project"
+        std.sys.Fs.create_dir_mode(project, 511u32)?
+        std.sys.Fs.symlink("${td.path()}/missing-assets", "$project/assets")?
+        let assets_media = test_video_media("v-dangling-assets", .CopiedAsset, "assets/clip.mp4", 1024)
+        let assets_err = try resolve_smart_media_path(project, assets_media)
+        assert assets_err is .Err(.PathTraversal { path }) && path == "$project/assets"
+
+        let project_asset = "${td.path()}/project-asset"
+        std.sys.Fs.create_dir_mode(project_asset, 511u32)?
+        std.sys.Fs.create_dir_mode("$project_asset/assets", 511u32)?
+        std.sys.Fs.symlink("${td.path()}/missing.mp4", "$project_asset/assets/dangling.mp4")?
+        let asset_media = test_video_media("v-dangling-asset", .CopiedAsset, "assets/dangling.mp4", 1024)
+        let asset_err = try resolve_smart_media_path(project_asset, asset_media)
+        assert asset_err is .Err(.PathTraversal { path }) && path == "$project_asset/assets/dangling.mp4"
+
+        let dangling_ref = "${td.path()}/dangling-ref.mp4"
+        std.sys.Fs.symlink("${td.path()}/missing-ref.mp4", dangling_ref)?
+        let ref_media = test_video_media("v-dangling-ref", .PathReference, dangling_ref, 1024)
+        let ref_err = try resolve_smart_media_path(project_asset, ref_media)
+        assert ref_err is .Err(.PathTraversal { path }) && path == dangling_ref
+
+        let dangling_project = "${td.path()}/dangling-project"
+        std.sys.Fs.symlink("${td.path()}/missing-project", dangling_project)?
+        let project_err = try load_project_dir(dangling_project)
+        assert project_err is .Err(.Io { path, kind, .. })
+            && path == dangling_project
+            && kind == "NotFound"
+        let resolve_project_err = try resolve_project_asset_path(dangling_project, "assets/clip.mp4")
+        assert resolve_project_err is .Err(.Io { path, kind, .. })
+            && path == dangling_project
+            && kind == "NotFound"
+    }
+}
+
+test "symlink loops map ELOOP to FilesystemLoop" {
+    provide { std.sys.Host } {
+        let td = std.test.TempDir.new_in("/tmp", "zonda_load")?
+        defer std.test.TempDir.close_quiet(move td)
+
+        let loop_a = "${td.path()}/loop-a"
+        let loop_b = "${td.path()}/loop-b"
+        std.sys.Fs.symlink(loop_b, loop_a)?
+        std.sys.Fs.symlink(loop_a, loop_b)?
+        let err = try load_project_dir(loop_a)
+        assert err is .Err(.Io { path, kind, .. }) && path == loop_a && kind == "FilesystemLoop"
+
+        let root = "${td.path()}/loop-root"
+        std.sys.Fs.create_dir_mode(root, 511u32)?
+        std.sys.Fs.symlink(loop_b, "$root/child")?
+        let child_err = try verify_existing_child_within_root(root, "child")
+        assert child_err is .Err(.Io { path, kind, .. })
+            && path == "$root/child"
+            && kind == "FilesystemLoop"
+    }
+}
+
+test "canonicalization rejects trailing slash on regular files and symlink targets" {
+    provide { std.sys.Host } {
+        let td = std.test.TempDir.new_in("/tmp", "zonda_load")?
+        defer std.test.TempDir.close_quiet(move td)
+
+        let file = "${td.path()}/plain.txt"
+        test_write(file, "hello")?
+        let file_slash = "$file/"
+        let canon_err = try canonicalize_existing(file_slash)
+        assert canon_err is .Err(.Io { path, kind, .. })
+            && path == file_slash
+            && kind == "NotADirectory"
+        let load_err = try load_project_dir(file_slash)
+        assert load_err is .Err(.Io { path, kind, .. })
+            && path == file_slash
+            && kind == "NotADirectory"
+
+        let project = "${td.path()}/project"
+        std.sys.Fs.create_dir_mode(project, 511u32)?
+        std.sys.Fs.create_dir_mode("$project/assets", 511u32)?
+        test_write("$project/assets/clip.mp4", "asset")?
+        std.sys.Fs.symlink("$project/assets/clip.mp4/", "$project/assets/link.mp4")?
+        let media = test_video_media("v-slash-link", .CopiedAsset, "assets/link.mp4", 1024)
+        let link_err = try resolve_smart_media_path(project, media)
+        assert link_err is .Err(.Io { path, kind, .. })
+            && path == "$project/assets/link.mp4"
+            && kind == "NotADirectory"
+    }
+}
+
+test "read_bounded_file enforces limits and reports Rust I/O errors" {
+    provide { std.sys.Host } {
+        let td = std.test.TempDir.new_in("/tmp", "zonda_load")?
+        defer std.test.TempDir.close_quiet(move td)
+
+        let exact = "${td.path()}/exact.bin"
+        test_write(exact, "12345")?
+        let exact_limits = ParseLimits { max_bytes: 5, max_depth: DEFAULT_MAX_JSON_DEPTH }
+        let exact_bytes = read_bounded_file(exact, exact_limits)?
+        assert exact_bytes.len() == 5
+        assert exact_bytes[0] == '1' && exact_bytes[4] == '5'
+
+        let empty = "${td.path()}/empty.bin"
+        test_write(empty, "")?
+        let zero_limits = ParseLimits { max_bytes: 0, max_depth: DEFAULT_MAX_JSON_DEPTH }
+        let empty_bytes = read_bounded_file(empty, zero_limits)?
+        assert empty_bytes.len() == 0
+        let one = "${td.path()}/one.bin"
+        test_write(one, "x")?
+        let zero_err = try read_bounded_file(one, zero_limits)
+        assert zero_err is .Err(.FileTooLarge { actual, max }) && actual == 1 && max == 0
+
+        let zero_dev_limits = ParseLimits { max_bytes: 16, max_depth: DEFAULT_MAX_JSON_DEPTH }
+        let dev_zero_err = try read_bounded_file("/dev/zero", zero_dev_limits)
+        assert dev_zero_err is .Err(.FileTooLarge { actual, max }) && actual == 17 && max == 16
+
+        let dir_path = "${td.path()}/a-dir"
+        std.sys.Fs.create_dir_mode(dir_path, 511u32)?
+        let dir_err = try read_bounded_file(dir_path, ParseLimits.default())
+        assert dir_err is .Err(.Io { path, kind, .. })
+            && path == dir_path
+            && kind == "IsADirectory"
+
+        let missing = "${td.path()}/missing.bin"
+        let missing_err = try read_bounded_file(missing, ParseLimits.default())
+        assert missing_err is .Err(.Io { path, kind, .. })
+            && path == missing
+            && kind == "NotFound"
+    }
+}
+
+test "media path resolution handles reflinked assets, non-directories and symlinked parents" {
+    provide { std.sys.Host } {
+        let td = std.test.TempDir.new_in("/tmp", "zonda_load")?
+        defer std.test.TempDir.close_quiet(move td)
+
+        let project = "${td.path()}/project"
+        std.sys.Fs.create_dir_mode(project, 511u32)?
+        std.sys.Fs.create_dir_mode("$project/assets", 511u32)?
+        test_write("$project/assets/clip.mp4", "asset")?
+
+        let reflinked = test_video_media("v-reflink", .ReflinkedAsset, "assets/clip.mp4", 1024)
+        let resolved = resolve_smart_media_path(project, reflinked)?
+        assert resolved == "$project/assets/clip.mp4"
+
+        let project_file_assets = "${td.path()}/project-file-assets"
+        std.sys.Fs.create_dir_mode(project_file_assets, 511u32)?
+        test_write("$project_file_assets/assets", "not a directory")?
+        let file_assets_media = test_video_media("v-file-assets", .CopiedAsset, "assets/clip.mp4", 1024)
+        let file_assets_err = try resolve_smart_media_path(project_file_assets, file_assets_media)
+        assert file_assets_err is .Err(.NotADirectory { path })
+            && path == "$project_file_assets/assets"
+
+        let project_inter = "${td.path()}/project-inter"
+        std.sys.Fs.create_dir_mode(project_inter, 511u32)?
+        std.sys.Fs.create_dir_mode("$project_inter/assets", 511u32)?
+        test_write("$project_inter/assets/file", "not a directory")?
+        let inter_media = test_video_media("v-inter", .CopiedAsset, "assets/file/clip.mp4", 1024)
+        let inter_err = try resolve_smart_media_path(project_inter, inter_media)
+        assert inter_err is .Err(.Io { path, kind, .. })
+            && path == "$project_inter/assets/file/clip.mp4"
+            && kind == "NotADirectory"
+
+        let project_parent = "${td.path()}/project-parent"
+        std.sys.Fs.create_dir_mode(project_parent, 511u32)?
+        std.sys.Fs.create_dir_mode("$project_parent/assets", 511u32)?
+        std.sys.Fs.create_dir_mode("$project_parent/assets/real", 511u32)?
+        test_write("$project_parent/assets/real/clip.mp4", "asset")?
+        std.sys.Fs.symlink("$project_parent/assets/real", "$project_parent/assets/linkdir")?
+        let parent_media = test_video_media("v-parent", .CopiedAsset, "assets/linkdir/clip.mp4", 1024)
+        let parent_resolved = resolve_smart_media_path(project_parent, parent_media)?
+        assert parent_resolved == "$project_parent/assets/real/clip.mp4"
+
+        let outside = "${td.path()}/outside"
+        std.sys.Fs.create_dir_mode(outside, 511u32)?
+        test_write("$outside/clip.mp4", "outside")?
+        std.sys.Fs.symlink(outside, "$project_parent/assets/escape-dir")?
+        let escape_parent_media = test_video_media("v-escape-parent", .CopiedAsset, "assets/escape-dir/clip.mp4", 1024)
+        let escape_parent_err = try resolve_smart_media_path(project_parent, escape_parent_media)
+        assert escape_parent_err is .Err(.PathTraversal { path })
+            && path == "$project_parent/assets/escape-dir"
+
+        let project_assets2 = "${td.path()}/project-assets2"
+        std.sys.Fs.create_dir_mode(project_assets2, 511u32)?
+        std.sys.Fs.create_dir_mode("$project_assets2/assets", 511u32)?
+        std.sys.Fs.create_dir_mode("$project_assets2/assets2", 511u32)?
+        test_write("$project_assets2/assets2/clip.mp4", "sibling")?
+        std.sys.Fs.symlink("$project_assets2/assets2/clip.mp4", "$project_assets2/assets/clip.mp4")?
+        let assets2_media = test_video_media("v-assets2", .CopiedAsset, "assets/clip.mp4", 1024)
+        let assets2_err = try resolve_smart_media_path(project_assets2, assets2_media)
+        assert assets2_err is .Err(.PathTraversal { path })
+            && path == "$project_assets2/assets/clip.mp4"
+    }
+}
+
+test "io_kind_name maps Rust 1.99 error variants" {
+    assert io_kind_name(.Other { code: std.os.ELOOP }) == "FilesystemLoop"
+    assert io_kind_name(.Other { code: std.os.ENAMETOOLONG }) == "InvalidFilename"
+    assert io_kind_name(.Other { code: std.os.EROFS }) == "ReadOnlyFilesystem"
+    assert io_kind_name(.Other { code: 12345 }) == "Other"
+}
