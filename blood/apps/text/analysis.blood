@@ -1,0 +1,182 @@
+/// What Unicode says about each character of a text: where a line may end (UAX #14), where a
+/// grapheme starts (UAX #29) and which way it runs (UAX #9).
+///
+/// The break rules are ICU4X's state tables (`unicode_data.blood`), walked as
+/// `icu_segmenter/src/line/v1.rs` and `rule_segmenter_v1.rs` do, and the direction is
+/// `parley_engine/src/bidi.rs`, so each function here can be read next to its Rust one.
+namespace text
+
+@derive(Copy)
+struct Char {
+    code: u32
+    /// Where its bytes start in the text.
+    at: u32
+    props: u32
+    starts_grapheme: bool = false
+    /// A line may end just before it.
+    may_wrap: bool = false
+    level: u8 = 0
+    /// In `Layout.styles`.
+    style: u32 = 0
+}
+
+struct Analysis { chars: Vec<Char>, base_level: u8 }
+
+fn properties(code: u32) -> u32 {
+    let lo: u64 = 0
+    let hi = STARTS.len()
+    while hi - lo > 1 {
+        let mid = (lo + hi) / 2
+        if STARTS[mid] <= code { lo = mid } else { hi = mid }
+    }
+    PROPERTIES[lo]
+}
+
+fn line_class(c: Char) -> u64 { (c.props & 127).to_u64() }
+fn grapheme_class(c: Char) -> u64 { ((c.props >> 7) & 31).to_u64() }
+fn bidi_class(c: Char) -> u8 { ((c.props >> 12) & 31).to_u8() }
+fn script(c: Char) -> u32 { (c.props >> 17) & 255 }
+fn is_shaped(props: u32) -> bool { props & (1 << 25) != 0 }
+fn tries_composed(c: Char) -> bool { c.props & (1 << 26) != 0 }
+fn ends_line(c: Char) -> bool { c.props & (1 << 27) != 0 }
+fn is_emoji(c: Char) -> bool { c.props & (1 << 28) != 0 }
+fn dictionary(c: Char) -> u32 { c.props >> 29 }
+
+fn analyse(text: str) -> Analysis {
+    let chars: Vec<Char> = Vec.with_capacity<Char>(text.len())
+    let at: u32 = 0
+    for code in text.chars() {
+        chars.push(Char { code, at, props: properties(code) })
+        at += if code < 0x80 { 1 } else if code < 0x800 { 2 } else if code < 0x10000 { 3 } else { 4 }
+    }
+    let n = chars.len()
+    let i: u64 = 0
+    while i < n {
+        chars[i].starts_grapheme = true
+        i = next_grapheme(chars.view_of(), i)
+    }
+    i = 0
+    while i < n {
+        i = next_wrap(chars.view_of(), i)
+        if i < n && !ends_line(chars[i]) && !ends_line(chars[i - 1]) { chars[i].may_wrap = true }
+    }
+    let base_level = resolve_bidi(mut chars)
+    Analysis { chars, base_level }
+}
+
+// Entries of the state tables. Above these, 256 + a state whose place is remembered, in case the
+// longer rule doesn't match, and 512 + a state.
+const BREAK: u32 = 0
+const KEEP: u32 = 1
+const NO_MATCH: u32 = 2
+const PLAIN_STATE: u32 = 512
+
+fn grapheme_state(left: u64, right: u64) -> u32 { GRAPHEME_STATES[left * GRAPHEME_CLASSES + right].to_u32() }
+
+/// The first grapheme boundary after the one at `start`.
+fn next_grapheme(chars: [Char], start: u64) -> u64 {
+    let i = start
+    loop {
+        let left = grapheme_class(chars[i])
+        i += 1
+        if i == chars.len() { return i }
+        let next = grapheme_state(left, grapheme_class(chars[i]))
+        if next == KEEP { continue }
+        if next == BREAK || next == NO_MATCH { return i }
+        let state = (next % 256).to_u64()
+        let back = i
+        loop {
+            i += 1
+            if i == chars.len() { return if grapheme_state(state, GRAPHEME_END) == NO_MATCH { back } else { i } }
+            next = grapheme_state(state, grapheme_class(chars[i]))
+            if next == KEEP { break }
+            if next == NO_MATCH { return back }
+            if next == BREAK { return i }
+            if next < PLAIN_STATE || state <= GRAPHEME_LAST_CLASS { back = i }
+            state = (next % 256).to_u64()
+        }
+    }
+}
+
+const CM: u64 = 14
+const ZWJ: u64 = 54
+
+/// LB9: whether a mark after class `c` belongs to it. It doesn't after BK, CR, LF, NL, SP and ZW.
+fn takes_marks(c: u64) -> bool { c != 10 && c != 16 && c != 32 && c != 33 && c != 47 && c != 53 }
+fn line_state(left: u64, right: u64) -> u32 { LINE_STATES[left * LINE_CLASSES + right].to_u32() }
+
+/// The first place after `start` where a line may end, or the end of the text.
+fn next_wrap(chars: [Char], start: u64) -> u64 {
+    let n = chars.len()
+    let i = start
+    // The class before a run of marks, and whether the last of them is a joiner.
+    let held: Option<u64> = .None
+    let held_joiner = false
+    loop {
+        let own = line_class(chars[i])
+        i += 1
+        if i == n { return n }
+        let left = held.unwrap_or(own)
+        let right = line_class(chars[i])
+        if own == LINE_DICTIONARY && right == LINE_DICTIONARY {
+            // Words here need a dictionary, which zonda-render doesn't link (ADR 0008).
+            if dictionary(chars[i]) != dictionary(chars[i - 1]) { return i }
+            continue
+        }
+        let after_joiner = held_joiner || (held.is_none() && left == ZWJ)
+        if (right == CM || right == ZWJ) && takes_marks(left) {
+            held = .Some(left)
+            held_joiner = right == ZWJ
+            continue
+        }
+        held = .None
+        held_joiner = false
+        let next = line_state(left, right)
+        if next == KEEP { continue }
+        if next == BREAK || next == NO_MATCH {
+            if after_joiner { continue }
+            return i
+        }
+        let .Some(end) = longer_rule(chars, mut i, (next % 256).to_u64(), right, after_joiner) else { continue }
+        return end
+    }
+}
+
+/// Follows a rule that needs more than two classes. Returns the break it finds, or `.None` when
+/// there is none up to `i`, which it moves.
+fn longer_rule(chars: [Char], mut i: u64, first: u64, right: u64, first_after_joiner: bool) -> Option<u64> {
+    let n = chars.len()
+    let state = first
+    let back = i
+    let back_after_joiner = first_after_joiner
+    let before = right
+    let partial = state > LINE_LAST_CLASS
+    loop {
+        i += 1
+        let after_joiner = before == ZWJ
+        if i == n {
+            if line_state(state, LINE_END) != NO_MATCH { return .Some(n) }
+            i = back
+            return if back_after_joiner { .None } else { .Some(back) }
+        }
+        let class = line_class(chars[i])
+        if (class == CM || class == ZWJ) && takes_marks(before) {
+            before = class
+            continue
+        }
+        let next = line_state(state, class)
+        if next == KEEP { return .None }
+        if next == BREAK { return if after_joiner { .None } else { .Some(i) } }
+        if next == NO_MATCH {
+            i = back
+            if back_after_joiner || (after_joiner && !partial) { return .None }
+            return .Some(back)
+        }
+        if next < PLAIN_STATE || state <= LINE_LAST_CLASS {
+            back = i
+            back_after_joiner = after_joiner
+        }
+        state = (next % 256).to_u64()
+        before = class
+    }
+}

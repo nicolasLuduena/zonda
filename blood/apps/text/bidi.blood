@@ -1,0 +1,399 @@
+/// The Unicode Bidirectional Algorithm (UAX #9), as `parley_engine/src/bidi.rs` resolves it.
+namespace text
+
+const L: u8 = 0
+const R: u8 = 1
+const EN: u8 = 2
+const ES: u8 = 3
+const ET: u8 = 4
+const AN: u8 = 5
+const CS: u8 = 6
+const B: u8 = 7
+const S: u8 = 8
+const WS: u8 = 9
+const ON: u8 = 10
+const LRO: u8 = 12
+const AL: u8 = 13
+const RLO: u8 = 15
+const PDF: u8 = 16
+const NSM: u8 = 17
+const BN: u8 = 18
+const FSI: u8 = 19
+const PDI: u8 = 22
+
+const EMBEDDINGS: u32 = 0xd800 // LRE, LRO, RLE, RLO
+const ISOLATES: u32 = 0x380000 // FSI, LRI, RLI
+const TO_RTL: u32 = 0x20c000 // RLE, RLO, RLI
+const REMOVED: u32 = 0x5d800 // X9: the embeddings, PDF and BN
+const NEEDS_BIDI: u32 = 0x38f822 // the embeddings and isolates, R, AL and AN
+const NEUTRAL: u32 = 0x780780 // B, S, WS, ON, the isolates and PDI
+const MAX_LEVEL: u8 = 125
+const MAX_BRACKETS: u64 = 63
+
+fn among(class: u8, mask: u32) -> bool { (mask >> class.to_u32()) & 1 != 0 }
+fn strong(level: u8) -> u8 { level & 1 }
+
+/// The level of the first strong character outside an isolate, up to the end or, with
+/// `until_pdi`, to the end of this isolate.
+fn first_strong(types: [u8], until_pdi: bool) -> u8 {
+    let isolates: u64 = 0
+    for t in types {
+        if among(t, ISOLATES) { isolates += 1 }
+        else if t == PDI {
+            if isolates > 0 { isolates -= 1 } else if until_pdi { return 0 }
+        }
+        else if isolates == 0 && (t == L || t == R || t == AL) { return if t == L { 0 } else { 1 } }
+    }
+    0
+}
+
+/// A stretch of one level. `next` is the one that carries on after its isolate.
+@derive(Copy)
+struct LevelRun { level: u8, start: u64, end: u64, sos: u8 = 10, eos: u8 = 10, taken: bool = false, next: Option<u64> = .None }
+
+/// Sets every character's `level` and returns the text's.
+fn resolve_bidi(mut chars: Vec<Char>) -> u8 {
+    let n = chars.len()
+    let initial: Vec<u8> = Vec.with_capacity<u8>(n)
+    let needed = false
+    for c in chars {
+        let t = bidi_class(c)
+        initial.push(t)
+        if among(t, NEEDS_BIDI) { needed = true }
+    }
+    if !needed { return 0 }
+    let base = first_strong(initial.view_of(), false)
+    let types = initial.clone()
+    let levels: Vec<u8> = Vec.filled(n, 0u8)
+    explicit_levels(mut types, mut levels, base)
+    let runs = level_runs(initial.view_of(), types.view_of(), levels.view_of(), base)
+    let r: u64 = 0
+    while r < runs.len() {
+        if !runs[r].taken {
+            let indices: Vec<u64> = []
+            let sequence: Vec<u8> = []
+            let last = r
+            loop {
+                let i = runs[last].start
+                while i < runs[last].end {
+                    if !among(types[i], REMOVED) { sequence.push(types[i]); indices.push(i) }
+                    i += 1
+                }
+                let .Some(next) = runs[last].next else { break }
+                last = next
+            }
+            let level = runs[r].level
+            resolve_sequence(mut sequence, indices.view_of(), chars.view_of(), level, runs[r].sos, runs[last].eos)
+            let k: u64 = 0
+            while k < indices.len() {
+                let t = sequence[k]
+                levels[indices[k]] = if level & 1 == 1 { if t == R { level } else { level + 1 } }
+                    else if t == R { level + 1 } else if t == L { level } else { level + 2 }
+                k += 1
+            }
+        }
+        r += 1
+    }
+    reset_levels(initial.view_of(), mut levels, base)
+    let i: u64 = 0
+    while i < n { chars[i].level = levels[i]; i += 1 }
+    base
+}
+
+/// L1: separators, and the spaces before them and at the end, take the text's level.
+fn reset_levels(initial: [u8], mut levels: Vec<u8>, base: u8) {
+    let i: u64 = 0
+    while i < initial.len() {
+        let t = initial[i]
+        if t == S || t == B {
+            levels[i] = base
+            reset_spaces(initial, mut levels, base, i)
+        } else if among(t, REMOVED) { levels[i] = if i == 0 { base } else { levels[i - 1] } }
+        i += 1
+    }
+    reset_spaces(initial, mut levels, base, initial.len())
+}
+
+fn reset_spaces(initial: [u8], mut levels: Vec<u8>, base: u8, end: u64) {
+    let i = end
+    while i > 0 {
+        i -= 1
+        let t = initial[i]
+        if among(t, REMOVED) { continue }
+        if t != WS && t != PDI && !among(t, ISOLATES) { return }
+        levels[i] = base
+    }
+}
+
+@derive(Copy)
+struct Embedding { level: u8, forced: u8, isolate: bool }
+
+/// Rules X1 to X8.
+fn explicit_levels(mut types: Vec<u8>, mut levels: Vec<u8>, base: u8) {
+    let n = types.len()
+    let stack: Vec<Embedding> = [Embedding { level: base, forced: ON, isolate: false }]
+    let lost_isolates: u64 = 0
+    let lost_embeddings: u64 = 0
+    let isolates: u64 = 0
+    let i: u64 = 0
+    while i < n {
+        let t = types[i]
+        let top = stack[stack.len() - 1]
+        if among(t, EMBEDDINGS | ISOLATES) {
+            let isolate = among(t, ISOLATES)
+            let rtl = if t == FSI && i + 1 < n { first_strong(types[i + 1..n], true) == 1 } else { among(t, TO_RTL) }
+            if isolate {
+                levels[i] = top.level
+                if top.forced != ON { types[i] = top.forced }
+            }
+            let level = if rtl { (top.level + 1) | 1 } else { top.level + 2 - (top.level & 1) }
+            if level <= MAX_LEVEL && lost_isolates == 0 && lost_embeddings == 0 {
+                if isolate { isolates += 1 }
+                stack.push(Embedding { level, forced: if t == LRO { L } else if t == RLO { R } else { ON }, isolate })
+            }
+            else if isolate { lost_isolates += 1 }
+            else if lost_isolates == 0 { lost_embeddings += 1 }
+        } else if t == PDI {
+            if lost_isolates > 0 { lost_isolates -= 1 }
+            else if isolates > 0 {
+                lost_embeddings = 0
+                while !stack[stack.len() - 1].isolate { drop_top(mut stack) }
+                drop_top(mut stack)
+                isolates -= 1
+            }
+            let now = stack[stack.len() - 1]
+            levels[i] = now.level
+            if now.forced != ON { types[i] = now.forced }
+        } else if t == PDF {
+            levels[i] = top.level
+            if lost_isolates == 0 {
+                if lost_embeddings > 0 { lost_embeddings -= 1 }
+                else if !top.isolate && stack.len() >= 2 { drop_top(mut stack) }
+            }
+        } else if t == B {
+            while stack.len() > 1 { drop_top(mut stack) }
+            lost_isolates = 0
+            lost_embeddings = 0
+            isolates = 0
+            levels[i] = base
+        } else if t != BN {
+            levels[i] = top.level
+            if top.forced != ON { types[i] = top.forced }
+        }
+        i += 1
+    }
+}
+
+fn drop_top(mut stack: Vec<Embedding>) { if stack.len() > 1 { let _ = stack.pop() ?? Embedding { level: 0, forced: ON, isolate: false } } }
+
+/// Rule X10: the runs, what is on each side of them, and which follow each other.
+fn level_runs(initial: [u8], types: [u8], levels: [u8], base: u8) -> Vec<LevelRun> {
+    let n = types.len()
+    let runs: Vec<LevelRun> = []
+    let start: u64 = 0
+    while start < n && among(types[start], REMOVED) { start += 1 }
+    if start == n { return runs }
+    let level = levels[start]
+    let from: u64 = 0
+    let i = start + 1
+    while i < n {
+        if !among(types[i], REMOVED) && levels[i] != level {
+            runs.push(LevelRun { level, start: from, end: i })
+            from = i
+            level = levels[i]
+        }
+        i += 1
+    }
+    runs.push(LevelRun { level, start: from, end: n })
+
+    let ends_open: Vec<bool> = []
+    let starts_closing: Vec<bool> = []
+    let r: u64 = 0
+    while r < runs.len() {
+        let run = runs[r]
+        while run.start < run.end && among(types[run.start], REMOVED) { run.start += 1 }
+        while run.end > run.start && among(types[run.end - 1], REMOVED) { run.end -= 1 }
+        ends_open.push(false)
+        starts_closing.push(false)
+        if run.start < run.end {
+            starts_closing[r] = types[run.start] == PDI
+            ends_open[r] = among(initial[run.end - 1], ISOLATES)
+            let before = base
+            let k = run.start
+            while k > 0 {
+                k -= 1
+                if !among(types[k], REMOVED) { before = levels[k]; break }
+            }
+            let after = base
+            k = if ends_open[r] { n } else { run.end }
+            while k < n {
+                if !among(types[k], REMOVED) { after = levels[k]; break }
+                k += 1
+            }
+            run.sos = strong(std.num.max(before, run.level))
+            run.eos = strong(std.num.max(after, run.level))
+        }
+        runs[r] = run
+        r += 1
+    }
+    r = 0
+    while r < runs.len() {
+        let next = r + 1
+        while ends_open[r] && next < runs.len() {
+            if starts_closing[next] && runs[next].level == runs[r].level {
+                runs[r].next = .Some(next)
+                runs[next].taken = true
+                break
+            }
+            next += 1
+        }
+        r += 1
+    }
+    runs
+}
+
+/// Rules W1 to N2 for one isolating run sequence.
+fn resolve_sequence(mut types: Vec<u8>, indices: [u64], chars: [Char], level: u8, sos: u8, eos: u8) {
+    let n = types.len()
+    let before = sos
+    let before_strong = sos
+    let i: u64 = 0
+    while i < n {
+        let t = types[i]
+        if t == NSM { types[i] = before }
+        else if t == PDI || among(t, ISOLATES) { before = ON }
+        else {
+            if t == EN { if before_strong == AL { t = AN } }
+            else if t == L || t == R || t == AL {
+                before_strong = t
+                if t == AL { t = R }
+            }
+            else if (t == ES || t == CS) && i + 1 < n {
+                let next = types[i + 1]
+                if next == EN && before_strong == AL { next = AN }
+                if before == EN && next == EN { t = EN }
+                else if t == CS && before == AN && next == AN { t = AN }
+            }
+            types[i] = t
+            before = t
+        }
+        i += 1
+    }
+    i = 0
+    while i < n {
+        if types[i] == ET {
+            let end = i
+            while end < n && types[end] == ET { end += 1 }
+            let number = (if i == 0 { sos } else { types[i - 1] }) == EN || (if end == n { eos } else { types[end] }) == EN
+            while i < end { if number { types[i] = EN }; i += 1 }
+        }
+        i += 1
+    }
+    before_strong = sos
+    i = 0
+    while i < n {
+        let t = types[i]
+        if t == ES || t == ET || t == CS { types[i] = ON }
+        else if t == EN { if before_strong == L { types[i] = L } }
+        else if t == L || t == R { before_strong = t }
+        i += 1
+    }
+    resolve_brackets(mut types, indices, chars, strong(level), sos)
+    i = 0
+    while i < n {
+        if among(types[i], NEUTRAL) {
+            let end = i
+            while end < n && among(types[end], NEUTRAL) { end += 1 }
+            let left = if i == 0 { sos } else { side(types[i - 1]) }
+            let right = if end == n { eos } else { side(types[end]) }
+            let to = if left == right { left } else { strong(level) }
+            while i < end { types[i] = to; i += 1 }
+            continue
+        }
+        i += 1
+    }
+}
+
+/// Numbers count as right-to-left beside a neutral.
+fn side(t: u8) -> u8 { if t == AN || t == EN { R } else { t } }
+/// The direction a type gives a bracket pair, or `ON`.
+fn pair_side(t: u8) -> u8 { if t == L { L } else if t == EN || t == AN || t == AL || t == R { R } else { ON } }
+
+@derive(Copy)
+struct Pair { open: u64, close: u64 }
+
+/// Rule N0.
+fn resolve_brackets(mut types: Vec<u8>, indices: [u64], chars: [Char], embedding: u8, sos: u8) {
+    let n = types.len()
+    let pairs: Vec<Pair> = []
+    // What closes each open bracket, and where it is.
+    let closers: Vec<u32> = []
+    let places: Vec<u64> = []
+    let i: u64 = 0
+    while i < n {
+        let code = chars[indices[i]].code
+        if types[i] == ON && find_bracket(code) is .Some(k) {
+            let closer = CLOSED_BY[k]
+            if closer != 0 {
+                if closers.len() == MAX_BRACKETS { break }
+                closers.push(closer)
+                places.push(i)
+            } else {
+                let depth = closers.len()
+                while depth > 0 {
+                    depth -= 1
+                    let c = closers[depth]
+                    if c == code || (c == 0x232a && code == 0x3009) || (c == 0x3009 && code == 0x232a) {
+                        pairs.push(Pair { open: places[depth], close: i })
+                        closers = closers.slice(0, depth)
+                        places = places.slice(0, depth)
+                        break
+                    }
+                }
+            }
+        }
+        i += 1
+    }
+    pairs.sort_by(|a, b| a.open.cmp(b.open))
+    for pair in pairs {
+        let direction = ON
+        let k = pair.open + 1
+        while k < pair.close {
+            let d = pair_side(types[k])
+            if d != ON { direction = d }
+            if d == embedding { break }
+            k += 1
+        }
+        if direction == ON { continue }
+        if direction != embedding {
+            direction = sos
+            k = pair.open
+            while k > 0 {
+                k -= 1
+                let d = pair_side(types[k])
+                if d != ON { direction = d; break }
+            }
+            if direction == ON { direction = embedding }
+        }
+        set_bracket(mut types, indices, chars, pair.open, pair.close, direction)
+        set_bracket(mut types, indices, chars, pair.close, n, direction)
+    }
+}
+
+/// Gives the bracket at `i`, and the marks on it before `end`, a direction.
+fn set_bracket(mut types: Vec<u8>, indices: [u64], chars: [Char], i: u64, end: u64, direction: u8) {
+    types[i] = direction
+    let k = i + 1
+    while k < end && bidi_class(chars[indices[k]]) == NSM { types[k] = direction; k += 1 }
+}
+
+fn find_bracket(code: u32) -> Option<u64> {
+    let lo: u64 = 0
+    let hi = BRACKETS.len()
+    while lo < hi {
+        let mid = (lo + hi) / 2
+        if BRACKETS[mid] == code { return .Some(mid) }
+        if BRACKETS[mid] < code { lo = mid + 1 } else { hi = mid }
+    }
+    .None
+}
