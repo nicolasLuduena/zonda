@@ -1,0 +1,401 @@
+/// Guide overlay helpers, pure border-segment geometry, F7 guides JSON decoding, and translated
+/// `acceptance_safe_zone_guides` tests for Phase 2 R3, complementing the core `GuideRect` /
+/// `GuideOverlayConfig` / `draw_guide_overlays` primitives in `guides_slot.blood` and matching
+/// `crates/zonda-render/src/renderer.rs` (`GuideRect`, `GuideOverlayConfig`, `draw_guide_overlays`).
+namespace render
+
+/// Returns the default cyan action-safe guide color (`rgba(0, 229, 255, 220)`).
+pub fn default_action_safe_color() -> ColorRgba {
+    ColorRgba.from_u8(0u8, 229u8, 255u8, 220u8)
+}
+
+/// Returns the default amber title-safe guide color (`rgba(255, 213, 79, 230)`).
+pub fn default_title_safe_color() -> ColorRgba {
+    ColorRgba.from_u8(255u8, 213u8, 79u8, 230u8)
+}
+
+/// Constructs an enabled `GuideOverlayConfig` from a list of guide rectangles.
+pub fn GuideOverlayConfig.from_rects(move rects: Vec<GuideRect>) -> GuideOverlayConfig {
+    GuideOverlayConfig { enabled: true, rects: move rects }
+}
+
+/// Constructs an enabled `GuideOverlayConfig` with standard 90% action-safe and 80% title-safe
+/// broadcast rectangles.
+pub fn GuideOverlayConfig.standard_safe_zones() -> GuideOverlayConfig {
+    GuideOverlayConfig.safe_zones(
+        [0.05f32, 0.05, 0.90, 0.90],
+        [0.10f32, 0.10, 0.80, 0.80],
+    )
+}
+
+/// Returns `true` when `cfg` is enabled and has at least one guide rectangle.
+pub fn GuideOverlayConfig.is_active(cfg: GuideOverlayConfig) -> bool {
+    cfg.enabled && !cfg.rects.is_empty()
+}
+
+/// Validates and returns the active guide rectangles, matching Rust's
+/// `GuideOverlayConfig::active_rects(&self) -> Result<&[GuideRect], RenderError>`.
+/// When disabled or empty, returns an empty `Vec` without validating individual rectangles.
+pub fn GuideOverlayConfig.active_rects(cfg: GuideOverlayConfig) -> Vec<GuideRect> fails { RenderError } {
+    let count = cfg.validate_active()?
+    if count == 0u64 {
+        return []
+    }
+    let out: Vec<GuideRect> = Vec.with_capacity(count)
+    for rect in cfg.rects {
+        out.push(rect)
+    }
+    out
+}
+
+/// Computes the up to four non-overlapping axis-aligned border segments `[x0, y0, x1, y1]`
+/// (in canvas coordinates) for a single `GuideRect`, matching `draw_guide_overlays` in
+/// `crates/zonda-render/src/renderer.rs:4390-4454` so corners never double-blend.
+pub fn compute_guide_border_segments(
+    rect: GuideRect,
+    canvas_width: u32,
+    canvas_height: u32,
+    params: ViewportDrawParams,
+) -> Vec<[f64; 4]> {
+    if params.rect[2] <= 0.0 || params.rect[3] <= 0.0 {
+        return []
+    }
+    let cw = canvas_width.to_f64()
+    let ch = canvas_height.to_f64()
+    let canvas_per_px_x = cw / params.rect[2].to_f64()
+    let canvas_per_px_y = ch / params.rect[3].to_f64()
+
+    let x0 = rect.x.to_f64() * cw
+    let y0 = rect.y.to_f64() * ch
+    let x1 = (rect.x.to_f64() + rect.width.to_f64()) * cw
+    let y1 = (rect.y.to_f64() + rect.height.to_f64()) * ch
+
+    let rect_w = std.f64.max(x1 - x0, 0.0)
+    let rect_h = std.f64.max(y1 - y0, 0.0)
+    if rect_w <= 0.0 || rect_h <= 0.0 {
+        return []
+    }
+
+    let stroke = std.f32.max(rect.stroke_px, 1.0).to_f64()
+    let tx = std.f64.min(stroke * canvas_per_px_x, rect_w * 0.5)
+    let ty = std.f64.min(stroke * canvas_per_px_y, rect_h * 0.5)
+
+    let candidates: [[f64; 4]; 4] = [
+        [x0, y0, x1, y0 + ty],
+        [x0, y1 - ty, x1, y1],
+        [x0, y0 + ty, x0 + tx, y1 - ty],
+        [x1 - tx, y0 + ty, x1, y1 - ty],
+    ]
+    let out: Vec<[f64; 4]> = Vec.with_capacity(4u64)
+    let i: u64 = 0u64
+    while i < 4u64 {
+        let seg = candidates[i]
+        if seg[2] > seg[0] && seg[3] > seg[1] {
+            out.push(seg)
+        }
+        i += 1u64
+    }
+    out
+}
+
+priv fn guide_json_err(field: str, err: std.json.Bad) -> RenderError {
+    RenderError.InvalidField { field: field.clone(), reason: err.format() }
+}
+
+priv fn parse_f32_quad_cursor(cur: std.json.Cursor, field: str) -> [f32; 4] fails { RenderError } {
+    let arr = try { cur.field(field)? } catch { e => fail guide_json_err(field, e) }
+    let vals: [f32; 4] = [0.0f32, 0.0, 0.0, 0.0]
+    let count: u64 = 0u64
+    loop {
+        let elem = try { arr.next_elem()? } catch { e => fail guide_json_err(field, e) }
+        let .Some(item) = elem else { break }
+        if count >= 4u64 {
+            fail RenderError.InvalidField { field: field.clone(), reason: "expected array of exactly four numbers" }
+        }
+        let n = try { item.as_f64()?.to_f32() } catch { e => fail guide_json_err(field, e) }
+        vals[count] = n
+        count += 1u64
+    }
+    if count != 4u64 {
+        fail RenderError.InvalidField { field: field.clone(), reason: "expected array of exactly four numbers" }
+    }
+    vals
+}
+
+priv fn parse_guide_color_cursor(c: std.json.Cursor) -> ColorRgba fails { RenderError } {
+    try {
+        ColorRgba {
+            r: c.field("r")?.as_f64()?.to_f32(),
+            g: c.field("g")?.as_f64()?.to_f32(),
+            b: c.field("b")?.as_f64()?.to_f32(),
+            a: c.field("a")?.as_f64()?.to_f32(),
+        }
+    } catch { e => fail guide_json_err("guides.color", e) }
+}
+
+/// Parses an F7 guides JSON object (`null`, `{"enabled":false}`,
+/// `{"safe_zones":{"action_safe":[x,y,w,h],"title_safe":[x,y,w,h]}}`, or
+/// `{"rects":[{"x","y","width","height","stroke_px"?,"color"?},...]}`),
+/// matching `blood/harness/pictures/src/main.rs::parse_guides`.
+pub fn parse_guide_overlay_json(text: str) -> Option<GuideOverlayConfig> fails { RenderError } {
+    let trimmed = text.trim()
+    if trimmed.is_empty() || trimmed == "null" {
+        return .None
+    }
+    let bytes = std.bytes.of_str(trimmed)
+    let root = std.json.Cursor.new(bytes.view_of())
+
+    let enabled_opt = try { root.opt_field("enabled")? } catch { e => fail guide_json_err("guides.enabled", e) }
+    if enabled_opt is .Some(ec) {
+        let enabled_val = try { ec.as_bool()? } catch { e => fail guide_json_err("guides.enabled", e) }
+        if !enabled_val {
+            return .None
+        }
+    }
+
+    let sz_opt = try { root.opt_field("safe_zones")? } catch { e => fail guide_json_err("guides.safe_zones", e) }
+    if sz_opt is .Some(zones) {
+        let action = parse_f32_quad_cursor(zones, "action_safe")?
+        let title = parse_f32_quad_cursor(zones, "title_safe")?
+        return .Some(GuideOverlayConfig.safe_zones(action, title))
+    }
+
+    let rects_cur = try { root.field("rects")? } catch { e => fail guide_json_err("guides.rects", e) }
+    let rects: Vec<GuideRect> = []
+    loop {
+        let elem = try { rects_cur.next_elem()? } catch { e => fail guide_json_err("guides.rects", e) }
+        let .Some(item) = elem else { break }
+        let x = try { item.field("x")?.as_f64()?.to_f32() } catch { e => fail guide_json_err("guides.rects.x", e) }
+        let y = try { item.field("y")?.as_f64()?.to_f32() } catch { e => fail guide_json_err("guides.rects.y", e) }
+        let width = try { item.field("width")?.as_f64()?.to_f32() } catch { e => fail guide_json_err("guides.rects.width", e) }
+        let height = try { item.field("height")?.as_f64()?.to_f32() } catch { e => fail guide_json_err("guides.rects.height", e) }
+        let stroke_px = try { item.f64_or("stroke_px", 2.0)?.to_f32() } catch { e => fail guide_json_err("guides.rects.stroke_px", e) }
+        if !std.f32.is_finite(stroke_px) {
+            fail RenderError.InvalidField { field: "guides.rects.stroke_px", reason: "guide rect stroke_px must be a finite number" }
+        }
+        let color = match (try { item.opt_field("color")? } catch { e => fail guide_json_err("guides.rects.color", e) }) {
+            .Some(cc) => parse_guide_color_cursor(cc)?,
+            .None => default_action_safe_color(),
+        }
+        rects.push(GuideRect { x, y, width, height, color, stroke_px })
+    }
+    .Some(GuideOverlayConfig { enabled: true, rects: move rects })
+}
+
+// ============================================================================
+// Unit & translated acceptance tests (`acceptance_safe_zone_guides.rs`)
+// ============================================================================
+
+priv fn guide_test_pixel_at(img: RgbaImageBuffer, x: u32, y: u32) -> [u8; 4] {
+    let idx = (y.to_u64() * img.width.to_u64() + x.to_u64()) * 4u64
+    [img.pixels[idx], img.pixels[idx + 1u64], img.pixels[idx + 2u64], img.pixels[idx + 3u64]]
+}
+
+priv fn guide_test_solid_9_16_scene(width: u32, height: u32) -> EvaluatedScene {
+    EvaluatedScene {
+        time_ticks: 0,
+        composition_id: "comp_social",
+        page_id: "page_1",
+        canvas_width: width,
+        canvas_height: height,
+        output_width: width,
+        output_height: height,
+        background: ColorRgba.from_u8(24u8, 28u8, 36u8, 255u8),
+        layers: [],
+    }
+}
+
+test "guides: GuideRect validation accepts valid epsilon bounds and rejects malformed geometry" {
+    let white = ColorRgba.from_u8(255u8, 255u8, 255u8, 255u8)
+    let nan_f32: f32 = 0.0f32 / 0.0f32
+    let inf_f32: f32 = 1.0f32 / 0.0f32
+
+    // Valid exact & within epsilon
+    (GuideRect { x: 0.0, y: 0.0, width: 1.0, height: 1.0, color: white, stroke_px: 2.0 }).validate()?
+    (GuideRect { x: 0.1, y: 0.1, width: 0.90005, height: 0.90005, color: white, stroke_px: 0.5 }).validate()?
+
+    // Disabled config skips per-rect validation (matches Rust `active_rects`)
+    let disabled_invalid = GuideOverlayConfig {
+        enabled: false,
+        rects: [GuideRect { x: nan_f32, y: -1.0, width: 0.0, height: 0.0, color: white, stroke_px: -1.0 }],
+    }
+    assert !disabled_invalid.is_active()
+    assert disabled_invalid.active_rects()?.is_empty()
+
+    // Invalid rects when enabled
+    let bads: [GuideRect; 10] = [
+        GuideRect { x: nan_f32, y: 0.1, width: 0.5, height: 0.5, color: white, stroke_px: 2.0 },
+        GuideRect { x: 0.1, y: inf_f32, width: 0.5, height: 0.5, color: white, stroke_px: 2.0 },
+        GuideRect { x: -0.01, y: 0.1, width: 0.5, height: 0.5, color: white, stroke_px: 2.0 },
+        GuideRect { x: 0.1, y: -0.01, width: 0.5, height: 0.5, color: white, stroke_px: 2.0 },
+        GuideRect { x: 0.1, y: 0.1, width: 0.0, height: 0.5, color: white, stroke_px: 2.0 },
+        GuideRect { x: 0.1, y: 0.1, width: 0.5, height: -0.2, color: white, stroke_px: 2.0 },
+        GuideRect { x: 0.1, y: 0.1, width: 0.5, height: 0.5, color: white, stroke_px: 0.0 },
+        GuideRect { x: 0.1, y: 0.1, width: 0.95, height: 0.5, color: white, stroke_px: 2.0 },
+        GuideRect { x: 0.1, y: 0.1, width: 0.5, height: 0.95, color: white, stroke_px: 2.0 },
+        GuideRect { x: 0.1, y: 0.1, width: 0.5, height: 0.5, color: ColorRgba { r: 1.5, g: 0.0, b: 0.0, a: 1.0 }, stroke_px: 2.0 },
+    ]
+    for bad in bads {
+        let r = try bad.validate()
+        assert r is .Err(RenderError.InvalidField { .. })
+    }
+
+    // Exactly MAX_GUIDE_RECTS (64) succeeds; 65 fails
+    let ok_many: Vec<GuideRect> = []
+    let i: u64 = 0u64
+    while i < MAX_GUIDE_RECTS {
+        ok_many.push(GuideRect { x: 0.1, y: 0.1, width: 0.8, height: 0.8, color: white, stroke_px: 1.0 })
+        i += 1u64
+    }
+    let ok_cfg = GuideOverlayConfig.from_rects(move ok_many)
+    assert ok_cfg.active_rects()?.len() == MAX_GUIDE_RECTS
+
+    let too_many: Vec<GuideRect> = []
+    let j: u64 = 0u64
+    while j <= MAX_GUIDE_RECTS {
+        too_many.push(GuideRect { x: 0.1, y: 0.1, width: 0.8, height: 0.8, color: white, stroke_px: 1.0 })
+        j += 1u64
+    }
+    let bad_cfg = GuideOverlayConfig.from_rects(move too_many)
+    let r_many = try bad_cfg.active_rects()
+    assert r_many is .Err(RenderError.InvalidField { field: "guide_overlay.rects", .. })
+}
+
+test "guides: compute_guide_border_segments emits four non-overlapping border quads" {
+    let params = ViewportDrawParams.full_target(180u32, 320u32, FORMAT_BGRA8_UNORM, true)
+    let rect = GuideRect {
+        x: 0.05, y: 0.05, width: 0.90, height: 0.90,
+        color: default_action_safe_color(),
+        stroke_px: 2.0,
+    }
+    let segs = compute_guide_border_segments(rect, 180u32, 320u32, params)
+    assert segs.len() == 4u64
+    // Top: [9, 16, 171, 18]
+    assert std.f64.abs(segs[0][0] - 9.0) < 1e-4
+    assert std.f64.abs(segs[0][1] - 16.0) < 1e-4
+    assert std.f64.abs(segs[0][2] - 171.0) < 1e-4
+    assert std.f64.abs(segs[0][3] - 18.0) < 1e-4
+    // Bottom: [9, 302, 171, 304]
+    assert std.f64.abs(segs[1][1] - 302.0) < 1e-4
+    assert std.f64.abs(segs[1][3] - 304.0) < 1e-4
+    // Left starts after top (y=18) and ends before bottom (y=302): no corner overlap!
+    assert std.f64.abs(segs[2][0] - 9.0) < 1e-4
+    assert std.f64.abs(segs[2][1] - 18.0) < 1e-4
+    assert std.f64.abs(segs[2][2] - 11.0) < 1e-4
+    assert std.f64.abs(segs[2][3] - 302.0) < 1e-4
+    // Right starts after top (y=18) and ends before bottom (y=302): no corner overlap!
+    assert std.f64.abs(segs[3][0] - 169.0) < 1e-4
+    assert std.f64.abs(segs[3][1] - 18.0) < 1e-4
+    assert std.f64.abs(segs[3][2] - 171.0) < 1e-4
+    assert std.f64.abs(segs[3][3] - 302.0) < 1e-4
+
+    // Stroke smaller than 1px floors to 1px; zero-width viewport emits 0 segments
+    let thin = GuideRect { x: 0.1, y: 0.1, width: 0.8, height: 0.8, color: default_action_safe_color(), stroke_px: 0.25 }
+    let thin_segs = compute_guide_border_segments(thin, 100u32, 100u32, ViewportDrawParams.full_target(100u32, 100u32, FORMAT_BGRA8_UNORM, true))
+    assert thin_segs.len() == 4u64
+    assert std.f64.abs((thin_segs[0][3] - thin_segs[0][1]) - 1.0) < 1e-4
+
+    let zero_vp = ViewportDrawParams { rect: [0.0f32, 0.0, 0.0, 100.0], ..params }
+    assert compute_guide_border_segments(rect, 180u32, 320u32, zero_vp).is_empty()
+}
+
+test "guides: parse_guide_overlay_json parses F7 safe_zones, custom rects, null, and disabled" {
+    assert parse_guide_overlay_json("null")?.is_none()
+    assert parse_guide_overlay_json("{\"enabled\":false}")?.is_none()
+
+    let sz_json = "{\"safe_zones\":{\"action_safe\":[0.05,0.05,0.90,0.90],\"title_safe\":[0.10,0.10,0.80,0.80]}}"
+    let .Some(sz) = parse_guide_overlay_json(sz_json)? else { assert false; return }
+    assert sz.enabled && sz.rects.len() == 2u64
+    assert sz.rects[0].stroke_px == 2.0
+    assert sz.rects[1].stroke_px == 2.0
+
+    let custom_json = "{\"rects\":[{\"x\":0.1,\"y\":0.1,\"width\":0.8,\"height\":0.8,\"stroke_px\":3.0,\"color\":{\"r\":1.0,\"g\":0.4,\"b\":0.1,\"a\":0.9}},{\"x\":0.2,\"y\":0.2,\"width\":0.6,\"height\":0.6}]}"
+    let .Some(custom) = parse_guide_overlay_json(custom_json)? else { assert false; return }
+    assert custom.enabled && custom.rects.len() == 2u64
+    assert custom.rects[0].stroke_px == 3.0
+    assert custom.rects[1].stroke_px == 2.0
+    assert custom.rects[1].color.g == default_action_safe_color().g
+
+    let bad = try parse_guide_overlay_json("{\"safe_zones\":{\"action_safe\":[0.05,0.05],\"title_safe\":[0.1,0.1,0.8,0.8]}}")
+    assert bad is .Err(RenderError.InvalidField { .. })
+}
+
+test "acceptance_safe_zone_guides: safe_zone_guides_are_off_by_default_and_draw_action_and_title_rectangles_when_enabled" {
+    provide { Wgpu, Memory, WgpuCallbacks, std.Unsafe, std.sys.FsSys, std.sys.SystemFs, std.sys.SystemEnv, std.sys.SystemStdio } {
+        let dir = std.r#test.TempDir.with_prefix("r3_guides")?
+        defer std.r#test.TempDir.close_quiet(move dir)
+        let project_dir = std.path.join(dir.path(), "proj")
+        std.sys.Fs.make_dir_all(project_dir)?
+        let proj = zonda.doc.Project.new("Safe Zone Demo", "2026-12-15T00:00:00Z")?
+        let _ = zonda.doc.save_project_dir(project_dir, proj)?
+
+        let gpu = OffscreenGpu.new()?
+        let renderer = SceneRenderer.new()
+
+        // Proportional 9:16 canvas (180x320):
+        // action-safe 90%: x in [9, 171), y in [16, 304)
+        // title-safe 80%:  x in [18, 162), y in [32, 288)
+        let scene = guide_test_solid_9_16_scene(180u32, 320u32)
+        let params = ViewportDrawParams.full_target(scene.output_width, scene.output_height, FORMAT_BGRA8_UNORM, true)
+
+        let baseline = gpu.render_scene_offscreen(mut renderer, project_dir, scene, params)?
+        let disabled = gpu.render_scene_offscreen_with_guides(mut renderer, project_dir, scene, params, .Some(GuideOverlayConfig.disabled()))?
+
+        // Disabled guides must be bit-for-bit identical to default render.
+        let disabled_cmp = compare_rgba_images(baseline, disabled)?
+        assert disabled_cmp.max_channel_delta == 0u8
+
+        let with_guides = gpu.render_scene_offscreen_with_guides(mut renderer, project_dir, scene, params, .Some(GuideOverlayConfig.standard_safe_zones()))?
+
+        // Rendered PNG bytes with guides on MUST differ from guides off.
+        let baseline_png = encode_png_rgba8_bytes(baseline)?
+        let guides_png = encode_png_rgba8_bytes(with_guides)?
+        assert baseline_png != guides_png
+
+        // Outer corner (0, 0) and canvas center (90, 160) must remain unmodified background color.
+        let bg_px = guide_test_pixel_at(baseline, 90u32, 160u32)
+        assert guide_test_pixel_at(with_guides, 0u32, 0u32) == bg_px
+        assert guide_test_pixel_at(with_guides, 90u32, 160u32) == bg_px
+
+        // 90% action-safe boundary at (x=9, y=160) and (x=90, y=16) must visibly differ from background.
+        let action_left = guide_test_pixel_at(with_guides, 9u32, 160u32)
+        let action_top = guide_test_pixel_at(with_guides, 90u32, 16u32)
+        assert action_left != bg_px
+        assert action_top != bg_px
+
+        // 80% title-safe boundary at (x=18, y=160) and (x=90, y=32) must visibly differ from background
+        // and use a distinct color from action-safe.
+        let title_left = guide_test_pixel_at(with_guides, 18u32, 160u32)
+        let title_top = guide_test_pixel_at(with_guides, 90u32, 32u32)
+        assert title_left != bg_px
+        assert title_top != bg_px
+        assert action_left != title_left
+
+        // Default export_scene_png omits guides; export_scene_png_with_guides persists guides to PNG.
+        let _ = gpu.export_scene_png(mut renderer, project_dir, scene, "clean.png")?
+        let _ = gpu.export_scene_png_with_guides(mut renderer, project_dir, scene, "qa_guides.png", .Some(GuideOverlayConfig.standard_safe_zones()))?
+
+        let clean_bytes = std.sys.Fs.read(std.path.join(std.path.join(project_dir, "exports"), "clean.png"))?
+        let guides_bytes = std.sys.Fs.read(std.path.join(std.path.join(project_dir, "exports"), "qa_guides.png"))?
+        let clean_disk = decode_png_bytes(clean_bytes.view_of())?
+        let guides_disk = decode_png_bytes(guides_bytes.view_of())?
+
+        assert compare_rgba_images(baseline, clean_disk)?.max_channel_delta == 0u8
+        assert compare_rgba_images(with_guides, guides_disk)?.max_channel_delta == 0u8
+
+        // Also verify EvaluatedFrame path (render_frame_offscreen_with_guides + export_frame_png_with_guides).
+        let frame = EvaluatedFrame.from_scene(scene)
+        let frame_with_guides = gpu.render_frame_offscreen_with_guides(mut renderer, project_dir, frame, params, .Some(GuideOverlayConfig.standard_safe_zones()))?
+        assert compare_rgba_images(with_guides, frame_with_guides)?.max_channel_delta == 0u8
+
+        let _ = gpu.export_frame_png(mut renderer, project_dir, frame, "frame_clean.png")?
+        let _ = gpu.export_frame_png_with_guides(mut renderer, project_dir, frame, "frame_guides.png", .Some(GuideOverlayConfig.standard_safe_zones()))?
+        let fc_disk = decode_png_bytes(std.sys.Fs.read(std.path.join(std.path.join(project_dir, "exports"), "frame_clean.png"))?.view_of())?
+        let fg_disk = decode_png_bytes(std.sys.Fs.read(std.path.join(std.path.join(project_dir, "exports"), "frame_guides.png"))?.view_of())?
+        assert compare_rgba_images(baseline, fc_disk)?.max_channel_delta == 0u8
+        assert compare_rgba_images(with_guides, fg_disk)?.max_channel_delta == 0u8
+
+        renderer.release_gpu()
+        gpu.close()
+    }
+}

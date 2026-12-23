@@ -1,7 +1,9 @@
 /// `render_check`: verification CLI for `render`.
 ///
 /// Modes:
-///   render_check --project DIR --scene FILE --out OUT.rgba [--png OUT.png]
+///   render_check --project DIR (--scene FILE | --eval-composition ID | --eval-deliverable ID)
+///                [--page N] [--guides FILE | --guides-json JSON]
+///                --out OUT.rgba [--png OUT.png]
 ///                [--format bgra8|bgra8_srgb|rgba8|rgba8_srgb|rgba16f|rgba16f_linear]
 ///                [--lent-window] [--skip-slots]
 ///   render_check --bench-rss N --project DIR --scene FILE [--skip-slots]
@@ -10,6 +12,11 @@ namespace render_check
 struct CliOptions {
     project: str = ""
     scene_file: str = ""
+    eval_composition: str = ""
+    eval_deliverable: str = ""
+    page_index: Option<u64> = .None
+    guides_file: str = ""
+    guides_json: str = ""
     out_rgba: str = ""
     out_png: str = ""
     format_name: str = "bgra8"
@@ -25,6 +32,19 @@ fn parse_args() -> Option<CliOptions> needs { std.sys.Env } {
         i += 1u64
         if arg == "--project" { o.project = std.sys.Env.arg(i)?; i += 1u64 }
         else if arg == "--scene" { o.scene_file = std.sys.Env.arg(i)?; i += 1u64 }
+        else if arg == "--eval-composition" { o.eval_composition = std.sys.Env.arg(i)?; i += 1u64 }
+        else if arg == "--eval-deliverable" { o.eval_deliverable = std.sys.Env.arg(i)?; i += 1u64 }
+        else if arg == "--page" {
+            let s = std.sys.Env.arg(i)?
+            i += 1u64
+            let p = try { s.parse_u64()? } catch {
+                std.Malformed { .. } => return .None,
+                std.Overflow { .. } => return .None,
+            }
+            o.page_index = .Some(p)
+        }
+        else if arg == "--guides" { o.guides_file = std.sys.Env.arg(i)?; i += 1u64 }
+        else if arg == "--guides-json" { o.guides_json = std.sys.Env.arg(i)?; i += 1u64 }
         else if arg == "--out" { o.out_rgba = std.sys.Env.arg(i)?; i += 1u64 }
         else if arg == "--png" { o.out_png = std.sys.Env.arg(i)?; i += 1u64 }
         else if arg == "--format" { o.format_name = std.sys.Env.arg(i)?; i += 1u64 }
@@ -40,7 +60,8 @@ fn parse_args() -> Option<CliOptions> needs { std.sys.Env } {
         }
         else { return .None }
     }
-    if o.project == "" || o.scene_file == "" { return .None }
+    if o.project == "" { return .None }
+    if o.scene_file == "" && o.eval_composition == "" && o.eval_deliverable == "" { return .None }
     if o.bench_rss == 0u64 && o.out_rgba == "" { return .None }
     .Some(o)
 }
@@ -87,6 +108,70 @@ fn say(line: str) needs { std.sys.Stdio } {
     }
 }
 
+fn load_cli_frame(o: CliOptions) -> Result<render.EvaluatedFrame, str> needs { std.sys.Fs } {
+    if o.scene_file != "" {
+        let scene_text = try { std.sys.Fs.read_text(o.scene_file)? } catch {
+            std.sys.IoError { kind, .. } => return .Err("cannot read `${o.scene_file}`: ${kind.message()}"),
+            std.Malformed { .. } => return .Err("invalid UTF-8 in `${o.scene_file}`"),
+        }
+        let picture = try { render.parse_picture_json(scene_text)? } catch {
+            e => return .Err("invalid scene JSON: ${e.message()}"),
+        }
+        return .Ok(match picture {
+            .Scene(sc) => render.EvaluatedFrame.from_scene(sc),
+            .Frame(fr) => fr,
+        })
+    }
+    let project = try { zonda.doc.load_project_dir(o.project)? } catch {
+        e => return .Err("cannot load project `${o.project}`: ${e.message()}"),
+    }
+    if o.eval_deliverable != "" {
+        if o.page_index is .Some(page_idx) {
+            let pages = try { zonda.doc.eval_deliverable_pages(project, o.eval_deliverable)? } catch {
+                e => return .Err("eval_deliverable_pages failed: ${e.message()}"),
+            }
+            if page_idx >= pages.len() {
+                return .Err("page ${page_idx} out of range (0..${pages.len()})")
+            }
+            return .Ok(render.EvaluatedFrame.from_scene(render.scene_from_doc(pages[page_idx])))
+        }
+        let frame = try { zonda.doc.eval_deliverable_at(project, o.eval_deliverable, zonda.time.ZERO)? } catch {
+            e => return .Err("eval_deliverable_at failed: ${e.message()}"),
+        }
+        return .Ok(render.frame_from_doc(frame))
+    }
+    if o.page_index is .Some(page_idx) {
+        let pages = try { zonda.doc.eval_static_composition_pages(project, o.eval_composition)? } catch {
+            e => return .Err("eval_static_composition_pages failed: ${e.message()}"),
+        }
+        if page_idx >= pages.len() {
+            return .Err("page ${page_idx} out of range (0..${pages.len()})")
+        }
+        return .Ok(render.EvaluatedFrame.from_scene(render.scene_from_doc(pages[page_idx])))
+    }
+    let frame = try { zonda.doc.eval(project, o.eval_composition, zonda.time.ZERO)? } catch {
+        e => return .Err("eval failed: ${e.message()}"),
+    }
+    .Ok(render.frame_from_doc(frame))
+}
+
+fn load_cli_guides(o: CliOptions) -> Result<Option<render.GuideOverlayConfig>, str> needs { std.sys.Fs } {
+    let raw = if o.guides_file != "" {
+        try { std.sys.Fs.read_text(o.guides_file)? } catch {
+            std.sys.IoError { kind, .. } => return .Err("cannot read guides `${o.guides_file}`: ${kind.message()}"),
+            std.Malformed { .. } => return .Err("invalid UTF-8 in `${o.guides_file}`"),
+        }
+    } else if o.guides_json != "" {
+        o.guides_json.clone()
+    } else {
+        return .Ok(.None)
+    }
+    match (try render.parse_guide_overlay_json(raw)) {
+        .Ok(cfg) => .Ok(cfg),
+        .Err(e) => .Err("invalid guides JSON: ${e.message()}"),
+    }
+}
+
 fn run_cli(o: CliOptions) -> u8 needs {
     render.Wgpu, render.Memory, render.WgpuCallbacks, Helper,
     ui.WindowHost, ui.LinuxGpu, std.Unsafe, std.sys.Fs, std.sys.Stdio,
@@ -95,23 +180,19 @@ fn run_cli(o: CliOptions) -> u8 needs {
         std.sys.Stdio.eprintln("render_check: unknown format `${o.format_name}`")
         return 2u8
     }
-    let scene_text = try { std.sys.Fs.read_text(o.scene_file)? } catch {
-        std.sys.IoError { kind, .. } => {
-            std.sys.Stdio.eprintln("render_check: cannot read `${o.scene_file}`: ${kind.message()}")
-            return 1u8
-        },
-        std.Malformed { .. } => {
-            std.sys.Stdio.eprintln("render_check: invalid UTF-8 in `${o.scene_file}`")
+    let frame = match load_cli_frame(o) {
+        .Ok(fr) => fr,
+        .Err(msg) => {
+            std.sys.Stdio.eprintln("render_check: ${msg}")
             return 1u8
         },
     }
-    let picture = try { render.parse_picture_json(scene_text)? } catch { e => {
-        std.sys.Stdio.eprintln("render_check: invalid scene JSON: ${e.message()}")
-        return 1u8
-    } }
-    let frame = match picture {
-        .Scene(sc) => render.EvaluatedFrame.from_scene(sc),
-        .Frame(fr) => fr,
+    let guides = match load_cli_guides(o) {
+        .Ok(g) => g,
+        .Err(msg) => {
+            std.sys.Stdio.eprintln("render_check: ${msg}")
+            return 1u8
+        },
     }
     let params = render.ViewportDrawParams.full_target(frame.output_width, frame.output_height, fmt, srgb_blend)
 
@@ -134,7 +215,7 @@ fn run_cli(o: CliOptions) -> u8 needs {
         say("bench_rss start: ${rss_start} kB")
         let n: u64 = 1u64
         while n <= o.bench_rss {
-            let res = try gpu.render_frame_offscreen(mut renderer, o.project, frame, params)
+            let res = try gpu.render_frame_offscreen_with_guides(mut renderer, o.project, frame, params, guides)
             if res is .Err(e) {
                 std.sys.Stdio.eprintln("render_check: frame ${n} failed: ${e.message()}")
                 renderer.release_gpu()
@@ -171,7 +252,7 @@ fn run_cli(o: CliOptions) -> u8 needs {
         let res = try {
             upload_frame_videos(mut renderer, lent.queue, o.project, frame)?
             let target = renderer.create_render_target(lent.queue, frame.output_width, frame.output_height, fmt)?
-            let draw_r = try renderer.render_frame_to_target(lent.queue, target, o.project, frame, params, .None)
+            let draw_r = try renderer.render_frame_to_target(lent.queue, target, o.project, frame, params, guides)
             match draw_r {
                 .Ok(()) => {},
                 .Err(e) => { target.close(); fail e },
@@ -196,7 +277,7 @@ fn run_cli(o: CliOptions) -> u8 needs {
         let _ = renderer.ensure_device(gpu.device_key(), gpu.device())
         let res = try {
             upload_frame_videos(mut renderer, gpu.queue(), o.project, frame)?
-            gpu.render_frame_offscreen(mut renderer, o.project, frame, params)?
+            gpu.render_frame_offscreen_with_guides(mut renderer, o.project, frame, params, guides)?
         }
         renderer.release_gpu()
         gpu.close()
@@ -216,7 +297,7 @@ fn run_cli(o: CliOptions) -> u8 needs {
         return 1u8
     }
     if o.out_png != "" {
-        let png = try { render.encode_png_bytes(img)? } catch { e => {
+        let png = try { render.encode_png_rgba8_bytes(img)? } catch { e => {
             std.sys.Stdio.eprintln("render_check: PNG encode failed: ${e.message()}")
             return 1u8
         } }
