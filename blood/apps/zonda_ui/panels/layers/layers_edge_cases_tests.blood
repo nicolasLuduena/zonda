@@ -1,0 +1,552 @@
+/// Translated unit tests from `crates/zonda-ui/src/layers.rs`,
+/// `crates/zonda-ui/src/layers_view.rs`, `crates/zonda-ui/src/shell.rs`, and
+/// `crates/zonda-ui/tests/layers_edge_cases.rs`.
+namespace zonda_ui.panels.layers
+
+priv fn make_image_layer(id: str, name: str, visible: bool, locked: bool) -> zonda.doc.Layer {
+    zonda.doc.Layer {
+        id: id.clone()
+        name: name.clone()
+        visible
+        locked
+        opacity: 1.0f32
+        transform: zonda.doc.Transform2D.identity()
+        content: .Image { media_id: "media-1" }
+    }
+}
+
+priv fn collect_layer_key_vec(k: LayerRenderKeys) -> Vec<str> {
+    [
+        k.card.clone(),
+        k.item.clone(),
+        k.name.clone(),
+        k.kind.clone(),
+        k.move_up.clone(),
+        k.move_down.clone(),
+        k.visibility.clone(),
+        k.visibility_dot.clone(),
+        k.lock.clone(),
+        k.controls.clone(),
+    ]
+}
+
+test "sanitize_segment handles empty, dots, and punctuation" {
+    assert sanitize_segment("Page:1") == "page-1"
+    assert sanitize_segment("Layer_Top") == "layer_top"
+    assert sanitize_segment("...") == "node"
+    assert sanitize_segment("") == "node"
+}
+
+test "panel state toggle and reconcile clears when composition missing" {
+    let project = zonda.doc.Project.new("Studio", "2026-12-16T00:00:00Z")?
+    let state = LayersPanelState.new()
+    assert state.toggle_collapsed("page-1")
+    assert state.is_collapsed("page-1")
+    assert !state.toggle_collapsed("page-1")
+    assert !state.is_collapsed("page-1")
+
+    state.set_collapsed("page-1", true)
+    state.reconcile_with_project(project, .None)
+    assert !state.is_collapsed("page-1")
+}
+
+test "single layer page cannot move up or down" {
+    let project = zonda.doc.Project.new("Studio", "2026-12-16T00:00:00Z")?
+    project.compositions.insert(
+        "comp-1",
+        zonda.doc.Composition {
+            id: "comp-1"
+            name: "Single"
+            body: .Static {
+                pages: [
+                    zonda.doc.Page {
+                        id: "page-1"
+                        name: "Slide 1"
+                        width: 100u32
+                        height: 100u32
+                        background: zonda.doc.ColorRgba.from_u8(0u8, 0u8, 0u8, 255u8)
+                        layers: [make_image_layer("only", "Only", true, false)]
+                    }
+                ]
+            }
+        },
+    )
+    let state = LayersPanelState.new()
+    let .Some(tree) = build_active_composition_layer_tree(project, .None, .Some("comp-1"), .None, .None, state) else {
+        assert false
+        return
+    }
+    let .Static { pages } = tree.hierarchy else {
+        assert false
+        return
+    }
+    assert !pages[0].layers[0].can_move_up
+    assert !pages[0].layers[0].can_move_down
+}
+
+test "quick insert shape handles small pages without panicking and supports timed compositions" {
+    let dims: Vec<(u32, u32)> = [(1u32, 1u32), (16u32, 16u32), (20u32, 12u32)]
+    let presets: Vec<QuickShapePreset> = [.Rect, .RoundedRect, .Ellipse, .Line]
+    for (w, h) in dims {
+        let project = zonda.doc.Project.new("Small", "2026-12-20T18:00:00Z")?
+        project.compositions.insert(
+            "comp-small",
+            zonda.doc.Composition {
+                id: "comp-small"
+                name: "Small"
+                body: .Static {
+                    pages: [
+                        zonda.doc.Page {
+                            id: "page-1"
+                            name: "Tiny"
+                            width: w
+                            height: h
+                            background: zonda.doc.ColorRgba.from_u8(0u8, 0u8, 0u8, 255u8)
+                            layers: []
+                        }
+                    ]
+                }
+            },
+        )
+        for preset in presets {
+            let tx = build_insert_shape_layer_transaction(
+                project,
+                "comp-small",
+                "page-1",
+                preset,
+                "$preset",
+                "Insert",
+            )?
+            assert tx.commands.len() == 1
+        }
+    }
+
+    let timed_project = zonda.doc.Project.new("Timed", "2026-12-20T18:00:00Z")?
+    timed_project.compositions.insert(
+        "comp-timed",
+        zonda.doc.Composition {
+            id: "comp-timed"
+            name: "Timed"
+            body: .Timed {
+                timeline: zonda.doc.Timeline {
+                    width: 640u32
+                    height: 360u32
+                    frame_rate: zonda.time.FrameRate.new(30u32, 1u32)?
+                    duration: zonda.time.Ticks.new(5i64 * zonda.time.TICKS_PER_SECOND)
+                    background: zonda.doc.ColorRgba.from_u8(0u8, 0u8, 0u8, 255u8)
+                    tracks: []
+                }
+            }
+        },
+    )
+    let timed_tx = build_insert_timed_shape_transaction(
+        timed_project,
+        "comp-timed",
+        .RoundedRect,
+        zonda.time.Ticks.new(zonda.time.TICKS_PER_SECOND),
+        "Card",
+        "Insert timed shape",
+    )?
+    assert timed_tx.commands.len() == 1
+    assert timed_tx.commands[0] is .AddTimedShape { composition_id, shape_layer, .. }
+        && composition_id == "comp-timed"
+        && shape_layer.timeline_in == zonda.time.Ticks.new(zonda.time.TICKS_PER_SECOND)
+        && shape_layer.duration == zonda.time.Ticks.new(3i64 * zonda.time.TICKS_PER_SECOND)
+}
+
+test "key disambiguator preserves canonical keys and resolves case and dash collisions" {
+    let keys = KeyDisambiguator.new()
+
+    // Case-folding collision: "Layer-1" vs "layer-1" on the same page
+    let first_case = claim_layer_keys(mut keys, "page-1", "Layer-1")
+    let second_case = claim_layer_keys(mut keys, "page-1", "layer-1")
+    assert first_case.item == "layer-item-page-1-layer-1"
+    assert second_case.item == "layer-item-page-1-layer-1-dup-2"
+    assert first_case.visibility == "btn-layer-visibility-page-1-layer-1"
+    assert second_case.visibility == "btn-layer-visibility-page-1-layer-1-dup-2"
+    assert first_case.lock == "btn-layer-lock-page-1-layer-1"
+    assert second_case.lock == "btn-layer-lock-page-1-layer-1-dup-2"
+
+    // Dash-joining collision: ("p-1", "a") vs ("p", "1-a") across pages
+    let first_join = claim_layer_keys(mut keys, "p-1", "a")
+    let second_join = claim_layer_keys(mut keys, "p", "1-a")
+    assert first_join.item == "layer-item-p-1-a"
+    assert second_join.item == "layer-item-p-1-a-dup-2"
+    assert first_join.move_up == "btn-layer-move-up-p-1-a"
+    assert second_join.move_up == "btn-layer-move-up-p-1-a-dup-2"
+
+    // Confirm every single emitted key across all 4 entries is globally unique
+    let all: Vec<str> = []
+    for s in collect_layer_key_vec(first_case) { all.push(s.clone()) }
+    for s in collect_layer_key_vec(second_case) { all.push(s.clone()) }
+    for s in collect_layer_key_vec(first_join) { all.push(s.clone()) }
+    for s in collect_layer_key_vec(second_join) { all.push(s.clone()) }
+    let unique: Set<str> = Set.new()
+    for s in all { let _ = unique.insert(s.clone()) }
+    assert all.len() == unique.len()
+}
+
+test "key disambiguator resolves colliding page and track ids" {
+    let keys = KeyDisambiguator.new()
+
+    let p1 = claim_page_keys(mut keys, "Page-1")
+    let p2 = claim_page_keys(mut keys, "page-1")
+    assert p1.group == "layer-page-group-page-1"
+    assert p2.group == "layer-page-group-page-1-dup-2"
+    assert p1.toggle == "btn-layer-page-toggle-page-1"
+    assert p2.toggle == "btn-layer-page-toggle-page-1-dup-2"
+
+    let t1 = claim_track_keys(mut keys, "Track:1")
+    let t2 = claim_track_keys(mut keys, "track-1")
+    assert t1.group == "layer-track-group-track-1"
+    assert t2.group == "layer-track-group-track-1-dup-2"
+    assert t1.toggle == "btn-layer-track-toggle-track-1"
+    assert t2.toggle == "btn-layer-track-toggle-track-1-dup-2"
+}
+
+test "multipage duplicate layer ids produce unique keys and scope selection to active page" {
+    let project = zonda.doc.Project.new("MultiPage", "2026-12-16T00:00:00Z")?
+    project.compositions.insert(
+        "comp-1",
+        zonda.doc.Composition {
+            id: "comp-1"
+            name: "Deck"
+            body: .Static {
+                pages: [
+                    zonda.doc.Page {
+                        id: "page-1"
+                        name: "Slide 1"
+                        width: 320u32
+                        height: 240u32
+                        background: zonda.doc.ColorRgba.from_u8(16u8, 20u8, 28u8, 255u8)
+                        layers: [make_image_layer("shared-bg", "BG 1", true, false)]
+                    },
+                    zonda.doc.Page {
+                        id: "page-2"
+                        name: "Slide 2"
+                        width: 320u32
+                        height: 240u32
+                        background: zonda.doc.ColorRgba.from_u8(16u8, 28u8, 24u8, 255u8)
+                        layers: [make_image_layer("shared-bg", "BG 2", true, false)]
+                    },
+                ]
+            }
+        },
+    )
+
+    assert layer_item_key("page-1", "shared-bg") != layer_item_key("page-2", "shared-bg")
+    assert layer_visibility_key("page-1", "shared-bg") != layer_visibility_key("page-2", "shared-bg")
+    assert layer_lock_key("page-1", "shared-bg") != layer_lock_key("page-2", "shared-bg")
+    assert layer_move_up_key("page-1", "shared-bg") != layer_move_up_key("page-2", "shared-bg")
+    assert layer_move_down_key("page-1", "shared-bg") != layer_move_down_key("page-2", "shared-bg")
+
+    let state = LayersPanelState.new()
+    let .Some(tree) = build_active_composition_layer_tree(
+        project,
+        .None,
+        .Some("comp-1"),
+        .Some("page-2"),
+        .Some("shared-bg"),
+        state,
+    ) else {
+        assert false
+        return
+    }
+    let .Static { pages } = tree.hierarchy else {
+        assert false
+        return
+    }
+    assert !pages[0].is_active_page
+    assert !pages[0].layers[0].is_selected
+    assert pages[1].is_active_page
+    assert pages[1].layers[0].is_selected
+}
+
+test "empty transaction label returns protocol error for all builders" {
+    let project = zonda.doc.Project.new("ProtoCheck", "2026-12-16T00:00:00Z")?
+    project.compositions.insert(
+        "comp-1",
+        zonda.doc.Composition {
+            id: "comp-1"
+            name: "Single"
+            body: .Static {
+                pages: [
+                    zonda.doc.Page {
+                        id: "page-1"
+                        name: "Slide 1"
+                        width: 320u32
+                        height: 240u32
+                        background: zonda.doc.ColorRgba.from_u8(16u8, 20u8, 28u8, 255u8)
+                        layers: [
+                            make_image_layer("l1", "Bottom", true, false),
+                            make_image_layer("l2", "Top", true, false),
+                        ]
+                    }
+                ]
+            }
+        },
+    )
+
+    let tgt = LayerTarget { composition_id: "comp-1", page_id: "page-1", layer_id: "l1" }
+    assert (try build_toggle_layer_visibility_transaction(project, tgt, "   ")) is .Err(.Protocol { .. })
+    assert (try build_toggle_layer_lock_transaction(project, tgt, "")) is .Err(.Protocol { .. })
+    assert (try build_reorder_layer_transaction(project, tgt, .Up, "")) is .Err(.Protocol { .. })
+    assert (try build_reorder_layer_to_index_transaction(project, tgt, 1u64, "")) is .Err(.Protocol { .. })
+}
+
+test "active composition resolution and timed reconcile edge cases" {
+    let project = zonda.doc.Project.new("Resolution", "2026-12-16T00:00:00Z")?
+    let duration = zonda.time.Ticks.from_seconds(2i64)?
+
+    project.compositions.insert(
+        "comp-a",
+        zonda.doc.Composition {
+            id: "comp-a"
+            name: "Static A"
+            body: .Static {
+                pages: [
+                    zonda.doc.Page {
+                        id: "page-a"
+                        name: "A"
+                        width: 100u32
+                        height: 100u32
+                        background: zonda.doc.ColorRgba.from_u8(0u8, 0u8, 0u8, 255u8)
+                        layers: []
+                    }
+                ]
+            }
+        },
+    )
+    project.compositions.insert(
+        "comp-b",
+        zonda.doc.Composition {
+            id: "comp-b"
+            name: "Timed B"
+            body: .Timed {
+                timeline: zonda.doc.Timeline {
+                    width: 1920u32
+                    height: 1080u32
+                    frame_rate: zonda.time.FrameRate.new(30u32, 1u32)?
+                    duration
+                    background: zonda.doc.ColorRgba.from_u8(0u8, 0u8, 0u8, 255u8)
+                    tracks: [
+                        zonda.doc.Track {
+                            id: "track-1"
+                            name: "Video"
+                            kind: .Video
+                            visible: true
+                            clips: [
+                                zonda.doc.Clip {
+                                    id: "clip-1"
+                                    name: "Cut 1"
+                                    media_id: "m1"
+                                    timeline_in: zonda.time.ZERO
+                                    duration
+                                    source_in: zonda.time.ZERO
+                                    playback_rate: zonda.time.Rational.new(1i64, 1i64)?
+                                    opacity: 1.0f32
+                                    transform: zonda.doc.Transform2D.identity()
+                                }
+                            ]
+                        }
+                    ]
+                }
+            }
+        },
+    )
+    project.deliverables.insert(
+        "deliv-b",
+        zonda.doc.Deliverable {
+            id: "deliv-b"
+            name: "Cut B"
+            composition_id: "comp-b"
+            format: .Mp4
+            width: 1920u32
+            height: 1080u32
+            copy_docs: []
+        },
+    )
+
+    let panel = LayersPanelState.new()
+    panel.set_collapsed("track-1", true)
+    panel.set_collapsed("stale-track", true)
+    panel.reconcile_with_project(project, .Some("comp-b"))
+    assert panel.is_collapsed("track-1")
+    assert !panel.is_collapsed("stale-track")
+
+    // Selected deliverable overrides selected_composition_id
+    let .Some(tree) = build_active_composition_layer_tree(
+        project,
+        .Some("deliv-b"),
+        .Some("comp-a"),
+        .None,
+        .None,
+        panel,
+    ) else {
+        assert false
+        return
+    }
+    assert tree.composition_id == "comp-b"
+    let .Timed { tracks } = tree.hierarchy else {
+        assert false
+        return
+    }
+    assert tracks[0].is_collapsed
+}
+
+test "select_layer rejects non-finite transform and clears previous selection" {
+    let page = zonda.doc.Page {
+        id: "page-1"
+        name: "Slide"
+        width: 320u32
+        height: 240u32
+        background: zonda.doc.ColorRgba.from_u8(0u8, 0u8, 0u8, 255u8)
+        layers: [
+            make_image_layer("good", "Good", true, false),
+            zonda.doc.Layer {
+                id: "bad-xf"
+                name: "Bad Transform"
+                visible: true
+                locked: false
+                opacity: 1.0f32
+                transform: zonda.doc.Transform2D {
+                    x: std.f32.NAN
+                    y: 0.0f32
+                    scale_x: 1.0f32
+                    scale_y: 1.0f32
+                    rotation_deg: 0.0f32
+                }
+                content: .Image { media_id: "m1" }
+            },
+        ]
+    }
+
+    assert select_static_layer_on_page(page, "good") == .Some("good")
+    assert select_static_layer_on_page(page, "bad-xf") == .None
+}
+
+test "layers panel resets collapse state across deliverable and project switches" {
+    let proj = zonda.doc.Project.new("TwoDeliv", "2026-12-16T00:00:00Z")?
+    for (cid, did) in [("comp-a", "deliv-a"), ("comp-b", "deliv-b")] {
+        proj.compositions.insert(
+            cid.clone(),
+            zonda.doc.Composition {
+                id: cid.clone()
+                name: cid.clone()
+                body: .Static {
+                    pages: [
+                        zonda.doc.Page {
+                            id: "page-1"
+                            name: "Slide 1"
+                            width: 320u32
+                            height: 240u32
+                            background: zonda.doc.ColorRgba.from_u8(0u8, 0u8, 0u8, 255u8)
+                            layers: [make_image_layer("layer-a", "Layer A", true, false)]
+                        }
+                    ]
+                }
+            },
+        )
+        proj.deliverables.insert(
+            did.clone(),
+            zonda.doc.Deliverable {
+                id: did.clone()
+                name: did.clone()
+                composition_id: cid.clone()
+                format: .Png
+                width: 320u32
+                height: 240u32
+                copy_docs: []
+            },
+        )
+    }
+
+    let desk = zonda_ui.Desk.new(zonda_ui.LaunchConfig {}, true)?
+    desk.mirror = .Some(zonda_ui.Mirror {
+        project_dir: "/tmp/proj-a"
+        revision: 0u64
+        project: proj.clone()
+    })
+    desk.layout.selection.selected_deliverable_id = .Some("deliv-a")
+
+    let st = State {}
+    let out = zonda_ui.Out.new()
+    hear(mut st, .Connected, desk, mut out)
+
+    let _ = st.panel.toggle_collapsed("page-1")
+    assert st.panel.is_collapsed("page-1")
+
+    // Switching deliverables with identical page IDs must reset stale collapse state
+    desk.layout.selection.selected_deliverable_id = .Some("deliv-b")
+    hear(mut st, .SelectionChanged, desk, mut out)
+    assert !st.panel.is_collapsed("page-1")
+
+    // Switching projects must reset stale collapse state
+    let _ = st.panel.toggle_collapsed("page-1")
+    assert st.panel.is_collapsed("page-1")
+    desk.mirror = .Some(zonda_ui.Mirror {
+        project_dir: "/tmp/proj-b"
+        revision: 0u64
+        project: proj
+    })
+    hear(mut st, .ProjectChanged, desk, mut out)
+    assert !st.panel.is_collapsed("page-1")
+}
+
+test "resolve_remove_background_target covers every guard and valid image layer" {
+    let proj = zonda.doc.Project.new("Matte", "2026-12-16T00:00:00Z")?
+    proj.compositions.insert(
+        "comp-1",
+        zonda.doc.Composition {
+            id: "comp-1"
+            name: "Poster"
+            body: .Static {
+                pages: [
+                    zonda.doc.Page {
+                        id: "page-1"
+                        name: "Slide 1"
+                        width: 320u32
+                        height: 240u32
+                        background: zonda.doc.ColorRgba.from_u8(0u8, 0u8, 0u8, 255u8)
+                        layers: [
+                            make_image_layer("img-open", "Open Img", true, false),
+                            make_image_layer("img-locked", "Locked Img", true, true),
+                            zonda.doc.Layer {
+                                id: "txt-1"
+                                name: "Headline"
+                                visible: true
+                                locked: false
+                                opacity: 1.0f32
+                                transform: zonda.doc.Transform2D.identity()
+                                content: .Text {
+                                    text: "Hi"
+                                    language: "en"
+                                    style: zonda.doc.TextStyle {
+                                        font_family: "sans-serif"
+                                        font_size: 20.0f32
+                                        font_weight: 700u16
+                                        color: zonda.doc.ColorRgba.from_u8(255u8, 255u8, 255u8, 255u8)
+                                        alignment: .Center
+                                        max_width: .None
+                                    }
+                                }
+                            },
+                        ]
+                    }
+                ]
+            }
+        },
+    )
+
+    assert resolve_remove_background_target(MatteSegmentStatus { has_tool: false, job_active: false }, .Some("img-open"), .Some(proj.clone()), .None, .Some("comp-1"), .Some("page-1")) == .Err("matte-segment-setup-hint")
+    assert resolve_remove_background_target(MatteSegmentStatus { has_tool: true, job_active: true }, .Some("img-open"), .Some(proj.clone()), .None, .Some("comp-1"), .Some("page-1")) == .Err("matte-segment-running-hint")
+    assert resolve_remove_background_target(MatteSegmentStatus { has_tool: true, job_active: false }, .None, .Some(proj.clone()), .None, .Some("comp-1"), .Some("page-1")) == .Err("matte-segment-select-image-hint")
+    assert resolve_remove_background_target(MatteSegmentStatus { has_tool: true, job_active: false }, .Some("txt-1"), .Some(proj.clone()), .None, .Some("comp-1"), .Some("page-1")) == .Err("matte-segment-select-image-hint")
+    assert resolve_remove_background_target(MatteSegmentStatus { has_tool: true, job_active: false }, .Some("img-locked"), .Some(proj.clone()), .None, .Some("comp-1"), .Some("page-1")) == .Err("inspector-layer-locked-hint")
+    assert resolve_remove_background_target(MatteSegmentStatus { has_tool: true, job_active: false }, .Some("img-open"), .Some(proj), .None, .Some("comp-1"), .Some("page-1")) == .Ok(RemoveBackgroundTarget {
+        composition_id: "comp-1"
+        page_id: "page-1"
+        layer_id: "img-open"
+        media_id: "media-1"
+    })
+}

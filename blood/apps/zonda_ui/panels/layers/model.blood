@@ -1,0 +1,1009 @@
+/// Pure Layers sidebar view model, stacking-order projection, collapse state,
+/// atomic transaction builders, and deterministic element key helpers.
+/// Ported from `crates/zonda-ui/src/layers.rs` and `crates/zonda-ui/src/shell.rs`.
+namespace zonda_ui.panels.layers
+
+/// Visual content kind surfaced by each Layer row in the Left Sidebar tree.
+@derive(Copy, Eq, Hash, Show)
+pub enum LayerNodeKind {
+    Image
+    Text
+    Shape
+}
+
+/// Returns the Fluent `.ftl` key for this Layer kind's compact badge (`Image` / `Text` / `Shape`).
+pub fn LayerNodeKind.badge_key(k: LayerNodeKind) -> str {
+    match k {
+        .Image => "layers-kind-image"
+        .Text => "layers-kind-text"
+        .Shape => "layers-kind-shape"
+    }
+}
+
+/// Returns the Fluent `.ftl` key for this Layer kind's accessible label.
+pub fn LayerNodeKind.label_key(k: LayerNodeKind) -> str {
+    match k {
+        .Image => "layers-kind-image-label"
+        .Text => "layers-kind-text-label"
+        .Shape => "layers-kind-shape-label"
+    }
+}
+
+/// Quick-insert primitive presets for authoring flat geometric Shape layers.
+@derive(Copy, Eq, Hash, Show)
+pub enum QuickShapePreset {
+    Rect
+    RoundedRect
+    Ellipse
+    Line
+}
+
+pub fn QuickShapePreset.id_prefix(p: QuickShapePreset) -> str {
+    match p {
+        .Rect => "shape-rect"
+        .RoundedRect => "shape-rounded"
+        .Ellipse => "shape-ellipse"
+        .Line => "shape-line"
+    }
+}
+
+pub fn QuickShapePreset.title_key(p: QuickShapePreset) -> str {
+    match p {
+        .Rect => "cmd-shape-insert-rect-title"
+        .RoundedRect => "cmd-shape-insert-rounded-rect-title"
+        .Ellipse => "cmd-shape-insert-ellipse-title"
+        .Line => "cmd-shape-insert-line-title"
+    }
+}
+
+/// Stacking-order movement direction in the visual (front-to-back) Layer tree.
+@derive(Copy, Eq, Hash, Show)
+pub enum LayerReorderDirection {
+    /// Bring forward / higher in visual stacking order (`doc_index + 1` in `Page.layers`).
+    Up
+    /// Send backward / lower in visual stacking order (`doc_index - 1` in `Page.layers`).
+    Down
+}
+
+/// Read-only view model for a single `Layer` rendered inside a static `Page` group.
+@derive(Eq, Show)
+pub struct LayerTreeEntry {
+    pub composition_id: str
+    pub page_id: str
+    pub layer_id: str
+    pub name: str
+    pub kind: LayerNodeKind
+    pub visible: bool
+    pub locked: bool
+    pub is_selected: bool
+    /// 0-based back-to-front painter's index inside `Page.layers`.
+    pub doc_index: u64
+    /// 0-based top-to-bottom visual stacking rank (`0` = frontmost layer).
+    pub stacking_rank: u64
+    /// Tree nesting depth under its parent `Page` container (`1`).
+    pub depth: u64
+    pub can_move_up: bool
+    pub can_move_down: bool
+}
+
+/// Read-only view model for a collapsible `Page` container node inside a static Composition.
+@derive(Eq, Show)
+pub struct LayerPageGroup {
+    pub composition_id: str
+    pub page_id: str
+    pub name: str
+    pub is_active_page: bool
+    pub is_collapsed: bool
+    pub total_layer_count: u64
+    /// Layers ordered front-to-back (`stacking_rank` 0..N).
+    pub layers: Vec<LayerTreeEntry>
+}
+
+/// Returns visible child `LayerTreeEntry` nodes, or an empty vector when collapsed.
+pub fn LayerPageGroup.visible_layers(g: LayerPageGroup) -> Vec<LayerTreeEntry> {
+    if g.is_collapsed { [] } else { g.layers.clone() }
+}
+
+/// Read-only view model for a `zonda.doc.Clip` nested inside a timed `zonda.doc.Track`.
+@derive(Eq, Show)
+pub struct TimedClipNode {
+    pub track_id: str
+    pub clip_id: str
+    pub name: str
+    pub is_selected: bool
+    pub depth: u64
+}
+
+/// Read-only view model for a collapsible `zonda.doc.Track` inside a timed Composition.
+@derive(Eq, Show)
+pub struct TimedTrackGroup {
+    pub track_id: str
+    pub name: str
+    pub kind: zonda.doc.TrackKind
+    pub visible: bool
+    pub is_collapsed: bool
+    pub clips: Vec<TimedClipNode>
+}
+
+/// Hierarchical contents of the active `Composition` rendered in the Layers sidebar.
+@derive(Eq, Show)
+pub enum CompositionLayerHierarchy {
+    Static { pages: Vec<LayerPageGroup> }
+    Timed { tracks: Vec<TimedTrackGroup> }
+}
+
+/// Complete read-only Layers tree projection for the active `Composition`.
+@derive(Eq, Show)
+pub struct ActiveCompositionLayerTree {
+    pub composition_id: str
+    pub composition_name: str
+    pub total_layer_count: u64
+    pub hierarchy: CompositionLayerHierarchy
+}
+
+/// Structured validation errors returned when constructing Layer sidebar Transactions.
+@derive(Eq, Show)
+pub enum LayerTreeActionError {
+    CompositionNotFound { id: str }
+    CompositionNotStatic { id: str }
+    PageNotFound { composition_id: str, page_id: str }
+    LayerNotFound { composition_id: str, page_id: str, layer_id: str }
+    LayerLocked { layer_id: str }
+    ReorderOutOfBounds { layer_id: str, direction: LayerReorderDirection }
+    Protocol { reason: str }
+}
+
+pub fn LayerTreeActionError.message(err: LayerTreeActionError) -> str {
+    match err {
+        .CompositionNotFound { id } => "composition `$id` not found in project"
+        .CompositionNotStatic { id } => "composition `$id` is not a static composition"
+        .PageNotFound { composition_id, page_id } => "page `$page_id` not found in composition `$composition_id`"
+        .LayerNotFound { composition_id, page_id, layer_id } => "layer `$layer_id` not found on page `$page_id` in composition `$composition_id`"
+        .LayerLocked { layer_id } => "layer `$layer_id` is locked and cannot be reordered"
+        .ReorderOutOfBounds { layer_id, direction } => "layer `$layer_id` cannot move $direction beyond stacking bounds"
+        .Protocol { reason } => "failed to construct valid protocol transaction: $reason"
+    }
+}
+
+/// Maps a `LayerTreeActionError` into a localized Fluent string for UI error surfaces.
+pub fn localize_layer_tree_action_error(
+    catalog: zonda.i18n.Catalog,
+    err: LayerTreeActionError,
+) -> str {
+    match err {
+        .CompositionNotFound { id } => {
+            let args = zonda.i18n.Args.new()
+            args.text("id", id)
+            catalog.format_key("layers-err-composition-not-found", args)
+        }
+        .CompositionNotStatic { id } => {
+            let args = zonda.i18n.Args.new()
+            args.text("id", id)
+            catalog.format_key("layers-err-composition-not-static", args)
+        }
+        .PageNotFound { composition_id, page_id } => {
+            let args = zonda.i18n.Args.new()
+            args.text("compId", composition_id)
+            args.text("pageId", page_id)
+            catalog.format_key("layers-err-page-not-found", args)
+        }
+        .LayerNotFound { composition_id, page_id, layer_id } => {
+            let args = zonda.i18n.Args.new()
+            args.text("compId", composition_id)
+            args.text("pageId", page_id)
+            args.text("layerId", layer_id)
+            catalog.format_key("layers-err-layer-not-found", args)
+        }
+        .LayerLocked { layer_id } => {
+            let args = zonda.i18n.Args.new()
+            args.text("id", layer_id)
+            catalog.format_key("layers-err-layer-locked", args)
+        }
+        .ReorderOutOfBounds { layer_id, .. } => {
+            let args = zonda.i18n.Args.new()
+            args.text("id", layer_id)
+            catalog.format_key("layers-err-reorder-bounds", args)
+        }
+        .Protocol { reason } => {
+            let args = zonda.i18n.Args.new()
+            args.text("reason", reason)
+            catalog.format_key("layers-err-protocol", args)
+        }
+    }
+}
+
+/// Pure UI state tracking collapsed Page/Track container nodes in the Layers sidebar.
+@derive(Eq, Show)
+pub struct LayersPanelState {
+    priv collapsed_containers: Set<str> = Set.new()
+}
+
+pub fn LayersPanelState.new() -> LayersPanelState {
+    LayersPanelState { collapsed_containers: Set.new() }
+}
+
+/// Returns `true` if `container_id` (Page or Track ID) is currently collapsed.
+pub fn LayersPanelState.is_collapsed(s: LayersPanelState, container_id: str) -> bool {
+    s.collapsed_containers.contains(container_id)
+}
+
+/// Toggles collapse state for `container_id`, returning the new `is_collapsed` value.
+pub fn LayersPanelState.toggle_collapsed(mut s: LayersPanelState, container_id: str) -> bool {
+    let next = !s.is_collapsed(container_id)
+    s.set_collapsed(container_id, next)
+    next
+}
+
+/// Explicitly sets collapse state for `container_id`.
+pub fn LayersPanelState.set_collapsed(mut s: LayersPanelState, container_id: str, collapsed: bool) {
+    if collapsed {
+        let _ = s.collapsed_containers.insert(container_id.clone())
+    } else {
+        let _ = s.collapsed_containers.remove(container_id)
+    }
+}
+
+/// Prunes stale collapsed container IDs that no longer exist in the active Composition.
+pub fn LayersPanelState.reconcile_with_project(
+    mut s: LayersPanelState,
+    project: zonda.doc.Project,
+    active_composition_id: Option<str>,
+) {
+    let .Some(comp_id) = active_composition_id else {
+        s.collapsed_containers.clear()
+        return
+    }
+    let .Some(comp) = project.compositions.get_view(comp_id) else {
+        s.collapsed_containers.clear()
+        return
+    }
+
+    let valid_ids: Set<str> = Set.new()
+    match comp.body {
+        .Static { pages } => {
+            for p in pages {
+                let _ = valid_ids.insert(p.id.clone())
+            }
+        }
+        .Timed { timeline } => {
+            for tr in timeline.tracks {
+                let _ = valid_ids.insert(tr.id.clone())
+            }
+        }
+    }
+
+    let kept: Set<str> = Set.new()
+    for id in s.collapsed_containers.items_view() {
+        if valid_ids.contains(id) {
+            let _ = kept.insert(id.clone())
+        }
+    }
+    s.collapsed_containers = move kept
+}
+
+/// Clears all transient collapse state (e.g. when switching Projects or Deliverables).
+pub fn LayersPanelState.reset(mut s: LayersPanelState) {
+    s.collapsed_containers.clear()
+}
+
+/// Resolves the active `Composition` ID using the canonical precedence from Rust
+/// (`brand_presets::resolve_active_composition_id`):
+/// 1. `selected_deliverable_id`'s composition (if present in `project.compositions`)
+/// 2. `selected_composition_id` (if present in `project.compositions`)
+/// 3. First deliverable (in sorted ID order) whose composition exists in `project.compositions`
+/// 4. First composition in `project.compositions` (in sorted ID order)
+pub fn resolve_active_composition_id(
+    project: zonda.doc.Project,
+    selected_deliverable_id: Option<str>,
+    selected_composition_id: Option<str>,
+) -> Option<str> {
+    if selected_deliverable_id is .Some(deliv_id)
+        && project.deliverables.get_view(deliv_id) is .Some(deliv)
+        && project.compositions.contains(deliv.composition_id)
+    {
+        return .Some(deliv.composition_id.clone())
+    }
+    if selected_composition_id is .Some(cid) && project.compositions.contains(cid) {
+        return .Some(cid.clone())
+    }
+    let deliv_ids = project.deliverables.keys()
+    deliv_ids.sort()
+    for deliv_id in deliv_ids {
+        if project.deliverables.get_view(deliv_id) is .Some(deliv)
+            && project.compositions.contains(deliv.composition_id)
+        {
+            return .Some(deliv.composition_id.clone())
+        }
+    }
+    let comp_ids = project.compositions.keys()
+    comp_ids.sort()
+    if !comp_ids.is_empty() {
+        return .Some(comp_ids[0].clone())
+    }
+    .None
+}
+
+/// Projects the active `Composition`'s hierarchical Layer (or timed Track/Clip) tree in
+/// front-to-back visual stacking order.
+pub fn build_active_composition_layer_tree(
+    project: zonda.doc.Project,
+    selected_deliverable_id: Option<str>,
+    selected_composition_id: Option<str>,
+    selected_page_id: Option<str>,
+    selected_layer_id: Option<str>,
+    panel_state: LayersPanelState,
+) -> Option<ActiveCompositionLayerTree> {
+    let .Some(comp_id) = resolve_active_composition_id(project, selected_deliverable_id, selected_composition_id) else {
+        return .None
+    }
+    let .Some(comp) = project.compositions.get_view(comp_id) else {
+        return .None
+    }
+
+    match comp.body {
+        .Static { pages } => {
+            let active_page_id: Option<str> = .None
+            if selected_page_id is .Some(pid) {
+                for p in pages {
+                    if p.id == pid {
+                        active_page_id = .Some(p.id.clone())
+                        break
+                    }
+                }
+            }
+            if active_page_id is .None && !pages.is_empty() {
+                active_page_id = .Some(pages[0].id.clone())
+            }
+
+            let total_layer_count: u64 = 0
+            let page_groups: Vec<LayerPageGroup> = Vec.with_capacity(pages.len())
+
+            for page in pages {
+                let is_active_page = active_page_id == .Some(page.id.clone())
+                let is_collapsed = panel_state.is_collapsed(page.id)
+                let layer_len = page.layers.len()
+                total_layer_count = saturating_add_u64(total_layer_count, layer_len)
+
+                let entries: Vec<LayerTreeEntry> = Vec.with_capacity(layer_len)
+                for stacking_rank in 0u64..layer_len {
+                    let doc_index = layer_len - 1u64 - stacking_rank
+                    let layer = page.layers[doc_index]
+                    let kind = match layer.content {
+                        .Image { .. } => LayerNodeKind.Image
+                        .Text { .. } => LayerNodeKind.Text
+                        .Shape(_) => LayerNodeKind.Shape
+                    }
+                    let can_move_up = !layer.locked && saturating_add_u64(doc_index, 1u64) < layer_len
+                    let can_move_down = !layer.locked && doc_index > 0u64
+
+                    entries.push(LayerTreeEntry {
+                        composition_id: comp.id.clone()
+                        page_id: page.id.clone()
+                        layer_id: layer.id.clone()
+                        name: layer.name.clone()
+                        kind
+                        visible: layer.visible
+                        locked: layer.locked
+                        is_selected: is_active_page && selected_layer_id == .Some(layer.id.clone())
+                        doc_index
+                        stacking_rank
+                        depth: 1u64
+                        can_move_up
+                        can_move_down
+                    })
+                }
+
+                page_groups.push(LayerPageGroup {
+                    composition_id: comp.id.clone()
+                    page_id: page.id.clone()
+                    name: page.name.clone()
+                    is_active_page
+                    is_collapsed
+                    total_layer_count: layer_len
+                    layers: move entries
+                })
+            }
+
+            .Some(ActiveCompositionLayerTree {
+                composition_id: comp.id.clone()
+                composition_name: comp.name.clone()
+                total_layer_count
+                hierarchy: .Static { pages: move page_groups }
+            })
+        }
+        .Timed { timeline } => {
+            let total_layer_count: u64 = 0
+            let track_groups: Vec<TimedTrackGroup> = Vec.with_capacity(timeline.tracks.len())
+
+            for track in timeline.tracks {
+                let is_collapsed = panel_state.is_collapsed(track.id)
+                total_layer_count = saturating_add_u64(total_layer_count, track.clips.len())
+
+                let clips: Vec<TimedClipNode> = Vec.with_capacity(track.clips.len())
+                for clip in track.clips {
+                    clips.push(TimedClipNode {
+                        track_id: track.id.clone()
+                        clip_id: clip.id.clone()
+                        name: clip.name.clone()
+                        is_selected: selected_layer_id == .Some(clip.id.clone())
+                        depth: 1u64
+                    })
+                }
+
+                track_groups.push(TimedTrackGroup {
+                    track_id: track.id.clone()
+                    name: track.name.clone()
+                    kind: track.kind
+                    visible: track.visible
+                    is_collapsed
+                    clips: move clips
+                })
+            }
+
+            .Some(ActiveCompositionLayerTree {
+                composition_id: comp.id.clone()
+                composition_name: comp.name.clone()
+                total_layer_count
+                hierarchy: .Timed { tracks: move track_groups }
+            })
+        }
+    }
+}
+
+/// Returns `true` when `layer` can be selected on the canvas: visible, unlocked, and finite transform
+/// (matching `CanvasManipulationState::select_layer`).
+pub fn is_layer_selectable_on_canvas(layer: zonda.doc.Layer) -> bool {
+    layer.visible && !layer.locked && (try layer.transform.validate()) is .Ok(_)
+}
+
+/// Validates and selects a static layer on `page`, returning `.Some(layer_id)` if visible, unlocked,
+/// and carrying a finite transform, or `.None` otherwise (clearing any prior selection).
+pub fn select_static_layer_on_page(page: zonda.doc.Page, layer_id: str) -> Option<str> {
+    for layer in page.layers {
+        if layer.id == layer_id {
+            if is_layer_selectable_on_canvas(layer) {
+                return .Some(layer_id.clone())
+            }
+            return .None
+        }
+    }
+    .None
+}
+
+/// Identifies a single static `Layer` inside a `Page` of a `Composition`.
+@derive(Eq, Show)
+pub struct LayerTarget {
+    pub composition_id: str
+    pub page_id: str
+    pub layer_id: str
+}
+
+/// Runtime matte-segment availability for background removal on the selected Image layer.
+@derive(Copy, Eq, Show)
+pub struct MatteSegmentStatus {
+    pub has_tool: bool
+    pub job_active: bool
+}
+
+/// Resolved target for removing the background of the currently selected static Image layer
+/// (`shell.rs: trigger_remove_background_for_selected_layer`).
+@derive(Eq, Show)
+pub struct RemoveBackgroundTarget {
+    pub composition_id: str
+    pub page_id: str
+    pub layer_id: str
+    pub media_id: str
+}
+
+/// Resolves whether the selected static layer can initiate background removal, returning either
+/// `.Ok(RemoveBackgroundTarget)` or `.Err(fluent_hint_key)` matching Rust
+/// `ShellState::trigger_remove_background_for_selected_layer` branch-for-branch.
+pub fn resolve_remove_background_target(
+    status: MatteSegmentStatus,
+    selected_layer_id: Option<str>,
+    project: Option<zonda.doc.Project>,
+    selected_deliverable_id: Option<str>,
+    selected_composition_id: Option<str>,
+    selected_page_id: Option<str>,
+) -> Result<RemoveBackgroundTarget, str> {
+    if !status.has_tool {
+        return .Err("matte-segment-setup-hint")
+    }
+    if status.job_active {
+        return .Err("matte-segment-running-hint")
+    }
+    let .Some(sel_id) = selected_layer_id else {
+        return .Err("matte-segment-select-image-hint")
+    }
+    let .Some(proj) = project else {
+        return .Err("matte-segment-select-image-hint")
+    }
+    let .Some(comp_id) = resolve_active_composition_id(proj, selected_deliverable_id, selected_composition_id) else {
+        return .Err("matte-segment-select-image-hint")
+    }
+    let .Some(comp) = proj.compositions.get_view(comp_id) else {
+        return .Err("matte-segment-select-image-hint")
+    }
+    let .Static { pages } = comp.body else {
+        return .Err("matte-segment-select-image-hint")
+    }
+    if pages.is_empty() {
+        return .Err("matte-segment-select-image-hint")
+    }
+    let page_idx: u64 = 0
+    if selected_page_id is .Some(pid) {
+        for i in 0..pages.len() {
+            if pages[i].id == pid {
+                page_idx = i
+                break
+            }
+        }
+    }
+    let page = pages[page_idx]
+    for layer in page.layers {
+        if layer.id == sel_id {
+            match layer.content {
+                .Image { media_id } => {
+                    if layer.locked {
+                        return .Err("inspector-layer-locked-hint")
+                    }
+                    return .Ok(RemoveBackgroundTarget {
+                        composition_id: comp_id
+                        page_id: page.id.clone()
+                        layer_id: layer.id.clone()
+                        media_id: media_id.clone()
+                    })
+                }
+                _ => return .Err("matte-segment-select-image-hint")
+            }
+        }
+    }
+    .Err("matte-segment-select-image-hint")
+}
+
+/// Builds an atomic, undoable `Transaction` toggling a `Layer`'s visibility flag.
+pub fn build_toggle_layer_visibility_transaction(
+    project: zonda.doc.Project,
+    target: LayerTarget,
+    tx_label: str,
+) -> zonda.proto.Transaction fails { LayerTreeActionError } {
+    let (_, _, layer) = find_static_layer(project, target)?
+    single_tx(
+        tx_label,
+        zonda.proto.Command.SetLayerVisibility {
+            composition_id: target.composition_id.clone()
+            page_id: target.page_id.clone()
+            layer_id: target.layer_id.clone()
+            visible: !layer.visible
+        },
+    )?
+}
+
+/// Builds an atomic, undoable `Transaction` toggling a `Layer`'s lock state.
+pub fn build_toggle_layer_lock_transaction(
+    project: zonda.doc.Project,
+    target: LayerTarget,
+    tx_label: str,
+) -> zonda.proto.Transaction fails { LayerTreeActionError } {
+    let (_, _, layer) = find_static_layer(project, target)?
+    single_tx(
+        tx_label,
+        zonda.proto.Command.SetLayerLock {
+            composition_id: target.composition_id.clone()
+            page_id: target.page_id.clone()
+            layer_id: target.layer_id.clone()
+            locked: !layer.locked
+        },
+    )?
+}
+
+/// Builds an atomic, undoable `Transaction` moving an unlocked `Layer` one step up (forward)
+/// or down (backward) in stacking order.
+pub fn build_reorder_layer_transaction(
+    project: zonda.doc.Project,
+    target: LayerTarget,
+    direction: LayerReorderDirection,
+    tx_label: str,
+) -> zonda.proto.Transaction fails { LayerTreeActionError } {
+    let (page, from_index, layer) = find_static_layer(project, target)?
+    if layer.locked {
+        fail .LayerLocked { layer_id: target.layer_id.clone() }
+    }
+
+    let to_index: u64 = match direction {
+        .Up => {
+            let next = saturating_add_u64(from_index, 1u64)
+            if next >= page.layers.len() {
+                fail .ReorderOutOfBounds { layer_id: target.layer_id.clone(), direction }
+            }
+            next
+        }
+        .Down => {
+            if from_index == 0u64 {
+                fail .ReorderOutOfBounds { layer_id: target.layer_id.clone(), direction }
+            }
+            from_index - 1u64
+        }
+    }
+
+    build_reorder_layer_to_index_transaction(project, target, to_index, tx_label)?
+}
+
+/// Builds an atomic, undoable `Transaction` moving an unlocked `Layer` directly to `to_index`
+/// in the Page's back-to-front stacking order.
+pub fn build_reorder_layer_to_index_transaction(
+    project: zonda.doc.Project,
+    target: LayerTarget,
+    to_index: u64,
+    tx_label: str,
+) -> zonda.proto.Transaction fails { LayerTreeActionError } {
+    let (page, from_index, layer) = find_static_layer(project, target)?
+    if layer.locked {
+        fail .LayerLocked { layer_id: target.layer_id.clone() }
+    }
+
+    if to_index >= page.layers.len() || to_index == from_index {
+        let direction: LayerReorderDirection = if to_index >= from_index { .Up } else { .Down }
+        fail .ReorderOutOfBounds { layer_id: target.layer_id.clone(), direction }
+    }
+
+    single_tx(
+        tx_label,
+        zonda.proto.Command.ReorderLayer {
+            composition_id: target.composition_id.clone()
+            page_id: target.page_id.clone()
+            layer_id: target.layer_id.clone()
+            to_index
+        },
+    )?
+}
+
+priv fn build_quick_shape_for_canvas(
+    preset: QuickShapePreset,
+    canvas_width: u32,
+    canvas_height: u32,
+) -> (zonda.doc.ShapeLayer, zonda.doc.Transform2D) {
+    let pw = std.num.max<f32>(canvas_width.to_f32(), 1.0f32)
+    let ph = std.num.max<f32>(canvas_height.to_f32(), 1.0f32)
+
+    let max_rect_w = std.num.min<f32>(pw, 360.0f32)
+    let rect_w = std.num.min<f32>(
+        std.f32.round(std.num.max<f32>(std.f32.clamp(pw * 0.42f32, std.num.min<f32>(32.0f32, max_rect_w), max_rect_w), 1.0f32)),
+        pw,
+    )
+    let max_rect_h = std.num.min<f32>(ph, 240.0f32)
+    let rect_h = std.num.min<f32>(
+        std.f32.round(std.num.max<f32>(std.f32.clamp(ph * 0.30f32, std.num.min<f32>(24.0f32, max_rect_h), max_rect_h), 1.0f32)),
+        ph,
+    )
+
+    let min_dim = std.num.min<f32>(pw, ph)
+    let max_circle_d = std.num.min<f32>(min_dim, 200.0f32)
+    let circle_d = std.num.min<f32>(
+        std.f32.round(std.num.max<f32>(std.f32.clamp(min_dim * 0.30f32, std.num.min<f32>(24.0f32, max_circle_d), max_circle_d), 1.0f32)),
+        min_dim,
+    )
+
+    let max_line_len = std.num.min<f32>(pw, 420.0f32)
+    let line_len = std.num.min<f32>(
+        std.f32.round(std.num.max<f32>(std.f32.clamp(pw * 0.48f32, std.num.min<f32>(32.0f32, max_line_len), max_line_len), 1.0f32)),
+        pw,
+    )
+
+    let min_rect = std.num.min<f32>(rect_w, rect_h)
+    let max_corner = 0.5f32 * min_rect
+    let corner_radius = std.f32.clamp(
+        std.f32.floor(std.num.min<f32>(min_rect * 0.18f32, 24.0f32)),
+        0.0f32,
+        max_corner,
+    )
+
+    let shape = match preset {
+        .Rect => zonda.doc.ShapeLayer {
+            geometry: .Rect { width: rect_w, height: rect_h, corner_radius: 0.0f32 }
+            fill: .Solid(zonda.doc.ColorRgba.from_u8(231u8, 164u8, 59u8, 255u8))
+            stroke: .None
+        }
+        .RoundedRect => zonda.doc.ShapeLayer {
+            geometry: .Rect { width: rect_w, height: rect_h, corner_radius }
+            fill: .Solid(zonda.doc.ColorRgba.from_u8(59u8, 130u8, 246u8, 255u8))
+            stroke: .Some(zonda.doc.ShapeStroke {
+                color: zonda.doc.ColorRgba.from_u8(245u8, 245u8, 250u8, 255u8)
+                width: 2.0f32
+            })
+        }
+        .Ellipse => zonda.doc.ShapeLayer {
+            geometry: .Ellipse { width: circle_d, height: circle_d }
+            fill: .Solid(zonda.doc.ColorRgba.from_u8(140u8, 184u8, 197u8, 255u8))
+            stroke: .None
+        }
+        .Line => zonda.doc.ShapeLayer {
+            geometry: .Line { x2: line_len, y2: 0.0f32 }
+            fill: .None
+            stroke: .Some(zonda.doc.ShapeStroke {
+                color: zonda.doc.ColorRgba.from_u8(250u8, 220u8, 90u8, 255u8)
+                width: 4.0f32
+            })
+        }
+    }
+
+    let transform = zonda.doc.Transform2D {
+        x: std.f32.round(pw * 0.5f32)
+        y: std.f32.round(ph * 0.5f32)
+        scale_x: 1.0f32
+        scale_y: 1.0f32
+        rotation_deg: 0.0f32
+    }
+
+    (move shape, transform)
+}
+
+/// Builds an atomic, undoable `Transaction` inserting a centered quick-preset Shape `Layer`
+/// onto a static `Page`.
+pub fn build_insert_shape_layer_transaction(
+    project: zonda.doc.Project,
+    composition_id: str,
+    page_id: str,
+    preset: QuickShapePreset,
+    layer_name: str,
+    tx_label: str,
+) -> zonda.proto.Transaction fails { LayerTreeActionError } {
+    let .Some(comp) = project.compositions.get_view(composition_id) else {
+        fail .CompositionNotFound { id: composition_id.clone() }
+    }
+    let .Static { pages } = comp.body else {
+        fail .CompositionNotStatic { id: composition_id.clone() }
+    }
+    let found_page: Option<zonda.doc.Page> = .None
+    for p in pages {
+        if p.id == page_id {
+            found_page = .Some(p.clone())
+            break
+        }
+    }
+    let .Some(page) = found_page else {
+        fail .PageNotFound { composition_id: composition_id.clone(), page_id: page_id.clone() }
+    }
+
+    let prefix = preset.id_prefix()
+    let seq: u64 = 1
+    let layer_id = loop {
+        let candidate = "$prefix-$seq"
+        let exists = for l in page.layers {
+            if l.id == candidate { break true }
+        } else {
+            false
+        }
+        if !exists { break candidate }
+        seq = saturating_add_u64(seq, 1u64)
+    }
+
+    let (shape, transform) = build_quick_shape_for_canvas(preset, page.width, page.height)
+
+    single_tx(
+        tx_label,
+        zonda.proto.Command.AddShapeLayer {
+            composition_id: composition_id.clone()
+            page_id: page_id.clone()
+            layer_id
+            name: layer_name.clone()
+            visible: true
+            locked: false
+            opacity: 1.0f32
+            transform
+            shape: move shape
+            index: .None
+        },
+    )?
+}
+
+/// Builds an atomic, undoable `Transaction` inserting a centered quick-preset `TimedShapeLayer`
+/// onto a timed `Composition` at `playhead`.
+pub fn build_insert_timed_shape_transaction(
+    project: zonda.doc.Project,
+    composition_id: str,
+    preset: QuickShapePreset,
+    playhead: zonda.time.Ticks,
+    layer_name: str,
+    tx_label: str,
+) -> zonda.proto.Transaction fails { LayerTreeActionError } {
+    let .Some(comp) = project.compositions.get_view(composition_id) else {
+        fail .CompositionNotFound { id: composition_id.clone() }
+    }
+    let .Timed { timeline } = comp.body else {
+        fail .Protocol { reason: "composition `$composition_id` is not a timed composition" }
+    }
+    if timeline.duration <= zonda.time.ZERO {
+        fail .Protocol { reason: "timed composition duration must be strictly positive" }
+    }
+
+    let existing = project.timed_shapes_for(composition_id)
+    let prefix = preset.id_prefix()
+    let seq: u64 = 1
+    let shape_id = loop {
+        let candidate = "timed-$prefix-$seq"
+        let found = for s in existing {
+            if s.id == candidate { break true }
+        } else {
+            false
+        }
+        if !found { break candidate }
+        seq = saturating_add_u64(seq, 1u64)
+    }
+
+    let default_span = zonda.time.Ticks.new(3i64 * zonda.time.TICKS_PER_SECOND)
+    let clamped_playhead = if playhead < zonda.time.ZERO { zonda.time.ZERO } else { playhead }
+    let (timeline_in, duration) = if clamped_playhead < timeline.duration {
+        let sub = try timeline.duration.checked_sub(clamped_playhead)
+        let remaining = match sub {
+            .Ok(v) => v
+            .Err(_) => timeline.duration
+        }
+        let dur = if remaining < default_span { remaining } else { default_span }
+        (clamped_playhead, dur)
+    } else {
+        let dur = if timeline.duration < default_span { timeline.duration } else { default_span }
+        (zonda.time.ZERO, dur)
+    }
+
+    let (shape, transform) = build_quick_shape_for_canvas(preset, timeline.width, timeline.height)
+    let shape_layer = zonda.doc.TimedShapeLayer {
+        id: shape_id
+        name: layer_name.clone()
+        timeline_in
+        duration
+        visible: true
+        locked: false
+        opacity: 1.0f32
+        transform
+        shape: move shape
+        fill_variable: .None
+        stroke_variable: .None
+    }
+
+    single_tx(
+        tx_label,
+        zonda.proto.Command.AddTimedShape {
+            composition_id: composition_id.clone()
+            shape_layer: move shape_layer
+            index: .None
+        },
+    )?
+}
+
+/// Deterministic element key for a Page group container (`layer-page-group-{page}`).
+pub fn layer_page_group_key(page_id: str) -> str {
+    "layer-page-group-${sanitize_segment(page_id)}"
+}
+
+/// Deterministic element key for a Page collapse/expand toggle (`btn-layer-page-toggle-{page}`).
+pub fn layer_page_toggle_key(page_id: str) -> str {
+    "btn-layer-page-toggle-${sanitize_segment(page_id)}"
+}
+
+/// Deterministic element key for a Page header row (`layer-page-header-{page}`).
+pub fn layer_page_header_key(page_id: str) -> str {
+    "layer-page-header-${sanitize_segment(page_id)}"
+}
+
+/// Deterministic element key for a Layer tree row (`layer-item-{page}-{layer}`).
+pub fn layer_item_key(page_id: str, layer_id: str) -> str {
+    "layer-item-${sanitize_segment(page_id)}-${sanitize_segment(layer_id)}"
+}
+
+/// Deterministic element key for a Layer name text node (`layer-name-{page}-{layer}`).
+pub fn layer_name_key(page_id: str, layer_id: str) -> str {
+    "layer-name-${sanitize_segment(page_id)}-${sanitize_segment(layer_id)}"
+}
+
+/// Deterministic element key for a Layer Move Up button (`btn-layer-move-up-{page}-{layer}`).
+pub fn layer_move_up_key(page_id: str, layer_id: str) -> str {
+    "btn-layer-move-up-${sanitize_segment(page_id)}-${sanitize_segment(layer_id)}"
+}
+
+/// Deterministic element key for a Layer Move Down button (`btn-layer-move-down-{page}-{layer}`).
+pub fn layer_move_down_key(page_id: str, layer_id: str) -> str {
+    "btn-layer-move-down-${sanitize_segment(page_id)}-${sanitize_segment(layer_id)}"
+}
+
+/// Deterministic element key for a Layer visibility (eye) button (`btn-layer-visibility-{page}-{layer}`).
+pub fn layer_visibility_key(page_id: str, layer_id: str) -> str {
+    "btn-layer-visibility-${sanitize_segment(page_id)}-${sanitize_segment(layer_id)}"
+}
+
+/// Deterministic element key for a Layer lock toggle button (`btn-layer-lock-{page}-{layer}`).
+pub fn layer_lock_key(page_id: str, layer_id: str) -> str {
+    "btn-layer-lock-${sanitize_segment(page_id)}-${sanitize_segment(layer_id)}"
+}
+
+pub fn layer_track_group_key(track_id: str) -> str {
+    "layer-track-group-${sanitize_segment(track_id)}"
+}
+
+pub fn layer_track_toggle_key(track_id: str) -> str {
+    "btn-layer-track-toggle-${sanitize_segment(track_id)}"
+}
+
+pub fn layer_clip_item_key(track_id: str, clip_id: str) -> str {
+    "layer-clip-item-${sanitize_segment(track_id)}-${sanitize_segment(clip_id)}"
+}
+
+/// Sanitizes an arbitrary identifier into a stable lowercase element key segment.
+pub fn sanitize_segment(raw: str) -> str {
+    let out: Vec<u8> = []
+    let prev_dot = false
+    let at: u64 = 0
+    while at < raw.len() {
+        let decoded = std.text.decode_char(raw, at)
+        at += decoded.len
+        let cp: u32 = decoded.c
+        let lower: u32 = if cp >= 65u32 && cp <= 90u32 { cp + 32u32 } else { cp }
+        if (lower >= 97u32 && lower <= 122u32)
+            || (lower >= 48u32 && lower <= 57u32)
+            || lower == 95u32
+            || lower == 45u32
+        {
+            out.push(lower.to_u8())
+            prev_dot = false
+        } else if lower == 46u32 {
+            if !prev_dot {
+                out.push(46u8)
+                prev_dot = true
+            }
+        } else {
+            out.push(45u8)
+            prev_dot = false
+        }
+    }
+    let text = std.text.from_utf8_lossy(out)
+    let start: u64 = 0
+    let end = text.len()
+    while start < end && text.byte(start) == '.' { start += 1 }
+    while end > start && text.byte(end - 1) == '.' { end -= 1 }
+    if start >= end { "node" } else { "${text[start..end]}" }
+}
+
+priv fn find_static_layer(
+    project: zonda.doc.Project,
+    target: LayerTarget,
+) -> (zonda.doc.Page, u64, zonda.doc.Layer) fails { LayerTreeActionError } {
+    let .Some(comp) = project.compositions.get_view(target.composition_id) else {
+        fail .CompositionNotFound { id: target.composition_id.clone() }
+    }
+    let .Static { pages } = comp.body else {
+        fail .CompositionNotStatic { id: target.composition_id.clone() }
+    }
+    for p in pages {
+        if p.id == target.page_id {
+            for i in 0..p.layers.len() {
+                if p.layers[i].id == target.layer_id {
+                    return (p.clone(), i, p.layers[i].clone())
+                }
+            }
+            fail .LayerNotFound {
+                composition_id: target.composition_id.clone()
+                page_id: target.page_id.clone()
+                layer_id: target.layer_id.clone()
+            }
+        }
+    }
+    fail .PageNotFound {
+        composition_id: target.composition_id.clone()
+        page_id: target.page_id.clone()
+    }
+}
+
+priv fn single_tx(
+    tx_label: str,
+    move cmd: zonda.proto.Command,
+) -> zonda.proto.Transaction fails { LayerTreeActionError } {
+    let built = try zonda.proto.Transaction.single(tx_label, move cmd)
+    match move built {
+        .Ok(tx) => move tx
+        .Err(err) => fail .Protocol { reason: err.message() }
+    }
+}
+
+priv fn saturating_add_u64(a: u64, b: u64) -> u64 {
+    if a > std.u64.MAX - b { std.u64.MAX } else { a + b }
+}
