@@ -1,4 +1,5 @@
-// Replay dispatch for timeline, track, and clip diffs (Phase 1 working ops + E3 stubs).
+// Replay dispatch for timeline, track, and clip diffs (Phase 1 + Phase 2 E3),
+// ported from `crates/zonda-engine/src/bus.rs` (`apply_diff_op`) and `timeline.rs`.
 namespace zonda.engine
 
 pub fn replay_timeline_op(
@@ -6,6 +7,43 @@ pub fn replay_timeline_op(
     op: zonda.proto.DiffOp,
 ) fails { EngineError } {
     match op {
+        .TrackAdded { composition_id, index, track } => {
+            let timeline = try {
+                find_timeline(project, composition_id)?
+            } catch {
+                _ => fail .CorruptHistory { reason: "cannot replay TrackAdded: timed composition not found" },
+            }
+            try {
+                track.validate_with_transcripts(project.media, project.transcripts, timeline.duration)?
+            } catch {
+                e => fail .Doc(e),
+            }
+            if index > timeline.tracks.len() {
+                fail .CorruptHistory { reason: "cannot replay TrackAdded: insertion index out of bounds" }
+            }
+            for existing in timeline.tracks {
+                if existing.id == track.id {
+                    fail .CorruptHistory { reason: "cannot replay TrackAdded: track id already exists" }
+                }
+            }
+            let updated_timeline = insert_track_at(timeline, index, track.clone())
+            replace_timeline(mut project, composition_id, move updated_timeline)?
+        },
+        .TrackRemoved { composition_id, index, track_id } => {
+            let timeline = try {
+                find_timeline(project, composition_id)?
+            } catch {
+                _ => fail .CorruptHistory { reason: "cannot replay TrackRemoved: timed composition not found" },
+            }
+            if index >= timeline.tracks.len() {
+                fail .CorruptHistory { reason: "cannot replay TrackRemoved: index out of bounds" }
+            }
+            if timeline.tracks[index].id != track_id {
+                fail .CorruptHistory { reason: "cannot replay TrackRemoved: track id at index diverged" }
+            }
+            let updated_timeline = remove_track_at(timeline, index)
+            replace_timeline(mut project, composition_id, move updated_timeline)?
+        },
         .ClipTrimmed {
             composition_id,
             track_id,
@@ -64,6 +102,201 @@ pub fn replay_timeline_op(
             restored_duration,
             right_clip_id,
         )?,
+        .ClipMoved {
+            composition_id,
+            from_track_id,
+            from_index,
+            to_track_id,
+            to_index,
+            clip_id,
+            old_timeline_in,
+            new_timeline_in,
+        } => replay_clip_moved(
+            mut project,
+            composition_id,
+            from_track_id,
+            from_index,
+            to_track_id,
+            to_index,
+            clip_id,
+            old_timeline_in,
+            new_timeline_in,
+        )?,
+        .TimelineRippleApplied {
+            composition_id,
+            removed_range: _,
+            track_transitions,
+            audio_track_transitions,
+            timed_shape_transitions,
+        } => replay_timeline_ripple_applied(
+            mut project,
+            composition_id,
+            track_transitions,
+            audio_track_transitions,
+            timed_shape_transitions,
+        )?,
+        .ClipAdded { composition_id, track_id, index, clip } => {
+            let timeline = try {
+                find_timeline_ref(project, composition_id)?
+            } catch {
+                _ => fail .CorruptHistory { reason: "cannot replay ClipAdded: timed composition not found" },
+            }
+            let timeline_duration = timeline.duration
+            let track_idx = try {
+                find_track_index(timeline, track_id)?
+            } catch {
+                _ => fail .CorruptHistory { reason: "cannot replay ClipAdded: track not found" },
+            }
+            let track = timeline.tracks[track_idx].clone()
+            if composition_has_clip_id(project, composition_id, clip.id) {
+                fail .CorruptHistory { reason: "cannot replay ClipAdded: clip id already exists" }
+            }
+            let clip_range = try {
+                clip.validate_with_transcripts(
+                    project.media,
+                    project.transcripts,
+                    timeline_duration,
+                    track.kind,
+                )?
+            } catch {
+                e => fail .Doc(e),
+            }
+            for existing in track.clips {
+                let existing_range = try { existing.timeline_range()? } catch { e => fail .Doc(e) }
+                if existing_range.intersects(clip_range) {
+                    fail .CorruptHistory { reason: "cannot replay ClipAdded: clip overlaps existing clip" }
+                }
+            }
+            if index > track.clips.len() {
+                fail .CorruptHistory { reason: "cannot replay ClipAdded: insertion index out of bounds" }
+            }
+            let updated_clips = insert_clip_at(track.clips, index, clip.clone())
+            let updated_track = zonda.doc.Track {
+                id: track.id,
+                name: track.name,
+                kind: track.kind,
+                visible: track.visible,
+                clips: move updated_clips,
+            }
+            let updated_timeline = replace_track_at(timeline, track_idx, move updated_track)
+            replace_timeline(mut project, composition_id, move updated_timeline)?
+        },
+        .ClipUpdated { composition_id, track_id, clip_id, old_clip, new_clip } => {
+            let timeline = try {
+                find_timeline(project, composition_id)?
+            } catch {
+                _ => fail .CorruptHistory { reason: "cannot replay ClipUpdated: timed composition not found" },
+            }
+            let track_idx = try {
+                find_track_index(timeline, track_id)?
+            } catch {
+                _ => fail .CorruptHistory { reason: "cannot replay ClipUpdated: track not found" },
+            }
+            let track = timeline.tracks[track_idx].clone()
+            let clip_idx = try {
+                find_clip_index(track, clip_id)?
+            } catch {
+                _ => fail .CorruptHistory { reason: "cannot replay ClipUpdated: clip not found" },
+            }
+            if track.clips[clip_idx] != old_clip {
+                fail .CorruptHistory { reason: "cannot replay ClipUpdated: current clip state diverged" }
+            }
+            let updated_clips = replace_clip_at(track.clips, clip_idx, new_clip.clone())
+            let updated_track = zonda.doc.Track {
+                id: track.id,
+                name: track.name,
+                kind: track.kind,
+                visible: track.visible,
+                clips: move updated_clips,
+            }
+            let updated_timeline = replace_track_at(timeline, track_idx, move updated_track)
+            replace_timeline(mut project, composition_id, move updated_timeline)?
+        },
+        .ClipRemoved { composition_id, track_id, index, clip } => {
+            let timeline = try {
+                find_timeline(project, composition_id)?
+            } catch {
+                _ => fail .CorruptHistory { reason: "cannot replay ClipRemoved: timed composition not found" },
+            }
+            let track_idx = try {
+                find_track_index(timeline, track_id)?
+            } catch {
+                _ => fail .CorruptHistory { reason: "cannot replay ClipRemoved: track not found" },
+            }
+            let track = timeline.tracks[track_idx].clone()
+            if index >= track.clips.len() {
+                fail .CorruptHistory { reason: "cannot replay ClipRemoved: index out of bounds" }
+            }
+            if track.clips[index] != clip {
+                fail .CorruptHistory { reason: "cannot replay ClipRemoved: clip at index diverged" }
+            }
+            let updated_clips = remove_clip_at(track.clips, index)
+            let updated_track = zonda.doc.Track {
+                id: track.id,
+                name: track.name,
+                kind: track.kind,
+                visible: track.visible,
+                clips: move updated_clips,
+            }
+            let updated_timeline = replace_track_at(timeline, track_idx, move updated_track)
+            replace_timeline(mut project, composition_id, move updated_timeline)?
+        },
+        .TrackReordered { composition_id, track_id, from_index, to_index } => {
+            let timeline = try {
+                find_timeline(project, composition_id)?
+            } catch {
+                _ => fail .CorruptHistory { reason: "cannot replay TrackReordered: timed composition not found" },
+            }
+            let len = timeline.tracks.len()
+            if from_index >= len || to_index >= len {
+                fail .CorruptHistory { reason: "cannot replay TrackReordered: index out of bounds" }
+            }
+            if timeline.tracks[from_index].id != track_id {
+                fail .CorruptHistory { reason: "cannot replay TrackReordered: track id at source index diverged" }
+            }
+            let moved = timeline.tracks[from_index].clone()
+            let without = remove_track_at(timeline, from_index)
+            let updated_timeline = insert_track_at(without, to_index, move moved)
+            replace_timeline(mut project, composition_id, move updated_timeline)?
+        },
+        .TrackVisibilityChanged { composition_id, track_id, old_visible, new_visible } => {
+            let timeline = try {
+                find_timeline(project, composition_id)?
+            } catch {
+                _ => fail .CorruptHistory {
+                    reason: "cannot replay TrackVisibilityChanged: timed composition not found",
+                },
+            }
+            let track_idx = try {
+                find_track_index(timeline, track_id)?
+            } catch {
+                _ => fail .CorruptHistory { reason: "cannot replay TrackVisibilityChanged: track not found" },
+            }
+            let track = timeline.tracks[track_idx].clone()
+            if track.visible != old_visible {
+                fail .CorruptHistory { reason: "cannot replay TrackVisibilityChanged: visibility diverged" }
+            }
+            let updated_track = zonda.doc.Track {
+                id: track.id,
+                name: track.name,
+                kind: track.kind,
+                visible: new_visible,
+                clips: track.clips,
+            }
+            let updated_timeline = replace_track_at(timeline, track_idx, move updated_track)
+            replace_timeline(mut project, composition_id, move updated_timeline)?
+        },
+        .TimelineUpdated { composition_id, old_timeline, new_timeline } => {
+            let timeline = try {
+                find_timeline(project, composition_id)?
+            } catch {
+                _ => fail .CorruptHistory { reason: "cannot replay TimelineUpdated: timed composition not found" },
+            }
+            if timeline != old_timeline {
+                fail .CorruptHistory { reason: "cannot replay TimelineUpdated: current timeline diverged" }
+            }
+            replace_timeline(mut project, composition_id, new_timeline.clone())?
+        },
         other => fail .Unsupported {
             reason: "replay for timeline diff operation `${other.op_tag()}` is not yet implemented",
         },

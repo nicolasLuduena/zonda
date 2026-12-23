@@ -1,0 +1,739 @@
+// Typed `matte_segment` protocol models, validation, and canonical JSON codecs,
+// ported from `crates/zonda-proto/src/matte.rs`.
+namespace zonda.mask
+
+/// How a completed `matte_segment` cutout asset should be applied to the Project document.
+@derive(Copy, Eq, Show)
+pub enum MatteApplyMode {
+    /// Import the RGBA cutout PNG as a new Smart Media asset under `<project>/assets/` only.
+    ImportOnly
+    /// Atomically swap the target Image Layer's `media_id` to the new cutout while preserving `Transform2D`.
+    ReplaceLayerAsset
+    /// Atomically insert a new cutout Image Layer directly above the target Layer preserving `Transform2D`.
+    AddLayerAbove
+}
+
+pub fn MatteApplyMode.default() -> MatteApplyMode { .ImportOnly }
+
+pub fn MatteApplyMode.as_str(m: MatteApplyMode) -> str {
+    match m {
+        .ImportOnly => "import_only",
+        .ReplaceLayerAsset => "replace_layer_asset",
+        .AddLayerAbove => "add_layer_above",
+    }
+}
+
+/// Optional normalized foreground subject hint in `[0.0, 1.0]` image coordinates.
+@derive(Copy, Show)
+pub enum MatteForegroundHint {
+    /// Normalized foreground seed point `(x, y)` in `[0.0, 1.0]`.
+    Point { x: f64, y: f64 }
+    /// Normalized foreground bounding box with origin `(x, y)` in `[0.0, 1.0]`, positive size,
+    /// and `x + width <= 1.0`, `y + height <= 1.0`.
+    Box { x: f64, y: f64, width: f64, height: f64 }
+}
+
+impl std.Eq for MatteForegroundHint {
+    fn eq(a: MatteForegroundHint, b: MatteForegroundHint) -> bool {
+        match (a, b) {
+            (.Point { x: x1, y: y1 }, .Point { x: x2, y: y2 }) => x1 == x2 && y1 == y2,
+            (.Box { x: x1, y: y1, width: w1, height: h1 }, .Box { x: x2, y: y2, width: w2, height: h2 }) => {
+                x1 == x2 && y1 == y2 && w1 == w2 && h1 == h2
+            },
+            _ => false,
+        }
+    }
+}
+
+/// Validates finite normalized bounds for this foreground hint.
+pub fn MatteForegroundHint.validate(hint: MatteForegroundHint) fails { zonda.proto.ProtoError } {
+    match hint {
+        .Point { x, y } => {
+            validate_unit_coord(x, "foreground_hint.x")?
+            validate_unit_coord(y, "foreground_hint.y")?
+        },
+        .Box { x, y, width, height } => {
+            validate_unit_coord(x, "foreground_hint.x")?
+            validate_unit_coord(y, "foreground_hint.y")?
+            if !is_finite_f64(width) || width <= 0.0f64 || width > 1.0f64 {
+                fail .InvalidField {
+                    field: "foreground_hint.width",
+                    reason: "width must be finite and within (0.0, 1.0]",
+                }
+            }
+            if !is_finite_f64(height) || height <= 0.0f64 || height > 1.0f64 {
+                fail .InvalidField {
+                    field: "foreground_hint.height",
+                    reason: "height must be finite and within (0.0, 1.0]",
+                }
+            }
+            if width > 1.0f64 - x || x > 1.0f64 - width {
+                fail .InvalidField {
+                    field: "foreground_hint.width",
+                    reason: "x + width must not exceed 1.0",
+                }
+            }
+            if height > 1.0f64 - y || y > 1.0f64 - height {
+                fail .InvalidField {
+                    field: "foreground_hint.height",
+                    reason: "y + height must not exceed 1.0",
+                }
+            }
+        },
+    }
+}
+
+priv fn validate_unit_coord(value: f64, field: str) fails { zonda.proto.ProtoError } {
+    if !is_finite_f64(value) || value < 0.0f64 || value > 1.0f64 {
+        fail .InvalidField {
+            field: field.clone(),
+            reason: "normalized coordinate must be finite and within [0.0, 1.0]",
+        }
+    }
+}
+
+priv fn validate_matte_identifier(id: str, field: str) fails { zonda.proto.ProtoError } {
+    try { zonda.doc.validate_identifier(id, field)? } catch { e => fail .Doc(e) }
+    if id.contains("..") {
+        fail .InvalidField {
+            field: field.clone(),
+            reason: "identifier cannot contain parent-directory traversal segments",
+        }
+    }
+}
+
+priv fn validate_cutout_relative_path(path: str) fails { zonda.proto.ProtoError } {
+    if zonda.doc.is_blank(path)
+        || zonda.doc.contains_nul(path)
+        || path.contains("\\")
+        || zonda.doc.contains_control(path)
+    {
+        fail .InvalidField {
+            field: "matte_segment_result.relative_path",
+            reason: "relative_path must be a non-empty POSIX path without NUL or control chars",
+        }
+    }
+    if path.starts_with("/") {
+        fail .InvalidField {
+            field: "matte_segment_result.relative_path",
+            reason: "relative_path must be project-relative under assets/",
+        }
+    }
+    try { zonda.doc.validate_no_traversal_str(path)? } catch { e => fail .Doc(e) }
+    let expected_prefix = "${zonda.doc.ASSETS_DIR_NAME}/"
+    let .Some(rest) = strip_prefix_opt(path, expected_prefix) else {
+        fail .InvalidField {
+            field: "matte_segment_result.relative_path",
+            reason: "relative_path must live under assets/",
+        }
+    }
+    if zonda.doc.is_blank(rest)
+        || rest.starts_with("/")
+        || rest.ends_with("/")
+        || rest.contains("//")
+    {
+        fail .InvalidField {
+            field: "matte_segment_result.relative_path",
+            reason: "relative_path must contain only normal path segments under assets/",
+        }
+    }
+    let component_count: u64 = 1
+    for seg in rest.split("/") {
+        if seg.is_empty() || seg == "." || seg == ".." {
+            fail .InvalidField {
+                field: "matte_segment_result.relative_path",
+                reason: "relative_path must contain only normal path segments under assets/",
+            }
+        }
+        component_count += 1
+    }
+    if component_count < 2 {
+        fail .InvalidField {
+            field: "matte_segment_result.relative_path",
+            reason: "relative_path must name a file under assets/",
+        }
+    }
+}
+
+/// Typed request parameters for running a `matte_segment` background removal Media Tool.
+@derive(Show)
+pub struct MatteSegmentRequest {
+    pub asset_id: Option<str> = .None
+    pub composition_id: Option<str> = .None
+    pub page_id: Option<str> = .None
+    pub layer_id: Option<str> = .None
+    pub tool_id: Option<str> = .None
+    pub foreground_hint: Option<MatteForegroundHint> = .None
+    pub apply_mode: MatteApplyMode = .ImportOnly
+}
+
+impl std.Eq for MatteSegmentRequest {
+    fn eq(a: MatteSegmentRequest, b: MatteSegmentRequest) -> bool {
+        a.asset_id == b.asset_id
+            && a.composition_id == b.composition_id
+            && a.page_id == b.page_id
+            && a.layer_id == b.layer_id
+            && a.tool_id == b.tool_id
+            && a.foreground_hint == b.foreground_hint
+            && a.apply_mode == b.apply_mode
+    }
+}
+
+/// Parses and validates an untrusted UTF-8 JSON payload under default protocol size and depth bounds.
+pub fn MatteSegmentRequest.from_json_bytes(bytes: [u8]) -> MatteSegmentRequest fails { zonda.proto.ProtoError } {
+    let text = zonda.proto.check_proto_bytes_and_utf8(bytes, zonda.proto.ProtoParseLimits.default())?
+    let parsed = MatteSegmentRequest.from_json_str(text)?
+    parsed.validate()?
+    parsed
+}
+
+/// Validates all fields, target constraints, and optional foreground hint bounds.
+pub fn MatteSegmentRequest.validate(req: MatteSegmentRequest) fails { zonda.proto.ProtoError } {
+    if req.asset_id is .None && req.layer_id is .None {
+        fail .InvalidField {
+            field: "matte_segment.target",
+            reason: "at least one of asset_id or layer_id must be specified",
+        }
+    }
+
+    if req.asset_id is .Some(id) {
+        validate_matte_identifier(id, "matte_segment.asset_id")?
+    }
+    if req.composition_id is .Some(id) {
+        validate_matte_identifier(id, "matte_segment.composition_id")?
+    }
+    if req.page_id is .Some(id) {
+        validate_matte_identifier(id, "matte_segment.page_id")?
+    }
+    if req.layer_id is .Some(id) {
+        validate_matte_identifier(id, "matte_segment.layer_id")?
+    }
+    if req.tool_id is .Some(id) {
+        validate_matte_identifier(id, "matte_segment.tool_id")?
+    }
+
+    if req.foreground_hint is .Some(hint) {
+        hint.validate()?
+    }
+
+    match req.apply_mode {
+        .ImportOnly => {},
+        .ReplaceLayerAsset | .AddLayerAbove => {
+            if req.layer_id is .None {
+                fail .InvalidField {
+                    field: "matte_segment.layer_id",
+                    reason: "layer_id is required for replace_layer_asset and add_layer_above modes",
+                }
+            }
+        },
+    }
+}
+
+/// Structured result returned after a `matte_segment` cutout completes and commits.
+@derive(Eq, Show)
+pub struct MatteSegmentResult {
+    pub job_id: str
+    pub tool_id: str
+    pub source_asset_id: str
+    pub output_asset_id: str
+    pub relative_path: str
+    pub width: u32
+    pub height: u32
+    pub sha256: str
+    pub apply_mode: MatteApplyMode
+    pub composition_id: Option<str> = .None
+    pub page_id: Option<str> = .None
+    pub target_layer_id: Option<str> = .None
+    pub created_layer_id: Option<str> = .None
+    pub revision: Option<u64> = .None
+}
+
+/// Validates all identifiers, asset path, dimensions, digest, and apply-mode invariants.
+pub fn MatteSegmentResult.validate(res: MatteSegmentResult) fails { zonda.proto.ProtoError } {
+    validate_matte_identifier(res.job_id, "matte_segment_result.job_id")?
+    validate_matte_identifier(res.tool_id, "matte_segment_result.tool_id")?
+    validate_matte_identifier(res.source_asset_id, "matte_segment_result.source_asset_id")?
+    validate_matte_identifier(res.output_asset_id, "matte_segment_result.output_asset_id")?
+    validate_cutout_relative_path(res.relative_path)?
+
+    if res.width == 0
+        || res.height == 0
+        || res.width > zonda.doc.MAX_CANVAS_DIMENSION
+        || res.height > zonda.doc.MAX_CANVAS_DIMENSION
+    {
+        fail .InvalidField {
+            field: "matte_segment_result.dimensions",
+            reason: "cutout dimensions must be within 1..=MAX_CANVAS_DIMENSION",
+        }
+    }
+
+    if res.sha256.len() != 64 || !is_lower_hex(res.sha256) {
+        fail .InvalidField {
+            field: "matte_segment_result.sha256",
+            reason: "sha256 must be a 64-character lowercase hex digest",
+        }
+    }
+
+    if res.composition_id is .Some(id) {
+        validate_matte_identifier(id, "matte_segment_result.composition_id")?
+    }
+    if res.page_id is .Some(id) {
+        validate_matte_identifier(id, "matte_segment_result.page_id")?
+    }
+    if res.target_layer_id is .Some(id) {
+        validate_matte_identifier(id, "matte_segment_result.target_layer_id")?
+    }
+    if res.created_layer_id is .Some(id) {
+        validate_matte_identifier(id, "matte_segment_result.created_layer_id")?
+    }
+
+    match res.apply_mode {
+        .ImportOnly => {},
+        .ReplaceLayerAsset => {
+            if res.target_layer_id is .None {
+                fail .InvalidField {
+                    field: "matte_segment_result.target_layer_id",
+                    reason: "replace_layer_asset result requires target_layer_id",
+                }
+            }
+        },
+        .AddLayerAbove => {
+            if res.target_layer_id is .None {
+                fail .InvalidField {
+                    field: "matte_segment_result.target_layer_id",
+                    reason: "add_layer_above result requires target_layer_id",
+                }
+            }
+            if res.created_layer_id is .None {
+                fail .InvalidField {
+                    field: "matte_segment_result.created_layer_id",
+                    reason: "add_layer_above result requires created_layer_id",
+                }
+            }
+        },
+    }
+}
+
+priv fn is_lower_hex(s: str) -> bool {
+    for i in 0..s.len() {
+        let b = s.byte(i)
+        if !((b >= '0' && b <= '9') || (b >= 'a' && b <= 'f')) {
+            return false
+        }
+    }
+    true
+}
+
+// ============================================================================
+// Canonical JSON codecs (strict `deny_unknown_fields`, matching `serde_json`)
+// ============================================================================
+
+priv fn is_json_digit(b: u8) -> bool { b >= '0' && b <= '9' }
+
+/// Parses a single JSON number token as finite `f64`, matching `serde_json` Eof/Syntax/Data classes.
+priv fn read_proto_f64(mut r: zonda.doc.JsonReader) -> f64 fails { zonda.proto.ProtoError } {
+    r.skip_ws()
+    if r.at >= r.src.len() {
+        fail zonda.proto.proto_malformed(.Eof, "EOF while parsing a number")
+    }
+    let b = r.src.byte(r.at)
+    if b != '-' && !is_json_digit(b) {
+        // Delegate to `read_f32` to classify wrong-type / invalid syntax tokens identically.
+        let _ = read_proto_f32(mut r)?
+        return 0.0f64
+    }
+    let start = r.at
+    let raw = try { r.read_raw_value()? } catch { e => fail zonda.proto.map_reader_doc_err(e) }
+    let token = trim_unicode(raw)
+    if token == "-0" {
+        return -0.0f64
+    }
+    let _ = start
+    if !token.contains(".") && !token.contains("e") && !token.contains("E") {
+        if b == '-' {
+            let parsed: Option<i64> = try std.num.parse_i64(token)
+            if parsed is .Some(n) { return n.to_f64() }
+        } else {
+            let parsed: Option<u64> = try std.num.parse_u64(token)
+            if parsed is .Some(n) { return n.to_f64() }
+        }
+    }
+    let f = try { std.num.parse_f64(token)? } catch {
+        _ => fail zonda.proto.proto_malformed(.Syntax, "number out of range")
+    }
+    if !is_finite_f64(f) {
+        fail zonda.proto.proto_malformed(.Syntax, "number out of range")
+    }
+    f
+}
+
+priv fn parse_raw_f64(raw: str) -> f64 fails { zonda.proto.ProtoError } {
+    let r = zonda.doc.JsonReader.new(raw)
+    let v = read_proto_f64(mut r)?
+    proto_expect_eof(mut r)?
+    v
+}
+
+pub fn decode_matte_apply_mode(mut r: zonda.doc.JsonReader) -> MatteApplyMode fails { zonda.proto.ProtoError } {
+    match read_proto_enum_variant(mut r)? {
+        "import_only" => .ImportOnly,
+        "replace_layer_asset" => .ReplaceLayerAsset,
+        "add_layer_above" => .AddLayerAbove,
+        other => fail zonda.proto.proto_malformed(.Data, "unknown MatteApplyMode variant `$other`"),
+    }
+}
+
+pub fn decode_matte_foreground_hint(mut r: zonda.doc.JsonReader) -> MatteForegroundHint fails { zonda.proto.ProtoError } {
+    let fields = zonda.proto.read_tagged_object_fields(mut r)?
+    let kind: Option<str> = .None
+    for entry in fields {
+        if entry.0 == "kind" {
+            let k = zonda.proto.parse_raw_str(entry.1)?
+            if kind is .None {
+                kind = .Some(move k)
+            }
+        }
+    }
+    let .Some(tag) = kind else {
+        fail zonda.proto.proto_malformed(.Data, "missing tag `kind`")
+    }
+    match tag {
+        "point" => {
+            let x: Option<f64> = .None
+            let y: Option<f64> = .None
+            let seen_kind = false
+            for entry in fields {
+                if entry.0 == "kind" {
+                    if seen_kind { fail zonda.proto.proto_malformed(.Data, "duplicate field `kind`") }
+                    seen_kind = true
+                } else if entry.0 == "x" {
+                    if x is .Some(_) { fail zonda.proto.proto_malformed(.Data, "duplicate field `x`") }
+                    x = .Some(parse_raw_f64(entry.1)?)
+                } else if entry.0 == "y" {
+                    if y is .Some(_) { fail zonda.proto.proto_malformed(.Data, "duplicate field `y`") }
+                    y = .Some(parse_raw_f64(entry.1)?)
+                } else {
+                    fail zonda.proto.proto_malformed(.Data, "unknown field `${entry.0}`")
+                }
+            }
+            let .Some(xv) = x else { fail zonda.proto.proto_malformed(.Data, "missing field `x`") }
+            let .Some(yv) = y else { fail zonda.proto.proto_malformed(.Data, "missing field `y`") }
+            .Point { x: xv, y: yv }
+        },
+        "box" => {
+            let x: Option<f64> = .None
+            let y: Option<f64> = .None
+            let width: Option<f64> = .None
+            let height: Option<f64> = .None
+            let seen_kind = false
+            for entry in fields {
+                if entry.0 == "kind" {
+                    if seen_kind { fail zonda.proto.proto_malformed(.Data, "duplicate field `kind`") }
+                    seen_kind = true
+                } else if entry.0 == "x" {
+                    if x is .Some(_) { fail zonda.proto.proto_malformed(.Data, "duplicate field `x`") }
+                    x = .Some(parse_raw_f64(entry.1)?)
+                } else if entry.0 == "y" {
+                    if y is .Some(_) { fail zonda.proto.proto_malformed(.Data, "duplicate field `y`") }
+                    y = .Some(parse_raw_f64(entry.1)?)
+                } else if entry.0 == "width" {
+                    if width is .Some(_) { fail zonda.proto.proto_malformed(.Data, "duplicate field `width`") }
+                    width = .Some(parse_raw_f64(entry.1)?)
+                } else if entry.0 == "height" {
+                    if height is .Some(_) { fail zonda.proto.proto_malformed(.Data, "duplicate field `height`") }
+                    height = .Some(parse_raw_f64(entry.1)?)
+                } else {
+                    fail zonda.proto.proto_malformed(.Data, "unknown field `${entry.0}`")
+                }
+            }
+            let .Some(xv) = x else { fail zonda.proto.proto_malformed(.Data, "missing field `x`") }
+            let .Some(yv) = y else { fail zonda.proto.proto_malformed(.Data, "missing field `y`") }
+            let .Some(wv) = width else { fail zonda.proto.proto_malformed(.Data, "missing field `width`") }
+            let .Some(hv) = height else { fail zonda.proto.proto_malformed(.Data, "missing field `height`") }
+            .Box { x: xv, y: yv, width: wv, height: hv }
+        },
+        other => fail zonda.proto.proto_malformed(.Data, "unknown MatteForegroundHint variant `$other`"),
+    }
+}
+
+pub fn write_matte_foreground_hint(hint: MatteForegroundHint, mut w: std.json.Writer) {
+    w.begin_object()
+    match hint {
+        .Point { x, y } => {
+            w.field_str("kind", "point")
+            w.field_f64("x", x)
+            w.field_f64("y", y)
+        },
+        .Box { x, y, width, height } => {
+            w.field_str("kind", "box")
+            w.field_f64("x", x)
+            w.field_f64("y", y)
+            w.field_f64("width", width)
+            w.field_f64("height", height)
+        },
+    }
+    w.end_object()
+}
+
+pub fn MatteForegroundHint.from_json_str(raw: str) -> MatteForegroundHint fails { zonda.proto.ProtoError } {
+    let r = zonda.doc.JsonReader.new(raw)
+    let h = decode_matte_foreground_hint(mut r)?
+    proto_expect_eof(mut r)?
+    h
+}
+
+pub fn MatteForegroundHint.to_json_str(hint: MatteForegroundHint) -> str {
+    let w = std.json.Writer.new()
+    write_matte_foreground_hint(hint, mut w)
+    w.finish()
+}
+
+pub fn decode_matte_segment_request(mut r: zonda.doc.JsonReader) -> MatteSegmentRequest fails { zonda.proto.ProtoError } {
+    proto_begin_object(mut r)?
+    let asset_id: Option<str> = .None
+    let seen_asset_id = false
+    let composition_id: Option<str> = .None
+    let seen_composition_id = false
+    let page_id: Option<str> = .None
+    let seen_page_id = false
+    let layer_id: Option<str> = .None
+    let seen_layer_id = false
+    let tool_id: Option<str> = .None
+    let seen_tool_id = false
+    let foreground_hint: Option<MatteForegroundHint> = .None
+    let seen_hint = false
+    let apply_mode: MatteApplyMode = .ImportOnly
+    let seen_apply_mode = false
+    let first = true
+    while proto_next_key(mut r, first)? is .Some(key) {
+        first = false
+        match key {
+            "asset_id" => {
+                if seen_asset_id { fail zonda.proto.proto_malformed(.Data, "duplicate field `asset_id`") }
+                seen_asset_id = true
+                asset_id = read_proto_opt_str(mut r)?
+            },
+            "composition_id" => {
+                if seen_composition_id { fail zonda.proto.proto_malformed(.Data, "duplicate field `composition_id`") }
+                seen_composition_id = true
+                composition_id = read_proto_opt_str(mut r)?
+            },
+            "page_id" => {
+                if seen_page_id { fail zonda.proto.proto_malformed(.Data, "duplicate field `page_id`") }
+                seen_page_id = true
+                page_id = read_proto_opt_str(mut r)?
+            },
+            "layer_id" => {
+                if seen_layer_id { fail zonda.proto.proto_malformed(.Data, "duplicate field `layer_id`") }
+                seen_layer_id = true
+                layer_id = read_proto_opt_str(mut r)?
+            },
+            "tool_id" => {
+                if seen_tool_id { fail zonda.proto.proto_malformed(.Data, "duplicate field `tool_id`") }
+                seen_tool_id = true
+                tool_id = read_proto_opt_str(mut r)?
+            },
+            "foreground_hint" => {
+                if seen_hint { fail zonda.proto.proto_malformed(.Data, "duplicate field `foreground_hint`") }
+                seen_hint = true
+                if r.peek() is .Some('n') {
+                    let _ = try { r.read_raw_value()? } catch { e => fail zonda.proto.map_reader_doc_err(e) }
+                    foreground_hint = .None
+                } else {
+                    foreground_hint = .Some(decode_matte_foreground_hint(mut r)?)
+                }
+            },
+            "apply_mode" => {
+                if seen_apply_mode { fail zonda.proto.proto_malformed(.Data, "duplicate field `apply_mode`") }
+                seen_apply_mode = true
+                apply_mode = decode_matte_apply_mode(mut r)?
+            },
+            other => fail zonda.proto.proto_malformed(.Data, "unknown field `$other`"),
+        }
+    }
+    MatteSegmentRequest {
+        asset_id: move asset_id,
+        composition_id: move composition_id,
+        page_id: move page_id,
+        layer_id: move layer_id,
+        tool_id: move tool_id,
+        foreground_hint,
+        apply_mode,
+    }
+}
+
+pub fn MatteSegmentRequest.from_json_str(raw: str) -> MatteSegmentRequest fails { zonda.proto.ProtoError } {
+    let r = zonda.doc.JsonReader.new(raw)
+    let req = decode_matte_segment_request(mut r)?
+    proto_expect_eof(mut r)?
+    req
+}
+
+pub fn write_matte_segment_request(req: MatteSegmentRequest, mut w: std.json.Writer) {
+    w.begin_object()
+    if req.asset_id is .Some(v) { w.field_str("asset_id", v) }
+    if req.composition_id is .Some(v) { w.field_str("composition_id", v) }
+    if req.page_id is .Some(v) { w.field_str("page_id", v) }
+    if req.layer_id is .Some(v) { w.field_str("layer_id", v) }
+    if req.tool_id is .Some(v) { w.field_str("tool_id", v) }
+    if req.foreground_hint is .Some(hint) {
+        w.key("foreground_hint")
+        write_matte_foreground_hint(hint, mut w)
+    }
+    w.field_str("apply_mode", req.apply_mode.as_str())
+    w.end_object()
+}
+
+pub fn MatteSegmentRequest.to_json_str(req: MatteSegmentRequest) -> str {
+    let w = std.json.Writer.new()
+    write_matte_segment_request(req, mut w)
+    w.finish()
+}
+
+pub fn decode_matte_segment_result(mut r: zonda.doc.JsonReader) -> MatteSegmentResult fails { zonda.proto.ProtoError } {
+    proto_begin_object(mut r)?
+    let job_id: Option<str> = .None
+    let tool_id: Option<str> = .None
+    let source_asset_id: Option<str> = .None
+    let output_asset_id: Option<str> = .None
+    let relative_path: Option<str> = .None
+    let width: Option<u32> = .None
+    let height: Option<u32> = .None
+    let sha256: Option<str> = .None
+    let apply_mode: Option<MatteApplyMode> = .None
+    let composition_id: Option<str> = .None
+    let seen_composition_id = false
+    let page_id: Option<str> = .None
+    let seen_page_id = false
+    let target_layer_id: Option<str> = .None
+    let seen_target_layer_id = false
+    let created_layer_id: Option<str> = .None
+    let seen_created_layer_id = false
+    let revision: Option<u64> = .None
+    let seen_revision = false
+    let first = true
+    while proto_next_key(mut r, first)? is .Some(key) {
+        first = false
+        match key {
+            "job_id" => {
+                if job_id is .Some(_) { fail zonda.proto.proto_malformed(.Data, "duplicate field `job_id`") }
+                job_id = .Some(read_proto_str(mut r)?)
+            },
+            "tool_id" => {
+                if tool_id is .Some(_) { fail zonda.proto.proto_malformed(.Data, "duplicate field `tool_id`") }
+                tool_id = .Some(read_proto_str(mut r)?)
+            },
+            "source_asset_id" => {
+                if source_asset_id is .Some(_) { fail zonda.proto.proto_malformed(.Data, "duplicate field `source_asset_id`") }
+                source_asset_id = .Some(read_proto_str(mut r)?)
+            },
+            "output_asset_id" => {
+                if output_asset_id is .Some(_) { fail zonda.proto.proto_malformed(.Data, "duplicate field `output_asset_id`") }
+                output_asset_id = .Some(read_proto_str(mut r)?)
+            },
+            "relative_path" => {
+                if relative_path is .Some(_) { fail zonda.proto.proto_malformed(.Data, "duplicate field `relative_path`") }
+                relative_path = .Some(read_proto_str(mut r)?)
+            },
+            "width" => {
+                if width is .Some(_) { fail zonda.proto.proto_malformed(.Data, "duplicate field `width`") }
+                width = .Some(read_proto_u32(mut r)?)
+            },
+            "height" => {
+                if height is .Some(_) { fail zonda.proto.proto_malformed(.Data, "duplicate field `height`") }
+                height = .Some(read_proto_u32(mut r)?)
+            },
+            "sha256" => {
+                if sha256 is .Some(_) { fail zonda.proto.proto_malformed(.Data, "duplicate field `sha256`") }
+                sha256 = .Some(read_proto_str(mut r)?)
+            },
+            "apply_mode" => {
+                if apply_mode is .Some(_) { fail zonda.proto.proto_malformed(.Data, "duplicate field `apply_mode`") }
+                apply_mode = .Some(decode_matte_apply_mode(mut r)?)
+            },
+            "composition_id" => {
+                if seen_composition_id { fail zonda.proto.proto_malformed(.Data, "duplicate field `composition_id`") }
+                seen_composition_id = true
+                composition_id = read_proto_opt_str(mut r)?
+            },
+            "page_id" => {
+                if seen_page_id { fail zonda.proto.proto_malformed(.Data, "duplicate field `page_id`") }
+                seen_page_id = true
+                page_id = read_proto_opt_str(mut r)?
+            },
+            "target_layer_id" => {
+                if seen_target_layer_id { fail zonda.proto.proto_malformed(.Data, "duplicate field `target_layer_id`") }
+                seen_target_layer_id = true
+                target_layer_id = read_proto_opt_str(mut r)?
+            },
+            "created_layer_id" => {
+                if seen_created_layer_id { fail zonda.proto.proto_malformed(.Data, "duplicate field `created_layer_id`") }
+                seen_created_layer_id = true
+                created_layer_id = read_proto_opt_str(mut r)?
+            },
+            "revision" => {
+                if seen_revision { fail zonda.proto.proto_malformed(.Data, "duplicate field `revision`") }
+                seen_revision = true
+                revision = read_proto_opt_u64(mut r)?
+            },
+            other => fail zonda.proto.proto_malformed(.Data, "unknown field `$other`"),
+        }
+    }
+    let .Some(jid) = move job_id else { fail zonda.proto.proto_malformed(.Data, "missing field `job_id`") }
+    let .Some(tid) = move tool_id else { fail zonda.proto.proto_malformed(.Data, "missing field `tool_id`") }
+    let .Some(src) = move source_asset_id else { fail zonda.proto.proto_malformed(.Data, "missing field `source_asset_id`") }
+    let .Some(out_id) = move output_asset_id else { fail zonda.proto.proto_malformed(.Data, "missing field `output_asset_id`") }
+    let .Some(rel) = move relative_path else { fail zonda.proto.proto_malformed(.Data, "missing field `relative_path`") }
+    let .Some(wv) = width else { fail zonda.proto.proto_malformed(.Data, "missing field `width`") }
+    let .Some(hv) = height else { fail zonda.proto.proto_malformed(.Data, "missing field `height`") }
+    let .Some(sha) = move sha256 else { fail zonda.proto.proto_malformed(.Data, "missing field `sha256`") }
+    let .Some(am) = apply_mode else { fail zonda.proto.proto_malformed(.Data, "missing field `apply_mode`") }
+    MatteSegmentResult {
+        job_id: move jid,
+        tool_id: move tid,
+        source_asset_id: move src,
+        output_asset_id: move out_id,
+        relative_path: move rel,
+        width: wv,
+        height: hv,
+        sha256: move sha,
+        apply_mode: am,
+        composition_id: move composition_id,
+        page_id: move page_id,
+        target_layer_id: move target_layer_id,
+        created_layer_id: move created_layer_id,
+        revision,
+    }
+}
+
+pub fn MatteSegmentResult.from_json_str(raw: str) -> MatteSegmentResult fails { zonda.proto.ProtoError } {
+    let r = zonda.doc.JsonReader.new(raw)
+    let res = decode_matte_segment_result(mut r)?
+    proto_expect_eof(mut r)?
+    res
+}
+
+pub fn write_matte_segment_result(res: MatteSegmentResult, mut w: std.json.Writer) {
+    w.begin_object()
+    w.field_str("job_id", res.job_id)
+    w.field_str("tool_id", res.tool_id)
+    w.field_str("source_asset_id", res.source_asset_id)
+    w.field_str("output_asset_id", res.output_asset_id)
+    w.field_str("relative_path", res.relative_path)
+    w.field_u64("width", res.width.to_u64())
+    w.field_u64("height", res.height.to_u64())
+    w.field_str("sha256", res.sha256)
+    w.field_str("apply_mode", res.apply_mode.as_str())
+    if res.composition_id is .Some(v) { w.field_str("composition_id", v) }
+    if res.page_id is .Some(v) { w.field_str("page_id", v) }
+    if res.target_layer_id is .Some(v) { w.field_str("target_layer_id", v) }
+    if res.created_layer_id is .Some(v) { w.field_str("created_layer_id", v) }
+    if res.revision is .Some(v) { w.field_u64("revision", v) }
+    w.end_object()
+}
+
+pub fn MatteSegmentResult.to_json_str(res: MatteSegmentResult) -> str {
+    let w = std.json.Writer.new()
+    write_matte_segment_result(res, mut w)
+    w.finish()
+}

@@ -68,15 +68,13 @@ impl ui.App<Msg> for Shell {
             .SetLocale(tag) => s.set_locale(tag)
             .Toggle(one) => s.toggle(one)
             .Show(one) => s.show(one)
-            .ToggleMask => if s.desk.overlay is .None {
-                s.desk.over_canvas = if s.desk.over_canvas == .Some(.Mask) { .None } else { .Some(.Mask) }
-                s.tell(.Some(.Chat), .SelectionChanged)
-            }
+            .ToggleMask => if s.desk.overlay is .None { s.cover(if s.desk.over_canvas == .Some(.Mask) { .None } else { .Some(.Mask) }) }
             .Escape => s.escape()
             .Section(section) => s.desk.layout.selection.active_resource_section = section
             .Tab(tab) => {
                 if s.desk.layout.selection.active_chat_tab != tab {
                     s.desk.layout.selection.active_chat_tab = tab
+                    s.desk.typing = false
                     s.tell(.Some(.Chat), .SelectionChanged)
                 }
             }
@@ -127,16 +125,29 @@ priv fn Shell.toggle(mut s: Shell, one: Overlay) {
 /// Closes the topmost thing that Escape closes.
 fn Shell.escape(mut s: Shell) {
     if s.desk.overlay is .Some(_) { s.set_overlay(.None) }
-    else if s.desk.over_canvas is .Some(_) {
-        s.desk.over_canvas = .None
-        s.tell(.Some(.Chat), .SelectionChanged)
-    }
-    else { s.dragging = .None }
+    else if s.desk.over_canvas == .Some(.Mask) { s.cover(.None) }
+    else if s.dragging is .Some(_) { s.dragging = .None }
+    else { s.cover(.None) }
+}
+
+/// Lays something over the canvas, or takes it away, and tells those who care.
+fn Shell.cover(mut s: Shell, now: Option<OverCanvas>) {
+    s.desk.over_canvas = now
+    s.tell(.Some(.Chat), .SelectionChanged)
+    s.tell(.Some(.Compare), .SelectionChanged)
+}
+
+fn Shell.uncover(mut s: Shell, one: OverCanvas) { if s.desk.over_canvas == .Some(one) { s.cover(.None) } }
+
+/// Leaves this for the next `pump`. What changes the project ends a comparison at once.
+priv fn Shell.push_errand(mut s: Shell, from: PanelId, move ask: Ask) {
+    if zonda_ui.panels.compare.ends_compare(ask) { s.uncover(.Compare) }
+    s.errands.push(Errand { from, ask: move ask })
 }
 
 /// Undo and Redo from the keyboard: not under an open drawer, and only when the daemon offers them.
 fn Shell.edit_history(mut s: Shell, command: str, move ask: Ask) {
-    if !s.desk.has_blocking_modal() && s.desk.is_command_enabled(command) { s.errands.push(Errand { from: .Projects, ask: move ask }) }
+    if !s.desk.has_blocking_modal() && s.desk.is_command_enabled(command) { s.push_errand(.Projects, move ask) }
 }
 
 fn Shell.on_splitter(mut s: Shell, handle: zonda.layout.SplitterHandle, event: kit.SplitterEvent, window_w: f32) {
@@ -168,14 +179,19 @@ fn Shell.settle(mut s: Shell) {
 fn Shell.do_ask(mut s: Shell, from: PanelId, move ask: Ask) {
     match ask {
         .Show(one) => s.show(one)
-        .CoverCanvas(one) => {
-            s.desk.over_canvas = .Some(one)
-            s.tell(.Some(.Chat), .SelectionChanged)
+        .CoverCanvas(one) => s.cover(.Some(one))
+        .UncoverCanvas(one) => s.uncover(one)
+        .CompareTurn { thread_id, turn_id, link } => {
+            s.cover(.Some(.Compare))
+            s.tell(.Some(.Compare), .CompareTurn { thread_id: thread_id.clone(), turn_id: turn_id.clone(), link: link.clone() })
         }
+        .PlayheadAt { ticks, settled } => s.tell(.Some(.Compare), .PlayheadAt { ticks, settled })
+        .Typing(yes) => s.desk.typing = yes
         .Close => s.escape()
         .ShowTab(tab) => {
             if s.desk.layout.selection.active_chat_tab != tab {
                 s.desk.layout.selection.active_chat_tab = tab
+                s.desk.typing = false
                 s.tell(.Some(.Chat), .SelectionChanged)
             }
         }
@@ -199,7 +215,7 @@ fn Shell.do_ask(mut s: Shell, from: PanelId, move ask: Ask) {
         .Say(text) => s.desk.notice = if text == "" { .None } else { .Some(Notice { text: text.clone() }) }
         .SayRefused { project_dir, keeps_draft } => s.show_refused(project_dir, keeps_draft)
         .Call { .. } | .Edit { .. } | .Undo | .Redo | .NewProject { .. } | .OpenProject { .. } | .PickFolder { .. } | .PickFiles { .. } | .ReadClipboard { .. } | .RevealExportPath { .. } =>
-            s.errands.push(Errand { from, ask: move ask })
+            s.push_errand(from, move ask)
     }
 }
 
@@ -249,8 +265,9 @@ priv fn Shell.pump_begin(mut s: Shell, news: std.sync.Channel<News>) -> bool nee
 priv fn Shell.pump_end(mut s: Shell, mut sh: ui.Window, changed: bool) -> bool needs { ui.LinuxDesktop, ui.WindowHost, std.sys.Fs } {
     let dialog_changed = s.watch_dialog(sh)
     let img_changed = s.panels.canvas.sync_image(mut sh)
+    let compare_img_changed = s.panels.compare.sync_images(mut sh, s.desk)
     let chat_img_changed = s.panels.chat.pump_previews(mut sh, s.desk)
-    dialog_changed || img_changed || chat_img_changed || changed
+    dialog_changed || img_changed || compare_img_changed || chat_img_changed || changed
 }
 
 /// Whether it is worth looking again soon.
@@ -401,6 +418,8 @@ priv fn Shell.opened(mut s: Shell, move picture: Picture) {
     // read, it goes when the project it is about is open again.
     let keep = if s.desk.notice is .Some(n) && n.refused_for is .Some(about) { now != .Some(about.clone()) || !n.seen } else { false }
     if !keep { s.desk.notice = .None }
+    // The composer is gone, and can't say any more that it lost the keyboard.
+    if now is .None { s.desk.typing = false }
     if before == now {
         // Opening the open project again starts a new event stream; what came in between is lost.
         s.tell(.None, .EventsMissed)

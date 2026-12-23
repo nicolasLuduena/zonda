@@ -4,7 +4,8 @@ namespace zonda.engine
 
 /// Disk-backed transactional engine over a local Zonda Project folder.
 ///
-/// Atomically updates `zonda.json`, the Copy Docs under `docs/` and gitignored `.zonda/undo_history.json` on committed
+/// Atomically updates `zonda.json`, the Copy Docs under `docs/`, the transcripts under
+/// `assets/transcripts/` and gitignored `.zonda/undo_history.json` on committed
 /// Transactions, Undo, and Redo, leaving on-disk files and `.zonda/history.db` untouched on error.
 pub struct ProjectStore {
     project_dir: str
@@ -34,9 +35,11 @@ pub fn ProjectStore.open_with_limits(
     }
     let history = load_history_file(canonical_dir, limits)?
     let copy_docs = load_project_copy_docs(canonical_dir, project)?
-    let bus = CommandBus.from_parts_with_copy_docs(
+    let transcript_docs = load_project_transcript_docs(canonical_dir, project, limits)?
+    let bus = CommandBus.from_parts_with_assets(
         move project,
         move copy_docs,
+        move transcript_docs,
         history.revision,
         move history.undo_stack,
         move history.redo_stack,
@@ -57,6 +60,15 @@ pub fn ProjectStore.copy_docs(store: ProjectStore) -> Map<str, str> { store.bus.
 
 pub fn ProjectStore.copy_doc_content(store: ProjectStore, path: str) -> Option<str> { store.bus.copy_doc_content(path) }
 
+/// Every loaded transcript by its id.
+pub fn ProjectStore.transcript_docs(store: ProjectStore) -> Map<str, zonda.doc.TranscriptDocument> {
+    store.bus.transcript_docs()
+}
+
+pub fn ProjectStore.transcript_doc(store: ProjectStore, id: str) -> Option<zonda.doc.TranscriptDocument> {
+    store.bus.transcript_doc(id)
+}
+
 pub fn ProjectStore.revision(store: ProjectStore) -> u64 { store.bus.revision() }
 
 pub fn ProjectStore.can_undo(store: ProjectStore) -> bool { store.bus.can_undo() }
@@ -71,19 +83,20 @@ pub fn ProjectStore.undo_stack(store: ProjectStore) -> Vec<HistoryEntry> { store
 
 pub fn ProjectStore.redo_stack(store: ProjectStore) -> Vec<HistoryEntry> { store.bus.redo_stack() }
 
-/// Atomically commits `tx` and persists `zonda.json`, the changed `docs/**/*.md` and `.zonda/undo_history.json`.
+/// Atomically commits `tx` and persists `zonda.json`, the changed `docs/**/*.md` and transcripts and `.zonda/undo_history.json`.
 pub fn ProjectStore.commit(
     mut store: ProjectStore,
     tx: zonda.proto.Transaction,
     timestamp: str,
 ) -> zonda.proto.DocumentDiff needs { std.sys.Fs } fails { EngineError } {
     let staged = store.bus.clone()
+    preload_transcripts_for_tx(store.project_dir, mut staged, tx, store.limits)?
     let diff = staged.commit(tx, timestamp)?
     let next_copy_docs = staged.copy_docs()
     if next_copy_docs != store.bus.copy_docs() {
         preflight_copy_doc_targets(store.project_dir, store.bus.copy_docs(), next_copy_docs)?
     }
-    store.persist_and_swap(move staged, 1)?
+    store.persist_and_swap(move staged, 1, [])?
     diff
 }
 
@@ -92,8 +105,8 @@ pub fn ProjectStore.undo(
     mut store: ProjectStore,
 ) -> zonda.proto.DocumentDiff needs { std.sys.Fs } fails { EngineError } {
     let staged = store.bus.clone()
-    let diff = staged.undo()?
-    store.persist_and_swap(move staged, 0)?
+    let (diff, restores) = staged.undo_with_removed_transcripts()?
+    store.persist_and_swap(move staged, 0, restores)?
     diff
 }
 
@@ -102,8 +115,13 @@ pub fn ProjectStore.redo(
     mut store: ProjectStore,
 ) -> zonda.proto.DocumentDiff needs { std.sys.Fs } fails { EngineError } {
     let staged = store.bus.clone()
+    let redo_stack = staged.redo_stack()
+    if !redo_stack.is_empty() {
+        let forward_ops = redo_stack[redo_stack.len() - 1].forward_ops
+        preload_transcripts_for_redo(store.project_dir, mut staged, forward_ops, store.limits)?
+    }
     let diff = staged.redo()?
-    store.persist_and_swap(move staged, 1)?
+    store.persist_and_swap(move staged, 1, [])?
     diff
 }
 
@@ -111,6 +129,7 @@ priv fn ProjectStore.persist_and_swap(
     mut store: ProjectStore,
     move staged: CommandBus,
     min_undo_entries: u64,
+    transcript_restores: Vec<RemovedTranscriptRestore>,
 ) needs { std.sys.Fs } fails { EngineError } {
     // Validate and serialize both payloads completely in memory before touching disk,
     // enforcing the same ParseLimits that open_with_limits enforces on reload.
@@ -192,7 +211,15 @@ priv fn ProjectStore.persist_and_swap(
         let _ = try { zonda.doc.resolve_copy_doc_path(store.project_dir, path)? } catch { e => fail .Doc(e) }
     }
 
-    // Changed and new Copy Docs go first. From here on every failure puts back what was written.
+    let transcript_writes = collect_transcript_writes(
+        store.project_dir,
+        store.bus.transcript_docs(),
+        staged,
+        transcript_restores,
+        store.limits,
+    )?
+
+    // Changed and new Copy Docs go first, then transcripts. From here on every failure puts back what was written.
     let written: Vec<str> = []
     for path in to_write {
         let content = next_copy_docs.lookup(path) ?? ""
@@ -204,8 +231,20 @@ priv fn ProjectStore.persist_and_swap(
         written.push(path.clone())
     }
 
+    let written_transcripts: Vec<TranscriptWrite> = []
+    for write in transcript_writes {
+        let res = try save_transcript_file(store.project_dir, write)
+        if res is .Err(e) {
+            rollback_transcript_writes(store.project_dir, written_transcripts)
+            rollback_copy_doc_writes(store.project_dir, written, prev_copy_docs)
+            fail .Doc(e)
+        }
+        written_transcripts.push(write.clone())
+    }
+
     let project_res = try zonda.doc.save_project_dir(store.project_dir, staged.project())
     if project_res is .Err(e) {
+        rollback_transcript_writes(store.project_dir, written_transcripts)
         rollback_copy_doc_writes(store.project_dir, written, prev_copy_docs)
         fail .Doc(e)
     }
@@ -214,8 +253,9 @@ priv fn ProjectStore.persist_and_swap(
     match hist_res {
         .Ok(_) => {},
         .Err(err) => {
-            // Best-effort restore of previous zonda.json and Copy Docs if persisting undo history fails.
+            // Best-effort restore of zonda.json, transcripts and Copy Docs if persisting undo history fails.
             let _ = restore_project_quiet(store.project_dir, store.bus.project())
+            rollback_transcript_writes(store.project_dir, written_transcripts)
             rollback_copy_doc_writes(store.project_dir, written, prev_copy_docs)
             fail err
         },
@@ -231,6 +271,7 @@ priv fn ProjectStore.persist_and_swap(
             }
             let _ = restore_project_quiet(store.project_dir, store.bus.project())
             let _ = restore_history_quiet(store.project_dir, store.bus)
+            rollback_transcript_writes(store.project_dir, written_transcripts)
             rollback_copy_doc_writes(store.project_dir, written, prev_copy_docs)
             fail .Doc(e)
         }
