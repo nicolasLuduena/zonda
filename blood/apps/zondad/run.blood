@@ -11,9 +11,17 @@ fn run(mut f: Front, mut child: Child, signals: std.sys.SignalWatcher, folder: s
     defer { std.sync.Channel.release(move jobs) }
     let done = std.sync.Channel.new<Done>(0)
     defer { std.sync.Channel.release(move done) }
+    let secrets_lock = std.sync.Shared.new_mutex<u8>(0u8)
+    defer { std.sync.Shared.release_mutex<u8>(move secrets_lock) }
     scope {
         let workers = Vec.new_linear<std.tasks.Task<(), std.tasks.NoError>>()
-        for _ in 0..WORKERS { workers.push_linear(fork { work(jobs, done, waker) }) }
+        for _ in 0..WORKERS {
+            workers.push_linear(fork {
+                let lk = secrets_lock.share()
+                defer { std.sync.Shared.release_mutex<u8>(move lk) }
+                work(jobs, done, waker, lk)
+            })
+        }
         let clean = f.turn(mut child, signals, folder, me, jobs, done)
         std.sync.Channel.close(jobs)
         for w in move workers { std.tasks.Task.join_ok(move w) }
@@ -22,13 +30,18 @@ fn run(mut f: Front, mut child: Child, signals: std.sys.SignalWatcher, folder: s
 }
 
 /// One worker: does what may wait for the disk, one job after another.
-fn work(jobs: std.sync.Channel<Job>, done: std.sync.Channel<Done>, waker: std.sys.Waker) needs { std.sys.Fs } {
+fn work(
+    jobs: std.sync.Channel<Job>,
+    done: std.sync.Channel<Done>,
+    waker: std.sys.Waker,
+    secrets_lock: view std.sync.Shared<std.sync.Mutex<u8>>,
+) needs { std.sys.Clock, std.sys.Fs } {
     loop {
         let job = jobs.recv() ?? return
         let result: Done = match move job {
             // A folder that is not there yet goes by the name it was given.
             .Resolve { who, path } => Done.Resolved { who, path: if std.sys.Fs.exists(path) ?? false { std.sys.Fs.resolve(path) ?? path } else { path } },
-            .Answer { who, group, request, facts } => Done.Answered { who, reply: answer(group, request, facts) },
+            .Answer { who, group, request, facts } => Done.Answered { who, reply: answer(group, request, facts, secrets_lock) },
         }
         let _ = done.send(move result)
         waker.wake()
