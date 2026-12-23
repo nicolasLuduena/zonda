@@ -129,6 +129,18 @@ test "security gate (#209) rejects hostile 20000-nested-bracket WGSL, forged met
     }
     let r4 = try resolve_shader_pass(mismatch_pass)
     assert r4 is .Err(RenderError.InvalidShaderSyntax { .. })
+
+    // 5. Oversized inline WGSL (> MAX_WGSL_SHADER_BYTES) rejected BEFORE SHA-256 hashing.
+    let oversized_pass = EvaluatedShaderPass {
+        binding_id: "fx-oversized",
+        shader_id: "color-grade",
+        kind: .Filter,
+        source: .UnverifiedInline { wgsl: "a".repeat(MAX_WGSL_SHADER_BYTES + 1u64) },
+        expected_sha256: .Some(BUILTIN_COLOR_GRADE_SHA256),
+        uniform_params: zero_effect_params(),
+    }
+    let r5 = try resolve_shader_pass(oversized_pass)
+    assert r5 is .Err(RenderError.ShaderComplexityExceeded { .. })
 }
 
 test "all six built-in shaders compile and render, with legacy 0.2.0 transitions drawn as-is" {
@@ -375,6 +387,65 @@ test "filtered YUV420p video applies built-in color-grade shader cleanly" {
         assert p[3] == 255u8
         assert p[0] > p[1] + 40u8
         assert p[1] > p[2] + 20u8
+
+        renderer.release_gpu()
+        gpu.close()
+    }
+}
+
+test "transition error on `to` input cleans up `from` intermediate target and returns RenderError" {
+    provide { Wgpu, Memory, WgpuCallbacks, std.Unsafe, std.sys.FsSys, std.sys.SystemFs, std.sys.SystemStdio, std.sys.SystemEnv } {
+        let gpu = OffscreenGpu.new()?
+        let renderer = SceneRenderer.new()
+        let _ = renderer.ensure_device(gpu.device_key(), gpu.device())
+
+        let valid_shape = EvaluatedVisualSource.Shape(EvaluatedShapeLayer {
+            layer_id: "s-from",
+            shape: ShapeLayer {
+                geometry: .Rect { width: 32.0, height: 32.0, corner_radius: 0.0 },
+                fill: .Solid(ColorRgba.from_u8(200u8, 60u8, 60u8, 255u8)),
+                stroke: .None,
+            },
+            transform: Transform2D { x: 32.0, y: 32.0, scale_x: 1.0, scale_y: 1.0, rotation_deg: 0.0 },
+            opacity: 1.0,
+        })
+        let missing_vid = EvaluatedVisualSource.Video(EvaluatedVideoLayer {
+            track_id: "vtrack-missing", clip_id: "vclip-missing", media_id: "vmed-missing",
+            storage: .CopiedAsset, asset_path: "assets/missing.mp4", source_time: 0,
+            source_width: 64u32, source_height: 64u32,
+            transform: Transform2D { x: 32.0, y: 32.0, scale_x: 1.0, scale_y: 1.0, rotation_deg: 0.0 },
+            opacity: 1.0,
+        })
+        let frame = EvaluatedFrame {
+            time: 0, composition_id: "c", page_id: .None,
+            canvas_width: 64u32, canvas_height: 64u32, output_width: 64u32, output_height: 64u32,
+            background: ColorRgba.from_u8(0u8, 0u8, 0u8, 255u8),
+            layers: [.Transition(EvaluatedTransitionLayer {
+                transition_id: "tr-fail-to",
+                from: .Some(EvaluatedTransitionInput { source: clone_visual_source(valid_shape), filters: [] }),
+                to: .Some(EvaluatedTransitionInput { source: move missing_vid, filters: [] }),
+                shader: .Some(EvaluatedShaderPass.builtin("t1", "crossfade", .Crossfade, zero_effect_params())),
+                progress: 0.5,
+            })],
+        }
+        let err_res = try gpu.render_frame_rgba(mut renderer, ".", frame)
+        assert err_res is .Err(RenderError.MissingUploadedTexture { .. })
+
+        // Renderer remains clean and usable for a valid subsequent frame.
+        let ok_frame = EvaluatedFrame {
+            time: 0, composition_id: "c", page_id: .None,
+            canvas_width: 64u32, canvas_height: 64u32, output_width: 64u32, output_height: 64u32,
+            background: ColorRgba.from_u8(0u8, 0u8, 0u8, 255u8),
+            layers: [.Transition(EvaluatedTransitionLayer {
+                transition_id: "tr-ok",
+                from: .Some(EvaluatedTransitionInput { source: clone_visual_source(valid_shape), filters: [] }),
+                to: .Some(EvaluatedTransitionInput { source: move valid_shape, filters: [] }),
+                shader: .Some(EvaluatedShaderPass.builtin("t1", "crossfade", .Crossfade, zero_effect_params())),
+                progress: 0.5,
+            })],
+        }
+        let out = gpu.render_frame_rgba(mut renderer, ".", ok_frame)?
+        assert px_at(out, 32u32, 32u32)[0] >= 195u8
 
         renderer.release_gpu()
         gpu.close()

@@ -11,6 +11,7 @@ pub const SHADER_EFFECT_UNIFORM_BYTES: u32 = 96u32
 pub const EFFECT_UNIFORM_FLOATS: u64 = 24u64
 pub const MAX_CACHED_RUNTIME_MODULES: u64 = 128u64
 pub const MAX_CACHED_RUNTIME_PIPELINES: u64 = 256u64
+pub const MAX_WGSL_SHADER_BYTES: u64 = 64u64 * 1024u64
 pub const SHAPE_AA_MARGIN: u32 = 6u32
 
 /// Premultiplied pre-pass format (`Rgba16Float`), preventing 8-bit quantization artifacts on
@@ -148,15 +149,13 @@ pub fn sha256_str(text: str) -> str {
 ///
 /// - `.Builtin(eff)`: canonical production source carrying ONLY a recognized built-in effect.
 /// - `.UnverifiedInline { wgsl }`: raw inline text from F7 JSON; NEVER compiled directly—only
-///   SHA-256 hashed and matched against the 6 built-in digests, then substituted from `zonda.data`.
+///   length-checked, SHA-256 hashed, and matched against the 6 built-in digests, then substituted
+///   from `zonda.data`.
 /// - `.AssetFile { path }`: always rejected in production (file-stored shaders are never built-in).
-/// - `.TestOnlyWgsl { wgsl }`: test-only hook for translated frozen alpha-parity/precision/limit
-///   tests; NEVER produced by JSON decoding or production code paths.
 pub enum ShaderPassSource {
     Builtin(BuiltinEffect),
     UnverifiedInline { wgsl: str },
     AssetFile { path: str },
-    TestOnlyWgsl { wgsl: str },
 }
 
 pub struct EvaluatedShaderPass {
@@ -166,6 +165,7 @@ pub struct EvaluatedShaderPass {
     source: ShaderPassSource
     expected_sha256: Option<str> = .None
     uniform_params: [[f32; 4]; 4]
+    priv test_only_wgsl_src: Option<str> = .None
 }
 
 /// Constructs a production shader pass referencing a canonical `BuiltinEffect` by enum/name.
@@ -185,11 +185,11 @@ pub fn EvaluatedShaderPass.builtin(
     }
 }
 
-/// TEST-ONLY helper for translated Rust acceptance tests (`acceptance_effect_alpha_parity`,
-/// `effect_precision`, `acceptance_filtered_shape_limits`) that supply tiny synthetic WGSL
-/// test shaders (pass-through, invert, double-alpha, outgoing-only).
-/// NEVER call on project/user WGSL in production!
-pub fn EvaluatedShaderPass.test_only_wgsl(
+/// TEST-ONLY package-private helper for translated Rust acceptance tests
+/// (`acceptance_effect_alpha_parity`, `effect_precision`, `acceptance_filtered_shape_limits`)
+/// that supply tiny synthetic WGSL test shaders (pass-through, invert, double-alpha,
+/// outgoing-only). NEVER callable outside `namespace render` and NEVER used on project WGSL.
+priv fn test_only_wgsl_pass(
     binding_id: str,
     shader_id: str,
     kind: ShaderKind,
@@ -200,9 +200,10 @@ pub fn EvaluatedShaderPass.test_only_wgsl(
         binding_id: binding_id.clone(),
         shader_id: shader_id.clone(),
         kind,
-        source: .TestOnlyWgsl { wgsl: wgsl.clone() },
+        source: .UnverifiedInline { wgsl: "" },
         expected_sha256: .None,
         uniform_params,
+        test_only_wgsl_src: .Some(wgsl.clone()),
     }
 }
 
@@ -219,13 +220,23 @@ pub fn zero_effect_params() -> [[f32; 4]; 4] {
 ///
 /// Production security gate (#209):
 /// - `.Builtin(eff)` -> returns the exact static WGSL from `zonda.data`.
-/// - `.UnverifiedInline { wgsl }` -> computes SHA-256 of `wgsl` (never trusting `expected_sha256`
-///   or `shader_id`), checks `expected_sha256` if set, matches `(digest, kind)` against the 6
-///   built-ins, and returns the static `zonda.data` WGSL. Unrecognized shaders are rejected and
-///   NEVER reach wgpu's shader compiler.
+/// - `.UnverifiedInline { wgsl }` -> rejects payloads > `MAX_WGSL_SHADER_BYTES` before hashing,
+///   computes SHA-256 of `wgsl` (never trusting `expected_sha256` or `shader_id`), checks
+///   `expected_sha256` if set, matches `(digest, kind)` against the 6 built-ins, and returns the
+///   static `zonda.data` WGSL. Unrecognized shaders are rejected and NEVER reach wgpu's compiler.
 /// - `.AssetFile { path }` -> always rejected with `UnsupportedBuiltinEffect`.
-/// - `.TestOnlyWgsl { wgsl }` -> test-only path (never constructed from project/JSON data).
+/// - Package-private `test_only_wgsl_src` -> test-only path (unreachable from external packages
+///   and never constructed from project/JSON data).
 pub fn resolve_shader_pass(pass: EvaluatedShaderPass) -> (str, str) fails { RenderError } {
+    if pass.test_only_wgsl_src is .Some(wgsl) {
+        let actual = sha256_str(wgsl)
+        if pass.expected_sha256 is .Some(exp) {
+            if exp != actual {
+                fail RenderError.ShaderHashMismatch { expected: exp.clone(), actual }
+            }
+        }
+        return (wgsl.clone(), actual)
+    }
     match pass.source {
         .Builtin(eff) => {
             if eff.kind() != pass.kind {
@@ -243,6 +254,11 @@ pub fn resolve_shader_pass(pass: EvaluatedShaderPass) -> (str, str) fails { Rend
             (wgsl, digest)
         },
         .UnverifiedInline { wgsl } => {
+            if wgsl.len() > MAX_WGSL_SHADER_BYTES {
+                fail RenderError.ShaderComplexityExceeded {
+                    reason: "inline WGSL shader exceeds maximum size (${wgsl.len()} bytes > ${MAX_WGSL_SHADER_BYTES} bytes)",
+                }
+            }
             let actual = sha256_str(wgsl)
             if pass.expected_sha256 is .Some(exp) {
                 if exp != actual {
@@ -257,15 +273,6 @@ pub fn resolve_shader_pass(pass: EvaluatedShaderPass) -> (str, str) fails { Rend
         },
         .AssetFile { path } => {
             fail RenderError.UnsupportedBuiltinEffect { key: path.clone() }
-        },
-        .TestOnlyWgsl { wgsl } => {
-            let actual = sha256_str(wgsl)
-            if pass.expected_sha256 is .Some(exp) {
-                if exp != actual {
-                    fail RenderError.ShaderHashMismatch { expected: exp.clone(), actual }
-                }
-            }
-            (wgsl.clone(), actual)
         },
     }
 }
@@ -381,7 +388,6 @@ fn clone_shader_source(src: ShaderPassSource) -> ShaderPassSource {
         .Builtin(eff) => .Builtin(eff),
         .UnverifiedInline { wgsl } => .UnverifiedInline { wgsl: wgsl.clone() },
         .AssetFile { path } => .AssetFile { path: path.clone() },
-        .TestOnlyWgsl { wgsl } => .TestOnlyWgsl { wgsl: wgsl.clone() },
     }
 }
 
@@ -396,6 +402,10 @@ fn clone_shader_pass(p: EvaluatedShaderPass) -> EvaluatedShaderPass {
             .None => .None,
         },
         uniform_params: p.uniform_params,
+        test_only_wgsl_src: match p.test_only_wgsl_src {
+            .Some(w) => .Some(w.clone()),
+            .None => .None,
+        },
     }
 }
 
@@ -506,7 +516,7 @@ priv fn parse_uniform_params_cursor(mut arr: std.json.Cursor) -> [[f32; 4]; 4] f
     out
 }
 
-/// Parses an F7 `ShaderPassJson`. NEVER produces `TestOnlyWgsl`; untrusted inline WGSL is kept as
+/// Parses an F7 `ShaderPassJson`. NEVER sets `test_only_wgsl_src`; untrusted inline WGSL is kept as
 /// `UnverifiedInline` so `resolve_shader_pass` hashes and gates it against the 6 built-ins.
 fn parse_shader_pass_cursor(c: std.json.Cursor) -> EvaluatedShaderPass fails { RenderError } {
     let binding_id = try { c.field("binding_id")?.as_str()? } catch { e => fail json_err("shader.binding_id", e) }

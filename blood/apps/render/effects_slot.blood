@@ -307,7 +307,7 @@ pub fn EffectsSlotState.has_test_label(s: EffectsSlotState, key: str) -> bool {
     s.test_labels.contains(key)
 }
 
-pub fn SceneRenderer.test_upload_label_for_effects(
+priv fn test_upload_label_for_effects(
     mut r: SceneRenderer,
     queue: u64,
     key: str,
@@ -356,7 +356,7 @@ pub fn SceneRenderer.test_upload_label_for_effects(
     }))
 }
 
-pub fn SceneRenderer.test_upload_empty_label_for_effects(mut r: SceneRenderer, key: str) needs { Wgpu } {
+priv fn test_upload_empty_label_for_effects(mut r: SceneRenderer, key: str) needs { Wgpu } {
     if r.effects_slot.test_labels.remove(key) is .Some(old) { old.drop() }
     r.effects_slot.test_labels.insert(key.clone(), TestLabelEntry.Empty)
 }
@@ -500,19 +500,26 @@ priv fn EffectsSlotState.write_effect_uniform(
 
 // --- Checked runtime shader module & pipeline compilation + bounded caches ---
 
+/// Pops the two pushed error scopes (`OutOfMemory` + `Validation`).
+/// Note: `wgpu-native` v29 panics on `WGPUErrorFilter_Internal = 3`, so only these two scopes
+/// are pushed/popped. Both callbacks must complete cleanly; incomplete pops (e.g. device lost
+/// mid-compile) fail rather than silently passing.
 priv fn pop_two_error_scopes(device: u64, mut scratch: Scratch, label: str) needs { Wgpu, WgpuCallbacks, std.Unsafe } fails { RenderError } {
+    let expected = 2u32
     let cell = scratch.put(ScopeResult {})
     let cb = WgpuCallbacks.on_scope().raw()
     let _ = Wgpu.pop_error_scope(device, move CallbackInfo { callback: cb, user1: cell })
     let _ = Wgpu.pop_error_scope(device, move CallbackInfo { callback: cb, user1: cell })
     let res = std.ffi.Ptr.from_raw<ScopeResult>(cell).read()
-    if res.done < 2u32 {
+    if res.done < expected {
         let _ = Wgpu.poll(device, 1u32, 0u64)
         res = std.ffi.Ptr.from_raw<ScopeResult>(cell).read()
     }
     scratch.reset()
-    if res.had_error != 0u32 {
-        fail RenderError.ShaderCompile { reason: "wgpu rejected ${label} (error type ${res.err_type})" }
+    if res.done != expected || res.had_error != 0u32 {
+        fail RenderError.ShaderCompile {
+            reason: "wgpu rejected ${label} (done ${res.done}/${expected}, error type ${res.err_type})",
+        }
     }
 }
 
@@ -521,6 +528,7 @@ priv fn compile_runtime_module_checked(
     wgsl_source: str,
     mut scratch: Scratch,
 ) -> u64 needs { Wgpu, Memory, WgpuCallbacks, std.Unsafe } fails { RenderError } {
+    // Only push OOM + Validation: wgpu-native v29 panics on WGPUErrorFilter_Internal (3).
     Wgpu.push_error_scope(device, ERROR_FILTER_OOM)
     Wgpu.push_error_scope(device, ERROR_FILTER_VALIDATION)
 
@@ -548,6 +556,7 @@ priv fn compile_runtime_pipeline_checked(
     format: u32,
     mut scratch: Scratch,
 ) -> u64 needs { Wgpu, Memory, WgpuCallbacks, std.Unsafe } fails { RenderError } {
+    // Only push OOM + Validation: wgpu-native v29 panics on WGPUErrorFilter_Internal (3).
     Wgpu.push_error_scope(device, ERROR_FILTER_OOM)
     Wgpu.push_error_scope(device, ERROR_FILTER_VALIDATION)
 
@@ -1194,10 +1203,14 @@ priv fn EffectsSlotState.render_transition_input_to_canvas_rgba8(
     let cur = s.convert_to_straight_alpha(mut gpu, encoder, premul_bg, cw, ch)
     let fi: u64 = 0u64
     while fi < input.filters.len() && fi < filter_hashes.len() {
-        let next = s.run_intermediate_filter_pass(
-            mut gpu, queue, encoder, cur.bind_group, filter_hashes[fi],
-            input.filters[fi].uniform_params, cw, ch, time_secs,
-        )?
+        let next = try {
+            s.run_intermediate_filter_pass(
+                mut gpu, queue, encoder, cur.bind_group, filter_hashes[fi],
+                input.filters[fi].uniform_params, cw, ch, time_secs,
+            )?
+        } catch {
+            e => { cur.drop(); fail e }
+        }
         retired.push(move cur)
         cur = move next
         fi += 1u64
@@ -1494,10 +1507,14 @@ pub fn EffectsSlotState.prepare_frame_effects(
             let src_h = tight.height
             let pass_i: u64 = 0u64
             while pass_i < last_idx {
-                let next = s.run_intermediate_filter_pass(
-                    mut gpu, queue, pre_encoder, cur.bind_group, entry.hashes[pass_i],
-                    entry.filters[pass_i].uniform_params, src_w, src_h, time_secs,
-                )?
+                let next = try {
+                    s.run_intermediate_filter_pass(
+                        mut gpu, queue, pre_encoder, cur.bind_group, entry.hashes[pass_i],
+                        entry.filters[pass_i].uniform_params, src_w, src_h, time_secs,
+                    )?
+                } catch {
+                    e => { cur.drop(); fail e }
+                }
                 retired.push(move cur)
                 cur = move next
                 pass_i += 1u64
@@ -1525,10 +1542,14 @@ pub fn EffectsSlotState.prepare_frame_effects(
                 mut gpu, queue, pre_encoder, frame, clone_transition_input(tr.from),
                 tr.from_hashes, time_secs, mut retired,
             )?
-            let to_t = s.render_transition_input_to_canvas_rgba8(
-                mut gpu, queue, pre_encoder, frame, clone_transition_input(tr.to),
-                tr.to_hashes, time_secs, mut retired,
-            )?
+            let to_t = try {
+                s.render_transition_input_to_canvas_rgba8(
+                    mut gpu, queue, pre_encoder, frame, clone_transition_input(tr.to),
+                    tr.to_hashes, time_secs, mut retired,
+                )?
+            } catch {
+                e => { from_t.drop(); fail e }
+            }
             recorded_prepass = true
 
             // Drop the intermediate single-texture bind groups (we keep textures+views for dual bind group).
