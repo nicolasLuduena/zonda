@@ -18,7 +18,7 @@ A file of spans says `duration T`, then `span TIMELINE_IN DURATION SOURCE_IN PAT
 
 They need FFmpeg, PipeWire, WirePlumber, Python 3, a C compiler and weston. If weston is not installed, unpack its package into a folder and set `ZONDA_WESTON` to that.
 
-**The private screen and speaker aren't steady.** They run at normal priority, so on a busy machine they start a cycle late. The speaker then loses a buffer or two of 5.3 ms, and the screen repeats a picture. Where that hits the edge of a beep or a flash, `sync` shows it. Otherwise the difference is 0.0 ms, or 0.5 ms for a beep that starts playback and so is faded in.
+**The private screen and speaker aren't steady.** They run at normal priority, so on a busy machine they start a cycle late. The speaker then loses a buffer or two of 10.7 ms, and the screen repeats a picture. Where that hits the edge of a beep or a flash, `sync` shows it. Otherwise the difference is 0.0 ms, or 0.5 ms for a beep that starts playback and so is faded in.
 
 weston has a timer in place of a display. When that is more than 1.5 ms late, it counts all later refreshes from the late moment, which moves them by 1.6 ms or more for good. A display does not do that, so `screen-clock.c` puts them back. `ZONDA_UNSTEADY=1` leaves it: a picture can only change on a refresh, so up to half of one (4.2 ms at 120 Hz) then stays between picture and sound until the next start.
 
