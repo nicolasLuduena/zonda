@@ -1,0 +1,808 @@
+// Declarative Platform Presets and built-in WGSL Shader Effects registry,
+// ported from `crates/zonda-plugin/src/registry.rs` and `builtin.rs`
+// (custom shader packs dropped per #209).
+namespace zonda.presets
+
+/// Standard plugins directory name under `<config_dir>/plugins/` and `<project>/plugins/`.
+pub const PLUGINS_DIR_NAME: str = "plugins"
+
+/// Standard manifest filename inside a plugin pack subdirectory (`<plugins>/<pack>/plugin.json`).
+pub const PLUGIN_MANIFEST_FILE_NAME: str = "plugin.json"
+
+/// Skills subdirectory name under `<project>/plugins/skills/` (skipped during preset scanning).
+priv const SKILLS_DIR_NAME: str = "skills"
+
+/// Canonical plugin ID for Zonda's built-in Platform Presets pack.
+pub const BUILTIN_PLATFORM_PRESETS_PLUGIN_ID: str = "zonda.builtin.platform-presets"
+
+/// Canonical plugin ID for Zonda's built-in WGSL Shader Effects & Transitions Pack.
+pub const BUILTIN_SHADER_PACK_PLUGIN_ID: str = "zonda.builtin.shader-effects"
+
+/// Canonical preset ID for vertical 9:16 social video (TikTok, Instagram Reels, YouTube Shorts).
+pub const PRESET_ID_9_16: str = "9:16"
+
+/// Canonical preset ID for portrait 4:5 social feed (Instagram Feed, LinkedIn).
+pub const PRESET_ID_4_5: str = "4:5"
+
+/// Canonical preset ID for square 1:1 social feed (Instagram Feed, LinkedIn).
+pub const PRESET_ID_1_1: str = "1:1"
+
+/// Canonical preset ID for widescreen 16:9 video and graphics (YouTube, LinkedIn).
+pub const PRESET_ID_16_9: str = "16:9"
+
+/// Canonical built-in WGSL color-grading & tint filter shader ID.
+pub const SHADER_FILTER_COLOR_GRADE_ID: str = "color-grade"
+
+/// Canonical built-in WGSL radial vignette filter shader ID.
+pub const SHADER_FILTER_VIGNETTE_ID: str = "vignette"
+
+/// Canonical built-in WGSL clip-to-clip crossfade transition shader ID.
+pub const SHADER_TRANSITION_CROSSFADE_ID: str = "crossfade"
+
+/// Canonical built-in WGSL clip-to-clip horizontal wipe transition shader ID.
+pub const SHADER_TRANSITION_WIPE_HORIZONTAL_ID: str = "wipe-horizontal"
+
+/// Discovery tier from which a plugin or preset was loaded (ordered lowest to highest precedence).
+@derive(Copy, Eq, Show)
+pub enum PluginSource {
+    BuiltIn
+    Global
+    ProjectLocal
+}
+
+pub fn PluginSource.as_str(s: PluginSource) -> str {
+    match s {
+        .BuiltIn => "built_in",
+        .Global => "global",
+        .ProjectLocal => "project_local",
+    }
+}
+
+/// Machine-readable classification for non-fatal untrusted plugin manifest warnings.
+@derive(Copy, Eq, Show)
+pub enum PluginWarningCode {
+    ManifestTooLarge
+    NestingTooDeep
+    MalformedManifest
+    InvalidManifest
+    SkillTooLarge
+    MalformedSkill
+    InvalidSkill
+    ShaderTooLarge
+    InvalidShader
+    PathTraversal
+    TooManyFiles
+    IoError
+}
+
+pub fn PluginWarningCode.as_str(c: PluginWarningCode) -> str {
+    match c {
+        .ManifestTooLarge => "manifest_too_large",
+        .NestingTooDeep => "nesting_too_deep",
+        .MalformedManifest => "malformed_manifest",
+        .InvalidManifest => "invalid_manifest",
+        .SkillTooLarge => "skill_too_large",
+        .MalformedSkill => "malformed_skill",
+        .InvalidSkill => "invalid_skill",
+        .ShaderTooLarge => "shader_too_large",
+        .InvalidShader => "invalid_shader",
+        .PathTraversal => "path_traversal",
+        .TooManyFiles => "too_many_files",
+        .IoError => "io_error",
+    }
+}
+
+/// Structured warning emitted when an untrusted global or project-local plugin manifest is rejected.
+@derive(Eq, Show)
+pub struct PluginWarning {
+    pub source: PluginSource
+    pub path: str
+    pub code: PluginWarningCode
+    pub message: str
+}
+
+/// Registered declarative plugin manifest paired with its winning discovery tier.
+@derive(Eq, Show)
+pub struct LoadedPlugin {
+    pub manifest: PluginManifest
+    pub source: PluginSource
+    pub manifest_path: Option<str> = .None
+}
+
+/// Resolved Platform Preset entry paired with its owning plugin ID and winning discovery tier.
+@derive(Eq, Show)
+pub struct ResolvedPlatformPreset {
+    pub preset: PlatformPreset
+    pub plugin_id: str
+    pub source: PluginSource
+}
+
+/// Resolved built-in WGSL shader effect paired with its owning plugin ID, winning tier,
+/// validated WGSL source, and lowercase SHA-256 hex digest.
+@derive(Eq, Show)
+pub struct ResolvedShaderEffect {
+    pub shader: ShaderPackEntry
+    pub plugin_id: str
+    pub source: PluginSource
+    pub manifest_path: Option<str> = .None
+    pub wgsl_source: str
+    pub sha256: str
+}
+
+/// Returns the built-in Platform Presets manifest parsed from `zonda.data`.
+pub fn builtin_platform_presets_manifest() -> PluginManifest fails { PluginError } {
+    let .Some(json) = zonda.data.builtin("platform_presets") else {
+        fail .InvalidField {
+            field: "builtin.platform_presets",
+            reason: "missing built-in platform presets data",
+        }
+    }
+    PluginManifest.from_json_str(json)?
+}
+
+/// Returns the built-in WGSL Shader Pack manifest parsed from `zonda.data`.
+pub fn builtin_shader_pack_manifest() -> ShaderPackManifest fails { PluginError } {
+    let .Some(json) = zonda.data.builtin("shader_pack") else {
+        fail .InvalidField {
+            field: "builtin.shader_pack",
+            reason: "missing built-in shader pack data",
+        }
+    }
+    ShaderPackManifest.from_json_bytes_with_limits(json, PluginParseLimits.default())?
+}
+
+/// Declarative registry holding built-in + discovered Platform Presets and the four built-in
+/// WGSL shader effects (`color-grade`, `vignette`, `crossfade`, `wipe-horizontal`).
+@derive(Eq, Show)
+pub struct PluginRegistry {
+    plugins: Map<str, LoadedPlugin>
+    platform_presets: Map<str, ResolvedPlatformPreset>
+    shader_effects: Map<str, ResolvedShaderEffect>
+    warnings: Vec<PluginWarning>
+}
+
+/// Constructs a pure registry containing only Zonda's built-in Platform Presets and four
+/// built-in WGSL shader effects (no filesystem access required).
+pub fn PluginRegistry.builtin() -> PluginRegistry fails { PluginError } {
+    let registry = PluginRegistry {
+        plugins: Map.new(),
+        platform_presets: Map.new(),
+        shader_effects: Map.new(),
+        warnings: [],
+    }
+    let builtin_manifest = builtin_platform_presets_manifest()?
+    builtin_manifest.validate()?
+    registry.register_manifest(move builtin_manifest, .BuiltIn, .None)
+
+    let builtin_shaders = builtin_shader_pack_manifest()?
+    builtin_shaders.validate()?
+    registry.register_builtin_shader_pack(move builtin_shaders)
+
+    registry.rebuild_platform_presets()
+    registry
+}
+
+/// Discovers declarative Platform Preset plugins across built-in, optional global
+/// (`<config_dir>/plugins/`), and optional project-local (`<project_dir>/plugins/`) tiers
+/// using `PluginParseLimits.default()`. Built-in shader effects are always registered;
+/// custom shader packs on disk are ignored (#209).
+pub fn PluginRegistry.discover(
+    global_config_dir: Option<str>,
+    project_dir: Option<str>,
+) -> PluginRegistry needs { std.sys.Fs } fails { PluginError } {
+    PluginRegistry.discover_with_limits(global_config_dir, project_dir, PluginParseLimits.default())?
+}
+
+/// Discovers declarative Platform Preset plugins with explicit pre-decode `PluginParseLimits`.
+/// Explicit path traversal (`..`) in `global_config_dir` or `project_dir` returns `Err`.
+/// Untrusted or malformed files emit structured `PluginWarning` entries without failing discovery.
+pub fn PluginRegistry.discover_with_limits(
+    global_config_dir: Option<str>,
+    project_dir: Option<str>,
+    limits: PluginParseLimits,
+) -> PluginRegistry needs { std.sys.Fs } fails { PluginError } {
+    if global_config_dir is .Some(dir) {
+        try {
+            zonda.doc.validate_no_traversal_str(dir)?
+        } catch {
+            _ => fail .PathTraversal { path: dir.clone() },
+        }
+    }
+    if project_dir is .Some(dir) {
+        try {
+            zonda.doc.validate_no_traversal_str(dir)?
+        } catch {
+            _ => fail .PathTraversal { path: dir.clone() },
+        }
+    }
+
+    let registry = PluginRegistry.builtin()?
+
+    if global_config_dir is .Some(cfg_dir) {
+        registry.scan_parent_plugins_dir(cfg_dir, .Global, limits)
+    }
+    if project_dir is .Some(proj_dir) {
+        registry.scan_parent_plugins_dir(proj_dir, .ProjectLocal, limits)
+    }
+
+    registry.rebuild_platform_presets()
+    registry
+}
+
+/// Returns all active plugins sorted deterministically by plugin ID.
+pub fn PluginRegistry.plugins(reg: PluginRegistry) -> Vec<LoadedPlugin> {
+    let out: Vec<LoadedPlugin> = []
+    for k in zonda.doc.sorted_keys(reg.plugins) {
+        let .Some(p) = reg.plugins.lookup(k) else { continue }
+        out.push(move p)
+    }
+    out
+}
+
+/// Looks up an active plugin by ID.
+pub fn PluginRegistry.plugin(reg: PluginRegistry, id: str) -> Option<LoadedPlugin> {
+    reg.plugins.lookup(id)
+}
+
+/// Returns all active Platform Presets sorted deterministically by preset ID.
+pub fn PluginRegistry.platform_presets(reg: PluginRegistry) -> Vec<ResolvedPlatformPreset> {
+    let out: Vec<ResolvedPlatformPreset> = []
+    for k in zonda.doc.sorted_keys(reg.platform_presets) {
+        let .Some(p) = reg.platform_presets.lookup(k) else { continue }
+        out.push(move p)
+    }
+    out
+}
+
+/// Looks up an active Platform Preset by ID.
+pub fn PluginRegistry.platform_preset(reg: PluginRegistry, id: str) -> Option<ResolvedPlatformPreset> {
+    reg.platform_presets.lookup(id)
+}
+
+/// Returns all resolved built-in WGSL shader effects sorted deterministically by ID.
+pub fn PluginRegistry.shader_effects(reg: PluginRegistry) -> Vec<ResolvedShaderEffect> {
+    let out: Vec<ResolvedShaderEffect> = []
+    for k in zonda.doc.sorted_keys(reg.shader_effects) {
+        let .Some(e) = reg.shader_effects.lookup(k) else { continue }
+        out.push(move e)
+    }
+    out
+}
+
+/// Looks up a resolved built-in WGSL shader effect by ID.
+pub fn PluginRegistry.shader_effect(reg: PluginRegistry, shader_id: str) -> Option<ResolvedShaderEffect> {
+    reg.shader_effects.lookup(shader_id)
+}
+
+/// Returns structured warnings emitted while loading untrusted global or project-local manifests.
+pub fn PluginRegistry.warnings(reg: PluginRegistry) -> Vec<PluginWarning> {
+    reg.warnings.clone()
+}
+
+/// Emits typed `zonda.proto.Command`s applying `preset_id` to `composition_id` without mutating
+/// `zonda.doc.Project` directly (ADR-0001).
+pub fn PluginRegistry.apply_platform_preset_commands(
+    reg: PluginRegistry,
+    preset_id: str,
+    composition_id: str,
+) -> Vec<zonda.proto.Command> fails { PluginError } {
+    let .Some(resolved) = reg.platform_presets.get_view(preset_id) else {
+        fail .PresetNotFound { preset_id: preset_id.clone() }
+    }
+    resolved.preset.apply_commands(resolved.plugin_id, composition_id)?
+}
+
+/// Builds a validated atomic `zonda.proto.Transaction` applying `preset_id` to `composition_id`.
+pub fn PluginRegistry.build_apply_platform_preset_transaction(
+    reg: PluginRegistry,
+    preset_id: str,
+    composition_id: str,
+) -> zonda.proto.Transaction fails { PluginError } {
+    let .Some(resolved) = reg.platform_presets.get_view(preset_id) else {
+        fail .PresetNotFound { preset_id: preset_id.clone() }
+    }
+    let commands = resolved.preset.apply_commands(resolved.plugin_id, composition_id)?
+    let label = "Apply Platform Preset ${resolved.preset.id}"
+    try { zonda.proto.Transaction.new(label, move commands)? } catch { e => fail .Proto(e) }
+}
+
+/// Emits typed `zonda.proto.Command`s applying a built-in `.wgsl` filter shader onto a static
+/// Page Layer or timed Track Clip without mutating `project` directly (ADR-0001).
+pub fn PluginRegistry.apply_shader_filter_commands(
+    reg: PluginRegistry,
+    shader_id: str,
+    project: zonda.doc.Project,
+    options: ApplyShaderFilterOptions,
+) -> Vec<zonda.proto.Command> fails { PluginError } {
+    let .Some(resolved) = reg.shader_effects.get_view(shader_id) else {
+        fail .ShaderNotFound { shader_id: shader_id.clone() }
+    }
+    build_apply_shader_filter_commands(
+        resolved.shader,
+        resolved.wgsl_source,
+        resolved.sha256,
+        project,
+        options,
+    )?
+}
+
+/// Builds a validated atomic `zonda.proto.Transaction` applying a built-in `.wgsl` filter shader.
+pub fn PluginRegistry.build_apply_shader_filter_transaction(
+    reg: PluginRegistry,
+    shader_id: str,
+    project: zonda.doc.Project,
+    options: ApplyShaderFilterOptions,
+) -> zonda.proto.Transaction fails { PluginError } {
+    let commands = reg.apply_shader_filter_commands(shader_id, project, options)?
+    build_shader_effects_transaction("Apply WGSL Filter $shader_id", move commands)?
+}
+
+/// Emits typed `zonda.proto.Command`s applying a built-in `.wgsl` clip-to-clip transition shader
+/// without mutating `project` directly (ADR-0001).
+pub fn PluginRegistry.apply_clip_transition_commands(
+    reg: PluginRegistry,
+    shader_id: str,
+    project: zonda.doc.Project,
+    options: ApplyClipTransitionOptions,
+) -> Vec<zonda.proto.Command> fails { PluginError } {
+    let .Some(resolved) = reg.shader_effects.get_view(shader_id) else {
+        fail .ShaderNotFound { shader_id: shader_id.clone() }
+    }
+    build_apply_clip_transition_commands(
+        resolved.shader,
+        resolved.wgsl_source,
+        resolved.sha256,
+        project,
+        options,
+    )?
+}
+
+/// Builds a validated atomic `zonda.proto.Transaction` applying a built-in `.wgsl` clip transition.
+pub fn PluginRegistry.build_apply_clip_transition_transaction(
+    reg: PluginRegistry,
+    shader_id: str,
+    project: zonda.doc.Project,
+    options: ApplyClipTransitionOptions,
+) -> zonda.proto.Transaction fails { PluginError } {
+    let commands = reg.apply_clip_transition_commands(shader_id, project, options)?
+    build_shader_effects_transaction("Apply WGSL Transition $shader_id", move commands)?
+}
+
+/// Registers a validated `PluginManifest` into the registry and rebuilds resolved presets.
+pub fn PluginRegistry.register_plugin_manifest(
+    mut reg: PluginRegistry,
+    move manifest: PluginManifest,
+    source: PluginSource,
+    manifest_path: Option<str>,
+) {
+    reg.register_manifest(move manifest, source, manifest_path)
+    reg.rebuild_platform_presets()
+}
+
+priv fn PluginRegistry.register_manifest(
+    mut reg: PluginRegistry,
+    move manifest: PluginManifest,
+    source: PluginSource,
+    manifest_path: Option<str>,
+) {
+    let id = manifest.id.clone()
+    reg.plugins.insert(
+        move id,
+        LoadedPlugin {
+            manifest: move manifest,
+            source,
+            manifest_path: manifest_path.clone(),
+        },
+    )
+}
+
+priv fn PluginRegistry.register_builtin_shader_pack(
+    mut reg: PluginRegistry,
+    move manifest: ShaderPackManifest,
+) {
+    let plugin_id = manifest.id.clone()
+    for entry in move manifest.shaders {
+        let .Some(wgsl_source) = entry.wgsl_inline.clone() else { continue }
+        let res = try validate_builtin_wgsl_source(
+            wgsl_source,
+            entry.kind,
+            zonda.doc.MAX_WGSL_SHADER_BYTES,
+        )
+        let .Ok(sha256) = res else { continue }
+        let id = entry.id.clone()
+        reg.shader_effects.insert(
+            move id,
+            ResolvedShaderEffect {
+                shader: move entry,
+                plugin_id: plugin_id.clone(),
+                source: .BuiltIn,
+                manifest_path: .None,
+                wgsl_source: move wgsl_source,
+                sha256: move sha256,
+            },
+        )
+    }
+}
+
+priv fn PluginRegistry.rebuild_platform_presets(mut reg: PluginRegistry) {
+    reg.platform_presets = Map.new()
+    let tiers: [PluginSource; 3] = [.BuiltIn, .Global, .ProjectLocal]
+    let plugin_keys = zonda.doc.sorted_keys(reg.plugins)
+    for tier in tiers {
+        for key in plugin_keys {
+            let .Some(loaded) = reg.plugins.get_view(key) else { continue }
+            if loaded.source != tier { continue }
+            for preset in loaded.manifest.platform_presets {
+                reg.platform_presets.insert(
+                    preset.id.clone(),
+                    ResolvedPlatformPreset {
+                        preset: preset.clone(),
+                        plugin_id: loaded.manifest.id.clone(),
+                        source: loaded.source,
+                    },
+                )
+            }
+        }
+    }
+}
+
+priv fn PluginRegistry.scan_parent_plugins_dir(
+    mut reg: PluginRegistry,
+    parent_dir: str,
+    source: PluginSource,
+    limits: PluginParseLimits,
+) needs { std.sys.Fs } {
+    let canon_res = try canonicalize_dir_entry(parent_dir)
+    let canonical_parent = match canon_res {
+        .Ok(p) => p,
+        .Err(err) => {
+            if err is .Io { kind, .. } && kind == "NotFound" { return () }
+            reg.warnings.push(PluginWarning {
+                source,
+                path: parent_dir.clone(),
+                code: .IoError,
+                message: "failed to canonicalize plugin parent directory: ${err.message()}",
+            })
+            return ()
+        },
+    }
+
+    if !is_dir_path(canonical_parent) {
+        reg.warnings.push(PluginWarning {
+            source,
+            path: canonical_parent.clone(),
+            code: .InvalidManifest,
+            message: "plugin parent path is not a directory",
+        })
+        return ()
+    }
+
+    let root_res = try zonda.doc.verify_existing_child_within_root(canonical_parent, PLUGINS_DIR_NAME)
+    let plugins_root = match root_res {
+        .Ok(.Some(p)) => p,
+        .Ok(.None) => return (),
+        .Err(zonda.doc.DocError.PathTraversal { path }) => {
+            reg.warnings.push(PluginWarning {
+                source,
+                path: path.clone(),
+                code: .PathTraversal,
+                message: "plugins directory escapes root boundary via symlink",
+            })
+            return ()
+        },
+        .Err(err) => {
+            reg.warnings.push(PluginWarning {
+                source,
+                path: join_child_path(canonical_parent, PLUGINS_DIR_NAME),
+                code: .IoError,
+                message: err.message(),
+            })
+            return ()
+        },
+    }
+
+    if !is_dir_path(plugins_root) {
+        reg.warnings.push(PluginWarning {
+            source,
+            path: plugins_root.clone(),
+            code: .InvalidManifest,
+            message: "plugins path exists but is not a directory",
+        })
+        return ()
+    }
+
+    let list_res = try std.sys.Fs.list(plugins_root)
+    let raw_entries = match list_res {
+        .Ok(e) => e,
+        .Err(err) => {
+            reg.warnings.push(PluginWarning {
+                source,
+                path: plugins_root.clone(),
+                code: .IoError,
+                message: "failed to read plugins directory: ${err.kind.message()}",
+            })
+            return ()
+        },
+    }
+
+    let read_cap = if limits.max_files > 0u64 {
+        let prod = limits.max_files * 4u64
+        if prod < limits.max_files { std.u64.MAX } else { prod }
+    } else {
+        1u64
+    }
+    let names: Vec<str> = []
+    let dir_truncated = for entry in raw_entries {
+        if names.len() >= read_cap {
+            break true
+        }
+        names.push(entry.name.clone())
+    } else {
+        false
+    }
+    names.sort()
+
+    let scanned: u64 = 0
+    let emitted_too_many = for entry_name in names {
+        if scanned >= limits.max_files {
+            reg.warnings.push(PluginWarning {
+                source,
+                path: plugins_root.clone(),
+                code: .TooManyFiles,
+                message: "plugins directory exceeded maximum scanned entry limit (${limits.max_files})",
+            })
+            break true
+        }
+        scanned += 1
+
+        let entry_path = join_child_path(plugins_root, entry_name)
+        let entry_canon_res = try canonicalize_dir_entry(entry_path)
+        let canonical_entry = match entry_canon_res {
+            .Ok(p) => p,
+            .Err(err) => {
+                if err is .Io { kind, .. } && kind == "NotFound" {
+                    reg.warnings.push(PluginWarning {
+                        source,
+                        path: entry_path.clone(),
+                        code: .PathTraversal,
+                        message: "dangling symlink or unreadable plugin entry rejected",
+                    })
+                } else {
+                    reg.warnings.push(PluginWarning {
+                        source,
+                        path: entry_path.clone(),
+                        code: .IoError,
+                        message: "failed to resolve plugin entry `$entry_name`: ${err.message()}",
+                    })
+                }
+                continue
+            },
+        }
+
+        if !path_starts_with_root(canonical_entry, plugins_root) {
+            reg.warnings.push(PluginWarning {
+                source,
+                path: entry_path.clone(),
+                code: .PathTraversal,
+                message: "plugin entry escapes plugins root via symlink",
+            })
+            continue
+        }
+
+        if is_file_path(canonical_entry) {
+            if has_json_extension_ignore_case(canonical_entry) {
+                reg.load_manifest_file(canonical_entry, source, limits)
+            }
+        } else if is_dir_path(canonical_entry) {
+            if source is .ProjectLocal && entry_name == SKILLS_DIR_NAME {
+                continue
+            }
+            let manifest_res = try zonda.doc.verify_existing_child_within_root(
+                canonical_entry,
+                PLUGIN_MANIFEST_FILE_NAME,
+            )
+            match manifest_res {
+                .Ok(.Some(manifest_path)) => {
+                    if !path_starts_with_root(manifest_path, plugins_root) {
+                        reg.warnings.push(PluginWarning {
+                            source,
+                            path: join_child_path(canonical_entry, PLUGIN_MANIFEST_FILE_NAME),
+                            code: .PathTraversal,
+                            message: "$PLUGIN_MANIFEST_FILE_NAME escapes plugins root via symlink",
+                        })
+                        continue
+                    }
+                    if is_file_path(manifest_path) {
+                        reg.load_manifest_file(manifest_path, source, limits)
+                    } else {
+                        reg.warnings.push(PluginWarning {
+                            source,
+                            path: manifest_path.clone(),
+                            code: .InvalidManifest,
+                            message: "$PLUGIN_MANIFEST_FILE_NAME is not a regular file",
+                        })
+                    }
+                },
+                .Ok(.None) => {},
+                .Err(zonda.doc.DocError.PathTraversal { path }) => {
+                    reg.warnings.push(PluginWarning {
+                        source,
+                        path: path.clone(),
+                        code: .PathTraversal,
+                        message: "$PLUGIN_MANIFEST_FILE_NAME escapes plugin directory via symlink",
+                    })
+                },
+                .Err(err) => {
+                    reg.warnings.push(PluginWarning {
+                        source,
+                        path: join_child_path(canonical_entry, PLUGIN_MANIFEST_FILE_NAME),
+                        code: .IoError,
+                        message: err.message(),
+                    })
+                },
+            }
+        }
+    } else {
+        false
+    }
+
+    if dir_truncated && !emitted_too_many {
+        reg.warnings.push(PluginWarning {
+            source,
+            path: plugins_root.clone(),
+            code: .TooManyFiles,
+            message: "plugins directory exceeded maximum scanned entry limit (${limits.max_files})",
+        })
+    }
+}
+
+priv fn PluginRegistry.load_manifest_file(
+    mut reg: PluginRegistry,
+    manifest_path: str,
+    source: PluginSource,
+    limits: PluginParseLimits,
+) needs { std.sys.Fs } {
+    let doc_limits = zonda.doc.ParseLimits {
+        max_bytes: limits.max_bytes,
+        max_depth: limits.max_depth,
+    }
+    let read_res = try zonda.doc.read_bounded_file(manifest_path, doc_limits)
+    let bytes = match read_res {
+        .Ok(b) => b,
+        .Err(zonda.doc.DocError.FileTooLarge { actual, max }) => {
+            reg.warnings.push(PluginWarning {
+                source,
+                path: manifest_path.clone(),
+                code: .ManifestTooLarge,
+                message: "plugin manifest exceeds size limit ($actual bytes > $max bytes)",
+            })
+            return ()
+        },
+        .Err(err) => {
+            reg.warnings.push(PluginWarning {
+                source,
+                path: manifest_path.clone(),
+                code: .IoError,
+                message: err.message(),
+            })
+            return ()
+        },
+    }
+
+    // Custom shader packs (#209) are ignored rather than registered or sent to a shader compiler.
+    if looks_like_shader_pack_json(bytes.view_of(), limits) {
+        return ()
+    }
+
+    let parsed = try PluginManifest.from_json_bytes_with_limits(bytes.view_of(), limits)
+    match parsed {
+        .Ok(manifest) => reg.register_manifest(move manifest, source, .Some(manifest_path.clone())),
+        .Err(err) => reg.push_manifest_warning(manifest_path, source, err),
+    }
+}
+
+priv fn PluginRegistry.push_manifest_warning(
+    mut reg: PluginRegistry,
+    manifest_path: str,
+    source: PluginSource,
+    err: PluginError,
+) {
+    let code: PluginWarningCode = match err {
+        .ManifestTooLarge { .. } | .OutputTooLarge { .. } => .ManifestTooLarge,
+        .NestingTooDeep { .. } => .NestingTooDeep,
+        .MalformedJson { .. } | .InvalidUtf8 { .. } => .MalformedManifest,
+        .UnsupportedSchemaVersion { .. }
+        | .InvalidField { .. }
+        | .PresetNotFound { .. }
+        | .BrandKitNotFound { .. }
+        | .VariableTypeMismatch { .. }
+        | .ToolNotFound { .. }
+        | .SkillNotFound { .. }
+        | .CopyGuideNotFound { .. }
+        | .CopyTemplateNotFound { .. }
+        | .CaptionStyleNotFound { .. }
+        | .ShaderNotFound { .. }
+        | .MockBinaryNotFound
+        | .Proto(_) => .InvalidManifest,
+        .ShaderTooLarge { .. } => .ShaderTooLarge,
+        .InvalidShader { .. } => .InvalidShader,
+        .SkillTooLarge { .. } => .SkillTooLarge,
+        .MalformedSkill { .. } => .MalformedSkill,
+        .PathTraversal { .. } => .PathTraversal,
+        .Doc(zonda.doc.DocError.PathTraversal { .. }) => .PathTraversal,
+        .Doc(zonda.doc.DocError.NestingTooDeep { .. }) => .NestingTooDeep,
+        .Doc(zonda.doc.DocError.FileTooLarge { .. }) => .ManifestTooLarge,
+        .Doc(zonda.doc.DocError.InvalidField { .. })
+        | .Doc(zonda.doc.DocError.InvalidProjectName { .. }) => .InvalidManifest,
+        .Doc(_) | .Io { .. } => .IoError,
+    }
+    reg.warnings.push(PluginWarning {
+        source,
+        path: manifest_path.clone(),
+        code,
+        message: err.message(),
+    })
+}
+
+priv fn looks_like_shader_pack_json(bytes: [u8], limits: PluginParseLimits) -> bool {
+    if bytes.len > limits.max_bytes { return false }
+    let depth_res = try zonda.doc.validate_json_depth(bytes, limits.max_depth)
+    if depth_res is .Err(_) { return false }
+    let text_res = try std.text.from_utf8_slice(bytes)
+    let .Ok(text) = text_res else { return false }
+    let val_res = try std.json.Value.parse(text)
+    let .Ok(val) = val_res else { return false }
+    val.get_view("shaders") is .Some(_)
+}
+
+priv fn canonicalize_dir_entry(path: str) -> str needs { std.sys.Fs } fails { PluginError } {
+    try {
+        zonda.doc.canonicalize_existing(path)?
+    } catch {
+        zonda.doc.DocError.Io { path: p, kind, detail } => fail .Io { path: p, kind, detail },
+        other => fail .Doc(other),
+    }
+}
+
+priv fn is_dir_path(path: str) -> bool needs { std.sys.Fs } {
+    let st = try { std.sys.Fs.stat(path)? } catch { std.sys.IoError { .. } => return false }
+    st.kind is .Dir
+}
+
+priv fn is_file_path(path: str) -> bool needs { std.sys.Fs } {
+    let st = try { std.sys.Fs.stat(path)? } catch { std.sys.IoError { .. } => return false }
+    st.kind is .File
+}
+
+priv fn join_child_path(dir: str, child: str) -> str {
+    if dir.ends_with("/") { "$dir$child" } else { "$dir/$child" }
+}
+
+priv fn path_starts_with_root(path: str, root: str) -> bool {
+    if root == "" { return false }
+    let end = root.len()
+    while end > 1 && root.byte(end - 1) == '/' { end -= 1 }
+    let norm = "${root[..end]}"
+    if norm == "/" {
+        path.starts_with("/")
+    } else if path == norm {
+        true
+    } else {
+        path.starts_with("$norm/")
+    }
+}
+
+priv fn has_json_extension_ignore_case(path: str) -> bool {
+    let n = path.len()
+    if n < 5 { return false }
+    let b0 = path.byte(n - 5)
+    let b1 = ascii_lower(path.byte(n - 4))
+    let b2 = ascii_lower(path.byte(n - 3))
+    let b3 = ascii_lower(path.byte(n - 2))
+    let b4 = ascii_lower(path.byte(n - 1))
+    b0 == '.' && b1 == 'j' && b2 == 's' && b3 == 'o' && b4 == 'n'
+}
+
+priv fn ascii_lower(b: u8) -> u8 {
+    if b >= 65u8 && b <= 90u8 { b + 32u8 } else { b }
+}

@@ -1,0 +1,850 @@
+// Declarative Platform Preset manifests, safe-zone overlays, export defaults, and pure
+// `zonda.proto.Command` builders, ported from `crates/zonda-plugin/src/manifest.rs`.
+namespace zonda.presets
+
+/// Current declarative plugin manifest schema version.
+pub const PLUGIN_MANIFEST_SCHEMA_VERSION: u32 = 1u32
+
+/// Default maximum byte size allowed when loading untrusted plugin manifests (256 KiB).
+pub const DEFAULT_MAX_PLUGIN_MANIFEST_BYTES: u64 = 256 * 1024
+
+/// Default maximum JSON container nesting depth allowed when loading untrusted plugin manifests.
+pub const DEFAULT_MAX_PLUGIN_MANIFEST_DEPTH: u64 = 32
+
+/// Default maximum number of entries scanned per plugin directory tier.
+pub const DEFAULT_MAX_PLUGIN_FILES: u64 = 256
+
+/// Default maximum number of platform presets allowed inside a single plugin manifest.
+pub const DEFAULT_MAX_PRESETS_PER_MANIFEST: u64 = 64
+
+/// Default maximum byte size allowed when loading markdown skills (128 KiB).
+pub const DEFAULT_MAX_SKILL_BYTES: u64 = 128 * 1024
+
+/// Namespaced prefix under `Project.ext` storing applied Platform Preset and safe-zone metadata.
+pub const PLATFORM_PRESET_EXT_NAMESPACE: str = "zonda.platform_preset"
+
+priv const MAX_PLATFORMS_PER_PRESET: u64 = 32
+priv const RECT_EPSILON: f32 = 1e-5f32
+
+/// Pre-decode resource bounds enforced when parsing untrusted plugin manifests and scanning directories.
+@derive(Copy, Eq, Show)
+pub struct PluginParseLimits {
+    pub max_bytes: u64 = DEFAULT_MAX_PLUGIN_MANIFEST_BYTES
+    pub max_depth: u64 = DEFAULT_MAX_PLUGIN_MANIFEST_DEPTH
+    pub max_files: u64 = DEFAULT_MAX_PLUGIN_FILES
+    pub max_skill_bytes: u64 = DEFAULT_MAX_SKILL_BYTES
+}
+
+pub fn PluginParseLimits.default() -> PluginParseLimits {
+    PluginParseLimits {
+        max_bytes: DEFAULT_MAX_PLUGIN_MANIFEST_BYTES,
+        max_depth: DEFAULT_MAX_PLUGIN_MANIFEST_DEPTH,
+        max_files: DEFAULT_MAX_PLUGIN_FILES,
+        max_skill_bytes: DEFAULT_MAX_SKILL_BYTES,
+    }
+}
+
+/// Normalized rectangle in `[0.0, 1.0]` canvas coordinates used for action/title safe-zone overlays.
+@derive(Copy, Eq, Show)
+pub struct NormalizedRect {
+    pub x: f32
+    pub y: f32
+    pub width: f32
+    pub height: f32
+}
+
+/// Returns `[x, y, width, height]` suitable for passing into guide overlays.
+pub fn NormalizedRect.as_array(rect: NormalizedRect) -> [f32; 4] {
+    [rect.x, rect.y, rect.width, rect.height]
+}
+
+pub fn NormalizedRect.validate(rect: NormalizedRect, field: str) fails { PluginError } {
+    if !zonda.doc.is_finite_f32(rect.x)
+        || !zonda.doc.is_finite_f32(rect.y)
+        || !zonda.doc.is_finite_f32(rect.width)
+        || !zonda.doc.is_finite_f32(rect.height)
+    {
+        fail .InvalidField {
+            field: field.clone(),
+            reason: "normalized rectangle coordinates must be finite",
+        }
+    }
+    if rect.x < 0.0f32 || rect.y < 0.0f32 || rect.width <= 0.0f32 || rect.height <= 0.0f32 {
+        fail .InvalidField {
+            field: field.clone(),
+            reason: "normalized rectangle must have non-negative origin and strictly positive size",
+        }
+    }
+    if rect.x + rect.width > 1.0f32 + RECT_EPSILON || rect.y + rect.height > 1.0f32 + RECT_EPSILON {
+        fail .InvalidField {
+            field: field.clone(),
+            reason: "normalized rectangle must stay within [0.0, 1.0] canvas bounds",
+        }
+    }
+}
+
+/// Action-safe (90% standard) and title-safe (80% standard) overlay rectangles for a Platform Preset.
+@derive(Copy, Eq, Show)
+pub struct SafeZoneGuides {
+    pub action_safe: NormalizedRect
+    pub title_safe: NormalizedRect
+}
+
+/// Canonical centered 90% action-safe and 80% title-safe overlay rectangles.
+pub fn SafeZoneGuides.standard_90_80() -> SafeZoneGuides {
+    SafeZoneGuides {
+        action_safe: NormalizedRect {
+            x: 0.05f32,
+            y: 0.05f32,
+            width: 0.90f32,
+            height: 0.90f32,
+        },
+        title_safe: NormalizedRect {
+            x: 0.10f32,
+            y: 0.10f32,
+            width: 0.80f32,
+            height: 0.80f32,
+        },
+    }
+}
+
+pub fn SafeZoneGuides.validate(g: SafeZoneGuides) fails { PluginError } {
+    g.action_safe.validate("safe_zones.action_safe")?
+    g.title_safe.validate("safe_zones.title_safe")?
+}
+
+/// Default export format and exact rational frame rate declared by a Platform Preset.
+@derive(Copy, Eq, Show)
+pub struct ExportDefaults {
+    pub format: zonda.doc.ExportFormat
+    pub frame_rate: zonda.time.FrameRate
+}
+
+pub fn ExportDefaults.validate(ed: ExportDefaults) fails { PluginError } {
+    match ed.format {
+        .Png | .Jpg | .Webp | .Pdf | .Mp4 => {},
+    }
+    try {
+        ed.frame_rate.validate()?
+    } catch {
+        _ => fail .InvalidField {
+            field: "export_defaults.frame_rate",
+            reason: "frame_rate numerator and denominator must be strictly positive",
+        },
+    }
+}
+
+/// Declarative Platform Preset pack entry (strictly outside `zonda.doc` Core).
+@derive(Eq, Show)
+pub struct PlatformPreset {
+    pub id: str
+    pub name: str
+    pub aspect_ratio: str
+    pub width: u32
+    pub height: u32
+    pub platforms: Vec<str>
+    pub export_defaults: ExportDefaults
+    pub safe_zones: SafeZoneGuides
+}
+
+pub fn PlatformPreset.validate(p: PlatformPreset) fails { PluginError } {
+    validate_plugin_identifier(p.id, "platform_preset.id")?
+    try { zonda.doc.validate_label(p.name, "platform_preset.name")? } catch { e => fail .Doc(e) }
+    try { zonda.doc.validate_label(p.aspect_ratio, "platform_preset.aspect_ratio")? } catch { e => fail .Doc(e) }
+    if p.width == 0u32 || p.height == 0u32 {
+        fail .InvalidField {
+            field: "platform_preset.dimensions",
+            reason: "width and height must be greater than zero",
+        }
+    }
+    if p.width > zonda.doc.MAX_CANVAS_DIMENSION || p.height > zonda.doc.MAX_CANVAS_DIMENSION {
+        fail .InvalidField {
+            field: "platform_preset.dimensions",
+            reason: "dimensions exceed maximum supported canvas size",
+        }
+    }
+    if p.platforms.is_empty() || p.platforms.len() > MAX_PLATFORMS_PER_PRESET {
+        fail .InvalidField {
+            field: "platform_preset.platforms",
+            reason: "preset must list between 1 and 32 target platforms",
+        }
+    }
+    for platform in p.platforms {
+        try { zonda.doc.validate_label(platform, "platform_preset.platforms")? } catch { e => fail .Doc(e) }
+    }
+    p.export_defaults.validate()?
+    p.safe_zones.validate()?
+}
+
+/// Emits typed `zonda.proto.Command`s applying this Platform Preset to `composition_id`
+/// without mutating `zonda.doc.Project` directly (ADR-0001).
+pub fn PlatformPreset.apply_commands(
+    p: PlatformPreset,
+    plugin_id: str,
+    composition_id: str,
+) -> Vec<zonda.proto.Command> fails { PluginError } {
+    p.validate()?
+    validate_plugin_identifier(plugin_id, "plugin.id")?
+    let ns = composition_preset_ext_key(composition_id)?
+
+    let metadata = AppliedPlatformPresetMetadata {
+        preset_id: p.id.clone(),
+        plugin_id: plugin_id.clone(),
+        name: p.name.clone(),
+        aspect_ratio: p.aspect_ratio.clone(),
+        width: p.width,
+        height: p.height,
+        platforms: p.platforms.clone(),
+        export_defaults: p.export_defaults,
+        safe_zones: p.safe_zones,
+    }
+    // Rust uses `serde_json::to_value(&metadata)` which promotes f32 -> f64 and sorts object keys.
+    let w = std.json.Writer.new()
+    write_applied_platform_preset_metadata_inner(metadata, true, mut w)
+    let raw_json = w.finish()
+    let r = zonda.doc.JsonReader.new(raw_json)
+    let ext_value = try { r.read_canonical_value()? } catch { e => fail map_reader_err(e) }
+
+    let resize_cmd = zonda.proto.Command.ResizeComposition {
+        composition_id: composition_id.clone(),
+        width: p.width,
+        height: p.height,
+    }
+    let ext_cmd = zonda.proto.Command.SetProjectExt {
+        r#namespace: move ns,
+        value: .Some(move ext_value),
+    }
+    try { resize_cmd.validate()? } catch { e => fail .Proto(e) }
+    try { ext_cmd.validate()? } catch { e => fail .Proto(e) }
+
+    [move resize_cmd, move ext_cmd]
+}
+
+/// Declarative plugin manifest loaded from built-in, global, or project-local packs.
+@derive(Eq, Show)
+pub struct PluginManifest {
+    pub schema_version: u32
+    pub id: str
+    pub name: str
+    pub version: str
+    pub description: Option<str> = .None
+    pub platform_presets: Vec<PlatformPreset> = []
+}
+
+pub fn PluginManifest.validate(m: PluginManifest) fails { PluginError } {
+    if m.schema_version != PLUGIN_MANIFEST_SCHEMA_VERSION {
+        fail .UnsupportedSchemaVersion {
+            found: m.schema_version,
+            expected: PLUGIN_MANIFEST_SCHEMA_VERSION,
+        }
+    }
+    validate_plugin_identifier(m.id, "manifest.id")?
+    try { zonda.doc.validate_label(m.name, "manifest.name")? } catch { e => fail .Doc(e) }
+    try { zonda.doc.validate_label(m.version, "manifest.version")? } catch { e => fail .Doc(e) }
+    if m.description is .Some(desc) && zonda.doc.contains_nul(desc) {
+        fail .InvalidField {
+            field: "manifest.description",
+            reason: "description cannot contain NUL bytes",
+        }
+    }
+    if m.platform_presets.len() > DEFAULT_MAX_PRESETS_PER_MANIFEST {
+        fail .InvalidField {
+            field: "manifest.platform_presets",
+            reason: "manifest exceeds maximum allowed platform presets",
+        }
+    }
+    let seen_ids: Set<str> = Set.new()
+    for preset in m.platform_presets {
+        preset.validate()?
+        if !seen_ids.insert(preset.id.clone()) {
+            fail .InvalidField {
+                field: "manifest.platform_presets",
+                reason: "duplicate platform preset id within manifest",
+            }
+        }
+    }
+}
+
+/// Parses and validates an untrusted manifest byte slice using `PluginParseLimits.default()`.
+pub fn PluginManifest.from_json_bytes(bytes: [u8]) -> PluginManifest fails { PluginError } {
+    PluginManifest.from_json_bytes_with_limits(bytes, PluginParseLimits.default())?
+}
+
+/// Parses and validates an untrusted manifest byte slice with explicit pre-decode size and depth bounds.
+pub fn PluginManifest.from_json_bytes_with_limits(
+    bytes: [u8],
+    limits: PluginParseLimits,
+) -> PluginManifest fails { PluginError } {
+    let text = check_manifest_bytes(bytes, limits)?
+    let r = zonda.doc.JsonReader.new(text)
+    let manifest = decode_plugin_manifest(mut r)?
+    try { r.expect_eof()? } catch { e => fail map_reader_err(e) }
+    manifest.validate()?
+    manifest
+}
+
+/// Parses and validates an untrusted UTF-8 manifest JSON string using `PluginParseLimits.default()`.
+pub fn PluginManifest.from_json_str(input: str) -> PluginManifest fails { PluginError } {
+    PluginManifest.from_json_bytes(input)?
+}
+
+/// Serializes `PluginManifest` as compact JSON matching Rust's `serde_json::to_string`.
+pub fn PluginManifest.to_json_compact(m: PluginManifest) -> str {
+    let w = std.json.Writer.new()
+    write_plugin_manifest(m, mut w)
+    w.finish()
+}
+
+/// Serializes `PluginManifest` as pretty-printed JSON.
+pub fn PluginManifest.to_json_pretty(m: PluginManifest) -> str fails { PluginError } {
+    let compact = m.to_json_compact()
+    try {
+        std.json.format_pretty(compact)?
+    } catch {
+        bad => fail plugin_malformed(.Syntax, bad.format()),
+    }
+}
+
+/// Typed namespaced metadata persisted in `Project.ext["zonda.platform_preset.<composition_id>"]`.
+@derive(Eq, Show)
+pub struct AppliedPlatformPresetMetadata {
+    pub preset_id: str
+    pub plugin_id: str
+    pub name: str
+    pub aspect_ratio: str
+    pub width: u32
+    pub height: u32
+    pub platforms: Vec<str>
+    pub export_defaults: ExportDefaults
+    pub safe_zones: SafeZoneGuides
+}
+
+pub fn AppliedPlatformPresetMetadata.validate(meta: AppliedPlatformPresetMetadata) fails { PluginError } {
+    validate_plugin_identifier(meta.preset_id, "applied_preset.preset_id")?
+    validate_plugin_identifier(meta.plugin_id, "applied_preset.plugin_id")?
+    try { zonda.doc.validate_label(meta.name, "applied_preset.name")? } catch { e => fail .Doc(e) }
+    try { zonda.doc.validate_label(meta.aspect_ratio, "applied_preset.aspect_ratio")? } catch { e => fail .Doc(e) }
+    if meta.width == 0u32
+        || meta.height == 0u32
+        || meta.width > zonda.doc.MAX_CANVAS_DIMENSION
+        || meta.height > zonda.doc.MAX_CANVAS_DIMENSION
+    {
+        fail .InvalidField {
+            field: "applied_preset.dimensions",
+            reason: "dimensions must be in 1..=MAX_CANVAS_DIMENSION",
+        }
+    }
+    if meta.platforms.is_empty() || meta.platforms.len() > MAX_PLATFORMS_PER_PRESET {
+        fail .InvalidField {
+            field: "applied_preset.platforms",
+            reason: "platforms must be non-empty",
+        }
+    }
+    for p in meta.platforms {
+        try { zonda.doc.validate_label(p, "applied_preset.platforms")? } catch { e => fail .Doc(e) }
+    }
+    meta.export_defaults.validate()?
+    meta.safe_zones.validate()?
+}
+
+/// Builds the canonical namespaced `Project.ext` key for a composition's active Platform Preset.
+pub fn composition_preset_ext_key(composition_id: str) -> str fails { PluginError } {
+    try { zonda.doc.validate_identifier(composition_id, "composition_id")? } catch { e => fail .Doc(e) }
+    if has_unicode_whitespace(composition_id)
+        || composition_id.contains("..")
+        || composition_id.starts_with(".")
+        || composition_id.ends_with(".")
+    {
+        fail .InvalidField {
+            field: "composition_id",
+            reason: "composition_id cannot contain whitespace or relative dot segments",
+        }
+    }
+    "$PLATFORM_PRESET_EXT_NAMESPACE.$composition_id"
+}
+
+/// Reads and validates the active Platform Preset metadata for `composition_id` from `project.ext`.
+pub fn read_applied_platform_preset(
+    project: zonda.doc.Project,
+    composition_id: str,
+) -> Option<AppliedPlatformPresetMetadata> fails { PluginError } {
+    let key = composition_preset_ext_key(composition_id)?
+    let .Some(raw) = project.ext.lookup(key) else { return .None }
+    let r = zonda.doc.JsonReader.new(raw)
+    let parsed = decode_applied_platform_preset_metadata(mut r)?
+    try { r.expect_eof()? } catch { e => fail map_reader_err(e) }
+    parsed.validate()?
+    .Some(move parsed)
+}
+
+/// Validates a plugin, preset, or shader identifier (rejecting whitespace and `..` segments).
+pub fn validate_plugin_identifier(id: str, field: str) fails { PluginError } {
+    try { zonda.doc.validate_identifier(id, field)? } catch { e => fail .Doc(e) }
+    if id.contains("..") {
+        fail .InvalidField {
+            field: field.clone(),
+            reason: "identifier cannot contain parent-directory traversal segments",
+        }
+    }
+    if has_unicode_whitespace(id) {
+        fail .InvalidField {
+            field: field.clone(),
+            reason: "identifier cannot contain whitespace",
+        }
+    }
+}
+
+priv fn has_unicode_whitespace(s: str) -> bool {
+    for cp in s.chars() {
+        if zonda.doc.is_unicode_whitespace(cp) { return true }
+    }
+    false
+}
+
+// --- JSON decoding and encoding ---
+
+priv fn decode_export_format(mut r: zonda.doc.JsonReader) -> zonda.doc.ExportFormat fails { PluginError } {
+    let (raw, is_map) = try { r.read_enum_variant_head()? } catch { e => fail map_reader_err(e) }
+    let fmt = match raw {
+        "png" => zonda.doc.ExportFormat.Png,
+        "jpg" => zonda.doc.ExportFormat.Jpg,
+        "webp" => zonda.doc.ExportFormat.Webp,
+        "pdf" => zonda.doc.ExportFormat.Pdf,
+        "mp4" => zonda.doc.ExportFormat.Mp4,
+        _ => fail plugin_malformed(.Data, "unknown ExportFormat variant `$raw`"),
+    }
+    if is_map {
+        try { r.finish_enum_variant_map()? } catch { e => fail map_reader_err(e) }
+    }
+    fmt
+}
+
+priv fn read_opt_str_plugin(mut r: zonda.doc.JsonReader) -> Option<str> fails { PluginError } {
+    if r.peek() is .Some('n') {
+        try { r.skip_any_value()? } catch { e => fail map_reader_err(e) }
+        return .None
+    }
+    let s = try { r.read_str()? } catch { e => fail map_reader_err(e) }
+    .Some(move s)
+}
+
+priv fn read_str_vec_plugin(mut r: zonda.doc.JsonReader) -> Vec<str> fails { PluginError } {
+    try { r.begin_array()? } catch { e => fail map_reader_err(e) }
+    let out: Vec<str> = []
+    let first = true
+    loop {
+        let more = try { r.next_elem(first)? } catch { e => fail map_reader_err(e) }
+        if !more { break }
+        first = false
+        let s = try { r.read_str()? } catch { e => fail map_reader_err(e) }
+        out.push(move s)
+    }
+    out
+}
+
+pub fn decode_normalized_rect(mut r: zonda.doc.JsonReader) -> NormalizedRect fails { PluginError } {
+    try { r.begin_object()? } catch { e => fail map_reader_err(e) }
+    let x: Option<f32> = .None
+    let y: Option<f32> = .None
+    let width: Option<f32> = .None
+    let height: Option<f32> = .None
+    let first = true
+    loop {
+        let next = try { r.next_key(first)? } catch { e => fail map_reader_err(e) }
+        let .Some(key) = next else { break }
+        first = false
+        match key {
+            "x" => {
+                if x is .Some(_) { fail plugin_malformed(.Data, "duplicate field `x`") }
+                x = .Some(try { r.read_f32()? } catch { e => fail map_reader_err(e) })
+            },
+            "y" => {
+                if y is .Some(_) { fail plugin_malformed(.Data, "duplicate field `y`") }
+                y = .Some(try { r.read_f32()? } catch { e => fail map_reader_err(e) })
+            },
+            "width" => {
+                if width is .Some(_) { fail plugin_malformed(.Data, "duplicate field `width`") }
+                width = .Some(try { r.read_f32()? } catch { e => fail map_reader_err(e) })
+            },
+            "height" => {
+                if height is .Some(_) { fail plugin_malformed(.Data, "duplicate field `height`") }
+                height = .Some(try { r.read_f32()? } catch { e => fail map_reader_err(e) })
+            },
+            _ => fail plugin_malformed(.Data, "unknown field `$key`"),
+        }
+    }
+    let .Some(xv) = x else { fail plugin_malformed(.Data, "missing field `x`") }
+    let .Some(yv) = y else { fail plugin_malformed(.Data, "missing field `y`") }
+    let .Some(wv) = width else { fail plugin_malformed(.Data, "missing field `width`") }
+    let .Some(hv) = height else { fail plugin_malformed(.Data, "missing field `height`") }
+    NormalizedRect { x: xv, y: yv, width: wv, height: hv }
+}
+
+priv fn write_f32_maybe_val(name: str, v: f32, as_value: bool, mut w: std.json.Writer) {
+    if as_value { w.field_f64(name, v.to_f64()) } else { w.field_f32(name, v) }
+}
+
+priv fn write_normalized_rect_inner(rect: NormalizedRect, as_value: bool, mut w: std.json.Writer) {
+    w.begin_object()
+    write_f32_maybe_val("x", rect.x, as_value, mut w)
+    write_f32_maybe_val("y", rect.y, as_value, mut w)
+    write_f32_maybe_val("width", rect.width, as_value, mut w)
+    write_f32_maybe_val("height", rect.height, as_value, mut w)
+    w.end_object()
+}
+
+pub fn write_normalized_rect(rect: NormalizedRect, mut w: std.json.Writer) {
+    write_normalized_rect_inner(rect, false, mut w)
+}
+
+pub fn decode_safe_zone_guides(mut r: zonda.doc.JsonReader) -> SafeZoneGuides fails { PluginError } {
+    try { r.begin_object()? } catch { e => fail map_reader_err(e) }
+    let action_safe: Option<NormalizedRect> = .None
+    let title_safe: Option<NormalizedRect> = .None
+    let first = true
+    loop {
+        let next = try { r.next_key(first)? } catch { e => fail map_reader_err(e) }
+        let .Some(key) = next else { break }
+        first = false
+        match key {
+            "action_safe" => {
+                if action_safe is .Some(_) { fail plugin_malformed(.Data, "duplicate field `action_safe`") }
+                action_safe = .Some(decode_normalized_rect(mut r)?)
+            },
+            "title_safe" => {
+                if title_safe is .Some(_) { fail plugin_malformed(.Data, "duplicate field `title_safe`") }
+                title_safe = .Some(decode_normalized_rect(mut r)?)
+            },
+            _ => fail plugin_malformed(.Data, "unknown field `$key`"),
+        }
+    }
+    let .Some(asv) = action_safe else { fail plugin_malformed(.Data, "missing field `action_safe`") }
+    let .Some(tsv) = title_safe else { fail plugin_malformed(.Data, "missing field `title_safe`") }
+    SafeZoneGuides { action_safe: asv, title_safe: tsv }
+}
+
+priv fn write_safe_zone_guides_inner(g: SafeZoneGuides, as_value: bool, mut w: std.json.Writer) {
+    w.begin_object()
+    w.key("action_safe")
+    write_normalized_rect_inner(g.action_safe, as_value, mut w)
+    w.key("title_safe")
+    write_normalized_rect_inner(g.title_safe, as_value, mut w)
+    w.end_object()
+}
+
+pub fn write_safe_zone_guides(g: SafeZoneGuides, mut w: std.json.Writer) {
+    write_safe_zone_guides_inner(g, false, mut w)
+}
+
+pub fn decode_export_defaults(mut r: zonda.doc.JsonReader) -> ExportDefaults fails { PluginError } {
+    try { r.begin_object()? } catch { e => fail map_reader_err(e) }
+    let format: Option<zonda.doc.ExportFormat> = .None
+    let frame_rate: Option<zonda.time.FrameRate> = .None
+    let first = true
+    loop {
+        let next = try { r.next_key(first)? } catch { e => fail map_reader_err(e) }
+        let .Some(key) = next else { break }
+        first = false
+        match key {
+            "format" => {
+                if format is .Some(_) { fail plugin_malformed(.Data, "duplicate field `format`") }
+                format = .Some(decode_export_format(mut r)?)
+            },
+            "frame_rate" => {
+                if frame_rate is .Some(_) { fail plugin_malformed(.Data, "duplicate field `frame_rate`") }
+                frame_rate = .Some(try { zonda.doc.decode_frame_rate(mut r)? } catch { e => fail map_reader_err(e) })
+            },
+            _ => fail plugin_malformed(.Data, "unknown field `$key`"),
+        }
+    }
+    let .Some(fv) = format else { fail plugin_malformed(.Data, "missing field `format`") }
+    let .Some(frv) = frame_rate else { fail plugin_malformed(.Data, "missing field `frame_rate`") }
+    ExportDefaults { format: fv, frame_rate: frv }
+}
+
+pub fn write_export_defaults(ed: ExportDefaults, mut w: std.json.Writer) {
+    w.begin_object()
+    w.field_str("format", ed.format.extension())
+    w.key("frame_rate")
+    zonda.doc.write_frame_rate(ed.frame_rate, mut w)
+    w.end_object()
+}
+
+pub fn decode_platform_preset(mut r: zonda.doc.JsonReader) -> PlatformPreset fails { PluginError } {
+    try { r.begin_object()? } catch { e => fail map_reader_err(e) }
+    let id: Option<str> = .None
+    let name: Option<str> = .None
+    let aspect_ratio: Option<str> = .None
+    let width: Option<u32> = .None
+    let height: Option<u32> = .None
+    let platforms: Option<Vec<str>> = .None
+    let export_defaults: Option<ExportDefaults> = .None
+    let safe_zones: Option<SafeZoneGuides> = .None
+    let first = true
+    loop {
+        let next = try { r.next_key(first)? } catch { e => fail map_reader_err(e) }
+        let .Some(key) = next else { break }
+        first = false
+        match key {
+            "id" => {
+                if id is .Some(_) { fail plugin_malformed(.Data, "duplicate field `id`") }
+                id = .Some(try { r.read_str()? } catch { e => fail map_reader_err(e) })
+            },
+            "name" => {
+                if name is .Some(_) { fail plugin_malformed(.Data, "duplicate field `name`") }
+                name = .Some(try { r.read_str()? } catch { e => fail map_reader_err(e) })
+            },
+            "aspect_ratio" => {
+                if aspect_ratio is .Some(_) { fail plugin_malformed(.Data, "duplicate field `aspect_ratio`") }
+                aspect_ratio = .Some(try { r.read_str()? } catch { e => fail map_reader_err(e) })
+            },
+            "width" => {
+                if width is .Some(_) { fail plugin_malformed(.Data, "duplicate field `width`") }
+                width = .Some(try { r.read_u32()? } catch { e => fail map_reader_err(e) })
+            },
+            "height" => {
+                if height is .Some(_) { fail plugin_malformed(.Data, "duplicate field `height`") }
+                height = .Some(try { r.read_u32()? } catch { e => fail map_reader_err(e) })
+            },
+            "platforms" => {
+                if platforms is .Some(_) { fail plugin_malformed(.Data, "duplicate field `platforms`") }
+                platforms = .Some(read_str_vec_plugin(mut r)?)
+            },
+            "export_defaults" => {
+                if export_defaults is .Some(_) { fail plugin_malformed(.Data, "duplicate field `export_defaults`") }
+                export_defaults = .Some(decode_export_defaults(mut r)?)
+            },
+            "safe_zones" => {
+                if safe_zones is .Some(_) { fail plugin_malformed(.Data, "duplicate field `safe_zones`") }
+                safe_zones = .Some(decode_safe_zone_guides(mut r)?)
+            },
+            _ => fail plugin_malformed(.Data, "unknown field `$key`"),
+        }
+    }
+    let .Some(idv) = id else { fail plugin_malformed(.Data, "missing field `id`") }
+    let .Some(nv) = name else { fail plugin_malformed(.Data, "missing field `name`") }
+    let .Some(arv) = aspect_ratio else { fail plugin_malformed(.Data, "missing field `aspect_ratio`") }
+    let .Some(wv) = width else { fail plugin_malformed(.Data, "missing field `width`") }
+    let .Some(hv) = height else { fail plugin_malformed(.Data, "missing field `height`") }
+    let .Some(pv) = platforms else { fail plugin_malformed(.Data, "missing field `platforms`") }
+    let .Some(edv) = export_defaults else { fail plugin_malformed(.Data, "missing field `export_defaults`") }
+    let .Some(szv) = safe_zones else { fail plugin_malformed(.Data, "missing field `safe_zones`") }
+    PlatformPreset {
+        id: move idv,
+        name: move nv,
+        aspect_ratio: move arv,
+        width: wv,
+        height: hv,
+        platforms: move pv,
+        export_defaults: edv,
+        safe_zones: szv,
+    }
+}
+
+pub fn write_platform_preset(p: PlatformPreset, mut w: std.json.Writer) {
+    w.begin_object()
+    w.field_str("id", p.id)
+    w.field_str("name", p.name)
+    w.field_str("aspect_ratio", p.aspect_ratio)
+    w.field_u64("width", p.width.to_u64())
+    w.field_u64("height", p.height.to_u64())
+    w.key("platforms")
+    w.begin_array()
+    for plat in p.platforms { w.str(plat) }
+    w.end_array()
+    w.key("export_defaults")
+    write_export_defaults(p.export_defaults, mut w)
+    w.key("safe_zones")
+    write_safe_zone_guides(p.safe_zones, mut w)
+    w.end_object()
+}
+
+pub fn decode_plugin_manifest(mut r: zonda.doc.JsonReader) -> PluginManifest fails { PluginError } {
+    try { r.begin_object()? } catch { e => fail map_reader_err(e) }
+    let schema_version: Option<u32> = .None
+    let id: Option<str> = .None
+    let name: Option<str> = .None
+    let version: Option<str> = .None
+    let seen_desc = false
+    let description: Option<str> = .None
+    let seen_presets = false
+    let platform_presets: Vec<PlatformPreset> = []
+    let first = true
+    loop {
+        let next = try { r.next_key(first)? } catch { e => fail map_reader_err(e) }
+        let .Some(key) = next else { break }
+        first = false
+        match key {
+            "schema_version" => {
+                if schema_version is .Some(_) { fail plugin_malformed(.Data, "duplicate field `schema_version`") }
+                schema_version = .Some(try { r.read_u32()? } catch { e => fail map_reader_err(e) })
+            },
+            "id" => {
+                if id is .Some(_) { fail plugin_malformed(.Data, "duplicate field `id`") }
+                id = .Some(try { r.read_str()? } catch { e => fail map_reader_err(e) })
+            },
+            "name" => {
+                if name is .Some(_) { fail plugin_malformed(.Data, "duplicate field `name`") }
+                name = .Some(try { r.read_str()? } catch { e => fail map_reader_err(e) })
+            },
+            "version" => {
+                if version is .Some(_) { fail plugin_malformed(.Data, "duplicate field `version`") }
+                version = .Some(try { r.read_str()? } catch { e => fail map_reader_err(e) })
+            },
+            "description" => {
+                if seen_desc { fail plugin_malformed(.Data, "duplicate field `description`") }
+                seen_desc = true
+                description = read_opt_str_plugin(mut r)?
+            },
+            "platform_presets" => {
+                if seen_presets { fail plugin_malformed(.Data, "duplicate field `platform_presets`") }
+                seen_presets = true
+                try { r.begin_array()? } catch { e => fail map_reader_err(e) }
+                let first_p = true
+                loop {
+                    let more = try { r.next_elem(first_p)? } catch { e => fail map_reader_err(e) }
+                    if !more { break }
+                    first_p = false
+                    platform_presets.push(decode_platform_preset(mut r)?)
+                }
+            },
+            _ => fail plugin_malformed(.Data, "unknown field `$key`"),
+        }
+    }
+    let .Some(sv) = schema_version else { fail plugin_malformed(.Data, "missing field `schema_version`") }
+    let .Some(idv) = id else { fail plugin_malformed(.Data, "missing field `id`") }
+    let .Some(nv) = name else { fail plugin_malformed(.Data, "missing field `name`") }
+    let .Some(vv) = version else { fail plugin_malformed(.Data, "missing field `version`") }
+    PluginManifest {
+        schema_version: sv,
+        id: move idv,
+        name: move nv,
+        version: move vv,
+        description: move description,
+        platform_presets: move platform_presets,
+    }
+}
+
+pub fn write_plugin_manifest(m: PluginManifest, mut w: std.json.Writer) {
+    w.begin_object()
+    w.field_u64("schema_version", m.schema_version.to_u64())
+    w.field_str("id", m.id)
+    w.field_str("name", m.name)
+    w.field_str("version", m.version)
+    match m.description {
+        .Some(d) => w.field_str("description", d),
+        .None => { w.key("description"); w.null() },
+    }
+    w.key("platform_presets")
+    w.begin_array()
+    for p in m.platform_presets { write_platform_preset(p, mut w) }
+    w.end_array()
+    w.end_object()
+}
+
+pub fn decode_applied_platform_preset_metadata(
+    mut r: zonda.doc.JsonReader,
+) -> AppliedPlatformPresetMetadata fails { PluginError } {
+    try { r.begin_object()? } catch { e => fail map_reader_err(e) }
+    let preset_id: Option<str> = .None
+    let plugin_id: Option<str> = .None
+    let name: Option<str> = .None
+    let aspect_ratio: Option<str> = .None
+    let width: Option<u32> = .None
+    let height: Option<u32> = .None
+    let platforms: Option<Vec<str>> = .None
+    let export_defaults: Option<ExportDefaults> = .None
+    let safe_zones: Option<SafeZoneGuides> = .None
+    let first = true
+    loop {
+        let next = try { r.next_key(first)? } catch { e => fail map_reader_err(e) }
+        let .Some(key) = next else { break }
+        first = false
+        match key {
+            "preset_id" => {
+                if preset_id is .Some(_) { fail plugin_malformed(.Data, "duplicate field `preset_id`") }
+                preset_id = .Some(try { r.read_str()? } catch { e => fail map_reader_err(e) })
+            },
+            "plugin_id" => {
+                if plugin_id is .Some(_) { fail plugin_malformed(.Data, "duplicate field `plugin_id`") }
+                plugin_id = .Some(try { r.read_str()? } catch { e => fail map_reader_err(e) })
+            },
+            "name" => {
+                if name is .Some(_) { fail plugin_malformed(.Data, "duplicate field `name`") }
+                name = .Some(try { r.read_str()? } catch { e => fail map_reader_err(e) })
+            },
+            "aspect_ratio" => {
+                if aspect_ratio is .Some(_) { fail plugin_malformed(.Data, "duplicate field `aspect_ratio`") }
+                aspect_ratio = .Some(try { r.read_str()? } catch { e => fail map_reader_err(e) })
+            },
+            "width" => {
+                if width is .Some(_) { fail plugin_malformed(.Data, "duplicate field `width`") }
+                width = .Some(try { r.read_u32()? } catch { e => fail map_reader_err(e) })
+            },
+            "height" => {
+                if height is .Some(_) { fail plugin_malformed(.Data, "duplicate field `height`") }
+                height = .Some(try { r.read_u32()? } catch { e => fail map_reader_err(e) })
+            },
+            "platforms" => {
+                if platforms is .Some(_) { fail plugin_malformed(.Data, "duplicate field `platforms`") }
+                platforms = .Some(read_str_vec_plugin(mut r)?)
+            },
+            "export_defaults" => {
+                if export_defaults is .Some(_) { fail plugin_malformed(.Data, "duplicate field `export_defaults`") }
+                export_defaults = .Some(decode_export_defaults(mut r)?)
+            },
+            "safe_zones" => {
+                if safe_zones is .Some(_) { fail plugin_malformed(.Data, "duplicate field `safe_zones`") }
+                safe_zones = .Some(decode_safe_zone_guides(mut r)?)
+            },
+            _ => fail plugin_malformed(.Data, "unknown field `$key`"),
+        }
+    }
+    let .Some(pidv) = preset_id else { fail plugin_malformed(.Data, "missing field `preset_id`") }
+    let .Some(plidv) = plugin_id else { fail plugin_malformed(.Data, "missing field `plugin_id`") }
+    let .Some(nv) = name else { fail plugin_malformed(.Data, "missing field `name`") }
+    let .Some(arv) = aspect_ratio else { fail plugin_malformed(.Data, "missing field `aspect_ratio`") }
+    let .Some(wv) = width else { fail plugin_malformed(.Data, "missing field `width`") }
+    let .Some(hv) = height else { fail plugin_malformed(.Data, "missing field `height`") }
+    let .Some(pv) = platforms else { fail plugin_malformed(.Data, "missing field `platforms`") }
+    let .Some(edv) = export_defaults else { fail plugin_malformed(.Data, "missing field `export_defaults`") }
+    let .Some(szv) = safe_zones else { fail plugin_malformed(.Data, "missing field `safe_zones`") }
+    AppliedPlatformPresetMetadata {
+        preset_id: move pidv,
+        plugin_id: move plidv,
+        name: move nv,
+        aspect_ratio: move arv,
+        width: wv,
+        height: hv,
+        platforms: move pv,
+        export_defaults: edv,
+        safe_zones: szv,
+    }
+}
+
+priv fn write_applied_platform_preset_metadata_inner(
+    m: AppliedPlatformPresetMetadata,
+    as_value: bool,
+    mut w: std.json.Writer,
+) {
+    w.begin_object()
+    w.field_str("preset_id", m.preset_id)
+    w.field_str("plugin_id", m.plugin_id)
+    w.field_str("name", m.name)
+    w.field_str("aspect_ratio", m.aspect_ratio)
+    w.field_u64("width", m.width.to_u64())
+    w.field_u64("height", m.height.to_u64())
+    w.key("platforms")
+    w.begin_array()
+    for plat in m.platforms { w.str(plat) }
+    w.end_array()
+    w.key("export_defaults")
+    write_export_defaults(m.export_defaults, mut w)
+    w.key("safe_zones")
+    write_safe_zone_guides_inner(m.safe_zones, as_value, mut w)
+    w.end_object()
+}
+
+pub fn write_applied_platform_preset_metadata(m: AppliedPlatformPresetMetadata, mut w: std.json.Writer) {
+    write_applied_platform_preset_metadata_inner(m, false, mut w)
+}
