@@ -1,6 +1,7 @@
 namespace player
 
-/// The C edge: `decode.c` (FFmpeg) and `sound.c` (PipeWire). Only `Player` and its tests call it.
+/// The C edge: `decode.c` and `mixer.c` (FFmpeg) and `sound.c` (PipeWire). Only `Player`, `Film` and
+/// their tests call it.
 pub extern service Media {
     fn lanes() -> u64 = "player_lanes"
     fn lane_start(lane: u64, path: [u8], from: i64, until: i64) = "player_lane_start"
@@ -21,6 +22,15 @@ pub extern service Media {
     fn sound_take(mut stereo: [f32]) -> u64 = "player_sound_take"
     fn sound_close() = "player_sound_close"
     fn decode_close() = "player_decode_close"
+    fn film_lanes() -> u64 = "player_film_lanes"
+    fn film_lane_start(lane: u64, path: [u8], from: i64, until: i64) = "player_film_lane_start"
+    fn film_facts(lane: u64, mut width: u64, mut height: u64, mut bt601: u64, mut full: u64) -> u64 = "player_film_facts"
+    fn film_copy(lane: u64, mut y: [u8], mut u: [u8], mut v: [u8]) -> u64 = "player_film_copy"
+    fn lane_wait(lane: u64, ns: u64) = "player_lane_wait"
+    fn mix_plan(duration: i64) = "player_mix_plan"
+    fn mix_add(path: [u8], start: i64, end: i64, src: i64, src_end: i64, num: u64, den: u64, gain: f32) = "player_mix_add"
+    fn mix_cue(cue: u64, from: i64) = "player_mix_cue"
+    fn mix_close() = "player_mix_close"
     fn next_shown_ns(host: u64, mut refresh_ns: u64) -> u64 = "blood_linux_next_shown_ns"
 }
 
@@ -193,25 +203,32 @@ pub fn Player.pump(mut p: Player, sh: ui.Window, slot: ui.ExternalSlot, shown_ns
 /// the sound is ready.
 fn Player.start(mut p: Player, picture: Picture, shown: u64, refresh: u64) needs { Media, ui.WindowHost } {
     if !p.grid.known() { return }
-    let from = shown
-    if p.sound {
-        let free = Media.sound_free_ns()
-        if free > 0 { p.deaf = false }
-        if free == 0 || Media.sound_ready(p.cue) == 0 {
-            let now = ui.WindowHost.now_ns()
-            let since = p.waiting_ns ?? now
-            p.waiting_ns = .Some(since)
-            if !p.deaf && now < since + SOUND_WAIT_NS { return }
-            p.deaf = free == 0
-        }
-        from = std.num.max(from, free)
-    }
     // How long the picture has been on by now, if it is not at its start.
     let on: i64 = 0
     if picture is .Frame { turn, at } { on = std.num.max(p.schedule.source_time(turn, p.floor) - at, 0) }
+    let from = shown
+    if p.sound {
+        let .Some(free) = sound_from(p.cue, shown, mut p.waiting_ns, mut p.deaf) else { return }
+        from = free
+    }
     let start = start_ns(from, shown, refresh, on)
     p.started_ns = .Some(start)
     if p.sound { Media.sound_play(p.cue, start) }
+}
+
+/// The first moment, not before `shown`, from which the sound of `cue` can be heard, or `.None` while it
+/// is worth waiting for. `waiting` is when that began. `deaf` is whether the sound server is given up on.
+fn sound_from(cue: u64, shown: u64, mut waiting: Option<u64>, mut deaf: bool) -> Option<u64> needs { Media, ui.WindowHost } {
+    let free = Media.sound_free_ns()
+    if free > 0 { deaf = false }
+    if free == 0 || Media.sound_ready(cue) == 0 {
+        let now = ui.WindowHost.now_ns()
+        let since = waiting ?? now
+        waiting = .Some(since)
+        if !deaf && now < since + SOUND_WAIT_NS { return .None }
+        deaf = free == 0
+    }
+    .Some(std.num.max(shown, free))
 }
 
 /// Size of the picture on the screen, or `.None` in a gap.
@@ -298,17 +315,21 @@ pub fn Player.lane_of(p: Player, turn: u64) -> Option<u64> {
     .None
 }
 
-/// The time on the timeline at `at_ns`: that of the sound heard then, or of the monotonic clock as long
-/// as nothing was heard. The sound starts on that clock, and joins it there when it comes later.
-fn Player.clock(p: Player, at_ns: u64) -> i64 needs { Media } {
-    let .Some(started) = p.started_ns else { return p.floor }
-    let t = p.floor + ticks_in(at_ns.to_i64() - started.to_i64())
-    if p.sound {
+/// The time on the timeline at `at_ns`.
+fn Player.clock(p: Player, at_ns: u64) -> i64 needs { Media } { time_at(at_ns, p.started_ns, p.floor, if p.sound { .Some(p.cue) } else { .None }) }
+
+/// The time at `at_ns` on the clock that started from `floor` at `started`: that of the sound heard then,
+/// or of the monotonic clock as long as nothing was heard. The sound of `cue` starts on that clock, and
+/// joins it there when it comes later.
+fn time_at(at_ns: u64, started: Option<u64>, floor: i64, cue: Option<u64>) -> i64 needs { Media } {
+    let .Some(since) = started else { return floor }
+    let t = floor + ticks_in(at_ns.to_i64() - since.to_i64())
+    if cue is .Some(c) {
         let sample: u64 = 0
         let ns: u64 = 0
-        if Media.sound_heard(p.cue, mut sample, mut ns) == 1 {
-            t = (p.floor / SAMPLE + sample.to_i64()) * SAMPLE + ticks_in(at_ns.to_i64() - ns.to_i64())
+        if Media.sound_heard(c, mut sample, mut ns) == 1 {
+            t = (floor / SAMPLE + sample.to_i64()) * SAMPLE + ticks_in(at_ns.to_i64() - ns.to_i64())
         }
     }
-    std.num.max(t, p.floor)
+    std.num.max(t, floor)
 }
