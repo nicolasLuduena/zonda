@@ -2,41 +2,49 @@
 // Generates rich, varied valid projects containing all top-level sections (media, transcripts,
 // variables, variable_bindings, timed & static compositions with captions, audio_tracks,
 // timed_shapes, deliverables, ext with caption_styles and shader_effects, and odd float spellings)
-// plus targeted damage to modelled parts only.
+// plus targeted damage across every modelled section and every text-triggerable DocError.
 namespace zonda.compare
 
 const SHA_A: str = "0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef"
 const SHA_B: str = "fedcba9876543210fedcba9876543210fedcba9876543210fedcba9876543210"
 const SEC: i64 = 705_600_000
+const I64_MAX: i64 = 9_223_372_036_854_775_807
 
 priv fn generate_project_case(mut r: std.rand.Rng, samples: Map<str, str>) -> str {
-    let roll = r.below(100)
-    if roll < 62 {
-        // Rich varied valid project (about 62% of generated cases).
-        let text = if roll < 6 {
+    let roll = r.below(1000)
+    if roll < 580 {
+        // Rich varied valid project (~58% of generated cases).
+        let text = if roll < 40 {
             samples.lookup("timed_project.json") ?? build_rich_valid_project(mut r, true)
         } else {
-            build_rich_valid_project(mut r, roll < 22)
+            build_rich_valid_project(mut r, roll < 220)
         }
         "{\"text\":${std.json.encode(text)}}"
-    } else if roll < 76 {
+    } else if roll < 670 {
         // Damaged SmartMedia (InvalidField, PathTraversal, MalformedJson).
         "{\"text\":${std.json.encode(damaged_media_project(mut r))}}"
-    } else if roll < 82 {
-        // Damaged Composition metadata/kind (InvalidField, MalformedJson).
-        "{\"text\":${std.json.encode(damaged_comp_project(mut r))}}"
-    } else if roll < 88 {
+    } else if roll < 790 {
+        // Damaged Timeline, Track, Clip (InvalidField, MissingReference, Time.Overflow, MalformedJson).
+        "{\"text\":${std.json.encode(damaged_timeline_project(mut r))}}"
+    } else if roll < 880 {
+        // Damaged AudioTrack, AudioClip (InvalidField, MissingReference, Time.Overflow, MalformedJson).
+        "{\"text\":${std.json.encode(damaged_audio_project(mut r))}}"
+    } else if roll < 925 {
         // Damaged top-level metadata (UnsupportedSchemaVersion, InvalidProjectName, InvalidField).
         "{\"text\":${std.json.encode(damaged_header_project(mut r))}}"
-    } else if roll < 92 {
+    } else if roll < 950 {
         // Pre-decode depth bounds (NestingTooDeep vs exact depth 64).
         "{\"text\":${std.json.encode(depth_case(mut r))}}"
-    } else if roll < 96 {
+    } else if roll < 978 {
         // Malformed JSON (Eof, Syntax, Data).
         "{\"text\":${std.json.encode(malformed_json_case(mut r))}}"
-    } else {
+    } else if roll < 998 {
         // Invalid UTF-8 (hex bytes).
         invalid_utf8_case(mut r)
+    } else {
+        // Oversized (> 4 MiB) payload -> FileTooLarge (rare so runs stay fast).
+        let pad = " ".repeat(4 * 1024 * 1024 + 1)
+        "{\"text\":\"$pad\"}"
     }
 }
 
@@ -72,9 +80,14 @@ priv fn build_rich_valid_project(mut r: std.rand.Rng, large: bool) -> str {
         } else {
             "assets/video/v$idx.mp4"
         }
-        let dur = if idx == 0 || r.below(2) == 0 { ",\"duration\":${(r.below(10) + 6).to_i64() * SEC}" } else { "" }
+        let dur = if idx == 0 || r.below(2) == 0 {
+            ",\"duration\":${(r.below(10) + 12).to_i64() * SEC}"
+        } else if r.below(3) == 0 {
+            ",\"duration\":null"
+        } else {
+            ""
+        }
         let sha = if idx % 2 == 0 { SHA_A } else { SHA_B }
-        // Deliberately vary field order so field-order bugs are always caught.
         if r.below(2) == 0 {
             media_entries.push("\"$id\":{\"height\":1080,\"width\":1920,\"size_bytes\":${r.below(500000) + 1},\"sha256\":\"$sha\",\"asset_path\":\"$path\",\"storage\":\"$storage\",\"kind\":\"video\",\"id\":\"$id\"$dur}")
         } else {
@@ -91,26 +104,29 @@ priv fn build_rich_valid_project(mut r: std.rand.Rng, large: bool) -> str {
     }
 
     let tl_dur = 5 * SEC
-    let odd_opacities = ["1.0", "1e-7", "0.5", "0.0", "0.25", "0.000001"]
-    let odd_coords = ["0.0", "960.0", "-0.0", "1e-7", "1e+13", "123.5"]
+    // Include canonical and non-canonical float spellings (e.g. `1`, `1.0`, `1e-7`, `0.50`, `-0.0`).
+    let modelled_opacities = ["1.0", "1", "1e-7", "0.5", "0.500", "0.0", "0.25", "0.000001"]
+    let raw_opacities = ["1.0", "1e-7", "0.5", "0.0", "0.25", "0.000001"]
+    let modelled_coords = ["0.0", "960", "-0.0", "1e-7", "1e+13", "123.5"]
     let fps_pairs = [(24u64, 1u64), (30, 1), (60, 1), (24000, 1001), (30000, 1001)]
     let fps = fps_pairs[r.below(5)]
 
-    // Build non-overlapping video clips.
-    let clip_count = if large { r.below(6) + 3 } else { r.below(3) + 1 }
+    // Build non-overlapping video clips (including adjacent clips and unreduced rationals like 2/4 -> 1/2).
+    let clip_count = if large { r.below(8) + 3 } else { r.below(3) + 1 }
     let step = tl_dur / clip_count.to_i64()
     let v_clips: Vec<str> = []
     for ci in 0..clip_count {
         let t_in = ci.to_i64() * step
-        let dur = step / 2
+        let dur = if r.below(2) == 0 { step } else { step / 2 }
         let mid = "m-v${ci % video_count}"
-        let op = odd_opacities[r.below(6)]
-        let rx = odd_coords[r.below(6)]
-        let ry = odd_coords[r.below(6)]
-        let rate = match r.below(3) {
+        let op = modelled_opacities[r.below(8)]
+        let rx = modelled_coords[r.below(6)]
+        let ry = modelled_coords[r.below(6)]
+        let rate = match r.below(4) {
             0 => "{\"num\":1,\"den\":1}",
             1 => "{\"num\":2,\"den\":1}",
-            _ => "{\"num\":1,\"den\":2}",
+            2 => "{\"num\":2,\"den\":4}",
+            _ => "{\"num\":-3,\"den\":-6}",
         }
         v_clips.push("{\"id\":\"clip-v$ci\",\"name\":\"Shot $ci\",\"media_id\":\"$mid\",\"timeline_in\":$t_in,\"duration\":$dur,\"source_in\":0,\"playback_rate\":$rate,\"opacity\":$op,\"transform\":{\"x\":$rx,\"y\":$ry,\"scale_x\":1.0,\"scale_y\":1.0,\"rotation_deg\":0.0}}")
     }
@@ -124,15 +140,15 @@ priv fn build_rich_valid_project(mut r: std.rand.Rng, large: bool) -> str {
         tracks.push("{\"id\":\"track-cap\",\"name\":\"Captions\",\"kind\":\"caption\",\"visible\":true,\"clips\":[{\"id\":\"clip-cap\",\"name\":\"Subs\",\"media_id\":\"tr-1\",\"timeline_in\":0,\"duration\":${2 * SEC},\"source_in\":0,\"playback_rate\":{\"num\":1,\"den\":1},\"opacity\":1.0,\"transform\":{\"x\":960.0,\"y\":980.0,\"scale_x\":1.0,\"scale_y\":1.0,\"rotation_deg\":0.0}}]}")
     }
 
-    let bg_r = odd_opacities[r.below(6)]
+    let bg_r = modelled_opacities[r.below(8)]
+    let raw_bg_r = raw_opacities[r.below(6)]
     let comps: Vec<str> = []
     if has_static {
-        comps.push("\"comp-static\":{\"id\":\"comp-static\",\"name\":\"Cover\",\"body\":{\"kind\":\"static\",\"pages\":[{\"id\":\"page-1\",\"name\":\"One\",\"width\":640,\"height\":480,\"background\":{\"r\":$bg_r,\"g\":0.0,\"b\":0.25,\"a\":1.0},\"layers\":[{\"id\":\"layer-s\",\"name\":\"Box\",\"visible\":true,\"locked\":false,\"opacity\":1.0,\"transform\":{\"x\":320.0,\"y\":240.0,\"scale_x\":1.0,\"scale_y\":1.0,\"rotation_deg\":0.0},\"content\":{\"kind\":\"shape\",\"geometry\":{\"primitive\":\"rect\",\"width\":120.0,\"height\":80.0,\"corner_radius\":0.0},\"fill\":{\"kind\":\"solid\",\"r\":1.0,\"g\":0.5,\"b\":0.0,\"a\":1.0}}}]}]}}")
+        comps.push("\"comp-static\":{\"id\":\"comp-static\",\"name\":\"Cover\",\"body\":{\"kind\":\"static\",\"pages\":[{\"id\":\"page-1\",\"name\":\"One\",\"width\":640,\"height\":480,\"background\":{\"r\":$raw_bg_r,\"g\":0.0,\"b\":0.25,\"a\":1.0},\"layers\":[{\"id\":\"layer-s\",\"name\":\"Box\",\"visible\":true,\"locked\":false,\"opacity\":1.0,\"transform\":{\"x\":320.0,\"y\":240.0,\"scale_x\":1.0,\"scale_y\":1.0,\"rotation_deg\":0.0},\"content\":{\"kind\":\"shape\",\"geometry\":{\"primitive\":\"rect\",\"width\":120.0,\"height\":80.0,\"corner_radius\":0.0},\"fill\":{\"kind\":\"solid\",\"r\":1.0,\"g\":0.5,\"b\":0.0,\"a\":1.0}}}]}]}}")
     }
     comps.push("\"comp-main\":{\"id\":\"comp-main\",\"name\":\"Main Cut\",\"body\":{\"kind\":\"timed\",\"timeline\":{\"width\":1920,\"height\":1080,\"background\":{\"r\":$bg_r,\"g\":0.0,\"b\":0.0,\"a\":1.0},\"frame_rate\":{\"num\":${fps.0},\"den\":${fps.1}},\"duration\":$tl_dur,\"tracks\":[${std.text.join(tracks, ",")}]}}}")
 
     let fields: Vec<str> = []
-    // Occasionally put title/timestamps before schema_version to test canonical top-level field order.
     if r.below(2) == 0 {
         fields.push("\"title\":\"$title\"")
         fields.push("\"schema_version\":1")
@@ -154,8 +170,16 @@ priv fn build_rich_valid_project(mut r: std.rand.Rng, large: bool) -> str {
     }
     fields.push("\"compositions\":{${std.text.join(comps, ",")}}")
     if has_audio {
-        let gain = if r.below(2) == 0 { "1.0" } else { "1e-7" }
-        fields.push("\"audio_tracks\":{\"comp-main\":[{\"id\":\"track-a1\",\"name\":\"Bed\",\"gain\":$gain,\"muted\":false,\"clips\":[{\"id\":\"clip-a1\",\"name\":\"Music\",\"media_id\":\"m-aud\",\"timeline_in\":0,\"duration\":${2 * SEC},\"source_in\":0,\"playback_rate\":{\"num\":1,\"den\":1},\"gain\":1.0,\"muted\":false}]}]}")
+        let gain = match r.below(4) {
+            0 => "1.0",
+            1 => "1e-7",
+            2 => "4",
+            _ => "0.0",
+        }
+        let muted_field = if r.below(2) == 0 { ",\"muted\":false" } else { "" }
+        let clip_muted = if r.below(2) == 0 { ",\"muted\":true" } else { "" }
+        let audio_mid = if r.below(2) == 0 { "m-aud" } else { "m-v0" }
+        fields.push("\"audio_tracks\":{\"comp-main\":[{\"id\":\"track-a1\",\"name\":\"Bed\",\"gain\":$gain$muted_field,\"clips\":[{\"id\":\"clip-a1\",\"name\":\"Music\",\"media_id\":\"$audio_mid\",\"timeline_in\":0,\"duration\":${2 * SEC},\"source_in\":0,\"playback_rate\":{\"num\":1,\"den\":1},\"gain\":1.0$clip_muted},{\"id\":\"clip-a2\",\"name\":\"Tail\",\"media_id\":\"m-aud\",\"timeline_in\":${2 * SEC},\"duration\":$SEC,\"source_in\":0,\"playback_rate\":{\"num\":3,\"den\":2},\"gain\":2.5}]}]}")
     }
     if has_shapes {
         fields.push("\"timed_shapes\":{\"comp-main\":[{\"id\":\"ts-1\",\"name\":\"Badge\",\"timeline_in\":0,\"duration\":$SEC,\"visible\":true,\"locked\":false,\"opacity\":1.0,\"transform\":{\"x\":100.0,\"y\":100.0,\"scale_x\":1.0,\"scale_y\":1.0,\"rotation_deg\":0.0},\"shape\":{\"geometry\":{\"primitive\":\"rect\",\"width\":80.0,\"height\":40.0,\"corner_radius\":4.0},\"fill\":{\"kind\":\"solid\",\"r\":1.0,\"g\":1.0,\"b\":1.0,\"a\":1.0}}}]}")
@@ -177,6 +201,64 @@ priv fn build_rich_valid_project(mut r: std.rand.Rng, large: bool) -> str {
     "{${std.text.join(fields, ",")}}"
 }
 
+priv fn base_media() -> str {
+    "\"m-v\":{\"id\":\"m-v\",\"kind\":\"video\",\"storage\":\"copied_asset\",\"asset_path\":\"assets/v.mp4\",\"sha256\":\"$SHA_A\",\"size_bytes\":100,\"width\":128,\"height\":96,\"duration\":${2 * SEC}},\"m-i\":{\"id\":\"m-i\",\"kind\":\"image\",\"storage\":\"copied_asset\",\"asset_path\":\"assets/i.png\",\"sha256\":\"$SHA_A\",\"size_bytes\":100,\"width\":64,\"height\":64},\"m-a\":{\"id\":\"m-a\",\"kind\":\"audio\",\"storage\":\"copied_asset\",\"asset_path\":\"assets/a.wav\",\"sha256\":\"$SHA_B\",\"size_bytes\":100,\"width\":0,\"height\":0}"
+}
+
+priv fn wrap_comp(comp_json: str) -> str {
+    "{\"schema_version\":1,\"title\":\"Damaged\",\"created_at\":\"2026-01-01T00:00:00Z\",\"updated_at\":\"2026-01-01T00:00:00Z\",\"media\":{${base_media()}},\"compositions\":{$comp_json},\"ext\":{}}"
+}
+
+priv fn damaged_timeline_project(mut r: std.rand.Rng) -> str {
+    let base_tr = "\"transform\":{\"x\":0.0,\"y\":0.0,\"scale_x\":1.0,\"scale_y\":1.0,\"rotation_deg\":0.0}"
+    let ok_clip = "{\"id\":\"c1\",\"name\":\"C1\",\"media_id\":\"m-v\",\"timeline_in\":0,\"duration\":$SEC,\"source_in\":0,\"playback_rate\":{\"num\":1,\"den\":1},\"opacity\":1.0,$base_tr}"
+    match r.below(24) {
+        0 => wrap_comp("\"c1\":{\"id\":\"c2\",\"name\":\"Main\",\"body\":{\"kind\":\"timed\",\"timeline\":{\"width\":64,\"height\":64,\"background\":{\"r\":0.0,\"g\":0.0,\"b\":0.0,\"a\":1.0},\"frame_rate\":{\"num\":30,\"den\":1},\"duration\":$SEC,\"tracks\":[]}}}"),
+        1 => wrap_comp("\"c1\":{\"id\":\"c1\",\"name\":\"Main\",\"body\":{\"kind\":\"timed\",\"timeline\":{\"width\":0,\"height\":64,\"background\":{\"r\":0.0,\"g\":0.0,\"b\":0.0,\"a\":1.0},\"frame_rate\":{\"num\":30,\"den\":1},\"duration\":$SEC,\"tracks\":[]}}}"),
+        2 => wrap_comp("\"c1\":{\"id\":\"c1\",\"name\":\"Main\",\"body\":{\"kind\":\"timed\",\"timeline\":{\"width\":64,\"height\":64,\"background\":{\"r\":1.1,\"g\":0.0,\"b\":0.0,\"a\":1.0},\"frame_rate\":{\"num\":30,\"den\":1},\"duration\":$SEC,\"tracks\":[]}}}"),
+        3 => wrap_comp("\"c1\":{\"id\":\"c1\",\"name\":\"Main\",\"body\":{\"kind\":\"timed\",\"timeline\":{\"width\":64,\"height\":64,\"background\":{\"r\":1e40,\"g\":0.0,\"b\":0.0,\"a\":1.0},\"frame_rate\":{\"num\":30,\"den\":1},\"duration\":$SEC,\"tracks\":[]}}}"),
+        4 => wrap_comp("\"c1\":{\"id\":\"c1\",\"name\":\"Main\",\"body\":{\"kind\":\"timed\",\"timeline\":{\"width\":64,\"height\":64,\"background\":{\"r\":0.0,\"g\":0.0,\"b\":0.0,\"a\":1.0},\"frame_rate\":{\"num\":0,\"den\":1},\"duration\":$SEC,\"tracks\":[]}}}"),
+        5 => wrap_comp("\"c1\":{\"id\":\"c1\",\"name\":\"Main\",\"body\":{\"kind\":\"timed\",\"timeline\":{\"width\":64,\"height\":64,\"background\":{\"r\":0.0,\"g\":0.0,\"b\":0.0,\"a\":1.0},\"frame_rate\":{\"num\":30,\"den\":1},\"duration\":0,\"tracks\":[]}}}"),
+        6 => wrap_comp("\"c1\":{\"id\":\"c1\",\"name\":\"Main\",\"body\":{\"kind\":\"timed\",\"timeline\":{\"width\":64,\"height\":64,\"background\":{\"r\":0.0,\"g\":0.0,\"b\":0.0,\"a\":1.0},\"frame_rate\":{\"num\":30,\"den\":1},\"duration\":$SEC,\"tracks\":[{\"id\":\"t1\",\"name\":\"V\",\"kind\":\"video\",\"visible\":true,\"clips\":[{\"id\":\"c1\",\"name\":\"C\",\"media_id\":\"missing-m\",\"timeline_in\":0,\"duration\":$SEC,\"source_in\":0,\"playback_rate\":{\"num\":1,\"den\":1},\"opacity\":1.0,$base_tr}]}]}}}"),
+        7 => wrap_comp("\"c1\":{\"id\":\"c1\",\"name\":\"Main\",\"body\":{\"kind\":\"timed\",\"timeline\":{\"width\":64,\"height\":64,\"background\":{\"r\":0.0,\"g\":0.0,\"b\":0.0,\"a\":1.0},\"frame_rate\":{\"num\":30,\"den\":1},\"duration\":$SEC,\"tracks\":[{\"id\":\"t1\",\"name\":\"V\",\"kind\":\"video\",\"visible\":true,\"clips\":[{\"id\":\"c1\",\"name\":\"C\",\"media_id\":\"m-i\",\"timeline_in\":0,\"duration\":$SEC,\"source_in\":0,\"playback_rate\":{\"num\":1,\"den\":1},\"opacity\":1.0,$base_tr}]}]}}}"),
+        8 => wrap_comp("\"c1\":{\"id\":\"c1\",\"name\":\"Main\",\"body\":{\"kind\":\"timed\",\"timeline\":{\"width\":64,\"height\":64,\"background\":{\"r\":0.0,\"g\":0.0,\"b\":0.0,\"a\":1.0},\"frame_rate\":{\"num\":30,\"den\":1},\"duration\":$SEC,\"tracks\":[{\"id\":\"t1\",\"name\":\"O\",\"kind\":\"overlay\",\"visible\":true,\"clips\":[{\"id\":\"c1\",\"name\":\"C\",\"media_id\":\"m-v\",\"timeline_in\":0,\"duration\":$SEC,\"source_in\":0,\"playback_rate\":{\"num\":1,\"den\":1},\"opacity\":1.0,$base_tr}]}]}}}"),
+        9 => wrap_comp("\"c1\":{\"id\":\"c1\",\"name\":\"Main\",\"body\":{\"kind\":\"timed\",\"timeline\":{\"width\":64,\"height\":64,\"background\":{\"r\":0.0,\"g\":0.0,\"b\":0.0,\"a\":1.0},\"frame_rate\":{\"num\":30,\"den\":1},\"duration\":$SEC,\"tracks\":[{\"id\":\"t1\",\"name\":\"Cap\",\"kind\":\"caption\",\"visible\":true,\"clips\":[{\"id\":\"c1\",\"name\":\"C\",\"media_id\":\"missing-tr\",\"timeline_in\":0,\"duration\":$SEC,\"source_in\":0,\"playback_rate\":{\"num\":1,\"den\":1},\"opacity\":1.0,$base_tr}]}]}}}"),
+        10 => wrap_comp("\"c1\":{\"id\":\"c1\",\"name\":\"Main\",\"body\":{\"kind\":\"timed\",\"timeline\":{\"width\":64,\"height\":64,\"background\":{\"r\":0.0,\"g\":0.0,\"b\":0.0,\"a\":1.0},\"frame_rate\":{\"num\":30,\"den\":1},\"duration\":${3 * SEC},\"tracks\":[{\"id\":\"t1\",\"name\":\"V\",\"kind\":\"video\",\"visible\":true,\"clips\":[{\"id\":\"c1\",\"name\":\"C\",\"media_id\":\"m-v\",\"timeline_in\":0,\"duration\":${2 * SEC},\"source_in\":1,\"playback_rate\":{\"num\":1,\"den\":1},\"opacity\":1.0,$base_tr}]}]}}}"),
+        11 => wrap_comp("\"c1\":{\"id\":\"c1\",\"name\":\"Main\",\"body\":{\"kind\":\"timed\",\"timeline\":{\"width\":64,\"height\":64,\"background\":{\"r\":0.0,\"g\":0.0,\"b\":0.0,\"a\":1.0},\"frame_rate\":{\"num\":30,\"den\":1},\"duration\":$SEC,\"tracks\":[{\"id\":\"t1\",\"name\":\"V\",\"kind\":\"video\",\"visible\":true,\"clips\":[{\"id\":\"c1\",\"name\":\"C\",\"media_id\":\"m-v\",\"timeline_in\":$I64_MAX,\"duration\":1,\"source_in\":0,\"playback_rate\":{\"num\":1,\"den\":1},\"opacity\":1.0,$base_tr}]}]}}}"),
+        12 => wrap_comp("\"c1\":{\"id\":\"c1\",\"name\":\"Main\",\"body\":{\"kind\":\"timed\",\"timeline\":{\"width\":64,\"height\":64,\"background\":{\"r\":0.0,\"g\":0.0,\"b\":0.0,\"a\":1.0},\"frame_rate\":{\"num\":30,\"den\":1},\"duration\":$I64_MAX,\"tracks\":[{\"id\":\"t1\",\"name\":\"V\",\"kind\":\"video\",\"visible\":true,\"clips\":[{\"id\":\"c1\",\"name\":\"C\",\"media_id\":\"m-v\",\"timeline_in\":0,\"duration\":$I64_MAX,\"source_in\":0,\"playback_rate\":{\"num\":2,\"den\":1},\"opacity\":1.0,$base_tr}]}]}}}"),
+        13 => wrap_comp("\"c1\":{\"id\":\"c1\",\"name\":\"Main\",\"body\":{\"kind\":\"timed\",\"timeline\":{\"width\":64,\"height\":64,\"background\":{\"r\":0.0,\"g\":0.0,\"b\":0.0,\"a\":1.0},\"frame_rate\":{\"num\":30,\"den\":1},\"duration\":$SEC,\"tracks\":[{\"id\":\"t1\",\"name\":\"V\",\"kind\":\"video\",\"visible\":true,\"clips\":[{\"id\":\"c1\",\"name\":\"C\",\"media_id\":\"m-v\",\"timeline_in\":0,\"duration\":1,\"source_in\":$I64_MAX,\"playback_rate\":{\"num\":1,\"den\":1},\"opacity\":1.0,$base_tr}]}]}}}"),
+        14 => wrap_comp("\"c1\":{\"id\":\"c1\",\"name\":\"Main\",\"body\":{\"kind\":\"timed\",\"timeline\":{\"width\":64,\"height\":64,\"background\":{\"r\":0.0,\"g\":0.0,\"b\":0.0,\"a\":1.0},\"frame_rate\":{\"num\":30,\"den\":1},\"duration\":$SEC,\"tracks\":[{\"id\":\"t1\",\"name\":\"V\",\"kind\":\"video\",\"visible\":true,\"clips\":[{\"id\":\"c1\",\"name\":\"C\",\"media_id\":\"m-v\",\"timeline_in\":0,\"duration\":1,\"source_in\":0,\"playback_rate\":{\"num\":1,\"den\":2},\"opacity\":1.0,$base_tr}]}]}}}"),
+        15 => wrap_comp("\"c1\":{\"id\":\"c1\",\"name\":\"Main\",\"body\":{\"kind\":\"timed\",\"timeline\":{\"width\":64,\"height\":64,\"background\":{\"r\":0.0,\"g\":0.0,\"b\":0.0,\"a\":1.0},\"frame_rate\":{\"num\":30,\"den\":1},\"duration\":$SEC,\"tracks\":[{\"id\":\"t1\",\"name\":\"V\",\"kind\":\"video\",\"visible\":true,\"clips\":[{\"id\":\"c1\",\"name\":\"C\",\"media_id\":\"m-v\",\"timeline_in\":0,\"duration\":$SEC,\"source_in\":0,\"playback_rate\":{\"num\":0,\"den\":1},\"opacity\":1.0,$base_tr}]}]}}}"),
+        16 => wrap_comp("\"c1\":{\"id\":\"c1\",\"name\":\"Main\",\"body\":{\"kind\":\"timed\",\"timeline\":{\"width\":64,\"height\":64,\"background\":{\"r\":0.0,\"g\":0.0,\"b\":0.0,\"a\":1.0},\"frame_rate\":{\"num\":30,\"den\":1},\"duration\":$SEC,\"tracks\":[{\"id\":\"t1\",\"name\":\"V\",\"kind\":\"video\",\"visible\":true,\"clips\":[{\"id\":\"c1\",\"name\":\"C\",\"media_id\":\"m-v\",\"timeline_in\":0,\"duration\":$SEC,\"source_in\":0,\"playback_rate\":{\"num\":1,\"den\":0},\"opacity\":1.0,$base_tr}]}]}}}"),
+        17 => wrap_comp("\"c1\":{\"id\":\"c1\",\"name\":\"Main\",\"body\":{\"kind\":\"timed\",\"timeline\":{\"width\":64,\"height\":64,\"background\":{\"r\":0.0,\"g\":0.0,\"b\":0.0,\"a\":1.0},\"frame_rate\":{\"num\":30,\"den\":1},\"duration\":$SEC,\"tracks\":[{\"id\":\"t1\",\"name\":\"V\",\"kind\":\"video\",\"visible\":true,\"clips\":[{\"id\":\"c1\",\"name\":\"C\",\"media_id\":\"m-v\",\"timeline_in\":0,\"duration\":$SEC,\"source_in\":0,\"playback_rate\":{\"num\":1,\"den\":1},\"opacity\":1.5,$base_tr}]}]}}}"),
+        18 => wrap_comp("\"c1\":{\"id\":\"c1\",\"name\":\"Main\",\"body\":{\"kind\":\"timed\",\"timeline\":{\"width\":64,\"height\":64,\"background\":{\"r\":0.0,\"g\":0.0,\"b\":0.0,\"a\":1.0},\"frame_rate\":{\"num\":30,\"den\":1},\"duration\":$SEC,\"tracks\":[{\"id\":\"t1\",\"name\":\"V\",\"kind\":\"video\",\"visible\":true,\"clips\":[{\"id\":\"c1\",\"name\":\"C\",\"media_id\":\"m-v\",\"timeline_in\":0,\"duration\":$SEC,\"source_in\":0,\"playback_rate\":{\"num\":1,\"den\":1},\"opacity\":1.0,\"transform\":{\"x\":1e40,\"y\":0.0,\"scale_x\":1.0,\"scale_y\":1.0,\"rotation_deg\":0.0}}]}]}}}"),
+        19 => wrap_comp("\"c1\":{\"id\":\"c1\",\"name\":\"Main\",\"body\":{\"kind\":\"timed\",\"timeline\":{\"width\":64,\"height\":64,\"background\":{\"r\":0.0,\"g\":0.0,\"b\":0.0,\"a\":1.0},\"frame_rate\":{\"num\":30,\"den\":1},\"duration\":${2 * SEC},\"tracks\":[{\"id\":\"t1\",\"name\":\"V\",\"kind\":\"video\",\"visible\":true,\"clips\":[$ok_clip,{\"id\":\"c2\",\"name\":\"C2\",\"media_id\":\"m-v\",\"timeline_in\":${SEC - 1},\"duration\":$SEC,\"source_in\":0,\"playback_rate\":{\"num\":1,\"den\":1},\"opacity\":1.0,$base_tr}]}]}}}"),
+        20 => wrap_comp("\"c1\":{\"id\":\"c1\",\"name\":\"Main\",\"body\":{\"kind\":\"timed\",\"timeline\":{\"width\":64,\"height\":64,\"background\":{\"r\":0.0,\"g\":0.0,\"b\":0.0,\"a\":1.0},\"frame_rate\":{\"num\":30,\"den\":1},\"duration\":${2 * SEC},\"tracks\":[{\"id\":\"t1\",\"name\":\"V\",\"kind\":\"video\",\"visible\":true,\"clips\":[$ok_clip,{\"id\":\"c1\",\"name\":\"Dup\",\"media_id\":\"m-v\",\"timeline_in\":$SEC,\"duration\":$SEC,\"source_in\":0,\"playback_rate\":{\"num\":1,\"den\":1},\"opacity\":1.0,$base_tr}]}]}}}"),
+        21 => wrap_comp("\"c1\":{\"id\":\"c1\",\"name\":\"Main\",\"body\":{\"kind\":\"timed\",\"timeline\":{\"width\":64,\"height\":64,\"background\":{\"r\":0.0,\"g\":0.0,\"b\":0.0,\"a\":1.0},\"frame_rate\":{\"num\":30,\"den\":1},\"duration\":$SEC,\"tracks\":[{\"id\":\"t1\",\"name\":\"V1\",\"kind\":\"video\",\"visible\":true,\"clips\":[]},{\"id\":\"t1\",\"name\":\"V2\",\"kind\":\"video\",\"visible\":true,\"clips\":[]}]}}}"),
+        22 => wrap_comp("\"c1\":{\"id\":\"c1\",\"name\":\"Main\",\"body\":{\"kind\":\"timed\",\"timeline\":{\"width\":64,\"height\":64,\"background\":{\"r\":0.0,\"g\":0.0,\"b\":0.0,\"a\":1.0},\"frame_rate\":{\"num\":30,\"den\":1},\"duration\":$SEC,\"tracks\":[{\"id\":\"t1\",\"name\":\"V1\",\"kind\":\"video\",\"visible\":true,\"clips\":[$ok_clip]},{\"id\":\"t2\",\"name\":\"V2\",\"kind\":\"video\",\"visible\":true,\"clips\":[$ok_clip]}]}}}"),
+        _ => wrap_comp("\"c1\":{\"id\":\"c1\",\"name\":\"Main\",\"body\":{\"kind\":\"other\",\"pages\":[]}}"),
+    }
+}
+
+priv fn damaged_audio_project(mut r: std.rand.Rng) -> str {
+    let timed_comp = "\"comp-t\":{\"id\":\"comp-t\",\"name\":\"Timed\",\"body\":{\"kind\":\"timed\",\"timeline\":{\"width\":64,\"height\":64,\"background\":{\"r\":0.0,\"g\":0.0,\"b\":0.0,\"a\":1.0},\"frame_rate\":{\"num\":30,\"den\":1},\"duration\":$SEC,\"tracks\":[{\"id\":\"t-vid\",\"name\":\"V\",\"kind\":\"video\",\"visible\":true,\"clips\":[{\"id\":\"clip-vid\",\"name\":\"V\",\"media_id\":\"m-v\",\"timeline_in\":0,\"duration\":$SEC,\"source_in\":0,\"playback_rate\":{\"num\":1,\"den\":1},\"opacity\":1.0,\"transform\":{\"x\":0.0,\"y\":0.0,\"scale_x\":1.0,\"scale_y\":1.0,\"rotation_deg\":0.0}}]}]}}}"
+    let static_comp = "\"comp-s\":{\"id\":\"comp-s\",\"name\":\"Static\",\"body\":{\"kind\":\"static\",\"pages\":[{\"id\":\"p1\",\"name\":\"P1\",\"width\":64,\"height\":64,\"background\":{\"r\":0.0,\"g\":0.0,\"b\":0.0,\"a\":1.0},\"layers\":[]}]}}"
+    let audio_json = match r.below(11) {
+        0 => "\"missing-comp\":[]",
+        1 => "\"comp-s\":[{\"id\":\"ta1\",\"name\":\"A\",\"gain\":1.0,\"muted\":false,\"clips\":[]}]",
+        2 => "\"comp-t\":[{\"id\":\"t-vid\",\"name\":\"DupTrack\",\"gain\":1.0,\"muted\":false,\"clips\":[]}]",
+        3 => "\"comp-t\":[{\"id\":\"ta1\",\"name\":\"A\",\"gain\":4.5,\"muted\":false,\"clips\":[]}]",
+        4 => "\"comp-t\":[{\"id\":\"ta1\",\"name\":\"A\",\"gain\":1.0,\"muted\":false,\"clips\":[{\"id\":\"clip-vid\",\"name\":\"DupClip\",\"media_id\":\"m-a\",\"timeline_in\":0,\"duration\":$SEC,\"source_in\":0,\"playback_rate\":{\"num\":1,\"den\":1},\"gain\":1.0,\"muted\":false}]}]",
+        5 => "\"comp-t\":[{\"id\":\"ta1\",\"name\":\"A\",\"gain\":1.0,\"muted\":false,\"clips\":[{\"id\":\"ca1\",\"name\":\"C\",\"media_id\":\"m-i\",\"timeline_in\":0,\"duration\":$SEC,\"source_in\":0,\"playback_rate\":{\"num\":1,\"den\":1},\"gain\":1.0,\"muted\":false}]}]",
+        6 => "\"comp-t\":[{\"id\":\"ta1\",\"name\":\"A\",\"gain\":1.0,\"muted\":false,\"clips\":[{\"id\":\"ca1\",\"name\":\"C\",\"media_id\":\"missing-a\",\"timeline_in\":0,\"duration\":$SEC,\"source_in\":0,\"playback_rate\":{\"num\":1,\"den\":1},\"gain\":1.0,\"muted\":false}]}]",
+        7 => "\"comp-t\":[{\"id\":\"ta1\",\"name\":\"A\",\"gain\":1.0,\"muted\":false,\"clips\":[{\"id\":\"ca1\",\"name\":\"C1\",\"media_id\":\"m-a\",\"timeline_in\":0,\"duration\":${SEC / 2 + 1},\"source_in\":0,\"playback_rate\":{\"num\":1,\"den\":1},\"gain\":1.0},{\"id\":\"ca2\",\"name\":\"C2\",\"media_id\":\"m-a\",\"timeline_in\":${SEC / 2},\"duration\":${SEC / 2},\"source_in\":0,\"playback_rate\":{\"num\":1,\"den\":1},\"gain\":1.0}]}]",
+        8 => "\"comp-t\":[{\"id\":\"ta1\",\"name\":\"A\",\"gain\":1.0,\"muted\":false,\"clips\":[{\"id\":\"ca1\",\"name\":\"C\",\"media_id\":\"m-a\",\"timeline_in\":0,\"duration\":${SEC + 1},\"source_in\":0,\"playback_rate\":{\"num\":1,\"den\":1},\"gain\":1.0}]}]",
+        9 => "\"comp-t\":[{\"id\":\"ta1\",\"name\":\"A\",\"gain\":1.0,\"muted\":false,\"clips\":[{\"id\":\"ca1\",\"name\":\"C\",\"media_id\":\"m-a\",\"timeline_in\":0,\"duration\":1,\"source_in\":$I64_MAX,\"playback_rate\":{\"num\":1,\"den\":1},\"gain\":1.0}]}]",
+        _ => "\"comp-t\":[{\"id\":\"ta1\",\"name\":\"A\",\"gain\":-0.1,\"muted\":false,\"clips\":[]}]",
+    }
+    "{\"schema_version\":1,\"title\":\"Audio Damaged\",\"created_at\":\"2026-01-01T00:00:00Z\",\"updated_at\":\"2026-01-01T00:00:00Z\",\"media\":{${base_media()}},\"compositions\":{$timed_comp,$static_comp},\"audio_tracks\":{$audio_json},\"ext\":{}}"
+}
+
 priv fn damaged_media_project(mut r: std.rand.Rng) -> str {
     let bad = match r.below(12) {
         0 => "\"m1\":{\"id\":\"m2\",\"kind\":\"video\",\"storage\":\"copied_asset\",\"asset_path\":\"assets/a.mp4\",\"sha256\":\"$SHA_A\",\"size_bytes\":1,\"width\":64,\"height\":64}",
@@ -193,17 +275,6 @@ priv fn damaged_media_project(mut r: std.rand.Rng) -> str {
         _ => "\"m1\":{\"id\":\"m1\",\"kind\":\"bogus\",\"storage\":\"copied_asset\",\"asset_path\":\"assets/a.mp4\",\"sha256\":\"$SHA_A\",\"size_bytes\":1,\"width\":64,\"height\":64}",
     }
     "{\"schema_version\":1,\"title\":\"Damaged\",\"created_at\":\"2026-01-01T00:00:00Z\",\"updated_at\":\"2026-01-01T00:00:00Z\",\"media\":{$bad},\"ext\":{}}"
-}
-
-priv fn damaged_comp_project(mut r: std.rand.Rng) -> str {
-    let bad = match r.below(5) {
-        0 => "\"c1\":{\"id\":\"c2\",\"name\":\"Main\",\"body\":{\"kind\":\"timed\",\"timeline\":{\"width\":64,\"height\":64,\"background\":{\"r\":0.0,\"g\":0.0,\"b\":0.0,\"a\":1.0},\"frame_rate\":{\"num\":30,\"den\":1},\"duration\":$SEC,\"tracks\":[]}}}",
-        1 => "\"c1\":{\"id\":\"c1\",\"name\":\"   \",\"body\":{\"kind\":\"timed\",\"timeline\":{\"width\":64,\"height\":64,\"background\":{\"r\":0.0,\"g\":0.0,\"b\":0.0,\"a\":1.0},\"frame_rate\":{\"num\":30,\"den\":1},\"duration\":$SEC,\"tracks\":[]}}}",
-        2 => "\"bad/id\":{\"id\":\"bad/id\",\"name\":\"Main\",\"body\":{\"kind\":\"timed\",\"timeline\":{\"width\":64,\"height\":64,\"background\":{\"r\":0.0,\"g\":0.0,\"b\":0.0,\"a\":1.0},\"frame_rate\":{\"num\":30,\"den\":1},\"duration\":$SEC,\"tracks\":[]}}}",
-        3 => "\"c1\":{\"id\":\"c1\",\"name\":\"Main\",\"body\":{\"kind\":\"other\",\"pages\":[]}}",
-        _ => "\"c1\":{\"id\":\"c1\",\"name\":\"Main\",\"extra\":1,\"body\":{\"kind\":\"timed\",\"timeline\":{\"width\":64,\"height\":64,\"background\":{\"r\":0.0,\"g\":0.0,\"b\":0.0,\"a\":1.0},\"frame_rate\":{\"num\":30,\"den\":1},\"duration\":$SEC,\"tracks\":[]}}}",
-    }
-    "{\"schema_version\":1,\"title\":\"Damaged Comp\",\"created_at\":\"2026-01-01T00:00:00Z\",\"updated_at\":\"2026-01-01T00:00:00Z\",\"compositions\":{$bad},\"ext\":{}}"
 }
 
 priv fn damaged_header_project(mut r: std.rand.Rng) -> str {

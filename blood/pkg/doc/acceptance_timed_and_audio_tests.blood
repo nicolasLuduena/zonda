@@ -1,0 +1,509 @@
+// Acceptance tests translated from `crates/zonda-doc/tests/acceptance_timed_composition_and_eval.rs`
+// (:44, :247 — round-trip and validation halves) and
+// `crates/zonda-doc/tests/acceptance_audio_tracks_and_eval.rs` (:57, :284 — round-trip and validation halves),
+// plus unit tests from `document.rs` and `audio.rs`.
+namespace zonda.doc
+
+priv fn sha_repeat(ch: str) -> str { ch.repeat(64) }
+
+priv fn make_video_media(id: str, storage: MediaStorage, asset_path: str, size_bytes: u64) -> SmartMedia {
+    SmartMedia {
+        id: id.clone(),
+        kind: .Video,
+        storage,
+        asset_path: asset_path.clone(),
+        sha256: sha_repeat("a"),
+        size_bytes,
+        width: 128,
+        height: 96,
+        duration: .None,
+    }
+}
+
+priv fn make_audio_media(id: str) -> SmartMedia {
+    SmartMedia {
+        id: id.clone(),
+        kind: .Audio,
+        storage: .CopiedAsset,
+        asset_path: "assets/$id.wav",
+        sha256: sha_repeat("c"),
+        size_bytes: 16_384,
+        width: 0,
+        height: 0,
+        duration: .None,
+    }
+}
+
+priv fn make_image_media(id: str) -> SmartMedia {
+    SmartMedia {
+        id: id.clone(),
+        kind: .Image,
+        storage: .CopiedAsset,
+        asset_path: "assets/$id.png",
+        sha256: sha_repeat("d"),
+        size_bytes: 4_096,
+        width: 64,
+        height: 64,
+        duration: .None,
+    }
+}
+
+priv fn default_transform() -> Transform2D {
+    Transform2D { x: 64.0f32, y: 48.0f32, scale_x: 1.0f32, scale_y: 1.0f32, rotation_deg: 0.0f32 }
+}
+
+test "timed composition roundtrip across timestamps and playback rates" {
+    let project = Project.new("Timed Tracer", "2026-12-15T10:00:00Z")?
+    let video = make_video_media("media-video", .CopiedAsset, "assets/v1_bt709_quads.mp4", 5_500)
+    project.media.insert("media-video", move video)
+
+    let half_sec = zonda.time.Ticks.from_millis(500)?
+    let quarter_sec = zonda.time.Ticks.from_millis(250)?
+    let three_quarters_sec = zonda.time.Ticks.from_millis(750)?
+    let two_secs = zonda.time.Ticks.from_seconds(2)?
+    let rate_one = zonda.time.Rational.new(1, 1)?
+    let rate_two = zonda.time.Rational.new(2, 1)?
+    let fps_30 = zonda.time.FrameRate.new(30, 1)?
+
+    let comp = Composition {
+        id: "comp-timed",
+        name: "Main Cut",
+        body: .Timed {
+            timeline: Timeline {
+                width: 128,
+                height: 96,
+                background: ColorRgba.from_u8(12, 16, 24, 255),
+                frame_rate: fps_30,
+                duration: two_secs,
+                tracks: [
+                    Track {
+                        id: "track-v1",
+                        name: "Video 1",
+                        kind: .Video,
+                        visible: true,
+                        clips: [
+                            Clip {
+                                id: "clip-1",
+                                name: "Opening",
+                                media_id: "media-video",
+                                timeline_in: zonda.time.ZERO,
+                                duration: half_sec,
+                                source_in: zonda.time.ZERO,
+                                playback_rate: rate_one,
+                                opacity: 1.0f32,
+                                transform: default_transform(),
+                            },
+                            Clip {
+                                id: "clip-2",
+                                name: "Sped Up",
+                                media_id: "media-video",
+                                timeline_in: three_quarters_sec,
+                                duration: half_sec,
+                                source_in: quarter_sec,
+                                playback_rate: rate_two,
+                                opacity: 0.9f32,
+                                transform: default_transform(),
+                            },
+                        ],
+                    },
+                ],
+            },
+        },
+    }
+    project.compositions.insert("comp-timed", move comp)
+    project.deliverables.insert("deliv-video", "{\"id\":\"deliv-video\",\"name\":\"Cut Preview\",\"composition_id\":\"comp-timed\",\"format\":\"png\",\"width\":256,\"height\":192}")
+
+    let json_a = project.to_json_pretty()?
+    let reloaded = Project.from_json_str(json_a)?
+    let json_b = reloaded.to_json_pretty()?
+    assert json_a == json_b
+}
+
+test "adversarial timed validation and path reference guards reject invalid inputs" {
+    let proj = Project.new("Overlap", "2026-12-15T10:00:00Z")?
+    proj.media.insert("v1", make_video_media("v1", .CopiedAsset, "assets/v1.mp4", 1024))
+    let one_sec = zonda.time.Ticks.from_seconds(1)?
+    let half_sec = zonda.time.Ticks.from_millis(500)?
+    let two_secs = zonda.time.Ticks.from_seconds(2)?
+    let rate_one = zonda.time.Rational.new(1, 1)?
+    let fps_30 = zonda.time.FrameRate.new(30, 1)?
+
+    // 1. Overlapping clips on the same track must be rejected.
+    proj.compositions.insert("c-overlap", Composition {
+        id: "c-overlap",
+        name: "Overlap",
+        body: .Timed {
+            timeline: Timeline {
+                width: 128,
+                height: 96,
+                background: ColorRgba.from_u8(0, 0, 0, 255),
+                frame_rate: fps_30,
+                duration: two_secs,
+                tracks: [
+                    Track {
+                        id: "t1",
+                        name: "V1",
+                        kind: .Video,
+                        visible: true,
+                        clips: [
+                            Clip {
+                                id: "a",
+                                name: "A",
+                                media_id: "v1",
+                                timeline_in: zonda.time.ZERO,
+                                duration: one_sec,
+                                source_in: zonda.time.ZERO,
+                                playback_rate: rate_one,
+                                opacity: 1.0f32,
+                                transform: default_transform(),
+                            },
+                            Clip {
+                                id: "b",
+                                name: "B",
+                                media_id: "v1",
+                                timeline_in: half_sec,
+                                duration: one_sec,
+                                source_in: zonda.time.ZERO,
+                                playback_rate: rate_one,
+                                opacity: 1.0f32,
+                                transform: default_transform(),
+                            },
+                        ],
+                    },
+                ],
+            },
+        },
+    })
+    assert (try proj.validate()) is .Err(.InvalidField { field: "track.clips", .. })
+
+    // 2. Duplicate clip id across tracks in a timeline must fail.
+    let dup_tl = Timeline {
+        width: 128,
+        height: 96,
+        background: ColorRgba.from_u8(0, 0, 0, 255),
+        frame_rate: fps_30,
+        duration: one_sec,
+        tracks: [
+            Track {
+                id: "track-a",
+                name: "Track A",
+                kind: .Video,
+                visible: true,
+                clips: [
+                    Clip {
+                        id: "c1",
+                        name: "Duplicate",
+                        media_id: "v1",
+                        timeline_in: zonda.time.ZERO,
+                        duration: one_sec,
+                        source_in: zonda.time.ZERO,
+                        playback_rate: rate_one,
+                        opacity: 1.0f32,
+                        transform: default_transform(),
+                    },
+                ],
+            },
+            Track {
+                id: "track-b",
+                name: "Track B",
+                kind: .Video,
+                visible: true,
+                clips: [
+                    Clip {
+                        id: "c1",
+                        name: "Duplicate",
+                        media_id: "v1",
+                        timeline_in: zonda.time.ZERO,
+                        duration: one_sec,
+                        source_in: half_sec,
+                        playback_rate: rate_one,
+                        opacity: 1.0f32,
+                        transform: default_transform(),
+                    },
+                ],
+            },
+        ],
+    }
+    assert (try dup_tl.validate_with_transcripts(proj.media, Map.new())) is .Err(.InvalidField { field: "timeline.tracks", .. })
+
+    // 3. PathReference validation rejects relative paths, traversal, and NUL bytes.
+    for bad_ref in ["", "relative/video.mp4", "/tmp/../etc/passwd", "/tmp/bad\0video.mp4"] {
+        assert (try validate_path_reference(bad_ref)) is .Err(.PathTraversal { .. })
+    }
+    let ref_media = make_video_media("v-ref", .PathReference, "/opt/external.mp4", 30 * 1024 * 1024)
+    ref_media.validate()?
+}
+
+test "audio tracks and clips roundtrip deterministically" {
+    let project = Project.new("Audio Model", "2026-12-15T10:00:00Z")?
+    project.media.insert("media-video", make_video_media("media-video", .CopiedAsset, "assets/media-video.mp4", 4_096))
+    project.media.insert("media-a1", make_audio_media("media-a1"))
+    project.media.insert("media-a2", make_audio_media("media-a2"))
+
+    let two_secs = zonda.time.Ticks.from_seconds(2)?
+    let one_sec = zonda.time.Ticks.from_seconds(1)?
+    let half_sec = zonda.time.Ticks.from_millis(500)?
+    let trim_in = zonda.time.Ticks.from_millis(250)?
+    let rate_one = zonda.time.Rational.new(1, 1)?
+    let rate_two = zonda.time.Rational.new(2, 1)?
+    let fps_30 = zonda.time.FrameRate.new(30, 1)?
+
+    project.compositions.insert("comp-av", Composition {
+        id: "comp-av",
+        name: "Audio Video Cut",
+        body: .Timed {
+            timeline: Timeline {
+                width: 128,
+                height: 96,
+                background: ColorRgba.from_u8(0, 0, 0, 255),
+                frame_rate: fps_30,
+                duration: two_secs,
+                tracks: [
+                    Track {
+                        id: "track-video",
+                        name: "Video Base",
+                        kind: .Video,
+                        visible: true,
+                        clips: [
+                            Clip {
+                                id: "clip-video",
+                                name: "Main Video",
+                                media_id: "media-video",
+                                timeline_in: zonda.time.ZERO,
+                                duration: two_secs,
+                                source_in: zonda.time.ZERO,
+                                playback_rate: rate_one,
+                                opacity: 1.0f32,
+                                transform: default_transform(),
+                            },
+                        ],
+                    },
+                ],
+            },
+        },
+    })
+
+    project.add_audio_track("comp-av", AudioTrack {
+        id: "track-audio-1",
+        name: "Dialogue",
+        gain: 0.8f32,
+        muted: false,
+        clips: [
+            AudioClip {
+                id: "clip-audio-1",
+                name: "Voice A",
+                media_id: "media-a1",
+                timeline_in: zonda.time.ZERO,
+                duration: one_sec,
+                source_in: trim_in,
+                playback_rate: rate_one,
+                gain: 0.5f32,
+                muted: false,
+            },
+            AudioClip {
+                id: "clip-audio-muted",
+                name: "Muted Breath",
+                media_id: "media-a1",
+                timeline_in: one_sec,
+                duration: half_sec,
+                source_in: zonda.time.ZERO,
+                playback_rate: rate_one,
+                gain: 1.0f32,
+                muted: true,
+            },
+        ],
+    })?
+
+    project.add_audio_track("comp-av", AudioTrack {
+        id: "track-audio-2",
+        name: "Music Bed",
+        gain: 0.5f32,
+        muted: false,
+        clips: [
+            AudioClip {
+                id: "clip-audio-2",
+                name: "Music Overlap",
+                media_id: "media-a2",
+                timeline_in: half_sec,
+                duration: one_sec,
+                source_in: zonda.time.ZERO,
+                playback_rate: rate_two,
+                gain: 1.5f32,
+                muted: false,
+            },
+        ],
+    })?
+
+    project.add_audio_track("comp-av", AudioTrack {
+        id: "track-audio-muted",
+        name: "Muted Scratch",
+        gain: 1.0f32,
+        muted: true,
+        clips: [
+            AudioClip {
+                id: "clip-audio-scratch",
+                name: "Scratch",
+                media_id: "media-video",
+                timeline_in: zonda.time.ZERO,
+                duration: two_secs,
+                source_in: zonda.time.ZERO,
+                playback_rate: rate_one,
+                gain: 1.0f32,
+                muted: false,
+            },
+        ],
+    })?
+
+    let json_a = project.to_json_pretty()?
+    let reloaded = Project.from_json_str(json_a)?
+    let json_b = reloaded.to_json_pretty()?
+    assert json_a == json_b
+    assert reloaded.audio_tracks_for("comp-av").len() == 3
+}
+
+test "adversarial audio validation rejects overlap bad gain image media static comp and nonzero dims" {
+    let project = Project.new("Adv Audio", "2026-12-15T10:00:00Z")?
+    project.media.insert("media-img", make_image_media("media-img"))
+    project.media.insert("media-a1", make_audio_media("media-a1"))
+
+    // 1. Audio SmartMedia with non-zero visual dimensions fails validation.
+    let bad_audio_media = SmartMedia {
+        id: "media-bad-dims",
+        kind: .Audio,
+        storage: .CopiedAsset,
+        asset_path: "assets/bad.wav",
+        sha256: sha_repeat("d"),
+        size_bytes: 1_024,
+        width: 128,
+        height: 96,
+        duration: .None,
+    }
+    assert (try bad_audio_media.validate()) is .Err(.InvalidField { field: "media.dimensions", .. })
+
+    let one_sec = zonda.time.Ticks.from_seconds(1)?
+    let fps_30 = zonda.time.FrameRate.new(30, 1)?
+    let rate_one = zonda.time.Rational.new(1, 1)?
+
+    project.compositions.insert("comp-timed", Composition {
+        id: "comp-timed",
+        name: "Timed",
+        body: .Timed {
+            timeline: Timeline {
+                width: 128,
+                height: 96,
+                background: ColorRgba.from_u8(0, 0, 0, 255),
+                frame_rate: fps_30,
+                duration: one_sec,
+                tracks: [],
+            },
+        },
+    })
+    project.compositions.insert("comp-static", Composition {
+        id: "comp-static",
+        name: "Static",
+        body: .Static { raw_pages: "[{\"id\":\"p1\",\"name\":\"Page 1\",\"width\":64,\"height\":64,\"background\":{\"r\":0.0,\"g\":0.0,\"b\":0.0,\"a\":1.0},\"layers\":[]}]" },
+    })
+
+    // 2. Adding audio track to a static composition fails.
+    assert (try project.add_audio_track("comp-static", AudioTrack {
+        id: "track-static",
+        name: "Bad Static Audio",
+        gain: 1.0f32,
+        muted: false,
+        clips: [],
+    })) is .Err(.InvalidField { field: "audio_tracks", .. })
+
+    // 3. Overlapping clips on the same AudioTrack are rejected (while adjacent half-open clips pass).
+    let half_sec = zonda.time.Ticks.from_millis(500)?
+    let adjacent = AudioTrack {
+        id: "ta1",
+        name: "Adjacent",
+        gain: 1.0f32,
+        muted: false,
+        clips: [
+            AudioClip {
+                id: "c1",
+                name: "First",
+                media_id: "media-a1",
+                timeline_in: zonda.time.ZERO,
+                duration: half_sec,
+                source_in: zonda.time.ZERO,
+                playback_rate: rate_one,
+                gain: 1.0f32,
+                muted: false,
+            },
+            AudioClip {
+                id: "c2",
+                name: "Second",
+                media_id: "media-a1",
+                timeline_in: half_sec,
+                duration: half_sec,
+                source_in: zonda.time.ZERO,
+                playback_rate: rate_one,
+                gain: 1.0f32,
+                muted: false,
+            },
+        ],
+    }
+    adjacent.validate(project.media, one_sec)?
+
+    let ms600 = zonda.time.Ticks.from_millis(600)?
+    let ms400 = zonda.time.Ticks.from_millis(400)?
+    assert (try project.add_audio_track("comp-timed", AudioTrack {
+        id: "track-overlap",
+        name: "Overlapping",
+        gain: 1.0f32,
+        muted: false,
+        clips: [
+            AudioClip { id: "c1", name: "Clip c1", media_id: "media-a1", timeline_in: zonda.time.ZERO, duration: ms600, source_in: zonda.time.ZERO, playback_rate: rate_one, gain: 1.0f32, muted: false },
+            AudioClip { id: "c2", name: "Clip c2", media_id: "media-a1", timeline_in: ms400, duration: ms400, source_in: zonda.time.ZERO, playback_rate: rate_one, gain: 1.0f32, muted: false },
+        ],
+    })) is .Err(.InvalidField { field: "audio_track.clips", .. })
+
+    // 4. Non-finite, negative, or > MAX_AUDIO_GAIN values on track or clip are rejected.
+    let nan = std.f32.from_bits(0x7fc0_0000u32)
+    let inf = std.f32.from_bits(std.f32.INF)
+    let neg_inf = std.f32.from_bits(std.f32.INF | std.f32.SIGN)
+    for bad_gain in [nan, inf, neg_inf, -0.01f32, MAX_AUDIO_GAIN + 0.1f32] {
+        assert (try project.add_audio_track("comp-timed", AudioTrack {
+            id: "track-bad-gain",
+            name: "Bad Gain",
+            gain: bad_gain,
+            muted: false,
+            clips: [],
+        })) is .Err(.InvalidField { field: "audio_track.gain", .. })
+        assert (try project.add_audio_track("comp-timed", AudioTrack {
+            id: "track-bad-clip-gain",
+            name: "Bad Clip Gain",
+            gain: 1.0f32,
+            muted: false,
+            clips: [
+                AudioClip { id: "c-bad", name: "Bad", media_id: "media-a1", timeline_in: zonda.time.ZERO, duration: half_sec, source_in: zonda.time.ZERO, playback_rate: rate_one, gain: bad_gain, muted: false },
+            ],
+        })) is .Err(.InvalidField { field: "audio_clip.gain", .. })
+    }
+
+    // 5. AudioClip referencing an Image SmartMedia is rejected.
+    assert (try project.add_audio_track("comp-timed", AudioTrack {
+        id: "track-img-ref",
+        name: "Image Ref",
+        gain: 1.0f32,
+        muted: false,
+        clips: [
+            AudioClip { id: "c-img", name: "Img", media_id: "media-img", timeline_in: zonda.time.ZERO, duration: half_sec, source_in: zonda.time.ZERO, playback_rate: rate_one, gain: 1.0f32, muted: false },
+        ],
+    })) is .Err(.InvalidField { field: "audio_clip.media_id", .. })
+
+    // 6. AudioClip exceeding timeline duration is rejected.
+    assert (try project.add_audio_track("comp-timed", AudioTrack {
+        id: "track-oob",
+        name: "OOB",
+        gain: 1.0f32,
+        muted: false,
+        clips: [
+            AudioClip { id: "c-oob", name: "OOB", media_id: "media-a1", timeline_in: ms600, duration: ms600, source_in: zonda.time.ZERO, playback_rate: rate_one, gain: 1.0f32, muted: false },
+        ],
+    })) is .Err(.InvalidField { field: "audio_clip.duration", .. })
+
+    assert project.audio_tracks_for("comp-timed").is_empty()
+}
