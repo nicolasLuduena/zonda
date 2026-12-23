@@ -1,0 +1,627 @@
+/// `Film` against the two references: `render` on its own GPU with pictures from `frames`, which is what
+/// `render-frame` does, and `mix`, which is what export does.
+namespace player
+
+fn ms(n: i64) -> zonda.time.Ticks { zonda.time.Ticks.new(n * 705_600) }
+
+fn fixture(file: str) -> str needs { std.sys.Fs } fails { std.sys.IoError } {
+    if std.sys.Fs.exists("../tests/fixtures/$file")? { "../tests/fixtures/$file" } else { "tests/fixtures/$file" }
+}
+
+/// Copies a fixture of the repository into the project.
+fn add_media(mut p: zonda.doc.Project, dir: str, id: str, file: str, kind: zonda.doc.MediaKind, width: u32, height: u32) needs { std.sys.Fs } fails { std.sys.IoError } {
+    let bytes = std.sys.Fs.read(fixture(file)?)?
+    std.sys.Fs.make_dir_all(std.path.join(dir, "assets"))?
+    std.sys.Fs.write(std.path.join(dir, "assets/$file"), bytes)?
+    p.media.insert(id.clone(), zonda.doc.SmartMedia {
+        id: id.clone(), kind, storage: .CopiedAsset, asset_path: "assets/$file"
+        sha256: zonda.doc.sha256_bytes(bytes.view_of()), size_bytes: bytes.len(), width, height, duration: .None
+    })
+}
+
+fn clip(id: str, media: str, start: i64, length: i64, from: i64, num: i64, den: i64) -> zonda.doc.Clip fails { zonda.time.TimeError } {
+    zonda.doc.Clip {
+        id: id.clone(), name: id.clone(), media_id: media.clone(), timeline_in: ms(start), duration: ms(length), source_in: ms(from)
+        playback_rate: zonda.time.Rational.new(num, den)?, opacity: 1.0f32, transform: zonda.doc.Transform2D.identity()
+    }
+}
+
+fn track(id: str, kind: zonda.doc.TrackKind, move clips: Vec<zonda.doc.Clip>) -> zonda.doc.Track {
+    zonda.doc.Track { id: id.clone(), name: id.clone(), kind, visible: true, clips }
+}
+
+fn add_timed(mut p: zonda.doc.Project, id: str, width: u32, height: u32, length: i64, move tracks: Vec<zonda.doc.Track>) fails { zonda.time.TimeError } {
+    p.compositions.insert(id.clone(), zonda.doc.Composition {
+        id: id.clone(), name: id.clone()
+        body: .Timed { timeline: zonda.doc.Timeline {
+            width, height, background: zonda.doc.ColorRgba.from_u8(20, 40, 60, 255)
+            frame_rate: zonda.time.FrameRate.new(30, 1)?, duration: ms(length), tracks
+        } }
+    })
+}
+
+fn filter(id: str, shader: str) -> zonda.doc.ShaderFilterBinding {
+    zonda.doc.ShaderFilterBinding { id: id.clone(), shader_id: shader.clone(), enabled: true, params: Map.new() }
+}
+
+fn box(id: str, start: zonda.time.Ticks, length: zonda.time.Ticks) -> zonda.doc.TimedShapeLayer {
+    zonda.doc.TimedShapeLayer {
+        id: id.clone(), name: id.clone(), timeline_in: start, duration: length, visible: true, locked: false, opacity: 0.75f32
+        transform: zonda.doc.Transform2D { x: 20.0f32, y: 130.0f32, scale_x: 1.0f32, scale_y: 1.0f32, rotation_deg: 0.0f32 }
+        shape: zonda.doc.ShapeLayer { geometry: .Rect { width: 100.0f32, height: 20.0f32, corner_radius: 4.0f32 }, fill: .Solid(zonda.doc.ColorRgba.from_u8(240, 80, 40, 255)), stroke: .None }
+        fill_variable: .None, stroke_variable: .None
+    }
+}
+
+fn words() -> zonda.doc.CaptionStyle {
+    let white = zonda.doc.ColorRgba.from_u8(255, 255, 255, 255)
+    zonda.doc.CaptionStyle {
+        mode: .Pop, font_family: "Liberation Sans", font_size: .Some(26.0f32), font_weight: 700, active_font_weight: 700
+        alignment: .Center, max_width: .Some(280.0f32), max_words_per_line: 4, max_gap_ticks: .None
+        base_color: white, active_color: zonda.doc.ColorRgba.from_u8(56, 189, 248, 255), spoken_color: white
+        scale_curve: zonda.doc.CaptionScaleCurve { base_scale: 1.0f32, peak_scale: 1.32f32, settle_scale: 1.14f32, peak_at: 0.28f32, easing: .SpringPop }
+        background_pill: .Some(zonda.doc.CaptionPillStyle {
+            scope: .ActiveWord, color: zonda.doc.ColorRgba.from_u8(30, 27, 75, 224), padding_x: 10.0f32, padding_y: 5.0f32, corner_radius: 10.0f32
+        })
+        outline: .Some(zonda.doc.CaptionOutlineStyle { color: zonda.doc.ColorRgba.from_u8(9, 13, 22, 255), width_px: 2.0f32 })
+        shadow: .Some(zonda.doc.CaptionShadowStyle { color: zonda.doc.ColorRgba.from_u8(0, 0, 0, 204), offset_x: 0.0f32, offset_y: 3.0f32, blur_px: 3.0f32 })
+    }
+}
+
+/// Two seconds with everything on them: three layers of video, one of them turned and one twice as fast,
+/// a transition, both filters, a picture, a shape, animated captions, and gaps.
+fn show(dir: str) -> zonda.doc.Project needs { std.sys.Fs } fails { zonda.doc.DocError, zonda.time.TimeError, std.sys.IoError } {
+    let p = zonda.doc.Project.new("Film", "2026-12-15T10:00:00Z")?
+    add_media(mut p, dir, "quads", "v1_bt709_quads.mp4", .Video, 128, 96)?
+    add_media(mut p, dir, "turned", "media_rot90.mp4", .Video, 48, 64)?
+    add_media(mut p, dir, "av", "p5_av_sample.mp4", .Video, 64, 64)?
+    add_media(mut p, dir, "picture", "a2_sample_quad.png", .Image, 64, 64)?
+    let tx = zonda.doc.TranscriptDocument { schema_version: 1, id: "tx", source_media_id: .None, language: "en", words: [] }
+    let captions: Vec<zonda.doc.Clip> = []
+    for w in [("Zonda", 100i64), ("plays", 500), ("it", 900), ("all", 1300)] {
+        tx.words.push(zonda.doc.TranscriptWord { index: captions.len().to_u32(), text: w.0.clone(), start: ms(w.1), end: ms(w.1 + 400), confidence_bps: .None })
+        let c = clip("word-${w.1}", "tx", w.1, 400, w.1, 1, 1)?
+        c.transform.x = 160.0f32
+        c.transform.y = 150.0f32
+        captions.push(c)
+    }
+    p.transcripts.insert("tx", zonda.doc.save_transcript_asset(dir, tx, .None)?)
+    let turned = clip("t1", "turned", 200, 900, 50, 1, 1)?
+    turned.opacity = 0.7f32
+    turned.transform = zonda.doc.Transform2D { x: 200.0f32, y: 20.0f32, scale_x: 1.5f32, scale_y: 1.5f32, rotation_deg: 10.0f32 }
+    let fast = clip("a2", "av", 1300, 400, 100, 2, 1)?
+    fast.transform = zonda.doc.Transform2D { x: 40.0f32, y: 10.0f32, scale_x: 2.0f32, scale_y: 2.0f32, rotation_deg: 0.0f32 }
+    let still = clip("i1", "picture", 400, 1200, 0, 1, 1)?
+    still.transform.x = 230.0f32
+    add_timed(mut p, "show", 320, 180, 2000, [
+        track("v1", .Video, [clip("q1", "quads", 0, 800, 100, 1, 1)?, clip("q2", "quads", 1200, 500, 0, 1, 1)?])
+        track("v2", .Video, [clip("a1", "av", 600, 400, 0, 1, 1)?, fast])
+        track("v3", .Video, [turned])
+        track("i", .Overlay, [still])
+        track("c", .Caption, captions)
+    ])?
+    p.add_timed_shape("show", box("bar", ms(300), ms(900)))?
+    let fx = zonda.doc.AppliedShaderEffectsExt.default()
+    for e in zonda.data.builtin_effects() {
+        if e.version != "current" { continue }
+        fx.shaders.insert(e.id.clone(), zonda.doc.ShaderAsset {
+            id: e.id.clone(), name: e.id.clone(), kind: if e.kind == "filter" { .Filter } else { .Transition }
+            source: .Inline { wgsl: e.wgsl.clone() }, sha256: .None, params: []
+        })
+    }
+    let v1: Map<str, Vec<zonda.doc.ShaderFilterBinding>> = Map.new()
+    v1.insert("q2", [filter("dark", "vignette")])
+    let i: Map<str, Vec<zonda.doc.ShaderFilterBinding>> = Map.new()
+    i.insert("i1", [filter("grade", "color-grade")])
+    let tracks: Map<str, Map<str, Vec<zonda.doc.ShaderFilterBinding>>> = Map.new()
+    tracks.insert("v1", v1)
+    tracks.insert("i", i)
+    fx.clip_filters.insert("show", tracks)
+    fx.transitions.insert("show", [zonda.doc.ClipTransitionBinding {
+        id: "wipe", from_track_id: "v1", from_clip_id: "q1", to_track_id: "v2", to_clip_id: "a1", shader_id: "crossfade", enabled: true, params: Map.new()
+    }])
+    zonda.doc.write_shader_effects_ext(mut p, fx)?
+    let caption_track: Map<str, zonda.doc.CaptionTrackStyle> = Map.new()
+    caption_track.insert("c", zonda.doc.CaptionTrackStyle { track_style: .Some(zonda.doc.AppliedCaptionStyleRef { preset_id: .None, plugin_id: .None, style: words() }), clip_styles: Map.new() })
+    let styles: Map<str, Map<str, zonda.doc.CaptionTrackStyle>> = Map.new()
+    styles.insert("show", caption_track)
+    zonda.doc.write_caption_styles_ext(mut p, zonda.doc.AppliedCaptionStylesExt { schema_version: zonda.doc.CAPTION_STYLE_EXT_SCHEMA_VERSION, tracks: styles })?
+    p.validate()?
+    p
+}
+
+/// What `render-frame` gives: the pictures decoded one by one and drawn on a GPU of its own.
+struct Reference { gpu: render.OffscreenGpu, renderer: render.SceneRenderer }
+
+fn Reference.open(dir: str, p: zonda.doc.Project) -> Reference
+    needs { render.Wgpu, render.Memory, render.WgpuCallbacks, text.TextFfi, std.Unsafe, std.sys.Fs } fails { render.RenderError } {
+    let r = Reference { gpu: render.OffscreenGpu.new()?, renderer: render.SceneRenderer.new() }
+    r.renderer.ensure_device(r.gpu.device_key(), r.gpu.device())
+    let _ = r.renderer.load_project_fonts(dir, p)
+    r
+}
+
+fn Reference.close(mut r: Reference) needs { render.Wgpu, render.Memory, render.WgpuCallbacks, text.TextFfi, std.Unsafe } {
+    r.renderer.close_text_engine()
+    r.renderer.release_gpu()
+    r.gpu.close()
+}
+
+fn Reference.upload(mut r: Reference, dir: str, p: zonda.doc.Project, v: zonda.doc.EvaluatedVideoLayer)
+    needs { render.Wgpu, render.Memory, render.WgpuCallbacks, frames.FramesFfi, std.Unsafe, std.sys.Fs } fails { render.RenderError } {
+    let .Some(media) = p.media.get_view(v.media_id) else { fail render.RenderError.InvalidField { field: "media", reason: "no such medium" } }
+    let path = try { zonda.doc.resolve_smart_media_path(dir, media)? } catch { _ => fail render.RenderError.InvalidField { field: "media", reason: "its file is gone" } }
+    let f = try { frames.decode_frame_at(path, v.source_time)? } catch { e => fail render.RenderError.ImageDecode { message: "${v.clip_id} at ${v.source_time}: ${e.message()}" } }
+    r.renderer.upload_yuv420p(r.gpu.queue(), render.yuv_layer_cache_key(v.track_id, v.clip_id), render.Yuv420pPlaneData {
+        width: f.width, height: f.height, y_plane: f.y_plane, u_plane: f.u_plane, v_plane: f.v_plane, y_stride: f.y_stride, uv_stride: f.uv_stride
+        color_space: if f.color_space is .Bt601 { .Bt601 } else { .Bt709 }, color_range: if f.color_range is .Full { .Full } else { .Limited }
+    })?
+}
+
+fn Reference.at(mut r: Reference, dir: str, p: zonda.doc.Project, composition: str, t: zonda.time.Ticks, view: FilmView) -> render.RgbaImageBuffer
+    needs { render.Wgpu, render.Memory, render.WgpuCallbacks, text.TextFfi, frames.FramesFfi, std.Unsafe, std.sys.Fs, std.sys.Stdio }
+    fails { render.RenderError } {
+    let eval = try { zonda.doc.eval_with_policy(p, composition, t, .Built_in)? } catch { _ => fail render.RenderError.InvalidField { field: "time", reason: "not evaluated" } }
+    let frame = eval.frame
+    for layer in frame.layers {
+        match layer {
+            .Video(v) => r.upload(dir, p, v)?,
+            .Filtered(l) => if l.source is .Video(v) { r.upload(dir, p, v)? },
+            .Transition(l) => {
+                if l.from.source is .Video(v) { r.upload(dir, p, v)? }
+                if l.to.source is .Video(v) { r.upload(dir, p, v)? }
+            },
+            _ => {},
+        }
+    }
+    let params = render.ViewportDrawParams.full_target(view.width, view.height, render.FORMAT_BGRA8_UNORM, true)
+    params.rect = view.rect
+    r.gpu.render_frame_offscreen_with_guides(mut r.renderer, dir, render.EvaluatedFrame.from_doc(frame), params, view.guides)?
+}
+
+/// What the film has on the window's GPU.
+fn on_screen(mut f: Film, sh: ui.Window) -> render.RgbaImageBuffer
+    needs { ui.LinuxGpu, render.Wgpu, render.Memory, render.WgpuCallbacks, std.Unsafe } fails { render.RenderError } {
+    let (.Some(gpu), .Some(t)) = (sh.lend_gpu(), f.target) else { fail render.RenderError.InvalidField { field: "target", reason: "nothing drawn" } }
+    render.readback_texture_rgba8(gpu.device, gpu.queue, f.renderer.probe_buffer(), t.texture, t.width, t.height, render.FORMAT_BGRA8_UNORM, true)?
+}
+
+fn window() -> ui.Window needs { ui.WindowHost } {
+    ui.Window.open(320.0, 180.0, "film", ui.tokens.Theme.Dark, ui.SurfaceMode.Headless { scale: .Scale1x })
+}
+
+const SLOT: ui.ExternalSlot = ui.ExternalSlot { raw: 1 }
+const HZ120: u64 = 8_333_333
+const START: u64 = 1_000_000_000
+
+test "every frame that is shown is the one render-frame gives" {
+    provide {
+        Media, ui.WindowHost, ui.LinuxGpu, render.Wgpu, render.Memory, render.WgpuCallbacks, text.HarfBuzz, text.Memory, text.Pens, text.BundledFiles
+        frames.FramesFfi, std.Unsafe, std.sys.FsSys, std.sys.SystemFs, std.sys.SystemEnv, std.sys.SystemStdio
+    } {
+        let td = std.r#test.TempDir.with_prefix("film_parity")?
+        defer std.r#test.TempDir.close_quiet(move td)
+        let dir = td.path().clone()
+        let p = show(dir)?
+        let sh = window()
+        let reference = Reference.open(dir, p)?
+        let view = FilmView.whole(320, 180)
+        let f = Film.open(p, dir, "show", SLOT, .Off, true)?
+
+        // Played at 120 Hz, over the end and into the next round.
+        assert f.pump(p, view, mut sh, START, HZ120)
+        f.play()
+        let shown: u64 = 0
+        let worst: u8 = 0
+        for i in 0u64..270 {
+            // Also when it says that nothing changed: then the frame on the screen must still be right.
+            if f.pump(p, view, mut sh, START + i * HZ120, HZ120) { shown += 1 }
+            let want = try { reference.at(dir, p, "show", f.position(), view)? } catch { e => { std.sys.Stdio.eprintln("at ${f.position()}: ${e.message()}"); assert false; return } }
+            if f.fault() is .Some(why) { std.sys.Stdio.eprintln("at ${f.position()}: $why"); assert false }
+            let delta = render.compare_rgba_images(on_screen(mut f, sh)?, want)?.max_channel_delta
+            if delta > 0 { std.sys.Stdio.eprintln("at ${f.position()}: $delta") }
+            worst = std.num.max(worst, delta)
+        }
+        assert f.position() == zonda.time.Ticks.new((269 * HZ120 * 7056 / 10_000 - 2 * 705_600_000).to_i64())
+        assert shown > 100
+        assert worst == 0
+
+        // Jumped to, back and forth, also zoomed in and with the end of the timeline.
+        f.pause()
+        let views = [FilmView.whole(320, 180), FilmView { width: 300, height: 200, rect: [-70.5f32, -20.25, 480.0, 270.0] }]
+        for at in [1999i64, 0, 700, 699, 1250, 33, 650, 1000, 1150, 2000] {
+            for v in views {
+                f.seek(ms(at))
+                f.pump(p, v, mut sh, START, HZ120)
+                assert f.is_settled()
+                assert f.position() == ms(at)
+                let want = reference.at(dir, p, "show", ms(at), v)?
+                assert render.compare_rgba_images(on_screen(mut f, sh)?, want)?.max_channel_delta == 0
+            }
+        }
+        f.close(mut sh)
+        reference.close()
+        sh.close()
+    }
+}
+
+test "pictures are those of frames, whatever the file" {
+    provide { Media, frames.FramesFfi, std.sys.FsSys, std.sys.SystemFs, std.sys.SystemStdio } {
+        defer Media.decode_close()
+        for file in ["v1_bt709_quads.mp4", "v1_yuv444p_clip.mp4", "p5_av_sample.mp4", "media_rot90.mp4", "media_rot180.mp4", "media_rot270.mp4", "media_sar43.mp4", "media_sar43_rot90.mp4", "media_video_with_cover.mp4", "media_quads_1fps.mp4"] {
+            let path = zonda.doc.canonicalize_existing(fixture(file)?)?
+            for at in [0i64, 55, 199, 20, 730, 990] {
+                let want = try { frames.decode_frame_at(path, ms(at))? } catch { e => { std.sys.Stdio.eprintln("$file at $at ms: ${e.message()}"); assert false; return } }
+                Media.film_lane_start(0, path, ms(at).value, ms(at + 1).value)
+                let taken: i64 = -1
+                loop {
+                    let t: i64 = 0
+                    Media.lane_wait(0, PATIENCE_NS)
+                    if Media.lane_next(0, mut t) != 1 || (taken >= 0 && t > ms(at).value) { break }
+                    Media.lane_take(0)
+                    taken = t
+                }
+                let (w, h, bt601, full) = (0u64, 0u64, 0u64, 0u64)
+                if Media.film_facts(0, mut w, mut h, mut bt601, mut full) != 1 || w != want.width.to_u64() || h != want.height.to_u64() || (bt601 == 1) != (want.color_space is .Bt601) || (full == 1) != (want.color_range is .Full) {
+                    std.sys.Stdio.eprintln("$file at $at ms: ${w}x$h, 601 $bt601, full $full, but ${want.width}x${want.height} ${want.color_space} ${want.color_range}")
+                    assert false
+                }
+                let c = (w + 1) / 2 * ((h + 1) / 2)
+                let (y, u, v) = (Vec.filled(w * h, 0u8), Vec.filled(c, 0u8), Vec.filled(c, 0u8))
+                assert Media.film_copy(0, mut y.items.slice_mut(0, w * h), mut u.items.slice_mut(0, c), mut v.items.slice_mut(0, c)) == 1
+                if y != want.y_plane || u != want.u_plane || v != want.v_plane {
+                    std.sys.Stdio.eprintln("$file at $at ms: another picture (taken at $taken, wanted ${want.pts})")
+                    assert false
+                }
+            }
+        }
+    }
+}
+
+fn sound(id: str, media: str, start: i64, length: i64, from: i64, num: i64, den: i64, gain: f32, muted: bool) -> zonda.doc.AudioClip fails { zonda.time.TimeError } {
+    zonda.doc.AudioClip {
+        id: id.clone(), name: id.clone(), media_id: media.clone(), timeline_in: ms(start), duration: ms(length), source_in: ms(from)
+        playback_rate: zonda.time.Rational.new(num, den)?, gain, muted
+    }
+}
+
+/// Two seconds of sound: a video's own, twice as fast and at 2/3, and two tracks with gains, mutes, an
+/// overlap loud enough for the limiter, and a clip that is longer than its file.
+fn noise(dir: str) -> zonda.doc.Project needs { std.sys.Fs } fails { zonda.doc.DocError, zonda.time.TimeError, std.sys.IoError } {
+    let p = zonda.doc.Project.new("Noise", "2026-12-15T10:00:00Z")?
+    add_media(mut p, dir, "av", "p5_av_sample.mp4", .Video, 64, 64)?
+    add_media(mut p, dir, "mp3", "media_cover.mp3", .Audio, 0, 0)?
+    add_media(mut p, dir, "flac", "media_cover.flac", .Audio, 0, 0)?
+    add_timed(mut p, "noise", 64, 64, 2003, [
+        track("v1", .Video, [clip("a1", "av", 100, 700, 50, 1, 1)?, clip("a2", "av", 900, 300, 100, 2, 1)?, clip("a3", "av", 1300, 703, 7, 2, 3)?])
+    ])?
+    p.add_audio_track("noise", zonda.doc.AudioTrack { id: "m1", name: "m1", gain: 4.0f32, muted: false, clips: [
+        sound("s1", "mp3", 0, 900, 0, 1, 1, 4.0f32, false)?
+        sound("s2", "mp3", 900, 200, 0, 1, 1, 1.0f32, true)?
+        sound("s3", "flac", 1200, 600, 50, 1, 2, 0.8f32, false)?
+    ] })?
+    p.add_audio_track("noise", zonda.doc.AudioTrack { id: "m2", name: "m2", gain: 0.9f32, muted: false, clips: [sound("s4", "mp3", 333, 1500, 111, 5, 4, 1.5f32, false)?] })?
+    p.add_audio_track("noise", zonda.doc.AudioTrack { id: "m3", name: "m3", gain: 1.0f32, muted: true, clips: [sound("s5", "mp3", 0, 900, 0, 1, 1, 1.0f32, false)?] })?
+    p.validate()?
+    p
+}
+
+/// Whether `v` is what `samples` has less than one sample from `at`.
+fn between(v: f32, samples: Vec<f32>, side: u64, at: i64) -> bool {
+    let (low, high) = (2.0f32, -2.0f32)
+    for near in [at - 1, at, at + 1] {
+        if near < 0 || near >= (samples.len() / 2).to_i64() { continue }
+        let s = samples[near.to_u64() * 2 + side]
+        low = std.num.min(low, s)
+        high = std.num.max(high, s)
+    }
+    v > low - 0.02f32 && v < high + 0.02f32
+}
+
+test "every sample that is heard is the one that is exported" {
+    provide { Media, mix.MixFfi, std.sys.FsSys, std.sys.SystemFs, std.sys.SystemEnv, std.sys.Clock.Live, std.sys.SystemStdio } {
+        let td = std.r#test.TempDir.with_prefix("film_sound")?
+        defer std.r#test.TempDir.close_quiet(move td)
+        let dir = td.path().clone()
+        let p = noise(dir)?
+        let .Some(want) = mix.mix_audio_plan(dir, p, zonda.doc.eval_audio_plan(p, "noise")?)? else { assert false; return }
+        let (duration, _, sounds, _) = read_film(p, dir, "noise", false)?
+        defer { Media.mix_close(); Media.decode_close(); Media.sound_close() }
+        let length = duration / SAMPLE
+        assert want.samples.len() == (length * 2).to_u64()
+        let part = Vec.filled(4096, 0.0f32)
+        // From the start and over the end into the next round, to the bit. Then from cues in the middle of clips.
+        for (cue, from) in [(1u64, 0i64), (2, 40_001), (3, 65_537), (4, length * 3 + 11_111)] {
+            Media.mix_plan(duration)
+            for s in sounds { Media.mix_add(s.path, s.start, s.end, s.src, s.src_end, s.num, s.den, s.gain) }
+            Media.mix_cue(cue, from)
+            while Media.sound_ready(cue) == 0 { std.sys.Clock.sleep(std.time.millis(1)) }
+            let at = from
+            let loud = 0.0f32
+            // A clip that starts in its middle is resampled on another grid, less than a sample away.
+            let first = from == 0
+            while at < from + length + 9000 {
+                let n = Media.sound_take(mut part.items.slice_mut(0, 4096))
+                if n == 0 { std.sys.Clock.sleep(std.time.nanos(200_000)); continue }
+                for i in 0..n * 2 {
+                    let w = want.samples[((at % length) * 2).to_u64() + i % 2]
+                    loud = std.num.max(loud, w)
+                    if part[i] != w && (first || !between(part[i], want.samples, i % 2, at % length)) {
+                        std.sys.Stdio.eprintln("cue $cue, sample $at (${at % length} of $length), side ${i % 2}: ${part[i]}, but $w")
+                        assert false
+                    }
+                    if i % 2 == 1 { at += 1 }
+                }
+            }
+            assert loud > 0.95f32
+        }
+    }
+}
+
+test "what is on the GPU already is not uploaded again" {
+    provide {
+        Media, ui.WindowHost, ui.LinuxGpu, render.Wgpu, render.Memory, render.WgpuCallbacks, text.HarfBuzz, text.Memory, text.Pens, text.BundledFiles
+        std.Unsafe, std.sys.FsSys, std.sys.SystemFs, std.sys.SystemEnv, std.sys.SystemStdio
+    } {
+        let td = std.r#test.TempDir.with_prefix("film_uploads")?
+        defer std.r#test.TempDir.close_quiet(move td)
+        let dir = td.path().clone()
+        // 30 frames in half a second, so that each is on for two refreshes at 120 Hz.
+        let p = zonda.doc.Project.new("Uploads", "2026-12-15T10:00:00Z")?
+        add_media(mut p, dir, "quads", "v1_bt709_quads.mp4", .Video, 128, 96)?
+        add_timed(mut p, "c", 128, 96, 500, [track("v", .Video, [clip("q", "quads", 0, 500, 0, 2, 1)?])])?
+        let sh = window()
+        let f = Film.open(p, dir, "c", SLOT, .Off, true)?
+        let view = FilmView.whole(320, 180)
+        assert f.pump(p, view, mut sh, START, HZ120)
+        assert f.stats().uploads == 1
+        assert !f.is_busy()
+        for i in 1u64..20 { assert !f.pump(p, view, mut sh, START + i * HZ120, HZ120) }
+        assert f.stats().uploads == 1
+        assert f.stats().drawn == 1
+
+        f.play()
+        // The first refresh starts the clock and keeps the frame. 60 later the timeline is at its end.
+        assert !f.pump(p, view, mut sh, START, HZ120)
+        for i in 1u64..60 { f.pump(p, view, mut sh, START + i * (HZ120 + 1), HZ120) }
+        assert f.stats() == FilmStats { uploads: 30, skips: 30, drawn: 30, late: 0 }
+        f.pause()
+        assert !f.is_busy()
+        let at = f.position()
+        for i in 0u64..9 { assert !f.pump(p, view, mut sh, 2 * START + i * HZ120, HZ120) }
+        assert f.position() == at
+        assert f.stats().drawn == 30
+        // A new view of the same frame is drawn from what the GPU has.
+        assert f.pump(p, FilmView { width: 320, height: 180, rect: [10.0f32, 0.0, 64.0, 48.0] }, mut sh, 3 * START, HZ120)
+        assert f.stats().uploads == 30
+        f.close(mut sh)
+        assert !f.renderer.has_gpu_resources()
+        assert f.texture() is .None
+        sh.close()
+    }
+}
+
+test "seeking holds the frame, ends on the timeline and forgets places passed by" {
+    provide {
+        Media, ui.WindowHost, ui.LinuxGpu, render.Wgpu, render.Memory, render.WgpuCallbacks, text.HarfBuzz, text.Memory, text.Pens, text.BundledFiles
+        std.Unsafe, std.sys.FsSys, std.sys.SystemFs, std.sys.SystemEnv, std.sys.SystemStdio
+    } {
+        let td = std.r#test.TempDir.with_prefix("film_seek")?
+        defer std.r#test.TempDir.close_quiet(move td)
+        let dir = td.path().clone()
+        let p = show(dir)?
+        let sh = window()
+        let f = Film.open(p, dir, "show", SLOT, .Off, true)?
+        let view = FilmView.whole(320, 180)
+        // Before anything is drawn the last place asked for counts.
+        for at in [100i64, 900, 1500] { f.seek(ms(at)); assert f.position() == ms(at) }
+        assert !f.is_settled()
+        f.pump(p, view, mut sh, START, HZ120)
+        f.pump(p, view, mut sh, START + HZ120, HZ120)
+        assert f.is_settled()
+        assert f.position() == ms(1500)
+        f.seek(ms(-5))
+        f.pump(p, view, mut sh, START, HZ120)
+        assert f.position() == ms(0)
+        f.seek(ms(99_000))
+        f.pump(p, view, mut sh, START, HZ120)
+        assert f.position() == ms(2000)
+        // Playing on from the end is playing from the start.
+        f.play()
+        for i in 0u64..13 { f.pump(p, view, mut sh, START + i * HZ120, HZ120) }
+        assert f.position() == zonda.time.Ticks.new((12 * HZ120 * 7056 / 10_000).to_i64())
+        // A seek while playing plays on from there.
+        f.seek(ms(1000))
+        assert f.is_playing()
+        for i in 13u64..15 { f.pump(p, view, mut sh, START + i * HZ120, HZ120) }
+        assert f.position() == zonda.time.Ticks.new(ms(1000).value + (HZ120 * 7056 / 10_000).to_i64())
+        // An edit that moves nothing keeps the pictures, and draws again.
+        f.pause()
+        let uploads = f.stats().uploads
+        let q = p.clone()
+        q.add_timed_shape("show", box("dot", ms(0), ms(2000)))?
+        f.edit(q)?
+        assert f.pump(q, view, mut sh, 2 * START, HZ120)
+        assert f.stats().uploads == uploads
+        f.close(mut sh)
+        sh.close()
+    }
+}
+
+/// The threads that carry the program's name: the graphics driver names its own, and they come and go.
+fn own_threads() -> u64 needs { std.sys.Fs } fails { std.sys.IoError } {
+    let name = std.sys.Fs.read("/proc/self/comm")?
+    let n: u64 = 0
+    for d in std.sys.Fs.list("/proc/self/task")? {
+        let its = try std.sys.Fs.read("/proc/self/task/${d.name}/comm")
+        if its is .Ok(it) && it == name { n += 1 }
+    }
+    n
+}
+
+test "a lost GPU stops the drawing, not the program, and closing leaves nothing behind" {
+    provide {
+        Media, ui.WindowHost, ui.LinuxGpu, render.Wgpu, render.Memory, render.WgpuCallbacks, text.HarfBuzz, text.Memory, text.Pens, text.BundledFiles
+        std.Unsafe, std.sys.FsSys, std.sys.SystemFs, std.sys.SystemEnv, std.sys.Clock.Live, std.sys.SystemStdio
+    } {
+        let td = std.r#test.TempDir.with_prefix("film_lost")?
+        defer std.r#test.TempDir.close_quiet(move td)
+        let dir = td.path().clone()
+        let p = show(dir)?
+        let sh = window()
+        let view = FilmView.whole(320, 180)
+        let before = own_threads()?
+        for _ in 0..6 {
+            let f = Film.open(p, dir, "show", SLOT, .Off, true)?
+            f.play()
+            for i in 0u64..30 { f.pump(p, view, mut sh, START + i * HZ120, HZ120) }
+            assert own_threads()? > before
+            f.close(mut sh)
+            f.close(mut sh) // twice does no harm
+            // A thread that was waited for is still in the list for a moment.
+            for _ in 0..200 { if own_threads()? > before { std.sys.Clock.sleep(std.time.millis(5)) } }
+            assert own_threads()? == before
+        }
+        let f = Film.open(p, dir, "show", SLOT, .Off, true)?
+        assert f.pump(p, view, mut sh, START, HZ120)
+        f.play()
+        let .Some(gpu) = sh.lend_gpu() else { assert false; return }
+        render.Wgpu.destroy_device(gpu.device)
+        for i in 0u64..20 { f.pump(p, view, mut sh, START + i * HZ120, HZ120) }
+        assert sh.lend_gpu() is .None
+        assert f.texture() is .None
+        assert f.is_playing()
+        f.close(mut sh)
+        sh.close()
+    }
+}
+
+test "a file that could not be played is tried again by a seek, not by playing" {
+    provide {
+        Media, ui.WindowHost, ui.LinuxGpu, render.Wgpu, render.Memory, render.WgpuCallbacks, text.HarfBuzz, text.Memory, text.Pens, text.BundledFiles
+        std.Unsafe, std.sys.FsSys, std.sys.SystemFs, std.sys.SystemEnv, std.sys.SystemStdio
+    } {
+        let td = std.r#test.TempDir.with_prefix("film_retry")?
+        defer std.r#test.TempDir.close_quiet(move td)
+        let dir = td.path().clone()
+        let p = zonda.doc.Project.new("Retry", "2026-12-15T10:00:00Z")?
+        add_media(mut p, dir, "quads", "v1_bt709_quads.mp4", .Video, 128, 96)?
+        add_timed(mut p, "c", 128, 96, 500, [track("v", .Video, [clip("q", "quads", 0, 500, 0, 1, 1)?])])?
+        let file = std.path.join(dir, "assets/v1_bt709_quads.mp4")
+        let good = std.sys.Fs.read(file)?
+        let sh = window()
+        let view = FilmView.whole(128, 96)
+        for gone in [false, true] {
+            if gone { std.sys.Fs.remove_tree(file)? } else { std.sys.write_text(file, "not a film")? }
+            let f = Film.open(p, dir, "c", SLOT, .Off, true)?
+            f.play()
+            for i in 0u64..10 { f.pump(p, view, mut sh, START + i * HZ120, HZ120) }
+            assert f.stats().uploads == 0
+            assert f.position() > ms(0) // the rest plays without it
+            std.sys.Fs.write(file, good)?
+            for i in 10u64..20 { f.pump(p, view, mut sh, START + i * HZ120, HZ120) }
+            assert f.stats().uploads == 0
+            f.pause()
+            f.seek(ms(100))
+            assert f.pump(p, view, mut sh, START, HZ120)
+            assert f.stats().uploads == 1
+            f.close(mut sh)
+        }
+        sh.close()
+    }
+}
+
+/// Pumps `f` at the real 120 Hz, as a window does, for `refreshes` or until it is somewhere after `until`.
+fn pump_live(mut f: Film, p: zonda.doc.Project, view: FilmView, mut sh: ui.Window, refreshes: u64, until: zonda.time.Ticks)
+    needs { Media, ui.WindowHost, ui.LinuxGpu, render.Wgpu, render.Memory, render.WgpuCallbacks, text.TextFfi, std.Unsafe, std.sys.Fs, std.sys.Stdio, std.sys.Clock } {
+    for _ in 0..refreshes {
+        std.sys.Clock.sleep(std.time.nanos(HZ120))
+        let now = ui.WindowHost.now_ns()
+        f.pump(p, view, mut sh, now + 2 * HZ120, HZ120)
+        if f.position() > until { return }
+    }
+}
+
+test "a picture that can't be read holds nothing up: the canvas is empty, the film plays, and it says why" {
+    provide {
+        Media, ui.WindowHost, ui.LinuxGpu, render.Wgpu, render.Memory, render.WgpuCallbacks, text.HarfBuzz, text.Memory, text.Pens, text.BundledFiles
+        std.Unsafe, std.sys.FsSys, std.sys.SystemFs, std.sys.SystemEnv, std.sys.Clock.Live, std.sys.SystemStdio
+    } {
+        let td = std.r#test.TempDir.with_prefix("film_fault")?
+        defer std.r#test.TempDir.close_quiet(move td)
+        let dir = td.path().clone()
+        let p = zonda.doc.Project.new("Fault", "2026-12-15T10:00:00Z")?
+        add_media(mut p, dir, "quads", "v1_bt709_quads.mp4", .Video, 128, 96)?
+        add_media(mut p, dir, "picture", "a2_sample_quad.png", .Image, 64, 64)?
+        add_timed(mut p, "c", 128, 96, 2000, [
+            track("v", .Video, [clip("q", "quads", 0, 1000, 0, 1, 1)?])
+            track("i", .Overlay, [clip("i1", "picture", 0, 2000, 0, 1, 1)?])
+        ])?
+        let file = std.path.join(dir, "assets/a2_sample_quad.png")
+        let good = std.sys.Fs.read(file)?
+        let sh = window()
+        let view = FilmView.whole(128, 96)
+        for gone in [false, true] {
+            if gone { std.sys.Fs.remove_tree(file)? } else { std.sys.write_text(file, "not a picture")? }
+            // With the real clock, as in a window.
+            let f = Film.open(p, dir, "c", SLOT, .Off, false)?
+            pump_live(mut f, p, view, mut sh, 60, ms(0))
+            assert f.is_settled() && f.fault() is .Some(_) && f.position() == ms(0)
+            let shot = on_screen(mut f, sh)?
+            assert shot.pixels[0..3] == [20u8, 40, 60]
+            // Paused, nothing is tried over and over.
+            assert !f.is_busy()
+            let drawn = f.stats().drawn
+            pump_live(mut f, p, view, mut sh, 20, ms(0))
+            assert f.stats().drawn == drawn && !f.is_busy()
+
+            f.play()
+            pump_live(mut f, p, view, mut sh, 400, ms(300))
+            assert f.position() > ms(300) && f.fault() is .Some(_)
+            f.pause()
+
+            std.sys.Fs.write(file, good)?
+            f.seek(ms(0))
+            pump_live(mut f, p, view, mut sh, 60, ms(0))
+            assert f.is_settled() && f.fault() is .None && !f.is_busy()
+            let whole = on_screen(mut f, sh)?
+            assert whole.pixels != shot.pixels
+            f.close(mut sh)
+        }
+        sh.close()
+    }
+}
+
+/// What the process has used of the processor, in hundredths of a second.
+fn processor_time() -> u64 needs { std.sys.Fs } fails { std.sys.IoError, std.Malformed, std.Overflow } {
+    let stat = std.sys.Fs.read_text("/proc/self/stat")?
+    // The name in brackets may hold spaces.
+    let from: u64 = 0
+    for i in 0..stat.len() { if stat.byte(i) == ')' { from = i + 2 } }
+    let after = "${stat[from..stat.len()]}"
+    let used: u64 = 0
+    let n: u64 = 0
+    for word in after.split(" ") {
+        if n == 11 || n == 12 { used += std.num.parse_u64(word)? }
+        n += 1
+    }
+    used
+}
+
+test "the mixer rests while nobody takes its samples" {
+    provide { Media, std.sys.FsSys, std.sys.SystemFs, std.sys.SystemEnv, std.sys.Clock.Live, std.sys.SystemStdio } {
+        let td = std.r#test.TempDir.with_prefix("film_rest")?
+        defer std.r#test.TempDir.close_quiet(move td)
+        let dir = td.path().clone()
+        let (duration, _, sounds, _) = read_film(noise(dir)?, dir, "noise", false)?
+        defer { Media.mix_close(); Media.decode_close(); Media.sound_close() }
+        Media.mix_plan(duration)
+        for s in sounds { Media.mix_add(s.path, s.start, s.end, s.src, s.src_end, s.num, s.den, s.gain) }
+        Media.mix_cue(1, 0)
+        while Media.sound_ready(1) == 0 { std.sys.Clock.sleep(std.time.millis(1)) }
+        std.sys.Clock.sleep(std.time.millis(200))
+        let before = processor_time()?
+        std.sys.Clock.sleep(std.time.millis(500))
+        assert processor_time()? - before < 15
+    }
+}

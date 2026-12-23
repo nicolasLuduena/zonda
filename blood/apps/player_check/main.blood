@@ -8,6 +8,7 @@
 ///   player_check cut.spans --pcm out.f32           no window: the samples of one round
 ///   player_check cut.spans --do steps.txt          plays, pauses and seeks as the file says (`steps.blood`)
 ///   player_check cut.spans --scrub T.txt           offscreen: seeks to each position in T.txt (`scrub.blood`)
+///   player_check cut.spans --film 3 ...            as a composition, with the clips on that many tracks (`film.blood`)
 ///   ... --offscreen                                without a window, so without a report from a display
 ///   ... --shot out.png                             offscreen only: saves the last frame
 ///   ... --sound | --mute | --no-sound              muted sound still sets the clock; offscreen runs mute
@@ -100,6 +101,8 @@ struct Options {
     steps: str = ""
     scrub: str = ""
     sound: Option<player.Sound> = .None
+    /// How many times over the film has the clips. 0: played by `Player`.
+    film: u64 = 0
 }
 
 fn parse() -> Option<Options> needs { std.sys.Env } {
@@ -121,6 +124,7 @@ fn parse() -> Option<Options> needs { std.sys.Env } {
             "--sound" => o.sound = .Some(.On)
             "--mute" => o.sound = .Some(.Muted)
             "--no-sound" => o.sound = .Some(.Off)
+            "--film" => { o.film = std.sys.Env.arg(i)?.parse_u64() ?? 0; i += 1 }
             "--shot" => { o.shot = std.sys.Env.arg(i)?; i += 1 }
             "--frames" => { o.frames = std.sys.Env.arg(i)?; i += 1 }
             "--pcm" => { o.pcm = std.sys.Env.arg(i)?; i += 1 }
@@ -188,12 +192,19 @@ fn SelfTest.step(mut t: SelfTest, sh: ui.Window, app: App) -> bool needs { ui.Wi
 }
 
 pub fn main() -> u8 {
-    provide { ui.WindowHost, player.Media, std.sys.SystemEnv, std.sys.SystemStdio, std.sys.SystemFs, std.sys.Clock.Live } { run() }
+    provide {
+        ui.WindowHost, player.Media, std.sys.SystemEnv, std.sys.SystemStdio, std.sys.SystemFs, std.sys.Clock.Live
+        ui.LinuxGpu, render.Wgpu, render.Memory, render.WgpuCallbacks, std.Unsafe, text.HarfBuzz, text.Memory, text.Pens, text.BundledFiles
+    } { run() }
 }
 
-fn run() -> u8 needs { ui.WindowHost, player.Media, std.sys.Env, std.sys.Stdio, std.sys.Fs, std.sys.Clock } {
+fn run() -> u8
+    needs {
+        ui.WindowHost, player.Media, std.sys.Env, std.sys.Stdio, std.sys.Fs, std.sys.Clock
+        ui.LinuxGpu, render.Wgpu, render.Memory, render.WgpuCallbacks, text.TextFfi, std.Unsafe
+    } {
     let .Some(o) = parse() else {
-        std.sys.Stdio.eprintln("usage: player_check SPANS [--bench N | --window-bench N | --selftest | --do FILE | --scrub FILE | --frames FILE | --pcm FILE] [--offscreen] [--shot out.png] [--sound | --mute | --no-sound] [--log]")
+        std.sys.Stdio.eprintln("usage: player_check SPANS [--bench N | --window-bench N | --selftest | --do FILE | --scrub FILE | --frames FILE | --pcm FILE] [--film N] [--offscreen] [--shot out.png] [--sound | --mute | --no-sound] [--log]")
         return 2
     }
     let steps: Vec<Step> = []
@@ -205,6 +216,12 @@ fn run() -> u8 needs { ui.WindowHost, player.Media, std.sys.Env, std.sys.Stdio, 
         let sound = if offline { player.Sound.Off } else { o.sound ?? (if o.offscreen { player.Sound.Muted } else { player.Sound.On }) }
         if o.steps != "" { steps = read_steps(std.sys.Fs.read_text(o.steps)?)? }
         if o.scrub != "" { positions = std.sys.Fs.read_text(o.scrub)? }
+        if o.film > 0 && !offline && o.scrub == "" && !o.selftest {
+            let done: Option<u8> = try show_film(o, timeline, sound, steps)
+            if done is .Some(code) { return code }
+            std.sys.Stdio.eprintln("player_check: ${o.path}: these spans make no film")
+            return 1
+        }
         // Before the lanes start, or their first pictures would miss their sums.
         if o.frames != "" || o.scrub != "" { player.Media.hash_pictures() }
         let p = player.Player.open(move timeline.spans, duration, sound)?
@@ -313,8 +330,8 @@ fn show(o: Options, mut p: player.Player, move steps: Vec<Step>, positions: str)
         if o.bench == 0 { continue }
         // Presenting from a window includes the wait for the display, so its CPU share is what the
         // renderer reports for itself.
-        bench.frame(if o.offscreen { t0 } else { now }, (t1 - t0) + gpu_us * 1000, up, p)
-        if bench.frames == WARMUP + o.bench { bench.report(p); break }
+        bench.frame(if o.offscreen { t0 } else { now }, (t1 - t0) + gpu_us * 1000, up, p.at, cut_between(p.schedule, bench.position, p.at), p.late())
+        if bench.frames == WARMUP + o.bench { bench.report(p.late(), p.has_sound()); break }
     }
     if o.shot != "" { say(if sh.screenshot(o.shot) { "saved ${o.shot}" } else { "screenshot failed" }) }
     sh.close()

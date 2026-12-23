@@ -46,14 +46,14 @@ pub fn view(mut v: ui.View<Msg>, s: State, desk: zonda_ui.Desk) {
     let t = desk.theme
     let pane_w = canvas_pane_width(mut v, desk)
     let rail_w = std.num.max(pane_w - DOCK_PAD_X - TIMELINE_LABEL_W - TIMELINE_LANE_GAP, 120.0)
-    let playhead = s.effective_playhead(desk)
-    let progress = ticks_to_normalized(playhead, snapshot.duration)
+    let playhead = desk.playhead
+    let line = playhead_boxes(ticks_to_normalized(playhead, snapshot.duration), ui.Size { w: rail_w, h: RULER_H }, ui.Size { w: rail_w, h: TIMELINE_LANE_H }, t)
     let active_sel = resolve_selected_clip(m.project, comp_id, s.selected_clip)
     let avail = compute_edit_availability(m.project, comp_id, active_sel, playhead)
 
     view_edit_actions_row(mut v, s, desk, pane_w, active_sel.is_some(), avail, t)
-    view_ruler_row(mut v, desk, rail_w, progress, t)
-    view_tracks_container(mut v, s, desk, snapshot, active_sel, rail_w, progress, t)
+    view_ruler_row(mut v, desk, line, t)
+    view_tracks_container(mut v, s, desk, snapshot, active_sel, rail_w, line, t)
 }
 
 priv fn view_edit_actions_row(
@@ -173,9 +173,10 @@ priv fn edit_action_btn(
     } else {
         t.text_muted
     }
-    let look = zonda_ui.pressable(fill_col, t.bg_surface_hover, t, ui.Insets.xy(5.0, 0.0))
+    let look = zonda_ui.pressable(fill_col, t.bg_surface_hover, t, ui.Insets.xy(2.0, 0.0))
     let font = kit.sans(10.0, ui.FACE_SEMIBOLD)
-    let room = std.num.max(approx_w - 10.0, 12.0)
+    // The Spanish names of the two Trim buttons differ only in their last word, so they need every point.
+    let room = std.num.max(approx_w - 4.0, 12.0)
     let shown = zonda_ui.cut(mut v, label, font, room)
     v.row(key, ui.Box { w: .Fill, h: .Fixed { pt: EDIT_BAR_H }, min_w: 0.0, align: .Center, justify: .Center, style: v.style(look) }) { mut v =>
         v.on_click(move msg)
@@ -191,16 +192,12 @@ priv fn edit_action_btn(
 priv fn view_ruler_row(
     mut v: ui.View<Msg>,
     desk: zonda_ui.Desk,
-    rail_w: f32,
-    progress: f32,
+    line: [ui.LiveBox; 3],
     t: kit.Theme,
 ) {
     let track_label = desk.say("video-playhead-track-label")
     let scrub_tip = desk.say("timeline-scrub-tooltip")
     let zero_tc = format_timecode(zonda.time.ZERO)
-    let travel = std.num.max(rail_w - PLAYHEAD_NEEDLE_W, 0.0)
-    let needle_x = progress * travel
-    let fill_w = std.f32.clamp(progress * rail_w, 0.0, rail_w)
 
     v.row("timeline-ruler-row", ui.Box { w: .Fill, h: .Fixed { pt: RULER_H }, gap: TIMELINE_LANE_GAP, align: .Center }) { mut v =>
         probe.name(mut v, "timeline-ruler-row")
@@ -219,7 +216,7 @@ priv fn view_ruler_row(
                 let frac = ev.ratio_x()
                 let settle = ev.kind is .End
                 match ev.kind {
-                    .Start | .Move | .End => .Some(Msg.Scrub { fraction: frac, settle, track_w: ev.rect.w })
+                    .Start | .Move | .End => .Some(Msg.Scrub { fraction: frac, settle })
                     .Cancel => .None
                 }
             })
@@ -227,28 +224,36 @@ priv fn view_ruler_row(
             probe.note(mut v, .Label, track_label)
             probe.note(mut v, .Help, scrub_tip)
 
-            v.rect("video-playhead-fill", ui.Box {
-                w: .Fixed { pt: fill_w }
-                h: .Fixed { pt: RULER_H }
-                style: v.style(ui.Style { bg: .Some(t.accent_amber_soft) })
-            })
-            probe.name(mut v, "video-playhead-fill")
-            v.decorative()
-
-            v.row("needle-pos", ui.Box {
-                w: .Hug
-                h: .Fixed { pt: RULER_H }
-                style: v.style(ui.Style { pad: ui.Insets { left: needle_x } })
-            }) { mut v =>
-                v.rect("video-playhead-needle", ui.Box {
-                    w: .Fixed { pt: PLAYHEAD_NEEDLE_W }
-                    h: .Fixed { pt: RULER_H }
-                    style: v.style(ui.Style { bg: .Some(t.accent_amber) })
-                })
-                probe.name(mut v, "video-playhead-needle")
-                v.decorative()
-            }
+            playhead_box(mut v, desk, "video-playhead-fill", 0, line)
+            playhead_box(mut v, desk, "video-playhead-needle", 1, line)
         }
+    }
+}
+
+/// Where the playhead is painted: the part of the ruler that is over, the ruler's needle, and the line in
+/// every lane. `ruler` and `lane` are the room that each has.
+pub fn playhead_boxes(progress: f32, ruler: ui.Size, lane: ui.Size, t: kit.Theme) -> [ui.LiveBox; 3] {
+    let part = std.f32.clamp(progress, 0.0, 1.0)
+    [
+        ui.LiveBox { fill: t.accent_amber_soft, rect: .Some(ui.Rect.new(0.0, 0.0, part * ruler.w, ruler.h)) }
+        ui.LiveBox { fill: t.accent_amber, rect: .Some(ui.Rect.new(part * std.num.max(ruler.w - PLAYHEAD_NEEDLE_W, 0.0), 0.0, std.num.min(PLAYHEAD_NEEDLE_W, ruler.w), ruler.h)) }
+        ui.LiveBox { fill: t.accent_amber, rect: .Some(ui.Rect.new(part * std.num.max(lane.w - PLAYHEAD_NEEDLE_W, 0.0), 0.0, std.num.min(LANE_PLAYHEAD_W, lane.w), lane.h)) }
+    ]
+}
+
+/// One of `playhead_boxes`. In a window it covers its row, too faint to see, and the player's `follow`
+/// says which part to paint: so it moves without the window being built anew.
+priv fn playhead_box(mut v: ui.View<Msg>, desk: zonda_ui.Desk, key: str, which: u32, line: [ui.LiveBox; 3]) {
+    let one = line[which.to_u64()]
+    let r = one.rect ?? ui.Rect.zero()
+    let live = !desk.headless
+    v.row("$key-pos", ui.Box { w: .Fill, h: .Fill, style: v.style(ui.Style { pad: ui.Insets { left: if live { 0.0 } else { r.x } } }) }) { mut v =>
+        let look = v.style(ui.Style { bg: .Some(if live { ui.Color { a: 0.004, ..one.fill } } else { one.fill }), corners: .Sharp })
+        v.row(key, ui.Box { w: if live { .Fill } else { .Fixed { pt: r.w } }, h: .Fill, style: look }) { mut v =>
+            if live { let _ = v.live_box(which) }
+            probe.name(mut v, key)
+        }
+        v.decorative()
     }
 }
 
@@ -259,12 +264,10 @@ priv fn view_tracks_container(
     snapshot: TimelineSnapshot,
     active_sel: Option<SelectedTimelineClip>,
     rail_w: f32,
-    progress: f32,
+    line: [ui.LiveBox; 3],
     t: kit.Theme,
 ) {
     let empty_lane_hint = desk.say("timeline-lane-empty")
-    let travel = std.num.max(rail_w - PLAYHEAD_NEEDLE_W, 0.0)
-    let needle_x = progress * travel
 
     let video_idx: u64 = 0u64
     let overlay_idx: u64 = 0u64
@@ -297,7 +300,7 @@ priv fn view_tracks_container(
                 active_sel.clone(),
                 empty_lane_hint,
                 rail_w,
-                needle_x,
+                line,
                 t,
             )
         }
@@ -314,7 +317,7 @@ priv fn view_lane_row(
     active_sel: Option<SelectedTimelineClip>,
     empty_lane_hint: str,
     rail_w: f32,
-    needle_x: f32,
+    line: [ui.LiveBox; 3],
     t: kit.Theme,
 ) {
     let (accent_color, clip_tint) = timeline_lane_accent(t, lane.lane_kind)
@@ -364,19 +367,7 @@ priv fn view_lane_row(
             }
 
             // Vertical playhead line overlaid across every track lane.
-            v.row("lane-ph-pos", ui.Box {
-                w: .Hug
-                h: .Fixed { pt: TIMELINE_LANE_H }
-                style: v.style(ui.Style { pad: ui.Insets { left: needle_x } })
-            }) { mut v =>
-                v.rect(playhead_key, ui.Box {
-                    w: .Fixed { pt: LANE_PLAYHEAD_W }
-                    h: .Fixed { pt: TIMELINE_LANE_H }
-                    style: v.style(ui.Style { bg: .Some(t.accent_amber) })
-                })
-                probe.name(mut v, playhead_key)
-                v.decorative()
-            }
+            playhead_box(mut v, desk, playhead_key, 2, line)
         }
     }
 }

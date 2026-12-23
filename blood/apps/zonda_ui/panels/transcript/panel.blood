@@ -16,9 +16,8 @@ pub struct State {
     pub next_cut_request_id: u64 = 1u64
     pub pending_cut: Option<(u64, str)> = .None
     pub undo_pending: bool = false
-    /// Locally tracked playhead tick (updated on word clicks; U8 Player will later share a
-    /// canonical playhead / seek hook via `Desk` / `Ask`).
-    pub playhead: zonda.time.Ticks = zonda.time.ZERO
+    /// The find field has the keyboard.
+    pub find_typing: bool = false
     pub last_comp_id: Option<str> = .None
 }
 
@@ -34,6 +33,8 @@ pub enum Msg {
     FindQueryChanged(str)
     StepFind(bool)
     CloseFind
+    /// The find field got the keyboard, or lost it.
+    Typing(bool)
     Nothing
 }
 
@@ -111,11 +112,10 @@ pub fn find_matches(s: State, desk: zonda_ui.Desk) -> (Option<u64>, u64) {
     (active, total)
 }
 
-/// Reconciles `State` with the active mirror's transcript view and clamps the tracked playhead.
+/// Reconciles `State` with the active mirror's transcript view.
 priv fn reconcile(mut s: State, desk: zonda_ui.Desk) {
     let .Some(m) = desk.mirror else {
         s.panel.reconcile_with_view(.None, 0u32)
-        s.playhead = zonda.time.ZERO
         s.last_comp_id = .None
         return
     }
@@ -126,16 +126,10 @@ priv fn reconcile(mut s: State, desk: zonda_ui.Desk) {
     )
     let .Some(meta) = meta_opt else {
         s.panel.reconcile_with_view(.None, 0u32)
-        s.playhead = zonda.time.ZERO
         s.last_comp_id = .None
         return
     }
-    if s.last_comp_id != .Some(meta.composition_id.clone()) {
-        s.last_comp_id = .Some(meta.composition_id.clone())
-        s.playhead = zonda.time.ZERO
-    } else if s.playhead > meta.duration {
-        s.playhead = meta.duration
-    }
+    s.last_comp_id = .Some(meta.composition_id.clone())
     let docs = decode_mirror_transcript_docs(m)
     let tr_view = resolve_active_transcript_view(
         m.project,
@@ -147,9 +141,6 @@ priv fn reconcile(mut s: State, desk: zonda_ui.Desk) {
     match tr_view {
         .Some(v) => {
             s.panel.reconcile_with_view(.Some(v.transcript_id.clone()), v.total_word_count)
-            if s.panel.last_seek_word_index() is .None && s.panel.last_seek_tick() is .None {
-                s.playhead = zonda.time.ZERO
-            }
         }
         .None => s.panel.reconcile_with_view(.None, 0u32)
     }
@@ -174,7 +165,7 @@ pub fn on(
             }
             let _ = s.panel.click_word(index, target_tick, false)
             s.panel.set_notice(.None)
-            s.playhead = target_tick
+            out.ask(.Seek { ticks: target_tick.as_i64(), settled: true })
         }
         .ToggleSpanExtend => {
             let _ = s.panel.toggle_span_extend()
@@ -209,9 +200,16 @@ pub fn on(
             s.find_open = false
             s.find_query = ""
             s.find_active_match = .None
+            s.forget_typing(mut out)
         }
+        .Typing(yes) => { s.find_typing = yes; out.ask(.Typing(yes)) }
         .Nothing => {}
     }
+}
+
+/// The find field goes away. It can't say any more that it lost the keyboard.
+priv fn State.forget_typing(mut s: State, mut out: zonda_ui.Out) {
+    if s.find_typing { s.find_typing = false; out.ask(.Typing(false)) }
 }
 
 priv fn step_find(mut s: State, desk: zonda_ui.Desk, forward: bool) {
@@ -308,22 +306,22 @@ pub fn hear(mut s: State, event: zonda_ui.Event, desk: zonda_ui.Desk, mut out: z
         .ProjectChanged => {
             s.panel.reset()
             s.find_open = false
+            s.forget_typing(mut out)
             s.find_query = ""
             s.find_active_match = .None
             s.pending_cut = .None
             s.undo_pending = false
-            s.playhead = zonda.time.ZERO
             s.last_comp_id = .None
             reconcile(mut s, desk)
         }
         .Disconnected => {
             s.find_open = false
+            s.forget_typing(mut out)
             s.find_query = ""
             s.find_active_match = .None
             s.panel.reset()
             s.pending_cut = .None
             s.undo_pending = false
-            s.playhead = zonda.time.ZERO
             s.last_comp_id = .None
         }
         .Connected => {

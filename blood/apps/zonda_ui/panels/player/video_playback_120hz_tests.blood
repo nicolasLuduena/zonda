@@ -1,0 +1,163 @@
+/// `acceptance_video_playback_120hz.rs`, against a real daemon, a real decoder and a real GPU without a
+/// window. Its test of uploads is in `apps/player/film_tests.blood`. Needs `zondad`, from
+/// `ZONDA_DAEMON_BIN` or the usual target folders. Without it the test says so and passes.
+namespace zonda_ui.panels.player
+
+/// A reel as the Rust test makes it: one clip of 1 s on a canvas of the clip's size.
+fn save_reel(dir: str) needs { std.sys.Fs } fails { std.sys.IoError, zonda.doc.DocError, zonda.time.TimeError } {
+    let file = "v1_bt709_quads.mp4"
+    let from = if std.sys.Fs.exists("../tests/fixtures/$file")? { "../tests/fixtures/$file" } else { "tests/fixtures/$file" }
+    let bytes = std.sys.Fs.read(from)?
+    std.sys.Fs.make_dir_all(std.path.join(dir, "assets"))?
+    std.sys.Fs.write(std.path.join(dir, "assets/$file"), bytes)?
+    let second = zonda.time.Ticks.from_seconds(1)?
+    let p = zonda.doc.Project.new("Video Studio", "2026-12-15T00:00:00Z")?
+    p.media.insert("media-clip", zonda.doc.SmartMedia {
+        id: "media-clip", kind: .Video, storage: .CopiedAsset, asset_path: "assets/$file"
+        sha256: zonda.doc.sha256_bytes(bytes.view_of()), size_bytes: bytes.len(), width: 128, height: 96, duration: .Some(second)
+    })
+    p.compositions.insert("comp-reel", zonda.doc.Composition {
+        id: "comp-reel", name: "Teaser Reel"
+        body: .Timed { timeline: zonda.doc.Timeline {
+            width: 128, height: 96, background: zonda.doc.ColorRgba.from_u8(0, 0, 0, 255), frame_rate: zonda.time.FrameRate.new(30, 1)?, duration: second
+            tracks: [zonda.doc.Track { id: "track-v1", name: "Video", kind: .Video, visible: true, clips: [zonda.doc.Clip {
+                id: "clip-1", name: "Clip 1", media_id: "media-clip", timeline_in: zonda.time.ZERO, duration: second, source_in: zonda.time.ZERO
+                playback_rate: zonda.time.Rational.new(1, 1)?, opacity: 1.0f32, transform: zonda.doc.Transform2D { x: 64.0f32, y: 48.0f32, scale_x: 1.0f32, scale_y: 1.0f32, rotation_deg: 0.0f32 }
+            }] }]
+        } }
+    })
+    p.deliverables.insert("deliv-reel", zonda.doc.Deliverable { id: "deliv-reel", name: "Teaser Reel", composition_id: "comp-reel", format: .Mp4, width: 128, height: 96 })
+    std.sys.write_text(std.path.join(dir, "zonda.json"), p.to_json_pretty()?)?
+}
+
+priv fn tree(path: str) -> probe.Tree needs { std.sys.Fs } fails { std.sys.IoError, std.Malformed, probe.Refused } {
+    let t = probe.Tree.parse(std.sys.Fs.read_text(path)?)?
+    assert t.warnings == []
+    t
+}
+
+priv fn text(t: probe.Tree, name: str) -> str { if t.find(name) is .Some(e) { e.text ?? "" } else { "" } }
+priv fn rect(t: probe.Tree, name: str) -> [f64; 4] { if t.find(name) is .Some(e) { e.rect } else { [-1.0, 0.0, 0.0, 0.0] } }
+
+priv fn daemon_bin() -> Option<str> needs { std.sys.Env, std.sys.Fs } {
+    if std.sys.Env.var("ZONDA_DAEMON_BIN") is .Some(bin) && bin != "" { return .Some(bin.clone()) }
+    for near in ["../target/release/zondad", "../../target/release/zondad", "../target/debug/zondad", "../../target/debug/zondad"] {
+        if std.sys.Fs.exists(near) ?? false { let whole = try std.sys.Fs.resolve(near); if whole is .Ok(path) { return .Some(path.clone()) } }
+    }
+    .None
+}
+
+/// The picture inside the canvas viewport at scale 2: 128 by 96, fitted.
+priv fn film(shot: zonda.picture.RgbaImageBuffer, t: probe.Tree) -> Vec<u8> {
+    let slot = rect(t, "canvas-gpu-viewport")
+    let (w, h) = (slot[2] * 2.0, slot[3] * 2.0)
+    let scale = std.num.min(w / 128.0, h / 96.0)
+    let (fw, fh) = ((128.0 * scale).to_u64(), (96.0 * scale).to_u64())
+    let left = (slot[0] * 2.0 + (w - fw.to_f64()) * 0.5).to_u64()
+    let top = (slot[1] * 2.0 + (h - fh.to_f64()) * 0.5).to_u64()
+    let out: Vec<u8> = []
+    // Two pixels in from the edge, where a fit rounded another way makes no difference.
+    for y in top + 2..top + fh - 2 {
+        for x in left + 2..left + fw - 2 {
+            let at = (y * shot.width.to_u64() + x) * 4
+            for c in 0u64..3 { out.push(shot.pixels[at + c]) }
+        }
+    }
+    out
+}
+
+priv fn largest_difference(a: Vec<u8>, b: Vec<u8>) -> i64 {
+    if a.len() != b.len() || a.is_empty() { return 255 }
+    let most: i64 = 0
+    for i in 0..a.len() { most = std.num.max(most, (a[i].to_i64() - b[i].to_i64()).abs()) }
+    most
+}
+
+test "playback at 120 Hz in the whole app: paused, played and paused again, autoplay, Spanish" {
+    provide {
+        ui.WindowHost, ui.LinuxDesktop, std.os.Libc, std.tasks.PoolTasks, std.sys.Env.Snapshot, std.sys.FsSys, std.sys.SystemFs, std.sys.SystemStdio
+        std.sys.SystemProcess, std.sys.Clock.Live, std.sys.Net.Live, std.sys.Poll.Live, std.sys.Random.Live
+        player.Media, ui.LinuxGpu, render.Wgpu, render.Memory, render.WgpuCallbacks, std.Unsafe, text.HarfBuzz, text.Memory, text.Pens, text.BundledFiles
+    } {
+        // What Rust draws, from its accepted pictures.
+        let goldens: Vec<zonda.picture.RgbaImageBuffer> = []
+        for name in ["u4c_video_paused_en_golden.png", "u4c_video_playing_en_golden.png"] {
+            let path = if std.sys.Fs.exists("../tests/snapshots/$name")? { "../tests/snapshots/$name" } else { "tests/snapshots/$name" }
+            goldens.push(zonda.picture.decode_png_bytes(std.sys.Fs.read(path)?)?)
+        }
+        assert goldens[0].width.to_f32() == zonda_ui.WINDOW_W * 2.0 && goldens[1].height.to_f32() == zonda_ui.WINDOW_H * 2.0
+        let .Some(zondad) = daemon_bin() else { std.sys.Stdio.eprintln("skipped, no zondad: set ZONDA_DAEMON_BIN"); return }
+        let td = std.r#test.TempDir.with_prefix("playback_120hz")?
+        defer std.r#test.TempDir.close_quiet(move td)
+        let root = td.path().clone()
+        let dir = "$root/ZondaProjects/VideoStudio"
+        std.sys.Fs.make_dir_all(dir)?
+        save_reel(dir)?
+        let paths = zonda.client.DaemonPaths { runtime_dir: "$root/runtime", config_dir: "$root/config", projects_dir: "$root/ZondaProjects", daemon_bin_override: .Some(zondad) }
+        defer {
+            let info = try zonda.client.DiscoveryInfo.read_from_dir("$root/runtime")
+            if info is .Ok(at) {
+                let client = try zonda.client.DaemonClient.from_endpoint("127.0.0.1:${at.port}", at.token)
+                if client is .Ok(c) { let _ = try c.shutdown() }
+            }
+        }
+        let launch = zonda_ui.LaunchConfig { locale: .Some("en"), layout: .Some(.EditorFirst), project: .Some(dir) }
+
+        // Paused on the first frame.
+        assert zonda_ui.run_playing(probe.Plan.parse(["--snap", "$root/en.png", "--tree", "$root/en.json", "--fps", "120", "--at", "0.15", "--scale", "2"])?, launch, paths) == 0
+        let en = tree("$root/en.json")?
+        assert !en.animating
+        for key in ["canvas-gpu-viewport", "video-hud-status", "video-hud-frame-badge", "video-hud-timecode", "video-hud-telemetry", "slot-video-transport", "btn-transport-play-pause", "btn-transport-reset", "video-playhead-track", "video-playhead-fill", "video-playhead-needle"] {
+            assert en.find(key) is .Some(_)
+        }
+        assert text(en, "video-hud-status") == "PAUSED"
+        assert text(en, "video-hud-timecode") == "00:00:00.000"
+        assert text(en, "video-hud-frame-badge") == "YUV420P · Frame 0000"
+        assert text(en, "video-hud-telemetry") == "120Hz · 30 fps"
+        assert text(en, "video-transport-duration") == "00:00:01.000"
+        let paused = film(zonda.picture.decode_png_bytes(std.sys.Fs.read("$root/en.png")?)?, en)
+
+        // Play at 0.05 s, pause at 0.75 s.
+        std.sys.write_text("$root/script.json", "[{\"t\": 0.05, \"type\": \"tap\", \"key\": \"btn-transport-play-pause\", \"hold\": 0.02}, {\"t\": 0.75, \"type\": \"tap\", \"key\": \"btn-transport-play-pause\", \"hold\": 0.02}]")?
+        assert zonda_ui.run_playing(probe.Plan.parse(["--script", "$root/script.json", "--tree", "$root/play.json", "--tree-at", "0.02,0.12,0.42,0.72", "--fps", "120", "--at", "0.85", "--scale", "2"])?, launch, paths) == 0
+        let trees: Vec<probe.Tree> = []
+        for i in 0u64..4 { trees.push(tree("$root/play.$i.json")?) }
+        trees.push(tree("$root/play.json")?)
+        for i in 0u64..5 { assert text(trees[i], "video-hud-status") == (if i > 0 && i < 4 { "PLAYING" } else { "PAUSED" }) }
+        assert !trees[0].animating && !trees[4].animating
+        for i in 1u64..3 {
+            assert text(trees[i], "video-hud-timecode") < text(trees[i + 1], "video-hud-timecode")
+            assert text(trees[i], "video-hud-frame-badge") < text(trees[i + 1], "video-hud-frame-badge")
+            assert rect(trees[i], "video-playhead-fill")[2] < rect(trees[i + 1], "video-playhead-fill")[2]
+            assert rect(trees[i], "video-playhead-needle")[0] < rect(trees[i + 1], "video-playhead-needle")[0]
+        }
+        // Let go of at 0.07 s, the button counts on the refresh at 0.075 s.
+        assert text(trees[2], "video-hud-timecode") == "00:00:00.342"
+        assert text(trees[3], "video-hud-timecode") == "00:00:00.642"
+        assert text(trees[2], "video-hud-frame-badge") == "YUV420P · Frame 0010"
+
+        // The frame at 0.55 s is another one.
+        let playing_launch = launch.clone()
+        playing_launch.autoplay = true
+        assert zonda_ui.run_playing(probe.Plan.parse(["--snap", "$root/playing.png", "--tree", "$root/playing.json", "--fps", "120", "--at", "0.55", "--scale", "2"])?, playing_launch, paths) == 0
+        let on = tree("$root/playing.json")?
+        assert text(on, "video-hud-status") == "PLAYING"
+        let moved = film(zonda.picture.decode_png_bytes(std.sys.Fs.read("$root/playing.png")?)?, on)
+        assert largest_difference(paused, moved) > 40
+
+        let es_launch = launch.clone()
+        es_launch.locale = .Some("es")
+        assert zonda_ui.run_playing(probe.Plan.parse(["--tree", "$root/es.json", "--fps", "120", "--at", "0.15", "--scale", "2"])?, es_launch, paths) == 0
+        let es = tree("$root/es.json")?
+        assert !es.animating
+        assert text(es, "video-hud-status") == "PAUSADO"
+        assert text(es, "video-hud-frame-badge") == "YUV420P · Fotograma 0000"
+        let said = ""
+        for e in es.elements { said = "$said\n${e.text ?? ""}\n${e.label ?? ""}\n${e.help ?? ""}" }
+        for words in ["Visor de vídeo y transporte", "TRANSPORTE Y CABEZAL", "Reproducir", "Inicio"] { assert said.contains(words) }
+
+        // The same pictures in the same place as Rust, as far apart as it allows between machines.
+        assert largest_difference(film(goldens[0], en), paused) <= 2
+        assert largest_difference(film(goldens[1], on), moved) <= 2
+    }
+}

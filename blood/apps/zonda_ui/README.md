@@ -37,8 +37,9 @@ Good to know:
 - A panel's shortcuts are `v.key(..)` in its view, so they work only while it is drawn. A drawer blocks the keys of what lies below it. The frame's own shortcuts are in `shortcuts` in `frame.blood`.
 - Drawers use `kit.drawer`, which closes on Escape. Its close message must `out.ask(.Close)`.
 - After a text field of your own, call `keep_undo_keys`, or Ctrl+Z also undoes the project. `quiet_field` does it for you.
-- Also call `tell_typing` after a text field that can be used while the canvas compares a chat turn: there a plain B is a shortcut. `quiet_field` does this too.
+- Also call `tell_typing` after every text field outside of the drawers and the palette: a plain Space plays a reel, and a plain B is a shortcut while the canvas compares a chat turn. `quiet_field` does this too. A field that goes away while it has the keyboard says nothing, so its panel must then ask `.Typing(false)` itself.
 - Whatever changes the project ends that comparison by itself. For a change that isn't sent yet, such as typing in a copy doc, ask `.UncoverCanvas(.Compare)`. The player tells it the time with `.PlayheadAt`.
+- There is one playhead, the player's, and `desk.playhead` is a copy of it. To move it, ask `.Seek`. While a reel plays, the window is not built anew: the player's `follow` changes the clock, the frame number and the playhead's lines in the frame that was built last. What else has to move with the playhead belongs there.
 - `v.on_click` and `v.describe` apply to the last widget declared, so call them first thing inside a container.
 - `View.text` breaks words over lines where there is little room. Use `line` (ends in "…") or `unbroken` for labels, and `pane_widths` for the room there is.
 - A new package dependency goes into `package.blood`, the one file that two panel tickets may both have to change.
@@ -53,8 +54,8 @@ Good to know:
 | `presets` | U19 | `stub-presets` | `resource-slot-brand-presets-body` |
 | `skills` | U20 | `stub-skills` | `resource-slot-skills-body` |
 | `canvas` | U3, U4, U14 | `stub-canvas`, `stub-slide-strip` | `slot-canvas-viewport`; below it for a still composition |
-| `player` | U8 | `stub-player`, `stub-video-hud` | `slot-video-transport`; over the canvas. Only for a timed composition |
-| `timeline` | U6, U7 | `stub-timeline` | `slot-video-transport`, below the player |
+| `player` | U8 | `stub-player`, `stub-video-hud` | `slot-video-transport`: the transport; `slot-canvas-viewport`: the film, below the comparison, and the line below it. Only for a timed composition |
+| `timeline` | U6, U7 | `stub-timeline` | `slot-video-transport`, below the player: the edit buttons, the ruler and the lanes |
 | `mask` | U23 | `stub-mask` | over the canvas pane (Ctrl+Shift+M) |
 | `compare` | U18 | done | `view_bar` below the canvas's own bar and `view_overlay` over its picture, both drawn by `panels/canvas/view.blood` |
 | `chat` | U9, U9b, U10 | `stub-chat`, `stub-chat-composer` | `slot-chat-acp-body`, `slot-chat-composer`; `view_banner` below the tabs; `waits_for_answer` marks the tab |
