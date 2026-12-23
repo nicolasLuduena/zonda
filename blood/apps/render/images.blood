@@ -127,17 +127,86 @@ pub fn resolve_project_asset_path(project_dir: str, asset_rel_path: str) -> str 
     current
 }
 
-/// Validates an export target path inside `<project>/exports/` without traversal or symlink escape,
-/// creating validated parent directories inside `exports/` as needed.
+priv fn validate_export_relative_segments(rel_path: str) -> Vec<str> fails { RenderError } {
+    if rel_path.is_empty() || rel_path.contains("\\") || rel_path.starts_with("/") {
+        fail RenderError.PathTraversal { path: rel_path.clone() }
+    }
+    let bytes = std.bytes.of_str(rel_path)
+    let bi: u64 = 0u64
+    while bi < bytes.len() {
+        if bytes[bi] == 0u8 { fail RenderError.PathTraversal { path: rel_path.clone() } }
+        bi += 1u64
+    }
+    let raw_parts = rel_path.split("/")
+    let out: Vec<str> = []
+    for seg in raw_parts {
+        if seg.is_empty() || seg == "." || seg == ".." || seg.trim().is_empty() {
+            fail RenderError.PathTraversal { path: rel_path.clone() }
+        }
+        out.push(seg.clone())
+    }
+    if out.is_empty() {
+        fail RenderError.PathTraversal { path: rel_path.clone() }
+    }
+    out
+}
+
+/// Checks a single existing child entry directly under `root_canonical`.
+/// Rejects ANY symlink (whether pointing outside the project, inside the project, or dangling)
+/// as `RenderError.PathTraversal`, and verifies canonical containment inside `root_canonical`.
+/// Returns `.None` if the entry does not yet exist.
+priv fn verify_existing_child_no_symlink(
+    root_canonical: str,
+    child_name: str,
+    err_path: str,
+) -> Option<str> needs { std.sys.Fs } fails { RenderError } {
+    let candidate = std.path.join(root_canonical, child_name)
+    match (try std.sys.Fs.lstat(candidate)) {
+        .Err(e) => {
+            if e.kind is .NotFound { return .None }
+            fail RenderError.Io { path: candidate, message: e.kind.message() }
+        },
+        .Ok(lst) => {
+            if lst.kind is .Symlink {
+                fail RenderError.PathTraversal { path: err_path.clone() }
+            }
+            let canon = try { std.sys.Fs.resolve(candidate)? } catch {
+                e => {
+                    if e.kind is .NotFound {
+                        fail RenderError.PathTraversal { path: err_path.clone() }
+                    }
+                    fail RenderError.Io { path: candidate, message: e.kind.message() }
+                },
+            }
+            if !path_is_within(canon, root_canonical) {
+                fail RenderError.PathTraversal { path: err_path.clone() }
+            }
+            .Some(canon)
+        },
+    }
+}
+
+/// Validates and resolves an export target path strictly inside `<project>/exports/` component by
+/// component without creating any directories or files.
+///
+/// Rejects traversal (`..`), NUL bytes, backslashes, absolute escapes, and any symlinked `exports`
+/// directory, intermediate parent directory, or final leaf (including intra-project symlinks such
+/// as `exports -> assets`).
 pub fn resolve_export_target_path(project_dir: str, output_path: str) -> str needs { std.sys.Fs } fails { RenderError } {
     validate_no_traversal(project_dir)?
     validate_no_traversal(output_path)?
+
     let canon_project = try { std.sys.Fs.resolve(project_dir)? } catch { e => fail RenderError.Io { path: project_dir.clone(), message: e.kind.message() } }
-    let exports_root = std.path.join(canon_project, "exports")
+    let proj_st = try { std.sys.Fs.stat(canon_project)? } catch { e => fail RenderError.Io { path: canon_project.clone(), message: e.kind.message() } }
+    if !(proj_st.kind is .Dir) {
+        fail RenderError.Io { path: canon_project, message: "project path is not a directory" }
+    }
+
+    let exports_cand = std.path.join(canon_project, "exports")
     let raw_exports = std.path.join(project_dir, "exports")
     let rel: str = if output_path.starts_with("/") {
-        if output_path.starts_with("${exports_root}/") {
-            "${output_path[exports_root.len() + 1u64..]}"
+        if output_path.starts_with("${exports_cand}/") {
+            "${output_path[exports_cand.len() + 1u64..]}"
         } else if output_path.starts_with("${raw_exports}/") {
             "${output_path[raw_exports.len() + 1u64..]}"
         } else {
@@ -146,21 +215,143 @@ pub fn resolve_export_target_path(project_dir: str, output_path: str) -> str nee
     } else {
         output_path.clone()
     }
-    if rel.is_empty() { fail RenderError.PathTraversal { path: output_path.clone() } }
-    let target = std.path.join(exports_root, rel)
-    let parent = try { std.path.parent(target)? } catch { _ => fail RenderError.PathTraversal { path: output_path.clone() } }
-    try { std.sys.Fs.make_dir_all(parent)? } catch { e => fail RenderError.Io { path: parent, message: e.kind.message() } }
-    let canon_exports = try { std.sys.Fs.resolve(exports_root)? } catch { e => fail RenderError.Io { path: exports_root, message: e.kind.message() } }
-    let canon_parent = try { std.sys.Fs.resolve(parent)? } catch { e => fail RenderError.Io { path: parent, message: e.kind.message() } }
-    if !path_is_within(canon_exports, canon_project) || !path_is_within(canon_parent, canon_exports) {
-        fail RenderError.PathTraversal { path: output_path.clone() }
+    let segments = validate_export_relative_segments(rel)?
+
+    let missing_ancestor = false
+    let exports_root: str = match verify_existing_child_no_symlink(canon_project, "exports", output_path)? {
+        .Some(existing) => {
+            let st = try { std.sys.Fs.stat(existing)? } catch { e => fail RenderError.Io { path: existing.clone(), message: e.kind.message() } }
+            if !(st.kind is .Dir) {
+                fail RenderError.Io { path: existing, message: "exports path is not a directory" }
+            }
+            existing
+        },
+        .None => {
+            missing_ancestor = true
+            exports_cand
+        },
     }
-    let parts = rel.split("/")
-    let leaf = parts[parts.len() - 1u64]
-    if leaf.is_empty() || leaf == "." || leaf == ".." {
-        fail RenderError.PathTraversal { path: output_path.clone() }
+
+    let current = exports_root.clone()
+    let last_idx = segments.len() - 1u64
+    let idx: u64 = 0u64
+    while idx < segments.len() {
+        let seg = segments[idx]
+        if missing_ancestor {
+            current = std.path.join(current, seg)
+        } else {
+            match verify_existing_child_no_symlink(current, seg, output_path)? {
+                .Some(existing) => {
+                    if !path_is_within(existing, exports_root) {
+                        fail RenderError.PathTraversal { path: output_path.clone() }
+                    }
+                    let st = try { std.sys.Fs.stat(existing)? } catch { e => fail RenderError.Io { path: existing.clone(), message: e.kind.message() } }
+                    if idx < last_idx {
+                        if !(st.kind is .Dir) {
+                            fail RenderError.Io { path: existing, message: "export parent path is not a directory" }
+                        }
+                    } else {
+                        if st.kind is .Dir {
+                            fail RenderError.Io { path: existing, message: "export target path is a directory" }
+                        }
+                    }
+                    current = existing
+                },
+                .None => {
+                    missing_ancestor = true
+                    current = std.path.join(current, seg)
+                },
+            }
+        }
+        idx += 1u64
     }
-    std.path.join(canon_parent, leaf)
+    current
+}
+
+/// Ensures `parent_dir` exists strictly inside `<project_dir>/exports/`, creating missing
+/// directories component by component right before writing while rejecting any symlink
+/// (including intra-project symlinks such as `exports -> assets`).
+pub fn ensure_export_parent_dirs(project_dir: str, parent_dir: str) needs { std.sys.Fs } fails { RenderError } {
+    validate_no_traversal(project_dir)?
+    validate_no_traversal(parent_dir)?
+
+    let canon_project = try { std.sys.Fs.resolve(project_dir)? } catch { e => fail RenderError.Io { path: project_dir.clone(), message: e.kind.message() } }
+    let proj_st = try { std.sys.Fs.stat(canon_project)? } catch { e => fail RenderError.Io { path: canon_project.clone(), message: e.kind.message() } }
+    if !(proj_st.kind is .Dir) {
+        fail RenderError.Io { path: canon_project, message: "project path is not a directory" }
+    }
+
+    let exports_cand = std.path.join(canon_project, "exports")
+    let exports_root: str = match verify_existing_child_no_symlink(canon_project, "exports", exports_cand)? {
+        .Some(existing) => {
+            let st = try { std.sys.Fs.stat(existing)? } catch { e => fail RenderError.Io { path: existing.clone(), message: e.kind.message() } }
+            if !(st.kind is .Dir) {
+                fail RenderError.Io { path: existing, message: "exports path is not a directory" }
+            }
+            existing
+        },
+        .None => {
+            try { std.sys.Fs.create_dir(exports_cand)? } catch {
+                e => {
+                    if !(e.kind is .Exists) {
+                        fail RenderError.Io { path: exports_cand.clone(), message: e.kind.message() }
+                    }
+                },
+            }
+            let .Some(verified) = verify_existing_child_no_symlink(canon_project, "exports", exports_cand)? else {
+                fail RenderError.PathTraversal { path: exports_cand }
+            }
+            let st = try { std.sys.Fs.stat(verified)? } catch { e => fail RenderError.Io { path: verified.clone(), message: e.kind.message() } }
+            if !(st.kind is .Dir) {
+                fail RenderError.Io { path: verified, message: "exports path is not a directory" }
+            }
+            verified
+        },
+    }
+
+    if parent_dir == exports_root { return }
+    if !parent_dir.starts_with("${exports_root}/") {
+        fail RenderError.PathTraversal { path: parent_dir.clone() }
+    }
+    let rel_parent = "${parent_dir[exports_root.len() + 1u64..]}"
+    let segments = validate_export_relative_segments(rel_parent)?
+
+    let current = exports_root.clone()
+    for seg in segments {
+        let child_cand = std.path.join(current, seg)
+        match verify_existing_child_no_symlink(current, seg, parent_dir)? {
+            .Some(existing) => {
+                if !path_is_within(existing, exports_root) {
+                    fail RenderError.PathTraversal { path: parent_dir.clone() }
+                }
+                let st = try { std.sys.Fs.stat(existing)? } catch { e => fail RenderError.Io { path: existing.clone(), message: e.kind.message() } }
+                if !(st.kind is .Dir) {
+                    fail RenderError.Io { path: existing, message: "export parent path is not a directory" }
+                }
+                current = existing
+            },
+            .None => {
+                try { std.sys.Fs.create_dir(child_cand)? } catch {
+                    e => {
+                        if !(e.kind is .Exists) {
+                            fail RenderError.Io { path: child_cand.clone(), message: e.kind.message() }
+                        }
+                    },
+                }
+                let .Some(verified) = verify_existing_child_no_symlink(current, seg, parent_dir)? else {
+                    fail RenderError.PathTraversal { path: child_cand }
+                }
+                if !path_is_within(verified, exports_root) {
+                    fail RenderError.PathTraversal { path: parent_dir.clone() }
+                }
+                let st = try { std.sys.Fs.stat(verified)? } catch { e => fail RenderError.Io { path: verified.clone(), message: e.kind.message() } }
+                if !(st.kind is .Dir) {
+                    fail RenderError.Io { path: verified, message: "export parent path is not a directory" }
+                }
+                current = verified
+            },
+        }
+    }
 }
 
 priv fn close_fd_quiet(move fd: std.os.Fd) needs { std.sys.Fs } {

@@ -1246,3 +1246,182 @@ test "r1: rendering_1000_frames_keeps_rss_flat" {
         gpu.close()
     }
 }
+
+// ============================================================================
+// 7. Phase 2 R1 review regression tests (H1, H2, M1)
+// ============================================================================
+
+test "r1_fixes: h1_200_sequential_offscreen_gpus_have_strictly_unique_device_keys_and_reused_renderer" {
+    provide { render.Wgpu, render.Memory, render.WgpuCallbacks, std.Unsafe, std.sys.FsSys, std.sys.SystemFs, std.sys.SystemEnv, std.sys.SystemStdio } {
+        let dir = std.r#test.TempDir.with_prefix("r1_h1_keys")?
+        defer std.r#test.TempDir.close_quiet(move dir)
+        let project_dir = dir.path().clone()
+
+        let seen: Set<u64> = Set.new()
+        let prev_id: u64 = 0u64
+        let i: u64 = 0u64
+        while i < 200u64 {
+            let g = render.OffscreenGpu.new()?
+            let kid = g.device_key().id
+            assert kid != 0u64
+            assert kid > prev_id
+            assert !seen.contains(kid)
+            seen.insert(kid)
+            prev_id = kid
+            g.close()
+            i += 1u64
+        }
+        assert seen.len() == 200u64
+
+        // Render with ONE SceneRenderer across two sequential OffscreenGpus.
+        let scene = build_shape_showcase_scene()
+        let params = render.ViewportDrawParams.full_target(320u32, 240u32, render.FORMAT_BGRA8_UNORM, true)
+        let renderer = render.SceneRenderer.new()
+
+        let gpu1 = render.OffscreenGpu.new()?
+        let key1 = gpu1.device_key()
+        let img1 = gpu1.render_scene_offscreen(mut renderer, project_dir, scene, params)?
+        assert renderer.device_key() == .Some(key1)
+        gpu1.close()
+
+        let gpu2 = render.OffscreenGpu.new()?
+        let key2 = gpu2.device_key()
+        assert key2 != key1
+        let img2 = gpu2.render_scene_offscreen(mut renderer, project_dir, scene, params)?
+        assert renderer.device_key() == .Some(key2)
+        assert img1.pixels == img2.pixels
+
+        renderer.release_gpu()
+        gpu2.close()
+    }
+}
+
+test "r1_fixes: h2_export_rejects_symlinked_exports_outside_and_intra_project_without_creating_dirs" {
+    provide { render.Wgpu, render.Memory, render.WgpuCallbacks, Helper, std.Unsafe, std.sys.FsSys, std.sys.SystemFs, std.sys.SystemEnv, std.sys.SystemStdio } {
+        let dir = std.r#test.TempDir.with_prefix("r1_h2_sym")?
+        defer std.r#test.TempDir.close_quiet(move dir)
+
+        let gpu = render.OffscreenGpu.new()?
+        let renderer = render.SceneRenderer.new()
+        let scene = render.EvaluatedScene {
+            time_ticks: 0, composition_id: "c1", page_id: "p1",
+            canvas_width: 32u32, canvas_height: 32u32, output_width: 32u32, output_height: 32u32,
+            background: render.ColorRgba.from_u8(20u8, 120u8, 220u8, 255u8),
+            layers: [],
+        }
+
+        // Repro 1: `exports` symlinked to an outside folder + exporting `exports/made/by/blood/x.png`
+        // must fail with PathTraversal and must NOT create `made/by/blood` outside.
+        let outside = std.path.join(dir.path(), "outside")
+        let proj1 = std.path.join(dir.path(), "proj_outside")
+        std.sys.Fs.make_dir_all(outside)?
+        std.sys.Fs.make_dir_all(proj1)?
+        let exports1 = std.path.join(proj1, "exports")
+        let t1 = std.bytes.of_str(outside)
+        let l1 = std.bytes.of_str(exports1)
+        assert Helper.symlink(t1.view_of(), l1.view_of()) == 0i32
+
+        let abs_out = std.path.join(exports1, "made/by/blood/x.png")
+        let r_abs = try gpu.export_scene_png(mut renderer, proj1, scene, abs_out)
+        assert r_abs is .Err(render.RenderError.PathTraversal { .. })
+        assert !std.sys.Fs.exists(std.path.join(outside, "made"))?
+
+        let r_rel = try gpu.export_scene_png(mut renderer, proj1, scene, "made/by/blood/x.png")
+        assert r_rel is .Err(render.RenderError.PathTraversal { .. })
+        assert !std.sys.Fs.exists(std.path.join(outside, "made"))?
+
+        let r_rel_prefixed = try gpu.export_scene_png(mut renderer, proj1, scene, "exports/made/by/blood/x.png")
+        assert r_rel_prefixed is .Err(render.RenderError.PathTraversal { .. })
+        assert !std.sys.Fs.exists(std.path.join(outside, "exports"))?
+        assert !std.sys.Fs.exists(std.path.join(outside, "made"))?
+
+        // Repro 2: `exports` symlinked to intra-project `assets` must return PathTraversal
+        // and must NOT overwrite `assets/photo.png`.
+        let proj2 = std.path.join(dir.path(), "proj_intra")
+        let assets2 = std.path.join(proj2, "assets")
+        std.sys.Fs.make_dir_all(assets2)?
+        let photo_path = std.path.join(assets2, "photo.png")
+        let original_bytes = solid_png(8u32, 8u32, [200u8, 40u8, 40u8, 255u8])?
+        std.sys.Fs.write(photo_path, original_bytes)?
+        let exports2 = std.path.join(proj2, "exports")
+        let t2 = std.bytes.of_str(assets2)
+        let l2 = std.bytes.of_str(exports2)
+        assert Helper.symlink(t2.view_of(), l2.view_of()) == 0i32
+
+        let r_intra_rel = try gpu.export_scene_png(mut renderer, proj2, scene, "photo.png")
+        assert r_intra_rel is .Err(render.RenderError.PathTraversal { .. })
+        let r_intra_abs = try gpu.export_scene_png(mut renderer, proj2, scene, std.path.join(exports2, "photo.png"))
+        assert r_intra_abs is .Err(render.RenderError.PathTraversal { .. })
+        let after_bytes = std.sys.Fs.read(photo_path)?
+        assert after_bytes == original_bytes
+
+        // Repro 3: Nested symlinked subdirectory inside real `exports/` is also rejected without creating dirs.
+        let proj3 = std.path.join(dir.path(), "proj_nested")
+        let exports3 = std.path.join(proj3, "exports")
+        std.sys.Fs.make_dir_all(exports3)?
+        let sub_link = std.path.join(exports3, "sub")
+        let l3 = std.bytes.of_str(sub_link)
+        assert Helper.symlink(t1.view_of(), l3.view_of()) == 0i32
+        let r_nested = try gpu.export_scene_png(mut renderer, proj3, scene, "sub/deep/y.png")
+        assert r_nested is .Err(render.RenderError.PathTraversal { .. })
+        assert !std.sys.Fs.exists(std.path.join(outside, "deep"))?
+
+        // Repro 4: Failed render does NOT create `exports/` directory before render succeeds.
+        let proj4 = std.path.join(dir.path(), "proj_fail_render")
+        std.sys.Fs.make_dir_all(proj4)?
+        let bad_scene = render.EvaluatedScene {
+            time_ticks: 0, composition_id: "c1", page_id: "p1",
+            canvas_width: 32u32, canvas_height: 32u32, output_width: 0u32, output_height: 32u32,
+            background: render.ColorRgba.from_u8(20u8, 120u8, 220u8, 255u8),
+            layers: [],
+        }
+        let r_fail = try gpu.export_scene_png(mut renderer, proj4, bad_scene, "nested/never.png")
+        assert r_fail is .Err(render.RenderError.InvalidDimensions { .. })
+        assert !std.sys.Fs.exists(std.path.join(proj4, "exports"))?
+
+        renderer.release_gpu()
+        gpu.close()
+    }
+}
+
+test "r1_fixes: m1_target_size_and_format_mismatch_return_render_error_without_aborting" {
+    provide { render.Wgpu, render.Memory, render.WgpuCallbacks, std.Unsafe, std.sys.FsSys, std.sys.SystemFs, std.sys.SystemEnv, std.sys.SystemStdio } {
+        let dir = std.r#test.TempDir.with_prefix("r1_m1_target")?
+        defer std.r#test.TempDir.close_quiet(move dir)
+        let project_dir = dir.path().clone()
+
+        let gpu = render.OffscreenGpu.new()?
+        let renderer = render.SceneRenderer.new()
+        let _ = renderer.ensure_device(gpu.device_key(), gpu.device())
+
+        let frame = render.EvaluatedFrame {
+            time: 0, composition_id: "c1", page_id: .None,
+            canvas_width: 64u32, canvas_height: 64u32, output_width: 64u32, output_height: 64u32,
+            background: render.ColorRgba.from_u8(10u8, 20u8, 30u8, 255u8),
+            layers: [],
+        }
+
+        // Unsupported format in create_render_target must return RenderError.UnsupportedTargetFormat.
+        let r_bad_fmt = try renderer.create_render_target(gpu.queue(), 64u32, 64u32, render.FORMAT_R8_UNORM)
+        assert r_bad_fmt is .Err(render.RenderError.UnsupportedTargetFormat { format: render.FORMAT_R8_UNORM })
+
+        // Mismatched size: 128x128 params on a 64x64 target must return RenderError instead of SIGABRT.
+        let target_64 = renderer.create_render_target(gpu.queue(), 64u32, 64u32, render.FORMAT_BGRA8_UNORM)?
+        let params_128 = render.ViewportDrawParams.full_target(128u32, 128u32, render.FORMAT_BGRA8_UNORM, true)
+        let r_size = try renderer.render_frame_to_target(gpu.queue(), target_64, project_dir, frame, params_128, .None)
+        assert r_size is .Err(render.RenderError.ImageDimensionMismatch { left_w: 64u32, left_h: 64u32, right_w: 128u32, right_h: 128u32 })
+
+        // Mismatched format: RGBA8 params on a BGRA8 target must return RenderError instead of SIGABRT.
+        let params_rgba = render.ViewportDrawParams.full_target(64u32, 64u32, render.FORMAT_RGBA8_UNORM, true)
+        let r_fmt = try renderer.render_frame_to_target(gpu.queue(), target_64, project_dir, frame, params_rgba, .None)
+        assert r_fmt is .Err(render.RenderError.InvalidField { field: "params.format", .. })
+
+        // Matching size & format succeeds cleanly after the rejected calls.
+        let params_ok = render.ViewportDrawParams.full_target(64u32, 64u32, render.FORMAT_BGRA8_UNORM, true)
+        renderer.render_frame_to_target(gpu.queue(), target_64, project_dir, frame, params_ok, .None)?
+
+        target_64.close()
+        renderer.release_gpu()
+        gpu.close()
+    }
+}

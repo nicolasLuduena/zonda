@@ -133,10 +133,12 @@ pub fn OffscreenGpu.new() -> OffscreenGpu needs { Wgpu, Memory, WgpuCallbacks, s
     let max_buf = if lim.max_buffer_size > 0u64 { lim.max_buffer_size } else { 256u64 * 1024u64 * 1024u64 }
     let probe_buf = Wgpu.buffer(device, BufferDesc { usage: BUF_UNIFORM | BUF_COPY_DST, size: 16u64 })
 
-    // Use the unique `lost_ptr` allocation address as a non-zero `DeviceKey` unique per live instance.
+    // Allocate a process-wide strictly monotonic atomic DeviceKey (matching Rust `NEXT_DEVICE_KEY`)
+    // so closed device addresses can never collide with a subsequent `OffscreenGpu`.
+    let device_key = DeviceKey { id: Memory.next_device_key() }
     OffscreenGpu {
         instance, adapter, device, queue,
-        device_key: DeviceKey { id: lost_ptr },
+        device_key,
         lost_ptr, probe_buf,
         max_texture_dimension_2d: max_tex_2d,
         max_buffer_size: max_buf,
@@ -375,8 +377,15 @@ pub fn OffscreenGpu.export_scene_png(
     output_path: str,
 ) -> RgbaImageBuffer needs { Wgpu, Memory, WgpuCallbacks, std.Unsafe, std.sys.Fs, std.sys.Stdio } fails { RenderError } {
     let validated = resolve_export_target_path(project_dir, output_path)?
+    let parent = try { std.path.parent(validated)? } catch { _ => fail RenderError.PathTraversal { path: output_path.clone() } }
     let rendered = g.render_scene_rgba_with_guides(mut renderer, project_dir, scene, .None)?
     let png_bytes = encode_png_bytes(rendered)?
+    ensure_export_parent_dirs(project_dir, parent)?
+    if (try std.sys.Fs.lstat(validated)) is .Ok(st) {
+        if st.kind is .Symlink {
+            fail RenderError.PathTraversal { path: output_path.clone() }
+        }
+    }
     try { std.sys.Fs.write_atomic(validated, png_bytes.view_of())? } catch { e => fail RenderError.Io { path: validated, message: e.kind.message() } }
     rendered
 }

@@ -1,5 +1,7 @@
 /// Modular extension slot for Phase 2 R5 (built-in shader filters & clip-to-clip transitions).
-/// R5 implements filter pre-passes, transition inputs, and runtime pipelines here without rewriting `scene.blood`.
+/// R5 implements filter pre-passes, transition inputs, runtime pipelines, image-source preparation,
+/// and live `image_files_changed` inspection here using `GpuState` and `TextSlotState` without
+/// rewriting `scene.blood`.
 namespace render
 
 @derive(Copy)
@@ -9,18 +11,64 @@ pub struct EffectsSlotState {
 
 pub fn EffectsSlotState.new() -> EffectsSlotState { EffectsSlotState {} }
 
+pub fn EffectsSlotState.on_device_init(mut _s: EffectsSlotState, mut _gpu: GpuState) needs { Wgpu, Memory, std.Unsafe } {}
+
 pub fn EffectsSlotState.begin_frame(mut _s: EffectsSlotState) {}
 
-pub fn EffectsSlotState.release(mut _s: EffectsSlotState) needs { Wgpu } {}
+pub fn EffectsSlotState.release(mut _s: EffectsSlotState) needs { Wgpu, Memory } {}
 
+@derive(Copy)
+pub struct PrepareFlags {
+    keep_first_images: bool = false
+    skip_unimplemented: bool = false
+}
+
+/// Checks whether any image source nested inside `Filtered` or `Transition` layers changed on disk
+/// since it was last prepared (R5 calls `gpu.image_file_changed(media_id)` here; caller already
+/// provides `std.sys.Fs`).
+pub fn EffectsSlotState.image_files_changed(
+    _s: EffectsSlotState,
+    _gpu: GpuState,
+    _layers: Vec<EvaluatedLayer>,
+) -> bool {
+    false
+}
+
+/// Prepares nested visual sources (via `gpu.prepare_image_layer`, `text_slot.prepare_text`,
+/// `text_slot.prepare_caption`), compiles/caches runtime WGSL shaders, and renders filter
+/// pre-passes and transition input textures for `frame` (caller already provides `std.sys.Fs` and
+/// `std.sys.Stdio`).
 pub fn EffectsSlotState.prepare_frame_effects(
     mut _s: EffectsSlotState,
-    _device: u64,
+    mut _gpu: GpuState,
+    mut _text_slot: TextSlotState,
     _queue: u64,
     _project_dir: str,
     frame: EvaluatedFrame,
+    flags: PrepareFlags,
+) needs { Wgpu, Memory, WgpuCallbacks, std.Unsafe } fails { RenderError } {
+    if flags.skip_unimplemented { return }
+    let i: u64 = 0u64
+    while i < frame.layers.len() {
+        match frame.layers[i] {
+            .Filtered(_) => fail RenderError.MissingPreparedShaderEffect { key: "filtered_layer[${i}]" },
+            .Transition(tr) => fail RenderError.MissingPreparedShaderEffect { key: "transition[${tr.transition_id}]" },
+            _ => {},
+        }
+        i += 1u64
+    }
+}
+
+/// Called inside `render_frame_into_pass_with_guides` after core pipelines are warmed and before
+/// any draws so R5 can reserve effect uniform slots and compile/cache runtime pipelines for
+/// `params.format` without evicting pipelines needed by `frame`.
+pub fn EffectsSlotState.prepare_pass_effects(
+    mut _s: EffectsSlotState,
+    mut _gpu: GpuState,
+    frame: EvaluatedFrame,
+    _params: ViewportDrawParams,
     skip_unimplemented: bool,
-) fails { RenderError } {
+) needs { Wgpu, Memory, WgpuCallbacks, std.Unsafe } fails { RenderError } {
     if skip_unimplemented { return }
     let i: u64 = 0u64
     while i < frame.layers.len() {
@@ -35,28 +83,34 @@ pub fn EffectsSlotState.prepare_frame_effects(
 
 pub fn EffectsSlotState.draw_filtered(
     mut _s: EffectsSlotState,
+    mut _gpu: GpuState,
+    _queue: u64,
     _pass: u64,
     layer_idx: u64,
     _layer: EvaluatedFilteredLayer,
-    _canvas_width: u32,
-    _canvas_height: u32,
+    _frame: EvaluatedFrame,
     _params: ViewportDrawParams,
+    _slot_opacity: f32,
+    _srgb_flag: f32,
     skip_unimplemented: bool,
-) fails { RenderError } {
+) needs { Wgpu, Memory, WgpuCallbacks, std.Unsafe } fails { RenderError } {
     if skip_unimplemented { return }
     fail RenderError.MissingPreparedShaderEffect { key: "filtered_layer[${layer_idx}]" }
 }
 
 pub fn EffectsSlotState.draw_transition(
     mut _s: EffectsSlotState,
+    mut _gpu: GpuState,
+    _queue: u64,
     _pass: u64,
     _layer_idx: u64,
     layer: EvaluatedTransitionLayer,
-    _canvas_width: u32,
-    _canvas_height: u32,
+    _frame: EvaluatedFrame,
     _params: ViewportDrawParams,
+    _slot_opacity: f32,
+    _srgb_flag: f32,
     skip_unimplemented: bool,
-) fails { RenderError } {
+) needs { Wgpu, Memory, WgpuCallbacks, std.Unsafe } fails { RenderError } {
     if skip_unimplemented { return }
     fail RenderError.MissingPreparedShaderEffect { key: "transition[${layer.transition_id}]" }
 }

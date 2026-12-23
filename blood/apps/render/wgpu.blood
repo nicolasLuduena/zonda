@@ -363,6 +363,7 @@ pub extern service Memory {
     fn copy_bgl_entry(to: u64, from: BindGroupLayoutEntry, size: u64) -> u64 = "memcpy"
     fn copy_color_attachment(to: u64, from: ColorAttachment, size: u64) -> u64 = "memcpy"
     fn sleep_us(n: u32) -> i32 = "usleep"
+    fn next_device_key() -> u64 = "render_next_device_key"
 }
 
 // Callback payload cells stored in unmanaged heap memory so C callbacks write safely.
@@ -417,12 +418,13 @@ pub fn on_lost_body(_device_ptr: u64, reason: u32, _msg_data: u64, _msg_len: u64
 pub fn on_error_body(_device_ptr: u64, _err_type: u32, _msg_data: u64, _msg_len: u64, _user1: u64, _user2: u64) {}
 
 @c_fn("render_wgpu_on_scope")
-pub fn on_scope_body(_status: u32, err_type: u32, _msg_data: u64, _msg_len: u64, user1: u64, _user2: u64) {
+pub fn on_scope_body(status: u32, err_type: u32, _msg_data: u64, _msg_len: u64, user1: u64, _user2: u64) {
     if user1 == 0 { return }
     provide { std.Unsafe } {
         let p = std.ffi.MutPtr.from_raw<ScopeResult>(user1)
         let cur = p.read()
-        let had = if err_type != ERROR_TYPE_NO_ERROR { 1u32 } else { cur.had_error }
+        let is_err = status != 1u32 || err_type != ERROR_TYPE_NO_ERROR
+        let had = if is_err { 1u32 } else { cur.had_error }
         let et = if err_type != ERROR_TYPE_NO_ERROR { err_type } else { cur.err_type }
         p.write(ScopeResult { done: cur.done + 1u32, had_error: had, err_type: et })
     }
@@ -458,7 +460,9 @@ pub struct Scratch { base: u64, used: u64 = 0 }
 const SCRATCH_CAP: u64 = 65536
 
 pub fn Scratch.new() -> Scratch needs { Memory } {
-    Scratch { base: Memory.alloc(SCRATCH_CAP) }
+    let base = Memory.alloc(SCRATCH_CAP)
+    assert base != 0u64
+    Scratch { base }
 }
 
 pub fn Scratch.close(mut s: Scratch) needs { Memory } {
@@ -472,6 +476,7 @@ pub fn Scratch.close(mut s: Scratch) needs { Memory } {
 pub fn Scratch.reset(mut s: Scratch) { s.used = 0 }
 
 pub fn Scratch.reserve(mut s: Scratch, size: u64) -> u64 {
+    assert s.base != 0u64
     let at = (s.used + 15) / 16 * 16
     s.used = at + size
     assert s.used <= SCRATCH_CAP
@@ -554,7 +559,7 @@ pub fn probe_device_alive(device: u64, queue: u64, probe_buf: u64, mut scratch: 
     let _ = Wgpu.pop_error_scope(device, move CallbackInfo { callback: cb, user1: cell })
     let _ = Wgpu.pop_error_scope(device, move CallbackInfo { callback: cb, user1: cell })
     let res = std.ffi.Ptr.from_raw<ScopeResult>(cell).read()
-    res.had_error == 0u32
+    res.done == 2u32 && res.had_error == 0u32
 }
 
 test "wgpu C struct sizes match webgpu.h (wgpu-native v29.0.1.1)" {
