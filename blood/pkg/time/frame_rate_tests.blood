@@ -1,0 +1,102 @@
+// Behaviour of `FrameRate` and its JSON form that the frozen tests do not pin down. The
+// comparison harness checks the same ground against the Rust version; these keep the reasons
+// readable.
+namespace zonda.time
+
+priv fn frame_rate_error(r: Result<FrameRate, TimeError>) -> Option<TimeError> {
+    match r {
+        .Ok(_) => .None,
+        .Err(e) => .Some(e),
+    }
+}
+
+test "frame rates validate before doing arithmetic" {
+    let zero_num = try FrameRate.new(0, 30)
+    assert zero_num == .Err(TimeError.NonPositiveFrameRate { num: 0, den: 30 })
+    let zero_den = try FrameRate.new(30, 0)
+    assert zero_den == .Err(TimeError.NonPositiveFrameRate { num: 30, den: 0 })
+    let both_zero = try FrameRate.new(0, 0)
+    assert both_zero == .Err(TimeError.NonPositiveFrameRate { num: 0, den: 0 })
+
+    let fps = FrameRate { num: 0, den: 0 }
+    let validated = try fps.validate()
+    assert validated is .Err(e) && e == TimeError.NonPositiveFrameRate { num: 0, den: 0 }
+    assert (try fps.ticks_per_frame()) == .Err(TimeError.NonPositiveFrameRate { num: 0, den: 0 })
+    assert (try fps.frame_to_ticks(std.i64.MAX)) == .Err(TimeError.NonPositiveFrameRate { num: 0, den: 0 })
+    assert (try fps.ticks_to_frame_floor(Ticks.new(std.i64.MIN))) == .Err(TimeError.NonPositiveFrameRate { num: 0, den: 0 })
+}
+
+test "frame rates need not be reduced and report the rate they hold" {
+    let ntsc = FrameRate.new(24000, 1001)?
+    assert ntsc.ticks_per_frame()? == Ticks.new(29_429_400)
+    let double = FrameRate.new(48000, 2002)?
+    assert double.ticks_per_frame()? == Ticks.new(29_429_400)
+    assert double.frame_to_ticks(1)? == Ticks.new(29_429_400)
+    let pal = FrameRate.new(30000, 1001)?
+    assert pal.ticks_per_frame()? == Ticks.new(23_543_520)
+
+    let odd = FrameRate.new(11, 1)?
+    assert (try odd.ticks_per_frame()) == .Err(TimeError.NonExactTicksPerFrame { num: 11, den: 1 })
+}
+
+test "frame conversions round down below zero and overflow only past i64" {
+    let fps = FrameRate.new(30, 1)?
+    let tpf = fps.ticks_per_frame()?
+    assert fps.ticks_to_frame_floor(tpf)? == 1
+    assert fps.ticks_to_frame_floor(Ticks.new(tpf.as_i64() + tpf.as_i64() / 2))? == 1
+    assert fps.ticks_to_frame_floor(Ticks.new(-1))? == -1
+    assert fps.ticks_to_frame_floor(Ticks.new(-tpf.as_i64()))? == -1
+    assert fps.ticks_to_frame_floor(Ticks.new(-tpf.as_i64() - 1))? == -2
+    assert fps.frame_to_ticks(-1)? == Ticks.new(-23_520_000)
+    let half = FrameRate.new(2, 1)?
+    assert half.frame_to_ticks(1)? == Ticks.new(352_800_000)
+    assert half.ticks_to_frame_floor(Ticks.new(-1))? == -1
+
+    let sixty = FrameRate.new(60, 1)?
+    assert (try sixty.frame_to_ticks(std.i64.MAX)) == .Err(TimeError.Overflow)
+    assert (try sixty.frame_to_ticks(std.i64.MIN)) == .Err(TimeError.Overflow)
+    let fast = FrameRate.new(4294967295, 1)?
+    assert (try fast.ticks_to_frame_floor(Ticks.new(std.i64.MAX))) == .Err(TimeError.Overflow)
+    assert (try fast.ticks_to_frame_floor(Ticks.new(std.i64.MIN))) == .Err(TimeError.Overflow)
+    // One tick per frame keeps both ends of i64 inside it.
+    let one_tick = FrameRate.new(705_600_000, 1)?
+    assert one_tick.ticks_per_frame()? == Ticks.new(1)
+    assert one_tick.frame_to_ticks(std.i64.MAX)? == Ticks.new(std.i64.MAX)
+    assert one_tick.frame_to_ticks(std.i64.MIN)? == Ticks.new(std.i64.MIN)
+    assert one_tick.ticks_to_frame_floor(Ticks.new(std.i64.MAX))? == std.i64.MAX
+    assert one_tick.ticks_to_frame_floor(Ticks.new(std.i64.MIN))? == std.i64.MIN
+}
+
+test "frame rate JSON keeps the fields in order and validates them" {
+    let fps = FrameRate.new(24000, 1001)?
+    assert std.json.encode(fps) == "{\"num\":24000,\"den\":1001}"
+    let parsed = std.json.decode<FrameRate>(" {\"den\":1001,\"num\":24000} ")?
+    assert parsed == fps
+    let list = std.json.decode<FrameRate>("[24000,1001]")?
+    assert list == fps
+
+    let bads = [
+        "{\"num\":0,\"den\":1}",
+        "{\"num\":0,\"den\":0}",
+        "{\"num\":1,\"den\":0}",
+        "{\"num\":1}",
+        "{}",
+        "{\"num\":1,\"den\":2,\"extra\":3}",
+        "{\"num\":1,\"num\":2,\"den\":3}",
+        "{\"num\":\"1\",\"den\":2}",
+        "{\"num\":1,\"den\":null}",
+        "{\"num\":-1,\"den\":1}",
+        "{\"num\":4294967296,\"den\":1}",
+        "{\"num\":1,\"den\":4294967296}",
+        "[1]",
+        "[1,2,3]",
+        "1",
+        "\"1/1\"",
+        "",
+        "{\"num\":1,\"den\":2} x",
+    ]
+    for text in bads {
+        let r = try { std.json.decode<FrameRate>(text)? }
+        assert r is .Err(_)
+    }
+}

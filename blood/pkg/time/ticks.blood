@@ -106,3 +106,86 @@ priv fn signed(magnitude: u64, negative: bool) -> i64 fails { TimeError } {
     if magnitude >= limit { fail .Overflow }
     magnitude.cast_signed()
 }
+
+/// Strictly positive rational frame rate `num / den` frames per second.
+/// Ported from `crates/zonda-time/src/ticks.rs`.
+@derive(Copy, Eq, Hash, Show)
+pub struct FrameRate {
+    pub num: u32
+    pub den: u32
+}
+
+pub fn FrameRate.new(num: u32, den: u32) -> FrameRate fails { TimeError } {
+    let fps = FrameRate { num, den }
+    fps.validate()?
+    fps
+}
+
+pub fn FrameRate.validate(fps: FrameRate) fails { TimeError } {
+    if fps.num == 0 || fps.den == 0 {
+        fail .NonPositiveFrameRate { num: fps.num, den: fps.den }
+    }
+}
+
+/// Exact integer ticks per frame when `(TICKS_PER_SECOND * den)` divides evenly by `num`.
+pub fn FrameRate.ticks_per_frame(fps: FrameRate) -> Ticks fails { TimeError } {
+    fps.validate()?
+    let total = try {
+        TICKS_PER_SECOND.to_u64().checked_mul(fps.den.to_u64())?
+    } catch {
+        std.Overflow { .. } => fail .Overflow,
+    }
+    let denom = fps.num.to_u64()
+    if total % denom != 0 {
+        fail .NonExactTicksPerFrame { num: fps.num, den: fps.den }
+    }
+    Ticks.new(signed(total / denom, false)?)
+}
+
+/// Converts a zero-based frame index into exact `Ticks`.
+pub fn FrameRate.frame_to_ticks(fps: FrameRate, frame: i64) -> Ticks fails { TimeError } {
+    fps.validate()?
+    let partial = std.u64.mul_wide(frame.unsigned_abs(), TICKS_PER_SECOND.to_u64())
+    let numerator = wide_mul_u64(partial, fps.den.to_u64())?
+    let ticks = floor_wide(numerator, frame < 0, fps.num.to_u64())?
+    Ticks.new(ticks)
+}
+
+/// Converts `ticks` to a frame index using exact Euclidean floor division (`floor(t * fps)`).
+pub fn FrameRate.ticks_to_frame_floor(fps: FrameRate, ticks: Ticks) -> i64 fails { TimeError } {
+    fps.validate()?
+    let numerator = std.u64.mul_wide(ticks.value.unsigned_abs(), fps.num.to_u64())
+    let divisor = try {
+        TICKS_PER_SECOND.to_u64().checked_mul(fps.den.to_u64())?
+    } catch {
+        std.Overflow { .. } => fail .Overflow,
+    }
+    floor_wide(numerator, ticks.value < 0, divisor)?
+}
+
+priv fn wide_mul_u64(w: std.u64.Wide, factor: u64) -> std.u64.Wide fails { TimeError } {
+    let low = std.u64.mul_wide(w.lo, factor)
+    let high = try {
+        w.hi.checked_mul(factor)?.checked_add(low.hi)?
+    } catch {
+        std.Overflow { .. } => fail .Overflow,
+    }
+    std.u64.Wide { hi: high, lo: low.lo }
+}
+
+/// Floor of `±magnitude / divisor`, refusing a quotient that does not fit in `i64`.
+priv fn floor_wide(magnitude: std.u64.Wide, negative: bool, divisor: u64) -> i64 fails { TimeError } {
+    if divisor == 0 { fail .ZeroDenominator }
+    let (q, rest) = try {
+        std.u64.div_rem_wide(magnitude, divisor)?
+    } catch {
+        std.DivByZero { .. } => fail .ZeroDenominator,
+        std.Overflow { .. } => fail .Overflow,
+    }
+    let total = if negative && rest != 0 {
+        try { q.checked_add(1)? } catch { std.Overflow { .. } => fail .Overflow }
+    } else {
+        q
+    }
+    signed(total, negative)?
+}
