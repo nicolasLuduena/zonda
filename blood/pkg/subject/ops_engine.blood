@@ -1,6 +1,136 @@
 // `zonda-engine`.
 namespace zonda.subject
 
-priv fn run_engine(op: str, _a: std.json.Value) -> str fails { Fail } {
-    fail unknown(op)
+priv fn run_engine(op: str, a: std.json.Value) -> str fails { Fail } {
+    match op {
+        "bus.timeline" => run_bus_timeline(a)?,
+        _ => fail unknown(op),
+    }
+}
+
+@derive(std.Json)
+priv struct TimelineArgs {
+    project: str
+    steps: Vec<std.json.Value>
+}
+
+priv fn run_bus_timeline(a: std.json.Value) -> str fails { Fail } {
+    let args = try {
+        std.json.decode<TimelineArgs>(std.json.encode(a))?
+    } catch {
+        std.json.Bad { .. } => fail missing("project/steps"),
+    }
+    let project = try {
+        zonda.doc.Project.from_json_str(args.project)?
+    } catch {
+        de => fail engine_fail(zonda.engine.EngineError.Doc(de)),
+    }
+    let bus = try {
+        zonda.engine.CommandBus.new(move project)?
+    } catch {
+        ee => fail engine_fail(ee),
+    }
+
+    let step_outputs: Vec<str> = []
+    let rev_outputs: Vec<str> = []
+    for step in args.steps {
+        let step_res: Result<str, Fail> = if step.as_str() is .Some(kind) {
+            match kind {
+                "undo" => run_diff_step(try bus.undo()),
+                "redo" => run_diff_step(try bus.redo()),
+                other => .Err(Fail.BadRequest("unknown step $other")),
+            }
+        } else if step.get_view("at") is .Some(_) {
+            let at = text_arg(step, "at")?
+            let tx_bytes = step_tx_bytes(step)?
+            let committed = try {
+                let tx = try {
+                    zonda.proto.Transaction.from_json_bytes(tx_bytes)?
+                } catch {
+                    pe => fail zonda.engine.EngineError.Proto(pe),
+                }
+                bus.commit(tx, at)?
+            }
+            run_diff_step(committed)
+        } else {
+            .Err(Fail.BadRequest("unknown step"))
+        }
+        match step_res {
+            .Ok(ok_json) => step_outputs.push("{\"ok\":$ok_json}"),
+            .Err(.Domain(problem)) => step_outputs.push("{\"err\":${problem_json(problem)}}"),
+            .Err(other) => fail other,
+        }
+        rev_outputs.push("${bus.revision()}")
+    }
+
+    let project_text = try {
+        bus.project().to_json_pretty()?
+    } catch {
+        de => fail engine_fail(zonda.engine.EngineError.Doc(de)),
+    }
+    let undo_text = try {
+        zonda.engine.history_stack_to_json_pretty(bus.undo_stack())?
+    } catch {
+        ee => fail engine_fail(ee),
+    }
+    let redo_text = try {
+        zonda.engine.history_stack_to_json_pretty(bus.redo_stack())?
+    } catch {
+        ee => fail engine_fail(ee),
+    }
+    "{\"steps\":[${std.text.join(step_outputs, ",")}],\"revisions\":[${std.text.join(rev_outputs, ",")}],\"project\":${std.json.encode(project_text)},\"revision\":${bus.revision()},\"undo\":${std.json.encode(undo_text)},\"redo\":${std.json.encode(redo_text)}}"
+}
+
+priv fn step_tx_bytes(step: std.json.Value) -> Vec<u8> fails { Fail } {
+    if step.get_view("commit_hex") is .Some(hv) {
+        let .Some(hex) = hv.as_str() else { fail missing("commit_hex") }
+        return decode_hex_str(hex, "commit_hex")?
+    }
+    let .Some(cv) = step.get_view("commit") else { fail missing("commit") }
+    if cv.as_str() is .Some(s) {
+        return std.bytes.of_str(s)
+    }
+    std.bytes.of_str(std.json.encode(cv))
+}
+
+priv fn decode_hex_str(hex: str, key: str) -> Vec<u8> fails { Fail } {
+    if hex.len() % 2 != 0 { fail missing(key) }
+    let out: Vec<u8> = Vec.with_capacity(hex.len() / 2)
+    let i: u64 = 0
+    while i < hex.len() {
+        let hi = hex_nibble(hex.byte(i))?
+        let lo = hex_nibble(hex.byte(i + 1))?
+        out.push((hi << 4) | lo)
+        i += 2
+    }
+    out
+}
+
+priv fn run_diff_step(res: Result<zonda.proto.DocumentDiff, zonda.engine.EngineError>) -> Result<str, Fail> {
+    match res {
+        .Ok(diff) => {
+            let rendered = try diff.to_json_pretty()
+            match rendered {
+                .Ok(text) => .Ok(std.json.encode(text)),
+                .Err(pe) => .Err(engine_fail(zonda.engine.EngineError.Proto(pe))),
+            }
+        },
+        .Err(ee) => .Err(engine_fail(ee)),
+    }
+}
+
+priv fn problem_json(problem: Problem) -> str {
+    let foreign = match problem.foreign {
+        .Some(f) => ",\"foreign\":{\"class\":${std.json.encode(f.class)},\"text\":${std.json.encode(f.text)}}",
+        .None => "",
+    }
+    "{\"kind\":${std.json.encode(problem.kind)},\"message\":${std.json.encode(problem.message)}$foreign}"
+}
+
+priv fn engine_fail(e: zonda.engine.EngineError) -> Fail {
+    let foreign: Option<Foreign> = match (e.foreign_class(), e.foreign_text()) {
+        (.Some(class), .Some(text)) => .Some(Foreign { class, text }),
+        _ => .None,
+    }
+    Fail.Domain(Problem { kind: e.kind(), message: e.message(), foreign })
 }
