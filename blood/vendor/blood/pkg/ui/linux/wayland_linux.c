@@ -750,11 +750,19 @@ static void ti_copy_str(char *dst, uint32_t *len_out, const char *src) {
 }
 
 static void ti_enter(void *d, struct zwp_text_input_v3 *ti, struct wl_surface *surf) {
-    (void)d; (void)ti; (void)surf;
+    (void)ti;
+    LinuxShell *s = d;
+    if (surf && surf != s->wl_surf) return;
+    s->ti_entered = true;
+    s->ti_enabled = false;
+    if (s->ti_cursor.active != 0u) (void)wayland_sync_ime_cursor(s, s->ti_cursor);
 }
 static void ti_leave(void *d, struct zwp_text_input_v3 *ti, struct wl_surface *surf) {
-    (void)ti; (void)surf;
+    (void)ti;
     LinuxShell *s = d;
+    if (surf && surf != s->wl_surf) return;
+    s->ti_entered = false;
+    s->ti_enabled = false;
     s->ti_pending_preedit = false;
     s->ti_preedit_pend_len = 0u;
     s->ti_pending_commit = false;
@@ -788,21 +796,23 @@ static void ti_done(void *d, struct zwp_text_input_v3 *ti, uint32_t serial) {
     LinuxShell *s = d;
     uint64_t ts = mono_ns();
     pthread_mutex_lock(&s->mu);
-    if (s->ti_pending_commit) {
-        if (s->ti_commit_pend_len > 0u) {
-            ui_linux_ime_queue_commit_locked(s, (const uint8_t *)s->ti_commit_pend, s->ti_commit_pend_len, s->ime_preedit_len > 0u, ts);
-        }
-        if (!s->ti_pending_preedit && s->ime_preedit_len > 0u) {
-            s->ime_preedit_len = 0u;
-            s->ime_preedit[0] = '\0';
-            (void)ui_linux_push_locked(s, (HostEvent){ .kind = UI_EV_PREEDIT, .mods = 0u, .a = 0, .b = 0, .t_ns = ts });
-        }
-        s->ti_pending_commit = false;
-        s->ti_commit_pend_len = 0u;
+    bool had_preedit = s->ime_preedit_len > 0u;
+    bool has_commit = s->ti_pending_commit && s->ti_commit_pend_len > 0u;
+    bool has_new_preedit = s->ti_pending_preedit && s->ti_preedit_pend_len > 0u;
+    // Per text-input-v3 (and matching macOS): clear existing preedit before commit or on empty done.
+    if (had_preedit && (has_commit || !has_new_preedit)) {
+        s->ime_preedit_len = 0u;
+        s->ime_preedit[0] = '\0';
+        (void)ui_linux_push_locked(s, (HostEvent){ .kind = UI_EV_PREEDIT, .mods = 0u, .a = 0, .b = 0, .t_ns = ts });
     }
-    if (s->ti_pending_preedit) {
+    if (has_commit) {
+        ui_linux_ime_queue_commit_locked(s, (const uint8_t *)s->ti_commit_pend, s->ti_commit_pend_len, had_preedit, ts);
+    }
+    s->ti_pending_commit = false;
+    s->ti_commit_pend_len = 0u;
+    if (has_new_preedit) {
         uint32_t plen = s->ti_preedit_pend_len;
-        if (plen > 0u) memcpy(s->ime_preedit, s->ti_preedit_pend, plen);
+        memcpy(s->ime_preedit, s->ti_preedit_pend, plen);
         s->ime_preedit[plen] = '\0';
         s->ime_preedit_len = plen;
         size_t raw_cb = s->ti_preedit_pend_begin > 0 ? (size_t)s->ti_preedit_pend_begin : 0u;
@@ -811,8 +821,9 @@ static void ti_done(void *d, struct zwp_text_input_v3 *ti, uint32_t serial) {
         int32_t ce = (int32_t)ui_utf8_clamp((const uint8_t *)s->ime_preedit, plen, raw_ce);
         if (cb > ce) { int32_t tmp = cb; cb = ce; ce = tmp; }
         (void)ui_linux_push_locked(s, (HostEvent){ .kind = UI_EV_PREEDIT, .mods = plen, .a = cb, .b = ce, .t_ns = ts });
-        s->ti_pending_preedit = false;
     }
+    s->ti_pending_preedit = false;
+    s->ti_preedit_pend_len = 0u;
     pthread_mutex_unlock(&s->mu);
 }
 static const struct zwp_text_input_v3_listener ti_l = {
@@ -905,6 +916,9 @@ UI_LINUX_INTERNAL void teardown_wayland(LinuxShell *s) {
 #if UI_LINUX_HAS_TEXT_INPUT
     if (s->ti) { zwp_text_input_v3_destroy(s->ti); s->ti = NULL; }
     if (s->ti_mgr) { zwp_text_input_manager_v3_destroy(s->ti_mgr); s->ti_mgr = NULL; }
+    s->ti_entered = false;
+    s->ti_enabled = false;
+    s->ti_cursor = (UiImeCursor){ 0 };
 #endif
     if (s->deco) { zxdg_toplevel_decoration_v1_destroy(s->deco); s->deco = NULL; }
     if (s->xdg_top) { xdg_toplevel_destroy(s->xdg_top); s->xdg_top = NULL; }
@@ -1222,9 +1236,14 @@ UI_LINUX_INTERNAL uint64_t fill_wayland_display(const LinuxShell *s, UiDisplayMe
 #if UI_LINUX_HAS_TEXT_INPUT
 UI_LINUX_INTERNAL uint64_t wayland_sync_ime_cursor(LinuxShell *s, UiImeCursor next) {
     if (!s->ti) return 0u;
+    s->ti_cursor = next;
+    if (!s->ti_entered) return 1u;
     if (next.active != 0u) {
         float ui_sc = ui_scale_of(s);
-        zwp_text_input_v3_enable(s->ti);
+        if (!s->ti_enabled) {
+            zwp_text_input_v3_enable(s->ti);
+            s->ti_enabled = true;
+        }
         float cx = isfinite(next.x) ? fminf(fmaxf(next.x * ui_sc, -1000000.0f), 1000000.0f) : 0.0f;
         float cy = isfinite(next.y) ? fminf(fmaxf(next.y * ui_sc, -1000000.0f), 1000000.0f) : 0.0f;
         float cw_in = (isfinite(next.w) && next.w > 0.0f) ? next.w : 1.0f;
@@ -1235,10 +1254,12 @@ UI_LINUX_INTERNAL uint64_t wayland_sync_ime_cursor(LinuxShell *s, UiImeCursor ne
             s->ti,
             (int32_t)lroundf(cx), (int32_t)lroundf(cy), (int32_t)lroundf(cw), (int32_t)lroundf(ch)
         );
-    } else {
+        zwp_text_input_v3_commit(s->ti);
+    } else if (s->ti_enabled) {
         zwp_text_input_v3_disable(s->ti);
+        s->ti_enabled = false;
+        zwp_text_input_v3_commit(s->ti);
     }
-    zwp_text_input_v3_commit(s->ti);
     if (s->wl_dpy) wl_display_flush(s->wl_dpy);
     return 1u;
 }

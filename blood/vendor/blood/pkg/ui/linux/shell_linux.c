@@ -2206,7 +2206,7 @@ uint64_t blood_ui_set_ime_cursor(uint64_t host, const UiImeCursor *cursor, uint6
         pthread_mutex_unlock(&s->mu);
     }
     if (s->kind == UI_SURFACE_WAYLAND) return wayland_sync_ime_cursor(s, next);
-    return 0u;
+    return s->kind == UI_SURFACE_HEADLESS ? 1u : 0u;
 #endif
 #if !UI_LINUX_HAS_TEXT_INPUT
     return 0u;
