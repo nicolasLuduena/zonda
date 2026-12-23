@@ -1,0 +1,263 @@
+// Unit and acceptance tests for transcripts, ported from `crates/zonda-doc/src/transcript.rs`
+// and `acceptance_animated_captions_eval.rs` (:342 transcript half).
+namespace zonda.doc
+
+priv const TEST_SHA: str = "0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef"
+
+priv fn sample_transcript(id: str, lang: str) -> TranscriptDocument {
+    TranscriptDocument {
+        schema_version: TRANSCRIPT_SCHEMA_VERSION,
+        id: id.clone(),
+        source_media_id: .None,
+        language: lang.clone(),
+        words: [
+            TranscriptWord {
+                index: 0,
+                text: "¡Hola",
+                start: zonda.time.ZERO,
+                end: zonda.time.Ticks.new(211_680_000),
+                confidence_bps: .Some(9800),
+            },
+            TranscriptWord {
+                index: 1,
+                text: "niño!",
+                start: zonda.time.Ticks.new(211_680_000),
+                end: zonda.time.Ticks.new(493_920_000),
+                confidence_bps: .None,
+            },
+        ],
+    }
+}
+
+test "saves and loads transcript atomically under assets transcripts" {
+    provide { std.sys.Host } {
+        let tmp = std.r#test.TempDir.with_prefix("zonda-tr")?
+        defer tmp.close()?
+        let project_dir = tmp.join("proj")?
+        std.sys.Fs.make_dir_all(project_dir)?
+        let doc = sample_transcript("tr-es-1", "es-419")
+        let asset = save_transcript_asset(project_dir, doc, .None)?
+        assert asset.asset_path == "assets/transcripts/tr-es-1.json"
+        assert asset.word_count == 2
+        assert asset.duration == zonda.time.Ticks.new(493_920_000)
+        let loaded = load_transcript_asset(project_dir, asset.asset_path)?
+        assert loaded == doc
+        // Loading a missing asset reports NotFound as an Io error; traversal paths are rejected first.
+        let missing = try load_transcript_asset(project_dir, "assets/transcripts/missing.json")
+        assert missing is .Err(.Io { kind: "NotFound", .. })
+        let escaped = try load_transcript_asset(project_dir, "assets/transcripts/../secret.json")
+        assert escaped is .Err(.PathTraversal { .. })
+    }
+}
+
+test "transcript save and load work in the in-memory filesystem" {
+    provide { std.sys.MemFs } {
+        std.sys.Fs.create_dir("/proj")?
+        let doc = sample_transcript("mem-1", "en")
+        let asset = save_transcript_asset("/proj", doc, .None)?
+        let loaded = load_transcript_asset("/proj", asset.asset_path)?
+        assert loaded == doc
+    }
+}
+
+test "rejects traversal and invalid word timings" {
+    for bad in [
+        "assets/foo.json",
+        "assets/transcripts/../secret.json",
+        "assets/transcripts/sub/a.json",
+        "assets/transcripts/.hidden.json",
+        "assets/transcripts/not_json.txt",
+        "/etc/passwd",
+        "",
+        "assets/transcripts/a\\b.json",
+        "./assets/transcripts/a.json",
+    ] {
+        let res = try validate_relative_transcript_asset_path(bad)
+        assert res.is_err()
+    }
+    validate_relative_transcript_asset_path("assets/transcripts/tr.json")?
+    validate_relative_transcript_asset_path("assets//transcripts/./tr.JSON")?
+
+    let inverted = sample_transcript("tr-inv", "en")
+    let inverted_copy = TranscriptDocument {
+        schema_version: inverted.schema_version,
+        id: inverted.id.clone(),
+        source_media_id: inverted.source_media_id.clone(),
+        language: inverted.language.clone(),
+        words: [
+            TranscriptWord {
+                index: 0,
+                text: "¡Hola",
+                start: zonda.time.Ticks.new(282_240_000),
+                end: zonda.time.Ticks.new(211_680_000),
+                confidence_bps: .Some(9800),
+            },
+            inverted.words.view_of()[1].clone(),
+        ],
+    }
+    let inverted_res = try inverted_copy.validate()
+    assert inverted_res is .Err(.InvalidField { field: "transcript.words.end", .. })
+
+    let overlapping = TranscriptDocument {
+        schema_version: 1,
+        id: "tr-ov",
+        source_media_id: .None,
+        language: "en",
+        words: [
+            inverted.words.view_of()[0].clone(),
+            TranscriptWord {
+                index: 1,
+                text: "niño!",
+                start: zonda.time.Ticks.new(141_120_000),
+                end: zonda.time.Ticks.new(493_920_000),
+                confidence_bps: .None,
+            },
+        ],
+    }
+    let overlap_res = try overlapping.validate()
+    assert overlap_res is .Err(.InvalidField { field: "transcript.words", .. })
+}
+
+test "transcript document round trips pretty json and rejects structural and value errors" {
+    let doc = sample_transcript("tr-es-1", "es-419")
+    let pretty = doc.to_json_pretty()?
+    assert pretty.ends_with("\n")
+    let reparsed = TranscriptDocument.from_json_str(pretty)?
+    assert reparsed == doc
+    assert reparsed.duration() == zonda.time.Ticks.new(493_920_000)
+
+    let no_source = "{\"schema_version\":1,\"id\":\"tr\",\"source_media_id\":null,\"language\":\"en\",\"words\":[{\"index\":0,\"text\":\"a\",\"start\":0,\"end\":1,\"confidence_bps\":null}]}"
+    let parsed = TranscriptDocument.from_json_str(no_source)?
+    assert parsed.source_media_id is .None
+    assert parsed.to_json_pretty()? == "{\n  \"schema_version\": 1,\n  \"id\": \"tr\",\n  \"language\": \"en\",\n  \"words\": [\n    {\n      \"index\": 0,\n      \"text\": \"a\",\n      \"start\": 0,\n      \"end\": 1\n    }\n  ]\n}\n"
+
+    let bads = [
+        "{\"schema_version\":0,\"id\":\"tr\",\"language\":\"en\",\"words\":[{\"index\":0,\"text\":\"a\",\"start\":0,\"end\":1}]}",
+        "{\"schema_version\":1,\"id\":\"tr\",\"language\":\"en\",\"words\":[]}",
+        "{\"schema_version\":1,\"id\":\"tr\",\"language\":\"en_US\",\"words\":[{\"index\":0,\"text\":\"a\",\"start\":0,\"end\":1}]}",
+        "{\"schema_version\":1,\"id\":\"tr\",\"language\":\"en\",\"words\":[{\"index\":1,\"text\":\"a\",\"start\":0,\"end\":1}]}",
+        "{\"schema_version\":1,\"id\":\"tr\",\"language\":\"en\",\"words\":[{\"index\":0,\"text\":\"a\",\"start\":-1,\"end\":1}]}",
+        "{\"schema_version\":1,\"id\":\"tr\",\"language\":\"en\",\"words\":[{\"index\":0,\"text\":\"a\",\"start\":5,\"end\":5}]}",
+        "{\"schema_version\":1,\"id\":\"tr\",\"language\":\"en\",\"words\":[{\"index\":0,\"text\":\"a\",\"start\":0,\"end\":1,\"confidence_bps\":10001}]}",
+        "{\"schema_version\":1,\"id\":\"tr\",\"language\":\"en\",\"words\":[{\"index\":0,\"text\":\"a\",\"start\":0,\"end\":1}],\"rogue\":1}",
+        "{\"schema_version\":1,\"schema_version\":1,\"id\":\"tr\",\"language\":\"en\",\"words\":[{\"index\":0,\"text\":\"a\",\"start\":0,\"end\":1}]}",
+        "{\"schema_version\":1,\"id\":\"tr\",\"language\":\"en\",\"words\":[{\"index\":0,\"text\":\"a\",\"start\":0,\"end\":1,\"rogue\":true}]}",
+        "{\"schema_version\":1,\"id\":\"tr\",\"language\":\"en\",\"words\":[{\"index\":0,\"text\":\"a\",\"start\":0,\"end\":1,\"start\":0}]}",
+        "{\"schema_version\":1,\"id\":\"\\ud800\",\"language\":\"en\",\"words\":[{\"index\":0,\"text\":\"a\",\"start\":0,\"end\":1}]}",
+        "{\"schema_version\":1,\"id\":\"tr\",\"language\":\"en\",\"words\":[{\"index\":0,\"text\":\"a\",\"start\":0,\"end\":1}]} trailing",
+        "{\"schema_version\":1,\"id\":\"tr\",\"language\":\"en\",\"words\":[{\"index\":0,\"text\":\"a\",\"start\":0,\"end\":1e400}]}",
+    ]
+    for bad in bads {
+        let r = try TranscriptDocument.from_json_str(bad)
+        assert r.is_err()
+    }
+
+    let deep = "[".repeat(70)
+    deep.push("1")
+    deep.push("]".repeat(70))
+    let limit_err = try TranscriptDocument.from_json_bytes_with_limits(std.bytes.of_str(deep), ParseLimits { max_bytes: 1000, max_depth: 64 })
+    assert limit_err is .Err(.NestingTooDeep { max_depth: 64 })
+    let size_err = try TranscriptDocument.from_json_bytes_with_limits(std.bytes.of_str("{}"), ParseLimits { max_bytes: 1, max_depth: 64 })
+    assert size_err is .Err(.FileTooLarge { actual: 2, max: 1 })
+    let utf8_err = try TranscriptDocument.from_json_bytes_with_limits([0xffu8], ParseLimits.default())
+    assert utf8_err is .Err(.InvalidUtf8 { valid_up_to: 0, .. })
+}
+
+test "transcript asset validation checks structure and media reference" {
+    let media: Map<str, SmartMedia> = Map.new()
+    let good = TranscriptAsset {
+        id: "tr-1",
+        source_media_id: .None,
+        language: "es-419",
+        asset_path: "assets/transcripts/tr-1.json",
+        sha256: TEST_SHA.clone(),
+        size_bytes: 512,
+        word_count: 8,
+        duration: zonda.time.Ticks.new(1),
+    }
+    good.validate(media)?
+    let bad_id = TranscriptAsset { id: "a/b", ..good.clone() }
+    assert (try bad_id.validate(media)) is .Err(.InvalidField { field: "transcript.id", .. })
+    let bad_lang = TranscriptAsset { language: "en_US", ..good.clone() }
+    assert (try bad_lang.validate(media)) is .Err(.InvalidField { field: "layer.content.language", .. })
+    let bad_path = TranscriptAsset { asset_path: "assets/transcripts/../x.json", ..good.clone() }
+    assert (try bad_path.validate(media)) is .Err(.PathTraversal { .. })
+    let hidden = TranscriptAsset { asset_path: "assets/transcripts/.hidden.json", ..good.clone() }
+    assert (try hidden.validate(media)) is .Err(.InvalidField { field: "transcript.asset_path", .. })
+    let bad_sha = TranscriptAsset { sha256: "A".repeat(64), ..good.clone() }
+    assert (try bad_sha.validate(media)) is .Err(.InvalidField { field: "transcript.sha256", .. })
+    let bad_size = TranscriptAsset { size_bytes: 0, ..good.clone() }
+    assert (try bad_size.validate(media)) is .Err(.InvalidField { field: "transcript.size_bytes", .. })
+    let bad_words = TranscriptAsset { word_count: 0, ..good.clone() }
+    assert (try bad_words.validate(media)) is .Err(.InvalidField { field: "transcript.word_count", .. })
+    let bad_duration = TranscriptAsset { duration: zonda.time.ZERO, ..good.clone() }
+    assert (try bad_duration.validate(media)) is .Err(.InvalidField { field: "transcript.duration", .. })
+    let missing = TranscriptAsset { source_media_id: .Some("missing"), ..good.clone() }
+    assert (try missing.validate(media)) is .Err(.MissingReference { kind: "smart_media", .. })
+}
+
+test "bcp47 language tags accept general forms and reject malformed ones" {
+    for tag in ["en", "es-419", "zh-Hant-TW", "zh-cmn-Hans-CN", "de-DE-1901", "x-studio", "en-US-x-private", "abcdefgh"] {
+        let doc = TranscriptDocument {
+            schema_version: 1,
+            id: "tr",
+            source_media_id: .None,
+            language: tag.clone(),
+            words: [TranscriptWord { index: 0, text: "a", start: zonda.time.ZERO, end: zonda.time.Ticks.new(1), confidence_bps: .None }],
+        }
+        doc.validate()?
+    }
+    for tag in ["", "e", "abcd", "en_US", "en--US", "x", "en-a", "en-a-b-a-c", "en-1901-1901", "en-x-123456789", "a".repeat(65)] {
+        let doc = TranscriptDocument {
+            schema_version: 1,
+            id: "tr",
+            source_media_id: .None,
+            language: tag.clone(),
+            words: [TranscriptWord { index: 0, text: "a", start: zonda.time.ZERO, end: zonda.time.Ticks.new(1), confidence_bps: .None }],
+        }
+        let res = try doc.validate()
+        assert res is .Err(.InvalidField { field: "layer.content.language", .. })
+    }
+}
+
+test "transcript decoders reject unknown duplicate fields and lone surrogates" {
+    let word = "{\"index\":0,\"text\":\"a\",\"start\":0,\"end\":1}"
+    let word_unknown = "{\"index\":0,\"text\":\"a\",\"start\":0,\"end\":1,\"rogue\":1}"
+    let word_dup = "{\"index\":0,\"text\":\"a\",\"start\":0,\"end\":1,\"index\":0}"
+    let word_sur = "{\"index\":0,\"text\":\"\\ud800\",\"start\":0,\"end\":1}"
+    for raw in [word_unknown, word_dup, word_sur] {
+        let r = JsonReader.new(raw)
+        let res = try decode_transcript_word(mut r)
+        assert res.is_err()
+    }
+    let _ = word
+
+    let doc_unknown = "{\"schema_version\":1,\"id\":\"tr\",\"language\":\"en\",\"words\":[{\"index\":0,\"text\":\"a\",\"start\":0,\"end\":1}],\"rogue\":1}"
+    let doc_dup = "{\"schema_version\":1,\"id\":\"tr\",\"id\":\"tr\",\"language\":\"en\",\"words\":[{\"index\":0,\"text\":\"a\",\"start\":0,\"end\":1}]}"
+    let doc_sur = "{\"schema_version\":1,\"id\":\"tr\",\"language\":\"\\ud800\",\"words\":[{\"index\":0,\"text\":\"a\",\"start\":0,\"end\":1}]}"
+    for raw in [doc_unknown, doc_dup, doc_sur] {
+        let r = JsonReader.new(raw)
+        let res = try decode_transcript_document(mut r)
+        assert res.is_err()
+    }
+
+    let asset = "{\"id\":\"tr-1\",\"language\":\"en\",\"asset_path\":\"assets/transcripts/tr-1.json\",\"sha256\":\"0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef\",\"size_bytes\":1,\"word_count\":1,\"duration\":1}"
+    let asset_unknown = "{\"id\":\"tr-1\",\"language\":\"en\",\"asset_path\":\"assets/transcripts/tr-1.json\",\"sha256\":\"0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef\",\"size_bytes\":1,\"word_count\":1,\"duration\":1,\"rogue\":1}"
+    let asset_dup = "{\"id\":\"tr-1\",\"id\":\"tr-1\",\"language\":\"en\",\"asset_path\":\"assets/transcripts/tr-1.json\",\"sha256\":\"0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef\",\"size_bytes\":1,\"word_count\":1,\"duration\":1}"
+    let asset_sur = "{\"id\":\"tr-1\",\"language\":\"en\",\"asset_path\":\"\\ud800\",\"sha256\":\"0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef\",\"size_bytes\":1,\"word_count\":1,\"duration\":1}"
+    let _ = asset
+    for raw in [asset_unknown, asset_dup, asset_sur] {
+        let r = JsonReader.new(raw)
+        let res = try decode_transcript_asset(mut r)
+        assert res.is_err()
+    }
+    // Unknown/duplicate/lone surrogate keys at the map level.
+    for bad in [
+        "{\"schema_version\":1,\"title\":\"T\",\"created_at\":\"x\",\"updated_at\":\"y\",\"transcripts\":{\"tr-1\":{\"id\":\"tr-1\",\"language\":\"en\",\"asset_path\":\"assets/transcripts/tr-1.json\",\"sha256\":\"0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef\",\"size_bytes\":1,\"word_count\":1,\"duration\":1,\"rogue\":1}},\"ext\":{}}",
+        "{\"schema_version\":1,\"title\":\"T\",\"created_at\":\"x\",\"updated_at\":\"y\",\"transcripts\":{\"tr-1\":{\"id\":\"tr-1\",\"language\":\"en\",\"asset_path\":\"assets/transcripts/tr-1.json\",\"sha256\":\"0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef\",\"size_bytes\":1,\"word_count\":1,\"duration\":1,\"duration\":1}},\"ext\":{}}",
+        "{\"schema_version\":1,\"title\":\"T\",\"created_at\":\"x\",\"updated_at\":\"y\",\"transcripts\":{\"\\ud800\":{}},\"ext\":{}}",
+    ] {
+        let res = try Project.from_json_str(bad)
+        assert res.is_err()
+    }
+}

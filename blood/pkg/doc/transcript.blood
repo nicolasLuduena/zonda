@@ -51,7 +51,7 @@ pub struct TranscriptAsset {
 }
 
 /// Reads `null` or returns false without consuming anything else.
-pub fn doc_json_try_null(mut r: JsonReader) -> bool fails { DocError } {
+pub fn doc_json_try_null(mut r: JsonReader) -> bool {
     r.skip_ws()
     if r.at + 4 <= r.src.len()
         && r.src.byte(r.at) == 'n'
@@ -66,22 +66,22 @@ pub fn doc_json_try_null(mut r: JsonReader) -> bool fails { DocError } {
 }
 
 pub fn doc_json_read_opt_str(mut r: JsonReader) -> Option<str> fails { DocError } {
-    if doc_json_try_null(mut r)? { return .None }
+    if doc_json_try_null(mut r) { return .None }
     .Some(r.read_str()?)
 }
 
 pub fn doc_json_read_opt_f32(mut r: JsonReader) -> Option<f32> fails { DocError } {
-    if doc_json_try_null(mut r)? { return .None }
+    if doc_json_try_null(mut r) { return .None }
     .Some(r.read_f32()?)
 }
 
 pub fn doc_json_read_opt_u16(mut r: JsonReader) -> Option<u16> fails { DocError } {
-    if doc_json_try_null(mut r)? { return .None }
+    if doc_json_try_null(mut r) { return .None }
     .Some(doc_json_read_u16(mut r)?)
 }
 
 pub fn doc_json_read_opt_ticks(mut r: JsonReader) -> Option<zonda.time.Ticks> fails { DocError } {
-    if doc_json_try_null(mut r)? { return .None }
+    if doc_json_try_null(mut r) { return .None }
     .Some(zonda.time.Ticks.new(doc_json_read_i64(mut r)?))
 }
 
@@ -302,10 +302,12 @@ pub fn TranscriptDocument.validate(d: TranscriptDocument) fails { DocError } {
             }
         }
         word.validate(idx.to_u32())?
-        if prev_end is .Some(prev) && word.start < prev {
-            fail .InvalidField {
-                field: "transcript.words",
-                reason: "transcript words must be monotonic and non-overlapping",
+        if prev_end is .Some(prev) {
+            if word.start < prev {
+                fail .InvalidField {
+                    field: "transcript.words",
+                    reason: "transcript words must be monotonic and non-overlapping",
+                }
             }
         }
         prev_end = .Some(word.end)
@@ -723,13 +725,13 @@ priv fn transcript_utf8_valid_up_to(bytes: [u8], bad_at: u64) -> u64 {
 /// Validates a generic BCP-47 language tag structurally without any hardcoded language allowlist.
 /// Matches `document.rs::validate_bcp47_language_tag` (including its `layer.content.language` field).
 priv fn validate_transcript_bcp47_language_tag(tag: str) fails { DocError } {
-    let reason_text = invalid_bcp47_reason(tag)?
+    let reason_text = invalid_bcp47_reason(tag)
     if reason_text != "" {
         fail .InvalidField { field: "layer.content.language", reason: reason_text }
     }
 }
 
-priv fn invalid_bcp47_reason(tag: str) -> str fails { DocError } {
+priv fn invalid_bcp47_reason(tag: str) -> str {
     if tag.is_empty() { return "language tag cannot be empty" }
     if tag.len() > 64 { return "language tag exceeds maximum length" }
     for i in 0..tag.len() {
@@ -880,4 +882,378 @@ priv fn is_region_subtag(s: str) -> bool {
         return true
     }
     false
+}
+
+/// Validates a project-relative POSIX asset path's components for resolution (returns `assets/...`).
+priv fn transcript_normalized_asset_path(asset_rel_path: str) -> str fails { DocError } {
+    validate_relative_asset_path(asset_rel_path)?
+    let segs: Vec<str> = []
+    let n = asset_rel_path.len()
+    let i: u64 = 0
+    while i < n {
+        while i < n && asset_rel_path.byte(i) == '/' { i += 1 }
+        if i >= n { break }
+        let start = i
+        while i < n && asset_rel_path.byte(i) != '/' { i += 1 }
+        let seg = "${asset_rel_path[start..i]}"
+        if seg == "." { continue }
+        segs.push(seg)
+    }
+    std.text.join(segs, "/")
+}
+
+priv fn transcript_join(dir: str, child: str) -> str {
+    if dir == "/" { return "/$child" }
+    if dir.ends_with("/") { return "$dir$child" }
+    "$dir/$child"
+}
+
+priv fn transcript_is_within(child: str, root: str) -> bool {
+    if child == root { return true }
+    if root == "/" { return child.starts_with("/") }
+    if !child.starts_with(root) { return false }
+    child.len() > root.len() && child.byte(root.len()) == '/'
+}
+
+priv fn transcript_io_kind_name(kind: std.sys.IoKind) -> str {
+    match kind {
+        .NotFound => "NotFound",
+        .Denied => "PermissionDenied",
+        .Exists => "AlreadyExists",
+        .NotDir => "NotADirectory",
+        .IsDir => "IsADirectory",
+        .Invalid => "InvalidInput",
+        .Other { code } => match code {
+            28 => "StorageFull",
+            27 => "FileTooLarge",
+            40 => "FilesystemLoop",
+            36 => "InvalidFilename",
+            13 => "PermissionDenied",
+            17 => "CrossesDevices",
+            16 => "ResourceBusy",
+            30 => "ReadOnlyFilesystem",
+            _ => "Other",
+        },
+        .NotEmpty => "DirectoryNotEmpty",
+        .TimedOut => "TimedOut",
+        .BrokenPipe => "BrokenPipe",
+        .UnexpectedEof => "UnexpectedEof",
+        .WouldBlock => "WouldBlock",
+    }
+}
+
+priv fn transcript_io_err(e: std.sys.IoError, path: str) -> DocError {
+    DocError.Io {
+        path: path.clone(),
+        kind: transcript_io_kind_name(e.kind),
+        detail: e.kind.message(),
+    }
+}
+
+priv fn transcript_path_is_dir(path: str) -> bool needs { std.sys.Fs } {
+    let res = try { std.sys.Fs.stat(path)? }
+    match res {
+        .Ok(st) => st.kind is .Dir,
+        .Err(_) => false,
+    }
+}
+
+priv fn transcript_path_is_file(path: str) -> bool needs { std.sys.Fs } {
+    let res = try { std.sys.Fs.stat(path)? }
+    match res {
+        .Ok(st) => st.kind is .File,
+        .Err(_) => false,
+    }
+}
+
+priv fn transcript_canonicalize(path: str) -> str needs { std.sys.Fs } fails { DocError } {
+    try {
+        std.sys.Fs.resolve(path)?
+    } catch {
+        e => fail transcript_io_err(e, path)
+    }
+}
+
+priv fn transcript_verify_existing_child_within_root(
+    root_canonical: str,
+    child_name: str,
+) -> Option<str> needs { std.sys.Fs } fails { DocError } {
+    let candidate = transcript_join(root_canonical, child_name)
+    let lstat_res = try { std.sys.Fs.lstat(candidate)? }
+    match lstat_res {
+        .Err(e) => {
+            if e.kind is .NotFound { return .None }
+            fail transcript_io_err(e, candidate)
+        },
+        .Ok(_) => {},
+    }
+    let resolve_res = try { std.sys.Fs.resolve(candidate)? }
+    let canonical = match resolve_res {
+        .Err(e) => {
+            if e.kind is .NotFound {
+                fail .PathTraversal { path: candidate.clone() }
+            } else {
+                fail transcript_io_err(e, candidate)
+            }
+        },
+        .Ok(c) => c,
+    }
+    if !transcript_is_within(canonical, root_canonical) {
+        fail .PathTraversal { path: candidate.clone() }
+    }
+    .Some(canonical)
+}
+
+priv fn transcript_sha256_bytes(bytes: [u8]) -> str {
+    let digest = std.crypto.sha256(bytes)
+    std.enc.hex_32(digest)
+}
+
+priv fn transcript_read_fd(
+    move fd: std.os.Fd,
+    max_bytes: u64,
+    mut buf: std.bytes.Bytes,
+) -> Option<std.sys.IoError> needs { std.sys.Fs } {
+    let err: Option<std.sys.IoError> = .None
+    let going = true
+    while going {
+        let got = try { std.sys.Fs.read_some(fd, mut buf)? } catch {
+            e => {
+                err = .Some(e)
+                going = false
+                continue
+            },
+        }
+        if got == 0 {
+            going = false
+        } else if buf.len() > max_bytes {
+            going = false
+        }
+    }
+    std.sys.Fs.close_quiet(move fd)
+    err
+}
+
+priv fn transcript_read_bounded_file(
+    path: str,
+    limits: ParseLimits,
+) -> Vec<u8> needs { std.sys.Fs } fails { DocError } {
+    let st = try {
+        std.sys.Fs.stat(path)?
+    } catch {
+        e => fail transcript_io_err(e, path)
+    }
+    let max_u64 = limits.max_bytes
+    if st.len > max_u64 {
+        fail .FileTooLarge { actual: st.len, max: limits.max_bytes }
+    }
+    let fd = try {
+        std.sys.Fs.open(path, .Read)?
+    } catch {
+        e => fail transcript_io_err(e, path)
+    }
+    let buf = std.bytes.Bytes.with_capacity(std.num.min(st.len, max_u64))
+    let read_err = transcript_read_fd(move fd, max_u64, mut buf)
+    if read_err is .Some(e) { fail transcript_io_err(e, path) }
+    if buf.len() > limits.max_bytes {
+        fail .FileTooLarge { actual: buf.len(), max: limits.max_bytes }
+    }
+    std.bytes.Bytes.into_vec(move buf)
+}
+
+/// Atomically persists a validated `TranscriptDocument` under `<project>/assets/transcripts/`
+/// with bounded JSON size and canonical symlink-escape guards, returning its `TranscriptAsset`.
+pub fn save_transcript_asset(
+    project_dir: str,
+    transcript: TranscriptDocument,
+    file_name: Option<str>,
+) -> TranscriptAsset needs { std.sys.Fs } fails { DocError } {
+    validate_no_traversal_str(project_dir)?
+    transcript.validate()?
+
+    let canonical_project = transcript_canonicalize(project_dir)?
+    if !transcript_path_is_dir(canonical_project) {
+        fail .NotADirectory { path: canonical_project.clone() }
+    }
+
+    let raw_name = match file_name {
+        .Some(explicit) => {
+            let valid = validate_transcript_asset_file_name(explicit)?
+            if ascii_lower(valid).ends_with(".json") {
+                valid
+            } else {
+                "$valid.json"
+            }
+        },
+        .None => "${validate_transcript_asset_file_name(transcript.id)?}.json",
+    }
+    let asset_rel_path = "${ASSETS_DIR_NAME}/${TRANSCRIPTS_DIR_NAME}/$raw_name"
+    let _ = validate_relative_transcript_asset_path(asset_rel_path)?
+
+    let rendered = transcript.to_json_pretty()?
+    let bytes = std.bytes.of_str(rendered)
+    if bytes.len() > MAX_TRANSCRIPT_BYTES {
+        fail .FileTooLarge { actual: bytes.len(), max: MAX_TRANSCRIPT_BYTES }
+    }
+
+    let canonical_assets = match transcript_verify_existing_child_within_root(
+        canonical_project,
+        ASSETS_DIR_NAME,
+    )? {
+        .Some(existing) => {
+            if !transcript_path_is_dir(existing) {
+                fail .NotADirectory { path: existing.clone() }
+            }
+            existing
+        },
+        .None => {
+            let assets_dir = transcript_join(canonical_project, ASSETS_DIR_NAME)
+            try {
+                std.sys.Fs.create_dir(assets_dir)?
+            } catch {
+                e => fail transcript_io_err(e, assets_dir)
+            }
+            transcript_canonicalize(assets_dir)?
+        },
+    }
+
+    let canonical_transcripts = match transcript_verify_existing_child_within_root(
+        canonical_assets,
+        TRANSCRIPTS_DIR_NAME,
+    )? {
+        .Some(existing) => {
+            if !transcript_path_is_dir(existing) {
+                fail .NotADirectory { path: existing.clone() }
+            }
+            if !transcript_is_within(existing, canonical_assets) {
+                fail .PathTraversal { path: existing.clone() }
+            }
+            existing
+        },
+        .None => {
+            let transcripts_dir = transcript_join(canonical_assets, TRANSCRIPTS_DIR_NAME)
+            try {
+                std.sys.Fs.create_dir(transcripts_dir)?
+            } catch {
+                e => fail transcript_io_err(e, transcripts_dir)
+            }
+            transcript_canonicalize(transcripts_dir)?
+        },
+    }
+
+    if transcript_verify_existing_child_within_root(
+        canonical_transcripts,
+        raw_name,
+    )? is .Some(existing_target) && !transcript_path_is_file(existing_target) {
+        fail .InvalidField {
+            field: "transcript.asset_path",
+            reason: "existing transcript target is not a regular file",
+        }
+    }
+
+    let target = transcript_join(canonical_transcripts, raw_name)
+    try {
+        std.sys.Fs.write_atomic(target, bytes)?
+    } catch {
+        e => fail transcript_io_err(e, target)
+    }
+
+    let word_count = transcript.words.len()
+    if word_count > 4_294_967_295u64 {
+        fail .InvalidField {
+            field: "transcript.words",
+            reason: "transcript word count overflow",
+        }
+    }
+    let asset = TranscriptAsset {
+        id: transcript.id.clone(),
+        source_media_id: transcript.source_media_id.clone(),
+        language: transcript.language.clone(),
+        asset_path: asset_rel_path,
+        sha256: transcript_sha256_bytes(bytes),
+        size_bytes: bytes.len(),
+        word_count: word_count.to_u32(),
+        duration: transcript.duration(),
+    }
+    asset.validate_structure()?
+    asset
+}
+
+/// Loads and validates a persisted `TranscriptDocument` from `<project>/assets/transcripts/`
+/// using default transcript size and JSON nesting depth limits.
+pub fn load_transcript_asset(
+    project_dir: str,
+    asset_rel_path: str,
+) -> TranscriptDocument needs { std.sys.Fs } fails { DocError } {
+    load_transcript_asset_with_limits(project_dir, asset_rel_path, ParseLimits.default())?
+}
+
+/// Loads and validates a persisted `TranscriptDocument` from `<project>/assets/transcripts/`
+/// with explicit pre-decode `ParseLimits`.
+pub fn load_transcript_asset_with_limits(
+    project_dir: str,
+    asset_rel_path: str,
+    limits: ParseLimits,
+) -> TranscriptDocument needs { std.sys.Fs } fails { DocError } {
+    let _ = validate_relative_transcript_asset_path(asset_rel_path)?
+    let resolved = transcript_resolve_project_asset_path(project_dir, asset_rel_path)?
+    if !transcript_path_is_file(resolved) {
+        fail .InvalidField {
+            field: "transcript.asset_path",
+            reason: "transcript asset path must be a regular file",
+        }
+    }
+    let bytes = transcript_read_bounded_file(resolved, limits)?
+    TranscriptDocument.from_json_bytes_with_limits(bytes, limits)?
+}
+
+priv fn transcript_resolve_project_asset_path(
+    project_dir: str,
+    asset_rel_path: str,
+) -> str needs { std.sys.Fs } fails { DocError } {
+    validate_no_traversal_str(project_dir)?
+    let rel = transcript_normalized_asset_path(asset_rel_path)?
+    let canonical_project = transcript_canonicalize(project_dir)?
+    if !transcript_path_is_dir(canonical_project) {
+        fail .NotADirectory { path: canonical_project.clone() }
+    }
+
+    let canonical_assets = match transcript_verify_existing_child_within_root(
+        canonical_project,
+        ASSETS_DIR_NAME,
+    )? {
+        .Some(existing) => {
+            if !transcript_path_is_dir(existing) {
+                fail .NotADirectory { path: existing.clone() }
+            }
+            existing
+        },
+        .None => fail .Io {
+            path: transcript_join(canonical_project, rel),
+            kind: "NotFound",
+            detail: "assets directory missing",
+        },
+    }
+
+    let current = canonical_assets.clone()
+    let segs = rel.split("/")
+    let idx: u64 = 0
+    for seg in segs {
+        if idx == 0 { idx += 1; continue }
+        idx += 1
+        match transcript_verify_existing_child_within_root(current, seg)? {
+            .Some(next) => {
+                if !transcript_is_within(next, canonical_assets) {
+                    fail .PathTraversal { path: asset_rel_path.clone() }
+                }
+                current = next
+            },
+            .None => fail .Io {
+                path: transcript_join(current, seg),
+                kind: "NotFound",
+                detail: "asset file not found",
+            },
+        }
+    }
+    current
 }
