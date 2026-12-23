@@ -1,19 +1,674 @@
-/// The export drawer.
-/// Not built yet (U13). README.md, "Panels", says how to fill this in.
+/// The Studio Export drawer (U13): deliverable multi-selection, composition-aware format profiles
+/// (PDF omitted per #212 while preserving saved `"pdf"` deliverables on PNG), live WebSocket job
+/// tracking, cancellation, and fail-closed output reveal.
 namespace zonda_ui.panels.export
 
-@derive(Copy)
-pub struct State {}
+priv const DRAWER_WIDTH: f32 = 440.0
+priv const PROGRESS_TRACK_W: f32 = 360.0
+priv const HEADER_H: f32 = 40.0
+priv const CONTENT_W: f32 = DRAWER_WIDTH - 32.0
 
-@derive(Copy)
-pub enum Msg { Close }
+priv const TAG_LIST: str = "export-list"
+priv const TAG_START: str = "export-start"
+priv const TAG_CANCEL: str = "export-cancel"
 
-pub fn view(mut v: ui.View<Msg>, _s: State, desk: zonda_ui.Desk) {
-    zonda_ui.stub_drawer(mut v, "export-drawer", "U13", desk, Msg.Close)
+pub enum Msg {
+    Close
+    FocusDeliverable(str)
+    ToggleDeliverable(str)
+    SelectAll
+    SelectProfile { deliverable_id: str, profile: ExportProfile }
+    StartExport
+    CancelJob(str)
+    RevealPath(str)
+    Nothing
 }
 
-pub fn on(mut _s: State, msg: Msg, _desk: zonda_ui.Desk, mut out: zonda_ui.Out, mut _cmds: ui.Cmds<zonda_ui.Msg>) {
-    match msg { .Close => out.ask(.Close) }
+pub fn on(mut s: State, msg: Msg, desk: zonda_ui.Desk, mut out: zonda_ui.Out, mut _cmds: ui.Cmds<zonda_ui.Msg>) {
+    match msg {
+        .Close => {
+            s.close_drawer()
+            out.ask(.Close)
+        }
+        .FocusDeliverable(id) => {
+            if desk.mirror is .Some(m) {
+                s.ensure_initialized(m.project, desk.layout.selection.selected_deliverable_id)
+                s.focus_deliverable(id, m.project)
+            }
+        }
+        .ToggleDeliverable(id) => {
+            if desk.mirror is .Some(m) {
+                s.ensure_initialized(m.project, desk.layout.selection.selected_deliverable_id)
+                s.toggle_deliverable_selection(id, m.project)
+            }
+        }
+        .SelectAll => {
+            if desk.mirror is .Some(m) {
+                s.ensure_initialized(m.project, desk.layout.selection.selected_deliverable_id)
+                s.select_all_deliverables(m.project)
+            }
+        }
+        .SelectProfile { deliverable_id, profile } => {
+            if desk.mirror is .Some(m) {
+                s.ensure_initialized(m.project, desk.layout.selection.selected_deliverable_id)
+                let _ = s.set_profile_for_deliverable(deliverable_id, profile, m.project)
+            }
+        }
+        .StartExport => {
+            if !desk.is_connected() { return }
+            let .Some(m) = desk.mirror else { return }
+            s.ensure_initialized(m.project, desk.layout.selection.selected_deliverable_id)
+            let planned = s.planned_exports(m.project)
+            if planned.is_empty() { return }
+            out.ask(.Say(""))
+            if (try zonda.doc.validate_no_traversal_str(m.project_dir)) is .Err(e) {
+                out.ask(.Say(desk.say_about("export-action-failed", "reason", "$e")))
+                return
+            }
+            for (deliv_id, prof) in planned {
+                let body = encode_start_export_body(m.project_dir, deliv_id, .Some(prof.format()))
+                out.call_project_edit(desk, TAG_START, "/v1/exports/start", .Some(body))
+            }
+        }
+        .CancelJob(job_id) => {
+            if !desk.is_connected() { return }
+            let .Some(m) = desk.mirror else { return }
+            out.ask(.Say(""))
+            if (try zonda.doc.validate_no_traversal_str(m.project_dir)) is .Err(e) {
+                out.ask(.Say(desk.say_about("export-action-failed", "reason", "$e")))
+                return
+            }
+            let body = encode_cancel_export_body(m.project_dir, job_id)
+            out.call_project_edit(desk, TAG_CANCEL, "/v1/exports/cancel", .Some(body))
+        }
+        .RevealPath(raw_path) => {
+            let .Some(m) = desk.mirror else { return }
+            match display_export_path(m.project_dir, raw_path) {
+                .Some(shown) => {
+                    s.set_reveal_outcome(.Some(.Ready(desk.say_about("export-reveal-ready", "path", shown))))
+                }
+                .None => {
+                    s.set_reveal_outcome(.Some(.Failed(desk.say_about("export-reveal-failed", "reason", "export target escapes <project>/exports/"))))
+                }
+            }
+        }
+        .Nothing => {}
+    }
 }
 
-pub fn hear(mut _s: State, _event: zonda_ui.Event, _desk: zonda_ui.Desk, mut _out: zonda_ui.Out) {}
+pub fn hear(mut s: State, event: zonda_ui.Event, desk: zonda_ui.Desk, mut out: zonda_ui.Out) {
+    match event {
+        .ProjectChanged => {
+            s.clear_for_project_switch()
+            if desk.mirror is .Some(m) {
+                s.sync_with_project(m.project, desk.layout.selection.selected_deliverable_id)
+                if desk.overlay == .Some(.Export) && desk.is_connected() {
+                    request_list_exports(mut s, desk, mut out)
+                }
+            }
+        }
+        .Connected => {
+            if desk.mirror is .Some(m) {
+                s.sync_with_project(m.project, desk.layout.selection.selected_deliverable_id)
+                if desk.overlay == .Some(.Export) && s.listed_project_dir != .Some(m.project_dir.clone()) {
+                    request_list_exports(mut s, desk, mut out)
+                }
+            }
+        }
+        .Disconnected => {
+            s.clear_for_project_switch()
+        }
+        .Synced { .. } => {
+            if desk.mirror is .Some(m) {
+                s.sync_with_project(m.project, desk.layout.selection.selected_deliverable_id)
+            }
+        }
+        .EventsMissed => {
+            s.listed_project_dir = .None
+            if desk.overlay == .Some(.Export) && desk.mirror is .Some(_) && desk.is_connected() {
+                request_list_exports(mut s, desk, mut out)
+            }
+        }
+        .Answer { tag, result } => {
+            if tag == TAG_LIST {
+                match result {
+                    .Ok(body) => {
+                        match decode_export_job_list_envelope(body) {
+                            .Ok((pdir, jobs)) => {
+                                if desk.project_dir() == .Some(pdir.clone()) {
+                                    let foreign = for j in jobs {
+                                        if j.project_dir != pdir { break true }
+                                    } else { false }
+                                    if !foreign {
+                                        s.replace_jobs(move jobs)
+                                    }
+                                }
+                            }
+                            .Err(reason) => out.ask(.Say(desk.say_about("export-action-failed", "reason", reason))),
+                        }
+                    }
+                    .Err(reason) => out.ask(.Say(desk.say_about("export-action-failed", "reason", reason))),
+                }
+            } else if tag == TAG_START {
+                match result {
+                    .Ok(body) => {
+                        match decode_export_job_envelope(body) {
+                            .Ok((pdir, job)) => {
+                                if desk.project_dir() == .Some(pdir.clone()) && job.project_dir == pdir {
+                                    s.upsert_job(move job)
+                                }
+                            }
+                            .Err(reason) => out.ask(.Say(desk.say_about("export-action-failed", "reason", reason))),
+                        }
+                    }
+                    .Err(reason) => out.ask(.Say(desk.say_about("export-action-failed", "reason", reason))),
+                }
+            } else if tag == TAG_CANCEL {
+                match result {
+                    .Ok(body) => {
+                        match decode_export_cancel_envelope(body) {
+                            .Ok((pdir, job)) => {
+                                if desk.project_dir() == .Some(pdir.clone()) && job.project_dir == pdir {
+                                    s.upsert_job(move job)
+                                }
+                            }
+                            .Err(reason) => out.ask(.Say(desk.say_about("export-action-failed", "reason", reason))),
+                        }
+                    }
+                    .Err(reason) => out.ask(.Say(desk.say_about("export-action-failed", "reason", reason))),
+                }
+            }
+        }
+        .Live { event: .ExportJobEvent { project_dir, job_json, .. } } => {
+            if desk.project_dir() == .Some(project_dir.clone()) {
+                if decode_export_job_record(job_json) is .Ok(job) && job.project_dir == project_dir {
+                    s.upsert_job(move job)
+                }
+            }
+        }
+        _ => {}
+    }
+}
+
+priv fn request_list_exports(mut s: State, desk: zonda_ui.Desk, mut out: zonda_ui.Out) {
+    let .Some(dir) = desk.project_dir() else { return }
+    if (try zonda.doc.validate_no_traversal_str(dir)).is_err() { return }
+    s.listed_project_dir = .Some(dir.clone())
+    out.call_project(desk, TAG_LIST, "/v1/exports/list", .Some(encode_list_exports_body(dir)))
+}
+
+/// Renders the right-anchored modal Studio Export drawer overlay (`export-drawer-backdrop` /
+/// `export-drawer-panel`).
+pub fn view(mut v: ui.View<Msg>, s: State, desk: zonda_ui.Desk) {
+    let t = desk.theme
+    let title = desk.say("export-drawer-title")
+    let backdrop_st = v.style(ui.Style {
+        overlay: true
+        blocks_input: true
+        bg: .Some(t.bg_canvas.with_alpha(0.62))
+    })
+    v.stack("export-drawer-backdrop", ui.Box { w: .Fill, h: .Fill, style: backdrop_st }) { mut v =>
+        probe.name(mut v, "export-drawer-backdrop")
+        probe.note(mut v, .Role, "button")
+        v.key(.Escape, ui.Mods {}, Msg.Close)
+
+        // Transparent backdrop click catcher (unnamed, behind the drawer panel).
+        let hit_st = v.style(ui.Style { bg: .Some(ui.Color.clear()) })
+        v.rect("scrim-hit", ui.Box { w: .Fill, h: .Fill, style: hit_st })
+        v.decorative()
+        v.on_input(|move ev| match ev.kind {
+            ui.InputKind.Down { button: .Left, clicks: _ } => ui.Reply.Send(Msg.Close),
+            _ => ui.Reply.Pass,
+        })
+
+        v.row("align", ui.Box { w: .Fill, h: .Fill, justify: .End }) { mut v =>
+            let panel_st = v.style(ui.Style {
+                overlay: true
+                blocks_input: true
+                bg: .Some(t.bg_surface)
+                radius: kit.RADIUS_SQUARE
+                corners: .Sharp
+            })
+            v.row("export-drawer-panel", ui.Box { w: .Fixed { pt: DRAWER_WIDTH }, h: .Fill, style: panel_st }) { mut v =>
+                let panel_id = v.scope_id()
+                v.describe_dialog()
+                probe.name_id(mut v, panel_id, "export-drawer-panel")
+                probe.note_id(mut v, panel_id, .Role, "dialog")
+                probe.note_id(mut v, panel_id, .Label, title)
+                v.on_input(|move ev| match ev.kind {
+                    ui.InputKind.Down { .. } => ui.Reply.Take,
+                    _ => ui.Reply.Pass,
+                })
+
+                // 1pt inner-edge border on the left side matching Rust `border_sides([0, 0, 0, 1])`.
+                let edge_st = v.style(ui.Style { bg: .Some(t.border_subtle) })
+                v.col("left-edge", ui.Box { w: .Fixed { pt: 1.0 }, h: .Fill, style: edge_st }) { mut v =>
+                    v.decorative()
+                }
+
+                v.col("body", ui.Box { w: .Fill, h: .Fill }) { mut v =>
+                    view_header(mut v, title, desk)
+                    view_scroll_body(mut v, s, desk)
+                }
+            }
+        }
+    }
+}
+
+priv fn view_header(mut v: ui.View<Msg>, title: str, desk: zonda_ui.Desk) {
+    let t = desk.theme
+    let close_label = desk.say("export-drawer-close")
+    v.stack("export-drawer-header", ui.Box { w: .Fill, h: .Fixed { pt: HEADER_H } }) { mut v =>
+        probe.name(mut v, "export-drawer-header")
+        v.col("edge", ui.Box { w: .Fill, h: .Fill, justify: .End }) { mut v =>
+            zonda_ui.hairline(mut v, "line", t)
+        }
+        v.row("in", ui.Box {
+            w: .Fill
+            h: .Fill
+            align: .Center
+            justify: .SpaceBetween
+            gap: 8.0
+            style: v.style(ui.Style { pad: ui.Insets.xy(16.0, 0.0) })
+        }) { mut v =>
+            let title_font = kit.sans(12.5, ui.FACE_SEMIBOLD)
+            zonda_ui.line(mut v, "title", title, title_font, t.text_primary, CONTENT_W - 80.0)
+            quiet_button(mut v, "btn-close-export-drawer", close_label, t, Msg.Close)
+        }
+    }
+}
+
+priv fn view_scroll_body(mut v: ui.View<Msg>, s: State, desk: zonda_ui.Desk) {
+    let t = desk.theme
+    v.scroll("export-drawer-scroll", ui.Box {
+        w: .Fill
+        h: .Fill
+        gap: 14.0
+        style: v.style(ui.Style { pad: ui.Insets.xy(16.0, 14.0) })
+    }) { mut v =>
+        probe.name(mut v, "export-drawer-scroll")
+        if desk.notice is .Some(n) {
+            kit.banner(mut v, "export-drawer-error-banner", .Error, n.text, t)
+        }
+        view_deliverables_section(mut v, s, desk)
+        view_profile_section(mut v, s, desk)
+        view_start_export_bar(mut v, s, desk)
+        if s.reveal_outcome() is .Some(outcome) {
+            let tone: kit.BannerTone = if outcome.is_failed() { .Error } else { .Success }
+            kit.banner(mut v, "export-reveal-status", tone, outcome.message(), t)
+        }
+        view_jobs_section(mut v, s, desk)
+    }
+}
+
+priv fn view_deliverables_section(mut v: ui.View<Msg>, s: State, desk: zonda_ui.Desk) {
+    let t = desk.theme
+    let heading = desk.say("export-deliverables-heading")
+    let select_all_label = desk.say("export-select-all")
+    let timed_badge = desk.say("deliverable-kind-timed")
+    let static_badge = desk.say("deliverable-kind-static")
+
+    v.col("export-deliverables-section", ui.Box { w: .Fill, h: .Hug, gap: 4.0 }) { mut v =>
+        probe.name(mut v, "export-deliverables-section")
+        v.row("export-deliverables-header", ui.Box { w: .Fill, h: .Fixed { pt: 24.0 }, align: .Center, justify: .SpaceBetween, gap: 8.0 }) { mut v =>
+            probe.name(mut v, "export-deliverables-header")
+            let h_st = v.style(ui.Style { font: kit.sans(11.0, ui.FACE_SEMIBOLD), color: .Some(t.text_muted) })
+            v.text("heading", heading, h_st)
+            if desk.mirror is .Some(m) && !m.project.deliverables.is_empty() {
+                quiet_button(mut v, "btn-export-select-all", select_all_label, t, Msg.SelectAll)
+            }
+        }
+
+        let .Some(m) = desk.mirror else {
+            let hint_st = v.style(ui.Style { font: kit.sans(11.5, ui.FACE_REGULAR), color: .Some(t.text_muted) })
+            v.text_box("export-no-project-card", desk.say("export-no-project"), .Fill, .Hug, hint_st)
+            probe.name(mut v, "export-no-project-card")
+            return
+        }
+
+        if m.project.deliverables.is_empty() {
+            let hint_st = v.style(ui.Style { font: kit.sans(11.5, ui.FACE_REGULAR), color: .Some(t.text_muted) })
+            v.text_box("export-no-deliverables-card", desk.say("export-no-deliverables"), .Fill, .Hug, hint_st)
+            probe.name(mut v, "export-no-deliverables-card")
+            return
+        }
+
+        let active_deliv = desk.layout.selection.selected_deliverable_id
+        let focused_id = s.effective_focused_id(m.project, active_deliv)
+        let sorted = sorted_deliverable_ids(m.project)
+
+        v.col("export-deliverables-list", ui.Box { w: .Fill, h: .Hug }) { mut v =>
+            probe.name(mut v, "export-deliverables-list")
+            for deliv_id in sorted {
+                let .Some(deliv) = m.project.deliverables.get_view(deliv_id) else { continue }
+                let seg = sanitize_key_segment(deliv_id)
+                let is_focused = focused_id == .Some(deliv_id.clone())
+                let is_selected = s.effective_is_selected(deliv_id, m.project, active_deliv)
+                let kind = deliverable_target_kind(m.project, deliv_id) ?? ExportTargetKind.Static
+                let is_timed = kind == .Timed
+                let kind_label = if is_timed { timed_badge.clone() } else { static_badge.clone() }
+                let profile = s.profile_for_deliverable(deliv_id, m.project) ?? ExportProfile.default_for_kind(kind)
+                let profile_badge = std.text.ascii_upper_str(profile.format().extension())
+
+                v.row("export-deliv-row-$seg", ui.Box { w: .Fill, h: .Hug, align: .Center, gap: 4.0 }) { mut v =>
+                    probe.name(mut v, "export-deliv-row-$seg")
+                    checkbox(mut v, deliverable_check_key(deliv_id), deliv.name, is_selected, t, Msg.ToggleDeliverable(deliv_id.clone()))
+
+                    let row_bg = if is_focused { t.bg_surface_raised } else { t.bg_surface }
+                    let row_look = zonda_ui.pressable(row_bg, t.bg_surface_hover, t, ui.Insets.xy(8.0, 0.0))
+                    v.row(deliverable_item_key(deliv_id), ui.Box {
+                        w: .Fill
+                        h: .Fixed { pt: 26.0 }
+                        align: .Center
+                        justify: .SpaceBetween
+                        gap: 8.0
+                        style: v.style(row_look)
+                    }) { mut v =>
+                        v.on_click(Msg.FocusDeliverable(deliv_id.clone()))
+                        probe.name(mut v, deliverable_item_key(deliv_id))
+                        probe.note(mut v, .Role, "listitem")
+                        probe.note(mut v, .Label, deliv.name)
+                        v.describe(if is_focused { ui.SELECTABLE | ui.SELECTED } else { ui.SELECTABLE }, "")
+
+                        let name_font = kit.sans(12.0, if is_focused { ui.FACE_SEMIBOLD } else { ui.FACE_MEDIUM })
+                        let name_color = if is_focused { t.text_primary } else { t.text_secondary }
+                        let kind_font = kit.sans(11.0, ui.FACE_MEDIUM)
+                        let badge_font = kit.mono_tabular(10.5)
+                        let badges_w = v.measure_text(kind_label, kind_font) + v.measure_text(profile_badge, badge_font) + 8.0
+                        let name_room = std.num.max(CONTENT_W - 24.0 - 16.0 - 16.0 - badges_w, 40.0)
+                        zonda_ui.line(mut v, "name", deliv.name, name_font, name_color, name_room)
+
+                        v.row("export-deliv-badges-$seg", ui.Box { w: .Hug, h: .Hug, align: .Center, gap: 8.0 }) { mut v =>
+                            probe.name(mut v, "export-deliv-badges-$seg")
+                            let k_st = v.style(ui.Style { font: kind_font, color: .Some(if is_timed { t.accent_rose } else { t.status_ok }) })
+                            zonda_ui.unbroken(mut v, "kind", kind_label, kind_font, k_st)
+                            let p_st = v.style(ui.Style { font: badge_font, color: .Some(t.text_muted) })
+                            zonda_ui.unbroken(mut v, "profile", profile_badge, badge_font, p_st)
+                        }
+                    }
+                }
+            }
+        }
+    }
+}
+
+priv fn view_profile_section(mut v: ui.View<Msg>, s: State, desk: zonda_ui.Desk) {
+    let t = desk.theme
+    let heading = desk.say("export-profile-heading")
+
+    v.col("export-profile-section", ui.Box { w: .Fill, h: .Hug, gap: 4.0 }) { mut v =>
+        probe.name(mut v, "export-profile-section")
+        let h_st = v.style(ui.Style { font: kit.sans(11.0, ui.FACE_SEMIBOLD), color: .Some(t.text_muted) })
+        v.text("heading", heading, h_st)
+
+        let .Some(m) = desk.mirror else { return }
+        let .Some(focused_id) = s.effective_focused_id(m.project, desk.layout.selection.selected_deliverable_id) else { return }
+        let .Some(deliv) = m.project.deliverables.get_view(focused_id) else { return }
+        let .Some(comp) = m.project.compositions.get_view(deliv.composition_id) else { return }
+
+        let profiles = profiles_for_composition(comp.body)
+        let current_profile = s.profile_for_deliverable(focused_id, m.project)
+            ?? ExportProfile.default_for_kind(ExportTargetKind.from_composition_kind(comp.body))
+        let current_desc: Option<str> = .None
+
+        v.row("export-profile-segments", ui.Box { w: .Fill, h: .Hug, align: .Center }) { mut v =>
+            probe.name(mut v, "export-profile-segments")
+            for profile in profiles {
+                let is_selected = profile == current_profile
+                let label = desk.say(profile.label_key())
+                if is_selected {
+                    current_desc = .Some(desk.say(profile.description_key()))
+                }
+                let bg = if is_selected { t.bg_surface_raised } else { ui.Color.clear() }
+                let ink = if is_selected { t.accent_amber } else { t.text_secondary }
+                let face = if is_selected { ui.FACE_SEMIBOLD } else { ui.FACE_REGULAR }
+                let look = zonda_ui.pressable(bg, t.bg_surface_hover, t, ui.Insets.xy(12.0, 0.0))
+                let flags = if is_selected { ui.SELECTABLE | ui.SELECTED } else { ui.SELECTABLE }
+                zonda_ui.flat_button(
+                    mut v,
+                    profile.element_key(),
+                    label,
+                    ui.Box { w: .Hug, h: .Fixed { pt: 24.0 } },
+                    look,
+                    kit.sans(12.5, face),
+                    ink,
+                    Msg.SelectProfile { deliverable_id: focused_id.clone(), profile },
+                    flags,
+                )
+            }
+        }
+
+        if current_desc is .Some(desc) {
+            let desc_font = kit.sans(11.0, ui.FACE_REGULAR)
+            let shown = zonda_ui.cut(mut v, desc, desc_font, CONTENT_W)
+            let desc_st = v.style(ui.Style { font: desc_font, color: .Some(t.text_muted) })
+            v.text_box("export-profile-desc", shown, .Fill, .Hug, desc_st)
+            probe.name(mut v, "export-profile-desc")
+            if shown != desc { probe.note(mut v, .Label, desc) }
+        }
+    }
+}
+
+priv fn view_start_export_bar(mut v: ui.View<Msg>, s: State, desk: zonda_ui.Desk) {
+    let t = desk.theme
+    let selected_count: u64 = if desk.mirror is .Some(m) {
+        s.effective_planned_exports(m.project, desk.layout.selection.selected_deliverable_id).len()
+    } else {
+        0u64
+    }
+    let can_start = desk.is_connected() && selected_count > 0
+
+    let label = if selected_count > 1 {
+        let args = zonda.i18n.Args.new()
+        args.number("count", selected_count.cast_signed())
+        desk.say_with("export-start-selected-button", args)
+    } else {
+        desk.say("export-start-button")
+    }
+
+    if can_start {
+        kit.button(
+            mut v,
+            "btn-start-export",
+            label,
+            kit.ButtonSpec { kind: .Primary, size: .Lg, fill: true, aria_label: label.clone() },
+            t,
+            Msg.StartExport,
+        )
+    } else {
+        let look = ui.Style { bg: .Some(ui.Color.clear()), radius: kit.RADIUS_SQUARE, corners: .Sharp, pad: ui.Insets.xy(14.0, 0.0) }
+        v.row("btn-start-export", ui.Box { w: .Fill, h: .Fixed { pt: 28.0 }, align: .Center, justify: .Center, style: v.style(look) }) { mut v =>
+            probe.name(mut v, "btn-start-export")
+            probe.note(mut v, .Role, "button")
+            probe.note(mut v, .Label, label)
+            v.describe(ui.DISABLED, "")
+            let font = kit.sans(12.5, ui.FACE_REGULAR)
+            let words = v.style(ui.Style { font, color: .Some(t.text_muted) })
+            zonda_ui.unbroken(mut v, "label", label, font, words)
+        }
+    }
+}
+
+priv fn view_jobs_section(mut v: ui.View<Msg>, s: State, desk: zonda_ui.Desk) {
+    let t = desk.theme
+    let heading = desk.say("export-jobs-heading")
+    let cancel_label = desk.say("export-cancel-button")
+    let reveal_label = desk.say("export-reveal-button")
+
+    v.col("export-jobs-section", ui.Box { w: .Fill, h: .Hug, gap: 8.0 }) { mut v =>
+        probe.name(mut v, "export-jobs-section")
+        zonda_ui.hairline(mut v, "top-line", t)
+        v.spacer("top-gap", .Fixed { pt: 0.0 }, .Fixed { pt: 3.0 })
+
+        let h_st = v.style(ui.Style { font: kit.sans(11.0, ui.FACE_SEMIBOLD), color: .Some(t.text_muted) })
+        v.text("heading", heading, h_st)
+
+        if s.jobs.is_empty() {
+            let empty_st = v.style(ui.Style { font: kit.sans(11.5, ui.FACE_REGULAR), color: .Some(t.text_muted) })
+            v.text_box("export-jobs-empty-label", desk.say("export-jobs-empty"), .Fill, .Hug, empty_st)
+            probe.name(mut v, "export-jobs-empty-label")
+            return
+        }
+
+        let project_dir_opt = desk.project_dir()
+
+        v.col("export-jobs-list", ui.Box { w: .Fill, h: .Hug, gap: 12.0 }) { mut v =>
+            probe.name(mut v, "export-jobs-list")
+            for idx in 0..s.jobs.len() {
+                let job = s.jobs[idx]
+                let state_label = desk.say(export_job_state_key(job.progress.state))
+                let pct = progress_percent(job.progress)
+                let prog_args = zonda.i18n.Args.new()
+                prog_args.number("current", job.progress.current_frame.cast_signed())
+                prog_args.number("total", job.progress.total_frames.cast_signed())
+                prog_args.number("percent", pct.to_i64())
+                let progress_label = desk.say_with("export-job-progress-frames", prog_args)
+
+                let state_color = match job.progress.state {
+                    .Completed => t.status_ok,
+                    .Failed => t.status_error,
+                    .Cancelled => t.text_secondary,
+                    .Queued | .Running => t.accent_amber,
+                }
+                let format_tag = std.text.ascii_upper_str(job.format.extension())
+
+                v.col("export-job-card-$idx", ui.Box { w: .Fill, h: .Hug, gap: 4.0 }) { mut v =>
+                    probe.name(mut v, "export-job-card-$idx")
+
+                    // Top row: deliverable name, format tag, state badge.
+                    v.row("top", ui.Box { w: .Fill, h: .Hug, align: .Center, justify: .SpaceBetween, gap: 8.0 }) { mut v =>
+                        let name_font = kit.sans(12.0, ui.FACE_SEMIBOLD)
+                        let fmt_font = kit.mono_tabular(10.5)
+                        let state_font = kit.sans(11.0, ui.FACE_SEMIBOLD)
+                        let right_w = v.measure_text(format_tag, fmt_font) + v.measure_text(state_label, state_font) + 16.0
+                        let name_room = std.num.max(CONTENT_W - right_w, 60.0)
+                        zonda_ui.line(mut v, "name", job.deliverable_name, name_font, t.text_primary, name_room)
+                        v.row("meta", ui.Box { w: .Hug, h: .Hug, align: .Center, gap: 8.0 }) { mut v =>
+                            let f_st = v.style(ui.Style { font: fmt_font, color: .Some(t.text_muted) })
+                            zonda_ui.unbroken(mut v, "format", format_tag, fmt_font, f_st)
+                            v.row("export-job-state-$idx", ui.Box { w: .Hug, h: .Hug, align: .Center }) { mut v =>
+                                probe.name(mut v, "export-job-state-$idx")
+                                let s_st = v.style(ui.Style { font: state_font, color: .Some(state_color) })
+                                zonda_ui.unbroken(mut v, "state", state_label, state_font, s_st)
+                            }
+                        }
+                    }
+
+                    // Progress row: frame counter + optional Cancel button.
+                    v.row("progress-row", ui.Box { w: .Fill, h: .Fixed { pt: 24.0 }, align: .Center, justify: .SpaceBetween, gap: 8.0 }) { mut v =>
+                        let prog_font = kit.mono_tabular(10.5)
+                        let prog_room = if job.progress.is_terminal() { CONTENT_W } else { CONTENT_W - 80.0 }
+                        zonda_ui.line(mut v, "export-job-progress-$idx", progress_label, prog_font, t.text_secondary, prog_room)
+                        probe.name(mut v, "export-job-progress-$idx")
+                        if !job.progress.is_terminal() {
+                            quiet_button(mut v, "btn-cancel-export-job-$idx", cancel_label, t, Msg.CancelJob(job.job_id.clone()))
+                        }
+                    }
+
+                    // Progress bar (square Direction C, 360pt wide x 5pt tall).
+                    let track_st = v.style(ui.Style { bg: .Some(t.bg_input), radius: kit.RADIUS_SQUARE, corners: .Sharp })
+                    let fill_w = PROGRESS_TRACK_W * (pct.to_f32() / 100.0)
+                    v.row("export-job-bar-$idx", ui.Box { w: .Fixed { pt: PROGRESS_TRACK_W }, h: .Fixed { pt: 5.0 }, style: track_st }) { mut v =>
+                        probe.name(mut v, "export-job-bar-$idx")
+                        probe.note(mut v, .Role, "progressbar")
+                        if fill_w > 0.0 {
+                            let fill_st = v.style(ui.Style { bg: .Some(state_color), radius: kit.RADIUS_SQUARE, corners: .Sharp })
+                            v.rect("fill", ui.Box { w: .Fixed { pt: fill_w }, h: .Fill, style: fill_st })
+                        }
+                    }
+
+                    // Output file rows when Completed.
+                    if job.progress.state == .Completed {
+                        if project_dir_opt is .Some(pdir) {
+                            for path_idx in 0..job.output_paths.len() {
+                                let raw_output = job.output_paths[path_idx]
+                                let .Some(shown_path) = display_export_path(pdir, raw_output) else { continue }
+                                let path_key = if path_idx == 0 {
+                                    "export-job-output-path-$idx"
+                                } else {
+                                    "export-job-output-path-$idx-$path_idx"
+                                }
+                                let btn_key = if path_idx == 0 {
+                                    "btn-reveal-export-output-$idx"
+                                } else {
+                                    "btn-reveal-export-output-$idx-$path_idx"
+                                }
+                                v.row("out-$idx-$path_idx", ui.Box {
+                                    w: .Fill
+                                    h: .Fixed { pt: 26.0 }
+                                    align: .Center
+                                    justify: .SpaceBetween
+                                    gap: 8.0
+                                    style: v.style(ui.Style { pad: ui.Insets.xy(8.0, 0.0) })
+                                }) { mut v =>
+                                    let p_font = kit.mono_tabular(10.5)
+                                    let rev_w = v.measure_text(reveal_label, kit.sans(12.5, ui.FACE_REGULAR)) + 32.0
+                                    let path_room = std.num.max(CONTENT_W - 16.0 - rev_w, 80.0)
+                                    zonda_ui.line(mut v, path_key, shown_path, p_font, t.text_secondary, path_room)
+                                    probe.name(mut v, path_key)
+                                    quiet_button(mut v, btn_key, reveal_label, t, Msg.RevealPath(raw_output.clone()))
+                                }
+                            }
+                        }
+                    }
+
+                    // Error callout when Failed.
+                    if job.progress.state == .Failed && job.progress.error is .Some(err_msg) {
+                        kit.banner(mut v, "export-job-error-$idx", .Error, err_msg, t)
+                    }
+                }
+            }
+        }
+    }
+}
+
+priv fn quiet_button(mut v: ui.View<Msg>, key: str, label: str, t: kit.Theme, move msg: Msg) {
+    let look = zonda_ui.pressable(ui.Color.clear(), t.bg_surface_hover, t, ui.Insets.xy(12.0, 0.0))
+    zonda_ui.flat_button(mut v, key, label, ui.Box { w: .Hug, h: .Fixed { pt: 24.0 } }, look, kit.sans(12.5, ui.FACE_REGULAR), t.text_secondary, move msg)
+}
+
+/// Square Direction C checkbox matching Rust `Checkbox::new(checked).label(name).hide_label()`.
+/// Draws a crisp geometric checkmark without relying on font glyphs so it never renders tofu
+/// or injects text into the element tree.
+priv fn checkbox(mut v: ui.View<Msg>, key: str, label: str, checked: bool, t: kit.Theme, move msg: Msg) {
+    let bg = if checked { t.bg_surface_raised } else { t.bg_input }
+    let hover = t.bg_surface_hover
+    let border_col = if checked { t.border_strong } else { t.border_subtle }
+    let st = v.style(ui.Style {
+        bg: .Some(bg)
+        hover_bg: .Some(hover)
+        pressed_bg: .Some(bg)
+        border_w: 1.0
+        border: .Some(border_col)
+        hover_border: .Some(t.border_strong)
+        pressed_border: .Some(t.accent_amber)
+        radius: kit.RADIUS_SQUARE
+        corners: .Sharp
+    })
+    v.row(key, ui.Box { w: .Fixed { pt: 16.0 }, h: .Fixed { pt: 16.0 }, align: .Center, justify: .Center, style: st }) { mut v =>
+        v.on_click(move msg)
+        probe.name(mut v, key)
+        probe.note(mut v, .Role, "checkbox")
+        probe.note(mut v, .Label, label)
+        v.describe(if checked { ui.CHECKED } else { 0u8 }, "")
+        if checked {
+            checkmark(mut v, t.text_primary)
+        }
+    }
+}
+
+/// 9x7 geometric checkmark drawn from 1pt vertical strokes (same technique as `frame.blood`'s `triangle`).
+priv fn checkmark(mut v: ui.View<Msg>, color: ui.Color) {
+    let ink = v.style(ui.Style { bg: .Some(color) })
+    let ys: [f32; 9] = [3.5, 4.5, 5.5, 4.5, 3.5, 2.5, 1.5, 0.5, 0.0]
+    v.row("mark", ui.Box { w: .Fixed { pt: 9.0 }, h: .Fixed { pt: 7.5 } }) { mut v =>
+        v.decorative()
+        for i in 0u64..9 {
+            let top = ys[i]
+            v.col("c-$i", ui.Box { w: .Fixed { pt: 1.0 }, h: .Fill }) { mut v =>
+                if top > 0.0 { v.spacer("s", .Fixed { pt: 0.0 }, .Fixed { pt: top }) }
+                v.rect("p", ui.Box { w: .Fixed { pt: 1.0 }, h: .Fixed { pt: 1.6 }, style: ink })
+            }
+        }
+    }
+}

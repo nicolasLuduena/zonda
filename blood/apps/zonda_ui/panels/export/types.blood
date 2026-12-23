@@ -1,0 +1,547 @@
+/// Export drawer domain types, profile rules (PDF omitted per #212), progress helpers,
+/// and strict JSON wire codecs for `zondad` export job endpoints and WS events.
+namespace zonda_ui.panels.export
+
+/// Maximum tracked Export Jobs retained in the UI drawer state per open project.
+pub const MAX_TRACKED_EXPORT_JOBS: u64 = 64
+
+/// Coarse export compatibility kind derived from a Composition's body.
+@derive(Copy, Eq, Show)
+pub enum ExportTargetKind {
+    Static
+    Timed
+}
+
+pub fn ExportTargetKind.from_composition_kind(kind: zonda.doc.CompositionKind) -> ExportTargetKind {
+    match kind {
+        .Static { .. } => .Static,
+        .Timed { .. } => .Timed,
+    }
+}
+
+/// User-selectable export output profile displayed in the Studio Export drawer.
+/// PDF is intentionally omitted (#212); deliverables whose saved `zonda.json` format is `"pdf"`
+/// default to `Png` in the drawer without mutating the saved document.
+@derive(Copy, Eq, Show)
+pub enum ExportProfile {
+    Mp4H264Aac
+    Png
+    Jpg
+    Webp
+}
+
+pub fn ExportProfile.format(p: ExportProfile) -> zonda.doc.ExportFormat {
+    match p {
+        .Mp4H264Aac => .Mp4,
+        .Png => .Png,
+        .Jpg => .Jpg,
+        .Webp => .Webp,
+    }
+}
+
+/// Maps a document `ExportFormat` to its UI profile, returning `.None` for dropped formats (`Pdf`).
+pub fn ExportProfile.from_format(format: zonda.doc.ExportFormat) -> Option<ExportProfile> {
+    match format {
+        .Mp4 => .Some(.Mp4H264Aac),
+        .Png => .Some(.Png),
+        .Jpg => .Some(.Jpg),
+        .Webp => .Some(.Webp),
+        .Pdf => .None,
+    }
+}
+
+pub fn ExportProfile.is_compatible_with(p: ExportProfile, kind: ExportTargetKind) -> bool {
+    match (p, kind) {
+        (.Mp4H264Aac, .Timed) => true,
+        (.Png | .Jpg | .Webp, .Static) => true,
+        _ => false,
+    }
+}
+
+pub fn ExportProfile.profiles_for_kind(kind: ExportTargetKind) -> Vec<ExportProfile> {
+    match kind {
+        .Timed => [ExportProfile.Mp4H264Aac],
+        .Static => [ExportProfile.Png, .Jpg, .Webp],
+    }
+}
+
+pub fn ExportProfile.default_for_kind(kind: ExportTargetKind) -> ExportProfile {
+    match kind {
+        .Timed => .Mp4H264Aac,
+        .Static => .Png,
+    }
+}
+
+pub fn ExportProfile.label_key(p: ExportProfile) -> str {
+    match p {
+        .Mp4H264Aac => "export-profile-mp4-label",
+        .Png => "export-profile-png-label",
+        .Jpg => "export-profile-jpg-label",
+        .Webp => "export-profile-webp-label",
+    }
+}
+
+pub fn ExportProfile.description_key(p: ExportProfile) -> str {
+    match p {
+        .Mp4H264Aac => "export-profile-mp4-desc",
+        .Png => "export-profile-png-desc",
+        .Jpg => "export-profile-jpg-desc",
+        .Webp => "export-profile-webp-desc",
+    }
+}
+
+pub fn ExportProfile.element_key(p: ExportProfile) -> str {
+    match p {
+        .Mp4H264Aac => "export-profile-mp4",
+        .Png => "export-profile-png",
+        .Jpg => "export-profile-jpg",
+        .Webp => "export-profile-webp",
+    }
+}
+
+/// Returns the valid `ExportProfile` choices for a given `CompositionKind`.
+pub fn profiles_for_composition(kind: zonda.doc.CompositionKind) -> Vec<ExportProfile> {
+    ExportProfile.profiles_for_kind(ExportTargetKind.from_composition_kind(kind))
+}
+
+/// Sanitizes an arbitrary identifier into a stable element-key segment, matching
+/// `sanitize_key_segment` in `crates/zonda-ui/src/brand_presets.rs`.
+pub fn sanitize_key_segment(raw: str) -> str {
+    let out = ""
+    let prev_dot = false
+    for ch in raw.chars() {
+        let lower: u32 = if ch >= 65u32 && ch <= 90u32 { ch + 32u32 } else { ch }
+        let is_lower = lower >= 97u32 && lower <= 122u32
+        let is_digit = lower >= 48u32 && lower <= 57u32
+        if is_lower || is_digit || lower == 95u32 || lower == 45u32 {
+            if std.text.Char.check(lower) is .Some(c) { out.push_char(c) }
+            prev_dot = false
+        } else if lower == 46u32 {
+            if !prev_dot {
+                out.push(".")
+                prev_dot = true
+            }
+        } else {
+            out.push("-")
+            prev_dot = false
+        }
+    }
+    let start: u64 = 0
+    let end: u64 = out.len()
+    while start < end && out.byte(start) == '.' { start += 1 }
+    while end > start && out.byte(end - 1) == '.' { end -= 1 }
+    if start >= end { "pack" } else { "${out[start..end]}" }
+}
+
+/// Stable element key for a Deliverable focus row inside the Export drawer.
+pub fn deliverable_item_key(deliverable_id: str) -> str {
+    "export-deliverable-item-${sanitize_key_segment(deliverable_id)}"
+}
+
+/// Stable element key for a Deliverable selection checkbox inside the Export drawer.
+pub fn deliverable_check_key(deliverable_id: str) -> str {
+    "export-deliverable-check-${sanitize_key_segment(deliverable_id)}"
+}
+
+/// Lifecycle state of a tracked Zonda Export Job.
+@derive(Copy, Eq, Show)
+pub enum ExportJobState {
+    Queued
+    Running
+    Completed
+    Failed
+    Cancelled
+}
+
+pub fn ExportJobState.is_terminal(state: ExportJobState) -> bool {
+    state is .Completed | .Failed | .Cancelled
+}
+
+/// Fluent `.ftl` key for a tracked `ExportJobState` badge.
+pub fn export_job_state_key(state: ExportJobState) -> str {
+    match state {
+        .Queued => "export-state-queued",
+        .Running => "export-state-running",
+        .Completed => "export-state-completed",
+        .Failed => "export-state-failed",
+        .Cancelled => "export-state-cancelled",
+    }
+}
+
+/// Structured progress snapshot for a tracked Zonda Export Job.
+@derive(Eq, Show)
+pub struct ExportJobProgress {
+    pub current_frame: u64 = 0
+    pub total_frames: u64 = 0
+    pub state: ExportJobState = .Queued
+    pub error: Option<str> = .None
+}
+
+pub fn ExportJobProgress.is_terminal(p: ExportJobProgress) -> bool {
+    p.state.is_terminal()
+}
+
+/// Computes an integer progress percentage (`0..=100`) from an `ExportJobProgress` snapshot.
+pub fn progress_percent(progress: ExportJobProgress) -> u8 {
+    match progress.state {
+        .Completed => 100u8,
+        .Queued => 0u8,
+        .Running | .Failed | .Cancelled => {
+            if progress.total_frames == 0 { return 0u8 }
+            let clamped = std.num.min(progress.current_frame, progress.total_frames)
+            let pct = clamped.saturating_mul(100u64) / progress.total_frames
+            std.num.min(pct, 100u64).to_u8()
+        },
+    }
+}
+
+/// Wire snapshot of a tracked Export Job streamed by `zondad`.
+@derive(Eq, Show)
+pub struct ExportJobRecord {
+    pub job_id: str
+    pub project_dir: str
+    pub deliverable_id: str
+    pub deliverable_name: str
+    pub composition_id: str
+    pub format: zonda.doc.ExportFormat
+    pub progress: ExportJobProgress
+    pub output_paths: Vec<str> = []
+    pub created_at: str
+    pub updated_at: str
+}
+
+/// Outcome banner shown after attempting to reveal an exported output file.
+@derive(Eq, Show)
+pub enum RevealStatus {
+    Ready(str)
+    Failed(str)
+}
+
+pub fn RevealStatus.message(r: RevealStatus) -> str {
+    match r {
+        .Ready(msg) | .Failed(msg) => msg.clone(),
+    }
+}
+
+pub fn RevealStatus.is_failed(r: RevealStatus) -> bool {
+    r is .Failed(_)
+}
+
+// --- JSON wire codecs (`deny_unknown_fields` matching `crates/zonda-ui/src/daemon.rs`) ---
+
+priv fn parse_export_job_state(s: str) -> Result<ExportJobState, str> {
+    match s {
+        "queued" => .Ok(.Queued),
+        "running" => .Ok(.Running),
+        "completed" => .Ok(.Completed),
+        "failed" => .Ok(.Failed),
+        "cancelled" => .Ok(.Cancelled),
+        _ => .Err("unknown ExportJobState `$s`"),
+    }
+}
+
+priv fn parse_wire_export_format(s: str) -> Result<zonda.doc.ExportFormat, str> {
+    match s {
+        "png" => .Ok(.Png),
+        "jpg" => .Ok(.Jpg),
+        "webp" => .Ok(.Webp),
+        "pdf" => .Ok(.Pdf),
+        "mp4" => .Ok(.Mp4),
+        _ => .Err("unknown ExportFormat `$s`"),
+    }
+}
+
+priv fn decode_progress_cursor(cur: std.json.Cursor) -> Result<ExportJobProgress, str> {
+    let kind_res = try cur.kind()
+    let .Ok(k) = kind_res else { return .Err("malformed export job progress") }
+    if !(k is .Object) { return .Err("export job progress must be an object") }
+    let current_frame: Option<u64> = .None
+    let total_frames: Option<u64> = .None
+    let state: Option<ExportJobState> = .None
+    let error: Option<str> = .None
+    let seen_error = false
+    let iter = cur
+    loop {
+        let next_f = try iter.next_field()
+        let .Ok(opt_f) = next_f else { return .Err("malformed export job progress field") }
+        let .Some(f) = opt_f else { break }
+        if f.key_eq("current_frame") {
+            let v = try f.value.as_u64()
+            let .Ok(n) = v else { return .Err("progress.current_frame must be u64") }
+            current_frame = .Some(n)
+        } else if f.key_eq("total_frames") {
+            let v = try f.value.as_u64()
+            let .Ok(n) = v else { return .Err("progress.total_frames must be u64") }
+            total_frames = .Some(n)
+        } else if f.key_eq("state") {
+            let v = try f.value.as_str()
+            let .Ok(s) = v else { return .Err("progress.state must be string") }
+            match parse_export_job_state(s) {
+                .Ok(st) => state = .Some(st),
+                .Err(e) => return .Err(e),
+            }
+        } else if f.key_eq("error") {
+            if seen_error { return .Err("duplicate field `error` in progress") }
+            seen_error = true
+            let vk = try f.value.kind()
+            let .Ok(ek) = vk else { return .Err("invalid progress.error") }
+            if ek is .Null {
+                error = .None
+            } else {
+                let v = try f.value.as_str()
+                let .Ok(s) = v else { return .Err("progress.error must be string or null") }
+                error = .Some(s)
+            }
+        } else {
+            return .Err("unknown field in ExportJobProgress")
+        }
+    }
+    let .Some(cf) = current_frame else { return .Err("progress missing current_frame") }
+    let .Some(tf) = total_frames else { return .Err("progress missing total_frames") }
+    let .Some(st) = state else { return .Err("progress missing state") }
+    .Ok(ExportJobProgress { current_frame: cf, total_frames: tf, state: st, error })
+}
+
+priv fn decode_job_cursor(cur: std.json.Cursor) -> Result<ExportJobRecord, str> {
+    let kind_res = try cur.kind()
+    let .Ok(k) = kind_res else { return .Err("malformed ExportJobRecord") }
+    if !(k is .Object) { return .Err("ExportJobRecord must be an object") }
+    let job_id: Option<str> = .None
+    let project_dir: Option<str> = .None
+    let deliverable_id: Option<str> = .None
+    let deliverable_name: Option<str> = .None
+    let composition_id: Option<str> = .None
+    let format: Option<zonda.doc.ExportFormat> = .None
+    let progress: Option<ExportJobProgress> = .None
+    let output_paths: Vec<str> = []
+    let created_at: Option<str> = .None
+    let updated_at: Option<str> = .None
+    let iter = cur
+    loop {
+        let next_f = try iter.next_field()
+        let .Ok(opt_f) = next_f else { return .Err("malformed ExportJobRecord field") }
+        let .Some(f) = opt_f else { break }
+        if f.key_eq("job_id") {
+            let v = try f.value.as_str()
+            let .Ok(s) = v else { return .Err("job.job_id must be string") }
+            job_id = .Some(s)
+        } else if f.key_eq("project_dir") {
+            let v = try f.value.as_str()
+            let .Ok(s) = v else { return .Err("job.project_dir must be string") }
+            project_dir = .Some(s)
+        } else if f.key_eq("deliverable_id") {
+            let v = try f.value.as_str()
+            let .Ok(s) = v else { return .Err("job.deliverable_id must be string") }
+            deliverable_id = .Some(s)
+        } else if f.key_eq("deliverable_name") {
+            let v = try f.value.as_str()
+            let .Ok(s) = v else { return .Err("job.deliverable_name must be string") }
+            deliverable_name = .Some(s)
+        } else if f.key_eq("composition_id") {
+            let v = try f.value.as_str()
+            let .Ok(s) = v else { return .Err("job.composition_id must be string") }
+            composition_id = .Some(s)
+        } else if f.key_eq("format") {
+            let v = try f.value.as_str()
+            let .Ok(s) = v else { return .Err("job.format must be string") }
+            match parse_wire_export_format(s) {
+                .Ok(fmt) => format = .Some(fmt),
+                .Err(e) => return .Err(e),
+            }
+        } else if f.key_eq("progress") {
+            match decode_progress_cursor(f.value) {
+                .Ok(p) => progress = .Some(move p),
+                .Err(e) => return .Err(e),
+            }
+        } else if f.key_eq("output_paths") {
+            let ak = try f.value.kind()
+            let .Ok(arr_k) = ak else { return .Err("job.output_paths invalid") }
+            if !(arr_k is .Array) { return .Err("job.output_paths must be array") }
+            let arr = f.value
+            loop {
+                let ne = try arr.next_elem()
+                let .Ok(opt_e) = ne else { return .Err("malformed job.output_paths element") }
+                let .Some(el) = opt_e else { break }
+                let v = try el.as_str()
+                let .Ok(s) = v else { return .Err("job.output_paths entries must be strings") }
+                output_paths.push(move s)
+            }
+        } else if f.key_eq("created_at") {
+            let v = try f.value.as_str()
+            let .Ok(s) = v else { return .Err("job.created_at must be string") }
+            created_at = .Some(s)
+        } else if f.key_eq("updated_at") {
+            let v = try f.value.as_str()
+            let .Ok(s) = v else { return .Err("job.updated_at must be string") }
+            updated_at = .Some(s)
+        } else {
+            return .Err("unknown field in ExportJobRecord")
+        }
+    }
+    let .Some(jid) = job_id else { return .Err("ExportJobRecord missing job_id") }
+    let .Some(pdir) = project_dir else { return .Err("ExportJobRecord missing project_dir") }
+    let .Some(did) = deliverable_id else { return .Err("ExportJobRecord missing deliverable_id") }
+    let .Some(dname) = deliverable_name else { return .Err("ExportJobRecord missing deliverable_name") }
+    let .Some(cid) = composition_id else { return .Err("ExportJobRecord missing composition_id") }
+    let .Some(fmt) = format else { return .Err("ExportJobRecord missing format") }
+    let .Some(prog) = progress else { return .Err("ExportJobRecord missing progress") }
+    let .Some(cat) = created_at else { return .Err("ExportJobRecord missing created_at") }
+    let .Some(uat) = updated_at else { return .Err("ExportJobRecord missing updated_at") }
+    .Ok(ExportJobRecord {
+        job_id: move jid,
+        project_dir: move pdir,
+        deliverable_id: move did,
+        deliverable_name: move dname,
+        composition_id: move cid,
+        format: fmt,
+        progress: move prog,
+        output_paths: move output_paths,
+        created_at: move cat,
+        updated_at: move uat,
+    })
+}
+
+pub fn decode_export_job_record(json: str) -> Result<ExportJobRecord, str> {
+    decode_job_cursor(std.json.Cursor.new(json))
+}
+
+/// Decodes `POST /v1/exports/start` or `/v1/exports/get` response: `{"project_dir", "job"}`.
+pub fn decode_export_job_envelope(json: str) -> Result<(str, ExportJobRecord), str> {
+    let cur = std.json.Cursor.new(json)
+    let kr = try cur.kind()
+    let .Ok(k) = kr else { return .Err("malformed export job envelope") }
+    if !(k is .Object) { return .Err("export job envelope must be an object") }
+    let project_dir: Option<str> = .None
+    let job: Option<ExportJobRecord> = .None
+    let iter = cur
+    loop {
+        let nf = try iter.next_field()
+        let .Ok(opt_f) = nf else { return .Err("malformed export job envelope field") }
+        let .Some(f) = opt_f else { break }
+        if f.key_eq("project_dir") {
+            let v = try f.value.as_str()
+            let .Ok(s) = v else { return .Err("envelope.project_dir must be string") }
+            project_dir = .Some(s)
+        } else if f.key_eq("job") {
+            match decode_job_cursor(f.value) {
+                .Ok(rec) => job = .Some(move rec),
+                .Err(e) => return .Err(e),
+            }
+        } else {
+            return .Err("unknown field in ExportJobEnvelope")
+        }
+    }
+    let .Some(pdir) = project_dir else { return .Err("ExportJobEnvelope missing project_dir") }
+    let .Some(rec) = job else { return .Err("ExportJobEnvelope missing job") }
+    .Ok((move pdir, move rec))
+}
+
+/// Decodes `POST /v1/exports/list` response: `{"project_dir", "jobs"}`.
+pub fn decode_export_job_list_envelope(json: str) -> Result<(str, Vec<ExportJobRecord>), str> {
+    let cur = std.json.Cursor.new(json)
+    let kr = try cur.kind()
+    let .Ok(k) = kr else { return .Err("malformed export job list envelope") }
+    if !(k is .Object) { return .Err("export job list envelope must be an object") }
+    let project_dir: Option<str> = .None
+    let jobs: Option<Vec<ExportJobRecord>> = .None
+    let iter = cur
+    loop {
+        let nf = try iter.next_field()
+        let .Ok(opt_f) = nf else { return .Err("malformed export job list envelope field") }
+        let .Some(f) = opt_f else { break }
+        if f.key_eq("project_dir") {
+            let v = try f.value.as_str()
+            let .Ok(s) = v else { return .Err("list_envelope.project_dir must be string") }
+            project_dir = .Some(s)
+        } else if f.key_eq("jobs") {
+            let ak = try f.value.kind()
+            let .Ok(arr_k) = ak else { return .Err("list_envelope.jobs invalid") }
+            if !(arr_k is .Array) { return .Err("list_envelope.jobs must be array") }
+            let list: Vec<ExportJobRecord> = []
+            let arr = f.value
+            loop {
+                let ne = try arr.next_elem()
+                let .Ok(opt_e) = ne else { return .Err("malformed jobs element") }
+                let .Some(el) = opt_e else { break }
+                match decode_job_cursor(el) {
+                    .Ok(rec) => list.push(move rec),
+                    .Err(e) => return .Err(e),
+                }
+            }
+            jobs = .Some(move list)
+        } else {
+            return .Err("unknown field in ExportJobListEnvelope")
+        }
+    }
+    let .Some(pdir) = project_dir else { return .Err("ExportJobListEnvelope missing project_dir") }
+    let .Some(list) = jobs else { return .Err("ExportJobListEnvelope missing jobs") }
+    .Ok((move pdir, move list))
+}
+
+/// Decodes `POST /v1/exports/cancel` response: `{"project_dir", "job_id", "cancelled", "job"}`.
+pub fn decode_export_cancel_envelope(json: str) -> Result<(str, ExportJobRecord), str> {
+    let cur = std.json.Cursor.new(json)
+    let kr = try cur.kind()
+    let .Ok(k) = kr else { return .Err("malformed export cancel envelope") }
+    if !(k is .Object) { return .Err("export cancel envelope must be an object") }
+    let project_dir: Option<str> = .None
+    let job_id: Option<str> = .None
+    let cancelled: Option<bool> = .None
+    let job: Option<ExportJobRecord> = .None
+    let iter = cur
+    loop {
+        let nf = try iter.next_field()
+        let .Ok(opt_f) = nf else { return .Err("malformed export cancel envelope field") }
+        let .Some(f) = opt_f else { break }
+        if f.key_eq("project_dir") {
+            let v = try f.value.as_str()
+            let .Ok(s) = v else { return .Err("cancel_envelope.project_dir must be string") }
+            project_dir = .Some(s)
+        } else if f.key_eq("job_id") {
+            let v = try f.value.as_str()
+            let .Ok(s) = v else { return .Err("cancel_envelope.job_id must be string") }
+            job_id = .Some(s)
+        } else if f.key_eq("cancelled") {
+            let v = try f.value.as_bool()
+            let .Ok(b) = v else { return .Err("cancel_envelope.cancelled must be bool") }
+            cancelled = .Some(b)
+        } else if f.key_eq("job") {
+            match decode_job_cursor(f.value) {
+                .Ok(rec) => job = .Some(move rec),
+                .Err(e) => return .Err(e),
+            }
+        } else {
+            return .Err("unknown field in ExportCancelEnvelope")
+        }
+    }
+    let .Some(pdir) = project_dir else { return .Err("ExportCancelEnvelope missing project_dir") }
+    let .Some(_) = job_id else { return .Err("ExportCancelEnvelope missing job_id") }
+    let .Some(_) = cancelled else { return .Err("ExportCancelEnvelope missing cancelled") }
+    let .Some(rec) = job else { return .Err("ExportCancelEnvelope missing job") }
+    .Ok((move pdir, move rec))
+}
+
+pub fn encode_list_exports_body(project_dir: str) -> str {
+    "{\"project_dir\":${zonda_ui.json_text(project_dir)}}"
+}
+
+pub fn encode_start_export_body(
+    project_dir: str,
+    deliverable_id: str,
+    format: Option<zonda.doc.ExportFormat>,
+    output_name: Option<str> = .None,
+) -> str {
+    let out = "{\"project_dir\":${zonda_ui.json_text(project_dir)},\"deliverable_id\":${zonda_ui.json_text(deliverable_id)}"
+    if format is .Some(f) {
+        out.push(",\"format\":${zonda_ui.json_text(f.extension())}")
+    }
+    if output_name is .Some(name) {
+        out.push(",\"output_name\":${zonda_ui.json_text(name)}")
+    }
+    out.push("}")
+    out
+}
+
+pub fn encode_cancel_export_body(project_dir: str, job_id: str) -> str {
+    "{\"project_dir\":${zonda_ui.json_text(project_dir)},\"job_id\":${zonda_ui.json_text(job_id)}}"
+}
