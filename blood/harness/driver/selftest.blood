@@ -1,0 +1,103 @@
+// Proves that the harness can fail: damages side b in every way it is meant to notice and checks
+// that each one is reported, for the right reason, and that harmless differences are not.
+namespace zonda.compare
+
+/// Damage to what a program says, or done while reopening, rather than to the files of side b.
+pub fn is_answer_tamper(kind: str) -> bool {
+    match kind {
+        "stdout" | "stderr" | "exit" | "reply" | "reopen" => true,
+        _ => false,
+    }
+}
+
+pub struct Damage {
+    pub kind: str
+    pub scenario: str
+    /// Part of the report it must cause; empty when it must cause none.
+    pub report: str
+}
+
+pub fn damages() -> Vec<Damage> {
+    [
+        Damage { kind: "stdout", scenario: "cli", report: "project new Harness" },
+        Damage { kind: "stderr", scenario: "cli", report: "project new Harness" },
+        Damage { kind: "exit", scenario: "cli", report: "exit 1" },
+        Damage { kind: "reply", scenario: "engine", report: "engine.init" },
+        Damage { kind: "reopen", scenario: "engine", report: "side b opening what side a wrote" },
+        Damage { kind: "json_value", scenario: "engine", report: "file project/zonda.json" },
+        Damage { kind: "json_key_order", scenario: "engine", report: "file project/zonda.json" },
+        Damage { kind: "json_last_newline", scenario: "engine", report: "file project/zonda.json" },
+        Damage { kind: "undo_history", scenario: "engine", report: "file project/.zonda/undo_history.json" },
+        Damage { kind: "db_label", scenario: "engine", report: "file project/.zonda/history.db" },
+        Damage { kind: "db_row_missing", scenario: "engine", report: "file project/.zonda/history.db" },
+        Damage { kind: "db_schema", scenario: "engine", report: "CREATE INDEX extra" },
+        Damage { kind: "db_wrong_size", scenario: "engine", report: "size of payload_compressed" },
+        Damage { kind: "db_payload", scenario: "engine", report: "file project/.zonda/history.db" },
+        Damage { kind: "db_wal", scenario: "engine", report: "journal_format" },
+        Damage { kind: "file_mode", scenario: "engine", report: "6⟪here⟫00" },
+        Damage { kind: "file_extra", scenario: "cli", report: "file project/assets/extra.txt" },
+        Damage { kind: "file_missing", scenario: "cli", report: "(no such file)" },
+        Damage { kind: "png_pixel", scenario: "cli", report: "\"differing_pixels\":1" },
+        Damage { kind: "png_chunk", scenario: "cli", report: "tEXt" },
+        Damage { kind: "equal_db", scenario: "engine", report: "" },
+        Damage { kind: "equal_png", scenario: "cli", report: "" },
+    ]
+}
+
+/// What side b said, damaged when `kind` is that sort of damage and fits.
+pub fn tampered(said: str, kind: str) -> str {
+    match kind {
+        "stdout" => said.replace("\nstderr:", "!\nstderr:"),
+        "stderr" => if said.starts_with("exit") { "$said!" } else { said.clone() },
+        "exit" => said.replace("exit 0", "exit 1"),
+        "reply" => said.replace("\"title", "\"titel"),
+        _ => said.clone(),
+    }
+}
+
+/// Damages the project of side b with the oracle's `files.tamper`.
+pub fn damage(mut eyes: Side, root: str, kind: str) needs { std.sys.Process, std.sys.Fs, std.sys.Clock } fails { std.sys.IoError, Broken } {
+    let said = eyes.ask("{\"id\":0,\"op\":\"files.tamper\",\"args\":{\"dir\":\"$root/project\",\"kind\":\"$kind\"}}")?.why()
+    if !said.contains("\"ok\":") { fail .Because("tampering with $kind: $said") }
+}
+
+/// A program that never gives a usable answer, as side b of ten plain cases.
+priv struct BadProgram {
+    command: Vec<str>
+    report: str
+}
+
+/// Returns how many checks failed.
+pub fn selftest(s: Settings) -> u64 needs { std.sys.Process, std.sys.Fs, std.sys.Clock, std.sys.Stdio } fails { std.sys.IoError, std.Malformed, Broken } {
+    let failed: u64 = 0
+    for d in damages() {
+        let result = run_named(d.scenario, s, d.kind)?
+        let right = match result.failure {
+            .Some(report) => d.report != "" && report.contains(d.report),
+            .None => d.report == "",
+        }
+        if !right { failed += 1 }
+        let expected = if d.report == "" { "must not be reported" } else { "must be reported" }
+        say("${if right { "ok    " } else { "FAILED" }} ${d.kind}: $expected\n")?
+        if !right { say(result.failure ?? "  nothing was reported\n")? }
+    }
+    let cases = [Case { title: "selftest", args: "{\"a\":${i + 1}}", replay: "--selftest" } for i in 0..10]
+    for bad in [
+        BadProgram { command: ["/usr/bin/false"], report: "ended without an answer" },
+        BadProgram { command: ["/usr/bin/sleep", "1000"], report: "no answer within" },
+        BadProgram { command: ["/usr/bin/cat"], report: "" },
+        BadProgram { command: ["/usr/bin/yes", "{\"id\":0,\"ok\":0}"], report: "" },
+    ] {
+        let a = Side.start("a", [s.oracle.clone()], "${s.work}/a.log", s.timeout_ns)?
+        defer Side.stop(move a)
+        let b = Side.start("b", bad.command, "${s.work}/b.log", 300_000_000)?
+        defer Side.stop(move b)
+        let tally = Tally.new("time.new", .RustBlood)
+        let answers = ask_both(mut a, mut b, ["{\"id\":0,\"op\":\"time.new\",\"args\":{\"a\":1}}"])?
+        run_cases(mut a, mut b, cases, mut tally, s.work, false)?
+        let right = tally.mismatches > 0 && tally.ok == 0 && answers.1[0].why().contains(bad.report)
+        if !right { failed += 1 }
+        say("${if right { "ok    " } else { "FAILED" }} side b is `${std.text.join(bad.command, " ")}`: must be reported\n")?
+    }
+    failed
+}

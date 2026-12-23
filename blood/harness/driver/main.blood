@@ -1,0 +1,217 @@
+// The command line, the order of the work and the exit code. Started by `../run`, which builds the
+// programs and names them in the environment.
+namespace zonda.compare
+
+/// Compare the Rust and the Blood version of Zonda.
+@derive(cli.Command)
+pub struct Run {
+    @cli.Command(value_name: "N", default: "1", help: "seed of the generated cases")
+    seed: u64
+    @cli.Command(value_name: "N", default: "120000", help: "how many cases to generate, over all operations")
+    cases: u64
+    @cli.Command(value_name: "NAME", help: "only this operation")
+    op: Option<str>
+    @cli.Command(value_name: "N", help: "only this generated case of --op")
+    index: Option<u64>
+    @cli.Command(value_name: "JSON", help: "one case of --op with these arguments")
+    args: Option<str>
+    @cli.Command(value_name: "NAME", help: "only this committed case")
+    case: Option<str>
+    @cli.Command(value_name: "NAME", help: "only this scenario")
+    scenario: Option<str>
+    @cli.Command(value_name: "KIND", help: "damage side b of --scenario, to see the report")
+    tamper: Option<str>
+    @cli.Command(help: "check that the harness notices every kind of damage")
+    selftest: bool
+    @cli.Command(value_name: "MS", default: "10000", help: "how long one answer may take")
+    timeout_ms: u64
+}
+
+pub struct Settings {
+    pub oracle: str
+    pub subject: str
+    pub world: World
+    /// `blood/harness`
+    pub harness: str
+    pub work: str
+    pub timeout_ns: u64
+}
+
+/// The harness itself can't do its work: exit code 2, never to be read as a difference.
+pub enum Broken { Because(str) }
+
+pub fn say(text: str) needs { std.sys.Stdio } fails { std.sys.IoError } {
+    std.sys.Stdio.write_out(text)?
+}
+
+pub fn main() -> u8 needs { std.sys.Env, std.sys.Process, std.sys.Fs, std.sys.Clock, std.sys.Stdio } {
+    try {
+        let options = cli.parse<Run>(std.os.args())?
+        let s = settings(options)?
+        std.sys.Process.ignore_sigpipe()
+        run(options, s)?
+    } catch {
+        std.sys.IoError { kind, path } => broken("${std.text.show(kind)} at $path"),
+        std.Malformed => broken("a file is not UTF-8"),
+        Broken.Because(why) => broken(why),
+        usage => {
+            let _ = cli.report(usage)
+            2
+        },
+    }
+}
+
+priv fn broken(why: str) -> u8 needs { std.sys.Stdio } {
+    std.sys.Stdio.eprintln("harness error: $why")
+    2
+}
+
+priv fn settings(o: Run) -> Settings needs { std.sys.Env } fails { Broken } {
+    let work = variable("ZH_WORK")?
+    Settings {
+        oracle: variable("ZH_ORACLE")?,
+        subject: variable("ZH_SUBJECT")?,
+        world: World {
+            a: rust_programs()?,
+            // The Blood `zonda` goes here once a scenario is ported.
+            b: rust_programs()?,
+            clock: variable("ZH_CLOCK")?,
+            fixtures: variable("ZH_FIXTURES")?,
+            folder: "$work/scenario",
+        },
+        harness: variable("ZH_HOME")?,
+        work,
+        timeout_ns: o.timeout_ms * 1_000_000,
+    }
+}
+
+priv fn rust_programs() -> Programs needs { std.sys.Env } fails { Broken } {
+    Programs { zonda: variable("ZH_CLI")?, zondad: variable("ZH_DAEMON")? }
+}
+
+priv fn variable(name: str) -> str needs { std.sys.Env } fails { Broken } {
+    let .Some(value) = std.sys.Env.var_non_empty(name) else { fail .Because("$name is not set; start blood/harness/run") }
+    value
+}
+
+/// Exit code: 0 all equal, 1 a difference, 2 nothing was compared.
+priv fn run(o: Run, s: Settings) -> u8 needs { std.sys.Process, std.sys.Fs, std.sys.Clock, std.sys.Stdio } fails { std.sys.IoError, std.Malformed, Broken } {
+    if o.selftest {
+        let failed = selftest(s)?
+        say(if failed == 0 { "selftest passed\n" } else { "$failed selftest checks FAILED\n" })?
+        return if failed == 0 { 0 } else { 1 }
+    }
+    let start = std.sys.Clock.now()
+    let compared: u64 = 0
+    let failures: u64 = 0
+    if o.scenario is .None {
+        say("seed ${o.seed}\n")?
+        for t in run_ops(o, s)? {
+            compared += t.cases
+            failures += t.failures()
+        }
+    }
+    if o.op is .None && o.case is .None {
+        for file in std.sys.Fs.list("${s.harness}/scenarios")? {
+            if !file.name.ends_with(".json") { continue }
+            let name = file.name.replace(".json", "")
+            if o.scenario is .Some(only) && only != name { continue }
+            let result = run_named(name, s, o.tamper ?? "")?
+            compared += result.steps
+            if result.failure is .Some(why) {
+                failures += 1
+                say(why)?
+            }
+            say(result.line(name))?
+        }
+    }
+    let ms = (std.sys.Clock.now() - start) / 1_000_000
+    say("$compared comparisons, $failures failures, $ms ms\n")?
+    if failures > 0 { 1 } else if compared == 0 { broken("no case matched, so nothing was compared") } else { 0 }
+}
+
+/// Runs a scenario of `../scenarios` in a fresh folder with fresh programs.
+pub fn run_named(name: str, s: Settings, tamper: str) -> Outcomes needs { std.sys.Process, std.sys.Fs, std.sys.Clock } fails { std.sys.IoError, std.Malformed, Broken } {
+    let file = "${s.harness}/scenarios/$name.json"
+    let text = std.sys.Fs.read_text(file)?
+    let scenario = try { std.json.decode<Scenario>(text)? } catch {
+        bad => fail .Because("$file: ${bad.format_in(text)}"),
+    }
+    let a = Side.start("a", [s.oracle.clone()], "${s.work}/a.log", s.timeout_ns)?
+    defer Side.stop(move a)
+    let b = Side.start("b", [if scenario.ported { s.subject.clone() } else { s.oracle.clone() }], "${s.work}/b.log", s.timeout_ns)?
+    defer Side.stop(move b)
+    let eyes = Side.start("eyes", [s.oracle.clone()], "${s.work}/eyes.log", s.timeout_ns)?
+    defer Side.stop(move eyes)
+    // Also when the harness itself breaks off: a daemon must never outlive its scenario.
+    defer stop_daemons(s.world)?
+    run_scenario(name, scenario, s.world, tamper, mut a, mut b, mut eyes)?
+}
+
+/// Runs the committed and the generated cases of every selected operation.
+priv fn run_ops(o: Run, s: Settings) -> Vec<Tally> needs { std.sys.Process, std.sys.Fs, std.sys.Clock, std.sys.Stdio } fails { std.sys.IoError, std.Malformed, Broken } {
+    let rust = Side.start("rust", [s.oracle.clone()], "${s.work}/rust.log", s.timeout_ns)?
+    defer Side.stop(move rust)
+    let again = Side.start("rust b", [s.oracle.clone()], "${s.work}/rust-b.log", s.timeout_ns)?
+    defer Side.stop(move again)
+    let blood = Side.start("blood", [s.subject.clone()], "${s.work}/blood.log", s.timeout_ns)?
+    defer Side.stop(move blood)
+    let all = committed("${s.harness}/cases")?
+    let project = std.sys.Fs.read_text("${s.harness}/cases/base_project.json")?.trim()
+    let known = ops()
+    for c in all { if !known.any(|op| op.name == c.op) { fail .Because("case ${c.name}: unknown operation ${c.op}") } }
+    let shares: u64 = 0
+    for op in known { shares += op.share }
+    let tallies: Vec<Tally> = []
+    for op in known {
+        if o.op is .Some(only) && only != op.name { continue }
+        let tally = Tally.new(op.name, if op.ported { .RustBlood } else { .RustRust })
+        let cases = [Case { title: "${op.name}, committed case ${c.name}", args: std.json.encode(c.args), replay: "--case ${c.name}" } for c in all if c.op == op.name && o.wants_case(c.name)]
+        let generated = o.generated(op, shares)
+        for index in generated.0..generated.1 {
+            cases.push(Case {
+                title: "${op.name}, generated case $index of seed ${o.seed}",
+                args: generate(op.name, o.seed, index, project),
+                replay: "--op ${op.name} --seed ${o.seed} --index $index",
+            })
+        }
+        if o.args is .Some(args) {
+            if o.op is .None { fail .Because("--args needs --op") }
+            cases = [Case { title: "${op.name}, given arguments", args: args.clone(), replay: "--op ${op.name} --args '$args'" }]
+        }
+        if cases.is_empty() { continue }
+        if op.ported {
+            run_cases(mut rust, mut blood, cases, mut tally, s.work, true)?
+        } else {
+            run_cases(mut rust, mut again, cases, mut tally, s.work, true)?
+            let said = blood.ask("{\"id\":0,\"op\":\"${op.name}\",\"args\":{}}")?.why()
+            if !said.contains("unknown op") {
+                tally.notes.push("the Blood side answers it now: mark it as ported in ops.blood")
+            }
+        }
+        // A generator that only ever reaches errors compares nothing worth comparing.
+        if cases.len() >= 100 && tally.ok == 0 && op.name != "time.error" {
+            tally.notes.push("not one generated case succeeded: fix the generator")
+        }
+        if o.shows_answers() { say("  both    ${rust.ask("{\"id\":0,\"op\":\"${op.name}\",\"args\":${cases[0].args}}")?.why()}\n")? }
+        say("${tally.line()}\n")?
+        for note in tally.notes { say("FAILED ${op.name}: $note\n")? }
+        tallies.push(tally)
+    }
+    tallies
+}
+
+/// Whether the user asked for one single case.
+priv fn Run.shows_answers(o: Run) -> bool { o.args is .Some(_) || o.index is .Some(_) || o.case is .Some(_) }
+
+priv fn Run.wants_case(o: Run, name: str) -> bool {
+    if o.case is .Some(only) { only == name } else { o.index is .None && o.args is .None }
+}
+
+/// The range of generated cases to run for `op`.
+priv fn Run.generated(o: Run, op: Op, shares: u64) -> (u64, u64) {
+    if o.case is .Some(_) || o.args is .Some(_) { return (0, 0) }
+    if o.index is .Some(index) { return (index, index + 1) }
+    // With --op, every case goes to that operation.
+    (0, if op.share == 0 { 0 } else if o.op is .Some(_) { o.cases } else { o.cases * op.share / shares })
+}

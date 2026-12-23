@@ -1,0 +1,141 @@
+// Seam 2 and plain functions: one request to each side, one line back from each.
+namespace zonda.compare
+
+/// Cases asked between two looks at how it is going.
+const CHUNK: u64 = 4096
+/// An operation stops after the chunk in which it reaches this many mismatches.
+const ENOUGH: u64 = 5
+
+@derive(std.Json)
+@std.Json(deny_unknown_fields)
+pub struct Committed {
+    name: str
+    op: str
+    args: std.json.Value
+}
+
+pub struct Case {
+    pub title: str
+    pub args: str
+    pub replay: str
+}
+
+pub struct Tally {
+    pub op: str
+    pub pairing: Pairing
+    pub cases: u64 = 0
+    pub ok: u64 = 0
+    pub mismatches: u64 = 0
+    /// How often each error variant came back, and how often each normalisation was needed.
+    pub errors: Map<str, u64>
+    pub rules: Map<str, u64>
+    /// Failures of the operation as a whole.
+    pub notes: Vec<str>
+}
+
+pub fn Tally.new(op: str, pairing: Pairing) -> Tally {
+    Tally { op: op.clone(), pairing, errors: Map.new(), rules: Map.new(), notes: [] }
+}
+
+pub fn Tally.failures(t: Tally) -> u64 { t.mismatches + t.notes.len() }
+
+pub fn Tally.line(t: Tally) -> str {
+    let out = "  ${t.op}: ${t.pairing.show()}, ${t.cases} cases, ${t.ok} ok"
+    t.errors.for_each(|kind, n| out.push(", $n $kind"))
+    if t.rules.len() > 0 {
+        out.push("; equal only after")
+        t.rules.for_each(|rule, n| out.push(" [$rule] in $n"))
+    }
+    if t.failures() > 0 { out.push("; ${t.failures()} FAILED") }
+    out
+}
+
+/// Reads every `*.jsonl` file of `folder`, in name order.
+pub fn committed(folder: str) -> Vec<Committed> needs { std.sys.Fs } fails { std.sys.IoError, std.Malformed, Broken } {
+    let files = [entry.name.clone() for entry in std.sys.Fs.list(folder)? if entry.name.ends_with(".jsonl")]
+    files.sort()
+    let all: Vec<Committed> = []
+    let names: Set<str> = Set.new()
+    for file in files {
+        for line in std.sys.Fs.read_text("$folder/$file")?.lines() {
+            if line.trim().is_empty() { continue }
+            let case = try { std.json.decode<Committed>(line)? } catch {
+                bad => fail Broken.Because("$file: ${bad.format()} in $line"),
+            }
+            if !names.insert(case.name.clone()) { fail Broken.Because("$file: two cases are called ${case.name}") }
+            all.push(move case)
+        }
+    }
+    all
+}
+
+/// Asks both programs everything and, unless told not to, prints the first few differences.
+pub fn run_cases(mut a: Side, mut b: Side, cases: Vec<Case>, mut tally: Tally, folder: str, print: bool) needs { std.sys.Process, std.sys.Fs, std.sys.Clock, std.sys.Stdio } fails { std.sys.IoError } {
+    let from: u64 = 0
+    while from < cases.len() && tally.mismatches < ENOUGH {
+        let to = std.num.min(from + CHUNK, cases.len())
+        let requests = ["{\"id\":$i,\"op\":\"${tally.op}\",\"args\":${cases[i].args}}" for i in from..to]
+        let (from_a, from_b) = ask_both(mut a, mut b, requests)?
+        for i in from..to {
+            if from_a[i - from] is .Skipped || from_b[i - from] is .Skipped { continue }
+            tally.check(i, cases[i], from_a[i - from], from_b[i - from], folder, print)?
+        }
+        from = to
+    }
+}
+
+priv fn Tally.check(mut t: Tally, id: u64, case: Case, a: Reply, b: Reply, folder: str, print: bool) needs { std.sys.Fs, std.sys.Stdio } fails { std.sys.IoError } {
+    t.cases += 1
+    let (text_a, text_b) = (a.why(), b.why())
+    let verdict = judge(Said { text: text_a.clone(), root: "" }, Said { text: text_b.clone(), root: "" })
+    if verdict.same { for rule in verdict.rules { bump(mut t.rules, rule) } }
+    let outcome = Outcome.of(a, id)
+    // The same crash, hang or refusal on both sides proves nothing, so it counts as a failure.
+    if verdict.same && !(outcome is .Unusable) {
+        match outcome {
+            .Err(kind) => bump(mut t.errors, kind),
+            _ => { t.ok += 1 },
+        }
+        return ()
+    }
+    t.mismatches += 1
+    if !print || t.mismatches > ENOUGH { return () }
+    let d = Difference { title: case.title.clone(), case: case.args.clone(), a: text_a, b: text_b, verdict: move verdict, replay: case.replay.clone() }
+    say(d.text(t.pairing, folder, "${t.op}-${t.mismatches}")?)?
+}
+
+pub fn bump(mut counts: Map<str, u64>, key: str) {
+    counts.insert(key.clone(), (counts.lookup(key) ?? 0) + 1)
+}
+
+pub enum Outcome {
+    Ok
+    Err(str)
+    /// A crash, a hang, `bad_request`, or a line that breaks the protocol.
+    Unusable
+}
+
+pub fn Outcome.of(r: Reply, id: u64) -> Outcome {
+    let .Line(line) = r else { return .Unusable }
+    let head = "{\"id\":$id,"
+    if !line.starts_with(head) { return .Unusable }
+    let rest: view str = line[head.len()..]
+    if rest.starts_with("\"ok\":") { return .Ok }
+    let error = "\"err\":{\"kind\":\""
+    if !rest.starts_with(error) { return .Unusable }
+    let kind: view str = rest[error.len()..]
+    match find(kind, "\"", 0) {
+        .Some(end) => .Err("${kind[..end]}"),
+        .None => .Unusable,
+    }
+}
+
+test "only a well-formed answer to this very request is usable" {
+    assert Outcome.of(.Line("{\"id\":3,\"ok\":1}"), 3) is .Ok
+    assert Outcome.of(.Line("{\"id\":3,\"ok\":1}"), 4) is .Unusable
+    assert Outcome.of(.Line("{\"id\":3,\"bad_request\":\"unknown op\"}"), 3) is .Unusable
+    assert Outcome.of(.Line("{\"id\":3,\"op\":\"time.new\"}"), 3) is .Unusable
+    assert Outcome.of(.Crashed(""), 3) is .Unusable
+    let .Err(kind) = Outcome.of(.Line("{\"id\":3,\"err\":{\"kind\":\"Overflow\",\"message\":\"\"}}"), 3) else { assert false; return () }
+    assert kind == "Overflow"
+}

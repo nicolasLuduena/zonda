@@ -1,0 +1,89 @@
+// Integers that break integer code: the ends of `i64`, the places where a product or a sum first
+// overflows, halves that round, and plain values between them.
+namespace zonda.compare
+
+/// Ticks in one second. Written out, because the driver must not lean on the code it judges.
+const TPS: i64 = 705_600_000
+/// 2^64 - 1 is `3 * 5 * 17 * 257 * 641 * 65537 * 6700417`, twice `i64.MAX` plus one: a time base
+/// that halves it lands exactly between the last tick that fits and the first that doesn't.
+const HALF_PAST_MAX: [i64; 6] = [3, 5, 15, 17, 257, 641]
+const TIME_BASES: [i64; 8] = [1, 1000, 1001, 15_360, 24_000, 30_000, 48_000, 90_000]
+
+/// A small step to either side of an interesting value.
+priv fn step(mut r: std.rand.Rng) -> i64 { r.range_i64(-2, 3) }
+
+pub fn any_int(mut r: std.rand.Rng) -> i64 {
+    match r.below(10) {
+        0 | 1 => step(mut r),
+        2 => std.i64.MAX.saturating_add(step(mut r)),
+        3 => std.i64.MIN.saturating_add(step(mut r)),
+        4 => TPS.wrapping_mul(r.range_i64(-1000, 1001)) + step(mut r),
+        5 => near_limit(mut r, TPS),
+        6 => (1u64 << r.below(63)).cast_signed().saturating_add(step(mut r)) * sign(mut r),
+        7 => r.range_i64(-1_000_000, 1_000_001),
+        // Any bit length is as likely as any other.
+        _ => (r.next() >> (r.below(63) + 1)).cast_signed() * sign(mut r),
+    }
+}
+
+priv fn sign(mut r: std.rand.Rng) -> i64 { if r.below(2) == 0 { 1 } else { -1 } }
+
+/// Mostly values whose product with `factor` just fits an `i64`, or just doesn't.
+pub fn near_limit(mut r: std.rand.Rng, factor: i64) -> i64 {
+    match r.below(4) {
+        0 => std.i64.MAX / factor + step(mut r),
+        1 => std.i64.MIN / factor + step(mut r),
+        _ => any_int_flat(mut r),
+    }
+}
+
+priv fn any_int_flat(mut r: std.rand.Rng) -> i64 { (r.next() >> (r.below(63) + 1)).cast_signed() * sign(mut r) }
+
+/// A second operand; half the time one that puts the result of `op` next to an end of `i64`.
+pub fn partner(mut r: std.rand.Rng, op: str, a: i64) -> i64 {
+    if r.below(2) == 0 { return any_int(mut r) }
+    let end = if r.below(2) == 0 { std.i64.MAX } else { std.i64.MIN }
+    let exact = match op {
+        "time.checked_add" => end.saturating_sub(a),
+        "time.checked_sub" => a.saturating_sub(end),
+        "time.checked_mul" => if a == 0 || a == -1 { end } else { end / a },
+        "time.checked_div" => r.range_i64(-12, 13),
+        _ => a,
+    }
+    exact.saturating_add(step(mut r))
+}
+
+pub fn from_time_base(mut r: std.rand.Rng) -> str {
+    let (pts, num, den): (i64, i64, i64) = match r.below(6) {
+        // Real codec time bases.
+        0 => (any_int(mut r), 1, TIME_BASES[r.below(8)]),
+        // Exact halves and their neighbours: one unit is `1 / k` ticks.
+        1 | 2 => (r.range_i64(-1000, 1001), sign(mut r), (TPS * r.range_i64(2, 13) + step(mut r) / 2) * sign(mut r)),
+        // The result is `pts * num / 2` ticks, next to an end of `i64`.
+        3 => {
+            let num = HALF_PAST_MAX[r.below(6)]
+            ((std.u64.MAX / num.to_u64()).cast_signed().saturating_add(step(mut r)) * sign(mut r), num, 2 * TPS)
+        },
+        4 => (std.i64.MAX.saturating_add(step(mut r)), sign(mut r), TPS + step(mut r) / 2),
+        _ => (any_int(mut r), any_int(mut r), any_int(mut r)),
+    }
+    "{\"a\":$pts,\"num\":$num,\"den\":$den}"
+}
+
+pub fn to_time_base(mut r: std.rand.Rng) -> str {
+    let (ticks, num, den): (i64, i64, i64) = match r.below(5) {
+        0 => (any_int(mut r), 1, TIME_BASES[r.below(8)]),
+        // The result is `ticks / k`: exact, or one tick to either side.
+        1 | 2 => {
+            let k = r.range_i64(1, 13)
+            (r.range_i64(-1000, 1001) * k + step(mut r), k * sign(mut r), TPS * sign(mut r))
+        },
+        // The result is `ticks * k`, next to an end of `i64`.
+        3 => {
+            let k = r.range_i64(1, 1000)
+            ((std.i64.MAX / k).saturating_add(step(mut r)) * sign(mut r), sign(mut r), TPS * k)
+        },
+        _ => (any_int(mut r), any_int(mut r), any_int(mut r)),
+    }
+    "{\"a\":$ticks,\"num\":$num,\"den\":$den}"
+}

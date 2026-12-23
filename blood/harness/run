@@ -1,0 +1,66 @@
+#!/bin/bash
+# Builds both sides and compares them: `blood/harness/run`. See README.md.
+#   run [options]   compare; `run --help` lists the options
+#   run mutants     plant each bug of `mutants/` in a copy and check that it is caught
+set -euo pipefail
+
+here=$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)
+blood=$(dirname "$here")
+rust=$(dirname "$blood")
+scratch=${ZONDA_HARNESS_SCRATCH:-/home/batman/orca/scratch/zonda/phase0-harness}
+export CARGO_TARGET_DIR=${CARGO_TARGET_DIR:-$scratch/target}
+bin=$scratch/bin
+mkdir -p "$bin" "$scratch/work"
+
+# Two runs would share the work folder and its daemons.
+exec 9>"$scratch/lock"
+flock -n 9 || { echo "harness error: another run is using $scratch; wait, or set ZONDA_HARNESS_SCRATCH to another folder" >&2; exit 2; }
+
+# Prints what a build says only when it fails.
+quietly() {
+    "$@" >"$scratch/build.log" 2>&1 || { cat "$scratch/build.log" >&2; echo "harness error: build failed: $*" >&2; exit 2; }
+}
+
+# The oracle has a lock file of its own; it must not hold a version that the Rust app doesn't use.
+packages() { awk '/^name = /{n=$3} /^version = /{print n, $3}' "$1" | sort -u; }
+extra=$(comm -23 <(packages "$here/oracle/Cargo.lock") <(packages "$rust/Cargo.lock") | grep -v '"zonda-oracle"' || true)
+[ -z "$extra" ] || { echo "harness error: oracle/Cargo.lock differs from the app's: $extra" >&2; exit 2; }
+
+(cd "$rust" && quietly cargo build --release --locked -j8 -p zondad --bin zondad -p zonda --bin zonda)
+(cd "$here/oracle" && quietly cargo build --release --locked -j8)
+[ "$bin/clock.so" -nt "$here/clock.c" ] || quietly cc -shared -fPIC -O2 -Wall -Werror -o "$bin/clock.so" "$here/clock.c"
+cd "$blood"
+quietly tools/blood build zonda.subject.main -o "$bin/zonda-subject"
+quietly tools/blood build zonda.compare.main -o "$bin/zonda-compare"
+
+release=$CARGO_TARGET_DIR/release
+export ZH_ORACLE=$release/zonda-oracle ZH_CLI=$release/zonda ZH_DAEMON=$release/zondad
+export ZH_SUBJECT=$bin/zonda-subject ZH_CLOCK=$bin/clock.so
+export ZH_HOME=$here ZH_FIXTURES=$rust/tests/fixtures ZH_WORK=$scratch/work
+
+if [ "${1:-}" != mutants ]; then
+    status=0
+    # Without the lock, which a daemon left behind would otherwise keep.
+    "$bin/zonda-compare" "$@" 9>&- || status=$?
+    exit $status
+fi
+
+failed=0
+for patch in "$here"/mutants/*.patch; do
+    name=$(basename "$patch" .patch)
+    copy=$scratch/mutant
+    rm -rf "$copy"
+    mkdir -p "$copy"
+    cp -a "$blood/." "$copy/"
+    patch -s -d "$copy" -p1 <"$patch"
+    (cd "$copy" && quietly tools/blood build zonda.subject.main -o "$bin/mutant")
+    status=0
+    ZH_SUBJECT=$bin/mutant "$bin/zonda-compare" --op "$(sed -n 's/^op: //p' "$patch")" --cases 20000 --timeout-ms 1000 \
+        >"$scratch/work/mutant.txt" 9>&- || status=$?
+    # 1 means a difference was reported; 2 would mean that the harness broke down.
+    if [ $status = 1 ]; then echo "caught  $name"; else echo "MISSED  $name (exit $status)"; failed=1; fi
+    # The first report, and the line that counts them all.
+    { sed -n '2,/replay/p' "$scratch/work/mutant.txt"; grep FAILED "$scratch/work/mutant.txt"; } | cut -c1-200 | sed 's/^/        /'
+done
+rm -rf "$scratch/mutant" "$bin/mutant"
+exit $failed
