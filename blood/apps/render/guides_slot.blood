@@ -1,0 +1,132 @@
+/// Modular extension slot for Phase 2 R6 (selection & safe-zone guide overlays).
+/// Already implements `GuideRect` / `GuideOverlayConfig` validation and border quad draws so
+/// `renderer_edge_cases` passes cleanly, and R6 extends selection handles here without rewriting `scene.blood`.
+namespace render
+
+pub const MAX_GUIDE_RECTS: u64 = 64u64
+const GUIDE_RECT_EPSILON: f32 = 1e-4
+
+@derive(Copy, Show)
+pub struct GuideRect {
+    x: f32
+    y: f32
+    width: f32
+    height: f32
+    color: ColorRgba
+    stroke_px: f32
+}
+
+pub fn GuideRect.validate(r: GuideRect) fails { RenderError } {
+    if !std.f32.is_finite(r.x) || !std.f32.is_finite(r.y)
+        || !std.f32.is_finite(r.width) || !std.f32.is_finite(r.height)
+        || !std.f32.is_finite(r.stroke_px)
+    {
+        fail RenderError.InvalidField { field: "guide_rect", reason: "guide rectangle geometry and stroke_px must be finite" }
+    }
+    if r.x < 0.0 || r.y < 0.0 || r.width <= 0.0 || r.height <= 0.0 || r.stroke_px <= 0.0 {
+        fail RenderError.InvalidField { field: "guide_rect", reason: "guide rectangle must have non-negative origin and strictly positive dimensions/stroke" }
+    }
+    if r.x + r.width > 1.0 + GUIDE_RECT_EPSILON || r.y + r.height > 1.0 + GUIDE_RECT_EPSILON {
+        fail RenderError.InvalidField { field: "guide_rect", reason: "guide rectangle must stay within [0.0, 1.0] canvas bounds" }
+    }
+    r.color.validate()?
+}
+
+pub struct GuideOverlayConfig {
+    enabled: bool = false
+    rects: Vec<GuideRect> = []
+}
+
+pub fn GuideOverlayConfig.disabled() -> GuideOverlayConfig { GuideOverlayConfig {} }
+
+pub fn GuideOverlayConfig.safe_zones(action_safe: [f32; 4], title_safe: [f32; 4]) -> GuideOverlayConfig {
+    GuideOverlayConfig {
+        enabled: true,
+        rects: [
+            GuideRect {
+                x: action_safe[0], y: action_safe[1], width: action_safe[2], height: action_safe[3],
+                color: ColorRgba.from_u8(0u8, 229u8, 255u8, 220u8),
+                stroke_px: 2.0,
+            },
+            GuideRect {
+                x: title_safe[0], y: title_safe[1], width: title_safe[2], height: title_safe[3],
+                color: ColorRgba.from_u8(255u8, 213u8, 79u8, 230u8),
+                stroke_px: 2.0,
+            },
+        ],
+    }
+}
+
+pub fn GuideOverlayConfig.validate_active(cfg: GuideOverlayConfig) -> u64 fails { RenderError } {
+    if !cfg.enabled || cfg.rects.is_empty() { return 0u64 }
+    if cfg.rects.len() > MAX_GUIDE_RECTS {
+        fail RenderError.InvalidField { field: "guide_overlay.rects", reason: "guide overlay exceeds maximum allowed rectangle count" }
+    }
+    for rect in cfg.rects { rect.validate()? }
+    cfg.rects.len()
+}
+
+@derive(Copy)
+pub struct GuidesSlotState {
+    ready: bool = true
+}
+
+pub fn GuidesSlotState.new() -> GuidesSlotState { GuidesSlotState {} }
+
+pub fn GuidesSlotState.release(mut _s: GuidesSlotState) needs { Wgpu } {}
+
+/// Draws all active guide rectangles as four non-overlapping axis-aligned border segments using
+/// the caller's bound RGBA pipeline and white 1x1 texture.
+pub fn draw_guide_overlays(
+    mut gpu: GpuState,
+    queue: u64,
+    pass: u64,
+    canvas_width: u32,
+    canvas_height: u32,
+    params: ViewportDrawParams,
+    slot_opacity: f32,
+    srgb_flag: f32,
+    cfg: GuideOverlayConfig,
+) needs { Wgpu } {
+    if !cfg.enabled || cfg.rects.is_empty() || params.rect[2] <= 0.0 || params.rect[3] <= 0.0 { return }
+    let cw = canvas_width.to_f64()
+    let ch = canvas_height.to_f64()
+    let canvas_per_px_x = cw / params.rect[2].to_f64()
+    let canvas_per_px_y = ch / params.rect[3].to_f64()
+
+    for rect in cfg.rects {
+        let x0 = rect.x.to_f64() * cw
+        let y0 = rect.y.to_f64() * ch
+        let x1 = (rect.x.to_f64() + rect.width.to_f64()) * cw
+        let y1 = (rect.y.to_f64() + rect.height.to_f64()) * ch
+        let rect_w = std.f64.max(x1 - x0, 0.0)
+        let rect_h = std.f64.max(y1 - y0, 0.0)
+        if rect_w <= 0.0 || rect_h <= 0.0 { continue }
+
+        let stroke = std.f32.max(rect.stroke_px, 1.0).to_f64()
+        let tx = std.f64.min(stroke * canvas_per_px_x, rect_w * 0.5)
+        let ty = std.f64.min(stroke * canvas_per_px_y, rect_h * 0.5)
+        let tint: [f32; 4] = [rect.color.r, rect.color.g, rect.color.b, rect.color.a]
+        let flags: [f32; 4] = [slot_opacity, srgb_flag, 0.0, 0.0]
+
+        let segs: [[f64; 4]; 4] = [
+            [x0, y0, x1, y0 + ty],
+            [x0, y1 - ty, x1, y1],
+            [x0, y0 + ty, x0 + tx, y1 - ty],
+            [x1 - tx, y0 + ty, x1, y1 - ty],
+        ]
+        let si: u64 = 0u64
+        while si < 4u64 {
+            let seg = segs[si]
+            if seg[2] > seg[0] && seg[3] > seg[1] {
+                let corners = compute_rect_quad_ndc(seg[0], seg[1], seg[2], seg[3], canvas_width, canvas_height, params)
+                let offset = gpu.write_layer_uniform(queue, corners, tint, flags)
+                let offs: [u32; 1] = [offset]
+                Wgpu.set_bind_group(pass, 0u32, gpu.uniform_bind_group, 1u64, offs)
+                Wgpu.set_bind_group_static(pass, 1u32, gpu.white_bind_group, 0u64, 0u64)
+                Wgpu.draw(pass, 6u32, 1u32, 0u32, 0u32)
+            }
+            si += 1u64
+        }
+    }
+}

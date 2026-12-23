@@ -1,0 +1,382 @@
+/// Headless `OffscreenGpu` context for static and timed off-screen rendering, 5-format readback
+/// (`Bgra8Unorm`, `Bgra8UnormSrgb`, `Rgba8Unorm`, `Rgba8UnormSrgb`, `Rgba16Float`), PNG export,
+/// and device-lost safety matching `crates/zonda-render/src/offscreen.rs`.
+namespace render
+
+pub fn bytes_per_pixel(format: u32) -> u32 fails { RenderError } {
+    if format == FORMAT_BGRA8_UNORM
+        || format == FORMAT_BGRA8_UNORM_SRGB
+        || format == FORMAT_RGBA8_UNORM
+        || format == FORMAT_RGBA8_UNORM_SRGB
+    {
+        4u32
+    } else if format == FORMAT_RGBA16_FLOAT {
+        8u32
+    } else {
+        fail RenderError.UnsupportedTargetFormat { format }
+    }
+}
+
+/// Headless offscreen wgpu context owning an instance, adapter, device, and queue.
+pub struct OffscreenGpu {
+    instance: u64
+    adapter: u64
+    device: u64
+    queue: u64
+    device_key: DeviceKey
+    lost_ptr: u64
+    probe_buf: u64
+    max_texture_dimension_2d: u32
+    max_buffer_size: u64
+    lost_cached: bool = false
+}
+
+priv fn request_adapter_once(
+    instance: u64,
+    power_pref: u32,
+    fallback: u32,
+    mut s: Scratch,
+) -> u64 needs { Wgpu, Memory, WgpuCallbacks, std.Unsafe } {
+    let cell = Memory.alloc(std.mem.size_of<AdapterResult>())
+    if cell == 0u64 { return 0u64 }
+    std.ffi.MutPtr.from_raw<AdapterResult>(cell).write(AdapterResult {})
+    let _ = Wgpu.request_adapter(
+        instance,
+        RequestAdapterOptions { power_preference: power_pref, force_fallback: fallback, backend_type: BACKEND_VULKAN },
+        move CallbackInfo { callback: WgpuCallbacks.on_adapter().raw(), user1: cell },
+    )
+    let tries: u32 = 0u32
+    while tries < 2000u32 {
+        Wgpu.process_events(instance)
+        let res = std.ffi.Ptr.from_raw<AdapterResult>(cell).read()
+        if res.done != 0u32 {
+            Memory.free(cell)
+            return res.adapter
+        }
+        if tries >= 16u32 { let _ = Memory.sleep_us(1000u32) }
+        tries += 1u32
+    }
+    let res = std.ffi.Ptr.from_raw<AdapterResult>(cell).read()
+    Memory.free(cell)
+    let _ = s
+    if res.done != 0u32 { res.adapter } else { 0u64 }
+}
+
+priv fn request_device_once(
+    instance: u64,
+    adapter: u64,
+    lost_ptr: u64,
+) -> u64 needs { Wgpu, Memory, WgpuCallbacks, std.Unsafe } {
+    let cell = Memory.alloc(std.mem.size_of<DeviceResult>())
+    if cell == 0u64 { return 0u64 }
+    std.ffi.MutPtr.from_raw<DeviceResult>(cell).write(DeviceResult {})
+    let desc = DeviceDesc {
+        device_lost: CallbackInfo { callback: WgpuCallbacks.on_lost().raw(), user1: lost_ptr },
+        uncaptured_error: UncapturedErrorCallbackInfo { callback: WgpuCallbacks.on_error().raw() },
+    }
+    let _ = Wgpu.request_device(
+        adapter,
+        desc,
+        move CallbackInfo { callback: WgpuCallbacks.on_device().raw(), user1: cell },
+    )
+    let tries: u32 = 0u32
+    while tries < 2000u32 {
+        Wgpu.process_events(instance)
+        let res = std.ffi.Ptr.from_raw<DeviceResult>(cell).read()
+        if res.done != 0u32 {
+            Memory.free(cell)
+            return res.device
+        }
+        if tries >= 16u32 { let _ = Memory.sleep_us(1000u32) }
+        tries += 1u32
+    }
+    let res = std.ffi.Ptr.from_raw<DeviceResult>(cell).read()
+    Memory.free(cell)
+    if res.done != 0u32 { res.device } else { 0u64 }
+}
+
+/// Initializes a headless offscreen wgpu device (high-performance first, software fallback second).
+pub fn OffscreenGpu.new() -> OffscreenGpu needs { Wgpu, Memory, WgpuCallbacks, std.Unsafe } fails { RenderError } {
+    let instance = Wgpu.create_instance(InstanceDesc {})
+    if instance == 0u64 { fail RenderError.NoAdapter }
+    let s = Scratch.new()
+    let adapter = request_adapter_once(instance, POWER_HIGH, 0u32, mut s)
+    if adapter == 0u64 {
+        adapter = request_adapter_once(instance, POWER_LOW, 1u32, mut s)
+    }
+    s.close()
+    if adapter == 0u64 {
+        Wgpu.drop_instance(instance)
+        fail RenderError.NoAdapter
+    }
+
+    let lost_ptr = Memory.alloc(std.mem.size_of<LostFlag>())
+    if lost_ptr == 0u64 {
+        Wgpu.drop_adapter(adapter)
+        Wgpu.drop_instance(instance)
+        fail RenderError.RequestDevice { message: "out of memory allocating lost flag" }
+    }
+    std.ffi.MutPtr.from_raw<LostFlag>(lost_ptr).write(LostFlag {})
+
+    let device = request_device_once(instance, adapter, lost_ptr)
+    if device == 0u64 {
+        Memory.free(lost_ptr)
+        Wgpu.drop_adapter(adapter)
+        Wgpu.drop_instance(instance)
+        fail RenderError.RequestDevice { message: "adapter rejected device request" }
+    }
+
+    let queue = Wgpu.get_queue(device)
+    let lim = WgpuLimits {}
+    let _ = Wgpu.get_limits(device, mut lim)
+    let max_tex_2d = if lim.max_tex_2d > 0u32 { lim.max_tex_2d } else { 8192u32 }
+    let max_buf = if lim.max_buffer_size > 0u64 { lim.max_buffer_size } else { 256u64 * 1024u64 * 1024u64 }
+    let probe_buf = Wgpu.buffer(device, BufferDesc { usage: BUF_UNIFORM | BUF_COPY_DST, size: 16u64 })
+
+    // Use the unique `lost_ptr` allocation address as a non-zero `DeviceKey` unique per live instance.
+    OffscreenGpu {
+        instance, adapter, device, queue,
+        device_key: DeviceKey { id: lost_ptr },
+        lost_ptr, probe_buf,
+        max_texture_dimension_2d: max_tex_2d,
+        max_buffer_size: max_buf,
+    }
+}
+
+pub fn OffscreenGpu.device(g: OffscreenGpu) -> u64 { g.device }
+pub fn OffscreenGpu.queue(g: OffscreenGpu) -> u64 { g.queue }
+pub fn OffscreenGpu.device_key(g: OffscreenGpu) -> DeviceKey { g.device_key }
+pub fn OffscreenGpu.max_texture_dimension_2d(g: OffscreenGpu) -> u32 { g.max_texture_dimension_2d }
+
+/// Returns `true` if the GPU device has been lost or destroyed.
+pub fn OffscreenGpu.is_lost(mut g: OffscreenGpu) -> bool needs { Wgpu, Memory, WgpuCallbacks, std.Unsafe } {
+    if g.lost_cached || g.device == 0u64 { return true }
+    if g.lost_ptr != 0u64 {
+        let lf = std.ffi.Ptr.from_raw<LostFlag>(g.lost_ptr).read()
+        if lf.lost != 0u32 {
+            g.lost_cached = true
+            return true
+        }
+    }
+    let s = Scratch.new()
+    let alive = probe_device_alive(g.device, g.queue, g.probe_buf, mut s)
+    s.close()
+    if !alive { g.lost_cached = true }
+    !alive
+}
+
+/// Explicitly destroys the underlying `WGPUDevice` to test device-lost error handling.
+pub fn OffscreenGpu.destroy_for_test(mut g: OffscreenGpu) needs { Wgpu } {
+    if g.device != 0u64 {
+        Wgpu.destroy_device(g.device)
+    }
+}
+
+/// Releases all owned GPU handles. If the device was lost, leaks `device` and `lost_ptr`
+/// (matching `wgpu_linux.c` / ADR-0003) because `wgpuDeviceRelease` aborts on a lost device in wgpu-native v29.
+pub fn OffscreenGpu.close(mut g: OffscreenGpu) needs { Wgpu, Memory, WgpuCallbacks, std.Unsafe } {
+    if g.instance == 0u64 { return }
+    let alive = !g.is_lost()
+    if alive {
+        let _ = Wgpu.poll(g.device, 1u32, 0u64)
+    }
+    if g.probe_buf != 0u64 { Wgpu.drop_buffer(g.probe_buf); g.probe_buf = 0u64 }
+    if g.queue != 0u64 { Wgpu.drop_queue(g.queue); g.queue = 0u64 }
+    if alive && g.device != 0u64 { Wgpu.drop_device(g.device) }
+    g.device = 0u64
+    if g.adapter != 0u64 { Wgpu.drop_adapter(g.adapter); g.adapter = 0u64 }
+    Wgpu.drop_instance(g.instance)
+    g.instance = 0u64
+    if alive && g.lost_ptr != 0u64 { Memory.free(g.lost_ptr); g.lost_ptr = 0u64 }
+}
+
+/// Copies a rendered texture (on any live device/queue, owned or lent) back to straight RGBA8 pixels.
+pub fn readback_texture_rgba8(
+    device: u64,
+    queue: u64,
+    probe_buf: u64,
+    texture: u64,
+    width: u32,
+    height: u32,
+    format: u32,
+    srgb_blend: bool,
+) -> RgbaImageBuffer needs { Wgpu, Memory, WgpuCallbacks, std.Unsafe } fails { RenderError } {
+    let s = Scratch.new()
+    if !probe_device_alive(device, queue, probe_buf, mut s) {
+        s.close()
+        fail RenderError.DeviceLost { message: "GPU device lost before readback" }
+    }
+    s.close()
+
+    let bpp = bytes_per_pixel(format)?
+    let unpadded = width * bpp
+    let padded = align_up_u32(unpadded, COPY_BYTES_PER_ROW_ALIGNMENT)
+    let readback_size = padded.to_u64() * height.to_u64()
+
+    let readback_buf = Wgpu.buffer(device, BufferDesc { usage: BUF_COPY_DST | BUF_MAP_READ, size: readback_size })
+    let encoder = Wgpu.encoder(device, 0u64)
+    Wgpu.copy_out(
+        encoder,
+        TextureCopy { texture },
+        BufferCopy { bytes_per_row: padded, rows: height, buffer: readback_buf },
+        Extent3d { w: width, h: height },
+    )
+    let cmds: [u64; 1] = [Wgpu.finish(encoder, 0u64)]
+    Wgpu.submit(queue, 1u64, cmds)
+    Wgpu.drop_commands(cmds[0])
+    Wgpu.drop_encoder(encoder)
+
+    let cell = Memory.alloc(std.mem.size_of<MapResult>())
+    if cell == 0u64 {
+        Wgpu.drop_buffer(readback_buf)
+        fail RenderError.BufferMapFailed
+    }
+    std.ffi.MutPtr.from_raw<MapResult>(cell).write(MapResult {})
+    let _ = Wgpu.map(readback_buf, 1u64, 0u64, readback_size, move CallbackInfo { callback: WgpuCallbacks.on_map().raw(), user1: cell })
+    let _ = Wgpu.poll(device, 1u32, 0u64)
+    let mres = std.ffi.Ptr.from_raw<MapResult>(cell).read()
+    Memory.free(cell)
+    if mres.done == 0u32 || mres.status != 1u32 {
+        Wgpu.drop_buffer(readback_buf)
+        fail RenderError.BufferMapFailed
+    }
+
+    let mapped_ptr = Wgpu.mapped(readback_buf, 0u64, readback_size)
+    if mapped_ptr == 0u64 {
+        Wgpu.unmap(readback_buf)
+        Wgpu.drop_buffer(readback_buf)
+        fail RenderError.BufferMapFailed
+    }
+
+    let raw: Vec<u8> = Vec.filled(readback_size, 0u8)
+    let _ = Memory.copy_back(mut raw.items.slice_mut(0u64, readback_size), mapped_ptr, readback_size)
+    Wgpu.unmap(readback_buf)
+    Wgpu.drop_buffer(readback_buf)
+
+    let pixels = decode_readback_to_rgba8(raw.view_of(), width, height, padded.to_u64(), format, srgb_blend)?
+    RgbaImageBuffer.new(width, height, move pixels)?
+}
+
+pub fn OffscreenGpu.render_frame_offscreen(
+    mut g: OffscreenGpu,
+    mut renderer: SceneRenderer,
+    project_dir: str,
+    frame: EvaluatedFrame,
+    params: ViewportDrawParams,
+) -> RgbaImageBuffer needs { Wgpu, Memory, WgpuCallbacks, std.Unsafe, std.sys.Fs, std.sys.Stdio } fails { RenderError } {
+    g.render_frame_offscreen_with_guides(mut renderer, project_dir, frame, params, .None)?
+}
+
+pub fn OffscreenGpu.render_frame_offscreen_with_guides(
+    mut g: OffscreenGpu,
+    mut renderer: SceneRenderer,
+    project_dir: str,
+    frame: EvaluatedFrame,
+    params: ViewportDrawParams,
+    guides: Option<GuideOverlayConfig>,
+) -> RgbaImageBuffer needs { Wgpu, Memory, WgpuCallbacks, std.Unsafe, std.sys.Fs, std.sys.Stdio } fails { RenderError } {
+    if g.is_lost() {
+        fail RenderError.DeviceLost { message: "offscreen GPU device is lost" }
+    }
+    if guides is .Some(cfg) { let _ = cfg.validate_active()? }
+
+    let width = params.size[0]
+    let height = params.size[1]
+    let max_d = std.num.min(g.max_texture_dimension_2d, MAX_CANVAS_DIMENSION)
+    if width == 0u32 || height == 0u32 || width > max_d || height > max_d {
+        fail RenderError.InvalidDimensions { width, height }
+    }
+    let bpp = bytes_per_pixel(params.format)?
+    let padded = align_up_u32(width * bpp, COPY_BYTES_PER_ROW_ALIGNMENT)
+    let readback_size = padded.to_u64() * height.to_u64()
+    if readback_size > g.max_buffer_size {
+        fail RenderError.InvalidDimensions { width, height }
+    }
+
+    let _ = renderer.ensure_device(g.device_key, g.device)
+    let target = renderer.create_render_target(g.queue, width, height, params.format)?
+    let render_res = try renderer.render_frame_to_target(g.queue, target, project_dir, frame, params, guides)
+    match render_res {
+        .Ok(()) => {},
+        .Err(err) => {
+            target.close()
+            fail err
+        },
+    }
+    let rb_res = try readback_texture_rgba8(
+        g.device, g.queue, g.probe_buf, target.texture, width, height, params.format, params.srgb_blend,
+    )
+    target.close()
+    rb_res?
+}
+
+pub fn OffscreenGpu.render_scene_offscreen(
+    mut g: OffscreenGpu,
+    mut renderer: SceneRenderer,
+    project_dir: str,
+    scene: EvaluatedScene,
+    params: ViewportDrawParams,
+) -> RgbaImageBuffer needs { Wgpu, Memory, WgpuCallbacks, std.Unsafe, std.sys.Fs, std.sys.Stdio } fails { RenderError } {
+    let frame = EvaluatedFrame.from_scene(scene)
+    g.render_frame_offscreen_with_guides(mut renderer, project_dir, frame, params, .None)?
+}
+
+pub fn OffscreenGpu.render_scene_offscreen_with_guides(
+    mut g: OffscreenGpu,
+    mut renderer: SceneRenderer,
+    project_dir: str,
+    scene: EvaluatedScene,
+    params: ViewportDrawParams,
+    guides: Option<GuideOverlayConfig>,
+) -> RgbaImageBuffer needs { Wgpu, Memory, WgpuCallbacks, std.Unsafe, std.sys.Fs, std.sys.Stdio } fails { RenderError } {
+    let frame = EvaluatedFrame.from_scene(scene)
+    g.render_frame_offscreen_with_guides(mut renderer, project_dir, frame, params, guides)?
+}
+
+pub fn OffscreenGpu.render_scene_rgba_with_guides(
+    mut g: OffscreenGpu,
+    mut renderer: SceneRenderer,
+    project_dir: str,
+    scene: EvaluatedScene,
+    guides: Option<GuideOverlayConfig>,
+) -> RgbaImageBuffer needs { Wgpu, Memory, WgpuCallbacks, std.Unsafe, std.sys.Fs, std.sys.Stdio } fails { RenderError } {
+    let params = ViewportDrawParams.full_target(scene.output_width, scene.output_height, FORMAT_BGRA8_UNORM, true)
+    g.render_scene_offscreen_with_guides(mut renderer, project_dir, scene, params, guides)?
+}
+
+pub fn OffscreenGpu.render_frame_rgba(
+    mut g: OffscreenGpu,
+    mut renderer: SceneRenderer,
+    project_dir: str,
+    frame: EvaluatedFrame,
+) -> RgbaImageBuffer needs { Wgpu, Memory, WgpuCallbacks, std.Unsafe, std.sys.Fs, std.sys.Stdio } fails { RenderError } {
+    let params = ViewportDrawParams.full_target(frame.output_width, frame.output_height, FORMAT_BGRA8_UNORM, true)
+    g.render_frame_offscreen_with_guides(mut renderer, project_dir, frame, params, .None)?
+}
+
+pub fn OffscreenGpu.render_frame_rgba_with_guides(
+    mut g: OffscreenGpu,
+    mut renderer: SceneRenderer,
+    project_dir: str,
+    frame: EvaluatedFrame,
+    guides: Option<GuideOverlayConfig>,
+) -> RgbaImageBuffer needs { Wgpu, Memory, WgpuCallbacks, std.Unsafe, std.sys.Fs, std.sys.Stdio } fails { RenderError } {
+    let params = ViewportDrawParams.full_target(frame.output_width, frame.output_height, FORMAT_BGRA8_UNORM, true)
+    g.render_frame_offscreen_with_guides(mut renderer, project_dir, frame, params, guides)?
+}
+
+/// Renders `scene` offscreen (`Bgra8Unorm`, `srgb_blend = true`), encodes deterministic PNG bytes,
+/// and atomically writes the file strictly inside `<project>/exports/`.
+pub fn OffscreenGpu.export_scene_png(
+    mut g: OffscreenGpu,
+    mut renderer: SceneRenderer,
+    project_dir: str,
+    scene: EvaluatedScene,
+    output_path: str,
+) -> RgbaImageBuffer needs { Wgpu, Memory, WgpuCallbacks, std.Unsafe, std.sys.Fs, std.sys.Stdio } fails { RenderError } {
+    let validated = resolve_export_target_path(project_dir, output_path)?
+    let rendered = g.render_scene_rgba_with_guides(mut renderer, project_dir, scene, .None)?
+    let png_bytes = encode_png_bytes(rendered)?
+    try { std.sys.Fs.write_atomic(validated, png_bytes.view_of())? } catch { e => fail RenderError.Io { path: validated, message: e.kind.message() } }
+    rendered
+}

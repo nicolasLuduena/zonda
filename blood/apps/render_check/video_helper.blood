@@ -1,0 +1,65 @@
+/// Blood FFI bindings for `video_helper.c` (FFmpeg YUV420p decoder & OS test helpers).
+namespace render_check
+
+@repr(C) @derive(Copy)
+pub struct YuvDecodeOut {
+    width: u32 = 0u32
+    height: u32 = 0u32
+    y_stride: u32 = 0u32
+    uv_stride: u32 = 0u32
+    color_space: u32 = 0u32
+    color_range: u32 = 0u32
+}
+
+pub extern service Helper {
+    fn decode_yuv420p(
+        path: [u8],
+        target_ticks: i64,
+        mut out: YuvDecodeOut,
+        mut y_buf: [u8],
+        mut u_buf: [u8],
+        mut v_buf: [u8],
+    ) -> i32 = "rcheck_decode_yuv420p_at"
+    fn vmrss_kb() -> i64 = "rcheck_vmrss_kb"
+    fn set_mtime_ns(path: [u8], ns: i64) -> i32 = "rcheck_set_mtime_ns"
+    fn symlink(target: [u8], link: [u8]) -> i32 = "rcheck_symlink"
+}
+
+pub fn decode_video_yuv420p(path: str, target_ticks: i64) -> Option<render.Yuv420pPlaneData> needs { Helper } {
+    // Support up to 4K video frames in render_check.
+    let y_cap: u64 = 3840u64 * 2160u64
+    let uv_cap: u64 = 1920u64 * 1080u64
+    let y_buf: Vec<u8> = Vec.filled(y_cap, 0u8)
+    let u_buf: Vec<u8> = Vec.filled(uv_cap, 0u8)
+    let v_buf: Vec<u8> = Vec.filled(uv_cap, 0u8)
+    let meta = YuvDecodeOut {}
+    let path_bytes = std.bytes.of_str(path)
+    let rc = Helper.decode_yuv420p(
+        path_bytes.view_of(),
+        target_ticks,
+        mut meta,
+        mut y_buf.items.slice_mut(0u64, y_cap),
+        mut u_buf.items.slice_mut(0u64, uv_cap),
+        mut v_buf.items.slice_mut(0u64, uv_cap),
+    )
+    if rc != 0i32 || meta.width == 0u32 || meta.height == 0u32 { return .None }
+    let uv_w = (meta.width + 1u32) / 2u32
+    let uv_h = (meta.height + 1u32) / 2u32
+    let y_len = meta.y_stride.to_u64() * meta.height.to_u64()
+    let uv_len = meta.uv_stride.to_u64() * uv_h.to_u64()
+    let y_out: Vec<u8> = Vec.with_capacity_u8(y_len)
+    y_out.push_bytes(y_buf.view_of()[0u64..y_len])
+    let u_out: Vec<u8> = Vec.with_capacity_u8(uv_len)
+    u_out.push_bytes(u_buf.view_of()[0u64..uv_len])
+    let v_out: Vec<u8> = Vec.with_capacity_u8(uv_len)
+    v_out.push_bytes(v_buf.view_of()[0u64..uv_len])
+    let cs: render.YuvColorSpace = if meta.color_space == 1u32 { .Bt601 } else { .Bt709 }
+    let cr: render.YuvColorRange = if meta.color_range == 1u32 { .Full } else { .Limited }
+    let _ = uv_w
+    .Some(render.Yuv420pPlaneData {
+        width: meta.width, height: meta.height,
+        y_plane: move y_out, u_plane: move u_out, v_plane: move v_out,
+        y_stride: meta.y_stride, uv_stride: meta.uv_stride,
+        color_space: cs, color_range: cr,
+    })
+}

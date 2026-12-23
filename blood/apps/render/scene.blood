@@ -1,0 +1,1133 @@
+/// Pure-wgpu `SceneRenderer` and `GpuState`: borrows a `WGPUDevice` + `WGPUQueue` (either from
+/// `OffscreenGpu` or lent by a window via ADR-0003), caches per-format pipelines, manages dynamic
+/// uniform buffers, image refresh cache, and planar YUV420p video texture cache, and delegates
+/// R3 (text), R5 (effects), and R6 (guides) to dedicated 1-file extension slots.
+namespace render
+
+const INITIAL_UNIFORM_SLOTS: u32 = 256u32
+
+/// A render target texture + view created on a renderer's device, usable for both
+/// `ui.Window.show_texture` (lent device) and offscreen readback.
+@derive(Copy, Show)
+pub struct RenderTarget {
+    texture: u64
+    view: u64
+    width: u32
+    height: u32
+    format: u32
+}
+
+pub fn RenderTarget.close(mut t: RenderTarget) needs { Wgpu } {
+    if t.view != 0u64 { Wgpu.drop_view(t.view); t.view = 0u64 }
+    if t.texture != 0u64 { Wgpu.drop_texture(t.texture); t.texture = 0u64 }
+}
+
+struct CachedTexture {
+    source: Option<ImageSource>
+    texture: u64
+    view: u64
+    bind_group: u64
+}
+
+fn CachedTexture.drop(t: CachedTexture) needs { Wgpu } {
+    if t.bind_group != 0u64 { Wgpu.drop_bind_group(t.bind_group) }
+    if t.view != 0u64 { Wgpu.drop_view(t.view) }
+    if t.texture != 0u64 { Wgpu.drop_texture(t.texture) }
+}
+
+struct CachedYuvTexture {
+    width: u32
+    height: u32
+    color_space: YuvColorSpace
+    color_range: YuvColorRange
+    y_texture: u64
+    u_texture: u64
+    v_texture: u64
+    y_view: u64
+    u_view: u64
+    v_view: u64
+    bind_group: u64
+}
+
+fn CachedYuvTexture.drop(t: CachedYuvTexture) needs { Wgpu } {
+    if t.bind_group != 0u64 { Wgpu.drop_bind_group(t.bind_group) }
+    if t.y_view != 0u64 { Wgpu.drop_view(t.y_view) }
+    if t.u_view != 0u64 { Wgpu.drop_view(t.u_view) }
+    if t.v_view != 0u64 { Wgpu.drop_view(t.v_view) }
+    if t.y_texture != 0u64 { Wgpu.drop_texture(t.y_texture) }
+    if t.u_texture != 0u64 { Wgpu.drop_texture(t.u_texture) }
+    if t.v_texture != 0u64 { Wgpu.drop_texture(t.v_texture) }
+}
+
+pub struct GpuState {
+    device: u64 = 0u64
+    max_texture_dimension_2d: u32 = 8192u32
+    min_uniform_align: u32 = 256u32
+    max_buffer_size: u64 = 0u64
+    lost: bool = false
+
+    shader: u64 = 0u64
+    yuv_shader: u64 = 0u64
+    shape_shader: u64 = 0u64
+
+    uniform_bgl: u64 = 0u64
+    texture_bgl: u64 = 0u64
+    yuv_bgl: u64 = 0u64
+    shape_uniform_bgl: u64 = 0u64
+
+    pipeline_layout: u64 = 0u64
+    yuv_pipeline_layout: u64 = 0u64
+    shape_pipeline_layout: u64 = 0u64
+
+    pipelines: Map<u32, u64>
+    yuv_pipelines: Map<u32, u64>
+    shape_pipelines: Map<u32, u64>
+
+    sampler: u64 = 0u64
+
+    uniform_buffer: u64 = 0u64
+    uniform_bind_group: u64 = 0u64
+    uniform_stride: u32 = 0u32
+    uniform_capacity: u32 = 0u32
+    next_uniform_slot: u32 = 0u32
+
+    shape_uniform_buffer: u64 = 0u64
+    shape_uniform_bind_group: u64 = 0u64
+    shape_uniform_stride: u32 = 0u32
+    shape_uniform_capacity: u32 = 0u32
+    next_shape_uniform_slot: u32 = 0u32
+
+    white_texture: u64 = 0u64
+    white_view: u64 = 0u64
+    white_uploaded: bool = false
+    white_bind_group: u64 = 0u64
+
+    textures: Map<str, CachedTexture>
+    yuv_textures: Map<str, CachedYuvTexture>
+
+    layer_floats: Vec<f32>
+    shape_floats: Vec<f32>
+    scratch: Scratch
+
+    // Modular 1-file extension slots for R3 (text), R5 (effects), and R6 (guides).
+    text_slot: TextSlotState
+    effects_slot: EffectsSlotState
+    guides_slot: GuidesSlotState
+}
+
+priv fn GpuState.empty() -> GpuState {
+    GpuState {
+        pipelines: Map.new(),
+        yuv_pipelines: Map.new(),
+        shape_pipelines: Map.new(),
+        textures: Map.new(),
+        yuv_textures: Map.new(),
+        layer_floats: [],
+        shape_floats: [],
+        scratch: Scratch { base: 0u64, used: 0u64 },
+        text_slot: TextSlotState.new(),
+        effects_slot: EffectsSlotState.new(),
+        guides_slot: GuidesSlotState.new(),
+    }
+}
+
+priv fn make_shader(device: u64, wgsl: str, mut s: Scratch) -> u64 needs { Wgpu, Memory, std.Unsafe } {
+    let code = s.text(wgsl)
+    let h = Wgpu.shader(device, ShaderModuleDesc { next: s.put(ShaderSourceWgsl { code }) })
+    s.reset()
+    h
+}
+
+priv fn make_dynamic_uniform_buffer(
+    device: u64,
+    bgl: u64,
+    stride: u32,
+    binding_size: u64,
+    slots: u32,
+    mut s: Scratch,
+) -> (u64, u64) needs { Wgpu, std.Unsafe } {
+    let total = stride.to_u64() * slots.to_u64()
+    let buf = Wgpu.buffer(device, BufferDesc { usage: BUF_UNIFORM | BUF_COPY_DST, size: total })
+    let entry = BindGroupEntry { binding: 0u32, buffer: buf, offset: 0u64, size: binding_size }
+    let bg = Wgpu.bind_group(device, BindGroupDesc { layout: bgl, count: 1u64, entries: s.put(entry) })
+    s.reset()
+    (buf, bg)
+}
+
+priv fn GpuState.new(device: u64) -> GpuState needs { Wgpu, Memory, std.Unsafe } {
+    let s = Scratch.new()
+
+    let lim = WgpuLimits {}
+    let _ = Wgpu.get_limits(device, mut lim)
+    let max_tex_2d = if lim.max_tex_2d > 0u32 { lim.max_tex_2d } else { 8192u32 }
+    let min_align = if lim.min_uniform_align >= 16u32 { lim.min_uniform_align } else { 256u32 }
+    let max_buf = if lim.max_buffer_size > 0u64 { lim.max_buffer_size } else { 256u64 * 1024u64 * 1024u64 }
+
+    let shader = make_shader(device, SHADER_WGSL, mut s)
+    let yuv_shader = make_shader(device, YUV420P_WGSL, mut s)
+    let shape_shader = make_shader(device, SHAPE_WGSL, mut s)
+
+    let uni_entry = BindGroupLayoutEntry {
+        binding: 0u32, visibility: STAGE_VERTEX_FRAGMENT,
+        buffer: BufferLayout { kind: BUF_BIND_UNIFORM, dynamic: 1u32, min_size: LAYER_UNIFORM_BYTES.to_u64() },
+    }
+    let uniform_bgl = Wgpu.bind_group_layout(device, BindGroupLayoutDesc { count: 1u64, entries: s.put_bgl_entry(uni_entry) })
+    s.reset()
+
+    let tex_e0 = BindGroupLayoutEntry {
+        binding: 0u32, visibility: STAGE_FRAGMENT,
+        texture: TextureLayout { sample: TEX_SAMPLE_FLOAT, dim: TEX_DIM_2D, multisampled: 0u32 },
+    }
+    let tex_e1 = BindGroupLayoutEntry {
+        binding: 1u32, visibility: STAGE_FRAGMENT,
+        sampler: SamplerLayout { kind: SAMPLER_BIND_FILTERING },
+    }
+    let texture_bgl = Wgpu.bind_group_layout(device, BindGroupLayoutDesc { count: 2u64, entries: s.put_bgl_entries_2(tex_e0, tex_e1) })
+    s.reset()
+
+    let yuv_e0 = BindGroupLayoutEntry {
+        binding: 0u32, visibility: STAGE_FRAGMENT,
+        texture: TextureLayout { sample: TEX_SAMPLE_FLOAT, dim: TEX_DIM_2D, multisampled: 0u32 },
+    }
+    let yuv_e1 = BindGroupLayoutEntry {
+        binding: 1u32, visibility: STAGE_FRAGMENT,
+        texture: TextureLayout { sample: TEX_SAMPLE_FLOAT, dim: TEX_DIM_2D, multisampled: 0u32 },
+    }
+    let yuv_e2 = BindGroupLayoutEntry {
+        binding: 2u32, visibility: STAGE_FRAGMENT,
+        texture: TextureLayout { sample: TEX_SAMPLE_FLOAT, dim: TEX_DIM_2D, multisampled: 0u32 },
+    }
+    let yuv_e3 = BindGroupLayoutEntry {
+        binding: 3u32, visibility: STAGE_FRAGMENT,
+        sampler: SamplerLayout { kind: SAMPLER_BIND_FILTERING },
+    }
+    let yuv_bgl = Wgpu.bind_group_layout(device, BindGroupLayoutDesc { count: 4u64, entries: s.put_bgl_entries_4(yuv_e0, yuv_e1, yuv_e2, yuv_e3) })
+    s.reset()
+
+    let shape_uni_entry = BindGroupLayoutEntry {
+        binding: 0u32, visibility: STAGE_VERTEX_FRAGMENT,
+        buffer: BufferLayout { kind: BUF_BIND_UNIFORM, dynamic: 1u32, min_size: SHAPE_UNIFORM_BYTES.to_u64() },
+    }
+    let shape_uniform_bgl = Wgpu.bind_group_layout(device, BindGroupLayoutDesc { count: 1u64, entries: s.put_bgl_entry(shape_uni_entry) })
+    s.reset()
+
+    let rgba_bgls: [u64; 2] = [uniform_bgl, texture_bgl]
+    let pipeline_layout = Wgpu.pipeline_layout(device, PipelineLayoutDesc { count: 2u64, layouts: s.put_slice(rgba_bgls) })
+    s.reset()
+
+    let yuv_bgls: [u64; 2] = [uniform_bgl, yuv_bgl]
+    let yuv_pipeline_layout = Wgpu.pipeline_layout(device, PipelineLayoutDesc { count: 2u64, layouts: s.put_slice(yuv_bgls) })
+    s.reset()
+
+    let shape_bgls: [u64; 1] = [shape_uniform_bgl]
+    let shape_pipeline_layout = Wgpu.pipeline_layout(device, PipelineLayoutDesc { count: 1u64, layouts: s.put_slice(shape_bgls) })
+    s.reset()
+
+    let sampler = Wgpu.sampler(device, SamplerDesc {})
+
+    let uniform_stride = align_up_u32(LAYER_UNIFORM_BYTES, min_align)
+    let (uniform_buffer, uniform_bind_group) = make_dynamic_uniform_buffer(
+        device, uniform_bgl, uniform_stride, LAYER_UNIFORM_BYTES.to_u64(), INITIAL_UNIFORM_SLOTS, mut s,
+    )
+    let shape_uniform_stride = align_up_u32(SHAPE_UNIFORM_BYTES, min_align)
+    let (shape_uniform_buffer, shape_uniform_bind_group) = make_dynamic_uniform_buffer(
+        device, shape_uniform_bgl, shape_uniform_stride, SHAPE_UNIFORM_BYTES.to_u64(), INITIAL_UNIFORM_SLOTS, mut s,
+    )
+
+    let white_texture = Wgpu.texture(device, TextureDesc {
+        usage: TEX_BINDING | TEX_COPY_DST,
+        size: Extent3d { w: 1u32, h: 1u32 },
+        format: FORMAT_RGBA8_UNORM,
+    })
+    let white_view = Wgpu.view(white_texture, 0u64)
+    let white_entries: [BindGroupEntry; 2] = [
+        BindGroupEntry { binding: 0u32, view: white_view },
+        BindGroupEntry { binding: 1u32, sampler: sampler },
+    ]
+    let white_bind_group = Wgpu.bind_group(device, BindGroupDesc {
+        layout: texture_bgl, count: 2u64, entries: s.put_slice(white_entries),
+    })
+    s.reset()
+
+    GpuState {
+        device,
+        max_texture_dimension_2d: max_tex_2d,
+        min_uniform_align: min_align,
+        max_buffer_size: max_buf,
+        shader, yuv_shader, shape_shader,
+        uniform_bgl, texture_bgl, yuv_bgl, shape_uniform_bgl,
+        pipeline_layout, yuv_pipeline_layout, shape_pipeline_layout,
+        pipelines: Map.new(),
+        yuv_pipelines: Map.new(),
+        shape_pipelines: Map.new(),
+        sampler,
+        uniform_buffer, uniform_bind_group, uniform_stride, uniform_capacity: INITIAL_UNIFORM_SLOTS,
+        shape_uniform_buffer, shape_uniform_bind_group, shape_uniform_stride, shape_uniform_capacity: INITIAL_UNIFORM_SLOTS,
+        white_texture, white_view, white_bind_group,
+        textures: Map.new(),
+        yuv_textures: Map.new(),
+        layer_floats: Vec.with_capacity(LAYER_UNIFORM_FLOATS),
+        shape_floats: Vec.with_capacity(SHAPE_UNIFORM_FLOATS),
+        scratch: s,
+        text_slot: TextSlotState.new(),
+        effects_slot: EffectsSlotState.new(),
+        guides_slot: GuidesSlotState.new(),
+    }
+}
+
+priv fn GpuState.close(mut g: GpuState) needs { Wgpu, Memory } {
+    g.text_slot.release()
+    g.effects_slot.release()
+    g.guides_slot.release()
+
+    let pkeys: Vec<u32> = []
+    for k in g.pipelines.keys_view() { pkeys.push(k) }
+    for k in pkeys {
+        if g.pipelines.remove(k) is .Some(h) { Wgpu.drop_pipeline(h) }
+    }
+    let ykeys: Vec<u32> = []
+    for k in g.yuv_pipelines.keys_view() { ykeys.push(k) }
+    for k in ykeys {
+        if g.yuv_pipelines.remove(k) is .Some(h) { Wgpu.drop_pipeline(h) }
+    }
+    let skeys: Vec<u32> = []
+    for k in g.shape_pipelines.keys_view() { skeys.push(k) }
+    for k in skeys {
+        if g.shape_pipelines.remove(k) is .Some(h) { Wgpu.drop_pipeline(h) }
+    }
+
+    let tkeys: Vec<str> = []
+    for k in g.textures.keys_view() { tkeys.push(k.clone()) }
+    for k in tkeys {
+        if g.textures.remove(k) is .Some(t) { t.drop() }
+    }
+    let ytkeys: Vec<str> = []
+    for k in g.yuv_textures.keys_view() { ytkeys.push(k.clone()) }
+    for k in ytkeys {
+        if g.yuv_textures.remove(k) is .Some(t) { t.drop() }
+    }
+
+    if g.white_bind_group != 0u64 { Wgpu.drop_bind_group(g.white_bind_group) }
+    if g.white_view != 0u64 { Wgpu.drop_view(g.white_view) }
+    if g.white_texture != 0u64 { Wgpu.drop_texture(g.white_texture) }
+
+    if g.uniform_bind_group != 0u64 { Wgpu.drop_bind_group(g.uniform_bind_group) }
+    if g.uniform_buffer != 0u64 { Wgpu.drop_buffer(g.uniform_buffer) }
+    if g.shape_uniform_bind_group != 0u64 { Wgpu.drop_bind_group(g.shape_uniform_bind_group) }
+    if g.shape_uniform_buffer != 0u64 { Wgpu.drop_buffer(g.shape_uniform_buffer) }
+
+    if g.sampler != 0u64 { Wgpu.drop_sampler(g.sampler) }
+    if g.pipeline_layout != 0u64 { Wgpu.drop_pipeline_layout(g.pipeline_layout) }
+    if g.yuv_pipeline_layout != 0u64 { Wgpu.drop_pipeline_layout(g.yuv_pipeline_layout) }
+    if g.shape_pipeline_layout != 0u64 { Wgpu.drop_pipeline_layout(g.shape_pipeline_layout) }
+    if g.uniform_bgl != 0u64 { Wgpu.drop_bind_group_layout(g.uniform_bgl) }
+    if g.texture_bgl != 0u64 { Wgpu.drop_bind_group_layout(g.texture_bgl) }
+    if g.yuv_bgl != 0u64 { Wgpu.drop_bind_group_layout(g.yuv_bgl) }
+    if g.shape_uniform_bgl != 0u64 { Wgpu.drop_bind_group_layout(g.shape_uniform_bgl) }
+    if g.shader != 0u64 { Wgpu.drop_shader(g.shader) }
+    if g.yuv_shader != 0u64 { Wgpu.drop_shader(g.yuv_shader) }
+    if g.shape_shader != 0u64 { Wgpu.drop_shader(g.shape_shader) }
+    g.scratch.close()
+}
+
+priv fn GpuState.check_alive(mut g: GpuState, queue: u64) needs { Wgpu, WgpuCallbacks, std.Unsafe } fails { RenderError } {
+    if g.lost {
+        fail RenderError.DeviceLost { message: "GPU device is lost" }
+    }
+    let alive = probe_device_alive(g.device, queue, g.uniform_buffer, mut g.scratch)
+    g.scratch.reset()
+    if !alive {
+        g.lost = true
+        fail RenderError.DeviceLost { message: "GPU device lost during probe" }
+    }
+}
+
+priv fn GpuState.max_dim(g: GpuState) -> u32 {
+    std.num.min(g.max_texture_dimension_2d, MAX_CANVAS_DIMENSION)
+}
+
+priv fn make_pipeline(
+    device: u64,
+    layout: u64,
+    module: u64,
+    format: u32,
+    mut s: Scratch,
+) -> u64 needs { Wgpu, Memory, std.Unsafe } {
+    let target = ColorTarget { format, blend: s.put(BlendState {}) }
+    let fragment = FragmentState { module, entry: s.text("fs_main"), targets: s.put(target) }
+    let p = Wgpu.render_pipeline(device, RenderPipelineDesc {
+        layout,
+        vertex: VertexState { module, entry: s.text("vs_main") },
+        fragment: s.put(fragment),
+    })
+    s.reset()
+    p
+}
+
+priv fn GpuState.ensure_rgba_pipeline(mut g: GpuState, format: u32) -> u64 needs { Wgpu, Memory, std.Unsafe } {
+    if g.pipelines.lookup(format) is .Some(p) { return p }
+    let p = make_pipeline(g.device, g.pipeline_layout, g.shader, format, mut g.scratch)
+    g.pipelines.insert(format, p)
+    p
+}
+
+priv fn GpuState.ensure_yuv_pipeline(mut g: GpuState, format: u32) -> u64 needs { Wgpu, Memory, std.Unsafe } {
+    if g.yuv_pipelines.lookup(format) is .Some(p) { return p }
+    let p = make_pipeline(g.device, g.yuv_pipeline_layout, g.yuv_shader, format, mut g.scratch)
+    g.yuv_pipelines.insert(format, p)
+    p
+}
+
+priv fn GpuState.ensure_shape_pipeline(mut g: GpuState, format: u32) -> u64 needs { Wgpu, Memory, std.Unsafe } {
+    if g.shape_pipelines.lookup(format) is .Some(p) { return p }
+    let p = make_pipeline(g.device, g.shape_pipeline_layout, g.shape_shader, format, mut g.scratch)
+    g.shape_pipelines.insert(format, p)
+    p
+}
+
+priv fn GpuState.ensure_uniform_slots(mut g: GpuState, required: u32) needs { Wgpu, std.Unsafe } fails { RenderError } {
+    if required <= g.uniform_capacity { return }
+    let new_cap = if g.uniform_capacity > 0u32 { g.uniform_capacity } else { 1u32 }
+    while new_cap < required {
+        if new_cap > 0x7fffffffu32 { new_cap = required } else { new_cap = new_cap * 2u32 }
+    }
+    let total = g.uniform_stride.to_u64() * new_cap.to_u64()
+    if total > g.max_buffer_size {
+        fail RenderError.InvalidBufferLength { expected: g.max_buffer_size, actual: total }
+    }
+    let (buf, bg) = make_dynamic_uniform_buffer(
+        g.device, g.uniform_bgl, g.uniform_stride, LAYER_UNIFORM_BYTES.to_u64(), new_cap, mut g.scratch,
+    )
+    Wgpu.drop_bind_group(g.uniform_bind_group)
+    Wgpu.drop_buffer(g.uniform_buffer)
+    g.uniform_buffer = buf
+    g.uniform_bind_group = bg
+    g.uniform_capacity = new_cap
+    g.next_uniform_slot = 0u32
+}
+
+priv fn GpuState.ensure_shape_uniform_slots(mut g: GpuState, required: u32) needs { Wgpu, std.Unsafe } fails { RenderError } {
+    if required <= g.shape_uniform_capacity { return }
+    let new_cap = if g.shape_uniform_capacity > 0u32 { g.shape_uniform_capacity } else { 1u32 }
+    while new_cap < required {
+        if new_cap > 0x7fffffffu32 { new_cap = required } else { new_cap = new_cap * 2u32 }
+    }
+    let total = g.shape_uniform_stride.to_u64() * new_cap.to_u64()
+    if total > g.max_buffer_size {
+        fail RenderError.InvalidBufferLength { expected: g.max_buffer_size, actual: total }
+    }
+    let (buf, bg) = make_dynamic_uniform_buffer(
+        g.device, g.shape_uniform_bgl, g.shape_uniform_stride, SHAPE_UNIFORM_BYTES.to_u64(), new_cap, mut g.scratch,
+    )
+    Wgpu.drop_bind_group(g.shape_uniform_bind_group)
+    Wgpu.drop_buffer(g.shape_uniform_buffer)
+    g.shape_uniform_buffer = buf
+    g.shape_uniform_bind_group = bg
+    g.shape_uniform_capacity = new_cap
+    g.next_shape_uniform_slot = 0u32
+}
+
+pub fn GpuState.write_layer_uniform(
+    mut g: GpuState,
+    queue: u64,
+    corners: [[f32; 4]; 4],
+    tint: [f32; 4],
+    flags: [f32; 4],
+) -> u32 needs { Wgpu } {
+    let slot = g.next_uniform_slot
+    g.next_uniform_slot = slot + 1u32
+    let offset = slot * g.uniform_stride
+    pack_layer_uniforms(mut g.layer_floats, corners, tint, flags)
+    Wgpu.write_buffer_f32(queue, g.uniform_buffer, offset.to_u64(), g.layer_floats.view_of(), LAYER_UNIFORM_BYTES.to_u64())
+    offset
+}
+
+priv fn GpuState.write_shape_uniform(
+    mut g: GpuState,
+    queue: u64,
+    shape_layer: EvaluatedShapeLayer,
+    canvas_width: u32,
+    canvas_height: u32,
+    params: ViewportDrawParams,
+    slot_opacity: f32,
+    srgb_flag: f32,
+) -> u32 needs { Wgpu } fails { RenderError } {
+    pack_shape_uniforms(mut g.shape_floats, shape_layer, canvas_width, canvas_height, params, slot_opacity, srgb_flag)?
+    let slot = g.next_shape_uniform_slot
+    g.next_shape_uniform_slot = slot + 1u32
+    let offset = slot * g.shape_uniform_stride
+    Wgpu.write_buffer_f32(queue, g.shape_uniform_buffer, offset.to_u64(), g.shape_floats.view_of(), SHAPE_UNIFORM_BYTES.to_u64())
+    offset
+}
+
+priv fn required_strided_plane_bytes(width: u32, height: u32, stride: u32) -> u64 fails { RenderError } {
+    if width == 0u32 || height == 0u32 {
+        fail RenderError.InvalidDimensions { width, height }
+    }
+    (height.to_u64() - 1u64) * stride.to_u64() + width.to_u64()
+}
+
+priv fn create_r8_plane_texture(device: u64, width: u32, height: u32) -> u64 needs { Wgpu } {
+    Wgpu.texture(device, TextureDesc {
+        usage: TEX_BINDING | TEX_COPY_DST,
+        size: Extent3d { w: width, h: height },
+        format: FORMAT_R8_UNORM,
+    })
+}
+
+priv fn write_r8_plane(queue: u64, texture: u64, data: [u8], width: u32, height: u32, stride: u32) needs { Wgpu } {
+    Wgpu.write_texture(
+        queue,
+        TextureCopy { texture },
+        data,
+        data.len(),
+        BufferDataLayout { offset: 0u64, bytes_per_row: stride, rows_per_image: height },
+        Extent3d { w: width, h: height },
+    )
+}
+
+/// Pure-wgpu scene renderer supporting per-format pipeline caching, dynamic uniform offsets,
+/// isolated layer `origin`/`scissor`/`srgb_blend`, `DeviceKey` recreation, `release_gpu()`,
+/// live image file refresh, and planar YUV420p video rendering.
+pub struct SceneRenderer {
+    device_key: Option<DeviceKey> = .None
+    has_gpu: bool = false
+    gpu: GpuState
+    keep_first_images: bool = false
+    /// When true, unimplemented R3/R5 layers (Text, Caption, Filtered, Transition) are skipped
+    /// instead of failing with `MissingPreparedText`/`MissingPreparedShaderEffect`.
+    skip_unimplemented_slots: bool = false
+}
+
+pub fn SceneRenderer.new() -> SceneRenderer {
+    SceneRenderer { gpu: GpuState.empty() }
+}
+
+pub fn SceneRenderer.for_export() -> SceneRenderer {
+    SceneRenderer { gpu: GpuState.empty(), keep_first_images: true }
+}
+
+pub fn SceneRenderer.device_key(r: SceneRenderer) -> Option<DeviceKey> { r.device_key }
+pub fn SceneRenderer.has_gpu_resources(r: SceneRenderer) -> bool { r.has_gpu }
+
+pub fn SceneRenderer.cached_pipeline_count(r: SceneRenderer) -> u64 {
+    if r.has_gpu { r.gpu.pipelines.len() } else { 0u64 }
+}
+
+pub fn SceneRenderer.pipeline_cached_for(r: SceneRenderer, format: u32) -> bool {
+    r.has_gpu && r.gpu.pipelines.contains(format)
+}
+
+pub fn SceneRenderer.cached_yuv_pipeline_count(r: SceneRenderer) -> u64 {
+    if r.has_gpu { r.gpu.yuv_pipelines.len() } else { 0u64 }
+}
+
+pub fn SceneRenderer.yuv_pipeline_cached_for(r: SceneRenderer, format: u32) -> bool {
+    r.has_gpu && r.gpu.yuv_pipelines.contains(format)
+}
+
+pub fn SceneRenderer.cached_shape_pipeline_count(r: SceneRenderer) -> u64 {
+    if r.has_gpu { r.gpu.shape_pipelines.len() } else { 0u64 }
+}
+
+pub fn SceneRenderer.probe_buffer(r: SceneRenderer) -> u64 {
+    if r.has_gpu { r.gpu.uniform_buffer } else { 0u64 }
+}
+
+pub fn SceneRenderer.image_texture_handle(r: SceneRenderer, media_id: str) -> Option<u64> {
+    if !r.has_gpu { return .None }
+    match r.gpu.textures.get_view(media_id) {
+        .Some(t) => .Some(t.texture),
+        .None => .None,
+    }
+}
+
+/// Ensures GPU resources are initialized for `device_key`, rebuilding all resources if
+/// `device_key` changed or resources were previously released. Returns `true` when (re)built.
+pub fn SceneRenderer.ensure_device(mut r: SceneRenderer, key: DeviceKey, device: u64) -> bool needs { Wgpu, Memory, std.Unsafe } {
+    if r.device_key == .Some(key) && r.has_gpu { return false }
+    r.release_gpu()
+    r.gpu = GpuState.new(device)
+    r.has_gpu = true
+    r.device_key = .Some(key)
+    true
+}
+
+/// Drops every GPU handle (pipelines, buffers, textures, sampler) and clears `device_key`.
+pub fn SceneRenderer.release_gpu(mut r: SceneRenderer) needs { Wgpu, Memory } {
+    if r.has_gpu {
+        r.gpu.close()
+        r.gpu = GpuState.empty()
+        r.has_gpu = false
+    }
+    r.device_key = .None
+}
+
+/// Resets the dynamic uniform buffer slot cursors at the start of a new frame/command submission.
+pub fn SceneRenderer.begin_frame(mut r: SceneRenderer) {
+    if r.has_gpu {
+        r.gpu.next_uniform_slot = 0u32
+        r.gpu.next_shape_uniform_slot = 0u32
+        r.gpu.effects_slot.begin_frame()
+    }
+}
+
+/// Creates a render target texture on the current device suitable for `ui.Window.show_texture`
+/// or offscreen readback.
+pub fn SceneRenderer.create_render_target(
+    mut r: SceneRenderer,
+    queue: u64,
+    width: u32,
+    height: u32,
+    format: u32,
+) -> RenderTarget needs { Wgpu, WgpuCallbacks, std.Unsafe } fails { RenderError } {
+    if !r.has_gpu { fail RenderError.DeviceNotInitialized }
+    r.gpu.check_alive(queue)?
+    let max_d = r.gpu.max_dim()
+    if width == 0u32 || height == 0u32 || width > max_d || height > max_d {
+        fail RenderError.InvalidDimensions { width, height }
+    }
+    let usage = TEX_RENDER_ATTACHMENT | TEX_BINDING | TEX_COPY_SRC
+    let texture = Wgpu.texture(r.gpu.device, TextureDesc { usage, size: Extent3d { w: width, h: height }, format })
+    let view = Wgpu.view(texture, 0u64)
+    RenderTarget { texture, view, width, height, format }
+}
+
+/// Uploads (or replaces) an RGBA8 sRGB image texture keyed by `media_id`.
+pub fn SceneRenderer.upload_image(
+    mut r: SceneRenderer,
+    queue: u64,
+    media_id: str,
+    width: u32,
+    height: u32,
+    rgba8_srgb: [u8],
+) needs { Wgpu, WgpuCallbacks, std.Unsafe } fails { RenderError } {
+    r.upload_image_with_source(queue, media_id, .None, width, height, rgba8_srgb)?
+}
+
+priv fn SceneRenderer.upload_image_with_source(
+    mut r: SceneRenderer,
+    queue: u64,
+    media_id: str,
+    move source: Option<ImageSource>,
+    width: u32,
+    height: u32,
+    rgba8_srgb: [u8],
+) needs { Wgpu, WgpuCallbacks, std.Unsafe } fails { RenderError } {
+    if !r.has_gpu { fail RenderError.DeviceNotInitialized }
+    r.gpu.check_alive(queue)?
+    let max_d = r.gpu.max_dim()
+    if width == 0u32 || height == 0u32 || width > max_d || height > max_d {
+        fail RenderError.InvalidDimensions { width, height }
+    }
+    let expected = width.to_u64() * height.to_u64() * 4u64
+    if rgba8_srgb.len() != expected {
+        fail RenderError.InvalidBufferLength { expected, actual: rgba8_srgb.len() }
+    }
+
+    let texture = Wgpu.texture(r.gpu.device, TextureDesc {
+        usage: TEX_BINDING | TEX_COPY_DST,
+        size: Extent3d { w: width, h: height },
+        format: FORMAT_RGBA8_UNORM,
+    })
+    Wgpu.write_texture(
+        queue,
+        TextureCopy { texture },
+        rgba8_srgb,
+        rgba8_srgb.len(),
+        BufferDataLayout { offset: 0u64, bytes_per_row: width * 4u32, rows_per_image: height },
+        Extent3d { w: width, h: height },
+    )
+    let view = Wgpu.view(texture, 0u64)
+    let entries: [BindGroupEntry; 2] = [
+        BindGroupEntry { binding: 0u32, view },
+        BindGroupEntry { binding: 1u32, sampler: r.gpu.sampler },
+    ]
+    let bind_group = Wgpu.bind_group(r.gpu.device, BindGroupDesc {
+        layout: r.gpu.texture_bgl, count: 2u64, entries: r.gpu.scratch.put_slice(entries),
+    })
+    r.gpu.scratch.reset()
+
+    if r.gpu.textures.remove(media_id) is .Some(old) { old.drop() }
+    r.gpu.textures.insert(media_id.clone(), CachedTexture { source: move source, texture, view, bind_group })
+}
+
+/// Uploads (or updates in-place) planar `R8Unorm` Y/U/V textures keyed by `media_id`.
+/// Reuses existing GPU textures and bind groups with zero reallocation when dimensions match.
+pub fn SceneRenderer.upload_yuv420p(
+    mut r: SceneRenderer,
+    queue: u64,
+    media_id: str,
+    frame: Yuv420pPlaneData,
+) needs { Wgpu, WgpuCallbacks, std.Unsafe } fails { RenderError } {
+    if !r.has_gpu { fail RenderError.DeviceNotInitialized }
+    r.gpu.check_alive(queue)?
+    let max_d = r.gpu.max_dim()
+    let width = frame.width
+    let height = frame.height
+    if width == 0u32 || height == 0u32 || width > max_d || height > max_d {
+        fail RenderError.InvalidDimensions { width, height }
+    }
+    let uv_w = (width + 1u32) / 2u32
+    let uv_h = (height + 1u32) / 2u32
+
+    if frame.y_stride < width {
+        fail RenderError.InvalidBufferLength { expected: width.to_u64(), actual: frame.y_stride.to_u64() }
+    }
+    if frame.uv_stride < uv_w {
+        fail RenderError.InvalidBufferLength { expected: uv_w.to_u64(), actual: frame.uv_stride.to_u64() }
+    }
+    let min_y = required_strided_plane_bytes(width, height, frame.y_stride)?
+    if frame.y_plane.len() < min_y {
+        fail RenderError.InvalidBufferLength { expected: min_y, actual: frame.y_plane.len() }
+    }
+    let min_uv = required_strided_plane_bytes(uv_w, uv_h, frame.uv_stride)?
+    if frame.u_plane.len() < min_uv {
+        fail RenderError.InvalidBufferLength { expected: min_uv, actual: frame.u_plane.len() }
+    }
+    if frame.v_plane.len() < min_uv {
+        fail RenderError.InvalidBufferLength { expected: min_uv, actual: frame.v_plane.len() }
+    }
+
+    let needs_alloc = match r.gpu.yuv_textures.get_view(media_id) {
+        .Some(t) => t.width != width || t.height != height,
+        .None => true,
+    }
+
+    if needs_alloc {
+        let y_tex = create_r8_plane_texture(r.gpu.device, width, height)
+        let u_tex = create_r8_plane_texture(r.gpu.device, uv_w, uv_h)
+        let v_tex = create_r8_plane_texture(r.gpu.device, uv_w, uv_h)
+        let y_view = Wgpu.view(y_tex, 0u64)
+        let u_view = Wgpu.view(u_tex, 0u64)
+        let v_view = Wgpu.view(v_tex, 0u64)
+        let entries: [BindGroupEntry; 4] = [
+            BindGroupEntry { binding: 0u32, view: y_view },
+            BindGroupEntry { binding: 1u32, view: u_view },
+            BindGroupEntry { binding: 2u32, view: v_view },
+            BindGroupEntry { binding: 3u32, sampler: r.gpu.sampler },
+        ]
+        let bg = Wgpu.bind_group(r.gpu.device, BindGroupDesc {
+            layout: r.gpu.yuv_bgl, count: 4u64, entries: r.gpu.scratch.put_slice(entries),
+        })
+        r.gpu.scratch.reset()
+        if r.gpu.yuv_textures.remove(media_id) is .Some(old) { old.drop() }
+        r.gpu.yuv_textures.insert(media_id.clone(), CachedYuvTexture {
+            width, height,
+            color_space: frame.color_space, color_range: frame.color_range,
+            y_texture: y_tex, u_texture: u_tex, v_texture: v_tex,
+            y_view, u_view, v_view, bind_group: bg,
+        })
+    } else {
+        if r.gpu.yuv_textures.remove(media_id) is .Some(existing) {
+            let updated = CachedYuvTexture {
+                color_space: frame.color_space,
+                color_range: frame.color_range,
+                ..existing
+            }
+            r.gpu.yuv_textures.insert(media_id.clone(), move updated)
+        }
+    }
+
+    let .Some(cached) = r.gpu.yuv_textures.get_view(media_id) else {
+        fail RenderError.MissingUploadedTexture { media_id: media_id.clone() }
+    }
+    write_r8_plane(queue, cached.y_texture, frame.y_plane.view_of(), width, height, frame.y_stride)
+    write_r8_plane(queue, cached.u_texture, frame.u_plane.view_of(), uv_w, uv_h, frame.uv_stride)
+    write_r8_plane(queue, cached.v_texture, frame.v_plane.view_of(), uv_w, uv_h, frame.uv_stride)
+}
+
+/// Returns `true` when an image file drawn by `layers` was edited or replaced since it was last
+/// prepared, so callers that skip preparing an unchanged scene know to prepare it again.
+pub fn SceneRenderer.image_files_changed(r: SceneRenderer, layers: Vec<EvaluatedLayer>) -> bool needs { std.sys.Fs } {
+    if !r.has_gpu { return false }
+    for layer in layers {
+        if layer is .Image(img) {
+            if r.gpu.textures.get_view(img.media_id) is .Some(tex) {
+                if tex.source is .Some(src) {
+                    if FileStamp.read(src.path) is .Some(now) {
+                        if src.stamp != .Some(now) { return true }
+                    }
+                }
+            }
+        }
+    }
+    false
+}
+
+priv fn SceneRenderer.prepare_single_image_layer(
+    mut r: SceneRenderer,
+    queue: u64,
+    project_dir: str,
+    layer: EvaluatedImageLayer,
+) needs { Wgpu, WgpuCallbacks, std.Unsafe, std.sys.Fs, std.sys.Stdio } fails { RenderError } {
+    if !r.has_gpu { fail RenderError.DeviceNotInitialized }
+    r.gpu.check_alive(queue)?
+    let max_d = r.gpu.max_dim()
+    if layer.source_width == 0u32 || layer.source_height == 0u32 || layer.source_width > max_d || layer.source_height > max_d {
+        fail RenderError.InvalidDimensions { width: layer.source_width, height: layer.source_height }
+    }
+    let path = std.path.join(project_dir, layer.asset_path)
+
+    let has_picture = false
+    let last_stamp: Option<FileStamp> = .None
+    if r.gpu.textures.get_view(layer.media_id) is .Some(tex) {
+        if tex.source is .Some(src) {
+            if src.path == path {
+                has_picture = true
+                last_stamp = src.stamp
+            }
+        }
+    }
+    if has_picture && r.keep_first_images { return }
+
+    let resolved_res = try resolve_project_asset_path(project_dir, layer.asset_path)
+    // Read stamp before pixels so a replacement during decode is caught on the next call.
+    let stamp = FileStamp.read(path)
+    if resolved_res.is_ok() && stamp.is_some() && has_picture && last_stamp == stamp {
+        return
+    }
+
+    let load_res = try {
+        let file = resolved_res?
+        let bytes = read_image_file_bounded(file)?
+        if has_picture && is_cut_off_jpeg(bytes.view_of()) {
+            fail RenderError.ImageDecode { message: "the JPEG ends before its last pixels" }
+        }
+        let decoded = decode_image_bytes_bounded(bytes.view_of())?
+        let src = ImageSource { path: path.clone(), stamp, reported: .None }
+        r.upload_image_with_source(queue, layer.media_id, .Some(move src), decoded.width, decoded.height, decoded.pixels.view_of())?
+    }
+    match load_res {
+        .Ok(()) => {},
+        .Err(err) => {
+            if has_picture {
+                r.keep_last_picture(layer.media_id, stamp, err)
+            } else {
+                fail err
+            }
+        },
+    }
+}
+
+priv fn SceneRenderer.keep_last_picture(
+    mut r: SceneRenderer,
+    media_id: str,
+    stamp: Option<FileStamp>,
+    err: RenderError,
+) needs { std.sys.Stdio } {
+    if !r.has_gpu { return }
+    let .Some(tex) = r.gpu.textures.remove(media_id) else { return }
+    let new_source: Option<ImageSource> = match move tex.source {
+        .None => .None,
+        .Some(src) => {
+            let new_reported = src.reported
+            let new_stamp = src.stamp
+            if new_reported != .Some(stamp) {
+                std.sys.Stdio.eprintln("render: still drawing the last picture of `${src.path}`: ${err.message()}")
+                new_reported = .Some(stamp)
+            }
+            let bad_contents = match err {
+                .ImageDecode { .. } => true,
+                .InvalidDimensions { .. } => true,
+                .AssetTooLarge { .. } => true,
+                _ => false,
+            }
+            if stamp.is_some() && bad_contents {
+                new_stamp = stamp
+            }
+            .Some(ImageSource { path: move src.path, stamp: new_stamp, reported: new_reported })
+        },
+    }
+    r.gpu.textures.insert(media_id.clone(), CachedTexture {
+        source: move new_source,
+        texture: tex.texture,
+        view: tex.view,
+        bind_group: tex.bind_group,
+    })
+}
+
+/// Loads, decodes (bounded), and uploads all image assets required by `frame` from `<project>/assets/`.
+pub fn SceneRenderer.prepare_frame_images_from_project(
+    mut r: SceneRenderer,
+    queue: u64,
+    project_dir: str,
+    frame: EvaluatedFrame,
+) needs { Wgpu, WgpuCallbacks, std.Unsafe, std.sys.Fs, std.sys.Stdio } fails { RenderError } {
+    if !r.has_gpu { fail RenderError.DeviceNotInitialized }
+    r.gpu.check_alive(queue)?
+    let device = r.gpu.device
+    let max_d = r.gpu.max_dim()
+    let skip = r.skip_unimplemented_slots
+
+    for layer in frame.layers {
+        match layer {
+            .Image(img) => r.prepare_single_image_layer(queue, project_dir, img)?,
+            .Video(_) => {},
+            .Audio(_) => {},
+            .Shape(sh) => sh.validate()?,
+            .Text(tx) => r.gpu.text_slot.prepare_text(device, queue, max_d, tx, skip)?,
+            .Caption(cp) => r.gpu.text_slot.prepare_caption(device, queue, max_d, cp, skip)?,
+            .Filtered(_) => {},
+            .Transition(_) => {},
+        }
+    }
+    r.gpu.effects_slot.prepare_frame_effects(device, queue, project_dir, frame, skip)?
+}
+
+pub fn SceneRenderer.prepare_scene_from_project(
+    mut r: SceneRenderer,
+    queue: u64,
+    project_dir: str,
+    scene: EvaluatedScene,
+) needs { Wgpu, WgpuCallbacks, std.Unsafe, std.sys.Fs, std.sys.Stdio } fails { RenderError } {
+    let frame = EvaluatedFrame.from_scene(scene)
+    r.prepare_frame_images_from_project(queue, project_dir, frame)?
+}
+
+priv fn resolve_yuv_lookup_key(g: GpuState, frame: EvaluatedFrame, vid: EvaluatedVideoLayer) -> str fails { RenderError } {
+    let cache_key = yuv_layer_cache_key(vid.track_id, vid.clip_id)
+    if g.yuv_textures.contains(cache_key) { return cache_key }
+    let has_composite = for k in g.yuv_textures.keys_view() {
+        if k.contains("/") { break true }
+    } else {
+        false
+    }
+    let media_count: u64 = 0u64
+    for l in frame.layers {
+        if l is .Video(v) {
+            if v.media_id == vid.media_id { media_count += 1u64 }
+        }
+    }
+    if !has_composite && media_count == 1u64 && g.yuv_textures.contains(vid.media_id) {
+        vid.media_id.clone()
+    } else {
+        fail RenderError.MissingUploadedTexture { media_id: cache_key }
+    }
+}
+
+/// Renders `scene` into an existing `WGPURenderPassEncoder`.
+pub fn SceneRenderer.render_into_pass(
+    mut r: SceneRenderer,
+    queue: u64,
+    pass: u64,
+    scene: EvaluatedScene,
+    params: ViewportDrawParams,
+) needs { Wgpu, Memory, WgpuCallbacks, std.Unsafe } fails { RenderError } {
+    let frame = EvaluatedFrame.from_scene(scene)
+    r.render_frame_into_pass_with_guides(queue, pass, frame, params, .None)?
+}
+
+pub fn SceneRenderer.render_into_pass_with_guides(
+    mut r: SceneRenderer,
+    queue: u64,
+    pass: u64,
+    scene: EvaluatedScene,
+    params: ViewportDrawParams,
+    guides: Option<GuideOverlayConfig>,
+) needs { Wgpu, Memory, WgpuCallbacks, std.Unsafe } fails { RenderError } {
+    let frame = EvaluatedFrame.from_scene(scene)
+    r.render_frame_into_pass_with_guides(queue, pass, frame, params, guides)?
+}
+
+pub fn SceneRenderer.render_frame_into_pass(
+    mut r: SceneRenderer,
+    queue: u64,
+    pass: u64,
+    frame: EvaluatedFrame,
+    params: ViewportDrawParams,
+) needs { Wgpu, Memory, WgpuCallbacks, std.Unsafe } fails { RenderError } {
+    r.render_frame_into_pass_with_guides(queue, pass, frame, params, .None)?
+}
+
+/// Renders `frame` into an existing `WGPURenderPassEncoder`, obeying `params.{rect, origin, size,
+/// scissor, format, srgb_blend, opacity}` and drawing optional guides on top.
+pub fn SceneRenderer.render_frame_into_pass_with_guides(
+    mut r: SceneRenderer,
+    queue: u64,
+    pass: u64,
+    frame: EvaluatedFrame,
+    params: ViewportDrawParams,
+    guides: Option<GuideOverlayConfig>,
+) needs { Wgpu, Memory, WgpuCallbacks, std.Unsafe } fails { RenderError } {
+    if !r.has_gpu { fail RenderError.DeviceNotInitialized }
+    r.gpu.check_alive(queue)?
+
+    if frame.canvas_width == 0u32 || frame.canvas_height == 0u32 {
+        fail RenderError.InvalidDimensions { width: frame.canvas_width, height: frame.canvas_height }
+    }
+    let active_guide_count: u64 = match guides {
+        .Some(cfg) => cfg.validate_active()?,
+        .None => 0u64,
+    }
+    if params.size[0] == 0u32 || params.size[1] == 0u32 { return }
+    let .Some(sc) = clamp_scissor(params.scissor, params.size) else { return }
+
+    // Upload 1x1 white texel once per GPU device lifecycle.
+    if !r.gpu.white_uploaded {
+        let white: [u8; 4] = [255u8, 255u8, 255u8, 255u8]
+        Wgpu.write_texture(
+            queue,
+            TextureCopy { texture: r.gpu.white_texture },
+            white,
+            4u64,
+            BufferDataLayout { offset: 0u64, bytes_per_row: 4u32, rows_per_image: 1u32 },
+            Extent3d { w: 1u32, h: 1u32 },
+        )
+        r.gpu.white_uploaded = true
+    }
+
+    // Reserve uniform buffer slots up front so buffers never reallocate mid-pass.
+    let shape_draws: u32 = 0u32
+    for l in frame.layers {
+        if l is .Shape(_) { shape_draws += 1u32 }
+    }
+    let layer_draws_needed = frame.layers.len().to_u32() + 1u32 + active_guide_count.to_u32() * 4u32
+    r.gpu.ensure_uniform_slots(r.gpu.next_uniform_slot + layer_draws_needed)?
+    r.gpu.ensure_shape_uniform_slots(r.gpu.next_shape_uniform_slot + shape_draws)?
+
+    // Pre-warm RGBA, YUV, and Shape pipelines for `params.format`.
+    let rgba_pipeline = r.gpu.ensure_rgba_pipeline(params.format)
+    let yuv_pipeline = r.gpu.ensure_yuv_pipeline(params.format)
+    let shape_pipeline = r.gpu.ensure_shape_pipeline(params.format)
+
+    Wgpu.set_scissor(pass, sc[0], sc[1], sc[2], sc[3])
+
+    let srgb_flag: f32 = if params.srgb_blend { 1.0 } else { 0.0 }
+    let slot_opacity = std.f32.clamp(params.opacity, 0.0, 1.0)
+    let skip = r.skip_unimplemented_slots
+
+    // 1. Background quad covering the viewport slot.
+    let bg_corners = compute_canvas_quad_ndc(frame.canvas_width, frame.canvas_height, params)
+    let bg_tint: [f32; 4] = [frame.background.r, frame.background.g, frame.background.b, frame.background.a]
+    let bg_flags: [f32; 4] = [slot_opacity, srgb_flag, 0.0, 0.0]
+    let bg_off = r.gpu.write_layer_uniform(queue, bg_corners, bg_tint, bg_flags)
+    let bg_offs: [u32; 1] = [bg_off]
+    Wgpu.set_pipeline(pass, rgba_pipeline)
+    Wgpu.set_bind_group(pass, 0u32, r.gpu.uniform_bind_group, 1u64, bg_offs)
+    Wgpu.set_bind_group_static(pass, 1u32, r.gpu.white_bind_group, 0u64, 0u64)
+    Wgpu.draw(pass, 6u32, 1u32, 0u32, 0u32)
+
+    // 2. Visible layers in painter's order (shapes, images, video + modular R3/R5 slots).
+    let layer_idx: u64 = 0u64
+    while layer_idx < frame.layers.len() {
+        let layer = frame.layers[layer_idx]
+        match layer {
+            .Image(img) => {
+                let .Some(cached_tex) = r.gpu.textures.get_view(img.media_id) else {
+                    fail RenderError.MissingUploadedTexture { media_id: img.media_id.clone() }
+                }
+                let tex_bg = cached_tex.bind_group
+                let corners = compute_quad_ndc(
+                    img.transform, img.source_width, img.source_height,
+                    frame.canvas_width, frame.canvas_height, params,
+                )
+                let tint: [f32; 4] = [1.0, 1.0, 1.0, 1.0]
+                let flags: [f32; 4] = [std.f32.clamp(img.opacity * slot_opacity, 0.0, 1.0), srgb_flag, 0.0, 0.0]
+                let off = r.gpu.write_layer_uniform(queue, corners, tint, flags)
+                let offs: [u32; 1] = [off]
+                Wgpu.set_pipeline(pass, rgba_pipeline)
+                Wgpu.set_bind_group(pass, 0u32, r.gpu.uniform_bind_group, 1u64, offs)
+                Wgpu.set_bind_group_static(pass, 1u32, tex_bg, 0u64, 0u64)
+                Wgpu.draw(pass, 6u32, 1u32, 0u32, 0u32)
+            },
+            .Video(vid) => {
+                let lookup_key = resolve_yuv_lookup_key(r.gpu, frame, vid)?
+                let .Some(cached_yuv) = r.gpu.yuv_textures.get_view(lookup_key) else {
+                    fail RenderError.MissingUploadedTexture { media_id: lookup_key }
+                }
+                let yuv_bg = cached_yuv.bind_group
+                let space_flag: f32 = match cached_yuv.color_space { .Bt709 => 0.0, .Bt601 => 1.0 }
+                let range_flag: f32 = match cached_yuv.color_range { .Limited => 0.0, .Full => 1.0 }
+                let corners = compute_quad_ndc(
+                    vid.transform, vid.source_width, vid.source_height,
+                    frame.canvas_width, frame.canvas_height, params,
+                )
+                let tint: [f32; 4] = [1.0, 1.0, 1.0, 1.0]
+                let flags: [f32; 4] = [std.f32.clamp(vid.opacity * slot_opacity, 0.0, 1.0), srgb_flag, space_flag, range_flag]
+                let off = r.gpu.write_layer_uniform(queue, corners, tint, flags)
+                let offs: [u32; 1] = [off]
+                Wgpu.set_pipeline(pass, yuv_pipeline)
+                Wgpu.set_bind_group(pass, 0u32, r.gpu.uniform_bind_group, 1u64, offs)
+                Wgpu.set_bind_group_static(pass, 1u32, yuv_bg, 0u64, 0u64)
+                Wgpu.draw(pass, 6u32, 1u32, 0u32, 0u32)
+            },
+            .Shape(sh) => {
+                let off = r.gpu.write_shape_uniform(queue, sh, frame.canvas_width, frame.canvas_height, params, slot_opacity, srgb_flag)?
+                let offs: [u32; 1] = [off]
+                Wgpu.set_pipeline(pass, shape_pipeline)
+                Wgpu.set_bind_group(pass, 0u32, r.gpu.shape_uniform_bind_group, 1u64, offs)
+                Wgpu.draw(pass, 6u32, 1u32, 0u32, 0u32)
+            },
+            // R3 slot: canvas text & animated captions
+            .Text(tx) => r.gpu.text_slot.draw_text(pass, tx, frame.canvas_width, frame.canvas_height, params, skip)?,
+            .Caption(cp) => r.gpu.text_slot.draw_caption(pass, cp, frame.canvas_width, frame.canvas_height, params, skip)?,
+            // R5 slot: built-in shader filters & clip-to-clip transitions
+            .Filtered(fl) => r.gpu.effects_slot.draw_filtered(pass, layer_idx, fl, frame.canvas_width, frame.canvas_height, params, skip)?,
+            .Transition(tr) => r.gpu.effects_slot.draw_transition(pass, layer_idx, tr, frame.canvas_width, frame.canvas_height, params, skip)?,
+            .Audio(_) => {},
+        }
+        layer_idx += 1u64
+    }
+
+    // 3. R6 slot: optional non-exported geometric guide overlays drawn on top of all layers.
+    if active_guide_count > 0u64 {
+        if guides is .Some(cfg) {
+            Wgpu.set_pipeline(pass, rgba_pipeline)
+            draw_guide_overlays(mut r.gpu, queue, pass, frame.canvas_width, frame.canvas_height, params, slot_opacity, srgb_flag, cfg)
+        }
+    }
+}
+
+/// Renders `frame` into a caller-provided `RenderTarget` (e.g., on a lent `ui.Window` GPU device)
+/// and submits to `queue` without readback.
+pub fn SceneRenderer.render_frame_to_target(
+    mut r: SceneRenderer,
+    queue: u64,
+    target: RenderTarget,
+    project_dir: str,
+    frame: EvaluatedFrame,
+    params: ViewportDrawParams,
+    guides: Option<GuideOverlayConfig>,
+) needs { Wgpu, Memory, WgpuCallbacks, std.Unsafe, std.sys.Fs, std.sys.Stdio } fails { RenderError } {
+    if guides is .Some(cfg) { let _ = cfg.validate_active()? }
+    r.begin_frame()
+    r.prepare_frame_images_from_project(queue, project_dir, frame)?
+
+    if !r.has_gpu { fail RenderError.DeviceNotInitialized }
+    r.gpu.check_alive(queue)?
+    let device = r.gpu.device
+    let color_att = r.gpu.scratch.put_color_attachment(ColorAttachment { view: target.view })
+    let encoder = Wgpu.encoder(device, 0u64)
+    let pass = Wgpu.begin_pass(encoder, RenderPassDesc { colors: color_att })
+    r.gpu.scratch.reset()
+
+    let draw_res = try r.render_frame_into_pass_with_guides(queue, pass, frame, params, guides)
+    Wgpu.end_pass(pass)
+    Wgpu.drop_pass(pass)
+    match draw_res {
+        .Ok(()) => {},
+        .Err(err) => {
+            Wgpu.drop_encoder(encoder)
+            fail err
+        },
+    }
+    r.gpu.check_alive(queue)?
+    let cmds: [u64; 1] = [Wgpu.finish(encoder, 0u64)]
+    Wgpu.submit(queue, 1u64, cmds)
+    Wgpu.drop_commands(cmds[0])
+    Wgpu.drop_encoder(encoder)
+}
+
+pub fn SceneRenderer.render_scene_to_target(
+    mut r: SceneRenderer,
+    queue: u64,
+    target: RenderTarget,
+    project_dir: str,
+    scene: EvaluatedScene,
+    params: ViewportDrawParams,
+    guides: Option<GuideOverlayConfig>,
+) needs { Wgpu, Memory, WgpuCallbacks, std.Unsafe, std.sys.Fs, std.sys.Stdio } fails { RenderError } {
+    let frame = EvaluatedFrame.from_scene(scene)
+    r.render_frame_to_target(queue, target, project_dir, frame, params, guides)?
+}

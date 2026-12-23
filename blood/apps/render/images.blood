@@ -1,0 +1,496 @@
+/// Bounded image file I/O, asset path traversal/symlink checks, file stamps for live cache
+/// refresh, cut-off JPEG detection, PNG/JPEG/WebP/BMP decoding via `image`, PNG encoding, and
+/// half-float / sRGB pixel readback conversion matching `crates/zonda-render/src/{image_io,file_stamp,offscreen}.rs`.
+namespace render
+
+pub const MAX_COPY_IMPORT_BYTES: u64 = 25u64 * 1024u64 * 1024u64
+pub const MAX_IMAGE_DECODE_ALLOC_BYTES: u64 = 256u64 * 1024u64 * 1024u64
+pub const MAX_IMAGE_DECODE_PIXELS: u64 = MAX_IMAGE_DECODE_ALLOC_BYTES / 4u64
+const MAX_WEBP_RIFF_CHUNKS: u64 = 64u64
+
+/// Identifies one state of a file on disk, so an edited or replaced file is read again.
+@derive(Copy, Eq, Show)
+pub struct FileStamp {
+    len: u64
+    modified_ns: i64
+    dev: u64
+    inode: u64
+    inode_hi: u64
+    changed_ns: i64
+}
+
+pub fn FileStamp.read(path: str) -> Option<FileStamp> needs { std.sys.Fs } {
+    try {
+        let st = std.sys.Fs.stat(path)?
+        let final_st = if st.kind is .Symlink {
+            let resolved = std.sys.Fs.resolve(path)?
+            std.sys.Fs.stat(resolved)?
+        } else {
+            st
+        }
+        .Some(FileStamp {
+            len: final_st.len,
+            modified_ns: final_st.modified.ns,
+            dev: final_st.dev,
+            inode: final_st.inode,
+            inode_hi: final_st.inode_hi,
+            changed_ns: final_st.changed.ns,
+        })
+    } catch { std.sys.IoError { .. } => .None }
+}
+
+pub struct ImageSource {
+    path: str
+    stamp: Option<FileStamp>
+    reported: Option<Option<FileStamp>>
+}
+
+/// Lexically rejects empty paths, NUL bytes, and `..` segments delimited by `/` or `\`.
+pub fn validate_no_traversal(path: str) fails { RenderError } {
+    let bytes = std.bytes.of_str(path)
+    if bytes.is_empty() { fail RenderError.PathTraversal { path: path.clone() } }
+    let seg_len: u64 = 0u64
+    let seg_all_dots = true
+    let i: u64 = 0u64
+    while i < bytes.len() {
+        let b = bytes[i]
+        if b == '/' || b == '\\' {
+            if seg_len == 2u64 && seg_all_dots { fail RenderError.PathTraversal { path: path.clone() } }
+            seg_len = 0u64
+            seg_all_dots = true
+        } else {
+            if b == 0u8 { fail RenderError.PathTraversal { path: path.clone() } }
+            if seg_len < 3u64 { seg_len += 1u64 }
+            if b != '.' { seg_all_dots = false }
+        }
+        i += 1u64
+    }
+    if seg_len == 2u64 && seg_all_dots { fail RenderError.PathTraversal { path: path.clone() } }
+}
+
+priv fn path_is_within(child: str, root: str) -> bool {
+    if child == root { return true }
+    if root == "/" { return child.starts_with("/") }
+    child.starts_with("${root}/")
+}
+
+/// Validates a project-relative asset path under `assets/` and resolves it safely inside
+/// `<project>/assets/`, rejecting traversal and symlink escapes.
+pub fn resolve_project_asset_path(project_dir: str, asset_rel_path: str) -> str needs { std.sys.Fs } fails { RenderError } {
+    validate_no_traversal(project_dir)?
+    validate_no_traversal(asset_rel_path)?
+    if asset_rel_path.starts_with("/") || asset_rel_path.starts_with("\\") {
+        fail RenderError.PathTraversal { path: asset_rel_path.clone() }
+    }
+    let parts = asset_rel_path.split("/")
+    if parts.len() < 2u64 || parts[0] != "assets" {
+        fail RenderError.PathTraversal { path: asset_rel_path.clone() }
+    }
+
+    let canon_project = try { std.sys.Fs.resolve(project_dir)? } catch { e => fail RenderError.Io { path: project_dir.clone(), message: e.kind.message() } }
+    let proj_st = try { std.sys.Fs.stat(canon_project)? } catch { e => fail RenderError.Io { path: canon_project.clone(), message: e.kind.message() } }
+    if !(proj_st.kind is .Dir) {
+        fail RenderError.Io { path: canon_project, message: "project path is not a directory" }
+    }
+
+    let assets_cand = std.path.join(canon_project, "assets")
+    let _ = try { std.sys.Fs.stat(assets_cand)? } catch { e => fail RenderError.Io { path: assets_cand, message: e.kind.message() } }
+    let canon_assets = try { std.sys.Fs.resolve(assets_cand)? } catch { _ => fail RenderError.PathTraversal { path: asset_rel_path.clone() } }
+    if !path_is_within(canon_assets, canon_project) {
+        fail RenderError.PathTraversal { path: asset_rel_path.clone() }
+    }
+    let assets_st = try { std.sys.Fs.stat(canon_assets)? } catch { e => fail RenderError.Io { path: canon_assets, message: e.kind.message() } }
+    if !(assets_st.kind is .Dir) {
+        fail RenderError.Io { path: canon_assets, message: "assets path is not a directory" }
+    }
+
+    let current = canon_assets.clone()
+    let idx: u64 = 1u64
+    while idx < parts.len() {
+        let seg = parts[idx]
+        if seg == "" || seg == "." {
+            idx += 1u64
+            continue
+        }
+        if seg == ".." || seg.contains("\\") {
+            fail RenderError.PathTraversal { path: asset_rel_path.clone() }
+        }
+        let next_cand = std.path.join(current, seg)
+        let _ = try { std.sys.Fs.stat(next_cand)? } catch { e => fail RenderError.Io { path: next_cand, message: e.kind.message() } }
+        let next_canon = try { std.sys.Fs.resolve(next_cand)? } catch { _ => fail RenderError.PathTraversal { path: asset_rel_path.clone() } }
+        if !path_is_within(next_canon, canon_assets) {
+            fail RenderError.PathTraversal { path: asset_rel_path.clone() }
+        }
+        current = next_canon
+        idx += 1u64
+    }
+    current
+}
+
+/// Validates an export target path inside `<project>/exports/` without traversal or symlink escape,
+/// creating validated parent directories inside `exports/` as needed.
+pub fn resolve_export_target_path(project_dir: str, output_path: str) -> str needs { std.sys.Fs } fails { RenderError } {
+    validate_no_traversal(project_dir)?
+    validate_no_traversal(output_path)?
+    let canon_project = try { std.sys.Fs.resolve(project_dir)? } catch { e => fail RenderError.Io { path: project_dir.clone(), message: e.kind.message() } }
+    let exports_root = std.path.join(canon_project, "exports")
+    let raw_exports = std.path.join(project_dir, "exports")
+    let rel: str = if output_path.starts_with("/") {
+        if output_path.starts_with("${exports_root}/") {
+            "${output_path[exports_root.len() + 1u64..]}"
+        } else if output_path.starts_with("${raw_exports}/") {
+            "${output_path[raw_exports.len() + 1u64..]}"
+        } else {
+            fail RenderError.PathTraversal { path: output_path.clone() }
+        }
+    } else {
+        output_path.clone()
+    }
+    if rel.is_empty() { fail RenderError.PathTraversal { path: output_path.clone() } }
+    let target = std.path.join(exports_root, rel)
+    let parent = try { std.path.parent(target)? } catch { _ => fail RenderError.PathTraversal { path: output_path.clone() } }
+    try { std.sys.Fs.make_dir_all(parent)? } catch { e => fail RenderError.Io { path: parent, message: e.kind.message() } }
+    let canon_exports = try { std.sys.Fs.resolve(exports_root)? } catch { e => fail RenderError.Io { path: exports_root, message: e.kind.message() } }
+    let canon_parent = try { std.sys.Fs.resolve(parent)? } catch { e => fail RenderError.Io { path: parent, message: e.kind.message() } }
+    if !path_is_within(canon_exports, canon_project) || !path_is_within(canon_parent, canon_exports) {
+        fail RenderError.PathTraversal { path: output_path.clone() }
+    }
+    let parts = rel.split("/")
+    let leaf = parts[parts.len() - 1u64]
+    if leaf.is_empty() || leaf == "." || leaf == ".." {
+        fail RenderError.PathTraversal { path: output_path.clone() }
+    }
+    std.path.join(canon_parent, leaf)
+}
+
+priv fn close_fd_quiet(move fd: std.os.Fd) needs { std.sys.Fs } {
+    match (try std.sys.Fs.close(move fd)) {
+        .Ok(_) => {},
+        .Err(_) => {},
+    }
+}
+
+/// Reads a bounded regular image file (`<= 25 MiB`) from disk without blocking on FIFOs.
+pub fn read_image_file_bounded(path: str) -> Vec<u8> needs { std.sys.Fs } fails { RenderError } {
+    let fd = try { std.sys.Fs.open(path, .ReadNonBlock)? } catch { e => fail RenderError.Io { path: path.clone(), message: e.kind.message() } }
+    let st = match (try std.sys.Fs.stat_fd(fd)) {
+        .Ok(v) => v,
+        .Err(e) => {
+            close_fd_quiet(move fd)
+            fail RenderError.Io { path: path.clone(), message: e.kind.message() }
+        },
+    }
+    if !(st.kind is .File) {
+        close_fd_quiet(move fd)
+        fail RenderError.ImageDecode { message: "expected regular image file at ${path}" }
+    }
+    if st.len > MAX_COPY_IMPORT_BYTES {
+        close_fd_quiet(move fd)
+        fail RenderError.AssetTooLarge { actual: st.len, max: MAX_COPY_IMPORT_BYTES }
+    }
+    let buf = std.bytes.Bytes.with_capacity(st.len)
+    loop {
+        let n = match (try std.sys.Fs.read_some(fd, mut buf)) {
+            .Ok(v) => v,
+            .Err(e) => {
+                close_fd_quiet(move fd)
+                fail RenderError.Io { path: path.clone(), message: e.kind.message() }
+            },
+        }
+        if n == 0u64 { break }
+        if buf.len() > MAX_COPY_IMPORT_BYTES {
+            close_fd_quiet(move fd)
+            fail RenderError.AssetTooLarge { actual: buf.len(), max: MAX_COPY_IMPORT_BYTES }
+        }
+    }
+    close_fd_quiet(move fd)
+    std.bytes.Bytes.into_vec(move buf)
+}
+
+/// Returns `true` for a JPEG without its end marker (`FF D9`), as when it is still being written.
+/// Skips metadata segments by length so embedded thumbnails do not trigger a false positive.
+pub fn is_cut_off_jpeg(bytes: [u8]) -> bool {
+    let n = bytes.len()
+    if n < 2u64 || bytes[0] != 0xffu8 || bytes[1] != 0xd8u8 { return false }
+    let i: u64 = 2u64
+    while i < n {
+        let b = bytes[i]
+        if b != 0xffu8 {
+            i += 1u64
+            continue
+        }
+        if i + 1u64 >= n { return true }
+        let m = bytes[i + 1u64]
+        if m == 0xd9u8 { return false }
+        if m == 0x00u8 || m == 0x01u8 || (m >= 0xd0u8 && m <= 0xd7u8) {
+            i += 2u64
+            continue
+        }
+        if m == 0xffu8 {
+            i += 1u64
+            continue
+        }
+        // Length-prefixed marker segment.
+        if i + 3u64 >= n { return true }
+        let seg_len = bytes[i + 2u64].to_u64() * 256u64 + bytes[i + 3u64].to_u64()
+        let next = i + 2u64 + seg_len
+        if next > n { return true }
+        i = next
+    }
+    true
+}
+
+priv fn validate_static_webp_container(bytes: [u8]) fails { RenderError } {
+    if bytes.len() < 12u64 || !std.bytes.eq(bytes[0..4], b"RIFF") || !std.bytes.eq(bytes[8..12], b"WEBP") {
+        fail RenderError.ImageDecode { message: "invalid WebP RIFF header" }
+    }
+    let riff_size = std.bytes.load_u32_le(bytes, 4u64).to_u64()
+    if riff_size < 4u64 || 8u64 + riff_size > bytes.len() {
+        fail RenderError.ImageDecode { message: "truncated WebP RIFF payload" }
+    }
+    let riff_end = 8u64 + riff_size
+    let offset: u64 = 12u64
+    let chunks: u64 = 0u64
+    while offset < riff_end {
+        chunks += 1u64
+        if chunks > MAX_WEBP_RIFF_CHUNKS {
+            fail RenderError.ImageDecode { message: "WebP container exceeds maximum allowed RIFF chunk count" }
+        }
+        if offset + 8u64 > riff_end {
+            fail RenderError.ImageDecode { message: "truncated WebP RIFF chunk header" }
+        }
+        let fourcc = bytes[offset..offset + 4u64]
+        let size = std.bytes.load_u32_le(bytes, offset + 4u64).to_u64()
+        let data_start = offset + 8u64
+        if data_start + size > riff_end {
+            fail RenderError.ImageDecode { message: "truncated WebP RIFF chunk payload" }
+        }
+        if std.bytes.eq(fourcc, b"ANIM") || std.bytes.eq(fourcc, b"ANMF") {
+            fail RenderError.ImageDecode { message: "animated WebP is not supported" }
+        }
+        if std.bytes.eq(fourcc, b"VP8X") && size >= 1u64 {
+            if (bytes[data_start] & 0x02u8) != 0u8 {
+                fail RenderError.ImageDecode { message: "animated WebP is not supported" }
+            }
+        }
+        let padded = size + (size & 1u64)
+        offset = data_start + padded
+    }
+}
+
+/// Decodes bounded image bytes (PNG, JPEG, WebP, BMP) into straight RGBA8 pixels,
+/// matching `crates/zonda-render/src/image_io.rs::decode_image_bytes_bounded` (GIF refused).
+pub fn decode_image_bytes_bounded(bytes: [u8]) -> RgbaImageBuffer fails { RenderError } {
+    if bytes.is_empty() {
+        fail RenderError.ImageDecode { message: "image payload is empty" }
+    }
+    let caps = image.Caps { max_pixels: MAX_IMAGE_DECODE_PIXELS }
+    let source = try { image.image_source(bytes, caps)? } catch {
+        image.Error.PixelLimit { w, h } => fail RenderError.InvalidDimensions { width: w, height: h },
+        _ => fail RenderError.ImageDecode { message: "failed to probe image header" },
+    }
+    let header = source.header
+    let allowed = match header.format {
+        .Png => true,
+        .Jpeg => true,
+        .Webp => true,
+        .Bmp => true,
+        _ => false,
+    }
+    if !allowed {
+        fail RenderError.ImageDecode { message: "unsupported image format (only PNG, JPEG, WebP, BMP)" }
+    }
+    if header.w == 0u32 || header.h == 0u32 || header.w > MAX_CANVAS_DIMENSION || header.h > MAX_CANVAS_DIMENSION {
+        fail RenderError.InvalidDimensions { width: header.w, height: header.h }
+    }
+    if header.w.to_u64() * header.h.to_u64() * 4u64 > MAX_IMAGE_DECODE_ALLOC_BYTES {
+        fail RenderError.InvalidDimensions { width: header.w, height: header.h }
+    }
+    if header.format is .Webp {
+        validate_static_webp_container(bytes)?
+    }
+    let decoded = try { image.decode_source(bytes, move source, caps, .Fancy)? } catch {
+        image.Error.PixelLimit { w, h } => fail RenderError.InvalidDimensions { width: w, height: h },
+        _ => fail RenderError.ImageDecode { message: "failed to decode image pixels" },
+    }
+    RgbaImageBuffer.new(decoded.w, decoded.h, move decoded.pixels)?
+}
+
+/// Deterministically encodes a straight RGBA8 buffer into PNG bytes.
+pub fn encode_png_bytes(img: RgbaImageBuffer) -> Vec<u8> fails { RenderError } {
+    if img.width == 0u32 || img.height == 0u32 || img.width > MAX_CANVAS_DIMENSION || img.height > MAX_CANVAS_DIMENSION {
+        fail RenderError.InvalidDimensions { width: img.width, height: img.height }
+    }
+    let expected = img.width.to_u64() * img.height.to_u64() * 4u64
+    if img.pixels.len() != expected {
+        fail RenderError.InvalidBufferLength { expected, actual: img.pixels.len() }
+    }
+    let copy: Vec<u8> = Vec.with_capacity_u8(img.pixels.len())
+    copy.push_bytes(img.pixels.view_of())
+    try {
+        image.png_encode(image.Image { w: img.width, h: img.height, pixels: move copy })?
+    } catch { _ => fail RenderError.ImageEncode { message: "PNG encoding failed" } }
+}
+
+/// Converts an IEEE-754 binary16 (half-float) bit pattern into `f32`, matching `image_io.rs`.
+pub fn f16_to_f32(bits: u16) -> f32 {
+    let b = bits.to_u32()
+    let sign = (b >> 15u32) & 1u32
+    let exp = (b >> 10u32) & 0x1fu32
+    let frac = b & 0x03ffu32
+
+    let f32_bits: u32 = if exp == 0u32 {
+        if frac == 0u32 {
+            sign << 31u32
+        } else {
+            let m = frac
+            let e: i32 = -14i32
+            while (m & 0x0400u32) == 0u32 {
+                m = m << 1u32
+                e -= 1i32
+            }
+            m = m & 0x03ffu32
+            let new_exp = (e + 127i32).to_u32()
+            (sign << 31u32) | (new_exp << 23u32) | (m << 13u32)
+        }
+    } else if exp == 31u32 {
+        (sign << 31u32) | (0xffu32 << 23u32) | (frac << 13u32)
+    } else {
+        let new_exp = exp + 112u32
+        (sign << 31u32) | (new_exp << 23u32) | (frac << 13u32)
+    }
+    std.f32.from_bits(f32_bits)
+}
+
+/// Encodes a linear RGB channel in `[0.0, 1.0]` to sRGB `[0.0, 1.0]`, matching `image_io.rs`.
+pub fn linear_to_srgb_channel(c: f32) -> f32 {
+    let x = std.f32.clamp(c, 0.0, 1.0)
+    if x <= 0.0031308 {
+        x * 12.92
+    } else {
+        (1.055 * std.f64.pow(x.to_f64(), 1.0 / 2.4) - 0.055).to_f32()
+    }
+}
+
+pub fn float_to_u8(v: f32) -> u8 {
+    std.f32.round(std.f32.clamp(v, 0.0, 1.0) * 255.0).to_u8()
+}
+
+pub fn unpremultiply_u8(r: u8, g: u8, b: u8, a: u8) -> (u8, u8, u8) {
+    if a == 255u8 { return (r, g, b) }
+    if a == 0u8 { return (0u8, 0u8, 0u8) }
+    let af = a.to_f32() / 255.0
+    (
+        float_to_u8(std.f32.clamp(r.to_f32() / 255.0 / af, 0.0, 1.0)),
+        float_to_u8(std.f32.clamp(g.to_f32() / 255.0 / af, 0.0, 1.0)),
+        float_to_u8(std.f32.clamp(b.to_f32() / 255.0 / af, 0.0, 1.0)),
+    )
+}
+
+/// Converts a raw mapped GPU readback buffer into tightly packed straight RGBA8 pixels,
+/// supporting `Bgra8Unorm`, `Bgra8UnormSrgb`, `Rgba8Unorm`, `Rgba8UnormSrgb`, and `Rgba16Float`.
+pub fn decode_readback_to_rgba8(
+    mapped: [u8],
+    width: u32,
+    height: u32,
+    padded_row_bytes: u64,
+    format: u32,
+    srgb_blend: bool,
+) -> Vec<u8> fails { RenderError } {
+    let w = width.to_u64()
+    let h = height.to_u64()
+    let out: Vec<u8> = Vec.with_capacity_u8(w * h * 4u64)
+    let row: u64 = 0u64
+    while row < h {
+        let row_start = row * padded_row_bytes
+        if format == FORMAT_BGRA8_UNORM || format == FORMAT_BGRA8_UNORM_SRGB {
+            let row_end = row_start + w * 4u64
+            if row_end > mapped.len() { fail RenderError.BufferMapFailed }
+            let x: u64 = 0u64
+            while x < w {
+                let off = row_start + x * 4u64
+                let b = mapped[off + 0u64]
+                let g = mapped[off + 1u64]
+                let r = mapped[off + 2u64]
+                let a = mapped[off + 3u64]
+                let (sr, sg, sb) = unpremultiply_u8(r, g, b, a)
+                out.push(sr); out.push(sg); out.push(sb); out.push(a)
+                x += 1u64
+            }
+        } else if format == FORMAT_RGBA8_UNORM || format == FORMAT_RGBA8_UNORM_SRGB {
+            let row_end = row_start + w * 4u64
+            if row_end > mapped.len() { fail RenderError.BufferMapFailed }
+            let x: u64 = 0u64
+            while x < w {
+                let off = row_start + x * 4u64
+                let r = mapped[off + 0u64]
+                let g = mapped[off + 1u64]
+                let b = mapped[off + 2u64]
+                let a = mapped[off + 3u64]
+                let (sr, sg, sb) = unpremultiply_u8(r, g, b, a)
+                out.push(sr); out.push(sg); out.push(sb); out.push(a)
+                x += 1u64
+            }
+        } else if format == FORMAT_RGBA16_FLOAT {
+            let row_end = row_start + w * 8u64
+            if row_end > mapped.len() { fail RenderError.BufferMapFailed }
+            let x: u64 = 0u64
+            while x < w {
+                let off = row_start + x * 8u64
+                let r_bits = std.bytes.load_u16_le(mapped, off + 0u64)
+                let g_bits = std.bytes.load_u16_le(mapped, off + 2u64)
+                let b_bits = std.bytes.load_u16_le(mapped, off + 4u64)
+                let a_bits = std.bytes.load_u16_le(mapped, off + 6u64)
+                let r = f16_to_f32(r_bits)
+                let g = f16_to_f32(g_bits)
+                let b = f16_to_f32(b_bits)
+                let a = std.f32.clamp(f16_to_f32(a_bits), 0.0, 1.0)
+                if a > 1e-6 {
+                    r = std.f32.clamp(r / a, 0.0, 1.0)
+                    g = std.f32.clamp(g / a, 0.0, 1.0)
+                    b = std.f32.clamp(b / a, 0.0, 1.0)
+                } else {
+                    r = 0.0; g = 0.0; b = 0.0
+                }
+                if !srgb_blend {
+                    r = linear_to_srgb_channel(r)
+                    g = linear_to_srgb_channel(g)
+                    b = linear_to_srgb_channel(b)
+                }
+                out.push(float_to_u8(r))
+                out.push(float_to_u8(g))
+                out.push(float_to_u8(b))
+                out.push(float_to_u8(a))
+                x += 1u64
+            }
+        } else {
+            fail RenderError.UnsupportedTargetFormat { format }
+        }
+        row += 1u64
+    }
+    out
+}
+
+test "f16_to_f32 handles common values" {
+    assert f16_to_f32(0x0000u16) == 0.0
+    assert f16_to_f32(0x3c00u16) == 1.0
+    assert f16_to_f32(0x3800u16) == 0.5
+    assert f16_to_f32(0xbc00u16) == -1.0
+}
+
+test "is_cut_off_jpeg detects truncation and ignores embedded thumbnails" {
+    let valid: [u8; 16] = [
+        0xffu8, 0xd8u8,
+        0xffu8, 0xe1u8, 0x00u8, 0x08u8, 0xffu8, 0xd8u8, 0xffu8, 0xd9u8, 0x00u8, 0x00u8,
+        0x12u8, 0x34u8, 0xffu8, 0xd9u8,
+    ]
+    assert !is_cut_off_jpeg(valid)
+    let cut: [u8; 14] = [
+        0xffu8, 0xd8u8,
+        0xffu8, 0xe1u8, 0x00u8, 0x08u8, 0xffu8, 0xd8u8, 0xffu8, 0xd9u8, 0x00u8, 0x00u8,
+        0x12u8, 0x34u8,
+    ]
+    assert is_cut_off_jpeg(cut)
+    let png_sig: [u8; 4] = [0x89u8, 'P', 'N', 'G']
+    assert !is_cut_off_jpeg(png_sig)
+}

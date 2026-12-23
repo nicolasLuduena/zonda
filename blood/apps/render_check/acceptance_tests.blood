@@ -1,0 +1,1248 @@
+/// Translated frozen acceptance and edge-case tests for Phase 2 R1 (`render`):
+/// - `crates/zonda-render/tests/acceptance_renderer_and_parity.rs` (3)
+/// - `crates/zonda-render/tests/acceptance_shape_rendering_and_parity.rs` (:201, :428, :533) (3)
+/// - `crates/zonda-render/tests/acceptance_yuv420p_bt709.rs` (2)
+/// - `crates/zonda-render/tests/acceptance_image_cache_refresh.rs` (4)
+/// - `crates/zonda-render/tests/renderer_edge_cases.rs` (6)
+/// Plus R1-required tests: lent `ui.Window` device parity, device-lost `RenderError` safety,
+/// and 1,000-frame VmRSS flatness.
+namespace render_check
+
+fn pixel_at(img: render.RgbaImageBuffer, x: u32, y: u32) -> [u8; 4] {
+    let idx = (y.to_u64() * img.width.to_u64() + x.to_u64()) * 4u64
+    [img.pixels[idx], img.pixels[idx + 1u64], img.pixels[idx + 2u64], img.pixels[idx + 3u64]]
+}
+
+fn u8_diff(a: u8, b: u8) -> u16 {
+    if a >= b { (a - b).to_u16() } else { (b - a).to_u16() }
+}
+
+fn color_dist(a: [u8; 4], b: [u8; 4]) -> u16 {
+    u8_diff(a[0], b[0]) + u8_diff(a[1], b[1]) + u8_diff(a[2], b[2]) + u8_diff(a[3], b[3])
+}
+
+fn solid_rgba(w: u32, h: u32, c: [u8; 4]) -> Vec<u8> {
+    let count = w.to_u64() * h.to_u64()
+    let out: Vec<u8> = Vec.with_capacity_u8(count * 4u64)
+    let i: u64 = 0u64
+    while i < count {
+        out.push(c[0]); out.push(c[1]); out.push(c[2]); out.push(c[3])
+        i += 1u64
+    }
+    out
+}
+
+fn solid_png(w: u32, h: u32, c: [u8; 4]) -> Vec<u8> fails { render.RenderError } {
+    let buf = render.RgbaImageBuffer.new(w, h, solid_rgba(w, h, c))?
+    render.encode_png_bytes(buf)?
+}
+
+fn assert_solid(img: render.RgbaImageBuffer, expected: [u8; 4]) {
+    let i: u64 = 0u64
+    while i < img.pixels.len() {
+        assert img.pixels[i + 0u64] == expected[0]
+        assert img.pixels[i + 1u64] == expected[1]
+        assert img.pixels[i + 2u64] == expected[2]
+        assert img.pixels[i + 3u64] == expected[3]
+        i += 4u64
+    }
+}
+
+fn make_solid_yuv(w: u32, h: u32, y: u8, u: u8, v: u8, space: render.YuvColorSpace, range: render.YuvColorRange) -> render.Yuv420pPlaneData {
+    let uw = (w + 1u32) / 2u32
+    let uh = (h + 1u32) / 2u32
+    render.Yuv420pPlaneData {
+        width: w, height: h,
+        y_plane: Vec.filled(w.to_u64() * h.to_u64(), y),
+        u_plane: Vec.filled(uw.to_u64() * uh.to_u64(), u),
+        v_plane: Vec.filled(uw.to_u64() * uh.to_u64(), v),
+        y_stride: w, uv_stride: uw,
+        color_space: space, color_range: range,
+    }
+}
+
+fn setup_golden_project(dir: str) -> render.EvaluatedScene needs { std.sys.Fs } fails { std.sys.IoError } {
+    let assets = std.path.join(dir, "assets")
+    std.sys.Fs.make_dir_all(assets)?
+    let quad_bytes = std.sys.Fs.read("../tests/fixtures/a2_sample_quad.png")?
+    std.sys.Fs.write(std.path.join(assets, "a2_sample_quad.png"), quad_bytes)?
+    render.EvaluatedScene {
+        time_ticks: 0,
+        composition_id: "comp-main",
+        page_id: "page-1",
+        canvas_width: 128u32, canvas_height: 96u32,
+        output_width: 128u32, output_height: 96u32,
+        background: render.ColorRgba.from_u8(20u8, 20u8, 40u8, 255u8),
+        layers: [
+            render.EvaluatedLayer.Image(render.EvaluatedImageLayer {
+                layer_id: "layer-quad",
+                media_id: "media-quad",
+                asset_path: "assets/a2_sample_quad.png",
+                source_width: 32u32, source_height: 32u32,
+                transform: render.Transform2D { x: 72.0, y: 52.0, scale_x: 2.0, scale_y: 1.0, rotation_deg: 90.0 },
+                opacity: 0.8,
+            }),
+        ],
+    }
+}
+
+fn build_shape_showcase_scene() -> render.EvaluatedScene {
+    render.EvaluatedScene {
+        time_ticks: 0,
+        composition_id: "comp-showcase",
+        page_id: "page-1",
+        canvas_width: 320u32, canvas_height: 240u32,
+        output_width: 320u32, output_height: 240u32,
+        background: render.ColorRgba.from_u8(16u8, 20u8, 28u8, 255u8),
+        layers: [
+            render.EvaluatedLayer.Shape(render.EvaluatedShapeLayer {
+                layer_id: "shape-rounded-rect",
+                shape: render.ShapeLayer {
+                    geometry: .Rect { width: 120.0, height: 80.0, corner_radius: 24.0 },
+                    fill: .Solid(render.ColorRgba.from_u8(230u8, 80u8, 60u8, 255u8)),
+                    stroke: .Some(render.ShapeStroke { color: render.ColorRgba.from_u8(250u8, 250u8, 255u8, 255u8), width: 4.0 }),
+                },
+                transform: render.Transform2D { x: 90.0, y: 70.0, scale_x: 1.0, scale_y: 1.0, rotation_deg: 0.0 },
+                opacity: 1.0,
+            }),
+            render.EvaluatedLayer.Shape(render.EvaluatedShapeLayer {
+                layer_id: "shape-gradient-rect",
+                shape: render.ShapeLayer {
+                    geometry: .Rect { width: 120.0, height: 80.0, corner_radius: 8.0 },
+                    fill: .LinearGradient {
+                        angle_deg: 0.0,
+                        stops: [
+                            render.GradientStop { offset: 0.0, color: render.ColorRgba.from_u8(240u8, 40u8, 40u8, 255u8) },
+                            render.GradientStop { offset: 1.0, color: render.ColorRgba.from_u8(40u8, 80u8, 240u8, 255u8) },
+                        ],
+                    },
+                    stroke: .None,
+                },
+                transform: render.Transform2D { x: 240.0, y: 70.0, scale_x: 1.0, scale_y: 1.0, rotation_deg: 0.0 },
+                opacity: 1.0,
+            }),
+            render.EvaluatedLayer.Shape(render.EvaluatedShapeLayer {
+                layer_id: "shape-ellipse",
+                shape: render.ShapeLayer {
+                    geometry: .Ellipse { width: 100.0, height: 80.0 },
+                    fill: .Solid(render.ColorRgba.from_u8(40u8, 210u8, 120u8, 255u8)),
+                    stroke: .Some(render.ShapeStroke { color: render.ColorRgba.from_u8(231u8, 164u8, 59u8, 255u8), width: 3.0 }),
+                },
+                transform: render.Transform2D { x: 90.0, y: 175.0, scale_x: 1.1, scale_y: 0.9, rotation_deg: 0.0 },
+                opacity: 0.85,
+            }),
+            render.EvaluatedLayer.Shape(render.EvaluatedShapeLayer {
+                layer_id: "shape-line",
+                shape: render.ShapeLayer {
+                    geometry: .Line { x2: 110.0, y2: 0.0 },
+                    fill: .None,
+                    stroke: .Some(render.ShapeStroke { color: render.ColorRgba.from_u8(255u8, 225u8, 80u8, 255u8), width: 6.0 }),
+                },
+                transform: render.Transform2D { x: 240.0, y: 175.0, scale_x: 1.0, scale_y: 1.0, rotation_deg: 20.0 },
+                opacity: 1.0,
+            }),
+        ],
+    }
+}
+
+fn single_video_frame(media_id: str, w: u32, h: u32) -> render.EvaluatedFrame {
+    render.EvaluatedFrame {
+        time: 0,
+        composition_id: "comp-yuv",
+        page_id: .None,
+        canvas_width: w, canvas_height: h,
+        output_width: w, output_height: h,
+        background: render.ColorRgba.from_u8(0u8, 0u8, 0u8, 255u8),
+        layers: [
+            render.EvaluatedLayer.Video(render.EvaluatedVideoLayer {
+                track_id: "track-v1",
+                clip_id: "clip-1",
+                media_id: media_id.clone(),
+                storage: .CopiedAsset,
+                asset_path: "assets/clip.mp4",
+                source_time: 0,
+                source_width: w, source_height: h,
+                transform: render.Transform2D { x: w.to_f32() * 0.5, y: h.to_f32() * 0.5, scale_x: 1.0, scale_y: 1.0, rotation_deg: 0.0 },
+                opacity: 1.0,
+            }),
+        ],
+    }
+}
+
+// ============================================================================
+// 1. acceptance_renderer_and_parity.rs (3 tests)
+// ============================================================================
+
+test "acceptance_renderer_and_parity: offscreen_bgra8_export_matches_committed_golden_pixel_for_pixel" {
+    provide { render.Wgpu, render.Memory, render.WgpuCallbacks, std.Unsafe, std.sys.FsSys, std.sys.SystemFs, std.sys.SystemEnv, std.sys.SystemStdio } {
+        let dir = std.r#test.TempDir.with_prefix("r1_golden")?
+        defer std.r#test.TempDir.close_quiet(move dir)
+        let project_dir = dir.path().clone()
+        let scene = setup_golden_project(project_dir)?
+
+        let gpu = render.OffscreenGpu.new()?
+        let renderer = render.SceneRenderer.new()
+
+        let out_path = std.path.join(std.path.join(project_dir, "exports"), "golden-check.png")
+        let rendered = gpu.export_scene_png(mut renderer, project_dir, scene, out_path)?
+
+        let exported_bytes = std.sys.Fs.read(out_path)?
+        let decoded_export = render.decode_image_bytes_bounded(exported_bytes.view_of())?
+        assert decoded_export == rendered
+
+        let golden_bytes = std.sys.Fs.read("../tests/snapshots/a2_static_export_golden.png")?
+        let golden = render.decode_image_bytes_bounded(golden_bytes.view_of())?
+
+        assert decoded_export.width == golden.width
+        assert decoded_export.height == golden.height
+        assert decoded_export.pixels == golden.pixels
+
+        renderer.release_gpu()
+        gpu.close()
+    }
+}
+
+test "acceptance_renderer_and_parity: cross_format_parity_rgba16float_isolated_vs_bgra8unorm_offscreen" {
+    provide { render.Wgpu, render.Memory, render.WgpuCallbacks, std.Unsafe, std.sys.FsSys, std.sys.SystemFs, std.sys.SystemEnv, std.sys.SystemStdio } {
+        let dir = std.r#test.TempDir.with_prefix("r1_xformat")?
+        defer std.r#test.TempDir.close_quiet(move dir)
+        let project_dir = dir.path().clone()
+        let _ = setup_golden_project(project_dir)?
+
+        let scene = render.EvaluatedScene {
+            time_ticks: 0,
+            composition_id: "comp-main",
+            page_id: "page-1",
+            canvas_width: 128u32, canvas_height: 96u32,
+            output_width: 128u32, output_height: 96u32,
+            background: render.ColorRgba.from_u8(20u8, 20u8, 40u8, 255u8),
+            layers: [
+                render.EvaluatedLayer.Image(render.EvaluatedImageLayer {
+                    layer_id: "layer-quad",
+                    media_id: "media-quad",
+                    asset_path: "assets/a2_sample_quad.png",
+                    source_width: 32u32, source_height: 32u32,
+                    transform: render.Transform2D { x: 66.0, y: 49.0, scale_x: 1.35, scale_y: 0.9, rotation_deg: 27.5 },
+                    opacity: 0.72,
+                }),
+            ],
+        }
+
+        let gpu = render.OffscreenGpu.new()?
+        let renderer = render.SceneRenderer.new()
+
+        let bgra_params = render.ViewportDrawParams.full_target(128u32, 96u32, render.FORMAT_BGRA8_UNORM, true)
+        let bgra_img = gpu.render_scene_offscreen(mut renderer, project_dir, scene, bgra_params)?
+
+        let f16_params = render.ViewportDrawParams {
+            rect: [48.0, 24.0, 128.0, 96.0],
+            origin: [48.0, 24.0],
+            size: [128u32, 96u32],
+            scissor: [0u32, 0u32, 128u32, 96u32],
+            format: render.FORMAT_RGBA16_FLOAT,
+            srgb_blend: true,
+            opacity: 1.0,
+        }
+        let f16_img = gpu.render_scene_offscreen(mut renderer, project_dir, scene, f16_params)?
+        let metrics = render.compare_rgba_images(bgra_img, f16_img)?
+        assert metrics.max_channel_delta <= 2u8 || metrics.psnr_db >= 45.0
+
+        assert renderer.pipeline_cached_for(render.FORMAT_BGRA8_UNORM)
+        assert renderer.pipeline_cached_for(render.FORMAT_RGBA16_FLOAT)
+        assert renderer.cached_pipeline_count() == 2u64
+
+        let _ = gpu.render_scene_offscreen(mut renderer, project_dir, scene, bgra_params)?
+        assert renderer.cached_pipeline_count() == 2u64
+
+        renderer.release_gpu()
+        gpu.close()
+    }
+}
+
+test "acceptance_renderer_and_parity: viewport_origin_scissor_srgb_blend_device_key_release_gpu_and_dynamic_uniforms" {
+    provide { render.Wgpu, render.Memory, render.WgpuCallbacks, std.Unsafe, std.sys.FsSys, std.sys.SystemFs, std.sys.SystemEnv, std.sys.SystemStdio } {
+        let dir = std.r#test.TempDir.with_prefix("r1_vp")?
+        defer std.r#test.TempDir.close_quiet(move dir)
+        let project_dir = dir.path().clone()
+        let scene = setup_golden_project(project_dir)?
+
+        let gpu = render.OffscreenGpu.new()?
+        let renderer = render.SceneRenderer.new()
+
+        // 1. Origin subtraction
+        let base_params = render.ViewportDrawParams.full_target(128u32, 96u32, render.FORMAT_BGRA8_UNORM, true)
+        let offset_params = render.ViewportDrawParams {
+            rect: [120.0, 80.0, 128.0, 96.0],
+            origin: [120.0, 80.0],
+            size: [128u32, 96u32],
+            scissor: [0u32, 0u32, 128u32, 96u32],
+            format: render.FORMAT_BGRA8_UNORM,
+            srgb_blend: true,
+            opacity: 1.0,
+        }
+        let base_img = gpu.render_scene_offscreen(mut renderer, project_dir, scene, base_params)?
+        let offset_img = gpu.render_scene_offscreen(mut renderer, project_dir, scene, offset_params)?
+        assert base_img.pixels == offset_img.pixels
+
+        // 2. Scissor clamping and enforcement
+        let scissored_params = render.ViewportDrawParams {
+            rect: [0.0, 0.0, 128.0, 96.0],
+            origin: [0.0, 0.0],
+            size: [128u32, 96u32],
+            scissor: [60u32, 30u32, 20u32, 20u32],
+            format: render.FORMAT_BGRA8_UNORM,
+            srgb_blend: true,
+            opacity: 1.0,
+        }
+        let scissored_img = gpu.render_scene_offscreen(mut renderer, project_dir, scene, scissored_params)?
+        assert pixel_at(scissored_img, 0u32, 0u32) == [0u8, 0u8, 0u8, 0u8]
+        assert pixel_at(scissored_img, 70u32, 40u32) == pixel_at(base_img, 70u32, 40u32)
+
+        let empty_params = render.ViewportDrawParams { scissor: [500u32, 500u32, 10u32, 10u32], ..base_params }
+        let empty_img = gpu.render_scene_offscreen(mut renderer, project_dir, scene, empty_params)?
+        assert_solid(empty_img, [0u8, 0u8, 0u8, 0u8])
+
+        // 3. srgb_blend = true vs false on Bgra8Unorm
+        let mid_gray = render.EvaluatedScene {
+            time_ticks: 0, composition_id: "mid", page_id: "p1",
+            canvas_width: 16u32, canvas_height: 16u32, output_width: 16u32, output_height: 16u32,
+            background: render.ColorRgba { r: 0.5, g: 0.5, b: 0.5, a: 1.0 },
+            layers: [],
+        }
+        let srgb_out = gpu.render_scene_offscreen(mut renderer, project_dir, mid_gray, render.ViewportDrawParams.full_target(16u32, 16u32, render.FORMAT_BGRA8_UNORM, true))?
+        let linear_out = gpu.render_scene_offscreen(mut renderer, project_dir, mid_gray, render.ViewportDrawParams.full_target(16u32, 16u32, render.FORMAT_BGRA8_UNORM, false))?
+        assert srgb_out.pixels[0] >= 126u8 && srgb_out.pixels[0] <= 130u8
+        assert linear_out.pixels[0] >= 52u8 && linear_out.pixels[0] <= 57u8
+
+        // 4. Dynamic uniform offsets: two layers in one pass
+        let two_scene = render.EvaluatedScene {
+            time_ticks: 0, composition_id: "two", page_id: "p1",
+            canvas_width: 128u32, canvas_height: 64u32, output_width: 128u32, output_height: 64u32,
+            background: render.ColorRgba.from_u8(0u8, 0u8, 0u8, 255u8),
+            layers: [
+                render.EvaluatedLayer.Image(render.EvaluatedImageLayer {
+                    layer_id: "left", media_id: "media-quad", asset_path: "assets/a2_sample_quad.png",
+                    source_width: 32u32, source_height: 32u32,
+                    transform: render.Transform2D { x: 32.0, y: 32.0, scale_x: 1.0, scale_y: 1.0, rotation_deg: 0.0 },
+                    opacity: 1.0,
+                }),
+                render.EvaluatedLayer.Image(render.EvaluatedImageLayer {
+                    layer_id: "right", media_id: "media-quad", asset_path: "assets/a2_sample_quad.png",
+                    source_width: 32u32, source_height: 32u32,
+                    transform: render.Transform2D { x: 96.0, y: 32.0, scale_x: 1.0, scale_y: 1.0, rotation_deg: 180.0 },
+                    opacity: 1.0,
+                }),
+            ],
+        }
+        let two_img = gpu.render_scene_offscreen(mut renderer, project_dir, two_scene, render.ViewportDrawParams.full_target(128u32, 64u32, render.FORMAT_BGRA8_UNORM, true))?
+        assert pixel_at(two_img, 24u32, 24u32) == [220u8, 40u8, 40u8, 255u8]
+        assert pixel_at(two_img, 88u32, 24u32) == [240u8, 200u8, 40u8, 255u8]
+
+        // 5. DeviceKey recreation and release_gpu()
+        assert renderer.has_gpu_resources()
+        assert renderer.device_key() == .Some(gpu.device_key())
+        assert renderer.cached_pipeline_count() >= 1u64
+
+        let next_key = render.DeviceKey { id: gpu.device_key().id + 1u64 }
+        assert renderer.ensure_device(next_key, gpu.device())
+        assert renderer.device_key() == .Some(next_key)
+        assert renderer.cached_pipeline_count() == 0u64
+        assert !renderer.ensure_device(next_key, gpu.device())
+
+        renderer.release_gpu()
+        assert !renderer.has_gpu_resources()
+        assert renderer.device_key() == .None
+        assert renderer.cached_pipeline_count() == 0u64
+
+        let after_release = gpu.render_scene_offscreen(mut renderer, project_dir, scene, base_params)?
+        assert after_release.pixels == base_img.pixels
+
+        renderer.release_gpu()
+        gpu.close()
+    }
+}
+
+// ============================================================================
+// 2. acceptance_shape_rendering_and_parity.rs (:201, :428, :533) (3 tests)
+// ============================================================================
+
+test "acceptance_shape_rendering: analytic_sdf_shapes_render_with_aa_gradients_strokes_transforms_and_parity" {
+    provide { render.Wgpu, render.Memory, render.WgpuCallbacks, std.Unsafe, std.sys.FsSys, std.sys.SystemFs, std.sys.SystemEnv, std.sys.SystemStdio } {
+        let dir = std.r#test.TempDir.with_prefix("r1_shapes")?
+        defer std.r#test.TempDir.close_quiet(move dir)
+        let project_dir = dir.path().clone()
+        let scene = build_shape_showcase_scene()
+        let bg: [u8; 4] = [16u8, 20u8, 28u8, 255u8]
+
+        let gpu = render.OffscreenGpu.new()?
+        let renderer = render.SceneRenderer.new()
+
+        let out1 = std.path.join(std.path.join(project_dir, "exports"), "shapes_1.png")
+        let out2 = std.path.join(std.path.join(project_dir, "exports"), "shapes_2.png")
+        let img1 = gpu.export_scene_png(mut renderer, project_dir, scene, out1)?
+        let img2 = gpu.export_scene_png(mut renderer, project_dir, scene, out2)?
+        assert img1.pixels == img2.pixels
+        let png1 = std.sys.Fs.read(out1)?
+        let png2 = std.sys.Fs.read(out2)?
+        assert png1 == png2
+        assert render.decode_image_bytes_bounded(png1.view_of())? == img1
+
+        // 2a. Rounded rect center, cut corner, white stroke, AA corner
+        assert color_dist(pixel_at(img1, 90u32, 70u32), [230u8, 80u8, 60u8, 255u8]) <= 8u16
+        assert color_dist(pixel_at(img1, 32u32, 32u32), bg) <= 6u16
+        let stroke_px = pixel_at(img1, 90u32, 30u32)
+        assert stroke_px[0] > 200u8 && stroke_px[1] > 200u8 && stroke_px[2] > 200u8
+
+        let aa_pixels: u64 = 0u64
+        let y: u32 = 30u32
+        while y < 58u32 {
+            let x: u32 = 30u32
+            while x < 58u32 {
+                let px = pixel_at(img1, x, y)
+                let near_bg = color_dist(px, bg) <= 8u16
+                let near_fill = color_dist(px, [230u8, 80u8, 60u8, 255u8]) <= 12u16
+                let near_stroke = color_dist(px, [250u8, 250u8, 255u8, 255u8]) <= 12u16
+                if !near_bg && !near_fill && !near_stroke { aa_pixels += 1u64 }
+                x += 1u32
+            }
+            y += 1u32
+        }
+        assert aa_pixels >= 8u64
+
+        // 2b. Linear gradient rect (0 deg horizontal -> 90 deg vertical)
+        let gl = pixel_at(img1, 195u32, 70u32)
+        let gm = pixel_at(img1, 240u32, 70u32)
+        let gr = pixel_at(img1, 285u32, 70u32)
+        assert gl[0].to_u16() > gl[2].to_u16() + 80u16
+        assert gr[2].to_u16() > gr[0].to_u16() + 80u16
+        assert gm[0] > 80u8 && gm[2] > 80u8
+
+        let vert_scene = render.EvaluatedScene {
+            time_ticks: 0, composition_id: "vert", page_id: "p1",
+            canvas_width: 320u32, canvas_height: 240u32, output_width: 320u32, output_height: 240u32,
+            background: render.ColorRgba.from_u8(16u8, 20u8, 28u8, 255u8),
+            layers: [
+                render.EvaluatedLayer.Shape(render.EvaluatedShapeLayer {
+                    layer_id: "shape-gradient-rect",
+                    shape: render.ShapeLayer {
+                        geometry: .Rect { width: 120.0, height: 80.0, corner_radius: 8.0 },
+                        fill: .LinearGradient {
+                            angle_deg: 90.0,
+                            stops: [
+                                render.GradientStop { offset: 0.0, color: render.ColorRgba.from_u8(240u8, 40u8, 40u8, 255u8) },
+                                render.GradientStop { offset: 1.0, color: render.ColorRgba.from_u8(40u8, 80u8, 240u8, 255u8) },
+                            ],
+                        },
+                        stroke: .None,
+                    },
+                    transform: render.Transform2D { x: 240.0, y: 70.0, scale_x: 1.0, scale_y: 1.0, rotation_deg: 0.0 },
+                    opacity: 1.0,
+                }),
+            ],
+        }
+        let vert_img = gpu.render_scene_offscreen(mut renderer, project_dir, vert_scene, render.ViewportDrawParams.full_target(320u32, 240u32, render.FORMAT_BGRA8_UNORM, true))?
+        let gt = pixel_at(vert_img, 240u32, 42u32)
+        let gb = pixel_at(vert_img, 240u32, 98u32)
+        assert gt[0].to_u16() > gt[2].to_u16() + 60u16
+        assert gb[2].to_u16() > gb[0].to_u16() + 60u16
+
+        // 2c. Ellipse
+        let ec = pixel_at(img1, 90u32, 175u32)
+        assert ec[1].to_u16() > ec[0].to_u16() + 80u16 && ec[1].to_u16() > ec[2].to_u16() + 40u16
+        assert color_dist(pixel_at(img1, 38u32, 138u32), bg) <= 6u16
+
+        // 2d. Line
+        let lc = pixel_at(img1, 240u32, 175u32)
+        assert lc[0] > 200u8 && lc[1] > 180u8 && lc[2] < 120u8
+        assert color_dist(pixel_at(img1, 240u32, 145u32), bg) <= 6u16
+
+        // 3. Cross-format parity
+        let canonical = gpu.render_scene_offscreen(mut renderer, project_dir, scene, render.ViewportDrawParams.full_target(320u32, 240u32, render.FORMAT_BGRA8_UNORM, true))?
+        let live_f16_iso = gpu.render_scene_offscreen(mut renderer, project_dir, scene, render.ViewportDrawParams {
+            rect: [48.0, 24.0, 320.0, 240.0], origin: [48.0, 24.0], size: [320u32, 240u32], scissor: [0u32, 0u32, 320u32, 240u32],
+            format: render.FORMAT_RGBA16_FLOAT, srgb_blend: true, opacity: 1.0,
+        })?
+        let live_f16_lin = gpu.render_scene_offscreen(mut renderer, project_dir, scene, render.ViewportDrawParams.full_target(320u32, 240u32, render.FORMAT_RGBA16_FLOAT, false))?
+        let live_srgb = gpu.render_scene_offscreen(mut renderer, project_dir, scene, render.ViewportDrawParams.full_target(320u32, 240u32, render.FORMAT_BGRA8_UNORM_SRGB, false))?
+
+        let m_f16 = render.compare_rgba_images(canonical, live_f16_iso)?
+        assert m_f16.max_channel_delta <= 2u8 || m_f16.psnr_db >= 45.0
+        let m_lin = render.compare_rgba_images(live_f16_lin, live_srgb)?
+        assert m_lin.max_channel_delta <= 2u8 || m_lin.psnr_db >= 45.0
+
+        for pt in [[90u32, 70u32], [195u32, 70u32], [285u32, 70u32]] {
+            let cp = pixel_at(canonical, pt[0], pt[1])
+            let sp = pixel_at(live_srgb, pt[0], pt[1])
+            assert u8_diff(cp[0], sp[0]) <= 2u16 && u8_diff(cp[1], sp[1]) <= 2u16 && u8_diff(cp[2], sp[2]) <= 2u16 && u8_diff(cp[3], sp[3]) <= 2u16
+        }
+
+        renderer.release_gpu()
+        gpu.close()
+    }
+}
+
+test "acceptance_shape_rendering: timed_frame_with_evaluated_shape_renders_offscreen_deterministically" {
+    provide { render.Wgpu, render.Memory, render.WgpuCallbacks, std.Unsafe, std.sys.FsSys, std.sys.SystemFs, std.sys.SystemEnv, std.sys.SystemStdio } {
+        let dir = std.r#test.TempDir.with_prefix("r1_timed_shape")?
+        defer std.r#test.TempDir.close_quiet(move dir)
+        let project_dir = dir.path().clone()
+
+        let active = render.EvaluatedFrame {
+            time: 0, composition_id: "comp-timed", page_id: .None,
+            canvas_width: 240u32, canvas_height: 160u32, output_width: 240u32, output_height: 160u32,
+            background: render.ColorRgba.from_u8(10u8, 14u8, 22u8, 255u8),
+            layers: [
+                render.EvaluatedLayer.Shape(render.EvaluatedShapeLayer {
+                    layer_id: "ts-card",
+                    shape: render.ShapeLayer {
+                        geometry: .Rect { width: 140.0, height: 60.0, corner_radius: 12.0 },
+                        fill: .Solid(render.ColorRgba.from_u8(231u8, 164u8, 59u8, 255u8)),
+                        stroke: .None,
+                    },
+                    transform: render.Transform2D { x: 120.0, y: 80.0, scale_x: 1.0, scale_y: 1.0, rotation_deg: 0.0 },
+                    opacity: 1.0,
+                }),
+            ],
+        }
+        let inactive = render.EvaluatedFrame {
+            time: 705600000, composition_id: "comp-timed", page_id: .None,
+            canvas_width: 240u32, canvas_height: 160u32, output_width: 240u32, output_height: 160u32,
+            background: render.ColorRgba.from_u8(10u8, 14u8, 22u8, 255u8),
+            layers: [],
+        }
+
+        let gpu = render.OffscreenGpu.new()?
+        let renderer = render.SceneRenderer.new()
+        let params = render.ViewportDrawParams.full_target(240u32, 160u32, render.FORMAT_BGRA8_UNORM, true)
+
+        let a = gpu.render_frame_offscreen(mut renderer, project_dir, active, params)?
+        let b = gpu.render_frame_offscreen(mut renderer, project_dir, active, params)?
+        assert a.pixels == b.pixels
+        assert color_dist(pixel_at(a, 120u32, 80u32), [231u8, 164u8, 59u8, 255u8]) <= 8u16
+
+        let off = gpu.render_frame_offscreen(mut renderer, project_dir, inactive, params)?
+        assert color_dist(pixel_at(off, 120u32, 80u32), [10u8, 14u8, 22u8, 255u8]) <= 4u16
+
+        renderer.release_gpu()
+        gpu.close()
+    }
+}
+
+test "acceptance_shape_rendering: adversarial_renderer_rejects_malformed_evaluated_shape_without_panicking" {
+    provide { render.Wgpu, render.Memory, render.WgpuCallbacks, std.Unsafe, std.sys.FsSys, std.sys.SystemFs, std.sys.SystemEnv, std.sys.SystemStdio } {
+        let dir = std.r#test.TempDir.with_prefix("r1_adv_shape")?
+        defer std.r#test.TempDir.close_quiet(move dir)
+        let project_dir = dir.path().clone()
+        let gpu = render.OffscreenGpu.new()?
+        let renderer = render.SceneRenderer.new()
+        let params = render.ViewportDrawParams.full_target(128u32, 128u32, render.FORMAT_BGRA8_UNORM, true)
+        let white = render.ColorRgba.from_u8(255u8, 255u8, 255u8, 255u8)
+        let nan_f32: f32 = 0.0f32 / 0.0f32
+        let inf_f32: f32 = 1.0f32 / 0.0f32
+
+        let bad_layers: Vec<render.EvaluatedShapeLayer> = [
+            render.EvaluatedShapeLayer { layer_id: "b0", shape: render.ShapeLayer { geometry: .Rect { width: nan_f32, height: 40.0, corner_radius: 0.0 }, fill: .Solid(white) }, transform: render.Transform2D.identity(), opacity: 1.0 },
+            render.EvaluatedShapeLayer { layer_id: "b1", shape: render.ShapeLayer { geometry: .Rect { width: 40.0, height: 40.0, corner_radius: -5.0 }, fill: .Solid(white) }, transform: render.Transform2D.identity(), opacity: 1.0 },
+            render.EvaluatedShapeLayer { layer_id: "b2", shape: render.ShapeLayer { geometry: .Line { x2: 0.0, y2: 0.0 }, fill: .None, stroke: .Some(render.ShapeStroke { color: white, width: 2.0 }) }, transform: render.Transform2D.identity(), opacity: 1.0 },
+            render.EvaluatedShapeLayer { layer_id: "b3", shape: render.ShapeLayer { geometry: .Ellipse { width: 40.0, height: 40.0 }, fill: .LinearGradient { angle_deg: 0.0, stops: [render.GradientStop { offset: 0.0, color: white }] } }, transform: render.Transform2D.identity(), opacity: 1.0 },
+            render.EvaluatedShapeLayer { layer_id: "b4", shape: render.ShapeLayer { geometry: .Rect { width: 40.0, height: 40.0, corner_radius: 0.0 }, fill: .Solid(white), stroke: .Some(render.ShapeStroke { color: white, width: -2.0 }) }, transform: render.Transform2D.identity(), opacity: 1.0 },
+            render.EvaluatedShapeLayer { layer_id: "b5", shape: render.ShapeLayer { geometry: .Rect { width: 40.0, height: 40.0, corner_radius: 0.0 }, fill: .Solid(white) }, transform: render.Transform2D { x: inf_f32, y: 64.0, scale_x: 1.0, scale_y: 1.0, rotation_deg: 0.0 }, opacity: 1.0 },
+            render.EvaluatedShapeLayer { layer_id: "b6", shape: render.ShapeLayer { geometry: .Rect { width: 40.0, height: 40.0, corner_radius: 0.0 }, fill: .Solid(white) }, transform: render.Transform2D.identity(), opacity: 1.5 },
+        ]
+        while !bad_layers.is_empty() {
+            let bad = bad_layers.pop()?
+            let scene = render.EvaluatedScene {
+                time_ticks: 0, composition_id: "adv", page_id: "p1",
+                canvas_width: 128u32, canvas_height: 128u32, output_width: 128u32, output_height: 128u32,
+                background: render.ColorRgba.from_u8(0u8, 0u8, 0u8, 255u8),
+                layers: [render.EvaluatedLayer.Shape(move bad)],
+            }
+            let res = try gpu.render_scene_offscreen(mut renderer, project_dir, scene, params)
+            assert res.is_err()
+        }
+
+        renderer.release_gpu()
+        gpu.close()
+    }
+}
+
+// ============================================================================
+// 3. acceptance_yuv420p_bt709.rs (2 tests)
+// ============================================================================
+
+test "acceptance_yuv420p_bt709: planar_yuv420p_bt709_wgsl_converts_accurately_and_supports_format_parity" {
+    provide { render.Wgpu, render.Memory, render.WgpuCallbacks, std.Unsafe, std.sys.FsSys, std.sys.SystemFs, std.sys.SystemEnv, std.sys.SystemStdio } {
+        let dir = std.r#test.TempDir.with_prefix("r1_yuv")?
+        defer std.r#test.TempDir.close_quiet(move dir)
+        let project_dir = dir.path().clone()
+
+        let gpu = render.OffscreenGpu.new()?
+        let renderer = render.SceneRenderer.new()
+        let _ = renderer.ensure_device(gpu.device_key(), gpu.device())
+
+        // BT.709 limited-range Red: Y=83, U=110, V=207 -> (220, 40, 40, 255)
+        renderer.upload_yuv420p(gpu.queue(), "media-yuv", make_solid_yuv(64u32, 64u32, 83u8, 110u8, 207u8, .Bt709, .Limited))?
+
+        let frame = single_video_frame("media-yuv", 64u32, 64u32)
+        let bgra_params = render.ViewportDrawParams.full_target(64u32, 64u32, render.FORMAT_BGRA8_UNORM, true)
+        let bgra = gpu.render_frame_offscreen(mut renderer, project_dir, frame, bgra_params)?
+        assert pixel_at(bgra, 32u32, 32u32) == [220u8, 40u8, 40u8, 255u8]
+        assert renderer.yuv_pipeline_cached_for(render.FORMAT_BGRA8_UNORM)
+        assert renderer.cached_yuv_pipeline_count() == 1u64
+
+        let f16 = gpu.render_frame_offscreen(mut renderer, project_dir, frame, render.ViewportDrawParams.full_target(64u32, 64u32, render.FORMAT_RGBA16_FLOAT, true))?
+        let m = render.compare_rgba_images(bgra, f16)?
+        assert m.max_channel_delta <= 2u8 || m.psnr_db >= 45.0
+        assert renderer.yuv_pipeline_cached_for(render.FORMAT_RGBA16_FLOAT)
+        assert renderer.cached_yuv_pipeline_count() == 2u64
+
+        // Re-upload same dimensions in-place: BT.709 Blue -> (40, 80, 221, 255)
+        renderer.upload_yuv420p(gpu.queue(), "media-yuv", make_solid_yuv(64u32, 64u32, 86u8, 194u8, 105u8, .Bt709, .Limited))?
+        let blue = gpu.render_frame_offscreen(mut renderer, project_dir, frame, bgra_params)?
+        assert pixel_at(blue, 32u32, 32u32) == [40u8, 80u8, 221u8, 255u8]
+
+        // DeviceKey change & release_gpu drop YUV pipelines cleanly
+        let next_key = render.DeviceKey { id: gpu.device_key().id + 99u64 }
+        assert renderer.ensure_device(next_key, gpu.device())
+        assert renderer.cached_yuv_pipeline_count() == 0u64
+        renderer.release_gpu()
+        assert !renderer.has_gpu_resources()
+        assert renderer.cached_yuv_pipeline_count() == 0u64
+
+        gpu.close()
+    }
+}
+
+test "acceptance_yuv420p_bt709: adversarial_yuv420p_upload_rejects_bad_dimensions_strides_and_truncated_planes" {
+    provide { render.Wgpu, render.Memory, render.WgpuCallbacks, std.Unsafe } {
+        let gpu = render.OffscreenGpu.new()?
+        let renderer = render.SceneRenderer.new()
+        let _ = renderer.ensure_device(gpu.device_key(), gpu.device())
+
+        let r0 = try renderer.upload_yuv420p(gpu.queue(), "bad-zero", render.Yuv420pPlaneData {
+            width: 0u32, height: 64u32, y_plane: [], u_plane: [], v_plane: [],
+            y_stride: 0u32, uv_stride: 0u32, color_space: .Bt709, color_range: .Limited,
+        })
+        assert r0 is .Err(render.RenderError.InvalidDimensions { .. })
+
+        let r1 = try renderer.upload_yuv420p(gpu.queue(), "bad-stride", render.Yuv420pPlaneData {
+            width: 32u32, height: 32u32,
+            y_plane: Vec.filled(1024u64, 128u8), u_plane: Vec.filled(256u64, 128u8), v_plane: Vec.filled(256u64, 128u8),
+            y_stride: 16u32, uv_stride: 16u32, color_space: .Bt709, color_range: .Limited,
+        })
+        assert r1 is .Err(render.RenderError.InvalidBufferLength { .. })
+
+        let r2 = try renderer.upload_yuv420p(gpu.queue(), "bad-len", render.Yuv420pPlaneData {
+            width: 32u32, height: 32u32,
+            y_plane: Vec.filled(1024u64, 128u8), u_plane: Vec.filled(10u64, 128u8), v_plane: Vec.filled(256u64, 128u8),
+            y_stride: 32u32, uv_stride: 16u32, color_space: .Bt709, color_range: .Limited,
+        })
+        assert r2 is .Err(render.RenderError.InvalidBufferLength { .. })
+
+        renderer.release_gpu()
+        gpu.close()
+    }
+}
+
+// ============================================================================
+// 4. acceptance_image_cache_refresh.rs (4 tests)
+// ============================================================================
+
+fn refresh_frame(asset_path: str) -> render.EvaluatedFrame {
+    render.EvaluatedFrame {
+        time: 0, composition_id: "comp", page_id: .None,
+        canvas_width: 32u32, canvas_height: 32u32, output_width: 32u32, output_height: 32u32,
+        background: render.ColorRgba.from_u8(0u8, 0u8, 0u8, 255u8),
+        layers: [
+            render.EvaluatedLayer.Image(render.EvaluatedImageLayer {
+                layer_id: "layer-photo", media_id: "media-photo", asset_path: asset_path.clone(),
+                source_width: 32u32, source_height: 32u32,
+                transform: render.Transform2D { x: 16.0, y: 16.0, scale_x: 1.0, scale_y: 1.0, rotation_deg: 0.0 },
+                opacity: 1.0,
+            }),
+        ],
+    }
+}
+
+fn later_ns(path: str) -> i64 needs { std.sys.Fs } fails { std.sys.IoError } {
+    std.sys.Fs.stat(path)?.modified.ns + 5000000000i64
+}
+
+test "acceptance_image_cache_refresh: an_image_overwritten_in_place_shows_its_new_pixels" {
+    provide { render.Wgpu, render.Memory, render.WgpuCallbacks, Helper, std.Unsafe, std.sys.FsSys, std.sys.SystemFs, std.sys.SystemEnv, std.sys.SystemStdio } {
+        let dir = std.r#test.TempDir.with_prefix("r1_ref_ow")?
+        defer std.r#test.TempDir.close_quiet(move dir)
+        let project_dir = dir.path().clone()
+        let assets = std.path.join(project_dir, "assets")
+        std.sys.Fs.make_dir_all(assets)?
+        let photo = std.path.join(assets, "photo.png")
+        let red: [u8; 4] = [255u8, 0u8, 0u8, 255u8]
+        let green: [u8; 4] = [0u8, 255u8, 0u8, 255u8]
+        let blue: [u8; 4] = [0u8, 0u8, 255u8, 255u8]
+        std.sys.Fs.write(photo, solid_png(32u32, 32u32, red)?)?
+
+        let gpu = render.OffscreenGpu.new()?
+        let renderer = render.SceneRenderer.new()
+        let frame = refresh_frame("assets/photo.png")
+
+        assert_solid(gpu.render_frame_rgba(mut renderer, project_dir, frame)?, red)
+
+        let t1 = later_ns(photo)?
+        std.sys.Fs.write(photo, solid_png(32u32, 32u32, green)?)?
+        assert Helper.set_mtime_ns(std.bytes.of_str(photo).view_of(), t1) == 0i32
+        assert renderer.image_files_changed(frame.layers)
+        assert_solid(gpu.render_frame_rgba(mut renderer, project_dir, frame)?, green)
+
+        let t2 = later_ns(photo)?
+        std.sys.Fs.write(photo, solid_png(32u32, 32u32, blue)?)?
+        assert Helper.set_mtime_ns(std.bytes.of_str(photo).view_of(), t2) == 0i32
+        assert_solid(gpu.render_frame_rgba(mut renderer, project_dir, frame)?, blue)
+
+        renderer.release_gpu()
+        gpu.close()
+    }
+}
+
+test "acceptance_image_cache_refresh: an_image_replaced_by_rename_shows_its_new_pixels" {
+    provide { render.Wgpu, render.Memory, render.WgpuCallbacks, Helper, std.Unsafe, std.sys.FsSys, std.sys.SystemFs, std.sys.SystemEnv, std.sys.SystemStdio } {
+        let dir = std.r#test.TempDir.with_prefix("r1_ref_ren")?
+        defer std.r#test.TempDir.close_quiet(move dir)
+        let project_dir = dir.path().clone()
+        let assets = std.path.join(project_dir, "assets")
+        std.sys.Fs.make_dir_all(assets)?
+        let photo = std.path.join(assets, "photo.png")
+        let tmp = std.path.join(assets, "photo.tmp")
+        let red: [u8; 4] = [255u8, 0u8, 0u8, 255u8]
+        let green: [u8; 4] = [0u8, 255u8, 0u8, 255u8]
+        let blue: [u8; 4] = [0u8, 0u8, 255u8, 255u8]
+        std.sys.Fs.write(photo, solid_png(32u32, 32u32, red)?)?
+
+        let gpu = render.OffscreenGpu.new()?
+        let renderer = render.SceneRenderer.new()
+        let frame = refresh_frame("assets/photo.png")
+
+        assert_solid(gpu.render_frame_rgba(mut renderer, project_dir, frame)?, red)
+
+        // Replace by rename with SAME mtime and same byte length (detects inode/ctime change!)
+        let orig_mtime = std.sys.Fs.stat(photo)?.modified.ns
+        std.sys.Fs.write(tmp, solid_png(32u32, 32u32, green)?)?
+        assert Helper.set_mtime_ns(std.bytes.of_str(tmp).view_of(), orig_mtime) == 0i32
+        std.sys.Fs.rename(tmp, photo)?
+        assert renderer.image_files_changed(frame.layers)
+        assert_solid(gpu.render_frame_rgba(mut renderer, project_dir, frame)?, green)
+
+        let t2 = later_ns(photo)?
+        std.sys.Fs.write(tmp, solid_png(32u32, 32u32, blue)?)?
+        assert Helper.set_mtime_ns(std.bytes.of_str(tmp).view_of(), t2) == 0i32
+        std.sys.Fs.rename(tmp, photo)?
+        assert_solid(gpu.render_frame_rgba(mut renderer, project_dir, frame)?, blue)
+
+        renderer.release_gpu()
+        gpu.close()
+    }
+}
+
+test "acceptance_image_cache_refresh: an_unchanged_or_only_touched_or_half_written_image_still_renders" {
+    provide { render.Wgpu, render.Memory, render.WgpuCallbacks, Helper, std.Unsafe, std.sys.FsSys, std.sys.SystemFs, std.sys.SystemEnv, std.sys.SystemStdio } {
+        let dir = std.r#test.TempDir.with_prefix("r1_ref_touch")?
+        defer std.r#test.TempDir.close_quiet(move dir)
+        let project_dir = dir.path().clone()
+        let assets = std.path.join(project_dir, "assets")
+        std.sys.Fs.make_dir_all(assets)?
+        let photo = std.path.join(assets, "photo.png")
+        let red: [u8; 4] = [255u8, 0u8, 0u8, 255u8]
+        let png_bytes = solid_png(32u32, 32u32, red)?
+        std.sys.Fs.write(photo, png_bytes)?
+
+        let gpu = render.OffscreenGpu.new()?
+        let renderer = render.SceneRenderer.new()
+        let frame = refresh_frame("assets/photo.png")
+
+        assert_solid(gpu.render_frame_rgba(mut renderer, project_dir, frame)?, red)
+        let first_handle = renderer.image_texture_handle("media-photo")
+        assert first_handle.is_some()
+        assert !renderer.image_files_changed(frame.layers)
+        assert_solid(gpu.render_frame_rgba(mut renderer, project_dir, frame)?, red)
+        assert renderer.image_texture_handle("media-photo") == first_handle
+
+        // Touch mtime -> still renders red
+        let t1 = later_ns(photo)?
+        assert Helper.set_mtime_ns(std.bytes.of_str(photo).view_of(), t1) == 0i32
+        assert_solid(gpu.render_frame_rgba(mut renderer, project_dir, frame)?, red)
+
+        // Half-written PNG keeps last picture without failing
+        let truncated: Vec<u8> = []
+        let half = png_bytes.len() / 2u64
+        truncated.push_bytes(png_bytes.view_of()[0u64..half])
+        std.sys.Fs.write(photo, truncated)?
+        let after_trunc = gpu.render_frame_rgba(mut renderer, project_dir, frame)?
+        assert_solid(after_trunc, red)
+        assert !renderer.image_files_changed(frame.layers)
+
+        renderer.release_gpu()
+        gpu.close()
+    }
+}
+
+test "acceptance_image_cache_refresh: a_relinked_image_shows_its_new_pixels_at_the_same_and_at_another_path" {
+    provide { render.Wgpu, render.Memory, render.WgpuCallbacks, Helper, std.Unsafe, std.sys.FsSys, std.sys.SystemFs, std.sys.SystemEnv, std.sys.SystemStdio } {
+        let dir = std.r#test.TempDir.with_prefix("r1_ref_relink")?
+        defer std.r#test.TempDir.close_quiet(move dir)
+        let project_dir = dir.path().clone()
+        let assets = std.path.join(project_dir, "assets")
+        std.sys.Fs.make_dir_all(assets)?
+        let p1 = std.path.join(assets, "logo.png")
+        let p2 = std.path.join(assets, "logo-2.png")
+        let red: [u8; 4] = [255u8, 0u8, 0u8, 255u8]
+        let green: [u8; 4] = [0u8, 255u8, 0u8, 255u8]
+        let blue: [u8; 4] = [0u8, 0u8, 255u8, 255u8]
+        std.sys.Fs.write(p1, solid_png(32u32, 32u32, red)?)?
+
+        let gpu = render.OffscreenGpu.new()?
+        let renderer = render.SceneRenderer.new()
+
+        assert_solid(gpu.render_frame_rgba(mut renderer, project_dir, refresh_frame("assets/logo.png"))?, red)
+
+        let t1 = later_ns(p1)?
+        std.sys.Fs.write(p1, solid_png(32u32, 32u32, green)?)?
+        assert Helper.set_mtime_ns(std.bytes.of_str(p1).view_of(), t1) == 0i32
+        assert_solid(gpu.render_frame_rgba(mut renderer, project_dir, refresh_frame("assets/logo.png"))?, green)
+
+        std.sys.Fs.write(p2, solid_png(32u32, 32u32, blue)?)?
+        assert Helper.set_mtime_ns(std.bytes.of_str(p2).view_of(), t1) == 0i32
+        assert_solid(gpu.render_frame_rgba(mut renderer, project_dir, refresh_frame("assets/logo-2.png"))?, blue)
+
+        renderer.release_gpu()
+        gpu.close()
+    }
+}
+
+// ============================================================================
+// 5. renderer_edge_cases.rs (6 tests)
+// ============================================================================
+
+fn make_single_img_scene(dir: str, c: [u8; 4], w: u32, h: u32, rot: f32, media_id: str) -> render.EvaluatedScene needs { std.sys.Fs } fails { std.sys.IoError, render.RenderError } {
+    let assets = std.path.join(dir, "assets")
+    std.sys.Fs.make_dir_all(assets)?
+    std.sys.Fs.write(std.path.join(assets, "img.png"), solid_png(w, h, c)?)?
+    render.EvaluatedScene {
+        time_ticks: 0, composition_id: "c1", page_id: "p1",
+        canvas_width: 64u32, canvas_height: 64u32, output_width: 64u32, output_height: 64u32,
+        background: render.ColorRgba.from_u8(25u8, 35u8, 50u8, 255u8),
+        layers: [
+            render.EvaluatedLayer.Image(render.EvaluatedImageLayer {
+                layer_id: "l1", media_id: media_id.clone(), asset_path: "assets/img.png",
+                source_width: w, source_height: h,
+                transform: render.Transform2D { x: 32.0, y: 32.0, scale_x: 1.0, scale_y: 1.0, rotation_deg: rot },
+                opacity: 1.0,
+            }),
+        ],
+    }
+}
+
+test "renderer_edge_cases: linear_rgba16float_and_bgra8unormsrgb_parity_match_bgra8unorm" {
+    provide { render.Wgpu, render.Memory, render.WgpuCallbacks, std.Unsafe, std.sys.FsSys, std.sys.SystemFs, std.sys.SystemEnv, std.sys.SystemStdio } {
+        let dir = std.r#test.TempDir.with_prefix("r1_edge_lin")?
+        defer std.r#test.TempDir.close_quiet(move dir)
+        let project_dir = dir.path().clone()
+        let scene = make_single_img_scene(project_dir, [180u8, 90u8, 210u8, 255u8], 32u32, 32u32, 19.0, "shared-id")?
+
+        let gpu = render.OffscreenGpu.new()?
+        let renderer = render.SceneRenderer.new()
+        let bgra = gpu.render_scene_offscreen(mut renderer, project_dir, scene, render.ViewportDrawParams.full_target(64u32, 64u32, render.FORMAT_BGRA8_UNORM, true))?
+        let f16_lin = gpu.render_scene_offscreen(mut renderer, project_dir, scene, render.ViewportDrawParams.full_target(64u32, 64u32, render.FORMAT_RGBA16_FLOAT, false))?
+        let bgra_srgb = gpu.render_scene_offscreen(mut renderer, project_dir, scene, render.ViewportDrawParams.full_target(64u32, 64u32, render.FORMAT_BGRA8_UNORM_SRGB, false))?
+
+        let mf = render.compare_rgba_images(bgra, f16_lin)?
+        assert mf.max_channel_delta <= 2u8 || mf.psnr_db >= 45.0
+        let ms = render.compare_rgba_images(bgra, bgra_srgb)?
+        assert ms.max_channel_delta <= 2u8 || ms.psnr_db >= 45.0
+
+        renderer.release_gpu()
+        gpu.close()
+    }
+}
+
+test "renderer_edge_cases: multi_viewport_single_render_pass_uses_distinct_dynamic_uniforms" {
+    provide { render.Wgpu, render.Memory, render.WgpuCallbacks, std.Unsafe, std.sys.FsSys, std.sys.SystemFs, std.sys.SystemEnv, std.sys.SystemStdio } {
+        let dir = std.r#test.TempDir.with_prefix("r1_edge_mvp")?
+        defer std.r#test.TempDir.close_quiet(move dir)
+        let red_dir = std.path.join(dir.path(), "red")
+        let blue_dir = std.path.join(dir.path(), "blue")
+        let red_scene = make_single_img_scene(red_dir, [220u8, 30u8, 30u8, 255u8], 16u32, 16u32, 0.0, "red-id")?
+        let blue_scene = make_single_img_scene(blue_dir, [30u8, 80u8, 230u8, 255u8], 16u32, 16u32, 0.0, "blue-id")?
+
+        let gpu = render.OffscreenGpu.new()?
+        let renderer = render.SceneRenderer.new()
+        let _ = renderer.ensure_device(gpu.device_key(), gpu.device())
+        renderer.begin_frame()
+        renderer.prepare_scene_from_project(gpu.queue(), red_dir, red_scene)?
+        renderer.prepare_scene_from_project(gpu.queue(), blue_dir, blue_scene)?
+
+        let target = renderer.create_render_target(gpu.queue(), 128u32, 64u32, render.FORMAT_RGBA8_UNORM)?
+        let s = render.Scratch.new()
+        let color_att = s.put_color_attachment(render.ColorAttachment { view: target.view })
+        let encoder = render.Wgpu.encoder(gpu.device(), 0u64)
+        let pass = render.Wgpu.begin_pass(encoder, render.RenderPassDesc { colors: color_att })
+        s.close()
+
+        let left_slot = render.ViewportDrawParams {
+            rect: [0.0, 0.0, 64.0, 64.0], origin: [0.0, 0.0], size: [128u32, 64u32],
+            scissor: [0u32, 0u32, 64u32, 64u32], format: render.FORMAT_RGBA8_UNORM, srgb_blend: true, opacity: 1.0,
+        }
+        let right_slot = render.ViewportDrawParams {
+            rect: [64.0, 0.0, 64.0, 64.0], origin: [0.0, 0.0], size: [128u32, 64u32],
+            scissor: [64u32, 0u32, 64u32, 64u32], format: render.FORMAT_RGBA8_UNORM, srgb_blend: true, opacity: 1.0,
+        }
+        renderer.render_into_pass(gpu.queue(), pass, red_scene, left_slot)?
+        renderer.render_into_pass(gpu.queue(), pass, blue_scene, right_slot)?
+        render.Wgpu.end_pass(pass)
+        render.Wgpu.drop_pass(pass)
+        let cmds: [u64; 1] = [render.Wgpu.finish(encoder, 0u64)]
+        render.Wgpu.submit(gpu.queue(), 1u64, cmds)
+        render.Wgpu.drop_commands(cmds[0])
+        render.Wgpu.drop_encoder(encoder)
+
+        let img = render.readback_texture_rgba8(gpu.device(), gpu.queue(), renderer.probe_buffer(), target.texture, 128u32, 64u32, render.FORMAT_RGBA8_UNORM, true)?
+        assert pixel_at(img, 32u32, 32u32) == [220u8, 30u8, 30u8, 255u8]
+        assert pixel_at(img, 96u32, 32u32) == [30u8, 80u8, 230u8, 255u8]
+
+        target.close()
+        renderer.release_gpu()
+        gpu.close()
+    }
+}
+
+test "renderer_edge_cases: reusing_renderer_across_projects_does_not_alias_same_media_id_and_dimensions" {
+    provide { render.Wgpu, render.Memory, render.WgpuCallbacks, std.Unsafe, std.sys.FsSys, std.sys.SystemFs, std.sys.SystemEnv, std.sys.SystemStdio } {
+        let dir = std.r#test.TempDir.with_prefix("r1_edge_alias")?
+        defer std.r#test.TempDir.close_quiet(move dir)
+        let red_dir = std.path.join(dir.path(), "p_red")
+        let green_dir = std.path.join(dir.path(), "p_green")
+        let red_scene = make_single_img_scene(red_dir, [220u8, 20u8, 20u8, 255u8], 16u32, 16u32, 0.0, "shared-id")?
+        let green_scene = make_single_img_scene(green_dir, [20u8, 220u8, 20u8, 255u8], 16u32, 16u32, 0.0, "shared-id")?
+
+        let gpu = render.OffscreenGpu.new()?
+        let renderer = render.SceneRenderer.new()
+        let params = render.ViewportDrawParams.full_target(64u32, 64u32, render.FORMAT_BGRA8_UNORM, true)
+
+        let first = gpu.render_scene_offscreen(mut renderer, red_dir, red_scene, params)?
+        let second = gpu.render_scene_offscreen(mut renderer, green_dir, green_scene, params)?
+        assert pixel_at(first, 32u32, 32u32) == [220u8, 20u8, 20u8, 255u8]
+        assert pixel_at(second, 32u32, 32u32) == [20u8, 220u8, 20u8, 255u8]
+
+        renderer.release_gpu()
+        gpu.close()
+    }
+}
+
+test "renderer_edge_cases: dimensions_exceeding_device_max_texture_dimension_return_render_error_without_panicking" {
+    provide { render.Wgpu, render.Memory, render.WgpuCallbacks, std.Unsafe, std.sys.FsSys, std.sys.SystemFs, std.sys.SystemEnv, std.sys.SystemStdio } {
+        let dir = std.r#test.TempDir.with_prefix("r1_edge_maxdim")?
+        defer std.r#test.TempDir.close_quiet(move dir)
+        let gpu = render.OffscreenGpu.new()?
+        let over_dim = gpu.max_texture_dimension_2d() + 1u32
+
+        let p1 = std.path.join(dir.path(), "over-target")
+        let sc1 = make_single_img_scene(p1, [200u8, 100u8, 50u8, 255u8], 16u32, 16u32, 0.0, "m1")?
+        sc1.output_width = over_dim
+        sc1.output_height = 16u32
+        let renderer = render.SceneRenderer.new()
+        let r1 = try gpu.export_scene_png(mut renderer, p1, sc1, "too-wide.png")
+        assert r1 is .Err(render.RenderError.InvalidDimensions { width: _, height: 16u32 })
+
+        let p2 = std.path.join(dir.path(), "over-src")
+        let sc2 = make_single_img_scene(p2, [40u8, 180u8, 220u8, 255u8], 16u32, 16u32, 0.0, "m2")?
+        sc2.layers = [
+            render.EvaluatedLayer.Image(render.EvaluatedImageLayer {
+                layer_id: "l1", media_id: "m2", asset_path: "assets/img.png",
+                source_width: over_dim, source_height: 2u32,
+                transform: render.Transform2D.identity(), opacity: 1.0,
+            }),
+        ]
+        let r2 = try gpu.export_scene_png(mut renderer, p2, sc2, "wide-src.png")
+        assert r2 is .Err(render.RenderError.InvalidDimensions { width: _, height: 2u32 })
+
+        let _ = renderer.ensure_device(gpu.device_key(), gpu.device())
+        let raw = Vec.filled(over_dim.to_u64() * 2u64 * 4u64, 255u8)
+        let r3 = try renderer.upload_image(gpu.queue(), "direct-wide", over_dim, 2u32, raw.view_of())
+        assert r3 is .Err(render.RenderError.InvalidDimensions { width: _, height: 2u32 })
+
+        renderer.release_gpu()
+        gpu.close()
+    }
+}
+
+test "renderer_edge_cases: multi_track_yuv_uses_composite_track_clip_key_and_rejects_missing_upload" {
+    provide { render.Wgpu, render.Memory, render.WgpuCallbacks, std.Unsafe, std.sys.FsSys, std.sys.SystemFs, std.sys.SystemEnv, std.sys.SystemStdio } {
+        let dir = std.r#test.TempDir.with_prefix("r1_edge_myuv")?
+        defer std.r#test.TempDir.close_quiet(move dir)
+        let project_dir = dir.path().clone()
+        let gpu = render.OffscreenGpu.new()?
+        let renderer = render.SceneRenderer.new()
+        let _ = renderer.ensure_device(gpu.device_key(), gpu.device())
+
+        renderer.upload_yuv420p(gpu.queue(), render.yuv_layer_cache_key("track-a", "c1"), make_solid_yuv(32u32, 32u32, 83u8, 110u8, 207u8, .Bt709, .Limited))?
+        renderer.upload_yuv420p(gpu.queue(), render.yuv_layer_cache_key("track-b", "c1"), make_solid_yuv(32u32, 32u32, 86u8, 194u8, 105u8, .Bt709, .Limited))?
+
+        let two_track = render.EvaluatedFrame {
+            time: 0, composition_id: "comp-multi", page_id: .None,
+            canvas_width: 64u32, canvas_height: 32u32, output_width: 64u32, output_height: 32u32,
+            background: render.ColorRgba.from_u8(0u8, 0u8, 0u8, 255u8),
+            layers: [
+                render.EvaluatedLayer.Video(render.EvaluatedVideoLayer {
+                    track_id: "track-a", clip_id: "c1", media_id: "shared-vid",
+                    storage: .CopiedAsset, asset_path: "assets/v.mp4", source_time: 0,
+                    source_width: 32u32, source_height: 32u32,
+                    transform: render.Transform2D { x: 16.0, y: 16.0, scale_x: 1.0, scale_y: 1.0, rotation_deg: 0.0 }, opacity: 1.0,
+                }),
+                render.EvaluatedLayer.Video(render.EvaluatedVideoLayer {
+                    track_id: "track-b", clip_id: "c1", media_id: "shared-vid",
+                    storage: .CopiedAsset, asset_path: "assets/v.mp4", source_time: 352800000,
+                    source_width: 32u32, source_height: 32u32,
+                    transform: render.Transform2D { x: 48.0, y: 16.0, scale_x: 1.0, scale_y: 1.0, rotation_deg: 0.0 }, opacity: 1.0,
+                }),
+            ],
+        }
+        let params = render.ViewportDrawParams.full_target(64u32, 32u32, render.FORMAT_BGRA8_UNORM, true)
+        let rendered = gpu.render_frame_offscreen(mut renderer, project_dir, two_track, params)?
+        assert pixel_at(rendered, 16u32, 16u32) == [220u8, 40u8, 40u8, 255u8]
+        assert pixel_at(rendered, 48u32, 16u32) == [40u8, 80u8, 221u8, 255u8]
+
+        // Missing composite upload must fail instead of aliasing bare media_id
+        let fresh = render.SceneRenderer.new()
+        let _ = fresh.ensure_device(gpu.device_key(), gpu.device())
+        fresh.upload_yuv420p(gpu.queue(), "shared-vid", make_solid_yuv(32u32, 32u32, 83u8, 110u8, 207u8, .Bt709, .Limited))?
+        let err_res = try gpu.render_frame_offscreen(mut fresh, project_dir, two_track, params)
+        assert err_res is .Err(render.RenderError.MissingUploadedTexture { .. })
+
+        fresh.release_gpu()
+        renderer.release_gpu()
+        gpu.close()
+    }
+}
+
+test "renderer_edge_cases: guide_overlay_validation_and_isolated_rgba16float_subrect_rendering" {
+    provide { render.Wgpu, render.Memory, render.WgpuCallbacks, std.Unsafe, std.sys.FsSys, std.sys.SystemFs, std.sys.SystemEnv, std.sys.SystemStdio } {
+        let dir = std.r#test.TempDir.with_prefix("r1_edge_guide")?
+        defer std.r#test.TempDir.close_quiet(move dir)
+        let project_dir = dir.path().clone()
+        let gpu = render.OffscreenGpu.new()?
+        let renderer = render.SceneRenderer.new()
+
+        let scene = render.EvaluatedScene {
+            time_ticks: 0, composition_id: "c1", page_id: "p1",
+            canvas_width: 100u32, canvas_height: 100u32, output_width: 100u32, output_height: 100u32,
+            background: render.ColorRgba.from_u8(20u8, 20u8, 20u8, 255u8),
+            layers: [],
+        }
+        let full = render.ViewportDrawParams.full_target(100u32, 100u32, render.FORMAT_BGRA8_UNORM, true)
+        let white = render.ColorRgba.from_u8(255u8, 255u8, 255u8, 255u8)
+        let nan_f32: f32 = 0.0f32 / 0.0f32
+
+        let bad_rects: [render.GuideRect; 3] = [
+            render.GuideRect { x: nan_f32, y: 0.1, width: 0.5, height: 0.5, color: white, stroke_px: 2.0 },
+            render.GuideRect { x: 0.5, y: 0.1, width: 0.6, height: 0.5, color: white, stroke_px: 2.0 },
+            render.GuideRect { x: 0.1, y: 0.1, width: 0.8, height: 0.8, color: white, stroke_px: 0.0 },
+        ]
+        for br in bad_rects {
+            let cfg = render.GuideOverlayConfig { enabled: true, rects: [br] }
+            assert (try gpu.render_scene_offscreen_with_guides(mut renderer, project_dir, scene, full, .Some(cfg))).is_err()
+        }
+
+        let many: Vec<render.GuideRect> = []
+        let k: u64 = 0u64
+        while k < 65u64 {
+            many.push(render.GuideRect { x: 0.1, y: 0.1, width: 0.8, height: 0.8, color: white, stroke_px: 1.0 })
+            k += 1u64
+        }
+        assert (try gpu.render_scene_offscreen_with_guides(mut renderer, project_dir, scene, full, .Some(render.GuideOverlayConfig { enabled: true, rects: move many }))).is_err()
+
+        let iso_params = render.ViewportDrawParams {
+            rect: [30.0, 40.0, 100.0, 100.0], origin: [10.0, 20.0], size: [140u32, 140u32],
+            scissor: [20u32, 20u32, 100u32, 100u32], format: render.FORMAT_RGBA16_FLOAT, srgb_blend: false, opacity: 1.0,
+        }
+        let guides = render.GuideOverlayConfig.safe_zones([0.05, 0.05, 0.90, 0.90], [0.10, 0.10, 0.80, 0.80])
+        let clean_iso = gpu.render_scene_offscreen(mut renderer, project_dir, scene, iso_params)?
+        let guided_iso = gpu.render_scene_offscreen_with_guides(mut renderer, project_dir, scene, iso_params, .Some(guides))?
+        assert pixel_at(guided_iso, 5u32, 5u32) == [0u8, 0u8, 0u8, 0u8]
+        assert pixel_at(guided_iso, 25u32, 70u32) != pixel_at(clean_iso, 25u32, 70u32)
+
+        renderer.release_gpu()
+        gpu.close()
+    }
+}
+
+// ============================================================================
+// 6. R1-specific required tests: lent window GPU, device-lost safety, 1000-frame RSS
+// ============================================================================
+
+@derive(Eq, Show, Copy)
+enum TestMsg { Quit }
+
+@derive(Copy)
+struct CanvasTestApp { w: f32, h: f32 }
+
+impl ui.App<TestMsg> for CanvasTestApp {
+    fn draw(s: CanvasTestApp, mut v: ui.View<TestMsg>) {
+        v.col("root", ui.Box { w: .Fill, h: .Fill }) { mut v =>
+            v.image("canvas", ui.Size { w: s.w, h: s.h }, ui.ImageId.external(ui.ExternalSlot { raw: 1u32 }))
+        }
+    }
+    fn on(mut _s: CanvasTestApp, _m: TestMsg, mut cmds: ui.Cmds<TestMsg>) { cmds.quit() }
+}
+
+test "r1: lent_window_device_renders_identically_to_offscreen_gpu" {
+    provide {
+        render.Wgpu, render.Memory, render.WgpuCallbacks,
+        ui.WindowHost, ui.LinuxGpu, std.Unsafe,
+        std.sys.FsSys, std.sys.SystemFs, std.sys.SystemEnv, std.sys.SystemStdio,
+    } {
+        let dir = std.r#test.TempDir.with_prefix("r1_lent")?
+        defer std.r#test.TempDir.close_quiet(move dir)
+        let project_dir = dir.path().clone()
+        let scene = build_shape_showcase_scene()
+        let params = render.ViewportDrawParams.full_target(320u32, 240u32, render.FORMAT_BGRA8_UNORM, true)
+
+        // 1. Reference render on OffscreenGpu
+        let off_gpu = render.OffscreenGpu.new()?
+        let off_ren = render.SceneRenderer.new()
+        let off_img = off_gpu.render_scene_offscreen(mut off_ren, project_dir, scene, params)?
+        off_ren.release_gpu()
+        off_gpu.close()
+
+        // 2. Render onto a lent ui.Window WGPUDevice/WGPUQueue + show_texture + present
+        let sh = ui.Window.open(320.0, 240.0, "r1_lent", ui.tokens.Theme.Dark, ui.SurfaceMode.Headless { scale: .Scale1x })
+        assert sh.is_open()
+        let .Some(lent) = sh.lend_gpu() else { assert false; return }
+        let lent_ren = render.SceneRenderer.new()
+        let _ = lent_ren.ensure_device(render.DeviceKey { id: lent.id }, lent.device)
+        let target = lent_ren.create_render_target(lent.queue, 320u32, 240u32, render.FORMAT_BGRA8_UNORM)?
+        assert sh.show_texture(ui.ExternalSlot { raw: 1u32 }, target.texture)
+        lent_ren.render_scene_to_target(lent.queue, target, project_dir, scene, params, .None)?
+
+        // Present window frame using the rendered texture (zero CPU copy in window path)
+        let app = CanvasTestApp { w: 320.0, h: 240.0 }
+        let ui_scene = ui.Scene.open<TestMsg>(64u64, 320.0, 240.0)
+        let kind = ui_scene.step(app, mut sh, ui.OutlineText { advance: 8.5 })
+        assert sh.present(mut ui_scene, kind, true) > 0u64
+
+        // Read back the rendered target texture and verify pixel-exact equality with OffscreenGpu
+        let lent_img = render.readback_texture_rgba8(
+            lent.device, lent.queue, lent_ren.probe_buffer(),
+            target.texture, 320u32, 240u32, render.FORMAT_BGRA8_UNORM, true,
+        )?
+        assert lent_img.pixels == off_img.pixels
+
+        target.close()
+        lent_ren.release_gpu()
+        sh.close()
+    }
+}
+
+test "r1: lost_gpu_device_returns_render_error_without_aborting" {
+    provide { render.Wgpu, render.Memory, render.WgpuCallbacks, std.Unsafe, std.sys.FsSys, std.sys.SystemFs, std.sys.SystemEnv, std.sys.SystemStdio } {
+        let dir = std.r#test.TempDir.with_prefix("r1_lost")?
+        defer std.r#test.TempDir.close_quiet(move dir)
+        let project_dir = dir.path().clone()
+        let scene = build_shape_showcase_scene()
+        let params = render.ViewportDrawParams.full_target(128u32, 96u32, render.FORMAT_BGRA8_UNORM, true)
+
+        let gpu = render.OffscreenGpu.new()?
+        let renderer = render.SceneRenderer.new()
+        let _ = gpu.render_scene_offscreen(mut renderer, project_dir, scene, params)?
+        assert !gpu.is_lost()
+
+        // Simulate GPU device loss via wgpuDeviceDestroy
+        gpu.destroy_for_test()
+        assert gpu.is_lost()
+
+        // Every subsequent operation MUST return RenderError.DeviceLost without aborting
+        let r1 = try gpu.render_scene_offscreen(mut renderer, project_dir, scene, params)
+        assert r1 is .Err(render.RenderError.DeviceLost { .. })
+
+        let raw = Vec.filled(16u64 * 16u64 * 4u64, 255u8)
+        let r2 = try renderer.upload_image(gpu.queue(), "after-lost", 16u32, 16u32, raw.view_of())
+        assert r2 is .Err(render.RenderError.DeviceLost { .. })
+
+        let r3 = try renderer.upload_yuv420p(gpu.queue(), "yuv-lost", make_solid_yuv(16u32, 16u32, 83u8, 110u8, 207u8, .Bt709, .Limited))
+        assert r3 is .Err(render.RenderError.DeviceLost { .. })
+
+        let r4 = try renderer.create_render_target(gpu.queue(), 32u32, 32u32, render.FORMAT_BGRA8_UNORM)
+        assert r4 is .Err(render.RenderError.DeviceLost { .. })
+
+        // Cleanup on a lost device must also NOT abort
+        renderer.release_gpu()
+        gpu.close()
+    }
+}
+
+test "r1: rendering_1000_frames_keeps_rss_flat" {
+    provide { render.Wgpu, render.Memory, render.WgpuCallbacks, Helper, std.Unsafe, std.sys.FsSys, std.sys.SystemFs, std.sys.SystemEnv, std.sys.SystemStdio } {
+        let dir = std.r#test.TempDir.with_prefix("r1_rss")?
+        defer std.r#test.TempDir.close_quiet(move dir)
+        let project_dir = dir.path().clone()
+        let _ = setup_golden_project(project_dir)?
+
+        let gpu = render.OffscreenGpu.new()?
+        let renderer = render.SceneRenderer.new()
+        let _ = renderer.ensure_device(gpu.device_key(), gpu.device())
+        let yuv = make_solid_yuv(64u32, 64u32, 83u8, 110u8, 207u8, .Bt709, .Limited)
+        renderer.upload_yuv420p(gpu.queue(), "track-v1/clip-1", yuv)?
+
+        let frame = render.EvaluatedFrame {
+            time: 0, composition_id: "rss", page_id: .None,
+            canvas_width: 320u32, canvas_height: 240u32, output_width: 320u32, output_height: 240u32,
+            background: render.ColorRgba.from_u8(16u8, 20u8, 28u8, 255u8),
+            layers: [
+                render.EvaluatedLayer.Video(render.EvaluatedVideoLayer {
+                    track_id: "track-v1", clip_id: "clip-1", media_id: "vid",
+                    storage: .CopiedAsset, asset_path: "assets/v.mp4", source_time: 0,
+                    source_width: 64u32, source_height: 64u32,
+                    transform: render.Transform2D { x: 160.0, y: 120.0, scale_x: 3.0, scale_y: 3.0, rotation_deg: 0.0 },
+                    opacity: 1.0,
+                }),
+                render.EvaluatedLayer.Image(render.EvaluatedImageLayer {
+                    layer_id: "img", media_id: "media-quad", asset_path: "assets/a2_sample_quad.png",
+                    source_width: 32u32, source_height: 32u32,
+                    transform: render.Transform2D { x: 80.0, y: 60.0, scale_x: 1.5, scale_y: 1.5, rotation_deg: 15.0 },
+                    opacity: 0.9,
+                }),
+                render.EvaluatedLayer.Shape(render.EvaluatedShapeLayer {
+                    layer_id: "sh",
+                    shape: render.ShapeLayer {
+                        geometry: .Rect { width: 120.0, height: 60.0, corner_radius: 12.0 },
+                        fill: .Solid(render.ColorRgba.from_u8(230u8, 80u8, 60u8, 255u8)),
+                        stroke: .Some(render.ShapeStroke { color: render.ColorRgba.from_u8(255u8, 255u8, 255u8, 255u8), width: 3.0 }),
+                    },
+                    transform: render.Transform2D { x: 220.0, y: 170.0, scale_x: 1.0, scale_y: 1.0, rotation_deg: 10.0 },
+                    opacity: 0.85,
+                }),
+            ],
+        }
+        let params = render.ViewportDrawParams.full_target(320u32, 240u32, render.FORMAT_BGRA8_UNORM, true)
+        let target = renderer.create_render_target(gpu.queue(), 320u32, 240u32, render.FORMAT_BGRA8_UNORM)?
+
+        let rss_200: i64 = 0
+        let rss_1000: i64 = 0
+        let i: u64 = 1u64
+        while i <= 1000u64 {
+            // Re-upload YUV planes every frame (reusing GPU textures in-place) + render to target
+            renderer.upload_yuv420p(gpu.queue(), "track-v1/clip-1", yuv)?
+            renderer.render_frame_to_target(gpu.queue(), target, project_dir, frame, params, .None)?
+            if i % 20u64 == 0u64 {
+                let _ = render.Wgpu.poll(gpu.device(), 1u32, 0u64)
+            }
+            if i == 200u64 { rss_200 = Helper.vmrss_kb() }
+            if i == 1000u64 { rss_1000 = Helper.vmrss_kb() }
+            i += 1u64
+        }
+        assert rss_200 > 0 && rss_1000 > 0
+        // RSS growth across 800 frames must stay flat (well under 32 MB / 32768 kB).
+        assert rss_1000 - rss_200 < 32768i64
+
+        target.close()
+        renderer.release_gpu()
+        gpu.close()
+    }
+}
