@@ -76,7 +76,7 @@ static uint64_t next_sample_ns(void) {
 static uint64_t without_hiccup(uint64_t due) {
     int64_t off = (int64_t)(due - S.expect_ns);
     if (off > -MS && off < MS) S.odd = 0;
-    else if (off > -50 * MS && off < 50 * MS && S.odd < 4) { S.odd++; return S.expect_ns; }
+    else if (off > -50 * MS && off < 50 * MS && S.odd < 2) { S.odd++; return S.expect_ns; }
     return due;
 }
 
@@ -109,17 +109,20 @@ static uint32_t copy(float *out, uint32_t n, bool up) {
     return i;
 }
 
-// Plays cue `S.cue` into `out`, whose first sample is heard at `due`. A cue begins on time, to the
-// sample. If its time has passed, because the sound server was asleep or away, the samples that
-// belong to that time are left out, so that the sound joins the picture where that is by now.
+// Plays cue `S.cue` into `out`, whose first sample is heard at `due`. Every sample has its moment,
+// counted from the start of the cue. If that has passed, because the server or the decoder was late or
+// away, it is left out: the sound goes on where the picture is by now. A difference below a
+// millisecond is only the speaker's clock, which the picture follows.
 static void play(float *out, uint32_t n, uint64_t due) {
-    if (S.begun && due < S.next_ns + 50 * MS) S.next_ns = due;
+    int64_t off = (int64_t)(due - S.next_ns);
+    if (S.begun && off > -MS && off < MS) S.next_ns = due;
     uint64_t skip = due > S.next_ns ? ns_samples(due - S.next_ns) : 0;
     if (skip) {
         uint64_t r = atomic_load_explicit(&S.read, memory_order_relaxed);
         uint64_t have = atomic_load_explicit(&S.written, memory_order_acquire) - r, now = skip < have ? skip : have;
         atomic_store_explicit(&S.read, r + now, memory_order_release);
         S.next_ns += samples_ns(now);
+        S.gain = 0;
         if (now < skip) return;
     }
     uint64_t lead = S.next_ns > due ? ns_samples(S.next_ns - due) : 0;
@@ -145,9 +148,9 @@ static void on_process(void *arg) {
 
     uint64_t cue = atomic_load_explicit(&S.play_cue, memory_order_acquire);
     uint64_t from = atomic_load_explicit(&S.play_ns, memory_order_acquire);
-    if (atomic_load_explicit(&S.play_cue, memory_order_relaxed) != cue) cue = 0; // changing just now
     uint32_t faded = S.gain && cue != S.cue ? copy(out, n, false) : 0;
     if (S.gain == 0) enter_cue();
+    if (atomic_load_explicit(&S.play_cue, memory_order_acquire) != cue) cue = 0; // it changed just now
     if (cue && cue == S.cue) {
         if (S.asked != cue) { S.asked = cue; S.next_ns = from; }
         play(out + faded * 2, n - faded, due + samples_ns(faded));
@@ -239,7 +242,7 @@ uint64_t player_sound_free_ns(void) {
 uint64_t player_sound_underruns(void) { return atomic_load_explicit(&S.underruns, memory_order_relaxed); }
 
 void ring_cue(uint64_t cue) {
-    atomic_store_explicit(&S.first, atomic_load_explicit(&S.written, memory_order_relaxed), memory_order_relaxed);
+    atomic_store_explicit(&S.first, atomic_load_explicit(&S.written, memory_order_relaxed), memory_order_release);
     atomic_store_explicit(&S.cued, cue, memory_order_release);
 }
 
