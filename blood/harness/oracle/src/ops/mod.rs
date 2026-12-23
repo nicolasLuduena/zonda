@@ -4,6 +4,7 @@
 
 mod doc;
 mod engine;
+mod i18n;
 mod proto;
 mod time;
 
@@ -18,7 +19,7 @@ use crate::{Answer, Args, Fail, files, tamper};
 type Op = fn(&Args) -> Answer;
 type Table = &'static [(&'static str, Op)];
 
-const TABLES: &[Table] = &[doc::OPS, engine::OPS, proto::OPS, time::OPS, FILES];
+const TABLES: &[Table] = &[doc::OPS, engine::OPS, i18n::OPS, proto::OPS, time::OPS, FILES];
 
 /// The driver's own helpers, answered only by this program. They look at files, whoever wrote them.
 const FILES: Table = &[

@@ -1,0 +1,240 @@
+namespace zonda.i18n
+
+/// A parsed BCP-47 language identifier, shaped like `unic_langid::LanguageIdentifier` as
+/// `crates/zonda-ui/src/i18n.rs` uses it: primary language, optional script and region, and
+/// sorted, deduplicated variants. Extensions are refused, as `unic-langid`'s `FromStr` refuses them.
+pub struct Locale {
+    pub language: str
+    pub script: Option<str>
+    pub region_tag: Option<str>
+    pub variants: Vec<str>
+}
+
+/// The reason texts `unic-langid` 0.9.6 prints inside `LanguageIdentifierError`.
+const ERR_LANGUAGE: str = "Parser error: The given language subtag is invalid"
+const ERR_SUBTAG: str = "Parser error: Invalid subtag"
+
+/// `str::trim` for the Unicode White_Space scalars Rust trims (Blood's `.trim()` is ASCII only).
+pub fn trim_unicode(s: str) -> str {
+    let a: u64 = 0
+    while a < s.len() {
+        let decoded = std.text.decode_char(s, a)
+        if !is_space(decoded.c) { break }
+        a += decoded.len
+    }
+    let b: u64 = a
+    let last: u64 = a
+    while b < s.len() {
+        let decoded = std.text.decode_char(s, b)
+        let next = b + decoded.len
+        if !is_space(decoded.c) { last = next }
+        b = next
+    }
+    if last <= a { return "" }
+    "${s[a..last]}"
+}
+
+priv fn is_space(cp: u32) -> bool {
+    cp == 0x20 || (cp >= 0x09 && cp <= 0x0D) || cp == 0x85 || cp == 0xA0 || cp == 0x1680
+        || (cp >= 0x2000 && cp <= 0x200A) || cp == 0x2028 || cp == 0x2029 || cp == 0x202F
+        || cp == 0x205F || cp == 0x3000
+}
+
+/// Parses a tag the way `parse_bcp47` in `i18n.rs` does: trim whitespace, then parse. The error
+/// keeps the untrimmed tag, the `reason` is what `unic-langid` says.
+pub fn parse_locale(raw: str) -> Locale fails { Error } {
+    let tag = trim_unicode(raw)
+    if tag.len() == 0 {
+        fail Error.InvalidLocale { tag: raw.clone(), reason: "locale tag cannot be empty" }
+    }
+    let parts = split_subtags(tag)
+    if parts.len() == 0 {
+        fail Error.InvalidLocale { tag: raw.clone(), reason: ERR_LANGUAGE }
+    }
+    let language = language_subtag(parts[0])
+    let .Some(language) = language else {
+        fail Error.InvalidLocale { tag: raw.clone(), reason: ERR_LANGUAGE }
+    }
+    let script: Option<str> = .None
+    let region_tag: Option<str> = .None
+    let variants: Vec<str> = []
+    let position: u64 = 1
+    let i: u64 = 1
+    while i < parts.len() {
+        let part = parts[i]
+        if position == 1 {
+            if script_subtag(part) is .Some(s) {
+                script = .Some(s)
+                position = 2
+            } else if region_subtag(part) is .Some(r) {
+                region_tag = .Some(r)
+                position = 3
+            } else if variant_subtag(part) is .Some(v) {
+                variants.push(v)
+                position = 3
+            } else {
+                break
+            }
+        } else if position == 2 {
+            if region_subtag(part) is .Some(r) {
+                region_tag = .Some(r)
+                position = 3
+            } else if variant_subtag(part) is .Some(v) {
+                variants.push(v)
+                position = 3
+            } else {
+                break
+            }
+        } else {
+            if variant_subtag(part) is .Some(v) {
+                variants.push(v)
+            } else {
+                break
+            }
+        }
+        i += 1
+    }
+    if i < parts.len() {
+        fail Error.InvalidLocale { tag: raw.clone(), reason: ERR_SUBTAG }
+    }
+    variants.sort()
+    let unique: Vec<str> = []
+    for v in variants {
+        if unique.is_empty() || unique[unique.len() - 1] != v { unique.push(v.clone()) }
+    }
+    Locale { language, script, region_tag, variants: unique }
+}
+
+/// Splits on `-` or `_`, keeping empty pieces (`"en-"` has a trailing `""`, which is invalid).
+priv fn split_subtags(tag: str) -> Vec<str> {
+    let parts: Vec<str> = []
+    let start: u64 = 0
+    let i: u64 = 0
+    while i <= tag.len() {
+        if i == tag.len() || tag.byte(i) == '-' || tag.byte(i) == '_' {
+            parts.push("${tag[start..i]}")
+            start = i + 1
+        }
+        i += 1
+    }
+    parts
+}
+
+/// `Language::from_bytes`: 2..=8 ASCII letters, length not 4, lowercased; `und` means unmarked.
+priv fn language_subtag(part: str) -> Option<str> {
+    let n = part.len()
+    if n < 2 || n > 8 || n == 4 { return .None }
+    for i in 0..n {
+        let b = part.byte(i)
+        if !((b >= 'a' && b <= 'z') || (b >= 'A' && b <= 'Z')) { return .None }
+    }
+    .Some(std.text.ascii_lower_str(part))
+}
+
+/// `Script::from_bytes`: 4 ASCII letters, Titlecase.
+priv fn script_subtag(part: str) -> Option<str> {
+    let n = part.len()
+    if n != 4 { return .None }
+    for i in 0..n {
+        let b = part.byte(i)
+        if !((b >= 'a' && b <= 'z') || (b >= 'A' && b <= 'Z')) { return .None }
+    }
+    let lower = std.text.ascii_lower_str(part)
+    let first = std.text.ascii_upper_str(lower[0..1].clone())
+    .Some("${first}${lower[1..4]}")
+}
+
+/// `Region::from_bytes`: 2 ASCII letters uppercase, or 3 ASCII digits.
+priv fn region_subtag(part: str) -> Option<str> {
+    let n = part.len()
+    if n == 2 {
+        for i in 0..n {
+            let b = part.byte(i)
+            if !((b >= 'a' && b <= 'z') || (b >= 'A' && b <= 'Z')) { return .None }
+        }
+        return .Some(std.text.ascii_upper_str(part))
+    }
+    if n == 3 {
+        for i in 0..n {
+            let b = part.byte(i)
+            if !(b >= '0' && b <= '9') { return .None }
+        }
+        return .Some(part.clone())
+    }
+    .None
+}
+
+/// `Variant::from_bytes`: 4..=8 ASCII bytes, lowercase.
+priv fn variant_subtag(part: str) -> Option<str> {
+    let n = part.len()
+    if n < 4 || n > 8 { return .None }
+    for i in 0..n {
+        let b = part.byte(i)
+        if b >= 128 { return .None }
+        if n >= 5 {
+            if !is_alnum(b) { return .None }
+        } else if !(b >= '0' && b <= '9') {
+            if i == 0 { return .None }
+            if !is_alnum(b) { return .None }
+        }
+    }
+    .Some(std.text.ascii_lower_str(part))
+}
+
+priv fn is_alnum(b: u8) -> bool {
+    (b >= 'a' && b <= 'z') || (b >= 'A' && b <= 'Z') || (b >= '0' && b <= '9')
+}
+
+/// Canonical tag text, as `LanguageIdentifier::fmt` prints it: `es-AR`, `zh-Hant-TW`, variants sorted.
+pub fn Locale.tag(l: Locale) -> str {
+    let out = l.language.clone()
+    if l.script is .Some(script) { out.push("-"); out.push(script) }
+    if l.region_tag is .Some(region_tag) { out.push("-"); out.push(region_tag) }
+    for v in l.variants {
+        out.push("-")
+        out.push(v)
+    }
+    out
+}
+
+pub fn Locale.primary(l: Locale) -> str { l.language.clone() }
+
+/// The Rust `fallback_chain`: full tag, language-script, language-region, language, then `en`.
+pub fn fallback_chain(l: Locale) -> Vec<str> {
+    let chain: Vec<str> = []
+    push_unique(mut chain, l.tag())
+    if l.script is .Some(script) {
+        push_unique(mut chain, "${l.language}-$script")
+    }
+    if l.region_tag is .Some(region_tag) {
+        push_unique(mut chain, "${l.language}-$region_tag")
+    }
+    push_unique(mut chain, l.language)
+    push_unique(mut chain, DEFAULT_LOCALE)
+    chain
+}
+
+/// `locale_only_chain`: the same without the final `en` fallback, for `lookup_exact_locale`.
+pub fn locale_only_chain(l: Locale) -> Vec<str> {
+    let chain: Vec<str> = []
+    push_unique(mut chain, l.tag())
+    if l.script is .Some(script) {
+        push_unique(mut chain, "${l.language}-$script")
+    }
+    if l.region_tag is .Some(region_tag) {
+        push_unique(mut chain, "${l.language}-$region_tag")
+    }
+    push_unique(mut chain, l.language)
+    chain
+}
+
+priv fn push_unique(mut chain: Vec<str>, candidate: str) {
+    for existing in chain {
+        if existing == candidate { return }
+    }
+    chain.push(candidate.clone())
+}
+
+pub fn locale_en() -> Locale {
+    Locale { language: "en", script: .None, region_tag: .None, variants: [] }
+}
