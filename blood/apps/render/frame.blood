@@ -1,0 +1,759 @@
+/// Plain-data scene, frame, shape, image, video, viewport, and RGBA buffer types for `render`,
+/// plus exact F7 (`blood/harness/pictures/src/scene_json.rs`) JSON decoding and validation.
+namespace render
+
+pub const MAX_CANVAS_DIMENSION: u32 = 16384
+pub const MAX_GRADIENT_STOPS: u64 = 16
+pub const MAX_SHAPE_DIMENSION: f32 = 16384.0
+pub const MAX_SHAPE_STROKE_WIDTH: f32 = 1024.0
+pub const TICKS_PER_SECOND_F64: f64 = 705600000.0
+
+@derive(Copy, Eq, Show)
+pub struct DeviceKey { id: u64 }
+
+@derive(Copy, Eq, Show)
+pub enum MediaStorage {
+    CopiedAsset,
+    ReflinkedAsset,
+    PathReference,
+}
+
+@derive(Copy, Eq, Show)
+pub enum YuvColorSpace {
+    Bt709,
+    Bt601,
+}
+
+@derive(Copy, Eq, Show)
+pub enum YuvColorRange {
+    Limited,
+    Full,
+}
+
+@derive(Copy, Show)
+pub struct ColorRgba {
+    r: f32
+    g: f32
+    b: f32
+    a: f32
+}
+
+pub fn ColorRgba.from_u8(r: u8, g: u8, b: u8, a: u8) -> ColorRgba {
+    ColorRgba {
+        r: r.to_f32() / 255.0
+        g: g.to_f32() / 255.0
+        b: b.to_f32() / 255.0
+        a: a.to_f32() / 255.0
+    }
+}
+
+priv fn check_color_channel(v: f32, field: str) fails { RenderError } {
+    if !std.f32.is_finite(v) || v < 0.0 || v > 1.0 {
+        fail RenderError.InvalidField { field: field.clone(), reason: "color channel must be finite and within [0.0, 1.0]" }
+    }
+}
+
+pub fn ColorRgba.validate(c: ColorRgba) fails { RenderError } {
+    check_color_channel(c.r, "color.r")?
+    check_color_channel(c.g, "color.g")?
+    check_color_channel(c.b, "color.b")?
+    check_color_channel(c.a, "color.a")?
+}
+
+@derive(Copy, Show)
+pub struct Transform2D {
+    x: f32 = 0.0
+    y: f32 = 0.0
+    scale_x: f32 = 1.0
+    scale_y: f32 = 1.0
+    rotation_deg: f32 = 0.0
+}
+
+pub fn Transform2D.identity() -> Transform2D { Transform2D {} }
+
+pub fn Transform2D.validate(t: Transform2D) fails { RenderError } {
+    if !std.f32.is_finite(t.x) {
+        fail RenderError.InvalidField { field: "transform.x", reason: "transform component must be finite" }
+    }
+    if !std.f32.is_finite(t.y) {
+        fail RenderError.InvalidField { field: "transform.y", reason: "transform component must be finite" }
+    }
+    if !std.f32.is_finite(t.scale_x) {
+        fail RenderError.InvalidField { field: "transform.scale_x", reason: "transform component must be finite" }
+    }
+    if !std.f32.is_finite(t.scale_y) {
+        fail RenderError.InvalidField { field: "transform.scale_y", reason: "transform component must be finite" }
+    }
+    if !std.f32.is_finite(t.rotation_deg) {
+        fail RenderError.InvalidField { field: "transform.rotation_deg", reason: "transform component must be finite" }
+    }
+}
+
+pub fn validate_identifier(id: str, field: str) fails { RenderError } {
+    if id.trim().is_empty() {
+        fail RenderError.InvalidField { field: field.clone(), reason: "identifier cannot be empty or whitespace" }
+    }
+    if id == "." || id == ".." {
+        fail RenderError.InvalidField { field: field.clone(), reason: "identifier cannot contain path separators or relative segments" }
+    }
+    for c in id.chars() {
+        if c == 0u32 || c < 0x20u32 || c == 0x7fu32 || (c >= 0x80u32 && c <= 0x9fu32) {
+            fail RenderError.InvalidField { field: field.clone(), reason: "identifier cannot contain NUL or control characters" }
+        }
+        if c == '/' || c == '\\' {
+            fail RenderError.InvalidField { field: field.clone(), reason: "identifier cannot contain path separators or relative segments" }
+        }
+    }
+}
+
+@derive(Copy, Show)
+pub enum ShapeGeometry {
+    Rect { width: f32, height: f32, corner_radius: f32 = 0.0 },
+    Ellipse { width: f32, height: f32 },
+    Line { x2: f32, y2: f32 },
+}
+
+pub fn ShapeGeometry.validate(g: ShapeGeometry) fails { RenderError } {
+    match g {
+        .Rect { width, height, corner_radius } => {
+            if !std.f32.is_finite(width) || width <= 0.0 || width > MAX_SHAPE_DIMENSION {
+                fail RenderError.InvalidField { field: "shape.geometry.width", reason: "rect width must be finite, strictly positive, and within MAX_SHAPE_DIMENSION" }
+            }
+            if !std.f32.is_finite(height) || height <= 0.0 || height > MAX_SHAPE_DIMENSION {
+                fail RenderError.InvalidField { field: "shape.geometry.height", reason: "rect height must be finite, strictly positive, and within MAX_SHAPE_DIMENSION" }
+            }
+            let max_r = 0.5 * std.f32.min(width, height)
+            if !std.f32.is_finite(corner_radius) || corner_radius < 0.0 || corner_radius > max_r {
+                fail RenderError.InvalidField { field: "shape.geometry.corner_radius", reason: "rect corner_radius must be finite and within [0.0, 0.5 * min(width, height)]" }
+            }
+        },
+        .Ellipse { width, height } => {
+            if !std.f32.is_finite(width) || width <= 0.0 || width > MAX_SHAPE_DIMENSION {
+                fail RenderError.InvalidField { field: "shape.geometry.width", reason: "ellipse width must be finite, strictly positive, and within MAX_SHAPE_DIMENSION" }
+            }
+            if !std.f32.is_finite(height) || height <= 0.0 || height > MAX_SHAPE_DIMENSION {
+                fail RenderError.InvalidField { field: "shape.geometry.height", reason: "ellipse height must be finite, strictly positive, and within MAX_SHAPE_DIMENSION" }
+            }
+        },
+        .Line { x2, y2 } => {
+            if !std.f32.is_finite(x2) || std.f32.abs(x2) > MAX_SHAPE_DIMENSION {
+                fail RenderError.InvalidField { field: "shape.geometry.x2", reason: "line x2 must be finite and within [-MAX_SHAPE_DIMENSION, MAX_SHAPE_DIMENSION]" }
+            }
+            if !std.f32.is_finite(y2) || std.f32.abs(y2) > MAX_SHAPE_DIMENSION {
+                fail RenderError.InvalidField { field: "shape.geometry.y2", reason: "line y2 must be finite and within [-MAX_SHAPE_DIMENSION, MAX_SHAPE_DIMENSION]" }
+            }
+            let len = std.f64.sqrt(x2.to_f64() * x2.to_f64() + y2.to_f64() * y2.to_f64())
+            if !std.f64.is_finite(len) || len <= 0.0 {
+                fail RenderError.InvalidField { field: "shape.geometry", reason: "line segment must have strictly positive length" }
+            }
+        },
+    }
+}
+
+@derive(Copy, Show)
+pub struct GradientStop {
+    offset: f32
+    color: ColorRgba
+}
+
+pub fn GradientStop.validate(s: GradientStop) fails { RenderError } {
+    if !std.f32.is_finite(s.offset) || s.offset < 0.0 || s.offset > 1.0 {
+        fail RenderError.InvalidField { field: "shape.fill.stops.offset", reason: "gradient stop offset must be finite and within [0.0, 1.0]" }
+    }
+    s.color.validate()?
+}
+
+pub enum ShapeFill {
+    None,
+    Solid(ColorRgba),
+    LinearGradient { angle_deg: f32, stops: Vec<GradientStop> },
+}
+
+pub fn ShapeFill.validate(f: ShapeFill) fails { RenderError } {
+    match f {
+        .None => {},
+        .Solid(c) => { c.validate()? },
+        .LinearGradient { angle_deg, stops } => {
+            if !std.f32.is_finite(angle_deg) {
+                fail RenderError.InvalidField { field: "shape.fill.angle_deg", reason: "linear gradient angle_deg must be finite" }
+            }
+            if stops.len() < 2u64 || stops.len() > MAX_GRADIENT_STOPS {
+                fail RenderError.InvalidField { field: "shape.fill.stops", reason: "linear gradient must contain between 2 and MAX_GRADIENT_STOPS stops" }
+            }
+            let has_prev = false
+            let prev: f32 = 0.0
+            for stop in stops {
+                stop.validate()?
+                if has_prev && stop.offset < prev {
+                    fail RenderError.InvalidField { field: "shape.fill.stops", reason: "linear gradient stop offsets must be sorted in ascending order" }
+                }
+                has_prev = true
+                prev = stop.offset
+            }
+        },
+    }
+}
+
+@derive(Copy, Show)
+pub struct ShapeStroke {
+    color: ColorRgba
+    width: f32
+}
+
+pub fn ShapeStroke.validate(s: ShapeStroke) fails { RenderError } {
+    s.color.validate()?
+    if !std.f32.is_finite(s.width) || s.width <= 0.0 || s.width > MAX_SHAPE_STROKE_WIDTH {
+        fail RenderError.InvalidField { field: "shape.stroke.width", reason: "stroke width must be finite, strictly positive, and within MAX_SHAPE_STROKE_WIDTH" }
+    }
+}
+
+pub struct ShapeLayer {
+    geometry: ShapeGeometry
+    fill: ShapeFill
+    stroke: Option<ShapeStroke> = .None
+}
+
+pub fn ShapeLayer.validate(s: ShapeLayer) fails { RenderError } {
+    s.geometry.validate()?
+    s.fill.validate()?
+    if s.stroke is .Some(st) { st.validate()? }
+}
+
+pub struct EvaluatedShapeLayer {
+    layer_id: str
+    shape: ShapeLayer
+    transform: Transform2D
+    opacity: f32
+}
+
+pub fn EvaluatedShapeLayer.validate(s: EvaluatedShapeLayer) fails { RenderError } {
+    validate_identifier(s.layer_id, "evaluated_shape.layer_id")?
+    s.shape.validate()?
+    s.transform.validate()?
+    if !std.f32.is_finite(s.opacity) || s.opacity < 0.0 || s.opacity > 1.0 {
+        fail RenderError.InvalidField { field: "evaluated_shape.opacity", reason: "evaluated shape opacity must be finite and within [0.0, 1.0]" }
+    }
+}
+
+pub struct EvaluatedImageLayer {
+    layer_id: str
+    media_id: str
+    asset_path: str
+    source_width: u32
+    source_height: u32
+    transform: Transform2D
+    opacity: f32
+}
+
+pub struct EvaluatedVideoLayer {
+    track_id: str
+    clip_id: str
+    media_id: str
+    storage: MediaStorage = .CopiedAsset
+    asset_path: str
+    source_time: i64 = 0
+    source_width: u32
+    source_height: u32
+    transform: Transform2D
+    opacity: f32
+}
+
+/// Extension stub for R3 (canvas text).
+pub struct EvaluatedTextLayer {
+    layer_id: str
+    text: str = ""
+    language: str = "en"
+    transform: Transform2D = Transform2D.identity()
+    opacity: f32 = 1.0
+    raw_json: str = ""
+}
+
+/// Extension stub for R3 (animated captions).
+pub struct EvaluatedCaptionLayer {
+    track_id: str
+    full_text: str = ""
+    language: str = "en"
+    transform: Transform2D = Transform2D.identity()
+    opacity: f32 = 1.0
+    raw_json: str = ""
+}
+
+pub struct EvaluatedAudioLayer {
+    track_id: str
+    clip_id: str
+    media_id: str
+}
+
+/// Extension stub for R5 (built-in shader filters).
+pub struct EvaluatedFilteredLayer {
+    layer_id: str = ""
+    raw_json: str = ""
+}
+
+/// Extension stub for R5 (clip-to-clip transitions).
+pub struct EvaluatedTransitionLayer {
+    transition_id: str
+    progress: f32 = 0.0
+    raw_json: str = ""
+}
+
+pub enum EvaluatedLayer {
+    Image(EvaluatedImageLayer),
+    Video(EvaluatedVideoLayer),
+    Shape(EvaluatedShapeLayer),
+    Text(EvaluatedTextLayer),
+    Caption(EvaluatedCaptionLayer),
+    Audio(EvaluatedAudioLayer),
+    Filtered(EvaluatedFilteredLayer),
+    Transition(EvaluatedTransitionLayer),
+}
+
+pub struct EvaluatedScene {
+    time_ticks: i64 = 0
+    composition_id: str
+    page_id: str
+    canvas_width: u32
+    canvas_height: u32
+    output_width: u32
+    output_height: u32
+    background: ColorRgba
+    layers: Vec<EvaluatedLayer>
+}
+
+pub struct EvaluatedFrame {
+    time: i64 = 0
+    composition_id: str
+    page_id: Option<str> = .None
+    canvas_width: u32
+    canvas_height: u32
+    output_width: u32
+    output_height: u32
+    background: ColorRgba
+    layers: Vec<EvaluatedLayer>
+}
+
+pub fn EvaluatedFrame.from_scene(scene: EvaluatedScene) -> EvaluatedFrame {
+    EvaluatedFrame {
+        time: scene.time_ticks
+        composition_id: scene.composition_id.clone()
+        page_id: .Some(scene.page_id.clone())
+        canvas_width: scene.canvas_width
+        canvas_height: scene.canvas_height
+        output_width: scene.output_width
+        output_height: scene.output_height
+        background: scene.background
+        layers: clone_layers(scene.layers)
+    }
+}
+
+priv fn clone_fill(f: ShapeFill) -> ShapeFill {
+    match f {
+        .None => .None,
+        .Solid(c) => .Solid(c),
+        .LinearGradient { angle_deg, stops } => {
+            let out: Vec<GradientStop> = []
+            for s in stops { out.push(s) }
+            .LinearGradient { angle_deg, stops: move out }
+        },
+    }
+}
+
+priv fn clone_layer(l: EvaluatedLayer) -> EvaluatedLayer {
+    match l {
+        .Image(v) => .Image(EvaluatedImageLayer {
+            layer_id: v.layer_id.clone(), media_id: v.media_id.clone(), asset_path: v.asset_path.clone(),
+            source_width: v.source_width, source_height: v.source_height, transform: v.transform, opacity: v.opacity,
+        }),
+        .Video(v) => .Video(EvaluatedVideoLayer {
+            track_id: v.track_id.clone(), clip_id: v.clip_id.clone(), media_id: v.media_id.clone(),
+            storage: v.storage, asset_path: v.asset_path.clone(), source_time: v.source_time,
+            source_width: v.source_width, source_height: v.source_height, transform: v.transform, opacity: v.opacity,
+        }),
+        .Shape(v) => .Shape(EvaluatedShapeLayer {
+            layer_id: v.layer_id.clone(),
+            shape: ShapeLayer { geometry: v.shape.geometry, fill: clone_fill(v.shape.fill), stroke: v.shape.stroke },
+            transform: v.transform, opacity: v.opacity,
+        }),
+        .Text(v) => .Text(EvaluatedTextLayer {
+            layer_id: v.layer_id.clone(), text: v.text.clone(), language: v.language.clone(),
+            transform: v.transform, opacity: v.opacity, raw_json: v.raw_json.clone(),
+        }),
+        .Caption(v) => .Caption(EvaluatedCaptionLayer {
+            track_id: v.track_id.clone(), full_text: v.full_text.clone(), language: v.language.clone(),
+            transform: v.transform, opacity: v.opacity, raw_json: v.raw_json.clone(),
+        }),
+        .Audio(v) => .Audio(EvaluatedAudioLayer {
+            track_id: v.track_id.clone(), clip_id: v.clip_id.clone(), media_id: v.media_id.clone(),
+        }),
+        .Filtered(v) => .Filtered(EvaluatedFilteredLayer { layer_id: v.layer_id.clone(), raw_json: v.raw_json.clone() }),
+        .Transition(v) => .Transition(EvaluatedTransitionLayer { transition_id: v.transition_id.clone(), progress: v.progress, raw_json: v.raw_json.clone() }),
+    }
+}
+
+priv fn clone_layers(layers: Vec<EvaluatedLayer>) -> Vec<EvaluatedLayer> {
+    let out: Vec<EvaluatedLayer> = []
+    for l in layers { out.push(clone_layer(l)) }
+    out
+}
+
+pub struct Yuv420pPlaneData {
+    width: u32
+    height: u32
+    y_plane: Vec<u8>
+    u_plane: Vec<u8>
+    v_plane: Vec<u8>
+    y_stride: u32
+    uv_stride: u32
+    color_space: YuvColorSpace
+    color_range: YuvColorRange
+}
+
+/// Plain-data viewport draw descriptor bridging windows (`ui`) or offscreen targets into `render`.
+@derive(Copy, Show)
+pub struct ViewportDrawParams {
+    rect: [f32; 4]
+    origin: [f32; 2]
+    size: [u32; 2]
+    scissor: [u32; 4]
+    format: u32
+    srgb_blend: bool
+    opacity: f32
+}
+
+pub fn ViewportDrawParams.full_target(width: u32, height: u32, format: u32, srgb_blend: bool) -> ViewportDrawParams {
+    ViewportDrawParams {
+        rect: [0.0, 0.0, width.to_f32(), height.to_f32()]
+        origin: [0.0, 0.0]
+        size: [width, height]
+        scissor: [0u32, 0u32, width, height]
+        format
+        srgb_blend
+        opacity: 1.0
+    }
+}
+
+/// Builds the unambiguous per-clip YUV texture cache key `"{track_id}/{clip_id}"`.
+pub fn yuv_layer_cache_key(track_id: str, clip_id: str) -> str {
+    "${track_id}/${clip_id}"
+}
+
+/// Clamps a scissor rectangle `[x, y, w, h]` against `target_size = [target_w, target_h]`.
+/// Returns `.None` when the clamped scissor area is empty.
+pub fn clamp_scissor(scissor: [u32; 4], target_size: [u32; 2]) -> Option<[u32; 4]> {
+    let sx = std.num.min(scissor[0], target_size[0])
+    let sy = std.num.min(scissor[1], target_size[1])
+    let rem_w = if target_size[0] >= sx { target_size[0] - sx } else { 0u32 }
+    let rem_h = if target_size[1] >= sy { target_size[1] - sy } else { 0u32 }
+    let sw = std.num.min(scissor[2], rem_w)
+    let sh = std.num.min(scissor[3], rem_h)
+    if sw == 0u32 || sh == 0u32 { .None } else { .Some([sx, sy, sw, sh]) }
+}
+
+/// Straight (non-premultiplied) 8-bit sRGB RGBA pixel buffer in row-major order.
+@derive(Eq)
+pub struct RgbaImageBuffer {
+    width: u32
+    height: u32
+    pixels: Vec<u8>
+}
+
+pub fn RgbaImageBuffer.new(width: u32, height: u32, move pixels: Vec<u8>) -> RgbaImageBuffer fails { RenderError } {
+    if width == 0u32 || height == 0u32 || width > MAX_CANVAS_DIMENSION || height > MAX_CANVAS_DIMENSION {
+        fail RenderError.InvalidDimensions { width, height }
+    }
+    let expected = width.to_u64() * height.to_u64() * 4u64
+    if pixels.len() != expected {
+        fail RenderError.InvalidBufferLength { expected, actual: pixels.len() }
+    }
+    RgbaImageBuffer { width, height, pixels: move pixels }
+}
+
+@derive(Copy, Show)
+pub struct ParityMetrics {
+    max_channel_delta: u8
+    psnr_db: f64
+}
+
+pub fn compare_rgba_images(a: RgbaImageBuffer, b: RgbaImageBuffer) -> ParityMetrics fails { RenderError } {
+    if a.width != b.width || a.height != b.height || a.pixels.len() != b.pixels.len() {
+        fail RenderError.ImageDimensionMismatch { left_w: a.width, left_h: a.height, right_w: b.width, right_h: b.height }
+    }
+    let max_delta: u8 = 0u8
+    let sum_sq: f64 = 0.0
+    let i: u64 = 0u64
+    let n = a.pixels.len()
+    while i < n {
+        let lhs = a.pixels[i]
+        let rhs = b.pixels[i]
+        let diff = if lhs >= rhs { lhs - rhs } else { rhs - lhs }
+        if diff > max_delta { max_delta = diff }
+        let d = diff.to_f64()
+        sum_sq += d * d
+        i += 1u64
+    }
+    let psnr_db = if sum_sq == 0.0 {
+        1.0 / 0.0
+    } else {
+        let mse = sum_sq / n.to_f64()
+        10.0 * std.f64.log10((255.0 * 255.0) / mse)
+    }
+    ParityMetrics { max_channel_delta: max_delta, psnr_db }
+}
+
+// --- F7 Picture JSON decoding (`blood/harness/pictures/src/scene_json.rs`) ---
+
+pub enum Picture {
+    Scene(EvaluatedScene),
+    Frame(EvaluatedFrame),
+}
+
+priv fn json_err(field: str, err: std.json.Bad) -> RenderError {
+    RenderError.InvalidField { field: field.clone(), reason: err.format() }
+}
+
+priv fn parse_color_cursor(c: std.json.Cursor) -> ColorRgba fails { RenderError } {
+    try {
+        ColorRgba {
+            r: c.field("r")?.as_f64()?.to_f32(),
+            g: c.field("g")?.as_f64()?.to_f32(),
+            b: c.field("b")?.as_f64()?.to_f32(),
+            a: c.field("a")?.as_f64()?.to_f32(),
+        }
+    } catch { e => fail json_err("color", e) }
+}
+
+priv fn parse_transform_cursor(c: std.json.Cursor) -> Transform2D fails { RenderError } {
+    try {
+        Transform2D {
+            x: c.field("x")?.as_f64()?.to_f32(),
+            y: c.field("y")?.as_f64()?.to_f32(),
+            scale_x: c.field("scale_x")?.as_f64()?.to_f32(),
+            scale_y: c.field("scale_y")?.as_f64()?.to_f32(),
+            rotation_deg: c.field("rotation_deg")?.as_f64()?.to_f32(),
+        }
+    } catch { e => fail json_err("transform", e) }
+}
+
+priv fn parse_storage_str(s: str) -> MediaStorage fails { RenderError } {
+    if s == "copied_asset" { .CopiedAsset }
+    else if s == "reflinked_asset" { .ReflinkedAsset }
+    else if s == "path_reference" { .PathReference }
+    else { fail RenderError.InvalidField { field: "storage", reason: "unknown MediaStorage `${s}`" } }
+}
+
+priv fn parse_shape_cursor(c: std.json.Cursor) -> ShapeLayer fails { RenderError } {
+    let gc = try { c.field("geometry")? } catch { e => fail json_err("shape.geometry", e) }
+    let prim = try { gc.field("primitive")?.as_str()? } catch { e => fail json_err("shape.geometry.primitive", e) }
+    let geometry: ShapeGeometry = if prim == "rect" {
+        try {
+            .Rect {
+                width: gc.field("width")?.as_f64()?.to_f32(),
+                height: gc.field("height")?.as_f64()?.to_f32(),
+                corner_radius: gc.f64_or("corner_radius", 0.0)?.to_f32(),
+            }
+        } catch { e => fail json_err("shape.geometry.rect", e) }
+    } else if prim == "ellipse" {
+        try {
+            .Ellipse {
+                width: gc.field("width")?.as_f64()?.to_f32(),
+                height: gc.field("height")?.as_f64()?.to_f32(),
+            }
+        } catch { e => fail json_err("shape.geometry.ellipse", e) }
+    } else if prim == "line" {
+        try {
+            .Line {
+                x2: gc.field("x2")?.as_f64()?.to_f32(),
+                y2: gc.field("y2")?.as_f64()?.to_f32(),
+            }
+        } catch { e => fail json_err("shape.geometry.line", e) }
+    } else {
+        fail RenderError.InvalidField { field: "shape.geometry.primitive", reason: "unknown primitive `${prim}`" }
+    }
+
+    let fc = try { c.field("fill")? } catch { e => fail json_err("shape.fill", e) }
+    let fk = try { fc.field("kind")?.as_str()? } catch { e => fail json_err("shape.fill.kind", e) }
+    let fill: ShapeFill = if fk == "none" {
+        .None
+    } else if fk == "solid" {
+        .Solid(parse_color_cursor(fc)?)
+    } else if fk == "linear_gradient" {
+        let angle = try { fc.field("angle_deg")?.as_f64()?.to_f32() } catch { e => fail json_err("shape.fill.angle_deg", e) }
+        let sc = try { fc.field("stops")? } catch { e => fail json_err("shape.fill.stops", e) }
+        let stops: Vec<GradientStop> = []
+        loop {
+            let elem = try { sc.next_elem()? } catch { e => fail json_err("shape.fill.stops", e) }
+            let .Some(item) = elem else { break }
+            let off = try { item.field("offset")?.as_f64()?.to_f32() } catch { e => fail json_err("shape.fill.stops.offset", e) }
+            let col_c = try { item.field("color")? } catch { e => fail json_err("shape.fill.stops.color", e) }
+            stops.push(GradientStop { offset: off, color: parse_color_cursor(col_c)? })
+        }
+        .LinearGradient { angle_deg: angle, stops: move stops }
+    } else {
+        fail RenderError.InvalidField { field: "shape.fill.kind", reason: "unknown fill kind `${fk}`" }
+    }
+
+    let stroke: Option<ShapeStroke> = match (try { c.opt_field("stroke")? } catch { e => fail json_err("shape.stroke", e) }) {
+        .None => .None,
+        .Some(stc) => {
+            let col_c = try { stc.field("color")? } catch { e => fail json_err("shape.stroke.color", e) }
+            let w = try { stc.field("width")?.as_f64()?.to_f32() } catch { e => fail json_err("shape.stroke.width", e) }
+            .Some(ShapeStroke { color: parse_color_cursor(col_c)?, width: w })
+        },
+    }
+    ShapeLayer { geometry, fill: move fill, stroke }
+}
+
+const U32_MAX_U64: u64 = 4294967295u64
+
+priv fn parse_u32_field(cur: std.json.Cursor, field: str, err_name: str) -> u32 fails { RenderError } {
+    let raw = try { cur.field(field)?.as_u64()? } catch { e => fail json_err(err_name, e) }
+    if raw > U32_MAX_U64 {
+        fail RenderError.InvalidField { field: err_name.clone(), reason: "value ${raw} exceeds u32::MAX" }
+    }
+    raw.to_u32()
+}
+
+priv fn raw_cursor_str(c: std.json.Cursor) -> str fails { RenderError } {
+    let raw = try { c.raw()? } catch { e => fail json_err("layer.raw", e) }
+    try { std.text.from_utf8_slice(raw)? } catch { _ => fail RenderError.InvalidField { field: "layer.raw", reason: "invalid UTF-8" } }
+}
+
+priv fn parse_layer_cursor(c: std.json.Cursor) -> EvaluatedLayer fails { RenderError } {
+    let lk = try { c.field("layer_kind")?.as_str()? } catch { e => fail json_err("layer.layer_kind", e) }
+    if lk == "image" {
+        let tc = try { c.field("transform")? } catch { e => fail json_err("image.transform", e) }
+        let transform = parse_transform_cursor(tc)?
+        let layer_id = try { c.field("layer_id")?.as_str()? } catch { e => fail json_err("image.layer_id", e) }
+        let media_id = try { c.field("media_id")?.as_str()? } catch { e => fail json_err("image.media_id", e) }
+        let asset_path = try { c.field("asset_path")?.as_str()? } catch { e => fail json_err("image.asset_path", e) }
+        let source_width = parse_u32_field(c, "source_width", "image.source_width")?
+        let source_height = parse_u32_field(c, "source_height", "image.source_height")?
+        let opacity = try { c.field("opacity")?.as_f64()?.to_f32() } catch { e => fail json_err("image.opacity", e) }
+        .Image(EvaluatedImageLayer {
+            layer_id, media_id, asset_path, source_width, source_height, transform, opacity,
+        })
+    } else if lk == "video" {
+        let tc = try { c.field("transform")? } catch { e => fail json_err("video.transform", e) }
+        let transform = parse_transform_cursor(tc)?
+        let storage_str = try { c.field("storage")?.as_str()? } catch { e => fail json_err("video.storage", e) }
+        let storage = parse_storage_str(storage_str)?
+        let track_id = try { c.field("track_id")?.as_str()? } catch { e => fail json_err("video.track_id", e) }
+        let clip_id = try { c.field("clip_id")?.as_str()? } catch { e => fail json_err("video.clip_id", e) }
+        let media_id = try { c.field("media_id")?.as_str()? } catch { e => fail json_err("video.media_id", e) }
+        let asset_path = try { c.field("asset_path")?.as_str()? } catch { e => fail json_err("video.asset_path", e) }
+        let source_time = try { c.field("source_time")?.as_i64()? } catch { e => fail json_err("video.source_time", e) }
+        let source_width = parse_u32_field(c, "source_width", "video.source_width")?
+        let source_height = parse_u32_field(c, "source_height", "video.source_height")?
+        let opacity = try { c.field("opacity")?.as_f64()?.to_f32() } catch { e => fail json_err("video.opacity", e) }
+        .Video(EvaluatedVideoLayer {
+            track_id, clip_id, media_id, storage, asset_path, source_time, source_width, source_height, transform, opacity,
+        })
+    } else if lk == "shape" {
+        let sc = try { c.field("shape")? } catch { e => fail json_err("shape.shape", e) }
+        let tc = try { c.field("transform")? } catch { e => fail json_err("shape.transform", e) }
+        let shape = parse_shape_cursor(sc)?
+        let transform = parse_transform_cursor(tc)?
+        let layer_id = try { c.field("layer_id")?.as_str()? } catch { e => fail json_err("shape.layer_id", e) }
+        let opacity = try { c.field("opacity")?.as_f64()?.to_f32() } catch { e => fail json_err("shape.opacity", e) }
+        .Shape(EvaluatedShapeLayer { layer_id, shape: move shape, transform, opacity })
+    } else if lk == "text" {
+        let layer_id = try { c.field("layer_id")?.as_str()? } catch { e => fail json_err("text.layer_id", e) }
+        let text = try { c.str_or("text", "")? } catch { e => fail json_err("text.text", e) }
+        let language = try { c.str_or("language", "en")? } catch { e => fail json_err("text.language", e) }
+        let opacity = try { c.f64_or("opacity", 1.0)?.to_f32() } catch { e => fail json_err("text.opacity", e) }
+        let transform = match (try { c.opt_field("transform")? } catch { e => fail json_err("text.transform", e) }) {
+            .Some(tc) => parse_transform_cursor(tc)?,
+            .None => Transform2D.identity(),
+        }
+        .Text(EvaluatedTextLayer { layer_id, text, language, transform, opacity, raw_json: raw_cursor_str(c)? })
+    } else if lk == "caption" {
+        let track_id = try { c.field("track_id")?.as_str()? } catch { e => fail json_err("caption.track_id", e) }
+        let full_text = try { c.str_or("full_text", "")? } catch { e => fail json_err("caption.full_text", e) }
+        let language = try { c.str_or("language", "en")? } catch { e => fail json_err("caption.language", e) }
+        let opacity = try { c.f64_or("opacity", 1.0)?.to_f32() } catch { e => fail json_err("caption.opacity", e) }
+        let transform = match (try { c.opt_field("transform")? } catch { e => fail json_err("caption.transform", e) }) {
+            .Some(tc) => parse_transform_cursor(tc)?,
+            .None => Transform2D.identity(),
+        }
+        .Caption(EvaluatedCaptionLayer { track_id, full_text, language, transform, opacity, raw_json: raw_cursor_str(c)? })
+    } else if lk == "audio" {
+        let track_id = try { c.str_or("track_id", "")? } catch { e => fail json_err("audio.track_id", e) }
+        let clip_id = try { c.str_or("clip_id", "")? } catch { e => fail json_err("audio.clip_id", e) }
+        let media_id = try { c.str_or("media_id", "")? } catch { e => fail json_err("audio.media_id", e) }
+        .Audio(EvaluatedAudioLayer { track_id, clip_id, media_id })
+    } else if lk == "filtered" {
+        .Filtered(EvaluatedFilteredLayer { layer_id: "", raw_json: raw_cursor_str(c)? })
+    } else if lk == "transition" {
+        let transition_id = try { c.str_or("transition_id", "")? } catch { e => fail json_err("transition.transition_id", e) }
+        let progress = try { c.f64_or("progress", 0.0)?.to_f32() } catch { e => fail json_err("transition.progress", e) }
+        .Transition(EvaluatedTransitionLayer { transition_id, progress, raw_json: raw_cursor_str(c)? })
+    } else {
+        fail RenderError.InvalidField { field: "layer_kind", reason: "unknown layer_kind `${lk}`" }
+    }
+}
+
+priv fn parse_layers_cursor(mut arr: std.json.Cursor) -> Vec<EvaluatedLayer> fails { RenderError } {
+    let out: Vec<EvaluatedLayer> = []
+    loop {
+        let elem = try { arr.next_elem()? } catch { e => fail json_err("layers", e) }
+        let .Some(item) = elem else { break }
+        out.push(parse_layer_cursor(item)?)
+    }
+    out
+}
+
+/// Parses an F7 `Picture` JSON (`{"kind":"scene",...}`, `{"kind":"frame",...}`, or an answer
+/// envelope `{"id":N,"ok":{...}}`).
+pub fn parse_picture_json(text: str) -> Picture fails { RenderError } {
+    let bytes = std.bytes.of_str(text)
+    let root = std.json.Cursor.new(bytes.view_of())
+    let cur = match (try { root.opt_field("ok")? } catch { e => fail json_err("root", e) }) {
+        .Some(inner) => inner,
+        .None => root,
+    }
+    let kind = try { cur.field("kind")?.as_str()? } catch { e => fail json_err("kind", e) }
+    let comp_id = try { cur.field("composition_id")?.as_str()? } catch { e => fail json_err("composition_id", e) }
+    let cw = parse_u32_field(cur, "canvas_width", "canvas_width")?
+    let ch = parse_u32_field(cur, "canvas_height", "canvas_height")?
+    let ow = parse_u32_field(cur, "output_width", "output_width")?
+    let oh = parse_u32_field(cur, "output_height", "output_height")?
+    let bg_c = try { cur.field("background")? } catch { e => fail json_err("background", e) }
+    let bg = parse_color_cursor(bg_c)?
+    let layers_c = try { cur.field("layers")? } catch { e => fail json_err("layers", e) }
+    let layers = parse_layers_cursor(mut layers_c)?
+
+    if kind == "scene" {
+        let time_ticks = try { cur.field("time_ticks")?.as_i64()? } catch { e => fail json_err("time_ticks", e) }
+        let page_id = try { cur.field("page_id")?.as_str()? } catch { e => fail json_err("page_id", e) }
+        .Scene(EvaluatedScene {
+            time_ticks, composition_id: comp_id, page_id,
+            canvas_width: cw, canvas_height: ch, output_width: ow, output_height: oh,
+            background: bg, layers: move layers,
+        })
+    } else if kind == "frame" {
+        let time = try { cur.field("time")?.as_i64()? } catch { e => fail json_err("time", e) }
+        let page_id = try { cur.opt_str("page_id")? } catch { e => fail json_err("page_id", e) }
+        .Frame(EvaluatedFrame {
+            time, composition_id: comp_id, page_id,
+            canvas_width: cw, canvas_height: ch, output_width: ow, output_height: oh,
+            background: bg, layers: move layers,
+        })
+    } else {
+        fail RenderError.InvalidField { field: "kind", reason: "expected `scene` or `frame`, got `${kind}`" }
+    }
+}
+
+test "clamp_scissor matches Rust boundary behavior" {
+    assert clamp_scissor([10u32, 20u32, 50u32, 40u32], [40u32, 50u32]) == .Some([10u32, 20u32, 30u32, 30u32])
+    assert clamp_scissor([100u32, 100u32, 50u32, 50u32], [40u32, 50u32]) == .None
+    assert clamp_scissor([0u32, 0u32, 0u32, 10u32], [40u32, 50u32]) == .None
+}
+
+test "parse_picture_json rejects canvas dimensions exceeding u32::MAX" {
+    let over_cw = "{\"kind\":\"scene\",\"composition_id\":\"c\",\"page_id\":\"p\",\"time_ticks\":0,\"canvas_width\":4294967296,\"canvas_height\":64,\"output_width\":64,\"output_height\":64,\"background\":{\"r\":0,\"g\":0,\"b\":0,\"a\":1},\"layers\":[]}"
+    let r1 = try parse_picture_json(over_cw)
+    assert r1 is .Err(RenderError.InvalidField { field: "canvas_width", .. })
+    let over_ch = "{\"kind\":\"scene\",\"composition_id\":\"c\",\"page_id\":\"p\",\"time_ticks\":0,\"canvas_width\":64,\"canvas_height\":4294967296,\"output_width\":64,\"output_height\":64,\"background\":{\"r\":0,\"g\":0,\"b\":0,\"a\":1},\"layers\":[]}"
+    let r2 = try parse_picture_json(over_ch)
+    assert r2 is .Err(RenderError.InvalidField { field: "canvas_height", .. })
+}
