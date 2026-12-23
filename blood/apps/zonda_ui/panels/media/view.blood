@@ -1,0 +1,368 @@
+/// View for the Left Sidebar Smart Media panel (U15), matching `crates/zonda-ui/src/media_view.rs`
+/// in keys, copy, Direction C colors, typography, and layout.
+namespace zonda_ui.panels.media
+
+/// Renders the interactive Left Sidebar Smart Media panel:
+/// 1. Missing Media banner (with Relink Missing Media and Consolidate Into Project controls)
+/// 2. Smart Media Import form (path input, Browse, Import, optional Generate Image/Video, and
+///    Consolidate Into Project shortcut for healthy linked assets)
+/// 3. Inline localized feedback banner (error or notice)
+/// 4. Scrollable Smart Media asset list with storage, missing, and Project font badges
+pub fn view(mut v: ui.View<Msg>, s: State, desk: zonda_ui.Desk) {
+    let t = desk.theme
+    let .Some(m) = desk.mirror else {
+        v.col("smart-media-sidebar-panel", ui.Box { w: .Fill, h: .Hug }) { mut v =>
+            probe.name(mut v, "smart-media-sidebar-panel")
+        }
+        return
+    }
+
+    let missing_media = parse_missing_media_json(m.missing_media_json)
+    let items = list_project_smart_media(m.project, missing_media.view_of())
+    let linked_count = count_linked_media(m.project)
+    let panel_room = std.num.max(zonda_ui.pane_widths(mut v, desk).left - 24.0, 80.0)
+
+    v.col("smart-media-sidebar-panel", ui.Box { w: .Fill, h: .Hug, gap: 12.0 }) { mut v =>
+        probe.name(mut v, "smart-media-sidebar-panel")
+
+        // 1. Missing Media banner when any linked/project asset cannot be resolved on disk.
+        if !missing_media.is_empty() {
+            missing_media_banner(mut v, s, desk, missing_media.len(), panel_room)
+        }
+
+        // 2. Smart Media Import trigger form.
+        import_form(mut v, s, desk, missing_media.is_empty(), linked_count, panel_room)
+
+        // 3. Inline localized feedback: an error banner, or else a notice banner.
+        if s.model.error() is .Some(err_msg) {
+            callout_banner(mut v, "media-panel-error", t.status_error_soft, err_msg, t)
+        } else if s.model.notice() is .Some(notice_msg) {
+            callout_banner(mut v, "media-panel-notice", t.status_ok_soft, notice_msg, t)
+        }
+
+        // 4. Smart Media assets list.
+        smart_media_list(mut v, s, desk, m.project, items.view_of(), panel_room)
+    }
+}
+
+priv fn missing_media_banner(
+    mut v: ui.View<Msg>,
+    s: State,
+    desk: zonda_ui.Desk,
+    missing_count: u64,
+    panel_room: f32,
+) {
+    let t = desk.theme
+    let banner_title = desk.say("media-missing-banner-title")
+    let count_args = zonda.i18n.Args.new()
+    count_args.number("count", missing_count.cast_signed())
+    let banner_count = desk.say_with("media-missing-banner-count", count_args)
+    let relink_placeholder = desk.say("media-relink-path-placeholder")
+    let relink_btn_label = desk.say("media-relink-button")
+    let relink_btn_tip = desk.say("media-relink-tooltip")
+    let consolidate_btn_label = desk.say("media-consolidate-button")
+    let consolidate_btn_tip = desk.say("media-consolidate-tooltip")
+
+    let inner_room = std.num.max(panel_room - 24.0, 40.0)
+    let count_font = kit.sans(11.0, ui.FACE_SEMIBOLD)
+    let count_w = std.f32.ceil(v.measure_text(banner_count, count_font))
+    let title_room = std.num.max(inner_room - count_w - 6.0, 20.0)
+
+    let banner_st = v.style(ui.Style { bg: .Some(t.status_error_soft), corners: .Sharp, pad: ui.Insets.xy(12.0, 8.0) })
+    v.col("missing-media-banner", ui.Box { w: .Fill, h: .Hug, gap: 8.0, style: banner_st }) { mut v =>
+        probe.name(mut v, "missing-media-banner")
+
+        v.row("missing-media-banner-header", ui.Box { w: .Fill, h: .Hug, gap: 6.0, align: .Center, justify: .SpaceBetween }) { mut v =>
+            probe.name(mut v, "missing-media-banner-header")
+            let title_font = kit.sans(12.0, ui.FACE_SEMIBOLD)
+            let shown_title = zonda_ui.cut(mut v, banner_title, title_font, title_room)
+            let title_st = v.style(ui.Style { font: title_font, color: .Some(t.text_primary) })
+            v.text_box("missing-media-banner-title", shown_title, .Fill, .Hug, title_st)
+            probe.name(mut v, "missing-media-banner-title")
+            if shown_title != banner_title { probe.note(mut v, .Label, banner_title) }
+
+            let count_st = v.style(ui.Style { font: count_font, color: .Some(t.status_error) })
+            zonda_ui.unbroken(mut v, "missing-media-banner-count", banner_count, count_font, count_st)
+            probe.name(mut v, "missing-media-banner-count")
+        }
+
+        v.col("missing-media-banner-actions", ui.Box { w: .Fill, h: .Hug, gap: 4.0 }) { mut v =>
+            probe.name(mut v, "missing-media-banner-actions")
+
+            zonda_ui.quiet_field(
+                mut v
+                zonda_ui.QuietField {
+                    box_key: "media-relink-input-box"
+                    key: "media-relink-path-input"
+                    hint: relink_placeholder
+                    value: s.relink_input.clone()
+                    mono: true
+                }
+                t
+                .Relink
+                .Nothing
+            ) { move text => Msg.RelinkInputChanged(move text) }
+
+            media_action_button(mut v, "btn-media-relink", relink_btn_label, relink_btn_tip, .Primary, inner_room, t, .Relink)
+            media_action_button(mut v, "btn-media-consolidate", consolidate_btn_label, consolidate_btn_tip, .Secondary, inner_room, t, .Consolidate)
+        }
+    }
+}
+
+priv fn import_form(
+    mut v: ui.View<Msg>,
+    s: State,
+    desk: zonda_ui.Desk,
+    no_missing: bool,
+    linked_count: u64,
+    panel_room: f32,
+) {
+    let t = desk.theme
+    let import_placeholder = desk.say("media-import-path-placeholder")
+    let import_btn_label = desk.say("media-import-button")
+    let import_btn_tip = desk.say("media-import-tooltip")
+    let browse_btn_label = desk.say("media-browse-button")
+
+    v.col("smart-media-import-form", ui.Box { w: .Fill, h: .Hug, gap: 4.0 }) { mut v =>
+        probe.name(mut v, "smart-media-import-form")
+
+        v.row("import-row", ui.Box { w: .Fill, h: .Hug, gap: 4.0, align: .Center }) { mut v =>
+            zonda_ui.quiet_field(
+                mut v
+                zonda_ui.QuietField {
+                    box_key: "media-import-input-box"
+                    key: "media-import-path-input"
+                    hint: import_placeholder
+                    value: s.import_input.clone()
+                    mono: true
+                }
+                t
+                .Import
+                .Nothing
+            ) { move text => Msg.ImportInputChanged(move text) }
+
+            browse_button(mut v, "btn-media-browse", browse_btn_label, t, .BrowseImport)
+        }
+
+        media_action_button(mut v, "btn-media-import", import_btn_label, import_btn_tip, .Secondary, panel_room, t, .Import)
+
+        if s.has_image_gen_tools {
+            let gen_label = desk.say("image-gen-open-button")
+            media_action_button(mut v, "btn-media-generate-image", gen_label, "", .Secondary, panel_room, t, .OpenImageGen)
+        }
+
+        if s.has_configured_video_gen_trigger() {
+            let gen_video_label = desk.say("video-gen-trigger-button")
+            media_action_button(mut v, "btn-media-generate-video", gen_video_label, "", .Quiet, panel_room, t, .OpenVideoGen)
+        }
+
+        if no_missing && linked_count > 0 {
+            let consolidate_label = desk.say("media-consolidate-button")
+            let consolidate_tip = desk.say("media-consolidate-tooltip")
+            media_action_button(mut v, "btn-media-consolidate-project", consolidate_label, consolidate_tip, .Quiet, panel_room, t, .Consolidate)
+        }
+    }
+}
+
+priv fn smart_media_list(
+    mut v: ui.View<Msg>,
+    s: State,
+    desk: zonda_ui.Desk,
+    project: zonda.doc.Project,
+    items: [SmartMediaListItem],
+    panel_room: f32,
+) {
+    let t = desk.theme
+    v.col("smart-media-list-scroll-area", ui.Box { w: .Fill, h: .Hug, max_h: 360.0 }) { mut v =>
+        probe.name(mut v, "smart-media-list-scroll-area")
+        v.scroll("smart-media-list", ui.Box { w: .Fill, h: .Hug, max_h: 360.0, gap: 8.0 }) { mut v =>
+            probe.name(mut v, "smart-media-list")
+
+            if items.len == 0 {
+                v.col("smart-media-empty-state", ui.Box { w: .Fill, h: .Hug }) { mut v =>
+                    probe.name(mut v, "smart-media-empty-state")
+                    let look = v.style(ui.Style { font: kit.sans(11.5, ui.FACE_REGULAR), color: .Some(t.text_muted) })
+                    v.text_box("text", desk.say("media-empty-hint"), .Fill, .Hug, look)
+                }
+                return
+            }
+
+            let missing_item_badge = desk.say("media-missing-item-badge")
+            let row_keys = allocate_media_row_keys(items)
+            let row_room = std.num.max(panel_room - 16.0, 40.0)
+            for i in 0u64..items.len {
+                let item = items[i]
+                let keys = row_keys[i]
+                let font: Option<zonda.doc.ImportedFont> = if project.media.get_cloned(item.id) is .Some(media) {
+                    s.lookup_loaded_font(media)
+                } else {
+                    .None
+                }
+                media_list_row(mut v, item, keys, font, missing_item_badge, desk, row_room)
+            }
+        }
+    }
+}
+
+priv fn media_list_row(
+    mut v: ui.View<Msg>,
+    item: SmartMediaListItem,
+    keys: MediaRowKeys,
+    font: Option<zonda.doc.ImportedFont>,
+    missing_item_badge: str,
+    desk: zonda_ui.Desk,
+    row_room: f32,
+) {
+    let t = desk.theme
+    let storage_label = desk.say(item.storage_badge.label_key())
+    let kind_label = desk.say(media_kind_label_key(item.kind))
+    let size_label = format_media_size(item.size_bytes)
+
+    let meta_line = if font is .Some(f) {
+        "$kind_label · ${f.family_name} · $size_label"
+    } else if item.width > 0 && item.height > 0 {
+        "$kind_label · ${item.width}×${item.height} · $size_label"
+    } else {
+        "$kind_label · $size_label"
+    }
+    let path_display = display_media_path(item.asset_path, item.storage, desk.headless)
+
+    let font_usage: zonda.doc.FontUsage = match font {
+        .Some(f) => f.usage
+        .None => .NotLoaded
+    }
+    let problem: Option<(str, str, str, ui.Color)> = if item.missing_reason is .Some(reason) {
+        .Some((keys.missing_badge.clone(), missing_item_badge.clone(), missing_media_reason_key(reason), t.status_error))
+    } else if item.kind == .Font {
+        match font_problem_keys(font_usage) {
+            .Some((badge_key, tip_key)) => .Some((keys.font_badge.clone(), desk.say(badge_key), tip_key, t.text_primary))
+            .None => .None
+        }
+    } else {
+        .None
+    }
+
+    v.col(keys.item, ui.Box { w: .Fill, h: .Hug, gap: 2.0, style: v.style(ui.Style { pad: ui.Insets.xy(8.0, 4.0) }) }) { mut v =>
+        probe.name(mut v, keys.item)
+        probe.note(mut v, .Role, "listitem")
+        probe.note(mut v, .Label, item.display_name)
+
+        // Top row: display name + storage badge
+        let storage_font = kit.sans(11.0, ui.FACE_MEDIUM)
+        let storage_w = std.f32.ceil(v.measure_text(storage_label, storage_font))
+        let name_room = std.num.max(row_room - storage_w - 6.0, 20.0)
+        v.row(keys.row_top, ui.Box { w: .Fill, h: .Hug, gap: 6.0, align: .Center, justify: .SpaceBetween }) { mut v =>
+            probe.name(mut v, keys.row_top)
+            let name_font = kit.sans(12.0, ui.FACE_MEDIUM)
+            let shown_name = zonda_ui.cut(mut v, item.display_name, name_font, name_room)
+            let name_st = v.style(ui.Style { font: name_font, color: .Some(t.text_primary) })
+            v.text_box(keys.name, shown_name, .Fill, .Hug, name_st)
+            probe.name(mut v, keys.name)
+            if shown_name != item.display_name { probe.note(mut v, .Label, item.display_name) }
+
+            v.row(keys.storage_badge, ui.Box { w: .Hug, h: .Hug, align: .Center }) { mut v =>
+                probe.name(mut v, keys.storage_badge)
+                let st_st = v.style(ui.Style { font: storage_font, color: .Some(t.text_muted) })
+                zonda_ui.unbroken(mut v, "text", storage_label, storage_font, st_st)
+            }
+        }
+
+        // Meta row: kind / family or dimensions / size + optional Missing or Font problem badge
+        let badge_font = kit.sans(11.0, ui.FACE_SEMIBOLD)
+        let badge_w: f32 = if problem is .Some((_, btxt, _, _)) {
+            std.f32.ceil(v.measure_text(btxt, badge_font)) + 6.0
+        } else {
+            0.0
+        }
+        let meta_room = std.num.max(row_room - badge_w, 20.0)
+        v.row(keys.row_meta, ui.Box { w: .Fill, h: .Hug, gap: 6.0, align: .Center, justify: .SpaceBetween }) { mut v =>
+            probe.name(mut v, keys.row_meta)
+            let meta_font = kit.sans(11.0, ui.FACE_REGULAR)
+            let shown_meta = zonda_ui.cut(mut v, meta_line, meta_font, meta_room)
+            let meta_st = v.style(ui.Style { font: meta_font, color: .Some(t.text_muted) })
+            v.text_box("meta", shown_meta, .Fill, .Hug, meta_st)
+
+            if problem is .Some((badge_key, badge_text, tip_key, badge_color)) {
+                v.row(badge_key, ui.Box { w: .Hug, h: .Hug, align: .Center }) { mut v =>
+                    probe.name(mut v, badge_key)
+                    probe.note(mut v, .Help, desk.say(tip_key))
+                    let b_st = v.style(ui.Style { font: badge_font, color: .Some(badge_color) })
+                    zonda_ui.unbroken(mut v, "text", badge_text, badge_font, b_st)
+                }
+            }
+        }
+
+        // Path line
+        let path_font = kit.mono_tabular(10.5)
+        let shown_path = zonda_ui.cut(mut v, path_display, path_font, row_room)
+        let path_st = v.style(ui.Style { font: path_font, color: .Some(t.text_muted) })
+        v.text_box(keys.path, shown_path, .Fill, .Hug, path_st)
+        probe.name(mut v, keys.path)
+        if shown_path != path_display { probe.note(mut v, .Label, path_display) }
+    }
+}
+
+@derive(Copy)
+priv enum ActionKind { Primary, Secondary, Quiet }
+
+/// Full-width 28pt Direction C action button (`ControlSize::Large`) with ellipsized single-line label,
+/// matching `ellipsize_button(zonda_button_*(...).control_size(ControlSize::Large), ...)`.
+priv fn media_action_button(
+    mut v: ui.View<Msg>,
+    key: str,
+    label: str,
+    tooltip: str,
+    kind: ActionKind,
+    room: f32,
+    t: kit.Theme,
+    move msg: Msg,
+) {
+    let (bg, hover, fg, face) = match kind {
+        .Primary => (t.accent_amber, t.accent_amber_hover, t.accent_amber_ink, ui.FACE_SEMIBOLD)
+        .Secondary => (t.bg_surface_raised, t.bg_surface_hover, t.text_primary, ui.FACE_SEMIBOLD)
+        .Quiet => (ui.Color.clear(), t.bg_surface_hover, t.text_secondary, ui.FACE_REGULAR)
+    }
+    let pad = ui.Insets.xy(14.0, 0.0)
+    let look = zonda_ui.pressable(bg, hover, t, pad)
+    if kind is .Primary { look.pressed_border = .Some(t.text_primary) }
+    let font = kit.sans(12.5, face)
+    let text_room = std.num.max(room - 28.0, 20.0)
+    let shown = zonda_ui.cut(mut v, label, font, text_room)
+
+    v.row(key, ui.Box { w: .Fill, h: .Fixed { pt: 28.0 }, align: .Center, justify: .Center, style: v.style(look) }) { mut v =>
+        v.on_click(move msg)
+        probe.name(mut v, key)
+        probe.note(mut v, .Role, "button")
+        probe.note(mut v, .Label, label)
+        if tooltip != "" {
+            probe.note(mut v, .Help, tooltip)
+            probe.note(mut v, .Description, tooltip)
+        }
+        let words = v.style(ui.Style { font, color: .Some(fg) })
+        zonda_ui.unbroken(mut v, "label", shown, font, words)
+    }
+}
+
+/// Content-hugging 28pt Direction C Secondary button for Browse next to the import path input.
+priv fn browse_button(
+    mut v: ui.View<Msg>,
+    key: str,
+    label: str,
+    t: kit.Theme,
+    move msg: Msg,
+) {
+    let pad = ui.Insets.xy(14.0, 0.0)
+    let look = zonda_ui.pressable(t.bg_surface_raised, t.bg_surface_hover, t, pad)
+    let font = kit.sans(12.5, ui.FACE_SEMIBOLD)
+    zonda_ui.flat_button(mut v, key, label, ui.Box { w: .Hug, h: .Fixed { pt: 28.0 } }, look, font, t.text_primary, move msg)
+}
+
+/// Direction C inline callout banner matching `zonda_callout_banner` in `crates/zonda-ui/src/kit.rs`.
+priv fn callout_banner(mut v: ui.View<Msg>, key: str, bg: ui.Color, message: str, t: kit.Theme) {
+    let st = v.style(ui.Style { bg: .Some(bg), corners: .Sharp, pad: ui.Insets.xy(12.0, 8.0) })
+    v.col(key, ui.Box { w: .Fill, h: .Hug, min_h: 34.0, justify: .Center, style: st }) { mut v =>
+        probe.name(mut v, key)
+        let look = v.style(ui.Style { font: kit.sans(12.5, ui.FACE_REGULAR), color: .Some(t.text_primary) })
+        v.text_box("message", message, .Fill, .Hug, look)
+    }
+}
