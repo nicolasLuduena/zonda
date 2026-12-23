@@ -1,0 +1,270 @@
+namespace zonda.acp
+
+// Unit tests translated from:
+// - `crates/zonda-acp/src/protocol.rs`
+// - `crates/zonda-acp/src/bounds.rs`
+// - `crates/zonda-acp/src/permission.rs`
+// - `crates/zonda-acp/src/session_config.rs`
+// - `crates/zonda-acp/src/error.rs`
+
+// --- protocol.rs ---
+
+test "parses standard ACP session updates" {
+    let msg = std.json.Value.parse("{\"sessionUpdate\":\"agent_message_chunk\",\"content\":{\"type\":\"text\",\"text\":\"Hello\"}}")?
+    assert parse_session_update(msg) == .Some(.MessageChunk { text: "Hello" })
+
+    let tc = std.json.Value.parse("{\"sessionUpdate\":\"tool_call\",\"toolCallId\":\"tc-1\",\"title\":\"Inspect project\",\"kind\":\"read\",\"status\":\"in_progress\",\"rawInput\":{\"k\":1}}")?
+    let .Some(.ToolCall(step)) = parse_session_update(tc) else { assert false; return () }
+    assert step.tool_call_id == "tc-1"
+    assert step.title == "Inspect project"
+    assert step.kind == .Some("read")
+    assert step.status == .InProgress
+    assert step.raw_input.is_some()
+
+    let tcu = std.json.Value.parse("{\"sessionUpdate\":\"tool_call_update\",\"toolCallId\":\"tc-1\",\"status\":\"completed\",\"rawOutput\":{\"ok\":true}}")?
+    let .Some(.ToolCallUpdate(upd)) = parse_session_update(tcu) else { assert false; return () }
+    assert upd.tool_call_id == "tc-1"
+    assert upd.status == .Some(.Completed)
+    assert upd.raw_output.is_some()
+
+    let mode = std.json.Value.parse("{\"sessionUpdate\":\"current_mode_update\",\"currentModeId\":\"plan\"}")?
+    assert parse_session_update(mode) == .Some(.CurrentModeUpdated { mode_id: "plan" })
+
+    let config = std.json.Value.parse("{\"sessionUpdate\":\"config_option_update\",\"configOptions\":[]}")?
+    assert parse_session_update(config) is .Some(.ConfigOptionsUpdated { .. })
+
+    let malformed_config = std.json.Value.parse("{\"sessionUpdate\":\"config_option_update\",\"configOptions\":\"not-an-array\"}")?
+    assert parse_session_update(malformed_config).is_none()
+
+    let malformed_with_legacy = std.json.Value.parse("{\"sessionUpdate\":\"config_option_update\",\"configOptions\":{\"bad\":true},\"models\":{\"currentModelId\":\"opus-4\",\"availableModels\":[{\"modelId\":\"opus-4\",\"name\":\"Opus 4\"}]}}")?
+    assert parse_session_update(malformed_with_legacy).is_none()
+
+    let partial_legacy = std.json.Value.parse("{\"sessionUpdate\":\"config_option_update\",\"models\":{\"currentModelId\":\"opus-4\",\"availableModels\":[{\"modelId\":\"opus-4\",\"name\":\"Opus 4\"}]}}")?
+    let .Some(.ConfigOptionsUpdated { config: partial_cfg }) = parse_session_update(partial_legacy) else { assert false; return () }
+    assert partial_cfg.model_option().is_some()
+    assert partial_cfg.mode_option().is_none()
+}
+
+test "AgentEvent all variants serde roundtrip without tag collision" {
+    let raw_in = std.json.Value.parse("{\"turn\":1}")?
+    let raw_out = std.json.Value.parse("{\"ok\":true}")?
+    let events: Vec<AgentEvent> = [
+        .MessageChunk { text: "chunk" },
+        .ThoughtChunk { text: "thought" },
+        .ToolCall(ToolCallStep {
+            tool_call_id: "tc-1",
+            title: "Inspect project",
+            kind: .Some("read"),
+            status: .InProgress,
+            raw_input: .Some(raw_in),
+        }),
+        .ToolCallUpdate(ToolCallUpdate {
+            tool_call_id: "tc-1",
+            title: .Some("Inspect project"),
+            status: .Some(.Completed),
+            raw_output: .Some(raw_out),
+        }),
+        .TurnCompleted { stop_reason: .EndTurn },
+        .TurnFailed { error: "boom" },
+    ]
+    for ev in events {
+        let encoded = ev.encode_json()
+        let decoded = AgentEvent.decode_json(encoded)?
+        assert decoded == ev
+    }
+}
+
+test "parse_stop_reason maps known and unknown reasons" {
+    assert parse_stop_reason(.None) == .EndTurn
+    assert parse_stop_reason(.Some("end_turn")) == .EndTurn
+    assert parse_stop_reason(.Some("cancelled")) == .Cancelled
+    assert parse_stop_reason(.Some("max_tokens")) == .MaxTokens
+    assert parse_stop_reason(.Some("refusal")) == .Refusal
+    assert parse_stop_reason(.Some("other")) == .Error
+}
+
+// --- bounds.rs ---
+
+test "json depth respects strings and escapes" {
+    let ok = std.bytes.of_str("{\"a\":\"{{{[[[\",\"b\":{\"c\":\"\\\\\"}}")
+    let r2 = try validate_json_depth(ok, 2)
+    assert r2.is_ok()
+    let r1 = try validate_json_depth(ok, 1)
+    assert r1 is .Err(.NestingTooDeep { max_depth: 1 })
+}
+
+test "traversal check rejects parent dir and empty" {
+    assert (try validate_no_traversal("/tmp/safe")).is_ok()
+    assert (try validate_no_traversal("")) is .Err(.PathTraversal { .. })
+    assert (try validate_no_traversal("/tmp/a/../b")) is .Err(.PathTraversal { .. })
+    assert (try validate_no_traversal("/tmp/a\u{0}b")) is .Err(.PathTraversal { .. })
+}
+
+// --- permission.rs ---
+
+priv fn perm_option_json(id: str, kind: str) -> str {
+    "{\"optionId\":${std.json.encode(id)},\"name\":${std.json.encode("Name of $id")},\"kind\":${std.json.encode(kind)}}"
+}
+
+test "a standard permission request is read with its options in order" {
+    let opts = std.text.join([
+        perm_option_json("allow", "allow_once"),
+        perm_option_json("always", "allow_always"),
+        perm_option_json("reject", "reject_once"),
+        perm_option_json("never", "reject_always"),
+    ], ",")
+    let params = std.json.Value.parse("{\"sessionId\":\"s\",\"toolCall\":{\"toolCallId\":\"tc-1\",\"title\":\"Write notes.txt\",\"kind\":\"edit\"},\"options\":[$opts]}")?
+    let .Some(request) = parse_permission_request(params, "perm-1") else { assert false; return () }
+    assert request.request_id == "perm-1"
+    assert request.tool_call_id == "tc-1"
+    assert request.title == .Some("Write notes.txt")
+    assert request.kind == .Some("edit")
+    assert request.options.len() == 4
+    assert request.options[0].kind == .AllowOnce
+    assert request.options[1].kind == .AllowAlways
+    assert request.options[2].kind == .RejectOnce
+    assert request.options[3].kind == .RejectAlways
+    assert request.options[0].name == "Name of allow"
+}
+
+test "permission options are capped and unusable ones are dropped" {
+    let long_id = "x".repeat(257)
+    let raw_opts: Vec<str> = [
+        "{\"optionId\":\"\",\"name\":\"empty id\",\"kind\":\"allow_once\"}",
+        "{\"optionId\":\"odd\",\"name\":\"unknown kind\",\"kind\":\"allow_forever\"}",
+        "{\"name\":\"no id\",\"kind\":\"allow_once\"}",
+        "{\"optionId\":\"$long_id\",\"name\":\"long\",\"kind\":\"allow_once\"}",
+        perm_option_json("dup", "allow_once"),
+        perm_option_json("dup", "reject_once"),
+    ]
+    for i in 0u64..20 {
+        raw_opts.push(perm_option_json("opt-$i", "allow_once"))
+    }
+    let params = std.json.Value.parse("{\"toolCall\":{\"toolCallId\":\"tc\"},\"options\":[${std.text.join(raw_opts, ",")}]}")?
+    let .Some(request) = parse_permission_request(params, "perm-1") else { assert false; return () }
+    assert request.options.len() == MAX_PERMISSION_OPTIONS
+    assert request.options[0].option_id == "dup"
+    assert request.options[0].kind == .AllowOnce
+    assert request.title.is_none()
+}
+
+test "a permission request nobody could answer is not a request" {
+    let no_tool_call = std.json.Value.parse("{\"options\":[${perm_option_json("allow", "allow_once")}]}")?
+    assert parse_permission_request(no_tool_call, "p").is_none()
+
+    let no_options = std.json.Value.parse("{\"toolCall\":{\"toolCallId\":\"tc\"},\"options\":[]}")?
+    assert parse_permission_request(no_options, "p").is_none()
+
+    let only_unknown = std.json.Value.parse("{\"toolCall\":{\"toolCallId\":\"tc\"},\"options\":[${perm_option_json("odd", "something_else")}]}")?
+    assert parse_permission_request(only_unknown, "p").is_none()
+
+    let options_not_a_list = std.json.Value.parse("{\"toolCall\":{\"toolCallId\":\"tc\"},\"options\":\"allow\"}")?
+    assert parse_permission_request(options_not_a_list, "p").is_none()
+}
+
+test "agent text in permission request is flattened to one bounded line" {
+    let title = "Run\n\t`rm`\u{1b}[31m  now ${"z".repeat(400)}"
+    let opt_name = "Yes\r\n${"y".repeat(200)}"
+    let params = std.json.Value.parse("{\"toolCall\":{\"toolCallId\":\"tc\",\"title\":${std.json.encode(title)}},\"options\":[{\"optionId\":\"allow\",\"name\":${std.json.encode(opt_name)},\"kind\":\"allow_once\"}]}")?
+    let .Some(request) = parse_permission_request(params, "p") else { assert false; return () }
+    let .Some(clean_title) = request.title else { assert false; return () }
+    assert clean_title.starts_with("Run `rm`[31m now zzz")
+    let title_chars: u64 = 0
+    for _ in clean_title.chars() { title_chars += 1 }
+    assert title_chars == 241
+    assert clean_title.ends_with("…")
+
+    let clean_name = request.options[0].name
+    assert clean_name.starts_with("Yes yyy")
+    let name_chars: u64 = 0
+    for _ in clean_name.chars() { name_chars += 1 }
+    assert name_chars == 81
+    assert clean_name.ends_with("…")
+}
+
+test "permission decisions are written in the protocol shape" {
+    let selected = PermissionDecision.Selected { option_id: "allow" }
+    assert selected.to_rpc_result() == "{\"outcome\":{\"optionId\":\"allow\",\"outcome\":\"selected\"}}"
+    assert PermissionDecision.Cancelled.to_rpc_result() == "{\"outcome\":{\"outcome\":\"cancelled\"}}"
+}
+
+// --- session_config.rs ---
+
+test "bounded_text never splits UTF-8 code points" {
+    let raw = "ééééé"
+    let bounded = bounded_text(raw, 5)
+    assert bounded.len() <= 5
+    assert bounded == "éé"
+}
+
+test "category and effort fallbacks are deterministic" {
+    let arr = std.json.Value.parse("[{\"id\":\"effort\",\"name\":\"Effort\",\"currentValue\":\"low\",\"options\":[]},{\"id\":\"thought_level\",\"name\":\"Thought\",\"currentValue\":\"high\",\"options\":[]},{\"id\":\"model\",\"name\":\"Model\",\"currentValue\":\"m\",\"options\":[]},{\"id\":\"mode\",\"name\":\"Mode\",\"currentValue\":\"plan\",\"options\":[]}]")?
+    let parsed = SessionConfigState.parse_config_options_array(arr)
+    assert parsed.len() == 4
+    assert parsed[0].category == .ThoughtLevel
+    assert parsed[1].category == .ThoughtLevel
+    assert parsed[2].category == .Model
+    assert parsed[3].category == .Mode
+}
+
+test "untrusted config text is sanitized and unsafe IDs are skipped" {
+    let arr = std.json.Value.parse("[{\"id\":\"bad\\nid\",\"name\":\"Bad\",\"currentValue\":\"a\",\"options\":[{\"value\":\"a\",\"name\":\"A\"}]},{\"id\":\"model\",\"name\":\"Mo\\u202edel\\u001b[31m\\nPick\",\"description\":\"line1\\nline2\\u001b[0m\",\"currentValue\":\"safe-1\",\"options\":[{\"value\":\"bad value\",\"name\":\"Bad\"},{\"value\":\"safe-1\",\"name\":\"Safe\\u0007Name\"}]}]")?
+    let parsed = SessionConfigState.parse_config_options_array(arr)
+    assert parsed.len() == 1
+    let opt = parsed[0]
+    assert opt.id == "model"
+    for ch in opt.name.chars() {
+        assert !is_rust_control(ch)
+        assert !is_unsafe_format_char(ch)
+    }
+    let .Some(desc) = opt.description else { assert false; return () }
+    assert !desc.contains("\n")
+    assert opt.options.len() == 1
+    assert opt.options[0].value == "safe-1"
+    assert opt.options[0].name == "SafeName"
+}
+
+test "update parsing distinguishes full configOptions from legacy merge" {
+    let full = std.json.Value.parse("{\"configOptions\":[{\"id\":\"model\",\"name\":\"Model\",\"currentValue\":\"opus-4\",\"options\":[]}]}")?
+    assert SessionConfigState.parse_update(full) is .Some(.Replace(_))
+    assert SessionConfigState.update_replaces_config(full)
+
+    let models_only = std.json.Value.parse("{\"models\":{\"currentModelId\":\"opus-4\",\"availableModels\":[{\"modelId\":\"opus-4\",\"name\":\"Opus 4\"}]}}")?
+    assert SessionConfigState.parse_update(models_only) is .Some(.Merge(_))
+    assert !SessionConfigState.update_replaces_config(models_only)
+
+    let malformed_with_legacy = std.json.Value.parse("{\"configOptions\":{\"not\":\"array\"},\"models\":{\"currentModelId\":\"opus-4\",\"availableModels\":[{\"modelId\":\"opus-4\",\"name\":\"Opus 4\"}]}}")?
+    assert SessionConfigState.parse_update(malformed_with_legacy).is_none()
+
+    let malformed_session_new = SessionConfigState.parse_from_session_new(malformed_with_legacy)
+    assert malformed_session_new.options.is_empty()
+}
+
+test "legacy mode update rejects unknown choice and accepts known" {
+    let raw = std.json.Value.parse("{\"modes\":{\"currentModeId\":\"code\",\"availableModes\":[{\"id\":\"code\",\"name\":\"Code\"},{\"id\":\"plan\",\"name\":\"Plan\"}]}}")?
+    let state = SessionConfigState.parse_from_session_new(raw)
+    assert !state.apply_current_mode_update("unknown")
+    assert state.apply_current_mode_update("plan")
+    let .Some(mode) = state.mode_option() else { assert false; return () }
+    assert mode.current_value == "plan"
+}
+
+// --- error.rs ---
+
+test "AcpError messages and kinds match Rust wording" {
+    let e1 = AcpError.NestingTooDeep { max_depth: 64 }
+    assert e1.kind() == "NestingTooDeep"
+    assert e1.message() == "JSON nesting depth exceeds maximum allowed (64)"
+
+    let e2 = AcpError.MissingExternalMcpSecret { server_name: "srv", kind: .Env, key: "TOK" }
+    assert e2.kind() == "MissingExternalMcpSecret"
+    assert e2.message() == "External MCP Server `srv` references missing env secret `TOK`"
+
+    let e3 = AcpError.PermissionOptionNotOffered { option_id: "allow_all" }
+    assert e3.kind() == "PermissionOptionNotOffered"
+    assert e3.message() == "permission option `allow_all` was not offered by the agent"
+
+    let e4 = AcpError.UnknownPermissionRequest { request_id: "perm-999" }
+    assert e4.kind() == "UnknownPermissionRequest"
+    assert e4.message() == "no permission request `perm-999` is waiting for an answer"
+}

@@ -1,0 +1,108 @@
+// `zonda-acp`.
+namespace zonda.subject
+
+priv fn run_acp(op: str, a: std.json.Value) -> str fails { Fail } {
+    match op {
+        "acp.session_update" => {
+            let .Some(update) = a.get_view("update") else { fail missing("update") }
+            match zonda.acp.parse_session_update(update) {
+                .Some(ev) => ev.encode_json(),
+                .None => "null",
+            }
+        },
+        "acp.permission_request" => {
+            let .Some(params) = a.get_view("params") else { fail missing("params") }
+            let request_id = text_arg(a, "request_id")?
+            match zonda.acp.parse_permission_request(params, request_id) {
+                .Some(req) => req.encode_json(),
+                .None => "null",
+            }
+        },
+        "acp.decision" => {
+            let raw = acp_bytes_arg(a)?
+            let parsed = try zonda.acp.PermissionDecision.from_json_bytes(raw)
+            match parsed {
+                .Ok(decision) => "{\"decision\":${std.json.encode(decision)},\"rpc_result\":${decision.to_rpc_result()}}",
+                .Err(e) => fail acp_fail(e),
+            }
+        },
+        "acp.session_config" => {
+            let .Some(result) = a.get_view("result") else { fail missing("result") }
+            let state = zonda.acp.SessionConfigState.parse_from_session_new(result)
+            let model_id = match state.model_option() {
+                .Some(o) => std.json.encode(o.id),
+                .None => "null",
+            }
+            let effort_id = match state.effort_option() {
+                .Some(o) => std.json.encode(o.id),
+                .None => "null",
+            }
+            let mode_id = match state.mode_option() {
+                .Some(o) => std.json.encode(o.id),
+                .None => "null",
+            }
+            let initial_json = state.encode_json()
+            let (mode_applied, after_mode_update) = match a.get_view("mode_update") {
+                .Some(mv) => match mv.as_str() {
+                    .Some(mode) => {
+                        let applied = state.apply_current_mode_update(mode)
+                        (if applied { "true" } else { "false" }, state.encode_json())
+                    },
+                    .None => ("null", "null"),
+                },
+                .None => ("null", "null"),
+            }
+            "{\"after_mode_update\":$after_mode_update,\"effort_id\":$effort_id,\"mode_applied\":$mode_applied,\"mode_id\":$mode_id,\"model_id\":$model_id,\"state\":$initial_json}"
+        },
+        "acp.config_update" => {
+            let .Some(update) = a.get_view("update") else { fail missing("update") }
+            let replaces = zonda.acp.SessionConfigState.update_replaces_config(update)
+            let parsed = match zonda.acp.SessionConfigState.parse_update(update) {
+                .Some(.Replace(state)) => "{\"kind\":\"replace\",\"state\":${state.encode_json()}}",
+                .Some(.Merge(state)) => "{\"kind\":\"merge\",\"state\":${state.encode_json()}}",
+                .None => "null",
+            }
+            "{\"parsed\":$parsed,\"replaces\":${if replaces { "true" } else { "false" }}}"
+        },
+        "acp.json_depth" => {
+            let raw = acp_bytes_arg(a)?
+            let max_depth: u64 = match a.get_view("max_depth") {
+                .Some(v) => match v.as_u64() {
+                    .Some(n) => n,
+                    .None => fail missing("max_depth"),
+                },
+                .None => zonda.acp.DEFAULT_MAX_ACP_JSON_DEPTH,
+            }
+            let res = try zonda.acp.validate_json_depth(raw, max_depth)
+            match res {
+                .Ok(_) => "null",
+                .Err(e) => fail acp_fail(e),
+            }
+        },
+        _ => fail unknown(op),
+    }
+}
+
+priv fn acp_bytes_arg(a: std.json.Value) -> Vec<u8> fails { Fail } {
+    if a.get_view("hex") is .None {
+        return std.bytes.of_str(text_arg(a, "text")?)
+    }
+    let hex_str = text_arg(a, "hex")?
+    if hex_str.len() % 2 != 0 { fail missing("hex") }
+    let out: Vec<u8> = []
+    try {
+        out.push_hex_decoded(hex_str)?
+    } catch {
+        std.Malformed { .. } => fail missing("hex"),
+    }
+    out
+}
+
+priv fn acp_fail(e: zonda.acp.AcpError) -> Fail {
+    let foreign: Option<Foreign> = match e {
+        .InvalidUtf8 { valid_up_to, reason } => .Some(Foreign { class: "utf8 at $valid_up_to", text: reason.clone() }),
+        .MalformedJson { class, reason } => .Some(Foreign { class: class.clone(), text: reason.clone() }),
+        _ => .None,
+    }
+    Fail.Domain(Problem { kind: e.kind(), message: e.message(), foreign })
+}
