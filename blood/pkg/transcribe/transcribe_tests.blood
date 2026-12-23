@@ -1,0 +1,266 @@
+// Translated tests from `crates/zonda-plugin/tests/whisper_edge_cases.rs` and
+// `crates/zonda-plugin/tests/acceptance_media_tool_whisper.rs`, plus serde array-form
+// struct and adversarial edge-case coverage.
+namespace zonda.transcribe
+
+test "parses direct ticks and whisper.cpp segment fallback and rejects bad word fields" {
+    let direct_ticks = "{\"language\":\"pt-BR\",\"words\":[{\"text\":\"Olá\",\"start_ticks\":0,\"end_ticks\":352800000,\"confidence_bps\":10000}]}"
+    let doc = parse_whisper_output_bytes(
+        direct_ticks,
+        DEFAULT_MEDIA_TOOL_MAX_OUTPUT_BYTES,
+        "en",
+        "tr-pt",
+        .None,
+    )?
+    assert doc.language == "pt-BR"
+    assert doc.words.len() == 1
+    assert doc.words[0].end == zonda.time.Ticks.new(352_800_000)
+    assert doc.words[0].confidence_bps == .Some(10_000u16)
+
+    // whisper.cpp segment fallback when `tokens` is omitted.
+    let seg_only = "{\"result\":{\"language\":\"de\"},\"transcription\":[{\"offsets\":{\"from\":100,\"to\":500},\"text\":\" Hallo \"},{\"offsets\":{\"from\":500,\"to\":600},\"text\":\"[BLANK_AUDIO]\"},{\"offsets\":{\"from\":600,\"to\":1000},\"text\":\" Welt \"}]}"
+    let seg_doc = parse_whisper_output_bytes(
+        seg_only,
+        DEFAULT_MEDIA_TOOL_MAX_OUTPUT_BYTES,
+        "en",
+        "tr-de",
+        .None,
+    )?
+    assert seg_doc.language == "de"
+    assert seg_doc.words.len() == 2
+    assert seg_doc.words[0].text == "Hallo"
+    assert seg_doc.words[1].text == "Welt"
+
+    // Rejects specifying both start_ms and start_ticks.
+    let ambiguous = "{\"language\":\"en\",\"words\":[{\"text\":\"Hi\",\"start_ms\":0,\"start_ticks\":0,\"end_ms\":100}]}"
+    let r_amb = try parse_whisper_output_bytes(ambiguous, 4096, "en", "tr-amb", .None)
+    assert r_amb is .Err(.InvalidField { field: "whisper.words.start", .. })
+
+    // Rejects confidence_bps > 10_000.
+    let bad_conf = "{\"language\":\"en\",\"words\":[{\"text\":\"Hi\",\"start_ms\":0,\"end_ms\":100,\"confidence_bps\":10001}]}"
+    let r_conf = try parse_whisper_output_bytes(bad_conf, 4096, "en", "tr-conf", .None)
+    assert r_conf is .Err(.Doc(.InvalidField { field: "transcript.words.confidence_bps", .. }))
+}
+
+test "merges whisper.cpp BPE subwords folds zero-duration tokens and preserves BCP-47 tag" {
+    let ojf_json = "{\"result\":{\"language\":\"es\"},\"transcription\":[{\"offsets\":{\"from\":0,\"to\":900},\"text\":\" Oh Zonda, y acción!\",\"tokens\":[{\"text\":\"[_BEG_]\",\"offsets\":{\"from\":0,\"to\":0},\"p\":1.0},{\"text\":\" Oh\",\"offsets\":{\"from\":0,\"to\":0},\"p\":0.90},{\"text\":\" Z\",\"offsets\":{\"from\":0,\"to\":120},\"p\":0.98},{\"text\":\"onda\",\"offsets\":{\"from\":120,\"to\":300},\"p\":0.97},{\"text\":\",\",\"offsets\":{\"from\":300,\"to\":300},\"p\":0.95},{\"text\":\" y\",\"offsets\":{\"from\":300,\"to\":300},\"p\":0.88},{\"text\":\" acc\",\"offsets\":{\"from\":300,\"to\":500},\"p\":0.96},{\"text\":\"ión\",\"offsets\":{\"from\":500,\"to\":650},\"p\":0.99},{\"text\":\"!\",\"offsets\":{\"from\":650,\"to\":650},\"p\":0.94},{\"text\":\" ?\",\"offsets\":{\"from\":900,\"to\":900},\"p\":0.91},{\"text\":\"[_TT_45]\",\"offsets\":{\"from\":900,\"to\":900},\"p\":1.0}]},{\"offsets\":{\"from\":900,\"to\":1200},\"text\":\" fin\",\"tokens\":[{\"text\":\" fin\",\"offsets\":{\"from\":900,\"to\":900},\"p\":0.92}]}]}"
+
+    let doc = parse_whisper_output_bytes(
+        ojf_json,
+        DEFAULT_MEDIA_TOOL_MAX_OUTPUT_BYTES,
+        "es-419",
+        "tr-es-419",
+        .Some("media-1"),
+    )?
+
+    assert doc.language == "es-419"
+    assert doc.words.len() == 3
+
+    assert doc.words[0].text == "Oh Zonda, y"
+    assert doc.words[0].start == zonda.time.ZERO
+    assert doc.words[0].end == zonda.time.Ticks.from_millis(300)?
+
+    assert doc.words[1].text == "acción!?"
+    assert doc.words[1].start == zonda.time.Ticks.from_millis(300)?
+    assert doc.words[1].end == zonda.time.Ticks.from_millis(650)?
+
+    assert doc.words[2].text == "fin"
+    assert doc.words[2].start == zonda.time.Ticks.from_millis(900)?
+    assert doc.words[2].end == zonda.time.Ticks.from_millis(1200)?
+    doc.validate()?
+
+    let auto_detected = "{\"result\":{\"language\":\"fr\"},\"transcription\":[{\"offsets\":{\"from\":0,\"to\":500},\"text\":\" Bonjour\",\"tokens\":[{\"text\":\" Bon\",\"offsets\":{\"from\":0,\"to\":250},\"p\":0.99},{\"text\":\"jour\",\"offsets\":{\"from\":250,\"to\":500},\"p\":0.98}]}]}"
+    let fr_ca = parse_whisper_output_bytes(
+        auto_detected,
+        DEFAULT_MEDIA_TOOL_MAX_OUTPUT_BYTES,
+        "fr-CA",
+        "tr-fr-ca",
+        .None,
+    )?
+    assert fr_ca.language == "fr-CA"
+    assert fr_ca.words.len() == 1
+    assert fr_ca.words[0].text == "Bonjour"
+
+    let diff_lang = parse_whisper_output_bytes(
+        auto_detected,
+        DEFAULT_MEDIA_TOOL_MAX_OUTPUT_BYTES,
+        "en-US",
+        "tr-auto-fr",
+        .None,
+    )?
+    assert diff_lang.language == "fr"
+}
+
+test "parses whisper word timings to exact ticks and emits proto commands without mutating doc" {
+    let es_json = "{\"language\":\"es\",\"words\":[{\"text\":\"¡Hola\",\"start_ms\":0,\"end_ms\":200,\"confidence_bps\":9800},{\"text\":\"niño,\",\"start_ms\":200,\"end_ms\":400,\"confidence_bps\":9750},{\"text\":\"acción\",\"start_ms\":400,\"end_ms\":600,\"confidence_bps\":9600},{\"text\":\"rápida,\",\"start_ms\":600,\"end_ms\":750},{\"text\":\"días\",\"start_ms\":750,\"end_ms\":850},{\"text\":\"música\",\"start_ms\":850,\"end_ms\":920},{\"text\":\"¿qué?\",\"start_ms\":920,\"end_ms\":1000}]}"
+
+    let es_doc = parse_whisper_output_bytes(
+        es_json,
+        DEFAULT_MEDIA_TOOL_MAX_OUTPUT_BYTES,
+        "es",
+        "tr-es",
+        .Some("media-v1"),
+    )?
+    assert es_doc.language == "es"
+    assert es_doc.words.len() == 7
+    assert es_doc.words[0].text == "¡Hola"
+    assert es_doc.words[0].start == zonda.time.ZERO
+    assert es_doc.words[0].end == zonda.time.Ticks.from_millis(200)?
+    assert es_doc.words[6].text == "¿qué?"
+    assert es_doc.words[6].end == zonda.time.Ticks.from_millis(1000)?
+
+    let combined: str = ""
+    for w in es_doc.words.view_of() { combined.push(w.text) }
+    for ch in ["á", "é", "í", "ó", "ú", "ñ", "¿", "¡"] {
+        assert combined.contains(ch)
+    }
+
+    // whisper-cli -ojf JSON with control tokens skipped.
+    let whisper_cpp_json = "{\"result\":{\"language\":\"en\"},\"transcription\":[{\"offsets\":{\"from\":0,\"to\":900},\"text\":\" Hello world\",\"tokens\":[{\"text\":\"[_BEG_]\",\"offsets\":{\"from\":0,\"to\":0},\"p\":1.0},{\"text\":\" Hello\",\"offsets\":{\"from\":0,\"to\":450},\"p\":0.99},{\"text\":\" world\",\"offsets\":{\"from\":450,\"to\":900},\"p\":0.95}]}]}"
+    let en_doc = parse_whisper_output_bytes(
+        whisper_cpp_json,
+        DEFAULT_MEDIA_TOOL_MAX_OUTPUT_BYTES,
+        "en",
+        "tr-en",
+        .None,
+    )?
+    assert en_doc.language == "en"
+    assert en_doc.words.len() == 2
+    assert en_doc.words[0].text == "Hello"
+    assert en_doc.words[0].start == zonda.time.ZERO
+    assert en_doc.words[0].end == zonda.time.Ticks.from_millis(450)?
+    assert en_doc.words[1].text == "world"
+    assert en_doc.words[1].start == zonda.time.Ticks.from_millis(450)?
+    assert en_doc.words[1].end == zonda.time.Ticks.from_millis(900)?
+
+    // Rejects oversized, malformed, and overlapping outputs.
+    assert (try parse_whisper_output_bytes(es_json, 32, "es", "tr-big", .None)) is .Err(.OutputTooLarge { .. })
+    assert (try parse_whisper_output_bytes("{not valid json", 4096, "en", "tr-bad", .None)) is .Err(.MalformedJson { .. })
+    let overlapping = "{\"language\":\"en\",\"words\":[{\"text\":\"A\",\"start_ms\":0,\"end_ms\":500},{\"text\":\"B\",\"start_ms\":400,\"end_ms\":800}]}"
+    assert (try parse_whisper_output_bytes(overlapping, 4096, "en", "tr-overlap", .None)) is .Err(.Doc(.InvalidField { .. }))
+
+    // Atomic transcript asset save under `assets/transcripts/` + pure proto::Command emission.
+    provide { std.sys.Host } {
+        let tmp = std.r#test.TempDir.with_prefix("zonda-tr-")?
+        defer tmp.close()?
+        let proj_dir = "${tmp.path()}/proj"
+        std.sys.Fs.make_dir_all(proj_dir)?
+        let asset = zonda.doc.save_transcript_asset(proj_dir, es_doc, .None)?
+        assert asset.asset_path.starts_with("assets/${zonda.doc.TRANSCRIPTS_DIR_NAME}/")
+        let reloaded = zonda.doc.load_transcript_asset(proj_dir, asset.asset_path)?
+        assert reloaded == es_doc
+
+        let layout = CaptionLayoutOptions {
+            track_id: "track-captions-es",
+            track_name: "Captions (es)",
+            clip_id_prefix: "cap-es",
+            canvas_width: 1080,
+            canvas_height: 1920,
+            timeline_offset: zonda.time.ZERO,
+        }
+        let commands = build_transcript_caption_commands("comp-main", asset, es_doc, layout)?
+        assert commands.len() == 2
+        match commands[0] {
+            .RegisterTranscript { transcript } => assert transcript == asset,
+            _ => assert false,
+        }
+        match commands[1] {
+            .AddTrack { composition_id, track, index } => {
+                assert composition_id == "comp-main"
+                assert index == .None
+                assert track.kind == .Caption
+                assert track.clips.len() == 7
+                assert track.clips[0].name == "¡Hola"
+                assert track.clips[0].media_id == asset.id
+                assert track.clips[0].timeline_in == zonda.time.ZERO
+                assert track.clips[0].duration == zonda.time.Ticks.from_millis(200)?
+                assert track.clips[0].playback_rate == zonda.time.Rational.new(1, 1)?
+            },
+            _ => assert false,
+        }
+
+        let tx = build_transcript_caption_transaction("comp-main", asset, es_doc, layout)?
+        tx.validate()?
+    }
+}
+
+test "M4: accepts serde array-form JSON structs matching frozen Rust deserialization" {
+    // 1. Canonical payload as 2-element array with object word (including Unicode "½").
+    let canon_mixed = "[null, [{\"text\":\"½\",\"start_ms\":0,\"end_ms\":100}]]"
+    let d1 = parse_whisper_output_bytes(canon_mixed, 4096, "en", "tr-arr1", .None)?
+    assert d1.language == "en"
+    assert d1.words.len() == 1
+    assert d1.words[0].text == "½"
+    assert d1.words[0].end == zonda.time.Ticks.from_millis(100)?
+
+    // 2. Canonical payload and words completely in array form (with omitted trailing optional fields).
+    let canon_full = "[\"es\", [[\"hola\", 0, 200], [\"mundo\", 200, 500, null, null, 9500]]]"
+    let d2 = parse_whisper_output_bytes(canon_full, 4096, "en", "tr-arr2", .None)?
+    assert d2.language == "es"
+    assert d2.words.len() == 2
+    assert d2.words[0].text == "hola"
+    assert d2.words[0].confidence_bps == .None
+    assert d2.words[1].text == "mundo"
+    assert d2.words[1].confidence_bps == .Some(9500u16)
+
+    // 3. WhisperCpp payload completely in array form (result, segments, offsets, tokens).
+    let cpp_full = "[[\"es\"], [[[0, 600], \" Zonda\", [[\" Z\", [0, 200], 0.98], [\"onda\", [200, 600]]]]]]"
+    let d3 = parse_whisper_output_bytes(cpp_full, 4096, "es-419", "tr-arr3", .None)?
+    assert d3.language == "es-419"
+    assert d3.words.len() == 1
+    assert d3.words[0].text == "Zonda"
+    assert d3.words[0].end == zonda.time.Ticks.from_millis(600)?
+    assert d3.words[0].confidence_bps == .Some(9800u16)
+
+    // 4. WhisperCpp segment fallback in array form (omitting trailing `tokens` and empty `result`).
+    let cpp_seg = "[[], [[[100, 500], \" Hallo \"]]]"
+    let d4 = parse_whisper_output_bytes(cpp_seg, 4096, "de", "tr-arr4", .None)?
+    assert d4.language == "de"
+    assert d4.words.len() == 1
+    assert d4.words[0].text == "Hallo"
+
+    // 5. Extra trailing elements in array-form structs are rejected as MalformedJson(.Data).
+    let extra_top = "[null, [[\"a\", 0, 100]], \"extra\"]"
+    assert (try parse_whisper_output_bytes(extra_top, 4096, "en", "tr-extra1", .None)) is .Err(.MalformedJson { class: .Data, .. })
+
+    let extra_seg = "[null, [[[0, 100], \"hi\", [], \"extra\"]]]"
+    assert (try parse_whisper_output_bytes(extra_seg, 4096, "en", "tr-extra2", .None)) is .Err(.MalformedJson { class: .Data, .. })
+}
+
+test "handles damaged hostile whisper JSON edge cases" {
+    // Non-UTF-8 bytes -> InvalidUtf8 with valid_up_to.
+    let bad_utf8: Vec<u8> = [0x7Bu8, 0xFFu8, 0x7Du8]
+    let r_u8 = try parse_whisper_output_bytes(bad_utf8.view_of(), 1024, "en", "tr-u8", .None)
+    assert r_u8 is .Err(.InvalidUtf8 { valid_up_to: 1, .. })
+
+    // Truncated JSON -> MalformedJson Eof.
+    let r_eof = try parse_whisper_output_bytes("{\"language\":\"en\",\"words\":[", 1024, "en", "tr-eof", .None)
+    assert r_eof is .Err(.MalformedJson { class: .Eof, .. })
+
+    // Huge float exponent overflowing f64 -> MalformedJson Syntax.
+    let r_inf = try parse_whisper_output_bytes(
+        "{\"transcription\":[{\"tokens\":[{\"text\":\"hi\",\"offsets\":{\"from\":0,\"to\":100},\"p\":1e400}]}]}",
+        4096,
+        "en",
+        "tr-inf",
+        .None,
+    )
+    assert r_inf is .Err(.MalformedJson { class: .Syntax, .. })
+
+    // Out-of-range probability p (-0.5, 1.5) -> ignored as None (valid transcript!).
+    let out_p = "{\"transcription\":[{\"tokens\":[{\"text\":\" a\",\"offsets\":{\"from\":0,\"to\":100},\"p\":-0.5},{\"text\":\" b\",\"offsets\":{\"from\":100,\"to\":200},\"p\":1.5}]}]}"
+    let doc_p = parse_whisper_output_bytes(out_p, 4096, "en", "tr-p", .None)?
+    assert doc_p.words.len() == 2
+    assert doc_p.words[0].confidence_bps == .None
+    assert doc_p.words[1].confidence_bps == .None
+
+    // Negative token offsets -> InvalidField.
+    let neg_tok = "{\"transcription\":[{\"tokens\":[{\"text\":\" a\",\"offsets\":{\"from\":-1,\"to\":100}}]}]}"
+    let r_neg = try parse_whisper_output_bytes(neg_tok, 4096, "en", "tr-neg", .None)
+    assert r_neg is .Err(.InvalidField { field: "whisper.tokens.offsets", .. })
+
+    // Overflowing start_ms -> InvalidField.
+    let huge_ms = "{\"words\":[{\"text\":\"a\",\"start_ms\":9223372036854775807,\"end_ms\":9223372036854775807}]}"
+    let r_ovf = try parse_whisper_output_bytes(huge_ms, 4096, "en", "tr-ovf", .None)
+    assert r_ovf is .Err(.InvalidField { field: "whisper.words.start_ms", .. })
+}

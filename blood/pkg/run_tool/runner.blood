@@ -1,0 +1,405 @@
+// Bounded external-process runner: enforces wall-clock timeouts, exact stdout/stderr byte
+// caps without exceeding memory bounds, direct OS argv execution (never a shell), process-group
+// termination with zero zombies or surviving grandchildren, cancellation responsiveness,
+// pre-snapshotted environment sanitization (callable inside `fork`), and secret redaction.
+namespace zonda.run_tool
+
+/// Maximum stderr bytes retained for diagnostics when a child process fails (16 KiB).
+pub const MAX_STDERR_CAPTURE_BYTES: u64 = 16 * 1024
+
+/// Poll quantum for interleaving stdout and stderr reads without blocking or accumulating
+/// unbounded stderr in the child pipe buffer (5 ms).
+const POLL_SLICE_NS: u64 = 5_000_000
+
+/// Controls how the child process environment is constructed.
+@derive(Eq, Show)
+pub enum EnvPolicy {
+    /// Inherits the pre-captured host environment snapshot (`snapshot_host_env()`) with dangerous
+    /// loader/shell-hook variables stripped, then applies `env_overrides`.
+    /// Call `snapshot_host_env()` BEFORE entering `fork` (since `std.sys.Env` is non-shareable).
+    InheritSanitized(Map<str, str>)
+    /// Passes ONLY `env_overrides` (inherits zero variables from the parent environment).
+    ExplicitOnly
+}
+
+/// Request describing a single bounded direct-argv subprocess invocation.
+@derive(Eq, Show)
+pub struct BoundedSubprocessRequest {
+    /// Logical tool identifier reported in error diagnostics.
+    pub tool_id: str
+    /// Executable name or absolute path (NEVER passed to a shell; forbidden shell interpreters rejected).
+    pub program: str
+    /// Direct OS argv entries (excluding `program`).
+    pub args: Vec<str>
+    /// Working directory (`""` keeps current directory).
+    pub cwd: str = ""
+    /// Environment construction policy (defaults to `ExplicitOnly`; pass
+    /// `EnvPolicy.InheritSanitized(snapshot_host_env())` to inherit sanitized host env).
+    pub env_policy: EnvPolicy = .ExplicitOnly
+    /// Explicit environment variable overrides (`KEY` -> `VALUE`).
+    pub env_overrides: Map<str, str> = Map.new()
+    /// Resolved secret values to redact from captured stderr on non-zero exit.
+    pub redactions: Vec<str> = []
+    /// Hard wall-clock timeout in milliseconds (`1..=MAX_MEDIA_TOOL_TIMEOUT_MS`).
+    pub timeout_ms: u64
+    /// Hard stdout byte cap (`1..=MAX_MEDIA_TOOL_OUTPUT_BYTES`). Ignored for buffering when
+    /// `drain_stdout_only` is `true` (stdout is drained and discarded to prevent pipe deadlock).
+    pub max_output_bytes: u64
+    /// When `true`, stdout is drained in bounded chunks and discarded (for tools that write
+    /// structured JSON to a temporary output file instead of stdout).
+    pub drain_stdout_only: bool = false
+}
+
+/// Successful bounded subprocess result.
+@derive(Eq, Show)
+pub struct BoundedSubprocessOutput {
+    pub stdout: Vec<u8>
+    pub stderr: str
+    pub exit_code: i32
+}
+
+/// Captures a UTF-8 snapshot of the host environment before spawning or `fork`ing,
+/// filtering invalid keys/values (empty, containing `=` or NUL).
+pub fn snapshot_host_env() -> Map<str, str> needs { std.sys.Env } {
+    let out: Map<str, str> = Map.new()
+    let host_vars = std.sys.Env.vars_bytes()
+    for entry in host_vars {
+        let k_opt: Option<str> = try std.bytes.to_str(entry.key.view_of())
+        let v_opt: Option<str> = try std.bytes.to_str(entry.value.view_of())
+        let .Some(k) = k_opt else { continue }
+        let .Some(v) = v_opt else { continue }
+        if k.is_empty() || k.contains("=") || zonda.doc.contains_nul(k) || zonda.doc.contains_nul(v) {
+            continue
+        }
+        out.insert(move k, move v)
+    }
+    out
+}
+
+/// Executes `req` directly via OS argv (never through a shell), enforcing exact wall-clock
+/// timeout, task-scope cancellation, and exact stdout/stderr memory bounds, killing the entire
+/// child process group cleanly on timeout, cancellation, output overflow, and normal exit
+/// (preventing surviving grandchildren and zombies).
+///
+/// Requires only shareable services (`std.sys.Process`, `std.sys.Clock`) so callers may invoke
+/// it directly inside structured `fork { ... }` tasks after snapshotting `std.sys.Env`.
+pub fn run_bounded_subprocess(
+    req: BoundedSubprocessRequest,
+) -> BoundedSubprocessOutput needs { std.sys.Process, std.sys.Clock } fails { RunToolError } {
+    if req.timeout_ms == 0 || req.timeout_ms > zonda.tools.MAX_MEDIA_TOOL_TIMEOUT_MS {
+        fail .InvalidRequest {
+            reason: "timeout_ms must be within 1..=MAX_MEDIA_TOOL_TIMEOUT_MS",
+        }
+    }
+    if req.max_output_bytes == 0 || req.max_output_bytes > zonda.tools.MAX_MEDIA_TOOL_OUTPUT_BYTES {
+        fail .InvalidRequest {
+            reason: "max_output_bytes must be within 1..=MAX_MEDIA_TOOL_OUTPUT_BYTES",
+        }
+    }
+    try { zonda.tools.validate_tool_binary(req.program)? } catch { te => fail .Tool(te) }
+    for arg in req.args.view_of() {
+        if zonda.doc.contains_nul(arg) {
+            fail .InvalidRequest { reason: "subprocess argument cannot contain NUL bytes" }
+        }
+    }
+    if !req.cwd.is_empty() && zonda.doc.has_forbidden_path_bytes_or_parent_segment(req.cwd) {
+        fail .PathTraversal { path: req.cwd.clone() }
+    }
+    if std.tasks.scope_cancelled() {
+        fail .Cancelled
+    }
+
+    let env_entries = build_sanitized_env(req.env_policy, req.env_overrides)?
+    let timeout_ns = req.timeout_ms * 1_000_000u64
+
+    let cmd = std.sys.command(req.program)
+    cmd.args = req.args.clone()
+    cmd.cwd = req.cwd.clone()
+    cmd.env = .Some(move env_entries)
+    cmd.timeout_ns = timeout_ns
+
+    let start_ns = std.sys.Clock.now()
+    let deadline_ns = start_ns.saturating_add(timeout_ns)
+
+    let child = try {
+        std.sys.spawn_io(cmd, std.sys.SpawnOptions {
+            stdin: .Null,
+            stdout: .Capture,
+            stderr: .Capture,
+            own_group: true,
+            reset_sigpipe: true,
+        })?
+    } catch {
+        err => fail run_io_error(req.program, err),
+    }
+
+    let stdout_buf = std.bytes.Bytes.new()
+    let out_chunk = std.bytes.Bytes.with_capacity(std.sys.READ_CHUNK)
+    let stderr_buf = std.bytes.Bytes.new()
+    let err_chunk = std.bytes.Bytes.with_capacity(std.sys.READ_CHUNK)
+
+    let stdout_eof = false
+    let stderr_eof = false
+
+    while !stdout_eof || !stderr_eof {
+        if std.tasks.scope_cancelled() {
+            child.abort()
+            fail .Cancelled
+        }
+        let now = std.sys.Clock.now()
+        if now >= deadline_ns {
+            child.abort()
+            fail .Timeout { tool_id: req.tool_id.clone(), timeout_ms: req.timeout_ms }
+        }
+        let remaining = deadline_ns - now
+
+        if !stdout_eof {
+            let slice = if remaining > POLL_SLICE_NS {
+                POLL_SLICE_NS
+            } else {
+                remaining
+            }
+            out_chunk.clear()
+            let read_res = try child.read_stdout_within(mut out_chunk, slice)
+            match read_res {
+                .Ok(0u64) => { stdout_eof = true },
+                .Ok(_) => {
+                    if !req.drain_stdout_only {
+                        let next_len = stdout_buf.len().saturating_add(out_chunk.len())
+                        if next_len > req.max_output_bytes {
+                            child.abort()
+                            fail .OutputTooLarge {
+                                tool_id: req.tool_id.clone(),
+                                max_bytes: req.max_output_bytes,
+                            }
+                        }
+                        stdout_buf.push_bytes(out_chunk.view_of())
+                    }
+                    out_chunk.clear()
+                },
+                .Err(err) => {
+                    if std.tasks.scope_cancelled() {
+                        child.abort()
+                        fail .Cancelled
+                    }
+                    if err.kind is .TimedOut {
+                        if std.sys.Clock.now() >= deadline_ns {
+                            child.abort()
+                            fail .Timeout { tool_id: req.tool_id.clone(), timeout_ms: req.timeout_ms }
+                        }
+                    } else if !(err.kind is .WouldBlock) {
+                        child.abort()
+                        fail run_io_error(req.program, err)
+                    }
+                },
+            }
+        }
+
+        if !stderr_eof {
+            // Drain any ready stderr immediately when stdout is still open, or wait up to a poll
+            // slice once stdout has reached EOF.
+            let err_wait: u64 = if !stdout_eof {
+                0u64
+            } else {
+                if std.tasks.scope_cancelled() {
+                    child.abort()
+                    fail .Cancelled
+                }
+                let now2 = std.sys.Clock.now()
+                if now2 >= deadline_ns {
+                    child.abort()
+                    fail .Timeout { tool_id: req.tool_id.clone(), timeout_ms: req.timeout_ms }
+                }
+                let rem2 = deadline_ns - now2
+                if rem2 > POLL_SLICE_NS { POLL_SLICE_NS } else { rem2 }
+            }
+            loop {
+                err_chunk.clear()
+                let err_res = try child.read_stderr_within(mut err_chunk, err_wait)
+                match err_res {
+                    .Ok(0u64) => {
+                        stderr_eof = true
+                        break
+                    },
+                    .Ok(_) => {
+                        append_bounded_stderr(mut stderr_buf, err_chunk.view_of())
+                        err_chunk.clear()
+                        if std.tasks.scope_cancelled() {
+                            child.abort()
+                            fail .Cancelled
+                        }
+                        if std.sys.Clock.now() >= deadline_ns {
+                            child.abort()
+                            fail .Timeout { tool_id: req.tool_id.clone(), timeout_ms: req.timeout_ms }
+                        }
+                        // After first chunk, continue draining non-blockingly if stdout is still open.
+                        if !stdout_eof {
+                            err_wait = 0u64
+                        } else {
+                            break
+                        }
+                    },
+                    .Err(err) => {
+                        if std.tasks.scope_cancelled() {
+                            child.abort()
+                            fail .Cancelled
+                        }
+                        if err.kind is .TimedOut || err.kind is .WouldBlock {
+                            break
+                        }
+                        child.abort()
+                        fail run_io_error(req.program, err)
+                    },
+                }
+            }
+        }
+    }
+
+    // Both stdout and stderr are at EOF; wait for the child to exit within the remaining budget.
+    let exit_opt: Option<std.sys.Exit> = .None
+    while exit_opt is .None {
+        if std.tasks.scope_cancelled() {
+            child.abort()
+            fail .Cancelled
+        }
+        let now = std.sys.Clock.now()
+        if now >= deadline_ns {
+            child.abort()
+            fail .Timeout { tool_id: req.tool_id.clone(), timeout_ms: req.timeout_ms }
+        }
+        let remaining = deadline_ns - now
+        let wait_res = try child.wait_within(remaining)
+        match wait_res {
+            .Ok(.Some(ex)) => { exit_opt = .Some(ex) },
+            .Ok(.None) => {
+                if std.tasks.scope_cancelled() {
+                    child.abort()
+                    fail .Cancelled
+                }
+                if std.sys.Clock.now() >= deadline_ns {
+                    child.abort()
+                    fail .Timeout { tool_id: req.tool_id.clone(), timeout_ms: req.timeout_ms }
+                }
+            },
+            .Err(err) => {
+                child.abort()
+                if std.tasks.scope_cancelled() {
+                    fail .Cancelled
+                }
+                if err.kind is .TimedOut {
+                    fail .Timeout { tool_id: req.tool_id.clone(), timeout_ms: req.timeout_ms }
+                }
+                fail run_io_error(req.program, err)
+            },
+        }
+    }
+
+    let .Some(final_exit) = exit_opt else {
+        child.abort()
+        fail .Timeout { tool_id: req.tool_id.clone(), timeout_ms: req.timeout_ms }
+    }
+    // Always abort the child's process group (`-pgid`) after saving its exit status so any
+    // grandchildren spawned in the same group cannot outlive the finished tool.
+    child.abort()
+
+    let raw_stderr = std.text.from_utf8_lossy(stderr_buf.view_of()).trim()
+    match final_exit {
+        .Code { code: 0u8 } => BoundedSubprocessOutput {
+            stdout: std.bytes.Bytes.into_vec(move stdout_buf),
+            stderr: zonda.secrets.redact_secrets_in_text(raw_stderr, req.redactions),
+            exit_code: 0,
+        },
+        .Code { code } => {
+            let redacted = zonda.secrets.redact_secrets_in_text(raw_stderr, req.redactions)
+            fail .ToolFailed {
+                tool_id: req.tool_id.clone(),
+                exit_code: .Some(code.to_i32()),
+                signal: .None,
+                stderr: move redacted,
+            }
+        },
+        .Signal { number } => {
+            let redacted = zonda.secrets.redact_secrets_in_text(raw_stderr, req.redactions)
+            fail .ToolFailed {
+                tool_id: req.tool_id.clone(),
+                exit_code: .None,
+                signal: .Some(number),
+                stderr: move redacted,
+            }
+        },
+        .Unknown => {
+            let redacted = zonda.secrets.redact_secrets_in_text(raw_stderr, req.redactions)
+            fail .ToolFailed {
+                tool_id: req.tool_id.clone(),
+                exit_code: .None,
+                signal: .None,
+                stderr: move redacted,
+            }
+        },
+    }
+}
+
+priv fn append_bounded_stderr(mut buf: std.bytes.Bytes, chunk: [u8]) {
+    if buf.len() >= MAX_STDERR_CAPTURE_BYTES { return () }
+    let remaining = MAX_STDERR_CAPTURE_BYTES - buf.len()
+    let take = if chunk.len() < remaining { chunk.len() } else { remaining }
+    if take > 0 {
+        buf.push_bytes(chunk[..take])
+    }
+}
+
+/// Builds a sanitized `KEY=VALUE` environment vector for child execution from a pre-captured
+/// environment policy and explicit overrides (pure — does not touch `std.sys.Env`).
+pub fn build_sanitized_env(
+    policy: EnvPolicy,
+    overrides: Map<str, str>,
+) -> Vec<str> fails { RunToolError } {
+    let merged: Map<str, str> = Map.new()
+
+    if policy is .InheritSanitized(host_env) {
+        let host_keys = host_env.keys_view()
+        for k in host_keys {
+            if k.is_empty() || k.contains("=") || zonda.doc.contains_nul(k) {
+                continue
+            }
+            if is_stripped_inherited_env_key(k) {
+                continue
+            }
+            let .Some(v) = host_env.get_view(k) else { continue }
+            if zonda.doc.contains_nul(v) {
+                continue
+            }
+            merged.insert(k.clone(), v.to_owned())
+        }
+    }
+
+    let override_keys = overrides.keys_view()
+    for k in override_keys {
+        if k.is_empty() || k.contains("=") || zonda.doc.contains_nul(k) {
+            fail .InvalidRequest { reason: "invalid environment variable name" }
+        }
+        let .Some(v) = overrides.get_view(k) else { continue }
+        if zonda.doc.contains_nul(v) {
+            fail .InvalidRequest { reason: "environment variable value cannot contain NUL bytes" }
+        }
+        merged.insert(k.clone(), v.to_owned())
+    }
+
+    let sorted = zonda.doc.sorted_keys(merged)
+    let out: Vec<str> = Vec.with_capacity(sorted.len())
+    for k in sorted {
+        let .Some(v) = merged.get_view(k) else { continue }
+        out.push("$k=$v")
+    }
+    out
+}
+
+/// Dangerous dynamic-linker and shell-hook variables stripped from inherited child environments.
+priv fn is_stripped_inherited_env_key(key: str) -> bool {
+    match key {
+        "LD_PRELOAD" | "LD_AUDIT" | "LD_DEBUG" | "LD_DYNAMIC_WEAK" | "LD_ORIGIN_PATH"
+        | "DYLD_INSERT_LIBRARIES" | "DYLD_FORCE_FLAT_NAMESPACE" | "DYLD_LIBRARY_PATH"
+        | "BASH_ENV" | "ENV" | "CDPATH" | "IFS" | "GLOBIGNORE" => true,
+        _ => false,
+    }
+}

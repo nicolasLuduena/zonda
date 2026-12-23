@@ -1,9 +1,616 @@
-// Command family stub for E2: static layers and shape layers.
+// Static layer and static shape layer command execution (Wave 3 E2),
+// ported from `crates/zonda-engine/src/bus.rs`.
 namespace zonda.engine
 
+/// Finds `(page_index, page)` inside a static `Composition` without mutating `project`.
+pub fn find_static_page(
+    project: zonda.doc.Project,
+    composition_id: str,
+    page_id: str,
+) -> (u64, zonda.doc.Page) fails { EngineError } {
+    let .Some(comp) = project.compositions.lookup(composition_id) else {
+        fail .NotFound { kind: "composition", id: composition_id.clone() }
+    }
+    let pages = match comp.body {
+        .Static { pages } => pages,
+        .Timed { .. } => fail .Doc(.InvalidField {
+            field: "composition_id",
+            reason: "page commands require a static composition",
+        }),
+    }
+    for i in 0..pages.len() {
+        if pages[i].id == page_id {
+            return (i, pages[i].clone())
+        }
+    }
+    fail .NotFound { kind: "page", id: page_id.clone() }
+}
+
+/// Replaces the `Page` at `page_idx` inside an existing static `Composition` in `project`.
+pub fn replace_static_page(
+    mut project: zonda.doc.Project,
+    composition_id: str,
+    page_idx: u64,
+    move updated_page: zonda.doc.Page,
+) fails { EngineError } {
+    let .Some(comp) = project.compositions.lookup(composition_id) else {
+        fail .NotFound { kind: "composition", id: composition_id.clone() }
+    }
+    let pages = match comp.body {
+        .Static { pages } => pages,
+        .Timed { .. } => fail .Doc(.InvalidField {
+            field: "composition_id",
+            reason: "page commands require a static composition",
+        }),
+    }
+    let next_pages: Vec<zonda.doc.Page> = Vec.with_capacity(pages.len())
+    for i in 0..pages.len() {
+        if i == page_idx {
+            next_pages.push(updated_page.clone())
+        } else {
+            next_pages.push(pages[i].clone())
+        }
+    }
+    let updated_comp = zonda.doc.Composition {
+        id: comp.id,
+        name: comp.name,
+        body: zonda.doc.CompositionKind.Static { pages: move next_pages },
+    }
+    project.compositions.insert(composition_id.clone(), move updated_comp)
+}
+
+/// Finds the index of `layer_id` inside `page.layers`.
+pub fn find_layer_index(page: zonda.doc.Page, layer_id: str) -> u64 fails { EngineError } {
+    for i in 0..page.layers.len() {
+        if page.layers[i].id == layer_id {
+            return i
+        }
+    }
+    fail .NotFound { kind: "layer", id: layer_id.clone() }
+}
+
+/// Inserts `layer` at `index` (`0 <= index <= layers.len()`), preserving order.
+pub fn insert_layer_at(
+    layers: Vec<zonda.doc.Layer>,
+    index: u64,
+    move layer: zonda.doc.Layer,
+) -> Vec<zonda.doc.Layer> {
+    let out: Vec<zonda.doc.Layer> = Vec.with_capacity(layers.len() + 1)
+    for i in 0..index {
+        out.push(layers[i].clone())
+    }
+    out.push(move layer)
+    for i in index..layers.len() {
+        out.push(layers[i].clone())
+    }
+    out
+}
+
+/// Removes the layer at `index` (`index < layers.len()`), returning `(removed, remaining)`.
+pub fn remove_layer_at(
+    layers: Vec<zonda.doc.Layer>,
+    index: u64,
+) -> (zonda.doc.Layer, Vec<zonda.doc.Layer>) {
+    let removed = layers[index].clone()
+    let out: Vec<zonda.doc.Layer> = Vec.with_capacity(layers.len() - 1)
+    for i in 0..layers.len() {
+        if i != index {
+            out.push(layers[i].clone())
+        }
+    }
+    (move removed, move out)
+}
+
+/// Replaces the layer at `index` (`index < layers.len()`) with `updated_layer`.
+pub fn replace_layer_at(
+    layers: Vec<zonda.doc.Layer>,
+    index: u64,
+    move updated_layer: zonda.doc.Layer,
+) -> Vec<zonda.doc.Layer> {
+    let out: Vec<zonda.doc.Layer> = Vec.with_capacity(layers.len())
+    for i in 0..index {
+        out.push(layers[i].clone())
+    }
+    out.push(move updated_layer)
+    for i in index + 1..layers.len() {
+        out.push(layers[i].clone())
+    }
+    out
+}
+
+/// Moves the layer at `from_index` to `to_index` (matching Rust `Vec::remove` then `Vec::insert`).
+pub fn reorder_layer_vec(
+    layers: Vec<zonda.doc.Layer>,
+    from_index: u64,
+    to_index: u64,
+) -> Vec<zonda.doc.Layer> {
+    let (moved, without) = remove_layer_at(layers, from_index)
+    insert_layer_at(without, to_index, move moved)
+}
+
+/// Prunes all `LayerVariableBinding` entries targeting `(composition_id, page_id, layer_id)`.
+pub fn prune_layer_variable_bindings(
+    mut project: zonda.doc.Project,
+    composition_id: str,
+    page_id: str,
+    layer_id: str,
+) {
+    let kept: Vec<zonda.doc.LayerVariableBinding> = Vec.with_capacity(project.variable_bindings.len())
+    for binding in project.variable_bindings {
+        let matches = binding.composition_id == composition_id
+            && binding.page_id == page_id
+            && binding.layer_id == layer_id
+        if !matches {
+            kept.push(binding.clone())
+        }
+    }
+    project.variable_bindings = move kept
+}
+
+/// Applies optional geometry/fill/stroke/corner_radius patches to a `ShapeLayer`,
+/// matching `crates/zonda-engine/src/bus.rs:apply_shape_patch`.
+pub fn apply_shape_patch(
+    shape: zonda.doc.ShapeLayer,
+    geometry: Option<zonda.doc.ShapeGeometry>,
+    fill: Option<zonda.doc.ShapeFill>,
+    stroke: Option<zonda.proto.ShapeStrokeUpdate>,
+    corner_radius: Option<f32>,
+) -> zonda.doc.ShapeLayer fails { EngineError } {
+    let next_geometry = match geometry {
+        .Some(geom) => geom,
+        .None => shape.geometry,
+    }
+    let next_fill = match fill {
+        .Some(f) => f.clone(),
+        .None => shape.fill.clone(),
+    }
+    let next_stroke: Option<zonda.doc.ShapeStroke> = match stroke {
+        .Some(.Set { stroke: next_s }) => .Some(next_s),
+        .Some(.Clear) => .None,
+        .None => shape.stroke,
+    }
+    let final_geometry = match corner_radius {
+        .Some(radius) => match next_geometry {
+            .Rect { width, height, .. } => zonda.doc.ShapeGeometry.Rect {
+                width,
+                height,
+                corner_radius: radius,
+            },
+            .Ellipse { .. } | .Line { .. } => fail .Doc(.InvalidField {
+                field: "command.corner_radius",
+                reason: "corner_radius applies only to rect shapes",
+            }),
+        },
+        .None => next_geometry,
+    }
+    zonda.doc.ShapeLayer {
+        geometry: final_geometry,
+        fill: move next_fill,
+        stroke: next_stroke,
+    }
+}
+
+priv fn page_with_layers(page: zonda.doc.Page, move layers: Vec<zonda.doc.Layer>) -> zonda.doc.Page {
+    zonda.doc.Page {
+        id: page.id.clone(),
+        name: page.name.clone(),
+        width: page.width,
+        height: page.height,
+        background: page.background,
+        layers: move layers,
+    }
+}
+
+priv fn has_layer_id(page: zonda.doc.Page, layer_id: str) -> bool {
+    for existing in page.layers {
+        if existing.id == layer_id {
+            return true
+        }
+    }
+    false
+}
+
+/// Executes E2 static layer and shape layer commands against `project`, returning `(forward, inverse)`.
 pub fn apply_layers_command(
-    mut _project: zonda.doc.Project,
+    mut project: zonda.doc.Project,
     cmd: zonda.proto.Command,
 ) -> (zonda.proto.DiffOp, zonda.proto.DiffOp) fails { EngineError } {
-    fail .Unsupported { reason: "command `${cmd.tag_name()}` is not yet supported" }
+    try { cmd.validate()? } catch { e => fail .Proto(e) }
+
+    match cmd {
+        .AddLayer {
+            composition_id,
+            page_id,
+            layer,
+            index,
+        } => {
+            try { layer.validate(project.media)? } catch { e => fail .Doc(e) }
+            let (page_idx, page) = find_static_page(project, composition_id, page_id)?
+            if has_layer_id(page, layer.id) {
+                fail .DuplicateId { kind: "layer", id: layer.id.clone() }
+            }
+            let len = page.layers.len()
+            let insert_idx = match index {
+                .Some(idx) => {
+                    if idx > len {
+                        fail .IndexOutOfBounds { index: idx, len }
+                    }
+                    idx
+                },
+                .None => len,
+            }
+            let layer_id = layer.id.clone()
+            let next_layers = insert_layer_at(page.layers, insert_idx, layer.clone())
+            replace_static_page(mut project, composition_id, page_idx, page_with_layers(page, move next_layers))?
+            let fwd = zonda.proto.DiffOp.LayerAdded {
+                composition_id: composition_id.clone(),
+                page_id: page_id.clone(),
+                index: insert_idx,
+                layer: layer.clone(),
+            }
+            let inv = zonda.proto.DiffOp.LayerRemoved {
+                composition_id: composition_id.clone(),
+                page_id: page_id.clone(),
+                index: insert_idx,
+                layer_id: move layer_id,
+            }
+            (move fwd, move inv)
+        },
+        .TransformLayer {
+            composition_id,
+            page_id,
+            layer_id,
+            transform,
+        } => {
+            try { transform.validate()? } catch { e => fail .Doc(e) }
+            let (page_idx, page) = find_static_page(project, composition_id, page_id)?
+            let layer_idx = find_layer_index(page, layer_id)?
+            let layer = page.layers[layer_idx].clone()
+            if layer.locked {
+                fail .LayerLocked { layer_id: layer_id.clone() }
+            }
+            let old_transform = layer.transform
+            let updated_layer = zonda.doc.Layer {
+                id: layer.id,
+                name: layer.name,
+                visible: layer.visible,
+                locked: layer.locked,
+                opacity: layer.opacity,
+                transform,
+                content: layer.content,
+            }
+            let next_layers = replace_layer_at(page.layers, layer_idx, move updated_layer)
+            replace_static_page(mut project, composition_id, page_idx, page_with_layers(page, move next_layers))?
+            let fwd = zonda.proto.DiffOp.LayerTransformed {
+                composition_id: composition_id.clone(),
+                page_id: page_id.clone(),
+                layer_id: layer_id.clone(),
+                old_transform,
+                new_transform: transform,
+            }
+            let inv = zonda.proto.DiffOp.LayerTransformed {
+                composition_id: composition_id.clone(),
+                page_id: page_id.clone(),
+                layer_id: layer_id.clone(),
+                old_transform: transform,
+                new_transform: old_transform,
+            }
+            (move fwd, move inv)
+        },
+        .ReorderLayer {
+            composition_id,
+            page_id,
+            layer_id,
+            to_index,
+        } => {
+            let (page_idx, page) = find_static_page(project, composition_id, page_id)?
+            let from_index = find_layer_index(page, layer_id)?
+            let len = page.layers.len()
+            if to_index >= len {
+                fail .IndexOutOfBounds { index: to_index, len }
+            }
+            if page.layers[from_index].locked {
+                fail .LayerLocked { layer_id: layer_id.clone() }
+            }
+            let next_layers = reorder_layer_vec(page.layers, from_index, to_index)
+            replace_static_page(mut project, composition_id, page_idx, page_with_layers(page, move next_layers))?
+            let fwd = zonda.proto.DiffOp.LayerReordered {
+                composition_id: composition_id.clone(),
+                page_id: page_id.clone(),
+                layer_id: layer_id.clone(),
+                from_index,
+                to_index,
+            }
+            let inv = zonda.proto.DiffOp.LayerReordered {
+                composition_id: composition_id.clone(),
+                page_id: page_id.clone(),
+                layer_id: layer_id.clone(),
+                from_index: to_index,
+                to_index: from_index,
+            }
+            (move fwd, move inv)
+        },
+        .SetLayerVisibility {
+            composition_id,
+            page_id,
+            layer_id,
+            visible,
+        } => {
+            let (page_idx, page) = find_static_page(project, composition_id, page_id)?
+            let layer_idx = find_layer_index(page, layer_id)?
+            let layer = page.layers[layer_idx].clone()
+            let old_visible = layer.visible
+            let updated_layer = zonda.doc.Layer {
+                id: layer.id,
+                name: layer.name,
+                visible,
+                locked: layer.locked,
+                opacity: layer.opacity,
+                transform: layer.transform,
+                content: layer.content,
+            }
+            let next_layers = replace_layer_at(page.layers, layer_idx, move updated_layer)
+            replace_static_page(mut project, composition_id, page_idx, page_with_layers(page, move next_layers))?
+            let fwd = zonda.proto.DiffOp.LayerVisibilityChanged {
+                composition_id: composition_id.clone(),
+                page_id: page_id.clone(),
+                layer_id: layer_id.clone(),
+                old_visible,
+                new_visible: visible,
+            }
+            let inv = zonda.proto.DiffOp.LayerVisibilityChanged {
+                composition_id: composition_id.clone(),
+                page_id: page_id.clone(),
+                layer_id: layer_id.clone(),
+                old_visible: visible,
+                new_visible: old_visible,
+            }
+            (move fwd, move inv)
+        },
+        .SetLayerLock {
+            composition_id,
+            page_id,
+            layer_id,
+            locked,
+        } => {
+            let (page_idx, page) = find_static_page(project, composition_id, page_id)?
+            let layer_idx = find_layer_index(page, layer_id)?
+            let layer = page.layers[layer_idx].clone()
+            let old_locked = layer.locked
+            let updated_layer = zonda.doc.Layer {
+                id: layer.id,
+                name: layer.name,
+                visible: layer.visible,
+                locked,
+                opacity: layer.opacity,
+                transform: layer.transform,
+                content: layer.content,
+            }
+            let next_layers = replace_layer_at(page.layers, layer_idx, move updated_layer)
+            replace_static_page(mut project, composition_id, page_idx, page_with_layers(page, move next_layers))?
+            let fwd = zonda.proto.DiffOp.LayerLockChanged {
+                composition_id: composition_id.clone(),
+                page_id: page_id.clone(),
+                layer_id: layer_id.clone(),
+                old_locked,
+                new_locked: locked,
+            }
+            let inv = zonda.proto.DiffOp.LayerLockChanged {
+                composition_id: composition_id.clone(),
+                page_id: page_id.clone(),
+                layer_id: layer_id.clone(),
+                old_locked: locked,
+                new_locked: old_locked,
+            }
+            (move fwd, move inv)
+        },
+        .UpdateLayer {
+            composition_id,
+            page_id,
+            layer_id,
+            name,
+            opacity,
+            transform,
+            content,
+        } => {
+            let (page_idx, page) = find_static_page(project, composition_id, page_id)?
+            let layer_idx = find_layer_index(page, layer_id)?
+            let old_layer = page.layers[layer_idx].clone()
+            if old_layer.locked {
+                fail .LayerLocked { layer_id: layer_id.clone() }
+            }
+            let new_layer = zonda.doc.Layer {
+                id: old_layer.id.clone(),
+                name: match name {
+                    .Some(n) => n.clone(),
+                    .None => old_layer.name.clone(),
+                },
+                visible: old_layer.visible,
+                locked: old_layer.locked,
+                opacity: match opacity {
+                    .Some(op) => op,
+                    .None => old_layer.opacity,
+                },
+                transform: match transform {
+                    .Some(tr) => tr,
+                    .None => old_layer.transform,
+                },
+                content: match content {
+                    .Some(c) => c.clone(),
+                    .None => old_layer.content.clone(),
+                },
+            }
+            try { new_layer.validate(project.media)? } catch { e => fail .Doc(e) }
+            let next_layers = replace_layer_at(page.layers, layer_idx, new_layer.clone())
+            replace_static_page(mut project, composition_id, page_idx, page_with_layers(page, move next_layers))?
+            let fwd = zonda.proto.DiffOp.LayerUpdated {
+                composition_id: composition_id.clone(),
+                page_id: page_id.clone(),
+                layer_id: layer_id.clone(),
+                old_layer: old_layer.clone(),
+                new_layer: new_layer.clone(),
+            }
+            let inv = zonda.proto.DiffOp.LayerUpdated {
+                composition_id: composition_id.clone(),
+                page_id: page_id.clone(),
+                layer_id: layer_id.clone(),
+                old_layer: move new_layer,
+                new_layer: move old_layer,
+            }
+            (move fwd, move inv)
+        },
+        .RemoveLayer {
+            composition_id,
+            page_id,
+            layer_id,
+        } => {
+            let (page_idx, page) = find_static_page(project, composition_id, page_id)?
+            let index = find_layer_index(page, layer_id)?
+            if page.layers[index].locked {
+                fail .LayerLocked { layer_id: layer_id.clone() }
+            }
+            let has_pruned_bindings = for binding in project.variable_bindings {
+                if binding.composition_id == composition_id
+                    && binding.page_id == page_id
+                    && binding.layer_id == layer_id
+                {
+                    break true
+                }
+            } else {
+                false
+            }
+            let before: Option<zonda.doc.Project> = if has_pruned_bindings {
+                .Some(project.clone())
+            } else {
+                .None
+            }
+            let (removed_layer, next_layers) = remove_layer_at(page.layers, index)
+            replace_static_page(mut project, composition_id, page_idx, page_with_layers(page, move next_layers))?
+            let inverse = match before {
+                .Some(prev_project) => {
+                    prune_layer_variable_bindings(mut project, composition_id, page_id, layer_id)
+                    let after = project.clone()
+                    zonda.proto.DiffOp.DocumentReplaced {
+                        previous: move after,
+                        next: move prev_project,
+                        previous_copy_docs: Map.new(),
+                        next_copy_docs: Map.new(),
+                    }
+                },
+                .None => zonda.proto.DiffOp.LayerAdded {
+                    composition_id: composition_id.clone(),
+                    page_id: page_id.clone(),
+                    index,
+                    layer: move removed_layer,
+                },
+            }
+            let fwd = zonda.proto.DiffOp.LayerRemoved {
+                composition_id: composition_id.clone(),
+                page_id: page_id.clone(),
+                index,
+                layer_id: layer_id.clone(),
+            }
+            (move fwd, move inverse)
+        },
+        .AddShapeLayer {
+            composition_id,
+            page_id,
+            layer_id,
+            name,
+            visible,
+            locked,
+            opacity,
+            transform,
+            shape,
+            index,
+        } => {
+            let layer = zonda.doc.Layer {
+                id: layer_id.clone(),
+                name: name.clone(),
+                visible,
+                locked,
+                opacity,
+                transform,
+                content: zonda.doc.LayerKind.Shape(shape.clone()),
+            }
+            try { layer.validate(project.media)? } catch { e => fail .Doc(e) }
+            let (page_idx, page) = find_static_page(project, composition_id, page_id)?
+            if has_layer_id(page, layer.id) {
+                fail .DuplicateId { kind: "layer", id: layer.id.clone() }
+            }
+            let len = page.layers.len()
+            let insert_at = match index {
+                .Some(i) if i <= len => i,
+                .Some(i) => fail .IndexOutOfBounds { index: i, len },
+                .None => len,
+            }
+            let next_layers = insert_layer_at(page.layers, insert_at, layer.clone())
+            replace_static_page(mut project, composition_id, page_idx, page_with_layers(page, move next_layers))?
+            let fwd = zonda.proto.DiffOp.LayerAdded {
+                composition_id: composition_id.clone(),
+                page_id: page_id.clone(),
+                index: insert_at,
+                layer: move layer,
+            }
+            let inv = zonda.proto.DiffOp.LayerRemoved {
+                composition_id: composition_id.clone(),
+                page_id: page_id.clone(),
+                index: insert_at,
+                layer_id: layer_id.clone(),
+            }
+            (move fwd, move inv)
+        },
+        .UpdateShapeLayer {
+            composition_id,
+            page_id,
+            layer_id,
+            geometry,
+            fill,
+            stroke,
+            corner_radius,
+        } => {
+            let (page_idx, page) = find_static_page(project, composition_id, page_id)?
+            let layer_idx = find_layer_index(page, layer_id)?
+            let old_layer = page.layers[layer_idx].clone()
+            if old_layer.locked {
+                fail .LayerLocked { layer_id: layer_id.clone() }
+            }
+            let old_shape = match old_layer.content {
+                .Shape(sh) => sh.clone(),
+                .Image { .. } | .Text { .. } => fail .Doc(.InvalidField {
+                    field: "command.layer_id",
+                    reason: "update_shape_layer requires a Shape layer target",
+                }),
+            }
+            let patched_shape = apply_shape_patch(old_shape, geometry, fill, stroke, corner_radius)?
+            let new_layer = zonda.doc.Layer {
+                id: old_layer.id.clone(),
+                name: old_layer.name.clone(),
+                visible: old_layer.visible,
+                locked: old_layer.locked,
+                opacity: old_layer.opacity,
+                transform: old_layer.transform,
+                content: zonda.doc.LayerKind.Shape(move patched_shape),
+            }
+            try { new_layer.validate(project.media)? } catch { e => fail .Doc(e) }
+            let next_layers = replace_layer_at(page.layers, layer_idx, new_layer.clone())
+            replace_static_page(mut project, composition_id, page_idx, page_with_layers(page, move next_layers))?
+            let fwd = zonda.proto.DiffOp.LayerUpdated {
+                composition_id: composition_id.clone(),
+                page_id: page_id.clone(),
+                layer_id: layer_id.clone(),
+                old_layer: old_layer.clone(),
+                new_layer: new_layer.clone(),
+            }
+            let inv = zonda.proto.DiffOp.LayerUpdated {
+                composition_id: composition_id.clone(),
+                page_id: page_id.clone(),
+                layer_id: layer_id.clone(),
+                old_layer: move new_layer,
+                new_layer: move old_layer,
+            }
+            (move fwd, move inv)
+        },
+        _ => fail .Unsupported { reason: "command `${cmd.tag_name()}` is not yet supported" },
+    }
 }

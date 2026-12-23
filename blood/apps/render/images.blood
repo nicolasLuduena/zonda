@@ -254,6 +254,9 @@ pub fn resolve_export_target_path(project_dir: str, output_path: str) -> str nee
                         if st.kind is .Dir {
                             fail RenderError.Io { path: existing, message: "export target path is a directory" }
                         }
+                        if !(st.kind is .File) {
+                            fail RenderError.Io { path: existing, message: "export target path is not a regular file" }
+                        }
                     }
                     current = existing
                 },
@@ -507,20 +510,10 @@ pub fn decode_image_bytes_bounded(bytes: [u8]) -> RgbaImageBuffer fails { Render
     RgbaImageBuffer.new(decoded.w, decoded.h, move decoded.pixels)?
 }
 
-/// Deterministically encodes a straight RGBA8 buffer into PNG bytes.
+/// Deterministically encodes a straight RGBA8 buffer into RGBA8 (color type 6) PNG bytes
+/// via `zonda.picture.encode_png_bytes`.
 pub fn encode_png_bytes(img: RgbaImageBuffer) -> Vec<u8> fails { RenderError } {
-    if img.width == 0u32 || img.height == 0u32 || img.width > MAX_CANVAS_DIMENSION || img.height > MAX_CANVAS_DIMENSION {
-        fail RenderError.InvalidDimensions { width: img.width, height: img.height }
-    }
-    let expected = img.width.to_u64() * img.height.to_u64() * 4u64
-    if img.pixels.len() != expected {
-        fail RenderError.InvalidBufferLength { expected, actual: img.pixels.len() }
-    }
-    let copy: Vec<u8> = Vec.with_capacity_u8(img.pixels.len())
-    copy.push_bytes(img.pixels.view_of())
-    try {
-        image.png_encode(image.Image { w: img.width, h: img.height, pixels: move copy })?
-    } catch { _ => fail RenderError.ImageEncode { message: "PNG encoding failed" } }
+    encode_png_rgba8_bytes(img)?
 }
 
 /// Converts an IEEE-754 binary16 (half-float) bit pattern into `f32`, matching `image_io.rs`.
@@ -684,4 +677,137 @@ test "is_cut_off_jpeg detects truncation and ignores embedded thumbnails" {
     assert is_cut_off_jpeg(cut)
     let png_sig: [u8; 4] = [0x89u8, 'P', 'N', 'G']
     assert !is_cut_off_jpeg(png_sig)
+}
+
+test "encode_png_bytes emits RGBA8 color type 6 even for opaque images" {
+    let opaque = RgbaImageBuffer.new(2u32, 2u32, [
+        255u8, 0u8, 0u8, 255u8,
+        0u8, 255u8, 0u8, 255u8,
+        0u8, 0u8, 255u8, 255u8,
+        255u8, 255u8, 255u8, 255u8,
+    ])?
+    let bytes = encode_png_bytes(opaque)?
+    assert bytes.len() >= 26u64 && bytes[25] == 6u8
+}
+
+/// Virtual Fs layer returning `FileKind.Other` (FIFO/socket/device) for a named leaf path so
+/// `resolve_export_target_path` can be unit-tested on non-regular leaves without `.Proc` cap.
+priv layer NonRegularExportLeafFs(fifo_path: str, regular_path: str): std.sys.Fs {
+    fn read(path: str) -> Vec<u8> fails { std.sys.IoError } { fail std.sys.io(.Invalid, path) }
+    fn read_into(path: str, mut _into: std.bytes.Bytes) fails { std.sys.IoError } { fail std.sys.io(.Invalid, path) }
+    fn read_text(path: str) -> str fails { std.sys.IoError, std.Malformed } { fail std.sys.io(.Invalid, path) }
+    fn write(path: str, _bytes: Vec<u8>) fails { std.sys.IoError } { fail std.sys.io(.Invalid, path) }
+    fn list(dir: str) -> Vec<std.sys.DirEntry> fails { std.sys.IoError } { fail std.sys.io(.Invalid, dir) }
+    fn list_lossless(dir: str) -> std.os.DirListing fails { std.sys.IoError } { fail std.sys.io(.Invalid, dir) }
+    fn stat(path: str) -> std.sys.Stat fails { std.sys.IoError } {
+        if path == fifo_path {
+            return std.sys.Stat { kind: .Other, len: 0, modified: std.time.Timestamp { ns: 0 }, inode: 2, mode: 0o10600u16 }
+        }
+        if path == regular_path {
+            return std.sys.Stat { kind: .File, len: 0, modified: std.time.Timestamp { ns: 0 }, inode: 3, mode: 0o100644u16 }
+        }
+        if path == "/proj" || path == "/proj/exports" {
+            return std.sys.Stat { kind: .Dir, len: 0, modified: std.time.Timestamp { ns: 0 }, inode: 1, mode: 0o40700u16 }
+        }
+        fail std.sys.io(.NotFound, path)
+    }
+    fn stat_fd(_fd: std.os.Fd) -> std.sys.Stat fails { std.sys.IoError } {
+        std.sys.Stat { kind: .Other, len: 0, modified: std.time.Timestamp { ns: 0 }, inode: 2, mode: 0o10600u16 }
+    }
+    fn remove(path: str) fails { std.sys.IoError } { fail std.sys.io(.Invalid, path) }
+    fn rename(r#from: str, _to: str) fails { std.sys.IoError } { fail std.sys.io(.Invalid, r#from) }
+    fn create_dir_mode(path: str, _mode: u32) fails { std.sys.IoError } { fail std.sys.io(.Invalid, path) }
+    fn read_link(path: str) -> str fails { std.sys.IoError } { fail std.sys.io(.Invalid, path) }
+    fn resolve(path: str) -> str fails { std.sys.IoError } { path.clone() }
+    fn exists(path: str) -> bool fails { std.sys.IoError } {
+        path == "/proj" || path == "/proj/exports" || path == fifo_path || path == regular_path
+    }
+    fn make_dir_all(path: str) fails { std.sys.IoError } { fail std.sys.io(.Invalid, path) }
+    fn remove_tree(path: str) fails { std.sys.IoError } { fail std.sys.io(.Invalid, path) }
+    fn open(path: str, _how: std.sys.OpenHow) -> std.os.Fd fails { std.sys.IoError } { fail std.sys.io(.Invalid, path) }
+    fn read_some(_fd: std.os.Fd, mut _into: std.bytes.Bytes) -> u64 fails { std.sys.IoError } { fail std.sys.io(.Invalid, "") }
+    fn write_all(_fd: std.os.Fd, _bytes: [u8]) fails { std.sys.IoError } { fail std.sys.io(.Invalid, "") }
+    fn sync(_fd: std.os.Fd, _how: std.os.SyncMode) fails { std.sys.IoError } { fail std.sys.io(.Invalid, "") }
+    fn lock(_fd: std.os.Fd, _how: std.os.FlockMode) fails { std.sys.IoError } { fail std.sys.io(.Invalid, "") }
+    fn size(_fd: std.os.Fd) -> u64 fails { std.sys.IoError } { 0 }
+    fn read_at(_fd: std.os.Fd, _at: u64, _len: u64, mut _into: std.bytes.Bytes) -> u64 fails { std.sys.IoError } { fail std.sys.io(.Invalid, "") }
+    fn write_at(_fd: std.os.Fd, _at: u64, _bytes: [u8]) -> u64 fails { std.sys.IoError } { fail std.sys.io(.Invalid, "") }
+    fn truncate(_fd: std.os.Fd, _len: u64) fails { std.sys.IoError } { fail std.sys.io(.Invalid, "") }
+    fn temp_seed(_leaf: str) -> (i32, u64) { (1i32, 0u64) }
+    fn copy_file_with(r#from: str, _to: str, _opts: std.sys.CopyOptions) -> u64 fails { std.sys.IoError } { fail std.sys.io(.Invalid, r#from) }
+    fn native_fd(_fd: std.os.Fd) -> Option<std.sys.NativeFileFd> { .None }
+    fn allow_native_child_mutations(_dir: std.os.Fd) -> bool { false }
+    fn close(move fd: std.os.Fd) fails { std.sys.IoError } { let _ = std.os.into_raw(move fd) }
+    fn open_mode_os(path: std.path.OsPath, _how: std.sys.OpenHow, _mode: u32) -> std.os.Fd fails { std.sys.IoError } { fail std.sys.io(.Invalid, path.display_safe()) }
+    fn read_into_os(path: std.path.OsPath, mut _into: std.bytes.Bytes) fails { std.sys.IoError } { fail std.sys.io(.Invalid, path.display_safe()) }
+    fn write_os(path: std.path.OsPath, _bytes: Vec<u8>) fails { std.sys.IoError } { fail std.sys.io(.Invalid, path.display_safe()) }
+    fn stat_os(path: std.path.OsPath) -> std.sys.Stat fails { std.sys.IoError } {
+        let p = path.display_safe()
+        if p == fifo_path {
+            return std.sys.Stat { kind: .Other, len: 0, modified: std.time.Timestamp { ns: 0 }, inode: 2, mode: 0o10600u16 }
+        }
+        if p == regular_path {
+            return std.sys.Stat { kind: .File, len: 0, modified: std.time.Timestamp { ns: 0 }, inode: 3, mode: 0o100644u16 }
+        }
+        if p == "/proj" || p == "/proj/exports" {
+            return std.sys.Stat { kind: .Dir, len: 0, modified: std.time.Timestamp { ns: 0 }, inode: 1, mode: 0o40700u16 }
+        }
+        fail std.sys.io(.NotFound, p)
+    }
+    fn stat_follow_os(path: std.path.OsPath) -> std.sys.Stat fails { std.sys.IoError } {
+        let p = path.display_safe()
+        if p == fifo_path {
+            return std.sys.Stat { kind: .Other, len: 0, modified: std.time.Timestamp { ns: 0 }, inode: 2, mode: 0o10600u16 }
+        }
+        if p == regular_path {
+            return std.sys.Stat { kind: .File, len: 0, modified: std.time.Timestamp { ns: 0 }, inode: 3, mode: 0o100644u16 }
+        }
+        if p == "/proj" || p == "/proj/exports" {
+            return std.sys.Stat { kind: .Dir, len: 0, modified: std.time.Timestamp { ns: 0 }, inode: 1, mode: 0o40700u16 }
+        }
+        fail std.sys.io(.NotFound, p)
+    }
+    fn exists_os(path: std.path.OsPath) -> bool fails { std.sys.IoError } {
+        let p = path.display_safe()
+        p == "/proj" || p == "/proj/exports" || p == fifo_path || p == regular_path
+    }
+    fn remove_os(path: std.path.OsPath) fails { std.sys.IoError } { fail std.sys.io(.Invalid, path.display_safe()) }
+    fn rename_os(r#from: std.path.OsPath, _to: std.path.OsPath) fails { std.sys.IoError } { fail std.sys.io(.Invalid, r#from.display_safe()) }
+    fn link_os(r#from: std.path.OsPath, _to: std.path.OsPath) fails { std.sys.IoError } { fail std.sys.io(.Invalid, r#from.display_safe()) }
+    fn symlink(_target: str, link: str) fails { std.sys.IoError } { fail std.sys.io(.Invalid, link) }
+    fn create_dir_mode_os(path: std.path.OsPath, _mode: u32) fails { std.sys.IoError } { fail std.sys.io(.Invalid, path.display_safe()) }
+    fn sync_dir_os(dir: std.path.OsPath) fails { std.sys.IoError } { fail std.sys.io(.Invalid, dir.display_safe()) }
+    fn mmap_ro_os(path: std.path.OsPath) -> std.ReadMap fails { std.sys.IoError } { fail std.sys.io(.Invalid, path.display_safe()) }
+    fn mmap_ro_fd(_fd: std.os.Fd) -> std.ReadMap fails { std.sys.IoError } { fail std.sys.io(.Invalid, "") }
+    fn mmap_shm_ro_fd(_fd: std.os.Fd) -> std.SharedReadMap fails { std.sys.IoError } { fail std.sys.io(.Invalid, "") }
+    fn read_some_max(_fd: std.os.Fd, mut _into: std.bytes.Bytes, _max_bytes: u64) -> u64 fails { std.sys.IoError } { fail std.sys.io(.Invalid, "") }
+    fn exchange(r#from: str, _to: str) fails { std.sys.IoError } { fail std.sys.io(.Invalid, r#from) }
+    fn set_times(path: str, _atime: std.sys.FileTime, _mtime: std.sys.FileTime) fails { std.sys.IoError } { fail std.sys.io(.Invalid, path) }
+    fn set_times_nofollow(path: str, _atime: std.sys.FileTime, _mtime: std.sys.FileTime) fails { std.sys.IoError } { fail std.sys.io(.Invalid, path) }
+    fn set_times_fd(_fd: std.os.Fd, _atime: std.sys.FileTime, _mtime: std.sys.FileTime) fails { std.sys.IoError } { fail std.sys.io(.Invalid, "") }
+}
+
+test "resolve_export_target_path rejects existing non-regular and directory leaves up front" {
+    provide { NonRegularExportLeafFs("/proj/exports/carousel-page-02.png", "/proj/exports/existing.png") } {
+        let non_reg = try resolve_export_target_path("/proj", "carousel-page-02.png")
+        assert non_reg is .Err(RenderError.Io { message: "export target path is not a regular file", .. })
+
+        let reg = resolve_export_target_path("/proj", "existing.png")?
+        assert reg == "/proj/exports/existing.png"
+
+        let fresh = resolve_export_target_path("/proj", "carousel-page-01.png")?
+        assert fresh == "/proj/exports/carousel-page-01.png"
+    }
+
+    provide { std.sys.FsSys, std.sys.SystemFs, std.sys.SystemEnv } {
+        let dir = std.r#test.TempDir.with_prefix("r3_leaf_check")?
+        defer std.r#test.TempDir.close_quiet(move dir)
+        let project_dir = std.path.join(dir.path(), "proj")
+        let exports_dir = std.path.join(project_dir, "exports")
+        let dir_leaf = std.path.join(exports_dir, "dir-leaf.png")
+        std.sys.Fs.make_dir_all(dir_leaf)?
+
+        let dir_res = try resolve_export_target_path(project_dir, "dir-leaf.png")
+        assert dir_res is .Err(RenderError.Io { message: "export target path is a directory", .. })
+    }
 }

@@ -1,9 +1,202 @@
-// Command family stub for E6: Copy Docs.
+// E6: Copy Docs, ported from `crates/zonda-engine/src/bus.rs` (`apply_command` and
+// `validate_copy_docs_consistency`). The contents live beside the Project, keyed by their
+// `docs/...md` path; `store.blood` writes them to disk.
 namespace zonda.engine
 
 pub fn apply_copy_docs_command(
-    mut _project: zonda.doc.Project,
+    mut project: zonda.doc.Project,
+    mut copy_docs: Map<str, str>,
     cmd: zonda.proto.Command,
 ) -> (zonda.proto.DiffOp, zonda.proto.DiffOp) fails { EngineError } {
-    fail .Unsupported { reason: "command `${cmd.tag_name()}` is not yet supported" }
+    match cmd {
+        .CreateCopyDoc { deliverable_id, copy_doc, content } => {
+            apply_create_copy_doc(mut project, mut copy_docs, deliverable_id, copy_doc, content)?
+        },
+        .UpdateCopyDoc { deliverable_id, copy_doc_id, content } => {
+            apply_update_copy_doc(project, mut copy_docs, deliverable_id, copy_doc_id, content)?
+        },
+        .UpsertCopyDoc { path, content } => apply_upsert_copy_doc(mut copy_docs, path, content)?,
+        .DeleteCopyDoc { path } => apply_delete_copy_doc(project, mut copy_docs, path)?,
+        other => fail .Unsupported { reason: "command `${other.tag_name()}` is not a Copy Doc command" },
+    }
+}
+
+pub fn too_many_copy_docs() -> EngineError {
+    EngineError.Doc(.InvalidField {
+        field: "copy_docs",
+        reason: "project exceeds maximum allowed Copy Docs (256)",
+    })
+}
+
+/// True when any Deliverable has a Copy Doc at `path`.
+priv fn copy_doc_path_attached(project: zonda.doc.Project, path: str) -> bool {
+    for key in zonda.doc.sorted_keys(project.deliverables) {
+        let .Some(deliverable) = project.deliverables.get_view(key) else { continue }
+        for doc in deliverable.copy_docs {
+            if doc.path == path { return true }
+        }
+    }
+    false
+}
+
+priv fn apply_create_copy_doc(
+    mut project: zonda.doc.Project,
+    mut copy_docs: Map<str, str>,
+    deliverable_id: str,
+    copy_doc: zonda.doc.CopyDoc,
+    content: str,
+) -> (zonda.proto.DiffOp, zonda.proto.DiffOp) fails { EngineError } {
+    try {
+        copy_doc.validate()?
+        zonda.doc.validate_copy_doc_content(content)?
+    } catch {
+        e => fail .Doc(e),
+    }
+    if copy_docs.len() >= zonda.doc.MAX_COPY_DOCS_PER_PROJECT {
+        fail too_many_copy_docs()
+    }
+    if copy_docs.contains(copy_doc.path) || copy_doc_path_attached(project, copy_doc.path) {
+        fail .DuplicateId { kind: "copy_doc_path", id: copy_doc.path.clone() }
+    }
+    let .Some(deliverable) = project.deliverables.lookup(deliverable_id) else {
+        fail .NotFound { kind: "deliverable", id: deliverable_id.clone() }
+    }
+    if deliverable.copy_docs.len() >= zonda.doc.MAX_COPY_DOCS_PER_DELIVERABLE {
+        fail .Doc(.InvalidField {
+            field: "deliverable.copy_docs",
+            reason: "deliverable exceeds maximum attached copy docs",
+        })
+    }
+    for existing in deliverable.copy_docs {
+        if existing.id == copy_doc.id {
+            fail .DuplicateId { kind: "copy_doc", id: copy_doc.id.clone() }
+        }
+    }
+    deliverable.copy_docs.push(copy_doc.clone())
+    project.deliverables.insert(deliverable_id.clone(), move deliverable)
+    copy_docs.insert(copy_doc.path.clone(), content.clone())
+    (
+        zonda.proto.DiffOp.CopyDocCreated {
+            deliverable_id: deliverable_id.clone(),
+            copy_doc: copy_doc.clone(),
+            content: content.clone(),
+        },
+        zonda.proto.DiffOp.CopyDocRemoved {
+            deliverable_id: deliverable_id.clone(),
+            copy_doc_id: copy_doc.id.clone(),
+            path: copy_doc.path.clone(),
+        },
+    )
+}
+
+priv fn apply_update_copy_doc(
+    project: zonda.doc.Project,
+    mut copy_docs: Map<str, str>,
+    deliverable_id: str,
+    copy_doc_id: str,
+    content: str,
+) -> (zonda.proto.DiffOp, zonda.proto.DiffOp) fails { EngineError } {
+    try { zonda.doc.validate_copy_doc_content(content)? } catch { e => fail .Doc(e) }
+    let .Some(deliverable) = project.deliverables.get_view(deliverable_id) else {
+        fail .NotFound { kind: "deliverable", id: deliverable_id.clone() }
+    }
+    let found: Option<str> = .None
+    for existing in deliverable.copy_docs {
+        if existing.id == copy_doc_id {
+            found = .Some(existing.path.clone())
+            break
+        }
+    }
+    let .Some(path) = found else {
+        fail .NotFound { kind: "copy_doc", id: copy_doc_id.clone() }
+    }
+    let .Some(old_content) = copy_docs.lookup(path) else {
+        fail .CorruptHistory { reason: "attached copy doc content missing from command bus state" }
+    }
+    copy_docs.insert(path.clone(), content.clone())
+    copy_doc_updated_pair(path, .Some(old_content), .Some(content.clone()))
+}
+
+/// Writes a Copy Doc whether or not it exists, attached to a Deliverable or not.
+priv fn apply_upsert_copy_doc(
+    mut copy_docs: Map<str, str>,
+    path: str,
+    content: str,
+) -> (zonda.proto.DiffOp, zonda.proto.DiffOp) fails { EngineError } {
+    if !copy_docs.contains(path) && copy_docs.len() >= zonda.doc.MAX_COPY_DOCS_PER_PROJECT {
+        fail too_many_copy_docs()
+    }
+    let old_content = copy_docs.lookup(path)
+    copy_docs.insert(path.clone(), content.clone())
+    copy_doc_updated_pair(path, old_content, .Some(content.clone()))
+}
+
+priv fn apply_delete_copy_doc(
+    project: zonda.doc.Project,
+    mut copy_docs: Map<str, str>,
+    path: str,
+) -> (zonda.proto.DiffOp, zonda.proto.DiffOp) fails { EngineError } {
+    if copy_doc_path_attached(project, path) {
+        fail .Doc(.InvalidField {
+            field: "copy_docs",
+            reason: "cannot delete Copy Doc that is still attached to a Deliverable",
+        })
+    }
+    let .Some(old_content) = copy_docs.remove(path) else {
+        fail .NotFound { kind: "copy_doc", id: path.clone() }
+    }
+    copy_doc_updated_pair(path, .Some(old_content), .None)
+}
+
+/// The forward and inverse `CopyDocUpdated`. `.None` means that there is no such Copy Doc, which is not
+/// the same as an empty one.
+priv fn copy_doc_updated_pair(
+    path: str,
+    old_content: Option<str>,
+    new_content: Option<str>,
+) -> (zonda.proto.DiffOp, zonda.proto.DiffOp) {
+    (
+        zonda.proto.DiffOp.CopyDocUpdated {
+            path: path.clone(),
+            old_content: old_content.clone(),
+            new_content: new_content.clone(),
+        },
+        zonda.proto.DiffOp.CopyDocUpdated {
+            path: path.clone(),
+            old_content: new_content.clone(),
+            new_content: old_content.clone(),
+        },
+    )
+}
+
+/// Checks every Copy Doc path and content, and that each attached Copy Doc has a content.
+pub fn validate_copy_docs_consistency(
+    project: zonda.doc.Project,
+    copy_docs: Map<str, str>,
+) fails { EngineError } {
+    if copy_docs.len() > zonda.doc.MAX_COPY_DOCS_PER_PROJECT {
+        fail too_many_copy_docs()
+    }
+    for path in zonda.doc.sorted_keys(copy_docs) {
+        let normalized = try { zonda.doc.validate_copy_doc_path(path)? } catch { e => fail .Doc(e) }
+        if normalized != path {
+            fail .Doc(.InvalidField {
+                field: "copy_docs",
+                reason: "Copy Doc path must be normalized POSIX `docs/.../*.md`",
+            })
+        }
+        if copy_docs.get_view(path) is .Some(content) {
+            try { zonda.doc.validate_copy_doc_content(content)? } catch { e => fail .Doc(e) }
+        }
+    }
+    for key in zonda.doc.sorted_keys(project.deliverables) {
+        let .Some(deliverable) = project.deliverables.get_view(key) else { continue }
+        for doc in deliverable.copy_docs {
+            if !copy_docs.contains(doc.path) {
+                fail .CorruptHistory {
+                    reason: "copy_docs state is missing an attached CopyDoc path from project",
+                }
+            }
+        }
+    }
 }
