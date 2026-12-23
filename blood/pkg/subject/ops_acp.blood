@@ -64,6 +64,133 @@ priv fn run_acp(op: str, a: std.json.Value) -> str fails { Fail } {
             }
             "{\"parsed\":$parsed,\"replaces\":${if replaces { "true" } else { "false" }}}"
         },
+        "acp.context" => {
+            let input = acp_parse_context_input(a)?
+            let limits = acp_parse_limits(a)?
+            let res = try {
+                zonda.acp.RenderedSessionContext.assemble(input, limits)?
+            } catch {
+                e => fail acp_fail(e),
+            }
+            res.encode_json()
+        },
+        "acp.locale" => {
+            let locale = text_arg(a, "locale")?
+            let _ = try {
+                zonda.acp.validate_bcp47_locale(locale)?
+            } catch {
+                e => fail acp_fail(e),
+            }
+            "null"
+        },
+        "acp.limits" => {
+            let limits = acp_parse_limits(a)?
+            let _ = try {
+                limits.validate()?
+            } catch {
+                e => fail acp_fail(e),
+            }
+            "null"
+        },
+        "acp.project_context" => {
+            let project_text = text_arg(a, "project")?
+            let project = try {
+                zonda.doc.Project.from_json_str(project_text)?
+            } catch {
+                e => fail acp_doc_daemon_fail(e),
+            }
+            if a.get_view("locale") is .Some(lv) {
+                if !lv.is_null() {
+                    let .Some(tag) = lv.as_str() else { fail missing("locale") }
+                    project.ext.insert(
+                        zonda.acp.PROJECT_LOCALE_EXT_NAMESPACE.clone(),
+                        std.json.encode(tag),
+                    )
+                }
+            }
+            let limits = acp_parse_limits(a)?
+            let workspace = acp_parse_workspace(a)?
+            let include_starter = match a.get_view("starter_skills") {
+                .Some(v) => v.as_bool() ?? false,
+                .None => false,
+            }
+            let res = try {
+                if include_starter {
+                    zonda.acp.assemble_project_session_context_with_workspace(project, limits, workspace)?
+                } else {
+                    zonda.acp.assemble_project_context_without_starter_skills(project, limits, workspace)?
+                }
+            } catch {
+                e => fail acp_fail_daemon(e),
+            }
+            res.encode_json()
+        },
+        "acp.project_locale" => {
+            let project_text = text_arg(a, "project")?
+            let project = try {
+                zonda.doc.Project.from_json_str(project_text)?
+            } catch {
+                e => fail acp_doc_daemon_fail(e),
+            }
+            if a.get_view("locale") is .Some(lv) {
+                if !lv.is_null() {
+                    let .Some(tag) = lv.as_str() else { fail missing("locale") }
+                    project.ext.insert(
+                        zonda.acp.PROJECT_LOCALE_EXT_NAMESPACE.clone(),
+                        std.json.encode(tag),
+                    )
+                }
+            }
+            let locale = zonda.acp.resolve_project_locale(project)
+            std.json.encode(locale)
+        },
+        "acp.mcp_config" => {
+            let url = text_arg(a, "url")?
+            let token = text_arg(a, "bearer_token")?
+            let cfg = try {
+                zonda.acp.build_zonda_mcp_server_config(url, token)?
+            } catch {
+                e => fail acp_fail(e),
+            }
+            cfg.encode_json()
+        },
+        "acp.mcp_validate" => {
+            let cfg = acp_parse_mcp_config(a)?
+            let _ = try {
+                zonda.acp.validate_mcp_server_config(cfg)?
+            } catch {
+                e => fail acp_fail(e),
+            }
+            "null"
+        },
+        "acp.host_names" => {
+            let names = "{\"server_name\":${std.json.encode(zonda.acp.ZONDA_MCP_SERVER_NAME)},\"tool_names\":["
+            let count = zonda.acp.ZONDA_MCP_TOOL_NAMES.len()
+            for i in 0..count {
+                if i > 0 { names.push(",") }
+                names.push(std.json.encode(zonda.acp.ZONDA_MCP_TOOL_NAMES[i]))
+            }
+            names.push("]}")
+            names
+        },
+        "acp.render_frame_schema" => {
+            let which = text_arg(a, "which")?
+            if which == "render_frame" {
+                zonda.acp.render_frame_target_input_schema(
+                    "Deliverable identifier to render.",
+                    true,
+                    true,
+                )
+            } else if which == "inspect_layout_diagnostics" {
+                zonda.acp.render_frame_target_input_schema(
+                    "Deliverable identifier to inspect.",
+                    false,
+                    false,
+                )
+            } else {
+                fail missing("which")
+            }
+        },
         "acp.json_depth" => {
             let raw = acp_bytes_arg(a)?
             let max_depth: u64 = match a.get_view("max_depth") {
@@ -105,4 +232,201 @@ priv fn acp_fail(e: zonda.acp.AcpError) -> Fail {
         _ => .None,
     }
     Fail.Domain(Problem { kind: e.kind(), message: e.message(), foreign })
+}
+
+
+priv fn acp_u64_or_default(obj: std.json.Value, key: str, fallback: u64) -> u64 fails { Fail } {
+    match obj.get_view(key) {
+        .Some(v) => {
+            if v.is_null() {
+                fallback
+            } else {
+                match v.as_u64() {
+                    .Some(n) => n,
+                    .None => fail missing(key),
+                }
+            }
+        },
+        .None => fallback,
+    }
+}
+
+priv fn acp_parse_limits(a: std.json.Value) -> zonda.acp.SessionContextLimits fails { Fail } {
+    let limits = zonda.acp.SessionContextLimits.default()
+    let .Some(lv) = a.get_view("limits") else { return limits }
+    if lv.is_null() { return limits }
+    if !lv.is_object() { fail missing("limits") }
+    limits.max_total_bytes = acp_u64_or_default(lv, "max_total_bytes", limits.max_total_bytes)?
+    limits.max_skills = acp_u64_or_default(lv, "max_skills", limits.max_skills)?
+    limits.max_skill_body_bytes = acp_u64_or_default(lv, "max_skill_body_bytes", limits.max_skill_body_bytes)?
+    limits.max_brand_voice_bytes = acp_u64_or_default(lv, "max_brand_voice_bytes", limits.max_brand_voice_bytes)?
+    limits.max_brand_tokens = acp_u64_or_default(lv, "max_brand_tokens", limits.max_brand_tokens)?
+    limits.max_token_value_bytes = acp_u64_or_default(lv, "max_token_value_bytes", limits.max_token_value_bytes)?
+    limits
+}
+
+priv fn acp_opt_str(obj: std.json.Value, key: str) -> Option<str> fails { Fail } {
+    let .Some(v) = obj.get_view(key) else { return .None }
+    if v.is_null() { return .None }
+    let .Some(s) = v.as_str() else { fail missing(key) }
+    .Some(s.clone())
+}
+
+priv fn acp_opt_u64(obj: std.json.Value, key: str) -> Option<u64> fails { Fail } {
+    let .Some(v) = obj.get_view(key) else { return .None }
+    if v.is_null() { return .None }
+    let .Some(n) = v.as_u64() else { fail missing(key) }
+    .Some(n)
+}
+
+priv fn acp_opt_i64(obj: std.json.Value, key: str) -> Option<i64> fails { Fail } {
+    let .Some(v) = obj.get_view(key) else { return .None }
+    if v.is_null() { return .None }
+    let .Some(n) = v.as_i64() else { fail missing(key) }
+    .Some(n)
+}
+
+priv fn acp_req_str(obj: std.json.Value, key: str) -> str fails { Fail } {
+    let found = acp_opt_str(obj, key)?
+    match found {
+        .Some(s) => s,
+        .None => fail missing(key),
+    }
+}
+
+priv fn acp_parse_workspace(a: std.json.Value) -> Option<zonda.acp.ActiveWorkspaceContext> fails { Fail } {
+    let .Some(wv) = a.get_view("workspace_context") else { return .None }
+    if wv.is_null() { return .None }
+    if !wv.is_object() { fail missing("workspace_context") }
+    .Some(zonda.acp.ActiveWorkspaceContext {
+        active_deliverable_id: acp_opt_str(wv, "active_deliverable_id")?,
+        active_composition_id: acp_opt_str(wv, "active_composition_id")?,
+        active_page_id: acp_opt_str(wv, "active_page_id")?,
+        active_page_index: acp_opt_u64(wv, "active_page_index")?,
+        selected_layer_id: acp_opt_str(wv, "selected_layer_id")?,
+        selected_track_id: acp_opt_str(wv, "selected_track_id")?,
+        selected_clip_id: acp_opt_str(wv, "selected_clip_id")?,
+        playhead_ticks: acp_opt_i64(wv, "playhead_ticks")?,
+        selected_range_start_ticks: acp_opt_i64(wv, "selected_range_start_ticks")?,
+        selected_range_end_ticks: acp_opt_i64(wv, "selected_range_end_ticks")?,
+    })
+}
+
+priv fn acp_parse_skill_source(raw: str) -> zonda.acp.ContextSkillSource fails { Fail } {
+    match zonda.acp.decode_context_skill_source(raw) {
+        .Some(source) => source,
+        .None => fail missing("source"),
+    }
+}
+
+priv fn acp_parse_context_input(a: std.json.Value) -> zonda.acp.SessionContextInput fails { Fail } {
+    let project_title = text_arg(a, "project_title")?
+    let locale = text_arg(a, "locale")?
+    let .Some(skills_val) = a.get_view("skills") else {
+        return zonda.acp.SessionContextInput {
+            project_title,
+            locale,
+            workspace_context: acp_parse_workspace(a)?,
+            skills: [],
+        }
+    }
+    let skills: Vec<zonda.acp.InjectedSkillInput> = []
+    if !skills_val.is_null() {
+        let .List { items } = skills_val else { fail missing("skills") }
+        for i in 0..items.len() {
+            let item = items.get(i)
+            let .Some(source_raw) = item.get_view("source") else { fail missing("source") }
+            let .Some(source_str) = source_raw.as_str() else { fail missing("source") }
+            skills.push(zonda.acp.InjectedSkillInput {
+                id: acp_req_str(item, "id")?,
+                name: acp_req_str(item, "name")?,
+                source: acp_parse_skill_source(source_str)?,
+                locale: acp_req_str(item, "locale")?,
+                description: acp_opt_str(item, "description")?,
+                body: acp_req_str(item, "body")?,
+            })
+        }
+    }
+    zonda.acp.SessionContextInput {
+        project_title,
+        locale,
+        workspace_context: acp_parse_workspace(a)?,
+        skills,
+    }
+}
+
+priv fn acp_parse_mcp_headers(transport: std.json.Value) -> Map<str, str> fails { Fail } {
+    let headers: Map<str, str> = Map.new()
+    let .Some(hv) = transport.get_view("headers") else { return headers }
+    if hv.is_null() { return headers }
+    let .List { items } = hv else { fail missing("headers") }
+    for i in 0..items.len() {
+        let item = items.get(i)
+        headers.insert(acp_req_str(item, "name")?, acp_req_str(item, "value")?)
+    }
+    headers
+}
+
+priv fn acp_parse_mcp_env(transport: std.json.Value) -> Map<str, str> fails { Fail } {
+    let env: Map<str, str> = Map.new()
+    let .Some(ev) = transport.get_view("env") else { return env }
+    if ev.is_null() { return env }
+    let .Object { keys, values } = ev else { fail missing("env") }
+    let n = std.num.min(keys.len(), values.len())
+    for i in 0..n {
+        let key = keys.get(i)
+        let val = values.get(i)
+        let .Some(s) = val.as_str() else { fail missing("env") }
+        env.insert(key.clone(), s.clone())
+    }
+    env
+}
+
+priv fn acp_parse_mcp_config(a: std.json.Value) -> zonda.acp.McpServerConfig fails { Fail } {
+    let name = text_arg(a, "name")?
+    let .Some(tv) = a.get_view("transport") else { fail missing("transport") }
+    let .Some(kind_val) = tv.get_view("type") else { fail missing("type") }
+    let .Some(kind) = kind_val.as_str() else { fail missing("type") }
+    let transport = match kind {
+        "http" => zonda.acp.McpTransport.Http {
+            url: acp_req_str(tv, "url")?,
+            headers: acp_parse_mcp_headers(tv)?,
+        },
+        "stdio" => {
+            let command = acp_req_str(tv, "command")?
+            let args: Vec<str> = []
+            if tv.get_view("args") is .Some(av) && !av.is_null() {
+                let .List { items } = av else { fail missing("args") }
+                for i in 0..items.len() {
+                    let item = items.get(i)
+                    let .Some(s) = item.as_str() else { fail missing("args") }
+                    args.push(s.clone())
+                }
+            }
+            zonda.acp.McpTransport.Stdio {
+                command,
+                args,
+                env: acp_parse_mcp_env(tv)?,
+            }
+        },
+        _ => fail missing("type"),
+    }
+    zonda.acp.McpServerConfig { name, transport }
+}
+
+priv fn acp_doc_daemon_fail(e: zonda.doc.DocError) -> Fail {
+    let foreign: Option<Foreign> = match (e.foreign_class(), e.foreign_text()) {
+        (.Some(class), .Some(text)) => .Some(Foreign { class, text }),
+        _ => .None,
+    }
+    Fail.Domain(Problem { kind: "Doc.${e.kind()}", message: e.message(), foreign })
+}
+
+priv fn acp_fail_daemon(e: zonda.acp.AcpError) -> Fail {
+    let foreign: Option<Foreign> = match e {
+        .InvalidUtf8 { valid_up_to, reason } => .Some(Foreign { class: "utf8 at $valid_up_to", text: reason.clone() }),
+        .MalformedJson { class, reason } => .Some(Foreign { class: class.clone(), text: reason.clone() }),
+        _ => .None,
+    }
+    Fail.Domain(Problem { kind: "Acp.${e.kind()}", message: e.message(), foreign })
 }

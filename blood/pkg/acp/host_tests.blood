@@ -1,0 +1,158 @@
+// Unit tests for `zonda.acp` host constants, render-frame schemas, and MCP server config validation,
+// translated from `crates/zonda-acp/src/host.rs` (skipping external-MCP registry tests per #210).
+namespace zonda.acp
+
+test "render_frame_and_inspect_layout_diagnostics_share_target_schema_and_document_diagnostics" {
+    assert ZONDA_MCP_SERVER_NAME == "zonda"
+    assert ZONDA_MCP_TOOL_NAMES.len() == 40
+    assert tool_names_match_descriptors()
+
+    // Verify dropped Brand Kit / Copy Template tools (#214) are absent.
+    for dropped in ["apply_brand_kit", "create_brand_kit", "instantiate_copy_template", "evaluate_copy_guide"] {
+        let found = false
+        for name in ZONDA_MCP_TOOL_NAMES {
+            if name == dropped { found = true }
+        }
+        assert !found
+    }
+
+    // Verify descriptor docs and shared target schema properties match `zonda.data`.
+    let raw_descriptors = zonda.data.tool_descriptors()
+    let parsed = std.json.Value.parse(raw_descriptors)?
+    let .List { items } = parsed else { assert false; return () }
+    let render_desc_opt: Option<std.json.Value> = .None
+    let inspect_desc_opt: Option<std.json.Value> = .None
+    for i in 0..items.len() {
+        let item = items.get(i)
+        let .Some(name_val) = item.get_view("name") else { continue }
+        let .Some(name) = name_val.as_str() else { continue }
+        if name == MCP_TOOL_RENDER_FRAME {
+            render_desc_opt = .Some(item.clone())
+        } else if name == MCP_TOOL_INSPECT_LAYOUT_DIAGNOSTICS {
+            inspect_desc_opt = .Some(item.clone())
+        }
+    }
+    let .Some(render_desc) = render_desc_opt else { assert false; return () }
+    let .Some(inspect_desc) = inspect_desc_opt else { assert false; return () }
+
+    let .Some(desc_val) = render_desc.get_view("description") else { assert false; return () }
+    let .Some(desc_text) = desc_val.as_str() else { assert false; return () }
+    assert desc_text.contains("diagnostics")
+    assert desc_text.contains("64")
+    assert desc_text.contains(MCP_TOOL_INSPECT_LAYOUT_DIAGNOSTICS)
+
+    let render_schema = std.json.Value.parse(
+        render_frame_target_input_schema("Deliverable identifier to render.", true, true),
+    )?
+    let inspect_schema = std.json.Value.parse(
+        render_frame_target_input_schema("Deliverable identifier to inspect.", false, false),
+    )?
+    let shared_props = std.json.Value.parse(render_frame_target_schema_props())?
+
+    let .Some(render_props) = render_schema.get_view("properties") else { assert false; return () }
+    let .Some(inspect_props) = inspect_schema.get_view("properties") else { assert false; return () }
+    for key in ["target", "page_index", "ticks"] {
+        let .Some(rk) = render_props.get_view(key) else { assert false; return () }
+        let .Some(ik) = inspect_props.get_view(key) else { assert false; return () }
+        let .Some(sk) = shared_props.get_view(key) else { assert false; return () }
+        assert rk == ik
+        assert rk == sk
+    }
+    assert render_props.get_view("show_safe_zones") is .Some(v) && v.is_object()
+    assert render_props.get_view("snapshot_id") is .Some(v) && v.is_object()
+    assert inspect_props.get_view("show_safe_zones").is_none()
+    assert inspect_props.get_view("snapshot_id").is_none()
+
+    // Ensure generated schemas match the `zonda.data` tool descriptors byte-for-byte.
+    let .Some(data_render_schema) = render_desc.get_view("inputSchema") else { assert false; return () }
+    let .Some(data_inspect_schema) = inspect_desc.get_view("inputSchema") else { assert false; return () }
+    assert encode_json_value_canonical(data_render_schema) == render_frame_target_input_schema("Deliverable identifier to render.", true, true)
+    assert encode_json_value_canonical(data_inspect_schema) == render_frame_target_input_schema("Deliverable identifier to inspect.", false, false)
+}
+
+test "render_frame_request_and_result_json_roundtrip" {
+    let req_page = RenderFrameRequest {
+        deliverable_id: "deliv-1",
+        target: .Page { page_index: 2 },
+        show_safe_zones: true,
+        snapshot_id: .Some("snap-42"),
+    }
+    let req_page_val = std.json.Value.parse(req_page.encode_json())?
+    assert RenderFrameRequest.from_json_value(req_page_val) == .Some(req_page)
+
+    let req_tick = RenderFrameRequest {
+        deliverable_id: "deliv-2",
+        target: .Tick { ticks: 705_600_000 },
+        show_safe_zones: false,
+        snapshot_id: .None,
+    }
+    let req_tick_json = req_tick.encode_json()
+    assert !req_tick_json.contains("snapshot_id")
+    let req_tick_val = std.json.Value.parse(req_tick_json)?
+    assert RenderFrameRequest.from_json_value(req_tick_val) == .Some(req_tick)
+
+    let result = RenderFrameResult {
+        project_dir: "/projects/demo",
+        deliverable_id: "deliv-1",
+        composition_id: "comp-1",
+        target: .Page { page_index: 0 },
+        show_safe_zones: false,
+        width: 1080,
+        height: 1920,
+        relative_path: ".zonda/cache/qa/frame.png",
+        output_path: "/projects/demo/.zonda/cache/qa/frame.png",
+        mime_type: "image/png",
+        png_bytes: 1234,
+        sha256: "0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef",
+        png_base64: .Some("iVBORw0KGgo="),
+        diagnostics: ["{\"code\":\"ok\"}"],
+    }
+    let encoded = result.encode_json()
+    assert encoded.contains("\"width\":1080")
+    assert encoded.contains("\"height\":1920")
+    assert encoded.contains("\"png_base64\":\"iVBORw0KGgo=\"")
+    assert encoded.contains("\"diagnostics\":[{\"code\":\"ok\"}]")
+}
+
+test "mcp_server_config_validation_and_loopback_guards" {
+    let cfg = build_zonda_mcp_server_config("http://127.0.0.1:43210/v1/mcp", "deadbeef0123456789")?
+    assert cfg.name == "zonda"
+    let json = cfg.encode_json()
+    assert json == "{\"name\":\"zonda\",\"type\":\"http\",\"url\":\"http://127.0.0.1:43210/v1/mcp\",\"headers\":[{\"name\":\"Authorization\",\"value\":\"Bearer deadbeef0123456789\"}]}"
+
+    assert (try validate_loopback_http_url("http://localhost:8080/v1/mcp")).is_ok()
+    assert (try validate_loopback_http_url("http://[::1]:43210/v1/mcp")).is_ok()
+    assert (try validate_loopback_http_url("http://example.com:8080/v1/mcp")) is .Err(.InvalidProfile { field: "mcp_server.url", .. })
+    assert (try validate_loopback_http_url("https://127.0.0.1:8080/v1/mcp")) is .Err(.InvalidProfile { field: "mcp_server.url", .. })
+    assert (try build_zonda_mcp_server_config("http://127.0.0.1:8080/v1/mcp", "bad token")) is .Err(.InvalidProfile { field: "mcp_server.bearer_token", .. })
+
+    // Stdio validation rejects traversal and shell interpreters / wrappers.
+    let traversal = McpServerConfig {
+        name: "srv",
+        transport: .Stdio { command: "./a/../b", args: [], env: Map.new() },
+    }
+    assert (try validate_mcp_server_config(traversal)) is .Err(.PathTraversal { .. })
+
+    for shell in ["/bin/sh", "/usr/bin/bash", "pwsh.exe", "env", "python3-not-shell"] {
+        let should_reject = shell != "python3-not-shell"
+        assert is_shell_interpreter(shell) == should_reject
+        let stdio = McpServerConfig {
+            name: "srv",
+            transport: .Stdio { command: shell.clone(), args: [], env: Map.new() },
+        }
+        let res = try validate_mcp_server_config(stdio)
+        if should_reject {
+            assert res is .Err(.InvalidProfile { field: "mcp_server.command", .. })
+        } else {
+            assert res.is_ok()
+        }
+    }
+
+    // IPv6 literal parser covers loopback, compressed, embedded IPv4, and malformed forms.
+    assert is_valid_ipv6("::1")
+    assert is_valid_ipv6("2001:db8::1")
+    assert is_valid_ipv6("::ffff:192.0.2.128")
+    assert !is_valid_ipv6(":::")
+    assert !is_valid_ipv6("1:2:3:4:5:6:7:8:9")
+    assert !is_valid_ipv6("::192.0.2.256")
+}
