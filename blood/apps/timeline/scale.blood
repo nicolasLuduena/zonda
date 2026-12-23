@@ -1,0 +1,211 @@
+/// Time on one side, device pixels on the other. All of it is whole numbers: one device pixel is a
+/// whole number of ticks, so a pixel turned into a time and back is the same pixel.
+namespace timeline
+
+
+const SECOND: i64 = zonda.time.TICKS_PER_SECOND
+
+/// Frames per second as a fraction. Stands in for `zonda.time.FrameRate` until that is ported.
+@derive(Copy, Eq, Show)
+pub struct Rate { pub num: u32, pub den: u32 }
+
+/// Ticks in one frame. Exact for every rate the oracle accepts, and never less than 1.
+pub fn Rate.frame_ticks(r: Rate) -> i64 {
+    if r.num == 0 { return SECOND }
+    std.num.max(SECOND.saturating_mul(r.den.to_i64()) / r.num.to_i64(), 1)
+}
+
+/// How many frames a second is counted in: 24 for 24000/1001.
+fn Rate.nominal(r: Rate) -> i64 {
+    if r.num == 0 || r.den == 0 { return 1 }
+    (r.num.to_i64() + r.den.to_i64() - 1) / r.den.to_i64()
+}
+
+/// The frame a playhead at `at` shows. A playhead at the very end shows the last frame.
+fn shown_frame(at: i64, duration: i64, frame: i64) -> i64 {
+    std.num.min(std.num.max(at, 0) / frame, last_frame(duration, frame))
+}
+
+fn last_frame(duration: i64, frame: i64) -> i64 { std.num.max(duration - 1, 0) / frame }
+
+/// Where the playhead goes to show the next frame (`by` 1) or the one before (`by` -1), from
+/// anywhere: always the first tick of that frame. At either end it stays where it is.
+pub fn step_frame(at: zonda.time.Ticks, duration: zonda.time.Ticks, rate: Rate, by: i64) -> zonda.time.Ticks {
+    let frame = rate.frame_ticks()
+    let shown = shown_frame(at.value, duration.value, frame)
+    let to = shown + by
+    if to > last_frame(duration.value, frame) { return at }
+    if to < 0 { return zonda.time.Ticks.new(0) }
+    zonda.time.Ticks.new(to * frame)
+}
+
+/// The part of the timeline on screen. `origin` is the tick at pixel 0 and each pixel is `per_px`
+/// ticks wide.
+@derive(Copy, Eq, Show)
+struct Scale { origin: i64 = 0, per_px: i64 = 1 }
+
+/// The pixel that holds tick `t`: negative left of the view.
+@inline
+fn Scale.px(s: Scale, t: i64) -> i64 {
+    let d = t.saturating_sub(s.origin)
+    let q = d / s.per_px
+    if d % s.per_px < 0 { q - 1 } else { q }
+}
+
+/// The first tick in pixel `px`.
+@inline
+fn Scale.at(s: Scale, px: i64) -> i64 { s.origin.saturating_add(px.saturating_mul(s.per_px)) }
+
+/// The scale that shows all of `duration` in `width` pixels.
+fn fit_scale(duration: i64, width: i64) -> Scale {
+    let w = std.num.max(width, 1)
+    let d = std.num.max(duration, 0)
+    Scale { per_px: std.num.max(d / w + (if d % w > 0 { 1 } else { 0 }), 1) }
+}
+
+/// The closest zoom: one frame is `frame_px` pixels wide.
+fn closest_zoom(frame: i64, frame_px: i64) -> i64 { std.num.max(frame / std.num.max(frame_px, 1), 1) }
+
+/// Moves the view so it starts no earlier than 0 and leaves no empty room after the end.
+fn Scale.clamped(s: Scale, duration: i64, width: i64) -> Scale {
+    let last = std.num.max(duration.saturating_sub(width.saturating_mul(s.per_px)), 0)
+    Scale { origin: std.num.clamp(s.origin, 0, last), ..s }
+}
+
+/// Zooms so that the tick at pixel `px` stays there.
+fn Scale.zoomed(s: Scale, px: i64, per_px: i64) -> Scale {
+    Scale { origin: s.at(px).saturating_sub(px.saturating_mul(per_px)), per_px }
+}
+
+/// `t` parts of 1000 of the way from `a` to `b`. Moving both numbers by the same share keeps the
+/// tick under a zoom's fixed pixel where it is all the way.
+fn blend(a: Scale, b: Scale, t: i64) -> Scale {
+    Scale { origin: toward(a.origin, b.origin, t), per_px: std.num.max(toward(a.per_px, b.per_px, t), 1) }
+}
+
+priv fn toward(a: i64, b: i64, t: i64) -> i64 {
+    let d = b.saturating_sub(a)
+    a + (d / 1000 * t + d % 1000 * t / 1000)
+}
+
+/// Every ruler step is a whole number of seconds or of frames.
+@derive(Copy, Eq, Show)
+enum Step { Seconds(i64), Frames(i64) }
+
+@derive(Copy, Eq, Show)
+struct Ruler {
+    /// Labelled marks.
+    major: Step
+    /// The marks between them; the same as `major` when there is no room for any.
+    minor: Step
+    frame: i64
+    nominal: i64
+}
+
+const SECOND_STEPS: [i64; 18] = [1, 2, 5, 10, 15, 30, 60, 120, 300, 600, 900, 1800, 3600, 7200, 14400, 21600, 43200, 86400]
+const MAX_SECONDS: i64 = 9_000_000_000
+
+/// The labels that fit `label_px` pixels each, and the closest marks between them at least
+/// `mark_px` apart.
+fn ruler_for(rate: Rate, per_px: i64, label_px: i64, mark_px: i64) -> Ruler {
+    // Slower than one frame a second, the ruler counts plain seconds.
+    let slow = rate.frame_ticks() > SECOND
+    let frame = if slow { 1 } else { rate.frame_ticks() }
+    let nominal: i64 = if slow { 1 } else { rate.nominal() }
+    let r = Ruler { major: .Seconds(1), minor: .Seconds(1), frame, nominal }
+    r.major = r.first_step(label_px.saturating_mul(per_px), .None)
+    r.minor = r.first_step(mark_px.saturating_mul(per_px), .Some(r.major))
+    r
+}
+
+/// The smallest step whose marks are always at least `room` ticks apart and, given `within`, that
+/// also lands on every mark of that step.
+priv fn Ruler.first_step(r: Ruler, room: i64, within: Option<Step>) -> Step {
+    if r.frame > 1 {
+        // A second can be a frame short (24000/1001), and with it the last step in that second.
+        let short: i64 = if SECOND % r.frame == 0 { 0 } else { 1 }
+        for n in 1..r.nominal {
+            if r.nominal % n != 0 { continue }
+            let gap = if n == 1 { 1 } else { n - short }
+            if gap * r.frame < room { continue }
+            match within ?? Step.Seconds(1) {
+                .Seconds(_) => return .Frames(n)
+                .Frames(m) => if m % n == 0 { return .Frames(n) }
+            }
+        }
+    }
+    let limit = match within { .Some(.Frames(m)) => return .Frames(m), .Some(.Seconds(m)) => m, .None => MAX_SECONDS }
+    let i: u64 = 0
+    let n: i64 = 1
+    while n < limit {
+        if limit % n == 0 || within is .None {
+            // A mark sits up to a frame after its second.
+            if n * SECOND - r.frame >= room { return .Seconds(n) }
+        }
+        i += 1
+        n = if i < SECOND_STEPS.len() { SECOND_STEPS[i] } else { n * 2 }
+    }
+    .Seconds(limit)
+}
+
+/// The first frame that starts at or after second `s`, as its number.
+priv fn Ruler.second_frame(r: Ruler, s: i64) -> i64 {
+    let t = s.saturating_mul(SECOND)
+    t / r.frame + (if t % r.frame > 0 { 1 } else { 0 })
+}
+
+/// A mark: labelled marks carry the second they are in and the frame within it.
+@derive(Copy, Eq, Show)
+struct Mark { px: i64, at: i64, major: bool, second: i64, frame: i64 }
+
+/// Every mark from pixel 0 up to `width`, none after `duration`.
+fn Ruler.marks(r: Ruler, scale: Scale, width: i64, duration: i64) -> Vec<Mark> {
+    let out: Vec<Mark> = []
+    if duration <= 0 || width <= 0 { return out }
+    let until = std.num.min(scale.at(width).saturating_sub(1), duration)
+    let every = match r.minor { .Seconds(n) => n, .Frames(_) => 1 }
+    let s = std.num.max(scale.origin / SECOND - 1, 0) / every * every
+    loop {
+        let base = r.second_frame(s)
+        if base * r.frame > until { break }
+        match r.minor {
+            .Seconds(_) => keep(mut out, r.mark(scale, s, base, 0))
+            .Frames(n) => {
+                let count = r.second_frame(s + 1) - base
+                let f: i64 = 0
+                while f < count {
+                    if (base + f) * r.frame > until { break }
+                    keep(mut out, r.mark(scale, s, base, f))
+                    f += n
+                }
+            }
+        }
+        s += every
+    }
+    out
+}
+
+priv fn keep(mut out: Vec<Mark>, m: Mark) { if m.px >= 0 { out.push(m) } }
+
+priv fn Ruler.mark(r: Ruler, scale: Scale, second: i64, base: i64, f: i64) -> Mark {
+    let at = (base + f) * r.frame
+    let major = match r.major { .Seconds(n) => f == 0 && second % n == 0, .Frames(n) => f % n == 0 }
+    Mark { px: scale.px(at), at, major, second, frame: f }
+}
+
+priv fn two(n: i64) -> str { if n < 10 { "0$n" } else { "$n" } }
+
+/// `01:05`, `1:01:05` in a timeline of an hour or more, and `12f` for a frame within a second.
+fn Mark.label(m: Mark, hours: bool) -> str {
+    if m.frame > 0 { return "${m.frame}f" }
+    if hours { "${m.second / 3600}:${two(m.second / 60 % 60)}:${two(m.second % 60)}" } else { "${two(m.second / 60)}:${two(m.second % 60)}" }
+}
+
+/// `HH:MM:SS.mmm`, rounded to the nearest millisecond as the Rust window does.
+pub fn timecode(t: zonda.time.Ticks) -> str {
+    let v = std.num.max(t.value, 0)
+    let ms = v / SECOND * 1000 + (v % SECOND * 1000 + SECOND / 2) / SECOND
+    let frac = ms % 1000
+    let pad = if frac < 10 { "00" } else if frac < 100 { "0" } else { "" }
+    "${two(ms / 3_600_000)}:${two(ms / 60_000 % 60)}:${two(ms / 1000 % 60)}.${pad}${frac}"
+}

@@ -1,0 +1,169 @@
+/// `--selftest`: keys and pointer go in through the queue a real window fills, and each check
+/// reads what the clock, the view or the picture did. The clock is stepped, so times are exact.
+namespace timeline
+
+const KEY_SPACE: i32 = 32
+const KEY_LEFT: i32 = 0xF702
+const KEY_RIGHT: i32 = 0xF703
+const KEY_HOME: i32 = 0xF729
+const KEY_END: i32 = 0xF72B
+
+@derive(Copy)
+struct Checker { now: u64, failed: u64 = 0, done: u64 = 0 }
+
+fn Checker.expect(mut c: Checker, what: str, ok: bool) needs { std.sys.Stdio } {
+    c.done += 1
+    if !ok { c.failed += 1 }
+    say("${if ok { "ok  " } else { "FAIL" }} ${what}")
+}
+
+/// `count` refreshes of 1/120 second.
+fn Checker.pass(mut c: Checker, mut s: Stage, count: u64) needs { ui.WindowHost } {
+    for _i in 0..count {
+        let _ = s.listen(0)
+        c.now += REFRESH_NS
+        let _ = s.refresh(c.now)
+    }
+}
+
+fn Stage.post(s: Stage, kind: u32, x: i32, y: i32) needs { ui.WindowHost } { let _ = s.sh.post_event(kind, 0u32, x * 16, y * 16) }
+
+fn Checker.press(mut c: Checker, mut s: Stage, code: i32, mods: u32 = 0u32) needs { ui.WindowHost } {
+    let _ = s.sh.post_event(ui.engine.EV_KEY, mods, code, 0)
+    c.pass(mut s, 2)
+}
+
+fn Checker.click(mut c: Checker, mut s: Stage, x: i32, y: i32) needs { ui.WindowHost } {
+    for kind in [ui.engine.EV_MOVE, ui.engine.EV_DOWN, ui.engine.EV_UP] { s.post(kind, x, y) }
+    c.pass(mut s, 2)
+}
+
+/// A point inside the ruler, and one inside the lane, measured from the bottom of the window.
+fn Stage.ruler_y(s: Stage) -> i32 { (s.w.slab.v.vh - DOCK_H + 1.0 + GAP + BUTTONS_H + GAP + 12.0).to_i32() }
+fn Stage.lane_y(s: Stage) -> i32 { s.ruler_y() + 40 }
+
+fn Stage.selected(s: Stage, clip: u64) -> bool { if s.demo.selected is .Some(id) { id == s.demo.clips[clip].id } else { false } }
+
+/// Whether a device pixel is amber.
+fn Stage.amber_at(s: Stage, x: i32, y: i32) -> bool needs { ui.WindowHost } {
+    let size = s.sh.pixel_size()
+    let bytes = std.Vec.filled<u8>(size.w.to_u64() * size.h.to_u64() * 4, 0u8)
+    if s.sh.read_pixels(mut bytes) == 0 { return false }
+    let p = (y.to_u64() * size.w.to_u64() + x.to_u64()) * 4
+    bytes[p] == 0x3Bu8 && bytes[p + 1] == 0xA4u8 && bytes[p + 2] == 0xE7u8
+}
+
+fn selftest(mut s: Stage) -> bool needs { ui.WindowHost, std.sys.Stdio } {
+    let c = Checker { now: s.demo.from_ns }
+    let frame = s.demo.rate.frame_ticks()
+    let duration = s.demo.duration
+    let left = PAD.to_i32()
+    // The scale counts device pixels, the pointer points.
+    let dense = (s.sh.pixel_size().w.to_f32() / s.w.slab.v.vw).round().to_i32()
+    let ruler = s.ruler_y()
+    let lane = s.lane_y()
+    c.pass(mut s, 3)
+    c.expect("nothing moves before a key is pressed", s.demo.at == 0 && !s.demo.playing)
+
+    c.press(mut s, KEY_SPACE)
+    c.pass(mut s, 59)
+    c.expect("Space plays: half a second later the playhead is there", s.demo.playing && (s.demo.at - SECOND / 2).abs() < SECOND / 100)
+    c.press(mut s, KEY_SPACE, ui.engine.MOD_REPEAT)
+    c.expect("holding Space down doesn't stop it", s.demo.playing)
+    c.press(mut s, KEY_SPACE)
+    let held = s.demo.at
+    c.pass(mut s, 30)
+    c.expect("Space again holds the picture", !s.demo.playing && s.demo.at == held)
+
+    let shown = held / frame
+    c.press(mut s, KEY_RIGHT)
+    c.expect("Right shows the next frame", s.demo.at == (shown + 1) * frame)
+    c.press(mut s, KEY_LEFT)
+    c.press(mut s, KEY_LEFT)
+    c.expect("Left twice shows the one before", s.demo.at == (shown - 1) * frame)
+    let _ = s.sh.post_event(ui.engine.EV_KEY, 0u32, KEY_RIGHT, 0)
+    let _ = s.sh.post_event(ui.engine.EV_KEY, 0u32, KEY_RIGHT, 0)
+    c.pass(mut s, 2)
+    c.expect("two presses within one refresh are two frames", s.demo.at == (shown + 1) * frame)
+    c.press(mut s, KEY_END)
+    c.expect("End goes to the end", s.demo.at == duration)
+    c.press(mut s, KEY_RIGHT)
+    c.expect("Right at the end stays there", s.demo.at == duration)
+    c.press(mut s, KEY_LEFT)
+    c.expect("Left from the end shows the last frame but one", s.demo.at == (last_frame(duration, frame) - 1) * frame)
+    c.press(mut s, KEY_HOME)
+    c.expect("Home goes to the start", s.demo.at == 0)
+
+    c.click(mut s, left + 400, ruler)
+    c.expect("a click on the ruler seeks to that very pixel", s.demo.at == s.view.scale.at(400 * dense.to_i64()))
+    c.expect("the playhead is drawn there", s.amber_at((left + 400) * dense, lane * dense) && s.amber_at((left + 402) * dense - 1, lane * dense) && !s.amber_at((left + 400) * dense - 1, lane * dense))
+    c.expect("the pointer shows that the ruler can be dragged", s.view.cursor() == ui.PointerCursor.ResizeEW)
+
+    c.press(mut s, KEY_SPACE)
+    s.post(ui.engine.EV_MOVE, left + 300, ruler)
+    s.post(ui.engine.EV_DOWN, left + 300, ruler)
+    c.pass(mut s, 3)
+    c.expect("taking hold of the ruler pauses", !s.demo.playing && s.demo.at == s.view.scale.at(300 * dense.to_i64()))
+    s.post(ui.engine.EV_MOVE, left + 620, 90)
+    c.pass(mut s, 2)
+    c.expect("the drag goes on over the picture", s.demo.at == s.view.scale.at(620 * dense.to_i64()))
+    s.post(ui.engine.EV_MOVE, 4000, -50)
+    c.pass(mut s, 2)
+    c.expect("dragged out of the window on the right it stops at the end", s.demo.at == duration)
+    s.post(ui.engine.EV_MOVE, -300, ruler)
+    c.pass(mut s, 2)
+    c.expect("and on the left at the start", s.demo.at == 0)
+    s.post(ui.engine.EV_UP, -300, ruler)
+    s.post(ui.engine.EV_MOVE, left + 500, ruler)
+    c.pass(mut s, 2)
+    c.expect("once let go, the pointer moves alone", s.demo.at == 0 && !s.demo.playing)
+
+    let second = s.demo.clips[1].clone()
+    let x0 = s.view.scale.px(second.start.value).to_i32()
+    c.click(mut s, left + (x0 + dense - 1) / dense, lane)
+    c.expect("a click on a clip's first point selects it", s.selected(1))
+    c.click(mut s, left + (x0 - 1) / dense, lane)
+    c.expect("one point to the left is the clip before", s.selected(0))
+    c.click(mut s, left + s.view.scale.px(s.demo.clips[3].start.value).to_i32() / dense + 1, lane)
+    c.expect("the two-frame clip can be clicked", s.selected(3))
+    c.click(mut s, left + s.view.scale.px(s.demo.clips[4].end()).to_i32() / dense + 4, lane)
+    c.expect("a click on empty space selects nothing", s.demo.selected == .None && s.demo.at == 0)
+
+    let under = s.view.scale.at(600 * dense.to_i64())
+    s.post(ui.engine.EV_MOVE, left + 600, lane)
+    for _i in 0..4 { let _ = s.sh.post_event(ui.engine.EV_SCROLL, 0u32, 0, 24 * 16) }
+    c.pass(mut s, 60)
+    let zoomed = s.view.scale
+    c.expect("the wheel zooms in and what is under the pointer stays", zoomed.per_px * 3 < s.view.fit().per_px && zoomed.px(under) == 600 * dense.to_i64())
+    let _ = s.sh.post_event(ui.engine.EV_MODS, 2u32, 0, 0)
+    let _ = s.sh.post_event(ui.engine.EV_SCROLL, 0u32, 0, 24 * 16)
+    c.pass(mut s, 60)
+    c.expect("Shift and wheel moves along", s.view.scale.per_px == zoomed.per_px && s.view.scale.origin < zoomed.origin)
+    let _ = s.sh.post_event(ui.engine.EV_MODS, 0u32, 0, 0)
+    let before = s.view.scale.origin
+    let _ = s.sh.post_event(ui.engine.EV_SCROLL, 0u32, 0 - 24 * 16, 0)
+    c.pass(mut s, 60)
+    c.expect("so does a sideways scroll", s.view.scale.per_px == zoomed.per_px && s.view.scale.origin > before)
+
+    c.press(mut s, KEY_HOME)
+    c.pass(mut s, 60)
+    c.expect("Home brings the start into view", s.view.scale.origin == 0)
+    c.press(mut s, KEY_SPACE)
+    let seen = true
+    for _i in 0u64..1800 {
+        c.pass(mut s, 1)
+        let px = s.view.scale.px(s.demo.at)
+        seen = seen && px >= 0 && px < s.view.track_px()
+    }
+    c.expect("15 seconds of playback keep the playhead in view", seen && s.demo.playing && s.view.scale.origin > 0)
+
+    let buttons = ruler - 34
+    c.click(mut s, left + 30, buttons)
+    c.expect("the Pause button pauses", !s.demo.playing)
+    c.press(mut s, KEY_SPACE)
+    c.expect("Space after the button plays, once", s.demo.playing)
+    c.click(mut s, left + 98, buttons)
+    c.expect("Rewind starts over and plays on", s.demo.playing && s.demo.at < SECOND / 10)
+    say("${c.done - c.failed} of ${c.done} checks passed")
+    c.failed == 0
+}

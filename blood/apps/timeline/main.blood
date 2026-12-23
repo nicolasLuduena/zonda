@@ -1,0 +1,236 @@
+/// `timeline`: the editor window on made-up data.
+///
+///   timeline                         a window: Space, Home, End, Left, Right, the mouse and its wheel
+///   ... --clips N                    how many clips (8)
+///   ... --missing N                  clip N has lost its media
+///   ... --rate 30000 1001            frames per second (24000 1001)
+///   ... --message "TEXT"             the line of text under the tracks
+///   ... --size W H  --scale 2        points, and device pixels per point off-screen
+///   ... --at MS --zoom N --select N --play   how it starts: position, wheel notches, clip
+///   timeline --shot out.png          off-screen, one picture
+///   timeline --close-after N         a window that closes after N refreshes
+///   timeline --bench 600 [--window]  what a refresh costs, off-screen at 120 Hz or in a window
+///   timeline --selftest              off-screen: keys and pointer, checked
+///   timeline --record | ffmpeg -f rawvideo -pix_fmt bgra -s 1280x800 -r 60 -i - out.mp4
+namespace timeline
+
+const REFRESH_NS: u64 = 8333333
+const SLOT: ui.ExternalSlot = ui.ExternalSlot { raw: 1u32 }
+
+extern service Sleep { fn us(n: u32) -> i32 = "usleep" }
+
+struct Options {
+    clips: u64 = 8
+    missing: u64 = 0
+    rate: Rate = Rate { num: 24000u32, den: 1001u32 }
+    message: str = ""
+    w: f32 = 1280.0
+    h: f32 = 800.0
+    double: bool = false
+    at_ms: u64 = 0
+    zoom: u64 = 0
+    select: u64 = 0
+    play: bool = false
+    shot: str = ""
+    refreshes: u64 = 0
+    bench: u64 = 0
+    window: bool = false
+    selftest: bool = false
+    record: bool = false
+}
+
+fn Options.offscreen(o: Options) -> bool { o.shot != "" || o.bench > 0 && !o.window || o.selftest || o.record }
+
+fn number(i: u64) -> Option<u64> needs { std.sys.Env } {
+    let .Some(arg) = std.sys.Env.arg(i) else { return .None }
+    try { Option<u64>.Some(arg.parse_u64()?) } catch { std.Malformed { .. } => .None, std.Overflow { .. } => .None }
+}
+
+fn parse() -> Option<Options> needs { std.sys.Env } {
+    let o = Options {}
+    let i: u64 = 0
+    while std.sys.Env.arg(i) is .Some(arg) {
+        i += 1
+        if arg == "--play" { o.play = true; continue }
+        if arg == "--window" { o.window = true; continue }
+        if arg == "--record" { o.record = true; continue }
+        if arg == "--selftest" { o.selftest = true; continue }
+        if arg == "--message" { o.message = std.sys.Env.arg(i)? }
+        else if arg == "--shot" { o.shot = std.sys.Env.arg(i)? }
+        else if arg == "--clips" { o.clips = number(i)? }
+        else if arg == "--missing" { o.missing = number(i)? }
+        else if arg == "--scale" { o.double = number(i)? == 2 }
+        else if arg == "--at" { o.at_ms = number(i)? }
+        else if arg == "--zoom" { o.zoom = number(i)? }
+        else if arg == "--select" { o.select = number(i)? }
+        else if arg == "--close-after" { o.refreshes = number(i)? }
+        else if arg == "--bench" { o.bench = number(i)? }
+        else if arg == "--size" { o.w = number(i)?.to_f32(); o.h = number(i + 1)?.to_f32(); i += 1 }
+        else if arg == "--rate" { o.rate = Rate { num: number(i)?.to_u32(), den: number(i + 1)?.to_u32() }; i += 1 }
+        else { return .None }
+        i += 1
+    }
+    if o.rate.num == 0 || o.rate.den == 0 { return .None }
+    .Some(o)
+}
+
+/// To standard output, or to standard error when that is closed.
+fn say(line: str) needs { std.sys.Stdio } { try { std.sys.Stdio.write_out("${line}\n")? } catch { std.sys.IoError { .. } => std.sys.Stdio.eprintln(line) } }
+
+/// The modifiers held down. Linux reports a wheel without them, so they are added here; and a held
+/// Space would otherwise start and stop playback over and over.
+@derive(Copy)
+struct Held { mods: u32 = 0u32 }
+
+fn Held.passed(mut h: Held, ev: ui.engine.HostEvent) -> Option<ui.engine.HostEvent> {
+    match ev.kind {
+        ui.engine.EV_MODS => h.mods = ev.mods & 15u32
+        ui.engine.EV_BLUR => h.mods = 0u32
+        ui.engine.EV_KEY => {
+            h.mods = ev.mods & 15u32
+            if ev.a == 32 && ev.mods & ui.engine.MOD_REPEAT != 0u32 { return .None }
+        }
+        ui.engine.EV_SCROLL => return .Some(ui.engine.HostEvent { mods: ev.mods | h.mods, ..ev })
+        _ => {}
+    }
+    .Some(ev)
+}
+
+/// The window, the view and what feeds it.
+struct Stage {
+    sh: ui.Window
+    w: ui.Scene<Msg>
+    ev: buf<ui.engine.HostEvent>
+    held: Held = Held {}
+    view: Timeline
+    demo: Demo
+}
+
+/// What one refresh cost, in nanoseconds.
+@derive(Copy)
+struct Cost { window: u64 = 0, picture: u64 = 0, submit: u64 = 0, drew: bool = false }
+
+const TEXT_SIZE: ui.OutlineText = ui.OutlineText { advance: 8.5 }
+
+fn Stage.open(o: Options) -> Option<Stage> needs { ui.WindowHost } {
+    let mode = if o.offscreen() {
+        ui.SurfaceMode.Headless { scale: if o.double { .Retina2x } else { .Scale1x } }
+    } else {
+        ui.SurfaceMode.Standard { min_w_pt: 480.0, min_h_pt: 320.0 }
+    }
+    let sh = ui.Window.open(o.w, o.h, "Zonda", ui.tokens.Theme.Dark, mode)
+    if !sh.is_open() { return .None }
+    // A posted event stops the host's own scripted input for off-screen runs.
+    if o.offscreen() { let _ = sh.post_event(ui.engine.EV_FOCUS, 0u32, 1, 0) }
+    let w = ui.Scene.open<Msg>(64, o.w, o.h)
+    w.reserve_paint(4096)
+    w.reserve_paint_text(1024)
+    let demo = Demo.new(o.rate, if o.selftest { 8 } else { o.clips }, o.missing)
+    demo.message = o.message.clone()
+    demo.at = std.num.min(o.at_ms.to_i64() * (SECOND / 1000), demo.duration)
+    if o.select > 0 { demo.selected = .Some("clip-${o.select - 1}") }
+    demo.playing = o.play
+    demo.from_at = demo.at
+    demo.from_ns = ui.WindowHost.now_ns()
+    let view = Timeline { picture_w: PICTURE_W.to_u32(), picture_h: PICTURE_H.to_u32() }
+    view.set_clips(demo.clips.clone())
+    let ev: buf<ui.engine.HostEvent> = std.buf.filled<ui.engine.HostEvent>(16, ui.engine.HostEvent { kind: 0u32, mods: 0u32, a: 0, b: 0, t_ns: 0u64 })
+    .Some(Stage { sh: move sh, w: move w, ev: move ev, view: move view, demo: move demo })
+}
+
+/// Hands waiting keys and pointer moves to the view. Returns false when the window closes.
+fn Stage.listen(mut s: Stage, wait_ms: u64) -> bool needs { ui.WindowHost } {
+    let got: [ui.engine.HostEvent; 16] = [ui.engine.HostEvent { kind: 0u32, mods: 0u32, a: 0, b: 0, t_ns: 0u64 }; 16]
+    let n: u64 = 0
+    {
+        let into: [ui.engine.HostEvent] = std.buf.slice_mut<ui.engine.HostEvent>(mut s.ev, 0u64, 16u64)
+        n = s.sh.poll_window(wait_ms, mut into, mut s.w, TEXT_SIZE)
+        for i in 0..n { got[i] = into[i] }
+    }
+    for i in 0..n {
+        if s.held.passed(got[i]) is .Some(ev) {
+            if !s.sh.route_event(ev, mut s.w, mut s.view) { return false }
+        }
+    }
+    true
+}
+
+/// One refresh: the data in, the wishes out, the picture, the window.
+fn Stage.refresh(mut s: Stage, now_ns: u64) -> Cost needs { ui.WindowHost } {
+    let cost = Cost {}
+    let t0 = ui.WindowHost.now_ns()
+    s.demo.carry_out(s.view.take_wishes(), now_ns)
+    s.demo.tick(now_ns)
+    s.demo.fill(mut s.view)
+    if s.demo.draw_picture() {
+        let _ = s.sh.upload_external(SLOT, s.demo.pixels, PICTURE_W, PICTURE_H, .Rgba8)
+        s.view.picture = .Some(ui.ImageId.external(SLOT))
+        s.w.invalidate()
+    }
+    let t1 = ui.WindowHost.now_ns()
+    s.w.input(mut s.view, ui.Input.Tick { now_ns })
+    let width = s.w.slab.v.vw
+    let room = Room { width, height: s.w.slab.v.vh, px_per_pt: s.sh.pixel_size().w.to_f32() / std.num.max(width, 1.0) }
+    if s.view.refresh(room, now_ns) { s.w.invalidate() }
+    let _ = s.sh.set_cursor(s.view.cursor())
+    let kind = s.w.step(s.view, mut s.sh, TEXT_SIZE)
+    let t2 = ui.WindowHost.now_ns()
+    cost.picture = t1 - t0
+    cost.window = t2 - t1
+    if kind is ui.engine.FrameKind.Idle { return cost }
+    // Presenting may wait for the display, so its own share is what the host reports.
+    let gpu_us = s.sh.present(mut s.w, kind, s.demo.playing)
+    cost.submit = gpu_us * 1000
+    cost.drew = gpu_us > 0
+    cost
+}
+
+pub fn main() -> u8 {
+    provide { ui.WindowHost, Sleep, std.sys.SystemEnv, std.sys.SystemStdio } {
+        let .Some(o) = parse() else {
+            std.sys.Stdio.eprintln("usage: timeline [--clips N] [--missing N] [--rate NUM DEN] [--message TEXT] [--size W H] [--scale 2] [--at MS] [--zoom N] [--select N] [--play] [--shot out.png | --bench N [--window] | --selftest | --record]")
+            return 2
+        }
+        let .Some(s) = Stage.open(o) else {
+            std.sys.Stdio.eprintln("timeline: no window")
+            return 1
+        }
+        let ok = s.run(o)
+        s.sh.close()
+        if ok { 0 } else { 1 }
+    }
+}
+
+fn Stage.run(mut s: Stage, o: Options) -> bool needs { ui.WindowHost, Sleep, std.sys.Stdio } {
+    if o.selftest { return selftest(mut s) }
+    if o.record { return record(mut s) }
+    if o.bench > 0 { return bench(mut s, o.bench, !o.window) }
+    if o.shot != "" {
+        let now = s.demo.from_ns
+        for i in 0u64..80 {
+            if i == 2 { s.wheel(0.5, 0 - o.zoom.to_i32() * 24) }
+            if !s.listen(0) { return false }
+            now += REFRESH_NS
+            let _ = s.refresh(now)
+        }
+        return s.sh.screenshot(o.shot)
+    }
+    let seen: u64 = 0
+    let busy = true
+    while s.listen(if busy { 0 } else { 50 }) {
+        if seen == 2 && o.zoom > 0 { s.wheel(0.5, 0 - o.zoom.to_i32() * 24) }
+        let cost = s.refresh(ui.WindowHost.now_ns())
+        busy = cost.drew
+        seen += 1
+        if o.refreshes > 0 && seen >= o.refreshes { break }
+    }
+    true
+}
+
+/// Turns the wheel over the ruler, `across` of the way along it.
+fn Stage.wheel(mut s: Stage, across: f32, points: i32) needs { ui.WindowHost } {
+    let x = (s.w.slab.v.vw * across * 16.0).to_i32()
+    let y = ((s.w.slab.v.vh - DOCK_H + 1.0 + GAP + BUTTONS_H + GAP + 10.0) * 16.0).to_i32()
+    let _ = s.sh.post_event(ui.engine.EV_MOVE, 0u32, x, y)
+    let _ = s.sh.post_event(ui.engine.EV_SCROLL, 0u32, 0, 0 - points * 16)
+}

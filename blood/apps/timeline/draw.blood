@@ -1,0 +1,320 @@
+/// How the window looks. Colours and sizes are the Rust window's (`docs/ui-style.md`).
+namespace timeline
+
+const CANVAS: ui.Color = ui.Color.from_rgb(0x131112u32, 1.0)
+const SURFACE: ui.Color = ui.Color.from_rgb(0x1B1819u32, 1.0)
+const RAISED: ui.Color = ui.Color.from_rgb(0x262223u32, 1.0)
+const HOVER: ui.Color = ui.Color.from_rgb(0x322D2Eu32, 1.0)
+const TRACK: ui.Color = ui.Color.from_rgb(0x0F0D0Eu32, 1.0)
+const LINE: ui.Color = ui.Color.from_rgb(0x2E292Au32, 1.0)
+const LINE_STRONG: ui.Color = ui.Color.from_rgb(0x4A4344u32, 1.0)
+const AMBER: ui.Color = ui.Color.from_rgb(0xE7A43Bu32, 1.0)
+const AMBER_SOFT: ui.Color = ui.Color.from_rgb(0x40311Fu32, 1.0)
+const RED: ui.Color = ui.Color.from_rgb(0xE72222u32, 1.0)
+const RED_SOFT: ui.Color = ui.Color.from_rgb(0x401A1Bu32, 1.0)
+const TEXT: ui.Color = ui.Color.from_rgb(0xF3ECEAu32, 1.0)
+const TEXT_SECOND: ui.Color = ui.Color.from_rgb(0xB5AAAAu32, 1.0)
+const TEXT_MUTED: ui.Color = ui.Color.from_rgb(0x81777Au32, 1.0)
+
+const BUTTONS_H: f32 = 26.0
+const RULER_H: f32 = 22.0
+const LANE_H: f32 = 56.0
+/// Shows which part of the timeline is in view.
+const OVERVIEW_H: f32 = 3.0
+const NOTE_H: f32 = 16.0
+const GAP: f32 = 8.0
+const DOCK_H: f32 = 1.0 + GAP + BUTTONS_H + GAP + TRACKS_H + GAP + NOTE_H + GAP
+const TRACKS_H: f32 = RULER_H + 1.0 + LANE_H + 4.0 + OVERVIEW_H
+const PICTURE_PAD: f32 = 12.0
+/// The red foot of a clip whose media is missing, where it is too narrow to say so.
+const FOOT_H: f32 = 12.0
+const NAME_PAD: f32 = 7.0
+/// With less room than this a clip is drawn without its name, and without its length.
+const NAMED_PT: f32 = 30.0
+const LENGTH_PT: f32 = 78.0
+
+/// What the picture area says when there is no picture to show, a sentence a line.
+fn Timeline.notice(t: Timeline) -> Vec<str> {
+    if t.clips.is_empty() { return ["This timeline has no clips yet."] }
+    if clip_at(t.clips, shown_tick(t)) is .Some(i) && t.clips[i].missing {
+        return ["Zonda can't find the media file for \"${shortened(t.clips[i].name, 32)}\".", "Put the file back where it was to see this clip."]
+    }
+    []
+}
+
+/// At most `most` characters of `s`, with an ellipsis where it was cut.
+fn shortened(s: str, most: u64) -> str {
+    let seen: u64 = 0
+    for i in 0..s.len() {
+        // Bytes 10xxxxxx go on with the character before.
+        if s.byte(i) & 0xC0u8 == 0x80u8 { continue }
+        if seen == most { return "${s[..i]}…" }
+        seen += 1
+    }
+    "${s}"
+}
+
+/// At the very end the last frame stays on screen.
+fn shown_tick(t: Timeline) -> i64 { std.num.min(t.playhead.value, std.num.max(t.duration.value - 1, 0)) }
+
+/// The line under the tracks: the message, or else the clip under the pointer, or else the
+/// selected one.
+fn Timeline.note(t: Timeline) -> str {
+    if t.message != "" { return t.message.clone() }
+    let shown = t.hovered
+    if shown is .None && t.selected is .Some(id) {
+        for i in 0..t.clips.len() {
+            if t.clips[i].id == id { shown = .Some(i); break }
+        }
+    }
+    if shown is .Some(i) {
+        let c = t.clips[i]
+        let missing = if c.missing { " · media file not found" } else { "" }
+        return "${c.name} · starts at ${timecode(c.start)} · lasts ${timecode(c.length)}${missing}"
+    }
+    ""
+}
+
+/// One line of text, its capitals centred in the height of the box.
+fn text_mark(x: f32, y: f32, w: f32, h: f32, size: f32, face: u8, color: ui.Color) -> ui.PaintText {
+    ui.PaintText { at: ui.Rect.new(x, y, w, h), color, font: ui.Font.sized(size, face), trim_cap: true }
+}
+
+impl ui.App<Msg> for Timeline {
+    fn draw(t: Timeline, mut v: ui.View<Msg>) {
+        let page = v.style(ui.Style { bg: .Some(SURFACE) })
+        let height = v.height()
+        v.col("window", ui.Box { w: .Fill, h: .Fill, style: page }) { mut v =>
+            v.key(ui.KeyIn.Space, ui.Mods {}, .TogglePlay)
+            v.key(ui.KeyIn.Home, ui.Mods {}, .GoTo(0))
+            v.key(ui.KeyIn.End, ui.Mods {}, .GoTo(t.duration.value))
+            v.key(ui.KeyIn.Left, ui.Mods {}, .Step(-1))
+            v.key(ui.KeyIn.Right, ui.Mods {}, .Step(1))
+            t.draw_picture(mut v, std.num.max(height - DOCK_H, 0.0))
+            t.draw_dock(mut v)
+        }
+    }
+    fn on(mut t: Timeline, msg: Msg, mut _cmds: ui.Cmds<Msg>) { t.update(msg) }
+}
+
+/// The largest whole-pixel picture that fits, centred on whole pixels.
+fn Timeline.picture_size(t: Timeline, height: f32) -> ui.Size {
+    let room_w = to_px(t.room.width, t.room)
+    let room_h = to_px(height, t.room)
+    let edge = to_px(PICTURE_PAD, t.room) * 2
+    let w = std.num.max(room_w - edge, 0)
+    let h = std.num.max(room_h - edge, 0)
+    let pw = std.num.max(t.picture_w.to_i64(), 1)
+    let ph = std.num.max(t.picture_h.to_i64(), 1)
+    if w * ph > h * pw { w = h * pw / ph } else { h = w * ph / pw }
+    // An odd remainder would put the picture's edge halfway through a pixel.
+    if w > 0 && (room_w - w) % 2 != 0 { w -= 1 }
+    if h > 0 && (room_h - h) % 2 != 0 { h -= 1 }
+    ui.Size { w: w.to_f32() / t.room.px_per_pt, h: h.to_f32() / t.room.px_per_pt }
+}
+
+fn Timeline.draw_picture(t: Timeline, mut v: ui.View<Msg>, height: f32) {
+    let canvas = v.style(ui.Style { bg: .Some(CANVAS), clip_children: true })
+    let notice = t.notice()
+    v.col("picture area", ui.Box { w: .Fill, h: .Fixed(height), align: .Center, justify: .Center, style: canvas }) { mut v =>
+        if !notice.is_empty() {
+            let words = v.style(ui.Style { color: .Some(TEXT_SECOND), font: ui.Font.aligned(13.0, ui.FACE_REGULAR, .Center) })
+            v.col("notice", ui.Box { w: .Fill, h: .Hug, gap: 6.0, pad: ui.Insets.xy(PAD, 0.0) }) { mut v =>
+                for i in 0..notice.len() { v.text_box("line $i", notice[i], .Fill, .Fixed(18.0), words) }
+            }
+        } else if t.picture is .Some(image) {
+            v.image("picture", t.picture_size(height), image)
+        }
+    }
+}
+
+fn Timeline.draw_dock(t: Timeline, mut v: ui.View<Msg>) {
+    let width = t.track_px().to_f32() / t.room.px_per_pt
+    v.col("dock", ui.Box { w: .Fill, h: .Fixed(DOCK_H), gap: GAP, pad: ui.Insets { left: PAD, top: 1.0 + GAP, right: 0.0, bottom: GAP } }) { mut v =>
+        let _ = v.paint_rect(ui.PaintRect { at: ui.Rect.new(0.0, 0.0, t.room.width, 1.0), fill: LINE })
+        t.draw_buttons(mut v, width)
+        t.draw_tracks(mut v, width)
+        v.stack("note", ui.Box { w: .Fixed(width), h: .Fixed(NOTE_H) }) { mut v =>
+            let _ = v.paint_text(t.note(), text_mark(0.0, 0.0, width, NOTE_H, 11.5, ui.FACE_REGULAR, TEXT_SECOND))
+        }
+    }
+}
+
+fn Timeline.draw_buttons(t: Timeline, mut v: ui.View<Msg>, width: f32) {
+    let live = t.duration.value > 0
+    let font = ui.Font.aligned(11.5, ui.FACE_SEMIBOLD, .Center)
+    let button = if live {
+        v.style(ui.Style { bg: .Some(RAISED), hover_bg: .Some(HOVER), pressed_bg: .Some(LINE), color: .Some(TEXT), font })
+    } else {
+        v.style(ui.Style { bg: .Some(SURFACE), hover_bg: .Some(SURFACE), pressed_bg: .Some(SURFACE), color: .Some(TEXT_MUTED), font })
+    }
+    v.row("buttons", ui.Box { w: .Fixed(width), h: .Fixed(BUTTONS_H), gap: 4.0, align: .Center }) { mut v =>
+        v.button_box("play", if t.playing { "Pause" } else { "Play" }, .Fixed(64.0), .Fixed(BUTTONS_H), button, .TogglePlay)
+        v.button_box("rewind", "Rewind", .Fixed(64.0), .Fixed(BUTTONS_H), button, .GoTo(0))
+        v.stack("clock", ui.Box { w: .Fixed(200.0), h: .Fixed(BUTTONS_H) }) { mut v =>
+            let _ = v.paint_text(timecode(t.playhead), text_mark(10.0, 0.0, 86.0, BUTTONS_H, 11.0, ui.FACE_MONO, TEXT))
+            let _ = v.paint_text("/ ${timecode(t.duration)}", text_mark(96.0, 0.0, 100.0, BUTTONS_H, 11.0, ui.FACE_MONO, TEXT_MUTED))
+        }
+        // The rest of the row is for the editing buttons.
+        v.space()
+    }
+}
+
+fn Timeline.draw_tracks(t: Timeline, mut v: ui.View<Msg>, width: f32) {
+    let clip = v.style(ui.Style { clip_children: true })
+    v.stack("tracks", ui.Box { w: .Fixed(width), h: .Fixed(TRACKS_H), style: clip }) { mut v =>
+        v.col("rows", ui.Box { w: .Fixed(width), h: .Fixed(TRACKS_H) }) { mut v =>
+            v.stack("ruler", ui.Box { w: .Fixed(width), h: .Fixed(RULER_H), style: clip }) { mut v => t.draw_ruler(mut v, width) }
+            v.on_input(|move e: ui.InputEvent| -> ui.Reply<Msg> {
+                match e.kind {
+                    .Down { button, .. } => if button == ui.Button.Left { .Send(Msg.Scrub(e.x)) } else { .Pass }
+                    .Move => if t.scrub is .Some(_) { .Send(Msg.Scrub(e.x)) } else { .Send(Msg.Point { at: .Ruler, x: e.x }) }
+                    .Up { .. } => .Send(Msg.ScrubEnd)
+                    .Cancel => .Send(Msg.ScrubEnd)
+                    .Leave => .Send(Msg.Point { at: .Nothing, x: e.x })
+                    .Wheel { dx, dy, precise } => .Send(Msg.Wheel { x: e.x, dx, dy, along: e.mods.shift, precise })
+                    _ => .Pass
+                }
+            })
+            v.spacer("seam", .Fixed(width), .Fixed(1.0))
+            v.stack("lane", ui.Box { w: .Fixed(width), h: .Fixed(LANE_H), style: clip }) { mut v => t.draw_lane(mut v, width) }
+            v.on_input(|move e: ui.InputEvent| -> ui.Reply<Msg> {
+                match e.kind {
+                    .Down { button, .. } => if button == ui.Button.Left { .Send(Msg.Press(e.x)) } else { .Pass }
+                    .Move => .Send(Msg.Point { at: .Lane, x: e.x })
+                    .Leave => .Send(Msg.Point { at: .Nothing, x: e.x })
+                    .Wheel { dx, dy, precise } => .Send(Msg.Wheel { x: e.x, dx, dy, along: e.mods.shift, precise })
+                    _ => .Pass
+                }
+            })
+            v.spacer("gap", .Fixed(width), .Fixed(4.0))
+            v.stack("overview", ui.Box { w: .Fixed(width), h: .Fixed(OVERVIEW_H) }) { mut v => t.draw_overview(mut v, width) }
+        }
+        // Drawn after the ruler and the lane, and so over their text.
+        if t.duration.value > 0 {
+            v.stack("needle", ui.Box { w: .Fixed(width), h: .Fixed(TRACKS_H) }) { mut v => t.draw_needle(mut v) }
+        }
+    }
+}
+
+/// The playhead's left edge in points. It is two points wide and stays whole at both ends.
+fn Timeline.needle_x(t: Timeline) -> f32 {
+    let wide = to_px(2.0, t.room)
+    std.num.clamp(t.scale.px(t.playhead.value), 0 - wide, std.num.max(t.track_px() - wide, 0)).to_f32() / t.room.px_per_pt
+}
+
+fn Timeline.draw_needle(t: Timeline, mut v: ui.View<Msg>) {
+    let px = t.scale.px(t.playhead.value)
+    if px < 0 || px > t.track_px() { return }
+    let x = t.needle_x()
+    let _ = v.paint_rect(ui.PaintRect { at: ui.Rect.new(x, 0.0, 2.0, RULER_H + 1.0 + LANE_H), fill: AMBER })
+    // A grip to aim for.
+    let _ = v.paint_rect(ui.PaintRect { at: ui.Rect.new(x - 3.0, 0.0, 8.0, 6.0), fill: AMBER })
+}
+
+fn Timeline.draw_ruler(t: Timeline, mut v: ui.View<Msg>, width: f32) {
+    let ppp = t.room.px_per_pt
+    let hair = 1.0 / ppp
+    let _ = v.paint_rect(ui.PaintRect { at: ui.Rect.new(0.0, 0.0, width, RULER_H), fill: TRACK })
+    if t.duration.value <= 0 { return }
+    let done = std.num.clamp(t.scale.px(t.playhead.value).to_f32() / ppp, 0.0, width)
+    let _ = v.paint_rect(ui.PaintRect { at: ui.Rect.new(0.0, 0.0, done, RULER_H), fill: AMBER_SOFT })
+    for m in t.marks {
+        let h: f32 = if m.major { RULER_H - 6.0 } else { 4.0 }
+        let _ = v.paint_rect(ui.PaintRect { at: ui.Rect.new(m.px.to_f32() / ppp, RULER_H - h, hair, h), fill: LINE_STRONG })
+    }
+    for l in t.labels {
+        let _ = v.paint_text(l.text, text_mark(l.px.to_f32() / ppp + 5.0, 0.0, label_width(t.duration.value) + 2.0, RULER_H - 4.0, 10.5, ui.FACE_MONO, TEXT_SECOND))
+    }
+}
+
+fn Timeline.draw_lane(t: Timeline, mut v: ui.View<Msg>, width: f32) {
+    let ppp = t.room.px_per_pt
+    let hair = 1.0 / ppp
+    let _ = v.paint_rect(ui.PaintRect { at: ui.Rect.new(0.0, 0.0, width, LANE_H), fill: TRACK })
+    if t.clips.is_empty() {
+        let _ = v.paint_text("No clips", text_mark(10.0, 0.0, 200.0, LANE_H, 11.5, ui.FACE_REGULAR, TEXT_MUTED))
+        return
+    }
+    let top: f32 = 3.0
+    let tall = LANE_H - 6.0
+    let edge = t.track_px()
+    for b in t.blocks {
+        if b.tiny { continue }
+        let x0 = std.num.max(b.x0, -4).to_f32() / ppp
+        // One dark pixel keeps neighbours apart.
+        let w = std.num.min(b.x1, edge + 4).to_f32() / ppp - x0 - hair
+        // A clip too narrow for a red box gets a red foot, like the tiny ones.
+        let missing = b.missing && w >= 8.0
+        let hot = t.hovered is .Some(i) && i == b.clip
+        let fill = if missing { RED_SOFT } else if hot { HOVER } else { RAISED }
+        let _ = v.paint_rect(ui.PaintRect { at: ui.Rect.new(x0, top, w, tall), fill, border_w: hair, border_color: if missing { RED } else { LINE_STRONG } })
+        if b.missing && !missing { let _ = v.paint_rect(ui.PaintRect { at: ui.Rect.new(x0, top + tall - FOOT_H, w, FOOT_H), fill: RED }) }
+    }
+    let cell = t.tiny_px()
+    for i in 0..t.blocks.len() {
+        let b = t.blocks[i]
+        if !b.tiny { continue }
+        let x0 = b.x0.to_f32() / ppp
+        let w = (b.x1 - b.x0).to_f32() / ppp
+        let _ = v.paint_rect(ui.PaintRect { at: ui.Rect.new(x0, top, w, tall), fill: LINE_STRONG })
+        // A gap in each cell, so that many small clips don't look like one large one.
+        let x = b.x0
+        while x < b.x1 {
+            let _ = v.paint_rect(ui.PaintRect { at: ui.Rect.new(x.to_f32() / ppp + hair, top + hair, (cell - 1).to_f32() / ppp, tall - hair * 2.0), fill: RAISED })
+            x += cell
+        }
+        // The last cell is closed, unless the next block goes on from it.
+        if i + 1 == t.blocks.len() || t.blocks[i + 1].x0 > b.x1 {
+            let _ = v.paint_rect(ui.PaintRect { at: ui.Rect.new(x0 + w - hair, top, hair, tall), fill: LINE_STRONG })
+        }
+        // Too narrow for a word or a red box: a red foot says that media is missing here.
+        if b.missing { let _ = v.paint_rect(ui.PaintRect { at: ui.Rect.new(x0, top + tall - FOOT_H, w, FOOT_H), fill: RED }) }
+    }
+    if t.selected is .Some(id) { t.draw_selected(mut v, id, top, tall) }
+    for b in t.blocks {
+        if b.tiny { continue }
+        // The name keeps to the visible part of its clip.
+        let x0 = std.num.max(b.x0, 0).to_f32() / ppp + NAME_PAD
+        let x1 = std.num.min(b.x1, edge).to_f32() / ppp - NAME_PAD
+        if x1 - x0 < NAMED_PT { continue }
+        let c = t.clips[b.clip]
+        let _ = v.paint_text(c.name, text_mark(x0, top + 6.0, x1 - x0, 16.0, 11.5, ui.FACE_MEDIUM, TEXT))
+        if x1 - x0 < (if c.missing { 40.0 } else { LENGTH_PT }) { continue }
+        let under = if c.missing { "Missing" } else { timecode(c.length) }
+        let _ = v.paint_text(under, text_mark(x0, top + 26.0, x1 - x0, 14.0, 10.5, if c.missing { ui.FACE_REGULAR } else { ui.FACE_MONO }, TEXT_SECOND))
+    }
+}
+
+/// The amber frame, at least as wide as a tiny clip's cell.
+fn Timeline.draw_selected(t: Timeline, mut v: ui.View<Msg>, id: str, top: f32, tall: f32) {
+    let ppp = t.room.px_per_pt
+    let from = first_ending_after(t.clips, t.scale.at(-8))
+    for i in from..t.clips.len() {
+        let c = t.clips[i]
+        let x0 = t.scale.px(c.start.value)
+        if x0 >= t.track_px() { return }
+        if c.id != id { continue }
+        let x1 = t.scale.px(c.end())
+        if x1 - x0 < t.tiny_px() {
+            let cell = cell_px(c.start.value, t.scale, t.tiny_px())
+            let _ = v.paint_rect(ui.PaintRect { at: ui.Rect.new(cell.to_f32() / ppp, top, t.tiny_px().to_f32() / ppp, tall), fill: AMBER })
+            return
+        }
+        let left = std.num.max(x0, -8).to_f32() / ppp
+        let w = std.num.min(x1, t.track_px() + 8).to_f32() / ppp - left - 1.0 / ppp
+        let _ = v.paint_rect(ui.PaintRect { at: ui.Rect.new(left, top, w, tall), fill: ui.Color.clear(), border_w: 2.0, border_color: AMBER })
+        return
+    }
+}
+
+fn Timeline.draw_overview(t: Timeline, mut v: ui.View<Msg>, width: f32) {
+    if t.fitted && t.scale == t.goal || t.duration.value <= 0 { return }
+    let _ = v.paint_rect(ui.PaintRect { at: ui.Rect.new(0.0, 0.0, width, OVERVIEW_H), fill: TRACK })
+    let all = t.fit()
+    let ppp = t.room.px_per_pt
+    let x0 = all.px(t.scale.origin).to_f32() / ppp
+    let x1 = std.num.min(all.px(t.scale.at(t.track_px())).to_f32() / ppp, width)
+    let w = std.num.max(x1 - x0, 12.0)
+    let _ = v.paint_rect(ui.PaintRect { at: ui.Rect.new(std.num.min(x0, width - w), 0.0, w, OVERVIEW_H), fill: LINE_STRONG })
+}

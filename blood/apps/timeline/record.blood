@@ -1,0 +1,108 @@
+/// `--record`: a short tour of the window, drawn off-screen and written to standard output as raw
+/// BGRA frames, 60 a second, for FFmpeg to read. The pointer is painted in, as no window system is
+/// there to do it.
+namespace timeline
+
+struct Tour { now: u64, pixels: Vec<u8>, w: i64, x: f64, y: f64 }
+
+fn Tour.frame(mut t: Tour, mut s: Stage) needs { ui.WindowHost, std.sys.Stdio } fails { std.sys.IoError } {
+    for _i in 0u64..2 {
+        let _ = s.listen(0)
+        t.now += REFRESH_NS
+        let _ = s.refresh(t.now)
+    }
+    let _ = s.sh.read_pixels(mut t.pixels)
+    // An arrow: each row a little wider than the last, with a dark edge.
+    for row in 0i64..17 {
+        let wide = if row < 12 { row } else { 17 - row }
+        for col in 0i64..=wide {
+            let p = ((t.y.to_i64() + row) * t.w + t.x.to_i64() + col) * 4
+            if p < 0 || p + 4 > t.pixels.len().to_i64() || t.x.to_i64() + col >= t.w { continue }
+            let shade: u8 = if col == 0 || col == wide || row == 16 { 20u8 } else { 245u8 }
+            for channel in 0i64..3 { t.pixels[(p + channel).to_u64()] = shade }
+        }
+    }
+    std.sys.Stdio.write_out(t.pixels)?
+}
+
+fn Tour.wait(mut t: Tour, mut s: Stage, frames: u64) needs { ui.WindowHost, std.sys.Stdio } fails { std.sys.IoError } {
+    for _i in 0..frames { t.frame(mut s)? }
+}
+
+/// Moves the pointer there in `frames` frames, slowly at both ends.
+fn Tour.glide(mut t: Tour, mut s: Stage, x: i32, y: i32, frames: u64) needs { ui.WindowHost, std.sys.Stdio } fails { std.sys.IoError } {
+    let (x0, y0) = (t.x, t.y)
+    for i in 1..=frames {
+        let part = i.to_f64() / frames.to_f64()
+        let eased = part * part * (3.0 - 2.0 * part)
+        t.x = x0 + (x.to_f64() - x0) * eased
+        t.y = y0 + (y.to_f64() - y0) * eased
+        let _ = s.sh.post_event(ui.engine.EV_MOVE, 0u32, (t.x * 16.0).to_i32(), (t.y * 16.0).to_i32())
+        t.frame(mut s)?
+    }
+}
+
+fn Tour.button(mut t: Tour, mut s: Stage, down: bool) needs { ui.WindowHost, std.sys.Stdio } fails { std.sys.IoError } {
+    s.post(if down { ui.engine.EV_DOWN } else { ui.engine.EV_UP }, t.x.to_i32(), t.y.to_i32())
+    t.wait(mut s, 4)?
+}
+
+fn Tour.key(mut t: Tour, mut s: Stage, code: i32) needs { ui.WindowHost, std.sys.Stdio } fails { std.sys.IoError } {
+    let _ = s.sh.post_event(ui.engine.EV_KEY, 0u32, code, 0)
+    t.wait(mut s, 12)?
+}
+
+fn Tour.roll(mut t: Tour, mut s: Stage, notches: i32, mods: u32 = 0u32) needs { ui.WindowHost, std.sys.Stdio } fails { std.sys.IoError } {
+    let _ = s.sh.post_event(ui.engine.EV_MODS, mods, 0, 0)
+    for _i in 0..notches.abs() {
+        let _ = s.sh.post_event(ui.engine.EV_SCROLL, 0u32, 0, if notches > 0 { 24 * 16 } else { 0 - 24 * 16 })
+        t.wait(mut s, 7)?
+    }
+    let _ = s.sh.post_event(ui.engine.EV_MODS, 0u32, 0, 0)
+    t.wait(mut s, 25)?
+}
+
+fn Tour.run(mut t: Tour, mut s: Stage) needs { ui.WindowHost, std.sys.Stdio } fails { std.sys.IoError } {
+    let right = s.w.slab.v.vw.to_i32()
+    let ruler = s.ruler_y()
+    let lane = s.lane_y()
+    t.wait(mut s, 30)?
+    // Plays, then drags along the ruler and over the picture.
+    t.key(mut s, KEY_SPACE)?
+    t.wait(mut s, 120)?
+    t.glide(mut s, right / 4, ruler, 40)?
+    t.button(mut s, true)?
+    t.glide(mut s, right * 3 / 4, ruler, 90)?
+    t.glide(mut s, right / 2, ruler - 200, 60)?
+    t.button(mut s, false)?
+    // Selects clips, and nothing.
+    t.glide(mut s, right / 3, lane, 40)?
+    t.button(mut s, true)?
+    t.button(mut s, false)?
+    t.wait(mut s, 25)?
+    t.glide(mut s, right / 2, lane, 30)?
+    t.button(mut s, true)?
+    t.button(mut s, false)?
+    t.wait(mut s, 25)?
+    // Zooms around the pointer, steps frames, moves along and plays until the page turns.
+    t.roll(mut s, 9)?
+    for _i in 0u64..6 { t.key(mut s, KEY_RIGHT)? }
+    t.roll(mut s, 6, 2u32)?
+    t.roll(mut s, -4)?
+    t.key(mut s, KEY_SPACE)?
+    t.wait(mut s, 260)?
+    t.roll(mut s, -12)?
+    t.key(mut s, KEY_HOME)?
+    t.wait(mut s, 60)?
+}
+
+fn record(mut s: Stage) -> bool needs { ui.WindowHost, std.sys.Stdio } {
+    let size = s.sh.pixel_size()
+    let t = Tour { now: s.demo.from_ns, pixels: std.Vec.filled<u8>(size.w.to_u64() * size.h.to_u64() * 4, 0u8), w: size.w.to_i64(), x: 640.0, y: 300.0 }
+    try { t.run(mut s)?; true } catch {
+        std.sys.IoError { .. } => {
+            std.sys.Stdio.eprintln("timeline: nothing reads the recording any more")
+            false
+        }
+    }
+}
