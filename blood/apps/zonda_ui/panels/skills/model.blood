@@ -181,7 +181,14 @@ pub struct SkillsCatalog {
 /// Parses a `zondad` skills or plugins JSON payload into a deterministically ordered,
 /// bounded `SkillsCatalog` without panicking on malformed or hostile entries.
 pub fn SkillsCatalog.from_json_str(raw: str) -> Result<SkillsCatalog, str> {
-    parse_catalog_cursor(std.json.Cursor.new(raw))
+    if (try zonda.client.validate_json_depth(std.bytes.of_str(raw), zonda.client.DEFAULT_MAX_PROTO_JSON_DEPTH)) is .Err(err) {
+        return .Err(err.message())
+    }
+    let parsed = try std.json.Value.parse(raw)
+    let .Ok(root) = parsed else {
+        return .Err("malformed skills JSON payload")
+    }
+    parse_catalog_value(root)
 }
 
 /// Returns enabled Skills formatted as localized `ActiveSkillBadge` items for `locale`.
@@ -189,47 +196,41 @@ pub fn SkillsCatalog.active_badges(cat: SkillsCatalog, locale: str) -> Vec<Activ
     [skill.to_active_badge(locale) for skill in cat.skills if skill.enabled]
 }
 
-priv fn parse_catalog_cursor(root: std.json.Cursor) -> Result<SkillsCatalog, str> {
-    let root_kind = try root.kind()
-    let .Ok(.Object) = root_kind else {
+priv fn json_obj_last_idx(keys: buf<str>, target: str) -> Option<u64> {
+    let i = keys.len()
+    while i > 0 {
+        i -= 1
+        if keys.get(i) == target {
+            return .Some(i)
+        }
+    }
+    .None
+}
+
+priv fn parse_catalog_value(root: std.json.Value) -> Result<SkillsCatalog, str> {
+    let .Object { keys, values } = root else {
         return .Err("skills payload must be a JSON object")
     }
 
     let warning_count: u64 = 0
+    if json_obj_last_idx(keys, "warnings") is .Some(w_idx) {
+        if values[w_idx] is .List { items } {
+            warning_count = items.len()
+        }
+    }
+
     let skills: Vec<SkillItem> = []
     let seen_ids: Map<str, bool> = Map.new()
-
-    let cur = root
-    loop {
-        let next = try cur.next_field()
-        let .Ok(opt_f) = next else { return .Err("skills payload must be a JSON object") }
-        let .Some(f) = opt_f else { break }
-        if f.key_eq("warnings") {
-            let wk = try f.value.kind()
-            if wk is .Ok(.Array) {
-                let wcur = f.value
-                loop {
-                    let elem = try wcur.next_elem()
-                    let .Ok(.Some(_)) = elem else { break }
-                    warning_count += 1
-                }
-            }
-        } else if f.key_eq("skills") {
-            let sk = try f.value.kind()
-            if !(sk is .Ok(.Array)) {
-                return .Err("skills field must be a JSON array")
-            }
-            let scur = f.value
-            let scanned: u64 = 0
-            while scanned < MAX_RAW_SKILLS_SCAN {
-                let elem = try scur.next_elem()
-                let .Ok(.Some(entry)) = elem else { break }
-                scanned += 1
-                if skills.len() >= MAX_CATALOG_SKILLS { break }
-                if parse_skill_entry(entry) is .Some(item) && !seen_ids.contains(item.id) {
-                    seen_ids.insert(item.id.clone(), true)
-                    skills.push(move item)
-                }
+    if json_obj_last_idx(keys, "skills") is .Some(s_idx) {
+        let .List { items } = values[s_idx] else {
+            return .Err("skills field must be a JSON array")
+        }
+        let scan_limit = if items.len() < MAX_RAW_SKILLS_SCAN { items.len() } else { MAX_RAW_SKILLS_SCAN }
+        for i in 0u64..scan_limit {
+            if skills.len() >= MAX_CATALOG_SKILLS { break }
+            if parse_skill_entry(items[i]) is .Some(item) && !seen_ids.contains(item.id) {
+                seen_ids.insert(item.id.clone(), true)
+                skills.push(move item)
             }
         }
     }
@@ -253,71 +254,64 @@ priv fn sort_skills_by_id(mut skills: Vec<SkillItem>) {
     }
 }
 
-priv fn parse_skill_entry(entry: std.json.Cursor) -> Option<SkillItem> {
-    let ek = try entry.kind()
-    if !(ek is .Ok(.Object)) { return .None }
+priv fn parse_skill_entry(entry: view std.json.Value) -> Option<SkillItem> {
+    let .Object { keys, values } = entry else { return .None }
+    let .Some(skill_idx) = json_obj_last_idx(keys, "skill") else { return .None }
+    let .Object { keys: sk_keys, values: sk_values } = values[skill_idx] else { return .None }
 
-    let id: Option<str> = .None
-    let name: Option<str> = .None
+    let .Some(id_idx) = json_obj_last_idx(sk_keys, "id") else { return .None }
+    let .Str { value: raw_id } = sk_values[id_idx] else { return .None }
+    if validate_skill_id(raw_id) is .Err(_) { return .None }
+
+    let .Some(name_idx) = json_obj_last_idx(sk_keys, "name") else { return .None }
+    let .Str { value: raw_name } = sk_values[name_idx] else { return .None }
+    let .Some(skill_name) = bounded_text(raw_name, MAX_SKILL_NAME_BYTES) else { return .None }
+    if skill_name.trim() == "" { return .None }
+
     let description: Option<str> = .None
-    let localized: Map<str, SkillLocalizedMeta> = Map.new()
-    let has_skill_obj = false
-    let source: SkillProvenance = .Builtin
-    let enabled = true
-    let disabled_by_global = false
-    let disabled_by_project: Option<bool> = .None
-
-    let cur = entry
-    loop {
-        let next = try cur.next_field()
-        let .Ok(.Some(f)) = next else { break }
-        if f.key_eq("skill") {
-            let sk = try f.value.kind()
-            if sk is .Ok(.Object) {
-                has_skill_obj = true
-                let sfields = f.value
-                loop {
-                    let snext = try sfields.next_field()
-                    let .Ok(.Some(sf)) = snext else { break }
-                    if sf.key_eq("id") {
-                        if (try sf.value.as_str()) is .Ok(raw_id) { id = .Some(raw_id) }
-                    } else if sf.key_eq("name") {
-                        if (try sf.value.as_str()) is .Ok(raw_name) {
-                            if bounded_text(raw_name, MAX_SKILL_NAME_BYTES) is .Some(clean) && clean.trim() != "" {
-                                name = .Some(clean)
-                            }
-                        }
-                    } else if sf.key_eq("description") {
-                        if (try sf.value.as_str()) is .Ok(raw_desc) {
-                            if bounded_text(raw_desc, MAX_SKILL_DESCRIPTION_BYTES) is .Some(clean) && clean.trim() != "" {
-                                description = .Some(clean)
-                            }
-                        }
-                    } else if sf.key_eq("localized") {
-                        localized = parse_localized_map(sf.value)
-                    }
-                }
+    if json_obj_last_idx(sk_keys, "description") is .Some(desc_idx) {
+        if sk_values[desc_idx] is .Str { value: raw_desc } {
+            if bounded_text(raw_desc, MAX_SKILL_DESCRIPTION_BYTES) is .Some(clean) && clean.trim() != "" {
+                description = .Some(clean)
             }
-        } else if f.key_eq("source") {
-            if (try f.value.as_str()) is .Ok(raw_src) {
-                source = parse_provenance(raw_src)
-            }
-        } else if f.key_eq("enabled") {
-            if (try f.value.as_bool()) is .Ok(v) { enabled = v }
-        } else if f.key_eq("disabled_by_global") {
-            if (try f.value.as_bool()) is .Ok(v) { disabled_by_global = v }
-        } else if f.key_eq("disabled_by_project") {
-            if (try f.value.as_bool()) is .Ok(v) { disabled_by_project = .Some(v) }
         }
     }
 
-    if !has_skill_obj { return .None }
-    let .Some(skill_id) = id else { return .None }
-    if validate_skill_id(skill_id) is .Err(_) { return .None }
-    let .Some(skill_name) = name else { return .None }
+    let source: SkillProvenance = .Builtin
+    if json_obj_last_idx(keys, "source") is .Some(src_idx) {
+        if values[src_idx] is .Str { value: raw_src } {
+            source = parse_provenance(raw_src)
+        }
+    }
+
+    let enabled = true
+    if json_obj_last_idx(keys, "enabled") is .Some(en_idx) {
+        if values[en_idx] is .Bool { value: v } {
+            enabled = v
+        }
+    }
+
+    let disabled_by_global = false
+    if json_obj_last_idx(keys, "disabled_by_global") is .Some(dbg_idx) {
+        if values[dbg_idx] is .Bool { value: v } {
+            disabled_by_global = v
+        }
+    }
+
+    let disabled_by_project: Option<bool> = .None
+    if json_obj_last_idx(keys, "disabled_by_project") is .Some(dbp_idx) {
+        if values[dbp_idx] is .Bool { value: v } {
+            disabled_by_project = .Some(v)
+        }
+    }
+
+    let localized: Map<str, SkillLocalizedMeta> = Map.new()
+    if json_obj_last_idx(sk_keys, "localized") is .Some(loc_idx) {
+        localized = parse_localized_map(sk_values[loc_idx])
+    }
 
     .Some(SkillItem {
-        id: skill_id
+        id: raw_id.clone()
         name: skill_name
         description
         source
@@ -328,53 +322,44 @@ priv fn parse_skill_entry(entry: std.json.Cursor) -> Option<SkillItem> {
     })
 }
 
-priv fn parse_localized_map(val: std.json.Cursor) -> Map<str, SkillLocalizedMeta> {
+priv fn parse_localized_map(val: view std.json.Value) -> Map<str, SkillLocalizedMeta> {
     let out: Map<str, SkillLocalizedMeta> = Map.new()
-    let lk = try val.kind()
-    if !(lk is .Ok(.Object)) { return out }
-    let cur = val
-    let scanned: u64 = 0
-    loop {
-        if scanned >= MAX_LOCALIZED_VARIANTS_PER_SKILL { break }
-        let next = try cur.next_field()
-        let .Ok(opt_f) = next else { break }
-        let .Some(f) = opt_f else { break }
-        scanned += 1
-        let ok_tag = try f.key_str()
-        if ok_tag is .Ok(tag) && tag != "" && tag.len() <= MAX_LOCALE_TAG_BYTES && !has_nul_or_control(tag) {
-            if parse_localized_entry(f.value) is .Some(meta) {
-                out.insert(tag.clone(), meta.clone())
+    let .Object { keys, values } = val else { return out }
+    let last_idx: Map<str, u64> = Map.new()
+    for i in 0u64..keys.len() {
+        last_idx.insert(keys[i].clone(), i)
+    }
+    let unique_tags = last_idx.keys()
+    unique_tags.sort()
+    let scan_limit = if unique_tags.len() < MAX_LOCALIZED_VARIANTS_PER_SKILL { unique_tags.len() } else { MAX_LOCALIZED_VARIANTS_PER_SKILL }
+    for i in 0u64..scan_limit {
+        let tag = unique_tags[i]
+        if tag == "" || tag.len() > MAX_LOCALE_TAG_BYTES || has_nul_or_control(tag) { continue }
+        if last_idx.get_cloned(tag) is .Some(idx) {
+            if parse_localized_entry(values[idx]) is .Some(meta) {
+                out.insert(tag.clone(), move meta)
             }
         }
     }
     out
 }
 
-priv fn parse_localized_entry(val: std.json.Cursor) -> Option<SkillLocalizedMeta> {
-    let vk = try val.kind()
-    if !(vk is .Ok(.Object)) { return .None }
-    let loc_name: Option<str> = .None
+priv fn parse_localized_entry(val: view std.json.Value) -> Option<SkillLocalizedMeta> {
+    let .Object { keys, values } = val else { return .None }
+    let .Some(name_idx) = json_obj_last_idx(keys, "name") else { return .None }
+    let .Str { value: raw_n } = values[name_idx] else { return .None }
+    let .Some(loc_name) = bounded_text(raw_n, MAX_SKILL_NAME_BYTES) else { return .None }
+    if loc_name.trim() == "" { return .None }
+
     let loc_desc: Option<str> = .None
-    let vcur = val
-    loop {
-        let vnext = try vcur.next_field()
-        let .Ok(.Some(vf)) = vnext else { break }
-        if vf.key_eq("name") {
-            if (try vf.value.as_str()) is .Ok(raw_n) {
-                if bounded_text(raw_n, MAX_SKILL_NAME_BYTES) is .Some(clean) && clean.trim() != "" {
-                    loc_name = .Some(clean)
-                }
-            }
-        } else if vf.key_eq("description") {
-            if (try vf.value.as_str()) is .Ok(raw_d) {
-                if bounded_text(raw_d, MAX_SKILL_DESCRIPTION_BYTES) is .Some(clean) && clean.trim() != "" {
-                    loc_desc = .Some(clean)
-                }
+    if json_obj_last_idx(keys, "description") is .Some(desc_idx) {
+        if values[desc_idx] is .Str { value: raw_d } {
+            if bounded_text(raw_d, MAX_SKILL_DESCRIPTION_BYTES) is .Some(clean) && clean.trim() != "" {
+                loc_desc = .Some(clean)
             }
         }
     }
-    let .Some(n) = loc_name else { return .None }
-    .Some(SkillLocalizedMeta { name: n.clone(), description: loc_desc.clone() })
+    .Some(SkillLocalizedMeta { name: loc_name, description: loc_desc })
 }
 
 priv fn parse_provenance(raw: str) -> SkillProvenance {
@@ -683,27 +668,6 @@ pub fn SkillsPanelState.fail_toggle(mut s: SkillsPanelState, skill_id: str, requ
 pub fn SkillsPanelState.cancel_toggle(mut s: SkillsPanelState, skill_id: str, request_gen: u64) {
     if s.pending_toggles.get_cloned(skill_id) == .Some(request_gen) {
         let _ = s.pending_toggles.remove(skill_id)
-    }
-}
-
-/// Clears only the oldest (lowest-generation) in-flight toggle guard on a FIFO daemon toggle
-/// error so concurrent toggles for other Skills can still apply cleanly.
-fn SkillsPanelState.fail_oldest_pending_toggle(mut s: SkillsPanelState, error: str) {
-    let oldest_id: Option<str> = .None
-    let oldest_gen: u64 = 0
-    let keys = s.pending_toggles.keys()
-    keys.sort()
-    for skill_id in keys {
-        if s.pending_toggles.get_cloned(skill_id) is .Some(g) {
-            if oldest_id is .None || g < oldest_gen {
-                oldest_id = .Some(skill_id.clone())
-                oldest_gen = g
-            }
-        }
-    }
-    if oldest_id is .Some(skill_id) {
-        let _ = s.pending_toggles.remove(skill_id)
-        s.set_error_message(.Some(error.clone()))
     }
 }
 

@@ -113,6 +113,9 @@ pub fn build_list_skills_route(project_dir: Option<str>, config_dir: Option<str>
     if locale is .Some(raw) {
         let trimmed = raw.trim()
         if trimmed != "" {
+            if (try zonda.doc.validate_bcp47_language_tag(trimmed)) is .Err(err) {
+                fail zonda.client.ClientError.InvalidIdentifier { field: "locale", reason: err.message() }
+            }
             params.push(("locale", trimmed.clone()))
         }
     }
@@ -246,13 +249,7 @@ priv fn refresh_active_badges(mut s: State, desk: zonda_ui.Desk) {
 }
 
 priv fn on_answer(mut s: State, tag: str, result: Result<str, str>, desk: zonda_ui.Desk, mut out: zonda_ui.Out) {
-    let .Some(kind) = s.in_flight.remove(tag) else {
-        if tag.starts_with("toggle-") && result is .Err(reason) {
-            let msg = desk.say_about("skills-toggle-failed", "reason", localize_skill_error_reason(desk.i18n, reason))
-            s.model.fail_oldest_pending_toggle(msg)
-        }
-        return
-    }
+    let .Some(kind) = s.in_flight.remove(tag) else { return }
     match kind {
         .Fetch { project_dir, request_gen } => match result {
             .Ok(raw) => match SkillsCatalog.from_json_str(raw) {
@@ -270,46 +267,62 @@ priv fn on_answer(mut s: State, tag: str, result: Result<str, str>, desk: zonda_
                 s.model.set_error_message(.Some(msg))
             }
         }
-        .Reload { project_dir, .. } => match result {
-            .Ok(raw) => match SkillsCatalog.from_json_str(raw) {
-                .Ok(cat) => {
-                    let count = cat.skills.len()
-                    if s.model.finish_reload_catalog(project_dir, .Some(cat)) {
-                        refresh_active_badges(mut s, desk)
-                        let args = zonda.i18n.Args.new()
-                        args.number("count", count.cast_signed())
-                        s.model.set_status_notice(.Some(desk.say_with("skills-reloaded-notice", args)))
-                        out.ask(.Say(""))
+        .Reload { project_dir, request_gen } => {
+            if project_dir != s.model.active_project_dir
+                || request_gen < s.model.min_valid_generation
+                || s.model.reload_gen != .Some(request_gen)
+            {
+                return
+            }
+            match result {
+                .Ok(raw) => match SkillsCatalog.from_json_str(raw) {
+                    .Ok(cat) => {
+                        let count = cat.skills.len()
+                        if s.model.finish_reload_catalog(project_dir, .Some(cat)) {
+                            refresh_active_badges(mut s, desk)
+                            let args = zonda.i18n.Args.new()
+                            args.number("count", count.cast_signed())
+                            s.model.set_status_notice(.Some(desk.say_with("skills-reloaded-notice", args)))
+                            out.ask(.Say(""))
+                        }
+                    }
+                    .Err(err) => {
+                        let msg = desk.say_about("plugins-fetch-failed", "reason", localize_skill_error_reason(desk.i18n, err))
+                        out.ask(.Say(msg.clone()))
+                        s.model.fail_reload(msg)
                     }
                 }
-                .Err(err) => {
-                    let msg = desk.say_about("plugins-fetch-failed", "reason", localize_skill_error_reason(desk.i18n, err))
+                .Err(reason) => {
+                    let msg = desk.say_about("plugins-fetch-failed", "reason", localize_skill_error_reason(desk.i18n, reason))
                     out.ask(.Say(msg.clone()))
                     s.model.fail_reload(msg)
                 }
             }
-            .Err(reason) => {
-                let msg = desk.say_about("plugins-fetch-failed", "reason", localize_skill_error_reason(desk.i18n, reason))
-                out.ask(.Say(msg.clone()))
-                s.model.fail_reload(msg)
-            }
         }
-        .Toggle { project_dir, skill_id, request_gen } => match result {
-            .Ok(raw) => match SkillsCatalog.from_json_str(raw) {
-                .Ok(cat) => if s.model.apply_toggle_result(project_dir, request_gen, skill_id, cat) {
-                    refresh_active_badges(mut s, desk)
-                    out.ask(.Say(""))
+        .Toggle { project_dir, skill_id, request_gen } => {
+            if project_dir != s.model.active_project_dir
+                || request_gen < s.model.min_valid_generation
+                || s.model.pending_toggles.get_cloned(skill_id) != .Some(request_gen)
+            {
+                return
+            }
+            match result {
+                .Ok(raw) => match SkillsCatalog.from_json_str(raw) {
+                    .Ok(cat) => if s.model.apply_toggle_result(project_dir, request_gen, skill_id, cat) {
+                        refresh_active_badges(mut s, desk)
+                        out.ask(.Say(""))
+                    }
+                    .Err(err) => {
+                        let msg = desk.say_about("skills-toggle-failed", "reason", localize_skill_error_reason(desk.i18n, err))
+                        out.ask(.Say(msg.clone()))
+                        s.model.fail_toggle(skill_id, request_gen, msg)
+                    }
                 }
-                .Err(err) => {
-                    let msg = desk.say_about("skills-toggle-failed", "reason", localize_skill_error_reason(desk.i18n, err))
+                .Err(reason) => {
+                    let msg = desk.say_about("skills-toggle-failed", "reason", localize_skill_error_reason(desk.i18n, reason))
                     out.ask(.Say(msg.clone()))
                     s.model.fail_toggle(skill_id, request_gen, msg)
                 }
-            }
-            .Err(reason) => {
-                let msg = desk.say_about("skills-toggle-failed", "reason", localize_skill_error_reason(desk.i18n, reason))
-                out.ask(.Say(msg.clone()))
-                s.model.fail_toggle(skill_id, request_gen, msg)
             }
         }
     }
@@ -318,8 +331,8 @@ priv fn on_answer(mut s: State, tag: str, result: Result<str, str>, desk: zonda_
 priv fn on_refused(mut s: State, tag: str) {
     let .Some(kind) = s.in_flight.remove(tag) else { return }
     match kind {
-        .Reload { request_gen, .. } => s.model.cancel_reload(request_gen)
-        .Toggle { skill_id, request_gen, .. } => s.model.cancel_toggle(skill_id, request_gen)
+        .Reload { project_dir, request_gen } => if project_dir == s.model.active_project_dir { s.model.cancel_reload(request_gen) }
+        .Toggle { project_dir, skill_id, request_gen } => if project_dir == s.model.active_project_dir { s.model.cancel_toggle(skill_id, request_gen) }
         .Fetch { .. } => {}
     }
 }
@@ -419,6 +432,7 @@ priv fn scope_button(mut v: ui.View<Msg>, key: str, label: str, tooltip: str, se
     let color = if selected { t.accent_amber } else if disabled { t.text_muted } else { t.text_secondary }
     let bg = if selected { t.bg_surface_raised } else { ui.Color.clear() }
     let pad = ui.Insets.xy(12.0, 0.0)
+    let flags: u8 = if selected { ui.SELECTABLE | ui.SELECTED } else { ui.SELECTABLE }
     if disabled {
         let _ = move msg
         let st = v.style(ui.Style { bg: .Some(bg), corners: .Sharp, pad })
@@ -428,14 +442,14 @@ priv fn scope_button(mut v: ui.View<Msg>, key: str, label: str, tooltip: str, se
             probe.note(mut v, .Label, label)
             probe.note(mut v, .Help, tooltip)
             probe.note(mut v, .Description, tooltip)
-            v.describe(ui.DISABLED, "")
+            v.describe(ui.DISABLED | flags, "")
             let words = v.style(ui.Style { font, color: .Some(color) })
             zonda_ui.unbroken(mut v, "label", label, font, words)
         }
         return
     }
     let look = zonda_ui.pressable(bg, t.bg_surface_hover, t, pad)
-    zonda_ui.flat_button(mut v, key, label, ui.Box { w: .Hug, h: .Fixed { pt: 24.0 } }, look, font, color, move msg)
+    zonda_ui.flat_button(mut v, key, label, ui.Box { w: .Hug, h: .Fixed { pt: 24.0 } }, look, font, color, move msg, flags)
     probe.note(mut v, .Help, tooltip)
     probe.note(mut v, .Description, tooltip)
 }
@@ -547,8 +561,8 @@ priv fn skill_row(
     }
 }
 
-/// Direction C flat square switch matching `Switch::new(...).label(...).flat()`:
-/// state label on the left, 8pt gap, 36x16 square track with 21x14 square thumb on the right.
+/// Direction C flat capsule switch matching `Switch::new(...).label(...).flat()`:
+/// state label on the left, 8pt gap, 36x16 `.Capsule` track with 21x14 `.Capsule` thumb on the right.
 priv fn skill_switch(
     mut v: ui.View<Msg>,
     key: str,

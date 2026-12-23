@@ -119,7 +119,7 @@ test "validate_skill_id_and_catalog_accept_utf8_and_namespaced_ids_and_reject_in
     assert ids == ["campaña-q4", "team:qa"]
 }
 
-test "fail_oldest_pending_toggle_preserves_later_concurrent_toggle_result" {
+test "fail_toggle_preserves_later_concurrent_toggle_result" {
     let state = SkillsPanelState.new()
     let proj: Option<str> = .Some("/tmp/zonda/proj")
     state.reset_for_project_switch(proj)
@@ -128,7 +128,7 @@ test "fail_oldest_pending_toggle_preserves_later_concurrent_toggle_result" {
     let .Some(g2) = state.begin_toggle("skill-b") else { assert false; return }
     assert g2 > g1
 
-    state.fail_oldest_pending_toggle("toggle A failed")
+    state.fail_toggle("skill-a", g1, "toggle A failed")
     assert !state.is_toggle_pending("skill-a")
     assert state.is_toggle_pending("skill-b")
     assert state.error_message == .Some("toggle A failed")
@@ -531,8 +531,12 @@ test "skills_panel_view_empty_banners_scope_and_daemon_calls_offline" {
     assert !stage.get("btn-reload-skills")?.disabled
 
     // Switch scope to Project via UI tap.
+    assert stage.get("btn-skills-scope-global")?.selected
+    assert !stage.get("btn-skills-scope-project")?.selected
     stage.play("[{\"t\": 0.02, \"type\": \"tap\", \"key\": \"btn-skills-scope-project\", \"hold\": 0.02}]")?
     assert stage.app.panels.skills.model.toggle_scope == .Project
+    assert !stage.get("btn-skills-scope-global")?.selected
+    assert stage.get("btn-skills-scope-project")?.selected
 
     // Tap toggle in Project scope: enqueues mutating Call with edits = true!
     stage.app.errands.clear()
@@ -561,6 +565,198 @@ test "skills_panel_view_empty_banners_scope_and_daemon_calls_offline" {
     stage.pass(0.1)
     assert stage.tree().find("skills-error-banner") is .Some(_)
     assert stage.tree().find("skills-status-notice") is .None
+}
+
+test "skills_catalog_strict_json_validation_and_duplicate_key_semantics" {
+    // Truncated / malformed JSON inside `skills` and `warnings` must fail instead of silently stopping.
+    for truncated in [
+        "{\"skills\":[{\"skill\":{\"id\":\"a\",\"name\":\"A\"}}"
+        "{\"skills\":[{\"skill\":{\"id\":\"a\",\"name\":\"A\"}},"
+        "{\"skills\":[bad]}"
+        "{\"skills\":[],\"warnings\":[{\"code\":\"w\""
+        "{\"warnings\":[1,"
+        "{\"warnings\":[invalid]}"
+    ] {
+        assert SkillsCatalog.from_json_str(truncated) is .Err(_)
+    }
+
+    // Trailing tokens after root object must be rejected.
+    for trailing in [
+        "{\"skills\":[]} trailing"
+        "{\"skills\":[]} {}"
+        "{\"skills\":[]},"
+        "{\"skills\":[]} 123"
+    ] {
+        assert SkillsCatalog.from_json_str(trailing) is .Err(_)
+    }
+
+    // Excessive nesting depth beyond DEFAULT_MAX_PROTO_JSON_DEPTH must be rejected.
+    let depth = zonda.client.DEFAULT_MAX_PROTO_JSON_DEPTH + 4u64
+    let deep_json = "{\"skills\":[],\"extra\":${"[".repeat(depth)}1${"]".repeat(depth)}}"
+    assert SkillsCatalog.from_json_str(deep_json) is .Err(_)
+
+    // Unknown top-level keys remain allowed (matching Rust `from_skills_json(&Value)`).
+    let with_extra = "{\"schema_version\":1,\"extra\":{\"ok\":true},\"skills\":[{\"skill\":{\"id\":\"a\",\"name\":\"Skill A\"},\"source\":\"builtin\",\"enabled\":true}],\"warnings\":[]}"
+    let .Ok(extra_cat) = SkillsCatalog.from_json_str(with_extra) else { assert false; return }
+    assert extra_cat.skills.len() == 1 && extra_cat.skills[0].id == "a"
+
+    // Duplicate `skills` and `warnings` keys follow Rust last-write-wins (non-accumulating).
+    let dup_top = """
+        {
+          "warnings": [{"code": "w1"}, {"code": "w2"}],
+          "warnings": [{"code": "w3"}],
+          "skills": [
+            { "skill": { "id": "first", "name": "First" }, "source": "builtin", "enabled": true }
+          ],
+          "skills": [
+            { "skill": { "id": "second", "name": "Second" }, "source": "global", "enabled": false }
+          ]
+        }
+        """
+    let .Ok(dup_cat) = SkillsCatalog.from_json_str(dup_top) else { assert false; return }
+    assert dup_cat.warning_count == 1
+    assert dup_cat.skills.len() == 1
+    assert dup_cat.skills[0].id == "second"
+    assert dup_cat.skills[0].source == .Global && !dup_cat.skills[0].enabled
+
+    // Duplicate `skills` overwritten with non-array must return Err.
+    assert SkillsCatalog.from_json_str("{\"skills\":[],\"skills\":\"bad\"}") is .Err(_)
+    // Duplicate `warnings` overwritten with non-array yields 0 warnings.
+    let .Ok(warn_reset) = SkillsCatalog.from_json_str("{\"warnings\":[1,2],\"warnings\":null,\"skills\":[]}") else { assert false; return }
+    assert warn_reset.warning_count == 0
+
+    // Duplicate `name` (invalid overwrite) and `disabled_by_project` (null overwrite) follow last-write-wins.
+    let dup_fields = """
+        {
+          "skills": [
+            {
+              "skill": { "id": "dropped", "name": "Valid Name", "name": "   " },
+              "source": "builtin",
+              "enabled": true
+            },
+            {
+              "skill": { "id": "kept", "name": "Old", "name": "New Name" },
+              "source": "project",
+              "enabled": true,
+              "disabled_by_project": true,
+              "disabled_by_project": null
+            }
+          ],
+          "warnings": []
+        }
+        """
+    let .Ok(field_cat) = SkillsCatalog.from_json_str(dup_fields) else { assert false; return }
+    assert field_cat.skills.len() == 1
+    assert field_cat.skills[0].id == "kept"
+    assert field_cat.skills[0].name == "New Name"
+    assert field_cat.skills[0].disabled_by_project is .None
+}
+
+test "stale_global_toggle_error_from_project_a_cannot_fail_project_b_toggle" {
+    let shell = zonda_ui.Shell.new(zonda_ui.LaunchConfig { locale: .Some("en") }, true)?
+    let proj_json = "{\"schema_version\":1,\"title\":\"P\",\"created_at\":\"2026-12-15T00:00:00Z\",\"updated_at\":\"2026-12-15T00:00:00Z\",\"compositions\":{},\"deliverables\":{}}"
+    shell.desk.status = .Connected { pid: 1u32, port: 2u16 }
+    shell.desk.mirror = .Some(zonda_ui.Mirror {
+        project_dir: "/projects/project-a", revision: 1
+        project: zonda.doc.Project.from_json_str(proj_json)?, project_json: proj_json.clone()
+    })
+
+    let out = zonda_ui.Out.new()
+    hear(mut shell.panels.skills, .ProjectChanged, shell.desk, mut out)
+    let fetch_a = shell.panels.skills.in_flight.keys()[0].clone()
+    let cat_json = "{\"skills\":[{\"skill\":{\"id\":\"hook-writer\",\"name\":\"Hook Writer\"},\"source\":\"builtin\",\"enabled\":true}],\"warnings\":[]}"
+    hear(mut shell.panels.skills, .Answer { tag: fetch_a, result: .Ok(cat_json.clone()) }, shell.desk, mut out)
+    let _ = zonda_ui.Out.take(mut out)
+
+    // Start a Global toggle in Project A (unscoped daemon call whose tag may arrive after switch).
+    let cmds: ui.Cmds<zonda_ui.Msg> = ui.Cmds.new()
+    on(mut shell.panels.skills, .Toggle("hook-writer"), shell.desk, mut out, mut cmds)
+    assert shell.panels.skills.in_flight.len() == 1
+    let toggle_a_tag = shell.panels.skills.in_flight.keys()[0].clone()
+    assert toggle_a_tag.starts_with("toggle-")
+
+    // Switch to Project B (clears in_flight), hydrate Project B, and start Project B's own toggle.
+    shell.desk.mirror = .Some(zonda_ui.Mirror {
+        project_dir: "/projects/project-b", revision: 1
+        project: zonda.doc.Project.from_json_str(proj_json)?, project_json: proj_json.clone()
+    })
+    hear(mut shell.panels.skills, .ProjectChanged, shell.desk, mut out)
+    let fetch_b = shell.panels.skills.in_flight.keys()[0].clone()
+    hear(mut shell.panels.skills, .Answer { tag: fetch_b, result: .Ok(cat_json) }, shell.desk, mut out)
+    on(mut shell.panels.skills, .Toggle("hook-writer"), shell.desk, mut out, mut cmds)
+    assert shell.panels.skills.model.is_toggle_pending("hook-writer")
+    let _ = zonda_ui.Out.take(mut out)
+
+    // Stale Global toggle error from Project A arrives after Project B's toggle is in flight.
+    hear(mut shell.panels.skills, .Answer { tag: toggle_a_tag, result: .Err("project A toggle failed") }, shell.desk, mut out)
+    assert shell.panels.skills.model.is_toggle_pending("hook-writer")
+    assert shell.panels.skills.model.error_message is .None
+    assert zonda_ui.Out.take(mut out).is_empty()
+}
+
+test "stale_reload_and_toggle_errors_are_ignored_without_mutating_state_or_banner" {
+    let shell = zonda_ui.Shell.new(zonda_ui.LaunchConfig { locale: .Some("en") }, true)?
+    let proj_json = "{\"schema_version\":1,\"title\":\"P\",\"created_at\":\"2026-12-15T00:00:00Z\",\"updated_at\":\"2026-12-15T00:00:00Z\",\"compositions\":{},\"deliverables\":{}}"
+    shell.desk.status = .Connected { pid: 1u32, port: 2u16 }
+    shell.desk.mirror = .Some(zonda_ui.Mirror {
+        project_dir: "/projects/project-b", revision: 1
+        project: zonda.doc.Project.from_json_str(proj_json)?, project_json: proj_json.clone()
+    })
+
+    let out = zonda_ui.Out.new()
+    hear(mut shell.panels.skills, .ProjectChanged, shell.desk, mut out)
+    let fetch_tag = shell.panels.skills.in_flight.keys()[0].clone()
+    let cat_json = "{\"skills\":[{\"skill\":{\"id\":\"hook-writer\",\"name\":\"Hook Writer\"},\"source\":\"builtin\",\"enabled\":true}],\"warnings\":[]}"
+    hear(mut shell.panels.skills, .Answer { tag: fetch_tag, result: .Ok(cat_json) }, shell.desk, mut out)
+
+    // Start an active reload for Project B.
+    let .Some(active_reload_gen) = shell.panels.skills.model.begin_reload() else { assert false; return }
+    // Inject stale reload entries: wrong project_dir, and superseded request_gen.
+    shell.panels.skills.in_flight.insert("reload-stale-proj", .Reload {
+        project_dir: .Some("/projects/project-a")
+        request_gen: active_reload_gen
+    })
+    shell.panels.skills.in_flight.insert("reload-stale-gen", .Reload {
+        project_dir: .Some("/projects/project-b")
+        request_gen: active_reload_gen - 1u64
+    })
+    let _ = zonda_ui.Out.take(mut out)
+
+    hear(mut shell.panels.skills, .Answer { tag: "reload-stale-proj", result: .Err("wrong project") }, shell.desk, mut out)
+    hear(mut shell.panels.skills, .Answer { tag: "reload-stale-gen", result: .Ok("not-json") }, shell.desk, mut out)
+    assert shell.panels.skills.model.is_reload_in_flight()
+    assert shell.panels.skills.model.error_message is .None
+    assert zonda_ui.Out.take(mut out).is_empty()
+
+    // Clear reload and start an active toggle for Project B.
+    shell.panels.skills.model.cancel_reload(active_reload_gen)
+    let .Some(active_toggle_gen) = shell.panels.skills.model.begin_toggle("hook-writer") else { assert false; return }
+    shell.panels.skills.in_flight.insert("toggle-stale-proj", .Toggle {
+        project_dir: .Some("/projects/project-a")
+        skill_id: "hook-writer"
+        request_gen: active_toggle_gen
+    })
+    shell.panels.skills.in_flight.insert("toggle-stale-gen", .Toggle {
+        project_dir: .Some("/projects/project-b")
+        skill_id: "hook-writer"
+        request_gen: active_toggle_gen - 1u64
+    })
+    let _ = zonda_ui.Out.take(mut out)
+
+    hear(mut shell.panels.skills, .Answer { tag: "toggle-stale-proj", result: .Err("wrong project") }, shell.desk, mut out)
+    hear(mut shell.panels.skills, .Answer { tag: "toggle-stale-gen", result: .Ok("{bad json") }, shell.desk, mut out)
+    assert shell.panels.skills.model.is_toggle_pending("hook-writer")
+    assert shell.panels.skills.model.error_message is .None
+    assert zonda_ui.Out.take(mut out).is_empty()
+}
+
+test "build_list_skills_route_validates_bcp47_locale_tag" {
+    assert build_list_skills_route(.None, .None, .Some("en"))? == "/v1/skills?locale=en"
+    assert build_list_skills_route(.None, .None, .Some("  es-419  "))? == "/v1/skills?locale=es-419"
+    assert build_list_skills_route(.None, .None, .Some("   "))? == "/v1/skills"
+    for bad in ["en/../../etc", "not a tag", "123", "en--US", "x"] {
+        assert (try build_list_skills_route(.None, .None, .Some(bad.clone()))) is .Err(_)
+    }
 }
 
 // ---------------------------------------------------------------------------
@@ -798,7 +994,7 @@ priv fn run_skills_ui(
     defer { std.sync.Channel.release(move news) }
     scope {
         let side = fork { zonda_ui.work(orders, news, paths, launch) }
-        let status = probe.run(plan, probe.Look { title: app.desk.say("app-window-title"), width: zonda_ui.WINDOW_W, height: zonda_ui.WINDOW_H }, mut app) { mut app, mut sh, _now => app.pump(orders, news, sh) }
+        let status = probe.run(plan, probe.Look { title: app.desk.say("app-window-title"), width: zonda_ui.WINDOW_W, height: zonda_ui.WINDOW_H }, mut app) { mut app, mut sh, _now => app.pump(orders, news, mut sh) }
         std.sync.Channel.close(orders)
         std.tasks.Task.join_ok(move side)
         status
