@@ -238,6 +238,107 @@ pub fn extract_scrubbed_secrets(store: Map<str, str>) -> Vec<str> {
     normalize_secret_list(raw)
 }
 
+/// Outcome of loading `<config_dir>/secrets.json` for refresh-safe caching.
+@derive(Eq, Show)
+pub enum SecretLoadOutcome {
+    /// Successfully loaded scrubbable secrets (empty if `secrets.json` does not exist yet).
+    Loaded { secrets: Vec<str> }
+    /// Reading, validating, or parsing `secrets.json` failed; callers must keep their last
+    /// known good secret list instead of wiping it.
+    TransientError { reason: str }
+}
+
+/// Loads `<config_dir>/secrets.json` safely, distinguishing a genuinely absent file/directory
+/// (`SecretLoadOutcome.Loaded { secrets: [] }`) from transient I/O, permission, symlink, FIFO,
+/// size, depth, or JSON parse failures (`SecretLoadOutcome.TransientError`).
+pub fn load_scrubbed_user_secrets_checked(config_dir: str) -> SecretLoadOutcome needs { std.sys.Fs } {
+    if has_traversal_or_nul(config_dir) {
+        return .TransientError { reason: "invalid config_dir" }
+    }
+    let .Some(normalized_cfg) = normalize_symlink_check_path(config_dir) else {
+        return .TransientError { reason: "empty config_dir" }
+    }
+
+    let cfg_lstat = try std.sys.Fs.stat(normalized_cfg)
+    match cfg_lstat {
+        .Ok(meta) => {
+            if meta.kind is .Symlink {
+                return .TransientError { reason: "config_dir is a symlink" }
+            }
+        },
+        .Err(std.sys.IoError { kind: .NotFound, .. }) => return .Loaded { secrets: [] },
+        .Err(_) => return .TransientError { reason: "failed to stat config_dir" },
+    }
+
+    let resolved_cfg_res = try std.sys.Fs.resolve(normalized_cfg)
+    let canonical_cfg = match resolved_cfg_res {
+        .Ok(c) => c,
+        .Err(std.sys.IoError { kind: .NotFound, .. }) => return .Loaded { secrets: [] },
+        .Err(_) => return .TransientError { reason: "failed to resolve config_dir" },
+    }
+    let follow_cfg_res = try std.sys.Fs.stat_follow_os(std.path.OsPath.from_str(normalized_cfg))
+    match follow_cfg_res {
+        .Ok(follow_cfg) => {
+            if !(follow_cfg.kind is .Dir) {
+                return .TransientError { reason: "config_dir is not a directory" }
+            }
+        },
+        .Err(std.sys.IoError { kind: .NotFound, .. }) => return .Loaded { secrets: [] },
+        .Err(_) => return .TransientError { reason: "failed to stat config_dir" },
+    }
+
+    let path = join_child(canonical_cfg, USER_SECRET_STORE_FILE_NAME)
+    let file_lstat_res = try std.sys.Fs.stat(path)
+    match file_lstat_res {
+        .Ok(meta) => {
+            if meta.kind is .Symlink || !(meta.kind is .File) {
+                return .TransientError { reason: "secrets.json is not a regular file" }
+            }
+            if meta.mode != 0u16 && (meta.mode & 0o077u16) != 0u16 {
+                return .TransientError { reason: "secrets.json has insecure permissions" }
+            }
+        },
+        .Err(std.sys.IoError { kind: .NotFound, .. }) => return .Loaded { secrets: [] },
+        .Err(_) => return .TransientError { reason: "failed to stat secrets.json" },
+    }
+
+    let resolved_file_res = try std.sys.Fs.resolve(path)
+    let canonical_file = match resolved_file_res {
+        .Ok(c) => c,
+        .Err(std.sys.IoError { kind: .NotFound, .. }) => return .Loaded { secrets: [] },
+        .Err(_) => return .TransientError { reason: "failed to resolve secrets.json" },
+    }
+    if !path_within_root(canonical_file, canonical_cfg) {
+        return .TransientError { reason: "secrets.json escaped config_dir" }
+    }
+
+    let open_res = try std.sys.Fs.open(canonical_file, .ReadNonBlockNoFollow)
+    let fd = match open_res {
+        .Ok(f) => f,
+        .Err(std.sys.IoError { kind: .NotFound, .. }) => return .Loaded { secrets: [] },
+        .Err(_) => return .TransientError { reason: "failed to open secrets.json" },
+    }
+    let maybe_bytes = read_fd_bounded(fd, MAX_USER_SECRET_STORE_BYTES)
+    std.sys.Fs.close_quiet(move fd)
+    let .Some(bytes) = maybe_bytes else {
+        return .TransientError { reason: "failed to read secrets.json within bounds" }
+    }
+
+    if !json_depth_within(bytes, MAX_USER_SECRET_STORE_JSON_DEPTH) {
+        return .TransientError { reason: "secrets.json exceeded maximum JSON depth" }
+    }
+    let text_res = try std.text.from_utf8(bytes)
+    let .Ok(text) = text_res else {
+        return .TransientError { reason: "secrets.json is not valid UTF-8" }
+    }
+    let val_res = try std.json.Value.parse(text)
+    let .Ok(val) = val_res else {
+        return .TransientError { reason: "secrets.json is malformed JSON" }
+    }
+
+    .Loaded { secrets: extract_scrubbed_secrets(extract_secret_map_from_value(val)) }
+}
+
 /// Loads `<config_dir>/secrets.json` safely and returns all scrubbable secret values
 /// (byte length `>= MIN_SCRUBBED_SECRET_BYTES`, plus JSON-escaped variants when distinct),
 /// sorted longest-first and deduplicated.

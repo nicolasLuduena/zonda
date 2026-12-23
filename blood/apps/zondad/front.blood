@@ -17,6 +17,8 @@ const HIGH_WATER: u64 = 262_144
 const READ_SIZE: u64 = 65_536
 /// Room for a request head. Paths travel in the query, and one can be 4 KiB before it is encoded.
 const MAX_HEAD: u64 = 65_536
+/// Maximum buffered upstream HTTP response size when scrubbing `/v1/chats/get` or `/v1/chats/list`.
+const MAX_SCRUB_RESPONSE_BYTES: u64 = 33_554_432
 const LIMITS: http.Config = http.Config { max_body: MAX_BODY }
 
 /// What an event from the poller is about: the kind in the top byte, then the slot's `serial`,
@@ -33,17 +35,67 @@ fn token(kind: u64, serial: u32, slot: u64) -> std.sys.Token { std.sys.Token { r
 const READ: u8 = 1
 const WRITE: u8 = 2
 
+/// Which worker pool a `.Blood` request runs on so slow agent subprocesses can never starve
+/// `/v1/health`, path resolution, or secret refreshes.
+@derive(Copy, Eq, Show)
+enum JobQueue {
+    General
+    AgentStatus
+    AgentInstall
+}
+
+fn queue_for_blood_request(group: str, path: str) -> JobQueue {
+    if group == "chat_settings" {
+        if path == "/v1/chats/agent-install" { return .AgentInstall }
+        return .AgentStatus
+    }
+    .General
+}
+
+/// Monotonic secret-cache tracker preventing out-of-order refreshes from overwriting newer state
+/// and preserving the last known good secret list across transient disk/parse errors.
+pub struct SecretCache {
+    pub secrets: Vec<str> = []
+    pub next_gen: u64 = 0
+    pub applied_gen: u64 = 0
+}
+
+pub fn SecretCache.new(initial: Vec<str>) -> SecretCache {
+    SecretCache { secrets: initial.clone(), next_gen: 0, applied_gen: 0 }
+}
+
+pub fn SecretCache.next_refresh_gen(mut c: SecretCache) -> u64 {
+    c.next_gen += 1
+    c.next_gen
+}
+
+pub fn SecretCache.apply(mut c: SecretCache, gen: u64, outcome: zonda.redact.SecretLoadOutcome) -> bool {
+    if gen <= c.applied_gen { return false }
+    c.applied_gen = gen
+    match outcome {
+        .Loaded { secrets } => {
+            c.secrets = secrets.clone()
+            true
+        },
+        .TransientError { .. } => false,
+    }
+}
+
 /// Work for a worker, and what comes back. `who` is a client's [[Front.name]].
 enum Job {
     /// Where `path` really is, so that two names of a project share a queue and a feed.
     Resolve { who: u64, path: str },
     Answer { who: u64, group: str, request: Request, facts: Facts },
-    RefreshSecrets { config_dir: Option<str> },
+}
+/// Dedicated secret-refresh job routed to its own unstarvable worker channel.
+struct SecretRefreshJob {
+    gen: u64,
+    config_dir: Option<str>,
 }
 enum Done {
     Resolved { who: u64, path: str },
     Answered { who: u64, reply: Reply },
-    Secrets { secrets: Vec<str> },
+    Secrets { gen: u64, outcome: zonda.redact.SecretLoadOutcome },
 }
 
 /// Where a client's one request is.
@@ -72,6 +124,7 @@ struct Upstream {
     connected: bool = false,
     watching: u8 = 0,
     tx: std.bytes.Bytes = std.bytes.Bytes.new(),
+    rx: std.bytes.Bytes = std.bytes.Bytes.new(),
     sent: u64 = 0,
     answered: bool = false,
 }
@@ -88,8 +141,12 @@ struct Client {
     agent: str = "",
     /// The project whose queue this request is in, or `""`.
     project: str = "",
-    /// Whether finishing this request should refresh `Front.user_secrets` from disk.
+    /// Whether finishing this request should refresh `Front.secret_cache` from disk.
     refreshes_secrets: bool = false,
+    /// Whether the upstream HTTP response body must be buffered and scrubbed before returning.
+    scrub_response: bool = false,
+    /// Path of the request whose upstream HTTP response is being scrubbed.
+    scrub_path: str = "",
     up: Upstream = Upstream {},
     /// While `Listening`: its feed, and the next event it gets.
     feed: u64 = 0,
@@ -105,16 +162,22 @@ struct Front {
     pid: u32,
     config_dir: Option<str>,
     agents_dir: Option<str>,
-    /// Cached scrubbable user secrets from `<config_dir>/secrets.json` for live WS redaction.
-    user_secrets: Vec<str>,
+    /// Cached scrubbable user secrets from `<config_dir>/secrets.json` for live WS and HTTP redaction.
+    secret_cache: SecretCache,
     /// The Rust daemon's port and token.
     port: u16,
     token: str,
     clients: Vec<Client>,
     feeds: Vec<Feed>,
     turns: Turns,
-    /// Work the main loop gives to the workers after this round.
+    /// Work the main loop gives to the general fast workers after this round.
     jobs: Vec<Job>,
+    /// Slow `/v1/chats/agent-status` jobs isolated onto their own worker pool.
+    agent_status_jobs: Vec<Job> = [],
+    /// Slow `/v1/chats/agent-install` jobs isolated onto a dedicated serialized worker.
+    agent_install_jobs: Vec<Job> = [],
+    /// Secret-store refresh jobs isolated onto their own dedicated worker channel.
+    secret_jobs: Vec<SecretRefreshJob> = [],
     now: http.Now,
     stopping: bool,
 }
@@ -390,6 +453,32 @@ fn Front.lost(mut f: Front, i: u64) needs { std.sys.Net, std.sys.Poll } {
 
 // ---- Requests ----
 
+fn Front.enqueue_secret_refresh(mut f: Front) {
+    let gen = f.secret_cache.next_refresh_gen()
+    f.secret_jobs.push(SecretRefreshJob { gen, config_dir: f.config_dir.clone() })
+}
+
+/// Returns the union of cached store secrets and every active turn redactor's secrets across all
+/// live feeds, so `/v1/chats/get` and `/v1/chats/list` still scrub secrets deleted mid-turn.
+fn Front.all_known_secrets(f: Front) -> Vec<str> {
+    let combined: Vec<str> = []
+    for s in f.secret_cache.secrets {
+        if !s.is_empty() { combined.push(s.clone()) }
+    }
+    for feed in f.feeds {
+        if feed.stage is .Free { continue }
+        let keys = feed.redactors.keys_view()
+        for j in 0..keys.len {
+            if feed.redactors.lookup(keys[j]) is .Some(redactor) {
+                for s in redactor.active_secrets() {
+                    if !s.is_empty() { combined.push(s.clone()) }
+                }
+            }
+        }
+    }
+    zonda.redact.normalize_secret_list(combined)
+}
+
 fn Front.dispatch(mut f: Front, i: u64, move request: Request) needs { std.sys.Net, std.sys.Poll } {
     // From here on the connection is bytes we queue ourselves: the answer may come much later.
     f.clients[i].conn.enter_upgraded()
@@ -401,7 +490,8 @@ fn Front.dispatch(mut f: Front, i: u64, move request: Request) needs { std.sys.N
         .Left_out => f.answer(i, Reply.error(501, "${f.lines[n].group.feature} is not supported in this version")),
         .Blood => {
             if group == "events" { f.subscribe(i, move request); return }
-            f.jobs.push(Job.Answer {
+            let queue = queue_for_blood_request(group, request.path)
+            let job = Job.Answer {
                 who: f.name(i),
                 group,
                 request: move request,
@@ -411,14 +501,21 @@ fn Front.dispatch(mut f: Front, i: u64, move request: Request) needs { std.sys.N
                     config_dir: f.config_dir.clone(),
                     agents_dir: f.agents_dir.clone(),
                 },
-            })
+            }
+            match queue {
+                .General => f.jobs.push(move job),
+                .AgentStatus => f.agent_status_jobs.push(move job),
+                .AgentInstall => f.agent_install_jobs.push(move job),
+            }
         }
         .Rust => {
             let path = request.path.clone()
             let project = if f.lines[n].group.writes(request.method, path) { project_of(request.body.view_of()) } else { "" }
             f.clients[i].refreshes_secrets = path == "/v1/secrets/set" || path == "/v1/secrets/delete"
-            if path == "/v1/chats/prompt" || path == "/v1/chats/start" {
-                f.jobs.push(Job.RefreshSecrets { config_dir: f.config_dir.clone() })
+            f.clients[i].scrub_response = path == "/v1/chats/get" || path == "/v1/chats/list"
+            f.clients[i].scrub_path = if f.clients[i].scrub_response { path.clone() } else { "" }
+            if path == "/v1/chats/prompt" || path == "/v1/chats/start" || path == "/v1/chats/get" || path == "/v1/chats/list" {
+                f.enqueue_secret_refresh()
             }
             f.clients[i].request = .Some(move request)
             if project == "" { f.pass_on(i) } else { f.jobs.push(Job.Resolve { who: f.name(i), path: project }) }
@@ -444,8 +541,8 @@ fn Front.finished(mut f: Front, move done: Done) needs { std.sys.Net, std.sys.Po
             }
             f.settle(i)
         }
-        .Secrets { secrets } => {
-            f.user_secrets = secrets
+        .Secrets { gen, outcome } => {
+            let _ = f.secret_cache.apply(gen, outcome)
         }
     }
 }
@@ -509,9 +606,11 @@ fn Front.close_upstream(mut f: Front, i: u64) needs { std.sys.Net, std.sys.Poll 
     f.clients[i].up = Upstream {}
 }
 
-/// Moves the Rust daemon's answer to client `i` as it arrives, byte for byte.
+/// Moves the Rust daemon's answer to client `i` as it arrives, byte for byte,
+/// or buffers and scrubs `/v1/chats/get` and `/v1/chats/list` responses before forwarding.
 fn Front.read_upstream(mut f: Front, i: u64) needs { std.sys.Net, std.sys.Poll } {
     if f.clients[i].stage is .Abandoned { f.await_abandoned(i); return }
+    if f.clients[i].scrub_response { f.read_upstream_buffered(i); return }
     while f.clients[i].conn.tx.len() - f.clients[i].conn.sent < HIGH_WATER {
         // Drop what is sent, or a long answer to a slow client would pile up whole.
         if f.clients[i].conn.sent > HIGH_WATER {
@@ -531,9 +630,50 @@ fn Front.read_upstream(mut f: Front, i: u64) needs { std.sys.Net, std.sys.Poll }
                 f.clients[i].refreshes_secrets = false
                 f.close_upstream(i)
                 if refresh {
-                    f.jobs.push(Job.RefreshSecrets { config_dir: f.config_dir.clone() })
+                    f.enqueue_secret_refresh()
                 }
                 if !answered { f.unreachable(i); return }
+                f.end_turn(i)
+                f.leave(i)
+                return
+            }
+        }
+    }
+}
+
+/// Buffers a full upstream HTTP response for `/v1/chats/get` or `/v1/chats/list`, scrubs all
+/// known user secrets (including active mid-turn secrets) from the JSON body, rewrites
+/// `Content-Length`, and sends the redacted response to client `i`.
+fn Front.read_upstream_buffered(mut f: Front, i: u64) needs { std.sys.Net, std.sys.Poll } {
+    loop {
+        match receive(f.clients[i].up.fd, mut f.clients[i].up.rx, READ_SIZE) {
+            .Moved { .. } => {
+                f.clients[i].up.answered = true
+                if f.clients[i].up.rx.len() > MAX_SCRUB_RESPONSE_BYTES {
+                    f.clients[i].scrub_response = false
+                    f.clients[i].scrub_path = ""
+                    f.close_upstream(i)
+                    f.end_turn(i)
+                    f.answer(i, Reply.error(502, "upstream chat response exceeded maximum scrub buffer size"))
+                    return
+                }
+            }
+            .Blocked => return,
+            .Ended | .Failed => {
+                let answered = f.clients[i].up.answered
+                let path = f.clients[i].scrub_path.clone()
+                let raw = std.mem.replace(mut f.clients[i].up.rx, std.bytes.Bytes.new())
+                f.clients[i].scrub_response = false
+                f.clients[i].scrub_path = ""
+                f.close_upstream(i)
+                if !answered { f.unreachable(i); return }
+                let secrets = f.all_known_secrets()
+                if secrets.is_empty() {
+                    f.clients[i].conn.tx.push_bytes(raw.view_of())
+                } else {
+                    let scrubbed = scrub_http_chat_response(raw.view_of(), path, secrets)
+                    f.clients[i].conn.tx.push_bytes(scrubbed)
+                }
                 f.end_turn(i)
                 f.leave(i)
                 return

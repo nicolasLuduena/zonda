@@ -344,6 +344,85 @@ pub fn hold_back_json_value_secrets(mut value: std.json.Value, secrets: Vec<str>
     value = hold_back_json_value(value, secrets)
 }
 
+/// Applies [[hold_back_any_partial_secret]] (1-byte prefix threshold) to every string inside
+/// `value`, object keys included, for streaming tool outputs and inputs while a step is in progress.
+pub fn hold_back_any_json_value(value: std.json.Value, secrets: Vec<str>) -> std.json.Value {
+    if secrets.is_empty() { return value.clone() }
+    match value {
+        .Str { value: s } => {
+            let held = s.clone()
+            let _ = hold_back_any_partial_secret(mut held, secrets)
+            std.json.Value.Str { value: held }
+        },
+        .List { items } => {
+            let next: buf<std.json.Value> = std.buf.new()
+            for i in 0..items.len() {
+                std.buf.push(mut next, hold_back_any_json_value(items[i], secrets))
+            }
+            std.json.Value.List { items: move next }
+        },
+        .Object { keys, values } => {
+            let obj = std.json.object()
+            let count = if keys.len() < values.len() { keys.len() } else { values.len() }
+            for i in 0..count {
+                let held_k = keys[i].clone()
+                let _ = hold_back_any_partial_secret(mut held_k, secrets)
+                obj.push(held_k, hold_back_any_json_value(values[i], secrets))
+            }
+            obj.finish()
+        },
+        .Null => std.json.Value.Null,
+        .Bool { value: b } => std.json.Value.Bool { value: b },
+        .Number { value: n } => std.json.Value.Number { value: n.clone() },
+    }
+}
+
+/// Applies [[hold_back_any_partial_secret]] to every string inside `value` in place.
+pub fn hold_back_any_json_value_secrets(mut value: std.json.Value, secrets: Vec<str>) {
+    if secrets.is_empty() { return }
+    value = hold_back_any_json_value(value, secrets)
+}
+
+/// Returns `secrets` expanded with each secret's distinct RFC 8259 JSON-escaped form,
+/// normalized (longest-first, deduplicated).
+pub fn expand_secrets_with_json_escaped(secrets: Vec<str>) -> Vec<str> {
+    if secrets.is_empty() { return [] }
+    let expanded: Vec<str> = []
+    for s in secrets {
+        if s.is_empty() { continue }
+        expanded.push(s.clone())
+        if json_escaped_variant(s) is .Some(esc) {
+            if !esc.is_empty() {
+                expanded.push(esc)
+            }
+        }
+    }
+    normalize_secret_list(expanded)
+}
+
+/// Fail-closed redaction over raw JSON or byte payloads when structured parsing fails
+/// (e.g., excessive JSON nesting depth or wire drift). Scrubs both literal and JSON-escaped
+/// forms of every secret in `secrets`.
+pub fn scrub_raw_bytes_fail_closed(payload: [u8], secrets: Vec<str>) -> Vec<u8> {
+    let expanded = expand_secrets_with_json_escaped(secrets)
+    if expanded.is_empty() || payload.len == 0 {
+        let copy = std.bytes.Bytes.with_capacity(payload.len)
+        copy.push_bytes(payload)
+        return std.bytes.Bytes.into_vec(move copy)
+    }
+    let text_res = try std.text.from_utf8_slice(payload)
+    if text_res is .Ok(text) {
+        let clean = text
+        scrub_string_secrets(mut clean, expanded)
+        return std.bytes.of_str(clean)
+    }
+    let byte_secrets: Vec<Vec<u8>> = Vec.with_capacity(expanded.len())
+    for s in expanded {
+        byte_secrets.push(std.bytes.of_str(s))
+    }
+    redact_bytes_secrets(payload, byte_secrets)
+}
+
 /// Stateful streaming scrubber for UTF-8 text chunks.
 ///
 /// Guarantees the S5b critical invariant: any configured secret split across ANY boundary

@@ -616,3 +616,386 @@ fn chat_answer_permission(
         answered,
     }
 }
+
+// ---- Attachment resolution, prompt block building, and cautious fallback AutoApprove (M5) ----
+
+const MAX_COPY_DOC_BYTES: u64 = 524_288
+
+/// A resolved chat attachment ready for capability-gated ACP prompt encoding.
+/// Ported from `crates/zondad/src/chat.rs:ResolvedChatAttachment`.
+@derive(Eq, Show)
+pub enum ResolvedChatAttachment {
+    File {
+        path: str
+        source_kind: zonda.acp.AttachmentSourceKind
+        asset_id: Option<str> = .None
+        doc_id: Option<str> = .None
+        display_path: Option<str> = .None
+    }
+    Text {
+        name: str
+        uri: str
+        mime_type: str
+        text: str
+        source_kind: zonda.acp.AttachmentSourceKind
+        doc_id: Option<str> = .None
+        display_path: Option<str> = .None
+    }
+}
+
+/// Typed error returned by [[resolve_chat_attachments]], preserving 404 vs 400/413 semantics.
+@derive(Eq, Show)
+pub enum ChatAttachmentError {
+    Acp(zonda.acp.AcpError)
+    Doc(zonda.doc.DocError)
+    MediaNotFound { media_id: str }
+    CopyDocNotFound { target: str }
+}
+
+fn ChatAttachmentError.http_status(e: ChatAttachmentError) -> u16 {
+    match e {
+        .MediaNotFound { .. } | .CopyDocNotFound { .. } => 404u16,
+        .Doc(doc_err) => doc_error_reply(doc_err).status,
+        .Acp(acp_err) => acp_error_reply(acp_err).status,
+    }
+}
+
+fn ChatAttachmentError.message(e: ChatAttachmentError) -> str {
+    match e {
+        .MediaNotFound { media_id } => "media asset not found: $media_id",
+        .CopyDocNotFound { target } => "copy doc not found: $target",
+        .Doc(doc_err) => doc_err.message(),
+        .Acp(acp_err) => acp_err.message(),
+    }
+}
+
+priv fn sat_add_u64(a: u64, b: u64) -> u64 {
+    if a > std.u64.MAX - b { std.u64.MAX } else { a + b }
+}
+
+priv fn validate_copy_doc_content_bytes(content: str) fails { zonda.doc.DocError } {
+    if content.len() > MAX_COPY_DOC_BYTES {
+        fail zonda.doc.DocError.FileTooLarge { actual: content.len(), max: MAX_COPY_DOC_BYTES }
+    }
+    for i in 0..content.len() {
+        if content.byte(i) == 0u8 {
+            fail zonda.doc.DocError.InvalidField {
+                field: "copy_doc.content",
+                reason: "Copy Doc content cannot contain NUL bytes",
+            }
+        }
+    }
+}
+
+/// Resolves a validated project-relative `docs/...md` path inside `canonical_project`,
+/// rejecting symlinks along `<project>/docs/` or any existing descendant component.
+priv fn resolve_copy_doc_path_in_project(
+    canonical_project: str,
+    rel_path: str,
+) -> str needs { std.sys.Fs } fails { zonda.doc.DocError } {
+    let segs = rel_path.split("/")
+    let current = canonical_project.clone()
+    let still_existing = true
+    for i in 0..segs.len() {
+        let seg = segs[i]
+        if still_existing {
+            match zonda.doc.verify_existing_child_within_root(current, seg)? {
+                .Some(next) => {
+                    current = next
+                },
+                .None => {
+                    still_existing = false
+                    current = std.path.join(current, seg)
+                },
+            }
+        } else {
+            current = std.path.join(current, seg)
+        }
+    }
+    current
+}
+
+priv fn path_basename(path: str) -> Option<str> {
+    if path.is_empty() { return .None }
+    let end = path.len()
+    while end > 0 && path.byte(end - 1) == '/' { end -= 1 }
+    if end == 0 { return .None }
+    let start = end
+    while start > 0 && path.byte(start - 1) != '/' { start -= 1 }
+    if start == end { .None } else { .Some("${path[start..end]}") }
+}
+
+/// Resolves request attachments against the open `Project` state into filesystem/text sources.
+/// Missing project Smart Media or Copy Docs are reported as 404-class [[ChatAttachmentError]]s.
+/// Ported from `crates/zondad/src/chat.rs:resolve_chat_attachments` (lines 2027-2123).
+fn resolve_chat_attachments(
+    canonical_project: str,
+    project: zonda.doc.Project,
+    copy_docs: Map<str, str>,
+    inputs: Vec<ChatAttachmentInput>,
+) -> Vec<ResolvedChatAttachment> needs { std.sys.Fs } fails { ChatAttachmentError } {
+    if inputs.len() > zonda.acp.MAX_ATTACHMENTS_PER_PROMPT {
+        fail ChatAttachmentError.Acp(zonda.acp.AcpError.AttachmentRejected {
+            reason: "prompt has ${inputs.len()} attachments, exceeding maximum of ${zonda.acp.MAX_ATTACHMENTS_PER_PROMPT}",
+        })
+    }
+
+    let resolved: Vec<ResolvedChatAttachment> = Vec.with_capacity(inputs.len())
+    for input in inputs {
+        match input {
+            .LocalFile { path } => {
+                if (try zonda.acp.validate_no_traversal(path)) is .Err(err) {
+                    fail ChatAttachmentError.Acp(err)
+                }
+                let meta_res = try std.sys.Fs.stat(path)
+                let meta = match meta_res {
+                    .Ok(m) => m,
+                    .Err(std.sys.IoError { kind, .. }) => fail ChatAttachmentError.Acp(zonda.acp.AcpError.Io {
+                        path: path.clone(),
+                        kind: if kind is .NotFound { "NotFound" } else { "Other" },
+                        reason: kind.message(),
+                    }),
+                }
+                if meta.kind is .Symlink {
+                    fail ChatAttachmentError.Acp(zonda.acp.AcpError.AttachmentRejected {
+                        reason: "attachment paths must not be symlinks",
+                    })
+                }
+                if !(meta.kind is .File) {
+                    fail ChatAttachmentError.Acp(zonda.acp.AcpError.NotAFile { path: path.clone() })
+                }
+                resolved.push(ResolvedChatAttachment.File {
+                    path: path.clone(),
+                    source_kind: .LocalFile,
+                    asset_id: .None,
+                    doc_id: .None,
+                    display_path: .None,
+                })
+            },
+            .ProjectSmartMedia { asset_id } => {
+                let .Some(media) = project.media.lookup(asset_id) else {
+                    fail ChatAttachmentError.MediaNotFound { media_id: asset_id.clone() }
+                }
+                let path = match (try zonda.doc.resolve_smart_media_path(canonical_project, media)) {
+                    .Ok(p) => p,
+                    .Err(err) => fail ChatAttachmentError.Doc(err),
+                }
+                resolved.push(ResolvedChatAttachment.File {
+                    path,
+                    source_kind: .ProjectSmartMedia,
+                    asset_id: .Some(media.id.clone()),
+                    doc_id: .None,
+                    display_path: .Some(media.asset_path.clone()),
+                })
+            },
+            .ProjectCopyDoc { doc_id } => {
+                let found_doc: Option<zonda.doc.CopyDoc> = .None
+                let deliv_keys = project.deliverables.keys_view()
+                for i in 0..deliv_keys.len {
+                    if project.deliverables.lookup(deliv_keys[i]) is .Some(deliv) {
+                        for doc in deliv.copy_docs {
+                            if doc.id == doc_id {
+                                found_doc = .Some(doc.clone())
+                                break
+                            }
+                        }
+                    }
+                    if found_doc.is_some() { break }
+                }
+                let .Some(doc) = found_doc else {
+                    fail ChatAttachmentError.CopyDocNotFound { target: doc_id.clone() }
+                }
+                let rel_path = match (try zonda.doc.validate_copy_doc_path(doc.path)) {
+                    .Ok(r) => r,
+                    .Err(err) => fail ChatAttachmentError.Doc(err),
+                }
+                let resolved_path = match (try resolve_copy_doc_path_in_project(canonical_project, rel_path)) {
+                    .Ok(p) => p,
+                    .Err(err) => fail ChatAttachmentError.Doc(err),
+                }
+                let .Some(content) = copy_docs.lookup(rel_path) else {
+                    fail ChatAttachmentError.CopyDocNotFound { target: doc_id.clone() }
+                }
+                if (try validate_copy_doc_content_bytes(content)) is .Err(err) {
+                    fail ChatAttachmentError.Doc(err)
+                }
+                let uri = match (try zonda.acp.path_to_file_uri(resolved_path)) {
+                    .Ok(u) => u,
+                    .Err(err) => fail ChatAttachmentError.Acp(err),
+                }
+                let name = path_basename(resolved_path) ?? doc.title.clone()
+                resolved.push(ResolvedChatAttachment.Text {
+                    name,
+                    uri,
+                    mime_type: "text/markdown",
+                    text: content,
+                    source_kind: .ProjectCopyDoc,
+                    doc_id: .Some(doc.id.clone()),
+                    display_path: .Some(rel_path),
+                })
+            },
+        }
+    }
+    resolved
+}
+
+/// Preflights cumulative encoded wire size against `max_outbound_prompt_bytes` and encodes
+/// `prompt` + `resolved_attachments` into capability-gated ACP `PromptContentBlock`s and
+/// persisted `ChatAttachmentRecord`s.
+/// Ported from `crates/zondad/src/chat.rs:build_prompt_blocks` (lines 2137-2244).
+fn build_prompt_blocks_with_caps(
+    caps: zonda.acp.PromptCapabilities,
+    max_outbound_prompt_bytes: u64,
+    prompt: str,
+    resolved_attachments: Vec<ResolvedChatAttachment>,
+) -> (Vec<zonda.acp.PromptContentBlock>, Vec<zonda.acp.ChatAttachmentRecord>) needs { std.sys.Fs } fails { zonda.acp.AcpError } {
+    let estimated_bytes: u64 = 256
+    if !prompt.trim().is_empty() {
+        estimated_bytes = sat_add_u64(sat_add_u64(estimated_bytes, prompt.len()), 32)
+    }
+    for attachment in resolved_attachments {
+        let estimated_attachment: u64 = match attachment {
+            .File { path, .. } => {
+                let meta = try {
+                    std.sys.Fs.stat(path)?
+                } catch {
+                    std.sys.IoError { kind, .. } => fail zonda.acp.AcpError.Io {
+                        path: path.clone(),
+                        kind: if kind is .NotFound { "NotFound" } else { "Other" },
+                        reason: kind.message(),
+                    },
+                }
+                if meta.kind is .File {
+                    zonda.acp.estimate_file_attachment_wire_bytes(path, meta.len, caps)?
+                } else {
+                    0u64
+                }
+            },
+            .Text { name, uri, mime_type, text, .. } => {
+                zonda.acp.estimate_text_attachment_wire_bytes(name, uri, mime_type, text.len(), caps)?
+            },
+        }
+        estimated_bytes = sat_add_u64(estimated_bytes, estimated_attachment)
+        if estimated_bytes > max_outbound_prompt_bytes {
+            fail zonda.acp.AcpError.MessageTooLarge {
+                actual: estimated_bytes,
+                max: max_outbound_prompt_bytes,
+            }
+        }
+    }
+    if estimated_bytes > max_outbound_prompt_bytes {
+        fail zonda.acp.AcpError.MessageTooLarge {
+            actual: estimated_bytes,
+            max: max_outbound_prompt_bytes,
+        }
+    }
+
+    let blocks: Vec<zonda.acp.PromptContentBlock> = Vec.with_capacity(sat_add_u64(resolved_attachments.len(), 1))
+    if !prompt.trim().is_empty() {
+        blocks.push(zonda.acp.PromptContentBlock.Text { text: prompt.clone() })
+    }
+    let records: Vec<zonda.acp.ChatAttachmentRecord> = Vec.with_capacity(resolved_attachments.len())
+    for attachment in resolved_attachments {
+        match attachment {
+            .File { path, source_kind, asset_id, doc_id, display_path } => {
+                let (block, record) = zonda.acp.encode_attachment_from_path(
+                    path,
+                    source_kind,
+                    caps,
+                    asset_id,
+                    display_path,
+                )?
+                record.doc_id = doc_id.clone()
+                blocks.push(block)
+                records.push(record)
+            },
+            .Text { name, uri, mime_type, text, source_kind, doc_id, display_path } => {
+                let (block, record) = zonda.acp.encode_text_attachment(
+                    name,
+                    uri,
+                    mime_type,
+                    text,
+                    source_kind,
+                    caps,
+                    doc_id,
+                    display_path,
+                )?
+                blocks.push(block)
+                records.push(record)
+            },
+        }
+    }
+    (blocks, records)
+}
+
+/// Builds capability-gated ACP prompt blocks using `session`'s negotiated capabilities and limits.
+fn build_prompt_blocks(
+    session: zonda.acp.AcpSession,
+    prompt: str,
+    resolved_attachments: Vec<ResolvedChatAttachment>,
+) -> (Vec<zonda.acp.PromptContentBlock>, Vec<zonda.acp.ChatAttachmentRecord>) needs { std.sys.Fs } fails { zonda.acp.AcpError } {
+    build_prompt_blocks_with_caps(
+        session.initialize_result().prompt_capabilities,
+        session.limits().max_outbound_prompt_bytes,
+        prompt,
+        resolved_attachments,
+    )?
+}
+
+/// Result of attempting cautious fallback `AutoApprove` on a permission request.
+/// Ported from `crates/zondad/src/chat.rs:AutoApproveOutcome`.
+@derive(Eq, Show)
+pub enum AutoApproveOutcome {
+    Ask
+    Approved
+    Failed { error: zonda.acp.AcpError }
+}
+
+/// Pure decision helper for cautious fallback `AutoApprove`.
+/// Returns `.Some(option_id)` ONLY when:
+/// 1. `preferences.fallback_permission_policy` is `.AutoApprove`,
+/// 2. `session_config.mode_option()` is `.None` (the agent advertises no ACP modes),
+/// 3. `request.options` is non-empty, and
+/// 4. the first option is `.AllowOnce` or `.AllowAlways` (never if a refusal option is first).
+fn select_cautious_auto_approve_option(
+    preferences: ChatThreadPreferences,
+    session_config: zonda.acp.SessionConfigState,
+    request: zonda.acp.PermissionRequest,
+) -> Option<str> {
+    if !(preferences.fallback_permission_policy is .AutoApprove) {
+        return .None
+    }
+    if session_config.mode_option().is_some() {
+        return .None
+    }
+    if request.options.is_empty() {
+        return .None
+    }
+    let first = request.options[0]
+    match first.kind {
+        .AllowOnce | .AllowAlways => .Some(first.option_id.clone()),
+        .RejectOnce | .RejectAlways => .None,
+    }
+}
+
+/// Cautious fallback `AutoApprove` only applies when the agent advertises no ACP modes and the
+/// thread policy is `AutoApprove`. It selects the first allow option unless a refusal option was
+/// listed first or no allow option exists, in which case the person must still be asked.
+/// Ported from `crates/zondad/src/chat.rs:try_cautious_auto_approve` (lines 2255-2293).
+fn try_cautious_auto_approve(
+    mut session: zonda.acp.AcpSession,
+    preferences: ChatThreadPreferences,
+    request: zonda.acp.PermissionRequest,
+) -> AutoApproveOutcome needs { std.sys.Clock, std.sys.Process } {
+    let .Some(option_id) = select_cautious_auto_approve_option(preferences, session.session_config(), request) else {
+        return .Ask
+    }
+    let res = try session.respond_permission(
+        request.request_id,
+        zonda.acp.PermissionDecision.Selected { option_id },
+    )
+    match res {
+        .Ok(_) => .Approved,
+        .Err(error) => .Failed { error },
+    }
+}

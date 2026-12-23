@@ -1006,3 +1006,579 @@ test "scrub_ws_event_payload scrubs split secrets across WS frames plus permissi
     }
     assert rot_text == "Start [REDACTED] and [REDACTED] end."
 }
+
+// ---- Round-1 Security Review Regression Tests (H1-H3, M1-M5, L3) ----
+
+test "H1: WS scrubber emits strictly monotonic gap-free sequence numbers through turn_completed" {
+    let secret = "secret-token-9999"
+    let secrets: Vec<str> = [secret.clone()]
+    let redactors: Map<str, ChatStreamRedactor> = Map.new()
+
+    // Chunk 1: fully held back ("s") -> must emit empty "" at seq 1 (no gap!)
+    // Chunk 2: still fully held back ("ecret-tok") -> must emit empty "" at seq 2 (no gap!)
+    // Chunk 3: completes secret + trailing first letter "s" -> emits "[REDACTED] ok " at seq 3
+    // Chunk 4: thought_chunk with trailing first letter "s" -> emits "think " at seq 4
+    // Chunk 5: turn_completed -> flushes msg tail (seq 5), thought tail (seq 6), turn_completed (seq 7)!
+    let inputs: Vec<str> = [
+        "{\"type\":\"agent_event\",\"project_dir\":\"/p\",\"thread_id\":\"t1\",\"turn_id\":\"turn1\",\"sequence\":1,\"event\":{\"event\":\"message_chunk\",\"text\":\"s\"}}",
+        "{\"type\":\"agent_event\",\"project_dir\":\"/p\",\"thread_id\":\"t1\",\"turn_id\":\"turn1\",\"sequence\":2,\"event\":{\"event\":\"message_chunk\",\"text\":\"ecret-tok\"}}",
+        "{\"type\":\"agent_event\",\"project_dir\":\"/p\",\"thread_id\":\"t1\",\"turn_id\":\"turn1\",\"sequence\":3,\"event\":{\"event\":\"message_chunk\",\"text\":\"en-9999 ok s\"}}",
+        "{\"type\":\"agent_event\",\"project_dir\":\"/p\",\"thread_id\":\"t1\",\"turn_id\":\"turn1\",\"sequence\":4,\"event\":{\"event\":\"thought_chunk\",\"text\":\"think s\"}}",
+        "{\"type\":\"agent_event\",\"project_dir\":\"/p\",\"thread_id\":\"t1\",\"turn_id\":\"turn1\",\"sequence\":5,\"event\":{\"event\":\"turn_completed\",\"stop_reason\":\"end_turn\"}}",
+    ]
+
+    let seqs: Vec<u64> = []
+    let events: Vec<str> = []
+    let msg_text = ""
+    let thought_text = ""
+    for raw in inputs {
+        let batch = scrub_ws_event_payload(move std.bytes.of_str(raw), secrets, mut redactors)
+        assert !batch.is_empty()
+        for frame in batch {
+            let txt = std.text.from_utf8_slice(frame)?
+            assert !txt.contains(secret)
+            let v = std.json.Value.parse(txt)?
+            let .Some(sv) = v.get_view("sequence") else { assert false; return }
+            let .Some(seq) = sv.as_u64() else { assert false; return }
+            seqs.push(seq)
+            let .Some(ev) = v.get_view("event") else { assert false; return }
+            let .Some(kind_v) = ev.get_view("event") else { assert false; return }
+            let .Some(kind) = kind_v.as_str() else { assert false; return }
+            events.push(kind.clone())
+            if kind == "message_chunk" {
+                if ev.get_view("text") is .Some(tv) && tv.as_str() is .Some(s) { msg_text.push(s) }
+            } else if kind == "thought_chunk" {
+                if ev.get_view("text") is .Some(tv) && tv.as_str() is .Some(s) { thought_text.push(s) }
+            }
+        }
+    }
+
+    assert redactors.len() == 0
+    assert seqs == [1u64, 2u64, 3u64, 4u64, 5u64, 6u64, 7u64]
+    assert events[events.len() - 1] == "turn_completed"
+    assert msg_text == "[REDACTED] ok s"
+    assert thought_text == "think s"
+}
+
+test "H2: slow agent-status calls never starve /v1/health Resolve or RefreshSecrets" {
+    provide { Machine, std.tasks.PoolTasks } {
+        let tmp = std.test.TempDir.new_in("/tmp", "zonda-h2-")?
+        defer std.test.TempDir.close_quiet(move tmp)
+        let project = std.path.join(tmp.path(), "proj")
+        make_test_project(project, "Isolation")?
+        let cfg_dir = std.path.join(tmp.path(), "cfg")
+        write_secret_store(cfg_dir, "{\"KEY\":\"unstarved-secret-777\"}")?
+
+        let unlock_file = std.path.join(tmp.path(), "unlock")
+        let slow_agent = std.path.join(tmp.path(), "slow-agent.sh")
+        let script = "#!/bin/sh\nwhile [ ! -f \"$unlock_file\" ]; do sleep 0.02; done\n"
+        script.push(r###"while IFS= read -r line; do
+  id=${line#*\"id\":}
+  id=${id%%[,\}]*}
+  case "$line" in
+    *'"method":"initialize"'*)
+      printf '{"jsonrpc":"2.0","id":%s,"result":{"protocolVersion":1,"agentInfo":{"name":"slow-mock","version":"1.0"},"agentCapabilities":{"promptCapabilities":{"image":false,"audio":false,"embeddedContext":false}}}}\n' "$id" ;;
+    *'"method":"session/new"'*)
+      printf '{"jsonrpc":"2.0","id":%s,"result":{"sessionId":"s-1","configOptions":[]}}\n' "$id" ;;
+  esac
+done
+"###)
+        write_exec_script(slow_agent, script)?
+
+        let poller = std.sys.Poll.open()?
+        let waker = poller.waker(token(KIND_WAKE, 0, 0))?
+        defer { std.sys.Waker.release(move waker) }
+
+        let jobs = std.sync.Channel.new<Job>(0)
+        defer { std.sync.Channel.release(move jobs) }
+        let agent_status_jobs = std.sync.Channel.new<Job>(0)
+        defer { std.sync.Channel.release(move agent_status_jobs) }
+        let agent_install_jobs = std.sync.Channel.new<Job>(0)
+        defer { std.sync.Channel.release(move agent_install_jobs) }
+        let secret_jobs = std.sync.Channel.new<SecretRefreshJob>(0)
+        defer { std.sync.Channel.release(move secret_jobs) }
+        let done = std.sync.Channel.new<Done>(0)
+        defer { std.sync.Channel.release(move done) }
+        let install_lock = std.sync.Channel.new<()>(1)
+        defer { std.sync.Channel.release(move install_lock) }
+        let _ = install_lock.send(())
+
+        assert queue_for_blood_request("daemon", "/v1/health") == .General
+        assert queue_for_blood_request("chat_settings", "/v1/chats/agent-status") == .AgentStatus
+        assert queue_for_blood_request("chat_settings", "/v1/chats/agent-install") == .AgentInstall
+
+        scope {
+            let workers = Vec.new_linear<std.tasks.Task<(), std.tasks.NoError>>()
+            for _ in 0..WORKERS {
+                workers.push_linear(fork { work(jobs, done, install_lock, waker) })
+            }
+            for _ in 0..AGENT_STATUS_WORKERS {
+                workers.push_linear(fork { work(agent_status_jobs, done, install_lock, waker) })
+            }
+            workers.push_linear(fork { work(agent_install_jobs, done, install_lock, waker) })
+            workers.push_linear(fork { work_secrets(secret_jobs, done, waker) })
+
+            let facts = Facts { pid: 99, stopping: false, config_dir: .Some(cfg_dir.clone()), agents_dir: .None }
+            let body = "{\"project_dir\":${std.json.encode(project)},\"profile\":\"mock\",\"program\":${std.json.encode(slow_agent)}}"
+
+            // Flood 8 slow agent-status calls (more than AGENT_STATUS_WORKERS and equal to WORKERS)
+            for idx in 1..9u64 {
+                let req = post_request("/v1/chats/agent-status", body)
+                let _ = agent_status_jobs.send(Job.Answer { who: idx, group: "chat_settings", request: move req, facts: facts.clone() })
+            }
+            std.sys.Clock.sleep(std.time.millis(80))
+
+            // While all 8 slow agent-status calls are blocked, submit /v1/health, Resolve, and RefreshSecrets
+            let health_req = Request {
+                method: .Get,
+                method_text: "GET",
+                target: "/v1/health",
+                path: "/v1/health",
+                query: "",
+                headers: std.bytes.Bytes.new(),
+                socket_key: "",
+                body: std.bytes.Bytes.new(),
+            }
+            let _ = jobs.send(Job.Answer { who: 100, group: "daemon", request: move health_req, facts: facts.clone() })
+            let _ = jobs.send(Job.Resolve { who: 101, path: project.clone() })
+            let _ = secret_jobs.send(SecretRefreshJob { gen: 1, config_dir: .Some(cfg_dir.clone()) })
+
+            let got_health = false
+            let got_resolve = false
+            let got_secrets = false
+            let early_agent: u64 = 0
+            let early_body = ""
+            let deadline = std.sys.Clock.now() + 2_000_000_000u64
+            while !(got_health && got_resolve && got_secrets) && std.sys.Clock.now() < deadline {
+                if done.try_recv() is .Ok(item) {
+                    match move item {
+                        .Answered { who: 100, reply } => {
+                            assert reply.status == 200
+                            assert reply.body.contains("\"status\":\"ok\"")
+                            got_health = true
+                        },
+                        .Resolved { who: 101, .. } => got_resolve = true,
+                        .Secrets { gen: 1, outcome } => {
+                            assert outcome == .Loaded { secrets: ["unstarved-secret-777"] }
+                            got_secrets = true
+                        },
+                        .Answered { who, reply } => {
+                            early_agent += 1
+                            early_body = "who=$who status=${reply.status} body=${reply.body}"
+                        },
+                        _ => (),
+                    }
+                } else {
+                    std.sys.Clock.sleep(std.time.millis(10))
+                }
+            }
+            assert got_health
+            assert got_resolve
+            assert got_secrets
+
+            // Release the 8 blocked agent-status scripts and drain cleanly
+            let wrote_unlock = (try std.sys.Fs.write(unlock_file, b"go")).is_ok()
+            let drained = early_agent
+            let drain_deadline = std.sys.Clock.now() + 15_000_000_000u64
+            while drained < 8u64 && std.sys.Clock.now() < drain_deadline {
+                if done.try_recv() is .Ok(_) {
+                    drained += 1
+                } else {
+                    std.sys.Clock.sleep(std.time.millis(10))
+                }
+            }
+
+            std.sync.Channel.close(jobs)
+            std.sync.Channel.close(agent_status_jobs)
+            std.sync.Channel.close(agent_install_jobs)
+            std.sync.Channel.close(secret_jobs)
+            for w in move workers { std.tasks.Task.join_ok(move w) }
+            assert wrote_unlock
+            assert early_body == ""
+            assert early_agent == 0u64
+            assert drained == 8u64
+        }
+    }
+}
+
+test "H3: proxy scrubs /v1/chats/get and /v1/chats/list HTTP responses including chunked encoding and step offsets" {
+    let secret = "persisted-secret-xyz99"
+    let secrets: Vec<str> = [secret.clone()]
+
+    // 1. /v1/chats/get response with completed turn + running turn with partial secret + step offset
+    let get_body = "{\"project_dir\":\"/p\",\"thread\":{\"schema_version\":1,\"id\":\"t1\",\"project_dir\":\"/p\",\"profile\":\"mock\",\"title\":\"Chat persisted-secret-xyz99\",\"created_at\":\"2026-01-01T00:00:00Z\",\"updated_at\":\"2026-01-01T00:00:00Z\",\"turns\":[{\"turn_id\":\"turn1\",\"turn_index\":0,\"prompt\":\"keep prompt\",\"assistant_text\":\"use persisted-secret-xyz99 ok\",\"thought_text\":\"think persisted-secret-xyz99\",\"error\":\"err persisted-secret-xyz99\",\"status\":\"completed\",\"started_at\":\"2026-01-01T00:00:00Z\",\"steps\":[{\"tool_call_id\":\"tc-persisted-secret-xyz99\",\"title\":\"run persisted-secret-xyz99\",\"kind\":\"exec persisted-secret-xyz99\",\"status\":\"completed\",\"raw_input\":{\"k\":\"persisted-secret-xyz99\"},\"raw_output\":{\"o\":\"persisted-secret-xyz99\"},\"text_offset\":10}]},{\"turn_id\":\"turn2\",\"turn_index\":1,\"prompt\":\"run\",\"assistant_text\":\"live persisted-sec\",\"thought_text\":\"t persisted-sec\",\"status\":\"running\",\"started_at\":\"2026-01-01T00:00:00Z\",\"steps\":[{\"tool_call_id\":\"tc2\",\"title\":\"cmd persisted-sec\",\"status\":\"in_progress\",\"text_offset\":18}]}]},\"live_sequence\":2}"
+    let raw_get = "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: ${get_body.len()}\r\nConnection: close\r\n\r\n$get_body"
+
+    let scrubbed_get = scrub_http_chat_response(std.bytes.of_str(raw_get), "/v1/chats/get", secrets)
+    let get_text = std.text.from_utf8_slice(scrubbed_get)?
+    assert !get_text.contains(secret)
+    assert !get_text.contains("persisted-sec")
+    let sep = std.bytes.find(scrubbed_get, 0, scrubbed_get.len(), b"\r\n\r\n")
+    assert sep < scrubbed_get.len()
+    let head_str = std.text.from_utf8_slice(scrubbed_get[0..sep])?
+    let body_bytes = scrubbed_get[(sep + 4)..scrubbed_get.len()]
+    assert head_str.contains("Content-Length: ${body_bytes.len()}")
+    let body_str = std.text.from_utf8_slice(body_bytes)?
+    let parsed_get = std.json.Value.parse(body_str)?
+    let .Some(thread_v) = parsed_get.get_view("thread") else { assert false; return }
+    assert thread_v.get_view("title") is .Some(tv) && tv.as_str() == .Some("Chat [REDACTED]")
+    let .Some(turns_v) = thread_v.get_view("turns") else { assert false; return }
+    let .Some(t0) = turns_v.at_view(0) else { assert false; return }
+    assert t0.get_view("assistant_text") is .Some(av) && av.as_str() == .Some("use [REDACTED] ok")
+    // Original offset 10 landed inside "persisted-secret-xyz99" (bytes 4..26) -> remapped to right after "[REDACTED]" (4 + 10 = 14)
+    let .Some(s0) = t0.get_view("steps") else { assert false; return }
+    let .Some(step0) = s0.at_view(0) else { assert false; return }
+    assert step0.get_view("text_offset") is .Some(ov) && ov.as_u64() == .Some(14u64)
+    // Running turn held back partial secret "persisted-sec" and clamped text_offset to 5 ("live ".len())
+    let .Some(t1) = turns_v.at_view(1) else { assert false; return }
+    assert t1.get_view("assistant_text") is .Some(av1) && av1.as_str() == .Some("live ")
+    let .Some(s1) = t1.get_view("steps") else { assert false; return }
+    let .Some(step1) = s1.at_view(0) else { assert false; return }
+    assert step1.get_view("text_offset") is .Some(ov1) && ov1.as_u64() == .Some(5u64)
+
+    // 2. /v1/chats/list response with Transfer-Encoding: chunked
+    let list_body = "{\"project_dir\":\"/p\",\"threads\":[{\"id\":\"t1\",\"profile\":\"mock\",\"title\":\"List persisted-secret-xyz99\",\"turn_count\":1,\"created_at\":\"2026-01-01T00:00:00Z\",\"updated_at\":\"2026-01-01T00:00:00Z\"}],\"unreadable\":[{\"id\":\"bad\",\"reason\":\"failed persisted-secret-xyz99\"}],\"more_unreadable\":0}"
+    let chunk1 = "${list_body[0..32]}"
+    let chunk2 = "${list_body[32..list_body.len()]}"
+    let chunk2_hex = ""
+    let n = chunk2.len()
+    let hex_chars = "0123456789abcdef"
+    let rev_hex: Vec<u8> = []
+    while n > 0 {
+        rev_hex.push(hex_chars.byte(n % 16))
+        n = n / 16
+    }
+    let idx = rev_hex.len()
+    while idx > 0 {
+        idx -= 1
+        let ch_b = std.bytes.Bytes.new()
+        ch_b.push_byte(rev_hex[idx])
+        chunk2_hex.push(ch_b.into_str_lossy())
+    }
+    let raw_list = "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nTransfer-Encoding: chunked\r\n\r\n20\r\n$chunk1\r\n$chunk2_hex\r\n$chunk2\r\n0\r\n\r\n"
+
+    let scrubbed_list = scrub_http_chat_response(std.bytes.of_str(raw_list), "/v1/chats/list", secrets)
+    let list_sep = std.bytes.find(scrubbed_list, 0, scrubbed_list.len(), b"\r\n\r\n")
+    assert list_sep < scrubbed_list.len()
+    let list_head = std.text.from_utf8_slice(scrubbed_list[0..list_sep])?
+    let list_out_body = std.text.from_utf8_slice(scrubbed_list[(list_sep + 4)..scrubbed_list.len()])?
+    assert !list_head.contains("Transfer-Encoding")
+    assert list_head.contains("Content-Length: ${list_out_body.len()}")
+    assert !list_out_body.contains(secret)
+    assert list_out_body.contains("List [REDACTED]")
+    assert list_out_body.contains("failed [REDACTED]")
+}
+
+test "M1: permission and config WS events union turn active secrets after secret deletion or rotation" {
+    let s_old = "midturn-deleted-secret-42"
+    let s_new = "midturn-rotated-secret-99"
+    let redactors: Map<str, ChatStreamRedactor> = Map.new()
+
+    // Start turn with s_old active
+    let start_ev = "{\"type\":\"agent_event\",\"project_dir\":\"/p\",\"thread_id\":\"t1\",\"turn_id\":\"turn1\",\"sequence\":1,\"event\":{\"event\":\"message_chunk\",\"text\":\"Working...\"}}"
+    let _ = scrub_ws_event_payload(move std.bytes.of_str(start_ev), [s_old.clone()], mut redactors)
+    assert redactors.len() == 1
+
+    // User DELETES s_old mid-turn -> current store secret list is now EMPTY []!
+    let perm_ev = "{\"type\":\"permission_request\",\"project_dir\":\"/p\",\"thread_id\":\"t1\",\"turn_id\":\"turn1\",\"request\":{\"request_id\":\"req-1\",\"tool_call_id\":\"tc-midturn-deleted-secret-42\",\"title\":\"Deploy midturn-deleted-secret-42\",\"options\":[{\"option_id\":\"opt-1\",\"name\":\"Allow midturn-deleted-secret-42\",\"kind\":\"allow_once\"}]}}"
+    let perm_out = scrub_ws_event_payload(move std.bytes.of_str(perm_ev), [], mut redactors)
+    assert perm_out.len() == 1
+    let perm_txt = std.text.from_utf8_slice(perm_out[0])?
+    assert !perm_txt.contains(s_old)
+    assert perm_txt.contains("\"request_id\":\"req-1\"")
+    assert perm_txt.contains("\"title\":\"Deploy [REDACTED]\"")
+    assert perm_txt.contains("\"name\":\"Allow [REDACTED]\"")
+
+    // User ROTATES store to [s_new] mid-turn -> config event (no turn_id!) must scrub BOTH s_old and s_new!
+    let cfg_ev = "{\"type\":\"chat_session_config_updated\",\"project_dir\":\"/p\",\"thread_id\":\"t1\",\"session_config\":{\"options\":[{\"id\":\"model\",\"name\":\"Old midturn-deleted-secret-42 New midturn-rotated-secret-99\",\"category\":\"model\",\"mechanism\":\"config_option\",\"current_value\":\"v1\",\"options\":[{\"value\":\"v1\",\"name\":\"Choice\"}]}]},\"preferences\":{\"fallback_permission_policy\":\"ask\"},\"prompt_capabilities\":{\"image\":false,\"audio\":false,\"embeddedContext\":false}}"
+    let cfg_out = scrub_ws_event_payload(move std.bytes.of_str(cfg_ev), [s_new.clone()], mut redactors)
+    assert cfg_out.len() == 1
+    let cfg_txt = std.text.from_utf8_slice(cfg_out[0])?
+    assert !cfg_txt.contains(s_old)
+    assert !cfg_txt.contains(s_new)
+    assert cfg_txt.contains("Old [REDACTED] New [REDACTED]")
+}
+
+test "M2: streaming tool outputs and titles hold back 19-of-20 partial secrets until completion or turn end" {
+    let secret = "super-secret-token-9"
+    assert secret.len() == 20
+    let partial = "super-secret-token-"
+    assert partial.len() == 19
+    let secrets: Vec<str> = [secret.clone()]
+    let redactors: Map<str, ChatStreamRedactor> = Map.new()
+
+    // 1. In-progress ToolCallUpdate containing 19 of 20 chars MUST hold back the partial secret
+    let u1 = "{\"type\":\"agent_event\",\"project_dir\":\"/p\",\"thread_id\":\"t1\",\"turn_id\":\"turn1\",\"sequence\":1,\"event\":{\"event\":\"tool_call_update\",\"tool_call_id\":\"tc1\",\"title\":\"Cmd KEY=super-secret-token-\",\"status\":\"in_progress\",\"raw_output\":{\"out\":\"KEY=super-secret-token-\"}}}"
+    let out1 = scrub_ws_event_payload(move std.bytes.of_str(u1), secrets, mut redactors)
+    assert out1.len() == 1
+    let txt1 = std.text.from_utf8_slice(out1[0])?
+    assert !txt1.contains(partial)
+    assert txt1.contains("\"title\":\"Cmd KEY=\"")
+    assert txt1.contains("\"out\":\"KEY=\"")
+
+    // 2. Completing update with full 20-char secret redacts cleanly
+    let u2 = "{\"type\":\"agent_event\",\"project_dir\":\"/p\",\"thread_id\":\"t1\",\"turn_id\":\"turn1\",\"sequence\":2,\"event\":{\"event\":\"tool_call_update\",\"tool_call_id\":\"tc1\",\"status\":\"completed\",\"raw_output\":{\"out\":\"KEY=super-secret-token-9\"}}}"
+    let out2 = scrub_ws_event_payload(move std.bytes.of_str(u2), secrets, mut redactors)
+    assert out2.len() == 1
+    let txt2 = std.text.from_utf8_slice(out2[0])?
+    assert !txt2.contains(secret)
+    assert txt2.contains("\"out\":\"KEY=[REDACTED]\"")
+
+    // 3. In-progress partial that never completes into a secret flushes cleanly at turn_completed with monotonic sequence
+    let u3 = "{\"type\":\"agent_event\",\"project_dir\":\"/p\",\"thread_id\":\"t1\",\"turn_id\":\"turn1\",\"sequence\":3,\"event\":{\"event\":\"tool_call_update\",\"tool_call_id\":\"tc2\",\"status\":\"in_progress\",\"raw_output\":{\"out\":\"KEY=super-secret-token-\"}}}"
+    let out3 = scrub_ws_event_payload(move std.bytes.of_str(u3), secrets, mut redactors)
+    assert out3.len() == 1
+    assert !(std.text.from_utf8_slice(out3[0])?.contains(partial))
+
+    let done_ev = "{\"type\":\"agent_event\",\"project_dir\":\"/p\",\"thread_id\":\"t1\",\"turn_id\":\"turn1\",\"sequence\":4,\"event\":{\"event\":\"turn_completed\",\"stop_reason\":\"end_turn\"}}"
+    let out4 = scrub_ws_event_payload(move std.bytes.of_str(done_ev), secrets, mut redactors)
+    assert out4.len() == 2
+    let flushed_v = std.json.Value.parse(std.text.from_utf8_slice(out4[0])?)?
+    let term_v = std.json.Value.parse(std.text.from_utf8_slice(out4[1])?)?
+    assert flushed_v.get_view("sequence") is .Some(sv0) && sv0.as_u64() == .Some(4u64)
+    assert term_v.get_view("sequence") is .Some(sv1) && sv1.as_u64() == .Some(5u64)
+}
+
+test "M3: WS scrubber fails closed on 130-level nested JSON and wire drift including JSON-escaped secrets" {
+    let secret = "deep-nested-secret-777"
+    let esc_secret = "esc\"slash\\secret"
+    let secrets: Vec<str> = [secret.clone(), esc_secret]
+    let redactors: Map<str, ChatStreamRedactor> = Map.new()
+
+    // 130-level nested JSON (exceeds std.json.Value parser depth 126)
+    let deep = "{\"type\":\"agent_event\",\"project_dir\":\"/p\",\"thread_id\":\"t1\",\"turn_id\":\"turn1\",\"sequence\":1,\"event\":{\"event\":\"tool_call_update\",\"tool_call_id\":\"tc1\",\"raw_output\":"
+    for _ in 0..130u64 { deep.push("{\"x\":") }
+    deep.push("\"raw=deep-nested-secret-777 esc=esc\\\"slash\\\\secret\"")
+    for _ in 0..130u64 { deep.push("}") }
+    deep.push("}}")
+
+    let out = scrub_ws_event_payload(move std.bytes.of_str(deep), secrets, mut redactors)
+    assert out.len() == 1
+    let out_txt = std.text.from_utf8_slice(out[0])?
+    assert !out_txt.contains(secret)
+    assert !out_txt.contains("esc\\\"slash\\\\secret")
+    assert out_txt.contains("raw=[REDACTED] esc=[REDACTED]")
+
+    // Wire drift (unknown event variant) also fails closed
+    let drift = "{\"type\":\"agent_event\",\"project_dir\":\"/p\",\"thread_id\":\"t1\",\"turn_id\":\"turn1\",\"sequence\":2,\"event\":{\"event\":\"future_event\",\"payload\":\"deep-nested-secret-777\"}}"
+    let drift_out = scrub_ws_event_payload(move std.bytes.of_str(drift), secrets, mut redactors)
+    assert drift_out.len() == 1
+    let drift_txt = std.text.from_utf8_slice(drift_out[0])?
+    assert !drift_txt.contains(secret)
+    assert drift_txt.contains("[REDACTED]")
+}
+
+test "M4: SecretCache monotonic generation rejects stale refreshes and preserves last good secrets on transient error" {
+    provide { Machine } {
+        let cache = SecretCache.new(["initial-secret-1111"])
+        let g1 = cache.next_refresh_gen()
+        let g2 = cache.next_refresh_gen()
+        assert g1 == 1 && g2 == 2
+
+        // Newer generation g2 completes first
+        assert cache.apply(g2, .Loaded { secrets: ["newer-secret-2222"] })
+        assert cache.secrets == ["newer-secret-2222"]
+
+        // Older generation g1 completes late -> ignored!
+        assert !cache.apply(g1, .Loaded { secrets: ["stale-secret-0000"] })
+        assert cache.secrets == ["newer-secret-2222"]
+
+        // Transient error from disk (e.g. corrupt JSON) -> preserves last known good secrets!
+        let tmp = std.test.TempDir.new_in("/tmp", "zonda-m4-")?
+        defer std.test.TempDir.close_quiet(move tmp)
+        write_secret_store(tmp.path(), "{\"KEY\": ")?
+        let outcome = resolve_user_secrets_checked(.Some(tmp.path()))
+        assert outcome is .TransientError { .. }
+        let g3 = cache.next_refresh_gen()
+        assert !cache.apply(g3, outcome)
+        assert cache.secrets == ["newer-secret-2222"]
+
+        // Legitimate empty store updates cleanly on newer gen
+        std.sys.Fs.remove_tree(std.path.join(tmp.path(), zonda.redact.USER_SECRET_STORE_FILE_NAME))?
+        let empty_outcome = resolve_user_secrets_checked(.Some(tmp.path()))
+        assert empty_outcome == .Loaded { secrets: [] }
+        let g4 = cache.next_refresh_gen()
+        assert cache.apply(g4, empty_outcome)
+        assert cache.secrets.is_empty()
+    }
+}
+
+test "M5: resolve_chat_attachments, build_prompt_blocks, and try_cautious_auto_approve" {
+    provide { Machine } {
+        let tmp = std.test.TempDir.new_in("/tmp", "zonda-m5-")?
+        defer std.test.TempDir.close_quiet(move tmp)
+        let project_dir = std.path.join(tmp.path(), "proj")
+        make_test_project(project_dir, "Attachments")?
+        let canonical = zonda.doc.canonicalize_existing(project_dir)?
+
+        // Prepare local file, symlink, smart media asset, and copy doc
+        let local_note = std.path.join(tmp.path(), "note.md")
+        std.sys.Fs.write(local_note, b"# Hello attachment\n")?
+        let sym_note = std.path.join(tmp.path(), "sym-note.md")
+        std.sys.Fs.symlink(local_note, sym_note)?
+
+        let assets_dir = std.path.join(canonical, "assets")
+        std.sys.Fs.make_dir_all(assets_dir)?
+        let asset_file = std.path.join(assets_dir, "hero.txt")
+        std.sys.Fs.write(asset_file, b"smart media content")?
+
+        let docs_dir = std.path.join(canonical, "docs")
+        std.sys.Fs.make_dir_all(docs_dir)?
+        let doc_file = std.path.join(docs_dir, "brief.md")
+        std.sys.Fs.write(doc_file, b"# Copy Brief\nShip it.")?
+
+        let proj = zonda.doc.Project.new("Attachments", "2026-12-23T00:00:00Z")?
+        proj.media.insert("m1", zonda.doc.SmartMedia {
+            id: "m1",
+            kind: .Image,
+            storage: .CopiedAsset,
+            asset_path: "assets/hero.txt",
+            sha256: "0000000000000000000000000000000000000000000000000000000000000000",
+            size_bytes: 19,
+            width: 100,
+            height: 100,
+        })
+        proj.deliverables.insert("d1", zonda.doc.Deliverable {
+            id: "d1",
+            name: "Main",
+            composition_id: "main",
+            format: .Mp4,
+            width: 1920,
+            height: 1080,
+            copy_docs: [zonda.doc.CopyDoc { id: "doc1", title: "Brief", path: "docs/brief.md" }],
+        })
+        let copy_docs: Map<str, str> = Map.new()
+        copy_docs.insert("docs/brief.md", "# Copy Brief\nShip it.")
+
+        // 1. Resolve all 3 attachment input kinds
+        let resolved = resolve_chat_attachments(
+            canonical,
+            proj,
+            copy_docs,
+            [
+                ChatAttachmentInput.LocalFile { path: local_note.clone() },
+                ChatAttachmentInput.ProjectSmartMedia { asset_id: "m1" },
+                ChatAttachmentInput.ProjectCopyDoc { doc_id: "doc1" },
+            ],
+        )?
+        assert resolved.len() == 3
+
+        // 2. Rejects symlink, missing media (404), missing copy doc (404), and >12 attachments
+        let sym_err = try resolve_chat_attachments(canonical, proj, copy_docs, [ChatAttachmentInput.LocalFile { path: sym_note }])
+        assert sym_err is .Err(ChatAttachmentError.Acp(zonda.acp.AcpError.AttachmentRejected { .. }))
+
+        let missing_media = try resolve_chat_attachments(canonical, proj, copy_docs, [ChatAttachmentInput.ProjectSmartMedia { asset_id: "missing" }])
+        assert missing_media is .Err(ChatAttachmentError.MediaNotFound { .. })
+        if missing_media is .Err(e) { assert e.http_status() == 404u16 }
+
+        let missing_doc = try resolve_chat_attachments(canonical, proj, copy_docs, [ChatAttachmentInput.ProjectCopyDoc { doc_id: "missing" }])
+        assert missing_doc is .Err(ChatAttachmentError.CopyDocNotFound { .. })
+        if missing_doc is .Err(e) { assert e.http_status() == 404u16 }
+
+        let too_many: Vec<ChatAttachmentInput> = []
+        for _ in 0..13u64 { too_many.push(ChatAttachmentInput.LocalFile { path: local_note.clone() }) }
+        let over_err = try resolve_chat_attachments(canonical, proj, copy_docs, too_many)
+        assert over_err is .Err(ChatAttachmentError.Acp(zonda.acp.AcpError.AttachmentRejected { .. }))
+
+        // 3. build_prompt_blocks_with_caps: capability gating & outbound size limit preflight
+        let full_caps = zonda.acp.PromptCapabilities { image: true, audio: true, embedded_context: true }
+        let (blocks, records) = build_prompt_blocks_with_caps(full_caps, 1_048_576, "Analyze these", resolved)?
+        assert blocks.len() == 4
+        assert records.len() == 3
+        assert records[0].block_kind == .Resource
+        assert records[2].doc_id == .Some("doc1")
+
+        let no_embed_caps = zonda.acp.PromptCapabilities { image: false, audio: false, embedded_context: false }
+        let (_, link_records) = build_prompt_blocks_with_caps(no_embed_caps, 1_048_576, "Analyze", resolved)?
+        assert link_records[0].block_kind == .ResourceLink
+        assert link_records[2].block_kind == .ResourceLink
+
+        let too_big = try build_prompt_blocks_with_caps(full_caps, 100, "Analyze these", resolved)
+        assert too_big is .Err(zonda.acp.AcpError.MessageTooLarge { .. })
+
+        // 4. Cautious fallback AutoApprove decision matrix (Ask / AutoApprove / AllowOnce / AllowAlways / RejectFirst / ModePresent)
+        let empty_cfg = zonda.acp.SessionConfigState { options: [] }
+        let mode_cfg = zonda.acp.SessionConfigState {
+            options: [
+                zonda.acp.SessionConfigOption {
+                    id: "mode",
+                    name: "Mode",
+                    category: .Mode,
+                    mechanism: .ConfigOption,
+                    current_value: "ask",
+                    options: [zonda.acp.SessionConfigChoice { value: "ask", name: "Ask" }],
+                },
+            ],
+        }
+        let ask_prefs = ChatThreadPreferences { fallback_permission_policy: .Ask }
+        let auto_prefs = ChatThreadPreferences { fallback_permission_policy: .AutoApprove }
+
+        let req_allow_once = zonda.acp.PermissionRequest {
+            request_id: "r1",
+            tool_call_id: "tc1",
+            options: [
+                zonda.acp.PermissionOption { option_id: "allow", name: "Allow", kind: .AllowOnce },
+                zonda.acp.PermissionOption { option_id: "reject", name: "Reject", kind: .RejectOnce },
+            ],
+        }
+        let req_allow_always = zonda.acp.PermissionRequest {
+            request_id: "r2",
+            tool_call_id: "tc2",
+            options: [
+                zonda.acp.PermissionOption { option_id: "allow_all", name: "Allow Always", kind: .AllowAlways },
+            ],
+        }
+        let req_reject_first = zonda.acp.PermissionRequest {
+            request_id: "r3",
+            tool_call_id: "tc3",
+            options: [
+                zonda.acp.PermissionOption { option_id: "reject", name: "Reject", kind: .RejectOnce },
+                zonda.acp.PermissionOption { option_id: "allow", name: "Allow", kind: .AllowOnce },
+            ],
+        }
+        let req_empty = zonda.acp.PermissionRequest { request_id: "r4", tool_call_id: "tc4", options: [] }
+
+        // AskFirst (FallbackPermissionPolicy.Ask): never auto-approves
+        assert select_cautious_auto_approve_option(ask_prefs, empty_cfg, req_allow_once) == .None
+        // AutoApprove without modes: approves AllowOnce & AllowAlways when listed first
+        assert select_cautious_auto_approve_option(auto_prefs, empty_cfg, req_allow_once) == .Some("allow")
+        assert select_cautious_auto_approve_option(auto_prefs, empty_cfg, req_allow_always) == .Some("allow_all")
+        // Refusal listed first or empty options: must ask
+        assert select_cautious_auto_approve_option(auto_prefs, empty_cfg, req_reject_first) == .None
+        assert select_cautious_auto_approve_option(auto_prefs, empty_cfg, req_empty) == .None
+        // Agent advertises ACP mode option: fallback AutoApprove disabled, must ask
+        assert select_cautious_auto_approve_option(auto_prefs, mode_cfg, req_allow_once) == .None
+
+        // 5. Live try_cautious_auto_approve against hermetic mock agent (none modes -> Approved; risky -> Ask)
+        let none_agent = std.path.join(tmp.path(), "agent-auto.sh")
+        write_mock_agent_script(none_agent, "none")?
+        let session = zonda.acp.AcpSession.spawn(zonda.acp.AgentProfile.custom(.Mock, none_agent, []), canonical, [])?
+        defer session.close()
+
+        let (live_blocks, _) = build_prompt_blocks(session, "[permission]", [])?
+        assert live_blocks.len() == 1
+        session.start_prompt("[permission]")?
+        let perm = wait_for_permission(mut session)?
+        assert try_cautious_auto_approve(mut session, auto_prefs, perm) == .Approved
+        let (evs, stop) = session.collect_events_within(TEST_STEP_TIMEOUT_NS)?
+        assert stop == .EndTurn
+        assert evs.contains(zonda.acp.AgentEvent.MessageChunk { text: "Permission granted (allow)." })
+
+        // Risky permission (reject listed first) -> returns Ask, must not auto-approve
+        session.start_prompt("[permission-risky]")?
+        let risky_perm = wait_for_permission(mut session)?
+        assert try_cautious_auto_approve(mut session, auto_prefs, risky_perm) == .Ask
+        session.respond_permission(risky_perm.request_id, .Selected { option_id: "reject" })?
+        let (_, risky_stop) = session.collect_events_within(TEST_STEP_TIMEOUT_NS)?
+        assert risky_stop == .EndTurn
+    }
+}
+
+test "L3: ws_event_type pre-check extracts non-chat types quickly and fails closed on malformed frames" {
+    assert ws_event_type(b"{\"type\":\"diff\",\"project_dir\":\"/p\",\"revision\":42,\"ops\":[]}") == .Some("diff")
+    assert ws_event_type(b"{\"type\":\"agent_event\",\"sequence\":1}") == .Some("agent_event")
+    assert ws_event_type(b"{\"type\":\"permission_request\"}") == .Some("permission_request")
+    assert ws_event_type(b"{\"type\":\"chat_session_config_updated\"}") == .Some("chat_session_config_updated")
+    assert ws_event_type(b"not-valid-json") == .None
+    assert ws_event_type(b"{}") == .None
+}

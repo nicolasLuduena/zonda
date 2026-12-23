@@ -181,3 +181,34 @@ test "normalize_symlink_check_path collapses redundant slashes and trailing dot 
     assert normalize_symlink_check_path(".") == .Some(".")
     assert normalize_symlink_check_path("") == .None
 }
+
+test "load_scrubbed_user_secrets_checked distinguishes missing files from transient read/parse errors" {
+    provide { std.sys.SystemFs } {
+        let tmp = std.test.TempDir.new_in("/tmp", "zonda-checked-")?
+        defer std.test.TempDir.close_quiet(move tmp)
+
+        // 1. Missing directory -> Loaded empty (not an error)
+        let missing_dir = std.path.join(tmp.path(), "does-not-exist")
+        assert load_scrubbed_user_secrets_checked(missing_dir) == .Loaded { secrets: [] }
+
+        // 2. Existing directory without secrets.json -> Loaded empty
+        let dir = std.path.join(tmp.path(), "cfg")
+        std.sys.Fs.make_dir_all(dir)?
+        assert load_scrubbed_user_secrets_checked(dir) == .Loaded { secrets: [] }
+
+        // 3. Valid secrets.json -> Loaded secrets
+        let _ = write_secret_file(dir, std.bytes.of_str("{\"API\":\"checked-secret-1234\"}"), 0o600u32)?
+        assert load_scrubbed_user_secrets_checked(dir) == .Loaded { secrets: ["checked-secret-1234"] }
+
+        // 4. Truncated/corrupt JSON -> TransientError (so caller retains last good secrets)
+        let _ = write_secret_file(dir, std.bytes.of_str("{\"API\": "), 0o600u32)?
+        assert load_scrubbed_user_secrets_checked(dir) is .TransientError { .. }
+
+        // 5. Insecure permissions (0644) -> TransientError
+        let _ = write_secret_file(dir, std.bytes.of_str("{\"API\":\"checked-secret-1234\"}"), 0o644u32)?
+        assert load_scrubbed_user_secrets_checked(dir) is .TransientError { .. }
+
+        // 6. Traversal path -> TransientError
+        assert load_scrubbed_user_secrets_checked("$dir/../cfg") is .TransientError { .. }
+    }
+}

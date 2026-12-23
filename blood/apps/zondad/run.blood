@@ -1,5 +1,9 @@
 namespace zondad
 
+/// Dedicated worker count for slow `/v1/chats/agent-status` probes so they never occupy
+/// the shared 8-worker general HTTP pool.
+const AGENT_STATUS_WORKERS: u64 = 3
+
 /// Runs the daemon until it is asked to stop. Answers `false` when it stops because the Rust
 /// daemon ended by itself: what that one held in memory is gone, so clients must start afresh, as
 /// they do when the Rust version ends.
@@ -9,6 +13,12 @@ fn run(mut f: Front, mut child: Child, signals: std.sys.SignalWatcher, folder: s
     if std.sys.Signals.poll_fd(signals) is .Some(fd) { watch(mut f.poller, fd.raw_fd(), token(KIND_SIGNAL, 0, 0), 0, READ) }
     let jobs = std.sync.Channel.new<Job>(0)
     defer { std.sync.Channel.release(move jobs) }
+    let agent_status_jobs = std.sync.Channel.new<Job>(0)
+    defer { std.sync.Channel.release(move agent_status_jobs) }
+    let agent_install_jobs = std.sync.Channel.new<Job>(0)
+    defer { std.sync.Channel.release(move agent_install_jobs) }
+    let secret_jobs = std.sync.Channel.new<SecretRefreshJob>(0)
+    defer { std.sync.Channel.release(move secret_jobs) }
     let done = std.sync.Channel.new<Done>(0)
     defer { std.sync.Channel.release(move done) }
     let install_lock = std.sync.Channel.new<()>(1)
@@ -19,8 +29,16 @@ fn run(mut f: Front, mut child: Child, signals: std.sys.SignalWatcher, folder: s
         for _ in 0..WORKERS {
             workers.push_linear(fork { work(jobs, done, install_lock, waker) })
         }
-        let clean = f.turn(mut child, signals, folder, me, jobs, done)
+        for _ in 0..AGENT_STATUS_WORKERS {
+            workers.push_linear(fork { work(agent_status_jobs, done, install_lock, waker) })
+        }
+        workers.push_linear(fork { work(agent_install_jobs, done, install_lock, waker) })
+        workers.push_linear(fork { work_secrets(secret_jobs, done, waker) })
+        let clean = f.turn(mut child, signals, folder, me, jobs, agent_status_jobs, agent_install_jobs, secret_jobs, done)
         std.sync.Channel.close(jobs)
+        std.sync.Channel.close(agent_status_jobs)
+        std.sync.Channel.close(agent_install_jobs)
+        std.sync.Channel.close(secret_jobs)
         for w in move workers { std.tasks.Task.join_ok(move w) }
         clean
     }
@@ -39,14 +57,38 @@ fn work(
             // A folder that is not there yet goes by the name it was given.
             .Resolve { who, path } => Done.Resolved { who, path: if std.sys.Fs.exists(path) ?? false { std.sys.Fs.resolve(path) ?? path } else { path } },
             .Answer { who, group, request, facts } => Done.Answered { who, reply: answer(group, request, facts, install_lock) },
-            .RefreshSecrets { config_dir } => Done.Secrets { secrets: resolve_user_secrets_for_session(config_dir) },
         }
         let _ = done.send(move result)
         waker.wake()
     }
 }
 
-fn Front.turn(mut f: Front, mut child: Child, signals: std.sys.SignalWatcher, folder: str, me: Discovery, jobs: std.sync.Channel<Job>, done: std.sync.Channel<Done>) -> bool needs { std.sys.Clock, std.sys.Fs, std.sys.Net, std.sys.Poll, std.sys.Process, std.sys.Signals } {
+/// Dedicated unstarvable worker for `secrets.json` cache refreshes.
+fn work_secrets(
+    secret_jobs: std.sync.Channel<SecretRefreshJob>,
+    done: std.sync.Channel<Done>,
+    waker: std.sys.Waker,
+) needs { std.sys.Fs } {
+    loop {
+        let job = secret_jobs.recv() ?? return
+        let outcome = resolve_user_secrets_checked(job.config_dir)
+        let _ = done.send(Done.Secrets { gen: job.gen, outcome })
+        waker.wake()
+    }
+}
+
+fn Front.turn(
+    mut f: Front,
+    mut child: Child,
+    signals: std.sys.SignalWatcher,
+    folder: str,
+    me: Discovery,
+    jobs: std.sync.Channel<Job>,
+    agent_status_jobs: std.sync.Channel<Job>,
+    agent_install_jobs: std.sync.Channel<Job>,
+    secret_jobs: std.sync.Channel<SecretRefreshJob>,
+    done: std.sync.Channel<Done>,
+) -> bool needs { std.sys.Clock, std.sys.Fs, std.sys.Net, std.sys.Poll, std.sys.Process, std.sys.Signals } {
     let events: Vec<std.sys.PollEvent> = []
     let next_tick: u64 = 0
     let next_watch: u64 = 0
@@ -66,6 +108,12 @@ fn Front.turn(mut f: Front, mut child: Child, signals: std.sys.SignalWatcher, fo
         }
         let given = std.mem.take(mut f.jobs)
         for job in move given { let _ = jobs.send(move job) }
+        let given_status = std.mem.take(mut f.agent_status_jobs)
+        for job in move given_status { let _ = agent_status_jobs.send(move job) }
+        let given_install = std.mem.take(mut f.agent_install_jobs)
+        for job in move given_install { let _ = agent_install_jobs.send(move job) }
+        let given_secrets = std.mem.take(mut f.secret_jobs)
+        for job in move given_secrets { let _ = secret_jobs.send(move job) }
 
         if f.now.ms >= next_tick || f.stopping {
             next_tick = f.now.ms + TICK_MS

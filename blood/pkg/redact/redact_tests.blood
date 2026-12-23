@@ -360,3 +360,42 @@ test "scrub_unfinished_turn_secrets holds back partial secrets and clamps step o
     let .Some(in_val) = turn.steps[0].raw_input else { assert false; return }
     assert in_val.get_view("k") is .Some(kv) && kv.as_str() == .Some("v ")
 }
+
+test "hold_back_any_json_value holds back 1-byte and 19-of-20-byte partial secrets in keys and values" {
+    let secret = "super-secret-token-9"
+    assert secret.len() == 20
+    let secrets: Vec<str> = [secret.clone()]
+    let val = std.json.Value.parse("{\"KEY=super-secret-token-\":[\"KEY=super-secret-token-\",\"ok s\"]}")?
+    let held = hold_back_any_json_value(val, secrets)
+    let encoded = held.encode()
+    assert !encoded.contains("super-secret-token-")
+    assert encoded.contains("\"KEY=\":[\"KEY=\",\"ok \"]")
+}
+
+test "scrub_raw_bytes_fail_closed redacts literal and JSON-escaped secrets inside 130-level nested JSON and raw bytes" {
+    let plain = "deep-secret-9999"
+    let quoted = "quote\"slash\\nl\nsecret"
+    let secrets: Vec<str> = [plain.clone(), quoted]
+    let deep = ""
+    for _ in 0..130u64 { deep.push("{\"a\":") }
+    deep.push("\"plain=")
+    deep.push(plain)
+    deep.push(" esc=quote\\\"slash\\\\nl\\nsecret\"")
+    for _ in 0..130u64 { deep.push("}") }
+
+    let out = scrub_raw_bytes_fail_closed(std.bytes.of_str(deep), secrets)
+    let out_str = std.text.from_utf8_slice(out)?
+    assert !out_str.contains(plain)
+    assert !out_str.contains("quote\\\"slash\\\\nl\\nsecret")
+    assert out_str.contains("\"plain=[REDACTED] esc=[REDACTED]\"")
+
+    // Also handles non-UTF-8 byte buffers without failing open
+    let raw = std.bytes.Bytes.new()
+    raw.push_byte(0xffu8)
+    raw.push_str(plain)
+    raw.push_byte(0xfeu8)
+    let raw_out = scrub_raw_bytes_fail_closed(raw.view_of(), [plain.clone()])
+    assert raw_out.len() == 2 + REDACTED_VALUE.len()
+    assert raw_out[0] == 0xffu8
+    assert raw_out[raw_out.len() - 1] == 0xfeu8
+}

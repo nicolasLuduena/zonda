@@ -269,15 +269,39 @@ fn Front.read_feed(mut f: Front, k: u64) -> bool needs { std.sys.Net, std.sys.Po
 /// One event of feed `k`. The first is the Rust daemon's hello to us; clients get our own.
 fn Front.event(mut f: Front, k: u64, payload: Vec<u8>) {
     if f.feeds[k].stage is .Greeting { f.feeds[k].stage = .Live; return }
-    if f.feeds[k].project is .Some(_) { if revision_of(payload) is .Some(n) { f.feeds[k].revision = n } }
-    if f.user_secrets.is_empty() && f.feeds[k].redactors.len() == 0 {
+    let kind = ws_event_type(payload)
+    if f.feeds[k].project is .Some(_) {
+        if kind is .Some("diff") || kind is .Some("resync_required") {
+            if revision_of(payload) is .Some(n) { f.feeds[k].revision = n }
+        }
+    }
+    if f.secret_cache.secrets.is_empty() && f.feeds[k].redactors.len() == 0 {
         f.feeds[k].ring.push(http.ws_encode_frame(true, http.WS_OPCODE_TEXT, payload, .None))
         return
     }
-    let frames = scrub_ws_event_payload(payload.clone(), f.user_secrets, mut f.feeds[k].redactors)
+    let needs_scrub = match kind {
+        .Some("agent_event") | .Some("permission_request") | .Some("chat_session_config_updated") => true,
+        .Some(_) => false,
+        // Fail closed on malformed, deeply nested, or typeless payloads.
+        .None => true,
+    }
+    if !needs_scrub {
+        f.feeds[k].ring.push(http.ws_encode_frame(true, http.WS_OPCODE_TEXT, payload, .None))
+        return
+    }
+    let frames = scrub_ws_event_payload(payload.clone(), f.secret_cache.secrets, mut f.feeds[k].redactors)
     for frame_payload in frames {
         f.feeds[k].ring.push(http.ws_encode_frame(true, http.WS_OPCODE_TEXT, frame_payload, .None))
     }
+}
+
+/// Extracts the top-level `"type"` field via a lightweight cursor without allocating a JSON tree.
+/// Returns `.None` on parse failure so callers fail closed.
+fn ws_event_type(event: [u8]) -> Option<str> {
+    try {
+        let c = std.json.Cursor.new(event)
+        c.opt_str("type")?
+    } catch { std.json.Bad { .. } => .None }
 }
 
 /// The project revision an event leaves its receivers at, for the two kinds that have one.
