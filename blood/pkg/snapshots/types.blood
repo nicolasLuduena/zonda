@@ -1,0 +1,185 @@
+namespace zonda.snapshots;
+
+/// SQLite Time Travel Snapshots database filename inside gitignored `<project>/.zonda/`.
+pub const HISTORY_DB_FILE_NAME: str = "history.db";
+
+/// Gitignored machine-local internals directory stored inside a Zonda Project.
+pub const INTERNALS_DIR_NAME: str = ".zonda";
+
+/// Project subdirectory holding attached Markdown Copy Docs.
+pub const DOCS_DIR_NAME: str = "docs";
+
+/// Current schema version stored in `.zonda/history.db` (`history_meta.schema_version`).
+pub const SNAPSHOT_DB_SCHEMA_VERSION: u32 = 1;
+
+/// Current `zonda.json` / transcript schema version.
+pub const PROJECT_SCHEMA_VERSION: u32 = 1;
+
+/// Maximum UTF-8 byte length accepted for a Time Travel Snapshot label.
+pub const MAX_SNAPSHOT_LABEL_BYTES: u64 = 256;
+
+/// Maximum UTF-8 byte length accepted for a `SnapshotId` (in `turn_diff.rs`).
+pub const MAX_SNAPSHOT_ID_BYTES: u64 = 64;
+
+/// Maximum number of retained snapshots in `.zonda/history.db` (evicts oldest auto snapshots first).
+pub const MAX_SNAPSHOTS: u64 = 1024;
+
+/// Maximum UTF-8 byte length accepted for a single Markdown Copy Doc (512 KiB).
+pub const MAX_COPY_DOC_BYTES: u64 = 524_288;
+
+/// Maximum UTF-8 byte length accepted for a project-relative Copy Doc path.
+pub const MAX_COPY_DOC_PATH_BYTES: u64 = 512;
+
+/// Maximum number of Markdown Copy Docs retained or scanned inside a Project.
+pub const MAX_COPY_DOCS_PER_PROJECT: u64 = 256;
+
+/// Maximum directory nesting depth under `docs/`.
+pub const MAX_COPY_DOC_DIR_DEPTH: u64 = 8;
+
+/// Maximum byte size accepted for a persisted transcript JSON document (4 MiB).
+pub const MAX_TRANSCRIPT_BYTES: u64 = 4_194_304;
+
+/// Maximum number of transcript documents captured per snapshot.
+pub const MAX_SNAPSHOT_TRANSCRIPTS_PER_PROJECT: u64 = 256;
+
+/// Default maximum byte size allowed when loading untrusted JSON documents (4 MiB).
+pub const DEFAULT_MAX_JSON_BYTES: u64 = 4_194_304;
+
+/// Default maximum JSON container nesting depth allowed before decoding.
+pub const DEFAULT_MAX_JSON_DEPTH: u64 = 64;
+
+/// Default SQLite busy timeout in milliseconds (5 seconds).
+pub const SQLITE_BUSY_TIMEOUT_MS: i64 = 5_000;
+
+/// Maximum byte length allowed for metadata-only text columns (64 KiB).
+pub const MAX_METADATA_SQLITE_LENGTH_BYTES: u64 = 65_536;
+
+/// Snapshot compression codec identifier stored in SQLite.
+pub const SNAPSHOT_COMPRESSION_GZIP: str = "gzip";
+
+/// Supported legacy `SnapshotBundle` envelope version.
+pub const SNAPSHOT_BUNDLE_VERSION: u32 = 1;
+
+pub const META_KEY_SCHEMA_VERSION: str = "schema_version";
+pub const META_KEY_LAST_SEQ: str = "last_snapshot_seq";
+
+/// Pre-decode resource bounds enforced before parsing untrusted JSON payloads.
+@derive(Copy, std.Eq, std.Show)
+pub struct ParseLimits {
+    pub max_bytes: u64 = DEFAULT_MAX_JSON_BYTES,
+    pub max_depth: u64 = DEFAULT_MAX_JSON_DEPTH,
+}
+
+pub fn ParseLimits.default() -> ParseLimits {
+    ParseLimits {
+        max_bytes: DEFAULT_MAX_JSON_BYTES,
+        max_depth: DEFAULT_MAX_JSON_DEPTH,
+    }
+}
+
+/// Store options for snapshot operations (bounds, retention cap, busy timeout).
+@derive(Copy, std.Eq, std.Show)
+pub struct SnapshotOptions {
+    pub limits: ParseLimits = ParseLimits {
+        max_bytes: DEFAULT_MAX_JSON_BYTES,
+        max_depth: DEFAULT_MAX_JSON_DEPTH,
+    },
+    pub max_snapshots: u64 = MAX_SNAPSHOTS,
+    pub busy_timeout_ms: i64 = SQLITE_BUSY_TIMEOUT_MS,
+}
+
+pub fn SnapshotOptions.default() -> SnapshotOptions {
+    SnapshotOptions {
+        limits: ParseLimits.default(),
+        max_snapshots: MAX_SNAPSHOTS,
+        busy_timeout_ms: SQLITE_BUSY_TIMEOUT_MS,
+    }
+}
+
+/// Origin classification of a Time Travel Snapshot.
+@derive(Copy, std.Eq, std.Show)
+pub enum SnapshotKind {
+    Named,
+    Auto,
+}
+
+pub fn SnapshotKind.as_str(k: SnapshotKind) -> str {
+    match k {
+        .Named => "named",
+        .Auto => "auto",
+    }
+}
+
+pub fn SnapshotKind.parse(raw: str) -> SnapshotKind fails { SnapshotError } {
+    match raw {
+        "named" => .Named,
+        "auto" => .Auto,
+        _ => fail SnapshotError.CorruptSnapshot {
+            reason: "unrecognized snapshot kind in history.db",
+        },
+    }
+}
+
+/// Persisted metadata describing one compressed Time Travel Snapshot in `.zonda/history.db`.
+@derive(std.Eq, std.Show)
+pub struct SnapshotMetadata {
+    pub snapshot_id: str,
+    pub label: str,
+    pub kind: SnapshotKind,
+    pub created_at: str,
+    pub revision: u64,
+    pub uncompressed_bytes: u64,
+    pub compressed_bytes: u64,
+    pub payload_sha256: str,
+}
+
+/// Encodes `SnapshotMetadata` to compact JSON with exact Rust field names and order.
+pub fn SnapshotMetadata.to_json(m: SnapshotMetadata) -> str {
+    let w = std.json.Writer.new()
+    w.begin_object()
+    w.field_str("snapshot_id", m.snapshot_id)
+    w.field_str("label", m.label)
+    w.field_str("kind", m.kind.as_str())
+    w.field_str("created_at", m.created_at)
+    w.field_u64("revision", m.revision)
+    w.field_u64("uncompressed_bytes", m.uncompressed_bytes)
+    w.field_u64("compressed_bytes", m.compressed_bytes)
+    w.field_str("payload_sha256", m.payload_sha256)
+    w.end_object()
+    w.finish()
+}
+
+/// Immutable, validated snapshot payload loaded from `.zonda/history.db` without mutating
+/// live project state. Holds canonical project JSON text, Copy Docs, and Transcript JSON texts.
+pub struct LoadedSnapshot {
+    pub metadata: SnapshotMetadata,
+    pub project_json: str,
+    pub copy_docs: Map<str, str>,
+    pub transcript_docs: Map<str, str>,
+}
+
+/// Minimal Copy Doc diff recorded by `Command::RestoreDocument` / `DiffOp::DocumentReplaced`
+/// so undo history stores only changed, added, or removed Copy Docs.
+pub struct CopyDocRestoreDiff {
+    pub previous_copy_docs: Map<str, str>,
+    pub next_copy_docs: Map<str, str>,
+}
+
+/// Prepared snapshot restore payload for engine/daemon consumers.
+pub struct RestorePlan {
+    pub loaded: LoadedSnapshot,
+    pub tx_label: str,
+    pub restored_updated_at: str,
+    pub copy_doc_diff: CopyDocRestoreDiff,
+    pub transcript_updates: Map<str, Option<str>>,
+}
+
+/// Generates the deterministic default auto-snapshot label for `revision` (matching `store.rs:236`).
+pub fn default_auto_snapshot_label(revision: u64) -> str {
+    "Auto checkpoint (rev ${revision})"
+}
+
+/// Generates the deterministic restore transaction label (matching `store.rs:273`).
+pub fn restore_transaction_label(meta: SnapshotMetadata) -> str {
+    "Restore snapshot ${meta.snapshot_id} (${meta.label})"
+}

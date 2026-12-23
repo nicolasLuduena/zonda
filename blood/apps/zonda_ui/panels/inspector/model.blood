@@ -1,0 +1,779 @@
+/// Pure Inspector model, formatting helpers, text-overflow detection, Remove Background action
+/// evaluation, and validated `zonda.proto.Transaction` builders (Phase 2 U5).
+///
+/// Ported from `crates/zonda-ui/src/inspector_view.rs`, `crates/zonda-ui/src/layers.rs`,
+/// `crates/zonda-ui/src/canvas_transform.rs`, `crates/zonda-ui/src/playback.rs`,
+/// and `crates/zonda-ui/src/shell.rs`.
+namespace zonda_ui.panels.inspector
+
+/// Stable element key for the Inspector text-overflow warning badge.
+pub const INSPECTOR_TEXT_OVERFLOW_BADGE_KEY: str = "inspector-text-overflow-badge"
+
+pub const MIN_SCALE: f32 = 0.05
+pub const MAX_SCALE: f32 = 64.0
+pub const MIN_FONT_SIZE: f32 = 8.0
+pub const MAX_FONT_SIZE: f32 = 256.0
+pub const STEP_POS_PX: f32 = 10.0
+pub const STEP_SCALE_DELTA: f32 = 0.10
+pub const STEP_ROT_DEG: f32 = 15.0
+pub const STEP_OPACITY_DELTA: f32 = 0.10
+pub const STEP_FONT_SIZE_PT: f32 = 4.0
+pub const STEP_STROKE_WIDTH_PX: f32 = 1.0
+pub const STEP_CORNER_RADIUS_PX: f32 = 4.0
+
+/// Compact pixel overflow summary surfaced in the Inspector for an overflowing Text layer.
+@derive(Copy, Eq, Show)
+pub struct TextOverflowSummary {
+    pub overflow_x_px: f32
+    pub overflow_y_px: f32
+}
+
+/// Resolved visible text layer after applying bound `Project` Variables.
+@derive(Eq, Show)
+pub struct ResolvedTextLayer {
+    pub text: str
+    pub language: str
+    pub style: zonda.doc.TextStyle
+    pub opacity: f32
+}
+
+/// Address of a static layer inside a `Project` (`composition_id`, `page_id`, `layer_id`).
+@derive(Eq, Show)
+pub struct LayerRef {
+    pub composition_id: str
+    pub page_id: str
+    pub layer_id: str
+}
+
+/// Availability status of `matte_segment` tools and jobs for `evaluate_remove_background_action`.
+@derive(Copy, Eq, Show)
+pub struct MatteSegmentStatus {
+    pub has_tool: bool
+    pub job_active: bool
+}
+
+/// Resolved selected static layer with its owning composition and page metadata.
+@derive(Eq, Show)
+pub struct ResolvedSelectedLayer {
+    pub composition_id: str
+    pub page_index: u64
+    pub page_count: u64
+    pub page: zonda.doc.Page
+    pub layer: zonda.doc.Layer
+}
+
+/// Why the Inspector's "Remove Background" (`matte_segment`) action is currently unavailable.
+@derive(Copy, Eq, Show)
+pub enum RemoveBackgroundDisabledReason {
+    NotImageLayer
+    LayerLocked
+    NoToolConfigured
+    JobInProgress
+}
+
+/// Pure UI state describing whether "Remove Background" is visible, enabled, and which Fluent hint
+/// key to render when disabled.
+@derive(Copy, Eq, Show)
+pub struct RemoveBackgroundActionState {
+    pub visible: bool
+    pub enabled: bool
+    pub disabled_reason: Option<RemoveBackgroundDisabledReason>
+}
+
+/// Returns the Fluent `.ftl` hint key describing why the action is disabled, if applicable.
+pub fn RemoveBackgroundActionState.hint_key(s: RemoveBackgroundActionState) -> Option<str> {
+    match s.disabled_reason {
+        .None | .Some(.NotImageLayer) => .None
+        .Some(.LayerLocked) => .Some("inspector-layer-locked-hint")
+        .Some(.NoToolConfigured) => .Some("matte-segment-setup-hint")
+        .Some(.JobInProgress) => .Some("matte-segment-running-hint")
+    }
+}
+
+/// Mirrors `ShellState::has_matte_segment_tool` (`crates/zonda-ui/src/shell.rs:4977-4983`),
+/// using the daemon's canonical `layer.remove_background` command ID.
+pub fn has_matte_segment_tool(desk: zonda_ui.Desk) -> bool {
+    desk.is_command_enabled(zonda_ui.panels.palette.PALETTE_CMD_REMOVE_BACKGROUND_ID)
+}
+
+/// Evaluates availability of the Layer Inspector "Remove Background" trigger for `layer`.
+pub fn evaluate_remove_background_action(
+    layer: zonda.doc.Layer,
+    status: MatteSegmentStatus,
+) -> RemoveBackgroundActionState {
+    match layer.content {
+        .Image { .. } => {}
+        .Text { .. } | .Shape(_) => {
+            return RemoveBackgroundActionState {
+                visible: false,
+                enabled: false,
+                disabled_reason: .Some(.NotImageLayer),
+            }
+        }
+    }
+    if layer.locked {
+        return RemoveBackgroundActionState {
+            visible: true,
+            enabled: false,
+            disabled_reason: .Some(.LayerLocked),
+        }
+    }
+    if !status.has_tool {
+        return RemoveBackgroundActionState {
+            visible: true,
+            enabled: false,
+            disabled_reason: .Some(.NoToolConfigured),
+        }
+    }
+    if status.job_active {
+        return RemoveBackgroundActionState {
+            visible: true,
+            enabled: false,
+            disabled_reason: .Some(.JobInProgress),
+        }
+    }
+    RemoveBackgroundActionState {
+        visible: true,
+        enabled: true,
+        disabled_reason: .None,
+    }
+}
+
+/// Builds a validated `MatteSegmentRequest` for an Image Layer from the Inspector.
+///
+/// Returns `.None` for non-Image layers, when `apply_mode` is `.ReplaceLayerAsset` on a locked
+/// layer, or if any identifier fails protocol validation.
+pub fn build_inspector_matte_segment_request(
+    composition_id: str,
+    page_id: str,
+    layer: zonda.doc.Layer,
+    apply_mode: zonda_ui.panels.generate.MatteApplyMode,
+    tool_id: Option<str>,
+) -> Option<zonda_ui.panels.generate.MatteSegmentRequest> {
+    let .Image { media_id } = layer.content else { return .None }
+    if apply_mode == .ReplaceLayerAsset && layer.locked {
+        return .None
+    }
+    let req = zonda_ui.panels.generate.MatteSegmentRequest {
+        asset_id: .Some(media_id.clone()),
+        composition_id: .Some(composition_id.clone()),
+        page_id: .Some(page_id.clone()),
+        layer_id: .Some(layer.id.clone()),
+        tool_id: tool_id.clone(),
+        foreground_hint: .None,
+        apply_mode,
+    }
+    if (try req.validate()) is .Err(_) {
+        return .None
+    }
+    .Some(req)
+}
+
+/// Normalizes rotation angle in degrees to `(-180.0, 180.0]` with `-0.0` snapped to `0.0`.
+pub fn normalize_rotation_deg(deg: f32) -> f32 {
+    let r = deg - std.f32.trunc(deg / 360.0f32) * 360.0f32
+    if r > 180.0f32 {
+        r -= 360.0f32
+    } else if r <= -180.0f32 {
+        r += 360.0f32
+    }
+    if std.f32.abs(r) < 1e-4f32 { 0.0f32 } else { r }
+}
+
+priv fn hex_nibble(n: u8) -> u8 {
+    if n < 10u8 { '0' + n } else { 'A' + (n - 10u8) }
+}
+
+priv fn clamp_channel_u8(ch: f32) -> u8 {
+    if !std.f32.is_finite(ch) { return 0u8 }
+    let v = std.f32.round(std.f32.clamp(ch, 0.0f32, 1.0f32) * 255.0f32)
+    if v <= 0.0f32 { 0u8 } else if v >= 255.0f32 { 255u8 } else { v.to_u8() }
+}
+
+/// Formats a `ColorRgba` as `#RRGGBB` uppercase hex (matching `format_hex_rgba` in Rust).
+pub fn format_hex_rgba(c: zonda.doc.ColorRgba) -> str {
+    let r = clamp_channel_u8(c.r)
+    let g = clamp_channel_u8(c.g)
+    let b = clamp_channel_u8(c.b)
+    let out: Vec<u8> = [
+        '#',
+        hex_nibble(r >> 4u8),
+        hex_nibble(r & 0x0fu8),
+        hex_nibble(g >> 4u8),
+        hex_nibble(g & 0x0fu8),
+        hex_nibble(b >> 4u8),
+        hex_nibble(b & 0x0fu8),
+    ]
+    std.text.from_utf8_lossy(out.view_of())
+}
+
+/// Formats an `f32` rounded to the nearest integer (avoiding `"-0"`).
+pub fn format_rounded_i64(v: f32) -> str {
+    if !std.f32.is_finite(v) { return "0" }
+    let r = std.f32.round(v)
+    if std.f32.abs(r) < 0.5f32 { return "0" }
+    "${r.to_i64()}"
+}
+
+priv fn pad2(v: u64) -> str {
+    if v < 10u64 { "0$v" } else { "$v" }
+}
+
+priv fn pad3(v: u64) -> str {
+    if v < 10u64 { "00$v" } else if v < 100u64 { "0$v" } else { "$v" }
+}
+
+/// Formats an exact `zonda.time.Ticks` timestamp as fixed-width tabular `HH:MM:SS.mmm`
+/// using exact wide integer arithmetic (zero floating-point drift).
+pub fn format_timecode(ticks: zonda.time.Ticks) -> str {
+    let raw = ticks.as_i64()
+    let clamped: u64 = if raw <= 0i64 { 0u64 } else { raw.to_u64() }
+    let tps: u64 = zonda.time.TICKS_PER_SECOND.to_u64()
+    let prod = std.u64.mul_wide(clamped, 1000u64)
+    let half = tps / 2u64
+    let lo = prod.lo.wrapping_add(half)
+    let hi = prod.hi + (if lo < prod.lo { 1u64 } else { 0u64 })
+    let div_res: Option<(u64, u64)> = try std.u64.div_rem_wide(std.u64.Wide { hi, lo }, tps)
+    let total_ms = match div_res {
+        .Some((q, _)) => q
+        .None => 0u64
+    }
+    let ms = total_ms % 1000u64
+    let total_secs = total_ms / 1000u64
+    let secs = total_secs % 60u64
+    let total_mins = total_secs / 60u64
+    let mins = total_mins % 60u64
+    let hours = total_mins / 60u64
+    "${pad2(hours)}:${pad2(mins)}:${pad2(secs)}.${pad3(ms)}"
+}
+
+/// Formats an exact `FrameRate` concisely (e.g. `"30"`, `"60"`, `"23.98"`).
+pub fn format_frame_rate(fps: zonda.time.FrameRate) -> str {
+    if fps.den == 1u32 {
+        return "${fps.num}"
+    }
+    if fps.den == 0u32 {
+        return "0.00"
+    }
+    let val = fps.num.to_f64() / fps.den.to_f64()
+    let scaled = std.f64.round(val * 100.0).to_i64()
+    let neg = scaled < 0i64
+    let mag: u64 = if neg { scaled.unsigned_abs() } else { scaled.to_u64() }
+    let whole = mag / 100u64
+    let frac = mag % 100u64
+    if neg { "-$whole.${pad2(frac)}" } else { "$whole.${pad2(frac)}" }
+}
+
+/// Formats a project directory path for the Inspector card (deterministic `<folder>/zonda.json` in headless mode).
+pub fn display_project_path_for_inspector(path: str, headless: bool) -> str {
+    if headless {
+        let folder = zonda_ui.folder_name(path)
+        if !folder.is_empty() {
+            return "$folder/zonda.json"
+        }
+    }
+    path.clone()
+}
+
+/// Returns `preview_transform` when present (e.g. during canvas drag manipulation), else `fallback`.
+pub fn effective_layer_transform_for_inspector(
+    preview_transform: Option<zonda.doc.Transform2D>,
+    fallback: zonda.doc.Transform2D,
+) -> zonda.doc.Transform2D {
+    match preview_transform {
+        .Some(tr) => tr
+        .None => fallback
+    }
+}
+
+/// Builds a validated `Command.TransformLayer` transaction for a static page layer.
+pub fn build_inspector_transform_tx(
+    target: LayerRef,
+    transform: zonda.doc.Transform2D,
+    tx_label: str,
+) -> Option<zonda.proto.Transaction> {
+    if !std.f32.is_finite(transform.x)
+        || !std.f32.is_finite(transform.y)
+        || !std.f32.is_finite(transform.scale_x)
+        || !std.f32.is_finite(transform.scale_y)
+        || !std.f32.is_finite(transform.rotation_deg)
+    {
+        return .None
+    }
+    let sanitized = zonda.doc.Transform2D {
+        x: transform.x,
+        y: transform.y,
+        scale_x: std.f32.clamp(transform.scale_x, MIN_SCALE, MAX_SCALE),
+        scale_y: std.f32.clamp(transform.scale_y, MIN_SCALE, MAX_SCALE),
+        rotation_deg: normalize_rotation_deg(transform.rotation_deg),
+    }
+    let res = try zonda.proto.Transaction.single(
+        tx_label,
+        .TransformLayer {
+            composition_id: target.composition_id.clone(),
+            page_id: target.page_id.clone(),
+            layer_id: target.layer_id.clone(),
+            transform: sanitized,
+        },
+    )
+    match move res {
+        .Ok(tx) => .Some(move tx)
+        .Err(_) => .None
+    }
+}
+
+/// Builds a validated `Command.UpdateLayer` transaction updating `opacity` in `[0.0, 1.0]`.
+pub fn build_inspector_layer_opacity_tx(
+    target: LayerRef,
+    opacity: f32,
+    tx_label: str,
+) -> Option<zonda.proto.Transaction> {
+    if !std.f32.is_finite(opacity) {
+        return .None
+    }
+    let clamped = std.f32.round(std.f32.clamp(opacity, 0.0f32, 1.0f32) * 100.0f32) / 100.0f32
+    let res = try zonda.proto.Transaction.single(
+        tx_label,
+        .UpdateLayer {
+            composition_id: target.composition_id.clone(),
+            page_id: target.page_id.clone(),
+            layer_id: target.layer_id.clone(),
+            name: .None,
+            opacity: .Some(clamped),
+            transform: .None,
+            content: .None,
+        },
+    )
+    match move res {
+        .Ok(tx) => .Some(move tx)
+        .Err(_) => .None
+    }
+}
+
+/// Builds a validated `Command.UpdateLayer` transaction updating a text layer's font size.
+pub fn build_inspector_text_font_size_tx(
+    target: LayerRef,
+    content_text: str,
+    language: str,
+    style: zonda.doc.TextStyle,
+    next_font_size: f32,
+    tx_label: str,
+) -> Option<zonda.proto.Transaction> {
+    if !std.f32.is_finite(next_font_size) {
+        return .None
+    }
+    let updated_style = zonda.doc.TextStyle {
+        font_size: std.f32.round(std.f32.clamp(next_font_size, MIN_FONT_SIZE, MAX_FONT_SIZE)),
+        ..style.clone()
+    }
+    let res = try zonda.proto.Transaction.single(
+        tx_label,
+        .UpdateLayer {
+            composition_id: target.composition_id.clone(),
+            page_id: target.page_id.clone(),
+            layer_id: target.layer_id.clone(),
+            name: .None,
+            opacity: .None,
+            transform: .None,
+            content: .Some(.Text {
+                text: content_text.clone(),
+                language: language.clone(),
+                style: move updated_style,
+            }),
+        },
+    )
+    match move res {
+        .Ok(tx) => .Some(move tx)
+        .Err(_) => .None
+    }
+}
+
+/// Finds a static layer by `target` inside `project`.
+pub fn find_static_layer(
+    project: zonda.doc.Project,
+    target: LayerRef,
+) -> Option<zonda.doc.Layer> {
+    let .Some(comp) = project.compositions.get_view(target.composition_id) else { return .None }
+    let .Static { pages } = comp.body else { return .None }
+    for page in pages {
+        if page.id != target.page_id { continue }
+        for layer in page.layers {
+            if layer.id == target.layer_id { return .Some(layer.clone()) }
+        }
+        return .None
+    }
+    .None
+}
+
+/// Builds a validated `Command.SetLayerVisibility` transaction toggling `layer.visible`.
+pub fn build_toggle_layer_visibility_tx(
+    project: zonda.doc.Project,
+    target: LayerRef,
+    tx_label: str,
+) -> Option<zonda.proto.Transaction> {
+    let .Some(layer) = find_static_layer(project, target) else { return .None }
+    let res = try zonda.proto.Transaction.single(
+        tx_label,
+        .SetLayerVisibility {
+            composition_id: target.composition_id.clone(),
+            page_id: target.page_id.clone(),
+            layer_id: target.layer_id.clone(),
+            visible: !layer.visible,
+        },
+    )
+    match move res {
+        .Ok(tx) => .Some(move tx)
+        .Err(_) => .None
+    }
+}
+
+/// Builds a validated `Command.SetLayerLock` transaction toggling `layer.locked`.
+pub fn build_toggle_layer_lock_tx(
+    project: zonda.doc.Project,
+    target: LayerRef,
+    tx_label: str,
+) -> Option<zonda.proto.Transaction> {
+    let .Some(layer) = find_static_layer(project, target) else { return .None }
+    let res = try zonda.proto.Transaction.single(
+        tx_label,
+        .SetLayerLock {
+            composition_id: target.composition_id.clone(),
+            page_id: target.page_id.clone(),
+            layer_id: target.layer_id.clone(),
+            locked: !layer.locked,
+        },
+    )
+    match move res {
+        .Ok(tx) => .Some(move tx)
+        .Err(_) => .None
+    }
+}
+
+/// Serializes a validated `Transaction` into JSON suitable for `Ask.Edit`.
+pub fn tx_to_wire_json(tx: zonda.proto.Transaction) -> Option<str> {
+    let res = try tx.to_json_pretty()
+    match move res {
+        .Ok(s) => .Some("${s.trim()}")
+        .Err(_) => .None
+    }
+}
+
+/// Resolves the active static `(composition_id, page_index, page_count, page)` from `desk`.
+pub fn resolve_active_static_page_info(desk: zonda_ui.Desk) -> Option<(str, u64, u64, zonda.doc.Page)> {
+    let .Some(m) = desk.mirror else { return .None }
+    let .Some(resolved) = zonda_ui.panels.canvas.resolve_active_static_composition(
+        m.project,
+        desk.layout.selection.selected_deliverable_id,
+        desk.composition_id,
+    ) else { return .None }
+    if resolved.pages.is_empty() { return .None }
+    let page_idx = zonda_ui.panels.canvas.active_page_index_in(resolved.pages.view_of(), desk.page_id)
+    if page_idx >= resolved.pages.len() { return .None }
+    .Some((resolved.id, page_idx, resolved.pages.len(), resolved.pages[page_idx].clone()))
+}
+
+/// Resolves the currently selected static layer on the active page (matching `resolve_selected_static_layer`).
+pub fn resolve_selected_static_layer(desk: zonda_ui.Desk) -> Option<ResolvedSelectedLayer> {
+    let .Some(sel_id) = desk.layout.selection.selected_layer_id else { return .None }
+    let .Some((comp_id, page_idx, page_count, page)) = resolve_active_static_page_info(desk) else {
+        return .None
+    }
+    for layer in page.layers {
+        if layer.id == sel_id {
+            return .Some(ResolvedSelectedLayer {
+                composition_id: comp_id,
+                page_index: page_idx,
+                page_count,
+                page: page.clone(),
+                layer: layer.clone(),
+            })
+        }
+    }
+    .None
+}
+
+// --- Text Overflow Detection & Variable Binding Resolution ---
+
+/// Finds the unique static composition owning `page` (exact match first, then unique `page.id`).
+pub fn find_composition_id_for_page(project: zonda.doc.Project, page: zonda.doc.Page) -> Option<str> {
+    let keys = project.compositions.keys()
+    keys.sort()
+
+    let exact_match: Option<str> = .None
+    for comp_id in keys {
+        let .Some(comp) = project.compositions.get_view(comp_id) else { continue }
+        let .Static { pages } = comp.body else { continue }
+        let found = for p in pages {
+            if p == page { break true }
+        } else {
+            false
+        }
+        if found {
+            if exact_match is .Some(_) { return .None }
+            exact_match = .Some(comp_id.clone())
+        }
+    }
+    if exact_match is .Some(_) {
+        return exact_match
+    }
+
+    let id_match: Option<str> = .None
+    for comp_id in keys {
+        let .Some(comp) = project.compositions.get_view(comp_id) else { continue }
+        let .Static { pages } = comp.body else { continue }
+        let found = for p in pages {
+            if p.id == page.id { break true }
+        } else {
+            false
+        }
+        if found {
+            if id_match is .Some(_) { return .None }
+            id_match = .Some(comp_id.clone())
+        }
+    }
+    id_match
+}
+
+/// Resolves a visible Text `Layer` after applying bound `Project` Variables (`Opacity`, `TextContent`,
+/// `TextFontFamily`, `TextFontSize`), matching `resolve_text_layer_with_bindings` in Rust.
+pub fn resolve_text_layer_with_bindings(
+    project: zonda.doc.Project,
+    composition_id: Option<str>,
+    page_id: str,
+    layer: zonda.doc.Layer,
+) -> Option<ResolvedTextLayer> {
+    if !layer.visible { return .None }
+    let .Text { text, language, style } = layer.content else { return .None }
+
+    let resolved_opacity = layer.opacity
+    let resolved_text = text.clone()
+    let resolved_style = style.clone()
+
+    if composition_id is .Some(comp_id) {
+        if project.layer_binding(comp_id, page_id, layer.id, .Opacity) is .Some(var_id)
+            && project.variables.get_view(var_id.as_str()) is .Some(v)
+            && v.value is .Scalar(op)
+        {
+            resolved_opacity = op
+        }
+        if project.layer_binding(comp_id, page_id, layer.id, .TextContent) is .Some(var_id)
+            && project.variables.get_view(var_id.as_str()) is .Some(v)
+            && v.value is .String(bound_text)
+        {
+            resolved_text = bound_text.clone()
+        }
+        if project.layer_binding(comp_id, page_id, layer.id, .TextFontFamily) is .Some(var_id)
+            && project.variables.get_view(var_id.as_str()) is .Some(v)
+            && v.value is .Font(bound_family)
+        {
+            resolved_style.font_family = bound_family.clone()
+        }
+        if project.layer_binding(comp_id, page_id, layer.id, .TextFontSize) is .Some(var_id)
+            && project.variables.get_view(var_id.as_str()) is .Some(v)
+            && v.value is .Scalar(bound_size)
+        {
+            resolved_style.font_size = bound_size
+        }
+    }
+
+    if !std.f32.is_finite(resolved_opacity) || resolved_opacity <= 0.0f32 || resolved_opacity > 1.0f32 {
+        return .None
+    }
+    if (try resolved_style.validate()) is .Err(_) {
+        return .None
+    }
+
+    .Some(ResolvedTextLayer {
+        text: resolved_text,
+        language: language.clone(),
+        style: resolved_style,
+        opacity: resolved_opacity,
+    })
+}
+
+/// Splits `text` into lines matching Rust `str::lines()` (`\n` and `\r\n`, omitting trailing empty line).
+priv fn split_rust_lines(text: str) -> Vec<str> {
+    let lines: Vec<str> = []
+    if text.is_empty() { return lines }
+    let start: u64 = 0
+    let i: u64 = 0
+    let n = text.len()
+    while i < n {
+        if text.byte(i) == '\n' {
+            let end = if i > start && text.byte(i - 1) == '\r' { i - 1 } else { i }
+            lines.push("${text[start..end]}")
+            start = i + 1
+        }
+        i += 1
+    }
+    if start < n {
+        lines.push("${text[start..n]}")
+    }
+    lines
+}
+
+/// Splits a single line into whitespace-delimited words for word-wrap width estimation.
+priv fn split_ascii_words(line: str) -> Vec<str> {
+    let words: Vec<str> = []
+    let i: u64 = 0
+    let n = line.len()
+    while i < n {
+        while i < n && (line.byte(i) == ' ' || line.byte(i) == '\t') { i += 1 }
+        if i >= n { break }
+        let start = i
+        while i < n && line.byte(i) != ' ' && line.byte(i) != '\t' { i += 1 }
+        words.push("${line[start..i]}")
+    }
+    words
+}
+
+/// Word-wrapped natural size estimator preserving unbreakable-word box overflow (so a single word
+/// wider than `style.max_width` reports its true width and triggers `TextOverflow`, matching Parley).
+pub fn estimate_text_natural_size(text: str, style: zonda.doc.TextStyle) -> Option<[f32; 2]> {
+    if !std.f32.is_finite(style.font_size) || style.font_size <= 0.0f32 {
+        return .None
+    }
+    let font_size = style.font_size
+    let char_advance = font_size * 0.6f32
+    let line_height = font_size * 1.25f32
+    let space_advance = char_advance
+
+    let max_w_opt: Option<f32> = match style.max_width {
+        .Some(mw) if std.f32.is_finite(mw) && mw > 0.0f32 => .Some(mw)
+        _ => .None
+    }
+
+    let lines = split_rust_lines(text)
+    let max_line_w: f32 = font_size
+    let total_lines: u64 = 0
+
+    for line in lines {
+        match max_w_opt {
+            .None => {
+                let lw = std.text.char_count(line).to_f32() * char_advance
+                if lw > max_line_w { max_line_w = lw }
+                total_lines += 1
+            }
+            .Some(max_w) => {
+                let words = split_ascii_words(line)
+                if words.is_empty() {
+                    total_lines += 1
+                    continue
+                }
+                let cur_w: f32 = 0.0f32
+                let line_started = false
+                for word in words {
+                    let ww = std.text.char_count(word).to_f32() * char_advance
+                    if !line_started {
+                        cur_w = ww
+                        line_started = true
+                        total_lines += 1
+                    } else if cur_w + space_advance + ww <= max_w {
+                        cur_w += space_advance + ww
+                    } else {
+                        if cur_w > max_line_w { max_line_w = cur_w }
+                        cur_w = ww
+                        total_lines += 1
+                    }
+                }
+                if cur_w > max_line_w { max_line_w = cur_w }
+            }
+        }
+    }
+
+    if total_lines == 0u64 { total_lines = 1u64 }
+    let height = std.num.max(total_lines.to_f32() * line_height, font_size)
+    if !std.f32.is_finite(max_line_w) || !std.f32.is_finite(height) || max_line_w <= 0.0f32 || height <= 0.0f32 {
+        return .None
+    }
+    .Some([max_line_w, height])
+}
+
+/// Evaluates whether `layer` (with `effective_transform`) triggers a `TextOverflow` diagnostic on
+/// `page` using a caller-supplied text size measurer `measure_fn`.
+pub fn detect_text_layer_overflow_with(
+    project: zonda.doc.Project,
+    composition_id: Option<str>,
+    page: zonda.doc.Page,
+    layer: zonda.doc.Layer,
+    effective_transform: zonda.doc.Transform2D,
+    measure_fn: |str, str, zonda.doc.TextStyle| -> Option<[f32; 2]>,
+) -> Option<TextOverflowSummary> {
+    if (try effective_transform.validate()) is .Err(_)
+        || std.f32.abs(effective_transform.scale_x) <= 0.0f32
+        || std.f32.abs(effective_transform.scale_y) <= 0.0f32
+    {
+        return .None
+    }
+    let comp_id: Option<str> = match composition_id {
+        .Some(cid) => .Some(cid.clone())
+        .None => find_composition_id_for_page(project, page)
+    }
+    let .Some(resolved) = resolve_text_layer_with_bindings(project, comp_id, page.id, layer) else {
+        return .None
+    }
+    if resolved.text.trim().is_empty() {
+        return .None
+    }
+    let .Some(natural_size) = measure_fn(resolved.text, resolved.language, resolved.style) else {
+        return .None
+    }
+    if !std.f32.is_finite(natural_size[0])
+        || !std.f32.is_finite(natural_size[1])
+        || natural_size[0] <= 0.0f32
+        || natural_size[1] <= 0.0f32
+    {
+        return .None
+    }
+
+    let scene = zonda.doc.EvaluatedScene {
+        time_ticks: 0i64,
+        composition_id: comp_id ?? "ui-preview",
+        page_id: page.id.clone(),
+        canvas_width: page.width,
+        canvas_height: page.height,
+        output_width: page.width,
+        output_height: page.height,
+        background: zonda.doc.ColorRgba.from_u8(0u8, 0u8, 0u8, 255u8),
+        layers: [
+            .Text(zonda.doc.EvaluatedTextLayer {
+                layer_id: layer.id.clone(),
+                text: resolved.text,
+                language: resolved.language,
+                style: resolved.style,
+                transform: effective_transform,
+                opacity: resolved.opacity,
+            })
+        ],
+    }
+    let cfg = zonda.diagnostics.LayoutDiagnosticsConfig.default()
+    let report_res = try zonda.diagnostics.evaluate_scene_layout_diagnostics(scene, cfg, { _, _, _ => natural_size })
+    let report = match move report_res {
+        .Ok(r) => r
+        .Err(_) => return .None
+    }
+    for diag in report.diagnostics {
+        if diag is .TextOverflow { layer_id, overflow_x_px, overflow_y_px } && layer_id == layer.id {
+            return .Some(TextOverflowSummary { overflow_x_px, overflow_y_px })
+        }
+    }
+    .None
+}
+
+/// Evaluates whether `layer` (with `effective_transform`) currently triggers a `TextOverflow`
+/// diagnostic on `page`, resolving any bound `Project` Variables.
+pub fn detect_text_layer_overflow(
+    project: zonda.doc.Project,
+    page: zonda.doc.Page,
+    layer: zonda.doc.Layer,
+    effective_transform: zonda.doc.Transform2D,
+) -> Option<TextOverflowSummary> {
+    detect_text_layer_overflow_with(
+        project,
+        .None,
+        page,
+        layer,
+        effective_transform,
+        { text, _lang, style => estimate_text_natural_size(text, style) },
+    )
+}

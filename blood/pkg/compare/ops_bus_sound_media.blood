@@ -1,0 +1,1100 @@
+// Differential harness generator for `bus.sound_media` (Phase 2 E4):
+// exercises SmartMedia (`add_smart_media`, `update_smart_media`), audio tracks & clips
+// (`add_audio_track`, `update_audio_track`, `remove_audio_track`, `add_audio_clip`,
+// `update_audio_clip`, `remove_audio_clip`), and timed shapes (`add_timed_shape`,
+// `update_timed_shape`, `remove_timed_shape`, `set_timed_shape_lock`),
+// with commit, compound transactions, atomic rollback, undo, redo, and corrupt-history replay.
+namespace zonda.compare
+
+const SM_SEC: i64 = 705_600_000
+const SM_SHA_1: str = "1111111111111111111111111111111111111111111111111111111111111111"
+const SM_SHA_2: str = "2222222222222222222222222222222222222222222222222222222222222222"
+const SM_SHA_3: str = "3333333333333333333333333333333333333333333333333333333333333333"
+const SM_SHA_4: str = "4444444444444444444444444444444444444444444444444444444444444444"
+
+priv fn bus_sound_media_ops() -> Vec<Op> {
+    [
+        Op { name: "bus.sound_media", ported: true, cases: 2000 },
+    ]
+}
+
+priv struct SmAudioClipState {
+    id: str
+    start: i64
+    end: i64
+}
+
+priv struct SmAudioTrackState {
+    id: str
+    clips: Vec<SmAudioClipState>
+}
+
+priv struct SmShapeState {
+    id: str
+    locked: bool
+    is_rect: bool
+}
+
+priv struct SmMediaState {
+    id: str
+    kind: str
+    has_dur: bool
+    dur: i64
+}
+
+priv struct SmWorld {
+    media: Vec<SmMediaState>
+    tracks: Vec<SmAudioTrackState>
+    shapes: Vec<SmShapeState>
+    tl_dur: i64
+    next_id: u64
+}
+
+priv fn sm_two_digits(n: u64) -> str {
+    if n < 10 { "0$n" } else { "$n" }
+}
+
+priv fn sm_color_json(rgba: [str; 4]) -> str {
+    "{\"r\":${rgba[0]},\"g\":${rgba[1]},\"b\":${rgba[2]},\"a\":${rgba[3]}}"
+}
+
+priv fn sm_transform_json(x: str, y: str) -> str {
+    "{\"x\":$x,\"y\":$y,\"scale_x\":1.0,\"scale_y\":1.0,\"rotation_deg\":0.0}"
+}
+
+priv struct SmMediaSpec {
+    id: str
+    kind: str
+    storage: str
+    asset_path: str
+    sha: str
+    size_bytes: u64
+    width: u32
+    height: u32
+    dur_json: str
+}
+
+priv fn sm_media_json(spec: SmMediaSpec) -> str {
+    let dur_field = if spec.dur_json == "" { "" } else { ",\"duration\":${spec.dur_json}" }
+    "{\"id\":\"${spec.id}\",\"kind\":\"${spec.kind}\",\"storage\":\"${spec.storage}\",\"asset_path\":\"${spec.asset_path}\",\"sha256\":\"${spec.sha}\",\"size_bytes\":${spec.size_bytes},\"width\":${spec.width},\"height\":${spec.height}$dur_field}"
+}
+
+priv fn sm_audio_clip_json(
+    id: str,
+    name: str,
+    media_id: str,
+    timeline_in: i64,
+    duration: i64,
+    source_in: i64,
+    rate_num: i64,
+    rate_den: i64,
+    gain: str,
+    muted: bool,
+) -> str {
+    let m = if muted { "true" } else { "false" }
+    "{\"id\":\"$id\",\"name\":\"$name\",\"media_id\":\"$media_id\",\"timeline_in\":$timeline_in,\"duration\":$duration,\"source_in\":$source_in,\"playback_rate\":{\"num\":$rate_num,\"den\":$rate_den},\"gain\":$gain,\"muted\":$m}"
+}
+
+priv fn sm_audio_track_json(
+    id: str,
+    name: str,
+    gain: str,
+    muted: bool,
+    clips_json: Vec<str>,
+) -> str {
+    let m = if muted { "true" } else { "false" }
+    "{\"id\":\"$id\",\"name\":\"$name\",\"gain\":$gain,\"muted\":$m,\"clips\":[${std.text.join(clips_json, ",")}]}"
+}
+
+priv fn sm_rect_geom(w: str, h: str, cr: str) -> str {
+    "{\"primitive\":\"rect\",\"width\":$w,\"height\":$h,\"corner_radius\":$cr}"
+}
+
+priv fn sm_ellipse_geom(w: str, h: str) -> str {
+    "{\"primitive\":\"ellipse\",\"width\":$w,\"height\":$h}"
+}
+
+priv fn sm_line_geom(x2: str, y2: str) -> str {
+    "{\"primitive\":\"line\",\"x2\":$x2,\"y2\":$y2}"
+}
+
+priv fn sm_shape_layer_json(geom: str, fill: str, stroke_opt: str) -> str {
+    let st = if stroke_opt == "" { "" } else { ",\"stroke\":$stroke_opt" }
+    "{\"geometry\":$geom,\"fill\":$fill$st}"
+}
+
+priv struct SmTimedShapeSpec {
+    id: str
+    name: str
+    timeline_in: i64
+    duration: i64
+    visible: bool
+    locked: bool
+    opacity: str
+    shape: str
+    fv_opt: str
+    sv_opt: str
+}
+
+priv fn sm_timed_shape_json(spec: SmTimedShapeSpec) -> str {
+    let v = if spec.visible { "true" } else { "false" }
+    let l = if spec.locked { "true" } else { "false" }
+    let fv = if spec.fv_opt == "" { "" } else { ",\"fill_variable\":\"${spec.fv_opt}\"" }
+    let sv = if spec.sv_opt == "" { "" } else { ",\"stroke_variable\":\"${spec.sv_opt}\"" }
+    "{\"id\":\"${spec.id}\",\"name\":\"${spec.name}\",\"timeline_in\":${spec.timeline_in},\"duration\":${spec.duration},\"visible\":$v,\"locked\":$l,\"opacity\":${spec.opacity},\"transform\":${sm_transform_json("200.0", "150.0")},\"shape\":${spec.shape}$fv$sv}"
+}
+
+priv fn sm_tx_json(label: str, cmds: Vec<str>) -> str {
+    "{\"label\":\"$label\",\"commands\":[${std.text.join(cmds, ",")}]}"
+}
+
+priv fn sm_build_seeded_project(mut r: std.rand.Rng) -> (str, SmWorld) {
+    let tl_dur = 4 * SM_SEC
+    let with_second_track = r.below(2) == 0
+    let with_second_clip = r.below(2) == 0
+    let with_locked_shape = r.below(3) != 0
+    let with_ellipse_shape = r.below(2) == 0
+
+    let m_v1 = sm_media_json(SmMediaSpec { id: "media-v1", kind: "video", storage: "path_reference", asset_path: "/mnt/src/v1.mp4", sha: SM_SHA_1, size_bytes: 8_192, width: 1920, height: 1080, dur_json: "${3 * SM_SEC}" })
+    let m_v2 = sm_media_json(SmMediaSpec { id: "media-v2", kind: "video", storage: "copied_asset", asset_path: "assets/v2.mp4", sha: SM_SHA_2, size_bytes: 4_096, width: 1280, height: 720, dur_json: "" })
+    let m_a1 = sm_media_json(SmMediaSpec { id: "media-a1", kind: "audio", storage: "copied_asset", asset_path: "assets/a1.wav", sha: SM_SHA_3, size_bytes: 2_048, width: 0, height: 0, dur_json: "${2 * SM_SEC}" })
+    let m_a2 = sm_media_json(SmMediaSpec { id: "media-a2", kind: "audio", storage: "path_reference", asset_path: "/mnt/src/a2.wav", sha: SM_SHA_4, size_bytes: 1_024, width: 0, height: 0, dur_json: "" })
+    let m_img = sm_media_json(SmMediaSpec { id: "media-img", kind: "image", storage: "copied_asset", asset_path: "assets/logo.png", sha: SM_SHA_1, size_bytes: 512, width: 400, height: 300, dur_json: "" })
+    let m_font = sm_media_json(SmMediaSpec { id: "media-font", kind: "font", storage: "copied_asset", asset_path: "assets/font.ttf", sha: SM_SHA_2, size_bytes: 512, width: 0, height: 0, dur_json: "" })
+
+    let media_state: Vec<SmMediaState> = [
+        SmMediaState { id: "media-v1", kind: "video", has_dur: true, dur: 3 * SM_SEC },
+        SmMediaState { id: "media-v2", kind: "video", has_dur: false, dur: 0 },
+        SmMediaState { id: "media-a1", kind: "audio", has_dur: true, dur: 2 * SM_SEC },
+        SmMediaState { id: "media-a2", kind: "audio", has_dur: false, dur: 0 },
+        SmMediaState { id: "media-img", kind: "image", has_dur: false, dur: 0 },
+        SmMediaState { id: "media-font", kind: "font", has_dur: false, dur: 0 },
+    ]
+
+    let c1_json = sm_audio_clip_json("ac-1", "Bed 1", "media-a1", 0, SM_SEC, 0, 1, 1, "1.0", false)
+    let at1_clips_json: Vec<str> = [c1_json]
+    let at1_clips_state: Vec<SmAudioClipState> = [
+        SmAudioClipState { id: "ac-1", start: 0, end: SM_SEC },
+    ]
+    if with_second_clip {
+        at1_clips_json.push(sm_audio_clip_json("ac-2", "Bed 2", "media-v2", 2 * SM_SEC, SM_SEC, 0, 1, 1, "0.75", false))
+        at1_clips_state.push(SmAudioClipState { id: "ac-2", start: 2 * SM_SEC, end: 3 * SM_SEC })
+    }
+    let tracks_json: Vec<str> = [
+        sm_audio_track_json("at-1", "Music", "1.0", false, at1_clips_json),
+    ]
+    let tracks_state: Vec<SmAudioTrackState> = [
+        SmAudioTrackState { id: "at-1", clips: move at1_clips_state },
+    ]
+    if with_second_track {
+        tracks_json.push(sm_audio_track_json("at-2", "Voice", "0.8", false, []))
+        tracks_state.push(SmAudioTrackState { id: "at-2", clips: [] })
+    }
+
+    let ts_rect = sm_timed_shape_json(SmTimedShapeSpec { id: "ts-rect", name: "Rect Badge", timeline_in: 0, duration: SM_SEC, visible: true, locked: false, opacity: "1.0", shape: sm_shape_layer_json(sm_rect_geom("120.0", "60.0", "8.0"), "{\"kind\":\"solid\",\"r\":0.2,\"g\":0.3,\"b\":0.4,\"a\":1.0}", ""), fv_opt: "", sv_opt: "" })
+    let shapes_json: Vec<str> = [ts_rect]
+    let shapes_state: Vec<SmShapeState> = [
+        SmShapeState { id: "ts-rect", locked: false, is_rect: true },
+    ]
+    if with_ellipse_shape {
+        shapes_json.push(sm_timed_shape_json(SmTimedShapeSpec { id: "ts-ellipse", name: "Ellipse Halo", timeline_in: SM_SEC, duration: SM_SEC, visible: true, locked: false, opacity: "0.9", shape: sm_shape_layer_json(sm_ellipse_geom("80.0", "80.0"), "{\"kind\":\"none\"}", "{\"color\":${sm_color_json(["1.0", "1.0", "1.0", "1.0"])},\"width\":2.0}"), fv_opt: "", sv_opt: "" }))
+        shapes_state.push(SmShapeState { id: "ts-ellipse", locked: false, is_rect: false })
+    }
+    if with_locked_shape {
+        shapes_json.push(sm_timed_shape_json(SmTimedShapeSpec { id: "ts-locked", name: "Locked Frame", timeline_in: 0, duration: 2 * SM_SEC, visible: true, locked: true, opacity: "1.0", shape: sm_shape_layer_json(sm_rect_geom("100.0", "50.0", "4.0"), "{\"kind\":\"solid\",\"r\":0.5,\"g\":0.5,\"b\":0.5,\"a\":1.0}", ""), fv_opt: "color.accent", sv_opt: "" }))
+        shapes_state.push(SmShapeState { id: "ts-locked", locked: true, is_rect: true })
+    }
+
+    let alt_at = sm_audio_track_json(
+        "at-alt",
+        "Alt Audio",
+        "1.0",
+        false,
+        [sm_audio_clip_json("ac-alt", "Alt Clip", "media-a1", 0, SM_SEC, 0, 1, 1, "1.0", false)],
+    )
+    let alt_ts = sm_timed_shape_json(SmTimedShapeSpec { id: "ts-alt", name: "Alt Shape", timeline_in: 0, duration: SM_SEC, visible: true, locked: false, opacity: "1.0", shape: sm_shape_layer_json(sm_line_geom("50.0", "0.0"), "{\"kind\":\"none\"}", ""), fv_opt: "", sv_opt: "" })
+
+    let vclip = "{\"id\":\"clip-v1\",\"name\":\"V1\",\"media_id\":\"media-v1\",\"timeline_in\":0,\"duration\":${2 * SM_SEC},\"source_in\":0,\"playback_rate\":{\"num\":1,\"den\":1},\"opacity\":1.0,\"transform\":${sm_transform_json("960.0", "540.0")}}"
+    let ovclip = "{\"id\":\"clip-ov1\",\"name\":\"OV1\",\"media_id\":\"media-img\",\"timeline_in\":0,\"duration\":$SM_SEC,\"source_in\":0,\"playback_rate\":{\"num\":1,\"den\":1},\"opacity\":1.0,\"transform\":${sm_transform_json("200.0", "200.0")}}"
+    let alt_vclip = "{\"id\":\"clip-alt-v\",\"name\":\"Alt V\",\"media_id\":\"media-v1\",\"timeline_in\":0,\"duration\":$SM_SEC,\"source_in\":0,\"playback_rate\":{\"num\":1,\"den\":1},\"opacity\":1.0,\"transform\":${sm_transform_json("640.0", "360.0")}}"
+
+    let comp_main = "{\"id\":\"comp-main\",\"name\":\"Main\",\"body\":{\"kind\":\"timed\",\"timeline\":{\"width\":1920,\"height\":1080,\"background\":${sm_color_json(["0.0", "0.0", "0.0", "1.0"])},\"frame_rate\":{\"num\":30,\"den\":1},\"duration\":$tl_dur,\"tracks\":[{\"id\":\"track-v1\",\"name\":\"Video 1\",\"kind\":\"video\",\"visible\":true,\"clips\":[$vclip]},{\"id\":\"track-ov1\",\"name\":\"Overlay 1\",\"kind\":\"overlay\",\"visible\":true,\"clips\":[$ovclip]}]}}}"
+    let comp_alt = "{\"id\":\"comp-alt\",\"name\":\"Alt\",\"body\":{\"kind\":\"timed\",\"timeline\":{\"width\":1280,\"height\":720,\"background\":${sm_color_json(["0.0", "0.0", "0.0", "1.0"])},\"frame_rate\":{\"num\":24,\"den\":1},\"duration\":${3 * SM_SEC},\"tracks\":[{\"id\":\"track-alt-v\",\"name\":\"Alt Video\",\"kind\":\"video\",\"visible\":true,\"clips\":[$alt_vclip]}]}}}"
+    let comp_static = "{\"id\":\"comp-static\",\"name\":\"Static\",\"body\":{\"kind\":\"static\",\"pages\":[{\"id\":\"page-1\",\"name\":\"Page 1\",\"width\":800,\"height\":600,\"background\":${sm_color_json(["1.0", "1.0", "1.0", "1.0"])},\"layers\":[]}]}}"
+
+    let vars = "\"color.accent\":{\"id\":\"color.accent\",\"name\":\"Accent\",\"value\":{\"type\":\"color\",\"value\":${sm_color_json(["0.9", "0.6", "0.2", "1.0"])}}},\"color.border\":{\"id\":\"color.border\",\"name\":\"Border\",\"value\":{\"type\":\"color\",\"value\":${sm_color_json(["0.3", "0.7", "0.8", "1.0"])}}},\"num.scale\":{\"id\":\"num.scale\",\"name\":\"Scale\",\"value\":{\"type\":\"scalar\",\"value\":1.5}},\"text.label\":{\"id\":\"text.label\",\"name\":\"Label\",\"value\":{\"type\":\"string\",\"value\":\"Hello\"}}"
+
+    let project_json = "{\"schema_version\":1,\"title\":\"E4 Sound Media\",\"created_at\":\"2026-01-01T00:00:00Z\",\"updated_at\":\"2026-01-01T00:00:00Z\",\"media\":{\"media-a1\":$m_a1,\"media-a2\":$m_a2,\"media-font\":$m_font,\"media-img\":$m_img,\"media-v1\":$m_v1,\"media-v2\":$m_v2},\"variables\":{$vars},\"compositions\":{\"comp-alt\":$comp_alt,\"comp-main\":$comp_main,\"comp-static\":$comp_static},\"audio_tracks\":{\"comp-alt\":[$alt_at],\"comp-main\":[${std.text.join(tracks_json, ",")}]},\"timed_shapes\":{\"comp-alt\":[$alt_ts],\"comp-main\":[${std.text.join(shapes_json, ",")}]},\"ext\":{}}"
+
+    let world = SmWorld {
+        media: move media_state,
+        tracks: move tracks_state,
+        shapes: move shapes_state,
+        tl_dur,
+        next_id: 1,
+    }
+    (move project_json, move world)
+}
+
+priv fn sm_pick_gain(mut r: std.rand.Rng) -> str {
+    match r.below(6) {
+        0 => "0.0",
+        1 => "0.25",
+        2 => "0.75",
+        3 => "1.0",
+        4 => "2.5",
+        _ => "4.0",
+    }
+}
+
+priv fn sm_pick_rate(mut r: std.rand.Rng) -> (i64, i64) {
+    match r.below(6) {
+        0 => (1, 1),
+        1 => (2, 1),
+        2 => (1, 2),
+        3 => (3, 2),
+        4 => (2, 3),
+        _ => (3, 4),
+    }
+}
+
+priv fn sm_world_has_clip_id(w: SmWorld, id: str) -> bool {
+    if id == "clip-v1" || id == "clip-ov1" { return true }
+    for tr in w.tracks {
+        for c in tr.clips {
+            if c.id == id { return true }
+        }
+    }
+    false
+}
+
+priv fn sm_world_has_track_id(w: SmWorld, id: str) -> bool {
+    if id == "track-v1" || id == "track-ov1" { return true }
+    for tr in w.tracks {
+        if tr.id == id { return true }
+    }
+    false
+}
+
+priv fn sm_world_has_shape_id(w: SmWorld, id: str) -> bool {
+    for s in w.shapes {
+        if s.id == id { return true }
+    }
+    false
+}
+
+priv fn sm_find_free_slot(
+    clips: Vec<SmAudioClipState>,
+    tl_dur: i64,
+    dur: i64,
+    mut r: std.rand.Rng,
+) -> Option<i64> {
+    // Try exact touching starts first (0, every clip.end, every clip.start - dur), then spaced slots.
+    let cands: Vec<i64> = [0, tl_dur - dur]
+    for c in clips {
+        cands.push(c.end)
+        if c.start >= dur { cands.push(c.start - dur) }
+    }
+    cands.push(SM_SEC)
+    cands.push(SM_SEC / 2)
+    cands.push(3 * SM_SEC / 2)
+    cands.push(3 * SM_SEC)
+    let valid: Vec<i64> = []
+    for start in cands {
+        if start < 0 || start + dur > tl_dur { continue }
+        let ok = for c in clips {
+            if start < c.end && start + dur > c.start {
+                break false
+            }
+        } else {
+            true
+        }
+        if ok { valid.push(start) }
+    }
+    if valid.is_empty() { return .None }
+    .Some(valid[r.below(valid.len())])
+}
+
+priv fn sm_make_valid_cmd(mut r: std.rand.Rng, mut w: SmWorld) -> str {
+    let pick = r.below(12)
+    match pick {
+        0 => {
+            // AddSmartMedia
+            let id = "media-new-${w.next_id}"
+            w.next_id += 1
+            let variant = r.below(5)
+            match variant {
+                0 => {
+                    let dur = (r.below(3).cast_signed() + 1) * SM_SEC
+                    w.media.push(SmMediaState { id: id.clone(), kind: "audio", has_dur: true, dur })
+                    let m = sm_media_json(SmMediaSpec { id: id, kind: "audio", storage: "copied_asset", asset_path: "assets/${id}.wav", sha: SM_SHA_3, size_bytes: 1024, width: 0, height: 0, dur_json: "$dur" })
+                    "{\"type\":\"add_smart_media\",\"media\":$m}"
+                },
+                1 => {
+                    w.media.push(SmMediaState { id: id.clone(), kind: "audio", has_dur: false, dur: 0 })
+                    let m = sm_media_json(SmMediaSpec { id: id, kind: "audio", storage: "path_reference", asset_path: "/mnt/a/${id}.wav", sha: SM_SHA_4, size_bytes: 2048, width: 0, height: 0, dur_json: "" })
+                    "{\"type\":\"add_smart_media\",\"media\":$m}"
+                },
+                2 => {
+                    let dur = (r.below(3).cast_signed() + 2) * SM_SEC
+                    w.media.push(SmMediaState { id: id.clone(), kind: "video", has_dur: true, dur })
+                    let m = sm_media_json(SmMediaSpec { id: id, kind: "video", storage: "reflinked_asset", asset_path: "assets/${id}.mp4", sha: SM_SHA_1, size_bytes: 4096, width: 1920, height: 1080, dur_json: "$dur" })
+                    "{\"type\":\"add_smart_media\",\"media\":$m}"
+                },
+                3 => {
+                    w.media.push(SmMediaState { id: id.clone(), kind: "image", has_dur: false, dur: 0 })
+                    let m = sm_media_json(SmMediaSpec { id: id, kind: "image", storage: "copied_asset", asset_path: "assets/${id}.png", sha: SM_SHA_2, size_bytes: 512, width: 640, height: 480, dur_json: "" })
+                    "{\"type\":\"add_smart_media\",\"media\":$m}"
+                },
+                _ => {
+                    w.media.push(SmMediaState { id: id.clone(), kind: "font", has_dur: false, dur: 0 })
+                    let m = sm_media_json(SmMediaSpec { id: id, kind: "font", storage: "copied_asset", asset_path: "assets/${id}.otf", sha: SM_SHA_2, size_bytes: 512, width: 0, height: 0, dur_json: "" })
+                    "{\"type\":\"add_smart_media\",\"media\":$m}"
+                },
+            }
+        },
+        1 => {
+            // UpdateSmartMedia (preserve kind & keep duration >= existing so active clips stay valid)
+            let choice = r.below(3)
+            match choice {
+                0 => {
+                    let storage = if r.below(2) == 0 { "copied_asset" } else { "path_reference" }
+                    let path = if storage == "copied_asset" { "assets/v1_relinked.mp4" } else { "/mnt/reloc/v1.mp4" }
+                    let dur = (r.below(2).cast_signed() + 3) * SM_SEC
+                    let m = sm_media_json(SmMediaSpec { id: "media-v1", kind: "video", storage: storage, asset_path: path, sha: SM_SHA_1, size_bytes: 9000, width: 1920, height: 1080, dur_json: "$dur" })
+                    "{\"type\":\"update_smart_media\",\"media\":$m}"
+                },
+                1 => {
+                    let m = sm_media_json(SmMediaSpec { id: "media-a1", kind: "audio", storage: "copied_asset", asset_path: "assets/a1_upd.wav", sha: SM_SHA_3, size_bytes: 3072, width: 0, height: 0, dur_json: "${2 * SM_SEC}" })
+                    "{\"type\":\"update_smart_media\",\"media\":$m}"
+                },
+                _ => {
+                    let m = sm_media_json(SmMediaSpec { id: "media-img", kind: "image", storage: "reflinked_asset", asset_path: "assets/logo_v2.png", sha: SM_SHA_4, size_bytes: 768, width: 800, height: 600, dur_json: "" })
+                    "{\"type\":\"update_smart_media\",\"media\":$m}"
+                },
+            }
+        },
+        2 => {
+            // AddAudioTrack (optionally reusing cross-comp id `at-alt`, index 0/mid/end/null, 0 or 1 clip)
+            let tid = if r.below(6) == 0 && !sm_world_has_track_id(w, "at-alt") {
+                "at-alt"
+            } else {
+                let id = "at-new-${w.next_id}"
+                w.next_id += 1
+                id
+            }
+            let clips_json: Vec<str> = []
+            let clips_state: Vec<SmAudioClipState> = []
+            if r.below(2) == 0 {
+                let cid = if r.below(5) == 0 && !sm_world_has_clip_id(w, "ac-alt") {
+                    "ac-alt"
+                } else {
+                    let id = "ac-new-${w.next_id}"
+                    w.next_id += 1
+                    id
+                }
+                let dur = SM_SEC / 2
+                clips_json.push(sm_audio_clip_json(cid, "Init Clip", "media-a1", 0, dur, 0, 1, 1, sm_pick_gain(mut r), r.below(2) == 0))
+                clips_state.push(SmAudioClipState { id: cid, start: 0, end: dur })
+            }
+            let tr_json = sm_audio_track_json(tid, "Track $tid", sm_pick_gain(mut r), r.below(2) == 0, clips_json)
+            let n = w.tracks.len()
+            let (idx_field, insert_at) = match r.below(4) {
+                0 => (",\"index\":0", 0u64),
+                1 => (",\"index\":$n", n),
+                2 => {
+                    let mid = n / 2
+                    (",\"index\":$mid", mid)
+                },
+                _ => ("", n),
+            }
+            let out: Vec<SmAudioTrackState> = []
+            let ins = false
+            for i in 0..n {
+                if i == insert_at {
+                    out.push(SmAudioTrackState { id: tid.clone(), clips: clips_state.clone() })
+                    ins = true
+                }
+                out.push(w.tracks[i].clone())
+            }
+            if !ins {
+                out.push(SmAudioTrackState { id: tid.clone(), clips: move clips_state })
+            }
+            w.tracks = move out
+            "{\"type\":\"add_audio_track\",\"composition_id\":\"comp-main\",\"track\":$tr_json$idx_field}"
+        },
+        3 => {
+            // UpdateAudioTrack
+            if w.tracks.is_empty() { return sm_make_valid_cmd(mut r, mut w) }
+            let ti = r.below(w.tracks.len())
+            let tid = w.tracks[ti].id.clone()
+            let parts: Vec<str> = ["\"type\":\"update_audio_track\"", "\"composition_id\":\"comp-main\"", "\"track_id\":\"$tid\""]
+            let mode = r.below(4)
+            if mode == 0 || mode == 3 { parts.push("\"name\":\"Track Renamed ${w.next_id}\"") }
+            if mode == 1 || mode == 3 { parts.push("\"gain\":${sm_pick_gain(mut r)}") }
+            if mode == 2 || mode == 3 {
+                let m = if r.below(2) == 0 { "true" } else { "false" }
+                parts.push("\"muted\":$m")
+            }
+            w.next_id += 1
+            "{${std.text.join(parts, ",")}}"
+        },
+        4 => {
+            // RemoveAudioTrack (occasionally empties audio_tracks["comp-main"] completely!)
+            if w.tracks.is_empty() { return sm_make_valid_cmd(mut r, mut w) }
+            let ti = r.below(w.tracks.len())
+            let tid = w.tracks[ti].id.clone()
+            let out: Vec<SmAudioTrackState> = []
+            for i in 0..w.tracks.len() {
+                if i != ti { out.push(w.tracks[i].clone()) }
+            }
+            w.tracks = move out
+            "{\"type\":\"remove_audio_track\",\"composition_id\":\"comp-main\",\"track_id\":\"$tid\"}"
+        },
+        5 => {
+            // AddAudioClip (adjacent, exact source_out == media_duration boundary, rational rates)
+            if w.tracks.is_empty() { return sm_make_valid_cmd(mut r, mut w) }
+            let ti = r.below(w.tracks.len())
+            let dur = match r.below(3) {
+                0 => SM_SEC / 2,
+                1 => SM_SEC,
+                _ => SM_SEC / 4,
+            }
+            let .Some(start) = sm_find_free_slot(w.tracks[ti].clips, w.tl_dur, dur, mut r) else {
+                return sm_make_valid_cmd(mut r, mut w)
+            }
+            let cid = if r.below(6) == 0 && !sm_world_has_clip_id(w, "ac-alt") {
+                "ac-alt"
+            } else {
+                let id = "ac-new-${w.next_id}"
+                w.next_id += 1
+                id
+            }
+            let (rnum, rden) = sm_pick_rate(mut r)
+            // media-a1 has duration 2*SM_SEC; ensure source_in + dur * rnum / rden <= 2*SM_SEC (or exact boundary!)
+            let (mid, src_in) = match r.below(4) {
+                0 => {
+                    // Exact ceiling boundary on media-a1 (2s): source_in = 2s - dur*rnum/rden (when divisible)
+                    let scaled = (dur * rnum) / rden
+                    let rem = (dur * rnum) % rden
+                    let exact_si = if rem == 0 && scaled <= 2 * SM_SEC { 2 * SM_SEC - scaled } else { 0 }
+                    ("media-a1", exact_si)
+                },
+                1 => ("media-a2", SM_SEC),
+                2 => ("media-v1", SM_SEC / 4),
+                _ => ("media-v2", SM_SEC / 2),
+            }
+            let clip_json = sm_audio_clip_json(cid, "Clip $cid", mid, start, dur, src_in, rnum, rden, sm_pick_gain(mut r), r.below(2) == 0)
+            let tid = w.tracks[ti].id.clone()
+            w.tracks[ti].clips.push(SmAudioClipState { id: cid, start, end: start + dur })
+            "{\"type\":\"add_audio_clip\",\"composition_id\":\"comp-main\",\"track_id\":\"$tid\",\"clip\":$clip_json}"
+        },
+        6 => {
+            // UpdateAudioClip
+            let track_idx: Option<u64> = .None
+            for i in 0..w.tracks.len() {
+                if !w.tracks[i].clips.is_empty() {
+                    track_idx = .Some(i)
+                    break
+                }
+            }
+            let .Some(ti) = track_idx else { return sm_make_valid_cmd(mut r, mut w) }
+            let ci = r.below(w.tracks[ti].clips.len())
+            let tid = w.tracks[ti].id.clone()
+            let cid = w.tracks[ti].clips[ci].id.clone()
+            let parts: Vec<str> = [
+                "\"type\":\"update_audio_clip\"",
+                "\"composition_id\":\"comp-main\"",
+                "\"track_id\":\"$tid\"",
+                "\"clip_id\":\"$cid\"",
+            ]
+            match r.below(4) {
+                0 => {
+                    parts.push("\"name\":\"Clip Upd ${w.next_id}\"")
+                    parts.push("\"gain\":${sm_pick_gain(mut r)}")
+                    let m = if r.below(2) == 0 { "true" } else { "false" }
+                    parts.push("\"muted\":$m")
+                },
+                1 => {
+                    let mid = if r.below(2) == 0 { "media-a2" } else { "media-v2" }
+                    let (rnum, rden) = sm_pick_rate(mut r)
+                    parts.push("\"media_id\":\"$mid\"")
+                    parts.push("\"source_in\":${SM_SEC / 4}")
+                    parts.push("\"playback_rate\":{\"num\":$rnum,\"den\":$rden}")
+                },
+                2 => {
+                    // Shrink duration in place (never causes overlap or exceeds bounds)
+                    let cur = w.tracks[ti].clips[ci]
+                    let cur_dur = cur.end - cur.start
+                    let new_dur = if cur_dur > 2 { cur_dur / 2 } else { cur_dur }
+                    w.tracks[ti].clips[ci] = SmAudioClipState { id: cur.id, start: cur.start, end: cur.start + new_dur }
+                    parts.push("\"duration\":$new_dur")
+                },
+                _ => {
+                    // Move to a non-overlapping slot
+                    let others: Vec<SmAudioClipState> = []
+                    for i in 0..w.tracks[ti].clips.len() {
+                        if i != ci { others.push(w.tracks[ti].clips[i].clone()) }
+                    }
+                    let new_dur = SM_SEC / 2
+                    match sm_find_free_slot(others, w.tl_dur, new_dur, mut r) {
+                        .Some(ns) => {
+                            w.tracks[ti].clips[ci] = SmAudioClipState { id: cid.clone(), start: ns, end: ns + new_dur }
+                            parts.push("\"timeline_in\":$ns")
+                            parts.push("\"duration\":$new_dur")
+                        },
+                        .None => {
+                            parts.push("\"gain\":${sm_pick_gain(mut r)}")
+                        },
+                    }
+                },
+            }
+            w.next_id += 1
+            "{${std.text.join(parts, ",")}}"
+        },
+        7 => {
+            // RemoveAudioClip
+            let track_idx: Option<u64> = .None
+            for i in 0..w.tracks.len() {
+                if !w.tracks[i].clips.is_empty() {
+                    track_idx = .Some(i)
+                    break
+                }
+            }
+            let .Some(ti) = track_idx else { return sm_make_valid_cmd(mut r, mut w) }
+            let ci = r.below(w.tracks[ti].clips.len())
+            let tid = w.tracks[ti].id.clone()
+            let cid = w.tracks[ti].clips[ci].id.clone()
+            let out: Vec<SmAudioClipState> = []
+            for i in 0..w.tracks[ti].clips.len() {
+                if i != ci { out.push(w.tracks[ti].clips[i].clone()) }
+            }
+            w.tracks[ti].clips = move out
+            "{\"type\":\"remove_audio_clip\",\"composition_id\":\"comp-main\",\"track_id\":\"$tid\",\"clip_id\":\"$cid\"}"
+        },
+        8 => {
+            // AddTimedShape
+            let sid = if r.below(6) == 0 && !sm_world_has_shape_id(w, "ts-alt") {
+                "ts-alt"
+            } else {
+                let id = "ts-new-${w.next_id}"
+                w.next_id += 1
+                id
+            }
+            let is_rect = r.below(3) == 0
+            let geom = if is_rect {
+                let cr = if r.below(2) == 0 { "0.0" } else { "20.0" }
+                sm_rect_geom("80.0", "40.0", cr)
+            } else if r.below(2) == 0 {
+                sm_ellipse_geom("60.0", "60.0")
+            } else {
+                sm_line_geom("90.0", "15.0")
+            }
+            let fill = match r.below(3) {
+                0 => "{\"kind\":\"none\"}",
+                1 => "{\"kind\":\"solid\",\"r\":0.8,\"g\":0.2,\"b\":0.3,\"a\":1.0}",
+                _ => "{\"kind\":\"linear_gradient\",\"angle_deg\":45.0,\"stops\":[{\"offset\":0.0,\"color\":${sm_color_json(["1.0", "0.0", "0.0", "1.0"])}},{\"offset\":1.0,\"color\":${sm_color_json(["0.0", "0.0", "1.0", "1.0"])}}]}",
+            }
+            let stroke = if r.below(2) == 0 {
+                "{\"color\":${sm_color_json(["1.0", "1.0", "1.0", "1.0"])},\"width\":2.5}"
+            } else {
+                ""
+            }
+            let fv = if r.below(3) == 0 { "color.accent" } else { "" }
+            let sv = if r.below(3) == 0 { "color.border" } else { "" }
+            let locked = r.below(4) == 0
+            let dur = SM_SEC
+            let start = r.below(3).cast_signed() * SM_SEC
+            let ts_json = sm_timed_shape_json(SmTimedShapeSpec { id: sid.clone(), name: "Shape $sid", timeline_in: start, duration: dur, visible: r.below(4) != 0, locked: locked, opacity: "0.75", shape: sm_shape_layer_json(geom, fill, stroke), fv_opt: fv, sv_opt: sv })
+            let n = w.shapes.len()
+            let (idx_field, insert_at) = match r.below(4) {
+                0 => (",\"index\":0", 0u64),
+                1 => (",\"index\":$n", n),
+                2 => {
+                    let mid = n / 2
+                    (",\"index\":$mid", mid)
+                },
+                _ => ("", n),
+            }
+            let out: Vec<SmShapeState> = []
+            let ins = false
+            for i in 0..n {
+                if i == insert_at {
+                    out.push(SmShapeState { id: sid.clone(), locked, is_rect })
+                    ins = true
+                }
+                out.push(w.shapes[i].clone())
+            }
+            if !ins {
+                out.push(SmShapeState { id: sid.clone(), locked, is_rect })
+            }
+            w.shapes = move out
+            "{\"type\":\"add_timed_shape\",\"composition_id\":\"comp-main\",\"shape_layer\":$ts_json$idx_field}"
+        },
+        9 => {
+            // UpdateTimedShape (on an unlocked shape)
+            let unlocked: Vec<u64> = []
+            for i in 0..w.shapes.len() {
+                if !w.shapes[i].locked { unlocked.push(i) }
+            }
+            if unlocked.is_empty() { return sm_make_valid_cmd(mut r, mut w) }
+            let si = unlocked[r.below(unlocked.len())]
+            let sid = w.shapes[si].id.clone()
+            let parts: Vec<str> = [
+                "\"type\":\"update_timed_shape\"",
+                "\"composition_id\":\"comp-main\"",
+                "\"shape_id\":\"$sid\"",
+            ]
+            match r.below(5) {
+                0 => {
+                    parts.push("\"name\":\"Shape Upd ${w.next_id}\"")
+                    parts.push("\"timeline_in\":${SM_SEC / 2}")
+                    parts.push("\"duration\":${SM_SEC}")
+                    parts.push("\"visible\":${if r.below(2) == 0 { "true" } else { "false" }}")
+                    parts.push("\"opacity\":0.6")
+                },
+                1 => {
+                    // Switch to Rect AND set corner_radius in the same command!
+                    parts.push("\"geometry\":${sm_rect_geom("100.0", "80.0", "4.0")}")
+                    parts.push("\"corner_radius\":18.0")
+                    w.shapes[si].is_rect = true
+                },
+                2 => {
+                    parts.push("\"geometry\":${sm_ellipse_geom("90.0", "50.0")}")
+                    parts.push("\"fill\":{\"kind\":\"solid\",\"r\":0.1,\"g\":0.9,\"b\":0.4,\"a\":1.0}")
+                    parts.push("\"stroke\":{\"action\":\"set\",\"stroke\":{\"color\":${sm_color_json(["1.0", "1.0", "0.0", "1.0"])},\"width\":3.0}}")
+                    w.shapes[si].is_rect = false
+                },
+                3 => {
+                    parts.push("\"stroke\":{\"action\":\"clear\"}")
+                    parts.push("\"fill_variable\":{\"action\":\"set\",\"variable_id\":\"color.accent\"}")
+                    parts.push("\"stroke_variable\":{\"action\":\"clear\"}")
+                },
+                _ => {
+                    if w.shapes[si].is_rect {
+                        parts.push("\"corner_radius\":12.0")
+                    }
+                    parts.push("\"fill_variable\":{\"action\":\"clear\"}")
+                    parts.push("\"stroke_variable\":{\"action\":\"set\",\"variable_id\":\"color.border\"}")
+                },
+            }
+            w.next_id += 1
+            "{${std.text.join(parts, ",")}}"
+        },
+        10 => {
+            // RemoveTimedShape (unlocked)
+            let unlocked: Vec<u64> = []
+            for i in 0..w.shapes.len() {
+                if !w.shapes[i].locked { unlocked.push(i) }
+            }
+            if unlocked.is_empty() { return sm_make_valid_cmd(mut r, mut w) }
+            let si = unlocked[r.below(unlocked.len())]
+            let sid = w.shapes[si].id.clone()
+            let out: Vec<SmShapeState> = []
+            for i in 0..w.shapes.len() {
+                if i != si { out.push(w.shapes[i].clone()) }
+            }
+            w.shapes = move out
+            "{\"type\":\"remove_timed_shape\",\"composition_id\":\"comp-main\",\"shape_id\":\"$sid\"}"
+        },
+        _ => {
+            // SetTimedShapeLock
+            if w.shapes.is_empty() { return sm_make_valid_cmd(mut r, mut w) }
+            let si = r.below(w.shapes.len())
+            let sid = w.shapes[si].id.clone()
+            let next_locked = !w.shapes[si].locked
+            w.shapes[si].locked = next_locked
+            let lb = if next_locked { "true" } else { "false" }
+            "{\"type\":\"set_timed_shape_lock\",\"composition_id\":\"comp-main\",\"shape_id\":\"$sid\",\"locked\":$lb}"
+        },
+    }
+}
+
+priv fn sm_make_error_cmd(mut r: std.rand.Rng, w: SmWorld) -> str {
+    match r.below(18) {
+        0 => {
+            // NotFound: smart_media
+            let m = sm_media_json(SmMediaSpec { id: "media-missing", kind: "audio", storage: "copied_asset", asset_path: "assets/m.wav", sha: SM_SHA_1, size_bytes: 100, width: 0, height: 0, dur_json: "$SM_SEC" })
+            "{\"type\":\"update_smart_media\",\"media\":$m}"
+        },
+        1 => {
+            // NotFound: composition
+            "{\"type\":\"set_timed_shape_lock\",\"composition_id\":\"comp-missing\",\"shape_id\":\"ts-rect\",\"locked\":true}"
+        },
+        2 => {
+            // NotFound: audio_track (including RemoveAudioTrack / RemoveAudioClip on missing comp or missing track)
+            match r.below(3) {
+                0 => "{\"type\":\"remove_audio_track\",\"composition_id\":\"comp-missing\",\"track_id\":\"at-1\"}",
+                1 => "{\"type\":\"remove_audio_clip\",\"composition_id\":\"comp-main\",\"track_id\":\"at-missing\",\"clip_id\":\"ac-1\"}",
+                _ => "{\"type\":\"update_audio_track\",\"composition_id\":\"comp-main\",\"track_id\":\"at-missing\",\"muted\":true}",
+            }
+        },
+        3 => {
+            // NotFound: clip or timed_shape
+            if r.below(2) == 0 && !w.tracks.is_empty() {
+                let tid = w.tracks[0].id.clone()
+                "{\"type\":\"remove_audio_clip\",\"composition_id\":\"comp-main\",\"track_id\":\"$tid\",\"clip_id\":\"ac-missing\"}"
+            } else {
+                "{\"type\":\"remove_timed_shape\",\"composition_id\":\"comp-main\",\"shape_id\":\"ts-missing\"}"
+            }
+        },
+        4 => {
+            // DuplicateId: smart_media / track (including video track collision!) / clip (including video clip collision!) / timed_shape
+            match r.below(5) {
+                0 => {
+                    let m = sm_media_json(SmMediaSpec { id: "media-a1", kind: "audio", storage: "copied_asset", asset_path: "assets/dup.wav", sha: SM_SHA_1, size_bytes: 100, width: 0, height: 0, dur_json: "$SM_SEC" })
+                    "{\"type\":\"add_smart_media\",\"media\":$m}"
+                },
+                1 => {
+                    let tid = if r.below(2) == 0 { "track-v1" } else if !w.tracks.is_empty() { w.tracks[0].id.clone() } else { "track-v1" }
+                    let tr = sm_audio_track_json(tid, "Dup Track", "1.0", false, [])
+                    "{\"type\":\"add_audio_track\",\"composition_id\":\"comp-main\",\"track\":$tr}"
+                },
+                2 => {
+                    let cid = if r.below(2) == 0 { "clip-v1" } else { "clip-ov1" }
+                    let c = sm_audio_clip_json(cid, "Dup Clip", "media-a1", 0, SM_SEC / 2, 0, 1, 1, "1.0", false)
+                    let tr = sm_audio_track_json("at-dup-clip", "With Dup Clip", "1.0", false, [c])
+                    "{\"type\":\"add_audio_track\",\"composition_id\":\"comp-main\",\"track\":$tr}"
+                },
+                3 => {
+                    let cid = if r.below(2) == 0 { "clip-v1" } else if !w.tracks.is_empty() && !w.tracks[0].clips.is_empty() { w.tracks[0].clips[0].id.clone() } else { "clip-v1" }
+                    let tid = if !w.tracks.is_empty() { w.tracks[0].id.clone() } else { "at-1" }
+                    let c = sm_audio_clip_json(cid, "Dup Clip", "media-a1", 3 * SM_SEC, SM_SEC / 2, 0, 1, 1, "1.0", false)
+                    "{\"type\":\"add_audio_clip\",\"composition_id\":\"comp-main\",\"track_id\":\"$tid\",\"clip\":$c}"
+                },
+                _ => {
+                    let sid = if !w.shapes.is_empty() { w.shapes[0].id.clone() } else { "ts-rect" }
+                    let ts = sm_timed_shape_json(SmTimedShapeSpec { id: sid, name: "Dup", timeline_in: 0, duration: SM_SEC, visible: true, locked: false, opacity: "1.0", shape: sm_shape_layer_json(sm_rect_geom("10.0", "10.0", "0.0"), "{\"kind\":\"none\"}", ""), fv_opt: "", sv_opt: "" })
+                    "{\"type\":\"add_timed_shape\",\"composition_id\":\"comp-main\",\"shape_layer\":$ts}"
+                },
+            }
+        },
+        5 => {
+            // IndexOutOfBounds (exact len + 1 boundary!)
+            if r.below(2) == 0 {
+                let oob = w.tracks.len() + 1
+                let tr = sm_audio_track_json("at-oob", "OOB", "1.0", false, [])
+                "{\"type\":\"add_audio_track\",\"composition_id\":\"comp-main\",\"track\":$tr,\"index\":$oob}"
+            } else {
+                let oob = w.shapes.len() + 1
+                let ts = sm_timed_shape_json(SmTimedShapeSpec { id: "ts-oob", name: "OOB", timeline_in: 0, duration: SM_SEC, visible: true, locked: false, opacity: "1.0", shape: sm_shape_layer_json(sm_rect_geom("10.0", "10.0", "0.0"), "{\"kind\":\"none\"}", ""), fv_opt: "", sv_opt: "" })
+                "{\"type\":\"add_timed_shape\",\"composition_id\":\"comp-main\",\"shape_layer\":$ts,\"index\":$oob}"
+            }
+        },
+        6 => {
+            // LayerLocked (UpdateTimedShape or RemoveTimedShape on locked shape)
+            let locked_id: Option<str> = .None
+            for s in w.shapes {
+                if s.locked {
+                    locked_id = .Some(s.id.clone())
+                    break
+                }
+            }
+            let sid = locked_id ?? "ts-locked"
+            if r.below(2) == 0 {
+                "{\"type\":\"update_timed_shape\",\"composition_id\":\"comp-main\",\"shape_id\":\"$sid\",\"name\":\"Blocked\"}"
+            } else {
+                "{\"type\":\"remove_timed_shape\",\"composition_id\":\"comp-main\",\"shape_id\":\"$sid\"}"
+            }
+        },
+        7 => {
+            // ClipOverlap (1-tick overlap on AddAudioClip or UpdateAudioClip!)
+            let track_with_clip: Option<u64> = .None
+            for i in 0..w.tracks.len() {
+                if !w.tracks[i].clips.is_empty() {
+                    track_with_clip = .Some(i)
+                    break
+                }
+            }
+            match track_with_clip {
+                .Some(ti) => {
+                    let tid = w.tracks[ti].id.clone()
+                    let c0 = w.tracks[ti].clips[0]
+                    if w.tracks[ti].clips.len() >= 2 && r.below(2) == 0 {
+                        let c1 = w.tracks[ti].clips[1]
+                        let ov_start = if c0.end > 0 { c0.end - 1 } else { 0 }
+                        "{\"type\":\"update_audio_clip\",\"composition_id\":\"comp-main\",\"track_id\":\"$tid\",\"clip_id\":\"${c1.id}\",\"timeline_in\":$ov_start,\"duration\":100}"
+                    } else {
+                        let ov_start = if c0.end > 0 { c0.end - 1 } else { 0 }
+                        let c = sm_audio_clip_json("ac-ov-err", "Overlap", "media-a1", ov_start, 100, 0, 1, 1, "1.0", false)
+                        "{\"type\":\"add_audio_clip\",\"composition_id\":\"comp-main\",\"track_id\":\"$tid\",\"clip\":$c}"
+                    }
+                },
+                .None => {
+                    let c = sm_audio_clip_json("ac-ov-err", "Overlap", "media-a1", 0, 100, 0, 1, 1, "1.0", false)
+                    "{\"type\":\"add_audio_clip\",\"composition_id\":\"comp-main\",\"track_id\":\"at-1\",\"clip\":$c}"
+                },
+            }
+        },
+        8 => {
+            // SourceBoundsOutOfRange (1-tick past media_duration with rational rate, OR zero scaled_dur!)
+            let tid = if !w.tracks.is_empty() { w.tracks[0].id.clone() } else { "at-1" }
+            match r.below(4) {
+                0 => {
+                    // media-a1 is 2*SM_SEC; source_in = SM_SEC, dur = SM_SEC, rate = 3/2 -> 2.5s > 2s
+                    let c = sm_audio_clip_json("ac-src-over", "Over", "media-a1", 3 * SM_SEC, SM_SEC, SM_SEC, 3, 2, "1.0", false)
+                    "{\"type\":\"add_audio_clip\",\"composition_id\":\"comp-main\",\"track_id\":\"$tid\",\"clip\":$c}"
+                },
+                1 => {
+                    // Exact 1-tick over with rational 4/3: source_in = 2*SM_SEC - 1, dur = 1, rate = 4/3 -> (2s-1)*3 + 4 = 6s+1 > 6s!
+                    let c = sm_audio_clip_json("ac-src-1tick", "Over1", "media-a1", 3 * SM_SEC, 1, 2 * SM_SEC - 1, 4, 3, "1.0", false)
+                    "{\"type\":\"add_audio_clip\",\"composition_id\":\"comp-main\",\"track_id\":\"$tid\",\"clip\":$c}"
+                },
+                2 => {
+                    // Tiny rational rate on UpdateAudioClip (bypasses proto static product check!)
+                    // causing scaled_dur == 0 -> engine SourceBoundsOutOfRange("source span must be strictly positive")!
+                    let cid = if !w.tracks.is_empty() && !w.tracks[0].clips.is_empty() { w.tracks[0].clips[0].id.clone() } else { "ac-1" }
+                    "{\"type\":\"update_audio_clip\",\"composition_id\":\"comp-main\",\"track_id\":\"$tid\",\"clip_id\":\"$cid\",\"duration\":1,\"playback_rate\":{\"num\":1,\"den\":1000}}"
+                },
+                _ => {
+                    // AddAudioTrack containing a clip exceeding source bounds
+                    let c = sm_audio_clip_json("ac-tr-over", "TrOver", "media-a1", 0, SM_SEC, SM_SEC + 1, 1, 1, "1.0", false)
+                    let tr = sm_audio_track_json("at-src-over", "Over Track", "1.0", false, [c])
+                    "{\"type\":\"add_audio_track\",\"composition_id\":\"comp-main\",\"track\":$tr}"
+                },
+            }
+        },
+        9 => {
+            // Doc.InvalidField: UpdateSmartMedia kind mismatch OR shrinking video below clip-v1 (0..2s)
+            if r.below(2) == 0 {
+                let m = sm_media_json(SmMediaSpec { id: "media-v1", kind: "audio", storage: "path_reference", asset_path: "/mnt/src/v1.wav", sha: SM_SHA_1, size_bytes: 1024, width: 0, height: 0, dur_json: "${3 * SM_SEC}" })
+                "{\"type\":\"update_smart_media\",\"media\":$m}"
+            } else {
+                // Shrink media-v1 to 2*SM_SEC - 1 (1 tick too short for clip-v1 0..2s!)
+                let m = sm_media_json(SmMediaSpec { id: "media-v1", kind: "video", storage: "path_reference", asset_path: "/mnt/src/short.mp4", sha: SM_SHA_1, size_bytes: 1024, width: 1920, height: 1080, dur_json: "${2 * SM_SEC - 1}" })
+                "{\"type\":\"update_smart_media\",\"media\":$m}"
+            }
+        },
+        10 => {
+            // Doc.InvalidField: static composition passed to audio / timed shape command
+            match r.below(3) {
+                0 => {
+                    let tr = sm_audio_track_json("at-static", "Static", "1.0", false, [])
+                    "{\"type\":\"add_audio_track\",\"composition_id\":\"comp-static\",\"track\":$tr}"
+                },
+                1 => "{\"type\":\"set_timed_shape_lock\",\"composition_id\":\"comp-static\",\"shape_id\":\"ts-1\",\"locked\":true}",
+                _ => {
+                    let ts = sm_timed_shape_json(SmTimedShapeSpec { id: "ts-st", name: "St", timeline_in: 0, duration: SM_SEC, visible: true, locked: false, opacity: "1.0", shape: sm_shape_layer_json(sm_rect_geom("10.0", "10.0", "0.0"), "{\"kind\":\"none\"}", ""), fv_opt: "", sv_opt: "" })
+                    "{\"type\":\"add_timed_shape\",\"composition_id\":\"comp-static\",\"shape_layer\":$ts}"
+                },
+            }
+        },
+        11 => {
+            // Doc.InvalidField: corner_radius on Ellipse/Line OR switching Rect -> Ellipse WITH corner_radius
+            let unlocked_id: Option<str> = .None
+            for s in w.shapes {
+                if !s.locked {
+                    unlocked_id = .Some(s.id.clone())
+                    break
+                }
+            }
+            let sid = unlocked_id ?? "ts-rect"
+            if r.below(2) == 0 {
+                "{\"type\":\"update_timed_shape\",\"composition_id\":\"comp-main\",\"shape_id\":\"$sid\",\"geometry\":${sm_ellipse_geom("80.0", "40.0")},\"corner_radius\":5.0}"
+            } else {
+                "{\"type\":\"update_timed_shape\",\"composition_id\":\"comp-main\",\"shape_id\":\"$sid\",\"geometry\":${sm_line_geom("50.0", "10.0")},\"corner_radius\":2.0}"
+            }
+        },
+        12 => {
+            // Doc.InvalidField: Image/Font media on audio clip OR exceeding timeline_duration by 1 tick
+            let tid = if !w.tracks.is_empty() { w.tracks[0].id.clone() } else { "at-1" }
+            match r.below(3) {
+                0 => {
+                    let mid = if r.below(2) == 0 { "media-img" } else { "media-font" }
+                    let c = sm_audio_clip_json("ac-bad-kind", "BadKind", mid, 3 * SM_SEC, SM_SEC / 2, 0, 1, 1, "1.0", false)
+                    "{\"type\":\"add_audio_clip\",\"composition_id\":\"comp-main\",\"track_id\":\"$tid\",\"clip\":$c}"
+                },
+                1 => {
+                    let c = sm_audio_clip_json("ac-past-tl", "PastTL", "media-a2", w.tl_dur - 10, 11, 0, 1, 1, "1.0", false)
+                    "{\"type\":\"add_audio_clip\",\"composition_id\":\"comp-main\",\"track_id\":\"$tid\",\"clip\":$c}"
+                },
+                _ => {
+                    let ts = sm_timed_shape_json(SmTimedShapeSpec { id: "ts-past-tl", name: "PastTL", timeline_in: w.tl_dur - 10, duration: 11, visible: true, locked: false, opacity: "1.0", shape: sm_shape_layer_json(sm_rect_geom("10.0", "10.0", "0.0"), "{\"kind\":\"none\"}", ""), fv_opt: "", sv_opt: "" })
+                    "{\"type\":\"add_timed_shape\",\"composition_id\":\"comp-main\",\"shape_layer\":$ts}"
+                },
+            }
+        },
+        13 => {
+            // Doc.MissingReference: nonexistent media_id or nonexistent variable_id
+            if r.below(2) == 0 {
+                let tid = if !w.tracks.is_empty() { w.tracks[0].id.clone() } else { "at-1" }
+                let c = sm_audio_clip_json("ac-miss-m", "Miss", "media-ghost", 3 * SM_SEC, SM_SEC / 2, 0, 1, 1, "1.0", false)
+                "{\"type\":\"add_audio_clip\",\"composition_id\":\"comp-main\",\"track_id\":\"$tid\",\"clip\":$c}"
+            } else {
+                let ts = sm_timed_shape_json(SmTimedShapeSpec { id: "ts-miss-v", name: "MissV", timeline_in: 0, duration: SM_SEC, visible: true, locked: false, opacity: "1.0", shape: sm_shape_layer_json(sm_rect_geom("10.0", "10.0", "0.0"), "{\"kind\":\"none\"}", ""), fv_opt: "color.ghost", sv_opt: "" })
+                "{\"type\":\"add_timed_shape\",\"composition_id\":\"comp-main\",\"shape_layer\":$ts}"
+            }
+        },
+        14 => {
+            // Doc.VariableTypeMismatch: string or scalar variable bound to timed shape fill/stroke
+            let bad_var = if r.below(2) == 0 { "text.label" } else { "num.scale" }
+            if r.below(2) == 0 {
+                let ts = sm_timed_shape_json(SmTimedShapeSpec { id: "ts-bad-var", name: "BadVar", timeline_in: 0, duration: SM_SEC, visible: true, locked: false, opacity: "1.0", shape: sm_shape_layer_json(sm_rect_geom("10.0", "10.0", "0.0"), "{\"kind\":\"none\"}", ""), fv_opt: bad_var, sv_opt: "" })
+                "{\"type\":\"add_timed_shape\",\"composition_id\":\"comp-main\",\"shape_layer\":$ts}"
+            } else {
+                let ts = sm_timed_shape_json(SmTimedShapeSpec { id: "ts-bad-svar", name: "BadSVar", timeline_in: 0, duration: SM_SEC, visible: true, locked: false, opacity: "1.0", shape: sm_shape_layer_json(sm_rect_geom("10.0", "10.0", "0.0"), "{\"kind\":\"none\"}", ""), fv_opt: "", sv_opt: bad_var })
+                "{\"type\":\"add_timed_shape\",\"composition_id\":\"comp-main\",\"shape_layer\":$ts}"
+            }
+        },
+        15 => {
+            // Doc.Time.Overflow (engine-time via partial update) AND Proto.Doc.Time.Overflow (full add)
+            let big = "9223372036854775800"
+            match r.below(4) {
+                0 => {
+                    let tid = if !w.tracks.is_empty() { w.tracks[0].id.clone() } else { "at-1" }
+                    "{\"type\":\"add_audio_clip\",\"composition_id\":\"comp-main\",\"track_id\":\"$tid\",\"clip\":{\"id\":\"ac-ovf\",\"name\":\"Ovf\",\"media_id\":\"media-a2\",\"timeline_in\":0,\"duration\":100,\"source_in\":$big,\"playback_rate\":{\"num\":1,\"den\":1},\"gain\":1.0,\"muted\":false}}"
+                },
+                1 => {
+                    "{\"type\":\"add_timed_shape\",\"composition_id\":\"comp-main\",\"shape_layer\":{\"id\":\"ts-ovf\",\"name\":\"Ovf\",\"timeline_in\":$big,\"duration\":100,\"visible\":true,\"locked\":false,\"opacity\":1.0,\"transform\":${sm_transform_json("0.0", "0.0")},\"shape\":${sm_shape_layer_json(sm_rect_geom("10.0", "10.0", "0.0"), "{\"kind\":\"none\"}", "")}}}"
+                },
+                2 => {
+                    let tid = if !w.tracks.is_empty() { w.tracks[0].id.clone() } else { "at-1" }
+                    let cid = if !w.tracks.is_empty() && !w.tracks[0].clips.is_empty() { w.tracks[0].clips[0].id.clone() } else { "ac-1" }
+                    "{\"type\":\"update_audio_clip\",\"composition_id\":\"comp-main\",\"track_id\":\"$tid\",\"clip_id\":\"$cid\",\"source_in\":$big}"
+                },
+                _ => {
+                    let unlocked_id: Option<str> = .None
+                    for s in w.shapes {
+                        if !s.locked {
+                            unlocked_id = .Some(s.id.clone())
+                            break
+                        }
+                    }
+                    let sid = unlocked_id ?? "ts-rect"
+                    "{\"type\":\"update_timed_shape\",\"composition_id\":\"comp-main\",\"shape_id\":\"$sid\",\"timeline_in\":$big}"
+                },
+            }
+        },
+        16 => {
+            // Proto.Doc.InvalidField: audio gain out of [0.0, 4.0], or corner_radius > 0.5*min_dim
+            match r.below(3) {
+                0 => "{\"type\":\"update_audio_track\",\"composition_id\":\"comp-main\",\"track_id\":\"at-1\",\"gain\":4.01}",
+                1 => "{\"type\":\"update_audio_clip\",\"composition_id\":\"comp-main\",\"track_id\":\"at-1\",\"clip_id\":\"ac-1\",\"gain\":-0.01}",
+                _ => {
+                    let ts = sm_timed_shape_json(SmTimedShapeSpec { id: "ts-bad-cr", name: "BadCR", timeline_in: 0, duration: SM_SEC, visible: true, locked: false, opacity: "1.0", shape: sm_shape_layer_json(sm_rect_geom("20.0", "20.0", "10.5"), "{\"kind\":\"none\"}", ""), fv_opt: "", sv_opt: "" })
+                    "{\"type\":\"add_timed_shape\",\"composition_id\":\"comp-main\",\"shape_layer\":$ts}"
+                },
+            }
+        },
+        _ => {
+            // Proto.InvalidField: no-op update with all optional fields absent
+            match r.below(3) {
+                0 => "{\"type\":\"update_audio_track\",\"composition_id\":\"comp-main\",\"track_id\":\"at-1\"}",
+                1 => "{\"type\":\"update_audio_clip\",\"composition_id\":\"comp-main\",\"track_id\":\"at-1\",\"clip_id\":\"ac-1\"}",
+                _ => "{\"type\":\"update_timed_shape\",\"composition_id\":\"comp-main\",\"shape_id\":\"ts-rect\"}",
+            }
+        },
+    }
+}
+
+priv fn sm_corrupt_history_case(mut r: std.rand.Rng, project_json: str) -> str {
+    let m_dup = sm_media_json(SmMediaSpec { id: "media-a1", kind: "audio", storage: "copied_asset", asset_path: "assets/a1.wav", sha: SM_SHA_3, size_bytes: 2048, width: 0, height: 0, dur_json: "${2 * SM_SEC}" })
+    let m_alt = sm_media_json(SmMediaSpec { id: "media-a1", kind: "audio", storage: "copied_asset", asset_path: "assets/diverged.wav", sha: SM_SHA_3, size_bytes: 2048, width: 0, height: 0, dur_json: "${2 * SM_SEC}" })
+    let c1 = sm_audio_clip_json("ac-1", "Bed 1", "media-a1", 0, SM_SEC, 0, 1, 1, "1.0", false)
+    let c_alt = sm_audio_clip_json("ac-1", "Diverged", "media-a1", 0, SM_SEC, 0, 1, 1, "0.5", false)
+    let c_ov = sm_audio_clip_json("ac-ov", "Ov", "media-a1", SM_SEC / 2, SM_SEC, 0, 1, 1, "1.0", false)
+    let tr_dup = sm_audio_track_json("at-1", "Music", "1.0", false, [c1.clone()])
+    let tr_alt = sm_audio_track_json("at-1", "Diverged", "0.5", true, [c1.clone()])
+    let tr_new = sm_audio_track_json("at-fresh", "Fresh", "1.0", false, [])
+    let ts_dup = sm_timed_shape_json(SmTimedShapeSpec { id: "ts-rect", name: "Rect Badge", timeline_in: 0, duration: SM_SEC, visible: true, locked: false, opacity: "1.0", shape: sm_shape_layer_json(sm_rect_geom("120.0", "60.0", "8.0"), "{\"kind\":\"none\"}", ""), fv_opt: "", sv_opt: "" })
+    let ts_new = sm_timed_shape_json(SmTimedShapeSpec { id: "ts-fresh", name: "Fresh", timeline_in: 0, duration: SM_SEC, visible: true, locked: false, opacity: "1.0", shape: sm_shape_layer_json(sm_rect_geom("10.0", "10.0", "0.0"), "{\"kind\":\"none\"}", ""), fv_opt: "", sv_opt: "" })
+
+    let op = match r.below(15) {
+        0 => "{\"op\":\"smart_media_added\",\"media\":$m_dup}",
+        1 => "{\"op\":\"smart_media_removed\",\"media_id\":\"media-missing\"}",
+        2 => "{\"op\":\"smart_media_updated\",\"old_media\":$m_alt,\"new_media\":$m_dup}",
+        3 => "{\"op\":\"audio_track_added\",\"composition_id\":\"comp-main\",\"index\":0,\"track\":$tr_dup}",
+        4 => "{\"op\":\"audio_track_added\",\"composition_id\":\"comp-main\",\"index\":99,\"track\":$tr_new}",
+        5 => "{\"op\":\"audio_track_updated\",\"composition_id\":\"comp-main\",\"track_id\":\"at-1\",\"old_track\":$tr_alt,\"new_track\":$tr_dup}",
+        6 => "{\"op\":\"audio_track_removed\",\"composition_id\":\"comp-main\",\"index\":9,\"track\":$tr_dup}",
+        7 => "{\"op\":\"audio_clip_added\",\"composition_id\":\"comp-main\",\"track_id\":\"at-1\",\"index\":0,\"clip\":$c_ov}",
+        8 => "{\"op\":\"audio_clip_added\",\"composition_id\":\"comp-main\",\"track_id\":\"at-1\",\"index\":9,\"clip\":${sm_audio_clip_json("ac-oob", "OOB", "media-a1", 3 * SM_SEC, SM_SEC / 2, 0, 1, 1, "1.0", false)}}",
+        9 => "{\"op\":\"audio_clip_updated\",\"composition_id\":\"comp-main\",\"track_id\":\"at-1\",\"clip_id\":\"ac-1\",\"old_clip\":$c_alt,\"new_clip\":$c1}",
+        10 => "{\"op\":\"audio_clip_removed\",\"composition_id\":\"comp-main\",\"track_id\":\"at-1\",\"index\":9,\"clip\":$c1}",
+        11 => "{\"op\":\"timed_shape_added\",\"composition_id\":\"comp-main\",\"index\":0,\"shape_layer\":$ts_dup}",
+        12 => "{\"op\":\"timed_shape_added\",\"composition_id\":\"comp-main\",\"index\":99,\"shape_layer\":$ts_new}",
+        13 => "{\"op\":\"timed_shape_updated\",\"composition_id\":\"comp-main\",\"shape_id\":\"ts-rect\",\"old_shape\":$ts_dup,\"new_shape\":$ts_dup}",
+        _ => "{\"op\":\"timed_shape_removed\",\"composition_id\":\"comp-main\",\"index\":9,\"shape_layer\":$ts_dup}",
+    }
+    let entry = "{\"label\":\"Corrupt E4\",\"forward_ops\":[$op],\"inverse_ops\":[$op],\"previous_updated_at\":\"2026-01-01T00:00:00Z\",\"next_updated_at\":\"2026-01-01T00:00:01Z\"}"
+    if r.below(2) == 0 {
+        "{\"project\":${std.json.encode(project_json)},\"revision\":1,\"undo\":[${std.json.encode(entry)}],\"steps\":[\"undo\"]}"
+    } else {
+        "{\"project\":${std.json.encode(project_json)},\"revision\":1,\"redo\":[${std.json.encode(entry)}],\"steps\":[\"redo\"]}"
+    }
+}
+
+priv fn generate_bus_sound_media(mut r: std.rand.Rng, _samples: Map<str, str>) -> str {
+    let (project_json, world) = sm_build_seeded_project(mut r)
+    let mode = r.below(100)
+
+    if mode < 8 {
+        return sm_corrupt_history_case(mut r, project_json)
+    }
+
+    if mode == 8 {
+        // RevisionOverflow on u64::MAX
+        let tx = sm_tx_json("Rev overflow", [sm_make_valid_cmd(mut r, mut world)])
+        return "{\"project\":${std.json.encode(project_json)},\"revision\":18446744073709551615,\"steps\":[{\"commit\":${std.json.encode(tx)},\"at\":\"2026-01-01T00:00:01Z\"}]}"
+    }
+
+    if mode < 28 {
+        // Full commit -> full undo -> full redo roundtrip (verifies byte-identical undo/redo!).
+        let commits = r.below(3) + 1
+        let steps: Vec<str> = []
+        for i in 0..commits {
+            let ts = "2026-01-01T00:00:${sm_two_digits(i + 1)}Z"
+            let cmds: Vec<str> = [sm_make_valid_cmd(mut r, mut world)]
+            if r.below(3) == 0 {
+                cmds.push(sm_make_valid_cmd(mut r, mut world))
+            }
+            let tx = sm_tx_json("Roundtrip ${i + 1}", cmds)
+            steps.push("{\"commit\":${std.json.encode(tx)},\"at\":\"$ts\"}")
+        }
+        for _ in 0..commits { steps.push("\"undo\"") }
+        for _ in 0..commits { steps.push("\"redo\"") }
+        return "{\"project\":${std.json.encode(project_json)},\"steps\":[${std.text.join(steps, ",")}]}"
+    }
+
+    // Mixed stateful sequence of 3..7 steps exercising all 12 commands, compound rollback, undo/redo, and all error kinds.
+    let step_count = r.below(5) + 3
+    let steps: Vec<str> = []
+    for step_idx in 0..step_count {
+        let ts = "2026-01-01T00:00:${sm_two_digits(step_idx + 1)}Z"
+        let roll = r.below(100)
+        if roll < 42 {
+            // Single or compound valid commit
+            let cmds: Vec<str> = [sm_make_valid_cmd(mut r, mut world)]
+            if r.below(4) == 0 {
+                cmds.push(sm_make_valid_cmd(mut r, mut world))
+            }
+            let tx = sm_tx_json("Step $step_idx", cmds)
+            steps.push("{\"commit\":${std.json.encode(tx)},\"at\":\"$ts\"}")
+        } else if roll < 54 {
+            steps.push("\"undo\"")
+        } else if roll < 64 {
+            steps.push("\"redo\"")
+        } else if roll < 92 {
+            // Single error OR compound atomic rollback (valid cmd 1 + failing cmd 2!)
+            let cmds: Vec<str> = []
+            if r.below(3) == 0 {
+                let scratch_world = world.clone()
+                cmds.push(sm_make_valid_cmd(mut r, mut scratch_world))
+            }
+            cmds.push(sm_make_error_cmd(mut r, world))
+            let tx = sm_tx_json("Err $step_idx", cmds)
+            steps.push("{\"commit\":${std.json.encode(tx)},\"at\":\"$ts\"}")
+        } else if roll < 96 {
+            // EmptyTransaction -> Proto.EmptyTransaction
+            let tx = "{\"label\":\"Empty\",\"commands\":[]}"
+            steps.push("{\"commit\":${std.json.encode(tx)},\"at\":\"$ts\"}")
+        } else {
+            // Blank timestamp -> Doc.InvalidField (updated_at)
+            let scratch_world = world.clone()
+            let tx = sm_tx_json("Bad TS", [sm_make_valid_cmd(mut r, mut scratch_world)])
+            let bad_ts = if r.below(2) == 0 { "" } else { "   " }
+            steps.push("{\"commit\":${std.json.encode(tx)},\"at\":\"$bad_ts\"}")
+        }
+    }
+    "{\"project\":${std.json.encode(project_json)},\"steps\":[${std.text.join(steps, ",")}]}"
+}

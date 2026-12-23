@@ -1,11 +1,257 @@
-// Replay stub for static layer and shape layer diffs (Wave 3 E2).
+// Replay for static layer and shape layer diffs (Wave 3 E2),
+// ported from `crates/zonda-engine/src/bus.rs:apply_diff_op`.
 namespace zonda.engine
 
+priv fn replay_page_with_layers(page: zonda.doc.Page, move layers: Vec<zonda.doc.Layer>) -> zonda.doc.Page {
+    zonda.doc.Page {
+        id: page.id.clone(),
+        name: page.name.clone(),
+        width: page.width,
+        height: page.height,
+        background: page.background,
+        layers: move layers,
+    }
+}
+
 pub fn replay_layers_op(
-    mut _project: zonda.doc.Project,
+    mut project: zonda.doc.Project,
     op: zonda.proto.DiffOp,
 ) fails { EngineError } {
-    fail .Unsupported {
-        reason: "replay for layers diff operation `${op.op_tag()}` is not yet implemented",
+    match op {
+        .LayerAdded {
+            composition_id,
+            page_id,
+            index,
+            layer,
+        } => {
+            try { layer.validate(project.media)? } catch { e => fail .Doc(e) }
+            let (page_idx, page) = try {
+                find_static_page(project, composition_id, page_id)?
+            } catch {
+                _ => fail .CorruptHistory {
+                    reason: "cannot replay LayerAdded: composition or page not found",
+                },
+            }
+            if index > page.layers.len() {
+                fail .CorruptHistory {
+                    reason: "cannot replay LayerAdded: insertion index out of bounds",
+                }
+            }
+            for existing in page.layers {
+                if existing.id == layer.id {
+                    fail .CorruptHistory {
+                        reason: "cannot replay LayerAdded: layer id already exists",
+                    }
+                }
+            }
+            let next_layers = insert_layer_at(page.layers, index, layer.clone())
+            replace_static_page(mut project, composition_id, page_idx, replay_page_with_layers(page, move next_layers))?
+        },
+        .LayerRemoved {
+            composition_id,
+            page_id,
+            index,
+            layer_id,
+        } => {
+            let (page_idx, page) = try {
+                find_static_page(project, composition_id, page_id)?
+            } catch {
+                _ => fail .CorruptHistory {
+                    reason: "cannot replay LayerRemoved: composition or page not found",
+                },
+            }
+            if index >= page.layers.len() {
+                fail .CorruptHistory {
+                    reason: "cannot replay LayerRemoved: index out of bounds",
+                }
+            }
+            if page.layers[index].id != layer_id {
+                fail .CorruptHistory {
+                    reason: "cannot replay LayerRemoved: layer id at index diverged",
+                }
+            }
+            let (_, next_layers) = remove_layer_at(page.layers, index)
+            replace_static_page(mut project, composition_id, page_idx, replay_page_with_layers(page, move next_layers))?
+            prune_layer_variable_bindings(mut project, composition_id, page_id, layer_id)
+        },
+        .LayerTransformed {
+            composition_id,
+            page_id,
+            layer_id,
+            old_transform,
+            new_transform,
+        } => {
+            try { new_transform.validate()? } catch { e => fail .Doc(e) }
+            let (page_idx, page) = try {
+                find_static_page(project, composition_id, page_id)?
+            } catch {
+                _ => fail .CorruptHistory {
+                    reason: "cannot replay LayerTransformed: composition or page not found",
+                },
+            }
+            let layer_idx = try {
+                find_layer_index(page, layer_id)?
+            } catch {
+                _ => fail .CorruptHistory {
+                    reason: "cannot replay LayerTransformed: layer not found",
+                },
+            }
+            let layer = page.layers[layer_idx].clone()
+            if layer.transform != old_transform {
+                fail .CorruptHistory {
+                    reason: "layer transform diverged from undo history",
+                }
+            }
+            let updated = zonda.doc.Layer {
+                id: layer.id,
+                name: layer.name,
+                visible: layer.visible,
+                locked: layer.locked,
+                opacity: layer.opacity,
+                transform: new_transform,
+                content: layer.content,
+            }
+            let next_layers = replace_layer_at(page.layers, layer_idx, move updated)
+            replace_static_page(mut project, composition_id, page_idx, replay_page_with_layers(page, move next_layers))?
+        },
+        .LayerReordered {
+            composition_id,
+            page_id,
+            layer_id,
+            from_index,
+            to_index,
+        } => {
+            let (page_idx, page) = try {
+                find_static_page(project, composition_id, page_id)?
+            } catch {
+                _ => fail .CorruptHistory {
+                    reason: "cannot replay LayerReordered: composition or page not found",
+                },
+            }
+            let len = page.layers.len()
+            if from_index >= len || to_index >= len {
+                fail .CorruptHistory {
+                    reason: "cannot replay LayerReordered: index out of bounds",
+                }
+            }
+            if page.layers[from_index].id != layer_id {
+                fail .CorruptHistory {
+                    reason: "cannot replay LayerReordered: layer id at source index diverged",
+                }
+            }
+            let next_layers = reorder_layer_vec(page.layers, from_index, to_index)
+            replace_static_page(mut project, composition_id, page_idx, replay_page_with_layers(page, move next_layers))?
+        },
+        .LayerVisibilityChanged {
+            composition_id,
+            page_id,
+            layer_id,
+            old_visible,
+            new_visible,
+        } => {
+            let (page_idx, page) = try {
+                find_static_page(project, composition_id, page_id)?
+            } catch {
+                _ => fail .CorruptHistory {
+                    reason: "cannot replay LayerVisibilityChanged: composition or page not found",
+                },
+            }
+            let layer_idx = try {
+                find_layer_index(page, layer_id)?
+            } catch {
+                _ => fail .CorruptHistory {
+                    reason: "cannot replay LayerVisibilityChanged: layer not found",
+                },
+            }
+            let layer = page.layers[layer_idx].clone()
+            if layer.visible != old_visible {
+                fail .CorruptHistory {
+                    reason: "layer visibility diverged from undo history",
+                }
+            }
+            let updated = zonda.doc.Layer {
+                id: layer.id,
+                name: layer.name,
+                visible: new_visible,
+                locked: layer.locked,
+                opacity: layer.opacity,
+                transform: layer.transform,
+                content: layer.content,
+            }
+            let next_layers = replace_layer_at(page.layers, layer_idx, move updated)
+            replace_static_page(mut project, composition_id, page_idx, replay_page_with_layers(page, move next_layers))?
+        },
+        .LayerLockChanged {
+            composition_id,
+            page_id,
+            layer_id,
+            old_locked,
+            new_locked,
+        } => {
+            let (page_idx, page) = try {
+                find_static_page(project, composition_id, page_id)?
+            } catch {
+                _ => fail .CorruptHistory {
+                    reason: "cannot replay LayerLockChanged: composition or page not found",
+                },
+            }
+            let layer_idx = try {
+                find_layer_index(page, layer_id)?
+            } catch {
+                _ => fail .CorruptHistory {
+                    reason: "cannot replay LayerLockChanged: layer not found",
+                },
+            }
+            let layer = page.layers[layer_idx].clone()
+            if layer.locked != old_locked {
+                fail .CorruptHistory {
+                    reason: "layer lock state diverged from undo history",
+                }
+            }
+            let updated = zonda.doc.Layer {
+                id: layer.id,
+                name: layer.name,
+                visible: layer.visible,
+                locked: new_locked,
+                opacity: layer.opacity,
+                transform: layer.transform,
+                content: layer.content,
+            }
+            let next_layers = replace_layer_at(page.layers, layer_idx, move updated)
+            replace_static_page(mut project, composition_id, page_idx, replay_page_with_layers(page, move next_layers))?
+        },
+        .LayerUpdated {
+            composition_id,
+            page_id,
+            layer_id,
+            old_layer,
+            new_layer,
+        } => {
+            try { new_layer.validate(project.media)? } catch { e => fail .Doc(e) }
+            let (page_idx, page) = try {
+                find_static_page(project, composition_id, page_id)?
+            } catch {
+                _ => fail .CorruptHistory {
+                    reason: "cannot replay LayerUpdated: composition or page not found",
+                },
+            }
+            let layer_idx = try {
+                find_layer_index(page, layer_id)?
+            } catch {
+                _ => fail .CorruptHistory {
+                    reason: "cannot replay LayerUpdated: layer not found",
+                },
+            }
+            if page.layers[layer_idx] != old_layer {
+                fail .CorruptHistory {
+                    reason: "cannot replay LayerUpdated: current layer state diverged",
+                }
+            }
+            let next_layers = replace_layer_at(page.layers, layer_idx, new_layer.clone())
+            replace_static_page(mut project, composition_id, page_idx, replay_page_with_layers(page, move next_layers))?
+        },
+        _ => fail .Unsupported {
+            reason: "replay for layers diff operation `${op.op_tag()}` is not yet implemented",
+        },
     }
 }

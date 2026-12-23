@@ -1,9 +1,281 @@
-// Command family stub for E4: timed shape layers.
+// Timed shape command execution (`AddTimedShape`, `UpdateTimedShape`,
+// `RemoveTimedShape`, `SetTimedShapeLock`),
+// ported from `crates/zonda-engine/src/bus.rs:734-773,3100-3355`.
 namespace zonda.engine
 
+pub fn e4_apply_shape_patch(
+    mut shape: zonda.doc.ShapeLayer,
+    geometry: Option<zonda.doc.ShapeGeometry>,
+    fill: Option<zonda.doc.ShapeFill>,
+    stroke: Option<zonda.proto.ShapeStrokeUpdate>,
+    corner_radius: Option<f32>,
+) fails { EngineError } {
+    if geometry is .Some(geom) {
+        shape.geometry = geom
+    }
+    if fill is .Some(next_fill) {
+        shape.fill = next_fill.clone()
+    }
+    if stroke is .Some(stroke_upd) {
+        match stroke_upd {
+            .Set { stroke: next_s } => shape.stroke = .Some(next_s),
+            .Clear => shape.stroke = .None,
+        }
+    }
+    if corner_radius is .Some(radius) {
+        match shape.geometry {
+            .Rect { width, height, corner_radius: _ } => {
+                shape.geometry = .Rect { width, height, corner_radius: radius }
+            },
+            .Ellipse { .. } | .Line { .. } => {
+                fail .Doc(.InvalidField {
+                    field: "command.corner_radius",
+                    reason: "corner_radius applies only to rect shapes",
+                })
+            },
+        }
+    }
+}
+
+pub fn e4_insert_timed_shape(
+    shapes: Vec<zonda.doc.TimedShapeLayer>,
+    index: u64,
+    move shape_layer: zonda.doc.TimedShapeLayer,
+) -> Vec<zonda.doc.TimedShapeLayer> {
+    let out: Vec<zonda.doc.TimedShapeLayer> = Vec.with_capacity(shapes.len() + 1)
+    let inserted = false
+    for i in 0..shapes.len() {
+        if i == index {
+            out.push(shape_layer.clone())
+            inserted = true
+        }
+        out.push(shapes[i].clone())
+    }
+    if !inserted {
+        out.push(move shape_layer)
+    }
+    out
+}
+
+pub fn e4_remove_timed_shape(
+    shapes: Vec<zonda.doc.TimedShapeLayer>,
+    index: u64,
+) -> (zonda.doc.TimedShapeLayer, Vec<zonda.doc.TimedShapeLayer>) {
+    let removed = shapes[index].clone()
+    let out: Vec<zonda.doc.TimedShapeLayer> = Vec.with_capacity(shapes.len() - 1)
+    for i in 0..shapes.len() {
+        if i != index {
+            out.push(shapes[i].clone())
+        }
+    }
+    (move removed, move out)
+}
+
 pub fn apply_timed_shapes_command(
-    mut _project: zonda.doc.Project,
+    mut project: zonda.doc.Project,
     cmd: zonda.proto.Command,
 ) -> (zonda.proto.DiffOp, zonda.proto.DiffOp) fails { EngineError } {
-    fail .Unsupported { reason: "command `${cmd.tag_name()}` is not yet supported" }
+    try { cmd.validate()? } catch { e => fail .Proto(e) }
+    match cmd {
+        .AddTimedShape { composition_id, shape_layer, index } => {
+            let duration = e4_timeline_duration(project, composition_id)?
+            try { let _ = shape_layer.validate(duration, project.variables)? } catch { e => fail .Doc(e) }
+            let existing = project.timed_shapes_for(composition_id)
+            if existing.len() >= zonda.doc.MAX_TIMED_SHAPES_PER_COMPOSITION {
+                fail .Doc(.InvalidField {
+                    field: "timed_shapes",
+                    reason: "composition exceeds maximum allowed timed shape layers",
+                })
+            }
+            for s in existing {
+                if s.id == shape_layer.id {
+                    fail .DuplicateId {
+                        kind: "timed_shape",
+                        id: shape_layer.id.clone(),
+                    }
+                }
+            }
+            let insert_at = match index {
+                .Some(i) => {
+                    if i > existing.len() {
+                        fail .IndexOutOfBounds { index: i, len: existing.len() }
+                    }
+                    i
+                },
+                .None => existing.len(),
+            }
+            let updated = e4_insert_timed_shape(existing, insert_at, shape_layer.clone())
+            project.timed_shapes.insert(composition_id.clone(), move updated)
+            (
+                zonda.proto.DiffOp.TimedShapeAdded {
+                    composition_id: composition_id.clone(),
+                    index: insert_at,
+                    shape_layer: shape_layer.clone(),
+                },
+                zonda.proto.DiffOp.TimedShapeRemoved {
+                    composition_id: composition_id.clone(),
+                    index: insert_at,
+                    shape_layer: shape_layer.clone(),
+                },
+            )
+        },
+        .UpdateTimedShape {
+            composition_id,
+            shape_id,
+            name,
+            timeline_in,
+            duration,
+            visible,
+            opacity,
+            transform,
+            geometry,
+            fill,
+            stroke,
+            corner_radius,
+            fill_variable,
+            stroke_variable,
+        } => {
+            let tl_duration = e4_timeline_duration(project, composition_id)?
+            let shapes = project.timed_shapes_for(composition_id)
+            let found_idx: Option<u64> = .None
+            for i in 0..shapes.len() {
+                if shapes[i].id == shape_id {
+                    found_idx = .Some(i)
+                    break
+                }
+            }
+            let .Some(shape_index) = found_idx else {
+                fail .NotFound { kind: "timed_shape", id: shape_id.clone() }
+            }
+            let old_shape = shapes[shape_index].clone()
+            if old_shape.locked {
+                fail .LayerLocked { layer_id: shape_id.clone() }
+            }
+            let new_shape = old_shape.clone()
+            if name is .Some(n) {
+                new_shape.name = n.clone()
+            }
+            if timeline_in is .Some(t_in) {
+                new_shape.timeline_in = t_in
+            }
+            if duration is .Some(dur) {
+                new_shape.duration = dur
+            }
+            if visible is .Some(vis) {
+                new_shape.visible = vis
+            }
+            if opacity is .Some(op) {
+                new_shape.opacity = op
+            }
+            if transform is .Some(tr) {
+                new_shape.transform = tr
+            }
+            let patched_shape = new_shape.shape.clone()
+            e4_apply_shape_patch(mut patched_shape, geometry, fill, stroke, corner_radius)?
+            new_shape.shape = move patched_shape
+            if fill_variable is .Some(fv) {
+                match fv {
+                    .Set { variable_id } => new_shape.fill_variable = .Some(variable_id.as_str()),
+                    .Clear => new_shape.fill_variable = .None,
+                }
+            }
+            if stroke_variable is .Some(sv) {
+                match sv {
+                    .Set { variable_id } => new_shape.stroke_variable = .Some(variable_id.as_str()),
+                    .Clear => new_shape.stroke_variable = .None,
+                }
+            }
+            try { let _ = new_shape.validate(tl_duration, project.variables)? } catch { e => fail .Doc(e) }
+            shapes[shape_index] = new_shape.clone()
+            project.timed_shapes.insert(composition_id.clone(), move shapes)
+            (
+                zonda.proto.DiffOp.TimedShapeUpdated {
+                    composition_id: composition_id.clone(),
+                    shape_id: shape_id.clone(),
+                    old_shape: old_shape.clone(),
+                    new_shape: new_shape.clone(),
+                },
+                zonda.proto.DiffOp.TimedShapeUpdated {
+                    composition_id: composition_id.clone(),
+                    shape_id: shape_id.clone(),
+                    old_shape: new_shape,
+                    new_shape: old_shape,
+                },
+            )
+        },
+        .RemoveTimedShape { composition_id, shape_id } => {
+            let _ = e4_timeline_duration(project, composition_id)?
+            let shapes = project.timed_shapes_for(composition_id)
+            let found_idx: Option<u64> = .None
+            for i in 0..shapes.len() {
+                if shapes[i].id == shape_id {
+                    found_idx = .Some(i)
+                    break
+                }
+            }
+            let .Some(index) = found_idx else {
+                fail .NotFound { kind: "timed_shape", id: shape_id.clone() }
+            }
+            if shapes[index].locked {
+                fail .LayerLocked { layer_id: shape_id.clone() }
+            }
+            if index >= shapes.len() {
+                fail .IndexOutOfBounds { index, len: shapes.len() }
+            }
+            let (removed, remaining) = e4_remove_timed_shape(shapes, index)
+            if remaining.is_empty() {
+                let _ = project.timed_shapes.remove(composition_id)
+            } else {
+                project.timed_shapes.insert(composition_id.clone(), move remaining)
+            }
+            (
+                zonda.proto.DiffOp.TimedShapeRemoved {
+                    composition_id: composition_id.clone(),
+                    index,
+                    shape_layer: removed.clone(),
+                },
+                zonda.proto.DiffOp.TimedShapeAdded {
+                    composition_id: composition_id.clone(),
+                    index,
+                    shape_layer: removed,
+                },
+            )
+        },
+        .SetTimedShapeLock { composition_id, shape_id, locked } => {
+            let _ = e4_timeline_duration(project, composition_id)?
+            let shapes = project.timed_shapes_for(composition_id)
+            let found_idx: Option<u64> = .None
+            for i in 0..shapes.len() {
+                if shapes[i].id == shape_id {
+                    found_idx = .Some(i)
+                    break
+                }
+            }
+            let .Some(index) = found_idx else {
+                fail .NotFound { kind: "timed_shape", id: shape_id.clone() }
+            }
+            let old_shape = shapes[index].clone()
+            let new_shape = old_shape.clone()
+            new_shape.locked = locked
+            shapes[index] = new_shape.clone()
+            project.timed_shapes.insert(composition_id.clone(), move shapes)
+            (
+                zonda.proto.DiffOp.TimedShapeUpdated {
+                    composition_id: composition_id.clone(),
+                    shape_id: shape_id.clone(),
+                    old_shape: old_shape.clone(),
+                    new_shape: new_shape.clone(),
+                },
+                zonda.proto.DiffOp.TimedShapeUpdated {
+                    composition_id: composition_id.clone(),
+                    shape_id: shape_id.clone(),
+                    old_shape: new_shape,
+                    new_shape: old_shape,
+                },
+            )
+        },
+        other => fail .Unsupported {
+            reason: "command `${other.tag_name()}` is not yet supported",
+        },
+    }
 }
