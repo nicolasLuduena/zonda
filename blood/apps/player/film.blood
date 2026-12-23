@@ -121,6 +121,10 @@ pub struct Film {
     again: bool = false
     /// The project's texts, shapes or fonts may have changed since.
     edited: bool = true
+    /// The lowest video of that frame, as its clip's number and its picture's time, for a check. And when
+    /// the frame was to be on the screen.
+    base: Option<(u64, i64)> = .None
+    shown_ns: u64 = 0
     planes: render.Yuv420pPlaneData
     stats: FilmStats = FilmStats {}
     /// Why the last frame could not be drawn.
@@ -289,7 +293,8 @@ pub fn Film.is_playing(f: Film) -> bool { f.playing }
 /// of the places asked for is gone to next, so that dragging along the timeline shows frames all the way.
 pub fn Film.seek(mut f: Film, to: zonda.time.Ticks) needs { Media } {
     f.again = true
-    if f.settled { f.goto(to) } else { f.wish = .Some(to) }
+    // Nothing was asked of the lanes yet since the last move: no refresh came in between.
+    if f.settled || f.went_ns == 0 { f.goto(to) } else { f.wish = .Some(to) }
 }
 
 fn Film.goto(mut f: Film, to: zonda.time.Ticks) needs { Media } {
@@ -366,7 +371,8 @@ pub fn Film.pump(mut f: Film, project: zonda.doc.Project, view: FilmView, mut sh
         f.ended = false
         if !frame.ready { f.stats.late += 1 }
         if frame.uploaded == 0 { f.stats.skips += 1 }
-    } else if f.playing && frame.ready && f.wish is .None {
+    } else if f.playing && frame.ready && f.wish is .None && (f.exact || f.settled && frame.uploaded == 0 && (!f.edited || f.gpu is .None)) {
+        // Only from a frame that is drawn already: the first one can take longer than a refresh.
         f.start(frame.on, shown, refresh)
     }
     f.stats.uploads += frame.uploaded
@@ -374,7 +380,14 @@ pub fn Film.pump(mut f: Film, project: zonda.doc.Project, view: FilmView, mut sh
     f.settled = true
     let same = if f.shown is .Some(old) { old == frame.seen } else { false }
     if same && frame.uploaded == 0 && same_view && same_gpu && !f.edited { return false }
-    f.draw(project, move frame.seen, view, mut sh)
+    f.base = frame.base
+    f.shown_ns = shown
+    let from = ui.WindowHost.now_ns()
+    let drew = f.draw(project, move frame.seen, view, mut sh)
+    // Before the first frame nothing may have been presented. And after a slow one, the display had to
+    // wait and may have a new beat.
+    if f.started_ns is .None && (f.stats.drawn == 1 || ui.WindowHost.now_ns() - from > refresh) { f.grid.rested() }
+    drew
 }
 
 /// Starts the clock, as `Player.start` does.
@@ -402,7 +415,9 @@ struct FilmFrame {
     ready: bool
     /// Some clip has no picture yet at all.
     missing: bool
-    /// How long the lowest video's picture has been on already, in ticks of the timeline.
+    /// The lowest video: its clip and the picture's time. And how long that has been on already, in ticks of
+    /// the timeline.
+    base: Option<(u64, i64)> = .None
     on: i64
 }
 
@@ -462,6 +477,7 @@ fn Film.find_picture(mut f: Film, mut v: zonda.doc.EvaluatedVideoLayer, t: i64, 
     if r.on < 0 {
         let lane = f.lanes[i].pass ?? Pass { clip: 0, round: 0 }
         let rate = f.clips[lane.clip].rate
+        r.base = .Some((lane.clip, at))
         r.on = (std.num.max(due - at, 0).to_f64() * rate.den().to_f64() / rate.num().to_f64()).to_i64()
     }
     v.source_time = zonda.time.ZERO
@@ -612,6 +628,9 @@ fn Film.draw(mut f: Film, project: zonda.doc.Project, move seen: zonda.doc.Evalu
     f.stats.drawn += 1
     true
 }
+
+/// False without a sound server, and while it takes no samples.
+pub fn Film.has_sound(f: Film) -> bool needs { Media } { f.sound && (!f.deaf || Media.sound_free_ns() > 0) }
 
 /// The texture on the screen, for a check that reads it back.
 pub fn Film.texture(f: Film) -> Option<u64> { if f.target is .Some(t) { .Some(t.texture) } else { .None } }
