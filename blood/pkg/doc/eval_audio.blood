@@ -1,0 +1,96 @@
+// Pure, deterministic timeline audio mix plan evaluation (`eval_audio_plan`),
+// ported from `crates/zonda-doc/src/eval.rs` (lines 272–423).
+namespace zonda.doc
+
+/// Purely evaluates the deterministic audio mix plan for a timed `Composition`, including
+/// attached audio spans from visible `TrackKind.Video` clips and unmuted `AudioTrack` clips.
+pub fn eval_audio_plan(
+    project: Project,
+    composition_id: str,
+) -> EvaluatedAudioPlan fails { DocError } {
+    project.validate()?
+    let .Some(composition) = project.compositions.get_view(composition_id) else {
+        fail .MissingReference { kind: "composition", id: composition_id.clone() }
+    }
+
+    let timeline = match composition.body {
+        .Timed { timeline } => timeline,
+        .Static { .. } => fail .InvalidField {
+            field: "composition.body",
+            reason: "audio plan evaluation requires a timed composition",
+        },
+    }
+
+    let spans: Vec<EvaluatedAudioSpan> = []
+
+    // 1. Visible Video tracks may carry attached audio streams (`optional_video_audio = true`).
+    for track in timeline.tracks {
+        if !track.visible { continue }
+        match track.kind {
+            .Video => {
+                for clip in track.clips {
+                    let .Some(media) = project.media.get_view(clip.media_id) else {
+                        fail .MissingReference { kind: "smart_media", id: clip.media_id.clone() }
+                    }
+                    spans.push(EvaluatedAudioSpan {
+                        track_id: track.id.clone(),
+                        clip_id: clip.id.clone(),
+                        media_id: media.id.clone(),
+                        storage: media.storage,
+                        asset_path: media.asset_path.clone(),
+                        timeline_in: clip.timeline_in,
+                        duration: clip.duration,
+                        source_in: clip.source_in,
+                        playback_rate: clip.playback_rate,
+                        effective_gain: 1.0f32,
+                        optional_video_audio: true,
+                    })
+                }
+            },
+            .Overlay | .Caption => {},
+        }
+    }
+
+    // 2. Explicit AudioTracks attached to this timed Composition.
+    let explicit_tracks = project.audio_tracks_for(composition_id)
+    for audio_track in explicit_tracks {
+        if audio_track.muted { continue }
+
+        for clip in audio_track.clips {
+            if clip.muted { continue }
+
+            let effective_gain = audio_track.gain * clip.gain
+            if !is_finite_f32(effective_gain) || effective_gain < 0.0f32 {
+                fail .InvalidField {
+                    field: "audio_clip.gain",
+                    reason: "effective audio gain must be finite and non-negative",
+                }
+            }
+
+            let .Some(media) = project.media.get_view(clip.media_id) else {
+                fail .MissingReference { kind: "smart_media", id: clip.media_id.clone() }
+            }
+
+            spans.push(EvaluatedAudioSpan {
+                track_id: audio_track.id.clone(),
+                clip_id: clip.id.clone(),
+                media_id: media.id.clone(),
+                storage: media.storage,
+                asset_path: media.asset_path.clone(),
+                timeline_in: clip.timeline_in,
+                duration: clip.duration,
+                source_in: clip.source_in,
+                playback_rate: clip.playback_rate,
+                effective_gain,
+                optional_video_audio: false,
+            })
+        }
+    }
+
+    EvaluatedAudioPlan {
+        composition_id: composition_id.clone(),
+        duration: timeline.duration,
+        has_explicit_audio_tracks: !explicit_tracks.is_empty(),
+        spans: move spans,
+    }
+}
