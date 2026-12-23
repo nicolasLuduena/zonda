@@ -1,0 +1,80 @@
+// `zonda.snapshots` pure turn-diff and snapshot-id operations.
+namespace zonda.subject
+
+priv fn run_snapshots(op: str, a: std.json.Value) -> str fails { Fail } {
+    match op {
+        "snapshots.validate_id" => {
+            let id = text_arg(a, "id")?
+            let res = try zonda.snapshots.validate_snapshot_id(id)
+            match res {
+                .Ok(valid) => std.json.encode(valid),
+                .Err(e) => fail snap_fail(e),
+            }
+        },
+        "snapshots.turn_link" => {
+            let pre_rev = int_arg(a, "pre_revision")?
+            let post_rev = int_arg(a, "post_revision")?
+            if pre_rev < 0 { fail .BadRequest("negative pre_revision") }
+            if post_rev < 0 { fail .BadRequest("negative post_revision") }
+            let link = zonda.snapshots.TurnSnapshotLink {
+                pre_snapshot_id: text_arg(a, "pre_snapshot_id")?,
+                post_snapshot_id: text_arg(a, "post_snapshot_id")?,
+                pre_revision: pre_rev.to_u64(),
+                post_revision: post_rev.to_u64(),
+            }
+            let res = try link.validate()
+            match res {
+                .Ok(_) => std.json.encode(link),
+                .Err(e) => fail snap_fail(e),
+            }
+        },
+        "snapshots.turn_diff" => {
+            let .Some(b_val) = a.get_view("before_project") else { fail missing("before_project") }
+            let .Some(a_val) = a.get_view("after_project") else { fail missing("after_project") }
+            let b_json = std.json.encode(b_val)
+            let a_json = std.json.encode(a_val)
+            let b_docs = copy_docs_arg(a, "before_copy_docs")?
+            let a_docs = copy_docs_arg(a, "after_copy_docs")?
+            let res = try zonda.snapshots.compute_turn_diff_summary_json(b_json, b_docs, a_json, a_docs)
+            match res {
+                .Ok(summary) => summary.to_json(),
+                .Err(e) => fail snap_fail(e),
+            }
+        },
+        _ => fail unknown(op),
+    }
+}
+
+priv fn copy_docs_arg(a: std.json.Value, key: str) -> Map<str, str> fails { Fail } {
+    let .Some(v) = a.get_view(key) else { fail missing(key) }
+    let encoded = std.json.encode(v)
+    let raw: [u8] = encoded
+    let doc = try {
+        std.json.Doc.parse_bytes(raw)?
+    } catch {
+        _ => fail .BadRequest("`$key` must be an object")
+    }
+    let root = doc.root()
+    if !root.is_object() { fail .BadRequest("`$key` must be an object") }
+    let out: Map<str, str> = Map.new()
+    let it = root.fields()
+    while it.next(root) is .Some(f) {
+        let k = f.key_str()
+        let .Some(node) = root.get(k) else { fail .BadRequest("`$key.$k` missing") }
+        let .Some(s) = node.as_str() else { fail .BadRequest("`$key.$k` must be a string") }
+        out.insert(k, s)
+    }
+    out
+}
+
+priv fn snap_fail(e: zonda.snapshots.SnapshotError) -> Fail {
+    let foreign: Option<Foreign> = match zonda.snapshots.error_foreign(e) {
+        .Some((class, text)) => Option.Some(Foreign { class, text }),
+        .None => Option.None,
+    }
+    Fail.Domain(Problem {
+        kind: zonda.snapshots.error_kind(e),
+        message: zonda.snapshots.error_message(e),
+        foreign,
+    })
+}
