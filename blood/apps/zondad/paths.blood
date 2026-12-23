@@ -30,21 +30,35 @@ pub fn variable(name: str) -> Option<str> needs { std.sys.Env } {
     if value == "" { .None } else { .Some(value) }
 }
 
+/// Strips trailing `/` characters while preserving `"/"` so `lstat` never follows a symlinked
+/// directory path passed with a trailing slash.
+fn trim_trailing_slashes(path: str) -> str {
+    let end = path.len()
+    while end > 1 && path.byte(end - 1) == '/' { end -= 1 }
+    if end == path.len() { path.clone() } else { "${path[0..end]}" }
+}
+
 /// Makes `path` a folder only this user can open, creating it when it is missing, and answers
 /// where it really is. A symbolic link in its place is refused.
 pub fn private_folder(path: str) -> str needs { std.sys.Fs } fails { Failure } {
-    refuse_climbing(path)?
-    let there = kind_of(path)?
+    let clean = trim_trailing_slashes(path)
+    refuse_climbing(clean)?
+    let there = kind_of(clean)?
     if there is .Some(.Symlink) { fail Failure { message: "path traversal or symlink escape rejected: ${path}" } }
     try {
         if there is .None {
-            let parent = std.path.parent(path) ?? "."
+            let parent = std.path.parent(clean) ?? "."
             std.sys.Fs.make_dir_all(if parent == "" { "." } else { parent })?
             // Another daemon starting now may have made it in between.
-            let made = try std.sys.Fs.create_dir_mode(path, 0o700)
-            if made is .Err(e) && !(e.kind is .Exists) { fail e }
+            let made = try std.sys.Fs.create_dir_mode(clean, 0o700)
+            if made is .Err(e) {
+                if !(e.kind is .Exists) { fail e }
+                if kind_of(clean)? is .Some(.Symlink) {
+                    fail Failure { message: "path traversal or symlink escape rejected: ${path}" }
+                }
+            }
         }
-        let real = std.sys.Fs.resolve(path)?
+        let real = std.sys.Fs.resolve(clean)?
         let fd = std.sys.Fs.open(real, .Read)?
         defer { std.sys.Fs.close(move fd) ?? () }
         if !(std.sys.Fs.stat_fd(fd)?.kind is .Dir) { fail Failure { message: "expected a directory at ${real}" } }
