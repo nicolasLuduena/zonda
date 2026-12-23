@@ -88,21 +88,28 @@ fn Shell.set_locale(mut s: Shell, tag: str) {
     if set is .Ok(_) { s.tell(.None, .LocaleChanged) }
 }
 
+priv fn Shell.set_overlay(mut s: Shell, now: Option<Overlay>) {
+    let was = s.desk.overlay
+    if was == now { return }
+    s.desk.overlay = now
+    s.tell(.None, .OverlayChanged { was, now })
+}
+
 fn Shell.show(mut s: Shell, one: Overlay) {
     if one is .TimeTravel | .VideoGen && s.desk.mirror is .None { return }
-    s.desk.overlay = .Some(one)
+    s.set_overlay(.Some(one))
 }
 
 /// The palette covers everything, so while it is open only its own key works.
 priv fn Shell.toggle(mut s: Shell, one: Overlay) {
-    if s.desk.overlay == .Some(one) { s.desk.overlay = .None; return }
+    if s.desk.overlay == .Some(one) { s.set_overlay(.None); return }
     if s.desk.has_blocking_modal() && !s.desk.has_open_drawer() { return }
     s.show(one)
 }
 
 /// Closes the topmost thing that Escape closes.
 fn Shell.escape(mut s: Shell) {
-    if s.desk.overlay is .Some(_) { s.desk.overlay = .None }
+    if s.desk.overlay is .Some(_) { s.set_overlay(.None) }
     else if s.desk.over_canvas is .Some(_) { s.desk.over_canvas = .None }
     else { s.dragging = .None }
 }
@@ -152,7 +159,7 @@ priv fn Shell.do_ask(mut s: Shell, from: PanelId, move ask: Ask) {
         .SetLocale(tag) => s.set_locale(tag)
         .Say(text) => s.desk.notice = if text == "" { .None } else { .Some(Notice { text: text.clone() }) }
         .SayRefused { project_dir, keeps_draft } => s.show_refused(project_dir, keeps_draft)
-        .Call { .. } | .Edit { .. } | .Undo | .Redo | .NewProject { .. } | .OpenProject { .. } | .PickFolder { .. } | .PickFiles { .. } =>
+        .Call { .. } | .Edit { .. } | .Undo | .Redo | .NewProject { .. } | .OpenProject { .. } | .PickFolder { .. } | .PickFiles { .. } | .ReadClipboard { .. } =>
             s.errands.push(Errand { from, ask: move ask })
     }
 }
@@ -164,7 +171,7 @@ priv fn Shell.tell(mut s: Shell, to: Option<PanelId>, event: Event) {
 
 /// What happens between two frames: takes in the news, sends what was asked for, looks after the
 /// system's dialog. Says whether the window has to be drawn anew.
-pub fn Shell.pump(mut s: Shell, orders: std.sync.Channel<Request>, news: std.sync.Channel<News>, sh: ui.Window) -> bool needs { std.sys.Clock, ui.LinuxDesktop } {
+pub fn Shell.pump(mut s: Shell, orders: std.sync.Channel<Request>, news: std.sync.Channel<News>, sh: ui.Window) -> bool needs { std.sys.Clock, ui.LinuxDesktop, ui.WindowHost } {
     let changed = false
     // Every notice that is there now has been on screen.
     if s.desk.notice is .Some(n) && !n.seen { s.desk.notice = .Some(Notice { text: n.text.clone(), refused_for: n.refused_for.clone(), keeps_draft: n.keeps_draft, seen: true }) }
@@ -173,7 +180,7 @@ pub fn Shell.pump(mut s: Shell, orders: std.sync.Channel<Request>, news: std.syn
         changed = s.take_waiting(news) || changed
         s.settle()
         if s.errands.is_empty() { break }
-        for errand in move std.mem.replace(mut s.errands, []) { s.run(move errand, orders, sh) }
+        for errand in move std.mem.replace(mut s.errands, []) { changed = s.run(move errand, orders, sh) || changed }
         if !s.desk.headless { break }
         changed = s.wait_for(news, HEADLESS_ACTION_NS) || changed
     }
@@ -203,7 +210,7 @@ priv fn Shell.wait_for(mut s: Shell, news: std.sync.Channel<News>, limit_ns: u64
     }
 }
 
-priv fn Shell.run(mut s: Shell, move errand: Errand, orders: std.sync.Channel<Request>, sh: ui.Window) needs { ui.LinuxDesktop } {
+priv fn Shell.run(mut s: Shell, move errand: Errand, orders: std.sync.Channel<Request>, sh: ui.Window) -> bool needs { ui.LinuxDesktop, ui.WindowHost } {
     let from = errand.from
     let open = s.desk.project_dir()
     match errand.ask {
@@ -215,8 +222,16 @@ priv fn Shell.run(mut s: Shell, move errand: Errand, orders: std.sync.Channel<Re
         .OpenProject { path } => s.order(orders, from, "open-project", .None, true, .OpenProject { path: path.clone() })
         .PickFolder { tag, title } => s.pick(sh, from, tag, ui.OpenFileOptions { title: .Some(title.clone()), can_choose_files: false, can_choose_directories: true })
         .PickFiles { tag, title, extensions, many } => s.pick(sh, from, tag, ui.OpenFileOptions { title: .Some(title.clone()), allows_multiple: many, allowed_extensions: extensions.clone() })
+        .ReadClipboard { tag } => {
+            if sh.clipboard_read() is .Some(text) {
+                s.tell(.Some(from), .Clipboard { tag: tag.clone(), text: move text })
+                s.settle()
+                return true
+            }
+        }
         _ => {}
     }
+    false
 }
 
 priv fn Shell.order(mut s: Shell, orders: std.sync.Channel<Request>, from: PanelId, tag: str, project_dir: Option<str>, edits: bool, move order: Order) {
@@ -282,6 +297,7 @@ fn Shell.take_in(mut s: Shell, move news: News) {
         .Missed => s.tell(.None, .EventsMissed)
         .Done { id, outcome } => s.done(id, move outcome)
     }
+    s.settle()
 }
 
 priv fn Shell.adopt(mut s: Shell, move picture: Picture) {
