@@ -66,6 +66,8 @@ typedef struct {
     WGPURenderPipeline pso;      // borrowed from UiGpu; NULL draws with image_pso
 } Image;
 
+typedef struct LostState LostState;
+
 struct UiGpu {
     UiLinuxPostPass     post_next;
     void               *post_ctx;
@@ -89,7 +91,7 @@ struct UiGpu {
     WGPURenderPipeline  yuv_pso;
     WGPURenderPipeline  app_pso;
     uint64_t            id;           // never reused, unlike the device's address
-    atomic_bool         lost;         // the device is gone: submitting to it ends the program
+    LostState          *lost_state;   // the lost flag, shared with the device-lost callback
     uint32_t            max_dim;      // the widest and tallest texture the device takes
     uint64_t            staged;       // bytes uploaded since the last submit
     WGPUSubmissionIndex flushed;      // the last submit flush_uploads made
@@ -221,10 +223,28 @@ static void on_error(WGPUDevice const *d, WGPUErrorType type, WGPUStringView msg
     fprintf(stderr, "ui wgpu error (%d): %.*s\n", (int)type, (int)msg.length, msg.data ? msg.data : "");
 }
 
-static void on_lost(WGPUDevice const *d, WGPUDeviceLostReason why, WGPUStringView msg, void *gpu, void *u2) {
+// The lost-device callback outlives UiGpu: a lost device is leaked on purpose, so the callback
+// can arrive after its window closes. Two owners: UiGpu and the callback.
+struct LostState {
+    atomic_uint refs;
+    atomic_bool lost;
+};
+
+static void lost_state_release(LostState *w) {
+    if (atomic_fetch_sub_explicit(&w->refs, 1u, memory_order_acq_rel) == 1u) free(w);
+}
+
+static bool gpu_lost(UiGpu *g) {
+    return g && g->lost_state && atomic_load(&g->lost_state->lost);
+}
+
+static void on_lost(WGPUDevice const *d, WGPUDeviceLostReason why, WGPUStringView msg, void *u1, void *u2) {
     (void)d; (void)why; (void)u2;
-    if (atomic_exchange(&((UiGpu *)gpu)->lost, true)) return;
-    fprintf(stderr, "ui wgpu: the GPU device is lost: %.*s\n", (int)msg.length, msg.data ? msg.data : "");
+    LostState *w = (LostState *)u1;
+    if (!w) return;
+    if (!atomic_exchange(&w->lost, true))
+        fprintf(stderr, "ui wgpu: the GPU device is lost: %.*s\n", (int)msg.length, msg.data ? msg.data : "");
+    lost_state_release(w);
 }
 
 // Making something always returns a handle, never NULL. If it failed, the handle ends the program
@@ -248,17 +268,17 @@ static bool caught_none(UiGpu *g) {
     ci.callback = on_caught;
     ci.userdata1 = &ok;
     for (int i = 0; i < 2; i++) wgpuDevicePopErrorScope(g->device, ci);
-    return ok && !atomic_load(&g->lost);
+    return ok && !gpu_lost(g);
 }
 
 // wgpu-native says that the device is gone only when a call needs it, so this makes one: an empty
 // write, which can fail in no other way.
 static bool gpu_alive(UiGpu *g) {
-    if (atomic_load(&g->lost)) return false;
+    if (gpu_lost(g)) return false;
     catch_errors(g);
     wgpuQueueWriteBuffer(g->queue, g->uni_buf, 0, NULL, 0);
-    if (!caught_none(g)) atomic_store(&g->lost, true);
-    return !atomic_load(&g->lost);
+    if (!caught_none(g)) atomic_store(&g->lost_state->lost, true);
+    return !gpu_lost(g);
 }
 
 // One instance for every window: a texture of another window's device is then an error to catch.
@@ -611,9 +631,14 @@ UiGpu *ui_gpu_create(const UiSurface *surf, uint32_t width_pt, uint32_t height_p
     ddesc.uncapturedErrorCallbackInfo.callback = on_error;
     ddesc.deviceLostCallbackInfo.mode = WGPUCallbackMode_AllowSpontaneous;
     ddesc.deviceLostCallbackInfo.callback = on_lost;
-    ddesc.deviceLostCallbackInfo.userdata1 = g;
     DeviceWait *dw = calloc(1, sizeof(*dw));
     if (!dw) { ui_gpu_destroy(g); return NULL; }
+    LostState *ls = calloc(1, sizeof(*ls));
+    if (!ls) { free(dw); ui_gpu_destroy(g); return NULL; }
+    atomic_init(&ls->refs, 2u);
+    atomic_init(&ls->lost, false);
+    g->lost_state = ls;
+    ddesc.deviceLostCallbackInfo.userdata1 = ls;
     atomic_init(&dw->refs, 2u);
     atomic_init(&dw->done, false);
     WGPURequestDeviceCallbackInfo dci = WGPU_REQUEST_DEVICE_CALLBACK_INFO_INIT;
@@ -711,7 +736,7 @@ static void flush_uploads(UiGpu *g, uint64_t bytes) {
 }
 
 static uint32_t upload_rgba8(UiGpu *g, uint32_t image, const uint8_t *px, uint64_t len, uint32_t w, uint32_t h, uint64_t row_bytes, WGPUTextureFormat fmt) {
-    if (!g || !g->device || !px || w == 0 || h == 0 || w > MAX_IMAGE_DIM || h > MAX_IMAGE_DIM) return 0;
+    if (!g || !g->device || gpu_lost(g) || !px || w == 0 || h == 0 || w > MAX_IMAGE_DIM || h > MAX_IMAGE_DIM) return 0;
     if (row_bytes < (uint64_t)w * 4u || row_bytes > UINT32_MAX) return 0;
     uint64_t need = row_bytes * (h - 1u) + (uint64_t)w * 4u;
     if (need > len) return 0;
@@ -794,9 +819,9 @@ static Image make_planar(UiGpu *g, uint32_t w, uint32_t h) {
 // The textures stay for the life of the slot: a queue write is ordered after every frame already
 // submitted, so the frame that still reads them never sees the new pixels.
 bool ui_gpu_upload_external_yuv420(UiGpu *g, uint32_t slot, const uint8_t *const planes[3], const uint32_t strides[3], uint32_t w, uint32_t h) {
-    if (!g || !g->device || slot == 0 || slot > UI_MAX_EXTERNAL || w == 0 || h == 0 || w > MAX_IMAGE_DIM || h > MAX_IMAGE_DIM) return false;
+    if (!g || !g->device || gpu_lost(g) || slot == 0 || slot > UI_MAX_EXTERNAL || w == 0 || h == 0 || w > MAX_IMAGE_DIM || h > MAX_IMAGE_DIM) return false;
     uint32_t cw = (w + 1u) / 2u, ch = (h + 1u) / 2u;
-    if (!planes[0] || !planes[1] || !planes[2] || strides[0] < w || strides[1] < cw || strides[2] < cw) return false;
+    if (!planes || !strides || !planes[0] || !planes[1] || !planes[2] || strides[0] < w || strides[1] < cw || strides[2] < cw) return false;
     Image *im = &g->images[MAX_IMAGES + slot - 1u];
     bool same = im->pso == g->yuv_pso && im->w == w && im->h == h;
     uint64_t bytes = 0;
@@ -819,12 +844,12 @@ bool ui_gpu_upload_external_yuv420(UiGpu *g, uint32_t slot, const uint8_t *const
         drop_image(ok ? im : &next);
         if (ok) *im = next;
     }
-    flush_uploads(g, bytes);
+    if (ok) flush_uploads(g, bytes);
     return ok;
 }
 
 uint64_t ui_gpu_lend(UiGpu *g, void **device, void **queue) {
-    if (!gpu_alive(g)) return 0;
+    if (!g || !device || !queue || !gpu_alive(g)) return 0;
     *device = g->device;
     *queue = g->queue;
     return g->id;
@@ -840,6 +865,7 @@ static WGPUBindGroup app_group(UiGpu *g, WGPUTextureView view) {
 // The bind group keeps the texture alive, and wgpu keeps the bind group alive for every submitted
 // frame that reads it, so the app may let go of its own handles at any time.
 bool ui_gpu_show_texture(UiGpu *g, uint32_t slot, WGPUTexture texture) {
+    if (!g || !g->device || gpu_lost(g) || slot == 0 || slot > UI_MAX_EXTERNAL || !texture) return false;
     WGPUTextureFormat f = wgpuTextureGetFormat(texture);
     // Sampling these decodes sRGB, and app_fs would decode it again.
     if (f == WGPUTextureFormat_BGRA8UnormSrgb || f == WGPUTextureFormat_RGBA8UnormSrgb) return false;
@@ -1330,6 +1356,7 @@ uint64_t ui_gpu_render_scene(
     WGPUCommandBuffer cb = wgpuCommandEncoderFinish(enc, NULL);
     wgpuCommandEncoderRelease(enc);
     if (!cb || !gpu_alive(g)) {
+        if (cb) wgpuCommandBufferRelease(cb);
         if (!g->headless) { wgpuTextureViewRelease(view); wgpuTextureRelease(frame_tex); }
         return 0;
     }
@@ -1714,7 +1741,7 @@ bool ui_gpu_save_png(UiGpu *g, const char *path) {
 void ui_gpu_destroy(UiGpu *g) {
     if (!g) return;
     // Let every submitted frame finish before its buffers and textures go away.
-    bool alive = g->device && !atomic_load(&g->lost);
+    bool alive = g->device && !gpu_lost(g);
     if (alive) wgpuDevicePoll(g->device, true, NULL);
     // The swapchain is the device's and the queue's: unconfigure it before either is released, or
     // wgpu destroys a surface that still points at them.
@@ -1753,6 +1780,7 @@ void ui_gpu_destroy(UiGpu *g) {
     if (g->adapter) wgpuAdapterRelease(g->adapter);
     if (g->surface) wgpuSurfaceRelease(g->surface);
     if (g->instance) wgpuInstanceRelease(g->instance);
+    if (g->lost_state) lost_state_release(g->lost_state);
     free(g);
 }
 
