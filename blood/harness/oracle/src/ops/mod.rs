@@ -4,6 +4,7 @@
 
 mod acp;
 mod bus_variables;
+mod canvas;
 mod caption_styles;
 mod chats;
 mod doc;
@@ -39,6 +40,7 @@ type Table = &'static [(&'static str, Op)];
 const TABLES: &[Table] = &[
     acp::OPS,
     bus_variables::OPS,
+    canvas::OPS,
     caption_styles::OPS,
     chats::OPS,
     doc::OPS,
