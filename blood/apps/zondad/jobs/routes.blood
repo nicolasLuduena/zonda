@@ -1,5 +1,5 @@
-/// Media jobs as the event loop sees them: it keeps the records, answers the four routes and sends
-/// the events. Jobs of the Rust daemon show up in the same lists.
+/// Media jobs as the event loop sees them: it keeps the records, answers the routes and sends the
+/// events. Jobs of the Rust daemon show up in the same lists.
 namespace zondad
 
 pub fn local_media_jobs() -> Group {
@@ -21,6 +21,7 @@ struct MediaJobs {
     /// Jobs for the job workers, and `(slot, number)` of those to stop, after this round.
     queue: Vec<MediaJobSpec> = [],
     stops: Vec<(u64, u64)> = [],
+    waiting: Vec<WaitingAgent> = [],
 }
 
 /// An event that waits in a [[Feed]] until the project's revision `after` went by, or `until_ms`.
@@ -31,8 +32,22 @@ fn Front.ask_media_jobs(mut f: Front, i: u64, move request: Request) needs { std
     if !(request.method is .Post) { f.to_rust(i, move request); return }
     let body = std.bytes.Bytes.new()
     body.push_bytes(request.body.view_of())
-    f.jobs.push(Job.Plan_media { who: f.name(i), path: request.path.clone(), body, folders: f.media.folders.clone(), default_config_dir: f.default_config_dir.clone(), policy: f.http_policy })
+    f.jobs.push(Job.Plan_media { who: f.name(i), path: request.path.clone(), body, settings: f.plan_settings() })
     f.clients[i].request = .Some(move request)
+}
+
+fn Front.plan_settings(f: Front) -> PlanSettings { PlanSettings { folders: f.media.folders.clone(), default_config_dir: f.default_config_dir.clone(), policy: f.http_policy, full: f.media.store.occupied().len() == MAX_ACTIVE_MEDIA_JOBS } }
+
+/// Takes in a planned job, which gets its number. Everyone who follows the project hears of it.
+fn Front.start_job(mut f: Front, mut spec: MediaJobSpec) -> MediaJobRecord needs { std.sys.Clock, std.sys.Net, std.sys.Poll } fails { JobError } {
+    if f.stopping { fail JobError { status: 503, message: "the daemon is stopping" } }
+    if f.deleting(spec.project_dir) { fail JobError { status: 409, message: "project `${spec.project_dir}` is being deleted" } }
+    f.media.folders.remember(spec.project_dir, spec.config_dir)
+    let record = f.media.store.add(mut spec, zonda.secrets.now_rfc3339())?
+    f.follow_job(record.project_dir)
+    f.media.queue.push(spec.clone())
+    f.tell_job(record, 0)
+    record
 }
 
 /// Carries out what client `i` asked about jobs.
@@ -42,17 +57,9 @@ fn Front.media_planned(mut f: Front, i: u64, plan: MediaPlan) needs { std.sys.Cl
         .Refuse(reply) => f.answer(i, reply),
         .Start(planned) => {
             let spec = planned.clone()
-            if f.stopping { f.answer(i, Reply.error(503, "the daemon is stopping")); return }
-            if f.deleting(spec.project_dir) { f.answer(i, Reply.error(409, "project `${spec.project_dir}` is being deleted")); return }
-            f.media.folders.remember(spec.project_dir, spec.config_dir)
-            let added = try f.media.store.add(mut spec, zonda.secrets.now_rfc3339())
-            match added {
-                .Ok(record) => {
-                    f.follow_job(record.project_dir)
-                    f.media.queue.push(spec)
-                    f.tell_job(record, 0)
-                    f.answer(i, Reply { status: 200, body: job_response(record) })
-                }
+            let started = try f.start_job(mut spec)
+            match started {
+                .Ok(record) => f.answer(i, Reply { status: 200, body: job_response(record) }),
                 .Err(e) => f.answer(i, Reply.error(e.status, e.message)),
             }
         }
@@ -85,8 +92,8 @@ fn Front.cancel_job(mut f: Front, project: str, job_id: str) -> Option<Cancellin
 }
 
 /// Follows `project` while a job is active there. The Rust daemon knows nothing of our jobs, but it
-/// does not let anyone delete a project that a client follows, not even an agent that asks it
-/// directly. Without a connection the job runs all the same.
+/// does not let anyone delete a project that a client follows, even when the request did not come
+/// through us ([[Front.guard_delete]]). Without a connection the job runs all the same.
 fn Front.follow_job(mut f: Front, project: str) needs { std.sys.Net, std.sys.Poll } { let _ = f.open_feed(.Some(project.clone())) }
 
 /// Whether feed `k` stays open without anyone listening.
@@ -105,10 +112,15 @@ fn Front.job_progressed(mut f: Front, number: u64, value: f32) needs { std.sys.C
 
 fn Front.job_ended(mut f: Front, number: u64, outcome: JobOutcome, caller: u64 = 0, voice_outcome: Option<VoiceOutcome> = .None) needs { std.sys.Clock, std.sys.Net, std.sys.Poll } {
     let revision: u64 = 0
-    let state: MediaJobState = match outcome {
-        .Succeeded { asset_id, relative_path, revision: after } => { revision = after; .Succeeded { asset_id: asset_id.clone(), relative_path: relative_path.clone() } }
-        // The worker knew the secrets of its folder. We also know the ones that were deleted since.
-        .Failed { reason } => .Failed { reason: zonda.secrets.redact_secrets_in_text(reason, secret_forms(f.all_known_secrets())) },
+    // The worker knew the secrets of its folder. We also know the ones that were deleted since.
+    let told: JobOutcome = match outcome { .Failed { reason } => .Failed { reason: zonda.secrets.redact_secrets_in_text(reason, secret_forms(f.all_known_secrets())) }, _ => outcome.clone() }
+    let state: MediaJobState = match told {
+        .Succeeded { asset_id, relative_path, revision: after, made } => {
+            revision = after
+            if made is .Video(result) { f.media.store.keep_video(number, result) }
+            .Succeeded { asset_id: asset_id.clone(), relative_path: relative_path.clone() }
+        }
+        .Failed { reason } => .Failed { reason: reason.clone() },
         .Cancelled => .Cancelled,
     }
     if f.media.store.finish(number, state, zonda.secrets.now_rfc3339()) is .Some(record) { f.tell_job(record, revision) }
@@ -121,6 +133,8 @@ fn Front.job_ended(mut f: Front, number: u64, outcome: JobOutcome, caller: u64 =
         f.answer(i, reply)
         f.settle(i)
     }
+    // Whoever is told that the job ended finds it ended.
+    f.answer_waiting(number, told)
     f.close_idle_feeds()
 }
 
@@ -141,17 +155,6 @@ fn Front.tell_job(mut f: Front, record: MediaJobRecord, after: u64) needs { std.
 }
 
 fn follows(feed: Option<str>, project: str) -> bool { match feed { .Some(p) => p == project, .None => true } }
-
-/// Notes a project's revision as it passes on feed `k`, and lets go of the events behind it.
-fn Front.saw_revision(mut f: Front, k: u64, payload: [u8]) {
-    if !f.media.store.used() { return }
-    let kind = ws_event_type(payload)
-    if !(kind is .Some("diff")) && !(kind is .Some("resync_required")) { return }
-    let .Some(revision) = revision_of(payload) else { return }
-    let project = std.json.Cursor.new(payload).str_or("project_dir", "") ?? return
-    f.feeds[k].seen.insert(project, revision)
-    f.feeds[k].release_held(f.now.ms)
-}
 
 /// Moves held events into the feed, oldest first, up to one that still has to wait.
 fn Feed.release_held(mut d: Feed, now_ms: u64) {

@@ -177,7 +177,9 @@ class Bench:
         where = {"project_dir": self.project, "config_dir": str(self.config)}
         if rust:
             self.d.post("/v1/plugins/reload", where)
-            return self.d.post("/v1/media-jobs/image-gen", where | {"request": {"tool_id": name, "prompt": "p"}})["job"]["job_id"]
+            job = self.d.post("/v1/media-jobs/image-gen", where | {"request": {"tool_id": name, "prompt": "p"}})["job"]
+            assert not job["job_id"].startswith("media-job-local-"), job
+            return job["job_id"]
         job = self.d.post("/v1/media-jobs/start", where | {"tool_id": name, "params": {"prompt": "p"}})["job"]
         assert job["job_id"].startswith("media-job-local-") and job["backend_kind"] == "http_async", job
         return job["job_id"]

@@ -7,15 +7,33 @@ const MAX_ASKED: u64 = 33_554_432
 /// A thread, a turn and a transcript that nobody has.
 const NOBODY: str = "zonda-blood-sync"
 
-/// Where the Rust daemon listens, and its token.
+/// Where a daemon listens, and a token it takes: the Rust daemon, or this one for a worker that asks
+/// it for something like any client does.
 pub struct RustSide { port: u16, addr: std.sys.SocketAddr, token: str }
+
+/// Why a `POST` has no answer.
+@derive(Copy, Eq, Show)
+enum Unanswered {
+    /// Nobody listens there, so nothing was asked.
+    Unreached,
+    /// The request may have been carried out all the same.
+    Lost,
+}
 
 /// The status and body of the Rust daemon's answer to a `POST`.
 fn RustSide.ask(r: RustSide, path: str, body: str) -> (u16, Vec<u8>) needs { std.sys.Clock, std.sys.Net, std.sys.Poll } fails { EditError } {
-    let gone = EditError.NotOurs { reason: "the Rust daemon did not answer" }
-    let until = std.sys.Clock.now() + ASK_MS * 1_000_000
-    let fd = std.sys.Net.connect(r.addr, .Some(std.os.Timespec { sec: 5, nsec: 0 })) ?? fail gone
-    let socket = http.Socket.from_fd(move fd) ?? fail gone
+    let asked = try r.post(path, body, ASK_MS)
+    match move asked {
+        .Ok(answer) => answer,
+        .Err(_) => fail EditError.NotOurs { reason: "the Rust daemon did not answer" },
+    }
+}
+
+/// The status and body of the answer to a `POST`, which may take `limit_ms`.
+fn RustSide.post(r: RustSide, path: str, body: str, limit_ms: u64) -> (u16, Vec<u8>) needs { std.sys.Clock, std.sys.Net, std.sys.Poll } fails { Unanswered } {
+    let until = std.sys.Clock.now() + limit_ms * 1_000_000
+    let fd = std.sys.Net.connect(r.addr, .Some(std.os.Timespec { sec: 5, nsec: 0 })) ?? fail Unanswered.Unreached
+    let socket = http.Socket.from_fd(move fd) ?? fail Unanswered.Unreached
     let request = "POST ${path} HTTP/1.1\r\nHost: 127.0.0.1:${r.port}\r\nAuthorization: Bearer ${r.token}\r\nContent-Type: application/json\r\nConnection: close\r\nContent-Length: ${body.len()}\r\n\r\n${body}"
     let answer = std.bytes.Bytes.new()
     let whole = true
@@ -26,11 +44,11 @@ fn RustSide.ask(r: RustSide, path: str, body: str) -> (u16, Vec<u8>) needs { std
         if answer.len() > MAX_ASKED { whole = false }
     }
     socket.close_before(0)
-    if !whole { fail gone }
+    if !whole { fail .Lost }
     let bytes = answer.view_of()
     let head = std.bytes.find(bytes, 0, bytes.len(), b"\r\n\r\n") + 4
-    if head > bytes.len() || head < 16 || !std.bytes.starts_with(bytes, b"HTTP/1.1 ") { fail gone }
-    let status = std.num.parse_u64(std.text.from_utf8_slice(bytes[9..12]) ?? "") ?? fail gone
+    if head > bytes.len() || head < 16 || !std.bytes.starts_with(bytes, b"HTTP/1.1 ") { fail .Lost }
+    let status = std.num.parse_u64(std.text.from_utf8_slice(bytes[9..12]) ?? "") ?? fail .Lost
     let rest: Vec<u8> = []
     rest.push_bytes(bytes[head..bytes.len()])
     (status.to_u16(), rest)

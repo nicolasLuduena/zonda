@@ -33,7 +33,7 @@ struct VoiceTxOutcome {
 enum VoiceTxReply {
     /// The transaction ran; `replaced` is the provenance record it took the place of.
     Done { outcome: VoiceTxOutcome, replaced: Option<zonda.tools.MediaProvenanceExt> },
-    /// The Rust daemon definitively refused the transaction; the new asset file can be removed.
+    /// The transaction was definitively refused; the new asset file can be removed.
     Refused(VoiceError),
     /// The answer was lost or unreadable; reload the project to see whether it committed.
     Lost { reason: str },
@@ -56,7 +56,7 @@ pub fn import_and_commit_audio_synth_artifact(
     voice: VoiceSynthJobSpec,
     artifact: str,
     redactions: Vec<str>,
-    rust: RustDaemon,
+    own: RustSide,
     commit_lock: std.sync.Channel<()>,
 ) -> AudioSynthCommitted needs { std.sys.Clock, std.sys.Fs, std.sys.Net, std.sys.Poll, std.sys.Random, media_import.MediaImportFfi } fails { VoiceError } {
     let ext = match file_extension(artifact) {
@@ -134,7 +134,7 @@ pub fn import_and_commit_audio_synth_artifact(
         }
     }
 
-    let committed = send_voice_tx(built.body, rust)
+    let committed = send_voice_tx(built.body, own)
     let tx_out = match committed {
         .Done { outcome, replaced } => VoiceTxOutcome {
             base_revision: outcome.base_revision,
@@ -142,7 +142,7 @@ pub fn import_and_commit_audio_synth_artifact(
                 spec.project_dir,
                 provenance_changes(built.read, replaced ?? built.read),
                 outcome.revision,
-                rust,
+                own,
             ),
             diff_raw_json: outcome.diff_raw_json,
         },
@@ -150,7 +150,7 @@ pub fn import_and_commit_audio_synth_artifact(
             discard_job_file(created)
             fail err
         },
-        .Lost { reason } => recover_lost_voice_commit(spec, imported, built.entry, reason, rust)?,
+        .Lost { reason } => recover_lost_voice_commit(spec, imported, built.entry, reason, own)?,
     }
 
     let job_id = "${LOCAL_JOB_ID_PREFIX}${spec.number}"
@@ -350,7 +350,7 @@ fn recover_lost_voice_commit(
     imported: zonda.doc.SmartMedia,
     entry: zonda.tools.MediaProvenanceEntry,
     reason: str,
-    rust: RustDaemon,
+    own: RustSide,
 ) -> VoiceTxOutcome needs { std.sys.Clock, std.sys.Fs, std.sys.Net, std.sys.Poll } fails { VoiceError } {
     let loaded = try zonda.doc.load_project_dir(spec.project_dir)
     let after = match loaded {
@@ -375,7 +375,7 @@ fn recover_lost_voice_commit(
             spec.project_dir,
             [ProvenanceChange { asset_id: imported.id.clone(), entry: .Some(entry.clone()) }],
             revision,
-            rust,
+            own,
         )
     }
     let base_revision = if final_revision > 0 { final_revision - 1 } else { 0 }
@@ -402,44 +402,35 @@ fn voice_lost_diff_json(label: str, revision: u64) -> str {
     w.finish()
 }
 
-/// Dispatches the atomic voiceover transaction to the Rust daemon's `/v1/projects/tx`.
+/// Has the atomic voiceover transaction carried out through our own `/v1/projects/tx`.
 fn send_voice_tx(
     body: str,
-    rust: RustDaemon,
+    own: RustSide,
 ) -> VoiceTxReply needs { std.sys.Clock, std.sys.Net, std.sys.Poll } {
-    let limits = zonda.client.ClientTimeouts { headers_ms: COMMIT_MS, read_ms: COMMIT_MS, total_ms: COMMIT_MS }
-    let sent = try zonda.client.http_exchange(
-        .Some(zonda.client.LoopbackEndpoint { host: .Ipv4, port: rust.port }),
-        rust.port,
-        rust.token,
-        .Post,
-        "/v1/projects/tx",
-        .Some(body.clone()),
-        limits,
-        MAX_COMMIT_ANSWER,
-    )
-    match sent {
-        .Ok(answer) => {
-            if answer.status == 200 {
-                let parsed = try parse_tx_response(answer.body)
+    let sent = try own.post("/v1/projects/tx", body, COMMIT_MS)
+    match move sent {
+        .Ok((status, answer)) => {
+            if status == 200 {
+                let parsed = try parse_tx_response(answer)
                 return match parsed {
                     .Ok(outcome) => {
-                        let c = std.json.Cursor.new(answer.body)
-                        let replaced: Option<zonda.tools.MediaProvenanceExt> = try replaced_provenance(c)
+                        let c = std.json.Cursor.new(answer)
+                        let replaced: Option<zonda.tools.MediaProvenanceExt> = try { replaced_provenance(c.field("diff")?)? }
                         .Done { outcome, replaced }
                     }
                     .Err(err) => .Lost { reason: voice_error_reason(err) },
                 }
             }
-            let c = std.json.Cursor.new(answer.body)
+            let c = std.json.Cursor.new(answer)
             let reason = c.str_or("error", "") ?? "the project change was refused"
-            if answer.status < 500 {
+            if status < 500 {
                 .Refused(.Engine { message: reason })
             } else {
                 .Lost { reason }
             }
         }
-        .Err(e) => .Lost { reason: e.message() },
+        .Err(.Unreached) => .Refused(.Transport { reason: "the daemon is stopping" }),
+        .Err(.Lost) => .Lost { reason: "the daemon did not say whether the project changed" },
     }
 }
 

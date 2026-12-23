@@ -1,5 +1,5 @@
-/// What the jobs need other threads for: planning a request on a general worker, and running a
-/// job on one of the [[MAX_ACTIVE_MEDIA_JOBS]] job workers.
+/// What the jobs need other threads for: planning a request, and running a job on one of the
+/// [[MAX_ACTIVE_MEDIA_JOBS]] job workers.
 namespace zondad
 
 /// What a request about jobs comes down to once the disk was read.
@@ -19,11 +19,44 @@ pub const MEDIA_LIST_PATH: str = "/v1/media-jobs/list"
 pub const MEDIA_GET_PATH: str = "/v1/media-jobs/get"
 pub const MEDIA_CANCEL_PATH: str = "/v1/media-jobs/cancel"
 
-/// Works out what a `POST` to one of the four paths above asks for.
-pub fn plan_media_call(path: str, body: [u8], folders: PluginFolders, default_config_dir: Option<str>, policy: zonda.tools.HttpEndpointPolicy) -> MediaPlan needs { std.sys.Fs } {
+/// What planning a job takes besides the request: where settings are, and which addresses a tool
+/// behind HTTP may name.
+struct PlanSettings {
+    folders: PluginFolders,
+    default_config_dir: Option<str> = .None,
+    policy: zonda.tools.HttpEndpointPolicy,
+    /// Whether as many jobs run as may.
+    full: bool = false,
+}
+
+/// The folder of settings for a job in `project_dir`, which was asked for as `named`: the one the
+/// request names, or the one last used there, or the default one.
+fn PlanSettings.config_dir_for(s: PlanSettings, asked: Option<str>, named: str, project_dir: str) -> Option<str> needs { std.sys.Fs } {
+    let found = asked.clone()
+    if found is .None { found = s.folders.find(named, project_dir) }
+    if found is .None { found = s.default_config_dir.clone() }
+    let .Some(dir) = found else { return .None }
+    if (try zonda.doc.validate_no_traversal_str(dir)).is_err() { .None } else { .Some(dir.clone()) }
+}
+
+/// Whether the record of generated media in `project` leaves room for one more of ours. If not, the
+/// job runs in the Rust daemon.
+fn record_fits(project: zonda.doc.Project) -> bool {
+    match project.ext.get_view(zonda.tools.MEDIA_PROVENANCE_EXT_NAMESPACE) { .Some(record) => record.len() <= MAX_LOCAL_PROVENANCE_BYTES, .None => true }
+}
+
+/// Works out what a `POST` to one of our paths about jobs asks for.
+fn plan_media_call(path: str, body: [u8], settings: PlanSettings) -> MediaPlan needs { std.sys.Fs } {
+    if path == IMAGE_GEN_PATH || path == VIDEO_GEN_PATH || path == MATTE_PATH || path == INPAINT_PATH {
+        let planned = if path == MATTE_PATH || path == INPAINT_PATH { try plan_mask_start(path, body, settings) } else { try plan_typed_start(path, body, settings) }
+        return match planned {
+            .Ok(plan) => plan,
+            .Err(e) => .Refuse(Reply.error(e.status, e.message)),
+        }
+    }
     if path == MEDIA_START_PATH {
         let request = decode_job_start(body) ?? return .Pass_on
-        let planned = try plan_media_start(request, folders, default_config_dir, policy)
+        let planned = try plan_media_start(request, settings)
         return match planned {
             .Ok(plan) => plan,
             .Err(e) => .Refuse(Reply.error(e.status, e.message)),
@@ -41,27 +74,20 @@ fn real_project(dir: str) -> str needs { std.sys.Fs } fails { zonda.doc.DocError
 
 /// Plans a start. It fails only for a tool that runs here: once a request is ours to refuse, the
 /// Rust daemon does not get to run it.
-fn plan_media_start(request: MediaJobStartRequest, folders: PluginFolders, default_config_dir: Option<str>, policy: zonda.tools.HttpEndpointPolicy) -> MediaPlan needs { std.sys.Fs } fails { JobError } {
+fn plan_media_start(request: MediaJobStartRequest, settings: PlanSettings) -> MediaPlan needs { std.sys.Fs } fails { JobError } {
     let project_dir = real_project(request.project_dir) ?? return .Pass_on
-    let config_dir = match request.config_dir {
-        .Some(dir) => dir.clone(),
-        .None => {
-            let remembered = folders.find(request.project_dir, project_dir)
-            if remembered is .Some(dir) { dir } else if default_config_dir is .Some(dir) { dir.clone() } else { return .Pass_on }
-        }
-    }
-    if (try zonda.doc.validate_no_traversal_str(config_dir)).is_err() { return .Pass_on }
+    let .Some(config_dir) = settings.config_dir_for(request.config_dir, request.project_dir, project_dir) else { return .Pass_on }
     let project = zonda.doc.load_project_dir(project_dir) ?? return .Pass_on
     if (try zonda.doc.validate_identifier(request.tool_id, "tool_id")).is_err() { return .Pass_on }
-    let .Some(tool) = find_media_tool(request.tool_id, config_dir, project_dir, policy) else { return .Pass_on }
-    validate_generic_start(tool, request.params, policy)?
-    if project.ext.get_view(zonda.tools.MEDIA_PROVENANCE_EXT_NAMESPACE) is .Some(record) && record.len() > MAX_LOCAL_PROVENANCE_BYTES { return .Pass_on }
+    let .Some(tool) = find_media_tool(request.tool_id, config_dir, project_dir, settings.policy) else { return .Pass_on }
+    if !record_fits(project) { return .Pass_on }
+    validate_generic_start(tool, request.params, settings.policy)?
 
     let media_path: Option<str> = match request.media_id {
         .Some(id) => .Some(input_media_path(project_dir, project, id)?),
         .None => .None,
     }
-    .Start(MediaJobSpec { project_dir, config_dir, tool, params: request.params.clone(), media_id: request.media_id.clone(), media_path, policy })
+    .Start(MediaJobSpec { project_dir, config_dir, tool, params: request.params.clone(), media_id: request.media_id.clone(), media_path, policy: settings.policy })
 }
 
 fn input_media_path(project_dir: str, project: zonda.doc.Project, id: str) -> str needs { std.sys.Fs } fails { JobError } {
@@ -82,13 +108,13 @@ fn work_media_jobs(
     done: std.sync.Channel<Done>,
     commit_lock: std.sync.Channel<()>,
     cancels: Vec<std.sync.Atomic<u64>>,
-    rust: RustDaemon,
+    own: RustSide,
     waker: std.sys.Waker,
 ) needs { std.sys.Clock, std.sys.Env, std.sys.Fs, std.sys.Net, std.sys.Poll, std.sys.Process, std.sys.Random, media_import.MediaImportFfi, zonda.https_client.HttpsFfi } {
     loop {
         let spec = jobs.recv() ?? return
         let (outcome, voice_outcome): (JobOutcome, Option<VoiceOutcome>) = match spec.voice {
-            .Some(_) => run_media_job_full(spec, rust, commit_lock,
+            .Some(_) => run_media_job_full(spec, own, commit_lock,
                 || job_is_cancelled(cancels, spec.slot, spec.number),
                 |value: f32| {
                     if done.len() < MAX_WAITING_REPORTS {
@@ -98,7 +124,7 @@ fn work_media_jobs(
                 },
             ),
             .None => (
-                run_media_job(spec, rust, commit_lock,
+                run_media_job(spec, own, commit_lock,
                     || job_is_cancelled(cancels, spec.slot, spec.number),
                     |value: f32| {
                         if done.len() < MAX_WAITING_REPORTS {
@@ -128,8 +154,8 @@ fn job_is_cancelled(cancels: Vec<std.sync.Atomic<u64>>, slot: u64, number: u64) 
 
 /// Runs one job from start to end. `stopped` says whether it was cancelled, `report` gets how far
 /// it is. No secret is in the outcome.
-fn run_media_job(spec: MediaJobSpec, rust: RustDaemon, commit_lock: std.sync.Channel<()>, stopped: || -> bool, report: |f32| -> ()) -> JobOutcome needs { std.sys.Clock, std.sys.Env, std.sys.Fs, std.sys.Net, std.sys.Poll, std.sys.Process, std.sys.Random, media_import.MediaImportFfi, zonda.https_client.HttpsFfi } {
-    let (outcome, _) = run_media_job_full(spec, rust, commit_lock, stopped, report)
+fn run_media_job(spec: MediaJobSpec, own: RustSide, commit_lock: std.sync.Channel<()>, stopped: || -> bool, report: |f32| -> ()) -> JobOutcome needs { std.sys.Clock, std.sys.Env, std.sys.Fs, std.sys.Net, std.sys.Poll, std.sys.Process, std.sys.Random, media_import.MediaImportFfi, zonda.https_client.HttpsFfi } {
+    let (outcome, _) = run_media_job_full(spec, own, commit_lock, stopped, report)
     outcome
 }
 
@@ -138,7 +164,7 @@ fn voice_cancelled_outcome() -> VoiceOutcome {
 }
 
 /// Runs one job from start to end, also returning the synchronous HTTP reply for `audio_synth`.
-pub fn run_media_job_full(spec: MediaJobSpec, rust: RustDaemon, commit_lock: std.sync.Channel<()>, stopped: || -> bool, report: |f32| -> ()) -> (JobOutcome, Option<VoiceOutcome>) needs { std.sys.Clock, std.sys.Env, std.sys.Fs, std.sys.Net, std.sys.Poll, std.sys.Process, std.sys.Random, media_import.MediaImportFfi, zonda.https_client.HttpsFfi } {
+pub fn run_media_job_full(spec: MediaJobSpec, own: RustSide, commit_lock: std.sync.Channel<()>, stopped: || -> bool, report: |f32| -> ()) -> (JobOutcome, Option<VoiceOutcome>) needs { std.sys.Clock, std.sys.Env, std.sys.Fs, std.sys.Net, std.sys.Poll, std.sys.Process, std.sys.Random, media_import.MediaImportFfi, zonda.https_client.HttpsFfi } {
     let is_voice = spec.voice is .Some(_)
     if stopped() {
         return (.Cancelled, if is_voice { .Some(voice_cancelled_outcome()) } else { .None })
@@ -156,6 +182,11 @@ pub fn run_media_job_full(spec: MediaJobSpec, rust: RustDaemon, commit_lock: std
     report(0.0f32)
     let files = JobFiles {}
     let result: Result<(JobOutcome, Option<VoiceOutcome>), VoiceError> = try {
+        if spec.purpose is .Inpaint { job } {
+            // Drawn before the program starts, from what was checked when the job was asked for.
+            let drawn = try { zonda.mask.materialize_inpaint_mask_temp_file(job.mask, job.uploaded.clone(), job.width, job.height, spec.project_dir, stopped)? } catch { e => fail map_job_error_for_voice(job_mask_error(e), false) }
+            files.mask = drawn.path
+        }
         // Each kind of tool leaves its artifact at `files.artifact`; the rest is the same for all.
         let ran = match spec.tool.effective_backend() {
             .Subprocess(cfg) => try {
@@ -170,19 +201,19 @@ pub fn run_media_job_full(spec: MediaJobSpec, rust: RustDaemon, commit_lock: std
         } else {
             match spec.voice {
                 .Some(voice_spec) => {
-                    let made = import_and_commit_audio_synth_artifact(spec, voice_spec, files.artifact, secrets, rust, commit_lock)?
+                    let done = import_and_commit_audio_synth_artifact(spec, voice_spec, files.artifact, secrets, own, commit_lock)?
                     (
-                        JobOutcome.Succeeded { asset_id: made.asset_id, relative_path: made.relative_path, revision: made.revision },
-                        .Some(.Ok { json: made.response_json }),
+                        JobOutcome.Succeeded { asset_id: done.asset_id, relative_path: done.relative_path, revision: done.revision, made: .Nothing },
+                        .Some(.Ok { json: done.response_json }),
                     )
                 }
                 .None => {
                     let max = job_artifact_limit(spec.tool)
                     // After this point the job finishes even when it is cancelled, like any edit under way.
-                    let made = try { commit_artifact(spec, files.artifact, max, secrets, rust, commit_lock)? } catch {
+                    let done = try { commit_artifact(spec, files.artifact, max, secrets, own, commit_lock)? } catch {
                         je => fail map_job_error_for_voice(je, false),
                     }
-                    (JobOutcome.Succeeded { asset_id: made.asset_id, relative_path: made.relative_path, revision: made.revision }, .None)
+                    (JobOutcome.Succeeded { asset_id: done.asset_id, relative_path: done.relative_path, revision: done.revision, made: done.made }, .None)
                 }
             }
         }
@@ -262,9 +293,9 @@ fn parse_voice_u64_after(message: str, marker: str, suffix: str) -> Option<u64> 
 }
 
 /// The temporary files of a job, `""` for those it does not need.
-struct JobFiles { artifact: str = "", text: str = "", input: str = "" }
+struct JobFiles { artifact: str = "", text: str = "", input: str = "", mask: str = "" }
 
-fn JobFiles.discard(f: JobFiles) needs { std.sys.Fs } { discard_job_file(f.artifact); discard_job_file(f.text); discard_job_file(f.input) }
+fn JobFiles.discard(f: JobFiles) needs { std.sys.Fs } { discard_job_file(f.artifact); discard_job_file(f.text); discard_job_file(f.input); discard_job_file(f.mask) }
 
 fn job_artifact_limit(tool: zonda.tools.MediaToolManifest) -> u64 {
     match tool.effective_backend() {
@@ -280,7 +311,10 @@ fn execute_local_job(spec: MediaJobSpec, cfg: zonda.tools.SubprocessBackendConfi
     files.artifact = allocate_job_file(spec.project_dir, extension)?
     let writes_file = template_names(cfg.args_template, "{output_path}") || template_names(cfg.args_template, "{output_prefix}")
 
-    let paths = JobPaths { output: files.artifact.clone(), input: spec.media_path.clone() }
+    let paths = JobPaths {
+        output: files.artifact.clone(), input: spec.media_path.clone(), references: spec.references.clone(), reference_image: spec.reference_image.clone(), end_frame: spec.end_frame.clone(),
+        mask: if files.mask == "" { .None } else { .Some(files.mask.clone()) },
+    }
     if template_names(cfg.args_template, "{text_file_path}") {
         let text = match spec.params.lookup("text") {
             .Some(.Str { value }) => value,
@@ -291,7 +325,7 @@ fn execute_local_job(spec: MediaJobSpec, cfg: zonda.tools.SubprocessBackendConfi
         write_new_job_file(files.text, std.bytes.of_str(text))?
         paths.text = .Some(files.text.clone())
     }
-    if spec.tool.kind is .MatteSegment && spec.media_path is .Some(source) {
+    if (spec.tool.kind is .MatteSegment || spec.tool.kind is .InpaintEdit) && spec.media_path is .Some(source) {
         files.input = allocate_job_file(spec.project_dir, file_extension(source) ?? "png")?
         stage_job_input(source, files.input)?
         paths.input = .Some(files.input.clone())

@@ -27,7 +27,7 @@ fn rust_job_ends(project: str, turn: std.sync.Channel<()>, picture: zonda.doc.Sm
     }) != ""
 }
 
-/// Stands in for the Rust daemon until it is asked for `/stop`. Before it carries out a change of
+/// Stands in for our front door until it is asked for `/stop`. Before it carries out a change of
 /// ours, one of its own jobs ends, `intrusions` times: the change was made for a record that is
 /// out of date by then. Answers how many changes of ours it made.
 fn serve_changes(listener: std.os.Fd, project: str, turn: std.sync.Channel<()>, picture: zonda.doc.SmartMedia, intrusions: u64) -> u64 needs { std.sys.Fs, std.sys.Net } {
@@ -75,7 +75,8 @@ test "no provenance is lost while jobs of both daemons end at once" {
         let _ = turn.send(())
         let listener = std.sys.Net.listen(.V4 { ip: std.sys.Ipv4Addr.LOCALHOST, port: 0 }, std.sys.ListenOptions {})?
         defer { std.sys.Net.close(move listener) ?? () }
-        let rust = RustDaemon { port: std.sys.Net.local_port(listener)?, token: std.text.repeat("ab", 32) }
+        let port = std.sys.Net.local_port(listener)?
+        let own = RustSide { port, addr: std.sys.SocketAddr.localhost(port), token: std.text.repeat("ab", 32) }
         let ended = std.sync.Atomic.new<u64>(0)
         let served = scope {
             let server = fork { serve_changes(listener, project, turn, picture, 10) }
@@ -87,15 +88,14 @@ test "no provenance is lost while jobs of both daemons end at once" {
                             let tool = job_tool(.ImageGen, PYTHON, [program.clone(), "{output_path}"])
                             tool.backend = .Some(.Subprocess(zonda.tools.SubprocessBackendConfig { binary: PYTHON, args_template: [program.clone(), "{output_path}"], env: Map.new(), timeout_ms: 20_000, max_output_bytes: 100_000, output_extension: .Some("png") }))
                             let spec = MediaJobSpec { project_dir: project.clone(), config_dir: config.clone(), tool, params: Map.new() }
-                            run_media_job(spec, rust, lock, || false, |_v: f32| ()) is .Succeeded { .. }
+                            run_media_job(spec, own, lock, || false, |_v: f32| ()) is .Succeeded { .. }
                         } else { rust_job_ends(project, turn, picture, "rust-${side}-${n}") }
                         if good { let _ = ended.fetch_add(1, .AcqRel) }
                     }
                 })
             }
             for side in move sides { std.tasks.Task.join_ok(move side) }
-            let limits = zonda.client.ClientTimeouts { headers_ms: 1_000, read_ms: 1_000, total_ms: 1_000 }
-            let _ = try zonda.client.http_exchange(.Some(zonda.client.LoopbackEndpoint { host: .Ipv4, port: rust.port }), rust.port, rust.token, .Post, "/stop", .Some("{}"), limits, 100)
+            let _ = try own.post("/stop", "{}", 1_000)
             std.tasks.Task.join_ok(move server)
         }
         assert ended.load(.Acquire) == 30

@@ -1,0 +1,407 @@
+// Cutouts and edits inside a mask from request to layer, without a daemon.
+namespace zondad
+
+/// A project whose page `page-1` shows the picture `photo`, 8 by 4, on layer `pic` between a text
+/// layer and nothing, with tools of both kinds.
+fn mask_project(root: str) -> str needs { std.sys.Fs } fails { std.sys.IoError, zonda.doc.DocError, zonda.time.TimeError, zonda.mask.MaskError } {
+    let dir = job_project(root, "p")?
+    for name in ["assets", "plugins", ".zonda/cache/masks"] { std.sys.Fs.make_dir_all(std.path.join(dir, name))? }
+    std.sys.Fs.write(std.path.join(dir, "assets/photo.png"), gray_png(8, 4, 128)?)?
+    let project = stage_project()?
+    project.media.insert("photo", picture_media("photo", 8, 4))
+    project.media.insert("film", zonda.doc.SmartMedia { id: "film", kind: .Video, storage: .CopiedAsset, asset_path: "assets/v.mp4", sha256: std.text.repeat("d", 64), size_bytes: 5, width: 64, height: 36, duration: .Some(zonda.time.Ticks.from_seconds(3)?) })
+    set_layers(mut project, [picture_layer("pic", "photo")])
+    let _ = zonda.doc.save_project_dir(dir, project)?
+    for (id, kind) in [("b.matte", zonda.tools.MediaToolKind.MatteSegment), ("a.matte", .MatteSegment), ("a.inpaint", .InpaintEdit), ("a.image", .ImageGen)] {
+        put_text(std.path.join(dir, "plugins/${id}.json"), tool_named(id, kind).to_json_str())?
+    }
+    dir
+}
+
+fn gray_png(width: u32, height: u32, shade: u8) -> Vec<u8> fails { zonda.mask.MaskError } {
+    let pixels: Vec<u8> = []
+    for _ in 0..(width * height).to_u64() { pixels.push(shade) }
+    zonda.mask.encode_grayscale_png_deterministic(width, height, pixels.view_of())?
+}
+
+fn picture_layer(id: str, media: str) -> zonda.doc.Layer {
+    zonda.doc.Layer {
+        id: id.clone(), name: "Photo", visible: true, opacity: 0.5f32, transform: zonda.doc.Transform2D { x: 7.0f32, y: 9.0f32, scale_x: 2.0f32, scale_y: 2.0f32, rotation_deg: 0.0f32 },
+        content: .Image { media_id: media.clone() },
+    }
+}
+
+/// Makes `layers` those of the only page of [[stage_project]].
+fn set_layers(mut p: zonda.doc.Project, layers: Vec<zonda.doc.Layer>) {
+    let black = zonda.doc.ColorRgba.from_u8(0, 0, 0, 255)
+    p.compositions.insert("c-still", zonda.doc.Composition { id: "c-still", name: "Still", body: .Static { pages: [zonda.doc.Page { id: "page-1", name: "One", width: 100, height: 50, background: black, layers: layers.clone() }] } })
+}
+
+fn mask_settings(root: str) -> PlanSettings { PlanSettings { folders: PluginFolders {}, default_config_dir: .Some(root.clone()), policy: zonda.tools.HttpEndpointPolicy.strict() } }
+
+/// What a `POST` of `body` to `path` comes to, in a word or two. `tail` is the rest of the body.
+fn asked_for(project: str, path: str, tail: str) -> str needs { std.sys.Fs } {
+    let body = if path == MATTE_PATH { "{\"project_dir\":\"${project}\"${tail}}" } else { "{\"project_dir\":\"${project}\",\"request\":{${tail}}}" }
+    match plan_media_call(path, std.bytes.of_str(body), mask_settings(std.path.parent(project) ?? "")) {
+        .Pass_on => "rust",
+        .Refuse(reply) => "${reply.status} ${reply.body}",
+        .Start(spec) => spec.tool.id.clone(),
+        _ => "?",
+    }
+}
+
+const ALL: str = "\"mask\":{\"kind\":\"normalized_rects\",\"rects\":[{\"x\":0,\"y\":0,\"width\":1,\"height\":1}]}"
+
+test "a cutout or an edit is refused in the words of the Rust daemon" {
+    provide { std.sys.Host } {
+        let td = std.test.TempDir.with_prefix("zondad_mask_plan_")?
+        defer std.test.TempDir.close_quiet(move td)
+        let p = mask_project(td.path())?
+        // The first tool by its id, or the asked one, and only of the right kind.
+        assert asked_for(p, MATTE_PATH, ",\"asset_id\":\"photo\"") == "a.matte"
+        assert asked_for(p, MATTE_PATH, ",\"asset_id\":\"photo\",\"tool_id\":\"b.matte\"") == "b.matte"
+        assert asked_for(p, INPAINT_PATH, "\"layer_id\":\"pic\",${ALL}") == "a.inpaint"
+        for (path, tail, status, why) in [
+            (MATTE_PATH, ",\"asset_id\":\"photo\",\"tool_id\":\"a.image\"", "400", "selected media tool does not support matte_segment"),
+            (MATTE_PATH, ",\"asset_id\":\"photo\",\"tool_id\":\"none\"", "404", "media tool `none` not found"),
+            (MATTE_PATH, "", "400", "at least one of asset_id or layer_id must be specified"),
+            (MATTE_PATH, ",\"asset_id\":\"photo\",\"apply_mode\":\"add_layer_above\"", "400", "layer_id is required for"),
+            (MATTE_PATH, ",\"asset_id\":\"photo\",\"foreground_hint\":{\"kind\":\"point\",\"x\":2,\"y\":0}", "400", "foreground_hint"),
+            (MATTE_PATH, ",\"asset_id\":\"film\"", "400", "matte_segment source Smart Media asset must be an image"),
+            (MATTE_PATH, ",\"asset_id\":\"gone\"", "400", "gone"),
+            (MATTE_PATH, ",\"layer_id\":\"gone\"", "400", "layer `gone` was not found"),
+            (MATTE_PATH, ",\"asset_id\":\"photo\",\"nope\":1", "400", "unknown field `nope`"),
+            (MATTE_PATH, ",\"asset_id\":7", "400", "malformed JSON payload: "),
+            (INPAINT_PATH, "\"asset_id\":\"photo\",\"tool_id\":\"a.matte\",${ALL}", "400", "selected media tool is not an inpaint_edit tool"),
+            (INPAINT_PATH, "\"asset_id\":\"photo\"", "400", "malformed JSON payload: missing field `mask`"),
+            (INPAINT_PATH, ALL, "400", "inpaint_edit requires either asset_id or layer_id"),
+            (INPAINT_PATH, "\"layer_id\":\"gone\",${ALL}", "400", "target layer_id was not found in static compositions"),
+            (INPAINT_PATH, "\"asset_id\":\"film\",${ALL}", "400", "inpaint_edit source Smart Media must be an image asset"),
+            (INPAINT_PATH, "\"asset_id\":\"photo\",\"mask\":{\"kind\":\"cache_mask_path\",\"path\":\"../x.png\"}", "400", ""),
+        ] {
+            let answer = asked_for(p, path, tail)
+            assert answer.starts_with(status) && answer.contains(why)
+        }
+        // A project that does not open is for the Rust daemon to word.
+        assert asked_for("${p}-gone", MATTE_PATH, ",\"asset_id\":\"photo\"") == "rust" && asked_for("${p}-gone", INPAINT_PATH, "\"asset_id\":\"photo\",${ALL}") == "rust"
+        for id in ["a.matte", "b.matte", "a.inpaint"] { std.sys.Fs.remove(std.path.join(p, "plugins/${id}.json"))? }
+        assert asked_for(p, MATTE_PATH, ",\"asset_id\":\"photo\"").contains("no matte_segment media tool is configured")
+        assert asked_for(p, INPAINT_PATH, "\"asset_id\":\"photo\",${ALL}").contains("no inpaint_edit media tool plugin is registered")
+    }
+}
+
+fn inpaint_like(mask: zonda.mask.InpaintMask, apply_mode: zonda.mask.InpaintApplyMode) -> zonda.mask.InpaintEditRequest { zonda.mask.InpaintEditRequest { layer_id: .Some("pic"), mask: mask.clone(), apply_mode } }
+
+fn whole_picture() -> zonda.mask.InpaintMask { .NormalizedRects { rects: [zonda.mask.NormalizedMaskRect { x: 0.0f32, y: 0.0f32, width: 1.0f32, height: 1.0f32 }] } }
+
+/// The job that `request` comes down to, before the picture is looked at.
+fn inpaint_spec(project: str, request: zonda.mask.InpaintEditRequest) -> MediaJobSpec needs { std.sys.Fs } fails { JobError, std.Malformed } {
+    let planned = plan_inpaint(JobPlace { project_dir: project.clone() }, request, mask_settings(std.path.parent(project) ?? ""))?
+    match move planned { .Start(spec) => spec, _ => fail std.Malformed { at: 0 } }
+}
+
+test "the tool gets what it needs, and the project keeps where the picture came from" {
+    provide { std.sys.Host } {
+        let td = std.test.TempDir.with_prefix("zondad_mask_params_")?
+        defer std.test.TempDir.close_quiet(move td)
+        let p = mask_project(td.path())?
+        let request = inpaint_like(whole_picture(), .AddLayerAbove)
+        let erase = inpaint_spec(p, request)?
+        assert erase.params.lookup("prompt") == .Some(text_param("")) && erase.params.lookup("mode") == .Some(text_param("erase")) && erase.params.lookup("seed") is .Some(.Null)
+        assert erase.media_id == .Some("photo") && erase.media_path == .Some(std.path.join(p, "assets/photo.png"))
+        let .Some(kept) = erase.recorded else { assert false; return }
+        assert !kept.contains("seed") && kept.lookup("apply_mode") == .Some(text_param("add_layer_above")) && kept.lookup("mask_kind") == .Some(text_param("normalized_rects"))
+        request.prompt = .Some("  a hat \n")
+        request.seed = .Some(5)
+        let fill = inpaint_spec(p, request)?
+        assert fill.params.lookup("prompt") == .Some(text_param("a hat")) && fill.params.lookup("mode") == .Some(text_param("inpaint")) && fill.params.lookup("seed") == .Some(number_param("5"))
+        assert !fill.params.contains("mask_path") && !fill.params.contains("apply_mode")
+
+        let matte = zonda.mask.MatteSegmentRequest { layer_id: .Some("pic"), foreground_hint: .Some(.Point { x: 0.5, y: 0.25 }) }
+        let .Start(cut) = plan_matte(JobPlace { project_dir: p.clone() }, matte, mask_settings(td.path()))? else { assert false; return }
+        assert cut.params.lookup("hint_json") is .Some(.Str { value: hint }) && hint.contains("\"x\":0.5") && cut.params.contains("foreground_hint")
+        let .Some(recorded) = cut.recorded else { assert false; return }
+        assert recorded.contains("foreground_hint") && recorded.contains("apply_mode") && !recorded.contains("hint_json")
+        assert cut.purpose is .Matte { plan } && plan.source_asset_id == "photo" && plan.layer_target is .Some(at) && at.page_id == "page-1"
+    }
+}
+
+fn why_not(done: Result<(), JobError>) -> str { match done { .Ok(_) => "", .Err(e) => "${e.status} ${e.message}" } }
+
+test "an uploaded mask is checked when it is asked for, and stays what it was" {
+    provide { std.sys.Host } {
+        let td = std.test.TempDir.with_prefix("zondad_mask_upload_")?
+        defer std.test.TempDir.close_quiet(move td)
+        let p = mask_project(td.path())?
+        let masks = std.path.join(p, ".zonda/cache/masks")
+        let good = gray_png(8, 4, 255)?
+        std.sys.Fs.write(std.path.join(masks, "good.png"), good)?
+        std.sys.Fs.write(std.path.join(masks, "small.png"), gray_png(4, 4, 255)?)?
+        put_text(std.path.join(masks, "text.png"), "no picture")?
+        std.sys.Fs.write(std.path.join(td.path(), "outside.png"), good)?
+        std.sys.Fs.symlink(std.path.join(td.path(), "outside.png"), std.path.join(masks, "link.png"))?
+        fifo_at(std.path.join(masks, "pipe.png"))?
+        let settings = mask_settings(td.path())
+        let turns = std.sync.Channel.new<()>(MAX_MASK_DECODES)
+        defer { std.sync.Channel.release(move turns) }
+
+        let good_one = inpaint_spec(p, inpaint_like(.CacheMaskPath { path: ".zonda/cache/masks/good.png" }, .ImportOnly))?
+        let again = good_one.clone()
+        assert why_not(try measure_inpaint(mut again, settings, turns)) == "429 too many concurrent inpaint cache mask decodes in flight (limit 2)"
+        let _ = turns.send(())
+        let full = settings.clone()
+        full.full = true
+        assert why_not(try measure_inpaint(mut again, full, turns)) == "409 too many active media jobs (limit 8)"
+        assert why_not(try measure_inpaint(mut good_one, settings, turns)) == ""
+        assert good_one.purpose is .Inpaint { job } && job.width == 8 && job.height == 4 && job.uploaded == .Some(good.clone())
+
+        for (name, why) in [
+            ("small", "400 invalid media tool request: cache_mask_path dimensions do not match source image dimensions"), ("text", "400 invalid media tool request: cache_mask_path does not contain a valid PNG signature"),
+            ("link", "400 path traversal or symlink escape rejected"), ("pipe", "400 expected a regular file"), ("none", "404 I/O error"),
+        ] {
+            let spec = inpaint_spec(p, inpaint_like(.CacheMaskPath { path: ".zonda/cache/masks/${name}.png" }, .ImportOnly))?
+            assert why_not(try measure_inpaint(mut spec, settings, turns)).starts_with(why)
+        }
+        // Whatever came of it, the turn was given back.
+        assert turns.len() == 1
+
+        // A drawn mask needs no turn, but a picture that is one.
+        let _ = turns.try_recv()
+        let drawn = inpaint_spec(p, inpaint_like(whole_picture(), .ImportOnly))?
+        assert why_not(try measure_inpaint(mut drawn, settings, turns)) == ""
+        put_text(std.path.join(p, "assets/photo.png"), "no picture")?
+        assert why_not(try measure_inpaint(mut drawn, settings, turns)).starts_with("400 invalid media tool request: source image")
+    }
+}
+
+// ---- Where things go ----
+
+fn edit_job(apply_mode: zonda.mask.InpaintApplyMode) -> InpaintJob {
+    InpaintJob { mode: .Erase, apply_mode, mask: whole_picture(), layer: .Some(zonda.mask.InpaintLayerTarget { composition_id: "c-still", page_id: "page-1", layer_id: "pic" }) }
+}
+
+fn put_to_use(purpose: MediaUse, project: zonda.doc.Project) -> Placing fails { JobError } {
+    let spec = job_spec("/p")
+    spec.number = 3
+    spec.purpose = purpose.clone()
+    use_media(spec, project, picture_media("new", 8, 4), .None, [])?
+}
+
+fn cutout(apply_mode: zonda.mask.MatteApplyMode) -> MediaUse {
+    .Matte { plan: zonda.mask.MatteSegmentJobPlan { source_asset_id: "photo", apply_mode, layer_target: .Some(zonda.mask.MatteLayerTarget { composition_id: "c-still", page_id: "page-1", layer_id: "pic" }) } }
+}
+
+test "the new picture takes the old one's place, or goes right above it, or nowhere" {
+    let project = stage_project()?
+    set_layers(mut project, [picture_layer("pic", "photo"), picture_layer("top", "photo")])
+
+    let beside = put_to_use(.Inpaint { job: edit_job(.ImportOnly) }, project)?
+    assert beside.commands.is_empty() && beside.label == "Inpaint (erase) Smart Media `new` via `test.image`" && beside.made is .Nothing
+    let swapped = put_to_use(.Inpaint { job: edit_job(.ReplaceLayerAsset) }, project)?
+    assert swapped.commands == [zonda.proto.Command.UpdateLayer { composition_id: "c-still", page_id: "page-1", layer_id: "pic", name: .None, opacity: .None, transform: .None, content: .Some(.Image { media_id: "new" }) }]
+    let above = put_to_use(.Inpaint { job: edit_job(.AddLayerAbove) }, project)?
+    let layer = layer_added(above)?
+    assert above.commands[0] is .AddLayer { index: .Some(1), .. }
+    assert layer.id.starts_with("pic-inpaint-1-") && layer.id.len() == "pic-inpaint-1-".len() + 8 && layer.name == "Photo (erase)" && layer.opacity == 0.5f32 && layer.transform == picture_layer("pic", "photo").transform
+    // A commit that is tried again must not look like another change.
+    assert layer_added(put_to_use(.Inpaint { job: edit_job(.AddLayerAbove) }, project)?)?.id == layer.id
+
+    let cut = put_to_use(cutout(.AddLayerAbove), project)?
+    assert layer_added(cut)?.id == "pic-cutout" && cut.commands[0] is .AddLayer { index: .Some(1), .. }
+    assert cut.made.at_revision(9) is .Matte(result) && result.revision == .Some(9) && result.job_id == "media-job-local-3" && result.created_layer_id == .Some("pic-cutout") && result.target_layer_id == .Some("pic")
+    let replaced = put_to_use(cutout(.ReplaceLayerAsset), project)?
+    assert replaced.commands.len() == 1 && replaced.made is .Matte(other) && other.created_layer_id is .None
+}
+
+test "a layer that changed while the tool ran is left alone" {
+    let locked = picture_layer("pic", "photo")
+    locked.locked = true
+    let shape = picture_layer("pic", "photo")
+    shape.content = .Shape(zonda.doc.ShapeLayer { geometry: .Rect { width: 1.0f32, height: 1.0f32, corner_radius: 0.0f32 }, fill: .None, stroke: .None })
+    let cases: Vec<(Vec<zonda.doc.Layer>, str, str)> = [
+        ([locked], "cannot replace_layer_asset on a locked Image Layer", ""),
+        ([shape], "target layer is no longer an Image Layer", "target layer is no longer an Image Layer"),
+        ([], "target Image Layer no longer exists in Project", "layer `pic` was not found"),
+    ]
+    for (layers, swap, add) in cases {
+        let project = stage_project()?
+        set_layers(mut project, layers)
+        let swapped = try put_to_use(.Inpaint { job: edit_job(.ReplaceLayerAsset) }, project)
+        assert swapped is .Err(e) && e.message.contains(swap)
+        // As in Rust, a lock does not keep anything off the layers around it.
+        let added = try put_to_use(.Inpaint { job: edit_job(.AddLayerAbove) }, project)
+        if add == "" { assert added is .Ok(_) } else { assert added is .Err(f) && f.message.contains(add) }
+        assert (try put_to_use(cutout(.ReplaceLayerAsset), project)).is_err()
+    }
+}
+
+// ---- Running ----
+
+/// Copies its picture to its output when the mask is as large and only half of it is white, and
+/// tries to spoil the picture first.
+const EDIT: str = r"
+import os, struct, sys, zlib
+source, mask, out = sys.argv[1:4]
+assert '/assets/' not in source and '/inpaint_masks/' in mask
+assert os.stat(source).st_mode & 0o777 == 0o444 and os.stat(mask).st_mode & 0o077 == 0
+m = open(mask, 'rb').read()
+assert struct.unpack('>II', m[16:24]) == (8, 4)
+body, at = b'', 8
+while at < len(m):
+    n = struct.unpack('>I', m[at:at + 4])[0]
+    if m[at + 4:at + 8] == b'IDAT': body += m[at + 8:at + 8 + n]
+    at += n + 12
+assert zlib.decompress(body) == (b'\0' + b'\xff' * 4 + b'\0' * 4) * 4
+"
+
+struct Masked { outcome: JobOutcome, asked: str, assets: u64, left: u64 }
+
+/// Runs `script` as an edit of the left half of `photo`.
+fn try_edit(root: str, script: str, status: str, body: str, extra: Vec<str> = []) -> Masked needs { std.sys.Clock, std.sys.Env, std.sys.Fs, std.sys.Net, std.sys.Poll, std.sys.Process, std.sys.Random, std.tasks.Tasks, media_import.MediaImportFfi, zonda.https_client.HttpsFfi } fails { JobError, std.Malformed, std.sys.IoError, zonda.doc.DocError, zonda.time.TimeError, zonda.mask.MaskError } {
+    std.sys.Fs.make_dir_all(root)?
+    let p = mask_project(root)?
+    put_text(std.path.join(root, "edit.py"), script)?
+    let spec = inpaint_spec(p, inpaint_like(.NormalizedRects { rects: [zonda.mask.NormalizedMaskRect { x: 0.0f32, y: 0.0f32, width: 0.5f32, height: 1.0f32 }] }, .ReplaceLayerAsset))?
+    let turns = std.sync.Channel.new<()>(1)
+    defer { std.sync.Channel.release(move turns) }
+    measure_inpaint(mut spec, mask_settings(root), turns)?
+    let args: Vec<str> = [std.path.join(root, "edit.py"), "{input_path}", "{mask_path}", "{output_path}"]
+    for e in extra { args.push(e.clone()) }
+    spec.tool = job_tool(.InpaintEdit, PYTHON, args)
+    // No secret is needed, and none is there.
+    if spec.tool.backend is .Some(.Subprocess(cfg)) {
+        let plain = cfg.clone()
+        plain.env = Map.new()
+        spec.tool.backend = .Some(.Subprocess(plain))
+    }
+    let (outcome, asked) = run_with_stand_in(spec, status, body, || false)?
+    Masked { outcome, asked, assets: count_files(std.path.join(p, "assets")), left: count_files(std.path.join(p, ".zonda/cache/media_jobs")) + count_files(std.path.join(p, ".zonda/cache/inpaint_masks")) }
+}
+
+test "an edit gets a copy of the picture and its mask, and leaves only the new asset" {
+    provide { std.sys.Host, std.tasks.PoolTasks, media_import.MediaImportFfi, zonda.https_client.HttpsFfi } {
+        let td = std.test.TempDir.with_prefix("zondad_mask_run_")?
+        defer std.test.TempDir.close_quiet(move td)
+        let good = try_edit(std.path.join(td.path(), "good"), "${EDIT}open(out, 'wb').write(open(source, 'rb').read())\n", "200 OK", "{\"revision\":7}")?
+        assert good.outcome is .Succeeded { revision: 7, .. }
+        assert good.assets == 2 && good.left == 0
+        for part in ["\"add_smart_media\"", "\"update_layer\"", "\"source_asset_id\":\"photo\"", "\"mask_kind\":\"normalized_rects\"", "\"apply_mode\":\"replace_layer_asset\""] { assert good.asked.contains(part) }
+        assert !good.asked.contains("mask_path") && !good.asked.contains("inpaint_masks")
+
+        // A refused change takes the new asset away again.
+        let refused = try_edit(std.path.join(td.path(), "refused"), "${EDIT}open(out, 'wb').write(open(source, 'rb').read())\n", "409 Conflict", "{\"error\":\"no\"}")?
+        assert refused.outcome == .Failed { reason: "no" } && refused.assets == 1 && refused.left == 0
+        for (name, end, why) in [
+            ("fails", "sys.exit('bad')", "bad"), ("text", "open(out, 'w').write('no picture')", "inpaint_edit tool output"), ("empty", "open(out, 'w')", "empty"),
+            ("link", "os.symlink(source, out)", "symlink"), ("folder", "os.remove(mask); os.mkdir(mask); os.mkdir(out)", "regular file"),
+        ] {
+            let bad = try_edit(std.path.join(td.path(), name), "${EDIT}${end}\n", "", "")?
+            assert bad.outcome is .Failed { reason } && reason.contains(why)
+            assert bad.assets == 1 && bad.left == 0
+        }
+    }
+}
+
+/// Lets a job go on for as many looks as `left` says, and then stops it for good.
+fn stop_after(left: Vec<std.sync.Atomic<u64>>) -> bool {
+    let cells = left.view_of()
+    let n = cells[0].load(.Acquire)
+    if n > 0 { cells[0].store(n - 1, .Release) }
+    n == 0
+}
+
+test "a job that is cancelled while its mask is drawn leaves nothing" {
+    provide { std.sys.Host, media_import.MediaImportFfi, zonda.https_client.HttpsFfi } {
+        let td = std.test.TempDir.with_prefix("zondad_mask_stop_")?
+        defer std.test.TempDir.close_quiet(move td)
+        let p = mask_project(td.path())?
+        let spec = inpaint_spec(p, inpaint_like(whole_picture(), .ImportOnly))?
+        let turns = std.sync.Channel.new<()>(1)
+        defer { std.sync.Channel.release(move turns) }
+        measure_inpaint(mut spec, mask_settings(td.path()), turns)?
+        let nowhere = RustSide { port: 1, addr: std.sys.SocketAddr.localhost(1), token: "" }
+        for calls in 1..5u64 {
+            let left = std.Vec.zeroed_atomic_u64(1)
+            let cells = left.view_of()
+            cells[0].store(calls, .Release)
+            let outcome = run_media_job(spec, nowhere, turns, || stop_after(left), |_v: f32| ())
+            assert outcome is .Cancelled
+            assert count_files(std.path.join(p, ".zonda/cache/inpaint_masks")) == 0 && count_files(std.path.join(p, ".zonda/cache/media_jobs")) == 0
+        }
+    }
+}
+
+test "jobs that need the folder for masks at the same moment all get it" {
+    provide { std.sys.Host, std.tasks.PoolTasks } {
+        let td = std.test.TempDir.with_prefix("zondad_mask_race_")?
+        defer std.test.TempDir.close_quiet(move td)
+        let root = std.sys.Fs.resolve(td.path())?
+        for round in 0..100u64 {
+            let refused: u64 = scope {
+                let tries = Vec.new_linear<std.tasks.Task<bool, std.tasks.NoError>>()
+                for _ in 0..4u64 { tries.push_linear(fork { (try zonda.mask.ensure_checked_subdir(root, "m${round}")).is_ok() }) }
+                let bad: u64 = 0
+                for t in move tries { if !std.tasks.Task.join_ok(move t) { bad += 1 } }
+                bad
+            }
+            assert refused == 0
+        }
+        // A link that leads out of the folder, or a file of that name, is still refused.
+        std.sys.Fs.symlink(std.path.parent(root) ?? "/", std.path.join(root, "link"))?
+        put_text(std.path.join(root, "file"), "x")?
+        for name in ["link", "file"] { assert (try zonda.mask.ensure_checked_subdir(root, name)).is_err() }
+    }
+}
+
+// ---- Agents ----
+
+/// What becomes of a call by the agent of `project`.
+fn called_by(project: str, tool: str, args: str) -> Sorted needs { std.sys.Fs } {
+    sort_call(std.bytes.of_str(call_text(tool, args)), .Agent { project: project.clone() }, mask_settings(std.path.parent(project) ?? ""))
+}
+
+test "agents hear what is wrong in the words of the Rust daemon" {
+    provide { std.sys.Host } {
+        let td = std.test.TempDir.with_prefix("zondad_mask_agent_")?
+        defer std.test.TempDir.close_quiet(move td)
+        let p = mask_project(td.path())?
+        for (tool, args, why) in [
+            ("matte_segment", "{\"asset_id\":\"photo\",\"prompt\":\"x\"}", "unexpected argument `prompt`"),
+            ("matte_segment", "{\"asset_id\":7}", "invalid matte_segment arguments: invalid type, expected a string"),
+            ("matte_segment", "{}", "invalid protocol field `matte_segment.target`: at least one of asset_id or layer_id must be specified"),
+            ("matte_segment", "{\"layer_id\":\"gone\"}", "AgentHost resource not found: layer `gone` not found"),
+            ("matte_segment", "{\"asset_id\":\"photo\",\"tool_id\":\"a.image\"}", "AgentHost rejected operation: invalid media tool request: selected media tool does not support matte_segment"),
+            ("inpaint_edit", "{\"asset_id\":\"photo\"}", "invalid inpaint_edit request: missing field `mask`"),
+            ("inpaint_edit", "{\"asset_id\":\"photo\",\"foreground_hint\":{}}", "unexpected argument `foreground_hint`"),
+            ("inpaint_edit", "{${ALL}}", "AgentHost rejected operation: invalid protocol field `asset_id`: inpaint_edit requires either asset_id or layer_id"),
+            ("inpaint_edit", "{\"asset_id\":\"photo\",\"mask\":{\"kind\":\"cache_mask_path\",\"path\":\".zonda/cache/../x.png\"}}", "AgentHost rejected operation: path traversal or symlink escape rejected: .zonda/cache/../x.png"),
+        ] {
+            let answer = called_by(p, tool, args)
+            assert answer is .Answered { reply } && "200 ${reply.body}" == refusal(why)
+        }
+        // A cutout is waited for, an edit is not.
+        assert called_by(p, "matte_segment", "{\"layer_id\":\"pic\"}") is .Job { waits: true, project: where, .. } && where == p
+        assert called_by(p, "inpaint_edit", "{\"layer_id\":\"pic\",${ALL}}") is .Job { waits: false, .. }
+        assert tool_home("run_media_tool", "matte_segment") == .Rust && tool_home("matte_segment", "") == .Job && tool_home("inpaint_edit", "") == .Job
+    }
+}
+
+test "an agent waits for its cutout as long as it takes" {
+    provide { std.sys.Host } {
+        let listener = any_port()?
+        defer { std.sys.Net.close(move listener) ?? () }
+        let result = zonda.mask.MatteSegmentResult { job_id: "media-job-local-1", tool_id: "t", source_asset_id: "photo", output_asset_id: "a", relative_path: "assets/a.png", width: 2, height: 2, sha256: std.text.repeat("d", 64), apply_mode: .ImportOnly, revision: .Some(3) }
+        for (outcome, words) in [
+            (JobOutcome.Succeeded { asset_id: "a", relative_path: "assets/a.png", revision: 3, made: .Matte(result) }, "\"output_asset_id\":\"a\""),
+            (.Failed { reason: "no" }, "AgentHost rejected operation: transport error: no"),
+            (.Cancelled, "AgentHost rejected operation: transport error: media job was cancelled"),
+        ] {
+            let f = waiting_front(listener, "\"q\"", cutout(.ImportOnly))?
+            f.now.ms += 1_000_000_000
+            f.end_waiting()
+            assert f.media.waiting.len() == 1 && f.media.stops.is_empty()
+            f.job_ended(1, outcome)
+            assert f.media.waiting.is_empty() && sent_to(listener)?.contains(words)
+        }
+    }
+}

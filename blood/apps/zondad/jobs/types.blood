@@ -1,7 +1,7 @@
 /// Media jobs, which run a program on this computer or ask a provider over HTTPS, ported from
 /// `crates/zondad/src/media_job.rs`.
 ///
-/// How a job moves: a general worker plans it ([[plan_media_call]]), the event loop records it in
+/// How a job moves: a worker plans it ([[plan_media_call]], or [[plan_agent_job]] over MCP), the event loop records it in
 /// the [[JobStore]] and hands it to a job worker ([[run_media_job]]), and that worker's results
 /// come back to the loop, which alone changes records and sends events. Nothing here needs a lock
 /// except the last step of a job, the commit ([[commit_artifact]]).
@@ -29,7 +29,12 @@ pub const LOCAL_JOB_ID_PREFIX: str = "media-job-local-"
 /// Why a request or a job failed, in the Rust daemon's words. `status` only matters while the
 /// job has not started.
 @derive(Eq, Show)
-pub struct JobError { pub status: u16, pub message: str }
+pub struct JobError {
+    pub status: u16,
+    pub message: str,
+    /// What an agent is told instead, when that is something else.
+    pub to_agent: str = "",
+}
 
 fn invalid_job(reason: str) -> JobError {
     JobError { status: 400, message: "invalid media tool request: ${reason}" }
@@ -87,6 +92,9 @@ pub struct MediaJobRecord {
     pub state: MediaJobState,
     pub created_at: str,
     pub updated_at: str,
+    /// The [[VideoGenResult]] of a job that a video was asked of, as JSON, or `""`. Only the answer
+    /// about this one job shows it.
+    pub video_result: str = "",
 }
 
 pub fn MediaJobRecord.write(r: MediaJobRecord, mut w: std.json.Writer) {
@@ -115,13 +123,17 @@ pub fn MediaJobRecord.write(r: MediaJobRecord, mut w: std.json.Writer) {
     w.end_object()
 }
 
-/// The answer to `/start` and `/get`.
+/// The answer to `/get` and to everything that starts a job.
 pub fn job_response(r: MediaJobRecord) -> str {
     let w = std.json.Writer.new()
     w.begin_object()
     w.field_str("project_dir", r.project_dir)
     w.key("job")
     r.write(mut w)
+    if r.video_result != "" {
+        w.key("video_result")
+        w.raw(r.video_result) ?? w.null()
+    }
     w.end_object()
     w.finish()
 }
@@ -162,11 +174,21 @@ pub struct MediaJobSpec {
     /// Where the secrets are.
     pub config_dir: str,
     pub tool: zonda.tools.MediaToolManifest,
+    /// What the tool gets.
     pub params: Map<str, std.json.Value>,
+    /// What the project keeps of it, when that is something else.
+    pub recorded: Option<Map<str, std.json.Value>> = .None,
     pub media_id: Option<str> = .None,
     pub media_path: Option<str> = .None,
     /// Which addresses a tool behind HTTP may reach.
     pub policy: zonda.tools.HttpEndpointPolicy = zonda.tools.HttpEndpointPolicy.strict(),
+    /// Files of the project that the tool may look at ([[JobPaths]]).
+    pub references: Vec<str> = [],
+    pub reference_image: Option<str> = .None,
+    pub end_frame: Option<str> = .None,
+    pub purpose: MediaUse = MediaUse.Keep,
+    /// The token of the agent that asked, or `""`.
+    pub agent: str = "",
     pub voice: Option<VoiceSynthJobSpec> = .None,
 }
 
@@ -177,10 +199,12 @@ pub enum VoiceOutcome {
     Err { status: u16, message: str },
 }
 
+fn local_job_id(number: u64) -> str { "${LOCAL_JOB_ID_PREFIX}${number}" }
+
 /// How a job ended. `revision` is the project's after the commit.
 @derive(Eq, Show)
 pub enum JobOutcome {
-    Succeeded { asset_id: str, relative_path: str, revision: u64 },
+    Succeeded { asset_id: str, relative_path: str, revision: u64, made: Made },
     Failed { reason: str },
     Cancelled,
 }

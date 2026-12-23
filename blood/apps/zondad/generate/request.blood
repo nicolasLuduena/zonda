@@ -1,0 +1,344 @@
+/// What programs and agents may ask of a tool that makes pictures or videos, checked in the order
+/// and the words of `crates/zonda-proto/src/image_gen.rs` and `video_gen.rs`.
+namespace zondad
+
+const MAX_IMAGE_GEN_PROMPT_BYTES: u64 = 8 * 1024
+const MAX_IMAGE_GEN_NEGATIVE_PROMPT_BYTES: u64 = 4 * 1024
+const MAX_IMAGE_GEN_REFERENCE_ASSETS: u64 = 8
+const MAX_IMAGE_GEN_ASPECT_RATIO_BYTES: u64 = 32
+const MAX_IMAGE_GEN_LAYER_NAME_BYTES: u64 = 256
+const MAX_IMAGE_GEN_TOOL_ID_BYTES: u64 = 128
+
+/// The page a new picture goes on.
+@derive(Eq, Show)
+pub struct ImageGenPlacement { deliverable_id: str, page_index: u64 = 0, layer_name: Option<str> = .None }
+
+@derive(Eq, Show)
+pub struct ImageGenRequest {
+    prompt: str,
+    tool_id: Option<str> = .None,
+    negative_prompt: Option<str> = .None,
+    width: Option<u32> = .None,
+    height: Option<u32> = .None,
+    aspect_ratio: Option<str> = .None,
+    seed: Option<u64> = .None,
+    reference_asset_ids: Vec<str> = [],
+    placement: Option<ImageGenPlacement> = .None,
+}
+
+@derive(Eq, Show)
+pub struct VideoGenRequest {
+    prompt: str,
+    tool_id: Option<str> = .None,
+    reference_image_asset_id: Option<str> = .None,
+    end_frame_asset_id: Option<str> = .None,
+    aspect_ratio: Option<str> = .None,
+    duration_secs: Option<i64> = .None,
+    seed: Option<u64> = .None,
+    /// The deliverable whose timeline the video goes on.
+    deliverable_id: Option<str> = .None,
+    track_id: Option<str> = .None,
+    timeline_start: Option<zonda.time.Ticks> = .None,
+}
+
+fn image_request_fields() -> Vec<str> { ["tool_id", "prompt", "negative_prompt", "width", "height", "aspect_ratio", "seed", "reference_asset_ids", "placement"] }
+
+fn video_request_fields() -> Vec<str> {
+    ["tool_id", "prompt", "reference_image_asset_id", "end_frame_asset_id", "aspect_ratio", "duration_secs", "seed", "deliverable_id", "track_id", "timeline_start_ticks"]
+}
+
+// ---- Reading ----
+
+/// Fails unless `fields`, JSON values by their names, are all in `known`.
+fn only_fields(fields: Map<str, str>, known: Vec<str>) fails { zonda.doc.DocError } {
+    for name in zonda.doc.sorted_keys(fields) { if !known.contains(name) { fail malformed_body("unknown field `${name}`, expected ${expected(known, [])}") } }
+}
+
+fn text_field(fields: Map<str, str>, name: str) -> str fails { zonda.doc.DocError } {
+    let .Some(raw) = fields.get_cloned(name) else { fail malformed_body("missing field `${name}`") }
+    serde_text(raw)?
+}
+
+fn text_field_if_any(fields: Map<str, str>, name: str) -> Option<str> fails { zonda.doc.DocError } {
+    if is_absent(fields, name) { .None } else { .Some(text_field(fields, name)?) }
+}
+
+fn count_field_if_any(fields: Map<str, str>, name: str) -> Option<u64> fails { zonda.doc.DocError } {
+    if is_absent(fields, name) { return .None }
+    let r = zonda.doc.JsonReader.new(fields.get_cloned(name) ?? "")
+    .Some(r.read_u64()?)
+}
+
+fn size_field_if_any(fields: Map<str, str>, name: str) -> Option<u32> fails { zonda.doc.DocError } {
+    if is_absent(fields, name) { return .None }
+    let r = zonda.doc.JsonReader.new(fields.get_cloned(name) ?? "")
+    .Some(r.read_u32()?)
+}
+
+fn integer_field_if_any(fields: Map<str, str>, name: str) -> Option<i64> fails { zonda.doc.DocError } {
+    if is_absent(fields, name) { return .None }
+    let r = zonda.doc.JsonReader.new(fields.get_cloned(name) ?? "")
+    .Some(r.read_i64()?)
+}
+
+fn is_absent(fields: Map<str, str>, name: str) -> bool { (fields.get_cloned(name) ?? "null") == "null" }
+
+/// Reads a request for a picture from the JSON values of its fields.
+fn read_image_request(fields: Map<str, str>) -> ImageGenRequest fails { zonda.doc.DocError } {
+    only_fields(fields, image_request_fields())?
+    let references: Vec<str> = []
+    if fields.get_cloned("reference_asset_ids") is .Some(raw) {
+        if !raw.starts_with("[") { fail malformed_body("invalid type: ${serde_kind(raw)}, expected a sequence") }
+        let r = zonda.doc.JsonReader.new(raw)
+        for item in r.read_raw_array()? { references.push(serde_text(item)?) }
+    }
+    let placement: Option<ImageGenPlacement> = .None
+    if !is_absent(fields, "placement") {
+        let raw = fields.get_cloned("placement") ?? ""
+        if !raw.starts_with("{") { fail malformed_body("invalid type: ${serde_kind(raw)}, expected struct ImageGenPlacement") }
+        let at = raw_fields(raw, ["deliverable_id", "page_index", "layer_name"], ["deliverable_id"])?
+        if at.get_cloned("page_index") is .Some("null") { fail malformed_body("invalid type: null, expected usize") }
+        placement = .Some(ImageGenPlacement {
+            deliverable_id: text_field(at, "deliverable_id")?, page_index: count_field_if_any(at, "page_index")? ?? 0, layer_name: text_field_if_any(at, "layer_name")?,
+        })
+    }
+    ImageGenRequest {
+        prompt: text_field(fields, "prompt")?,
+        tool_id: text_field_if_any(fields, "tool_id")?,
+        negative_prompt: text_field_if_any(fields, "negative_prompt")?,
+        width: size_field_if_any(fields, "width")?,
+        height: size_field_if_any(fields, "height")?,
+        aspect_ratio: text_field_if_any(fields, "aspect_ratio")?,
+        seed: count_field_if_any(fields, "seed")?,
+        reference_asset_ids: references,
+        placement,
+    }
+}
+
+/// Reads a request for a video from the JSON values of its fields.
+fn read_video_request(fields: Map<str, str>) -> VideoGenRequest fails { zonda.doc.DocError } {
+    only_fields(fields, video_request_fields())?
+    let start = integer_field_if_any(fields, "timeline_start_ticks")?
+    VideoGenRequest {
+        prompt: text_field(fields, "prompt")?,
+        tool_id: text_field_if_any(fields, "tool_id")?,
+        reference_image_asset_id: text_field_if_any(fields, "reference_image_asset_id")?,
+        end_frame_asset_id: text_field_if_any(fields, "end_frame_asset_id")?,
+        aspect_ratio: text_field_if_any(fields, "aspect_ratio")?,
+        duration_secs: integer_field_if_any(fields, "duration_secs")?,
+        seed: count_field_if_any(fields, "seed")?,
+        deliverable_id: text_field_if_any(fields, "deliverable_id")?,
+        track_id: text_field_if_any(fields, "track_id")?,
+        timeline_start: match start { .Some(ticks) => .Some(zonda.time.Ticks.new(ticks)), .None => .None },
+    }
+}
+
+/// The body of a typed start: whose project it is, and what is asked.
+struct TypedStart<T> { project_dir: str, config_dir: Option<str>, request: T }
+
+/// Reads the body of `/v1/media-jobs/image-gen`, where the request is an object of its own.
+fn read_image_start(body: [u8]) -> TypedStart<ImageGenRequest> fails { EditError } {
+    let text = bounded_text(body)?
+    try {
+        let fields = raw_fields(text, ["project_dir", "request", "config_dir"], ["project_dir", "request"])?
+        let raw = fields.get_cloned("request") ?? ""
+        if !raw.starts_with("{") { fail malformed_body("invalid type: ${serde_kind(raw)}, expected struct ImageGenRequest") }
+        let asked = raw_fields(raw, image_request_fields(), ["prompt"])?
+        TypedStart { project_dir: text_field(fields, "project_dir")?, config_dir: text_field_if_any(fields, "config_dir")?, request: read_image_request(asked)? }
+    } catch { e => fail bad_json(e) }
+}
+
+/// Reads the body of `/v1/media-jobs/video-gen`, where the request's fields stand beside the
+/// project's.
+fn read_video_start(body: [u8]) -> TypedStart<VideoGenRequest> fails { EditError } {
+    let text = bounded_text(body)?
+    try {
+        let known = video_request_fields()
+        known.push("project_dir")
+        known.push("config_dir")
+        let fields = raw_fields(text, known, ["project_dir", "prompt"])?
+        let project_dir = text_field(fields, "project_dir")?
+        let config_dir = text_field_if_any(fields, "config_dir")?
+        let _ = fields.remove("project_dir")
+        let _ = fields.remove("config_dir")
+        TypedStart { project_dir, config_dir, request: read_video_request(fields)? }
+    } catch { e => fail bad_json(e) }
+}
+
+// ---- Checking ----
+
+fn bad_field(field: str, reason: str) -> zonda.proto.ProtoError { zonda.proto.ProtoError.InvalidField { field: field.clone(), reason: reason.clone() } }
+
+fn checked_identifier(id: str, field: str) fails { zonda.proto.ProtoError } {
+    try { zonda.doc.validate_identifier(id, field)? } catch { e => fail zonda.proto.ProtoError.Doc(e) }
+}
+
+pub fn ImageGenPlacement.validate(p: ImageGenPlacement) fails { zonda.proto.ProtoError } {
+    checked_identifier(p.deliverable_id, "placement.deliverable_id")?
+    if p.deliverable_id.contains("..") { fail bad_field("placement.deliverable_id", "deliverable_id cannot contain path traversal segments") }
+    let .Some(name) = p.layer_name else { return }
+    try { zonda.doc.validate_label(name, "placement.layer_name")? } catch { e => fail zonda.proto.ProtoError.Doc(e) }
+    if name.len() > MAX_IMAGE_GEN_LAYER_NAME_BYTES { fail bad_field("placement.layer_name", "layer_name exceeds MAX_IMAGE_GEN_LAYER_NAME_BYTES") }
+    for c in name.chars() { if zonda.doc.is_control(c) { fail bad_field("placement.layer_name", "layer_name cannot contain control characters") } }
+}
+
+pub fn ImageGenRequest.validate(r: ImageGenRequest) fails { zonda.proto.ProtoError } {
+    if r.tool_id is .Some(id) { check_image_tool_id(id)? }
+    if zonda.doc.is_blank(r.prompt) { fail bad_field("image_gen.prompt", "prompt cannot be empty or whitespace") }
+    if r.prompt.len() > MAX_IMAGE_GEN_PROMPT_BYTES { fail bad_field("image_gen.prompt", "prompt exceeds MAX_IMAGE_GEN_PROMPT_BYTES") }
+    if zonda.doc.contains_nul(r.prompt) { fail bad_field("image_gen.prompt", "prompt cannot contain NUL bytes") }
+    if r.negative_prompt is .Some(negative) {
+        if negative.len() > MAX_IMAGE_GEN_NEGATIVE_PROMPT_BYTES { fail bad_field("image_gen.negative_prompt", "negative_prompt exceeds MAX_IMAGE_GEN_NEGATIVE_PROMPT_BYTES") }
+        if zonda.doc.contains_nul(negative) { fail bad_field("image_gen.negative_prompt", "negative_prompt cannot contain NUL bytes") }
+    }
+    match (r.width, r.height) {
+        (.None, .None) => (),
+        (.Some(w), .Some(h)) => if !is_canvas_size(w) || !is_canvas_size(h) { fail bad_field("image_gen.dimensions", "width and height must be within 1..=MAX_CANVAS_DIMENSION") },
+        _ => fail bad_field("image_gen.dimensions", "width and height must both be provided when specifying pixel dimensions"),
+    }
+    if r.aspect_ratio is .Some(ratio) { check_image_ratio(ratio)? }
+    if r.reference_asset_ids.len() > MAX_IMAGE_GEN_REFERENCE_ASSETS { fail bad_field("image_gen.reference_asset_ids", "reference_asset_ids exceeds MAX_IMAGE_GEN_REFERENCE_ASSETS") }
+    let seen: Vec<str> = []
+    for id in r.reference_asset_ids {
+        checked_identifier(id, "image_gen.reference_asset_ids")?
+        if id.contains("..") { fail bad_field("image_gen.reference_asset_ids", "reference asset id cannot contain path traversal segments") }
+        if seen.contains(id) { fail bad_field("image_gen.reference_asset_ids", "duplicate reference asset id") }
+        seen.push(id.clone())
+    }
+    if r.placement is .Some(target) { target.validate()? }
+}
+
+fn is_canvas_size(n: u32) -> bool { n >= 1 && n <= zonda.doc.MAX_CANVAS_DIMENSION }
+
+fn check_image_tool_id(id: str) fails { zonda.proto.ProtoError } {
+    let field = "image_gen.tool_id"
+    if id.is_empty() || id.len() > MAX_IMAGE_GEN_TOOL_ID_BYTES { fail bad_field(field, "tool_id must be between 1 and 128 ASCII characters") }
+    if id == "." || id.contains("..") { fail bad_field(field, "tool_id cannot contain relative path segments") }
+    for i in 0..id.len() {
+        let b = id.byte(i)
+        let good = (b >= '0' && b <= '9') || (b >= 'a' && b <= 'z') || (b >= 'A' && b <= 'Z') || b == '.' || b == '-' || b == '_'
+        if !good { fail bad_field(field, "tool_id must contain only ASCII letters, digits, '.', '-', or '_'") }
+    }
+}
+
+fn check_image_ratio(ratio: str) fails { zonda.proto.ProtoError } {
+    let field = "image_gen.aspect_ratio"
+    if ratio.is_empty() || ratio.len() > MAX_IMAGE_GEN_ASPECT_RATIO_BYTES { fail bad_field(field, "aspect_ratio must be non-empty and within MAX_IMAGE_GEN_ASPECT_RATIO_BYTES") }
+    if zonda.doc.contains_nul(ratio) { fail bad_field(field, "aspect_ratio cannot contain NUL bytes") }
+    let colon = std.bytes.find_byte(ratio, 0, ratio.len(), ':')
+    if colon == ratio.len() { fail bad_field(field, "aspect_ratio must use positive integer W:H format (for example `16:9`)") }
+    let width = "${ratio[0..colon]}"
+    let height = "${ratio[colon + 1..ratio.len()]}"
+    if !is_digits(width) || !is_digits(height) { fail bad_field(field, "aspect_ratio must contain strictly positive ASCII integers separated by `:`") }
+    let w = std.num.parse_u64(width) ?? std.u64.MAX
+    if w > std.u32.MAX.to_u64() { fail bad_field(field, "aspect_ratio width numerator is out of range") }
+    let h = std.num.parse_u64(height) ?? std.u64.MAX
+    if h > std.u32.MAX.to_u64() { fail bad_field(field, "aspect_ratio height denominator is out of range") }
+    if !is_canvas_size(w.to_u32()) || !is_canvas_size(h.to_u32()) { fail bad_field(field, "aspect_ratio components must be within 1..=MAX_CANVAS_DIMENSION") }
+}
+
+fn is_digits(text: str) -> bool {
+    for i in 0..text.len() { if text.byte(i) < '0' || text.byte(i) > '9' { return false } }
+    !text.is_empty()
+}
+
+pub fn VideoGenRequest.validate(r: VideoGenRequest) fails { zonda.proto.ProtoError } {
+    if r.tool_id is .Some(id) { checked_identifier(id, "video_gen.tool_id")? }
+    if zonda.doc.is_blank(r.prompt) { fail bad_field("video_gen.prompt", "prompt cannot be empty or whitespace") }
+    if r.prompt.len() > zonda.tools.MAX_VIDEO_GEN_PROMPT_BYTES { fail bad_field("video_gen.prompt", "prompt exceeds MAX_VIDEO_GEN_PROMPT_BYTES (4096 bytes)") }
+    if zonda.doc.contains_nul(r.prompt) { fail bad_field("video_gen.prompt", "prompt cannot contain NUL bytes") }
+    if r.reference_image_asset_id is .Some(id) { checked_identifier(id, "video_gen.reference_image_asset_id")? }
+    if r.end_frame_asset_id is .Some(id) { checked_identifier(id, "video_gen.end_frame_asset_id")? }
+    if r.aspect_ratio is .Some(ratio) { zonda.tools.validate_aspect_ratio(ratio)? }
+    if r.duration_secs is .Some(secs) && (secs < 1 || secs > 60) { fail bad_field("video_gen.duration_secs", "duration_secs must be within 1..=60") }
+    if r.deliverable_id is .Some(id) { checked_identifier(id, "video_gen.deliverable_id")? }
+    if r.track_id is .Some(id) { checked_identifier(id, "video_gen.track_id")? }
+    if r.timeline_start is .Some(start) && start < zonda.time.ZERO { fail bad_field("video_gen.timeline_start_ticks", "timeline_start_ticks cannot be negative") }
+}
+
+// ---- What came of it ----
+
+@derive(Eq, Show)
+pub struct ImageGenResult {
+    job_id: str,
+    tool_id: str,
+    asset_id: str,
+    relative_path: str,
+    width: u32,
+    height: u32,
+    sha256: str,
+    placed: Option<PlacedLayer> = .None,
+    /// The project's after the change, unless the answer to the change got lost.
+    revision: Option<u64> = .None,
+}
+
+/// Where a picture ended up.
+@derive(Eq, Show)
+pub struct PlacedLayer { layer_id: str, deliverable_id: str, page_id: str }
+
+pub fn ImageGenResult.to_json(r: ImageGenResult) -> str {
+    let w = std.json.Writer.new()
+    w.begin_object()
+    w.field_str("job_id", r.job_id)
+    w.field_str("tool_id", r.tool_id)
+    w.field_str("asset_id", r.asset_id)
+    w.field_str("relative_path", r.relative_path)
+    w.field_u64("width", r.width.to_u64())
+    w.field_u64("height", r.height.to_u64())
+    w.field_str("sha256", r.sha256)
+    if r.placed is .Some(at) {
+        w.field_str("layer_id", at.layer_id)
+        w.field_str("deliverable_id", at.deliverable_id)
+        w.field_str("page_id", at.page_id)
+    }
+    if r.revision is .Some(n) { w.field_u64("revision", n) }
+    w.end_object()
+    w.finish()
+}
+
+@derive(Eq, Show)
+pub struct VideoGenResult {
+    job_id: str,
+    asset_id: str,
+    relative_path: str,
+    duration: zonda.time.Ticks,
+    width: u32,
+    height: u32,
+    frame_rate: zonda.time.FrameRate,
+    has_audio: bool,
+    clip_id: Option<str> = .None,
+    audio_clip_id: Option<str> = .None,
+}
+
+pub fn VideoGenResult.validate(r: VideoGenResult) fails { zonda.proto.ProtoError } {
+    checked_identifier(r.job_id, "video_gen_result.job_id")?
+    checked_identifier(r.asset_id, "video_gen_result.asset_id")?
+    let path = r.relative_path
+    if zonda.doc.is_blank(path) || zonda.doc.contains_nul(path) || path.contains("\\") || path.starts_with("/") {
+        fail bad_field("video_gen_result.relative_path", "relative_path must be a non-empty project-relative POSIX path")
+    }
+    try { zonda.doc.validate_no_traversal_str(path)? } catch { e => fail zonda.proto.ProtoError.Doc(e) }
+    if r.duration <= zonda.time.ZERO { fail bad_field("video_gen_result.duration_ticks", "duration_ticks must be strictly positive") }
+    if !is_canvas_size(r.width) || !is_canvas_size(r.height) { fail bad_field("video_gen_result.dimensions", "width and height must be within 1..=MAX_CANVAS_DIMENSION") }
+    r.frame_rate.validate() ?? fail bad_field("video_gen_result.frame_rate", "frame_rate must have positive numerator and denominator")
+    if r.clip_id is .Some(id) { checked_identifier(id, "video_gen_result.clip_id")? }
+    if r.audio_clip_id is .Some(id) { checked_identifier(id, "video_gen_result.audio_clip_id")? }
+}
+
+pub fn VideoGenResult.to_json(r: VideoGenResult) -> str {
+    let w = std.json.Writer.new()
+    w.begin_object()
+    w.field_str("job_id", r.job_id)
+    w.field_str("asset_id", r.asset_id)
+    w.field_str("relative_path", r.relative_path)
+    w.field_i64("duration_ticks", r.duration.as_i64())
+    w.field_u64("width", r.width.to_u64())
+    w.field_u64("height", r.height.to_u64())
+    w.key("frame_rate")
+    zonda.doc.write_frame_rate(r.frame_rate, mut w)
+    w.field_bool("has_audio", r.has_audio)
+    if r.clip_id is .Some(id) { w.field_str("clip_id", id) }
+    if r.audio_clip_id is .Some(id) { w.field_str("audio_clip_id", id) }
+    w.end_object()
+    w.finish()
+}
