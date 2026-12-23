@@ -1,0 +1,496 @@
+/// Translated from `crates/zonda-ui/tests/acceptance_canvas_layer_manipulation.rs` and
+/// `crates/zonda-ui/src/canvas_transform.rs` (text glyph metrics + shell drag handlers).
+namespace zonda_ui.panels.canvas
+
+priv fn clm_make_media(id: str, w: u32, h: u32) -> zonda.doc.SmartMedia {
+    zonda.doc.SmartMedia {
+        id: id.clone(),
+        kind: .Image,
+        storage: .CopiedAsset,
+        asset_path: "assets/$id.png",
+        sha256: "0000000000000000000000000000000000000000000000000000000000000000",
+        size_bytes: 128u64,
+        width: w,
+        height: h,
+        duration: .None,
+    }
+}
+
+priv fn clm_seed_project() -> zonda.doc.Project fails { zonda.doc.DocError } {
+    let project = zonda.doc.Project.new("Canvas Transform Deck", "2026-12-16T00:00:00Z")?
+    project.media.insert("media-hero", clm_make_media("media-hero", 100u32, 80u32))
+    project.media.insert("media-locked", clm_make_media("media-locked", 60u32, 60u32))
+    project.media.insert("media-hidden", clm_make_media("media-hidden", 60u32, 60u32))
+
+    let page = zonda.doc.Page {
+        id: "page-1",
+        name: "Interactive Canvas",
+        width: 320u32,
+        height: 240u32,
+        background: zonda.doc.ColorRgba.from_u8(24u8, 36u8, 54u8, 255u8),
+        layers: [
+            zonda.doc.Layer {
+                id: "layer-hero",
+                name: "Hero Graphic",
+                visible: true,
+                locked: false,
+                opacity: 1.0,
+                transform: zonda.doc.Transform2D { x: 110.0, y: 100.0, scale_x: 1.0, scale_y: 1.0, rotation_deg: 0.0 },
+                content: .Image { media_id: "media-hero" },
+            },
+            zonda.doc.Layer {
+                id: "layer-locked",
+                name: "Locked Badge",
+                visible: true,
+                locked: true,
+                opacity: 1.0,
+                transform: zonda.doc.Transform2D { x: 250.0, y: 70.0, scale_x: 1.0, scale_y: 1.0, rotation_deg: 0.0 },
+                content: .Image { media_id: "media-locked" },
+            },
+            zonda.doc.Layer {
+                id: "layer-hidden-overlap",
+                name: "Hidden Overlay",
+                visible: false,
+                locked: false,
+                opacity: 1.0,
+                transform: zonda.doc.Transform2D { x: 110.0, y: 100.0, scale_x: 1.0, scale_y: 1.0, rotation_deg: 0.0 },
+                content: .Image { media_id: "media-hero" },
+            },
+            zonda.doc.Layer {
+                id: "layer-hidden",
+                name: "Hidden Badge",
+                visible: false,
+                locked: false,
+                opacity: 1.0,
+                transform: zonda.doc.Transform2D { x: 250.0, y: 180.0, scale_x: 1.0, scale_y: 1.0, rotation_deg: 0.0 },
+                content: .Image { media_id: "media-hidden" },
+            },
+        ],
+    }
+    project.compositions.insert("comp-canvas", zonda.doc.Composition {
+        id: "comp-canvas",
+        name: "Canvas Stage",
+        body: .Static { pages: [move page] },
+    })
+    project.deliverables.insert("deliv-canvas", zonda.doc.Deliverable {
+        id: "deliv-canvas",
+        name: "Canvas Poster",
+        composition_id: "comp-canvas",
+        format: .Png,
+        width: 320u32,
+        height: 240u32,
+        copy_docs: [],
+    })
+    project
+}
+
+priv fn clm_assert_approx(actual: f32, expected: f32, tol: f32) {
+    assert std.f32.abs(actual - expected) <= tol
+}
+
+priv fn clm_first_page(project: zonda.doc.Project, comp_id: str) -> zonda.doc.Page fails { zonda.doc.DocError } {
+    let .Some(comp) = project.compositions.get_view(comp_id) else {
+        fail .InvalidField { field: "comp", reason: "missing composition" }
+    }
+    let .Static { pages } = comp.body else {
+        fail .InvalidField { field: "comp", reason: "expected static composition" }
+    }
+    pages[0].clone()
+}
+
+priv fn clm_stage(
+    project: zonda.doc.Project,
+    locale: str = "en",
+) -> probe.Stage<zonda_ui.Shell, zonda_ui.Msg>
+    fails { zonda.i18n.Error, zonda.doc.DocError } {
+    sz_stage_from_project(project, "/projects/canvas-manipulation", locale, .EditorFirst)?
+}
+
+priv fn clm_take_edit_transactions(mut stage: probe.Stage<zonda_ui.Shell, zonda_ui.Msg>) -> Vec<zonda.proto.Transaction>
+    fails { zonda.proto.ProtoError } {
+    let out: Vec<zonda.proto.Transaction> = []
+    let errands = std.mem.replace(mut stage.app.errands, [])
+    for e in move errands {
+        if e.ask is .Edit { tag, transaction } && tag == TAG_TRANSFORM_LAYER {
+            out.push(zonda.proto.Transaction.from_json_str(transaction)?)
+        }
+    }
+    out
+}
+
+priv fn clm_sync_project(
+    mut stage: probe.Stage<zonda_ui.Shell, zonda_ui.Msg>,
+    project: zonda.doc.Project,
+    revision: u64,
+) fails { zonda.doc.DocError } {
+    let json = project.to_json_pretty()?
+    let m = zonda_ui.Mirror {
+        project_dir: "/projects/canvas-manipulation",
+        revision,
+        can_undo: revision > 0,
+        can_redo: false,
+        project: project.clone(),
+        project_json: move json,
+    }
+    let pic = zonda_ui.Picture {
+        recent: [zonda_ui.Recent { path: "/projects/canvas-manipulation", title: "Canvas Transform Deck" }],
+        mirror: .Some(move m),
+        ws_live: true,
+        commands_json: "",
+        enabled_commands: [],
+    }
+    stage.app.take_in(.Synced { ours: true, picture: move pic })
+    stage.scene.invalidate()
+    stage.pass(0.05)
+}
+
+test "fluent canvas transform keys localized in en and es without bidi isolates" {
+    let catalog = zonda.i18n.bundled()?
+    let plain_keys = [
+        "canvas-selection-bounds-label",
+        "canvas-handle-top-left-label",
+        "canvas-handle-top-right-label",
+        "canvas-handle-bottom-left-label",
+        "canvas-handle-bottom-right-label",
+        "canvas-tx-move-layer",
+        "canvas-tx-scale-layer",
+    ]
+    let en_vals: Vec<(str, str)> = []
+    for key in plain_keys {
+        let val = catalog.format_key(key, zonda.i18n.Args.new())
+        assert !val.is_empty() && val != key
+        assert !val.contains("\u{2068}") && !val.contains("\u{2069}")
+        en_vals.push((key.clone(), val))
+    }
+
+    let readout_args = zonda.i18n.Args.new()
+    readout_args.text("name", "Hero Graphic")
+    readout_args.text("x", "190")
+    readout_args.text("y", "140")
+    readout_args.text("scaleX", "140")
+    readout_args.text("scaleY", "125")
+    let en_readout = catalog.format_key("canvas-selection-readout", readout_args)
+    assert !en_readout.is_empty() && en_readout != "canvas-selection-readout"
+    for expected in ["Hero Graphic", "190", "140", "125"] {
+        assert en_readout.contains(expected)
+    }
+    assert !en_readout.contains("\u{2068}") && !en_readout.contains("\u{2069}")
+
+    catalog.set_locale("es")?
+    for pair in en_vals {
+        let (key, en_val) = pair
+        let es_val = catalog.format_key(key, zonda.i18n.Args.new())
+        assert !es_val.is_empty() && es_val != key
+        assert !es_val.contains("\u{2068}") && !es_val.contains("\u{2069}")
+        assert en_val != es_val
+    }
+
+    let es_readout = catalog.format_key("canvas-selection-readout", readout_args)
+    assert !es_readout.is_empty() && es_readout != "canvas-selection-readout"
+    assert !es_readout.contains("\u{2068}") && !es_readout.contains("\u{2069}")
+    assert en_readout != es_readout
+    for expected in ["Hero Graphic", "190", "140", "125"] {
+        assert es_readout.contains(expected)
+    }
+}
+
+test "text layer natural size uses proportional glyph metrics for narrow vs wide glyphs" {
+    let style = zonda.doc.TextStyle {
+        font_family: "sans-serif",
+        font_size: 48.0,
+        font_weight: 400u16,
+        color: zonda.doc.ColorRgba.from_u8(255u8, 255u8, 255u8, 255u8),
+        alignment: .Left,
+        max_width: .None,
+    }
+    let .Some(narrow) = measure_text_natural_size_pure("iiiiii", style) else { assert false; return }
+    let .Some(wide) = measure_text_natural_size_pure("WWWWWW", style) else { assert false; return }
+    assert narrow[0] > 0.0 && narrow[1] > 0.0
+    assert wide[0] > 0.0 && wide[1] > 0.0
+    assert wide[0] > narrow[0] * 2.0
+}
+
+test "adversarial layer firewall: canvas_math respects ADR-0001 and generic i18n" {
+    provide { std.sys.SystemFs } {
+        let transform_src = std.sys.Fs.read_text("pkg/canvas_math/transform.blood")?
+        let viewport_src = std.sys.Fs.read_text("pkg/canvas_math/viewport.blood")?
+        let combined = "$transform_src\n$viewport_src"
+        for forbidden in ["zonda_engine", "zonda.engine", "zondad", "enum Language", "enum Locale", "enum Lang"] {
+            assert !combined.contains(forbidden)
+        }
+    }
+}
+
+test "headless canvas layer select, skip locked/hidden, drag-move, corner scale, and Escape cancel" {
+    let project = clm_seed_project()?
+    let stage = clm_stage(project)?
+
+    // 1. Baseline tree has zero selection overlay elements
+    let base_tree = stage.tree()
+    assert base_tree.warnings == []
+    for key in [
+        zonda.canvas_math.SELECTION_BOUNDS_KEY,
+        "canvas-handle-top-left",
+        "canvas-handle-top-right",
+        "canvas-handle-bottom-left",
+        "canvas-handle-bottom-right",
+        zonda.canvas_math.SELECTION_READOUT_KEY,
+    ] {
+        assert base_tree.find(key) is .None
+    }
+
+    let vp_rect_f64 = stage.get("canvas-gpu-viewport")?.rect
+    let vp_rect = [
+        vp_rect_f64[0].to_f32(),
+        vp_rect_f64[1].to_f32(),
+        vp_rect_f64[2].to_f32(),
+        vp_rect_f64[3].to_f32(),
+    ]
+    let .Some(vp_xform) = zonda.canvas_math.CanvasViewportTransform.fit(vp_rect, 320u32, 240u32) else {
+        assert false
+        return
+    }
+    let .Some(locked_pt) = vp_xform.canvas_to_viewport([250.0, 70.0]) else { assert false; return }
+    let .Some(hidden_pt) = vp_xform.canvas_to_viewport([250.0, 180.0]) else { assert false; return }
+    let .Some(hero_pt) = vp_xform.canvas_to_viewport([110.0, 100.0]) else { assert false; return }
+
+    // 2a. Clicking locked and hidden layer regions selects NOTHING and commits 0 Transactions
+    stage.play("[{\"t\": 0.04, \"type\": \"tap\", \"x\": ${locked_pt[0]}, \"y\": ${locked_pt[1]}, \"hold\": 0.02}, {\"t\": 0.12, \"type\": \"tap\", \"x\": ${hidden_pt[0]}, \"y\": ${hidden_pt[1]}, \"hold\": 0.02}]")?
+    let skip_tree = stage.tree()
+    assert skip_tree.warnings == []
+    assert skip_tree.find(zonda.canvas_math.SELECTION_BOUNDS_KEY) is .None
+    assert clm_take_edit_transactions(mut stage)?.is_empty()
+
+    // 2b. Clicking visible unlocked `layer-hero` selects it + shows 4 handles + readout + 0 Transactions
+    stage.play("[{\"t\": 0.04, \"type\": \"tap\", \"x\": ${hero_pt[0]}, \"y\": ${hero_pt[1]}, \"hold\": 0.02}]")?
+    let selected_tree = stage.tree()
+    assert selected_tree.warnings == []
+    for key in [
+        zonda.canvas_math.SELECTION_BOUNDS_KEY,
+        "canvas-handle-top-left",
+        "canvas-handle-top-right",
+        "canvas-handle-bottom-left",
+        "canvas-handle-bottom-right",
+        zonda.canvas_math.SELECTION_READOUT_KEY,
+    ] {
+        assert selected_tree.find(key) is .Some(_)
+    }
+    assert collect_all_texts(selected_tree).contains("Hero Graphic")
+    assert clm_take_edit_transactions(mut stage)?.is_empty()
+    let selected_bounds_rect = stage.get(zonda.canvas_math.SELECTION_BOUNDS_KEY)?.rect
+
+    // 3. Drag-move `layer-hero` by (+80, +40) canvas px -> live preview + 1 atomic TransformLayer Tx
+    let move_dx = 80.0f32 * (vp_xform.fitted_rect[2] / 320.0)
+    let move_dy = 40.0f32 * (vp_xform.fitted_rect[3] / 240.0)
+    stage.play("[{\"t\": 0.04, \"type\": \"drag\", \"x\": ${hero_pt[0]}, \"y\": ${hero_pt[1]}, \"dx\": $move_dx, \"dy\": $move_dy, \"dur\": 0.12}]")?
+    let dragged_tree = stage.tree()
+    assert dragged_tree.warnings == []
+    let dragged_bounds_rect = stage.get(zonda.canvas_math.SELECTION_BOUNDS_KEY)?.rect
+    assert dragged_bounds_rect[0] > selected_bounds_rect[0] + 20.0
+    assert dragged_bounds_rect[1] > selected_bounds_rect[1] + 10.0
+
+    let move_txs = clm_take_edit_transactions(mut stage)?
+    assert move_txs.len() == 1
+    assert move_txs[0].label == "Move layer"
+    assert move_txs[0].commands.len() == 1
+    let moved_transform = match move_txs[0].commands[0] {
+        .TransformLayer { composition_id, page_id, layer_id, transform } => {
+            assert composition_id == "comp-canvas"
+            assert page_id == "page-1"
+            assert layer_id == "layer-hero"
+            clm_assert_approx(transform.x, 190.0, 3.0)
+            clm_assert_approx(transform.y, 140.0, 3.0)
+            clm_assert_approx(transform.scale_x, 1.0, 1.0e-3)
+            clm_assert_approx(transform.scale_y, 1.0, 1.0e-3)
+            transform
+        }
+        _ => { assert false; zonda.doc.Transform2D.identity() }
+    }
+
+    // Reconcile mirror with the committed move (revision 1), simulating daemon WS sync
+    let moved_proj = project.clone()
+    if moved_proj.compositions.get_view("comp-canvas") is .Some(comp) {
+        if comp.body is .Static { pages } {
+            let p0 = pages[0].clone()
+            p0.layers[0].transform = moved_transform
+            moved_proj.compositions.insert("comp-canvas", zonda.doc.Composition {
+                id: "comp-canvas",
+                name: "Canvas Stage",
+                body: .Static { pages: [move p0] },
+            })
+        }
+    }
+    clm_sync_project(mut stage, moved_proj, 1u64)?
+
+    // 4. Corner-handle scale via `canvas-handle-bottom-right` -> 1 atomic TransformLayer Tx
+    let scale_dx = 40.0f32 * (vp_xform.fitted_rect[2] / 320.0)
+    let scale_dy = 20.0f32 * (vp_xform.fitted_rect[3] / 240.0)
+    stage.play("[{\"t\": 0.04, \"type\": \"drag\", \"key\": \"canvas-handle-bottom-right\", \"dx\": $scale_dx, \"dy\": $scale_dy, \"dur\": 0.12}]")?
+    let scaled_tree = stage.tree()
+    assert scaled_tree.warnings == []
+    let scaled_bounds_rect = stage.get(zonda.canvas_math.SELECTION_BOUNDS_KEY)?.rect
+    assert scaled_bounds_rect[2] > dragged_bounds_rect[2] + 15.0
+    assert scaled_bounds_rect[3] > dragged_bounds_rect[3] + 8.0
+
+    let scale_txs = clm_take_edit_transactions(mut stage)?
+    assert scale_txs.len() == 1
+    assert scale_txs[0].label == "Scale layer"
+    assert scale_txs[0].commands.len() == 1
+    match scale_txs[0].commands[0] {
+        .TransformLayer { layer_id, transform, .. } => {
+            assert layer_id == "layer-hero"
+            assert transform.scale_x > 1.25 && transform.scale_y > 1.12
+            let pre_tl_x = moved_transform.x - 50.0
+            let pre_tl_y = moved_transform.y - 40.0
+            let post_tl_x = transform.x - 50.0 * transform.scale_x
+            let post_tl_y = transform.y - 40.0 * transform.scale_y
+            clm_assert_approx(post_tl_x, pre_tl_x, 3.0)
+            clm_assert_approx(post_tl_y, pre_tl_y, 3.0)
+        }
+        _ => assert false,
+    }
+
+    // Reconcile back to moved_proj so pending_layer_preview is cleared, then test Escape cancel mid-drag
+    clm_sync_project(mut stage, moved_proj, 2u64)?
+    let .Some(moved_pt) = vp_xform.canvas_to_viewport([moved_transform.x, moved_transform.y]) else { assert false; return }
+    stage.play("[{\"t\": 0.02, \"type\": \"down\", \"x\": ${moved_pt[0]}, \"y\": ${moved_pt[1]}}, {\"t\": 0.05, \"type\": \"move\", \"x\": ${moved_pt[0] + 50.0}, \"y\": ${moved_pt[1] + 30.0}}, {\"t\": 0.08, \"type\": \"key\", \"name\": \"Escape\"}, {\"t\": 0.11, \"type\": \"up\", \"x\": ${moved_pt[0] + 50.0}, \"y\": ${moved_pt[1] + 30.0}}]")?
+    assert !stage.app.panels.canvas.manipulation.is_dragging()
+    assert clm_take_edit_transactions(mut stage)?.is_empty()
+}
+
+test "live zondad transform layer move, scale, undo, and locked layer rejection" {
+    let .Some(sample_tx) = zonda.canvas_math.build_transform_layer_transaction(
+        "comp-canvas",
+        "page-1",
+        "layer-hero",
+        zonda.doc.Transform2D { x: 190.0, y: 140.0, scale_x: 1.0, scale_y: 1.0, rotation_deg: 0.0 },
+        "Move layer",
+    ) else { assert false; return }
+    assert sample_tx.to_json_pretty()?.contains("\"transform_layer\"")
+    provide {
+        std.os.Libc, std.sys.Env.Snapshot, std.sys.SystemFs, std.sys.SystemStdio
+        std.sys.SystemProcess, std.sys.Clock.Live, std.sys.Net.Live, std.sys.Poll.Live, std.sys.Random.Live
+    } {
+        let .Some(zondad_bin) = live_zondad_bin() else {
+            std.sys.Stdio.eprintln("skipped live zondad canvas transform test: set ZONDA_DAEMON_BIN")
+            return
+        }
+        let root = std.path.join(
+            std.sys.Env.var("TMPDIR") ?? "/tmp",
+            "zonda-canvas-u4-${std.sys.Clock.now()}",
+        )
+        std.sys.Fs.make_dir_all(root)?
+        defer {
+            let info = try zonda.client.DiscoveryInfo.read_from_dir(std.path.join(root, "runtime"))
+            if info is .Ok(at) {
+                let c = try zonda.client.DaemonClient.from_endpoint("127.0.0.1:${at.port}", at.token)
+                if c is .Ok(cli) { let _ = try cli.shutdown() }
+            }
+            let _ = try std.sys.Fs.remove_tree(root)
+        }
+
+        let proj_dir = std.path.join(root, "ZondaProjects/LiveCanvasTransform")
+        std.sys.Fs.make_dir_all(std.path.join(proj_dir, "assets"))?
+        let png = make_solid_rgba_png(100u32, 80u32, [232u8, 93u8, 74u8, 255u8])?
+        let png60 = make_solid_rgba_png(60u32, 60u32, [139u8, 92u8, 246u8, 255u8])?
+        std.sys.Fs.write(std.path.join(proj_dir, "assets/media-hero.png"), png)?
+        std.sys.Fs.write(std.path.join(proj_dir, "assets/media-locked.png"), png60)?
+        std.sys.Fs.write(std.path.join(proj_dir, "assets/media-hidden.png"), png60)?
+
+        let project = clm_seed_project()?
+        let hero_sha = zonda.doc.sha256_bytes(png.view_of())
+        let small_sha = zonda.doc.sha256_bytes(png60.view_of())
+        project.media.insert("media-hero", zonda.doc.SmartMedia {
+            id: "media-hero", kind: .Image, storage: .CopiedAsset, asset_path: "assets/media-hero.png",
+            sha256: hero_sha, size_bytes: png.len(), width: 100u32, height: 80u32, duration: .None,
+        })
+        project.media.insert("media-locked", zonda.doc.SmartMedia {
+            id: "media-locked", kind: .Image, storage: .CopiedAsset, asset_path: "assets/media-locked.png",
+            sha256: small_sha.clone(), size_bytes: png60.len(), width: 60u32, height: 60u32, duration: .None,
+        })
+        project.media.insert("media-hidden", zonda.doc.SmartMedia {
+            id: "media-hidden", kind: .Image, storage: .CopiedAsset, asset_path: "assets/media-hidden.png",
+            sha256: small_sha, size_bytes: png60.len(), width: 60u32, height: 60u32, duration: .None,
+        })
+        std.sys.write_text(std.path.join(proj_dir, "zonda.json"), project.to_json_pretty()?)?
+        let canonical_proj = std.sys.Fs.resolve(proj_dir)?
+
+        let paths = zonda.client.DaemonPaths {
+            runtime_dir: std.path.join(root, "runtime"),
+            config_dir: std.path.join(root, "config"),
+            projects_dir: std.path.join(root, "ZondaProjects"),
+            daemon_bin_override: .Some(zondad_bin),
+        }
+        let client = zonda.client.DaemonClient.connect_or_spawn(paths)?
+        let proj_json_path = zonda_ui.json_text(canonical_proj)
+        let cfg_json_path = zonda_ui.json_text(std.path.join(root, "config"))
+        let _ = client.call("/v1/projects/open", .Some("{\"path\":$proj_json_path,\"config_dir\":$cfg_json_path}"))?
+
+        let snap0 = zonda.client.ReadOnlyMirror.baseline(client, canonical_proj)?
+        assert snap0.revision == 0
+        let proj0 = zonda.doc.Project.from_json_str(snap0.project_json)?
+        let page0 = clm_first_page(proj0, "comp-canvas")?
+        let orig_transform = page0.layers[0].transform
+
+        // 1. Drag-move -> 1 atomic TransformLayer tx -> revision 1
+        let manip = zonda.canvas_math.CanvasManipulationState.new()
+        assert manip.pointer_down(proj0, "comp-canvas", page0, [110.0, 100.0]) == .Some("layer-hero")
+        let _ = manip.pointer_move([135.0, 115.0])
+        let _ = manip.pointer_move([165.0, 130.0])
+        let _ = manip.pointer_move([190.0, 140.0])
+        let move_tx = match manip.pointer_up("Move layer") {
+            .Commit { transaction, .. } => move transaction,
+            _ => { assert false; return }
+        }
+        let _ = client.call("/v1/projects/tx", .Some("{\"project_dir\":$proj_json_path,\"transaction\":${move_tx.to_json_pretty()?}}"))?
+
+        let snap1 = zonda.client.ReadOnlyMirror.baseline(client, canonical_proj)?
+        assert snap1.revision == 1
+        let proj1 = zonda.doc.Project.from_json_str(snap1.project_json)?
+        let after_move = clm_first_page(proj1, "comp-canvas")?.layers[0].transform
+        clm_assert_approx(after_move.x, 190.0, 1.0e-4)
+        clm_assert_approx(after_move.y, 140.0, 1.0e-4)
+
+        // 2. Undo move in ONE step -> revision 2, exact original transform restored
+        let _ = client.call("/v1/projects/undo", .Some("{\"project_dir\":$proj_json_path}"))?
+        let snap2 = zonda.client.ReadOnlyMirror.baseline(client, canonical_proj)?
+        assert snap2.revision == 2
+        let proj2 = zonda.doc.Project.from_json_str(snap2.project_json)?
+        let page2 = clm_first_page(proj2, "comp-canvas")?
+        assert page2.layers[0].transform == orig_transform
+
+        // 3. Corner-handle scale -> 1 atomic TransformLayer tx -> revision 3 -> undo -> revision 4
+        assert manip.begin_scale_handle_drag(proj2, "comp-canvas", page2, "layer-hero", .BottomRight, [160.0, 140.0])
+        let _ = manip.pointer_move([180.0, 150.0])
+        let _ = manip.pointer_move([200.0, 160.0])
+        let scale_tx = match manip.pointer_up("Scale layer") {
+            .Commit { transaction, .. } => move transaction,
+            _ => { assert false; return }
+        }
+        let _ = client.call("/v1/projects/tx", .Some("{\"project_dir\":$proj_json_path,\"transaction\":${scale_tx.to_json_pretty()?}}"))?
+        let snap3 = zonda.client.ReadOnlyMirror.baseline(client, canonical_proj)?
+        assert snap3.revision == 3
+        let proj3 = zonda.doc.Project.from_json_str(snap3.project_json)?
+        let after_scale = clm_first_page(proj3, "comp-canvas")?.layers[0].transform
+        clm_assert_approx(after_scale.scale_x, 1.4, 1.0e-4)
+        clm_assert_approx(after_scale.scale_y, 1.25, 1.0e-4)
+
+        let _ = client.call("/v1/projects/undo", .Some("{\"project_dir\":$proj_json_path}"))?
+        let snap4 = zonda.client.ReadOnlyMirror.baseline(client, canonical_proj)?
+        assert snap4.revision == 4
+        let proj4 = zonda.doc.Project.from_json_str(snap4.project_json)?
+        assert clm_first_page(proj4, "comp-canvas")?.layers[0].transform == orig_transform
+
+        // 4. Adversarial: TransformLayer targeting locked layer MUST be rejected by zondad
+        let .Some(locked_tx) = zonda.canvas_math.build_transform_layer_transaction(
+            "comp-canvas",
+            "page-1",
+            "layer-locked",
+            zonda.doc.Transform2D { x: 10.0, y: 10.0, scale_x: 1.0, scale_y: 1.0, rotation_deg: 0.0 },
+            "Locked layer tamper attempt",
+        ) else { assert false; return }
+        let locked_res = try client.call("/v1/projects/tx", .Some("{\"project_dir\":$proj_json_path,\"transaction\":${locked_tx.to_json_pretty()?}}"))
+        assert locked_res is .Err(_)
+        assert zonda.client.ReadOnlyMirror.baseline(client, canonical_proj)?.revision == 4
+    }
+}

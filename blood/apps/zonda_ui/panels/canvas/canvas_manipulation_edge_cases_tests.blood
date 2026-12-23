@@ -1,0 +1,163 @@
+/// Translated from `crates/zonda-ui/tests/canvas_manipulation_edge_cases.rs` plus
+/// shell drag/preview/zoom/locale edge cases.
+namespace zonda_ui.panels.canvas
+
+priv fn cme_seed_project() -> zonda.doc.Project fails { zonda.doc.DocError } {
+    let project = zonda.doc.Project.new("Safe Zone Selection", "2026-12-16T00:00:00Z")?
+    project.media.insert("media-hero", clm_make_media("media-hero", 100u32, 80u32))
+    let page = zonda.doc.Page {
+        id: "page-1",
+        name: "Page 1",
+        width: 320u32,
+        height: 240u32,
+        background: zonda.doc.ColorRgba.from_u8(24u8, 36u8, 54u8, 255u8),
+        layers: [zonda.doc.Layer {
+            id: "layer-hero",
+            name: "Hero Graphic",
+            visible: true,
+            locked: false,
+            opacity: 1.0,
+            transform: zonda.doc.Transform2D { x: 160.0, y: 120.0, scale_x: 1.0, scale_y: 1.0, rotation_deg: 0.0 },
+            content: .Image { media_id: "media-hero" },
+        }],
+    }
+    project.compositions.insert("comp-1", zonda.doc.Composition {
+        id: "comp-1",
+        name: "Main",
+        body: .Static { pages: [move page] },
+    })
+    project.deliverables.insert("deliv-1", zonda.doc.Deliverable {
+        id: "deliv-1",
+        name: "Poster",
+        composition_id: "comp-1",
+        format: .Png,
+        width: 320u32,
+        height: 240u32,
+        copy_docs: [],
+    })
+    project
+}
+
+test "safe zone overlay and selected layer readout do not overlap" {
+    let project = cme_seed_project()?
+    let stage = sz_stage_from_project(project, "/projects/safe-zone-selection", "en", .EditorFirst)?
+
+    let vp_rect_f64 = stage.get("canvas-gpu-viewport")?.rect
+    let vp_rect = [
+        vp_rect_f64[0].to_f32(),
+        vp_rect_f64[1].to_f32(),
+        vp_rect_f64[2].to_f32(),
+        vp_rect_f64[3].to_f32(),
+    ]
+    let .Some(vp_xform) = zonda.canvas_math.CanvasViewportTransform.new(
+        vp_rect,
+        320u32,
+        240u32,
+        1.0,
+        [0.0, 0.0],
+        [0.0, 0.0],
+        2.0,
+    ) else { assert false; return }
+    let .Some(hero_pt) = vp_xform.canvas_to_viewport([160.0, 120.0]) else { assert false; return }
+
+    stage.play("[{\"t\": 0.05, \"type\": \"tap\", \"key\": \"$SAFE_ZONE_TOGGLE_BTN_KEY\", \"hold\": 0.02}, {\"t\": 0.14, \"type\": \"tap\", \"x\": ${hero_pt[0]}, \"y\": ${hero_pt[1]}, \"hold\": 0.02}]")?
+    let both_tree = stage.tree()
+    assert both_tree.warnings == []
+
+    let safe_zone_rect = stage.get("canvas-safe-zone-overlay")?.rect
+    let readout_rect = stage.get(zonda.canvas_math.SELECTION_READOUT_KEY)?.rect
+    let bounds_rect = stage.get(zonda.canvas_math.SELECTION_BOUNDS_KEY)?.rect
+
+    assert bounds_rect[2] > 20.0 && bounds_rect[3] > 20.0
+    assert readout_rect[1] >= safe_zone_rect[1] + safe_zone_rect[3] - 1.0
+}
+
+test "pending layer preview guards overlapping drags and restores committed scene on refused edit" {
+    let project = cme_seed_project()?
+    let stage = sz_stage_from_project(project, "/projects/pending-preview", "en", .EditorFirst)?
+
+    let vp_rect_f64 = stage.get("canvas-gpu-viewport")?.rect
+    let vp_rect = [
+        vp_rect_f64[0].to_f32(),
+        vp_rect_f64[1].to_f32(),
+        vp_rect_f64[2].to_f32(),
+        vp_rect_f64[3].to_f32(),
+    ]
+    let .Some(vp_xform) = zonda.canvas_math.CanvasViewportTransform.fit(vp_rect, 320u32, 240u32) else {
+        assert false
+        return
+    }
+    let .Some(hero_pt) = vp_xform.canvas_to_viewport([160.0, 120.0]) else { assert false; return }
+    let dx = 40.0f32 * (vp_xform.fitted_rect[2] / 320.0)
+    let dy = 20.0f32 * (vp_xform.fitted_rect[3] / 240.0)
+
+    // Drag-move emits 1 pending edit and sets pending_layer_preview
+    stage.play("[{\"t\": 0.04, \"type\": \"drag\", \"x\": ${hero_pt[0]}, \"y\": ${hero_pt[1]}, \"dx\": $dx, \"dy\": $dy, \"dur\": 0.08}]")?
+    assert stage.app.panels.canvas.pending_layer_preview is .Some(_)
+    let .Some(eff) = stage.app.panels.canvas.effective_selected_layer_transform("layer-hero") else {
+        assert false
+        return
+    }
+    assert std.f32.abs(eff.x - 200.0) < 3.0
+    assert clm_take_edit_transactions(mut stage)?.len() == 1
+
+    // While pending_layer_preview is set, starting another drag is ignored (0 new transactions)
+    stage.play("[{\"t\": 0.04, \"type\": \"drag\", \"x\": ${hero_pt[0]}, \"y\": ${hero_pt[1]}, \"dx\": 25.0, \"dy\": 10.0, \"dur\": 0.06}]")?
+    assert clm_take_edit_transactions(mut stage)?.is_empty()
+
+    // Refused edit clears pending_layer_preview and restores committed scene transform back to (160, 120)
+    let dummy_out = zonda_ui.Out.new()
+    hear(
+        mut stage.app.panels.canvas,
+        .Refused { tag: TAG_TRANSFORM_LAYER, project_dir: "/projects/pending-preview" },
+        stage.app.desk,
+        mut dummy_out,
+    )
+    assert stage.app.panels.canvas.pending_layer_preview is .None
+    assert stage.app.panels.canvas.effective_selected_layer_transform("layer-hero") is .None
+    let .Some(active) = stage.app.panels.canvas.active_static else { assert false; return }
+    let restored = for l in active.scene.layers {
+        if l is .Image(img) && img.layer_id == "layer-hero" {
+            break std.f32.abs(img.transform.x - 160.0) < 1.0e-3 && std.f32.abs(img.transform.y - 120.0) < 1.0e-3
+        }
+    } else {
+        false
+    }
+    assert restored
+}
+
+test "spanish locale emits localized transaction labels and compare overlay suppresses drags" {
+    let project = cme_seed_project()?
+    let stage = sz_stage_from_project(project, "/projects/locale-es-drag", "es", .EditorFirst)?
+
+    let vp_rect_f64 = stage.get("canvas-gpu-viewport")?.rect
+    let vp_rect = [
+        vp_rect_f64[0].to_f32(),
+        vp_rect_f64[1].to_f32(),
+        vp_rect_f64[2].to_f32(),
+        vp_rect_f64[3].to_f32(),
+    ]
+    let .Some(vp_xform) = zonda.canvas_math.CanvasViewportTransform.fit(vp_rect, 320u32, 240u32) else {
+        assert false
+        return
+    }
+    let .Some(hero_pt) = vp_xform.canvas_to_viewport([160.0, 120.0]) else { assert false; return }
+
+    // Compare overlay blocks viewport drags completely
+    stage.app.desk.over_canvas = .Some(.Compare)
+    stage.scene.invalidate()
+    stage.pass(0.05)
+    stage.play("[{\"t\": 0.04, \"type\": \"drag\", \"x\": ${hero_pt[0]}, \"y\": ${hero_pt[1]}, \"dx\": 40.0, \"dy\": 20.0, \"dur\": 0.06}]")?
+    assert clm_take_edit_transactions(mut stage)?.is_empty()
+    assert stage.tree().find(zonda.canvas_math.SELECTION_BOUNDS_KEY) is .None
+
+    // Dismiss compare overlay -> drag-move emits Spanish label "Mover capa"
+    stage.app.desk.over_canvas = .None
+    stage.scene.invalidate()
+    stage.pass(0.05)
+    stage.play("[{\"t\": 0.04, \"type\": \"drag\", \"x\": ${hero_pt[0]}, \"y\": ${hero_pt[1]}, \"dx\": 40.0, \"dy\": 20.0, \"dur\": 0.08}]")?
+    let txs = clm_take_edit_transactions(mut stage)?
+    assert txs.len() == 1
+    assert txs[0].label == "Mover capa"
+    assert collect_all_texts(stage.tree()).contains("Capa Hero Graphic")
+}

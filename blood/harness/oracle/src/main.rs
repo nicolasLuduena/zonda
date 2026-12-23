@@ -8,6 +8,13 @@
 mod files;
 mod ops;
 mod tamper;
+mod viewport;
+mod zonda_render;
+
+#[allow(dead_code, unused_imports)]
+pub mod canvas_transform {
+    include!(concat!(env!("OUT_DIR"), "/canvas_transform_frozen.rs"));
+}
 
 use std::io::{self, BufRead, BufReader, Write};
 
