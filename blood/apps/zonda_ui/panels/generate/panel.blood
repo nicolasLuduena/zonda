@@ -1,19 +1,677 @@
-/// The drawers that make images, and videos with voice. `desk.overlay` says which one is open.
-/// Not built yet (U22). README.md, "Panels", says how to fill this in.
+/// Image, video, voiceover (`audio_synth`), and background-removal (`matte_segment`) drawer panel.
+/// `desk.overlay` selects between `.ImageGen` (Ctrl+Shift+G) and `.VideoGen` (Ctrl+Shift+V).
 namespace zonda_ui.panels.generate
 
-@derive(Copy)
-pub struct State {}
+priv const TAG_LIST_TOOLS: str = "generate-list-media-tools"
+priv const TAG_START_IMAGE_GEN: str = "generate-start-image-gen"
+priv const TAG_START_VIDEO_GEN: str = "generate-start-video-gen"
+priv const TAG_LIST_JOBS: str = "generate-list-media-jobs"
+priv const TAG_CANCEL_JOB: str = "generate-cancel-media-job"
+priv const TAG_AUDIO_SYNTH: str = "generate-audio-synth"
+priv const TAG_MATTE_SEGMENT: str = "generate-matte-segment"
 
-@derive(Copy)
-pub enum Msg { Close }
-
-pub fn view(mut v: ui.View<Msg>, _s: State, desk: zonda_ui.Desk) {
-    zonda_ui.stub_drawer(mut v, "generate-drawer", "U22", desk, Msg.Close)
+pub struct State {
+    image_gen: ImageGenDrawerState = ImageGenDrawerState.new()
+    video_gen: VideoGenDrawerState = VideoGenDrawerState.new()
+    jobs: zonda_ui.panels.providers.MediaJobsState = zonda_ui.panels.providers.MediaJobsState.new()
+    audio_synth: AudioSynthState = AudioSynthState.new()
+    matte_start_in_flight: bool = false
+    jobs_list_in_flight: bool = false
+    /// FIFO queue of expected project directories for in-flight `GET /v1/plugins` refreshes,
+    /// matching `ShellState::media_tools_pending_projects` in `crates/zonda-ui/src/shell.rs`.
+    media_tools_pending_projects: Vec<Option<str>> = []
+    /// Raw optional text inputs for the Video Gen form, trimmed into `video_gen` on submit.
+    video_ref_image_input: str = ""
+    video_end_frame_input: str = ""
+    video_track_input: str = ""
+    /// FIFO queue of `(request_id, project_dir)` pairs for in-flight `audio_synth` calls.
+    pending_audio_synth_calls: Vec<(u64, str)> = []
+    /// Discovered, sorted `audio_synth` Media Tool IDs for the active project.
+    audio_synth_tool_ids: Vec<str> = []
 }
 
-pub fn on(mut _s: State, msg: Msg, _desk: zonda_ui.Desk, mut out: zonda_ui.Out, mut _cmds: ui.Cmds<zonda_ui.Msg>) {
-    match msg { .Close => out.ask(.Close) }
+impl std.Show for State {
+    fn show(s: State, mut out: str) {
+        out.push("State { image_gen: ${std.text.show(s.image_gen)}, video_gen: ${std.text.show(s.video_gen)}, jobs: ${std.text.show(s.jobs)}, audio_synth: ${std.text.show(s.audio_synth)}, matte_start_in_flight: ${s.matte_start_in_flight} }")
+    }
 }
 
-pub fn hear(mut _s: State, _event: zonda_ui.Event, _desk: zonda_ui.Desk, mut _out: zonda_ui.Out) {}
+pub enum Msg {
+    Close
+    OpenProviders
+    ToggleImageGen
+    ToggleVideoGen
+    SwitchOverlay(zonda_ui.Overlay)
+    // Generate Image controls
+    SelectImageTool(str)
+    ImagePromptChanged(str)
+    ImageNegativeChanged(str)
+    SelectImageAspectRatio(str)
+    ToggleImagePlaceOnPage
+    SubmitImageGen
+    // Generate Video controls
+    VideoToolSelected(Option<str>)
+    VideoPromptChanged(str)
+    VideoAspectChanged(str)
+    VideoDurationChanged(str)
+    VideoSeedChanged(str)
+    VideoRefImageChanged(str)
+    VideoEndFrameChanged(str)
+    VideoTrackChanged(str)
+    ToggleVideoPlaceOnTimeline
+    SubmitVideoGen
+    CancelJob(str)
+    // Voiceover & background removal actions
+    StartAudioSynth(AudioSynthRequest)
+    StartCopyDocVoiceover { deliverable_id: str, copy_doc_id: str, is_dirty: bool, draft_content: str }
+    StartMatteSegment(MatteSegmentRequest)
+    Nothing
+}
+
+/// Mirrors `ShellState::has_active_matte_segment_job`.
+pub fn State.has_active_matte_segment_job(s: State) -> bool {
+    is_matte_segment_job_active(s.matte_start_in_flight, s.jobs)
+}
+
+/// Mirrors `ShellState::is_audio_synth_in_flight`.
+pub fn State.is_audio_synth_in_flight(s: State) -> bool {
+    s.audio_synth.is_in_flight()
+}
+
+/// Whether at least one `image_gen` Media Tool is configured for the active project.
+pub fn State.has_configured_image_gen_tools(s: State) -> bool {
+    s.image_gen.has_configured_tools()
+}
+
+pub fn on(mut s: State, msg: Msg, desk: zonda_ui.Desk, mut out: zonda_ui.Out, mut _cmds: ui.Cmds<zonda_ui.Msg>) {
+    match msg {
+        .Close => {
+            s.image_gen.close()
+            s.video_gen.close()
+            out.ask(.Close)
+        }
+        .OpenProviders => {
+            s.image_gen.close()
+            s.video_gen.close()
+            out.ask(.Show(.Providers))
+        }
+        .ToggleImageGen => {
+            let currently_open = desk.overlay == .Some(.ImageGen)
+            if s.image_gen.is_open() != currently_open {
+                if currently_open { s.image_gen.open() } else { s.image_gen.close() }
+            }
+            if s.image_gen.toggle() { out.ask(.Show(.ImageGen)) } else { out.ask(.Close) }
+        }
+        .ToggleVideoGen => {
+            if desk.mirror is .None { return }
+            let currently_open = desk.overlay == .Some(.VideoGen)
+            if s.video_gen.is_open() != currently_open {
+                if currently_open { s.video_gen.open() } else { s.video_gen.close() }
+            }
+            if s.video_gen.toggle() { out.ask(.Show(.VideoGen)) } else { out.ask(.Close) }
+        }
+        .SwitchOverlay(target) => {
+            if target is .TimeTravel | .VideoGen && desk.mirror is .None { return }
+            s.image_gen.close()
+            s.video_gen.close()
+            out.ask(.Show(target))
+        }
+        .SelectImageTool(tool_id) => s.image_gen.select_tool(tool_id)
+        .ImagePromptChanged(text) => s.image_gen.set_prompt_input(text)
+        .ImageNegativeChanged(text) => s.image_gen.set_negative_prompt_input(text)
+        .SelectImageAspectRatio(ratio) => s.image_gen.set_aspect_ratio(ratio)
+        .ToggleImagePlaceOnPage => s.image_gen.set_place_on_active_page(!s.image_gen.place_on_active_page())
+        .SubmitImageGen => trigger_start_image_gen(mut s, desk, mut out)
+        .VideoToolSelected(tool_id) => s.video_gen.set_tool_id(tool_id.clone())
+        .VideoPromptChanged(text) => s.video_gen.set_prompt(text)
+        .VideoAspectChanged(text) => s.video_gen.set_aspect_ratio(text)
+        .VideoDurationChanged(text) => s.video_gen.set_duration_secs_input(text)
+        .VideoSeedChanged(text) => s.video_gen.set_seed_input(text)
+        .VideoRefImageChanged(text) => s.video_ref_image_input = text.clone()
+        .VideoEndFrameChanged(text) => s.video_end_frame_input = text.clone()
+        .VideoTrackChanged(text) => s.video_track_input = text.clone()
+        .ToggleVideoPlaceOnTimeline => {
+            let next = !s.video_gen.place_on_timeline()
+            if next && s.video_gen.deliverable_id() is .None {
+                s.video_gen.set_error_message(.Some(desk.say("video-gen-err-no-timed-deliverable")))
+                return
+            }
+            s.video_gen.set_error_message(.None)
+            s.video_gen.set_place_on_timeline(next)
+        }
+        .SubmitVideoGen => trigger_start_video_gen(mut s, desk, mut out)
+        .CancelJob(job_id) => trigger_cancel_job(mut s, job_id, desk, mut out)
+        .StartAudioSynth(req) => trigger_start_audio_synth(mut s, req, desk, mut out)
+        .StartCopyDocVoiceover { deliverable_id, copy_doc_id, is_dirty, draft_content } =>
+            trigger_copy_doc_voiceover(mut s, deliverable_id, copy_doc_id, is_dirty, draft_content, desk, mut out)
+        .StartMatteSegment(req) => trigger_start_matte_segment(mut s, req, desk, mut out)
+        .Nothing => {}
+    }
+}
+
+pub fn hear(mut s: State, event: zonda_ui.Event, desk: zonda_ui.Desk, mut out: zonda_ui.Out) {
+    match event {
+        .OverlayChanged { was, now } => {
+            if was == .Some(.ImageGen) && now != .Some(.ImageGen) {
+                s.image_gen.close()
+            }
+            if was == .Some(.VideoGen) && now != .Some(.VideoGen) {
+                s.video_gen.close()
+            }
+            if now == .Some(.ImageGen) && was != .Some(.ImageGen) {
+                s.image_gen.set_status_message(.None)
+                s.image_gen.set_error_message(.None)
+                s.image_gen.open()
+                if desk.is_connected() {
+                    request_media_tools_refresh(mut s, desk, mut out)
+                }
+            } else if now == .Some(.VideoGen) && was != .Some(.VideoGen) {
+                match resolve_video_gen_timed_deliverable(desk) {
+                    .Some((did, place_default, start_ticks)) => {
+                        s.video_gen.set_deliverable_id(.Some(move did))
+                        s.video_gen.set_place_on_timeline(place_default)
+                        s.video_gen.set_timeline_start_ticks(start_ticks)
+                    }
+                    .None => {
+                        s.video_gen.set_deliverable_id(.None)
+                        s.video_gen.set_place_on_timeline(false)
+                        s.video_gen.set_timeline_start_ticks(0i64)
+                    }
+                }
+                s.video_gen.set_status_message(.None)
+                s.video_gen.set_error_message(.None)
+                s.video_gen.open()
+                if desk.is_connected() && desk.mirror is .Some(_) {
+                    request_media_jobs(mut s, desk, mut out)
+                }
+            }
+        }
+        .Connected => {
+            if s.media_tools_pending_projects.is_empty() {
+                request_media_tools_refresh(mut s, desk, mut out)
+            }
+            if !s.jobs_list_in_flight && desk.mirror is .Some(_) {
+                request_media_jobs(mut s, desk, mut out)
+            }
+        }
+        .Disconnected => {
+            s.image_gen.clear_for_project_switch()
+            s.video_gen.clear_for_project_switch()
+            s.video_ref_image_input = ""
+            s.video_end_frame_input = ""
+            s.video_track_input = ""
+            s.jobs.clear_for_project_switch()
+            s.audio_synth.clear_for_project_switch()
+            s.pending_audio_synth_calls.clear()
+            s.audio_synth_tool_ids.clear()
+            s.matte_start_in_flight = false
+            s.jobs_list_in_flight = false
+            s.media_tools_pending_projects.clear()
+        }
+        .ProjectChanged => {
+            s.image_gen.clear_for_project_switch()
+            s.video_gen.clear_for_project_switch()
+            s.video_ref_image_input = ""
+            s.video_end_frame_input = ""
+            s.video_track_input = ""
+            s.jobs.clear_for_project_switch()
+            s.audio_synth.clear_for_project_switch()
+            s.audio_synth_tool_ids.clear()
+            s.matte_start_in_flight = false
+            s.jobs_list_in_flight = false
+            if desk.is_connected() && desk.mirror is .Some(_) {
+                request_media_tools_refresh(mut s, desk, mut out)
+                if desk.overlay == .Some(.VideoGen) {
+                    request_media_jobs(mut s, desk, mut out)
+                }
+            }
+        }
+        .EventsMissed => {
+            if desk.is_connected() {
+                request_media_tools_refresh(mut s, desk, mut out)
+                if desk.mirror is .Some(_) {
+                    request_media_jobs(mut s, desk, mut out)
+                }
+            }
+        }
+        .Live { event: .MediaJobEvent { project_dir, job_json, .. } } => {
+            if !desk.is_open(project_dir) { return }
+            let parsed = try zonda_ui.panels.providers.decode_media_job(job_json)
+            if move parsed is .Ok(job) && desk.is_open(job.project_dir) {
+                if job.tool_kind == "matte_segment" {
+                    s.matte_start_in_flight = false
+                }
+                s.jobs.upsert_job(move job)
+            }
+        }
+        .Answer { tag, result } => handle_answer(mut s, tag, result, desk, mut out)
+        .Refused { tag, project_dir } => handle_refused(mut s, tag, project_dir, desk)
+        _ => {}
+    }
+}
+
+priv fn opt_trimmed(raw: str) -> Option<str> {
+    let trimmed = "${raw.trim()}"
+    if trimmed.is_empty() { .None } else { .Some(move trimmed) }
+}
+
+priv fn request_media_tools_refresh(mut s: State, desk: zonda_ui.Desk, mut out: zonda_ui.Out) {
+    let proj = desk.project_dir()
+    let built = try plugins_route(proj, desk.launch.config_dir)
+    if move built is .Ok(route) {
+        s.media_tools_pending_projects.push(proj)
+        if desk.mirror is .Some(_) {
+            out.call_project(desk, TAG_LIST_TOOLS, route)
+        } else {
+            out.call(TAG_LIST_TOOLS, route)
+        }
+    }
+}
+
+priv fn request_media_jobs(mut s: State, desk: zonda_ui.Desk, mut out: zonda_ui.Out) {
+    let .Some(dir) = desk.project_dir() else { return }
+    let built = try zonda_ui.panels.providers.media_jobs_list_body(dir)
+    if move built is .Ok(body) {
+        s.jobs_list_in_flight = true
+        out.call_project(desk, TAG_LIST_JOBS, "/v1/media-jobs/list", .Some(move body))
+    }
+}
+
+priv fn trigger_start_image_gen(mut s: State, desk: zonda_ui.Desk, mut out: zonda_ui.Out) {
+    let active_placement = active_image_gen_placement(desk)
+    match s.image_gen.build_request(active_placement) {
+        .Ok(req) => {
+            s.image_gen.set_error_message(.None)
+            s.image_gen.set_status_message(.None)
+            let .Some(dir) = desk.project_dir() else {
+                let msg = desk.say_about("media-jobs-action-failed", "reason", desk.say("time-travel-err-no-active-project"))
+                s.image_gen.set_error_message(.Some(msg.clone()))
+                out.ask(.Say(msg))
+                return
+            }
+            let built = try image_gen_start_body(dir, req, desk.launch.config_dir)
+            match move built {
+                .Ok(body) => out.call_project_edit(desk, TAG_START_IMAGE_GEN, "/v1/media-jobs/image-gen", .Some(move body))
+                .Err(err) => {
+                    let msg = desk.say_about("media-jobs-action-failed", "reason", err.message())
+                    s.image_gen.set_error_message(.Some(msg.clone()))
+                    out.ask(.Say(msg))
+                }
+            }
+        }
+        .Err(err_key) => {
+            s.image_gen.set_status_message(.None)
+            s.image_gen.set_error_message(.Some(desk.say(err_key)))
+        }
+    }
+}
+
+priv fn trigger_start_video_gen(mut s: State, desk: zonda_ui.Desk, mut out: zonda_ui.Out) {
+    s.video_gen.set_reference_image_asset_id(opt_trimmed(s.video_ref_image_input))
+    s.video_gen.set_end_frame_asset_id(opt_trimmed(s.video_end_frame_input))
+    s.video_gen.set_track_id(opt_trimmed(s.video_track_input))
+    match s.video_gen.build_request() {
+        .Ok(req) => {
+            s.video_gen.set_error_message(.None)
+            let .Some(dir) = desk.project_dir() else {
+                let msg = desk.say_about("media-jobs-action-failed", "reason", desk.say("time-travel-err-no-active-project"))
+                s.video_gen.set_status_message(.None)
+                s.video_gen.set_error_message(.Some(msg.clone()))
+                out.ask(.Say(msg))
+                return
+            }
+            let built = try video_gen_start_body(dir, req, desk.launch.config_dir)
+            match move built {
+                .Ok(body) => out.call_project_edit(desk, TAG_START_VIDEO_GEN, "/v1/media-jobs/video-gen", .Some(move body))
+                .Err(err) => {
+                    let msg = desk.say_about("media-jobs-action-failed", "reason", err.message())
+                    s.video_gen.set_status_message(.None)
+                    s.video_gen.set_error_message(.Some(msg.clone()))
+                    out.ask(.Say(msg))
+                }
+            }
+        }
+        .Err(err_key) => {
+            s.video_gen.set_status_message(.None)
+            s.video_gen.set_error_message(.Some(desk.say(err_key)))
+        }
+    }
+}
+
+priv fn trigger_cancel_job(mut s: State, job_id: str, desk: zonda_ui.Desk, mut out: zonda_ui.Out) {
+    s.video_gen.set_error_message(.None)
+    let .Some(dir) = desk.project_dir() else {
+        let msg = desk.say_about("media-jobs-action-failed", "reason", desk.say("time-travel-err-no-active-project"))
+        s.video_gen.set_status_message(.None)
+        s.video_gen.set_error_message(.Some(move msg))
+        return
+    }
+    let built = try zonda_ui.panels.providers.media_job_cancel_body(dir, job_id)
+    match move built {
+        .Ok(body) => out.call_project_edit(desk, TAG_CANCEL_JOB, "/v1/media-jobs/cancel", .Some(move body))
+        .Err(err) => {
+            let msg = desk.say_about("media-jobs-action-failed", "reason", err.message())
+            s.video_gen.set_status_message(.None)
+            s.video_gen.set_error_message(.Some(move msg))
+        }
+    }
+}
+
+priv fn trigger_start_audio_synth(mut s: State, req: AudioSynthRequest, desk: zonda_ui.Desk, mut out: zonda_ui.Out) {
+    if s.audio_synth.is_in_flight() { return }
+    let .Some(dir) = desk.project_dir() else {
+        let msg = desk.say_about("audio-synth-failed-notice", "reason", desk.say("time-travel-err-no-active-project"))
+        s.audio_synth.set_error(.Some(msg.clone()))
+        out.ask(.Say(msg))
+        return
+    }
+    let built = try audio_synth_body(dir, req, desk.launch.config_dir)
+    match move built {
+        .Ok(body) => {
+            let .Some(req_id) = s.audio_synth.begin(dir) else { return }
+            s.pending_audio_synth_calls.push((req_id, dir))
+            out.ask(.Say(""))
+            out.call_project_edit(desk, TAG_AUDIO_SYNTH, "/v1/media-tools/audio-synth", .Some(move body))
+        }
+        .Err(err) => {
+            let msg = desk.say_about("audio-synth-failed-notice", "reason", err.message())
+            s.audio_synth.set_error(.Some(msg.clone()))
+            out.ask(.Say(msg))
+        }
+    }
+}
+
+priv fn trigger_copy_doc_voiceover(
+    mut s: State,
+    deliverable_id: str,
+    copy_doc_id: str,
+    is_dirty: bool,
+    draft_content: str,
+    desk: zonda_ui.Desk,
+    mut out: zonda_ui.Out,
+) {
+    let .Some(m) = desk.mirror else { return }
+    let default_tool: Option<str> = if s.audio_synth_tool_ids.is_empty() { .None } else { .Some(s.audio_synth_tool_ids[0u64].clone()) }
+    match build_copy_doc_audio_synth_request(
+        m.project
+        .Some(deliverable_id.clone())
+        .Some(copy_doc_id.clone())
+        is_dirty
+        draft_content
+        desk.i18n.resolved_locale()
+        default_tool
+        .None
+        .None
+    ) {
+        .Ok(req) => trigger_start_audio_synth(mut s, req, desk, mut out)
+        .Err(err_key) => {
+            let msg = desk.say_about("audio-synth-failed-notice", "reason", desk.say(err_key))
+            s.audio_synth.set_error(.Some(msg.clone()))
+            out.ask(.Say(msg))
+        }
+    }
+}
+
+priv fn trigger_start_matte_segment(mut s: State, req: MatteSegmentRequest, desk: zonda_ui.Desk, mut out: zonda_ui.Out) {
+    if !has_matte_segment_tool(desk) {
+        out.ask(.Say(desk.say("matte-segment-setup-hint")))
+        return
+    }
+    if s.has_active_matte_segment_job() {
+        out.ask(.Say(desk.say("matte-segment-running-hint")))
+        return
+    }
+    let .Some(dir) = desk.project_dir() else {
+        out.ask(.Say(desk.say_about("media-jobs-action-failed", "reason", desk.say("time-travel-err-no-active-project"))))
+        return
+    }
+    let built = try matte_segment_start_body(dir, req, desk.launch.config_dir)
+    match move built {
+        .Ok(body) => {
+            out.ask(.Say(""))
+            s.matte_start_in_flight = true
+            out.call_project_edit(desk, TAG_MATTE_SEGMENT, "/v1/media-jobs/matte-segment", .Some(move body))
+        }
+        .Err(err) => {
+            out.ask(.Say(desk.say_about("media-jobs-action-failed", "reason", err.message())))
+        }
+    }
+}
+
+priv fn handle_refused(mut s: State, tag: str, project_dir: str, desk: zonda_ui.Desk) {
+    if tag == TAG_LIST_TOOLS {
+        let _ = s.media_tools_pending_projects.try_remove(0u64)
+    } else if tag == TAG_LIST_JOBS {
+        s.jobs_list_in_flight = false
+    } else if tag == TAG_MATTE_SEGMENT {
+        s.matte_start_in_flight = false
+    } else if tag == TAG_AUDIO_SYNTH {
+        if s.pending_audio_synth_calls.try_remove(0u64) is .Some((req_id, req_dir)) {
+            let _ = s.audio_synth.finish(desk.project_dir(), req_dir, .Some(req_id), .Err("refused for $project_dir"))
+        }
+    }
+}
+
+priv fn handle_answer(mut s: State, tag: str, result: Result<str, str>, desk: zonda_ui.Desk, mut out: zonda_ui.Out) {
+    if tag == TAG_LIST_TOOLS {
+        let current_dir = desk.project_dir()
+        let is_stale = if s.media_tools_pending_projects.try_remove(0u64) is .Some(expected_dir) {
+            expected_dir != current_dir
+        } else {
+            false
+        }
+        if is_stale { return }
+        match result {
+            .Ok(body) => {
+                let decoded = try parse_media_tools_from_plugins_json(body)
+                match move decoded {
+                    .Ok(tools) => {
+                        s.image_gen.set_tools(move tools)
+                        if (try discover_audio_synth_tool_ids(body)) is .Ok(vo_ids) {
+                            s.audio_synth_tool_ids = move vo_ids
+                        }
+                    }
+                    .Err(err) => {
+                        if desk.overlay == .Some(.ImageGen) {
+                            let msg = desk.say_about("media-jobs-action-failed", "reason", err.message())
+                            s.image_gen.set_status_message(.None)
+                            s.image_gen.set_error_message(.Some(move msg))
+                        }
+                    }
+                }
+            }
+            .Err(reason) => {
+                if desk.overlay == .Some(.ImageGen) {
+                    let msg = desk.say_about("media-jobs-action-failed", "reason", reason)
+                    s.image_gen.set_status_message(.None)
+                    s.image_gen.set_error_message(.Some(move msg))
+                }
+            }
+        }
+        return
+    }
+
+    if tag == TAG_START_IMAGE_GEN {
+        match result {
+            .Ok(body) => {
+                let decoded = try decode_media_job_envelope(body)
+                match move decoded {
+                    .Ok((resp_dir, job)) => {
+                        if desk.is_open(resp_dir) && desk.is_open(job.project_dir) {
+                            s.jobs.upsert_job(move job)
+                            s.image_gen.set_error_message(.None)
+                            s.image_gen.set_status_message(.Some(desk.say("image-gen-started-notice")))
+                        }
+                    }
+                    .Err(err) => {
+                        if desk.overlay == .Some(.ImageGen) {
+                            let msg = desk.say_about("media-jobs-action-failed", "reason", err.message())
+                            s.image_gen.set_status_message(.None)
+                            s.image_gen.set_error_message(.Some(move msg))
+                        }
+                    }
+                }
+            }
+            .Err(reason) => {
+                if desk.overlay == .Some(.ImageGen) {
+                    let msg = desk.say_about("media-jobs-action-failed", "reason", reason)
+                    s.image_gen.set_status_message(.None)
+                    s.image_gen.set_error_message(.Some(move msg))
+                }
+            }
+        }
+        return
+    }
+
+    if tag == TAG_START_VIDEO_GEN {
+        match result {
+            .Ok(body) => {
+                let decoded = try decode_media_job_envelope(body)
+                match move decoded {
+                    .Ok((resp_dir, job)) => {
+                        if desk.is_open(resp_dir) && desk.is_open(job.project_dir) {
+                            let args = zonda.i18n.Args.new()
+                            args.text("jobId", job.job_id)
+                            let notice = desk.say_with("video-gen-started-notice", args)
+                            s.video_gen.set_error_message(.None)
+                            s.video_gen.set_status_message(.Some(move notice))
+                            s.jobs.upsert_job(move job)
+                        }
+                    }
+                    .Err(err) => {
+                        if desk.overlay == .Some(.VideoGen) {
+                            let msg = desk.say_about("media-jobs-action-failed", "reason", err.message())
+                            s.video_gen.set_status_message(.None)
+                            s.video_gen.set_error_message(.Some(move msg))
+                        }
+                    }
+                }
+            }
+            .Err(reason) => {
+                if desk.overlay == .Some(.VideoGen) {
+                    let msg = desk.say_about("media-jobs-action-failed", "reason", reason)
+                    s.video_gen.set_status_message(.None)
+                    s.video_gen.set_error_message(.Some(move msg))
+                }
+            }
+        }
+        return
+    }
+
+    if tag == TAG_LIST_JOBS {
+        s.jobs_list_in_flight = false
+        match result {
+            .Ok(body) => {
+                let decoded = try zonda_ui.panels.providers.decode_media_jobs_list(body)
+                match move decoded {
+                    .Ok((resp_dir, jobs)) => {
+                        if !desk.is_open(resp_dir) { return }
+                        let has_foreign = for j in jobs {
+                            if !desk.is_open(j.project_dir) { break true }
+                        } else {
+                            false
+                        }
+                        if !has_foreign { s.jobs.replace_jobs(move jobs) }
+                    }
+                    .Err(err) => {
+                        if desk.overlay == .Some(.VideoGen) {
+                            let msg = desk.say_about("media-jobs-action-failed", "reason", err.message())
+                            s.video_gen.set_status_message(.None)
+                            s.video_gen.set_error_message(.Some(move msg))
+                        }
+                    }
+                }
+            }
+            .Err(reason) => {
+                if desk.overlay == .Some(.VideoGen) {
+                    let msg = desk.say_about("media-jobs-action-failed", "reason", reason)
+                    s.video_gen.set_status_message(.None)
+                    s.video_gen.set_error_message(.Some(move msg))
+                }
+            }
+        }
+        return
+    }
+
+    if tag == TAG_CANCEL_JOB {
+        match result {
+            .Ok(body) => {
+                let decoded = try zonda_ui.panels.providers.decode_media_job_cancel(body)
+                match move decoded {
+                    .Ok(job) => {
+                        if desk.is_open(job.project_dir) { s.jobs.upsert_job(move job) }
+                    }
+                    .Err(err) => {
+                        if desk.overlay == .Some(.VideoGen) {
+                            let msg = desk.say_about("media-jobs-action-failed", "reason", err.message())
+                            s.video_gen.set_status_message(.None)
+                            s.video_gen.set_error_message(.Some(move msg))
+                        }
+                    }
+                }
+            }
+            .Err(reason) => {
+                if desk.overlay == .Some(.VideoGen) {
+                    let msg = desk.say_about("media-jobs-action-failed", "reason", reason)
+                    s.video_gen.set_status_message(.None)
+                    s.video_gen.set_error_message(.Some(move msg))
+                }
+            }
+        }
+        return
+    }
+
+    if tag == TAG_AUDIO_SYNTH {
+        let tracked = s.pending_audio_synth_calls.try_remove(0u64)
+        let (req_id, req_dir): (Option<u64>, str) = match tracked {
+            .Some((id, dir)) => (.Some(id), move dir)
+            .None => (.None, desk.project_dir() ?? "")
+        }
+        let parsed: Result<AudioSynthResponse, str> = match result {
+            .Ok(body) => {
+                let dec = try decode_audio_synth_response(body)
+                match move dec {
+                    .Ok(resp) => .Ok(move resp)
+                    .Err(err) => .Err(err.message())
+                }
+            }
+            .Err(reason) => .Err(reason.clone())
+        }
+        let outcome = s.audio_synth.finish(desk.project_dir(), req_dir, req_id, parsed)
+        match move outcome {
+            .Completed { result: synth_res, .. } => {
+                let notice = desk.say_about("audio-synth-completed-notice", "path", synth_res.relative_path)
+                s.audio_synth.set_notice(.Some(move notice))
+                out.ask(.Say(""))
+                if desk.is_connected() && desk.mirror is .Some(_) {
+                    request_media_jobs(mut s, desk, mut out)
+                }
+            }
+            .Failed { reason, .. } => {
+                let msg = desk.say_about("audio-synth-failed-notice", "reason", reason)
+                s.audio_synth.set_error(.Some(msg.clone()))
+                out.ask(.Say(msg))
+            }
+            .StaleDropped => {}
+        }
+        return
+    }
+
+    if tag == TAG_MATTE_SEGMENT {
+        s.matte_start_in_flight = false
+        match result {
+            .Ok(body) => {
+                let decoded = try decode_media_job_envelope(body)
+                match move decoded {
+                    .Ok((resp_dir, job)) => {
+                        if desk.is_open(resp_dir) && desk.is_open(job.project_dir) {
+                            s.jobs.upsert_job(move job)
+                        }
+                    }
+                    .Err(err) => out.ask(.Say(desk.say_about("media-jobs-action-failed", "reason", err.message())))
+                }
+            }
+            .Err(reason) => out.ask(.Say(desk.say_about("media-jobs-action-failed", "reason", reason)))
+        }
+    }
+}
