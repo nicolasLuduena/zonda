@@ -1,0 +1,608 @@
+namespace zonda.chats
+
+/// Validates a chat thread identifier so it can never contain path separators, relative segments,
+/// leading dots/dashes, NUL bytes, or unsafe characters.
+pub fn validate_thread_id(thread_id: str) -> str fails { zonda.acp.AcpError } {
+    if thread_id.len() == 0u64 {
+        fail zonda.acp.AcpError.InvalidThreadId {
+            thread_id: thread_id.clone(),
+            reason: "thread ID cannot be empty",
+        }
+    }
+    if thread_id.len() > zonda.acp.DEFAULT_MAX_THREAD_ID_BYTES {
+        fail zonda.acp.AcpError.InvalidThreadId {
+            thread_id: thread_id.clone(),
+            reason: "thread ID exceeds maximum allowed length (64 bytes)",
+        }
+    }
+    let bytes: [u8] = thread_id
+    for i in 0..bytes.len {
+        if bytes[i] == 0u8 {
+            fail zonda.acp.AcpError.InvalidThreadId {
+                thread_id: thread_id.clone(),
+                reason: "thread ID cannot contain NUL bytes",
+            }
+        }
+    }
+    if thread_id.contains("/") || thread_id.contains("\\") || thread_id.contains("..") {
+        fail zonda.acp.AcpError.InvalidThreadId {
+            thread_id: thread_id.clone(),
+            reason: "thread ID cannot contain path separators or traversal segments",
+        }
+    }
+    let first: u8 = bytes[0]
+    if !is_ascii_alnum(first) {
+        fail zonda.acp.AcpError.InvalidThreadId {
+            thread_id: thread_id.clone(),
+            reason: "thread ID must start with an ASCII letter or digit",
+        }
+    }
+    for i in 1..bytes.len {
+        let b: u8 = bytes[i]
+        if !(is_ascii_alnum(b) || b == '-' || b == '_') {
+            fail zonda.acp.AcpError.InvalidThreadId {
+                thread_id: thread_id.clone(),
+                reason: "thread ID may contain only ASCII letters, digits, '-' and '_'",
+            }
+        }
+    }
+    thread_id.clone()
+}
+
+priv fn is_ascii_alnum(b: u8) -> bool {
+    (b >= 'a' && b <= 'z') || (b >= 'A' && b <= 'Z') || (b >= '0' && b <= '9')
+}
+
+/// Generates a random, path-safe thread identifier (`chat-<16 hex chars>`).
+pub fn generate_thread_id() -> str needs { std.sys.Random } fails { zonda.acp.AcpError } {
+    let raw: Vec<u8> = try { std.sys.Random.bytes(8u64)? } catch {
+        std.os.Errno { .. } => fail zonda.acp.AcpError.RandomFailure { reason: "cryptographic random generator failed" },
+    }
+    "chat-${std.enc.hex_str(raw.view_of())}"
+}
+
+/// A failed path child check, converted to the Rust error shape.
+priv fn io_error_from(path: str, e: std.sys.IoError) -> zonda.acp.AcpError {
+    let std.sys.IoError { kind, .. } = e
+    zonda.acp.AcpError.Io {
+        path: path.clone(),
+        kind: io_kind_name(kind),
+        reason: std.sys.IoKind.message(kind),
+    }
+}
+
+priv fn io_kind_name(kind: std.sys.IoKind) -> str {
+    match kind {
+        .NotFound => "NotFound",
+        .Denied => "PermissionDenied",
+        .Exists => "AlreadyExists",
+        .NotDir => "NotADirectory",
+        .IsDir => "IsADirectory",
+        .Invalid => "InvalidInput",
+        .Other { .. } => "Other",
+        .NotEmpty => "DirectoryNotEmpty",
+        .TimedOut => "TimedOut",
+        .BrokenPipe => "BrokenPipe",
+        .UnexpectedEof => "UnexpectedEof",
+        .WouldBlock => "WouldBlock",
+    }
+}
+
+/// Verifies that an existing child entry inside `root_canonical` does not escape `root_canonical`
+/// via symlinks. Returns `.None` when the child does not yet exist.
+priv fn verify_existing_child_within_root(root_canonical: str, child_name: str) -> Option<str> needs { std.sys.Fs } fails { zonda.acp.AcpError } {
+    let candidate: str = std.path.join(root_canonical, child_name)
+    let found = try { std.sys.Fs.stat(candidate)?; true } catch {
+        std.sys.IoError { kind, .. } if kind is .NotFound => false,
+        e => fail io_error_from(candidate, e),
+    }
+    if !found { return .None }
+    let canonical = try { std.sys.Fs.resolve(candidate)? } catch {
+        std.sys.IoError { kind, .. } if kind is .NotFound => fail zonda.acp.AcpError.PathTraversal { path: candidate },
+        e => fail io_error_from(candidate, e),
+    }
+    if !path_within(canonical, root_canonical) {
+        fail zonda.acp.AcpError.PathTraversal { path: candidate }
+    }
+    .Some(canonical)
+}
+
+priv fn path_within(path: str, root: str) -> bool {
+    if path == root { return true }
+    if root == "/" { return path.starts_with("/") }
+    path.starts_with("${root}/")
+}
+
+priv fn is_dir(path: str) -> bool needs { std.sys.Fs } {
+    let st = try { std.sys.Fs.stat(path)? } catch { std.sys.IoError { .. } => return false }
+    st.kind is std.sys.FileKind.Dir
+}
+
+priv fn is_file(path: str) -> bool needs { std.sys.Fs } {
+    let st = try { std.sys.Fs.stat(path)? } catch { std.sys.IoError { .. } => return false }
+    st.kind is std.sys.FileKind.File
+}
+
+/// Reads a file from disk while enforcing `max_bytes` prior to full allocation.
+priv fn read_bounded_file(path: str, max_bytes: u64) -> Vec<u8> needs { std.sys.Fs } fails { zonda.acp.AcpError } {
+    let st: std.sys.Stat = try { std.sys.Fs.stat(path)? } catch {
+        e => fail io_error_from(path, e),
+    }
+    if !(st.kind is std.sys.FileKind.File) {
+        fail zonda.acp.AcpError.NotAFile { path: path.clone() }
+    }
+    if st.len > max_bytes {
+        fail zonda.acp.AcpError.FileTooLarge { actual: st.len, max: max_bytes }
+    }
+    let bytes: Vec<u8> = try { std.sys.Fs.read(path)? } catch {
+        e => fail io_error_from(path, e),
+    }
+    if bytes.len() > max_bytes {
+        fail zonda.acp.AcpError.FileTooLarge { actual: bytes.len(), max: max_bytes }
+    }
+    bytes
+}
+
+/// Truncates `s` to at most `max_chars` Unicode scalar values, matching Rust's `.chars().take(n)`.
+priv fn truncate_chars(s: str, max_chars: u64) -> str {
+    let end: u64 = s.len()
+    let count: u64 = 0u64
+    for (i, _c) in s.char_indices() {
+        if count == max_chars {
+            end = i
+            break
+        }
+        count += 1u64
+    }
+    "${s[0..end]}"
+}
+
+/// Canonical, traversal-hardened, bounded JSON store for `<project>/.zonda/chats/`.
+pub struct ChatStore {
+    canonical_project_dir: str
+    limits: zonda.acp.ChatParseLimits
+}
+
+/// Opens a `ChatStore` for `project_dir` using default resource limits.
+pub fn ChatStore.new(project_dir: str) -> ChatStore needs { std.sys.Fs } fails { zonda.acp.AcpError } {
+    ChatStore.with_limits(project_dir, zonda.acp.ChatParseLimits.default())?
+}
+
+/// Opens a `ChatStore` for `project_dir` with explicit pre-decode resource limits.
+pub fn ChatStore.with_limits(project_dir: str, limits: zonda.acp.ChatParseLimits) -> ChatStore needs { std.sys.Fs } fails { zonda.acp.AcpError } {
+    let _ = zonda.acp.validate_no_traversal(project_dir)?
+    let canonical = try { std.sys.Fs.resolve(project_dir)? } catch {
+        e => fail io_error_from(project_dir, e),
+    }
+    let st = try { std.sys.Fs.stat(canonical)? } catch {
+        e => fail io_error_from(project_dir, e),
+    }
+    if !(st.kind is std.sys.FileKind.Dir) {
+        fail zonda.acp.AcpError.NotADirectory { path: canonical }
+    }
+    ChatStore { canonical_project_dir: canonical, limits }
+}
+
+/// Returns `<canonical_project_dir>/.zonda/chats`.
+pub fn ChatStore.chats_dir(s: ChatStore) -> str {
+    let internals: str = std.path.join(s.canonical_project_dir, INTERNALS_DIR_NAME)
+    std.path.join(internals, CHATS_DIR_NAME)
+}
+
+/// Validates `thread_id` and returns its canonical target file path under `.zonda/chats/`,
+/// verifying that neither `.zonda`, `.zonda/chats`, nor the thread file escapes the project
+/// root via symlinks.
+pub fn ChatStore.thread_path(s: ChatStore, thread_id: str) -> str needs { std.sys.Fs } fails { zonda.acp.AcpError } {
+    let _ = validate_thread_id(thread_id)?
+    let file_name: str = "${thread_id}.json"
+    let internals_opt: Option<str> = verify_existing_child_within_root(s.canonical_project_dir, INTERNALS_DIR_NAME)?
+    let internals: str = match internals_opt {
+        .Some(internals) => internals,
+        .None => return std.path.join(s.chats_dir(), file_name),
+    }
+    if !is_dir(internals) {
+        fail zonda.acp.AcpError.NotADirectory { path: internals }
+    }
+    let chats_opt: Option<str> = verify_existing_child_within_root(internals, CHATS_DIR_NAME)?
+    let chats_dir: str = match chats_opt {
+        .Some(chats_dir) => chats_dir,
+        .None => return std.path.join(s.chats_dir(), file_name),
+    }
+    if !is_dir(chats_dir) {
+        fail zonda.acp.AcpError.NotADirectory { path: chats_dir }
+    }
+    let existing_opt: Option<str> = verify_existing_child_within_root(chats_dir, file_name)?
+    match existing_opt {
+        .Some(existing_file) => {
+            if !is_file(existing_file) {
+                fail zonda.acp.AcpError.NotAFile { path: existing_file }
+            }
+            existing_file
+        },
+        .None => std.path.join(chats_dir, file_name),
+    }
+}
+
+/// Atomically persists `thread` to `<project>/.zonda/chats/<thread.id>.json`, validating the
+/// thread ID, schema version, turn count, byte limit, and canonical symlink boundaries.
+pub fn ChatStore.save_thread(s: ChatStore, thread: ChatThread) -> str needs { std.sys.Fs } fails { zonda.acp.AcpError } {
+    let _ = validate_thread_id(thread.id)?
+    if thread.schema_version != CHAT_SCHEMA_VERSION {
+        fail zonda.acp.AcpError.UnsupportedSchemaVersion {
+            found: thread.schema_version,
+            expected: CHAT_SCHEMA_VERSION,
+        }
+    }
+    if thread.turns.len() > s.limits.max_turns {
+        fail zonda.acp.AcpError.TooManyTurns {
+            actual: thread.turns.len(),
+            max: s.limits.max_turns,
+        }
+    }
+    validate_thread_snapshot_links(thread)?
+
+    let chats_dir: str = s.ensure_chats_dir_canonical()?
+    let file_name: str = "${thread.id}.json"
+    let existing_opt: Option<str> = verify_existing_child_within_root(chats_dir, file_name)?
+    match existing_opt {
+        .Some(existing) => {
+            if !is_file(existing) {
+                fail zonda.acp.AcpError.NotAFile { path: existing }
+            }
+        },
+        .None => {}
+    }
+
+    let json: str = std.json.encode_pretty<ChatThread>(thread.clone())
+    std.text.push(mut json, "\n")
+    let bytes: [u8] = json
+    if bytes.len() > s.limits.max_bytes {
+        fail zonda.acp.AcpError.FileTooLarge {
+            actual: bytes.len(),
+            max: s.limits.max_bytes,
+        }
+    }
+
+    let target: str = std.path.join(chats_dir, file_name)
+    let write: Vec<u8> = Vec.with_capacity<u8>(bytes.len())
+    write.push_bytes(bytes)
+    try { std.sys.Fs.write_durable(target, write.view_of(), std.os.SyncMode.Stable)? } catch {
+        e => fail io_error_from(target, e),
+    }
+    target
+}
+
+/// Loads and validates `<project>/.zonda/chats/<thread_id>.json` with pre-decode byte-size,
+/// nesting-depth, and canonical symlink checks.
+pub fn ChatStore.load_thread(s: ChatStore, thread_id: str) -> ChatThread needs { std.sys.Fs } fails { zonda.acp.AcpError } {
+    let _ = validate_thread_id(thread_id)?
+    let path: str = s.thread_path(thread_id)?
+    let exists = try { std.sys.Fs.stat(path)?; true } catch {
+        std.sys.IoError { kind, .. } if kind is .NotFound => false,
+        e => fail io_error_from(path, e),
+    }
+    if !exists {
+        fail zonda.acp.AcpError.ThreadNotFound { thread_id: thread_id.clone() }
+    }
+
+    let bytes: Vec<u8> = read_bounded_file(path, s.limits.max_bytes)?
+    zonda.acp.validate_json_depth(bytes.view_of(), s.limits.max_depth)?
+    let raw: [u8] = bytes.view_of()
+    let text = try { std.text.from_utf8_slice(raw)? } catch {
+        std.Malformed { at } => {
+            let reason: str = utf8_error_reason(raw, at)
+            fail zonda.acp.AcpError.InvalidUtf8 { valid_up_to: at, reason }
+        },
+    }
+    let thread: ChatThread = try { std.json.decode<ChatThread>(text)? } catch {
+        bad => fail zonda.acp.AcpError.MalformedJson {
+            class: zonda.acp.classify_json_error(text, bad),
+            reason: bad.format(),
+        },
+    }
+
+    if thread.schema_version != CHAT_SCHEMA_VERSION {
+        fail zonda.acp.AcpError.UnsupportedSchemaVersion {
+            found: thread.schema_version,
+            expected: CHAT_SCHEMA_VERSION,
+        }
+    }
+    if thread.id != thread_id {
+        fail zonda.acp.AcpError.ThreadIdMismatch {
+            expected: thread_id.clone(),
+            found: thread.id.clone(),
+        }
+    }
+    if thread.turns.len() > s.limits.max_turns {
+        fail zonda.acp.AcpError.TooManyTurns {
+            actual: thread.turns.len(),
+            max: s.limits.max_turns,
+        }
+    }
+    validate_thread_snapshot_links(thread)?
+    thread
+}
+
+/// Lists the persisted chat threads under `.zonda/chats/` that can be read, sorted
+/// deterministically by `updated_at` descending then `id` ascending.
+pub fn ChatStore.list_threads(s: ChatStore) -> Vec<ChatThreadSummary> needs { std.sys.Fs } fails { zonda.acp.AcpError } {
+    let scan: ChatThreadScan = s.scan_threads()?
+    scan.threads
+}
+
+/// Like `list_threads`, also naming the chat files that could not be read. One bad file never
+/// hides the other chats, and is left on disk as it is.
+pub fn ChatStore.scan_threads(s: ChatStore) -> ChatThreadScan needs { std.sys.Fs } fails { zonda.acp.AcpError } {
+    let internals_opt: Option<str> = verify_existing_child_within_root(s.canonical_project_dir, INTERNALS_DIR_NAME)?
+    let internals: str = match internals_opt {
+        .Some(internals) => internals,
+        .None => return ChatThreadScan.default(),
+    }
+    if !is_dir(internals) {
+        fail zonda.acp.AcpError.NotADirectory { path: internals }
+    }
+    let chats_opt: Option<str> = verify_existing_child_within_root(internals, CHATS_DIR_NAME)?
+    let chats_dir: str = match chats_opt {
+        .Some(chats_dir) => chats_dir,
+        .None => return ChatThreadScan.default(),
+    }
+    if !is_dir(chats_dir) {
+        fail zonda.acp.AcpError.NotADirectory { path: chats_dir }
+    }
+
+    let scan: ChatThreadScan = ChatThreadScan.default()
+    let entries = try { std.sys.Fs.list(chats_dir)? } catch {
+        e => fail io_error_from(chats_dir, e),
+    }
+    for entry in entries {
+        let name: str = entry.name.clone()
+        if name.starts_with(".") { continue }
+        if !name.ends_with(".json") { continue }
+        let stem: str = "${name[0..name.len() - 5]}"
+        let id_ok = try { let _ = validate_thread_id(stem)?; true } catch {
+            zonda.acp.AcpError.InvalidThreadId { .. } => false,
+            _ => ?,
+        }
+        if !id_ok { continue }
+
+        let loaded: Option<ChatThread> = try { Option<ChatThread>.Some(s.load_thread(stem)?) } catch {
+            // Deleted since the folder was read.
+            zonda.acp.AcpError.ThreadNotFound { .. } => .None,
+            // The error can quote the file, so it can be as long as that.
+            e => {
+                let reason: str = truncate_chars(e.message(), MAX_UNREADABLE_REASON_CHARS)
+                scan.unreadable.push(UnreadableChat { id: stem.clone(), reason })
+                .None
+            },
+        }
+        match loaded {
+            .Some(thread) => scan.threads.push(thread.summary()),
+            .None => {}
+        }
+    }
+
+    scan.threads.sort_by(|a: ChatThreadSummary, b: ChatThreadSummary| -> std.Ordering {
+        let by_updated: std.Ordering = std.text.cmp(b.updated_at, a.updated_at)
+        if by_updated is .Equal { std.text.cmp(a.id, b.id) } else { by_updated }
+    })
+    scan.unreadable.sort_by(|a: UnreadableChat, b: UnreadableChat| -> std.Ordering {
+        std.text.cmp(a.id, b.id)
+    })
+    scan.more_unreadable = if scan.unreadable.len() > MAX_UNREADABLE_CHATS {
+        scan.unreadable.len() - MAX_UNREADABLE_CHATS
+    } else {
+        0u64
+    }
+    scan.unreadable.truncate(MAX_UNREADABLE_CHATS)
+    scan
+}
+
+/// Deletes a persisted chat thread file inside `.zonda/chats/`. Returns `true` if removed,
+/// `false` if not found.
+pub fn ChatStore.delete_thread(s: ChatStore, thread_id: str) -> bool needs { std.sys.Fs } fails { zonda.acp.AcpError } {
+    let _ = validate_thread_id(thread_id)?
+    let path: str = s.thread_path(thread_id)?
+    try {
+        std.sys.Fs.remove(path)?
+        true
+    } catch {
+        std.sys.IoError { kind, .. } if kind is .NotFound => false,
+        e => fail io_error_from(path, e),
+    }
+}
+
+priv fn ChatStore.ensure_chats_dir_canonical(s: ChatStore) -> str needs { std.sys.Fs } fails { zonda.acp.AcpError } {
+    let internals_opt: Option<str> = verify_existing_child_within_root(s.canonical_project_dir, INTERNALS_DIR_NAME)?
+    let internals: str = match internals_opt {
+        .Some(dir) => {
+            if !is_dir(dir) {
+                fail zonda.acp.AcpError.NotADirectory { path: dir }
+            }
+            dir
+        },
+        .None => {
+            let target: str = std.path.join(s.canonical_project_dir, INTERNALS_DIR_NAME)
+            try { std.sys.Fs.create_dir_mode(target, 511u32)? } catch {
+                e => fail io_error_from(target, e),
+            }
+            let verified: Option<str> = verify_existing_child_within_root(s.canonical_project_dir, INTERNALS_DIR_NAME)?
+            match verified {
+                .Some(dir) => dir,
+                .None => fail zonda.acp.AcpError.PathTraversal { path: target },
+            }
+        },
+    }
+
+    let chats_opt: Option<str> = verify_existing_child_within_root(internals, CHATS_DIR_NAME)?
+    let chats: str = match chats_opt {
+        .Some(dir) => {
+            if !is_dir(dir) {
+                fail zonda.acp.AcpError.NotADirectory { path: dir }
+            }
+            dir
+        },
+        .None => {
+            let target: str = std.path.join(internals, CHATS_DIR_NAME)
+            try { std.sys.Fs.create_dir_mode(target, 511u32)? } catch {
+                e => fail io_error_from(target, e),
+            }
+            let verified: Option<str> = verify_existing_child_within_root(internals, CHATS_DIR_NAME)?
+            match verified {
+                .Some(dir) => dir,
+                .None => fail zonda.acp.AcpError.PathTraversal { path: target },
+            }
+        },
+    }
+    chats
+}
+priv fn validate_thread_snapshot_links(thread: ChatThread) fails { zonda.acp.AcpError } {
+    for turn in thread.turns {
+        match turn.snapshot_link {
+            .Some(link) => validate_turn_snapshot_link(link, turn.turn_id)?,
+            .None => {}
+        }
+    }
+}
+
+priv fn validate_turn_snapshot_link(link: TurnSnapshotLink, turn_id: str) fails { zonda.acp.AcpError } {
+    match snapshot_id_error(link.pre_snapshot_id) {
+        .Some(reason) => {
+            let e: zonda.acp.AcpError = rejected_snapshot_link("snapshot_id", reason, turn_id)
+            fail e
+        },
+        .None => {}
+    }
+    match snapshot_id_error(link.post_snapshot_id) {
+        .Some(reason) => {
+            let e: zonda.acp.AcpError = rejected_snapshot_link("snapshot_id", reason, turn_id)
+            fail e
+        },
+        .None => {}
+    }
+    if link.pre_snapshot_id == link.post_snapshot_id {
+        let e: zonda.acp.AcpError = rejected_snapshot_link(
+            "post_snapshot_id",
+            "pre_snapshot_id and post_snapshot_id must be distinct",
+            turn_id,
+        )
+        fail e
+    }
+    if link.post_revision <= link.pre_revision {
+        let e: zonda.acp.AcpError = rejected_snapshot_link(
+            "post_revision",
+            "post_revision must be strictly greater than pre_revision",
+            turn_id,
+        )
+        fail e
+    }
+}
+
+priv fn rejected_snapshot_link(field: str, reason: str, turn_id: str) -> zonda.acp.AcpError {
+    zonda.acp.AcpError.HostRejected {
+        reason: "invalid snapshot_link on chat turn `$turn_id`: invalid protocol field `$field`: $reason",
+    }
+}
+
+priv fn snapshot_id_error(snapshot_id: str) -> Option<str> {
+    if snapshot_id.len() == 0u64 {
+        return .Some("snapshot_id cannot be empty")
+    }
+    if snapshot_id.len() > 64u64 {
+        return .Some("snapshot_id exceeds maximum length (64 bytes)")
+    }
+    let bytes: [u8] = snapshot_id
+    for i in 0..bytes.len {
+        if bytes[i] == 0u8 {
+            return .Some("snapshot_id cannot contain NUL bytes")
+        }
+    }
+    if snapshot_id.contains("/") || snapshot_id.contains("\\") || snapshot_id.contains("..") {
+        return .Some("snapshot_id cannot contain path separators or traversal segments")
+    }
+    let first: u8 = bytes[0]
+    if !is_ascii_alnum(first) {
+        return .Some("snapshot_id must start with an ASCII letter or digit")
+    }
+    for i in 1..bytes.len {
+        let b: u8 = bytes[i]
+        if !(is_ascii_alnum(b) || b == '-' || b == '_') {
+            return .Some("snapshot_id may contain only ASCII letters, digits, '-' and '_'")
+        }
+    }
+    .None
+}
+
+/// Rust's `std::str::Utf8Error` Display text for an invalid slice at `valid_up_to`.
+priv fn utf8_error_reason(bytes: [u8], valid_up_to: u64) -> str {
+    if valid_up_to >= bytes.len() {
+        return "incomplete utf-8 byte sequence from index $valid_up_to"
+    }
+    let b0: u8 = bytes[valid_up_to]
+    let remaining: u64 = bytes.len() - valid_up_to
+    if b0 >= 0xC2u8 && b0 <= 0xDFu8 {
+        if remaining < 2u64 {
+            return "incomplete utf-8 byte sequence from index $valid_up_to"
+        }
+        if !is_cont(bytes[valid_up_to + 1]) {
+            return "invalid utf-8 sequence of 1 bytes from index $valid_up_to"
+        }
+        return "invalid utf-8 sequence of 1 bytes from index $valid_up_to"
+    }
+    if b0 >= 0xE0u8 && b0 <= 0xEFu8 {
+        if remaining < 2u64 {
+            return "incomplete utf-8 byte sequence from index $valid_up_to"
+        }
+        let b1: u8 = bytes[valid_up_to + 1]
+        let b1_ok: bool = if b0 == 0xE0u8 {
+            b1 >= 0xA0u8 && b1 <= 0xBFu8
+        } else if b0 == 0xEDu8 {
+            b1 >= 0x80u8 && b1 <= 0x9Fu8
+        } else {
+            is_cont(b1)
+        }
+        if !b1_ok {
+            return "invalid utf-8 sequence of 1 bytes from index $valid_up_to"
+        }
+        if remaining < 3u64 {
+            return "incomplete utf-8 byte sequence from index $valid_up_to"
+        }
+        if !is_cont(bytes[valid_up_to + 2]) {
+            return "invalid utf-8 sequence of 2 bytes from index $valid_up_to"
+        }
+        return "invalid utf-8 sequence of 1 bytes from index $valid_up_to"
+    }
+    if b0 >= 0xF0u8 && b0 <= 0xF4u8 {
+        if remaining < 2u64 {
+            return "incomplete utf-8 byte sequence from index $valid_up_to"
+        }
+        let b1: u8 = bytes[valid_up_to + 1]
+        let b1_ok: bool = if b0 == 0xF0u8 {
+            b1 >= 0x90u8 && b1 <= 0xBFu8
+        } else if b0 == 0xF4u8 {
+            b1 >= 0x80u8 && b1 <= 0x8Fu8
+        } else {
+            is_cont(b1)
+        }
+        if !b1_ok {
+            return "invalid utf-8 sequence of 1 bytes from index $valid_up_to"
+        }
+        if remaining < 3u64 {
+            return "incomplete utf-8 byte sequence from index $valid_up_to"
+        }
+        if !is_cont(bytes[valid_up_to + 2]) {
+            return "invalid utf-8 sequence of 2 bytes from index $valid_up_to"
+        }
+        if remaining < 4u64 {
+            return "incomplete utf-8 byte sequence from index $valid_up_to"
+        }
+        if !is_cont(bytes[valid_up_to + 3]) {
+            return "invalid utf-8 sequence of 3 bytes from index $valid_up_to"
+        }
+        return "invalid utf-8 sequence of 1 bytes from index $valid_up_to"
+    }
+    "invalid utf-8 sequence of 1 bytes from index $valid_up_to"
+}
+
+priv fn is_cont(b: u8) -> bool {
+    b >= 0x80u8 && b <= 0xBFu8
+}

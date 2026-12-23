@@ -1,0 +1,571 @@
+namespace zonda.chats
+
+/// Subdirectory name under `<project>/.zonda/` storing persisted ACP chat threads.
+pub const CHATS_DIR_NAME: str = "chats"
+
+/// Internals directory name inside a Zonda Project root.
+const INTERNALS_DIR_NAME: str = ".zonda"
+
+/// Schema version for persisted `.zonda/chats/<thread-id>.json` files.
+pub const CHAT_SCHEMA_VERSION: u32 = 1
+
+const MAX_UNREADABLE_REASON_CHARS: u64 = 300
+
+/// How many unreadable chats `ChatStore.scan_threads` describes. It only counts the others.
+const MAX_UNREADABLE_CHATS: u64 = 100
+
+/// Supported external ACP agent harness profiles (`zonda-acp`'s `AgentProfileKind`).
+@derive(Copy, Eq, Show, std.Json)
+pub enum AgentProfileKind {
+    @std.Json(rename: "claude-code")
+    ClaudeCode
+    @std.Json(rename: "gemini-cli")
+    GeminiCli
+    @std.Json(rename: "codex")
+    Codex
+    @std.Json(rename: "opencode")
+    OpenCode
+    @std.Json(rename: "mock")
+    Mock
+}
+
+/// Where a chat attachment originated inside Zonda.
+@derive(Copy, Eq, Hash, Show, std.Json)
+@std.Json(rename_all: "snake_case")
+pub enum AttachmentSourceKind {
+    LocalFile
+    ProjectSmartMedia
+    ProjectCopyDoc
+}
+
+/// Which ACP prompt content block was produced for an attachment.
+@derive(Copy, Eq, Hash, Show, std.Json)
+@std.Json(rename_all: "snake_case")
+pub enum AttachmentBlockKind {
+    Image
+    Audio
+    Resource
+    ResourceLink
+}
+
+/// Persisted metadata for one attachment sent with a chat turn. Never contains base64 data.
+@derive(Eq, Show, std.Json)
+@std.Json(deny_unknown_fields)
+pub struct ChatAttachmentRecord {
+    pub name: str
+    pub mime_type: str
+    pub size_bytes: u64
+    pub source_kind: AttachmentSourceKind
+    pub block_kind: AttachmentBlockKind
+    @std.Json(omit_empty: true) pub asset_id: Option<str> = .None
+    @std.Json(omit_empty: true) pub doc_id: Option<str> = .None
+    @std.Json(omit_empty: true) pub display_path: Option<str> = .None
+}
+
+/// Links a mutating AI agent turn in `.zonda/chats/` to its immutable pre-turn and post-turn
+/// `.zonda/history.db` Time Travel Snapshots and revision span (`zonda-proto`'s
+/// `TurnSnapshotLink`).
+@derive(Eq, Show, std.Json)
+@std.Json(deny_unknown_fields)
+pub struct TurnSnapshotLink {
+    pub pre_snapshot_id: str
+    pub post_snapshot_id: str
+    pub pre_revision: u64
+    pub post_revision: u64
+}
+
+/// Sorted sets of added, modified, and removed identifiers for one domain entity kind.
+@derive(Eq, Show, std.Json)
+@std.Json(deny_unknown_fields)
+pub struct EntityDiffIds {
+    @std.Json(omit_empty: true) pub added: Vec<str> = []
+    @std.Json(omit_empty: true) pub modified: Vec<str> = []
+    @std.Json(omit_empty: true) pub removed: Vec<str> = []
+}
+
+pub fn EntityDiffIds.default() -> EntityDiffIds {
+    EntityDiffIds { added: [], modified: [], removed: [] }
+}
+
+pub fn EntityDiffIds.is_empty(e: EntityDiffIds) -> bool {
+    e.added.is_empty() && e.modified.is_empty() && e.removed.is_empty()
+}
+
+/// Deterministic structural summary of what changed between a turn's pre-turn and post-turn
+/// Time Travel Snapshots across Deliverables, Layers, Clips, Variables, and Copy Docs.
+@derive(Eq, Show)
+pub struct TurnDiffSummary {
+    pub deliverables: EntityDiffIds
+    pub layers: EntityDiffIds
+    pub clips: EntityDiffIds
+    pub variables: EntityDiffIds
+    pub copy_docs: EntityDiffIds
+}
+
+pub fn TurnDiffSummary.default() -> TurnDiffSummary {
+    TurnDiffSummary {
+        deliverables: EntityDiffIds {},
+        layers: EntityDiffIds {},
+        clips: EntityDiffIds {},
+        variables: EntityDiffIds {},
+        copy_docs: EntityDiffIds {},
+    }
+}
+
+pub fn TurnDiffSummary.is_empty(s: TurnDiffSummary) -> bool {
+    s.deliverables.is_empty()
+        && s.layers.is_empty()
+        && s.clips.is_empty()
+        && s.variables.is_empty()
+        && s.copy_docs.is_empty()
+}
+
+@derive(Eq, std.Json)
+@std.Json(deny_unknown_fields)
+priv struct TurnDiffSummaryOut {
+    @std.Json(omit_empty: true) deliverables: Option<EntityDiffIds> = .None
+    @std.Json(omit_empty: true) layers: Option<EntityDiffIds> = .None
+    @std.Json(omit_empty: true) clips: Option<EntityDiffIds> = .None
+    @std.Json(omit_empty: true) variables: Option<EntityDiffIds> = .None
+    @std.Json(omit_empty: true) copy_docs: Option<EntityDiffIds> = .None
+}
+
+@derive(Eq, std.Json)
+@std.Json(deny_unknown_fields)
+priv struct TurnDiffSummaryIn {
+    deliverables: EntityDiffIds = EntityDiffIds {}
+    layers: EntityDiffIds = EntityDiffIds {}
+    clips: EntityDiffIds = EntityDiffIds {}
+    variables: EntityDiffIds = EntityDiffIds {}
+    copy_docs: EntityDiffIds = EntityDiffIds {}
+}
+
+priv fn TurnDiffSummary.out(s: TurnDiffSummary) -> TurnDiffSummaryOut {
+    TurnDiffSummaryOut {
+        deliverables: if s.deliverables.is_empty() { .None } else { .Some(s.deliverables.clone()) },
+        layers: if s.layers.is_empty() { .None } else { .Some(s.layers.clone()) },
+        clips: if s.clips.is_empty() { .None } else { .Some(s.clips.clone()) },
+        variables: if s.variables.is_empty() { .None } else { .Some(s.variables.clone()) },
+        copy_docs: if s.copy_docs.is_empty() { .None } else { .Some(s.copy_docs.clone()) },
+    }
+}
+
+impl std.Json for TurnDiffSummary {
+    fn to_json(x: Self, mut out: [u8], mut at: u64) {
+        std.Json.to_json(x.out(), mut out, mut at)
+    }
+
+    fn from_json(bytes: [u8], mut at: u64) -> TurnDiffSummary fails { std.json.Bad } {
+        let w: TurnDiffSummaryIn = std.Json.from_json<TurnDiffSummaryIn>(bytes, mut at)?
+        TurnDiffSummary {
+            deliverables: w.deliverables.clone(),
+            layers: w.layers.clone(),
+            clips: w.clips.clone(),
+            variables: w.variables.clone(),
+            copy_docs: w.copy_docs.clone(),
+        }
+    }
+
+    fn from_json_at(bytes: [u8], mut at: u64, depth: u64) -> TurnDiffSummary fails { std.json.Bad } {
+        let w: TurnDiffSummaryIn = std.Json.from_json_at<TurnDiffSummaryIn>(bytes, mut at, depth)?
+        TurnDiffSummary {
+            deliverables: w.deliverables.clone(),
+            layers: w.layers.clone(),
+            clips: w.clips.clone(),
+            variables: w.variables.clone(),
+            copy_docs: w.copy_docs.clone(),
+        }
+    }
+
+    fn absent() -> TurnDiffSummary fails { std.json.Bad } {
+        fail std.json.Bad { at: 0u64, field: .None, expected: "TurnDiffSummary", found: .Missing }
+    }
+}
+
+/// Persisted record of a tool-call step within a `ChatTurn`.
+@derive(Eq)
+pub struct ToolCallRecord {
+    pub tool_call_id: str
+    pub title: str
+    pub kind: Option<str> = .None
+    pub status: zonda.acp.ToolCallStatus
+    pub raw_input: Option<std.json.Value> = .None
+    pub raw_output: Option<std.json.Value> = .None
+    /// How many bytes of the turn's `assistant_text` came before this step was first reported.
+    /// `None` in threads saved by v0.3.0 and earlier, which did not record it.
+    pub text_offset: Option<u64> = .None
+}
+
+/// A raw JSON value with Rust `serde_json::Value` semantics: object keys deduplicated and sorted
+/// (BTreeMap) and numbers normalized, matching `serde_json::to_string_pretty` byte for byte.
+@derive(Eq)
+priv struct CanonicalJsonValue {
+    value: std.json.Value
+}
+
+impl std.Json for CanonicalJsonValue {
+    fn to_json(x: Self, mut out: [u8], mut at: u64) {
+        let raw: str = zonda.acp.encode_json_value_canonical(x.value)
+        try {
+            std.json.put_raw(mut out, mut at, raw)?
+        } catch {
+            std.json.Bad { .. } => std.json.put(mut out, mut at, "null"),
+        }
+    }
+
+    fn from_json(bytes: [u8], mut at: u64) -> CanonicalJsonValue fails { std.json.Bad } {
+        std.Json.from_json_at<CanonicalJsonValue>(bytes, mut at, 0u64)?
+    }
+
+    fn from_json_at(bytes: [u8], mut at: u64, depth: u64) -> CanonicalJsonValue fails { std.json.Bad } {
+        let v: std.json.Value = std.Json.from_json_at<std.json.Value>(bytes, mut at, depth)?
+        let canonical: str = zonda.acp.encode_json_value_canonical(v)
+        CanonicalJsonValue { value: std.json.Value.parse(canonical)? }
+    }
+
+    fn absent() -> CanonicalJsonValue fails { std.json.Bad } {
+        CanonicalJsonValue { value: .Null }
+    }
+}
+
+@derive(Eq, std.Json)
+@std.Json(deny_unknown_fields)
+priv struct ToolCallRecordWire {
+    tool_call_id: str
+    title: str
+    kind: Option<str> = .None
+    status: zonda.acp.ToolCallStatus
+    raw_input: Option<CanonicalJsonValue> = .None
+    raw_output: Option<CanonicalJsonValue> = .None
+    @std.Json(omit_empty: true) text_offset: Option<u64> = .None
+}
+
+priv fn ToolCallRecord.to_wire(t: ToolCallRecord) -> ToolCallRecordWire {
+    ToolCallRecordWire {
+        tool_call_id: t.tool_call_id.clone(),
+        title: t.title.clone(),
+        kind: t.kind.clone(),
+        status: t.status,
+        raw_input: match t.raw_input.clone() {
+            .Some(v) => .Some(CanonicalJsonValue { value: v }),
+            .None => .None,
+        },
+        raw_output: match t.raw_output.clone() {
+            .Some(v) => .Some(CanonicalJsonValue { value: v }),
+            .None => .None,
+        },
+        text_offset: t.text_offset,
+    }
+}
+
+priv fn ToolCallRecord.from_wire(w: ToolCallRecordWire) -> ToolCallRecord {
+    ToolCallRecord {
+        tool_call_id: w.tool_call_id.clone(),
+        title: w.title.clone(),
+        kind: w.kind.clone(),
+        status: w.status,
+        raw_input: match w.raw_input.clone() {
+            .Some(v) => .Some(v.value.clone()),
+            .None => .None,
+        },
+        raw_output: match w.raw_output.clone() {
+            .Some(v) => .Some(v.value.clone()),
+            .None => .None,
+        },
+        text_offset: w.text_offset,
+    }
+}
+
+impl std.Json for ToolCallRecord {
+    fn to_json(x: Self, mut out: [u8], mut at: u64) {
+        std.Json.to_json(x.to_wire(), mut out, mut at)
+    }
+
+    fn from_json(bytes: [u8], mut at: u64) -> ToolCallRecord fails { std.json.Bad } {
+        let w: ToolCallRecordWire = std.Json.from_json<ToolCallRecordWire>(bytes, mut at)?
+        ToolCallRecord.from_wire(w)
+    }
+
+    fn from_json_at(bytes: [u8], mut at: u64, depth: u64) -> ToolCallRecord fails { std.json.Bad } {
+        let w: ToolCallRecordWire = std.Json.from_json_at<ToolCallRecordWire>(bytes, mut at, depth)?
+        ToolCallRecord.from_wire(w)
+    }
+
+    fn absent() -> ToolCallRecord fails { std.json.Bad } {
+        fail std.json.Bad { at: 0u64, field: .None, expected: "ToolCallRecord", found: .Missing }
+    }
+}
+
+/// Persisted record of one prompt/response turn inside a `ChatThread`.
+@derive(Eq, std.Json)
+@std.Json(deny_unknown_fields)
+pub struct ChatTurn {
+    pub turn_id: str
+    pub turn_index: u64
+    pub prompt: str
+    pub assistant_text: str
+    pub thought_text: Option<str> = .None
+    pub steps: Vec<ToolCallRecord> = []
+    @std.Json(omit_empty: true) pub attachments: Vec<ChatAttachmentRecord> = []
+    pub status: zonda.acp.TurnStatus
+    pub stop_reason: Option<zonda.acp.StopReason> = .None
+    pub error: Option<str> = .None
+    pub started_at: str
+    pub completed_at: Option<str> = .None
+    @std.Json(omit_empty: true) pub snapshot_link: Option<TurnSnapshotLink> = .None
+    @std.Json(omit_empty: true) pub diff_summary: Option<TurnDiffSummary> = .None
+}
+
+/// Fail-closed JSON form of `FallbackPermissionPolicy`: any missing, malformed, or unrecognized
+/// value becomes `Ask`, matching Rust's custom `Deserialize`.
+@derive(Copy, Eq)
+pub struct FallbackPolicyJson {
+    pub value: zonda.acp.FallbackPermissionPolicy = .Ask
+}
+
+impl std.Json for FallbackPolicyJson {
+    fn to_json(x: Self, mut out: [u8], mut at: u64) {
+        if x.value is .AutoApprove {
+            std.json.put(mut out, mut at, "\"auto_approve\"")
+        } else {
+            std.json.put(mut out, mut at, "\"ask\"")
+        }
+    }
+
+    fn from_json(bytes: [u8], mut at: u64) -> FallbackPolicyJson fails { std.json.Bad } {
+        std.Json.from_json_at<FallbackPolicyJson>(bytes, mut at, 0u64)?
+    }
+
+    fn from_json_at(bytes: [u8], mut at: u64, depth: u64) -> FallbackPolicyJson fails { std.json.Bad } {
+        let v: std.json.Value = std.Json.from_json_at<std.json.Value>(bytes, mut at, depth)?
+        FallbackPolicyJson { value: zonda.acp.FallbackPermissionPolicy.decode_json_value(v) }
+    }
+
+    fn absent() -> FallbackPolicyJson fails { std.json.Bad } {
+        FallbackPolicyJson { value: .Ask }
+    }
+}
+
+/// Persisted per-thread composer preferences for model, effort, mode, and fallback permissions.
+@derive(Eq, Show)
+pub struct ChatThreadPreferences {
+    pub model_id: Option<str> = .None
+    pub effort_id: Option<str> = .None
+    pub mode_id: Option<str> = .None
+    pub fallback_permission_policy: zonda.acp.FallbackPermissionPolicy = .Ask
+}
+
+pub fn ChatThreadPreferences.default() -> ChatThreadPreferences {
+    ChatThreadPreferences { model_id: .None, effort_id: .None, mode_id: .None, fallback_permission_policy: .Ask }
+}
+
+pub fn ChatThreadPreferences.is_default(p: ChatThreadPreferences) -> bool {
+    (p.model_id is .None)
+        && (p.effort_id is .None)
+        && (p.mode_id is .None)
+        && (p.fallback_permission_policy is .Ask)
+}
+
+@derive(Eq, std.Json)
+@std.Json(deny_unknown_fields)
+priv struct ChatThreadPreferencesWire {
+    @std.Json(omit_empty: true) model_id: Option<str> = .None
+    @std.Json(omit_empty: true) effort_id: Option<str> = .None
+    @std.Json(omit_empty: true) mode_id: Option<str> = .None
+    fallback_permission_policy: FallbackPolicyJson = FallbackPolicyJson {}
+}
+
+priv fn ChatThreadPreferences.to_wire(p: ChatThreadPreferences) -> ChatThreadPreferencesWire {
+    ChatThreadPreferencesWire {
+        model_id: p.model_id.clone(),
+        effort_id: p.effort_id.clone(),
+        mode_id: p.mode_id.clone(),
+        fallback_permission_policy: FallbackPolicyJson { value: p.fallback_permission_policy },
+    }
+}
+
+priv fn ChatThreadPreferences.from_wire(w: ChatThreadPreferencesWire) -> ChatThreadPreferences {
+    ChatThreadPreferences {
+        model_id: w.model_id.clone(),
+        effort_id: w.effort_id.clone(),
+        mode_id: w.mode_id.clone(),
+        fallback_permission_policy: w.fallback_permission_policy.value,
+    }
+}
+
+impl std.Json for ChatThreadPreferences {
+    fn to_json(x: Self, mut out: [u8], mut at: u64) {
+        std.Json.to_json(x.to_wire(), mut out, mut at)
+    }
+
+    fn from_json(bytes: [u8], mut at: u64) -> ChatThreadPreferences fails { std.json.Bad } {
+        let w: ChatThreadPreferencesWire = std.Json.from_json<ChatThreadPreferencesWire>(bytes, mut at)?
+        ChatThreadPreferences.from_wire(w)
+    }
+
+    fn from_json_at(bytes: [u8], mut at: u64, depth: u64) -> ChatThreadPreferences fails { std.json.Bad } {
+        let w: ChatThreadPreferencesWire = std.Json.from_json_at<ChatThreadPreferencesWire>(bytes, mut at, depth)?
+        ChatThreadPreferences.from_wire(w)
+    }
+
+    fn absent() -> ChatThreadPreferences fails { std.json.Bad } {
+        ChatThreadPreferences {}
+    }
+}
+
+/// Persisted project-scoped ACP chat thread stored at `<project>/.zonda/chats/<id>.json`.
+@derive(Eq)
+pub struct ChatThread {
+    pub schema_version: u32
+    pub id: str
+    pub project_dir: str
+    pub profile: AgentProfileKind
+    pub title: Option<str> = .None
+    pub preferences: ChatThreadPreferences = ChatThreadPreferences {}
+    pub created_at: str
+    pub updated_at: str
+    pub turns: Vec<ChatTurn> = []
+}
+
+@derive(Eq, std.Json)
+@std.Json(deny_unknown_fields)
+priv struct ChatThreadOut {
+    schema_version: u32
+    id: str
+    project_dir: str
+    profile: AgentProfileKind
+    title: Option<str> = .None
+    @std.Json(omit_empty: true) preferences: Option<ChatThreadPreferencesWire> = .None
+    created_at: str
+    updated_at: str
+    turns: Vec<ChatTurn> = []
+}
+
+@derive(Eq, std.Json)
+@std.Json(deny_unknown_fields)
+priv struct ChatThreadIn {
+    schema_version: u32
+    id: str
+    project_dir: str
+    profile: AgentProfileKind
+    title: Option<str> = .None
+    preferences: ChatThreadPreferences = ChatThreadPreferences {}
+    created_at: str
+    updated_at: str
+    turns: Vec<ChatTurn> = []
+}
+
+priv fn ChatThread.to_out(t: ChatThread) -> ChatThreadOut {
+    ChatThreadOut {
+        schema_version: t.schema_version,
+        id: t.id.clone(),
+        project_dir: t.project_dir.clone(),
+        profile: t.profile,
+        title: t.title.clone(),
+        preferences: if t.preferences.is_default() { .None } else { .Some(t.preferences.to_wire()) },
+        created_at: t.created_at.clone(),
+        updated_at: t.updated_at.clone(),
+        turns: t.turns.clone(),
+    }
+}
+
+priv fn ChatThread.from_in(w: ChatThreadIn) -> ChatThread {
+    ChatThread {
+        schema_version: w.schema_version,
+        id: w.id.clone(),
+        project_dir: w.project_dir.clone(),
+        profile: w.profile,
+        title: w.title.clone(),
+        preferences: w.preferences.clone(),
+        created_at: w.created_at.clone(),
+        updated_at: w.updated_at.clone(),
+        turns: w.turns.clone(),
+    }
+}
+
+impl std.Json for ChatThread {
+    fn to_json(x: Self, mut out: [u8], mut at: u64) {
+        std.Json.to_json(x.to_out(), mut out, mut at)
+    }
+
+    fn from_json(bytes: [u8], mut at: u64) -> ChatThread fails { std.json.Bad } {
+        let w: ChatThreadIn = std.Json.from_json<ChatThreadIn>(bytes, mut at)?
+        ChatThread.from_in(w)
+    }
+
+    fn from_json_at(bytes: [u8], mut at: u64, depth: u64) -> ChatThread fails { std.json.Bad } {
+        let w: ChatThreadIn = std.Json.from_json_at<ChatThreadIn>(bytes, mut at, depth)?
+        ChatThread.from_in(w)
+    }
+
+    fn absent() -> ChatThread fails { std.json.Bad } {
+        fail std.json.Bad { at: 0u64, field: .None, expected: "ChatThread", found: .Missing }
+    }
+}
+
+/// Lightweight summary returned when listing persisted threads under `.zonda/chats/`.
+@derive(Eq, Show, std.Json)
+@std.Json(deny_unknown_fields)
+pub struct ChatThreadSummary {
+    pub id: str
+    pub profile: AgentProfileKind
+    pub title: Option<str> = .None
+    pub turn_count: u64
+    pub created_at: str
+    pub updated_at: str
+}
+
+/// A chat file under `.zonda/chats/` that exists but could not be read as a `ChatThread`.
+@derive(Eq, Show, std.Json)
+@std.Json(deny_unknown_fields)
+pub struct UnreadableChat {
+    /// The file's name without `.json`.
+    pub id: str
+    pub reason: str
+}
+
+/// Everything `ChatStore.scan_threads` found under `.zonda/chats/`.
+@derive(Eq, Show)
+pub struct ChatThreadScan {
+    pub threads: Vec<ChatThreadSummary>
+    pub unreadable: Vec<UnreadableChat>
+    /// How many unreadable chats there are besides those in `unreadable`.
+    pub more_unreadable: u64
+}
+
+pub fn ChatThreadScan.default() -> ChatThreadScan {
+    ChatThreadScan { threads: [], unreadable: [], more_unreadable: 0 }
+}
+
+/// Creates a new validated empty `ChatThread`.
+pub fn ChatThread.new(
+    id: str,
+    project_dir: str,
+    profile: AgentProfileKind,
+    title: Option<str>,
+    now_rfc3339: str,
+) -> ChatThread fails { zonda.acp.AcpError } {
+    let _ = validate_thread_id(id)?
+    ChatThread {
+        schema_version: CHAT_SCHEMA_VERSION,
+        id: id.clone(),
+        project_dir: project_dir.clone(),
+        profile,
+        title: title.clone(),
+        preferences: ChatThreadPreferences {},
+        created_at: now_rfc3339.clone(),
+        updated_at: now_rfc3339.clone(),
+        turns: [],
+    }
+}
+
+pub fn ChatThread.summary(t: ChatThread) -> ChatThreadSummary {
+    ChatThreadSummary {
+        id: t.id.clone(),
+        profile: t.profile,
+        title: t.title.clone(),
+        turn_count: t.turns.len(),
+        created_at: t.created_at.clone(),
+        updated_at: t.updated_at.clone(),
+    }
+}
