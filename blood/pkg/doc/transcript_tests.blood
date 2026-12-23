@@ -263,6 +263,109 @@ test "transcript decoders reject unknown duplicate fields and lone surrogates" {
 }
 
 test "transcript asset digest is lowercase sha256" {
-    assert transcript_sha256_bytes(std.bytes.of_str("")) == "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855"
-    assert transcript_sha256_bytes(std.bytes.of_str("abc")) == "ba7816bf8f01cfea414140de5dae2223b00361a396177a9cb410ff61f20015ad"
+    assert sha256_bytes(std.bytes.of_str("")) == "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855"
+    assert sha256_bytes(std.bytes.of_str("abc")) == "ba7816bf8f01cfea414140de5dae2223b00361a396177a9cb410ff61f20015ad"
+}
+
+test "transcript asset persistence rejects dangling symlinks and missing project dir" {
+    provide { std.sys.Host } {
+        let td = std.test.TempDir.new_in("/tmp", "zonda_tr_links")?
+        defer std.test.TempDir.close_quiet(move td)
+
+        // 1. Dangling symlink at the target file inside assets/transcripts/.
+        let proj = "${td.path()}/proj"
+        std.sys.Fs.create_dir_mode(proj, 511u32)?
+        std.sys.Fs.create_dir_mode("$proj/assets", 511u32)?
+        std.sys.Fs.create_dir_mode("$proj/assets/transcripts", 511u32)?
+        let dangling = "$proj/assets/transcripts/dangling.json"
+        std.sys.Fs.symlink("$proj/assets/transcripts/missing.json", dangling)?
+        let load_err = try load_transcript_asset(proj, "assets/transcripts/dangling.json")
+        assert load_err is .Err(.PathTraversal { path }) && path == dangling
+        let doc = sample_transcript("tr-dangling", "en")
+        let save_err = try save_transcript_asset(proj, doc, .Some("dangling.json"))
+        assert save_err is .Err(.PathTraversal { path }) && path == dangling
+
+        // 2. Dangling assets symlink.
+        let proj_assets = "${td.path()}/proj-assets"
+        std.sys.Fs.create_dir_mode(proj_assets, 511u32)?
+        std.sys.Fs.symlink("${td.path()}/missing-assets", "$proj_assets/assets")?
+        let load_assets_err = try load_transcript_asset(proj_assets, "assets/transcripts/tr-1.json")
+        assert load_assets_err is .Err(.PathTraversal { path }) && path == "$proj_assets/assets"
+        let doc2 = sample_transcript("tr-assets", "en")
+        let save_assets_err = try save_transcript_asset(proj_assets, doc2, .None)
+        assert save_assets_err is .Err(.PathTraversal { path }) && path == "$proj_assets/assets"
+
+        // 3. Dangling assets/transcripts symlink.
+        let proj_tx = "${td.path()}/proj-transcripts"
+        std.sys.Fs.create_dir_mode(proj_tx, 511u32)?
+        std.sys.Fs.create_dir_mode("$proj_tx/assets", 511u32)?
+        std.sys.Fs.symlink("${td.path()}/missing-transcripts", "$proj_tx/assets/transcripts")?
+        let load_tx_err = try load_transcript_asset(proj_tx, "assets/transcripts/tr-1.json")
+        assert load_tx_err is .Err(.PathTraversal { path }) && path == "$proj_tx/assets/transcripts"
+        let doc3 = sample_transcript("tr-tx", "en")
+        let save_tx_err = try save_transcript_asset(proj_tx, doc3, .None)
+        assert save_tx_err is .Err(.PathTraversal { path }) && path == "$proj_tx/assets/transcripts"
+
+        // 4. Missing project directory reports Io NotFound (not NotADirectory).
+        let missing = "${td.path()}/missing-project"
+        let load_missing = try load_transcript_asset(missing, "assets/transcripts/tr-1.json")
+        assert load_missing is .Err(.Io { path, kind, .. }) && path == missing && kind == "NotFound"
+        let doc4 = sample_transcript("tr-missing", "en")
+        let save_missing = try save_transcript_asset(missing, doc4, .None)
+        assert save_missing is .Err(.Io { path, kind, .. }) && path == missing && kind == "NotFound"
+    }
+}
+
+test "load_transcript_asset rejects a writerless FIFO without blocking" {
+    provide { std.sys.Host } {
+        let td = std.test.TempDir.new_in("/tmp", "zonda_tr_fifo")?
+        defer std.test.TempDir.close_quiet(move td)
+        let proj = "${td.path()}/proj"
+        std.sys.Fs.create_dir_mode(proj, 511u32)?
+        std.sys.Fs.create_dir_mode("$proj/assets", 511u32)?
+        std.sys.Fs.create_dir_mode("$proj/assets/transcripts", 511u32)?
+        let fifo = "$proj/assets/transcripts/pipe.json"
+        let cmd = std.sys.command("/usr/bin/mkfifo")
+        std.sys.arg(mut cmd, fifo)
+        let ran = std.sys.Process.run_status(cmd)?
+        assert ran.status is std.sys.Exit.Code { code: 0 }
+        let err = try load_transcript_asset(proj, "assets/transcripts/pipe.json")
+        assert err is .Err(.InvalidField { field: "transcript.asset_path", .. })
+    }
+}
+
+test "save_transcript_asset lowercases only ASCII extensions and preserves unicode names" {
+    provide { std.sys.Host } {
+        let td = std.test.TempDir.new_in("/tmp", "zonda_tr_unicode")?
+        defer std.test.TempDir.close_quiet(move td)
+        let proj = "${td.path()}/proj"
+        std.sys.Fs.create_dir_mode(proj, 511u32)?
+        assert validate_relative_transcript_asset_path("assets/transcripts/niño.JSON")? == "assets/transcripts/niño.JSON"
+        let doc = sample_transcript("tr-niño", "es")
+        let asset = save_transcript_asset(proj, doc, .Some("niño.JSON"))?
+        assert asset.asset_path == "assets/transcripts/niño.JSON"
+        let written = "$proj/assets/transcripts/niño.JSON"
+        let wrong = "$proj/assets/transcripts/niño.JSON.json"
+        assert std.sys.Fs.exists(written)?
+        assert !std.sys.Fs.exists(wrong)?
+        let loaded = load_transcript_asset(proj, asset.asset_path)?
+        assert loaded == doc
+    }
+}
+
+test "save_transcript_asset accepts a 255-byte json filename" {
+    provide { std.sys.Host } {
+        let td = std.test.TempDir.new_in("/tmp", "zonda_tr_name_max")?
+        defer std.test.TempDir.close_quiet(move td)
+        let proj = "${td.path()}/proj"
+        std.sys.Fs.create_dir_mode(proj, 511u32)?
+        let doc = sample_transcript("tr-max-name", "en")
+        let name = "${"a".repeat(250)}.json"
+        assert name.len() == 255
+        let asset = save_transcript_asset(proj, doc, .Some(name.clone()))?
+        assert asset.asset_path == "assets/transcripts/$name"
+        assert std.sys.Fs.exists("$proj/assets/transcripts/$name")?
+        let loaded = load_transcript_asset(proj, asset.asset_path)?
+        assert loaded == doc
+    }
 }
