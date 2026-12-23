@@ -5,59 +5,52 @@ priv const SIDECAR_JOURNAL: str = "history.db-journal";
 priv const SIDECAR_WAL: str = "history.db-wal";
 priv const SIDECAR_SHM: str = "history.db-shm";
 
-priv fn map_io_error(path: str, e: std.sys.IoError) -> SnapshotError {
-    let kind_str = std.text.show(e.kind)
-    SnapshotError.Io {
-        path: path.clone(),
-        kind: kind_str.clone(),
-        detail: "${kind_str} at ${e.path}",
+priv fn io_kind_name(kind: std.sys.IoKind) -> str {
+    match kind {
+        .NotFound => "NotFound",
+        .Denied => "PermissionDenied",
+        .Exists => "AlreadyExists",
+        .NotDir => "NotADirectory",
+        .IsDir => "IsADirectory",
+        .Invalid => "InvalidInput",
+        .Other { code } => {
+            if code == std.os.ELOOP {
+                "FilesystemLoop"
+            } else if code == std.os.ENAMETOOLONG {
+                "InvalidFilename"
+            } else if code == std.os.EROFS {
+                "ReadOnlyFilesystem"
+            } else {
+                "Other"
+            }
+        },
+        .NotEmpty => "DirectoryNotEmpty",
+        .TimedOut => "TimedOut",
+        .BrokenPipe => "BrokenPipe",
+        .UnexpectedEof => "UnexpectedEof",
+        .WouldBlock => "WouldBlock",
     }
 }
 
-/// Checks whether `canonical` is equal to `root_canonical` or strictly beneath it on a path
-/// component boundary (equivalent to Rust's `Path::starts_with(root_canonical)`).
-priv fn path_within_root(canonical: str, root_canonical: str) -> bool {
-    if canonical == root_canonical {
-        return true
-    }
-    let flavor = std.path.host_flavor()
-    std.path.is_under_in(flavor, canonical, root_canonical)
+priv fn map_io_error(path: str, e: std.sys.IoError) -> SnapshotError {
+    SnapshotError.Doc(zonda.doc.DocError.Io {
+        path: path.clone(),
+        kind: io_kind_name(e.kind),
+        detail: e.kind.message(),
+    })
 }
 
 /// Verifies that an existing child entry inside `root_canonical` does not escape `root_canonical`
-/// via symlinks. If the child does not yet exist, returns `.None`.
-/// Matches `zonda_doc::verify_existing_child_within_root`.
+/// via symlinks (including dangling in-root symlinks). If the child does not yet exist, returns `.None`.
+/// Delegates directly to `zonda.doc.verify_existing_child_within_root`.
 pub fn verify_existing_child_within_root(
     root_canonical: str,
     child_name: str,
 ) -> Option<str> needs { std.sys.Fs } fails { SnapshotError } {
-    let flavor = std.path.host_flavor()
-    let candidate = std.path.join_in(flavor, root_canonical, child_name)
-    let lstat_res = try std.sys.Fs.lstat(candidate)
-    match lstat_res {
-        .Ok(_) => {
-            let resolved_res = try std.path.resolve(candidate)
-            match resolved_res {
-                .Ok(canonical) => {
-                    if !path_within_root(canonical, root_canonical) {
-                        fail SnapshotError.PathTraversal { path: candidate }
-                    }
-                    .Some(canonical)
-                }
-                .Err(e) => {
-                    if e.kind is .NotFound {
-                        fail SnapshotError.PathTraversal { path: candidate }
-                    }
-                    fail map_io_error(candidate, e)
-                }
-            }
-        }
-        .Err(e) => {
-            if e.kind is .NotFound {
-                return .None
-            }
-            fail map_io_error(candidate, e)
-        }
+    try {
+        zonda.doc.verify_existing_child_within_root(root_canonical, child_name)?
+    } catch {
+        de => fail SnapshotError.Doc(de)
     }
 }
 
@@ -68,14 +61,14 @@ pub fn verified_internals_dir(
 ) -> str needs { std.sys.Fs } fails { SnapshotError } {
     let flavor = std.path.host_flavor()
     let root = try {
-        std.path.resolve(canonical_project_dir)?
+        zonda.doc.canonicalize_existing(canonical_project_dir)?
     } catch {
-        e => fail map_io_error(canonical_project_dir, e)
+        de => fail SnapshotError.Doc(de)
     }
     let .Some(internals_dir) = verify_existing_child_within_root(root, INTERNALS_DIR_NAME)? else {
-        fail SnapshotError.NotADirectory {
+        fail SnapshotError.Doc(zonda.doc.DocError.NotADirectory {
             path: std.path.join_in(flavor, root, INTERNALS_DIR_NAME),
-        }
+        })
     }
     let st = try {
         std.sys.Fs.lstat(internals_dir)?
@@ -83,14 +76,15 @@ pub fn verified_internals_dir(
         e => fail map_io_error(internals_dir, e)
     }
     if !(st.kind is .Dir) {
-        fail SnapshotError.NotADirectory { path: internals_dir }
+        fail SnapshotError.Doc(zonda.doc.DocError.NotADirectory { path: internals_dir })
     }
     internals_dir
 }
 
 /// Verifies `<project>/.zonda/`, all SQLite sidecar files (`history.db-journal`, `history.db-wal`,
-/// `history.db-shm`), and `history.db` itself against symlink escapes and non-regular file types.
-/// Matches `crates/zonda-engine/src/snapshots.rs::verified_db_path`.
+/// `history.db-shm`), and `history.db` itself against symlink escapes, dangling links, and non-regular
+/// file types. Matches `crates/zonda-engine/src/snapshots.rs::verified_db_path` without TOCTOU false
+/// positives when a concurrent writer unlinks a regular `-journal` file between `lstat` and `stat`.
 pub fn verified_db_path(
     canonical_project_dir: str,
     must_exist: bool,
@@ -99,42 +93,80 @@ pub fn verified_db_path(
     let internals_dir = verified_internals_dir(canonical_project_dir)?
 
     for sidecar in [SIDECAR_JOURNAL, SIDECAR_WAL, SIDECAR_SHM] {
-        let maybe_sidecar = verify_existing_child_within_root(internals_dir, sidecar)?
-        if maybe_sidecar is .Some(existing) {
-            let st = try {
-                std.sys.Fs.lstat(existing)?
-            } catch {
-                e => fail map_io_error(existing, e)
-            }
-            if !(st.kind is .File) {
-                fail SnapshotError.CorruptSnapshot {
-                    reason: "history.db SQLite sidecar is not a regular file",
+        let candidate = std.path.join_in(flavor, internals_dir, sidecar)
+        let lstat_res = try std.sys.Fs.lstat(candidate)
+        match lstat_res {
+            .Err(e) => {
+                if !(e.kind is .NotFound) {
+                    fail map_io_error(candidate, e)
                 }
-            }
+            },
+            .Ok(st) => {
+                if st.kind is .File {
+                    // Regular file directly inside canonical `internals_dir`: cannot escape root.
+                    ()
+                } else if st.kind is .Symlink {
+                    let maybe_sidecar = verify_existing_child_within_root(internals_dir, sidecar)?
+                    if maybe_sidecar is .Some(existing) {
+                        let tst = try {
+                            std.sys.Fs.lstat(existing)?
+                        } catch {
+                            e => fail map_io_error(existing, e)
+                        }
+                        if !(tst.kind is .File) {
+                            fail SnapshotError.CorruptSnapshot {
+                                reason: "history.db SQLite sidecar is not a regular file",
+                            }
+                        }
+                    }
+                } else {
+                    fail SnapshotError.CorruptSnapshot {
+                        reason: "history.db SQLite sidecar is not a regular file",
+                    }
+                }
+            },
         }
     }
 
-    let maybe_db = verify_existing_child_within_root(internals_dir, HISTORY_DB_FILE_NAME)?
-    match maybe_db {
-        .Some(existing) => {
-            let st = try {
-                std.sys.Fs.lstat(existing)?
-            } catch {
-                e => fail map_io_error(existing, e)
+    let db_candidate = std.path.join_in(flavor, internals_dir, HISTORY_DB_FILE_NAME)
+    let db_lstat = try std.sys.Fs.lstat(db_candidate)
+    match db_lstat {
+        .Err(e) => {
+            if e.kind is .NotFound {
+                if must_exist { return .None }
+                return .Some(db_candidate)
             }
-            if !(st.kind is .File) {
-                fail SnapshotError.CorruptSnapshot {
-                    reason: "history.db is not a regular file",
+            fail map_io_error(db_candidate, e)
+        },
+        .Ok(st) => {
+            if st.kind is .File {
+                return .Some(db_candidate)
+            }
+            if st.kind is .Symlink {
+                let maybe_db = verify_existing_child_within_root(internals_dir, HISTORY_DB_FILE_NAME)?
+                match maybe_db {
+                    .Some(existing) => {
+                        let tst = try {
+                            std.sys.Fs.lstat(existing)?
+                        } catch {
+                            e => fail map_io_error(existing, e)
+                        }
+                        if !(tst.kind is .File) {
+                            fail SnapshotError.CorruptSnapshot {
+                                reason: "history.db is not a regular file",
+                            }
+                        }
+                        return .Some(existing)
+                    },
+                    .None => {
+                        if must_exist { return .None }
+                        return .Some(db_candidate)
+                    },
                 }
             }
-            .Some(existing)
-        }
-        .None => {
-            if must_exist {
-                .None
-            } else {
-                .Some(std.path.join_in(flavor, internals_dir, HISTORY_DB_FILE_NAME))
+            fail SnapshotError.CorruptSnapshot {
+                reason: "history.db is not a regular file",
             }
-        }
+        },
     }
 }
