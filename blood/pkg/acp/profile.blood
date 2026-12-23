@@ -1,14 +1,8 @@
 namespace zonda.acp
 
-/// Role tag attached to injected session-context text blocks inside ACP `session/prompt` params.
-pub const SESSION_CONTEXT_PROMPT_ROLE: str = "session_context"
-
-/// Value substituted for secret fields in redacted diagnostics.
-pub const CLIENT_REDACTED_VALUE: str = "[REDACTED]"
-
 /// Supported external ACP agent harness profiles.
 /// Ported from `crates/zonda-acp/src/profile.rs`.
-@derive(Copy, Eq, Hash, Show)
+@derive(Copy, Eq, Hash)
 pub enum AgentProfileKind {
     ClaudeCode
     GeminiCli
@@ -27,6 +21,12 @@ pub fn AgentProfileKind.as_str(k: AgentProfileKind) -> str {
     }
 }
 
+impl std.Show for AgentProfileKind {
+    fn show(k: AgentProfileKind, mut s: str) {
+        s.push(AgentProfileKind.as_str(k))
+    }
+}
+
 pub fn AgentProfileKind.parse(s: str) -> AgentProfileKind fails { AcpError } {
     match s {
         "claude-code" => .ClaudeCode,
@@ -41,19 +41,13 @@ pub fn AgentProfileKind.parse(s: str) -> AgentProfileKind fails { AcpError } {
     }
 }
 
+/// JSON wire encoding of `AgentProfileKind` matching serde's kebab-case wire names.
 pub fn AgentProfileKind.encode_json(k: AgentProfileKind) -> str {
     std.json.encode(k.as_str())
 }
 
 pub fn AgentProfileKind.decode_json(text: str) -> AgentProfileKind fails { AcpError } {
-    let parsed = try std.json.Value.parse(text)
-    let v = match parsed {
-        .Ok(val) => val,
-        .Err(bad) => fail AcpError.MalformedJson {
-            class: classify_json_error(text, bad),
-            reason: bad.format(),
-        },
-    }
+    let v = parse_json_strict(text)?
     let .Some(s) = v.as_str() else {
         fail AcpError.MalformedJson { class: "json Data", reason: "expected string for AgentProfileKind" }
     }
@@ -88,67 +82,98 @@ pub fn AgentProfile.custom(kind: AgentProfileKind, program: str, move args: Vec<
     }
 }
 
-/// Returns the default OS argv profile for a supported ACP agent harness, looking on `PATH`.
+/// Returns the default OS argv profile for a supported ACP agent harness, looking only on `PATH`.
 pub fn AgentProfile.for_kind(kind: AgentProfileKind) -> AgentProfile needs { std.sys.Env, std.sys.Fs, std.sys.Process } fails { AcpError } {
-    match kind {
-        .Mock => {
-            let program = find_mock_acp_binary()?
-            AgentProfile {
-                kind,
-                program,
-                args: [],
-                env: Map.new(),
-                limits: AcpLimits.default(),
-            }
-        },
-        .ClaudeCode => {
-            let chosen = if find_program_on_path("claude-agent-acp").is_some() {
-                "claude-agent-acp"
-            } else if find_program_on_path("claude-code-acp").is_some() {
-                "claude-code-acp"
-            } else {
-                "claude-agent-acp"
-            }
-            AgentProfile {
-                kind,
-                program: chosen,
-                args: [],
-                env: Map.new(),
-                limits: AcpLimits.default(),
-            }
-        },
-        .GeminiCli => AgentProfile {
+    AgentProfile.for_kind_in(kind, .None)?
+}
+
+/// Returns the default OS argv profile for a supported ACP agent harness. The release Zonda
+/// installed under `agents_dir` wins; otherwise the first launch candidate found on `PATH` is
+/// used, and when none is installed the first candidate is returned.
+pub fn AgentProfile.for_kind_in(
+    kind: AgentProfileKind,
+    agents_dir: Option<str>,
+) -> AgentProfile needs { std.sys.Env, std.sys.Fs, std.sys.Process } fails { AcpError } {
+    if kind is .Mock {
+        let program = find_mock_acp_binary()?
+        return AgentProfile {
             kind,
-            program: "gemini",
-            args: ["--acp"],
-            env: Map.new(),
-            limits: AcpLimits.default(),
-        },
-        .Codex => AgentProfile {
-            kind,
-            program: "codex-acp",
+            program,
             args: [],
             env: Map.new(),
             limits: AcpLimits.default(),
-        },
-        .OpenCode => AgentProfile {
+        }
+    }
+    let managed_program: Option<str> = match agents_dir {
+        .Some(dir) => managed_agent_program(dir, kind),
+        .None => .None,
+    }
+    if managed_program is .Some(program) {
+        let package = match managed_agent_package(kind) {
+            .Some(package) => package,
+            .None => fail AcpError.InvalidProfile {
+                field: "kind",
+                reason: "no launch command is known for this agent",
+            },
+        }
+        return AgentProfile {
             kind,
-            program: "opencode",
-            args: ["acp"],
+            program,
+            args: package.args.clone(),
             env: Map.new(),
             limits: AcpLimits.default(),
-        },
+        }
+    }
+    let candidates = profile_launch_candidates(kind)
+    if candidates.len() == 0 {
+        fail AcpError.InvalidProfile {
+            field: "kind",
+            reason: "no launch command is known for this agent",
+        }
+    }
+    let chosen_index: u64 = 0
+    for i in 0..candidates.len() {
+        if find_program_on_path(candidates[i].program).is_some() {
+            chosen_index = i
+            break
+        }
+    }
+    let chosen = candidates[chosen_index]
+    AgentProfile {
+        kind,
+        program: chosen.program.clone(),
+        args: chosen.args.clone(),
+        env: Map.new(),
+        limits: AcpLimits.default(),
     }
 }
 
-/// Resolves `program` to the executable that would be launched: a path is checked as given,
-/// a bare name is looked up on `PATH`. `.None` means the agent is not installed.
-pub fn AgentProfile.locate_program(p: AgentProfile) -> Option<str> needs { std.sys.Env, std.sys.Fs } {
-    if p.program.is_empty() {
-        return .None
+/// One way to launch an agent: a program name looked up on `PATH`, and its argv.
+priv struct ProfileLaunchCandidate {
+    program: str
+    args: Vec<str>
+}
+
+/// Launch candidates for a real agent, most current first. `claude-code-acp` is the name the
+/// Claude adapter shipped under before it was renamed `claude-agent-acp`.
+priv fn profile_launch_candidates(kind: AgentProfileKind) -> Vec<ProfileLaunchCandidate> {
+    match kind {
+        .ClaudeCode => [
+            ProfileLaunchCandidate { program: "claude-agent-acp", args: [] },
+            ProfileLaunchCandidate { program: "claude-code-acp", args: [] },
+        ],
+        .GeminiCli => [ProfileLaunchCandidate { program: "gemini", args: ["--acp"] }],
+        .Codex => [ProfileLaunchCandidate { program: "codex-acp", args: [] }],
+        .OpenCode => [ProfileLaunchCandidate { program: "opencode", args: ["acp"] }],
+        .Mock => [],
     }
-    if p.program.contains("/") || p.program.contains("\\") {
-        return if is_regular_file(p.program) { .Some(p.program.clone()) } else { .None }
+}
+
+/// Resolves `program` to the executable that would be launched: a path is checked as given, a bare
+/// name is looked up on `PATH`. `.None` means the agent is not installed.
+pub fn AgentProfile.locate_program(p: AgentProfile) -> Option<str> needs { std.sys.Env, std.sys.Fs } {
+    if profile_path_component_count(p.program) > 1 || p.program.starts_with("/") {
+        return if profile_is_regular_file(p.program) { .Some(p.program.clone()) } else { .None }
     }
     find_program_on_path(p.program)
 }
@@ -161,7 +186,7 @@ pub fn AgentProfile.validate(p: AgentProfile) fails { AcpError } {
             reason: "program path cannot be empty",
         }
     }
-    if str_has_nul(p.program) {
+    if profile_has_nul(p.program) {
         fail AcpError.InvalidProfile {
             field: "program",
             reason: "program path cannot contain NUL bytes",
@@ -170,7 +195,7 @@ pub fn AgentProfile.validate(p: AgentProfile) fails { AcpError } {
     validate_no_traversal(p.program)?
 
     for arg in p.args {
-        if str_has_nul(arg) {
+        if profile_has_nul(arg) {
             fail AcpError.InvalidProfile {
                 field: "args",
                 reason: "argv entries cannot contain NUL bytes",
@@ -178,19 +203,18 @@ pub fn AgentProfile.validate(p: AgentProfile) fails { AcpError } {
         }
     }
 
-    for key in p.env.keys_view() {
-        if key.is_empty() || key.contains("=") || str_has_nul(key) {
+    for key in profile_sorted_map_keys(p.env) {
+        if key.is_empty() || key.contains("=") || profile_has_nul(key) {
             fail AcpError.InvalidProfile {
                 field: "env",
                 reason: "environment variable keys must be non-empty without '=' or NUL",
             }
         }
-        if p.env.get_view(key) is .Some(val) {
-            if str_has_nul(val) {
-                fail AcpError.InvalidProfile {
-                    field: "env",
-                    reason: "environment variable values cannot contain NUL bytes",
-                }
+        let .Some(value) = p.env.lookup(key) else { continue }
+        if profile_has_nul(value) {
+            fail AcpError.InvalidProfile {
+                field: "env",
+                reason: "environment variable values cannot contain NUL bytes",
             }
         }
     }
@@ -226,10 +250,10 @@ pub fn find_program_in_path_list(name: str, path_var: str) -> Option<str> needs 
     for dir in dirs {
         if dir.is_empty() { continue }
         let candidate = std.path.join(dir, name)
-        if is_executable_file(candidate) {
+        if profile_is_executable_file(candidate) {
             return .Some(candidate)
         }
-        if first_regular.is_none() && is_regular_file(candidate) {
+        if first_regular.is_none() && profile_is_regular_file(candidate) {
             first_regular = .Some(candidate)
         }
     }
@@ -246,73 +270,127 @@ pub fn find_program_on_path(name: str) -> Option<str> needs { std.sys.Env, std.s
 /// Locates the deterministic `zonda-mock-acp` binary via `ZONDA_MOCK_ACP_BIN`, sibling to the
 /// current executable (including `target/<profile>/` from `deps/`), or `PATH`.
 pub fn find_mock_acp_binary() -> str needs { std.sys.Env, std.sys.Fs, std.sys.Process } fails { AcpError } {
-    let exe_name = "zonda-mock-acp"
+    let exe_name = if std.os.target() is .Windows { "zonda-mock-acp.exe" } else { "zonda-mock-acp" }
     if std.sys.Env.var("ZONDA_MOCK_ACP_BIN") is .Some(explicit) && !explicit.is_empty() {
         validate_no_traversal(explicit)?
-        if is_regular_file(explicit) {
+        if profile_is_regular_file(explicit) {
             return explicit
         }
     }
-
     if (try std.sys.Process.self_path()) is .Ok(current) {
         if std.path.parent_view(current) is .Some(parent_v) {
             let parent = "$parent_v"
             let sibling = std.path.join(parent, exe_name)
-            if is_regular_file(sibling) {
+            if profile_is_regular_file(sibling) {
                 return sibling
             }
             if std.path.file_name_view(parent) is .Some(leaf) && leaf == "deps" {
                 if std.path.parent_view(parent) is .Some(profile_dir_v) {
                     let target_sibling = std.path.join("$profile_dir_v", exe_name)
-                    if is_regular_file(target_sibling) {
+                    if profile_is_regular_file(target_sibling) {
                         return target_sibling
                     }
                 }
             }
         }
     }
-
-    if find_program_on_path(exe_name) is .Some(found) {
-        return found
+    if std.sys.Env.var("PATH") is .Some(path_var) {
+        for dir in std.path.split_paths(path_var) {
+            let candidate = std.path.join(dir, exe_name)
+            if profile_is_regular_file(candidate) {
+                return candidate
+            }
+        }
     }
-
     fail AcpError.MockBinaryNotFound
 }
 
-priv fn is_executable_file(path: str) -> bool needs { std.sys.Fs } {
-    let res_opt = try std.sys.Fs.resolve(path)
-    let resolved = match move res_opt {
-        .Ok(r) => r,
+priv fn profile_is_regular_file(path: str) -> bool needs { std.sys.Fs } {
+    let resolved_res = try std.sys.Fs.resolve(path)
+    let resolved = match resolved_res {
+        .Ok(resolved_path) => resolved_path,
         .Err(_) => return false,
     }
-    let st_res = try std.sys.Fs.stat(resolved)
-    match st_res {
-        .Ok(st) => {
-            if st.kind != .File { return false }
-            st.mode == 0u16 || (st.mode & 73u16) != 0u16
+    let stat_res = try std.sys.Fs.stat(resolved)
+    match stat_res {
+        .Ok(stat) => stat.kind == .File,
+        .Err(_) => false,
+    }
+}
+
+priv fn profile_is_executable_file(path: str) -> bool needs { std.sys.Fs } {
+    let resolved_res = try std.sys.Fs.resolve(path)
+    let resolved = match resolved_res {
+        .Ok(resolved_path) => resolved_path,
+        .Err(_) => return false,
+    }
+    let stat_res = try std.sys.Fs.stat(resolved)
+    match stat_res {
+        .Ok(stat) => {
+            if stat.kind != .File { return false }
+            stat.mode == 0u16 || (stat.mode & 73u16) != 0u16
         },
         .Err(_) => false,
     }
 }
 
-priv fn is_regular_file(path: str) -> bool needs { std.sys.Fs } {
-    let res_opt = try std.sys.Fs.resolve(path)
-    let resolved = match move res_opt {
-        .Ok(r) => r,
-        .Err(_) => return false,
-    }
-    let st_res = try std.sys.Fs.stat(resolved)
-    match st_res {
-        .Ok(st) => st.kind == .File,
-        .Err(_) => false,
-    }
-}
-
-priv fn str_has_nul(s: str) -> bool {
+priv fn profile_has_nul(s: str) -> bool {
     for i in 0..s.len() {
         if s.byte(i) == 0u8 { return true }
     }
     false
+}
+
+priv fn profile_ascii_lower(s: str) -> str {
+    let out = std.bytes.Bytes.with_capacity(s.len())
+    for i in 0..s.len() {
+        let b = s.byte(i)
+        if b >= 65u8 && b <= 90u8 {
+            out.push_byte(b + 32u8)
+        } else {
+            out.push_byte(b)
+        }
+    }
+    out.into_str_lossy()
+}
+
+priv fn profile_sorted_map_keys(m: Map<str, str>) -> Vec<str> {
+    let keys: Vec<str> = []
+    for k in m.keys_view() {
+        keys.push(k.clone())
+    }
+    keys.sort()
+    keys
+}
+
+/// Rough count of `std::path::Path::components` on Unix: root plus each non-empty, non-`.`
+/// component, with a leading `.` counted once for relative paths.
+priv fn profile_path_component_count(p: str) -> u64 {
+    if p.is_empty() { return 0 }
+    let absolute = p.starts_with("/")
+    let count: u64 = if absolute { 1 } else { 0 }
+    let count_first_dot = true
+    for part in p.split("/") {
+        if part.is_empty() { continue }
+        if part == "." {
+            if !absolute && count == 0 && count_first_dot {
+                count += 1
+            }
+            continue
+        }
+        count += 1
+    }
+    count
+}
+
+/// Value substituted for secret fields in redacted diagnostics.
+pub const REDACTED_VALUE: str = "[REDACTED]"
+
+/// Standard MCP server entry passed inside ACP `session/new` (`mcpServers`).
+@derive(Eq)
+pub struct McpServerConfig {
+    pub name: str
+    pub transport: McpTransport
 }
 
 /// MCP transport variants accepted in ACP `session/new`.
@@ -329,14 +407,8 @@ pub enum McpTransport {
     }
 }
 
-/// Standard MCP server entry passed inside ACP `session/new` (`mcpServers`).
-@derive(Eq)
-pub struct McpServerConfig {
-    pub name: str
-    pub transport: McpTransport
-}
-
-/// Formats `McpTransport` with secret header and environment values redacted.
+/// Formats `McpTransport` the way its `Debug` implementation does, with secret header and
+/// environment values redacted.
 pub fn McpTransport.format_redacted(t: McpTransport) -> str {
     let out = std.bytes.Bytes.new()
     match t {
@@ -344,12 +416,12 @@ pub fn McpTransport.format_redacted(t: McpTransport) -> str {
             out.push_str("Http { url: ")
             out.push_str(std.json.encode(url))
             out.push_str(", headers: {")
-            let keys = sorted_map_keys(headers)
+            let keys = profile_sorted_map_keys(headers)
             for i in 0..keys.len() {
                 if i > 0 { out.push_str(", ") }
                 out.push_str(std.json.encode(keys[i]))
                 out.push_str(": ")
-                out.push_str(std.json.encode(CLIENT_REDACTED_VALUE))
+                out.push_str(std.json.encode(REDACTED_VALUE))
             }
             out.push_str("} }")
         },
@@ -362,17 +434,35 @@ pub fn McpTransport.format_redacted(t: McpTransport) -> str {
                 out.push_str(std.json.encode(args[i]))
             }
             out.push_str("], env: {")
-            let keys = sorted_map_keys(env)
+            let keys = profile_sorted_map_keys(env)
             for i in 0..keys.len() {
                 if i > 0 { out.push_str(", ") }
                 out.push_str(std.json.encode(keys[i]))
                 out.push_str(": ")
-                out.push_str(std.json.encode(CLIENT_REDACTED_VALUE))
+                out.push_str(std.json.encode(REDACTED_VALUE))
             }
             out.push_str("} }")
         },
     }
     out.into_str_lossy()
+}
+
+impl std.Show for McpTransport {
+    fn show(t: McpTransport, mut s: str) {
+        s.push(t.format_redacted())
+    }
+}
+
+impl std.Show for McpServerConfig {
+    fn show(cfg: McpServerConfig, mut s: str) {
+        let name_json = std.json.encode(cfg.name)
+        let redacted_transport = cfg.transport.format_redacted()
+        s.push("McpServerConfig { name: ")
+        s.push(name_json)
+        s.push(", transport: ")
+        s.push(redacted_transport)
+        s.push(" }")
+    }
 }
 
 /// Serializes `McpServerConfig` to ACP wire JSON, using the ACP `[{"name","value"}]` array
@@ -385,7 +475,7 @@ pub fn McpServerConfig.push_json(cfg: McpServerConfig, mut out: std.bytes.Bytes)
             out.push_str(",\"type\":\"http\",\"url\":")
             out.push_str(std.json.encode(url))
             out.push_str(",\"headers\":[")
-            let keys = sorted_map_keys(headers)
+            let keys = profile_sorted_map_keys(headers)
             for i in 0..keys.len() {
                 if i > 0 { out.push_byte(',') }
                 let k = keys[i]
@@ -407,7 +497,7 @@ pub fn McpServerConfig.push_json(cfg: McpServerConfig, mut out: std.bytes.Bytes)
                 out.push_str(std.json.encode(args[i]))
             }
             out.push_str("],\"env\":{")
-            let keys = sorted_map_keys(env)
+            let keys = profile_sorted_map_keys(env)
             for i in 0..keys.len() {
                 if i > 0 { out.push_byte(',') }
                 let k = keys[i]
@@ -427,10 +517,16 @@ pub fn McpServerConfig.encode_json(cfg: McpServerConfig) -> str {
     out.into_str_lossy()
 }
 
+pub fn McpServerConfig.decode_json(text: str) -> McpServerConfig fails { AcpError } {
+    let v = parse_json_strict(text)?
+    McpServerConfig.from_json_value(v)?
+}
+
 pub fn McpServerConfig.from_json_value(v: std.json.Value) -> McpServerConfig fails { AcpError } {
-    let .Object { keys, .. } = v else {
+    if !v.is_object() {
         fail AcpError.MalformedJson { class: "json Data", reason: "expected object for McpServerConfig" }
     }
+    let .Object { keys, .. } = v else { fail AcpError.MalformedJson { class: "json Data", reason: "expected object" } }
     let .Some(name_v) = v.get_view("name") else {
         fail AcpError.MalformedJson { class: "json Data", reason: "missing field `name`" }
     }
@@ -445,7 +541,7 @@ pub fn McpServerConfig.from_json_value(v: std.json.Value) -> McpServerConfig fai
     }
     match kind {
         "http" => {
-            check_mcp_keys(keys, ["name", "type", "url", "headers"])?
+            profile_check_known_keys(keys, ["name", "type", "url", "headers"])?
             let .Some(url_v) = v.get_view("url") else {
                 fail AcpError.MalformedJson { class: "json Data", reason: "missing field `url`" }
             }
@@ -460,10 +556,11 @@ pub fn McpServerConfig.from_json_value(v: std.json.Value) -> McpServerConfig fai
                 let seen_lower: Set<str> = Set.new()
                 for i in 0..hv.len() {
                     let .Some(entry) = hv.at_view(i) else { continue }
-                    let .Object { keys: hkeys, .. } = entry else {
+                    if !entry.is_object() {
                         fail AcpError.MalformedJson { class: "json Data", reason: "expected object for HTTP header" }
                     }
-                    check_mcp_keys(hkeys, ["name", "value"])?
+                    let .Object { keys: hkeys, .. } = entry else { fail AcpError.MalformedJson { class: "json Data", reason: "expected object" } }
+                    profile_check_known_keys(hkeys, ["name", "value"])?
                     let .Some(hn_v) = entry.get_view("name") else {
                         fail AcpError.MalformedJson { class: "json Data", reason: "missing header `name`" }
                     }
@@ -476,19 +573,19 @@ pub fn McpServerConfig.from_json_value(v: std.json.Value) -> McpServerConfig fai
                     let .Some(hval) = val_v.as_str() else {
                         fail AcpError.MalformedJson { class: "json Data", reason: "expected string for header `value`" }
                     }
-                    if !seen_lower.insert(ascii_lower(hn)) {
+                    if !seen_lower.insert(profile_ascii_lower(hn)) {
                         fail AcpError.MalformedJson {
                             class: "json Data",
                             reason: "duplicate HTTP header `$hn` in MCP server config",
                         }
                     }
-                    headers.insert(hn, hval)
+                    headers.insert(hn.clone(), hval.clone())
                 }
             }
-            McpServerConfig { name, transport: .Http { url, headers } }
+            McpServerConfig { name: name.clone(), transport: .Http { url: url.clone(), headers } }
         },
         "stdio" => {
-            check_mcp_keys(keys, ["name", "type", "command", "args", "env"])?
+            profile_check_known_keys(keys, ["name", "type", "command", "args", "env"])?
             let .Some(cmd_v) = v.get_view("command") else {
                 fail AcpError.MalformedJson { class: "json Data", reason: "missing field `command`" }
             }
@@ -505,38 +602,71 @@ pub fn McpServerConfig.from_json_value(v: std.json.Value) -> McpServerConfig fai
                     let .Some(s) = item.as_str() else {
                         fail AcpError.MalformedJson { class: "json Data", reason: "expected string in `args`" }
                     }
-                    args.push(s)
+                    args.push(s.clone())
                 }
             }
             let env: Map<str, str> = Map.new()
             if v.get_view("env") is .Some(ev) {
-                let .Object { keys: ekeys, values: evals } = ev else {
+                if !ev.is_object() {
                     fail AcpError.MalformedJson { class: "json Data", reason: "expected object for `env`" }
                 }
+                let .Object { keys: ekeys, values: evals } = ev else { fail AcpError.MalformedJson { class: "json Data", reason: "expected object" } }
                 let n = std.num.min<u64>(ekeys.len(), evals.len())
                 for i in 0..n {
                     let .Some(val_s) = evals.get(i).as_str() else {
                         fail AcpError.MalformedJson { class: "json Data", reason: "expected string value in `env`" }
                     }
-                    env.insert(ekeys.get(i).clone(), val_s)
+                    env.insert(ekeys.get(i).clone(), val_s.clone())
                 }
             }
-            McpServerConfig { name, transport: .Stdio { command, args, env } }
+            McpServerConfig { name: name.clone(), transport: .Stdio { command: command.clone(), args, env } }
         },
         _ => fail AcpError.MalformedJson { class: "json Data", reason: "unknown McpTransport `$kind`" },
     }
 }
 
-pub fn McpServerConfig.decode_json(text: str) -> McpServerConfig fails { AcpError } {
-    let parsed = try std.json.Value.parse(text)
-    let v = match parsed {
-        .Ok(val) => val,
-        .Err(bad) => fail AcpError.MalformedJson {
-            class: classify_json_error(text, bad),
-            reason: bad.format(),
-        },
+priv fn profile_check_known_keys(keys: buf<str>, allowed: [str]) fails { AcpError } {
+    let seen: Set<str> = Set.new()
+    for i in 0..keys.len() {
+        let k = keys.get(i)
+        let ok = for j in 0..allowed.len {
+            if k == allowed[j] { break true }
+        } else { false }
+        if !ok {
+            fail AcpError.MalformedJson { class: "json Data", reason: "unknown field `$k`" }
+        }
+        if !seen.insert(k.clone()) {
+            fail AcpError.MalformedJson { class: "json Data", reason: "duplicate field `$k`" }
+        }
     }
-    McpServerConfig.from_json_value(v)?
+}
+
+/// Rust `std::io::ErrorKind` variant name for an `IoKind`.
+pub fn acp_io_kind_name(kind: std.sys.IoKind) -> str {
+    match kind {
+        .NotFound => "NotFound",
+        .Denied => "PermissionDenied",
+        .Exists => "AlreadyExists",
+        .NotDir => "NotADirectory",
+        .IsDir => "IsADirectory",
+        .Invalid => "InvalidInput",
+        .NotEmpty => "DirectoryNotEmpty",
+        .TimedOut => "TimedOut",
+        .BrokenPipe => "BrokenPipe",
+        .UnexpectedEof => "UnexpectedEof",
+        .WouldBlock => "WouldBlock",
+        .Other { .. } => "Other",
+    }
+}
+
+/// Converts a `std.sys.IoError` into `AcpError.Io`, naming `path` when non-empty.
+pub fn acp_io_error(path: str, err: std.sys.IoError) -> AcpError {
+    let p = if path.is_empty() { err.path.clone() } else { path.clone() }
+    AcpError.Io {
+        path: p,
+        kind: acp_io_kind_name(err.kind),
+        reason: err.kind.message(),
+    }
 }
 
 /// Validates an `McpServerConfig` before passing it to an external ACP agent in `session/new`,
@@ -570,7 +700,7 @@ pub fn validate_mcp_server_config(cfg: McpServerConfig) fails { AcpError } {
                         reason: "HTTP header name is invalid",
                     }
                 }
-                if !seen_headers.insert(ascii_lower(k)) {
+                if !seen_headers.insert(profile_ascii_lower(k)) {
                     fail AcpError.InvalidProfile {
                         field: "mcp_server.headers",
                         reason: "duplicate HTTP header name",
@@ -585,7 +715,7 @@ pub fn validate_mcp_server_config(cfg: McpServerConfig) fails { AcpError } {
             }
         },
         .Stdio { command, args, env } => {
-            if command.trim().is_empty() || str_has_nul(command) || has_control_char(command) {
+            if command.trim().is_empty() || profile_has_nul(command) || has_control_char(command) {
                 fail AcpError.InvalidProfile {
                     field: "mcp_server.command",
                     reason: "stdio MCP command cannot be empty or contain control/NUL characters",
@@ -599,7 +729,7 @@ pub fn validate_mcp_server_config(cfg: McpServerConfig) fails { AcpError } {
                 }
             }
             for arg in args {
-                if str_has_nul(arg) {
+                if profile_has_nul(arg) {
                     fail AcpError.InvalidProfile {
                         field: "mcp_server.args",
                         reason: "stdio MCP args cannot contain NUL bytes",
@@ -608,10 +738,10 @@ pub fn validate_mcp_server_config(cfg: McpServerConfig) fails { AcpError } {
             }
             for k in env.keys_view() {
                 let bad_val = match env.get_view(k) {
-                    .Some(v) => str_has_nul(v),
+                    .Some(v) => profile_has_nul(v),
                     .None => false,
                 }
-                if k.is_empty() || k.contains("=") || str_has_nul(k) || bad_val {
+                if k.is_empty() || k.contains("=") || profile_has_nul(k) || bad_val {
                     fail AcpError.InvalidProfile {
                         field: "mcp_server.env",
                         reason: "stdio MCP env entries are invalid",
@@ -641,7 +771,7 @@ priv fn is_shell_interpreter(command: str) -> bool {
             base_start = i + 1
         }
     }
-    let basename = ascii_lower("${trimmed[base_start..]}")
+    let basename = profile_ascii_lower("${trimmed[base_start..]}")
     if basename == "command.com" { return true }
     let stem = strip_win_exec_suffix(basename)
 
@@ -743,7 +873,7 @@ priv fn validate_loopback_http_url(url: str) fails { AcpError } {
     } else if (try authority.find(":")) is .Ok(colon) {
         let host = "${authority[..colon]}"
         let port = "${authority[colon + 1..]}"
-        ascii_lower(host) == "localhost" && parse_nonzero_port(port)
+        profile_ascii_lower(host) == "localhost" && parse_nonzero_port(port)
     } else {
         false
     }
@@ -904,177 +1034,7 @@ priv fn has_invalid_header_name_char(s: str) -> bool {
     false
 }
 
-priv fn ascii_lower(s: str) -> str {
-    let out = std.bytes.Bytes.with_capacity(s.len())
-    for i in 0..s.len() {
-        let b = s.byte(i)
-        if b >= 'A' && b <= 'Z' {
-            out.push_byte(b + 32u8)
-        } else {
-            out.push_byte(b)
-        }
-    }
-    out.into_str_lossy()
-}
-
-priv fn sorted_map_keys(m: Map<str, str>) -> Vec<str> {
-    let keys: Vec<str> = []
-    for k in m.keys_view() {
-        keys.push(k.clone())
-    }
-    keys.sort()
-    keys
-}
-
-priv fn check_mcp_keys(keys: buf<str>, allowed: [str]) fails { AcpError } {
-    let seen: Set<str> = Set.new()
-    for i in 0..keys.len() {
-        let k = keys.get(i)
-        let ok = for j in 0..allowed.len {
-            if k == allowed[j] { break true }
-        } else { false }
-        if !ok {
-            fail AcpError.MalformedJson { class: "json Data", reason: "unknown field `$k`" }
-        }
-        if !seen.insert(k.clone()) {
-            fail AcpError.MalformedJson { class: "json Data", reason: "duplicate field `$k`" }
-        }
-    }
-}
-
-/// Outbound ACP prompt content block with exact wire serialization.
-/// Ported from `crates/zonda-acp/src/attachment.rs`.
-@derive(Eq)
-pub enum PromptContentBlock {
-    Text {
-        text: str
-    }
-    Image {
-        data_base64: str
-        mime_type: str
-        uri: Option<str> = .None
-    }
-    Audio {
-        data_base64: str
-        mime_type: str
-    }
-    Resource {
-        uri: str
-        mime_type: Option<str> = .None
-        text: str
-    }
-    ResourceLink {
-        uri: str
-        name: str
-        mime_type: Option<str> = .None
-        size: Option<u64> = .None
-        description: Option<str> = .None
-    }
-}
-
-pub fn PromptContentBlock.is_text(b: PromptContentBlock) -> bool {
-    b is .Text { .. }
-}
-
-pub fn PromptContentBlock.payload_lower_bound(b: PromptContentBlock) -> u64 {
-    match b {
-        .Text { text } => text.len(),
-        .Image { data_base64, mime_type, uri } => {
-            let uri_len = match uri { .Some(u) => u.len(), .None => 0 }
-            sat_add_u64(sat_add_u64(data_base64.len(), mime_type.len()), uri_len)
-        },
-        .Audio { data_base64, mime_type } => sat_add_u64(data_base64.len(), mime_type.len()),
-        .Resource { uri, mime_type, text } => {
-            let mt_len = match mime_type { .Some(m) => m.len(), .None => 0 }
-            sat_add_u64(sat_add_u64(uri.len(), mt_len), text.len())
-        },
-        .ResourceLink { uri, name, mime_type, description, .. } => {
-            let mt_len = match mime_type { .Some(m) => m.len(), .None => 0 }
-            let desc_len = match description { .Some(d) => d.len(), .None => 0 }
-            sat_add_u64(sat_add_u64(sat_add_u64(uri.len(), name.len()), mt_len), desc_len)
-        },
-    }
-}
-
-pub fn PromptContentBlock.push_acp_json(b: PromptContentBlock, mut out: std.bytes.Bytes) {
-    match b {
-        .Text { text } => {
-            out.push_str("{\"text\":")
-            out.push_str(std.json.encode(text))
-            out.push_str(",\"type\":\"text\"}")
-        },
-        .Image { data_base64, mime_type, uri } => {
-            out.push_str("{\"data\":")
-            out.push_str(std.json.encode(data_base64))
-            out.push_str(",\"mimeType\":")
-            out.push_str(std.json.encode(mime_type))
-            out.push_str(",\"type\":\"image\"")
-            if uri is .Some(u) {
-                out.push_str(",\"uri\":")
-                out.push_str(std.json.encode(u))
-            }
-            out.push_byte('}')
-        },
-        .Audio { data_base64, mime_type } => {
-            out.push_str("{\"data\":")
-            out.push_str(std.json.encode(data_base64))
-            out.push_str(",\"mimeType\":")
-            out.push_str(std.json.encode(mime_type))
-            out.push_str(",\"type\":\"audio\"}")
-        },
-        .Resource { uri, mime_type, text } => {
-            out.push_str("{\"resource\":{")
-            let first = true
-            if mime_type is .Some(mt) {
-                out.push_str("\"mimeType\":")
-                out.push_str(std.json.encode(mt))
-                first = false
-            }
-            if !first { out.push_byte(',') }
-            out.push_str("\"text\":")
-            out.push_str(std.json.encode(text))
-            out.push_str(",\"uri\":")
-            out.push_str(std.json.encode(uri))
-            out.push_str("},\"type\":\"resource\"}")
-        },
-        .ResourceLink { uri, name, mime_type, size, description } => {
-            out.push_byte('{')
-            let first = true
-            if description is .Some(d) {
-                out.push_str("\"description\":")
-                out.push_str(std.json.encode(d))
-                first = false
-            }
-            if mime_type is .Some(mt) {
-                if !first { out.push_byte(',') }
-                out.push_str("\"mimeType\":")
-                out.push_str(std.json.encode(mt))
-                first = false
-            }
-            if !first { out.push_byte(',') }
-            out.push_str("\"name\":")
-            out.push_str(std.json.encode(name))
-            if size is .Some(sz) {
-                out.push_str(",\"size\":")
-                out.push_u64(sz)
-            }
-            out.push_str(",\"type\":\"resource_link\",\"uri\":")
-            out.push_str(std.json.encode(uri))
-            out.push_byte('}')
-        },
-    }
-}
-
-/// Pre-rendered session context payload delivered by `AcpSession` in `session/new`
-/// (`_meta.zondaContext`) and `session/prompt` (initial turn and post-Reload refreshes).
-@derive(Eq)
-pub struct ClientSessionContext {
-    pub fingerprint: str
-    pub rendered_markdown: str
-    /// Valid JSON encoding of the structured context object placed under `_meta.zondaContext`.
-    pub meta_json: str
-}
-
+/// Saturating `u64` addition matching Rust `u64::saturating_add`.
 pub fn sat_add_u64(a: u64, b: u64) -> u64 {
     if std.u64.MAX - a < b { std.u64.MAX } else { a + b }
 }
