@@ -82,17 +82,153 @@ pub fn doc_json_read_opt_u16(mut r: JsonReader) -> Option<u16> fails { DocError 
 
 pub fn doc_json_read_opt_ticks(mut r: JsonReader) -> Option<zonda.time.Ticks> fails { DocError } {
     if doc_json_try_null(mut r)? { return .None }
-    .Some(zonda.time.Ticks.new(r.read_i64()?))
+    .Some(zonda.time.Ticks.new(doc_json_read_i64(mut r)?))
+}
+
+/// Reads a JSON integer like `serde_json` does: tokens that overflow `f64` are `Syntax`
+/// ("number out of range"), while finite floating-point tokens for an integer field are `Data`.
+pub fn doc_json_read_i64(mut r: JsonReader) -> i64 fails { DocError } {
+    r.skip_ws()
+    if r.at >= r.src.len() { fail malformed(.Eof, "EOF while parsing a number") }
+    let b = r.src.byte(r.at)
+    if b != '-' && !(b >= '0' && b <= '9') { doc_json_reject_non_number(mut r, b, "i64")? }
+    let (start, end, is_float) = doc_json_scan_number(mut r)?
+    let token = "${r.src[start..end]}"
+    if is_float {
+        doc_json_check_f64_finite(token)?
+        fail malformed(.Data, "invalid type: floating point, expected i64")
+    }
+    if token == "-0" { fail malformed(.Data, "invalid type: floating point `-0.0`, expected i64") }
+    if b == '-' {
+        let parsed = try { std.num.parse_i64(token)? } catch {
+            _ => {
+                doc_json_check_f64_finite(token)?
+                fail malformed(.Data, "invalid type: floating point, expected i64")
+            },
+        }
+        return parsed
+    }
+    let parsed = try { std.num.parse_u64(token)? } catch {
+        _ => {
+            doc_json_check_f64_finite(token)?
+            fail malformed(.Data, "invalid type: floating point, expected i64")
+        },
+    }
+    if parsed > 9_223_372_036_854_775_807u64 {
+        fail malformed(.Data, "invalid value: integer, expected i64")
+    }
+    parsed.to_i64()
+}
+
+pub fn doc_json_read_u64(mut r: JsonReader) -> u64 fails { DocError } {
+    r.skip_ws()
+    if r.at >= r.src.len() { fail malformed(.Eof, "EOF while parsing a number") }
+    let b = r.src.byte(r.at)
+    if b != '-' && !(b >= '0' && b <= '9') { doc_json_reject_non_number(mut r, b, "u64")? }
+    let (start, end, is_float) = doc_json_scan_number(mut r)?
+    let token = "${r.src[start..end]}"
+    if is_float {
+        doc_json_check_f64_finite(token)?
+        fail malformed(.Data, "invalid type: floating point, expected u64")
+    }
+    if b == '-' {
+        let _ = try { std.num.parse_i64(token)? } catch {
+            _ => {
+                doc_json_check_f64_finite(token)?
+                fail malformed(.Data, "invalid type: floating point, expected u64")
+            },
+        }
+        fail malformed(.Data, "invalid value: negative integer, expected u64")
+    }
+    try { std.num.parse_u64(token)? } catch {
+        _ => {
+            doc_json_check_f64_finite(token)?
+            fail malformed(.Data, "invalid type: floating point, expected u64")
+        },
+    }
+}
+
+pub fn doc_json_read_u32(mut r: JsonReader) -> u32 fails { DocError } {
+    let v = doc_json_read_u64(mut r)?
+    if v > 4_294_967_295u64 { fail malformed(.Data, "u32 out of range") }
+    v.to_u32()
+}
+
+priv fn doc_json_scan_number(mut r: JsonReader) -> (u64, u64, bool) fails { DocError } {
+    r.skip_ws()
+    let n = r.src.len()
+    let start = r.at
+    if r.at >= n { fail malformed(.Eof, "EOF while parsing a number") }
+    if r.src.byte(r.at) == '-' {
+        r.at += 1
+        if r.at >= n { fail malformed(.Eof, "EOF while parsing a number") }
+    }
+    let first = r.src.byte(r.at)
+    if first == '0' {
+        r.at += 1
+    } else if first >= '1' && first <= '9' {
+        r.at += 1
+        while r.at < n && r.src.byte(r.at) >= '0' && r.src.byte(r.at) <= '9' { r.at += 1 }
+    } else {
+        fail malformed(.Syntax, "invalid number at byte ${r.at}")
+    }
+    let is_float = false
+    if r.at < n && r.src.byte(r.at) == '.' {
+        is_float = true
+        r.at += 1
+        if r.at >= n { fail malformed(.Eof, "EOF while parsing a number") }
+        let d = r.src.byte(r.at)
+        if !(d >= '0' && d <= '9') { fail malformed(.Syntax, "invalid decimal fraction at byte ${r.at}") }
+        while r.at < n && r.src.byte(r.at) >= '0' && r.src.byte(r.at) <= '9' { r.at += 1 }
+    }
+    if r.at < n && (r.src.byte(r.at) == 'e' || r.src.byte(r.at) == 'E') {
+        is_float = true
+        r.at += 1
+        if r.at >= n { fail malformed(.Eof, "EOF while parsing a number") }
+        let sign = r.src.byte(r.at)
+        if sign == '+' || sign == '-' {
+            r.at += 1
+            if r.at >= n { fail malformed(.Eof, "EOF while parsing a number") }
+        }
+        let d = r.src.byte(r.at)
+        if !(d >= '0' && d <= '9') { fail malformed(.Syntax, "invalid exponent at byte ${r.at}") }
+        while r.at < n && r.src.byte(r.at) >= '0' && r.src.byte(r.at) <= '9' { r.at += 1 }
+    }
+    (start, r.at, is_float)
+}
+
+priv fn doc_json_reject_non_number(mut r: JsonReader, b: u8, expected: str) fails { DocError } {
+    match b {
+        '{' | '[' => fail malformed(.Data, "invalid type, expected $expected"),
+        '"' => {
+            let _ = r.read_str()?
+            fail malformed(.Data, "invalid type, expected $expected")
+        },
+        't' | 'f' | 'n' => {
+            r.skip_any_value()?
+            fail malformed(.Data, "invalid type, expected $expected")
+        },
+        _ => fail malformed(.Syntax, "expected value at byte ${r.at}"),
+    }
+}
+
+priv fn doc_json_check_f64_finite(token: str) fails { DocError } {
+    let parsed = try { std.num.parse_f64(token)? } catch {
+        _ => fail malformed(.Syntax, "number out of range"),
+    }
+    if (parsed.to_bits() & std.f64.INF) == std.f64.INF {
+        fail malformed(.Syntax, "number out of range")
+    }
 }
 
 pub fn doc_json_read_u16(mut r: JsonReader) -> u16 fails { DocError } {
-    let v = r.read_u64()?
+    let v = doc_json_read_u64(mut r)?
     if v > 65_535 { fail malformed(.Data, "u16 out of range") }
     v.to_u16()
 }
 
 pub fn doc_json_read_u8(mut r: JsonReader) -> u8 fails { DocError } {
-    let v = r.read_u64()?
+    let v = doc_json_read_u64(mut r)?
     if v > 255 { fail malformed(.Data, "u8 out of range") }
     v.to_u8()
 }
@@ -358,7 +494,7 @@ pub fn decode_transcript_word(mut r: JsonReader) -> TranscriptWord fails { DocEr
         match key {
             "index" => {
                 if index is .Some(_) { fail malformed(.Data, "duplicate field `index`") }
-                index = .Some(r.read_u32()?)
+                index = .Some(doc_json_read_u32(mut r)?)
             },
             "text" => {
                 if text is .Some(_) { fail malformed(.Data, "duplicate field `text`") }
@@ -366,11 +502,11 @@ pub fn decode_transcript_word(mut r: JsonReader) -> TranscriptWord fails { DocEr
             },
             "start" => {
                 if start is .Some(_) { fail malformed(.Data, "duplicate field `start`") }
-                start = .Some(zonda.time.Ticks.new(r.read_i64()?))
+                start = .Some(zonda.time.Ticks.new(doc_json_read_i64(mut r)?))
             },
             "end" => {
                 if end is .Some(_) { fail malformed(.Data, "duplicate field `end`") }
-                end = .Some(zonda.time.Ticks.new(r.read_i64()?))
+                end = .Some(zonda.time.Ticks.new(doc_json_read_i64(mut r)?))
             },
             "confidence_bps" => {
                 if seen_confidence { fail malformed(.Data, "duplicate field `confidence_bps`") }
@@ -419,7 +555,7 @@ pub fn decode_transcript_document(mut r: JsonReader) -> TranscriptDocument fails
         match key {
             "schema_version" => {
                 if schema_version is .Some(_) { fail malformed(.Data, "duplicate field `schema_version`") }
-                schema_version = .Some(r.read_u32()?)
+                schema_version = .Some(doc_json_read_u32(mut r)?)
             },
             "id" => {
                 if id is .Some(_) { fail malformed(.Data, "duplicate field `id`") }
@@ -521,15 +657,15 @@ pub fn decode_transcript_asset(mut r: JsonReader) -> TranscriptAsset fails { Doc
             },
             "size_bytes" => {
                 if size_bytes is .Some(_) { fail malformed(.Data, "duplicate field `size_bytes`") }
-                size_bytes = .Some(r.read_u64()?)
+                size_bytes = .Some(doc_json_read_u64(mut r)?)
             },
             "word_count" => {
                 if word_count is .Some(_) { fail malformed(.Data, "duplicate field `word_count`") }
-                word_count = .Some(r.read_u32()?)
+                word_count = .Some(doc_json_read_u32(mut r)?)
             },
             "duration" => {
                 if duration is .Some(_) { fail malformed(.Data, "duplicate field `duration`") }
-                duration = .Some(zonda.time.Ticks.new(r.read_i64()?))
+                duration = .Some(zonda.time.Ticks.new(doc_json_read_i64(mut r)?))
             },
             _ => fail malformed(.Data, "unknown field `$key`"),
         }
