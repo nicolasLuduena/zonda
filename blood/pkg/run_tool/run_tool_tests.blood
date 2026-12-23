@@ -1,9 +1,22 @@
-// Tests for `zonda.run_tool`: wall-clock timeout & process-group termination, exact stdout/stderr
-// byte caps, no-shell direct OS argv execution, environment sanitization, secret redaction,
+// Tests for `zonda.run_tool`: wall-clock timeout & process-group termination (including
+// grandchildren surviving normal exit), cancellation without CPU spin when pipes are closed,
+// pre-snapshotted env callable inside `fork`, exact stdout/stderr byte caps, no-shell direct
+// OS argv execution, environment sanitization, secret redaction, raw credential rejection,
 // output-file modes, symlink rejection, and temporary file cleanup.
 namespace zonda.run_tool
 
 priv fn python_bin() -> str { "/usr/bin/python3" }
+
+priv fn wait_pid_dead(pid: u64) -> bool needs { std.sys.Process, std.sys.Clock } {
+    for _ in 0..50 {
+        let probe = try std.sys.Process.kill(pid, 0)
+        if probe is .Err(_) {
+            return true
+        }
+        std.sys.Clock.sleep(std.time.millis(10))
+    }
+    false
+}
 
 test "rejects shell binaries and metacharacters at runner layer" {
     provide { std.sys.Host } {
@@ -16,7 +29,7 @@ test "rejects shell binaries and metacharacters at runner layer" {
                 timeout_ms: 1_000,
                 max_output_bytes: 1024,
             })
-            assert res is .Err(.Transcribe(_))
+            assert res is .Err(.Tool(_))
         }
     }
 }
@@ -46,17 +59,152 @@ test "enforces exact wall-clock timeout and kills child process group including 
         if pid_text_opt is .Some(pid_str) {
             let pid_opt: Option<u64> = try std.num.parse_u64(pid_str.trim())
             if pid_opt is .Some(gpid) && gpid > 0 {
-                let alive = true
-                for _ in 0..20 {
-                    let probe = try std.sys.Process.kill(gpid, 0)
-                    if probe is .Err(_) {
-                        alive = false
-                        break
-                    }
-                    std.sys.Clock.sleep(std.time.millis(10))
-                }
-                assert !alive
+                assert wait_pid_dead(gpid)
             }
+        }
+    }
+}
+
+test "M1: terminates surviving grandchildren in process group after tool exits cleanly" {
+    provide { std.sys.Host } {
+        let tmp = std.r#test.TempDir.with_prefix("zonda-rt-m1-")?
+        defer tmp.close()?
+        let grandchild_pid_file = "${tmp.path()}/grandchild.pid"
+        // Child spawns a grandchild with stdio redirected to DEVNULL (same process group),
+        // writes the grandchild PID, outputs JSON to stdout, and exits 0 immediately.
+        let script = "import subprocess, sys; p = subprocess.Popen([sys.executable, '-c', 'import time; time.sleep(30)'], stdin=subprocess.DEVNULL, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL); f = open(sys.argv[1], 'w'); f.write(str(p.pid)); f.flush(); f.close(); sys.stdout.write('ok')"
+
+        let out = run_bounded_subprocess(BoundedSubprocessRequest {
+            tool_id: "test.m1_grandchild",
+            program: python_bin(),
+            args: ["-c", script, grandchild_pid_file.clone()],
+            timeout_ms: 5_000,
+            max_output_bytes: 4096,
+        })?
+        assert out.exit_code == 0
+        assert std.text.from_utf8_slice(out.stdout.view_of())? == "ok"
+
+        let pid_str = std.sys.Fs.read_text(grandchild_pid_file)?
+        let gpid = std.num.parse_u64(pid_str.trim())?
+        assert gpid > 0
+        assert wait_pid_dead(gpid)
+    }
+}
+
+test "M2 and M3: cancelled job inside fork aborts child with closed pipes without spinning CPU" {
+    provide { std.sys.Host, std.tasks.PoolTasks } {
+        let tmp = std.r#test.TempDir.with_prefix("zonda-rt-m2-")?
+        defer tmp.close()?
+        let pid_file = "${tmp.path()}/child.pid"
+        // Child closes stdout & stderr immediately so runner reaches `wait_within`, then sleeps 30s.
+        let script = "import os, sys, time; os.close(1); os.close(2); f = open(sys.argv[1], 'w'); f.write(str(os.getpid())); f.flush(); f.close(); time.sleep(30)"
+
+        // M3: snapshot host environment BEFORE `fork` (std.sys.Env is non-shareable).
+        let host_snap = snapshot_host_env()
+        let started = std.sys.Clock.now()
+
+        let res: Result<BoundedSubprocessOutput, RunToolError> = scope {
+            let tok = std.tasks.scope_token()
+            let child_task = fork {
+                try run_bounded_subprocess(BoundedSubprocessRequest {
+                    tool_id: "test.m2_cancel",
+                    program: python_bin(),
+                    args: ["-c", script.clone(), pid_file.clone()],
+                    env_policy: .InheritSanitized(host_snap.clone()),
+                    timeout_ms: 30_000,
+                    max_output_bytes: 4096,
+                })
+            }
+
+            // Wait until the child has closed its pipes and written its PID file.
+            let ready = false
+            for _ in 0..200 {
+                let txt_opt: Option<str> = try std.sys.Fs.read_text(pid_file)
+                if txt_opt is .Some(s) && !s.trim().is_empty() {
+                    ready = true
+                    break
+                }
+                std.sys.Clock.sleep(std.time.millis(10))
+            }
+            assert ready
+            // Give the runner a moment to observe EOF on both pipes and enter `wait_within`.
+            std.sys.Clock.sleep(std.time.millis(30))
+
+            tok.cancel()
+            std.tasks.Task.join_ok(move child_task)
+        }
+        let elapsed_ms = (std.sys.Clock.now() - started) / 1_000_000u64
+
+        assert res is .Err(.Cancelled)
+        assert elapsed_ms < 2_500u64
+
+        let pid_str = std.sys.Fs.read_text(pid_file)?
+        let cpid = std.num.parse_u64(pid_str.trim())?
+        assert cpid > 0
+        assert wait_pid_dead(cpid)
+    }
+}
+
+test "H1: rejects raw credentials in subprocess manifest env and args without leaking into errors" {
+    provide { std.sys.Host } {
+        let tmp = std.r#test.TempDir.with_prefix("zonda-rt-h1-")?
+        defer tmp.close()?
+        let audio_wav = "${tmp.path()}/sample.wav"
+        std.sys.write_text(audio_wav, "RIFF0000WAVEfmt ")?
+        let raw_secret = "sk-proj-leaked9876543210abcdef"
+
+        // 1. Raw credential in backend.env must be rejected before spawn and never leaked.
+        let bad_env: Map<str, str> = Map.new()
+        bad_env.insert("PROVIDER_CFG", raw_secret.clone())
+        let env_tool = zonda.tools.MediaToolManifest {
+            schema_version: zonda.tools.PLUGIN_MANIFEST_SCHEMA_VERSION,
+            id: "mock.raw_env_secret",
+            name: "Mock Raw Env Secret",
+            version: "0.1.0",
+            kind: .Transcribe,
+            args_template: [],
+            output_format: .WhisperJson,
+            backend: .Some(.Subprocess(zonda.tools.SubprocessBackendConfig {
+                binary: python_bin(),
+                args_template: ["-c", "import os, sys; sys.stderr.write(os.environ['PROVIDER_CFG']); sys.exit(2)", "{audio_path}"],
+                env: move bad_env,
+                timeout_ms: 5_000,
+                max_output_bytes: 4096,
+                output_extension: .None,
+            })),
+        }
+        match (try run_media_tool_subprocess(env_tool, audio_wav, "en", .None)) {
+            .Ok(_) => assert false,
+            .Err(err) => {
+                assert err is .Tool(.InvalidField { field: "media_tool.backend.env", .. })
+                assert !err.message().contains(raw_secret)
+            },
+        }
+
+        // 2. Raw credential in backend.args_template must be rejected before spawn and never leaked.
+        let arg_tool = zonda.tools.MediaToolManifest {
+            schema_version: zonda.tools.PLUGIN_MANIFEST_SCHEMA_VERSION,
+            id: "mock.raw_arg_secret",
+            name: "Mock Raw Arg Secret",
+            version: "0.1.0",
+            kind: .Transcribe,
+            args_template: [],
+            output_format: .WhisperJson,
+            backend: .Some(.Subprocess(zonda.tools.SubprocessBackendConfig {
+                binary: python_bin(),
+                args_template: ["-c", "import sys; sys.stderr.write(sys.argv[1]); sys.exit(2)", raw_secret.clone(), "{audio_path}"],
+                env: Map.new(),
+                timeout_ms: 5_000,
+                max_output_bytes: 4096,
+                output_extension: .None,
+            })),
+        }
+        match (try run_media_tool_subprocess(arg_tool, audio_wav, "en", .None)) {
+            .Ok(_) => assert false,
+            .Err(err) => {
+                assert err is .Tool(.InvalidField { field: "media_tool.backend.args_template", .. })
+                assert !err.message().contains(raw_secret)
+            },
         }
     }
 }
@@ -143,7 +291,7 @@ test "preserves literal shell metacharacters in argv without invoking a shell" {
     }
 }
 
-test "sanitizes inherited environment and supports explicit-only environment" {
+test "sanitizes inherited environment snapshot and supports explicit-only environment" {
     provide { std.sys.Host } {
         let overrides: Map<str, str> = Map.new()
         overrides.insert("ZONDA_TEST_CUSTOM", "hello-env")
@@ -160,11 +308,13 @@ test "sanitizes inherited environment and supports explicit-only environment" {
         let explicit_str = std.text.from_utf8_slice(explicit_out.stdout.view_of())?
         assert explicit_str == "hello-env|MISSING"
 
+        let host_snap = snapshot_host_env()
+        host_snap.insert("LD_PRELOAD", "/tmp/evil.so")
         let inherited_out = run_bounded_subprocess(BoundedSubprocessRequest {
             tool_id: "test.env.sanitized",
             program: python_bin(),
             args: ["-c", "import os, sys; sys.stdout.write(os.environ.get('ZONDA_TEST_CUSTOM', '') + '|' + os.environ.get('LD_PRELOAD', 'STRIPPED'))"],
-            env_policy: .InheritSanitized,
+            env_policy: .InheritSanitized(move host_snap),
             env_overrides: move overrides,
             timeout_ms: 5_000,
             max_output_bytes: 4096,
@@ -184,8 +334,8 @@ test "run_media_tool_subprocess handles output_prefix, output_path, oversized fi
 
         // 1. `{output_prefix}` mode: writes noisy stdout (drained) and valid JSON to `<prefix>.json`, cleans up temp file.
         let prefix_script = "import json, sys; print('console log ' * 500); open(sys.argv[1] + '.json', 'w').write(json.dumps(dict(language=sys.argv[2], words=[dict(text='hola', start_ms=0, end_ms=200)])))"
-        let prefix_tool = zonda.transcribe.MediaToolManifest {
-            schema_version: zonda.transcribe.PLUGIN_MANIFEST_SCHEMA_VERSION,
+        let prefix_tool = zonda.tools.MediaToolManifest {
+            schema_version: zonda.tools.PLUGIN_MANIFEST_SCHEMA_VERSION,
             id: "mock.prefix",
             name: "Mock Prefix",
             version: "0.1.0",
@@ -213,8 +363,8 @@ test "run_media_tool_subprocess handles output_prefix, output_path, oversized fi
 
         // 2. Oversized `{output_path}` file rejected AND cleaned up.
         let big_file_script = "import sys; open(sys.argv[1], 'w').write('x' * 4096)"
-        let big_tool = zonda.transcribe.MediaToolManifest {
-            schema_version: zonda.transcribe.PLUGIN_MANIFEST_SCHEMA_VERSION,
+        let big_tool = zonda.tools.MediaToolManifest {
+            schema_version: zonda.tools.PLUGIN_MANIFEST_SCHEMA_VERSION,
             id: "mock.big_file",
             name: "Mock Big File",
             version: "0.1.0",
@@ -235,19 +385,21 @@ test "run_media_tool_subprocess handles output_prefix, output_path, oversized fi
         let _ = store.set_secret_at("whisper_api_key", "sk-super-secret-xyz987", "2026-12-20T00:00:00Z")?
         let env_map: Map<str, str> = Map.new()
         env_map.insert("MY_API_KEY", "$${secret:whisper_api_key}")
-        let secret_tool = zonda.transcribe.MediaToolManifest {
-            schema_version: zonda.transcribe.PLUGIN_MANIFEST_SCHEMA_VERSION,
+        let secret_tool = zonda.tools.MediaToolManifest {
+            schema_version: zonda.tools.PLUGIN_MANIFEST_SCHEMA_VERSION,
             id: "mock.secret_fail",
             name: "Mock Secret Fail",
             version: "0.1.0",
             kind: .Transcribe,
+            args_template: [],
             output_format: .WhisperJson,
-            backend: .Some(.Subprocess(zonda.transcribe.SubprocessBackendConfig {
+            backend: .Some(.Subprocess(zonda.tools.SubprocessBackendConfig {
                 binary: python_bin(),
                 args_template: ["-c", "import os, sys; sys.stderr.write('failed with key ' + os.environ['MY_API_KEY']); sys.exit(2)", "{audio_path}"],
                 env: move env_map,
                 timeout_ms: 5_000,
                 max_output_bytes: 4096,
+                output_extension: .None,
             })),
         }
         let sec_res = try run_media_tool_subprocess_with_secrets(
@@ -295,8 +447,8 @@ test "allocate_temp_audio_wav_path sanitizes stems and read_bounded_output_file 
         let sym_script = "import os, sys; os.symlink(sys.argv[2], sys.argv[1])"
         let sym_wav = "$canonical_root/sym.wav"
         std.sys.write_text(sym_wav, "RIFF")?
-        let sym_tool = zonda.transcribe.MediaToolManifest {
-            schema_version: zonda.transcribe.PLUGIN_MANIFEST_SCHEMA_VERSION,
+        let sym_tool = zonda.tools.MediaToolManifest {
+            schema_version: zonda.tools.PLUGIN_MANIFEST_SCHEMA_VERSION,
             id: "mock.symlink_out",
             name: "Mock Symlink Out",
             version: "0.1.0",

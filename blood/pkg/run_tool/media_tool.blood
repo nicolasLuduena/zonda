@@ -195,9 +195,10 @@ pub fn read_bounded_output_file(
     bytes
 }
 
-/// Executes a declarative `MediaToolManifest` subprocess directly via OS argv without a secret store.
+/// Executes a declarative `zonda.tools.MediaToolManifest` subprocess directly via OS argv
+/// without a secret store.
 pub fn run_media_tool_subprocess(
-    tool: zonda.transcribe.MediaToolManifest,
+    tool: zonda.tools.MediaToolManifest,
     audio_wav_path: str,
     language: str,
     model_path: Option<str>,
@@ -205,19 +206,42 @@ pub fn run_media_tool_subprocess(
     run_media_tool_subprocess_with_secrets(tool, audio_wav_path, language, model_path, .None)?
 }
 
-/// Executes a declarative `MediaToolManifest` subprocess directly via OS argv (NEVER via a shell),
-/// enforcing bounded timeout and output limits, resolving `${secret:...}`/`${env:...}` templates
+/// Executes a declarative `zonda.tools.MediaToolManifest` subprocess directly via OS argv
+/// (NEVER via a shell), snapshotting host env BEFORE spawning, validating the full manifest
+/// (including credential-leak rejection), resolving `${secret:...}`/`${env:...}` templates
 /// in `backend.env`, redacting secrets from error stderr, and cleaning up temporary output files.
 pub fn run_media_tool_subprocess_with_secrets(
-    tool: zonda.transcribe.MediaToolManifest,
+    tool: zonda.tools.MediaToolManifest,
     audio_wav_path: str,
     language: str,
     model_path: Option<str>,
     secret_store: Option<zonda.secrets.UserSecretStore>,
 ) -> Vec<u8> needs { std.sys.Process, std.sys.Fs, std.sys.Clock, std.sys.Env, std.sys.Random } fails { RunToolError } {
+    let host_env = snapshot_host_env()
+    run_media_tool_subprocess_with_env(
+        tool,
+        audio_wav_path,
+        language,
+        model_path,
+        secret_store,
+        host_env,
+    )?
+}
+
+/// Executes a declarative `zonda.tools.MediaToolManifest` subprocess using a pre-captured
+/// `host_env` snapshot (`snapshot_host_env()`). Requires only shareable services so it can be
+/// called directly inside structured `fork { ... }` tasks.
+pub fn run_media_tool_subprocess_with_env(
+    tool: zonda.tools.MediaToolManifest,
+    audio_wav_path: str,
+    language: str,
+    model_path: Option<str>,
+    secret_store: Option<zonda.secrets.UserSecretStore>,
+    host_env: Map<str, str>,
+) -> Vec<u8> needs { std.sys.Process, std.sys.Fs, std.sys.Clock, std.sys.Random } fails { RunToolError } {
     let sub_cfg = match tool.effective_backend() {
         .Subprocess(cfg) => cfg,
-        .HttpAsync => {
+        .HttpAsync(_) => {
             fail .InvalidRequest {
                 reason: "synchronous transcription requires a Subprocess Media Tool; use start_media_job for HttpAsync backends",
             }
@@ -238,10 +262,12 @@ pub fn run_media_tool_subprocess_with_secrets(
         .Some(g) => .Some(g.prefix.clone()),
         .None => .None,
     }
+    // `render_argv_with_output` validates the full `zonda.tools.MediaToolManifest`, including
+    // credential checks on `backend.env` and `backend.args_template`, before spawning.
     let argv = try {
         tool.render_argv_with_output(audio_wav_path, language, model_path, output_prefix_opt)?
     } catch {
-        te => fail .Transcribe(te),
+        te => fail .Tool(te),
     }
 
     let resolved_env: Map<str, str> = Map.new()
@@ -255,7 +281,12 @@ pub fn run_media_tool_subprocess_with_secrets(
         for k in env_keys {
             let .Some(raw_val) = sub_cfg.env.get_view(k) else { continue }
             let (resolved, secrets) = try {
-                store.resolve_template_tracking(raw_val, |name: str| -> Option<str> { std.sys.Env.var(name) })?
+                store.resolve_template_tracking(raw_val, |name: str| -> Option<str> {
+                    match host_env.get_view(name) {
+                        .Some(v) => .Some(v.to_owned()),
+                        .None => .None,
+                    }
+                })?
             } catch {
                 se => fail .Secret(se),
             }
@@ -273,7 +304,7 @@ pub fn run_media_tool_subprocess_with_secrets(
         program: sub_cfg.binary.clone(),
         args: move argv,
         cwd: "",
-        env_policy: .InheritSanitized,
+        env_policy: .InheritSanitized(host_env.clone()),
         env_overrides: move resolved_env,
         redactions: move redactions,
         timeout_ms: sub_cfg.timeout_ms,
@@ -343,7 +374,6 @@ priv fn path_file_stem(path: str) -> Option<str> {
     while start > 0 && path.byte(start - 1) != '/' { start -= 1 }
     let name = "${path[start..end]}"
     if name == "." || name == ".." { return .None }
-    // Find last '.' after byte 0 (leading dot like `.bashrc` has stem `.bashrc`).
     let dot = name.len()
     let i = name.len()
     while i > 1 {

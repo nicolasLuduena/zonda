@@ -1,0 +1,225 @@
+// Built-in Whisper Media Tool manifest and direct OS argv rendering (zero shell interpolation),
+// ported from `crates/zonda-plugin/src/media_tool.rs` and `builtin.rs`.
+namespace zonda.tools
+
+/// Built-in Whisper Media Tool identifier (`zonda.tool.whisper`).
+pub const BUILTIN_WHISPER_TOOL_ID: str = "zonda.tool.whisper"
+
+/// Constructs the built-in declarative Whisper external-process Media Tool manifest
+/// (`whisper-cli`, ADR-0003).
+pub fn builtin_whisper_media_tool_manifest() -> MediaToolManifest {
+    MediaToolManifest {
+        schema_version: PLUGIN_MANIFEST_SCHEMA_VERSION,
+        id: BUILTIN_WHISPER_TOOL_ID,
+        name: "Local Whisper Transcription",
+        version: "0.1.0",
+        description: .Some(
+            "Declarative external-process Whisper CLI Media Tool supporting any BCP-47/ISO language tag (ADR-0003).",
+        ),
+        kind: .Transcribe,
+        binary: "whisper-cli",
+        args_template: [
+            "-m",
+            "{model_path}",
+            "-l",
+            "{language_primary}",
+            "-f",
+            "{audio_path}",
+            "-of",
+            "{output_prefix}",
+            "--output-json-full",
+            "--split-on-word",
+        ],
+        timeout_ms: DEFAULT_MEDIA_TOOL_TIMEOUT_MS,
+        max_output_bytes: DEFAULT_MEDIA_TOOL_MAX_OUTPUT_BYTES,
+        output_format: .WhisperJson,
+        default_model_path: .None,
+        backend: .None,
+    }
+}
+
+/// Extracts the lowercased primary language subtag from a BCP-47 tag (e.g. `"es-419"` -> `"es"`).
+pub fn primary_language_subtag(tag: str) -> str {
+    let dash = argv_find_byte_from(tag, 0, '-')
+    ascii_lower("${tag[..dash]}")
+}
+
+/// Renders direct OS argv values from `args_template` with zero shell interpolation.
+pub fn MediaToolManifest.render_argv(
+    m: MediaToolManifest,
+    audio_path: str,
+    language: str,
+    model_path: Option<str>,
+) -> Vec<str> fails { ToolError } {
+    m.render_argv_with_output(audio_path, language, model_path, .None)?
+}
+
+/// Renders direct OS argv values from `args_template` with optional temporary output prefix
+/// (`{output_prefix}`) or exact output JSON path (`{output_path}` = `<output_prefix>.json`).
+pub fn MediaToolManifest.render_argv_with_output(
+    m: MediaToolManifest,
+    audio_path: str,
+    language: str,
+    model_path: Option<str>,
+    output_prefix: Option<str>,
+) -> Vec<str> fails { ToolError } {
+    m.validate()?
+    if zonda.doc.has_forbidden_path_bytes_or_parent_segment(audio_path) {
+        fail .PathTraversal { path: audio_path.clone() }
+    }
+    try { zonda.doc.validate_bcp47_language_tag(language)? } catch { de => fail .Doc(de) }
+    let language_primary = primary_language_subtag(language)
+
+    let effective_model: Option<str> = match model_path {
+        .Some(path) => {
+            if zonda.doc.has_forbidden_path_bytes_or_parent_segment(path) {
+                fail .PathTraversal { path: path.clone() }
+            }
+            .Some(path.clone())
+        },
+        .None => m.default_model_path.clone(),
+    }
+
+    let validated_output_prefix: Option<str> = match output_prefix {
+        .Some(prefix) => {
+            if zonda.doc.has_forbidden_path_bytes_or_parent_segment(prefix) {
+                fail .PathTraversal { path: prefix.clone() }
+            }
+            .Some(prefix.clone())
+        },
+        .None => .None,
+    }
+    let validated_output_json: Option<str> = match validated_output_prefix {
+        .Some(p) => .Some("$p.json"),
+        .None => .None,
+    }
+
+    let effective_args: Vec<str> = match m.effective_backend() {
+        .Subprocess(cfg) => cfg.args_template,
+        .HttpAsync(_) => {
+            fail .InvalidField {
+                field: "media_tool.backend",
+                reason: "HttpAsync Media Tools cannot render subprocess argv",
+            }
+        },
+    }
+
+    let rendered: Vec<str> = Vec.with_capacity(effective_args.len())
+    for template in effective_args.view_of() {
+        if template == "{audio_path}" {
+            rendered.push(audio_path.clone())
+            continue
+        }
+        if template == "{language}" {
+            rendered.push(language.clone())
+            continue
+        }
+        if template == "{language_primary}" {
+            rendered.push(language_primary.clone())
+            continue
+        }
+        if template == "{model_path}" {
+            let .Some(model) = effective_model else {
+                fail .InvalidField {
+                    field: "model_path",
+                    reason: "media tool args_template requires {model_path} but none was configured",
+                }
+            }
+            rendered.push(model.clone())
+            continue
+        }
+        if template == "{output_prefix}" {
+            let .Some(prefix) = validated_output_prefix else {
+                fail .InvalidField {
+                    field: "output_prefix",
+                    reason: "media tool args_template requires {output_prefix} but none was provided",
+                }
+            }
+            rendered.push(prefix.clone())
+            continue
+        }
+        if template == "{output_path}" {
+            let .Some(out_path) = validated_output_json else {
+                fail .InvalidField {
+                    field: "output_path",
+                    reason: "media tool args_template requires {output_path} but none was provided",
+                }
+            }
+            rendered.push(out_path.clone())
+            continue
+        }
+
+        let arg: str = ""
+        let pos: u64 = 0
+        let n = template.len()
+        while pos < n {
+            let open = argv_find_byte_from(template, pos, '{')
+            if open == n {
+                arg.push("${template[pos..n]}")
+                break
+            }
+            if open > pos {
+                arg.push("${template[pos..open]}")
+            }
+            let close = argv_find_byte_from(template, open, '}')
+            if close == n {
+                fail .InvalidField {
+                    field: "media_tool.args_template",
+                    reason: "unclosed placeholder in args_template",
+                }
+            }
+            let token = "${template[open..close + 1]}"
+            match token {
+                "{audio_path}" => arg.push(audio_path),
+                "{language}" => arg.push(language),
+                "{language_primary}" => arg.push(language_primary),
+                "{model_path}" => {
+                    let .Some(model) = effective_model else {
+                        fail .InvalidField {
+                            field: "model_path",
+                            reason: "media tool args_template requires {model_path} but none was configured",
+                        }
+                    }
+                    arg.push(model)
+                },
+                "{output_prefix}" => {
+                    let .Some(prefix) = validated_output_prefix else {
+                        fail .InvalidField {
+                            field: "output_prefix",
+                            reason: "media tool args_template requires {output_prefix} but none was provided",
+                        }
+                    }
+                    arg.push(prefix)
+                },
+                "{output_path}" => {
+                    let .Some(out_path) = validated_output_json else {
+                        fail .InvalidField {
+                            field: "output_path",
+                            reason: "media tool args_template requires {output_path} but none was provided",
+                        }
+                    }
+                    arg.push(out_path)
+                },
+                _ => {
+                    fail .InvalidField {
+                        field: "media_tool.args_template",
+                        reason: "unsupported placeholder in args_template",
+                    }
+                },
+            }
+            pos = close + 1
+        }
+        rendered.push(move arg)
+    }
+    rendered
+}
+
+priv fn argv_find_byte_from(s: str, from: u64, needle: u8) -> u64 {
+    let i = from
+    let n = s.len()
+    while i < n {
+        if s.byte(i) == needle { return i }
+        i += 1
+    }
+    n
+}
