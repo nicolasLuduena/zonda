@@ -1,0 +1,306 @@
+// Persisted `.zonda/undo_history.json` encoding, bounded decoding, and safe file I/O,
+// ported from `crates/zonda-engine/src/history.rs` (:1000-1188).
+namespace zonda.engine
+
+/// On-disk envelope persisted to `<project>/.zonda/undo_history.json`.
+@derive(Eq, Show)
+pub struct PersistedHistory {
+    pub schema_version: u32
+    pub revision: u64
+    pub undo_stack: Vec<HistoryEntry>
+    pub redo_stack: Vec<HistoryEntry>
+}
+
+pub fn PersistedHistory.empty() -> PersistedHistory {
+    PersistedHistory {
+        schema_version: HISTORY_SCHEMA_VERSION,
+        revision: 0,
+        undo_stack: [],
+        redo_stack: [],
+    }
+}
+
+/// Constructs a validated `PersistedHistory` envelope ready to serialize, matching `PersistedHistoryRef::new`.
+pub fn PersistedHistory.new(
+    revision: u64,
+    move undo_stack: Vec<HistoryEntry>,
+    move redo_stack: Vec<HistoryEntry>,
+) -> PersistedHistory fails { EngineError } {
+    if (!undo_stack.is_empty() || !redo_stack.is_empty()) && revision == 0 {
+        fail .CorruptHistory { reason: "non-empty undo/redo history cannot have revision 0" }
+    }
+    if saturating_add_u64(undo_stack.len(), redo_stack.len()) > MAX_HISTORY_ENTRIES {
+        fail .CorruptHistory { reason: "persisted undo/redo history exceeds maximum allowed entries" }
+    }
+    PersistedHistory {
+        schema_version: HISTORY_SCHEMA_VERSION,
+        revision,
+        undo_stack: move undo_stack,
+        redo_stack: move redo_stack,
+    }
+}
+
+pub fn PersistedHistory.validate(h: PersistedHistory) fails { EngineError } {
+    if h.schema_version != HISTORY_SCHEMA_VERSION {
+        fail .UnsupportedHistoryVersion {
+            found: h.schema_version,
+            expected: HISTORY_SCHEMA_VERSION,
+        }
+    }
+    if (!h.undo_stack.is_empty() || !h.redo_stack.is_empty()) && h.revision == 0 {
+        fail .CorruptHistory { reason: "non-empty undo/redo history cannot have revision 0" }
+    }
+    if saturating_add_u64(h.undo_stack.len(), h.redo_stack.len()) > MAX_HISTORY_ENTRIES {
+        fail .CorruptHistory { reason: "persisted undo/redo history exceeds maximum allowed entries" }
+    }
+    for entry in h.undo_stack {
+        entry.validate()?
+    }
+    for entry in h.redo_stack {
+        entry.validate()?
+    }
+}
+
+/// Renders `PersistedHistory` as deterministic pretty JSON with a trailing newline,
+/// matching `serde_json::to_string_pretty` + `'\n'`.
+pub fn PersistedHistory.to_json_pretty(h: PersistedHistory) -> str fails { EngineError } {
+    let w = std.json.Writer.new()
+    w.begin_object()
+    w.field_u64("schema_version", h.schema_version.to_u64())
+    w.field_u64("revision", h.revision)
+    w.key("undo_stack")
+    w.begin_array()
+    for entry in h.undo_stack {
+        write_history_entry(entry, mut w)?
+    }
+    w.end_array()
+    w.key("redo_stack")
+    w.begin_array()
+    for entry in h.redo_stack {
+        write_history_entry(entry, mut w)?
+    }
+    w.end_array()
+    w.end_object()
+    try { zonda.doc.format_pretty_newline(w.finish())? } catch { e => fail map_history_reader_err(e) }
+}
+
+/// Parses and validates `.zonda/undo_history.json` bytes with explicit pre-decode `ParseLimits`.
+pub fn PersistedHistory.from_json_bytes_with_limits(
+    bytes: [u8],
+    limits: zonda.doc.ParseLimits,
+) -> PersistedHistory fails { EngineError } {
+    if bytes.len > limits.max_bytes {
+        fail .Doc(.FileTooLarge { actual: bytes.len, max: limits.max_bytes })
+    }
+    try { zonda.doc.validate_json_depth(bytes, limits.max_depth)? } catch { e => fail .Doc(e) }
+    let text = try {
+        std.text.from_utf8_slice(bytes)?
+    } catch {
+        std.Malformed { at } => {
+            let valid = history_utf8_valid_up_to(bytes, at)
+            fail .InvalidHistoryUtf8 {
+                valid_up_to: valid,
+                detail: "invalid utf-8 sequence at byte $valid",
+            }
+        },
+    }
+    let history = decode_persisted_history(text)?
+    history.validate()?
+    history
+}
+
+/// Estimates the pretty-printed byte contribution of one `HistoryEntry` inside `"undo_stack": [...]`,
+/// matching `estimated_undo_entry_json_bytes` in `crates/zonda-engine/src/history.rs`.
+pub fn estimated_undo_entry_json_bytes(entry: HistoryEntry) -> u64 fails { EngineError } {
+    let w = std.json.Writer.new()
+    write_history_entry(entry, mut w)?
+    let rendered = try {
+        std.json.format_pretty(w.finish())?
+    } catch {
+        bad => fail history_malformed(.Syntax, bad.format()),
+    }
+    let newlines: u64 = 0
+    for i: u64 in 0..rendered.len() {
+        if rendered.byte(i) == '\n' {
+            newlines = saturating_add_u64(newlines, 1)
+        }
+    }
+    let line_count = saturating_add_u64(newlines, 1)
+    let indent_bytes = saturating_mul_u64(line_count, 4)
+    saturating_add_u64(saturating_add_u64(rendered.len(), indent_bytes), 2)
+}
+
+/// Verifies `<canonical_project_dir>/.zonda` exists inside the project root and is a directory.
+pub fn verified_internals_dir(
+    canonical_project_dir: str,
+) -> str needs { std.sys.Fs } fails { EngineError } {
+    let maybe = try {
+        zonda.doc.verify_existing_child_within_root(
+            canonical_project_dir,
+            zonda.doc.INTERNALS_DIR_NAME,
+        )?
+    } catch {
+        e => fail .Doc(e),
+    }
+    let .Some(internals_dir) = maybe else {
+        fail .Doc(.NotADirectory {
+            path: join_child(canonical_project_dir, zonda.doc.INTERNALS_DIR_NAME),
+        })
+    }
+    if !engine_path_is_dir(internals_dir) {
+        fail .Doc(.NotADirectory { path: internals_dir.clone() })
+    }
+    internals_dir
+}
+
+/// Loads `.zonda/undo_history.json` with `limits`, returning an empty history when the file does not yet exist.
+pub fn load_history_file(
+    canonical_project_dir: str,
+    limits: zonda.doc.ParseLimits,
+) -> PersistedHistory needs { std.sys.Fs } fails { EngineError } {
+    let internals_dir = verified_internals_dir(canonical_project_dir)?
+    let maybe = try {
+        zonda.doc.verify_existing_child_within_root(internals_dir, UNDO_HISTORY_FILE_NAME)?
+    } catch {
+        e => fail .Doc(e),
+    }
+    let .Some(history_path) = maybe else {
+        return PersistedHistory.empty()
+    }
+    if !engine_path_is_file(history_path) {
+        fail .CorruptHistory { reason: "undo_history.json is not a regular file" }
+    }
+    let bytes = try {
+        zonda.doc.read_bounded_file(history_path, limits)?
+    } catch {
+        e => fail .Doc(e),
+    }
+    PersistedHistory.from_json_bytes_with_limits(bytes, limits)?
+}
+
+/// Pre-verifies that `.zonda/` and any existing `.zonda/undo_history.json` are safe write targets.
+pub fn verify_history_write_target(
+    canonical_project_dir: str,
+) -> str needs { std.sys.Fs } fails { EngineError } {
+    let internals_dir = verified_internals_dir(canonical_project_dir)?
+    let maybe = try {
+        zonda.doc.verify_existing_child_within_root(internals_dir, UNDO_HISTORY_FILE_NAME)?
+    } catch {
+        e => fail .Doc(e),
+    }
+    if maybe is .Some(existing) && !engine_path_is_file(existing) {
+        fail .CorruptHistory { reason: "undo_history.json is not a regular file" }
+    }
+    internals_dir
+}
+
+/// Atomically writes `rendered_json` to `<canonical_project_dir>/.zonda/undo_history.json`.
+pub fn save_history_file(
+    canonical_project_dir: str,
+    rendered_json: str,
+) -> str needs { std.sys.Fs } fails { EngineError } {
+    let internals_dir = verify_history_write_target(canonical_project_dir)?
+    try {
+        zonda.doc.write_atomic(internals_dir, UNDO_HISTORY_FILE_NAME, rendered_json)?
+    } catch {
+        e => fail .Doc(e),
+    }
+}
+
+priv fn decode_persisted_history(text: str) -> PersistedHistory fails { EngineError } {
+    let r = zonda.doc.JsonReader.new(text)
+    try { r.begin_object()? } catch { e => fail map_history_reader_err(e) }
+    let schema_version: Option<u32> = .None
+    let revision: Option<u64> = .None
+    let undo_stack: Option<Vec<HistoryEntry>> = .None
+    let redo_stack: Option<Vec<HistoryEntry>> = .None
+    let first = true
+    loop {
+        let next = try { r.next_key(first)? } catch { e => fail map_history_reader_err(e) }
+        let .Some(key) = next else { break }
+        first = false
+        match key {
+            "schema_version" => {
+                if schema_version is .Some(_) { fail history_malformed(.Data, "duplicate field `schema_version`") }
+                let v = try { r.read_u32()? } catch { e => fail map_history_reader_err(e) }
+                schema_version = .Some(v)
+            },
+            "revision" => {
+                if revision is .Some(_) { fail history_malformed(.Data, "duplicate field `revision`") }
+                let v = try { r.read_u64()? } catch { e => fail map_history_reader_err(e) }
+                revision = .Some(v)
+            },
+            "undo_stack" => {
+                if undo_stack is .Some(_) { fail history_malformed(.Data, "duplicate field `undo_stack`") }
+                undo_stack = .Some(decode_history_stack(mut r)?)
+            },
+            "redo_stack" => {
+                if redo_stack is .Some(_) { fail history_malformed(.Data, "duplicate field `redo_stack`") }
+                redo_stack = .Some(decode_history_stack(mut r)?)
+            },
+            _ => fail history_malformed(.Data, "unknown field `$key`"),
+        }
+    }
+    try { r.expect_eof()? } catch { e => fail map_history_reader_err(e) }
+    let .Some(sv) = schema_version else { fail history_malformed(.Data, "missing field `schema_version`") }
+    let .Some(rev) = revision else { fail history_malformed(.Data, "missing field `revision`") }
+    let .Some(us) = undo_stack else { fail history_malformed(.Data, "missing field `undo_stack`") }
+    let .Some(rs) = redo_stack else { fail history_malformed(.Data, "missing field `redo_stack`") }
+    PersistedHistory {
+        schema_version: sv,
+        revision: rev,
+        undo_stack: move us,
+        redo_stack: move rs,
+    }
+}
+
+priv fn decode_history_stack(mut r: zonda.doc.JsonReader) -> Vec<HistoryEntry> fails { EngineError } {
+    try { r.begin_array()? } catch { e => fail map_history_reader_err(e) }
+    let list: Vec<HistoryEntry> = []
+    let first = true
+    loop {
+        let more = try { r.next_elem(first)? } catch { e => fail map_history_reader_err(e) }
+        if !more { break }
+        first = false
+        list.push(decode_history_entry(mut r)?)
+    }
+    list
+}
+
+priv fn history_utf8_valid_up_to(bytes: [u8], bad_at: u64) -> u64 {
+    let i = if bad_at > 4 { bad_at - 4 } else { 0 }
+    while i < bad_at && i < bytes.len && (bytes[i] & 0xC0) == 0x80 { i += 1 }
+    while i < bytes.len {
+        let step = try std.bytes.utf8_step(bytes, i)
+        match step {
+            .Ok(width) => {
+                if width == 0 { return i }
+                i += width
+            },
+            .Err(_) => return i,
+        }
+    }
+    i
+}
+
+priv fn saturating_add_u64(a: u64, b: u64) -> u64 {
+    try { a.checked_add(b)? } catch { std.Overflow { .. } => std.u64.MAX }
+}
+
+priv fn saturating_mul_u64(a: u64, b: u64) -> u64 {
+    try { a.checked_mul(b)? } catch { std.Overflow { .. } => std.u64.MAX }
+}
+
+priv fn join_child(dir: str, child: str) -> str {
+    if dir.ends_with("/") { "$dir$child" } else { "$dir/$child" }
+}
+
+priv fn engine_path_is_dir(path: str) -> bool needs { std.sys.Fs } {
+    let stat = try { std.sys.Fs.stat(path)? } catch { std.sys.IoError { .. } => return false }
+    stat.kind is .Dir
+}
+
+priv fn engine_path_is_file(path: str) -> bool needs { std.sys.Fs } {
+    let stat = try { std.sys.Fs.stat(path)? } catch { std.sys.IoError { .. } => return false }
+    stat.kind is .File
+}

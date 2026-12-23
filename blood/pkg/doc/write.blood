@@ -1,0 +1,102 @@
+// Atomic file and project-folder persistence, ported from `crates/zonda-doc/src/project.rs` (:763-786, :837-871).
+namespace zonda.doc
+
+/// Atomically saves `project` to `<dir>/zonda.json` without mutating any fields.
+pub fn save_project_dir(dir: str, project: Project) -> str needs { std.sys.Fs } fails { DocError } {
+    validate_no_traversal_str(dir)?
+    let canonical_dir = canonicalize_existing(dir)?
+    if !path_is_dir(canonical_dir) {
+        fail .NotADirectory { path: canonical_dir.clone() }
+    }
+    save_project_dir_canonical(canonical_dir, project)?
+}
+
+priv fn save_project_dir_canonical(
+    canonical_dir: str,
+    project: Project,
+) -> str needs { std.sys.Fs } fails { DocError } {
+    let _ = verify_existing_child_within_root(canonical_dir, PROJECT_FILE_NAME)?
+    let json = project.to_json_pretty()?
+    write_atomic(canonical_dir, PROJECT_FILE_NAME, json)?
+}
+
+/// Atomically writes `bytes` to `dir/<file_name>` using a unique exclusive sibling temporary file,
+/// `fsync` (`SyncMode.Stable`), close, and atomic rename.
+pub fn write_atomic(
+    dir: str,
+    file_name: str,
+    bytes: [u8],
+) -> str needs { std.sys.Fs } fails { DocError } {
+    let target_path = join_path(dir, file_name)
+    let (pid, seed) = std.sys.Fs.temp_seed(file_name)
+    let last_tmp: str = ""
+    for attempt: u64 in 0..64 {
+        let seq = std.u64.wrapping_add(seed, attempt)
+        let tmp_path = join_path(dir, ".$file_name.tmp.$pid.$seq")
+        let opened = try std.sys.Fs.open_mode_os(
+            std.path.OsPath.from_str(tmp_path),
+            .CreateNew,
+            438u32,
+        )
+        match opened {
+            .Ok(fd) => return finish_atomic_write(move fd, tmp_path, target_path, bytes)?,
+            .Err(err) => {
+                if err.kind is .Exists {
+                    last_tmp = move tmp_path
+                    continue
+                }
+                fail io_error(tmp_path, err)
+            },
+        }
+    }
+    fail DocError.Io {
+        path: move last_tmp,
+        kind: "AlreadyExists",
+        detail: std.sys.IoKind.Exists.message(),
+    }
+}
+
+priv fn finish_atomic_write(
+    move fd: std.os.Fd,
+    tmp_path: str,
+    target_path: str,
+    bytes: [u8],
+) -> str needs { std.sys.Fs } fails { DocError } {
+    let write_res = try {
+        std.sys.Fs.write_all(fd, bytes)?
+        std.sys.Fs.sync(fd, .Stable)?
+    }
+    match write_res {
+        .Ok(_) => {},
+        .Err(err) => {
+            std.sys.Fs.close_quiet(move fd)
+            let _ = remove_temp_quiet(tmp_path)
+            fail io_error(tmp_path, err)
+        },
+    }
+    let close_res = try std.sys.Fs.close(move fd)
+    match close_res {
+        .Ok(_) => {},
+        .Err(err) => {
+            let _ = remove_temp_quiet(tmp_path)
+            fail io_error(tmp_path, err)
+        },
+    }
+    let rename_res = try std.sys.Fs.rename(tmp_path, target_path)
+    match rename_res {
+        .Ok(_) => target_path.clone(),
+        .Err(err) => {
+            let _ = remove_temp_quiet(tmp_path)
+            fail io_error(target_path, err)
+        },
+    }
+}
+
+priv fn remove_temp_quiet(tmp_path: str) -> bool needs { std.sys.Fs } {
+    try {
+        std.sys.Fs.remove(tmp_path)?
+        true
+    } catch {
+        std.sys.IoError { .. } => false,
+    }
+}

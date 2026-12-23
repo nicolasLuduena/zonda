@@ -1,0 +1,190 @@
+// Disk-backed transactional project store over a local Zonda Project folder,
+// ported from `crates/zonda-engine/src/store.rs` (:27-190, :320-480).
+namespace zonda.engine
+
+/// Disk-backed transactional engine over a local Zonda Project folder.
+///
+/// Atomically updates `zonda.json` and gitignored `.zonda/undo_history.json` on committed
+/// Transactions, Undo, and Redo, leaving on-disk files and `.zonda/history.db` untouched on error.
+pub struct ProjectStore {
+    project_dir: str
+    limits: zonda.doc.ParseLimits
+    bus: CommandBus
+}
+
+/// Opens an existing Zonda Project folder using `ParseLimits.default()`.
+pub fn ProjectStore.open(project_dir: str) -> ProjectStore needs { std.sys.Fs } fails { EngineError } {
+    ProjectStore.open_with_limits(project_dir, zonda.doc.ParseLimits.default())?
+}
+
+/// Opens an existing Zonda Project folder with explicit pre-decode `ParseLimits`.
+pub fn ProjectStore.open_with_limits(
+    project_dir: str,
+    limits: zonda.doc.ParseLimits,
+) -> ProjectStore needs { std.sys.Fs } fails { EngineError } {
+    let project = try {
+        zonda.doc.load_project_dir_with_limits(project_dir, limits)?
+    } catch {
+        e => fail .Doc(e),
+    }
+    let canonical_dir = try {
+        zonda.doc.canonicalize_existing(project_dir)?
+    } catch {
+        e => fail .Doc(e),
+    }
+    let history = load_history_file(canonical_dir, limits)?
+    let bus = CommandBus.from_parts(
+        move project,
+        history.revision,
+        move history.undo_stack,
+        move history.redo_stack,
+    )?
+    ProjectStore {
+        project_dir: move canonical_dir,
+        limits,
+        bus: move bus,
+    }
+}
+
+pub fn ProjectStore.project_dir(store: ProjectStore) -> str { store.project_dir.clone() }
+
+pub fn ProjectStore.project(store: ProjectStore) -> zonda.doc.Project { store.bus.project() }
+
+pub fn ProjectStore.revision(store: ProjectStore) -> u64 { store.bus.revision() }
+
+pub fn ProjectStore.can_undo(store: ProjectStore) -> bool { store.bus.can_undo() }
+
+pub fn ProjectStore.can_redo(store: ProjectStore) -> bool { store.bus.can_redo() }
+
+pub fn ProjectStore.undo_len(store: ProjectStore) -> u64 { store.bus.undo_len() }
+
+pub fn ProjectStore.redo_len(store: ProjectStore) -> u64 { store.bus.redo_len() }
+
+pub fn ProjectStore.undo_stack(store: ProjectStore) -> Vec<HistoryEntry> { store.bus.undo_stack() }
+
+pub fn ProjectStore.redo_stack(store: ProjectStore) -> Vec<HistoryEntry> { store.bus.redo_stack() }
+
+/// Atomically commits `tx` and persists `zonda.json` and `.zonda/undo_history.json`.
+pub fn ProjectStore.commit(
+    mut store: ProjectStore,
+    tx: zonda.proto.Transaction,
+    timestamp: str,
+) -> zonda.proto.DocumentDiff needs { std.sys.Fs } fails { EngineError } {
+    let staged = store.bus.clone()
+    let diff = staged.commit(tx, timestamp)?
+    store.persist_and_swap(move staged, 1)?
+    diff
+}
+
+/// Atomically undoes the latest committed Transaction and persists `zonda.json` and history.
+pub fn ProjectStore.undo(
+    mut store: ProjectStore,
+) -> zonda.proto.DocumentDiff needs { std.sys.Fs } fails { EngineError } {
+    let staged = store.bus.clone()
+    let diff = staged.undo()?
+    store.persist_and_swap(move staged, 0)?
+    diff
+}
+
+/// Atomically redoes the latest undone Transaction and persists `zonda.json` and history.
+pub fn ProjectStore.redo(
+    mut store: ProjectStore,
+) -> zonda.proto.DocumentDiff needs { std.sys.Fs } fails { EngineError } {
+    let staged = store.bus.clone()
+    let diff = staged.redo()?
+    store.persist_and_swap(move staged, 1)?
+    diff
+}
+
+priv fn ProjectStore.persist_and_swap(
+    mut store: ProjectStore,
+    move staged: CommandBus,
+    min_undo_entries: u64,
+) needs { std.sys.Fs } fails { EngineError } {
+    // Validate and serialize both payloads completely in memory before touching disk,
+    // enforcing the same ParseLimits that open_with_limits enforces on reload.
+    let project_json = try { staged.project().to_json_pretty()? } catch { e => fail .Doc(e) }
+    if project_json.len() > store.limits.max_bytes {
+        fail .Doc(.FileTooLarge {
+            actual: project_json.len(),
+            max: store.limits.max_bytes,
+        })
+    }
+    try {
+        zonda.doc.validate_json_depth(project_json, store.limits.max_depth)?
+    } catch {
+        e => fail .Doc(e),
+    }
+
+    let history_json: str = ""
+    loop {
+        let rendered = PersistedHistory.new(
+            staged.revision(),
+            staged.undo_stack(),
+            staged.redo_stack(),
+        )?.to_json_pretty()?
+        if rendered.len() <= store.limits.max_bytes {
+            try {
+                zonda.doc.validate_json_depth(rendered, store.limits.max_depth)?
+            } catch {
+                e => fail .Doc(e),
+            }
+            history_json = move rendered
+            break
+        }
+        let undo_len = staged.undo_len()
+        let evictable_len = if undo_len > min_undo_entries { undo_len - min_undo_entries } else { 0 }
+        if evictable_len == 0 {
+            fail .Doc(.FileTooLarge {
+                actual: rendered.len(),
+                max: store.limits.max_bytes,
+            })
+        }
+        let overflow = rendered.len() - store.limits.max_bytes
+        let reclaimed: u64 = 0
+        let drop_count: u64 = 0
+        let stack = staged.undo_stack()
+        for i: u64 in 0..evictable_len {
+            let est = estimated_undo_entry_json_bytes(stack[i])?
+            reclaimed = saturating_add_u64(reclaimed, est)
+            drop_count = saturating_add_u64(drop_count, 1)
+            if reclaimed >= overflow {
+                break
+            }
+        }
+        let want_drop = std.num.min(std.num.max(drop_count, 1u64), evictable_len)
+        let dropped = staged.drop_oldest_undo_entries(want_drop)
+        if dropped == 0 {
+            fail .Doc(.FileTooLarge {
+                actual: rendered.len(),
+                max: store.limits.max_bytes,
+            })
+        }
+    }
+
+    // Pre-verify .zonda/undo_history.json write boundary before mutating disk.
+    let _ = verify_history_write_target(store.project_dir)?
+
+    let _ = try {
+        zonda.doc.save_project_dir(store.project_dir, staged.project())?
+    } catch {
+        e => fail .Doc(e),
+    }
+
+    let hist_res = try save_history_file(store.project_dir, history_json)
+    match hist_res {
+        .Ok(_) => {},
+        .Err(err) => {
+            // Best-effort restore of previous zonda.json if persisting undo history fails.
+            let _ = restore_project_quiet(store.project_dir, store.bus.project())
+            fail err
+        },
+    }
+
+    store.bus = move staged
+}
+
+priv fn restore_project_quiet(dir: str, project: zonda.doc.Project) -> bool needs { std.sys.Fs } {
+    let res = try zonda.doc.save_project_dir(dir, project)
+    res.is_ok()
+}
