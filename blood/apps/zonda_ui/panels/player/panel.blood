@@ -10,7 +10,6 @@ namespace zonda_ui.panels.player
 const SLOT: ui.ExternalSlot = ui.ExternalSlot { raw: 3 }
 /// Until the display reports its timing: a frame drawn now waits out two refreshes.
 priv const REFRESH_NS: u64 = 8_333_333
-priv const TAG_PLUGINS: str = "player-plugins"
 
 pub struct State {
     /// What is open: a composition, its project and the revision of it that the film has.
@@ -18,7 +17,7 @@ pub struct State {
     project_dir: str = ""
     revision: Option<u64> = .None
     playing: bool = false
-    /// The playhead.
+    /// The playhead, the only one there is: `desk.playhead` is a copy of it.
     at: zonda.time.Ticks = zonda.time.ZERO
     /// Where the playhead was put since the last refresh.
     wish: Option<zonda.time.Ticks> = .None
@@ -35,37 +34,43 @@ pub struct State {
     drawn_at: Option<zonda.time.Ticks> = .None
     /// For a test that plays as a window does, but must not be heard.
     sound: player.Sound = .On
-    /// A plugin of the user's own can make videos.
-    video_plugin: bool = false
-    /// That was asked since the project was opened.
-    asked: bool = false
+    /// Why the film, or the frame at the playhead, can't be shown.
+    fault: Option<str> = .None
 }
 
 @derive(Copy)
 pub enum Msg {
     Toggle
     Reset
-    /// The playhead was dragged to this part of the timeline, or let go there.
-    Scrub { fraction: f32, let_go: bool }
-    GenerateVideo
 }
 
 pub fn on(mut s: State, msg: Msg, desk: zonda_ui.Desk, mut out: zonda_ui.Out, mut _cmds: ui.Cmds<zonda_ui.Msg>) {
-    let .Some(open) = timed_composition(desk) else { return }
+    if timed_composition(desk) is .None { return }
     s.meet(desk)
     match msg {
         .Toggle => {
             s.playing = !s.playing
-            if s.playing && desk.over_canvas == .Some(.Compare) { out.ask(.Close) }
+            if !s.playing { s.say_where(true, mut out) } else if desk.over_canvas == .Some(.Compare) { out.ask(.UncoverCanvas(.Compare)) }
         }
-        .Reset => s.go(zonda.time.ZERO)
-        .Scrub { fraction, .. } => {
-            s.playing = false
-            s.go(normalized_to_ticks(fraction, open.duration))
-        }
-        .GenerateVideo => out.ask(.Show(.VideoGen))
+        .Reset => { s.go(zonda.time.ZERO); s.say_where(true, mut out) }
     }
 }
+
+/// Does `Ask.Seek`: whoever pulls the playhead or picks a moment, the player goes there and pauses.
+pub fn seek(mut s: State, ticks: i64, settled: bool, desk: zonda_ui.Desk, mut out: zonda_ui.Out) {
+    let .Some(open) = timed_composition(desk) else { return }
+    s.meet(desk)
+    s.playing = false
+    s.go(zonda.time.Ticks.new(std.num.clamp(ticks, 0, open.duration.value)))
+    s.say_where(settled, mut out)
+}
+
+/// Stops where it is, for something that needs a frame that stands still.
+pub fn State.pause(mut s: State) { s.playing = false }
+
+pub fn State.position(s: State) -> zonda.time.Ticks { s.at }
+
+priv fn State.say_where(s: State, settled: bool, mut out: zonda_ui.Out) { out.ask(.PlayheadAt { ticks: s.at.value, settled }) }
 
 priv fn State.go(mut s: State, to: zonda.time.Ticks) {
     s.at = to
@@ -74,64 +79,13 @@ priv fn State.go(mut s: State, to: zonda.time.Ticks) {
 
 pub fn hear(mut s: State, event: zonda_ui.Event, desk: zonda_ui.Desk, mut out: zonda_ui.Out) {
     match event {
-        .ProjectChanged | .Disconnected => s.asked = false
-        _ => {}
-    }
-    match event {
         .Connected | .ProjectChanged | .Synced { .. } | .SelectionChanged => {
+            let was = s.composition.clone()
             s.meet(desk)
-            // Only a composition that runs in time has a place for the button.
-            if !s.asked && s.composition != "" { s.asked = true; ask_plugins(desk, mut out) }
+            if s.composition != was && s.composition != "" && desk.over_canvas == .Some(.Compare) { s.say_where(true, mut out) }
         }
-        .Answer { tag, result: .Ok(body) } => if tag == TAG_PLUGINS { s.video_plugin = makes_videos(body) }
         _ => {}
     }
-}
-
-priv fn ask_plugins(desk: zonda_ui.Desk, mut out: zonda_ui.Out) {
-    let route = try zonda_ui.panels.generate.plugins_route(desk.project_dir(), desk.launch.config_dir)
-    if move route is .Ok(r) { out.call(TAG_PLUGINS, r) }
-}
-
-/// Whether `GET /v1/plugins` names a tool for videos that Zonda doesn't bring itself.
-fn makes_videos(plugins_json: str) -> bool {
-    let found = try read_plugins(std.json.Cursor.new(plugins_json))
-    if found is .Ok(yes) { yes } else { false }
-}
-
-priv fn read_plugins(cur: std.json.Cursor) -> bool fails { std.json.Bad } {
-    let found = false
-    let all = cur
-    while all.next_field()? is .Some(f) {
-        if !f.key_eq("media_tools") { let _ = f.value.raw()?; continue }
-        let tools = f.value
-        while tools.next_elem()? is .Some(entry) { found = own_video_tool(entry)? || found }
-    }
-    found
-}
-
-priv fn own_video_tool(cur: std.json.Cursor) -> bool fails { std.json.Bad } {
-    let own = false
-    let video = false
-    let entry = cur
-    while entry.next_field()? is .Some(f) {
-        if f.key_eq("source") && f.value.kind()? is .Str { own = f.value.as_str()? is "global" | "project_local"; continue }
-        if !f.key_eq("tool") { let _ = f.value.raw()?; continue }
-        let tool = f.value
-        while tool.next_field()? is .Some(t) {
-            if t.key_eq("kind") && t.value.kind()? is .Str { video = t.value.as_str()? == "video_gen" } else { let _ = t.value.raw()? }
-        }
-    }
-    own && video
-}
-
-/// Whether there is something to generate a video with: a plugin, a key for the built-in one, or a job
-/// that did.
-pub fn has_video_generator(s: State, providers: zonda_ui.panels.providers.State) -> bool {
-    if s.video_plugin { return true }
-    for one in providers.drawer.secrets { if one.key == "VIDEO_GEN_API_KEY" && one.present { return true } }
-    for job in providers.jobs.jobs() { if job.tool_kind == "video_gen" { return true } }
-    false
 }
 
 /// Goes over to the composition that is open now. The same one keeps its playhead and plays on.
@@ -162,7 +116,7 @@ pub struct Tended { redraw: bool = false, picture: bool = false }
 
 /// Does what `on` and `hear` noted, and draws the frame that is due. Call it once a refresh, before the
 /// window is built, with the window's size in points.
-pub fn tend(mut s: State, desk: zonda_ui.Desk, canvas: zonda_ui.panels.canvas.State, mut sh: ui.Window, size: ui.Size, now_ns: u64) -> Tended
+pub fn tend(mut s: State, desk: zonda_ui.Desk, canvas: zonda_ui.panels.canvas.State, compare: zonda_ui.panels.compare.State, mut sh: ui.Window, size: ui.Size, now_ns: u64) -> Tended
     needs { player.Media, ui.WindowHost, ui.LinuxGpu, render.Wgpu, render.Memory, render.WgpuCallbacks, text.TextFfi, std.Unsafe, std.sys.Fs, std.sys.Stdio } {
     let before = s.composition.clone()
     let dir = s.project_dir.clone()
@@ -171,13 +125,14 @@ pub fn tend(mut s: State, desk: zonda_ui.Desk, canvas: zonda_ui.panels.canvas.St
     let was_at = s.at
     let was_place = s.place
     let was_playing = s.playing
+    let was_fault = s.fault.clone()
     if desk.over_canvas == .Some(.Compare) { s.playing = false }
-    let drew = s.play(desk, canvas, mut sh, size, now_ns)
+    let drew = s.play(desk, canvas, compare, mut sh, size, now_ns)
     let moved = s.at != was_at || drew
-    Tended { redraw: s.place != was_place || s.playing != was_playing || desk.headless && moved, picture: drew }
+    Tended { redraw: s.place != was_place || s.playing != was_playing || s.fault != was_fault || desk.headless && moved, picture: drew }
 }
 
-priv fn State.play(mut s: State, desk: zonda_ui.Desk, canvas: zonda_ui.panels.canvas.State, mut sh: ui.Window, size: ui.Size, now_ns: u64) -> bool
+priv fn State.play(mut s: State, desk: zonda_ui.Desk, canvas: zonda_ui.panels.canvas.State, compare: zonda_ui.panels.compare.State, mut sh: ui.Window, size: ui.Size, now_ns: u64) -> bool
     needs { player.Media, ui.WindowHost, ui.LinuxGpu, render.Wgpu, render.Memory, render.WgpuCallbacks, text.TextFfi, std.Unsafe, std.sys.Fs, std.sys.Stdio } {
     let .Some(open) = timed_composition(desk) else { return false }
     let .Some(m) = desk.mirror else { return false }
@@ -192,6 +147,7 @@ priv fn State.play(mut s: State, desk: zonda_ui.Desk, canvas: zonda_ui.panels.ca
                 f.close(mut sh)
                 film = .None
                 s.broken = true
+                s.fault = .Some(e.message())
             }
         }
         s.revision = .Some(m.revision)
@@ -200,7 +156,7 @@ priv fn State.play(mut s: State, desk: zonda_ui.Desk, canvas: zonda_ui.panels.ca
         let made = try player.Film.open(m.project, m.project_dir, open.id, SLOT, if desk.headless { player.Sound.Off } else { s.sound }, desk.headless)
         match move made {
             .Ok(f) => { film = .Some(move f); if s.at.value > 0 { s.wish = .Some(s.at) } }
-            .Err(e) => { std.sys.Stdio.eprintln("player: ${open.id}: ${e.message()}"); s.broken = true }
+            .Err(e) => { std.sys.Stdio.eprintln("player: ${open.id}: ${e.message()}"); s.broken = true; s.fault = .Some(e.message()) }
         }
     }
     let .Some(f) = move film else { s.place = .None; s.wish = .None; s.playing = false; return false }
@@ -208,12 +164,14 @@ priv fn State.play(mut s: State, desk: zonda_ui.Desk, canvas: zonda_ui.panels.ca
     if std.mem.replace(mut s.wish, .None) is .Some(to) { f.seek(to) }
     if s.playing && !f.is_playing() { f.play() }
     let px = sh.pixel_size()
-    let place = film_place(desk, size, px.w.to_f32() / size.w, s.strip)
+    let (_, pane_w) = canvas_pane(desk, size.w)
+    let place = film_place(desk, size, px.w.to_f32() / size.w, s.strip, zonda_ui.panels.compare.bar_height_in(sh, compare, desk, pane_w))
     let drew = false
     if place is .Some(p) && film_view(p, open.width, open.height, canvas) is .Some(view) {
         drew = f.pump(m.project, view, mut sh, if desk.headless { now_ns } else { now_ns + REFRESH_NS * 2 }, REFRESH_NS)
     }
     s.at = f.position()
+    s.fault = f.fault()
     s.place = if f.texture() is .Some(_) { place } else { .None }
     s.film = .Some(move f)
     drew
@@ -222,6 +180,7 @@ priv fn State.play(mut s: State, desk: zonda_ui.Desk, canvas: zonda_ui.panels.ca
 /// Gives back the threads, the speaker and what is on the GPU. The place on the timeline stays.
 pub fn State.close(mut s: State, mut sh: ui.Window) needs { player.Media, ui.WindowHost, render.Wgpu, render.Memory, text.TextFfi } {
     s.place = .None
+    s.fault = .None
     if std.mem.replace(mut s.film, .None) is .Some(f) { f.close(mut sh) }
 }
 
@@ -240,27 +199,24 @@ pub fn follow(mut s: State, desk: zonda_ui.Desk, mut w: ui.Scene<zonda_ui.Msg>, 
     let .Some(open) = timed_composition(desk) else { return false }
     let fits = write_over(mut w, mut sh, "video-hud-timecode", format_timecode(s.at))
     fits = write_over(mut w, mut sh, "video-hud-frame-badge", frame_badge(desk, open, s.at)) && fits
+    fits = write_over(mut w, mut sh, "transcript-live-playhead", zonda_ui.panels.transcript.format_timecode(s.at)) && fits
     // A longer text needs its own room.
     if !fits { w.invalidate() }
-    if find(w.slab.v.decl, "video-playhead-fill") is .Some(node) && node < w.slab.shown.presented.len() {
-        let track = w.slab.shown.presented[node]
-        let _ = sh.core.fb.apply_live(playhead(s.at, open.duration, track.w, track.h, desk.theme))
+    // The ruler's fill and needle, and the line in every lane: each covers its row, all lanes alike.
+    let (ruler, lane) = (ui.Size { w: 0.0, h: 0.0 }, ui.Size { w: 0.0, h: 0.0 })
+    for one in w.slab.v.decl.live_boxes {
+        let node = one.node.to_u64()
+        if node >= w.slab.shown.presented.len() { continue }
+        let at = w.slab.shown.presented[node]
+        if one.slot == 2 { lane = ui.Size { w: at.w, h: at.h } } else { ruler = ui.Size { w: at.w, h: at.h } }
     }
+    let _ = sh.core.fb.apply_live(zonda_ui.panels.timeline.playhead_boxes(normalized_progress(s.at, open.duration), ruler, lane, desk.theme))
     s.drawn_at = .Some(s.at)
     true
 }
 
-/// The part that is over, and the needle, in a track of this size.
-fn playhead(at: zonda.time.Ticks, duration: zonda.time.Ticks, w: f32, h: f32, t: kit.Theme) -> [ui.LiveBox; 2] {
-    let part = normalized_progress(at, duration)
-    [
-        ui.LiveBox { fill: t.accent_amber_soft, rect: .Some(ui.Rect.new(0.0, 0.0, part * w, h)) }
-        ui.LiveBox { fill: t.accent_amber, rect: .Some(ui.Rect.new(part * std.num.max(w - NEEDLE_W, 0.0), 0.0, std.num.min(NEEDLE_W, w), h)) }
-    ]
-}
-
 /// The node with this key in the frame that was built last.
-priv fn find(d: ui.engine.Decl, key: str) -> Option<u64> {
+fn find(d: ui.engine.Decl, key: str) -> Option<u64> {
     for i in 0..d.len() {
         let up = d.parent[i]
         if up != ui.NO_NODE && d.id[i] == d.id[up.to_u64()].child(key) { return .Some(i) }

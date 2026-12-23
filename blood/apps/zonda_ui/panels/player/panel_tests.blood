@@ -64,6 +64,50 @@ test "Space plays and pauses, but not below a drawer" {
     assert s.app.desk.overlay == .Some(.Export) && !s.app.panels.player.playing
 }
 
+/// Taps the field, types `text` into it, and says whether that left the player alone.
+priv fn type_into(mut s: probe.Stage<zonda_ui.Shell, zonda_ui.Msg>, key: str, text: str) -> bool fails { probe.Refused } {
+    s.play("[{\"key\": ${zonda_ui.json_text(key)}}, {\"t\": 0.1, \"type\": \"type\", \"text\": ${zonda_ui.json_text(text)}, \"every\": 0.02}]")?
+    s.app.desk.typing && !s.app.panels.player.playing
+}
+
+priv const SPACE: str = "[{\"type\": \"type\", \"text\": \" \"}]"
+
+test "a space that is typed belongs to the text and does not play" {
+    let s = stage(zonda_ui.LaunchConfig { layout: .Some(.EditorFirst) })?
+    assert type_into(mut s, "chat-composer-input", "a b c")? && s.app.panels.chat.composer_input == "a b c"
+    assert type_into(mut s, "new-project-name-input", "My reel ")? && s.app.panels.projects.name == "My reel "
+    // The deliverables come into sight once the list of projects is closed.
+    s.play("[{\"key\": \"projects-switcher-trigger\"}]")?
+    assert type_into(mut s, "deliverables-create-name-input", "Cut  two")? && s.app.panels.projects.create_input == "Cut  two"
+
+    // The field for a new name goes away with Enter and Escape, and then Space plays again.
+    for end in ["Enter", "Escape"] {
+        s.play("[{\"key\": \"btn-deliverable-rename-a-long\"}]")?
+        s.app.panels.projects.rename_input = ""
+        assert type_into(mut s, "deliverable-rename-input-a-long", "A b")? && s.app.panels.projects.rename_input == "A b"
+        s.play("[{\"type\": \"key\", \"name\": \"$end\"}]")?
+        assert !s.app.desk.typing && s.tree().find("deliverable-rename-input-a-long") is .None
+        s.play(SPACE)?
+        assert s.app.panels.player.playing
+        s.app.panels.player.playing = false
+        s.app.take_in(.Synced { ours: true, picture: seen("/projects/Reels", REELS, 2)? })
+        s.scene.invalidate()
+        s.pass(0.1)
+    }
+}
+
+test "Space does nothing below a menu of the chat" {
+    let s = stage(zonda_ui.LaunchConfig { layout: .Some(.EditorFirst) })?
+    s.play("[{\"key\": \"chat-attach-btn\"}]")?
+    assert zonda_ui.panels.chat.has_open_popover(s.app.panels.chat)
+    s.play(SPACE)?
+    assert !s.app.panels.player.playing
+    s.play("[{\"type\": \"key\", \"name\": \"Escape\"}]")?
+    assert !zonda_ui.panels.chat.has_open_popover(s.app.panels.chat)
+    s.play(SPACE)?
+    assert s.app.panels.player.playing
+}
+
 test "reset plays on from the start, dragging the playhead pauses" {
     let s = stage(zonda_ui.LaunchConfig { layout: .Some(.EditorFirst) })?
     s.app.panels.player.at = ms(1500)
@@ -105,51 +149,140 @@ test "playing takes the comparison off the canvas" {
     assert s.app.desk.over_canvas is .None && s.app.panels.player.playing
 }
 
-test "plugins are asked for once, and only when something runs in time" {
-    let out = zonda_ui.Out.new()
-    let s = stage(zonda_ui.LaunchConfig { layout: .Some(.EditorFirst) })?
-    let p = State {}
-    s.app.desk.layout.selection.selected_deliverable_id = .Some("c-still")
-    hear(mut p, .ProjectChanged, s.app.desk, mut out)
-    hear(mut p, .Connected, s.app.desk, mut out)
-    assert out.take().is_empty()
-    s.app.desk.layout.selection.selected_deliverable_id = .Some("a-long")
-    for _ in 0..2 { hear(mut p, .SelectionChanged, s.app.desk, mut out) }
-    assert out.take().len() == 1
-}
-
 test "the button for videos is there when something can make them" {
     let s = stage(zonda_ui.LaunchConfig { layout: .Some(.EditorFirst) })?
     assert s.tree().find("btn-timeline-generate-video") is .None
-    let answer = "{\"media_tools\":[{\"source\":\"global\",\"tool\":{\"kind\":\"video_gen\"}}]}"
-    let out = zonda_ui.Out.new()
-    hear(mut s.app.panels.player, .Answer { tag: TAG_PLUGINS, result: .Ok(answer) }, s.app.desk, mut out)
-    s.scene.invalidate()
-    s.pass(0.1)
+    let tools: Vec<(str, bool)> = [
+        ("{\"media_tools\":[{\"source\":\"built_in\",\"tool\":{\"kind\":\"video_gen\"}}]}", false)
+        ("{\"media_tools\":[{\"source\":\"global\",\"tool\":{\"kind\":\"audio_synth\"}}]}", false)
+        ("{\"media_tools\":[{\"source\":\"global\",\"tool\":{\"kind\":\"video_gen\"}}]}", true)
+    ]
+    for (answer, enough) in tools {
+        s.app.panels.media.media_tools_pending_projects = [.Some("/projects/Reels")]
+        s.app.panels.media.has_custom_video_gen_tool = false
+        let out = zonda_ui.Out.new()
+        zonda_ui.panels.media.hear(mut s.app.panels.media, .Answer { tag: "media-list-media-tools", result: .Ok(answer.clone()) }, s.app.desk, mut out)
+        redraw(mut s)
+        assert s.tree().find("btn-timeline-generate-video").is_some() == enough
+    }
     s.play("[{\"key\": \"btn-timeline-generate-video\"}]")?
     assert s.app.desk.overlay == .Some(.VideoGen)
     // A key that was entered does as well as a plugin.
-    let none = State {}
-    let providers = zonda_ui.panels.providers.State {}
-    assert !has_video_generator(none, providers)
-    providers.drawer.secrets = [zonda_ui.panels.providers.SecretMetadata { key: "VIDEO_GEN_API_KEY", present: false, masked_preview: "", updated_at: "" }]
-    assert !has_video_generator(none, providers)
-    providers.drawer.secrets[0].present = true
-    assert has_video_generator(none, providers)
+    s.app.panels.media.has_custom_video_gen_tool = false
+    s.app.do_ask(.Generate, .Close)
+    for present in [false, true] {
+        s.app.panels.providers.drawer.secrets = [zonda_ui.panels.providers.SecretMetadata { key: "VIDEO_GEN_API_KEY", present, masked_preview: "", updated_at: "" }]
+        redraw(mut s)
+        assert s.tree().find("btn-timeline-generate-video").is_some() == present
+    }
+}
+
+/// Builds the window anew, after something was changed behind its back.
+priv fn redraw(mut s: probe.Stage<zonda_ui.Shell, zonda_ui.Msg>) {
+    s.app.settle()
+    s.scene.invalidate()
+    s.pass(0.1)
+}
+
+test "one ruler, one playhead and one row of edit buttons, all at the player's playhead" {
+    let s = stage(zonda_ui.LaunchConfig { layout: .Some(.EditorFirst), start_time_secs: .Some(1.5) })?
+    let t = s.tree()
+    assert t.warnings == []
+    for key in ["video-playhead-track", "video-playhead-needle", "video-playhead-fill", "timeline-edit-actions", "btn-timeline-split", "btn-transport-play-pause", "video-hud-timecode"] {
+        let count: u64 = 0
+        for e in t.elements { if e.name == .Some(key.clone()) { count += 1 } }
+        assert count == 1
+    }
+    assert s.app.desk.playhead == ms(1500)
+    // Both ways to move it reach the same one.
+    s.play("[{\"type\": \"drag\", \"key\": \"video-playhead-track\", \"dx\": 0, \"dur\": 0.05}]")?
+    assert s.app.panels.player.at.value > ms(1500).value && s.app.desk.playhead == s.app.panels.player.at
+    s.app.panels.player.playing = true
+    s.app.do_ask(.Transcript, .Seek { ticks: ms(700).value, settled: true })
+    assert !s.app.panels.player.playing && s.app.panels.player.at == ms(700) && s.app.desk.playhead == ms(700)
+    s.app.do_ask(.Transcript, .Seek { ticks: ms(99_000).value, settled: true })
+    assert s.app.desk.playhead == ms(4000)
+    s.app.do_ask(.Transcript, .Seek { ticks: -5, settled: true })
+    assert s.app.desk.playhead == zonda.time.ZERO
+}
+
+test "the comparison hears where the player stands, and the film stands still for it" {
+    let s = stage(zonda_ui.LaunchConfig { layout: .Some(.EditorFirst), start_time_secs: .Some(1.0) })?
+    s.app.panels.player.playing = true
+    s.app.cover(.Some(.Compare))
+    assert !s.app.panels.player.playing
+    let told = zonda_ui.Out.new()
+    // A pull is told as it goes, and its end as the place where it stays.
+    seek(mut s.app.panels.player, ms(500).value, false, s.app.desk, mut told)
+    assert places(mut told) == [(ms(500).value, false)]
+    seek(mut s.app.panels.player, ms(600).value, true, s.app.desk, mut told)
+    assert places(mut told) == [(ms(600).value, true)]
+    let cmds = ui.Cmds.new<zonda_ui.Msg>()
+    on(mut s.app.panels.player, .Reset, s.app.desk, mut told, mut cmds)
+    assert places(mut told) == [(0, true)]
+    s.app.panels.player.at = ms(900)
+    s.app.panels.player.playing = true
+    on(mut s.app.panels.player, .Toggle, s.app.desk, mut told, mut cmds)
+    assert places(mut told) == [(ms(900).value, true)]
+}
+
+/// What was said about the playhead.
+priv fn places(mut out: zonda_ui.Out) -> Vec<(i64, bool)> {
+    let all: Vec<(i64, bool)> = []
+    for (_, ask) in out.take() { if ask is .PlayheadAt { ticks, settled } { all.push((ticks, settled)) } }
+    all
+}
+
+test "the film lies below the comparison and below its bar" {
+    let s = stage(zonda_ui.LaunchConfig { layout: .Some(.EditorFirst) })?
+    let link = zonda.chats.TurnSnapshotLink { pre_snapshot_id: "snap-000001", post_snapshot_id: "snap-000002", pre_revision: 0, post_revision: 1 }
+    s.app.do_ask(.Chat, .CompareTurn { thread_id: "t1", turn_id: "turn-1", link })
+    assert s.app.desk.over_canvas == .Some(.Compare)
+    redraw(mut s)
+    let bar = s.get(zonda_ui.panels.compare.VIEWPORT_COMPARE_BAR_KEY)?.rect
+    s.app.panels.player.place = film_place(s.app.desk, ui.Size { w: zonda_ui.WINDOW_W, h: zonda_ui.WINDOW_H }, 1.0, false, bar[3].to_f32())
+    redraw(mut s)
+    let over = s.get(zonda_ui.panels.compare.VIEWPORT_COMPARE_OVERLAY_KEY)?.rect
+    let d = s.scene.slab.v.decl
+    let (.Some(film), .Some(frame)) = (find(d, "film"), find(d, "frame")) else { assert false; return }
+    // Later nodes are drawn over earlier ones.
+    let compare = d.id[d.parent[film].to_u64()].child("compare").child(zonda_ui.panels.compare.VIEWPORT_COMPARE_OVERLAY_KEY)
+    let above = false
+    for i in film..d.len() { if d.id[i] == compare { above = true } }
+    assert above
+    let at = s.scene.slab.shown.presented[frame]
+    assert at.y.to_f64() >= bar[1] + bar[3] && (at.y.to_f64() + at.h.to_f64() - over[1] - over[3]).abs() < 1.0
+}
+
+test "a frame that can't be drawn says so on the canvas" {
+    let s = stage(zonda_ui.LaunchConfig { layout: .Some(.EditorFirst) })?
+    assert s.tree().find("video-fault") is .None
+    s.app.panels.player.fault = .Some("logo.png: not a picture")
+    redraw(mut s)
+    let shown = s.get("video-fault")?
+    let slot = s.get("canvas-gpu-viewport")?.rect
+    assert shown.rect[0] >= slot[0] && shown.rect[1] >= slot[1] && shown.rect[1] + shown.rect[3] <= slot[1] + slot[3] + 0.5
+    let said = false
+    for e in s.tree().elements { if (e.text ?? "").contains("logo.png: not a picture") { said = true } }
+    assert said
 }
 
 test "the film lies on whole device pixels between the bar and the line below" {
     let s = stage(zonda_ui.LaunchConfig { layout: .Some(.EditorFirst) })?
     let slot = s.get("canvas-gpu-viewport")?.rect
+    let window = ui.Size { w: zonda_ui.WINDOW_W, h: zonda_ui.WINDOW_H }
     for scale in [1.0f32, 1.25, 1.5, 2.0] {
-        let .Some(p) = film_place(s.app.desk, ui.Size { w: zonda_ui.WINDOW_W, h: zonda_ui.WINDOW_H }, scale, false) else { assert false; return }
-        let (pane_x, _) = canvas_pane(s.app.desk, zonda_ui.WINDOW_W)
-        for edge in [(pane_x + p.x) * scale, (zonda_ui.TOP_BAR_H + p.y) * scale] { assert (edge - edge.round()).abs() < 0.01f32 }
+        let .Some(p) = film_place(s.app.desk, window, scale, false) else { assert false; return }
+        for edge in [(slot[0].to_f32() + p.x) * scale, (slot[1].to_f32() + p.y) * scale] { assert (edge - edge.round()).abs() < 0.01f32 }
         assert (p.w * scale - p.px_w.to_f32()).abs() < 0.01f32 && (p.h * scale - p.px_h.to_f32()).abs() < 0.01f32
         // Never beyond the place that the canvas panel gives it.
-        assert ((pane_x + p.x).to_f64() - slot[0]).abs() < 1.0 && (p.w.to_f64() - slot[2]).abs() < 2.0
+        assert p.x >= 0.0 && p.x < 1.0 && p.y >= 0.0 && p.y < 1.0
+        assert (p.w.to_f64() - slot[2]).abs() < 2.0 && (p.h.to_f64() - slot[3]).abs() < 2.0
+        // The comparison's bar above it takes from its height.
+        let .Some(under) = film_place(s.app.desk, window, scale, false, 40.0) else { assert false; return }
+        assert (p.h - under.h - 40.0).abs() < 1.5 && under.w == p.w
     }
-    assert film_place(s.app.desk, ui.Size { w: zonda_ui.WINDOW_W, h: zonda_ui.WINDOW_H }, 0.0, false) is .None
+    assert film_place(s.app.desk, window, 0.0, false) is .None
 }
 
 test "while it plays the window is never built, and looks as if it had been" {
@@ -198,6 +331,14 @@ test "while it plays the window is never built, and looks as if it had been" {
         assert sh.screenshot("$dir/built.png")
         let (moved, built) = (zonda.picture.decode_png_bytes(std.sys.Fs.read("$dir/moved.png")?)?, zonda.picture.decode_png_bytes(std.sys.Fs.read("$dir/built.png")?)?)
         assert moved.pixels == built.pixels
+        // Every line of the playhead is among those pixels: the ruler's needle, and one in every lane.
+        let lines: u64 = 0
+        for one in w.slab.v.decl.live_boxes {
+            let at = w.slab.shown.presented[one.node.to_u64()]
+            let x = at.x + normalized_progress(app.panels.player.at, ms(1000)) * (at.w - 2.0)
+            if one.slot > 0 && has_line(moved, x, at.y + 3.0) { lines += 1 }
+        }
+        assert w.slab.v.decl.live_boxes.len() == 6 && lines == 5
 
         // Paused, nothing happens any more. Closing leaves the slot empty and the place as it was.
         app.panels.player.playing = false
@@ -211,6 +352,13 @@ test "while it plays the window is never built, and looks as if it had been" {
         assert app.panels.player.film is .None && app.panels.player.place is .None && app.panels.player.at == at
         sh.close()
     }
+}
+
+/// Whether an amber line starts at `x`, which the window rounds to a whole pixel.
+priv fn has_line(shot: zonda.picture.RgbaImageBuffer, x: f32, y: f32) -> bool {
+    let first = (y.to_u64() * shot.width.to_u64() + x.to_u64()) * 4
+    for at in [first, first + 4] { if shot.pixels[at] == 0xE7 && shot.pixels[at + 1] == 0xA4 && shot.pixels[at + 2] == 0x3B { return true } }
+    false
 }
 
 @derive(Copy)
