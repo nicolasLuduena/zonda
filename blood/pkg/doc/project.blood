@@ -1,0 +1,268 @@
+// Core `Project` document model, validation, and canonical pretty JSON serialization,
+// ported from `crates/zonda-doc/src/project.rs`.
+namespace zonda.doc
+
+/// Current `zonda.json` schema version.
+pub const SCHEMA_VERSION: u32 = 1
+
+/// Canonical Git-friendly document filename stored at the root of a Zonda Project.
+pub const PROJECT_FILE_NAME: str = "zonda.json"
+
+/// Gitignored machine-local internals directory stored inside a Zonda Project.
+pub const INTERNALS_DIR_NAME: str = ".zonda"
+
+/// Namespaced key under `Project.ext` for caption styles.
+pub const CAPTION_STYLE_EXT_NAMESPACE: str = "zonda.caption_styles"
+
+/// Namespaced key under `Project.ext` for shader effects.
+pub const SHADER_EFFECTS_EXT_NAMESPACE: str = "zonda.shader_effects"
+
+/// Core project document persisted in `zonda.json`.
+/// Unmodelled sections (`transcripts`, `variables`, `variable_bindings`, `timed_shapes`,
+/// `deliverables`, `ext`) preserve their JSON payloads for lossless round-trips.
+pub struct Project {
+    pub schema_version: u32
+    pub title: str
+    pub created_at: str
+    pub updated_at: str
+    pub media: Map<str, str>
+    pub transcripts: Map<str, str>
+    pub variables: Map<str, str>
+    pub variable_bindings: Vec<str>
+    pub compositions: Map<str, str>
+    pub audio_tracks: Map<str, str>
+    pub timed_shapes: Map<str, str>
+    pub deliverables: Map<str, str>
+    pub ext: Map<str, str>
+}
+
+pub fn Project.new(title: str, timestamp: str) -> Project fails { DocError } {
+    let project = Project {
+        schema_version: SCHEMA_VERSION,
+        title: title.clone(),
+        created_at: timestamp.clone(),
+        updated_at: timestamp.clone(),
+        media: Map.new(),
+        transcripts: Map.new(),
+        variables: Map.new(),
+        variable_bindings: [],
+        compositions: Map.new(),
+        audio_tracks: Map.new(),
+        timed_shapes: Map.new(),
+        deliverables: Map.new(),
+        ext: Map.new(),
+    }
+    project.validate()?
+    project
+}
+
+pub fn Project.validate(p: Project) fails { DocError } {
+    if p.schema_version != SCHEMA_VERSION {
+        fail .UnsupportedSchemaVersion { found: p.schema_version, expected: SCHEMA_VERSION }
+    }
+    if is_blank(p.title) {
+        fail .InvalidProjectName { name: p.title.clone(), reason: "project title cannot be empty or whitespace" }
+    }
+    if contains_nul(p.title) {
+        fail .InvalidProjectName { name: p.title.clone(), reason: "project title cannot contain NUL bytes" }
+    }
+    if is_blank(p.created_at) {
+        fail .InvalidField { field: "created_at", reason: "timestamp cannot be empty" }
+    }
+    if is_blank(p.updated_at) {
+        fail .InvalidField { field: "updated_at", reason: "timestamp cannot be empty" }
+    }
+    for key in sorted_keys(p.ext) {
+        if is_blank(key) || contains_nul(key) || contains_control(key) {
+            fail .InvalidField {
+                field: "ext",
+                reason: "project extension key cannot be empty or contain control characters",
+            }
+        }
+        if p.ext.lookup(key) is .Some(val) {
+            validate_json_depth(std.bytes.of_str(val), DEFAULT_MAX_JSON_DEPTH)?
+        }
+    }
+}
+
+pub fn Project.from_json_bytes(bytes: [u8]) -> Project fails { DocError } {
+    Project.from_json_bytes_with_limits(bytes, ParseLimits.default())?
+}
+
+pub fn Project.from_json_bytes_with_limits(bytes: [u8], limits: ParseLimits) -> Project fails { DocError } {
+    if bytes.len > limits.max_bytes {
+        fail .FileTooLarge { actual: bytes.len, max: limits.max_bytes }
+    }
+    validate_json_depth(bytes, limits.max_depth)?
+    let text = try {
+        std.text.from_utf8_slice(bytes)?
+    } catch {
+        std.Malformed { at } => fail .InvalidUtf8 { valid_up_to: at, detail: "invalid utf-8 sequence at byte $at" },
+    }
+    let project = decode_project(text)?
+    project.validate()?
+    project
+}
+
+pub fn Project.from_json_str(input: str) -> Project fails { DocError } {
+    Project.from_json_bytes(std.bytes.of_str(input))?
+}
+
+pub fn Project.from_json_str_with_limits(input: str, limits: ParseLimits) -> Project fails { DocError } {
+    Project.from_json_bytes_with_limits(std.bytes.of_str(input), limits)?
+}
+
+pub fn Project.to_json_pretty(p: Project) -> str fails { DocError } {
+    p.validate()?
+    let w = std.json.Writer.new()
+    w.begin_object()
+    w.field_u64("schema_version", p.schema_version.to_u64())
+    w.field_str("title", p.title)
+    w.field_str("created_at", p.created_at)
+    w.field_str("updated_at", p.updated_at)
+    write_raw_map_opt(mut w, "media", p.media)?
+    write_raw_map_opt(mut w, "transcripts", p.transcripts)?
+    write_raw_map_opt(mut w, "variables", p.variables)?
+    write_raw_array_opt(mut w, "variable_bindings", p.variable_bindings)?
+    write_raw_map_opt(mut w, "compositions", p.compositions)?
+    write_raw_map_opt(mut w, "audio_tracks", p.audio_tracks)?
+    write_raw_map_opt(mut w, "timed_shapes", p.timed_shapes)?
+    write_raw_map_opt(mut w, "deliverables", p.deliverables)?
+    write_raw_map_always(mut w, "ext", p.ext)?
+    w.end_object()
+    format_pretty_newline(w.finish())?
+}
+
+priv fn write_raw_map_opt(mut w: std.json.Writer, name: str, map: Map<str, str>) fails { DocError } {
+    if map.len() == 0 { return () }
+    write_raw_map_always(mut w, name, map)?
+}
+
+priv fn write_raw_map_always(mut w: std.json.Writer, name: str, map: Map<str, str>) fails { DocError } {
+    w.key(name)
+    w.begin_object()
+    for k in sorted_keys(map) {
+        let .Some(v) = map.lookup(k) else { continue }
+        try { w.field_raw(k, v)? } catch { bad => fail malformed(.Syntax, bad.format()) }
+    }
+    w.end_object()
+}
+
+priv fn write_raw_array_opt(mut w: std.json.Writer, name: str, items: Vec<str>) fails { DocError } {
+    if items.is_empty() { return () }
+    w.key(name)
+    w.begin_array()
+    for item in items {
+        try { w.raw(item)? } catch { bad => fail malformed(.Syntax, bad.format()) }
+    }
+    w.end_array()
+}
+
+priv fn decode_project(text: str) -> Project fails { DocError } {
+    let r = JsonReader.new(text)
+    r.begin_object()?
+    let schema_version: Option<u32> = .None
+    let title: Option<str> = .None
+    let created_at: Option<str> = .None
+    let updated_at: Option<str> = .None
+    let media: Option<Map<str, str>> = .None
+    let transcripts: Option<Map<str, str>> = .None
+    let variables: Option<Map<str, str>> = .None
+    let variable_bindings: Option<Vec<str>> = .None
+    let compositions: Option<Map<str, str>> = .None
+    let audio_tracks: Option<Map<str, str>> = .None
+    let timed_shapes: Option<Map<str, str>> = .None
+    let deliverables: Option<Map<str, str>> = .None
+    let ext: Option<Map<str, str>> = .None
+    let first = true
+    while r.next_key(first)? is .Some(key) {
+        first = false
+        match key {
+            "schema_version" => {
+                if schema_version is .Some(_) { fail malformed(.Data, "duplicate field `schema_version`") }
+                schema_version = .Some(r.read_u32()?)
+            },
+            "title" => {
+                if title is .Some(_) { fail malformed(.Data, "duplicate field `title`") }
+                title = .Some(r.read_str()?)
+            },
+            "created_at" => {
+                if created_at is .Some(_) { fail malformed(.Data, "duplicate field `created_at`") }
+                created_at = .Some(r.read_str()?)
+            },
+            "updated_at" => {
+                if updated_at is .Some(_) { fail malformed(.Data, "duplicate field `updated_at`") }
+                updated_at = .Some(r.read_str()?)
+            },
+            "media" => {
+                if media is .Some(_) { fail malformed(.Data, "duplicate field `media`") }
+                media = .Some(r.read_raw_map()?)
+            },
+            "transcripts" => {
+                if transcripts is .Some(_) { fail malformed(.Data, "duplicate field `transcripts`") }
+                transcripts = .Some(r.read_raw_map()?)
+            },
+            "variables" => {
+                if variables is .Some(_) { fail malformed(.Data, "duplicate field `variables`") }
+                variables = .Some(r.read_raw_map()?)
+            },
+            "variable_bindings" => {
+                if variable_bindings is .Some(_) { fail malformed(.Data, "duplicate field `variable_bindings`") }
+                variable_bindings = .Some(r.read_raw_array()?)
+            },
+            "compositions" => {
+                if compositions is .Some(_) { fail malformed(.Data, "duplicate field `compositions`") }
+                compositions = .Some(r.read_raw_map()?)
+            },
+            "audio_tracks" => {
+                if audio_tracks is .Some(_) { fail malformed(.Data, "duplicate field `audio_tracks`") }
+                audio_tracks = .Some(r.read_raw_map()?)
+            },
+            "timed_shapes" => {
+                if timed_shapes is .Some(_) { fail malformed(.Data, "duplicate field `timed_shapes`") }
+                timed_shapes = .Some(r.read_raw_map()?)
+            },
+            "deliverables" => {
+                if deliverables is .Some(_) { fail malformed(.Data, "duplicate field `deliverables`") }
+                deliverables = .Some(r.read_raw_map()?)
+            },
+            "ext" => {
+                if ext is .Some(_) { fail malformed(.Data, "duplicate field `ext`") }
+                ext = .Some(read_ext_map(mut r)?)
+            },
+            _ => fail malformed(.Data, "unknown field `$key`"),
+        }
+    }
+    r.expect_eof()?
+    let .Some(sv) = schema_version else { fail malformed(.Data, "missing field `schema_version`") }
+    let .Some(t) = title else { fail malformed(.Data, "missing field `title`") }
+    let .Some(ca) = created_at else { fail malformed(.Data, "missing field `created_at`") }
+    let .Some(ua) = updated_at else { fail malformed(.Data, "missing field `updated_at`") }
+    Project {
+        schema_version: sv,
+        title: move t,
+        created_at: move ca,
+        updated_at: move ua,
+        media: media ?? Map.new(),
+        transcripts: transcripts ?? Map.new(),
+        variables: variables ?? Map.new(),
+        variable_bindings: variable_bindings ?? [],
+        compositions: compositions ?? Map.new(),
+        audio_tracks: audio_tracks ?? Map.new(),
+        timed_shapes: timed_shapes ?? Map.new(),
+        deliverables: deliverables ?? Map.new(),
+        ext: ext ?? Map.new(),
+    }
+}
+
+priv fn read_ext_map(mut r: JsonReader) -> Map<str, str> fails { DocError } {
+    r.begin_object()?
+    let out: Map<str, str> = Map.new()
+    let first = true
+    while r.next_key(first)? is .Some(key) {
+        first = false
+        let val = r.read_canonical_value()?
+        out.insert(move key, move val)
+    }
+    out
+}

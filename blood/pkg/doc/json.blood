@@ -1,0 +1,501 @@
+// Single-pass RFC 8259 JSON reader and canonicalizer matching `serde_json` error categories
+// (`Eof`, `Syntax`, `Data`) and `serde_json::Value` key sorting.
+namespace zonda.doc
+
+/// Stateful streaming JSON reader over validated UTF-8 bytes.
+pub struct JsonReader {
+    pub src: str
+    pub at: u64 = 0
+}
+
+pub fn JsonReader.new(src: str) -> JsonReader { JsonReader { src: src.clone(), at: 0 } }
+
+pub fn JsonReader.len(r: JsonReader) -> u64 { r.src.len() }
+
+pub fn JsonReader.skip_ws(mut r: JsonReader) {
+    let n = r.src.len()
+    while r.at < n {
+        let b = r.src.byte(r.at)
+        if b == ' ' || b == '\t' || b == '\n' || b == '\r' {
+            r.at += 1
+        } else {
+            break
+        }
+    }
+}
+
+pub fn JsonReader.peek(mut r: JsonReader) -> Option<u8> {
+    r.skip_ws()
+    if r.at < r.src.len() { .Some(r.src.byte(r.at)) } else { .None }
+}
+
+pub fn JsonReader.expect_eof(mut r: JsonReader) fails { DocError } {
+    r.skip_ws()
+    if r.at != r.src.len() {
+        fail malformed(.Syntax, "trailing characters at byte ${r.at}")
+    }
+}
+
+pub fn malformed(class: JsonErrorClass, detail: str) -> DocError {
+    DocError.MalformedJson { class, detail: detail.clone() }
+}
+
+pub fn JsonReader.expect_byte(mut r: JsonReader, want: u8, what: str) fails { DocError } {
+    r.skip_ws()
+    if r.at >= r.src.len() { fail malformed(.Eof, "EOF while expecting $what") }
+    if r.src.byte(r.at) != want { fail malformed(.Syntax, "expected $what at byte ${r.at}") }
+    r.at += 1
+}
+
+/// Validates and consumes a JSON literal (`true`, `false`, `null`), distinguishing EOF vs Syntax.
+priv fn JsonReader.consume_literal(mut r: JsonReader, lit: str) fails { DocError } {
+    let n = r.src.len()
+    for i in 0..lit.len() {
+        if r.at >= n { fail malformed(.Eof, "EOF while parsing literal") }
+        if r.src.byte(r.at) != lit.byte(i) { fail malformed(.Syntax, "expected `$lit` at byte ${r.at}") }
+        r.at += 1
+    }
+}
+
+/// Validates and consumes a JSON number token per RFC 8259.
+/// Returns `(start, end, is_float)` where `is_float` is true if `.` or `e`/`E` appeared.
+priv fn JsonReader.scan_number(mut r: JsonReader) -> (u64, u64, bool) fails { DocError } {
+    r.skip_ws()
+    let n = r.src.len()
+    let start = r.at
+    if r.at >= n { fail malformed(.Eof, "EOF while parsing a number") }
+    if r.src.byte(r.at) == '-' {
+        r.at += 1
+        if r.at >= n { fail malformed(.Eof, "EOF while parsing a number") }
+    }
+    let first = r.src.byte(r.at)
+    if first == '0' {
+        r.at += 1
+    } else if first >= '1' && first <= '9' {
+        r.at += 1
+        while r.at < n && is_digit(r.src.byte(r.at)) { r.at += 1 }
+    } else {
+        fail malformed(.Syntax, "invalid number at byte ${r.at}")
+    }
+    let is_float = false
+    if r.at < n && r.src.byte(r.at) == '.' {
+        is_float = true
+        r.at += 1
+        if r.at >= n { fail malformed(.Eof, "EOF while parsing a number") }
+        if !is_digit(r.src.byte(r.at)) { fail malformed(.Syntax, "invalid decimal fraction at byte ${r.at}") }
+        while r.at < n && is_digit(r.src.byte(r.at)) { r.at += 1 }
+    }
+    if r.at < n && (r.src.byte(r.at) == 'e' || r.src.byte(r.at) == 'E') {
+        is_float = true
+        r.at += 1
+        if r.at >= n { fail malformed(.Eof, "EOF while parsing a number") }
+        let sign = r.src.byte(r.at)
+        if sign == '+' || sign == '-' {
+            r.at += 1
+            if r.at >= n { fail malformed(.Eof, "EOF while parsing a number") }
+        }
+        if !is_digit(r.src.byte(r.at)) { fail malformed(.Syntax, "invalid exponent at byte ${r.at}") }
+        while r.at < n && is_digit(r.src.byte(r.at)) { r.at += 1 }
+    }
+    (start, r.at, is_float)
+}
+
+priv fn is_digit(b: u8) -> bool { b >= '0' && b <= '9' }
+
+/// When the caller expects a specific JSON type and sees a different starting byte,
+/// match `serde_json`: validate any leading literal/number syntax if applicable,
+/// return `Eof` at EOF, `Syntax` for garbage bytes, and `Data` for a valid wrong-type token.
+priv fn JsonReader.reject_wrong_type(mut r: JsonReader, expected: str) fails { DocError } {
+    r.skip_ws()
+    if r.at >= r.src.len() { fail malformed(.Eof, "EOF while parsing $expected") }
+    let b = r.src.byte(r.at)
+    match b {
+        '{' | '[' => fail malformed(.Data, "invalid type, expected $expected"),
+        '"' => {
+            let _ = r.read_str()?
+            fail malformed(.Data, "invalid type, expected $expected")
+        },
+        't' => {
+            r.consume_literal("true")?
+            fail malformed(.Data, "invalid type, expected $expected")
+        },
+        'f' => {
+            r.consume_literal("false")?
+            fail malformed(.Data, "invalid type, expected $expected")
+        },
+        'n' => {
+            r.consume_literal("null")?
+            fail malformed(.Data, "invalid type, expected $expected")
+        },
+        x if x == '-' || is_digit(x) => {
+            let _ = r.scan_number()?
+            fail malformed(.Data, "invalid type, expected $expected")
+        },
+        _ => fail malformed(.Syntax, "expected $expected at byte ${r.at}"),
+    }
+}
+
+/// Validates and decodes a JSON string token, classifying EOF vs Syntax accurately.
+pub fn JsonReader.read_str(mut r: JsonReader) -> str fails { DocError } {
+    r.skip_ws()
+    if r.at >= r.src.len() { fail malformed(.Eof, "EOF while parsing a string") }
+    if r.src.byte(r.at) != '"' { r.reject_wrong_type("a string")? }
+    let start = r.at
+    let bytes = std.bytes.of_str(r.src)
+    let pos = r.at
+    let res = try std.json.get_str(bytes, mut pos)
+    match res {
+        .Ok(s) => {
+            r.at = pos
+            s
+        },
+        .Err(bad) => {
+            let class = classify_string_error(r.src, start)
+            fail malformed(class, bad.format())
+        },
+    }
+}
+
+/// Scans a malformed JSON string starting at `start` (`"`) to tell `Eof` from `Syntax`
+/// identically to `serde_json`.
+priv fn classify_string_error(src: str, start: u64) -> JsonErrorClass {
+    let n = src.len()
+    let i = start + 1
+    while i < n {
+        let b = src.byte(i)
+        if b == '"' { return .Syntax }
+        if b < 0x20 { return .Syntax }
+        if b == '\\' {
+            i += 1
+            if i >= n { return .Eof }
+            let esc = src.byte(i)
+            match esc {
+                '"' | '\\' | '/' | 'b' | 'f' | 'n' | 'r' | 't' => { i += 1 },
+                'u' => {
+                    i += 1
+                    for _ in 0..4u64 {
+                        if i >= n { return .Eof }
+                        if !is_hex_byte(src.byte(i)) { return .Syntax }
+                        i += 1
+                    }
+                },
+                _ => return .Syntax,
+            }
+        } else {
+            i += 1
+        }
+    }
+    .Eof
+}
+
+priv fn is_hex_byte(b: u8) -> bool {
+    (b >= '0' && b <= '9') || (b >= 'a' && b <= 'f') || (b >= 'A' && b <= 'F')
+}
+
+pub fn JsonReader.read_bool(mut r: JsonReader) -> bool fails { DocError } {
+    r.skip_ws()
+    if r.at >= r.src.len() { fail malformed(.Eof, "EOF while parsing a boolean") }
+    match r.src.byte(r.at) {
+        't' => {
+            r.consume_literal("true")?
+            true
+        },
+        'f' => {
+            r.consume_literal("false")?
+            false
+        },
+        _ => {
+            r.reject_wrong_type("a boolean")?
+            false
+        },
+    }
+}
+
+pub fn JsonReader.read_u32(mut r: JsonReader) -> u32 fails { DocError } {
+    let v = r.read_u64()?
+    if v > 4_294_967_295 { fail malformed(.Data, "u32 out of range") }
+    v.to_u32()
+}
+
+pub fn JsonReader.read_u64(mut r: JsonReader) -> u64 fails { DocError } {
+    r.skip_ws()
+    if r.at >= r.src.len() { fail malformed(.Eof, "EOF while parsing a number") }
+    let b = r.src.byte(r.at)
+    if b != '-' && !is_digit(b) { r.reject_wrong_type("u64")? }
+    let (start, end, is_float) = r.scan_number()?
+    let token = "${r.src[start..end]}"
+    if is_float { fail malformed(.Data, "invalid type: floating point, expected u64") }
+    if b == '-' { fail malformed(.Data, "invalid value: negative integer, expected u64") }
+    try { std.num.parse_u64(token)? } catch { _ => fail malformed(.Data, "u64 out of range") }
+}
+
+pub fn JsonReader.read_i64(mut r: JsonReader) -> i64 fails { DocError } {
+    r.skip_ws()
+    if r.at >= r.src.len() { fail malformed(.Eof, "EOF while parsing a number") }
+    let b = r.src.byte(r.at)
+    if b != '-' && !is_digit(b) { r.reject_wrong_type("i64")? }
+    let (start, end, is_float) = r.scan_number()?
+    let token = "${r.src[start..end]}"
+    if is_float { fail malformed(.Data, "invalid type: floating point, expected i64") }
+    if token == "-0" { fail malformed(.Data, "invalid type: floating point `-0.0`, expected i64") }
+    try { std.num.parse_i64(token)? } catch { _ => fail malformed(.Data, "i64 out of range") }
+}
+
+pub fn JsonReader.read_f32(mut r: JsonReader) -> f32 fails { DocError } {
+    r.skip_ws()
+    if r.at >= r.src.len() { fail malformed(.Eof, "EOF while parsing a number") }
+    let b = r.src.byte(r.at)
+    if b != '-' && !is_digit(b) { r.reject_wrong_type("f32")? }
+    let (start, end, _) = r.scan_number()?
+    let token = "${r.src[start..end]}"
+    let parsed = try { std.num.parse_f64(token)? } catch { _ => fail malformed(.Data, "number out of range") }
+    if (parsed.to_bits() & std.f64.INF) == std.f64.INF {
+        fail malformed(.Data, "number out of range")
+    }
+    parsed.to_f32()
+}
+
+pub fn JsonReader.begin_object(mut r: JsonReader) fails { DocError } {
+    r.skip_ws()
+    if r.at >= r.src.len() { fail malformed(.Eof, "EOF while parsing an object") }
+    if r.src.byte(r.at) != '{' { r.reject_wrong_type("a map")? }
+    r.at += 1
+}
+
+/// Reads the next object key, or returns `.None` after consuming `}`.
+pub fn JsonReader.next_key(mut r: JsonReader, first: bool) -> Option<str> fails { DocError } {
+    r.skip_ws()
+    if r.at >= r.src.len() { fail malformed(.Eof, "EOF while parsing an object") }
+    let b = r.src.byte(r.at)
+    if b == '}' {
+        r.at += 1
+        return .None
+    }
+    if !first {
+        if b != ',' { fail malformed(.Syntax, "expected `,` or `}` at byte ${r.at}") }
+        r.at += 1
+        r.skip_ws()
+        if r.at >= r.src.len() { fail malformed(.Eof, "EOF while parsing an object") }
+    }
+    if r.src.byte(r.at) != '"' {
+        fail malformed(.Syntax, "key must be a string at byte ${r.at}")
+    }
+    let key = r.read_str()?
+    r.expect_byte(':', "`:`")?
+    .Some(move key)
+}
+
+pub fn JsonReader.begin_array(mut r: JsonReader) fails { DocError } {
+    r.skip_ws()
+    if r.at >= r.src.len() { fail malformed(.Eof, "EOF while parsing a list") }
+    if r.src.byte(r.at) != '[' { r.reject_wrong_type("a sequence")? }
+    r.at += 1
+}
+
+/// Returns `true` if another element follows (consuming `,` when `!first`),
+/// or `false` after consuming `]`.
+pub fn JsonReader.next_elem(mut r: JsonReader, first: bool) -> bool fails { DocError } {
+    r.skip_ws()
+    if r.at >= r.src.len() { fail malformed(.Eof, "EOF while parsing a list") }
+    let b = r.src.byte(r.at)
+    if b == ']' {
+        r.at += 1
+        return false
+    }
+    if !first {
+        if b != ',' { fail malformed(.Syntax, "expected `,` or `]` at byte ${r.at}") }
+        r.at += 1
+        r.skip_ws()
+        if r.at >= r.src.len() { fail malformed(.Eof, "EOF while parsing a list") }
+        if r.src.byte(r.at) == ']' { fail malformed(.Syntax, "trailing comma at byte ${r.at}") }
+    }
+    true
+}
+
+/// Validates and consumes any JSON value, returning its exact raw source slice.
+pub fn JsonReader.read_raw_value(mut r: JsonReader) -> str fails { DocError } {
+    r.skip_ws()
+    let start = r.at
+    r.skip_any_value()?
+    "${r.src[start..r.at]}"
+}
+
+/// Validates and skips any JSON value (recursively; safe because pre-decode depth is bounded).
+pub fn JsonReader.skip_any_value(mut r: JsonReader) fails { DocError } {
+    r.skip_ws()
+    if r.at >= r.src.len() { fail malformed(.Eof, "EOF while parsing a value") }
+    match r.src.byte(r.at) {
+        '{' => {
+            r.at += 1
+            let first = true
+            while r.next_key(first)? is .Some(_) {
+                first = false
+                r.skip_any_value()?
+            }
+        },
+        '[' => {
+            r.at += 1
+            let first = true
+            while r.next_elem(first)? {
+                first = false
+                r.skip_any_value()?
+            }
+        },
+        '"' => { let _ = r.read_str()? },
+        't' => r.consume_literal("true")?,
+        'f' => r.consume_literal("false")?,
+        'n' => r.consume_literal("null")?,
+        x if x == '-' || is_digit(x) => {
+            let (start, end, is_float) = r.scan_number()?
+            if is_float {
+                let token = "${r.src[start..end]}"
+                let parsed = try { std.num.parse_f64(token)? } catch { _ => fail malformed(.Data, "number out of range") }
+                if (parsed.to_bits() & std.f64.INF) == std.f64.INF {
+                    fail malformed(.Data, "number out of range")
+                }
+            }
+        },
+        _ => fail malformed(.Syntax, "expected value at byte ${r.at}"),
+    }
+}
+
+/// Parses a JSON object of `{key: raw_value}` into a `Map<str, str>` (last key wins on duplicate).
+pub fn JsonReader.read_raw_map(mut r: JsonReader) -> Map<str, str> fails { DocError } {
+    r.begin_object()?
+    let out: Map<str, str> = Map.new()
+    let first = true
+    while r.next_key(first)? is .Some(key) {
+        first = false
+        let val = r.read_raw_value()?
+        out.insert(move key, move val)
+    }
+    out
+}
+
+/// Parses a JSON array of raw values into a `Vec<str>`.
+pub fn JsonReader.read_raw_array(mut r: JsonReader) -> Vec<str> fails { DocError } {
+    r.begin_array()?
+    let out: Vec<str> = []
+    let first = true
+    while r.next_elem(first)? {
+        first = false
+        out.push(r.read_raw_value()?)
+    }
+    out
+}
+
+/// Parses any JSON value and emits canonical compact JSON matching `serde_json::Value`:
+/// object keys sorted in UTF-8 byte order (last wins on duplicates), strings re-encoded,
+/// numbers formatted via `u64`/`i64`/`f64` like `serde_json::Value`.
+pub fn JsonReader.read_canonical_value(mut r: JsonReader) -> str fails { DocError } {
+    let w = std.json.Writer.new()
+    r.write_canonical_value(mut w)?
+    w.finish()
+}
+
+priv fn JsonReader.write_canonical_value(mut r: JsonReader, mut w: std.json.Writer) fails { DocError } {
+    r.skip_ws()
+    if r.at >= r.src.len() { fail malformed(.Eof, "EOF while parsing a value") }
+    match r.src.byte(r.at) {
+        '{' => {
+            r.at += 1
+            let entries: Map<str, str> = Map.new()
+            let first = true
+            while r.next_key(first)? is .Some(key) {
+                first = false
+                let val = r.read_canonical_value()?
+                entries.insert(move key, move val)
+            }
+            let keys = sorted_keys(entries)
+            w.begin_object()
+            for k in keys {
+                let .Some(v) = entries.lookup(k) else { continue }
+                try { w.field_raw(k, v)? } catch { _ => fail malformed(.Syntax, "internal canonical json error") }
+            }
+            w.end_object()
+        },
+        '[' => {
+            r.at += 1
+            w.begin_array()
+            let first = true
+            while r.next_elem(first)? {
+                first = false
+                r.write_canonical_value(mut w)?
+            }
+            w.end_array()
+        },
+        '"' => w.str(r.read_str()?),
+        't' => {
+            r.consume_literal("true")?
+            w.bool(true)
+        },
+        'f' => {
+            r.consume_literal("false")?
+            w.bool(false)
+        },
+        'n' => {
+            r.consume_literal("null")?
+            w.null()
+        },
+        x if x == '-' || is_digit(x) => {
+            let (start, end, is_float) = r.scan_number()?
+            let token = "${r.src[start..end]}"
+            if !is_float {
+                if token.starts_with("-") {
+                    if token == "-0" {
+                        w.f64(-0.0f64)
+                    } else {
+                        let parsed: Option<i64> = try std.num.parse_i64(token)
+                        match parsed {
+                            .Some(n) => w.i64(n),
+                            .None => {
+                                let f = parse_finite_f64(token)?
+                                w.f64(f)
+                            },
+                        }
+                    }
+                } else {
+                    let parsed: Option<u64> = try std.num.parse_u64(token)
+                    match parsed {
+                        .Some(n) => w.u64(n),
+                        .None => {
+                            let f = parse_finite_f64(token)?
+                            w.f64(f)
+                        },
+                    }
+                }
+            } else {
+                let f = parse_finite_f64(token)?
+                w.f64(f)
+            }
+        },
+        _ => fail malformed(.Syntax, "expected value at byte ${r.at}"),
+    }
+}
+
+priv fn parse_finite_f64(token: str) -> f64 fails { DocError } {
+    let f = try { std.num.parse_f64(token)? } catch { _ => fail malformed(.Data, "number out of range") }
+    if (f.to_bits() & std.f64.INF) == std.f64.INF {
+        fail malformed(.Data, "number out of range")
+    }
+    f
+}
+
+/// Returns the keys of `map` sorted in ascending UTF-8 byte order (matching Rust's `BTreeMap<String, _>`).
+pub fn sorted_keys<V>(map: Map<str, V>) -> Vec<str> {
+    let keys: Vec<str> = []
+    for k in map.keys_view() { keys.push(k.clone()) }
+    keys.sort()
+    keys
+}
+
+/// Formats compact JSON with 2-space indentation and appends a trailing newline,
+/// matching `serde_json::to_string_pretty` + `'\n'`.
+pub fn format_pretty_newline(compact: str) -> str fails { DocError } {
+    let pretty = try {
+        std.json.format_pretty(compact)?
+    } catch {
+        bad => fail malformed(.Syntax, bad.format()),
+    }
+    "$pretty\n"
+}
