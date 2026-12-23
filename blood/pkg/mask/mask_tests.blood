@@ -1,0 +1,488 @@
+// Unit and adversarial edge-case tests for `zonda.mask`: scanline brush-capsule rasterizer
+// exactness vs brute-force distance, deterministic grayscale PNG encoder, bounded mask/image
+// validation, FIFO/symlink/path-escape/oversized-image checks, temp mask materialization,
+// 4K adversarial stress + cancellation, and pure inpaint/matte target & command builders.
+namespace zonda.mask
+
+priv fn brute_force_brush_pixels(
+    strokes: Vec<InpaintBrushStroke>,
+    width: u32,
+    height: u32,
+) -> Vec<u8> {
+    let w_u64 = width.to_u64()
+    let h_u64 = height.to_u64()
+    let out = alloc_zero_pixels(w_u64 * h_u64)
+    let w_f = width.to_f64()
+    let h_f = height.to_f64()
+    let min_dim = (if width < height { width } else { height }).to_f64()
+
+    for stroke in strokes {
+        let radius_px = max_f64(stroke.radius.to_f64() * min_dim, 1.0f64)
+        let r_sq = radius_px * radius_px
+        let plen = stroke.points.len()
+        let segs: Vec<(f64, f64, f64, f64)> = []
+        if plen == 1 {
+            let p = stroke.points[0]
+            segs.push((p.x.to_f64() * w_f, p.y.to_f64() * h_f, p.x.to_f64() * w_f, p.y.to_f64() * h_f))
+        } else {
+            let i: u64 = 0
+            while i + 1 < plen {
+                let a = stroke.points[i]
+                let b = stroke.points[i + 1]
+                segs.push((a.x.to_f64() * w_f, a.y.to_f64() * h_f, b.x.to_f64() * w_f, b.y.to_f64() * h_f))
+                i += 1
+            }
+        }
+        let y: u32 = 0
+        while y < height {
+            let py = y.to_f64() + 0.5f64
+            let x: u32 = 0
+            while x < width {
+                let px = x.to_f64() + 0.5f64
+                for seg in segs {
+                    if point_to_segment_dist_sq(px, py, seg.0, seg.1, seg.2, seg.3) <= r_sq {
+                        out[y.to_u64() * w_u64 + x.to_u64()] = 255u8
+                        break
+                    }
+                }
+                x += 1u32
+            }
+            y += 1u32
+        }
+    }
+    out
+}
+
+priv fn make_test_project(project_dir: str, asset_rel: str, img_bytes: [u8]) -> zonda.doc.Project needs { std.sys.Fs } fails { std.sys.IoError, zonda.doc.DocError } {
+    std.sys.Fs.make_dir_all("$project_dir/assets")?
+    std.sys.Fs.make_dir_all("$project_dir/.zonda/cache")?
+    let img_path = "$project_dir/$asset_rel"
+    let img_vec: Vec<u8> = []
+    img_vec.push_bytes(img_bytes)
+    std.sys.Fs.write(img_path, img_vec)?
+    let sha = zonda.doc.sha256_bytes(img_bytes)
+
+    let media: Map<str, zonda.doc.SmartMedia> = Map.new()
+    media.insert("media-hero", zonda.doc.SmartMedia {
+        id: "media-hero",
+        kind: .Image,
+        storage: .CopiedAsset,
+        asset_path: asset_rel.clone(),
+        size_bytes: img_bytes.len(),
+        sha256: sha,
+        width: 32u32,
+        height: 32u32,
+    })
+
+    let comps: Map<str, zonda.doc.Composition> = Map.new()
+    comps.insert("comp-main", zonda.doc.Composition {
+        id: "comp-main",
+        name: "Main",
+        body: .Static {
+            pages: [
+                zonda.doc.Page {
+                    id: "page-1",
+                    name: "Slide 1",
+                    width: 200u32,
+                    height: 200u32,
+                    background: zonda.doc.ColorRgba.from_u8(16u8, 20u8, 28u8, 255u8),
+                    layers: [
+                        zonda.doc.Layer {
+                            id: "layer-hero",
+                            name: "Hero",
+                            visible: true,
+                            locked: false,
+                            opacity: 1.0f32,
+                            transform: zonda.doc.Transform2D.identity(),
+                            content: .Image { media_id: "media-hero" },
+                        },
+                        zonda.doc.Layer {
+                            id: "layer-title",
+                            name: "Title",
+                            visible: true,
+                            locked: false,
+                            opacity: 1.0f32,
+                            transform: zonda.doc.Transform2D.identity(),
+                            content: .Text {
+                                text: "Hello",
+                                language: "en",
+                                style: zonda.doc.TextStyle {
+                                    font_family: "Inter",
+                                    font_size: 24.0f32,
+                                    font_weight: 400u16,
+                                    color: zonda.doc.ColorRgba.from_u8(255u8, 255u8, 255u8, 255u8),
+                                    alignment: .Start,
+                                },
+                            },
+                        },
+                    ],
+                },
+            ],
+        },
+    })
+
+    let project = zonda.doc.Project.new("Mask Test", "2026-12-23T00:00:00Z")?
+    project.media = move media
+    project.compositions = move comps
+    let _ = zonda.doc.save_project_dir(project_dir, project)?
+    project
+}
+
+priv fn make_solid_gray_png(w: u32, h: u32, val: u8) -> Vec<u8> fails { MaskError } {
+    let n = w.to_u64() * h.to_u64()
+    let px: Vec<u8> = Vec.with_capacity_u8(n)
+    let _ = px.write_zeroed_u8(n, { mut dst: [u8] =>
+        let i: u64 = 0
+        while i < dst.len() { dst[i] = val; i += 1 }
+        dst.len()
+    })
+    encode_grayscale_png_deterministic(w, h, px.view_of())?
+}
+
+test "scanline brush capsule rasterizer matches brute-force distance bit-for-bit across random strokes" {
+    let rng = std.rand.seeded(0x5A0D_A117u64)
+    for case_i in 0..40u64 {
+        let w = (rng.below(47) + 1).to_u32()
+        let h = (rng.below(47) + 1).to_u32()
+        let stroke_count = rng.below(4) + 1
+        let strokes: Vec<InpaintBrushStroke> = []
+        for _ in 0..stroke_count {
+            let pt_count = rng.below(5) + 1
+            let pts: Vec<NormalizedMaskPoint> = []
+            for _ in 0..pt_count {
+                let px = rng.unit_f32()
+                let py = rng.unit_f32()
+                pts.push(NormalizedMaskPoint { x: px, y: py })
+            }
+            let rad = 0.001f32 + rng.unit_f32() * 0.35f32
+            strokes.push(InpaintBrushStroke { points: move pts, radius: rad })
+        }
+        // Also test horizontal, vertical, and degenerate identical endpoints explicitly.
+        if case_i == 0 {
+            strokes.push(InpaintBrushStroke {
+                points: [
+                    NormalizedMaskPoint { x: 0.1f32, y: 0.5f32 },
+                    NormalizedMaskPoint { x: 0.9f32, y: 0.5f32 },
+                ],
+                radius: 0.08f32,
+            })
+            strokes.push(InpaintBrushStroke {
+                points: [
+                    NormalizedMaskPoint { x: 0.5f32, y: 0.1f32 },
+                    NormalizedMaskPoint { x: 0.5f32, y: 0.9f32 },
+                ],
+                radius: 0.08f32,
+            })
+            strokes.push(InpaintBrushStroke {
+                points: [
+                    NormalizedMaskPoint { x: 0.3f32, y: 0.3f32 },
+                    NormalizedMaskPoint { x: 0.3f32, y: 0.3f32 },
+                ],
+                radius: 0.1f32,
+            })
+        }
+        let expected = brute_force_brush_pixels(strokes, w, h)
+        let actual = rasterize_mask_pixels_cancellable(.BrushStrokes { strokes: move strokes }, w, h, { => false })?
+        assert actual.len() == expected.len()
+        for i in 0..expected.len() {
+            assert actual[i] == expected[i]
+        }
+    }
+}
+
+test "deterministic grayscale PNG encoder produces valid L8 PNGs and passes mask validation" {
+    let px = rasterize_mask_pixels_cancellable(
+        .NormalizedRects {
+            rects: [NormalizedMaskRect { x: 0.25f32, y: 0.25f32, width: 0.5f32, height: 0.5f32 }],
+        },
+        32u32,
+        24u32,
+        { => false },
+    )?
+    let png1 = encode_grayscale_png_deterministic(32u32, 24u32, px.view_of())?
+    let png2 = encode_grayscale_png_deterministic(32u32, 24u32, px.view_of())?
+    assert png1 == png2
+    // IHDR color type must be 0 (grayscale) and bit depth 8.
+    assert png1[24] == 8u8
+    assert png1[25] == 0u8
+    validate_png_mask_bytes(png1.view_of(), 32u32, 24u32)?
+    // Wrong expected dimensions fail cleanly.
+    assert (try validate_png_mask_bytes(png1.view_of(), 16u32, 24u32)) is .Err(.InvalidMediaToolRequest { .. })
+    assert (try validate_png_mask_bytes(png1.view_of(), 64u32, 24u32)) is .Err(.InvalidMediaToolRequest { .. })
+    // Corrupt signature fails cleanly.
+    assert (try validate_png_mask_bytes(b"not-a-png", 32u32, 24u32)) is .Err(.InvalidMediaToolRequest { .. })
+    // Truncated PNG fails cleanly.
+    assert (try validate_png_mask_bytes(png1.view_of()[0..20], 32u32, 24u32)) is .Err(.InvalidMediaToolRequest { .. })
+}
+
+priv fn try_open_regular_len(path: str) -> Result<u64, MaskError> needs { std.sys.Fs } {
+    let opened = try open_regular_file_nofollow(path)
+    match move opened {
+        .Ok((fd, meta)) => {
+            std.sys.Fs.close_quiet(move fd)
+            .Ok(meta.len)
+        },
+        .Err(e) => .Err(e),
+    }
+}
+
+test "safe nofollow cache mask helpers reject symlinks, FIFOs, path escapes, and oversized PNGs" {
+    provide { std.sys.Host } {
+        let tmp = std.r#test.TempDir.with_prefix("zonda-mask-safe-")?
+        defer { let _ = try std.r#test.TempDir.close(move tmp) }
+        let root = tmp.path()
+        let project_dir = "$root/proj"
+        let valid_png = make_solid_gray_png(32u32, 32u32, 255u8)?
+        let _ = make_test_project(project_dir, "assets/hero.png", valid_png.view_of())?
+
+        // 1. Valid cache mask file reads and validates.
+        let good_mask_path = "$project_dir/.zonda/cache/good.png"
+        std.sys.Fs.write(good_mask_path, valid_png)?
+        let read_back = read_checked_cache_mask(project_dir, ".zonda/cache/good.png", 32u32, 32u32)?
+        assert read_back == valid_png
+
+        // 2. Oversized PNG dimensions (512x512 vs expected 32x32) rejected at header check.
+        let big_png = make_solid_gray_png(512u32, 512u32, 255u8)?
+        std.sys.Fs.write("$project_dir/.zonda/cache/oversized.png", big_png)?
+        assert (try rasterize_inpaint_mask_png(
+            .CacheMaskPath { path: ".zonda/cache/oversized.png" },
+            32u32,
+            32u32,
+            project_dir,
+        )) is .Err(.InvalidMediaToolRequest { .. })
+
+        // 3. Symlink inside `.zonda/cache/` pointing outside project rejected as Doc.PathTraversal.
+        let outside_png = "$root/outside.png"
+        std.sys.Fs.write(outside_png, valid_png)?
+        std.sys.Fs.symlink(outside_png, "$project_dir/.zonda/cache/escape.png")?
+        assert (try resolve_checked_cache_mask_file(project_dir, ".zonda/cache/escape.png")) is .Err(.Doc(.PathTraversal { .. }))
+        assert try_open_regular_len("$project_dir/.zonda/cache/escape.png") is .Err(.Doc(.PathTraversal { .. }))
+
+        // 4. Symlinked directory inside `.zonda/cache/` rejected.
+        let outside_dir = "$root/outside_dir"
+        std.sys.Fs.make_dir_all(outside_dir)?
+        std.sys.Fs.write("$outside_dir/m.png", valid_png)?
+        std.sys.Fs.symlink(outside_dir, "$project_dir/.zonda/cache/sub")?
+        assert (try resolve_checked_cache_mask_file(project_dir, ".zonda/cache/sub/m.png")) is .Err(.Doc(.PathTraversal { .. }))
+
+        // 5. FIFO (named pipe) must NOT block and must fail with NotAFile!
+        let fifo_path = "$project_dir/.zonda/cache/pipe.png"
+        let cmd = std.sys.command("/usr/bin/mkfifo")
+        std.sys.arg(mut cmd, fifo_path)
+        let ran = std.sys.Process.run_status(cmd)?
+        assert ran.status is std.sys.Exit.Code { code: 0 }
+        assert try_open_regular_len(fifo_path) is .Err(.NotAFile { .. })
+        assert (try read_regular_file_bounded(fifo_path, 1024)) is .Err(.NotAFile { .. })
+        assert (try probe_image_dimensions_bounded(fifo_path)) is .Err(.NotAFile { .. })
+
+        // 6. write_new_file_exclusive_nofollow rejects existing regular file and existing symlink.
+        assert (try write_new_file_exclusive_nofollow(good_mask_path, valid_png.view_of())) is .Err(.Io { kind: "AlreadyExists", .. })
+        assert (try write_new_file_exclusive_nofollow("$project_dir/.zonda/cache/escape.png", valid_png.view_of())) is .Err(.Doc(.PathTraversal { .. }))
+
+        // 7. materialize_inpaint_mask_temp_file creates private temp PNG under .zonda/cache/inpaint_masks/
+        //    and cleanup removes it while leaving caller's original mask untouched.
+        let guard = materialize_inpaint_mask_temp_file(
+            .CacheMaskPath { path: ".zonda/cache/good.png" },
+            .Some(valid_png.clone()),
+            32u32,
+            32u32,
+            project_dir,
+            { => false },
+        )?
+        assert guard.path.contains("/.zonda/cache/inpaint_masks/")
+        assert std.sys.Fs.exists(guard.path)?
+        let saved_path = guard.path.clone()
+        let removed = TempInpaintMaskFile.cleanup(move guard)
+        assert removed
+        assert !std.sys.Fs.exists(saved_path)?
+        assert std.sys.Fs.exists(good_mask_path)?
+    }
+}
+
+test "probe_image_dimensions_bounded and validate_inpaint_output_image validate allowed formats and reject bad outputs" {
+    provide { std.sys.Host } {
+        let tmp = std.r#test.TempDir.with_prefix("zonda-mask-probe-")?
+        defer { let _ = try std.r#test.TempDir.close(move tmp) }
+        let root = tmp.path()
+
+        let png_path = "$root/ok.png"
+        let png_bytes = make_solid_gray_png(48u32, 24u32, 128u8)?
+        std.sys.Fs.write(png_path, png_bytes)?
+        assert probe_image_dimensions_bounded(png_path)? == (48u32, 24u32)
+        assert validate_inpaint_output_image(png_path)? == (48u32, 24u32)
+
+        // Empty file rejected.
+        let empty_path = "$root/empty.png"
+        std.sys.Fs.write(empty_path, [])?
+        assert (try probe_image_dimensions_bounded(empty_path)) is .Err(.InvalidMediaToolRequest { .. })
+        assert (try validate_inpaint_output_image(empty_path)) is .Err(.InvalidMediaToolRequest { .. })
+
+        // Unknown bytes rejected.
+        let junk_path = "$root/junk.bin"
+        let junk_vec: Vec<u8> = []
+        junk_vec.push_bytes(b"hello world not an image")
+        std.sys.Fs.write(junk_path, junk_vec)?
+        assert (try probe_image_dimensions_bounded(junk_path)) is .Err(.InvalidMediaToolRequest { .. })
+        assert (try validate_inpaint_output_image(junk_path)) is .Err(.InvalidMediaToolRequest { .. })
+
+        // BMP is rejected as inpaint output (only PNG, JPEG, WebP permitted).
+        let bmp_path = "$root/img.bmp"
+        let bmp_vec: Vec<u8> = []
+        bmp_vec.push_bytes(b"BM\x36\x00\x00\x00\x00\x00\x00\x00\x36\x00\x00\x00")
+        std.sys.Fs.write(bmp_path, bmp_vec)?
+        assert (try validate_inpaint_output_image(bmp_path)) is .Err(.InvalidMediaToolRequest { .. })
+
+        // Oversized PNG header (> MAX_CANVAS_DIMENSION) rejected without decoding.
+        let bomb_path = "$root/bomb.png"
+        let b = std.bytes.Bytes.new()
+        b.push_bytes(MASK_PNG_SIG)
+        b.push_u32_be(13u32)
+        b.push_bytes(b"IHDR")
+        b.push_u32_be(zonda.doc.MAX_CANVAS_DIMENSION + 1u32)
+        b.push_u32_be(16u32)
+        b.push_bytes([8u8, 0u8, 0u8, 0u8, 0u8])
+        let crc = std.hash.crc32(b.view_of()[12..29])
+        b.push_u32_be(crc)
+        b.push_u32_be(0u32)
+        b.push_bytes(b"IEND")
+        b.push_u32_be(0xAE42_6082u32)
+        std.sys.Fs.write(bomb_path, std.bytes.Bytes.into_vec(move b))?
+        assert (try probe_image_dimensions_bounded(bomb_path)) is .Err(.InvalidMediaToolRequest { .. })
+        assert (try validate_inpaint_output_image(bomb_path)) is .Err(.InvalidMediaToolRequest { .. })
+    }
+}
+
+test "brush rasterizer 4K adversarial diagonal, overlapping jittered segments, and cancellation" {
+    // 1. Pre-cancelled rasterization aborts promptly with MediaJobCancelled.
+    let diag_strokes: Vec<InpaintBrushStroke> = []
+    for _ in 0..4u64 {
+        let pts: Vec<NormalizedMaskPoint> = []
+        for i in 0..2_048u64 {
+            if i % 2 == 0 {
+                pts.push(NormalizedMaskPoint { x: 0.0f32, y: 0.0f32 })
+            } else {
+                pts.push(NormalizedMaskPoint { x: 1.0f32, y: 1.0f32 })
+            }
+        }
+        diag_strokes.push(InpaintBrushStroke { points: move pts, radius: 1e-5f32 })
+    }
+    let alt_mask = InpaintMask.BrushStrokes { strokes: move diag_strokes }
+    alt_mask.validate()?
+    assert (try rasterize_mask_pixels_cancellable(alt_mask.clone(), 4096u32, 4096u32, { => true })) is .Err(.MediaJobCancelled)
+
+    // 2. 4K alternating diagonal mask completes cleanly and paints diagonal endpoints.
+    let alt_px = rasterize_mask_pixels_cancellable(alt_mask, 4096u32, 4096u32, { => false })?
+    assert alt_px.len() == 4096u64 * 4096u64
+    assert alt_px[0] == 255u8
+    assert alt_px[4095u64 * 4096u64 + 4095u64] == 255u8
+    assert alt_px[4095u64] == 0u8
+
+    // 3. 4K overlapping large-radius jittered horizontal segments (from `inpaint_edge_cases.rs`).
+    let jitter_strokes: Vec<InpaintBrushStroke> = []
+    for s in 0..4u64 {
+        let pts: Vec<NormalizedMaskPoint> = []
+        for i in 0..2_048u64 {
+            let jitter = (s * 2_048 + i).to_f32() * 1e-6f32
+            let x = if i % 2 == 0 { 0.25f32 + jitter } else { 0.75f32 - jitter }
+            let y = 0.25f32 + (i % 7).to_f32() * 1e-6f32
+            pts.push(NormalizedMaskPoint { x, y })
+        }
+        jitter_strokes.push(InpaintBrushStroke { points: move pts, radius: 0.25f32 })
+    }
+    let jitter_mask = InpaintMask.BrushStrokes { strokes: move jitter_strokes }
+    jitter_mask.validate()?
+    let jpx = rasterize_mask_pixels_cancellable(jitter_mask, 4096u32, 4096u32, { => false })?
+    assert jpx[1024u64 * 4096u64 + 2048u64] == 255u8
+    assert jpx[3072u64 * 4096u64 + 2048u64] == 0u8
+    assert jpx[3800u64 * 4096u64 + 100u64] == 0u8
+}
+
+test "inpaint and matte target resolution and build_matte_apply_commands" {
+    provide { std.sys.Host } {
+        let tmp = std.r#test.TempDir.with_prefix("zonda-mask-targets-")?
+        defer { let _ = try std.r#test.TempDir.close(move tmp) }
+        let project_dir = "${tmp.path()}/proj"
+        let valid_png = make_solid_gray_png(32u32, 32u32, 200u8)?
+        let project = make_test_project(project_dir, "assets/hero.png", valid_png.view_of())?
+        let canonical_dir = std.sys.Fs.resolve(project_dir)?
+
+        // 1. find_static_layer and find_static_layer_with_index.
+        assert find_static_layer(project, "comp-main", "page-1", "layer-hero") is .Some(_)
+        assert find_static_layer(project, "comp-main", "page-1", "missing") is .None
+        let (idx, _page, layer) = find_static_layer_with_index(project, "comp-main", "page-1", "layer-hero")?
+        assert idx == 0
+        assert layer.id == "layer-hero"
+        assert (try find_static_layer_with_index(project, "no-comp", "page-1", "layer-hero")) is .Err(.Engine(.NotFound { kind: "composition", .. }))
+
+        // 2. resolve_inpaint_target_metadata by layer_id resolves media-hero.
+        let inpaint_req = InpaintEditRequest {
+            layer_id: .Some("layer-hero"),
+            mask: .NormalizedRects { rects: [valid_rect()] },
+            apply_mode: .ReplaceLayerAsset,
+        }
+        let resolved = resolve_inpaint_target_metadata(canonical_dir, project, inpaint_req)?
+        assert resolved.source_asset_id == "media-hero"
+        assert resolved.layer_target == .Some(InpaintLayerTarget {
+            composition_id: "comp-main",
+            page_id: "page-1",
+            layer_id: "layer-hero",
+        })
+
+        // Text layer rejected as inpaint target.
+        let text_req = InpaintEditRequest {
+            layer_id: .Some("layer-title"),
+            mask: .NormalizedRects { rects: [valid_rect()] },
+            apply_mode: .ImportOnly,
+        }
+        assert (try resolve_inpaint_target_metadata(canonical_dir, project, text_req)) is .Err(.InvalidMediaToolRequest { .. })
+
+        // 3. resolve_matte_segment_target + build_matte_apply_commands for all 3 apply modes.
+        let matte_req = MatteSegmentRequest {
+            layer_id: .Some("layer-hero"),
+            apply_mode: .AddLayerAbove,
+        }
+        let (asset_id, _src_path, target) = resolve_matte_segment_target(canonical_dir, project, matte_req)?
+        assert asset_id == "media-hero"
+        assert target is .Some(_)
+
+        // ImportOnly
+        let (desc_imp, cmds_imp, created_imp) = build_matte_apply_commands(
+            project,
+            MatteSegmentJobPlan { source_asset_id: "media-hero", apply_mode: .ImportOnly, layer_target: .None },
+            "media-cut-1",
+            "tool.matte",
+        )?
+        assert desc_imp == "Matte cutout `media-cut-1` via `tool.matte`"
+        assert cmds_imp.is_empty()
+        assert created_imp is .None
+
+        // ReplaceLayerAsset
+        let (desc_rep, cmds_rep, created_rep) = build_matte_apply_commands(
+            project,
+            MatteSegmentJobPlan { source_asset_id: "media-hero", apply_mode: .ReplaceLayerAsset, layer_target: target.clone() },
+            "media-cut-2",
+            "tool.matte",
+        )?
+        assert desc_rep == "Remove background on layer `layer-hero` via `tool.matte`"
+        assert cmds_rep.len() == 1
+        assert cmds_rep[0] is .UpdateLayer { layer_id: "layer-hero", .. }
+        assert created_rep is .None
+
+        // AddLayerAbove
+        let (desc_add, cmds_add, created_add) = build_matte_apply_commands(
+            project,
+            MatteSegmentJobPlan { source_asset_id: "media-hero", apply_mode: .AddLayerAbove, layer_target: target.clone() },
+            "media-cut-3",
+            "tool.matte",
+        )?
+        assert desc_add == "Add cutout layer above `layer-hero` via `tool.matte`"
+        assert cmds_add.len() == 1
+        assert cmds_add[0] is .AddLayer { index: .Some(1u64), .. }
+        assert created_add == .Some("layer-hero-cutout")
+
+        // Unique inpaint layer ID allocation avoids collisions.
+        let existing_layers: Vec<zonda.doc.Layer> = [layer.clone()]
+        let uid = allocate_unique_inpaint_layer_id("layer-hero", existing_layers)
+        assert uid.starts_with("layer-hero-inpaint-1-")
+    }
+}

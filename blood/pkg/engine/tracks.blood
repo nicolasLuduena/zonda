@@ -1,9 +1,188 @@
-// Command family stub for E3: timed tracks and timeline settings.
+// Command family for E3: timed tracks and timeline settings,
+// ported from `crates/zonda-engine/src/bus.rs` (`AddTrack`, `RemoveTrack`, `ReorderTrack`,
+// `SetTrackVisibility`, `UpdateTimeline`).
 namespace zonda.engine
 
 pub fn apply_tracks_command(
-    mut _project: zonda.doc.Project,
+    mut project: zonda.doc.Project,
     cmd: zonda.proto.Command,
 ) -> (zonda.proto.DiffOp, zonda.proto.DiffOp) fails { EngineError } {
-    fail .Unsupported { reason: "command `${cmd.tag_name()}` is not yet supported" }
+    match cmd {
+        .AddTrack { composition_id, track, index } => {
+            let timeline = find_track_timeline(project, composition_id)?
+            try {
+                track.validate_with_transcripts(project.media, project.transcripts, timeline.duration)?
+            } catch {
+                e => fail .Doc(e),
+            }
+            for existing in timeline.tracks {
+                if existing.id == track.id {
+                    fail .DuplicateId { kind: "track", id: track.id.clone() }
+                }
+            }
+            for new_clip in track.clips {
+                for existing in timeline.tracks {
+                    for existing_clip in existing.clips {
+                        if existing_clip.id == new_clip.id {
+                            fail .DuplicateId { kind: "clip", id: new_clip.id.clone() }
+                        }
+                    }
+                }
+            }
+            let len = timeline.tracks.len()
+            let insert_idx = match index {
+                .Some(idx) => {
+                    if idx > len {
+                        fail .IndexOutOfBounds { index: idx, len }
+                    }
+                    idx
+                },
+                .None => len,
+            }
+            let track_id = track.id.clone()
+            let updated_timeline = insert_track_at(timeline, insert_idx, track.clone())
+            replace_timeline(mut project, composition_id, move updated_timeline)?
+            let fwd = zonda.proto.DiffOp.TrackAdded {
+                composition_id: composition_id.clone(),
+                index: insert_idx,
+                track: track.clone(),
+            }
+            let inv = zonda.proto.DiffOp.TrackRemoved {
+                composition_id: composition_id.clone(),
+                index: insert_idx,
+                track_id: move track_id,
+            }
+            (move fwd, move inv)
+        },
+        .RemoveTrack { composition_id, track_id } => {
+            let timeline = find_track_timeline(project, composition_id)?
+            let index = find_track_index(timeline, track_id)?
+            if index >= timeline.tracks.len() {
+                fail .IndexOutOfBounds { index, len: timeline.tracks.len() }
+            }
+            let track = timeline.tracks[index].clone()
+            let updated_timeline = remove_track_at(timeline, index)
+            replace_timeline(mut project, composition_id, move updated_timeline)?
+            let fwd = zonda.proto.DiffOp.TrackRemoved {
+                composition_id: composition_id.clone(),
+                index,
+                track_id: track.id.clone(),
+            }
+            let inv = zonda.proto.DiffOp.TrackAdded {
+                composition_id: composition_id.clone(),
+                index,
+                track: move track,
+            }
+            (move fwd, move inv)
+        },
+        .ReorderTrack { composition_id, track_id, to_index } => {
+            let timeline = find_track_timeline(project, composition_id)?
+            let from_index = find_track_index(timeline, track_id)?
+            let len = timeline.tracks.len()
+            if to_index >= len {
+                fail .IndexOutOfBounds { index: to_index, len }
+            }
+            if from_index >= len {
+                fail .IndexOutOfBounds { index: from_index, len }
+            }
+            let moved = timeline.tracks[from_index].clone()
+            let without = remove_track_at(timeline, from_index)
+            let updated_timeline = insert_track_at(without, to_index, move moved)
+            replace_timeline(mut project, composition_id, move updated_timeline)?
+            let fwd = zonda.proto.DiffOp.TrackReordered {
+                composition_id: composition_id.clone(),
+                track_id: track_id.clone(),
+                from_index,
+                to_index,
+            }
+            let inv = zonda.proto.DiffOp.TrackReordered {
+                composition_id: composition_id.clone(),
+                track_id: track_id.clone(),
+                from_index: to_index,
+                to_index: from_index,
+            }
+            (move fwd, move inv)
+        },
+        .SetTrackVisibility { composition_id, track_id, visible } => {
+            let timeline = find_track_timeline(project, composition_id)?
+            let track_idx = find_track_index(timeline, track_id)?
+            let track = timeline.tracks[track_idx].clone()
+            let old_visible = track.visible
+            let updated_track = zonda.doc.Track {
+                id: track.id,
+                name: track.name,
+                kind: track.kind,
+                visible,
+                clips: track.clips,
+            }
+            let updated_timeline = replace_track_at(timeline, track_idx, move updated_track)
+            replace_timeline(mut project, composition_id, move updated_timeline)?
+            let fwd = zonda.proto.DiffOp.TrackVisibilityChanged {
+                composition_id: composition_id.clone(),
+                track_id: track_id.clone(),
+                old_visible,
+                new_visible: visible,
+            }
+            let inv = zonda.proto.DiffOp.TrackVisibilityChanged {
+                composition_id: composition_id.clone(),
+                track_id: track_id.clone(),
+                old_visible: visible,
+                new_visible: old_visible,
+            }
+            (move fwd, move inv)
+        },
+        .UpdateTimeline { composition_id, duration, frame_rate, background } => {
+            let old_timeline = find_timeline_ref(project, composition_id)?
+            let new_timeline = zonda.doc.Timeline {
+                width: old_timeline.width,
+                height: old_timeline.height,
+                background: background ?? old_timeline.background,
+                frame_rate: frame_rate ?? old_timeline.frame_rate,
+                duration: duration ?? old_timeline.duration,
+                tracks: old_timeline.tracks.clone(),
+            }
+            try { new_timeline.background.validate()? } catch { e => fail .Doc(e) }
+            try { new_timeline.frame_rate.validate()? } catch { te => fail .Doc(.Time(te)) }
+            if new_timeline.duration <= zonda.time.ZERO {
+                fail .Doc(.InvalidField {
+                    field: "timeline.duration",
+                    reason: "timeline duration must be strictly positive",
+                })
+            }
+            try {
+                new_timeline.validate_with_transcripts(project.media, project.transcripts)?
+            } catch {
+                e => fail .Doc(e),
+            }
+            for audio_track in project.audio_tracks_for(composition_id) {
+                try {
+                    audio_track.validate(project.media, new_timeline.duration)?
+                } catch {
+                    e => fail .Doc(e),
+                }
+            }
+            for shape in project.timed_shapes_for(composition_id) {
+                let _ = try {
+                    shape.validate(new_timeline.duration, project.variables)?
+                } catch {
+                    e => fail .Doc(e),
+                }
+            }
+            replace_timeline(mut project, composition_id, new_timeline.clone())?
+            let fwd = zonda.proto.DiffOp.TimelineUpdated {
+                composition_id: composition_id.clone(),
+                old_timeline: old_timeline.clone(),
+                new_timeline: new_timeline.clone(),
+            }
+            let inv = zonda.proto.DiffOp.TimelineUpdated {
+                composition_id: composition_id.clone(),
+                old_timeline: move new_timeline,
+                new_timeline: move old_timeline,
+            }
+            (move fwd, move inv)
+        },
+        other => fail .Unsupported {
+            reason: "command `${other.tag_name()}` is not a tracks command",
+        },
+    }
 }

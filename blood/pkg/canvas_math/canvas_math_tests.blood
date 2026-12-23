@@ -1,0 +1,859 @@
+/// Unit and acceptance tests for `zonda.canvas_math`, translated from
+/// `crates/zonda-ui/src/canvas_transform.rs` and
+/// `crates/zonda-ui/tests/acceptance_canvas_layer_manipulation.rs`.
+namespace zonda.canvas_math
+
+priv fn assert_approx(actual: f32, expected: f32, tol: f32) {
+    assert std.f32.abs(actual - expected) <= tol
+}
+
+priv fn make_media(id: str, w: u32, h: u32) -> zonda.doc.SmartMedia {
+    zonda.doc.SmartMedia {
+        id: id.clone(),
+        kind: .Image,
+        storage: .CopiedAsset,
+        asset_path: "assets/$id.png",
+        sha256: "0000000000000000000000000000000000000000000000000000000000000000",
+        size_bytes: 128u64,
+        width: w,
+        height: h,
+        duration: .None,
+    }
+}
+
+priv fn seed_manipulation_project() -> zonda.doc.Project fails { zonda.doc.DocError } {
+    let project = zonda.doc.Project.new("Canvas Transform Deck", "2026-12-16T00:00:00Z")?
+    project.media.insert("media-hero", make_media("media-hero", 100u32, 80u32))
+    project.media.insert("media-locked", make_media("media-locked", 60u32, 60u32))
+    project.media.insert("media-hidden", make_media("media-hidden", 60u32, 60u32))
+
+    let page = zonda.doc.Page {
+        id: "page-1",
+        name: "Interactive Canvas",
+        width: 320u32,
+        height: 240u32,
+        background: zonda.doc.ColorRgba.from_u8(24u8, 36u8, 54u8, 255u8),
+        layers: [
+            zonda.doc.Layer {
+                id: "layer-hero",
+                name: "Hero Graphic",
+                visible: true,
+                locked: false,
+                opacity: 1.0,
+                transform: zonda.doc.Transform2D { x: 110.0, y: 100.0, scale_x: 1.0, scale_y: 1.0, rotation_deg: 0.0 },
+                content: .Image { media_id: "media-hero" },
+            },
+            zonda.doc.Layer {
+                id: "layer-locked",
+                name: "Locked Badge",
+                visible: true,
+                locked: true,
+                opacity: 1.0,
+                transform: zonda.doc.Transform2D { x: 250.0, y: 70.0, scale_x: 1.0, scale_y: 1.0, rotation_deg: 0.0 },
+                content: .Image { media_id: "media-locked" },
+            },
+            zonda.doc.Layer {
+                id: "layer-hidden-overlap",
+                name: "Hidden Overlay",
+                visible: false,
+                locked: false,
+                opacity: 1.0,
+                transform: zonda.doc.Transform2D { x: 110.0, y: 100.0, scale_x: 1.0, scale_y: 1.0, rotation_deg: 0.0 },
+                content: .Image { media_id: "media-hero" },
+            },
+            zonda.doc.Layer {
+                id: "layer-hidden",
+                name: "Hidden Badge",
+                visible: false,
+                locked: false,
+                opacity: 1.0,
+                transform: zonda.doc.Transform2D { x: 250.0, y: 180.0, scale_x: 1.0, scale_y: 1.0, rotation_deg: 0.0 },
+                content: .Image { media_id: "media-hidden" },
+            },
+        ],
+    }
+    project.compositions.insert("comp-canvas", zonda.doc.Composition {
+        id: "comp-canvas",
+        name: "Canvas Stage",
+        body: .Static { pages: [move page] },
+    })
+    project.deliverables.insert("deliv-canvas", zonda.doc.Deliverable {
+        id: "deliv-canvas",
+        name: "Canvas Poster",
+        composition_id: "comp-canvas",
+        format: .Png,
+        width: 320u32,
+        height: 240u32,
+        copy_docs: [],
+    })
+    project
+}
+
+priv fn first_page(project: zonda.doc.Project, comp_id: str) -> zonda.doc.Page fails { zonda.doc.DocError } {
+    let .Some(comp) = project.compositions.get_view(comp_id) else {
+        fail .InvalidField { field: "comp", reason: "missing composition" }
+    }
+    let .Static { pages } = comp.body else {
+        fail .InvalidField { field: "comp", reason: "expected static composition" }
+    }
+    pages[0].clone()
+}
+
+test "rotated corner scale anchors opposite corner accurately" {
+    let start = zonda.doc.Transform2D {
+        x: 200.0,
+        y: 150.0,
+        scale_x: 1.0,
+        scale_y: 1.0,
+        rotation_deg: 90.0,
+    }
+    let .Some(initial_bounds) = compute_layer_bounds([100.0, 80.0], start) else { assert false; return }
+    let .Some(scaled) = compute_scaled_transform(start, [100.0, 80.0], .BottomRight, [-20.0, 40.0]) else { assert false; return }
+    let .Some(new_bounds) = compute_layer_bounds([100.0, 80.0], scaled) else { assert false; return }
+    assert_approx(new_bounds.corners[0][0], initial_bounds.corners[0][0], 1.0e-3)
+    assert_approx(new_bounds.corners[0][1], initial_bounds.corners[0][1], 1.0e-3)
+}
+
+test "compute_layer_bounds rejects f32 narrowing overflow" {
+    let overflow_transform = zonda.doc.Transform2D {
+        x: 3.4e38f32,
+        y: 0.0,
+        scale_x: 1.0,
+        scale_y: 1.0,
+        rotation_deg: 0.0,
+    }
+    assert compute_layer_bounds([1.0e38f32, 100.0], overflow_transform) is .None
+}
+
+test "handle metadata keys are distinct and stable" {
+    let keys: Vec<str> = []
+    for h in ALL_SCALE_HANDLES {
+        keys.push(h.element_key())
+    }
+    assert keys == [
+        "canvas-handle-top-left",
+        "canvas-handle-top-right",
+        "canvas-handle-bottom-left",
+        "canvas-handle-bottom-right",
+    ]
+}
+
+test "selected layer overlay oriented rect matches unrotated and stays compact when rotated" {
+    let project = zonda.doc.Project.new("Overlay Test", "2026-01-01T00:00:00Z")?
+    project.media.insert("media-box", make_media("media-box", 100u32, 80u32))
+
+    let page = zonda.doc.Page {
+        id: "page-1",
+        name: "Page 1",
+        width: 320u32,
+        height: 240u32,
+        background: zonda.doc.ColorRgba.from_u8(0u8, 0u8, 0u8, 255u8),
+        layers: [
+            zonda.doc.Layer {
+                id: "layer-upright",
+                name: "Upright",
+                visible: true,
+                locked: false,
+                opacity: 1.0,
+                transform: zonda.doc.Transform2D { x: 160.0, y: 120.0, scale_x: 1.2, scale_y: 1.0, rotation_deg: 0.0 },
+                content: .Image { media_id: "media-box" },
+            },
+            zonda.doc.Layer {
+                id: "layer-rotated",
+                name: "Rotated",
+                visible: true,
+                locked: false,
+                opacity: 1.0,
+                transform: zonda.doc.Transform2D { x: 160.0, y: 120.0, scale_x: 1.2, scale_y: 1.0, rotation_deg: 45.0 },
+                content: .Image { media_id: "media-box" },
+            },
+        ],
+    }
+
+    let .Some(vp) = CanvasViewportTransform.fit([40.0, 20.0, 640.0, 480.0], 320u32, 240u32) else { assert false; return }
+    let .Some(upright) = compute_selected_layer_overlay(project, page, "layer-upright", .None, vp) else { assert false; return }
+    assert upright.oriented_rect_slot_local == upright.bounds_slot_local
+
+    let .Some(rotated) = compute_selected_layer_overlay(project, page, "layer-rotated", .None, vp) else { assert false; return }
+    let ox = rotated.oriented_rect_slot_local[0]
+    let oy = rotated.oriented_rect_slot_local[1]
+    let ow = rotated.oriented_rect_slot_local[2]
+    let oh = rotated.oriented_rect_slot_local[3]
+    let aabb_w = rotated.bounds_slot_local[2]
+    let aabb_h = rotated.bounds_slot_local[3]
+    let .Some(expected_center) = vp.canvas_to_slot_local([160.0, 120.0]) else { assert false; return }
+    let expected_w = 100.0 * 1.2 * (vp.fitted_rect[2] / vp.canvas_width.to_f32())
+    let expected_h = 80.0 * 1.0 * (vp.fitted_rect[3] / vp.canvas_height.to_f32())
+
+    assert_approx(ow, expected_w, 1.0e-4)
+    assert_approx(oh, expected_h, 1.0e-4)
+    assert_approx(ox + 0.5 * ow, expected_center[0], 1.0e-4)
+    assert_approx(oy + 0.5 * oh, expected_center[1], 1.0e-4)
+    assert ow < aabb_w && oh < aabb_h
+}
+
+test "variable bound text layer hit test and corner scaling sync with rendered overlay" {
+    let project = zonda.doc.Project.new("Variable HitTest & Scale Test", "2026-01-01T00:00:00Z")?
+    let var_text = zonda.doc.VariableId.new("brand.wide_title")?
+    let var_size = zonda.doc.VariableId.new("brand.big_size")?
+
+    project.variables.insert(var_text.as_str(), zonda.doc.Variable {
+        id: var_text.clone(),
+        name: .Some("Wide Title"),
+        value: .String("SUPERWIDE VARIABLE BOUND HEADLINE"),
+    })
+    project.variables.insert(var_size.as_str(), zonda.doc.Variable {
+        id: var_size.clone(),
+        name: .Some("Big Size"),
+        value: .Scalar(64.0),
+    })
+
+    let text_layer = zonda.doc.Layer {
+        id: "layer-bound-text",
+        name: "Bound Headline",
+        visible: true,
+        locked: false,
+        opacity: 1.0,
+        transform: zonda.doc.Transform2D { x: 600.0, y: 400.0, scale_x: 1.0, scale_y: 1.0, rotation_deg: 0.0 },
+        content: .Text {
+            text: "Hi",
+            language: "en",
+            style: zonda.doc.TextStyle {
+                font_family: "Liberation Sans",
+                font_size: 24.0,
+                font_weight: 700u16,
+                color: zonda.doc.ColorRgba.from_u8(255u8, 255u8, 255u8, 255u8),
+                alignment: .Center,
+                max_width: .None,
+            },
+        },
+    }
+    project.compositions.insert("comp-var-drag", zonda.doc.Composition {
+        id: "comp-var-drag",
+        name: "Variable Drag Comp",
+        body: .Static {
+            pages: [zonda.doc.Page {
+                id: "page-1",
+                name: "Page 1",
+                width: 1200u32,
+                height: 800u32,
+                background: zonda.doc.ColorRgba.from_u8(15u8, 20u8, 30u8, 255u8),
+                layers: [move text_layer],
+            }],
+        },
+    })
+    project.variable_bindings = [
+        zonda.doc.LayerVariableBinding {
+            composition_id: "comp-var-drag",
+            page_id: "page-1",
+            layer_id: "layer-bound-text",
+            property: .TextContent,
+            variable_id: var_text,
+        },
+        zonda.doc.LayerVariableBinding {
+            composition_id: "comp-var-drag",
+            page_id: "page-1",
+            layer_id: "layer-bound-text",
+            property: .TextFontSize,
+            variable_id: var_size,
+        },
+    ]
+
+    let page = first_page(project, "comp-var-drag")?
+    let layer = page.layers[0]
+    let .Some(raw_size) = layer_natural_size(project, layer) else { assert false; return }
+    let .Some(bound_size) = layer_natural_size_for_page(project, .Some("comp-var-drag"), page.id, layer) else { assert false; return }
+    assert bound_size[0] > raw_size[0] * 4.0
+
+    let probe_x = layer.transform.x + raw_size[0] * 0.5 + 80.0
+    assert probe_x < layer.transform.x + bound_size[0] * 0.5
+    let probe_pt = [probe_x, layer.transform.y]
+
+    assert hit_test_layer_at_canvas_point(project, page, probe_pt) == .Some("layer-bound-text")
+
+    let manip = CanvasManipulationState.new()
+    assert manip.pointer_down(project, "comp-var-drag", page, probe_pt) == .Some("layer-bound-text")
+    let .Some(active_drag) = manip.active_drag() else { assert false; return }
+    assert active_drag.natural_size == bound_size
+    let _ = manip.cancel_drag()
+
+    let .Some(vp) = CanvasViewportTransform.fit([0.0, 0.0, 1200.0, 800.0], 1200u32, 800u32) else { assert false; return }
+    let .Some(overlay) = compute_selected_layer_overlay(project, page, "layer-bound-text", .None, vp) else { assert false; return }
+    let br_slot_pt = overlay.handle_centers_slot_local[3].center
+
+    let .Some(bound_bounds) = compute_layer_bounds(bound_size, layer.transform) else { assert false; return }
+    assert hit_test_scale_handle(bound_bounds, vp, br_slot_pt, DEFAULT_HANDLE_HIT_RADIUS) == .Some(.BottomRight)
+
+    let br_canvas = bound_bounds.corners[ScaleHandle.BottomRight.corner_index()]
+    assert manip.begin_scale_handle_drag(project, "comp-var-drag", page, "layer-bound-text", .BottomRight, br_canvas)
+
+    let .Some(moved) = manip.pointer_move([
+        br_canvas[0] + bound_size[0] * 0.5,
+        br_canvas[1] + bound_size[1] * 0.5,
+    ]) else { assert false; return }
+    assert_approx(moved.scale_x, 1.5, 1.0e-3)
+    assert_approx(moved.scale_y, 1.5, 1.0e-3)
+    assert manip.pointer_up("Scale bound text") is .Commit { .. }
+}
+
+test "variable bound zero opacity or invalid font size returns none and skips hit test" {
+    let project = zonda.doc.Project.new("Zero Opacity & Invalid Bound Style", "2026-12-20T00:00:00Z")?
+    let var_zero_opacity = zonda.doc.VariableId.new("var_zero_opacity")?
+    let var_zero_font = zonda.doc.VariableId.new("var_zero_font")?
+    let var_nan_font = zonda.doc.VariableId.new("var_nan_font")?
+
+    project.variables.insert(var_zero_opacity.as_str(), zonda.doc.Variable {
+        id: var_zero_opacity.clone(),
+        name: .Some("Zero Opacity"),
+        value: .Scalar(0.0),
+    })
+    project.variables.insert(var_zero_font.as_str(), zonda.doc.Variable {
+        id: var_zero_font.clone(),
+        name: .Some("Zero Font Size"),
+        value: .Scalar(0.0),
+    })
+    project.variables.insert(var_nan_font.as_str(), zonda.doc.Variable {
+        id: var_nan_font.clone(),
+        name: .Some("NaN Font Size"),
+        value: .Scalar(std.f32.NAN),
+    })
+
+    let base_style = zonda.doc.TextStyle {
+        font_family: "Liberation Sans",
+        font_size: 36.0,
+        font_weight: 700u16,
+        color: zonda.doc.ColorRgba.from_u8(255u8, 255u8, 255u8, 255u8),
+        alignment: .Center,
+        max_width: .None,
+    }
+    let tr = zonda.doc.Transform2D { x: 400.0, y: 300.0, scale_x: 1.0, scale_y: 1.0, rotation_deg: 0.0 }
+    let layers: Vec<zonda.doc.Layer> = []
+    for id in ["layer-bottom-ok", "layer-zero-opacity", "layer-zero-font", "layer-nan-font"] {
+        layers.push(zonda.doc.Layer {
+            id: id.clone(),
+            name: id.clone(),
+            visible: true,
+            locked: false,
+            opacity: 1.0,
+            transform: tr,
+            content: .Text { text: "Visible Fallback", language: "en", style: base_style.clone() },
+        })
+    }
+    project.compositions.insert("comp-1", zonda.doc.Composition {
+        id: "comp-1",
+        name: "Comp 1",
+        body: .Static {
+            pages: [zonda.doc.Page {
+                id: "page-1",
+                name: "Page 1",
+                width: 800u32,
+                height: 600u32,
+                background: zonda.doc.ColorRgba.from_u8(10u8, 10u8, 10u8, 255u8),
+                layers: move layers,
+            }],
+        },
+    })
+    project.variable_bindings = [
+        zonda.doc.LayerVariableBinding { composition_id: "comp-1", page_id: "page-1", layer_id: "layer-zero-opacity", property: .Opacity, variable_id: var_zero_opacity },
+        zonda.doc.LayerVariableBinding { composition_id: "comp-1", page_id: "page-1", layer_id: "layer-zero-font", property: .TextFontSize, variable_id: var_zero_font },
+        zonda.doc.LayerVariableBinding { composition_id: "comp-1", page_id: "page-1", layer_id: "layer-nan-font", property: .TextFontSize, variable_id: var_nan_font },
+    ]
+
+    let page = first_page(project, "comp-1")?
+    assert layer_natural_size_for_page(project, .Some("comp-1"), page.id, page.layers[1]) is .None
+    assert layer_natural_size_for_page(project, .Some("comp-1"), page.id, page.layers[2]) is .None
+    assert layer_natural_size_for_page(project, .Some("comp-1"), page.id, page.layers[3]) is .None
+
+    let center = [400.0f32, 300.0f32]
+    assert hit_test_layer_at_canvas_point(project, page, center) == .Some("layer-bottom-ok")
+    let manip = CanvasManipulationState.new()
+    assert manip.pointer_down(project, "comp-1", page, center) == .Some("layer-bottom-ok")
+}
+
+test "pointer_down uses explicit composition_id on duplicated pages and find rejects ambiguity" {
+    let project = zonda.doc.Project.new("Duplicated Pages", "2026-12-20T00:00:00Z")?
+    let var_wide = zonda.doc.VariableId.new("var_wide")?
+    project.variables.insert(var_wide.as_str(), zonda.doc.Variable {
+        id: var_wide.clone(),
+        name: .Some("Wide Headline"),
+        value: .String("EXTRAORDINARILY WIDE BOUND HEADLINE"),
+    })
+
+    let template_page = zonda.doc.Page {
+        id: "page-1",
+        name: "Shared Page",
+        width: 1200u32,
+        height: 800u32,
+        background: zonda.doc.ColorRgba.from_u8(15u8, 20u8, 30u8, 255u8),
+        layers: [zonda.doc.Layer {
+            id: "layer-title",
+            name: "Title",
+            visible: true,
+            locked: false,
+            opacity: 1.0,
+            transform: zonda.doc.Transform2D { x: 600.0, y: 400.0, scale_x: 1.0, scale_y: 1.0, rotation_deg: 0.0 },
+            content: .Text {
+                text: "Hi",
+                language: "en",
+                style: zonda.doc.TextStyle {
+                    font_family: "Liberation Sans",
+                    font_size: 40.0,
+                    font_weight: 700u16,
+                    color: zonda.doc.ColorRgba.from_u8(255u8, 255u8, 255u8, 255u8),
+                    alignment: .Center,
+                    max_width: .None,
+                },
+            },
+        }],
+    }
+
+    project.compositions.insert("comp-a", zonda.doc.Composition {
+        id: "comp-a",
+        name: "Comp A",
+        body: .Static { pages: [template_page.clone()] },
+    })
+    project.compositions.insert("comp-b", zonda.doc.Composition {
+        id: "comp-b",
+        name: "Comp B",
+        body: .Static { pages: [template_page.clone()] },
+    })
+    project.variable_bindings.push(zonda.doc.LayerVariableBinding {
+        composition_id: "comp-a",
+        page_id: "page-1",
+        layer_id: "layer-title",
+        property: .TextContent,
+        variable_id: var_wide,
+    })
+
+    let cloned_page = template_page.clone()
+    assert find_composition_id_for_page(project, cloned_page) is .None
+
+    let layer = cloned_page.layers[0]
+    let .Some(raw_size) = layer_natural_size(project, layer) else { assert false; return }
+    let .Some(bound_size) = layer_natural_size_for_page(project, .Some("comp-a"), cloned_page.id, layer) else { assert false; return }
+    assert bound_size[0] > raw_size[0] * 4.0
+
+    let wide_pt = [layer.transform.x + raw_size[0] * 0.5 + 80.0, layer.transform.y]
+    assert wide_pt[0] < layer.transform.x + bound_size[0] * 0.5
+
+    let manip = CanvasManipulationState.new()
+    assert manip.pointer_down(project, "comp-a", cloned_page, wide_pt) == .Some("layer-title")
+    let .Some(active) = manip.active_drag() else { assert false; return }
+    assert active.natural_size == bound_size
+    let _ = manip.cancel_drag()
+
+    assert manip.pointer_down(project, "comp-b", cloned_page, wide_pt) is .None
+
+    let page_b = template_page.clone()
+    page_b.name = "Different Page Name"
+    project.compositions.insert("comp-b", zonda.doc.Composition {
+        id: "comp-b",
+        name: "Comp B",
+        body: .Static { pages: [move page_b] },
+    })
+    assert find_composition_id_for_page(project, cloned_page) == .Some("comp-a")
+}
+
+test "diagonal line shape hit tests along segment and misses empty bbox corners" {
+    let project = zonda.doc.Project.new("LineHit", "2026-12-20T18:00:00Z")?
+    let page = zonda.doc.Page {
+        id: "page-1",
+        name: "Page 1",
+        width: 300u32,
+        height: 300u32,
+        background: zonda.doc.ColorRgba.from_u8(0u8, 0u8, 0u8, 255u8),
+        layers: [zonda.doc.Layer {
+            id: "diag-line",
+            name: "Diagonal",
+            visible: true,
+            locked: false,
+            opacity: 1.0,
+            transform: zonda.doc.Transform2D { x: 150.0, y: 150.0, scale_x: 1.0, scale_y: 1.0, rotation_deg: 0.0 },
+            content: .Shape(zonda.doc.ShapeLayer {
+                geometry: .Line { x2: 100.0, y2: 100.0 },
+                fill: .None,
+                stroke: .Some(zonda.doc.ShapeStroke {
+                    color: zonda.doc.ColorRgba.from_u8(255u8, 220u8, 80u8, 255u8),
+                    width: 4.0,
+                }),
+            }),
+        }],
+    }
+
+    assert hit_test_layer_at_canvas_point(project, page, [150.0, 150.0]) == .Some("diag-line")
+    assert hit_test_layer_at_canvas_point(project, page, [180.0, 180.0]) == .Some("diag-line")
+    assert hit_test_layer_at_canvas_point(project, page, [190.0, 110.0]) is .None
+
+    let aniso_page = zonda.doc.Page {
+        id: "p2",
+        name: "Aniso",
+        width: 400u32,
+        height: 400u32,
+        background: zonda.doc.ColorRgba.from_u8(0u8, 0u8, 0u8, 255u8),
+        layers: [zonda.doc.Layer {
+            id: "aniso-line",
+            name: "Stretched Line",
+            visible: true,
+            locked: false,
+            opacity: 1.0,
+            transform: zonda.doc.Transform2D { x: 200.0, y: 200.0, scale_x: 10.0, scale_y: 1.0, rotation_deg: 0.0 },
+            content: .Shape(zonda.doc.ShapeLayer {
+                geometry: .Line { x2: 20.0, y2: 0.0 },
+                fill: .None,
+                stroke: .Some(zonda.doc.ShapeStroke {
+                    color: zonda.doc.ColorRgba.from_u8(255u8, 220u8, 80u8, 255u8),
+                    width: 2.0,
+                }),
+            }),
+        }],
+    }
+    assert hit_test_layer_at_canvas_point(project, aniso_page, [200.0, 200.0]) == .Some("aniso-line")
+    assert hit_test_layer_at_canvas_point(project, aniso_page, [200.0, 208.0]) is .None
+}
+
+test "coordinate mapping accounts for letterboxing, zoom, pan, and effect site origin" {
+    let slot = [100.0f32, 50.0, 800.0, 400.0]
+    let .Some(expected_fitted) = fit_canvas_rect_in_slot(slot, 1080u32, 1080u32) else { assert false; return }
+    let .Some(vp_fit) = CanvasViewportTransform.fit(slot, 1080u32, 1080u32) else { assert false; return }
+    assert vp_fit.fitted_rect == expected_fitted
+    assert vp_fit.zoom == 1.0
+    assert vp_fit.pan == [0.0, 0.0]
+    assert vp_fit.pass_origin == [0.0, 0.0]
+    assert vp_fit.scale == 1.0
+
+    let .Some(tl_canvas) = vp_fit.viewport_to_canvas([expected_fitted[0], expected_fitted[1]]) else { assert false; return }
+    assert_approx(tl_canvas[0], 0.0, 1.0e-3)
+    assert_approx(tl_canvas[1], 0.0, 1.0e-3)
+
+    let .Some(br_canvas) = vp_fit.viewport_to_canvas([
+        expected_fitted[0] + expected_fitted[2],
+        expected_fitted[1] + expected_fitted[3],
+    ]) else { assert false; return }
+    assert_approx(br_canvas[0], 1080.0, 1.0e-3)
+    assert_approx(br_canvas[1], 1080.0, 1.0e-3)
+
+    let .Some(vp_zoomed) = CanvasViewportTransform.new(
+        [120.0, 80.0, 600.0, 400.0],
+        320u32,
+        240u32,
+        1.5,
+        [24.0, -16.0],
+        [180.0, 110.0],
+        2.0,
+    ) else { assert false; return }
+
+    let sample_points: [[f32; 2]; 4] = [[0.0, 0.0], [160.0, 120.0], [320.0, 240.0], [87.5, 193.25]]
+    for canvas_pt in sample_points {
+        let .Some(viewport_pt) = vp_zoomed.canvas_to_viewport(canvas_pt) else { assert false; return }
+        let .Some(rt_viewport) = vp_zoomed.viewport_to_canvas(viewport_pt) else { assert false; return }
+        assert_approx(rt_viewport[0], canvas_pt[0], 1.0e-3)
+        assert_approx(rt_viewport[1], canvas_pt[1], 1.0e-3)
+
+        let .Some(local_pt) = vp_zoomed.canvas_to_slot_local(canvas_pt) else { assert false; return }
+        assert_approx(local_pt[0], viewport_pt[0] - vp_zoomed.slot_rect[0], 1.0e-3)
+        assert_approx(local_pt[1], viewport_pt[1] - vp_zoomed.slot_rect[1], 1.0e-3)
+        let .Some(rt_local) = vp_zoomed.slot_local_to_canvas(local_pt) else { assert false; return }
+        assert_approx(rt_local[0], canvas_pt[0], 1.0e-3)
+        assert_approx(rt_local[1], canvas_pt[1], 1.0e-3)
+
+        let .Some(pass_pt) = vp_zoomed.canvas_to_pass_device(canvas_pt) else { assert false; return }
+        assert_approx(pass_pt[0], viewport_pt[0] * 2.0 - 180.0, 1.0e-2)
+        assert_approx(pass_pt[1], viewport_pt[1] * 2.0 - 110.0, 1.0e-2)
+        let .Some(rt_pass) = vp_zoomed.pass_device_to_canvas(pass_pt) else { assert false; return }
+        assert_approx(rt_pass[0], canvas_pt[0], 1.0e-3)
+        assert_approx(rt_pass[1], canvas_pt[1], 1.0e-3)
+    }
+
+    let .Some(vp_1x) = CanvasViewportTransform.new(
+        [120.0, 80.0, 600.0, 400.0],
+        320u32,
+        240u32,
+        1.0,
+        [0.0, 0.0],
+        [0.0, 0.0],
+        2.0,
+    ) else { assert false; return }
+    let .Some(d1) = vp_1x.viewport_delta_to_canvas([60.0, 30.0]) else { assert false; return }
+    let .Some(d15) = vp_zoomed.viewport_delta_to_canvas([60.0, 30.0]) else { assert false; return }
+    assert_approx(d15[0] * 1.5, d1[0], 1.0e-3)
+    assert_approx(d15[1] * 1.5, d1[1], 1.0e-3)
+
+    let .Some(local_rect) = vp_zoomed.canvas_rect_to_slot_local([60.0, 60.0, 100.0, 80.0]) else { assert false; return }
+    let .Some(tl_local) = vp_zoomed.canvas_to_slot_local([60.0, 60.0]) else { assert false; return }
+    let .Some(br_local) = vp_zoomed.canvas_to_slot_local([160.0, 140.0]) else { assert false; return }
+    assert_approx(local_rect[0], tl_local[0], 1.0e-3)
+    assert_approx(local_rect[1], tl_local[1], 1.0e-3)
+    assert_approx(local_rect[2], br_local[0] - tl_local[0], 1.0e-3)
+    assert_approx(local_rect[3], br_local[1] - tl_local[1], 1.0e-3)
+
+    let inf = std.f32.from_bits(std.f32.INF)
+    let neg_inf = std.f32.from_bits(0xff80_0000u32)
+    assert CanvasViewportTransform.fit([0.0, 0.0, 400.0, 300.0], 0u32, 240u32) is .None
+    assert CanvasViewportTransform.fit([0.0, 0.0, 400.0, 300.0], 320u32, 0u32) is .None
+    assert CanvasViewportTransform.fit([0.0, 0.0, 0.0, 300.0], 320u32, 240u32) is .None
+    assert CanvasViewportTransform.fit([0.0, 0.0, 400.0, -10.0], 320u32, 240u32) is .None
+    assert CanvasViewportTransform.fit([std.f32.NAN, 0.0, 400.0, 300.0], 320u32, 240u32) is .None
+    assert CanvasViewportTransform.new([0.0, 0.0, 400.0, 300.0], 320u32, 240u32, 0.0, [0.0, 0.0], [0.0, 0.0], 1.0) is .None
+    assert CanvasViewportTransform.new([0.0, 0.0, 400.0, 300.0], 320u32, 240u32, inf, [0.0, 0.0], [0.0, 0.0], 1.0) is .None
+    assert CanvasViewportTransform.new([0.0, 0.0, 400.0, 300.0], 320u32, 240u32, 1.0, [std.f32.NAN, 0.0], [0.0, 0.0], 1.0) is .None
+    assert CanvasViewportTransform.new([0.0, 0.0, 400.0, 300.0], 320u32, 240u32, 1.0, [0.0, 0.0], [neg_inf, 0.0], 1.0) is .None
+    assert CanvasViewportTransform.new([0.0, 0.0, 400.0, 300.0], 320u32, 240u32, 1.0, [0.0, 0.0], [0.0, 0.0], 0.0) is .None
+
+    assert vp_zoomed.viewport_to_canvas([std.f32.NAN, 10.0]) is .None
+    assert vp_zoomed.canvas_to_viewport([10.0, inf]) is .None
+    assert vp_zoomed.slot_local_to_canvas([neg_inf, 0.0]) is .None
+    assert vp_zoomed.pass_device_to_canvas([0.0, std.f32.NAN]) is .None
+    assert vp_zoomed.viewport_delta_to_canvas([std.f32.NAN, 1.0]) is .None
+}
+
+test "hit testing respects z-order, rotation, and skips locked and hidden layers" {
+    let project = seed_manipulation_project()?
+    let page = first_page(project, "comp-canvas")?
+    page.layers.push(zonda.doc.Layer {
+        id: "layer-top-unlocked",
+        name: "Top Unlocked",
+        visible: true,
+        locked: false,
+        opacity: 1.0,
+        transform: zonda.doc.Transform2D { x: 150.0, y: 100.0, scale_x: 1.0, scale_y: 1.0, rotation_deg: 0.0 },
+        content: .Image { media_id: "media-locked" },
+    })
+    page.layers.push(zonda.doc.Layer {
+        id: "layer-top-locked-cover",
+        name: "Top Locked Cover",
+        visible: true,
+        locked: true,
+        opacity: 1.0,
+        transform: zonda.doc.Transform2D { x: 90.0, y: 100.0, scale_x: 1.0, scale_y: 1.0, rotation_deg: 0.0 },
+        content: .Image { media_id: "media-locked" },
+    })
+    page.layers.push(zonda.doc.Layer {
+        id: "layer-rotated",
+        name: "Rotated Diamond",
+        visible: true,
+        locked: false,
+        opacity: 1.0,
+        transform: zonda.doc.Transform2D { x: 60.0, y: 200.0, scale_x: 1.0, scale_y: 1.0, rotation_deg: 45.0 },
+        content: .Image { media_id: "media-locked" },
+    })
+    page.layers.push(zonda.doc.Layer {
+        id: "layer-title",
+        name: "Headline",
+        visible: true,
+        locked: false,
+        opacity: 1.0,
+        transform: zonda.doc.Transform2D { x: 180.0, y: 200.0, scale_x: 1.0, scale_y: 1.0, rotation_deg: 0.0 },
+        content: .Text {
+            text: "Zonda Studio",
+            language: "en",
+            style: zonda.doc.TextStyle {
+                font_family: "sans-serif",
+                font_size: 24.0,
+                font_weight: 700u16,
+                color: zonda.doc.ColorRgba.from_u8(255u8, 255u8, 255u8, 255u8),
+                alignment: .Center,
+                max_width: .Some(120.0),
+            },
+        },
+    })
+    project.compositions.insert("comp-canvas", zonda.doc.Composition {
+        id: "comp-canvas",
+        name: "Canvas Stage",
+        body: .Static { pages: [page.clone()] },
+    })
+
+    assert hit_test_layer_at_canvas_point(project, page, [145.0, 100.0]) == .Some("layer-top-unlocked")
+    assert hit_test_layer_at_canvas_point(project, page, [90.0, 100.0]) == .Some("layer-hero")
+    assert hit_test_layer_at_canvas_point(project, page, [250.0, 70.0]) is .None
+    assert hit_test_layer_at_canvas_point(project, page, [250.0, 180.0]) is .None
+    assert hit_test_layer_at_canvas_point(project, page, [10.0, 10.0]) is .None
+
+    assert hit_test_layer_at_canvas_point(project, page, [60.0, 200.0]) == .Some("layer-rotated")
+    assert hit_test_layer_at_canvas_point(project, page, [98.0, 200.0]) == .Some("layer-rotated")
+    assert hit_test_layer_at_canvas_point(project, page, [88.0, 228.0]) is .None
+
+    let text_layer = page.layers[page.layers.len() - 1]
+    let .Some(text_size) = layer_natural_size(project, text_layer) else { assert false; return }
+    assert text_size[0] > 0.0 && text_size[1] > 0.0
+    assert hit_test_layer_at_canvas_point(project, page, [180.0, 200.0]) == .Some("layer-title")
+
+    let hero_layer = page.layers[0]
+    let .Some(hero_size) = layer_natural_size(project, hero_layer) else { assert false; return }
+    assert hero_size == [100.0, 80.0]
+    let .Some(hero_bounds) = compute_layer_bounds(hero_size, hero_layer.transform) else { assert false; return }
+    assert hero_bounds.aabb == [60.0, 60.0, 100.0, 80.0]
+
+    let .Some(vp) = CanvasViewportTransform.fit([40.0, 20.0, 640.0, 480.0], 320u32, 240u32) else { assert false; return }
+    for idx in 0u64..4 {
+        let expected_handle = ALL_SCALE_HANDLES[idx]
+        let .Some(local_corner) = vp.canvas_to_slot_local(hero_bounds.corners[idx]) else { assert false; return }
+        assert hit_test_scale_handle(
+            hero_bounds,
+            vp,
+            [local_corner[0] + 2.0, local_corner[1] - 2.0],
+            DEFAULT_HANDLE_HIT_RADIUS,
+        ) == .Some(expected_handle)
+    }
+
+    let inf = std.f32.from_bits(std.f32.INF)
+    assert hit_test_layer_at_canvas_point(project, page, [std.f32.NAN, 100.0]) is .None
+    assert hit_test_layer_at_canvas_point(project, page, [110.0, inf]) is .None
+    assert hit_test_scale_handle(hero_bounds, vp, [std.f32.NAN, 0.0], DEFAULT_HANDLE_HIT_RADIUS) is .None
+    assert hit_test_scale_handle(hero_bounds, vp, [0.0, 0.0], 0.0) is .None
+    assert compute_layer_bounds([0.0, 80.0], zonda.doc.Transform2D.identity()) is .None
+    assert compute_layer_bounds([100.0, std.f32.NAN], zonda.doc.Transform2D.identity()) is .None
+    let bad_t = zonda.doc.Transform2D { x: inf, y: 0.0, scale_x: 1.0, scale_y: 1.0, rotation_deg: 0.0 }
+    assert compute_layer_bounds([100.0, 80.0], bad_t) is .None
+}
+
+test "drag move and corner scale state machine emits single atomic tx and handles adversarial inputs" {
+    let project = seed_manipulation_project()?
+    let page = first_page(project, "comp-canvas")?
+
+    let state = CanvasManipulationState.new()
+    assert state.selected_layer_id() is .None
+    assert !state.is_dragging()
+
+    // 1. Click-select without moving commits zero Transactions
+    assert state.pointer_down(project, "comp-canvas", page, [110.0, 100.0]) == .Some("layer-hero")
+    assert state.selected_layer_id() == .Some("layer-hero")
+    assert state.is_dragging()
+    assert state.pointer_up("Move layer") == .NoOp
+    assert state.selected_layer_id() == .Some("layer-hero")
+    assert !state.is_dragging()
+
+    // 2. Multi-step interactive drag-move -> live previews + 1 atomic Tx on release
+    let evaluated_pages = zonda.doc.eval_static_composition_pages(project, "comp-canvas")?
+    let base_scene = evaluated_pages[0].clone()
+    assert state.pointer_down(project, "comp-canvas", page, [110.0, 100.0]) == .Some("layer-hero")
+    let .Some(drag0) = state.active_drag() else { assert false; return }
+    assert drag0.mode == .Move
+
+    let inf = std.f32.from_bits(std.f32.INF)
+    let move_steps: [([f32; 2], f32, f32); 3] = [
+        ([125.0, 108.0], 125.0, 108.0),
+        ([150.0, 120.0], 150.0, 120.0),
+        ([190.0, 140.0], 190.0, 140.0),
+    ]
+    for step in move_steps {
+        let (pt, exp_x, exp_y) = step
+        let .Some(preview) = state.pointer_move(pt) else { assert false; return }
+        assert_approx(preview.x, exp_x, 1.0e-4)
+        assert_approx(preview.y, exp_y, 1.0e-4)
+        assert state.preview_transform_for("layer-hero") == .Some(preview)
+
+        assert state.pointer_move([std.f32.NAN, 10.0]) is .None
+        assert state.pointer_move([10.0, inf]) is .None
+        assert state.preview_transform_for("layer-hero") == .Some(preview)
+
+        let preview_scene = apply_preview_transform_to_scene(base_scene, "layer-hero", preview)
+        let matched_tr = for l in preview_scene.layers {
+            if l is .Image(img) && img.layer_id == "layer-hero" {
+                break img.transform == preview
+            }
+        } else {
+            false
+        }
+        assert matched_tr
+    }
+
+    match state.pointer_up("Move layer") {
+        .Commit { layer_id, transform, transaction } => {
+            assert layer_id == "layer-hero"
+            assert_approx(transform.x, 190.0, 1.0e-4)
+            assert_approx(transform.y, 140.0, 1.0e-4)
+            assert transaction.label == "Move layer"
+            assert transaction.commands.len() == 1
+            assert transaction.commands[0] == zonda.proto.Command.TransformLayer {
+                composition_id: "comp-canvas",
+                page_id: "page-1",
+                layer_id: "layer-hero",
+                transform,
+            }
+        }
+        _ => assert false,
+    }
+    assert !state.is_dragging()
+    assert state.preview_transform_for("layer-hero") is .None
+
+    // 3. Cancelled drag (Escape) reverts preview and commits zero Transactions
+    assert state.pointer_down(project, "comp-canvas", page, [110.0, 100.0]) == .Some("layer-hero")
+    assert state.pointer_move([200.0, 180.0]) is .Some(_)
+    assert state.cancel_drag() == .Cancelled
+    assert !state.is_dragging()
+    assert state.preview_transform_for("layer-hero") is .None
+    assert state.pointer_up("Move layer") == .NoOp
+
+    // 4. Returning within DRAG_COMMIT_EPSILON commits zero Transactions
+    assert state.pointer_down(project, "comp-canvas", page, [110.0, 100.0]) == .Some("layer-hero")
+    assert state.pointer_move([150.0, 140.0]) is .Some(_)
+    assert state.pointer_move([110.0 + DRAG_COMMIT_EPSILON * 0.1, 100.0]) is .Some(_)
+    assert state.pointer_up("Move layer") == .NoOp
+
+    // 5. All four corner scale handles keep opposite corner anchored
+    let scale_cases: [(ScaleHandle, [f32; 2], [f32; 2], f32, f32, u64, [f32; 2]); 4] = [
+        (.BottomRight, [160.0, 140.0], [200.0, 160.0], 1.4, 1.25, 0u64, [60.0, 60.0]),
+        (.TopLeft, [60.0, 60.0], [40.0, 50.0], 1.2, 1.125, 3u64, [160.0, 140.0]),
+        (.TopRight, [160.0, 60.0], [190.0, 40.0], 1.3, 1.25, 2u64, [60.0, 140.0]),
+        (.BottomLeft, [60.0, 140.0], [35.0, 160.0], 1.25, 1.25, 1u64, [160.0, 60.0]),
+    ]
+    for sc in scale_cases {
+        let (handle, start_pt, end_pt, exp_sx, exp_sy, anchor_idx, exp_anchor) = sc
+        assert state.begin_scale_handle_drag(project, "comp-canvas", page, "layer-hero", handle, start_pt)
+        let .Some(sdrag) = state.active_drag() else { assert false; return }
+        assert sdrag.mode == .Scale(handle)
+        let .Some(preview) = state.pointer_move(end_pt) else { assert false; return }
+        assert_approx(preview.scale_x, exp_sx, 1.0e-3)
+        assert_approx(preview.scale_y, exp_sy, 1.0e-3)
+        let .Some(new_bounds) = compute_layer_bounds([100.0, 80.0], preview) else { assert false; return }
+        assert_approx(new_bounds.corners[anchor_idx][0], exp_anchor[0], 1.0e-3)
+        assert_approx(new_bounds.corners[anchor_idx][1], exp_anchor[1], 1.0e-3)
+        match state.pointer_up("Scale layer") {
+            .Commit { layer_id, transform, transaction } => {
+                assert layer_id == "layer-hero"
+                assert transform == preview
+                assert transaction.commands.len() == 1
+            }
+            _ => assert false,
+        }
+    }
+
+    // 6. Scale clamping to [MIN_LAYER_SCALE, MAX_LAYER_SCALE]
+    assert state.begin_scale_handle_drag(project, "comp-canvas", page, "layer-hero", .BottomRight, [160.0, 140.0])
+    let .Some(collapsed) = state.pointer_move([-500.0, -500.0]) else { assert false; return }
+    assert_approx(collapsed.scale_x, MIN_LAYER_SCALE, 1.0e-5)
+    assert_approx(collapsed.scale_y, MIN_LAYER_SCALE, 1.0e-5)
+    assert std.f32.is_finite(collapsed.x) && std.f32.is_finite(collapsed.y)
+
+    let .Some(giant) = state.pointer_move([50_000.0, 50_000.0]) else { assert false; return }
+    assert_approx(giant.scale_x, MAX_LAYER_SCALE, 1.0e-5)
+    assert_approx(giant.scale_y, MAX_LAYER_SCALE, 1.0e-5)
+    let _ = state.cancel_drag()
+
+    // 7. Adversarial locked & hidden drag attempts are strictly rejected
+    assert !state.begin_scale_handle_drag(project, "comp-canvas", page, "layer-locked", .BottomRight, [280.0, 100.0])
+    assert !state.begin_scale_handle_drag(project, "comp-canvas", page, "layer-hidden", .BottomRight, [280.0, 210.0])
+    assert !state.is_dragging()
+
+    // Clicking empty canvas deselects
+    assert state.pointer_down(project, "comp-canvas", page, [10.0, 10.0]) is .None
+    assert state.selected_layer_id() is .None
+
+    // Clicking locked layer clears selection too
+    assert state.pointer_down(project, "comp-canvas", page, [110.0, 100.0]) == .Some("layer-hero")
+    let _ = state.pointer_up("Move layer")
+    assert state.pointer_down(project, "comp-canvas", page, [250.0, 70.0]) is .None
+    assert state.selected_layer_id() is .None
+
+    // sync_with_page clears selection if layer becomes locked or hidden
+    assert state.pointer_down(project, "comp-canvas", page, [110.0, 100.0]) == .Some("layer-hero")
+    let _ = state.pointer_up("Move layer")
+    let locked_page = page.clone()
+    locked_page.layers[0].locked = true
+    state.sync_with_page(locked_page)
+    assert state.selected_layer_id() is .None
+
+    // build_transform_layer_transaction rejects non-finite Transform2D
+    let nan_t = zonda.doc.Transform2D { x: std.f32.NAN, y: 0.0, scale_x: 1.0, scale_y: 1.0, rotation_deg: 0.0 }
+    assert build_transform_layer_transaction("comp-canvas", "page-1", "layer-hero", nan_t, "Invalid") is .None
+}
