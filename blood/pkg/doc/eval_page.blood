@@ -1,0 +1,454 @@
+// Pure static page and deliverable evaluation (variable bindings, painter's order, hidden layer
+// filtering, deliverable output sizing, and runtime `.wgsl` layer filters),
+// ported from `crates/zonda-doc/src/eval.rs`.
+namespace zonda.doc
+
+/// Decodes a `Project` from JSON without running `Project.validate()` (mirrors `serde_json::from_str::<Project>`).
+/// Used by evaluation harnesses that exercise `eval_*`'s own validation boundary directly.
+pub fn decode_project_unvalidated(input: str) -> Project fails { DocError } {
+    decode_project(input)?
+}
+
+/// Purely evaluates a static (`t = 0` fast path) or timed `Composition` at exact tick `t`.
+/// Timed composition evaluation is wired in Phase 2 Ticket D8.
+pub fn eval(
+    project: Project,
+    composition_id: str,
+    t: zonda.time.Ticks,
+) -> EvaluatedFrame fails { DocError } {
+    project.validate()?
+    let .Some(composition) = project.compositions.get_view(composition_id) else {
+        fail .MissingReference { kind: "composition", id: composition_id.clone() }
+    }
+    eval_composition_at_inner(project, composition, t, .None)?
+}
+
+/// Purely evaluates a `Deliverable` referencing a static or timed `Composition` at tick `t`.
+/// Timed composition evaluation is wired in Phase 2 Ticket D8.
+pub fn eval_deliverable_at(
+    project: Project,
+    deliverable_id: str,
+    t: zonda.time.Ticks,
+) -> EvaluatedFrame fails { DocError } {
+    project.validate()?
+    let .Some(deliverable) = project.deliverables.get_view(deliverable_id) else {
+        fail .MissingReference { kind: "deliverable", id: deliverable_id.clone() }
+    }
+    let .Some(composition) = project.compositions.get_view(deliverable.composition_id) else {
+        fail .MissingReference { kind: "composition", id: deliverable.composition_id.clone() }
+    }
+    eval_composition_at_inner(
+        project,
+        composition,
+        t,
+        .Some((deliverable.width, deliverable.height)),
+    )?
+}
+
+/// Purely evaluates page 0 of a static `Composition` at `t = 0` without I/O or timeline overhead.
+pub fn eval_static_composition(
+    project: Project,
+    composition_id: str,
+) -> EvaluatedScene fails { DocError } {
+    let pages = eval_static_composition_pages(project, composition_id)?
+    if pages.is_empty() {
+        fail .InvalidField {
+            field: "composition.pages",
+            reason: "static composition is missing page 0",
+        }
+    }
+    pages[0].clone()
+}
+
+/// Purely evaluates all ordered `Page`s of a static `Composition` at `t = 0` without I/O or
+/// timeline overhead.
+pub fn eval_static_composition_pages(
+    project: Project,
+    composition_id: str,
+) -> Vec<EvaluatedScene> fails { DocError } {
+    project.validate()?
+    let .Some(composition) = project.compositions.get_view(composition_id) else {
+        fail .MissingReference { kind: "composition", id: composition_id.clone() }
+    }
+    eval_composition_pages_inner(project, composition, .None)?
+}
+
+/// Purely evaluates page 0 of a `Deliverable` referencing a static `Composition` at `t = 0`.
+pub fn eval_deliverable(
+    project: Project,
+    deliverable_id: str,
+) -> EvaluatedScene fails { DocError } {
+    let pages = eval_deliverable_pages(project, deliverable_id)?
+    if pages.is_empty() {
+        fail .InvalidField {
+            field: "composition.pages",
+            reason: "static composition is missing page 0",
+        }
+    }
+    pages[0].clone()
+}
+
+/// Purely evaluates all ordered `Page`s of a `Deliverable` referencing a static `Composition`
+/// at `t = 0`.
+///
+/// When all pages share identical canvas dimensions, the deliverable's `(width, height)` determines
+/// each page's `(output_width, output_height)`. When pages have heterogeneous dimensions, each page
+/// preserves its own `(page.width, page.height)` so multi-page exports match per-page dimensions
+/// without distortion.
+pub fn eval_deliverable_pages(
+    project: Project,
+    deliverable_id: str,
+) -> Vec<EvaluatedScene> fails { DocError } {
+    project.validate()?
+    let .Some(deliverable) = project.deliverables.get_view(deliverable_id) else {
+        fail .MissingReference { kind: "deliverable", id: deliverable_id.clone() }
+    }
+    let .Some(composition) = project.compositions.get_view(deliverable.composition_id) else {
+        fail .MissingReference { kind: "composition", id: deliverable.composition_id.clone() }
+    }
+    let uniform_page_dims = match composition.body {
+        .Static { pages } => {
+            if pages.is_empty() {
+                false
+            } else {
+                let first_w = pages[0].width
+                let first_h = pages[0].height
+                for p in pages {
+                    if p.width != first_w || p.height != first_h {
+                        break false
+                    }
+                } else {
+                    true
+                }
+            }
+        },
+        .Timed { .. } => fail .InvalidField {
+            field: "composition.body",
+            reason: "timed compositions must be evaluated with eval(doc, id, t)",
+        },
+    }
+    let output_override: Option<(u32, u32)> = if uniform_page_dims {
+        .Some((deliverable.width, deliverable.height))
+    } else {
+        .None
+    }
+    eval_composition_pages_inner(project, composition, output_override)?
+}
+
+priv fn eval_composition_at_inner(
+    project: Project,
+    composition: Composition,
+    t: zonda.time.Ticks,
+    output_override: Option<(u32, u32)>,
+) -> EvaluatedFrame fails { DocError } {
+    if t < zonda.time.ZERO {
+        fail .InvalidField {
+            field: "time",
+            reason: "evaluation time cannot be negative",
+        }
+    }
+    match composition.body {
+        .Static { pages } => {
+            // Static Composition fast path: evaluate page 0 at `t = 0` without timeline overhead.
+            if pages.is_empty() {
+                fail .InvalidField {
+                    field: "composition.pages",
+                    reason: "static composition is missing page 0",
+                }
+            }
+            let scene = eval_page_inner(project, composition.id, pages[0], output_override)?
+            EvaluatedFrame.from_scene(scene)
+        },
+        .Timed { .. } => {
+            // Phase 2 Ticket D8 (`eval_timeline.blood`) plugs timed evaluation in here.
+            fail .InvalidField {
+                field: "composition.body",
+                reason: "timed timeline evaluation is not yet ported (Phase 2 D8)",
+            }
+        },
+    }
+}
+
+priv fn eval_composition_pages_inner(
+    project: Project,
+    composition: Composition,
+    output_override: Option<(u32, u32)>,
+) -> Vec<EvaluatedScene> fails { DocError } {
+    let pages = match composition.body {
+        .Static { pages } => {
+            if pages.is_empty() {
+                fail .InvalidField {
+                    field: "composition.pages",
+                    reason: "static composition must contain at least 1 page",
+                }
+            }
+            pages
+        },
+        .Timed { .. } => fail .InvalidField {
+            field: "composition.body",
+            reason: "timed compositions must be evaluated with eval(doc, id, t)",
+        },
+    }
+    let evaluated: Vec<EvaluatedScene> = Vec.with_capacity(pages.len())
+    for page in pages {
+        evaluated.push(eval_page_inner(project, composition.id, page, output_override)?)
+    }
+    evaluated
+}
+
+priv fn eval_page_inner(
+    project: Project,
+    composition_id: str,
+    page: Page,
+    output_override: Option<(u32, u32)>,
+) -> EvaluatedScene fails { DocError } {
+    let (output_width, output_height) = match output_override {
+        .Some(dims) => dims,
+        .None => (page.width, page.height),
+    }
+    let shader_effects_ext = read_shader_effects_ext(project)?
+    let evaluated_layers: Vec<EvaluatedLayer> = Vec.with_capacity(page.layers.len())
+
+    for layer in page.layers {
+        if !layer.visible { continue }
+
+        let resolved_opacity = resolve_bound_scalar(
+            project,
+            composition_id,
+            page.id,
+            layer.id,
+            .Opacity,
+        )? ?? layer.opacity
+
+        let visual_source: EvaluatedVisualSource = match layer.content {
+            .Image { media_id } => {
+                let .Some(media) = project.media.get_view(media_id) else {
+                    fail .MissingReference { kind: "smart_media", id: media_id.clone() }
+                }
+                .Image(EvaluatedImageLayer {
+                    layer_id: layer.id.clone(),
+                    media_id: media.id.clone(),
+                    asset_path: media.asset_path.clone(),
+                    source_width: media.width,
+                    source_height: media.height,
+                    transform: layer.transform,
+                    opacity: resolved_opacity,
+                })
+            },
+            .Text { text, language, style } => {
+                let resolved_text = resolve_bound_string(
+                    project,
+                    composition_id,
+                    page.id,
+                    layer.id,
+                    .TextContent,
+                )? ?? text.clone()
+
+                let resolved_style = style.clone()
+                if resolve_bound_color(
+                    project,
+                    composition_id,
+                    page.id,
+                    layer.id,
+                    .TextColor,
+                )? is .Some(bound_color) {
+                    resolved_style.color = bound_color
+                }
+                if resolve_bound_font(
+                    project,
+                    composition_id,
+                    page.id,
+                    layer.id,
+                    .TextFontFamily,
+                )? is .Some(bound_font) {
+                    resolved_style.font_family = move bound_font
+                }
+                if resolve_bound_scalar(
+                    project,
+                    composition_id,
+                    page.id,
+                    layer.id,
+                    .TextFontSize,
+                )? is .Some(bound_size) {
+                    resolved_style.font_size = bound_size
+                }
+                resolved_style.validate()?
+
+                .Text(EvaluatedTextLayer {
+                    layer_id: layer.id.clone(),
+                    text: move resolved_text,
+                    language: language.clone(),
+                    style: move resolved_style,
+                    transform: layer.transform,
+                    opacity: resolved_opacity,
+                })
+            },
+            .Shape(shape) => {
+                let resolved_shape = shape.clone()
+                if resolve_bound_color(
+                    project,
+                    composition_id,
+                    page.id,
+                    layer.id,
+                    .ShapeFillColor,
+                )? is .Some(bound_fill) {
+                    resolved_shape.fill = .Solid(bound_fill)
+                }
+                if resolve_bound_color(
+                    project,
+                    composition_id,
+                    page.id,
+                    layer.id,
+                    .ShapeStrokeColor,
+                )? is .Some(bound_stroke) {
+                    if resolved_shape.stroke is .Some(st) {
+                        resolved_shape.stroke = .Some(ShapeStroke {
+                            color: bound_stroke,
+                            width: st.width,
+                        })
+                    }
+                }
+                resolved_shape.validate()?
+
+                .Shape(EvaluatedShapeLayer {
+                    layer_id: layer.id.clone(),
+                    shape: move resolved_shape,
+                    transform: layer.transform,
+                    opacity: resolved_opacity,
+                })
+            },
+        }
+
+        let filters = match shader_effects_ext {
+            .Some(ext) => ext.evaluate_layer_filters(composition_id, page.id, layer.id)?,
+            .None => [],
+        }
+        evaluated_layers.push(wrap_visual_source_with_filters(move visual_source, move filters))
+    }
+
+    EvaluatedScene {
+        time_ticks: 0,
+        composition_id: composition_id.clone(),
+        page_id: page.id.clone(),
+        canvas_width: page.width,
+        canvas_height: page.height,
+        output_width,
+        output_height,
+        background: page.background,
+        layers: move evaluated_layers,
+    }
+}
+
+priv fn resolve_bound_value(
+    project: Project,
+    composition_id: str,
+    page_id: str,
+    layer_id: str,
+    property: LayerProperty,
+) -> Option<(str, VariableValue)> fails { DocError } {
+    let .Some(var_id) = project.layer_binding(composition_id, page_id, layer_id, property) else {
+        return .None
+    }
+    let .Some(variable) = project.variables.get_view(var_id.raw) else {
+        fail .MissingReference { kind: "variable", id: var_id.as_str() }
+    }
+    .Some((var_id.as_str(), variable.value.clone()))
+}
+
+/// Resolves a `VariableId` directly to a `ColorRgba` (also shared with timed shape evaluation in D8).
+pub fn resolve_color_variable_by_id(
+    project: Project,
+    var_id: VariableId,
+) -> ColorRgba fails { DocError } {
+    let .Some(variable) = project.variables.get_view(var_id.raw) else {
+        fail .MissingReference { kind: "variable", id: var_id.as_str() }
+    }
+    match variable.value {
+        .Color(color) => color,
+        other => fail .VariableTypeMismatch {
+            variable_id: var_id.as_str(),
+            expected: .Color,
+            actual: other.value_type(),
+        },
+    }
+}
+
+priv fn resolve_bound_color(
+    project: Project,
+    composition_id: str,
+    page_id: str,
+    layer_id: str,
+    property: LayerProperty,
+) -> Option<ColorRgba> fails { DocError } {
+    let .Some((var_id, value)) = resolve_bound_value(project, composition_id, page_id, layer_id, property)? else {
+        return .None
+    }
+    match value {
+        .Color(color) => .Some(color),
+        other => fail .VariableTypeMismatch {
+            variable_id: move var_id,
+            expected: .Color,
+            actual: other.value_type(),
+        },
+    }
+}
+
+priv fn resolve_bound_font(
+    project: Project,
+    composition_id: str,
+    page_id: str,
+    layer_id: str,
+    property: LayerProperty,
+) -> Option<str> fails { DocError } {
+    let .Some((var_id, value)) = resolve_bound_value(project, composition_id, page_id, layer_id, property)? else {
+        return .None
+    }
+    match value {
+        .Font(family) => .Some(family.clone()),
+        other => fail .VariableTypeMismatch {
+            variable_id: move var_id,
+            expected: .Font,
+            actual: other.value_type(),
+        },
+    }
+}
+
+priv fn resolve_bound_string(
+    project: Project,
+    composition_id: str,
+    page_id: str,
+    layer_id: str,
+    property: LayerProperty,
+) -> Option<str> fails { DocError } {
+    let .Some((var_id, value)) = resolve_bound_value(project, composition_id, page_id, layer_id, property)? else {
+        return .None
+    }
+    match value {
+        .String(text) => .Some(text.clone()),
+        other => fail .VariableTypeMismatch {
+            variable_id: move var_id,
+            expected: .String,
+            actual: other.value_type(),
+        },
+    }
+}
+
+priv fn resolve_bound_scalar(
+    project: Project,
+    composition_id: str,
+    page_id: str,
+    layer_id: str,
+    property: LayerProperty,
+) -> Option<f32> fails { DocError } {
+    let .Some((var_id, value)) = resolve_bound_value(project, composition_id, page_id, layer_id, property)? else {
+        return .None
+    }
+    match value {
+        .Scalar(scalar) => .Some(scalar),
+        other => fail .VariableTypeMismatch {
+            variable_id: move var_id,
+            expected: .Scalar,
+            actual: other.value_type(),
+        },
+    }
+}
