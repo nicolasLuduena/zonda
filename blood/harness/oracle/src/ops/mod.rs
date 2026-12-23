@@ -21,6 +21,7 @@ mod proto_layout;
 mod snapshots;
 mod time;
 mod tool;
+mod transcript_cut;
 mod whisper;
 
 use std::error::Error;
@@ -54,6 +55,7 @@ const TABLES: &[Table] = &[
     snapshots::OPS,
     time::OPS,
     tool::OPS,
+    transcript_cut::OPS,
     whisper::OPS,
     FILES,
 ];
