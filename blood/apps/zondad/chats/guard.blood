@@ -1,0 +1,42 @@
+/// Agents must not outlive the daemon, not even one that is killed. So an agent is started by way
+/// of this program, which asks the kernel to be killed when the daemon dies and then becomes the
+/// agent, like the Rust daemon does (`child.blood`).
+namespace zondad
+
+/// First argument of the process that becomes an agent.
+const AGENT_ARG: str = "--become-agent"
+const SIGKILL: i32 = 9
+
+/// The profile that starts `profile`'s agent through `guard`, this program's file. An agent that is
+/// not there is started as it is, so that the error is about it.
+fn guarded(profile: zonda.acp.AgentProfile, guard: str) -> zonda.acp.AgentProfile needs { std.sys.Env, std.sys.Fs, std.sys.Process } {
+    let .Some(program) = profile.locate_program() else { return profile.clone() }
+    if guard == "" { return profile.clone() }
+    // The agent is started in the project's folder, where a relative path means something else.
+    if !program.starts_with("/") { program = std.sys.Fs.resolve(program) ?? program }
+    let own = profile.clone()
+    own.program = guard.clone()
+    own.args = [AGENT_ARG, "${std.sys.Process.pid()}", program]
+    for a in profile.args { own.args.push(a.clone()) }
+    own
+}
+
+/// Names the agent and not its guard in an error.
+fn unguarded(error: zonda.acp.AcpError, profile: zonda.acp.AgentProfile, guard: str) -> zonda.acp.AcpError {
+    match error {
+        .AgentExited { program, detail } if program == guard => .AgentExited { program: profile.program.clone(), detail: detail.clone() },
+        other => other.clone(),
+    }
+}
+
+/// What the process started by a [[guarded]] profile does: `args` are the daemon's process id, the
+/// agent's program and its arguments. Returns only when it could not become the agent.
+fn become_agent(args: Vec<str>) -> u8 needs { Parent, std.sys.ProcSys, std.sys.Env, std.sys.Stdio } {
+    // An agent that ignores a request to stop must not stay either.
+    let tied = try { let _ = Parent.prctl(PR_SET_PDEATHSIG, SIGKILL.to_u64(), 0, 0, 0)?; true } catch { std.os.Errno { .. } => false }
+    // The daemon may have died before the line above, when nobody would have told us.
+    if !tied || args.len() < 2 || "${Parent.getppid()}" != args[0] { return 1 }
+    let env = std.sys.EnvMap.from_entries_in(.Exact, std.sys.Env.vars_bytes()) ?? return 1
+    std.sys.exec_replace(args[1], args.slice(1, args.len()), env) ?? std.sys.Stdio.eprintln("cannot run ${args[1]}")
+    1
+}

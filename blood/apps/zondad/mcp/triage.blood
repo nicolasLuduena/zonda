@@ -1,6 +1,6 @@
 /// Deciding what becomes of an MCP request: Blood answers at once, does the work in the project's
-/// queue or in a job beside it, or passes the request on. A worker of its own reads each request, because an agent's
-/// token has to be looked up first and the arguments may name files.
+/// queue or in a job beside it, or passes the request on. A worker of its own reads each request,
+/// because the arguments may name files.
 namespace zondad
 
 const TOOL_WORKERS: u64 = 4
@@ -23,35 +23,27 @@ enum Sorted {
 fn work_tools(
     jobs: std.sync.Channel<ToolJob>,
     done: std.sync.Channel<Done>,
-    rust: RustSide,
+    chats: std.sync.Mutex<Chats>,
     mask_turns: std.sync.Channel<()>,
     waker: std.sys.Waker,
-) needs { std.sys.Clock, std.sys.Fs, std.sys.Net, std.sys.Poll } {
+) needs { std.sys.Fs } {
     loop {
         let job = jobs.recv() ?? return
         let ToolJob { who, agent, request, settings } = move job
-        let sorted = try sort_request(request, agent, settings, rust)
-        let result = match move sorted {
-            .Ok(it) => measured_call(move it, settings, mask_turns),
-            // Without an answer about the token, only the Rust daemon can tell what may be done.
-            .Err(_) => Sorted.Rust { project: "" },
+        let caller: Option<Caller> = if agent == "" { .Some(.Owner) } else { chats.with { mut c => c.caller(agent) } }
+        let sorted: Sorted = match caller {
+            .Some(who_calls) => sort_request(request, who_calls, settings),
+            .None => .Answered { reply: Reply.error(401, "invalid bearer token") },
         }
+        let result = measured_call(move sorted, settings, mask_turns)
         let _ = done.send(Done.Sorted { who, request: move request, sorted: move result })
         waker.wake()
     }
 }
 
-fn sort_request(request: Request, agent: str, settings: PlanSettings, rust: RustSide) -> Sorted needs { std.sys.Clock, std.sys.Fs, std.sys.Net, std.sys.Poll } fails { EditError } {
-    // Anything but a `POST` is refused by the Rust daemon, after it looked at the token.
+fn sort_request(request: Request, caller: Caller, settings: PlanSettings) -> Sorted needs { std.sys.Fs } {
+    // Anything but a `POST` is refused by the Rust daemon.
     if !(request.method is .Post) { return .Rust { project: "" } }
-    let caller: Caller = .Owner
-    if agent != "" {
-        match rust.introduce(agent)? {
-            .Known { caller: c } => caller = c,
-            .Lost => return .Rust { project: "" },
-            .Refused { reply } => return .Answered { reply },
-        }
-    }
     sort_call(request.body.view_of(), caller, settings)
 }
 
@@ -91,8 +83,9 @@ fn sort_tool(rpc: RpcCall, caller: Caller, settings: PlanSettings) -> Sorted nee
         .Nobody => .Answered { reply: rpc_error(rpc.id, RPC_INVALID_PARAMS, "unknown MCP tool `${tool}`") },
         .Job => plan_agent_job(rpc.id, tool, args, caller, settings)?,
         .Rust => {
-            // The Rust daemon judges these arguments. Which project it is only decides about turns.
-            let project = match caller { .Agent { project: own } => own, .Owner => asked ?? "" }
+            // [[ChatDesk.use_tool]] and the Rust daemon judge these arguments. Which project it is
+            // only decides about turns.
+            let project = match caller { .Agent { project: own, .. } => own, .Owner => asked ?? "" }
             .Rust { project: canonical_if_there(project) }
         }
         .Blood if tool == "describe_commands" => {

@@ -251,3 +251,30 @@ test "find_program_in_path_list_searches_explicit_override_path" {
         assert find_program_in_path_list("sh", dir1).is_none()
     }
 }
+
+/// A clock that is fast, for what takes long.
+priv layer HurriedClock: std.sys.Clock needs { std.sys.Clock } {
+    fn now() -> u64 { std.sys.Clock.now() * 5 }
+    fn wall() -> std.time.Timestamp { std.sys.Clock.wall() }
+    fn zone_offset(t: std.time.Timestamp) -> i64 fails { std.sys.IoError } { std.sys.Clock.zone_offset(t)? }
+    fn sleep(d: std.time.Duration) { std.sys.Clock.sleep(d) }
+}
+
+test "a message that the agent does not take in time closes the session" {
+    provide { std.sys.SystemProcess, std.sys.SystemFs, std.sys.Clock.Live, std.sys.SystemEnv } { provide { HurriedClock } {
+        // Answers the handshake and never reads again.
+        let script = r#"read -r _; printf '%s\n' '{"jsonrpc":"2.0","id":1,"result":{"protocolVersion":1}}'; read -r _; printf '%s\n' '{"jsonrpc":"2.0","id":2,"result":{"sessionId":"s"}}'; exec sleep 30"#
+        let session = AcpSession.spawn(AgentProfile.custom(.Mock, "sh", ["-c", script]), "/tmp", [])?
+        defer session.close()
+        assert !session.is_closed()
+        // More than a pipe holds.
+        let long = ""
+        for _ in 0..40_000 { long.push("0123456789") }
+        let written = try session.start_prompt(long)
+        assert written is .Err(.Protocol { reason }) && reason == "timed out writing ACP frame"
+        assert session.is_closed()
+        // Nothing is written behind the half message.
+        assert (try session.start_prompt("next")) is .Err(.SessionClosed)
+        assert (try session.cancel()) is .Err(.SessionClosed)
+    } }
+}

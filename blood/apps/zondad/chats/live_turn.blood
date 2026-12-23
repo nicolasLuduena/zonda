@@ -1,0 +1,315 @@
+/// The turn a chat is running right now, as streamed so far, ported from
+/// `crates/zondad/src/live_turn.rs`.
+///
+/// The chat file trails the stream, so this is what a client that reads the chat mid-turn gets.
+/// It is kept twice: `turn` as the agent sent it, which may hold secrets and never leaves this
+/// process, and `shown`, which is exactly what the events sent out so far add up to. A client that
+/// reads `shown` and then follows the events after `sequence` therefore ends up with the whole
+/// turn, also when part of the text is held back because it may be the start of a secret.
+namespace zondad
+
+const MAX_STEPS_PER_TURN: u64 = 512
+
+/// The error of a turn whose daemon went away before the turn ended.
+/// The UI knows this text and shows it translated.
+const INTERRUPTED: str = "Zonda stopped before this turn finished"
+
+/// What each line of a step is indented further in the chat file than on its own.
+const STEP_INDENT: u64 = 10
+
+/// How and when a turn ended.
+@derive(Eq)
+struct TurnEnd {
+    status: zonda.acp.TurnStatus,
+    stop_reason: zonda.acp.StopReason,
+    error: Option<str>,
+    completed_at: str,
+}
+
+fn TurnEnd.stopped(stop_reason: zonda.acp.StopReason, now: str) -> TurnEnd {
+    TurnEnd {
+        status: match stop_reason {
+            .Cancelled => .Cancelled,
+            .Error => .Failed,
+            .EndTurn | .MaxTokens | .Refusal => .Completed,
+        },
+        stop_reason,
+        error: .None,
+        completed_at: now.clone(),
+    }
+}
+
+fn TurnEnd.failed(error: str, now: str) -> TurnEnd {
+    TurnEnd { status: .Failed, stop_reason: .Error, error: .Some(error.clone()), completed_at: now.clone() }
+}
+
+/// Whether the turn broke off, as opposed to the agent ending it. The agent's session cannot be
+/// used any further.
+fn TurnEnd.is_failure(e: TurnEnd) -> bool { e.error.is_some() }
+
+fn TurnEnd.apply_to(e: TurnEnd, mut turn: zonda.chats.ChatTurn) {
+    turn.status = e.status
+    turn.stop_reason = .Some(e.stop_reason)
+    turn.error = e.error.clone()
+    turn.completed_at = .Some(e.completed_at.clone())
+}
+
+fn TurnEnd.event(e: TurnEnd) -> zonda.acp.AgentEvent {
+    match e.error {
+        .Some(error) => .TurnFailed { error: error.clone() },
+        .None => .TurnCompleted { stop_reason: e.stop_reason },
+    }
+}
+
+/// An event of a turn with its place in the turn's stream.
+struct NumberedEvent { sequence: u64, event: zonda.acp.AgentEvent }
+
+/// What a step's input and output cost in the chat file, so that a small update of a step with a
+/// large payload does not encode the payload again.
+@derive(Copy)
+struct PayloadCost { input: u64 = 0, output: u64 = 0 }
+
+struct LiveTurn {
+    turn: zonda.chats.ChatTurn,
+    shown: zonda.chats.ChatTurn,
+    /// Sequence of the last event sent out; 0 before the first.
+    sequence: u64 = 0,
+    spent: u64 = 0,
+    /// What the turn may still add to its chat file.
+    budget: u64,
+    costs: Vec<PayloadCost> = [],
+    redactor: ChatStreamRedactor,
+}
+
+fn LiveTurn.new(turn: zonda.chats.ChatTurn, budget: u64, secrets: Vec<str>) -> LiveTurn {
+    let shown = turn.clone()
+    shown.prompt = zonda.redact.scrub_string(turn.prompt, secrets)
+    LiveTurn { turn: turn.clone(), shown, budget, redactor: ChatStreamRedactor.new(secrets) }
+}
+
+/// Everything that is kept out of the copies of this turn that leave the process or are saved.
+fn LiveTurn.secrets(l: LiveTurn) -> Vec<str> { l.redactor.active_secrets() }
+
+/// Notes what the agent was given along with the prompt.
+fn LiveTurn.attach(mut l: LiveTurn, records: Vec<zonda.chats.ChatAttachmentRecord>) {
+    l.budget = less(l.budget, pretty_cost(std.json.encode_pretty(records)))
+    l.turn.attachments = records.clone()
+    l.shown.attachments = records.clone()
+}
+
+/// Adds what the agent just streamed to the turn. Answers the events to send out, or why the turn
+/// must end because `event` no longer fits.
+fn LiveTurn.record(mut l: LiveTurn, event: zonda.acp.AgentEvent) -> Vec<NumberedEvent> fails { Failure } {
+    l.charge(event)?
+    add_to_turn(mut l.turn, event)
+    l.tell(event)
+}
+
+/// Sends out an event of this turn, which `shown` takes in as clients will.
+fn LiveTurn.tell(mut l: LiveTurn, event: zonda.acp.AgentEvent) -> Vec<NumberedEvent> {
+    let told: Vec<NumberedEvent> = []
+    for clean in l.redactor.process(event) {
+        l.sequence += 1
+        add_to_turn(mut l.shown, clean)
+        told.push(NumberedEvent { sequence: l.sequence, event: clean.clone() })
+    }
+    told
+}
+
+/// Checks that `event` fits into the chat file, and counts it.
+fn LiveTurn.charge(mut l: LiveTurn, event: zonda.acp.AgentEvent) fails { Failure } {
+    match event {
+        .MessageChunk { text } | .ThoughtChunk { text } => l.spend(std.json.encode(text).len(), "output")?,
+        .ToolCall(step) => {
+            let at = step_at(l.turn, step.tool_call_id)
+            let next = if at < l.costs.len() { l.costs[at] } else { PayloadCost {} }
+            if step.raw_input is .Some(v) { next.input = payload_cost(v) }
+            l.charge_step(at, event, next, "step payload")?
+        }
+        .ToolCallUpdate(update) => {
+            let at = step_at(l.turn, update.tool_call_id)
+            let next = if at < l.costs.len() { l.costs[at] } else { PayloadCost {} }
+            if update.raw_output is .Some(v) { next.output = payload_cost(v) }
+            l.charge_step(at, event, next, "step update")?
+        }
+        _ => (),
+    }
+}
+
+fn LiveTurn.charge_step(mut l: LiveTurn, at: u64, event: zonda.acp.AgentEvent, next: PayloadCost, what: str) fails { Failure } {
+    let is_new = at >= l.costs.len()
+    if is_new && l.turn.steps.len() >= MAX_STEPS_PER_TURN {
+        fail Failure { message: "ACP turn exceeded maximum allowed tool-call steps (${MAX_STEPS_PER_TURN})" }
+    }
+    // The step without its payloads, before and after.
+    let before: u64 = 0
+    let probe = blank_turn()
+    if !is_new {
+        probe.steps.push(without_payloads(l.turn.steps[at]))
+        before = pretty_cost(std.json.encode_pretty(probe.steps[0])) + l.costs[at].input + l.costs[at].output
+    }
+    match event {
+        .ToolCall(step) => {
+            let bare = step.clone()
+            bare.raw_input = .None
+            add_to_turn(mut probe, .ToolCall(bare))
+        }
+        .ToolCallUpdate(update) => {
+            let bare = update.clone()
+            bare.raw_output = .None
+            add_to_turn(mut probe, .ToolCallUpdate(bare))
+        }
+        _ => return,
+    }
+    if is_new { probe.steps[0].text_offset = .Some(l.turn.assistant_text.len()) }
+    let after = pretty_cost(std.json.encode_pretty(probe.steps[0])) + next.input + next.output
+    l.spend(less(after, before), what)?
+    if is_new { l.costs.push(next) } else { l.costs[at] = next }
+}
+
+fn LiveTurn.spend(mut l: LiveTurn, bytes: u64, what: str) fails { Failure } {
+    if l.spent + bytes > l.budget {
+        fail Failure { message: "ACP turn ${what} exceeded remaining chat file budget (${l.budget} bytes)" }
+    }
+    l.spent += bytes
+}
+
+/// The title the agent gave a step, which a permission request may leave out.
+fn LiveTurn.step_title(l: LiveTurn, id: str) -> Option<str> {
+    let at = step_at(l.turn, id)
+    if at < l.turn.steps.len() { .Some(l.turn.steps[at].title.clone()) } else { .None }
+}
+
+/// The turn as it may be written to disk while it runs: without secrets, and without the part of
+/// one that the agent has streamed so far.
+fn LiveTurn.checkpoint(l: LiveTurn) -> zonda.chats.ChatTurn { clean_turn(l.turn, l.secrets(), true) }
+
+fn less(a: u64, b: u64) -> u64 { if a > b { a - b } else { 0 } }
+
+fn blank_turn() -> zonda.chats.ChatTurn {
+    zonda.chats.ChatTurn { turn_id: "", turn_index: 0, prompt: "", assistant_text: "", status: .Running, started_at: "" }
+}
+
+fn without_payloads(step: zonda.chats.ToolCallRecord) -> zonda.chats.ToolCallRecord {
+    zonda.chats.ToolCallRecord {
+        tool_call_id: step.tool_call_id.clone(), title: step.title.clone(), kind: step.kind.clone(),
+        status: step.status, text_offset: step.text_offset,
+    }
+}
+
+/// What a step or list of attachments adds to the chat file, where it is indented further.
+fn pretty_cost(pretty: str) -> u64 { pretty.len() + STEP_INDENT * lines_of(pretty) }
+
+fn lines_of(text: str) -> u64 {
+    let lines: u64 = 1
+    let bytes: [u8] = text
+    for b in bytes { if b == '\n' { lines += 1 } }
+    lines
+}
+
+/// What a payload adds to a step that has `null` in its place.
+fn payload_cost(value: std.json.Value) -> u64 {
+    let bare = zonda.chats.ToolCallRecord { tool_call_id: "", title: "", status: .Pending }
+    let full = zonda.chats.ToolCallRecord { tool_call_id: "", title: "", status: .Pending, raw_output: .Some(value.clone()) }
+    less(pretty_cost(std.json.encode_pretty(full)), pretty_cost(std.json.encode_pretty(bare)))
+}
+
+/// The place of step `id` in `turn`, or the number of steps when it has none.
+fn step_at(turn: zonda.chats.ChatTurn, id: str) -> u64 {
+    for i in 0..turn.steps.len() { if turn.steps[i].tool_call_id == id { return i } }
+    turn.steps.len()
+}
+
+/// Adds one event to a turn. A step that is announced again or updated stays where it is.
+fn add_to_turn(mut turn: zonda.chats.ChatTurn, event: zonda.acp.AgentEvent) {
+    match event {
+        .MessageChunk { text } => turn.assistant_text.push(text),
+        .ThoughtChunk { text } => {
+            let thought = std.mem.replace(mut turn.thought_text, .None) ?? ""
+            thought.push(text)
+            turn.thought_text = .Some(thought)
+        }
+        .ToolCall(step) => {
+            let at = step_at(turn, step.tool_call_id)
+            if at == turn.steps.len() {
+                turn.steps.push(zonda.chats.ToolCallRecord {
+                    tool_call_id: step.tool_call_id.clone(), title: step.title.clone(), kind: step.kind.clone(),
+                    status: step.status, raw_input: step.raw_input.clone(), text_offset: .Some(turn.assistant_text.len()),
+                })
+                return
+            }
+            turn.steps[at].title = step.title.clone()
+            turn.steps[at].status = step.status
+            if step.kind is .Some(kind) { turn.steps[at].kind = .Some(kind.clone()) }
+            if step.raw_input is .Some(input) { turn.steps[at].raw_input = .Some(input.clone()) }
+        }
+        .ToolCallUpdate(update) => {
+            let at = step_at(turn, update.tool_call_id)
+            if at == turn.steps.len() {
+                turn.steps.push(zonda.chats.ToolCallRecord {
+                    tool_call_id: update.tool_call_id.clone(), title: "Tool call", status: .InProgress,
+                    text_offset: .Some(turn.assistant_text.len()),
+                })
+            }
+            if update.title is .Some(title) { turn.steps[at].title = title.clone() }
+            if update.status is .Some(status) { turn.steps[at].status = status }
+            if update.raw_output is .Some(output) { turn.steps[at].raw_output = .Some(output.clone()) }
+        }
+        _ => (),
+    }
+}
+
+/// A copy of `turn` without `secrets`. For an `unfinished` turn, what may be the beginning of a
+/// secret at the end of a text is left out too: the rest of it may still come.
+fn clean_turn(turn: zonda.chats.ChatTurn, secrets: Vec<str>, unfinished: bool) -> zonda.chats.ChatTurn {
+    let clean = turn.clone()
+    if secrets.is_empty() { return clean }
+    clean.prompt = zonda.redact.scrub_string(turn.prompt, secrets)
+    let steps: Vec<zonda.redact.ScrubToolStep> = []
+    for step in turn.steps {
+        steps.push(zonda.redact.ScrubToolStep {
+            tool_call_id: step.tool_call_id.clone(), title: step.title.clone(), kind: step.kind.clone(),
+            raw_input: step.raw_input.clone(), raw_output: step.raw_output.clone(), text_offset: step.text_offset,
+        })
+    }
+    let texts = zonda.redact.ScrubTurn {
+        assistant_text: turn.assistant_text.clone(), thought_text: turn.thought_text.clone(), error: turn.error.clone(), steps,
+    }
+    if unfinished { zonda.redact.scrub_unfinished_turn_secrets(mut texts, secrets) } else { zonda.redact.scrub_turn_secrets(mut texts, secrets) }
+    clean.assistant_text = texts.assistant_text.clone()
+    clean.thought_text = texts.thought_text.clone()
+    clean.error = texts.error.clone()
+    for i in 0..texts.steps.len() {
+        clean.steps[i].tool_call_id = texts.steps[i].tool_call_id.clone()
+        clean.steps[i].title = texts.steps[i].title.clone()
+        clean.steps[i].kind = texts.steps[i].kind.clone()
+        clean.steps[i].raw_input = texts.steps[i].raw_input.clone()
+        clean.steps[i].raw_output = texts.steps[i].raw_output.clone()
+        clean.steps[i].text_offset = texts.steps[i].text_offset
+    }
+    clean
+}
+
+/// Puts `turn` in its place in `thread`, or at the end.
+fn upsert_turn(mut thread: zonda.chats.ChatThread, turn: zonda.chats.ChatTurn) {
+    for i in 0..thread.turns.len() {
+        if thread.turns[i].turn_id == turn.turn_id { thread.turns[i] = turn.clone(); return }
+    }
+    thread.turns.push(turn.clone())
+}
+
+/// Ends every turn of a saved chat that says it is running but is not `live`: the daemon that ran
+/// it is gone. Answers the places of those turns.
+///
+/// `updated_at` is left alone, so that opening an old chat does not make it the latest one; it is
+/// also the last time the turn is known to have run.
+fn end_abandoned_turns(mut thread: zonda.chats.ChatThread, live: Option<str>) -> Vec<u64> {
+    let end = TurnEnd.failed(INTERRUPTED, thread.updated_at)
+    let ended: Vec<u64> = []
+    for i in 0..thread.turns.len() {
+        if !(thread.turns[i].status is .Running) || live == .Some(thread.turns[i].turn_id.clone()) { continue }
+        end.apply_to(mut thread.turns[i])
+        ended.push(i)
+    }
+    ended
+}

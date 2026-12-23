@@ -1,0 +1,499 @@
+/// What the daemon keeps in memory about its chats, for all the tasks that work on them.
+///
+/// Each chat somebody has used has a [[Room]]. An agent's process belongs to one task, its room's
+/// keeper (`keeper.blood`): every other task leaves it an [[Order]]. All of this is behind one
+/// lock, which is never held while something waits for a disk, an agent or the network.
+namespace zondad
+
+/// A turn that is saved as running and that the keeper is to start.
+struct TurnStart {
+    turn_id: str,
+    turn_index: u64,
+    /// As the person wrote it: the agent gets this, everyone else a copy without secrets.
+    prompt: str,
+    attachments: Vec<ResolvedChatAttachment>,
+    context: zonda.acp.ClientSessionContext,
+    profile: zonda.acp.AgentProfile,
+    /// The agent that runs is not the one asked for.
+    afresh: bool,
+    preferences: ChatThreadPreferences,
+    /// What to go back to when the agent does not take the prompt.
+    before: zonda.chats.ChatThread,
+    profile_before: Option<zonda.acp.AgentProfile>,
+    file_bytes: u64,
+}
+
+struct ConfigChange {
+    who: u64,
+    request: ChatSetConfigRequest,
+    profile: zonda.acp.AgentProfile,
+    afresh: bool,
+    preferences: ChatThreadPreferences,
+}
+
+/// What a keeper is asked to do. `who` is the client that gets the answer.
+enum Order {
+    Prompt { start: TurnStart },
+    Config { change: ConfigChange },
+    Cancel { who: u64 },
+    Permission { who: u64, request: ChatPermissionAnswerRequest },
+    /// End the turn, save it, and stop the agent.
+    Stop,
+}
+
+/// What an agent's tool calls changed during the running turn.
+struct TurnChanges {
+    /// The project before the first call that may change it, until it is known to be needed.
+    before: Option<Session> = .None,
+    /// The snapshot of that state, once a call did change something.
+    snapshot: str = "",
+    /// A call started work that may change the project later.
+    pending: bool = false,
+}
+
+struct Room {
+    id: u64,
+    project: str,
+    thread: str,
+    /// The agent last chosen for this chat.
+    profile: Option<zonda.acp.AgentProfile> = .None,
+    /// Somebody prepares a turn or changes settings. The next one waits.
+    entered: bool = false,
+    /// The client whose prompt is being started, or 0. Whoever takes it out must answer it.
+    asker: u64 = NO_CLIENT,
+    keeper: bool = false,
+    /// The keeper takes no more orders and is on its way out.
+    leaving: bool = false,
+    closing: bool = false,
+    /// Nobody finds this room any more. It exists until its keeper has gone.
+    detached: bool = false,
+    orders: Vec<Order> = [],
+    live: Option<LiveTurn> = .None,
+    /// Whether the agent has the live turn's prompt.
+    begun: bool = false,
+    unsaved: Option<UnsavedTurn> = .None,
+    changes: TurnChanges = TurnChanges {},
+}
+
+/// Wakes the keeper of a room.
+linear struct Bell { room: u64, flag: std.sync.Shared<std.sync.WaitFlag> }
+
+/// The token one agent uses for Zonda's tools, which work on its own project only.
+struct Seat { digest: [u8; 32], room: u64, project: str, thread: str }
+
+linear struct Chats {
+    rooms: Vec<Room>,
+    bells: Vec<Bell>,
+    seats: Vec<Seat>,
+    /// The chat files somebody reads and writes right now.
+    files: Vec<str>,
+    /// Clients whose requests are being worked on, and those of them that have gone.
+    asking: Vec<u64>,
+    left: Vec<u64>,
+    /// Every secret of the user this daemon has seen, removed ones too.
+    secrets: Vec<str>,
+    rooms_so_far: u64,
+    closed: bool,
+}
+
+fn Chats.new() -> Chats {
+    Chats { rooms: [], bells: Vec.new_linear<Bell>(), seats: [], files: [], asking: [], left: [], secrets: [], rooms_so_far: 0, closed: false }
+}
+
+fn Chats.release(move c: Chats) {
+    let Chats { bells, .. } = move c
+    for bell in move bells { let Bell { flag, .. } = move bell; std.sync.Shared.release(move flag) }
+}
+
+/// The place of room `id`.
+fn Chats.at(c: Chats, id: u64) -> Option<u64> {
+    for i in 0..c.rooms.len() { if c.rooms[i].id == id { return .Some(i) } }
+    .None
+}
+
+fn Chats.find(c: Chats, project: str, thread: str) -> Option<u64> {
+    for i in 0..c.rooms.len() {
+        if !c.rooms[i].detached && c.rooms[i].thread == thread && c.rooms[i].project == project { return .Some(i) }
+    }
+    .None
+}
+
+/// The place of a chat's room, which is made if there is none.
+fn Chats.room_for(mut c: Chats, project: str, thread: str) -> u64 {
+    if c.find(project, thread) is .Some(i) { return i }
+    c.rooms_so_far += 1
+    c.rooms.push(Room { id: c.rooms_so_far, project: project.clone(), thread: thread.clone() })
+    c.rooms.len() - 1
+}
+
+/// Forgets a room that holds nothing worth keeping.
+fn Chats.prune(mut c: Chats, i: u64) {
+    if c.rooms[i].entered || c.rooms[i].keeper || c.rooms[i].live is .Some(_) { return }
+    if !c.rooms[i].detached && (c.rooms[i].closing || c.rooms[i].unsaved is .Some(_) || c.rooms[i].profile is .Some(_)) { return }
+    let _ = c.rooms.swap_remove(i) ?? return
+}
+
+/// Hides a room that is on its way out. What outlives it goes to a new one. A keeper that waits
+/// with an idle agent is woken, since nobody can leave it an order any more.
+fn Chats.detach(mut c: Chats, i: u64, with_profile: bool) {
+    c.rooms[i].detached = true
+    c.revoke(c.rooms[i].id)
+    c.ring(c.rooms[i].id)
+    let unsaved = std.mem.replace(mut c.rooms[i].unsaved, .None)
+    let profile: Option<zonda.acp.AgentProfile> = .None
+    if with_profile { profile = c.rooms[i].profile.clone() }
+    if unsaved is .None && profile is .None { return }
+    let heir = c.room_for(c.rooms[i].project.clone(), c.rooms[i].thread.clone())
+    c.rooms[heir].unsaved = unsaved
+    c.rooms[heir].profile = profile
+}
+
+enum Entry { In { room: u64 }, Wait, Refused { error: zonda.acp.AcpError } }
+
+/// Lets one request at a time prepare a turn (`asker` is its client) or change settings ([[NO_CLIENT]]).
+fn Chats.enter(mut c: Chats, project: str, thread: str, asker: u64) -> Entry {
+    if c.closed || (asker != NO_CLIENT && c.left.contains(asker)) { return .Refused { error: .SessionClosed } }
+    let i = c.room_for(project, thread)
+    if c.rooms[i].closing { return .Refused { error: .SessionClosed } }
+    if c.rooms[i].entered || c.rooms[i].leaving { return .Wait }
+    if asker != NO_CLIENT && c.rooms[i].live is .Some(_) { return .Refused { error: .TurnInProgress } }
+    c.rooms[i].entered = true
+    c.rooms[i].asker = asker
+    .In { room: c.rooms[i].id }
+}
+
+/// Lets the next request in. Answers the client that still waits for an answer, or 0.
+fn Chats.leave(mut c: Chats, id: u64) -> u64 {
+    let .Some(i) = c.at(id) else { return NO_CLIENT }
+    let asker = c.rooms[i].asker
+    c.rooms[i].asker = NO_CLIENT
+    c.rooms[i].entered = false
+    c.prune(i)
+    asker
+}
+
+/// Whether the room is still what its chat's requests find.
+fn Chats.is_open(c: Chats, id: u64) -> bool {
+    let .Some(i) = c.at(id) else { return false }
+    !c.rooms[i].detached && !c.rooms[i].closing
+}
+
+enum Handed {
+    Sent,
+    /// The room has no keeper: whoever wanted to leave the order is it now.
+    Keep { order: Order },
+    Wait { order: Order },
+    Closed,
+}
+
+/// Leaves the keeper an order. For someone who has entered the room.
+fn Chats.post(mut c: Chats, id: u64, move order: Order) -> Handed {
+    let .Some(i) = c.at(id) else { return .Closed }
+    if c.rooms[i].detached || c.rooms[i].closing { return .Closed }
+    if c.rooms[i].leaving { return .Wait { order: move order } }
+    if !c.rooms[i].keeper { c.rooms[i].keeper = true; return .Keep { order: move order } }
+    c.rooms[i].orders.push(move order)
+    c.ring(id)
+    .Sent
+}
+
+/// Leaves an order about the running turn. Answers `false` when no agent works on one.
+fn Chats.post_to_turn(mut c: Chats, project: str, thread: str, move order: Order) -> bool {
+    let .Some(i) = c.find(project, thread) else { return false }
+    if !c.rooms[i].keeper || c.rooms[i].leaving || !c.rooms[i].begun || c.rooms[i].live is .None { return false }
+    c.rooms[i].orders.push(move order)
+    c.ring(c.rooms[i].id)
+    true
+}
+
+fn Chats.ring(mut c: Chats, id: u64) {
+    let bells = std.mem.replace(mut c.bells, Vec.new_linear<Bell>())
+    for bell in move bells {
+        if bell.room != id { c.bells.push_linear(move bell); continue }
+        let Bell { flag, .. } = move bell
+        std.sync.Shared.with(flag, |f| { f.notify_all() })
+        std.sync.Shared.release(move flag)
+    }
+}
+
+enum NextOrder { Do { order: Order }, Leave, Idle }
+
+/// The keeper's next order. With an agent it waits for one by `bell`, without one it leaves.
+fn Chats.next_order(mut c: Chats, id: u64, has_agent: bool, bell: std.sync.Shared<std.sync.WaitFlag>) -> NextOrder {
+    let .Some(i) = c.at(id) else { return .Leave }
+    if c.rooms[i].orders.len() > 0 { return .Do { order: c.rooms[i].orders.remove(0) ?? return .Leave } }
+    if !has_agent || c.rooms[i].detached || c.rooms[i].closing { c.rooms[i].leaving = true; return .Leave }
+    c.ring(id)
+    c.bells.push_linear(Bell { room: id, flag: bell.share() })
+    .Idle
+}
+
+/// The keeper's next order, if there is one now.
+fn Chats.waiting_order(mut c: Chats, id: u64) -> Option<Order> {
+    let .Some(i) = c.at(id) else { return .None }
+    if c.rooms[i].orders.len() == 0 { return .None }
+    .Some(c.rooms[i].orders.remove(0) ?? return .None)
+}
+
+fn Chats.keeper_gone(mut c: Chats, id: u64) {
+    c.revoke(id)
+    let .Some(i) = c.at(id) else { return }
+    c.rooms[i].keeper = false
+    c.rooms[i].leaving = false
+    c.prune(i)
+}
+
+// ---- Closing ----
+
+@derive(Copy)
+enum Closing {
+    /// The chat has no room.
+    Nothing,
+    /// Its agent is starting for a prompt of `asker`. The room is detached.
+    Starting { room: u64, asker: u64 },
+    /// It is closed once this room is empty.
+    Under_way { room: u64 },
+}
+
+fn Chats.start_closing(mut c: Chats, project: str, thread: str) -> Closing {
+    let .Some(i) = c.find(project, thread) else { return .Nothing }
+    let id = c.rooms[i].id
+    if c.rooms[i].asker != NO_CLIENT {
+        let asker = c.rooms[i].asker
+        c.rooms[i].asker = NO_CLIENT
+        c.detach(i, false)
+        return .Starting { room: id, asker }
+    }
+    if !c.rooms[i].closing {
+        c.rooms[i].closing = true
+        c.revoke(id)
+        if c.rooms[i].keeper { c.rooms[i].orders.push(.Stop); c.ring(id) }
+    }
+    .Under_way { room: id }
+}
+
+/// Whether nobody works in the room any more. It is then gone.
+fn Chats.has_closed(mut c: Chats, id: u64) -> bool {
+    let .Some(i) = c.at(id) else { return true }
+    if c.rooms[i].entered || c.rooms[i].keeper { return false }
+    c.rooms[i].closing = false
+    c.detach(i, false)
+    c.prune(i)
+    true
+}
+
+/// Lets no request begin any more. Answers the chats that are still open.
+fn Chats.close_for_good(mut c: Chats) -> Vec<(str, str)> {
+    c.closed = true
+    [(r.project.clone(), r.thread.clone()) for r in c.rooms if !r.detached]
+}
+
+/// Whether nobody works on any chat. An agent that is still starting for nobody does not count.
+fn Chats.is_empty(c: Chats) -> bool {
+    for r in c.rooms { if !r.detached && (r.entered || r.keeper || r.live is .Some(_)) { return false } }
+    true
+}
+
+/// A client went away. Its prompt is not started, or the turn that was being started is dropped;
+/// the chat's next reader finds it interrupted. Answers the project whose turn that was.
+fn Chats.client_left(mut c: Chats, who: u64) -> Option<str> {
+    for i in 0..c.rooms.len() {
+        if c.rooms[i].asker != who || c.rooms[i].detached { continue }
+        c.rooms[i].asker = NO_CLIENT
+        let had_turn = std.mem.replace(mut c.rooms[i].live, .None) is .Some(_)
+        let project = c.rooms[i].project.clone()
+        c.detach(i, true)
+        return if had_turn { .Some(project) } else { .None }
+    }
+    if c.asking.contains(who) && !c.left.contains(who) { c.left.push(who) }
+    .None
+}
+
+/// The prompt of client `who` is on its way or answered: nobody has to know any more if it leaves
+/// before it has entered a room.
+fn Chats.asked(mut c: Chats, who: u64) {
+    c.asking = without_one(c.asking, who)
+    c.left = without_one(c.left, who)
+}
+
+fn without_one(list: Vec<u64>, one: u64) -> Vec<u64> { [n for n in list if n != one] }
+
+// ---- Turns ----
+
+/// Registers a turn that was saved as running. Answers `false` when the room has closed.
+fn Chats.set_live(mut c: Chats, id: u64, move live: LiveTurn, profile: zonda.acp.AgentProfile) -> bool {
+    let .Some(i) = c.at(id) else { return false }
+    if c.closed || c.rooms[i].detached || c.rooms[i].closing { return false }
+    c.rooms[i].live = .Some(move live)
+    c.rooms[i].begun = false
+    c.rooms[i].changes = TurnChanges {}
+    c.rooms[i].profile = .Some(profile.clone())
+    true
+}
+
+/// The agent has the prompt. Answers the client to tell, or `None` when nobody wants the turn
+/// any more.
+fn Chats.begin(mut c: Chats, id: u64, records: Vec<zonda.chats.ChatAttachmentRecord>) -> Option<u64> {
+    let .Some(i) = c.at(id) else { return .None }
+    if c.rooms[i].detached || c.rooms[i].live is .None { return .None }
+    let .Some(live) = std.mem.replace(mut c.rooms[i].live, .None) else { return .None }
+    live.attach(records)
+    c.rooms[i].live = .Some(move live)
+    c.rooms[i].begun = true
+    .Some(c.leave(id))
+}
+
+/// Adds what the agent streamed to the live turn. `None` when the turn is over.
+fn Chats.record(mut c: Chats, id: u64, event: zonda.acp.AgentEvent) -> Option<Result<Vec<NumberedEvent>, Failure>> {
+    let .Some(i) = c.at(id) else { return .None }
+    let .Some(live) = std.mem.replace(mut c.rooms[i].live, .None) else { return .None }
+    let told = try live.record(event)
+    c.rooms[i].live = .Some(move live)
+    .Some(move told)
+}
+
+/// Passes on an event that does not change the turn.
+fn Chats.tell(mut c: Chats, id: u64, event: zonda.acp.AgentEvent) -> Vec<NumberedEvent> {
+    let .Some(i) = c.at(id) else { return [] }
+    let .Some(live) = std.mem.replace(mut c.rooms[i].live, .None) else { return [] }
+    let told = live.tell(event)
+    c.rooms[i].live = .Some(move live)
+    told
+}
+
+fn Chats.step_title(c: Chats, id: u64, step: str) -> Option<str> {
+    let .Some(i) = c.at(id) else { return .None }
+    if c.rooms[i].live is .Some(live) { return live.step_title(step) }
+    .None
+}
+
+/// The live turn as the agent sent it, with the secrets to take out of it.
+fn Chats.raw_turn(c: Chats, id: u64) -> Option<(zonda.chats.ChatTurn, Vec<str>)> {
+    let .Some(i) = c.at(id) else { return .None }
+    if c.rooms[i].live is .Some(live) { return .Some((live.turn.clone(), live.secrets())) }
+    .None
+}
+
+/// Takes the live turn out and answers its last events.
+fn Chats.finish(mut c: Chats, id: u64, end: TurnEnd, move unsaved: Option<UnsavedTurn>) -> Vec<NumberedEvent> {
+    let .Some(i) = c.at(id) else { return [] }
+    let .Some(live) = std.mem.replace(mut c.rooms[i].live, .None) else { return [] }
+    c.rooms[i].begun = false
+    c.rooms[i].changes = TurnChanges {}
+    if unsaved is .Some(_) {
+        // A detached room is not found any more, so the turn goes where the next reader looks.
+        let keep = if c.rooms[i].detached { c.room_for(c.rooms[i].project.clone(), c.rooms[i].thread.clone()) } else { i }
+        c.rooms[keep].unsaved = move unsaved
+    }
+    live.tell(end.event())
+}
+
+/// Drops the live turn, which did not start after all. Answers whether it was still there.
+fn Chats.drop_live(mut c: Chats, id: u64) -> bool {
+    let .Some(i) = c.at(id) else { return false }
+    std.mem.replace(mut c.rooms[i].live, .None) is .Some(_)
+}
+
+/// Whether the room's turn still is to start.
+fn Chats.wants_turn(c: Chats, id: u64) -> bool {
+    let .Some(i) = c.at(id) else { return false }
+    !c.rooms[i].detached && !c.rooms[i].closing && c.rooms[i].live is .Some(_)
+}
+
+fn Chats.set_profile(mut c: Chats, id: u64, profile: Option<zonda.acp.AgentProfile>) {
+    if c.at(id) is .Some(i) { c.rooms[i].profile = profile.clone() }
+}
+
+/// Notes the agent chosen for a new chat.
+fn Chats.choose_agent(mut c: Chats, project: str, thread: str, profile: zonda.acp.AgentProfile) {
+    let i = c.room_for(project, thread)
+    c.rooms[i].profile = .Some(profile.clone())
+}
+
+fn Chats.thread_of(c: Chats, id: u64) -> str {
+    let .Some(i) = c.at(id) else { return "" }
+    c.rooms[i].thread.clone()
+}
+
+fn Chats.profile_of(c: Chats, id: u64) -> Option<zonda.acp.AgentProfile> {
+    let .Some(i) = c.at(id) else { return .None }
+    c.rooms[i].profile.clone()
+}
+
+/// What a reader needs besides the chat file: the turn that could not be saved, and the live one
+/// as clients have seen it with the sequence of the last event in it.
+fn Chats.in_memory(c: Chats, project: str, thread: str) -> (Option<UnsavedTurn>, Option<(zonda.chats.ChatTurn, u64)>) {
+    let .Some(i) = c.find(project, thread) else { return (.None, .None) }
+    let shown: Option<(zonda.chats.ChatTurn, u64)> = .None
+    if c.rooms[i].live is .Some(live) { shown = .Some((live.shown.clone(), live.sequence)) }
+    (c.rooms[i].unsaved.clone(), shown)
+}
+
+fn Chats.keep_unsaved(mut c: Chats, project: str, thread: str, move unsaved: Option<UnsavedTurn>) {
+    let .Some(i) = c.find(project, thread) else { return }
+    c.rooms[i].unsaved = move unsaved
+    c.prune(i)
+}
+
+/// Adds secrets that must not be shown or saved from now on, in running turns too.
+fn Chats.learn(mut c: Chats, secrets: Vec<str>) {
+    if secrets.is_empty() { return }
+    let all = zonda.redact.merge_secret_lists(c.secrets, secrets)
+    if all == c.secrets { return }
+    c.secrets = all
+    for i in 0..c.rooms.len() {
+        let .Some(live) = std.mem.replace(mut c.rooms[i].live, .None) else { continue }
+        live.redactor.add_secrets(secrets)
+        c.rooms[i].live = .Some(move live)
+    }
+}
+
+/// The id of the turn whose prompt the room's agent has or is about to get.
+fn Chats.live_turn(c: Chats, id: u64) -> Option<str> {
+    let .Some(i) = c.at(id) else { return .None }
+    if c.rooms[i].live is .Some(live) { return .Some(live.turn.turn_id.clone()) }
+    .None
+}
+
+/// Takes the record of what the turn's tools changed out of the room, to work on it.
+fn Chats.take_changes(mut c: Chats, id: u64) -> TurnChanges {
+    let .Some(i) = c.at(id) else { return TurnChanges {} }
+    std.mem.replace(mut c.rooms[i].changes, TurnChanges {})
+}
+
+fn Chats.keep_changes(mut c: Chats, id: u64, move changes: TurnChanges) {
+    if c.at(id) is .Some(i) { c.rooms[i].changes = move changes }
+}
+
+// ---- Agents' tokens ----
+
+/// Gives the agent of room `id` a token. Answers `false` when the room has closed.
+fn Chats.seat(mut c: Chats, id: u64, token: str) -> bool {
+    let .Some(i) = c.at(id) else { return false }
+    if c.rooms[i].detached || c.rooms[i].closing { return false }
+    c.revoke(id)
+    c.seats.push(Seat { digest: std.crypto.sha256(std.bytes.of_str(token)), room: id, project: c.rooms[i].project.clone(), thread: c.rooms[i].thread.clone() })
+    true
+}
+
+fn Chats.revoke(mut c: Chats, id: u64) {
+    let i: u64 = 0
+    while i < c.seats.len() {
+        if c.seats[i].room == id { let _ = c.seats.swap_remove(i) ?? return } else { i += 1 }
+    }
+}
+
+/// The room, project and thread that `token` belongs to.
+fn Chats.seat_of(c: Chats, token: str) -> Option<(u64, str, str)> {
+    let digest = std.crypto.sha256(std.bytes.of_str(token))
+    let found: Option<(u64, str, str)> = .None
+    for s in c.seats { if std.crypto.ct_eq(digest, s.digest) { found = .Some((s.room, s.project.clone(), s.thread.clone())) } }
+    found
+}
+
+/// Why a project cannot be deleted while its chats run.
+fn Chats.uses(c: Chats, project: str) -> Option<str> {
+    for r in c.rooms { if r.project == project && (r.keeper || r.entered || r.live is .Some(_)) { return .Some("project has an active chat turn or ACP session") } }
+    for s in c.seats { if s.project == project { return .Some("project has an active MCP session token") } }
+    .None
+}

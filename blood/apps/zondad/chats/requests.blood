@@ -1,0 +1,446 @@
+/// The answers to `/v1/chats/*`, ported from the `handle_chat_*` functions of
+/// `crates/zondad/src/server.rs` and from `ChatManager` in `crates/zondad/src/chat.rs`.
+namespace zondad
+
+const START_PATH: str = "/v1/chats/start"
+const LIST_PATH: str = "/v1/chats/list"
+const GET_PATH: str = "/v1/chats/get"
+const PROMPT_PATH: str = "/v1/chats/prompt"
+const CANCEL_PATH: str = "/v1/chats/cancel"
+const CLOSE_PATH: str = "/v1/chats/close"
+const TURN_DIFF_PATH: str = "/v1/chats/turn-diff"
+const CONFIG_PATH: str = "/v1/chats/config"
+const PERMISSION_PATH: str = "/v1/chats/permission"
+
+/// Answers client `who`'s request, or leaves that to the keeper of the chat's agent. The task of
+/// a request that needs an agent and finds none becomes its keeper, and returns only when the
+/// agent is gone.
+fn ChatDesk.attend(d: ChatDesk, who: u64, request: Request, facts: Facts) needs { std.sys.Clock, std.sys.Env, std.sys.Fs, std.sys.Process, std.sys.Random, std.sys.Stdio } {
+    let settings = settings_config_from_facts(facts)
+    let done = try {
+        if !(request.method is .Post) { fail EditError.Refused { status: 405, message: "method not allowed" } }
+        d.read_secrets(settings.config_dir)
+        let body = request.body.view_of()
+        let answered: Option<Reply> = match request.path {
+            path if path == START_PATH => .Some(d.start_chat(body, settings)?),
+            path if path == LIST_PATH => .Some(list_chats(body)?),
+            path if path == GET_PATH => .Some(d.get_chat(body)?),
+            path if path == PROMPT_PATH => d.prompt(who, body, settings)?,
+            path if path == CANCEL_PATH => d.cancel(who, body)?,
+            path if path == CLOSE_PATH => .Some(d.close(body)?),
+            path if path == TURN_DIFF_PATH => .Some(turn_diff(body)?),
+            path if path == CONFIG_PATH => d.change_config(who, body, settings)?,
+            path if path == PERMISSION_PATH => d.give_permission(who, body)?,
+            _ => .Some(Reply.error(404, "not found")),
+        }
+        answered
+    }
+    d.chats.with { mut c => c.asked(who) }
+    match move done {
+        .Ok(.Some(reply)) => d.answer(who, request.path, reply),
+        .Ok(.None) => (),
+        .Err(.Chat(e)) => d.refuse(who, request.path, e),
+        .Err(e) => d.answer(who, request.path, e.to_reply()),
+    }
+}
+
+// ---- Bodies ----
+
+/// Reads a JSON object that has the fields `needed`, may have those in `known`, and has no others
+/// and none twice.
+fn read_chat_body(body: [u8], needed: Vec<str>, known: Vec<str>) -> std.json.Value fails { EditError } {
+    let object = try { parse_json_object(body)? } catch { Failure { message } => fail malformed(message) }
+    let seen: Vec<str> = []
+    if object is .Object { keys, .. } {
+        for i in 0..keys.len() {
+            if !needed.contains(keys[i]) && !known.contains(keys[i]) { fail malformed("unknown field `${keys[i]}`") }
+            if seen.contains(keys[i]) { fail malformed("duplicate field `${keys[i]}`") }
+            seen.push(keys[i].clone())
+        }
+    }
+    for name in needed { if !seen.contains(name) { fail malformed("missing field `${name}`") } }
+    object
+}
+
+fn malformed(message: str) -> EditError {
+    .Refused { status: 400, message: if message.starts_with("malformed JSON") { message.clone() } else { "malformed JSON payload: ${message}" } }
+}
+
+fn text_of(object: std.json.Value, name: str) -> str fails { EditError } {
+    let .Some(v) = object.get_view(name) else { fail malformed("missing field `${name}`") }
+    v.as_str() ?? fail malformed("expected string for `${name}`")
+}
+
+fn some_text_of(object: std.json.Value, name: str) -> Option<str> fails { EditError } {
+    let .Some(v) = object.get_view(name) else { return .None }
+    try { parse_opt_str_value(name, v)? } catch { Failure { message } => fail malformed(message) }
+}
+
+/// Which agent a request names: its kind, program and arguments, each of which may be missing.
+struct AgentChoice { kind: Option<zonda.acp.AgentProfileKind>, program: Option<str>, args: Option<Vec<str>> }
+
+fn agent_choice_of(object: std.json.Value) -> AgentChoice fails { EditError } {
+    try {
+        let kind: Option<zonda.acp.AgentProfileKind> = .None
+        if object.get_view("profile") is .Some(v) && !v.is_null() { kind = .Some(parse_profile_kind_value(v)?) }
+        let program: Option<str> = .None
+        if object.get_view("program") is .Some(v) { program = parse_opt_str_value("program", v)? }
+        let args: Option<Vec<str>> = .None
+        if object.get_view("args") is .Some(v) { args = parse_opt_str_vec_value("args", v)? }
+        AgentChoice { kind, program, args }
+    } catch { Failure { message } => fail malformed(message) }
+}
+
+fn workspace_of(object: std.json.Value) -> Option<zonda.acp.ActiveWorkspaceContext> fails { EditError } {
+    let .Some(w) = object.get_view("workspace_context") else { return .None }
+    if w.is_null() { return .None }
+    let .Object { keys, values } = w else { fail malformed("expected object for `workspace_context`") }
+    let found = zonda.acp.ActiveWorkspaceContext {}
+    let seen: Vec<str> = []
+    for i in 0..keys.len() {
+        let name = keys[i]
+        if seen.contains(name) { fail malformed("duplicate field `${name}`") }
+        seen.push(name.clone())
+        match name {
+            "active_deliverable_id" => found.active_deliverable_id = some_text_of(w, name)?,
+            "active_composition_id" => found.active_composition_id = some_text_of(w, name)?,
+            "active_page_id" => found.active_page_id = some_text_of(w, name)?,
+            "selected_layer_id" => found.selected_layer_id = some_text_of(w, name)?,
+            "selected_track_id" => found.selected_track_id = some_text_of(w, name)?,
+            "selected_clip_id" => found.selected_clip_id = some_text_of(w, name)?,
+            "active_page_index" => if !values[i].is_null() { found.active_page_index = .Some(values[i].as_u64() ?? fail malformed("expected whole number for `${name}`")) },
+            "playhead_ticks" => found.playhead_ticks = ticks_of(name, values[i])?,
+            "selected_range_start_ticks" => found.selected_range_start_ticks = ticks_of(name, values[i])?,
+            "selected_range_end_ticks" => found.selected_range_end_ticks = ticks_of(name, values[i])?,
+            _ => fail malformed("unknown field `${name}`"),
+        }
+    }
+    .Some(found)
+}
+
+fn ticks_of(name: str, value: std.json.Value) -> Option<i64> fails { EditError } {
+    if value.is_null() { return .None }
+    .Some(value.as_i64() ?? fail malformed("expected whole number for `${name}`"))
+}
+
+/// The project at `path` and its canonical folder.
+fn open_chat_project(path: str) -> (str, zonda.doc.Project) needs { std.sys.Fs } fails { EditError } {
+    try {
+        zonda.doc.validate_no_traversal_str(path)?
+        (zonda.doc.canonicalize_existing(path)?, zonda.doc.load_project_dir(path)?)
+    } catch { e => fail EditError.Doc(e) }
+}
+
+/// The chat a request names, in the project it names.
+fn named_chat(body: [u8]) -> (str, str) needs { std.sys.Fs } fails { EditError } {
+    let asked = read_chat_body(body, ["project_dir", "thread_id"], [])?
+    let thread = text_of(asked, "thread_id")?
+    let (project, _) = open_chat_project(text_of(asked, "project_dir")?)?
+    let _ = try { zonda.chats.validate_thread_id(thread)? } catch { e => fail EditError.Chat(e) }
+    (project, thread)
+}
+
+// ---- Reading and starting chats ----
+
+fn chat_reply(project: str, chat: zonda.chats.ChatThread, live_sequence: Option<u64>) -> Reply {
+    let live = if live_sequence is .Some(n) { ",\"live_sequence\":${n}" } else { "" }
+    Reply { status: 200, body: "{\"project_dir\":${quoted(project)},\"thread\":${std.json.encode(chat)}${live}}" }
+}
+
+fn ChatDesk.start_chat(d: ChatDesk, body: [u8], settings: ChatSettingsConfig) -> Reply needs { std.sys.Clock, std.sys.Env, std.sys.Fs, std.sys.Process, std.sys.Random } fails { EditError } {
+    let asked = read_chat_body(body, ["project_dir", "profile"], ["thread_id", "title", "program", "args"])?
+    let choice = agent_choice_of(asked)?
+    let .Some(kind) = choice.kind else { fail malformed("expected string for `profile`") }
+    let title = some_text_of(asked, "title")?
+    let wanted = some_text_of(asked, "thread_id")?
+    let (project, _) = open_chat_project(text_of(asked, "project_dir")?)?
+    try {
+        let store = zonda.chats.ChatStore.new(project)?
+        let thread = match wanted { .Some(id) => zonda.chats.validate_thread_id(id)?, .None => zonda.chats.generate_thread_id()? }
+        d.hold_file(project, thread)
+        defer { d.let_go(project, thread) }
+        if std.sys.Fs.exists(store.thread_path(thread)?) ?? true { return Reply.error(409, "chat thread `${thread}` already exists") }
+        let profile = resolve_agent_profile(kind, choice.program, choice.args, settings.agents_dir)?
+        let chat = zonda.chats.ChatThread.new(thread, project, saved_kind(kind), title, zonda.secrets.now_rfc3339())?
+        let clean = clean_thread(chat, d.secrets())
+        let _ = store.save_thread(clean)?
+        d.chats.with { mut c => c.choose_agent(project, thread, profile) }
+        chat_reply(project, clean, .None)
+    } catch { e => fail EditError.Chat(e) }
+}
+
+fn list_chats(body: [u8]) -> Reply needs { std.sys.Fs } fails { EditError } {
+    let asked = read_chat_body(body, ["project_dir"], [])?
+    let (project, _) = open_chat_project(text_of(asked, "project_dir")?)?
+    let found = try { zonda.chats.ChatStore.new(project)?.scan_threads()? } catch { e => fail EditError.Chat(e) }
+    let unreadable = if found.unreadable.is_empty() { "" } else { ",\"unreadable\":${std.json.encode(found.unreadable)}" }
+    Reply { status: 200, body: "{\"project_dir\":${quoted(project)},\"threads\":${std.json.encode(found.threads)}${unreadable},\"more_unreadable\":${found.more_unreadable}}" }
+}
+
+fn ChatDesk.get_chat(d: ChatDesk, body: [u8]) -> Reply needs { std.sys.Clock, std.sys.Fs, std.sys.Stdio } fails { EditError } {
+    let (project, thread) = named_chat(body)?
+    let (chat, live) = try { d.read_chat(project, thread)? } catch { e => fail EditError.Chat(e) }
+    chat_reply(project, chat, live)
+}
+
+/// What a turn changed, which is worked out from its two snapshots when the chat does not say.
+fn turn_diff(body: [u8]) -> Reply needs { std.sys.Clock, std.sys.Fs } fails { EditError } {
+    let asked = read_chat_body(body, ["project_dir", "thread_id", "turn_id"], [])?
+    let thread = text_of(asked, "thread_id")?
+    let id = text_of(asked, "turn_id")?
+    let _ = try { zonda.chats.validate_thread_id(thread)? } catch { e => fail EditError.Chat(e) }
+    try { zonda.doc.validate_identifier(id, "turn_id")? } catch { e => fail EditError.Doc(e) }
+    let (project, _) = open_chat_project(text_of(asked, "project_dir")?)?
+    let chat = try { zonda.chats.ChatStore.new(project)?.load_thread(thread)? } catch { e => fail EditError.Chat(e) }
+    let i = step_of(chat, id) ?? fail EditError.Chat(.HostNotFound { reason: "chat turn `${id}` not found in thread `${thread}`" })
+    let link = chat.turns[i].snapshot_link.clone()
+    let summary = chat.turns[i].diff_summary.clone()
+    if link is .Some(l) {
+        let checked = snapshot_link(l)
+        try { checked.validate()? } catch { e => fail EditError.Snapshot(e) }
+        if summary is .None { summary = summary_between(project, checked) }
+    }
+    let known = ""
+    if link is .Some(l) { known.push(",\"snapshot_link\":${std.json.encode(l)}") }
+    if summary is .Some(s) { known.push(",\"diff_summary\":${std.json.encode(s)}") }
+    Reply { status: 200, body: "{\"project_dir\":${quoted(project)},\"thread_id\":${quoted(thread)},\"turn_id\":${quoted(id)}${known}}" }
+}
+
+fn step_of(chat: zonda.chats.ChatThread, turn_id: str) -> Option<u64> {
+    for i in 0..chat.turns.len() { if chat.turns[i].turn_id == turn_id { return .Some(i) } }
+    .None
+}
+
+fn snapshot_link(l: zonda.chats.TurnSnapshotLink) -> zonda.snapshots.TurnSnapshotLink {
+    zonda.snapshots.TurnSnapshotLink {
+        pre_snapshot_id: l.pre_snapshot_id.clone(), post_snapshot_id: l.post_snapshot_id.clone(),
+        pre_revision: l.pre_revision, post_revision: l.post_revision,
+    }
+}
+
+/// `None` when one of the snapshots is gone.
+fn summary_between(project: str, link: zonda.snapshots.TurnSnapshotLink) -> Option<zonda.chats.TurnDiffSummary> needs { std.sys.Clock, std.sys.Fs } {
+    let limits = zonda.snapshots.ParseLimits.default()
+    let compared = try {
+        let before = zonda.snapshots.load_snapshot(project, link.pre_snapshot_id, limits)?
+        let after = zonda.snapshots.load_snapshot(project, link.post_snapshot_id, limits)?
+        zonda.snapshots.compute_turn_diff_summary_json(before.project_json, before.copy_docs, after.project_json, after.copy_docs)?
+    }
+    match move compared { .Ok(summary) => .Some(saved_summary(summary)), .Err(_) => .None }
+}
+
+// ---- Turns ----
+
+/// Waits for its turn to prepare something in the chat.
+fn ChatDesk.enter(d: ChatDesk, project: str, thread: str, asker: u64) -> RoomKey needs { std.sys.Clock } fails { zonda.acp.AcpError } {
+    loop {
+        let entry = d.chats.with { mut c => c.enter(project, thread, asker) }
+        match move entry {
+            .In { room } => return RoomKey { id: room, project: project.clone(), thread: thread.clone() },
+            .Refused { error } => fail error,
+            .Wait => std.sys.Clock.sleep(std.time.millis(LOOK_AGAIN_MS)),
+        }
+    }
+}
+
+/// Leaves `order` with the keeper of the room, or becomes it. When the room has closed meanwhile,
+/// whoever closed it has answered the client of a prompt; answers `false` then.
+fn ChatDesk.hand_in(d: ChatDesk, key: RoomKey, move order: Order) -> bool needs { std.sys.Clock, std.sys.Env, std.sys.Fs, std.sys.Process, std.sys.Random, std.sys.Stdio } {
+    loop {
+        let posted = d.chats.with { mut c => c.post(key.id, move order) }
+        match move posted {
+            .Sent => return true,
+            .Keep { order: first } => { d.keep(key, move first); return true }
+            .Wait { order: again } => { order = move again; std.sys.Clock.sleep(std.time.millis(LOOK_AGAIN_MS)) }
+            .Closed => { let _ = d.leave(key.id); return false }
+        }
+    }
+}
+
+/// The agent for a request: the one it names, or else the chat's.
+struct ChosenAgent { profile: zonda.acp.AgentProfile, afresh: bool }
+
+fn choose_agent(choice: AgentChoice, known: Option<zonda.acp.AgentProfile>, chat: zonda.chats.ChatThread, settings: ChatSettingsConfig) -> ChosenAgent needs { std.sys.Env, std.sys.Fs, std.sys.Process } fails { zonda.acp.AcpError } {
+    let kind = choice.kind ?? agent_kind(chat.profile)
+    if choice.kind is .None && choice.program is .None && choice.args is .None {
+        if known is .Some(profile) { return ChosenAgent { profile: profile.clone(), afresh: false } }
+        return ChosenAgent { profile: resolve_agent_profile(kind, .None, .None, settings.agents_dir)?, afresh: false }
+    }
+    let profile = resolve_agent_profile(kind, choice.program, choice.args, settings.agents_dir)?
+    let is_same = known is .Some(old) && old == profile
+    ChosenAgent { profile, afresh: !is_same }
+}
+
+/// The texts a prompt may attach: the documents on disk, and those that `zonda.json` names.
+fn attached_copy_docs(folder: str, project: zonda.doc.Project) -> Map<str, str> needs { std.sys.Fs } fails { zonda.doc.DocError } {
+    let docs = zonda.doc.read_copy_docs(folder)?
+    let ids = project.deliverables.keys_view()
+    for i in 0..ids.len {
+        let .Some(deliverable) = project.deliverables.get_cloned(ids[i]) else { continue }
+        for doc in deliverable.copy_docs { docs.insert(doc.path.clone(), zonda.doc.read_copy_doc(folder, doc.path)?) }
+    }
+    docs
+}
+
+/// Starts a turn. The answer comes from the keeper once the agent has the prompt.
+fn ChatDesk.prompt(d: ChatDesk, who: u64, body: [u8], settings: ChatSettingsConfig) -> Option<Reply> needs { std.sys.Clock, std.sys.Env, std.sys.Fs, std.sys.Process, std.sys.Random, std.sys.Stdio } fails { EditError } {
+    let asked = read_chat_body(body, ["project_dir", "thread_id", "prompt"], ["attachments", "profile", "program", "args", "workspace_context"])?
+    let thread = text_of(asked, "thread_id")?
+    let text = text_of(asked, "prompt")?
+    let choice = agent_choice_of(asked)?
+    let workspace = workspace_of(asked)?
+    let inputs: Vec<ChatAttachmentInput> = []
+    if asked.get_view("attachments") is .Some(list) {
+        inputs = std.json.decode<Vec<ChatAttachmentInput>>(list.encode()) ?? fail malformed("invalid `attachments`")
+    }
+    let (folder, project) = open_chat_project(text_of(asked, "project_dir")?)?
+    let attachments: Vec<ResolvedChatAttachment> = []
+    if !inputs.is_empty() {
+        let docs = try { attached_copy_docs(folder, project)? } catch { e => fail EditError.Doc(e) }
+        attachments = try { resolve_chat_attachments(folder, project, docs, inputs)? } catch {
+            e => fail EditError.Refused { status: e.http_status(), message: e.message() },
+        }
+    }
+    let context = try { session_context(folder, project, settings.config_dir, workspace)? } catch { e => fail EditError.Chat(e) }
+    let _ = try { zonda.chats.validate_thread_id(thread)? } catch { e => fail EditError.Chat(e) }
+    if text.trim().is_empty() && inputs.is_empty() {
+        fail EditError.Refused { status: 400, message: "invalid chat prompt: prompt cannot be empty without attachments" }
+    }
+    if text.len() > zonda.acp.DEFAULT_MAX_ACP_MESSAGE_BYTES {
+        fail EditError.Refused { status: 413, message: "request payload exceeds maximum allowed size (${text.len()} bytes > ${zonda.acp.DEFAULT_MAX_ACP_MESSAGE_BYTES} bytes)" }
+    }
+    let key = try { d.enter(folder, thread, who)? } catch { e => fail EditError.Chat(e) }
+    let prepared = try d.prepare_turn(key, text, attachments, context, choice, settings)
+    d.chats.with { mut c => c.asked(who) }
+    match move prepared {
+        .Ok(start) => { let _ = d.hand_in(key, .Prompt { start }) }
+        .Err(e) => d.refuse(d.leave(key.id), PROMPT_PATH, e),
+    }
+    .None
+}
+
+/// Saves the turn as running before any agent hears of it, so that a chat that is full refuses the
+/// prompt, and makes it the live one.
+fn ChatDesk.prepare_turn(
+    d: ChatDesk,
+    key: RoomKey,
+    text: str,
+    attachments: Vec<ResolvedChatAttachment>,
+    context: zonda.acp.ClientSessionContext,
+    choice: AgentChoice,
+    settings: ChatSettingsConfig,
+) -> TurnStart needs { std.sys.Clock, std.sys.Env, std.sys.Fs, std.sys.Process, std.sys.Stdio } fails { zonda.acp.AcpError } {
+    let store = zonda.chats.ChatStore.new(key.project)?
+    d.hold_file(key.project, key.thread)
+    defer { d.let_go(key.project, key.thread) }
+    let (before, _) = d.read_held_chat(store, key.project, key.thread)?
+    let known = d.chats.with { mut c => c.profile_of(key.id) }
+    let agent = choose_agent(choice, known, before, settings)?
+    let index: u64 = 1
+    if before.turns.len() > 0 { index = before.turns[before.turns.len() - 1].turn_index + 1 }
+    let now = zonda.secrets.now_rfc3339()
+    let turn = zonda.chats.ChatTurn { turn_id: "turn-${index}", turn_index: index, prompt: text.clone(), assistant_text: "", status: .Running, started_at: now.clone() }
+    let chat = before.clone()
+    chat.profile = saved_kind(agent.profile.kind)
+    chat.updated_at = now
+    chat.turns.push(turn.clone())
+    let secrets = d.secrets()
+    let clean = clean_thread(chat, secrets)
+    let _ = store.save_thread(clean)?
+    let bytes = std.json.encode_pretty(clean).len() + 1
+    let live = LiveTurn.new(turn, less(less(zonda.acp.DEFAULT_MAX_CHAT_FILE_BYTES, bytes), TURN_END_BYTES), secrets)
+    let is_live = d.chats.with { mut c => c.set_live(key.id, live, agent.profile) }
+    if !is_live {
+        d.put_back(key, before)
+        fail zonda.acp.AcpError.SessionClosed
+    }
+    d.report(.ChatTurn { project: key.project.clone(), change: 1 })
+    TurnStart {
+        turn_id: turn.turn_id, turn_index: index, prompt: text.clone(), attachments: attachments.clone(), context: context.clone(),
+        profile: agent.profile, afresh: agent.afresh, preferences: read_preferences(before.preferences), before, profile_before: known, file_bytes: bytes,
+    }
+}
+
+fn ChatDesk.cancel(d: ChatDesk, who: u64, body: [u8]) -> Option<Reply> needs { std.sys.Clock, std.sys.Fs, std.sys.Stdio } fails { EditError } {
+    let (project, thread) = named_chat(body)?
+    let sent = d.chats.with { mut c => c.post_to_turn(project, thread, .Cancel { who }) }
+    if sent { return .None }
+    // A chat that does not exist is an error, and one whose turn died with a daemon is mended.
+    let _ = try { d.read_chat(project, thread)? } catch { e => fail EditError.Chat(e) }
+    d.answer_cancel(who, RoomKey { id: 0, project, thread }, false)
+    .None
+}
+
+fn ChatDesk.give_permission(d: ChatDesk, who: u64, body: [u8]) -> Option<Reply> needs { std.sys.Fs } fails { EditError } {
+    let asked = try { ChatPermissionAnswerRequest.decode_bytes(body)? } catch { Failure { message } => fail malformed(message) }
+    let (project, _) = open_chat_project(asked.project_dir)?
+    let _ = try { zonda.chats.validate_thread_id(asked.thread_id)? } catch { e => fail EditError.Chat(e) }
+    let sent = d.chats.with { mut c => c.post_to_turn(project, asked.thread_id, .Permission { who, request: asked.clone() }) }
+    if sent { return .None }
+    let _ = try { zonda.chats.ChatStore.new(project)?.load_thread(asked.thread_id)? } catch { e => fail EditError.Chat(e) }
+    d.answer_permission(who, RoomKey { id: 0, project, thread: asked.thread_id.clone() }, asked, false)
+    .None
+}
+
+fn ChatDesk.change_config(d: ChatDesk, who: u64, body: [u8], settings: ChatSettingsConfig) -> Option<Reply> needs { std.sys.Clock, std.sys.Env, std.sys.Fs, std.sys.Process, std.sys.Random, std.sys.Stdio } fails { EditError } {
+    let asked = try { ChatSetConfigRequest.decode_bytes(body)? } catch { Failure { message } => fail malformed(message) }
+    let (project, _) = open_chat_project(asked.project_dir)?
+    try {
+        validate_set_config_request(asked)?
+        let store = zonda.chats.ChatStore.new(project)?
+        let key = d.enter(project, asked.thread_id, NO_CLIENT)?
+        let prepared = try {
+            let chat = store.load_thread(asked.thread_id)?
+            let known = d.chats.with { mut c => c.profile_of(key.id) }
+            let choice = AgentChoice { kind: asked.profile, program: asked.program.clone(), args: asked.args.clone() }
+            let agent = choose_agent(choice, known, chat, settings)?
+            let has_turn = d.chats.with { mut c => c.wants_turn(key.id) }
+            if agent.afresh && has_turn { fail zonda.acp.AcpError.TurnInProgress }
+            ConfigChange { who, request: asked.clone(), profile: agent.profile, afresh: agent.afresh, preferences: read_preferences(chat.preferences) }
+        }
+        match move prepared {
+            .Ok(change) => if !d.hand_in(key, .Config { change }) { fail zonda.acp.AcpError.SessionClosed },
+            .Err(e) => { let _ = d.leave(key.id); fail e }
+        }
+        .None
+    } catch { e => fail EditError.Chat(e) }
+}
+
+// ---- Closing ----
+
+fn ChatDesk.close(d: ChatDesk, body: [u8]) -> Reply needs { std.sys.Clock, std.sys.Fs, std.sys.Stdio } fails { EditError } {
+    let (project, thread) = named_chat(body)?
+    let closed = d.close_chat(project, thread)
+    if !closed { let _ = try { zonda.chats.ChatStore.new(project)?.load_thread(thread)? } catch { e => fail EditError.Chat(e) } }
+    Reply { status: 200, body: "{\"project_dir\":${quoted(project)},\"thread_id\":${quoted(thread)},\"closed\":${closed}}" }
+}
+
+/// Ends the chat's turn, saves it and stops its agent. Answers `false` when the chat has none of
+/// that. A chat whose agent is only starting is closed at once: that agent finds nobody.
+fn ChatDesk.close_chat(d: ChatDesk, project: str, thread: str) -> bool needs { std.sys.Clock, std.sys.Fs, std.sys.Stdio } {
+    let closing = d.begin_close(project, thread)
+    let .Under_way { room } = closing else { return closing is .Starting { .. } }
+    loop {
+        let is_over = d.chats.with { mut c => c.has_closed(room) }
+        if is_over { return true }
+        std.sys.Clock.sleep(std.time.millis(LOOK_AGAIN_MS))
+    }
+}
+
+fn ChatDesk.begin_close(d: ChatDesk, project: str, thread: str) -> Closing needs { std.sys.Clock, std.sys.Fs, std.sys.Stdio } {
+    // With the file in hand, no reader finds the turn neither live nor ended.
+    d.hold_file(project, thread)
+    defer { d.let_go(project, thread) }
+    let closing = d.chats.with { mut c => c.start_closing(project, thread) }
+    if closing is .Starting { room, asker } {
+        let key = RoomKey { id: room, project: project.clone(), thread: thread.clone() }
+        let live = d.chats.with { mut c => c.raw_turn(room) }
+        if live is .Some((turn, _)) {
+            let (_, told) = d.save_held_end(key, TurnEnd.stopped(.Cancelled, zonda.secrets.now_rfc3339()), .None)
+            d.report(.ChatTurn { project: project.clone(), change: -1 })
+            d.show_all(key, turn.turn_id, told)
+        }
+        d.refuse(asker, PROMPT_PATH, .SessionClosed)
+    }
+    closing
+}
