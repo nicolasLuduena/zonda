@@ -388,6 +388,398 @@ pub fn build_inspector_text_font_size_tx(
     }
 }
 
+/// Builds a validated `Command.UpdateClip` transaction updating a visual clip's opacity.
+pub fn build_inspector_clip_opacity_tx(
+    composition_id: str,
+    track_id: str,
+    clip_id: str,
+    opacity: f32,
+    tx_label: str,
+) -> Option<zonda.proto.Transaction> {
+    if !std.f32.is_finite(opacity) {
+        return .None
+    }
+    let clamped = std.f32.round(std.f32.clamp(opacity, 0.0f32, 1.0f32) * 100.0f32) / 100.0f32
+    let res = try zonda.proto.Transaction.single(
+        tx_label,
+        .UpdateClip {
+            composition_id: composition_id.clone(),
+            track_id: track_id.clone(),
+            clip_id: clip_id.clone(),
+            name: .None,
+            media_id: .None,
+            timeline_in: .None,
+            duration: .None,
+            source_in: .None,
+            playback_rate: .None,
+            opacity: .Some(clamped),
+            transform: .None,
+        },
+    )
+    match move res {
+        .Ok(tx) => .Some(move tx)
+        .Err(_) => .None
+    }
+}
+
+/// Builds a validated `Command.UpdateShapeLayer` transaction updating a Shape layer's fill.
+pub fn build_inspector_shape_fill_tx(
+    composition_id: str,
+    page_id: str,
+    layer_id: str,
+    fill: zonda.doc.ShapeFill,
+    tx_label: str,
+) -> Option<zonda.proto.Transaction> {
+    if (try fill.validate()) is .Err(_) {
+        return .None
+    }
+    let res = try zonda.proto.Transaction.single(
+        tx_label,
+        .UpdateShapeLayer {
+            composition_id: composition_id.clone(),
+            page_id: page_id.clone(),
+            layer_id: layer_id.clone(),
+            geometry: .None,
+            fill: .Some(fill.clone()),
+            stroke: .None,
+            corner_radius: .None,
+        },
+    )
+    match move res {
+        .Ok(tx) => .Some(move tx)
+        .Err(_) => .None
+    }
+}
+
+/// Builds a validated `Command.UpdateShapeLayer` transaction updating or clearing a Shape stroke.
+pub fn build_inspector_shape_stroke_tx(
+    composition_id: str,
+    page_id: str,
+    layer_id: str,
+    stroke: zonda.proto.ShapeStrokeUpdate,
+    tx_label: str,
+) -> Option<zonda.proto.Transaction> {
+    if stroke is .Set { stroke: s } && (try s.validate()) is .Err(_) {
+        return .None
+    }
+    let res = try zonda.proto.Transaction.single(
+        tx_label,
+        .UpdateShapeLayer {
+            composition_id: composition_id.clone(),
+            page_id: page_id.clone(),
+            layer_id: layer_id.clone(),
+            geometry: .None,
+            fill: .None,
+            stroke: .Some(stroke),
+            corner_radius: .None,
+        },
+    )
+    match move res {
+        .Ok(tx) => .Some(move tx)
+        .Err(_) => .None
+    }
+}
+
+/// Builds a validated `Command.UpdateShapeLayer` transaction updating a Rect's corner radius.
+pub fn build_inspector_shape_corner_radius_tx(
+    composition_id: str,
+    page_id: str,
+    layer_id: str,
+    corner_radius: f32,
+    tx_label: str,
+) -> Option<zonda.proto.Transaction> {
+    if !std.f32.is_finite(corner_radius) || corner_radius < 0.0f32 {
+        return .None
+    }
+    let res = try zonda.proto.Transaction.single(
+        tx_label,
+        .UpdateShapeLayer {
+            composition_id: composition_id.clone(),
+            page_id: page_id.clone(),
+            layer_id: layer_id.clone(),
+            geometry: .None,
+            fill: .None,
+            stroke: .None,
+            corner_radius: .Some(corner_radius),
+        },
+    )
+    match move res {
+        .Ok(tx) => .Some(move tx)
+        .Err(_) => .None
+    }
+}
+
+// --- Shape Inspector Pure Helpers (Phase 2 U5b) ---
+
+/// Curated 5-color studio swatch palette for Shape fill and stroke quick-pickers.
+pub fn shape_swatch_palette() -> [(str, zonda.doc.ColorRgba); 5] {
+    [
+        ("amber", zonda.doc.ColorRgba.from_u8(231u8, 164u8, 59u8, 255u8)),
+        ("coral", zonda.doc.ColorRgba.from_u8(216u8, 100u8, 120u8, 255u8)),
+        ("teal", zonda.doc.ColorRgba.from_u8(140u8, 184u8, 197u8, 255u8)),
+        ("cobalt", zonda.doc.ColorRgba.from_u8(59u8, 130u8, 246u8, 255u8)),
+        ("ink", zonda.doc.ColorRgba.from_u8(245u8, 245u8, 250u8, 255u8)),
+    ]
+}
+
+priv fn round_ties_even_nonneg(x: f64) -> u64 {
+    let tr = std.f64.trunc(x)
+    let diff = x - tr
+    let lo = tr.to_u64()
+    if diff < 0.5 { lo }
+    else if diff > 0.5 { lo + 1u64 }
+    else if (lo & 1u64) == 0u64 { lo }
+    else { lo + 1u64 }
+}
+
+priv fn format_fixed_1(v: f32) -> str {
+    let neg = v < 0.0f32
+    let mag_f = std.f64.abs(v.to_f64()) * 10.0
+    let scaled = round_ties_even_nonneg(mag_f)
+    let whole = scaled / 10u64
+    let frac = scaled % 10u64
+    if neg && scaled > 0u64 { "-$whole.$frac" } else { "$whole.$frac" }
+}
+
+/// Formats a Shape stroke width in pixels (`{width:.1} px` for sub-pixel or fractional widths,
+/// `{width:.0} px` for near-integer widths >= 1.0, `"1 px"` for non-finite inputs).
+pub fn format_stroke_width_px(width: f32) -> str {
+    if !std.f32.is_finite(width) {
+        return "1 px"
+    }
+    if width < 1.0f32 || std.f32.abs(width - std.f32.round(width)) > 0.05f32 {
+        "${format_fixed_1(width)} px"
+    } else {
+        "${format_rounded_i64(width)} px"
+    }
+}
+
+/// Monotonically decrements a Shape stroke width in pixels, preserving sub-pixel precision down to `0.25`.
+pub fn decrement_stroke_width_px(width: f32) -> f32 {
+    if width > STEP_STROKE_WIDTH_PX {
+        std.num.max(width - STEP_STROKE_WIDTH_PX, 0.5f32)
+    } else {
+        std.num.min(std.num.max(width * 0.5f32, 0.25f32), width)
+    }
+}
+
+/// Cycles Shape fill mode `None -> Solid(amber) -> LinearGradient(current -> coral, 0°) -> None`.
+pub fn next_shape_fill_cycle(current: zonda.doc.ShapeFill) -> zonda.doc.ShapeFill {
+    match current {
+        .None => .Solid(zonda.doc.ColorRgba.from_u8(231u8, 164u8, 59u8, 255u8))
+        .Solid(c) => .LinearGradient {
+            angle_deg: 0.0f32,
+            stops: [
+                zonda.doc.GradientStop {
+                    offset: 0.0f32,
+                    color: c,
+                },
+                zonda.doc.GradientStop {
+                    offset: 1.0f32,
+                    color: zonda.doc.ColorRgba.from_u8(216u8, 100u8, 120u8, 255u8),
+                },
+            ],
+        }
+        .LinearGradient { .. } => .None
+    }
+}
+
+/// Euclidean modulo `360.0` matching Rust `f32::rem_euclid(360.0)` for gradient angle stepping.
+pub fn rem_euclid_360(deg: f32) -> f32 {
+    if !std.f32.is_finite(deg) { return 0.0f32 }
+    let r = deg - std.f32.trunc(deg / 360.0f32) * 360.0f32
+    let pos = if r < 0.0f32 { r + 360.0f32 } else { r }
+    if pos >= 360.0f32 || std.f32.abs(pos) < 1e-6f32 { 0.0f32 } else { pos }
+}
+
+/// Looks up a Variable binding for `property` on a Shape layer and resolves its `ColorRgba` value if present.
+pub fn resolve_shape_bound_variable(
+    proj: zonda.doc.Project,
+    comp_id: str,
+    page_id: str,
+    layer_id: str,
+    property: zonda.doc.LayerProperty,
+) -> Option<(str, Option<zonda.doc.ColorRgba>)> {
+    for b in proj.variable_bindings {
+        if b.composition_id == comp_id
+            && b.page_id == page_id
+            && b.layer_id == layer_id
+            && b.property == property
+        {
+            let var_id = b.variable_id.as_str()
+            let color: Option<zonda.doc.ColorRgba> = match proj.variables.get_view(var_id) {
+                .Some(v) => match v.value {
+                    .Color(c) => .Some(c)
+                    .String(_) | .Scalar(_) | .Font(_) => .None
+                }
+                .None => .None
+            }
+            return .Some((var_id, color))
+        }
+    }
+    .None
+}
+
+// --- Selected Clip Inspector Pure Helpers (Phase 2 U5b) ---
+
+/// Identifies a specific selected clip on a timed Composition's Timeline (seam for U6).
+@derive(Eq, Show)
+pub struct SelectedTimelineClip {
+    pub track_id: str
+    pub clip_id: str
+    pub is_audio: bool
+}
+
+/// Canonical display category for the four multi-track Timeline lanes.
+@derive(Copy, Eq, Hash, Show)
+pub enum TimelineLaneKind {
+    Video
+    Overlay
+    Audio
+    Captions
+}
+
+/// Fluent `.ftl` key for this lane category's display title.
+pub fn TimelineLaneKind.label_key(k: TimelineLaneKind) -> str {
+    match k {
+        .Video => "timeline-track-video"
+        .Overlay => "timeline-track-overlay"
+        .Audio => "timeline-track-audio"
+        .Captions => "timeline-track-captions"
+    }
+}
+
+/// Resolved selected clip with its owning track metadata for `view_selected_clip_inspector`.
+@derive(Eq, Show)
+pub struct ResolvedSelectedClip {
+    pub composition_id: str
+    pub track_id: str
+    pub track_name: str
+    pub clip_id: str
+    pub name: str
+    pub lane_kind: TimelineLaneKind
+    pub timeline_in: zonda.time.Ticks
+    pub duration: zonda.time.Ticks
+    pub source_in: zonda.time.Ticks
+    pub playback_rate: zonda.time.Rational
+    pub is_audio: bool
+    pub opacity: f32
+}
+
+priv fn track_kind_to_lane(kind: zonda.doc.TrackKind) -> TimelineLaneKind {
+    match kind {
+        .Video => .Video
+        .Overlay => .Overlay
+        .Caption => .Captions
+    }
+}
+
+priv fn make_visual_clip_target(
+    comp_id: str,
+    track: zonda.doc.Track,
+    clip: zonda.doc.Clip,
+) -> ResolvedSelectedClip {
+    ResolvedSelectedClip {
+        composition_id: comp_id.clone(),
+        track_id: track.id.clone(),
+        track_name: track.name.clone(),
+        clip_id: clip.id.clone(),
+        name: clip.name.clone(),
+        lane_kind: track_kind_to_lane(track.kind),
+        timeline_in: clip.timeline_in,
+        duration: clip.duration,
+        source_in: clip.source_in,
+        playback_rate: clip.playback_rate,
+        is_audio: false,
+        opacity: clip.opacity,
+    }
+}
+
+priv fn make_audio_clip_target(
+    comp_id: str,
+    track: zonda.doc.AudioTrack,
+    clip: zonda.doc.AudioClip,
+) -> ResolvedSelectedClip {
+    ResolvedSelectedClip {
+        composition_id: comp_id.clone(),
+        track_id: track.id.clone(),
+        track_name: track.name.clone(),
+        clip_id: clip.id.clone(),
+        name: clip.name.clone(),
+        lane_kind: .Audio,
+        timeline_in: clip.timeline_in,
+        duration: clip.duration,
+        source_in: clip.source_in,
+        playback_rate: clip.playback_rate,
+        is_audio: true,
+        opacity: 1.0f32,
+    }
+}
+
+/// Resolves the selected clip on a timed `Composition`, preserving `current` when still valid
+/// and otherwise choosing the first clip in canonical lane order (Video, Overlay, Caption, Audio).
+pub fn resolve_selected_clip(
+    proj: zonda.doc.Project,
+    comp_id: str,
+    current: Option<SelectedTimelineClip>,
+) -> Option<ResolvedSelectedClip> {
+    let .Some(comp) = proj.compositions.get_view(comp_id) else { return .None }
+    let .Timed { timeline } = comp.body else { return .None }
+    let audio_tracks = proj.audio_tracks_for(comp_id)
+
+    if current is .Some(sel) {
+        if sel.is_audio {
+            for track in audio_tracks {
+                if track.id != sel.track_id { continue }
+                for clip in track.clips {
+                    if clip.id == sel.clip_id {
+                        return .Some(make_audio_clip_target(comp_id, track, clip))
+                    }
+                }
+            }
+        } else {
+            for track in timeline.tracks {
+                if track.id != sel.track_id { continue }
+                for clip in track.clips {
+                    if clip.id == sel.clip_id {
+                        return .Some(make_visual_clip_target(comp_id, track, clip))
+                    }
+                }
+            }
+        }
+    }
+
+    let order: [zonda.doc.TrackKind; 3] = [.Video, .Overlay, .Caption]
+    for kind in order {
+        for track in timeline.tracks {
+            if track.kind == kind && !track.clips.is_empty() {
+                return .Some(make_visual_clip_target(comp_id, track, track.clips[0]))
+            }
+        }
+    }
+
+    for track in audio_tracks {
+        if !track.clips.is_empty() {
+            return .Some(make_audio_clip_target(comp_id, track, track.clips[0]))
+        }
+    }
+
+    .None
+}
+
+/// Formats a clip `playback_rate` as `{:.2}×` (matching `format!("{:.2}×", clip.playback_rate.to_f64())`).
+pub fn format_playback_rate(rate: zonda.time.Rational) -> str {
+    let den = rate.den()
+    if den == 0i64 { return "0.00×" }
+    let val = rate.num().to_f64() / den.to_f64()
+    if !std.f64.is_finite(val) { return "0.00×" }
+    let neg = val < 0.0
+    let scaled = round_ties_even_nonneg(std.f64.abs(val) * 100.0)
+    let whole = scaled / 100u64
+    let frac = scaled % 100u64
+    if neg && scaled > 0u64 { "-$whole.${pad2(frac)}×" } else { "$whole.${pad2(frac)}×" }
+}
+
 /// Finds a static layer by `target` inside `project`.
 pub fn find_static_layer(
     project: zonda.doc.Project,
