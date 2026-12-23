@@ -72,11 +72,12 @@ blood/harness/replay/run cli    --left-out /path/to/blood-zonda
 
 When `--left-out` is set:
 
-1. Tests listed in [`skip.tsv`](./skip.tsv) (28 daemon tests, 2 CLI tests) are skipped via
+1. Tests listed in [`skip.tsv`](./skip.tsv) (27 daemon tests, 2 CLI tests) are skipped via
    `--skip <test_name>`.
 2. For daemon runs, [`replay-adapt.patch`](./replay-adapt.patch) is applied with `--fuzz=0` to
-   fresh scratch copies of `zonda-mock-acp` and the four affected daemon test files (saving 18
-   tests from the skip list: allowing the 40 kept MCP tools and planting test secrets through
+   fresh scratch copies of `zonda-mock-acp` and the five affected daemon test files (saving 19
+   tests from the skip list: allowing the 40 kept MCP tools, rewriting the export jobs WS test
+   without PDF, and planting test secrets through
    `/v1/secrets/set` instead of `/v1/external-mcp/upsert`). If any hunk no longer fits, `run`
    stops immediately with exit code 2.
 

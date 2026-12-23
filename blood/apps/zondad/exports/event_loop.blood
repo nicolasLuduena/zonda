@@ -1,0 +1,224 @@
+/// The event loop's side of Export Jobs: registering starts, answering list/get/cancel, applying
+/// worker progress/terminal transitions, and broadcasting `ExportJobEvent` frames to live feeds.
+namespace zondad
+
+fn Front.export_reply(mut f: Front, who: u64, reply: Reply) needs { std.sys.Net, std.sys.Poll } {
+    if f.find(who) is .Some(i) {
+        f.answer(i, reply)
+        f.settle(i)
+    }
+}
+
+/// Broadcasts one job record as an `ExportJobEvent` to every live feed covering its project.
+pub fn Front.emit_export_event(mut f: Front, move record: ExportRecord) needs { std.sys.Net, std.sys.Poll } {
+    let folder = record.project_dir.clone()
+    let seq = f.exports.ws_sequence
+    f.exports.ws_sequence += 1u64
+    let event = export_event_json(folder, seq, record)
+    for k in 0..f.feeds.len() {
+        if !(f.feeds[k].stage is .Live) || !f.feeds[k].covers(folder) { continue }
+        f.feeds[k].ring.push(text_frame(event))
+        f.share(k)
+    }
+}
+
+/// Registers a validated start request, emits its initial `Queued` event, and queues the job for
+/// the background export worker.
+pub fn Front.export_started(
+    mut f: Front,
+    who: u64,
+    move plan: ExportStartPlan,
+    cancel: std.sync.Shared<std.sync.Atomic<u8>>,
+) needs { std.sys.Clock, std.sys.Net, std.sys.Poll } {
+    if f.exports.active_count() >= MAX_ACTIVE_EXPORT_JOBS {
+        let err = ExportFailure.TooManyActive { limit: MAX_ACTIVE_EXPORT_JOBS }
+        f.export_reply(who, err.to_reply())
+        return
+    }
+    let ExportStartPlan {
+        project_dir,
+        project,
+        deliverable_id,
+        deliverable_name,
+        composition_id,
+        format,
+        total_frames,
+        plan: execution,
+    } = move plan
+    let now = zonda.secrets.now_rfc3339()
+    let num = f.exports.next_job_id
+    f.exports.next_job_id += 1u64
+    let job_id = "export-${num}"
+    let record = ExportRecord {
+        job_id: job_id.clone(),
+        project_dir: project_dir.clone(),
+        deliverable_id: deliverable_id.clone(),
+        deliverable_name,
+        composition_id: composition_id.clone(),
+        format,
+        progress: encode.ExportJobProgress.queued(total_frames),
+        output_paths: [],
+        created_at: now.clone(),
+        updated_at: now,
+    }
+    f.exports.insert(project_dir, record.dup())
+    let run = ExportRun {
+        job_id,
+        project_dir: project_dir.clone(),
+        deliverable_id,
+        composition_id,
+        format,
+        total_frames,
+        project,
+        plan: execution,
+    }
+    f.exports.enqueue(move run)
+    f.emit_export_event(record.dup())
+    f.export_reply(who, Reply {
+        status: 200,
+        body: export_job_response(project_dir, record),
+    })
+    if !f.exports.stopped {
+        f.exports.queue_next(cancel)
+    }
+}
+
+pub fn Front.export_list(mut f: Front, who: u64, project_dir: str) needs { std.sys.Net, std.sys.Poll } {
+    let jobs = f.exports.list(project_dir)
+    f.export_reply(who, Reply {
+        status: 200,
+        body: export_list_response(project_dir, jobs),
+    })
+}
+
+pub fn Front.export_get(mut f: Front, who: u64, project_dir: str, job_id: str) needs { std.sys.Net, std.sys.Poll } {
+    let checked = try { validate_export_job_id(job_id)? }
+    if checked is .Err(err) {
+        f.export_reply(who, err.to_reply())
+        return
+    }
+    let .Some(job) = f.exports.find(project_dir, job_id) else {
+        let err = ExportFailure.JobNotFound { job_id: job_id.clone() }
+        f.export_reply(who, err.to_reply())
+        return
+    }
+    f.export_reply(who, Reply {
+        status: 200,
+        body: export_job_response(project_dir, job),
+    })
+}
+
+pub fn Front.export_cancel(
+    mut f: Front,
+    who: u64,
+    project_dir: str,
+    job_id: str,
+    cancel: std.sync.Shared<std.sync.Atomic<u8>>,
+) needs { std.sys.Clock, std.sys.Net, std.sys.Poll } {
+    let checked = try { validate_export_job_id(job_id)? }
+    if checked is .Err(err) {
+        f.export_reply(who, err.to_reply())
+        return
+    }
+    let .Some(record) = f.exports.find(project_dir, job_id) else {
+        let err = ExportFailure.JobNotFound { job_id: job_id.clone() }
+        f.export_reply(who, err.to_reply())
+        return
+    }
+    if record.progress.is_terminal() {
+        let body = export_cancel_response(project_dir, job_id, false, record)
+        f.export_reply(who, Reply { status: 200, body })
+        return
+    }
+    let state = record.progress.state
+    let active = match f.exports.active_job_id {
+        .Some(id) => id == job_id,
+        .None => false,
+    }
+    if (state is .Running) || active {
+        set_export_cancel(cancel, 1u8)
+    }
+    let cancelled = true
+    let job = if state is .Queued {
+        f.exports.remove_pending(job_id)
+        let now = zonda.secrets.now_rfc3339()
+        let change = ExportChange.Cancelled {
+            current_frame: record.progress.current_frame,
+            total_frames: record.progress.total_frames,
+        }
+        match f.exports.transition(project_dir, job_id, change, now) {
+            .Some(updated) => {
+                f.emit_export_event(updated.dup())
+                updated
+            },
+            .None => record.dup(),
+        }
+    } else {
+        record.dup()
+    }
+    let body = export_cancel_response(project_dir, job_id, cancelled, job)
+    f.export_reply(who, Reply { status: 200, body })
+}
+
+pub fn Front.export_running(mut f: Front, project_dir: str, job_id: str) needs { std.sys.Clock, std.sys.Net, std.sys.Poll } {
+    let now = zonda.secrets.now_rfc3339()
+    let change = ExportChange.Running { current_frame: 0u64 }
+    if f.exports.transition(project_dir, job_id, change, now) is .Some(record) {
+        f.emit_export_event(record)
+    }
+}
+
+pub fn Front.export_progress(
+    mut f: Front,
+    project_dir: str,
+    job_id: str,
+    current_frame: u64,
+    total_frames: u64,
+) needs { std.sys.Clock, std.sys.Net, std.sys.Poll } {
+    let now = zonda.secrets.now_rfc3339()
+    let change = ExportChange.Progress { current_frame, total_frames }
+    if f.exports.transition(project_dir, job_id, change, now) is .Some(record) {
+        f.emit_export_event(record)
+    }
+}
+
+pub fn Front.export_finished(
+    mut f: Front,
+    project_dir: str,
+    job_id: str,
+    move outcome: ExportWorkerOutcome,
+    cancel: std.sync.Shared<std.sync.Atomic<u8>>,
+) needs { std.sys.Clock, std.sys.Net, std.sys.Poll } {
+    let total = match f.exports.find(project_dir, job_id) {
+        .Some(record) => record.progress.total_frames,
+        .None => 0u64,
+    }
+    let change = match move outcome {
+        .Completed { output_paths } => ExportChange.Completed { total_frames: total, output_paths },
+        .Cancelled { current_frame } => ExportChange.Cancelled { current_frame, total_frames: total },
+        .Failed { current_frame, error } => ExportChange.Failed { current_frame, total_frames: total, error },
+    }
+    let now = zonda.secrets.now_rfc3339()
+    if f.exports.transition(project_dir, job_id, change, now) is .Some(record) {
+        f.emit_export_event(record)
+    }
+    f.exports.finish_run(job_id)
+    if !f.exports.stopped {
+        f.exports.queue_next(cancel)
+    }
+}
+
+/// Cancels all tracked exports during graceful daemon shutdown.
+pub fn Front.stop_exports(mut f: Front, cancel: std.sync.Shared<std.sync.Atomic<u8>>) needs { std.sys.Clock } {
+    let now = zonda.secrets.now_rfc3339()
+    f.exports.cancel_all(cancel, now)
+    f.exports.stopped = true
+}
+
+/// Sends jobs the loop queued for the export worker.
+pub fn Front.flush_export_jobs(mut f: Front, jobs: std.sync.Channel<ExportRun>) {
+    let sends = std.mem.replace(mut f.exports.send_queue, Vec.new<ExportRun>())
+    for run in move sends {
+        let _ = jobs.send(move run)
+    }
+}

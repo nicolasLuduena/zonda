@@ -1,0 +1,303 @@
+namespace zondad
+
+const EXP_NOW: str = "2026-12-25T00:00:00Z"
+const EXP_TICKS_1S: i64 = 705_600_000i64
+
+priv fn exp_save_project(
+    root: str,
+    name: str,
+    format: zonda.doc.ExportFormat,
+    pages_count: u64,
+    timed: bool,
+) -> str needs { std.sys.Fs } fails { std.sys.IoError, zonda.doc.DocError } {
+    let folder = std.path.join(root, name)
+    std.sys.Fs.make_dir_all(folder)?
+    let project = zonda.doc.Project.new(name, EXP_NOW)?
+    if timed {
+        project.compositions.insert("comp", zonda.doc.Composition {
+            id: "comp",
+            name: "Comp",
+            body: .Timed {
+                timeline: zonda.doc.Timeline {
+                    width: 64u32,
+                    height: 64u32,
+                    background: zonda.doc.ColorRgba.from_u8(10u8, 20u8, 30u8, 255u8),
+                    frame_rate: zonda.time.FrameRate { num: 30u32, den: 1u32 },
+                    duration: zonda.time.Ticks.new(EXP_TICKS_1S),
+                    tracks: [],
+                },
+            },
+        })
+    } else {
+        let pages: Vec<zonda.doc.Page> = []
+        for i in 0..pages_count {
+            pages.push(zonda.doc.Page {
+                id: "page-${i}",
+                name: "Page ${i}",
+                width: 64u32,
+                height: 64u32,
+                background: zonda.doc.ColorRgba.from_u8(10u8, 20u8, 30u8, 255u8),
+                layers: [],
+            })
+        }
+        project.compositions.insert("comp", zonda.doc.Composition {
+            id: "comp",
+            name: "Comp",
+            body: .Static { pages: move pages },
+        })
+    }
+    project.deliverables.insert("deliv", zonda.doc.Deliverable {
+        id: "deliv",
+        name: "Deliverable",
+        composition_id: "comp",
+        format,
+        width: 64u32,
+        height: 64u32,
+        copy_docs: [],
+    })
+    let _ = zonda.doc.save_project_dir(folder, project)?
+    zonda.doc.canonicalize_existing(folder)?
+}
+
+priv fn exp_record(job_id: str, project_dir: str, total: u64) -> ExportRecord {
+    ExportRecord {
+        job_id: job_id.clone(),
+        project_dir: project_dir.clone(),
+        deliverable_id: "deliv",
+        deliverable_name: "Deliverable",
+        composition_id: "comp",
+        format: .Png,
+        progress: encode.ExportJobProgress.queued(total),
+        output_paths: [],
+        created_at: EXP_NOW.clone(),
+        updated_at: EXP_NOW.clone(),
+    }
+}
+
+priv fn exp_posted(path: str, body: str) -> Request {
+    let bytes = std.bytes.Bytes.new()
+    bytes.push_str(body)
+    Request {
+        method: .Post,
+        method_text: "POST",
+        target: path.clone(),
+        path: path.clone(),
+        query: "",
+        headers: std.bytes.Bytes.new(),
+        socket_key: "",
+        body: move bytes,
+    }
+}
+
+test "parse_export_format_accepts_supported_formats_case_insensitively" {
+    assert parse_export_format("png")? == zonda.doc.ExportFormat.Png
+    assert parse_export_format(" JPG ")? == zonda.doc.ExportFormat.Jpg
+    assert parse_export_format("WebP")? == zonda.doc.ExportFormat.Webp
+    assert parse_export_format("mp4")? == zonda.doc.ExportFormat.Mp4
+    assert (try parse_export_format("gif")) is .Err(_)
+    assert (try parse_export_format("")) is .Err(_)
+    let pdf = try parse_export_format("PDF")
+    assert pdf is .Err(e) && e is .UnsupportedPdf && e.message() == PDF_UNSUPPORTED_MESSAGE
+    assert PDF_UNSUPPORTED_MESSAGE == "PDF export is not supported in this version"
+}
+
+test "MCP export output_name and job_id validation match Rust" {
+    assert (try validate_export_output_name("hero.png")) is .Ok(_)
+    assert (try validate_export_output_name("social/instagram-story.png")) is .Ok(_)
+    for bad in [
+        "",
+        "   ",
+        "../escape.png",
+        "a/../../escape.png",
+        "/absolute.png",
+        "a\\b.png",
+        ".hidden.png",
+        "dir/.hidden/file.png",
+        "a//b.png",
+        "nul\u{0}.png",
+    ] {
+        assert (try validate_export_output_name(bad)) is .Err(e) && e is .InvalidExportRequest { .. }
+    }
+    let long = "a".repeat(MAX_EXPORT_OUTPUT_NAME_BYTES)
+    let too_long = "${long}.png"
+    assert (try validate_export_output_name(too_long)) is .Err(e) && e is .InvalidExportRequest { .. }
+
+    assert (try validate_export_job_id("export-1")) is .Ok(_)
+    for bad in ["", "   ", "job/1", "job\\1", "..", "job..1", "job\u{0}"] {
+        assert (try validate_export_job_id(bad)) is .Err(e) && e is .InvalidExportRequest { .. }
+    }
+}
+
+test "daemon output_name validation and default naming match export.rs" {
+    for bad in ["", "   ", "../escape.png", "/etc/passwd", "sub/../../escape.png", "nested\\escape.png", ".hidden.png", "a//b.png", "trailing/"] {
+        assert (try validate_output_name(bad)) is .Err(e) && e is .InvalidExportRequest { .. }
+    }
+    assert validate_output_name("hero.png")? == "hero.png"
+    assert validate_output_name("social/instagram-story.png")? == "social/instagram-story.png"
+    assert resolve_base_output_name(.None, "deliv-1", .Png, 1u64)? == "deliv-1.png"
+    assert resolve_base_output_name(.None, "deliv-1", .Png, 3u64)? == "deliv-1"
+    assert resolve_base_output_name(.None, "deliv-1", .Mp4, 1u64)? == "deliv-1.mp4"
+    assert resolve_base_output_name(.Some("hero.jpg"), "deliv-1", .Jpg, 2u64)? == "hero.jpg"
+}
+
+test "export plans resolve static and timed names and reject PDF without creating files" {
+    provide { std.sys.Host } {
+        let td = std.r#test.TempDir.with_prefix("zondad_export_plan")?
+        defer std.r#test.TempDir.close_quiet(move td)
+        let root = td.path()
+        let multi = exp_save_project(root, "multi", .Png, 2u64, false)?
+        let single = exp_save_project(root, "single", .Png, 1u64, false)?
+        let timed = exp_save_project(root, "timed", .Mp4, 0u64, true)?
+        let pdf_default = exp_save_project(root, "pdf-default", .Pdf, 1u64, false)?
+
+        let multi_plan = build_export_plan(multi, "deliv", .None, .None)?
+        assert multi_plan.total_frames == 2u64 && multi_plan.format is .Png
+        assert multi_plan.plan is .Static { base_rel_out: "deliv" }
+
+        let single_plan = build_export_plan(single, "deliv", .None, .None)?
+        assert single_plan.plan is .Static { base_rel_out: "deliv.png" }
+
+        let named = build_export_plan(multi, "deliv", .Some("jpg"), .Some("social/hero"))?
+        assert named.format is .Jpg
+        assert named.plan is .Static { base_rel_out: "social/hero" }
+
+        let mp4 = build_export_plan(timed, "deliv", .Some("mp4"), .Some("reel"))?
+        assert mp4.total_frames == 30u64 && mp4.format is .Mp4
+        assert mp4.plan is .TimedMp4 { rel_out: "reel.mp4", output_width: 64u32, output_height: 64u32 }
+
+        let pdf = try build_export_plan(multi, "deliv", .Some("pdf"), .None)
+        assert pdf is .Err(e) && e is .UnsupportedPdf && e.message() == PDF_UNSUPPORTED_MESSAGE
+        assert !std.sys.Fs.exists(std.path.join(multi, "exports"))?
+
+        let pdf_fallback = try build_export_plan(pdf_default, "deliv", .None, .None)
+        assert pdf_fallback is .Err(e) && e is .UnsupportedPdf
+        assert !std.sys.Fs.exists(std.path.join(pdf_default, "exports"))?
+
+        let static_mp4 = try build_export_plan(multi, "deliv", .Some("mp4"), .None)
+        assert static_mp4 is .Err(.InvalidExportRequest { .. })
+        let timed_png = try build_export_plan(timed, "deliv", .Some("png"), .None)
+        assert timed_png is .Err(.InvalidExportRequest { .. })
+
+        let bad_name = try build_export_plan(multi, "deliv", .Some("png"), .Some("../escape.png"))
+        assert bad_name is .Err(.InvalidExportRequest { .. })
+        assert !std.sys.Fs.exists(std.path.join(multi, "exports"))?
+
+        let unknown = try build_export_plan(multi, "missing", .Some("png"), .None)
+        assert unknown is .Err(.Doc(.MissingReference { .. }))
+
+        // Symlinked <project>/exports escape is rejected before any output or directory write.
+        let link = std.path.join(multi, "exports")
+        std.sys.Fs.symlink(multi, link)?
+        let escaped = try build_export_plan(multi, "deliv", .Some("png"), .Some("zonda.json"))
+        assert escaped is .Err(.Doc(.PathTraversal { .. }))
+    }
+}
+
+test "MCP export_start_tool validates its arguments and builds the same plan" {
+    provide { std.sys.Host } {
+        let td = std.r#test.TempDir.with_prefix("zondad_export_mcp")?
+        defer std.r#test.TempDir.close_quiet(move td)
+        let root = td.path()
+        let folder = exp_save_project(root, "mcp", .Png, 1u64, false)?
+        let project = zonda.doc.load_project_dir(folder)?
+        let plan = export_start_tool(folder, project, "deliv", .Some("PNG"), .Some("out.png"))?
+        assert plan.format is .Png
+        assert plan.plan is .Static { base_rel_out: "out.png" }
+        assert (try export_start_tool(folder, project, "deliv", .Some("pdf"), .None)) is .Err(e) && e is .UnsupportedPdf
+        assert (try export_start_tool(folder, project, "deliv", .None, .Some("../escape"))) is .Err(e) && e is .InvalidExportRequest { .. }
+        assert (try export_start_tool(folder, project, "../deliv", .Some("png"), .None)) is .Err(.Doc(.InvalidField { .. }))
+    }
+}
+
+test "export_request_done routes validate requests and report PDF rejection exactly" {
+    provide { std.sys.Host } {
+        let td = std.r#test.TempDir.with_prefix("zondad_export_route")?
+        defer std.r#test.TempDir.close_quiet(move td)
+        let root = td.path()
+        let folder = exp_save_project(root, "route", .Png, 1u64, false)?
+
+        let pdf_req = exp_posted("/v1/exports/start", "{\"project_dir\":${std.json.encode(folder)},\"deliverable_id\":\"deliv\",\"format\":\"pdf\"}")
+        match export_request_done(7u64, pdf_req) {
+            .Answered { who, reply, .. } => {
+                assert who == 7u64
+                assert reply.status == 400
+                assert reply.body == "{\"error\":\"PDF export is not supported in this version\"}"
+            },
+            _ => assert false,
+        }
+        assert !std.sys.Fs.exists(std.path.join(folder, "exports"))?
+
+        let unknown_req = exp_posted("/v1/exports/start", "{\"project_dir\":${std.json.encode(folder)},\"deliverable_id\":\"deliv\",\"extra\":1}")
+        match export_request_done(1u64, unknown_req) {
+            .Answered { reply, .. } => assert reply.status == 400,
+            _ => assert false,
+        }
+        let bad_name_req = exp_posted("/v1/exports/start", "{\"project_dir\":${std.json.encode(folder)},\"deliverable_id\":\"deliv\",\"format\":\"png\",\"output_name\":\"../escape.png\"}")
+        match export_request_done(1u64, bad_name_req) {
+            .Answered { reply, .. } => assert reply.status == 400,
+            _ => assert false,
+        }
+        let good_req = exp_posted("/v1/exports/start", "{\"project_dir\":${std.json.encode(folder)},\"deliverable_id\":\"deliv\",\"format\":\"png\"}")
+        match export_request_done(2u64, good_req) {
+            .ExportStart { who, plan } => {
+                assert who == 2u64
+                assert plan.project_dir == folder && plan.format is .Png
+            },
+            _ => assert false,
+        }
+        assert !std.sys.Fs.exists(std.path.join(folder, "exports"))?
+    }
+}
+
+test "export jobs track progress list newest-first cancel and enforce project cleanup" {
+    let jobs = ExportJobs.new()
+    let cancel = std.sync.Shared.new_atomic<u8>(0u8)
+    defer std.sync.Shared.release_atomic<u8>(move cancel)
+
+    let start = encode.ExportJobProgress.queued(2u64)
+    assert start.state is .Queued && !start.is_terminal()
+    jobs.insert("/a", exp_record("export-1", "/a", 2u64))
+    jobs.insert("/a", exp_record("export-2", "/a", 3u64))
+    assert jobs.active_count() == 2u64
+    assert jobs.list("/a")[0].job_id == "export-2"
+    assert jobs.find("/a", "export-1") is .Some(_)
+    assert export_has_active_for_project(jobs, "/a")
+    assert !export_has_active_for_project(jobs, "/b")
+
+    let run1 = jobs.transition("/a", "export-1", ExportChange.Running { current_frame: 0u64 }, "t1")
+    assert run1 is .Some(r) && r.progress.state is .Running
+    let prog = jobs.transition("/a", "export-1", ExportChange.Progress { current_frame: 1u64, total_frames: 2u64 }, "t2")
+    assert prog is .Some(r) && r.progress.current_frame == 1u64
+    let done1 = jobs.transition("/a", "export-1", ExportChange.Completed { total_frames: 2u64, output_paths: ["/a/exports/x.png"] }, "t3")
+    assert done1 is .Some(r) && r.progress.is_terminal() && r.output_paths.len() == 1u64
+    // Terminal jobs ignore further transitions.
+    assert jobs.transition("/a", "export-1", ExportChange.Failed { current_frame: 1u64, total_frames: 2u64, error: "late" }, "t4") is .None
+
+    let cancel_queued = jobs.transition("/a", "export-2", ExportChange.Cancelled { current_frame: 0u64, total_frames: 3u64 }, "t5")
+    assert cancel_queued is .Some(r) && r.progress.state is .Cancelled && r.output_paths.is_empty()
+    assert jobs.active_count() == 0u64
+    clear_terminal_exports_for_project(mut jobs, "/a")
+    assert jobs.list("/a").len() == 0u64
+
+    // queue_next dispatches one job and sets active_job_id; finish_run clears it.
+    let project = zonda.doc.Project.new("Queue", EXP_NOW)?
+    let run = ExportRun {
+        job_id: "export-9",
+        project_dir: "/q",
+        deliverable_id: "deliv",
+        composition_id: "comp",
+        format: .Png,
+        total_frames: 1u64,
+        project,
+        plan: ExportPlan.Static { base_rel_out: "out.png" },
+    }
+    jobs.enqueue(run)
+    jobs.queue_next(cancel)
+    assert jobs.worker_busy && jobs.active_job_id == .Some("export-9") && jobs.send_queue.len() == 1u64
+    jobs.finish_run("export-9")
+    assert !jobs.worker_busy && jobs.active_job_id is .None
+    jobs.insert("/q", exp_record("export-9", "/q", 1u64))
+    jobs.cancel_all(cancel, "t6")
+    assert jobs.list("/q")[0].progress.state is .Cancelled
+    assert !export_cancel_requested(cancel)
+}

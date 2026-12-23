@@ -1,0 +1,170 @@
+/// Types, errors, and wire JSON for tracked asynchronous Export Jobs, ported from
+/// `crates/zondad/src/export.rs`, `crates/zondad/src/protocol.rs`, and
+/// `crates/zondad/src/mcp_media_export.rs`.
+namespace zondad
+
+pub const MAX_TRACKED_PROJECTS: u64 = 64u64
+pub const MAX_TRACKED_JOBS_PER_PROJECT: u64 = 64u64
+pub const MAX_ACTIVE_EXPORT_JOBS: u64 = 8u64
+pub const MAX_OUTPUT_NAME_BYTES: u64 = 256u64
+pub const MAX_EXPORT_OUTPUT_NAME_BYTES: u64 = 256u64
+pub const MAX_EXPORT_JOB_ID_BYTES: u64 = 128u64
+
+/// Exact message for dropped feature #212 (PDF export).
+pub const PDF_UNSUPPORTED_MESSAGE: str = "PDF export is not supported in this version"
+
+/// Structured errors from export requests, mapped to the Rust daemon's HTTP responses.
+@derive(Eq, Show)
+pub enum ExportFailure {
+    Doc(zonda.doc.DocError)
+    Encode(encode.EncodeError)
+    InvalidExportRequest { reason: str }
+    UnsupportedPdf
+    JobNotFound { job_id: str }
+    TooManyActive { limit: u64 }
+    MalformedJson { detail: str }
+    InvalidUtf8 { detail: str }
+    Refused { status: u16, message: str }
+}
+
+pub fn ExportFailure.message(e: ExportFailure) -> str {
+    match e {
+        .Doc(err) => err.message(),
+        .Encode(err) => err.message(),
+        .InvalidExportRequest { reason } => "invalid export request: ${reason}",
+        .UnsupportedPdf => PDF_UNSUPPORTED_MESSAGE,
+        .JobNotFound { job_id } => "export job `${job_id}` not found",
+        .TooManyActive { limit } => "too many active export jobs (limit ${limit})",
+        .MalformedJson { detail } => "malformed JSON payload: ${detail}",
+        .InvalidUtf8 { detail } => "invalid UTF-8 in JSON payload: ${detail}",
+        .Refused { message, .. } => message.clone(),
+    }
+}
+
+pub fn ExportFailure.to_reply(e: ExportFailure) -> Reply {
+    let status: u16 = match e {
+        .Doc(err) => match err {
+            .FileTooLarge { .. } => 413,
+            .Io { kind, .. } if kind == "NotFound" => 404,
+            _ => 400,
+        },
+        .Encode(err) => match err {
+            .InvalidDimensions { .. } | .Time { .. } | .PathTraversal { .. } | .NotADirectory { .. } => 400,
+            _ => 500,
+        },
+        .InvalidExportRequest { .. } | .UnsupportedPdf | .MalformedJson { .. } | .InvalidUtf8 { .. } => 400,
+        .JobNotFound { .. } => 404,
+        .TooManyActive { .. } => 409,
+        .Refused { status, .. } => status,
+    }
+    Reply.error(status, e.message())
+}
+
+/// One tracked Export Job.
+@derive(Eq, Show)
+pub struct ExportRecord {
+    pub job_id: str
+    pub project_dir: str
+    pub deliverable_id: str
+    pub deliverable_name: str
+    pub composition_id: str
+    pub format: zonda.doc.ExportFormat
+    pub progress: encode.ExportJobProgress
+    pub output_paths: Vec<str>
+    pub created_at: str
+    pub updated_at: str
+}
+
+pub fn ExportRecord.to_json(r: ExportRecord) -> str {
+    let out = std.bytes.Bytes.new()
+    out.push_str("{\"job_id\":")
+    std.json.push_str_with(mut out, r.job_id, std.json.PutStrOptions {})
+    out.push_str(",\"project_dir\":")
+    std.json.push_str_with(mut out, r.project_dir, std.json.PutStrOptions {})
+    out.push_str(",\"deliverable_id\":")
+    std.json.push_str_with(mut out, r.deliverable_id, std.json.PutStrOptions {})
+    out.push_str(",\"deliverable_name\":")
+    std.json.push_str_with(mut out, r.deliverable_name, std.json.PutStrOptions {})
+    out.push_str(",\"composition_id\":")
+    std.json.push_str_with(mut out, r.composition_id, std.json.PutStrOptions {})
+    out.push_str(",\"format\":\"")
+    out.push_str(r.format.extension())
+    out.push_str("\",\"progress\":")
+    out.push_str(r.progress.to_json())
+    if r.output_paths.len() > 0u64 {
+        out.push_str(",\"output_paths\":[")
+        for i in 0..r.output_paths.len() {
+            if i > 0u64 { out.push_str(",") }
+            std.json.push_str_with(mut out, r.output_paths[i], std.json.PutStrOptions {})
+        }
+        out.push_str("]")
+    }
+    out.push_str(",\"created_at\":")
+    std.json.push_str_with(mut out, r.created_at, std.json.PutStrOptions {})
+    out.push_str(",\"updated_at\":")
+    std.json.push_str_with(mut out, r.updated_at, std.json.PutStrOptions {})
+    out.push_str("}")
+    try { out.to_str()? } catch { std.Malformed { .. } => "{}" }
+}
+
+pub fn ExportRecord.dup(r: ExportRecord) -> ExportRecord {
+    ExportRecord {
+        job_id: r.job_id.clone(),
+        project_dir: r.project_dir.clone(),
+        deliverable_id: r.deliverable_id.clone(),
+        deliverable_name: r.deliverable_name.clone(),
+        composition_id: r.composition_id.clone(),
+        format: r.format,
+        progress: r.progress.dup(),
+        output_paths: r.output_paths.clone(),
+        created_at: r.created_at.clone(),
+        updated_at: r.updated_at.clone(),
+    }
+}
+
+/// `ExportJobResponse`.
+pub fn export_job_response(folder: str, job: ExportRecord) -> str {
+    "{\"project_dir\":${std.json.encode(folder)},\"job\":${job.to_json()}}"
+}
+
+/// `ExportJobListResponse`.
+pub fn export_list_response(folder: str, jobs: Vec<ExportRecord>) -> str {
+    let out = std.bytes.Bytes.new()
+    out.push_str("{\"project_dir\":")
+    std.json.push_str_with(mut out, folder, std.json.PutStrOptions {})
+    out.push_str(",\"jobs\":[")
+    for i in 0..jobs.len() {
+        if i > 0u64 { out.push_str(",") }
+        out.push_str(jobs[i].to_json())
+    }
+    out.push_str("]}")
+    try { out.to_str()? } catch { std.Malformed { .. } => "{}" }
+}
+
+/// `ExportCancelResponse`.
+pub fn export_cancel_response(folder: str, job_id: str, cancelled: bool, job: ExportRecord) -> str {
+    let out = std.bytes.Bytes.new()
+    out.push_str("{\"project_dir\":")
+    std.json.push_str_with(mut out, folder, std.json.PutStrOptions {})
+    out.push_str(",\"job_id\":")
+    std.json.push_str_with(mut out, job_id, std.json.PutStrOptions {})
+    out.push_str(",\"cancelled\":")
+    out.push_str(if cancelled { "true" } else { "false" })
+    out.push_str(",\"job\":")
+    out.push_str(job.to_json())
+    out.push_str("}")
+    try { out.to_str()? } catch { std.Malformed { .. } => "{}" }
+}
+
+/// `WsServerMessage::ExportJobEvent`.
+pub fn export_event_json(folder: str, sequence: u64, job: ExportRecord) -> str {
+    let out = std.bytes.Bytes.new()
+    out.push_str("{\"type\":\"export_job_event\",\"project_dir\":")
+    std.json.push_str_with(mut out, folder, std.json.PutStrOptions {})
+    out.push_str(",\"sequence\":")
+    out.push_u64(sequence)
+    out.push_str(",\"job\":")
+    out.push_str(job.to_json())
+    out.push_str("}")
+    try { out.to_str()? } catch { std.Malformed { .. } => "{}" }
+}

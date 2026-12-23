@@ -1,0 +1,284 @@
+/// Tracked Export Jobs, their bounded eviction, state transitions, and worker queue, ported from
+/// `crates/zondad/src/export.rs` (`ExportStore` and `ExportJobManager`).
+namespace zondad
+
+/// One job handed to the background export worker.
+pub struct ExportRun {
+    pub job_id: str
+    pub project_dir: str
+    pub deliverable_id: str
+    pub composition_id: str
+    pub format: zonda.doc.ExportFormat
+    pub total_frames: u64
+    pub project: zonda.doc.Project
+    pub plan: ExportPlan
+}
+
+/// A requested progress/state transition for a tracked record.
+pub enum ExportChange {
+    Running { current_frame: u64 }
+    Progress { current_frame: u64, total_frames: u64 }
+    Completed { total_frames: u64, output_paths: Vec<str> }
+    Failed { current_frame: u64, total_frames: u64, error: str }
+    Cancelled { current_frame: u64, total_frames: u64 }
+}
+
+pub struct ExportJobs {
+    pub by_project: Map<str, Vec<ExportRecord>> = Map.new()
+    pub pending: Vec<ExportRun> = []
+    pub send_queue: Vec<ExportRun> = []
+    pub worker_busy: bool = false
+    pub active_job_id: Option<str> = .None
+    pub next_job_id: u64 = 1u64
+    pub ws_sequence: u64 = 1u64
+    pub stopped: bool = false
+}
+
+pub fn ExportJobs.new() -> ExportJobs {
+    ExportJobs {}
+}
+
+/// Reads whether the single export worker's current job was asked to cancel.
+pub fn export_cancel_requested(cancel: std.sync.Shared<std.sync.Atomic<u8>>) -> bool {
+    std.sync.Shared.with<std.sync.Atomic<u8>, bool>(cancel, |flag: std.sync.Atomic<u8>| -> bool {
+        std.sync.Atomic.load(flag, std.sync.Ordering.Acquire) != 0u8
+    })
+}
+
+/// Stores `value` into the single export worker's cancel flag.
+pub fn set_export_cancel(cancel: std.sync.Shared<std.sync.Atomic<u8>>, value: u8) {
+    std.sync.Shared.with<std.sync.Atomic<u8>, ()>(cancel, |flag: std.sync.Atomic<u8>| -> () {
+        std.sync.Atomic.store(flag, value, std.sync.Ordering.Release)
+    })
+}
+
+pub fn ExportJobs.active_count(e: ExportJobs) -> u64 {
+    let count: u64 = 0u64
+    let keys = e.by_project.keys_view()
+    for i in 0..keys.len() {
+        if e.by_project.get_view(keys[i]) is .Some(jobs) {
+            for j in 0..jobs.len() {
+                if !jobs[j].progress.is_terminal() { count += 1u64 }
+            }
+        }
+    }
+    count
+}
+
+pub fn ExportJobs.insert(mut e: ExportJobs, project_dir: str, move record: ExportRecord) {
+    if !e.by_project.contains(project_dir) && e.by_project.len() >= MAX_TRACKED_PROJECTS {
+        let evict_key: Option<str> = .None
+        let evict_at: str = ""
+        let keys = e.by_project.keys_view()
+        for i in 0..keys.len() {
+            let key = keys[i].clone()
+            let .Some(jobs) = e.by_project.get_view(key) else { continue }
+            let all_terminal = true
+            for j in 0..jobs.len() {
+                if !jobs[j].progress.is_terminal() { all_terminal = false }
+            }
+            if all_terminal {
+                let last_at: str = if jobs.len() > 0u64 { jobs[jobs.len() - 1u64].updated_at.clone() } else { "" }
+                if evict_key is .None || last_at < evict_at {
+                    evict_key = .Some(key)
+                    evict_at = last_at
+                }
+            }
+        }
+        if evict_key is .Some(key) {
+            let _ = e.by_project.remove(key)
+        }
+    }
+    let jobs = e.by_project.remove(project_dir.clone()) ?? []
+    if jobs.len() >= MAX_TRACKED_JOBS_PER_PROJECT {
+        let evict_idx: Option<u64> = .None
+        for i in 0..jobs.len() {
+            if jobs[i].progress.is_terminal() {
+                evict_idx = .Some(i)
+                break
+            }
+        }
+        if evict_idx is .Some(idx) {
+            let _ = try { jobs.remove(idx)?; true } catch { std.NotFound { .. } => false }
+        } else if jobs.len() > 0u64 {
+            let _ = try { jobs.remove(0u64)?; true } catch { std.NotFound { .. } => false }
+        }
+    }
+    jobs.push(move record)
+    e.by_project.insert(project_dir.clone(), move jobs)
+}
+
+pub fn ExportJobs.find(e: ExportJobs, project_dir: str, job_id: str) -> Option<ExportRecord> {
+    if e.by_project.get_view(project_dir) is .Some(jobs) {
+        for i in 0..jobs.len() {
+            if jobs[i].job_id == job_id {
+                return .Some(jobs[i].dup())
+            }
+        }
+    }
+    .None
+}
+
+pub fn ExportJobs.list(e: ExportJobs, project_dir: str) -> Vec<ExportRecord> {
+    let out: Vec<ExportRecord> = []
+    if e.by_project.get_view(project_dir) is .Some(jobs) {
+        let i = jobs.len()
+        while i > 0u64 {
+            i -= 1u64
+            out.push(jobs[i].dup())
+        }
+    }
+    out
+}
+
+priv fn export_has_active_for_project(e: ExportJobs, project_dir: str) -> bool {
+    if e.by_project.get_view(project_dir) is .Some(jobs) {
+        for j in 0..jobs.len() {
+            if !jobs[j].progress.is_terminal() { return true }
+        }
+    }
+    false
+}
+
+priv fn clear_terminal_exports_for_project(mut e: ExportJobs, project_dir: str) {
+    if e.by_project.get_view(project_dir) is .Some(jobs) {
+        for j in 0..jobs.len() {
+            if !jobs[j].progress.is_terminal() { return }
+        }
+        let _ = e.by_project.remove(project_dir)
+    }
+}
+
+fn changed_record(old: ExportRecord, change: ExportChange, now: str) -> ExportRecord {
+    let rec = old.dup()
+    let old_total = rec.progress.total_frames
+    match change {
+        .Running { current_frame } => {
+            rec.progress = encode.ExportJobProgress.running(current_frame, old_total)
+        },
+        .Progress { current_frame, total_frames } => {
+            rec.progress = encode.ExportJobProgress.running(current_frame, total_frames)
+        },
+        .Completed { total_frames, output_paths } => {
+            rec.progress = encode.ExportJobProgress.completed(total_frames)
+            rec.output_paths = output_paths.clone()
+        },
+        .Failed { current_frame, total_frames, error } => {
+            rec.progress = encode.ExportJobProgress.failed(current_frame, total_frames, error)
+            rec.output_paths = []
+        },
+        .Cancelled { current_frame, total_frames } => {
+            rec.progress = encode.ExportJobProgress.cancelled(current_frame, total_frames)
+            rec.output_paths = []
+        },
+    }
+    rec.updated_at = now.clone()
+    rec
+}
+
+/// Applies `change` to one non-terminal job and returns the updated record for broadcast.
+pub fn ExportJobs.transition(
+    mut e: ExportJobs,
+    project_dir: str,
+    job_id: str,
+    change: ExportChange,
+    now: str,
+) -> Option<ExportRecord> {
+    let .Some(jobs) = e.by_project.remove(project_dir.clone()) else { return .None }
+    let found: Option<u64> = .None
+    for i in 0..jobs.len() {
+        if jobs[i].job_id == job_id {
+            found = .Some(i)
+            break
+        }
+    }
+    let .Some(idx) = found else {
+        e.by_project.insert(project_dir.clone(), move jobs)
+        return .None
+    }
+    if jobs[idx].progress.is_terminal() {
+        e.by_project.insert(project_dir.clone(), move jobs)
+        return .None
+    }
+    let old = jobs[idx].dup()
+    let updated = changed_record(old, change, now)
+    let event_record = updated.dup()
+    let displaced = std.mem.replace(mut jobs[idx], move updated)
+    let _ = displaced
+    e.by_project.insert(project_dir.clone(), move jobs)
+    .Some(event_record)
+}
+
+pub fn ExportJobs.enqueue(mut e: ExportJobs, move run: ExportRun) {
+    e.pending.push(move run)
+}
+
+pub fn ExportJobs.remove_pending(mut e: ExportJobs, job_id: str) {
+    let old = std.mem.replace(mut e.pending, Vec.new<ExportRun>())
+    for run in move old {
+        if run.job_id != job_id { e.pending.push(move run) }
+    }
+}
+
+/// Moves the oldest queued job onto the worker send queue when the single export worker is idle.
+pub fn ExportJobs.queue_next(mut e: ExportJobs, cancel: std.sync.Shared<std.sync.Atomic<u8>>) {
+    if e.worker_busy || e.pending.len() == 0u64 { return }
+    let old = std.mem.replace(mut e.pending, Vec.new<ExportRun>())
+    if old.len() == 0u64 {
+        e.pending = old
+        return
+    }
+    let removed = try old.remove(0u64)
+    let first = match removed {
+        .Ok(run) => run,
+        .Err(_) => {
+            e.pending = old
+            return
+        },
+    }
+    let job_id = first.job_id.clone()
+    e.pending = old
+    e.worker_busy = true
+    e.active_job_id = .Some(job_id)
+    set_export_cancel(cancel, 0u8)
+    e.send_queue.push(move first)
+}
+
+pub fn ExportJobs.finish_run(mut e: ExportJobs, job_id: str) {
+    if e.active_job_id is .Some(active) && active == job_id {
+        e.active_job_id = .None
+        e.worker_busy = false
+    }
+}
+
+/// Cancels every queued job at daemon shutdown; a running job is stopped by the deferred flag.
+pub fn ExportJobs.cancel_all(mut e: ExportJobs, cancel: std.sync.Shared<std.sync.Atomic<u8>>, now: str) {
+    let had_active = e.worker_busy
+    e.pending = []
+    let keys: Vec<str> = []
+    let viewed = e.by_project.keys_view()
+    for i in 0..viewed.len() {
+        keys.push(viewed[i].clone())
+    }
+    for i in 0..keys.len() {
+        let key = keys[i].clone()
+        let .Some(jobs) = e.by_project.remove(key.clone()) else { continue }
+        for j in 0..jobs.len() {
+            if !jobs[j].progress.is_terminal() && jobs[j].progress.state is .Queued {
+                let old = jobs[j].dup()
+                let seen_frame = jobs[j].progress.current_frame
+                let seen_total = jobs[j].progress.total_frames
+                let updated = changed_record(old, ExportChange.Cancelled {
+                    current_frame: seen_frame,
+                    total_frames: seen_total,
+                }, now)
+                let displaced = std.mem.replace(mut jobs[j], move updated)
+                let _ = displaced
+            }
+        }
+        e.by_project.insert(key, move jobs)
+    }
+    if had_active {
+        set_export_cancel(cancel, 1u8)
+    }
+}
