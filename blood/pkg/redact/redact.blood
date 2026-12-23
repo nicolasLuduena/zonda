@@ -1,0 +1,587 @@
+/// Single-pass secret redaction, offset remapping, JSON tree scrubbing, checkpoint partial-secret
+/// hold-back, and boundary-safe streaming scrubbers, ported from `crates/zondad/src/chat.rs`
+/// (lines 1550-1770).
+namespace zonda.redact
+
+/// How much of a secret has to be at the end of an unfinished checkpoint text to be held back:
+/// this many bytes, or `ceil(secret.len() / 2)` for shorter secrets.
+pub const MIN_PARTIAL_SECRET_BYTES: u64 = 4
+
+/// One secret replaced by [[REDACTED_VALUE]]: the byte range it occupied in the original text,
+/// and the byte offset where the replacement marker ends in the redacted text.
+@derive(Copy, Eq, Show)
+pub struct Redaction {
+    pub original_start: u64
+    pub original_end: u64
+    pub redacted_end: u64
+}
+
+priv fn sat_add(a: u64, b: u64) -> u64 {
+    if a > std.u64.MAX - b { std.u64.MAX } else { a + b }
+}
+
+priv fn sat_sub(a: u64, b: u64) -> u64 {
+    if a > b { a - b } else { 0u64 }
+}
+
+priv fn div_ceil_2(n: u64) -> u64 {
+    if n == 0 { 0u64 } else { (n - 1) / 2 + 1 }
+}
+
+/// Orders secrets longest-first, breaking ties lexicographically (byte-wise), matching Rust's
+/// `b.len().cmp(&a.len()).then_with(|| a.cmp(b))`.
+priv fn compare_secret_desc(a: str, b: str) -> std.Ordering {
+    if a.len() > b.len() { return .Less }
+    if a.len() < b.len() { return .Greater }
+    let min_len = a.len()
+    for i in 0..min_len {
+        let ab = a.byte(i)
+        let bb = b.byte(i)
+        if ab < bb { return .Less }
+        if ab > bb { return .Greater }
+    }
+    .Equal
+}
+
+/// Filters empty strings, sorts longest-first then lexicographically, and deduplicates.
+pub fn normalize_secret_list(secrets: Vec<str>) -> Vec<str> {
+    let filtered: Vec<str> = []
+    for s in secrets {
+        if !s.is_empty() {
+            filtered.push(s.clone())
+        }
+    }
+    if filtered.len() <= 1 { return filtered }
+    filtered.sort_by(compare_secret_desc)
+    let deduped: Vec<str> = []
+    for s in filtered {
+        if deduped.is_empty() || deduped[deduped.len() - 1] != s {
+            deduped.push(s.clone())
+        }
+    }
+    deduped
+}
+
+/// Merges two secret lists, dropping empty entries, sorting longest-first then lexicographically,
+/// and deduplicating. Ported from `crates/zondad/src/chat.rs:merge_secret_lists`.
+pub fn merge_secret_lists(primary: Vec<str>, extra: Vec<str>) -> Vec<str> {
+    if extra.is_empty() { return normalize_secret_list(primary) }
+    if primary.is_empty() { return normalize_secret_list(extra) }
+    let merged = Vec.with_capacity<str>(sat_add(primary.len(), extra.len()))
+    for s in primary {
+        if !s.is_empty() { merged.push(s.clone()) }
+    }
+    for s in extra {
+        if !s.is_empty() { merged.push(s.clone()) }
+    }
+    normalize_secret_list(merged)
+}
+
+/// Where byte `offset` of the original text lands in the redacted text. Inside a redacted secret,
+/// it moves to just after [[REDACTED_VALUE]] so the marker is never split in half.
+/// Ported from `crates/zondad/src/chat.rs:offset_after_redaction`.
+pub fn offset_after_redaction(redactions: Vec<Redaction>, offset: u64) -> u64 {
+    // Binary search for the first redaction with `original_start >= offset` (partition_point).
+    let lo: u64 = 0
+    let hi: u64 = redactions.len()
+    while lo < hi {
+        let mid = lo + (hi - lo) / 2
+        if redactions[mid].original_start < offset {
+            lo = mid + 1
+        } else {
+            hi = mid
+        }
+    }
+    if lo == 0 {
+        return offset
+    }
+    let last = redactions[lo - 1]
+    sat_add(last.redacted_end, sat_sub(offset, last.original_end))
+}
+
+priv struct ActiveSecret {
+    secret: str
+    pos: u64
+}
+
+/// Replaces every secret in `text` in a single left-to-right pass (preferring the earliest match,
+/// breaking ties by longest secret) and returns the recorded [[Redaction]] ranges in text order.
+/// Single-pass scanning guarantees [[REDACTED_VALUE]] is never re-scanned or corrupted even when
+/// substrings of `[REDACTED]` appear in `secrets`.
+/// Ported from `crates/zondad/src/chat.rs:redact_string_secrets`.
+pub fn redact_string_secrets(mut text: str, secrets: Vec<str>) -> Vec<Redaction> {
+    let redactions: Vec<Redaction> = []
+    if secrets.is_empty() || text.is_empty() {
+        return redactions
+    }
+
+    let active = Vec.with_capacity<ActiveSecret>(secrets.len())
+    for s in secrets {
+        if s.is_empty() { continue }
+        let found = try text.find(s)
+        if found is .Ok(pos) {
+            active.push(ActiveSecret { secret: s.clone(), pos })
+        }
+    }
+    if active.is_empty() {
+        return redactions
+    }
+
+    let out = std.bytes.Bytes.with_capacity(text.len())
+    let cursor: u64 = 0
+    let text_len = text.len()
+
+    while !active.is_empty() && cursor < text_len {
+        let best_pos = std.u64.MAX
+        let best_len: u64 = 0
+        for entry in active {
+            if entry.pos < best_pos || (entry.pos == best_pos && entry.secret.len() > best_len) {
+                best_pos = entry.pos
+                best_len = entry.secret.len()
+            }
+        }
+        if best_pos == std.u64.MAX { break }
+
+        if cursor < best_pos && best_pos <= text_len {
+            out.push_str(text[cursor..best_pos])
+        }
+        out.push_str(REDACTED_VALUE)
+        cursor = sat_add(best_pos, best_len)
+        redactions.push(Redaction {
+            original_start: best_pos,
+            original_end: cursor,
+            redacted_end: out.len(),
+        })
+
+        let next_active = Vec.with_capacity<ActiveSecret>(active.len())
+        for entry in active {
+            if entry.pos >= cursor {
+                next_active.push(ActiveSecret { secret: entry.secret.clone(), pos: entry.pos })
+            } else {
+                let next_found = try text.find_from(entry.secret, cursor)
+                if next_found is .Ok(next_pos) {
+                    next_active.push(ActiveSecret { secret: entry.secret.clone(), pos: next_pos })
+                }
+            }
+        }
+        active = next_active
+    }
+
+    if cursor < text_len {
+        out.push_str(text[cursor..text_len])
+    }
+    let built = try out.to_str()
+    if built is .Ok(clean) {
+        text = clean
+    }
+    redactions
+}
+
+/// Replaces every secret in `text` in place.
+/// Ported from `crates/zondad/src/chat.rs:scrub_string_secrets`.
+pub fn scrub_string_secrets(mut text: str, secrets: Vec<str>) {
+    let _ = redact_string_secrets(mut text, secrets)
+}
+
+/// Returns a redacted copy of `text`.
+pub fn scrub_string(text: str, secrets: Vec<str>) -> str {
+    let copy = text.clone()
+    scrub_string_secrets(mut copy, secrets)
+    copy
+}
+
+/// Finds the earliest UTF-8 boundary `start` in `[cut - longest, cut)` where a complete secret
+/// in `secrets` starts before `cut` and extends strictly past `cut`.
+priv fn find_whole_secret_across(text: str, cut: u64, longest: u64, secrets: Vec<str>) -> Option<u64> {
+    let from = sat_sub(cut, longest)
+    for start in from..cut {
+        if !text.is_char_boundary(start) { continue }
+        let rest = text[start..text.len()]
+        for secret in secrets {
+            if !secret.is_empty() && sat_add(start, secret.len()) > cut && rest.starts_with(secret) {
+                return .Some(start)
+            }
+        }
+    }
+    .None
+}
+
+/// Computes the hold-back cut offset for `text`.
+/// When `strict_any_prefix` is `false`, uses Rust's checkpoint threshold
+/// `min(MIN_PARTIAL_SECRET_BYTES, ceil(secret.len() / 2))`.
+/// When `strict_any_prefix` is `true`, holds back ANY non-empty proper prefix (down to 1 byte)
+/// so no secret split at any boundary across streaming chunks can ever escape.
+priv fn compute_hold_back_cut(text: str, secrets: Vec<str>, strict_any_prefix: bool) -> u64 {
+    if secrets.is_empty() || text.is_empty() { return text.len() }
+    let longest: u64 = 0
+    for secret in secrets {
+        if secret.len() > longest { longest = secret.len() }
+    }
+    if longest == 0 { return text.len() }
+
+    let text_len = text.len()
+    let from = sat_sub(text_len, longest)
+    let cut_opt: Option<u64> = .None
+    for start in from..text_len {
+        if !text.is_char_boundary(start) { continue }
+        let tail = text[start..text_len]
+        let matched = for secret in secrets {
+            if secret.len() > tail.len() {
+                let min_len = if strict_any_prefix {
+                    1u64
+                } else {
+                    std.num.min<u64>(MIN_PARTIAL_SECRET_BYTES, div_ceil_2(secret.len()))
+                }
+                if tail.len() >= min_len && secret.starts_with(tail) {
+                    break true
+                }
+            }
+        } else { false }
+        if matched {
+            cut_opt = .Some(start)
+            break
+        }
+    }
+    let .Some(cut) = cut_opt else { return text_len }
+
+    // A whole secret that ends in the start of another secret must not be cut in two:
+    // keep backtracking until no complete secret spans across `cut`.
+    loop {
+        let .Some(start) = find_whole_secret_across(text, cut, longest, secrets) else { break }
+        cut = start
+    }
+    cut
+}
+
+/// Cuts the start of a secret off the end of `text` before redacting a running-turn checkpoint
+/// for disk persistence. Ported from `crates/zondad/src/chat.rs:hold_back_partial_secret`.
+pub fn hold_back_partial_secret(mut text: str, secrets: Vec<str>) {
+    let cut = compute_hold_back_cut(text, secrets, false)
+    if cut < text.len() {
+        text = "${text[0..cut]}"
+    }
+}
+
+/// Like [[hold_back_partial_secret]], but holds back ANY non-empty proper prefix (down to 1 byte)
+/// of any secret in `secrets`, returning the held-back tail and leaving only the stream-safe
+/// prefix in `text`.
+pub fn hold_back_any_partial_secret(mut text: str, secrets: Vec<str>) -> str {
+    let cut = compute_hold_back_cut(text, secrets, true)
+    if cut >= text.len() { return "" }
+    let held = "${text[cut..text.len()]}"
+    text = "${text[0..cut]}"
+    held
+}
+
+/// Redacts every string inside `value`, including object keys at all nesting depths.
+/// Ported from `crates/zondad/src/chat.rs:scrub_json_value_secrets`.
+pub fn scrub_json_value(value: std.json.Value, secrets: Vec<str>) -> std.json.Value {
+    if secrets.is_empty() { return value.clone() }
+    match value {
+        .Str { value: s } => std.json.Value.Str { value: scrub_string(s, secrets) },
+        .List { items } => {
+            let next: buf<std.json.Value> = std.buf.new()
+            for i in 0..items.len() {
+                std.buf.push(mut next, scrub_json_value(items[i], secrets))
+            }
+            std.json.Value.List { items: move next }
+        },
+        .Object { keys, values } => {
+            let obj = std.json.object()
+            let count = if keys.len() < values.len() { keys.len() } else { values.len() }
+            for i in 0..count {
+                obj.push(scrub_string(keys[i], secrets), scrub_json_value(values[i], secrets))
+            }
+            obj.finish()
+        },
+        .Null => std.json.Value.Null,
+        .Bool { value: b } => std.json.Value.Bool { value: b },
+        .Number { value: n } => std.json.Value.Number { value: n.clone() },
+    }
+}
+
+/// Redacts every string inside `value` in place, object keys included.
+pub fn scrub_json_value_secrets(mut value: std.json.Value, secrets: Vec<str>) {
+    if secrets.is_empty() { return }
+    value = scrub_json_value(value, secrets)
+}
+
+/// Applies [[hold_back_partial_secret]] to every string inside `value`, object keys included.
+pub fn hold_back_json_value(value: std.json.Value, secrets: Vec<str>) -> std.json.Value {
+    if secrets.is_empty() { return value.clone() }
+    match value {
+        .Str { value: s } => {
+            let held = s.clone()
+            hold_back_partial_secret(mut held, secrets)
+            std.json.Value.Str { value: held }
+        },
+        .List { items } => {
+            let next: buf<std.json.Value> = std.buf.new()
+            for i in 0..items.len() {
+                std.buf.push(mut next, hold_back_json_value(items[i], secrets))
+            }
+            std.json.Value.List { items: move next }
+        },
+        .Object { keys, values } => {
+            let obj = std.json.object()
+            let count = if keys.len() < values.len() { keys.len() } else { values.len() }
+            for i in 0..count {
+                let held_k = keys[i].clone()
+                hold_back_partial_secret(mut held_k, secrets)
+                obj.push(held_k, hold_back_json_value(values[i], secrets))
+            }
+            obj.finish()
+        },
+        .Null => std.json.Value.Null,
+        .Bool { value: b } => std.json.Value.Bool { value: b },
+        .Number { value: n } => std.json.Value.Number { value: n.clone() },
+    }
+}
+
+/// Applies [[hold_back_partial_secret]] to every string inside `value` in place.
+pub fn hold_back_json_value_secrets(mut value: std.json.Value, secrets: Vec<str>) {
+    if secrets.is_empty() { return }
+    value = hold_back_json_value(value, secrets)
+}
+
+/// Stateful streaming scrubber for UTF-8 text chunks.
+///
+/// Guarantees the S5b critical invariant: any configured secret split across ANY boundary
+/// of two or more streaming messages (at every UTF-8 split point, including overlapping
+/// secrets and JSON-escaped values) is held back until resolved and NEVER emitted unredacted.
+pub struct StreamScrubber {
+    priv secrets: Vec<str>
+    priv pending: str = ""
+}
+
+/// Creates a [[StreamScrubber]] for `secrets`. Automatically adds distinct JSON-escaped
+/// variants for secrets so JSON-escaped occurrences split across chunks are also caught.
+pub fn StreamScrubber.new(secrets: Vec<str>) -> StreamScrubber {
+    let expanded: Vec<str> = []
+    for s in secrets {
+        if s.is_empty() { continue }
+        expanded.push(s.clone())
+        if json_escaped_variant(s) is .Some(esc) {
+            expanded.push(esc)
+        }
+    }
+    StreamScrubber { secrets: normalize_secret_list(expanded), pending: "" }
+}
+
+/// Feeds the next UTF-8 chunk and returns the portion that is provably safe to emit right now
+/// (already redacted). Any suffix that could still complete a secret stays buffered.
+pub fn StreamScrubber.push(mut s: StreamScrubber, chunk: str) -> str {
+    if s.secrets.is_empty() { return chunk.clone() }
+    if chunk.is_empty() { return "" }
+    s.pending.push(chunk)
+    let cut = compute_hold_back_cut(s.pending, s.secrets, true)
+    if cut == 0 { return "" }
+    let emit = "${s.pending[0..cut]}"
+    s.pending = "${s.pending[cut..s.pending.len()]}"
+    scrub_string_secrets(mut emit, s.secrets)
+    emit
+}
+
+/// Flushes and redacts all remaining buffered text at the end of a stream.
+pub fn StreamScrubber.finish(mut s: StreamScrubber) -> str {
+    if s.pending.is_empty() { return "" }
+    let rest = std.mem.replace(mut s.pending, "")
+    scrub_string_secrets(mut rest, s.secrets)
+    rest
+}
+
+/// Returns how many bytes are currently held back awaiting more stream data.
+pub fn StreamScrubber.buffered_len(s: StreamScrubber) -> u64 { s.pending.len() }
+
+/// Adds new secrets to a live [[StreamScrubber]] without dropping or prematurely flushing
+/// any already-buffered pending bytes (preserving split-secret detection across rotation).
+pub fn StreamScrubber.add_secrets(mut s: StreamScrubber, extra: Vec<str>) {
+    if extra.is_empty() { return }
+    let expanded: Vec<str> = []
+    for existing in s.secrets {
+        expanded.push(existing.clone())
+    }
+    for sec in extra {
+        if sec.is_empty() { continue }
+        expanded.push(sec.clone())
+        if json_escaped_variant(sec) is .Some(esc) {
+            expanded.push(esc)
+        }
+    }
+    s.secrets = normalize_secret_list(expanded)
+}
+
+// ---- Raw byte-level streaming scrubber (handles arbitrary mid-UTF-8-codepoint splits) ----
+
+priv fn bytes_starts_with(haystack: [u8], at: u64, needle: [u8]) -> bool {
+    if needle.len > haystack.len - at { return false }
+    for i in 0..needle.len {
+        if haystack[at + i] != needle[i] { return false }
+    }
+    true
+}
+
+priv fn bytes_find_from(haystack: [u8], needle: [u8], from: u64) -> Option<u64> {
+    if needle.len == 0 || needle.len > haystack.len { return .None }
+    let limit = haystack.len - needle.len
+    if from > limit { return .None }
+    let first = needle[0]
+    for i in from..(limit + 1) {
+        if haystack[i] == first && bytes_starts_with(haystack, i, needle) {
+            return .Some(i)
+        }
+    }
+    .None
+}
+
+priv fn byte_secret_starts_with_tail(secret: [u8], buf: [u8], start: u64) -> bool {
+    let tail_len = buf.len - start
+    if secret.len <= tail_len || tail_len == 0 { return false }
+    for i in 0..tail_len {
+        if secret[i] != buf[start + i] { return false }
+    }
+    true
+}
+
+priv fn compute_byte_hold_back_cut(buf: [u8], secrets: Vec<Vec<u8>>) -> u64 {
+    if secrets.is_empty() || buf.len == 0 { return buf.len }
+    let longest: u64 = 0
+    for s in secrets {
+        if s.len() > longest { longest = s.len() }
+    }
+    if longest == 0 { return buf.len }
+
+    let from = sat_sub(buf.len, longest)
+    let cut_opt: Option<u64> = .None
+    for start in from..buf.len {
+        let matched = for s in secrets {
+            if byte_secret_starts_with_tail(s, buf, start) {
+                break true
+            }
+        } else { false }
+        if matched {
+            cut_opt = .Some(start)
+            break
+        }
+    }
+    let .Some(cut) = cut_opt else { return buf.len }
+
+    loop {
+        let back_from = sat_sub(cut, longest)
+        let moved = false
+        for start in back_from..cut {
+            for s in secrets {
+                if !s.is_empty() && sat_add(start, s.len()) > cut && bytes_starts_with(buf, start, s) {
+                    cut = start
+                    moved = true
+                    break
+                }
+            }
+            if moved { break }
+        }
+        if !moved { break }
+    }
+    cut
+}
+
+priv struct ActiveByteSecret {
+    secret: Vec<u8>
+    pos: u64
+}
+
+/// Single-pass redaction on raw bytes (used by [[ByteStreamScrubber]]).
+pub fn redact_bytes_secrets(input: [u8], secrets: Vec<Vec<u8>>) -> Vec<u8> {
+    if secrets.is_empty() || input.len == 0 {
+        let copy = std.bytes.Bytes.with_capacity(input.len)
+        copy.push_bytes(input)
+        return std.bytes.Bytes.into_vec(move copy)
+    }
+    let active: Vec<ActiveByteSecret> = []
+    for s in secrets {
+        if s.is_empty() { continue }
+        if bytes_find_from(input, s, 0) is .Some(pos) {
+            active.push(ActiveByteSecret { secret: s.clone(), pos })
+        }
+    }
+    if active.is_empty() {
+        let copy = std.bytes.Bytes.with_capacity(input.len)
+        copy.push_bytes(input)
+        return std.bytes.Bytes.into_vec(move copy)
+    }
+    let out = std.bytes.Bytes.with_capacity(input.len)
+    let marker = std.bytes.of_str(REDACTED_VALUE)
+    let cursor: u64 = 0
+    while !active.is_empty() && cursor < input.len {
+        let best_pos = std.u64.MAX
+        let best_len: u64 = 0
+        for entry in active {
+            if entry.pos < best_pos || (entry.pos == best_pos && entry.secret.len() > best_len) {
+                best_pos = entry.pos
+                best_len = entry.secret.len()
+            }
+        }
+        if best_pos == std.u64.MAX { break }
+        if cursor < best_pos { out.push_bytes(input[cursor..best_pos]) }
+        out.push_bytes(marker)
+        cursor = sat_add(best_pos, best_len)
+
+        let next_active: Vec<ActiveByteSecret> = []
+        for entry in active {
+            if entry.pos >= cursor {
+                next_active.push(ActiveByteSecret { secret: entry.secret.clone(), pos: entry.pos })
+            } else if bytes_find_from(input, entry.secret, cursor) is .Some(next_pos) {
+                next_active.push(ActiveByteSecret { secret: entry.secret.clone(), pos: next_pos })
+            }
+        }
+        active = next_active
+    }
+    if cursor < input.len { out.push_bytes(input[cursor..input.len]) }
+    std.bytes.Bytes.into_vec(move out)
+}
+
+/// Stateful streaming scrubber for arbitrary byte chunks, safely holding back even
+/// mid-codepoint multi-byte UTF-8 prefixes of secrets across chunk boundaries.
+pub struct ByteStreamScrubber {
+    priv secrets: Vec<Vec<u8>>
+    priv pending: std.bytes.Bytes
+}
+
+pub fn ByteStreamScrubber.new(secrets: Vec<str>) -> ByteStreamScrubber {
+    let expanded: Vec<str> = []
+    for s in secrets {
+        if s.is_empty() { continue }
+        expanded.push(s.clone())
+        if json_escaped_variant(s) is .Some(esc) {
+            expanded.push(esc)
+        }
+    }
+    let normalized = normalize_secret_list(expanded)
+    let byte_secrets: Vec<Vec<u8>> = Vec.with_capacity(normalized.len())
+    for s in normalized {
+        byte_secrets.push(std.bytes.of_str(s))
+    }
+    ByteStreamScrubber { secrets: byte_secrets, pending: std.bytes.Bytes.new() }
+}
+
+pub fn ByteStreamScrubber.push(mut s: ByteStreamScrubber, chunk: [u8]) -> Vec<u8> {
+    if s.secrets.is_empty() {
+        let out = std.bytes.Bytes.with_capacity(chunk.len)
+        out.push_bytes(chunk)
+        return std.bytes.Bytes.into_vec(move out)
+    }
+    if chunk.len == 0 { return [] }
+    s.pending.push_bytes(chunk)
+    let view = s.pending.view_of()
+    let cut = compute_byte_hold_back_cut(view, s.secrets)
+    if cut == 0 { return [] }
+    let emitted = redact_bytes_secrets(view[0..cut], s.secrets)
+    s.pending.consume(cut)
+    emitted
+}
+
+pub fn ByteStreamScrubber.finish(mut s: ByteStreamScrubber) -> Vec<u8> {
+    if s.pending.is_empty() { return [] }
+    let emitted = redact_bytes_secrets(s.pending.view_of(), s.secrets)
+    s.pending.clear()
+    emitted
+}

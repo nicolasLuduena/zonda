@@ -1,0 +1,362 @@
+namespace zonda.redact
+
+// ---- Core single-pass redaction & offset remapping ----
+
+test "scrub_string_secrets is single pass and never corrupts REDACTED_VALUE" {
+    let secrets: Vec<str> = ["super-secret-token", "ED", "ACT", "E", "REDACTED"]
+    let text = "header=super-secret-token tail=ED-ok"
+    scrub_string_secrets(mut text, secrets)
+    assert text == "header=[REDACTED] tail=[REDACTED]-ok"
+}
+
+test "redact_string_secrets is case sensitive" {
+    let secrets: Vec<str> = ["SecretToken1234"]
+    let text = "secretToken1234 SECRETTOKEN1234 SecretToken1234"
+    scrub_string_secrets(mut text, secrets)
+    assert text == "secretToken1234 SECRETTOKEN1234 [REDACTED]"
+}
+
+test "redact_string_secrets prefers earliest match then longest match at same position" {
+    let secrets: Vec<str> = ["abcd", "abcdefgh", "defg"]
+    let text = "0 abcdefgh 1 abcd 2 defg"
+    scrub_string_secrets(mut text, secrets)
+    assert text == "0 [REDACTED] 1 [REDACTED] 2 [REDACTED]"
+}
+
+test "merge_secret_lists drops empty strings sorts longest first and deduplicates" {
+    let merged = merge_secret_lists(["", "short", "alpha-1234", "short"], ["beta-5678", "", "alpha-1234", "longest-secret-value"])
+    assert merged == ["longest-secret-value", "alpha-1234", "beta-5678", "short"]
+}
+
+test "offset_after_redaction preserves boundaries and keeps marker whole" {
+    let long_sec = "zonda-test-171-long-literal-secret-0123456789"
+    let short_sec = "k9Zq7"
+    let text = "Using $long_sec now ✓. Then $short_sec and $long_sec."
+    let orig_len = text.len()
+    let pos_long1 = text.find(long_sec)?
+    let pos_short = text.find(short_sec)?
+    let pos_long2 = text.find_from(long_sec, pos_short)?
+
+    let redactions = redact_string_secrets(mut text, [long_sec.clone(), short_sec.clone()])
+    assert redactions.len() == 3
+    assert text == "Using [REDACTED] now ✓. Then [REDACTED] and [REDACTED]."
+
+    // Before first secret: unchanged
+    assert offset_after_redaction(redactions, 0) == 0
+    assert offset_after_redaction(redactions, pos_long1) == pos_long1
+    // Anywhere inside or at end of first secret: lands immediately after `[REDACTED]`
+    for inside in (pos_long1 + 1)..(pos_long1 + long_sec.len() + 1) {
+        assert offset_after_redaction(redactions, inside) == pos_long1 + REDACTED_VALUE.len()
+    }
+    // Text between first and second secret shifts cleanly
+    let between_orig = pos_long1 + long_sec.len() + 5
+    let between_new = offset_after_redaction(redactions, between_orig)
+    assert text[between_new..between_new + 5] == "✓. "
+    // Right before short secret lands right before second `[REDACTED]`
+    let short_new = offset_after_redaction(redactions, pos_short)
+    assert text[short_new..short_new + REDACTED_VALUE.len()] == REDACTED_VALUE
+    // End of original text lands at end of redacted text
+    assert offset_after_redaction(redactions, orig_len) == text.len()
+    // Right before second long secret lands right before third `[REDACTED]`
+    let long2_new = offset_after_redaction(redactions, pos_long2)
+    assert text[long2_new..long2_new + REDACTED_VALUE.len()] == REDACTED_VALUE
+}
+
+// ---- Checkpoint hold_back_partial_secret (exact Rust parity) ----
+
+test "only what may become a secret is held back" {
+    let secrets: Vec<str> = ["token-abcd", "abcd-more-of-it", "k9"]
+    let cases: Vec<(str, str)> = [
+        ("The token-ab", "The "),
+        // Half of a short secret counts, the first letters of a long one do not.
+        ("Press k", "Press "),
+        ("Not yet abc", "Not yet abc"),
+        ("The token-abx", "The token-abx"),
+        // The whole of one secret and the start of the next.
+        ("The token-abcd", "The "),
+        ("é", "é"),
+    ]
+    for pair in cases {
+        let held = pair.0.clone()
+        hold_back_partial_secret(mut held, secrets)
+        assert held == pair.1
+    }
+}
+
+test "hold_back_partial_secret handles multibyte utf8 prefixes safely" {
+    let secrets: Vec<str> = ["🔑secret-key", "éééé-token"]
+    // 4-byte emoji `🔑` is >= MIN_PARTIAL_SECRET_BYTES (4), so it is held back cleanly
+    let s1 = "prefix 🔑"
+    hold_back_partial_secret(mut s1, secrets)
+    assert s1 == "prefix "
+
+    // Two 2-byte `é` chars = 4 bytes >= 4, held back without trapping on mid-char indices
+    let s2 = "hola éé"
+    hold_back_partial_secret(mut s2, secrets)
+    assert s2 == "hola "
+
+    // Single 2-byte `é` is < 4 bytes for a 14-byte secret, left intact
+    let s3 = "hola é"
+    hold_back_partial_secret(mut s3, secrets)
+    assert s3 == "hola é"
+}
+
+// ---- Exhaustive split-boundary tests (CRITICAL INVARIANT) ----
+
+priv fn stream_chunks(chunks: Vec<str>, secrets: Vec<str>) -> str {
+    let scrubber = StreamScrubber.new(secrets)
+    let out = ""
+    for chunk in chunks {
+        out.push(scrubber.push(chunk))
+    }
+    out.push(scrubber.finish())
+    out
+}
+
+priv fn byte_stream_chunks(chunks: Vec<Vec<u8>>, secrets: Vec<str>) -> Vec<u8> {
+    let scrubber = ByteStreamScrubber.new(secrets)
+    let out = std.bytes.Bytes.new()
+    for chunk in chunks {
+        out.push_bytes(scrubber.push(chunk))
+    }
+    out.push_bytes(scrubber.finish())
+    std.bytes.Bytes.into_vec(move out)
+}
+
+test "stream scrubber catches secret split across EVERY possible 2-chunk UTF-8 boundary" {
+    let secret = "sk-live-secret-9876543210"
+    let full = "before $secret after"
+    let secrets: Vec<str> = [secret.clone()]
+
+    for split in 0..(full.len() + 1) {
+        if !full.is_char_boundary(split) { continue }
+        let c1 = "${full[0..split]}"
+        let c2 = "${full[split..full.len()]}"
+        let result = stream_chunks([c1, c2], secrets)
+        assert !result.contains(secret)
+        assert result == "before [REDACTED] after"
+    }
+}
+
+test "stream scrubber catches secret split across EVERY possible 3-chunk boundary" {
+    let secret = "tok-01234567"
+    let full = "A $secret Z"
+    let secrets: Vec<str> = [secret.clone()]
+
+    for s1 in 0..(full.len() + 1) {
+        for s2 in s1..(full.len() + 1) {
+            let c1 = "${full[0..s1]}"
+            let c2 = "${full[s1..s2]}"
+            let c3 = "${full[s2..full.len()]}"
+            let result = stream_chunks([c1, c2, c3], secrets)
+            assert !result.contains(secret)
+            assert result == "A [REDACTED] Z"
+        }
+    }
+}
+
+test "stream scrubber catches multi-byte UTF-8 secret at every char boundary and raw byte boundary" {
+    let secret = "🔑café-✓-βγδ"
+    let full = "hola «$secret» fin"
+    let secrets: Vec<str> = [secret.clone()]
+
+    // Every UTF-8 char boundary via StreamScrubber (2 chunks)
+    for split in 0..(full.len() + 1) {
+        if !full.is_char_boundary(split) { continue }
+        let c1 = "${full[0..split]}"
+        let c2 = "${full[split..full.len()]}"
+        let result = stream_chunks([c1, c2], secrets)
+        assert !result.contains(secret)
+        assert result == "hola «[REDACTED]» fin"
+    }
+
+    // Every SINGLE raw byte boundary (including mid-codepoint splits inside 2/3/4-byte UTF-8!)
+    let raw = std.bytes.of_str(full)
+    let expected = std.bytes.of_str("hola «[REDACTED]» fin")
+    for split in 0..(raw.len() + 1) {
+        let b1 = raw.slice(0, split)
+        let b2 = raw.slice(split, raw.len())
+        let result = byte_stream_chunks([b1, b2], secrets)
+        assert result == expected
+    }
+}
+
+test "stream scrubber handles overlapping secrets across EVERY 2-chunk and 3-chunk split" {
+    let secrets: Vec<str> = [
+        "token-abcd",
+        "abcd-more-of-it",
+        "super-secret",
+        "super-secret-extended",
+    ]
+    let inputs: Vec<str> = [
+        "x token-abcd-more-of-it y",
+        "x token-abcd y",
+        "x abcd-more-of-it y",
+        "x super-secret-extended y",
+        "x super-secret y",
+    ]
+    for full in inputs {
+        // Every 2-chunk split
+        for split in 0..(full.len() + 1) {
+            let result = stream_chunks(["${full[0..split]}", "${full[split..full.len()]}"], secrets)
+            for s in secrets {
+                assert !result.contains(s)
+            }
+            assert result.contains(REDACTED_VALUE)
+        }
+        // Single-character streaming (worst-case N-chunk split)
+        let chars: Vec<str> = []
+        for i in 0..full.len() {
+            chars.push("${full[i..i + 1]}")
+        }
+        let single_char_out = stream_chunks(chars, secrets)
+        for s in secrets {
+            assert !single_char_out.contains(s)
+        }
+        assert single_char_out.contains(REDACTED_VALUE)
+    }
+}
+
+test "stream scrubber handles chained overlapping secrets across every split" {
+    let secrets: Vec<str> = ["abcd", "bcde", "cdef", "defg"]
+    let full = "pre abcdefg post"
+    for split in 0..(full.len() + 1) {
+        let result = stream_chunks(["${full[0..split]}", "${full[split..full.len()]}"], secrets)
+        for s in secrets {
+            assert !result.contains(s)
+        }
+    }
+}
+
+test "stream scrubber catches JSON-escaped secret split across EVERY boundary" {
+    let secret = "my\"secret\\line\nval"
+    let escaped = "my\\\"secret\\\\line\\nval"
+    let full = "{\"token\":\"$escaped\"}"
+    let secrets: Vec<str> = [secret.clone()]
+
+    for split in 0..(full.len() + 1) {
+        let result = stream_chunks(["${full[0..split]}", "${full[split..full.len()]}"], secrets)
+        assert !result.contains(secret)
+        assert !result.contains(escaped)
+        assert result == "{\"token\":\"[REDACTED]\"}"
+    }
+}
+
+test "stream scrubber emits non-matching text promptly without leaking buffered tail" {
+    let scrubber = StreamScrubber.new(["alpha-secret-999"])
+    // "hello " has no prefix of "alpha-secret-999" -> emitted immediately
+    assert scrubber.push("hello ") == "hello "
+    assert scrubber.buffered_len() == 0
+    // "a" is a 1-byte prefix of "alpha-secret-999" -> held back!
+    assert scrubber.push("a") == ""
+    assert scrubber.buffered_len() == 1
+    // "b" breaks the prefix -> "ab" emitted immediately
+    assert scrubber.push("b") == "ab"
+    assert scrubber.buffered_len() == 0
+    // Split secret arrives across two chunks
+    assert scrubber.push("alpha-sec") == ""
+    assert scrubber.push("ret-999!") == "[REDACTED]!"
+    assert scrubber.finish() == ""
+}
+
+// ---- JSON value scrubbing ----
+
+test "scrub_json_value_secrets redacts object keys nested arrays and JSON-escaped values" {
+    let secrets: Vec<str> = ["tok-999", "my\"quote\\val"]
+    let raw = "{\"key-tok-999\":[\"ok\",\"bearer tok-999\",\"x my\\\"quote\\\\val y\",123,true,null],\"nested\":{\"tok-999\":\"clean\",\"esc\":\"\\u0074ok-999\"}}"
+    let val = std.json.Value.parse(raw)?
+    scrub_json_value_secrets(mut val, secrets)
+    let encoded = val.encode()
+    assert !encoded.contains("tok-999")
+    assert !encoded.contains("my\\\"quote\\\\val")
+    assert val.get_view("key-[REDACTED]").is_some()
+    let .Some(nested) = val.get_view("nested") else { assert false; return }
+    assert nested.get_view("[REDACTED]").is_some()
+    let .Some(esc_v) = nested.get_view("esc") else { assert false; return }
+    assert esc_v.as_str() == .Some("[REDACTED]")
+}
+
+test "hold_back_json_value_secrets holds back partial secrets in keys and values" {
+    let secrets: Vec<str> = ["secret-token-1234"]
+    let val = std.json.Value.parse("{\"k-secret-tok\":\"hello secret-tok\"}")?
+    hold_back_json_value_secrets(mut val, secrets)
+    assert val.get_view("k-").is_some()
+    let .Some(v) = val.get_view("k-") else { assert false; return }
+    assert v.as_str() == .Some("hello ")
+}
+
+// ---- Performance sanity check (linear scaling) ----
+
+test "scrub_string_secrets handles large repeated input with many secrets cleanly" {
+    let secrets: Vec<str> = []
+    for i in 0..48u64 {
+        secrets.push("absent-secret-token-$i-xxxxxxxx")
+    }
+    secrets.push("secret-alpha-1234")
+    secrets.push("secret-alpha-1234-extended")
+    secrets.push("secret-beta-5678")
+
+    let chunk = "prefix secret-alpha-1234-extended mid secret-alpha-1234 tail secret-beta-5678\n"
+    let expected_chunk = "prefix [REDACTED] mid [REDACTED] tail [REDACTED]\n"
+    let text = chunk.repeat(400)
+    let expected = expected_chunk.repeat(400)
+    scrub_string_secrets(mut text, secrets)
+    assert text == expected
+}
+
+// ---- Turn-level redaction & unfinished checkpoint hold-back ----
+
+test "scrub_turn_secrets redacts text thoughts errors steps and aligns offsets" {
+    let secret = "api-secret-xyz"
+    let secrets: Vec<str> = [secret.clone()]
+    let turn = ScrubTurn {
+        assistant_text: "echo api-secret-xyz after",
+        thought_text: .Some("thinking api-secret-xyz"),
+        error: .Some("failed with api-secret-xyz"),
+        steps: [
+            ScrubToolStep {
+                tool_call_id: "call-api-secret-xyz",
+                title: "title api-secret-xyz",
+                kind: .Some("kind-api-secret-xyz"),
+                raw_input: .Some(std.json.Value.parse("{\"api-secret-xyz\":\"api-secret-xyz\"}")?),
+                raw_output: .Some(std.json.Value.parse("{\"out\":\"api-secret-xyz\"}")?),
+                text_offset: .Some(10),
+            },
+        ],
+    }
+    scrub_turn_secrets(mut turn, secrets)
+    assert turn.assistant_text == "echo [REDACTED] after"
+    assert turn.thought_text == .Some("thinking [REDACTED]")
+    assert turn.error == .Some("failed with [REDACTED]")
+    assert turn.steps[0].tool_call_id == "call-[REDACTED]"
+    assert turn.steps[0].title == "title [REDACTED]"
+    assert turn.steps[0].kind == .Some("kind-[REDACTED]")
+    assert turn.steps[0].text_offset == .Some(15)
+    let .Some(in_val) = turn.steps[0].raw_input else { assert false; return }
+    assert !in_val.encode().contains(secret)
+    let .Some(out_val) = turn.steps[0].raw_output else { assert false; return }
+    assert !out_val.encode().contains(secret)
+}
+
+test "scrub_unfinished_turn_secrets holds back partial secrets and clamps step offsets" {
+    let secrets: Vec<str> = ["zonda-secret-token-9999"]
+    let turn = ScrubTurn {
+        assistant_text: "before zonda-secret-token-9999 and zonda-sec",
+        thought_text: .Some("thought zonda-sec"),
+        steps: [
+            ScrubToolStep {
+                tool_call_id: "step-zonda-sec",
+                title: "curl zonda-sec",
+                raw_input: .Some(std.json.Value.parse("{\"k\":\"v zonda-sec\"}")?),
+                text_offset: .Some(42),
+            },
+        ],
+    }
+    scrub_unfinished_turn_secrets(mut turn, secrets)
+    assert turn.assistant_text == "before [REDACTED] and "
+    assert turn.thought_text == .Some("thought ")
+    assert turn.steps[0].text_offset == .Some(turn.assistant_text.len())
+    assert turn.steps[0].title == "curl "
+    let .Some(in_val) = turn.steps[0].raw_input else { assert false; return }
+    assert in_val.get_view("k") is .Some(kv) && kv.as_str() == .Some("v ")
+}

@@ -1,0 +1,167 @@
+/// Route table and HTTP handler for the stateless Blood-owned chat settings endpoints
+/// (`/v1/chats/agent-status` and `/v1/chats/agent-install`).
+///
+/// Stateful chat routes (`/v1/chats/config`, `/v1/chats/permission`, `/v1/chats/start`,
+/// `/v1/chats/prompt`, etc.) stay on `.Rust` until S5 moves live chat turns into Blood so
+/// live ACP sessions and WebSocket broadcasts remain unified.
+namespace zondad
+
+pub fn chat_settings() -> Group {
+    Group {
+        name: "chat_settings",
+        paths: ["/v1/chats/agent-status", "/v1/chats/agent-install"],
+        reads: ["/v1/chats/agent-status"],
+    }
+}
+
+/// Stateful chat settings routes (`/v1/chats/config`, `/v1/chats/permission`).
+/// Stays `.Rust` in [[routes]] until S5 unifies live ACP sessions in Blood, then flips to `.Blood`.
+pub fn chat_session_settings() -> Group {
+    Group {
+        name: "chat_session_settings",
+        paths: ["/v1/chats/config", "/v1/chats/permission"],
+    }
+}
+
+/// Validates and canonicalizes `project_dir` the same way Rust's `AppState::get_or_open_session`
+/// does: rejects traversal, resolves symlinks, verifies `zonda.json` loads cleanly.
+priv fn validate_chat_project_dir(raw_project_dir: str) -> Result<str, Reply> needs { std.sys.Fs } {
+    let loaded = try {
+        let _ = zonda.doc.load_project_dir(raw_project_dir)?
+        zonda.doc.canonicalize_existing(raw_project_dir)?
+    }
+    match loaded {
+        .Ok(canonical) => .Ok(canonical),
+        .Err(err) => .Err(doc_error_reply(err)),
+    }
+}
+
+/// Maps `zonda.doc.DocError` to the exact HTTP status codes used by Rust `ApiError::into_response`.
+priv fn doc_error_reply(err: zonda.doc.DocError) -> Reply {
+    let status: u16 = match err {
+        .FileTooLarge { .. } => 413,
+        .Io { kind, .. } if kind == "NotFound" => 404,
+        _ => 400,
+    }
+    Reply.error(status, err.message())
+}
+
+/// Maps `zonda.acp.AcpError` to the exact HTTP status codes used by Rust `ApiError::into_response`.
+priv fn acp_error_reply(err: zonda.acp.AcpError) -> Reply {
+    let status: u16 = match err {
+        .FileTooLarge { .. } | .MessageTooLarge { .. } => 413,
+        .ThreadNotFound { .. } | .HostNotFound { .. } | .UnknownPermissionRequest { .. } | .ExternalMcpNotFound { .. } => 404,
+        .Io { kind, .. } if kind == "NotFound" => 404,
+        .TurnInProgress => 409,
+        .Protocol { .. } | .RpcError { .. } | .SessionClosed | .AgentExited { .. } | .MockBinaryNotFound | .RandomFailure { .. } | .Io { .. } => 500,
+        _ => 400,
+    }
+    Reply.error(status, err.message())
+}
+
+priv fn settings_config_from_facts(facts: Facts) -> ChatSettingsConfig {
+    let cfg = ChatSettingsConfig.new()
+    if facts.config_dir is .Some(dir) {
+        cfg = cfg.with_config_dir(dir)
+    }
+    if facts.agents_dir is .Some(dir) {
+        cfg = cfg.with_agents_dir(dir)
+    }
+    cfg
+}
+
+/// Answers requests routed to the `.Blood` `chat_settings` group.
+pub fn answer_chat_settings(
+    request: Request,
+    facts: Facts,
+    install_lock: std.sync.Channel<()>,
+) -> Reply needs { std.sys.Clock, std.sys.Env, std.sys.Fs, std.sys.Process } {
+    if !(request.method is .Post) {
+        return Reply.error(405, "method not allowed")
+    }
+    let cfg = settings_config_from_facts(facts)
+    match request.path {
+        "/v1/chats/agent-status" => {
+            let parsed = try ChatAgentStatusRequest.decode_bytes(request.body.view_of())
+            let req = match parsed {
+                .Ok(r) => r,
+                .Err(e) => return Reply.error(400, e.message),
+            }
+            let canonical = match validate_chat_project_dir(req.project_dir) {
+                .Ok(dir) => dir,
+                .Err(reply) => return reply,
+            }
+            let resp = chat_agent_status(cfg, canonical, req)
+            Reply { status: 200, body: resp.encode_json() }
+        },
+        "/v1/chats/agent-install" => {
+            let parsed = try ChatAgentInstallRequest.decode_bytes(request.body.view_of())
+            let req = match parsed {
+                .Ok(r) => r,
+                .Err(e) => return Reply.error(400, e.message),
+            }
+            let canonical = match validate_chat_project_dir(req.project_dir) {
+                .Ok(dir) => dir,
+                .Err(reply) => return reply,
+            }
+            // Serialize installs one at a time so concurrent requests never race for staging folders.
+            let got_lock = try install_lock.recv()
+            let acquired = got_lock.is_ok()
+            defer { if acquired { let _ = install_lock.send(()) } }
+            let resp = chat_install_agent(cfg, canonical, req)
+            Reply { status: 200, body: resp.encode_json() }
+        },
+        _ => Reply.error(404, "not found"),
+    }
+}
+
+/// Answers requests for `chat_session_settings` (`/v1/chats/config`, `/v1/chats/permission`).
+/// Currently `chat_session_settings` stays `.Rust` in [[routes]] until S5 unifies live ACP
+/// sessions in Blood; when S5 flips that line to `.Blood`, this handler plugs into S5's live
+/// session map.
+pub fn answer_chat_session_settings(
+    request: Request,
+    facts: Facts,
+) -> Reply needs { std.sys.Clock, std.sys.Env, std.sys.Fs, std.sys.Process } {
+    if !(request.method is .Post) {
+        return Reply.error(405, "method not allowed")
+    }
+    let cfg = settings_config_from_facts(facts)
+    match request.path {
+        "/v1/chats/config" => {
+            let parsed = try ChatSetConfigRequest.decode_bytes(request.body.view_of())
+            let req = match parsed {
+                .Ok(r) => r,
+                .Err(e) => return Reply.error(400, e.message),
+            }
+            let canonical = match validate_chat_project_dir(req.project_dir) {
+                .Ok(dir) => dir,
+                .Err(reply) => return reply,
+            }
+            let res = try chat_set_config_stateless(cfg, canonical, req)
+            match res {
+                .Ok(outcome) => Reply { status: 200, body: outcome.response.encode_json() },
+                .Err(err) => acp_error_reply(err),
+            }
+        },
+        "/v1/chats/permission" => {
+            let parsed = try ChatPermissionAnswerRequest.decode_bytes(request.body.view_of())
+            let req = match parsed {
+                .Ok(r) => r,
+                .Err(e) => return Reply.error(400, e.message),
+            }
+            let canonical = match validate_chat_project_dir(req.project_dir) {
+                .Ok(dir) => dir,
+                .Err(reply) => return reply,
+            }
+            let slot = SessionSlot.empty()
+            defer slot.close()
+            let res = try chat_answer_permission(canonical, req, mut slot, [])
+            match res {
+                .Ok(resp) => Reply { status: 200, body: resp.encode_json() },
+                .Err(err) => acp_error_reply(err),
+            }
+        },
+        _ => Reply.error(404, "not found"),
+    }
+}

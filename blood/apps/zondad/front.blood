@@ -38,10 +38,12 @@ enum Job {
     /// Where `path` really is, so that two names of a project share a queue and a feed.
     Resolve { who: u64, path: str },
     Answer { who: u64, group: str, request: Request, facts: Facts },
+    RefreshSecrets { config_dir: Option<str> },
 }
 enum Done {
     Resolved { who: u64, path: str },
     Answered { who: u64, reply: Reply },
+    Secrets { secrets: Vec<str> },
 }
 
 /// Where a client's one request is.
@@ -86,6 +88,8 @@ struct Client {
     agent: str = "",
     /// The project whose queue this request is in, or `""`.
     project: str = "",
+    /// Whether finishing this request should refresh `Front.user_secrets` from disk.
+    refreshes_secrets: bool = false,
     up: Upstream = Upstream {},
     /// While `Listening`: its feed, and the next event it gets.
     feed: u64 = 0,
@@ -99,6 +103,10 @@ struct Front {
     gate: Gate,
     lines: Vec<Line>,
     pid: u32,
+    config_dir: Option<str>,
+    agents_dir: Option<str>,
+    /// Cached scrubbable user secrets from `<config_dir>/secrets.json` for live WS redaction.
+    user_secrets: Vec<str>,
     /// The Rust daemon's port and token.
     port: u16,
     token: str,
@@ -393,10 +401,25 @@ fn Front.dispatch(mut f: Front, i: u64, move request: Request) needs { std.sys.N
         .Left_out => f.answer(i, Reply.error(501, "${f.lines[n].group.feature} is not supported in this version")),
         .Blood => {
             if group == "events" { f.subscribe(i, move request); return }
-            f.jobs.push(Job.Answer { who: f.name(i), group, request: move request, facts: Facts { pid: f.pid, stopping: f.stopping } })
+            f.jobs.push(Job.Answer {
+                who: f.name(i),
+                group,
+                request: move request,
+                facts: Facts {
+                    pid: f.pid,
+                    stopping: f.stopping,
+                    config_dir: f.config_dir.clone(),
+                    agents_dir: f.agents_dir.clone(),
+                },
+            })
         }
         .Rust => {
-            let project = if f.lines[n].group.writes(request.method, request.path) { project_of(request.body.view_of()) } else { "" }
+            let path = request.path.clone()
+            let project = if f.lines[n].group.writes(request.method, path) { project_of(request.body.view_of()) } else { "" }
+            f.clients[i].refreshes_secrets = path == "/v1/secrets/set" || path == "/v1/secrets/delete"
+            if path == "/v1/chats/prompt" || path == "/v1/chats/start" {
+                f.jobs.push(Job.RefreshSecrets { config_dir: f.config_dir.clone() })
+            }
             f.clients[i].request = .Some(move request)
             if project == "" { f.pass_on(i) } else { f.jobs.push(Job.Resolve { who: f.name(i), path: project }) }
         }
@@ -420,6 +443,9 @@ fn Front.finished(mut f: Front, move done: Done) needs { std.sys.Net, std.sys.Po
                 if f.turns.enter(path, who, .Rust) { f.pass_on(i) }
             }
             f.settle(i)
+        }
+        .Secrets { secrets } => {
+            f.user_secrets = secrets
         }
     }
 }
@@ -501,7 +527,12 @@ fn Front.read_upstream(mut f: Front, i: u64) needs { std.sys.Net, std.sys.Poll }
             .Blocked => return,
             .Ended | .Failed => {
                 let answered = f.clients[i].up.answered
+                let refresh = f.clients[i].refreshes_secrets
+                f.clients[i].refreshes_secrets = false
                 f.close_upstream(i)
+                if refresh {
+                    f.jobs.push(Job.RefreshSecrets { config_dir: f.config_dir.clone() })
+                }
                 if !answered { f.unreachable(i); return }
                 f.end_turn(i)
                 f.leave(i)

@@ -1,0 +1,591 @@
+/// Wire protocol types and strict JSON codecs for S5b chat agent status, managed installs,
+/// session configuration switching, permission answers, and turn redaction, matching
+/// `crates/zondad/src/protocol.rs` and `crates/zonda-acp/src/store.rs`.
+namespace zondad
+
+/// Whether an agent can be reached right now, as found by launching it and completing the
+/// same handshake a prompt would.
+@derive(Copy, Eq, Show, std.Json)
+@std.Json(rename_all: "snake_case")
+pub enum ChatAgentState {
+    Ready
+    NotInstalled
+    Failed
+    NpmMissing
+    InstallFailed
+}
+
+/// Request payload for `POST /v1/chats/agent-status`.
+@derive(Eq, Show)
+pub struct ChatAgentStatusRequest {
+    pub project_dir: str
+    pub profile: zonda.acp.AgentProfileKind
+    pub program: Option<str> = .None
+    pub args: Option<Vec<str>> = .None
+}
+
+/// Request payload for `POST /v1/chats/agent-install`.
+@derive(Eq, Show)
+pub struct ChatAgentInstallRequest {
+    pub project_dir: str
+    pub profile: zonda.acp.AgentProfileKind
+}
+
+/// Response returned by `POST /v1/chats/agent-status` and `POST /v1/chats/agent-install`.
+@derive(Eq, Show)
+pub struct ChatAgentStatusResponse {
+    pub project_dir: str
+    pub profile: zonda.acp.AgentProfileKind
+    pub state: ChatAgentState
+    pub program: str
+    pub package: Option<str> = .None
+    pub agent_name: Option<str> = .None
+    pub agent_version: Option<str> = .None
+    pub detail: Option<str> = .None
+    pub session_config: Option<zonda.acp.SessionConfigState> = .None
+    pub prompt_capabilities: Option<zonda.acp.PromptCapabilities> = .None
+}
+
+/// Persisted per-thread composer preferences for model, effort, mode, and fallback permissions.
+@derive(Eq, Show)
+pub struct ChatThreadPreferences {
+    pub model_id: Option<str> = .None
+    pub effort_id: Option<str> = .None
+    pub mode_id: Option<str> = .None
+    pub fallback_permission_policy: zonda.acp.FallbackPermissionPolicy = .Ask
+}
+
+fn ChatThreadPreferences.default() -> ChatThreadPreferences { ChatThreadPreferences {} }
+
+fn ChatThreadPreferences.is_default(p: ChatThreadPreferences) -> bool {
+    p.model_id.is_none()
+        && p.effort_id.is_none()
+        && p.mode_id.is_none()
+        && p.fallback_permission_policy is .Ask
+}
+
+/// Request payload for `POST /v1/chats/config`.
+@derive(Eq, Show)
+pub struct ChatSetConfigRequest {
+    pub project_dir: str
+    pub thread_id: str
+    pub config_id: Option<str> = .None
+    pub value: Option<str> = .None
+    pub fallback_permission_policy: Option<zonda.acp.FallbackPermissionPolicy> = .None
+    pub profile: Option<zonda.acp.AgentProfileKind> = .None
+    pub program: Option<str> = .None
+    pub args: Option<Vec<str>> = .None
+}
+
+/// Response returned by `POST /v1/chats/config`.
+@derive(Eq, Show)
+pub struct ChatSetConfigResponse {
+    pub project_dir: str
+    pub thread_id: str
+    pub session_config: zonda.acp.SessionConfigState
+    pub preferences: ChatThreadPreferences
+    pub prompt_capabilities: zonda.acp.PromptCapabilities
+}
+
+/// Request payload for `POST /v1/chats/permission`.
+@derive(Eq, Show)
+pub struct ChatPermissionAnswerRequest {
+    pub project_dir: str
+    pub thread_id: str
+    pub request_id: str
+    pub option_id: Option<str> = .None
+}
+
+/// Response returned by `POST /v1/chats/permission`.
+@derive(Eq, Show)
+pub struct ChatPermissionAnswerResponse {
+    pub project_dir: str
+    pub thread_id: str
+    pub request_id: str
+    pub answered: bool
+}
+
+/// WebSocket event payload broadcast after `POST /v1/chats/config` or agent config updates.
+@derive(Eq, Show)
+pub struct ChatSessionConfigUpdatedEvent {
+    pub project_dir: str
+    pub thread_id: str
+    pub session_config: zonda.acp.SessionConfigState
+    pub preferences: ChatThreadPreferences
+    pub prompt_capabilities: zonda.acp.PromptCapabilities
+}
+
+/// WebSocket event payload broadcast when an agent asks for permission.
+@derive(Eq, Show)
+pub struct PermissionRequestEvent {
+    pub project_dir: str
+    pub thread_id: str
+    pub turn_id: str
+    pub request: zonda.acp.PermissionRequest
+}
+
+// ---- Thread ID validation (exact match with `crates/zonda-acp/src/store.rs`) ----
+
+priv fn is_ascii_alnum(b: u8) -> bool {
+    (b >= 'a' && b <= 'z') || (b >= 'A' && b <= 'Z') || (b >= '0' && b <= '9')
+}
+
+fn validate_thread_id(thread_id: str) fails { zonda.acp.AcpError } {
+    if thread_id.is_empty() {
+        fail zonda.acp.AcpError.InvalidThreadId {
+            thread_id: thread_id.clone(),
+            reason: "thread ID cannot be empty",
+        }
+    }
+    if thread_id.len() > zonda.acp.DEFAULT_MAX_THREAD_ID_BYTES {
+        fail zonda.acp.AcpError.InvalidThreadId {
+            thread_id: thread_id.clone(),
+            reason: "thread ID exceeds maximum allowed length (64 bytes)",
+        }
+    }
+    for i in 0..thread_id.len() {
+        if thread_id.byte(i) == 0u8 {
+            fail zonda.acp.AcpError.InvalidThreadId {
+                thread_id: thread_id.clone(),
+                reason: "thread ID cannot contain NUL bytes",
+            }
+        }
+    }
+    if thread_id.contains("/") || thread_id.contains("\\") || thread_id.contains("..") {
+        fail zonda.acp.AcpError.InvalidThreadId {
+            thread_id: thread_id.clone(),
+            reason: "thread ID cannot contain path separators or traversal segments",
+        }
+    }
+    let first = thread_id.byte(0)
+    if !is_ascii_alnum(first) {
+        fail zonda.acp.AcpError.InvalidThreadId {
+            thread_id: thread_id.clone(),
+            reason: "thread ID must start with an ASCII letter or digit",
+        }
+    }
+    for i in 1..thread_id.len() {
+        let b = thread_id.byte(i)
+        if !is_ascii_alnum(b) && b != '-' && b != '_' {
+            fail zonda.acp.AcpError.InvalidThreadId {
+                thread_id: thread_id.clone(),
+                reason: "thread ID may contain only ASCII letters, digits, '-' and '_'",
+            }
+        }
+    }
+}
+
+// ---- Strict JSON decoding helpers (matching `#[serde(deny_unknown_fields)]`) ----
+
+priv fn parse_json_object(body: [u8]) -> std.json.Value fails { Failure } {
+    if !zonda.redact.json_depth_within(body, zonda.acp.DEFAULT_MAX_ACP_JSON_DEPTH) {
+        fail Failure { message: "JSON nesting depth exceeds maximum allowed (${zonda.acp.DEFAULT_MAX_ACP_JSON_DEPTH})" }
+    }
+    let text = std.text.from_utf8_slice(body) ?? fail Failure { message: "invalid UTF-8 in JSON payload" }
+    let val = std.json.Value.parse(text) ?? fail Failure { message: "malformed JSON payload" }
+    if !val.is_object() {
+        fail Failure { message: "malformed JSON payload: expected JSON object" }
+    }
+    val
+}
+
+priv fn parse_profile_kind_value(v: std.json.Value) -> zonda.acp.AgentProfileKind fails { Failure } {
+    let .Some(s) = v.as_str() else {
+        fail Failure { message: "malformed JSON payload: expected string for `profile`" }
+    }
+    let parsed = try zonda.acp.AgentProfileKind.parse(s)
+    match parsed {
+        .Ok(kind) => kind,
+        .Err(_) => fail Failure { message: "malformed JSON payload: unknown profile `$s`" },
+    }
+}
+
+priv fn parse_opt_str_value(field: str, v: std.json.Value) -> Option<str> fails { Failure } {
+    if v.is_null() { return .None }
+    let .Some(s) = v.as_str() else {
+        fail Failure { message: "malformed JSON payload: expected string for `$field`" }
+    }
+    .Some(s)
+}
+
+priv fn parse_opt_str_vec_value(field: str, v: std.json.Value) -> Option<Vec<str>> fails { Failure } {
+    if v.is_null() { return .None }
+    match v {
+        .List { items } => {
+            let out: Vec<str> = Vec.with_capacity(items.len())
+            for i in 0..items.len() {
+                let .Some(s) = items[i].as_str() else {
+                    fail Failure { message: "malformed JSON payload: expected string array for `$field`" }
+                }
+                out.push(s)
+            }
+            .Some(out)
+        },
+        _ => fail Failure { message: "malformed JSON payload: expected array for `$field`" },
+    }
+}
+
+pub fn ChatAgentStatusRequest.decode_bytes(body: [u8]) -> ChatAgentStatusRequest fails { Failure } {
+    let obj = parse_json_object(body)?
+    let project_dir: Option<str> = .None
+    let profile: Option<zonda.acp.AgentProfileKind> = .None
+    let program: Option<str> = .None
+    let args: Option<Vec<str>> = .None
+    let seen_program = false
+    let seen_args = false
+    match obj {
+        .Object { keys, values } => {
+            let count = if keys.len() < values.len() { keys.len() } else { values.len() }
+            for i in 0..count {
+                match keys[i] {
+                    "project_dir" => {
+                        if project_dir.is_some() { fail Failure { message: "duplicate field `project_dir`" } }
+                        let .Some(s) = values[i].as_str() else {
+                            fail Failure { message: "expected string for `project_dir`" }
+                        }
+                        project_dir = .Some(s)
+                    },
+                    "profile" => {
+                        if profile.is_some() { fail Failure { message: "duplicate field `profile`" } }
+                        profile = .Some(parse_profile_kind_value(values[i])?)
+                    },
+                    "program" => {
+                        if seen_program { fail Failure { message: "duplicate field `program`" } }
+                        seen_program = true
+                        program = parse_opt_str_value("program", values[i])?
+                    },
+                    "args" => {
+                        if seen_args { fail Failure { message: "duplicate field `args`" } }
+                        seen_args = true
+                        args = parse_opt_str_vec_value("args", values[i])?
+                    },
+                    other => fail Failure { message: "unknown field `$other`" },
+                }
+            }
+        },
+        _ => fail Failure { message: "expected JSON object" },
+    }
+    let .Some(dir) = project_dir else { fail Failure { message: "missing field `project_dir`" } }
+    let .Some(prof) = profile else { fail Failure { message: "missing field `profile`" } }
+    ChatAgentStatusRequest { project_dir: dir, profile: prof, program, args }
+}
+
+pub fn ChatAgentInstallRequest.decode_bytes(body: [u8]) -> ChatAgentInstallRequest fails { Failure } {
+    let obj = parse_json_object(body)?
+    let project_dir: Option<str> = .None
+    let profile: Option<zonda.acp.AgentProfileKind> = .None
+    match obj {
+        .Object { keys, values } => {
+            let count = if keys.len() < values.len() { keys.len() } else { values.len() }
+            for i in 0..count {
+                match keys[i] {
+                    "project_dir" => {
+                        if project_dir.is_some() { fail Failure { message: "duplicate field `project_dir`" } }
+                        let .Some(s) = values[i].as_str() else {
+                            fail Failure { message: "expected string for `project_dir`" }
+                        }
+                        project_dir = .Some(s)
+                    },
+                    "profile" => {
+                        if profile.is_some() { fail Failure { message: "duplicate field `profile`" } }
+                        profile = .Some(parse_profile_kind_value(values[i])?)
+                    },
+                    other => fail Failure { message: "unknown field `$other`" },
+                }
+            }
+        },
+        _ => fail Failure { message: "expected JSON object" },
+    }
+    let .Some(dir) = project_dir else { fail Failure { message: "missing field `project_dir`" } }
+    let .Some(prof) = profile else { fail Failure { message: "missing field `profile`" } }
+    ChatAgentInstallRequest { project_dir: dir, profile: prof }
+}
+
+pub fn ChatSetConfigRequest.decode_bytes(body: [u8]) -> ChatSetConfigRequest fails { Failure } {
+    let obj = parse_json_object(body)?
+    let project_dir: Option<str> = .None
+    let thread_id: Option<str> = .None
+    let config_id: Option<str> = .None
+    let value: Option<str> = .None
+    let fallback_policy: Option<zonda.acp.FallbackPermissionPolicy> = .None
+    let profile: Option<zonda.acp.AgentProfileKind> = .None
+    let program: Option<str> = .None
+    let args: Option<Vec<str>> = .None
+    let seen_cfg = false
+    let seen_val = false
+    let seen_policy = false
+    let seen_profile = false
+    let seen_program = false
+    let seen_args = false
+    match obj {
+        .Object { keys, values } => {
+            let count = if keys.len() < values.len() { keys.len() } else { values.len() }
+            for i in 0..count {
+                match keys[i] {
+                    "project_dir" => {
+                        if project_dir.is_some() { fail Failure { message: "duplicate field `project_dir`" } }
+                        let .Some(s) = values[i].as_str() else {
+                            fail Failure { message: "expected string for `project_dir`" }
+                        }
+                        project_dir = .Some(s)
+                    },
+                    "thread_id" => {
+                        if thread_id.is_some() { fail Failure { message: "duplicate field `thread_id`" } }
+                        let .Some(s) = values[i].as_str() else {
+                            fail Failure { message: "expected string for `thread_id`" }
+                        }
+                        thread_id = .Some(s)
+                    },
+                    "config_id" => {
+                        if seen_cfg { fail Failure { message: "duplicate field `config_id`" } }
+                        seen_cfg = true
+                        config_id = parse_opt_str_value("config_id", values[i])?
+                    },
+                    "value" => {
+                        if seen_val { fail Failure { message: "duplicate field `value`" } }
+                        seen_val = true
+                        value = parse_opt_str_value("value", values[i])?
+                    },
+                    "fallback_permission_policy" => {
+                        if seen_policy { fail Failure { message: "duplicate field `fallback_permission_policy`" } }
+                        seen_policy = true
+                        if !values[i].is_null() {
+                            fallback_policy = .Some(zonda.acp.FallbackPermissionPolicy.decode_json_value(values[i]))
+                        }
+                    },
+                    "profile" => {
+                        if seen_profile { fail Failure { message: "duplicate field `profile`" } }
+                        seen_profile = true
+                        if !values[i].is_null() {
+                            profile = .Some(parse_profile_kind_value(values[i])?)
+                        }
+                    },
+                    "program" => {
+                        if seen_program { fail Failure { message: "duplicate field `program`" } }
+                        seen_program = true
+                        program = parse_opt_str_value("program", values[i])?
+                    },
+                    "args" => {
+                        if seen_args { fail Failure { message: "duplicate field `args`" } }
+                        seen_args = true
+                        args = parse_opt_str_vec_value("args", values[i])?
+                    },
+                    other => fail Failure { message: "unknown field `$other`" },
+                }
+            }
+        },
+        _ => fail Failure { message: "expected JSON object" },
+    }
+    let .Some(dir) = project_dir else { fail Failure { message: "missing field `project_dir`" } }
+    let .Some(tid) = thread_id else { fail Failure { message: "missing field `thread_id`" } }
+    ChatSetConfigRequest {
+        project_dir: dir,
+        thread_id: tid,
+        config_id,
+        value,
+        fallback_permission_policy: fallback_policy,
+        profile,
+        program,
+        args,
+    }
+}
+
+pub fn ChatPermissionAnswerRequest.decode_bytes(body: [u8]) -> ChatPermissionAnswerRequest fails { Failure } {
+    let obj = parse_json_object(body)?
+    let project_dir: Option<str> = .None
+    let thread_id: Option<str> = .None
+    let request_id: Option<str> = .None
+    let option_id: Option<str> = .None
+    let seen_option = false
+    match obj {
+        .Object { keys, values } => {
+            let count = if keys.len() < values.len() { keys.len() } else { values.len() }
+            for i in 0..count {
+                match keys[i] {
+                    "project_dir" => {
+                        if project_dir.is_some() { fail Failure { message: "duplicate field `project_dir`" } }
+                        let .Some(s) = values[i].as_str() else {
+                            fail Failure { message: "expected string for `project_dir`" }
+                        }
+                        project_dir = .Some(s)
+                    },
+                    "thread_id" => {
+                        if thread_id.is_some() { fail Failure { message: "duplicate field `thread_id`" } }
+                        let .Some(s) = values[i].as_str() else {
+                            fail Failure { message: "expected string for `thread_id`" }
+                        }
+                        thread_id = .Some(s)
+                    },
+                    "request_id" => {
+                        if request_id.is_some() { fail Failure { message: "duplicate field `request_id`" } }
+                        let .Some(s) = values[i].as_str() else {
+                            fail Failure { message: "expected string for `request_id`" }
+                        }
+                        request_id = .Some(s)
+                    },
+                    "option_id" => {
+                        if seen_option { fail Failure { message: "duplicate field `option_id`" } }
+                        seen_option = true
+                        option_id = parse_opt_str_value("option_id", values[i])?
+                    },
+                    other => fail Failure { message: "unknown field `$other`" },
+                }
+            }
+        },
+        _ => fail Failure { message: "expected JSON object" },
+    }
+    let .Some(dir) = project_dir else { fail Failure { message: "missing field `project_dir`" } }
+    let .Some(tid) = thread_id else { fail Failure { message: "missing field `thread_id`" } }
+    let .Some(rid) = request_id else { fail Failure { message: "missing field `request_id`" } }
+    ChatPermissionAnswerRequest { project_dir: dir, thread_id: tid, request_id: rid, option_id }
+}
+
+// ---- JSON encoders (matching Rust serde wire shapes byte-for-byte) ----
+
+fn ChatThreadPreferences.push_json(p: ChatThreadPreferences, mut out: std.bytes.Bytes) {
+    out.push_byte('{')
+    let need_comma = false
+    if p.model_id is .Some(m) {
+        out.push_str("\"model_id\":")
+        out.push_str(std.json.encode(m))
+        need_comma = true
+    }
+    if p.effort_id is .Some(e) {
+        if need_comma { out.push_byte(',') }
+        out.push_str("\"effort_id\":")
+        out.push_str(std.json.encode(e))
+        need_comma = true
+    }
+    if p.mode_id is .Some(m) {
+        if need_comma { out.push_byte(',') }
+        out.push_str("\"mode_id\":")
+        out.push_str(std.json.encode(m))
+        need_comma = true
+    }
+    if need_comma { out.push_byte(',') }
+    out.push_str("\"fallback_permission_policy\":")
+    out.push_str(p.fallback_permission_policy.encode_json())
+    out.push_byte('}')
+}
+
+fn ChatThreadPreferences.encode_json(p: ChatThreadPreferences) -> str {
+    let out = std.bytes.Bytes.new()
+    p.push_json(mut out)
+    out.into_str_lossy()
+}
+
+fn ChatThreadPreferences.from_json_value(v: std.json.Value) -> ChatThreadPreferences {
+    let prefs = ChatThreadPreferences.default()
+    if !v.is_object() { return prefs }
+    if v.get_view("model_id") is .Some(mv) {
+        prefs.model_id = mv.as_str()
+    }
+    if v.get_view("effort_id") is .Some(ev) {
+        prefs.effort_id = ev.as_str()
+    }
+    if v.get_view("mode_id") is .Some(mv) {
+        prefs.mode_id = mv.as_str()
+    }
+    if v.get_view("fallback_permission_policy") is .Some(pv) {
+        prefs.fallback_permission_policy = zonda.acp.FallbackPermissionPolicy.decode_json_value(pv)
+    }
+    prefs
+}
+
+pub fn ChatAgentStatusResponse.encode_json(r: ChatAgentStatusResponse) -> str {
+    let out = std.bytes.Bytes.new()
+    out.push_str("{\"project_dir\":")
+    out.push_str(std.json.encode(r.project_dir))
+    out.push_str(",\"profile\":")
+    out.push_str(r.profile.encode_json())
+    out.push_str(",\"state\":")
+    out.push_str(std.json.encode(r.state))
+    out.push_str(",\"program\":")
+    out.push_str(std.json.encode(r.program))
+    if r.package is .Some(pkg) {
+        out.push_str(",\"package\":")
+        out.push_str(std.json.encode(pkg))
+    }
+    if r.agent_name is .Some(name) {
+        out.push_str(",\"agent_name\":")
+        out.push_str(std.json.encode(name))
+    }
+    if r.agent_version is .Some(ver) {
+        out.push_str(",\"agent_version\":")
+        out.push_str(std.json.encode(ver))
+    }
+    if r.detail is .Some(detail) {
+        out.push_str(",\"detail\":")
+        out.push_str(std.json.encode(detail))
+    }
+    if r.session_config is .Some(cfg) {
+        out.push_str(",\"session_config\":")
+        cfg.push_json(mut out)
+    }
+    if r.prompt_capabilities is .Some(caps) {
+        out.push_str(",\"prompt_capabilities\":")
+        out.push_str(std.json.encode(caps))
+    }
+    out.push_byte('}')
+    out.into_str_lossy()
+}
+
+fn ChatSetConfigResponse.encode_json(r: ChatSetConfigResponse) -> str {
+    let out = std.bytes.Bytes.new()
+    out.push_str("{\"project_dir\":")
+    out.push_str(std.json.encode(r.project_dir))
+    out.push_str(",\"thread_id\":")
+    out.push_str(std.json.encode(r.thread_id))
+    out.push_str(",\"session_config\":")
+    r.session_config.push_json(mut out)
+    out.push_str(",\"preferences\":")
+    r.preferences.push_json(mut out)
+    out.push_str(",\"prompt_capabilities\":")
+    out.push_str(std.json.encode(r.prompt_capabilities))
+    out.push_byte('}')
+    out.into_str_lossy()
+}
+
+fn ChatPermissionAnswerResponse.encode_json(r: ChatPermissionAnswerResponse) -> str {
+    let out = std.bytes.Bytes.new()
+    out.push_str("{\"project_dir\":")
+    out.push_str(std.json.encode(r.project_dir))
+    out.push_str(",\"thread_id\":")
+    out.push_str(std.json.encode(r.thread_id))
+    out.push_str(",\"request_id\":")
+    out.push_str(std.json.encode(r.request_id))
+    out.push_str(",\"answered\":")
+    out.push_str(std.json.encode(r.answered))
+    out.push_byte('}')
+    out.into_str_lossy()
+}
+
+fn ChatSessionConfigUpdatedEvent.encode_json(e: ChatSessionConfigUpdatedEvent) -> str {
+    let out = std.bytes.Bytes.new()
+    out.push_str("{\"type\":\"chat_session_config_updated\",\"project_dir\":")
+    out.push_str(std.json.encode(e.project_dir))
+    out.push_str(",\"thread_id\":")
+    out.push_str(std.json.encode(e.thread_id))
+    out.push_str(",\"session_config\":")
+    e.session_config.push_json(mut out)
+    out.push_str(",\"preferences\":")
+    e.preferences.push_json(mut out)
+    out.push_str(",\"prompt_capabilities\":")
+    out.push_str(std.json.encode(e.prompt_capabilities))
+    out.push_byte('}')
+    out.into_str_lossy()
+}
+
+fn PermissionRequestEvent.encode_json(e: PermissionRequestEvent) -> str {
+    let out = std.bytes.Bytes.new()
+    out.push_str("{\"type\":\"permission_request\",\"project_dir\":")
+    out.push_str(std.json.encode(e.project_dir))
+    out.push_str(",\"thread_id\":")
+    out.push_str(std.json.encode(e.thread_id))
+    out.push_str(",\"turn_id\":")
+    out.push_str(std.json.encode(e.turn_id))
+    out.push_str(",\"request\":")
+    out.push_str(e.request.encode_json())
+    out.push_byte('}')
+    out.into_str_lossy()
+}
