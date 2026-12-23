@@ -290,6 +290,10 @@ priv fn trim_trailing_dir_dots(path: str) -> str {
             cur = "${cur[..cur.len() - 1u64]}"
             continue
         }
+        if cur == "/." {
+            cur = "/"
+            continue
+        }
         if cur.len() > 2u64 && cur.ends_with("/.") {
             cur = "${cur[..cur.len() - 2u64]}"
             continue
@@ -310,7 +314,8 @@ priv fn split_last_component(path: str) -> Option<(str, str)> {
         idx -= 1u64
         if bytes[idx] == '/' {
             let name = "${clean[idx + 1u64..]}"
-            let parent = if idx == 0u64 { "/" } else { "${clean[..idx]}" }
+            let parent_raw = if idx == 0u64 { "/" } else { "${clean[..idx]}" }
+            let parent = trim_trailing_dir_dots(parent_raw)
             return .Some((parent, name))
         }
     }
@@ -354,8 +359,8 @@ priv fn offscreen_check_existing_child_no_symlink(
 
 /// Inspects an explicit `output_dir` without creating any directories, returning
 /// `(resolved_base, exists, canonical_existing_anchor, missing_tail_in_order)`.
-/// Refuses any symlink at `output_dir` or at its deepest existing ancestor (including
-/// dangling symlinks such as `dangling_link` or `dangling_link/sub`).
+/// Refuses any symlink at `output_dir` or at any existing ancestor component along
+/// `output_dir` (including dangling symlinks such as `dangling_link` or `dangling_link/sub`).
 priv fn inspect_explicit_output_dir(
     output_dir: str,
 ) -> (str, bool, str, Vec<str>) needs { std.sys.Fs } fails { RenderError } {
@@ -368,6 +373,7 @@ priv fn inspect_explicit_output_dir(
     let reversed_missing: Vec<str> = []
     let cursor = clean.clone()
     loop {
+        cursor = trim_trailing_dir_dots(cursor)
         let lst_res = try std.sys.Fs.lstat(cursor)
         match lst_res {
             .Ok(lst) => {
@@ -376,6 +382,29 @@ priv fn inspect_explicit_output_dir(
                 }
                 if !(lst.kind is .Dir) {
                     fail RenderError.Io { path: cursor, message: "export output directory path is not a directory" }
+                }
+                // Walk all existing ancestor components above `cursor` so non-deepest
+                // symlinked ancestors (e.g. `<dir>/sym_out_dir/existing_subdir`) are refused.
+                let ancestor = cursor.clone()
+                while split_last_component(ancestor) is .Some((parent, _name)) {
+                    if parent == "/" || parent == "." {
+                        break
+                    }
+                    let anc_lst = try { std.sys.Fs.lstat(parent)? } catch {
+                        e => {
+                            if e.kind is .NotFound {
+                                fail RenderError.PathTraversal { path: output_dir.clone() }
+                            }
+                            fail RenderError.Io { path: parent, message: e.kind.message() }
+                        },
+                    }
+                    if anc_lst.kind is .Symlink {
+                        fail RenderError.PathTraversal { path: output_dir.clone() }
+                    }
+                    if !(anc_lst.kind is .Dir) {
+                        fail RenderError.Io { path: parent, message: "export output directory path is not a directory" }
+                    }
+                    ancestor = parent
                 }
                 let canon_anchor = try { std.sys.Fs.resolve(cursor)? } catch {
                     e => {
@@ -540,10 +569,11 @@ pub fn ensure_explicit_export_parent_dirs(
     if parent_dir == canonical_base {
         return
     }
-    if !parent_dir.starts_with("${canonical_base}/") {
+    if !offscreen_path_is_within(parent_dir, canonical_base) {
         fail RenderError.PathTraversal { path: parent_dir.clone() }
     }
-    let rel_parent = "${parent_dir[canonical_base.len() + 1u64..]}"
+    let prefix_len = if canonical_base == "/" { 1u64 } else { canonical_base.len() + 1u64 }
+    let rel_parent = "${parent_dir[prefix_len..]}"
     let segments = offscreen_validate_rel_segments(rel_parent)?
 
     let dir_cur = canonical_base.clone()
@@ -1188,12 +1218,34 @@ test "r3_security: export_refuses_existing_symlink_and_directory_targets_in_proj
         let r_dir_single = try gpu.export_scene_png_with_guides(mut renderer, project_dir, scenes[0], "already_a_dir.png", .None)
         assert r_dir_single is .Err(RenderError.Io { .. })
 
-        // 5. Explicit `output_dir` symlink, dangling symlink ancestor, symlink leaf, and directory leaf -> ALL refused!
+        // 5. Explicit `output_dir` symlink, `//` and `/.` separator bypasses, non-deepest symlinked
+        // ancestor (`sym/existing_subdir` & `sym/existing_subdir/new_leaf`), dangling symlink
+        // ancestor, symlink leaf, and directory leaf -> ALL refused!
         let sym_out_dir = std.path.join(dir.path(), "sym-out-dir")
         std.sys.Fs.symlink(outside_dir, sym_out_dir)?
         let r_sym_out = try gpu.export_scenes_to_dir(mut renderer, project_dir, sym_out_dir, scenes, zonda.doc.ExportFormat.Png, "x")
         assert r_sym_out is .Err(RenderError.PathTraversal { .. })
         assert !std.sys.Fs.exists(std.path.join(outside_dir, "x-page-01.png"))?
+
+        // Regression tests for H1: `sym//nested`, `sym/./nested`, `sym/existing_subdir`,
+        // and `sym/existing_subdir/new_leaf` must all be refused without touching `outside_dir`.
+        let r_sym_double_slash = try gpu.export_scenes_to_dir(mut renderer, project_dir, "${sym_out_dir}//nested", scenes, zonda.doc.ExportFormat.Png, "x")
+        assert r_sym_double_slash is .Err(RenderError.PathTraversal { .. })
+        assert !std.sys.Fs.exists(std.path.join(outside_dir, "nested"))?
+
+        let r_sym_dot_nested = try gpu.export_scenes_to_dir(mut renderer, project_dir, "${sym_out_dir}/./nested", scenes, zonda.doc.ExportFormat.Png, "x")
+        assert r_sym_dot_nested is .Err(RenderError.PathTraversal { .. })
+        assert !std.sys.Fs.exists(std.path.join(outside_dir, "nested"))?
+
+        let existing_sub = std.path.join(outside_dir, "existing_subdir")
+        std.sys.Fs.make_dir_all(existing_sub)?
+        let r_sym_existing_sub = try gpu.export_scenes_to_dir(mut renderer, project_dir, "${sym_out_dir}/existing_subdir", scenes, zonda.doc.ExportFormat.Png, "x")
+        assert r_sym_existing_sub is .Err(RenderError.PathTraversal { .. })
+        assert !std.sys.Fs.exists(std.path.join(existing_sub, "x-page-01.png"))?
+
+        let r_sym_existing_sub_leaf = try gpu.export_scenes_to_dir(mut renderer, project_dir, "${sym_out_dir}/existing_subdir/new_leaf", scenes, zonda.doc.ExportFormat.Png, "x")
+        assert r_sym_existing_sub_leaf is .Err(RenderError.PathTraversal { .. })
+        assert !std.sys.Fs.exists(std.path.join(existing_sub, "new_leaf"))?
 
         let dang_out_dir = std.path.join(dir.path(), "dang-out-dir")
         std.sys.Fs.symlink(std.path.join(dir.path(), "does-not-exist"), dang_out_dir)?
