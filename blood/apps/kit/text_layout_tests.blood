@@ -1,0 +1,118 @@
+namespace kit
+
+/// A font whose letters differ in width, with kerning between "A" and "V".
+priv fn wide(part: str) -> f32 {
+    let sum: f32 = 0.0
+    let at: u64 = 0u64
+    while at < part.len() {
+        let c = std.text.decode_char(part, at)
+        let b = part.byte(at)
+        sum += if b == 87u8 { 12.0 } else if b == 105u8 { 3.0 } else if b == 32u8 { 4.0 } else { 7.0 }
+        at += c.len
+    }
+    if part == "AV" { sum - 2.0 } else { sum }
+}
+
+priv fn laid(text: str, width: f32) -> TextLayout { lay_out_text(text, width, GlyphWidths.new(), |part| wide(part)) }
+
+priv fn rows_of(l: TextLayout, text: str) -> Vec<str> {
+    let out: Vec<str> = []
+    for row in 0u64..l.row_count() {
+        let (from, to) = l.row_bytes(row)
+        out.push("${text[from..to]}")
+    }
+    out
+}
+
+test "long lines wrap after spaces, hyphens and slashes, and anywhere when a word is too long" {
+    let hello = "hello big world\n\nend"
+    assert rows_of(laid(hello, 70.0), hello) == ["hello big ", "world", "", "end"]
+    // The space at the end of a row hangs over its edge.
+    assert rows_of(laid("hello big", 35.0), "hello big") == ["hello ", "big"]
+    assert rows_of(laid("well-known", 40.0), "well-known") == ["well-", "known"]
+    assert rows_of(laid("aaa/bbb", 30.0), "aaa/bbb") == ["aaa/", "bbb"]
+    assert rows_of(laid("WWWWW", 25.0), "WWWWW") == ["WW", "WW", "W"]
+    assert rows_of(laid("ab 漢字漢字", 36.0), "ab 漢字漢字") == ["ab 漢字", "漢字"]
+    assert rows_of(laid("a\r\nb\n", 50.0), "a\r\nb\n") == ["a", "b", ""]
+    assert rows_of(laid("", 50.0), "") == [""]
+}
+
+test "a cluster of several scalars never gets a place inside it" {
+    let text = "a👨‍👩‍👧‍👦b"
+    let l = laid(text, 500.0)
+    let end = text.len()
+    for x in [0.0f32, 10.0, 20.0, 40.0, 60.0, 80.0, 200.0] {
+        let at = l.nearest(0u64, x).at
+        assert at == 0u64 || at == 1u64 || at == end - 1u64 || at == end
+    }
+}
+
+test "a point finds the nearest place by the characters' own widths" {
+    let l = laid("WWWiii", 500.0)
+    assert l.hit(5.0, 3.0).at == 0u64
+    assert l.hit(7.0, 3.0).at == 1u64
+    assert l.hit(35.0, 3.0).at == 3u64
+    assert l.hit(40.0, 3.0).at == 4u64
+    assert l.hit(500.0, 3.0).at == 6u64
+    // Above and below the text it's the first and the last row.
+    let two = laid("abc\ndef", 500.0)
+    assert two.hit(7.0, -30.0).at == 1u64 && two.hit(7.0, 300.0).at == 5u64
+}
+
+test "kerning moves the places after a pair" {
+    let l = laid("AVA", 500.0)
+    let (x, _) = l.caret(TextPos { at: 2u64 })
+    assert x == 12.0
+}
+
+test "Home, End, Up and Down go by wrapped rows" {
+    let text = "hello big world and more"
+    let l = laid(text, 70.0)
+    assert rows_of(l, text) == ["hello big ", "world and ", "more"]
+    let end = l.row_edge(TextPos { at: 2u64 }, true)
+    assert end == TextPos { at: 10u64, upstream: true }
+    // The same offset is the end of the first row or the start of the second.
+    assert l.caret(end) == (60.0, 0u64) && l.caret(TextPos { at: 10u64 }) == (0.0, 1u64)
+    assert l.row_edge(end, false).at == 0u64 && l.row_edge(TextPos { at: 10u64 }, false).at == 10u64
+
+    let (down, x) = l.vertical(TextPos { at: 9u64 }, .None, true, 1u64)
+    assert down.at == 18u64 && x == 56.0
+    // Through a short row and back, the caret keeps its column.
+    let (low, _) = l.vertical(down, .Some(x), true, 1u64)
+    assert low.at == text.len()
+    let (up, _) = l.vertical(low, .Some(x), false, 1u64)
+    assert up.at == 18u64
+    // Past the first and the last row it's the text's start and end.
+    assert l.vertical(TextPos { at: 3u64 }, .None, false, 1u64).0.at == 0u64
+    assert l.vertical(TextPos { at: 21u64 }, .None, true, 1u64).0.at == text.len()
+}
+
+test "a selection marks its part of each row, and the line breaks in it" {
+    let l = laid("ab\n\ncd", 500.0)
+    assert l.selected(0u64, 1u64, 5u64) == .Some((7.0, 11.0))
+    assert l.selected(1u64, 1u64, 5u64) == .Some((0.0, 4.0))
+    assert l.selected(2u64, 1u64, 5u64) == .Some((0.0, 7.0))
+    assert l.selected(0u64, 1u64, 1u64) is .None && l.selected(2u64, 0u64, 2u64) is .None
+}
+
+test "scrolling stays within the text and goes no further than the caret needs" {
+    let l = laid("a\nb\nc\nd\ne\nf\ng\nh", 500.0)
+    assert l.height() == 140.0
+    assert l.scroll_to(-5.0, 70.0, .None) == 0.0 && l.scroll_to(900.0, 70.0, .None) == 70.0
+    assert l.scroll_to(0.0, 70.0, .Some(TextPos { at: 15u64 })) == 70.0
+    assert l.scroll_to(0.0, 70.0, .Some(TextPos { at: 8u64 })) == 17.5
+    assert l.scroll_to(35.0, 70.0, .Some(TextPos { at: 8u64 })) == 35.0
+    assert l.scroll_to(70.0, 70.0, .Some(TextPos { at: 2u64 })) == 17.5
+    assert laid("a", 500.0).scroll_to(12.0, 70.0, .None) == 0.0
+}
+
+test "learned widths are used instead of measuring again, and a limit is kept to" {
+    let text = "AV Wi é\nAV"
+    let widths = GlyphWidths.new()
+    assert widths.learn(text, 3u64, |part| wide(part)) >= 3u64
+    while widths.learn(text, 100u64, |part| wide(part)) > 0u64 {}
+    let known = lay_out_text(text, 500.0, widths, |_| 1000.0)
+    let fresh = laid(text, 500.0)
+    assert known.caret(TextPos { at: 8u64 }) == fresh.caret(TextPos { at: 8u64 })
+    assert known.row_width(0u64) == fresh.row_width(0u64) && known.row_width(0u64) < 100.0
+}

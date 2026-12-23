@@ -1,0 +1,206 @@
+// Non-destructive Smart Media Import, ported from `TopCommand::Import` in
+// `crates/zonda/src/main.rs`.
+namespace zonda_cli
+
+pub fn run_import(
+    source: str,
+    project: str,
+    id: Option<str>,
+    name: Option<str>,
+    ai_generated: bool,
+) -> () needs {
+    std.sys.Fs,
+    std.sys.Stdio,
+    std.sys.Clock,
+    media_import.MediaImportFfi,
+    text.TextFfi,
+} fails { CliError } {
+    run_import_inner(source, project, id, name, ai_generated)?
+}
+
+priv fn run_import_inner(
+    source: str,
+    project: str,
+    id: Option<str>,
+    name: Option<str>,
+    ai_generated: bool,
+) -> () needs { std.sys.Fs, std.sys.Stdio, std.sys.Clock, media_import.MediaImportFfi, text.TextFfi } fails { CliError } {
+    let doc_loaded: zonda.doc.Project = try { zonda.doc.load_project_dir(project)? } catch {
+        e => fail CliError.Doc(e),
+    }
+    let canonical_dir: str = try { zonda.doc.canonicalize_existing(project)? } catch {
+        e => fail CliError.Doc(e),
+    }
+    let doc: zonda.doc.Project = doc_loaded
+    let media_id: str = match id {
+        .Some(explicit) => explicit,
+        .None => derive_media_id(source, doc.media),
+    }
+    if doc.media.contains(media_id.clone()) {
+        fail CliError.DuplicateMediaId { id: media_id.clone() }
+    }
+
+    let options: media_import.ImportOptions = media_import.ImportOptions {
+        asset_file_name: name.clone(),
+        is_ai_generated: ai_generated,
+    }
+    let media: zonda.doc.SmartMedia = try {
+        media_import.smart_media_import(
+            canonical_dir,
+            source,
+            media_id,
+            options,
+        )?
+    } catch {
+        e => fail CliError.Media(e),
+    }
+    let asset_path: str = media.asset_path.clone()
+    doc.media.insert(media.id.clone(), media.clone())
+
+    let font_opt: Option<zonda.doc.ImportedFont> = {
+        let engine = text.TextEngine.new()
+        let cache = text.FontCache.new()
+        let found = engine.imported_font(mut cache, canonical_dir, doc, media)
+        engine.close()
+        found
+    }
+    let details: str = match font_opt {
+        .Some(font) => "font family `${font.family_name}`",
+        .None => "${media.width}x${media.height}",
+    }
+    doc.updated_at = now_rfc3339()
+    let _ = try { zonda.doc.save_project_dir(canonical_dir, doc)? } catch {
+        e => fail CliError.Doc(e),
+    }
+
+    say("Imported media `$media_id` -> $asset_path ($details)")
+    match font_opt {
+        .Some(font) => {
+            if !font.replaces.is_empty() {
+                let replaced: str = std.text.join(font.replaces, "`, `")
+                std.sys.Stdio.eprintln(
+                    "warning: this import changes the font of text that used `$replaced`, at some weights or all",
+                )
+            }
+            match font.usage {
+                .Shadowed => std.sys.Stdio.eprintln(
+                    "warning: text uses another font of this family first, so it may never use this one",
+                ),
+                .NotLoaded => std.sys.Stdio.eprintln(
+                    "warning: text cannot use this font, because the fonts of the Project are too many or too large together",
+                ),
+                .Used => (),
+            }
+        },
+        .None => (),
+    }
+    ()
+}
+
+/// Sanitized default Smart Media id derived from the source path stem, matching Rust's
+/// `derive_media_id` in `crates/zonda/src/main.rs`.
+priv fn derive_media_id(
+    source: str,
+    existing: Map<str, zonda.doc.SmartMedia>,
+) -> str {
+    let raw_stem: str = match path_file_stem(source) {
+        .Some(stem) => stem,
+        .None => "asset",
+    }
+    let bytes = std.bytes.Bytes.with_capacity(raw_stem.len())
+    for cp in raw_stem.chars() {
+        let b: u8 = if cp >= 65u32 && cp <= 90u32 {
+            (cp + 32u32).to_u8()
+        } else if (cp >= 97u32 && cp <= 122u32)
+            || (cp >= 48u32 && cp <= 57u32)
+            || cp == 45u32
+            || cp == 95u32
+        {
+            cp.to_u8()
+        } else {
+            45u8
+        }
+        bytes.push_byte(b)
+    }
+    let sanitized: str = bytes.to_str() ?? ""
+    let trimmed: str = trim_ascii_dashes(sanitized)
+    let base: str = if trimmed.is_empty() {
+        "media-asset"
+    } else {
+        "media-$trimmed"
+    }
+
+    if !existing.contains(base.clone()) {
+        return base
+    }
+    let suffix: u64 = 2u64
+    loop {
+        let candidate: str = "$base-$suffix"
+        if !existing.contains(candidate.clone()) {
+            return candidate
+        }
+        suffix += 1u64
+    }
+}
+
+priv fn trim_ascii_dashes(s: str) -> str {
+    let bytes = std.bytes.of_str(s)
+    let n: u64 = s.len()
+    let start: u64 = 0u64
+    while start < n && bytes[start] == 45u8 {
+        start += 1u64
+    }
+    let end: u64 = n
+    while end > start && bytes[end - 1u64] == 45u8 {
+        end -= 1u64
+    }
+    if start >= end {
+        return ""
+    }
+    "${s[start..end]}"
+}
+
+/// Rust `Path::file_stem` over Unix path text (trailing separators ignored, dotfiles keep stem).
+priv fn path_file_stem(path: str) -> Option<str> {
+    let name: str = match path_file_name(path) {
+        .Some(n) => n,
+        .None => return .None,
+    }
+    let n: u64 = name.len()
+    if n == 0 {
+        return .None
+    }
+    let dot: Option<u64> = .None
+    let i: u64 = 1u64
+    while i < n {
+        if name.byte(i) == 46u8 {
+            dot = .Some(i)
+        }
+        i += 1u64
+    }
+    match dot {
+        .Some(at) => .Some("${name[..at]}"),
+        .None => .Some(name.clone()),
+    }
+}
+
+/// Rust `Path::file_name` over Unix path text (trailing separators ignored).
+priv fn path_file_name(path: str) -> Option<str> {
+    let n: u64 = path.len()
+    let end: u64 = n
+    while end > 0u64 && path.byte(end - 1u64) == 47u8 {
+        end -= 1u64
+    }
+    if end == 0u64 {
+        return .None
+    }
+    let start: u64 = end
+    while start > 0u64 && path.byte(start - 1u64) != 47u8 {
+        start -= 1u64
+    }
+    let seg: str = "${path[start..end]}"
+    if seg == "." || seg == ".." {
+        return .None
+    }
+    .Some(seg)
+}

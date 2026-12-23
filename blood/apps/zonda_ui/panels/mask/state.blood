@@ -1,0 +1,906 @@
+/// Non-destructive local UI state, UV mapping, geometry bounds, and validated wire request
+/// serialization for Mask Overlay Mode (`inpaint_edit`: Magic Erase & Generative Fill).
+/// Ported from `crates/zonda-ui/src/inpaint_mask.rs` and `crates/zonda-proto/src/inpaint.rs`.
+namespace zonda_ui.panels.mask
+
+/// Command Palette item ID for entering Mask Overlay Mode on the selected Image Layer.
+pub const PALETTE_CMD_INPAINT_MASK_OVERLAY_ID: str = "inpaint.mask_overlay"
+
+/// Default normalized brush radius relative to `min(image_width, image_height)`.
+pub const DEFAULT_MASK_BRUSH_RADIUS: f32 = 0.06
+
+/// Minimum allowed normalized brush radius in Mask Overlay Mode.
+pub const MIN_MASK_BRUSH_RADIUS: f32 = 0.01
+
+/// Maximum allowed normalized brush radius in Mask Overlay Mode.
+pub const MAX_MASK_BRUSH_RADIUS: f32 = 0.25
+
+/// Maximum UTF-8 byte length for an `inpaint_edit` prompt (matching `zonda_proto`).
+pub const MAX_INPAINT_PROMPT_BYTES: u64 = 4_096
+
+/// Maximum number of normalized rectangles permitted in a single `NormalizedRects` mask.
+pub const MAX_INPAINT_MASK_RECTS: u64 = 128
+
+/// Maximum number of brush strokes permitted in a single `BrushStrokes` mask.
+pub const MAX_INPAINT_BRUSH_STROKES: u64 = 512
+
+/// Maximum number of control points permitted in a single `InpaintBrushStroke`.
+pub const MAX_INPAINT_STROKE_POINTS: u64 = 2_048
+
+/// Maximum total control points permitted across all strokes in `BrushStrokes`.
+pub const MAX_INPAINT_TOTAL_BRUSH_POINTS: u64 = 8_192
+
+priv const MAX_INPAINT_CACHE_MASK_PATH_BYTES: u64 = 512
+priv const MAX_TOOL_ID_BYTES: u64 = 128
+priv const MIN_RECT_EXTENT: f32 = 1.0e-4
+priv const DEG_TO_RAD_F64: f64 = 0.017453292519943295
+
+/// Stable element keys for Mask Overlay Mode (ADR-0006, matching `crates/zonda-ui/src/inpaint_mask.rs`).
+pub const INPAINT_MASK_OVERLAY_KEY: str = "inpaint-mask-overlay"
+pub const INPAINT_MASK_TOOLBAR_KEY: str = "inpaint-mask-toolbar"
+pub const INPAINT_MASK_TOOL_RECT_BTN_KEY: str = "inpaint-mask-tool-rect-btn"
+pub const INPAINT_MASK_TOOL_BRUSH_BTN_KEY: str = "inpaint-mask-tool-brush-btn"
+pub const INPAINT_MASK_CLEAR_BTN_KEY: str = "inpaint-mask-clear-btn"
+pub const INPAINT_MASK_PROMPT_INPUT_KEY: str = "inpaint-mask-prompt-input"
+pub const INPAINT_MASK_ERASE_BTN_KEY: str = "inpaint-mask-erase-btn"
+pub const INPAINT_MASK_FILL_BTN_KEY: str = "inpaint-mask-fill-btn"
+pub const INPAINT_MASK_CANCEL_BTN_KEY: str = "inpaint-mask-cancel-btn"
+pub const INPAINT_MASK_REGION_PREFIX: str = "inpaint-mask-region-"
+
+/// Active drawing tool inside Mask Overlay Mode.
+@derive(Copy, Eq, Show)
+pub enum MaskToolKind {
+    Rect
+    Brush
+}
+
+/// Localized validation error returned by `InpaintMaskOverlayState`.
+@derive(Copy, Eq, Show)
+pub enum InpaintMaskOverlayError {
+    NoSelectedLayer
+    LayerNotFound
+    NotImageLayer
+    LayerLocked
+    LayerHidden
+    EmptyMask
+    PromptTooLong
+    InvalidRequest
+}
+
+/// Returns the Fluent `.ftl` key describing this validation failure.
+pub fn InpaintMaskOverlayError.message_key(e: InpaintMaskOverlayError) -> str {
+    match e {
+        .NoSelectedLayer => "inpaint-mask-err-no-selected-layer"
+        .LayerNotFound => "inpaint-mask-err-layer-not-found"
+        .NotImageLayer => "inpaint-mask-err-not-image-layer"
+        .LayerLocked => "inpaint-mask-err-layer-locked"
+        .LayerHidden => "inpaint-mask-err-layer-hidden"
+        .EmptyMask => "inpaint-mask-err-empty-mask"
+        .PromptTooLong => "inpaint-mask-err-prompt-too-long"
+        .InvalidRequest => "inpaint-mask-err-invalid-request"
+    }
+}
+
+/// Derived execution mode for an `inpaint_edit` operation.
+@derive(Copy, Eq, Show)
+pub enum InpaintMode {
+    Erase
+    Inpaint
+}
+
+/// Canonical lowercase wire/placeholder representation (`"erase"` or `"inpaint"`).
+pub fn InpaintMode.as_str(m: InpaintMode) -> str {
+    match m {
+        .Erase => "erase"
+        .Inpaint => "inpaint"
+    }
+}
+
+/// How the newly imported Smart Media result of an `inpaint_edit` job is applied to the Project.
+@derive(Copy, Eq, Show)
+pub enum InpaintApplyMode {
+    ImportOnly
+    ReplaceLayerAsset
+    AddLayerAbove
+}
+
+/// Canonical snake_case wire representation.
+pub fn InpaintApplyMode.as_str(m: InpaintApplyMode) -> str {
+    match m {
+        .ImportOnly => "import_only"
+        .ReplaceLayerAsset => "replace_layer_asset"
+        .AddLayerAbove => "add_layer_above"
+    }
+}
+
+/// Axis-aligned rectangle in normalized `[0.0, 1.0]` source-image UV space.
+@derive(Copy, Eq, Show)
+pub struct NormalizedMaskRect {
+    pub x: f32
+    pub y: f32
+    pub width: f32
+    pub height: f32
+}
+
+/// A single point in normalized `[0.0, 1.0]` source-image UV space.
+@derive(Copy, Eq, Show)
+pub struct NormalizedMaskPoint {
+    pub x: f32
+    pub y: f32
+}
+
+/// Polyline brush stroke with a normalized radius `(0.0, 1.0]` relative to `min(width, height)`.
+@derive(Eq, Show)
+pub struct InpaintBrushStroke {
+    pub points: Vec<NormalizedMaskPoint>
+    pub radius: f32
+}
+
+/// Mask input describing the edit region (white = edit, black = preserve) for `inpaint_edit`.
+@derive(Eq, Show)
+pub enum InpaintMask {
+    NormalizedRects { rects: Vec<NormalizedMaskRect> }
+    BrushStrokes { strokes: Vec<InpaintBrushStroke> }
+    CacheMaskPath { path: str }
+}
+
+/// Typed request payload for executing an `inpaint_edit` (Magic Erase or Generative Fill) operation.
+@derive(Eq, Show)
+pub struct InpaintEditRequest {
+    pub asset_id: Option<str> = .None
+    pub composition_id: Option<str> = .None
+    pub page_id: Option<str> = .None
+    pub layer_id: Option<str> = .None
+    pub tool_id: Option<str> = .None
+    pub mask: InpaintMask
+    pub prompt: Option<str> = .None
+    pub seed: Option<u64> = .None
+    pub apply_mode: InpaintApplyMode = .ImportOnly
+}
+
+priv fn bad_field(field: str, reason: str) -> zonda.client.ClientError {
+    zonda.client.ClientError.HttpStatus { status: 400u16, message: "$field: $reason" }
+}
+
+/// Validates finite `[0.0, 1.0]` coordinates with strictly positive area inside image bounds.
+pub fn NormalizedMaskRect.validate(r: NormalizedMaskRect) fails { zonda.client.ClientError } {
+    if !std.f32.is_finite(r.x) || !std.f32.is_finite(r.y)
+        || !std.f32.is_finite(r.width) || !std.f32.is_finite(r.height) {
+        fail bad_field("mask.rect", "normalized mask rect coordinates must be finite")
+    }
+    if r.x < 0.0 || r.x > 1.0 || r.y < 0.0 || r.y > 1.0 {
+        fail bad_field("mask.rect", "normalized mask rect origin must be within [0.0, 1.0]")
+    }
+    if r.width <= 0.0 || r.height <= 0.0 || r.width > 1.0 || r.height > 1.0 {
+        fail bad_field("mask.rect", "normalized mask rect width and height must be within (0.0, 1.0]")
+    }
+    if r.x.to_f64() + r.width.to_f64() > 1.0 + 1.0e-6
+        || r.y.to_f64() + r.height.to_f64() > 1.0 + 1.0e-6 {
+        fail bad_field("mask.rect", "normalized mask rect extends beyond [0.0, 1.0] bounds")
+    }
+}
+
+/// Validates finite `[0.0, 1.0]` UV coordinates.
+pub fn NormalizedMaskPoint.validate(pt: NormalizedMaskPoint) fails { zonda.client.ClientError } {
+    if !std.f32.is_finite(pt.x) || !std.f32.is_finite(pt.y) {
+        fail bad_field("mask.point", "normalized mask point coordinates must be finite")
+    }
+    if pt.x < 0.0 || pt.x > 1.0 || pt.y < 0.0 || pt.y > 1.0 {
+        fail bad_field("mask.point", "normalized mask point coordinates must be within [0.0, 1.0]")
+    }
+}
+
+/// Validates non-empty bounded point list and finite radius within `(0.0, 1.0]`.
+pub fn InpaintBrushStroke.validate(s: InpaintBrushStroke) fails { zonda.client.ClientError } {
+    if s.points.is_empty() {
+        fail bad_field("mask.stroke.points", "brush stroke must contain at least one point")
+    }
+    if s.points.len() > MAX_INPAINT_STROKE_POINTS {
+        fail bad_field("mask.stroke.points", "brush stroke exceeds MAX_INPAINT_STROKE_POINTS")
+    }
+    if !std.f32.is_finite(s.radius) || s.radius <= 0.0 || s.radius > 1.0 {
+        fail bad_field("mask.stroke.radius", "brush stroke radius must be finite and within (0.0, 1.0]")
+    }
+    for pt in s.points { pt.validate()? }
+}
+
+/// Coarse kind tag matching Rust `InpaintMask::kind_str`.
+pub fn InpaintMask.kind_str(m: InpaintMask) -> str {
+    match m {
+        .NormalizedRects { .. } => "normalized_rects"
+        .BrushStrokes { .. } => "brush_strokes"
+        .CacheMaskPath { .. } => "cache_mask_path"
+    }
+}
+
+/// Validates mask structure, coordinate bounds, and cache-path safety.
+pub fn InpaintMask.validate(m: InpaintMask) fails { zonda.client.ClientError } {
+    match m {
+        .NormalizedRects { rects } => {
+            if rects.is_empty() {
+                fail bad_field("mask.rects", "normalized_rects mask must contain at least one rectangle")
+            }
+            if rects.len() > MAX_INPAINT_MASK_RECTS {
+                fail bad_field("mask.rects", "normalized_rects mask exceeds MAX_INPAINT_MASK_RECTS")
+            }
+            for rect in rects { rect.validate()? }
+        }
+        .BrushStrokes { strokes } => {
+            if strokes.is_empty() {
+                fail bad_field("mask.strokes", "brush_strokes mask must contain at least one stroke")
+            }
+            if strokes.len() > MAX_INPAINT_BRUSH_STROKES {
+                fail bad_field("mask.strokes", "brush_strokes mask exceeds MAX_INPAINT_BRUSH_STROKES")
+            }
+            let total_points: u64 = 0
+            for stroke in strokes {
+                stroke.validate()?
+                total_points += stroke.points.len()
+                if total_points > MAX_INPAINT_TOTAL_BRUSH_POINTS {
+                    fail bad_field("mask.strokes", "brush_strokes total points exceed MAX_INPAINT_TOTAL_BRUSH_POINTS")
+                }
+            }
+        }
+        .CacheMaskPath { path } => validate_cache_mask_path(path)?
+    }
+}
+
+priv fn contains_nul(s: str) -> bool {
+    for i in 0u64..s.len() {
+        if s.byte(i) == 0u8 { return true }
+    }
+    false
+}
+
+priv fn contains_control(s: str) -> bool {
+    for ch in s.chars() {
+        if ch < 0x20u32 || (ch >= 0x7fu32 && ch <= 0x9fu32) { return true }
+    }
+    false
+}
+
+priv fn validate_cache_mask_path(raw: str) fails { zonda.client.ClientError } {
+    if raw.trim().is_empty() || raw.len() > MAX_INPAINT_CACHE_MASK_PATH_BYTES {
+        fail bad_field("mask.path", "cache mask path cannot be empty or exceed maximum byte length")
+    }
+    if raw != raw.trim() || contains_nul(raw) || raw.contains("\\") || raw.starts_with("/") {
+        fail bad_field("mask.path", "cache mask path must be a safe project-relative path under .zonda/cache/")
+    }
+    if contains_control(raw) {
+        fail bad_field("mask.path", "cache mask path cannot contain control characters")
+    }
+    let prefix = ".zonda/cache/"
+    if !raw.starts_with(prefix) {
+        fail bad_field("mask.path", "cache mask path must reside strictly under .zonda/cache/")
+    }
+    let rest = "${raw[prefix.len()..]}"
+    if rest.is_empty() {
+        fail bad_field("mask.path", "cache mask path must name a PNG file inside .zonda/cache/")
+    }
+    zonda.client.validate_no_traversal(raw)?
+    let last_segment = ""
+    for seg in rest.split("/") {
+        if seg.is_empty() || seg == "." || seg == ".." || seg.starts_with(".") || seg.contains(":") {
+            fail bad_field("mask.path", "cache mask path contains a forbidden path segment")
+        }
+        last_segment = seg.clone()
+    }
+    let lower = std.text.ascii_lower_str(last_segment)
+    if !lower.ends_with(".png") || last_segment.len() <= 4u64 {
+        fail bad_field("mask.path", "cache mask path must point to a non-hidden .png file under .zonda/cache/")
+    }
+}
+
+priv fn validate_doc_id(id: str, field: str) fails { zonda.client.ClientError } {
+    if id.is_empty() || id.len() > MAX_TOOL_ID_BYTES || id != id.trim() || contains_nul(id) || contains_control(id) {
+        fail bad_field(field, "invalid identifier")
+    }
+    if id.contains("..") || id.contains("/") || id.contains("\\") {
+        fail bad_field(field, "identifier cannot contain path separators or traversal")
+    }
+}
+
+priv fn validate_inpaint_tool_id(id: str) fails { zonda.client.ClientError } {
+    if id.is_empty() || id.len() > MAX_TOOL_ID_BYTES {
+        fail bad_field("tool_id", "tool_id must be 1..=128 ASCII characters")
+    }
+    if id.starts_with(".") || id.ends_with(".") || id.contains("..") {
+        fail bad_field("tool_id", "tool_id cannot start/end with '.' or contain '..'")
+    }
+    for i in 0u64..id.len() {
+        let b = id.byte(i)
+        let ok = (b >= 'a' && b <= 'z')
+            || (b >= 'A' && b <= 'Z')
+            || (b >= '0' && b <= '9')
+            || b == '.'
+            || b == '_'
+            || b == '-'
+        if !ok {
+            fail bad_field("tool_id", "tool_id may only contain ASCII letters, digits, '.', '_', or '-'")
+        }
+    }
+}
+
+/// Returns the trimmed prompt when non-empty, or `.None` when omitted or whitespace-only.
+pub fn InpaintEditRequest.normalized_prompt(r: InpaintEditRequest) -> Option<str> {
+    let .Some(raw) = r.prompt else { return .None }
+    let trimmed = raw.trim()
+    if trimmed.is_empty() { .None } else { .Some(trimmed) }
+}
+
+/// Derives `InpaintMode.Erase` for empty/omitted prompts and `InpaintMode.Inpaint` otherwise.
+pub fn InpaintEditRequest.effective_mode(r: InpaintEditRequest) -> InpaintMode {
+    if r.normalized_prompt() is .Some(_) { .Inpaint } else { .Erase }
+}
+
+/// Validates target references, tool identifier, mask bounds, prompt bounds, and apply mode.
+pub fn InpaintEditRequest.validate(r: InpaintEditRequest) fails { zonda.client.ClientError } {
+    if r.asset_id is .None && r.layer_id is .None {
+        fail bad_field("asset_id", "inpaint_edit requires either asset_id or layer_id")
+    }
+    if r.apply_mode is .ReplaceLayerAsset | .AddLayerAbove && r.layer_id is .None {
+        fail bad_field("layer_id", "replace_layer_asset and add_layer_above require layer_id")
+    }
+    if r.asset_id is .Some(id) { validate_doc_id(id, "asset_id")? }
+    if r.composition_id is .Some(id) { validate_doc_id(id, "composition_id")? }
+    if r.page_id is .Some(id) { validate_doc_id(id, "page_id")? }
+    if r.layer_id is .Some(id) { validate_doc_id(id, "layer_id")? }
+    if r.tool_id is .Some(id) { validate_inpaint_tool_id(id)? }
+    r.mask.validate()?
+    if r.prompt is .Some(raw_prompt) {
+        if raw_prompt.len() > MAX_INPAINT_PROMPT_BYTES {
+            fail bad_field("prompt", "prompt exceeds MAX_INPAINT_PROMPT_BYTES")
+        }
+        if contains_nul(raw_prompt) {
+            fail bad_field("prompt", "prompt cannot contain NUL bytes")
+        }
+    }
+}
+
+/// Encodes an `InpaintMask` using `serde(tag = "kind", rename_all = "snake_case")` wire JSON.
+pub fn encode_inpaint_mask(m: InpaintMask) -> str {
+    match m {
+        .NormalizedRects { rects } => {
+            let out = "{\"kind\":\"normalized_rects\",\"rects\":["
+            for i in 0u64..rects.len() {
+                if i > 0u64 { out.push(",") }
+                let rc = rects[i]
+                out.push("{\"x\":${rc.x},\"y\":${rc.y},\"width\":${rc.width},\"height\":${rc.height}}")
+            }
+            out.push("]}")
+            move out
+        }
+        .BrushStrokes { strokes } => {
+            let out = "{\"kind\":\"brush_strokes\",\"strokes\":["
+            for i in 0u64..strokes.len() {
+                if i > 0u64 { out.push(",") }
+                let st = strokes[i]
+                out.push("{\"points\":[")
+                for j in 0u64..st.points.len() {
+                    if j > 0u64 { out.push(",") }
+                    let pt = st.points[j]
+                    out.push("{\"x\":${pt.x},\"y\":${pt.y}}")
+                }
+                out.push("],\"radius\":${st.radius}}")
+            }
+            out.push("]}")
+            move out
+        }
+        .CacheMaskPath { path } => "{\"kind\":\"cache_mask_path\",\"path\":${zonda_ui.json_text(path)}}"
+    }
+}
+
+/// Encodes an `InpaintEditRequest` JSON object (omitting `None` fields to match Rust `serde`).
+pub fn encode_inpaint_edit_request(r: InpaintEditRequest) -> str {
+    let out = "{\"mask\":${encode_inpaint_mask(r.mask)},\"apply_mode\":${zonda_ui.json_text(r.apply_mode.as_str())}"
+    if r.asset_id is .Some(v) { out.push(",\"asset_id\":${zonda_ui.json_text(v)}") }
+    if r.composition_id is .Some(v) { out.push(",\"composition_id\":${zonda_ui.json_text(v)}") }
+    if r.page_id is .Some(v) { out.push(",\"page_id\":${zonda_ui.json_text(v)}") }
+    if r.layer_id is .Some(v) { out.push(",\"layer_id\":${zonda_ui.json_text(v)}") }
+    if r.tool_id is .Some(v) { out.push(",\"tool_id\":${zonda_ui.json_text(v)}") }
+    if r.effective_mode() == .Inpaint {
+        if r.normalized_prompt() is .Some(v) { out.push(",\"prompt\":${zonda_ui.json_text(v)}") }
+    }
+    if r.seed is .Some(v) { out.push(",\"seed\":$v") }
+    out.push("}")
+    move out
+}
+
+/// Builds the validated JSON body for `POST /v1/media-jobs/inpaint`.
+pub fn inpaint_edit_start_body(project_dir: str, req: InpaintEditRequest, config_dir: Option<str>) -> str fails { zonda.client.ClientError } {
+    zonda.client.validate_no_traversal(project_dir)?
+    req.validate()?
+    let cfg = match config_dir {
+        .Some(dir) => {
+            zonda.client.validate_no_traversal(dir)?
+            ",\"config_dir\":${zonda_ui.json_text(dir)}"
+        }
+        .None => ""
+    }
+    "{\"project_dir\":${zonda_ui.json_text(project_dir)},\"request\":${encode_inpaint_edit_request(req)}$cfg}"
+}
+
+/// Non-destructive local UI state for Mask Overlay Mode on a selected Image Layer.
+///
+/// Inactive by default so all existing canvas and workspace snapshots remain pixel-identical.
+@derive(Eq, Show)
+pub struct InpaintMaskOverlayState {
+    priv active: bool = false
+    priv composition_id: Option<str> = .None
+    priv page_id: Option<str> = .None
+    priv layer_id: Option<str> = .None
+    priv asset_id: Option<str> = .None
+    priv tool: MaskToolKind = .Rect
+    priv brush_radius: f32 = DEFAULT_MASK_BRUSH_RADIUS
+    priv rects: Vec<NormalizedMaskRect> = []
+    priv strokes: Vec<InpaintBrushStroke> = []
+    priv active_rect_origin: Option<NormalizedMaskPoint> = .None
+    priv active_rect_current: Option<NormalizedMaskPoint> = .None
+    priv active_stroke: Option<Vec<NormalizedMaskPoint>> = .None
+    priv prompt: str = ""
+    priv apply_mode: InpaintApplyMode = .ReplaceLayerAsset
+}
+
+pub fn InpaintMaskOverlayState.new() -> InpaintMaskOverlayState {
+    InpaintMaskOverlayState {}
+}
+
+pub fn InpaintMaskOverlayState.is_active(s: InpaintMaskOverlayState) -> bool { s.active }
+
+pub fn InpaintMaskOverlayState.has_mask(s: InpaintMaskOverlayState) -> bool {
+    !s.rects.is_empty() || !s.strokes.is_empty()
+}
+
+pub fn InpaintMaskOverlayState.tool(s: InpaintMaskOverlayState) -> MaskToolKind { s.tool }
+
+pub fn InpaintMaskOverlayState.set_tool(mut s: InpaintMaskOverlayState, tool: MaskToolKind) {
+    s.tool = tool
+    s.active_rect_origin = .None
+    s.active_rect_current = .None
+    s.active_stroke = .None
+}
+
+pub fn InpaintMaskOverlayState.brush_radius(s: InpaintMaskOverlayState) -> f32 { s.brush_radius }
+
+pub fn InpaintMaskOverlayState.set_brush_radius(mut s: InpaintMaskOverlayState, radius: f32) {
+    if !std.f32.is_finite(radius) { return }
+    s.brush_radius = std.f32.clamp(radius, MIN_MASK_BRUSH_RADIUS, MAX_MASK_BRUSH_RADIUS)
+}
+
+pub fn InpaintMaskOverlayState.target_composition_id(s: InpaintMaskOverlayState) -> Option<str> { s.composition_id.clone() }
+
+pub fn InpaintMaskOverlayState.target_page_id(s: InpaintMaskOverlayState) -> Option<str> { s.page_id.clone() }
+
+pub fn InpaintMaskOverlayState.target_layer_id(s: InpaintMaskOverlayState) -> Option<str> { s.layer_id.clone() }
+
+pub fn InpaintMaskOverlayState.target_asset_id(s: InpaintMaskOverlayState) -> Option<str> { s.asset_id.clone() }
+
+pub fn InpaintMaskOverlayState.apply_mode(s: InpaintMaskOverlayState) -> InpaintApplyMode { s.apply_mode }
+
+pub fn InpaintMaskOverlayState.set_apply_mode(mut s: InpaintMaskOverlayState, mode: InpaintApplyMode) {
+    s.apply_mode = mode
+}
+
+pub fn InpaintMaskOverlayState.prompt(s: InpaintMaskOverlayState) -> str { s.prompt.clone() }
+
+pub fn InpaintMaskOverlayState.set_prompt(mut s: InpaintMaskOverlayState, prompt: str) {
+    s.prompt = prompt.clone()
+}
+
+pub fn InpaintMaskOverlayState.rects(s: InpaintMaskOverlayState) -> Vec<NormalizedMaskRect> { s.rects.clone() }
+
+pub fn InpaintMaskOverlayState.strokes(s: InpaintMaskOverlayState) -> Vec<InpaintBrushStroke> { s.strokes.clone() }
+
+pub fn InpaintMaskOverlayState.total_brush_points(s: InpaintMaskOverlayState) -> u64 {
+    let committed: u64 = 0
+    for st in s.strokes { committed += st.points.len() }
+    let active: u64 = match s.active_stroke {
+        .Some(pts) => pts.len()
+        .None => 0u64
+    }
+    committed + active
+}
+
+pub fn InpaintMaskOverlayState.active_rect_preview(s: InpaintMaskOverlayState) -> Option<NormalizedMaskRect> {
+    let .Some(a) = s.active_rect_origin else { return .None }
+    let .Some(b) = s.active_rect_current else { return .None }
+    rect_from_two_uv_points(a, b)
+}
+
+pub fn InpaintMaskOverlayState.active_stroke_preview(s: InpaintMaskOverlayState) -> Option<Vec<NormalizedMaskPoint>> {
+    s.active_stroke.clone()
+}
+
+pub fn find_static_layer(
+    project: zonda.doc.Project,
+    composition_id: str,
+    page_id: str,
+    layer_id: str,
+) -> Option<zonda.doc.Layer> {
+    let .Some(comp) = project.compositions.get_view(composition_id) else { return .None }
+    match comp.body {
+        .Static { pages } => {
+            for p in pages {
+                if p.id == page_id {
+                    for l in p.layers {
+                        if l.id == layer_id { return .Some(l.clone()) }
+                    }
+                    return .None
+                }
+            }
+            .None
+        }
+        .Timed { .. } => .None
+    }
+}
+
+pub fn InpaintMaskOverlayState.find_target_layer(
+    s: InpaintMaskOverlayState,
+    project: zonda.doc.Project,
+    composition_id: str,
+    page_id: str,
+) -> Option<zonda.doc.Layer> {
+    let .Some(layer_id) = s.layer_id else { return .None }
+    find_static_layer(project, composition_id, page_id, layer_id)
+}
+
+/// Validates that `(composition_id, page_id, layer_id)` identifies a visible unlocked Image Layer
+/// in `project`, then enters Mask Overlay Mode without mutating `project`.
+pub fn InpaintMaskOverlayState.enter_for_selected_layer(
+    mut s: InpaintMaskOverlayState,
+    project: zonda.doc.Project,
+    composition_id: str,
+    page_id: str,
+    layer_id: str,
+) -> Result<(), InpaintMaskOverlayError> {
+    let .Some(layer) = find_static_layer(project, composition_id, page_id, layer_id) else {
+        return .Err(.LayerNotFound)
+    }
+    if layer.locked { return .Err(.LayerLocked) }
+    if !layer.visible { return .Err(.LayerHidden) }
+    let media_id = match layer.content {
+        .Image { media_id } => media_id.clone()
+        .Text { .. } | .Shape(_) => return .Err(.NotImageLayer)
+    }
+
+    s.active = true
+    s.composition_id = .Some(composition_id.clone())
+    s.page_id = .Some(page_id.clone())
+    s.layer_id = .Some(layer_id.clone())
+    s.asset_id = .Some(media_id)
+    s.rects.clear()
+    s.strokes.clear()
+    s.active_rect_origin = .None
+    s.active_rect_current = .None
+    s.active_stroke = .None
+    s.prompt = ""
+    s.apply_mode = .ReplaceLayerAsset
+    .Ok(())
+}
+
+/// Maps a Composition canvas pixel coordinate into the target Image Layer's clamped
+/// `[0.0, 1.0] x [0.0, 1.0]` normalized UV space, accounting for `Transform2D`.
+pub fn InpaintMaskOverlayState.canvas_point_to_layer_uv(
+    s: InpaintMaskOverlayState,
+    project: zonda.doc.Project,
+    composition_id: str,
+    page_id: str,
+    canvas_point: [f32; 2],
+) -> Option<NormalizedMaskPoint> {
+    let cx = canvas_point[0]
+    let cy = canvas_point[1]
+    if !std.f32.is_finite(cx) || !std.f32.is_finite(cy) { return .None }
+    let .Some(layer) = s.find_target_layer(project, composition_id, page_id) else { return .None }
+    let .Some(nat) = zonda.canvas_math.layer_natural_size(project, layer) else { return .None }
+    let nat_w = nat[0]
+    let nat_h = nat[1]
+    if nat_w <= 0.0 || nat_h <= 0.0 { return .None }
+
+    let t = layer.transform
+    if !std.f32.is_finite(t.scale_x) || !std.f32.is_finite(t.scale_y)
+        || std.f32.abs(t.scale_x) < 1.0e-6 || std.f32.abs(t.scale_y) < 1.0e-6 {
+        return .None
+    }
+    let dx = cx.to_f64() - t.x.to_f64()
+    let dy = cy.to_f64() - t.y.to_f64()
+    let rad = -t.rotation_deg.to_f64() * DEG_TO_RAD_F64
+    let sin_r = std.f64.sin(rad)
+    let cos_r = std.f64.cos(rad)
+    let rx = dx * cos_r - dy * sin_r
+    let ry = dx * sin_r + dy * cos_r
+    let lx = rx / t.scale_x.to_f64()
+    let ly = ry / t.scale_y.to_f64()
+
+    let u = std.f64.clamp(lx / nat_w.to_f64() + 0.5, 0.0, 1.0).to_f32()
+    let v = std.f64.clamp(ly / nat_h.to_f64() + 0.5, 0.0, 1.0).to_f32()
+    if !std.f32.is_finite(u) || !std.f32.is_finite(v) { return .None }
+    .Some(NormalizedMaskPoint { x: u, y: v })
+}
+
+/// Maps a normalized `[0.0, 1.0]` UV point on the target Image Layer back into Composition
+/// canvas pixel coordinates.
+pub fn InpaintMaskOverlayState.layer_uv_to_canvas_point(
+    s: InpaintMaskOverlayState,
+    project: zonda.doc.Project,
+    composition_id: str,
+    page_id: str,
+    uv: NormalizedMaskPoint,
+) -> Option<[f32; 2]> {
+    if !std.f32.is_finite(uv.x) || !std.f32.is_finite(uv.y) { return .None }
+    let .Some(layer) = s.find_target_layer(project, composition_id, page_id) else { return .None }
+    let .Some(nat) = zonda.canvas_math.layer_natural_size(project, layer) else { return .None }
+    let nat_w = nat[0]
+    let nat_h = nat[1]
+    let t = layer.transform
+    let lx = (uv.x.to_f64() - 0.5) * nat_w.to_f64() * t.scale_x.to_f64()
+    let ly = (uv.y.to_f64() - 0.5) * nat_h.to_f64() * t.scale_y.to_f64()
+    let rad = t.rotation_deg.to_f64() * DEG_TO_RAD_F64
+    let sin_r = std.f64.sin(rad)
+    let cos_r = std.f64.cos(rad)
+    let cx = (t.x.to_f64() + (lx * cos_r - ly * sin_r)).to_f32()
+    let cy = (t.y.to_f64() + (lx * sin_r + ly * cos_r)).to_f32()
+    if !std.f32.is_finite(cx) || !std.f32.is_finite(cy) { return .None }
+    .Some([cx, cy])
+}
+
+pub fn InpaintMaskOverlayState.begin_drag(mut s: InpaintMaskOverlayState, uv: NormalizedMaskPoint) {
+    if !s.active { return }
+    let .Some(clamped) = clamp_uv(uv) else { return }
+    match s.tool {
+        .Rect => {
+            // `InpaintMask` submits a single geometry mode; clear any prior brush strokes so
+            // what is visible on canvas always matches what gets submitted.
+            s.strokes.clear()
+            s.active_rect_origin = .Some(clamped)
+            s.active_rect_current = .Some(clamped)
+            s.active_stroke = .None
+        }
+        .Brush => {
+            s.rects.clear()
+            s.active_rect_origin = .None
+            s.active_rect_current = .None
+            s.active_stroke = .None
+            if s.strokes.len() < MAX_INPAINT_BRUSH_STROKES
+                && s.total_brush_points() < MAX_INPAINT_TOTAL_BRUSH_POINTS {
+                s.active_stroke = .Some([clamped])
+            }
+        }
+    }
+}
+
+pub fn InpaintMaskOverlayState.update_drag(mut s: InpaintMaskOverlayState, uv: NormalizedMaskPoint) {
+    if !s.active { return }
+    let .Some(clamped) = clamp_uv(uv) else { return }
+    match s.tool {
+        .Rect => {
+            if s.active_rect_origin is .Some(_) {
+                s.active_rect_current = .Some(clamped)
+            }
+        }
+        .Brush => {
+            let total = s.total_brush_points()
+            if s.active_stroke is .Some(points) {
+                let n = points.len()
+                let is_dup = n > 0u64 && points[n - 1u64] == clamped
+                if !is_dup
+                    && n < MAX_INPAINT_STROKE_POINTS
+                    && total < MAX_INPAINT_TOTAL_BRUSH_POINTS {
+                    let next = points.clone()
+                    next.push(clamped)
+                    s.active_stroke = .Some(move next)
+                }
+            }
+        }
+    }
+}
+
+pub fn InpaintMaskOverlayState.end_drag(mut s: InpaintMaskOverlayState) {
+    if !s.active { return }
+    match s.tool {
+        .Rect => {
+            if s.active_rect_preview() is .Some(rect)
+                && s.rects.len() < MAX_INPAINT_MASK_RECTS {
+                s.rects.push(rect)
+            }
+            s.active_rect_origin = .None
+            s.active_rect_current = .None
+        }
+        .Brush => {
+            let committed_points: u64 = 0
+            for st in s.strokes { committed_points += st.points.len() }
+            if std.mem.replace(mut s.active_stroke, .None) is .Some(points) {
+                if !points.is_empty()
+                    && s.strokes.len() < MAX_INPAINT_BRUSH_STROKES
+                    && committed_points + points.len() <= MAX_INPAINT_TOTAL_BRUSH_POINTS {
+                    s.strokes.push(InpaintBrushStroke {
+                        points: move points
+                        radius: s.brush_radius
+                    })
+                }
+            }
+        }
+    }
+}
+
+pub fn InpaintMaskOverlayState.clear_mask(mut s: InpaintMaskOverlayState) {
+    s.rects.clear()
+    s.strokes.clear()
+    s.active_rect_origin = .None
+    s.active_rect_current = .None
+    s.active_stroke = .None
+}
+
+pub fn InpaintMaskOverlayState.cancel(mut s: InpaintMaskOverlayState) {
+    s.active = false
+    s.composition_id = .None
+    s.page_id = .None
+    s.layer_id = .None
+    s.asset_id = .None
+    s.clear_mask()
+    s.prompt = ""
+}
+
+priv fn InpaintMaskOverlayState.build_mask(s: InpaintMaskOverlayState) -> Result<InpaintMask, InpaintMaskOverlayError> {
+    match s.tool {
+        .Rect => {
+            if !s.rects.is_empty() {
+                .Ok(.NormalizedRects { rects: s.rects.clone() })
+            } else if !s.strokes.is_empty() {
+                .Ok(.BrushStrokes { strokes: s.strokes.clone() })
+            } else {
+                .Err(.EmptyMask)
+            }
+        }
+        .Brush => {
+            if !s.strokes.is_empty() {
+                .Ok(.BrushStrokes { strokes: s.strokes.clone() })
+            } else if !s.rects.is_empty() {
+                .Ok(.NormalizedRects { rects: s.rects.clone() })
+            } else {
+                .Err(.EmptyMask)
+            }
+        }
+    }
+}
+
+/// Builds a validated Magic Erase (`prompt: None`) `InpaintEditRequest`.
+pub fn InpaintMaskOverlayState.build_erase_request(
+    s: InpaintMaskOverlayState,
+    tool_id: Option<str>,
+) -> Result<InpaintEditRequest, InpaintMaskOverlayError> {
+    if !s.active { return .Err(.NoSelectedLayer) }
+    let mask = match s.build_mask() {
+        .Ok(m) => m
+        .Err(e) => return .Err(e)
+    }
+    let req = InpaintEditRequest {
+        asset_id: s.target_asset_id()
+        composition_id: s.composition_id.clone()
+        page_id: s.page_id.clone()
+        layer_id: s.layer_id.clone()
+        tool_id: tool_id.clone()
+        mask: move mask
+        prompt: .None
+        seed: .None
+        apply_mode: s.apply_mode()
+    }
+    if (try req.validate()) is .Err(_) { return .Err(.InvalidRequest) }
+    .Ok(move req)
+}
+
+/// Builds a validated Generative Fill `InpaintEditRequest` using the current prompt.
+pub fn InpaintMaskOverlayState.build_fill_request(
+    s: InpaintMaskOverlayState,
+    tool_id: Option<str>,
+) -> Result<InpaintEditRequest, InpaintMaskOverlayError> {
+    if !s.active { return .Err(.NoSelectedLayer) }
+    if s.prompt.len() > MAX_INPAINT_PROMPT_BYTES || contains_nul(s.prompt) {
+        return .Err(.PromptTooLong)
+    }
+    let mask = match s.build_mask() {
+        .Ok(m) => m
+        .Err(e) => return .Err(e)
+    }
+    let trimmed = s.prompt.trim()
+    let prompt: Option<str> = if trimmed.is_empty() { .None } else { .Some(trimmed) }
+    let req = InpaintEditRequest {
+        asset_id: s.target_asset_id()
+        composition_id: s.composition_id.clone()
+        page_id: s.page_id.clone()
+        layer_id: s.layer_id.clone()
+        tool_id: tool_id.clone()
+        mask: move mask
+        prompt
+        seed: .None
+        apply_mode: s.apply_mode()
+    }
+    if (try req.validate()) is .Err(_) { return .Err(.InvalidRequest) }
+    .Ok(move req)
+}
+
+priv fn clamp_uv(uv: NormalizedMaskPoint) -> Option<NormalizedMaskPoint> {
+    if !std.f32.is_finite(uv.x) || !std.f32.is_finite(uv.y) { return .None }
+    .Some(NormalizedMaskPoint {
+        x: std.f32.clamp(uv.x, 0.0, 1.0)
+        y: std.f32.clamp(uv.y, 0.0, 1.0)
+    })
+}
+
+priv fn rect_from_two_uv_points(
+    a: NormalizedMaskPoint,
+    b: NormalizedMaskPoint,
+) -> Option<NormalizedMaskRect> {
+    let x0 = std.f32.clamp(std.num.min(a.x, b.x), 0.0, 1.0)
+    let y0 = std.f32.clamp(std.num.min(a.y, b.y), 0.0, 1.0)
+    let x1 = std.f32.clamp(std.num.max(a.x, b.x), 0.0, 1.0)
+    let y1 = std.f32.clamp(std.num.max(a.y, b.y), 0.0, 1.0)
+    let width = std.num.min(x1 - x0, 1.0 - x0)
+    let height = std.num.min(y1 - y0, 1.0 - y0)
+    if !std.f32.is_finite(width) || !std.f32.is_finite(height)
+        || width < MIN_RECT_EXTENT || height < MIN_RECT_EXTENT {
+        return .None
+    }
+    .Some(NormalizedMaskRect { x: x0, y: y0, width, height })
+}
+
+/// Computes the bounding normalized UV rectangle covering a brush stroke's points and radius.
+pub fn stroke_bounding_uv_rect(
+    points: [NormalizedMaskPoint],
+    radius: f32,
+) -> Option<NormalizedMaskRect> {
+    if points.len == 0u64 || !std.f32.is_finite(radius) { return .None }
+    let min_x: f32 = 1.0
+    let min_y: f32 = 1.0
+    let max_x: f32 = 0.0
+    let max_y: f32 = 0.0
+    for pt in points {
+        min_x = std.num.min(min_x, pt.x)
+        min_y = std.num.min(min_y, pt.y)
+        max_x = std.num.max(max_x, pt.x)
+        max_y = std.num.max(max_y, pt.y)
+    }
+    let pad = std.f32.clamp(radius, MIN_MASK_BRUSH_RADIUS, MAX_MASK_BRUSH_RADIUS)
+    let x0 = std.f32.clamp(min_x - pad, 0.0, 1.0)
+    let y0 = std.f32.clamp(min_y - pad, 0.0, 1.0)
+    let x1 = std.f32.clamp(max_x + pad, 0.0, 1.0)
+    let y1 = std.f32.clamp(max_y + pad, 0.0, 1.0)
+    let width = std.num.min(std.num.max(x1 - x0, MIN_RECT_EXTENT), 1.0 - x0)
+    let height = std.num.min(std.num.max(y1 - y0, MIN_RECT_EXTENT), 1.0 - y0)
+    .Some(NormalizedMaskRect { x: x0, y: y0, width, height })
+}
+
+/// Computes an oriented slot-local rectangle `([x, y, w, h], rotation_rad)` centered at the
+/// rotated box's slot-local center, matching `oriented_slot_rect_for_uv_box` in Rust.
+pub fn oriented_slot_rect_for_uv_box(
+    state: InpaintMaskOverlayState,
+    project: zonda.doc.Project,
+    comp_id: str,
+    page_id: str,
+    vp: zonda.canvas_math.CanvasViewportTransform,
+    uv_rect: NormalizedMaskRect,
+) -> Option<([f32; 4], f32)> {
+    let .Some(layer) = state.find_target_layer(project, comp_id, page_id) else { return .None }
+    let .Some(nat) = zonda.canvas_math.layer_natural_size(project, layer) else { return .None }
+    let nat_w = nat[0]
+    let nat_h = nat[1]
+    let t = layer.transform
+    let center_uv = NormalizedMaskPoint {
+        x: uv_rect.x + uv_rect.width * 0.5
+        y: uv_rect.y + uv_rect.height * 0.5
+    }
+    let .Some(center_canvas) = state.layer_uv_to_canvas_point(project, comp_id, page_id, center_uv) else { return .None }
+    let .Some(center_slot) = vp.canvas_to_slot_local(center_canvas) else { return .None }
+    let cx = center_slot[0]
+    let cy = center_slot[1]
+
+    let scale_x = vp.fitted_rect[2] / std.num.max(vp.canvas_width.to_f32(), 1.0)
+    let scale_y = vp.fitted_rect[3] / std.num.max(vp.canvas_height.to_f32(), 1.0)
+    let w = std.num.max(uv_rect.width * nat_w * std.f32.abs(t.scale_x) * scale_x, 2.0)
+    let h = std.num.max(uv_rect.height * nat_h * std.f32.abs(t.scale_y) * scale_y, 2.0)
+    let x = cx - w * 0.5
+    let y = cy - h * 0.5
+    if !std.f32.is_finite(x) || !std.f32.is_finite(y) || !std.f32.is_finite(w) || !std.f32.is_finite(h) {
+        return .None
+    }
+    .Some(([x, y, w, h], (t.rotation_deg.to_f64() * DEG_TO_RAD_F64).to_f32()))
+}

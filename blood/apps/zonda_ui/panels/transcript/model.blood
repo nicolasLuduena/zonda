@@ -1,0 +1,999 @@
+/// Pure UI-free data model, projection, validation, and localization for the Transcript panel (U12).
+///
+/// Ported from `crates/zonda-ui/src/transcript.rs` and transcript mirror helpers from
+/// `crates/zonda-ui/src/daemon.rs` and `crates/zonda-ui/src/shell.rs`.
+namespace zonda_ui.panels.transcript
+
+/// Maximum number of word rows materialized in the Transcript tab UI per pass so very large
+/// transcripts stay well within the 120Hz UI frame budget.
+pub const MAX_VISIBLE_TRANSCRIPT_WORDS: u64 = 256u64
+
+/// Maximum number of transcript documents cached simultaneously inside a single mirror.
+pub const MAX_MIRROR_TRANSCRIPT_DOCS: u64 = 64u64
+
+/// Inclusive word-index selection range inside the active Whisper transcript.
+///
+/// `anchor` records the first clicked word and `focus` records the most recently extended word;
+/// `start_index` and `end_index` always normalize into ascending order.
+@derive(Copy, Eq, Hash, Show)
+pub struct WordSpanSelection {
+    pub anchor: u32
+    pub focus: u32
+}
+
+/// Creates a single-word selection covering `index..=index`.
+pub fn WordSpanSelection.single(index: u32) -> WordSpanSelection {
+    WordSpanSelection { anchor: index, focus: index }
+}
+
+/// Creates a normalized inclusive range covering `min(start, end)..=max(start, end)`.
+pub fn WordSpanSelection.range(start: u32, end: u32) -> WordSpanSelection {
+    if start <= end {
+        WordSpanSelection { anchor: start, focus: end }
+    } else {
+        WordSpanSelection { anchor: end, focus: start }
+    }
+}
+
+/// Returns the inclusive lower word index of the selection.
+pub fn WordSpanSelection.start_index(s: WordSpanSelection) -> u32 {
+    if s.anchor <= s.focus { s.anchor } else { s.focus }
+}
+
+/// Returns the inclusive upper word index of the selection.
+pub fn WordSpanSelection.end_index(s: WordSpanSelection) -> u32 {
+    if s.anchor <= s.focus { s.focus } else { s.anchor }
+}
+
+/// Returns the number of selected words (always `>= 1`).
+pub fn WordSpanSelection.word_count(s: WordSpanSelection) -> u32 {
+    let start = s.start_index()
+    let end = s.end_index()
+    let diff = if end >= start { end - start } else { 0u32 }
+    if diff == 4_294_967_295u32 { 4_294_967_295u32 } else { diff + 1u32 }
+}
+
+/// Returns `true` when `index` falls inside `[start_index, end_index]`.
+pub fn WordSpanSelection.contains(s: WordSpanSelection, index: u32) -> bool {
+    index >= s.start_index() && index <= s.end_index()
+}
+
+/// UI-ready view row for a single timed word token inside `ActiveTranscriptView`.
+@derive(Eq, Show)
+pub struct TranscriptWordRow {
+    pub index: u32
+    pub text: str
+    pub transcript_start: zonda.time.Ticks
+    pub transcript_end: zonda.time.Ticks
+    pub timeline_start: zonda.time.Ticks
+    pub timeline_end: zonda.time.Ticks
+    pub confidence_bps: Option<u16> = .None
+    pub is_selected: bool = false
+    pub is_span_start: bool = false
+    pub is_span_end: bool = false
+}
+
+/// Selectable transcript entry available for the active timed `Composition`.
+@derive(Eq, Show)
+pub struct AvailableTranscriptOption {
+    pub transcript_id: str
+    pub language: str
+    pub word_count: u32
+    pub duration: zonda.time.Ticks
+    pub is_active: bool = false
+}
+
+/// Resolved read-only projection of the active timed `Composition`'s Whisper transcript.
+@derive(Eq, Show)
+pub struct ActiveTranscriptView {
+    pub composition_id: str
+    pub composition_name: str
+    pub timeline_duration: zonda.time.Ticks
+    pub transcript_id: str
+    pub language: str
+    pub asset_path: str
+    pub timeline_offset: zonda.time.Ticks
+    pub total_word_count: u32
+    pub truncated_word_count: u64
+    pub duration: zonda.time.Ticks
+    pub available_transcripts: Vec<AvailableTranscriptOption>
+    pub words: Vec<TranscriptWordRow>
+    pub selection: Option<WordSpanSelection> = .None
+    pub selected_timeline_range: Option<(zonda.time.Ticks, zonda.time.Ticks)> = .None
+    pub cut_mode: zonda.proto.TranscriptCutMode = .DeleteSpans
+    pub can_dispatch_cut: bool = false
+}
+
+/// Summary metadata for an active timed `Composition`.
+@derive(Eq, Show)
+pub struct TimedCompositionMeta {
+    pub composition_id: str
+    pub composition_name: str
+    pub canvas_width: u32
+    pub canvas_height: u32
+    pub frame_rate: zonda.time.FrameRate
+    pub duration: zonda.time.Ticks
+}
+
+/// Structured validation errors produced before dispatching a `TranscriptCut` transaction.
+@derive(Eq, Show)
+pub enum TranscriptActionError {
+    CompositionNotFound { id: str }
+    CompositionNotTimed { id: str }
+    TranscriptNotFound { id: str }
+    TranscriptDocumentNotLoaded { id: str }
+    NoWordSpanSelected
+    WordIndexOutOfRange { index: u32, word_count: u32 }
+    CannotDeleteAllWords { word_count: u32 }
+    NoRemovableRanges
+    SpanExceedsTimelineDuration
+    SharedAcrossCompositions { transcript_id: str, other_composition_id: str }
+    Protocol { reason: str }
+}
+
+/// Pure UI interaction state for the Studio Transcript tab.
+@derive(Eq, Show)
+pub struct TranscriptPanelState {
+    pub selected_transcript_id: Option<str> = .None
+    pub selection: Option<WordSpanSelection> = .None
+    pub span_extend_armed: bool = false
+    pub cut_mode: zonda.proto.TranscriptCutMode = .DeleteSpans
+    pub last_seek_word_index: Option<u32> = .None
+    pub last_seek_tick: Option<zonda.time.Ticks> = .None
+    pub cut_pending: bool = false
+    pub panel_error: Option<str> = .None
+    pub panel_notice: Option<str> = .None
+}
+
+impl std.Default for TranscriptPanelState {
+    fn default() -> TranscriptPanelState { TranscriptPanelState.new() }
+}
+
+/// Creates an empty Transcript panel state defaulting to `TranscriptCutMode.DeleteSpans`.
+pub fn TranscriptPanelState.new() -> TranscriptPanelState { TranscriptPanelState {} }
+
+pub fn TranscriptPanelState.selected_transcript_id(s: TranscriptPanelState) -> Option<str> {
+    s.selected_transcript_id.clone()
+}
+
+/// Selects a specific transcript by ID and clears stale selection/messages.
+pub fn TranscriptPanelState.select_transcript(mut s: TranscriptPanelState, transcript_id: str) {
+    s.selected_transcript_id = .Some(transcript_id.clone())
+    s.selection = .None
+    s.span_extend_armed = false
+    s.last_seek_word_index = .None
+    s.last_seek_tick = .None
+    s.panel_error = .None
+    s.panel_notice = .None
+}
+
+pub fn TranscriptPanelState.selection(s: TranscriptPanelState) -> Option<WordSpanSelection> { s.selection }
+
+pub fn TranscriptPanelState.span_extend_armed(s: TranscriptPanelState) -> bool { s.span_extend_armed }
+
+/// Toggles armed multi-word span extension. Arms only when an anchor word is selected.
+pub fn TranscriptPanelState.toggle_span_extend(mut s: TranscriptPanelState) -> bool {
+    s.set_span_extend_armed(!s.span_extend_armed)
+    s.span_extend_armed
+}
+
+pub fn TranscriptPanelState.set_span_extend_armed(mut s: TranscriptPanelState, armed: bool) {
+    s.span_extend_armed = armed && s.selection is .Some(_)
+}
+
+pub fn TranscriptPanelState.cut_mode(s: TranscriptPanelState) -> zonda.proto.TranscriptCutMode { s.cut_mode }
+
+pub fn TranscriptPanelState.set_cut_mode(mut s: TranscriptPanelState, mode: zonda.proto.TranscriptCutMode) {
+    s.cut_mode = mode
+    s.panel_error = .None
+}
+
+pub fn TranscriptPanelState.last_seek_word_index(s: TranscriptPanelState) -> Option<u32> { s.last_seek_word_index }
+
+pub fn TranscriptPanelState.last_seek_tick(s: TranscriptPanelState) -> Option<zonda.time.Ticks> { s.last_seek_tick }
+
+pub fn TranscriptPanelState.is_cut_pending(s: TranscriptPanelState) -> bool { s.cut_pending }
+
+pub fn TranscriptPanelState.set_cut_pending(mut s: TranscriptPanelState, pending: bool) { s.cut_pending = pending }
+
+pub fn TranscriptPanelState.error(s: TranscriptPanelState) -> Option<str> { s.panel_error.clone() }
+
+pub fn TranscriptPanelState.set_error(mut s: TranscriptPanelState, error: Option<str>) { s.panel_error = error.clone() }
+
+pub fn TranscriptPanelState.notice(s: TranscriptPanelState) -> Option<str> { s.panel_notice.clone() }
+
+pub fn TranscriptPanelState.set_notice(mut s: TranscriptPanelState, notice: Option<str>) { s.panel_notice = notice.clone() }
+
+/// Handles a user clicking `word_index`: records the exact seek target and updates the
+/// word-span selection (extending from the prior anchor when `extend` or `span_extend_armed`).
+pub fn TranscriptPanelState.click_word(
+    mut s: TranscriptPanelState,
+    word_index: u32,
+    seek_tick: zonda.time.Ticks,
+    extend: bool,
+) -> WordSpanSelection {
+    s.last_seek_word_index = .Some(word_index)
+    s.last_seek_tick = .Some(seek_tick)
+    s.panel_error = .None
+
+    if (extend || s.span_extend_armed) && s.selection is .Some(prev) {
+        let next = WordSpanSelection { anchor: prev.anchor, focus: word_index }
+        s.selection = .Some(next)
+        s.span_extend_armed = false
+        return next
+    }
+    s.select_word_span(word_index, word_index)
+}
+
+/// Explicitly selects an inclusive word span `[start_index..=end_index]`.
+pub fn TranscriptPanelState.select_word_span(
+    mut s: TranscriptPanelState,
+    start_index: u32,
+    end_index: u32,
+) -> WordSpanSelection {
+    let next = if start_index == end_index {
+        WordSpanSelection.single(start_index)
+    } else {
+        WordSpanSelection.range(start_index, end_index)
+    }
+    s.selection = .Some(next)
+    s.span_extend_armed = false
+    s.panel_error = .None
+    next
+}
+
+/// Clears the active word selection and disarms span extension.
+pub fn TranscriptPanelState.clear_selection(mut s: TranscriptPanelState) {
+    s.selection = .None
+    s.span_extend_armed = false
+}
+
+/// Reconciles selection and active transcript ID after a mirror diff, cut, or deliverable switch.
+pub fn TranscriptPanelState.reconcile_with_view(
+    mut s: TranscriptPanelState,
+    active_transcript_id: Option<str>,
+    word_count: u32,
+) {
+    if s.selected_transcript_id != active_transcript_id {
+        s.selected_transcript_id = active_transcript_id.clone()
+        s.selection = .None
+        s.span_extend_armed = false
+        s.last_seek_word_index = .None
+        s.last_seek_tick = .None
+        s.panel_error = .None
+        s.panel_notice = .None
+        return
+    }
+    if word_count == 0u32 || (s.selection is .Some(sel) && sel.end_index() >= word_count) {
+        s.selection = .None
+        s.span_extend_armed = false
+    }
+    if s.last_seek_word_index is .Some(idx) && idx >= word_count {
+        s.last_seek_word_index = .None
+    }
+}
+
+/// Resets all Transcript panel state back to defaults (project switch or disconnect).
+pub fn TranscriptPanelState.reset(mut s: TranscriptPanelState) {
+    s.selected_transcript_id = .None
+    s.selection = .None
+    s.span_extend_armed = false
+    s.cut_mode = .DeleteSpans
+    s.last_seek_word_index = .None
+    s.last_seek_tick = .None
+    s.cut_pending = false
+    s.panel_error = .None
+    s.panel_notice = .None
+}
+
+priv fn pad2(v: u64) -> str {
+    if v < 10u64 { "0$v" } else { "$v" }
+}
+
+priv fn pad3(v: u64) -> str {
+    if v < 10u64 { "00$v" } else if v < 100u64 { "0$v" } else { "$v" }
+}
+
+priv fn ticks_to_total_ms(ticks: zonda.time.Ticks) -> u64 {
+    let raw = ticks.as_i64()
+    let clamped: u64 = if raw <= 0i64 { 0u64 } else { raw.to_u64() }
+    let tps: u64 = zonda.time.TICKS_PER_SECOND.to_u64()
+    let prod = std.u64.mul_wide(clamped, 1000u64)
+    let half = tps / 2u64
+    let lo = prod.lo.wrapping_add(half)
+    let hi = prod.hi + (if lo < prod.lo { 1u64 } else { 0u64 })
+    let div_res: Option<(u64, u64)> = try std.u64.div_rem_wide(std.u64.Wide { hi, lo }, tps)
+    match div_res {
+        .Some((q, _)) => q
+        .None => 0u64
+    }
+}
+
+/// Formats an exact `zonda.time.Ticks` timestamp into fixed-width integer `MM:SS.mmm`
+/// (or `HH:MM:SS.mmm` when `>= 1 hour`) with zero floating-point drift.
+pub fn format_transcript_timestamp(ticks: zonda.time.Ticks) -> str {
+    let total_ms = ticks_to_total_ms(ticks)
+    let ms = total_ms % 1000u64
+    let total_secs = total_ms / 1000u64
+    let secs = total_secs % 60u64
+    let total_mins = total_secs / 60u64
+    let mins = total_mins % 60u64
+    let hours = total_mins / 60u64
+    if hours > 0u64 {
+        "${pad2(hours)}:${pad2(mins)}:${pad2(secs)}.${pad3(ms)}"
+    } else {
+        "${pad2(mins)}:${pad2(secs)}.${pad3(ms)}"
+    }
+}
+
+/// Formats an exact `zonda.time.Ticks` playhead timestamp as fixed-width `HH:MM:SS.mmm`
+/// matching `crates/zonda-ui/src/playback.rs::format_timecode`.
+pub fn format_timecode(ticks: zonda.time.Ticks) -> str {
+    let total_ms = ticks_to_total_ms(ticks)
+    let ms = total_ms % 1000u64
+    let total_secs = total_ms / 1000u64
+    let secs = total_secs % 60u64
+    let total_mins = total_secs / 60u64
+    let mins = total_mins % 60u64
+    let hours = total_mins / 60u64
+    "${pad2(hours)}:${pad2(mins)}:${pad2(secs)}.${pad3(ms)}"
+}
+
+priv fn hex_lower_nibble(n: u8) -> u8 {
+    if n < 10u8 { '0' + n } else { 'a' + (n - 10u8) }
+}
+
+/// Returns a deterministic, collision-free element key for a transcript selector button.
+///
+/// Uses an injective byte encoding so colliding raw identifiers like `"a:1"`, `"a-1"`, `"a_1"`,
+/// `"a/1"`, and `"TR-EN"` always map to strictly distinct element keys.
+pub fn transcript_selector_key(transcript_id: str) -> str {
+    if transcript_id.is_empty() {
+        return "transcript-select-_empty_"
+    }
+    let buf = std.bytes.Bytes.with_capacity(18u64 + transcript_id.len() * 2u64)
+    buf.push_str("transcript-select-")
+    for i in 0u64..transcript_id.len() {
+        let b = transcript_id.byte(i)
+        let is_plain = (b >= '0' && b <= '9')
+            || (b >= 'a' && b <= 'z')
+            || (b >= 'A' && b <= 'Z')
+            || b == '-'
+        if is_plain {
+            buf.push_byte(b)
+        } else if b == '_' {
+            buf.push_str("__")
+        } else {
+            buf.push_byte('_')
+            buf.push_byte(hex_lower_nibble((b >> 4u8) & 0x0Fu8))
+            buf.push_byte(hex_lower_nibble(b & 0x0Fu8))
+            buf.push_byte('_')
+        }
+    }
+    std.text.from_utf8_lossy(buf.view_of())
+}
+
+/// Returns the deterministic element key for clickable word token `word_index`.
+pub fn transcript_word_key(word_index: u32) -> str {
+    "transcript-word-$word_index"
+}
+
+/// Formats a deterministic machine-readable state marker stored in `transcript-state-summary`
+/// for structured tree assertions.
+pub fn format_transcript_tree_marker(
+    transcript_id: str,
+    word_count: u32,
+    selection: Option<WordSpanSelection>,
+    last_seek_tick: Option<zonda.time.Ticks>,
+    cut_mode: zonda.proto.TranscriptCutMode,
+) -> str {
+    let sel_part = match selection {
+        .Some(sel) => "${sel.start_index()}..=${sel.end_index()}"
+        .None => "none"
+    }
+    let seek_part = match last_seek_tick {
+        .Some(tick) => "${tick.as_i64()}"
+        .None => "none"
+    }
+    let mode_part = match cut_mode {
+        .DeleteSpans => "delete"
+        .KeepSpans => "keep"
+    }
+    "transcript=$transcript_id;words=$word_count;sel=$sel_part;seek=$seek_part;mode=$mode_part"
+}
+
+/// Decodes raw transcript JSON documents from a mirror's `Map<str, str>` cache into typed
+/// `zonda.doc.TranscriptDocument` values, skipping any malformed entry.
+pub fn decode_transcript_docs(raw_docs: Map<str, str>) -> Map<str, zonda.doc.TranscriptDocument> {
+    let out: Map<str, zonda.doc.TranscriptDocument> = Map.new()
+    for id in zonda.doc.sorted_keys(raw_docs) {
+        let .Some(raw) = raw_docs.get_view(id) else { continue }
+        let parsed = try zonda.doc.TranscriptDocument.from_json_str(raw)
+        if move parsed is .Ok(doc) {
+            out.insert(id.clone(), move doc)
+        }
+    }
+    out
+}
+
+/// Verifies that every cached `TranscriptDocument` matches its `Project.transcripts` asset
+/// metadata and that any newly registered transcript in `ops` is present unless capped at
+/// `MAX_MIRROR_TRANSCRIPT_DOCS`.
+///
+/// Ported from `crates/zonda-ui/src/daemon.rs::transcript_docs_consistent_with_project`.
+pub fn transcript_docs_consistent_with_project(
+    project: zonda.doc.Project,
+    transcript_docs: Map<str, zonda.doc.TranscriptDocument>,
+    ops: [zonda.proto.DiffOp],
+) -> bool {
+    for id in zonda.doc.sorted_keys(transcript_docs) {
+        let .Some(doc) = transcript_docs.get_view(id) else { continue }
+        let .Some(asset) = project.transcripts.get_view(id) else { return false }
+        if doc.id != asset.id
+            || doc.language != asset.language
+            || doc.words.len() != asset.word_count.to_u64()
+            || doc.duration() != asset.duration
+        {
+            return false
+        }
+    }
+    for op in ops {
+        if op is .TranscriptRegistered { transcript } {
+            if !transcript_docs.contains(transcript.id)
+                && transcript_docs.len() < MAX_MIRROR_TRANSCRIPT_DOCS
+            {
+                return false
+            }
+        }
+    }
+    true
+}
+
+/// Resolves the active timed `Composition` from `project` if one is active.
+///
+/// Priority matches `crates/zonda-ui/src/playback.rs::resolve_active_timed_composition`:
+/// 1. `selected_deliverable_id`'s composition (if present and timed)
+/// 2. `selected_composition_id` (if present and timed)
+/// 3. First deliverable's composition in sorted key order (if present and timed)
+/// 4. First composition in `project.compositions` in sorted key order (if timed)
+pub fn resolve_active_timed_composition(
+    project: zonda.doc.Project,
+    selected_deliverable_id: Option<str>,
+    selected_composition_id: Option<str>,
+) -> Option<TimedCompositionMeta> {
+    let comp_id_opt: Option<str> = .None
+    if selected_deliverable_id is .Some(deliv_id)
+        && project.deliverables.get_view(deliv_id) is .Some(deliv)
+    {
+        comp_id_opt = .Some(deliv.composition_id.clone())
+    }
+    if comp_id_opt is .None
+        && selected_composition_id is .Some(cid)
+        && project.compositions.contains(cid)
+    {
+        comp_id_opt = .Some(cid.clone())
+    }
+    if comp_id_opt is .None {
+        let deliv_keys = zonda.doc.sorted_keys(project.deliverables)
+        if !deliv_keys.is_empty() && project.deliverables.get_view(deliv_keys[0]) is .Some(deliv) {
+            comp_id_opt = .Some(deliv.composition_id.clone())
+        }
+    }
+    if comp_id_opt is .None {
+        let comp_keys = zonda.doc.sorted_keys(project.compositions)
+        if !comp_keys.is_empty() {
+            comp_id_opt = .Some(comp_keys[0].clone())
+        }
+    }
+    let .Some(comp_id) = comp_id_opt else { return .None }
+    let .Some(comp) = project.compositions.get_view(comp_id) else { return .None }
+    match comp.body {
+        .Timed { timeline } => .Some(TimedCompositionMeta {
+            composition_id: comp.id.clone(),
+            composition_name: comp.name.clone(),
+            canvas_width: timeline.width,
+            canvas_height: timeline.height,
+            frame_rate: timeline.frame_rate,
+            duration: timeline.duration,
+        })
+        .Static { .. } => .None
+    }
+}
+
+priv fn u64_to_u32_sat(v: u64) -> u32 {
+    if v > 4_294_967_295u64 { 4_294_967_295u32 } else { v.to_u32() }
+}
+
+priv fn clamp_to_timeline(tick: zonda.time.Ticks, duration: zonda.time.Ticks) -> zonda.time.Ticks {
+    let dur = if duration.as_i64() < 0i64 { 0i64 } else { duration.as_i64() }
+    let raw = tick.as_i64()
+    if raw < 0i64 {
+        zonda.time.ZERO
+    } else if raw > dur {
+        zonda.time.Ticks.new(dur)
+    } else {
+        tick
+    }
+}
+
+priv fn max_ticks(a: zonda.time.Ticks, b: zonda.time.Ticks) -> zonda.time.Ticks {
+    if a >= b { a } else { b }
+}
+
+priv fn find_other_caption_referencing_composition(
+    project: zonda.doc.Project,
+    active_composition_id: str,
+    transcript_id: str,
+) -> Option<str> {
+    for other_id in zonda.doc.sorted_keys(project.compositions) {
+        if other_id == active_composition_id { continue }
+        let .Some(other_comp) = project.compositions.get_view(other_id) else { continue }
+        if other_comp.body is .Timed { timeline } {
+            for track in timeline.tracks {
+                if !(track.kind is .Caption) { continue }
+                for clip in track.clips {
+                    if clip.media_id == transcript_id {
+                        return .Some(other_id.clone())
+                    }
+                }
+            }
+        }
+    }
+    .None
+}
+
+priv fn resolve_candidate_transcript_ids(
+    project: zonda.doc.Project,
+    transcript_docs: Map<str, zonda.doc.TranscriptDocument>,
+    composition_id: str,
+    timeline: zonda.doc.Timeline,
+) -> Vec<str> {
+    let ordered: Vec<str> = []
+    let seen: Set<str> = Set.new()
+
+    // Priority 1: Transcripts explicitly bound to Caption tracks on this composition.
+    for track in timeline.tracks {
+        if !(track.kind is .Caption) { continue }
+        for clip in track.clips {
+            if project.transcripts.contains(clip.media_id)
+                && transcript_docs.contains(clip.media_id)
+                && seen.insert(clip.media_id.clone())
+            {
+                ordered.push(clip.media_id.clone())
+            }
+        }
+    }
+
+    // Priority 2: Transcripts whose source_media_id matches media used on this composition
+    // (excluding transcripts exclusively owned by another composition's Caption track).
+    let comp_media_ids: Set<str> = Set.new()
+    for track in timeline.tracks {
+        if !(track.kind is .Caption) {
+            for clip in track.clips {
+                let _ = comp_media_ids.insert(clip.media_id.clone())
+            }
+        }
+    }
+    for audio_track in project.audio_tracks_for(composition_id) {
+        for clip in audio_track.clips {
+            let _ = comp_media_ids.insert(clip.media_id.clone())
+        }
+    }
+
+    for id in zonda.doc.sorted_keys(project.transcripts) {
+        if seen.contains(id) || !transcript_docs.contains(id) { continue }
+        let .Some(asset) = project.transcripts.get_view(id) else { continue }
+        if asset.source_media_id is .Some(mid)
+            && comp_media_ids.contains(mid)
+            && find_other_caption_referencing_composition(project, composition_id, id) is .None
+            && seen.insert(id.clone())
+        {
+            ordered.push(id.clone())
+        }
+    }
+
+    // Priority 3: Any remaining project transcripts not bound to another composition's Caption track.
+    if ordered.is_empty() {
+        for id in zonda.doc.sorted_keys(project.transcripts) {
+            if !transcript_docs.contains(id) { continue }
+            if find_other_caption_referencing_composition(project, composition_id, id) is .None
+                && seen.insert(id.clone())
+            {
+                ordered.push(id.clone())
+            }
+        }
+    }
+
+    ordered
+}
+
+priv fn resolve_transcript_timeline_offset(
+    timeline: zonda.doc.Timeline,
+    transcript_id: str,
+) -> zonda.time.Ticks {
+    for track in timeline.tracks {
+        if !(track.kind is .Caption) { continue }
+        for clip in track.clips {
+            if clip.media_id == transcript_id && clip.timeline_in >= clip.source_in {
+                let diff = try clip.timeline_in.checked_sub(clip.source_in)
+                if diff is .Ok(offset) { return offset }
+            }
+        }
+    }
+    zonda.time.ZERO
+}
+
+/// Resolves the active timed `Composition`'s clickable Whisper transcript view.
+///
+/// Returns `.None` when the active composition is static, absent, or has no loaded transcript.
+pub fn resolve_active_transcript_view(
+    project: zonda.doc.Project,
+    transcript_docs: Map<str, zonda.doc.TranscriptDocument>,
+    selected_deliverable_id: Option<str>,
+    selected_composition_id: Option<str>,
+    panel_state: TranscriptPanelState,
+) -> Option<ActiveTranscriptView> {
+    let .Some(meta) = resolve_active_timed_composition(
+        project,
+        selected_deliverable_id,
+        selected_composition_id,
+    ) else { return .None }
+    let .Some(comp) = project.compositions.get_view(meta.composition_id) else { return .None }
+    let .Timed { timeline } = comp.body else { return .None }
+
+    let candidate_ids = resolve_candidate_transcript_ids(
+        project,
+        transcript_docs,
+        meta.composition_id,
+        timeline,
+    )
+    if candidate_ids.is_empty() { return .None }
+
+    let active_id = if panel_state.selected_transcript_id() is .Some(sel_id)
+        && candidate_ids.contains(sel_id)
+    {
+        sel_id.clone()
+    } else {
+        candidate_ids[0].clone()
+    }
+
+    let .Some(asset) = project.transcripts.get_view(active_id) else { return .None }
+    let .Some(doc) = transcript_docs.get_view(active_id) else { return .None }
+    let timeline_offset = resolve_transcript_timeline_offset(timeline, active_id)
+
+    let total_word_count = u64_to_u32_sat(doc.words.len())
+    let active_selection: Option<WordSpanSelection> = match panel_state.selection() {
+        .Some(sel) if sel.end_index() < total_word_count => .Some(sel)
+        _ => .None
+    }
+
+    let selected_timeline_range: Option<(zonda.time.Ticks, zonda.time.Ticks)> = match active_selection {
+        .Some(sel) => {
+            let si = sel.start_index().to_u64()
+            let ei = sel.end_index().to_u64()
+            if si < doc.words.len() && ei < doc.words.len() {
+                let first = doc.words[si]
+                let last = doc.words[ei]
+                let s_add = try timeline_offset.checked_add(first.start)
+                let e_add = try timeline_offset.checked_add(last.end)
+                match (s_add, e_add) {
+                    (.Ok(st), .Ok(en)) => {
+                        let start_tl = clamp_to_timeline(st, meta.duration)
+                        let end_tl = max_ticks(clamp_to_timeline(en, meta.duration), start_tl)
+                        .Some((start_tl, end_tl))
+                    }
+                    _ => .None
+                }
+            } else {
+                .None
+            }
+        }
+        .None => .None
+    }
+
+    let available_transcripts: Vec<AvailableTranscriptOption> = []
+    for id in candidate_ids {
+        let .Some(opt_doc) = transcript_docs.get_view(id) else { continue }
+        available_transcripts.push(AvailableTranscriptOption {
+            transcript_id: id.clone(),
+            language: opt_doc.language.clone(),
+            word_count: u64_to_u32_sat(opt_doc.words.len()),
+            duration: opt_doc.duration(),
+            is_active: id == active_id,
+        })
+    }
+
+    let visible_len = if doc.words.len() < MAX_VISIBLE_TRANSCRIPT_WORDS {
+        doc.words.len()
+    } else {
+        MAX_VISIBLE_TRANSCRIPT_WORDS
+    }
+    let truncated_word_count = if doc.words.len() > visible_len {
+        doc.words.len() - visible_len
+    } else {
+        0u64
+    }
+    let words: Vec<TranscriptWordRow> = Vec.with_capacity(visible_len)
+    for i in 0u64..visible_len {
+        let word = doc.words[i]
+        let start_add = try timeline_offset.checked_add(word.start)
+        let raw_start = match start_add {
+            .Ok(t) => t
+            .Err(_) => word.start
+        }
+        let end_add = try timeline_offset.checked_add(word.end)
+        let raw_end = match end_add {
+            .Ok(t) => t
+            .Err(_) => word.end
+        }
+        let timeline_start = clamp_to_timeline(raw_start, meta.duration)
+        let timeline_end = max_ticks(clamp_to_timeline(raw_end, meta.duration), timeline_start)
+        let is_selected = active_selection is .Some(sel) && sel.contains(word.index)
+        let is_span_start = active_selection is .Some(sel) && sel.start_index() == word.index
+        let is_span_end = active_selection is .Some(sel) && sel.end_index() == word.index
+        words.push(TranscriptWordRow {
+            index: word.index,
+            text: word.text.clone(),
+            transcript_start: word.start,
+            transcript_end: word.end,
+            timeline_start,
+            timeline_end,
+            confidence_bps: word.confidence_bps,
+            is_selected,
+            is_span_start,
+            is_span_end,
+        })
+    }
+
+    let can_dispatch_cut = if !panel_state.is_cut_pending() && active_selection is .Some(sel) {
+        let built = try build_transcript_cut_transaction(
+            project,
+            transcript_docs,
+            meta.composition_id,
+            active_id,
+            panel_state.cut_mode(),
+            sel,
+            timeline_offset,
+            "Transcript cut",
+        )
+        built is .Ok(_)
+    } else {
+        false
+    }
+
+    .Some(ActiveTranscriptView {
+        composition_id: meta.composition_id,
+        composition_name: meta.composition_name,
+        timeline_duration: meta.duration,
+        transcript_id: active_id,
+        language: doc.language.clone(),
+        asset_path: asset.asset_path.clone(),
+        timeline_offset,
+        total_word_count,
+        truncated_word_count,
+        duration: doc.duration(),
+        available_transcripts,
+        words,
+        selection: active_selection,
+        selected_timeline_range,
+        cut_mode: panel_state.cut_mode(),
+        can_dispatch_cut,
+    })
+}
+
+/// Returns the exact `zonda.time.Ticks` playhead target for clicking `word_index` in `view`.
+pub fn word_seek_target_tick(
+    view: ActiveTranscriptView,
+    word_index: u32,
+) -> Option<zonda.time.Ticks> {
+    for row in view.words {
+        if row.index == word_index { return .Some(row.timeline_start) }
+    }
+    .None
+}
+
+/// Validates inputs and constructs a typed `Command.TranscriptCut` `Transaction` for the local daemon.
+pub fn build_transcript_cut_transaction(
+    project: zonda.doc.Project,
+    transcript_docs: Map<str, zonda.doc.TranscriptDocument>,
+    composition_id: str,
+    transcript_id: str,
+    mode: zonda.proto.TranscriptCutMode,
+    selection: WordSpanSelection,
+    timeline_offset: zonda.time.Ticks,
+    tx_label: str,
+) -> zonda.proto.Transaction fails { TranscriptActionError } {
+    let .Some(comp) = project.compositions.get_view(composition_id) else {
+        fail .CompositionNotFound { id: composition_id.clone() }
+    }
+    let .Timed { timeline } = comp.body else {
+        fail .CompositionNotTimed { id: composition_id.clone() }
+    }
+
+    if !project.transcripts.contains(transcript_id) {
+        fail .TranscriptNotFound { id: transcript_id.clone() }
+    }
+    let .Some(doc) = transcript_docs.get_view(transcript_id) else {
+        fail .TranscriptDocumentNotLoaded { id: transcript_id.clone() }
+    }
+
+    if find_other_caption_referencing_composition(project, composition_id, transcript_id) is .Some(other_comp_id) {
+        fail .SharedAcrossCompositions {
+            transcript_id: transcript_id.clone(),
+            other_composition_id: other_comp_id,
+        }
+    }
+
+    let word_count = u64_to_u32_sat(doc.words.len())
+    if word_count == 0u32 {
+        fail .NoWordSpanSelected
+    }
+
+    let start_index = selection.start_index()
+    let end_index = selection.end_index()
+    if end_index >= word_count {
+        fail .WordIndexOutOfRange { index: end_index, word_count }
+    }
+
+    if mode == .DeleteSpans && start_index == 0u32 {
+        let next_end = if end_index == 4_294_967_295u32 { end_index } else { end_index + 1u32 }
+        if next_end == word_count {
+            fail .CannotDeleteAllWords { word_count }
+        }
+    }
+
+    if timeline_offset < zonda.time.ZERO {
+        fail .SpanExceedsTimelineDuration
+    }
+    let tr_end_res = try timeline_offset.checked_add(doc.duration())
+    let .Ok(transcript_timeline_end) = tr_end_res else {
+        fail .SpanExceedsTimelineDuration
+    }
+    if transcript_timeline_end > timeline.duration {
+        fail .SpanExceedsTimelineDuration
+    }
+
+    let si = start_index.to_u64()
+    if si >= doc.words.len() {
+        fail .WordIndexOutOfRange { index: start_index, word_count }
+    }
+    let ei = end_index.to_u64()
+    if ei >= doc.words.len() {
+        fail .WordIndexOutOfRange { index: end_index, word_count }
+    }
+    let start_word = doc.words[si]
+    let end_word = doc.words[ei]
+    let span_dur_res = try end_word.end.checked_sub(start_word.start)
+    let .Ok(span_duration) = span_dur_res else {
+        fail .SpanExceedsTimelineDuration
+    }
+    if span_duration <= zonda.time.ZERO {
+        fail .NoWordSpanSelected
+    }
+    if mode == .DeleteSpans && span_duration >= timeline.duration {
+        fail .SpanExceedsTimelineDuration
+    }
+    if mode == .KeepSpans {
+        let s_tl_res = try timeline_offset.checked_add(start_word.start)
+        let .Ok(span_timeline_start) = s_tl_res else { fail .SpanExceedsTimelineDuration }
+        let e_tl_res = try timeline_offset.checked_add(end_word.end)
+        let .Ok(span_timeline_end) = e_tl_res else { fail .SpanExceedsTimelineDuration }
+        if span_timeline_start == zonda.time.ZERO && span_timeline_end == timeline.duration {
+            fail .NoRemovableRanges
+        }
+    }
+
+    let offset_opt: Option<zonda.time.Ticks> = if timeline_offset != zonda.time.ZERO {
+        .Some(timeline_offset)
+    } else {
+        .None
+    }
+    let tx_res = try zonda.proto.Transaction.single(
+        tx_label,
+        zonda.proto.Command.TranscriptCut {
+            composition_id: composition_id.clone(),
+            transcript_id: transcript_id.clone(),
+            mode,
+            spans: [zonda.proto.TranscriptCutSpan.Words { start_index, end_index }],
+            timeline_offset: offset_opt,
+        },
+    )
+    match move tx_res {
+        .Ok(tx) => move tx
+        .Err(err) => fail .Protocol { reason: "$err" }
+    }
+}
+
+/// Localizes every `TranscriptActionError` variant through the active BCP-47 Fluent catalog.
+pub fn localize_transcript_action_error(
+    catalog: zonda.i18n.Catalog,
+    err: TranscriptActionError,
+) -> str {
+    match err {
+        .CompositionNotFound { id } => {
+            let args = zonda.i18n.Args.new()
+            args.text("id", id)
+            catalog.format_key("transcript-err-comp-not-found", args)
+        }
+        .CompositionNotTimed { id } => {
+            let args = zonda.i18n.Args.new()
+            args.text("id", id)
+            catalog.format_key("transcript-err-comp-not-timed", args)
+        }
+        .TranscriptNotFound { id } => {
+            let args = zonda.i18n.Args.new()
+            args.text("id", id)
+            catalog.format_key("transcript-err-not-found", args)
+        }
+        .TranscriptDocumentNotLoaded { id } => {
+            let args = zonda.i18n.Args.new()
+            args.text("id", id)
+            catalog.format_key("transcript-err-doc-not-loaded", args)
+        }
+        .NoWordSpanSelected => catalog.format_key("transcript-err-no-selection", zonda.i18n.Args.new())
+        .WordIndexOutOfRange { index, word_count } => {
+            let args = zonda.i18n.Args.new()
+            args.number("index", index.to_i64())
+            args.number("count", word_count.to_i64())
+            catalog.format_key("transcript-err-word-out-of-range", args)
+        }
+        .CannotDeleteAllWords { word_count } => {
+            let args = zonda.i18n.Args.new()
+            args.number("count", word_count.to_i64())
+            catalog.format_key("transcript-err-cannot-delete-all", args)
+        }
+        .NoRemovableRanges => catalog.format_key("transcript-err-no-removable-ranges", zonda.i18n.Args.new())
+        .SpanExceedsTimelineDuration => catalog.format_key("transcript-err-exceeds-duration", zonda.i18n.Args.new())
+        .SharedAcrossCompositions { transcript_id, other_composition_id } => {
+            let args = zonda.i18n.Args.new()
+            args.text("transcript", transcript_id)
+            args.text("other", other_composition_id)
+            catalog.format_key("transcript-err-shared-across-compositions", args)
+        }
+        .Protocol { reason } => {
+            let args = zonda.i18n.Args.new()
+            args.text("reason", reason)
+            catalog.format_key("transcript-err-protocol", args)
+        }
+    }
+}
+
+/// Maps known internal daemon/client error strings into localized Fluent messages.
+pub fn localize_transcript_client_error(catalog: zonda.i18n.Catalog, reason: str) -> str {
+    let trimmed = reason.trim()
+    let stripped = if trimmed.starts_with("mirror diff application error:") {
+        trimmed["mirror diff application error:".len()..].trim()
+    } else if trimmed.starts_with("mirror diff apply failed:") {
+        trimmed["mirror diff apply failed:".len()..].trim()
+    } else {
+        trimmed
+    }
+    let key: Option<str> = match stripped {
+        "no active project" | "no active project mirror" | "time-travel-err-no-active-project" =>
+            .Some("time-travel-err-no-active-project")
+        "transcript-err-stale-project" => .Some("transcript-err-stale-project")
+        "transcript cut resolved to zero removable timeline ranges" | "transcript-err-no-removable-ranges" =>
+            .Some("transcript-err-no-removable-ranges")
+        _ => .None
+    }
+    match key {
+        .Some(ftl_key) => catalog.format_key(ftl_key, zonda.i18n.Args.new())
+        .None => reason.clone()
+    }
+}
+
+/// Returns the indices inside `view.words` matching `query` (case-insensitive trimmed substring),
+/// matching `crates/zonda-ui/src/shell.rs::transcript_find_match_indices`.
+pub fn transcript_find_match_indices(view: ActiveTranscriptView, query: str) -> Vec<u64> {
+    let trimmed = query.trim()
+    if trimmed.is_empty() { return [] }
+    let needle = std.text.lower("${trimmed}")
+    if needle.is_empty() { return [] }
+    let matches: Vec<u64> = []
+    for idx in 0u64..view.words.len() {
+        if std.text.lower(view.words[idx].text).contains(needle) {
+            matches.push(idx)
+        }
+    }
+    matches
+}

@@ -2,12 +2,13 @@
 //
 // Enforces:
 //  1. URL validation via `zonda.tools.{parse_validated_http_endpoint_url, parse_validated_download_url}`.
-//  2. Single DNS lookup -> SSRF validation of EVERY resolved IP via `zonda.tools.is_forbidden_endpoint_ip`
+//  2. Single DNS lookup (within the request's timeout and cancellable) -> SSRF validation of EVERY resolved IP via `zonda.tools.is_forbidden_endpoint_ip`
 //     -> exact-IP socket pinning (zero second DNS lookup; socket-level sockaddr verification).
 //  3. Strict TLS certificate & hostname verification (system CA roots by default; isolated custom
 //     PEM CA bundle for tests).
 //  4. No redirects, no environment proxies, strict response body & header byte caps, monotonic
-//     wall-clock timeout, and immediate cancellation (via `HttpsCancelFlag` and `scope_cancelled()`).
+//     wall-clock timeout, and immediate cancellation (via `HttpsCancelFlag`, `scope_cancelled()`,
+//     or a `stopped` closure).
 //  5. Secret-safe diagnostics: every error message and HTTP non-2xx excerpt is redacted against
 //     caller `redactions` AND all sensitive request header values.
 namespace zonda.https_client
@@ -39,13 +40,24 @@ const HTTP_ERROR_EXCERPT_MAX_BYTES: u64 = 512
 
 /// Thread-safe C23 libcurl/TLS FFI service (`https_shim.c`).
 pub shareable extern service HttpsFfi {
-    fn resolve_host(
+    fn dns_start(
         host: [u8],
         port: u16,
+        timeout_ms: u64,
+        mut out_handle: u64,
+        mut err_buf: [u8],
+    ) -> i32 = "zonda_https_dns_start"
+
+    fn dns_poll(
+        handle: u64,
+        wait_ms: u32,
+        mut out_done: u32,
+        mut out_left_ms: u64,
         mut out_ips: [u8],
         mut out_ips_len: u64,
         mut err_buf: [u8],
-    ) -> i32 = "zonda_https_resolve_host"
+    ) -> i32 = "zonda_https_dns_poll"
+    fn dns_destroy(handle: u64) = "zonda_https_dns_destroy"
 
     fn cancel_new() -> u64 = "zonda_https_cancel_new"
     fn cancel_retain(handle: u64) -> u64 = "zonda_https_cancel_retain"
@@ -273,6 +285,9 @@ pub fn validate_request_headers(headers: Vec<HttpHeader>) fails { HttpsError } {
     }
 }
 
+/// How long [[resolve_validated_ip]] waits for DNS.
+const DNS_TIMEOUT_MS: u64 = 30_000
+
 /// Resolves `host:port` ONCE via OS DNS, validates EVERY returned IP address against
 /// `zonda.tools.is_forbidden_endpoint_ip(ip, policy)`, and returns the first validated IP literal
 /// (for exact-IP socket pinning with zero second DNS lookup).
@@ -281,20 +296,61 @@ pub fn resolve_validated_ip(
     port: u16,
     policy: zonda.tools.HttpEndpointPolicy,
 ) -> str needs { HttpsFfi } fails { HttpsError } {
+    let found = lookup_validated(host, port, policy, DNS_TIMEOUT_MS, .None, || false)?
+    let .Some(dial) = found else { fail .Transport { reason: "DNS resolution was cancelled" } }
+    dial.ip
+}
+
+/// The one address a request may dial, and what DNS left of the request's timeout.
+priv struct Dial {
+    ip: str
+    left_ms: u64
+}
+
+/// The lookup behind [[resolve_validated_ip]], or `None` when it was cancelled.
+priv fn lookup_validated(
+    host: str,
+    port: u16,
+    policy: zonda.tools.HttpEndpointPolicy,
+    timeout_ms: u64,
+    cancel: Option<HttpsCancelToken>,
+    stopped: || -> bool,
+) -> Option<Dial> needs { HttpsFfi } fails { HttpsError } {
     let host_bytes = std.bytes.of_str(host)
     let ips_buf = alloc_zero_bytes(DNS_BUF_CAP)
     let ips_len: u64 = 0
+    let left_ms: u64 = 0
     let err_buf = alloc_zero_bytes(ERR_BUF_CAP)
 
-    let rc = HttpsFfi.resolve_host(
+    let lookup: u64 = 0
+    let rc = HttpsFfi.dns_start(
         host_bytes.view_of(),
         port,
-        mut ips_buf.items.slice_mut(0, DNS_BUF_CAP),
-        mut ips_len,
+        timeout_ms,
+        mut lookup,
         mut err_buf.items.slice_mut(0, ERR_BUF_CAP),
     )
+    defer HttpsFfi.dns_destroy(lookup)
+    let done: u32 = 0
+    while rc == HTTPS_OK && done == 0u32 {
+        if is_cancelled_now(cancel) || stopped() {
+            return .None
+        }
+        rc = HttpsFfi.dns_poll(
+            lookup,
+            POLL_SLICE_MS,
+            mut done,
+            mut left_ms,
+            mut ips_buf.items.slice_mut(0, DNS_BUF_CAP),
+            mut ips_len,
+            mut err_buf.items.slice_mut(0, ERR_BUF_CAP),
+        )
+    }
     if rc != HTTPS_OK {
         let msg = c_err_string(err_buf.view_of())
+        if rc == HTTPS_ERR_TIMEOUT {
+            fail .Timeout { timeout_ms }
+        }
         if rc == HTTPS_ERR_SSRF_BLOCKED {
             fail .SsrfBlocked { reason: "resolved endpoint IP address is blocked by SSRF policy" }
         }
@@ -324,7 +380,7 @@ pub fn resolve_validated_ip(
     if validated.is_empty() {
         fail .Transport { reason: "DNS resolution returned zero addresses for `$host`" }
     }
-    validated[0].clone()
+    .Some(Dial { ip: validated[0].clone(), left_ms })
 }
 
 /// Executes an outbound HTTP/HTTPS request using system CA roots and returns `Body(bytes)` on 2xx,
@@ -357,19 +413,40 @@ pub fn send_bounded_http_request_with_tls(
     req: HttpRequest,
     cancel: Option<HttpsCancelToken>,
 ) -> HttpTransferOutcome needs { HttpsFfi } fails { HttpsError } {
-    let all_redactions = collect_all_redactions(req.headers, req.redactions)
-    match send_http_request_raw(req, cancel)? {
+    body_of_success(req, transfer(req, cancel, || false)?)?
+}
+
+/// The same request for callers that keep their own note of being cancelled: `stopped` is asked
+/// about every 20 ms, also while DNS is slow.
+pub fn send_bounded_http_request_until(
+    req: HttpRequest,
+    stopped: || -> bool,
+) -> HttpTransferOutcome needs { HttpsFfi } fails { HttpsError } {
+    body_of_success(req, transfer(req, .None, stopped)?)?
+}
+
+priv fn body_of_success(req: HttpRequest, move outcome: HttpResponseOutcome) -> HttpTransferOutcome fails { HttpsError } {
+    match move outcome {
         .Cancelled => .Cancelled,
         .Response(resp) => {
             if resp.status < 200u16 || resp.status >= 300u16 {
-                let excerpt_len = std.num.min(resp.body.len(), HTTP_ERROR_EXCERPT_MAX_BYTES)
-                let raw_excerpt = slice_to_utf8_lossy(resp.body.view_of(), excerpt_len)
-                let safe_excerpt = zonda.secrets.redact_secrets_in_text(raw_excerpt, all_redactions)
-                fail .HttpStatus { status: resp.status, message: safe_excerpt }
+                let redactions = collect_all_redactions(req.headers, req.redactions)
+                fail .HttpStatus { status: resp.status, message: error_excerpt(resp.body.view_of(), redactions) }
             }
             .Body(resp.body)
         },
     }
+}
+
+/// The start of an error's body, without secrets. Redaction looks for whole secrets, so one that
+/// the limit cuts in two goes before it.
+priv fn error_excerpt(body: [u8], redactions: Vec<str>) -> str {
+    let kept = std.bytes.Bytes.new()
+    kept.push_bytes(body[0..std.num.min(body.len(), HTTP_ERROR_EXCERPT_MAX_BYTES)])
+    if body.len() > HTTP_ERROR_EXCERPT_MAX_BYTES {
+        zonda.redact.drop_partial_secret(mut kept, redactions)
+    }
+    zonda.secrets.redact_secrets_in_text(std.text.from_utf8_lossy(kept.view_of()), redactions)
 }
 
 /// Executes an outbound HTTP/HTTPS request enforcing all URL, DNS, SSRF, IP-pinning, TLS,
@@ -379,9 +456,17 @@ pub fn send_http_request_raw(
     req: HttpRequest,
     cancel: Option<HttpsCancelToken>,
 ) -> HttpResponseOutcome needs { HttpsFfi } fails { HttpsError } {
+    transfer(req, cancel, || false)?
+}
+
+priv fn transfer(
+    req: HttpRequest,
+    cancel: Option<HttpsCancelToken>,
+    stopped: || -> bool,
+) -> HttpResponseOutcome needs { HttpsFfi } fails { HttpsError } {
     let all_redactions = collect_all_redactions(req.headers, req.redactions)
 
-    if is_cancelled_now(cancel) {
+    if is_cancelled_now(cancel) || stopped() {
         return .Cancelled
     }
     if req.timeout_ms == 0 {
@@ -406,13 +491,14 @@ pub fn send_http_request_raw(
     validate_request_headers(req.headers)?
 
     // 3. Single DNS lookup -> SSRF-validate EVERY resolved IP -> select exact pinned IP.
-    let pinned_ip = try {
-        resolve_validated_ip(parsed.host, parsed.port, req.policy)?
+    let looked_up = try {
+        lookup_validated(parsed.host, parsed.port, req.policy, req.timeout_ms, cancel, stopped)?
     } catch {
         err => fail redact_https_error(move err, all_redactions),
     }
+    let .Some(dial) = looked_up else { return .Cancelled }
 
-    if is_cancelled_now(cancel) {
+    if is_cancelled_now(cancel) || stopped() {
         return .Cancelled
     }
 
@@ -444,7 +530,7 @@ pub fn send_http_request_raw(
     }
 
     let host_bytes = std.bytes.of_str(parsed.host)
-    let pinned_bytes = std.bytes.of_str(pinned_ip)
+    let pinned_bytes = std.bytes.of_str(dial.ip)
     let pq_bytes = std.bytes.of_str(parsed.path_and_query)
 
     let req_handle: u64 = 0
@@ -459,7 +545,7 @@ pub fn send_http_request_raw(
         headers_blob.view_of(),
         body_bytes.view_of(),
         has_body,
-        req.timeout_ms,
+        dial.left_ms,
         req.max_response_bytes,
         ca_bytes.view_of(),
         cancel_raw,
@@ -480,7 +566,7 @@ pub fn send_http_request_raw(
     // 5. Step curl_multi until complete, cancelled, or failed.
     let done: u32 = 0
     while done == 0u32 {
-        if is_cancelled_now(cancel) {
+        if is_cancelled_now(cancel) || stopped() {
             return .Cancelled
         }
         let poll_rc = HttpsFfi.req_poll(
@@ -748,32 +834,5 @@ priv fn c_err_string(buf: [u8]) -> str {
 }
 
 priv fn slice_to_utf8_lossy(buf: [u8], len: u64) -> str {
-    let n = std.num.min(len, buf.len())
-    let raw = std.bytes.Bytes.with_capacity(n)
-    for i in 0..n {
-        raw.push_byte(buf[i])
-    }
-    let strict: Option<str> = try {
-        .Some(std.bytes.to_str(raw.view_of())?)
-    } catch {
-        std.Malformed { .. } => .None,
-    }
-    match strict {
-        .Some(s) => s,
-        .None => {
-            // Lossy ASCII fallback preserving printable ASCII and replacing non-ASCII bytes.
-            let out = std.bytes.Bytes.with_capacity(n)
-            for i in 0..n {
-                let b = buf[i]
-                if b < 0x80u8 {
-                    out.push_byte(b)
-                } else {
-                    out.push_byte(0xEFu8)
-                    out.push_byte(0xBFu8)
-                    out.push_byte(0xBDu8)
-                }
-            }
-            try { out.to_str()? } catch { std.Malformed { .. } => "\u{FFFD}" }
-        },
-    }
+    std.text.from_utf8_lossy(buf[0..std.num.min(len, buf.len())])
 }

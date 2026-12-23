@@ -1,9 +1,10 @@
 // C23 security-hardened libcurl HTTPS/TLS/SSRF shim for `zonda.https_client`.
 //
 // Security invariants enforced at the C/socket/TLS boundary:
-//  1. Single DNS lookup (`zonda_https_resolve_host`): returns ALL resolved IPv4/IPv6 addresses
+//  1. Single DNS lookup (`zonda_https_dns_*`): returns ALL resolved IPv4/IPv6 addresses
 //     (failing closed on truncation or unknown address families) so Blood validates EVERY IP
-//     against `zonda.tools.is_forbidden_endpoint_ip` BEFORE dialing.
+//     against `zonda.tools.is_forbidden_endpoint_ip` BEFORE dialing. `getaddrinfo` cannot be
+//     interrupted, so it runs on a thread of its own that a timeout or a cancel leaves behind.
 //  2. Exact-IP pinning + zero second DNS lookup: `CURLOPT_RESOLVE` pins `host:port:validated_ip`
 //     (preserving SNI and certificate SAN verification for `host`), `CURLOPT_RESOLVER_START_FUNCTION`
 //     aborts if libcurl ever attempts an unvalidated DNS lookup, and `CURLOPT_OPENSOCKETFUNCTION`
@@ -28,6 +29,7 @@
 #include <netdb.h>
 #include <netinet/in.h>
 #include <pthread.h>
+#include <signal.h>
 #include <stdatomic.h>
 #include <stdbool.h>
 #include <stdint.h>
@@ -83,6 +85,12 @@ static uint64_t monotonic_now_ns(void) {
         return 0;
     }
     return (uint64_t)ts.tv_sec * 1000000000ULL + (uint64_t)ts.tv_nsec;
+}
+
+static uint64_t deadline_after_ms(uint64_t ms) {
+    uint64_t now = monotonic_now_ns();
+    if (ms > (UINT64_MAX - now) / 1000000ULL) return UINT64_MAX;
+    return now + ms * 1000000ULL;
 }
 
 static void set_err(uint8_t *buf, size_t cap, const char *msg) {
@@ -231,9 +239,8 @@ void zonda_https_cancel_release(uint64_t handle) {
 // Single-shot DNS resolution returning ALL resolved IPs for SSRF validation
 // ---------------------------------------------------------------------------
 
-int32_t zonda_https_resolve_host(
-    const uint8_t *host_ptr,
-    size_t host_len,
+static int32_t resolve_host_blocking(
+    const char *host,
     uint16_t port,
     uint8_t *out_ips_ptr,
     size_t out_ips_cap,
@@ -241,17 +248,6 @@ int32_t zonda_https_resolve_host(
     uint8_t *err_ptr,
     size_t err_cap
 ) {
-    if (out_ips_len) *out_ips_len = 0;
-    if (!host_ptr || host_len == 0 || host_len > 255 || port == 0 || !out_ips_ptr || out_ips_cap == 0 || !out_ips_len) {
-        set_err(err_ptr, err_cap, "invalid arguments to DNS resolver");
-        return HTTPS_ERR_INVALID_ARG;
-    }
-    char *host = dup_cstr_checked(host_ptr, host_len);
-    if (!host) {
-        set_err(err_ptr, err_cap, "host contains forbidden control or NUL bytes");
-        return HTTPS_ERR_INVALID_ARG;
-    }
-
     char port_str[16];
     snprintf(port_str, sizeof(port_str), "%u", (unsigned)port);
 
@@ -263,7 +259,6 @@ int32_t zonda_https_resolve_host(
 
     struct addrinfo *res = NULL;
     int gai_rc = getaddrinfo(host, port_str, &hints, &res);
-    free(host);
     if (gai_rc != 0) {
         char msg[256];
         snprintf(msg, sizeof(msg), "DNS resolution failed: %s", gai_strerror(gai_rc));
@@ -342,6 +337,159 @@ int32_t zonda_https_resolve_host(
     }
     *out_ips_len = (uint64_t)written;
     return HTTPS_OK;
+}
+
+#define DNS_IPS_CAP (16U * 1024U)
+#define DNS_ERR_CAP 256U
+
+// One lookup, shared by its caller and its thread. The last of the two to let go frees it.
+typedef struct {
+    pthread_mutex_t mu;
+    pthread_cond_t cv;
+    uint32_t refs;
+    bool done;
+    uint16_t port;
+    uint64_t deadline_ns;
+    int32_t rc;
+    uint64_t ips_len;
+    uint8_t ips[DNS_IPS_CAP];
+    uint8_t err[DNS_ERR_CAP];
+    char host[256];
+} DnsLookup;
+
+static void dns_unref(DnsLookup *d) {
+    pthread_mutex_lock(&d->mu);
+    bool last = --d->refs == 0;
+    pthread_mutex_unlock(&d->mu);
+    if (!last) return;
+    pthread_cond_destroy(&d->cv);
+    pthread_mutex_destroy(&d->mu);
+    free(d);
+}
+
+static void *dns_thread(void *arg) {
+    DnsLookup *d = arg;
+    // Nobody reads the results before `done`, so they need no lock until then.
+    d->rc = resolve_host_blocking(d->host, d->port, d->ips, sizeof(d->ips), &d->ips_len, d->err, sizeof(d->err));
+    pthread_mutex_lock(&d->mu);
+    d->done = true;
+    pthread_cond_signal(&d->cv);
+    pthread_mutex_unlock(&d->mu);
+    dns_unref(d);
+    return NULL;
+}
+
+int32_t zonda_https_dns_start(
+    const uint8_t *host_ptr,
+    size_t host_len,
+    uint16_t port,
+    uint64_t timeout_ms,
+    uint64_t *out_handle,
+    uint8_t *err_ptr,
+    size_t err_cap
+) {
+    if (out_handle) *out_handle = 0;
+    if (!out_handle || !host_ptr || host_len == 0 || host_len > 255 || port == 0 || timeout_ms == 0) {
+        set_err(err_ptr, err_cap, "invalid arguments to DNS resolver");
+        return HTTPS_ERR_INVALID_ARG;
+    }
+    if (has_ctl_or_nul(host_ptr, host_len)) {
+        set_err(err_ptr, err_cap, "host contains forbidden control or NUL bytes");
+        return HTTPS_ERR_INVALID_ARG;
+    }
+    DnsLookup *d = calloc(1, sizeof(DnsLookup));
+    if (!d) {
+        set_err(err_ptr, err_cap, "out of memory allocating DNS lookup");
+        return HTTPS_ERR_OOM;
+    }
+    memcpy(d->host, host_ptr, host_len);
+    d->port = port;
+    d->refs = 2;
+    d->deadline_ns = deadline_after_ms(timeout_ms);
+    pthread_mutex_init(&d->mu, NULL);
+    pthread_condattr_t ca;
+    pthread_condattr_init(&ca);
+    pthread_condattr_setclock(&ca, CLOCK_MONOTONIC);
+    pthread_cond_init(&d->cv, &ca);
+    pthread_condattr_destroy(&ca);
+
+    // The thread takes no signals: those belong to the program's own threads.
+    sigset_t all, before;
+    sigfillset(&all);
+    pthread_sigmask(SIG_SETMASK, &all, &before);
+    pthread_t thread;
+    int trc = pthread_create(&thread, NULL, dns_thread, d);
+    pthread_sigmask(SIG_SETMASK, &before, NULL);
+    if (trc != 0) {
+        d->refs = 1;
+        dns_unref(d);
+        set_err(err_ptr, err_cap, "cannot start a DNS lookup thread");
+        return HTTPS_ERR_OOM;
+    }
+    pthread_detach(thread);
+    *out_handle = (uint64_t)(uintptr_t)d;
+    return HTTPS_OK;
+}
+
+// Waits up to `wait_ms` for the lookup. Once `*out_done` is 1 the answer says how it ended, and
+// `*out_left_ms` (at least 1) what is left of its `timeout_ms` for the request itself.
+int32_t zonda_https_dns_poll(
+    uint64_t handle,
+    uint32_t wait_ms,
+    uint32_t *out_done,
+    uint64_t *out_left_ms,
+    uint8_t *out_ips_ptr,
+    size_t out_ips_cap,
+    uint64_t *out_ips_len,
+    uint8_t *err_ptr,
+    size_t err_cap
+) {
+    if (out_done) *out_done = 0;
+    if (out_left_ms) *out_left_ms = 0;
+    if (out_ips_len) *out_ips_len = 0;
+    if (handle == 0 || !out_done || !out_left_ms || !out_ips_ptr || !out_ips_len) {
+        set_err(err_ptr, err_cap, "invalid DNS lookup handle");
+        return HTTPS_ERR_INVALID_ARG;
+    }
+    DnsLookup *d = (DnsLookup *)(uintptr_t)handle;
+    uint64_t until = deadline_after_ms(wait_ms);
+    if (until > d->deadline_ns) until = d->deadline_ns;
+    struct timespec ts = {
+        .tv_sec = (time_t)(until / 1000000000ULL),
+        .tv_nsec = (long)(until % 1000000000ULL),
+    };
+    pthread_mutex_lock(&d->mu);
+    while (!d->done) {
+        if (pthread_cond_timedwait(&d->cv, &d->mu, &ts) != 0) break;
+    }
+    bool done = d->done;
+    pthread_mutex_unlock(&d->mu);
+
+    uint64_t now = monotonic_now_ns();
+    if (now >= d->deadline_ns) {
+        *out_done = 1;
+        set_err(err_ptr, err_cap, "HTTP request timed out");
+        return HTTPS_ERR_TIMEOUT;
+    }
+    if (!done) return HTTPS_OK;
+    *out_done = 1;
+    *out_left_ms = (d->deadline_ns - now + 999999ULL) / 1000000ULL;
+    if (d->rc != HTTPS_OK) {
+        set_err(err_ptr, err_cap, (const char *)d->err);
+        return d->rc;
+    }
+    if (d->ips_len > out_ips_cap) {
+        set_err(err_ptr, err_cap, "DNS resolution output exceeded buffer capacity");
+        return HTTPS_ERR_DNS;
+    }
+    memcpy(out_ips_ptr, d->ips, (size_t)d->ips_len);
+    *out_ips_len = d->ips_len;
+    return HTTPS_OK;
+}
+
+// Lets go of a lookup, finished or not.
+void zonda_https_dns_destroy(uint64_t handle) {
+    if (handle != 0) dns_unref((DnsLookup *)(uintptr_t)handle);
 }
 
 // ---------------------------------------------------------------------------
@@ -1073,9 +1221,7 @@ int32_t zonda_https_req_start(
     url = NULL;
 
     // Set monotonic deadline right before adding to multi handle.
-    uint64_t now = monotonic_now_ns();
-    uint64_t delta_ns = (timeout_ms > UINT64_MAX / 1000000ULL) ? (UINT64_MAX - now) : (timeout_ms * 1000000ULL);
-    ctx->deadline_ns = (now > UINT64_MAX - delta_ns) ? UINT64_MAX : (now + delta_ns);
+    ctx->deadline_ns = deadline_after_ms(timeout_ms);
 
     CURLMcode mc = curl_multi_add_handle(ctx->multi, ctx->easy);
     if (mc != CURLM_OK) {

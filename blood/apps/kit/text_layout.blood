@@ -1,0 +1,311 @@
+/// Measured text layout for the multi-line editor: where every character of a text stands once
+/// its long lines are wrapped. Drawing, pointer hits and caret movement all ask this one layout,
+/// so they can't disagree about where a line breaks.
+///
+/// Characters are placed left to right. Right-to-left text is drawn correctly, but its caret and
+/// its selection are approximate.
+namespace kit
+
+/// Height of one row, which is what Rust's `TextArea` gives 12.5 pt text.
+pub const TEXT_ROW_H: f32 = 17.5
+/// Width of the mark for a selected line break, so that a selected empty row can be seen.
+priv const NEWLINE_MARK_W: f32 = 4.0
+priv const ASCII: u64 = 128u64
+priv const UNKNOWN: f32 = -1.0
+/// Widths remembered beyond the ASCII tables, before starting over.
+priv const MAX_OTHER_WIDTHS: u64 = 16384u64
+
+/// How wide characters and pairs of neighbours are in one font. Pairs are kept because the space
+/// between two letters depends on both of them (kerning).
+pub struct GlyphWidths {
+    priv single: Vec<f32>
+    priv pair: Vec<f32>
+    priv other: Map<str, f32>
+}
+
+pub fn GlyphWidths.new() -> GlyphWidths {
+    GlyphWidths { single: Vec.filled<f32>(ASCII, UNKNOWN), pair: Vec.filled<f32>(ASCII * ASCII, UNKNOWN), other: Map.new() }
+}
+
+/// The table's cell for `text[at..end]`, when all of it is ASCII and at most two characters.
+priv fn ascii_cell(text: str, at: u64, end: u64) -> Option<(bool, u64)> {
+    let n = end - at
+    if n == 1u64 && text.byte(at) < 128u8 { return .Some((false, text.byte(at).to_u64())) }
+    if n == 2u64 && text.byte(at) < 128u8 && text.byte(at + 1u64) < 128u8 {
+        return .Some((true, text.byte(at).to_u64() * ASCII + text.byte(at + 1u64).to_u64()))
+    }
+    .None
+}
+
+priv fn GlyphWidths.known(w: GlyphWidths, text: str, at: u64, end: u64) -> Option<f32> {
+    if ascii_cell(text, at, end) is .Some((is_pair, cell)) {
+        let wide = if is_pair { w.pair[cell] } else { w.single[cell] }
+        return if wide < 0.0 { .None } else { .Some(wide) }
+    }
+    w.other.lookup_str(text[at..end])
+}
+
+/// Measures what `text` needs and isn't known yet, at most `limit` strings of it. Says how many
+/// were measured, so fewer than `limit` means that all of `text` is known now.
+pub fn GlyphWidths.learn(mut w: GlyphWidths, text: str, limit: u64, measure: |str| -> f32) -> u64 {
+    if w.other.len() > MAX_OTHER_WIDTHS { w.other.clear() }
+    let taken: u64 = 0u64
+    // The character before `at` on the same line.
+    let before: Option<u64> = .None
+    let at: u64 = 0u64
+    while at < text.len() && taken < limit {
+        let end = next_cluster(text, at)
+        if starts_newline(text, at) {
+            before = .None
+        } else {
+            for from in [before, .Some(at)] {
+                if from is .Some(start) && w.known(text, start, end) is .None {
+                    w.keep(text, start, end, measure("${text[start..end]}"))
+                    taken += 1u64
+                }
+            }
+            before = .Some(at)
+        }
+        at = end
+    }
+    taken
+}
+
+priv fn GlyphWidths.keep(mut w: GlyphWidths, text: str, at: u64, end: u64, wide: f32) {
+    let sane = if std.f32.is_finite(wide) && wide > 0.0 { wide } else { 0.0 }
+    match ascii_cell(text, at, end) {
+        .Some((true, cell)) => w.pair[cell] = sane
+        .Some((false, cell)) => w.single[cell] = sane
+        .None => { let _ = w.other.insert("${text[at..end]}", sane) }
+    }
+}
+
+/// The end of the character (grapheme cluster) that starts at `at`.
+priv fn next_cluster(text: str, at: u64) -> u64 {
+    let n = text.len()
+    if text.byte(at) < 128u8 && text.byte(at) != 13u8 && (at + 1u64 >= n || text.byte(at + 1u64) < 128u8) { return at + 1u64 }
+    let end = std.text.next_grapheme(text, at)
+    if end <= at { n } else { end }
+}
+
+priv fn starts_newline(text: str, at: u64) -> bool {
+    text.byte(at) == 10u8 || text.byte(at) == 13u8 && at + 1u64 < text.len() && text.byte(at + 1u64) == 10u8
+}
+
+/// A place between two characters. Where a long line wraps, the same offset is both the end of
+/// one row and the start of the next: `upstream` says that the end is meant.
+@derive(Copy, Eq, Show)
+pub struct TextPos {
+    pub at: u64
+    pub upstream: bool = false
+}
+
+/// The characters `first..last` of the layout. `soft` rows end because the line is too long.
+@derive(Copy, Eq, Show)
+priv struct TextRow { first: u64, last: u64, soft: bool }
+
+pub struct TextLayout {
+    /// Where each character starts, and at the end the text's length.
+    priv at: Vec<u64>
+    /// How far each character is from the start of its line, wrapped or not.
+    priv x: Vec<f32>
+    priv rows: Vec<TextRow>
+}
+
+/// Wraps `text` to `width`. `measure` gives the width of what `widths` doesn't know.
+pub fn lay_out_text(text: str, width: f32, widths: GlyphWidths, measure: |str| -> f32) -> TextLayout {
+    let out = TextLayout { at: Vec.with_capacity(text.len() + 1u64), x: Vec.with_capacity(text.len() + 1u64), rows: [] }
+    let line_first: u64 = 0u64
+    let x: f32 = 0.0
+    let at: u64 = 0u64
+    while at < text.len() {
+        out.at.push(at)
+        out.x.push(x)
+        let end = next_cluster(text, at)
+        if starts_newline(text, at) {
+            out.wrap(text, line_first, width)
+            line_first = out.at.len()
+            x = 0.0
+        } else {
+            let ix = out.at.len() - 1u64
+            let from = if ix > line_first { out.at[ix - 1u64] } else { at }
+            let whole = match widths.known(text, from, end) { .Some(w) => w, .None => measure("${text[from..end]}") }
+            let alone = if from == at { 0.0 } else {
+                match widths.known(text, from, at) { .Some(w) => w, .None => measure("${text[from..at]}") }
+            }
+            x += std.num.max<f32>(whole - alone, 0.0)
+        }
+        at = end
+    }
+    out.at.push(text.len())
+    out.x.push(x)
+    out.wrap(text, line_first, width)
+    out
+}
+
+/// Adds the rows of the line whose characters are `first..`, up to the last one that is there.
+priv fn TextLayout.wrap(mut l: TextLayout, text: str, first: u64, width: f32) {
+    let last = l.at.len() - 1u64
+    let from = first
+    let fit = from
+    let ix = from
+    while ix < last {
+        // Spaces at the end of a row hang over its edge.
+        let over = l.x[ix + 1u64] - l.x[from] > width + 0.01 && !is_space(std.text.scalar_at(text, l.at[ix]))
+        if over && ix > from {
+            let to = if fit > from { fit } else { ix }
+            l.rows.push(TextRow { first: from, last: to, soft: true })
+            from = to
+            fit = to
+            ix = to
+            continue
+        }
+        ix += 1u64
+        if ix < last && breaks_between(std.text.scalar_at(text, l.at[ix - 1u64]), std.text.scalar_at(text, l.at[ix])) { fit = ix }
+    }
+    l.rows.push(TextRow { first: from, last, soft: false })
+}
+
+priv fn is_space(c: u32) -> bool { c == 32u32 || c == 9u32 }
+
+/// Scripts whose lines may break between any two characters.
+priv fn is_ideograph(c: u32) -> bool {
+    c >= 0x2E80u32 && c <= 0x2FFFu32 || c >= 0x3040u32 && c <= 0x9FFFu32 || c >= 0xAC00u32 && c <= 0xD7A3u32
+        || c >= 0xF900u32 && c <= 0xFAFFu32 || c >= 0x1F000u32 && c <= 0x1FAFFu32 || c >= 0x20000u32 && c <= 0x3FFFFu32
+}
+
+priv fn is_wordy(c: u32) -> bool {
+    match std.text.Char.check(c) { .Some(ch) => std.text.is_alphanumeric(ch), .None => false }
+}
+
+/// Marks that stay with what is before them.
+priv fn closes(c: u32) -> bool {
+    match c {
+        33u32 | 37u32 | 41u32 | 44u32 | 46u32 | 58u32 | 59u32 | 63u32 | 93u32 | 125u32 => true
+        0x2019u32 | 0x201Du32 | 0x2026u32 | 0x3001u32 | 0x3002u32 | 0x300Du32 | 0x300Fu32 | 0x3011u32 => true
+        0xFF01u32 | 0xFF09u32 | 0xFF0Cu32 | 0xFF1Au32 | 0xFF1Fu32 | 0x30FCu32 => true
+        _ => false
+    }
+}
+
+/// Marks that stay with what is after them.
+priv fn opens(c: u32) -> bool {
+    match c {
+        40u32 | 91u32 | 123u32 | 0x00A1u32 | 0x00BFu32 | 0x2018u32 | 0x201Cu32 | 0x300Cu32 | 0x300Eu32 | 0x3010u32 | 0xFF08u32 => true
+        _ => false
+    }
+}
+
+/// Whether a row may end between `a` and `b`: the common cases of Unicode's line breaking rules.
+priv fn breaks_between(a: u32, b: u32) -> bool {
+    if is_space(b) { return false }
+    if is_space(a) { return true }
+    if a == 0x2014u32 || b == 0x2014u32 { return a != b }
+    if closes(b) { return false }
+    match a {
+        45u32 | 47u32 => return is_wordy(b) && !(b >= 48u32 && b <= 57u32)
+        33u32 | 63u32 | 124u32 | 125u32 | 0x2010u32 | 0x2013u32 => return is_wordy(b)
+        _ => {}
+    }
+    is_ideograph(a) || is_ideograph(b) && !opens(a)
+}
+
+pub fn TextLayout.row_count(l: TextLayout) -> u64 { l.rows.len() }
+
+pub fn TextLayout.height(l: TextLayout) -> f32 { l.rows.len().to_f32() * TEXT_ROW_H }
+
+/// The bytes of the text in `row`, without its line break.
+pub fn TextLayout.row_bytes(l: TextLayout, row: u64) -> (u64, u64) { (l.at[l.rows[row].first], l.at[l.rows[row].last]) }
+
+/// How wide `row` is, with the spaces at its end.
+pub fn TextLayout.row_width(l: TextLayout, row: u64) -> f32 { l.x[l.rows[row].last] - l.x[l.rows[row].first] }
+
+/// The last character that starts at or before `at`.
+priv fn TextLayout.index_of(l: TextLayout, at: u64) -> u64 {
+    let lo: u64 = 0u64
+    let hi = l.at.len()
+    while hi - lo > 1u64 {
+        let mid = (lo + hi) / 2u64
+        if l.at[mid] <= at { lo = mid } else { hi = mid }
+    }
+    lo
+}
+
+pub fn TextLayout.row_of(l: TextLayout, pos: TextPos) -> u64 {
+    let ix = l.index_of(pos.at)
+    let lo: u64 = 0u64
+    let hi = l.rows.len()
+    while hi - lo > 1u64 {
+        let mid = (lo + hi) / 2u64
+        if l.rows[mid].first <= ix { lo = mid } else { hi = mid }
+    }
+    if pos.upstream && lo > 0u64 && l.rows[lo].first == ix && l.rows[lo - 1u64].soft { lo - 1u64 } else { lo }
+}
+
+/// Where the caret stands: its distance from the left edge, and its row.
+pub fn TextLayout.caret(l: TextLayout, pos: TextPos) -> (f32, u64) {
+    let row = l.row_of(pos)
+    let r = l.rows[row]
+    let ix = std.num.min(std.num.max(l.index_of(pos.at), r.first), r.last)
+    (l.x[ix] - l.x[r.first], row)
+}
+
+/// The place in `row` that is nearest to `x`.
+pub fn TextLayout.nearest(l: TextLayout, row: u64, x: f32) -> TextPos {
+    let r = l.rows[row]
+    let want = l.x[r.first] + x
+    let lo = r.first
+    let hi = r.last
+    // The first place at or right of `want`.
+    while lo < hi {
+        let mid = (lo + hi) / 2u64
+        if l.x[mid] < want { lo = mid + 1u64 } else { hi = mid }
+    }
+    let ix = if lo > r.first && want - l.x[lo - 1u64] < l.x[lo] - want { lo - 1u64 } else { lo }
+    TextPos { at: l.at[ix], upstream: r.soft && ix == r.last }
+}
+
+/// The place nearest to a point of the text: beyond its first and last row, one in that row.
+pub fn TextLayout.hit(l: TextLayout, x: f32, y: f32) -> TextPos {
+    let row = if y > 0.0 { std.f32.floor(y / TEXT_ROW_H).to_u64() } else { 0u64 }
+    l.nearest(std.num.min(row, l.rows.len() - 1u64), x)
+}
+
+/// The start or the end of the row that `pos` is in.
+pub fn TextLayout.row_edge(l: TextLayout, pos: TextPos, end: bool) -> TextPos {
+    let r = l.rows[l.row_of(pos)]
+    if end { TextPos { at: l.at[r.last], upstream: r.soft } } else { TextPos { at: l.at[r.first] } }
+}
+
+/// `rows` up or down from `pos`, and the `x` to pass for the next step, so that a caret comes
+/// back to its column after a short row. Beyond the first or last row it's the text's start or end.
+pub fn TextLayout.vertical(l: TextLayout, pos: TextPos, x: Option<f32>, down: bool, rows: u64) -> (TextPos, f32) {
+    let (own, row) = l.caret(pos)
+    let keep = match x { .Some(kept) => kept, .None => own }
+    if !down && row < rows { return (TextPos { at: 0u64 }, keep) }
+    if down && row + rows >= l.rows.len() { return (TextPos { at: l.at[l.at.len() - 1u64] }, keep) }
+    (l.nearest(if down { row + rows } else { row - rows }, keep), keep)
+}
+
+/// The part of `row` between the offsets `lo` and `hi`, as its left edge and width. `None` when
+/// there is nothing of it.
+pub fn TextLayout.selected(l: TextLayout, row: u64, lo: u64, hi: u64) -> Option<(f32, f32)> {
+    let r = l.rows[row]
+    let (from, to) = l.row_bytes(row)
+    if hi <= lo || hi < from || lo > to { return .None }
+    let left = l.x[l.index_of(std.num.max(lo, from))] - l.x[r.first]
+    let right = l.x[l.index_of(std.num.min(hi, to))] - l.x[r.first]
+    let break_too = !r.soft && hi > to && row + 1u64 < l.rows.len()
+    let wide = right - left + (if break_too { NEWLINE_MARK_W } else { 0.0 })
+    if wide > 0.0 { .Some((left, wide)) } else { .None }
+}
+
+/// `scroll` within what a window of `view_h` can show, and with `follow` in it.
+pub fn TextLayout.scroll_to(l: TextLayout, scroll: f32, view_h: f32, follow: Option<TextPos>) -> f32 {
+    let y = if std.f32.is_finite(scroll) { scroll } else { 0.0 }
+    if follow is .Some(pos) {
+        let top = l.row_of(pos).to_f32() * TEXT_ROW_H
+        y = std.num.max<f32>(std.num.min<f32>(y, top), top + TEXT_ROW_H - view_h)
+    }
+    std.num.max<f32>(std.num.min<f32>(y, l.height() - view_h), 0.0)
+}

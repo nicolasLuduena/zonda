@@ -1,0 +1,565 @@
+// `zonda.plugins` operations for the comparison harness (`plugins.discover`, `plugins.apply`).
+namespace zonda.subject
+
+@derive(Copy, std.Json)
+@std.Json(deny_unknown_fields)
+priv struct PluginsLimitsArg {
+    max_bytes: u64 = 262_144u64
+    max_depth: u64 = 32u64
+    max_files: u64 = 256u64
+    max_skill_bytes: u64 = 131_072u64
+}
+
+@derive(std.Json)
+@std.Json(deny_unknown_fields)
+priv struct PluginsSetupFile {
+    kind: str
+    path: str
+    text: Option<str> = .None
+    hex: Option<str> = .None
+    target: Option<str> = .None
+    ext: Option<str> = .None
+}
+
+@derive(std.Json)
+@std.Json(deny_unknown_fields)
+priv struct PluginsApplyDisableStep {
+    mode: str
+    global_disabled: Vec<str> = []
+    project_ext: Option<str> = .None
+}
+
+@derive(std.Json)
+@std.Json(deny_unknown_fields)
+priv struct PluginsDiscoverArgs {
+    use_global: bool = true
+    use_project: bool = true
+    global_dir_override: Option<str> = .None
+    project_dir_override: Option<str> = .None
+    allow_loopback_http: bool = false
+    limits: Option<PluginsLimitsArg> = .None
+    files: Vec<PluginsSetupFile> = []
+    apply_steps: Vec<PluginsApplyDisableStep> = []
+    query_tool_kind: Option<str> = .None
+    lookup_plugin: Option<str> = .None
+    lookup_preset: Option<str> = .None
+    lookup_tool: Option<str> = .None
+    lookup_style: Option<str> = .None
+    lookup_skill: Option<str> = .None
+}
+
+priv fn run_plugins(op: str, a: std.json.Value) -> str needs { std.sys.Fs } fails { Fail } {
+    match op {
+        "plugins.discover" => run_plugins_discover(a)?,
+        "plugins.apply" => run_plugins_apply(a)?,
+        _ => fail unknown(op),
+    }
+}
+
+priv fn plugins_fail(e: zonda.plugins.PluginError) -> Fail {
+    let foreign: Option<Foreign> = match (e.foreign_class(), e.foreign_text()) {
+        (.Some(class), .Some(text)) => .Some(Foreign { class, text }),
+        _ => .None,
+    }
+    Fail.Domain(Problem { kind: e.kind(), message: e.message(), foreign })
+}
+
+priv fn plugins_temp_root() -> str needs { std.sys.Fs } {
+    let (pid, nonce) = std.sys.Fs.temp_seed("plugins-op")
+    "/tmp/zonda-plugins-subject-$pid-$nonce"
+}
+
+priv fn plugins_remove_temp(path: str) -> bool needs { std.sys.Fs } {
+    try {
+        std.sys.Fs.remove_tree(path)?
+        true
+    } catch {
+        std.sys.IoError { .. } => false,
+    }
+}
+
+priv fn run_plugins_discover(a: std.json.Value) -> str needs { std.sys.Fs } fails { Fail } {
+    let args = try {
+        std.json.decode<PluginsDiscoverArgs>(std.json.encode(a))?
+    } catch {
+        std.json.Bad { .. } => fail Fail.BadRequest("plugins.discover arguments"),
+    }
+
+    let lim = args.limits ?? PluginsLimitsArg {}
+    let limits = zonda.plugins.PluginParseLimits {
+        max_bytes: lim.max_bytes,
+        max_depth: lim.max_depth,
+        max_files: lim.max_files,
+        max_skill_bytes: lim.max_skill_bytes,
+    }
+    let policy = if args.allow_loopback_http {
+        zonda.tools.HttpEndpointPolicy.allow_loopback_for_tests()
+    } else {
+        zonda.tools.HttpEndpointPolicy.strict()
+    }
+
+    let root = plugins_temp_root()
+    try {
+        std.sys.Fs.make_dir_all(root)?
+    } catch {
+        e => fail Fail.BadRequest("plugins.discover temp dir: ${e.kind.message()}"),
+    }
+    defer { let _ = plugins_remove_temp(root) }
+
+    plugins_setup_files(root, args.files)?
+
+    let global_path: Option<str> = match args.global_dir_override {
+        .Some(ov) => .Some(ov.clone()),
+        .None => if args.use_global { .Some(std.path.join(root, "config")) } else { .None },
+    }
+    let project_path: Option<str> = match args.project_dir_override {
+        .Some(ov) => .Some(ov.clone()),
+        .None => if args.use_project { .Some(std.path.join(root, "project")) } else { .None },
+    }
+
+    let reg = match (try zonda.plugins.PluginRegistry.discover_with_policy(
+        global_path,
+        project_path,
+        limits,
+        policy,
+    )) {
+        .Ok(r) => r,
+        .Err(e) => fail plugins_fail(e),
+    }
+
+    let canon_root = match (try zonda.doc.canonicalize_existing(root)) {
+        .Ok(p) => p,
+        .Err(_) => root.clone(),
+    }
+
+    let tool_kind: Option<zonda.tools.MediaToolKind> = match args.query_tool_kind {
+        .Some(s) => match zonda.tools.MediaToolKind.from_str(s) {
+            .Some(k) => .Some(k),
+            .None => fail Fail.BadRequest("unknown query_tool_kind `$s`"),
+        },
+        .None => .None,
+    }
+
+    let w = std.json.Writer.new()
+    w.begin_object()
+
+    w.key("plugins")
+    w.begin_array()
+    for p in move reg.plugins() {
+        let norm_p = zonda.plugins.LoadedPlugin {
+            manifest: move p.manifest,
+            source: p.source,
+            manifest_path: match p.manifest_path {
+                .Some(mp) => .Some(plugins_norm_root(mp, canon_root, root)),
+                .None => .None,
+            },
+        }
+        zonda.plugins.write_loaded_plugin(norm_p, mut w)
+    }
+    w.end_array()
+
+    w.key("platform_presets")
+    w.begin_array()
+    for pp in reg.platform_presets() {
+        zonda.plugins.write_resolved_platform_preset(pp, mut w)
+    }
+    w.end_array()
+
+    w.key("media_tools")
+    w.begin_array()
+    for mt in reg.media_tools() {
+        zonda.plugins.write_resolved_media_tool(mt, mut w)
+    }
+    w.end_array()
+
+    w.key("media_tools_of_kind")
+    w.begin_array()
+    if tool_kind is .Some(kind) {
+        for mt in reg.media_tools_by_kind(kind) {
+            w.str(mt.tool.id)
+        }
+    }
+    w.end_array()
+
+    w.key("caption_styles")
+    w.begin_array()
+    for cs in move reg.caption_styles() {
+        let norm_cs = zonda.plugins.ResolvedCaptionStyle {
+            preset: move cs.preset,
+            plugin_id: move cs.plugin_id,
+            source: cs.source,
+            manifest_path: match cs.manifest_path {
+                .Some(mp) => .Some(plugins_norm_root(mp, canon_root, root)),
+                .None => .None,
+            },
+        }
+        zonda.plugins.write_resolved_caption_style(norm_cs, mut w)
+    }
+    w.end_array()
+
+    w.key("skills")
+    plugins_write_skills_array(reg.skills(), canon_root, root, mut w)
+
+    w.key("active_skills")
+    w.begin_array()
+    for s in reg.active_skills() {
+        w.str(s.skill.id)
+    }
+    w.end_array()
+
+    w.key("lookups")
+    w.begin_array()
+    w.bool(match args.lookup_plugin { .Some(id) => reg.plugin(id) is .Some(_), .None => false })
+    w.bool(match args.lookup_preset { .Some(id) => reg.platform_preset(id) is .Some(_), .None => false })
+    w.bool(match args.lookup_tool { .Some(id) => reg.media_tool(id) is .Some(_), .None => false })
+    w.bool(match args.lookup_style { .Some(id) => reg.caption_style(id) is .Some(_), .None => false })
+    w.bool(match args.lookup_skill { .Some(id) => reg.skill(id) is .Some(_), .None => false })
+    w.bool(match args.lookup_skill { .Some(id) => reg.active_skill(id) is .Some(_), .None => false })
+    w.end_array()
+
+    w.key("warnings")
+    w.begin_array()
+    for warn in reg.warnings() {
+        let norm_msg = plugins_norm_root(warn.message, canon_root, root)
+        let norm_warn = zonda.plugins.PluginWarning {
+            source: warn.source,
+            path: plugins_norm_root(warn.path, canon_root, root),
+            code: warn.code,
+            message: plugins_norm_warning_message(norm_msg),
+        }
+        zonda.plugins.write_plugin_warning(norm_warn, mut w)
+    }
+    w.end_array()
+
+    w.key("after_apply")
+    w.begin_array()
+    for step in args.apply_steps {
+        let g_state = zonda.skills.GlobalSkillsState.empty()
+        for id in step.global_disabled {
+            try {
+                g_state.set_enabled(id, false)?
+            } catch {
+                e => fail Fail.BadRequest("global_disabled `$id`: ${e.message()}"),
+            }
+        }
+        let proj_ext: Option<zonda.skills.ProjectSkillsExt> = match step.project_ext {
+            .None => .None,
+            .Some(raw_ext) => {
+                let proj = try {
+                    zonda.doc.Project.new("Plugins", "2026-12-22T10:00:00Z")?
+                } catch {
+                    e => fail Fail.BadRequest("project init: ${e.message()}"),
+                }
+                let r = zonda.doc.JsonReader.new(raw_ext)
+                let canon = try {
+                    let v = r.read_canonical_value()?
+                    r.expect_eof()?
+                    v
+                } catch {
+                    e => fail Fail.BadRequest("project_ext json: ${e.message()}"),
+                }
+                proj.ext.insert(zonda.skills.SKILLS_EXT_NAMESPACE.clone(), move canon)
+                try {
+                    zonda.skills.read_project_skills_ext(proj)?
+                } catch {
+                    e => fail Fail.BadRequest("read_project_skills_ext: ${e.message()}"),
+                }
+            },
+        }
+        match step.mode {
+            "both" => reg.apply_disable_state(g_state, proj_ext),
+            "global" => reg.apply_global_disable_state(g_state),
+            "project" => reg.apply_project_disable_state(proj_ext),
+            other => fail Fail.BadRequest("unknown apply mode `$other`"),
+        }
+        w.begin_object()
+        w.key("skills")
+        plugins_write_skills_array(reg.skills(), canon_root, root, mut w)
+        w.key("active_skills")
+        w.begin_array()
+        for s in reg.active_skills() {
+            w.str(s.skill.id)
+        }
+        w.end_array()
+        w.end_object()
+    }
+    w.end_array()
+
+    w.end_object()
+    w.finish()
+}
+
+priv fn plugins_setup_files(
+    root: str,
+    files: Vec<PluginsSetupFile>,
+) needs { std.sys.Fs } fails { Fail } {
+    for f in files {
+        let full = std.path.join(root, f.path)
+        match f.kind {
+            "mkdir" => {
+                try {
+                    std.sys.Fs.make_dir_all(full)?
+                } catch {
+                    e => fail Fail.BadRequest("mkdir: ${e.kind.message()}"),
+                }
+            },
+            "write_text" => {
+                if presets_parent_dir(full) is .Some(parent) {
+                    try {
+                        std.sys.Fs.make_dir_all(parent)?
+                    } catch {
+                        e => fail Fail.BadRequest("parent mkdir: ${e.kind.message()}"),
+                    }
+                }
+                let content = f.text ?? ""
+                try {
+                    std.sys.Fs.write(full, std.bytes.of_str(content))?
+                } catch {
+                    e => fail Fail.BadRequest("write_text: ${e.kind.message()}"),
+                }
+            },
+            "write_hex" => {
+                if presets_parent_dir(full) is .Some(parent) {
+                    try {
+                        std.sys.Fs.make_dir_all(parent)?
+                    } catch {
+                        e => fail Fail.BadRequest("parent mkdir: ${e.kind.message()}"),
+                    }
+                }
+                let raw = chats_hex_bytes(f.hex ?? "")?
+                try {
+                    std.sys.Fs.write(full, raw)?
+                } catch {
+                    e => fail Fail.BadRequest("write_hex: ${e.kind.message()}"),
+                }
+            },
+            "symlink" => {
+                if presets_parent_dir(full) is .Some(parent) {
+                    try {
+                        std.sys.Fs.make_dir_all(parent)?
+                    } catch {
+                        e => fail Fail.BadRequest("parent mkdir: ${e.kind.message()}"),
+                    }
+                }
+                let .Some(target_rel) = f.target else { fail missing("target") }
+                let target = std.path.join(root, target_rel)
+                try {
+                    std.sys.Fs.symlink(target, full)?
+                } catch {
+                    e => fail Fail.BadRequest("symlink: ${e.kind.message()}"),
+                }
+            },
+            "project" => {
+                let proj = try {
+                    zonda.doc.Project.new("Plugins", "2026-12-22T10:00:00Z")?
+                } catch {
+                    e => fail Fail.BadRequest("project init: ${e.message()}"),
+                }
+                if f.ext is .Some(raw_ext) {
+                    let r = zonda.doc.JsonReader.new(raw_ext)
+                    let canon = try {
+                        let v = r.read_canonical_value()?
+                        r.expect_eof()?
+                        v
+                    } catch {
+                        e => fail Fail.BadRequest("project ext json: ${e.message()}"),
+                    }
+                    proj.ext.insert(zonda.skills.SKILLS_EXT_NAMESPACE.clone(), move canon)
+                }
+                try {
+                    std.sys.Fs.make_dir_all(full)?
+                } catch {
+                    e => fail Fail.BadRequest("project mkdir: ${e.kind.message()}"),
+                }
+                try {
+                    zonda.doc.save_project_dir(full, proj)?
+                } catch {
+                    e => fail Fail.BadRequest("save project: ${e.message()}"),
+                }
+            },
+            other => fail Fail.BadRequest("unknown setup file kind `$other`"),
+        }
+    }
+}
+
+priv fn plugins_write_skills_array(
+    skills: Vec<zonda.skills.ResolvedSkill>,
+    canon_root: str,
+    raw_root: str,
+    mut w: std.json.Writer,
+) {
+    w.begin_array()
+    for s in skills {
+        w.begin_array()
+        if s.source is .Builtin {
+            w.str(s.skill.id)
+            try { w.raw(std.json.encode(s.source))? } catch { std.json.Bad { .. } => w.null() }
+            w.bool(s.enabled)
+            match s.path {
+                .Some(p) => w.str(p),
+                .None => w.null(),
+            }
+            w.bool(s.disabled_by_global)
+            match s.disabled_by_project {
+                .Some(b) => w.bool(b),
+                .None => w.null(),
+            }
+        } else {
+            let norm_path: Option<str> = match s.path {
+                .Some(p) => .Some(plugins_norm_root(p, canon_root, raw_root)),
+                .None => .None,
+            }
+            let norm = zonda.skills.ResolvedSkill {
+                skill: s.skill.clone(),
+                source: s.source,
+                enabled: s.enabled,
+                path: norm_path,
+                disabled_by_global: s.disabled_by_global,
+                disabled_by_project: s.disabled_by_project,
+            }
+            w.str(std.json.encode(norm))
+            w.str(std.json.encode(norm.with_locale("es")))
+        }
+        w.end_array()
+    }
+    w.end_array()
+}
+
+priv fn plugins_norm_root(text: str, canon_root: str, raw_root: str) -> str {
+    text.replace(canon_root, "<root>").replace(raw_root, "<root>")
+}
+
+priv fn plugins_norm_warning_message(message: str) -> str {
+    let prefixes: [str; 9] = [
+        "malformed plugin manifest JSON: ",
+        "invalid UTF-8 in plugin manifest: ",
+        "failed to canonicalize plugin parent directory: ",
+        "failed to read plugins directory: ",
+        "failed to canonicalize global config directory: ",
+        "failed to canonicalize project directory: ",
+        "failed to read skills directory: ",
+        "failed to read project skill overrides from zonda.json: malformed zonda.json: ",
+        "failed to read project skill overrides from zonda.json: invalid UTF-8 in project document: ",
+    ]
+    for start in prefixes {
+        if message.starts_with(start) { return "$start<foreign>" }
+    }
+    let io_prefixes: [str; 4] = [
+        "I/O error at ",
+        "failed to read project skill overrides from zonda.json: I/O error at ",
+        "failed to resolve plugin entry `",
+        "failed to resolve skill entry `",
+    ]
+    for start in io_prefixes {
+        if !message.starts_with(start) { continue }
+        let parts = message.split(": ")
+        let last = parts.pop() ?? ""
+        if !parts.is_empty() {
+            return "${message[..message.len() - last.len()]}<foreign>"
+        }
+    }
+    message.clone()
+}
+
+priv fn run_plugins_apply(a: std.json.Value) -> str needs { std.sys.Fs } fails { Fail } {
+    let action = text_arg(a, "action")?
+    let reg = match (try zonda.plugins.PluginRegistry.discover(.None, .None)) {
+        .Ok(r) => r,
+        .Err(e) => fail plugins_fail(e),
+    }
+
+    match action {
+        "preset" => {
+            let preset_id = text_arg(a, "preset_id")?
+            let composition_id = text_arg(a, "composition_id")?
+            let tx = match (try reg.build_apply_platform_preset_transaction(preset_id, composition_id)) {
+                .Ok(t) => t,
+                .Err(e) => fail plugins_fail(e),
+            }
+            let w = std.json.Writer.new()
+            write_transaction_compact(tx, mut w)?
+            w.finish()
+        },
+        "caption_style" => {
+            let preset_id = text_arg(a, "preset_id")?
+            let project_str = text_arg(a, "project")?
+            let project = try {
+                zonda.doc.Project.from_json_str(project_str)?
+            } catch {
+                e => fail Fail.BadRequest("bad project: ${e.message()}"),
+            }
+            let .Some(opt_val) = a.get_view("options") else { fail missing("options") }
+            let opt_reader = zonda.doc.JsonReader.new(std.json.encode(opt_val))
+            let options = match (try {
+                let o = zonda.caption_styles.decode_apply_caption_style_options(mut opt_reader)?
+                try { opt_reader.expect_eof()? } catch { e => fail zonda.caption_styles.map_reader_doc_err(e) }
+                o
+            }) {
+                .Ok(o) => o,
+                .Err(_) => fail Fail.BadRequest("bad caption options"),
+            }
+            let tx = match (try reg.build_apply_caption_style_transaction(preset_id, project, options)) {
+                .Ok(t) => t,
+                .Err(e) => fail plugins_fail(e),
+            }
+            let w = std.json.Writer.new()
+            write_transaction_compact(tx, mut w)?
+            w.finish()
+        },
+        "shader_filter" => {
+            let shader_id = text_arg(a, "shader_id")?
+            let project_str = text_arg(a, "project")?
+            let project = try {
+                zonda.doc.Project.from_json_str(project_str)?
+            } catch {
+                e => fail Fail.BadRequest("bad project: ${e.message()}"),
+            }
+            let options_str = text_arg(a, "options")?
+            let opt_res = try {
+                let r = zonda.doc.JsonReader.new(options_str)
+                let opts = zonda.presets.decode_apply_shader_filter_options(mut r)?
+                try { r.expect_eof()? } catch { e => fail zonda.presets.map_reader_err(e) }
+                opts
+            }
+            let options = match opt_res {
+                .Ok(o) => o,
+                .Err(e) => fail plugins_fail(zonda.plugins.from_presets_error(e)),
+            }
+            let tx = match (try reg.build_apply_shader_filter_transaction(shader_id, project, options)) {
+                .Ok(t) => t,
+                .Err(e) => fail plugins_fail(e),
+            }
+            let w = std.json.Writer.new()
+            write_transaction_compact(tx, mut w)?
+            w.finish()
+        },
+        "clip_transition" => {
+            let shader_id = text_arg(a, "shader_id")?
+            let project_str = text_arg(a, "project")?
+            let project = try {
+                zonda.doc.Project.from_json_str(project_str)?
+            } catch {
+                e => fail Fail.BadRequest("bad project: ${e.message()}"),
+            }
+            let options_str = text_arg(a, "options")?
+            let opt_res = try {
+                let r = zonda.doc.JsonReader.new(options_str)
+                let opts = zonda.presets.decode_apply_clip_transition_options(mut r)?
+                try { r.expect_eof()? } catch { e => fail zonda.presets.map_reader_err(e) }
+                opts
+            }
+            let options = match opt_res {
+                .Ok(o) => o,
+                .Err(e) => fail plugins_fail(zonda.plugins.from_presets_error(e)),
+            }
+            let tx = match (try reg.build_apply_clip_transition_transaction(shader_id, project, options)) {
+                .Ok(t) => t,
+                .Err(e) => fail plugins_fail(e),
+            }
+            let w = std.json.Writer.new()
+            write_transaction_compact(tx, mut w)?
+            w.finish()
+        },
+        other => fail Fail.BadRequest("unknown plugins.apply action `$other`"),
+    }
+}

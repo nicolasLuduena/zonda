@@ -1,0 +1,165 @@
+/// Structured error types and secret-safe error sanitization for `audio_synth` voiceover jobs,
+/// ported from `sanitize_audio_synth_error` in `crates/zondad/src/media_job.rs` and `ApiError`
+/// status code mapping in `crates/zondad/src/server.rs`.
+namespace zondad
+
+/// Structured errors raised while planning, running, probing, importing, or committing an
+/// `audio_synth` voiceover job.
+@derive(Eq, Show)
+pub enum VoiceError {
+    InvalidMediaToolRequest { reason: str }
+    InvalidSecretRequest { reason: str }
+    MissingSecretReference { reference: str }
+    MediaToolTimeout { tool_id: str, timeout_ms: u64 }
+    MediaToolOutputTooLarge { tool_id: str, max_bytes: u64 }
+    PayloadTooLarge { actual: u64, max: u64 }
+    TooManyActiveMediaJobs { limit: u64 }
+    Doc(zonda.doc.DocError)
+    Proto(zonda.proto.ProtoError)
+    Engine { message: str }
+    Media { message: str, status: u16 }
+    Plugin { message: str, status: u16 }
+    MediaToolFailed { tool_id: str, exit_code: Option<i32>, stderr: str }
+    Io { path: str, detail: str, not_found: bool = false }
+    Cancelled
+    Transport { reason: str }
+}
+
+/// Preserves safe structured error variants (matching Rust `sanitize_audio_synth_error` at
+/// `crates/zondad/src/media_job.rs:3497-3513`) and collapses all other variants (subprocess stderr,
+/// raw I/O errors, transport failures) into `VoiceError.Transport { reason: sanitized }`.
+pub fn sanitize_audio_synth_error(err: VoiceError, sanitized: str) -> VoiceError {
+    match err {
+        .InvalidMediaToolRequest { .. }
+        | .InvalidSecretRequest { .. }
+        | .MissingSecretReference { .. }
+        | .MediaToolTimeout { .. }
+        | .MediaToolOutputTooLarge { .. }
+        | .PayloadTooLarge { .. }
+        | .TooManyActiveMediaJobs { .. }
+        | .Doc(_)
+        | .Proto(_)
+        | .Engine { .. }
+        | .Media { .. }
+        | .Plugin { .. } => err,
+        _ => .Transport { reason: sanitized.clone() },
+    }
+}
+
+/// Redacts any known secret values from `err` and applies `sanitize_audio_synth_error` so neither
+/// `MediaJobState.Failed` nor the HTTP error response can ever leak a secret.
+pub fn redact_and_sanitize_audio_synth_error(err: VoiceError, redactions: Vec<str>) -> VoiceError {
+    if err is .Transport { reason } {
+        return .Transport { reason: zonda.secrets.redact_secrets_in_text(reason, redactions) }
+    }
+    if err is .Cancelled { return .Transport { reason: "audio_synth job was cancelled" } }
+    let raw = err.message()
+    let sanitized = zonda.secrets.redact_secrets_in_text(raw, redactions)
+    let cleaned = sanitize_audio_synth_error(err, sanitized)
+    match cleaned {
+        .InvalidMediaToolRequest { reason } => .InvalidMediaToolRequest {
+            reason: zonda.secrets.redact_secrets_in_text(reason, redactions),
+        },
+        .InvalidSecretRequest { reason } => .InvalidSecretRequest {
+            reason: zonda.secrets.redact_secrets_in_text(reason, redactions),
+        },
+        .Engine { message } => .Engine {
+            message: zonda.secrets.redact_secrets_in_text(message, redactions),
+        },
+        .Media { message, status } => .Media {
+            message: zonda.secrets.redact_secrets_in_text(message, redactions),
+            status,
+        },
+        .Plugin { message, status } => .Plugin {
+            message: zonda.secrets.redact_secrets_in_text(message, redactions),
+            status,
+        },
+        .Transport { reason } => .Transport {
+            reason: zonda.secrets.redact_secrets_in_text(reason, redactions),
+        },
+        other => other,
+    }
+}
+
+pub fn VoiceError.status(e: VoiceError) -> u16 {
+    match e {
+        .PayloadTooLarge { .. } | .MediaToolOutputTooLarge { .. } => 413,
+        .MediaToolTimeout { .. } => 504,
+        .TooManyActiveMediaJobs { .. } => 409,
+        .Cancelled => 500,
+        .Doc(de) => match de {
+            .FileTooLarge { .. } => 413,
+            .Io { kind, .. } if kind == "NotFound" => 404,
+            _ => 400,
+        },
+        .Proto(pe) => match pe {
+            .PayloadTooLarge { .. } => 413,
+            .Doc(.FileTooLarge { .. }) => 413,
+            .Doc(.Io { kind, .. }) if kind == "NotFound" => 404,
+            _ => 400,
+        },
+        .InvalidMediaToolRequest { .. }
+        | .InvalidSecretRequest { .. }
+        | .MissingSecretReference { .. }
+        | .Engine { .. } => 400,
+        .Media { status, .. } => status,
+        .Plugin { status, .. } => status,
+        .Io { not_found, .. } => if not_found { 404 } else { 500 },
+        .MediaToolFailed { .. } | .Transport { .. } => 500,
+    }
+}
+
+pub fn VoiceError.message(e: VoiceError) -> str {
+    match e {
+        .InvalidMediaToolRequest { reason } => "invalid media tool request: ${reason}",
+        .InvalidSecretRequest { reason } => "invalid secret store request: ${reason}",
+        .MissingSecretReference { reference } => "missing referenced secret `${reference}`",
+        .MediaToolTimeout { tool_id, timeout_ms } => "media tool `${tool_id}` timed out after ${timeout_ms} ms",
+        .MediaToolOutputTooLarge { tool_id, max_bytes } => "media tool `${tool_id}` output exceeded maximum limit of ${max_bytes} bytes",
+        .PayloadTooLarge { actual, max } => "request payload exceeds maximum allowed size (${actual} bytes > ${max} bytes)",
+        .TooManyActiveMediaJobs { limit } => "too many active media jobs (limit ${limit})",
+        .Doc(de) => de.message(),
+        .Proto(pe) => pe.message(),
+        .Engine { message } => message.clone(),
+        .Media { message, .. } => message.clone(),
+        .Plugin { message, .. } => message.clone(),
+        .MediaToolFailed { tool_id, exit_code, stderr } => {
+            let status_str = match exit_code { .Some(c) => "Some(${c})", .None => "None" }
+            if stderr.is_empty() {
+                "media tool `${tool_id}` exited with status ${status_str}: "
+            } else {
+                "media tool `${tool_id}` exited with status ${status_str}: ${stderr}"
+            }
+        }
+        .Io { path, detail, .. } => "I/O error at ${path}: ${detail}",
+        .Cancelled => "transport error: audio_synth job was cancelled",
+        .Transport { reason } => "transport error: ${reason}",
+    }
+}
+
+pub fn VoiceError.to_reply(e: VoiceError) -> Reply {
+    Reply.error(e.status(), e.message())
+}
+
+pub fn VoiceError.to_job_error(e: VoiceError) -> JobError {
+    JobError { status: e.status(), message: e.message() }
+}
+
+/// Maps `media_import.MediaError` into `VoiceError` with exact Rust `ApiError` HTTP status parity.
+pub fn voice_media_error(e: media_import.MediaError) -> VoiceError {
+    let status: u16 = match e {
+        .AudioLimitExceeded { .. } | .Doc(.FileTooLarge { .. }) => 413,
+        .Doc(.Io { kind, .. }) if kind == "NotFound" => 404,
+        .Io { errno, .. } if errno == std.os.ENOENT => 404,
+        .Doc(_)
+        | .Time(_)
+        | .NoVideoStream { .. }
+        | .NoAudioStream { .. }
+        | .OpenFailed { .. }
+        | .InvalidDimensions { .. }
+        | .UnsupportedFormat { .. }
+        | .ChecksumMismatch { .. } => 400,
+        _ => 500,
+    }
+    .Media { message: e.message(), status }
+}

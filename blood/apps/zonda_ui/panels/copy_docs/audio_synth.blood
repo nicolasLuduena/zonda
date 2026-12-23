@@ -1,0 +1,332 @@
+/// Voiceover (`audio_synth`) plugin discovery and request validation for Copy Docs (U11),
+/// ported from `crates/zonda-ui/src/copy_doc_editor.rs` and `crates/zonda-proto/src/audio_synth.rs`.
+/// Social copy guides and starter templates are omitted per #213.
+namespace zonda_ui.panels.copy_docs
+
+priv const MAX_PACK_ID_LEN: u64 = 128u64
+priv const MAX_CATALOG_TOOLS: u64 = 64u64
+priv const MAX_RAW_TOOLS_SCAN: u64 = 256u64
+
+/// Maximum UTF-8 byte length accepted for inline voiceover synthesis text (64 KiB).
+pub const MAX_AUDIO_SYNTH_TEXT_BYTES: u64 = 64u64 * 1024u64
+/// Maximum UTF-8 byte length accepted for an optional `voice_id` parameter.
+pub const MAX_AUDIO_SYNTH_VOICE_ID_BYTES: u64 = 128u64
+/// Minimum allowed playback/speech speed multiplier for voiceover synthesis.
+pub const MIN_AUDIO_SYNTH_SPEED: f32 = 0.25
+/// Maximum allowed playback/speech speed multiplier for voiceover synthesis.
+pub const MAX_AUDIO_SYNTH_SPEED: f32 = 4.0
+
+/// Validates a plugin / media tool identifier, matching `brand_presets::validate_pack_id` in Rust.
+pub fn validate_pack_id(id: str) -> Result<(), str> {
+    if id.is_empty() || id.len() > MAX_PACK_ID_LEN {
+        return .Err("pack identifier must be 1..=128 bytes")
+    }
+    if id.contains("..") || id.starts_with(".") || id.ends_with(".") {
+        return .Err("pack identifier cannot contain relative dot segments")
+    }
+    if id.contains("/") || id.contains("\\") {
+        return .Err("pack identifier cannot contain path separators")
+    }
+    for cp in id.chars() {
+        if zonda.doc.is_unicode_whitespace(cp) || zonda.doc.is_control(cp) || cp == 0u32 {
+            return .Err("pack identifier cannot contain whitespace or control characters")
+        }
+    }
+    .Ok(())
+}
+
+/// Discovered `audio_synth` tool identifiers returned by `GET /v1/plugins` or `POST /v1/plugins/reload`.
+@derive(Eq, Show)
+pub struct SocialCopyCatalog {
+    priv audio_synth_tool_ids: Vec<str> = []
+}
+
+pub fn SocialCopyCatalog.new() -> SocialCopyCatalog {
+    SocialCopyCatalog {}
+}
+
+/// Parses `/v1/plugins` JSON into a deterministically ordered `SocialCopyCatalog`,
+/// validating bounds and filtering hostile or malformed entries without panicking.
+pub fn SocialCopyCatalog.from_plugins_json(raw_json: str) -> Result<SocialCopyCatalog, str> {
+    let val = try { std.json.Value.parse(raw_json)? } catch { _ => return .Err("plugins payload must be valid JSON") }
+    if !val.is_object() {
+        return .Err("plugins payload must be a JSON object")
+    }
+
+    let ids: Vec<str> = []
+    let seen: Set<str> = Set.new()
+    if val.get_view("media_tools") is .Some(tools_val) && tools_val.is_array() {
+        let limit = std.num.min(tools_val.len(), MAX_RAW_TOOLS_SCAN)
+        for i in 0u64..limit {
+            if ids.len() >= MAX_CATALOG_TOOLS { break }
+            let .Some(entry) = tools_val.at_view(i) else { continue }
+            if !entry.is_object() { continue }
+            let .Some(tool_obj) = entry.get_view("tool") else { continue }
+            if !tool_obj.is_object() { continue }
+            let .Some(kind_val) = tool_obj.get_view("kind") else { continue }
+            let .Some(kind) = kind_val.as_str() else { continue }
+            if kind != "audio_synth" { continue }
+            let .Some(id_val) = tool_obj.get_view("id") else { continue }
+            let .Some(raw_id) = id_val.as_str() else { continue }
+            if validate_pack_id(raw_id).is_ok()
+                && !raw_id.contains("..")
+                && seen.insert(raw_id.clone())
+            {
+                ids.push(raw_id.clone())
+            }
+        }
+    }
+    ids.sort()
+    .Ok(SocialCopyCatalog { audio_synth_tool_ids: move ids })
+}
+
+/// Returns `true` when at least one valid `MediaToolKind::AudioSynth` plugin is discovered.
+pub fn SocialCopyCatalog.has_audio_synth_tool(c: SocialCopyCatalog) -> bool {
+    !c.audio_synth_tool_ids.is_empty()
+}
+
+/// Returns sorted, validated identifiers of discovered `audio_synth` Media Tools.
+pub fn SocialCopyCatalog.audio_synth_tool_ids(c: SocialCopyCatalog) -> Vec<str> {
+    c.audio_synth_tool_ids.clone()
+}
+
+/// Typed request parameters for the `audio_synth` voiceover & TTS Media Tool capability,
+/// matching `zonda_proto::AudioSynthRequest`.
+@derive(Eq, Show)
+pub struct AudioSynthRequest {
+    pub text: Option<str> = .None
+    pub copy_doc_path: Option<str> = .None
+    pub language: str
+    pub tool_id: Option<str> = .None
+    pub voice_id: Option<str> = .None
+    pub speed: Option<f32> = .None
+    pub deliverable_id: Option<str> = .None
+    pub track_id: Option<str> = .None
+    pub timeline_start_ticks: Option<i64> = .None
+}
+
+priv fn validate_voice_id(voice_id: str) -> Result<(), str> {
+    if zonda.doc.is_blank(voice_id) {
+        return .Err("voice_id cannot be empty or whitespace")
+    }
+    if voice_id.len() > MAX_AUDIO_SYNTH_VOICE_ID_BYTES {
+        return .Err("voice_id exceeds MAX_AUDIO_SYNTH_VOICE_ID_BYTES")
+    }
+    if zonda.doc.contains_nul(voice_id) || zonda.doc.contains_control(voice_id) {
+        return .Err("voice_id cannot contain NUL or control characters")
+    }
+    if "${voice_id.trim()}" == "."
+        || voice_id.contains("/")
+        || voice_id.contains("\\")
+        || voice_id.contains("..")
+    {
+        return .Err("voice_id cannot contain path separators or traversal segments")
+    }
+    if voice_id.contains("$${") {
+        return .Err("voice_id cannot contain secret or environment variable template references")
+    }
+    .Ok(())
+}
+
+/// Validates all request invariants, mutual exclusivity, generic BCP-47 language tag,
+/// bounded UTF-8 text, canonical `docs/` Copy Doc path, bounded speed, and exact-tick
+/// timeline placement rules.
+pub fn AudioSynthRequest.validate(req: AudioSynthRequest) -> Result<(), str> {
+    match (req.text, req.copy_doc_path) {
+        (.Some(raw_text), .None) => {
+            if zonda.doc.is_blank(raw_text) {
+                return .Err("text cannot be empty or whitespace")
+            }
+            if zonda.doc.contains_nul(raw_text) {
+                return .Err("text cannot contain NUL bytes")
+            }
+            if raw_text.len() > MAX_AUDIO_SYNTH_TEXT_BYTES {
+                return .Err("text exceeds MAX_AUDIO_SYNTH_TEXT_BYTES")
+            }
+        }
+        (.None, .Some(rel_path)) => {
+            let ok = try zonda.doc.validate_copy_doc_path(rel_path)
+            if ok.is_err() { return .Err("invalid copy_doc_path") }
+        }
+        (.None, .None) => {
+            return .Err("exactly one of text or copy_doc_path is required")
+        }
+        (.Some(_), .Some(_)) => {
+            return .Err("text and copy_doc_path are mutually exclusive")
+        }
+    }
+
+    let lang_ok = try zonda.doc.validate_bcp47_language_tag(req.language)
+    if lang_ok.is_err() {
+        return .Err("invalid BCP-47 language tag")
+    }
+
+    if req.tool_id is .Some(tid) {
+        let tid_ok = try zonda.doc.validate_identifier(tid, "audio_synth.tool_id")
+        if tid_ok.is_err() || tid.contains("..") {
+            return .Err("invalid tool_id")
+        }
+    }
+
+    if req.voice_id is .Some(vid) {
+        validate_voice_id(vid)?
+    }
+
+    if req.speed is .Some(spd) {
+        if !std.f32.is_finite(spd) || spd < MIN_AUDIO_SYNTH_SPEED || spd > MAX_AUDIO_SYNTH_SPEED {
+            return .Err("speed out of bounds")
+        }
+    }
+
+    match req.deliverable_id {
+        .Some(deliv_id) => {
+            let did_ok = try zonda.doc.validate_identifier(deliv_id, "audio_synth.deliverable_id")
+            if did_ok.is_err() || deliv_id.contains("..") {
+                return .Err("invalid deliverable_id")
+            }
+            if req.track_id is .Some(tid) {
+                let tid_ok = try zonda.doc.validate_identifier(tid, "audio_synth.track_id")
+                if tid_ok.is_err() || tid.contains("..") {
+                    return .Err("invalid track_id")
+                }
+            }
+            if req.timeline_start_ticks is .Some(start) && start < 0i64 {
+                return .Err("timeline_start_ticks cannot be negative")
+            }
+        }
+        .None => {
+            if req.track_id is .Some(_) {
+                return .Err("track_id requires deliverable_id")
+            }
+            if req.timeline_start_ticks is .Some(_) {
+                return .Err("timeline_start_ticks requires deliverable_id")
+            }
+        }
+    }
+    .Ok(())
+}
+
+/// Serializes `POST /v1/media-tools/audio-synth` request body JSON matching `AudioSynthDaemonRequest`.
+pub fn AudioSynthRequest.to_daemon_body_json(
+    req: AudioSynthRequest,
+    project_dir: str,
+    config_dir: Option<str>,
+) -> str {
+    let w = std.json.Writer.new()
+    w.begin_object()
+    w.field_str("project_dir", project_dir)
+    w.key("request")
+    w.begin_object()
+    if req.text is .Some(t) { w.field_str("text", t) }
+    if req.copy_doc_path is .Some(p) { w.field_str("copy_doc_path", p) }
+    w.field_str("language", req.language)
+    if req.tool_id is .Some(tid) { w.field_str("tool_id", tid) }
+    if req.voice_id is .Some(vid) { w.field_str("voice_id", vid) }
+    if req.speed is .Some(spd) { w.field_f64("speed", spd.to_f64()) }
+    if req.deliverable_id is .Some(did) { w.field_str("deliverable_id", did) }
+    if req.track_id is .Some(tid) { w.field_str("track_id", tid) }
+    if req.timeline_start_ticks is .Some(ticks) { w.field_i64("timeline_start_ticks", ticks) }
+    w.end_object()
+    if config_dir is .Some(cfg) && !cfg.is_empty() {
+        w.field_str("config_dir", cfg)
+    }
+    w.end_object()
+    w.finish()
+}
+
+/// Constructs and validates an `AudioSynthRequest` from the currently active Copy Doc in `editor`.
+///
+/// - Clean saved Copy Docs pass `copy_doc_path`; dirty unsaved drafts pass inline `text` so
+///   synthesis never reads stale disk content.
+/// - Language resolves from the Copy Doc's BCP-47 `language` field if set, falling back to
+///   `fallback_language`.
+/// - When the active Deliverable binds a timed Composition, populates `deliverable_id` and
+///   `timeline_start_ticks: .Some(0i64)` for atomic audio Clip placement; static Deliverables
+///   omit timeline placement fields.
+pub fn build_copy_doc_audio_synth_request(
+    project: zonda.doc.Project,
+    editor: CopyDocEditorState,
+    fallback_language: str,
+    tool_id: Option<str>,
+    voice_id: Option<str>,
+    speed: Option<f32>,
+) -> Result<AudioSynthRequest, str> {
+    let .Some(deliv_id) = editor.active_deliverable_id() else {
+        return .Err("copy-doc-err-no-active-doc")
+    }
+    let .Some(copy_doc_id) = editor.active_copy_doc_id() else {
+        return .Err("copy-doc-err-no-active-doc")
+    }
+    let .Some(deliverable) = project.deliverables.get_view(deliv_id) else {
+        return .Err("copy-doc-err-deliverable-not-found")
+    }
+    let found_doc: Option<zonda.doc.CopyDoc> = .None
+    for d in deliverable.copy_docs {
+        if d.id == copy_doc_id { found_doc = .Some(d.clone()); break }
+    }
+    let .Some(doc) = found_doc else {
+        return .Err("copy-doc-err-no-active-doc")
+    }
+
+    let (text, copy_doc_path): (Option<str>, Option<str>) = if editor.is_dirty() {
+        (.Some(editor.draft_content()), .None)
+    } else {
+        (.None, .Some(doc.path.clone()))
+    }
+
+    let language = match doc.language {
+        .Some(lang) => {
+            let trimmed = "${lang.trim()}"
+            if trimmed.is_empty() { fallback_language.clone() } else { trimmed }
+        }
+        .None => fallback_language.clone()
+    }
+    let lang_ok = try zonda.doc.validate_bcp47_language_tag(language)
+    if lang_ok.is_err() {
+        return .Err("copy-doc-err-invalid-language")
+    }
+
+    let is_timed = project.compositions.get_view(deliverable.composition_id) is .Some(comp)
+        && comp.body is .Timed { .. }
+
+    let (req_deliv_id, req_track_id, req_ticks): (Option<str>, Option<str>, Option<i64>) = if is_timed {
+        (.Some(deliverable.id.clone()), .None, .Some(0i64))
+    } else {
+        (.None, .None, .None)
+    }
+
+    let req = AudioSynthRequest {
+        text
+        copy_doc_path
+        language
+        tool_id: tool_id.clone()
+        voice_id: voice_id.clone()
+        speed
+        deliverable_id: req_deliv_id
+        track_id: req_track_id
+        timeline_start_ticks: req_ticks
+    }
+    if req.validate().is_err() {
+        return .Err("copy-doc-err-invalid-voiceover-request")
+    }
+    .Ok(req)
+}
+
+/// Extracts `result.relative_path` from `POST /v1/media-tools/audio-synth` JSON response.
+pub fn parse_audio_synth_response_path(body: str) -> Result<str, str> {
+    let val = try { std.json.Value.parse(body)? } catch { _ => return .Err("invalid audio-synth response JSON") }
+    if !val.is_object() { return .Err("audio-synth response must be a JSON object") }
+    let .Some(result_obj) = val.get_view("result") else {
+        return .Err("audio-synth response missing result object")
+    }
+    if !result_obj.is_object() {
+        return .Err("audio-synth response missing result object")
+    }
+    let .Some(rel_val) = result_obj.get_view("relative_path") else {
+        return .Err("audio-synth response missing relative_path")
+    }
+    let .Some(rel_path) = rel_val.as_str() else {
+        return .Err("audio-synth response missing relative_path")
+    }
+    .Ok(rel_path.clone())
+}
