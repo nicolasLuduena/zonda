@@ -10,7 +10,7 @@ Zonda needs three things that Blood's Linux window host (`pkg/ui/linux`) lacks: 
 ## Decision
 
 - Use the released 0.0.19 toolchain, and take `pkg/ui` from one pinned `dev` commit, `fc0695b`. The hash is in `vendor/blood.commit`.
-- Keep our changes as edits to the vendored host: 430 added lines of C and 41 of WGSL (25 upstream lines go), and 30 lines of Blood in a file of our own, `pkg/ui/window/linux_gpu.blood`. Besides those there are unmodified headers from wgpu-native v29.0.1.1 and a generated Wayland protocol. `tools/vendor-blood diff` prints them.
+- Keep our changes as edits to the vendored host: 785 added lines of C and 41 of WGSL (94 upstream lines go), and 35 lines of Blood (1 upstream line goes: 30 in a file of our own, `pkg/ui/window/linux_gpu.blood`, 1 in `pkg/ui/package.blood`, and 4 in `pkg/ui/linux_shell_tests.blood`). Besides those there are unmodified headers from wgpu-native v29.0.1.1 and two generated Wayland protocols (`presentation-time` and `text-input-unstable-v3`). `tools/vendor-blood diff` prints them.
 - Move the pin on purpose, in a ticket of its own, with `tools/vendor-blood update COMMIT`, then rerun ui's tests, `gpu_route` and the video measurements.
 - Link wgpu-native statically. With the shared library, `blood test` starts most test programs without `LD_LIBRARY_PATH` and they die before their first line. The static one needs no path at run time, builds no slower, and adds about 7 MB to a program.
 

@@ -767,7 +767,7 @@ static void ti_enter(void *d, struct zwp_text_input_v3 *ti, struct wl_surface *s
     (void)ti;
     LinuxShell *s = d;
     if (surf && surf != s->wl_surf) return;
-    s->ti_entered = true;
+    s->ti_focused = true;
     s->ti_enabled = false;
     if (s->ti_cursor.active != 0u) (void)wayland_sync_ime_cursor(s, s->ti_cursor);
 }
@@ -775,7 +775,7 @@ static void ti_leave(void *d, struct zwp_text_input_v3 *ti, struct wl_surface *s
     (void)ti;
     LinuxShell *s = d;
     if (surf && surf != s->wl_surf) return;
-    s->ti_entered = false;
+    s->ti_focused = false;
     s->ti_enabled = false;
     s->ti_pending_preedit = false;
     s->ti_preedit_pend_len = 0u;
@@ -930,7 +930,7 @@ UI_LINUX_INTERNAL void teardown_wayland(LinuxShell *s) {
 #if UI_LINUX_HAS_TEXT_INPUT
     if (s->ti) { zwp_text_input_v3_destroy(s->ti); s->ti = NULL; }
     if (s->ti_mgr) { zwp_text_input_manager_v3_destroy(s->ti_mgr); s->ti_mgr = NULL; }
-    s->ti_entered = false;
+    s->ti_focused = false;
     s->ti_enabled = false;
     s->ti_cursor = (UiImeCursor){ 0 };
 #endif
@@ -1251,7 +1251,7 @@ UI_LINUX_INTERNAL uint64_t fill_wayland_display(const LinuxShell *s, UiDisplayMe
 UI_LINUX_INTERNAL uint64_t wayland_sync_ime_cursor(LinuxShell *s, UiImeCursor next) {
     if (!s->ti) return 0u;
     s->ti_cursor = next;
-    if (!s->ti_entered) return 1u;
+    if (!s->ti_focused) return 1u;
     if (next.active != 0u) {
         float ui_sc = ui_scale_of(s);
         if (!s->ti_enabled) {
