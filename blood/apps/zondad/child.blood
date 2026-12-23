@@ -1,0 +1,96 @@
+/// The Rust daemon this program runs for the routes Blood does not answer yet.
+///
+/// It gets a runtime folder of its own inside ours, so no client can find it, and its token stays
+/// in that folder and in this process. It must never outlive us: it asks the kernel to be stopped
+/// when we die, and does so itself, before it turns into the Rust daemon ([[become_rust_daemon]]).
+namespace zondad
+
+/// First argument of the process that becomes the Rust daemon.
+pub const CHILD_ARG: str = "--become-rust-daemon"
+const START_MS: u64 = 15_000
+/// How long the Rust daemon may take to save and end its agents before it is killed.
+pub const CHILD_STOP_MS: u64 = 10_000
+
+extern service Parent {
+    fn prctl(option: i32, a: u64, b: u64, c: u64, d: u64) -> i32 fails { std.os.Errno } = "prctl"
+    fn getppid() -> i32 = "getppid"
+}
+const PR_SET_PDEATHSIG: i32 = 1
+const SIGTERM: i32 = 15
+
+/// The running Rust daemon and how to reach it.
+pub struct Child { priv process: std.sys.IoChild, port: u16, token: str }
+
+/// Finds the Rust daemon's program: `ZONDA_RUST_DAEMON_BIN`, or `zondad-rust` beside this one.
+pub fn rust_program() -> str needs { std.sys.Env, std.sys.Fs, std.sys.Process } fails { Failure } {
+    if variable("ZONDA_RUST_DAEMON_BIN") is .Some(path) { return path }
+    let own = std.sys.Process.self_path() ?? ""
+    let beside = std.path.join(std.path.parent(own) ?? ".", "zondad-rust")
+    if std.sys.Fs.exists(beside) ?? false { return beside }
+    fail Failure { message: "could not locate the Rust daemon (set ZONDA_RUST_DAEMON_BIN or install zondad-rust alongside zondad)" }
+}
+
+/// Starts the Rust daemon and waits until it can be reached. Call it from the main thread: the
+/// kernel stops the child when the thread that started it ends.
+pub fn Child.start(program: str, runtime: str, args: Vec<str>) -> Child needs { std.sys.Clock, std.sys.Fs, std.sys.Process } fails { Failure } {
+    let folder = private_folder(std.path.join(runtime, "rust"))?
+    let until = std.sys.Clock.now() + START_MS * 1_000_000
+    // One left by a daemon that was killed is on its way out. Its lock says when it is gone.
+    loop {
+        if take_lock(folder)? is .Some(fd) {
+            std.sys.Fs.close(move fd) ?? ()
+            break
+        }
+        pause(until, "the previous Rust daemon did not stop")?
+    }
+    if kind_of(discovery_path(folder))? is .Some(_) { std.sys.Fs.remove(discovery_path(folder)) ?? () }
+
+    let own = std.sys.Process.self_path() ?? fail Failure { message: "cannot find this program's own file" }
+    let argv: Vec<str> = [own, CHILD_ARG, "${std.sys.Process.pid()}", program.clone(), "--bind", "127.0.0.1:0", "--runtime-dir", folder.clone()]
+    for a in args { argv.push(a.clone()) }
+    let process = std.sys.spawn_io(std.sys.argv_command(argv), std.sys.SpawnOptions {
+        stdin: .Null, stdout: .Inherit, stderr: .Inherit,
+        // A Ctrl-C in our terminal is for us; we stop the child ourselves.
+        own_group: true, reset_sigpipe: true,
+    }) ?? fail Failure { message: "cannot start the Rust daemon ${program}" }
+    loop {
+        if read_discovery(folder) is .Some(found) && found.pid == process.pid() {
+            return Child { process: move process, port: found.port, token: found.token.clone() }
+        }
+        let ended = process.try_wait() ?? .None
+        let late = try pause(until, "the Rust daemon did not get ready")
+        if ended is .Some(_) || late is .Err(_) {
+            std.sys.IoChild.abort(move process)
+            fail Failure { message: if ended is .Some(_) { "the Rust daemon ${program} ended while starting" } else { "the Rust daemon did not get ready" } }
+        }
+    }
+}
+
+fn pause(until: u64, late: str) needs { std.sys.Clock } fails { Failure } {
+    if std.sys.Clock.now() > until { fail Failure { message: late.clone() } }
+    std.sys.Clock.sleep(std.time.millis(5))
+}
+
+/// Whether the Rust daemon has ended.
+pub fn Child.ended(mut c: Child) -> bool { (c.process.try_wait() ?? .None) is .Some(_) }
+
+pub fn Child.ask_to_stop(c: Child) needs { std.sys.Process } { std.sys.Process.kill(c.process.pid().to_u64(), SIGTERM) ?? () }
+
+/// Ends the Rust daemon now, if it still runs, and forgets it.
+pub fn Child.finish(move c: Child) needs { std.sys.Process } {
+    let Child { process, .. } = move c
+    std.sys.IoChild.abort(move process)
+}
+
+/// What the process started by [[Child.start]] does: `args` are our process id, the program and
+/// its arguments. Returns only when it could not become the Rust daemon.
+pub fn become_rust_daemon(args: Vec<str>) -> u8 needs { Parent, std.sys.ProcSys, std.sys.Env, std.sys.Stdio } {
+    let tied = try { let _ = Parent.prctl(PR_SET_PDEATHSIG, SIGTERM.to_u64(), 0, 0, 0)?; true } catch { std.os.Errno { .. } => false }
+    // Our parent may have died before the line above, when nobody would have told us.
+    if !tied || args.len() < 2 || "${Parent.getppid()}" != args[0] { return 1 }
+    let argv: Vec<str> = []
+    for i in 1..args.len() { argv.push(args[i].clone()) }
+    let env = std.sys.EnvMap.from_entries_in(.Exact, std.sys.Env.vars_bytes()) ?? return 1
+    std.sys.exec_replace(args[1], argv, env) ?? std.sys.Stdio.eprintln("zondad error: cannot run ${args[1]}")
+    1
+}

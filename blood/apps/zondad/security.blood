@@ -1,0 +1,112 @@
+/// The checks every request passes before anything else looks at it (ADR-0002): the `Host` it
+/// names, no `Origin`, and the bearer token. They read the raw request head, so they hold for
+/// unknown paths, WebSocket upgrades and requests the HTTP parser would refuse.
+namespace zondad
+
+/// The only path an agent's session token opens.
+pub const MCP_PATH: str = "/v1/mcp"
+
+/// What the daemon compares a request against. It keeps digests, never the tokens.
+pub struct Gate {
+    priv port: u16,
+    priv token_sha256: [u8; 32],
+    /// The Rust daemon's own token, which opens nothing here.
+    priv inner_sha256: [u8; 32],
+}
+
+pub fn Gate.new(port: u16, token: str, inner: str) -> Gate {
+    Gate { port, token_sha256: std.crypto.sha256(std.bytes.of_str(token)), inner_sha256: std.crypto.sha256(std.bytes.of_str(inner)) }
+}
+
+/// A request turned away: the status and the text of its `error`.
+@derive(Eq, Show)
+pub struct Refusal { status: u16, message: str }
+
+/// Who sent an accepted request. Not `Show`: an agent's token must not end up in a message.
+@derive(Eq)
+pub enum Sender {
+    /// The holder of `daemon.json`'s token.
+    Owner,
+    /// Someone with another well-formed token on [[MCP_PATH]]. Agents still get their session
+    /// tokens from the Rust daemon, so only it can tell whether this one is good.
+    Agent { token: str },
+}
+
+/// Checks the request whose head is `head`, up to and including its blank line.
+pub fn Gate.check(g: Gate, head: [u8]) -> Sender fails { Refusal } {
+    g.check_host(head)?
+    if values(head, "origin").len() > 0 { fail refused(403, "unexpected Origin header rejected") }
+    g.check_token(head)?
+}
+
+fn Gate.check_host(g: Gate, head: [u8]) fails { Refusal } {
+    let hosts = values(head, "host")
+    if hosts.len() == 0 { fail refused(400, "missing Host header") }
+    if hosts.len() > 1 { fail refused(400, "duplicate Host header") }
+    let .Some(host) = visible(hosts[0]) else { fail refused(400, "malformed Host header") }
+    if host == "127.0.0.1:${g.port}" || host == "[::1]:${g.port}" { return }
+    if host.eq_ignore_ascii_case("localhost:${g.port}") { return }
+    fail refused(403, "forbidden Host header")
+}
+
+fn Gate.check_token(g: Gate, head: [u8]) -> Sender fails { Refusal } {
+    let given = values(head, "authorization")
+    if given.len() == 0 { fail refused(401, "missing Authorization header") }
+    if given.len() > 1 { fail refused(401, "duplicate Authorization header") }
+    let .Some(value) = visible(given[0]) else { fail refused(401, "invalid Authorization header") }
+    if !value.starts_with("Bearer ") { fail refused(401, "Authorization header must use Bearer scheme") }
+    let token = value[7..value.len()]
+    if token.is_empty() { fail refused(401, "empty bearer token") }
+    // Digests have one length, so the comparison says nothing about how long the real token is.
+    let digest = std.crypto.sha256(std.bytes.of_str(token))
+    if std.crypto.ct_eq(digest, g.token_sha256) { return .Owner }
+    if path_of(head) == MCP_PATH && is_token(token) && !std.crypto.ct_eq(digest, g.inner_sha256) { return .Agent { token: "${token}" } }
+    fail refused(401, "invalid bearer token")
+}
+
+/// Whether `token` has the form of the tokens both daemons make: 64 lowercase hex digits.
+pub fn is_token(token: str) -> bool { token.len() == 64 && std.enc.is_lower_hex(token) }
+
+fn refused(status: u16, message: str) -> Refusal { Refusal { status, message: message.clone() } }
+
+/// The values of every header called `name` (lowercase), without the blanks around them.
+fn values(head: [u8], name: str) -> Vec<Vec<u8>> {
+    let out: Vec<Vec<u8>> = []
+    let at = line_end(head, 0) + 2
+    while at < head.len() {
+        let end = line_end(head, at)
+        let colon = std.bytes.find_byte(head, at, end, ':')
+        if colon < end && std.bytes.eq_ignore_ascii_case(head, at, colon, name) {
+            let from = colon + 1
+            let to = end
+            while from < to && is_blank(head[from]) { from += 1 }
+            while to > from && is_blank(head[to - 1]) { to -= 1 }
+            let value: Vec<u8> = []
+            value.push_bytes(head[from..to])
+            out.push(value)
+        }
+        at = end + 2
+    }
+    out
+}
+
+fn is_blank(b: u8) -> bool { b == ' ' || b == '\t' }
+
+fn line_end(head: [u8], from: u64) -> u64 { std.bytes.find(head, from, head.len(), b"\r\n") }
+
+/// `value` as text when it is printable ASCII.
+fn visible(value: Vec<u8>) -> Option<str> {
+    for b in value { if (b < 32 && b != '\t') || b > 126 { return .None } }
+    let text = std.text.from_utf8_slice(value) ?? return .None
+    .Some(text)
+}
+
+/// The path on the request line, without its query.
+fn path_of(head: [u8]) -> str {
+    let end = line_end(head, 0)
+    let from = std.bytes.find_byte(head, 0, end, ' ') + 1
+    if from >= end { return "" }
+    let to = std.bytes.find_byte(head, from, end, ' ')
+    to = std.bytes.find_byte(head, from, to, '?')
+    std.text.from_utf8_slice(head[from..to]) ?? ""
+}
