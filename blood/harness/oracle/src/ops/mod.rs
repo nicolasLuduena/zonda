@@ -4,6 +4,7 @@
 
 mod acp;
 mod doc;
+mod doc_copy;
 mod doc_layers;
 mod doc_media;
 mod engine;
@@ -25,6 +26,7 @@ type Table = &'static [(&'static str, Op)];
 const TABLES: &[Table] = &[
     acp::OPS,
     doc::OPS,
+    doc_copy::OPS,
     doc_layers::OPS,
     doc_media::OPS,
     engine::OPS,
