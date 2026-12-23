@@ -1,0 +1,185 @@
+/// Translated frozen acceptance tests from `crates/zonda-render/tests/effect_precision.rs`:
+/// effects keep the color of a layer at translucent mid-tone edges, through many filters, and
+/// after a shader that returns more alpha than there is.
+namespace render
+
+const EP_SIZE: u32 = 400u32
+
+const EP_UNIFORMS_WGSL: str = r##"
+struct EffectUniforms {
+    control: vec4<f32>,
+    resolution: vec4<f32>,
+    p0: vec4<f32>,
+    p1: vec4<f32>,
+    p2: vec4<f32>,
+    p3: vec4<f32>,
+}
+
+@group(0) @binding(0)
+var<uniform> params: EffectUniforms;
+"##
+
+const EP_PASS_THROUGH_WGSL: str = r##"
+@group(1) @binding(0)
+var input_tex: texture_2d<f32>;
+
+@group(1) @binding(1)
+var input_sampler: sampler;
+
+@fragment
+fn fs_filter(@location(0) uv: vec2<f32>) -> @location(0) vec4<f32> {
+    let texel = textureSample(input_tex, input_sampler, uv);
+    let alpha = texel.a * params.control.y;
+    return vec4<f32>(texel.rgb * alpha, alpha);
+}
+"##
+
+const EP_DOUBLE_ALPHA_WGSL: str = r##"
+@group(1) @binding(0)
+var input_tex: texture_2d<f32>;
+
+@group(1) @binding(1)
+var input_sampler: sampler;
+
+@fragment
+fn fs_filter(@location(0) uv: vec2<f32>) -> @location(0) vec4<f32> {
+    let texel = textureSample(input_tex, input_sampler, uv);
+    return vec4<f32>(texel.rgb * texel.a, texel.a * 2.0);
+}
+"##
+
+const EP_OUTGOING_ONLY_WGSL: str = r##"
+@group(1) @binding(0)
+var from_tex: texture_2d<f32>;
+
+@group(1) @binding(1)
+var to_tex: texture_2d<f32>;
+
+@group(1) @binding(2)
+var input_sampler: sampler;
+
+@fragment
+fn fs_transition(@location(0) uv: vec2<f32>) -> @location(0) vec4<f32> {
+    let texel = textureSample(from_tex, input_sampler, uv);
+    return vec4<f32>(texel.rgb * texel.a, texel.a);
+}
+"##
+
+priv fn ep_ellipse(c: [u8; 4]) -> EvaluatedVisualSource {
+    .Shape(EvaluatedShapeLayer {
+        layer_id: "ellipse",
+        shape: ShapeLayer {
+            geometry: .Ellipse { width: 200.0, height: 140.0 },
+            fill: .Solid(ColorRgba.from_u8(c[0], c[1], c[2], c[3])),
+            stroke: .None,
+        },
+        transform: Transform2D {
+            x: EP_SIZE.to_f32() / 2.0,
+            y: EP_SIZE.to_f32() / 2.0,
+            scale_x: 1.6,
+            scale_y: 1.6,
+            rotation_deg: 0.0,
+        },
+        opacity: 1.0,
+    })
+}
+
+priv fn ep_pass(kind: ShaderKind, body: str) -> EvaluatedShaderPass {
+    EvaluatedShaderPass.test_only_wgsl("fx", "shader", kind, "${EP_UNIFORMS_WGSL}${body}", zero_effect_params())
+}
+
+priv fn ep_render(move layer: EvaluatedLayer) -> RgbaImageBuffer needs { Wgpu, Memory, WgpuCallbacks, std.Unsafe, std.sys.Fs, std.sys.Stdio } fails { RenderError } {
+    let frame = EvaluatedFrame {
+        time: 0,
+        composition_id: "comp",
+        page_id: .None,
+        canvas_width: EP_SIZE,
+        canvas_height: EP_SIZE,
+        output_width: EP_SIZE,
+        output_height: EP_SIZE,
+        background: ColorRgba.from_u8(0x66u8, 0x6Bu8, 0x73u8, 255u8),
+        layers: [move layer],
+    }
+    let gpu = OffscreenGpu.new()?
+    let renderer = SceneRenderer.new()
+    let img = gpu.render_frame_rgba(mut renderer, ".", frame)?
+    renderer.release_gpu()
+    gpu.close()
+    img
+}
+
+test "effect precision 1: filters_that_change_nothing_add_no_specks_to_a_mid_tone_edge" {
+    provide { Wgpu, Memory, WgpuCallbacks, std.Unsafe, std.sys.FsSys, std.sys.SystemFs, std.sys.SystemStdio } {
+        let mid: [u8; 4] = [0x66u8, 0x6Bu8, 0x73u8, 255u8]
+        let counts: [u64; 3] = [1u64, 2u64, 8u64]
+        let ci: u64 = 0u64
+        while ci < 3u64 {
+            let n = counts[ci]
+            let filters: Vec<EvaluatedShaderPass> = []
+            let fi: u64 = 0u64
+            while fi < n {
+                filters.push(ep_pass(.Filter, EP_PASS_THROUGH_WGSL))
+                fi += 1u64
+            }
+            let img = ep_render(.Filtered(EvaluatedFilteredLayer {
+                source: .Some(ep_ellipse(mid)),
+                filters: move filters,
+            }))?
+            let worst: u8 = 0u8
+            let i: u64 = 0u64
+            while i < img.pixels.len() {
+                let c: u64 = 0u64
+                while c < 4u64 {
+                    let a = img.pixels[i + c]
+                    let b = mid[c]
+                    let d = if a >= b { a - b } else { b - a }
+                    if d > worst { worst = d }
+                    c += 1u64
+                }
+                i += 4u64
+            }
+            assert worst <= 1u8
+            ci += 1u64
+        }
+    }
+}
+
+test "effect precision 2: a_shader_that_returns_too_much_alpha_does_not_darken_the_next_one" {
+    provide { Wgpu, Memory, WgpuCallbacks, std.Unsafe, std.sys.FsSys, std.sys.SystemFs, std.sys.SystemStdio } {
+        let orange: [u8; 4] = [200u8, 120u8, 60u8, 255u8]
+
+        let alone = ep_render(.Filtered(EvaluatedFilteredLayer {
+            source: .Some(ep_ellipse(orange)),
+            filters: [ep_pass(.Filter, EP_DOUBLE_ALPHA_WGSL)],
+        }))?
+        assert px_at(alone, EP_SIZE / 2u32, EP_SIZE / 2u32) == orange
+
+        let chained = ep_render(.Filtered(EvaluatedFilteredLayer {
+            source: .Some(ep_ellipse(orange)),
+            filters: [
+                ep_pass(.Filter, EP_DOUBLE_ALPHA_WGSL),
+                ep_pass(.Filter, EP_PASS_THROUGH_WGSL),
+            ],
+        }))?
+        assert px_at(chained, EP_SIZE / 2u32, EP_SIZE / 2u32) == orange
+
+        let tr = ep_render(.Transition(EvaluatedTransitionLayer {
+            transition_id: "transition",
+            from: .Some(EvaluatedTransitionInput {
+                source: ep_ellipse(orange),
+                filters: [ep_pass(.Filter, EP_DOUBLE_ALPHA_WGSL)],
+            }),
+            to: .Some(EvaluatedTransitionInput {
+                source: ep_ellipse(orange),
+                filters: [],
+            }),
+            shader: .Some(ep_pass(.Transition, EP_OUTGOING_ONLY_WGSL)),
+            overlap_start: 0,
+            overlap_duration: 1000,
+            elapsed_ticks: 0,
+            progress_bps: 0u16,
+            progress: 0.0,
+        }))?
+        assert px_at(tr, EP_SIZE / 2u32, EP_SIZE / 2u32) == orange
+    }
+}

@@ -1,21 +1,9 @@
-/// Modular extension slot for Phase 2 R5 (built-in shader filters & clip-to-clip transitions).
-/// R5 implements filter pre-passes, transition inputs, runtime pipelines, image-source preparation,
-/// and live `image_files_changed` inspection here using `GpuState` and `TextSlotState` without
-/// rewriting `scene.blood`.
+/// Modular extension slot for Phase 2 R6 (built-in shader filters & clip-to-clip transitions).
+/// Implements `prepare_frame_effects`, `prepare_pass_effects`, `draw_filtered`, `draw_transition`,
+/// `image_files_changed`, runtime module/pipeline caches with bounded eviction, `Rgba16Float`
+/// premultiplied pre-passes, `straight_alpha.wgsl` conversion, and dynamic `EffectUniforms` slots
+/// matching `crates/zonda-render/src/renderer.rs`.
 namespace render
-
-@derive(Copy)
-pub struct EffectsSlotState {
-    ready: bool = true
-}
-
-pub fn EffectsSlotState.new() -> EffectsSlotState { EffectsSlotState {} }
-
-pub fn EffectsSlotState.on_device_init(mut _s: EffectsSlotState, mut _gpu: GpuState) needs { Wgpu, Memory, std.Unsafe } {}
-
-pub fn EffectsSlotState.begin_frame(mut _s: EffectsSlotState) {}
-
-pub fn EffectsSlotState.release(mut _s: EffectsSlotState) needs { Wgpu, Memory } {}
 
 @derive(Copy)
 pub struct PrepareFlags {
@@ -23,94 +11,1747 @@ pub struct PrepareFlags {
     skip_unimplemented: bool = false
 }
 
+@derive(Copy)
+struct TextBoxMetrics {
+    layout_width: f32
+    layout_height: f32
+    offset_x: f32
+    offset_y: f32
+}
+
+@derive(Copy)
+struct IntermediateTarget {
+    texture: u64 = 0u64
+    view: u64 = 0u64
+    bind_group: u64 = 0u64
+}
+
+fn IntermediateTarget.drop(t: IntermediateTarget) needs { Wgpu } {
+    if t.bind_group != 0u64 { Wgpu.drop_bind_group(t.bind_group) }
+    if t.view != 0u64 { Wgpu.drop_view(t.view) }
+    if t.texture != 0u64 { Wgpu.drop_texture(t.texture) }
+}
+
+struct PreparedFilteredDraw {
+    final_shader_hash: str
+    final_params: [[f32; 4]; 4]
+    intermediate: Option<IntermediateTarget>
+    source_width: u32
+    source_height: u32
+    text_box: Option<TextBoxMetrics>
+    transform: Transform2D
+    opacity: f32
+    direct_media_id: Option<str>
+    is_empty: bool
+}
+
+fn PreparedFilteredDraw.drop(d: PreparedFilteredDraw) needs { Wgpu } {
+    if d.intermediate is .Some(t) { t.drop() }
+}
+
+struct PreparedTransitionDraw {
+    shader_hash: str
+    uniform_params: [[f32; 4]; 4]
+    progress: f32
+    from_tex: u64
+    from_view: u64
+    to_tex: u64
+    to_view: u64
+    bind_group: u64
+}
+
+fn PreparedTransitionDraw.drop(d: PreparedTransitionDraw) needs { Wgpu } {
+    if d.bind_group != 0u64 { Wgpu.drop_bind_group(d.bind_group) }
+    if d.from_view != 0u64 { Wgpu.drop_view(d.from_view) }
+    if d.to_view != 0u64 { Wgpu.drop_view(d.to_view) }
+    if d.from_tex != 0u64 { Wgpu.drop_texture(d.from_tex) }
+    if d.to_tex != 0u64 { Wgpu.drop_texture(d.to_tex) }
+}
+
+/// Test-only pre-rasterized label texture (used by `effect_alpha_parity_tests` to exercise
+/// Text and Caption filter/transition alpha parity before R5's `text_slot` cache is wired in).
+struct TestLabelTexture {
+    width: u32
+    height: u32
+    layout_width: f32
+    layout_height: f32
+    offset_x: f32
+    offset_y: f32
+    is_color: bool
+    color: ColorRgba
+    texture: u64
+    view: u64
+    bind_group: u64
+}
+
+enum TestLabelEntry {
+    Empty,
+    Texture(TestLabelTexture),
+}
+
+fn TestLabelEntry.drop(e: TestLabelEntry) needs { Wgpu } {
+    if e is .Texture(t) {
+        if t.bind_group != 0u64 { Wgpu.drop_bind_group(t.bind_group) }
+        if t.view != 0u64 { Wgpu.drop_view(t.view) }
+        if t.texture != 0u64 { Wgpu.drop_texture(t.texture) }
+    }
+}
+
+pub struct EffectsSlotState {
+    initialized: bool = false
+    effect_vs_shader: u64 = 0u64
+    straight_alpha_shader: u64 = 0u64
+    straight_alpha_pipeline_layout: u64 = 0u64
+    straight_alpha_pipeline: u64 = 0u64
+
+    effect_params_bgl: u64 = 0u64
+    transition_texture_bgl: u64 = 0u64
+    effect_filter_pipeline_layout: u64 = 0u64
+    effect_transition_pipeline_layout: u64 = 0u64
+
+    effect_uniform_buffer: u64 = 0u64
+    effect_uniform_bind_group: u64 = 0u64
+    effect_uniform_stride: u32 = 0u32
+    effect_uniform_capacity: u32 = 0u32
+    next_effect_uniform_slot: u32 = 0u32
+
+    runtime_modules: Map<str, u64>
+    runtime_pipelines: Map<str, u64>
+    premultiplied_targets: Map<str, IntermediateTarget>
+    prepared_filtered: Map<u64, PreparedFilteredDraw>
+    prepared_transitions: Map<u64, PreparedTransitionDraw>
+    test_labels: Map<str, TestLabelEntry>
+
+    effect_floats: Vec<f32>
+}
+
+pub fn EffectsSlotState.new() -> EffectsSlotState {
+    EffectsSlotState {
+        runtime_modules: Map.new(),
+        runtime_pipelines: Map.new(),
+        premultiplied_targets: Map.new(),
+        prepared_filtered: Map.new(),
+        prepared_transitions: Map.new(),
+        test_labels: Map.new(),
+        effect_floats: Vec.with_capacity(EFFECT_UNIFORM_FLOATS),
+    }
+}
+
+priv fn runtime_module_key(shader_hash: str, kind: ShaderKind) -> str {
+    "${kind.as_str()}:${shader_hash}"
+}
+
+priv fn runtime_pipeline_key(shader_hash: str, kind: ShaderKind, format: u32) -> str {
+    "${kind.as_str()}:${format}:${shader_hash}"
+}
+
+priv fn premul_target_key(w: u32, h: u32) -> str {
+    "${w}x${h}"
+}
+
+priv fn put_bgl_entries_3(
+    mut s: Scratch,
+    a: BindGroupLayoutEntry,
+    b: BindGroupLayoutEntry,
+    c: BindGroupLayoutEntry,
+) -> u64 needs { Memory } {
+    let elem = std.mem.size_of<BindGroupLayoutEntry>()
+    let at = s.reserve(elem * 3u64)
+    let _ = Memory.copy_bgl_entry(at, a, elem)
+    let _ = Memory.copy_bgl_entry(at + elem, b, elem)
+    let _ = Memory.copy_bgl_entry(at + elem * 2u64, c, elem)
+    at
+}
+
+pub fn EffectsSlotState.on_device_init(mut s: EffectsSlotState, mut gpu: GpuState) needs { Wgpu, Memory, std.Unsafe } {
+    let device = gpu.device
+    s.effect_vs_shader = make_shader(device, EFFECT_VS_WGSL, mut gpu.scratch)
+
+    let params_entry = BindGroupLayoutEntry {
+        binding: 0u32,
+        visibility: STAGE_FRAGMENT,
+        buffer: BufferLayout { kind: BUF_BIND_UNIFORM, dynamic: 1u32, min_size: 0u64 },
+    }
+    s.effect_params_bgl = Wgpu.bind_group_layout(
+        device,
+        BindGroupLayoutDesc { count: 1u64, entries: gpu.scratch.put_bgl_entry(params_entry) },
+    )
+    gpu.scratch.reset()
+
+    let tr_e0 = BindGroupLayoutEntry {
+        binding: 0u32, visibility: STAGE_FRAGMENT,
+        texture: TextureLayout { sample: TEX_SAMPLE_FLOAT, dim: TEX_DIM_2D, multisampled: 0u32 },
+    }
+    let tr_e1 = BindGroupLayoutEntry {
+        binding: 1u32, visibility: STAGE_FRAGMENT,
+        texture: TextureLayout { sample: TEX_SAMPLE_FLOAT, dim: TEX_DIM_2D, multisampled: 0u32 },
+    }
+    let tr_e2 = BindGroupLayoutEntry {
+        binding: 2u32, visibility: STAGE_FRAGMENT,
+        sampler: SamplerLayout { kind: SAMPLER_BIND_FILTERING },
+    }
+    s.transition_texture_bgl = Wgpu.bind_group_layout(
+        device,
+        BindGroupLayoutDesc { count: 3u64, entries: put_bgl_entries_3(mut gpu.scratch, tr_e0, tr_e1, tr_e2) },
+    )
+    gpu.scratch.reset()
+
+    let filter_bgls: [u64; 3] = [s.effect_params_bgl, gpu.texture_bgl, gpu.uniform_bgl]
+    s.effect_filter_pipeline_layout = Wgpu.pipeline_layout(
+        device,
+        PipelineLayoutDesc { count: 3u64, layouts: gpu.scratch.put_slice(filter_bgls) },
+    )
+    gpu.scratch.reset()
+
+    let trans_bgls: [u64; 3] = [s.effect_params_bgl, s.transition_texture_bgl, gpu.uniform_bgl]
+    s.effect_transition_pipeline_layout = Wgpu.pipeline_layout(
+        device,
+        PipelineLayoutDesc { count: 3u64, layouts: gpu.scratch.put_slice(trans_bgls) },
+    )
+    gpu.scratch.reset()
+
+    s.effect_uniform_stride = align_up_u32(SHADER_EFFECT_UNIFORM_BYTES, gpu.min_uniform_align)
+    let (ebuf, ebg) = make_dynamic_uniform_buffer(
+        device,
+        s.effect_params_bgl,
+        s.effect_uniform_stride,
+        SHADER_EFFECT_UNIFORM_BYTES.to_u64(),
+        INITIAL_UNIFORM_SLOTS,
+        mut gpu.scratch,
+    )
+    s.effect_uniform_buffer = ebuf
+    s.effect_uniform_bind_group = ebg
+    s.effect_uniform_capacity = INITIAL_UNIFORM_SLOTS
+    s.next_effect_uniform_slot = 0u32
+    s.initialized = true
+}
+
+pub fn EffectsSlotState.begin_frame(mut s: EffectsSlotState) {
+    s.next_effect_uniform_slot = 0u32
+}
+
+priv fn EffectsSlotState.clear_prepared(mut s: EffectsSlotState) needs { Wgpu } {
+    let fkeys: Vec<u64> = []
+    for k in s.prepared_filtered.keys_view() { fkeys.push(k) }
+    for k in fkeys {
+        if s.prepared_filtered.remove(k) is .Some(d) { d.drop() }
+    }
+    let tkeys: Vec<u64> = []
+    for k in s.prepared_transitions.keys_view() { tkeys.push(k) }
+    for k in tkeys {
+        if s.prepared_transitions.remove(k) is .Some(d) { d.drop() }
+    }
+}
+
+priv fn EffectsSlotState.clear_premultiplied_targets(mut s: EffectsSlotState) needs { Wgpu } {
+    let pkeys: Vec<str> = []
+    for k in s.premultiplied_targets.keys_view() { pkeys.push(k.clone()) }
+    for k in pkeys {
+        if s.premultiplied_targets.remove(k) is .Some(t) { t.drop() }
+    }
+}
+
+pub fn EffectsSlotState.release(mut s: EffectsSlotState) needs { Wgpu, Memory } {
+    s.clear_prepared()
+    s.clear_premultiplied_targets()
+
+    let pkeys: Vec<str> = []
+    for k in s.runtime_pipelines.keys_view() { pkeys.push(k.clone()) }
+    for k in pkeys {
+        if s.runtime_pipelines.remove(k) is .Some(h) { Wgpu.drop_pipeline(h) }
+    }
+    let mkeys: Vec<str> = []
+    for k in s.runtime_modules.keys_view() { mkeys.push(k.clone()) }
+    for k in mkeys {
+        if s.runtime_modules.remove(k) is .Some(h) { Wgpu.drop_shader(h) }
+    }
+    let lkeys: Vec<str> = []
+    for k in s.test_labels.keys_view() { lkeys.push(k.clone()) }
+    for k in lkeys {
+        if s.test_labels.remove(k) is .Some(e) { e.drop() }
+    }
+
+    if s.straight_alpha_pipeline != 0u64 { Wgpu.drop_pipeline(s.straight_alpha_pipeline); s.straight_alpha_pipeline = 0u64 }
+    if s.straight_alpha_pipeline_layout != 0u64 { Wgpu.drop_pipeline_layout(s.straight_alpha_pipeline_layout); s.straight_alpha_pipeline_layout = 0u64 }
+    if s.straight_alpha_shader != 0u64 { Wgpu.drop_shader(s.straight_alpha_shader); s.straight_alpha_shader = 0u64 }
+
+    if s.effect_uniform_bind_group != 0u64 { Wgpu.drop_bind_group(s.effect_uniform_bind_group); s.effect_uniform_bind_group = 0u64 }
+    if s.effect_uniform_buffer != 0u64 { Wgpu.drop_buffer(s.effect_uniform_buffer); s.effect_uniform_buffer = 0u64 }
+    s.effect_uniform_capacity = 0u32
+    s.next_effect_uniform_slot = 0u32
+
+    if s.effect_filter_pipeline_layout != 0u64 { Wgpu.drop_pipeline_layout(s.effect_filter_pipeline_layout); s.effect_filter_pipeline_layout = 0u64 }
+    if s.effect_transition_pipeline_layout != 0u64 { Wgpu.drop_pipeline_layout(s.effect_transition_pipeline_layout); s.effect_transition_pipeline_layout = 0u64 }
+    if s.effect_params_bgl != 0u64 { Wgpu.drop_bind_group_layout(s.effect_params_bgl); s.effect_params_bgl = 0u64 }
+    if s.transition_texture_bgl != 0u64 { Wgpu.drop_bind_group_layout(s.transition_texture_bgl); s.transition_texture_bgl = 0u64 }
+    if s.effect_vs_shader != 0u64 { Wgpu.drop_shader(s.effect_vs_shader); s.effect_vs_shader = 0u64 }
+    s.initialized = false
+}
+
+pub fn EffectsSlotState.cached_runtime_pipeline_count(s: EffectsSlotState) -> u64 {
+    s.runtime_pipelines.len()
+}
+
+pub fn EffectsSlotState.runtime_pipeline_cached_for(
+    s: EffectsSlotState,
+    shader_hash: str,
+    kind: ShaderKind,
+    format: u32,
+) -> bool {
+    s.runtime_pipelines.contains(runtime_pipeline_key(shader_hash, kind, format))
+}
+
+// --- Test-only label registry (for effect_alpha_parity_tests Text/Caption coverage) ---
+
+pub fn EffectsSlotState.has_test_label(s: EffectsSlotState, key: str) -> bool {
+    s.test_labels.contains(key)
+}
+
+pub fn SceneRenderer.test_upload_label_for_effects(
+    mut r: SceneRenderer,
+    queue: u64,
+    key: str,
+    width: u32,
+    height: u32,
+    layout_width: f32,
+    layout_height: f32,
+    offset_x: f32,
+    offset_y: f32,
+    is_color: bool,
+    color: ColorRgba,
+    rgba8_straight: [u8],
+) needs { Wgpu, WgpuCallbacks, std.Unsafe } fails { RenderError } {
+    if !r.has_gpu { fail RenderError.DeviceNotInitialized }
+    r.gpu.check_alive(queue)?
+    let expected = width.to_u64() * height.to_u64() * 4u64
+    if width == 0u32 || height == 0u32 || rgba8_straight.len() != expected {
+        fail RenderError.InvalidDimensions { width, height }
+    }
+    let texture = Wgpu.texture(r.gpu.device, TextureDesc {
+        usage: TEX_BINDING | TEX_COPY_DST,
+        size: Extent3d { w: width, h: height },
+        format: FORMAT_RGBA8_UNORM,
+    })
+    Wgpu.write_texture(
+        queue,
+        TextureCopy { texture },
+        rgba8_straight,
+        rgba8_straight.len(),
+        BufferDataLayout { offset: 0u64, bytes_per_row: width * 4u32, rows_per_image: height },
+        Extent3d { w: width, h: height },
+    )
+    let view = Wgpu.view(texture, 0u64)
+    let entries: [BindGroupEntry; 2] = [
+        BindGroupEntry { binding: 0u32, view },
+        BindGroupEntry { binding: 1u32, sampler: r.gpu.sampler },
+    ]
+    let bind_group = Wgpu.bind_group(r.gpu.device, BindGroupDesc {
+        layout: r.gpu.texture_bgl, count: 2u64, entries: r.gpu.scratch.put_slice(entries),
+    })
+    r.gpu.scratch.reset()
+    if r.effects_slot.test_labels.remove(key) is .Some(old) { old.drop() }
+    r.effects_slot.test_labels.insert(key.clone(), TestLabelEntry.Texture(TestLabelTexture {
+        width, height, layout_width, layout_height, offset_x, offset_y, is_color, color,
+        texture, view, bind_group,
+    }))
+}
+
+pub fn SceneRenderer.test_upload_empty_label_for_effects(mut r: SceneRenderer, key: str) needs { Wgpu } {
+    if r.effects_slot.test_labels.remove(key) is .Some(old) { old.drop() }
+    r.effects_slot.test_labels.insert(key.clone(), TestLabelEntry.Empty)
+}
+
+pub fn EffectsSlotState.draw_test_label(
+    s: EffectsSlotState,
+    mut gpu: GpuState,
+    queue: u64,
+    pass: u64,
+    rgba_pipeline: u64,
+    key: str,
+    transform: Transform2D,
+    opacity: f32,
+    canvas_width: u32,
+    canvas_height: u32,
+    params: ViewportDrawParams,
+    slot_opacity: f32,
+    srgb_flag: f32,
+) needs { Wgpu } fails { RenderError } {
+    let .Some(entry) = s.test_labels.get_view(key) else {
+        fail RenderError.MissingPreparedText { layer_id: key.clone() }
+    }
+    let TestLabelEntry.Texture(meta) = entry else { return }
+    let corners = compute_text_quad_ndc(
+        transform, meta.layout_width, meta.layout_height, meta.offset_x, meta.offset_y,
+        meta.width, meta.height, canvas_width, canvas_height, params,
+    )
+    let tint: [f32; 4] = if meta.is_color {
+        [1.0, 1.0, 1.0, 1.0]
+    } else {
+        [meta.color.r, meta.color.g, meta.color.b, meta.color.a]
+    }
+    let flags: [f32; 4] = [std.f32.clamp(opacity * slot_opacity, 0.0, 1.0), srgb_flag, 0.0, 0.0]
+    let off = gpu.write_layer_uniform(queue, corners, tint, flags)
+    let offs: [u32; 1] = [off]
+    Wgpu.set_pipeline(pass, rgba_pipeline)
+    Wgpu.set_bind_group(pass, 0u32, gpu.uniform_bind_group, 1u64, offs)
+    Wgpu.set_bind_group_static(pass, 1u32, meta.bind_group, 0u64, 0u64)
+    Wgpu.draw(pass, 6u32, 1u32, 0u32, 0u32)
+}
+
+// --- Image file change detection across nested sources ---
+
+priv fn source_image_changed(gpu: GpuState, src: EvaluatedVisualSource) -> bool needs { std.sys.Fs } {
+    if src is .Image(img) { gpu.image_file_changed(img.media_id) } else { false }
+}
+
 /// Checks whether any image source nested inside `Filtered` or `Transition` layers changed on disk
-/// since it was last prepared (R5 calls `gpu.image_file_changed(media_id)` here; caller already
-/// provides `std.sys.Fs`).
+/// since it was last prepared.
 pub fn EffectsSlotState.image_files_changed(
     _s: EffectsSlotState,
-    _gpu: GpuState,
-    _layers: Vec<EvaluatedLayer>,
-) -> bool {
+    gpu: GpuState,
+    layers: Vec<EvaluatedLayer>,
+) -> bool needs { std.sys.Fs } {
+    for layer in layers {
+        match layer {
+            .Filtered(fl) => {
+                if fl.source is .Some(src) {
+                    if source_image_changed(gpu, src) { return true }
+                } else if fl.raw_json != "" {
+                    let parsed = try resolve_filtered_layer_data(fl)
+                    if parsed is .Ok((src, _)) {
+                        if source_image_changed(gpu, src) { return true }
+                    }
+                }
+            },
+            .Transition(tr) => {
+                if tr.from is .Some(f) {
+                    if source_image_changed(gpu, f.source) { return true }
+                }
+                if tr.to is .Some(t) {
+                    if source_image_changed(gpu, t.source) { return true }
+                }
+                if tr.from is .None && tr.raw_json != "" {
+                    let parsed = try resolve_transition_layer_data(tr)
+                    if parsed is .Ok((f, t, _, _)) {
+                        if source_image_changed(gpu, f.source) || source_image_changed(gpu, t.source) {
+                            return true
+                        }
+                    }
+                }
+            },
+            _ => {},
+        }
+    }
     false
 }
 
-/// Prepares nested visual sources (via `gpu.prepare_image_layer`, `text_slot.prepare_text`,
-/// `text_slot.prepare_caption`), compiles/caches runtime WGSL shaders, and renders filter
-/// pre-passes and transition input textures for `frame` (caller already provides `std.sys.Fs` and
-/// `std.sys.Stdio`).
+// --- Effect uniform slots ---
+
+priv fn EffectsSlotState.ensure_effect_uniform_slots(
+    mut s: EffectsSlotState,
+    mut gpu: GpuState,
+    required: u32,
+) needs { Wgpu, std.Unsafe } fails { RenderError } {
+    if required <= s.effect_uniform_capacity { return }
+    let new_cap = if s.effect_uniform_capacity > 0u32 { s.effect_uniform_capacity } else { 1u32 }
+    while new_cap < required {
+        if new_cap > 0x7fffffffu32 { new_cap = required } else { new_cap = new_cap * 2u32 }
+    }
+    let total = s.effect_uniform_stride.to_u64() * new_cap.to_u64()
+    if total > gpu.max_buffer_size {
+        fail RenderError.InvalidBufferLength { expected: gpu.max_buffer_size, actual: total }
+    }
+    let (buf, bg) = make_dynamic_uniform_buffer(
+        gpu.device,
+        s.effect_params_bgl,
+        s.effect_uniform_stride,
+        SHADER_EFFECT_UNIFORM_BYTES.to_u64(),
+        new_cap,
+        mut gpu.scratch,
+    )
+    Wgpu.drop_bind_group(s.effect_uniform_bind_group)
+    Wgpu.drop_buffer(s.effect_uniform_buffer)
+    s.effect_uniform_buffer = buf
+    s.effect_uniform_bind_group = bg
+    s.effect_uniform_capacity = new_cap
+    s.next_effect_uniform_slot = 0u32
+}
+
+priv fn EffectsSlotState.write_effect_uniform(
+    mut s: EffectsSlotState,
+    queue: u64,
+    control: [f32; 4],
+    resolution: [f32; 4],
+    params: [[f32; 4]; 4],
+) -> u32 needs { Wgpu } {
+    let slot = s.next_effect_uniform_slot
+    s.next_effect_uniform_slot = slot + 1u32
+    let offset = slot * s.effect_uniform_stride
+    pack_effect_uniforms(mut s.effect_floats, control, resolution, params)
+    Wgpu.write_buffer_f32(
+        queue,
+        s.effect_uniform_buffer,
+        offset.to_u64(),
+        s.effect_floats.view_of(),
+        SHADER_EFFECT_UNIFORM_BYTES.to_u64(),
+    )
+    offset
+}
+
+// --- Checked runtime shader module & pipeline compilation + bounded caches ---
+
+priv fn pop_two_error_scopes(device: u64, mut scratch: Scratch, label: str) needs { Wgpu, WgpuCallbacks, std.Unsafe } fails { RenderError } {
+    let cell = scratch.put(ScopeResult {})
+    let cb = WgpuCallbacks.on_scope().raw()
+    let _ = Wgpu.pop_error_scope(device, move CallbackInfo { callback: cb, user1: cell })
+    let _ = Wgpu.pop_error_scope(device, move CallbackInfo { callback: cb, user1: cell })
+    let res = std.ffi.Ptr.from_raw<ScopeResult>(cell).read()
+    if res.done < 2u32 {
+        let _ = Wgpu.poll(device, 1u32, 0u64)
+        res = std.ffi.Ptr.from_raw<ScopeResult>(cell).read()
+    }
+    scratch.reset()
+    if res.had_error != 0u32 {
+        fail RenderError.ShaderCompile { reason: "wgpu rejected ${label} (error type ${res.err_type})" }
+    }
+}
+
+priv fn compile_runtime_module_checked(
+    device: u64,
+    wgsl_source: str,
+    mut scratch: Scratch,
+) -> u64 needs { Wgpu, Memory, WgpuCallbacks, std.Unsafe } fails { RenderError } {
+    Wgpu.push_error_scope(device, ERROR_FILTER_OOM)
+    Wgpu.push_error_scope(device, ERROR_FILTER_VALIDATION)
+
+    let code = scratch.text(wgsl_source)
+    let module = Wgpu.shader(device, ShaderModuleDesc { next: scratch.put(ShaderSourceWgsl { code }) })
+    scratch.reset()
+
+    let check_res = try pop_two_error_scopes(device, mut scratch, "runtime shader module")
+    if check_res is .Err(err) {
+        if module != 0u64 { Wgpu.drop_shader(module) }
+        fail err
+    }
+    if module == 0u64 {
+        fail RenderError.ShaderCompile { reason: "wgpu returned null runtime shader module" }
+    }
+    module
+}
+
+priv fn compile_runtime_pipeline_checked(
+    device: u64,
+    layout: u64,
+    vertex_module: u64,
+    fragment_module: u64,
+    kind: ShaderKind,
+    format: u32,
+    mut scratch: Scratch,
+) -> u64 needs { Wgpu, Memory, WgpuCallbacks, std.Unsafe } fails { RenderError } {
+    Wgpu.push_error_scope(device, ERROR_FILTER_OOM)
+    Wgpu.push_error_scope(device, ERROR_FILTER_VALIDATION)
+
+    let target = ColorTarget { format, blend: scratch.put(BlendState {}) }
+    let fragment = FragmentState {
+        module: fragment_module,
+        entry: scratch.text(kind.entry_point()),
+        targets: scratch.put(target),
+    }
+    let pipeline = Wgpu.render_pipeline(device, RenderPipelineDesc {
+        layout,
+        vertex: VertexState { module: vertex_module, entry: scratch.text("vs_main") },
+        fragment: scratch.put(fragment),
+    })
+    scratch.reset()
+
+    let check_res = try pop_two_error_scopes(device, mut scratch, "runtime render pipeline")
+    if check_res is .Err(err) {
+        if pipeline != 0u64 { Wgpu.drop_pipeline(pipeline) }
+        fail err
+    }
+    if pipeline == 0u64 {
+        fail RenderError.ShaderCompile { reason: "wgpu returned null runtime render pipeline" }
+    }
+    pipeline
+}
+
+priv fn EffectsSlotState.reserve_runtime_modules(
+    mut s: EffectsSlotState,
+    needed_keys: Map<str, bool>,
+) needs { Wgpu } fails { RenderError } {
+    if needed_keys.len() > MAX_CACHED_RUNTIME_MODULES {
+        fail RenderError.ShaderComplexityExceeded {
+            reason: "frame requires ${needed_keys.len()} distinct runtime shader modules (max ${MAX_CACHED_RUNTIME_MODULES})",
+        }
+    }
+    let new_needed: u64 = 0u64
+    for k in needed_keys.keys_view() {
+        if !s.runtime_modules.contains(k) { new_needed += 1u64 }
+    }
+    if s.runtime_modules.len() + new_needed > MAX_CACHED_RUNTIME_MODULES {
+        let evict_mods: Vec<str> = []
+        for k in s.runtime_modules.keys_view() {
+            if !needed_keys.contains(k) { evict_mods.push(k.clone()) }
+        }
+        for k in evict_mods {
+            if s.runtime_modules.remove(k) is .Some(h) { Wgpu.drop_shader(h) }
+        }
+        // Prune any pipelines whose backing module was evicted.
+        let evict_pipes: Vec<str> = []
+        for pk in s.runtime_pipelines.keys_view() {
+            // pk has form "<kind>:<format>:<hash>"; module key is "<kind>:<hash>"
+            let parts = pk.split(":")
+            if parts.len() >= 3u64 {
+                let mk = "${parts[0]}:${parts[2]}"
+                if !s.runtime_modules.contains(mk) { evict_pipes.push(pk.clone()) }
+            }
+        }
+        for pk in evict_pipes {
+            if s.runtime_pipelines.remove(pk) is .Some(h) { Wgpu.drop_pipeline(h) }
+        }
+    }
+}
+
+priv fn EffectsSlotState.reserve_runtime_pipelines(
+    mut s: EffectsSlotState,
+    needed_keys: Map<str, bool>,
+) needs { Wgpu } fails { RenderError } {
+    if needed_keys.len() > MAX_CACHED_RUNTIME_PIPELINES {
+        fail RenderError.ShaderComplexityExceeded {
+            reason: "frame requires ${needed_keys.len()} distinct runtime shader pipelines (max ${MAX_CACHED_RUNTIME_PIPELINES})",
+        }
+    }
+    let new_needed: u64 = 0u64
+    for k in needed_keys.keys_view() {
+        if !s.runtime_pipelines.contains(k) { new_needed += 1u64 }
+    }
+    if s.runtime_pipelines.len() + new_needed > MAX_CACHED_RUNTIME_PIPELINES {
+        let evict: Vec<str> = []
+        for k in s.runtime_pipelines.keys_view() {
+            if !needed_keys.contains(k) { evict.push(k.clone()) }
+        }
+        for k in evict {
+            if s.runtime_pipelines.remove(k) is .Some(h) { Wgpu.drop_pipeline(h) }
+        }
+    }
+}
+
+priv fn EffectsSlotState.ensure_runtime_module(
+    mut s: EffectsSlotState,
+    mut gpu: GpuState,
+    shader_hash: str,
+    kind: ShaderKind,
+    wgsl_source: str,
+) needs { Wgpu, Memory, WgpuCallbacks, std.Unsafe } fails { RenderError } {
+    let key = runtime_module_key(shader_hash, kind)
+    if s.runtime_modules.contains(key) { return }
+    let module = compile_runtime_module_checked(gpu.device, wgsl_source, mut gpu.scratch)?
+    s.runtime_modules.insert(key, module)
+}
+
+priv fn EffectsSlotState.ensure_runtime_pipeline(
+    mut s: EffectsSlotState,
+    mut gpu: GpuState,
+    shader_hash: str,
+    kind: ShaderKind,
+    format: u32,
+) needs { Wgpu, Memory, WgpuCallbacks, std.Unsafe } fails { RenderError } {
+    let pkey = runtime_pipeline_key(shader_hash, kind, format)
+    if s.runtime_pipelines.contains(pkey) { return }
+    let mkey = runtime_module_key(shader_hash, kind)
+    let .Some(frag_module) = s.runtime_modules.lookup(mkey) else {
+        fail RenderError.MissingPreparedShaderEffect { key: "shader_module[${shader_hash}]" }
+    }
+    let layout = match kind {
+        .Filter => s.effect_filter_pipeline_layout,
+        .Transition => s.effect_transition_pipeline_layout,
+    }
+    let pipeline = compile_runtime_pipeline_checked(
+        gpu.device,
+        layout,
+        s.effect_vs_shader,
+        frag_module,
+        kind,
+        format,
+        mut gpu.scratch,
+    )?
+    s.runtime_pipelines.insert(pkey, pipeline)
+}
+
+// --- Intermediate target creation, premultiplied pool & straight-alpha conversion ---
+
+priv fn create_intermediate_target(
+    mut gpu: GpuState,
+    format: u32,
+    width: u32,
+    height: u32,
+) -> IntermediateTarget needs { Wgpu, std.Unsafe } {
+    let texture = Wgpu.texture(gpu.device, TextureDesc {
+        usage: TEX_RENDER_ATTACHMENT | TEX_BINDING,
+        size: Extent3d { w: width, h: height },
+        format,
+    })
+    let view = Wgpu.view(texture, 0u64)
+    let entries: [BindGroupEntry; 2] = [
+        BindGroupEntry { binding: 0u32, view },
+        BindGroupEntry { binding: 1u32, sampler: gpu.sampler },
+    ]
+    let bind_group = Wgpu.bind_group(gpu.device, BindGroupDesc {
+        layout: gpu.texture_bgl, count: 2u64, entries: gpu.scratch.put_slice(entries),
+    })
+    gpu.scratch.reset()
+    IntermediateTarget { texture, view, bind_group }
+}
+
+/// Returns `(view, bind_group)` for the shared `Rgba16Float` premultiplied target of size `w x h`.
+priv fn EffectsSlotState.premultiplied_target(
+    mut s: EffectsSlotState,
+    mut gpu: GpuState,
+    width: u32,
+    height: u32,
+) -> (u64, u64) needs { Wgpu, std.Unsafe } {
+    let key = premul_target_key(width, height)
+    if s.premultiplied_targets.get_view(key) is .Some(t) {
+        return (t.view, t.bind_group)
+    }
+    let target = create_intermediate_target(mut gpu, PREMULTIPLIED_FORMAT, width, height)
+    let view = target.view
+    let bg = target.bind_group
+    s.premultiplied_targets.insert(key, move target)
+    (view, bg)
+}
+
+priv fn EffectsSlotState.ensure_straight_alpha_pipeline(
+    mut s: EffectsSlotState,
+    mut gpu: GpuState,
+) -> u64 needs { Wgpu, Memory, std.Unsafe } {
+    if s.straight_alpha_pipeline != 0u64 { return s.straight_alpha_pipeline }
+    let device = gpu.device
+    s.straight_alpha_shader = make_shader(device, STRAIGHT_ALPHA_WGSL, mut gpu.scratch)
+    let bgls: [u64; 1] = [gpu.texture_bgl]
+    s.straight_alpha_pipeline_layout = Wgpu.pipeline_layout(
+        device,
+        PipelineLayoutDesc { count: 1u64, layouts: gpu.scratch.put_slice(bgls) },
+    )
+    gpu.scratch.reset()
+    // Straight alpha conversion writes directly without blending (`blend: 0u64` => None).
+    let target = ColorTarget { format: STRAIGHT_FORMAT, blend: 0u64 }
+    let fragment = FragmentState {
+        module: s.straight_alpha_shader,
+        entry: gpu.scratch.text("fs_main"),
+        targets: gpu.scratch.put(target),
+    }
+    let pipeline = Wgpu.render_pipeline(device, RenderPipelineDesc {
+        layout: s.straight_alpha_pipeline_layout,
+        vertex: VertexState { module: s.straight_alpha_shader, entry: gpu.scratch.text("vs_main") },
+        fragment: gpu.scratch.put(fragment),
+    })
+    gpu.scratch.reset()
+    s.straight_alpha_pipeline = pipeline
+    pipeline
+}
+
+priv fn begin_clear_pass(encoder: u64, view: u64, mut scratch: Scratch) -> u64 needs { Wgpu, Memory } {
+    let att = scratch.put_color_attachment(ColorAttachment { view })
+    let pass = Wgpu.begin_pass(encoder, RenderPassDesc { colors: att })
+    scratch.reset()
+    pass
+}
+
+/// Copies a premultiplied `Rgba16Float` pre-pass texture into a straight-alpha `Rgba8Unorm` texture.
+priv fn EffectsSlotState.convert_to_straight_alpha(
+    mut s: EffectsSlotState,
+    mut gpu: GpuState,
+    encoder: u64,
+    premultiplied_bg: u64,
+    width: u32,
+    height: u32,
+) -> IntermediateTarget needs { Wgpu, Memory, std.Unsafe } {
+    let out = create_intermediate_target(mut gpu, STRAIGHT_FORMAT, width, height)
+    let pipeline = s.ensure_straight_alpha_pipeline(mut gpu)
+    let pass = begin_clear_pass(encoder, out.view, mut gpu.scratch)
+    Wgpu.set_pipeline(pass, pipeline)
+    Wgpu.set_bind_group_static(pass, 0u32, premultiplied_bg, 0u64, 0u64)
+    Wgpu.draw(pass, 3u32, 1u32, 0u32, 0u32)
+    Wgpu.end_pass(pass)
+    Wgpu.drop_pass(pass)
+    out
+}
+
+// --- Nested video lookup helper ---
+
+priv fn count_frame_video_media(frame: EvaluatedFrame, media_id: str) -> u64 {
+    let count: u64 = 0u64
+    for l in frame.layers {
+        match l {
+            .Video(v) => if v.media_id == media_id { count += 1u64 },
+            .Filtered(fl) => {
+                if fl.source is .Some(.Video(v)) {
+                    if v.media_id == media_id { count += 1u64 }
+                }
+            },
+            .Transition(tr) => {
+                if tr.from is .Some(fi) {
+                    if fi.source is .Video(v) {
+                        if v.media_id == media_id { count += 1u64 }
+                    }
+                }
+                if tr.to is .Some(ti) {
+                    if ti.source is .Video(v) {
+                        if v.media_id == media_id { count += 1u64 }
+                    }
+                }
+            },
+            _ => {},
+        }
+    }
+    count
+}
+
+priv fn resolve_nested_yuv_lookup_key(gpu: GpuState, frame: EvaluatedFrame, vid: EvaluatedVideoLayer) -> str fails { RenderError } {
+    let cache_key = yuv_layer_cache_key(vid.track_id, vid.clip_id)
+    if gpu.yuv_textures.contains(cache_key) { return cache_key }
+    let has_composite = for k in gpu.yuv_textures.keys_view() {
+        if k.contains("/") { break true }
+    } else {
+        false
+    }
+    let media_count = count_frame_video_media(frame, vid.media_id)
+    if !has_composite && media_count == 1u64 && gpu.yuv_textures.contains(vid.media_id) {
+        vid.media_id.clone()
+    } else {
+        fail RenderError.MissingUploadedTexture { media_id: cache_key }
+    }
+}
+
+// --- Tight source pre-pass, chained filter pass, and transition input pre-pass ---
+
+struct TightSourceResult {
+    target: IntermediateTarget
+    width: u32
+    height: u32
+    text_box: Option<TextBoxMetrics>
+    transform: Transform2D
+    opacity: f32
+}
+
+priv fn full_ndc_quad() -> [[f32; 4]; 4] {
+    [
+        [-1.0, 1.0, 0.0, 0.0],
+        [1.0, 1.0, 1.0, 0.0],
+        [-1.0, -1.0, 0.0, 1.0],
+        [1.0, -1.0, 1.0, 1.0],
+    ]
+}
+
+/// Draws `source` alone into a straight-alpha texture of its own size, ready for a filter shader.
+priv fn EffectsSlotState.render_source_tight_to_rgba8(
+    mut s: EffectsSlotState,
+    mut gpu: GpuState,
+    queue: u64,
+    encoder: u64,
+    frame: EvaluatedFrame,
+    source: EvaluatedVisualSource,
+    max_dim: u32,
+) -> Option<TightSourceResult> needs { Wgpu, Memory, std.Unsafe } fails { RenderError } {
+    let full_quad = full_ndc_quad()
+    let target_fmt = PREMULTIPLIED_FORMAT
+
+    match source {
+        .Image(img) => {
+            if img.source_width == 0u32 || img.source_height == 0u32 || img.source_width > max_dim || img.source_height > max_dim {
+                fail RenderError.InvalidDimensions { width: img.source_width, height: img.source_height }
+            }
+            let .Some(cached) = gpu.textures.get_view(img.media_id) else {
+                fail RenderError.MissingUploadedTexture { media_id: img.media_id.clone() }
+            }
+            let src_bg = cached.bind_group
+            let pipeline = gpu.ensure_rgba_pipeline(target_fmt)
+            let (view, premul_bg) = s.premultiplied_target(mut gpu, img.source_width, img.source_height)
+            let offset = gpu.write_layer_uniform(queue, full_quad, [1.0, 1.0, 1.0, 1.0], [1.0, 1.0, 0.0, 0.0])
+            let offs: [u32; 1] = [offset]
+            let pass = begin_clear_pass(encoder, view, mut gpu.scratch)
+            Wgpu.set_pipeline(pass, pipeline)
+            Wgpu.set_bind_group(pass, 0u32, gpu.uniform_bind_group, 1u64, offs)
+            Wgpu.set_bind_group_static(pass, 1u32, src_bg, 0u64, 0u64)
+            Wgpu.draw(pass, 6u32, 1u32, 0u32, 0u32)
+            Wgpu.end_pass(pass)
+            Wgpu.drop_pass(pass)
+            let out = s.convert_to_straight_alpha(mut gpu, encoder, premul_bg, img.source_width, img.source_height)
+            .Some(TightSourceResult {
+                target: move out,
+                width: img.source_width,
+                height: img.source_height,
+                text_box: .None,
+                transform: img.transform,
+                opacity: img.opacity,
+            })
+        },
+        .Video(vid) => {
+            if vid.source_width == 0u32 || vid.source_height == 0u32 || vid.source_width > max_dim || vid.source_height > max_dim {
+                fail RenderError.InvalidDimensions { width: vid.source_width, height: vid.source_height }
+            }
+            let lookup_key = resolve_nested_yuv_lookup_key(gpu, frame, vid)?
+            let .Some(cached_yuv) = gpu.yuv_textures.get_view(lookup_key) else {
+                fail RenderError.MissingUploadedTexture { media_id: lookup_key }
+            }
+            let src_bg = cached_yuv.bind_group
+            let space_flag: f32 = match cached_yuv.color_space { .Bt709 => 0.0, .Bt601 => 1.0 }
+            let range_flag: f32 = match cached_yuv.color_range { .Limited => 0.0, .Full => 1.0 }
+            let pipeline = gpu.ensure_yuv_pipeline(STRAIGHT_FORMAT)
+            // Video is drawn opaque, so its premultiplied color equals its straight color.
+            let out = create_intermediate_target(mut gpu, STRAIGHT_FORMAT, vid.source_width, vid.source_height)
+            let offset = gpu.write_layer_uniform(queue, full_quad, [1.0, 1.0, 1.0, 1.0], [1.0, 1.0, space_flag, range_flag])
+            let offs: [u32; 1] = [offset]
+            let pass = begin_clear_pass(encoder, out.view, mut gpu.scratch)
+            Wgpu.set_pipeline(pass, pipeline)
+            Wgpu.set_bind_group(pass, 0u32, gpu.uniform_bind_group, 1u64, offs)
+            Wgpu.set_bind_group_static(pass, 1u32, src_bg, 0u64, 0u64)
+            Wgpu.draw(pass, 6u32, 1u32, 0u32, 0u32)
+            Wgpu.end_pass(pass)
+            Wgpu.drop_pass(pass)
+            .Some(TightSourceResult {
+                target: move out,
+                width: vid.source_width,
+                height: vid.source_height,
+                text_box: .None,
+                transform: vid.transform,
+                opacity: vid.opacity,
+            })
+        },
+        .Shape(shape_layer) => {
+            shape_layer.validate()?
+            let ps = shape_layer.shape.painted_size()
+            let width = std.f32.max(std.f32.ceil(ps[0]), 1.0).to_u32()
+            let height = std.f32.max(std.f32.ceil(ps[1]), 1.0).to_u32()
+            if width > max_dim || height > max_dim {
+                fail RenderError.InvalidDimensions { width, height }
+            }
+            // Only the empty AA margin around the Shape may be clamped to fit the largest texture.
+            let w = std.num.min(width + SHAPE_AA_MARGIN, max_dim)
+            let h = std.num.min(height + SHAPE_AA_MARGIN, max_dim)
+            let pipeline = gpu.ensure_shape_pipeline(target_fmt)
+            let (view, premul_bg) = s.premultiplied_target(mut gpu, w, h)
+            let centered = EvaluatedShapeLayer {
+                layer_id: shape_layer.layer_id.clone(),
+                shape: ShapeLayer {
+                    geometry: shape_layer.shape.geometry,
+                    fill: clone_fill(shape_layer.shape.fill),
+                    stroke: shape_layer.shape.stroke,
+                },
+                transform: Transform2D {
+                    x: w.to_f32() * 0.5,
+                    y: h.to_f32() * 0.5,
+                    scale_x: 1.0,
+                    scale_y: 1.0,
+                    rotation_deg: 0.0,
+                },
+                opacity: 1.0,
+            }
+            let tight_params = ViewportDrawParams.full_target(w, h, target_fmt, true)
+            let offset = gpu.write_shape_uniform(queue, centered, w, h, tight_params, 1.0, 1.0)?
+            let offs: [u32; 1] = [offset]
+            let pass = begin_clear_pass(encoder, view, mut gpu.scratch)
+            Wgpu.set_pipeline(pass, pipeline)
+            Wgpu.set_bind_group(pass, 0u32, gpu.shape_uniform_bind_group, 1u64, offs)
+            Wgpu.draw(pass, 6u32, 1u32, 0u32, 0u32)
+            Wgpu.end_pass(pass)
+            Wgpu.drop_pass(pass)
+            let out = s.convert_to_straight_alpha(mut gpu, encoder, premul_bg, w, h)
+            .Some(TightSourceResult {
+                target: move out,
+                width: w,
+                height: h,
+                text_box: .None,
+                transform: shape_layer.transform,
+                opacity: shape_layer.opacity,
+            })
+        },
+        .Text(tx) => {
+            s.render_test_label_tight(mut gpu, queue, encoder, tx.layer_id, tx.transform, tx.opacity)?
+        },
+        .Caption(cp) => {
+            s.render_test_label_tight(mut gpu, queue, encoder, cp.track_id, cp.transform, cp.opacity)?
+        },
+    }
+}
+
+priv fn EffectsSlotState.render_test_label_tight(
+    mut s: EffectsSlotState,
+    mut gpu: GpuState,
+    queue: u64,
+    encoder: u64,
+    key: str,
+    transform: Transform2D,
+    opacity: f32,
+) -> Option<TightSourceResult> needs { Wgpu, Memory, std.Unsafe } fails { RenderError } {
+    let .Some(entry) = s.test_labels.get_view(key) else {
+        fail RenderError.MissingPreparedText { layer_id: key.clone() }
+    }
+    let TestLabelEntry.Texture(meta) = entry else { return .None }
+    let w = meta.width
+    let h = meta.height
+    let tb = TextBoxMetrics {
+        layout_width: meta.layout_width,
+        layout_height: meta.layout_height,
+        offset_x: meta.offset_x,
+        offset_y: meta.offset_y,
+    }
+    let tint: [f32; 4] = if meta.is_color {
+        [1.0, 1.0, 1.0, 1.0]
+    } else {
+        [meta.color.r, meta.color.g, meta.color.b, meta.color.a]
+    }
+    let src_bg = meta.bind_group
+
+    let target_fmt = PREMULTIPLIED_FORMAT
+    let pipeline = gpu.ensure_rgba_pipeline(target_fmt)
+    let (view, premul_bg) = s.premultiplied_target(mut gpu, w, h)
+    let offset = gpu.write_layer_uniform(queue, full_ndc_quad(), tint, [1.0, 1.0, 0.0, 0.0])
+    let offs: [u32; 1] = [offset]
+    let pass = begin_clear_pass(encoder, view, mut gpu.scratch)
+    Wgpu.set_pipeline(pass, pipeline)
+    Wgpu.set_bind_group(pass, 0u32, gpu.uniform_bind_group, 1u64, offs)
+    Wgpu.set_bind_group_static(pass, 1u32, src_bg, 0u64, 0u64)
+    Wgpu.draw(pass, 6u32, 1u32, 0u32, 0u32)
+    Wgpu.end_pass(pass)
+    Wgpu.drop_pass(pass)
+    let out = s.convert_to_straight_alpha(mut gpu, encoder, premul_bg, w, h)
+    .Some(TightSourceResult {
+        target: move out,
+        width: w,
+        height: h,
+        text_box: .Some(tb),
+        transform,
+        opacity,
+    })
+}
+
+priv fn EffectsSlotState.run_intermediate_filter_pass(
+    mut s: EffectsSlotState,
+    mut gpu: GpuState,
+    queue: u64,
+    encoder: u64,
+    input_bg: u64,
+    shader_hash: str,
+    uniform_params: [[f32; 4]; 4],
+    width: u32,
+    height: u32,
+    time_secs: f32,
+) -> IntermediateTarget needs { Wgpu, Memory, WgpuCallbacks, std.Unsafe } fails { RenderError } {
+    let target_fmt = PREMULTIPLIED_FORMAT
+    s.ensure_runtime_pipeline(mut gpu, shader_hash, .Filter, target_fmt)?
+    let (out_view, out_bg) = s.premultiplied_target(mut gpu, width, height)
+
+    let v_off = gpu.write_layer_uniform(queue, full_ndc_quad(), [1.0, 1.0, 1.0, 1.0], [1.0, 1.0, 0.0, 0.0])
+    let e_off = s.write_effect_uniform(
+        queue,
+        [0.0, 1.0, 1.0, time_secs],
+        [width.to_f32(), height.to_f32(), width.to_f32(), height.to_f32()],
+        uniform_params,
+    )
+    let pkey = runtime_pipeline_key(shader_hash, .Filter, target_fmt)
+    let .Some(pipeline) = s.runtime_pipelines.lookup(pkey) else {
+        fail RenderError.MissingPreparedShaderEffect { key: "intermediate_filter[${shader_hash}]" }
+    }
+    let v_offs: [u32; 1] = [v_off]
+    let e_offs: [u32; 1] = [e_off]
+    let pass = begin_clear_pass(encoder, out_view, mut gpu.scratch)
+    Wgpu.set_pipeline(pass, pipeline)
+    Wgpu.set_bind_group(pass, 0u32, s.effect_uniform_bind_group, 1u64, e_offs)
+    Wgpu.set_bind_group_static(pass, 1u32, input_bg, 0u64, 0u64)
+    Wgpu.set_bind_group(pass, 2u32, gpu.uniform_bind_group, 1u64, v_offs)
+    Wgpu.draw(pass, 6u32, 1u32, 0u32, 0u32)
+    Wgpu.end_pass(pass)
+    Wgpu.drop_pass(pass)
+    s.convert_to_straight_alpha(mut gpu, encoder, out_bg, width, height)
+}
+
+priv fn EffectsSlotState.draw_test_label_on_canvas(
+    s: EffectsSlotState,
+    mut gpu: GpuState,
+    queue: u64,
+    encoder: u64,
+    view: u64,
+    key: str,
+    transform: Transform2D,
+    opacity: f32,
+    cw: u32,
+    ch: u32,
+) needs { Wgpu, Memory, std.Unsafe } fails { RenderError } {
+    let target_fmt = PREMULTIPLIED_FORMAT
+    let pipeline = gpu.ensure_rgba_pipeline(target_fmt)
+    let .Some(entry) = s.test_labels.get_view(key) else {
+        fail RenderError.MissingPreparedText { layer_id: key.clone() }
+    }
+    let has_draw = false
+    let offset: u32 = 0u32
+    let src_bg: u64 = 0u64
+    if entry is .Texture(meta) {
+        let canvas_params = ViewportDrawParams.full_target(cw, ch, target_fmt, true)
+        let corners = compute_text_quad_ndc(
+            transform, meta.layout_width, meta.layout_height, meta.offset_x, meta.offset_y,
+            meta.width, meta.height, cw, ch, canvas_params,
+        )
+        let tint: [f32; 4] = if meta.is_color {
+            [1.0, 1.0, 1.0, 1.0]
+        } else {
+            [meta.color.r, meta.color.g, meta.color.b, meta.color.a]
+        }
+        offset = gpu.write_layer_uniform(queue, corners, tint, [std.f32.clamp(opacity, 0.0, 1.0), 1.0, 0.0, 0.0])
+        src_bg = meta.bind_group
+        has_draw = true
+    }
+    let pass = begin_clear_pass(encoder, view, mut gpu.scratch)
+    if has_draw {
+        let offs: [u32; 1] = [offset]
+        Wgpu.set_pipeline(pass, pipeline)
+        Wgpu.set_bind_group(pass, 0u32, gpu.uniform_bind_group, 1u64, offs)
+        Wgpu.set_bind_group_static(pass, 1u32, src_bg, 0u64, 0u64)
+        Wgpu.draw(pass, 6u32, 1u32, 0u32, 0u32)
+    }
+    Wgpu.end_pass(pass)
+    Wgpu.drop_pass(pass)
+}
+
+/// Draws a transition input (with its own filter chain) into a straight-alpha `Rgba8Unorm` texture
+/// matching the canvas dimensions.
+priv fn EffectsSlotState.render_transition_input_to_canvas_rgba8(
+    mut s: EffectsSlotState,
+    mut gpu: GpuState,
+    queue: u64,
+    encoder: u64,
+    frame: EvaluatedFrame,
+    input: EvaluatedTransitionInput,
+    filter_hashes: Vec<str>,
+    time_secs: f32,
+    mut retired: Vec<IntermediateTarget>,
+) -> IntermediateTarget needs { Wgpu, Memory, WgpuCallbacks, std.Unsafe } fails { RenderError } {
+    let cw = frame.canvas_width
+    let ch = frame.canvas_height
+    let target_fmt = PREMULTIPLIED_FORMAT
+    let canvas_params = ViewportDrawParams.full_target(cw, ch, target_fmt, true)
+    let (view, premul_bg) = s.premultiplied_target(mut gpu, cw, ch)
+
+    match input.source {
+        .Image(img) => {
+            let .Some(cached) = gpu.textures.get_view(img.media_id) else {
+                fail RenderError.MissingUploadedTexture { media_id: img.media_id.clone() }
+            }
+            let src_bg = cached.bind_group
+            let pipeline = gpu.ensure_rgba_pipeline(target_fmt)
+            let corners = compute_quad_ndc(img.transform, img.source_width, img.source_height, cw, ch, canvas_params)
+            let offset = gpu.write_layer_uniform(queue, corners, [1.0, 1.0, 1.0, 1.0], [std.f32.clamp(img.opacity, 0.0, 1.0), 1.0, 0.0, 0.0])
+            let offs: [u32; 1] = [offset]
+            let pass = begin_clear_pass(encoder, view, mut gpu.scratch)
+            Wgpu.set_pipeline(pass, pipeline)
+            Wgpu.set_bind_group(pass, 0u32, gpu.uniform_bind_group, 1u64, offs)
+            Wgpu.set_bind_group_static(pass, 1u32, src_bg, 0u64, 0u64)
+            Wgpu.draw(pass, 6u32, 1u32, 0u32, 0u32)
+            Wgpu.end_pass(pass)
+            Wgpu.drop_pass(pass)
+        },
+        .Video(vid) => {
+            let lookup_key = resolve_nested_yuv_lookup_key(gpu, frame, vid)?
+            let .Some(cached_yuv) = gpu.yuv_textures.get_view(lookup_key) else {
+                fail RenderError.MissingUploadedTexture { media_id: lookup_key }
+            }
+            let src_bg = cached_yuv.bind_group
+            let space_flag: f32 = match cached_yuv.color_space { .Bt709 => 0.0, .Bt601 => 1.0 }
+            let range_flag: f32 = match cached_yuv.color_range { .Limited => 0.0, .Full => 1.0 }
+            let pipeline = gpu.ensure_yuv_pipeline(target_fmt)
+            let corners = compute_quad_ndc(vid.transform, vid.source_width, vid.source_height, cw, ch, canvas_params)
+            let offset = gpu.write_layer_uniform(queue, corners, [1.0, 1.0, 1.0, 1.0], [std.f32.clamp(vid.opacity, 0.0, 1.0), 1.0, space_flag, range_flag])
+            let offs: [u32; 1] = [offset]
+            let pass = begin_clear_pass(encoder, view, mut gpu.scratch)
+            Wgpu.set_pipeline(pass, pipeline)
+            Wgpu.set_bind_group(pass, 0u32, gpu.uniform_bind_group, 1u64, offs)
+            Wgpu.set_bind_group_static(pass, 1u32, src_bg, 0u64, 0u64)
+            Wgpu.draw(pass, 6u32, 1u32, 0u32, 0u32)
+            Wgpu.end_pass(pass)
+            Wgpu.drop_pass(pass)
+        },
+        .Shape(shape_layer) => {
+            shape_layer.validate()?
+            let pipeline = gpu.ensure_shape_pipeline(target_fmt)
+            let offset = gpu.write_shape_uniform(queue, shape_layer, cw, ch, canvas_params, 1.0, 1.0)?
+            let offs: [u32; 1] = [offset]
+            let pass = begin_clear_pass(encoder, view, mut gpu.scratch)
+            Wgpu.set_pipeline(pass, pipeline)
+            Wgpu.set_bind_group(pass, 0u32, gpu.shape_uniform_bind_group, 1u64, offs)
+            Wgpu.draw(pass, 6u32, 1u32, 0u32, 0u32)
+            Wgpu.end_pass(pass)
+            Wgpu.drop_pass(pass)
+        },
+        .Text(tx) => {
+            s.draw_test_label_on_canvas(mut gpu, queue, encoder, view, tx.layer_id, tx.transform, tx.opacity, cw, ch)?
+        },
+        .Caption(cp) => {
+            s.draw_test_label_on_canvas(mut gpu, queue, encoder, view, cp.track_id, cp.transform, cp.opacity, cw, ch)?
+        },
+    }
+
+    let cur = s.convert_to_straight_alpha(mut gpu, encoder, premul_bg, cw, ch)
+    let fi: u64 = 0u64
+    while fi < input.filters.len() && fi < filter_hashes.len() {
+        let next = s.run_intermediate_filter_pass(
+            mut gpu, queue, encoder, cur.bind_group, filter_hashes[fi],
+            input.filters[fi].uniform_params, cw, ch, time_secs,
+        )?
+        retired.push(move cur)
+        cur = move next
+        fi += 1u64
+    }
+    cur
+}
+
+// --- Nested visual source preparation ---
+
+priv fn EffectsSlotState.prepare_visual_source(
+    s: EffectsSlotState,
+    mut gpu: GpuState,
+    mut text_slot: TextSlotState,
+    queue: u64,
+    project_dir: str,
+    source: EvaluatedVisualSource,
+    flags: PrepareFlags,
+) needs { Wgpu, Memory, WgpuCallbacks, std.Unsafe, std.sys.Fs, std.sys.Stdio } fails { RenderError } {
+    match source {
+        .Image(img) => gpu.prepare_image_layer(queue, project_dir, img, flags.keep_first_images)?,
+        .Video(_) => {},
+        .Shape(sh) => sh.validate()?,
+        .Text(tx) => if !s.has_test_label(tx.layer_id) {
+            text_slot.prepare_text(mut gpu, queue, project_dir, tx, flags.skip_unimplemented)?
+        },
+        .Caption(cp) => if !s.has_test_label(cp.track_id) {
+            text_slot.prepare_caption(mut gpu, queue, project_dir, cp, flags.skip_unimplemented)?
+        },
+    }
+}
+
+struct ValidatedModuleSpec {
+    kind: ShaderKind
+    hash: str
+    wgsl: str
+}
+
+struct NeededPipeSpec {
+    hash: str
+    kind: ShaderKind
+    format: u32
+}
+
+struct ResolvedFilteredEntry {
+    layer_idx: u64
+    source: EvaluatedVisualSource
+    filters: Vec<EvaluatedShaderPass>
+    hashes: Vec<str>
+}
+
+struct ResolvedTransitionEntry {
+    layer_idx: u64
+    from: EvaluatedTransitionInput
+    to: EvaluatedTransitionInput
+    shader: EvaluatedShaderPass
+    progress: f32
+    tr_hash: str
+    from_hashes: Vec<str>
+    to_hashes: Vec<str>
+}
+
+/// Prepares nested visual sources, resolves/compiles built-in WGSL shaders, and renders filter
+/// pre-passes and transition input textures for `frame`.
 pub fn EffectsSlotState.prepare_frame_effects(
-    mut _s: EffectsSlotState,
-    mut _gpu: GpuState,
-    mut _text_slot: TextSlotState,
-    _queue: u64,
-    _project_dir: str,
+    mut s: EffectsSlotState,
+    mut gpu: GpuState,
+    mut text_slot: TextSlotState,
+    queue: u64,
+    project_dir: str,
     frame: EvaluatedFrame,
     flags: PrepareFlags,
-) needs { Wgpu, Memory, WgpuCallbacks, std.Unsafe } fails { RenderError } {
+) needs { Wgpu, Memory, WgpuCallbacks, std.Unsafe, std.sys.Fs, std.sys.Stdio } fails { RenderError } {
+    s.clear_prepared()
+    s.clear_premultiplied_targets()
+
+    let has_effects = false
+    for l in frame.layers {
+        if l is .Filtered(_) || l is .Transition(_) { has_effects = true }
+    }
+    if !has_effects { return }
     if flags.skip_unimplemented { return }
+
+    let max_dim = gpu.max_dim()
+    if frame.canvas_width == 0u32 || frame.canvas_height == 0u32 || frame.canvas_width > max_dim || frame.canvas_height > max_dim {
+        fail RenderError.InvalidDimensions { width: frame.canvas_width, height: frame.canvas_height }
+    }
+
+    // Phase 0: Resolve layer data, prepare nested visual sources, and count pre-pass uniform slots.
+    let filtered_entries: Vec<ResolvedFilteredEntry> = []
+    let transition_entries: Vec<ResolvedTransitionEntry> = []
+    let validated_modules: Map<str, ValidatedModuleSpec> = Map.new()
+    let needed_module_keys: Map<str, bool> = Map.new()
+    let needed_prepass_pipes: Map<str, NeededPipeSpec> = Map.new()
+    let needed_prepass_pipe_keys: Map<str, bool> = Map.new()
+
+    let prepass_vertex_slots: u32 = 0u32
+    let prepass_effect_slots: u32 = 0u32
+    let shape_prepass_slots: u32 = 0u32
+
+    let layer_idx: u64 = 0u64
+    while layer_idx < frame.layers.len() {
+        let layer = frame.layers[layer_idx]
+        match layer {
+            .Filtered(fl) => {
+                let (src, filters) = resolve_filtered_layer_data(fl)?
+                if filters.is_empty() {
+                    fail RenderError.InvalidShaderSyntax { message: "filtered layer must declare at least one filter pass" }
+                }
+                s.prepare_visual_source(mut gpu, mut text_slot, queue, project_dir, clone_visual_source(src), flags)?
+
+                let is_img = src is .Image(_)
+                let is_shape = src is .Shape(_)
+                if is_shape { shape_prepass_slots += 1u32 }
+                let needs_source_prepass = !is_img || filters.len() > 1u64
+                if needs_source_prepass {
+                    let extra = (filters.len() - 1u64).to_u32()
+                    prepass_vertex_slots += 1u32 + extra
+                    prepass_effect_slots += extra
+                }
+
+                let hashes: Vec<str> = []
+                let intermediate_count = filters.len() - 1u64
+                let fi: u64 = 0u64
+                while fi < filters.len() {
+                    let (wgsl, hash) = resolve_shader_pass(filters[fi])?
+                    let mk = runtime_module_key(hash, .Filter)
+                    if !validated_modules.contains(mk) {
+                        validated_modules.insert(mk.clone(), ValidatedModuleSpec { kind: .Filter, hash: hash.clone(), wgsl: move wgsl })
+                    }
+                    needed_module_keys.insert(mk, true)
+                    if fi < intermediate_count {
+                        let pk = runtime_pipeline_key(hash, .Filter, PREMULTIPLIED_FORMAT)
+                        if !needed_prepass_pipes.contains(pk) {
+                            needed_prepass_pipes.insert(pk.clone(), NeededPipeSpec { hash: hash.clone(), kind: .Filter, format: PREMULTIPLIED_FORMAT })
+                        }
+                        needed_prepass_pipe_keys.insert(pk, true)
+                    }
+                    hashes.push(move hash)
+                    fi += 1u64
+                }
+                filtered_entries.push(ResolvedFilteredEntry {
+                    layer_idx,
+                    source: move src,
+                    filters: move filters,
+                    hashes: move hashes,
+                })
+            },
+            .Transition(tr) => {
+                let (from_in, to_in, shader, progress) = resolve_transition_layer_data(tr)?
+                s.prepare_visual_source(mut gpu, mut text_slot, queue, project_dir, clone_visual_source(from_in.source), flags)?
+                s.prepare_visual_source(mut gpu, mut text_slot, queue, project_dir, clone_visual_source(to_in.source), flags)?
+
+                if from_in.source is .Shape(_) || to_in.source is .Shape(_) {
+                    shape_prepass_slots += 1u32
+                }
+                let from_f = from_in.filters.len().to_u32()
+                let to_f = to_in.filters.len().to_u32()
+                prepass_vertex_slots += 2u32 + from_f + to_f
+                prepass_effect_slots += from_f + to_f
+
+                let (tr_wgsl, tr_hash) = resolve_shader_pass(shader)?
+                let tr_mk = runtime_module_key(tr_hash, .Transition)
+                if !validated_modules.contains(tr_mk) {
+                    validated_modules.insert(tr_mk.clone(), ValidatedModuleSpec { kind: .Transition, hash: tr_hash.clone(), wgsl: move tr_wgsl })
+                }
+                needed_module_keys.insert(tr_mk, true)
+
+                let from_hashes: Vec<str> = []
+                for fp in from_in.filters {
+                    let (wgsl, hash) = resolve_shader_pass(fp)?
+                    let mk = runtime_module_key(hash, .Filter)
+                    if !validated_modules.contains(mk) {
+                        validated_modules.insert(mk.clone(), ValidatedModuleSpec { kind: .Filter, hash: hash.clone(), wgsl: move wgsl })
+                    }
+                    needed_module_keys.insert(mk, true)
+                    let pk = runtime_pipeline_key(hash, .Filter, PREMULTIPLIED_FORMAT)
+                    if !needed_prepass_pipes.contains(pk) {
+                        needed_prepass_pipes.insert(pk.clone(), NeededPipeSpec { hash: hash.clone(), kind: .Filter, format: PREMULTIPLIED_FORMAT })
+                    }
+                    needed_prepass_pipe_keys.insert(pk, true)
+                    from_hashes.push(move hash)
+                }
+
+                let to_hashes: Vec<str> = []
+                for tp in to_in.filters {
+                    let (wgsl, hash) = resolve_shader_pass(tp)?
+                    let mk = runtime_module_key(hash, .Filter)
+                    if !validated_modules.contains(mk) {
+                        validated_modules.insert(mk.clone(), ValidatedModuleSpec { kind: .Filter, hash: hash.clone(), wgsl: move wgsl })
+                    }
+                    needed_module_keys.insert(mk, true)
+                    let pk = runtime_pipeline_key(hash, .Filter, PREMULTIPLIED_FORMAT)
+                    if !needed_prepass_pipes.contains(pk) {
+                        needed_prepass_pipes.insert(pk.clone(), NeededPipeSpec { hash: hash.clone(), kind: .Filter, format: PREMULTIPLIED_FORMAT })
+                    }
+                    needed_prepass_pipe_keys.insert(pk, true)
+                    to_hashes.push(move hash)
+                }
+
+                transition_entries.push(ResolvedTransitionEntry {
+                    layer_idx,
+                    from: move from_in,
+                    to: move to_in,
+                    shader: move shader,
+                    progress,
+                    tr_hash: move tr_hash,
+                    from_hashes: move from_hashes,
+                    to_hashes: move to_hashes,
+                })
+            },
+            _ => {},
+        }
+        layer_idx += 1u64
+    }
+
+    // Reserve uniform buffer slots up front so buffers never reallocate mid-encoder.
+    gpu.ensure_uniform_slots(gpu.next_uniform_slot + prepass_vertex_slots)?
+    s.ensure_effect_uniform_slots(mut gpu, s.next_effect_uniform_slot + prepass_effect_slots)?
+    gpu.ensure_shape_uniform_slots(gpu.next_shape_uniform_slot + shape_prepass_slots * 2u32)?
+
+    // Reserve & compile all needed runtime shader modules and pre-pass pipelines up front.
+    s.reserve_runtime_modules(needed_module_keys)?
+    for k in validated_modules.keys_view() {
+        if validated_modules.get_view(k) is .Some(m) {
+            s.ensure_runtime_module(mut gpu, m.hash, m.kind, m.wgsl)?
+        }
+    }
+    s.reserve_runtime_pipelines(needed_prepass_pipe_keys)?
+    for k in needed_prepass_pipes.keys_view() {
+        if needed_prepass_pipes.get_view(k) is .Some(p) {
+            s.ensure_runtime_pipeline(mut gpu, p.hash, p.kind, p.format)?
+        }
+    }
+
+    // Phase 2: Record pre-pass draws into a single command encoder.
+    let time_secs = (frame.time.to_f64() / TICKS_PER_SECOND_F64).to_f32()
+    let pre_encoder = Wgpu.encoder(gpu.device, 0u64)
+    let recorded_prepass = false
+    let retired: Vec<IntermediateTarget> = []
+
+    let prep_res = try {
+        let fi_idx: u64 = 0u64
+        while fi_idx < filtered_entries.len() {
+            let entry = filtered_entries[fi_idx]
+            let last_idx = entry.filters.len() - 1u64
+            let final_params = entry.filters[last_idx].uniform_params
+            let final_hash = entry.hashes[last_idx].clone()
+
+            if entry.filters.len() == 1u64 {
+                if entry.source is .Image(img) {
+                    if !gpu.textures.contains(img.media_id) {
+                        fail RenderError.MissingUploadedTexture { media_id: img.media_id.clone() }
+                    }
+                    s.prepared_filtered.insert(entry.layer_idx, PreparedFilteredDraw {
+                        final_shader_hash: move final_hash,
+                        final_params,
+                        intermediate: .None,
+                        source_width: img.source_width,
+                        source_height: img.source_height,
+                        text_box: .None,
+                        transform: img.transform,
+                        opacity: img.opacity,
+                        direct_media_id: .Some(img.media_id.clone()),
+                        is_empty: false,
+                    })
+                    fi_idx += 1u64
+                    continue
+                }
+            }
+
+            let tight_opt = s.render_source_tight_to_rgba8(
+                mut gpu, queue, pre_encoder, frame, clone_visual_source(entry.source), max_dim,
+            )?
+            let .Some(tight) = tight_opt else {
+                s.prepared_filtered.insert(entry.layer_idx, PreparedFilteredDraw {
+                    final_shader_hash: move final_hash,
+                    final_params,
+                    intermediate: .None,
+                    source_width: 1u32,
+                    source_height: 1u32,
+                    text_box: .None,
+                    transform: Transform2D.identity(),
+                    opacity: 1.0,
+                    direct_media_id: .None,
+                    is_empty: true,
+                })
+                fi_idx += 1u64
+                continue
+            }
+            recorded_prepass = true
+
+            let cur = move tight.target
+            let src_w = tight.width
+            let src_h = tight.height
+            let pass_i: u64 = 0u64
+            while pass_i < last_idx {
+                let next = s.run_intermediate_filter_pass(
+                    mut gpu, queue, pre_encoder, cur.bind_group, entry.hashes[pass_i],
+                    entry.filters[pass_i].uniform_params, src_w, src_h, time_secs,
+                )?
+                retired.push(move cur)
+                cur = move next
+                pass_i += 1u64
+            }
+
+            s.prepared_filtered.insert(entry.layer_idx, PreparedFilteredDraw {
+                final_shader_hash: move final_hash,
+                final_params,
+                intermediate: .Some(move cur),
+                source_width: src_w,
+                source_height: src_h,
+                text_box: tight.text_box,
+                transform: tight.transform,
+                opacity: tight.opacity,
+                direct_media_id: .None,
+                is_empty: false,
+            })
+            fi_idx += 1u64
+        }
+
+        let ti_idx: u64 = 0u64
+        while ti_idx < transition_entries.len() {
+            let tr = transition_entries[ti_idx]
+            let from_t = s.render_transition_input_to_canvas_rgba8(
+                mut gpu, queue, pre_encoder, frame, clone_transition_input(tr.from),
+                tr.from_hashes, time_secs, mut retired,
+            )?
+            let to_t = s.render_transition_input_to_canvas_rgba8(
+                mut gpu, queue, pre_encoder, frame, clone_transition_input(tr.to),
+                tr.to_hashes, time_secs, mut retired,
+            )?
+            recorded_prepass = true
+
+            // Drop the intermediate single-texture bind groups (we keep textures+views for dual bind group).
+            if from_t.bind_group != 0u64 { Wgpu.drop_bind_group(from_t.bind_group) }
+            if to_t.bind_group != 0u64 { Wgpu.drop_bind_group(to_t.bind_group) }
+
+            let entries: [BindGroupEntry; 3] = [
+                BindGroupEntry { binding: 0u32, view: from_t.view },
+                BindGroupEntry { binding: 1u32, view: to_t.view },
+                BindGroupEntry { binding: 2u32, sampler: gpu.sampler },
+            ]
+            let bg = Wgpu.bind_group(gpu.device, BindGroupDesc {
+                layout: s.transition_texture_bgl,
+                count: 3u64,
+                entries: gpu.scratch.put_slice(entries),
+            })
+            gpu.scratch.reset()
+
+            s.prepared_transitions.insert(tr.layer_idx, PreparedTransitionDraw {
+                shader_hash: tr.tr_hash.clone(),
+                uniform_params: tr.shader.uniform_params,
+                progress: tr.progress,
+                from_tex: from_t.texture,
+                from_view: from_t.view,
+                to_tex: to_t.texture,
+                to_view: to_t.view,
+                bind_group: bg,
+            })
+            ti_idx += 1u64
+        }
+    }
+
+    match prep_res {
+        .Ok(()) => {
+            if recorded_prepass {
+                let cmds: [u64; 1] = [Wgpu.finish(pre_encoder, 0u64)]
+                Wgpu.submit(queue, 1u64, cmds)
+                Wgpu.drop_commands(cmds[0])
+            }
+            Wgpu.drop_encoder(pre_encoder)
+            for t in move retired { t.drop() }
+            s.clear_premultiplied_targets()
+        },
+        .Err(err) => {
+            Wgpu.drop_encoder(pre_encoder)
+            for t in move retired { t.drop() }
+            s.clear_premultiplied_targets()
+            s.clear_prepared()
+            fail err
+        },
+    }
+}
+
+/// Reserves effect uniform slots and compiles/caches runtime pipelines for `params.format`
+/// without evicting pipelines needed by `frame`.
+pub fn EffectsSlotState.prepare_pass_effects(
+    mut s: EffectsSlotState,
+    mut gpu: GpuState,
+    frame: EvaluatedFrame,
+    params: ViewportDrawParams,
+    skip_unimplemented: bool,
+) needs { Wgpu, Memory, WgpuCallbacks, std.Unsafe } fails { RenderError } {
+    if skip_unimplemented { return }
+
+    let effect_draws_needed: u32 = 0u32
+    let needed_pipes: Map<str, NeededPipeSpec> = Map.new()
+    let needed_pipe_keys: Map<str, bool> = Map.new()
+
     let i: u64 = 0u64
     while i < frame.layers.len() {
         match frame.layers[i] {
-            .Filtered(_) => fail RenderError.MissingPreparedShaderEffect { key: "filtered_layer[${i}]" },
-            .Transition(tr) => fail RenderError.MissingPreparedShaderEffect { key: "transition[${tr.transition_id}]" },
+            .Filtered(_) => {
+                effect_draws_needed += 1u32
+                let .Some(prep) = s.prepared_filtered.get_view(i) else {
+                    fail RenderError.MissingPreparedShaderEffect { key: "filtered_layer[${i}]" }
+                }
+                if !prep.is_empty {
+                    let pk = runtime_pipeline_key(prep.final_shader_hash, .Filter, params.format)
+                    if !needed_pipes.contains(pk) {
+                        needed_pipes.insert(pk.clone(), NeededPipeSpec { hash: prep.final_shader_hash.clone(), kind: .Filter, format: params.format })
+                    }
+                    needed_pipe_keys.insert(pk, true)
+                }
+            },
+            .Transition(tr) => {
+                effect_draws_needed += 1u32
+                let .Some(prep) = s.prepared_transitions.get_view(i) else {
+                    fail RenderError.MissingPreparedShaderEffect { key: "transition[${tr.transition_id}]" }
+                }
+                let pk = runtime_pipeline_key(prep.shader_hash, .Transition, params.format)
+                if !needed_pipes.contains(pk) {
+                    needed_pipes.insert(pk.clone(), NeededPipeSpec { hash: prep.shader_hash.clone(), kind: .Transition, format: params.format })
+                }
+                needed_pipe_keys.insert(pk, true)
+            },
             _ => {},
         }
         i += 1u64
     }
-}
 
-/// Called inside `render_frame_into_pass_with_guides` after core pipelines are warmed and before
-/// any draws so R5 can reserve effect uniform slots and compile/cache runtime pipelines for
-/// `params.format` without evicting pipelines needed by `frame`.
-pub fn EffectsSlotState.prepare_pass_effects(
-    mut _s: EffectsSlotState,
-    mut _gpu: GpuState,
-    frame: EvaluatedFrame,
-    _params: ViewportDrawParams,
-    skip_unimplemented: bool,
-) needs { Wgpu, Memory, WgpuCallbacks, std.Unsafe } fails { RenderError } {
-    if skip_unimplemented { return }
-    let i: u64 = 0u64
-    while i < frame.layers.len() {
-        match frame.layers[i] {
-            .Filtered(_) => fail RenderError.MissingPreparedShaderEffect { key: "filtered_layer[${i}]" },
-            .Transition(tr) => fail RenderError.MissingPreparedShaderEffect { key: "transition[${tr.transition_id}]" },
-            _ => {},
+    if effect_draws_needed == 0u32 { return }
+    s.ensure_effect_uniform_slots(mut gpu, s.next_effect_uniform_slot + effect_draws_needed)?
+    s.reserve_runtime_pipelines(needed_pipe_keys)?
+    for k in needed_pipes.keys_view() {
+        if needed_pipes.get_view(k) is .Some(p) {
+            s.ensure_runtime_pipeline(mut gpu, p.hash, p.kind, p.format)?
         }
-        i += 1u64
     }
 }
 
 pub fn EffectsSlotState.draw_filtered(
-    mut _s: EffectsSlotState,
-    mut _gpu: GpuState,
-    _queue: u64,
-    _pass: u64,
+    mut s: EffectsSlotState,
+    mut gpu: GpuState,
+    queue: u64,
+    pass: u64,
     layer_idx: u64,
     _layer: EvaluatedFilteredLayer,
-    _frame: EvaluatedFrame,
-    _params: ViewportDrawParams,
-    _slot_opacity: f32,
-    _srgb_flag: f32,
+    frame: EvaluatedFrame,
+    params: ViewportDrawParams,
+    slot_opacity: f32,
+    srgb_flag: f32,
     skip_unimplemented: bool,
 ) needs { Wgpu, Memory, WgpuCallbacks, std.Unsafe } fails { RenderError } {
     if skip_unimplemented { return }
-    fail RenderError.MissingPreparedShaderEffect { key: "filtered_layer[${layer_idx}]" }
+    let .Some(prep) = s.prepared_filtered.get_view(layer_idx) else {
+        fail RenderError.MissingPreparedShaderEffect { key: "filtered_layer[${layer_idx}]" }
+    }
+    if prep.is_empty { return }
+
+    let final_hash = prep.final_shader_hash.clone()
+    let final_params = prep.final_params
+    let src_w = prep.source_width
+    let src_h = prep.source_height
+    let text_box = prep.text_box
+    let transform = prep.transform
+    let opacity = prep.opacity
+    let source_bg: u64 = match prep.direct_media_id {
+        .Some(media_id) => {
+            let .Some(cached) = gpu.textures.get_view(media_id) else {
+                fail RenderError.MissingUploadedTexture { media_id: media_id.clone() }
+            }
+            cached.bind_group
+        },
+        .None => {
+            let .Some(inter) = prep.intermediate else {
+                fail RenderError.MissingPreparedShaderEffect { key: "filtered_intermediate[${layer_idx}]" }
+            }
+            inter.bind_group
+        },
+    }
+
+    let corners = match text_box {
+        .Some(tb) => compute_text_quad_ndc(
+            transform, tb.layout_width, tb.layout_height, tb.offset_x, tb.offset_y,
+            src_w, src_h, frame.canvas_width, frame.canvas_height, params,
+        ),
+        .None => compute_quad_ndc(transform, src_w, src_h, frame.canvas_width, frame.canvas_height, params),
+    }
+
+    let eff_opacity = std.f32.clamp(opacity * slot_opacity, 0.0, 1.0)
+    let time_secs = (frame.time.to_f64() / TICKS_PER_SECOND_F64).to_f32()
+    let v_off = gpu.write_layer_uniform(queue, corners, [1.0, 1.0, 1.0, 1.0], [eff_opacity, srgb_flag, 0.0, 0.0])
+    let e_off = s.write_effect_uniform(
+        queue,
+        [0.0, eff_opacity, srgb_flag, time_secs],
+        [params.size[0].to_f32(), params.size[1].to_f32(), src_w.to_f32(), src_h.to_f32()],
+        final_params,
+    )
+
+    let pkey = runtime_pipeline_key(final_hash, .Filter, params.format)
+    let .Some(pipeline) = s.runtime_pipelines.lookup(pkey) else {
+        fail RenderError.MissingPreparedShaderEffect { key: "filter_pipeline[${layer_idx}]" }
+    }
+    let v_offs: [u32; 1] = [v_off]
+    let e_offs: [u32; 1] = [e_off]
+    Wgpu.set_pipeline(pass, pipeline)
+    Wgpu.set_bind_group(pass, 0u32, s.effect_uniform_bind_group, 1u64, e_offs)
+    Wgpu.set_bind_group_static(pass, 1u32, source_bg, 0u64, 0u64)
+    Wgpu.set_bind_group(pass, 2u32, gpu.uniform_bind_group, 1u64, v_offs)
+    Wgpu.draw(pass, 6u32, 1u32, 0u32, 0u32)
 }
 
 pub fn EffectsSlotState.draw_transition(
-    mut _s: EffectsSlotState,
-    mut _gpu: GpuState,
-    _queue: u64,
-    _pass: u64,
-    _layer_idx: u64,
+    mut s: EffectsSlotState,
+    mut gpu: GpuState,
+    queue: u64,
+    pass: u64,
+    layer_idx: u64,
     layer: EvaluatedTransitionLayer,
-    _frame: EvaluatedFrame,
-    _params: ViewportDrawParams,
-    _slot_opacity: f32,
-    _srgb_flag: f32,
+    frame: EvaluatedFrame,
+    params: ViewportDrawParams,
+    slot_opacity: f32,
+    srgb_flag: f32,
     skip_unimplemented: bool,
 ) needs { Wgpu, Memory, WgpuCallbacks, std.Unsafe } fails { RenderError } {
     if skip_unimplemented { return }
-    fail RenderError.MissingPreparedShaderEffect { key: "transition[${layer.transition_id}]" }
+    let .Some(prep) = s.prepared_transitions.get_view(layer_idx) else {
+        fail RenderError.MissingPreparedShaderEffect { key: "transition[${layer.transition_id}]" }
+    }
+    let shader_hash = prep.shader_hash.clone()
+    let uniform_params = prep.uniform_params
+    let progress = prep.progress
+    let tr_bg = prep.bind_group
+
+    let corners = compute_canvas_quad_ndc(frame.canvas_width, frame.canvas_height, params)
+    let time_secs = (frame.time.to_f64() / TICKS_PER_SECOND_F64).to_f32()
+    let v_off = gpu.write_layer_uniform(queue, corners, [1.0, 1.0, 1.0, 1.0], [slot_opacity, srgb_flag, 0.0, 0.0])
+    let e_off = s.write_effect_uniform(
+        queue,
+        [std.f32.clamp(progress, 0.0, 1.0), slot_opacity, srgb_flag, time_secs],
+        [params.size[0].to_f32(), params.size[1].to_f32(), frame.canvas_width.to_f32(), frame.canvas_height.to_f32()],
+        uniform_params,
+    )
+
+    let pkey = runtime_pipeline_key(shader_hash, .Transition, params.format)
+    let .Some(pipeline) = s.runtime_pipelines.lookup(pkey) else {
+        fail RenderError.MissingPreparedShaderEffect { key: "transition_pipeline[${layer.transition_id}]" }
+    }
+    let v_offs: [u32; 1] = [v_off]
+    let e_offs: [u32; 1] = [e_off]
+    Wgpu.set_pipeline(pass, pipeline)
+    Wgpu.set_bind_group(pass, 0u32, s.effect_uniform_bind_group, 1u64, e_offs)
+    Wgpu.set_bind_group_static(pass, 1u32, tr_bg, 0u64, 0u64)
+    Wgpu.set_bind_group(pass, 2u32, gpu.uniform_bind_group, 1u64, v_offs)
+    Wgpu.draw(pass, 6u32, 1u32, 0u32, 0u32)
 }

@@ -1,0 +1,382 @@
+/// Unit and integration tests for Phase 2 R6 built-in filters and transitions:
+/// - All 6 built-in WGSL texts (4 current + 2 legacy v0.2.0/v0.3.0) match `zonda.data` digests
+///   and render distinctly and deterministically.
+/// - Security gate (#209): untrusted WGSL (including 20,000 nested brackets), forged `sha256` /
+///   `shader_id`, `AssetFile` shaders, and kind mismatches are rejected before wgpu compilation.
+/// - Runtime pipeline cache (`cached_runtime_pipeline_count`, `runtime_pipeline_cached_for`),
+///   `release_gpu()`, and `image_files_changed` on nested Filtered/Transition image sources.
+/// - Filtered YUV420p video and chained filters.
+namespace render
+
+priv fn px_at(img: RgbaImageBuffer, x: u32, y: u32) -> [u8; 4] {
+    let idx = (y.to_u64() * img.width.to_u64() + x.to_u64()) * 4u64
+    [img.pixels[idx], img.pixels[idx + 1u64], img.pixels[idx + 2u64], img.pixels[idx + 3u64]]
+}
+
+priv fn make_solid_rgba(w: u32, h: u32, c: [u8; 4]) -> Vec<u8> {
+    let n = w.to_u64() * h.to_u64()
+    let out: Vec<u8> = Vec.with_capacity(n * 4u64)
+    let i: u64 = 0u64
+    while i < n {
+        out.push(c[0]); out.push(c[1]); out.push(c[2]); out.push(c[3])
+        i += 1u64
+    }
+    out
+}
+
+priv fn make_solid_png_bytes(w: u32, h: u32, c: [u8; 4]) -> Vec<u8> fails { RenderError } {
+    let buf = RgbaImageBuffer.new(w, h, make_solid_rgba(w, h, c))?
+    encode_png_bytes(buf)?
+}
+
+fn rm_tree(path: str) needs { std.sys.Fs } {
+    if (try std.sys.Fs.list(path)) is .Ok(entries) {
+        for entry in entries {
+            rm_tree(std.path.join(path, entry.name))
+        }
+    }
+    let _ = try std.sys.Fs.remove(path)
+}
+
+fn temp_test_dir(tag: str) -> str needs { std.sys.Fs, std.sys.Env } fails { std.sys.IoError } {
+    let base = match std.sys.Env.var("ZONDA_BLOOD_CACHE") {
+        .Some(v) => std.path.join(v, "tmp"),
+        .None => "/tmp",
+    }
+    let dir = std.path.join(base, "zonda-r6-test-${tag}")
+    rm_tree(dir)
+    std.sys.Fs.make_dir_all(dir)?
+    dir
+}
+
+test "all six built-in effects exist in zonda.data with exact expected SHA-256 digests" {
+    let all = zonda.data.builtin_effects()
+    assert all.len() == 6u64
+
+    let variants: [BuiltinEffect; 6] = [
+        .ColorGrade,
+        .Vignette,
+        .Crossfade,
+        .WipeHorizontal,
+        .CrossfadeLegacy020,
+        .WipeHorizontalLegacy020,
+    ]
+    let i: u64 = 0u64
+    while i < 6u64 {
+        let eff = variants[i]
+        let wgsl = eff.wgsl()?
+        let computed = sha256_str(wgsl)
+        assert computed == eff.sha256()
+        assert BuiltinEffect.from_digest(computed, eff.kind()) == .Some(eff)
+        // Wrong ShaderKind must never match.
+        let wrong_kind: ShaderKind = match eff.kind() { .Filter => .Transition, .Transition => .Filter }
+        assert BuiltinEffect.from_digest(computed, wrong_kind) == .None
+        i += 1u64
+    }
+}
+
+test "security gate (#209) rejects hostile 20000-nested-bracket WGSL, forged metadata, and AssetFile without reaching wgpu" {
+    // 1. 20,000 nested brackets that would crash wgpu-native if ever passed to shader compiler.
+    let hostile = ""
+    let i: u64 = 0u64
+    while i < 20000u64 { hostile = "${hostile}("; i += 1u64 }
+    let j: u64 = 0u64
+    while j < 20000u64 { hostile = "${hostile})"; j += 1u64 }
+
+    let hostile_pass = EvaluatedShaderPass {
+        binding_id: "fx-hostile",
+        shader_id: "color-grade",
+        kind: .Filter,
+        source: .UnverifiedInline { wgsl: hostile.clone() },
+        expected_sha256: .None,
+        uniform_params: zero_effect_params(),
+    }
+    let r1 = try resolve_shader_pass(hostile_pass)
+    assert r1 is .Err(RenderError.UnsupportedBuiltinEffect { .. })
+
+    // 2. Forged expected_sha256 claiming to be built-in color-grade with custom WGSL body.
+    let forged_pass = EvaluatedShaderPass {
+        binding_id: "fx-forged",
+        shader_id: "color-grade",
+        kind: .Filter,
+        source: .UnverifiedInline { wgsl: "@fragment fn fs_filter(@location(0) uv: vec2<f32>) -> @location(0) vec4<f32> { return vec4<f32>(1.0); }" },
+        expected_sha256: .Some(BUILTIN_COLOR_GRADE_SHA256),
+        uniform_params: zero_effect_params(),
+    }
+    let r2 = try resolve_shader_pass(forged_pass)
+    assert r2 is .Err(RenderError.ShaderHashMismatch { .. })
+
+    // 3. AssetFile shaders are NEVER built-in and always rejected.
+    let file_pass = EvaluatedShaderPass {
+        binding_id: "fx-file",
+        shader_id: "color-grade",
+        kind: .Filter,
+        source: .AssetFile { path: "shaders/color_grade.wgsl" },
+        expected_sha256: .Some(BUILTIN_COLOR_GRADE_SHA256),
+        uniform_params: zero_effect_params(),
+    }
+    let r3 = try resolve_shader_pass(file_pass)
+    assert r3 is .Err(RenderError.UnsupportedBuiltinEffect { .. })
+
+    // 4. Kind mismatch on BuiltinEffect is rejected.
+    let mismatch_pass = EvaluatedShaderPass {
+        binding_id: "fx-kind",
+        shader_id: "color-grade",
+        kind: .Transition,
+        source: .Builtin(.ColorGrade),
+        expected_sha256: .None,
+        uniform_params: zero_effect_params(),
+    }
+    let r4 = try resolve_shader_pass(mismatch_pass)
+    assert r4 is .Err(RenderError.InvalidShaderSyntax { .. })
+}
+
+test "all six built-in shaders compile and render, with legacy 0.2.0 transitions drawn as-is" {
+    provide { Wgpu, Memory, WgpuCallbacks, std.Unsafe, std.sys.FsSys, std.sys.SystemFs, std.sys.SystemStdio, std.sys.SystemEnv } {
+        let dir = temp_test_dir("six-builtins")?
+        let assets = std.path.join(dir, "assets")
+        std.sys.Fs.make_dir_all(assets)?
+        std.sys.Fs.write(std.path.join(assets, "red.png"), make_solid_png_bytes(64u32, 64u32, [220u8, 40u8, 40u8, 255u8])?)?
+        std.sys.Fs.write(std.path.join(assets, "blue_clear.png"), make_solid_png_bytes(64u32, 64u32, [0u8, 0u8, 0u8, 0u8])?)?
+        std.sys.Fs.write(std.path.join(assets, "green.png"), make_solid_png_bytes(64u32, 64u32, [40u8, 220u8, 60u8, 255u8])?)?
+
+        let gpu = OffscreenGpu.new()?
+        let renderer = SceneRenderer.new()
+
+        let red_src = EvaluatedVisualSource.Image(EvaluatedImageLayer {
+            layer_id: "red", media_id: "red", asset_path: "assets/red.png",
+            source_width: 64u32, source_height: 64u32,
+            transform: Transform2D { x: 32.0, y: 32.0, scale_x: 1.0, scale_y: 1.0, rotation_deg: 0.0 },
+            opacity: 1.0,
+        })
+        let clear_src = EvaluatedVisualSource.Image(EvaluatedImageLayer {
+            layer_id: "clear", media_id: "clear", asset_path: "assets/blue_clear.png",
+            source_width: 64u32, source_height: 64u32,
+            transform: Transform2D { x: 32.0, y: 32.0, scale_x: 1.0, scale_y: 1.0, rotation_deg: 0.0 },
+            opacity: 1.0,
+        })
+
+        // 1. Color grade filter: brightness +0.2, contrast 1.0, saturation 1.0, tint_strength 0.0
+        let cg_params: [[f32; 4]; 4] = [
+            [1.0, 1.0, 1.0, 1.0],
+            [0.2, 1.0, 1.0, 0.0],
+            [0.0, 0.0, 0.0, 0.0],
+            [0.0, 0.0, 0.0, 0.0],
+        ]
+        let f_cg = EvaluatedFrame {
+            time: 0, composition_id: "c", page_id: .None,
+            canvas_width: 64u32, canvas_height: 64u32, output_width: 64u32, output_height: 64u32,
+            background: ColorRgba.from_u8(0u8, 0u8, 0u8, 255u8),
+            layers: [.Filtered(EvaluatedFilteredLayer {
+                source: .Some(clone_visual_source(red_src)),
+                filters: [EvaluatedShaderPass.builtin("b1", "color-grade", .ColorGrade, cg_params)],
+            })],
+        }
+        let img_cg = gpu.render_frame_rgba(mut renderer, dir, f_cg)?
+        let p_cg = px_at(img_cg, 32u32, 32u32)
+        // Brightened red: 220 + 51 = 255 (clamped), g: 40 + 51 = 91
+        assert p_cg[0] == 255u8
+        assert p_cg[1] >= 88u8 && p_cg[1] <= 94u8
+        assert renderer.runtime_pipeline_cached_for(BUILTIN_COLOR_GRADE_SHA256, .Filter, FORMAT_BGRA8_UNORM)
+
+        // 2. Vignette filter: strength 1.0, radius 0.2, softness 0.2, color black -> corners darkened, center preserved
+        let vig_params: [[f32; 4]; 4] = [
+            [1.0, 0.2, 0.2, 0.0],
+            [0.0, 0.0, 0.0, 1.0],
+            [0.0, 0.0, 0.0, 0.0],
+            [0.0, 0.0, 0.0, 0.0],
+        ]
+        let f_vig = EvaluatedFrame {
+            time: 0, composition_id: "c", page_id: .None,
+            canvas_width: 64u32, canvas_height: 64u32, output_width: 64u32, output_height: 64u32,
+            background: ColorRgba.from_u8(0u8, 0u8, 0u8, 255u8),
+            layers: [.Filtered(EvaluatedFilteredLayer {
+                source: .Some(clone_visual_source(red_src)),
+                filters: [EvaluatedShaderPass.builtin("b2", "vignette", .Vignette, vig_params)],
+            })],
+        }
+        let img_vig = gpu.render_frame_rgba(mut renderer, dir, f_vig)?
+        assert px_at(img_vig, 32u32, 32u32)[0] >= 215u8
+        assert px_at(img_vig, 0u32, 0u32)[0] <= 5u8
+        assert renderer.runtime_pipeline_cached_for(BUILTIN_VIGNETTE_SHA256, .Filter, FORMAT_BGRA8_UNORM)
+
+        // 3 & 5. Current Crossfade vs Legacy 0.2.0 Crossfade between opaque red and transparent clear at 50%:
+        // Current crossfade weights RGB by alpha (keeps pure red at 50% alpha -> over white = pink [237, 147, 147]).
+        // Legacy 0.2.0 crossfade mixes raw RGB (mixes red with black [0,0,0] -> darker [182, 137, 137]).
+        let white_bg = ColorRgba.from_u8(255u8, 255u8, 255u8, 255u8)
+        let f_cf_cur = EvaluatedFrame {
+            time: 0, composition_id: "c", page_id: .None,
+            canvas_width: 64u32, canvas_height: 64u32, output_width: 64u32, output_height: 64u32,
+            background: white_bg,
+            layers: [.Transition(EvaluatedTransitionLayer {
+                transition_id: "cf-cur",
+                from: .Some(EvaluatedTransitionInput { source: clone_visual_source(red_src), filters: [] }),
+                to: .Some(EvaluatedTransitionInput { source: clone_visual_source(clear_src), filters: [] }),
+                shader: .Some(EvaluatedShaderPass.builtin("t1", "crossfade", .Crossfade, zero_effect_params())),
+                progress: 0.5,
+            })],
+        }
+        let f_cf_leg = EvaluatedFrame {
+            time: 0, composition_id: "c", page_id: .None,
+            canvas_width: 64u32, canvas_height: 64u32, output_width: 64u32, output_height: 64u32,
+            background: white_bg,
+            layers: [.Transition(EvaluatedTransitionLayer {
+                transition_id: "cf-leg",
+                from: .Some(EvaluatedTransitionInput { source: clone_visual_source(red_src), filters: [] }),
+                to: .Some(EvaluatedTransitionInput { source: clone_visual_source(clear_src), filters: [] }),
+                shader: .Some(EvaluatedShaderPass.builtin("t2", "crossfade", .CrossfadeLegacy020, zero_effect_params())),
+                progress: 0.5,
+            })],
+        }
+        let img_cf_cur = gpu.render_frame_rgba(mut renderer, dir, f_cf_cur)?
+        let img_cf_leg = gpu.render_frame_rgba(mut renderer, dir, f_cf_leg)?
+        let p_cf_cur = px_at(img_cf_cur, 32u32, 32u32)
+        let p_cf_leg = px_at(img_cf_leg, 32u32, 32u32)
+        // Current crossfade must be much brighter in red than legacy 0.2.0 (238 vs 183).
+        assert p_cf_cur[0] >= 234u8 && p_cf_cur[0] <= 241u8
+        assert p_cf_leg[0] >= 179u8 && p_cf_leg[0] <= 187u8
+        assert renderer.runtime_pipeline_cached_for(BUILTIN_CROSSFADE_SHA256, .Transition, FORMAT_BGRA8_UNORM)
+        assert renderer.runtime_pipeline_cached_for(BUILTIN_CROSSFADE_LEGACY_020_SHA256, .Transition, FORMAT_BGRA8_UNORM)
+
+        // 4 & 6. Current Wipe vs Legacy 0.2.0 Wipe with softness=0.25 at progress=0.5 (x=32 has mask=0.5)
+        let wipe_params: [[f32; 4]; 4] = [
+            [0.25, 0.0, 0.0, 0.0],
+            [0.0, 0.0, 0.0, 0.0],
+            [0.0, 0.0, 0.0, 0.0],
+            [0.0, 0.0, 0.0, 0.0],
+        ]
+        let f_w_cur = EvaluatedFrame {
+            time: 0, composition_id: "c", page_id: .None,
+            canvas_width: 64u32, canvas_height: 64u32, output_width: 64u32, output_height: 64u32,
+            background: white_bg,
+            layers: [.Transition(EvaluatedTransitionLayer {
+                transition_id: "w-cur",
+                from: .Some(EvaluatedTransitionInput { source: clone_visual_source(red_src), filters: [] }),
+                to: .Some(EvaluatedTransitionInput { source: clone_visual_source(clear_src), filters: [] }),
+                shader: .Some(EvaluatedShaderPass.builtin("t3", "wipe-horizontal", .WipeHorizontal, wipe_params)),
+                progress: 0.5,
+            })],
+        }
+        let f_w_leg = EvaluatedFrame {
+            time: 0, composition_id: "c", page_id: .None,
+            canvas_width: 64u32, canvas_height: 64u32, output_width: 64u32, output_height: 64u32,
+            background: white_bg,
+            layers: [.Transition(EvaluatedTransitionLayer {
+                transition_id: "w-leg",
+                from: .Some(EvaluatedTransitionInput { source: clone_visual_source(red_src), filters: [] }),
+                to: .Some(EvaluatedTransitionInput { source: clone_visual_source(clear_src), filters: [] }),
+                shader: .Some(EvaluatedShaderPass.builtin("t4", "wipe-horizontal", .WipeHorizontalLegacy020, wipe_params)),
+                progress: 0.5,
+            })],
+        }
+        let img_w_cur = gpu.render_frame_rgba(mut renderer, dir, f_w_cur)?
+        let img_w_leg = gpu.render_frame_rgba(mut renderer, dir, f_w_leg)?
+        let p_w_cur = px_at(img_w_cur, 32u32, 32u32)
+        let p_w_leg = px_at(img_w_leg, 32u32, 32u32)
+        assert p_w_cur[0] > p_w_leg[0] + 30u8
+        assert renderer.runtime_pipeline_cached_for(BUILTIN_WIPE_HORIZONTAL_SHA256, .Transition, FORMAT_BGRA8_UNORM)
+        assert renderer.runtime_pipeline_cached_for(BUILTIN_WIPE_HORIZONTAL_LEGACY_020_SHA256, .Transition, FORMAT_BGRA8_UNORM)
+        assert renderer.cached_runtime_pipeline_count() == 6u64
+
+        // release_gpu must clear all runtime pipelines cleanly.
+        renderer.release_gpu()
+        assert renderer.cached_runtime_pipeline_count() == 0u64
+
+        gpu.close()
+        rm_tree(dir)
+    }
+}
+
+test "image_files_changed detects edits on image nested inside Filtered and Transition layers" {
+    provide { Wgpu, Memory, WgpuCallbacks, std.Unsafe, std.sys.FsSys, std.sys.SystemFs, std.sys.SystemStdio, std.sys.SystemEnv } {
+        let dir = temp_test_dir("img-refresh-nested")?
+        let assets = std.path.join(dir, "assets")
+        std.sys.Fs.make_dir_all(assets)?
+        let img_path = std.path.join(assets, "pic.png")
+        std.sys.Fs.write(img_path, make_solid_png_bytes(32u32, 32u32, [200u8, 40u8, 40u8, 255u8])?)?
+
+        let gpu = OffscreenGpu.new()?
+        let renderer = SceneRenderer.new()
+        let img_src = EvaluatedVisualSource.Image(EvaluatedImageLayer {
+            layer_id: "l1", media_id: "m1", asset_path: "assets/pic.png",
+            source_width: 32u32, source_height: 32u32,
+            transform: Transform2D { x: 16.0, y: 16.0, scale_x: 1.0, scale_y: 1.0, rotation_deg: 0.0 },
+            opacity: 1.0,
+        })
+        let frame = EvaluatedFrame {
+            time: 0, composition_id: "c", page_id: .None,
+            canvas_width: 32u32, canvas_height: 32u32, output_width: 32u32, output_height: 32u32,
+            background: ColorRgba.from_u8(0u8, 0u8, 0u8, 255u8),
+            layers: [.Filtered(EvaluatedFilteredLayer {
+                source: .Some(clone_visual_source(img_src)),
+                filters: [EvaluatedShaderPass.builtin("b", "color-grade", .ColorGrade, [
+                    [1.0, 1.0, 1.0, 1.0], [0.0, 1.0, 1.0, 0.0], [0.0, 0.0, 0.0, 0.0], [0.0, 0.0, 0.0, 0.0],
+                ])],
+            })],
+        }
+        let _ = gpu.render_frame_rgba(mut renderer, dir, frame)?
+        assert !renderer.image_files_changed(frame.layers)
+
+        // Replace image with a differently sized PNG so FileStamp definitely changes.
+        let new_png = make_solid_png_bytes(48u32, 32u32, [40u8, 200u8, 40u8, 255u8])?
+        std.sys.Fs.write_atomic(img_path, new_png.view_of())?
+        assert renderer.image_files_changed(frame.layers)
+
+        renderer.release_gpu()
+        gpu.close()
+        rm_tree(dir)
+    }
+}
+
+test "filtered YUV420p video applies built-in color-grade shader cleanly" {
+    provide { Wgpu, Memory, WgpuCallbacks, std.Unsafe, std.sys.FsSys, std.sys.SystemFs, std.sys.SystemStdio, std.sys.SystemEnv } {
+        let gpu = OffscreenGpu.new()?
+        let renderer = SceneRenderer.new()
+        let _ = renderer.ensure_device(gpu.device_key(), gpu.device())
+
+        // Neutral gray YUV420p (Y=126, U=128, V=128 in limited range -> ~127 gray)
+        let w = 64u32
+        let h = 64u32
+        let yuv = Yuv420pPlaneData {
+            width: w, height: h,
+            y_plane: Vec.filled(w.to_u64() * h.to_u64(), 126u8),
+            u_plane: Vec.filled(32u64 * 32u64, 128u8),
+            v_plane: Vec.filled(32u64 * 32u64, 128u8),
+            y_stride: w, uv_stride: 32u32,
+            color_space: .Bt709, color_range: .Limited,
+        }
+        renderer.upload_yuv420p(gpu.queue(), yuv_layer_cache_key("vtrack", "vclip"), yuv)?
+
+        let vid_src = EvaluatedVisualSource.Video(EvaluatedVideoLayer {
+            track_id: "vtrack", clip_id: "vclip", media_id: "vmed",
+            storage: .CopiedAsset, asset_path: "assets/clip.mp4", source_time: 0,
+            source_width: w, source_height: h,
+            transform: Transform2D { x: 32.0, y: 32.0, scale_x: 1.0, scale_y: 1.0, rotation_deg: 0.0 },
+            opacity: 1.0,
+        })
+        let warm_tint: [[f32; 4]; 4] = [
+            [1.0, 0.5, 0.2, 1.0],
+            [0.0, 1.0, 1.0, 1.0],
+            [0.0, 0.0, 0.0, 0.0],
+            [0.0, 0.0, 0.0, 0.0],
+        ]
+        let frame = EvaluatedFrame {
+            time: 0, composition_id: "c", page_id: .None,
+            canvas_width: w, canvas_height: h, output_width: w, output_height: h,
+            background: ColorRgba.from_u8(0u8, 0u8, 0u8, 255u8),
+            layers: [.Filtered(EvaluatedFilteredLayer {
+                source: .Some(move vid_src),
+                filters: [EvaluatedShaderPass.builtin("fv", "color-grade", .ColorGrade, warm_tint)],
+            })],
+        }
+        let out = gpu.render_frame_rgba(mut renderer, ".", frame)?
+        let p = px_at(out, 32u32, 32u32)
+        // Warm tint on mid-gray: R > G > B and opaque
+        assert p[3] == 255u8
+        assert p[0] > p[1] + 40u8
+        assert p[1] > p[2] + 20u8
+
+        renderer.release_gpu()
+        gpu.close()
+    }
+}
