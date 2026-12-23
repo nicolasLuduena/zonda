@@ -1,0 +1,901 @@
+namespace zonda.acp
+
+// Capability-gated chat attachment encoding into ACP `PromptContentBlock`s.
+// Ported from `crates/zonda-acp/src/attachment.rs`.
+
+/// Maximum byte length of an attachment display name.
+const MAX_ATTACHMENT_NAME_BYTES: u64 = 255
+/// Maximum byte length of an attachment URI.
+pub const MAX_URI_BYTES: u64 = 4096
+/// Estimated JSON envelope overhead for one ACP prompt content block.
+const ATTACHMENT_BLOCK_JSON_OVERHEAD_BYTES: u64 = 96
+
+/// Where a chat attachment originated inside Zonda.
+@derive(Copy, Eq, Hash, Show, std.Json)
+@std.Json(rename_all: "snake_case")
+pub enum AttachmentSourceKind {
+    LocalFile
+    ProjectSmartMedia
+    ProjectCopyDoc
+}
+
+/// Which ACP prompt content block was produced for an attachment.
+@derive(Copy, Eq, Hash, Show, std.Json)
+@std.Json(rename_all: "snake_case")
+pub enum AttachmentBlockKind {
+    Image
+    Audio
+    Resource
+    ResourceLink
+}
+
+/// Persisted metadata for one attachment sent with a chat turn. Never contains base64 data.
+@derive(Eq, Show)
+pub struct ChatAttachmentRecord {
+    pub name: str
+    pub mime_type: str
+    pub size_bytes: u64
+    pub source_kind: AttachmentSourceKind
+    pub block_kind: AttachmentBlockKind
+    pub asset_id: Option<str> = .None
+    pub doc_id: Option<str> = .None
+    pub display_path: Option<str> = .None
+}
+
+/// Outbound ACP prompt content block with exact wire serialization.
+@derive(Eq, Show)
+pub enum PromptContentBlock {
+    Text {
+        text: str
+    }
+    Image {
+        data_base64: str
+        mime_type: str
+        uri: Option<str> = .None
+    }
+    Audio {
+        data_base64: str
+        mime_type: str
+    }
+    Resource {
+        uri: str
+        mime_type: Option<str> = .None
+        text: str
+    }
+    ResourceLink {
+        uri: str
+        name: str
+        mime_type: Option<str> = .None
+        size: Option<u64> = .None
+        description: Option<str> = .None
+    }
+}
+
+pub fn PromptContentBlock.is_text(b: PromptContentBlock) -> bool {
+    b is .Text { .. }
+}
+
+pub fn PromptContentBlock.payload_lower_bound(b: PromptContentBlock) -> u64 {
+    match b {
+        .Text { text } => text.len(),
+        .Image { data_base64, mime_type, uri } => {
+            let uri_len = match uri { .Some(u) => u.len(), .None => 0 }
+            attachment_sat_add(attachment_sat_add(data_base64.len(), mime_type.len()), uri_len)
+        },
+        .Audio { data_base64, mime_type } => attachment_sat_add(data_base64.len(), mime_type.len()),
+        .Resource { uri, mime_type, text } => {
+            let mt_len = match mime_type { .Some(m) => m.len(), .None => 0 }
+            attachment_sat_add(attachment_sat_add(uri.len(), mt_len), text.len())
+        },
+        .ResourceLink { uri, name, mime_type, description, .. } => {
+            let mt_len = match mime_type { .Some(m) => m.len(), .None => 0 }
+            let desc_len = match description { .Some(d) => d.len(), .None => 0 }
+            attachment_sat_add(attachment_sat_add(attachment_sat_add(uri.len(), name.len()), mt_len), desc_len)
+        },
+    }
+}
+
+/// Appends this block's ACP wire JSON to `out`, with object keys sorted like `serde_json`'s
+/// `BTreeMap` serialization of `Value`.
+pub fn PromptContentBlock.push_acp_json(b: PromptContentBlock, mut out: std.bytes.Bytes) {
+    match b {
+        .Text { text } => {
+            out.push_str("{\"text\":")
+            out.push_str(std.json.encode(text))
+            out.push_str(",\"type\":\"text\"}")
+        },
+        .Image { data_base64, mime_type, uri } => {
+            out.push_str("{\"data\":")
+            out.push_str(std.json.encode(data_base64))
+            out.push_str(",\"mimeType\":")
+            out.push_str(std.json.encode(mime_type))
+            out.push_str(",\"type\":\"image\"")
+            if uri is .Some(u) {
+                out.push_str(",\"uri\":")
+                out.push_str(std.json.encode(u))
+            }
+            out.push_byte('}')
+        },
+        .Audio { data_base64, mime_type } => {
+            out.push_str("{\"data\":")
+            out.push_str(std.json.encode(data_base64))
+            out.push_str(",\"mimeType\":")
+            out.push_str(std.json.encode(mime_type))
+            out.push_str(",\"type\":\"audio\"}")
+        },
+        .Resource { uri, mime_type, text } => {
+            out.push_str("{\"resource\":{")
+            let first = true
+            if mime_type is .Some(mt) {
+                out.push_str("\"mimeType\":")
+                out.push_str(std.json.encode(mt))
+                first = false
+            }
+            if !first { out.push_byte(',') }
+            out.push_str("\"text\":")
+            out.push_str(std.json.encode(text))
+            out.push_str(",\"uri\":")
+            out.push_str(std.json.encode(uri))
+            out.push_str("},\"type\":\"resource\"}")
+        },
+        .ResourceLink { uri, name, mime_type, size, description } => {
+            out.push_byte('{')
+            let first = true
+            if description is .Some(d) {
+                out.push_str("\"description\":")
+                out.push_str(std.json.encode(d))
+                first = false
+            }
+            if mime_type is .Some(mt) {
+                if !first { out.push_byte(',') }
+                out.push_str("\"mimeType\":")
+                out.push_str(std.json.encode(mt))
+                first = false
+            }
+            if !first { out.push_byte(',') }
+            out.push_str("\"name\":")
+            out.push_str(std.json.encode(name))
+            if size is .Some(sz) {
+                out.push_str(",\"size\":")
+                out.push_u64(sz)
+            }
+            out.push_str(",\"type\":\"resource_link\",\"uri\":")
+            out.push_str(std.json.encode(uri))
+            out.push_byte('}')
+        },
+    }
+}
+
+pub fn PromptContentBlock.encode_json(b: PromptContentBlock) -> str {
+    let out = std.bytes.Bytes.new()
+    b.push_acp_json(mut out)
+    out.into_str_lossy()
+}
+
+pub fn ChatAttachmentRecord.encode_json(r: ChatAttachmentRecord) -> str {
+    let out = std.bytes.Bytes.new()
+    out.push_str("{\"name\":")
+    out.push_str(std.json.encode(r.name))
+    out.push_str(",\"mime_type\":")
+    out.push_str(std.json.encode(r.mime_type))
+    out.push_str(",\"size_bytes\":")
+    out.push_u64(r.size_bytes)
+    out.push_str(",\"source_kind\":")
+    out.push_str(std.json.encode(r.source_kind))
+    out.push_str(",\"block_kind\":")
+    out.push_str(std.json.encode(r.block_kind))
+    if r.asset_id is .Some(asset_id) {
+        out.push_str(",\"asset_id\":")
+        out.push_str(std.json.encode(asset_id))
+    }
+    if r.doc_id is .Some(doc_id) {
+        out.push_str(",\"doc_id\":")
+        out.push_str(std.json.encode(doc_id))
+    }
+    if r.display_path is .Some(display_path) {
+        out.push_str(",\"display_path\":")
+        out.push_str(std.json.encode(display_path))
+    }
+    out.push_byte('}')
+    out.into_str_lossy()
+}
+
+pub fn ChatAttachmentRecord.from_json_value(v: std.json.Value) -> ChatAttachmentRecord fails { AcpError } {
+    if !v.is_object() {
+        fail AcpError.MalformedJson { class: "json Data", reason: "expected object for ChatAttachmentRecord" }
+    }
+    let .Object { keys, .. } = v else {
+        fail AcpError.MalformedJson { class: "json Data", reason: "expected object for ChatAttachmentRecord" }
+    }
+    attachment_check_known_keys(
+        keys,
+        ["name", "mime_type", "size_bytes", "source_kind", "block_kind", "asset_id", "doc_id", "display_path"],
+    )?
+    let name = attachment_require_str(v, "name")?
+    let mime_type = attachment_require_str(v, "mime_type")?
+    let .Some(size_v) = v.get_view("size_bytes") else {
+        fail AcpError.MalformedJson { class: "json Data", reason: "missing field `size_bytes`" }
+    }
+    let .Some(size_bytes) = size_v.as_u64() else {
+        fail AcpError.MalformedJson { class: "json Data", reason: "expected unsigned integer for `size_bytes`" }
+    }
+    let source_raw = attachment_require_str(v, "source_kind")?
+    let source_kind: AttachmentSourceKind = match source_raw {
+        "local_file" => .LocalFile,
+        "project_smart_media" => .ProjectSmartMedia,
+        "project_copy_doc" => .ProjectCopyDoc,
+        _ => fail AcpError.MalformedJson {
+            class: "json Data",
+            reason: "unknown variant `$source_raw` for `source_kind`",
+        },
+    }
+    let block_raw = attachment_require_str(v, "block_kind")?
+    let block_kind: AttachmentBlockKind = match block_raw {
+        "image" => .Image,
+        "audio" => .Audio,
+        "resource" => .Resource,
+        "resource_link" => .ResourceLink,
+        _ => fail AcpError.MalformedJson {
+            class: "json Data",
+            reason: "unknown variant `$block_raw` for `block_kind`",
+        },
+    }
+    let asset_id = attachment_optional_str(v, "asset_id")?
+    let doc_id = attachment_optional_str(v, "doc_id")?
+    let display_path = attachment_optional_str(v, "display_path")?
+    ChatAttachmentRecord {
+        name,
+        mime_type,
+        size_bytes,
+        source_kind,
+        block_kind,
+        asset_id,
+        doc_id,
+        display_path,
+    }
+}
+
+pub fn ChatAttachmentRecord.decode_json(text: str) -> ChatAttachmentRecord fails { AcpError } {
+    let parsed = try std.json.Value.parse(text)
+    let v = match parsed {
+        .Ok(val) => val,
+        .Err(bad) => fail AcpError.MalformedJson {
+            class: classify_json_error(text, bad),
+            reason: bad.format(),
+        },
+    }
+    ChatAttachmentRecord.from_json_value(v)?
+}
+
+priv fn attachment_require_str(v: std.json.Value, key: str) -> str fails { AcpError } {
+    let .Some(fv) = v.get_view(key) else {
+        fail AcpError.MalformedJson { class: "json Data", reason: "missing field `$key`" }
+    }
+    let .Some(s) = fv.as_str() else {
+        fail AcpError.MalformedJson { class: "json Data", reason: "expected string for `$key`" }
+    }
+    s
+}
+
+priv fn attachment_optional_str(v: std.json.Value, key: str) -> Option<str> fails { AcpError } {
+    match v.get_view(key) {
+        .None => .None,
+        .Some(fv) if fv.is_null() => .None,
+        .Some(fv) => match fv.as_str() {
+            .Some(s) => .Some(s),
+            .None => fail AcpError.MalformedJson { class: "json Data", reason: "expected string for `$key`" },
+        },
+    }
+}
+
+priv fn attachment_check_known_keys(keys: buf<str>, allowed: [str]) fails { AcpError } {
+    let seen: Set<str> = Set.new()
+    for i in 0..keys.len() {
+        let k = keys.get(i)
+        let ok = for j in 0..allowed.len {
+            if k == allowed[j] { break true }
+        } else { false }
+        if !ok {
+            fail AcpError.MalformedJson { class: "json Data", reason: "unknown field `$k`" }
+        }
+        if !seen.insert(k.clone()) {
+            fail AcpError.MalformedJson { class: "json Data", reason: "duplicate field `$k`" }
+        }
+    }
+}
+
+priv fn attachment_sat_add(a: u64, b: u64) -> u64 {
+    a.saturating_add(b)
+}
+
+priv fn attachment_ascii_lower(s: str) -> str {
+    let out = std.bytes.Bytes.with_capacity(s.len())
+    for i in 0..s.len() {
+        let b = s.byte(i)
+        if b >= 65u8 && b <= 90u8 {
+            out.push_byte(b + 32u8)
+        } else {
+            out.push_byte(b)
+        }
+    }
+    out.into_str_lossy()
+}
+
+/// Best-effort MIME type from a path's extension, defaulting to `application/octet-stream`.
+pub fn detect_mime_type(path: str) -> str {
+    let ext_opt = std.path.extension_view_in(std.path.host_flavor(), path)
+    let .Some(ext_v) = ext_opt else { return "application/octet-stream" }
+    let ext = attachment_ascii_lower("$ext_v")
+    match ext {
+        "png" => "image/png",
+        "jpg" | "jpeg" => "image/jpeg",
+        "webp" => "image/webp",
+        "gif" => "image/gif",
+        "bmp" => "image/bmp",
+        "svg" => "image/svg+xml",
+        "wav" => "audio/wav",
+        "mp3" => "audio/mpeg",
+        "m4a" => "audio/mp4",
+        "ogg" | "oga" => "audio/ogg",
+        "flac" => "audio/flac",
+        "aac" => "audio/aac",
+        "mp4" | "m4v" => "video/mp4",
+        "mov" => "video/quicktime",
+        "webm" => "video/webm",
+        "mkv" => "video/x-matroska",
+        "md" | "markdown" => "text/markdown",
+        "txt" | "rs" | "toml" | "yaml" | "yml" => "text/plain",
+        "json" => "application/json",
+        "csv" => "text/csv",
+        "html" | "htm" => "text/html",
+        "css" => "text/css",
+        "xml" => "application/xml",
+        _ => "application/octet-stream",
+    }
+}
+
+priv struct AttachmentWindowsDrive {
+    drive: str
+    rest: str
+}
+
+priv fn attachment_windows_drive_path(text: str) -> Option<AttachmentWindowsDrive> {
+    let n = text.len()
+    if n < 3u64 { return .None }
+    let d = text.byte(0)
+    let is_alpha = (d >= 65u8 && d <= 90u8) || (d >= 97u8 && d <= 122u8)
+    if !is_alpha { return .None }
+    if text.byte(1) != 58u8 { return .None }
+    let sep = text.byte(2)
+    if sep != 92u8 && sep != 47u8 { return .None }
+    .Some(AttachmentWindowsDrive { drive: "${text[0..1]}", rest: "${text[3..n]}" })
+}
+
+priv fn attachment_has_parent_segment(path: str) -> bool {
+    let start: u64 = 0
+    let n = path.len()
+    let i: u64 = 0
+    while i <= n {
+        let at_end = i == n
+        let sep = false
+        if at_end {
+            sep = true
+        } else {
+            let b = path.byte(i)
+            if b == 47u8 || b == 92u8 { sep = true }
+        }
+        if sep {
+            if i - start == 2 && path.byte(start) == 46u8 && path.byte(start + 1) == 46u8 {
+                return true
+            }
+            start = i + 1
+        }
+        i += 1
+    }
+    false
+}
+
+priv fn push_percent_encoded_byte(mut uri: std.bytes.Bytes, byte: u8) {
+    let plain = (byte >= 48u8 && byte <= 57u8)
+        || (byte >= 65u8 && byte <= 90u8)
+        || (byte >= 97u8 && byte <= 122u8)
+        || byte == 45u8
+        || byte == 46u8
+        || byte == 95u8
+        || byte == 126u8
+        || byte == 47u8
+    if plain {
+        uri.push_byte(byte)
+    } else {
+        uri.push_byte(37u8)
+        uri.push_byte(attachment_hex_digit(byte >> 4))
+        uri.push_byte(attachment_hex_digit(byte & 15u8))
+    }
+}
+
+priv fn attachment_hex_digit(nibble: u8) -> u8 {
+    if nibble < 10u8 { 48u8 + nibble } else { 65u8 + (nibble - 10u8) }
+}
+
+/// Converts a path into a percent-encoded `file://` URI, rejecting empty, NUL, oversized, and
+/// traversal paths. Windows drive paths are formatted as RFC 8089 `file:///C:/...` URIs with
+/// forward slashes even when running on non-Windows hosts.
+pub fn path_to_file_uri(path: str) -> str needs { std.sys.Fs } fails { AcpError } {
+    validate_no_traversal(path)?
+    if path.len().saturating_add(7) > MAX_URI_BYTES {
+        fail AcpError.AttachmentRejected {
+            reason: "attachment path exceeds maximum URI length (${MAX_URI_BYTES} bytes)",
+        }
+    }
+    match attachment_windows_drive_path(path) {
+        .Some(d) => {
+            if attachment_has_parent_segment(d.rest) {
+                fail AcpError.PathTraversal { path: path.clone() }
+            }
+            let uri = std.bytes.Bytes.with_capacity(path.len() + 10)
+            uri.push_str("file:///")
+            uri.push_str(d.drive)
+            uri.push_str(":/")
+            let rest_bytes = std.bytes.of_str(d.rest)
+            for i in 0..rest_bytes.len() {
+                let b = rest_bytes[i]
+                let mapped = if b == 92u8 { 47u8 } else { b }
+                push_percent_encoded_byte(mut uri, mapped)
+            }
+            if uri.len() > MAX_URI_BYTES {
+                fail AcpError.AttachmentRejected {
+                    reason: "attachment URI exceeds maximum length (${MAX_URI_BYTES} bytes)",
+                }
+            }
+            return uri.into_str_lossy()
+        },
+        .None => (),
+    }
+    let absolute: str = if path.starts_with("/") {
+        path.clone()
+    } else {
+        let cwd_res = try std.sys.Fs.resolve(".")
+        let cwd = match cwd_res {
+            .Ok(cwd) => cwd,
+            .Err(e) => fail acp_io_error(path, e),
+        }
+        std.path.join(cwd, path)
+    }
+    if absolute.len().saturating_add(7) > MAX_URI_BYTES {
+        fail AcpError.AttachmentRejected {
+            reason: "attachment path exceeds maximum URI length (${MAX_URI_BYTES} bytes)",
+        }
+    }
+    let uri = std.bytes.Bytes.with_capacity(absolute.len() + 8)
+    uri.push_str("file://")
+    let abs_bytes = std.bytes.of_str(absolute)
+    for i in 0..abs_bytes.len() {
+        push_percent_encoded_byte(mut uri, abs_bytes[i])
+    }
+    if uri.len() > MAX_URI_BYTES {
+        fail AcpError.AttachmentRejected {
+            reason: "attachment URI exceeds maximum length (${MAX_URI_BYTES} bytes)",
+        }
+    }
+    uri.into_str_lossy()
+}
+
+priv fn attachment_uri_rejected() -> AcpError {
+    AcpError.AttachmentRejected {
+        reason: "attachment URI must be a bounded, traversal-free file:// URI",
+    }
+}
+
+priv fn validate_uri(uri: str) -> () fails { AcpError } {
+    if uri.is_empty() || uri.len() > MAX_URI_BYTES {
+        fail attachment_uri_rejected()
+    }
+    for ch in uri.chars() {
+        if is_rust_control(ch) || is_rust_whitespace(ch) || is_unsafe_format_char(ch) {
+            fail attachment_uri_rejected()
+        }
+    }
+    if !uri.starts_with("file://") {
+        fail attachment_uri_rejected()
+    }
+    let rest: str = "${uri[7..uri.len()]}"
+    if !rest.starts_with("/") {
+        fail attachment_uri_rejected()
+    }
+    let decoded = percent_decode_path(rest)
+    let .Some(decoded_path) = decoded else { fail attachment_uri_rejected() }
+    for segment in decoded_path.split("/") {
+        if segment == ".." {
+            fail attachment_uri_rejected()
+        }
+    }
+}
+
+priv fn percent_decode_path(raw: str) -> Option<str> {
+    let raw_bytes = std.bytes.of_str(raw)
+    let n = raw_bytes.len()
+    let decoded = std.bytes.Bytes.with_capacity(n)
+    let index: u64 = 0
+    while index < n {
+        let byte = raw_bytes[index]
+        if byte == 37u8 {
+            if index.saturating_add(2) >= n { return .None }
+            let hi_opt = attachment_hex_value(raw_bytes[index + 1])
+            let .Some(hi) = hi_opt else { return .None }
+            let lo_opt = attachment_hex_value(raw_bytes[index + 2])
+            let .Some(lo) = lo_opt else { return .None }
+            let value = (hi << 4) | lo
+            if value == 0u8 || value == 47u8 || value == 92u8 { return .None }
+            decoded.push_byte(value)
+            index += 3
+        } else {
+            decoded.push_byte(byte)
+            index += 1
+        }
+    }
+    let text_opt = try decoded.into_str()
+    let .Ok(text) = text_opt else { return .None }
+    if text.contains("\\") { return .None }
+    .Some(text)
+}
+
+priv fn attachment_hex_value(byte: u8) -> Option<u8> {
+    if byte >= 48u8 && byte <= 57u8 {
+        .Some(byte - 48u8)
+    } else if byte >= 97u8 && byte <= 102u8 {
+        .Some(byte - 97u8 + 10u8)
+    } else if byte >= 65u8 && byte <= 70u8 {
+        .Some(byte - 65u8 + 10u8)
+    } else {
+        .None
+    }
+}
+
+priv fn is_textual_mime(mime_type: str) -> bool {
+    mime_type.starts_with("text/")
+        || mime_type == "application/json"
+        || mime_type == "application/xml"
+        || mime_type == "application/javascript"
+}
+
+priv fn encoded_base64_len(size_bytes: u64) -> u64 {
+    (size_bytes.saturating_add(2) / 3u64).saturating_mul(4u64)
+}
+
+priv fn json_string_len(raw: str) -> u64 {
+    std.json.encode(raw).len()
+}
+
+priv fn attachment_base_name(path: str) -> str {
+    let name_opt = std.path.file_name_view(path)
+    let .Some(name_v) = name_opt else { return "attachment" }
+    let bounded = bounded_text("$name_v", MAX_ATTACHMENT_NAME_BYTES)
+    if bounded.is_empty() { "attachment" } else { bounded }
+}
+
+/// Estimates the ACP JSON wire size in bytes of a filesystem attachment without reading it.
+pub fn estimate_file_attachment_wire_bytes(
+    path: str,
+    size_bytes: u64,
+    caps: PromptCapabilities,
+) -> u64 needs { std.sys.Fs } fails { AcpError } {
+    let mime_type = detect_mime_type(path)
+    let name = attachment_base_name(path)
+    let uri = path_to_file_uri(path)?
+    let overhead = ATTACHMENT_BLOCK_JSON_OVERHEAD_BYTES
+    if mime_type.starts_with("image/")
+        && caps.image
+        && size_bytes <= MAX_IMAGE_ATTACHMENT_BYTES
+    {
+        encoded_base64_len(size_bytes)
+            .saturating_add(json_string_len(mime_type))
+            .saturating_add(json_string_len(uri))
+            .saturating_add(overhead)
+    } else if mime_type.starts_with("audio/")
+        && caps.audio
+        && size_bytes <= MAX_AUDIO_ATTACHMENT_BYTES
+    {
+        encoded_base64_len(size_bytes)
+            .saturating_add(json_string_len(mime_type))
+            .saturating_add(overhead)
+    } else if is_textual_mime(mime_type)
+        && caps.embedded_context
+        && size_bytes <= MAX_TEXT_ATTACHMENT_BYTES
+    {
+        size_bytes
+            .saturating_add(json_string_len(mime_type))
+            .saturating_add(json_string_len(uri))
+            .saturating_add(overhead)
+    } else {
+        json_string_len(uri)
+            .saturating_add(json_string_len(name))
+            .saturating_add(json_string_len(mime_type))
+            .saturating_add(24)
+            .saturating_add(overhead)
+    }
+}
+
+/// Estimates the ACP JSON wire size in bytes of an in-memory text attachment.
+pub fn estimate_text_attachment_wire_bytes(
+    name: str,
+    uri: str,
+    mime_type: str,
+    text_bytes: u64,
+    caps: PromptCapabilities,
+) -> u64 fails { AcpError } {
+    validate_uri(uri)?
+    let bounded_name = bounded_text(name, MAX_ATTACHMENT_NAME_BYTES)
+    let display_name = if bounded_name.is_empty() { "attachment" } else { bounded_name }
+    let bounded_mime = bounded_text(mime_type, MAX_CONFIG_ID_BYTES)
+    let mime = if bounded_mime.is_empty() { detect_mime_type(display_name) } else { bounded_mime }
+    let overhead = ATTACHMENT_BLOCK_JSON_OVERHEAD_BYTES
+    if caps.embedded_context && text_bytes <= MAX_TEXT_ATTACHMENT_BYTES {
+        json_string_len(uri)
+            .saturating_add(json_string_len(mime))
+            .saturating_add(text_bytes)
+            .saturating_add(overhead)
+    } else {
+        json_string_len(uri)
+            .saturating_add(json_string_len(display_name))
+            .saturating_add(json_string_len(mime))
+            .saturating_add(24)
+            .saturating_add(overhead)
+    }
+}
+
+priv fn read_bounded(
+    fd: std.os.Fd,
+    path: str,
+    limit: u64,
+) -> Option<Vec<u8>> needs { std.sys.Fs } fails { AcpError } {
+    let buf = std.bytes.Bytes.new()
+    let cap = limit.saturating_add(1)
+    let got_res = try std.sys.Fs.read_at(fd, 0, cap, mut buf)
+    let got = match got_res {
+        .Ok(n) => n,
+        .Err(e) => fail acp_io_error(path, e),
+    }
+    if got > limit || buf.len() > limit {
+        .None
+    } else {
+        .Some(std.bytes.Bytes.into_vec(move buf))
+    }
+}
+
+pub fn base64_encode(bytes: [u8]) -> str {
+    let out = std.bytes.Bytes.with_capacity((bytes.len() + 2) / 3u64 * 4u64)
+    let i: u64 = 0
+    let n = bytes.len()
+    while i + 3u64 <= n {
+        let b0 = bytes[i]
+        let b1 = bytes[i + 1u64]
+        let b2 = bytes[i + 2u64]
+        out.push_byte(attachment_b64_char(b0 >> 2))
+        out.push_byte(attachment_b64_char(((b0 & 3u8) << 4) | (b1 >> 4)))
+        out.push_byte(attachment_b64_char(((b1 & 15u8) << 2) | (b2 >> 6)))
+        out.push_byte(attachment_b64_char(b2 & 63u8))
+        i += 3
+    }
+    let remaining = n - i
+    if remaining == 1u64 {
+        let b0 = bytes[i]
+        out.push_byte(attachment_b64_char(b0 >> 2))
+        out.push_byte(attachment_b64_char((b0 & 3u8) << 4))
+        out.push_byte(61u8)
+        out.push_byte(61u8)
+    } else if remaining == 2u64 {
+        let b0 = bytes[i]
+        let b1 = bytes[i + 1u64]
+        out.push_byte(attachment_b64_char(b0 >> 2))
+        out.push_byte(attachment_b64_char(((b0 & 3u8) << 4) | (b1 >> 4)))
+        out.push_byte(attachment_b64_char((b1 & 15u8) << 2))
+        out.push_byte(61u8)
+    }
+    out.into_str_lossy()
+}
+
+priv fn attachment_b64_char(index: u8) -> u8 {
+    let i = index & 63u8
+    if i <= 25u8 {
+        65u8 + i
+    } else if i <= 51u8 {
+        97u8 + (i - 26u8)
+    } else if i <= 61u8 {
+        48u8 + (i - 52u8)
+    } else if i == 62u8 {
+        43u8
+    } else {
+        47u8
+    }
+}
+
+priv fn resource_link(uri: str, name: str, mime_type: str, size: u64) -> PromptContentBlock {
+    PromptContentBlock.ResourceLink {
+        uri: uri.clone(),
+        name: name.clone(),
+        mime_type: .Some(mime_type.clone()),
+        size: .Some(size),
+        description: .None,
+    }
+}
+
+/// Reads, capability-gates, and encodes a filesystem attachment.
+pub fn encode_attachment_from_path(
+    path: str,
+    source_kind: AttachmentSourceKind,
+    caps: PromptCapabilities,
+    asset_id: Option<str>,
+    display_path: Option<str>,
+) -> (PromptContentBlock, ChatAttachmentRecord) needs { std.sys.Fs } fails { AcpError } {
+    validate_no_traversal(path)?
+
+    let link_meta_res = try std.sys.Fs.stat(path)
+    let link_meta = match link_meta_res {
+        .Ok(meta) => meta,
+        .Err(e) => fail acp_io_error(path, e),
+    }
+    if link_meta.kind is .Symlink {
+        fail AcpError.AttachmentRejected { reason: "attachment paths must not be symlinks" }
+    }
+    if !(link_meta.kind is .File) {
+        fail AcpError.NotAFile { path: path.clone() }
+    }
+
+    let open_res = try std.sys.Fs.open(path, .Read)
+    let fd = match open_res {
+        .Ok(fd) => fd,
+        .Err(e) => fail acp_io_error(path, e),
+    }
+    defer std.sys.Fs.close_quiet(move fd)
+
+    let metadata_res = try std.sys.Fs.stat_fd(fd)
+    let metadata = match metadata_res {
+        .Ok(meta) => meta,
+        .Err(e) => fail acp_io_error(path, e),
+    }
+    if !(metadata.kind is .File) {
+        fail AcpError.NotAFile { path: path.clone() }
+    }
+    let same_identity = if std.os.target() is .Windows {
+        link_meta.len == metadata.len && link_meta.modified == metadata.modified
+    } else {
+        link_meta.dev == metadata.dev && link_meta.inode == metadata.inode && link_meta.inode_hi == metadata.inode_hi
+    }
+    if !same_identity {
+        fail AcpError.AttachmentRejected { reason: "attachment path changed while opening" }
+    }
+
+    let size = metadata.len
+    let mime_type = detect_mime_type(path)
+    let name = attachment_base_name(path)
+    let uri = path_to_file_uri(path)?
+
+    let block_and_kind: (PromptContentBlock, AttachmentBlockKind) = if mime_type.starts_with("image/")
+        && caps.image
+        && size <= MAX_IMAGE_ATTACHMENT_BYTES
+    {
+        let bytes_opt = read_bounded(fd, path, MAX_IMAGE_ATTACHMENT_BYTES)?
+        match bytes_opt {
+            .Some(bytes) => (
+                PromptContentBlock.Image {
+                    data_base64: base64_encode(bytes.view_of()),
+                    mime_type: mime_type.clone(),
+                    uri: .Some(uri.clone()),
+                },
+                AttachmentBlockKind.Image,
+            ),
+            .None => (resource_link(uri, name, mime_type, size), AttachmentBlockKind.ResourceLink),
+        }
+    } else if mime_type.starts_with("audio/")
+        && caps.audio
+        && size <= MAX_AUDIO_ATTACHMENT_BYTES
+    {
+        let bytes_opt = read_bounded(fd, path, MAX_AUDIO_ATTACHMENT_BYTES)?
+        match bytes_opt {
+            .Some(bytes) => (
+                PromptContentBlock.Audio {
+                    data_base64: base64_encode(bytes.view_of()),
+                    mime_type: mime_type.clone(),
+                },
+                AttachmentBlockKind.Audio,
+            ),
+            .None => (resource_link(uri, name, mime_type, size), AttachmentBlockKind.ResourceLink),
+        }
+    } else if is_textual_mime(mime_type)
+        && caps.embedded_context
+        && size <= MAX_TEXT_ATTACHMENT_BYTES
+    {
+        let bytes_opt = read_bounded(fd, path, MAX_TEXT_ATTACHMENT_BYTES)?
+        match bytes_opt {
+            .Some(bytes) => {
+                let text_opt: Option<str> = try {
+                    .Some(std.text.from_utf8(bytes)?)
+                } catch {
+                    std.Malformed { .. } => .None,
+                }
+                match text_opt {
+                    .Some(text) => (
+                        PromptContentBlock.Resource {
+                            uri: uri.clone(),
+                            mime_type: .Some(mime_type.clone()),
+                            text,
+                        },
+                        AttachmentBlockKind.Resource,
+                    ),
+                    .None => (resource_link(uri, name, mime_type, size), AttachmentBlockKind.ResourceLink),
+                }
+            },
+            .None => (resource_link(uri, name, mime_type, size), AttachmentBlockKind.ResourceLink),
+        }
+    } else {
+        (resource_link(uri, name, mime_type, size), AttachmentBlockKind.ResourceLink)
+    }
+    let (block, block_kind) = block_and_kind
+
+    let record = ChatAttachmentRecord {
+        name: attachment_base_name(path),
+        mime_type: detect_mime_type(path),
+        size_bytes: size,
+        source_kind,
+        block_kind,
+        asset_id: asset_id.clone(),
+        doc_id: .None,
+        display_path: display_path.clone(),
+    }
+    (block, record)
+}
+
+/// Capability-gates and encodes an in-memory text attachment (for example a Copy Doc).
+pub fn encode_text_attachment(
+    name: str,
+    uri: str,
+    mime_type: str,
+    text: str,
+    source_kind: AttachmentSourceKind,
+    caps: PromptCapabilities,
+    doc_id: Option<str>,
+    display_path: Option<str>,
+) -> (PromptContentBlock, ChatAttachmentRecord) fails { AcpError } {
+    validate_uri(uri)?
+    let bounded_name = bounded_text(name, MAX_ATTACHMENT_NAME_BYTES)
+    let display_name = if bounded_name.is_empty() { "attachment" } else { bounded_name }
+    let bounded_mime = bounded_text(mime_type, MAX_CONFIG_ID_BYTES)
+    let mime = if bounded_mime.is_empty() { detect_mime_type(display_name) } else { bounded_mime }
+    let size = text.len()
+
+    let block_and_kind: (PromptContentBlock, AttachmentBlockKind) = if caps.embedded_context
+        && text.len() <= MAX_TEXT_ATTACHMENT_BYTES
+    {
+        (
+            PromptContentBlock.Resource {
+                uri: uri.clone(),
+                mime_type: .Some(mime.clone()),
+                text: text.clone(),
+            },
+            AttachmentBlockKind.Resource,
+        )
+    } else {
+        (
+            PromptContentBlock.ResourceLink {
+                uri: uri.clone(),
+                name: display_name.clone(),
+                mime_type: .Some(mime.clone()),
+                size: .Some(size),
+                description: .None,
+            },
+            AttachmentBlockKind.ResourceLink,
+        )
+    }
+    let (block, block_kind) = block_and_kind
+    let record = ChatAttachmentRecord {
+        name: display_name,
+        mime_type: mime,
+        size_bytes: size,
+        source_kind,
+        block_kind,
+        asset_id: .None,
+        doc_id: doc_id.clone(),
+        display_path: display_path.clone(),
+    }
+    (block, record)
+}

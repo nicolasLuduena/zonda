@@ -64,6 +64,112 @@ priv fn run_acp(op: str, a: std.json.Value) -> str fails { Fail } {
             }
             "{\"parsed\":$parsed,\"replaces\":${if replaces { "true" } else { "false" }}}"
         },
+        "acp.profile_validate" => {
+            let kind_raw = text_arg(a, "kind")?
+            let kind_res = try zonda.acp.AgentProfileKind.parse(kind_raw)
+            let kind = match kind_res {
+                .Ok(k) => k,
+                .Err(e) => fail acp_fail(e),
+            }
+            let program = text_arg(a, "program")?
+            let args: Vec<str> = []
+            if a.get_view("args") is .Some(av) {
+                if !av.is_array() { fail missing("args") }
+                for i in 0..av.len() {
+                    let .Some(item) = av.at_view(i) else { continue }
+                    let .Some(s) = item.as_str() else { fail missing("args") }
+                    args.push(s)
+                }
+            }
+            let env: Map<str, str> = Map.new()
+            if a.get_view("env") is .Some(ev) {
+                if !ev.is_object() { fail missing("env") }
+                let .Object { keys, values } = ev else { fail missing("env") }
+                let n = std.num.min<u64>(keys.len(), values.len())
+                for i in 0..n {
+                    let .Some(val_s) = values.get(i).as_str() else { fail missing("env") }
+                    env.insert(keys.get(i).clone(), val_s)
+                }
+            }
+            let limits = zonda.acp.AcpLimits.default()
+            if a.get_view("limits") is .Some(lv) {
+                if !lv.is_object() { fail missing("limits") }
+                if lv.get_view("max_message_bytes") is .Some(v) {
+                    let .Some(n) = v.as_u64() else { fail missing("limits") }
+                    limits.max_message_bytes = n
+                }
+                if lv.get_view("max_outbound_prompt_bytes") is .Some(v) {
+                    let .Some(n) = v.as_u64() else { fail missing("limits") }
+                    limits.max_outbound_prompt_bytes = n
+                }
+                if lv.get_view("max_json_depth") is .Some(v) {
+                    let .Some(n) = v.as_u64() else { fail missing("limits") }
+                    limits.max_json_depth = n
+                }
+                if lv.get_view("shutdown_grace_ms") is .Some(v) {
+                    let .Some(n) = v.as_u64() else { fail missing("limits") }
+                    limits.shutdown_grace_ms = n
+                }
+            }
+            let profile = zonda.acp.AgentProfile {
+                kind,
+                program: program.clone(),
+                args,
+                env,
+                limits,
+            }
+            let res = try profile.validate()
+            match res {
+                .Ok(_) => "null",
+                .Err(e) => fail acp_fail(e),
+            }
+        },
+        "acp.mime_type" => {
+            let path = text_arg(a, "path")?
+            std.json.encode(zonda.acp.detect_mime_type(path))
+        },
+        "acp.attachment_estimate_text" => {
+            let name = text_arg(a, "name")?
+            let uri = text_arg(a, "uri")?
+            let mime_type = text_arg(a, "mime_type")?
+            let text_bytes = acp_u64_arg(a, "text_bytes")?
+            let caps = acp_caps_arg(a)?
+            let res = try zonda.acp.estimate_text_attachment_wire_bytes(name, uri, mime_type, text_bytes, caps)
+            match res {
+                .Ok(est) => "$est",
+                .Err(e) => fail acp_fail(e),
+            }
+        },
+        "acp.attachment_encode_text" => {
+            let name = text_arg(a, "name")?
+            let uri = text_arg(a, "uri")?
+            let mime_type = text_arg(a, "mime_type")?
+            let text = text_arg(a, "text")?
+            let source_raw = text_arg(a, "source_kind")?
+            let source_kind = match source_raw {
+                "local_file" => zonda.acp.AttachmentSourceKind.LocalFile,
+                "project_smart_media" => zonda.acp.AttachmentSourceKind.ProjectSmartMedia,
+                "project_copy_doc" => zonda.acp.AttachmentSourceKind.ProjectCopyDoc,
+                _ => fail missing("source_kind"),
+            }
+            let caps = acp_caps_arg(a)?
+            let doc_id = acp_optional_str_arg(a, "doc_id")?
+            let display_path = acp_optional_str_arg(a, "display_path")?
+            let res = try zonda.acp.encode_text_attachment(
+                name,
+                uri,
+                mime_type,
+                text,
+                source_kind,
+                caps,
+                doc_id,
+                display_path,
+            )
+            match res {
+                .Ok((block, record)) => "{\"block\":${block.encode_json()},\"record\":${acp_sorted_record_json(record)?}}",
+                .Err(e) => fail acp_fail(e),
+            }
+        },
         "acp.json_depth" => {
             let raw = acp_bytes_arg(a)?
             let max_depth: u64 = match a.get_view("max_depth") {
@@ -105,4 +211,44 @@ priv fn acp_fail(e: zonda.acp.AcpError) -> Fail {
         _ => .None,
     }
     Fail.Domain(Problem { kind: e.kind(), message: e.message(), foreign })
+}
+
+priv fn acp_u64_arg(a: std.json.Value, key: str) -> u64 fails { Fail } {
+    let .Some(value) = a.get_view(key) else { fail missing(key) }
+    let .Some(n) = value.as_u64() else { fail missing(key) }
+    n
+}
+
+priv fn acp_bool_field(v: std.json.Value, key: str) -> bool fails { Fail } {
+    let .Some(fv) = v.get_view(key) else { fail missing(key) }
+    let .Some(b) = fv.as_bool() else { fail missing(key) }
+    b
+}
+
+priv fn acp_caps_arg(a: std.json.Value) -> zonda.acp.PromptCapabilities fails { Fail } {
+    let .Some(cv) = a.get_view("caps") else { fail missing("caps") }
+    if !cv.is_object() { fail missing("caps") }
+    let image = acp_bool_field(cv, "image")?
+    let audio = acp_bool_field(cv, "audio")?
+    let embedded_context = acp_bool_field(cv, "embedded_context")?
+    zonda.acp.PromptCapabilities { image, audio, embedded_context }
+}
+
+priv fn acp_optional_str_arg(a: std.json.Value, key: str) -> Option<str> fails { Fail } {
+    match a.get_view(key) {
+        .None => .None,
+        .Some(v) if v.is_null() => .None,
+        .Some(v) => match v.as_str() {
+            .Some(s) => .Some(s),
+            .None => fail missing(key),
+        },
+    }
+}
+
+priv fn acp_sorted_record_json(r: zonda.acp.ChatAttachmentRecord) -> str fails { Fail } {
+    let parsed = try std.json.Value.parse(r.encode_json())
+    match parsed {
+        .Ok(v) => zonda.acp.encode_json_value_canonical(v),
+        .Err(_) => fail missing("record"),
+    }
 }

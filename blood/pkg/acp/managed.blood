@@ -1,0 +1,617 @@
+namespace zonda.acp
+
+/// How long npm may take before the install is abandoned (600 seconds, in nanoseconds).
+pub const AGENT_INSTALL_TIMEOUT_NS: u64 = 600_000_000_000
+
+/// How much of npm's output is kept to explain a failure.
+priv const NPM_OUTPUT_TAIL_BYTES: u64 = 4096
+
+/// The manifest written into the staging folder so npm installs there instead of walking up
+/// to a parent project.
+priv const STAGING_MANIFEST: str = "{\"name\":\"zonda-managed-agent\",\"private\":true}\n"
+
+/// The npm release Zonda installs to reach an agent.
+/// Ported from `crates/zonda-acp/src/managed.rs`.
+@derive(Eq, Show)
+pub struct ManagedAgentPackage {
+    pub npm_package: str
+    pub version: str
+    /// The executable the package provides (under `node_modules/.bin`, or for `@opencode/cli`
+    /// under `node_modules/@opencode/cli-<platform>/bin`).
+    pub bin: str
+    /// Arguments that make the executable speak ACP.
+    pub args: Vec<str>
+}
+
+/// `name@version`, as npm takes it.
+pub fn ManagedAgentPackage.spec(p: ManagedAgentPackage) -> str {
+    "${p.npm_package}@${p.version}"
+}
+
+/// The package Zonda installs for `kind`; `.None` for the mock agent, which ships with Zonda.
+pub fn managed_agent_package(kind: AgentProfileKind) -> Option<ManagedAgentPackage> {
+    match kind {
+        .ClaudeCode => .Some(ManagedAgentPackage {
+            npm_package: "@agentclientprotocol/claude-agent-acp",
+            version: "0.118.1",
+            bin: "claude-agent-acp",
+            args: [],
+        }),
+        .GeminiCli => .Some(ManagedAgentPackage {
+            npm_package: "@google/gemini-cli",
+            version: "0.74.0",
+            bin: "gemini",
+            args: ["--acp"],
+        }),
+        .Codex => .Some(ManagedAgentPackage {
+            npm_package: "@agentclientprotocol/codex-acp",
+            version: "2.16.1",
+            bin: "codex-acp",
+            args: [],
+        }),
+        .OpenCode => .Some(ManagedAgentPackage {
+            npm_package: "@opencode/cli",
+            version: "2.6.4",
+            bin: "opencode",
+            args: ["acp"],
+        }),
+        .Mock => .None,
+    }
+}
+
+priv fn bin_path_for(install_root: str, bin: str, is_windows: bool) -> str {
+    let file = if is_windows { "${bin}.cmd" } else { bin.clone() }
+    std.path.join(std.path.join(std.path.join(install_root, "node_modules"), ".bin"), file)
+}
+
+priv fn cpu_supports_avx2() -> bool needs { std.sys.Fs } {
+    if !(std.os.host_cpu() is .X86_64) { return false }
+    let info_res: Result<str, ()> = try {
+        .Ok(std.sys.Fs.read_text("/proc/cpuinfo")?)
+    } catch {
+        std.sys.IoError { .. } => .Err(()),
+        std.Malformed { .. } => .Err(()),
+    }
+    let info = match info_res {
+        .Ok(text) => text,
+        .Err(_) => return false,
+    }
+    for line in info.lines() {
+        if !line.contains("avx2") { continue }
+        for word in std.text.split_whitespace(line) {
+            if word == "avx2" { return true }
+        }
+    }
+    false
+}
+
+priv fn is_musl_linux() -> bool needs { std.sys.Fs } {
+    if !(std.os.target() is .Linux) { return false }
+    let alpine_res = try std.sys.Fs.exists("/etc/alpine-release")
+    let alpine = match alpine_res {
+        .Ok(found) => found,
+        .Err(_) => false,
+    }
+    if alpine { return true }
+    let listed = try std.sys.Fs.list("/lib")
+    let entries = match listed {
+        .Ok(entries) => entries,
+        .Err(_) => return false,
+    }
+    for entry in entries {
+        if entry.name.starts_with("ld-musl-") && entry.name.ends_with(".so.1") {
+            return true
+        }
+    }
+    false
+}
+
+/// Scoped `@opencode/<pkg>` optional-dependency package names shipped by `@opencode/cli`, ordered
+/// most suitable first.
+priv fn opencode_platform_packages_for(os: str, arch: str, musl: bool, avx2: bool) -> Vec<str> {
+    if os == "linux" {
+        if arch == "x86_64" {
+            if !musl {
+                if avx2 {
+                    return [
+                        "cli-linux-x64",
+                        "cli-linux-x64-baseline",
+                        "cli-linux-x64-musl",
+                        "cli-linux-x64-baseline-musl",
+                    ]
+                }
+                return ["cli-linux-x64-baseline", "cli-linux-x64-baseline-musl"]
+            }
+            if avx2 {
+                return [
+                    "cli-linux-x64-musl",
+                    "cli-linux-x64-baseline-musl",
+                    "cli-linux-x64",
+                    "cli-linux-x64-baseline",
+                ]
+            }
+            return ["cli-linux-x64-baseline-musl", "cli-linux-x64-baseline"]
+        }
+        if arch == "aarch64" {
+            if musl {
+                return ["cli-linux-arm64-musl", "cli-linux-arm64"]
+            }
+            return ["cli-linux-arm64", "cli-linux-arm64-musl"]
+        }
+        return []
+    }
+    if os == "macos" {
+        if arch == "aarch64" {
+            return ["cli-darwin-arm64", "cli-darwin-x64-baseline", "cli-darwin-x64"]
+        }
+        if arch == "x86_64" {
+            if avx2 {
+                return ["cli-darwin-x64", "cli-darwin-x64-baseline"]
+            }
+            return ["cli-darwin-x64-baseline"]
+        }
+        return []
+    }
+    if os == "windows" {
+        if arch == "x86_64" {
+            if avx2 {
+                return ["cli-windows-x64", "cli-windows-x64-baseline"]
+            }
+            return ["cli-windows-x64-baseline"]
+        }
+        if arch == "aarch64" {
+            return ["cli-windows-arm64", "cli-windows-x64-baseline", "cli-windows-x64"]
+        }
+        return []
+    }
+    []
+}
+
+priv fn managed_path_starts_with(path: str, base: str) -> bool {
+    if base == "/" { return path.starts_with("/") }
+    if path == base { return true }
+    if base.ends_with("/") { return path.starts_with(base) }
+    path.starts_with("${base}/")
+}
+
+/// Verifies that `candidate` resolves inside `install_root_canonical`, is a regular file, and
+/// (on Unix) carries execute permission bits.
+priv fn is_contained_executable(install_root_canonical: str, candidate: str) -> bool needs { std.sys.Fs } {
+    let canonical_res = try std.sys.Fs.resolve(candidate)
+    let canonical = match canonical_res {
+        .Ok(path) => path,
+        .Err(_) => return false,
+    }
+    if !managed_path_starts_with(canonical, install_root_canonical) {
+        return false
+    }
+    let metadata_res = try std.sys.Fs.stat(canonical)
+    let metadata = match metadata_res {
+        .Ok(stat) => stat,
+        .Err(_) => return false,
+    }
+    if metadata.kind != .File {
+        return false
+    }
+    if !(std.os.target() is .Windows) {
+        if metadata.mode & 73u16 == 0 {
+            return false
+        }
+    }
+    true
+}
+
+/// Resolves the runnable executable inside `install_root` for `kind` under explicit target
+/// parameters (used directly by cross-platform unit tests).
+priv fn resolve_bin_path_for(
+    install_root: str,
+    kind: AgentProfileKind,
+    package: ManagedAgentPackage,
+    os: str,
+    arch: str,
+    musl: bool,
+    avx2: bool,
+) -> Option<str> needs { std.sys.Fs } {
+    let root_res = try std.sys.Fs.resolve(install_root)
+    let .Ok(install_root_canonical) = root_res else { return .None }
+    let is_windows = os == "windows"
+    if kind is .OpenCode {
+        let exe_name = if is_windows { "${package.bin}.exe" } else { package.bin.clone() }
+        let scope_dir = std.path.join(std.path.join(install_root, "node_modules"), "@opencode")
+        for pkg in opencode_platform_packages_for(os, arch, musl, avx2) {
+            let candidate = std.path.join(std.path.join(std.path.join(scope_dir, pkg), "bin"), exe_name)
+            if is_contained_executable(install_root_canonical, candidate) {
+                return .Some(candidate)
+            }
+        }
+        return .None
+    }
+    let path = bin_path_for(install_root, package.bin, is_windows)
+    if is_contained_executable(install_root_canonical, path) {
+        .Some(path)
+    } else {
+        .None
+    }
+}
+
+/// Resolves the runnable executable inside `install_root` for `kind` on the current host.
+priv fn resolve_bin_path(
+    install_root: str,
+    kind: AgentProfileKind,
+    package: ManagedAgentPackage,
+) -> Option<str> needs { std.sys.Fs } {
+    let os = match std.os.target() {
+        .Linux => "linux",
+        .MacOs => "macos",
+        .Windows => "windows",
+        .Wasm => "wasm",
+    }
+    let arch = match std.os.host_cpu() {
+        .X86_64 => "x86_64",
+        .Aarch64 => "aarch64",
+    }
+    resolve_bin_path_for(install_root, kind, package, os, arch, is_musl_linux(), cpu_supports_avx2())
+}
+
+/// The executable Zonda installed for `kind` at its pinned release, if it is there.
+pub fn managed_agent_program(agents_dir: str, kind: AgentProfileKind) -> Option<str> needs { std.sys.Fs } {
+    let .Some(package) = managed_agent_package(kind) else { return .None }
+    let install_root = std.path.join(std.path.join(agents_dir, kind.as_str()), package.version)
+    resolve_bin_path(install_root, kind, package)
+}
+
+/// Why an agent could not be installed.
+@derive(Eq)
+pub enum AgentInstallError {
+    NotInstallable
+    NpmNotFound
+    Io { path: str, kind: str, reason: str }
+    TimedOut { seconds: u64 }
+    NpmFailed { package: str, detail: str }
+    BinMissing { package: str, bin: str }
+}
+
+/// Exact Rust variant name for harness error reporting.
+pub fn AgentInstallError.kind(e: AgentInstallError) -> str {
+    match e {
+        .NotInstallable => "NotInstallable",
+        .NpmNotFound => "NpmNotFound",
+        .Io { .. } => "Io",
+        .TimedOut { .. } => "TimedOut",
+        .NpmFailed { .. } => "NpmFailed",
+        .BinMissing { .. } => "BinMissing",
+    }
+}
+
+/// Human-readable message matching Rust's `thiserror::Error` `Display` output.
+pub fn AgentInstallError.message(e: AgentInstallError) -> str {
+    match e {
+        .NotInstallable => "this agent is not one Zonda installs",
+        .NpmNotFound => "npm was not found on this machine",
+        .Io { path, reason, .. } => "could not prepare `$path`: $reason",
+        .TimedOut { seconds } => "npm did not finish within $seconds seconds",
+        .NpmFailed { package, detail } => "npm could not install $package: $detail",
+        .BinMissing { package, bin } => "$package was installed but does not provide `$bin`",
+    }
+}
+
+impl std.Show for AgentInstallError {
+    fn show(e: AgentInstallError, mut s: str) {
+        s.push(e.message())
+    }
+}
+
+priv fn managed_io_error(path: str, err: std.sys.IoError) -> AgentInstallError {
+    AgentInstallError.Io {
+        path: path.clone(),
+        kind: acp_io_kind_name(err.kind),
+        reason: err.kind.message(),
+    }
+}
+
+priv fn remove_dir_if_present(dir: str) -> () needs { std.sys.Fs } fails { AgentInstallError } {
+    let lstat_res = try std.sys.Fs.stat(dir)
+    let kind = match lstat_res {
+        .Ok(stat) => stat.kind,
+        .Err(e) => {
+            if e.kind is .NotFound { return () }
+            fail managed_io_error(dir, e)
+        },
+    }
+    if !(kind is .Dir) && !(kind is .Symlink) {
+        fail AgentInstallError.Io {
+            path: dir.clone(),
+            kind: "NotADirectory",
+            reason: "Not a directory",
+        }
+    }
+    let res = try std.sys.Fs.remove_tree(dir)
+    match res {
+        .Ok(_) => (),
+        .Err(e) => {
+            if e.kind is .NotFound { return () }
+            fail managed_io_error(dir, e)
+        },
+    }
+}
+
+priv fn prepare_staging(staging: str) -> () needs { std.sys.Fs } fails { AgentInstallError } {
+    remove_dir_if_present(staging)?
+    let made = try std.sys.Fs.make_dir_all(staging)
+    match made {
+        .Ok(_) => (),
+        .Err(e) => fail managed_io_error(staging, e),
+    }
+    let manifest = std.path.join(staging, "package.json")
+    let wrote = try std.sys.Fs.write(manifest, std.bytes.of_str(STAGING_MANIFEST))
+    match wrote {
+        .Ok(_) => (),
+        .Err(e) => fail managed_io_error(manifest, e),
+    }
+}
+
+/// Moves a finished staging folder to `final_dir`, then drops every other entry of `kind_dir`
+/// (older pinned releases and abandoned staging folders) on a best-effort basis.
+priv fn promote_staging(staging: str, final_dir: str, kind_dir: str) -> () needs { std.sys.Fs } fails { AgentInstallError } {
+    remove_dir_if_present(final_dir)?
+    let renamed = try std.sys.Fs.rename(staging, final_dir)
+    match renamed {
+        .Ok(_) => (),
+        .Err(e) => fail managed_io_error(final_dir, e),
+    }
+    let listed = try std.sys.Fs.list(kind_dir)
+    match listed {
+        .Ok(entries) => {
+            for entry in entries {
+                let path = std.path.join(kind_dir, entry.name)
+                if path != final_dir {
+                    let entry_stat = try std.sys.Fs.stat(path)
+                    if entry_stat is .Ok(stat) && (stat.kind is .Dir || stat.kind is .Symlink) {
+                        let _removed = try std.sys.Fs.remove_tree(path)
+                    }
+                }
+            }
+        },
+        .Err(_) => (),
+    }
+}
+
+/// Formats a Rust `ExitStatus` the way `std::process::ExitStatus`'s `Display` does.
+priv fn exit_status_display(exit: std.sys.Exit) -> str {
+    match exit {
+        .Code { code } => "exit status: $code",
+        .Signal { number } => {
+            let name = match number {
+                1u8 => "SIGHUP",
+                2u8 => "SIGINT",
+                3u8 => "SIGQUIT",
+                4u8 => "SIGILL",
+                5u8 => "SIGTRAP",
+                6u8 => "SIGABRT",
+                7u8 => "SIGBUS",
+                8u8 => "SIGFPE",
+                9u8 => "SIGKILL",
+                10u8 => "SIGUSR1",
+                11u8 => "SIGSEGV",
+                12u8 => "SIGUSR2",
+                13u8 => "SIGPIPE",
+                14u8 => "SIGALRM",
+                15u8 => "SIGTERM",
+                _ => "",
+            }
+            if name.is_empty() {
+                "signal: $number"
+            } else {
+                "signal: $number ($name)"
+            }
+        },
+        .Unknown => "unknown exit status",
+    }
+}
+
+priv fn exit_is_success(exit: std.sys.Exit) -> bool {
+    match exit {
+        .Code { code } => code == 0,
+        _ => false,
+    }
+}
+
+/// Reduces raw npm output to a short single-line excerpt safe to show a person: the last few
+/// non-empty lines, with terminal escape sequences and control characters removed.
+priv fn summarize_install_output(raw: [u8]) -> str {
+    let text = std.text.from_utf8_lossy(raw)
+    let lines: Vec<str> = []
+    for line in text.lines() {
+        let cleaned = strip_install_terminal_noise(line)
+        if !cleaned.is_empty() { lines.push(cleaned) }
+    }
+    let keep_from = if lines.len() > 3 { lines.len() - 3 } else { 0 }
+    let joined: Vec<str> = []
+    for i in keep_from..lines.len() {
+        joined.push(lines[i].clone())
+    }
+    let detail = std.text.join(joined, " · ")
+    let kept = ""
+    let count: u64 = 0
+    for ch in detail.chars() {
+        if count >= 400 { return "${kept}…" }
+        std.text.push_scalar(mut kept, ch)
+        count += 1
+    }
+    detail
+}
+
+/// Drops ANSI escape sequences and control characters from one line and trims it.
+priv fn strip_install_terminal_noise(line: str) -> str {
+    let out = ""
+    let state: u8 = 0
+    for ch in line.chars() {
+        if state == 0u8 {
+            if ch == 0x1Bu32 {
+                state = 1u8
+                continue
+            }
+            if ch == 0x09u32 {
+                out.push(" ")
+            } else if !is_rust_control(ch) {
+                std.text.push_scalar(mut out, ch)
+            }
+            continue
+        }
+        if state == 1u8 {
+            if ch == 0x5Bu32 {
+                state = 2u8
+                continue
+            }
+            state = 0u8
+            if ch == 0x1Bu32 {
+                state = 1u8
+                continue
+            }
+            if ch == 0x09u32 {
+                out.push(" ")
+            } else if !is_rust_control(ch) {
+                std.text.push_scalar(mut out, ch)
+            }
+            continue
+        }
+        if ch >= 0x40u32 && ch <= 0x7Eu32 {
+            state = 0u8
+        }
+    }
+    trim_rust_whitespace(out)
+}
+
+/// Trims Unicode whitespace (`str::trim` in Rust) from both ends.
+priv fn trim_rust_whitespace(s: str) -> str {
+    let total = s.len()
+    let start = total
+    let end: u64 = 0
+    let pos: u64 = 0
+    for ch in s.chars() {
+        let len = utf8_len(ch)
+        if !is_rust_whitespace(ch) {
+            if start == total { start = pos }
+            end = pos + len
+        }
+        pos += len
+    }
+    if start >= end { return "" }
+    "${s[start..end]}"
+}
+
+priv fn push_tail_bytes(mut out: std.bytes.Bytes, bytes: [u8]) {
+    let len = bytes.len()
+    let start = if len > NPM_OUTPUT_TAIL_BYTES { len - NPM_OUTPUT_TAIL_BYTES } else { 0 }
+    for i in start..len {
+        out.push_byte(bytes[i])
+    }
+}
+
+priv fn npm_failure_summary(output: std.sys.BytesOutput) -> str {
+    let status_text = exit_status_display(output.status)
+    let combined = std.bytes.Bytes.new()
+    push_tail_bytes(mut combined, output.stdout.view_of())
+    push_tail_bytes(mut combined, output.stderr.view_of())
+    let summary = summarize_install_output(combined.view_of())
+    if summary.is_empty() {
+        "npm exited with $status_text"
+    } else {
+        summary
+    }
+}
+
+priv fn run_npm_install(
+    npm: str,
+    staging: str,
+    package: ManagedAgentPackage,
+    timeout_ns: u64,
+) -> () needs { std.sys.Process } fails { AgentInstallError } {
+    let cmd = std.sys.command(npm)
+    cmd.args = [
+        "install",
+        package.spec(),
+        "--ignore-scripts",
+        "--no-audit",
+        "--no-fund",
+        "--loglevel=error",
+    ]
+    cmd.cwd = staging.clone()
+    cmd.timeout_ns = timeout_ns
+    let run_res = try std.sys.run_bytes(cmd, 0)
+    let output = match run_res {
+        .Ok(output) => output,
+        .Err(e) => {
+            if e.kind is .NotFound { fail AgentInstallError.NpmNotFound }
+            if e.kind is .TimedOut {
+                fail AgentInstallError.TimedOut { seconds: timeout_ns / 1_000_000_000 }
+            }
+            fail AgentInstallError.Io {
+                path: npm.clone(),
+                kind: acp_io_kind_name(e.kind),
+                reason: e.kind.message(),
+            }
+        },
+    }
+    if exit_is_success(output.status) {
+        return ()
+    }
+    fail AgentInstallError.NpmFailed {
+        package: package.spec(),
+        detail: npm_failure_summary(output),
+    }
+}
+
+/// Installs the pinned release for `kind` under `agents_dir` and returns its executable.
+/// Already installed is success. `npm_program` overrides the `npm` found on `PATH`.
+pub fn install_managed_agent(
+    agents_dir: str,
+    kind: AgentProfileKind,
+    npm_program: Option<str>,
+    timeout_ns: u64,
+) -> str needs { std.sys.Env, std.sys.Fs, std.sys.Process } fails { AgentInstallError } {
+    let .Some(package) = managed_agent_package(kind) else {
+        fail AgentInstallError.NotInstallable
+    }
+    if managed_agent_program(agents_dir, kind) is .Some(existing) {
+        return existing
+    }
+    let npm = match npm_program {
+        .Some(explicit) => explicit.clone(),
+        .None => match find_program_on_path("npm") {
+            .Some(found) => found,
+            .None => fail AgentInstallError.NpmNotFound,
+        },
+    }
+    let kind_dir = std.path.join(agents_dir, kind.as_str())
+    let final_dir = std.path.join(kind_dir, package.version)
+    let staging = std.path.join(kind_dir, ".staging-${package.version}-${std.sys.Process.pid()}")
+
+    prepare_staging(staging)?
+
+    let installed = try run_npm_install(npm, staging, package, timeout_ns)
+    let outcome: Result<(), AgentInstallError> = match move installed {
+        .Ok(_) => {
+            if resolve_bin_path(staging, kind, package) is .Some(_) {
+                .Ok(())
+            } else {
+                .Err(AgentInstallError.BinMissing { package: package.spec(), bin: package.bin.clone() })
+            }
+        },
+        .Err(e) => .Err(move e),
+    }
+    match move outcome {
+        .Ok(_) => (),
+        .Err(e) => {
+            let _cleanup = try remove_dir_if_present(staging)
+            fail e
+        },
+    }
+
+    promote_staging(staging, final_dir, kind_dir)?
+
+    match managed_agent_program(agents_dir, kind) {
+        .Some(program) => program,
+        .None => fail AgentInstallError.BinMissing { package: package.spec(), bin: package.bin.clone() },
+    }
+}
