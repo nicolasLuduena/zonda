@@ -4,17 +4,19 @@
 /// Pictures come from `POST /v1/projects/render-frame` until R5 is wired directly into the UI.
 namespace zonda_ui.panels.canvas
 
-priv const TAG_RENDER_FRAME: str = "canvas-render-frame"
+priv const TAG_RENDER_FRAME_PREFIX: str = "canvas-render-frame-"
 priv const TAG_ADD_PAGE: str = "canvas-add-page"
 priv const TAG_REORDER_PAGE: str = "canvas-reorder-page"
 
-/// Identifies one requested or rendered daemon frame so stale out-of-order replies are ignored.
+/// Identifies one requested or rendered daemon frame so stale out-of-order replies are ignored
+/// and uploaded textures never bleed across deliverables, compositions, or pages.
 @derive(Eq, Show)
 pub struct RenderRequestKey {
     pub project_dir: str
     pub revision: u64
     pub deliverable_id: str
     pub composition_id: str
+    pub page_id: str
     pub page_index: u64
     pub show_safe_zones: bool
 }
@@ -27,14 +29,19 @@ pub struct State {
     pub zoom: f32 = 1.0
     pub pan_x: f32 = 0.0
     pub pan_y: f32 = 0.0
+    pub slide_strip_scroll_x: f32 = 0.0
     pub pending_select_page_id: Option<str> = .None
     pub render_in_flight: bool = false
+    pub next_render_seq: u64 = 1
+    pub in_flight_seq: Option<u64> = .None
     pub requested_key: Option<RenderRequestKey> = .None
     pub rendered_key: Option<RenderRequestKey> = .None
     /// Last usable decoded RGBA picture returned by `render-frame` (kept on failed refreshes).
     pub frame_buffer: Option<zonda.picture.RgbaImageBuffer> = .None
     pub frame_sha256: Option<str> = .None
     pub frame_error: Option<str> = .None
+    /// Pending disk-backed `.zonda/cache/qa/` reply awaiting bounded read in `sync_image`.
+    pub pending_fallback_reply: Option<(RenderRequestKey, RenderFrameReply)> = .None
     /// True whenever `frame_buffer` holds a newer picture awaiting GPU upload via `sync_image`.
     pub dirty_upload: bool = false
     /// Uploaded `ui.ImageId` for `View.image` once the window host runs `sync_image`.
@@ -53,6 +60,7 @@ pub enum Msg {
     ZoomBy(f32)
     PanBy(f32, f32)
     ResetViewport
+    ScrollSlideStrip { delta: f32, max_scroll: f32 }
     Nothing
 }
 
@@ -95,23 +103,43 @@ pub fn State.clear_for_project_switch(mut s: State) {
     s.active_static = .None
     s.safe_zone_preset = .None
     s.reset_viewport()
+    s.slide_strip_scroll_x = 0.0
     s.pending_select_page_id = .None
     s.render_in_flight = false
+    s.in_flight_seq = .None
     s.requested_key = .None
     s.rendered_key = .None
     s.frame_buffer = .None
     s.frame_sha256 = .None
     s.frame_error = .None
+    s.pending_fallback_reply = .None
     s.dirty_upload = false
     s.skipped_effects.clear()
     s.tx_in_flight = false
 }
 
-/// Uploads or replaces the decoded `frame_buffer` onto the `ui.Window` GPU image table when dirty.
+/// Resolves any pending `.zonda/cache/qa/` fallback PNG, then uploads or replaces the decoded
+/// `frame_buffer` onto the `ui.Window` GPU image table when dirty.
 ///
 /// Called by the window host between frames (or in tests with a real `ui.Window`); returns `true`
 /// when a new texture was uploaded or released so the caller knows to invalidate the scene.
-pub fn State.sync_image(mut s: State, mut sh: ui.Window) -> bool needs { ui.WindowHost } {
+pub fn State.sync_image(mut s: State, mut sh: ui.Window) -> bool needs { ui.WindowHost, std.sys.Fs } {
+    if std.mem.replace(mut s.pending_fallback_reply, .None) is .Some((expected, reply)) {
+        let sha = reply.sha256.clone()
+        match decode_render_frame_png_with_fallback(reply) {
+            .Ok(buf) => {
+                s.frame_buffer = .Some(move buf)
+                s.frame_sha256 = .Some(sha)
+                s.rendered_key = .Some(expected)
+                s.frame_error = .None
+                s.dirty_upload = true
+            }
+            .Err(reason) => {
+                // Preserve the last usable picture if the disk fallback is unusable.
+                s.frame_error = .Some(reason)
+            }
+        }
+    }
     if s.frame_buffer is .None {
         if !s.uploaded_image.is_none() {
             sh.release_image(s.uploaded_image)
@@ -209,6 +237,21 @@ pub fn State.refresh_from_desk(mut s: State, desk: zonda_ui.Desk, mut out: zonda
     }
 }
 
+priv fn parse_render_frame_tag_seq(tag: str) -> Option<u64> {
+    if !tag.starts_with(TAG_RENDER_FRAME_PREFIX) { return .None }
+    let suffix = "${tag[TAG_RENDER_FRAME_PREFIX.len()..]}"
+    if suffix.is_empty() { return .None }
+    let acc: u64 = 0
+    for i in 0..suffix.len() {
+        let b = suffix.byte(i)
+        if b < '0' || b > '9' { return .None }
+        let d = (b - '0').to_u64()
+        if acc > (std.u64.MAX - d) / 10 { return .None }
+        acc = acc * 10 + d
+    }
+    .Some(acc)
+}
+
 priv fn desired_render_key(s: State, desk: zonda_ui.Desk) -> Option<RenderRequestKey> {
     let .Some(m) = desk.mirror else { return .None }
     let .Some(active) = s.active_static else { return .None }
@@ -222,6 +265,7 @@ priv fn desired_render_key(s: State, desk: zonda_ui.Desk) -> Option<RenderReques
         revision: m.revision,
         deliverable_id: deliv_id,
         composition_id: active.composition_id.clone(),
+        page_id: active.page_id.clone(),
         page_index: active.page_index,
         show_safe_zones: s.safe_zones_enabled,
     })
@@ -238,9 +282,13 @@ priv fn maybe_request_render_frame(mut s: State, desk: zonda_ui.Desk, mut out: z
         if s.render_in_flight && s.requested_key == .Some(key.clone()) { return }
     }
     let body = build_render_frame_page_body(key.project_dir, key.deliverable_id, key.page_index, key.show_safe_zones)
+    let seq = s.next_render_seq
+    s.next_render_seq += 1
     s.render_in_flight = true
+    s.in_flight_seq = .Some(seq)
     s.requested_key = .Some(key)
-    out.call_project(desk, TAG_RENDER_FRAME, "/v1/projects/render-frame", .Some(body))
+    s.pending_fallback_reply = .None
+    out.call_project(desk, "$TAG_RENDER_FRAME_PREFIX$seq", "/v1/projects/render-frame", .Some(body))
 }
 
 /// Handles a panel message from the Canvas toolbar, viewport, or Slide Strip.
@@ -257,6 +305,12 @@ pub fn on(mut s: State, msg: Msg, desk: zonda_ui.Desk, mut out: zonda_ui.Out, mu
         .ZoomBy(factor) => s.zoom_by(factor)
         .PanBy(dx, dy) => s.pan_by(dx, dy)
         .ResetViewport => s.reset_viewport()
+        .ScrollSlideStrip { delta, max_scroll } => {
+            if std.f32.is_finite(delta) && std.f32.is_finite(max_scroll) {
+                let hi = std.num.max(max_scroll, 0.0)
+                s.slide_strip_scroll_x = std.f32.clamp(s.slide_strip_scroll_x + delta, 0.0, hi)
+            }
+        }
         .Nothing => {}
     }
 }
@@ -276,6 +330,7 @@ priv fn trigger_select_page(mut s: State, page_id: str, desk: zonda_ui.Desk, mut
     if !page_exists { return }
 
     s.pending_select_page_id = .None
+    s.pending_fallback_reply = .None
     s.reset_viewport()
     out.ask(.SelectLayer(.None))
     out.ask(.SelectComposition { id: .Some(resolved.id.clone()), page_id: .Some(page_id.clone()) })
@@ -358,6 +413,21 @@ pub fn hear(mut s: State, event: zonda_ui.Event, desk: zonda_ui.Desk, mut out: z
             s.refresh_from_desk(desk, mut out)
             maybe_request_render_frame(mut s, desk, mut out, true, true)
         }
+        .SelectionChanged => {
+            let prev_comp: Option<str> = if s.active_static is .Some(a) { .Some(a.composition_id.clone()) } else { .None }
+            let prev_page: Option<str> = if s.active_static is .Some(a) { .Some(a.page_id.clone()) } else { .None }
+            s.pending_fallback_reply = .None
+            s.refresh_from_desk(desk, mut out)
+            let next_comp: Option<str> = if s.active_static is .Some(a) { .Some(a.composition_id.clone()) } else { .None }
+            let next_page: Option<str> = if s.active_static is .Some(a) { .Some(a.page_id.clone()) } else { .None }
+            if prev_comp != next_comp {
+                s.reset_viewport()
+                s.slide_strip_scroll_x = 0.0
+            } else if prev_page != next_page {
+                s.reset_viewport()
+            }
+            maybe_request_render_frame(mut s, desk, mut out, false, true)
+        }
         .Connected => {
             s.refresh_from_desk(desk, mut out)
             maybe_request_render_frame(mut s, desk, mut out, false, true)
@@ -372,20 +442,30 @@ pub fn hear(mut s: State, event: zonda_ui.Event, desk: zonda_ui.Desk, mut out: z
         }
         .Disconnected => {
             s.render_in_flight = false
+            s.in_flight_seq = .None
+            s.pending_fallback_reply = .None
             s.tx_in_flight = false
             s.pending_select_page_id = .None
         }
         .Refused { tag, .. } => {
-            if tag == TAG_RENDER_FRAME {
-                s.render_in_flight = false
+            if parse_render_frame_tag_seq(tag) is .Some(seq) {
+                if s.in_flight_seq == .Some(seq) {
+                    s.render_in_flight = false
+                    s.in_flight_seq = .None
+                }
             } else if tag == TAG_ADD_PAGE || tag == TAG_REORDER_PAGE {
                 s.tx_in_flight = false
                 s.pending_select_page_id = .None
             }
         }
         .Answer { tag, result } => {
-            if tag == TAG_RENDER_FRAME {
+            if parse_render_frame_tag_seq(tag) is .Some(seq) {
+                if s.in_flight_seq != .Some(seq) {
+                    // Ignore stale out-of-order answers from superseded render-frame requests.
+                    return
+                }
                 s.render_in_flight = false
+                s.in_flight_seq = .None
                 match result {
                     .Ok(body) => handle_render_frame_reply(mut s, body, desk)
                     .Err(reason) => {
@@ -422,6 +502,11 @@ priv fn handle_render_frame_reply(mut s: State, body: str, desk: zonda_ui.Desk) 
         || reply.composition_id != expected.composition_id
         || !page_match
         || reply.show_safe_zones != expected.show_safe_zones {
+        return
+    }
+    if reply.png_base64 is .None {
+        // Defer bounded `.zonda/cache/qa/` fallback read to `sync_image` (where `std.sys.Fs` is available).
+        s.pending_fallback_reply = .Some((expected, reply))
         return
     }
     let sha = reply.sha256.clone()

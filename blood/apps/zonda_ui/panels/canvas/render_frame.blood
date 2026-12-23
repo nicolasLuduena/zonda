@@ -1,9 +1,21 @@
 /// Daemon `POST /v1/projects/render-frame` request/response codec, RFC 4648 base64 decoder,
-/// and disk image-refresh / unusable-image resilience cache.
+/// and bounded `.zonda/cache/qa/` fallback loader.
 ///
 /// Pictures come from the daemon's `POST /v1/projects/render-frame` endpoint until R5 is wired
 /// directly into the UI.
 namespace zonda_ui.panels.canvas
+
+/// Maximum rendered PNG byte size accepted by the UI (matches `zonda.picture.MAX_COPY_IMPORT_BYTES`).
+pub const MAX_RENDER_FRAME_PNG_BYTES: u64 = zonda.picture.MAX_COPY_IMPORT_BYTES
+
+/// Maximum RFC 4648 padded base64 string length corresponding to `MAX_RENDER_FRAME_PNG_BYTES`.
+pub const MAX_RENDER_FRAME_BASE64_BYTES: u64 = ((MAX_RENDER_FRAME_PNG_BYTES + 2) / 3) * 4
+
+/// Maximum raw JSON response body length accepted from `POST /v1/projects/render-frame`.
+pub const MAX_RENDER_FRAME_REPLY_BYTES: u64 = MAX_RENDER_FRAME_BASE64_BYTES + 256 * 1024
+
+/// Maximum number of entries allowed in the `diagnostics` array of a `render-frame` reply.
+pub const MAX_RENDER_FRAME_DIAGNOSTICS: u64 = 256
 
 /// Structured target decoded from `RenderFrameResult.target`.
 @derive(Copy, Eq, Show)
@@ -28,6 +40,17 @@ pub struct RenderFrameReply {
     pub png_bytes: u64
     pub sha256: str
     pub png_base64: Option<str>
+}
+
+priv fn is_lower_hex_sha256(s: str) -> bool {
+    if s.len() != 64 { return false }
+    for i in 0u64..64 {
+        let b = s.byte(i)
+        let is_digit = b >= '0' && b <= '9'
+        let is_hex = b >= 'a' && b <= 'f'
+        if !is_digit && !is_hex { return false }
+    }
+    true
 }
 
 /// Builds the strict JSON request body for a static page `POST /v1/projects/render-frame` call.
@@ -109,9 +132,13 @@ priv fn parse_render_target_cursor(mut cur: std.json.Cursor) -> Result<RenderTar
     }
 }
 
-/// Strictly decodes `POST /v1/projects/render-frame` JSON reply, rejecting unknown, duplicate,
-/// or missing required fields and invalid dimensions or MIME types.
+/// Strictly decodes `POST /v1/projects/render-frame` JSON reply, enforcing upfront payload,
+/// diagnostics, PNG byte, base64 length, and lowercase hex SHA-256 bounds while rejecting
+/// unknown, duplicate, or missing required fields and invalid dimensions or MIME types.
 pub fn parse_render_frame_reply(body: str) -> Result<RenderFrameReply, str> {
+    if body.len() > MAX_RENDER_FRAME_REPLY_BYTES {
+        return .Err("render-frame reply exceeds maximum size")
+    }
     let cur = std.json.Cursor.new(body)
     let project_dir: Option<str> = .None
     let deliverable_id: Option<str> = .None
@@ -175,10 +202,17 @@ pub fn parse_render_frame_reply(body: str) -> Result<RenderFrameReply, str> {
                 mime_type = .Some(f.value.as_str()?)
             } else if f.key_eq("png_bytes") {
                 if png_bytes is .Some(_) { return .Err("duplicate field `png_bytes`") }
-                png_bytes = .Some(f.value.as_u64()?)
+                let pb = f.value.as_u64()?
+                if pb == 0 { return .Err("empty render-frame png_bytes") }
+                if pb > MAX_RENDER_FRAME_PNG_BYTES {
+                    return .Err("render-frame png_bytes exceeds maximum allowed size")
+                }
+                png_bytes = .Some(pb)
             } else if f.key_eq("sha256") {
                 if sha256 is .Some(_) { return .Err("duplicate field `sha256`") }
-                sha256 = .Some(f.value.as_str()?)
+                let sv = f.value.as_str()?
+                if !is_lower_hex_sha256(sv) { return .Err("invalid render-frame sha256") }
+                sha256 = .Some(sv)
             } else if f.key_eq("png_base64") {
                 if saw_png_base64 { return .Err("duplicate field `png_base64`") }
                 saw_png_base64 = true
@@ -186,12 +220,21 @@ pub fn parse_render_frame_reply(body: str) -> Result<RenderFrameReply, str> {
                 if vk is .Null {
                     png_base64 = .None
                 } else {
-                    png_base64 = .Some(f.value.as_str()?)
+                    let b64 = f.value.as_str()?
+                    if b64.len() > MAX_RENDER_FRAME_BASE64_BYTES {
+                        return .Err("render-frame png_base64 exceeds maximum allowed size")
+                    }
+                    png_base64 = .Some(b64)
                 }
             } else if f.key_eq("diagnostics") {
                 if saw_diagnostics { return .Err("duplicate field `diagnostics`") }
                 saw_diagnostics = true
+                let diag_count: u64 = 0
                 while f.value.next_elem()? is .Some(item) {
+                    diag_count += 1
+                    if diag_count > MAX_RENDER_FRAME_DIAGNOSTICS {
+                        return .Err("render-frame diagnostics exceed maximum count")
+                    }
                     let _ = item.raw()?
                 }
             } else {
@@ -217,7 +260,10 @@ pub fn parse_render_frame_reply(body: str) -> Result<RenderFrameReply, str> {
 
     if mime != "image/png" { return .Err("unsupported render-frame mime_type `$mime`") }
     if pbytes == 0 { return .Err("empty render-frame png_bytes") }
-    if sha.len() != 64 { return .Err("invalid render-frame sha256") }
+    if pbytes > MAX_RENDER_FRAME_PNG_BYTES {
+        return .Err("render-frame png_bytes exceeds maximum allowed size")
+    }
+    if !is_lower_hex_sha256(sha) { return .Err("invalid render-frame sha256") }
 
     .Ok(RenderFrameReply {
         project_dir: pdir,
@@ -285,24 +331,21 @@ pub fn decode_base64_standard(input: str) -> Result<Vec<u8>, str> {
     .Ok(move out)
 }
 
-/// Decodes and validates a rendered PNG reply into an `RgbaImageBuffer`, checking
-/// dimensions and SHA-256 integrity.
-pub fn decode_render_frame_png(reply: RenderFrameReply) -> Result<zonda.picture.RgbaImageBuffer, str> {
-    let .Some(b64) = reply.png_base64 else {
-        return .Err("render-frame reply omitted inline png_base64")
+priv fn verify_and_decode_render_frame_png(
+    bytes: [u8],
+    reply: RenderFrameReply,
+) -> Result<zonda.picture.RgbaImageBuffer, str> {
+    if bytes.len == 0 || bytes.len > MAX_RENDER_FRAME_PNG_BYTES {
+        return .Err("render-frame PNG exceeds maximum allowed size")
     }
-    let bytes = match decode_base64_standard(b64) {
-        .Ok(b) => b,
-        .Err(e) => return .Err(e),
-    }
-    if bytes.len() != reply.png_bytes {
+    if bytes.len != reply.png_bytes {
         return .Err("render-frame png_bytes length mismatch")
     }
-    let computed_sha = zonda.doc.sha256_bytes(bytes.view_of())
+    let computed_sha = zonda.doc.sha256_bytes(bytes)
     if computed_sha != reply.sha256 {
         return .Err("render-frame sha256 mismatch")
     }
-    let decoded = try zonda.picture.decode_png_bytes(bytes.view_of())
+    let decoded = try zonda.picture.decode_png_bytes(bytes)
     let buf = match move decoded {
         .Ok(img) => img,
         .Err(e) => return .Err("$e"),
@@ -311,5 +354,203 @@ pub fn decode_render_frame_png(reply: RenderFrameReply) -> Result<zonda.picture.
         return .Err("render-frame decoded dimensions mismatch")
     }
     .Ok(move buf)
+}
+
+/// Decodes and validates an inline base64 PNG reply into an `RgbaImageBuffer`, enforcing
+/// upfront byte/base64 bounds and checking `png_bytes`, SHA-256, and PNG dimensions.
+pub fn decode_render_frame_png(reply: RenderFrameReply) -> Result<zonda.picture.RgbaImageBuffer, str> {
+    if reply.png_bytes == 0 || reply.png_bytes > MAX_RENDER_FRAME_PNG_BYTES {
+        return .Err("render-frame png_bytes exceeds maximum allowed size")
+    }
+    if !is_lower_hex_sha256(reply.sha256) {
+        return .Err("invalid render-frame sha256")
+    }
+    let .Some(b64) = reply.png_base64 else {
+        return .Err("render-frame reply omitted inline png_base64")
+    }
+    if b64.len() > MAX_RENDER_FRAME_BASE64_BYTES {
+        return .Err("render-frame png_base64 exceeds maximum allowed size")
+    }
+    let expected_b64_len = ((reply.png_bytes + 2) / 3) * 4
+    if b64.len() != expected_b64_len {
+        return .Err("render-frame png_base64 length mismatch")
+    }
+    let bytes = match decode_base64_standard(b64) {
+        .Ok(b) => b,
+        .Err(e) => return .Err(e),
+    }
+    verify_and_decode_render_frame_png(bytes.view_of(), reply)
+}
+
+priv fn has_png_extension_ascii(name: str) -> bool {
+    if name.len() < 4 { return false }
+    let n = name.len()
+    let b0 = name.byte(n - 4)
+    let b1 = name.byte(n - 3)
+    let b2 = name.byte(n - 2)
+    let b3 = name.byte(n - 1)
+    b0 == '.'
+        && (b1 == 'p' || b1 == 'P')
+        && (b2 == 'n' || b2 == 'N')
+        && (b3 == 'g' || b3 == 'G')
+}
+
+priv fn path_strictly_within(child: str, root: str) -> bool {
+    if root == "/" {
+        child.starts_with("/") && child.len() > 1
+    } else {
+        let prefix = "$root/"
+        child.starts_with(prefix) && child.len() > prefix.len()
+    }
+}
+
+/// Validates that `relative_path` points strictly to a regular `.png` file inside
+/// `<project_dir>/.zonda/cache/qa/`, rejecting traversal, absolute paths, non-PNG files,
+/// and any symlink at any component along `.zonda/cache/qa/...`.
+pub fn resolve_render_frame_qa_cache_path(
+    project_dir: str,
+    relative_path: str,
+) -> Result<str, str> needs { std.sys.Fs } {
+    if project_dir.is_empty() || zonda.doc.contains_nul(project_dir) {
+        return .Err("invalid render-frame project_dir")
+    }
+    let canonical_project = match (try std.sys.Fs.resolve(project_dir)) {
+        .Ok(p) => p,
+        .Err(e) => return .Err("failed to resolve render-frame project_dir: $e"),
+    }
+    let proj_st = match (try std.sys.Fs.stat(canonical_project)) {
+        .Ok(st) => st,
+        .Err(e) => return .Err("failed to stat render-frame project_dir: $e"),
+    }
+    if !(proj_st.kind is .Dir) {
+        return .Err("render-frame project_dir is not a directory")
+    }
+
+    if relative_path.is_empty()
+        || zonda.doc.contains_nul(relative_path)
+        || relative_path.contains("\\")
+        || relative_path.starts_with("/") {
+        return .Err("render-frame relative_path must be a clean project-relative path")
+    }
+    if (try zonda.doc.validate_no_traversal_str(relative_path)) is .Err(_) {
+        return .Err("render-frame relative_path contains traversal segments")
+    }
+
+    let parts: Vec<str> = []
+    for raw_part in relative_path.split("/") {
+        if raw_part.is_empty() || raw_part == "." || raw_part == ".." {
+            return .Err("render-frame relative_path contains invalid path segment")
+        }
+        parts.push("${raw_part}")
+    }
+    if parts.len() < 4 || parts[0] != ".zonda" || parts[1] != "cache" || parts[2] != "qa" {
+        return .Err("render-frame fallback path must reside inside .zonda/cache/qa/")
+    }
+    if !has_png_extension_ascii(parts[parts.len() - 1]) {
+        return .Err("render-frame fallback path must end with .png")
+    }
+
+    // Component-by-component symlink and file-kind check from project root through the leaf file.
+    let cur = canonical_project.clone()
+    let qa_dir = ""
+    for i in 0..parts.len() {
+        cur = std.path.join(cur, parts[i])
+        let st = match (try std.sys.Fs.stat(cur)) {
+            .Ok(s) => s,
+            .Err(e) => return .Err("failed to stat render-frame path component: $e"),
+        }
+        if st.kind is .Symlink {
+            return .Err("render-frame fallback path must not traverse or target a symlink")
+        }
+        if i + 1 < parts.len() {
+            if !(st.kind is .Dir) {
+                return .Err("render-frame fallback path intermediate component is not a directory")
+            }
+            if i == 2 { qa_dir = cur.clone() }
+        } else {
+            if !(st.kind is .File) {
+                return .Err("render-frame fallback target is not a regular file")
+            }
+        }
+    }
+
+    let canonical_qa = match (try std.sys.Fs.resolve(qa_dir)) {
+        .Ok(p) => p,
+        .Err(e) => return .Err("failed to resolve .zonda/cache/qa: $e"),
+    }
+    let canonical_file = match (try std.sys.Fs.resolve(cur)) {
+        .Ok(p) => p,
+        .Err(e) => return .Err("failed to resolve render-frame fallback file: $e"),
+    }
+    if !path_strictly_within(canonical_file, canonical_qa) {
+        return .Err("render-frame fallback path escapes .zonda/cache/qa/")
+    }
+    .Ok(canonical_file)
+}
+
+priv fn read_bounded_regular_file_nofollow(
+    path: str,
+    max_bytes: u64,
+) -> Result<Vec<u8>, str> needs { std.sys.Fs } {
+    let fd = match (try std.sys.Fs.open(path, .ReadNonBlockNoFollow)) {
+        .Ok(f) => f,
+        .Err(e) => return .Err("failed to open render-frame fallback file: $e"),
+    }
+    defer std.sys.Fs.close_quiet(move fd)
+    let st = match (try std.sys.Fs.stat_fd(fd)) {
+        .Ok(s) => s,
+        .Err(e) => return .Err("failed to stat render-frame fallback fd: $e"),
+    }
+    if !(st.kind is .File) {
+        return .Err("render-frame fallback fd is not a regular file")
+    }
+    if st.len == 0 {
+        return .Err("render-frame fallback file is empty")
+    }
+    if st.len > max_bytes {
+        return .Err("render-frame fallback file exceeds maximum allowed size")
+    }
+    let cap = std.num.min(std.num.min(st.len, max_bytes), 1024u64 * 1024u64)
+    let buf = std.bytes.Bytes.with_capacity(cap)
+    let read_cap = if max_bytes == std.u64.MAX { max_bytes } else { max_bytes + 1 }
+    let total: u64 = 0
+    while total < read_cap {
+        let got = match (try std.sys.Fs.read_some_max(fd, mut buf, read_cap - total)) {
+            .Ok(n) => n,
+            .Err(e) => return .Err("failed to read render-frame fallback file: $e"),
+        }
+        if got == 0 { break }
+        total += got
+    }
+    let bytes = std.bytes.Bytes.into_vec(move buf)
+    if bytes.len() > max_bytes {
+        return .Err("render-frame fallback file exceeds maximum allowed size")
+    }
+    .Ok(move bytes)
+}
+
+/// Decodes and validates a `render-frame` reply from either inline `png_base64` or, when the
+/// daemon omits inline base64 (>2 MiB frame fallback), from the bounded `.zonda/cache/qa/` file.
+pub fn decode_render_frame_png_with_fallback(
+    reply: RenderFrameReply,
+) -> Result<zonda.picture.RgbaImageBuffer, str> needs { std.sys.Fs } {
+    if reply.png_bytes == 0 || reply.png_bytes > MAX_RENDER_FRAME_PNG_BYTES {
+        return .Err("render-frame png_bytes exceeds maximum allowed size")
+    }
+    if !is_lower_hex_sha256(reply.sha256) {
+        return .Err("invalid render-frame sha256")
+    }
+    if reply.png_base64 is .Some(_) {
+        return decode_render_frame_png(reply)
+    }
+    let path = match resolve_render_frame_qa_cache_path(reply.project_dir, reply.relative_path) {
+        .Ok(p) => p,
+        .Err(e) => return .Err(e),
+    }
+    let bytes = match read_bounded_regular_file_nofollow(path, MAX_RENDER_FRAME_PNG_BYTES) {
+        .Ok(b) => b,
+        .Err(e) => return .Err(e),
+    }
+    verify_and_decode_render_frame_png(bytes.view_of(), reply)
 }
 

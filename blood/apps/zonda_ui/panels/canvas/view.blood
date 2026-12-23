@@ -20,13 +20,9 @@ pub fn view(mut v: ui.View<Msg>, s: State, desk: zonda_ui.Desk) {
         if resolved.pages.is_empty() { return }
         let page_idx = active_page_index_in(resolved.pages.view_of(), desk.page_id)
         let page = resolved.pages[page_idx].clone()
-        let skipped = if !s.skipped_effects.is_empty() {
-            s.skipped_effects.clone()
-        } else {
-            skipped_effect_names_for_active(proj, resolved.id, .Some(page.id.clone()))
-        }
+        let skipped = skipped_effect_names_for_active(proj, resolved.id, .Some(page.id.clone()))
         let preset = resolve_composition_safe_zones(proj, resolved.id, page.width, page.height)
-        view_static_viewport(mut v, s, desk, resolved, page_idx, page, preset, skipped)
+        view_static_viewport(mut v, s, desk, m.project_dir, resolved, page_idx, page, preset, skipped)
         return
     }
 
@@ -34,11 +30,7 @@ pub fn view(mut v: ui.View<Msg>, s: State, desk: zonda_ui.Desk) {
         if proj.compositions.get_view(comp_id) is .Some(comp) {
             match comp.body {
                 .Timed { timeline } => {
-                    let skipped = if !s.skipped_effects.is_empty() {
-                        s.skipped_effects.clone()
-                    } else {
-                        skipped_effect_names_for_active(proj, comp.id, .None)
-                    }
+                    let skipped = skipped_effect_names_for_active(proj, comp.id, .None)
                     let preset = resolve_composition_safe_zones(proj, comp.id, timeline.width, timeline.height)
                     view_timed_viewport(mut v, s, desk, comp.name, timeline.width, timeline.height, timeline.background, preset, skipped)
                 }
@@ -49,7 +41,7 @@ pub fn view(mut v: ui.View<Msg>, s: State, desk: zonda_ui.Desk) {
 }
 
 /// Below the canvas, for a static composition: the slide strip (104pt high in Rust).
-pub fn view_strip(mut v: ui.View<Msg>, _s: State, desk: zonda_ui.Desk) {
+pub fn view_strip(mut v: ui.View<Msg>, s: State, desk: zonda_ui.Desk) {
     let .Some(m) = desk.mirror else { return }
     let .Some(resolved) = resolve_active_static_composition(
         m.project,
@@ -59,7 +51,7 @@ pub fn view_strip(mut v: ui.View<Msg>, _s: State, desk: zonda_ui.Desk) {
     if resolved.pages.is_empty() { return }
     let active_idx = active_page_index_in(resolved.pages.view_of(), desk.page_id)
     let active_page_id = resolved.pages[active_idx].id.clone()
-    view_slide_strip(mut v, desk, resolved.pages.view_of(), active_idx, active_page_id)
+    view_slide_strip(mut v, s, desk, resolved.pages.view_of(), active_idx, active_page_id)
 }
 
 priv fn active_deliverable_name(desk: zonda_ui.Desk) -> Option<str> {
@@ -98,6 +90,7 @@ priv fn view_static_viewport(
     mut v: ui.View<Msg>,
     s: State,
     desk: zonda_ui.Desk,
+    project_dir: str,
     resolved: ResolvedStaticComposition,
     page_idx: u64,
     page: zonda.doc.Page,
@@ -187,6 +180,24 @@ priv fn view_static_viewport(
         let slot_h = std.num.max(v.height() - zonda_ui.TOP_BAR_H - VIEWPORT_BAR_H - SLIDE_STRIP_H - skipped_h - STAGE_PAD * 2.0, 116.0)
         let aria_label = desk.say("viewport-gpu-aria-label")
         let static_help = desk.say("viewport-static-badge")
+        let active_deliv: Option<str> = if desk.mirror is .Some(mm) {
+            resolve_render_deliverable_id(
+                mm.project,
+                desk.layout.selection.selected_deliverable_id,
+                resolved.id,
+            )
+        } else {
+            .None
+        }
+        let draw_uploaded_image = !s.uploaded_image.is_none()
+            && s.rendered_key is .Some(rk)
+            && rk.project_dir == project_dir
+            && active_deliv == .Some(rk.deliverable_id.clone())
+            && rk.composition_id == resolved.id
+            && rk.page_id == page.id
+        let baked_safe_zones = draw_uploaded_image
+            && s.rendered_key is .Some(rk)
+            && rk.show_safe_zones
 
         view_viewport_surface(
             mut v,
@@ -201,6 +212,8 @@ priv fn view_static_viewport(
             .Some(static_help),
             "canvas-safe-zone-overlay",
             preset,
+            draw_uploaded_image,
+            baked_safe_zones,
         )
 
         if !skipped_effects.is_empty() {
@@ -281,6 +294,8 @@ priv fn view_timed_viewport(
             .None,
             "video-hud-safe-zone-row",
             preset,
+            false,
+            false,
         )
 
         if !skipped_effects.is_empty() {
@@ -378,6 +393,8 @@ priv fn view_viewport_surface(
     help_text: Option<str>,
     safe_zone_overlay_key: str,
     preset: Option<ResolvedSafeZonePreset>,
+    draw_uploaded_image: bool,
+    baked_safe_zones: bool,
 ) {
     v.stack("slot-canvas-viewport-surface", ui.Box {
         w: .Fill
@@ -401,7 +418,18 @@ priv fn view_viewport_surface(
                 probe.name(mut v, "canvas-gpu-viewport")
                 probe.note(mut v, .Label, aria_label)
                 if help_text is .Some(h) { probe.note(mut v, .Help, h) }
-                view_fitted_canvas_artwork(mut v, s, slot_w, slot_h, canvas_w, canvas_h, background, preset)
+                view_fitted_canvas_artwork(
+                    mut v,
+                    s,
+                    slot_w,
+                    slot_h,
+                    canvas_w,
+                    canvas_h,
+                    background,
+                    preset,
+                    draw_uploaded_image,
+                    baked_safe_zones,
+                )
             }
         }
 
@@ -429,6 +457,8 @@ priv fn view_fitted_canvas_artwork(
     canvas_h: u32,
     background: zonda.doc.ColorRgba,
     preset: Option<ResolvedSafeZonePreset>,
+    draw_uploaded_image: bool,
+    baked_safe_zones: bool,
 ) {
     let tw = std.num.max(slot_w.round().to_u32(), 1u32)
     let th = std.num.max(slot_h.round().to_u32(), 1u32)
@@ -459,30 +489,61 @@ priv fn view_fitted_canvas_artwork(
     }
     let .Some(params) = params_opt else { return }
     let fitted = params.rect
-
-    let left = std.num.max(fitted[0], 0.0)
-    let top = std.num.max(fitted[1], 0.0)
+    let left = fitted[0]
+    let top = fitted[1]
     let fw = fitted[2]
     let fh = fitted[3]
-    let pad = ui.Insets { left, top }
 
-    v.col("art-pos", ui.Box { w: .Fill, h: .Fill, style: v.style(ui.Style { pad }) }) { mut v =>
-        let bg_color = kit.doc_color_to_ui(background.r, background.g, background.b, background.a)
-        v.stack("art-box", ui.Box {
-            w: .Fixed { pt: fw }
-            h: .Fixed { pt: fh }
-            style: v.style(ui.Style { bg: .Some(bg_color) })
-        }) { mut v =>
-            if !s.uploaded_image.is_none() {
-                v.image("art-img", ui.Size { w: fw, h: fh }, s.uploaded_image)
-            } else if s.safe_zones_enabled {
-                // Draw crisp 90% action-safe and 80% title-safe rectangles when no GPU texture has
-                // baked them in yet.
-                let action_norm = if preset is .Some(p) { p.action_safe } else { standard_action_safe() }
-                let title_norm = if preset is .Some(p) { p.title_safe } else { standard_title_safe() }
-                view_guide_rect(mut v, "guide-action", fw, fh, action_norm, ui.Color.from_rgb(RGB_ACTION_SAFE, 0.85))
-                view_guide_rect(mut v, "guide-title", fw, fh, title_norm, ui.Color.from_rgb(RGB_TITLE_SAFE, 0.85))
+    // Position `art-box` at exact signed `(left, top)` inside clipped `canvas-gpu-viewport`,
+    // preserving negative offsets via `Justify.End` so zoomed (>100%) and left/up-panned
+    // artwork stays smooth and centered rather than clamping to `(0, 0)`.
+    let (x_box, trail_x) = if left >= 0.0 {
+        (ui.Box { w: .Fill, h: .Fill, justify: .Start, style: v.style(ui.Style { pad: ui.Insets { left } }) }, 0.0f32)
+    } else {
+        let right_edge = fw + left
+        if right_edge >= 0.0 {
+            (ui.Box { w: .Fixed { pt: right_edge }, h: .Fill, justify: .End }, 0.0f32)
+        } else {
+            (ui.Box { w: .Fixed { pt: 0.0 }, h: .Fill, justify: .End }, -right_edge)
+        }
+    }
+    let (y_box, trail_y) = if top >= 0.0 {
+        (ui.Box { w: .Fixed { pt: fw }, h: .Fill, justify: .Start, style: v.style(ui.Style { pad: ui.Insets { top } }) }, 0.0f32)
+    } else {
+        let bottom_edge = fh + top
+        if bottom_edge >= 0.0 {
+            (ui.Box { w: .Fixed { pt: fw }, h: .Fixed { pt: bottom_edge }, justify: .End }, 0.0f32)
+        } else {
+            (ui.Box { w: .Fixed { pt: fw }, h: .Fixed { pt: 0.0 }, justify: .End }, -bottom_edge)
+        }
+    }
+
+    v.row("art-pos-x", x_box) { mut v =>
+        v.col("art-pos-y", y_box) { mut v =>
+            let bg_color = kit.doc_color_to_ui(background.r, background.g, background.b, background.a)
+            v.stack("art-box", ui.Box {
+                w: .Fixed { pt: fw }
+                h: .Fixed { pt: fh }
+                style: v.style(ui.Style { bg: .Some(bg_color) })
+            }) { mut v =>
+                if draw_uploaded_image {
+                    v.image("art-img", ui.Size { w: fw, h: fh }, s.uploaded_image)
+                }
+                if s.safe_zones_enabled && !baked_safe_zones {
+                    // Draw crisp 90% action-safe and 80% title-safe rectangles when no GPU texture has
+                    // baked them in yet.
+                    let action_norm = if preset is .Some(p) { p.action_safe } else { standard_action_safe() }
+                    let title_norm = if preset is .Some(p) { p.title_safe } else { standard_title_safe() }
+                    view_guide_rect(mut v, "guide-action", fw, fh, action_norm, ui.Color.from_rgb(RGB_ACTION_SAFE, 0.85))
+                    view_guide_rect(mut v, "guide-title", fw, fh, title_norm, ui.Color.from_rgb(RGB_TITLE_SAFE, 0.85))
+                }
             }
+            if trail_y > 0.0 {
+                v.spacer("art-trail-y", .Fixed { pt: 1.0 }, .Fixed { pt: trail_y })
+            }
+        }
+        if trail_x > 0.0 {
+            v.spacer("art-trail-x", .Fixed { pt: trail_x }, .Fixed { pt: 1.0 })
         }
     }
 }
@@ -587,6 +648,7 @@ priv fn two_digit_index(idx_1based: u64) -> str {
 
 priv fn view_slide_strip(
     mut v: ui.View<Msg>,
+    s: State,
     desk: zonda_ui.Desk,
     pages: [zonda.doc.Page],
     active_idx: u64,
@@ -681,17 +743,67 @@ priv fn view_slide_strip(
                 }
             }
 
-            // --- Cards row ---
-            v.row("slide-strip-cards", ui.Box {
+            // --- Horizontally scrollable cards row (matching Rust `scroll_x()`) ---
+            let content_w = if pages.len == 0 {
+                0.0
+            } else {
+                pages.len.to_f32() * SLIDE_CARD_W + (pages.len - 1).to_f32() * 2.0
+            }
+            let viewport_w = std.num.max(pane_w - 28.0, 1.0)
+            let max_scroll = std.num.max(content_w - viewport_w, 0.0)
+            let scroll_x = std.f32.clamp(s.slide_strip_scroll_x, 0.0, max_scroll)
+
+            v.stack("slide-strip-cards", ui.Box {
                 w: .Fill
                 h: .Fixed { pt: SLIDE_STRIP_CARDS_H }
-                align: .Center
-                gap: 2.0
                 style: v.style(ui.Style { clip_children: true })
             }) { mut v =>
                 probe.name(mut v, "slide-strip-cards")
-                for idx in 0..pages.len {
-                    view_slide_card(mut v, desk, pages[idx], idx, pages[idx].id == active_page_id)
+                if scroll_x <= 0.0 {
+                    v.row("slide-strip-cards-track", ui.Box {
+                        w: .Fixed { pt: std.num.max(content_w, viewport_w) }
+                        h: .Fill
+                        align: .Center
+                        gap: 2.0
+                    }) { mut v =>
+                        for idx in 0..pages.len {
+                            view_slide_card(mut v, desk, pages[idx], idx, pages[idx].id == active_page_id)
+                        }
+                    }
+                } else {
+                    let outer_w = std.num.max(content_w - scroll_x, 0.0)
+                    v.row("slide-strip-cards-shift", ui.Box {
+                        w: .Fixed { pt: outer_w }
+                        h: .Fill
+                        justify: .End
+                    }) { mut v =>
+                        v.row("slide-strip-cards-track", ui.Box {
+                            w: .Fixed { pt: content_w }
+                            h: .Fill
+                            align: .Center
+                            gap: 2.0
+                        }) { mut v =>
+                            for idx in 0..pages.len {
+                                view_slide_card(mut v, desk, pages[idx], idx, pages[idx].id == active_page_id)
+                            }
+                        }
+                    }
+                }
+            }
+            v.on_input() { move ev =>
+                match ev.kind {
+                    .Wheel { dx, dy, precise } => {
+                        if max_scroll <= 0.0 { return .Pass }
+                        let gain: f32 = if precise { 1.0 } else { 4.0 }
+                        let raw = if std.f32.abs(dx) > 0.01 { dx } else { dy }
+                        let delta = raw * gain
+                        if std.f32.abs(delta) < 0.01 {
+                            .Pass
+                        } else {
+                            .Send(Msg.ScrollSlideStrip { delta, max_scroll })
+                        }
+                    }
+                    _ => .Pass
                 }
             }
         }
