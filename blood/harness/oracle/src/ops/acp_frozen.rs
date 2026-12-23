@@ -50,20 +50,37 @@ pub fn update_replaces_config(update: &Value) -> bool {
 }
 
 /// Minimal `DaemonError` mirror covering the variants reachable from `zondad::context` and
-/// project parsing, with the same `Debug` variant names and `Display` text as `crates/zondad`.
+/// `zondad::inpaint`, with the same `Debug` variant names and `Display` text as `crates/zondad`.
 pub mod error {
     use std::fmt;
+    use std::path::PathBuf;
 
     #[derive(Debug)]
     pub enum DaemonError {
         Doc(zonda_doc::DocError),
+        Proto(zonda_proto::ProtoError),
         Plugin(zonda_plugin::PluginError),
         Acp(zonda_acp::AcpError),
+        InvalidMediaToolRequest { reason: &'static str },
+        MediaJobCancelled,
+        NotAFile { path: PathBuf },
+        PayloadTooLarge { actual: usize, max: usize },
+        Transport { reason: String },
+        Io {
+            path: PathBuf,
+            source: std::io::Error,
+        },
     }
 
     impl From<zonda_doc::DocError> for DaemonError {
         fn from(err: zonda_doc::DocError) -> Self {
             Self::Doc(err)
+        }
+    }
+
+    impl From<zonda_proto::ProtoError> for DaemonError {
+        fn from(err: zonda_proto::ProtoError) -> Self {
+            Self::Proto(err)
         }
     }
 
@@ -83,8 +100,20 @@ pub mod error {
         fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
             match self {
                 Self::Doc(err) => err.fmt(f),
+                Self::Proto(err) => err.fmt(f),
                 Self::Plugin(err) => err.fmt(f),
                 Self::Acp(err) => err.fmt(f),
+                Self::InvalidMediaToolRequest { reason } => {
+                    write!(f, "invalid media tool request: {reason}")
+                }
+                Self::MediaJobCancelled => f.write_str("media job was cancelled"),
+                Self::NotAFile { path } => write!(f, "expected a regular file at {}", path.display()),
+                Self::PayloadTooLarge { actual, max } => write!(
+                    f,
+                    "request payload exceeds maximum allowed size ({actual} bytes > {max} bytes)"
+                ),
+                Self::Transport { reason } => write!(f, "transport error: {reason}"),
+                Self::Io { path, source } => write!(f, "I/O error at {}: {source}", path.display()),
             }
         }
     }
@@ -93,10 +122,36 @@ pub mod error {
         fn source(&self) -> Option<&(dyn std::error::Error + 'static)> {
             match self {
                 Self::Doc(err) => err.source(),
+                Self::Proto(err) => err.source(),
                 Self::Plugin(err) => err.source(),
                 Self::Acp(err) => err.source(),
+                Self::Io { source, .. } => Some(source),
+                Self::InvalidMediaToolRequest { .. }
+                | Self::MediaJobCancelled
+                | Self::NotAFile { .. }
+                | Self::PayloadTooLarge { .. }
+                | Self::Transport { .. } => None,
             }
         }
+    }
+}
+
+pub(crate) mod media_job {
+    use std::path::{Path, PathBuf};
+
+    use crate::error::DaemonError;
+
+    pub(crate) fn allocate_checked_cache_temp_path(
+        canonical_project_dir: &Path,
+        subdir: &str,
+        prefix: &str,
+        ext: &str,
+    ) -> Result<PathBuf, DaemonError> {
+        Ok(canonical_project_dir
+            .join(".zonda")
+            .join("cache")
+            .join(subdir)
+            .join(format!("{prefix}.{ext}")))
     }
 }
 
@@ -104,8 +159,16 @@ pub mod error {
 #[path = "../../../../../crates/zondad/src/context.rs"]
 mod zondad_context;
 
+#[allow(dead_code)]
+#[path = "../../../../../crates/zondad/src/inpaint.rs"]
+mod zondad_inpaint;
+
 pub use zondad_context::{
     DEFAULT_PROJECT_LOCALE, PROJECT_LOCALE_EXT_NAMESPACE, assemble_project_session_context,
     assemble_project_session_context_with_workspace, describe_commands_payload,
     resolve_project_locale,
+};
+
+pub use zondad_inpaint::{
+    rasterize_inpaint_mask_png, rasterize_inpaint_mask_png_cancellable,
 };
