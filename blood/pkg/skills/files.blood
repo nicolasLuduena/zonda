@@ -1,0 +1,93 @@
+// Careful file access: every path here may have been planted by somebody else.
+namespace zonda.skills
+
+/// Rust's `Path::join` for one more name.
+priv fn join_path(dir: str, name: str) -> str { if dir.ends_with("/") { "$dir$name" } else { "$dir/$name" } }
+
+/// Whether `path` is `root` or lies below it. Both have their links resolved.
+priv fn is_within(path: str, root: str) -> bool {
+    path == root || root == "/" || path.starts_with("$root/")
+}
+
+/// The kind of `path`, following links; `.None` when it can't be looked at, as in Rust's `is_dir`.
+priv fn kind_of(path: str) -> Option<std.sys.FileKind> needs { std.sys.Fs } {
+    try { Option.Some(std.sys.Fs.stat_follow_os(std.path.OsPath.from_str(path))?.kind) } catch {
+        std.sys.IoError { .. } => .None,
+    }
+}
+
+priv fn is_dir(path: str) -> bool needs { std.sys.Fs } { kind_of(path) is .Some(.Dir) }
+
+priv fn is_file(path: str) -> bool needs { std.sys.Fs } { kind_of(path) is .Some(.File) }
+
+/// Rust's `fs::create_dir_all`. `Fs.make_dir_all` accepts a link without looking where it leads, and
+/// names other errors for a file in the way.
+priv fn create_dir_all(path: str) needs { std.sys.Fs } fails { std.sys.IoError } {
+    if path.is_empty() { return () }
+    let missing_parent = try { std.sys.Fs.create_dir_mode(path, 511)?; return () } catch {
+        e => e.kind is .NotFound,
+    }
+    if missing_parent { create_dir_all(parent_of(path))? }
+    try { std.sys.Fs.create_dir_mode(path, 511)? } catch {
+        // It was there already, or somebody else has just made it.
+        std.sys.IoError { path: at, kind } => if !is_dir(path) { fail std.sys.IoError { path: at.clone(), kind } },
+    }
+}
+
+/// What stands before the last name in `path`; nothing when that is all there is.
+priv fn parent_of(path: str) -> str {
+    let end = path.len()
+    while end > 0 && path.byte(end - 1) == '/' { end -= 1 }
+    while end > 0 && path.byte(end - 1) != '/' { end -= 1 }
+    while end > 1 && path.byte(end - 1) == '/' { end -= 1 }
+    "${path[..end]}"
+}
+
+/// Reads the regular file at `path`, whose links are resolved already, if it has at most `max` bytes.
+/// The caller has looked at the file, but it can be replaced in between: so a link is refused, a FIFO
+/// doesn't make this wait, and a file that grows is cut off.
+priv fn read_bounded(path: std.path.OsPath, max: u64) -> Vec<u8> needs { std.sys.Fs } fails { zonda.doc.DocError } {
+    let shown = std.text.from_utf8_lossy(path.view_of())
+    let fd = try { std.sys.Fs.open_mode_os(path, .ReadNonBlockNoFollow, 0)? } catch { e => fail io_doc_error(shown, e) }
+    defer std.sys.Fs.close_quiet(move fd)
+    let stat = try { std.sys.Fs.stat_fd(fd)? } catch { e => fail io_doc_error(shown, e) }
+    if !(stat.kind is .File) {
+        fail .Io { path: shown, kind: "InvalidInput", detail: "not a regular file" }
+    }
+    if stat.len > max { fail .FileTooLarge { actual: stat.len, max } }
+    let out = std.bytes.Bytes.with_capacity(stat.len)
+    while out.len() <= max {
+        // One byte more than allowed is enough to know.
+        let room = std.num.min(max - out.len(), 65_535) + 1
+        let got = try { std.sys.Fs.read_some_max(fd, mut out, room)? } catch { e => fail io_doc_error(shown, e) }
+        if got == 0 { return std.bytes.Bytes.into_vec(move out) }
+    }
+    fail .FileTooLarge { actual: out.len(), max }
+}
+
+priv fn io_doc_error(path: str, e: std.sys.IoError) -> zonda.doc.DocError {
+    zonda.doc.DocError.Io { path: path.clone(), kind: io_kind_name(e.kind), detail: e.kind.message() }
+}
+
+/// The name of Rust's `std::io::ErrorKind`.
+priv fn io_kind_name(kind: std.sys.IoKind) -> str {
+    match kind {
+        .NotFound => "NotFound",
+        .Denied => "PermissionDenied",
+        .Exists => "AlreadyExists",
+        .NotDir => "NotADirectory",
+        .IsDir => "IsADirectory",
+        .Invalid => "InvalidInput",
+        .NotEmpty => "DirectoryNotEmpty",
+        .TimedOut => "TimedOut",
+        .BrokenPipe => "BrokenPipe",
+        .UnexpectedEof => "UnexpectedEof",
+        .WouldBlock => "WouldBlock",
+        .Other { code } => {
+            if code == std.os.ELOOP { "FilesystemLoop" }
+            else if code == std.os.ENAMETOOLONG { "InvalidFilename" }
+            else if code == std.os.EROFS { "ReadOnlyFilesystem" }
+            else { "Other" }
+        },
+    }
+}

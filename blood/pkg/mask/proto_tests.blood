@@ -1,0 +1,403 @@
+// Translated acceptance and unit tests from `crates/zonda-proto/tests/acceptance_inpaint_edit_proto.rs`,
+// `crates/zonda-proto/tests/acceptance_matte_segment_proto.rs`, and `crates/zonda-proto/src/matte.rs`.
+namespace zonda.mask
+
+priv fn valid_rect() -> NormalizedMaskRect {
+    NormalizedMaskRect { x: 0.1f32, y: 0.2f32, width: 0.4f32, height: 0.3f32 }
+}
+
+priv fn valid_stroke() -> InpaintBrushStroke {
+    InpaintBrushStroke {
+        points: [
+            NormalizedMaskPoint { x: 0.2f32, y: 0.25f32 },
+            NormalizedMaskPoint { x: 0.5f32, y: 0.75f32 },
+        ],
+        radius: 0.05f32,
+    }
+}
+
+priv fn make_inpaint_req(prompt: Option<str>) -> InpaintEditRequest {
+    InpaintEditRequest {
+        asset_id: .Some("media-1"),
+        mask: .NormalizedRects { rects: [valid_rect()] },
+        prompt: prompt.clone(),
+        apply_mode: .ImportOnly,
+    }
+}
+
+test "inpaint enums, constants, and strict JSON roundtrip contract" {
+    assert MAX_INPAINT_PROMPT_BYTES == 4_096
+    assert MAX_INPAINT_MASK_RECTS >= 16
+    assert MAX_INPAINT_BRUSH_STROKES >= 64
+    assert MAX_INPAINT_STROKE_POINTS >= 256
+
+    assert InpaintMode.Erase.as_str() == "erase"
+    assert InpaintMode.Inpaint.as_str() == "inpaint"
+    assert InpaintApplyMode.default() == .ImportOnly
+    assert InpaintApplyMode.ImportOnly.as_str() == "import_only"
+    assert InpaintApplyMode.ReplaceLayerAsset.as_str() == "replace_layer_asset"
+    assert InpaintApplyMode.AddLayerAbove.as_str() == "add_layer_above"
+
+    // NormalizedRects / BrushStrokes / CacheMaskPath mask roundtrips + deny_unknown_fields.
+    let masks = [
+        InpaintMask.NormalizedRects { rects: [valid_rect()] },
+        InpaintMask.BrushStrokes { strokes: [valid_stroke()] },
+        InpaintMask.CacheMaskPath { path: ".zonda/cache/inpaint_masks/custom_mask.png" },
+    ]
+    for m in masks {
+        m.validate()?
+        let encoded = m.to_json_str()
+        let decoded = InpaintMask.from_json_str(encoded)?
+        assert decoded == m
+        let with_extra = "${encoded[..encoded.len() - 1]},\"unexpected_extra_field\":true}"
+        assert (try InpaintMask.from_json_str(with_extra)) is .Err(.MalformedJson { class: .Data, .. })
+    }
+
+    // Full request roundtrip + deny_unknown_fields.
+    let full_req = InpaintEditRequest {
+        asset_id: .Some("media-hero"),
+        composition_id: .Some("comp-main"),
+        page_id: .Some("page-1"),
+        layer_id: .Some("layer-hero"),
+        tool_id: .Some("mock.inpaint.local"),
+        mask: .NormalizedRects { rects: [valid_rect()] },
+        prompt: .Some("replace logo with clean matte ceramic texture"),
+        seed: .Some(42u64),
+        apply_mode: .ReplaceLayerAsset,
+    }
+    full_req.validate()?
+    let full_json = full_req.to_json_str()
+    let full_dec = InpaintEditRequest.from_json_str(full_json)?
+    assert full_dec == full_req
+    let full_extra = "${full_json[..full_json.len() - 1]},\"unexpected_extra_field\":true}"
+    assert (try InpaintEditRequest.from_json_str(full_extra)) is .Err(.MalformedJson { class: .Data, .. })
+
+    // Minimal JSON request defaults apply_mode to ImportOnly.
+    let minimal_json = r#"{"asset_id":"media-hero","mask":{"kind":"normalized_rects","rects":[{"x":0.25,"y":0.25,"width":0.5,"height":0.5}]}}"#
+    let minimal = InpaintEditRequest.from_json_str(minimal_json)?
+    minimal.validate()?
+    assert minimal.apply_mode == .ImportOnly
+    assert minimal.effective_mode() == .Erase
+    assert minimal.normalized_prompt() is .None
+
+    // Result roundtrip + deny_unknown_fields.
+    let result = InpaintEditResult {
+        job_id: "mjob-1",
+        tool_id: "mock.inpaint.local",
+        mode: .Inpaint,
+        source_asset_id: "media-hero",
+        apply_mode: .ReplaceLayerAsset,
+        output_asset_id: .Some("media-edited-1"),
+        output_relative_path: .Some("assets/media-edited-1.png"),
+        applied_layer_id: .Some("layer-hero"),
+    }
+    let res_json = result.to_json_str()
+    let res_dec = InpaintEditResult.from_json_str(res_json)?
+    assert res_dec == result
+    let res_extra = "${res_json[..res_json.len() - 1]},\"unexpected_extra_field\":true}"
+    assert (try InpaintEditResult.from_json_str(res_extra)) is .Err(.MalformedJson { class: .Data, .. })
+}
+
+test "effective_mode and normalized_prompt distinguish erase and inpaint" {
+    let empty_prompts: Vec<Option<str>> = [.None, .Some(""), .Some("   "), .Some("\t\n  ")]
+    for p in empty_prompts {
+        let req = make_inpaint_req(p)
+        req.validate()?
+        assert req.normalized_prompt() is .None
+        assert req.effective_mode() == .Erase
+    }
+
+    let filled = make_inpaint_req(.Some("  warm sunlit oak desk  "))
+    filled.validate()?
+    assert filled.normalized_prompt() == .Some("warm sunlit oak desk")
+    assert filled.effective_mode() == .Inpaint
+
+    let max_prompt = "a".repeat(MAX_INPAINT_PROMPT_BYTES)
+    let boundary_req = make_inpaint_req(.Some(move max_prompt))
+    boundary_req.validate()?
+    assert boundary_req.effective_mode() == .Inpaint
+}
+
+test "adversarial mask rects reject out-of-bounds, non-finite, zero-size, and overflow" {
+    let ok_rects = [
+        NormalizedMaskRect { x: 0.0f32, y: 0.0f32, width: 1.0f32, height: 1.0f32 },
+        NormalizedMaskRect { x: 0.25f32, y: 0.25f32, width: 0.75f32, height: 0.75f32 },
+    ]
+    for r in ok_rects { r.validate()? }
+
+    let nan = std.f32.NAN
+    let inf = std.f32.INFINITY
+    let neg_inf = std.f32.NEG_INFINITY
+    let bad_rects = [
+        NormalizedMaskRect { x: -0.01f32, y: 0.0f32, width: 0.5f32, height: 0.5f32 },
+        NormalizedMaskRect { x: 0.0f32, y: -0.01f32, width: 0.5f32, height: 0.5f32 },
+        NormalizedMaskRect { x: 1.01f32, y: 0.0f32, width: 0.1f32, height: 0.1f32 },
+        NormalizedMaskRect { x: 0.0f32, y: 0.0f32, width: 0.0f32, height: 0.5f32 },
+        NormalizedMaskRect { x: 0.0f32, y: 0.0f32, width: 0.5f32, height: 0.0f32 },
+        NormalizedMaskRect { x: 0.0f32, y: 0.0f32, width: -0.2f32, height: 0.5f32 },
+        NormalizedMaskRect { x: 0.6f32, y: 0.0f32, width: 0.5f32, height: 0.5f32 },
+        NormalizedMaskRect { x: 0.0f32, y: 0.7f32, width: 0.5f32, height: 0.4f32 },
+        NormalizedMaskRect { x: nan, y: 0.0f32, width: 0.5f32, height: 0.5f32 },
+        NormalizedMaskRect { x: 0.0f32, y: inf, width: 0.5f32, height: 0.5f32 },
+        NormalizedMaskRect { x: 0.0f32, y: 0.0f32, width: neg_inf, height: 0.5f32 },
+        NormalizedMaskRect { x: 0.0f32, y: 0.0f32, width: 0.5f32, height: nan },
+    ]
+    for r in bad_rects {
+        assert (try r.validate()) is .Err(.InvalidField { .. })
+    }
+
+    assert (try InpaintMask.NormalizedRects { rects: [] }.validate()) is .Err(.InvalidField { .. })
+    let too_many: Vec<NormalizedMaskRect> = []
+    for _ in 0..(MAX_INPAINT_MASK_RECTS + 1) { too_many.push(valid_rect()) }
+    assert (try InpaintMask.NormalizedRects { rects: move too_many }.validate()) is .Err(.InvalidField { .. })
+}
+
+test "adversarial brush strokes and cache mask paths are rejected" {
+    assert (try InpaintMask.BrushStrokes { strokes: [] }.validate()) is .Err(.InvalidField { .. })
+    assert (try InpaintBrushStroke { points: [], radius: 0.05f32 }.validate()) is .Err(.InvalidField { .. })
+
+    for bad_radius in [0.0f32, -0.05f32, 1.01f32, std.f32.NAN, std.f32.INFINITY, std.f32.NEG_INFINITY] {
+        let s = InpaintBrushStroke { points: [NormalizedMaskPoint { x: 0.5f32, y: 0.5f32 }], radius: bad_radius }
+        assert (try s.validate()) is .Err(.InvalidField { .. })
+    }
+
+    let bad_pts = [
+        NormalizedMaskPoint { x: -0.001f32, y: 0.5f32 },
+        NormalizedMaskPoint { x: 1.001f32, y: 0.5f32 },
+        NormalizedMaskPoint { x: 0.5f32, y: -0.1f32 },
+        NormalizedMaskPoint { x: 0.5f32, y: 1.5f32 },
+        NormalizedMaskPoint { x: std.f32.NAN, y: 0.5f32 },
+        NormalizedMaskPoint { x: 0.5f32, y: std.f32.INFINITY },
+    ]
+    for pt in bad_pts {
+        assert (try pt.validate()) is .Err(.InvalidField { .. })
+    }
+
+    let too_many_strokes: Vec<InpaintBrushStroke> = []
+    for _ in 0..(MAX_INPAINT_BRUSH_STROKES + 1) { too_many_strokes.push(valid_stroke()) }
+    assert (try InpaintMask.BrushStrokes { strokes: move too_many_strokes }.validate()) is .Err(.InvalidField { .. })
+
+    let too_many_pts: Vec<NormalizedMaskPoint> = []
+    for _ in 0..(MAX_INPAINT_STROKE_POINTS + 1) {
+        too_many_pts.push(NormalizedMaskPoint { x: 0.5f32, y: 0.5f32 })
+    }
+    assert (try InpaintBrushStroke { points: move too_many_pts, radius: 0.05f32 }.validate()) is .Err(.InvalidField { .. })
+
+    // Cross-stroke total points cap: 5 strokes x 2000 points = 10,000 > 8,192.
+    let big_strokes: Vec<InpaintBrushStroke> = []
+    for _ in 0..5u64 {
+        let pts: Vec<NormalizedMaskPoint> = []
+        for _ in 0..2_000u64 { pts.push(NormalizedMaskPoint { x: 0.5f32, y: 0.5f32 }) }
+        big_strokes.push(InpaintBrushStroke { points: move pts, radius: 0.1f32 })
+    }
+    assert (try InpaintMask.BrushStrokes { strokes: move big_strokes }.validate()) is .Err(.InvalidField { .. })
+
+    for valid_path in [".zonda/cache/mask.png", ".zonda/cache/inpaint_masks/job-123.png"] {
+        InpaintMask.CacheMaskPath { path: valid_path.clone() }.validate()?
+    }
+
+    let bad_paths = [
+        "",
+        "   ",
+        "/etc/passwd.png",
+        "/tmp/mask.png",
+        "assets/hero.png",
+        "zonda.json",
+        ".zonda/cache/",
+        ".zonda/cache/.png",
+        ".zonda/cache/mask.jpg",
+        ".zonda/cache/mask.webp",
+        ".zonda/cache/../../../etc/passwd.png",
+        ".zonda/cache/sub/../../assets/hero.png",
+        "..\\.zonda\\cache\\mask.png",
+        ".zonda/cache/mask\u{0000}.png",
+        ".zonda/history.db",
+        "C:\\temp\\mask.png",
+    ]
+    for bp in bad_paths {
+        assert (try InpaintMask.CacheMaskPath { path: bp.clone() }.validate()) is .Err(_)
+    }
+}
+
+test "adversarial inpaint_edit request targets, prompts, and apply modes" {
+    let no_target = InpaintEditRequest {
+        mask: .NormalizedRects { rects: [valid_rect()] },
+    }
+    assert (try no_target.validate()) is .Err(.InvalidField { field: "asset_id", .. })
+
+    for mode in [InpaintApplyMode.ReplaceLayerAsset, InpaintApplyMode.AddLayerAbove] {
+        let missing_layer = InpaintEditRequest {
+            asset_id: .Some("media-hero"),
+            composition_id: .Some("comp-1"),
+            page_id: .Some("page-1"),
+            mask: .NormalizedRects { rects: [valid_rect()] },
+            apply_mode: mode,
+        }
+        assert (try missing_layer.validate()) is .Err(.InvalidField { field: "layer_id", .. })
+    }
+
+    let layer_only = InpaintEditRequest {
+        composition_id: .Some("comp-1"),
+        page_id: .Some("page-1"),
+        layer_id: .Some("layer-hero"),
+        mask: .NormalizedRects { rects: [valid_rect()] },
+        apply_mode: .ReplaceLayerAsset,
+    }
+    layer_only.validate()?
+
+    let too_long = InpaintEditRequest {
+        asset_id: .Some("media-hero"),
+        mask: .NormalizedRects { rects: [valid_rect()] },
+        prompt: .Some("x".repeat(MAX_INPAINT_PROMPT_BYTES + 1)),
+    }
+    assert (try too_long.validate()) is .Err(.InvalidField { field: "prompt", .. })
+
+    let nul_prompt = InpaintEditRequest {
+        asset_id: .Some("media-hero"),
+        mask: .NormalizedRects { rects: [valid_rect()] },
+        prompt: .Some("clean\u{0000}background"),
+    }
+    assert (try nul_prompt.validate()) is .Err(.InvalidField { field: "prompt", .. })
+
+    for bad_tool in ["", "   ", "../evil", "tool/slash", "tool\u{0000}nul", "bad tool"] {
+        let req = InpaintEditRequest {
+            asset_id: .Some("media-hero"),
+            tool_id: .Some(bad_tool.clone()),
+            mask: .NormalizedRects { rects: [valid_rect()] },
+        }
+        assert (try req.validate()) is .Err(.InvalidField { field: "tool_id", .. })
+    }
+}
+
+test "matte apply mode, foreground hints, ULP boundary, and serde contract" {
+    assert MatteApplyMode.default() == .ImportOnly
+    assert MatteApplyMode.ImportOnly.as_str() == "import_only"
+    assert MatteApplyMode.ReplaceLayerAsset.as_str() == "replace_layer_asset"
+    assert MatteApplyMode.AddLayerAbove.as_str() == "add_layer_above"
+
+    // Valid hints + JSON roundtrip.
+    let valid_hints = [
+        MatteForegroundHint.Point { x: 0.0f64, y: 0.0f64 },
+        MatteForegroundHint.Point { x: 1.0f64, y: 1.0f64 },
+        MatteForegroundHint.Point { x: 0.5f64, y: 0.25f64 },
+        MatteForegroundHint.Box { x: 0.0f64, y: 0.0f64, width: 1.0f64, height: 1.0f64 },
+        MatteForegroundHint.Box { x: 0.25f64, y: 0.125f64, width: 0.5f64, height: 0.75f64 },
+    ]
+    for h in valid_hints {
+        h.validate()?
+        let s = h.to_json_str()
+        assert MatteForegroundHint.from_json_str(s)? == h
+    }
+
+    // ULP overflow at unit boundary (from `crates/zonda-proto/src/matte.rs` unit test).
+    let ulp_bad = [
+        MatteForegroundHint.Box { x: 1.0f64, y: 0.0f64, width: 1e-17f64, height: 0.5f64 },
+        MatteForegroundHint.Box { x: 0.0f64, y: 1.0f64, width: 0.5f64, height: 1e-17f64 },
+        MatteForegroundHint.Box { x: 1e-17f64, y: 0.0f64, width: 1.0f64, height: 0.5f64 },
+        MatteForegroundHint.Box { x: 0.0f64, y: 1e-17f64, width: 0.5f64, height: 1.0f64 },
+    ]
+    for h in ulp_bad {
+        assert (try h.validate()) is .Err(.InvalidField { .. })
+    }
+
+    let invalid_hints = [
+        MatteForegroundHint.Point { x: -0.01f64, y: 0.5f64 },
+        MatteForegroundHint.Point { x: 1.01f64, y: 0.5f64 },
+        MatteForegroundHint.Point { x: 0.5f64, y: -0.01f64 },
+        MatteForegroundHint.Point { x: 0.5f64, y: 1.01f64 },
+        MatteForegroundHint.Point { x: std.f64.NAN, y: 0.5f64 },
+        MatteForegroundHint.Point { x: 0.5f64, y: std.f64.INFINITY },
+        MatteForegroundHint.Point { x: std.f64.NEG_INFINITY, y: 0.5f64 },
+        MatteForegroundHint.Box { x: 0.1f64, y: 0.1f64, width: 0.0f64, height: 0.5f64 },
+        MatteForegroundHint.Box { x: 0.1f64, y: 0.1f64, width: 0.5f64, height: 0.0f64 },
+        MatteForegroundHint.Box { x: 0.1f64, y: 0.1f64, width: -0.2f64, height: 0.5f64 },
+        MatteForegroundHint.Box { x: 0.1f64, y: 0.1f64, width: 0.5f64, height: -0.2f64 },
+        MatteForegroundHint.Box { x: -0.1f64, y: 0.1f64, width: 0.5f64, height: 0.5f64 },
+        MatteForegroundHint.Box { x: 0.1f64, y: -0.1f64, width: 0.5f64, height: 0.5f64 },
+        MatteForegroundHint.Box { x: 0.6f64, y: 0.1f64, width: 0.5f64, height: 0.5f64 },
+        MatteForegroundHint.Box { x: 0.1f64, y: 0.8f64, width: 0.5f64, height: 0.3f64 },
+        MatteForegroundHint.Box { x: std.f64.NAN, y: 0.1f64, width: 0.5f64, height: 0.5f64 },
+        MatteForegroundHint.Box { x: 0.1f64, y: 0.1f64, width: std.f64.INFINITY, height: 0.5f64 },
+    ]
+    for bad in invalid_hints {
+        assert (try bad.validate()) is .Err(.InvalidField { .. })
+    }
+
+    assert (try MatteForegroundHint.from_json_str(r#"{"kind":"point","x":0.5,"y":0.5,"extra":true}"#)) is .Err(.MalformedJson { class: .Data, .. })
+}
+
+test "matte segment request bounded parse and adversarial validation" {
+    let minimal = MatteSegmentRequest.from_json_bytes(b"{ \"asset_id\": \"media-hero\" }")?
+    assert minimal.asset_id == .Some("media-hero")
+    assert minimal.apply_mode == .ImportOnly
+    assert minimal.foreground_hint is .None
+
+    let full = MatteSegmentRequest {
+        composition_id: .Some("comp-main"),
+        page_id: .Some("page-1"),
+        layer_id: .Some("layer-subject"),
+        tool_id: .Some("user.matte.birefnet"),
+        foreground_hint: .Some(.Box { x: 0.1f64, y: 0.2f64, width: 0.5f64, height: 0.6f64 }),
+        apply_mode: .ReplaceLayerAsset,
+    }
+    full.validate()?
+    let enc = full.to_json_str()
+    let dec = MatteSegmentRequest.from_json_bytes(std.bytes.of_str(enc))?
+    assert dec == full
+
+    // Unknown field denied.
+    assert (try MatteSegmentRequest.from_json_bytes(b"{ \"asset_id\": \"media-1\", \"rogue\": 123 }")) is .Err(.MalformedJson { class: .Data, .. })
+
+    // Oversized payload rejected before decode.
+    let oversized: Vec<u8> = Vec.with_capacity_u8(zonda.proto.DEFAULT_MAX_PROTO_JSON_BYTES + 1)
+    let _ = oversized.write_zeroed_u8(zonda.proto.DEFAULT_MAX_PROTO_JSON_BYTES + 1, { mut dst: [u8] =>
+        let i: u64 = 0
+        while i < dst.len() { dst[i] = ' '; i += 1 }
+        dst.len()
+    })
+    assert (try MatteSegmentRequest.from_json_bytes(oversized.view_of())) is .Err(.PayloadTooLarge { .. })
+
+    // Bad identifiers / traversal rejected.
+    for bad_id in ["", "   ", "../escape", "a/b", "a\\b", "..", "id\u{0000}nul"] {
+        let req = MatteSegmentRequest { asset_id: .Some(bad_id.clone()) }
+        assert (try req.validate()) is .Err(_)
+    }
+}
+
+test "matte segment result validation and relative path checks" {
+    let valid_sha = "a".repeat(64)
+    let replace_res = MatteSegmentResult {
+        job_id: "media-job-1",
+        tool_id: "user.matte.birefnet",
+        source_asset_id: "media-src",
+        output_asset_id: "media-cutout-1",
+        relative_path: "assets/media-cutout-1.png",
+        width: 512u32,
+        height: 512u32,
+        sha256: valid_sha.clone(),
+        apply_mode: .ReplaceLayerAsset,
+        composition_id: .Some("comp-main"),
+        page_id: .Some("page-1"),
+        target_layer_id: .Some("layer-subject"),
+        revision: .Some(4u64),
+    }
+    replace_res.validate()?
+    let enc = replace_res.to_json_str()
+    assert MatteSegmentResult.from_json_str(enc)? == replace_res
+    let extra = "${enc[..enc.len() - 1]},\"unexpected\":1}"
+    assert (try MatteSegmentResult.from_json_str(extra)) is .Err(.MalformedJson { class: .Data, .. })
+
+    // Curdir, trailing slash, double slash, traversal rejected.
+    for bad in ["assets/.", "assets/./cutout.png", "assets/dir/", "assets//a.png", "../escape.png"] {
+        let r = MatteSegmentResult { relative_path: bad.clone(), apply_mode: .ImportOnly, target_layer_id: .None, ..replace_res.clone() }
+        assert (try r.validate()) is .Err(_)
+    }
+
+    // Invalid dims, sha256, and apply_mode missing IDs.
+    assert (try MatteSegmentResult { width: 0u32, ..replace_res.clone() }.validate()) is .Err(.InvalidField { .. })
+    assert (try MatteSegmentResult { height: zonda.doc.MAX_CANVAS_DIMENSION + 1u32, ..replace_res.clone() }.validate()) is .Err(.InvalidField { .. })
+    assert (try MatteSegmentResult { sha256: "ABC", ..replace_res.clone() }.validate()) is .Err(.InvalidField { .. })
+    assert (try MatteSegmentResult { sha256: "A".repeat(64), ..replace_res.clone() }.validate()) is .Err(.InvalidField { .. })
+    assert (try MatteSegmentResult { target_layer_id: .None, ..replace_res.clone() }.validate()) is .Err(.InvalidField { .. })
+    assert (try MatteSegmentResult { apply_mode: .AddLayerAbove, created_layer_id: .None, ..replace_res.clone() }.validate()) is .Err(.InvalidField { .. })
+}

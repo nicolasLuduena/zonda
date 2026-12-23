@@ -1,0 +1,178 @@
+/// Translated from the first three tests of `crates/zonda-ui/tests/acceptance_turn_diff_ui.rs`.
+/// The fourth, a run of the whole app, is in `live_tests.blood`.
+namespace zonda_ui.panels.compare
+
+priv fn sample_link() -> zonda.chats.TurnSnapshotLink {
+    zonda.chats.TurnSnapshotLink { pre_snapshot_id: "snap-000001", post_snapshot_id: "snap-000002", pre_revision: 0, post_revision: 2 }
+}
+
+priv fn near(a: f32, b: f32) -> bool { std.f32.abs(a - b) < 0.001 }
+
+priv fn split_of(s: TurnCompareState) -> f32 { if s.active() is .Some(one) { one.split_position } else { -1.0 } }
+priv fn mode_of(s: TurnCompareState) -> Option<CompareViewMode> { if s.active() is .Some(one) { .Some(one.mode) } else { .None } }
+
+test "turn_diff.blood knows nothing of the window, the engine, the daemon or languages" {
+    provide { std.sys.SystemFs } {
+        let src = std.sys.Fs.read_text("apps/zonda_ui/panels/compare/turn_diff.blood")?
+        assert src.contains("namespace zonda_ui.panels.compare")
+        for forbidden in ["ui.View", "ui.Window", "ui.Scene", "kit.", "zonda.engine", "zondad", "zonda.acp", "enum Language", "enum Locale", "enum Lang"] {
+            assert !src.contains(forbidden)
+        }
+    }
+}
+
+test "comparing a turn: split, clamping, the three views, zoom and pan, and leaving" {
+    assert VIEWPORT_COMPARE_OVERLAY_KEY == "viewport-compare-overlay"
+    assert VIEWPORT_COMPARE_BAR_KEY == "viewport-compare-bar"
+    assert VIEWPORT_COMPARE_DIVIDER_KEY == "viewport-compare-divider"
+    assert VIEWPORT_COMPARE_TOGGLE_BTN_KEY == "viewport-compare-toggle-btn"
+    assert VIEWPORT_COMPARE_EXIT_BTN_KEY == "viewport-compare-exit-btn"
+    assert VIEWPORT_COMPARE_MODE_LABEL_KEY == "viewport-compare-mode-label"
+    assert near(DEFAULT_SPLIT_POSITION, 0.5)
+    assert MIN_SPLIT_POSITION > 0.0 && MIN_SPLIT_POSITION < DEFAULT_SPLIT_POSITION
+    assert MAX_SPLIT_POSITION < 1.0 && MAX_SPLIT_POSITION > DEFAULT_SPLIT_POSITION
+
+    let s = TurnCompareState {}
+    assert !s.is_active() && s.active() is .None
+
+    // Rust toggles here; the button under a turn does it in `turn_compare_tests.blood`.
+    s.enter("thread-1", "turn-1", sample_link())
+    assert s.is_active() && s.active() is .Some(one) && one.thread_id == "thread-1" && one.turn_id == "turn-1" && one.snapshot_link == sample_link()
+    assert mode_of(s) == .Some(.SplitWipe) && near(split_of(s), DEFAULT_SPLIT_POSITION)
+
+    s.set_split_position(-2.0)
+    assert near(split_of(s), MIN_SPLIT_POSITION)
+    s.set_split_position(4.0)
+    assert near(split_of(s), MAX_SPLIT_POSITION)
+    s.set_split_position(0.35)
+    assert near(split_of(s), 0.35)
+    s.set_split_position(std.f32.NAN)
+    assert near(split_of(s), 0.35)
+    s.set_split_position(std.f32.INFINITY)
+    assert near(split_of(s), 0.35)
+
+    for next in [CompareViewMode.Before, CompareViewMode.After, CompareViewMode.SplitWipe] {
+        assert s.toggle_before_after() == .Some(next) && mode_of(s) == .Some(next)
+    }
+
+    let .Some(zoomed) = zonda.canvas_math.CanvasViewportTransform.new([100.0, 50.0, 600.0, 400.0], 320u32, 240u32, 2.0, [24.0, -16.0], [0.0, 0.0], 2.0) else { assert false; return }
+    let split = compute_compare_overlay_layout(zoomed, .SplitWipe, 0.25)
+    assert split.canvas_rect == zoomed.fitted_rect
+    let cx = split.canvas_rect[0]
+    let cy = split.canvas_rect[1]
+    let cw = split.canvas_rect[2]
+    let ch = split.canvas_rect[3]
+    assert near(split.divider_x, cx + cw * 0.25)
+    assert near(split.before_clip_rect[0], cx) && near(split.before_clip_rect[1], cy)
+    assert near(split.before_clip_rect[2], cw * 0.25) && near(split.before_clip_rect[3], ch)
+    assert near(split.after_clip_rect[0], cx + cw * 0.25) && near(split.after_clip_rect[2], cw * 0.75)
+
+    let before = compute_compare_overlay_layout(zoomed, .Before, 0.25)
+    assert before.before_clip_rect == zoomed.fitted_rect && near(before.after_clip_rect[2], 0.0)
+    let after = compute_compare_overlay_layout(zoomed, .After, 0.25)
+    assert near(after.before_clip_rect[2], 0.0) && after.after_clip_rect == zoomed.fitted_rect
+
+    // Pulling the divider brings the split view back.
+    s.set_mode(.Before)
+    s.set_split_from_pointer_x(cx + cw * 0.7, split.canvas_rect)
+    assert mode_of(s) == .Some(.SplitWipe) && near(split_of(s), 0.7)
+
+    s.dismiss()
+    assert !s.is_active() && s.active() is .None
+}
+
+test "a pointer or a canvas that is no place moves nothing" {
+    let s = TurnCompareState {}
+    // Without a comparison nothing happens at all.
+    s.set_split_position(0.2)
+    s.set_mode(.After)
+    s.set_error(.Some("no"))
+    s.set_split_from_pointer_x(10.0, [0.0, 0.0, 100.0, 100.0])
+    assert !s.is_active() && s.toggle_before_after() is .None
+
+    s.enter("t", "turn", sample_link())
+    s.set_mode(.Before)
+    for canvas in [[0.0f32, 0.0, 0.0, 100.0], [0.0, 0.0, -5.0, 100.0], [std.f32.NAN, 0.0, 100.0, 100.0], [0.0, 0.0, std.f32.INFINITY, 100.0]] {
+        s.set_split_from_pointer_x(10.0, canvas)
+        assert mode_of(s) == .Some(.Before) && near(split_of(s), 0.5)
+    }
+    s.set_split_from_pointer_x(std.f32.NAN, [0.0, 0.0, 100.0, 100.0])
+    assert mode_of(s) == .Some(.Before) && near(split_of(s), 0.5)
+}
+
+test "loading and an error: one ends the other" {
+    let s = TurnCompareState {}
+    s.enter("t", "turn", sample_link())
+    assert s.active() is .Some(a) && a.loading && a.error is .None
+    s.set_error(.Some("lost"))
+    assert s.active() is .Some(b) && !b.loading && b.error == .Some("lost")
+    s.set_loading(false)
+    assert s.active() is .Some(c) && c.error == .Some("lost")
+    s.set_loading(true)
+    assert s.active() is .Some(d) && d.loading && d.error is .None
+}
+
+test "receipt, undo guards and every message in English, Spanish and a language that lacks them" {
+    let turn = zonda.chats.ChatTurn {
+        turn_id: "turn-1", turn_index: 1, prompt: "Inspect", assistant_text: "Done", thought_text: .None, steps: [], attachments: []
+        status: .Completed, stop_reason: .Some(.EndTurn), error: .None, started_at: "2026-12-20T00:00:00Z", completed_at: .Some("2026-12-20T00:00:01Z")
+        snapshot_link: .None, diff_summary: .None
+    }
+    assert !zonda_ui.panels.chat.should_show_turn_receipt(turn)
+    turn.snapshot_link = .Some(zonda.chats.TurnSnapshotLink { pre_snapshot_id: "snap-1", post_snapshot_id: "snap-2", pre_revision: 4, post_revision: 4 })
+    assert !zonda_ui.panels.chat.should_show_turn_receipt(turn)
+    let summary = zonda.chats.TurnDiffSummary.default()
+    summary.deliverables.added.push("deliv-new")
+    summary.layers.added.push("layer-cta")
+    summary.layers.modified.push("layer-title")
+    summary.variables.modified.push("color.accent")
+    summary.copy_docs.added.push("docs/notes.md")
+    summary.copy_docs.modified.push("docs/caption.md")
+    turn.snapshot_link = .Some(sample_link())
+    turn.diff_summary = .Some(summary.clone())
+    assert zonda_ui.panels.chat.should_show_turn_receipt(turn)
+
+    let en = zonda_ui.Desk.new(zonda_ui.LaunchConfig {}, true)?
+    let es = zonda_ui.Desk.new(zonda_ui.LaunchConfig {}, true)?
+    let _ = es.i18n.set_locale("es")?
+    let en_view = zonda_ui.panels.chat.build_turn_receipt_view(en, sample_link(), .Some(summary.clone()), false)
+    let comparing = zonda_ui.panels.chat.build_turn_receipt_view(en, sample_link(), .Some(summary.clone()), true)
+    let es_view = zonda_ui.panels.chat.build_turn_receipt_view(es, sample_link(), .Some(summary.clone()), false)
+    assert en_view.revision_label.contains("0") && en_view.revision_label.contains("2")
+    assert en_view.summary_text != "" && en_view.total_changes == 6u64
+    assert en_view.compare_label != comparing.compare_label && en_view.undo_label != ""
+    assert en_view.summary_text != es_view.summary_text && en_view.compare_label != es_view.compare_label && en_view.undo_label != es_view.undo_label
+    for text in [en_view.revision_label.clone(), en_view.summary_text.clone(), en_view.compare_label.clone(), comparing.compare_label.clone(), en_view.undo_label.clone()] { assert !has_isolates(text) }
+
+    // When each guard holds is tested in `panels/chat/chat_turns_tests.blood`.
+    assert zonda_ui.panels.chat.localize_turn_undo_guard(en, .Allowed) is .None
+    for guard in [zonda_ui.panels.chat.TurnUndoGuard.AgentTurnRunning, zonda_ui.panels.chat.TurnUndoGuard.UnsavedCopyDocDrafts, zonda_ui.panels.chat.TurnUndoGuard.MissingSnapshotLink] {
+        let .Some(in_en) = zonda_ui.panels.chat.localize_turn_undo_guard(en, guard) else { assert false; return }
+        let .Some(in_es) = zonda_ui.panels.chat.localize_turn_undo_guard(es, guard) else { assert false; return }
+        assert in_en != in_es
+    }
+
+    for key in [
+        "turn-receipt-compare", "turn-receipt-compare-active", "turn-receipt-compare-tooltip", "turn-receipt-undo", "turn-receipt-undo-tooltip"
+        "turn-receipt-summary-generic", "turn-receipt-err-no-snapshot", "viewport-compare-before", "viewport-compare-after", "viewport-compare-split"
+        "viewport-compare-toggle-btn", "viewport-compare-toggle-tooltip", "viewport-compare-exit-btn", "viewport-compare-loading"
+    ] {
+        let a = en.say(key)
+        let b = es.say(key)
+        assert a != "" && a != key && b != "" && b != key && a != b && !has_isolates(a) && !has_isolates(b)
+    }
+
+    let sources: Vec<zonda.i18n.Source> = [
+        zonda.i18n.Source { locale: "en", file: "shell.ftl", text: zonda.i18n.EN_FTL.clone() }
+        zonda.i18n.Source { locale: "es", file: "shell.ftl", text: zonda.i18n.ES_FTL.clone() }
+        zonda.i18n.Source { locale: "fr", file: "shell.ftl", text: "locale-display-name = Français\n" }
+    ]
+    let fr = zonda_ui.Desk.new(zonda_ui.LaunchConfig {}, true)?
+    fr.i18n = zonda.i18n.from_sources(move sources)?
+    let _ = fr.i18n.set_locale("fr")?
+    assert fr.i18n.resolved_locale() == "fr"
+    assert zonda_ui.panels.chat.build_turn_receipt_view(fr, sample_link(), .Some(summary), false).undo_label == en_view.undo_label
+}
+
+/// Fluent's invisible marks around what is filled in. The window would draw them as boxes.
+priv fn has_isolates(text: str) -> bool { text.contains("\u{2068}") || text.contains("\u{2069}") }

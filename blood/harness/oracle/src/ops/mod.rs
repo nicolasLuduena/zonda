@@ -4,6 +4,8 @@
 
 mod acp;
 mod bus_variables;
+mod canvas;
+mod caption_styles;
 mod chats;
 mod doc;
 mod doc_captions;
@@ -15,12 +17,15 @@ mod doc_media;
 mod doc_variables;
 mod engine;
 mod i18n;
+mod mask;
 mod presets;
 mod proto;
 mod proto_layout;
+mod skills;
 mod snapshots;
 mod time;
 mod tool;
+mod transcript_cut;
 mod whisper;
 
 use std::error::Error;
@@ -37,6 +42,8 @@ type Table = &'static [(&'static str, Op)];
 const TABLES: &[Table] = &[
     acp::OPS,
     bus_variables::OPS,
+    canvas::OPS,
+    caption_styles::OPS,
     chats::OPS,
     doc::OPS,
     doc_captions::OPS,
@@ -48,12 +55,15 @@ const TABLES: &[Table] = &[
     doc_variables::OPS,
     engine::OPS,
     i18n::OPS,
+    mask::OPS,
     presets::OPS,
     proto::OPS,
     proto_layout::OPS,
+    skills::OPS,
     snapshots::OPS,
     time::OPS,
     tool::OPS,
+    transcript_cut::OPS,
     whisper::OPS,
     FILES,
 ];

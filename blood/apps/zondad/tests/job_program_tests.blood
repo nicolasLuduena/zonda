@@ -1,0 +1,235 @@
+// What a job's program may do to us: how it ends, how much it may send, and what of it is shown.
+namespace zondad
+
+const PYTHON: str = "/usr/bin/python3"
+const JOB_SECRET: str = "fake-not-a-real-secret-JOB0000"
+
+fn py(script: str, args: Vec<str>) -> JobProgram {
+    let all: Vec<str> = ["-c", script.clone()]
+    for a in args { all.push(a.clone()) }
+    JobProgram { tool_id: "test.tool", binary: PYTHON, args: all, env: ["JOB_KEY=${JOB_SECRET}"], timeout_ms: 20_000, max_output_bytes: 65_536, keep_stdout: true, secrets: [JOB_SECRET] }
+}
+
+/// Runs `p` and stops it as soon as it announces progress, when `stop_on_progress` says so.
+fn run_py(p: JobProgram, stop_on_progress: bool) -> Result<Option<Vec<u8>>, JobError> needs { std.sys.Clock, std.sys.Process } {
+    let announced = std.sync.Atomic.new<u64>(0)
+    try run_job_program(p, || stop_on_progress && announced.load(.Acquire) > 0, |_value: f32| { let _ = announced.fetch_add(1, .AcqRel) })
+}
+
+/// Whether the process is gone, waiting a moment for the system to bury it.
+fn dies(pid: u64) -> bool needs { std.sys.Clock, std.sys.Process } {
+    for _ in 0..200 {
+        if (try std.sys.Process.kill(pid, 0)) is .Err(_) { return true }
+        std.sys.Clock.sleep(std.time.millis(10))
+    }
+    false
+}
+
+/// A program that has a child and a grandchild which ignore polite signals and hold none of our
+/// pipes. It writes all three process ids to the file it is given, then does what `then` says.
+fn family(then: str) -> str {
+    let nap = "import signal,time; signal.signal(signal.SIGTERM, signal.SIG_IGN); time.sleep(60)"
+    let child = "import subprocess,sys,time,os; g=subprocess.Popen([sys.executable,'-c',sys.argv[2]]); open(sys.argv[1],'w').write(f'{os.getpid()} {g.pid}'); time.sleep(60)"
+    let head = "import subprocess,sys,time,os\nN=subprocess.DEVNULL\nsubprocess.Popen([sys.executable,'-c',\"${child}\",sys.argv[1]+'.part',\"${nap}\"],stdin=N,stdout=N,stderr=N)\n"
+    let wait = "p=sys.argv[1]+'.part'\nwhile not os.path.exists(p) or len(open(p).read().split())<2: time.sleep(0.005)\nopen(sys.argv[1],'w').write(f'{os.getpid()} '+open(p).read())\n"
+    "${head}${wait}${then}"
+}
+
+fn family_is_gone(pids: str) needs { std.sys.Clock, std.sys.Fs, std.sys.Process, std.r#test.Asserts } fails { std.sys.IoError, std.Malformed } {
+    let count: u64 = 0
+    for word in std.sys.Fs.read_text(pids)?.split(" ") {
+        assert dies(std.num.parse_u64(word.trim()) ?? 0)
+        count += 1
+    }
+    assert count == 3
+}
+
+test "cancelling ends the program, its child and its grandchild" {
+    provide { std.sys.Host } {
+        let td = std.test.TempDir.with_prefix("zondad_job_cancel_")?
+        defer std.test.TempDir.close_quiet(move td)
+        let pids = std.path.join(td.path(), "pids")
+        let began = std.sys.Clock.now()
+        let result = run_py(py(family("print('ZONDA_PROGRESS:0.5',file=sys.stderr,flush=True)\ntime.sleep(60)"), [pids.clone()]), true)
+        assert result is .Ok(.None)
+        assert std.sys.Clock.now() - began < 5_000_000_000
+        family_is_gone(pids)?
+    }
+}
+
+test "a timeout ends the whole group" {
+    provide { std.sys.Host } {
+        let td = std.test.TempDir.with_prefix("zondad_job_timeout_")?
+        defer std.test.TempDir.close_quiet(move td)
+        let pids = std.path.join(td.path(), "pids")
+        let p = py(family("time.sleep(60)"), [pids.clone()])
+        p.timeout_ms = 1_500
+        let result = run_py(p, false)
+        assert result is .Err(JobError { status: 504, .. })
+        family_is_gone(pids)?
+    }
+}
+
+test "a program that ends well or badly leaves no process behind that could touch the artifact" {
+    provide { std.sys.Host } {
+        let td = std.test.TempDir.with_prefix("zondad_job_left_")?
+        defer std.test.TempDir.close_quiet(move td)
+        let good = std.path.join(td.path(), "good")
+        let printed = run_py(py(family("print('done',end='')"), [good.clone()]), false)
+        let .Ok(.Some(bytes)) = printed else { assert false; return }
+        assert std.bytes.eq(bytes.view_of(), b"done")
+        family_is_gone(good)?
+        let bad = std.path.join(td.path(), "bad")
+        assert run_py(py(family("sys.exit(3)"), [bad.clone()]), false) is .Err(JobError { status: 500, .. })
+        family_is_gone(bad)?
+    }
+}
+
+test "a program that floods us is stopped at the limit" {
+    provide { std.sys.Host } {
+        let td = std.test.TempDir.with_prefix("zondad_job_flood_")?
+        defer std.test.TempDir.close_quiet(move td)
+        let pids = std.path.join(td.path(), "pids")
+        let p = py(family("while True: sys.stdout.write('x'*4096)"), [pids.clone()])
+        p.max_output_bytes = 10_000
+        let result = run_py(p, false)
+        assert result is .Err(JobError { status: 413, .. })
+        family_is_gone(pids)?
+    }
+}
+
+test "output of exactly the limit is kept, and one byte more is too much" {
+    provide { std.sys.Host } {
+        for extra in 0..2u64 {
+            let p = py("import sys; sys.stdout.write('x'*(20000+${extra}))", [])
+            p.max_output_bytes = 20_000
+            match run_py(p, false) {
+                .Ok(.Some(bytes)) => { assert extra == 0; assert bytes.len() == 20_000 }
+                .Err(e) => { assert extra == 1; assert e.status == 413 }
+                _ => assert false,
+            }
+        }
+    }
+}
+
+test "what a program prints is thrown away when its artifact is a file" {
+    provide { std.sys.Host } {
+        let p = py("import sys; sys.stdout.write('x'*3000000)", [])
+        p.max_output_bytes = 10
+        p.keep_stdout = false
+        let result = run_py(p, false)
+        let .Ok(.Some(bytes)) = result else { assert false; return }
+        assert bytes.is_empty()
+    }
+}
+
+test "an error quotes a bounded part of stderr and no secret" {
+    provide { std.sys.Host } {
+        let p = py("import os,sys\nfor i in range(4000): print('key', os.environ['JOB_KEY'], file=sys.stderr)\nsys.stderr.write('y'*3000000)\nsys.exit(2)", [])
+        match run_py(p, false) {
+            .Err(e) => {
+                assert e.message.len() < MAX_JOB_STDERR_CAPTURE_BYTES + 512
+                assert !e.message.contains(JOB_SECRET)
+                assert !e.message.contains("fake-not")
+                assert e.message.contains("[REDACTED]")
+            }
+            _ => assert false,
+        }
+    }
+}
+
+test "a program gets only its three pipes and only the environment it was given" {
+    provide { std.sys.Host } {
+        let result = run_py(py("import os; print(sorted(int(f) for f in os.listdir('/proc/self/fd') if os.path.exists('/proc/self/fd/'+f)), sorted(k for k in os.environ if k != 'LC_CTYPE'))", []), false)
+        let .Ok(.Some(bytes)) = result else { assert false; return }
+        assert std.text.from_utf8_slice(bytes.view_of())?.trim() == "[0, 1, 2] ['JOB_KEY']"
+    }
+}
+
+test "a program that is not there is an error and not a crash" {
+    provide { std.sys.Host } {
+        let p = py("", [])
+        p.binary = "/nonexistent/zonda-tool"
+        assert run_py(p, false) is .Err(JobError { status: 404, .. })
+    }
+}
+
+/// Feeds `text` to a fresh reader in pieces of `size` bytes and answers what it keeps.
+fn read_stderr(text: str, secrets: Vec<str>, size: u64) -> (str, Vec<f32>) {
+    let said = JobStderr.new(secrets)
+    let shared = std.sync.Atomic.new<u32>(0)
+    let bytes = std.bytes.of_str(text)
+    let seen: Vec<f32> = []
+    let at: u64 = 0
+    while at < bytes.len() {
+        let end = std.num.min<u64>(bytes.len(), at + size)
+        shared.store(0, .Release)
+        said.take(bytes[at..end], |v: f32| { shared.store((v * 100.0f32).to_u32() + 1, .Release) })
+        let n = shared.load(.Acquire)
+        if n > 0 { seen.push((n - 1).to_f32()) }
+        at = end
+    }
+    (said.finish(|_v: f32| ()), seen)
+}
+
+test "progress lines are reported and the rest is kept, however the pipe cuts them" {
+    for size in [1u64, 3, 7, 1000] {
+        let (text, seen) = read_stderr("loading\n ZONDA_PROGRESS: 0.25 \nZONDA_PROGRESS:nan\nZONDA_PROGRESS:x\nend", [], size)
+        assert text == "loading\nZONDA_PROGRESS:nan\nZONDA_PROGRESS:x\nend"
+        assert seen == [25.0f32]
+    }
+}
+
+test "a long line is cut at its limit and takes nothing from the next" {
+    let long = std.text.repeat("a", 3 * MAX_JOB_STDERR_LINE_BYTES)
+    let (text, _) = read_stderr("${long}\nnext", [], 1000)
+    assert text == "${std.text.repeat("a", MAX_JOB_STDERR_LINE_BYTES)}\nnext"
+}
+
+test "a secret that a limit cuts in two does not show its first half" {
+    // At the end of a line that is too long.
+    for shown in 1..JOB_SECRET.len() {
+        let pad = std.text.repeat("a", MAX_JOB_STDERR_LINE_BYTES - shown)
+        let (text, _) = read_stderr("${pad}${JOB_SECRET}\nnext", [JOB_SECRET], 512)
+        assert text == "${pad}\nnext"
+    }
+    // At the end of everything that is kept.
+    let line = std.text.repeat("b", 1023)
+    let full = std.text.repeat("${line}\n", 15)
+    for shown in 1..JOB_SECRET.len() {
+        let pad = std.text.repeat("c", 1024 - shown)
+        let (text, _) = read_stderr("${full}${pad}${JOB_SECRET}\nmore\n", [JOB_SECRET], 512)
+        assert text == "${full}${pad}"
+    }
+}
+
+test "a secret of several lines that the limit cuts, also right between two of them, does not show its start" {
+    let secret = "-----BEGIN KEY-----\nfakefakefake0001\nfakefakefake0002\n-----END KEY-----"
+    let line = std.text.repeat("b", 1023)
+    let full = std.text.repeat("${line}\n", 15)
+    // `shown` bytes of the secret fit in the last 1024.
+    for shown in 1..secret.len() + 1 {
+        let pad = std.text.repeat("c", 1024 - shown)
+        let (text, _) = read_stderr("${full}${pad}${secret}\nmore\n", [secret.clone()], 512)
+        assert text == "${full}${pad}"
+    }
+}
+
+test "a limit on one line does not show the lines of a secret behind it" {
+    let secret = "-----BEGIN KEY-----\nfakefakefake0001\nfakefakefake0002\n-----END KEY-----"
+    let pad = std.text.repeat("a", MAX_JOB_STDERR_LINE_BYTES - 5)
+    let (text, _) = read_stderr("${pad}${secret}\nnext", [secret], 512)
+    assert text == "${pad}\n[REDACTED]\n[REDACTED]\n[REDACTED]\nnext"
+}
+
+test "a secret is found with and without the blanks around it" {
+    for secret in ["${JOB_SECRET}\n", " ${JOB_SECRET}\r\n\n", JOB_SECRET.clone()] {
+        for said in ["bad key ${secret}", "bad key ${JOB_SECRET}", "bad key ${JOB_SECRET}\n", "bad key ${secret}more"] {
+            let (text, _) = read_stderr(said, [secret.clone()], 7)
+            assert text.starts_with("bad key") && text.contains("[REDACTED]") && !text.contains(JOB_SECRET)
+        }
+    }
+    // Blanks alone hide nothing, and hiding them would garble the text.
+    let (text, _) = read_stderr("a b", [" ", "\n"], 7)
+    assert text == "a b"
+}

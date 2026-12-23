@@ -1,0 +1,131 @@
+// Our jobs and the Rust daemon's record provenance in the same project at the same time.
+namespace zondad
+
+/// One change to the project as the Rust daemon makes it: alone, on what the disk holds.
+fn commit_alone(project: str, turn: std.sync.Channel<()>, tx: |zonda.engine.ProjectStore| -> zonda.proto.Transaction) -> str needs { std.sys.Fs } {
+    let _ = turn.recv() ?? return ""
+    defer { let _ = turn.send(()) }
+    let made: Option<str> = try {
+        let store = zonda.engine.ProjectStore.open(project)?
+        let diff = store.commit(tx(store), "2026-01-01T00:00:00Z")?
+        "{\"project_dir\":\"${project}\",\"base_revision\":${diff.base_revision},\"revision\":${diff.revision},\"diff\":${diff.to_json_pretty()?}}"
+    }
+    made ?? ""
+}
+
+/// What the end of a job of the Rust daemon does: a new asset and its provenance.
+fn rust_job_ends(project: str, turn: std.sync.Channel<()>, picture: zonda.doc.SmartMedia, id: str) -> bool needs { std.sys.Fs } {
+    commit_alone(project, turn, |store: zonda.engine.ProjectStore| {
+        let media = picture.clone()
+        media.id = id.clone()
+        let record = provenance_of(store.project()) ?? zonda.tools.MediaProvenanceExt.default()
+        record.entries.insert(id.clone(), zonda.tools.MediaProvenanceEntry {
+            asset_id: id.clone(), relative_path: media.asset_path.clone(), tool_id: "rust.tool", tool_kind: .ImageGen, backend_kind: .HttpAsync,
+            created_at: "2026-01-01T00:00:00Z", sanitized_params: Map.new(), asset_sha256: media.sha256.clone(),
+        })
+        zonda.proto.Transaction { label: "Rust job", commands: [.AddSmartMedia { media }, .SetProjectExt { r#namespace: zonda.tools.MEDIA_PROVENANCE_EXT_NAMESPACE, value: .Some(record.to_json_str()) }] }
+    }) != ""
+}
+
+/// Stands in for the Rust daemon until it is asked for `/stop`. Before it carries out a change of
+/// ours, one of its own jobs ends, `intrusions` times: the change was made for a record that is
+/// out of date by then. Answers how many changes of ours it made.
+fn serve_changes(listener: std.os.Fd, project: str, turn: std.sync.Channel<()>, picture: zonda.doc.SmartMedia, intrusions: u64) -> u64 needs { std.sys.Fs, std.sys.Net } {
+    let served: u64 = 0
+    loop {
+        let conn = std.sys.Net.accept(listener) ?? return served
+        let rx = std.bytes.Bytes.new()
+        let start: u64 = 0
+        loop {
+            let n = std.sys.Net.recv_upto(conn, mut rx, 65_536) ?? 0
+            start = std.bytes.find(rx.view_of(), 0, rx.len(), b"\r\n\r\n") + 4
+            if n == 0 { break }
+            if start < rx.len() && (try std.json.Cursor.new(rx.view_range(start, rx.len())).raw()).is_ok() { break }
+        }
+        if std.bytes.starts_with(rx.view_of(), b"POST /stop") || start >= rx.len() { let _ = try std.sys.Net.close(move conn); return served }
+        if served < intrusions { let _ = rust_job_ends(project, turn, picture, "rust-between-${served}") }
+        served += 1
+        let tx: Option<zonda.proto.Transaction> = try { zonda.proto.Transaction.from_json_bytes(std.json.Cursor.new(rx.view_range(start, rx.len())).field("transaction")?.raw()?)? }
+        let answer = match tx { .Some(tx) => commit_alone(project, turn, |_store: zonda.engine.ProjectStore| tx.clone()), .None => "" }
+        let _ = try std.sys.Net.send(conn, "HTTP/1.1 ${if answer == "" { "500 Oops" } else { "200 OK" }}\r\nContent-Length: ${answer.len()}\r\nConnection: close\r\n\r\n${answer}")
+        let _ = try std.sys.Net.close(move conn)
+    }
+}
+
+test "no provenance is lost while jobs of both daemons end at once" {
+    provide { Machine, std.tasks.PoolTasks, media_import.MediaImportFfi } {
+        let td = std.test.TempDir.with_prefix("zondad_job_race_")?
+        defer std.test.TempDir.close_quiet(move td)
+        let project = job_project(td.path(), "race")?
+        let config = std.path.join(td.path(), "config")
+        std.sys.Fs.create_dir_mode(config, 0o700u32)?
+        let program = std.path.join(td.path(), "draw.py")
+        put_text(program, DRAW)?
+        let drawn = std.path.join(td.path(), "drawn.png")
+        let draw = std.sys.command(PYTHON)
+        draw.args = [program.clone(), drawn.clone()]
+        assert std.sys.Process.run_status(draw)?.status is .Code { code: 0 }
+        let picture = media_import.smart_media_import(project, drawn, "picture", media_import.ImportOptions { asset_file_name: .Some("picture.png"), is_ai_generated: true })?
+
+        let lock = std.sync.Channel.new<()>(1)
+        defer { std.sync.Channel.release(move lock) }
+        let _ = lock.send(())
+        let turn = std.sync.Channel.new<()>(1)
+        defer { std.sync.Channel.release(move turn) }
+        let _ = turn.send(())
+        let listener = std.sys.Net.listen(.V4 { ip: std.sys.Ipv4Addr.LOCALHOST, port: 0 }, std.sys.ListenOptions {})?
+        defer { std.sys.Net.close(move listener) ?? () }
+        let rust = RustDaemon { port: std.sys.Net.local_port(listener)?, token: std.text.repeat("ab", 32) }
+        let ended = std.sync.Atomic.new<u64>(0)
+        let served = scope {
+            let server = fork { serve_changes(listener, project, turn, picture, 10) }
+            let sides = Vec.new_linear<std.tasks.Task<(), std.tasks.NoError>>()
+            for side in 0..6u64 {
+                sides.push_linear(fork {
+                    for n in 0..5u64 {
+                        let good = if side < 3 {
+                            let tool = job_tool(.ImageGen, PYTHON, [program.clone(), "{output_path}"])
+                            tool.backend = .Some(.Subprocess(zonda.tools.SubprocessBackendConfig { binary: PYTHON, args_template: [program.clone(), "{output_path}"], env: Map.new(), timeout_ms: 20_000, max_output_bytes: 100_000, output_extension: .Some("png") }))
+                            let spec = MediaJobSpec { project_dir: project.clone(), config_dir: config.clone(), tool, params: Map.new() }
+                            run_media_job(spec, rust, lock, || false, |_v: f32| ()) is .Succeeded { .. }
+                        } else { rust_job_ends(project, turn, picture, "rust-${side}-${n}") }
+                        if good { let _ = ended.fetch_add(1, .AcqRel) }
+                    }
+                })
+            }
+            for side in move sides { std.tasks.Task.join_ok(move side) }
+            let limits = zonda.client.ClientTimeouts { headers_ms: 1_000, read_ms: 1_000, total_ms: 1_000 }
+            let _ = try zonda.client.http_exchange(.Some(zonda.client.LoopbackEndpoint { host: .Ipv4, port: rust.port }), rust.port, rust.token, .Post, "/stop", .Some("{}"), limits, 100)
+            std.tasks.Task.join_ok(move server)
+        }
+        assert ended.load(.Acquire) == 30
+        // 15 changes add an asset, and each of the others puts back what one before it replaced.
+        assert served > 15
+        let after = zonda.doc.load_project_dir(project)?
+        let record = provenance_of(after)?
+        assert after.media.len() == 40
+        assert record.entries.len() == 40
+        for id in after.media.keys_view() { assert record.entries.contains(id) }
+    }
+}
+
+fn entry_of(id: str, at: str) -> zonda.tools.MediaProvenanceEntry {
+    zonda.tools.MediaProvenanceEntry { asset_id: id.clone(), relative_path: "assets/a.png", tool_id: "t", tool_kind: .ImageGen, backend_kind: .Subprocess, created_at: at.clone(), sanitized_params: Map.new(), asset_sha256: "" }
+}
+
+fn record_of(entries: Vec<(str, str)>) -> zonda.tools.MediaProvenanceExt {
+    let out = zonda.tools.MediaProvenanceExt.default()
+    for (id, at) in entries { out.entries.insert(id.clone(), entry_of(id, at)) }
+    out
+}
+
+test "only what others changed is made again, and nothing comes back for an asset that was undone" {
+    let project = zonda.doc.Project.new("P", "2026-01-01T00:00:00Z")?
+    let changes = provenance_changes(record_of([("same", "1"), ("changed", "1"), ("undone", "1")]), record_of([("same", "1"), ("changed", "2"), ("added", "1")]))
+    let ids: Vec<str> = []
+    for c in changes { ids.push(c.asset_id.clone()) }
+    assert ids == ["changed", "added", "undone"]
+    // No asset is in this project, so nothing gets an entry and the undone one loses its own.
+    assert with_changes(record_of([("ours", "1"), ("undone", "1")]), changes, project) == record_of([("ours", "1")])
+    assert provenance_changes(record_of([("a", "1")]), record_of([("a", "1")])).is_empty()
+}

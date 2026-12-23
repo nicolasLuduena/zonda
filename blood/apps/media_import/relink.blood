@@ -1,0 +1,762 @@
+/// Finding moved media files again (Relink Missing Media), ported from
+/// `crates/zonda-media/src/relink.rs`. `consolidate.blood` holds the other half of that file.
+namespace media_import
+
+/// Maximum directory nesting depth scanned during search-directory Relink Missing Media.
+pub const MAX_RELINK_SEARCH_DEPTH: u64 = 8
+
+/// Maximum filesystem entries inspected during a single search-directory Relink Missing Media scan.
+pub const MAX_RELINK_SEARCH_ENTRIES: u64 = 4_096
+
+/// Maximum Smart Media assets processed in a single atomic bulk relink or consolidate Transaction
+/// (aligned with `zonda.proto.DEFAULT_MAX_COMMANDS_PER_TX`).
+pub const MAX_BULK_MEDIA_BATCH: u64 = 256
+
+/// Longest canonical path (`PATH_MAX`).
+const PATH_BUF_BYTES: u64 = 4096
+
+/// Room for `MAX_RELINK_SEARCH_ENTRIES` names of up to 255 bytes, each with a NUL.
+const NAMES_BUF_BYTES: u64 = MAX_RELINK_SEARCH_ENTRIES * 256
+
+/// Options controlling Relink Missing Media validation and matching.
+@derive(Copy, Eq, Show)
+pub struct RelinkOptions {
+    /// When `true`, require the candidate file's SHA-256 checksum to match `SmartMedia.sha256`.
+    pub require_checksum_match: bool = false
+}
+
+/// How a Relink Missing Media candidate was matched against the missing asset.
+@derive(Copy, Eq, Show)
+pub enum RelinkMatchKind {
+    /// Explicit file path whose SHA-256 matched the prior `SmartMedia.sha256`.
+    ExplicitSha256
+    /// Explicit file path with updated content (different SHA-256, matching `MediaKind`).
+    ExplicitPath
+    /// Located in a search directory via exact SHA-256 checksum match (even if renamed).
+    SearchSha256
+    /// Located in a search directory via matching filename and compatible `MediaKind`.
+    SearchFilename
+}
+
+pub fn RelinkMatchKind.as_str(k: RelinkMatchKind) -> str {
+    match k {
+        .ExplicitSha256 => "explicit_sha256",
+        .ExplicitPath => "explicit_path",
+        .SearchSha256 => "search_sha256",
+        .SearchFilename => "search_filename",
+    }
+}
+
+/// Result of preparing a single relinked `SmartMedia` record without mutating the source file.
+@derive(Eq, Show)
+pub struct RelinkOutcome {
+    pub media_id: str
+    pub previous_path: str
+    pub new_path: str
+    pub storage: zonda.doc.MediaStorage
+    pub match_kind: RelinkMatchKind
+    pub checksum_matched: bool
+    pub media: zonda.doc.SmartMedia
+    /// File this relink newly created in `<project>/assets/`, if any. Not part of the JSON.
+    pub created_asset_file: Option<str> = .None
+}
+
+/// Writes the JSON object that the daemon answers with for one relinked asset.
+pub fn write_relink_outcome(o: RelinkOutcome, mut w: std.json.Writer) {
+    w.begin_object()
+    w.field_str("media_id", o.media_id)
+    w.field_str("previous_path", o.previous_path)
+    w.field_str("new_path", o.new_path)
+    w.field_str("storage", o.storage.as_str())
+    w.field_str("match_kind", o.match_kind.as_str())
+    w.field_bool("checksum_matched", o.checksum_matched)
+    w.key("media")
+    zonda.doc.write_smart_media(o.media, mut w)
+    w.end_object()
+}
+
+/// Removes the files that `outcomes` created, for callers whose Transaction did not commit.
+/// Files the saved Project references stay.
+pub fn rollback_relinked_files(outcomes: Vec<RelinkOutcome>, project_dir: str) needs { std.sys.Fs } {
+    let created: Vec<str> = []
+    for outcome in outcomes {
+        if outcome.created_asset_file is .Some(path) { created.push(path.clone()) }
+    }
+    remove_unreferenced_assets(project_dir, created)
+}
+
+/// Commits `outcomes` as one undoable Transaction, as the daemon's relink request does. When that
+/// fails, the project is as before and the files the relink created are removed again.
+pub fn commit_relink(
+    mut store: zonda.engine.ProjectStore,
+    outcomes: Vec<RelinkOutcome>,
+    timestamp: str,
+) -> zonda.proto.DocumentDiff needs { std.sys.Fs } fails { zonda.engine.EngineError } {
+    let label = if outcomes.len() == 1 {
+        "Relink missing media `${outcomes[0].media_id}`"
+    } else {
+        "Relink ${outcomes.len()} missing media assets"
+    }
+    let media: Vec<zonda.doc.SmartMedia> = []
+    for outcome in outcomes { media.push(outcome.media.clone()) }
+    let committed = try commit_media_updates(mut store, label, media, timestamp)
+    match committed {
+        .Ok(diff) => diff,
+        .Err(err) => {
+            rollback_relinked_files(outcomes, store.project_dir())
+            fail err
+        },
+    }
+}
+
+/// Commits one `UpdateSmartMedia` command per record in a single Transaction.
+priv fn commit_media_updates(
+    mut store: zonda.engine.ProjectStore,
+    label: str,
+    media: Vec<zonda.doc.SmartMedia>,
+    timestamp: str,
+) -> zonda.proto.DocumentDiff needs { std.sys.Fs } fails { zonda.engine.EngineError } {
+    let commands: Vec<zonda.proto.Command> = []
+    for record in media {
+        commands.push(zonda.proto.Command.UpdateSmartMedia { media: record.clone() })
+    }
+    let tx = try {
+        zonda.proto.Transaction.new(label, move commands)?
+    } catch {
+        e => fail zonda.engine.EngineError.Proto(e),
+    }
+    store.commit(tx, timestamp)?
+}
+
+/// Removes the `created` files that the `zonda.json` on disk doesn't reference. When that document
+/// can't be read, all of them stay: a spare file is better than a broken reference.
+priv fn remove_unreferenced_assets(project_dir: str, created: Vec<str>) needs { std.sys.Fs } {
+    if created.is_empty() { return }
+    let loaded = try zonda.doc.load_project_dir(project_dir)
+    let .Ok(persisted) = loaded else { return }
+    let canonical = try zonda.doc.canonicalize_existing(project_dir)
+    let .Ok(canonical_project) = canonical else { return }
+
+    let referenced: Set<str> = Set.new()
+    for key in persisted.media.keys_view() {
+        let .Some(media) = persisted.media.get_view(key) else { continue }
+        if media.storage is .PathReference { continue }
+        let candidate = "$canonical_project/${media.asset_path}"
+        let resolved = try zonda.doc.canonicalize_existing(candidate)
+        if resolved is .Ok(path) { let _ = referenced.insert(path) }
+        let _ = referenced.insert(candidate)
+    }
+
+    for path in created {
+        if referenced.contains(path) { continue }
+        let resolved = try zonda.doc.canonicalize_existing(path)
+        if resolved is .Ok(canon) && referenced.contains(canon) { continue }
+        let _ = remove_file_quiet(path)
+    }
+}
+
+/// Whether `path` could be removed. What can't stays as an unused file, as in Rust.
+priv fn remove_file_quiet(path: str) -> bool needs { std.sys.Fs } {
+    try {
+        std.sys.Fs.remove(path)?
+        true
+    } catch {
+        std.sys.IoError { .. } => false,
+    }
+}
+
+/// Flushes the entries of the files in `assets/`, so that a power cut can't leave a
+/// saved `zonda.json` that names a file which is gone. (Rust doesn't do this.) Filesystems that
+/// can't flush a directory are passed over.
+priv fn sync_published_assets(canonical_project: str) needs { std.sys.Fs } fails { MediaError } {
+    let dirs: Vec<str> = ["$canonical_project/${zonda.doc.ASSETS_DIR_NAME}", canonical_project.clone()]
+    for dir in dirs {
+        let synced = try std.sys.Fs.sync_dir_os(std.path.OsPath.from_str(dir))
+        if synced is .Err(err) {
+            let code = io_kind_errno(err.kind)
+            if code == std.os.EINVAL || code == std.os.ENOTSUP || code == std.os.ENOSYS { continue }
+            fail MediaError.Io { path: dir.clone(), errno: code, detail: os_error_text(code) }
+        }
+    }
+}
+
+priv fn io_kind_errno(kind: std.sys.IoKind) -> i32 {
+    match kind {
+        .NotFound => std.os.ENOENT,
+        .Denied => std.os.EACCES,
+        .Exists => std.os.EEXIST,
+        .NotDir => std.os.ENOTDIR,
+        .IsDir => std.os.EISDIR,
+        .Invalid => std.os.EINVAL,
+        .Other { code } => code,
+        _ => std.os.EIO,
+    }
+}
+
+/// Runs a check of `zonda.doc` for a caller that fails with `MediaError`.
+priv fn doc_sha256_file(path: str) -> str needs { std.sys.Fs } fails { MediaError } {
+    try { zonda.doc.sha256_file(path)? } catch { e => fail MediaError.Doc(e) }
+}
+
+@derive(Copy, Eq)
+priv enum EntryKind { Other, File, Dir, Symlink }
+
+/// What stands at a path (`lstat`), and its canonical path unless it is a symlink.
+priv struct EntryInfo {
+    kind: EntryKind
+    size: u64
+    /// Empty for a symlink, and when `canonical_errno` isn't 0.
+    canonical: Vec<u8>
+    canonical_errno: i32
+}
+
+priv fn io_failure(path: [u8], code: i32) -> MediaError {
+    MediaError.Io { path: std.text.from_utf8_lossy(path), errno: code, detail: os_error_text(code) }
+}
+
+priv fn inspect_entry(path: [u8]) -> EntryInfo needs { MediaImportFfi } fails { MediaError } {
+    let info: Vec<i64> = [0i64, 0, 0]
+    let canon = alloc_zero_bytes(PATH_BUF_BYTES)
+    let canon_len: u64 = 0
+    let err_no: i32 = 0
+    let rc = MediaImportFfi.inspect_entry(
+        path,
+        mut info.items.slice_mut(0, 3),
+        mut canon.items.slice_mut(0, PATH_BUF_BYTES),
+        mut canon_len,
+        mut err_no,
+    )
+    if rc != M2_OK { fail io_failure(path, err_no) }
+    EntryInfo {
+        kind: match info[0] { 1 => .File, 2 => .Dir, 3 => .Symlink, _ => .Other },
+        size: if info[1] > 0 { info[1].cast_unsigned() } else { 0 },
+        canonical: canon.slice(0, canon_len),
+        canonical_errno: info[2].to_i32(),
+    }
+}
+
+priv struct ProbedMedia {
+    kind: zonda.doc.MediaKind
+    width: u32
+    height: u32
+    duration: Option<zonda.time.Ticks>
+    size_bytes: u64
+    sha256: str
+}
+
+/// Validates and re-probes `candidate_path` read-only without mutating it on disk, producing an
+/// updated `SmartMedia` record suitable for committing via `Command.UpdateSmartMedia`.
+///
+/// Enforces:
+/// - No `..` traversal or NUL bytes in `project_dir` or `candidate_path`.
+/// - `candidate_path` is a valid UTF-8, regular, readable, non-symlink file.
+/// - Supported media container/header matching `existing.kind`.
+/// - Optional exact SHA-256 verification when `options.require_checksum_match` is `true`.
+///
+/// A font outside the Project is copied into `<project>/assets/`, because fonts can never be
+/// `MediaStorage.PathReference`.
+pub fn relink_smart_media(
+    project_dir: str,
+    existing: zonda.doc.SmartMedia,
+    candidate_path: str,
+    options: RelinkOptions,
+) -> RelinkOutcome needs { MediaImportFfi, std.sys.Fs } fails { MediaError } {
+    relink_smart_media_bytes(project_dir, existing, std.bytes.of_str(candidate_path), options)?
+}
+
+/// As `relink_smart_media`, for a path from the system that need not be UTF-8. Such a candidate is
+/// refused, but with an error that says so.
+pub fn relink_smart_media_bytes(
+    project_dir: str,
+    existing: zonda.doc.SmartMedia,
+    candidate_path: [u8],
+    options: RelinkOptions,
+) -> RelinkOutcome needs { MediaImportFfi, std.sys.Fs } fails { MediaError } {
+    // Bytes that aren't UTF-8 become U+FFFD here, so separators, dots and NULs stay as they are.
+    let shown = std.text.from_utf8_lossy(candidate_path)
+    validate_path_no_traversal(project_dir)?
+    validate_path_no_traversal(shown)?
+    validate_smart_media(existing)?
+    let canonical_project = canonicalize_project_dir(project_dir)?
+
+    let entry = inspect_entry(candidate_path)?
+    if entry.kind is .Symlink {
+        fail MediaError.Doc(zonda.doc.DocError.PathTraversal { path: shown })
+    }
+    if !(entry.kind is .File) {
+        fail MediaError.OpenFailed { path: shown, message: "relink candidate must be a regular file" }
+    }
+    if entry.size == 0 {
+        fail MediaError.OpenFailed { path: shown, message: "relink candidate file is empty" }
+    }
+    if entry.canonical_errno != 0 { fail io_failure(candidate_path, entry.canonical_errno) }
+
+    let canon_shown = std.text.from_utf8_lossy(entry.canonical)
+    let canon_entry = inspect_entry(entry.canonical)?
+    if canon_entry.kind is .Symlink {
+        fail MediaError.Doc(zonda.doc.DocError.PathTraversal { path: canon_shown })
+    }
+    if !(canon_entry.kind is .File) {
+        fail MediaError.OpenFailed {
+            path: canon_shown,
+            message: "relink candidate must resolve to a regular file",
+        }
+    }
+    let canonical_candidate = bytes_prefix_to_str(entry.canonical, entry.canonical.len())?
+
+    let probed = probe_media_read_only(canonical_candidate)?
+    if probed.kind != existing.kind {
+        fail MediaError.KindMismatch {
+            media_id: existing.id.clone(),
+            expected: existing.kind,
+            found: probed.kind,
+        }
+    }
+    let checksum_matched = probed.sha256 == existing.sha256
+    if options.require_checksum_match && !checksum_matched {
+        fail MediaError.ChecksumMismatch {
+            media_id: existing.id.clone(),
+            expected: existing.sha256.clone(),
+            actual: probed.sha256.clone(),
+        }
+    }
+
+    let (storage, asset_path) = determine_relinked_storage(canonical_project, canonical_candidate, existing)?
+    let created_asset_file: Option<str> = .None
+    if (probed.kind is .Font) && (storage is .PathReference) {
+        let requested = requested_asset_name(canonical_candidate, .None)?
+        let (copied, created) = copy_asset_ffi(canonical_project, canonical_candidate, requested, false, probed.sha256)?
+        storage = .CopiedAsset
+        asset_path = copied
+        if created { created_asset_file = .Some("$canonical_project/$asset_path") }
+    }
+
+    let updated = zonda.doc.SmartMedia {
+        id: existing.id.clone(),
+        kind: probed.kind,
+        storage,
+        asset_path: asset_path.clone(),
+        sha256: probed.sha256.clone(),
+        size_bytes: probed.size_bytes,
+        width: probed.width,
+        height: probed.height,
+        duration: probed.duration,
+    }
+    let finished = try finish_relink(canonical_project, updated)
+    if finished is .Err(err) {
+        if created_asset_file is .Some(path) { let _ = remove_file_quiet(path) }
+        fail err
+    }
+
+    RelinkOutcome {
+        media_id: existing.id.clone(),
+        previous_path: existing.asset_path.clone(),
+        new_path: asset_path,
+        storage,
+        match_kind: if checksum_matched { .ExplicitSha256 } else { .ExplicitPath },
+        checksum_matched,
+        media: updated,
+        created_asset_file,
+    }
+}
+
+priv fn finish_relink(
+    canonical_project: str,
+    updated: zonda.doc.SmartMedia,
+) needs { std.sys.Fs } fails { MediaError } {
+    validate_smart_media(updated)?
+    // Also for a file that was there: a run that was stopped may have published it.
+    if !(updated.storage is .PathReference) { sync_published_assets(canonical_project)? }
+}
+
+/// Request-local bounded index over a search directory so bulk relink traverses the directory once
+/// and hashes/probes each candidate file at most once.
+priv struct RelinkSearchIndex {
+    by_size: Map<u64, Vec<str>>
+    by_name: Map<str, Vec<str>>
+    sha256_cache: Map<str, Option<str>>
+    probe_cache: Map<str, Option<zonda.doc.MediaKind>>
+    first_io_error: Option<MediaError>
+}
+
+priv fn note_io_error(mut first: Option<MediaError>, path: [u8], code: i32) {
+    if first is .None { first = .Some(io_failure(path, code)) }
+}
+
+priv fn child_path(dir: [u8], name: [u8]) -> Vec<u8> {
+    let out = std.bytes.Bytes.with_capacity(dir.len() + 1 + name.len())
+    out.push_bytes(dir)
+    if dir.len() == 0 || dir[dir.len() - 1] != '/' { out.push_byte('/') }
+    out.push_bytes(name)
+    std.bytes.Bytes.into_vec(move out)
+}
+
+/// `Path::starts_with` for canonical paths.
+priv fn is_within(path: [u8], root: [u8]) -> bool {
+    if root.len() == 1 && root[0] == '/' { return path.len() > 0 && path[0] == '/' }
+    if path.len() < root.len() { return false }
+    for i in 0..root.len() {
+        if path[i] != root[i] { return false }
+    }
+    path.len() == root.len() || path[root.len()] == '/'
+}
+
+priv fn add_path<K: std.Eq + std.Hash>(mut map: Map<K, Vec<str>>, move key: K, path: str) {
+    let paths: Vec<str> = map.lookup(key) ?? []
+    paths.push(path.clone())
+    map.insert(move key, paths)
+}
+
+priv fn RelinkSearchIndex.build(
+    search_dir: str,
+    needed_sizes: Set<u64>,
+    needed_names: Set<str>,
+) -> RelinkSearchIndex needs { MediaImportFfi } fails { MediaError } {
+    validate_path_no_traversal(search_dir)?
+    let root_entry = inspect_entry(std.bytes.of_str(search_dir))?
+    if root_entry.kind is .Symlink {
+        fail MediaError.Doc(zonda.doc.DocError.PathTraversal { path: search_dir.clone() })
+    }
+    if !(root_entry.kind is .Dir) {
+        fail MediaError.Doc(zonda.doc.DocError.NotADirectory { path: search_dir.clone() })
+    }
+    if root_entry.canonical_errno != 0 {
+        fail io_failure(std.bytes.of_str(search_dir), root_entry.canonical_errno)
+    }
+    let root = root_entry.canonical.clone()
+
+    let index = RelinkSearchIndex {
+        by_size: Map.new(),
+        by_name: Map.new(),
+        sha256_cache: Map.new(),
+        probe_cache: Map.new(),
+        first_io_error: .None,
+    }
+    let names = alloc_zero_bytes(NAMES_BUF_BYTES)
+    let stack: Vec<(Vec<u8>, u64)> = [(root.clone(), 0u64)]
+    let visited: u64 = 0
+
+    while !stack.is_empty() && visited < MAX_RELINK_SEARCH_ENTRIES {
+        let (dir, depth) = stack.pop() ?? break
+        // Consume the shared entry budget before collecting or sorting directory entries.
+        let names_len: u64 = 0
+        let read_errno: i32 = 0
+        let open_errno: i32 = 0
+        let rc = MediaImportFfi.list_dir_bounded(
+            dir,
+            MAX_RELINK_SEARCH_ENTRIES - visited,
+            mut names.items.slice_mut(0, NAMES_BUF_BYTES),
+            mut names_len,
+            mut read_errno,
+            mut open_errno,
+        )
+        if rc != M2_OK {
+            note_io_error(mut index.first_io_error, dir, open_errno)
+            continue
+        }
+        if read_errno != 0 {
+            visited += 1
+            note_io_error(mut index.first_io_error, dir, read_errno)
+        }
+
+        let subdirs: Vec<Vec<u8>> = []
+        let at: u64 = 0
+        while at < names_len {
+            let end = at
+            while names[end] != 0u8 { end += 1 }
+            let child = child_path(dir, names.view_of()[at..end])
+            at = end + 1
+            visited += 1
+            index.add_child(mut subdirs, child, root, depth, needed_sizes, needed_names)
+        }
+        // Pushed in reverse, so that the sorted order is the order in which they are searched.
+        while !subdirs.is_empty() {
+            let subdir = subdirs.pop() ?? break
+            stack.push((subdir, depth + 1))
+        }
+    }
+    index
+}
+
+priv fn RelinkSearchIndex.add_child(
+    mut index: RelinkSearchIndex,
+    mut subdirs: Vec<Vec<u8>>,
+    child: Vec<u8>,
+    root: Vec<u8>,
+    depth: u64,
+    needed_sizes: Set<u64>,
+    needed_names: Set<str>,
+) needs { MediaImportFfi } {
+    let inspected = try inspect_entry(child)
+    let entry = match inspected {
+        .Ok(entry) => entry,
+        .Err(err) => {
+            if index.first_io_error is .None { index.first_io_error = .Some(err) }
+            return
+        },
+    }
+    if entry.kind is .Symlink { return }
+    if entry.canonical_errno != 0 {
+        note_io_error(mut index.first_io_error, child, entry.canonical_errno)
+        return
+    }
+    if !is_within(entry.canonical, root) { return }
+    if entry.kind is .Dir {
+        if depth < MAX_RELINK_SEARCH_DEPTH { subdirs.push(entry.canonical.clone()) }
+        return
+    }
+    if !(entry.kind is .File) || entry.size == 0 { return }
+    // A path that isn't UTF-8 can't be stored in a project.
+    let text = try std.text.from_utf8_slice(entry.canonical)
+    let .Ok(path) = text else { return }
+
+    if needed_sizes.contains(entry.size) { add_path(mut index.by_size, entry.size, path) }
+    if last_path_segment(path) is .Some(name) && needed_names.contains(name) {
+        add_path(mut index.by_name, name, path)
+    }
+}
+
+priv fn RelinkSearchIndex.cached_sha256(
+    mut index: RelinkSearchIndex,
+    path: str,
+) -> Option<str> needs { std.sys.Fs } {
+    if index.sha256_cache.lookup(path) is .Some(cached) { return cached }
+    let hashed = try zonda.doc.sha256_file(path)
+    let computed = hashed.ok()
+    index.sha256_cache.insert(path.clone(), computed.clone())
+    computed
+}
+
+priv fn RelinkSearchIndex.cached_probe_kind(
+    mut index: RelinkSearchIndex,
+    path: str,
+) -> Option<zonda.doc.MediaKind> needs { MediaImportFfi, std.sys.Fs } {
+    if index.probe_cache.lookup(path) is .Some(cached) { return cached }
+    let probed = try probe_media_read_only(path)
+    let kind: Option<zonda.doc.MediaKind> = match probed {
+        .Ok(media) => .Some(media.kind),
+        .Err(_) => .None,
+    }
+    index.probe_cache.insert(path.clone(), kind)
+    kind
+}
+
+priv fn RelinkSearchIndex.find_for_missing(
+    mut index: RelinkSearchIndex,
+    missing: zonda.doc.MissingMedia,
+    options: RelinkOptions,
+) -> Option<(str, RelinkMatchKind)> needs { MediaImportFfi, std.sys.Fs } {
+    // 1. Exact byte-size + SHA-256 checksum match (highest priority, even if renamed).
+    let same_size: Vec<str> = index.by_size.lookup(missing.last_known_size_bytes) ?? []
+    for candidate in same_size {
+        if index.cached_sha256(candidate) == Option<str>.Some(missing.last_known_sha256.clone())
+            && index.cached_probe_kind(candidate) == Option<zonda.doc.MediaKind>.Some(missing.kind)
+        {
+            return .Some((candidate.clone(), .SearchSha256))
+        }
+    }
+
+    // 2. Filename match fallback when strict checksum matching is disabled.
+    if options.require_checksum_match { return .None }
+    let .Some(expected_name) = expected_file_name(missing) else { return .None }
+    let same_name: Vec<str> = index.by_name.lookup(expected_name) ?? []
+    for candidate in same_name {
+        if index.cached_probe_kind(candidate) == Option<zonda.doc.MediaKind>.Some(missing.kind) {
+            return .Some((candidate.clone(), .SearchFilename))
+        }
+    }
+    .None
+}
+
+/// Scans `search_dir` (strictly bounded by `MAX_RELINK_SEARCH_DEPTH` and
+/// `MAX_RELINK_SEARCH_ENTRIES`, never following symlinks) to locate a relocated file for `missing`.
+///
+/// Priority:
+/// 1. Exact byte-size + SHA-256 checksum match (`SearchSha256`), even if renamed.
+/// 2. Matching filename + compatible probed `MediaKind` (`SearchFilename`), when
+///    `options.require_checksum_match` is `false`.
+///
+/// If no match is found and an I/O error prevented reading one or more subdirectories or entries,
+/// fails with that error instead of silently reporting no match.
+pub fn find_relink_candidate(
+    search_dir: str,
+    missing: zonda.doc.MissingMedia,
+    options: RelinkOptions,
+) -> Option<(str, RelinkMatchKind)> needs { MediaImportFfi, std.sys.Fs } fails { MediaError } {
+    let index = search_index_for([missing.clone()], search_dir, options)?
+    let found = index.find_for_missing(missing, options)
+    if found is .None && index.first_io_error is .Some(err) { fail err.clone() }
+    found
+}
+
+priv fn search_index_for(
+    targets: Vec<zonda.doc.MissingMedia>,
+    search_dir: str,
+    options: RelinkOptions,
+) -> RelinkSearchIndex needs { MediaImportFfi } fails { MediaError } {
+    let needed_sizes: Set<u64> = Set.new()
+    let needed_names: Set<str> = Set.new()
+    for target in targets {
+        let _ = needed_sizes.insert(target.last_known_size_bytes)
+        if options.require_checksum_match { continue }
+        if expected_file_name(target) is .Some(name) { let _ = needed_names.insert(name) }
+    }
+    RelinkSearchIndex.build(search_dir, needed_sizes, needed_names)?
+}
+
+/// Scans `search_dir` once (bounded by `MAX_RELINK_SEARCH_DEPTH`, `MAX_RELINK_SEARCH_ENTRIES`, and
+/// `MAX_BULK_MEDIA_BATCH`) to relink missing `SmartMedia` entries in `project` without mutating any
+/// source files on disk.
+pub fn relink_missing_media_from_dir(
+    project_dir: str,
+    project: zonda.doc.Project,
+    search_dir: str,
+    media_id_filter: Option<str>,
+    options: RelinkOptions,
+) -> Vec<RelinkOutcome> needs { MediaImportFfi, std.sys.Fs } fails { MediaError } {
+    validate_path_no_traversal(project_dir)?
+    validate_path_no_traversal(search_dir)?
+    if media_id_filter is .Some(id) {
+        validate_media_id(id)?
+        if !project.media.contains(id) { fail MediaError.MediaNotFound { media_id: id.clone() } }
+    }
+
+    let missing_list = try {
+        zonda.doc.inspect_missing_media(project_dir, project)?
+    } catch {
+        e => fail MediaError.Doc(e),
+    }
+    let targets: Vec<zonda.doc.MissingMedia> = []
+    for missing in missing_list {
+        if media_id_filter is .Some(id) && missing.media_id != id { continue }
+        targets.push(missing.clone())
+    }
+    if targets.len() > MAX_BULK_MEDIA_BATCH {
+        fail MediaError.BatchLimitExceeded { actual: targets.len(), max: MAX_BULK_MEDIA_BATCH }
+    }
+    if targets.is_empty() { return [] }
+
+    let index = search_index_for(targets, search_dir, options)?
+    let outcomes: Vec<RelinkOutcome> = []
+    for target in targets {
+        let .Some(existing) = project.media.get_cloned(target.media_id) else { continue }
+        match index.find_for_missing(target, options) {
+            .Some((candidate, match_kind)) => {
+                let relinked = try relink_smart_media(project_dir, existing, candidate, options)
+                match relinked {
+                    .Ok(outcome) => outcomes.push(RelinkOutcome { match_kind, ..outcome }),
+                    .Err(err) => {
+                        rollback_relinked_files(outcomes, project_dir)
+                        fail err
+                    },
+                }
+            },
+            .None => {
+                if media_id_filter is .None { continue }
+                if index.first_io_error is .Some(err) { fail err.clone() }
+                fail MediaError.RelinkCandidateNotFound {
+                    media_id: target.media_id.clone(),
+                    search_dir: search_dir.clone(),
+                }
+            },
+        }
+    }
+
+    if outcomes.is_empty() && index.first_io_error is .Some(err) { fail err.clone() }
+    outcomes
+}
+
+/// The first bytes (up to 16) and the size of a regular file that can be read.
+priv fn inspect_media_file(path: str) -> (Vec<u8>, u64) needs { MediaImportFfi } fails { MediaError } {
+    let magic = alloc_zero_bytes(16)
+    let magic_len: u64 = 0
+    let size_bytes: u64 = 0
+    let canon = alloc_zero_bytes(PATH_BUF_BYTES)
+    let canon_len: u64 = 0
+    let err_buf = alloc_zero_bytes(ERR_BUF_BYTES)
+    let err_no: i32 = 0
+    let rc = MediaImportFfi.inspect_source(
+        std.bytes.of_str(path),
+        mut magic.items.slice_mut(0, 16),
+        mut magic_len,
+        mut size_bytes,
+        mut canon.items.slice_mut(0, PATH_BUF_BYTES),
+        mut canon_len,
+        mut err_buf.items.slice_mut(0, ERR_BUF_BYTES),
+        mut err_no,
+    )
+    if rc != M2_OK { fail map_c_error(rc, path, err_buf, err_no, 0, 0, "", "") }
+    (magic.slice(0, magic_len), size_bytes)
+}
+
+/// Probes a file as an import would, without changing anything.
+priv fn probe_media_read_only(path: str) -> ProbedMedia needs { MediaImportFfi, std.sys.Fs } fails { MediaError } {
+    let (leading, size_bytes) = inspect_media_file(path)?
+    if size_bytes == 0 {
+        fail MediaError.OpenFailed { path: path.clone(), message: "media file is empty" }
+    }
+    if is_font_candidate(path, leading) {
+        let font = try { zonda.doc.probe_font_file(path)? } catch { e => fail MediaError.Doc(e) }
+        return ProbedMedia {
+            kind: .Font,
+            width: 0,
+            height: 0,
+            duration: .None,
+            size_bytes: font.size_bytes,
+            sha256: font.sha256,
+        }
+    }
+    if is_known_image_magic(leading) {
+        let (width, height, image_size, sha256) = try {
+            zonda.doc.probe_image_file(path)?
+        } catch {
+            e => fail MediaError.Doc(e),
+        }
+        return ProbedMedia { kind: .Image, width, height, duration: .None, size_bytes: image_size, sha256 }
+    }
+    let (kind, width, height, duration) = probe_container(path)?
+    ProbedMedia { kind, width, height, duration, size_bytes, sha256: doc_sha256_file(path)? }
+}
+
+/// A file inside `<project>/assets/` is stored by its place in the project, any other by its path.
+priv fn determine_relinked_storage(
+    canonical_project: str,
+    canonical_candidate: str,
+    existing: zonda.doc.SmartMedia,
+) -> (zonda.doc.MediaStorage, str) needs { MediaImportFfi } fails { MediaError } {
+    let assets = "$canonical_project/${zonda.doc.ASSETS_DIR_NAME}"
+    let entry = try inspect_entry(std.bytes.of_str(assets))
+    if entry is .Ok(found) && found.kind is .Dir && found.canonical_errno == 0 {
+        let prefix = child_path(found.canonical, [])
+        let candidate = std.bytes.of_str(canonical_candidate)
+        if candidate.len() > prefix.len() && is_within(candidate, found.canonical) {
+            let inside = bytes_prefix_to_str(candidate.slice(prefix.len(), candidate.len()), PATH_BUF_BYTES)?
+            let relative = "${zonda.doc.ASSETS_DIR_NAME}/$inside"
+            let kept = (existing.storage is .ReflinkedAsset) && existing.asset_path == relative
+            return (if kept { .ReflinkedAsset } else { .CopiedAsset }, relative)
+        }
+    }
+    (.PathReference, canonical_candidate.clone())
+}
+
+/// The file name to look for when a file went missing.
+priv fn expected_file_name(missing: zonda.doc.MissingMedia) -> Option<str> {
+    let path = missing.expected_path
+    if !(missing.storage is .PathReference) && path.ends_with("/") { return .None }
+    last_path_segment(path)
+}
+
+/// `Path::file_name`.
+priv fn last_path_segment(path: str) -> Option<str> {
+    let end = path.len()
+    loop {
+        while end > 0 && path.byte(end - 1) == '/' { end -= 1 }
+        if end == 0 { return .None }
+        let start = end
+        while start > 0 && path.byte(start - 1) != '/' { start -= 1 }
+        let segment = "${path[start..end]}"
+        if segment == ".." { return .None }
+        if segment != "." { return .Some(segment) }
+        end = start
+    }
+}

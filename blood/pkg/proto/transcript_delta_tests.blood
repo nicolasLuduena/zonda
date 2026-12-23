@@ -1,0 +1,179 @@
+// Tests for `transcript_delta.blood`: the third test of `acceptance_transcript_cut_proto.rs` (the other
+// two are in `command_tests.blood`), and the edges that only the module's own comments mention.
+namespace zonda.proto
+
+priv fn td_ms(ms: i64) -> zonda.time.Ticks { zonda.time.Ticks.new(ms * 705_600) }
+
+priv fn td_range(start: i64, end: i64) -> zonda.time.TimeRange {
+    zonda.time.TimeRange { start: td_ms(start), end: td_ms(end) }
+}
+
+priv fn td_word(text: str, start: i64, end: i64) -> zonda.doc.TranscriptWord {
+    zonda.doc.TranscriptWord {
+        index: 0,
+        text: text.clone(),
+        start: td_ms(start),
+        end: td_ms(end),
+        confidence_bps: .Some(9900),
+    }
+}
+
+priv fn td_doc(words: Vec<zonda.doc.TranscriptWord>) -> zonda.doc.TranscriptDocument {
+    let numbered = words.clone()
+    for i in 0..numbered.len() { numbered[i].index = i.to_u32() }
+    zonda.doc.TranscriptDocument {
+        schema_version: zonda.doc.TRANSCRIPT_SCHEMA_VERSION,
+        id: "tr-1",
+        source_media_id: .Some("media-av"),
+        language: "en",
+        words: move numbered,
+    }
+}
+
+priv fn td_asset(doc: zonda.doc.TranscriptDocument) -> zonda.doc.TranscriptAsset fails { zonda.doc.DocError } {
+    let json = doc.to_json_pretty()?
+    zonda.doc.TranscriptAsset {
+        id: doc.id.clone(),
+        source_media_id: doc.source_media_id.clone(),
+        language: doc.language.clone(),
+        asset_path: "assets/transcripts/tr-1.json",
+        sha256: zonda.doc.sha256_bytes(std.bytes.of_str(json)),
+        size_bytes: json.len(),
+        word_count: doc.words.len().to_u32(),
+        duration: doc.duration(),
+    }
+}
+
+/// `count` words of 100 ms with 50 ms between them, all different unless `same` is given.
+priv fn td_long(count: u64, same: Option<str>) -> Vec<zonda.doc.TranscriptWord> {
+    let words: Vec<zonda.doc.TranscriptWord> = []
+    for i in 0..count {
+        let start = i.cast_signed() * 150
+        words.push(td_word(if same is .Some(text) { text.clone() } else { "w$i" }, start, start + 100))
+    }
+    words
+}
+
+priv fn td_cut(
+    old_asset: zonda.doc.TranscriptAsset,
+    new_asset: zonda.doc.TranscriptAsset,
+    word_ranges: Vec<zonda.time.TimeRange>,
+    removed: zonda.doc.TranscriptWord,
+) -> DiffOp {
+    .TranscriptCutApplied {
+        composition_id: "comp-1",
+        transcript_id: "tr-1",
+        removed_ranges: [td_range(200, 450)],
+        transcript_removed_ranges: word_ranges.clone(),
+        old_timeline_duration: td_ms(1000),
+        new_timeline_duration: td_ms(750),
+        track_deltas: [],
+        audio_track_deltas: [],
+        timed_shape_transitions: [],
+        old_transcript_asset: old_asset.clone(),
+        new_transcript_asset: new_asset.clone(),
+        removed_words: [removed.clone()],
+        reverted: false,
+    }
+}
+
+test "acceptance_transcript_cut_proto: the applied diff round-trips and its invariants are checked" {
+    let old_doc = td_doc([td_word("Hello", 0, 200), td_word("um", 200, 450), td_word("world", 450, 700)])
+    let new_doc = td_doc([td_word("Hello", 0, 200), td_word("world", 200, 450)])
+    let removed: Vec<zonda.doc.TranscriptWord> = [old_doc.words[1].clone()]
+    let ranges: Vec<zonda.time.TimeRange> = [td_range(200, 450)]
+
+    assert apply_transcript_words_delta(old_doc, ranges, removed, false)? == new_doc
+    assert apply_transcript_words_delta(new_doc, ranges, removed, true)? == old_doc
+
+    let old_asset = td_asset(old_doc)?
+    let new_asset = td_asset(new_doc)?
+    let diff = DocumentDiff {
+        base_revision: 0,
+        revision: 1,
+        kind: .Commit,
+        label: "Cut filler word",
+        ops: [td_cut(old_asset, new_asset, ranges, removed[0])],
+    }
+    assert DocumentDiff.from_json_str(diff.to_json_pretty()?)? == diff
+
+    let bad_asset = new_asset.clone()
+    bad_asset.word_count = 99
+    assert (try td_cut(old_asset, bad_asset, ranges, removed[0]).validate()) is .Err(_)
+    assert (try td_cut(old_asset, new_asset, [], removed[0]).validate()) is .Err(_)
+
+    let delta = TranscriptDocDelta.from_docs(.Some(old_doc.clone()), .Some(new_doc.clone()))?
+    assert delta is .Patched { .. }
+    delta.validate("tr-1")?
+    assert delta.apply(.Some(old_doc.clone()))? == .Some(new_doc.clone())
+    assert delta.invert()?.apply(.Some(new_doc.clone()))? == .Some(old_doc.clone())
+}
+
+test "a tick collapses onto the cut, and expands to what comes after it" {
+    let ranges: Vec<zonda.time.TimeRange> = [td_range(100, 200), td_range(300, 400)]
+    let rows: Vec<(i64, i64)> = [(0, 0), (99, 99), (100, 100), (150, 100), (200, 100), (250, 150), (300, 200), (400, 200), (500, 300)]
+    for row in rows {
+        let (tick, collapsed) = row
+        assert collapse_tick_across_removed_ranges(td_ms(tick), ranges)? == td_ms(collapsed)
+    }
+    let back: Vec<(i64, i64)> = [(0, 0), (99, 99), (100, 200), (150, 250), (199, 299), (200, 400), (300, 500)]
+    for row in back {
+        let (tick, expanded) = row
+        assert expand_tick_across_removed_ranges(td_ms(tick), ranges)? == td_ms(expanded)
+    }
+    assert collapse_tick_across_removed_ranges(td_ms(70), [])? == td_ms(70)
+}
+
+test "a cut may take whole words only, and exactly the recorded ones" {
+    let doc = td_doc([td_word("a", 0, 100), td_word("b", 100, 200), td_word("c", 200, 300)])
+    let b = doc.words[1].clone()
+    assert (try apply_transcript_words_delta(doc, [td_range(100, 150)], [b.clone()], false)) is .Err(.InvalidField { .. })
+    assert (try apply_transcript_words_delta(doc, [td_range(100, 200)], [], false)) is .Err(.InvalidField { .. })
+    assert (try apply_transcript_words_delta(doc, [td_range(100, 200)], [b.clone(), b.clone()], false)) is .Err(.InvalidField { .. })
+    let other = b.clone()
+    other.confidence_bps = .None
+    assert (try apply_transcript_words_delta(doc, [td_range(100, 200)], [other], false)) is .Err(.InvalidField { .. })
+}
+
+test "a long transcript with one word gone needs three small hunks" {
+    let old_words = td_long(500, .None)
+    let new_words = old_words.slice(0, 200)
+    for i in 201..500 {
+        let word = old_words[i].clone()
+        word.start = word.start.checked_sub(td_ms(150))?
+        word.end = word.end.checked_sub(td_ms(150))?
+        new_words.push(move word)
+    }
+    let delta = TranscriptDocDelta.from_docs(.Some(td_doc(old_words)), .Some(td_doc(new_words)))?
+    let .Patched { hunks, .. } = delta else { fail std.NotFound {} }
+    assert hunks.len() == 3
+    assert hunks[0] == .Shared { count: 200, tick_shift: 0 }
+    assert hunks[1] is .Replace { .. }
+    assert hunks[2] == .Shared { count: 299, tick_shift: -150 * 705_600 }
+}
+
+test "the same word hundreds of times still gives a delta that works both ways" {
+    let old = td_doc(td_long(300, .Some("la")))
+    let shorter = td_doc(td_long(120, .Some("la")))
+    let delta = TranscriptDocDelta.from_docs(.Some(old.clone()), .Some(shorter.clone()))?
+    assert delta.apply(.Some(old.clone()))? == .Some(shorter.clone())
+    assert delta.invert()?.apply(.Some(shorter.clone()))? == .Some(old.clone())
+}
+
+test "a transcript that appears, disappears or changes its language is replaced whole" {
+    let doc = td_doc([td_word("a", 0, 100)])
+    let spanish = doc.clone()
+    spanish.language = "es"
+    let pairs: Vec<(Option<zonda.doc.TranscriptDocument>, Option<zonda.doc.TranscriptDocument>)> = [
+        (.None, .Some(doc.clone())),
+        (.Some(doc.clone()), .None),
+        (.Some(doc.clone()), .Some(spanish)),
+    ]
+    for pair in pairs {
+        let (old, new) = pair
+        let delta = TranscriptDocDelta.from_docs(old, new)?
+        assert delta is .Replaced { .. }
+        assert delta.apply(old)? == new
+        assert (try delta.apply(new)) is .Err(.InvalidField { .. })
+    }
+}

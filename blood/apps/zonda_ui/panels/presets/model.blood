@@ -1,0 +1,479 @@
+/// Pure data model, bounded JSON catalog decoding, pack-ID validation, active preset &
+/// composition resolution, key sanitization/disambiguation, and wire payload builders for
+/// the Platform Presets sidebar panel (U19).
+///
+/// Ported from the Platform Presets half of `crates/zonda-ui/src/brand_presets.rs`
+/// (Brand Kits UI is intentionally omitted per #214; existing `zonda.json` data is preserved).
+namespace zonda_ui.panels.presets
+
+/// Namespaced `Project.ext` prefix storing per-composition Platform Preset metadata.
+pub const PLATFORM_PRESET_EXT_PREFIX: str = "zonda.platform_preset"
+
+/// Canonical display ordering for Zonda's four built-in Platform Presets.
+pub const CANONICAL_PRESET_ORDER: [str; 4] = ["9:16", "4:5", "1:1", "16:9"]
+
+/// Maximum UTF-8 byte length permitted for a pack identifier.
+pub const MAX_PACK_ID_LEN: u64 = 128
+
+/// Maximum number of discovered Platform Presets retained in a parsed `BrandPresetsCatalog`.
+pub const MAX_CATALOG_PLATFORM_PRESETS: u64 = 128
+
+/// Maximum number of raw catalog array items scanned from a single `/v1/plugins` response.
+pub const MAX_RAW_CATALOG_SCAN: u64 = 256
+
+/// Maximum number of platform tags retained per Platform Preset.
+pub const MAX_PLATFORMS_PER_PRESET: u64 = 32
+
+/// Maximum UTF-8 byte length permitted for display strings in plugin packs.
+pub const MAX_PACK_STRING_BYTES: u64 = 512
+
+/// Discovery tier reported by `zondad` for a declarative plugin pack.
+@derive(Copy, Eq, Hash, Show)
+pub enum PluginPackSource {
+    BuiltIn
+    Global
+    ProjectLocal
+}
+
+impl std.Default for PluginPackSource {
+    fn default() -> PluginPackSource { .BuiltIn }
+}
+
+/// Read-only UI view model for a discovered Platform Preset pack fetched from `zondad`.
+@derive(Eq, Show)
+pub struct PlatformPresetItem {
+    pub id: str
+    pub plugin_id: str = ""
+    pub name: str
+    pub aspect_ratio: str
+    pub width: u32
+    pub height: u32
+    pub platforms: Vec<str> = []
+    pub source: PluginPackSource = .BuiltIn
+}
+
+/// Decoded Platform Preset catalog returned by `GET /v1/plugins` or `POST /v1/plugins/reload`.
+@derive(Eq, Show)
+pub struct BrandPresetsCatalog {
+    pub platform_presets: Vec<PlatformPresetItem> = []
+    pub has_custom_video_gen_tool: bool = false
+    pub warning_count: u64 = 0
+}
+
+/// Parses a `/v1/plugins` JSON payload string into a deterministically ordered
+/// `BrandPresetsCatalog` without panicking on missing or malformed optional entries.
+pub fn BrandPresetsCatalog.from_plugins_json(raw: str) -> Result<BrandPresetsCatalog, str> {
+    if (try zonda.client.validate_json_depth(std.bytes.of_str(raw), zonda.client.DEFAULT_MAX_PROTO_JSON_DEPTH)) is .Err(err) {
+        return .Err(err.message())
+    }
+    let parsed = try std.json.Value.parse(raw)
+    let .Ok(root) = parsed else {
+        return .Err("malformed plugins JSON payload")
+    }
+    parse_plugins_catalog_value(root)
+}
+
+priv fn json_obj_last_idx(keys: buf<str>, target: str) -> Option<u64> {
+    let i = keys.len()
+    while i > 0 {
+        i -= 1
+        if keys.get(i) == target {
+            return .Some(i)
+        }
+    }
+    .None
+}
+
+priv fn parse_plugins_catalog_value(root: view std.json.Value) -> Result<BrandPresetsCatalog, str> {
+    let .Object { keys, values } = root else {
+        return .Err("plugins payload must be a JSON object")
+    }
+
+    let warning_count: u64 = 0
+    if json_obj_last_idx(keys, "warnings") is .Some(w_idx) {
+        if values[w_idx] is .List { items } {
+            warning_count = items.len()
+        }
+    }
+
+    let platform_presets: Vec<PlatformPresetItem> = []
+    if json_obj_last_idx(keys, "platform_presets") is .Some(p_idx) {
+        let .List { items } = values[p_idx] else {
+            return .Err("platform_presets field must be a JSON array")
+        }
+        let scan_limit = if items.len() < MAX_RAW_CATALOG_SCAN { items.len() } else { MAX_RAW_CATALOG_SCAN }
+        for i in 0u64..scan_limit {
+            if platform_presets.len() >= MAX_CATALOG_PLATFORM_PRESETS { break }
+            if parse_platform_preset_entry(items[i]) is .Some(item) {
+                platform_presets.push(move item)
+            }
+        }
+    }
+    sort_platform_presets(mut platform_presets)
+
+    let has_custom_video_gen_tool = false
+    if json_obj_last_idx(keys, "media_tools") is .Some(m_idx) {
+        if values[m_idx] is .List { items } {
+            let scan_limit = if items.len() < MAX_RAW_CATALOG_SCAN { items.len() } else { MAX_RAW_CATALOG_SCAN }
+            for i in 0u64..scan_limit {
+                if is_custom_video_gen_tool_entry(items[i]) {
+                    has_custom_video_gen_tool = true
+                    break
+                }
+            }
+        }
+    }
+
+    .Ok(BrandPresetsCatalog {
+        platform_presets
+        has_custom_video_gen_tool
+        warning_count
+    })
+}
+
+priv fn is_custom_video_gen_tool_entry(entry: view std.json.Value) -> bool {
+    let .Object { keys, values } = entry else { return false }
+    let src: PluginPackSource = if json_obj_last_idx(keys, "source") is .Some(s_idx) {
+        parse_source(values[s_idx].as_str())
+    } else {
+        .BuiltIn
+    }
+    if src == .BuiltIn { return false }
+    let .Some(t_idx) = json_obj_last_idx(keys, "tool") else { return false }
+    let .Object { keys: t_keys, values: t_values } = values[t_idx] else { return false }
+    let .Some(k_idx) = json_obj_last_idx(t_keys, "kind") else { return false }
+    t_values[k_idx].as_str() == .Some("video_gen")
+}
+
+/// Returns the sort rank for `id`: canonical presets `9:16`, `4:5`, `1:1`, `16:9` sort first
+/// (`0..4`), followed by any custom presets (`4`) sorted lexicographically by `id`.
+pub fn canonical_preset_rank(id: str) -> u64 {
+    match id {
+        "9:16" => 0
+        "4:5" => 1
+        "1:1" => 2
+        "16:9" => 3
+        _ => 4
+    }
+}
+
+priv fn sort_platform_presets(mut presets: Vec<PlatformPresetItem>) {
+    let n = presets.len()
+    if n <= 1 { return }
+    // Stable deterministic insertion sort (`<= 128` entries).
+    let i: u64 = 1
+    while i < n {
+        let j = i
+        while j > 0 && preset_precedes(presets[j], presets[j - 1]) {
+            presets.swap(j, j - 1)
+            j -= 1
+        }
+        i += 1
+    }
+}
+
+priv fn preset_precedes(a: PlatformPresetItem, b: PlatformPresetItem) -> bool {
+    let ra = canonical_preset_rank(a.id)
+    let rb = canonical_preset_rank(b.id)
+    if ra != rb { ra < rb } else { a.id < b.id }
+}
+
+/// Decodes a wire `source` string into a `PluginPackSource`.
+pub fn parse_source(raw: Option<str>) -> PluginPackSource {
+    match raw {
+        .Some("global") => .Global
+        .Some("project_local") => .ProjectLocal
+        _ => .BuiltIn
+    }
+}
+
+/// Accepts `raw` only when its UTF-8 byte length is within `max_bytes` and it contains no NUL byte.
+pub fn bounded_str(raw: str, max_bytes: u64) -> Option<str> {
+    if raw.len() > max_bytes || has_nul_byte(raw) { return .None }
+    .Some(raw.clone())
+}
+
+priv fn has_nul_byte(s: str) -> bool {
+    for b in std.bytes.of_str(s) {
+        if b == 0u8 { return true }
+    }
+    false
+}
+
+priv fn parse_u32_dim(val: view std.json.Value) -> Option<u32> {
+    let .Some(n) = val.as_u64() else { return .None }
+    if n == 0 || n > zonda.doc.MAX_CANVAS_DIMENSION.to_u64() { return .None }
+    .Some(n.to_u32())
+}
+
+priv fn parse_platform_preset_entry(entry: view std.json.Value) -> Option<PlatformPresetItem> {
+    let .Object { keys, values } = entry else { return .None }
+    let .Some(p_idx) = json_obj_last_idx(keys, "preset") else { return .None }
+    let .Object { keys: p_keys, values: p_values } = values[p_idx] else { return .None }
+
+    let .Some(id_idx) = json_obj_last_idx(p_keys, "id") else { return .None }
+    let .Some(raw_id) = p_values[id_idx].as_str() else { return .None }
+    if validate_pack_id(raw_id) is .Err(_) { return .None }
+
+    let .Some(name_idx) = json_obj_last_idx(p_keys, "name") else { return .None }
+    let .Some(raw_name) = p_values[name_idx].as_str() else { return .None }
+    let .Some(name) = bounded_str(raw_name, MAX_PACK_STRING_BYTES) else { return .None }
+
+    let aspect_ratio = raw_id.clone()
+    if json_obj_last_idx(p_keys, "aspect_ratio") is .Some(ar_idx) {
+        if p_values[ar_idx].as_str() is .Some(raw_ar) {
+            if bounded_str(raw_ar, MAX_PACK_ID_LEN) is .Some(clean_ar) {
+                aspect_ratio = clean_ar
+            }
+        }
+    }
+
+    let .Some(w_idx) = json_obj_last_idx(p_keys, "width") else { return .None }
+    let .Some(width) = parse_u32_dim(p_values[w_idx]) else { return .None }
+    let .Some(h_idx) = json_obj_last_idx(p_keys, "height") else { return .None }
+    let .Some(height) = parse_u32_dim(p_values[h_idx]) else { return .None }
+
+    let platforms: Vec<str> = []
+    if json_obj_last_idx(p_keys, "platforms") is .Some(pl_idx) {
+        if p_values[pl_idx] is .List { items } {
+            let lim = if items.len() < MAX_PLATFORMS_PER_PRESET { items.len() } else { MAX_PLATFORMS_PER_PRESET }
+            for i in 0u64..lim {
+                if items[i].as_str() is .Some(raw_pl) {
+                    if bounded_str(raw_pl, MAX_PACK_ID_LEN) is .Some(clean_pl) {
+                        platforms.push(move clean_pl)
+                    }
+                }
+            }
+        }
+    }
+
+    let plugin_id = ""
+    if json_obj_last_idx(keys, "plugin_id") is .Some(pid_idx) {
+        if values[pid_idx].as_str() is .Some(raw_pid) {
+            if bounded_str(raw_pid, MAX_PACK_ID_LEN) is .Some(clean_pid) {
+                plugin_id = clean_pid
+            }
+        }
+    }
+
+    let source: PluginPackSource = if json_obj_last_idx(keys, "source") is .Some(s_idx) {
+        parse_source(values[s_idx].as_str())
+    } else {
+        .BuiltIn
+    }
+
+    .Some(PlatformPresetItem {
+        id: raw_id.clone()
+        plugin_id
+        name
+        aspect_ratio
+        width
+        height
+        platforms
+        source
+    })
+}
+
+priv fn is_unicode_control(cp: u32) -> bool {
+    cp <= 0x1Fu32 || (cp >= 0x7Fu32 && cp <= 0x9Fu32)
+}
+
+priv fn is_unicode_whitespace(cp: u32) -> bool {
+    if cp == 0x20u32 || (cp >= 0x09u32 && cp <= 0x0Du32) || cp == 0x85u32 || cp == 0xA0u32 { return true }
+    if cp == 0x1680u32 || (cp >= 0x2000u32 && cp <= 0x200Au32) { return true }
+    cp == 0x2028u32 || cp == 0x2029u32 || cp == 0x202Fu32 || cp == 0x205Fu32 || cp == 0x3000u32
+}
+
+/// Validates a Platform Preset or composition identifier before dispatching to `zondad`.
+///
+/// Rejects empty/whitespace strings, control characters, path separators, parent-traversal
+/// segments (`..`), leading/trailing dots, and identifiers exceeding 128 bytes.
+pub fn validate_pack_id(id: str) -> Result<(), str> {
+    if id == "" || id.len() > MAX_PACK_ID_LEN {
+        return .Err("pack identifier must be 1..=128 bytes")
+    }
+    if id.contains("..") || id.starts_with(".") || id.ends_with(".") {
+        return .Err("pack identifier cannot contain relative dot segments")
+    }
+    if id.contains("/") || id.contains("\\") {
+        return .Err("pack identifier cannot contain path separators")
+    }
+    let at: u64 = 0
+    while at < id.len() {
+        let dec = std.text.decode_char(id, at)
+        let cp: u32 = dec.c
+        if cp == 0u32 || is_unicode_whitespace(cp) || is_unicode_control(cp) {
+            return .Err("pack identifier cannot contain whitespace or control characters")
+        }
+        at += dec.len
+    }
+    .Ok(())
+}
+
+/// Reads the currently applied Platform Preset identifier for `composition_id` from
+/// `project.ext["zonda.platform_preset.<composition_id>"]`, returning `.None` on absent or
+/// malformed extension entries.
+pub fn active_platform_preset_id(project: zonda.doc.Project, composition_id: str) -> Option<str> {
+    if validate_pack_id(composition_id) is .Err(_) { return .None }
+    let key = "${PLATFORM_PRESET_EXT_PREFIX}.$composition_id"
+    let .Some(raw_json) = project.ext.get_view(key) else { return .None }
+    if (try zonda.client.validate_json_depth(std.bytes.of_str(raw_json), zonda.client.DEFAULT_MAX_PROTO_JSON_DEPTH)) is .Err(_) {
+        return .None
+    }
+    let parsed = try std.json.Value.parse(raw_json)
+    let .Ok(val) = parsed else { return .None }
+    let .Object { keys, values } = val else { return .None }
+    let .Some(p_idx) = json_obj_last_idx(keys, "preset_id") else { return .None }
+    let .Some(raw_id) = values[p_idx].as_str() else { return .None }
+    if validate_pack_id(raw_id) is .Err(_) { return .None }
+    .Some(raw_id.clone())
+}
+
+/// Resolves the active composition identifier for Platform Preset operations across both static
+/// and timed compositions.
+pub fn resolve_active_composition_id(
+    project: zonda.doc.Project,
+    selected_deliverable_id: Option<str>,
+    selected_composition_id: Option<str>,
+) -> Option<str> {
+    if selected_deliverable_id is .Some(deliv_id)
+        && project.deliverables.get_view(deliv_id) is .Some(deliv)
+        && project.compositions.contains(deliv.composition_id)
+    {
+        return .Some(deliv.composition_id.clone())
+    }
+    if selected_composition_id is .Some(comp_id) && project.compositions.contains(comp_id) {
+        return .Some(comp_id.clone())
+    }
+    let deliv_ids = project.deliverables.keys()
+    deliv_ids.sort()
+    for deliv_id in deliv_ids {
+        if project.deliverables.get_view(deliv_id) is .Some(deliv)
+            && project.compositions.contains(deliv.composition_id)
+        {
+            return .Some(deliv.composition_id.clone())
+        }
+    }
+    let comp_ids = project.compositions.keys()
+    comp_ids.sort()
+    if !comp_ids.is_empty() {
+        return .Some(comp_ids[0].clone())
+    }
+    .None
+}
+
+/// Sanitizes an arbitrary pack identifier into a stable lowercase element key segment.
+pub fn sanitize_key_segment(raw: str) -> str {
+    let out: Vec<u8> = []
+    let prev_dot = false
+    let at: u64 = 0
+    while at < raw.len() {
+        let dec = std.text.decode_char(raw, at)
+        let cp: u32 = dec.c
+        let lower = if cp >= 65u32 && cp <= 90u32 { cp + 32u32 } else { cp }
+        let is_ok = (lower >= 97u32 && lower <= 122u32) || (lower >= 48u32 && lower <= 57u32) || lower == 95u32 || lower == 45u32
+        if is_ok {
+            out.push(lower.to_u8())
+            prev_dot = false
+        } else if lower == 46u32 {
+            if !prev_dot {
+                out.push(46u8)
+                prev_dot = true
+            }
+        } else {
+            out.push(45u8)
+            prev_dot = false
+        }
+        at += dec.len
+    }
+    let start: u64 = 0
+    let end = out.len()
+    while start < end && out[start] == 46u8 { start += 1 }
+    while end > start && out[end - 1] == 46u8 { end -= 1 }
+    if start >= end { return "pack" }
+    let trimmed: Vec<u8> = []
+    for i in start..end { trimmed.push(out[i]) }
+    std.text.from_utf8_lossy(trimmed.view_of())
+}
+
+/// Returns the deterministic element key for a Platform Preset selector item.
+pub fn platform_preset_element_key(preset_id: str) -> str {
+    "platform-preset-item-${sanitize_key_segment(preset_id)}"
+}
+
+/// Allocates a collision-free lowercase element key segment for `raw_id` against `seen`.
+pub fn allocate_unique_key_segment(mut seen: Set<str>, raw_id: str) -> str {
+    let base = sanitize_key_segment(raw_id)
+    if seen.insert(base.clone()) {
+        return base
+    }
+    for suffix in 2u32..=999u32 {
+        let candidate = "$base-$suffix"
+        if seen.insert(candidate.clone()) {
+            return candidate
+        }
+    }
+    let fallback = "$base-${zonda.client.saturating_add_u64(seen.len(), 1)}"
+    let _ = seen.insert(fallback.clone())
+    fallback
+}
+
+/// Builds the validated `/v1/plugins` query route for `GET /v1/plugins`.
+pub fn build_list_plugins_route(project_dir: Option<str>, config_dir: Option<str>) -> str fails { zonda.client.ClientError } {
+    let params: Vec<(str, str)> = []
+    if project_dir is .Some(dir) {
+        zonda.client.validate_no_traversal(dir)?
+        params.push(("project", dir.clone()))
+    }
+    if config_dir is .Some(dir) {
+        zonda.client.validate_no_traversal(dir)?
+        params.push(("config_dir", dir.clone()))
+    }
+    zonda.client.build_query_route("/v1/plugins", params)?
+}
+
+/// Builds the validated JSON request body for `POST /v1/plugins/reload`.
+pub fn build_reload_plugins_body(project_dir: Option<str>, config_dir: Option<str>) -> str fails { zonda.client.ClientError } {
+    let parts: Vec<str> = []
+    if project_dir is .Some(dir) {
+        zonda.client.validate_no_traversal(dir)?
+        parts.push("\"project_dir\":${zonda_ui.json_text(dir)}")
+    }
+    if config_dir is .Some(dir) {
+        zonda.client.validate_no_traversal(dir)?
+        parts.push("\"config_dir\":${zonda_ui.json_text(dir)}")
+    }
+    "{${std.text.join(parts, ",")}}"
+}
+
+/// Builds the validated JSON request body for `POST /v1/plugins/presets/apply`.
+pub fn build_apply_platform_preset_body(
+    project_dir: str,
+    composition_id: str,
+    preset_id: str,
+    config_dir: Option<str>,
+) -> Result<str, str> {
+    if (try zonda.client.validate_no_traversal(project_dir)) is .Err(e) {
+        return .Err(e.message())
+    }
+    if config_dir is .Some(dir) {
+        if (try zonda.client.validate_no_traversal(dir)) is .Err(e) {
+            return .Err(e.message())
+        }
+    }
+    if validate_pack_id(composition_id) is .Err(err) {
+        return .Err(err)
+    }
+    if validate_pack_id(preset_id) is .Err(err) {
+        return .Err(err)
+    }
+    let parts: Vec<str> = [
+        "\"project_dir\":${zonda_ui.json_text(project_dir)}"
+        "\"composition_id\":${zonda_ui.json_text(composition_id)}"
+        "\"preset_id\":${zonda_ui.json_text(preset_id)}"
+    ]
+    if config_dir is .Some(dir) {
+        parts.push("\"config_dir\":${zonda_ui.json_text(dir)}")
+    }
+    .Ok("{${std.text.join(parts, ",")}}")
+}

@@ -4,6 +4,10 @@
 ///   media_import probe-audio <path>
 ///   media_import extract-wav <src> <dst>
 ///   media_import import <project_dir> <source_path> <media_id> [--ai]
+///   media_import relink-file <project_dir> <timestamp> <strict|any> <media_id> <candidate>
+///   media_import relink-dir <project_dir> <timestamp> <strict|any> <media_id|-> <search_dir>
+///   media_import consolidate <project_dir> <timestamp> [<media_id>...]
+/// The last three also commit the result (`harness/relink/run` compares them with Rust).
 namespace media_import
 
 priv fn print_line(s: str) needs { std.sys.Stdio } {
@@ -18,7 +22,90 @@ priv fn print_err(s: str) needs { std.sys.Stdio } {
     std.sys.Stdio.eprintln(s)
 }
 
-pub fn main() -> u8 needs { std.sys.Env, std.sys.Stdio } {
+/// Why a relink or consolidate command failed: the path of Rust variant names, and the message.
+priv struct EditFailure {
+    kind: str
+    message: str
+}
+
+priv fn media_failure(e: MediaError) -> EditFailure {
+    EditFailure { kind: e.kind(), message: e.message() }
+}
+
+priv fn engine_failure(e: zonda.engine.EngineError) -> EditFailure {
+    EditFailure { kind: "Engine.${e.kind()}", message: e.message() }
+}
+
+/// Runs a relink or consolidate command and commits it: the result as a line of JSON, then the diff.
+priv fn run_media_edit(args: Vec<str>) -> str needs { MediaImportFfi, std.sys.Fs } fails { EditFailure } {
+    let relink = args[0] != "consolidate"
+    if args.len() < 3 || (relink && args.len() != 6) {
+        fail EditFailure { kind: "Usage", message: "missing arguments for ${args[0]}" }
+    }
+    let timestamp = args[2]
+    let store = try { zonda.engine.ProjectStore.open(args[1])? } catch { e => fail engine_failure(e) }
+    let w = std.json.Writer.new()
+    if !relink {
+        let report = try {
+            consolidate_project_media(args[1], store.project(), args.slice(3, args.len()))?
+        } catch {
+            e => fail media_failure(e),
+        }
+        w.begin_object()
+        w.field_u64("already_local_count", report.already_local_count)
+        w.key("consolidated")
+        w.begin_array()
+        for entry in report.consolidated { write_consolidate_entry(entry, mut w) }
+        w.end_array()
+        w.key("created_asset_files")
+        w.begin_array()
+        for path in report.created_asset_files { w.str(path) }
+        w.end_array()
+        w.end_object()
+        if report.consolidated.is_empty() { return w.finish() }
+        let committed = try commit_consolidate(mut store, report, timestamp)
+        return with_diff(w.finish(), committed)?
+    }
+
+    let options = RelinkOptions { require_checksum_match: args[3] == "strict" }
+    let outcomes = try {
+        if args[0] == "relink-file" {
+            let .Some(existing) = store.project().media.get_cloned(args[4]) else {
+                fail MediaError.MediaNotFound { media_id: args[4].clone() }
+            }
+            let chosen: Vec<RelinkOutcome> = [relink_smart_media(args[1], existing, args[5], options)?]
+            chosen
+        } else {
+            let filter: Option<str> = if args[4] == "-" { .None } else { .Some(args[4].clone()) }
+            relink_missing_media_from_dir(args[1], store.project(), args[5], filter, options)?
+        }
+    } catch {
+        e => fail media_failure(e),
+    }
+    w.begin_array()
+    for outcome in outcomes { write_relink_outcome(outcome, mut w) }
+    w.end_array()
+    if outcomes.is_empty() { return w.finish() }
+    let committed = try commit_relink(mut store, outcomes, timestamp)
+    with_diff(w.finish(), committed)?
+}
+
+priv fn with_diff(
+    result: str,
+    committed: Result<zonda.proto.DocumentDiff, zonda.engine.EngineError>,
+) -> str fails { EditFailure } {
+    match committed {
+        .Ok(diff) => {
+            let json = try { diff.to_json_pretty()? } catch {
+                e => fail EditFailure { kind: "Proto.${e.kind()}", message: e.message() },
+            }
+            "$result\n${json.trim()}"
+        },
+        .Err(e) => fail engine_failure(e),
+    }
+}
+
+pub fn main() -> u8 needs { std.sys.Env, std.sys.Fs, std.sys.Stdio } {
     let args = std.os.args()
     if args.len() < 2 {
         print_err("usage: media_import <probe-video|probe-audio|extract-wav|import> ...")
@@ -91,6 +178,19 @@ pub fn main() -> u8 needs { std.sys.Env, std.sys.Stdio } {
                 },
                 .Err(e) => {
                     print_line("ERR ${e.message()}")
+                    return 1u8
+                },
+            }
+        }
+        if cmd == "relink-file" || cmd == "relink-dir" || cmd == "consolidate" {
+            let r = try run_media_edit(args)
+            match r {
+                .Ok(text) => {
+                    print_line(text)
+                    return 0u8
+                },
+                .Err(e) => {
+                    print_line("ERR ${e.kind} ${e.message}")
                     return 1u8
                 },
             }

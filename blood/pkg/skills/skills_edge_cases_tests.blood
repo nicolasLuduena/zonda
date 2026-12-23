@@ -1,0 +1,95 @@
+// Ported from `crates/zonda-plugin/tests/skills_edge_cases.rs`.
+namespace zonda.skills
+
+const CRLF_SKILL: str = "---\r\n# Comment line\r\nid: hook-writer\r\nname: \"Hook: \\\"Special\\\" Writer\"\r\ndescription: 'It''s a crisp hook builder'\r\nversion: 1.2.3\r\nlocale: es-AR\r\ntags:\r\n  - hooks\r\n  - \"social-media\"\r\n---\r\n\r\n# Ignored Heading Because Frontmatter Name Wins\r\n\r\nWrite sharp hooks.\r\n"
+
+test "parses CRLF, block tags, quoted scalars and an id that differs from the file name" {
+    provide { std.sys.Host } {
+        let skill = MarkdownSkill.parse_str(CRLF_SKILL, .Some("different-filename"))?
+        assert skill.id == SKILL_ID_HOOK_WRITER
+        assert skill.name == "Hook: \"Special\" Writer"
+        assert skill.description == .Some("It's a crisp hook builder")
+        assert skill.version == .Some("1.2.3")
+        assert skill.locale == .Some("es-AR")
+        assert skill.tags == ["hooks", "social-media"]
+        assert skill.body.contains("Write sharp hooks.")
+
+        let tmp = std.test.TempDir.new_in("/tmp", "zonda-skills-crlf")?
+        defer std.test.TempDir.close_quiet(move tmp)
+        let cfg = "${tmp.path()}/cfg"
+        test_put("$cfg/$SKILLS_DIR_NAME/custom-override-filename.md", CRLF_SKILL)?
+        let found = SkillRegistry.discover(.Some(cfg.clone()), .None)?
+        assert found.warnings().is_empty()
+        let resolved = found.skill(SKILL_ID_HOOK_WRITER)
+        assert resolved is .Some(s) && s.source == SkillSource.Global && s.skill.name == "Hook: \"Special\" Writer"
+    }
+}
+
+test "rejects malformed frontmatter, unknown and repeated keys, and an empty body" {
+    // An unknown key would otherwise hide a typo like `skill_id:`.
+    let unknown_key = try MarkdownSkill.parse_str("---\nskill_id: typo\n---\n\nBody.\n", .Some("fallback"))
+    assert unknown_key is .Err(.MalformedSkill { .. })
+    let repeated_key = try MarkdownSkill.parse_str("---\nid: a\nid: b\n---\n\nBody.\n", .None)
+    assert repeated_key is .Err(.MalformedSkill { .. })
+    let unclosed_quote = try MarkdownSkill.parse_str("---\nid: a\nname: \"unterminated\n---\n\nBody.\n", .None)
+    assert unclosed_quote is .Err(.MalformedSkill { .. })
+    let unclosed_list = try MarkdownSkill.parse_str("---\nid: a\ntags: [one, two\n---\n\nBody.\n", .None)
+    assert unclosed_list is .Err(.MalformedSkill { .. })
+    let empty_body = try MarkdownSkill.parse_str("---\nid: empty-body\nname: Empty\n---\n   \n\t\n", .None)
+    assert empty_body is .Err(.InvalidField { field: "skill.body", .. })
+    let nul = try MarkdownSkill.parse_bytes("# Bad\0Skill\n\nBody.", .Some("bad"), DEFAULT_MAX_SKILL_BYTES)
+    assert nul is .Err(.MalformedSkill { .. })
+    for bad_id in ["", "../x", "a/b", "a\\b", ".hidden", "trail.", "has space"] {
+        let checked = try validate_skill_id(bad_id)
+        assert checked is .Err(_)
+    }
+}
+
+test "a bad state file, bad project data and too many files give warnings and no failure" {
+    provide { std.sys.Host } {
+        let tmp = std.test.TempDir.new_in("/tmp", "zonda-skills-bad")?
+        defer std.test.TempDir.close_quiet(move tmp)
+        let cfg = "${tmp.path()}/cfg"
+        test_put("$cfg/$SKILLS_STATE_FILE_NAME", "{not valid json")?
+
+        // The same id in both sets.
+        let project = zonda.doc.Project.new("Proj", "2026-12-15T00:00:00Z")?
+        project.ext.insert(SKILLS_EXT_NAMESPACE.clone(), "{\"disabled\":[\"hook-writer\"],\"enabled\":[\"hook-writer\"]}")
+        let project_dir = test_project("${tmp.path()}/proj", project)?
+        for i in 0..4u64 {
+            test_put("$project_dir/$PLUGINS_DIR_NAME/$SKILLS_DIR_NAME/skill-$i.md", "# Skill $i\n\nInstructions $i.\n")?
+        }
+
+        let found = SkillRegistry.discover_with_limits(.Some(cfg), .Some(project_dir), SkillLimits { max_files: 2 })?
+        let codes = test_codes(found)
+        assert codes.contains(.TooManyFiles)
+        assert codes.contains(.MalformedSkill)
+        assert codes.contains(.InvalidSkill)
+        assert found.active_skill(SKILL_ID_HOOK_WRITER) is .Some(_)
+    }
+}
+
+test "a linked skills folder and a linked state file are refused" {
+    provide { std.sys.Host } {
+        let tmp = std.test.TempDir.new_in("/tmp", "zonda-skills-linked")?
+        defer std.test.TempDir.close_quiet(move tmp)
+        let root: str = "${tmp.path()}"
+        let cfg = "$root/cfg"
+        test_put("$root/outside-skills/escape.md", "---\nid: escaped\n---\n\nShould not load.\n")?
+        std.sys.Fs.make_dir_all(cfg)?
+        std.sys.Fs.symlink("$root/outside-skills", "$cfg/$SKILLS_DIR_NAME")?
+        let outside_state = "{\"schema_version\":1,\"disabled\":[\"hook-writer\"]}"
+        test_put("$root/outside-state.json", outside_state)?
+        std.sys.Fs.symlink("$root/outside-state.json", "$cfg/$SKILLS_STATE_FILE_NAME")?
+
+        let found = SkillRegistry.discover(.Some(cfg.clone()), .None)?
+        assert found.skill("escaped") is .None
+        assert found.active_skill(SKILL_ID_HOOK_WRITER) is .Some(_)
+        assert test_codes(found) == [SkillWarningCode.PathTraversal, SkillWarningCode.PathTraversal]
+
+        // Saving doesn't write through the link either.
+        let saved = try GlobalSkillsState.empty().save(cfg)
+        assert saved is .Err(.PathTraversal { .. })
+        assert std.sys.Fs.read_text("$root/outside-state.json")? == outside_state
+    }
+}
