@@ -1,0 +1,612 @@
+/// Translated edge-case tests from `crates/zonda-media/tests/audio_edge_cases.rs` (all 6 tests).
+namespace mix
+
+/// Writes an 8 kHz mono 8-bit unsigned PCM WAV of `total_secs` seconds (~8 KB/s) with silence
+/// before `tone_start_secs` and a 440 Hz sine wave from `tone_start_secs` to `total_secs`.
+priv fn write_long_pcm_u8_wav(
+    path: str,
+    total_secs: u32,
+    tone_start_secs: u32,
+) needs { std.sys.Fs } fails { std.sys.IoError } {
+    let sample_rate = 8_000u32
+    let channels = 1u16
+    let total_samples = total_secs * sample_rate
+    let data_bytes = total_samples
+    let byte_rate = sample_rate * channels.to_u32()
+    let block_align = channels
+
+    let buf: Vec<u8> = Vec.with_capacity(44u64 + data_bytes.to_u64())
+    push_ascii(mut buf, "RIFF")
+    push_u32_le(mut buf, 36u32 + data_bytes)
+    push_ascii(mut buf, "WAVE")
+    push_ascii(mut buf, "fmt ")
+    push_u32_le(mut buf, 16u32)
+    push_u16_le(mut buf, 1u16)
+    push_u16_le(mut buf, channels)
+    push_u32_le(mut buf, sample_rate)
+    push_u32_le(mut buf, byte_rate)
+    push_u16_le(mut buf, block_align)
+    push_u16_le(mut buf, 8u16)
+    push_ascii(mut buf, "data")
+    push_u32_le(mut buf, data_bytes)
+
+    let silent_samples = (tone_start_secs * sample_rate).to_u64()
+    for _ in 0..silent_samples {
+        buf.push(128u8)
+    }
+
+    let tone_samples = ((total_secs - tone_start_secs) * sample_rate).to_u64()
+    let two_pi = 2.0 * std.f64.PI
+    for i in 0..tone_samples {
+        let t = i.to_f64() / sample_rate.to_f64()
+        let s = std.f64.sin(two_pi * 440.0 * t) * 0.8
+        let u = std.f64.clamp(std.f64.round(128.0 + s * 127.0), 0.0, 255.0).to_u8()
+        buf.push(u)
+    }
+    std.sys.Fs.write(path, buf)?
+}
+
+test "mix_pcm_clips_honors_source_in_trim_and_rational_playback_rate" {
+    // Construct 1.0s buffer: first 500ms silent, second 500ms constant 0.5 amplitude.
+    let samples: Vec<f32> = Vec.with_capacity(48_000u64 * 2u64)
+    for i in 0..(48_000u64 * 2u64) {
+        if i < 24_000u64 * 2u64 {
+            samples.push(0.0f32)
+        } else {
+            samples.push(0.5f32)
+        }
+    }
+    let src = StereoPcmBuffer {
+        sample_rate: TARGET_AUDIO_SAMPLE_RATE,
+        samples: move samples,
+    }
+    let rate_one = zonda.time.Rational.new(1, 1)?
+    let rate_two = zonda.time.Rational.new(2, 1)?
+    let one_s = zonda.time.Ticks.from_seconds(1)?
+    let half_s = zonda.time.Ticks.from_millis(500)?
+
+    // Trim at source_in = 500ms -> should be active from t = 0..500ms.
+    let trimmed = mix_pcm_clips(
+        one_s,
+        [PcmMixClip {
+            pcm: src.dup(),
+            timeline_in: zonda.time.ZERO,
+            duration: half_s,
+            source_in: half_s,
+            playback_rate: rate_one,
+            gain: 1.0f32,
+        }],
+    )?
+    let first_half = trimmed.rms_in_range(zonda.time.ZERO, half_s)?
+    let second_half = trimmed.rms_in_range(half_s, one_s)?
+    assert std.f64.abs(first_half - 0.5) < 1e-5
+    assert second_half < 1e-6
+
+    // At 2x playback rate starting from source_in = 0: silent for first 250ms, active for 250..500ms.
+    let sped_up = mix_pcm_clips(
+        half_s,
+        [PcmMixClip {
+            pcm: src,
+            timeline_in: zonda.time.ZERO,
+            duration: half_s,
+            source_in: zonda.time.ZERO,
+            playback_rate: rate_two,
+            gain: 1.0f32,
+        }],
+    )?
+    let early = sped_up.rms_in_range(zonda.time.ZERO, zonda.time.Ticks.from_millis(240)?)?
+    let late = sped_up.rms_in_range(
+        zonda.time.Ticks.from_millis(260)?,
+        zonda.time.Ticks.from_millis(490)?,
+    )?
+    assert early < 1e-6
+    assert std.f64.abs(late - 0.5) < 1e-4
+}
+
+test "mix_audio_plan_returns_none_for_video_only_and_errors_for_explicit_audio_track_without_audio_stream" {
+    provide {
+        MixFfi,
+        media_import.MediaImportFfi,
+        std.sys.FsSys,
+        std.sys.SystemFs,
+        std.sys.SystemEnv,
+        std.sys.SystemProcess,
+    } {
+        let tmp = std.r#test.TempDir.with_prefix("zonda_mix_vo")?
+        defer std.r#test.TempDir.close_quiet(move tmp)
+
+        let proj_path = tmp.join("video-only")?
+        let (project_dir, project) = init_test_project(proj_path, "Video Only", "2026-12-15T10:00:00Z")?
+        let video = media_import.smart_media_import(
+            project_dir,
+            test_fixture_path("v1_bt709_quads.mp4")?,
+            "media-v",
+            media_import.ImportOptions.default(),
+        )?
+        project.media.insert(video.id.clone(), move video)
+
+        let one_sec = zonda.time.Ticks.from_seconds(1)?
+        let rate_one = zonda.time.Rational.new(1, 1)?
+        project.compositions.insert(
+            "comp",
+            zonda.doc.Composition {
+                id: "comp",
+                name: "Video Only",
+                body: zonda.doc.CompositionKind.Timed {
+                    timeline: zonda.doc.Timeline {
+                        width: 128u32,
+                        height: 96u32,
+                        background: zonda.doc.ColorRgba.from_u8(0, 0, 0, 255),
+                        frame_rate: zonda.time.FrameRate.new(30u32, 1u32)?,
+                        duration: one_sec,
+                        tracks: [zonda.doc.Track {
+                            id: "tv",
+                            name: "Video",
+                            kind: zonda.doc.TrackKind.Video,
+                            visible: true,
+                            clips: [zonda.doc.Clip {
+                                id: "cv",
+                                name: "V",
+                                media_id: "media-v",
+                                timeline_in: zonda.time.ZERO,
+                                duration: one_sec,
+                                source_in: zonda.time.ZERO,
+                                playback_rate: rate_one,
+                                opacity: 1.0f32,
+                                transform: zonda.doc.Transform2D {
+                                    x: 64.0f32,
+                                    y: 48.0f32,
+                                    scale_x: 1.0f32,
+                                    scale_y: 1.0f32,
+                                    rotation_deg: 0.0f32,
+                                },
+                            }],
+                        }],
+                    },
+                },
+            },
+        )
+
+        // 1. Video-only composition with no AudioTracks returns .None.
+        let plan = zonda.doc.eval_audio_plan(project, "comp")?
+        let mixed_vo = mix_audio_plan(project_dir, project, plan)?
+        assert mixed_vo is .None
+
+        // 2. Adding an explicit AudioTrack referencing the video-only asset fails with NoAudioStream.
+        project.add_audio_track(
+            "comp",
+            zonda.doc.AudioTrack {
+                id: "ta",
+                name: "Explicit Audio",
+                gain: 1.0f32,
+                muted: false,
+                clips: [zonda.doc.AudioClip {
+                    id: "ca",
+                    name: "No Audio Stream",
+                    media_id: "media-v",
+                    timeline_in: zonda.time.ZERO,
+                    duration: one_sec,
+                    source_in: zonda.time.ZERO,
+                    playback_rate: rate_one,
+                    gain: 1.0f32,
+                    muted: false,
+                }],
+            },
+        )?
+        let plan_with_audio = zonda.doc.eval_audio_plan(project, "comp")?
+        let err_res = try mix_audio_plan(project_dir, project, plan_with_audio)
+        assert err_res is .Err(MixError.NoAudioStream { .. })
+    }
+}
+
+test "audio_encode_config_validation_and_video_only_encoder_reject_pcm_cleanly" {
+    provide {
+        encode.EncodeFfi,
+        std.sys.FsSys,
+        std.sys.SystemFs,
+        std.sys.SystemEnv,
+        std.sys.SystemProcess,
+    } {
+        assert (try encode.AudioEncodeConfig.stereo_48khz().validate()).is_ok()
+        assert (try (encode.AudioEncodeConfig {
+            sample_rate: 44_100u32,
+            channels: 2u16,
+            bit_rate: 192_000u32,
+        }).validate()).is_err()
+        assert (try (encode.AudioEncodeConfig {
+            sample_rate: 48_000u32,
+            channels: 1u16,
+            bit_rate: 192_000u32,
+        }).validate()).is_err()
+        assert (try (encode.AudioEncodeConfig {
+            sample_rate: 48_000u32,
+            channels: 2u16,
+            bit_rate: 8_000u32,
+        }).validate()).is_err()
+
+        let tmp = std.r#test.TempDir.with_prefix("zonda_mix_vo_enc")?
+        defer std.r#test.TempDir.close_quiet(move tmp)
+
+        let proj_path = tmp.join("vo-enc")?
+        let (project_dir, _) = init_test_project(proj_path, "VO Enc", "2026-12-15T10:00:00Z")?
+        let cfg = encode.Mp4EncodeConfig.new(64u32, 64u32, encode.FPS_30, 5u64)
+        let enc = encode.open_project_h264_mp4_encoder(project_dir, "vo.mp4", cfg)?
+        let pcm4: Vec<f32> = [0.0f32, 0.0f32, 0.0f32, 0.0f32]
+        let err = try enc.encode_audio_pcm_f32(pcm4.view_of())
+        assert err is .Err(encode.EncodeError.EncodeFailed { .. })
+        let _ = enc.cancel()
+        assert std.sys.Fs.list("$project_dir/${encode.EXPORTS_DIR_NAME}")?.is_empty()
+
+        // Finishing an audio-enabled encoder with zero encoded audio samples must fail cleanly.
+        let av_cfg = encode.Mp4EncodeConfig.new(64u32, 64u32, encode.FPS_30, 2u64)
+            .with_audio(encode.AudioEncodeConfig.stereo_48khz())
+        let av_enc = encode.open_project_h264_mp4_encoder(project_dir, "no-audio.mp4", av_cfg)?
+        let frame: Vec<u8> = Vec.with_capacity(64u64 * 64u64 * 4u64)
+        for _ in 0..(64u64 * 64u64 * 4u64) { frame.push(128u8) }
+        let fr0 = try av_enc.encode_rgba_frame(frame.view_of(), 0u64)
+        assert fr0.is_ok()
+        let finish_err = try av_enc.finish()
+        assert finish_err is .Err(encode.EncodeError.EncodeFailed { .. })
+        assert std.sys.Fs.list("$project_dir/${encode.EXPORTS_DIR_NAME}")?.is_empty()
+    }
+}
+
+test "mix_audio_plan_decodes_short_excerpt_past_max_mix_limit_via_windowed_seek" {
+    provide {
+        MixFfi,
+        media_import.MediaImportFfi,
+        std.sys.FsSys,
+        std.sys.SystemFs,
+        std.sys.SystemEnv,
+        std.sys.SystemProcess,
+    } {
+        let tmp = std.r#test.TempDir.with_prefix("zonda_mix_long")?
+        defer std.r#test.TempDir.close_quiet(move tmp)
+
+        let proj_path = tmp.join("long-src")?
+        let (project_dir, project) = init_test_project(proj_path, "Long Src", "2026-12-15T10:00:00Z")?
+
+        // 11 minutes (660s) at 48 kHz = 31,680,000 frames > MAX_AUDIO_MIX_SAMPLES (28,800,000 = 10 min).
+        // Silence for [0s, 650s), 440 Hz tone for [650s, 660s).
+        let long_wav = tmp.join("podcast_11min.wav")?
+        write_long_pcm_u8_wav(long_wav, 660u32, 650u32)?
+
+        // Full decode of the entire 11-minute source must still hit the MAX_AUDIO_MIX_SAMPLES cap.
+        assert (try decode_audio_pcm_48k_stereo(long_wav)).is_err()
+
+        let media = media_import.smart_media_import(
+            project_dir,
+            long_wav,
+            "media-podcast",
+            media_import.ImportOptions.default(),
+        )?
+        project.media.insert(media.id.clone(), move media)
+
+        let one_sec = zonda.time.Ticks.from_seconds(1)?
+        let two_secs = zonda.time.Ticks.from_seconds(2)?
+        let rate_one = zonda.time.Rational.new(1, 1)?
+        project.compositions.insert(
+            "comp-excerpt",
+            zonda.doc.Composition {
+                id: "comp-excerpt",
+                name: "Short Excerpt From 11min Source",
+                body: zonda.doc.CompositionKind.Timed {
+                    timeline: zonda.doc.Timeline {
+                        width: 128u32,
+                        height: 96u32,
+                        background: zonda.doc.ColorRgba.from_u8(0, 0, 0, 255),
+                        frame_rate: zonda.time.FrameRate.new(30u32, 1u32)?,
+                        duration: two_secs,
+                        tracks: [],
+                    },
+                },
+            },
+        )
+        project.add_audio_track(
+            "comp-excerpt",
+            zonda.doc.AudioTrack {
+                id: "ta-podcast",
+                name: "Podcast Excerpts",
+                gain: 1.0f32,
+                muted: false,
+                clips: [
+                    zonda.doc.AudioClip {
+                        id: "clip-silent-part",
+                        name: "Excerpt at 100s (silent)",
+                        media_id: "media-podcast",
+                        timeline_in: zonda.time.ZERO,
+                        duration: one_sec,
+                        source_in: zonda.time.Ticks.from_seconds(100)?,
+                        playback_rate: rate_one,
+                        gain: 1.0f32,
+                        muted: false,
+                    },
+                    zonda.doc.AudioClip {
+                        id: "clip-tone-part",
+                        name: "Excerpt at 652s (440Hz tone past 10min)",
+                        media_id: "media-podcast",
+                        timeline_in: one_sec,
+                        duration: one_sec,
+                        source_in: zonda.time.Ticks.from_seconds(652)?,
+                        playback_rate: rate_one,
+                        gain: 1.0f32,
+                        muted: false,
+                    },
+                ],
+            },
+        )?
+
+        let plan = zonda.doc.eval_audio_plan(project, "comp-excerpt")?
+        let .Some(mixed) = mix_audio_plan(project_dir, project, plan)? else {
+            assert false
+            return
+        }
+        assert mixed.frame_count() == 96_000u64
+
+        let rms_silent = mixed.rms_in_range(
+            zonda.time.Ticks.from_millis(100)?,
+            zonda.time.Ticks.from_millis(900)?,
+        )?
+        let rms_tone = mixed.rms_in_range(
+            zonda.time.Ticks.from_millis(1_100)?,
+            zonda.time.Ticks.from_millis(1_900)?,
+        )?
+        assert rms_silent < 0.01
+        assert rms_tone > 0.35
+    }
+}
+
+test "mix_audio_plan_windowed_decode_aligns_trimmed_2x_playback_rate_excerpt" {
+    provide {
+        MixFfi,
+        media_import.MediaImportFfi,
+        std.sys.FsSys,
+        std.sys.SystemFs,
+        std.sys.SystemEnv,
+        std.sys.SystemProcess,
+    } {
+        let tmp = std.r#test.TempDir.with_prefix("zonda_mix_2x")?
+        defer std.r#test.TempDir.close_quiet(move tmp)
+
+        let proj_path = tmp.join("trim-2x")?
+        let (project_dir, project) = init_test_project(proj_path, "Trim 2x", "2026-12-15T10:00:00Z")?
+
+        // 4s WAV: silent [0s, 2s), 440Hz tone [2s, 4s).
+        let wav = tmp.join("split_4s.wav")?
+        write_long_pcm_u8_wav(wav, 4u32, 2u32)?
+        let media = media_import.smart_media_import(
+            project_dir,
+            wav,
+            "media-split",
+            media_import.ImportOptions.default(),
+        )?
+        project.media.insert(media.id.clone(), move media)
+
+        // Clip at timeline [0, 1.0s), source_in = 1.0s, playback_rate = 2x:
+        //   - timeline [0.0s, 0.5s) reads source [1.0s, 2.0s) -> silent
+        //   - timeline [0.5s, 1.0s) reads source [2.0s, 3.0s) -> 440Hz tone
+        let one_sec = zonda.time.Ticks.from_seconds(1)?
+        let rate_two = zonda.time.Rational.new(2, 1)?
+        project.compositions.insert(
+            "comp-2x",
+            zonda.doc.Composition {
+                id: "comp-2x",
+                name: "Trimmed 2x",
+                body: zonda.doc.CompositionKind.Timed {
+                    timeline: zonda.doc.Timeline {
+                        width: 128u32,
+                        height: 96u32,
+                        background: zonda.doc.ColorRgba.from_u8(0, 0, 0, 255),
+                        frame_rate: zonda.time.FrameRate.new(30u32, 1u32)?,
+                        duration: one_sec,
+                        tracks: [],
+                    },
+                },
+            },
+        )
+        project.add_audio_track(
+            "comp-2x",
+            zonda.doc.AudioTrack {
+                id: "ta-2x",
+                name: "2x Track",
+                gain: 1.0f32,
+                muted: false,
+                clips: [zonda.doc.AudioClip {
+                    id: "clip-2x",
+                    name: "Trimmed 2x",
+                    media_id: "media-split",
+                    timeline_in: zonda.time.ZERO,
+                    duration: one_sec,
+                    source_in: one_sec,
+                    playback_rate: rate_two,
+                    gain: 1.0f32,
+                    muted: false,
+                }],
+            },
+        )?
+
+        let plan = zonda.doc.eval_audio_plan(project, "comp-2x")?
+        let .Some(mixed) = mix_audio_plan(project_dir, project, plan)? else {
+            assert false
+            return
+        }
+        let first_half = mixed.rms_in_range(
+            zonda.time.Ticks.from_millis(50)?,
+            zonda.time.Ticks.from_millis(450)?,
+        )?
+        let second_half = mixed.rms_in_range(
+            zonda.time.Ticks.from_millis(550)?,
+            zonda.time.Ticks.from_millis(950)?,
+        )?
+        assert first_half < 0.01
+        assert second_half > 0.35
+    }
+}
+
+test "mix_audio_plan_falls_back_to_video_only_when_optional_video_audio_fails_or_exceeds_limit" {
+    provide {
+        MixFfi,
+        std.sys.FsSys,
+        std.sys.SystemFs,
+        std.sys.SystemEnv,
+        std.sys.SystemProcess,
+    } {
+        let tmp = std.r#test.TempDir.with_prefix("zonda_mix_opt")?
+        defer std.r#test.TempDir.close_quiet(move tmp)
+
+        let proj_path = tmp.join("opt-video-audio")?
+        let (project_dir, project) = init_test_project(
+            proj_path,
+            "Optional Video Audio",
+            "2026-12-15T10:00:00Z",
+        )?
+
+        // 1. Corrupt media referenced by an optional video clip must NOT abort mix_audio_plan;
+        //    whereas an explicit AudioTrack referencing the same corrupt file MUST return an error.
+        let corrupt_file = "$project_dir/assets/corrupt_video.mp4"
+        std.sys.write_text(corrupt_file, "not-a-real-media-stream")?
+        let corrupt_sha = zonda.doc.sha256_file(corrupt_file)?
+        project.media.insert(
+            "media-corrupt-v",
+            zonda.doc.SmartMedia {
+                id: "media-corrupt-v",
+                kind: zonda.doc.MediaKind.Video,
+                storage: zonda.doc.MediaStorage.CopiedAsset,
+                asset_path: "assets/corrupt_video.mp4",
+                sha256: corrupt_sha,
+                size_bytes: 23u64,
+                width: 128u32,
+                height: 96u32,
+                duration: .None,
+            },
+        )
+
+        let one_sec = zonda.time.Ticks.from_seconds(1)?
+        let rate_one = zonda.time.Rational.new(1, 1)?
+        let fps30 = zonda.time.FrameRate.new(30u32, 1u32)?
+        project.compositions.insert(
+            "comp-corrupt-opt",
+            zonda.doc.Composition {
+                id: "comp-corrupt-opt",
+                name: "Corrupt Optional Audio",
+                body: zonda.doc.CompositionKind.Timed {
+                    timeline: zonda.doc.Timeline {
+                        width: 128u32,
+                        height: 96u32,
+                        background: zonda.doc.ColorRgba.from_u8(0, 0, 0, 255),
+                        frame_rate: fps30,
+                        duration: one_sec,
+                        tracks: [zonda.doc.Track {
+                            id: "tv",
+                            name: "Video",
+                            kind: zonda.doc.TrackKind.Video,
+                            visible: true,
+                            clips: [zonda.doc.Clip {
+                                id: "cv",
+                                name: "Corrupt Video",
+                                media_id: "media-corrupt-v",
+                                timeline_in: zonda.time.ZERO,
+                                duration: one_sec,
+                                source_in: zonda.time.ZERO,
+                                playback_rate: rate_one,
+                                opacity: 1.0f32,
+                                transform: zonda.doc.Transform2D {
+                                    x: 64.0f32,
+                                    y: 48.0f32,
+                                    scale_x: 1.0f32,
+                                    scale_y: 1.0f32,
+                                    rotation_deg: 0.0f32,
+                                },
+                            }],
+                        }],
+                    },
+                },
+            },
+        )
+
+        let opt_plan = zonda.doc.eval_audio_plan(project, "comp-corrupt-opt")?
+        assert mix_audio_plan(project_dir, project, opt_plan)? is .None
+
+        // Explicit AudioTrack referencing the same corrupt file MUST still surface a real error.
+        project.add_audio_track(
+            "comp-corrupt-opt",
+            zonda.doc.AudioTrack {
+                id: "ta-corrupt",
+                name: "Explicit Audio",
+                gain: 1.0f32,
+                muted: false,
+                clips: [zonda.doc.AudioClip {
+                    id: "ca-corrupt",
+                    name: "Explicit Corrupt",
+                    media_id: "media-corrupt-v",
+                    timeline_in: zonda.time.ZERO,
+                    duration: one_sec,
+                    source_in: zonda.time.ZERO,
+                    playback_rate: rate_one,
+                    gain: 1.0f32,
+                    muted: false,
+                }],
+            },
+        )?
+        let explicit_plan = zonda.doc.eval_audio_plan(project, "comp-corrupt-opt")?
+        assert (try mix_audio_plan(project_dir, project, explicit_plan)).is_err()
+
+        // 2. Timeline > 10 minutes (> MAX_AUDIO_MIX_SAMPLES) with NO explicit AudioTracks falls back
+        //    cleanly to .None (video-only), whereas with an explicit AudioTrack it still rejects.
+        let eleven_mins = zonda.time.Ticks.from_seconds(660)?
+        project.compositions.insert(
+            "comp-long-vo",
+            zonda.doc.Composition {
+                id: "comp-long-vo",
+                name: "Long Video Only",
+                body: zonda.doc.CompositionKind.Timed {
+                    timeline: zonda.doc.Timeline {
+                        width: 128u32,
+                        height: 96u32,
+                        background: zonda.doc.ColorRgba.from_u8(0, 0, 0, 255),
+                        frame_rate: fps30,
+                        duration: eleven_mins,
+                        tracks: [zonda.doc.Track {
+                            id: "tv-long",
+                            name: "Video",
+                            kind: zonda.doc.TrackKind.Video,
+                            visible: true,
+                            clips: [zonda.doc.Clip {
+                                id: "cv-long",
+                                name: "Long Clip",
+                                media_id: "media-corrupt-v",
+                                timeline_in: zonda.time.ZERO,
+                                duration: eleven_mins,
+                                source_in: zonda.time.ZERO,
+                                playback_rate: rate_one,
+                                opacity: 1.0f32,
+                                transform: zonda.doc.Transform2D {
+                                    x: 64.0f32,
+                                    y: 48.0f32,
+                                    scale_x: 1.0f32,
+                                    scale_y: 1.0f32,
+                                    rotation_deg: 0.0f32,
+                                },
+                            }],
+                        }],
+                    },
+                },
+            },
+        )
+        let long_vo_plan = zonda.doc.eval_audio_plan(project, "comp-long-vo")?
+        assert mix_audio_plan(project_dir, project, long_vo_plan)? is .None
+
+        project.add_audio_track(
+            "comp-long-vo",
+            zonda.doc.AudioTrack {
+                id: "ta-long",
+                name: "Long Audio",
+                gain: 1.0f32,
+                muted: false,
+                clips: [],
+            },
+        )?
+        let long_audio_plan = zonda.doc.eval_audio_plan(project, "comp-long-vo")?
+        assert (try mix_audio_plan(project_dir, project, long_audio_plan)).is_err()
+    }
+}
