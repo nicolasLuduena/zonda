@@ -7,10 +7,13 @@ priv const TAG_SET_SECRET: str = "providers-set-secret"
 priv const TAG_DELETE_SECRET: str = "providers-delete-secret"
 priv const TAG_LIST_JOBS: str = "providers-list-media-jobs"
 priv const TAG_CANCEL_JOB: str = "providers-cancel-media-job"
+priv const TAG_PASTE_SECRET: str = "providers-paste-secret"
 
 pub struct State {
     drawer: ProvidersDrawerState = ProvidersDrawerState.new()
     jobs: MediaJobsState = MediaJobsState.new()
+    /// Guards against duplicate `/v1/media-jobs/list` fetches when `.ProjectChanged` and `.Connected` fire back-to-back.
+    jobs_list_in_flight: bool = false
     /// Pending secret keys queued for SetSecret (FIFO), so we know which key succeeded when Answer arrives.
     pending_set_keys: Vec<str> = []
     /// Pending secret keys queued for DeleteSecret (FIFO).
@@ -30,7 +33,7 @@ pub enum Msg {
     KeyInput(str)
     SecretAppend(str)
     SecretBackspace
-    SecretClear
+    SecretPaste
     SaveSecret
     DeleteSecret(str)
     CancelJob(str)
@@ -49,25 +52,20 @@ pub fn on(mut s: State, msg: Msg, desk: zonda_ui.Desk, mut out: zonda_ui.Out, mu
                 if currently_open { s.drawer.open() } else { s.drawer.close() }
             }
             if s.drawer.toggle() {
-                s.drawer.set_status_message(.None)
-                s.drawer.set_error_message(.None)
                 out.ask(.Show(.Providers))
-                if desk.is_connected() {
-                    request_secrets(desk, mut out)
-                    request_media_jobs(desk, mut out)
-                }
             } else {
                 out.ask(.Close)
             }
         }
         .SwitchOverlay(target) => {
+            if target is .TimeTravel | .VideoGen && desk.mirror is .None { return }
             s.drawer.close()
             out.ask(.Show(target))
         }
         .KeyInput(text) => s.drawer.set_key_input(text)
         .SecretAppend(chunk) => s.drawer.append_value_input(chunk)
         .SecretBackspace => s.drawer.backspace_value_input()
-        .SecretClear => s.drawer.clear_value_input()
+        .SecretPaste => out.ask(.ReadClipboard { tag: TAG_PASTE_SECRET })
         .SaveSecret => trigger_save_secret(mut s, desk, mut out)
         .DeleteSecret(key) => trigger_delete_secret(mut s, key, desk, mut out)
         .CancelJob(job_id) => trigger_cancel_job(mut s, job_id, desk, mut out)
@@ -77,28 +75,49 @@ pub fn on(mut s: State, msg: Msg, desk: zonda_ui.Desk, mut out: zonda_ui.Out, mu
 
 pub fn hear(mut s: State, event: zonda_ui.Event, desk: zonda_ui.Desk, mut out: zonda_ui.Out) {
     match event {
+        .OverlayChanged { was, now } => {
+            if was == .Some(.Providers) && now != .Some(.Providers) {
+                s.drawer.close()
+            } else if now == .Some(.Providers) && was != .Some(.Providers) {
+                s.drawer.open()
+                s.drawer.set_status_message(.None)
+                s.drawer.set_error_message(.None)
+                if desk.is_connected() {
+                    request_secrets(desk, mut out)
+                    request_media_jobs(mut s, desk, mut out)
+                }
+            }
+        }
         .Connected => {
-            if desk.overlay == .Some(.Providers) {
-                request_secrets(desk, mut out)
-                request_media_jobs(desk, mut out)
+            request_secrets(desk, mut out)
+            if !s.jobs_list_in_flight {
+                request_media_jobs(mut s, desk, mut out)
             }
         }
         .Disconnected => {
             s.drawer.clear_value_input()
             s.jobs.clear_for_project_switch()
+            s.jobs_list_in_flight = false
             s.pending_set_keys.clear()
             s.pending_delete_keys.clear()
         }
         .ProjectChanged => {
+            s.drawer.clear_value_input()
             s.jobs.clear_for_project_switch()
-            if desk.is_connected() && desk.overlay == .Some(.Providers) {
-                request_media_jobs(desk, mut out)
+            s.jobs_list_in_flight = false
+            if desk.is_connected() {
+                request_media_jobs(mut s, desk, mut out)
             }
         }
         .EventsMissed => {
-            if desk.is_connected() && desk.overlay == .Some(.Providers) {
+            if desk.is_connected() {
                 request_secrets(desk, mut out)
-                request_media_jobs(desk, mut out)
+                request_media_jobs(mut s, desk, mut out)
+            }
+        }
+        .Clipboard { tag, text } => {
+            if tag == TAG_PASTE_SECRET && desk.overlay == .Some(.Providers) {
+                s.drawer.paste_value_input(text)
             }
         }
         .Live { event: .MediaJobEvent { project_dir, job_json, .. } } => {
@@ -109,7 +128,9 @@ pub fn hear(mut s: State, event: zonda_ui.Event, desk: zonda_ui.Desk, mut out: z
             }
         }
         .Answer { tag, result } => handle_answer(mut s, tag, result, desk)
-        .Refused { .. } => {}
+        .Refused { tag, .. } => {
+            if tag == TAG_LIST_JOBS { s.jobs_list_in_flight = false }
+        }
         _ => {}
     }
 }
@@ -121,10 +142,11 @@ priv fn request_secrets(desk: zonda_ui.Desk, mut out: zonda_ui.Out) {
     }
 }
 
-priv fn request_media_jobs(desk: zonda_ui.Desk, mut out: zonda_ui.Out) {
+priv fn request_media_jobs(mut s: State, desk: zonda_ui.Desk, mut out: zonda_ui.Out) {
     let .Some(dir) = desk.project_dir() else { return }
     let built = try media_jobs_list_body(dir)
     if move built is .Ok(body) {
+        s.jobs_list_in_flight = true
         out.call_project(desk, TAG_LIST_JOBS, "/v1/media-jobs/list", .Some(move body))
     }
 }
@@ -259,6 +281,7 @@ priv fn handle_answer(mut s: State, tag: str, result: Result<str, str>, desk: zo
     }
 
     if tag == TAG_LIST_JOBS {
+        s.jobs_list_in_flight = false
         match result {
             .Ok(body) => {
                 let decoded = try decode_media_jobs_list(body)

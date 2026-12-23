@@ -422,6 +422,249 @@ test "media jobs top chip, cards, cancel edit call, localization, and project sw
     assert s.app.panels.providers.jobs.jobs().is_empty()
 }
 
+priv fn has_call_route(shell: zonda_ui.Shell, route: str) -> bool {
+    for e in shell.errands {
+        if e.ask is .Call { route: r, .. } && r == route { return true }
+    }
+    false
+}
+
+priv fn count_call_route(shell: zonda_ui.Shell, route: str) -> u64 {
+    let n: u64 = 0u64
+    for e in shell.errands {
+        if e.ask is .Call { route: r, .. } && r == route { n += 1u64 }
+    }
+    n
+}
+
+test "H1: blurred secret field wipes value_input on Ctrl+Shift+K, Ctrl+E, Ctrl+Shift+P, and ProjectChanged" {
+    let s = open_stage_with_project("en")?
+
+    // 1. Type secret, blur by focusing key name input, then toggle closed via Ctrl+Shift+K.
+    s.play("[{\"type\": \"key\", \"name\": \"k\", \"ctrl\": true, \"shift\": true}]")?
+    assert s.app.desk.overlay == .Some(.Providers) && s.app.panels.providers.drawer.is_open()
+    s.play("[{\"key\": \"providers-secret-value-input\"}, {\"t\": 0.05, \"type\": \"type\", \"text\": \"$RAW_UI_SECRET\", \"every\": 0.01}]")?
+    assert s.app.panels.providers.drawer.has_value_input()
+    // Blur secret_value_field by clicking providers-secret-name-input.
+    s.play("[{\"key\": \"providers-secret-name-input\"}]")?
+    s.play("[{\"type\": \"key\", \"name\": \"k\", \"ctrl\": true, \"shift\": true}]")?
+    assert s.app.desk.overlay is .None
+    assert !s.app.panels.providers.drawer.is_open()
+    assert !s.app.panels.providers.drawer.has_value_input()
+
+    // 2. Type secret, blur into key name input, then switch to Export via Ctrl+E.
+    s.play("[{\"type\": \"key\", \"name\": \"k\", \"ctrl\": true, \"shift\": true}]")?
+    s.play("[{\"key\": \"providers-secret-value-input\"}, {\"t\": 0.05, \"type\": \"type\", \"text\": \"$RAW_UI_SECRET\", \"every\": 0.01}]")?
+    assert s.app.panels.providers.drawer.has_value_input()
+    s.play("[{\"key\": \"providers-secret-name-input\"}]")?
+    s.play("[{\"type\": \"key\", \"name\": \"e\", \"ctrl\": true}]")?
+    assert s.app.desk.overlay == .Some(.Export)
+    assert !s.app.panels.providers.drawer.is_open()
+    assert !s.app.panels.providers.drawer.has_value_input()
+
+    // 3. Type secret, blur into key name input, then switch to Palette via Ctrl+Shift+P.
+    s.play("[{\"type\": \"key\", \"name\": \"k\", \"ctrl\": true, \"shift\": true}]")?
+    s.play("[{\"key\": \"providers-secret-value-input\"}, {\"t\": 0.05, \"type\": \"type\", \"text\": \"$RAW_UI_SECRET\", \"every\": 0.01}]")?
+    assert s.app.panels.providers.drawer.has_value_input()
+    s.play("[{\"key\": \"providers-secret-name-input\"}]")?
+    s.play("[{\"type\": \"key\", \"name\": \"p\", \"ctrl\": true, \"shift\": true}]")?
+    assert s.app.desk.overlay == .Some(.Palette)
+    assert !s.app.panels.providers.drawer.is_open()
+    assert !s.app.panels.providers.drawer.has_value_input()
+
+    // 4. Close palette, reopen Providers, type secret, blur, and trigger ProjectChanged -> wipes value_input.
+    s.play("[{\"type\": \"key\", \"name\": \"Escape\"}]")?
+    s.play("[{\"type\": \"key\", \"name\": \"k\", \"ctrl\": true, \"shift\": true}]")?
+    s.play("[{\"key\": \"providers-secret-value-input\"}, {\"t\": 0.05, \"type\": \"type\", \"text\": \"$RAW_UI_SECRET\", \"every\": 0.01}]")?
+    assert s.app.panels.providers.drawer.has_value_input()
+    s.play("[{\"key\": \"providers-secret-name-input\"}]")?
+
+    s.app.errands.clear()
+    let other_dir = "/projects/OtherProject"
+    let other_m = zonda_ui.Mirror {
+        project_dir: other_dir.clone()
+        revision: 1
+        can_undo: false
+        project: zonda.doc.Project.from_json_str(SAMPLE_PROJECT_JSON)?
+        project_json: SAMPLE_PROJECT_JSON
+    }
+    let other_pic = zonda_ui.Picture {
+        recent: [zonda_ui.Recent { path: other_dir, title: "Other Project" }]
+        mirror: .Some(move other_m)
+        ws_live: true
+        commands_json: ""
+        enabled_commands: []
+    }
+    s.app.take_in(.Opened(move other_pic))
+    assert !s.app.panels.providers.drawer.has_value_input()
+    assert has_call_route(s.app, "/v1/media-jobs/list")
+}
+
+test "H2: dispatches /v1/secrets and /v1/media-jobs/list on Connected, EventsMissed, and Ctrl+Shift+K" {
+    let s: probe.Stage<zonda_ui.Shell, zonda_ui.Msg> = probe.Stage.open(zonda_ui.Shell.new(zonda_ui.LaunchConfig {}, true)?, zonda_ui.WINDOW_W, zonda_ui.WINDOW_H)
+    assert s.app.desk.overlay is .None
+
+    let m = zonda_ui.Mirror {
+        project_dir: SAMPLE_DIR
+        revision: 1
+        can_undo: true
+        project: zonda.doc.Project.from_json_str(SAMPLE_PROJECT_JSON)?
+        project_json: SAMPLE_PROJECT_JSON
+    }
+    let pic = zonda_ui.Picture {
+        recent: [zonda_ui.Recent { path: SAMPLE_DIR, title: "Providers Test Project" }]
+        mirror: .Some(move m)
+        ws_live: true
+        commands_json: ""
+        enabled_commands: ["edit.undo"]
+    }
+
+    // 1. Connected dispatches both /v1/secrets and /v1/media-jobs/list even with drawer closed.
+    s.app.take_in(.Connected { pid: 1u32, port: 2u16, picture: move pic })
+    assert s.app.desk.overlay is .None
+    assert count_call_route(s.app, "/v1/secrets") == 1u64
+    assert count_call_route(s.app, "/v1/media-jobs/list") == 1u64
+
+    // 2. EventsMissed dispatches both /v1/secrets and /v1/media-jobs/list even with drawer closed.
+    s.app.errands.clear()
+    s.app.take_in(.Missed)
+    assert s.app.desk.overlay is .None
+    assert has_call_route(s.app, "/v1/secrets")
+    assert has_call_route(s.app, "/v1/media-jobs/list")
+
+    // 3. Opening via Ctrl+Shift+K clears stale status/error and fetches both /v1/secrets and /v1/media-jobs/list.
+    s.app.panels.providers.drawer.set_status_message(.Some("stale status"))
+    s.app.panels.providers.drawer.set_error_message(.Some("stale error"))
+    s.app.errands.clear()
+    s.scene.invalidate()
+    s.pass(0.1)
+    s.play("[{\"type\": \"key\", \"name\": \"k\", \"ctrl\": true, \"shift\": true}]")?
+    assert s.app.desk.overlay == .Some(.Providers)
+    assert s.app.panels.providers.drawer.is_open()
+    assert s.app.panels.providers.drawer.status_message() is .None
+    assert s.app.panels.providers.drawer.error_message() is .None
+    assert count_call_route(s.app, "/v1/secrets") == 1u64
+    assert count_call_route(s.app, "/v1/media-jobs/list") == 1u64
+
+    // 4. Reconnect to same project after Disconnect also fetches both endpoints.
+    s.app.take_in(.Disconnected { reason: "lost" })
+    s.app.errands.clear()
+    let m2 = zonda_ui.Mirror {
+        project_dir: SAMPLE_DIR
+        revision: 1
+        can_undo: true
+        project: zonda.doc.Project.from_json_str(SAMPLE_PROJECT_JSON)?
+        project_json: SAMPLE_PROJECT_JSON
+    }
+    let pic2 = zonda_ui.Picture {
+        recent: [zonda_ui.Recent { path: SAMPLE_DIR, title: "Providers Test Project" }]
+        mirror: .Some(move m2)
+        ws_live: true
+        commands_json: ""
+        enabled_commands: ["edit.undo"]
+    }
+    s.app.take_in(.Connected { pid: 2u32, port: 3u16, picture: move pic2 })
+    assert count_call_route(s.app, "/v1/secrets") == 1u64
+    assert count_call_route(s.app, "/v1/media-jobs/list") == 1u64
+}
+
+test "M3: secret value field accepts AltGr characters and Ctrl+V/Cmd+V clipboard paste without leaking" {
+    let s = open_stage_with_project("en")?
+    s.play("[{\"type\": \"key\", \"name\": \"k\", \"ctrl\": true, \"shift\": true}]")?
+    s.play("[{\"key\": \"providers-secret-name-input\"}, {\"t\": 0.05, \"type\": \"type\", \"text\": \"EU_ALTGR_KEY\", \"every\": 0.01}]")?
+    s.play("[{\"key\": \"providers-secret-value-input\"}]")?
+
+    // 1. AltGr (ev.mods.opt = true) characters must be accepted into SecretInput without leaking.
+    for ch in [64u32, 35u32, 92u32, 126u32] {
+        s.scene.input(mut s.app, ui.Input.Key { key: .Char { ch }, mods: ui.Mods { opt: true } })
+    }
+    s.scene.invalidate()
+    s.pass(0.1)
+    assert s.app.panels.providers.drawer.has_value_input()
+    let altgr_json = s.tree().json()
+    assert altgr_json.contains(MASKED_SECRET_DISPLAY)
+    assert !altgr_json.contains("@#\\~")
+
+    // Verify exact AltGr value via take_pending_secret (and confirm clear).
+    let taken = s.app.panels.providers.drawer.take_pending_secret()
+    assert taken is .Ok(_)
+    if move taken is .Ok((k, sec)) {
+        assert k == "EU_ALTGR_KEY"
+        assert sec.as_str() == "@#\\~"
+    }
+
+    // 2. Ctrl+V (cmd: true) and Cmd+V (ctrl: true) request ReadClipboard from Shell.
+    s.app.errands.clear()
+    s.scene.input(mut s.app, ui.Input.Key { key: .Char { ch: 118u32 }, mods: ui.Mods { cmd: true } })
+    assert s.app.errands.len() == 1u64
+    assert s.app.errands[0].ask is .ReadClipboard { tag: "providers-paste-secret" }
+
+    s.app.errands.clear()
+    s.scene.input(mut s.app, ui.Input.Key { key: .Char { ch: 118u32 }, mods: ui.Mods { ctrl: true } })
+    assert s.app.errands.len() == 1u64
+    assert s.app.errands[0].ask is .ReadClipboard { tag: "providers-paste-secret" }
+
+    // 3. Delivering Clipboard event strips \r/\n, keeps tree strictly masked, and submits clean value.
+    let pasted = "sk-pasted-secret-9999\r\n"
+    let out = zonda_ui.Out.new()
+    hear(mut s.app.panels.providers, .Clipboard { tag: TAG_PASTE_SECRET, text: pasted }, s.app.desk, mut out)
+    s.scene.invalidate()
+    s.pass(0.1)
+    assert s.app.panels.providers.drawer.has_value_input()
+    let pasted_json = s.tree().json()
+    assert pasted_json.contains(MASKED_SECRET_DISPLAY)
+    assert !pasted_json.contains("sk-pasted-secret-9999")
+    assert !pasted_json.contains("pasted-secret")
+
+    s.app.panels.providers.drawer.set_key_input("PASTED_KEY")
+    let taken_paste = s.app.panels.providers.drawer.take_pending_secret()
+    assert taken_paste is .Ok(_)
+    if move taken_paste is .Ok((k, sec)) {
+        assert k == "PASTED_KEY"
+        assert sec.as_str() == "sk-pasted-secret-9999"
+    }
+
+    // 4. Clipboard event arriving after drawer is closed is ignored.
+    s.play("[{\"type\": \"key\", \"name\": \"Escape\"}]")?
+    assert s.app.desk.overlay is .None
+    hear(mut s.app.panels.providers, .Clipboard { tag: TAG_PASTE_SECRET, text: "late-secret" }, s.app.desk, mut out)
+    assert !s.app.panels.providers.drawer.has_value_input()
+}
+
+test "L4 and L5: long 64-byte secret key truncates cleanly inside 28pt row and SwitchOverlay guards project-only drawers" {
+    // L4: 64-byte secret key name does not overflow 28pt secret_row or push Delete button out of drawer.
+    let s = open_stage_with_project("en")?
+    let long_key = "K".repeat(64u64)
+    s.app.panels.providers.drawer.set_secrets([SecretMetadata {
+        key: long_key.clone()
+        present: true
+        masked_preview: MASKED_SECRET_DISPLAY
+        updated_at: "2026-12-20T00:00:00Z"
+    }])
+    s.play("[{\"type\": \"key\", \"name\": \"k\", \"ctrl\": true, \"shift\": true}]")?
+    let tree = s.tree()
+    assert tree.warnings == []
+    let seg = sanitize_key_segment(long_key)
+    let drawer_rect = s.get("providers-drawer")?.rect
+    let row_rect = s.get("providers-secret-row-$seg")?.rect
+    let del_rect = s.get("btn-providers-secret-del-$seg")?.rect
+    assert row_rect[3] <= 29.0
+    assert del_rect[0] + del_rect[2] <= drawer_rect[0] + drawer_rect[2] + 1.0
+    let truncated = [t.clone() for e in tree.elements if e.text is .Some(t) && t.starts_with("KKKK") && t.ends_with("…")]
+    assert !truncated.is_empty()
+
+    // L5: Without an open project, SwitchOverlay(.TimeTravel | .VideoGen) keeps drawer.open in sync with desk.overlay.
+    let s_empty: probe.Stage<zonda_ui.Shell, zonda_ui.Msg> = probe.Stage.open(zonda_ui.Shell.new(zonda_ui.LaunchConfig {}, true)?, zonda_ui.WINDOW_W, zonda_ui.WINDOW_H)
+    assert s_empty.app.desk.mirror is .None
+    s_empty.play("[{\"type\": \"key\", \"name\": \"k\", \"ctrl\": true, \"shift\": true}]")?
+    assert s_empty.app.desk.overlay == .Some(.Providers) && s_empty.app.panels.providers.drawer.is_open()
+    s_empty.play("[{\"key\": \"providers-secret-value-input\"}]")?
+    s_empty.play("[{\"type\": \"key\", \"name\": \"h\", \"ctrl\": true, \"shift\": true}]")?
+    assert s_empty.app.desk.overlay == .Some(.Providers) && s_empty.app.panels.providers.drawer.is_open()
+    s_empty.play("[{\"type\": \"key\", \"name\": \"v\", \"ctrl\": true, \"shift\": true}]")?
+    assert s_empty.app.desk.overlay == .Some(.Providers) && s_empty.app.panels.providers.drawer.is_open()
+}
+
 @derive(std.Json)
 @std.Json(deny_unknown_fields)
 priv struct TestSecretPresenceEnvelope {
