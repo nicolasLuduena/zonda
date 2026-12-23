@@ -30,7 +30,7 @@ fail() { echo "FAIL: $1${2:+ ($2)}"; FAIL=$((FAIL + 1)); }
 
 git_commit() {
     git -C "$1" add -A
-    git -C "$1" -c user.name=test -c user.email=test@localhost commit -qm "$2"
+    git -C "$1" -c rerere.enabled=false -c user.name=test -c user.email=test@localhost commit -qm "$2"
 }
 
 wait_file() {
@@ -57,15 +57,19 @@ printf 'Package { name: "verify" }\n' > "$UP/pkg/verify/package.blood"
 printf 'Package { name: "ui" }\n' > "$UP/pkg/ui/package.blood"
 printf 'line1\norig\n' > "$UP/pkg/ui/linux/host.c"
 printf 'l1\nl2\nl3\nl4\nl5\nl6\nl7\nl8\nl9\nl10\n' > "$UP/pkg/ui/linux/multi.c"
+printf 'l1\nl2\nl3\nl4\nl5\nl6\nl7\nl8\nl9\nl10\nl11\nl12\n' > "$UP/pkg/ui/linux/hunks.c"
+printf 'echo hi\n' > "$UP/pkg/verify/tool.sh"
+printf 'up\0stream' > "$UP/pkg/verify/blob.bin"
+printf 'gone\n' > "$UP/pkg/verify/gone.blood"
 printf 'ignored\n' > "$UP/pkg/ui/android_vk_tests.blood"
 for d in android desktop examples inbox terminal web; do printf 'x\n' > "$UP/pkg/ui/$d/x"; done
 git_commit "$UP" "upstream C1"
 C1=$(git -C "$UP" rev-parse HEAD)
 
-# C2 conflicts with our patch to pkg/ui/linux/host.c (on branch conflict),
+# C2 conflicts with our patch to pkg/ui/linux/host.c by adding a line right after ours (on branch conflict),
 # also modifies pkg/abi/abi.blood, adds pkg/abi/added.blood, and adds a 24 KB file for ulimit -f tests.
 git -C "$UP" checkout -qb conflict
-printf 'line1\nupstream_new_version\n' > "$UP/pkg/ui/linux/host.c"
+printf 'line1\norig\nupstream_new_version\n' > "$UP/pkg/ui/linux/host.c"
 printf 'const V = 2\n' > "$UP/pkg/abi/abi.blood"
 printf 'added_in_c2\n' > "$UP/pkg/abi/added.blood"
 dd if=/dev/zero bs=1024 count=24 2>/dev/null | tr '\0' 'A' > "$UP/pkg/abi/big.blood"
@@ -85,10 +89,17 @@ printf 'our_l1\nl2\nl3\nl4\nl5\nl6\nl7\nl8\nl9\nupstream_l10\n' > "$UP/pkg/ui/li
 git_commit "$UP" "upstream C5 (adopted our changes)"
 C5=$(git -C "$UP" rev-parse HEAD)
 
+# C6 conflicts with our first hunk in hunks.c and also changes a line in the middle of the file.
+git -C "$UP" checkout -qb hunks "$C1"
+printf 'l1\nl2\nup_a\nl3\nl4\nl5\nup_6\nl7\nl8\nl9\nl10\nl11\nl12\n' > "$UP/pkg/ui/linux/hunks.c"
+git_commit "$UP" "upstream C6 (two hunks, one conflicting)"
+C6=$(git -C "$UP" rev-parse HEAD)
+
 # Leave main at C1 for now; case 3 advances it later.
 git -C "$UP" checkout -q main
 
-# Helper: create a fresh mock Zonda repo pinned at C1 with our patch ("ours") in host.c and multi.c.
+# Helper: create a fresh mock Zonda repo pinned at C1 with our patch ("ours"): one line each in
+# host.c and multi.c, two hunks in hunks.c, a mode change, a changed binary and a deleted file.
 make_repo() {
     local r=$1
     mkdir -p "$r/blood/tools" "$r/blood/vendor/blood"
@@ -105,6 +116,10 @@ make_repo() {
         'Workspace { members: ["pkg/**"] }' > "$r/blood/vendor/blood/workspace.blood"
     printf 'line1\nour_linux_patch\n' > "$r/blood/vendor/blood/pkg/ui/linux/host.c"
     printf 'our_l1\nl2\nl3\nl4\nl5\nl6\nl7\nl8\nl9\nl10\n' > "$r/blood/vendor/blood/pkg/ui/linux/multi.c"
+    printf 'l1\nours_a\nl3\nl4\nl5\nl6\nl7\nl8\nl9\nl10\n++ ours_b\nl12\n' > "$r/blood/vendor/blood/pkg/ui/linux/hunks.c"
+    chmod +x "$r/blood/vendor/blood/pkg/verify/tool.sh"
+    printf 'ou\0rs' > "$r/blood/vendor/blood/pkg/verify/blob.bin"
+    rm "$r/blood/vendor/blood/pkg/verify/gone.blood"
     printf '%s\n' "$C1" > "$r/blood/vendor/blood.commit"
     git_commit "$r" "initial vendored C1 with our patch"
 }
@@ -338,67 +353,89 @@ else
     fail "3: update main failed unexpectedly (rc=$rc, commit=$got)" "$out"
 fi
 
-# --- Case 4a (Fix 1): finish refuses when our patch was dropped; --allow-dropped overrides + prints summary ---
-R=$TMP/r4a; S=$TMP/s4a; make_repo "$R"
-out=$(run_vb "$R" "$S" update "$C2" 2>&1) || true
-M=$(find_merge_dir "$S" "$out")
-git -C "$M" show new:pkg/ui/linux/host.c > "$M/pkg/ui/linux/host.c"
-git -C "$M" add pkg/ui/linux/host.c
-git -C "$M" -c rerere.enabled=false -c user.name=test -c user.email=test@localhost commit -qm "took upstream side"
-out=$(run_vb "$R" "$S" finish 2>&1) && rc=0 || rc=$?
-if [ "$rc" -eq 0 ]; then
-    fail "4a: finish must refuse when our patch was dropped" "installed without our patch"
-elif ! printf '%s\n' "$out" | grep -q 'pkg/ui/linux/host.c'; then
-    fail "4a: refused finish did not name pkg/ui/linux/host.c" "$out"
-elif ! grep -qx 'our_linux_patch' "$R/blood/vendor/blood/pkg/ui/linux/host.c" || [ "$(cat "$R/blood/vendor/blood.commit")" != "$C1" ]; then
-    fail "4a: vendor/blood was modified after refused finish"
-else
-    out2=$(run_vb "$R" "$S" finish --allow-dropped 2>&1) && rc2=0 || rc2=$?
-    if [ "$rc2" -eq 0 ] \
-        && [ "$(cat "$R/blood/vendor/blood.commit")" = "$C2" ] \
-        && printf '%s\n' "$out2" | grep -q 'patch before:' \
-        && printf '%s\n' "$out2" | grep -q 'patch after:'; then
-        pass "4a: finish refuses dropped patch, names path, allows explicit --allow-dropped, and prints summary"
-    else
-        fail "4a: finish --allow-dropped failed or omitted patch summary" "$out2"
+# --- Case 4: finish compares our patch before and after the merge, line by line ---
+GOOD=$(printf '%s\n' l1 ours_a up_a l3 l4 l5 up_6 l7 l8 l9 l10 '++ ours_b' l12)
+
+# Checks an update that stopped at $2 (scratch) with output $3: it must have printed exactly the entries in
+# $4 (one per line, as `path lost|extra entry`, sorted), left repo $1 alone, and install with the flag at commit $5.
+# Prints what is wrong, or nothing.
+check_refused() {
+    local r=$1 s=$2 out=$3 want=$4 commit=$5 got
+    [ "$(cat "$r/blood/vendor/blood.commit")" = "$C1" ] || { echo "installed without a word"; return; }
+    [ -z "$(git -C "$r" status --porcelain)" ] || { echo "changed vendor/blood"; return; }
+    got=$(printf '%s\n' "$out" | awk '
+        /^  pkg\// { path = $1; next }
+        /^    (lost|extra): / { kind = $1; sub(/:$/, "", kind); print path, kind, substr($0, 12) }' | LC_ALL=C sort)
+    [ "$got" = "$want" ] || { echo "refused, but printed: ${got:-no lines} / $out"; return; }
+    run_vb "$r" "$s" finish --allow-changed-patch >/dev/null 2>&1 \
+        && [ "$(cat "$r/blood/vendor/blood.commit")" = "$commit" ] || echo "the flag did not install it"
+}
+
+# Resolves the conflict with C6 so that hunks.c holds $2, runs `$3 MERGE_DIR` for further
+# changes, commits and finishes. The rest of the arguments are the entries finish must print; none means
+# it must install without a word about the patch.
+merge_case() {
+    local name=$1 hunks=$2 more=$3 r=$TMP/r4 s=$TMP/s4 out rc m why
+    shift 3
+    rm -rf "$r" "$s"; make_repo "$r"
+    out=$(run_vb "$r" "$s" update "$C6" 2>&1) || true
+    m=$(find_merge_dir "$s" "$out")
+    [ -n "$m" ] || { fail "$name" "no conflict: $out"; return 0; }
+    printf '%s\n' "$hunks" > "$m/pkg/ui/linux/hunks.c"
+    "$more" "$m"
+    git_commit "$m" "resolved"
+    out=$(run_vb "$r" "$s" finish 2>&1) && rc=0 || rc=$?
+    if [ $# -gt 0 ]; then
+        why=$(check_refused "$r" "$s" "$out" "$(printf '%s\n' "$@" | LC_ALL=C sort)" "$C6")
+    elif [ "$rc" -ne 0 ] || [ "$(cat "$r/blood/vendor/blood.commit")" != "$C6" ] || printf '%s\n' "$out" | grep -q 'lost\|extra'; then
+        why="did not install silently: $out"
     fi
+    if [ -z "${why:-}" ]; then pass "$name"; else fail "$name" "$why"; fi
+}
+H=pkg/ui/linux/hunks.c
+V=pkg/verify
+nothing() { :; }
+lose_mode() { chmod -x "$1/$V/tool.sh"; }
+lose_binary() { git -C "$1" show "new:$V/blob.bin" > "$1/$V/blob.bin"; }
+lose_deletion() { git -C "$1" show "new:$V/gone.blood" > "$1/$V/gone.blood"; }
+blob() { git -C "$UP" hash-object --stdin; }
+UP_BLOB=$(printf 'up\0stream' | blob)
+OUR_BLOB=$(printf 'ou\0rs' | blob)
+
+merge_case "4a: a complete resolution needs no flag" "$GOOD" nothing
+merge_case "4b: one of our two hunks lost" "${GOOD/++ ours_b/l11}" nothing \
+    "$H lost +++ ours_b" "$H lost -l11"
+merge_case "4c: one of upstream's hunks undone" "${GOOD/up_6/l6}" nothing \
+    "$H extra +l6" "$H extra -up_6"
+merge_case "4d: our line lost, an unrelated one added" "${GOOD/++ ours_b/unrelated}" nothing \
+    "$H lost +++ ours_b" "$H extra +unrelated"
+merge_case "4e: an unrelated extra edit" "$GOOD"$'\nl13' nothing "$H extra +l13"
+merge_case "4f: our mode change lost" "$GOOD" lose_mode \
+    "$V/tool.sh lost old mode 100644" "$V/tool.sh lost new mode 100755"
+merge_case "4g: our binary change lost" "$GOOD" lose_binary \
+    "$V/blob.bin lost binary $UP_BLOB..$OUR_BLOB"
+merge_case "4h: our deletion lost" "$GOOD" lose_deletion \
+    "$V/gone.blood lost deleted file mode 100644" "$V/gone.blood lost -gone"
+
+R=$TMP/r4i; S=$TMP/s4i; make_repo "$R"
+out=$(run_vb "$R" "$S" update "$C5" 2>&1) || true
+why=$(check_refused "$R" "$S" "$out" "$(printf '%s\n' \
+    'pkg/ui/linux/host.c lost +our_linux_patch' 'pkg/ui/linux/host.c lost -orig' \
+    'pkg/ui/linux/multi.c lost +our_l1' 'pkg/ui/linux/multi.c lost -l1')" "$C5")
+if [ -z "$why" ]; then
+    pass "4i: a change upstream adopted is listed, and the flag installs it"
+else
+    fail "4i: a change upstream adopted" "$why"
 fi
 
-# --- Case 4b (Fix 1): finish refuses when upstream's change was dropped; --allow-dropped overrides ---
-R=$TMP/r4b; S=$TMP/s4b; make_repo "$R"
-out=$(run_vb "$R" "$S" update "$C2" 2>&1) || true
-M=$(find_merge_dir "$S" "$out")
-git -C "$M" show ours:pkg/ui/linux/host.c > "$M/pkg/ui/linux/host.c"
-git -C "$M" add pkg/ui/linux/host.c
-git -C "$M" -c rerere.enabled=false -c user.name=test -c user.email=test@localhost commit -qm "took our side"
-out=$(run_vb "$R" "$S" finish 2>&1) && rc=0 || rc=$?
-if [ "$rc" -eq 0 ]; then
-    fail "4b: finish must refuse when upstream's change was dropped"
-elif ! printf '%s\n' "$out" | grep -q 'pkg/ui/linux/host.c'; then
-    fail "4b: refused finish did not name pkg/ui/linux/host.c" "$out"
-elif [ "$(cat "$R/blood/vendor/blood.commit")" != "$C1" ]; then
-    fail "4b: vendor/blood.commit changed after refused finish"
+R=$TMP/r4j; S=$TMP/s4j; make_repo "$R"
+before=$(run_vb "$R" "$S" diff)
+out=$(run_vb "$R" "$S" update "$C3" 2>&1) && rc=0 || rc=$?
+if [ "$rc" -eq 0 ] && [ "$(cat "$R/blood/vendor/blood.commit")" = "$C3" ] \
+    && ! printf '%s\n' "$out" | grep -q 'lost\|extra' && [ "$(run_vb "$R" "$S" diff)" = "$before" ]; then
+    pass "4j: an update without conflicts keeps the patch and says nothing about it"
 else
-    if run_vb "$R" "$S" finish --allow-dropped >/dev/null 2>&1 && [ "$(cat "$R/blood/vendor/blood.commit")" = "$C2" ]; then
-        pass "4b: finish refuses dropped upstream change, names path, and allows --allow-dropped"
-    else
-        fail "4b: finish --allow-dropped failed"
-    fi
-fi
-
-# --- Case 4c (Fix 1): upstream adopting our exact change (whole file & hunk+extra) needs NO flag ---
-R=$TMP/r4c; S=$TMP/s4c; make_repo "$R"
-out=$(run_vb "$R" "$S" update "$C5" 2>&1) && rc=0 || rc=$?
-if [ "$rc" -eq 0 ] \
-    && [ "$(cat "$R/blood/vendor/blood.commit")" = "$C5" ] \
-    && grep -qx 'our_linux_patch' "$R/blood/vendor/blood/pkg/ui/linux/host.c" \
-    && grep -qx 'our_l1' "$R/blood/vendor/blood/pkg/ui/linux/multi.c" \
-    && grep -qx 'upstream_l10' "$R/blood/vendor/blood/pkg/ui/linux/multi.c" \
-    && printf '%s\n' "$out" | grep -q 'patch before:' \
-    && printf '%s\n' "$out" | grep -q 'patch after:'; then
-    pass "4c: upstream adopting our exact change or hunk needs no flag and prints patch summary"
-else
-    fail "4c: update failed when upstream adopted our change (rc=$rc)" "$out"
+    fail "4j: an update without conflicts" "rc=$rc $out"
 fi
 
 # --- Case 5a (Fix 2): SIGTERM during rsync stops rsync immediately; rerun finish -> new, abort -> old ---
@@ -549,6 +586,32 @@ if [ "$rc_f" -ne 0 ] && [ "$rc_a" -ne 0 ] \
     pass "5e: ulimit -f write failure leaves vendor/blood untouched; finish -> new, abort -> old"
 else
     fail "5e: ulimit -f write failure corrupted tree or blocked recovery (rc_f=$rc_f rc_a=$rc_a)"
+fi
+
+# --- Case 5f: diff during an interrupted install says so, and git ignores what the install left behind ---
+R=$TMP/r5f; S=$TMP/s5f; prepare_resolved_c2 "$R" "$S"
+R2=$TMP/r5f_cp; S2=$TMP/s5f_cp; prepare_resolved_c2 "$R2" "$S2"
+PATH="$WRAP_MV:$PATH" run_vb "$R" "$S" finish >/dev/null 2>&1 || true
+PATH="$WRAP_CP:$PATH" run_vb "$R2" "$S2" finish >/dev/null 2>&1 || true
+out=$(run_vb "$R" "$S" diff 2>&1) && rc=0 || rc=$?
+out2=$(run_vb "$R2" "$S2" diff 2>&1) && rc2=0 || rc2=$?
+if [ "$rc" -ne 0 ] && [ "$rc2" -ne 0 ] && [ "$out" = "$out2" ] && [ "$(printf '%s\n' "$out" | wc -l)" -eq 1 ] \
+    && [[ $out == *interrupted*"vendor-blood finish"*"vendor-blood abort"* ]]; then
+    pass "5f: diff during an interrupted install names finish and abort"
+else
+    fail "5f: diff during an interrupted install" "vendor/blood missing: rc=$rc '${out:0:200}' | tree replaced: rc=$rc2 '${out2:0:200}'"
+fi
+
+R=$TMP/r5g; make_repo "$R"
+cp "$(dirname "$TOOL")/../.gitignore" "$R/blood/.gitignore"
+git_commit "$R" "the real .gitignore"
+mkdir "$R/blood/vendor"/{.blood-stage.abc123,.blood-old,.blood-trash}
+touch "$R/blood/vendor"/{.blood-stage.abc123,.blood-old,.blood-trash}/f "$R/blood/vendor/blood.commit.tmp.42"
+out=$(git -C "$R" status --porcelain --untracked-files=all)
+if [ -z "$out" ]; then
+    pass "5g: git ignores the folders and file an interrupted install leaves"
+else
+    fail "5g: git sees what an interrupted install leaves" "$out"
 fi
 
 # --- Case 6 (Fix 3): heavy releases lock when background child outlives command AND when heavy is killed ---

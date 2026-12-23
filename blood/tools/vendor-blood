@@ -1,10 +1,10 @@
 #!/bin/bash
 # Maintains vendor/blood: the parts of Blood we build from source, with our Linux host patch in them.
 #
-#   vendor-blood diff                      what we changed in the vendored code
-#   vendor-blood update COMMIT             moves to another Blood commit, keeping our changes (three-way merge)
-#   vendor-blood finish [--allow-dropped]  install resolved merge (or retry an interrupted install)
-#   vendor-blood abort                     abandons a pending update and restores an interrupted install
+#   vendor-blood diff                            what we changed in the vendored code
+#   vendor-blood update COMMIT                   moves to another Blood commit, keeping our changes (three-way merge)
+#   vendor-blood finish [--allow-changed-patch]  install resolved merge (or retry an interrupted install)
+#   vendor-blood abort                           abandons a pending update and restores an interrupted install
 #
 # Works in $ZONDA_BLOOD_SCRATCH (default: ~/.cache/zonda/blood-upstream). ZONDA_BLOOD_UPSTREAM names
 # a clone to read from instead of GitHub. After an update, run the tests listed in vendor/README.md.
@@ -149,78 +149,47 @@ patch_summary() {
     printf '%s' "${s:-0 files changed}"
 }
 
-# Returns 0 when a clean 3-way merge of base->ours and base->new produces $expected at $path
-# (i.e. one side already adopted the other's exact hunk(s) alongside non-overlapping edits).
-clean_merge_matches() {
-    local base=$1 ours=$2 new=$3 expected=$4 path=$5
-    local mb tb mo to mn tn me te tmp merged_hash
-    read -r mb _ tb _ < <(git -C "$M" ls-tree "$base" -- "$path") || return 1
-    read -r mo _ to _ < <(git -C "$M" ls-tree "$ours" -- "$path") || return 1
-    read -r mn _ tn _ < <(git -C "$M" ls-tree "$new" -- "$path") || return 1
-    read -r me _ te _ < <(git -C "$M" ls-tree "$expected" -- "$path") || return 1
-    [ -n "$tb" ] && [ -n "$to" ] && [ -n "$tn" ] && [ -n "$te" ] || return 1
-    case $mb:$mo:$mn in 100*:100*:100*) ;; *) return 1 ;; esac
-    if [ "$mo" != "$mb" ] && [ "$me" != "$mo" ]; then return 1; fi
-    if [ "$mn" != "$mb" ] && [ "$me" != "$mn" ]; then return 1; fi
-    tmp=$(mktemp -d "$W/.check.XXXXXX")
-    git -C "$M" cat-file blob "$tb" > "$tmp/base"
-    git -C "$M" cat-file blob "$to" > "$tmp/ours"
-    git -C "$M" cat-file blob "$tn" > "$tmp/new"
-    if git merge-file -q "$tmp/ours" "$tmp/base" "$tmp/new" 2>/dev/null; then
-        merged_hash=$(git -C "$M" hash-object "$tmp/ours")
-        rm -rf "$tmp"
-        [ "$merged_hash" = "$te" ]
-        return
-    fi
-    rm -rf "$tmp"
-    return 1
+# The patch from commit $1 to $2 as `path<TAB>entry` lines, without positions or context. An entry is
+# an added or removed line, a mode change, a created or deleted file, or a binary file's two hashes.
+patch_entries() {
+    git -C "$M" diff-tree -r -p -U0 --full-index --no-renames --no-prefix --no-ext-diff --no-textconv "$1" "$2" \
+        | awk '
+            /^diff --git / { path = substr($0, 12, (length($0) - 12) / 2); body = 0; next }
+            /^@@ /         { body = 1; next }
+            body && /^\\/  { print path "\t" sign $0; next }
+            body           { sign = substr($0, 1, 1); print path "\t" $0; next }
+            /^index /      { hashes = $2; next }
+            /^Binary /     { print path "\tbinary " hashes; next }
+            /^(old|new|deleted)( file)? mode / { print path "\t" $0 }'
 }
 
-check_dropped_changes() {
-    local base=$1 ours=$2 new=$3 allow_dropped=$4
-    local p
-    local -A diff_new_head=() diff_ours_head=() diff_ours_new=()
-    local -a dropped_ours=() dropped_up=()
+# The entries of file $2 that file $1 lacks, counting repeats, with label $3 put before each entry.
+entries_missing_from() {
+    awk -F'\t' -v label="$3" '
+        FILENAME == ARGV[1] { have[$0]++; next }
+        have[$0]-- > 0      { next }
+        { print $1 "\t" label " " substr($0, length($1) + 2) }' "$1" "$2"
+}
 
-    while IFS= read -r -d '' p; do diff_new_head["$p"]=1; done \
-        < <(git -C "$M" diff --no-renames --name-only -z "$new" HEAD)
-    while IFS= read -r -d '' p; do diff_ours_head["$p"]=1; done \
-        < <(git -C "$M" diff --no-renames --name-only -z "$ours" HEAD)
-    while IFS= read -r -d '' p; do diff_ours_new["$p"]=1; done \
-        < <(git -C "$M" diff --no-renames --name-only -z "$ours" "$new")
-
-    while IFS= read -r -d '' p; do
-        if [[ -z ${diff_new_head["$p"]+x} && -n ${diff_ours_new["$p"]+x} ]]; then
-            clean_merge_matches "$base" "$ours" "$new" "$new" "$p" \
-                || dropped_ours+=("$p")
-        fi
-    done < <(git -C "$M" diff --no-renames --name-only -z "$base" "$ours")
-
-    while IFS= read -r -d '' p; do
-        if [[ -z ${diff_ours_head["$p"]+x} && -n ${diff_ours_new["$p"]+x} ]]; then
-            clean_merge_matches "$base" "$ours" "$new" "$ours" "$p" \
-                || dropped_up+=("$p")
-        fi
-    done < <(git -C "$M" diff --no-renames --name-only -z "$base" "$new")
-
-    if [ "${#dropped_ours[@]}" -eq 0 ] && [ "${#dropped_up[@]}" -eq 0 ]; then
-        return 0
-    fi
-    [ "$allow_dropped" = 1 ] && return 0
-
-    echo "vendor-blood: refusing to install merge that appears to drop changes:" >&2
-    if [ "${#dropped_ours[@]}" -gt 0 ]; then
-        echo "  our patch dropped (merged content equals new upstream):" >&2
-        printf '    %s\n' "${dropped_ours[@]}" >&2
-    fi
-    if [ "${#dropped_up[@]}" -gt 0 ]; then
-        echo "  upstream change dropped (merged content equals ours):" >&2
-        printf '    %s\n' "${dropped_up[@]}" >&2
-    fi
-    echo "  patch before: $(patch_summary "$base" "$ours")" >&2
-    echo "  patch after:  $(patch_summary "$new" HEAD)" >&2
-    echo "  Fix the merge in $M, or if upstream adopted our change in a different form (or ours intentionally supersedes upstream's), re-run: vendor-blood finish --allow-dropped" >&2
-    exit 1
+# Refuses when our patch on the new upstream ($3..HEAD) is not the patch we had ($1..$2), unless $4 is 1.
+check_patch_unchanged() {
+    local -x LC_ALL=C
+    local before=$W/patch.before after=$W/patch.after
+    patch_entries "$1" "$2" > "$before"
+    patch_entries "$3" HEAD > "$after"
+    entries_missing_from "$after" "$before" "lost: " > "$W/patch.changes"
+    entries_missing_from "$before" "$after" "extra:" >> "$W/patch.changes"
+    [ -s "$W/patch.changes" ] || return 0
+    {
+        echo "vendor-blood: our patch is not the same after the merge:"
+        sort -s -t $'\t' -k 1,1 "$W/patch.changes" | awk -F'\t' '
+            $1 != path { path = $1; print "  " path }
+            { print "    " substr($0, length(path) + 2) }'
+        echo "  lost:  was in our patch and no longer is. The merge dropped it, or upstream now has the same change."
+        echo "  extra: was not in our patch and now is. The merge undoes a change of upstream's, or it is a new edit."
+    } >&2
+    [ "$4" = 1 ] \
+        || die "nothing was installed. Correct and commit the merge in $M, then run 'vendor-blood finish'; if every line above is intended, run 'vendor-blood finish --allow-changed-patch'"
 }
 
 move_preserved_dirs() {
@@ -236,6 +205,12 @@ move_preserved_dirs() {
         [ -d "$parent" ] || mkdir -p "$parent"
         mv "$d" "$dst/$rel"
     done < <(find "$src" -name .blood -type d -prune -print0)
+}
+
+refuse_interrupted_install() {
+    if [ -f "$W/installing" ] || [ -d "$OLD" ]; then
+        die "a previous install was interrupted; run 'vendor-blood finish' to retry or 'vendor-blood abort' to restore"
+    fi
 }
 
 restore_interrupted_install() {
@@ -257,7 +232,7 @@ restore_interrupted_install() {
 }
 
 install_merged() {
-    local allow_dropped=${1:-0}
+    local allow_changed=${1:-0}
     [ -f "$W/target" ] && [ -f "$W/ours" ] && [ -f "$W/new" ] && [ -d "$M/.git" ] \
         || die "no update to finish"
     if [ -f "$W/installing" ] || [ -d "$OLD" ]; then
@@ -280,7 +255,7 @@ install_merged() {
         || die "our changes are not in HEAD of $M; refusing to overwrite vendor/blood (run 'vendor-blood abort' to abandon)"
     git -C "$M" merge-base --is-ancestor "$new_sha" HEAD 2>/dev/null \
         || die "the new upstream commit is not in HEAD of $M; refusing to overwrite vendor/blood (run 'vendor-blood abort' to abandon)"
-    check_dropped_changes "$base_sha" "$ours_sha" "$new_sha" "$allow_dropped"
+    check_patch_unchanged "$base_sha" "$ours_sha" "$new_sha" "$allow_changed"
     before_summary=$(patch_summary "$base_sha" "$ours_sha")
     after_summary=$(patch_summary "$new_sha" HEAD)
 
@@ -315,6 +290,7 @@ install_merged() {
 
 case ${1:-} in
 diff)
+    refuse_interrupted_install
     mkdir -p "$S"
     D=$(mktemp -d "$S/diff.XXXXXX"); trap 'rm -rf "$D"' EXIT
     prepare_into "$D"
@@ -322,9 +298,7 @@ diff)
 update)
     [ $# = 2 ] || { echo "usage: vendor-blood update COMMIT" >&2; exit 2; }
     acquire_worktree_lock
-    if [ -f "$W/installing" ] || [ -d "$OLD" ]; then
-        die "a previous install was interrupted; run 'vendor-blood finish' to retry or 'vendor-blood abort' to restore"
-    fi
+    refuse_interrupted_install
     [ ! -e "$W/target" ] && [ ! -d "$M" ] \
         || die "an update is already pending in $M; run 'vendor-blood finish' or 'vendor-blood abort'"
     require_clean_vendor
@@ -340,15 +314,15 @@ update)
         echo "vendor-blood: resolve the conflicts in $M, commit there, then run: vendor-blood finish (or 'vendor-blood abort' to abandon)" >&2; exit 1; }
     install_merged 0 ;;
 finish)
-    allow_dropped=0
+    allow_changed=0
     case ${2:-} in
         "") ;;
-        --allow-dropped) allow_dropped=1 ;;
-        *) echo "usage: vendor-blood finish [--allow-dropped]" >&2; exit 2 ;;
+        --allow-changed-patch) allow_changed=1 ;;
+        *) echo "usage: vendor-blood finish [--allow-changed-patch]" >&2; exit 2 ;;
     esac
-    [ $# -le 2 ] || { echo "usage: vendor-blood finish [--allow-dropped]" >&2; exit 2; }
+    [ $# -le 2 ] || { echo "usage: vendor-blood finish [--allow-changed-patch]" >&2; exit 2; }
     acquire_worktree_lock
-    install_merged "$allow_dropped" ;;
+    install_merged "$allow_changed" ;;
 abort)
     [ $# = 1 ] || { echo "usage: vendor-blood abort" >&2; exit 2; }
     acquire_worktree_lock
