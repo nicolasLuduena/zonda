@@ -1,0 +1,641 @@
+/// Translated U10 tests from `crates/zonda-ui/tests/acceptance_acp_chat_pane.rs`,
+/// `crates/zonda-ui/src/chat_view.rs`, `crates/zonda-ui/src/turn_diff.rs`, and
+/// `crates/zonda-ui/src/shell.rs`, plus the 500-turn scroll/layout performance benchmark.
+namespace zonda_ui.panels.chat
+
+priv const TEST_PROJECT_JSON: str = """
+    {"schema_version":1,"title":"Studio QA Poster","created_at":"2026-12-16T00:00:00Z","updated_at":"2026-12-16T00:00:00Z",
+     "compositions":{
+       "comp-poster":{"id":"comp-poster","name":"Launch Poster","body":{"kind":"static","pages":[
+         {"id":"page-1","name":"Cover Frame","width":320,"height":240,"background":{"r":0.08,"g":0.13,"b":0.23,"a":1.0},"layers":[]}
+       ]}}
+     },
+     "deliverables":{
+       "deliv-poster":{"id":"deliv-poster","name":"Poster Master","composition_id":"comp-poster","format":"png","width":320,"height":240}
+     }}
+    """
+
+priv const TEST_PROJECT_DIR: str = "/projects/StudioQA"
+
+priv fn make_stage(locale: str) -> probe.Stage<zonda_ui.Shell, zonda_ui.Msg>
+    fails { zonda.i18n.Error, zonda.doc.DocError }
+{
+    let launch = zonda_ui.LaunchConfig { locale: .Some(locale.clone()), layout: .Some(.ChatFirst) }
+    let shell = zonda_ui.Shell.new(launch, true)?
+    let s: probe.Stage<zonda_ui.Shell, zonda_ui.Msg> = probe.Stage.open(move shell, zonda_ui.WINDOW_W, zonda_ui.WINDOW_H)
+    let m = zonda_ui.Mirror {
+        project_dir: TEST_PROJECT_DIR,
+        revision: 3u64,
+        can_undo: true,
+        can_redo: false,
+        project: zonda.doc.Project.from_json_str(TEST_PROJECT_JSON)?,
+        project_json: TEST_PROJECT_JSON,
+    }
+    let pic = zonda_ui.Picture {
+        recent: [zonda_ui.Recent { path: TEST_PROJECT_DIR, title: "Studio QA Poster" }],
+        mirror: .Some(move m),
+        ws_live: true,
+        commands_json: "",
+        enabled_commands: ["edit.undo"],
+    }
+    s.app.take_in(.Connected { pid: 10u32, port: 4200u16, picture: move pic })
+    s.scene.invalidate()
+    s.pass(0.05)
+    s
+}
+
+priv fn make_summary(id: str, title: Option<str> = .None) -> zonda.chats.ChatThreadSummary {
+    let resolved_title: Option<str> = match title {
+        .Some(t) => .Some(t.clone()),
+        .None => .Some("Thread ${id}"),
+    }
+    zonda.chats.ChatThreadSummary {
+        id: id.clone(),
+        profile: .Mock,
+        title: resolved_title,
+        turn_count: 1u64,
+        created_at: "2026-12-16T00:00:00Z",
+        updated_at: "2026-12-16T00:00:00Z",
+    }
+}
+
+priv fn make_thread(id: str, move turns: Vec<zonda.chats.ChatTurn>) -> zonda.chats.ChatThread {
+    zonda.chats.ChatThread {
+        schema_version: 1u32,
+        id: id.clone(),
+        project_dir: TEST_PROJECT_DIR,
+        profile: .Mock,
+        title: .Some("QA Thread ${id}"),
+        preferences: zonda.chats.ChatThreadPreferences.default(),
+        created_at: "2026-12-16T00:00:00Z",
+        updated_at: "2026-12-16T00:01:00Z",
+        turns: move turns,
+    }
+}
+
+priv fn make_turn(
+    turn_id: str,
+    turn_index: u64,
+    prompt: str,
+    assistant_text: str,
+    status: zonda.acp.TurnStatus,
+) -> zonda.chats.ChatTurn {
+    zonda.chats.ChatTurn {
+        turn_id: turn_id.clone(),
+        turn_index,
+        prompt: prompt.clone(),
+        assistant_text: assistant_text.clone(),
+        thought_text: .None,
+        steps: [],
+        attachments: [],
+        status,
+        stop_reason: if status == .Completed { .Some(.EndTurn) } else { .None },
+        error: .None,
+        started_at: "2026-12-16T00:00:05Z",
+        completed_at: if status == .Running { .None } else { .Some("2026-12-16T00:00:06Z") },
+        snapshot_link: .None,
+        diff_summary: .None,
+    }
+}
+
+priv fn collect_texts(t: probe.Tree) -> str {
+    let all: Vec<str> = []
+    for e in t.elements {
+        all.push("${e.text ?? ""}\n${e.label ?? ""}\n${e.help ?? ""}")
+    }
+    std.text.join(all, "\n")
+}
+
+priv fn make_colorful_rgba(width: u32, height: u32) -> Vec<u8> {
+    let pixels: Vec<u8> = Vec.with_capacity(width.to_u64() * height.to_u64() * 4u64)
+    for y in 0u32..height {
+        for x in 0u32..width {
+            if ((x / 8u32) + (y / 8u32)) % 2u32 == 0u32 {
+                pixels.push(245u8); pixels.push(158u8); pixels.push(11u8); pixels.push(255u8)
+            } else {
+                pixels.push(56u8); pixels.push(189u8); pixels.push(248u8); pixels.push(255u8)
+            }
+        }
+    }
+    pixels
+}
+
+test "unreadable_chats_notice counts every unreadable chat and names up to three" {
+    let desk = zonda_ui.Desk.new(zonda_ui.LaunchConfig { locale: .Some("en") }, true)?
+    let chat = new_chat_pane(.Mock)
+
+    chat.set_listing(ChatListing {
+        threads: [],
+        unreadable: [
+            zonda.chats.UnreadableChat { id: "a", reason: "broken" },
+            zonda.chats.UnreadableChat { id: "b", reason: "broken" },
+        ],
+        more_unreadable: 0u64,
+    })
+    let few = unreadable_chats_notice(desk, chat)
+    assert few.contains("2") && few.contains("a, b") && !few.contains("…")
+
+    chat.set_listing(ChatListing {
+        threads: [],
+        unreadable: [
+            zonda.chats.UnreadableChat { id: "a", reason: "broken" },
+            zonda.chats.UnreadableChat { id: "b", reason: "broken" },
+            zonda.chats.UnreadableChat { id: "c", reason: "broken" },
+            zonda.chats.UnreadableChat { id: "d", reason: "broken" },
+        ],
+        more_unreadable: 38u64,
+    })
+    let many = unreadable_chats_notice(desk, chat)
+    assert many.contains("42") && many.contains("a, b, c, …")
+}
+
+test "partition_thread_rows keeps inline row up to six and overflows into rows of three past six" {
+    let six: Vec<zonda.chats.ChatThreadSummary> = [make_summary("t-${i}") for i in 0u64..6]
+    let rows_six = partition_thread_rows(six.view_of())
+    assert rows_six.len() == 1u64
+    assert rows_six[0].len() == 6u64
+
+    let ten: Vec<zonda.chats.ChatThreadSummary> = [make_summary("t-${i}") for i in 0u64..10]
+    let rows_ten = partition_thread_rows(ten.view_of())
+    assert rows_ten.len() == 4u64
+    let flat: Vec<str> = []
+    for row in rows_ten {
+        for item in row { flat.push(item.id.clone()) }
+    }
+    assert flat.len() == 10u64
+    assert flat[0] == "t-0" && flat[6] == "t-6" && flat[9] == "t-9"
+}
+
+test "single_line collapses all unicode line breaks and bounds UTF-8 safely" {
+    assert single_line(" cat <<'EOF'\r\n## What\u{2028}\thappens\u{85}EOF\n") == "cat <<'EOF' ## What happens EOF"
+    assert single_line(" \n\t\r ") == ""
+    let full = "a".repeat(MAX_SINGLE_LINE_BYTES)
+    assert single_line(full) == full
+    assert single_line("${full}b") == "${full}…"
+    let checks = "✓".repeat(MAX_SINGLE_LINE_BYTES)
+    let cut = single_line(checks)
+    assert cut == "${"✓".repeat(MAX_SINGLE_LINE_BYTES / 3u64)}…"
+    assert single_line("a ".repeat(MAX_SINGLE_LINE_BYTES)).ends_with("…")
+}
+
+test "disambiguate_element_key avoids thread and skill sanitizer collisions" {
+    let used: Set<str> = Set.new()
+    let k0 = disambiguate_element_key(mut used, "thread/alpha", 0u64)
+    let k1 = disambiguate_element_key(mut used, "thread:alpha", 1u64)
+    let k2 = disambiguate_element_key(mut used, "thread alpha", 2u64)
+    assert k0 == "thread-alpha"
+    assert k0 != k1 && k1 != k2 && k0 != k2
+}
+
+test "LaunchConfig parses chat CLI flags safely" {
+    let cfg = zonda_ui.LaunchConfig.parse([
+        "--chat-profile", "mock",
+        "--chat-thread", "thread-qa",
+        "--chat-prompt", "[mcp-render-frame]",
+    ])
+    assert cfg.chat_profile == .Some("mock")
+    assert cfg.chat_thread == .Some("thread-qa")
+    assert cfg.chat_prompt == .Some("[mcp-render-frame]")
+    assert profile_from_cli_arg("mock") == .Some(.Mock)
+    assert profile_from_cli_arg("not-an-agent") is .None
+    assert ALL_PROFILES.len == 5u64
+    for p in ALL_PROFILES {
+        assert profile_from_cli_arg(profile_as_str(p)) == .Some(p)
+        assert !profile_label_key(p).is_empty()
+    }
+}
+
+test "Fluent ACP chat pane keys localize cleanly in EN and ES without bidi isolates" {
+    let cat = zonda.i18n.bundled()?
+    let bidi_open = "\u{2068}"
+    let bidi_close = "\u{2069}"
+    let keys: [str; 31] = [
+        "chat-agent-label", "chat-agent-mock", "chat-skills-label", "chat-threads-heading",
+        "chat-new-thread", "chat-thread-untitled", "chat-empty-thread", "chat-turn-you-label",
+        "chat-turn-assistant-label", "chat-turn-status-running", "chat-turn-status-completed",
+        "chat-turn-status-max-tokens", "chat-turn-status-refusal", "chat-turn-status-cancelled",
+        "chat-turn-status-failed", "chat-step-status-pending", "chat-step-status-in-progress",
+        "chat-step-status-completed", "chat-step-status-failed", "chat-step-status-cancelled",
+        "chat-step-expand", "chat-step-collapse", "chat-step-input-label", "chat-step-output-label",
+        "chat-preview-heading", "chat-preview-loading", "chat-preview-unavailable",
+        "chat-permission-allow-once", "chat-permission-reject-once",
+        "chat-permission-other-thread", "chat-permission-review-button",
+    ]
+    let en_vals: Vec<str> = []
+    for k in keys {
+        let v = cat.format_key(k, zonda.i18n.Args.new())
+        assert !v.is_empty() && v != k
+        assert !v.contains(bidi_open) && !v.contains(bidi_close)
+        en_vals.push(move v)
+    }
+
+    let step1_args = zonda.i18n.Args.new()
+    step1_args.number("count", 1i64)
+    let en_step_1 = cat.format_key("chat-step-count", step1_args)
+    let step2_args = zonda.i18n.Args.new()
+    step2_args.number("count", 2i64)
+    let en_step_2 = cat.format_key("chat-step-count", step2_args)
+    assert en_step_1.contains("1") && en_step_2.contains("2") && en_step_1 != en_step_2
+
+    let _ = cat.set_locale("es")?
+    for i in 0u64..keys.len {
+        let k = keys[i]
+        let es_val = cat.format_key(k, zonda.i18n.Args.new())
+        assert !es_val.is_empty() && es_val != k
+        assert !es_val.contains(bidi_open) && !es_val.contains(bidi_close)
+        assert es_val != en_vals[i]
+    }
+    let es_step_2 = cat.format_key("chat-step-count", step2_args)
+    assert es_step_2.contains("2") && es_step_2 != en_step_2
+
+    assert cat.set_locale("es-AR")? == "es"
+    assert cat.set_locale("ja-JP")? == "en"
+}
+
+test "view renders empty thread, thread bar, turns, collapsible steps, and preview states" {
+    let s = make_stage("en")?
+    let t0 = s.tree()
+    assert t0.warnings == []
+    assert t0.find("slot-chat-acp-body") is .Some(_)
+    assert t0.find("chat-thread-messages") is .Some(_)
+    assert t0.find("chat-thread-empty") is .Some(_)
+    assert t0.find("chat-thread-bar") is .None
+
+    let render_out = std.json.Value.parse("""
+        {"renders":[{
+            "deliverable_id":"deliv-poster",
+            "composition_id":"comp-poster",
+            "relative_path":".zonda/cache/qa/frame0.png",
+            "width":320,
+            "height":240,
+            "mime_type":"image/png",
+            "sha256":"abc123"
+        }]}
+        """)?
+    let step_in = std.json.Value.parse("{\"output_path\":\"/projects/StudioQA/.zonda/cache/qa/frame0.png\"}")?
+    let turn = make_turn("turn-1", 1u64, "[mcp-render-frame]", "Rendered **1** visual QA frame.", .Completed)
+    turn.attachments = [
+        zonda.chats.ChatAttachmentRecord {
+            name: "brief.pdf",
+            mime_type: "application/pdf",
+            size_bytes: 1024u64,
+            source_kind: .LocalFile,
+            block_kind: .ResourceLink,
+        },
+    ]
+    turn.steps = [
+        zonda.chats.ToolCallRecord {
+            tool_call_id: "tc-1-render-frame",
+            title: "Visual QA render_frame via MCP",
+            kind: .Some("read"),
+            status: .Completed,
+            raw_input: .Some(move step_in),
+            raw_output: .Some(move render_out),
+            text_offset: .Some(0u64),
+        },
+    ]
+    turn.snapshot_link = .Some(zonda.chats.TurnSnapshotLink {
+        pre_snapshot_id: "snap-000001",
+        post_snapshot_id: "snap-000002",
+        pre_revision: 1u64,
+        post_revision: 3u64,
+    })
+    let diff = zonda.chats.TurnDiffSummary.default()
+    diff.layers.modified.push("layer-1")
+    turn.diff_summary = .Some(move diff)
+
+    s.app.panels.chat.pane.set_threads([make_summary("thread-prior"), make_summary("thread-qa")])
+    s.app.panels.chat.pane.select_loaded_thread(make_thread("thread-qa", [move turn]))
+    s.scene.invalidate()
+    s.pass(0.05)
+
+    let t1 = s.tree()
+    assert t1.warnings == []
+    for key in [
+        "chat-thread-bar", "chat-thread-chips", "chat-thread-item-thread-prior",
+        "chat-thread-item-thread-qa", "chat-new-thread-btn", "chat-thread-messages",
+        "chat-turn-0", "chat-turn-header-0", "chat-turn-prompt-0", "chat-turn-attachments-0",
+        "chat-turn-reply-0", "chat-turn-reply-header-0", "chat-turn-status-completed-0",
+        "chat-turn-markdown-0", "chat-turn-steps-0", "chat-step-card-tc-1-render-frame",
+        "chat-step-toggle-tc-1-render-frame", "chat-step-status-tc-1-render-frame",
+        "chat-preview-card-tc-1-render-frame-0", "chat-preview-loading-tc-1-render-frame-0",
+        "chat-preview-meta-tc-1-render-frame-0", "chat-turn-receipt-0",
+        "chat-turn-receipt-rev-0", "chat-turn-receipt-summary-0",
+        "chat-turn-compare-btn-0", "chat-turn-undo-btn-0",
+    ] {
+        assert t1.find(key) is .Some(_)
+    }
+    assert t1.find("chat-step-details-tc-1-render-frame") is .None
+    let loading_rect = s.get("chat-preview-loading-tc-1-render-frame-0")?.rect
+
+    // Click step toggle to expand details and verify headless <project> path sanitization.
+    s.play("[{\"key\": \"chat-step-toggle-tc-1-render-frame\"}]")?
+    let t2 = s.tree()
+    assert t2.warnings == []
+    assert t2.find("chat-step-details-tc-1-render-frame") is .Some(_)
+    assert t2.find("chat-step-input-tc-1-render-frame") is .Some(_)
+    assert t2.find("chat-step-output-tc-1-render-frame") is .Some(_)
+    assert collect_texts(t2).contains("<project>/.zonda/cache/qa/frame0.png")
+
+    // Deliver decoded RGBA preview result -> swaps loading box for image box of identical height.
+    let key = ChatPreviewKey {
+        project_dir: TEST_PROJECT_DIR,
+        path_key: ".zonda/cache/qa/frame0.png",
+        sha256: .Some("abc123"),
+    }
+    s.app.panels.chat.preview_dims.insert(key.clone(), (48u32, 32u32))
+    s.app.panels.chat.preview_cache.insert_pixel(key.clone(), make_colorful_rgba(48u32, 32u32))
+    s.scene.invalidate()
+    s.pass(0.05)
+    let img_rect = s.get("chat-preview-image-tc-1-render-frame-0")?.rect
+    assert std.f64.abs(img_rect[2] - loading_rect[2]) < 0.5
+    assert std.f64.abs(img_rect[3] - loading_rect[3]) < 0.5
+
+    // Failure tombstone renders error placeholder of the same height.
+    s.app.panels.chat.preview_cache.clear_all()
+    s.app.panels.chat.preview_cache.insert_failed(key)
+    s.scene.invalidate()
+    s.pass(0.05)
+    let err_rect = s.get("chat-preview-error-tc-1-render-frame-0")?.rect
+    assert std.f64.abs(err_rect[3] - loading_rect[3]) < 0.5
+
+    // Clicking step toggle again collapses details cleanly.
+    s.play("[{\"key\": \"chat-step-toggle-tc-1-render-frame\"}]")?
+    assert s.tree().find("chat-step-details-tc-1-render-frame") is .None
+
+    // Compare button toggles compare overlay.
+    s.play("[{\"key\": \"chat-turn-compare-btn-0\"}]")?
+    assert s.app.desk.over_canvas == .Some(.Compare)
+    s.play("[{\"key\": \"chat-turn-compare-btn-0\"}]")?
+    assert s.app.desk.over_canvas is .None
+}
+
+test "permission prompt renders in composer on Chat tab and in global banner across tabs and threads" {
+    let s = make_stage("en")?
+    let t_active = make_thread("thread-1", [make_turn("turn-1", 1u64, "Run tool", "", .Running)])
+    s.app.panels.chat.pane.set_threads([make_summary("thread-1"), make_summary("thread-2")])
+    s.app.panels.chat.pane.select_loaded_thread(move t_active)
+
+    let req = zonda.acp.PermissionRequest {
+        request_id: "perm-1",
+        tool_call_id: "tc-1",
+        title: .Some("Write launch.png"),
+        kind: .Some("edit"),
+        options: [
+            zonda.acp.PermissionOption { option_id: "allow-1", name: "Allow", kind: .AllowOnce },
+            zonda.acp.PermissionOption { option_id: "always-1", name: "Allow edits in project", kind: .AllowAlways },
+            zonda.acp.PermissionOption { option_id: "deny-1", name: "Deny", kind: .RejectOnce },
+        ],
+    }
+    assert s.app.panels.chat.pane.push_permission_request("thread-1", "turn-1", req)
+    s.scene.invalidate()
+    s.pass(0.05)
+
+    // On Chat tab for active thread: prompt is in slot-chat-composer, NOT in global banner.
+    let tree_chat = s.tree()
+    assert tree_chat.warnings == []
+    assert tree_chat.find("chat-permission-prompt") is .Some(_)
+    assert tree_chat.find("chat-permission-action") is .Some(_)
+    assert tree_chat.find("chat-permission-options") is .Some(_)
+    assert tree_chat.find("chat-permission-option-0") is .Some(_)
+    assert tree_chat.find("chat-permission-option-1") is .Some(_)
+    assert tree_chat.find("chat-permission-option-2") is .Some(_)
+    assert tree_chat.find("chat-global-permission-banner") is .None
+    assert s.get("chat-permission-option-1")?.help == .Some("Allow edits in project")
+    assert waits_for_answer(s.app.panels.chat)
+
+    // Switch to Inspector tab: global permission banner surfaces the prompt.
+    s.play("[{\"key\": \"chat-tab-inspector\"}]")?
+    let tree_insp = s.tree()
+    assert tree_insp.find("chat-global-permission-banner") is .Some(_)
+    assert tree_insp.find("chat-permission-prompt") is .Some(_)
+
+    // Switch back to Chat tab on another thread: other-thread banner with review button.
+    s.app.panels.chat.pane.select_loaded_thread(make_thread("thread-2", []))
+    s.play("[{\"key\": \"chat-tab-chat\"}]")?
+    let tree_other = s.tree()
+    assert tree_other.find("chat-global-permission-banner") is .Some(_)
+    assert tree_other.find("chat-permission-other-thread-banner") is .Some(_)
+    assert tree_other.find("chat-permission-review-btn") is .Some(_)
+
+    // Return to thread-1 and click option 0 -> removes prompt and queues daemon permission edit call.
+    s.app.panels.chat.pane.select_loaded_thread(make_thread("thread-1", [make_turn("turn-1", 1u64, "Run tool", "", .Running)]))
+    s.app.errands.clear()
+    s.scene.invalidate()
+    s.pass(0.05)
+    s.play("[{\"key\": \"chat-permission-option-0\"}]")?
+    assert !waits_for_answer(s.app.panels.chat)
+    assert s.tree().find("chat-permission-prompt") is .None
+    assert s.app.errands.len() == 1u64
+}
+
+test "attachment strip labels and removes staged attachments" {
+    let desk = zonda_ui.Desk.new(zonda_ui.LaunchConfig { locale: .Some("en") }, true)?
+    let local_a = StagedChatAttachment.LocalFile { path: "/assets/hero.png", name: "hero.png" }
+    let media_a = StagedChatAttachment.ProjectSmartMedia { asset_id: "m-1", name: "clip.mp4", kind_label: "Video" }
+    let doc_a = StagedChatAttachment.ProjectCopyDoc { doc_id: "d-1", title: "Launch Copy", path: "docs/copy.md" }
+    assert staged_attachment_kind_label(desk, local_a) == "PNG"
+    assert staged_attachment_kind_label(desk, media_a) == "Video"
+    assert staged_attachment_kind_label(desk, doc_a) == desk.say("chat-attach-chip-copy-doc")
+
+    let st = State {}
+    st.pane.stage_local_files(["/assets/hero.png"])
+    st.pane.stage_project_asset(.CopyDoc { doc_id: "d-1", title: "Launch Copy", path: "docs/copy.md" })
+    assert pane_staged_attachments(st.pane).len == 2u64
+}
+
+test "turn receipt view model, undo guards, and interrupted turn localization" {
+    let desk_en = zonda_ui.Desk.new(zonda_ui.LaunchConfig { locale: .Some("en") }, true)?
+    let desk_es = zonda_ui.Desk.new(zonda_ui.LaunchConfig { locale: .Some("es") }, true)?
+    let _ = desk_es.i18n.set_locale("es")?
+    let link = zonda.chats.TurnSnapshotLink {
+        pre_snapshot_id: "snap-000001",
+        post_snapshot_id: "snap-000002",
+        pre_revision: 1u64,
+        post_revision: 3u64,
+    }
+    let none_view = build_turn_receipt_view(desk_en, link, .None, false)
+    let empty_view = build_turn_receipt_view(desk_en, link, .Some(zonda.chats.TurnDiffSummary.default()), false)
+    assert none_view.summary_text == desk_en.say("turn-receipt-summary-generic")
+    assert empty_view.summary_text == none_view.summary_text
+    assert empty_view.total_changes == 0u64
+
+    let diff = zonda.chats.TurnDiffSummary.default()
+    diff.layers.added.push("l1")
+    diff.deliverables.modified.push("d1")
+    let rich_en = build_turn_receipt_view(desk_en, link, .Some(diff.clone()), true)
+    let rich_es = build_turn_receipt_view(desk_es, link, .Some(diff), false)
+    assert rich_en.total_changes == 2u64
+    assert rich_en.summary_text.contains(" · ")
+    assert rich_en.compare_label == desk_en.say("turn-receipt-compare-active")
+    assert rich_es.compare_label == desk_es.say("turn-receipt-compare")
+    assert rich_en.revision_label != rich_es.revision_label
+
+    assert check_turn_undo_guard(true, false, true) == .AgentTurnRunning
+    assert check_turn_undo_guard(false, true, true) == .UnsavedCopyDocDrafts
+    assert check_turn_undo_guard(false, false, false) == .MissingSnapshotLink
+    assert check_turn_undo_guard(false, false, true) == .Allowed
+    assert localize_turn_undo_guard(desk_en, .Allowed) is .None
+    assert localize_turn_undo_guard(desk_en, .MissingSnapshotLink) is .Some(_)
+
+    // Interrupted turn error renders localized message.
+    let s = make_stage("es")?
+    let t_int = make_turn("turn-int", 1u64, "Export", "", .Failed)
+    t_int.error = .Some(INTERRUPTED_TURN_ERROR)
+    s.app.panels.chat.pane.select_loaded_thread(make_thread("t-int", [move t_int]))
+    s.scene.invalidate()
+    s.pass(0.05)
+    assert collect_texts(s.tree()).contains(desk_es.say("chat-turn-interrupted"))
+}
+
+test "follow_running_chat_turn follows only when something new arrives and respects manual scroll" {
+    let s = State {}
+    s.pane.select_loaded_thread(make_thread("thread-follow", []))
+    assert !follow_running_chat_turn(mut s, true)
+
+    s.pane.begin_optimistic_turn("thread-follow", "turn-1", 1u64, "go", "")
+    assert follow_running_chat_turn(mut s, true)
+    assert s.pane.apply_agent_event("thread-follow", "turn-1", 1u64, .MessageChunk { text: "Looking." })
+    assert !follow_running_chat_turn(mut s, true)
+
+    assert s.pane.apply_agent_event("thread-follow", "turn-1", 2u64, .ToolCall(zonda.acp.ToolCallStep {
+        tool_call_id: "a", title: "a", kind: .None, status: .InProgress, raw_input: .None,
+    }))
+    s.scrolled_by_hand = true
+    assert !follow_running_chat_turn(mut s, true)
+    s.scrolled_by_hand = false
+    s.followed_turn = .Some(FollowedTurn { thread_id: "thread-follow", turn_idx: 0u64, has_steps: false })
+    assert follow_running_chat_turn(mut s, true)
+
+    // Later step leaves reader alone.
+    assert s.pane.apply_agent_event("thread-follow", "turn-1", 3u64, .ToolCall(zonda.acp.ToolCallStep {
+        tool_call_id: "b", title: "b", kind: .None, status: .InProgress, raw_input: .None,
+    }))
+    assert !follow_running_chat_turn(mut s, true)
+
+    // Leaving the Chat tab and returning picks the running turn back up.
+    assert !follow_running_chat_turn(mut s, false)
+    assert follow_running_chat_turn(mut s, true)
+
+    // Completing the turn keeps followed_turn until a step toggle after end clears it.
+    assert s.pane.apply_agent_event("thread-follow", "turn-1", 4u64, .TurnCompleted { stop_reason: .EndTurn })
+    assert !follow_running_chat_turn(mut s, true)
+    assert s.followed_turn is .Some(_)
+
+    let desk = zonda_ui.Desk.new(zonda_ui.LaunchConfig {}, true)?
+    let out = zonda_ui.Out.new()
+    let cmds = ui.Cmds.new<zonda_ui.Msg>()
+    on(mut s, .ToggleStep("a"), desk, mut out, mut cmds)
+    assert s.followed_turn is .None
+
+    // Switching to a finished thread opens unfollowed; a just-sent turn that failed fast still follows.
+    s.followed_turn = .Some(FollowedTurn { thread_id: "thread-follow", turn_idx: 0u64, has_steps: true })
+    s.pane.select_loaded_thread(make_thread("thread-other", []))
+    assert !follow_running_chat_turn(mut s, true)
+    assert s.followed_turn is .None
+
+    s.pane.begin_optimistic_turn("thread-other", "turn-2", 1u64, "go", "")
+    assert s.pane.apply_agent_event("thread-other", "turn-2", 1u64, .TurnFailed { error: "agent exited" })
+    assert !follow_running_chat_turn(mut s, true)
+    s.turn_just_sent = true
+    assert follow_running_chat_turn(mut s, true)
+    assert !follow_running_chat_turn(mut s, true)
+}
+
+test "decode_preview_batch decodes valid PNG and rejects corrupt, bomb, and traversal paths" {
+    provide { std.sys.SystemFs, std.sys.Clock.Live, std.sys.Env.Snapshot } {
+        let base = std.path.join(std.sys.Env.var("TMPDIR") ?? "/tmp", "zonda-u10-prev-${std.sys.Clock.now()}")
+        let qa_dir = std.path.join(base, ".zonda/cache/qa")
+        std.sys.Fs.make_dir_all(qa_dir)?
+        defer { let _ = try std.sys.Fs.remove_tree(base) }
+
+        let img = zonda.picture.RgbaImageBuffer.new(48u32, 32u32, make_colorful_rgba(48u32, 32u32))?
+        let valid_bytes = zonda.picture.encode_png_bytes(img)?
+        std.sys.Fs.write(std.path.join(qa_dir, "valid.png"), valid_bytes)?
+        std.sys.write_text(std.path.join(qa_dir, "corrupt.png"), "not a png")?
+        let bomb = craft_png_dimension_bomb(65535u32, 65535u32)
+        std.sys.Fs.write(std.path.join(qa_dir, "bomb.png"), bomb)?
+
+        let jobs: Vec<ChatPreviewJob> = [
+            ChatPreviewJob {
+                key: ChatPreviewKey { project_dir: base.clone(), path_key: ".zonda/cache/qa/valid.png", sha256: .None },
+                preview: RenderFramePreviewRef { relative_path: .Some(".zonda/cache/qa/valid.png"), mime_type: .Some("image/png") },
+            },
+            ChatPreviewJob {
+                key: ChatPreviewKey { project_dir: base.clone(), path_key: ".zonda/cache/qa/corrupt.png", sha256: .None },
+                preview: RenderFramePreviewRef { relative_path: .Some(".zonda/cache/qa/corrupt.png"), mime_type: .Some("image/png") },
+            },
+            ChatPreviewJob {
+                key: ChatPreviewKey { project_dir: base.clone(), path_key: ".zonda/cache/qa/bomb.png", sha256: .None },
+                preview: RenderFramePreviewRef { relative_path: .Some(".zonda/cache/qa/bomb.png"), mime_type: .Some("image/png") },
+            },
+            ChatPreviewJob {
+                key: ChatPreviewKey { project_dir: base.clone(), path_key: ".zonda/cache/../../etc/passwd.png", sha256: .None },
+                preview: RenderFramePreviewRef { relative_path: .Some(".zonda/cache/../../etc/passwd.png"), mime_type: .Some("image/png") },
+            },
+        ]
+        let (results, stats) = decode_preview_batch(jobs.view_of())
+        assert stats.submitted_jobs == 4u64 && stats.completed_jobs == 4u64 && stats.failed_jobs == 3u64
+        assert !results[0].failed && results[0].width == 48u32 && results[0].height == 32u32
+        assert results[1].failed && results[2].failed && results[3].failed
+    }
+}
+
+test "benchmark: 500 chat turns scroll and layout under 8 ms per frame" {
+    provide { std.sys.Clock.Live, std.sys.SystemStdio } {
+        let s = make_stage("en")?
+        let turns: Vec<zonda.chats.ChatTurn> = Vec.with_capacity(500u64)
+        for i in 0u64..500u64 {
+            let turn = make_turn(
+                "turn-${i}",
+                i + 1u64,
+                "Adjust slide ${i} typography and contrast",
+                "Updated slide ${i} headline spacing and verified visual balance.",
+                .Completed,
+            )
+            turn.steps.push(zonda.chats.ToolCallRecord {
+                tool_call_id: "tc-${i}",
+                title: "update_layer slide-${i}",
+                kind: .Some("edit"),
+                status: .Completed,
+                raw_input: .None,
+                raw_output: .None,
+                text_offset: .Some(0u64),
+            })
+            turns.push(move turn)
+        }
+        s.app.panels.chat.pane.set_threads([make_summary("thread-500")])
+        s.app.panels.chat.pane.select_loaded_thread(make_thread("thread-500", move turns))
+        s.scene.invalidate()
+        // Initial mount & layout of 500-turn virtualized conversation.
+        s.pass(0.02)
+        assert s.tree().find("chat-turn-0") is .Some(_)
+
+        let list_rect = s.get("chat-thread-messages")?.rect
+        let px = (list_rect[0] + list_rect[2] * 0.5).to_f32()
+        let py = (list_rect[1] + list_rect[3] * 0.5).to_f32()
+
+        // Measure 30 consecutive wheel scroll + layout frames across the 500-turn conversation.
+        let frames: u64 = 30u64
+        let total_ns: u64 = 0u64
+        let max_ns: u64 = 0u64
+        let sh = ui.FakeShell {}
+        for _k in 0u64..frames {
+            let t0 = std.sys.Clock.now()
+            s.scene.input(mut s.app, ui.Input.Wheel { x: px, y: py, dy: 3_500.0 })
+            let _ = s.scene.step(s.app, mut sh, ui.OutlineText {})
+            let dt = std.sys.Clock.now() - t0
+            total_ns += dt
+            if dt > max_ns { max_ns = dt }
+        }
+        let avg_ns = total_ns / frames
+        let avg_us = avg_ns / 1_000u64
+        let max_us = max_ns / 1_000u64
+        std.sys.Stdio.eprintln("500-turn scroll bench: scroll_y=${s.app.panels.chat.turn_scroll_y} avg=${avg_us}us max=${max_us}us (budget=8000us)")
+        // Confirm scrolling actually reached the tail of the 500-turn conversation.
+        assert s.tree().find("chat-turn-499") is .Some(_)
+        // Strict 8 ms (8,000,000 ns) per-frame budget for 500 turns (even full rebuild + layout).
+        assert avg_ns < 8_000_000u64
+        assert max_ns < 8_000_000u64
+    }
+}

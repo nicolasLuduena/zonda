@@ -1,19 +1,37 @@
 /// The agent chat: what happened (U9), the composer (U9b), turns, previews and permissions (U10).
-/// U9 provides the full state machine, preview validation/cache, and event reducer; views remain
-/// stubs until U9b and U10.
+/// U10 wires thread bar, turn/step/preview rendering, and permission prompts; U9b attaches the
+/// context bar and composer bar at their marked hooks.
 namespace zonda_ui.panels.chat
 
 pub const TAG_LIST: str = "chat-list"
 pub const TAG_GET: str = "chat-get"
+pub const TAG_START: str = "chat-start"
 pub const TAG_REFRESH: str = "chat-refresh"
 pub const TAG_CANCEL: str = "chat-cancel"
 pub const TAG_PERMISSION: str = "chat-permission"
+pub const TAG_UNDO_TURN: str = "chat-undo-turn"
 
 pub struct State {
     pub pane: ChatPaneState = ChatPaneState {}
     pub preview_cache: BoundedPreviewCache<Vec<u8>> = BoundedPreviewCache.new(64u64, 128u64)
+    /// Decoded preview thumbnail dimensions `(width, height)` keyed alongside `preview_cache`.
+    pub preview_dims: Map<ChatPreviewKey, (u32, u32)> = Map.new()
     /// Thread currently being re-read from the daemon, so at most one refresh runs at a time.
     pub refresh_pending: Option<str> = .None
+    /// Active `(thread_id, turn_id)` currently open in Before/After Compare mode (U10/U18).
+    pub comparing_turn: Option<(str, str)> = .None
+    /// Running turn the chat viewport is currently following.
+    pub followed_turn: Option<FollowedTurn> = .None
+    /// Whether the user scrolled away from the bottom of the chat list by hand.
+    pub scrolled_by_hand: bool = false
+    /// Set when a prompt was just submitted so even an instantly finished turn comes into view.
+    pub turn_just_sent: bool = false
+    /// Scroll offset (in points) for virtualized large conversations (> 64 turns).
+    pub turn_scroll_y: f32 = 0.0
+    /// Prevents overlapping 1-click turn undo requests.
+    pub undo_in_flight: bool = false
+    pub launch_applied: bool = false
+    pub listed_for: Option<str> = .None
 }
 
 pub enum Msg {
@@ -42,6 +60,10 @@ pub enum Msg {
     RestorePendingAttachments(Vec<StagedChatAttachment>)
     SetDropHovered(bool)
     AnswerPermission { thread_id: str, request_id: str, option_id: Option<str> }
+    ReviewPermissionThread(str)
+    ToggleCompareTurn { thread_id: str, turn_id: str }
+    UndoTurn { thread_id: str, turn_id: str }
+    ScrollTurns(f32)
     BeginOptimisticTurn {
         thread_id: str
         turn_id: str
@@ -55,22 +77,77 @@ pub enum Msg {
     PreviewResult(ChatPreviewResult)
 }
 
-pub fn view(mut v: ui.View<Msg>, _s: State, desk: zonda_ui.Desk) {
-    v.col("slot-chat-acp-body", ui.Box { w: .Fill, h: .Hug }) { mut v =>
+priv fn chat_body_width<Msg>(mut v: ui.View<Msg>, desk: zonda_ui.Desk) -> f32 {
+    let widths = zonda_ui.pane_widths(mut v, desk)
+    let pane_w = match desk.layout.mode() {
+        .ChatFirst => widths.center,
+        .EditorFirst => widths.right,
+    }
+    std.num.max<f32>(160.0, pane_w - 32.0)
+}
+
+@overflow(wrap)
+priv fn chat_body_memo_rev(s: State, desk: zonda_ui.Desk, avail_w: f32) -> u64 {
+    let h: u64 = 0xCBF2_9CE4_8422_2325u64
+    h = (h ^ pane_revision(s.pane)) * 0x1000_0000_01B3u64
+    h = (h ^ preview_cache_revision(s.preview_cache)) * 0x1000_0000_01B3u64
+    h = mix_str_hash(h, desk.i18n.resolved_locale())
+    if desk.project_dir() is .Some(dir) {
+        h = mix_str_hash(h, dir)
+    }
+    if s.comparing_turn is .Some((tid, tuid)) {
+        h = mix_str_hash(h, tid)
+        h = mix_str_hash(h, tuid)
+    }
+    let mode_tag: u64 = match desk.layout.mode() { .ChatFirst => 1u64, .EditorFirst => 2u64 }
+    h = (h ^ mode_tag) * 0x1000_0000_01B3u64
+    let w_bucket = std.f32.round(avail_w * 4.0).to_u64()
+    h = (h ^ w_bucket) * 0x1000_0000_01B3u64
+    let scroll_bucket = std.f32.round(std.num.max<f32>(0.0, s.turn_scroll_y) * 4.0).to_u64()
+    h = (h ^ scroll_bucket) * 0x1000_0000_01B3u64
+    if h == 0u64 { 1u64 } else { h }
+}
+
+pub fn view(mut v: ui.View<Msg>, s: State, desk: zonda_ui.Desk) {
+    let avail_w = chat_body_width(mut v, desk)
+    let memo_rev = chat_body_memo_rev(s, desk, avail_w)
+    v.col_rev("slot-chat-acp-body", memo_rev, ui.Box { w: .Fill, h: .Hug, gap: 14.0 }) { mut v =>
         probe.name(mut v, "slot-chat-acp-body")
-        zonda_ui.stub(mut v, "chat", "U9", desk)
+        // U9b hook: context bar (view_context_bar / view_agent_problem) attaches here.
+        view_thread_bar(mut v, s, desk, avail_w)
+        if !pane_unreadable_chats(s.pane).is_empty() {
+            kit.banner(
+                mut v,
+                "chat-unreadable-notice",
+                .Warning,
+                unreadable_chats_notice(desk, s.pane),
+                desk.theme,
+            )
+        }
+        if pane_chat_error(s.pane) is .Some(err) {
+            kit.banner(mut v, "chat-error-banner", .Error, err, desk.theme)
+        }
+        view_messages(mut v, s, desk, avail_w)
     }
 }
 
-pub fn view_composer(mut v: ui.View<Msg>, _s: State, desk: zonda_ui.Desk) {
-    v.col("slot-chat-composer", ui.Box { w: .Fill, h: .Hug, style: v.style(ui.Style { pad: ui.Insets { left: 16.0, right: 16.0, bottom: 14.0 } }) }) { mut v =>
+pub fn view_composer(mut v: ui.View<Msg>, s: State, desk: zonda_ui.Desk) {
+    v.col("slot-chat-composer", ui.Box { w: .Fill, h: .Hug, gap: 8.0, style: v.style(ui.Style { pad: ui.Insets { left: 16.0, right: 16.0, bottom: 14.0 } }) }) { mut v =>
         probe.name(mut v, "slot-chat-composer")
+        // A question from the agent sits on the composer, where it cannot scroll out of view.
+        if pane_current_permission(s.pane) is .Some(prompt) {
+            view_permission_prompt(mut v, s, prompt, desk)
+        }
+        view_attachment_strip(mut v, s, desk)
+        // U9b hook: composer bar (input + pickers) attaches here.
         zonda_ui.stub(mut v, "chat-composer", "U9b", desk)
     }
 }
 
 /// Below the pane's header, over every tab, while an agent waits for a permission. U10.
-pub fn view_banner(mut _v: ui.View<Msg>, _s: State, _desk: zonda_ui.Desk) {}
+pub fn view_banner(mut v: ui.View<Msg>, s: State, desk: zonda_ui.Desk) {
+    view_global_permission_banner(mut v, s, desk)
+}
 
 /// While true, the frame marks the Chat tab in amber when another tab is open. U10.
 pub fn waits_for_answer(s: State) -> bool { s.pane.has_pending_permissions() }
@@ -176,6 +253,64 @@ priv fn mark_pending_previews(mut s: State, desk: zonda_ui.Desk) {
     }
 }
 
+priv fn apply_launch_config_once(mut s: State, desk: zonda_ui.Desk) {
+    if s.launch_applied { return }
+    s.launch_applied = true
+    if desk.launch.chat_profile is .Some(raw) {
+        if profile_from_cli_arg(raw) is .Some(profile) {
+            s.pane.set_selected_profile(profile)
+        }
+    }
+    if desk.launch.chat_thread is .Some(tid) {
+        s.pane.set_preferred_thread_id(.Some(tid.clone()))
+    }
+}
+
+priv fn should_autoload_chats(desk: zonda_ui.Desk) -> bool {
+    desk.is_connected() && !desk.commands_json.is_empty() && desk.project_dir().is_some()
+}
+
+priv fn request_start_thread(desk: zonda_ui.Desk, mut out: zonda_ui.Out, profile: zonda.chats.AgentProfileKind) {
+    let .Some(dir) = desk.project_dir() else { return }
+    let body = "{\"project_dir\":${zonda_ui.json_text(dir)},\"profile\":${zonda_ui.json_text(profile_as_str(profile))}}"
+    out.call_project_edit(desk, TAG_START, "/v1/chats/start", .Some(move body))
+}
+
+priv fn trigger_undo_turn(mut s: State, thread_id: str, turn_id: str, desk: zonda_ui.Desk, mut out: zonda_ui.Out) {
+    if s.undo_in_flight { return }
+    let .Some(dir) = desk.project_dir() else {
+        let reason = desk.say("time-travel-err-no-active-project")
+        let msg = desk.say_about("turn-receipt-undo-failed", "reason", reason)
+        s.pane.set_chat_error(.Some(msg.clone()))
+        out.ask(.Say(msg))
+        return
+    }
+    let has_valid_link = match s.pane.active_thread() {
+        .Some(th) if th.id == thread_id => {
+            for t in th.turns {
+                if t.turn_id == turn_id {
+                    break t.snapshot_link is .Some(l) && is_valid_snapshot_link(l)
+                }
+            } else { false }
+        }
+        _ => false,
+    }
+    let guard = check_turn_undo_guard(pane_is_turn_running(s.pane), false, has_valid_link)
+    if guard != .Allowed {
+        if localize_turn_undo_guard(desk, guard) is .Some(reason) {
+            let msg = desk.say_about("turn-receipt-undo-failed", "reason", reason)
+            s.pane.set_chat_error(.Some(msg.clone()))
+            out.ask(.Say(msg))
+        }
+        return
+    }
+    s.comparing_turn = .None
+    s.pane.set_chat_error(.None)
+    s.undo_in_flight = true
+    let body = "{\"project_dir\":${zonda_ui.json_text(dir)},\"thread_id\":${zonda_ui.json_text(thread_id)},\"turn_id\":${zonda_ui.json_text(turn_id)}}"
+    out.call_project_edit(desk, TAG_UNDO_TURN, "/v1/chats/undo-turn", .Some(move body))
+}
+
 pub fn on(mut s: State, msg: Msg, desk: zonda_ui.Desk, mut out: zonda_ui.Out, mut _cmds: ui.Cmds<zonda_ui.Msg>) {
     match msg {
         .Nothing => {}
@@ -186,9 +321,18 @@ pub fn on(mut s: State, msg: Msg, desk: zonda_ui.Desk, mut out: zonda_ui.Out, mu
             s.pane.set_preferred_thread_id(.None)
             let (entropy, pid_mix) = thread_id_entropy(s, desk)
             let _ = s.pane.ensure_preferred_thread_id(entropy, pid_mix)
+            if should_autoload_chats(desk) {
+                request_start_thread(desk, mut out, s.pane.selected_profile())
+            }
         }
         .RefreshList => request_list(desk, mut out)
-        .ToggleStep(tool_call_id) => { let _ = s.pane.toggle_step_expanded(tool_call_id) }
+        .ToggleStep(tool_call_id) => {
+            let _ = s.pane.toggle_step_expanded(tool_call_id)
+            // Once nothing new can arrive, the row just clicked matters more than the end of the turn.
+            if !pane_is_turn_running(s.pane) {
+                s.followed_turn = .None
+            }
+        }
         .CancelTurn => request_cancel(mut s, desk, mut out)
         .CheckAgent { profile, force } => { let _ = s.pane.begin_agent_check(profile, force) }
         .InstallAgent(profile) => { let _ = s.pane.begin_agent_install(profile) }
@@ -219,8 +363,34 @@ pub fn on(mut s: State, msg: Msg, desk: zonda_ui.Desk, mut out: zonda_ui.Out, mu
                 }
             }
         }
+        .ReviewPermissionThread(thread_id) => {
+            out.ask(.ShowTab(.Chat))
+            request_thread(desk, mut out, thread_id)
+        }
+        .ToggleCompareTurn { thread_id, turn_id } => {
+            let same = match s.comparing_turn {
+                .Some((tid, tuid)) => tid == thread_id && tuid == turn_id,
+                .None => false,
+            }
+            if same {
+                s.comparing_turn = .None
+                out.ask(.Close)
+            } else {
+                s.comparing_turn = .Some((thread_id.clone(), turn_id.clone()))
+                out.ask(.CoverCanvas(.Compare))
+            }
+        }
+        .UndoTurn { thread_id, turn_id } => trigger_undo_turn(mut s, thread_id, turn_id, desk, mut out)
+        .ScrollTurns(dy) => {
+            if std.f32.is_finite(dy) {
+                let next = s.turn_scroll_y + dy
+                s.turn_scroll_y = clamp_virtual_turn_scroll(s.pane, next, 520.0)
+            }
+        }
         .BeginOptimisticTurn { thread_id, turn_id, turn_index, prompt, started_at, attachments } => {
             s.pane.begin_optimistic_turn(thread_id, turn_id, turn_index, prompt, started_at)
+            s.turn_just_sent = true
+            let _ = follow_running_chat_turn(mut s, desk.layout.selection.active_chat_tab == .Chat)
             if !attachments.is_empty() {
                 let _ = s.pane.fill_optimistic_turn_attachments(turn_id, attachments.clone())
             }
@@ -232,9 +402,11 @@ pub fn on(mut s: State, msg: Msg, desk: zonda_ui.Desk, mut out: zonda_ui.Out, mu
             let _ = s.pane.ensure_preferred_thread_id(entropy, pid_mix)
         }
         .PreviewResult(res) => {
-            if res.failed {
+            if res.failed || res.width == 0u32 || res.height == 0u32 {
                 s.preview_cache.insert_failed(res.key.clone())
+                let _ = s.preview_dims.remove(res.key)
             } else {
+                s.preview_dims.insert(res.key.clone(), (res.width, res.height))
                 s.preview_cache.insert_pixel(res.key.clone(), res.rgba.clone())
             }
         }
@@ -246,7 +418,27 @@ pub fn hear(mut s: State, event: zonda_ui.Event, desk: zonda_ui.Desk, mut out: z
         .ProjectChanged => {
             s.pane.reset_for_project()
             s.preview_cache.clear_all()
+            s.preview_dims = Map.new()
             s.refresh_pending = .None
+            s.comparing_turn = .None
+            s.followed_turn = .None
+            s.scrolled_by_hand = false
+            s.turn_just_sent = false
+            s.turn_scroll_y = 0.0
+            s.undo_in_flight = false
+            s.listed_for = .None
+            apply_launch_config_once(mut s, desk)
+            if should_autoload_chats(desk) {
+                s.listed_for = desk.project_dir()
+                request_list(desk, mut out)
+            }
+        }
+        .Connected => {
+            apply_launch_config_once(mut s, desk)
+            if should_autoload_chats(desk) && s.listed_for != desk.project_dir() {
+                s.listed_for = desk.project_dir()
+                request_list(desk, mut out)
+            }
         }
         .Disconnected => {
             let reason: Option<str> = match desk.status {
@@ -256,6 +448,8 @@ pub fn hear(mut s: State, event: zonda_ui.Event, desk: zonda_ui.Desk, mut out: z
             s.pane.mark_disconnected(reason)
             s.preview_cache.clear_in_flight()
             s.refresh_pending = .None
+            s.undo_in_flight = false
+            s.listed_for = .None
         }
         .EventsMissed => {
             request_refresh(mut s, desk, mut out)
@@ -273,6 +467,8 @@ pub fn hear(mut s: State, event: zonda_ui.Event, desk: zonda_ui.Desk, mut out: z
                 }
             } else if tag == TAG_CANCEL {
                 s.pane.set_cancel_requested(false)
+            } else if tag == TAG_UNDO_TURN {
+                s.undo_in_flight = false
             }
         }
         _ => {}
@@ -292,6 +488,7 @@ priv fn handle_ws_event(
             if parsed is .Ok(ev) {
                 if s.pane.apply_agent_event(thread_id, turn_id, sequence, ev) {
                     mark_pending_previews(mut s, desk)
+                    let _ = follow_running_chat_turn(mut s, desk.layout.selection.active_chat_tab == .Chat)
                 }
             }
             if s.pane.take_refresh_request() {
@@ -352,12 +549,27 @@ priv fn handle_answer(
             let decoded = try decode_chat_listing_response(body)
             if move decoded is .Ok(listing) {
                 s.pane.set_listing(move listing)
+                if s.pane.active_thread().is_none() {
+                    let listed = pane_threads(s.pane)
+                    if listed.len > 0u64 {
+                        let target: str = listed[0].id.clone()
+                        if s.pane.preferred_thread_id() is .Some(pref) {
+                            for summary in listed {
+                                if summary.id == pref {
+                                    target = pref.clone()
+                                    break
+                                }
+                            }
+                        }
+                        request_thread(desk, mut out, target)
+                    }
+                }
             }
         }
         // On error, keep the existing list on screen (never wipe on transient refresh failure).
         return
     }
-    if tag == TAG_GET {
+    if tag == TAG_GET || tag == TAG_START {
         match result {
             .Ok(body) => {
                 let decoded = try decode_chat_thread_response(body)
@@ -374,6 +586,15 @@ priv fn handle_answer(
                 }
             }
             .Err(reason) => s.pane.set_chat_error(.Some(desk.say_about("chat-action-failed", "reason", reason))),
+        }
+        return
+    }
+    if tag == TAG_UNDO_TURN {
+        s.undo_in_flight = false
+        if result is .Err(reason) {
+            let msg = desk.say_about("turn-receipt-undo-failed", "reason", reason)
+            s.pane.set_chat_error(.Some(msg.clone()))
+            out.ask(.Say(msg))
         }
         return
     }
