@@ -23,6 +23,8 @@ pub const OPS: Table = &[
     ("bus.layers", bus_timeline),
     // In memory: E1 compositions, pages, deliverables, title, and project ext transactions
     ("bus.pages", bus_timeline),
+    // In memory: Phase 2 E4 sound tracks, timed shapes & SmartMedia transactions, undos and redos
+    ("bus.sound_media", bus_timeline),
     // On a project folder
     ("engine.init", engine_init),
     ("engine.open", engine_open),

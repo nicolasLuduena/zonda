@@ -1,0 +1,1071 @@
+// Translated acceptance tests for Phase 2 E4:
+// - `crates/zonda-engine/tests/acceptance_smart_media_transactions.rs`
+// - Timed half of `crates/zonda-engine/tests/acceptance_shape_commands_and_undo.rs`
+// - Audio track & clip CRUD section of `crates/zonda-engine/tests/acceptance_ai_native_commands_engine.rs`
+// - Direct replay error and lock/unlock/corner_radius/source-bounds edge cases.
+namespace zonda.engine
+
+priv const E4_SEC: i64 = 705_600_000
+priv const E4_SHA_V1: str = "1111111111111111111111111111111111111111111111111111111111111111"
+priv const E4_SHA_A1: str = "2222222222222222222222222222222222222222222222222222222222222222"
+priv const E4_SHA_I1: str = "3333333333333333333333333333333333333333333333333333333333333333"
+
+priv fn e4_ticks(secs: i64) -> zonda.time.Ticks {
+    zonda.time.Ticks.new(secs * E4_SEC)
+}
+
+priv fn e4_video_media(
+    id: str,
+    asset_path: str,
+    storage: zonda.doc.MediaStorage,
+    duration_secs: i64,
+) -> zonda.doc.SmartMedia {
+    zonda.doc.SmartMedia {
+        id: id.clone(),
+        kind: .Video,
+        storage,
+        asset_path: asset_path.clone(),
+        sha256: E4_SHA_V1,
+        size_bytes: 30 * 1024 * 1024,
+        width: 1920,
+        height: 1080,
+        duration: .Some(e4_ticks(duration_secs)),
+    }
+}
+
+priv fn e4_audio_media(
+    id: str,
+    asset_path: str,
+    storage: zonda.doc.MediaStorage,
+    duration_opt: Option<zonda.time.Ticks>,
+) -> zonda.doc.SmartMedia {
+    zonda.doc.SmartMedia {
+        id: id.clone(),
+        kind: .Audio,
+        storage,
+        asset_path: asset_path.clone(),
+        sha256: E4_SHA_A1,
+        size_bytes: 4096,
+        width: 0,
+        height: 0,
+        duration: duration_opt,
+    }
+}
+
+priv fn e4_image_media(id: str) -> zonda.doc.SmartMedia {
+    zonda.doc.SmartMedia {
+        id: id.clone(),
+        kind: .Image,
+        storage: .CopiedAsset,
+        asset_path: "assets/img.png",
+        sha256: E4_SHA_I1,
+        size_bytes: 1024,
+        width: 400,
+        height: 300,
+        duration: .None,
+    }
+}
+
+priv fn e4_audio_clip(
+    id: str,
+    media_id: str,
+    timeline_in: zonda.time.Ticks,
+    duration: zonda.time.Ticks,
+    source_in: zonda.time.Ticks,
+) -> zonda.doc.AudioClip fails { zonda.time.TimeError } {
+    zonda.doc.AudioClip {
+        id: id.clone(),
+        name: "Audio $id",
+        media_id: media_id.clone(),
+        timeline_in,
+        duration,
+        source_in,
+        playback_rate: zonda.time.Rational.new(1, 1)?,
+        gain: 1.0f32,
+        muted: false,
+    }
+}
+
+priv fn e4_seed_project_dir(
+    root: str,
+    name: str,
+    project: zonda.doc.Project,
+) -> str needs { std.sys.Fs } fails { std.sys.IoError, zonda.doc.DocError } {
+    let dir = "$root/$name"
+    std.sys.Fs.create_dir_mode(dir, 511u32)?
+    let _ = zonda.doc.save_project_dir(dir, project)?
+    zonda.doc.canonicalize_existing(dir)?
+}
+
+priv fn e4_timed_and_static_project() -> zonda.doc.Project fails { zonda.doc.DocError, zonda.time.TimeError } {
+    let project = zonda.doc.Project.new("E4 Studio", "2026-12-20T11:00:00Z")?
+    let static_page = zonda.doc.Page {
+        id: "page-1",
+        name: "Page 1",
+        width: 400,
+        height: 300,
+        background: zonda.doc.ColorRgba.from_u8(19, 17, 18, 255),
+        layers: [],
+    }
+    project.compositions.insert(
+        "comp-static",
+        zonda.doc.Composition {
+            id: "comp-static",
+            name: "Static Poster",
+            body: .Static { pages: [move static_page] },
+        },
+    )
+    project.compositions.insert(
+        "comp-timed",
+        zonda.doc.Composition {
+            id: "comp-timed",
+            name: "Timed Cut",
+            body: .Timed {
+                timeline: zonda.doc.Timeline {
+                    width: 400,
+                    height: 300,
+                    background: zonda.doc.ColorRgba.from_u8(10, 12, 16, 255),
+                    frame_rate: zonda.time.FrameRate.new(30, 1)?,
+                    duration: e4_ticks(3),
+                    tracks: [],
+                },
+            },
+        },
+    )
+    let accent_id = zonda.doc.VariableId.new("color.accent")?
+    let border_id = zonda.doc.VariableId.new("color.border")?
+    let amber = zonda.doc.ColorRgba.from_u8(231, 164, 59, 255)
+    let teal = zonda.doc.ColorRgba.from_u8(140, 184, 197, 255)
+    project.variables.insert(
+        accent_id.as_str(),
+        zonda.doc.Variable {
+            id: accent_id,
+            name: .Some("Accent"),
+            value: .Color(amber),
+            ext: Map.new(),
+        },
+    )
+    project.variables.insert(
+        border_id.as_str(),
+        zonda.doc.Variable {
+            id: border_id,
+            name: .Some("Border"),
+            value: .Color(teal),
+            ext: Map.new(),
+        },
+    )
+    project.validate()?
+    project
+}
+
+// =========================================================================
+// 1. Translated `acceptance_smart_media_transactions.rs`
+// =========================================================================
+
+test "update_smart_media_transaction_is_atomic_undoable_and_persists_across_reopen" {
+    provide { std.sys.Host } {
+        let td = std.test.TempDir.new_in("/tmp", "zonda_e4_media")?
+        defer std.test.TempDir.close_quiet(move td)
+
+        let project = zonda.doc.Project.new("Smart Media Tx", "2026-12-15T10:00:00Z")?
+        let original = e4_video_media(
+            "media-clip",
+            "/mnt/drive-a/footage/clip.mp4",
+            .PathReference,
+            10,
+        )
+        project.media.insert(original.id.clone(), original.clone())
+        let dir = e4_seed_project_dir(td.path(), "smart-media-tx", project)?
+
+        let store = ProjectStore.open(dir)?
+        assert store.revision() == 0
+        let initial_bytes = store.project().to_json_pretty()?
+
+        // 0. Add a second SmartMedia via Command.AddSmartMedia and undo/redo verify later.
+        let added_audio = e4_audio_media("media-bgm", "assets/bgm.wav", .CopiedAsset, .Some(e4_ticks(12)))
+        let tx_add = zonda.proto.Transaction.single(
+            "Add audio media",
+            zonda.proto.Command.AddSmartMedia { media: added_audio.clone() },
+        )?
+        let diff0 = store.commit(tx_add, "2026-12-15T10:04:00Z")?
+        assert diff0.revision == 1
+        assert diff0.kind == .Commit
+        assert diff0.ops == [zonda.proto.DiffOp.SmartMediaAdded { media: added_audio.clone() }]
+        assert store.project().media.lookup("media-bgm") == .Some(added_audio.clone())
+
+        // 1. Relink to a new absolute path via Command.UpdateSmartMedia.
+        let relinked = e4_video_media(
+            "media-clip",
+            "/mnt/drive-b/relocated/clip.mp4",
+            .PathReference,
+            10,
+        )
+        let tx_relink = zonda.proto.Transaction.single(
+            "Relink missing media `media-clip`",
+            zonda.proto.Command.UpdateSmartMedia { media: relinked.clone() },
+        )?
+        let diff1 = store.commit(tx_relink, "2026-12-15T10:05:00Z")?
+        assert diff1.revision == 2
+        assert diff1.kind == .Commit
+        assert diff1.ops == [
+            zonda.proto.DiffOp.SmartMediaUpdated {
+                old_media: original.clone(),
+                new_media: relinked.clone(),
+            },
+        ]
+        assert store.project().media.lookup("media-clip") == .Some(relinked.clone())
+
+        // 2. Consolidate into project-relative `assets/clip.mp4`.
+        let consolidated = e4_video_media(
+            "media-clip",
+            "assets/clip.mp4",
+            .CopiedAsset,
+            10,
+        )
+        let tx_consolidate = zonda.proto.Transaction.single(
+            "Consolidate media into project",
+            zonda.proto.Command.UpdateSmartMedia { media: consolidated.clone() },
+        )?
+        let diff2 = store.commit(tx_consolidate, "2026-12-15T10:06:00Z")?
+        assert diff2.revision == 3
+        assert store.project().media.lookup("media-clip") == .Some(consolidated.clone())
+        let final_bytes = store.project().to_json_pretty()?
+
+        // 3. Reopen from disk and undo/redo deterministically.
+        let reopened = ProjectStore.open(dir)?
+        assert reopened.revision() == 3
+        assert reopened.project().media.lookup("media-clip") == .Some(consolidated.clone())
+
+        let undo1 = reopened.undo()?
+        assert undo1.kind == .Undo
+        assert reopened.project().media.lookup("media-clip") == .Some(relinked.clone())
+
+        let undo2 = reopened.undo()?
+        assert undo2.kind == .Undo
+        assert reopened.project().media.lookup("media-clip") == .Some(original.clone())
+
+        let undo3 = reopened.undo()?
+        assert undo3.kind == .Undo
+        assert reopened.project().media.lookup("media-bgm") is .None
+        assert reopened.project().to_json_pretty()? == initial_bytes
+
+        let redo1 = reopened.redo()?
+        assert redo1.kind == .Redo
+        assert reopened.project().media.lookup("media-bgm") == .Some(added_audio.clone())
+
+        let redo2 = reopened.redo()?
+        assert redo2.kind == .Redo
+        assert reopened.project().media.lookup("media-clip") == .Some(relinked.clone())
+
+        let redo3 = reopened.redo()?
+        assert redo3.kind == .Redo
+        assert reopened.project().media.lookup("media-clip") == .Some(consolidated.clone())
+        assert reopened.project().to_json_pretty()? == final_bytes
+    }
+}
+
+test "update_smart_media_rejects_unknown_id_kind_change_duplicate_and_shorter_clip_bounds_atomically" {
+    provide { std.sys.Host } {
+        let td = std.test.TempDir.new_in("/tmp", "zonda_e4_media_rej")?
+        defer std.test.TempDir.close_quiet(move td)
+
+        let project = zonda.doc.Project.new("Reject Invalid Media Updates", "2026-12-15T10:00:00Z")?
+        let original = e4_video_media(
+            "media-video",
+            "/mnt/src/clip.mp4",
+            .PathReference,
+            10,
+        )
+        project.media.insert(original.id.clone(), original.clone())
+        project.compositions.insert(
+            "comp-timed",
+            zonda.doc.Composition {
+                id: "comp-timed",
+                name: "Main Cut",
+                body: .Timed {
+                    timeline: zonda.doc.Timeline {
+                        width: 1920,
+                        height: 1080,
+                        frame_rate: zonda.time.FrameRate.new(30, 1)?,
+                        duration: e4_ticks(10),
+                        background: zonda.doc.ColorRgba.from_u8(0, 0, 0, 255),
+                        tracks: [
+                            zonda.doc.Track {
+                                id: "track-v1",
+                                name: "Video 1",
+                                kind: .Video,
+                                visible: true,
+                                clips: [
+                                    zonda.doc.Clip {
+                                        id: "clip-1",
+                                        name: "Shot 1",
+                                        media_id: "media-video",
+                                        timeline_in: zonda.time.ZERO,
+                                        duration: e4_ticks(5),
+                                        source_in: zonda.time.ZERO,
+                                        playback_rate: zonda.time.Rational.new(1, 1)?,
+                                        opacity: 1.0f32,
+                                        transform: zonda.doc.Transform2D.identity(),
+                                    },
+                                ],
+                            },
+                        ],
+                    },
+                },
+            },
+        )
+        let dir = e4_seed_project_dir(td.path(), "smart-media-reject", project)?
+        let store = ProjectStore.open(dir)?
+        let snapshot_before = store.project().to_json_pretty()?
+
+        // 1. Unknown media id -> NotFound.
+        let missing_tx = zonda.proto.Transaction.single(
+            "Update nonexistent",
+            zonda.proto.Command.UpdateSmartMedia {
+                media: e4_video_media("media-does-not-exist", "/mnt/src/other.mp4", .PathReference, 10),
+            },
+        )?
+        let res1 = try store.commit(missing_tx, "2026-12-15T10:01:00Z")
+        assert res1 is .Err(.NotFound { kind: "smart_media", .. })
+
+        // 2. Duplicate media id on AddSmartMedia -> DuplicateId.
+        let dup_tx = zonda.proto.Transaction.single(
+            "Add duplicate",
+            zonda.proto.Command.AddSmartMedia { media: original.clone() },
+        )?
+        let res_dup = try store.commit(dup_tx, "2026-12-15T10:01:30Z")
+        assert res_dup is .Err(.DuplicateId { kind: "smart_media", .. })
+
+        // 3. Kind mismatch (Video -> Audio) -> Doc.InvalidField.
+        let wrong_kind_tx = zonda.proto.Transaction.single(
+            "Change kind",
+            zonda.proto.Command.UpdateSmartMedia {
+                media: e4_audio_media("media-video", "/mnt/src/clip.wav", .PathReference, .Some(e4_ticks(10))),
+            },
+        )?
+        let res2 = try store.commit(wrong_kind_tx, "2026-12-15T10:02:00Z")
+        assert res2 is .Err(.Doc(.InvalidField { field: "media.kind", .. }))
+
+        // 4. Relinking to a shorter video (2s) when an active clip references 0..5s must roll back!
+        let too_short_tx = zonda.proto.Transaction.single(
+            "Relink too short",
+            zonda.proto.Command.UpdateSmartMedia {
+                media: e4_video_media("media-video", "/mnt/src/short.mp4", .PathReference, 2),
+            },
+        )?
+        let res3 = try store.commit(too_short_tx, "2026-12-15T10:03:00Z")
+        assert res3 is .Err(.Doc(.InvalidField { field: "clip.source_in", .. }))
+
+        // Zero partial mutation and revision unchanged.
+        assert store.revision() == 0
+        assert store.project().to_json_pretty()? == snapshot_before
+    }
+}
+
+// =========================================================================
+// 2. Translated timed half of `acceptance_shape_commands_and_undo.rs`
+// =========================================================================
+
+test "timed_shape_commands_and_variable_bindings_commit_undo_redo_atomically_across_restarts" {
+    provide { std.sys.Host } {
+        let td = std.test.TempDir.new_in("/tmp", "zonda_e4_shapes")?
+        defer std.test.TempDir.close_quiet(move td)
+
+        let seeded = e4_timed_and_static_project()?
+        let initial_bytes = seeded.to_json_pretty()?
+        let dir = e4_seed_project_dir(td.path(), "shape-undo-redo", seeded)?
+        let store = ProjectStore.open(dir)?
+
+        let accent_id = zonda.doc.VariableId.new("color.accent")?
+        let amber = zonda.doc.ColorRgba.from_u8(231, 164, 59, 255)
+        let teal = zonda.doc.ColorRgba.from_u8(140, 184, 197, 255)
+        let one_sec = e4_ticks(1)
+
+        // Tx 1: AddTimedShape on comp-timed.
+        let pill = zonda.doc.TimedShapeLayer {
+            id: "tshape-pill",
+            name: "Timed Pill",
+            timeline_in: zonda.time.ZERO,
+            duration: one_sec,
+            visible: true,
+            locked: false,
+            opacity: 1.0f32,
+            transform: zonda.doc.Transform2D {
+                x: 200.0f32,
+                y: 240.0f32,
+                scale_x: 1.0f32,
+                scale_y: 1.0f32,
+                rotation_deg: 0.0f32,
+            },
+            shape: zonda.doc.ShapeLayer {
+                geometry: .Rect { width: 160.0f32, height: 44.0f32, corner_radius: 8.0f32 },
+                fill: .Solid(zonda.doc.ColorRgba.from_u8(20, 20, 20, 255)),
+                stroke: .None,
+            },
+            fill_variable: .None,
+            stroke_variable: .None,
+        }
+        let tx1 = zonda.proto.Transaction.single(
+            "Add timed badge shape",
+            zonda.proto.Command.AddTimedShape {
+                composition_id: "comp-timed",
+                shape_layer: pill,
+                index: .None,
+            },
+        )?
+        let diff1 = store.commit(tx1, "2026-12-20T11:03:00Z")?
+        assert diff1.revision == 1
+        assert store.project().timed_shapes_for("comp-timed").len() == 1
+        let state_after_tx1 = store.project().to_json_pretty()?
+
+        // Tx 2: UpdateTimedShape (name, duration, opacity, stroke Set, corner_radius, fill_variable Set).
+        let tx2 = zonda.proto.Transaction.single(
+            "Update timed pill radius, stroke, and variable binding",
+            zonda.proto.Command.UpdateTimedShape {
+                composition_id: "comp-timed",
+                shape_id: "tshape-pill",
+                name: .Some("Branded Pill"),
+                timeline_in: .None,
+                duration: .Some(e4_ticks(2)),
+                visible: .None,
+                opacity: .Some(0.85f32),
+                transform: .None,
+                geometry: .None,
+                fill: .None,
+                stroke: .Some(.Set {
+                    stroke: zonda.doc.ShapeStroke { color: teal, width: 3.0f32 },
+                }),
+                corner_radius: .Some(22.0f32),
+                fill_variable: .Some(.Set { variable_id: accent_id }),
+                stroke_variable: .None,
+            },
+        )?
+        let diff2 = store.commit(tx2, "2026-12-20T11:04:00Z")?
+        assert diff2.revision == 2
+
+        let eval_res = zonda.doc.eval_with_policy(store.project(), "comp-timed", one_sec, .All)?
+        assert eval_res.frame.layers.len() == 1
+        match eval_res.frame.layers[0] {
+            .Shape(s) => {
+                assert s.layer_id == "tshape-pill"
+                assert s.shape.fill == .Solid(amber)
+                assert s.shape.stroke == .Some(zonda.doc.ShapeStroke { color: teal, width: 3.0f32 })
+                assert s.opacity == 0.85f32
+            },
+            _ => assert false,
+        }
+        let state_after_tx2 = store.project().to_json_pretty()?
+
+        // Tx 3: RemoveTimedShape prunes empty timed_shapes map entry.
+        let tx3 = zonda.proto.Transaction.single(
+            "Remove timed pill",
+            zonda.proto.Command.RemoveTimedShape {
+                composition_id: "comp-timed",
+                shape_id: "tshape-pill",
+            },
+        )?
+        let diff3 = store.commit(tx3, "2026-12-20T11:05:00Z")?
+        assert diff3.revision == 3
+        assert store.project().timed_shapes.is_empty()
+        let state_after_tx3 = store.project().to_json_pretty()?
+
+        // Restart ProjectStore from disk and verify deterministic full undo & redo chain.
+        let reopened = ProjectStore.open(dir)?
+        assert reopened.project().to_json_pretty()? == state_after_tx3
+
+        let _ = reopened.undo()?
+        assert reopened.project().to_json_pretty()? == state_after_tx2
+        let _ = reopened.undo()?
+        assert reopened.project().to_json_pretty()? == state_after_tx1
+        let _ = reopened.undo()?
+        assert reopened.project().timed_shapes.is_empty()
+        assert reopened.project().to_json_pretty()? == initial_bytes
+
+        let _ = reopened.redo()?
+        let _ = reopened.redo()?
+        let _ = reopened.redo()?
+        assert reopened.project().to_json_pretty()? == state_after_tx3
+    }
+}
+
+test "timed_shape_lock_unlock_corner_radius_and_adversarial_atomic_rollback" {
+    provide { std.sys.Host } {
+        let td = std.test.TempDir.new_in("/tmp", "zonda_e4_shape_adv")?
+        defer std.test.TempDir.close_quiet(move td)
+
+        let seeded = e4_timed_and_static_project()?
+        let dir = e4_seed_project_dir(td.path(), "shape-atomic", seeded)?
+        let bus = CommandBus.new(seeded)?
+
+        let ellipse_shape = zonda.doc.TimedShapeLayer {
+            id: "ts-ellipse",
+            name: "Ellipse",
+            timeline_in: zonda.time.ZERO,
+            duration: e4_ticks(1),
+            visible: true,
+            locked: false,
+            opacity: 1.0f32,
+            transform: zonda.doc.Transform2D.identity(),
+            shape: zonda.doc.ShapeLayer {
+                geometry: .Ellipse { width: 100.0f32, height: 60.0f32 },
+                fill: .Solid(zonda.doc.ColorRgba.from_u8(200, 100, 50, 255)),
+                stroke: .None,
+            },
+            fill_variable: .None,
+            stroke_variable: .None,
+        }
+        let locked_rect = zonda.doc.TimedShapeLayer {
+            id: "ts-locked",
+            name: "Locked Rect",
+            timeline_in: zonda.time.ZERO,
+            duration: e4_ticks(1),
+            visible: true,
+            locked: true,
+            opacity: 1.0f32,
+            transform: zonda.doc.Transform2D.identity(),
+            shape: zonda.doc.ShapeLayer {
+                geometry: .Rect { width: 100.0f32, height: 60.0f32, corner_radius: 4.0f32 },
+                fill: .Solid(zonda.doc.ColorRgba.from_u8(100, 100, 100, 255)),
+                stroke: .None,
+            },
+            fill_variable: .None,
+            stroke_variable: .None,
+        }
+        let setup_tx = zonda.proto.Transaction.new(
+            "Seed shapes",
+            [
+                zonda.proto.Command.AddTimedShape {
+                    composition_id: "comp-timed",
+                    shape_layer: ellipse_shape,
+                    index: .Some(0),
+                },
+                zonda.proto.Command.AddTimedShape {
+                    composition_id: "comp-timed",
+                    shape_layer: locked_rect,
+                    index: .Some(0),
+                },
+            ],
+        )?
+        let _ = bus.commit(setup_tx, "2026-12-20T11:20:00Z")?
+        // Verify z-order insertion at index 0 placed ts-locked before ts-ellipse.
+        let shapes_now = bus.project().timed_shapes_for("comp-timed")
+        assert shapes_now.len() == 2
+        assert shapes_now[0].id == "ts-locked"
+        assert shapes_now[1].id == "ts-ellipse"
+
+        let baseline = bus.project().to_json_pretty()?
+        let baseline_rev = bus.revision()
+
+        // 1. Multi-command tx mutates ellipse, then tries to update locked shape -> rolls back atomically.
+        let locked_update_tx = zonda.proto.Transaction.new(
+            "Update ellipse then locked shape",
+            [
+                zonda.proto.Command.UpdateTimedShape {
+                    composition_id: "comp-timed",
+                    shape_id: "ts-ellipse",
+                    name: .Some("Should Roll Back"),
+                },
+                zonda.proto.Command.UpdateTimedShape {
+                    composition_id: "comp-timed",
+                    shape_id: "ts-locked",
+                    name: .Some("Blocked"),
+                },
+            ],
+        )?
+        let r_locked = try bus.commit(locked_update_tx, "2026-12-20T11:21:00Z")
+        assert r_locked is .Err(.LayerLocked { layer_id: "ts-locked" })
+        assert bus.project().to_json_pretty()? == baseline
+        assert bus.revision() == baseline_rev
+
+        // 2. RemoveTimedShape on locked shape -> LayerLocked.
+        let locked_rm_tx = zonda.proto.Transaction.single(
+            "Remove locked",
+            zonda.proto.Command.RemoveTimedShape {
+                composition_id: "comp-timed",
+                shape_id: "ts-locked",
+            },
+        )?
+        let r_rm_locked = try bus.commit(locked_rm_tx, "2026-12-20T11:21:30Z")
+        assert r_rm_locked is .Err(.LayerLocked { layer_id: "ts-locked" })
+
+        // 3. Setting corner_radius on Ellipse rejects atomically.
+        let bad_radius_tx = zonda.proto.Transaction.single(
+            "Corner radius on ellipse",
+            zonda.proto.Command.UpdateTimedShape {
+                composition_id: "comp-timed",
+                shape_id: "ts-ellipse",
+                corner_radius: .Some(12.0f32),
+            },
+        )?
+        let r_rad = try bus.commit(bad_radius_tx, "2026-12-20T11:22:00Z")
+        assert r_rad is .Err(.Doc(.InvalidField { field: "command.corner_radius", .. }))
+        assert bus.project().to_json_pretty()? == baseline
+
+        // 4. Switching Ellipse -> Rect WITH corner_radius in same command SUCCEEDS (geometry applied before corner_radius).
+        let switch_ok_tx = zonda.proto.Transaction.single(
+            "Switch ellipse to rect with corner radius",
+            zonda.proto.Command.UpdateTimedShape {
+                composition_id: "comp-timed",
+                shape_id: "ts-ellipse",
+                geometry: .Some(.Rect { width: 100.0f32, height: 60.0f32, corner_radius: 0.0f32 }),
+                corner_radius: .Some(15.0f32),
+            },
+        )?
+        let _ = bus.commit(switch_ok_tx, "2026-12-20T11:22:30Z")?
+        assert bus.project().timed_shapes_for("comp-timed")[1].shape.geometry == .Rect {
+            width: 100.0f32,
+            height: 60.0f32,
+            corner_radius: 15.0f32,
+        }
+        let _ = bus.undo()?
+        assert bus.project().to_json_pretty()? == baseline
+
+        // 5. SetTimedShapeLock unlocks ts-locked, then update succeeds, then undo restores locked=true.
+        let unlock_and_edit_tx = zonda.proto.Transaction.new(
+            "Unlock and rename",
+            [
+                zonda.proto.Command.SetTimedShapeLock {
+                    composition_id: "comp-timed",
+                    shape_id: "ts-locked",
+                    locked: false,
+                },
+                zonda.proto.Command.UpdateTimedShape {
+                    composition_id: "comp-timed",
+                    shape_id: "ts-locked",
+                    name: .Some("Unlocked Rect"),
+                },
+            ],
+        )?
+        let _ = bus.commit(unlock_and_edit_tx, "2026-12-20T11:23:00Z")?
+        assert !bus.project().timed_shapes_for("comp-timed")[0].locked
+        assert bus.project().timed_shapes_for("comp-timed")[0].name == "Unlocked Rect"
+        let _ = bus.undo()?
+        assert bus.project().to_json_pretty()? == baseline
+
+        // 6. DuplicateId & IndexOutOfBounds & Static composition check.
+        let oob_tx = zonda.proto.Transaction.single(
+            "OOB index",
+            zonda.proto.Command.AddTimedShape {
+                composition_id: "comp-timed",
+                shape_layer: zonda.doc.TimedShapeLayer {
+                    id: "ts-oob",
+                    name: "OOB",
+                    timeline_in: zonda.time.ZERO,
+                    duration: e4_ticks(1),
+                    visible: true,
+                    locked: false,
+                    opacity: 1.0f32,
+                    transform: zonda.doc.Transform2D.identity(),
+                    shape: zonda.doc.ShapeLayer {
+                        geometry: .Line { x2: 10.0f32, y2: 0.0f32 },
+                        fill: .None,
+                        stroke: .None,
+                    },
+                    fill_variable: .None,
+                    stroke_variable: .None,
+                },
+                index: .Some(99),
+            },
+        )?
+        let r_oob = try bus.commit(oob_tx, "2026-12-20T11:24:00Z")
+        assert r_oob is .Err(.IndexOutOfBounds { index: 99, len: 2 })
+
+        let static_tx = zonda.proto.Transaction.single(
+            "Static comp timed shape",
+            zonda.proto.Command.SetTimedShapeLock {
+                composition_id: "comp-static",
+                shape_id: "ts-locked",
+                locked: false,
+            },
+        )?
+        let r_static = try bus.commit(static_tx, "2026-12-20T11:24:30Z")
+        assert r_static is .Err(.Doc(.InvalidField { field: "composition_id", .. }))
+
+        // 7. Persisted ProjectStore leaves zonda.json byte-identical on rejected AddTimedShape exceeding timeline.
+        let store = ProjectStore.open(dir)?
+        let doc_path = "$dir/${zonda.doc.PROJECT_FILE_NAME}"
+        let before_bytes = std.sys.Fs.read(doc_path)?
+        let bad_timed = zonda.proto.Transaction.single(
+            "Timed shape exceeding timeline duration",
+            zonda.proto.Command.AddTimedShape {
+                composition_id: "comp-timed",
+                shape_layer: zonda.doc.TimedShapeLayer {
+                    id: "ts-overflow",
+                    name: "Overflow",
+                    timeline_in: e4_ticks(2),
+                    duration: e4_ticks(2),
+                    visible: true,
+                    locked: false,
+                    opacity: 1.0f32,
+                    transform: zonda.doc.Transform2D.identity(),
+                    shape: zonda.doc.ShapeLayer {
+                        geometry: .Rect { width: 40.0f32, height: 40.0f32, corner_radius: 0.0f32 },
+                        fill: .Solid(zonda.doc.ColorRgba.from_u8(255, 255, 255, 255)),
+                        stroke: .None,
+                    },
+                    fill_variable: .None,
+                    stroke_variable: .None,
+                },
+                index: .None,
+            },
+        )?
+        let r_over = try store.commit(bad_timed, "2026-12-20T11:25:00Z")
+        assert r_over is .Err(.Doc(.InvalidField { field: "timed_shape.duration", .. }))
+        assert std.sys.Fs.read(doc_path)? == before_bytes
+    }
+}
+
+// =========================================================================
+// 3. Audio track & clip CRUD, gain, overlap, source bounds, undo/redo/reopen
+// =========================================================================
+
+test "audio_track_and_clip_crud_gain_overlap_source_bounds_undo_redo_and_reopen" {
+    provide { std.sys.Host } {
+        let td = std.test.TempDir.new_in("/tmp", "zonda_e4_audio")?
+        defer std.test.TempDir.close_quiet(move td)
+
+        let project = zonda.doc.Project.new("Audio Studio", "2026-12-19T11:00:00Z")?
+        project.media.insert("media-audio", e4_audio_media("media-audio", "assets/music.wav", .CopiedAsset, .Some(e4_ticks(2))))
+        project.media.insert("media-video", e4_video_media("media-video", "assets/v.mp4", .CopiedAsset, 3))
+        project.media.insert("media-image", e4_image_media("media-image"))
+        project.compositions.insert(
+            "comp-timed",
+            zonda.doc.Composition {
+                id: "comp-timed",
+                name: "Main",
+                body: .Timed {
+                    timeline: zonda.doc.Timeline {
+                        width: 1920,
+                        height: 1080,
+                        background: zonda.doc.ColorRgba.from_u8(0, 0, 0, 255),
+                        frame_rate: zonda.time.FrameRate.new(30, 1)?,
+                        duration: e4_ticks(2),
+                        tracks: [
+                            zonda.doc.Track {
+                                id: "video-1",
+                                name: "Video 1",
+                                kind: .Video,
+                                visible: true,
+                                clips: [
+                                    zonda.doc.Clip {
+                                        id: "vclip-1",
+                                        name: "VClip 1",
+                                        media_id: "media-video",
+                                        timeline_in: zonda.time.ZERO,
+                                        duration: e4_ticks(1),
+                                        source_in: zonda.time.ZERO,
+                                        playback_rate: zonda.time.Rational.new(1, 1)?,
+                                        opacity: 1.0f32,
+                                        transform: zonda.doc.Transform2D.identity(),
+                                    },
+                                ],
+                            },
+                        ],
+                    },
+                },
+            },
+        )
+        let audio1_clip = e4_audio_clip("audio-clip-1", "media-audio", zonda.time.ZERO, e4_ticks(1), zonda.time.ZERO)?
+        project.audio_tracks.insert(
+            "comp-timed",
+            [
+                zonda.doc.AudioTrack {
+                    id: "audio-1",
+                    name: "Music",
+                    gain: 1.0f32,
+                    muted: false,
+                    clips: [move audio1_clip],
+                },
+            ],
+        )
+        let initial_bytes = project.to_json_pretty()?
+        let dir = e4_seed_project_dir(td.path(), "audio-crud", project)?
+        let store = ProjectStore.open(dir)?
+
+        let half_sec = zonda.time.Ticks.new(E4_SEC / 2)
+        let one_sec = e4_ticks(1)
+
+        // 1. AddAudioTrack at index 0.
+        let tx_add_tr = zonda.proto.Transaction.single(
+            "Add audio track at index 0",
+            zonda.proto.Command.AddAudioTrack {
+                composition_id: "comp-timed",
+                track: zonda.doc.AudioTrack {
+                    id: "audio-2",
+                    name: "Voice",
+                    gain: 1.0f32,
+                    muted: false,
+                    clips: [],
+                },
+                index: .Some(0),
+            },
+        )?
+        let _ = store.commit(tx_add_tr, "2026-12-19T11:08:00Z")?
+        let tracks_after_add = store.project().audio_tracks_for("comp-timed")
+        assert tracks_after_add.len() == 2
+        assert tracks_after_add[0].id == "audio-2"
+        assert tracks_after_add[1].id == "audio-1"
+
+        // Cross-track duplicate track ID with video track -> DuplicateId.
+        let tx_dup_tr = zonda.proto.Transaction.single(
+            "Duplicate video track id",
+            zonda.proto.Command.AddAudioTrack {
+                composition_id: "comp-timed",
+                track: zonda.doc.AudioTrack {
+                    id: "video-1",
+                    name: "Dup",
+                    gain: 1.0f32,
+                    muted: false,
+                    clips: [],
+                },
+                index: .None,
+            },
+        )?
+        assert (try store.commit(tx_dup_tr, "2026-12-19T11:08:10Z")) is .Err(.DuplicateId { kind: "track", id: "video-1" })
+
+        // 2. UpdateAudioTrack name, gain, muted.
+        let tx_upd_tr = zonda.proto.Transaction.single(
+            "Update audio track gain and mute",
+            zonda.proto.Command.UpdateAudioTrack {
+                composition_id: "comp-timed",
+                track_id: "audio-2",
+                name: .Some("Voice Mix"),
+                gain: .Some(2.5f32),
+                muted: .Some(true),
+            },
+        )?
+        let _ = store.commit(tx_upd_tr, "2026-12-19T11:09:00Z")?
+        let tr2 = store.project().audio_tracks_for("comp-timed")[0]
+        assert tr2.name == "Voice Mix"
+        assert tr2.gain == 2.5f32
+        assert tr2.muted
+
+        // 3. Reject overlapping AddAudioClip -> ClipOverlap.
+        let tx_overlap = zonda.proto.Transaction.single(
+            "Overlapping audio clip",
+            zonda.proto.Command.AddAudioClip {
+                composition_id: "comp-timed",
+                track_id: "audio-1",
+                clip: e4_audio_clip("audio-overlap", "media-audio", half_sec, one_sec, zonda.time.ZERO)?,
+            },
+        )?
+        assert (try store.commit(tx_overlap, "2026-12-19T11:09:10Z")) is .Err(.ClipOverlap {
+            track_id: "audio-1",
+            clip_id: "audio-overlap",
+            conflicting_clip_id: "audio-clip-1",
+        })
+
+        // 4. Reject AddAudioClip with cross-track duplicate video clip ID -> DuplicateId.
+        let tx_dup_clip = zonda.proto.Transaction.single(
+            "Dup video clip id",
+            zonda.proto.Command.AddAudioClip {
+                composition_id: "comp-timed",
+                track_id: "audio-1",
+                clip: e4_audio_clip("vclip-1", "media-audio", one_sec, half_sec, zonda.time.ZERO)?,
+            },
+        )?
+        assert (try store.commit(tx_dup_clip, "2026-12-19T11:09:20Z")) is .Err(.DuplicateId { kind: "clip", id: "vclip-1" })
+
+        // 5. Reject AddAudioClip exceeding media_duration (exact rational 3/2 * 1s + 1s = 2.5s > 2s) -> SourceBoundsOutOfRange.
+        let over_src_clip = zonda.doc.AudioClip {
+            id: "audio-over-src",
+            name: "Over Source",
+            media_id: "media-audio",
+            timeline_in: one_sec,
+            duration: one_sec,
+            source_in: one_sec,
+            playback_rate: zonda.time.Rational.new(3, 2)?,
+            gain: 1.0f32,
+            muted: false,
+        }
+        let tx_over_src = zonda.proto.Transaction.single(
+            "Source bounds out of range",
+            zonda.proto.Command.AddAudioClip {
+                composition_id: "comp-timed",
+                track_id: "audio-1",
+                clip: over_src_clip,
+            },
+        )?
+        assert (try store.commit(tx_over_src, "2026-12-19T11:09:30Z")) is .Err(.SourceBoundsOutOfRange {
+            clip_id: "audio-over-src",
+            ..
+        })
+
+        // 6. Reject AddAudioClip with image media -> Doc.InvalidField.
+        let tx_img_clip = zonda.proto.Transaction.single(
+            "Image media on audio clip",
+            zonda.proto.Command.AddAudioClip {
+                composition_id: "comp-timed",
+                track_id: "audio-1",
+                clip: e4_audio_clip("audio-img", "media-image", one_sec, half_sec, zonda.time.ZERO)?,
+            },
+        )?
+        assert (try store.commit(tx_img_clip, "2026-12-19T11:09:40Z")) is .Err(.Doc(.InvalidField {
+            field: "audio_clip.media_id",
+            ..
+        }))
+
+        // 7. Add adjacent audio clip (touching at 1s is non-overlapping!).
+        let tx_add_clip = zonda.proto.Transaction.single(
+            "Add adjacent audio clip",
+            zonda.proto.Command.AddAudioClip {
+                composition_id: "comp-timed",
+                track_id: "audio-1",
+                clip: e4_audio_clip("audio-clip-2", "media-audio", one_sec, half_sec, zonda.time.ZERO)?,
+            },
+        )?
+        let _ = store.commit(tx_add_clip, "2026-12-19T11:10:00Z")?
+        assert store.project().audio_tracks_for("comp-timed")[1].clips.len() == 2
+
+        // 8. UpdateAudioClip overlap rejected -> ClipOverlap.
+        let tx_upd_ov = zonda.proto.Transaction.single(
+            "Update audio clip overlap",
+            zonda.proto.Command.UpdateAudioClip {
+                composition_id: "comp-timed",
+                track_id: "audio-1",
+                clip_id: "audio-clip-2",
+                timeline_in: .Some(half_sec),
+            },
+        )?
+        assert (try store.commit(tx_upd_ov, "2026-12-19T11:10:30Z")) is .Err(.ClipOverlap {
+            track_id: "audio-1",
+            clip_id: "audio-clip-2",
+            conflicting_clip_id: "audio-clip-1",
+        })
+
+        // 9. UpdateAudioClip properties.
+        let tx_upd_clip = zonda.proto.Transaction.single(
+            "Update audio clip properties",
+            zonda.proto.Command.UpdateAudioClip {
+                composition_id: "comp-timed",
+                track_id: "audio-1",
+                clip_id: "audio-clip-2",
+                name: .Some("Music Bed"),
+                media_id: .Some("media-audio"),
+                timeline_in: .Some(one_sec),
+                duration: .Some(zonda.time.Ticks.new(E4_SEC * 3 / 4)),
+                source_in: .Some(zonda.time.Ticks.new(E4_SEC / 4)),
+                playback_rate: .Some(zonda.time.Rational.new(1, 2)?),
+                gain: .Some(0.8f32),
+                muted: .Some(false),
+            },
+        )?
+        let _ = store.commit(tx_upd_clip, "2026-12-19T11:11:00Z")?
+        let c2 = store.project().audio_tracks_for("comp-timed")[1].clips[1]
+        assert c2.name == "Music Bed"
+        assert c2.gain == 0.8f32
+        assert c2.playback_rate == zonda.time.Rational.new(1, 2)?
+
+        // 10. RemoveAudioClip & RemoveAudioTrack (both tracks so audio_tracks map becomes empty).
+        let tx_rm_clip = zonda.proto.Transaction.single(
+            "Remove audio clip",
+            zonda.proto.Command.RemoveAudioClip {
+                composition_id: "comp-timed",
+                track_id: "audio-1",
+                clip_id: "audio-clip-2",
+            },
+        )?
+        let _ = store.commit(tx_rm_clip, "2026-12-19T11:12:00Z")?
+        assert store.project().audio_tracks_for("comp-timed")[1].clips.len() == 1
+
+        let tx_rm_tracks = zonda.proto.Transaction.new(
+            "Remove both audio tracks",
+            [
+                zonda.proto.Command.RemoveAudioTrack {
+                    composition_id: "comp-timed",
+                    track_id: "audio-2",
+                },
+                zonda.proto.Command.RemoveAudioTrack {
+                    composition_id: "comp-timed",
+                    track_id: "audio-1",
+                },
+            ],
+        )?
+        let _ = store.commit(tx_rm_tracks, "2026-12-19T11:13:00Z")?
+        assert store.project().audio_tracks.is_empty()
+        let final_bytes = store.project().to_json_pretty()?
+
+        // Reopen from disk, undo all 6 commits back to exact initial bytes, redo all 6 back to exact final bytes!
+        let reopened = ProjectStore.open(dir)?
+        assert reopened.revision() == 6
+        assert reopened.project().to_json_pretty()? == final_bytes
+        for _ in 0..6u64 {
+            let _ = reopened.undo()?
+        }
+        assert reopened.project().to_json_pretty()? == initial_bytes
+        for _ in 0..6u64 {
+            let _ = reopened.redo()?
+        }
+        assert reopened.project().to_json_pretty()? == final_bytes
+    }
+}
+
+// =========================================================================
+// 4. Direct replay CorruptHistory coverage across all 12 E4 DiffOps
+// =========================================================================
+
+test "e4_diff_replay_rejects_corrupt_history_for_all_12_ops" {
+    let project = e4_timed_and_static_project()?
+    let m1 = e4_audio_media("m-a", "assets/a.wav", .CopiedAsset, .Some(e4_ticks(3)))
+    project.media.insert("m-a", m1.clone())
+    let c1 = e4_audio_clip("ac-1", "m-a", zonda.time.ZERO, e4_ticks(1), zonda.time.ZERO)?
+    let tr1 = zonda.doc.AudioTrack { id: "at-1", name: "AT1", gain: 1.0f32, muted: false, clips: [c1.clone()] }
+    project.audio_tracks.insert("comp-timed", [tr1.clone()])
+    let s1 = zonda.doc.TimedShapeLayer {
+        id: "ts-1",
+        name: "S1",
+        timeline_in: zonda.time.ZERO,
+        duration: e4_ticks(1),
+        visible: true,
+        locked: false,
+        opacity: 1.0f32,
+        transform: zonda.doc.Transform2D.identity(),
+        shape: zonda.doc.ShapeLayer {
+            geometry: .Rect { width: 20.0f32, height: 20.0f32, corner_radius: 2.0f32 },
+            fill: .None,
+            stroke: .None,
+        },
+        fill_variable: .None,
+        stroke_variable: .None,
+    }
+    project.timed_shapes.insert("comp-timed", [s1.clone()])
+
+    let m_other = e4_audio_media("m-a", "assets/other.wav", .CopiedAsset, .Some(e4_ticks(3)))
+    let tr_other = zonda.doc.AudioTrack { id: "at-1", name: "Other", gain: 0.5f32, muted: true, clips: [c1.clone()] }
+    let c_other = e4_audio_clip("ac-1", "m-a", e4_ticks(1), e4_ticks(1), zonda.time.ZERO)?
+    let s_other = zonda.doc.TimedShapeLayer {
+        id: "ts-1",
+        name: "Other",
+        timeline_in: zonda.time.ZERO,
+        duration: e4_ticks(1),
+        visible: true,
+        locked: false,
+        opacity: 1.0f32,
+        transform: zonda.doc.Transform2D.identity(),
+        shape: s1.shape.clone(),
+        fill_variable: .None,
+        stroke_variable: .None,
+    }
+
+    let bad_ops: Vec<zonda.proto.DiffOp> = [
+        .SmartMediaAdded { media: m1.clone() },
+        .SmartMediaRemoved { media_id: "missing-m" },
+        .SmartMediaUpdated { old_media: m_other, new_media: m1 },
+        .AudioTrackAdded { composition_id: "comp-timed", index: 0, track: tr1.clone() },
+        .AudioTrackUpdated { composition_id: "comp-timed", track_id: "at-1", old_track: tr_other, new_track: tr1.clone() },
+        .AudioTrackRemoved { composition_id: "comp-timed", index: 5, track: tr1 },
+        .AudioClipAdded { composition_id: "comp-timed", track_id: "at-1", index: 1, clip: c1.clone() },
+        .AudioClipUpdated { composition_id: "comp-timed", track_id: "at-1", clip_id: "ac-1", old_clip: c_other, new_clip: c1.clone() },
+        .AudioClipRemoved { composition_id: "comp-timed", track_id: "at-1", index: 5, clip: c1 },
+        .TimedShapeAdded { composition_id: "comp-timed", index: 0, shape_layer: s1.clone() },
+        .TimedShapeUpdated { composition_id: "comp-timed", shape_id: "ts-1", old_shape: s_other, new_shape: s1.clone() },
+        .TimedShapeRemoved { composition_id: "comp-timed", index: 5, shape_layer: s1 },
+    ]
+    let before = project.to_json_pretty()?
+    for op in bad_ops {
+        let cand = project.clone()
+        let res = try apply_diff_op(mut cand, op)
+        assert res is .Err(.CorruptHistory { .. })
+        assert cand.to_json_pretty()? == before
+    }
+}
