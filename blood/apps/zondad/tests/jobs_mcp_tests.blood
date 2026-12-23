@@ -56,7 +56,7 @@ fn their_list() -> Vec<u8> {
 
 /// The tool result in our answer to `call`: its value, or the text of a refusal.
 fn told(mut f: Front, call: McpCall, raw: [u8]) -> str needs { std.sys.Clock, std.sys.Net, std.sys.Poll } fails { std.json.Bad, std.Malformed } {
-    let answer = std.json.Cursor.new(std.bytes.of_str(f.mcp_reply(call, raw)?))
+    let answer = std.json.Cursor.new(std.bytes.of_str(f.mcp_reply(call, ok_body(raw)?)?))
     if answer.field("id")?.as_str()? != "q" || answer.field("jsonrpc")?.as_str()? != "2.0" { fail std.Malformed { at: 0 } }
     let result = answer.field("result")?
     let text = result.field("content")?.index(0)?.field("text")?.as_str()?
@@ -94,7 +94,7 @@ test "what the Rust daemon refuses, we refuse, and nothing happens" {
             for call in [McpCall.Get { job_id: job.clone() }, .Cancel { job_id: job.clone() }, .List, .Refuse_delete { project_dir: "/p" }] {
                 // A `ping` has no tool result to look at.
                 if call is .Refuse_delete { .. } && std.bytes.find(raw, 0, raw.len(), b"\"result\"") < raw.len() { continue }
-                let said: Option<str> = try f.mcp_reply(call, raw)
+                let said: Option<str> = try { f.mcp_reply(call, ok_body(raw)?)? }
                 assert said is .None
             }
         }
@@ -141,6 +141,25 @@ test "a project is not deleted under an active export job" {
         let _ = f.exports.transition("/p", "export-1", .Cancelled { current_frame: 0, total_frames: 2 }, "t")
         asks_delete(mut f, 1, "/p")
         assert f.clients[1].mcp is .Delete { .. } && f.deleting("/p")
+    }
+}
+
+test "nothing begins in a project that Blood is to delete, and nothing of it is kept afterwards" {
+    provide { std.sys.Host } {
+        let f = job_front()?
+        let _ = add_job(mut f.media.store, "/p", "2026-01-02")?
+        f.job_ended(1, .Cancelled)
+        f.exports.insert("/p", exp_record("export-1", "/p", 2u64))
+        let _ = f.exports.transition("/p", "export-1", .Cancelled { current_frame: 0, total_frames: 2 }, "t")
+        f.media.folders.remember("/p", "/config")
+        f.edits.deleting.push(("/p", 7))
+        assert f.deleting("/p") && !f.deleting("/q")
+        let change = Change.project_deleted("/p", ["{}"])
+        f.edits.open = 1
+        f.edited(EditDone { project: "/p", session: .None, result: .Answered { who: 99, turn: 7, reply: Reply { status: 200, body: "" }, change: .Some(change), news: News {} } })
+        assert !f.deleting("/p") && f.edits.standings.get_view("/p") is .None
+        assert f.media.store.list("/p").is_empty() && f.exports.list("/p").is_empty() && f.media.folders.find("/p", "/p") is .None
+        assert f.jobs.len() == 1 && f.jobs[0] is .Forget_plugins { project } && project == "/p"
     }
 }
 

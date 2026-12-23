@@ -68,6 +68,7 @@ Language:
 | Closures can't be stored in a variable or field | A named function |
 | JSON decoding ignores unknown fields; Rust's `deny_unknown_fields` types don't | `@std.Json(deny_unknown_fields)` |
 | `catch` guards can't call functions with `needs` | Test inside the arm |
+| A scope with more than eight `fork`s in its text passes `check` and fails `build` with `UseUninit` | One `fork` in a loop, with an `if` inside |
 | A match arm returning `text[..n]` makes the whole result a borrow | `"${text[..n]}"` |
 
 C and shaders:

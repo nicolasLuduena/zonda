@@ -6,31 +6,15 @@ namespace zondad
 enum Caller {
     /// The user's own programs, which hold the token in `daemon.json`: every project.
     Owner,
-    /// An agent with the token of its chat session: only `project`, a canonical path.
-    Agent { project: str },
+    /// The agent of chat room `room`, with the token of its session: only `project`, a canonical
+    /// path.
+    Agent { project: str, room: u64 },
 }
 
-/// What the Rust daemon says about an agent's token.
-enum Introduction {
-    Known { caller: Caller },
-    /// The token is good, but its project cannot be opened.
-    Lost,
-    /// The token is not good. This is the Rust daemon's answer to it.
-    Refused { reply: Reply },
-}
-
-const WHOAMI: str = "{\"jsonrpc\":\"2.0\",\"id\":1,\"method\":\"tools/call\",\"params\":{\"name\":\"media_job_status\"}}"
-
-/// Finds out whom an agent's token belongs to. The Rust daemon hands these tokens out and takes
-/// them back while it runs the chats, so it is asked every time. Its answer to a question about
-/// "the project of this token" names the project.
-fn RustSide.introduce(r: RustSide, token: str) -> Introduction needs { std.sys.Clock, std.sys.Net, std.sys.Poll } fails { EditError } {
-    let (status, body) = RustSide { port: r.port, addr: r.addr, token: token.clone() }.ask(MCP_PATH, WHOAMI)?
-    if status != 200 { return .Refused { reply: Reply { status, body: std.text.from_utf8_slice(body) ?? "" } } }
-    let project = try {
-        std.json.Cursor.new(body).field("result")?.field("structuredContent")?.str_or("project_dir", "")?
-    } catch { std.json.Bad { .. } => return .Lost }
-    if project == "" { .Lost } else { .Known { caller: .Agent { project } } }
+/// Whom an agent's `token` belongs to, or `None` when it is not good (any more).
+fn Chats.caller(c: Chats, token: str) -> Option<Caller> {
+    let .Some((room, project, _)) = c.seat_of(token) else { return .None }
+    .Some(.Agent { project, room })
 }
 
 /// The project a tool works on: the one it names, or else the agent's own
@@ -42,7 +26,7 @@ fn Caller.project(c: Caller, asked: Option<str>) -> str needs { std.sys.Fs } fai
             no_traversal(path)?
             path.clone()
         }
-        .Agent { project } => {
+        .Agent { project, .. } => {
             if asked is .Some(path) {
                 no_traversal(path)?
                 if real_path(path, "project_dir")? != project {
@@ -64,7 +48,7 @@ fn Caller.project_if_any(c: Caller, asked: Option<str>) -> Option<str> needs { s
 /// The user's programs may name any file. The tools that take media are the Rust daemon's until
 /// they move, and it checks the same.
 priv fn check_media_path(c: Caller, path: str, field: str) needs { std.sys.Fs } fails { Failure } {
-    let .Agent { project } = c else { return }
+    let .Agent { project, .. } = c else { return }
     no_traversal(path)?
     if !path.starts_with("/") {
         fail Failure { message: "session-scoped MCP token requires absolute `${field}` inside its bound Project directory" }

@@ -8,6 +8,8 @@ struct ToolCall {
     /// The project as the caller named it, or the agent's own.
     project: str,
     work: ToolWork,
+    /// The chat room of the agent that calls, or 0 for the user's programs.
+    room: u64 = 0,
 }
 
 enum ToolWork {
@@ -49,15 +51,32 @@ enum ToolWork {
         transition_id: Option<str>,
         params: Map<str, zonda.doc.ShaderParamValue>,
     },
+    List_projects,
+    Create_project { name: str },
+    Open_project { target: str },
+    Switch_project { target: str },
+    Delete_project { target: str, confirm_title: str },
+    Render_frame {
+        deliverable_id: str,
+        target: zonda.acp.RenderFrameTarget,
+        show_safe_zones: bool,
+        snapshot_id: Option<str>,
+    },
+    Inspect_layout_diagnostics {
+        deliverable_id: str,
+        target: zonda.acp.RenderFrameTarget,
+    },
 }
 
-/// Whether it can change the project.
-fn ToolWork.writes(w: ToolWork) -> bool {
+/// Whether it can change the project's document, which is then part of the turn it is used in.
+fn ToolWork.edits(w: ToolWork) -> bool {
     w is .Dispatch { .. } || w is .Undo || w is .Redo || w is .Restore_snapshot { .. }
-        || w is .Create_snapshot { .. } || w is .Apply_platform_preset { .. }
-        || w is .Apply_caption_style { .. } || w is .Apply_shader_filter { .. }
-        || w is .Apply_clip_transition { .. }
+        || w is .Apply_platform_preset { .. } || w is .Apply_caption_style { .. }
+        || w is .Apply_shader_filter { .. } || w is .Apply_clip_transition { .. }
 }
+
+/// Whether it can change anything in the project's folder, or the list of projects.
+fn ToolWork.writes(w: ToolWork) -> bool { w.edits() || w is .Create_snapshot { .. } || lists_project_tool(w) }
 
 /// The arguments of a call: the JSON of each by its name.
 struct ToolArgs { fields: Map<str, str> }
@@ -164,8 +183,11 @@ fn tool_shader_params(raw: str, what: str) -> Map<str, zonda.doc.ShaderParamValu
     out
 }
 
-/// Reads a call of one of Blood's tools that works on a project. `None` when `tool` is not one.
+/// Reads a call of one of Blood's tools that works on a project or their list. `None` when `tool`
+/// is not one.
 fn read_tool(id: str, tool: str, args: ToolArgs, caller: Caller) -> Option<ToolCall> needs { std.sys.Fs } fails { Failure } {
+    let room: u64 = match caller { .Agent { room: its, .. } => its, .Owner => 0 }
+    if read_project_tool(tool, args, caller)? is .Some((project, work)) { return .Some(ToolCall { id: id.clone(), project, work, room }) }
     let asked = args.text("project_dir")?
     let own: Vec<str> = match tool {
         "inspect_project" | "undo" | "redo" | "list_snapshots" => [],
@@ -185,6 +207,10 @@ fn read_tool(id: str, tool: str, args: ToolArgs, caller: Caller) -> Option<ToolC
             "shader_id", "composition_id", "from_track_id", "from_clip_id",
             "to_track_id", "to_clip_id", "transition_id", "params",
         ],
+        "render_frame" => [
+            "deliverable_id", "target", "page_index", "ticks", "show_safe_zones", "snapshot_id",
+        ],
+        "inspect_layout_diagnostics" => ["deliverable_id", "target", "page_index", "ticks"],
         _ => return .None,
     }
     own.push("project_dir")
@@ -261,6 +287,19 @@ fn read_tool(id: str, tool: str, args: ToolArgs, caller: Caller) -> Option<ToolC
                 to_track_id, to_clip_id, transition_id, params,
             }
         },
+        "render_frame" => {
+            let deliverable = args.needed("deliverable_id")?
+            let target = parse_render_frame_target("render_frame", args)?
+            let show = optional_bool_arg(args, "show_safe_zones")?
+            let show_safe_zones = if show is .Some(flag) { flag } else { false }
+            let snapshot_id = args.text("snapshot_id")?
+            .Render_frame { deliverable_id: deliverable, target, show_safe_zones, snapshot_id }
+        }
+        "inspect_layout_diagnostics" => {
+            let deliverable = args.needed("deliverable_id")?
+            let target = parse_render_frame_target("inspect_layout_diagnostics", args)?
+            .Inspect_layout_diagnostics { deliverable_id: deliverable, target }
+        }
         _ => {
             let name = args.needed("tool_name")?
             let nested = args.nested()?
@@ -272,7 +311,36 @@ fn read_tool(id: str, tool: str, args: ToolArgs, caller: Caller) -> Option<ToolC
             }
         }
     }
-    .Some(ToolCall { id: id.clone(), project, work })
+    .Some(ToolCall { id: id.clone(), project, work, room })
+}
+
+/// The same for the tools that make, open and delete projects: the project each of them works on,
+/// or `""`, and its work.
+fn read_project_tool(tool: str, args: ToolArgs, caller: Caller) -> Option<(str, ToolWork)> needs { std.sys.Fs } fails { Failure } {
+    let asked = args.text("project_dir")?
+    let own: Vec<str> = match tool {
+        "create_project" => ["name"],
+        "list_projects" | "open_project" | "switch_project" => ["project_dir"],
+        "delete_project" => ["project_dir", "confirm_title"],
+        _ => return .None,
+    }
+    args.only(own)?
+    if tool == "list_projects" { let _ = caller.project_if_any(asked)?; return .Some(("", .List_projects)) }
+    if tool == "create_project" { return .Some(("", .Create_project { name: args.needed("name")? })) }
+    let target = args.needed("project_dir")?
+    let work: ToolWork = match tool {
+        "open_project" => .Open_project { target: target.clone() },
+        "switch_project" => .Switch_project { target: target.clone() },
+        _ => {
+            let confirm_title = args.needed("confirm_title")?
+            if caller is .Agent { project: bound, .. } {
+                let canonical = try { validate_existing_project_dir_no_symlinks(target)? } catch { e => fail Failure { message: tool_error(e) } }
+                if canonical == bound { fail Failure { message: "cannot delete the MCP session token's own bound Project" } }
+            }
+            .Delete_project { target: target.clone(), confirm_title }
+        }
+    }
+    .Some((target, work))
 }
 
 fn identifier(id: str, field: str) fails { Failure } {
@@ -285,4 +353,121 @@ fn transaction_in(args: ToolArgs) -> zonda.proto.Transaction fails { Failure } {
         zonda.proto.ProtoError.MalformedJson { detail, .. } => fail Failure { message: "invalid transaction: ${detail}" },
         e => fail Failure { message: tool_error(.Proto(e)) },
     }
+}
+
+/// A field of a map of raw JSON values that is there and not `null`.
+fn map_non_null(m: Map<str, str>, name: str) -> Option<str> {
+    let .Some(raw) = m.get_cloned(name) else { return .None }
+    if raw == "null" { .None } else { .Some(raw) }
+}
+
+fn args_non_null(a: ToolArgs, name: str) -> Option<str> { map_non_null(a.fields, name) }
+
+fn reject_unknown_map_keys(m: Map<str, str>, allowed: Vec<str>) fails { Failure } {
+    for key in zonda.doc.sorted_keys(m) {
+        if !allowed.contains(key) {
+            fail Failure { message: "unexpected argument `${key}`" }
+        }
+    }
+}
+
+fn optional_bool_arg(a: ToolArgs, name: str) -> Option<bool> fails { Failure } {
+    let .Some(raw) = args_non_null(a, name) else { return .None }
+    if raw == "true" { return .Some(true) }
+    if raw == "false" { return .Some(false) }
+    fail Failure { message: "argument `${name}` must be a boolean" }
+}
+
+/// `parse_non_negative_usize`: a JSON number that is a non-negative integer.
+fn raw_non_negative_usize(raw: str, field: str) -> u64 fails { Failure } {
+    let r = zonda.doc.JsonReader.new(raw)
+    let value = try { r.read_u64()? } catch {
+        _ => fail Failure {
+            message: "argument `${field}` must be a non-negative integer",
+        },
+    }
+    value
+}
+
+/// `parse_exact_ticks`: an exact integer `zonda-time` tick that is not negative.
+fn raw_exact_ticks(raw: str, field: str) -> i64 fails { Failure } {
+    let r = zonda.doc.JsonReader.new(raw)
+    let value = try { r.read_i64()? } catch {
+        _ => fail Failure {
+            message: "argument `${field}` must be an exact integer zonda-time tick (floats are rejected)",
+        },
+    }
+    if value < 0i64 {
+        fail Failure { message: "argument `${field}` cannot be negative" }
+    }
+    value
+}
+
+/// `parse_render_frame_target`: `target`, or the flat `page_index` / `ticks` shorthands.
+fn parse_render_frame_target(tool: str, args: ToolArgs) -> zonda.acp.RenderFrameTarget fails { Failure } {
+    let target_raw = args_non_null(args, "target")
+    let flat_page = args_non_null(args, "page_index")
+    let flat_ticks = args_non_null(args, "ticks")
+    if target_raw is .Some(_) && (flat_page is .Some(_) || flat_ticks is .Some(_)) {
+        fail Failure { message: "specify either `target` or top-level `page_index`/`ticks`, not both" }
+    }
+    if flat_page is .Some(_) && flat_ticks is .Some(_) {
+        fail Failure { message: "specify either `page_index` or `ticks`, not both" }
+    }
+    if target_raw is .Some(raw) {
+        let r = zonda.doc.JsonReader.new(raw)
+        let obj = try { r.read_raw_map()? } catch {
+            _ => fail Failure { message: "argument `target` must be a JSON object" }
+        }
+        let kind: Option<str> = match obj.get_cloned("kind") {
+            .None => .None,
+            .Some(k) if k == "null" => .None,
+            .Some(k) if k.starts_with("\"") => .Some(argument_text(k, "target.kind")?),
+            .Some(_) => fail Failure {
+                message: "argument `target.kind` must be a string (`page` or `tick`)",
+            },
+        }
+        let has_page = map_non_null(obj, "page_index") is .Some(_)
+        let has_ticks = map_non_null(obj, "ticks") is .Some(_)
+        if has_page && has_ticks {
+            fail Failure { message: "argument `target` cannot contain both `page_index` and `ticks`" }
+        }
+        match kind {
+            .Some("page") => {
+                reject_unknown_map_keys(obj, ["kind", "page_index"])?
+                let .Some(v) = map_non_null(obj, "page_index") else {
+                    fail Failure { message: "page target requires integer `target.page_index`" }
+                }
+                return .Page { page_index: raw_non_negative_usize(v, "target.page_index")? }
+            }
+            .Some("tick") => {
+                reject_unknown_map_keys(obj, ["kind", "ticks"])?
+                let .Some(v) = map_non_null(obj, "ticks") else {
+                    fail Failure { message: "tick target requires exact integer `target.ticks`" }
+                }
+                return .Tick { ticks: raw_exact_ticks(v, "target.ticks")? }
+            }
+            .Some(other) => fail Failure {
+                message: "unsupported `target.kind` `${other}` (expected `page` or `tick`)",
+            },
+            .None => {
+                if map_non_null(obj, "page_index") is .Some(v) {
+                    reject_unknown_map_keys(obj, ["kind", "page_index"])?
+                    return .Page { page_index: raw_non_negative_usize(v, "target.page_index")? }
+                }
+                if map_non_null(obj, "ticks") is .Some(v) {
+                    reject_unknown_map_keys(obj, ["kind", "ticks"])?
+                    return .Tick { ticks: raw_exact_ticks(v, "target.ticks")? }
+                }
+                fail Failure { message: "argument `target` must specify `page_index` or `ticks`" }
+            }
+        }
+    }
+    if flat_page is .Some(v) {
+        return .Page { page_index: raw_non_negative_usize(v, "page_index")? }
+    }
+    if flat_ticks is .Some(v) {
+        return .Tick { ticks: raw_exact_ticks(v, "ticks")? }
+    }
+    fail Failure { message: "${tool} requires `target`, `page_index`, or `ticks`" }
 }

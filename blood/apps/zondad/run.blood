@@ -54,34 +54,31 @@ fn run(mut f: Front, mut child: Child, signals: std.sys.SignalWatcher, folder: s
     defer { std.sync.Shared.release_mutex<u8>(move skills_state_lock) }
     let plugin_cache = std.sync.Shared.new_mutex<PluginCache>(PluginCache.new(plugin_loopback_from_env()))
     defer { std.sync.Shared.release_mutex<PluginCache>(move plugin_cache) }
+    let chat_jobs = std.sync.Channel.new<ChatJob>(0)
+    defer { std.sync.Channel.release(move chat_jobs) }
+    let chats = std.sync.Mutex.new(Chats.new())
+    defer { Chats.release(std.sync.Mutex.into_inner(move chats)) }
+    let guard = std.sys.Process.self_path() ?? ""
     let rust = RustSide { port: f.port, addr: f.rust, token: f.token.clone() }
     scope {
         let workers = Vec.new_linear<std.tasks.Task<(), std.tasks.NoError>>()
-        for _ in 0..WORKERS {
+        // One `fork` for three kinds of worker: Blood 0.0.19 does not build a scope with more than
+        // eight of them in its text.
+        for n in 0..WORKERS + AGENT_STATUS_WORKERS + 1 {
             workers.push_linear(fork {
                 let lk = secrets_lock.share()
                 defer { std.sync.Shared.release_mutex<u8>(move lk) }
                 let pc = plugin_cache.share()
                 defer { std.sync.Shared.release_mutex<PluginCache>(move pc) }
-                work(jobs, done, install_lock, lk, mask_turns, pc, rust.clone(), waker)
+                if n < WORKERS {
+                    work(jobs, done, install_lock, lk, mask_turns, pc, rust.clone(), waker)
+                } else if n < WORKERS + AGENT_STATUS_WORKERS {
+                    work(agent_status_jobs, done, install_lock, lk, mask_turns, pc, rust.clone(), waker)
+                } else {
+                    work(agent_install_jobs, done, install_lock, lk, mask_turns, pc, rust.clone(), waker)
+                }
             })
         }
-        for _ in 0..AGENT_STATUS_WORKERS {
-            workers.push_linear(fork {
-                let lk = secrets_lock.share()
-                defer { std.sync.Shared.release_mutex<u8>(move lk) }
-                let pc = plugin_cache.share()
-                defer { std.sync.Shared.release_mutex<PluginCache>(move pc) }
-                work(agent_status_jobs, done, install_lock, lk, mask_turns, pc, rust.clone(), waker)
-            })
-        }
-        workers.push_linear(fork {
-            let lk = secrets_lock.share()
-            defer { std.sync.Shared.release_mutex<u8>(move lk) }
-            let pc = plugin_cache.share()
-            defer { std.sync.Shared.release_mutex<PluginCache>(move pc) }
-            work(agent_install_jobs, done, install_lock, lk, mask_turns, pc, rust.clone(), waker)
-        })
         workers.push_linear(fork { work_secrets(secret_jobs, done, waker) })
         for _ in 0..EDIT_WORKERS {
             workers.push_linear(fork {
@@ -91,17 +88,21 @@ fn run(mut f: Front, mut child: Child, signals: std.sys.SignalWatcher, folder: s
                 defer { std.sync.Shared.release_mutex<u8>(move sk) }
                 let pc = plugin_cache.share()
                 defer { std.sync.Shared.release_mutex<PluginCache>(move pc) }
-                work_edits(edit_jobs, done, lk, sk, rust.clone(), pc, waker)
+                work_edits(edit_jobs, done, lk, sk, rust.clone(), pc, chats, waker)
             })
         }
-        for _ in 0..TOOL_WORKERS { workers.push_linear(fork { work_tools(tool_jobs, done, rust.clone(), mask_turns, waker) }) }
+        workers.push_linear(fork { host_chats(chats, done, waker, rust.clone(), me.port, guard.clone(), chat_jobs) })
+        for _ in 0..TOOL_WORKERS { workers.push_linear(fork { work_tools(tool_jobs, done, chats, mask_turns, waker) }) }
         for _ in 0..MAX_ACTIVE_MEDIA_JOBS {
             workers.push_linear(fork { work_media_jobs(media_queue, done, commit_lock, cancels, own.clone(), waker) })
         }
         workers.push_linear(fork { work_exports(export_jobs, done, waker, export_cancel) })
-        let clean = f.turn(mut child, signals, folder, me, jobs, agent_status_jobs, agent_install_jobs, secret_jobs, edit_jobs, tool_jobs, media_queue, cancels, export_jobs, export_cancel, done)
+        let clean = f.turn(mut child, signals, folder, me, jobs, agent_status_jobs, agent_install_jobs, secret_jobs, edit_jobs, tool_jobs, media_queue, cancels, export_jobs, export_cancel, chat_jobs, done)
         // A worker may be asking us for something, and nobody answers any more.
         f.hang_up_all()
+        // An agent that is only starting cannot be told to stop. The system ends it with us.
+        if !f.chats_ended { child.leave_now(folder, me, clean) }
+        std.sync.Channel.close(chat_jobs)
         std.sync.Channel.close(tool_jobs)
         std.sync.Channel.close(edit_jobs)
         std.sync.Channel.close(export_jobs)
@@ -131,6 +132,7 @@ fn work(
         let result: Done = match move job {
             // A folder that is not there yet goes by the name it was given.
             .Resolve { who, path } => Done.Resolved { who, path: if std.sys.Fs.exists(path) ?? false { std.sys.Fs.resolve(path) ?? path } else { path } },
+            .Forget_plugins { project } => { forget_project_plugins(plugin_cache, project); continue }
             .Answer { who, group, request, facts } => {
                 if group == "exports" {
                     let _ = facts
@@ -190,6 +192,7 @@ fn Front.turn(
     cancels: Vec<std.sync.Atomic<u64>>,
     export_jobs: std.sync.Channel<ExportRun>,
     export_cancel: std.sync.Shared<std.sync.Atomic<u8>>,
+    chat_jobs: std.sync.Channel<ChatJob>,
     done: std.sync.Channel<Done>,
 ) -> bool needs { std.sys.Clock, std.sys.Fs, std.sys.Net, std.sys.Poll, std.sys.Process, std.sys.Signals } {
     let events: Vec<std.sys.PollEvent> = []
@@ -198,6 +201,7 @@ fn Front.turn(
     // Once stopping: when the Rust daemon is killed, and when we stop waiting for clients.
     let last_call: Option<u64> = .None
     let gone_at: Option<u64> = .None
+    let farewell: u64 = 0
     let clean = true
     loop {
         // The first round only starts listening.
@@ -215,6 +219,8 @@ fn Front.turn(
         for job in move given_edits { let _ = edit_jobs.send(move job) }
         let given_tools = std.mem.take(mut f.tool_jobs)
         for job in move given_tools { let _ = tool_jobs.send(move job) }
+        let given_chats = std.mem.take(mut f.chat_jobs)
+        for job in move given_chats { let _ = chat_jobs.send(move job) }
         let given = std.mem.take(mut f.jobs)
         for job in move given { let _ = jobs.send(move job) }
         let given_status = std.mem.take(mut f.agent_status_jobs)
@@ -253,11 +259,13 @@ fn Front.turn(
             f.say_goodbye()
             f.stop_media_jobs()
             cancel_media_jobs(cancels, std.mem.take(mut f.media.stops))
+            let _ = chat_jobs.send(.Stop)
             if gone_at is .None { child.ask_to_stop() }
         }
-        if gone_at is .Some(at) {
-            if !f.busy() || f.now.ms > at + FAREWELL_MS { return clean }
-        } else if last_call is .Some(at) && f.now.ms > at { return clean }
+        if last_call is .Some(at) && f.now.ms > at { return clean }
+        // Clients get to read what the end of the chats means for them.
+        if !f.chats_ended { farewell = f.now.ms + FAREWELL_MS; continue }
+        if gone_at is .Some(at) && (!f.busy() || (f.now.ms > at + FAREWELL_MS && f.now.ms > farewell)) { return clean }
     }
 }
 

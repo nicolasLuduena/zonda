@@ -1,0 +1,198 @@
+/// Writing turns to the chat file, ported from `crates/zondad/src/chat.rs` and `live_turn.rs`.
+/// Whoever calls these holds the chat's file ([[ChatDesk.hold_file]]), and hands over turns
+/// without secrets.
+namespace zondad
+
+const PROGRESS_SAVE_PAUSE_MS: u64 = 500
+/// Progress saves write at most this much on average, however large the chat is.
+const PROGRESS_BYTES_PER_SEC: u64 = 1_048_576
+/// Kept free in the chat file for how the turn ends.
+const TURN_END_BYTES: u64 = 1024
+
+/// How long to wait after a save of a chat file this large before the next one.
+fn progress_pause_ms(file_bytes: u64) -> u64 {
+    std.num.max<u64>(PROGRESS_SAVE_PAUSE_MS, file_bytes * 1000 / PROGRESS_BYTES_PER_SEC)
+}
+
+/// A turn that ended but is not in the chat file as it ended. It is kept until a later read can
+/// save it.
+struct UnsavedTurn { turn: zonda.chats.ChatTurn, reason: str }
+
+fn UnsavedTurn.new(turn: zonda.chats.ChatTurn, reason: str) -> UnsavedTurn {
+    let kept = turn.clone()
+    // Nobody was told of this receipt.
+    kept.snapshot_link = .None
+    kept.diff_summary = .None
+    UnsavedTurn { turn: kept, reason: reason.clone() }
+}
+
+/// Puts the turn into `thread` and tries again to save it. When that fails too, `thread` shows it
+/// as failed, with its text, and the turn is given back.
+fn UnsavedTurn.save_into(u: UnsavedTurn, store: zonda.chats.ChatStore, mut thread: zonda.chats.ChatThread) -> Option<UnsavedTurn> needs { std.sys.Fs } {
+    let whole = thread.clone()
+    upsert_turn(mut whole, u.turn)
+    if u.turn.completed_at is .Some(at) && std.text.cmp(at, whole.updated_at) is .Greater { whole.updated_at = at.clone() }
+    if (try store.save_thread(whole)) is .Ok(_) {
+        thread = whole
+        return .None
+    }
+    let failed = u.turn.clone()
+    failed.status = .Failed
+    failed.stop_reason = .Some(.Error)
+    failed.error = .Some(u.reason.clone())
+    upsert_turn(mut thread, failed)
+    .Some(u.clone())
+}
+
+/// Saves a turn that ended. When it does not fit into the chat file it is saved as failed, with as
+/// little taken away as possible: its text and steps go only when nothing else helps. Answers why
+/// the turn was not saved whole.
+fn save_ended_turn(store: zonda.chats.ChatStore, thread_id: str, ended: zonda.chats.ChatTurn, now: str) -> Option<str> needs { std.sys.Fs, std.sys.Stdio } {
+    let thread = match (try store.load_thread(thread_id)) {
+        .Ok(t) => t,
+        .Err(e) => return .Some("failed to reload chat thread for terminal save: ${e.message()}"),
+    }
+    let turn = ended.clone()
+    upsert_turn(mut thread, turn)
+    thread.updated_at = now.clone()
+    let last = match (try store.save_thread(thread)) { .Ok(_) => return .None, .Err(e) => e }
+    let reason = "failed to persist turn output: ${last.message()}"
+    if !(last is .FileTooLarge { .. }) {
+        std.sys.Stdio.eprintln("zondad error: failed to persist terminal turn for thread `${thread_id}`: ${last.message()}")
+        return .Some(reason)
+    }
+    turn.status = .Failed
+    turn.stop_reason = .Some(.Error)
+    turn.error = .Some(reason.clone())
+    if turn.completed_at is .None { turn.completed_at = .Some(now.clone()) }
+    for step in 0..5u64 {
+        shrink(mut turn, step)
+        upsert_turn(mut thread, turn)
+        match (try store.save_thread(thread)) {
+            .Ok(_) => return .Some(reason),
+            .Err(e) => { last = e; if !(last is .FileTooLarge { .. }) { break } }
+        }
+    }
+    std.sys.Stdio.eprintln("zondad error: failed to persist fallback failed turn for thread `${thread_id}`: ${last.message()}")
+    .Some("${reason} (fallback persistence failed: ${last.message()})")
+}
+
+/// Takes more away from a turn that does not fit, at each `step`.
+fn shrink(mut turn: zonda.chats.ChatTurn, step: u64) {
+    match step {
+        // A failed turn whose receipt nobody was told of must not keep one.
+        0 => { turn.snapshot_link = .None; turn.diff_summary = .None }
+        1 => turn.error = .Some("turn output exceeded chat file size limit"),
+        2 => { turn.assistant_text = ""; turn.thought_text = .None; turn.steps = [] }
+        3 => { turn.attachments = []; turn.prompt = cut_text(turn.prompt, 128) }
+        // Smaller than the running turn that is in the file, because `failed` is shorter than
+        // `running`, so this always fits and every earlier turn stays.
+        _ => { turn.prompt = ""; turn.error = .None; turn.stop_reason = .None; turn.completed_at = .None }
+    }
+}
+
+/// At most `max` bytes from the start of `text`, never half a character.
+fn cut_text(text: str, max: u64) -> str {
+    if text.len() <= max { return text.clone() }
+    let end = max
+    while end > 0 && (text.byte(end) & 0xc0) == 0x80 { end -= 1 }
+    "${text[0..end]}"
+}
+
+/// Whether the chat file holds this turn as ended.
+fn is_saved_as_ended(store: zonda.chats.ChatStore, thread_id: str, turn_id: str) -> bool needs { std.sys.Fs } {
+    let thread = store.load_thread(thread_id) ?? return false
+    for t in thread.turns { if t.turn_id == turn_id { return !(t.status is .Running) } }
+    false
+}
+
+/// Writes the running turn as it is so far. Answers the size of the file.
+fn save_running_turn(store: zonda.chats.ChatStore, thread_id: str, turn: zonda.chats.ChatTurn, now: str) -> u64 needs { std.sys.Fs } fails { zonda.acp.AcpError } {
+    let thread = store.load_thread(thread_id)?
+    upsert_turn(mut thread, turn)
+    thread.updated_at = now.clone()
+    let path = store.save_thread(thread)?
+    let seen = std.sys.Fs.stat(path) ?? return 0
+    seen.len
+}
+
+/// Saves a chat whose turns at `ended` were abandoned and are now ended. When that cannot be done
+/// the caller still has the chat, and the next read tries again.
+fn save_reconciled(store: zonda.chats.ChatStore, thread: zonda.chats.ChatThread, ended: Vec<u64>) needs { std.sys.Fs, std.sys.Stdio } {
+    let saved = try store.save_thread(thread)
+    if saved is .Err(.FileTooLarge { .. }) {
+        // `failed` alone is shorter than `running`, so this always fits. The text stays.
+        let compact = thread.clone()
+        for i in ended {
+            compact.turns[i].stop_reason = .None
+            compact.turns[i].error = .None
+            compact.turns[i].completed_at = .None
+        }
+        saved = try store.save_thread(compact)
+    }
+    if saved is .Err(e) { std.sys.Stdio.eprintln("zondad error: failed to save interrupted turns of thread `${thread.id}`: ${e.message()}") }
+}
+
+/// A chat without `secrets`, for saving: turns of earlier versions of Zonda may have some.
+fn clean_thread(thread: zonda.chats.ChatThread, secrets: Vec<str>) -> zonda.chats.ChatThread {
+    let clean = thread.clone()
+    if secrets.is_empty() { return clean }
+    if thread.title is .Some(title) { clean.title = .Some(zonda.redact.scrub_string(title, secrets)) }
+    for i in 0..thread.turns.len() { clean.turns[i] = clean_turn(thread.turns[i], secrets, false) }
+    clean
+}
+
+// ---- The types of the chat file, which has its own (`zonda.chats`) ----
+
+fn saved_kind(kind: zonda.acp.AgentProfileKind) -> zonda.chats.AgentProfileKind {
+    match kind { .ClaudeCode => .ClaudeCode, .GeminiCli => .GeminiCli, .Codex => .Codex, .OpenCode => .OpenCode, .Mock => .Mock }
+}
+
+fn agent_kind(kind: zonda.chats.AgentProfileKind) -> zonda.acp.AgentProfileKind {
+    match kind { .ClaudeCode => .ClaudeCode, .GeminiCli => .GeminiCli, .Codex => .Codex, .OpenCode => .OpenCode, .Mock => .Mock }
+}
+
+fn saved_preferences(p: ChatThreadPreferences) -> zonda.chats.ChatThreadPreferences {
+    zonda.chats.ChatThreadPreferences {
+        model_id: p.model_id.clone(), effort_id: p.effort_id.clone(), mode_id: p.mode_id.clone(),
+        fallback_permission_policy: p.fallback_permission_policy,
+    }
+}
+
+fn read_preferences(p: zonda.chats.ChatThreadPreferences) -> ChatThreadPreferences {
+    ChatThreadPreferences {
+        model_id: p.model_id.clone(), effort_id: p.effort_id.clone(), mode_id: p.mode_id.clone(),
+        fallback_permission_policy: p.fallback_permission_policy,
+    }
+}
+
+fn saved_attachments(records: Vec<zonda.acp.ChatAttachmentRecord>) -> Vec<zonda.chats.ChatAttachmentRecord> {
+    let out: Vec<zonda.chats.ChatAttachmentRecord> = []
+    for r in records {
+        out.push(zonda.chats.ChatAttachmentRecord {
+            name: r.name.clone(), mime_type: r.mime_type.clone(), size_bytes: r.size_bytes,
+            source_kind: match r.source_kind { .LocalFile => .LocalFile, .ProjectSmartMedia => .ProjectSmartMedia, .ProjectCopyDoc => .ProjectCopyDoc },
+            block_kind: match r.block_kind { .Image => .Image, .Audio => .Audio, .Resource => .Resource, .ResourceLink => .ResourceLink },
+            asset_id: r.asset_id.clone(), doc_id: r.doc_id.clone(), display_path: r.display_path.clone(),
+        })
+    }
+    out
+}
+
+fn saved_link(l: zonda.snapshots.TurnSnapshotLink) -> zonda.chats.TurnSnapshotLink {
+    zonda.chats.TurnSnapshotLink {
+        pre_snapshot_id: l.pre_snapshot_id.clone(), post_snapshot_id: l.post_snapshot_id.clone(),
+        pre_revision: l.pre_revision, post_revision: l.post_revision,
+    }
+}
+
+fn saved_ids(d: zonda.snapshots.EntityDiffIds) -> zonda.chats.EntityDiffIds {
+    zonda.chats.EntityDiffIds { added: d.added.clone(), modified: d.modified.clone(), removed: d.removed.clone() }
+}
+
+fn saved_summary(s: zonda.snapshots.TurnDiffSummary) -> zonda.chats.TurnDiffSummary {
+    zonda.chats.TurnDiffSummary {
+        deliverables: saved_ids(s.deliverables), layers: saved_ids(s.layers), clips: saved_ids(s.clips),
+        variables: saved_ids(s.variables), copy_docs: saved_ids(s.copy_docs),
+    }
+}

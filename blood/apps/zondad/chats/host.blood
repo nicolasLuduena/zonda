@@ -1,0 +1,105 @@
+/// Gives each request about chats a task of its own. A turn lasts as long as its agent wants, so
+/// a fixed number of workers would not do.
+namespace zondad
+
+enum ChatJob {
+    /// A request to `/v1/chats/*`.
+    Ask { who: u64, request: Request, facts: Facts },
+    /// A request to `/v1/mcp`, with the agent's token or `""` for the user.
+    Tool { who: u64, token: str, request: Request },
+    /// The client is gone.
+    Left { who: u64 },
+    /// The user's store has these secrets now. `reply` goes to client `who` once running turns
+    /// keep them back.
+    Secrets { secrets: Vec<str>, who: u64, reply: Option<Reply> },
+    /// Close every chat.
+    Stop,
+}
+
+linear struct ChatTask { id: u64, task: std.tasks.Task<(), std.tasks.NoError> }
+
+/// Runs until `jobs` is closed, and then until every task has ended.
+fn host_chats(
+    chats: std.sync.Mutex<Chats>,
+    done: std.sync.Channel<Done>,
+    waker: std.sys.Waker,
+    rust: RustSide,
+    port: u16,
+    guard: str,
+    jobs: std.sync.Channel<ChatJob>,
+) needs { std.sys.Clock, std.sys.Env, std.sys.Fs, std.sys.Net, std.sys.Process, std.sys.Random, std.sys.Stdio, std.tasks.Tasks } {
+    let work = std.sync.Channel.new<ChatJob>(0)
+    defer { std.sync.Channel.release(move work) }
+    let ended = std.sync.Channel.new<u64>(0)
+    defer { std.sync.Channel.release(move ended) }
+    scope {
+        let running = Vec.new_linear<ChatTask>()
+        let tasks: u64 = 0
+        loop {
+            let job = jobs.recv() ?? break
+            loop {
+                let .Ok(id) = ended.try_recv() else { break }
+                for i in 0..running.len() {
+                    if running[i].id != id { continue }
+                    let ChatTask { task, .. } = running.swap_remove(i) ?? break
+                    std.tasks.Task.join_ok(move task)
+                    break
+                }
+            }
+            match job {
+                .Left { who } => {
+                    let desk = ChatDesk { chats, done, waker, rust: rust.clone(), port, guard: guard.clone() }
+                    desk.client_left(who)
+                    continue
+                }
+                .Secrets { secrets, who, reply } => {
+                    chats.with { mut c => c.learn(secrets) }
+                    if reply is .Some(r) { let _ = done.send(.Answered { who, reply: Reply { status: r.status, body: r.body.clone(), stops: r.stops } }); waker.wake() }
+                    continue
+                }
+                .Ask { who, .. } | .Tool { who, .. } => chats.with { mut c => c.asking.push(who) },
+                .Stop => (),
+            }
+            let _ = work.send(move job)
+            tasks += 1
+            let id = tasks
+            running.push_linear(ChatTask { id, task: fork {
+                let desk = ChatDesk { chats, done, waker, rust: rust.clone(), port, guard: guard.clone() }
+                desk.serve(work)
+                let _ = ended.send(id)
+            } })
+        }
+        for one in move running { let ChatTask { task, .. } = move one; std.tasks.Task.join_ok(move task) }
+    }
+}
+
+/// Does one job.
+fn ChatDesk.serve(d: ChatDesk, work: std.sync.Channel<ChatJob>) needs { std.sys.Clock, std.sys.Env, std.sys.Fs, std.sys.Net, std.sys.Process, std.sys.Random, std.sys.Stdio } {
+    let job = work.recv() ?? return
+    match move job {
+        .Ask { who, request, facts } => d.attend(who, request, facts),
+        .Tool { who, token, request } => {
+            d.use_tool(who, token, request)
+            d.chats.with { mut c => c.asked(who) }
+        }
+        .Stop => d.close_all(),
+        .Left { .. } | .Secrets { .. } => (),
+    }
+}
+
+fn ChatDesk.client_left(d: ChatDesk, who: u64) {
+    let dropped = d.chats.with { mut c => c.client_left(who) }
+    if dropped is .Some(project) { d.report(.ChatTurn { project, change: -1 }) }
+}
+
+/// Closes every chat, for good. They are closed at the same time, because each may take seconds.
+fn ChatDesk.close_all(d: ChatDesk) needs { std.sys.Clock, std.sys.Fs, std.sys.Stdio } {
+    let open = d.chats.with { mut c => c.close_for_good() }
+    for (project, thread) in open { d.begin_close(project, thread) }
+    loop {
+        let is_over = d.chats.with { mut c => c.is_empty() }
+        if is_over { break }
+        std.sys.Clock.sleep(std.time.millis(LOOK_AGAIN_MS))
+    }
+    d.report(.ChatsEnded)
+}

@@ -2,8 +2,8 @@
 /// `crates/zondad/src/mcp.rs`, and `mcp_history.rs`. They run on the edit workers, one at a time
 /// per project and in turn with the Rust daemon, like every other edit (`edit/`).
 ///
-/// While an agent's turn runs, [[Desk.open]] leaves its calls to the Rust daemon. That one runs the
-/// chats, and keeps for each turn what the project was like before the turn first changed it.
+/// What an agent's call changes belongs to the turn it is used in: [[work_edits]] keeps what the
+/// project was like before the turn first changed it.
 namespace zondad
 
 /// Carries out `call`, and answers in the tool's own way also when it fails. Only what Blood must
@@ -13,11 +13,23 @@ fn Desk.use_tool(
     call: ToolCall,
     check: bool,
     facts: Facts,
+    registry_lock: view std.sync.Shared<std.sync.Mutex<u8>>,
     cache: view std.sync.Shared<std.sync.Mutex<PluginCache>>,
-) -> (Reply, Option<Change>) needs { std.sys.Clock, std.sys.Fs, std.sys.Net, std.sys.Poll } fails { EditError } {
-    let made = try d.tool_result(call, check, facts, cache)
+    chats: std.sync.Mutex<Chats>,
+) -> (Reply, Option<Change>) needs {
+    std.sys.Clock, std.sys.Fs, std.sys.Net, std.sys.Poll, std.sys.Process, std.sys.Random, std.sys.Stdio,
+    render.Wgpu, render.Memory, render.WgpuCallbacks, text.TextFfi, frames.FramesFfi, std.Unsafe
+} fails { EditError } {
+    let made = try d.tool_result(call, check, facts, registry_lock, cache, chats)
     match move made {
-        .Ok((text, change)) => (tool_answer(call.id, as_value(text, true)), change),
+        .Ok((answer, change)) => {
+            let ToolAnswer { structured, image } = answer
+            let reply = match image {
+                .Some(data) => tool_picture_answer(call.id, structured, data),
+                .None => tool_answer(call.id, as_value(structured, true)),
+            }
+            (reply, change)
+        }
         .Err(.NotOurs { reason }) => fail EditError.NotOurs { reason: reason.clone() },
         .Err(e) => (tool_refusal(call.id, tool_error(e)), .None),
     }
@@ -47,14 +59,23 @@ fn not_found(reason: str) -> EditError { EditError.Chat(.HostNotFound { reason: 
 /// An error in a file the agent asked for, which keeps its kind only as text.
 fn rejected(e: zonda.doc.DocError) -> EditError { EditError.Chat(.HostRejected { reason: e.message() }) }
 
+/// What a tool found or did, as JSON, and the picture it made, as Base64 text.
+struct ToolAnswer { structured: str, image: Option<str> = .None }
+
 /// What the tool found or did, as JSON, and the change it made.
 fn Desk.tool_result(
     mut d: Desk,
     call: ToolCall,
     check: bool,
     facts: Facts,
+    registry_lock: view std.sync.Shared<std.sync.Mutex<u8>>,
     cache: view std.sync.Shared<std.sync.Mutex<PluginCache>>,
-) -> (str, Option<Change>) needs { std.sys.Clock, std.sys.Fs, std.sys.Net, std.sys.Poll } fails { EditError } {
+    chats: std.sync.Mutex<Chats>,
+) -> (ToolAnswer, Option<Change>) needs {
+    std.sys.Clock, std.sys.Fs, std.sys.Net, std.sys.Poll, std.sys.Process, std.sys.Random, std.sys.Stdio,
+    render.Wgpu, render.Memory, render.WgpuCallbacks, text.TextFfi, frames.FramesFfi, std.Unsafe
+} fails { EditError } {
+    // These do not need the project to be open. One of them is about to move it.
     match call.work {
         .List_plugins { kind } => {
             let project: Option<str> = if call.project == "" { .None } else { .Some(call.project.clone()) }
@@ -63,7 +84,7 @@ fn Desk.tool_result(
             let registry = get_or_load_plugins(cache, cfg_dir, canonical)?
             let registry = refresh_project_skill_state(registry, canonical)
             let payload = try { plugins_payload_for_kind(registry, kind)? } catch { e => fail EditError.Plugin(e) }
-            return (payload, .None)
+            return (ToolAnswer { structured: payload }, .None)
         },
         .Reload_plugins => {
             let project: Option<str> = if call.project == "" { .None } else { .Some(call.project.clone()) }
@@ -72,8 +93,27 @@ fn Desk.tool_result(
             let registry = reload_plugins_registry(cache, cfg_dir, canonical)?
             let registry = refresh_project_skill_state(registry, canonical)
             d.rust.mirror_plugin_reload(canonical, cfg_dir)
-            return (plugins_response_json(registry), .None)
+            return (ToolAnswer { structured: plugins_response_json(registry) }, .None)
         },
+        .List_projects => return (ToolAnswer { structured: list_projects_result(facts)? }, .None),
+        .Create_project { name } => {
+            let (text, change) = create_project_result(facts, registry_lock, d.rust, name)?
+            return (ToolAnswer { structured: text }, .Some(change))
+        }
+        .Open_project { target } => {
+            let (text, change) = d.open_project_result(target, check, .Plain, facts, registry_lock)?
+            return (ToolAnswer { structured: text }, .Some(change))
+        }
+        .Switch_project { target } => {
+            let (text, change) = d.open_project_result(target, check, .Switch, facts, registry_lock)?
+            return (ToolAnswer { structured: text }, .Some(change))
+        }
+        .Delete_project { target, confirm_title } => {
+            // Nobody may write through the old path once the folder has moved.
+            d.session = .None
+            let (text, change) = d.delete_project_result(facts, registry_lock, chats, target, confirm_title)?
+            return (ToolAnswer { structured: text }, .Some(change))
+        }
         _ => (),
     }
     d.open(call.project, check)?
@@ -82,18 +122,18 @@ fn Desk.tool_result(
         .Dispatch { tx } => {
             let diff = d.apply(.Commit { tx: tx.clone() })?
             let (_, change) = Change.of(folder, diff)?
-            return (diff_text(diff)?, .Some(change))
+            return (ToolAnswer { structured: diff_text(diff)? }, .Some(change))
         }
-        .Undo => { let (reply, change) = d.change(.Undo)?; return (reply.body, change) }
-        .Redo => { let (reply, change) = d.change(.Redo)?; return (reply.body, change) }
-        .Restore_snapshot { snapshot } => { let (reply, change) = d.change(.Restore { id: snapshot.clone() })?; return (reply.body, change) }
+        .Undo => { let (reply, change) = d.change(.Undo)?; return (ToolAnswer { structured: reply.body }, change) }
+        .Redo => { let (reply, change) = d.change(.Redo)?; return (ToolAnswer { structured: reply.body }, change) }
+        .Restore_snapshot { snapshot } => { let (reply, change) = d.change(.Restore { id: snapshot.clone() })?; return (ToolAnswer { structured: reply.body }, change) }
         .Apply_platform_preset { composition_id, preset_id } => {
             let registry = style_registry_for(d, .None, facts, cache)?
             let tx = try {
                 registry.build_apply_platform_preset_transaction(preset_id, composition_id)?
             } catch { e => fail EditError.Plugin(e) }
             let (reply, change) = d.change(.Commit { tx })?;
-            return (reply.body, change)
+            return (ToolAnswer { structured: reply.body }, change)
         },
         .Apply_caption_style { composition_id, track_id, preset_id, clip_ids } => {
             let registry = style_registry_for(d, .None, facts, cache)?
@@ -110,7 +150,7 @@ fn Desk.tool_result(
                 registry.build_apply_caption_style_transaction(preset_id, project, options)?
             } catch { e => fail EditError.Plugin(e) }
             let (reply, change) = d.change(.Commit { tx })?;
-            return (reply.body, change)
+            return (ToolAnswer { structured: reply.body }, change)
         },
         .Apply_shader_filter { shader_id, target, binding_id, params } => {
             let registry = style_registry_for(d, .None, facts, cache)?
@@ -127,7 +167,7 @@ fn Desk.tool_result(
                 registry.build_apply_shader_filter_transaction(shader_id, project, options)?
             } catch { e => fail EditError.Plugin(e) }
             let (reply, change) = d.change(.Commit { tx })?;
-            return (reply.body, change)
+            return (ToolAnswer { structured: reply.body }, change)
         },
         .Apply_clip_transition {
             shader_id, composition_id, from_track_id, from_clip_id,
@@ -151,7 +191,7 @@ fn Desk.tool_result(
                 registry.build_apply_clip_transition_transaction(shader_id, project, options)?
             } catch { e => fail EditError.Plugin(e) }
             let (reply, change) = d.change(.Commit { tx })?;
-            return (reply.body, change)
+            return (ToolAnswer { structured: reply.body }, change)
         },
         _ => (),
     }
@@ -188,9 +228,23 @@ fn Desk.tool_result(
         .List_media => "${head},\"tool\":\"list_media\",\"media\":[${std.text.join(media_listed(folder, s.store.project()), ",")}]}",
         .Verify_media { media } => "${head},\"tool\":\"verify_media\",${media_verified(folder, s.store.project(), media)?}}",
         .Probe_media { media } => "${head},\"tool\":\"probe_media\",${media_probed(folder, s.store.project(), media)?}}",
+        .Render_frame { deliverable_id, target, show_safe_zones, snapshot_id } => {
+            let answer = render_frame_tool_answer(folder, s.store.project(), RenderFrameAsk {
+                deliverable_id: deliverable_id.clone(),
+                target,
+                show_safe_zones,
+                snapshot_id: snapshot_id.clone(),
+                project_dir: "",
+            })?
+            return (ToolAnswer { structured: answer.structured, image: answer.image }, .None)
+        }
+        .Inspect_layout_diagnostics { deliverable_id, target } => {
+            let (structured, _) = inspect_layout_answer(folder, s.store.project(), LayoutAsk { deliverable_id: deliverable_id.clone(), target })?
+            return (ToolAnswer { structured }, .None)
+        }
         _ => fail EditError.NotOurs { reason: "not a tool of Blood's" },
     }
-    (found, .None)
+    (ToolAnswer { structured: found }, .None)
 }
 
 // ---- Copy Docs and transcripts ----

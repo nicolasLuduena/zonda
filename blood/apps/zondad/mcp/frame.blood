@@ -1,0 +1,741 @@
+/// Pictures of a frame and layout reports for agents: `render_frame` and
+/// `inspect_layout_diagnostics` of `crates/zondad/src/mcp.rs`, and the HTTP
+/// `POST /v1/projects/render-frame` route of `server.rs`.
+namespace zondad
+
+/// Pictures up to this size travel inline in an MCP `image` content block (`MAX_INLINE_MCP_PNG_BYTES`).
+const MAX_INLINE_MCP_PNG_BYTES: u64 = 2 * 1024 * 1024
+/// Part of a snapshot QA picture's cache key (`QA_BUNDLED_FACES`).
+const QA_BUNDLED_FACES: str = "liberation-sans-serif-mono"
+
+/// A frame target's evaluated document: a static Page or a timed Frame.
+enum FrameTargetEval {
+    Scene(zonda.doc.EvaluatedScene)
+    Frame(zonda.doc.EvaluatedFrame)
+}
+
+/// What `render_frame` asks for, after its arguments have been read.
+struct RenderFrameAsk {
+    deliverable_id: str
+    target: zonda.acp.RenderFrameTarget
+    show_safe_zones: bool
+    snapshot_id: Option<str> = .None
+    /// The HTTP route's canonical project folder, or `""` for an MCP call.
+    project_dir: str = ""
+}
+
+/// A rendered picture and everything `RenderFrameResult` reports about it.
+struct RenderedFrame {
+    composition_id: str
+    relative_path: str
+    output_path: str
+    width: u32
+    height: u32
+    png_bytes: Vec<u8>
+    sha256: str
+    png_base64: Option<str>
+    diagnostics: Vec<str>
+}
+
+/// What `inspect_layout_diagnostics` asks for.
+struct LayoutAsk {
+    deliverable_id: str
+    target: zonda.acp.RenderFrameTarget
+}
+
+/// The report of `inspect_layout_diagnostics`.
+struct LayoutReport {
+    composition_id: str
+    canvas_width: u32
+    canvas_height: u32
+    diagnostics: Vec<str>
+    truncated: bool
+    total_count: u64
+}
+
+fn bool_text(b: bool) -> str { if b { "true" } else { "false" } }
+
+fn target_tag(t: zonda.acp.RenderFrameTarget) -> str {
+    match t {
+        .Page { page_index } => "p${page_index}",
+        .Tick { ticks } => "t${ticks}",
+    }
+}
+
+/// `validate_render_deliverable_id`: a deliverable identifier without path segments.
+fn validated_deliverable_id(deliverable_id: str) -> str fails { EditError } {
+    try { zonda.doc.validate_identifier(deliverable_id, "deliverable_id")? } catch { e =>
+        fail EditError.Chat(.HostRejected { reason: e.message() })
+    }
+    if deliverable_id.contains("..") {
+        fail EditError.Chat(.HostRejected {
+            reason: "deliverable_id cannot contain parent-directory traversal segments",
+        })
+    }
+    deliverable_id.clone()
+}
+
+/// `evaluate_deliverable_render_target`: checks the Deliverable and Composition bindings and
+/// evaluates the selected static Page or timed Tick.
+fn evaluate_target(
+    project: zonda.doc.Project,
+    deliverable_id: str,
+    target: zonda.acp.RenderFrameTarget,
+) -> (str, FrameTargetEval) fails { EditError } {
+    let .Some(deliverable) = project.deliverables.get_view(deliverable_id) else {
+        fail EditError.Chat(.HostNotFound { reason: "deliverable `${deliverable_id}` not found" })
+    }
+    let .Some(composition) = project.compositions.get_view(deliverable.composition_id) else {
+        fail EditError.Chat(.HostNotFound {
+            reason: "composition `${deliverable.composition_id}` not found",
+        })
+    }
+    let composition_id = composition.id.clone()
+    match (composition.body, target) {
+        (.Static { pages }, .Page { page_index }) => {
+            if page_index >= pages.len() {
+                fail EditError.Chat(.HostRejected {
+                    reason: "page_index ${page_index} out of range for static composition `${composition_id}` (${pages.len()} page(s))",
+                })
+            }
+            let scenes = try { zonda.doc.eval_deliverable_pages(project, deliverable_id)? } catch {
+                e => fail EditError.Chat(.HostRejected { reason: e.message() })
+            }
+            if page_index >= scenes.len() {
+                fail EditError.Chat(.HostRejected {
+                    reason: "page_index ${page_index} missing from evaluated static composition `${composition_id}`",
+                })
+            }
+            (composition_id, .Scene(scenes[page_index].clone()))
+        }
+        (.Static { .. }, .Tick { .. }) => {
+            fail EditError.Chat(.HostRejected {
+                reason: "deliverable `${deliverable_id}` binds static composition `${composition_id}`; specify `page_index` instead of `ticks`",
+            })
+        }
+        (.Timed { timeline }, .Tick { ticks }) => {
+            if ticks < 0i64 || ticks >= timeline.duration.as_i64() {
+                fail EditError.Chat(.HostRejected {
+                    reason: "tick ${ticks} out of range for timed composition `${composition_id}` duration [0, ${timeline.duration.as_i64()})",
+                })
+            }
+            let frame = try {
+                zonda.doc.eval_deliverable_at(project, deliverable_id, zonda.time.Ticks.new(ticks))?
+            } catch {
+                e => fail EditError.Chat(.HostRejected { reason: e.message() })
+            }
+            (composition_id, .Frame(frame))
+        }
+        (.Timed { .. }, .Page { .. }) => {
+            fail EditError.Chat(.HostRejected {
+                reason: "deliverable `${deliverable_id}` binds timed composition `${composition_id}`; specify exact `zonda-time` `ticks` instead of `page_index`",
+            })
+        }
+    }
+}
+
+/// The applied Platform Preset's safe-zone rectangles, or `None` when none is applied.
+fn applied_safe_zones(
+    project: zonda.doc.Project,
+    composition_id: str,
+) -> Option<zonda.diagnostics.SafeZoneBounds> fails { EditError } {
+    let preset = try { zonda.presets.read_applied_platform_preset(project, composition_id)? } catch {
+        e => fail EditError.Chat(.HostRejected { reason: e.message() })
+    }
+    let .Some(applied) = preset else { return .None }
+    let zones = applied.safe_zones
+    return .Some(zonda.diagnostics.SafeZoneBounds {
+        action_safe: zonda.diagnostics.NormalizedZoneRect {
+            x: zones.action_safe.x,
+            y: zones.action_safe.y,
+            width: zones.action_safe.width,
+            height: zones.action_safe.height,
+        },
+        title_safe: zonda.diagnostics.NormalizedZoneRect {
+            x: zones.title_safe.x,
+            y: zones.title_safe.y,
+            width: zones.title_safe.width,
+            height: zones.title_safe.height,
+        },
+    })
+}
+
+/// The guide overlay `render_frame` draws when `show_safe_zones` is set.
+fn frame_guides(
+    project: zonda.doc.Project,
+    composition_id: str,
+    show_safe_zones: bool,
+) -> Option<render.GuideOverlayConfig> fails { EditError } {
+    if !show_safe_zones { return .None }
+    let preset = try { zonda.presets.read_applied_platform_preset(project, composition_id)? } catch {
+        e => fail EditError.Chat(.HostRejected { reason: e.message() })
+    }
+    let zones = match preset {
+        .Some(applied) => applied.safe_zones,
+        .None => zonda.presets.SafeZoneGuides.standard_90_80(),
+    }
+    return .Some(render.GuideOverlayConfig.safe_zones(
+        zones.action_safe.as_array(),
+        zones.title_safe.as_array(),
+    ))
+}
+
+fn measure_text_for_diagnostics(
+    fonts: text.ProjectFonts,
+    cache: text.FontCache,
+    content: str,
+    language: str,
+    style: zonda.doc.TextStyle,
+) -> zonda.doc.TextMeasurement needs { text.TextFfi } fails { zonda.proto.ProtoError } {
+    let engine = text.TextEngine.with_project_fonts(fonts, cache)
+    defer engine.close()
+    let res = try { engine.measure_text(content, language, style)? } catch {
+        e => fail zonda.proto.ProtoError.InvalidField {
+            field: "text.measured_size",
+            reason: "Parley text layout measurement failed: ${render.map_text_error(e).message()}",
+        },
+    }
+    res
+}
+
+fn measure_caption_for_diagnostics(
+    fonts: text.ProjectFonts,
+    cache: text.FontCache,
+    caption: zonda.doc.EvaluatedCaptionLayer,
+) -> zonda.doc.TextMeasurement needs { text.TextFfi } fails { zonda.proto.ProtoError } {
+    let engine = text.TextEngine.with_project_fonts(fonts, cache)
+    defer engine.close()
+    let res = try { render.measure_caption_with_engine(mut engine, caption)? } catch {
+        e => fail zonda.proto.ProtoError.InvalidField {
+            field: "caption.measured_size",
+            reason: "Parley caption layout measurement failed: ${e.message()}",
+        },
+    }
+    res
+}
+
+/// `compute_target_layout_diagnostics`: measures every visible text and caption layer with the
+/// Project's fonts and evaluates the deterministic layout diagnostics.
+fn layout_diagnostics(
+    project: zonda.doc.Project,
+    composition_id: str,
+    target: FrameTargetEval,
+    fonts: text.ProjectFonts,
+    cache: text.FontCache,
+) -> zonda.diagnostics.LayoutDiagnosticReport needs { text.TextFfi } fails { EditError } {
+    let config = zonda.diagnostics.LayoutDiagnosticsConfig.default()
+    config.safe_zones = applied_safe_zones(project, composition_id)?
+    let report = try {
+        match target {
+            .Scene(scene) => zonda.diagnostics.evaluate_scene_layout_diagnostics_with_captions(
+                scene,
+                config,
+                { text, language, style => measure_text_for_diagnostics(fonts, cache, text, language, style)? },
+                { caption => measure_caption_for_diagnostics(fonts, cache, caption)? },
+            )?,
+            .Frame(frame) => zonda.diagnostics.evaluate_frame_layout_diagnostics_with_captions(
+                frame,
+                config,
+                { text, language, style => measure_text_for_diagnostics(fonts, cache, text, language, style)? },
+                { caption => measure_caption_for_diagnostics(fonts, cache, caption)? },
+            )?,
+        }
+    } catch {
+        zonda.proto.ProtoError.InvalidField { field, reason } => {
+            if field == "text.measured_size" || field == "caption.measured_size" {
+                fail EditError.Chat(.HostRejected { reason: reason })
+            }
+            fail EditError.Chat(.HostRejected {
+                reason: zonda.proto.ProtoError.InvalidField { field, reason }.message(),
+            })
+        },
+        e => fail EditError.Chat(.HostRejected { reason: e.message() }),
+    }
+    report
+}
+
+fn diagnostics_json(report: zonda.diagnostics.LayoutDiagnosticReport) -> Vec<str> {
+    let out: Vec<str> = []
+    for diagnostic in report.diagnostics {
+        out.push(diagnostic.to_json_str())
+    }
+    out
+}
+
+/// The layout diagnostics report of a Deliverable target, without rendering or touching the QA
+/// cache.
+fn inspect_layout(
+    folder: str,
+    project: zonda.doc.Project,
+    ask: LayoutAsk,
+) -> LayoutReport needs { std.sys.Fs, text.TextFfi } fails { EditError } {
+    let deliverable_id = validated_deliverable_id(ask.deliverable_id)?
+    let (composition_id, target) = evaluate_target(project, deliverable_id, ask.target)?
+    let cache = text.FontCache.new()
+    let fonts = cache.load(folder, project)
+    let report = layout_diagnostics(project, composition_id, target, fonts, cache)?
+    LayoutReport {
+        composition_id,
+        canvas_width: report.canvas_width,
+        canvas_height: report.canvas_height,
+        diagnostics: diagnostics_json(report),
+        truncated: report.truncated,
+        total_count: report.total_count,
+    }
+}
+
+/// `build_snapshot_qa_png_filename`: deterministic cache file name for immutable snapshots.
+fn snapshot_qa_png_filename(
+    snapshot_id: str,
+    payload_sha256: str,
+    deliverable_id: str,
+    target: zonda.acp.RenderFrameTarget,
+    show_safe_zones: bool,
+    fonts: text.ProjectFonts,
+) -> str {
+    let snap_slug = qa_slug(snapshot_id)
+    let deliv_slug = qa_slug(deliverable_id)
+    let tag = target_tag(target)
+    let guides_tag = if show_safe_zones { "safe" } else { "clean" }
+    let material = std.bytes.Bytes.new()
+    material.push_str(snapshot_id)
+    material.push_byte(0u8)
+    material.push_str(payload_sha256)
+    material.push_byte(0u8)
+    material.push_str(deliverable_id)
+    material.push_byte(0u8)
+    material.push_str(tag)
+    material.push_byte(0u8)
+    material.push_str(guides_tag)
+    material.push_byte(0u8)
+    material.push_str(QA_BUNDLED_FACES)
+    for sha256 in fonts.content_hashes() {
+        material.push_byte(0u8)
+        material.push_str(sha256)
+    }
+    let digest = zonda.doc.sha256_bytes(material.view_of())
+    let short = "${digest[0..12]}"
+    "qa-snap-${snap_slug}-${deliv_slug}-${tag}-${guides_tag}-${short}.png"
+}
+
+/// `build_qa_png_filename`: a fresh cache file name for a live render.
+fn qa_png_filename(
+    deliverable_id: str,
+    target: zonda.acp.RenderFrameTarget,
+    show_safe_zones: bool,
+) -> str needs { std.sys.Random, std.sys.Process } fails { EditError } {
+    let slug = qa_slug(deliverable_id)
+    let tag = target_tag(target)
+    let guides_tag = if show_safe_zones { "safe" } else { "clean" }
+    let pid = std.sys.Process.pid()
+    let random = std.sys.Random.bytes(8) ?? fail EditError.Chat(.HostRejected {
+        reason: "cryptographic random generator failed",
+    })
+    "qa-${slug}-${tag}-${guides_tag}-${pid}-${std.enc.hex_str(random)}.png"
+}
+
+/// The PNG bytes at `candidate` when the file is a regular, non-symlink PNG of exactly the expected
+/// size (`load_validated_cached_png`).
+fn validated_cached_png(
+    qa_dir: str,
+    file_name: str,
+    expected_width: u32,
+    expected_height: u32,
+) -> Option<(str, Vec<u8>)> needs { std.sys.Fs } {
+    let candidate = std.path.join(qa_dir, file_name)
+    let verified = (try { zonda.doc.verify_existing_child_within_root(qa_dir, file_name)? }).ok() ?? return .None
+    let .Some(canonical) = verified else { return .None }
+    if canonical != candidate { return .None }
+    let .Some(bytes) = cached_png(candidate, expected_width, expected_height) else { return .None }
+    let .Some(decoded) = (try { render.decode_png_bytes(bytes.view_of())? }).ok() else { return .None }
+    if decoded.width != expected_width || decoded.height != expected_height { return .None }
+    .Some((canonical, bytes))
+}
+
+/// Reads the stored fonts of `project` in `folder`.
+fn load_project_fonts(
+    folder: str,
+    project: zonda.doc.Project,
+) -> (text.ProjectFonts, text.FontCache) needs { std.sys.Fs } {
+    let cache = text.FontCache.new()
+    let fonts = cache.load(folder, project)
+    (fonts, cache)
+}
+
+/// Loads the live Project or the immutable snapshot named by `ask.snapshot_id`.
+fn resolve_project(
+    folder: str,
+    live: zonda.doc.Project,
+    snapshot_id: Option<str>,
+) -> (zonda.doc.Project, Option<(str, str)>) needs { std.sys.Clock, std.sys.Fs } fails { EditError } {
+    let .Some(raw_id) = snapshot_id else { return (live.clone(), .None) }
+    let id = try { zonda.snapshots.validate_snapshot_id(raw_id)? } catch {
+        e => fail EditError.Chat(.HostRejected { reason: zonda.snapshots.error_message(e) })
+    }
+    let loaded = try {
+        zonda.snapshots.load_snapshot(folder, id, zonda.snapshots.ParseLimits.default())?
+    } catch {
+        zonda.snapshots.SnapshotError.SnapshotNotFound { .. } => fail EditError.Chat(
+            .HostNotFound { reason: "snapshot `${id}` not found" },
+        ),
+        e => fail EditError.Snapshot(e),
+    }
+    let project = try {
+        zonda.doc.Project.from_json_bytes(std.bytes.of_str(loaded.project_json))?
+    } catch {
+        e => fail EditError.Chat(.HostRejected { reason: e.message() })
+    }
+    (project, .Some((id.clone(), loaded.metadata.payload_sha256)))
+}
+
+/// Renders one frame of `project`, stores the PNG in the project's QA cache and returns what
+/// `RenderFrameResult` reports.
+fn render_one(
+    folder: str,
+    live_project: zonda.doc.Project,
+    ask: RenderFrameAsk,
+) -> RenderedFrame needs { std.sys.Clock, std.sys.Fs, std.sys.Random, std.sys.Process, std.sys.Stdio, render.Wgpu, render.Memory, render.WgpuCallbacks, text.TextFfi, frames.FramesFfi, std.Unsafe } fails { EditError } {
+    let deliverable_id = validated_deliverable_id(ask.deliverable_id)?
+    let (project, snapshot_key) = resolve_project(folder, live_project, ask.snapshot_id)?
+    let (composition_id, target) = evaluate_target(project, deliverable_id, ask.target)?
+    let guides = frame_guides(project, composition_id, ask.show_safe_zones)?
+    let (expected_width, expected_height) = match target {
+        .Scene(scene) => (scene.output_width, scene.output_height),
+        .Frame(frame) => (frame.output_width, frame.output_height),
+    }
+    let cache_qa_dir = qa_folder(folder)?
+    let (fonts, cache) = load_project_fonts(folder, project)
+    let deterministic_name: Option<str> = match snapshot_key {
+        .Some((snapshot_id, payload_sha256)) => .Some(snapshot_qa_png_filename(
+            snapshot_id,
+            payload_sha256,
+            deliverable_id,
+            ask.target,
+            ask.show_safe_zones,
+            fonts,
+        )),
+        .None => .None,
+    }
+    if deterministic_name is .Some(file_name) {
+        if validated_cached_png(cache_qa_dir, file_name, expected_width, expected_height) is .Some(hit) {
+            let (output_path, png) = hit
+            let report = layout_diagnostics(project, composition_id, target, fonts, cache)?
+            let png_bytes = png.len()
+            let sha256 = zonda.doc.sha256_bytes(png.view_of())
+            let png_base64: Option<str> = if png_bytes <= MAX_INLINE_MCP_PNG_BYTES {
+                .Some(zonda.acp.base64_encode(png.view_of()))
+            } else { .None }
+            return RenderedFrame {
+                composition_id,
+                relative_path: ".zonda/cache/qa/${file_name}",
+                output_path,
+                width: expected_width,
+                height: expected_height,
+                png_bytes: png,
+                sha256,
+                png_base64,
+                diagnostics: diagnostics_json(report),
+            }
+        }
+    }
+    let report = layout_diagnostics(project, composition_id, target, fonts, cache)?
+    let gpu = try { render.OffscreenGpu.new()? } catch {
+        e => fail EditError.Chat(.HostRejected { reason: e.message() })
+    }
+    defer gpu.close()
+    let renderer = render.SceneRenderer.new()
+    defer {
+        renderer.release_gpu()
+        renderer.close_text_engine()
+    }
+    let _ = renderer.set_project_fonts(fonts, cache)
+    let image = match target {
+        .Scene(scene) => {
+            let render_scene = render.EvaluatedScene.from_doc(scene)
+            try { gpu.render_scene_rgba_with_guides(mut renderer, folder, render_scene, guides)? } catch {
+                e => fail EditError.Chat(.HostRejected { reason: e.message() })
+            }
+        }
+        .Frame(frame) => {
+            let _ = renderer.ensure_device(gpu.device_key(), gpu.device())
+            for vlayer in frame.video_layers() {
+                let .Some(media) = project.media.get_view(vlayer.media_id) else {
+                    fail EditError.Chat(.HostNotFound {
+                        reason: "Smart Media `${vlayer.media_id}` not found",
+                    })
+                }
+                let source_path = try { zonda.doc.resolve_smart_media_path(folder, media)? } catch {
+                    e => fail EditError.Chat(.HostRejected { reason: e.message() })
+                }
+                let decoded = try { frames.decode_frame_at(source_path, vlayer.source_time)? } catch {
+                    e => fail EditError.Chat(.HostRejected { reason: e.message() })
+                }
+                let color_space: render.YuvColorSpace = match decoded.color_space {
+                    .Bt709 => .Bt709,
+                    .Bt601 => .Bt601,
+                }
+                let color_range: render.YuvColorRange = match decoded.color_range {
+                    .Limited => .Limited,
+                    .Full => .Full,
+                }
+                let yuv_key = render.yuv_layer_cache_key(vlayer.track_id, vlayer.clip_id)
+                let plane_data = render.Yuv420pPlaneData {
+                    width: decoded.width,
+                    height: decoded.height,
+                    y_plane: decoded.y_plane,
+                    u_plane: decoded.u_plane,
+                    v_plane: decoded.v_plane,
+                    y_stride: decoded.y_stride,
+                    uv_stride: decoded.uv_stride,
+                    color_space,
+                    color_range,
+                }
+                try { renderer.upload_yuv420p(gpu.queue(), yuv_key, plane_data)? } catch {
+                    e => fail EditError.Chat(.HostRejected { reason: e.message() })
+                }
+            }
+            let render_frame = render.EvaluatedFrame.from_doc(frame)
+            try { gpu.render_frame_rgba_with_guides(mut renderer, folder, render_frame, guides)? } catch {
+                e => fail EditError.Chat(.HostRejected { reason: e.message() })
+            }
+        }
+    }
+    let png = try { render.encode_png_rgba8_bytes(image)? } catch {
+        e => fail EditError.Chat(.HostRejected { reason: e.message() })
+    }
+    let file_name = deterministic_name ?? qa_png_filename(deliverable_id, ask.target, ask.show_safe_zones)?
+    let qa_dir = qa_folder(folder)?
+    let written = try { zonda.doc.write_atomic(qa_dir, file_name, png.view_of())? } catch {
+        e => fail EditError.Chat(.HostRejected { reason: e.message() })
+    }
+    let canonical_written = try { std.sys.Fs.resolve(written)? } catch {
+        _ => fail EditError.Chat(.HostRejected { reason: "cannot resolve `${written}`" })
+    }
+    if !is_within(canonical_written, qa_dir) {
+        fail EditError.Chat(.PathTraversal { path: canonical_written })
+    }
+    let sha256 = zonda.doc.sha256_bytes(png.view_of())
+    let png_base64: Option<str> = if png.len() <= MAX_INLINE_MCP_PNG_BYTES {
+        .Some(zonda.acp.base64_encode(png.view_of()))
+    } else { .None }
+    RenderedFrame {
+        composition_id,
+        relative_path: ".zonda/cache/qa/${file_name}",
+        output_path: canonical_written,
+        width: expected_width,
+        height: expected_height,
+        png_bytes: png,
+        sha256,
+        png_base64,
+        diagnostics: diagnostics_json(report),
+    }
+}
+
+/// Answer of `render_frame`: the picture's metadata JSON and its optional inline base64 payload.
+struct FrameToolAnswer {
+    structured: str,
+    image: Option<str> = .None
+}
+
+fn rendered_structured_json(
+    folder: str,
+    deliverable_id: str,
+    ask: RenderFrameAsk,
+    rendered: RenderedFrame,
+) -> str {
+    let diagnostics = std.text.join(rendered.diagnostics, ",")
+    "{\"composition_id\":${quoted(rendered.composition_id)},\"deliverable_id\":${quoted(deliverable_id)},\"diagnostics\":[${diagnostics}],\"height\":${rendered.height},\"inline_image_omitted\":${bool_text(rendered.png_base64 is .None)},\"mime_type\":\"image/png\",\"output_path\":${quoted(rendered.output_path)},\"png_bytes\":${rendered.png_bytes.len()},\"project_dir\":${quoted(folder)},\"relative_path\":${quoted(rendered.relative_path)},\"sha256\":${quoted(rendered.sha256)},\"show_safe_zones\":${bool_text(ask.show_safe_zones)},\"target\":${ask.target.encode_json()},\"width\":${rendered.width}}"
+}
+
+/// `mcp_tool_render_frame_ok`'s structured content and image content block as text.
+pub fn render_frame_tool_answer(
+    folder: str,
+    project: zonda.doc.Project,
+    ask: RenderFrameAsk,
+) -> FrameToolAnswer needs { std.sys.Clock, std.sys.Fs, std.sys.Random, std.sys.Process, std.sys.Stdio, render.Wgpu, render.Memory, render.WgpuCallbacks, text.TextFfi, frames.FramesFfi, std.Unsafe } fails { EditError } {
+    let resolved = validated_deliverable_id(ask.deliverable_id)?
+    let rendered = render_one(folder, project, RenderFrameAsk {
+        deliverable_id: resolved.clone(),
+        target: ask.target,
+        show_safe_zones: ask.show_safe_zones,
+        snapshot_id: ask.snapshot_id.clone(),
+        project_dir: ask.project_dir.clone(),
+    })?
+    let image = rendered.png_base64.clone()
+    FrameToolAnswer {
+        structured: rendered_structured_json(folder, resolved, ask, rendered),
+        image,
+    }
+}
+
+/// Runs `render_frame` and builds the HTTP `RenderFrameResult` JSON.
+pub fn render_frame_http_answer(
+    folder: str,
+    project: zonda.doc.Project,
+    ask: RenderFrameAsk,
+) -> zonda.acp.RenderFrameResult needs { std.sys.Clock, std.sys.Fs, std.sys.Random, std.sys.Process, std.sys.Stdio, render.Wgpu, render.Memory, render.WgpuCallbacks, text.TextFfi, frames.FramesFfi, std.Unsafe } fails { EditError } {
+    let deliverable_id = validated_deliverable_id(ask.deliverable_id)?
+    let rendered = render_one(folder, project, RenderFrameAsk {
+        deliverable_id: deliverable_id.clone(),
+        target: ask.target,
+        show_safe_zones: ask.show_safe_zones,
+        snapshot_id: ask.snapshot_id.clone(),
+        project_dir: ask.project_dir.clone(),
+    })?
+    zonda.acp.RenderFrameResult {
+        project_dir: folder.clone(),
+        deliverable_id,
+        composition_id: rendered.composition_id,
+        target: ask.target,
+        show_safe_zones: ask.show_safe_zones,
+        width: rendered.width,
+        height: rendered.height,
+        relative_path: rendered.relative_path,
+        output_path: rendered.output_path,
+        mime_type: "image/png",
+        png_bytes: rendered.png_bytes.len(),
+        sha256: rendered.sha256,
+        png_base64: rendered.png_base64,
+        diagnostics: rendered.diagnostics,
+    }
+}
+
+/// Runs `inspect_layout_diagnostics` and builds `InspectLayoutDiagnosticsResult` JSON.
+pub fn inspect_layout_answer(
+    folder: str,
+    project: zonda.doc.Project,
+    ask: LayoutAsk,
+) -> (str, str) needs { std.sys.Fs, text.TextFfi } fails { EditError } {
+    let deliverable_id = validated_deliverable_id(ask.deliverable_id)?
+    let report = inspect_layout(folder, project, LayoutAsk {
+        deliverable_id: deliverable_id.clone(),
+        target: ask.target,
+    })?
+    let diagnostics = std.text.join(report.diagnostics, ",")
+    let structured = "{\"composition_id\":${quoted(report.composition_id)},\"deliverable_id\":${quoted(deliverable_id)},\"diagnostics\":[${diagnostics}],\"height\":${report.canvas_height},\"project_dir\":${quoted(folder)},\"target\":${ask.target.encode_json()},\"total_count\":${report.total_count},\"truncated\":${bool_text(report.truncated)},\"width\":${report.canvas_width}}"
+    (structured, report.composition_id)
+}
+
+/// Parses the strict `RenderFrameHttpRequest` body (`POST /v1/projects/render-frame`).
+fn decode_render_frame_http(body: [u8]) -> RenderFrameAsk fails { EditError } {
+    let text = bounded_text(body)?
+    let fields = try {
+        raw_fields(
+            text,
+            ["project_dir", "deliverable_id", "target", "show_safe_zones", "snapshot_id"],
+            ["project_dir", "deliverable_id", "target"],
+        )?
+    } catch { e => fail bad_json(e) }
+    let project_dir = try { serde_text(fields.get_cloned("project_dir") ?? "")? } catch { e => fail bad_json(e) }
+    let deliverable_id = try { serde_text(fields.get_cloned("deliverable_id") ?? "")? } catch { e => fail bad_json(e) }
+    let show_safe_zones = match fields.get_cloned("show_safe_zones") {
+        .None => false,
+        .Some(raw) if raw == "true" => true,
+        .Some(raw) if raw == "false" => false,
+        .Some(_) => fail EditError.Refused {
+            status: 400,
+            message: "malformed JSON payload: invalid type for `show_safe_zones`, expected a boolean",
+        },
+    }
+    let snapshot_id: Option<str> = match fields.get_cloned("snapshot_id") {
+        .None => .None,
+        .Some(raw) if raw == "null" => .None,
+        .Some(raw) => .Some(try { serde_text(raw)? } catch { e => fail bad_json(e) }),
+    }
+    let target_raw = fields.get_cloned("target") ?? "null"
+    let target = decode_http_target(target_raw)?
+    RenderFrameAsk {
+        deliverable_id: deliverable_id,
+        target,
+        show_safe_zones,
+        snapshot_id,
+        project_dir,
+    }
+}
+
+fn decode_http_target(raw: str) -> zonda.acp.RenderFrameTarget fails { EditError } {
+    let fields = try {
+        raw_fields(raw, ["kind", "page_index", "ticks"], ["kind"])?
+    } catch {
+        e => {
+            let probe = zonda.doc.JsonReader.new(raw)
+            if probe.peek() is .Some('{') { fail bad_json(e) }
+            fail EditError.Refused {
+                status: 400,
+                message: "malformed JSON payload: invalid type for `target`, expected a map",
+            }
+        }
+    }
+
+    let .Some(kind_raw) = fields.get_cloned("kind") else {
+        fail EditError.Refused {
+            status: 400,
+            message: "malformed JSON payload: missing field `kind`",
+        }
+    }
+    let kind = try { serde_text(kind_raw)? } catch { e => fail bad_json(e) }
+    match kind {
+        "page" => {
+            for key in zonda.doc.sorted_keys(fields) {
+                if key != "kind" && key != "page_index" {
+                    fail EditError.Refused {
+                        status: 400,
+                        message: "malformed JSON payload: unknown field `${key}`",
+                    }
+                }
+            }
+            let .Some(index_raw) = fields.get_view("page_index") else {
+                fail EditError.Refused {
+                    status: 400,
+                    message: "malformed JSON payload: missing field `page_index`",
+                }
+            }
+            let index = parse_json_u64(index_raw)?
+            return .Page { page_index: index }
+        }
+        "tick" => {
+            for key in zonda.doc.sorted_keys(fields) {
+                if key != "kind" && key != "ticks" {
+                    fail EditError.Refused {
+                        status: 400,
+                        message: "malformed JSON payload: unknown field `${key}`",
+                    }
+                }
+            }
+            let .Some(ticks_raw) = fields.get_view("ticks") else {
+                fail EditError.Refused {
+                    status: 400,
+                    message: "malformed JSON payload: missing field `ticks`",
+                }
+            }
+            let ticks = parse_json_i64(ticks_raw)?
+            return .Tick { ticks }
+        }
+        other => fail EditError.Refused {
+            status: 400,
+            message: "malformed JSON payload: unknown variant `${other}`, expected `page` or `tick`",
+        },
+    }
+}
+
+fn parse_json_u64(raw: str) -> u64 fails { EditError } {
+    let r = zonda.doc.JsonReader.new(raw)
+    let value = try { r.read_u64()? } catch {
+        _ => fail EditError.Refused {
+            status: 400,
+            message: "malformed JSON payload: invalid type for `page_index`, expected usize",
+        }
+    }
+    value
+}
+
+fn parse_json_i64(raw: str) -> i64 fails { EditError } {
+    let r = zonda.doc.JsonReader.new(raw)
+    let value = try { r.read_i64()? } catch {
+        _ => fail EditError.Refused {
+            status: 400,
+            message: "malformed JSON payload: invalid type for `ticks`, expected i64",
+        }
+    }
+    value
+}

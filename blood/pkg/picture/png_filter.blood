@@ -1,0 +1,87 @@
+/// Adaptive PNG scanline filtering matching the `png` crate's `Filter::Adaptive`
+/// (`sum_buffer` metric, Up/Sub/Avg/Paeth candidate order and tie-breaking).
+namespace zonda.picture
+
+priv fn png_abs_signed_byte(b: u8) -> u64 {
+    if b < 128u8 { b.to_u64() } else { 256u64 - b.to_u64() }
+}
+
+priv fn png_paeth(a: u8, b: u8, c: u8) -> u8 {
+    let pa: u8 = if b >= c { b - c } else { c - b }
+    let pb: u8 = if a >= c { a - c } else { c - a }
+    let pc: u8 = if (a < c) == (c < b) {
+        if pa >= pb { pa - pb } else { pb - pa }
+    } else {
+        255u8
+    }
+    if pa <= pb && pa <= pc {
+        a
+    } else if pb <= pc {
+        b
+    } else {
+        c
+    }
+}
+
+priv fn png_filter_byte(kind: u8, cur: u8, left: u8, up: u8, diag: u8) -> u8 {
+    if kind == 1u8 {
+        cur.wrapping_sub(left)
+    } else if kind == 2u8 {
+        cur.wrapping_sub(up)
+    } else if kind == 3u8 {
+        let avg = (left & up) + ((left ^ up) >> 1u8)
+        cur.wrapping_sub(avg)
+    } else if kind == 4u8 {
+        cur.wrapping_sub(png_paeth(left, up, diag))
+    } else {
+        cur
+    }
+}
+
+/// Returns filtered RGBA8 scanlines (one filter byte plus row bytes per row), matching the
+/// `png` crate's adaptive filter choice and filtered bytes bit-for-bit.
+fn png_filter_rgba8_scanlines(pixels: [u8], width: u64, height: u64) -> Vec<u8> {
+    let row = width * 4u64
+    let out: Vec<u8> = Vec.with_capacity((row + 1u64) * height)
+    let y: u64 = 0u64
+    while y < height {
+        let row_start = y * row
+        let prev_start = if y == 0u64 { 0u64 } else { row_start - row }
+        let has_up = y != 0u64
+        let min_cost: u64 = std.u64.MAX
+        let best: u8 = 0u8
+        let fi: u64 = 0u64
+        while fi < 4u64 {
+            let kind: u8 = if fi == 0u64 { 2u8 } else if fi == 1u64 { 1u8 } else if fi == 2u64 { 3u8 } else { 4u8 }
+            let cost: u64 = 0u64
+            let i: u64 = 0u64
+            while i < row {
+                let cur = pixels[row_start + i]
+                let left = if i >= 4u64 { pixels[row_start + i - 4u64] } else { 0u8 }
+                let up = if has_up { pixels[prev_start + i] } else { 0u8 }
+                let diag = if has_up && i >= 4u64 { pixels[prev_start + i - 4u64] } else { 0u8 }
+                let fb = png_filter_byte(kind, cur, left, up, diag)
+                cost += png_abs_signed_byte(fb)
+                i += 1u64
+            }
+            if cost <= min_cost {
+                min_cost = cost
+                best = kind
+                if cost == 0u64 { break }
+            }
+            fi += 1u64
+        }
+        out.push(best)
+        let i: u64 = 0u64
+        while i < row {
+            let cur = pixels[row_start + i]
+            let left = if i >= 4u64 { pixels[row_start + i - 4u64] } else { 0u8 }
+            let up = if has_up { pixels[prev_start + i] } else { 0u8 }
+            let diag = if has_up && i >= 4u64 { pixels[prev_start + i - 4u64] } else { 0u8 }
+            out.push(png_filter_byte(best, cur, left, up, diag))
+            i += 1u64
+        }
+        y += 1u64
+    }
+    out
+}

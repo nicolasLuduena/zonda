@@ -49,8 +49,12 @@ fn work_edits(
     skills_state_lock: view std.sync.Shared<std.sync.Mutex<u8>>,
     rust: RustSide,
     plugin_cache: view std.sync.Shared<std.sync.Mutex<PluginCache>>,
+    chats: std.sync.Mutex<Chats>,
     waker: std.sys.Waker,
-) needs { media_import.MediaImportFfi, text.TextFfi, std.sys.Clock, std.sys.Env, std.sys.Fs, std.sys.Net, std.sys.Poll, std.sys.Process, std.sys.Random } {
+) needs {
+    std.sys.Clock, std.sys.Env, std.sys.Fs, std.sys.Net, std.sys.Poll, std.sys.Process, std.sys.Random, std.sys.Stdio,
+    media_import.MediaImportFfi, render.Wgpu, render.Memory, render.WgpuCallbacks, text.TextFfi, frames.FramesFfi, std.Unsafe
+} {
     loop {
         let job = jobs.recv() ?? return
         let EditJob { project, session, work } = move job
@@ -58,7 +62,14 @@ fn work_edits(
         let result = match move work {
             .Answer { who, turn, request, facts, check, tool } => {
                 let answered = match tool {
-                    .Some(call) => try desk.use_tool(call, check, facts, plugin_cache),
+                    .Some(call) => {
+                        let rooms = ChatDesk { chats, done, waker, rust: rust.clone(), port: 0, guard: "" }
+                        let chat_turn = if call.room != 0 && call.work.edits() { rooms.note_before(call.room, project, false) } else { "" }
+                        let used = try desk.use_tool(call, check, facts, registry_lock, plugin_cache, chats)
+                        // Before the agent hears of it, so that the turn cannot end first.
+                        if chat_turn != "" { rooms.note_changes(call.room, project, chat_turn) }
+                        move used
+                    }
                     // It keeps the project while the program that listens to the audio runs.
                     .None if request.path == TRANSCRIBE_PATH => try transcribe_request(mut desk, request.body.view_of(), facts, check),
                     .None => try desk.answer(request, facts, check, registry_lock, skills_state_lock, plugin_cache),
@@ -146,7 +157,10 @@ fn Desk.answer(
     registry_lock: view std.sync.Shared<std.sync.Mutex<u8>>,
     skills_state_lock: view std.sync.Shared<std.sync.Mutex<u8>>,
     plugin_cache: view std.sync.Shared<std.sync.Mutex<PluginCache>>,
-) -> (Reply, Option<Change>) needs { media_import.MediaImportFfi, text.TextFfi, std.sys.Clock, std.sys.Fs, std.sys.Net, std.sys.Poll } fails { EditError } {
+) -> (Reply, Option<Change>) needs {
+    std.sys.Clock, std.sys.Fs, std.sys.Net, std.sys.Poll, std.sys.Process, std.sys.Random, std.sys.Stdio,
+    media_import.MediaImportFfi, render.Wgpu, render.Memory, render.WgpuCallbacks, text.TextFfi, frames.FramesFfi, std.Unsafe
+} fails { EditError } {
     let body = request.body.view_of()
     match request.path {
         "/v1/projects/new" => (new_project(body, facts, registry_lock, d.rust)?, .None),
@@ -209,6 +223,13 @@ fn Desk.answer(
             let asked = read_edit_body(body, ["project_dir", "snapshot_id"], [])?
             d.open(asked.text("project_dir"), check)?
             d.change(.Restore { id: asked.text("snapshot_id") })?
+        }
+        "/v1/projects/render-frame" => {
+            let ask = decode_render_frame_http(body)?
+            d.open(ask.project_dir, check)?
+            let .Some(s) = d.session else { fail not_open() }
+            let result = render_frame_http_answer(d.project, s.store.project(), ask)?
+            (Reply { status: 200, body: result.encode_json() }, .None)
         }
         "/v1/chats/undo-turn" => {
             let asked = read_edit_body(body, ["project_dir", "thread_id", "turn_id"], [])?

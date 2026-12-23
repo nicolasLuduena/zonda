@@ -1,0 +1,108 @@
+/// What a task that works on chats has at hand, and the few things all of them do.
+namespace zondad
+
+struct ChatDesk {
+    chats: view std.sync.Mutex<Chats>,
+    done: view std.sync.Channel<Done>,
+    waker: view std.sys.Waker,
+    rust: RustSide,
+    /// Our own port, where agents find Zonda's tools.
+    port: u16,
+    /// This program's file, or `""` to start agents without a guard (`guard.blood`).
+    guard: str,
+}
+
+/// Stands for no client. Every other number may be one, 0 too.
+const NO_CLIENT: u64 = 0xffff_ffff_ffff_ffff
+
+/// One chat, by the room it had when its work began.
+struct RoomKey { id: u64, project: str, thread: str }
+
+/// How often a task looks again whether what it waits for has happened.
+const LOOK_AGAIN_MS: i64 = 5
+
+fn ChatDesk.report(d: ChatDesk, move done: Done) {
+    let _ = d.done.send(move done)
+    d.waker.wake()
+}
+
+/// Answers client `who`, without any secret this daemon has ever seen.
+fn ChatDesk.answer(d: ChatDesk, who: u64, path: str, reply: Reply) {
+    if who == NO_CLIENT { return }
+    let clean = scrub_chat_http_body(path, std.bytes.of_str(reply.body), d.secrets())
+    d.report(.Answered { who, reply: Reply { status: reply.status, body: std.text.from_utf8_lossy(clean) } })
+}
+
+fn ChatDesk.refuse(d: ChatDesk, who: u64, path: str, error: zonda.acp.AcpError) {
+    d.answer(who, path, acp_error_reply(scrub_acp_error_secrets(error, d.secrets())))
+}
+
+/// Sends an event to everyone who follows the project.
+fn ChatDesk.show(d: ChatDesk, project: str, event: str) { d.report(.ChatEvent { project: project.clone(), event: event.clone() }) }
+
+/// Sends events of a turn.
+fn ChatDesk.show_all(d: ChatDesk, key: RoomKey, turn_id: str, events: Vec<NumberedEvent>) {
+    for e in events { d.show(key.project, std.text.from_utf8_lossy(encode_ws_agent_event(key.project, key.thread, turn_id, e.sequence, e.event))) }
+}
+
+fn ChatDesk.secrets(d: ChatDesk) -> Vec<str> { d.chats.with { mut c => c.secrets.clone() } }
+
+/// Takes in the secrets that are in the user's store now. A store that cannot be read leaves
+/// those that are known.
+fn ChatDesk.read_secrets(d: ChatDesk, config_dir: Option<str>) needs { std.sys.Fs } {
+    if resolve_user_secrets_checked(config_dir) is .Loaded { secrets } { d.chats.with { mut c => c.learn(secrets) } }
+}
+
+/// Waits until nobody else reads and writes the chat's file, and keeps it until [[ChatDesk.let_go]].
+/// What a chat file says and what is in memory only make sense together.
+fn ChatDesk.hold_file(d: ChatDesk, project: str, thread: str) needs { std.sys.Clock } {
+    let name = file_name(project, thread)
+    loop {
+        let mine = d.chats.with { mut c => if c.files.contains(name) { false } else { c.files.push(name.clone()); true } }
+        if mine { return }
+        std.sys.Clock.sleep(std.time.millis(LOOK_AGAIN_MS))
+    }
+}
+
+fn ChatDesk.let_go(d: ChatDesk, project: str, thread: str) {
+    let name = file_name(project, thread)
+    d.chats.with { mut c => c.files = [f.clone() for f in c.files if f != name] }
+}
+
+fn file_name(project: str, thread: str) -> str { "${project}\u{0000}${thread}" }
+
+/// Lets the next request into the room, and answers the client that still waits with `error`.
+fn ChatDesk.leave(d: ChatDesk, id: u64) -> u64 { d.chats.with { mut c => c.leave(id) } }
+
+/// The chat as it is now: what is in its file, a turn that could not be saved, and the live turn
+/// as clients have seen it with the sequence of its last event. Turns that a dead daemon left
+/// running are ended, in the file too.
+fn ChatDesk.read_chat(d: ChatDesk, project: str, thread: str) -> (zonda.chats.ChatThread, Option<u64>) needs { std.sys.Clock, std.sys.Fs, std.sys.Stdio } fails { zonda.acp.AcpError } {
+    let _ = zonda.chats.validate_thread_id(thread)?
+    let store = zonda.chats.ChatStore.new(project)?
+    d.hold_file(project, thread)
+    defer { d.let_go(project, thread) }
+    d.read_held_chat(store, project, thread)?
+}
+
+/// [[ChatDesk.read_chat]] for someone who holds the file. The file and the live turn may be older
+/// than a secret, so both are cleaned here with those known now.
+fn ChatDesk.read_held_chat(d: ChatDesk, store: zonda.chats.ChatStore, project: str, thread: str) -> (zonda.chats.ChatThread, Option<u64>) needs { std.sys.Fs, std.sys.Stdio } fails { zonda.acp.AcpError } {
+    let chat = store.load_thread(thread)?
+    let (unsaved, live) = d.chats.with { mut c => c.in_memory(project, thread) }
+    if unsaved is .Some(turn) {
+        let still = turn.save_into(store, mut chat)
+        d.chats.with { mut c => c.keep_unsaved(project, thread, still.clone()) }
+    }
+    let running: Option<str> = .None
+    if live is .Some((turn, _)) { running = .Some(turn.turn_id.clone()) }
+    let ended = end_abandoned_turns(mut chat, running)
+    let secrets = d.secrets()
+    let clean = clean_thread(chat, secrets)
+    if !ended.is_empty() { save_reconciled(store, clean, ended) }
+    if live is .Some((turn, sequence)) {
+        upsert_turn(mut clean, clean_turn(turn, secrets, true))
+        return (clean, .Some(sequence))
+    }
+    (clean, .None)
+}
