@@ -11,7 +11,7 @@
 ///   timeline --close-after N         a window that closes after N refreshes
 ///   timeline --bench 600             off-screen at 120 Hz: what a refresh costs
 ///   timeline --selftest              off-screen: keys and pointer, checked
-///   timeline --record out.bgra       off-screen: a minute's tour as raw 60 Hz frames
+///   timeline --record | ffmpeg -f rawvideo -pix_fmt bgra -s 1280x800 -r 60 -i - out.mp4
 namespace timeline
 
 const REFRESH_NS: u64 = 8333333
@@ -35,14 +35,14 @@ struct Options {
     refreshes: u64 = 0
     bench: u64 = 0
     selftest: bool = false
-    record: str = ""
+    record: bool = false
 }
 
-fn Options.offscreen(o: Options) -> bool { o.shot != "" || o.bench > 0 || o.selftest || o.record != "" }
+fn Options.offscreen(o: Options) -> bool { o.shot != "" || o.bench > 0 || o.selftest || o.record }
 
 fn number(i: u64) -> Option<u64> needs { std.sys.Env } {
     let .Some(arg) = std.sys.Env.arg(i) else { return .None }
-    try { Option<u64>.Some(arg.parse_u64()?) } catch { _ => .None }
+    try { Option<u64>.Some(arg.parse_u64()?) } catch { std.Malformed { .. } => .None, std.Overflow { .. } => .None }
 }
 
 fn parse() -> Option<Options> needs { std.sys.Env } {
@@ -51,10 +51,10 @@ fn parse() -> Option<Options> needs { std.sys.Env } {
     while std.sys.Env.arg(i) is .Some(arg) {
         i += 1
         if arg == "--play" { o.play = true; continue }
+        if arg == "--record" { o.record = true; continue }
         if arg == "--selftest" { o.selftest = true; continue }
         if arg == "--message" { o.message = std.sys.Env.arg(i)? }
         else if arg == "--shot" { o.shot = std.sys.Env.arg(i)? }
-        else if arg == "--record" { o.record = std.sys.Env.arg(i)? }
         else if arg == "--clips" { o.clips = number(i)? }
         else if arg == "--missing" { o.missing = number(i)? }
         else if arg == "--scale" { o.double = number(i)? == 2 }
@@ -72,7 +72,8 @@ fn parse() -> Option<Options> needs { std.sys.Env } {
     .Some(o)
 }
 
-fn say(line: str) needs { std.sys.Stdio } { try { std.sys.Stdio.write_out("${line}\n")? } catch { std.sys.IoError { .. } => {} } }
+/// To standard output, or to standard error when that is closed.
+fn say(line: str) needs { std.sys.Stdio } { try { std.sys.Stdio.write_out("${line}\n")? } catch { std.sys.IoError { .. } => std.sys.Stdio.eprintln(line) } }
 
 /// The modifiers held down. Linux reports a wheel without them, so they are added here; and a held
 /// Space would otherwise start and stop playback over and over.
@@ -183,9 +184,9 @@ fn Stage.refresh(mut s: Stage, now_ns: u64) -> Cost needs { ui.WindowHost } {
 }
 
 pub fn main() -> u8 {
-    provide { ui.WindowHost, Sleep, std.sys.SystemEnv, std.sys.SystemStdio, std.sys.SystemFs } {
+    provide { ui.WindowHost, Sleep, std.sys.SystemEnv, std.sys.SystemStdio } {
         let .Some(o) = parse() else {
-            std.sys.Stdio.eprintln("usage: timeline [--clips N] [--missing N] [--rate NUM DEN] [--message TEXT] [--size W H] [--scale 2] [--at MS] [--zoom N] [--select N] [--play] [--shot out.png | --bench N | --selftest | --record out.bgra]")
+            std.sys.Stdio.eprintln("usage: timeline [--clips N] [--missing N] [--rate NUM DEN] [--message TEXT] [--size W H] [--scale 2] [--at MS] [--zoom N] [--select N] [--play] [--shot out.png | --bench N | --selftest | --record]")
             return 2
         }
         let .Some(s) = Stage.open(o) else {
@@ -198,9 +199,9 @@ pub fn main() -> u8 {
     }
 }
 
-fn Stage.run(mut s: Stage, o: Options) -> bool needs { ui.WindowHost, Sleep, std.sys.Stdio, std.sys.Fs } {
+fn Stage.run(mut s: Stage, o: Options) -> bool needs { ui.WindowHost, Sleep, std.sys.Stdio } {
     if o.selftest { return selftest(mut s) }
-    if o.record != "" { return record(mut s, o.record) }
+    if o.record { return record(mut s) }
     if o.bench > 0 { return bench(mut s, o.bench) }
     if o.shot != "" {
         let now = s.demo.from_ns
