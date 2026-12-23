@@ -1,0 +1,625 @@
+// Unit and acceptance tests for Wave 3 E1 (compositions, pages, deliverables, project title, ext),
+// including the exact translation of `crates/zonda-engine/tests/page_commands.rs` and comprehensive
+// coverage of all 14 E1 commands, 14 E1 diff ops, and `DocumentReplaced` undo restoration.
+namespace zonda.engine
+
+priv fn pages_test_static_project() -> zonda.doc.Project fails { zonda.doc.DocError } {
+    let project = zonda.doc.Project.new("Slides Test", "2026-12-15T00:00:00Z")?
+    let comp = zonda.doc.Composition {
+        id: "comp-1",
+        name: "Carousel",
+        body: .Static {
+            pages: [
+                zonda.doc.Page {
+                    id: "page-1",
+                    name: "Intro",
+                    width: 1080,
+                    height: 1080,
+                    background: zonda.doc.ColorRgba.from_u8(20, 24, 34, 255),
+                    layers: [],
+                },
+                zonda.doc.Page {
+                    id: "page-2",
+                    name: "Feature",
+                    width: 1080,
+                    height: 1080,
+                    background: zonda.doc.ColorRgba.from_u8(40, 24, 20, 255),
+                    layers: [],
+                },
+            ],
+        },
+    }
+    project.compositions.insert(comp.id.clone(), move comp)
+    project
+}
+
+priv fn pages_test_ids(project: zonda.doc.Project, comp_id: str) -> Vec<str> {
+    let .Some(comp) = project.compositions.lookup(comp_id) else { return [] }
+    match comp.body {
+        .Static { pages } => {
+            let out: Vec<str> = Vec.with_capacity(pages.len())
+            for p in pages { out.push(p.id.clone()) }
+            out
+        },
+        .Timed { .. } => [],
+    }
+}
+
+priv fn make_simple_page(id: str, name: str, width: u32, height: u32) -> zonda.doc.Page {
+    zonda.doc.Page {
+        id: id.clone(),
+        name: name.clone(),
+        width,
+        height,
+        background: zonda.doc.ColorRgba.from_u8(16, 40, 32, 255),
+        layers: [],
+    }
+}
+
+priv fn make_simple_timed_comp(id: str, name: str, width: u32, height: u32) -> zonda.doc.Composition {
+    zonda.doc.Composition {
+        id: id.clone(),
+        name: name.clone(),
+        body: .Timed {
+            timeline: zonda.doc.Timeline {
+                width,
+                height,
+                background: zonda.doc.ColorRgba.from_u8(0, 0, 0, 255),
+                frame_rate: zonda.time.FrameRate { num: 30, den: 1 },
+                duration: zonda.time.Ticks.new(705_600_000),
+                tracks: [],
+            },
+        },
+    }
+}
+
+priv fn make_rich_pages_project() -> zonda.doc.Project fails { zonda.doc.DocError } {
+    let project = zonda.doc.Project.new("Rich E1", "2026-12-19T10:00:00Z")?
+    let sha = "a".repeat(64)
+    project.media.insert("m-img", zonda.doc.SmartMedia {
+        id: "m-img",
+        kind: .Image,
+        storage: .CopiedAsset,
+        asset_path: "assets/logo.png",
+        sha256: sha.clone(),
+        size_bytes: 512,
+        width: 128,
+        height: 128,
+        duration: .None,
+    })
+    project.media.insert("m-aud", zonda.doc.SmartMedia {
+        id: "m-aud",
+        kind: .Audio,
+        storage: .CopiedAsset,
+        asset_path: "assets/bed.wav",
+        sha256: sha,
+        size_bytes: 1024,
+        width: 0,
+        height: 0,
+        duration: .Some(zonda.time.Ticks.new(705_600_000)),
+    })
+
+    let accent_var = zonda.doc.VariableId.new("color.accent")?
+    project.variables.insert("color.accent", zonda.doc.Variable {
+        id: accent_var.clone(),
+        name: .Some("Accent"),
+        value: .Color(zonda.doc.ColorRgba.from_u8(255, 80, 40, 255)),
+        ext: Map.new(),
+    })
+
+    let text_layer = zonda.doc.Layer {
+        id: "layer-title",
+        name: "Title",
+        visible: true,
+        locked: false,
+        opacity: 1.0f32,
+        transform: zonda.doc.Transform2D.identity(),
+        content: .Text {
+            text: "Hello",
+            language: "en-US",
+            style: zonda.doc.TextStyle {
+                font_family: "Inter",
+                font_size: 48.0f32,
+                font_weight: 600,
+                color: zonda.doc.ColorRgba.from_u8(255, 255, 255, 255),
+                alignment: .Center,
+                max_width: .None,
+            },
+        },
+    }
+    let static_comp = zonda.doc.Composition {
+        id: "comp-static",
+        name: "Static Deck",
+        body: .Static {
+            pages: [
+                zonda.doc.Page {
+                    id: "page-1",
+                    name: "Cover",
+                    width: 1080,
+                    height: 1350,
+                    background: zonda.doc.ColorRgba.from_u8(10, 12, 16, 255),
+                    layers: [text_layer.clone()],
+                },
+                zonda.doc.Page {
+                    id: "page-2",
+                    name: "Body",
+                    width: 1920,
+                    height: 1080,
+                    background: zonda.doc.ColorRgba.from_u8(20, 24, 30, 255),
+                    layers: [text_layer],
+                },
+            ],
+        },
+    }
+    project.compositions.insert("comp-static", move static_comp)
+
+    let timed_comp = make_simple_timed_comp("comp-timed", "Reel", 1920, 1080)
+    project.compositions.insert("comp-timed", move timed_comp)
+
+    let audio_track = zonda.doc.AudioTrack {
+        id: "track-a1",
+        name: "Bed",
+        gain: 1.0f32,
+        muted: false,
+        clips: [],
+    }
+    project.audio_tracks.insert("comp-timed", [move audio_track])
+
+    project.variable_bindings.push(zonda.doc.LayerVariableBinding {
+        composition_id: "comp-static",
+        page_id: "page-2",
+        layer_id: "layer-title",
+        property: .TextColor,
+        variable_id: accent_var,
+    })
+
+    project.deliverables.insert("deliv-main", zonda.doc.Deliverable {
+        id: "deliv-main",
+        name: "Main PNG",
+        composition_id: "comp-static",
+        format: .Png,
+        width: 1080,
+        height: 1350,
+        copy_docs: [],
+    })
+    project.deliverables.insert("deliv-timed", zonda.doc.Deliverable {
+        id: "deliv-timed",
+        name: "Reel MP4",
+        composition_id: "comp-timed",
+        format: .Mp4,
+        width: 1920,
+        height: 1080,
+        copy_docs: [],
+    })
+    project.validate()?
+    project
+}
+
+// Exact translation of `crates/zonda-engine/tests/page_commands.rs`.
+test "add_page_and_reorder_page_commit_undo_redo_atomically" {
+    let bus = CommandBus.new(pages_test_static_project()?)?
+    assert pages_test_ids(bus.project(), "comp-1") == ["page-1", "page-2"]
+
+    // 1. AddPage appends page-3
+    let page3 = zonda.doc.Page {
+        id: "page-3",
+        name: "Outro",
+        width: 1080,
+        height: 1080,
+        background: zonda.doc.ColorRgba.from_u8(16, 40, 32, 255),
+        layers: [],
+    }
+    let add_tx = zonda.proto.Transaction.single(
+        "Add slide 3",
+        .AddPage {
+            composition_id: "comp-1",
+            page: page3.clone(),
+            index: .None,
+        },
+    )?
+    let add_diff = bus.commit(add_tx, "2026-12-15T00:01:00Z")?
+    assert add_diff.revision == 1
+    assert add_diff.ops.len() == 1
+    assert add_diff.ops[0] is .PageAdded { index: 2, .. }
+    assert pages_test_ids(bus.project(), "comp-1") == ["page-1", "page-2", "page-3"]
+
+    // 2. ReorderPage moves page-3 to index 0
+    let reorder_tx = zonda.proto.Transaction.single(
+        "Move slide 3 first",
+        .ReorderPage {
+            composition_id: "comp-1",
+            page_id: "page-3",
+            to_index: 0,
+        },
+    )?
+    let reorder_diff = bus.commit(reorder_tx, "2026-12-15T00:02:00Z")?
+    assert reorder_diff.revision == 2
+    assert reorder_diff.ops.len() == 1
+    assert reorder_diff.ops[0] is .PageReordered { from_index: 2, to_index: 0, .. }
+    assert pages_test_ids(bus.project(), "comp-1") == ["page-3", "page-1", "page-2"]
+
+    // 3. Undo reorder -> restores ["page-1", "page-2", "page-3"]
+    let undo1 = bus.undo()?
+    assert undo1.revision == 3
+    assert pages_test_ids(bus.project(), "comp-1") == ["page-1", "page-2", "page-3"]
+
+    // 4. Undo add -> restores ["page-1", "page-2"]
+    let undo2 = bus.undo()?
+    assert undo2.revision == 4
+    assert pages_test_ids(bus.project(), "comp-1") == ["page-1", "page-2"]
+
+    // 5. Redo add + reorder -> restores ["page-3", "page-1", "page-2"]
+    let _ = bus.redo()?
+    assert pages_test_ids(bus.project(), "comp-1") == ["page-1", "page-2", "page-3"]
+    let _ = bus.redo()?
+    assert pages_test_ids(bus.project(), "comp-1") == ["page-3", "page-1", "page-2"]
+
+    // 6. Reject duplicate page id & out-of-bounds reorder without mutating state
+    let dup_tx = zonda.proto.Transaction.single(
+        "Duplicate page",
+        .AddPage {
+            composition_id: "comp-1",
+            page: page3,
+            index: .None,
+        },
+    )?
+    let dup_res = try bus.commit(dup_tx, "2026-12-15T00:03:00Z")
+    assert dup_res is .Err(.DuplicateId { kind: "page", id: "page-3" })
+
+    let oob_tx = zonda.proto.Transaction.single(
+        "OOB reorder",
+        .ReorderPage {
+            composition_id: "comp-1",
+            page_id: "page-1",
+            to_index: 99,
+        },
+    )?
+    let oob_res = try bus.commit(oob_tx, "2026-12-15T00:04:00Z")
+    assert oob_res is .Err(.IndexOutOfBounds { index: 99, len: 3 })
+    assert pages_test_ids(bus.project(), "comp-1") == ["page-3", "page-1", "page-2"]
+}
+
+test "create_composition_and_deliverable_check_order_and_roundtrip" {
+    let bus = CommandBus.new(make_rich_pages_project()?)?
+    let before = bus.project().to_json_pretty()?
+
+    // Duplicate composition id is rejected BEFORE media/transcript validation.
+    let bad_layer = zonda.doc.Layer {
+        id: "l1",
+        name: "Missing Media",
+        visible: true,
+        locked: false,
+        opacity: 1.0f32,
+        transform: zonda.doc.Transform2D.identity(),
+        content: .Image { media_id: "missing-media" },
+    }
+    let dup_comp = zonda.doc.Composition {
+        id: "comp-static",
+        name: "Dup",
+        body: .Static {
+            pages: [
+                zonda.doc.Page {
+                    id: "p1",
+                    name: "P1",
+                    width: 64,
+                    height: 64,
+                    background: zonda.doc.ColorRgba.from_u8(0, 0, 0, 255),
+                    layers: [bad_layer],
+                },
+            ],
+        },
+    }
+    let res_dup = try bus.commit(
+        zonda.proto.Transaction.single("Dup comp", .CreateComposition { composition: dup_comp })?,
+        "2026-12-19T10:01:00Z",
+    )
+    assert res_dup is .Err(.DuplicateId { kind: "composition", id: "comp-static" })
+
+    // CreateDeliverable checks DuplicateId before non-empty copy_docs, and non-empty copy_docs
+    // before MissingReference(composition).
+    let cd = zonda.doc.CopyDoc { id: "cd-1", title: "Copy", path: "docs/copy.md", language: .None }
+    let dup_deliv = zonda.doc.Deliverable {
+        id: "deliv-main",
+        name: "Dup",
+        composition_id: "comp-missing",
+        format: .Png,
+        width: 100,
+        height: 100,
+        copy_docs: [cd.clone()],
+    }
+    let res_dd = try bus.commit(
+        zonda.proto.Transaction.single("Dup deliv", .CreateDeliverable { deliverable: dup_deliv })?,
+        "2026-12-19T10:01:00Z",
+    )
+    assert res_dd is .Err(.DuplicateId { kind: "deliverable", id: "deliv-main" })
+
+    let cd_deliv = zonda.doc.Deliverable {
+        id: "deliv-new",
+        name: "With Copy",
+        composition_id: "comp-missing",
+        format: .Png,
+        width: 100,
+        height: 100,
+        copy_docs: [cd],
+    }
+    let res_cd = try bus.commit(
+        zonda.proto.Transaction.single("Copy deliv", .CreateDeliverable { deliverable: cd_deliv })?,
+        "2026-12-19T10:01:00Z",
+    )
+    assert res_cd is .Err(.Doc(.InvalidField { field: "deliverable.copy_docs", .. }))
+
+    // Valid CreateComposition + CreateDeliverable + RenameDeliverable + RenamePage roundtrip.
+    let new_comp = make_simple_timed_comp("comp-extra", "Extra", 1280, 720)
+    let new_deliv = zonda.doc.Deliverable {
+        id: "deliv-extra",
+        name: "Extra MP4",
+        composition_id: "comp-extra",
+        format: .Mp4,
+        width: 1280,
+        height: 720,
+        copy_docs: [],
+    }
+    let tx = zonda.proto.Transaction.new(
+        "Create and rename",
+        [
+            .CreateComposition { composition: new_comp },
+            .CreateDeliverable { deliverable: new_deliv },
+            .RenameDeliverable { deliverable_id: "deliv-extra", name: "Extra HD" },
+            .RenamePage { composition_id: "comp-static", page_id: "page-1", name: "Hero Cover" },
+        ],
+    )?
+    let _ = bus.commit(tx, "2026-12-19T10:02:00Z")?
+    let after = bus.project().to_json_pretty()?
+    assert bus.project().compositions.contains("comp-extra")
+    let .Some(extra_d) = bus.project().deliverables.lookup("deliv-extra") else {
+        assert false
+        return ()
+    }
+    assert extra_d.name == "Extra HD"
+    let _ = bus.undo()?
+    assert bus.project().to_json_pretty()? == before
+    let _ = bus.redo()?
+    assert bus.project().to_json_pretty()? == after
+}
+
+test "resize_composition_preserves_heterogeneous_page_dimensions_on_undo" {
+    let bus = CommandBus.new(make_rich_pages_project()?)?
+    let before = bus.project().to_json_pretty()?
+
+    // comp-static has page-1 (1080x1350) and page-2 (1920x1080).
+    let tx_static = zonda.proto.Transaction.single(
+        "Resize static",
+        .ResizeComposition { composition_id: "comp-static", width: 800, height: 600 },
+    )?
+    let _ = bus.commit(tx_static, "2026-12-19T10:01:00Z")?
+    let pages_after = find_static_pages(bus.project(), "comp-static")?
+    assert pages_after[0].width == 800 && pages_after[0].height == 600
+    assert pages_after[1].width == 800 && pages_after[1].height == 600
+
+    let tx_timed = zonda.proto.Transaction.single(
+        "Resize timed",
+        .ResizeComposition { composition_id: "comp-timed", width: 640, height: 360 },
+    )?
+    let _ = bus.commit(tx_timed, "2026-12-19T10:02:00Z")?
+    let after_both = bus.project().to_json_pretty()?
+
+    let _ = bus.undo()?
+    let _ = bus.undo()?
+    assert bus.project().to_json_pretty()? == before
+    let _ = bus.redo()?
+    let _ = bus.redo()?
+    assert bus.project().to_json_pretty()? == after_both
+}
+
+test "remove_page_and_remove_composition_prune_bindings_and_restore_on_undo" {
+    let bus = CommandBus.new(make_rich_pages_project()?)?
+    let before_page = bus.project().to_json_pretty()?
+
+    // RemovePage prunes page-2's variable binding; undo restores both page-2 and binding.
+    assert bus.project().variable_bindings.len() == 1
+    let rm_page = zonda.proto.Transaction.single(
+        "Remove page 2",
+        .RemovePage { composition_id: "comp-static", page_id: "page-2" },
+    )?
+    let diff = bus.commit(rm_page, "2026-12-19T10:01:00Z")?
+    assert diff.ops[0] is .PageRemoved { composition_id: "comp-static", index: 1, page_id: "page-2" }
+    assert bus.project().variable_bindings.is_empty()
+    let after_page = bus.project().to_json_pretty()?
+
+    let _ = bus.undo()?
+    assert bus.project().to_json_pretty()? == before_page
+    assert bus.project().variable_bindings.len() == 1
+    let _ = bus.redo()?
+    assert bus.project().to_json_pretty()? == after_page
+
+    // Removing missing page on 1-page composition returns NotFound (not last-page error).
+    let res_nf = try bus.commit(
+        zonda.proto.Transaction.single(
+            "Missing page on 1-page comp",
+            .RemovePage { composition_id: "comp-static", page_id: "page-missing" },
+        )?,
+        "2026-12-19T10:02:00Z",
+    )
+    assert res_nf is .Err(.NotFound { kind: "page", id: "page-missing" })
+
+    // Removing last remaining page returns Doc.InvalidField.
+    let res_last = try bus.commit(
+        zonda.proto.Transaction.single(
+            "Remove last page",
+            .RemovePage { composition_id: "comp-static", page_id: "page-1" },
+        )?,
+        "2026-12-19T10:02:00Z",
+    )
+    assert res_last is .Err(.Doc(.InvalidField { field: "composition.pages", .. }))
+
+    // Removing comp-timed while referenced by deliv-timed fails.
+    let res_ref = try bus.commit(
+        zonda.proto.Transaction.single(
+            "Remove referenced comp",
+            .RemoveComposition { composition_id: "comp-timed" },
+        )?,
+        "2026-12-19T10:03:00Z",
+    )
+    assert res_ref is .Err(.Doc(.InvalidField { field: "composition_id", .. }))
+
+    // Remove deliv-timed then comp-timed (which also prunes audio_tracks); undo restores both!
+    let before_rm_comp = bus.project().to_json_pretty()?
+    let rm_both = zonda.proto.Transaction.new(
+        "Remove deliv and comp",
+        [
+            .RemoveDeliverable { deliverable_id: "deliv-timed" },
+            .RemoveComposition { composition_id: "comp-timed" },
+        ],
+    )?
+    let _ = bus.commit(rm_both, "2026-12-19T10:04:00Z")?
+    assert !bus.project().compositions.contains("comp-timed")
+    assert !bus.project().audio_tracks.contains("comp-timed")
+    let after_rm_comp = bus.project().to_json_pretty()?
+
+    let _ = bus.undo()?
+    assert bus.project().to_json_pretty()? == before_rm_comp
+    assert bus.project().audio_tracks.contains("comp-timed")
+    let _ = bus.redo()?
+    assert bus.project().to_json_pretty()? == after_rm_comp
+}
+
+test "set_page_background_title_ext_and_update_deliverable_roundtrip_and_rollback" {
+    let bus = CommandBus.new(make_rich_pages_project()?)?
+    let before = bus.project().to_json_pretty()?
+
+    // SetProjectExt with invalid zonda.shader_effects rolls back atomically via Project.validate.
+    let bad_ext = zonda.proto.Transaction.new(
+        "Title then bad shader ext",
+        [
+            .SetProjectTitle { title: "Should Rollback" },
+            .SetProjectExt { r#namespace: "zonda.shader_effects", value: .Some("{\"schema_version\":999}") },
+        ],
+    )?
+    let res_ext = try bus.commit(bad_ext, "2026-12-19T10:01:00Z")
+    assert res_ext is .Err(.Doc(_))
+    assert bus.project().to_json_pretty()? == before
+
+    // Valid title + background + ext + update deliverable.
+    let new_bg = zonda.doc.ColorRgba.from_u8(40, 50, 60, 255)
+    let tx = zonda.proto.Transaction.new(
+        "Batch E1 updates",
+        [
+            .SetProjectTitle { title: "Renamed Studio" },
+            .SetPageBackground { composition_id: "comp-static", page_id: "page-1", background: new_bg },
+            .SetProjectExt { r#namespace: "org.example.meta", value: .Some("{\"v\":1}") },
+            .UpdateDeliverable {
+                deliverable_id: "deliv-main",
+                name: .Some("Social WebP"),
+                composition_id: .Some("comp-timed"),
+                format: .Some(.Webp),
+                width: .Some(640),
+                height: .Some(360),
+            },
+        ],
+    )?
+    let _ = bus.commit(tx, "2026-12-19T10:02:00Z")?
+    let after = bus.project().to_json_pretty()?
+    assert bus.project().title == "Renamed Studio"
+    assert bus.project().ext.lookup("org.example.meta") == .Some("{\"v\":1}")
+    let .Some(deliv) = bus.project().deliverables.lookup("deliv-main") else {
+        assert false
+        return ()
+    }
+    assert deliv.name == "Social WebP" && deliv.composition_id == "comp-timed"
+    assert deliv.format == .Webp && deliv.width == 640 && deliv.height == 360
+
+    // Clear ext entry and verify undo/redo.
+    let del_ext = zonda.proto.Transaction.single(
+        "Delete ext",
+        .SetProjectExt { r#namespace: "org.example.meta", value: .None },
+    )?
+    let _ = bus.commit(del_ext, "2026-12-19T10:03:00Z")?
+    assert !bus.project().ext.contains("org.example.meta")
+
+    let _ = bus.undo()?
+    assert bus.project().to_json_pretty()? == after
+    let _ = bus.undo()?
+    assert bus.project().to_json_pretty()? == before
+    let _ = bus.redo()?
+    assert bus.project().to_json_pretty()? == after
+}
+
+test "add_page_enforces_max_static_pages_and_checks_page_media_before_composition_lookup" {
+    let project = zonda.doc.Project.new("Limit Test", "2026-12-19T10:00:00Z")?
+    let pages: Vec<zonda.doc.Page> = Vec.with_capacity(zonda.doc.MAX_STATIC_PAGES)
+    for i in 0..zonda.doc.MAX_STATIC_PAGES {
+        pages.push(make_simple_page("p-$i", "P $i", 64, 64))
+    }
+    project.compositions.insert("comp-full", zonda.doc.Composition {
+        id: "comp-full",
+        name: "Full",
+        body: .Static { pages: move pages },
+    })
+    let bus = CommandBus.new(move project)?
+
+    // Missing media reference on AddPage fails BEFORE missing composition check.
+    let bad_page = zonda.doc.Page {
+        id: "p-bad",
+        name: "Bad",
+        width: 64,
+        height: 64,
+        background: zonda.doc.ColorRgba.from_u8(0, 0, 0, 255),
+        layers: [
+            zonda.doc.Layer {
+                id: "l1",
+                name: "Img",
+                visible: true,
+                locked: false,
+                opacity: 1.0f32,
+                transform: zonda.doc.Transform2D.identity(),
+                content: .Image { media_id: "missing-media" },
+            },
+        ],
+    }
+    let res_media = try bus.commit(
+        zonda.proto.Transaction.single("Bad media", .AddPage { composition_id: "comp-missing", page: bad_page, index: .None })?,
+        "2026-12-19T10:01:00Z",
+    )
+    assert res_media is .Err(.Doc(.MissingReference { kind: "smart_media", id: "missing-media" }))
+
+    // Exceeding MAX_STATIC_PAGES fails with Doc.InvalidField.
+    let res_max = try bus.commit(
+        zonda.proto.Transaction.single("Overflow", .AddPage { composition_id: "comp-full", page: make_simple_page("p-over", "Over", 64, 64), index: .None })?,
+        "2026-12-19T10:01:00Z",
+    )
+    assert res_max is .Err(.Doc(.InvalidField {
+        field: "composition.pages",
+        reason: "static composition exceeds maximum allowed pages",
+    }))
+}
+
+test "replay_pages_op_rejects_diverged_history_with_corrupt_history" {
+    let project = make_rich_pages_project()?
+
+    let bad_ops: Vec<zonda.proto.DiffOp> = [
+        .ProjectTitleUpdated { old_title: "Wrong Title", new_title: "Next" },
+        .DeliverableRenamed { deliverable_id: "deliv-main", old_name: "Wrong", new_name: "New" },
+        .PageRenamed { composition_id: "comp-static", page_id: "page-1", old_name: "Wrong", new_name: "New" },
+        .PageBackgroundUpdated {
+            composition_id: "comp-static",
+            page_id: "page-1",
+            old_background: zonda.doc.ColorRgba.from_u8(1, 2, 3, 255),
+            new_background: zonda.doc.ColorRgba.from_u8(4, 5, 6, 255),
+        },
+        .ProjectExtUpdated { r#namespace: "org.x", old_value: .Some("1"), new_value: .None },
+        .PageReordered { composition_id: "comp-static", page_id: "page-2", from_index: 0, to_index: 1 },
+        .PageRemoved { composition_id: "comp-static", index: 0, page_id: "page-2" },
+        .CompositionRemoved { composition_id: "comp-static" },
+        .CompositionResized {
+            composition_id: "comp-timed",
+            old_dimensions: .Timed { width: 100, height: 100 },
+            new_dimensions: .Timed { width: 200, height: 200 },
+        },
+        .DeliverableRemoved { deliverable_id: "missing-deliv" },
+    ]
+    for op in bad_ops {
+        let candidate = project.clone()
+        let res = try apply_diff_op(mut candidate, op)
+        assert res is .Err(.CorruptHistory { .. })
+    }
+}

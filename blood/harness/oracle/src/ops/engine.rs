@@ -21,6 +21,8 @@ pub const OPS: Table = &[
     ("bus.timeline", bus_timeline),
     // In memory: static layers and shape layers transactions, undos and redos
     ("bus.layers", bus_timeline),
+    // In memory: E1 compositions, pages, deliverables, title, and project ext transactions
+    ("bus.pages", bus_timeline),
     // On a project folder
     ("engine.init", engine_init),
     ("engine.open", engine_open),
