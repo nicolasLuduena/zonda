@@ -1,0 +1,212 @@
+// Unit tests for CLI parsing, argument validation, formatting helpers, and runtime-dir
+// preparation security invariants.
+namespace zonda_cli
+
+test "parse_args: help and version flags" {
+    assert parse_args(["--version"]) is .Version { text: "zonda 0.3.0\n" }
+    assert parse_args(["-V"]) is .Version { text: "zonda 0.3.0\n" }
+
+    match parse_args(["--help"]) {
+        .Help { text } => {
+            assert text.contains("Zonda local creative studio CLI")
+            assert text.contains("project")
+            assert text.contains("snapshot")
+            assert text.contains("daemon")
+        },
+        _ => assert false,
+    }
+    match parse_args(["help", "snapshot", "create"]) {
+        .Help { text } => assert text.contains("--auto"),
+        _ => assert false,
+    }
+    match parse_args(["media", "help", "relink"]) {
+        .Help { text } => assert text.contains("--search-dir"),
+        _ => assert false,
+    }
+    assert parse_args([]) is .Error { .. }
+    assert parse_args(["unknown-cmd"]) is .Error { .. }
+    assert parse_args(["--unknown-flag"]) is .Error { .. }
+}
+
+test "parse_args: global flags before and after subcommands" {
+    let out1: ParseOutcome = parse_args([
+        "--runtime-dir", "/rt",
+        "--config-dir=/cfg",
+        "project", "new", "Demo",
+        "--projects-dir", "/proj",
+        "--dir", "/custom",
+    ])
+    match out1 {
+        .Run { parsed } => {
+            assert parsed.global.runtime_dir == .Some("/rt")
+            assert parsed.global.config_dir == .Some("/cfg")
+            assert parsed.global.projects_dir == .Some("/proj")
+            assert parsed.command is .ProjectNew { name: "Demo", dir: .Some("/custom") }
+        },
+        _ => assert false,
+    }
+
+    let out2: ParseOutcome = parse_args(["project", "ls", "--json", "--config-dir", "/cfg2"])
+    match out2 {
+        .Run { parsed } => {
+            assert parsed.global.config_dir == .Some("/cfg2")
+            assert parsed.command is .ProjectLs { json: true }
+        },
+        _ => assert false,
+    }
+}
+
+test "parse_args: tx, history, snapshot, daemon, media, transcript, and conflicts" {
+    assert parse_args(["tx", "apply", "--inline", "{}"])
+        is .Run { parsed: Parsed { command: .TxApply { project: ".", file: .None, inline: .Some("{}"), json: false }, .. } }
+    assert parse_args(["tx", "apply", "--file", "a.json", "--inline", "{}"]) is .Error { .. }
+    assert parse_args(["tx", "apply"]) is .Error { .. }
+
+    assert parse_args(["undo", "--project", "/p", "--json"])
+        is .Run { parsed: Parsed { command: .Undo { project: "/p", json: true }, .. } }
+    assert parse_args(["redo"])
+        is .Run { parsed: Parsed { command: .Redo { project: ".", json: false }, .. } }
+
+    assert parse_args(["snapshot", "create", "--auto", "--json"])
+        is .Run { parsed: Parsed { command: .SnapshotCreate { label: .None, auto: true, project: ".", json: true }, .. } }
+    assert parse_args(["snapshot", "create"]) is .Error { .. }
+    assert parse_args(["snapshot", "ls", "--project=/p"])
+        is .Run { parsed: Parsed { command: .SnapshotLs { project: "/p", json: false }, .. } }
+    assert parse_args(["snapshot", "restore", "snap-000001"])
+        is .Run { parsed: Parsed { command: .SnapshotRestore { id: "snap-000001", project: ".", json: false }, .. } }
+
+    assert parse_args(["daemon", "status"])
+        is .Run { parsed: Parsed { command: .DaemonStatus, .. } }
+    assert parse_args(["daemon", "stop"])
+        is .Run { parsed: Parsed { command: .DaemonStop, .. } }
+
+    assert parse_args(["media", "relink", "--path", "/a", "--search-dir", "/b"]) is .Error { .. }
+    assert parse_args(["media", "relink"]) is .Error { .. }
+    assert parse_args(["media", "relink", "--id", "m1", "--path", "/a", "--require-checksum", "--json"])
+        is .Run { parsed: Parsed { command: .MediaRelink { id: .Some("m1"), path: .Some("/a"), require_checksum: true, json: true, .. }, .. } }
+
+    assert parse_args([
+        "transcript", "cut",
+        "--composition", "c1",
+        "--transcript", "t1",
+        "--mode", "keep-spans",
+        "--words", "0..=2",
+        "--silence", "leading",
+        "--timeline-offset-ticks", "-5",
+    ]) is .Run { parsed: Parsed { command: .TranscriptCut { mode: .KeepSpans, timeline_offset_ticks: .Some(-5i64), .. }, .. } }
+    assert parse_args([
+        "transcript", "cut",
+        "--composition", "c1",
+        "--transcript", "t1",
+        "--silences-over-ms", "100",
+        "--silences-over-ticks", "200",
+    ]) is .Error { .. }
+    assert parse_args([
+        "transcript", "cut",
+        "--composition", "c1",
+        "--transcript", "t1",
+        "--mode", "bogus",
+    ]) is .Error { .. }
+}
+
+test "transcript span and silence argument parsers" {
+    assert parse_word_span_arg("3")? == "{\"kind\":\"words\",\"start_index\":3,\"end_index\":3}"
+    assert parse_word_span_arg("1..=4")? == "{\"kind\":\"words\",\"start_index\":1,\"end_index\":4}"
+    assert parse_word_span_arg(" 2 - 5 ")? == "{\"kind\":\"words\",\"start_index\":2,\"end_index\":5}"
+    assert (try parse_word_span_arg("")) is .Err(CliError.InvalidTranscriptCutArg { .. })
+    assert (try parse_word_span_arg("abc")) is .Err(CliError.InvalidTranscriptCutArg { .. })
+    assert (try parse_word_span_arg("1..=xyz")) is .Err(CliError.InvalidTranscriptCutArg { .. })
+
+    assert parse_silence_arg("LEADING")? == "{\"kind\":\"silence\"}"
+    assert parse_silence_arg("7")? == "{\"kind\":\"silence\",\"after_word_index\":7}"
+    assert (try parse_silence_arg("-1")) is .Err(CliError.InvalidTranscriptCutArg { .. })
+}
+
+test "L2 deferred and left-out stubs validate flags and return clean errors" {
+    assert (try run_export_deferred(false, false, false, false, false, .None, .None))
+        is .Err(CliError.MissingExportFormat)
+    assert (try run_export_deferred(true, true, false, false, false, .None, .None))
+        is .Err(CliError.MultipleExportFormats)
+    assert (try run_export_deferred(true, false, false, false, false, .Some("d1"), .Some("c1")))
+        is .Err(CliError.ConflictingRenderTarget)
+    assert (try run_export_deferred(false, false, false, true, false, .None, .None))
+        is .Err(CliError.UnsupportedFeature { .. })
+    assert (try run_export_deferred(true, false, false, false, false, .None, .None))
+        is .Err(CliError.Message { .. })
+
+    assert (try run_render_frame_deferred(-1i64, ".", .None, .None, .None))
+        is .Err(CliError.Doc(_))
+    assert (try run_render_frame_deferred(0i64, ".", .Some("c1"), .Some("d1"), .None))
+        is .Err(CliError.ConflictingRenderTarget)
+    assert (try run_render_frame_deferred(0i64, ".", .None, .None, .None))
+        is .Err(CliError.Message { .. })
+}
+
+test "absolutize_validated rejects traversal and debug spellings match Rust" {
+    provide { std.sys.Host } {
+        assert (try absolutize_validated("../escape")) is .Err(CliError.Doc(_))
+        assert (try absolutize_validated("/a/../b")) is .Err(CliError.Doc(_))
+        let abs: str = absolutize_validated("/tmp/zonda-check")?
+        assert abs == "/tmp/zonda-check"
+    }
+    assert missing_reason_debug("not_found") == "NotFound"
+    assert missing_reason_debug("unsafe_path") == "UnsafePath"
+    assert match_kind_debug("explicit_sha256") == "ExplicitSha256"
+    assert storage_debug("path_reference") == "PathReference"
+}
+
+priv fn chmod_path(path: str, mode: u32) needs { std.sys.Fs } fails { std.sys.IoError } {
+    let fd: std.os.Fd = std.sys.Fs.open(path, std.sys.OpenHow.Read)?
+    defer std.sys.Fs.close_quiet(move fd)
+    std.sys.set_file_mode(fd, mode)?
+}
+
+test "prepare_runtime_dir_for_spawn tightens unlocked dir and preserves locked or symlinked paths" {
+    provide { std.sys.Host, std.os.Libc } {
+        let now: u64 = std.sys.Clock.now()
+        let base: str = "/tmp/zonda-cli-unit-$now"
+        std.sys.Fs.make_dir_all(base)?
+        defer {
+            let _ = try { std.sys.Fs.remove_tree(base)?; true } catch { std.sys.IoError { .. } => false }
+        }
+
+        // 1. Unlocked 0755 dir with stale 0644 daemon.json -> tightened to 0700 and stale file removed.
+        let rt1: str = std.path.join(base, "rt1")
+        std.sys.Fs.make_dir_all(rt1)?
+        let dj1: str = std.path.join(rt1, zonda.client.DISCOVERY_FILE_NAME)
+        std.sys.Fs.write(dj1, std.bytes.of_str("{}"))?
+        chmod_path(rt1, 0o755u32)?
+        chmod_path(dj1, 0o644u32)?
+
+        prepare_runtime_dir_for_spawn(rt1)
+
+        let st1: std.sys.CStat = std.os.lstat(rt1)?
+        assert (std.sys.stat_mode(st1).to_u32() & 0o777u32) == 0o700u32
+        assert !std.sys.Fs.exists(dj1)?
+
+        // 2. While daemon.lock is held, tampered 0644 daemon.json is NOT removed so connect_or_spawn rejects it.
+        let rt2: str = std.path.join(base, "rt2")
+        std.sys.Fs.make_dir_all(rt2)?
+        let lock2: str = std.path.join(rt2, "daemon.lock")
+        let dj2: str = std.path.join(rt2, zonda.client.DISCOVERY_FILE_NAME)
+        std.sys.Fs.write(dj2, std.bytes.of_str("{}"))?
+        chmod_path(dj2, 0o644u32)?
+        let lfd: std.os.Fd = std.sys.Fs.open(lock2, std.sys.OpenHow.ReadWriteCreate)?
+        defer std.sys.Fs.close_quiet(move lfd)
+        std.os.flock(lfd, std.os.FlockMode.ExclusiveNonBlocking)?
+
+        prepare_runtime_dir_for_spawn(rt2)
+        assert std.sys.Fs.exists(dj2)?
+
+        // 3. Symlinked runtime_dir is untouched.
+        let target: str = std.path.join(base, "real-target")
+        std.sys.Fs.make_dir_all(target)?
+        chmod_path(target, 0o755u32)?
+        let link: str = std.path.join(base, "rt-link")
+        std.sys.Fs.symlink(target, link)?
+
+        prepare_runtime_dir_for_spawn(link)
+        let tst: std.sys.CStat = std.os.lstat(target)?
+        assert (std.sys.stat_mode(tst).to_u32() & 0o777u32) == 0o755u32
+    }
+}

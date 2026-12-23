@@ -1,0 +1,271 @@
+// Daemon connection, directory resolution, Transaction response parsing, and Rust Debug
+// spellings for diagnostics, shared by the `zonda` CLI commands.
+namespace zonda_cli
+
+priv const S_IFMT_MASK: u32 = 0o170000u32
+priv const S_IFDIR_KIND: u32 = 0o040000u32
+priv const S_IFREG_KIND: u32 = 0o100000u32
+priv const LOCK_FILE_NAME: str = "daemon.lock"
+
+pub struct CommandSession {
+    pub client: zonda.client.DaemonClient
+    pub config_dir: str
+}
+
+/// Resolves and validates the config directory, matching `resolve_config_dir` + absolutize.
+pub fn resolve_config_abs(config_opt: Option<str>) -> str needs { std.sys.Env, std.sys.Fs } fails { CliError } {
+    let raw: str = try { zonda.client.resolve_config_dir(config_opt)? } catch {
+        e => fail CliError.Client(e),
+    }
+    absolutize_validated(raw)?
+}
+
+/// Resolves and validates the runtime directory, matching `resolve_runtime_dir` + absolutize.
+pub fn resolve_runtime_abs(runtime_opt: Option<str>, config_opt: Option<str>) -> str needs { std.sys.Env, std.sys.Fs } fails { CliError } {
+    if runtime_opt is .Some(dir) {
+        return absolutize_validated(dir)?
+    }
+    if std.sys.Env.var_non_empty("ZONDA_RUNTIME_DIR") is .Some(dir) {
+        return absolutize_validated(dir)?
+    }
+    if std.sys.Env.var_non_empty("XDG_RUNTIME_DIR") is .Some(xdg) {
+        let dir: str = std.path.join(xdg, "zonda")
+        return absolutize_validated(dir)?
+    }
+    let cfg: str = resolve_config_abs(config_opt)?
+    absolutize_validated(cfg)?
+}
+
+/// Resolves and validates the default projects root directory.
+pub fn resolve_projects_abs(projects_opt: Option<str>) -> str needs { std.sys.Env, std.sys.Fs } fails { CliError } {
+    let raw: str = try { zonda.client.resolve_projects_dir(projects_opt)? } catch {
+        e => fail CliError.Client(e),
+    }
+    absolutize_validated(raw)?
+}
+
+priv fn strip_trailing_slashes(path: str) -> str {
+    let out: str = path.clone()
+    while out.len() > 1u64 && out.ends_with("/") {
+        out = "${out[0u64..out.len() - 1u64]}"
+    }
+    out
+}
+
+/// Returns `true` if `<rt_path>/daemon.lock` currently exists and is locked by a live daemon
+/// (or cannot be safely inspected without racing). Returns `false` only when no lock is held.
+priv fn is_daemon_lock_held(rt_path: str) -> bool needs { std.sys.Fs, std.os.Libc } {
+    let lock_path: str = std.path.join(rt_path, LOCK_FILE_NAME)
+    let fd_res: Result<std.os.Fd, std.sys.IoError> = try {
+        Result<std.os.Fd, std.sys.IoError>.Ok(
+            std.sys.Fs.open(lock_path, std.sys.OpenHow.ReadNonBlockNoFollow)?
+        )
+    } catch {
+        err => Result<std.os.Fd, std.sys.IoError>.Err(err),
+    }
+    match move fd_res {
+        .Err(err) => !(err.kind is std.sys.IoKind.NotFound),
+        .Ok(fd) => {
+            let locked: bool = try {
+                std.os.flock(fd, std.os.FlockMode.ExclusiveNonBlocking)?
+                false
+            } catch {
+                std.os.Errno { .. } => true,
+            }
+            // Closing the fd immediately releases any probe lock we acquired.
+            std.sys.Fs.close_quiet(move fd)
+            locked
+        },
+    }
+}
+
+/// Prepares an existing, unlocked runtime directory before `DaemonClient.connect_or_spawn`:
+/// - Never touches symlinks, non-directories, or paths owned by another user.
+/// - Never touches anything while a live `zondad` holds `daemon.lock` (so tampered permissions
+///   on a live daemon are still strictly refused by `zonda.client`).
+/// - When no live daemon holds `daemon.lock`, tightens an owned `runtime_dir` to `0700` (via
+///   `O_NOFOLLOW` + `fstat` + `fchmod`, matching `zondad`'s `ensure_runtime_dir_0700`) and
+///   removes any stale, insecurely-permissioned regular `daemon.json` so `connect_or_spawn`
+///   spawns a fresh `zondad` with a fresh `0600` bearer token instead of trusting it.
+pub fn prepare_runtime_dir_for_spawn(runtime_abs: str) -> () needs { std.sys.Fs, std.os.Libc } {
+    let rt_path: str = strip_trailing_slashes(runtime_abs)
+    let .Some(euid) = std.os.current_euid() else { return () }
+
+    let rt_st_opt: Option<std.sys.CStat> = try { .Some(std.os.lstat(rt_path)?) } catch {
+        std.os.Errno { .. } => .None,
+    }
+    let .Some(rt_st) = rt_st_opt else { return () }
+    let rt_mode: u32 = std.sys.stat_mode(rt_st).to_u32()
+    if (rt_mode & S_IFMT_MASK) != S_IFDIR_KIND || std.sys.stat_uid(rt_st) != euid {
+        return ()
+    }
+    if is_daemon_lock_held(rt_path) {
+        return ()
+    }
+
+    if (rt_mode & 0o7077u32) != 0u32 {
+        let fd_opt: Option<std.os.Fd> = try {
+            .Some(std.sys.Fs.open(rt_path, std.sys.OpenHow.ReadNonBlockNoFollow)?)
+        } catch {
+            std.sys.IoError { .. } => .None,
+        }
+        if move fd_opt is .Some(fd) {
+            let fstat_ok: bool = try {
+                let fst: std.sys.CStat = std.os.Fd.fstat(fd)?
+                let fmode: u32 = std.sys.stat_mode(fst).to_u32()
+                (fmode & S_IFMT_MASK) == S_IFDIR_KIND && std.sys.stat_uid(fst) == euid
+            } catch {
+                std.os.Errno { .. } => false,
+            }
+            if fstat_ok {
+                let _ = try {
+                    std.sys.set_file_mode(fd, 0o700u32)?
+                    true
+                } catch {
+                    std.sys.IoError { .. } => false,
+                }
+            }
+            std.sys.Fs.close_quiet(move fd)
+        }
+    }
+
+    let dj_path: str = std.path.join(rt_path, zonda.client.DISCOVERY_FILE_NAME)
+    let dj_st_opt: Option<std.sys.CStat> = try { .Some(std.os.lstat(dj_path)?) } catch {
+        std.os.Errno { .. } => .None,
+    }
+    let .Some(dj_st) = dj_st_opt else { return () }
+    let dj_mode: u32 = std.sys.stat_mode(dj_st).to_u32()
+    if (dj_mode & S_IFMT_MASK) != S_IFREG_KIND || std.sys.stat_uid(dj_st) != euid {
+        return ()
+    }
+    if (dj_mode & 0o7177u32) != 0u32 {
+        let _ = try {
+            std.sys.Fs.remove(dj_path)?
+            true
+        } catch {
+            std.sys.IoError { .. } => false,
+        }
+    }
+}
+
+/// Connects to a healthy daemon for `project` commands (always resolves `config_dir`).
+pub fn open_project_session(global: GlobalOpts, projects_abs: Option<str>) -> CommandSession needs { std.sys.Env, std.sys.Fs, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Process, std.os.Libc } fails { CliError } {
+    let config_abs: str = resolve_config_abs(global.config_dir)?
+    let runtime_abs: str = resolve_runtime_abs(global.runtime_dir, .Some(config_abs.clone()))?
+    prepare_runtime_dir_for_spawn(runtime_abs)
+    let projects_for_daemon: str = match projects_abs {
+        .Some(dir) => dir.clone(),
+        .None => config_abs.clone(),
+    }
+    let paths: zonda.client.DaemonPaths = zonda.client.DaemonPaths {
+        runtime_dir: runtime_abs,
+        config_dir: config_abs.clone(),
+        projects_dir: projects_for_daemon,
+        daemon_bin_override: .None,
+    }
+    let client: zonda.client.DaemonClient = try { zonda.client.DaemonClient.connect_or_spawn(paths)? } catch {
+        e => fail CliError.Client(e),
+    }
+    CommandSession { client, config_dir: config_abs }
+}
+
+/// Connects to a healthy daemon for non-`project` commands where `--runtime-dir` or
+/// `XDG_RUNTIME_DIR` may be set without requiring `$HOME` for `config_dir`.
+pub fn open_session(global: GlobalOpts, projects_abs: Option<str>) -> CommandSession needs { std.sys.Env, std.sys.Fs, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Process, std.os.Libc } fails { CliError } {
+    let runtime_abs: str = resolve_runtime_abs(global.runtime_dir, global.config_dir)?
+    prepare_runtime_dir_for_spawn(runtime_abs)
+    let config_abs: str = try { resolve_config_abs(global.config_dir)? } catch {
+        CliError.Client(zonda.client.ClientError.MissingHomeDir) => runtime_abs.clone(),
+        _ => ?,
+    }
+    let projects_for_daemon: str = match projects_abs {
+        .Some(dir) => dir.clone(),
+        .None => config_abs.clone(),
+    }
+    let paths: zonda.client.DaemonPaths = zonda.client.DaemonPaths {
+        runtime_dir: runtime_abs,
+        config_dir: config_abs.clone(),
+        projects_dir: projects_for_daemon,
+        daemon_bin_override: .None,
+    }
+    let client: zonda.client.DaemonClient = try { zonda.client.DaemonClient.connect_or_spawn(paths)? } catch {
+        e => fail CliError.Client(e),
+    }
+    CommandSession { client, config_dir: config_abs }
+}
+
+/// Connects to an already-running healthy daemon without ever spawning one.
+pub fn connect_existing_session(global: GlobalOpts) -> zonda.client.DaemonClient needs { std.sys.Env, std.sys.Fs, std.sys.Net, std.sys.Poll, std.sys.Clock, std.os.Libc } fails { CliError } {
+    let runtime_abs: str = resolve_runtime_abs(global.runtime_dir, global.config_dir)?
+    try { zonda.client.DaemonClient.connect_existing(runtime_abs)? } catch {
+        e => fail CliError.Client(e),
+    }
+}
+
+/// Calls one daemon route through the authenticated loopback client.
+pub fn call_daemon(
+    client: zonda.client.DaemonClient,
+    route: str,
+    body: Option<str>,
+) -> str needs { std.sys.Net, std.sys.Poll, std.sys.Clock } fails { CliError } {
+    try { client.call(route, body)? } catch {
+        e => fail CliError.Client(e),
+    }
+}
+
+pub struct TxDiffSummary {
+    pub diff_json: str
+    pub label: str
+    pub revision: u64
+    pub ops_len: u64
+}
+
+/// Extracts the committed `DocumentDiff` and its summary fields from a `TxResponse`.
+pub fn parse_tx_diff(response_raw: str) -> TxDiffSummary fails { CliError } {
+    let diff_json: str = json_raw_field(response_raw, "diff")?
+    let label: str = json_str_field(diff_json, "label")?
+    let revision: u64 = json_u64_field(diff_json, "revision")?
+    let ops_len: u64 = json_array_len_field(diff_json, "ops")?
+    TxDiffSummary { diff_json, label, revision, ops_len }
+}
+
+/// Prints a Transaction diff as JSON or the compact human summary.
+pub fn print_tx_diff(verb: str, json: bool, diff: TxDiffSummary) needs { std.sys.Stdio } fails { CliError } {
+    if json {
+        say_raw(pretty_newline(diff.diff_json)?)
+    } else {
+        say("$verb `${diff.label}` -> revision ${diff.revision} (${diff.ops_len} op(s))")
+    }
+}
+
+/// Rust `{:?}` spelling of `MissingMediaReason` (serde renders snake_case).
+pub fn missing_reason_debug(raw: str) -> str {
+    match raw {
+        "not_found" => "NotFound",
+        "unsafe_path" => "UnsafePath",
+        "not_a_file" => "NotAFile",
+        "unreadable" => "Unreadable",
+        _ => "${raw}",
+    }
+}
+
+/// Rust `{:?}` spelling of `RelinkMatchKind` (serde renders snake_case).
+pub fn match_kind_debug(raw: str) -> str {
+    match raw {
+        "explicit_sha256" => "ExplicitSha256",
+        "explicit_path" => "ExplicitPath",
+        "search_sha256" => "SearchSha256",
+        "search_filename" => "SearchFilename",
+        _ => "${raw}",
+    }
+}
+
+/// Rust `{:?}` spelling of `MediaStorage` (serde renders snake_case).
+pub fn storage_debug(raw: str) -> str {
+    match raw {
+        "copied_asset" => "CopiedAsset",
+        "reflinked_asset" => "ReflinkedAsset",
+        "path_reference" => "PathReference",
+        _ => "${raw}",
+    }
+}
