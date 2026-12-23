@@ -32,6 +32,16 @@ Commit new files before timing a build: uncommitted ones make checks several tim
 - Save the PID of every process you start and stop it by that PID. The private test servers share names with the user's real ones, and `pgrep -f` matches your own shell.
 - Windows and sound under test go to a private screen and speaker (`XDG_RUNTIME_DIR=/tmp/zv`), away from the user's session.
 
+## Private desktop (`tools/desk`)
+
+Run GUI, input, sound, sync and portal tests in an isolated headless Sway desk (private D-Bus, PipeWire speaker+mic, virtual keyboard/pointer, real `xdg-desktop-portal-gtk`):
+
+- **Scripted test:** `tools/desk run TEST.desk --app BIN --project DIR --out OUT` (writes `summary.json`, shots, and `failure.png` on any failed step; tears down on crash).
+- **Two apps side by side:** `tools/desk compare TEST.desk --project DIR --app-a rust=CMD --app-b blood=CMD --out OUT` (copies project for each, writes `side-by-side/*.png`).
+- **Interactive desk:** `id=$(tools/desk start --size 1280x800 --hz 120 --scale 1 --layout us)` then `exec`, `input`, `shot`, `record`, `sync`, `dialog`, `diff`, `stop "$id"`.
+- **Script verbs:** `screen`, `layout`, `start`, `wait (window|change|still|text|file|sound|exit)`, `press`, `keys`, `hold`, `type`, `move`, `click`, `drag`, `scroll`, `shot`, `record-start`/`-stop`, `sync-start`/`-stop`, `dialog-choose`, `expect (shot|diff|text|file|sound|sync|exit)`.
+- Coordinates `x,y` or `50%,80%` are window-relative (`screen:x,y` for full output). Multiple desks run safely in parallel; pass `--no-portal` when a test needs no file dialog.
+
 ## Read when
 
 - Changing the window host, `ui`, or the pinned Blood commit: `vendor/README.md`, `docs/adr/0001`
