@@ -1,0 +1,403 @@
+/// `crates/zonda-media/tests/acceptance_relink_and_consolidate.rs`, translated test by test.
+namespace media_import
+
+const STRICT: RelinkOptions = RelinkOptions { require_checksum_match: true }
+const ANY_CONTENT: RelinkOptions = RelinkOptions { require_checksum_match: false }
+
+priv fn copy_file(from: str, to: str) needs { std.sys.Fs } fails { std.sys.IoError } {
+    std.sys.Fs.write(to, std.sys.Fs.read(from)?)?
+}
+
+priv fn copy_fixture(name: str, to: str) needs { std.sys.Fs } fails { std.sys.IoError } {
+    copy_file(fixture_path(name)?, to)?
+}
+
+/// A record of the 128x96 fixture video that refers to a file outside the project.
+priv fn video_reference(id: str, path: str, sha256: str, size_bytes: u64) -> zonda.doc.SmartMedia {
+    zonda.doc.SmartMedia {
+        id: id.clone(),
+        kind: .Video,
+        storage: .PathReference,
+        asset_path: path.clone(),
+        sha256: sha256.clone(),
+        size_bytes,
+        width: 128,
+        height: 96,
+        duration: .None,
+    }
+}
+
+/// Adds a reference to the file at `path`, as an import of a large file would.
+priv fn add_reference(
+    mut project: zonda.doc.Project,
+    id: str,
+    path: str,
+) needs { MediaImportFfi, std.sys.Fs } fails { MediaError, std.sys.IoError } {
+    let size = std.sys.Fs.stat(path)?.len
+    project.media.insert(id.clone(), video_reference(id, path, sha256_file(path)?, size))
+}
+
+priv fn make_link(target: str, link: str) needs { MediaImportFfi } {
+    assert MediaImportFfi.symlink(std.bytes.of_str(target), std.bytes.of_str(link)) == 0
+}
+
+/// Checks that a file has the contents and the time of change that `before` recorded.
+priv fn assert_untouched(path: str, sha256: str, before: Vec<i64>) needs { MediaImportFfi } fails { MediaError } {
+    let now = stat_info(path)
+    assert sha256_file(path)? == sha256
+    assert now[2] == before[2] // link count
+    assert now[4] == before[4] && now[5] == before[5] // time of change
+}
+
+/// A 48 kHz mono 16-bit PCM WAV file with 0.1 s of silence.
+priv fn write_valid_pcm16_wav(dst: str) needs { std.sys.Fs } fails { std.sys.IoError } {
+    let data_bytes: u32 = 9_600
+    let wav = std.bytes.Bytes.with_capacity(9_644)
+    wav.push_str("RIFF")
+    wav.push_u32_le(36 + data_bytes)
+    wav.push_str("WAVEfmt ")
+    wav.push_u32_le(16)
+    wav.push_u16_le(1)
+    wav.push_u16_le(1)
+    wav.push_u32_le(48_000)
+    wav.push_u32_le(96_000)
+    wav.push_u16_le(2)
+    wav.push_u16_le(16)
+    wav.push_str("data")
+    wav.push_u32_le(data_bytes)
+    for _ in 0..data_bytes { wav.push_byte(0u8) }
+    std.sys.Fs.write(dst, std.bytes.Bytes.into_vec(move wav))?
+}
+
+test "relink_direct_and_search_dir_preserves_source_sha256_and_mtime_and_restores_decode" {
+    provide { MediaImportFfi, frames.FramesFfi, std.sys.Host } {
+        let td = std.r#test.TempDir.with_prefix("zonda_m5_relink")?
+        defer std.r#test.TempDir.close_quiet(move td)
+        let project_dir = make_project_dir(td.path(), "proj-relink")?
+        let project = zonda.doc.load_project_dir(project_dir)?
+        let root = std.sys.Fs.resolve(td.path())?
+        std.sys.Fs.make_dir_all("$root/drive-old")?
+        std.sys.Fs.make_dir_all("$root/drive-new/nested")?
+
+        // A record that refers to a large file (as after an import that couldn't clone it).
+        let src_video = "$root/drive-old/hero_take1.mp4"
+        write_large_valid_mp4(src_video, MAX_COPY_IMPORT_BYTES + 4096)?
+        let sha_orig = sha256_file(src_video)?
+        let st_orig = stat_info(src_video)
+        add_reference(mut project, "media-hero", src_video)?
+        let media = project.media.get("media-hero")?
+        let _ = zonda.doc.save_project_dir(project_dir, project)?
+
+        let moved_video = "$root/drive-new/nested/renamed_hero.mp4"
+        std.sys.Fs.rename(src_video, moved_video)?
+
+        // 1. The project reports the missing file.
+        let missing = zonda.doc.inspect_missing_media(project_dir, project)?
+        assert missing.len() == 1
+        assert missing[0].media_id == "media-hero"
+
+        // 2. The search finds the renamed file by its exact SHA-256.
+        let found = relink_missing_media_from_dir(project_dir, project, "$root/drive-new", .None, STRICT)?
+        assert found.len() == 1
+        assert found[0].match_kind == .SearchSha256
+        assert found[0].checksum_matched
+        assert found[0].media.sha256 == sha_orig
+        assert found[0].media.width == 128 && found[0].media.height == 96
+        assert found[0].media.duration.is_some()
+        assert_untouched(moved_video, sha_orig, st_orig)?
+
+        // 3. With the new record nothing is missing, and a frame decodes.
+        project.media.insert("media-hero", found[0].media.clone())
+        assert zonda.doc.inspect_missing_media(project_dir, project)?.is_empty()
+        let resolved = zonda.doc.resolve_smart_media_path(project_dir, found[0].media)?
+        let frame = frames.decode_frame_at(resolved, zonda.time.ZERO)?
+        assert frame.width == 128 && frame.height == 96
+
+        // 4. A replacement with other contents, chosen directly.
+        let replacement = "$root/replacement.mp4"
+        copy_fixture("v1_yuv444p_clip.mp4", replacement)?
+        let strict = try relink_smart_media(project_dir, media, replacement, STRICT)
+        assert strict is .Err(.ChecksumMismatch { .. })
+        let replaced = relink_smart_media(project_dir, media, replacement, ANY_CONTENT)?
+        assert replaced.match_kind == .ExplicitPath
+        assert !replaced.checksum_matched
+        assert replaced.media.sha256 == sha256_file(replacement)?
+
+        // 5. The search falls back to the file name when the contents differ.
+        std.sys.Fs.make_dir_all("$root/fallback-search")?
+        copy_fixture("v1_yuv444p_clip.mp4", "$root/fallback-search/hero_take1.mp4")?
+        project.media.insert("media-hero", media.clone())
+        let by_name = relink_missing_media_from_dir(
+            project_dir,
+            project,
+            "$root/fallback-search",
+            .Some("media-hero"),
+            ANY_CONTENT,
+        )?
+        assert by_name.len() == 1
+        assert by_name[0].match_kind == .SearchFilename
+        assert !by_name[0].checksum_matched
+    }
+}
+
+test "relink_rejects_traversal_symlinks_corrupt_media_and_kind_mismatch" {
+    provide { MediaImportFfi, std.sys.Host } {
+        let td = std.r#test.TempDir.with_prefix("zonda_m5_security")?
+        defer std.r#test.TempDir.close_quiet(move td)
+        let project_dir = make_project_dir(td.path(), "proj-sec")?
+        let root = std.sys.Fs.resolve(td.path())?
+        let valid_video = "$root/valid.mp4"
+        copy_fixture("v1_bt709_quads.mp4", valid_video)?
+        let existing = video_reference(
+            "media-v",
+            "$root/nonexistent/orig.mp4",
+            sha256_file(valid_video)?,
+            std.sys.Fs.stat(valid_video)?.len,
+        )
+
+        // 1. `..` in the path.
+        let traversal = try relink_smart_media(project_dir, existing, "$root/sub/../valid.mp4", ANY_CONTENT)
+        assert traversal is .Err(.Doc(.PathTraversal { .. }))
+
+        // 2. A file that isn't media.
+        std.sys.write_text("$root/not_media.mp4", "totally corrupt bytes")?
+        assert (try relink_smart_media(project_dir, existing, "$root/not_media.mp4", ANY_CONTENT)).is_err()
+
+        // 3. Another kind of media.
+        write_valid_pcm16_wav("$root/tone.wav")?
+        let audio = try relink_smart_media(project_dir, existing, "$root/tone.wav", ANY_CONTENT)
+        assert audio is .Err(.KindMismatch { expected: .Video, found: .Audio, .. })
+        copy_fixture("a2_sample_quad.png", "$root/still.png")?
+        let image = try relink_smart_media(project_dir, existing, "$root/still.png", ANY_CONTENT)
+        assert image is .Err(.KindMismatch { expected: .Video, found: .Image, .. })
+
+        // 4. A symlink is refused, and the search passes over it.
+        make_link(valid_video, "$root/sym.mp4")
+        let linked = try relink_smart_media(project_dir, existing, "$root/sym.mp4", ANY_CONTENT)
+        assert linked is .Err(.Doc(.PathTraversal { .. }))
+        std.sys.Fs.make_dir_all("$root/sym-only-search")?
+        make_link(valid_video, "$root/sym-only-search/orig.mp4")
+        let project = zonda.doc.Project.new("Sym Search", "2026-12-15T10:00:00Z")?
+        project.media.insert("media-v", existing.clone())
+        let searched = try relink_missing_media_from_dir(
+            project_dir,
+            project,
+            "$root/sym-only-search",
+            .Some("media-v"),
+            ANY_CONTENT,
+        )
+        assert searched is .Err(.RelinkCandidateNotFound { .. })
+    }
+}
+
+/// Checks the published file of `entry`: in `assets/`, no symlink, and not the source under a
+/// second name.
+priv fn assert_own_copy(project_dir: str, entry: ConsolidateEntry) needs { MediaImportFfi, std.sys.Fs } fails { MediaError, zonda.doc.DocError } {
+    assert entry.new_path.starts_with("${zonda.doc.ASSETS_DIR_NAME}/")
+    assert !(entry.storage is .PathReference)
+    let stored = stat_info("$project_dir/${entry.new_path}")
+    assert stored[6] == 0 // no symlink
+    assert stored[2] == 1 // link count
+    let source = stat_info(entry.previous_path)
+    assert stored[0] != source[0] || stored[1] != source[1]
+    let _ = zonda.doc.resolve_smart_media_path(project_dir, entry.media)?
+    assert sha256_file("$project_dir/${entry.new_path}")? == entry.sha256
+}
+
+test "consolidate_materializes_external_assets_without_hardlinks_symlinks_or_source_mutation" {
+    provide { MediaImportFfi, frames.FramesFfi, std.sys.Host } {
+        let td = std.r#test.TempDir.with_prefix("zonda_m5_consolidate")?
+        defer std.r#test.TempDir.close_quiet(move td)
+        let project_dir = make_project_dir(td.path(), "proj-consolidate")?
+        let project = zonda.doc.load_project_dir(project_dir)?
+        let root = std.sys.Fs.resolve(td.path())?
+
+        // One small and one large reference, and one asset that is in the project already.
+        let small = "$root/ext_small.mp4"
+        copy_fixture("v1_bt709_quads.mp4", small)?
+        add_reference(mut project, "media-small-ref", small)?
+        let large = "$root/ext_large.mp4"
+        write_large_valid_mp4(large, MAX_COPY_IMPORT_BYTES + 4096)?
+        add_reference(mut project, "media-large-ref", large)?
+        let (small_sha, small_st) = (sha256_file(small)?, stat_info(small))
+        let (large_sha, large_st) = (sha256_file(large)?, stat_info(large))
+        copy_fixture("v1_yuv444p_clip.mp4", "$root/already_local.mp4")?
+        let local = smart_media_import(
+            project_dir,
+            "$root/already_local.mp4",
+            "media-already-local",
+            ImportOptions.default(),
+        )?
+        project.media.insert("media-already-local", local)
+
+        let report = consolidate_project_media(project_dir, project, [])?
+        assert report.already_local_count == 1
+        assert report.consolidated.len() == 2
+        assert_untouched(small, small_sha, small_st)?
+        assert_untouched(large, large_sha, large_st)?
+        for entry in report.consolidated {
+            assert_own_copy(project_dir, entry)?
+            project.media.insert(entry.media_id.clone(), entry.media.clone())
+        }
+
+        // Without the original files the project still has everything.
+        std.sys.Fs.remove(small)?
+        std.sys.Fs.remove(large)?
+        assert zonda.doc.inspect_missing_media(project_dir, project)?.is_empty()
+        let resolved = zonda.doc.resolve_smart_media_path(project_dir, project.media.get("media-large-ref")?)?
+        let frame = frames.decode_frame_at(resolved, zonda.time.ZERO)?
+        assert frame.width == 128 && frame.height == 96
+    }
+}
+
+test "consolidate_large_file_on_the_filesystem_of_the_checkout_clones_or_copies" {
+    provide { MediaImportFfi, frames.FramesFfi, std.sys.Host } {
+        // `/tmp` often can't clone; on Btrfs this folder can.
+        std.sys.Fs.make_dir_all("out")?
+        let td = std.r#test.TempDir.new_in(std.sys.Fs.resolve("out")?, "zonda_m5_same_fs")?
+        defer std.r#test.TempDir.close_quiet(move td)
+        let project_dir = make_project_dir(td.path(), "proj-same-fs")?
+        let project = zonda.doc.load_project_dir(project_dir)?
+        let large = "${td.path()}/same_fs_large.mp4"
+        write_large_valid_mp4(large, MAX_COPY_IMPORT_BYTES + 4096)?
+        add_reference(mut project, "media-same-fs", large)?
+        let sha = sha256_file(large)?
+
+        let report = consolidate_project_media(project_dir, project, [])?
+        assert report.consolidated.len() == 1
+        assert_own_copy(project_dir, report.consolidated[0])?
+        std.sys.Fs.remove(large)?
+        let resolved = zonda.doc.resolve_smart_media_path(project_dir, report.consolidated[0].media)?
+        assert sha256_file(resolved)? == sha
+        let frame = frames.decode_frame_at(resolved, zonda.time.ZERO)?
+        assert frame.width == 128 && frame.height == 96
+    }
+}
+
+test "consolidate_prevalidates_missing_sources_and_disambiguates_name_collisions" {
+    provide { MediaImportFfi, std.sys.Host } {
+        let td = std.r#test.TempDir.with_prefix("zonda_m5_edge")?
+        defer std.r#test.TempDir.close_quiet(move td)
+        let project_dir = make_project_dir(td.path(), "proj-consolidate-edge")?
+        let project = zonda.doc.load_project_dir(project_dir)?
+        let root = std.sys.Fs.resolve(td.path())?
+
+        // 1. With one source missing, nothing is written.
+        std.sys.Fs.make_dir_all("$root/dir-a")?
+        let a = "$root/dir-a/clip.mp4"
+        copy_fixture("v1_bt709_quads.mp4", a)?
+        add_reference(mut project, "media-a", a)?
+        let vanished = video_reference("media-missing", "$root/vanished.mp4", sha256_file(a)?, 1234)
+        project.media.insert("media-missing", vanished)
+        let missing = try consolidate_project_media(project_dir, project, [])
+        assert missing is .Err(.MissingSource { .. })
+        assert !std.sys.Fs.exists("$project_dir/assets")?
+
+        // 2. Two files of the same name with other contents both get in.
+        std.sys.Fs.make_dir_all("$root/dir-b")?
+        let b = "$root/dir-b/clip.mp4"
+        copy_fixture("v1_yuv444p_clip.mp4", b)?
+        let _ = project.media.remove("media-missing")
+        add_reference(mut project, "media-b", b)?
+        let report = consolidate_project_media(project_dir, project, [])?
+        assert report.consolidated.len() == 2
+        assert report.consolidated[0].new_path != report.consolidated[1].new_path
+        assert sha256_file("$project_dir/${report.consolidated[0].new_path}")? == sha256_file(a)?
+        assert sha256_file("$project_dir/${report.consolidated[1].new_path}")? == sha256_file(b)?
+    }
+}
+
+test "consolidate_rejects_modified_path_reference_source_with_checksum_mismatch_before_writing_assets" {
+    provide { MediaImportFfi, std.sys.Host } {
+        let td = std.r#test.TempDir.with_prefix("zonda_m5_checksum")?
+        defer std.r#test.TempDir.close_quiet(move td)
+        let project_dir = make_project_dir(td.path(), "proj-consolidate-checksum")?
+        let project = zonda.doc.load_project_dir(project_dir)?
+        let root = std.sys.Fs.resolve(td.path())?
+        copy_fixture("v1_bt709_quads.mp4", "$root/healthy.mp4")?
+        add_reference(mut project, "media-1-healthy", "$root/healthy.mp4")?
+        let modified = "$root/edited_in_place.mp4"
+        copy_fixture("v1_bt709_quads.mp4", modified)?
+        add_reference(mut project, "media-2-modified", modified)?
+        let original_sha = sha256_file(modified)?
+
+        copy_fixture("v1_yuv444p_clip.mp4", modified)?
+        let mutated_sha = sha256_file(modified)?
+        assert original_sha != mutated_sha
+
+        let refused = try consolidate_project_media(project_dir, project, [])
+        assert refused == .Err(MediaError.ChecksumMismatch {
+            media_id: "media-2-modified",
+            expected: original_sha,
+            actual: mutated_sha,
+        })
+        assert !std.sys.Fs.exists("$project_dir/assets")?
+    }
+}
+
+test "relink_skips_non_utf8_in_search_dir_and_rejects_non_utf8_explicit_candidate_without_panicking" {
+    provide { MediaImportFfi, std.sys.Host } {
+        let td = std.r#test.TempDir.with_prefix("zonda_m5_utf8")?
+        defer std.r#test.TempDir.close_quiet(move td)
+        let project_dir = make_project_dir(td.path(), "proj-utf8")?
+        let project = zonda.doc.load_project_dir(project_dir)?
+        let root = std.sys.Fs.resolve(td.path())?
+        let search_dir = "$root/search"
+        std.sys.Fs.make_dir_all(search_dir)?
+
+        let bad = std.bytes.Bytes.new()
+        bad.push_str("$search_dir/clip_")
+        bad.push_byte(0xFFu8)
+        bad.push_byte(0xFEu8)
+        bad.push_str(".mp4")
+        let bytes = std.sys.Fs.read(fixture_path("v1_bt709_quads.mp4")?)?
+        std.sys.Fs.write_os(std.path.OsPath.from_bytes(bad), bytes)?
+        let media = video_reference("media-utf8", "$root/gone/clip.mp4", zonda.doc.sha256_bytes(bytes), bytes.len())
+        project.media.insert("media-utf8", media.clone())
+
+        // 1. Chosen directly, it is refused with an error that says why.
+        let refused = try relink_smart_media_bytes(project_dir, media, bad, ANY_CONTENT)
+        assert refused is .Err(.Doc(.InvalidField { .. }))
+
+        // 2. The search passes over it and finds the other file.
+        let good = "$search_dir/z_valid_utf8.mp4"
+        std.sys.Fs.write(good, bytes)?
+        let found = relink_missing_media_from_dir(project_dir, project, search_dir, .Some("media-utf8"), STRICT)?
+        assert found.len() == 1
+        assert found[0].new_path == good
+    }
+}
+
+test "consolidate_and_relink_enforce_batch_limit_before_disk_io_and_rollback_preserves_saved_assets" {
+    provide { MediaImportFfi, std.sys.Host } {
+        let td = std.r#test.TempDir.with_prefix("zonda_m5_batch")?
+        defer std.r#test.TempDir.close_quiet(move td)
+        let project_dir = make_project_dir(td.path(), "proj-batch")?
+        let project = zonda.doc.load_project_dir(project_dir)?
+        let root = std.sys.Fs.resolve(td.path())?
+        let fake_sha = zonda.doc.sha256_bytes(std.bytes.of_str("placeholder"))
+        for i in 0..=MAX_BULK_MEDIA_BATCH {
+            let id = "media-${1000 + i}"
+            project.media.insert(id.clone(), video_reference(id, "$root/missing_$i.mp4", fake_sha, 1024))
+        }
+        let limit = MediaError.BatchLimitExceeded { actual: MAX_BULK_MEDIA_BATCH + 1, max: MAX_BULK_MEDIA_BATCH }
+        assert (try consolidate_project_media(project_dir, project, [])) == .Err(limit.clone())
+        assert !std.sys.Fs.exists("$project_dir/assets")?
+        assert (try relink_missing_media_from_dir(project_dir, project, root, .None, ANY_CONTENT)) == .Err(limit)
+
+        // A rollback keeps the files that the saved project refers to.
+        let kept_dir = make_project_dir(td.path(), "proj-rollback")?
+        let kept = zonda.doc.load_project_dir(kept_dir)?
+        copy_fixture("v1_bt709_quads.mp4", "$root/src.mp4")?
+        add_reference(mut kept, "media-keep", "$root/src.mp4")?
+        let _ = zonda.doc.save_project_dir(kept_dir, kept)?
+        let report = consolidate_project_media(kept_dir, kept, [])?
+        assert report.created_asset_files.len() == 1
+        let created = report.created_asset_files[0].clone()
+        assert std.sys.Fs.exists(created)?
+        kept.media.insert("media-keep", report.consolidated[0].media.clone())
+        let _ = zonda.doc.save_project_dir(kept_dir, kept)?
+        report.rollback_created_files(kept_dir)
+        assert std.sys.Fs.exists(created)?
+    }
+}

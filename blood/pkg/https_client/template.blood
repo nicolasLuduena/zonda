@@ -1,0 +1,806 @@
+// Bounded JSON body-template renderer, JSON path extractors, URL placeholder validators,
+// and inline-image detection, ported from `crates/zondad/src/media_job.rs`.
+namespace zonda.https_client
+
+/// Default bounded HTTP submit body size (1 MiB).
+pub const MAX_HTTP_BODY_BYTES: u64 = 1024 * 1024
+
+/// Bounded HTTP submit body budget when a declarative `HttpAsync` tool embeds an inline
+/// base64-encoded studio image (36 MiB).
+pub const MAX_HTTP_MEDIA_BODY_BYTES: u64 = 36 * 1024 * 1024
+
+/// Maximum JSON nesting depth permitted when parsing HTTP responses from providers.
+pub const MAX_JSON_RESPONSE_DEPTH: u64 = 64
+
+/// Maximum byte length of a `voice_id` substituted into an `HttpAsync` submit URL path segment
+/// (matches `zonda_proto::MAX_AUDIO_SYNTH_VOICE_ID_BYTES`).
+pub const MAX_AUDIO_SYNTH_VOICE_ID_BYTES: u64 = 128
+
+const BODY_LIMIT_ERR: str = "rendered HTTP body template exceeds maximum allowed byte size"
+
+/// Host-resolved media paths for typed `video_gen` and `inpaint_edit` jobs.
+@derive(Eq, Show)
+pub struct ResolvedVideoRefPaths {
+    pub reference_image_path: Option<str> = .None
+    pub end_frame_path: Option<str> = .None
+    pub input_image_path: Option<str> = .None
+    pub mask_path: Option<str> = .None
+}
+
+pub fn ResolvedVideoRefPaths.empty() -> ResolvedVideoRefPaths {
+    ResolvedVideoRefPaths {
+        reference_image_path: .None,
+        end_frame_path: .None,
+        input_image_path: .None,
+        mask_path: .None,
+    }
+}
+
+/// Returns `true` if `key` is a reserved host-managed path placeholder key that caller params
+/// are never allowed to supply or spoof.
+pub fn is_reserved_host_path_placeholder(key: str) -> bool {
+    match key {
+        "output_path"
+        | "output_prefix"
+        | "input_path"
+        | "media_path"
+        | "input_image_path"
+        | "mask_path"
+        | "reference_paths"
+        | "text_file_path"
+        | "reference_image_path"
+        | "end_frame_path" => true,
+        _ => false,
+    }
+}
+
+/// Rejects caller parameter maps that attempt to supply any reserved host path placeholder key
+/// (matched ASCII case-insensitively, matching `validate_caller_media_job_params`).
+pub fn validate_caller_media_job_params(params: Map<str, std.json.Value>) fails { HttpsError } {
+    for k in zonda.doc.sorted_keys(params) {
+        if is_reserved_host_path_placeholder(ascii_lower(k)) {
+            fail .InvalidRequest {
+                reason: "caller params cannot supply reserved host path placeholder keys (output_path, output_prefix, input_path, media_path, input_image_path, reference_paths, text_file_path, reference_image_path, end_frame_path)",
+            }
+        }
+    }
+}
+
+/// Returns the inner placeholder name when `raw` is an exact standalone `{param}` placeholder
+/// (not `${...}`, non-empty, no nested braces).
+pub fn standalone_param_placeholder(raw: str) -> Option<str> {
+    if raw.starts_with("$${") {
+        return .None
+    }
+    let n = raw.len()
+    if n < 3 || raw.byte(0) != '{' || raw.byte(n - 1) != '}' {
+        return .None
+    }
+    let key = "${raw[1..n - 1]}"
+    if key.is_empty() || key.contains("{") || key.contains("}") {
+        return .None
+    }
+    .Some(key)
+}
+
+/// Computes the exact JSON-escaped inner string length (excluding surrounding quotes),
+/// matching `serde_json::to_string` escaping rules byte-for-byte.
+pub fn json_escaped_str_len(s: str) -> u64 {
+    let total: u64 = 0
+    for i in 0..s.len() {
+        let b = s.byte(i)
+        let escaped: u64 = if b == '"'
+            || b == '\\'
+            || b == 0x08u8
+            || b == 0x0Cu8
+            || b == '\n'
+            || b == '\r'
+            || b == '\t'
+        {
+            2
+        } else if b <= 0x1Fu8 {
+            6
+        } else {
+            1
+        }
+        total = total.saturating_add(escaped)
+    }
+    total
+}
+
+/// Renders a JSON `body_template` with `params`, resolving `${secret:...}` / `${env:...}`
+/// references in a single non-rescanning left-to-right pass while enforcing `max_body_bytes`
+/// on the JSON-escaped serialized size and recording every resolved secret into `redactions`.
+pub fn render_body_template_with_budget(
+    template: std.json.Value,
+    params: Map<str, std.json.Value>,
+    secret_store: zonda.secrets.UserSecretStore,
+    env_lookup: |str| -> Option<str>,
+    mut redactions: Vec<str>,
+    max_body_bytes: u64,
+) -> std.json.Value fails { HttpsError } {
+    render_body_template_with_budget_and_video_refs(
+        template,
+        params,
+        ResolvedVideoRefPaths.empty(),
+        secret_store,
+        env_lookup,
+        mut redactions,
+        max_body_bytes,
+    )?
+}
+
+/// Same as `render_body_template_with_budget`, additionally resolving host-managed video/inpaint
+/// reference path placeholders (`{reference_image_path}`, `{end_frame_path}`,
+/// `{input_image_path}`, `{mask_path}`).
+pub fn render_body_template_with_budget_and_video_refs(
+    template: std.json.Value,
+    params: Map<str, std.json.Value>,
+    video_ref_paths: ResolvedVideoRefPaths,
+    secret_store: zonda.secrets.UserSecretStore,
+    env_lookup: |str| -> Option<str>,
+    mut redactions: Vec<str>,
+    max_body_bytes: u64,
+) -> std.json.Value fails { HttpsError } {
+    let budget = max_body_bytes
+    render_body_template_inner(
+        template,
+        params,
+        video_ref_paths,
+        secret_store,
+        env_lookup,
+        mut redactions,
+        0,
+        mut budget,
+    )?
+}
+
+priv fn render_body_template_inner(
+    template: std.json.Value,
+    params: Map<str, std.json.Value>,
+    video_ref_paths: ResolvedVideoRefPaths,
+    secret_store: zonda.secrets.UserSecretStore,
+    env_lookup: |str| -> Option<str>,
+    mut redactions: Vec<str>,
+    depth: u64,
+    mut budget: u64,
+) -> std.json.Value fails { HttpsError } {
+    if depth > 32 {
+        fail .InvalidRequest { reason: "body_template nesting depth exceeded" }
+    }
+
+    match template {
+        .Null | .Bool { .. } | .Number { .. } => {
+            account_json_value_bytes(template, mut budget, depth, BODY_LIMIT_ERR)?
+            template.clone()
+        },
+        .Str { value: s } => {
+            // Exact standalone `{param}` preserves typed JSON values (numbers, bools, lists, objects).
+            if standalone_param_placeholder(s) is .Some(param_name) {
+                if param_name == "reference_image_path" {
+                    if video_ref_paths.reference_image_path is .Some(ref_img) {
+                        let val = std.json.Value.Str { value: ref_img.clone() }
+                        account_json_value_bytes(val, mut budget, depth, BODY_LIMIT_ERR)?
+                        return val
+                    }
+                } else if param_name == "end_frame_path" {
+                    if video_ref_paths.end_frame_path is .Some(end_img) {
+                        let val = std.json.Value.Str { value: end_img.clone() }
+                        account_json_value_bytes(val, mut budget, depth, BODY_LIMIT_ERR)?
+                        return val
+                    }
+                } else if param_name == "input_image_path" {
+                    if video_ref_paths.input_image_path is .Some(inp_img) {
+                        let val = std.json.Value.Str { value: inp_img.clone() }
+                        account_json_value_bytes(val, mut budget, depth, BODY_LIMIT_ERR)?
+                        return val
+                    }
+                } else if param_name == "mask_path" {
+                    if video_ref_paths.mask_path is .Some(mask_p) {
+                        let val = std.json.Value.Str { value: mask_p.clone() }
+                        account_json_value_bytes(val, mut budget, depth, BODY_LIMIT_ERR)?
+                        return val
+                    }
+                } else if !is_reserved_host_path_placeholder(param_name) {
+                    if params.get_view_str(param_name) is .Some(val) {
+                        account_json_value_bytes(val, mut budget, depth, BODY_LIMIT_ERR)?
+                        return val.to_owned()
+                    }
+                }
+            }
+
+            // Single left-to-right pass resolves `${secret:...}` / `${env:...}` and `{param}`
+            // without ever re-scanning resolved secret or parameter values.
+            consume_byte_budget(mut budget, 2, BODY_LIMIT_ERR)?
+            let out: str = ""
+            let rest = s.clone()
+            loop {
+                let open_opt: Option<u64> = try {
+                    .Some(rest.find("{")?)
+                } catch {
+                    std.NotFound => .None,
+                }
+                let .Some(open) = open_opt else { break }
+
+                let is_dollar_ref = open > 0 && rest.byte(open - 1) == '$'
+                let prefix_end = if is_dollar_ref { open - 1 } else { open }
+                if prefix_end > 0 {
+                    let prefix = "${rest[0..prefix_end]}"
+                    consume_byte_budget(mut budget, json_escaped_str_len(prefix), BODY_LIMIT_ERR)?
+                    out.push(prefix)
+                }
+
+                let after = "${rest[open + 1..rest.len()]}"
+                let close_opt: Option<u64> = try {
+                    .Some(after.find("}")?)
+                } catch {
+                    std.NotFound => .None,
+                }
+                let .Some(close) = close_opt else {
+                    if is_dollar_ref {
+                        fail .InvalidSecretRequest {
+                            reason: "unclosed `$${...}` reference in template",
+                        }
+                    }
+                    consume_byte_budget(mut budget, 1, BODY_LIMIT_ERR)?
+                    out.push("{")
+                    rest = after
+                    continue
+                }
+
+                let key = "${after[0..close]}"
+                if is_dollar_ref {
+                    let raw_ref = "$${$key}"
+                    let (resolved, secrets) = try {
+                        secret_store.resolve_template_tracking(raw_ref, env_lookup)?
+                    } catch {
+                        se => fail .Secret(se),
+                    }
+                    push_unique_redactions(mut redactions, secrets)
+                    consume_byte_budget(mut budget, json_escaped_str_len(resolved), BODY_LIMIT_ERR)?
+                    out.push(resolved)
+                } else if key == "reference_image_path" {
+                    if video_ref_paths.reference_image_path is .Some(ref_img) {
+                        consume_byte_budget(mut budget, json_escaped_str_len(ref_img), BODY_LIMIT_ERR)?
+                        out.push(ref_img)
+                    }
+                } else if key == "end_frame_path" {
+                    if video_ref_paths.end_frame_path is .Some(end_img) {
+                        consume_byte_budget(mut budget, json_escaped_str_len(end_img), BODY_LIMIT_ERR)?
+                        out.push(end_img)
+                    }
+                } else if key == "input_image_path" {
+                    if video_ref_paths.input_image_path is .Some(inp_img) {
+                        consume_byte_budget(mut budget, json_escaped_str_len(inp_img), BODY_LIMIT_ERR)?
+                        out.push(inp_img)
+                    }
+                } else if key == "mask_path" {
+                    if video_ref_paths.mask_path is .Some(mask_p) {
+                        consume_byte_budget(mut budget, json_escaped_str_len(mask_p), BODY_LIMIT_ERR)?
+                        out.push(mask_p)
+                    }
+                } else if !is_reserved_host_path_placeholder(key) {
+                    if params.get_view_str(key) is .Some(val) {
+                        match val {
+                            .Str { value: param_str } => {
+                                consume_byte_budget(
+                                    mut budget,
+                                    json_escaped_str_len(param_str),
+                                    BODY_LIMIT_ERR,
+                                )?
+                                out.push(param_str)
+                            },
+                            _ => {
+                                let formatted = format_json_scalar_bounded(val, budget, BODY_LIMIT_ERR)?
+                                consume_byte_budget(
+                                    mut budget,
+                                    json_escaped_str_len(formatted),
+                                    BODY_LIMIT_ERR,
+                                )?
+                                out.push(formatted)
+                            },
+                        }
+                    }
+                }
+
+                rest = "${after[close + 1..after.len()]}"
+            }
+
+            if !rest.is_empty() {
+                consume_byte_budget(mut budget, json_escaped_str_len(rest), BODY_LIMIT_ERR)?
+                out.push(rest)
+            }
+            std.json.Value.Str { value: out }
+        },
+        .List { items } => {
+            consume_byte_budget(mut budget, items.len().saturating_add(2), BODY_LIMIT_ERR)?
+            let out = std.buf.new<std.json.Value>()
+            for i in 0..items.len() {
+                out.push(render_body_template_inner(
+                    items[i],
+                    params,
+                    video_ref_paths,
+                    secret_store,
+                    env_lookup,
+                    mut redactions,
+                    depth + 1,
+                    mut budget,
+                )?)
+            }
+            std.json.Value.List { items: out }
+        },
+        .Object { keys, values } => {
+            consume_byte_budget(mut budget, 2, BODY_LIMIT_ERR)?
+            // Deduplicate and iterate in canonical sorted key order matching Rust `serde_json::Map`.
+            let pairs: Map<str, std.json.Value> = Map.new()
+            for i in 0..keys.len() {
+                pairs.insert(keys[i].clone(), values[i].clone())
+            }
+            let sorted = zonda.doc.sorted_keys(pairs)
+            let out_keys = std.buf.new<str>()
+            let out_vals = std.buf.new<std.json.Value>()
+            for k in sorted {
+                let .Some(v) = pairs.get_view_str(k) else { continue }
+                if v is .Str { value: raw_val } {
+                    if standalone_param_placeholder(raw_val) is .Some(param_name) {
+                        let omit = match param_name {
+                            "reference_image_path" => video_ref_paths.reference_image_path.is_none(),
+                            "end_frame_path" => video_ref_paths.end_frame_path.is_none(),
+                            _ => !params.contains_str(param_name),
+                        }
+                        if omit {
+                            continue
+                        }
+                    }
+                }
+                consume_byte_budget(
+                    mut budget,
+                    json_escaped_str_len(k).saturating_add(4),
+                    BODY_LIMIT_ERR,
+                )?
+                let rendered_v = render_body_template_inner(
+                    v,
+                    params,
+                    video_ref_paths,
+                    secret_store,
+                    env_lookup,
+                    mut redactions,
+                    depth + 1,
+                    mut budget,
+                )?
+                out_keys.push(k.clone())
+                out_vals.push(move rendered_v)
+            }
+            std.json.Value.Object { keys: out_keys, values: out_vals }
+        },
+    }
+}
+
+/// Returns `true` when an `HttpAsync` submit spec needs an inline `{input_image_base64}`
+/// placeholder encoded from the studio input image (non-GET method and template references
+/// `{input_image_base64}`).
+pub fn http_submit_requires_inline_image(
+    method: zonda.tools.HttpMethod,
+    body_template: std.json.Value,
+) -> bool {
+    if method is .Get {
+        return false
+    }
+    json_contains_param_placeholder(body_template, "input_image_base64")
+}
+
+/// Returns `true` when any string inside `val` contains a non-dollar `{param_name}` placeholder.
+pub fn json_contains_param_placeholder(val: std.json.Value, param_name: str) -> bool {
+    match val {
+        .Str { value: s } => str_contains_param_placeholder(s, param_name),
+        .List { items } => {
+            for i in 0..items.len() {
+                if json_contains_param_placeholder(items[i], param_name) {
+                    return true
+                }
+            }
+            false
+        },
+        .Object { values, .. } => {
+            for i in 0..values.len() {
+                if json_contains_param_placeholder(values[i], param_name) {
+                    return true
+                }
+            }
+            false
+        },
+        .Null | .Bool { .. } | .Number { .. } => false,
+    }
+}
+
+priv fn str_contains_param_placeholder(s: str, param_name: str) -> bool {
+    let rest = s.clone()
+    loop {
+        let open_opt: Option<u64> = try {
+            .Some(rest.find("{")?)
+        } catch {
+            std.NotFound => .None,
+        }
+        let .Some(open) = open_opt else { return false }
+        let is_dollar_ref = open > 0 && rest.byte(open - 1) == '$'
+        let after = "${rest[open + 1..rest.len()]}"
+        let close_opt: Option<u64> = try {
+            .Some(after.find("}")?)
+        } catch {
+            std.NotFound => .None,
+        }
+        let .Some(close) = close_opt else { return false }
+        let key = "${after[0..close]}"
+        if !is_dollar_ref && key == param_name {
+            return true
+        }
+        rest = "${after[close + 1..after.len()]}"
+    }
+}
+
+/// Serializes a `std.json.Value` to compact canonical JSON (sorted object keys, matching
+/// `serde_json::to_vec`).
+pub fn serialize_json_value(v: std.json.Value) -> str {
+    let w = std.json.Writer.new()
+    write_json_value_canonical(v, mut w)
+    w.finish()
+}
+
+/// Parses a provider HTTP response body as UTF-8 JSON after enforcing `MAX_JSON_RESPONSE_DEPTH`.
+pub fn parse_bounded_json(bytes: [u8]) -> std.json.Value fails { HttpsError } {
+    if !zonda.doc.check_json_depth(bytes, MAX_JSON_RESPONSE_DEPTH) {
+        fail .MalformedJson {
+            detail: "JSON response nesting depth exceeds maximum allowed depth ($MAX_JSON_RESPONSE_DEPTH)",
+        }
+    }
+    let text = try {
+        std.bytes.to_str(bytes)?
+    } catch {
+        std.Malformed { .. } => fail .InvalidUtf8 { detail: "invalid UTF-8 sequence in HTTP response" },
+    }
+    try {
+        std.json.decode<std.json.Value>(text)?
+    } catch {
+        bad => fail .MalformedJson { detail: bad.format() },
+    }
+}
+
+/// Traverses a dot-separated JSON path (`a.b.0.c`) on `root`, matching `extract_json_value`
+/// in `crates/zondad/src/media_job.rs`.
+pub fn extract_json_value(root: std.json.Value, path: str) -> Option<std.json.Value> {
+    let cur = root.clone()
+    let segs = path.split(".")
+    for seg in segs {
+        match cur {
+            .Object { keys, values } => {
+                let found: Option<std.json.Value> = .None
+                for i in 0..keys.len() {
+                    if keys[i] == seg {
+                        found = .Some(values[i].clone())
+                    }
+                }
+                let .Some(next) = found else { return .None }
+                cur = next
+            },
+            .List { items } => {
+                let .Some(idx) = parse_strict_u64(seg) else { return .None }
+                if idx >= items.len() {
+                    return .None
+                }
+                cur = items[idx].clone()
+            },
+            _ => return .None,
+        }
+    }
+    .Some(cur)
+}
+
+/// Extracts a string (or stringified number) at a dot-separated JSON path, matching
+/// `extract_json_string`.
+pub fn extract_json_string(root: std.json.Value, path: str) -> Option<str> {
+    let .Some(v) = extract_json_value(root, path) else { return .None }
+    match v {
+        .Str { value } => .Some(value),
+        .Number { value } => .Some(value.text),
+        _ => .None,
+    }
+}
+
+/// Extracts an `f32` progress value at a dot-separated JSON path, matching `extract_json_f32`.
+pub fn extract_json_f32(root: std.json.Value, path: str) -> Option<f32> {
+    let .Some(v) = extract_json_value(root, path) else { return .None }
+    match v {
+        .Number { value } => {
+            let parsed: Option<f64> = try {
+                .Some(std.num.parse_f64(value.text)?)
+            } catch {
+                std.Malformed { .. } => .None,
+            }
+            match parsed {
+                .Some(f) => .Some(f.to_f32()),
+                .None => .None,
+            }
+        },
+        _ => .None,
+    }
+}
+
+/// Validates a provider-returned `job_id` before substituting `{job_id}` into a poll URL
+/// (1..=256 bytes, `[A-Za-z0-9._-]`, no `..`), matching `validate_remote_job_id`.
+pub fn validate_remote_job_id(id: str) fails { HttpsError } {
+    if id.is_empty() || id.len() > 256 || id.contains("..") {
+        fail .InvalidRequest {
+            reason: "provider returned unsafe remote job_id (allowed characters: [A-Za-z0-9._-])",
+        }
+    }
+    for i in 0..id.len() {
+        let b = id.byte(i)
+        let ok = is_ascii_alnum(b) || b == '.' || b == '_' || b == '-'
+        if !ok {
+            fail .InvalidRequest {
+                reason: "provider returned unsafe remote job_id (allowed characters: [A-Za-z0-9._-])",
+            }
+        }
+    }
+}
+
+/// Validates and percent-encodes `voice_id` before substituting `{voice_id}` into an `HttpAsync`
+/// `submit.url` path segment, matching `validate_url_path_voice_id`.
+pub fn validate_url_path_voice_id(raw_voice: Option<str>) -> str fails { HttpsError } {
+    let .Some(voice) = raw_voice else {
+        fail .InvalidRequest {
+            reason: "HttpAsync submit.url contains {voice_id} placeholder but request.voice_id was not provided",
+        }
+    }
+    if voice.is_empty() {
+        fail .InvalidRequest {
+            reason: "HttpAsync submit.url contains {voice_id} placeholder but request.voice_id was not provided",
+        }
+    }
+    if voice == "."
+        || voice.len() > MAX_AUDIO_SYNTH_VOICE_ID_BYTES
+        || voice.contains("..")
+        || voice.contains("$${")
+    {
+        fail .InvalidRequest {
+            reason: "voice_id contains characters disallowed in HttpAsync submit.url path segment",
+        }
+    }
+    for i in 0..voice.len() {
+        let b = voice.byte(i)
+        if b >= 0x80u8
+            || b <= 0x1Fu8
+            || b == 0x7Fu8
+            || is_rust_ascii_whitespace(b)
+            || b == '/'
+            || b == '\\'
+            || b == '?'
+            || b == '#'
+            || b == '%'
+            || b == '@'
+            || b == '{'
+            || b == '}'
+        {
+            fail .InvalidRequest {
+                reason: "voice_id contains characters disallowed in HttpAsync submit.url path segment",
+            }
+        }
+    }
+
+    let out = std.bytes.Bytes.with_capacity(voice.len())
+    for i in 0..voice.len() {
+        let b = voice.byte(i)
+        if is_ascii_alnum(b) || b == '.' || b == '_' || b == '~' || b == '-' {
+            out.push_byte(b)
+        } else {
+            out.push_byte('%')
+            out.push_byte(upper_hex_nibble(b >> 4u8))
+            out.push_byte(upper_hex_nibble(b & 0x0Fu8))
+        }
+    }
+    try { out.to_str()? } catch { std.Malformed { .. } => "\u{FFFD}" }
+}
+
+/// Rejects `.` or `..` path segments in an expanded `HttpAsync` submit URL, matching
+/// `validate_no_dot_url_path_segments`.
+pub fn validate_no_dot_url_path_segments(url: str) fails { HttpsError } {
+    let after_scheme = match split_once_str(url, "://") {
+        .Some((_, rest)) => rest,
+        .None => url.clone(),
+    }
+    if split_once_str(after_scheme, "/") is .Some((_, path_and_query)) {
+        let end = find_query_or_frag(path_and_query)
+        let path_only = "${path_and_query[0..end]}"
+        for seg in path_only.split("/") {
+            if seg == "." || seg == ".." {
+                fail .InvalidRequest {
+                    reason: "expanded HttpAsync submit.url cannot contain dot path segments",
+                }
+            }
+        }
+    }
+}
+
+/// Appends any non-empty secrets not already present in `redactions`.
+pub fn push_unique_redactions(mut redactions: Vec<str>, secrets: Vec<str>) {
+    for s in secrets {
+        if s.is_empty() { continue }
+        let exists = for r in redactions {
+            if r == s { break true }
+        } else {
+            false
+        }
+        if !exists {
+            redactions.push(s.clone())
+        }
+    }
+}
+
+// ---- Internal helpers ----
+
+priv fn consume_byte_budget(mut budget: u64, bytes: u64, reason: str) fails { HttpsError } {
+    if bytes > budget {
+        fail .InvalidRequest { reason: reason.clone() }
+    }
+    budget -= bytes
+}
+
+priv fn account_json_value_bytes(
+    val: std.json.Value,
+    mut budget: u64,
+    depth: u64,
+    reason: str,
+) fails { HttpsError } {
+    if depth > 32 {
+        fail .InvalidRequest { reason: "body_template nesting depth exceeded" }
+    }
+    match val {
+        .Null => consume_byte_budget(mut budget, 4, reason)?,
+        .Bool { value } => consume_byte_budget(mut budget, if value { 4 } else { 5 }, reason)?,
+        .Number { value } => consume_byte_budget(mut budget, value.text.len(), reason)?,
+        .Str { value } => {
+            consume_byte_budget(mut budget, json_escaped_str_len(value).saturating_add(2), reason)?
+        },
+        .List { items } => {
+            consume_byte_budget(mut budget, items.len().saturating_add(2), reason)?
+            for i in 0..items.len() {
+                account_json_value_bytes(items[i], mut budget, depth + 1, reason)?
+            }
+        },
+        .Object { keys, values } => {
+            consume_byte_budget(mut budget, 2, reason)?
+            let pairs: Map<str, std.json.Value> = Map.new()
+            for i in 0..keys.len() {
+                pairs.insert(keys[i].clone(), values[i].clone())
+            }
+            for k in zonda.doc.sorted_keys(pairs) {
+                let .Some(v) = pairs.get_view_str(k) else { continue }
+                consume_byte_budget(mut budget, json_escaped_str_len(k).saturating_add(4), reason)?
+                account_json_value_bytes(v, mut budget, depth + 1, reason)?
+            }
+        },
+    }
+}
+
+priv fn format_json_scalar_bounded(
+    val: std.json.Value,
+    max_bytes: u64,
+    reason: str,
+) -> str fails { HttpsError } {
+    match val {
+        .Str { value: s } => {
+            if s.len() > max_bytes {
+                fail .InvalidRequest { reason: reason.clone() }
+            }
+            s.clone()
+        },
+        .Number { value } => {
+            if value.text.len() > max_bytes {
+                fail .InvalidRequest { reason: reason.clone() }
+            }
+            value.text.clone()
+        },
+        .Bool { value } => {
+            let s = if value { "true" } else { "false" }
+            if s.len() > max_bytes {
+                fail .InvalidRequest { reason: reason.clone() }
+            }
+            s
+        },
+        .Null => "",
+        .List { .. } | .Object { .. } => {
+            let probe = max_bytes
+            account_json_value_bytes(val, mut probe, 0, reason)?
+            let serialized = serialize_json_value(val)
+            if serialized.len() > max_bytes {
+                fail .InvalidRequest { reason: reason.clone() }
+            }
+            serialized
+        },
+    }
+}
+
+priv fn write_json_value_canonical(v: std.json.Value, mut w: std.json.Writer) {
+    match v {
+        .Null => w.null(),
+        .Bool { value } => w.bool(value),
+        .Number { value } => {
+            try { w.raw(value.text)? } catch { std.json.Bad { .. } => w.null() }
+        },
+        .Str { value } => w.str(value),
+        .List { items } => {
+            w.begin_array()
+            for i in 0..items.len() {
+                write_json_value_canonical(items[i], mut w)
+            }
+            w.end_array()
+        },
+        .Object { keys, values } => {
+            let pairs: Map<str, std.json.Value> = Map.new()
+            for i in 0..keys.len() {
+                pairs.insert(keys[i].clone(), values[i].clone())
+            }
+            w.begin_object()
+            for k in zonda.doc.sorted_keys(pairs) {
+                let .Some(val) = pairs.get_view_str(k) else { continue }
+                w.key(k)
+                write_json_value_canonical(val, mut w)
+            }
+            w.end_object()
+        },
+    }
+}
+
+priv fn parse_strict_u64(raw: str) -> Option<u64> {
+    if raw.is_empty() { return .None }
+    let val: u64 = 0
+    for i in 0..raw.len() {
+        let b = raw.byte(i)
+        if b < '0' || b > '9' { return .None }
+        let d = (b - '0').to_u64()
+        if val > (18446744073709551615u64 - d) / 10u64 {
+            return .None
+        }
+        val = val * 10u64 + d
+    }
+    .Some(val)
+}
+
+priv fn ascii_lower(s: str) -> str {
+    let buf = std.bytes.Bytes.with_capacity(s.len())
+    for i in 0..s.len() {
+        let b = s.byte(i)
+        if b >= 'A' && b <= 'Z' {
+            buf.push_byte(b + 32u8)
+        } else {
+            buf.push_byte(b)
+        }
+    }
+    try { buf.to_str()? } catch { std.Malformed { .. } => s.clone() }
+}
+
+priv fn is_ascii_alnum(b: u8) -> bool {
+    (b >= 'a' && b <= 'z') || (b >= 'A' && b <= 'Z') || (b >= '0' && b <= '9')
+}
+
+priv fn upper_hex_nibble(n: u8) -> u8 {
+    if n < 10u8 { '0' + n } else { 'A' + (n - 10u8) }
+}
+
+priv fn split_once_str(s: str, needle: str) -> Option<(str, str)> {
+    let found: Option<u64> = try { .Some(s.find(needle)?) } catch { std.NotFound => .None }
+    match found {
+        .Some(idx) => .Some(("${s[0..idx]}", "${s[idx + needle.len()..s.len()]}")),
+        .None => .None,
+    }
+}
+
+priv fn find_query_or_frag(s: str) -> u64 {
+    for i in 0..s.len() {
+        let b = s.byte(i)
+        if b == '?' || b == '#' {
+            return i
+        }
+    }
+    s.len()
+}

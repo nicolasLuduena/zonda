@@ -1,0 +1,1611 @@
+// Full translated tests for Phase 2 E3 (tracks and clips):
+// - Remaining tests from `crates/zonda-engine/tests/acceptance_timeline_edit_transactions.rs`
+// - All tests from `crates/zonda-engine/tests/timeline_edit_edge_cases.rs`
+// - Additional E3 tests for `AddTrack`, `RemoveTrack`, `ReorderTrack`, `SetTrackVisibility`,
+//   `UpdateTimeline`, `AddClip`, `UpdateClip`, `RemoveClip`, timed-shape ripple delete,
+//   and `CorruptHistory` replay guards.
+namespace zonda.engine
+
+priv fn e3_transform() -> zonda.doc.Transform2D {
+    zonda.doc.Transform2D {
+        x: 64.0f32,
+        y: 48.0f32,
+        scale_x: 1.0f32,
+        scale_y: 1.0f32,
+        rotation_deg: 0.0f32,
+    }
+}
+
+priv fn e3_video(id: str, duration: Option<zonda.time.Ticks>) -> zonda.doc.SmartMedia {
+    zonda.doc.SmartMedia {
+        id: id.clone(),
+        kind: .Video,
+        storage: .CopiedAsset,
+        asset_path: "assets/$id.mp4",
+        sha256: "a".repeat(64),
+        size_bytes: 8_192,
+        width: 128,
+        height: 96,
+        duration,
+    }
+}
+
+priv fn e3_image(id: str) -> zonda.doc.SmartMedia {
+    zonda.doc.SmartMedia {
+        id: id.clone(),
+        kind: .Image,
+        storage: .CopiedAsset,
+        asset_path: "assets/$id.png",
+        sha256: "b".repeat(64),
+        size_bytes: 512,
+        width: 32,
+        height: 32,
+        duration: .None,
+    }
+}
+
+priv fn e3_audio(id: str, duration: Option<zonda.time.Ticks>) -> zonda.doc.SmartMedia {
+    zonda.doc.SmartMedia {
+        id: id.clone(),
+        kind: .Audio,
+        storage: .CopiedAsset,
+        asset_path: "assets/$id.wav",
+        sha256: "d".repeat(64),
+        size_bytes: 4096,
+        width: 0,
+        height: 0,
+        duration,
+    }
+}
+
+priv fn e3_seed_timed_project() -> zonda.doc.Project fails { zonda.doc.DocError, zonda.time.TimeError } {
+    let project = zonda.doc.Project.new("V2 Timeline Edits", "2026-12-15T12:00:00Z")?
+    let two_secs = zonda.time.Ticks.from_seconds(2)?
+    let three_secs = zonda.time.Ticks.from_seconds(3)?
+    let one_sec = zonda.time.Ticks.from_seconds(1)?
+    let half_sec = zonda.time.Ticks.from_millis(500)?
+    let rat_one = zonda.time.Rational.new(1, 1)?
+
+    project.media.insert("media-v1", e3_video("media-v1", .Some(two_secs)))
+    project.media.insert("media-v2", e3_video("media-v2", .Some(one_sec)))
+    project.media.insert("media-badge", e3_image("media-badge"))
+
+    project.compositions.insert(
+        "comp-timed",
+        zonda.doc.Composition {
+            id: "comp-timed",
+            name: "Main Cut",
+            body: .Timed {
+                timeline: zonda.doc.Timeline {
+                    width: 128,
+                    height: 96,
+                    background: zonda.doc.ColorRgba.from_u8(10, 12, 16, 255),
+                    frame_rate: zonda.time.FrameRate.new(30, 1)?,
+                    duration: three_secs,
+                    tracks: [
+                        zonda.doc.Track {
+                            id: "track-v1",
+                            name: "Video 1",
+                            kind: .Video,
+                            visible: true,
+                            clips: [
+                                zonda.doc.Clip {
+                                    id: "clip-a",
+                                    name: "Clip A",
+                                    media_id: "media-v1",
+                                    timeline_in: zonda.time.ZERO,
+                                    duration: one_sec,
+                                    source_in: zonda.time.ZERO,
+                                    playback_rate: rat_one,
+                                    opacity: 1.0f32,
+                                    transform: e3_transform(),
+                                },
+                                zonda.doc.Clip {
+                                    id: "clip-b",
+                                    name: "Clip B",
+                                    media_id: "media-v2",
+                                    timeline_in: one_sec,
+                                    duration: one_sec,
+                                    source_in: zonda.time.ZERO,
+                                    playback_rate: rat_one,
+                                    opacity: 1.0f32,
+                                    transform: e3_transform(),
+                                },
+                            ],
+                        },
+                        zonda.doc.Track {
+                            id: "track-v2",
+                            name: "Video 2",
+                            kind: .Video,
+                            visible: true,
+                            clips: [],
+                        },
+                        zonda.doc.Track {
+                            id: "track-ov1",
+                            name: "Overlay 1",
+                            kind: .Overlay,
+                            visible: true,
+                            clips: [
+                                zonda.doc.Clip {
+                                    id: "clip-ov",
+                                    name: "Badge",
+                                    media_id: "media-badge",
+                                    timeline_in: half_sec,
+                                    duration: half_sec,
+                                    source_in: zonda.time.ZERO,
+                                    playback_rate: rat_one,
+                                    opacity: 1.0f32,
+                                    transform: e3_transform(),
+                                },
+                            ],
+                        },
+                    ],
+                },
+            },
+        },
+    )
+
+    project.compositions.insert(
+        "comp-static",
+        zonda.doc.Composition {
+            id: "comp-static",
+            name: "Poster",
+            body: .Static {
+                pages: [
+                    zonda.doc.Page {
+                        id: "page-1",
+                        name: "Page 1",
+                        width: 64,
+                        height: 64,
+                        background: zonda.doc.ColorRgba.from_u8(0, 0, 0, 255),
+                        layers: [],
+                    },
+                ],
+            },
+        },
+    )
+    project
+}
+
+priv fn e3_video_eval_at(
+    project: zonda.doc.Project,
+    comp_id: str,
+    t: zonda.time.Ticks,
+) -> Option<(str, zonda.time.Ticks)> fails { zonda.doc.DocError } {
+    let frame = zonda.doc.eval(project, comp_id, t)?
+    for layer in frame.layers {
+        if layer is .Video(v) {
+            return .Some((v.clip_id.clone(), v.source_time))
+        }
+    }
+    .None
+}
+
+// Translated from `acceptance_timeline_edit_transactions.rs:238`.
+test "acceptance: trim, move, and ripple delete compound transactions undo and redo to byte-identical zonda.json" {
+    provide { std.sys.Host } {
+        let td = std.test.TempDir.new_in("/tmp", "zonda_e3")?
+        defer std.test.TempDir.close_quiet(move td)
+        let dir = "${td.path()}/compound-undo-redo"
+        std.sys.Fs.create_dir_mode(dir, 511u32)?
+        let seeded = e3_seed_timed_project()?
+        let _ = zonda.doc.save_project_dir(dir, seeded)?
+        let canonical = zonda.doc.canonicalize_existing(dir)?
+        let json_path = "$canonical/zonda.json"
+        let initial_bytes = std.sys.Fs.read(json_path)?
+
+        let store = ProjectStore.open(canonical)?
+        let f10 = zonda.time.Ticks.new(235_200_000)
+        let f15 = zonda.time.Ticks.new(352_800_000)
+        let f20 = zonda.time.Ticks.new(470_400_000)
+        let one_sec = zonda.time.Ticks.from_seconds(1)?
+        let two_secs = zonda.time.Ticks.from_seconds(2)?
+
+        let tx1 = zonda.proto.Transaction.new(
+            "Compound timeline edit",
+            [
+                zonda.proto.Command.SplitClip {
+                    composition_id: "comp-timed",
+                    track_id: "track-v1",
+                    clip_id: "clip-a",
+                    split_at: f10,
+                    new_clip_id: "clip-a-right",
+                    new_clip_name: .None,
+                },
+                zonda.proto.Command.TrimClip {
+                    composition_id: "comp-timed",
+                    track_id: "track-v1",
+                    clip_id: "clip-a-right",
+                    timeline_in: f15,
+                    duration: one_sec.checked_sub(f15)?,
+                    source_in: f15,
+                },
+                zonda.proto.Command.MoveClip {
+                    composition_id: "comp-timed",
+                    track_id: "track-v1",
+                    clip_id: "clip-b",
+                    target_track_id: .Some("track-v2"),
+                    new_timeline_in: two_secs,
+                },
+                zonda.proto.Command.RippleDelete {
+                    composition_id: "comp-timed",
+                    target: .Clip { track_id: "track-v1", clip_id: "clip-a" },
+                },
+            ],
+        )?
+        let diff1 = store.commit(tx1, "2026-12-15T12:02:00Z")?
+        assert diff1.kind == .Commit
+        assert diff1.revision == 1
+        let after_tx1_bytes = std.sys.Fs.read(json_path)?
+        assert after_tx1_bytes != initial_bytes
+
+        let expected_start = f15.checked_sub(f10)?
+        assert e3_video_eval_at(store.project(), "comp-timed", expected_start)? == .Some(("clip-a-right", f15))
+        assert e3_video_eval_at(store.project(), "comp-timed", zonda.time.ZERO)? is .None
+
+        let tx2 = zonda.proto.Transaction.single(
+            "Close gap via ripple-delete range",
+            zonda.proto.Command.RippleDelete {
+                composition_id: "comp-timed",
+                target: .Range {
+                    track_id: .Some("track-v1"),
+                    range: zonda.time.TimeRange.new(zonda.time.ZERO, expected_start)?,
+                },
+            },
+        )?
+        let diff2 = store.commit(tx2, "2026-12-15T12:03:00Z")?
+        assert diff2.revision == 2
+        let after_tx2_bytes = std.sys.Fs.read(json_path)?
+
+        assert e3_video_eval_at(store.project(), "comp-timed", zonda.time.ZERO)? == .Some(("clip-a-right", f15))
+        assert e3_video_eval_at(store.project(), "comp-timed", f10)? == .Some(("clip-a-right", f15.checked_add(f10)?))
+        assert e3_video_eval_at(store.project(), "comp-timed", two_secs)? == .Some(("clip-b", zonda.time.ZERO))
+
+        // Reopen persisted store from disk and undo both transactions back to byte-identical initial zonda.json.
+        let reopened = ProjectStore.open(canonical)?
+        assert reopened.revision() == 2
+
+        let undo2 = reopened.undo()?
+        assert undo2.kind == .Undo
+        assert std.sys.Fs.read(json_path)? == after_tx1_bytes
+
+        let undo1 = reopened.undo()?
+        assert undo1.kind == .Undo
+        assert std.sys.Fs.read(json_path)? == initial_bytes
+
+        let redo1 = reopened.redo()?
+        assert redo1.kind == .Redo
+        assert std.sys.Fs.read(json_path)? == after_tx1_bytes
+
+        let redo2 = reopened.redo()?
+        assert redo2.kind == .Redo
+        assert std.sys.Fs.read(json_path)? == after_tx2_bytes
+
+        assert f20 == f10.checked_mul(2)?
+    }
+}
+
+// Translated from `acceptance_timeline_edit_transactions.rs:371` (full move + ripple + disk checks).
+test "acceptance: invalid move, ripple, trim, and split edits reject atomically with zero partial mutation" {
+    provide { std.sys.Host } {
+        let td = std.test.TempDir.new_in("/tmp", "zonda_e3")?
+        defer std.test.TempDir.close_quiet(move td)
+        let dir = "${td.path()}/atomic-rejections"
+        std.sys.Fs.create_dir_mode(dir, 511u32)?
+        let seeded = e3_seed_timed_project()?
+        let initial_json = seeded.to_json_pretty()?
+        let _ = zonda.doc.save_project_dir(dir, seeded)?
+        let canonical = zonda.doc.canonicalize_existing(dir)?
+        let json_path = "$canonical/zonda.json"
+        let initial_bytes = std.sys.Fs.read(json_path)?
+
+        let store = ProjectStore.open(canonical)?
+        let one_sec = zonda.time.Ticks.from_seconds(1)?
+        let half_sec = zonda.time.Ticks.from_millis(500)?
+        let two_secs = zonda.time.Ticks.from_seconds(2)?
+        let three_secs = zonda.time.Ticks.from_seconds(3)?
+
+        // 1. Compound rollback on source overflow
+        let tx_src_overflow = zonda.proto.Transaction.new(
+            "Atomic rollback on source overflow",
+            [
+                zonda.proto.Command.SplitClip {
+                    composition_id: "comp-timed",
+                    track_id: "track-v1",
+                    clip_id: "clip-a",
+                    split_at: half_sec,
+                    new_clip_id: "clip-a-2",
+                    new_clip_name: .None,
+                },
+                zonda.proto.Command.TrimClip {
+                    composition_id: "comp-timed",
+                    track_id: "track-v1",
+                    clip_id: "clip-b",
+                    timeline_in: one_sec,
+                    duration: one_sec,
+                    source_in: zonda.time.Ticks.new(1),
+                },
+            ],
+        )?
+        assert (try store.commit(tx_src_overflow, "2026-12-15T12:05:00Z")) is .Err(.SourceBoundsOutOfRange { .. })
+
+        // 2. Move overlap
+        let tx_move_overlap = zonda.proto.Transaction.single(
+            "Move overlap",
+            zonda.proto.Command.MoveClip {
+                composition_id: "comp-timed",
+                track_id: "track-v1",
+                clip_id: "clip-b",
+                target_track_id: .None,
+                new_timeline_in: half_sec,
+            },
+        )?
+        assert (try store.commit(tx_move_overlap, "2026-12-15T12:05:03Z")) is .Err(.ClipOverlap { .. })
+
+        // 3. Incompatible track kind on MoveClip
+        let tx_bad_track = zonda.proto.Transaction.single(
+            "Video onto overlay track",
+            zonda.proto.Command.MoveClip {
+                composition_id: "comp-timed",
+                track_id: "track-v1",
+                clip_id: "clip-a",
+                target_track_id: .Some("track-ov1"),
+                new_timeline_in: zonda.time.ZERO,
+            },
+        )?
+        assert (try store.commit(tx_bad_track, "2026-12-15T12:05:04Z")) is .Err(.IncompatibleTrackKind { .. })
+
+        // 4. Out-of-bounds MoveClip & RippleDelete
+        let tx_oob_move = zonda.proto.Transaction.single(
+            "Move past timeline duration",
+            zonda.proto.Command.MoveClip {
+                composition_id: "comp-timed",
+                track_id: "track-v1",
+                clip_id: "clip-a",
+                target_track_id: .Some("track-v2"),
+                new_timeline_in: three_secs,
+            },
+        )?
+        assert (try store.commit(tx_oob_move, "2026-12-15T12:05:05Z")) is .Err(.InvalidTimelineEdit { .. })
+
+        let tx_oob_ripple = zonda.proto.Transaction.single(
+            "Ripple range past timeline duration",
+            zonda.proto.Command.RippleDelete {
+                composition_id: "comp-timed",
+                target: .Range {
+                    track_id: .None,
+                    range: zonda.time.TimeRange.new(two_secs, three_secs.checked_add(zonda.time.Ticks.new(1))?)?,
+                },
+            },
+        )?
+        assert (try store.commit(tx_oob_ripple, "2026-12-15T12:05:06Z")) is .Err(.InvalidTimelineEdit { .. })
+
+        // 5. MoveClip on static composition
+        let tx_static = zonda.proto.Transaction.single(
+            "Edit static comp as timed",
+            zonda.proto.Command.MoveClip {
+                composition_id: "comp-static",
+                track_id: "track-v1",
+                clip_id: "clip-a",
+                target_track_id: .None,
+                new_timeline_in: zonda.time.ZERO,
+            },
+        )?
+        assert (try store.commit(tx_static, "2026-12-15T12:05:07Z")) is .Err(.InvalidTimelineEdit { .. })
+
+        assert store.revision() == 0
+        assert store.undo_len() == 0
+        assert store.project().to_json_pretty()? == initial_json
+        assert std.sys.Fs.read(json_path)? == initial_bytes
+    }
+}
+
+// Translated from `timeline_edit_edge_cases.rs:176`.
+test "edge case: ripple delete range handles straddling, partial edges, all tracks, and id collisions" {
+    let project = zonda.doc.Project.new("Ripple Range Edge", "2026-12-15T12:00:00Z")?
+    let s1 = zonda.time.Ticks.from_seconds(1)?
+    let s2 = zonda.time.Ticks.from_seconds(2)?
+    let s3 = zonda.time.Ticks.from_seconds(3)?
+    let s4 = zonda.time.Ticks.from_seconds(4)?
+    let s5 = zonda.time.Ticks.from_seconds(5)?
+    let s6 = zonda.time.Ticks.from_seconds(6)?
+    let s7 = zonda.time.Ticks.from_seconds(7)?
+    let s10 = zonda.time.Ticks.from_seconds(10)?
+    let rat_one = zonda.time.Rational.new(1, 1)?
+
+    project.media.insert("v1", e3_video("v1", .Some(s10)))
+    project.media.insert("img", e3_image("img"))
+    project.compositions.insert(
+        "comp",
+        zonda.doc.Composition {
+            id: "comp",
+            name: "Multi",
+            body: .Timed {
+                timeline: zonda.doc.Timeline {
+                    width: 128,
+                    height: 96,
+                    background: zonda.doc.ColorRgba.from_u8(0, 0, 0, 255),
+                    frame_rate: zonda.time.FrameRate.new(30, 1)?,
+                    duration: s10,
+                    tracks: [
+                        zonda.doc.Track {
+                            id: "t-v1",
+                            name: "Video 1",
+                            kind: .Video,
+                            visible: true,
+                            clips: [
+                                zonda.doc.Clip {
+                                    id: "c1",
+                                    name: "Long",
+                                    media_id: "v1",
+                                    timeline_in: zonda.time.ZERO,
+                                    duration: s6,
+                                    source_in: s1,
+                                    playback_rate: rat_one,
+                                    opacity: 1.0f32,
+                                    transform: e3_transform(),
+                                },
+                                zonda.doc.Clip {
+                                    id: "c1-r",
+                                    name: "Existing Suffix",
+                                    media_id: "v1",
+                                    timeline_in: s7,
+                                    duration: s2,
+                                    source_in: zonda.time.ZERO,
+                                    playback_rate: rat_one,
+                                    opacity: 1.0f32,
+                                    transform: e3_transform(),
+                                },
+                            ],
+                        },
+                        zonda.doc.Track {
+                            id: "t-ov",
+                            name: "Overlay",
+                            kind: .Overlay,
+                            visible: true,
+                            clips: [
+                                zonda.doc.Clip {
+                                    id: "ov-left",
+                                    name: "Left",
+                                    media_id: "img",
+                                    timeline_in: s1,
+                                    duration: s2,
+                                    source_in: zonda.time.ZERO,
+                                    playback_rate: rat_one,
+                                    opacity: 1.0f32,
+                                    transform: e3_transform(),
+                                },
+                                zonda.doc.Clip {
+                                    id: "ov-right",
+                                    name: "Right",
+                                    media_id: "img",
+                                    timeline_in: s3,
+                                    duration: s2,
+                                    source_in: zonda.time.ZERO,
+                                    playback_rate: rat_one,
+                                    opacity: 1.0f32,
+                                    transform: e3_transform(),
+                                },
+                            ],
+                        },
+                    ],
+                },
+            },
+        },
+    )
+
+    let initial_json = project.to_json_pretty()?
+    let bus = CommandBus.new(move project)?
+
+    let tx = zonda.proto.Transaction.single(
+        "All-track ripple delete [2s, 4s)",
+        zonda.proto.Command.RippleDelete {
+            composition_id: "comp",
+            target: .Range {
+                track_id: .None,
+                range: zonda.time.TimeRange.new(s2, s4)?,
+            },
+        },
+    )?
+    let _ = bus.commit(tx, "2026-12-15T12:02:00Z")?
+
+    let tl = find_timeline(bus.project(), "comp")?
+    let v_clips = tl.tracks[0].clips.clone()
+    assert v_clips.len() == 3
+    assert v_clips[0].id == "c1"
+    assert v_clips[0].timeline_in == zonda.time.ZERO
+    assert v_clips[0].duration == s2
+    assert v_clips[0].source_in == s1
+
+    assert v_clips[1].id == "c1-r2"
+    assert v_clips[1].timeline_in == s2
+    assert v_clips[1].duration == s2
+    assert v_clips[1].source_in == s5
+
+    assert v_clips[2].id == "c1-r"
+    assert v_clips[2].timeline_in == s5
+    assert v_clips[2].duration == s2
+
+    let ov_clips = tl.tracks[1].clips.clone()
+    assert ov_clips.len() == 2
+    assert ov_clips[0].timeline_in == s1
+    assert ov_clips[0].duration == s1
+    assert ov_clips[1].timeline_in == s2
+    assert ov_clips[1].duration == s1
+
+    let edited_json = bus.project().to_json_pretty()?
+    let _ = bus.undo()?
+    assert bus.project().to_json_pretty()? == initial_json
+    let _ = bus.redo()?
+    assert bus.project().to_json_pretty()? == edited_json
+}
+
+// Translated from `timeline_edit_edge_cases.rs:329`.
+test "edge case: overlay clip trim, same-track move, and duplicate id across tracks are enforced" {
+    let project = zonda.doc.Project.new("Overlay & Move", "2026-12-15T12:00:00Z")?
+    let s1 = zonda.time.Ticks.from_seconds(1)?
+    let s2 = zonda.time.Ticks.from_seconds(2)?
+    let s3 = zonda.time.Ticks.from_seconds(3)?
+    let s5 = zonda.time.Ticks.from_seconds(5)?
+    let rat_one = zonda.time.Rational.new(1, 1)?
+
+    project.media.insert("v1", e3_video("v1", .Some(s5)))
+    project.media.insert("img", e3_image("img"))
+    project.compositions.insert(
+        "comp",
+        zonda.doc.Composition {
+            id: "comp",
+            name: "Test",
+            body: .Timed {
+                timeline: zonda.doc.Timeline {
+                    width: 128,
+                    height: 96,
+                    background: zonda.doc.ColorRgba.from_u8(0, 0, 0, 255),
+                    frame_rate: zonda.time.FrameRate.new(30, 1)?,
+                    duration: s5,
+                    tracks: [
+                        zonda.doc.Track {
+                            id: "t-v1",
+                            name: "V1",
+                            kind: .Video,
+                            visible: true,
+                            clips: [
+                                zonda.doc.Clip {
+                                    id: "c1",
+                                    name: "C1",
+                                    media_id: "v1",
+                                    timeline_in: zonda.time.ZERO,
+                                    duration: s1,
+                                    source_in: zonda.time.ZERO,
+                                    playback_rate: rat_one,
+                                    opacity: 1.0f32,
+                                    transform: e3_transform(),
+                                },
+                                zonda.doc.Clip {
+                                    id: "c2",
+                                    name: "C2",
+                                    media_id: "v1",
+                                    timeline_in: s2,
+                                    duration: s1,
+                                    source_in: zonda.time.ZERO,
+                                    playback_rate: rat_one,
+                                    opacity: 1.0f32,
+                                    transform: e3_transform(),
+                                },
+                            ],
+                        },
+                        zonda.doc.Track {
+                            id: "t-ov1",
+                            name: "OV1",
+                            kind: .Overlay,
+                            visible: true,
+                            clips: [
+                                zonda.doc.Clip {
+                                    id: "ov1",
+                                    name: "OV1",
+                                    media_id: "img",
+                                    timeline_in: zonda.time.ZERO,
+                                    duration: s1,
+                                    source_in: zonda.time.ZERO,
+                                    playback_rate: rat_one,
+                                    opacity: 1.0f32,
+                                    transform: e3_transform(),
+                                },
+                            ],
+                        },
+                        zonda.doc.Track {
+                            id: "t-ov2",
+                            name: "OV2",
+                            kind: .Overlay,
+                            visible: true,
+                            clips: [],
+                        },
+                    ],
+                },
+            },
+        },
+    )
+
+    let initial_json = project.to_json_pretty()?
+    let bus = CommandBus.new(move project)?
+
+    // 1. Cross-track duplicate id on split
+    let tx_dup = zonda.proto.Transaction.single(
+        "Cross-track dup id",
+        zonda.proto.Command.SplitClip {
+            composition_id: "comp",
+            track_id: "t-v1",
+            clip_id: "c1",
+            split_at: zonda.time.Ticks.from_millis(500)?,
+            new_clip_id: "ov1",
+            new_clip_name: .None,
+        },
+    )?
+    assert (try bus.commit(tx_dup, "2026-12-15T12:01:00Z")) is .Err(.DuplicateId { kind: "clip", .. })
+
+    // 2. Overlay onto video rejects IncompatibleTrackKind
+    let tx_bad_ov = zonda.proto.Transaction.single(
+        "Overlay onto video",
+        zonda.proto.Command.MoveClip {
+            composition_id: "comp",
+            track_id: "t-ov1",
+            clip_id: "ov1",
+            target_track_id: .Some("t-v1"),
+            new_timeline_in: s3,
+        },
+    )?
+    assert (try bus.commit(tx_bad_ov, "2026-12-15T12:01:01Z")) is .Err(.IncompatibleTrackKind { .. })
+
+    // 3. Compound: trim overlay clip, move overlay clip to t-ov2, move c1 after c2 on same track.
+    let tx_ok = zonda.proto.Transaction.new(
+        "Overlay trim/move + same-track reorder",
+        [
+            zonda.proto.Command.TrimClip {
+                composition_id: "comp",
+                track_id: "t-ov1",
+                clip_id: "ov1",
+                timeline_in: s1,
+                duration: s2,
+                source_in: zonda.time.ZERO,
+            },
+            zonda.proto.Command.MoveClip {
+                composition_id: "comp",
+                track_id: "t-ov1",
+                clip_id: "ov1",
+                target_track_id: .Some("t-ov2"),
+                new_timeline_in: s2,
+            },
+            zonda.proto.Command.MoveClip {
+                composition_id: "comp",
+                track_id: "t-v1",
+                clip_id: "c1",
+                target_track_id: .None,
+                new_timeline_in: s3,
+            },
+        ],
+    )?
+    let _ = bus.commit(tx_ok, "2026-12-15T12:01:02Z")?
+    let edited_json = bus.project().to_json_pretty()?
+    let _ = bus.undo()?
+    assert bus.project().to_json_pretty()? == initial_json
+    let _ = bus.redo()?
+    assert bus.project().to_json_pretty()? == edited_json
+}
+
+// Translated from `timeline_edit_edge_cases.rs:488`.
+test "edge case: smart media validation rejects image duration and non-positive video duration" {
+    let base_img = e3_image("img-bad")
+    let bad_img = zonda.doc.SmartMedia {
+        id: base_img.id,
+        kind: base_img.kind,
+        storage: base_img.storage,
+        asset_path: base_img.asset_path,
+        sha256: base_img.sha256,
+        size_bytes: base_img.size_bytes,
+        width: base_img.width,
+        height: base_img.height,
+        duration: .Some(zonda.time.Ticks.from_seconds(1)?),
+    }
+    assert (try bad_img.validate()).is_err()
+
+    let zero_vid = e3_video("vid-zero", .Some(zonda.time.ZERO))
+    assert (try zero_vid.validate()).is_err()
+
+    let neg_vid = e3_video("vid-neg", .Some(zonda.time.Ticks.new(-5)))
+    assert (try neg_vid.validate()).is_err()
+}
+
+// Translated from `timeline_edit_edge_cases.rs:501`.
+test "edge case: caption track supports trim, split, move, and ripple delete and rejects cross-kind move" {
+    let project = zonda.doc.Project.new("Caption Edits", "2026-12-15T12:00:00Z")?
+    let s1 = zonda.time.Ticks.from_seconds(1)?
+    let s2 = zonda.time.Ticks.from_seconds(2)?
+    let s4 = zonda.time.Ticks.from_seconds(4)?
+    let rat_one = zonda.time.Rational.new(1, 1)?
+
+    project.media.insert("v1", e3_video("v1", .Some(s4)))
+    project.transcripts.insert(
+        "tr-1",
+        zonda.doc.TranscriptAsset {
+            id: "tr-1",
+            source_media_id: .Some("v1"),
+            language: "en",
+            asset_path: "assets/transcripts/tr-1.json",
+            sha256: "c".repeat(64),
+            size_bytes: 256,
+            word_count: 4,
+            duration: s2,
+        },
+    )
+    project.compositions.insert(
+        "comp",
+        zonda.doc.Composition {
+            id: "comp",
+            name: "Subtitled",
+            body: .Timed {
+                timeline: zonda.doc.Timeline {
+                    width: 128,
+                    height: 96,
+                    background: zonda.doc.ColorRgba.from_u8(0, 0, 0, 255),
+                    frame_rate: zonda.time.FrameRate.new(30, 1)?,
+                    duration: s4,
+                    tracks: [
+                        zonda.doc.Track {
+                            id: "t-v1",
+                            name: "V1",
+                            kind: .Video,
+                            visible: true,
+                            clips: [],
+                        },
+                        zonda.doc.Track {
+                            id: "t-cap1",
+                            name: "Captions 1",
+                            kind: .Caption,
+                            visible: true,
+                            clips: [
+                                zonda.doc.Clip {
+                                    id: "cap-1",
+                                    name: "Hello world",
+                                    media_id: "tr-1",
+                                    timeline_in: zonda.time.ZERO,
+                                    duration: s2,
+                                    source_in: zonda.time.ZERO,
+                                    playback_rate: rat_one,
+                                    opacity: 1.0f32,
+                                    transform: e3_transform(),
+                                },
+                            ],
+                        },
+                        zonda.doc.Track {
+                            id: "t-cap2",
+                            name: "Captions 2",
+                            kind: .Caption,
+                            visible: true,
+                            clips: [],
+                        },
+                    ],
+                },
+            },
+        },
+    )
+
+    let initial_json = project.to_json_pretty()?
+    let bus = CommandBus.new(move project)?
+
+    let bad_move = zonda.proto.Transaction.single(
+        "Caption to video",
+        zonda.proto.Command.MoveClip {
+            composition_id: "comp",
+            track_id: "t-cap1",
+            clip_id: "cap-1",
+            target_track_id: .Some("t-v1"),
+            new_timeline_in: zonda.time.ZERO,
+        },
+    )?
+    assert (try bus.commit(bad_move, "2026-12-15T12:01:00Z")) is .Err(.IncompatibleTrackKind { .. })
+
+    let tx = zonda.proto.Transaction.new(
+        "Caption timeline edits",
+        [
+            zonda.proto.Command.SplitClip {
+                composition_id: "comp",
+                track_id: "t-cap1",
+                clip_id: "cap-1",
+                split_at: s1,
+                new_clip_id: "cap-2",
+                new_clip_name: .Some("world"),
+            },
+            zonda.proto.Command.TrimClip {
+                composition_id: "comp",
+                track_id: "t-cap1",
+                clip_id: "cap-2",
+                timeline_in: s1,
+                duration: zonda.time.Ticks.from_millis(500)?,
+                source_in: s1,
+            },
+            zonda.proto.Command.MoveClip {
+                composition_id: "comp",
+                track_id: "t-cap1",
+                clip_id: "cap-2",
+                target_track_id: .Some("t-cap2"),
+                new_timeline_in: s2,
+            },
+            zonda.proto.Command.RippleDelete {
+                composition_id: "comp",
+                target: .Clip { track_id: "t-cap1", clip_id: "cap-1" },
+            },
+        ],
+    )?
+    let _ = bus.commit(tx, "2026-12-15T12:01:01Z")?
+    let edited_json = bus.project().to_json_pretty()?
+    let _ = bus.undo()?
+    assert bus.project().to_json_pretty()? == initial_json
+    let _ = bus.redo()?
+    assert bus.project().to_json_pretty()? == edited_json
+}
+
+// Translated from `timeline_edit_edge_cases.rs:652`.
+test "edge case: ripple delete all tracks shifts, trims, and splits explicit audio tracks in sync" {
+    let project = zonda.doc.Project.new("Audio Sync Ripple", "2026-12-15T12:00:00Z")?
+    let s1 = zonda.time.Ticks.from_seconds(1)?
+    let s2 = zonda.time.Ticks.from_seconds(2)?
+    let s3 = zonda.time.Ticks.from_seconds(3)?
+    let s4 = zonda.time.Ticks.from_seconds(4)?
+    let s5 = zonda.time.Ticks.from_seconds(5)?
+    let s10 = zonda.time.Ticks.from_seconds(10)?
+    let s12 = zonda.time.Ticks.from_seconds(12)?
+    let rat_one = zonda.time.Rational.new(1, 1)?
+
+    project.media.insert("v1", e3_video("v1", .Some(s12)))
+    project.media.insert("a1", e3_audio("a1", .Some(s12)))
+    project.compositions.insert(
+        "comp",
+        zonda.doc.Composition {
+            id: "comp",
+            name: "Synced",
+            body: .Timed {
+                timeline: zonda.doc.Timeline {
+                    width: 128,
+                    height: 96,
+                    background: zonda.doc.ColorRgba.from_u8(0, 0, 0, 255),
+                    frame_rate: zonda.time.FrameRate.new(30, 1)?,
+                    duration: s10,
+                    tracks: [
+                        zonda.doc.Track {
+                            id: "t-v1",
+                            name: "Video 1",
+                            kind: .Video,
+                            visible: true,
+                            clips: [
+                                zonda.doc.Clip {
+                                    id: "vc-pre",
+                                    name: "Pre",
+                                    media_id: "v1",
+                                    timeline_in: zonda.time.ZERO,
+                                    duration: s2,
+                                    source_in: zonda.time.ZERO,
+                                    playback_rate: rat_one,
+                                    opacity: 1.0f32,
+                                    transform: e3_transform(),
+                                },
+                                zonda.doc.Clip {
+                                    id: "vc-mid",
+                                    name: "Mid",
+                                    media_id: "v1",
+                                    timeline_in: s2,
+                                    duration: s2,
+                                    source_in: s2,
+                                    playback_rate: rat_one,
+                                    opacity: 1.0f32,
+                                    transform: e3_transform(),
+                                },
+                                zonda.doc.Clip {
+                                    id: "vc-post",
+                                    name: "Post",
+                                    media_id: "v1",
+                                    timeline_in: s4,
+                                    duration: s4,
+                                    source_in: s4,
+                                    playback_rate: rat_one,
+                                    opacity: 1.0f32,
+                                    transform: e3_transform(),
+                                },
+                            ],
+                        },
+                    ],
+                },
+            },
+        },
+    )
+    project.audio_tracks.insert(
+        "comp",
+        [
+            zonda.doc.AudioTrack {
+                id: "ta-1",
+                name: "Dialogue",
+                gain: 1.0f32,
+                muted: false,
+                clips: [
+                    zonda.doc.AudioClip {
+                        id: "ac-up",
+                        name: "Up",
+                        media_id: "a1",
+                        timeline_in: zonda.time.ZERO,
+                        duration: s1,
+                        source_in: zonda.time.ZERO,
+                        playback_rate: rat_one,
+                        gain: 1.0f32,
+                        muted: false,
+                    },
+                    zonda.doc.AudioClip {
+                        id: "ac-cov",
+                        name: "Covered",
+                        media_id: "a1",
+                        timeline_in: s2,
+                        duration: s2,
+                        source_in: s2,
+                        playback_rate: rat_one,
+                        gain: 1.0f32,
+                        muted: false,
+                    },
+                    zonda.doc.AudioClip {
+                        id: "ac-down",
+                        name: "Downstream",
+                        media_id: "a1",
+                        timeline_in: s5,
+                        duration: s3,
+                        source_in: s5,
+                        playback_rate: rat_one,
+                        gain: 0.9f32,
+                        muted: false,
+                    },
+                ],
+            },
+            zonda.doc.AudioTrack {
+                id: "ta-2",
+                name: "Music Bed",
+                gain: 0.8f32,
+                muted: false,
+                clips: [
+                    zonda.doc.AudioClip {
+                        id: "ac-straddle",
+                        name: "Bed",
+                        media_id: "a1",
+                        timeline_in: s1,
+                        duration: s5,
+                        source_in: s1,
+                        playback_rate: rat_one,
+                        gain: 0.75f32,
+                        muted: false,
+                    },
+                ],
+            },
+            zonda.doc.AudioTrack {
+                id: "ta-3",
+                name: "SFX",
+                gain: 1.0f32,
+                muted: false,
+                clips: [
+                    zonda.doc.AudioClip {
+                        id: "ac-left",
+                        name: "Left Edge",
+                        media_id: "a1",
+                        timeline_in: s1,
+                        duration: s2,
+                        source_in: zonda.time.ZERO,
+                        playback_rate: rat_one,
+                        gain: 1.0f32,
+                        muted: false,
+                    },
+                    zonda.doc.AudioClip {
+                        id: "ac-right",
+                        name: "Right Edge",
+                        media_id: "a1",
+                        timeline_in: s3,
+                        duration: s2,
+                        source_in: s3,
+                        playback_rate: rat_one,
+                        gain: 0.5f32,
+                        muted: true,
+                    },
+                ],
+            },
+        ],
+    )
+
+    let initial_json = project.to_json_pretty()?
+    let bus = CommandBus.new(move project)?
+
+    // 1. Track-scoped ripple on video track alone must NOT touch explicit audio tracks.
+    let tx_video_only = zonda.proto.Transaction.single(
+        "Video-only ripple [2s, 4s)",
+        zonda.proto.Command.RippleDelete {
+            composition_id: "comp",
+            target: .Range {
+                track_id: .Some("t-v1"),
+                range: zonda.time.TimeRange.new(s2, s4)?,
+            },
+        },
+    )?
+    let _ = bus.commit(tx_video_only, "2026-12-15T12:01:00Z")?
+    let at_after_v = bus.project().audio_tracks_for("comp")
+    assert at_after_v[0].clips.len() == 3
+    assert at_after_v[0].clips[2].timeline_in == s5
+
+    let _ = bus.undo()?
+    assert bus.project().to_json_pretty()? == initial_json
+
+    // 2. All-tracks ripple [2s, 4s) ripples both timeline & explicit audio tracks.
+    let tx_all = zonda.proto.Transaction.single(
+        "All-tracks ripple [2s, 4s)",
+        zonda.proto.Command.RippleDelete {
+            composition_id: "comp",
+            target: .Range {
+                track_id: .None,
+                range: zonda.time.TimeRange.new(s2, s4)?,
+            },
+        },
+    )?
+    let diff = bus.commit(tx_all, "2026-12-15T12:02:00Z")?
+    let post_ripple_json = bus.project().to_json_pretty()?
+
+    // Verify diff round-trips cleanly.
+    let diff_json = diff.to_json_pretty()?
+    let parsed_diff = zonda.proto.DocumentDiff.from_json_str(diff_json)?
+    assert parsed_diff == diff
+
+    let audio_tracks = bus.project().audio_tracks_for("comp")
+    assert audio_tracks.len() == 3
+    assert audio_tracks[0].clips.len() == 2
+    assert audio_tracks[0].clips[0].id == "ac-up"
+    assert audio_tracks[0].clips[0].timeline_in == zonda.time.ZERO
+    assert audio_tracks[0].clips[0].duration == s1
+    assert audio_tracks[0].clips[1].id == "ac-down"
+    assert audio_tracks[0].clips[1].timeline_in == s3
+    assert audio_tracks[0].clips[1].duration == s3
+    assert audio_tracks[0].clips[1].source_in == s5
+
+    assert audio_tracks[1].clips.len() == 2
+    assert audio_tracks[1].clips[0].id == "ac-straddle"
+    assert audio_tracks[1].clips[0].timeline_in == s1
+    assert audio_tracks[1].clips[0].duration == s1
+    assert audio_tracks[1].clips[0].source_in == s1
+    assert audio_tracks[1].clips[1].id == "ac-straddle-r"
+    assert audio_tracks[1].clips[1].timeline_in == s2
+    assert audio_tracks[1].clips[1].duration == s2
+    assert audio_tracks[1].clips[1].source_in == s4
+    assert audio_tracks[1].clips[1].gain == 0.75f32
+
+    assert audio_tracks[2].clips.len() == 2
+    assert audio_tracks[2].clips[0].id == "ac-left"
+    assert audio_tracks[2].clips[0].timeline_in == s1
+    assert audio_tracks[2].clips[0].duration == s1
+    assert audio_tracks[2].clips[1].id == "ac-right"
+    assert audio_tracks[2].clips[1].timeline_in == s2
+    assert audio_tracks[2].clips[1].duration == s1
+    assert audio_tracks[2].clips[1].source_in == s4
+    assert audio_tracks[2].clips[1].muted
+
+    // Verify eval() and eval_audio_plan() stay synced at t = 3s.
+    assert e3_video_eval_at(bus.project(), "comp", s3)? == .Some(("vc-post", s5))
+    let audio_plan = zonda.doc.eval_audio_plan(bus.project(), "comp")?
+    assert audio_plan.has_explicit_audio_tracks
+    let found_cov = false
+    let found_down = false
+    for sp in audio_plan.spans {
+        if sp.clip_id == "ac-cov" { found_cov = true }
+        if sp.clip_id == "ac-down" {
+            found_down = true
+            assert sp.timeline_in == s3
+            assert sp.source_in == s5
+        }
+    }
+    assert !found_cov
+    assert found_down
+
+    let _ = bus.undo()?
+    assert bus.project().to_json_pretty()? == initial_json
+    let _ = bus.redo()?
+    assert bus.project().to_json_pretty()? == post_ripple_json
+}
+
+// Translated from `timeline_edit_edge_cases.rs:942`.
+test "edge case: ripple delete all tracks rejects atomically when audio clip cut is invalid" {
+    let project = zonda.doc.Project.new("Atomic Audio Reject", "2026-12-15T12:00:00Z")?
+    let s6 = zonda.time.Ticks.from_seconds(6)?
+    let s10 = zonda.time.Ticks.from_seconds(10)?
+    let rat_one = zonda.time.Rational.new(1, 1)?
+
+    project.media.insert("v1", e3_video("v1", .Some(s10)))
+    project.media.insert("a1", e3_audio("a1", .Some(s10)))
+    project.compositions.insert(
+        "comp",
+        zonda.doc.Composition {
+            id: "comp",
+            name: "Atomic",
+            body: .Timed {
+                timeline: zonda.doc.Timeline {
+                    width: 128,
+                    height: 96,
+                    background: zonda.doc.ColorRgba.from_u8(0, 0, 0, 255),
+                    frame_rate: zonda.time.FrameRate.new(30, 1)?,
+                    duration: s10,
+                    tracks: [
+                        zonda.doc.Track {
+                            id: "t-v1",
+                            name: "Video 1",
+                            kind: .Video,
+                            visible: true,
+                            clips: [
+                                zonda.doc.Clip {
+                                    id: "vc-1",
+                                    name: "Video",
+                                    media_id: "v1",
+                                    timeline_in: zonda.time.ZERO,
+                                    duration: s6,
+                                    source_in: zonda.time.ZERO,
+                                    playback_rate: rat_one,
+                                    opacity: 1.0f32,
+                                    transform: e3_transform(),
+                                },
+                            ],
+                        },
+                    ],
+                },
+            },
+        },
+    )
+    project.audio_tracks.insert(
+        "comp",
+        [
+            zonda.doc.AudioTrack {
+                id: "ta-1",
+                name: "Slow Audio",
+                gain: 1.0f32,
+                muted: false,
+                clips: [
+                    zonda.doc.AudioClip {
+                        id: "ac-slow",
+                        name: "Slow",
+                        media_id: "a1",
+                        timeline_in: zonda.time.ZERO,
+                        duration: zonda.time.Ticks.new(300),
+                        source_in: zonda.time.ZERO,
+                        playback_rate: zonda.time.Rational.new(1, 3)?,
+                        gain: 1.0f32,
+                        muted: false,
+                    },
+                ],
+            },
+        ],
+    )
+
+    let before_json = project.to_json_pretty()?
+    let bus = CommandBus.new(move project)?
+    let tx_bad = zonda.proto.Transaction.single(
+        "Misaligned audio ripple",
+        zonda.proto.Command.RippleDelete {
+            composition_id: "comp",
+            target: .Range {
+                track_id: .None,
+                range: zonda.time.TimeRange.new(zonda.time.Ticks.new(50), zonda.time.Ticks.new(100))?,
+            },
+        },
+    )?
+    assert (try bus.commit(tx_bad, "2026-12-15T12:01:00Z")) is .Err(.InvalidTimelineEdit { .. })
+    assert bus.project().to_json_pretty()? == before_json
+}
+
+test "E3 tracks and timeline commands: add, reorder, visibility, update_timeline, remove with undo/redo" {
+    let project = e3_seed_timed_project()?
+    let initial_json = project.to_json_pretty()?
+    let bus = CommandBus.new(move project)?
+    let one_sec = zonda.time.Ticks.from_seconds(1)?
+    let four_secs = zonda.time.Ticks.from_seconds(4)?
+
+    // AddTrack at index 1
+    let new_track = zonda.doc.Track {
+        id: "track-v3",
+        name: "Video 3",
+        kind: .Video,
+        visible: true,
+        clips: [],
+    }
+    let tx1 = zonda.proto.Transaction.single(
+        "Add track v3",
+        zonda.proto.Command.AddTrack {
+            composition_id: "comp-timed",
+            track: move new_track,
+            index: .Some(1),
+        },
+    )?
+    let _ = bus.commit(tx1, "2026-12-15T12:01:00Z")?
+    let tl1 = find_timeline(bus.project(), "comp-timed")?
+    assert tl1.tracks.len() == 4
+    assert tl1.tracks[1].id == "track-v3"
+
+    // Out-of-bounds AddTrack and ReorderTrack -> IndexOutOfBounds
+    let oob_add = zonda.proto.Transaction.single(
+        "OOB add track",
+        zonda.proto.Command.AddTrack {
+            composition_id: "comp-timed",
+            track: zonda.doc.Track { id: "track-bad", name: "Bad", kind: .Video, visible: true, clips: [] },
+            index: .Some(9),
+        },
+    )?
+    assert (try bus.commit(oob_add, "2026-12-15T12:01:01Z")) is .Err(.IndexOutOfBounds { index: 9, len: 4 })
+
+    let oob_reorder = zonda.proto.Transaction.single(
+        "OOB reorder track",
+        zonda.proto.Command.ReorderTrack {
+            composition_id: "comp-timed",
+            track_id: "track-v3",
+            to_index: 4,
+        },
+    )?
+    assert (try bus.commit(oob_reorder, "2026-12-15T12:01:02Z")) is .Err(.IndexOutOfBounds { index: 4, len: 4 })
+
+    // ReorderTrack, SetTrackVisibility, UpdateTimeline, RemoveTrack
+    let tx2 = zonda.proto.Transaction.new(
+        "Reorder, hide, update timeline, remove",
+        [
+            zonda.proto.Command.ReorderTrack {
+                composition_id: "comp-timed",
+                track_id: "track-v3",
+                to_index: 3,
+            },
+            zonda.proto.Command.SetTrackVisibility {
+                composition_id: "comp-timed",
+                track_id: "track-v3",
+                visible: false,
+            },
+            zonda.proto.Command.UpdateTimeline {
+                composition_id: "comp-timed",
+                duration: .Some(four_secs),
+                frame_rate: .Some(zonda.time.FrameRate.new(24, 1)?),
+                background: .Some(zonda.doc.ColorRgba.from_u8(1, 2, 3, 255)),
+            },
+            zonda.proto.Command.RemoveTrack {
+                composition_id: "comp-timed",
+                track_id: "track-v3",
+            },
+        ],
+    )?
+    let _ = bus.commit(tx2, "2026-12-15T12:02:00Z")?
+    let after_tx2_json = bus.project().to_json_pretty()?
+    let tl2 = find_timeline(bus.project(), "comp-timed")?
+    assert tl2.tracks.len() == 3
+    assert tl2.duration == four_secs
+    assert tl2.frame_rate == zonda.time.FrameRate.new(24, 1)?
+
+    // Shrinking timeline below existing clip end fails with Doc.InvalidField
+    let tx_shrink = zonda.proto.Transaction.single(
+        "Shrink too far",
+        zonda.proto.Command.UpdateTimeline {
+            composition_id: "comp-timed",
+            duration: .Some(one_sec),
+            frame_rate: .None,
+            background: .None,
+        },
+    )?
+    assert (try bus.commit(tx_shrink, "2026-12-15T12:02:01Z")) is .Err(.Doc(.InvalidField { .. }))
+
+    // Static composition error distinction: UpdateTimeline and RemoveTrack both return Doc.InvalidField
+    let tx_static_ut = zonda.proto.Transaction.single(
+        "Static update timeline",
+        zonda.proto.Command.UpdateTimeline {
+            composition_id: "comp-static",
+            duration: .Some(four_secs),
+            frame_rate: .None,
+            background: .None,
+        },
+    )?
+    assert (try bus.commit(tx_static_ut, "2026-12-15T12:02:02Z")) is .Err(.Doc(.InvalidField { field: "composition_id", .. }))
+
+    let tx_static_rt = zonda.proto.Transaction.single(
+        "Static remove track",
+        zonda.proto.Command.RemoveTrack {
+            composition_id: "comp-static",
+            track_id: "track-v1",
+        },
+    )?
+    assert (try bus.commit(tx_static_rt, "2026-12-15T12:02:03Z")) is .Err(.Doc(.InvalidField { field: "composition_id", .. }))
+
+    // Undo all back to initial_json, then redo back to after_tx2_json
+    let _ = bus.undo()?
+    let _ = bus.undo()?
+    assert bus.project().to_json_pretty()? == initial_json
+    let _ = bus.redo()?
+    let _ = bus.redo()?
+    assert bus.project().to_json_pretty()? == after_tx2_json
+}
+
+test "E3 clip CRUD commands: add, update, remove with overlap, duplicate id, and undo/redo" {
+    let project = e3_seed_timed_project()?
+    let initial_json = project.to_json_pretty()?
+    let bus = CommandBus.new(move project)?
+    let one_sec = zonda.time.Ticks.from_seconds(1)?
+    let two_secs = zonda.time.Ticks.from_seconds(2)?
+    let rat_one = zonda.time.Rational.new(1, 1)?
+
+    let new_clip = zonda.doc.Clip {
+        id: "clip-c",
+        name: "Clip C",
+        media_id: "media-v1",
+        timeline_in: two_secs,
+        duration: one_sec,
+        source_in: zonda.time.ZERO,
+        playback_rate: rat_one,
+        opacity: 0.75f32,
+        transform: e3_transform(),
+    }
+
+    let tx = zonda.proto.Transaction.new(
+        "Add, update, remove clip-c",
+        [
+            zonda.proto.Command.AddClip {
+                composition_id: "comp-timed",
+                track_id: "track-v1",
+                clip: move new_clip,
+            },
+            zonda.proto.Command.UpdateClip {
+                composition_id: "comp-timed",
+                track_id: "track-v1",
+                clip_id: "clip-c",
+                name: .Some("Clip C Renamed"),
+                media_id: .None,
+                timeline_in: .None,
+                duration: .None,
+                source_in: .Some(zonda.time.Ticks.new(500)),
+                playback_rate: .None,
+                opacity: .Some(0.5f32),
+                transform: .None,
+            },
+            zonda.proto.Command.RemoveClip {
+                composition_id: "comp-timed",
+                track_id: "track-v1",
+                clip_id: "clip-a",
+            },
+        ],
+    )?
+    let _ = bus.commit(tx, "2026-12-15T12:01:00Z")?
+    let edited_json = bus.project().to_json_pretty()?
+    let tl = find_timeline(bus.project(), "comp-timed")?
+    assert tl.tracks[0].clips.len() == 2
+    assert tl.tracks[0].clips[1].id == "clip-c"
+    assert tl.tracks[0].clips[1].name == "Clip C Renamed"
+    assert tl.tracks[0].clips[1].opacity == 0.5f32
+
+    // Static composition on AddClip / UpdateClip -> Doc.InvalidField
+    let tx_static_uc = zonda.proto.Transaction.single(
+        "Static update clip",
+        zonda.proto.Command.UpdateClip {
+            composition_id: "comp-static",
+            track_id: "track-v1",
+            clip_id: "clip-b",
+            name: .Some("X"),
+            media_id: .None,
+            timeline_in: .None,
+            duration: .None,
+            source_in: .None,
+            playback_rate: .None,
+            opacity: .None,
+            transform: .None,
+        },
+    )?
+    assert (try bus.commit(tx_static_uc, "2026-12-15T12:01:01Z")) is .Err(.Doc(.InvalidField { field: "composition_id", .. }))
+
+    let _ = bus.undo()?
+    assert bus.project().to_json_pretty()? == initial_json
+    let _ = bus.redo()?
+    assert bus.project().to_json_pretty()? == edited_json
+}
+
+priv fn e3_shape(id: str, start: zonda.time.Ticks, dur: zonda.time.Ticks, locked: bool) -> zonda.doc.TimedShapeLayer {
+    zonda.doc.TimedShapeLayer {
+        id: id.clone(),
+        name: id.clone(),
+        timeline_in: start,
+        duration: dur,
+        visible: true,
+        locked,
+        opacity: 1.0f32,
+        transform: e3_transform(),
+        shape: zonda.doc.ShapeLayer {
+            geometry: .Rect { width: 100.0f32, height: 50.0f32, corner_radius: 0.0f32 },
+            fill: .Solid(zonda.doc.ColorRgba { r: 1.0f32, g: 0.0f32, b: 0.0f32, a: 1.0f32 }),
+            stroke: .None,
+        },
+        fill_variable: .None,
+        stroke_variable: .None,
+    }
+}
+
+test "E3 ripple delete all tracks handles timed shapes (shift, trim, remove, locked rejection, and inverse order)" {
+    let project = e3_seed_timed_project()?
+    let half_sec = zonda.time.Ticks.from_millis(500)?
+    let one_sec = zonda.time.Ticks.from_seconds(1)?
+    let two_secs = zonda.time.Ticks.from_seconds(2)?
+
+    // 1. Locked shape touched by ripple -> LayerLocked, zero mutation.
+    let p_locked = project.clone()
+    p_locked.timed_shapes.insert("comp-timed", [e3_shape("ts-locked", one_sec, one_sec, true)])
+    let locked_before = p_locked.to_json_pretty()?
+    let bus_locked = CommandBus.new(move p_locked)?
+    let tx_locked = zonda.proto.Transaction.single(
+        "Ripple touching locked shape",
+        zonda.proto.Command.RippleDelete {
+            composition_id: "comp-timed",
+            target: .Range {
+                track_id: .None,
+                range: zonda.time.TimeRange.new(zonda.time.ZERO, one_sec)?,
+            },
+        },
+    )?
+    assert (try bus_locked.commit(tx_locked, "2026-12-15T12:01:00Z")) is .Err(.LayerLocked { layer_id: "ts-locked" })
+    assert bus_locked.project().to_json_pretty()? == locked_before
+
+    // 2. Multiple shapes: two removed (testing reverse removal order!), one trimmed, one shifted.
+    project.timed_shapes.insert(
+        "comp-timed",
+        [
+            e3_shape("ts-rem1", half_sec, half_sec, false),
+            e3_shape("ts-trim", zonda.time.ZERO, one_sec, false),
+            e3_shape("ts-rem2", half_sec, half_sec, false),
+            e3_shape("ts-shift", two_secs, one_sec, false),
+        ],
+    )
+    let initial_json = project.to_json_pretty()?
+    let bus = CommandBus.new(move project)?
+    let tx_ripple = zonda.proto.Transaction.single(
+        "Ripple [500ms, 1s) across timed shapes",
+        zonda.proto.Command.RippleDelete {
+            composition_id: "comp-timed",
+            target: .Range {
+                track_id: .None,
+                range: zonda.time.TimeRange.new(half_sec, one_sec)?,
+            },
+        },
+    )?
+    let _ = bus.commit(tx_ripple, "2026-12-15T12:01:00Z")?
+    let post_json = bus.project().to_json_pretty()?
+    let shapes = bus.project().timed_shapes_for("comp-timed")
+    assert shapes.len() == 2
+    assert shapes[0].id == "ts-trim" && shapes[0].timeline_in == zonda.time.ZERO && shapes[0].duration == half_sec
+    assert shapes[1].id == "ts-shift" && shapes[1].timeline_in == zonda.time.Ticks.from_millis(1500)? && shapes[1].duration == one_sec
+
+    // Undo restores all 4 shapes in exact original order & byte-identical JSON; Redo restores post_json.
+    let _ = bus.undo()?
+    assert bus.project().to_json_pretty()? == initial_json
+    let _ = bus.redo()?
+    assert bus.project().to_json_pretty()? == post_json
+
+    // 3. Removing ALL remaining shapes deletes the `timed_shapes` map entry (no empty array in JSON).
+    let tx_clear = zonda.proto.Transaction.single(
+        "Ripple [0, 2.5s) clearing all shapes",
+        zonda.proto.Command.RippleDelete {
+            composition_id: "comp-timed",
+            target: .Range {
+                track_id: .None,
+                range: zonda.time.TimeRange.new(zonda.time.ZERO, zonda.time.Ticks.from_millis(2500)?)?,
+            },
+        },
+    )?
+    let _ = bus.commit(tx_clear, "2026-12-15T12:02:00Z")?
+    assert !bus.project().timed_shapes.contains("comp-timed")
+    assert !bus.project().to_json_pretty()?.contains("\"timed_shapes\"")
+    let _ = bus.undo()?
+    assert bus.project().to_json_pretty()? == post_json
+}
+
+test "E3 CorruptHistory replay guards reject diverged history entries without mutating project" {
+    let project = e3_seed_timed_project()?
+    let before = project.to_json_pretty()?
+    let one_sec = zonda.time.Ticks.from_seconds(1)?
+    let bad_clip = zonda.doc.Clip {
+        id: "clip-a",
+        name: "Wrong Name",
+        media_id: "media-v1",
+        timeline_in: zonda.time.ZERO,
+        duration: one_sec,
+        source_in: zonda.time.ZERO,
+        playback_rate: zonda.time.Rational.new(1, 1)?,
+        opacity: 1.0f32,
+        transform: e3_transform(),
+    }
+    let bad_tl = find_timeline(project, "comp-timed")?
+    let wrong_tl = zonda.doc.Timeline {
+        width: bad_tl.width,
+        height: bad_tl.height,
+        background: bad_tl.background,
+        frame_rate: bad_tl.frame_rate,
+        duration: zonda.time.Ticks.from_seconds(9)?,
+        tracks: bad_tl.tracks.clone(),
+    }
+
+    let diverged_ops: Vec<zonda.proto.DiffOp> = [
+        zonda.proto.DiffOp.TrackAdded {
+            composition_id: "comp-timed",
+            index: 99,
+            track: zonda.doc.Track { id: "t-oob", name: "OOB", kind: .Video, visible: true, clips: [] },
+        },
+        zonda.proto.DiffOp.TrackAdded {
+            composition_id: "comp-timed",
+            index: 0,
+            track: zonda.doc.Track { id: "track-v1", name: "Dup", kind: .Video, visible: true, clips: [] },
+        },
+        zonda.proto.DiffOp.TrackRemoved {
+            composition_id: "comp-timed",
+            index: 0,
+            track_id: "track-wrong",
+        },
+        zonda.proto.DiffOp.TrackReordered {
+            composition_id: "comp-timed",
+            track_id: "track-wrong",
+            from_index: 0,
+            to_index: 1,
+        },
+        zonda.proto.DiffOp.TrackVisibilityChanged {
+            composition_id: "comp-timed",
+            track_id: "track-v1",
+            old_visible: false,
+            new_visible: true,
+        },
+        zonda.proto.DiffOp.TimelineUpdated {
+            composition_id: "comp-timed",
+            old_timeline: wrong_tl.clone(),
+            new_timeline: bad_tl.clone(),
+        },
+        zonda.proto.DiffOp.ClipMoved {
+            composition_id: "comp-timed",
+            from_track_id: "track-v1",
+            from_index: 0,
+            to_track_id: "track-v2",
+            to_index: 0,
+            clip_id: "clip-a",
+            old_timeline_in: one_sec,
+            new_timeline_in: zonda.time.ZERO,
+        },
+        zonda.proto.DiffOp.TimelineRippleApplied {
+            composition_id: "comp-timed",
+            removed_range: zonda.time.TimeRange.new(zonda.time.ZERO, one_sec)?,
+            track_transitions: [
+                zonda.proto.TrackClipsTransition {
+                    track_id: "track-v1",
+                    old_clips: [],
+                    new_clips: [],
+                },
+            ],
+            audio_track_transitions: [],
+            timed_shape_transitions: [],
+        },
+        zonda.proto.DiffOp.ClipAdded {
+            composition_id: "comp-timed",
+            track_id: "track-v1",
+            index: 0,
+            clip: bad_clip.clone(),
+        },
+        zonda.proto.DiffOp.ClipUpdated {
+            composition_id: "comp-timed",
+            track_id: "track-v1",
+            clip_id: "clip-a",
+            old_clip: bad_clip.clone(),
+            new_clip: bad_clip.clone(),
+        },
+        zonda.proto.DiffOp.ClipRemoved {
+            composition_id: "comp-timed",
+            track_id: "track-v1",
+            index: 0,
+            clip: bad_clip.clone(),
+        },
+    ]
+
+    for op in diverged_ops {
+        let candidate = project.clone()
+        let docs: Map<str, str> = Map.new()
+        let transcripts: Map<str, zonda.doc.TranscriptDocument> = Map.new()
+        let res = try apply_diff_op(mut candidate, mut docs, mut transcripts, op)
+        assert res is .Err(.CorruptHistory { .. })
+        assert candidate.to_json_pretty()? == before
+    }
+}

@@ -1,0 +1,584 @@
+// E6 tests: Variables, Layer bindings and Copy Docs, in memory and on disk. Ported from
+// `acceptance_variables_transactions_and_undo.rs`, `variables_engine_edge_cases.rs`,
+// `copy_doc_edge_cases.rs` and `acceptance_copy_docs_and_snapshots.rs`. Where a Rust test edits a
+// Page or Deliverable name next to an E6 command, a Variable stands in for it here.
+namespace zonda.engine
+
+const VC_AT: str = "2026-12-15T15:01:00Z"
+const VC_WHITE: str = "{\"r\":1,\"g\":1,\"b\":1,\"a\":1}"
+
+priv fn vc_text_layer(id: str, locked: bool) -> str {
+    "{\"id\":\"$id\",\"name\":\"Title\",\"visible\":true,\"locked\":$locked,\"opacity\":1,\"transform\":{\"x\":128,\"y\":64,\"scale_x\":1,\"scale_y\":1,\"rotation_deg\":0},\"content\":{\"kind\":\"text\",\"text\":\"TOKEN\",\"language\":\"en\",\"style\":{\"font_family\":\"sans-serif\",\"font_size\":40,\"font_weight\":700,\"color\":$VC_WHITE,\"alignment\":\"center\",\"max_width\":220}}}"
+}
+
+priv fn vc_image_layer(id: str) -> str {
+    "{\"id\":\"$id\",\"name\":\"Image\",\"visible\":true,\"locked\":false,\"opacity\":1,\"transform\":{\"x\":50,\"y\":50,\"scale_x\":1,\"scale_y\":1,\"rotation_deg\":0},\"content\":{\"kind\":\"image\",\"media_id\":\"img-1\"}}"
+}
+
+priv fn vc_deliverable(id: str) -> str {
+    "\"$id\":{\"id\":\"$id\",\"name\":\"Poster $id\",\"composition_id\":\"comp-main\",\"format\":\"png\",\"width\":256,\"height\":128}"
+}
+
+/// One static page with a text, an image and a locked text Layer, and two Deliverables.
+priv fn vc_project() -> zonda.doc.Project fails { zonda.doc.DocError } {
+    let layers = std.text.join([vc_text_layer("layer-title", false), vc_image_layer("layer-img"), vc_text_layer("layer-locked", true)], ",")
+    let sha = "a".repeat(64)
+    zonda.doc.Project.from_json_str("{\"schema_version\":1,\"title\":\"E6\",\"created_at\":\"2026-12-15T15:00:00Z\",\"updated_at\":\"2026-12-15T15:00:00Z\",\"media\":{\"img-1\":{\"id\":\"img-1\",\"kind\":\"image\",\"storage\":\"copied_asset\",\"asset_path\":\"assets/img-1.png\",\"sha256\":\"$sha\",\"size_bytes\":512,\"width\":64,\"height\":64}},\"compositions\":{\"comp-main\":{\"id\":\"comp-main\",\"name\":\"Main\",\"body\":{\"kind\":\"static\",\"pages\":[{\"id\":\"page-1\",\"name\":\"One\",\"width\":256,\"height\":128,\"background\":{\"r\":0,\"g\":0,\"b\":0,\"a\":1},\"layers\":[$layers]}]}}},\"deliverables\":{${vc_deliverable("d1")},${vc_deliverable("d2")}}}")?
+}
+
+priv fn vc_color(r: u8, g: u8, b: u8) -> zonda.doc.VariableValue {
+    zonda.doc.VariableValue.Color(zonda.doc.ColorRgba.from_u8(r, g, b, 255))
+}
+
+priv fn vc_id(raw: str) -> zonda.doc.VariableId { zonda.doc.VariableId { raw: raw.clone() } }
+
+priv fn vc_define(id: str, value: zonda.doc.VariableValue) -> zonda.proto.Command {
+    .DefineVariable { variable: zonda.doc.Variable { id: vc_id(id), value: value.clone() } }
+}
+
+priv fn vc_define_ext(id: str, value: zonda.doc.VariableValue, ext: Map<str, str>) -> zonda.proto.Command {
+    .DefineVariable { variable: zonda.doc.Variable { id: vc_id(id), name: .Some("Primary"), value: value.clone(), ext: ext.clone() } }
+}
+
+priv fn vc_set(id: str, value: zonda.doc.VariableValue) -> zonda.proto.Command {
+    .SetVariable { variable_id: vc_id(id), value: value.clone(), ext: .None }
+}
+
+priv fn vc_bind(layer: str, property: zonda.doc.LayerProperty, id: Option<str>) -> zonda.proto.Command {
+    let variable_id: Option<zonda.doc.VariableId> = match id {
+        .Some(raw) => .Some(vc_id(raw)),
+        .None => .None,
+    }
+    .BindLayerVariable { composition_id: "comp-main", page_id: "page-1", layer_id: layer.clone(), property, variable_id }
+}
+
+priv fn vc_create(deliverable: str, id: str, path: str, content: str) -> zonda.proto.Command {
+    .CreateCopyDoc {
+        deliverable_id: deliverable.clone(),
+        copy_doc: zonda.doc.CopyDoc { id: id.clone(), title: "Copy $id", path: path.clone(), language: .Some("es-419") },
+        content: content.clone(),
+    }
+}
+
+priv fn vc_update(deliverable: str, id: str, content: str) -> zonda.proto.Command {
+    .UpdateCopyDoc { deliverable_id: deliverable.clone(), copy_doc_id: id.clone(), content: content.clone() }
+}
+
+priv fn vc_upsert(path: str, content: str) -> zonda.proto.Command {
+    .UpsertCopyDoc { path: path.clone(), content: content.clone() }
+}
+
+priv fn vc_delete(path: str) -> zonda.proto.Command {
+    .DeleteCopyDoc { path: path.clone() }
+}
+
+priv fn vc_tx(commands: Vec<zonda.proto.Command>) -> zonda.proto.Transaction fails { zonda.proto.ProtoError } {
+    zonda.proto.Transaction.new("E6 edit", commands.clone())?
+}
+
+priv fn vc_title_is(project: zonda.doc.Project, color: zonda.doc.VariableValue) -> bool fails { zonda.doc.DocError } {
+    let scene = zonda.doc.eval_deliverable(project, "d1")?
+    match scene.layers[0] {
+        .Text(t) => zonda.doc.VariableValue.Color(t.style.color) == color,
+        _ => false,
+    }
+}
+
+priv fn vc_has_ext(project: zonda.doc.Project, id: str, ext: Map<str, str>) -> bool {
+    match project.variable(id) {
+        .Some(variable) => variable.ext == ext,
+        .None => false,
+    }
+}
+
+/// A project folder under `root` holding `vc_project`.
+priv fn vc_seed(root: str, name: str) -> str needs { std.sys.Fs } fails { std.sys.IoError, zonda.doc.DocError } {
+    let dir = "$root/$name"
+    std.sys.Fs.create_dir_mode(dir, 511u32)?
+    let _ = zonda.doc.save_project_dir(dir, vc_project()?)?
+    zonda.doc.canonicalize_existing(dir)?
+}
+
+/// Every file and folder below `dir` with its bytes, so that two states of a project folder can be
+/// compared whole. Links are named and not followed.
+priv fn vc_tree(dir: str, rel: str, mut into: Vec<str>) needs { std.sys.Fs } fails { std.sys.IoError } {
+    let names: Vec<str> = []
+    for entry in std.sys.Fs.list("$dir$rel")? { names.push(entry.name.clone()) }
+    names.sort()
+    for name in names {
+        let child = "$rel/$name"
+        let stat = std.sys.Fs.stat("$dir$child")?
+        match stat.kind {
+            .Dir => {
+                into.push("$child/")
+                vc_tree(dir, child, mut into)?
+            },
+            .File => into.push("$child ${zonda.doc.sha256_bytes(std.sys.Fs.read("$dir$child")?)}"),
+            _ => into.push("$child (link)"),
+        }
+    }
+}
+
+priv fn vc_files(dir: str) -> Vec<str> needs { std.sys.Fs } fails { std.sys.IoError } {
+    let out: Vec<str> = []
+    vc_tree(dir, "", mut out)?
+    out
+}
+
+priv fn vc_chmod(path: str, mode: u32) needs { std.sys.Fs } fails { std.sys.IoError } {
+    let fd = std.sys.Fs.open(path, .Read)?
+    defer std.sys.Fs.close_quiet(move fd)
+    std.sys.set_file_mode(fd, mode)?
+}
+
+priv fn vc_unlock(path: str) needs { std.sys.Fs } {
+    let res = try vc_chmod(path, 493u32)
+    let _ = res
+}
+
+test "define, set and bind Variable transactions are atomic and undo and redo across a restart" {
+    provide { std.sys.Host } {
+        let td = std.test.TempDir.new_in("/tmp", "zonda_e6")?
+        defer std.test.TempDir.close_quiet(move td)
+        let dir = vc_seed(td.path(), "undo-rebind")?
+        let store = ProjectStore.open(dir)?
+        let red = vc_color(240, 30, 30)
+        let blue = vc_color(30, 110, 250)
+        let green = vc_color(40, 220, 90)
+        let ext_v1: Map<str, str> = Map.new()
+        ext_v1.insert("org.example.palette", "{\"rev\":1}")
+        let ext_v2: Map<str, str> = Map.new()
+        ext_v2.insert("org.example.palette", "{\"rev\":2}")
+
+        let d1 = store.commit(vc_tx([
+            vc_define_ext("color.primary", red, ext_v1),
+            vc_define("color.secondary", green),
+            vc_bind("layer-title", .TextColor, .Some("color.primary")),
+        ])?, VC_AT)?
+        assert d1.revision == 1
+        assert d1.kind == .Commit
+        assert vc_title_is(store.project(), red)?
+        let after_tx1 = store.project().to_json_pretty()?
+
+        let set = zonda.proto.Command.SetVariable { variable_id: vc_id("color.primary"), value: blue.clone(), ext: .Some(ext_v2.clone()) }
+        assert store.commit(vc_tx([set])?, VC_AT)?.revision == 2
+        assert vc_title_is(store.project(), blue)?
+        assert vc_has_ext(store.project(), "color.primary", ext_v2)
+
+        assert store.commit(vc_tx([vc_bind("layer-title", .TextColor, .Some("color.secondary"))])?, VC_AT)?.revision == 3
+        assert vc_title_is(store.project(), green)?
+        let after_tx3 = store.project().to_json_pretty()?
+
+        let reopened = ProjectStore.open(dir)?
+        assert reopened.project().to_json_pretty()? == after_tx3
+
+        assert reopened.undo()?.kind == .Undo
+        assert vc_title_is(reopened.project(), blue)?
+        assert reopened.project().layer_binding("comp-main", "page-1", "layer-title", .TextColor) == .Some(vc_id("color.primary"))
+        let _ = reopened.undo()?
+        assert reopened.project().to_json_pretty()? == after_tx1
+        let _ = reopened.undo()?
+        assert reopened.project().variables.is_empty()
+        assert reopened.project().variable_bindings.is_empty()
+        assert vc_title_is(reopened.project(), vc_color(255, 255, 255))?
+
+        for want in [red, blue, green] {
+            assert reopened.redo()?.kind == .Redo
+            assert vc_title_is(reopened.project(), want)?
+        }
+        assert reopened.project().to_json_pretty()? == after_tx3
+    }
+}
+
+test "an undefined Variable or a type mismatch rolls back the whole transaction" {
+    let bus = CommandBus.new(vc_project()?)?
+    let _ = bus.commit(vc_tx([vc_define("color.base", vc_color(200, 50, 50)), vc_define("copy.base", .String("Hello"))])?, VC_AT)?
+    let before = bus.project().to_json_pretty()?
+
+    let undefined = try bus.commit(vc_tx([
+        vc_define("color.temp", vc_color(1, 2, 3)),
+        vc_bind("layer-title", .TextColor, .Some("color.missing")),
+    ])?, VC_AT)
+    assert undefined is .Err(.NotFound { kind: "variable", .. })
+
+    let wrong_bind = try bus.commit(vc_tx([
+        vc_set("color.base", vc_color(0, 255, 0)),
+        vc_bind("layer-title", .TextColor, .Some("copy.base")),
+    ])?, VC_AT)
+    assert wrong_bind is .Err(.VariableTypeMismatch { expected: .Color, actual: .String, .. })
+
+    let wrong_set = try bus.commit(vc_tx([
+        vc_define("color.temp", vc_color(1, 2, 3)),
+        vc_set("color.base", .Scalar(42.0f32)),
+    ])?, VC_AT)
+    assert wrong_set is .Err(.VariableTypeMismatch { expected: .Color, actual: .Scalar, .. })
+
+    assert bus.project().to_json_pretty()? == before
+    assert bus.revision() == 1
+    assert bus.undo_len() == 1
+}
+
+test "a failed Variable transaction leaves the project folder as it was" {
+    provide { std.sys.Host } {
+        let td = std.test.TempDir.new_in("/tmp", "zonda_e6")?
+        defer std.test.TempDir.close_quiet(move td)
+        let dir = vc_seed(td.path(), "atomic-rollback")?
+        let store = ProjectStore.open(dir)?
+        let before = vc_files(dir)?
+        let res = try store.commit(vc_tx([vc_define("color.base", vc_color(10, 20, 30)), vc_set("color.ghost", vc_color(1, 1, 1))])?, VC_AT)
+        assert res is .Err(.NotFound { kind: "variable", .. })
+        assert vc_files(dir)? == before
+        assert store.revision() == 0
+    }
+}
+
+test "duplicate Variables, locked Layers, wrong targets and out of range bound values are refused" {
+    let bus = CommandBus.new(vc_project()?)?
+    let ext: Map<str, str> = Map.new()
+    ext.insert("org.example.src", "\"v1\"")
+    let _ = bus.commit(vc_tx([
+        vc_define_ext("color.a", vc_color(200, 10, 10), ext),
+        vc_define("scalar.opacity", .Scalar(0.8f32)),
+        vc_bind("layer-img", .Opacity, .Some("scalar.opacity")),
+    ])?, VC_AT)?
+    let before = bus.project().to_json_pretty()?
+
+    let duplicate = try bus.commit(vc_tx([vc_define("color.a", vc_color(0, 0, 0))])?, VC_AT)
+    assert duplicate is .Err(.DuplicateId { kind: "variable", .. })
+    let wrong_layer = try bus.commit(vc_tx([vc_bind("layer-img", .TextColor, .Some("color.a"))])?, VC_AT)
+    assert wrong_layer is .Err(.Doc(.UnsupportedBindingTarget { .. }))
+    let too_opaque = try bus.commit(vc_tx([vc_set("scalar.opacity", .Scalar(1.5f32))])?, VC_AT)
+    assert too_opaque is .Err(.Doc(_))
+    let locked = try bus.commit(vc_tx([vc_bind("layer-locked", .TextColor, .Some("color.a"))])?, VC_AT)
+    assert locked is .Err(.LayerLocked { .. })
+    // Unbinding is refused in the same places, even with nothing bound.
+    let unbind_locked = try bus.commit(vc_tx([vc_bind("layer-locked", .TextColor, .None)])?, VC_AT)
+    assert unbind_locked is .Err(.LayerLocked { .. })
+    assert bus.project().to_json_pretty()? == before
+
+    // No `ext` in the command keeps the metadata.
+    let _ = bus.commit(vc_tx([vc_set("color.a", vc_color(10, 200, 10))])?, VC_AT)?
+    assert vc_has_ext(bus.project(), "color.a", ext)
+    let _ = bus.undo()?
+    assert bus.project().to_json_pretty()? == before
+}
+
+test "a new binding past the limit is refused, but rebinding and unbinding still work" {
+    // Applied without a bus, because validating a project with this many bindings takes seconds.
+    let project = vc_project()?
+    let docs: Map<str, str> = Map.new()
+    let transcripts: Map<str, zonda.doc.TranscriptDocument> = Map.new()
+    let _ = apply_command(mut project, mut docs, mut transcripts, vc_define("n1", .Scalar(0.5f32)))?
+    let _ = apply_command(mut project, mut docs, mut transcripts, vc_define("n2", .Scalar(0.25f32)))?
+    let _ = apply_command(mut project, mut docs, mut transcripts, vc_bind("layer-img", .Opacity, .Some("n1")))?
+    for i in 1..zonda.doc.MAX_VARIABLE_BINDINGS {
+        project.variable_bindings.push(zonda.doc.LayerVariableBinding {
+            composition_id: "comp-main",
+            page_id: "page-1",
+            layer_id: "z$i",
+            property: .Opacity,
+            variable_id: vc_id("n1"),
+        })
+    }
+    let bind_title = vc_bind("layer-title", .Opacity, .Some("n1"))
+    let full = try apply_command(mut project, mut docs, mut transcripts, bind_title)
+    assert full is .Err(.Doc(.InvalidField { field: "variable_bindings", reason: "project exceeds maximum allowed variable bindings" }))
+    let _ = apply_command(mut project, mut docs, mut transcripts, vc_bind("layer-img", .Opacity, .Some("n2")))?
+    let _ = apply_command(mut project, mut docs, mut transcripts, vc_bind("layer-img", .Opacity, .None))?
+    let _ = apply_command(mut project, mut docs, mut transcripts, bind_title)?
+    assert project.variable_bindings.len() == zonda.doc.MAX_VARIABLE_BINDINGS
+}
+
+test "deleting a bound Variable takes its bindings along and undo brings both back" {
+    let bus = CommandBus.new(vc_project()?)?
+    let _ = bus.commit(vc_tx([
+        vc_define("color.a", vc_color(1, 2, 3)),
+        vc_define("color.free", vc_color(4, 5, 6)),
+        vc_bind("layer-title", .TextColor, .Some("color.a")),
+    ])?, VC_AT)?
+    let bound = bus.project().to_json_pretty()?
+
+    let _ = bus.commit(vc_tx([.DeleteVariable { variable_id: vc_id("color.a") }])?, "2026-12-15T15:02:00Z")?
+    assert bus.project().variable("color.a").is_none()
+    assert bus.project().variable_bindings.is_empty()
+    let deleted = bus.project().to_json_pretty()?
+    let _ = bus.undo()?
+    assert bus.project().to_json_pretty()? == bound
+    let _ = bus.redo()?
+    assert bus.project().to_json_pretty()? == deleted
+
+    let _ = bus.commit(vc_tx([.DeleteVariable { variable_id: vc_id("color.free") }])?, VC_AT)?
+    assert bus.project().variables.is_empty()
+    let again = try bus.commit(vc_tx([.DeleteVariable { variable_id: vc_id("color.free") }])?, VC_AT)
+    assert again is .Err(.NotFound { kind: "variable", .. })
+}
+
+test "an empty Copy Doc is allowed and a path belongs to one Deliverable only" {
+    let bus = CommandBus.new(vc_project()?)?
+    let _ = bus.commit(vc_tx([vc_create("d1", "doc-empty", "docs/blank.md", "")])?, VC_AT)?
+    assert bus.copy_doc_content("docs/blank.md") == .Some("")
+    let taken = try bus.commit(vc_tx([vc_create("d2", "doc-other", "docs/blank.md", "collide")])?, VC_AT)
+    assert taken is .Err(.DuplicateId { kind: "copy_doc_path", .. })
+    assert bus.copy_doc_content("docs/blank.md") == .Some("")
+    assert bus.revision() == 1
+}
+
+test "a loose Copy Doc can be deleted, an attached one cannot, and missing differs from empty" {
+    let bus = CommandBus.new(vc_project()?)?
+    let _ = bus.commit(vc_tx([vc_upsert("docs/loose.md", ""), vc_create("d1", "a", "docs/a.md", "a")])?, VC_AT)?
+    let attached = try bus.commit(vc_tx([vc_delete("docs/a.md")])?, VC_AT)
+    assert attached is .Err(.Doc(.InvalidField { field: "copy_docs", .. }))
+    let _ = bus.commit(vc_tx([vc_delete("docs/loose.md")])?, VC_AT)?
+    assert bus.copy_doc_content("docs/loose.md").is_none()
+    let _ = bus.undo()?
+    assert bus.copy_doc_content("docs/loose.md") == .Some("")
+    let _ = bus.undo()?
+    assert bus.copy_docs().is_empty()
+    let _ = bus.redo()?
+    assert bus.copy_doc_content("docs/loose.md") == .Some("")
+}
+
+test "Copy Docs are written as UTF-8 Markdown and undo and redo across a restart" {
+    provide { std.sys.Host } {
+        let td = std.test.TempDir.new_in("/tmp", "zonda_e6")?
+        defer std.test.TempDir.close_quiet(move td)
+        let dir = vc_seed(td.path(), "copy-doc-undo-redo")?
+        let project_path = "$dir/zonda.json"
+        let en_disk = "$dir/docs/script-en.md"
+        let es_disk = "$dir/docs/es/caption.md"
+        let en_v1 = "# Launch Script\n\nWelcome to Zonda Studio.\n"
+        let es_v1 = "# Título en Español\n\n¡Creatividad sin límites! áéíóúñ ÁÉÍÓÚÑ ¿¡\n"
+        let es_v2 = "# Título Actualizado\n\n¿Listos para crear? ¡Sí! ñandú, pingüino, acción.\n"
+        let store = ProjectStore.open(dir)?
+        let rev0 = std.sys.Fs.read(project_path)?
+
+        let d1 = store.commit(vc_tx([
+            vc_define("color.a", vc_color(1, 2, 3)),
+            vc_create("d1", "copy-en", "docs/script-en.md", en_v1),
+            vc_create("d1", "copy-es", "docs/es/caption.md", es_v1),
+        ])?, VC_AT)?
+        assert (d1.base_revision, d1.revision, d1.ops.len()) == (0, 1, 3)
+        assert d1.ops[1].op_tag() == "copy_doc_created"
+        assert std.sys.Fs.read_text(en_disk)? == en_v1
+        assert std.sys.Fs.read_text(es_disk)? == es_v1
+        assert store.copy_doc_content("docs/es/caption.md") == .Some(es_v1.clone())
+        let rev1 = std.sys.Fs.read(project_path)?
+
+        let d2 = store.commit(vc_tx([vc_set("color.a", vc_color(9, 9, 9)), vc_update("d1", "copy-es", es_v2)])?, "2026-12-15T15:02:00Z")?
+        assert d2.ops[1].op_tag() == "copy_doc_updated"
+        assert std.sys.Fs.read_text(es_disk)? == es_v2
+        let rev2 = std.sys.Fs.read(project_path)?
+
+        let reopened = ProjectStore.open(dir)?
+        assert reopened.copy_doc_content("docs/script-en.md") == .Some(en_v1.clone())
+        assert reopened.copy_doc_content("docs/es/caption.md") == .Some(es_v2.clone())
+
+        let _ = reopened.undo()?
+        assert std.sys.Fs.read(project_path)? == rev1
+        assert std.sys.Fs.read_text(es_disk)? == es_v1
+        let _ = reopened.undo()?
+        assert std.sys.Fs.read(project_path)? == rev0
+        assert !std.sys.Fs.exists(en_disk)?
+        assert !std.sys.Fs.exists(es_disk)?
+        assert reopened.copy_docs().is_empty()
+
+        let again = ProjectStore.open(dir)?
+        let _ = again.redo()?
+        assert std.sys.Fs.read(project_path)? == rev1
+        assert std.sys.Fs.read_text(es_disk)? == es_v1
+        let _ = again.redo()?
+        assert std.sys.Fs.read(project_path)? == rev2
+        assert std.sys.Fs.read_text(en_disk)? == en_v1
+        assert std.sys.Fs.read_text(es_disk)? == es_v2
+    }
+}
+
+test "Copy Doc paths outside docs/ and half-failed transactions never touch the disk" {
+    provide { std.sys.Host } {
+        let td = std.test.TempDir.new_in("/tmp", "zonda_e6")?
+        defer std.test.TempDir.close_quiet(move td)
+        let dir = vc_seed(td.path(), "adversarial-tx")?
+        let secret = "${td.path()}/outside-secret.md"
+        std.sys.Fs.write(secret, std.bytes.of_str("DO NOT TOUCH"))?
+        let store = ProjectStore.open(dir)?
+        let before = vc_files(dir)?
+
+        for path in ["../outside-secret.md", "docs/../outside-secret.md", "/etc/passwd", "/tmp/pwned.md", "assets/bad.md", "docs\\bad.md", "docs/bad.txt"] {
+            let built = try vc_tx([vc_create("d1", "bad-doc", path, "pwned")])
+            assert built is .Err(.Doc(.PathTraversal { .. })) || built is .Err(.Doc(.InvalidField { .. }))
+            // The engine checks again, for a transaction that was built by hand.
+            let raw = zonda.proto.Transaction { label: "Bypassed", commands: [vc_create("d1", "bad-doc", path, "pwned")] }
+            let res = try store.commit(raw, VC_AT)
+            assert res is .Err(.Proto(.Doc(_)))
+        }
+
+        let half = try store.commit(vc_tx([
+            vc_create("d1", "doc-good", "docs/should-not-exist.md", "# Never on disk\n"),
+            vc_update("d1", "nonexistent", "boom"),
+        ])?, VC_AT)
+        assert half is .Err(.NotFound { kind: "copy_doc", .. })
+        assert store.revision() == 0
+        assert vc_files(dir)? == before
+        assert std.sys.Fs.read_text(secret)? == "DO NOT TOUCH"
+    }
+}
+
+test "a symlink planted at docs/ after opening fails the commit before zonda.json changes" {
+    provide { std.sys.Host } {
+        let td = std.test.TempDir.new_in("/tmp", "zonda_e6")?
+        defer std.test.TempDir.close_quiet(move td)
+        let dir = vc_seed(td.path(), "post-open-symlink")?
+        let outside = "${td.path()}/outside-target"
+        std.sys.Fs.create_dir_mode(outside, 511u32)?
+        let store = ProjectStore.open(dir)?
+        std.sys.Fs.symlink(outside, "$dir/docs")?
+        let before = vc_files(dir)?
+        let res = try store.commit(vc_tx([vc_create("d1", "doc-1", "docs/blocked.md", "should not write")])?, VC_AT)
+        assert res is .Err(.Doc(.PathTraversal { .. }))
+        assert store.revision() == 0
+        assert vc_files(dir)? == before
+        assert std.sys.Fs.list(outside)?.len() == 0
+    }
+}
+
+test "a file the project does not know is never overwritten by create or redo" {
+    provide { std.sys.Host } {
+        let td = std.test.TempDir.new_in("/tmp", "zonda_e6")?
+        defer std.test.TempDir.close_quiet(move td)
+        let dir = vc_seed(td.path(), "unattached-collision")?
+        std.sys.Fs.create_dir_mode("$dir/docs", 511u32)?
+        std.sys.Fs.write("$dir/docs/x.md", std.bytes.of_str("# Hand-written\n\n¡No borrar!\n"))?
+        let store = ProjectStore.open(dir)?
+        let before = vc_files(dir)?
+
+        let create = try store.commit(vc_tx([vc_create("d1", "doc-x", "docs/x.md", "")])?, VC_AT)
+        assert create is .Err(.DuplicateId { kind: "copy_doc_path", id: "docs/x.md" })
+        let nothing = try store.undo()
+        assert nothing is .Err(.NothingToUndo)
+        // The new file next to the colliding one must not appear either.
+        let both = try store.commit(vc_tx([
+            vc_create("d1", "doc-fresh", "docs/fresh.md", "# Should not be written\n"),
+            vc_create("d1", "doc-x2", "docs/x.md", "overwrite"),
+        ])?, VC_AT)
+        assert both is .Err(.DuplicateId { kind: "copy_doc_path", .. })
+        assert vc_files(dir)? == before
+
+        let _ = store.commit(vc_tx([vc_create("d1", "doc-snap", "docs/snap.md", "# Attached\n")])?, VC_AT)?
+        let _ = store.undo()?
+        assert !std.sys.Fs.exists("$dir/docs/snap.md")?
+        std.sys.Fs.write("$dir/docs/snap.md", std.bytes.of_str("# Manual Draft\n"))?
+        let undone = vc_files(dir)?
+        let redo = try store.redo()
+        assert redo is .Err(.DuplicateId { kind: "copy_doc_path", id: "docs/snap.md" })
+        assert vc_files(dir)? == undone
+        assert store.can_redo()
+    }
+}
+
+/// Two loose Copy Docs in folders of their own and one Variable, committed once.
+priv fn vc_two_docs(root: str, name: str) -> (str, ProjectStore) needs { std.sys.Fs } fails { std.sys.IoError, zonda.doc.DocError, zonda.proto.ProtoError, EngineError } {
+    let dir = vc_seed(root, name)?
+    let store = ProjectStore.open(dir)?
+    let _ = store.commit(vc_tx([
+        vc_define("color.a", vc_color(1, 2, 3)),
+        vc_upsert("docs/a/one.md", "one\n"),
+        vc_upsert("docs/b/two.md", "two\n"),
+    ])?, VC_AT)?
+    (dir, move store)
+}
+
+/// Locks `locked`, checks that `commands` fails there with a system error, and that neither the
+/// project folder nor the store changed. Then unlocks it and checks that the same edit works.
+priv fn vc_expect_rollback(dir: str, mut store: ProjectStore, locked: str, commands: Vec<zonda.proto.Command>) needs { std.sys.Fs } fails { std.sys.IoError, zonda.doc.DocError, zonda.proto.ProtoError, EngineError } {
+    let files = vc_files(dir)?
+    let project = store.project().to_json_pretty()?
+    let docs = store.copy_docs()
+    let revision = store.revision()
+    vc_chmod(locked, 365u32)?
+    let res = try store.commit(vc_tx(commands)?, "2026-12-15T15:09:00Z")
+    vc_unlock(locked)
+    assert res is .Err(.Doc(.Io { kind: "PermissionDenied", .. }))
+    assert vc_files(dir)? == files
+    assert store.project().to_json_pretty()? == project
+    assert store.copy_docs() == docs
+    assert store.revision() == revision
+    assert store.undo_len() == 1
+    assert store.commit(vc_tx(commands)?, "2026-12-15T15:09:00Z")?.revision == revision + 1
+    assert vc_files(dir)? != files
+}
+
+test "a Copy Doc write that fails on disk puts the earlier ones back and changes nothing else" {
+    provide { std.sys.Host } {
+        let td = std.test.TempDir.new_in("/tmp", "zonda_e6")?
+        defer std.test.TempDir.close_quiet(move td)
+        let (dir, store) = vc_two_docs(td.path(), "second-write")?
+        // `docs/a/one.md` and `docs/a/new.md` are on disk by the time `docs/b/two.md` fails.
+        vc_expect_rollback(dir, mut store, "$dir/docs/b", [
+            vc_set("color.a", vc_color(9, 9, 9)),
+            vc_upsert("docs/a/one.md", "one, edited\n"),
+            vc_create("d2", "c", "docs/a/new.md", "new\n"),
+            vc_upsert("docs/b/two.md", "two, edited\n"),
+        ])?
+    }
+}
+
+test "a history write that fails on disk puts Copy Docs and zonda.json back" {
+    provide { std.sys.Host } {
+        let td = std.test.TempDir.new_in("/tmp", "zonda_e6")?
+        defer std.test.TempDir.close_quiet(move td)
+        let (dir, store) = vc_two_docs(td.path(), "history-write")?
+        vc_expect_rollback(dir, mut store, "$dir/.zonda", [
+            vc_set("color.a", vc_color(9, 9, 9)),
+            vc_upsert("docs/a/one.md", "one, edited\n"),
+            vc_create("d2", "c", "docs/a/new.md", "new\n"),
+            vc_delete("docs/b/two.md"),
+        ])?
+    }
+}
+
+test "a zonda.json write that fails on disk puts Copy Docs back" {
+    provide { std.sys.Host } {
+        let td = std.test.TempDir.new_in("/tmp", "zonda_e6")?
+        defer std.test.TempDir.close_quiet(move td)
+        let (dir, store) = vc_two_docs(td.path(), "project-write")?
+        // Locks the folder that holds zonda.json. The ones below it can still be written.
+        vc_expect_rollback(dir, mut store, dir, [
+            vc_upsert("docs/a/one.md", "one, edited\n"),
+            vc_create("d2", "c", "docs/a/new.md", "new\n"),
+            vc_delete("docs/b/two.md"),
+        ])?
+    }
+}
+
+test "a Copy Doc removal that fails on disk puts everything back, removed files too" {
+    provide { std.sys.Host } {
+        let td = std.test.TempDir.new_in("/tmp", "zonda_e6")?
+        defer std.test.TempDir.close_quiet(move td)
+        let (dir, store) = vc_two_docs(td.path(), "removal")?
+        // `docs/a/one.md` is removed first and its folder pruned; then `docs/b` refuses.
+        vc_expect_rollback(dir, mut store, "$dir/docs/b", [
+            vc_set("color.a", vc_color(9, 9, 9)),
+            vc_create("d2", "c", "docs/new.md", "new\n"),
+            vc_delete("docs/a/one.md"),
+            vc_delete("docs/b/two.md"),
+        ])?
+    }
+}
+
+test "a Copy Doc edited by another program is what the project opens with" {
+    provide { std.sys.Host } {
+        let td = std.test.TempDir.new_in("/tmp", "zonda_e6")?
+        defer std.test.TempDir.close_quiet(move td)
+        let (dir, _) = vc_two_docs(td.path(), "outside-edit")?
+        std.sys.Fs.write("$dir/docs/a/one.md", std.bytes.of_str("edited elsewhere\n"))?
+        let store = ProjectStore.open(dir)?
+        assert store.copy_doc_content("docs/a/one.md") == .Some("edited elsewhere\n")
+        // An attached one has to be there; a loose one may go.
+        let _ = store.commit(vc_tx([vc_create("d1", "c", "docs/c.md", "attached\n")])?, VC_AT)?
+        std.sys.Fs.remove("$dir/docs/a/one.md")?
+        assert ProjectStore.open(dir)?.copy_docs().len() == 2
+        std.sys.Fs.remove("$dir/docs/c.md")?
+        let gone = try ProjectStore.open(dir)
+        assert gone is .Err(.Doc(_))
+    }
+}

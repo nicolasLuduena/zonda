@@ -1,0 +1,353 @@
+/// Translated long-turn layout tests from `crates/zonda-ui/tests/acceptance_chat_long_turn_layout.rs`:
+/// zero overlap across steps/previews/markdown, step card clipping for multiline commands & stacked
+/// combining marks, preview height stability, interleaved text-between-tool-calls ordering, and
+/// hostile `text_offset` resilience.
+namespace zonda_ui.panels.chat
+
+priv const LAYOUT_SLACK: f64 = 1.0
+
+priv fn rect_overlaps(a: [f64; 4], b: [f64; 4]) -> bool {
+    let left = std.num.max<f64>(a[0], b[0])
+    let top = std.num.max<f64>(a[1], b[1])
+    let right = std.num.min<f64>(a[0] + a[2], b[0] + b[2])
+    let bottom = std.num.min<f64>(a[1] + a[3], b[1] + b[3])
+    (right - left) > LAYOUT_SLACK && (bottom - top) > LAYOUT_SLACK
+}
+
+priv fn rect_contains(outer: [f64; 4], inner: [f64; 4]) -> bool {
+    inner[0] >= outer[0] - LAYOUT_SLACK
+        && inner[1] >= outer[1] - LAYOUT_SLACK
+        && (inner[0] + inner[2]) <= (outer[0] + outer[2]) + LAYOUT_SLACK
+        && (inner[1] + inner[3]) <= (outer[1] + outer[3]) + LAYOUT_SLACK
+}
+
+priv fn hostile_step_title(idx: u64) -> str {
+    let tail = match idx % 9u64 {
+        0u64 => "cat > /tmp/issue.md <<'EOF'\n## What happens\n\nIn a long agent turn the rows overlap.\n\n- [ ] Step cards never overlap\n- [ ] The newest step stays visible\nEOF\ngh issue create --body-file /tmp/issue.md",
+        1u64 => "ls -la",
+        2u64 => "printf 'uno'\r\nprintf 'dos'\r\n\r\nprintf 'tres'\r\n",
+        3u64 => "x".repeat(4_000u64),
+        4u64 => "line\u{2028}separator\u{2029}paragraph\u{85}next\u{2028}\u{2029}end",
+        5u64 => "words ".repeat(400u64),
+        6u64 => "render_frame",
+        7u64 => "a\rb\u{000B}c\u{000C}d\n\n\n\n\n\n\n\ne",
+        _ => "${"日本語のとても長いコマンド".repeat(30u64)}\n${"🙂 ".repeat(200u64)}",
+    }
+    let pad = if idx < 10u64 { "0${idx}" } else { "${idx}" }
+    "STEP-${pad} ${tail}"
+}
+
+/// Checks that `slot-chat-content` never runs behind `slot-chat-composer` and that no two
+/// top-level conversation cards (step cards, preview cards, markdown blocks) overlap each other.
+priv fn assert_chat_cards_no_overlap(tree: probe.Tree) {
+    let .Some(content) = tree.find("slot-chat-content") else { assert false; return }
+    let .Some(composer) = tree.find("slot-chat-composer") else { assert false; return }
+    assert (content.rect[1] + content.rect[3]) <= composer.rect[1] + LAYOUT_SLACK
+
+    let cards: Vec<probe.Element> = []
+    for e in tree.elements {
+        let .Some(name) = e.name else { continue }
+        let is_card = name.starts_with("chat-step-card-")
+            || name.starts_with("chat-preview-card-")
+            || name.starts_with("chat-turn-markdown-")
+        if is_card && e.rect[2] > 0.5 && e.rect[3] > 0.5 {
+            cards.push(e.clone())
+        }
+    }
+    for i in 0u64..cards.len() {
+        for j in (i + 1u64)..cards.len() {
+            assert !rect_overlaps(cards[i].rect, cards[j].rect)
+        }
+    }
+}
+
+/// Asserts that each named element in `keys` exists and appears strictly below the previous one.
+priv fn assert_vertical_order(tree: probe.Tree, keys: [str]) {
+    let prev_bottom: f64 = -1_000_000.0
+    for key in keys {
+        let .Some(el) = tree.find(key) else { assert false; return }
+        assert el.rect[1] >= prev_bottom - LAYOUT_SLACK
+        prev_bottom = el.rect[1] + el.rect[3]
+    }
+}
+
+test "v0.3.0 multiline command titles render every step and text without overlap" {
+    let s = make_stage("en")?
+    let turn = make_turn("turn-v030", 1u64, "Check every slide", "V030-A intro\n\nV030-B middle\n\nV030-C body\n\nV030-D tail\n\nV030-END done.", .Completed)
+    for n in 1u64..=12u64 {
+        let pad = if n < 10u64 { "0${n}" } else { "${n}" }
+        turn.steps.push(zonda.chats.ToolCallRecord {
+            tool_call_id: "toolu_${pad}",
+            title: hostile_step_title(n - 1u64),
+            kind: .Some("execute"),
+            status: .Completed,
+            raw_input: .None,
+            raw_output: .None,
+            text_offset: .None,
+        })
+    }
+    s.app.panels.chat.pane.select_loaded_thread(make_thread("thread-v030", [move turn]))
+    s.scene.invalidate()
+    s.pass(0.05)
+
+    let tree = s.tree()
+    assert tree.warnings == []
+    assert_chat_cards_no_overlap(tree)
+
+    let ordered: Vec<str> = []
+    for n in 1u64..=12u64 {
+        let pad = if n < 10u64 { "0${n}" } else { "${n}" }
+        ordered.push("chat-step-card-toolu_${pad}")
+        let card = s.get("chat-step-card-toolu_${pad}")?
+        // Every collapsed step card keeps exact STEP_ROW_H (24pt) height regardless of multiline command.
+        assert std.f64.abs(card.rect[3] - STEP_ROW_H.to_f64()) <= LAYOUT_SLACK
+    }
+    ordered.push("chat-turn-markdown-0")
+    assert_vertical_order(tree, ordered.view_of())
+    let all_text = collect_texts(tree)
+    for marker in ["V030-A", "V030-B", "V030-C", "V030-D", "V030-END"] {
+        assert all_text.contains(marker)
+    }
+}
+
+test "long 36-step turn with mixed previews and expand/collapse never overlaps and reads in order" {
+    let s = make_stage("en")?
+    let text_acc = ""
+    let steps: Vec<zonda.chats.ToolCallRecord> = []
+
+    text_acc.push("SEGMENT-00 I will read the project first.")
+    for idx in 0u64..36u64 {
+        let pad = if idx < 10u64 { "0${idx}" } else { "${idx}" }
+        let raw_out: Option<std.json.Value> = if idx == 1u64 {
+            .Some(std.json.Value.parse("{\"renders\":[{\"relative_path\":\".zonda/cache/qa/large.png\",\"mime_type\":\"image/png\",\"width\":1600,\"height\":1200,\"deliverable_id\":\"deliv-carousel\"}]}")?)
+        } else if idx == 4u64 {
+            .Some(std.json.Value.parse("{\"renders\":[{\"relative_path\":\".zonda/cache/qa/broken.png\",\"mime_type\":\"image/png\",\"width\":320,\"height\":240}]}")?)
+        } else if idx == 7u64 {
+            .Some(std.json.Value.parse("{\"renders\":[{\"relative_path\":\".zonda/cache/qa/missing.png\",\"mime_type\":\"image/png\",\"width\":320,\"height\":240}]}")?)
+        } else {
+            .Some(std.json.Value.parse("{\"stdout\":\"line one ${idx}\\nline two\"}")?)
+        }
+        steps.push(zonda.chats.ToolCallRecord {
+            tool_call_id: "s${pad}",
+            title: hostile_step_title(idx),
+            kind: .Some("execute"),
+            status: if idx % 10u64 == 9u64 { .Failed } else { .Completed },
+            raw_input: .Some(std.json.Value.parse("{\"cmd\":\"step-${idx}\"}")?),
+            raw_output: move raw_out,
+            text_offset: .Some(text_acc.len()),
+        })
+        if idx % 3u64 == 2u64 {
+            text_acc.push("SEGMENT-${idx} Progress note ${idx}, long enough to wrap over lines.")
+        }
+    }
+    text_acc.push("SEGMENT-END Finished.")
+
+    let turn = make_turn("turn-long", 1u64, "Render and check every slide", text_acc, .Completed)
+    turn.steps = move steps
+    s.app.panels.chat.pane.select_loaded_thread(make_thread("thread-long", [move turn]))
+
+    // Populate one loaded preview, one failed preview, leave one loading.
+    let k_large = ChatPreviewKey { project_dir: TEST_PROJECT_DIR, path_key: ".zonda/cache/qa/large.png", sha256: .None }
+    let k_broken = ChatPreviewKey { project_dir: TEST_PROJECT_DIR, path_key: ".zonda/cache/qa/broken.png", sha256: .None }
+    s.app.panels.chat.preview_dims.insert(k_large.clone(), (360u32, 240u32))
+    s.app.panels.chat.preview_cache.insert_pixel(k_large, make_colorful_rgba(32u32, 24u32))
+    s.app.panels.chat.preview_cache.insert_failed(k_broken)
+    s.scene.invalidate()
+    s.pass(0.05)
+
+    let t_collapsed = s.tree()
+    assert t_collapsed.warnings == []
+    assert_chat_cards_no_overlap(t_collapsed)
+    assert t_collapsed.find("chat-preview-image-s01-0") is .Some(_)
+    assert t_collapsed.find("chat-preview-error-s04-0") is .Some(_)
+    assert t_collapsed.find("chat-preview-loading-s07-0") is .Some(_)
+    assert_vertical_order(t_collapsed, [
+        "chat-step-card-s00",
+        "chat-step-card-s01",
+        "chat-preview-card-s01-0",
+        "chat-step-card-s02",
+        "chat-step-card-s04",
+        "chat-preview-card-s04-0",
+        "chat-step-card-s35",
+    ])
+
+    // Expand s00 and s01 and re-check zero overlap.
+    s.play("[{\"key\": \"chat-step-toggle-s00\"}, {\"t\": 0.1, \"key\": \"chat-step-toggle-s01\"}]")?
+    let t_expanded = s.tree()
+    assert t_expanded.warnings == []
+    assert t_expanded.find("chat-step-details-s00") is .Some(_)
+    assert t_expanded.find("chat-step-details-s01") is .Some(_)
+    assert_chat_cards_no_overlap(t_expanded)
+    assert_vertical_order(t_expanded, ["chat-step-card-s00", "chat-step-card-s01", "chat-preview-card-s01-0", "chat-step-card-s02"])
+
+    // Collapse s00 and confirm s00 details vanish cleanly.
+    s.play("[{\"key\": \"chat-step-toggle-s00\"}]")?
+    let t_after = s.tree()
+    assert t_after.find("chat-step-details-s00") is .None
+    assert t_after.find("chat-step-details-s01") is .Some(_)
+    assert_chat_cards_no_overlap(t_after)
+}
+
+test "preview keeps exact height from loading to loaded or unavailable without shifting cards" {
+    let s = make_stage("en")?
+    let turn = make_turn("turn-h", 1u64, "Render the slides", "", .Running)
+    turn.steps = [
+        zonda.chats.ToolCallRecord {
+            tool_call_id: "good", title: "STEP good", kind: .Some("execute"), status: .Completed,
+            raw_input: .None,
+            raw_output: .Some(std.json.Value.parse("{\"relative_path\":\".zonda/cache/qa/good.png\",\"mime_type\":\"image/png\",\"width\":320,\"height\":240}")?),
+            text_offset: .Some(0u64),
+        },
+        zonda.chats.ToolCallRecord {
+            tool_call_id: "bad", title: "STEP bad", kind: .Some("execute"), status: .Completed,
+            raw_input: .None,
+            raw_output: .Some(std.json.Value.parse("{\"relative_path\":\".zonda/cache/qa/bad.png\",\"mime_type\":\"image/png\",\"width\":320,\"height\":240}")?),
+            text_offset: .Some(0u64),
+        },
+        zonda.chats.ToolCallRecord {
+            tool_call_id: "after", title: "STEP after", kind: .Some("execute"), status: .InProgress,
+            raw_input: .None, raw_output: .None, text_offset: .Some(0u64),
+        },
+    ]
+    s.app.panels.chat.pane.select_loaded_thread(make_thread("thread-h", [move turn]))
+    s.scene.invalidate()
+    s.pass(0.05)
+
+    let loading_good = s.get("chat-preview-loading-good-0")?.rect
+    let loading_bad = s.get("chat-preview-loading-bad-0")?.rect
+    let after_before = s.get("chat-step-card-after")?.rect
+    assert std.f64.abs(loading_good[3] - PREVIEW_THUMB_H.to_f64()) <= LAYOUT_SLACK
+    assert std.f64.abs(loading_bad[3] - loading_good[3]) <= LAYOUT_SLACK
+
+    let k_good = ChatPreviewKey { project_dir: TEST_PROJECT_DIR, path_key: ".zonda/cache/qa/good.png", sha256: .None }
+    let k_bad = ChatPreviewKey { project_dir: TEST_PROJECT_DIR, path_key: ".zonda/cache/qa/bad.png", sha256: .None }
+    s.app.panels.chat.preview_dims.insert(k_good.clone(), (320u32, 240u32))
+    s.app.panels.chat.preview_cache.insert_pixel(k_good, make_colorful_rgba(32u32, 24u32))
+    s.app.panels.chat.preview_cache.insert_failed(k_bad)
+    s.scene.invalidate()
+    s.pass(0.05)
+
+    let loaded_good = s.get("chat-preview-image-good-0")?.rect
+    let failed_bad = s.get("chat-preview-error-bad-0")?.rect
+    let after_now = s.get("chat-step-card-after")?.rect
+    assert std.f64.abs(loaded_good[3] - loading_good[3]) <= LAYOUT_SLACK
+    assert std.f64.abs(failed_bad[3] - loading_bad[3]) <= LAYOUT_SLACK
+    assert std.f64.abs(after_now[1] - after_before[1]) <= LAYOUT_SLACK
+    assert_chat_cards_no_overlap(s.tree())
+}
+
+test "stacked combining marks in step title keep identical row geometry" {
+    let s_plain = make_stage("en")?
+    let s_hostile = make_stage("en")?
+
+    let plain_turn = make_turn("t1", 1u64, "Check", "Finished.", .Completed)
+    let hostile_turn = make_turn("t1", 1u64, "Check", "Finished.", .Completed)
+    for idx in 0u64..12u64 {
+        let pad = if idx < 10u64 { "0${idx}" } else { "${idx}" }
+        let plain_title = "STEP-${pad} a end"
+        let h_title = if idx == 4u64 {
+            "STEP-04 a${"\u{0301}".repeat(40u64)} end"
+        } else if idx == 8u64 {
+            "STEP-08 a${"\u{0323}".repeat(40u64)} end"
+        } else {
+            plain_title.clone()
+        }
+        plain_turn.steps.push(zonda.chats.ToolCallRecord {
+            tool_call_id: "s${pad}", title: plain_title, kind: .Some("execute"), status: .Completed,
+            raw_input: .None, raw_output: .None, text_offset: .Some(0u64),
+        })
+        hostile_turn.steps.push(zonda.chats.ToolCallRecord {
+            tool_call_id: "s${pad}", title: h_title, kind: .Some("execute"), status: .Completed,
+            raw_input: .None, raw_output: .None, text_offset: .Some(0u64),
+        })
+    }
+    s_plain.app.panels.chat.pane.select_loaded_thread(make_thread("m1", [move plain_turn]))
+    s_hostile.app.panels.chat.pane.select_loaded_thread(make_thread("m2", [move hostile_turn]))
+    s_plain.scene.invalidate(); s_plain.pass(0.05)
+    s_hostile.scene.invalidate(); s_hostile.pass(0.05)
+
+    assert_chat_cards_no_overlap(s_hostile.tree())
+    for key in ["chat-step-card-s04", "chat-step-card-s08", "chat-step-card-s11"] {
+        let r_plain = s_plain.get(key)?.rect
+        let r_hostile = s_hostile.get(key)?.rect
+        assert std.f64.abs(r_plain[1] - r_hostile[1]) <= LAYOUT_SLACK
+        assert std.f64.abs(r_plain[3] - r_hostile[3]) <= LAYOUT_SLACK
+    }
+}
+
+test "text between tool calls keeps its interleaved order live and after reload" {
+    let s = make_stage("en")?
+    s.app.panels.chat.pane.select_loaded_thread(make_thread("thread-order", []))
+    s.app.panels.chat.pane.begin_optimistic_turn("thread-order", "turn-1", 1u64, "Render the slides", "")
+
+    let seq: u64 = 0u64
+    seq += 1u64; assert s.app.panels.chat.pane.apply_agent_event("thread-order", "turn-1", seq, .ToolCall(zonda.acp.ToolCallStep { tool_call_id: "o1", title: "STEP-01 inspect", kind: .Some("execute"), status: .InProgress, raw_input: .None }))
+    seq += 1u64; assert s.app.panels.chat.pane.apply_agent_event("thread-order", "turn-1", seq, .ToolCallUpdate(zonda.acp.ToolCallUpdate { tool_call_id: "o1", title: .None, status: .Some(.Completed), raw_output: .None }))
+    seq += 1u64; assert s.app.panels.chat.pane.apply_agent_event("thread-order", "turn-1", seq, .MessageChunk { text: "NOTE-A Rendering «all» " })
+    seq += 1u64; assert s.app.panels.chat.pane.apply_agent_event("thread-order", "turn-1", seq, .MessageChunk { text: "slides for QA ✓:" })
+    seq += 1u64; assert s.app.panels.chat.pane.apply_agent_event("thread-order", "turn-1", seq, .ToolCall(zonda.acp.ToolCallStep { tool_call_id: "o2", title: "STEP-02 render", kind: .Some("execute"), status: .InProgress, raw_input: .None }))
+    seq += 1u64; assert s.app.panels.chat.pane.apply_agent_event("thread-order", "turn-1", seq, .ToolCall(zonda.acp.ToolCallStep { tool_call_id: "o3", title: "STEP-03 cat <<'EOF'\nbody\nEOF", kind: .Some("execute"), status: .InProgress, raw_input: .None }))
+    seq += 1u64; assert s.app.panels.chat.pane.apply_agent_event("thread-order", "turn-1", seq, .MessageChunk { text: "NOTE-B All slides look right." })
+    seq += 1u64; assert s.app.panels.chat.pane.apply_agent_event("thread-order", "turn-1", seq, .ToolCall(zonda.acp.ToolCallStep { tool_call_id: "o4", title: "STEP-04 export", kind: .Some("execute"), status: .Completed, raw_input: .None }))
+    seq += 1u64; assert s.app.panels.chat.pane.apply_agent_event("thread-order", "turn-1", seq, .MessageChunk { text: "NOTE-C Done." })
+    seq += 1u64; assert s.app.panels.chat.pane.apply_agent_event("thread-order", "turn-1", seq, .TurnCompleted { stop_reason: .EndTurn })
+
+    s.scene.invalidate()
+    s.pass(0.05)
+    let tree = s.tree()
+    assert tree.warnings == []
+    assert_chat_cards_no_overlap(tree)
+    assert_vertical_order(tree, [
+        "chat-step-card-o1",
+        "chat-turn-markdown-0",
+        "chat-step-card-o2",
+        "chat-step-card-o3",
+        "chat-turn-markdown-0-1",
+        "chat-step-card-o4",
+        "chat-turn-markdown-0-2",
+    ])
+    // Segments are never merged into one text node.
+    for e in tree.elements {
+        if e.text is .Some(txt) {
+            assert !(txt.contains("NOTE-A") && txt.contains("NOTE-B"))
+            assert !(txt.contains("NOTE-B") && txt.contains("NOTE-C"))
+        }
+    }
+}
+
+test "hostile step text_offset positions never crash and show every step and all text" {
+    let s = make_stage("en")?
+    let turn = make_turn("t-hostile", 1u64, "Check", "HEAD-MARK «é✓🙂»\n\nTAIL-MARK end.", .Completed)
+    let specs: [(str, Option<u64>); 6] = [
+        ("h0", .Some(std.u64.MAX)),
+        ("h1", .Some(0u64)),
+        ("h2", .Some(12u64)),
+        ("h3", .None),
+        ("h4", .Some(9_999u64)),
+        ("h5", .Some(13u64)),
+    ]
+    for i in 0u64..specs.len {
+        let (id, off) = specs[i]
+        turn.steps.push(zonda.chats.ToolCallRecord {
+            tool_call_id: id.clone(),
+            title: hostile_step_title(i),
+            kind: .Some("execute"),
+            status: .Completed,
+            raw_input: .None,
+            raw_output: .None,
+            text_offset: off,
+        })
+    }
+    s.app.panels.chat.pane.select_loaded_thread(make_thread("thread-hostile", [move turn]))
+    s.scene.invalidate()
+    s.pass(0.05)
+    let tree = s.tree()
+    assert tree.warnings == []
+    assert_chat_cards_no_overlap(tree)
+    assert_vertical_order(tree, [
+        "chat-step-card-h0", "chat-step-card-h1", "chat-step-card-h2",
+        "chat-step-card-h3", "chat-step-card-h4", "chat-step-card-h5",
+    ])
+    let all_text = collect_texts(tree)
+    assert all_text.contains("HEAD-MARK") && all_text.contains("TAIL-MARK")
+}
