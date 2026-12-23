@@ -6,7 +6,7 @@ use std::path::Path;
 
 use serde_json::{Value, json};
 use zonda_doc::{Project, init_project_in_dir};
-use zonda_engine::{CommandBus, EngineError, ProjectEngine, SnapshotKind};
+use zonda_engine::{CommandBus, EngineError, HistoryEntry, ProjectEngine, SnapshotKind};
 use zonda_proto::{DocumentDiff, Transaction};
 
 use super::{Table, answer, bad, domain, missing, ok, part, text};
@@ -77,12 +77,23 @@ fn bus_run(a: &Args) -> Answer {
     ))
 }
 
-/// Timed project + list of commit/undo/redo steps -> per-step diff or error, revisions,
-/// and final project and undo/redo stacks as pretty JSON text.
+/// Timed project + optional starting revision/history + list of commit/undo/redo steps ->
+/// per-step diff or error, revisions, and final project and undo/redo stacks as pretty JSON text.
 fn bus_timeline(a: &Args) -> Answer {
     let project_str = text(a, "project")?;
     let project = domain(Project::from_json_str(project_str).map_err(EngineError::Doc))?;
-    let mut bus = domain(CommandBus::new(project))?;
+    let revision = match a.get("revision") {
+        Some(value) => value.as_u64().ok_or_else(|| missing("revision"))?,
+        None => 0,
+    };
+    let undo_stack = history_arg(a, "undo")?;
+    let redo_stack = history_arg(a, "redo")?;
+    let mut bus = domain(CommandBus::from_parts(
+        project,
+        revision,
+        undo_stack,
+        redo_stack,
+    ))?;
     let mut steps = Vec::new();
     let mut revisions = Vec::new();
     for step in part(a, "steps")?
@@ -141,6 +152,21 @@ fn bus_timeline(a: &Args) -> Answer {
         ok(undo_text)?,
         ok(redo_text)?,
     ))
+}
+
+fn history_arg(a: &Args, key: &str) -> Result<Vec<HistoryEntry>, Fail> {
+    let Some(raw) = a.get(key) else {
+        return Ok(Vec::new());
+    };
+    let items = raw.as_array().ok_or_else(|| missing(key))?;
+    items
+        .iter()
+        .map(|item| {
+            let entry = item.as_str().ok_or_else(|| missing(key))?;
+            serde_json::from_str::<HistoryEntry>(entry)
+                .map_err(|e| Fail::BadRequest(format!("{key}: {e}")))
+        })
+        .collect()
 }
 
 fn decode_hex(hex: &str) -> Result<Vec<u8>, Fail> {

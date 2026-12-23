@@ -7,6 +7,7 @@ const TL_SHA_A: str = "444444444444444444444444444444444444444444444444444444444
 const TL_SHA_B: str = "5555555555555555555555555555555555555555555555555555555555555555"
 
 priv struct LiveClip {
+    composition_id: str
     track_id: str
     clip_id: str
     start: i64
@@ -15,27 +16,58 @@ priv struct LiveClip {
     rate_den: i64
 }
 
+priv fn audio_clip_id(composition_id: str) -> str {
+    if composition_id == "comp-alt" { "clip-alt-a" } else { "clip-a1" }
+}
+
+priv fn clip_id_used(live: Vec<LiveClip>, composition_id: str, clip_id: str) -> bool {
+    for clip in live {
+        if clip.composition_id == composition_id && clip.clip_id == clip_id { return true }
+    }
+    false
+}
+
+/// Picks a new clip id, sometimes reusing a clip id that exists only in the other
+/// composition (including its audio track) so over-broad duplicate checks are caught.
+priv fn pick_split_new_id(
+    mut r: std.rand.Rng,
+    working: Vec<LiveClip>,
+    composition_id: str,
+    fallback: str,
+) -> str {
+    if r.below(6) == 0 {
+        let cross: Vec<str> = if composition_id == "comp-main" {
+            ["clip-alt", "clip-alt-hidden", "clip-alt-a"]
+        } else {
+            ["clip-1", "clip-2", "clip-slow", "clip-half", "clip-hidden", "clip-ov", "clip-a1"]
+        }
+        let free: Vec<str> = []
+        for id in cross {
+            if !clip_id_used(working, composition_id, id) { free.push(id.clone()) }
+        }
+        if !free.is_empty() { return free[r.below(free.len())].clone() }
+    }
+    fallback.clone()
+}
+
 priv fn generate_timeline_case(mut r: std.rand.Rng, samples: Map<str, str>) -> str {
     let mode = r.below(100)
     let (project_text, live) = if mode < 30 {
-        let sample = samples.lookup("timed_project.json") ?? build_timeline_project(mut r, false)
-        let clips: Vec<LiveClip> = [
-            LiveClip { track_id: "track-v1", clip_id: "clip-1", start: 0, end: TL_SEC, rate_num: 1, rate_den: 1 },
-            LiveClip { track_id: "track-v1", clip_id: "clip-2", start: 1_058_400_000, end: 1_764_000_000, rate_num: 2, rate_den: 1 },
-            LiveClip { track_id: "track-ov1", clip_id: "clip-logo", start: 0, end: TL_SEC, rate_num: 1, rate_den: 1 },
-        ]
-        (sample, move clips)
+        match samples.lookup("timed_project.json") {
+            .Some(sample) => {
+                let clips: Vec<LiveClip> = [
+                    LiveClip { composition_id: "comp-main", track_id: "track-v1", clip_id: "clip-1", start: 0, end: TL_SEC, rate_num: 1, rate_den: 1 },
+                    LiveClip { composition_id: "comp-main", track_id: "track-v1", clip_id: "clip-2", start: 1_058_400_000, end: 1_764_000_000, rate_num: 2, rate_den: 1 },
+                    LiveClip { composition_id: "comp-main", track_id: "track-ov1", clip_id: "clip-logo", start: 0, end: TL_SEC, rate_num: 1, rate_den: 1 },
+                ]
+                (sample, move clips)
+            },
+            .None => build_timeline_project(mut r, false),
+        }
     } else if mode < 65 {
         build_rational_project(mut r)
     } else {
-        let proj = build_timeline_project(mut r, true)
-        let clips: Vec<LiveClip> = [
-            LiveClip { track_id: "track-v1", clip_id: "clip-1", start: 0, end: 2 * TL_SEC, rate_num: 1, rate_den: 1 },
-            LiveClip { track_id: "track-v1", clip_id: "clip-slow", start: 2 * TL_SEC, end: 2 * TL_SEC + 5, rate_num: 1, rate_den: 3 },
-            LiveClip { track_id: "track-v2", clip_id: "clip-half", start: 0, end: 3, rate_num: 1, rate_den: 2 },
-            LiveClip { track_id: "track-ov1", clip_id: "clip-ov", start: 0, end: TL_SEC, rate_num: 1, rate_den: 1 },
-        ]
-        (proj, move clips)
+        build_timeline_project(mut r, true)
     }
 
     let step_count = r.below(7) + 2
@@ -71,7 +103,7 @@ priv fn generate_timeline_case(mut r: std.rand.Rng, samples: Map<str, str>) -> s
             steps.push("\"redo\"")
         } else if roll < 775 {
             // NotFound (missing composition, track, or clip).
-            let tx = make_not_found_tx(mut r, next_id)
+            let tx = make_not_found_tx(mut r, live, next_id)
             next_id += 1
             steps.push("{\"commit\":${std.json.encode(tx)},\"at\":\"$ts\"}")
         } else if roll < 825 {
@@ -116,28 +148,69 @@ priv fn build_rational_project(mut r: std.rand.Rng) -> (str, Vec<LiveClip>) {
     let dur_a: i64 = rd * 120
     let dur_tail: i64 = rd + (if rd > 1 { rd - 1 } else { 1 })
     let tl_dur: i64 = 4 * TL_SEC
-    let proj = "{\"schema_version\":1,\"title\":\"Rational Timeline ${r.below(100)}\",\"created_at\":\"2026-01-01T00:00:00Z\",\"updated_at\":\"2026-01-01T00:00:00Z\",\"media\":{\"m-v1\":{\"id\":\"m-v1\",\"kind\":\"video\",\"storage\":\"copied_asset\",\"asset_path\":\"assets/v1.mp4\",\"sha256\":\"$TL_SHA_A\",\"size_bytes\":4096,\"width\":128,\"height\":96,\"duration\":${10 * TL_SEC}},\"m-nodur\":{\"id\":\"m-nodur\",\"kind\":\"video\",\"storage\":\"path_reference\",\"asset_path\":\"/opt/footage/raw.mp4\",\"sha256\":\"$TL_SHA_B\",\"size_bytes\":8192,\"width\":128,\"height\":96},\"m-aud\":{\"id\":\"m-aud\",\"kind\":\"audio\",\"storage\":\"copied_asset\",\"asset_path\":\"assets/a.wav\",\"sha256\":\"$TL_SHA_A\",\"size_bytes\":1024,\"width\":0,\"height\":0,\"duration\":$tl_dur}},\"compositions\":{\"comp-main\":{\"id\":\"comp-main\",\"name\":\"Main\",\"body\":{\"kind\":\"timed\",\"timeline\":{\"width\":128,\"height\":96,\"background\":{\"r\":0.0,\"g\":0.0,\"b\":0.0,\"a\":1.0},\"frame_rate\":{\"num\":30,\"den\":1},\"duration\":$tl_dur,\"tracks\":[{\"id\":\"track-v1\",\"name\":\"Video 1\",\"kind\":\"video\",\"visible\":true,\"clips\":[{\"id\":\"clip-r1\",\"name\":\"Rate Clip\",\"media_id\":\"m-v1\",\"timeline_in\":0,\"duration\":$dur_a,\"source_in\":10,\"playback_rate\":{\"num\":$rn,\"den\":$rd},\"opacity\":0.85,\"transform\":{\"x\":64.0,\"y\":48.0,\"scale_x\":1.0,\"scale_y\":1.0,\"rotation_deg\":0.0}},{\"id\":\"clip-tail\",\"name\":\"Tiny Tail\",\"media_id\":\"m-v1\",\"timeline_in\":${dur_a + 100},\"duration\":$dur_tail,\"source_in\":0,\"playback_rate\":{\"num\":$rn,\"den\":$rd},\"opacity\":1.0,\"transform\":{\"x\":64.0,\"y\":48.0,\"scale_x\":1.0,\"scale_y\":1.0,\"rotation_deg\":0.0}},{\"id\":\"clip-nodur\",\"name\":\"No Dur\",\"media_id\":\"m-nodur\",\"timeline_in\":$TL_SEC,\"duration\":$TL_SEC,\"source_in\":500,\"playback_rate\":{\"num\":1,\"den\":1},\"opacity\":1e-7,\"transform\":{\"x\":64.0,\"y\":48.0,\"scale_x\":1.0,\"scale_y\":1.0,\"rotation_deg\":-7.5}}]}]}}},\"comp-static\":{\"id\":\"comp-static\",\"name\":\"Cover\",\"body\":{\"kind\":\"static\",\"pages\":[{\"id\":\"p1\",\"name\":\"One\",\"width\":64,\"height\":64,\"background\":{\"r\":0.0,\"g\":0.0,\"b\":0.0,\"a\":1.0},\"layers\":[]}]}}},\"audio_tracks\":{\"comp-main\":[{\"id\":\"track-a1\",\"name\":\"Bed\",\"gain\":1.0,\"muted\":false,\"clips\":[{\"id\":\"clip-a1\",\"name\":\"Audio Bed\",\"media_id\":\"m-aud\",\"timeline_in\":0,\"duration\":$TL_SEC,\"source_in\":0,\"playback_rate\":{\"num\":1,\"den\":1},\"gain\":1.0,\"muted\":false}]}]},\"ext\":{\"zonda.shader_effects\":{\"schema_version\":1},\"zonda.test\":{\"tiny\":1e-7,\"one\":1.0}}}"
+    let rate_json = "{\"num\":$rn,\"den\":$rd}"
+    let transform = "\"transform\":{\"x\":64.0,\"y\":48.0,\"scale_x\":1.0,\"scale_y\":1.0,\"rotation_deg\":0.0}"
+    let media = "\"m-v1\":{\"id\":\"m-v1\",\"kind\":\"video\",\"storage\":\"copied_asset\",\"asset_path\":\"assets/v1.mp4\",\"sha256\":\"$TL_SHA_A\",\"size_bytes\":4096,\"width\":128,\"height\":96,\"duration\":${10 * TL_SEC}},\"m-nodur\":{\"id\":\"m-nodur\",\"kind\":\"video\",\"storage\":\"path_reference\",\"asset_path\":\"/opt/footage/raw.mp4\",\"sha256\":\"$TL_SHA_B\",\"size_bytes\":8192,\"width\":128,\"height\":96},\"m-aud\":{\"id\":\"m-aud\",\"kind\":\"audio\",\"storage\":\"copied_asset\",\"asset_path\":\"assets/a.wav\",\"sha256\":\"$TL_SHA_A\",\"size_bytes\":1024,\"width\":0,\"height\":0,\"duration\":$tl_dur}"
+    let clip_r1 = "{\"id\":\"clip-r1\",\"name\":\"Rate Clip\",\"media_id\":\"m-v1\",\"timeline_in\":0,\"duration\":$dur_a,\"source_in\":10,\"playback_rate\":$rate_json,\"opacity\":0.85,$transform}"
+    let clip_tail = "{\"id\":\"clip-tail\",\"name\":\"Tiny Tail\",\"media_id\":\"m-v1\",\"timeline_in\":${dur_a + 100},\"duration\":$dur_tail,\"source_in\":0,\"playback_rate\":$rate_json,\"opacity\":1.0,$transform}"
+    let clip_nodur = "{\"id\":\"clip-nodur\",\"name\":\"No Dur\",\"media_id\":\"m-nodur\",\"timeline_in\":$TL_SEC,\"duration\":$TL_SEC,\"source_in\":500,\"playback_rate\":{\"num\":1,\"den\":1},\"opacity\":1e-7,\"transform\":{\"x\":64.0,\"y\":48.0,\"scale_x\":1.0,\"scale_y\":1.0,\"rotation_deg\":-7.5}}"
+    let clip_hidden = "{\"id\":\"clip-hidden\",\"name\":\"Hidden Shot\",\"media_id\":\"m-v1\",\"timeline_in\":0,\"duration\":$TL_SEC,\"source_in\":0,\"playback_rate\":{\"num\":1,\"den\":1},\"opacity\":0.75,$transform}"
+    let track_visible = "{\"id\":\"track-v1\",\"name\":\"Video 1\",\"kind\":\"video\",\"visible\":true,\"clips\":[$clip_r1,$clip_tail,$clip_nodur]}"
+    let track_hidden = "{\"id\":\"track-hidden\",\"name\":\"Hidden Video\",\"kind\":\"video\",\"visible\":false,\"clips\":[$clip_hidden]}"
+    let comp_main = "\"comp-main\":{\"id\":\"comp-main\",\"name\":\"Main\",\"body\":{\"kind\":\"timed\",\"timeline\":{\"width\":128,\"height\":96,\"background\":{\"r\":0.0,\"g\":0.0,\"b\":0.0,\"a\":1.0},\"frame_rate\":{\"num\":30,\"den\":1},\"duration\":$tl_dur,\"tracks\":[$track_visible,$track_hidden]}}}"
+    let comp_static = "\"comp-static\":{\"id\":\"comp-static\",\"name\":\"Cover\",\"body\":{\"kind\":\"static\",\"pages\":[{\"id\":\"p1\",\"name\":\"One\",\"width\":64,\"height\":64,\"background\":{\"r\":0.0,\"g\":0.0,\"b\":0.0,\"a\":1.0},\"layers\":[]}]}}"
+    let alt_clip = "{\"id\":\"clip-alt\",\"name\":\"Alt Clip\",\"media_id\":\"m-v1\",\"timeline_in\":0,\"duration\":${2 * TL_SEC},\"source_in\":10,\"playback_rate\":$rate_json,\"opacity\":1.0,$transform}"
+    let alt_hidden = "{\"id\":\"clip-alt-hidden\",\"name\":\"Alt Hidden\",\"media_id\":\"m-v1\",\"timeline_in\":0,\"duration\":$TL_SEC,\"source_in\":0,\"playback_rate\":{\"num\":1,\"den\":1},\"opacity\":0.5,$transform}"
+    let comp_alt = "\"comp-alt\":{\"id\":\"comp-alt\",\"name\":\"Alt\",\"body\":{\"kind\":\"timed\",\"timeline\":{\"width\":128,\"height\":96,\"background\":{\"r\":0.0,\"g\":0.0,\"b\":0.0,\"a\":1.0},\"frame_rate\":{\"num\":30,\"den\":1},\"duration\":$tl_dur,\"tracks\":[{\"id\":\"track-alt\",\"name\":\"Alt Video\",\"kind\":\"video\",\"visible\":true,\"clips\":[$alt_clip]},{\"id\":\"track-alt-hidden\",\"name\":\"Alt Hidden\",\"kind\":\"video\",\"visible\":false,\"clips\":[$alt_hidden]}]}}}"
+    let audio_tracks = "\"comp-main\":[{\"id\":\"track-a1\",\"name\":\"Bed\",\"gain\":1.0,\"muted\":false,\"clips\":[{\"id\":\"clip-a1\",\"name\":\"Audio Bed\",\"media_id\":\"m-aud\",\"timeline_in\":0,\"duration\":$TL_SEC,\"source_in\":0,\"playback_rate\":{\"num\":1,\"den\":1},\"gain\":1.0,\"muted\":false}]}],\"comp-alt\":[{\"id\":\"track-alt-a1\",\"name\":\"Alt Bed\",\"gain\":0.5,\"muted\":true,\"clips\":[{\"id\":\"clip-alt-a\",\"name\":\"Alt Audio\",\"media_id\":\"m-aud\",\"timeline_in\":0,\"duration\":$TL_SEC,\"source_in\":0,\"playback_rate\":{\"num\":1,\"den\":1},\"gain\":1.0,\"muted\":false}]}]"
+    let proj = "{\"schema_version\":1,\"title\":\"Rational Timeline ${r.below(100)}\",\"created_at\":\"2026-01-01T00:00:00Z\",\"updated_at\":\"2026-01-01T00:00:00Z\",\"media\":{$media},\"compositions\":{$comp_main,$comp_static,$comp_alt},\"audio_tracks\":{$audio_tracks},\"ext\":{\"zonda.shader_effects\":{\"schema_version\":1},\"zonda.test\":{\"tiny\":1e-7,\"one\":1.0}}}"
     let clips: Vec<LiveClip> = [
-        LiveClip { track_id: "track-v1", clip_id: "clip-r1", start: 0, end: dur_a, rate_num: rn, rate_den: rd },
-        LiveClip { track_id: "track-v1", clip_id: "clip-tail", start: dur_a + 100, end: dur_a + 100 + dur_tail, rate_num: rn, rate_den: rd },
-        LiveClip { track_id: "track-v1", clip_id: "clip-nodur", start: TL_SEC, end: 2 * TL_SEC, rate_num: 1, rate_den: 1 },
+        LiveClip { composition_id: "comp-main", track_id: "track-v1", clip_id: "clip-r1", start: 0, end: dur_a, rate_num: rn, rate_den: rd },
+        LiveClip { composition_id: "comp-main", track_id: "track-v1", clip_id: "clip-tail", start: dur_a + 100, end: dur_a + 100 + dur_tail, rate_num: rn, rate_den: rd },
+        LiveClip { composition_id: "comp-main", track_id: "track-v1", clip_id: "clip-nodur", start: TL_SEC, end: 2 * TL_SEC, rate_num: 1, rate_den: 1 },
+        LiveClip { composition_id: "comp-main", track_id: "track-hidden", clip_id: "clip-hidden", start: 0, end: TL_SEC, rate_num: 1, rate_den: 1 },
+        LiveClip { composition_id: "comp-alt", track_id: "track-alt", clip_id: "clip-alt", start: 0, end: 2 * TL_SEC, rate_num: rn, rate_den: rd },
+        LiveClip { composition_id: "comp-alt", track_id: "track-alt-hidden", clip_id: "clip-alt-hidden", start: 0, end: TL_SEC, rate_num: 1, rate_den: 1 },
     ]
     (proj, move clips)
 }
 
-priv fn build_timeline_project(mut r: std.rand.Rng, include_slow: bool) -> str {
+priv fn build_timeline_project(mut r: std.rand.Rng, include_slow: bool) -> (str, Vec<LiveClip>) {
     let tl_dur = 4 * TL_SEC
+    let transform = "\"transform\":{\"x\":64.0,\"y\":48.0,\"scale_x\":1.0,\"scale_y\":1.0,\"rotation_deg\":0.0}"
     let slow_clip = if include_slow {
-        ",{\"id\":\"clip-slow\",\"name\":\"Slow Third\",\"media_id\":\"m-v1\",\"timeline_in\":${2 * TL_SEC},\"duration\":5,\"source_in\":0,\"playback_rate\":{\"num\":1,\"den\":3},\"opacity\":1.0,\"transform\":{\"x\":64.0,\"y\":48.0,\"scale_x\":1.0,\"scale_y\":1.0,\"rotation_deg\":0.0}}"
+        ",{\"id\":\"clip-slow\",\"name\":\"Slow Third\",\"media_id\":\"m-v1\",\"timeline_in\":${2 * TL_SEC},\"duration\":5,\"source_in\":0,\"playback_rate\":{\"num\":1,\"den\":3},\"opacity\":1.0,$transform}"
     } else {
         ""
     }
-    let track2 = if include_slow {
-        ",{\"id\":\"track-v2\",\"name\":\"Video 2\",\"kind\":\"video\",\"visible\":true,\"clips\":[{\"id\":\"clip-half\",\"name\":\"Half Speed\",\"media_id\":\"m-v1\",\"timeline_in\":0,\"duration\":3,\"source_in\":0,\"playback_rate\":{\"num\":1,\"den\":2},\"opacity\":0.5,\"transform\":{\"x\":64.0,\"y\":48.0,\"scale_x\":1.0,\"scale_y\":1.0,\"rotation_deg\":0.0}}]}"
+    let clip_1 = "{\"id\":\"clip-1\",\"name\":\"Opening Shot\",\"media_id\":\"m-v1\",\"timeline_in\":0,\"duration\":${2 * TL_SEC},\"source_in\":1000,\"playback_rate\":{\"num\":1,\"den\":1},\"opacity\":1.0,\"transform\":{\"x\":960.0,\"y\":540.0,\"scale_x\":1.0,\"scale_y\":1.0,\"rotation_deg\":0.0}}"
+    let track_v1 = "{\"id\":\"track-v1\",\"name\":\"Video 1\",\"kind\":\"video\",\"visible\":true,\"clips\":[$clip_1$slow_clip]}"
+    let track_v2 = if include_slow {
+        ",{\"id\":\"track-v2\",\"name\":\"Video 2\",\"kind\":\"video\",\"visible\":true,\"clips\":[{\"id\":\"clip-half\",\"name\":\"Half Speed\",\"media_id\":\"m-v1\",\"timeline_in\":0,\"duration\":3,\"source_in\":0,\"playback_rate\":{\"num\":1,\"den\":2},\"opacity\":0.5,$transform}]}"
     } else {
         ""
     }
-    "{\"schema_version\":1,\"title\":\"Cut Lab ${r.below(1000)}\",\"created_at\":\"2026-01-01T00:00:00Z\",\"updated_at\":\"2026-01-01T00:00:00Z\",\"media\":{\"m-v1\":{\"id\":\"m-v1\",\"kind\":\"video\",\"storage\":\"copied_asset\",\"asset_path\":\"assets/v1.mp4\",\"sha256\":\"$TL_SHA_A\",\"size_bytes\":8192,\"width\":1920,\"height\":1080,\"duration\":${6 * TL_SEC}},\"m-img\":{\"id\":\"m-img\",\"kind\":\"image\",\"storage\":\"copied_asset\",\"asset_path\":\"assets/logo.png\",\"sha256\":\"$TL_SHA_B\",\"size_bytes\":512,\"width\":64,\"height\":64},\"m-aud\":{\"id\":\"m-aud\",\"kind\":\"audio\",\"storage\":\"copied_asset\",\"asset_path\":\"assets/bed.wav\",\"sha256\":\"$TL_SHA_A\",\"size_bytes\":2048,\"width\":0,\"height\":0,\"duration\":$tl_dur}},\"compositions\":{\"comp-main\":{\"id\":\"comp-main\",\"name\":\"Main Timeline\",\"body\":{\"kind\":\"timed\",\"timeline\":{\"width\":1920,\"height\":1080,\"background\":{\"r\":0.0,\"g\":0.0,\"b\":0.0,\"a\":1.0},\"frame_rate\":{\"num\":30,\"den\":1},\"duration\":$tl_dur,\"tracks\":[{\"id\":\"track-v1\",\"name\":\"Video 1\",\"kind\":\"video\",\"visible\":true,\"clips\":[{\"id\":\"clip-1\",\"name\":\"Opening Shot\",\"media_id\":\"m-v1\",\"timeline_in\":0,\"duration\":${2 * TL_SEC},\"source_in\":1000,\"playback_rate\":{\"num\":1,\"den\":1},\"opacity\":1.0,\"transform\":{\"x\":960.0,\"y\":540.0,\"scale_x\":1.0,\"scale_y\":1.0,\"rotation_deg\":0.0}}$slow_clip]}$track2,{\"id\":\"track-ov1\",\"name\":\"Overlay 1\",\"kind\":\"overlay\",\"visible\":true,\"clips\":[{\"id\":\"clip-ov\",\"name\":\"Corner Logo\",\"media_id\":\"m-img\",\"timeline_in\":0,\"duration\":$TL_SEC,\"source_in\":0,\"playback_rate\":{\"num\":1,\"den\":1},\"opacity\":0.85,\"transform\":{\"x\":100.0,\"y\":80.0,\"scale_x\":0.5,\"scale_y\":0.5,\"rotation_deg\":0.0}}]}]}}},\"comp-static\":{\"id\":\"comp-static\",\"name\":\"Cover\",\"body\":{\"kind\":\"static\",\"pages\":[{\"id\":\"page-1\",\"name\":\"One\",\"width\":64,\"height\":64,\"background\":{\"r\":0.0,\"g\":0.0,\"b\":0.0,\"a\":1.0},\"layers\":[]}]}}},\"audio_tracks\":{\"comp-main\":[{\"id\":\"track-a1\",\"name\":\"Bed\",\"gain\":0.75,\"muted\":false,\"clips\":[{\"id\":\"clip-a1\",\"name\":\"Intro Bed\",\"media_id\":\"m-aud\",\"timeline_in\":0,\"duration\":$TL_SEC,\"source_in\":0,\"playback_rate\":{\"num\":1,\"den\":1},\"gain\":1.0,\"muted\":false}]}]},\"ext\":{\"zonda.shader_effects\":{\"schema_version\":1}}}"
+    let hidden_track = ",{\"id\":\"track-hidden\",\"name\":\"Hidden Video\",\"kind\":\"video\",\"visible\":false,\"clips\":[{\"id\":\"clip-hidden\",\"name\":\"Hidden Shot\",\"media_id\":\"m-v1\",\"timeline_in\":0,\"duration\":$TL_SEC,\"source_in\":0,\"playback_rate\":{\"num\":1,\"den\":1},\"opacity\":0.75,$transform}]}"
+    let track_ov = "{\"id\":\"track-ov1\",\"name\":\"Overlay 1\",\"kind\":\"overlay\",\"visible\":true,\"clips\":[{\"id\":\"clip-ov\",\"name\":\"Corner Logo\",\"media_id\":\"m-img\",\"timeline_in\":0,\"duration\":$TL_SEC,\"source_in\":0,\"playback_rate\":{\"num\":1,\"den\":1},\"opacity\":0.85,\"transform\":{\"x\":100.0,\"y\":80.0,\"scale_x\":0.5,\"scale_y\":0.5,\"rotation_deg\":0.0}}]}"
+    let media = "\"m-v1\":{\"id\":\"m-v1\",\"kind\":\"video\",\"storage\":\"copied_asset\",\"asset_path\":\"assets/v1.mp4\",\"sha256\":\"$TL_SHA_A\",\"size_bytes\":8192,\"width\":1920,\"height\":1080,\"duration\":${6 * TL_SEC}},\"m-img\":{\"id\":\"m-img\",\"kind\":\"image\",\"storage\":\"copied_asset\",\"asset_path\":\"assets/logo.png\",\"sha256\":\"$TL_SHA_B\",\"size_bytes\":512,\"width\":64,\"height\":64},\"m-aud\":{\"id\":\"m-aud\",\"kind\":\"audio\",\"storage\":\"copied_asset\",\"asset_path\":\"assets/bed.wav\",\"sha256\":\"$TL_SHA_A\",\"size_bytes\":2048,\"width\":0,\"height\":0,\"duration\":$tl_dur}"
+    let comp_main = "\"comp-main\":{\"id\":\"comp-main\",\"name\":\"Main Timeline\",\"body\":{\"kind\":\"timed\",\"timeline\":{\"width\":1920,\"height\":1080,\"background\":{\"r\":0.0,\"g\":0.0,\"b\":0.0,\"a\":1.0},\"frame_rate\":{\"num\":30,\"den\":1},\"duration\":$tl_dur,\"tracks\":[$track_v1$track_v2$hidden_track,$track_ov]}}}"
+    let comp_static = "\"comp-static\":{\"id\":\"comp-static\",\"name\":\"Cover\",\"body\":{\"kind\":\"static\",\"pages\":[{\"id\":\"page-1\",\"name\":\"One\",\"width\":64,\"height\":64,\"background\":{\"r\":0.0,\"g\":0.0,\"b\":0.0,\"a\":1.0},\"layers\":[]}]}}"
+    let alt_clip = "{\"id\":\"clip-alt\",\"name\":\"Alt Clip\",\"media_id\":\"m-v1\",\"timeline_in\":0,\"duration\":${2 * TL_SEC},\"source_in\":2000,\"playback_rate\":{\"num\":1,\"den\":1},\"opacity\":0.9,$transform}"
+    let alt_hidden = "{\"id\":\"clip-alt-hidden\",\"name\":\"Alt Hidden Clip\",\"media_id\":\"m-v1\",\"timeline_in\":0,\"duration\":$TL_SEC,\"source_in\":0,\"playback_rate\":{\"num\":1,\"den\":1},\"opacity\":0.5,$transform}"
+    let comp_alt = "\"comp-alt\":{\"id\":\"comp-alt\",\"name\":\"Alt Timeline\",\"body\":{\"kind\":\"timed\",\"timeline\":{\"width\":1280,\"height\":720,\"background\":{\"r\":0.0,\"g\":0.0,\"b\":0.0,\"a\":1.0},\"frame_rate\":{\"num\":24,\"den\":1},\"duration\":$tl_dur,\"tracks\":[{\"id\":\"track-alt\",\"name\":\"Alt Video\",\"kind\":\"video\",\"visible\":true,\"clips\":[$alt_clip]},{\"id\":\"track-alt-hidden\",\"name\":\"Alt Hidden\",\"kind\":\"video\",\"visible\":false,\"clips\":[$alt_hidden]}]}}}"
+    let audio_tracks = "\"comp-main\":[{\"id\":\"track-a1\",\"name\":\"Bed\",\"gain\":0.75,\"muted\":false,\"clips\":[{\"id\":\"clip-a1\",\"name\":\"Intro Bed\",\"media_id\":\"m-aud\",\"timeline_in\":0,\"duration\":$TL_SEC,\"source_in\":0,\"playback_rate\":{\"num\":1,\"den\":1},\"gain\":1.0,\"muted\":false}]}],\"comp-alt\":[{\"id\":\"track-alt-a1\",\"name\":\"Alt Bed\",\"gain\":0.5,\"muted\":true,\"clips\":[{\"id\":\"clip-alt-a\",\"name\":\"Alt Audio\",\"media_id\":\"m-aud\",\"timeline_in\":0,\"duration\":$TL_SEC,\"source_in\":0,\"playback_rate\":{\"num\":1,\"den\":1},\"gain\":1.0,\"muted\":false}]}]"
+    let proj = "{\"schema_version\":1,\"title\":\"Cut Lab ${r.below(1000)}\",\"created_at\":\"2026-01-01T00:00:00Z\",\"updated_at\":\"2026-01-01T00:00:00Z\",\"media\":{$media},\"compositions\":{$comp_main,$comp_static,$comp_alt},\"audio_tracks\":{$audio_tracks},\"ext\":{\"zonda.shader_effects\":{\"schema_version\":1}}}"
+    let live: Vec<LiveClip> = Vec.with_capacity(8)
+    live.push(LiveClip { composition_id: "comp-main", track_id: "track-v1", clip_id: "clip-1", start: 0, end: 2 * TL_SEC, rate_num: 1, rate_den: 1 })
+    if include_slow {
+        live.push(LiveClip { composition_id: "comp-main", track_id: "track-v1", clip_id: "clip-slow", start: 2 * TL_SEC, end: 2 * TL_SEC + 5, rate_num: 1, rate_den: 3 })
+        live.push(LiveClip { composition_id: "comp-main", track_id: "track-v2", clip_id: "clip-half", start: 0, end: 3, rate_num: 1, rate_den: 2 })
+    }
+    live.push(LiveClip { composition_id: "comp-main", track_id: "track-hidden", clip_id: "clip-hidden", start: 0, end: TL_SEC, rate_num: 1, rate_den: 1 })
+    live.push(LiveClip { composition_id: "comp-main", track_id: "track-ov1", clip_id: "clip-ov", start: 0, end: TL_SEC, rate_num: 1, rate_den: 1 })
+    live.push(LiveClip { composition_id: "comp-alt", track_id: "track-alt", clip_id: "clip-alt", start: 0, end: 2 * TL_SEC, rate_num: 1, rate_den: 1 })
+    live.push(LiveClip { composition_id: "comp-alt", track_id: "track-alt-hidden", clip_id: "clip-alt-hidden", start: 0, end: TL_SEC, rate_num: 1, rate_den: 1 })
+    (proj, move live)
 }
 
 priv fn make_valid_split_tx(
@@ -162,12 +235,13 @@ priv fn make_valid_split_tx(
         }
         if splittable.is_empty() { break }
         let idx = splittable[r.below(splittable.len())]
-        let target = working[idx]
+        let target = working[idx].clone()
+        let comp = target.composition_id.clone()
         let span = target.end - target.start
         let max_units = span / target.rate_den - 1
         let units = (r.below(max_units.to_u64()) + 1).to_i64()
         let split_at = target.start + units * target.rate_den
-        let new_id = "split-${base_id + used}"
+        let new_id = pick_split_new_id(mut r, working, comp, "split-${base_id + used}")
         used += 1
         let name_field = match r.below(4) {
             0 => "",
@@ -175,8 +249,9 @@ priv fn make_valid_split_tx(
             2 => ",\"new_clip_name\":\"Part ${base_id + used}\"",
             _ => ",\"new_clip_name\":\"Corte ñ 🎬\"",
         }
-        cmds.push("{\"type\":\"split_clip\",\"composition_id\":\"comp-main\",\"track_id\":\"${target.track_id}\",\"clip_id\":\"${target.clip_id}\",\"split_at\":$split_at,\"new_clip_id\":\"$new_id\"$name_field}")
+        cmds.push("{\"type\":\"split_clip\",\"composition_id\":\"$comp\",\"track_id\":\"${target.track_id}\",\"clip_id\":\"${target.clip_id}\",\"split_at\":$split_at,\"new_clip_id\":\"$new_id\"$name_field}")
         let left = LiveClip {
+            composition_id: target.composition_id.clone(),
             track_id: target.track_id.clone(),
             clip_id: target.clip_id.clone(),
             start: target.start,
@@ -185,6 +260,7 @@ priv fn make_valid_split_tx(
             rate_den: target.rate_den,
         }
         let right = LiveClip {
+            composition_id: target.composition_id.clone(),
             track_id: target.track_id.clone(),
             clip_id: move new_id,
             start: split_at,
@@ -200,58 +276,89 @@ priv fn make_valid_split_tx(
         working = move next_working
     }
     if cmds.is_empty() {
-        // Fallback: split clip-1 at 1 tick (will fail or succeed cleanly on both sides).
-        let fallback_id = "split-fb-$base_id"
-        let cmd = "{\"type\":\"split_clip\",\"composition_id\":\"comp-main\",\"track_id\":\"track-v1\",\"clip_id\":\"clip-1\",\"split_at\":1,\"new_clip_id\":\"$fallback_id\"}"
-        return ("{\"label\":\"Split $step_idx\",\"commands\":[$cmd]}", live.clone(), 1)
+        // Fallback: split the first clip at one unit past its start.
+        let fb = live[0].clone()
+        let fallback_id = "split-fb-$base_id-$used"
+        let split_at = fb.start + fb.rate_den
+        let cmd = "{\"type\":\"split_clip\",\"composition_id\":\"${fb.composition_id}\",\"track_id\":\"${fb.track_id}\",\"clip_id\":\"${fb.clip_id}\",\"split_at\":$split_at,\"new_clip_id\":\"$fallback_id\"}"
+        used += 1
+        return ("{\"label\":\"Split $step_idx\",\"commands\":[$cmd]}", live.clone(), used)
     }
     let tx = "{\"label\":\"Split step $step_idx\",\"commands\":[${std.text.join(cmds, ",")}]}"
     (tx, move working, used)
 }
 
-priv fn make_not_found_tx(mut r: std.rand.Rng, id_num: u64) -> str {
-    let (comp, track, clip) = match r.below(3) {
+priv fn make_not_found_tx(mut r: std.rand.Rng, live: Vec<LiveClip>, id_num: u64) -> str {
+    let target = live[r.below(live.len())].clone()
+    let (comp, track, clip) = match r.below(4) {
         0 => ("comp-missing", "track-v1", "clip-1"),
         1 => ("comp-main", "track-missing", "clip-1"),
-        _ => ("comp-main", "track-v1", "clip-missing"),
+        2 => (target.composition_id.clone(), target.track_id.clone(), "clip-missing"),
+        _ => ("comp-alt", "track-missing", "clip-alt"),
     }
     "{\"label\":\"NotFound $id_num\",\"commands\":[{\"type\":\"split_clip\",\"composition_id\":\"$comp\",\"track_id\":\"$track\",\"clip_id\":\"$clip\",\"split_at\":100,\"new_clip_id\":\"nf-$id_num\"}]}"
 }
 
 priv fn make_duplicate_id_tx(mut r: std.rand.Rng, live: Vec<LiveClip>, id_num: u64) -> str {
-    let target = live[r.below(live.len())]
-    let mid = target.start + (target.end - target.start) / 2
-    let dup = match r.below(3) {
-        0 => "clip-a1", // collides with audio track clip!
-        1 => live[r.below(live.len())].clip_id.clone(),
-        _ => {
+    let splittable: Vec<u64> = []
+    for i in 0..live.len() {
+        let c = live[i]
+        if c.end - c.start >= c.rate_den * 2 { splittable.push(i) }
+    }
+    let target = if splittable.is_empty() {
+        live[0].clone()
+    } else {
+        live[splittable[r.below(splittable.len())]].clone()
+    }
+    let comp = target.composition_id.clone()
+    let own_audio = audio_clip_id(comp)
+    let span = target.end - target.start
+    let units = span / target.rate_den
+    let left_units = if units > 2 { units / 2 } else { 1 }
+    let mid = target.start + left_units * target.rate_den
+    let dup = match r.below(4) {
+        0 => own_audio.clone(),
+        1 => {
+            let candidates: Vec<str> = []
+            for c in live {
+                if c.composition_id == comp && c.clip_id != target.clip_id {
+                    candidates.push(c.clip_id.clone())
+                }
+            }
+            if candidates.is_empty() { own_audio.clone() } else { candidates[r.below(candidates.len())].clone() }
+        },
+        2 => {
             // Compound tx: cmd 1 succeeds, cmd 2 collides with cmd 1's new_clip_id -> atomic rollback!
             let shared = "dup-compound-$id_num"
-            let c1 = "{\"type\":\"split_clip\",\"composition_id\":\"comp-main\",\"track_id\":\"${target.track_id}\",\"clip_id\":\"${target.clip_id}\",\"split_at\":$mid,\"new_clip_id\":\"$shared\"}"
-            let c2 = "{\"type\":\"split_clip\",\"composition_id\":\"comp-main\",\"track_id\":\"${target.track_id}\",\"clip_id\":\"${target.clip_id}\",\"split_at\":${target.start + 1},\"new_clip_id\":\"$shared\"}"
+            let c1 = "{\"type\":\"split_clip\",\"composition_id\":\"$comp\",\"track_id\":\"${target.track_id}\",\"clip_id\":\"${target.clip_id}\",\"split_at\":$mid,\"new_clip_id\":\"$shared\"}"
+            let c2 = "{\"type\":\"split_clip\",\"composition_id\":\"$comp\",\"track_id\":\"${target.track_id}\",\"clip_id\":\"${target.clip_id}\",\"split_at\":${target.start + 1},\"new_clip_id\":\"$shared\"}"
             return "{\"label\":\"Compound dup $id_num\",\"commands\":[$c1,$c2]}"
         },
+        _ => own_audio.clone(),
     }
-    let final_dup = if dup == target.clip_id { "clip-a1" } else { move dup }
-    "{\"label\":\"Dup $id_num\",\"commands\":[{\"type\":\"split_clip\",\"composition_id\":\"comp-main\",\"track_id\":\"${target.track_id}\",\"clip_id\":\"${target.clip_id}\",\"split_at\":$mid,\"new_clip_id\":\"$final_dup\"}]}"
+    let final_dup = if dup == target.clip_id { own_audio } else { dup }
+    "{\"label\":\"Dup $id_num\",\"commands\":[{\"type\":\"split_clip\",\"composition_id\":\"$comp\",\"track_id\":\"${target.track_id}\",\"clip_id\":\"${target.clip_id}\",\"split_at\":$mid,\"new_clip_id\":\"$final_dup\"}]}"
 }
 
 priv fn make_invalid_edit_tx(mut r: std.rand.Rng, live: Vec<LiveClip>, id_num: u64) -> str {
-    let target = live[r.below(live.len())]
+    let target = live[r.below(live.len())].clone()
+    let comp = target.composition_id.clone()
+    let track = target.track_id.clone()
+    let clip = target.clip_id.clone()
     match r.below(5) {
-        0 => "{\"label\":\"Split at start\",\"commands\":[{\"type\":\"split_clip\",\"composition_id\":\"comp-main\",\"track_id\":\"${target.track_id}\",\"clip_id\":\"${target.clip_id}\",\"split_at\":${target.start},\"new_clip_id\":\"ie-$id_num\"}]}",
-        1 => "{\"label\":\"Split at end\",\"commands\":[{\"type\":\"split_clip\",\"composition_id\":\"comp-main\",\"track_id\":\"${target.track_id}\",\"clip_id\":\"${target.clip_id}\",\"split_at\":${target.end},\"new_clip_id\":\"ie-$id_num\"}]}",
-        2 => "{\"label\":\"Split past end\",\"commands\":[{\"type\":\"split_clip\",\"composition_id\":\"comp-main\",\"track_id\":\"${target.track_id}\",\"clip_id\":\"${target.clip_id}\",\"split_at\":${target.end + 100},\"new_clip_id\":\"ie-$id_num\"}]}",
+        0 => "{\"label\":\"Split at start\",\"commands\":[{\"type\":\"split_clip\",\"composition_id\":\"$comp\",\"track_id\":\"$track\",\"clip_id\":\"$clip\",\"split_at\":${target.start},\"new_clip_id\":\"ie-$id_num\"}]}",
+        1 => "{\"label\":\"Split at end\",\"commands\":[{\"type\":\"split_clip\",\"composition_id\":\"$comp\",\"track_id\":\"$track\",\"clip_id\":\"$clip\",\"split_at\":${target.end},\"new_clip_id\":\"ie-$id_num\"}]}",
+        2 => "{\"label\":\"Split past end\",\"commands\":[{\"type\":\"split_clip\",\"composition_id\":\"$comp\",\"track_id\":\"$track\",\"clip_id\":\"$clip\",\"split_at\":${target.end + 100},\"new_clip_id\":\"ie-$id_num\"}]}",
         3 => "{\"label\":\"Split static comp\",\"commands\":[{\"type\":\"split_clip\",\"composition_id\":\"comp-static\",\"track_id\":\"track-v1\",\"clip_id\":\"clip-1\",\"split_at\":100,\"new_clip_id\":\"ie-$id_num\"}]}",
         _ => {
             // Unaligned fractional split on a clip with rate_den > 1 if present.
             for c in live {
                 if c.rate_den > 1 && c.end - c.start > 1 {
                     let bad_at = c.start + 1
-                    return "{\"label\":\"Fractional split\",\"commands\":[{\"type\":\"split_clip\",\"composition_id\":\"comp-main\",\"track_id\":\"${c.track_id}\",\"clip_id\":\"${c.clip_id}\",\"split_at\":$bad_at,\"new_clip_id\":\"ie-$id_num\"}]}"
+                    return "{\"label\":\"Fractional split\",\"commands\":[{\"type\":\"split_clip\",\"composition_id\":\"${c.composition_id}\",\"track_id\":\"${c.track_id}\",\"clip_id\":\"${c.clip_id}\",\"split_at\":$bad_at,\"new_clip_id\":\"ie-$id_num\"}]}"
                 }
             }
-            "{\"label\":\"Split at start\",\"commands\":[{\"type\":\"split_clip\",\"composition_id\":\"comp-main\",\"track_id\":\"${target.track_id}\",\"clip_id\":\"${target.clip_id}\",\"split_at\":${target.start},\"new_clip_id\":\"ie-$id_num\"}]}"
+            "{\"label\":\"Split at start\",\"commands\":[{\"type\":\"split_clip\",\"composition_id\":\"$comp\",\"track_id\":\"$track\",\"clip_id\":\"$clip\",\"split_at\":${target.start},\"new_clip_id\":\"ie-$id_num\"}]}"
         },
     }
 }
@@ -265,7 +372,7 @@ priv fn make_source_bounds_tx(mut r: std.rand.Rng, live: Vec<LiveClip>, id_num: 
             let rem = span % c.rate_den
             if rem > 0 && span > rem && (rem * c.rate_num) < c.rate_den {
                 let split_at = c.end - rem
-                return "{\"label\":\"Zero source tail\",\"commands\":[{\"type\":\"split_clip\",\"composition_id\":\"comp-main\",\"track_id\":\"${c.track_id}\",\"clip_id\":\"${c.clip_id}\",\"split_at\":$split_at,\"new_clip_id\":\"sb-$id_num\"}]}"
+                return "{\"label\":\"Zero source tail\",\"commands\":[{\"type\":\"split_clip\",\"composition_id\":\"${c.composition_id}\",\"track_id\":\"${c.track_id}\",\"clip_id\":\"${c.clip_id}\",\"split_at\":$split_at,\"new_clip_id\":\"sb-$id_num\"}]}"
             }
         }
     }
@@ -274,8 +381,11 @@ priv fn make_source_bounds_tx(mut r: std.rand.Rng, live: Vec<LiveClip>, id_num: 
 }
 
 priv fn make_proto_error_step(mut r: std.rand.Rng, live: Vec<LiveClip>, ts: str) -> str {
-    let target = live[0]
-    let valid_cmd = "{\"type\":\"split_clip\",\"composition_id\":\"comp-main\",\"track_id\":\"${target.track_id}\",\"clip_id\":\"${target.clip_id}\",\"split_at\":10,\"new_clip_id\":\"p-new\"}"
+    let target = live[0].clone()
+    let comp = target.composition_id.clone()
+    let track = target.track_id.clone()
+    let clip = target.clip_id.clone()
+    let valid_cmd = "{\"type\":\"split_clip\",\"composition_id\":\"$comp\",\"track_id\":\"$track\",\"clip_id\":\"$clip\",\"split_at\":10,\"new_clip_id\":\"p-new\"}"
     let roll = r.below(200)
     if roll < 25 {
         // Proto.EmptyTransaction
@@ -283,28 +393,43 @@ priv fn make_proto_error_step(mut r: std.rand.Rng, live: Vec<LiveClip>, ts: str)
     } else if roll < 55 {
         // Proto.InvalidField (negative split_at or same clip_id)
         let tx = if r.below(2) == 0 {
-            "{\"label\":\"Neg tick\",\"commands\":[{\"type\":\"split_clip\",\"composition_id\":\"comp-main\",\"track_id\":\"track-v1\",\"clip_id\":\"clip-1\",\"split_at\":-1,\"new_clip_id\":\"p-new\"}]}"
+            "{\"label\":\"Neg tick\",\"commands\":[{\"type\":\"split_clip\",\"composition_id\":\"$comp\",\"track_id\":\"$track\",\"clip_id\":\"$clip\",\"split_at\":-1,\"new_clip_id\":\"p-new\"}]}"
         } else {
-            "{\"label\":\"Same id\",\"commands\":[{\"type\":\"split_clip\",\"composition_id\":\"comp-main\",\"track_id\":\"track-v1\",\"clip_id\":\"clip-1\",\"split_at\":10,\"new_clip_id\":\"clip-1\"}]}"
+            "{\"label\":\"Same id\",\"commands\":[{\"type\":\"split_clip\",\"composition_id\":\"$comp\",\"track_id\":\"$track\",\"clip_id\":\"$clip\",\"split_at\":10,\"new_clip_id\":\"$clip\"}]}"
         }
         "{\"commit\":${std.json.encode(tx)},\"at\":\"$ts\"}"
     } else if roll < 90 {
         // Proto.Doc.InvalidField (blank label, traversal id, blank new_clip_name)
         let tx = match r.below(3) {
             0 => "{\"label\":\"   \",\"commands\":[$valid_cmd]}",
-            1 => "{\"label\":\"Bad id\",\"commands\":[{\"type\":\"split_clip\",\"composition_id\":\"comp-main\",\"track_id\":\"track-v1\",\"clip_id\":\"clip-1\",\"split_at\":10,\"new_clip_id\":\"../up\"}]}",
-            _ => "{\"label\":\"Bad name\",\"commands\":[{\"type\":\"split_clip\",\"composition_id\":\"comp-main\",\"track_id\":\"track-v1\",\"clip_id\":\"clip-1\",\"split_at\":10,\"new_clip_id\":\"p-new\",\"new_clip_name\":\"  \"}]}",
+            1 => "{\"label\":\"Bad id\",\"commands\":[{\"type\":\"split_clip\",\"composition_id\":\"$comp\",\"track_id\":\"$track\",\"clip_id\":\"$clip\",\"split_at\":10,\"new_clip_id\":\"../up\"}]}",
+            _ => "{\"label\":\"Bad name\",\"commands\":[{\"type\":\"split_clip\",\"composition_id\":\"$comp\",\"track_id\":\"$track\",\"clip_id\":\"$clip\",\"split_at\":10,\"new_clip_id\":\"p-new\",\"new_clip_name\":\"  \"}]}",
         }
         "{\"commit\":${std.json.encode(tx)},\"at\":\"$ts\"}"
     } else if roll < 155 {
-        // Proto.MalformedJson (Data: float split_at / unknown field / duplicate field; Syntax; Eof)
-        let tx = match r.below(6) {
-            0 => "{\"label\":\"Float\",\"commands\":[{\"type\":\"split_clip\",\"composition_id\":\"comp-main\",\"track_id\":\"track-v1\",\"clip_id\":\"clip-1\",\"split_at\":0.5,\"new_clip_id\":\"p-new\"}]}",
-            1 => "{\"label\":\"Extra\",\"commands\":[{\"type\":\"split_clip\",\"composition_id\":\"comp-main\",\"track_id\":\"track-v1\",\"clip_id\":\"clip-1\",\"split_at\":10,\"new_clip_id\":\"p-new\",\"extra\":1}]}",
+        // Proto.MalformedJson: Data (float split_at, unknown field, duplicate transaction/command
+        // fields), Syntax (lone UTF-16 surrogates in labels and split_clip fields, bad JSON), Eof.
+        let tx = match r.below(20) {
+            0 => "{\"label\":\"Float\",\"commands\":[{\"type\":\"split_clip\",\"composition_id\":\"$comp\",\"track_id\":\"$track\",\"clip_id\":\"$clip\",\"split_at\":0.5,\"new_clip_id\":\"p-new\"}]}",
+            1 => "{\"label\":\"Extra\",\"commands\":[{\"type\":\"split_clip\",\"composition_id\":\"$comp\",\"track_id\":\"$track\",\"clip_id\":\"$clip\",\"split_at\":10,\"new_clip_id\":\"p-new\",\"extra\":1}]}",
             2 => "{\"label\":\"Dup\",\"label\":\"Dup2\",\"commands\":[$valid_cmd]}",
             3 => "{\"label\":\"Truncated\",\"commands\":[",
             4 => "{bad json",
-            _ => "{\"label\":\"Unknown cmd\",\"commands\":[{\"type\":\"bogus_cmd\"}]}",
+            5 => "{\"label\":\"Unknown cmd\",\"commands\":[{\"type\":\"bogus_cmd\"}]}",
+            6 => "{\"label\":\"Dup clip_id\",\"commands\":[{\"type\":\"split_clip\",\"composition_id\":\"$comp\",\"track_id\":\"$track\",\"clip_id\":\"$clip\",\"clip_id\":\"other-clip\",\"split_at\":10,\"new_clip_id\":\"p-new\"}]}",
+            7 => "{\"label\":\"Dup composition_id\",\"commands\":[{\"type\":\"split_clip\",\"composition_id\":\"$comp\",\"composition_id\":\"comp-other\",\"track_id\":\"$track\",\"clip_id\":\"$clip\",\"split_at\":10,\"new_clip_id\":\"p-new\"}]}",
+            8 => "{\"label\":\"Dup track_id\",\"commands\":[{\"type\":\"split_clip\",\"composition_id\":\"$comp\",\"track_id\":\"$track\",\"track_id\":\"track-other\",\"clip_id\":\"$clip\",\"split_at\":10,\"new_clip_id\":\"p-new\"}]}",
+            9 => "{\"label\":\"Dup split_at\",\"commands\":[{\"type\":\"split_clip\",\"composition_id\":\"$comp\",\"track_id\":\"$track\",\"clip_id\":\"$clip\",\"split_at\":10,\"split_at\":20,\"new_clip_id\":\"p-new\"}]}",
+            10 => "{\"label\":\"Dup new_clip_id\",\"commands\":[{\"type\":\"split_clip\",\"composition_id\":\"$comp\",\"track_id\":\"$track\",\"clip_id\":\"$clip\",\"split_at\":10,\"new_clip_id\":\"p-new\",\"new_clip_id\":\"p-other\"}]}",
+            11 => "{\"label\":\"Dup new_clip_name\",\"commands\":[{\"type\":\"split_clip\",\"composition_id\":\"$comp\",\"track_id\":\"$track\",\"clip_id\":\"$clip\",\"split_at\":10,\"new_clip_id\":\"p-new\",\"new_clip_name\":\"A\",\"new_clip_name\":null}]}",
+            12 => "{\"label\":\"Dup type\",\"commands\":[{\"type\":\"split_clip\",\"type\":\"split_clip\",\"composition_id\":\"$comp\",\"track_id\":\"$track\",\"clip_id\":\"$clip\",\"split_at\":10,\"new_clip_id\":\"p-new\"}]}",
+            13 => "{\"label\":\"a\\ud83cxyz\",\"commands\":[$valid_cmd]}",
+            14 => "{\"label\":\"Bad name surrogate\",\"commands\":[{\"type\":\"split_clip\",\"composition_id\":\"$comp\",\"track_id\":\"$track\",\"clip_id\":\"$clip\",\"split_at\":10,\"new_clip_id\":\"p-new\",\"new_clip_name\":\"a\\ud83cxyz\"}]}",
+            15 => "{\"label\":\"Bad new id surrogate\",\"commands\":[{\"type\":\"split_clip\",\"composition_id\":\"$comp\",\"track_id\":\"$track\",\"clip_id\":\"$clip\",\"split_at\":10,\"new_clip_id\":\"a\\udc00xyz\"}]}",
+            16 => "{\"label\":\"Bad clip id surrogate\",\"commands\":[{\"type\":\"split_clip\",\"composition_id\":\"$comp\",\"track_id\":\"$track\",\"clip_id\":\"a\\ud83cxyz\",\"split_at\":10,\"new_clip_id\":\"p-new\"}]}",
+            17 => "{\"label\":\"Bad comp surrogate\",\"commands\":[{\"type\":\"split_clip\",\"composition_id\":\"a\\ud83cxyz\",\"track_id\":\"$track\",\"clip_id\":\"$clip\",\"split_at\":10,\"new_clip_id\":\"p-new\"}]}",
+            18 => "{\"label\":\"Bad track surrogate\",\"commands\":[{\"type\":\"split_clip\",\"composition_id\":\"$comp\",\"track_id\":\"a\\udc00xyz\",\"clip_id\":\"$clip\",\"split_at\":10,\"new_clip_id\":\"p-new\"}]}",
+            _ => "{\"label\":\"a\\udc00xyz\",\"commands\":[$valid_cmd]}",
         }
         "{\"commit\":${std.json.encode(tx)},\"at\":\"$ts\"}"
     } else if roll < 175 {
