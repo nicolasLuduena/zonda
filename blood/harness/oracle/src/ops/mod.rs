@@ -4,6 +4,7 @@
 
 mod acp;
 mod bus_variables;
+mod caption_styles;
 mod chats;
 mod doc;
 mod doc_captions;
@@ -18,6 +19,7 @@ mod i18n;
 mod presets;
 mod proto;
 mod proto_layout;
+mod skills;
 mod snapshots;
 mod time;
 mod tool;
@@ -37,6 +39,7 @@ type Table = &'static [(&'static str, Op)];
 const TABLES: &[Table] = &[
     acp::OPS,
     bus_variables::OPS,
+    caption_styles::OPS,
     chats::OPS,
     doc::OPS,
     doc_captions::OPS,
@@ -51,6 +54,7 @@ const TABLES: &[Table] = &[
     presets::OPS,
     proto::OPS,
     proto_layout::OPS,
+    skills::OPS,
     snapshots::OPS,
     time::OPS,
     tool::OPS,

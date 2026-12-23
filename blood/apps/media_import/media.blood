@@ -16,6 +16,7 @@ const M2_ERR_CHECKSUM_MISMATCH: i32 = 10
 const M2_ERR_IO: i32 = 11
 const M2_ERR_FFMPEG_INIT: i32 = 12
 const M2_REFLINK_UNSUPPORTED: i32 = 13
+const M2_ERR_HASH_IO: i32 = 14
 
 // Video probe field indices matching `media_import.c`.
 const VF_CODED_WIDTH: u64 = 0
@@ -58,6 +59,9 @@ const AF_HAS_COVER_ART: u64 = 8
 const AF_COUNT: u64 = 9
 
 const AV_TIME_BASE: i64 = 1_000_000
+
+/// Room for an error text that is a path.
+const ERR_BUF_BYTES: u64 = 4352
 
 /// Threads may share it: the C side keeps only atomic counters and thread-local test hooks, and every
 /// FFmpeg context belongs to one call.
@@ -138,6 +142,7 @@ pub shareable extern service MediaImportFfi {
         sha256: [u8],
         mut out_name: [u8],
         mut out_name_len: u64,
+        mut out_created: u32,
         mut err_buf: [u8],
         mut out_errno: i32,
     ) -> i32 = "m2_copy_into_assets"
@@ -150,9 +155,35 @@ pub shareable extern service MediaImportFfi {
         sha256: [u8],
         mut out_name: [u8],
         mut out_name_len: u64,
+        mut out_created: u32,
         mut err_buf: [u8],
         mut out_errno: i32,
     ) -> i32 = "m2_reflink_into_assets"
+
+    fn ensure_assets_dir(
+        canonical_project: [u8],
+        mut out_assets: [u8],
+        mut out_assets_len: u64,
+        mut err_buf: [u8],
+        mut out_errno: i32,
+    ) -> i32 = "m2_ensure_assets_dir"
+
+    fn inspect_entry(
+        path: [u8],
+        mut out_info: [i64],
+        mut canon_buf: [u8],
+        mut out_canon_len: u64,
+        mut out_errno: i32,
+    ) -> i32 = "m2_inspect_entry"
+
+    fn list_dir_bounded(
+        path: [u8],
+        max_names: u64,
+        mut out_names: [u8],
+        mut out_names_len: u64,
+        mut out_read_errno: i32,
+        mut out_errno: i32,
+    ) -> i32 = "m2_list_dir_bounded"
 
     fn test_set_fail_after_bytes(limit: i64) = "m2_test_set_fail_after_bytes"
     fn lstat_info(path: [u8], mut out_info: [i64]) -> i32 = "m2_lstat_info"
@@ -196,6 +227,11 @@ priv fn bytes_prefix_to_str(buf: [u8], len: u64) -> str fails { MediaError } {
             reason: "source media path must be valid UTF-8",
         }),
     }
+}
+
+/// The text of `errno` as Rust's `std::io::Error` shows it.
+priv fn os_error_text(code: i32) -> str {
+    "${(std.os.Errno { code }).message()} (os error $code)"
 }
 
 priv fn map_c_error(
@@ -254,8 +290,16 @@ priv fn map_c_error(
         return MediaError.Io {
             path: if detail.is_empty() { path.clone() } else { detail },
             errno: err_no,
-            detail: "os error $err_no",
+            detail: os_error_text(err_no),
         }
+    }
+    if rc == M2_ERR_HASH_IO {
+        let err = std.sys.io_of(err_no, detail)
+        return MediaError.Doc(zonda.doc.DocError.Io {
+            path: detail,
+            kind: match err.kind { .NotFound => "NotFound", .Denied => "PermissionDenied", _ => "Other" },
+            detail: err.kind.message(),
+        })
     }
     MediaError.OpenFailed { path: path.clone(), message: detail }
 }
@@ -310,12 +354,12 @@ pub fn sha256_file(path: str) -> str needs { MediaImportFfi } fails { MediaError
     validate_path_no_traversal(path)?
     let pbytes = std.bytes.of_str(path)
     let hex_buf = alloc_zero_bytes(64)
-    let err_buf = alloc_zero_bytes(512)
+    let err_buf = alloc_zero_bytes(ERR_BUF_BYTES)
     let err_no: i32 = 0
     let rc = MediaImportFfi.sha256_file(
         pbytes.view_of(),
         mut hex_buf.items.slice_mut(0, 64),
-        mut err_buf.items.slice_mut(0, 512),
+        mut err_buf.items.slice_mut(0, ERR_BUF_BYTES),
         mut err_no,
     )
     if rc != M2_OK {
@@ -334,7 +378,7 @@ pub fn probe_video(path: str) -> VideoProbe needs { MediaImportFfi } fails { Med
     let matrix_buf = alloc_zero_bytes(36)
     let codec_buf = alloc_zero_bytes(128)
     let codec_len: u64 = 0
-    let err_buf = alloc_zero_bytes(512)
+    let err_buf = alloc_zero_bytes(ERR_BUF_BYTES)
     let err_no: i32 = 0
 
     let rc = MediaImportFfi.probe_video(
@@ -343,7 +387,7 @@ pub fn probe_video(path: str) -> VideoProbe needs { MediaImportFfi } fails { Med
         mut matrix_buf.items.slice_mut(0, 36),
         mut codec_buf.items.slice_mut(0, 128),
         mut codec_len,
-        mut err_buf.items.slice_mut(0, 512),
+        mut err_buf.items.slice_mut(0, ERR_BUF_BYTES),
         mut err_no,
     )
     if rc != M2_OK {
@@ -467,7 +511,7 @@ pub fn probe_audio(path: str) -> AudioProbe needs { MediaImportFfi } fails { Med
     let fields = alloc_zero_i64s(AF_COUNT)
     let codec_buf = alloc_zero_bytes(128)
     let codec_len: u64 = 0
-    let err_buf = alloc_zero_bytes(512)
+    let err_buf = alloc_zero_bytes(ERR_BUF_BYTES)
     let err_no: i32 = 0
 
     let rc = MediaImportFfi.probe_audio(
@@ -475,7 +519,7 @@ pub fn probe_audio(path: str) -> AudioProbe needs { MediaImportFfi } fails { Med
         mut fields.items.slice_mut(0, AF_COUNT),
         mut codec_buf.items.slice_mut(0, 128),
         mut codec_len,
-        mut err_buf.items.slice_mut(0, 512),
+        mut err_buf.items.slice_mut(0, ERR_BUF_BYTES),
         mut err_no,
     )
     if rc != M2_OK {
@@ -548,7 +592,7 @@ pub fn extract_audio_to_wav_with_limit(
     let dbytes = std.bytes.of_str(output_wav_path)
     let sample_count: u64 = 0
     let actual_bytes: u64 = 0
-    let err_buf = alloc_zero_bytes(512)
+    let err_buf = alloc_zero_bytes(ERR_BUF_BYTES)
     let err_no: i32 = 0
 
     let rc = MediaImportFfi.extract_audio_wav(
@@ -557,7 +601,7 @@ pub fn extract_audio_to_wav_with_limit(
         effective_max,
         mut sample_count,
         mut actual_bytes,
-        mut err_buf.items.slice_mut(0, 512),
+        mut err_buf.items.slice_mut(0, ERR_BUF_BYTES),
         mut err_no,
     )
     if rc != M2_OK {
@@ -586,7 +630,7 @@ pub fn probe_font_file(path: str) -> zonda.doc.FontProbe needs { MediaImportFfi 
     let size_bytes: u64 = 0
     let canon_buf = alloc_zero_bytes(4096)
     let canon_len: u64 = 0
-    let err_buf = alloc_zero_bytes(512)
+    let err_buf = alloc_zero_bytes(ERR_BUF_BYTES)
     let err_no: i32 = 0
     let irc = MediaImportFfi.inspect_source(
         pbytes.view_of(),
@@ -595,7 +639,7 @@ pub fn probe_font_file(path: str) -> zonda.doc.FontProbe needs { MediaImportFfi 
         mut size_bytes,
         mut canon_buf.items.slice_mut(0, 4096),
         mut canon_len,
-        mut err_buf.items.slice_mut(0, 512),
+        mut err_buf.items.slice_mut(0, ERR_BUF_BYTES),
         mut err_no,
     )
     if irc != M2_OK {
@@ -618,7 +662,7 @@ pub fn probe_font_file(path: str) -> zonda.doc.FontProbe needs { MediaImportFfi 
         MAX_COPY_IMPORT_BYTES,
         mut data.items.slice_mut(0, size_bytes),
         mut read_len,
-        mut err_buf.items.slice_mut(0, 512),
+        mut err_buf.items.slice_mut(0, ERR_BUF_BYTES),
         mut err_no,
     )
     if rrc != M2_OK {
@@ -640,13 +684,13 @@ priv fn canonicalize_project_dir(project_dir: str) -> str needs { MediaImportFfi
     let pbytes = std.bytes.of_str(project_dir)
     let canon_buf = alloc_zero_bytes(4096)
     let canon_len: u64 = 0
-    let err_buf = alloc_zero_bytes(512)
+    let err_buf = alloc_zero_bytes(ERR_BUF_BYTES)
     let err_no: i32 = 0
     let rc = MediaImportFfi.canonicalize_dir(
         pbytes.view_of(),
         mut canon_buf.items.slice_mut(0, 4096),
         mut canon_len,
-        mut err_buf.items.slice_mut(0, 512),
+        mut err_buf.items.slice_mut(0, ERR_BUF_BYTES),
         mut err_no,
     )
     if rc != M2_OK {
@@ -655,20 +699,23 @@ priv fn canonicalize_project_dir(project_dir: str) -> str needs { MediaImportFfi
     bytes_prefix_to_str(canon_buf.view_of(), canon_len)?
 }
 
+/// Copies a file into `<project>/assets/`. Returns its project-relative path, and whether the file
+/// is new.
 priv fn copy_asset_ffi(
     project_dir: str,
     source_path: str,
     requested_name: str,
     explicit_name: bool,
     sha256: str,
-) -> str needs { MediaImportFfi } fails { MediaError } {
+) -> (str, bool) needs { MediaImportFfi } fails { MediaError } {
     let pbytes = std.bytes.of_str(project_dir)
     let sbytes = std.bytes.of_str(source_path)
     let rbytes = std.bytes.of_str(requested_name)
     let hbytes = std.bytes.of_str(sha256)
     let out_name = alloc_zero_bytes(512)
     let out_len: u64 = 0
-    let err_buf = alloc_zero_bytes(512)
+    let created: u32 = 0
+    let err_buf = alloc_zero_bytes(ERR_BUF_BYTES)
     let err_no: i32 = 0
     let rc = MediaImportFfi.copy_into_assets(
         pbytes.view_of(),
@@ -678,30 +725,34 @@ priv fn copy_asset_ffi(
         hbytes.view_of(),
         mut out_name.items.slice_mut(0, 512),
         mut out_len,
-        mut err_buf.items.slice_mut(0, 512),
+        mut created,
+        mut err_buf.items.slice_mut(0, ERR_BUF_BYTES),
         mut err_no,
     )
     if rc != M2_OK {
         fail map_c_error(rc, project_dir, err_buf.view_of(), err_no, 0, 0, sha256, requested_name)
     }
     let final_name = bytes_prefix_to_str(out_name.view_of(), out_len)?
-    "${zonda.doc.ASSETS_DIR_NAME}/$final_name"
+    ("${zonda.doc.ASSETS_DIR_NAME}/$final_name", created != 0)
 }
 
+/// Clones a file into `<project>/assets/` as `copy_asset_ffi` copies it, or returns `.None` where the
+/// filesystem can't.
 priv fn try_reflink_asset_ffi(
     project_dir: str,
     source_path: str,
     requested_name: str,
     explicit_name: bool,
     sha256: str,
-) -> Option<str> needs { MediaImportFfi } fails { MediaError } {
+) -> Option<(str, bool)> needs { MediaImportFfi } fails { MediaError } {
     let pbytes = std.bytes.of_str(project_dir)
     let sbytes = std.bytes.of_str(source_path)
     let rbytes = std.bytes.of_str(requested_name)
     let hbytes = std.bytes.of_str(sha256)
     let out_name = alloc_zero_bytes(512)
     let out_len: u64 = 0
-    let err_buf = alloc_zero_bytes(512)
+    let created: u32 = 0
+    let err_buf = alloc_zero_bytes(ERR_BUF_BYTES)
     let err_no: i32 = 0
     let rc = MediaImportFfi.reflink_into_assets(
         pbytes.view_of(),
@@ -711,7 +762,8 @@ priv fn try_reflink_asset_ffi(
         hbytes.view_of(),
         mut out_name.items.slice_mut(0, 512),
         mut out_len,
-        mut err_buf.items.slice_mut(0, 512),
+        mut created,
+        mut err_buf.items.slice_mut(0, ERR_BUF_BYTES),
         mut err_no,
     )
     if rc == M2_REFLINK_UNSUPPORTED {
@@ -721,7 +773,7 @@ priv fn try_reflink_asset_ffi(
         fail map_c_error(rc, project_dir, err_buf.view_of(), err_no, 0, 0, sha256, requested_name)
     }
     let final_name = bytes_prefix_to_str(out_name.view_of(), out_len)?
-    .Some("${zonda.doc.ASSETS_DIR_NAME}/$final_name")
+    .Some(("${zonda.doc.ASSETS_DIR_NAME}/$final_name", created != 0))
 }
 
 priv fn validate_smart_media(media: zonda.doc.SmartMedia) fails { MediaError } {
@@ -729,6 +781,49 @@ priv fn validate_smart_media(media: zonda.doc.SmartMedia) fails { MediaError } {
     match r {
         .Ok(_) => {},
         .Err(d) => fail MediaError.Doc(d),
+    }
+}
+
+/// Kind, displayed size and duration of a video or audio file, for import and relink. Embedded cover
+/// art isn't a video.
+priv fn probe_container(
+    path: str,
+) -> (zonda.doc.MediaKind, u32, u32, Option<zonda.time.Ticks>) needs { MediaImportFfi } fails { MediaError } {
+    let vres = try probe_video(path)
+    match vres {
+        .Ok(vp) => {
+            let dur: Option<zonda.time.Ticks> = if vp.duration > zonda.time.ZERO {
+                .Some(vp.duration)
+            } else if vp.frame_count > 0 && vp.frame_count <= std.i64.MAX.cast_unsigned() {
+                let ft = try vp.frame_rate.frame_to_ticks(vp.frame_count.cast_signed())
+                match ft {
+                    .Ok(t) => if t > zonda.time.ZERO { .Some(t) } else { .None },
+                    .Err(_) => .None,
+                }
+            } else {
+                .None
+            }
+            (zonda.doc.MediaKind.Video, vp.width, vp.height, dur)
+        },
+        .Err(MediaError.NoVideoStream { .. }) => {
+            let ares = try probe_audio(path)
+            match ares {
+                .Ok(ap) => {
+                    let dur: Option<zonda.time.Ticks> = if ap.duration > zonda.time.ZERO {
+                        .Some(ap.duration)
+                    } else {
+                        .None
+                    }
+                    (zonda.doc.MediaKind.Audio, 0u32, 0u32, dur)
+                },
+                .Err(MediaError.NoAudioStream { .. }) => fail MediaError.OpenFailed {
+                    path: path.clone(),
+                    message: "no video or audio stream found (embedded cover art does not count)",
+                },
+                .Err(other) => fail other,
+            }
+        },
+        .Err(other) => fail other,
     }
 }
 
@@ -761,7 +856,7 @@ pub fn smart_media_import(
     let size_bytes: u64 = 0
     let canon_buf = alloc_zero_bytes(4096)
     let canon_len: u64 = 0
-    let err_buf = alloc_zero_bytes(512)
+    let err_buf = alloc_zero_bytes(ERR_BUF_BYTES)
     let err_no: i32 = 0
     let irc = MediaImportFfi.inspect_source(
         sbytes.view_of(),
@@ -770,7 +865,7 @@ pub fn smart_media_import(
         mut size_bytes,
         mut canon_buf.items.slice_mut(0, 4096),
         mut canon_len,
-        mut err_buf.items.slice_mut(0, 512),
+        mut err_buf.items.slice_mut(0, ERR_BUF_BYTES),
         mut err_no,
     )
     if irc != M2_OK {
@@ -787,7 +882,7 @@ pub fn smart_media_import(
     // 1. Font candidates (checked before image & FFmpeg probes).
     if is_font_candidate(source_path, magic_slice.view_of()) {
         let fprobe = probe_font_file(source_path)?
-        let asset_path = copy_asset_ffi(canonical_project, source_path, requested_name, explicit_name, fprobe.sha256)?
+        let (asset_path, _) = copy_asset_ffi(canonical_project, source_path, requested_name, explicit_name, fprobe.sha256)?
         let media = zonda.doc.SmartMedia {
             id: media_id.clone(),
             kind: .Font,
@@ -815,7 +910,7 @@ pub fn smart_media_import(
             MAX_COPY_IMPORT_BYTES,
             mut img_bytes.items.slice_mut(0, size_bytes),
             mut img_len,
-            mut err_buf.items.slice_mut(0, 512),
+            mut err_buf.items.slice_mut(0, ERR_BUF_BYTES),
             mut err_no,
         )
         if rrc != M2_OK {
@@ -826,7 +921,7 @@ pub fn smart_media_import(
         }
         let actual_img = img_bytes.slice(0, img_len)
         let (width, height, probed_len, digest) = probe_image_bytes(actual_img.view_of(), size_bytes, source_path)?
-        let asset_path = copy_asset_ffi(canonical_project, source_path, requested_name, explicit_name, digest)?
+        let (asset_path, _) = copy_asset_ffi(canonical_project, source_path, requested_name, explicit_name, digest)?
         let media = zonda.doc.SmartMedia {
             id: media_id.clone(),
             kind: .Image,
@@ -843,48 +938,13 @@ pub fn smart_media_import(
     }
 
     // 3. Video or Audio container via FFmpeg (cover art streams ignored as video).
-    let vres = try probe_video(source_path)
-    let (media_kind, width, height, duration): (zonda.doc.MediaKind, u32, u32, Option<zonda.time.Ticks>) = match vres {
-        .Ok(vp) => {
-            let dur: Option<zonda.time.Ticks> = if vp.duration > zonda.time.ZERO {
-                .Some(vp.duration)
-            } else if vp.frame_count > 0 && vp.frame_count <= std.i64.MAX.cast_unsigned() {
-                let ft = try vp.frame_rate.frame_to_ticks(vp.frame_count.cast_signed())
-                match ft {
-                    .Ok(t) => if t > zonda.time.ZERO { .Some(t) } else { .None },
-                    .Err(_) => .None,
-                }
-            } else {
-                .None
-            }
-            (zonda.doc.MediaKind.Video, vp.width, vp.height, dur)
-        },
-        .Err(MediaError.NoVideoStream { .. }) => {
-            let ares = try probe_audio(source_path)
-            match ares {
-                .Ok(ap) => {
-                    let dur: Option<zonda.time.Ticks> = if ap.duration > zonda.time.ZERO {
-                        .Some(ap.duration)
-                    } else {
-                        .None
-                    }
-                    (zonda.doc.MediaKind.Audio, 0u32, 0u32, dur)
-                },
-                .Err(MediaError.NoAudioStream { path }) => fail MediaError.OpenFailed {
-                    path: path.clone(),
-                    message: "no video or audio stream found (embedded cover art does not count)",
-                },
-                .Err(other) => fail other,
-            }
-        },
-        .Err(other) => fail other,
-    }
+    let (media_kind, width, height, duration) = probe_container(source_path)?
 
     let digest = sha256_file(source_path)?
     let should_copy = size_bytes <= MAX_COPY_IMPORT_BYTES || options.is_ai_generated
 
     let (storage, asset_path): (zonda.doc.MediaStorage, str) = if should_copy {
-        let ap = copy_asset_ffi(canonical_project, source_path, requested_name, explicit_name, digest)?
+        let (ap, _) = copy_asset_ffi(canonical_project, source_path, requested_name, explicit_name, digest)?
         (zonda.doc.MediaStorage.CopiedAsset, ap)
     } else {
         let canonical_source = bytes_prefix_to_str(canon_buf.view_of(), canon_len)?
@@ -892,7 +952,7 @@ pub fn smart_media_import(
         let pbytes = std.bytes.of_str(canonical_project)
         if MediaImportFfi.is_same_filesystem(csbytes.view_of(), pbytes.view_of()) != 0 {
             match try_reflink_asset_ffi(canonical_project, canonical_source, requested_name, explicit_name, digest)? {
-                .Some(ap) => (zonda.doc.MediaStorage.ReflinkedAsset, ap),
+                .Some((ap, _)) => (zonda.doc.MediaStorage.ReflinkedAsset, ap),
                 .None => (zonda.doc.MediaStorage.PathReference, canonical_source),
             }
         } else {
