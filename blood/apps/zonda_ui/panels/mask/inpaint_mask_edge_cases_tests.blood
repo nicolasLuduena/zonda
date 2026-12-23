@@ -181,3 +181,71 @@ test "headless_chat_first_narrow_canvas_mask_overlay_has_zero_warnings_in_en_and
         assert tree.find(INPAINT_MASK_TOOLBAR_KEY) is .Some(_)
     }
 }
+
+test "document ids are checked by the rule of the document, as in Rust" {
+    let good: Vec<str> = ["layer-1", " padded ", "a..b", "x".repeat(200u64)]
+    let bad: Vec<str> = ["", "  ", ".", "..", "a/b", "a\\b", "a\nb", "a\u{85}b", "a\u{0}b"]
+    let mask = InpaintMask.NormalizedRects { rects: [NormalizedMaskRect { x: 0.0, y: 0.0, width: 1.0, height: 1.0 }] }
+    for (ids, ok) in [(good, true), (bad, false)] {
+        for id in ids {
+            let one: Option<str> = .Some(id.clone())
+            let requests: Vec<InpaintEditRequest> = [
+                InpaintEditRequest { asset_id: one.clone(), mask: mask.clone() }
+                InpaintEditRequest { layer_id: one.clone(), mask: mask.clone() }
+                InpaintEditRequest { asset_id: .Some("a"), composition_id: one.clone(), mask: mask.clone() }
+                InpaintEditRequest { asset_id: .Some("a"), page_id: one.clone(), mask: mask.clone() }
+            ]
+            for request in requests { assert ((try request.validate()) is .Ok(_)) == ok }
+        }
+    }
+}
+
+priv fn near(a: f32, b: f32) -> bool { std.f32.abs(a - b) < 0.02 }
+
+test "the outline of a turned box has its corners where the turned layer has them" {
+    // 100 by 40, turned a quarter, stands upright around the same center.
+    let b = turned_bounds([10.0, 50.0, 100.0, 40.0], QUARTER_TURN)
+    assert near(b[0], 40.0) && near(b[1], 20.0) && near(b[2], 40.0) && near(b[3], 100.0)
+
+    let center = ui.canvas.Pt.new(0.0, 0.0)
+    let sharp = turned_outline(100.0, 40.0, 0.0, 0.0, QUARTER_TURN, center)
+    assert sharp.len() == 4u64
+    // (50, 20) goes to (-20, 50): clockwise on the screen.
+    assert near(sharp[0].x, -20.0) && near(sharp[0].y, 50.0)
+    let inner = turned_outline(100.0, 40.0, 1.0, 0.0, 0.0, center)
+    assert near(inner[0].x, 49.0) && near(inner[0].y, 19.0) && near(inner[2].x, -49.0) && near(inner[2].y, -19.0)
+
+    let round = turned_outline(100.0, 40.0, 0.0, 4.0, 0.0, center)
+    assert round.len() == 20u64
+    assert near(round[0].x, 50.0) && near(round[0].y, 16.0) && near(round[4].x, 46.0) && near(round[4].y, 20.0)
+    for p in round { assert std.f32.abs(p.x) <= 50.01 && std.f32.abs(p.y) <= 20.01 }
+    // A box smaller than its corners.
+    for p in turned_outline(2.0, 2.0, 0.75, 4.0, 0.5, center) { assert std.f32.is_finite(p.x) && std.f32.is_finite(p.y) }
+}
+
+test "over a turned layer the frame and the regions are drawn turned" {
+    for (degrees, turned) in [("0.0", false), ("30.0", true), ("180.0", false)] {
+        let json = seed_edge_project()?.to_json_pretty()?.replace("\"rotation_deg\": 0.0", "\"rotation_deg\": $degrees")
+        let project = zonda.doc.Project.from_json_str(json)?
+        let s = make_chat_first_stage("en", project)?
+        assert s.app.panels.mask.overlay.enter_for_selected_layer(project, "comp-canvas", "page-1", "layer-hero") is .Ok(_)
+        s.app.desk.over_canvas = .Some(.Mask)
+        s.app.panels.mask.overlay.begin_drag(NormalizedMaskPoint { x: 0.25, y: 0.25 })
+        s.app.panels.mask.overlay.update_drag(NormalizedMaskPoint { x: 0.75, y: 0.75 })
+        s.app.panels.mask.overlay.end_drag()
+        s.scene.invalidate()
+        s.pass(0.1)
+        let t = s.tree()
+        assert t.warnings == []
+        let .Some(frame) = t.find(INPAINT_MASK_OVERLAY_KEY) else { assert false; return }
+        let .Some(mark) = t.find("${INPAINT_MASK_REGION_PREFIX}0") else { assert false; return }
+        assert frame.label is .Some(_)
+        // The layer is 100 by 80; turned by 30 degrees the box around it is wider and higher.
+        let ratio = frame.rect[2] / frame.rect[3]
+        let wanted = if turned { (100.0 * 0.8660254 + 80.0 * 0.5) / (100.0 * 0.5 + 80.0 * 0.8660254) } else { 1.25 }
+        assert std.f64.abs(ratio - wanted) < 0.02
+        // The region is the middle of the layer, half as large.
+        assert std.f64.abs(mark.rect[2] * 2.0 - frame.rect[2]) < 0.1
+        assert std.f64.abs(mark.rect[0] + mark.rect[2] * 0.5 - frame.rect[0] - frame.rect[2] * 0.5) < 0.1
+    }
+}

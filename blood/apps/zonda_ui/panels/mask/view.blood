@@ -7,6 +7,9 @@ priv const TOOLBAR_MAX_W: f32 = 560.0
 priv const TOOLBAR_EST_H: f32 = 98.0
 priv const REGION_FILL_RGB: u32 = 0xEB5773u32
 priv const REGION_FILL_ALPHA: f32 = 0.32156864
+/// Straight pieces that make up a round corner of a turned box.
+priv const CORNER_STEPS: u64 = 4
+priv const QUARTER_TURN: f32 = 1.5707964
 
 /// Renders the Mask Overlay Mode visual elements directly inside `viewport-layer` so their
 /// parent (`slot-canvas-viewport-surface`) and slot-local coordinates match Rust 1:1.
@@ -25,21 +28,10 @@ pub fn view_in_viewport(
 
     // 1. Target layer overlay bounding highlight (`inpaint-mask-overlay`).
     let full_uv = NormalizedMaskRect { x: 0.0, y: 0.0, width: 1.0, height: 1.0 }
-    if oriented_slot_rect_for_uv_box(s.overlay, project, comp_id, page_id, vp, full_uv) is .Some((box_rect, _rot)) {
+    if oriented_slot_rect_for_uv_box(s.overlay, project, comp_id, page_id, vp, full_uv) is .Some((box_rect, rot)) {
         let overlay_label = desk.say("inpaint-mask-overlay-title")
-        view_positioned_box(mut v, INPAINT_MASK_OVERLAY_KEY, box_rect[0], box_rect[1], box_rect[2], box_rect[3]) { mut v =>
-            v.rect(INPAINT_MASK_OVERLAY_KEY, ui.Box {
-                w: .Fixed { pt: box_rect[2] }
-                h: .Fixed { pt: box_rect[3] }
-                style: v.style(ui.Style {
-                    border_w: 2.0
-                    border: .Some(t.accent_rose)
-                    corners: .Sharp
-                })
-            })
-            probe.name(mut v, INPAINT_MASK_OVERLAY_KEY)
-            probe.note(mut v, .Label, overlay_label)
-        }
+        let look = BoxLook { fill: ui.Color.clear(), border: t.accent_rose, border_w: 2.0, radius: 0.0 }
+        view_oriented_box(mut v, INPAINT_MASK_OVERLAY_KEY, box_rect, rot, look, overlay_label)
     }
 
     // 2. Drawn mask regions (`inpaint-mask-region-0`, `inpaint-mask-region-1`, ...).
@@ -47,26 +39,26 @@ pub fn view_in_viewport(
     let region_fill = ui.Color.from_rgb(REGION_FILL_RGB, REGION_FILL_ALPHA)
 
     for rect in s.overlay.rects() {
-        if oriented_slot_rect_for_uv_box(s.overlay, project, comp_id, page_id, vp, rect) is .Some((r, _rot)) {
+        if oriented_slot_rect_for_uv_box(s.overlay, project, comp_id, page_id, vp, rect) is .Some((r, rot)) {
             let key = "$INPAINT_MASK_REGION_PREFIX$region_index"
-            view_mask_region(mut v, key, r, region_fill, t.accent_rose, 0.0)
+            view_oriented_box(mut v, key, r, rot, BoxLook { fill: region_fill, border: t.accent_rose, border_w: 1.5, radius: 0.0 }, "")
             region_index += 1
         }
     }
 
     if s.overlay.active_rect_preview() is .Some(live_rect) {
-        if oriented_slot_rect_for_uv_box(s.overlay, project, comp_id, page_id, vp, live_rect) is .Some((r, _rot)) {
+        if oriented_slot_rect_for_uv_box(s.overlay, project, comp_id, page_id, vp, live_rect) is .Some((r, rot)) {
             let key = "$INPAINT_MASK_REGION_PREFIX$region_index"
-            view_mask_region(mut v, key, r, region_fill, t.accent_amber, 0.0)
+            view_oriented_box(mut v, key, r, rot, BoxLook { fill: region_fill, border: t.accent_amber, border_w: 1.5, radius: 0.0 }, "")
             region_index += 1
         }
     }
 
     for stroke in s.overlay.strokes() {
         if stroke_bounding_uv_rect(stroke.points.view_of(), stroke.radius) is .Some(uv_box) {
-            if oriented_slot_rect_for_uv_box(s.overlay, project, comp_id, page_id, vp, uv_box) is .Some((r, _rot)) {
+            if oriented_slot_rect_for_uv_box(s.overlay, project, comp_id, page_id, vp, uv_box) is .Some((r, rot)) {
                 let key = "$INPAINT_MASK_REGION_PREFIX$region_index"
-                view_mask_region(mut v, key, r, region_fill, t.accent_rose, 4.0)
+                view_oriented_box(mut v, key, r, rot, BoxLook { fill: region_fill, border: t.accent_rose, border_w: 1.5, radius: 4.0 }, "")
                 region_index += 1
             }
         }
@@ -74,9 +66,9 @@ pub fn view_in_viewport(
 
     if s.overlay.active_stroke_preview() is .Some(live_pts) {
         if stroke_bounding_uv_rect(live_pts.view_of(), s.overlay.brush_radius()) is .Some(uv_box) {
-            if oriented_slot_rect_for_uv_box(s.overlay, project, comp_id, page_id, vp, uv_box) is .Some((r, _rot)) {
+            if oriented_slot_rect_for_uv_box(s.overlay, project, comp_id, page_id, vp, uv_box) is .Some((r, rot)) {
                 let key = "$INPAINT_MASK_REGION_PREFIX$region_index"
-                view_mask_region(mut v, key, r, region_fill, t.accent_amber, 4.0)
+                view_oriented_box(mut v, key, r, rot, BoxLook { fill: region_fill, border: t.accent_amber, border_w: 1.5, radius: 4.0 }, "")
             }
         }
     }
@@ -86,28 +78,85 @@ pub fn view_in_viewport(
     view_mask_toolbar(mut v, s, desk, vp)
 }
 
-priv fn view_mask_region(
-    mut v: ui.View<Msg>,
-    key: str,
-    r: [f32; 4],
-    fill: ui.Color,
-    border_color: ui.Color,
-    radius: f32,
-) {
-    view_positioned_box(mut v, key, r[0], r[1], r[2], r[3]) { mut v =>
-        v.rect(key, ui.Box {
-            w: .Fixed { pt: r[2] }
-            h: .Fixed { pt: r[3] }
-            style: v.style(ui.Style {
-                bg: .Some(fill)
-                border_w: 1.5
-                border: .Some(border_color)
-                radius
-                corners: if radius > 0.0 { .Rounded } else { .Sharp }
+@derive(Copy)
+priv struct BoxLook { fill: ui.Color, border: ui.Color, border_w: f32, radius: f32 }
+
+/// Draws the box `r` turned by `rot` radians around its center, as Rust's `.rotate(rot)` does.
+/// `ui` can't turn a box, so a turned one is drawn as triangles and strokes in the upright box
+/// around it, and that is the box that goes by the name `key`.
+priv fn view_oriented_box(mut v: ui.View<Msg>, key: str, r: [f32; 4], rot: f32, look: BoxLook, label: str) {
+    let is_turned = std.f32.abs(std.f32.sin(rot)) > 1.0e-4
+    let b = if is_turned { turned_bounds(r, rot) } else { r }
+    view_positioned_box(mut v, key, b[0], b[1], b[2], b[3]) { mut v =>
+        if is_turned {
+            let center = ui.canvas.Pt.new(b[2] * 0.5, b[3] * 0.5)
+            let edge = turned_outline(r[2], r[3], 0.0, look.radius, rot, center)
+            // Borders lie inside the box.
+            let half = look.border_w * 0.5
+            let line = turned_outline(r[2], r[3], half, look.radius, rot, center)
+            let is_round = look.radius > 0.0
+            let pen = ui.canvas.StrokeStyle { width: look.border_w, ink: look.border, caps: if is_round { ui.CAP_ROUND } else { 0u32 } }
+            v.canvas_static(key, ui.Size { w: b[2], h: b[3] }) { mut c =>
+                if look.fill.a > 0.0 {
+                    for i in 1u64..edge.len() - 1u64 { c.tri_solid(edge[0], edge[i], edge[i + 1u64], look.fill, 0u32) }
+                }
+                for i in 0u64..line.len() {
+                    let from = line[i]
+                    let to = line[(i + 1u64) % line.len()]
+                    // Sharp corners are closed by lines that reach to the outer edge.
+                    let len = ui.canvas.Pt.dist(from, to)
+                    let k = if is_round || len <= 0.0 { 0.0 } else { half / len }
+                    let dx = (to.x - from.x) * k
+                    let dy = (to.y - from.y) * k
+                    c.line(from.translate(-dx, -dy), to.translate(dx, dy), pen)
+                }
+            }
+        } else {
+            v.rect(key, ui.Box {
+                w: .Fixed { pt: b[2] }
+                h: .Fixed { pt: b[3] }
+                style: v.style(ui.Style {
+                    bg: if look.fill.a > 0.0 { .Some(look.fill) } else { .None }
+                    border_w: look.border_w
+                    border: .Some(look.border)
+                    radius: look.radius
+                    corners: if look.radius > 0.0 { .Rounded } else { .Sharp }
+                })
             })
-        })
+        }
         probe.name(mut v, key)
+        if label != "" { probe.note(mut v, .Label, label) }
     }
+}
+
+/// The upright box around the box `r` turned by `rot` radians around its center.
+priv fn turned_bounds(r: [f32; 4], rot: f32) -> [f32; 4] {
+    let c = std.f32.abs(std.f32.cos(rot))
+    let s = std.f32.abs(std.f32.sin(rot))
+    let w = r[2] * c + r[3] * s
+    let h = r[2] * s + r[3] * c
+    [r[0] + (r[2] - w) * 0.5, r[1] + (r[3] - h) * 0.5, w, h]
+}
+
+/// The outline of a box of `w` by `h` around `center`, `inset` within its edge and turned by `rot`:
+/// its corners in order, or a few points along each corner if they are round.
+priv fn turned_outline(w: f32, h: f32, inset: f32, radius: f32, rot: f32, center: ui.canvas.Pt) -> Vec<ui.canvas.Pt> {
+    let half_w = std.num.max(w * 0.5 - inset, 0.0)
+    let half_h = std.num.max(h * 0.5 - inset, 0.0)
+    let r = std.f32.clamp(radius - inset, 0.0, std.num.min(half_w, half_h))
+    let steps: u64 = if r > 0.0 { CORNER_STEPS } else { 0u64 }
+    let points: Vec<ui.canvas.Pt> = []
+    for corner in 0u64..4u64 {
+        let x = if corner == 0u64 || corner == 3u64 { half_w - r } else { r - half_w }
+        let y = if corner < 2u64 { half_h - r } else { r - half_h }
+        for i in 0u64..steps + 1u64 {
+            let part = if steps == 0u64 { 0.0f32 } else { i.to_f32() / steps.to_f32() }
+            let a = (corner.to_f32() + part) * QUARTER_TURN
+            let p = ui.canvas.Pt.new(center.x + x + r * std.f32.cos(a), center.y + y + r * std.f32.sin(a))
+            points.push(p.rotate(center, rot))
+        }
+    }
+    points
 }
 
 priv fn view_mask_toolbar(

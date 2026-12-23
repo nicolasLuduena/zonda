@@ -79,6 +79,7 @@ pub fn hear(mut s: State, event: zonda_ui.Event, desk: zonda_ui.Desk, mut out: z
             reconcile_deliverables(mut s, desk, mut out)
         }
         .Connected | .Synced { .. } => reconcile_deliverables(mut s, desk, mut out)
+        .SelectionChanged => yield_to_picked_composition(desk, mut out)
         .Disconnected => s.deliverables.clear_pending_select()
         _ => {}
     }
@@ -92,44 +93,38 @@ priv fn reconcile_deliverables(mut s: State, desk: zonda_ui.Desk, mut out: zonda
     }
     let was_renaming = s.deliverables.renaming_id() is .Some(_)
     let prev_selected = desk.layout.selection.selected_deliverable_id.clone()
-    let has_pending = s.deliverables.pending_select_deliverable_id is .Some(_)
-    let stale_selected = prev_selected is .Some(cur) && !m.project.deliverables.contains(cur)
-
-    // Keep `selected_deliverable_id == .None` on plain project open/switch (so `Desk.deliverable_id()`
-    // falls back implicitly without clobbering manual `composition_id`), while still pruning any
-    // disappearing rename target.
-    if !has_pending && !stale_selected && desk.composition_id is .None {
-        if s.deliverables.renaming_id() is .Some(renaming) && !m.project.deliverables.contains(renaming) {
-            s.deliverables.cancel_rename()
-            s.rename_input = ""
-        }
-        return
-    }
-
-    let (next_selected, should_clear_canvas_selection) = if stale_selected && !has_pending && desk.composition_id is .None {
-        (s.deliverables.reconcile_with_project(m.project, prev_selected), true)
-    } else {
-        s.deliverables.reconcile_with_project_and_composition(
-            m.project,
-            prev_selected,
-            desk.composition_id,
-        )
-    }
+    // A plain open selects the first deliverable, as `refresh_active_canvas` does in Rust.
+    let (next_selected, should_clear_canvas_selection) = s.deliverables.reconcile_with_project_and_composition(
+        m.project,
+        prev_selected,
+        desk.composition_id,
+    )
     if was_renaming && s.deliverables.renaming_id() is .None {
         s.rename_input = ""
     }
     if next_selected != prev_selected {
+        // The composition goes first, so that `yield_to_picked_composition` doesn't see the old one.
+        if should_clear_canvas_selection { out.ask(.SelectComposition { id: .None, page_id: .None }) }
         out.ask(.SelectDeliverable(next_selected))
-        if should_clear_canvas_selection {
-            out.ask(.SelectComposition { id: .None, page_id: .None })
-            out.ask(.SelectLayer(.None))
-        }
+        if should_clear_canvas_selection { out.ask(.SelectLayer(.None)) }
     }
 }
 
+/// `Desk.active_composition_id` puts the selected deliverable before the composition picked by hand.
+/// One that no deliverable uses could then never be shown, so no deliverable stays selected.
+priv fn yield_to_picked_composition(desk: zonda_ui.Desk, mut out: zonda_ui.Out) {
+    let .Some(m) = desk.mirror else { return }
+    let .Some(picked) = desk.composition_id else { return }
+    if desk.layout.selection.selected_deliverable_id is .None || !m.project.compositions.contains(picked) { return }
+    for id in m.project.deliverables.keys() {
+        if m.project.deliverables.get_view(id) is .Some(one) && one.composition_id == picked { return }
+    }
+    out.ask(.SelectDeliverable(.None))
+}
+
 priv fn select_deliverable(deliverable_id: str, desk: zonda_ui.Desk, mut out: zonda_ui.Out) {
-    out.ask(.SelectDeliverable(.Some(deliverable_id.clone())))
     out.ask(.SelectComposition { id: .None, page_id: .None })
+    out.ask(.SelectDeliverable(.Some(deliverable_id.clone())))
     out.ask(.SelectLayer(.None))
     if desk.over_canvas == .Some(.Mask) {
         out.ask(.Close)

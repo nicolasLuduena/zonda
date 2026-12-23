@@ -83,9 +83,9 @@ When `--left-out` is set:
    `/v1/secrets/set` instead of `/v1/external-mcp/upsert`). If any hunk no longer fits, `run` stops
    immediately with exit code 2.
 3. For CLI runs, [`cli-adapt.patch`](./cli-adapt.patch) is applied with `--fuzz=0` to fresh scratch
-   copies of the two CLI test files affected by left-out features, rewriting the multi-page export
-   test without PDF (#212) and the WGSL render-frame test with a built-in effect (#209). The
-   adapted files are built and run as `left_out__<name>` targets.
+   copies of three CLI test files: the multi-page export test without PDF (#212), the WGSL
+   render-frame test with a built-in effect (#209), and the text export test with the tolerance for
+   letter edges of ADR-0008. The adapted files are built and run as `left_out__<name>` targets.
 
 Without `--left-out`, neither adaptation patch is applied and nothing in `skip.tsv` is skipped.
 
