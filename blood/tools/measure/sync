@@ -1,0 +1,65 @@
+#!/usr/bin/env python3
+"""sync [SPANS] [player_check options]: how far the sound is from the picture.
+
+Plays flash-and-beep.mp4, or a file of spans made from it, for 10 s at 120 Hz, records the speaker with
+beep-probe, and prints sound minus picture for every flash. Positive: the sound came late. The picture's
+time is when the display said the refresh would be on the screen; `latency` checks that part."""
+import os, pathlib, signal, statistics, subprocess, sys, time
+
+HERE = pathlib.Path(__file__).resolve().parent
+WORK = pathlib.Path(os.environ.get("ZONDA_HARNESS_SCRATCH", pathlib.Path.home() / ".cache/zonda/harness")) / "media"
+SECOND = 705_600_000
+
+
+def flash_spans():
+    """The clips file for one clip of all 20 s."""
+    subprocess.run([HERE / "make-media", WORK / "clips"], check=True)
+    spans = WORK / "flash.spans"
+    spans.write_text(f"duration {20 * SECOND}\nspan 0 {20 * SECOND} 0 {WORK}/clips/flash-and-beep.mp4\n")
+    return spans
+
+
+def flashes(log):
+    """When each flash is due on the screen: the first picture whose time in the file is in the flash."""
+    out, lit = [], False
+    for line in log.splitlines():
+        word = line.split()
+        if word[:1] != ["picture"]:
+            continue
+        now = word[3] != "gap" and int(word[4]) % SECOND < SECOND // 10
+        if now and not lit:
+            out.append(int(word[1]))
+        lit = now
+    return out
+
+
+def main():
+    if "ZONDA_PRIVATE" not in os.environ:  # never on the user's own screen and speaker
+        return subprocess.run([HERE / "private", *sys.argv]).returncode
+    given = sys.argv[1:]
+    spans = given.pop(0) if given and not given[0].startswith("--") else flash_spans()
+    flags = subprocess.run(["pkg-config", "--cflags", "--libs", "libpipewire-0.3"], check=True, capture_output=True, text=True).stdout.split()
+    WORK.mkdir(parents=True, exist_ok=True)
+    subprocess.run(["cc", "-O2", "-o", WORK / "beep-probe", HERE / "beep-probe.c", *flags, "-lm"], check=True)
+    probe = subprocess.Popen([WORK / "beep-probe"], stdout=subprocess.PIPE, text=True)
+    time.sleep(0.6)
+    try:
+        play = subprocess.run([WORK / "player_check", spans, "--window-bench", "1200", "--sound", "--log", *given],
+                              capture_output=True, text=True, timeout=90)
+    finally:
+        probe.send_signal(signal.SIGTERM)
+        beeps = [int(line.split()[1]) for line in probe.communicate()[0].splitlines()]
+    print(play.stdout.strip())
+    print("".join(l + "\n" for l in play.stderr.splitlines() if not l.startswith("picture")), end="")
+    seen, off = flashes(play.stderr), []
+    for f in seen:
+        beep = min(beeps, key=lambda b: abs(b - f), default=None)
+        if beep is not None and abs(beep - f) < 400e6:
+            off.append((beep - f) / 1e6)
+    print(f"{len(seen)} flashes, {len(beeps)} beeps; sound after picture, ms:", " ".join(f"{e:+.1f}" for e in off))
+    if off:
+        print(f"mean {statistics.mean(off):+.2f}  min {min(off):+.2f}  max {max(off):+.2f}")
+
+
+if __name__ == "__main__":
+    sys.exit(main())

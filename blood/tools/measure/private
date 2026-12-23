@@ -1,0 +1,54 @@
+#!/bin/bash
+# private [--hz N] [--size WxH] COMMAND...: runs COMMAND with a screen and a speaker of its own, which
+# nobody sees or hears, and stops both afterwards. Nothing reaches the desktop session.
+#
+# The screen is weston without a display, taken from PATH or from $ZONDA_WESTON (the folder that a
+# weston package was unpacked into). The speaker is a second PipeWire with one empty output.
+# bench, sync and latency start themselves this way. Sockets go to $ZONDA_PRIVATE_RUNTIME (default /tmp/zv) under names of this run, so two can run at once.
+set -euo pipefail
+here=$(cd "$(dirname "$0")" && pwd)
+hz=120 size=1920x1080
+while [[ ${1:-} == --* ]]; do
+    case $1 in
+        --hz) hz=$2 ;;
+        --size) size=$2 ;;
+        *) echo "private: unknown option $1" >&2; exit 2 ;;
+    esac
+    shift 2
+done
+[[ $# -gt 0 ]] || { sed -n '2,3s/^# //p' "$0" >&2; exit 2; }
+
+run=${ZONDA_PRIVATE_RUNTIME:-/tmp/zv} name=zonda-$$
+work=${ZONDA_HARNESS_SCRATCH:-$HOME/.cache/zonda/harness}/media/$name
+mkdir -p -m 700 "$run"; mkdir -p "$work"
+pids=()
+stop() {
+    for p in "${pids[@]}"; do kill "$p" 2>/dev/null || true; done
+    wait 2>/dev/null || true
+    rm -rf "${work:?}" "${run:?}/${name:?}"*
+}
+trap stop EXIT
+wait_for() { for _ in {1..100}; do [[ -S $run/$1 ]] && return; sleep 0.05; done; cat "$work"/*.log >&2; exit 1; }
+
+unset WAYLAND_DISPLAY DISPLAY
+export XDG_RUNTIME_DIR=$run PIPEWIRE_RUNTIME_DIR=$run DBUS_SESSION_BUS_ADDRESS=unix:path=/nonexistent
+
+PIPEWIRE_CORE=$name-sound pipewire -c "$here/speaker.conf" > "$work/pipewire.log" 2>&1 & pids+=($!)
+wait_for "$name-sound"
+export PIPEWIRE_REMOTE=$name-sound
+XDG_STATE_HOME=$work/state XDG_CONFIG_HOME=$work/config wireplumber --profile=policy > "$work/wireplumber.log" 2>&1 & pids+=($!)
+
+cc -shared -fPIC -O2 -o "$work/clock.so" "$here/screen-clock.c"
+(
+    if [[ -n ${ZONDA_WESTON:-} ]]; then
+        lib=$ZONDA_WESTON/usr/lib
+        export PATH=$ZONDA_WESTON/usr/bin:$PATH LD_LIBRARY_PATH=$lib:$lib/weston
+        modules=$(cd "$lib" && echo libweston-*/)
+        export WESTON_MODULE_MAP="headless-backend.so=$lib/${modules}headless-backend.so;gl-renderer.so=$lib/${modules}gl-renderer.so;kiosk-shell.so=$lib/weston/kiosk-shell.so"
+    fi
+    LD_PRELOAD=$work/clock.so exec weston --no-config --backend=headless --renderer=gl --shell=kiosk \
+        --socket="$name" --width="${size%x*}" --height="${size#*x}" --refresh-rate=$((hz * 1000)) --idle-time=0 --fake-seat
+) > "$work/weston.log" 2>&1 & pids+=($!)
+wait_for "$name"
+sleep 0.5 # until the session manager has picked the speaker
+ZONDA_PRIVATE=1 WAYLAND_DISPLAY=$name "$@"

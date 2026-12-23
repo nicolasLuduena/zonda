@@ -1,0 +1,304 @@
+#!/usr/bin/env python3
+"""spans-check [--footage DIR] [--seed N] [CASE...]: does the player choose the frames and samples Rust does?
+
+Each case is a list of clips with cuts between them. For every frame boundary inside a clip, one tick
+either side, both ends of every clip and some random positions, it asks three sources for the frame:
+
+  ffprobe   the frame list of the file, with the rule applied here: the last frame at or before
+  Rust      harness/media, which goes the way of the app's export (its frames count as right)
+  player    apps/player_check, the code that plays
+
+Rust and the player must agree on the frame's time and, for 4:2:0 video, on its pixels before any
+conversion. The samples of the timeline are compared too, all but a last one that the end cuts in two:
+an export ends there, playback starts its next round.
+
+Where a clip was only split, the last column says how far the two halves are from the whole clip, which
+is compared with Rust as well. Rust does not always give the same samples either: it finds the place of
+a clip's sound by counting from the start of the file, or by time stamps if the clip starts later than
+0.1 s into it, and AAC's artificial noise differs from run to run.
+
+--footage adds cuts through every video file below DIR. The player does not turn pictures yet, so of a
+file with a rotation it plays a copy without.
+
+Files and builds go to $ZONDA_HARNESS_SCRATCH/media (default ~/.cache/zonda/harness/media). Exit status
+1: a difference."""
+import argparse, array, bisect, fractions, json, os, pathlib, random, struct, subprocess, sys
+
+HERE = pathlib.Path(__file__).resolve().parent
+BLOOD = HERE.parent.parent
+SCRATCH = pathlib.Path(os.environ.get("ZONDA_HARNESS_SCRATCH", pathlib.Path.home() / ".cache/zonda/harness"))
+WORK = SCRATCH / "media"
+SECOND = 705_600_000
+SAMPLE = SECOND // 48_000
+TOLERANCE = 1 / 1000
+
+
+def run(*cmd, **kw):
+    return subprocess.run([str(c) for c in cmd], check=True, text=True, **kw)
+
+
+def ticks(pts, base):
+    """Rounds to the nearest tick, a half away from zero, like `Ticks.from_time_base`."""
+    exact = pts * base * SECOND
+    whole = abs(exact.numerator) * 2 + exact.denominator
+    whole //= 2 * exact.denominator
+    return whole if exact >= 0 else -whole
+
+
+class Clip:
+    """What ffprobe says about a file: the start of each picture in ticks from the stream's start."""
+    known = {}
+
+    def __new__(cls, path):
+        path = str(pathlib.Path(path).resolve())
+        if path not in cls.known:
+            cls.known[path] = super().__new__(cls)
+            cls.known[path].read(path)
+        return cls.known[path]
+
+    def read(self, path):
+        self.path = path
+        out = run("ffprobe", "-v", "error", "-select_streams", "V:0", "-show_entries",
+                  "stream=time_base,start_pts:frame=best_effort_timestamp,pict_type,key_frame", "-of", "json",
+                  path, stdout=subprocess.PIPE).stdout
+        facts = json.loads(out)
+        stream = facts["streams"][0]
+        base, start = fractions.Fraction(stream["time_base"]), stream["start_pts"]
+        frames = [f for f in facts["frames"] if "best_effort_timestamp" in f]
+        self.at = [ticks(f["best_effort_timestamp"], base) - ticks(start, base) for f in frames]
+        self.keys = [i for i, f in enumerate(frames) if f["key_frame"]]
+        self.end = self.at[-1] + (self.at[-1] - self.at[-2] if len(self.at) > 1 else SECOND)
+
+    def frame(self, seconds):
+        """The number of the frame nearest to a time."""
+        return min(range(len(self.at)), key=lambda i: abs(self.at[i] - seconds * SECOND))
+
+    def shown(self, t):
+        return max(bisect.bisect_right(self.at, t) - 1, 0)
+
+
+class Case:
+    def __init__(self, name):
+        self.name, self.spans, self.length = name, [], 0
+
+    def clip(self, path, start, length):
+        """Adds a clip right after what is there. `start` and `length` are ticks."""
+        self.spans.append((self.length, int(length), int(start), Clip(path)))
+        self.length += int(length)
+        return self
+
+    def gap(self, length):
+        self.length += int(length)
+        return self
+
+    def positions(self, rng):
+        at = {0, self.length - 1}
+        for start, length, source, clip in self.spans:
+            inside = [start, start + length]
+            inside += [start + a - source for a in clip.at if source < a < source + length]
+            at.update(p + by for p in inside for by in (-1, 0, 1))
+        at.update(rng.randrange(self.length) for _ in range(50))
+        return sorted(p for p in at if 0 <= p < self.length)
+
+    def expected(self, t):
+        for i, (start, length, source, clip) in enumerate(self.spans):
+            if start <= t < start + length:
+                return f"{t} {i} {clip.at[clip.shown(t - start + source)]}"
+        return f"{t} gap"
+
+    def joined(self):
+        """The same without the cuts that change nothing, or None when there are none."""
+        out = Case(self.name)
+        out.length = self.length
+        for span in self.spans:
+            last = out.spans[-1] if out.spans else None
+            if last and last[3] is span[3] and last[0] + last[1] == span[0] and last[2] + last[1] == span[2]:
+                out.spans[-1] = (last[0], last[1] + span[1], last[2], last[3])
+            else:
+                out.spans.append(span)
+        return out if len(out.spans) < len(self.spans) else None
+
+    def text(self):
+        lines = [f"duration {self.length}"]
+        lines += [f"span {a} {b} {c} {clip.path}" for a, b, c, clip in self.spans]
+        return "\n".join(lines) + "\n"
+
+
+def made(media):
+    """The cases of the player's ticket, on files whose every frame is different."""
+    s = SECOND
+    plain, late = Clip(media / "plain-30.mp4"), Clip(media / "plain-2997.mp4")
+    key, between = plain.at[plain.keys[6]], plain.at[plain.keys[6] + 13]
+    yield Case("cut on a keyframe").clip(plain.path, 0, 1.5 * s).clip(plain.path, key, 1.5 * s)
+    yield Case("cut between keyframes").clip(plain.path, 0, 1.5 * s).clip(plain.path, between, 1.5 * s)
+    yield Case("cut inside a frame").clip(late.path, late.at[50] + 7, s).clip(late.path, late.at[200] - 1, s)
+    yield Case("gap").gap(s / 4).clip(plain.path, s, s).gap(s / 2).clip(late.path, 7 * s, s).gap(s / 4)
+    yield Case("trimmed tail").clip(plain.path, 0, 3 * s + 12345).clip(late.path, 2 * s, 2 * s)
+    yield Case("clips under 0.5 s").clip(plain.path, 0, s).clip(late.path, 8 * s, s / 4).clip(plain.path, 9 * s, s / 10) \
+        .clip(late.path, 3 * s, s / 30).clip(plain.path, 4 * s, s)
+    yield Case("44.1 kHz sound").clip(media / "sound-441.mp4", 0, 2 * s).clip(media / "sound-441.mp4", 7.3 * s, 2 * s)
+    yield Case("44.1 kHz sound, lossless").clip(media / "sound-lossless-441.mkv", s, 2 * s) \
+        .clip(media / "sound-lossless-441.mkv", 7.3 * s, 2 * s)
+    yield Case("no sound").clip(media / "silent-30.mp4", s, s).clip(media / "silent-30.mp4", 7.1 * s, s)
+    yield Case("sound, then none").clip(plain.path, 0, s).clip(media / "silent-30.mp4", 7.1 * s, s).clip(plain.path, 3 * s, s)
+    yield Case("untouched split").clip(plain.path, 0, 3.01 * s).clip(plain.path, 3.01 * s, 3 * s)
+    yield Case("untouched split, AAC without artificial noise").clip(media / "aac-exact.mp4", 0, 3.01 * s) \
+        .clip(media / "aac-exact.mp4", 3.01 * s, 3 * s)
+    yield Case("untouched split, lossless").clip(media / "sound-lossless-48.mkv", 0, 6.51 * s) \
+        .clip(media / "sound-lossless-48.mkv", 6.51 * s, 3 * s)
+    yield Case("start 27 h into the stream").clip(media / "far-start.mkv", 0, s).clip(media / "far-start.mkv", 7.1 * s, s)
+    yield Case("one keyframe in 12 s").clip(media / "one-keyframe.mp4", 0, s).clip(media / "one-keyframe.mp4", 11 * s, s)
+    yield Case("open groups of pictures").clip(media / "open-gop.mkv", 0, s).clip(media / "open-gop.mkv", 5.9 * s, s) \
+        .clip(media / "open-gop.mkv", 2.03 * s, s)
+    yield Case("past the end of the file").clip(plain.path, 11 * s, 2 * s).clip(media / "sound-441.mp4", 11.5 * s, 2 * s)
+    yield Case("louder than full scale").clip(media / "loud.mkv", 0, s).clip(media / "loud.mkv", 2.2 * s, s)
+    for name in ("p5_av_sample.mp4", "v1_yuv444p_clip.mp4", "media_quads_1fps.mp4", "media_video_with_cover.mp4"):
+        file = Clip(BLOOD.parent / "tests/fixtures" / name)
+        yield Case(f"fixture {name}").clip(file.path, 0, file.end * 0.6).clip(file.path, file.end * 0.3, file.end * 0.7)
+
+
+def through(path, name):
+    """Cuts through one file: from its start, forward into a frame, back, and past its end."""
+    c, s = Clip(path), SECOND
+    whole = min(s * 1.5, c.end / 5)
+    return Case(name).clip(path, 0, whole).clip(path, c.at[c.frame(0.6 * c.end / s)] + 1000, whole) \
+        .clip(path, c.at[c.frame(0.2 * c.end / s)], 0.4 * s).gap(s / 4).clip(path, c.end - 0.7 * s, 1.2 * s)
+
+
+def split(path, name):
+    """One stretch of a file with a cut in the middle that changes nothing."""
+    c, s = Clip(path), SECOND
+    first = int(c.end * 0.55)
+    return Case(name).clip(path, 0, first).clip(path, first, min(2 * s, c.end - first))
+
+
+def upright(path):
+    """The file itself, or a copy that differs only in the matrix of its tracks if that turns the picture."""
+    side = run("ffprobe", "-v", "error", "-select_streams", "V:0", "-show_entries", "stream_side_data=rotation",
+               "-of", "default=nk=1:nw=1", path, stdout=subprocess.PIPE).stdout.strip()
+    if side in ("", "0"):
+        return path
+    data, at = bytearray(path.read_bytes()), 0
+    while (at := data.find(b"tkhd", at)) >= 0:
+        matrix = at + 8 + (32 if data[at + 4] else 20) + 16
+        data[matrix : matrix + 36] = struct.pack(">9i", 1 << 16, 0, 0, 0, 1 << 16, 0, 0, 0, 1 << 30)
+        at = matrix
+    copy = WORK / f"upright-{path.name}"
+    copy.write_bytes(data)
+    return copy
+
+
+def footage(folder):
+    for path in sorted(folder.rglob("*")):
+        if path.suffix in (".webm", ".ogv", ".mp4", ".mkv", ".mov"):
+            path = upright(path)
+            yield through(path, path.name)
+            yield split(path, f"{path.name}, split")
+    project = folder / "project/zonda.json"
+    if project.exists():
+        facts = json.loads(project.read_text())
+        clips = facts["compositions"]["comp-main"]["body"]["timeline"]["tracks"][0]["clips"]
+        case = Case("the trial project")
+        for clip in clips:
+            case.gap(clip["timeline_in"] - case.length)
+            case.clip(project.parent / facts["media"][clip["media_id"]]["asset_path"], clip["source_in"], clip["duration"])
+        yield case
+
+
+def refused(oracle, player):
+    """A file whose start time does not fit in ticks: Rust refuses it, and the player shows and plays nothing."""
+    spans, at, pcm = (WORK / n for n in ("case.spans", "case.ticks", "player.pcm"))
+    spans.write_text(f"duration {SECOND}\nspan 0 {SECOND} 0 {BLOOD.parent}/tests/fixtures/media_far_start.mkv\n")
+    at.write_text("0\n100\n")
+    rust = subprocess.run([oracle, spans, at, pcm], capture_output=True, text=True)
+    mine = run(player, spans, "--frames", at, "--pcm", pcm, stdout=subprocess.PIPE).stdout
+    ok = "Overflow" in rust.stderr and mine == "0 0 none\n100 0 none\n" and not any(samples(pcm))
+    print(f"\nfixture media_far_start.mkv: {'refused by both' if ok else 'FAILED: ' + rust.stderr + mine}")
+    return ok
+
+
+def samples(path):
+    out = array.array("f")
+    out.frombytes(path.read_bytes())
+    return out
+
+
+def compare_sound(want, got, whole):
+    """How many of the first `whole` stereo samples are off by more than the tolerance, and by how much at most."""
+    want = want or array.array("f", bytes(4 * len(got)))
+    if len(want) != len(got):
+        raise SystemExit(f"{len(got)} samples instead of {len(want)}")
+    apart = [max(abs(want[i] - got[i]), abs(want[i + 1] - got[i + 1])) for i in range(0, whole * 2, 2)]
+    return sum(d > TOLERANCE for d in apart), max(apart, default=0.0)
+
+
+def same_frame(rust, mine):
+    """Equal lines. A sum of 0 means that the player's source is not 4:2:0, so only the times compare."""
+    return rust == mine or mine.endswith(" " + "0" * 16) and rust.split()[:4] == mine.split()[:4]
+
+
+def main():
+    cli = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
+    cli.add_argument("--footage", type=pathlib.Path)
+    cli.add_argument("--seed", type=int, default=1)
+    cli.add_argument("--oracle-only", action="store_true", help="compare Rust with ffprobe, without the player")
+    cli.add_argument("cases", nargs="*", metavar="CASE", help="part of a case's name")
+    o = cli.parse_args()
+    WORK.mkdir(parents=True, exist_ok=True)
+    env = {**os.environ, "CARGO_TARGET_DIR": os.environ.get("CARGO_TARGET_DIR", str(SCRATCH / "media-target"))}
+    lock = pathlib.Path(os.environ.get("ZONDA_BLOOD_CACHE", pathlib.Path.home() / ".cache/zonda")) / "heavy.lock"
+    run("flock", lock, "cargo", "build", "--release", "--locked", "--quiet", cwd=BLOOD / "harness/media", env=env)
+    oracle = pathlib.Path(env["CARGO_TARGET_DIR"]) / "release/zonda-media-oracle"
+    player = WORK / "player_check"
+    if not o.oracle_only:
+        run("tools/blood", "build", "player_check.main", "--release", "-o", player, cwd=BLOOD, stdout=subprocess.DEVNULL)
+    run(HERE / "make-media", WORK / "clips")
+
+    cases = list(made(WORK / "clips")) + (list(footage(o.footage)) if o.footage else [])
+    cases = [c for c in cases if not o.cases or any(part in c.name for part in o.cases)]
+    failed = 0
+    print("| Case | Positions | Frames | ffprobe differs from Rust | Wrong frames | Samples | Over 1/1000 | Largest difference | Split against the whole clip |")
+    print("|---|---|---|---|---|---|---|---|---|")
+    for case in cases:
+        spans, at, pcm_rust, pcm_player = (WORK / n for n in ("case.spans", "case.ticks", "rust.pcm", "player.pcm"))
+        positions = case.positions(random.Random(o.seed))
+        spans.write_text(case.text())
+        at.write_text("".join(f"{p}\n" for p in positions))
+        rust = run(oracle, spans, at, pcm_rust, stdout=subprocess.PIPE).stdout.splitlines()
+        frames = len({tuple(r.split()[1:3]) for r in rust})
+        plain = [" ".join(r.split()[:3]) for r in rust]
+        odd = [(p, r) for p, r in zip(map(case.expected, positions), plain) if p != r]
+        row = [case.name, len(positions), frames, len(odd)]
+        if o.oracle_only:
+            row += ["-"] * 5
+        else:
+            mine = run(player, spans, "--frames", at, "--pcm", pcm_player, stdout=subprocess.PIPE).stdout.splitlines()
+            assert len(mine) == len(rust) == len(positions)
+            wrong = [(r, m) for r, m in zip(rust, mine) if not same_frame(r, m)]
+            whole, sound = case.length // SAMPLE, samples(pcm_player)
+            over, most = compare_sound(samples(pcm_rust), sound, whole)
+            row += [len(wrong), whole, over, f"{most:.7f}", "-"]
+            if joined := case.joined():
+                spans.write_text(joined.text())
+                at.write_text("")
+                run(oracle, spans, at, pcm_rust)
+                run(player, spans, "--pcm", pcm_player)
+                unsplit = samples(pcm_player)
+                apart, most = compare_sound(unsplit, sound, whole)
+                row[-1] = f"{apart} over, largest {most:.7f}"
+                if compare_sound(samples(pcm_rust), unsplit, whole)[0]:
+                    row[-1] += ", and the whole differs from Rust"
+                    failed += 1
+            failed += bool(wrong or over)
+            for r, m in wrong[:3]:
+                print(f"  wrong: Rust {r}, player {m}", file=sys.stderr)
+        for p, r in odd[:3]:
+            print(f"  {case.name}: ffprobe {p}, Rust {r}", file=sys.stderr)
+        print("|", " | ".join(map(str, row)), "|", flush=True)
+    if not o.oracle_only and not o.cases:
+        failed += not refused(oracle, player)
+    return failed > 0
+
+
+if __name__ == "__main__":
+    sys.exit(main())
