@@ -471,6 +471,25 @@ uint64_t player_film_copy(uint64_t i, uint8_t *y, uint64_t y_len, uint8_t *u, ui
     return 1;
 }
 
+// wgpu's own types, as in webgpu.h.
+typedef struct { void *texture; uint32_t mip, x, y, z, aspect; } TextureCopy;
+typedef struct { uint64_t offset; uint32_t bytes_per_row, rows; } BufferLayout;
+typedef struct { uint32_t w, h, layers; } Extent;
+void wgpuQueueWriteTexture(void *queue, const TextureCopy *to, const void *data, size_t size, const BufferLayout *layout, const Extent *extent);
+
+// Writes the picture taken last into three textures of its size, without a copy in between.
+uint64_t player_film_write(uint64_t i, void *queue, void *y, void *u, void *v) {
+    const AVFrame *f = i < MAX_LANES ? lanes[i].shown.f : NULL;
+    if (!f || !valid_yuv420_planes(f) || !queue || !y || !u || !v) return 0;
+    void *const to[3] = { y, u, v };
+    for (int p = 0; p < 3; p++) {
+        uint32_t w = (uint32_t)(p ? (f->width + 1) / 2 : f->width), h = (uint32_t)(p ? (f->height + 1) / 2 : f->height), stride = (uint32_t)f->linesize[p];
+        wgpuQueueWriteTexture(queue, &(TextureCopy){ .texture = to[p], .aspect = 1 }, f->data[p], (size_t)stride * (h - 1) + w,
+                              &(BufferLayout){ .bytes_per_row = stride, .rows = h }, &(Extent){ w, h, 1 });
+    }
+    return 1;
+}
+
 void player_hash_pictures(void) { atomic_store_explicit(&hashing, true, memory_order_release); }
 
 static uint64_t upload(uint64_t host, uint64_t slot, const uint8_t *const planes[3], const uint32_t strides[3], uint32_t w, uint32_t h) {

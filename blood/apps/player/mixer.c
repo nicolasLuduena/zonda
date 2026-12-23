@@ -179,7 +179,7 @@ static bool room_for(uint32_t frames) {
         t.tv_nsec += 20000000;
         if (t.tv_nsec >= 1000000000) { t.tv_nsec -= 1000000000; t.tv_sec++; }
         pthread_mutex_lock(&M.mu);
-        if (!stale()) pthread_cond_timedwait(&M.cv, &M.mu, &t);
+        if (!stale()) pthread_cond_clockwait(&M.cv, &M.mu, CLOCK_MONOTONIC, &t);
         pthread_mutex_unlock(&M.mu);
     }
     return !stale();
