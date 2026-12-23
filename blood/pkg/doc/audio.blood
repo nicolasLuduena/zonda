@@ -1,0 +1,279 @@
+// `AudioClip` and `AudioTrack`, ported from `crates/zonda-doc/src/audio.rs`.
+namespace zonda.doc
+
+/// Maximum linear amplitude gain accepted on an `AudioTrack` or `AudioClip` (`4.0` ≈ `+12 dB`).
+pub const MAX_AUDIO_GAIN: f32 = 4.0f32
+
+/// Maximum number of `AudioTrack` lanes accepted for a single timed `Composition`.
+pub const MAX_AUDIO_TRACKS: u64 = 64
+
+/// Maximum number of `AudioClip`s accepted inside a single `AudioTrack`.
+pub const MAX_AUDIO_CLIPS_PER_TRACK: u64 = 4_096
+
+/// Bounded temporal audio segment placed on an `AudioTrack`.
+@derive(Eq, Show)
+pub struct AudioClip {
+    pub id: str
+    pub name: str
+    pub media_id: str
+    pub timeline_in: zonda.time.Ticks
+    pub duration: zonda.time.Ticks
+    pub source_in: zonda.time.Ticks
+    pub playback_rate: zonda.time.Rational
+    pub gain: f32
+    pub muted: bool = false
+}
+
+pub fn AudioClip.timeline_range(c: AudioClip) -> zonda.time.TimeRange fails { DocError } {
+    try { zonda.time.TimeRange.from_start_duration(c.timeline_in, c.duration)? } catch { te => fail .Time(te) }
+}
+
+pub fn AudioClip.validate(
+    c: AudioClip,
+    media: Map<str, SmartMedia>,
+    timeline_duration: zonda.time.Ticks,
+) -> zonda.time.TimeRange fails { DocError } {
+    validate_identifier(c.id, "audio_clip.id")?
+    validate_label(c.name, "audio_clip.name")?
+    validate_identifier(c.media_id, "audio_clip.media_id")?
+    if c.timeline_in < zonda.time.ZERO {
+        fail .InvalidField { field: "audio_clip.timeline_in", reason: "audio clip timeline_in cannot be negative" }
+    }
+    if c.duration <= zonda.time.ZERO {
+        fail .InvalidField { field: "audio_clip.duration", reason: "audio clip duration must be strictly positive" }
+    }
+    if c.source_in < zonda.time.ZERO {
+        fail .InvalidField { field: "audio_clip.source_in", reason: "audio clip source_in cannot be negative" }
+    }
+    if !c.playback_rate.is_positive() {
+        fail .InvalidField {
+            field: "audio_clip.playback_rate",
+            reason: "audio clip playback_rate must be strictly positive",
+        }
+    }
+    validate_audio_gain(c.gain, "audio_clip.gain")?
+    let range = c.timeline_range()?
+    if range.end > timeline_duration {
+        fail .InvalidField { field: "audio_clip.duration", reason: "audio clip interval exceeds timeline duration" }
+    }
+    let .Some(asset) = media.get_view(c.media_id) else {
+        fail .MissingReference { kind: "smart_media", id: c.media_id.clone() }
+    }
+    match asset.kind {
+        .Audio | .Video => {},
+        .Image | .Font => fail .InvalidField {
+            field: "audio_clip.media_id",
+            reason: "audio clip must reference audio or video SmartMedia",
+        },
+    }
+    let scaled_dur = try { c.duration.checked_mul_rational(c.playback_rate)? } catch { te => fail .Time(te) }
+    let _ = try { c.source_in.checked_add(scaled_dur)? } catch { te => fail .Time(te) }
+    range
+}
+
+/// Horizontal audio lane within a timed `Composition` holding non-overlapping `AudioClip`s.
+@derive(Eq, Show)
+pub struct AudioTrack {
+    pub id: str
+    pub name: str
+    pub gain: f32
+    pub muted: bool = false
+    pub clips: Vec<AudioClip>
+}
+
+pub fn AudioTrack.validate(
+    t: AudioTrack,
+    media: Map<str, SmartMedia>,
+    timeline_duration: zonda.time.Ticks,
+) fails { DocError } {
+    validate_identifier(t.id, "audio_track.id")?
+    validate_label(t.name, "audio_track.name")?
+    validate_audio_gain(t.gain, "audio_track.gain")?
+    if t.clips.len() > MAX_AUDIO_CLIPS_PER_TRACK {
+        fail .InvalidField {
+            field: "audio_track.clips",
+            reason: "audio track exceeds maximum allowed clip count",
+        }
+    }
+    let seen_clip_ids: Set<str> = Set.new()
+    let ranges: Vec<zonda.time.TimeRange> = Vec.with_capacity(t.clips.len())
+    for clip in t.clips {
+        let range = clip.validate(media, timeline_duration)?
+        if !seen_clip_ids.insert(clip.id.clone()) {
+            fail .InvalidField { field: "audio_track.clips", reason: "duplicate clip id within audio track" }
+        }
+        for prev in ranges {
+            if prev.intersects(range) {
+                fail .InvalidField {
+                    field: "audio_track.clips",
+                    reason: "clips on the same audio track must not overlap",
+                }
+            }
+        }
+        ranges.push(range)
+    }
+}
+
+pub fn validate_audio_gain(gain: f32, field: str) fails { DocError } {
+    if !is_finite_f32(gain) || gain < 0.0f32 || gain > MAX_AUDIO_GAIN {
+        fail .InvalidField {
+            field: field.clone(),
+            reason: "audio gain must be finite and within [0.0, MAX_AUDIO_GAIN]",
+        }
+    }
+}
+
+pub fn decode_audio_clip(mut r: JsonReader) -> AudioClip fails { DocError } {
+    r.begin_object()?
+    let id: Option<str> = .None
+    let name: Option<str> = .None
+    let media_id: Option<str> = .None
+    let timeline_in: Option<zonda.time.Ticks> = .None
+    let duration: Option<zonda.time.Ticks> = .None
+    let source_in: Option<zonda.time.Ticks> = .None
+    let playback_rate: Option<zonda.time.Rational> = .None
+    let gain: Option<f32> = .None
+    let seen_muted = false
+    let muted = false
+    let first = true
+    while r.next_key(first)? is .Some(key) {
+        first = false
+        match key {
+            "id" => {
+                if id is .Some(_) { fail malformed(.Data, "duplicate field `id`") }
+                id = .Some(r.read_str()?)
+            },
+            "name" => {
+                if name is .Some(_) { fail malformed(.Data, "duplicate field `name`") }
+                name = .Some(r.read_str()?)
+            },
+            "media_id" => {
+                if media_id is .Some(_) { fail malformed(.Data, "duplicate field `media_id`") }
+                media_id = .Some(r.read_str()?)
+            },
+            "timeline_in" => {
+                if timeline_in is .Some(_) { fail malformed(.Data, "duplicate field `timeline_in`") }
+                timeline_in = .Some(zonda.time.Ticks.new(r.read_i64()?))
+            },
+            "duration" => {
+                if duration is .Some(_) { fail malformed(.Data, "duplicate field `duration`") }
+                duration = .Some(zonda.time.Ticks.new(r.read_i64()?))
+            },
+            "source_in" => {
+                if source_in is .Some(_) { fail malformed(.Data, "duplicate field `source_in`") }
+                source_in = .Some(zonda.time.Ticks.new(r.read_i64()?))
+            },
+            "playback_rate" => {
+                if playback_rate is .Some(_) { fail malformed(.Data, "duplicate field `playback_rate`") }
+                playback_rate = .Some(decode_rational(mut r)?)
+            },
+            "gain" => {
+                if gain is .Some(_) { fail malformed(.Data, "duplicate field `gain`") }
+                gain = .Some(r.read_f32()?)
+            },
+            "muted" => {
+                if seen_muted { fail malformed(.Data, "duplicate field `muted`") }
+                seen_muted = true
+                muted = r.read_bool()?
+            },
+            _ => fail malformed(.Data, "unknown field `$key`"),
+        }
+    }
+    let .Some(idv) = id else { fail malformed(.Data, "missing field `id`") }
+    let .Some(namev) = name else { fail malformed(.Data, "missing field `name`") }
+    let .Some(midv) = media_id else { fail malformed(.Data, "missing field `media_id`") }
+    let .Some(tiv) = timeline_in else { fail malformed(.Data, "missing field `timeline_in`") }
+    let .Some(durv) = duration else { fail malformed(.Data, "missing field `duration`") }
+    let .Some(siv) = source_in else { fail malformed(.Data, "missing field `source_in`") }
+    let .Some(prv) = playback_rate else { fail malformed(.Data, "missing field `playback_rate`") }
+    let .Some(gv) = gain else { fail malformed(.Data, "missing field `gain`") }
+    AudioClip {
+        id: move idv,
+        name: move namev,
+        media_id: move midv,
+        timeline_in: tiv,
+        duration: durv,
+        source_in: siv,
+        playback_rate: prv,
+        gain: gv,
+        muted,
+    }
+}
+
+pub fn write_audio_clip(c: AudioClip, mut w: std.json.Writer) {
+    w.begin_object()
+    w.field_str("id", c.id)
+    w.field_str("name", c.name)
+    w.field_str("media_id", c.media_id)
+    w.field_i64("timeline_in", c.timeline_in.as_i64())
+    w.field_i64("duration", c.duration.as_i64())
+    w.field_i64("source_in", c.source_in.as_i64())
+    w.key("playback_rate")
+    write_rational(c.playback_rate, mut w)
+    w.field_f32("gain", c.gain)
+    w.field_bool("muted", c.muted)
+    w.end_object()
+}
+
+pub fn decode_audio_track(mut r: JsonReader) -> AudioTrack fails { DocError } {
+    r.begin_object()?
+    let id: Option<str> = .None
+    let name: Option<str> = .None
+    let gain: Option<f32> = .None
+    let seen_muted = false
+    let muted = false
+    let clips: Option<Vec<AudioClip>> = .None
+    let first = true
+    while r.next_key(first)? is .Some(key) {
+        first = false
+        match key {
+            "id" => {
+                if id is .Some(_) { fail malformed(.Data, "duplicate field `id`") }
+                id = .Some(r.read_str()?)
+            },
+            "name" => {
+                if name is .Some(_) { fail malformed(.Data, "duplicate field `name`") }
+                name = .Some(r.read_str()?)
+            },
+            "gain" => {
+                if gain is .Some(_) { fail malformed(.Data, "duplicate field `gain`") }
+                gain = .Some(r.read_f32()?)
+            },
+            "muted" => {
+                if seen_muted { fail malformed(.Data, "duplicate field `muted`") }
+                seen_muted = true
+                muted = r.read_bool()?
+            },
+            "clips" => {
+                if clips is .Some(_) { fail malformed(.Data, "duplicate field `clips`") }
+                r.begin_array()?
+                let list: Vec<AudioClip> = []
+                let first_c = true
+                while r.next_elem(first_c)? {
+                    first_c = false
+                    list.push(decode_audio_clip(mut r)?)
+                }
+                clips = .Some(move list)
+            },
+            _ => fail malformed(.Data, "unknown field `$key`"),
+        }
+    }
+    let .Some(idv) = id else { fail malformed(.Data, "missing field `id`") }
+    let .Some(namev) = name else { fail malformed(.Data, "missing field `name`") }
+    let .Some(gv) = gain else { fail malformed(.Data, "missing field `gain`") }
+    let .Some(clipsv) = clips else { fail malformed(.Data, "missing field `clips`") }
+    AudioTrack { id: move idv, name: move namev, gain: gv, muted, clips: move clipsv }
+}
+
+pub fn write_audio_track(t: AudioTrack, mut w: std.json.Writer) {
+    w.begin_object()
+    w.field_str("id", t.id)
+    w.field_str("name", t.name)
+    w.field_f32("gain", t.gain)
+    w.field_bool("muted", t.muted)
+    w.key("clips")
+    w.begin_array()
+    for clip in t.clips { write_audio_clip(clip, mut w) }
+    w.end_array()
+    w.end_object()
+}

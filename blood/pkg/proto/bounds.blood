@@ -1,0 +1,145 @@
+// Pre-decode resource bounds for untrusted protocol JSON payloads,
+// ported from `crates/zonda-proto/src/bounds.rs`.
+namespace zonda.proto
+
+/// Default maximum byte size allowed when decoding untrusted protocol JSON payloads (1 MiB).
+pub const DEFAULT_MAX_PROTO_JSON_BYTES: u64 = 1024 * 1024
+
+/// Default maximum JSON container (`{` / `[`) nesting depth allowed before decoding protocol payloads.
+pub const DEFAULT_MAX_PROTO_JSON_DEPTH: u64 = 64
+
+/// Default maximum number of `Command`s allowed inside a single `Transaction`.
+pub const DEFAULT_MAX_COMMANDS_PER_TX: u64 = 256
+
+/// Pre-decode resource bounds enforced before parsing untrusted `zonda.proto` JSON payloads.
+@derive(Copy, Eq, Show)
+pub struct ProtoParseLimits {
+    pub max_bytes: u64 = DEFAULT_MAX_PROTO_JSON_BYTES
+    pub max_depth: u64 = DEFAULT_MAX_PROTO_JSON_DEPTH
+    pub max_commands: u64 = DEFAULT_MAX_COMMANDS_PER_TX
+}
+
+pub fn ProtoParseLimits.default() -> ProtoParseLimits {
+    ProtoParseLimits {
+        max_bytes: DEFAULT_MAX_PROTO_JSON_BYTES,
+        max_depth: DEFAULT_MAX_PROTO_JSON_DEPTH,
+        max_commands: DEFAULT_MAX_COMMANDS_PER_TX,
+    }
+}
+
+/// Enforces pre-decode byte size, container depth, and UTF-8 validity before JSON parsing.
+pub fn check_proto_bytes_and_utf8(bytes: [u8], limits: ProtoParseLimits) -> str fails { ProtoError } {
+    if bytes.len > limits.max_bytes {
+        fail .PayloadTooLarge { actual: bytes.len, max: limits.max_bytes }
+    }
+    try {
+        zonda.doc.validate_json_depth(bytes, limits.max_depth)?
+    } catch {
+        zonda.doc.DocError.NestingTooDeep { max_depth } => fail .NestingTooDeep { max_depth },
+        other => fail .Doc(other),
+    }
+    try {
+        std.text.from_utf8_slice(bytes)?
+    } catch {
+        std.Malformed { at } => {
+            let valid = utf8_valid_up_to(bytes, at)
+            fail .InvalidUtf8 { valid_up_to: valid, detail: "invalid utf-8 sequence at byte $valid" }
+        },
+    }
+}
+
+priv fn utf8_valid_up_to(bytes: [u8], bad_at: u64) -> u64 {
+    let i = if bad_at > 4 { bad_at - 4 } else { 0 }
+    while i < bad_at && i < bytes.len && (bytes[i] & 0xC0) == 0x80 { i += 1 }
+    while i < bytes.len {
+        let step = try std.bytes.utf8_step(bytes, i)
+        match step {
+            .Ok(width) => {
+                if width == 0 { return i }
+                i += width
+            },
+            .Err(_) => return i,
+        }
+    }
+    i
+}
+
+/// Reads an entire JSON object into `(key, raw_value)` pairs so all JSON syntax/EOF errors
+/// inside internally-tagged enum objects are surfaced before tag/field `Data` checks,
+/// matching `serde`'s `Content` buffering behaviour.
+pub fn read_tagged_object_fields(mut r: zonda.doc.JsonReader) -> Vec<(str, str)> fails { ProtoError } {
+    try {
+        r.begin_object()?
+        let fields: Vec<(str, str)> = []
+        let first = true
+        while r.next_key(first)? is .Some(key) {
+            first = false
+            let raw = r.read_raw_value()?
+            fields.push((move key, move raw))
+        }
+        fields
+    } catch {
+        de => fail map_reader_doc_err(de),
+    }
+}
+
+/// Parses a single JSON value from `raw` with trailing-EOF check.
+pub fn parse_raw_str(raw: str) -> str fails { ProtoError } {
+    let r = zonda.doc.JsonReader.new(raw)
+    try {
+        let v = r.read_str()?
+        r.expect_eof()?
+        v
+    } catch {
+        de => fail map_reader_doc_err(de),
+    }
+}
+
+pub fn parse_raw_opt_str(raw: str) -> Option<str> fails { ProtoError } {
+    let r = zonda.doc.JsonReader.new(raw)
+    try {
+        if r.peek() is .Some('n') {
+            let _ = r.read_raw_value()?
+            r.expect_eof()?
+            return .None
+        }
+        let v = r.read_str()?
+        r.expect_eof()?
+        .Some(move v)
+    } catch {
+        de => fail map_reader_doc_err(de),
+    }
+}
+
+pub fn parse_raw_i64(raw: str) -> i64 fails { ProtoError } {
+    let r = zonda.doc.JsonReader.new(raw)
+    try {
+        let v = r.read_i64()?
+        r.expect_eof()?
+        v
+    } catch {
+        de => fail map_reader_doc_err(de),
+    }
+}
+
+pub fn parse_raw_u64(raw: str) -> u64 fails { ProtoError } {
+    let r = zonda.doc.JsonReader.new(raw)
+    try {
+        let v = r.read_u64()?
+        r.expect_eof()?
+        v
+    } catch {
+        de => fail map_reader_doc_err(de),
+    }
+}
+
+pub fn parse_raw_clip(raw: str) -> zonda.doc.Clip fails { ProtoError } {
+    let r = zonda.doc.JsonReader.new(raw)
+    try {
+        let c = zonda.doc.decode_clip(mut r)?
+        r.expect_eof()?
+        c
+    } catch {
+        de => fail map_reader_doc_err(de),
+    }
+}

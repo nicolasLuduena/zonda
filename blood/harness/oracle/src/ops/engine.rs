@@ -4,9 +4,9 @@ use std::error::Error;
 use std::fmt::Debug;
 use std::path::Path;
 
-use serde_json::json;
+use serde_json::{Value, json};
 use zonda_doc::{Project, init_project_in_dir};
-use zonda_engine::{CommandBus, ProjectEngine, SnapshotKind};
+use zonda_engine::{CommandBus, EngineError, HistoryEntry, ProjectEngine, SnapshotKind};
 use zonda_proto::{DocumentDiff, Transaction};
 
 use super::{Table, answer, bad, domain, missing, ok, part, text};
@@ -15,6 +15,8 @@ use crate::{Answer, Args, Fail};
 pub const OPS: Table = &[
     // In memory: a list of transactions, undos and redos on one project
     ("bus.run", bus_run),
+    // In memory: timed project + split_clip transactions, undos and redos
+    ("bus.timeline", bus_timeline),
     // On a project folder
     ("engine.init", engine_init),
     ("engine.open", engine_open),
@@ -73,6 +75,111 @@ fn bus_run(a: &Args) -> Answer {
         ok(bus.undo_stack())?,
         ok(bus.redo_stack())?,
     ))
+}
+
+/// Timed project + optional starting revision/history + list of commit/undo/redo steps ->
+/// per-step diff or error, revisions, and final project and undo/redo stacks as pretty JSON text.
+fn bus_timeline(a: &Args) -> Answer {
+    let project_str = text(a, "project")?;
+    let project = domain(Project::from_json_str(project_str).map_err(EngineError::Doc))?;
+    let revision = match a.get("revision") {
+        Some(value) => value.as_u64().ok_or_else(|| missing("revision"))?,
+        None => 0,
+    };
+    let undo_stack = history_arg(a, "undo")?;
+    let redo_stack = history_arg(a, "redo")?;
+    let mut bus = domain(CommandBus::from_parts(
+        project,
+        revision,
+        undo_stack,
+        redo_stack,
+    ))?;
+    let mut steps = Vec::new();
+    let mut revisions = Vec::new();
+    for step in part(a, "steps")?
+        .as_array()
+        .ok_or_else(|| missing("steps"))?
+    {
+        let result = if let Some(s) = step.as_str() {
+            match s {
+                "undo" => diff(bus.undo()),
+                "redo" => diff(bus.redo()),
+                other => return bad(format!("unknown step {other}")),
+            }
+        } else if let Some(obj) = step.as_object() {
+            let at = obj
+                .get("at")
+                .and_then(Value::as_str)
+                .ok_or_else(|| missing("at"))?;
+            let tx_bytes = if let Some(hex_val) = obj.get("commit_hex") {
+                let hex_str = hex_val.as_str().ok_or_else(|| missing("commit_hex"))?;
+                decode_hex(hex_str)?
+            } else if let Some(commit_val) = obj.get("commit") {
+                if let Some(s) = commit_val.as_str() {
+                    s.as_bytes().to_vec()
+                } else {
+                    commit_val.to_string().into_bytes()
+                }
+            } else {
+                return Err(missing("commit"));
+            };
+            let committed = Transaction::from_json_bytes(&tx_bytes)
+                .map_err(EngineError::Proto)
+                .and_then(|tx| bus.commit(tx, at));
+            diff(committed)
+        } else {
+            return bad(format!("unknown step {step}"));
+        };
+        steps.push(match result {
+            Ok(ok) => format!("{{\"ok\":{ok}}}"),
+            Err(Fail::Domain(err)) => format!("{{\"err\":{err}}}"),
+            Err(fail) => return Err(fail),
+        });
+        revisions.push(bus.revision());
+    }
+    let mut undo_text = serde_json::to_string_pretty(bus.undo_stack())
+        .map_err(|e| Fail::BadRequest(e.to_string()))?;
+    undo_text.push('\n');
+    let mut redo_text = serde_json::to_string_pretty(bus.redo_stack())
+        .map_err(|e| Fail::BadRequest(e.to_string()))?;
+    redo_text.push('\n');
+    Ok(format!(
+        "{{\"steps\":[{}],\"revisions\":{},\"project\":{},\"revision\":{},\"undo\":{},\"redo\":{}}}",
+        steps.join(","),
+        ok(revisions)?,
+        answer(bus.project().to_json_pretty())?,
+        bus.revision(),
+        ok(undo_text)?,
+        ok(redo_text)?,
+    ))
+}
+
+fn history_arg(a: &Args, key: &str) -> Result<Vec<HistoryEntry>, Fail> {
+    let Some(raw) = a.get(key) else {
+        return Ok(Vec::new());
+    };
+    let items = raw.as_array().ok_or_else(|| missing(key))?;
+    items
+        .iter()
+        .map(|item| {
+            let entry = item.as_str().ok_or_else(|| missing(key))?;
+            serde_json::from_str::<HistoryEntry>(entry)
+                .map_err(|e| Fail::BadRequest(format!("{key}: {e}")))
+        })
+        .collect()
+}
+
+fn decode_hex(hex: &str) -> Result<Vec<u8>, Fail> {
+    let raw = hex.as_bytes();
+    if !raw.len().is_multiple_of(2) {
+        return Err(missing("commit_hex"));
+    }
+    raw.chunks(2)
+        .map(|pair| {
+            let digits = std::str::from_utf8(pair).map_err(|_| missing("commit_hex"))?;
+            u8::from_str_radix(digits, 16).map_err(|_| missing("commit_hex"))
+        })
+        .collect()
 }
 
 fn engine_init(a: &Args) -> Answer {

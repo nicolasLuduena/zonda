@@ -1,0 +1,238 @@
+// Reversible `HistoryEntry`, derived inverse operations, and JSON serialization,
+// ported from `crates/zonda-engine/src/history.rs`.
+namespace zonda.engine
+
+/// Local undo/redo history filename stored inside gitignored `<project>/.zonda/`.
+pub const UNDO_HISTORY_FILE_NAME: str = "undo_history.json"
+
+/// Current schema version for `.zonda/undo_history.json`.
+pub const HISTORY_SCHEMA_VERSION: u32 = 1
+
+/// Maximum number of persisted undo/redo entries accepted in `.zonda/undo_history.json`.
+pub const MAX_HISTORY_ENTRIES: u64 = 4096
+
+/// One atomic reversible `Transaction` entry stored on the Undo or Redo stack.
+///
+/// When `inverse_ops` is empty, inverse operations are derived deterministically in reverse order
+/// from `forward_ops` (and the `"inverse_ops"` key is omitted from JSON, matching Rust's
+/// `skip_serializing_if = "Vec::is_empty"`).
+@derive(Eq, Show)
+pub struct HistoryEntry {
+    pub label: str
+    pub forward_ops: Vec<zonda.proto.DiffOp>
+    pub inverse_ops: Vec<zonda.proto.DiffOp> = []
+    pub previous_updated_at: str
+    pub next_updated_at: str
+}
+
+pub fn HistoryEntry.validate(entry: HistoryEntry) fails { EngineError } {
+    try { zonda.doc.validate_label(entry.label, "history.entry.label")? } catch { e => fail .Doc(e) }
+    if entry.forward_ops.is_empty() {
+        fail .CorruptHistory { reason: "history entry must contain at least one forward op" }
+    }
+    if entry.forward_ops.len() > zonda.proto.DEFAULT_MAX_COMMANDS_PER_TX {
+        fail .CorruptHistory { reason: "history entry exceeds maximum operations per transaction" }
+    }
+    if !entry.inverse_ops.is_empty() && entry.forward_ops.len() != entry.inverse_ops.len() {
+        fail .CorruptHistory { reason: "forward_ops and inverse_ops lengths must match" }
+    }
+    if zonda.doc.is_blank(entry.previous_updated_at) || zonda.doc.contains_nul(entry.previous_updated_at) {
+        fail .CorruptHistory { reason: "previous_updated_at timestamp is invalid" }
+    }
+    if zonda.doc.is_blank(entry.next_updated_at) || zonda.doc.contains_nul(entry.next_updated_at) {
+        fail .CorruptHistory { reason: "next_updated_at timestamp is invalid" }
+    }
+    for op in entry.forward_ops {
+        try { op.validate()? } catch { e => fail .Proto(e) }
+    }
+    if entry.inverse_ops.is_empty() {
+        for op in entry.forward_ops {
+            if !can_derive_or_raw(op) {
+                fail .CorruptHistory {
+                    reason: "history entry omits inverse_ops for a non-invertible forward op",
+                }
+            }
+        }
+    } else {
+        for op in entry.inverse_ops {
+            try { op.validate()? } catch { e => fail .Proto(e) }
+        }
+    }
+}
+
+/// Returns the first unmodelled (`DiffOp.Raw`) operation tag in this entry, if any (D3).
+pub fn HistoryEntry.first_unmodelled_op(entry: HistoryEntry) -> Option<str> {
+    for op in entry.forward_ops {
+        if op is .Raw { op: name, .. } { return .Some(name.clone()) }
+    }
+    for op in entry.inverse_ops {
+        if op is .Raw { op: name, .. } { return .Some(name.clone()) }
+    }
+    .None
+}
+
+/// Returns the inverse operations for this entry, deriving them from `forward_ops`
+/// when `inverse_ops` is omitted.
+pub fn HistoryEntry.resolved_inverse_ops(entry: HistoryEntry) -> Vec<zonda.proto.DiffOp> fails { EngineError } {
+    if !entry.inverse_ops.is_empty() {
+        return entry.inverse_ops.clone()
+    }
+    let .Some(derived) = derive_inverse_ops(entry.forward_ops) else {
+        fail .CorruptHistory { reason: "cannot derive inverse_ops from forward_ops" }
+    }
+    derived
+}
+
+/// True when `op` has a deterministic derived inverse in `derive_inverse_op`.
+pub fn can_derive_inverse_op(op: zonda.proto.DiffOp) -> bool {
+    match op {
+        .ClipSplit { .. } => true,
+        .ClipSplitReverted { .. } => false,
+        .Raw { .. } => false,
+    }
+}
+
+priv fn can_derive_or_raw(op: zonda.proto.DiffOp) -> bool {
+    match op {
+        .Raw { .. } => true,
+        other => can_derive_inverse_op(other),
+    }
+}
+
+pub fn derive_inverse_op(op: zonda.proto.DiffOp) -> Option<zonda.proto.DiffOp> {
+    match op {
+        .ClipSplit {
+            composition_id,
+            track_id,
+            clip_id,
+            clip_index,
+            old_duration,
+            left_duration,
+            right_clip,
+        } => .Some(zonda.proto.DiffOp.ClipSplitReverted {
+            composition_id: composition_id.clone(),
+            track_id: track_id.clone(),
+            clip_id: clip_id.clone(),
+            clip_index,
+            left_duration,
+            restored_duration: old_duration,
+            right_clip_id: right_clip.id.clone(),
+        }),
+        .ClipSplitReverted { .. } => .None,
+        .Raw { .. } => .None,
+    }
+}
+
+pub fn derive_inverse_ops(forward_ops: Vec<zonda.proto.DiffOp>) -> Option<Vec<zonda.proto.DiffOp>> {
+    let n = forward_ops.len()
+    let inverse: Vec<zonda.proto.DiffOp> = Vec.with_capacity(n)
+    let i = n
+    while i > 0 {
+        i -= 1
+        let .Some(inv) = derive_inverse_op(forward_ops[i]) else { return .None }
+        inverse.push(move inv)
+    }
+    .Some(move inverse)
+}
+
+/// Writes a single `HistoryEntry` to `w` matching Rust's exact field order and `skip_serializing_if`.
+pub fn write_history_entry(entry: HistoryEntry, mut w: std.json.Writer) fails { EngineError } {
+    w.begin_object()
+    w.field_str("label", entry.label)
+    w.key("forward_ops")
+    w.begin_array()
+    for op in entry.forward_ops {
+        try { zonda.proto.write_diff_op(op, mut w)? } catch { e => fail map_history_proto_err(e) }
+    }
+    w.end_array()
+    if !entry.inverse_ops.is_empty() {
+        w.key("inverse_ops")
+        w.begin_array()
+        for op in entry.inverse_ops {
+            try { zonda.proto.write_diff_op(op, mut w)? } catch { e => fail map_history_proto_err(e) }
+        }
+        w.end_array()
+    }
+    w.field_str("previous_updated_at", entry.previous_updated_at)
+    w.field_str("next_updated_at", entry.next_updated_at)
+    w.end_object()
+}
+
+/// Decodes a `HistoryEntry` from `r`, preserving unmodelled `DiffOp` variants verbatim as `DiffOp.Raw` (D3).
+pub fn decode_history_entry(mut r: zonda.doc.JsonReader) -> HistoryEntry fails { EngineError } {
+    try { r.begin_object()? } catch { e => fail map_history_reader_err(e) }
+    let label: Option<str> = .None
+    let forward_ops: Option<Vec<zonda.proto.DiffOp>> = .None
+    let inverse_ops: Option<Vec<zonda.proto.DiffOp>> = .None
+    let previous_updated_at: Option<str> = .None
+    let next_updated_at: Option<str> = .None
+    let first = true
+    loop {
+        let next = try { r.next_key(first)? } catch { e => fail map_history_reader_err(e) }
+        let .Some(key) = next else { break }
+        first = false
+        match key {
+            "label" => {
+                if label is .Some(_) { fail history_malformed(.Data, "duplicate field `label`") }
+                let s = try { r.read_str()? } catch { e => fail map_history_reader_err(e) }
+                label = .Some(move s)
+            },
+            "forward_ops" => {
+                if forward_ops is .Some(_) { fail history_malformed(.Data, "duplicate field `forward_ops`") }
+                forward_ops = .Some(decode_history_op_list(mut r)?)
+            },
+            "inverse_ops" => {
+                if inverse_ops is .Some(_) { fail history_malformed(.Data, "duplicate field `inverse_ops`") }
+                inverse_ops = .Some(decode_history_op_list(mut r)?)
+            },
+            "previous_updated_at" => {
+                if previous_updated_at is .Some(_) { fail history_malformed(.Data, "duplicate field `previous_updated_at`") }
+                let s = try { r.read_str()? } catch { e => fail map_history_reader_err(e) }
+                previous_updated_at = .Some(move s)
+            },
+            "next_updated_at" => {
+                if next_updated_at is .Some(_) { fail history_malformed(.Data, "duplicate field `next_updated_at`") }
+                let s = try { r.read_str()? } catch { e => fail map_history_reader_err(e) }
+                next_updated_at = .Some(move s)
+            },
+            _ => fail history_malformed(.Data, "unknown field `$key`"),
+        }
+    }
+    let .Some(lv) = label else { fail history_malformed(.Data, "missing field `label`") }
+    let .Some(fv) = forward_ops else { fail history_malformed(.Data, "missing field `forward_ops`") }
+    let .Some(pv) = previous_updated_at else { fail history_malformed(.Data, "missing field `previous_updated_at`") }
+    let .Some(nv) = next_updated_at else { fail history_malformed(.Data, "missing field `next_updated_at`") }
+    HistoryEntry {
+        label: move lv,
+        forward_ops: move fv,
+        inverse_ops: inverse_ops ?? [],
+        previous_updated_at: move pv,
+        next_updated_at: move nv,
+    }
+}
+
+priv fn decode_history_op_list(mut r: zonda.doc.JsonReader) -> Vec<zonda.proto.DiffOp> fails { EngineError } {
+    try { r.begin_array()? } catch { e => fail map_history_reader_err(e) }
+    let list: Vec<zonda.proto.DiffOp> = []
+    let first = true
+    loop {
+        let more = try { r.next_elem(first)? } catch { e => fail map_history_reader_err(e) }
+        if !more { break }
+        first = false
+        let op = try { zonda.proto.decode_diff_op_or_raw(mut r)? } catch { e => fail map_history_proto_err(e) }
+        list.push(move op)
+    }
+    list
+}
+
+/// Renders a stack of `HistoryEntry` values as deterministic pretty JSON with trailing newline,
+/// matching `serde_json::to_string_pretty(stack) + "\n"`.
+pub fn history_stack_to_json_pretty(stack: Vec<HistoryEntry>) -> str fails { EngineError } {
+    let w = std.json.Writer.new()
+    w.begin_array()
+    for entry in stack {
+        write_history_entry(entry, mut w)?
+    }
+    w.end_array()
+    try { zonda.doc.format_pretty_newline(w.finish())? } catch { e => fail map_history_reader_err(e) }
+}

@@ -1,0 +1,154 @@
+// Shared identifier, label, dimension, and path validation helpers,
+// ported from `crates/zonda-doc/src/document.rs`, `media.rs`, and `paths.rs`.
+namespace zonda.doc
+
+/// Maximum canvas or image pixel dimension accepted by `zonda-doc`.
+pub const MAX_CANVAS_DIMENSION: u32 = 16_384
+
+/// Project subdirectory holding copied Smart Media assets.
+pub const ASSETS_DIR_NAME: str = "assets"
+
+/// Matches Rust's `char::is_whitespace()` (Unicode `White_Space` property).
+pub fn is_unicode_whitespace(cp: u32) -> bool {
+    (cp >= 0x0009 && cp <= 0x000D)
+        || cp == 0x0020
+        || cp == 0x0085
+        || cp == 0x00A0
+        || cp == 0x1680
+        || (cp >= 0x2000 && cp <= 0x200A)
+        || cp == 0x2028
+        || cp == 0x2029
+        || cp == 0x202F
+        || cp == 0x205F
+        || cp == 0x3000
+}
+
+/// True when `s.trim().is_empty()` in Rust (every Unicode scalar is whitespace).
+pub fn is_blank(s: str) -> bool {
+    for cp in s.chars() {
+        if !is_unicode_whitespace(cp) { return false }
+    }
+    true
+}
+
+/// Matches Rust's `char::is_control()` (Unicode General_Category = Cc).
+pub fn is_control(cp: u32) -> bool {
+    cp <= 0x1F || (cp >= 0x7F && cp <= 0x9F)
+}
+
+pub fn contains_nul(s: str) -> bool {
+    for i in 0..s.len() {
+        if s.byte(i) == 0 { return true }
+    }
+    false
+}
+
+pub fn contains_control(s: str) -> bool {
+    for cp in s.chars() {
+        if is_control(cp) { return true }
+    }
+    false
+}
+
+pub fn validate_identifier(id: str, field: str) fails { DocError } {
+    if is_blank(id) {
+        fail .InvalidField { field: field.clone(), reason: "identifier cannot be empty or whitespace" }
+    }
+    if contains_nul(id) || contains_control(id) {
+        fail .InvalidField { field: field.clone(), reason: "identifier cannot contain NUL or control characters" }
+    }
+    if id.contains("/") || id.contains("\\") || id == "." || id == ".." {
+        fail .InvalidField { field: field.clone(), reason: "identifier cannot contain path separators or relative segments" }
+    }
+}
+
+pub fn validate_label(name: str, field: str) fails { DocError } {
+    if is_blank(name) {
+        fail .InvalidField { field: field.clone(), reason: "name cannot be empty or whitespace" }
+    }
+    if contains_nul(name) {
+        fail .InvalidField { field: field.clone(), reason: "name cannot contain NUL bytes" }
+    }
+}
+
+pub fn validate_dimensions(width: u32, height: u32, field: str) fails { DocError } {
+    if width == 0 || height == 0 {
+        fail .InvalidField { field: field.clone(), reason: "width and height must be greater than zero" }
+    }
+    if width > MAX_CANVAS_DIMENSION || height > MAX_CANVAS_DIMENSION {
+        fail .InvalidField { field: field.clone(), reason: "dimensions exceed maximum supported canvas size" }
+    }
+}
+
+/// Lexically scans `bytes` for empty paths, NUL bytes, and `..` path segments delimited by
+/// `/` or `\` or the string boundaries. Ported from `crates/zonda-doc/src/paths.rs`.
+pub fn has_forbidden_path_bytes_or_parent_segment(bytes: [u8]) -> bool {
+    if bytes.is_empty() { return true }
+    let seg_len: u64 = 0
+    let seg_all_dots = true
+    let bad = false
+    for byte in bytes {
+        if byte == '/' || byte == '\\' {
+            if seg_len == 2 && seg_all_dots { bad = true }
+            seg_len = 0
+            seg_all_dots = true
+        } else {
+            if byte == 0 { bad = true }
+            if seg_len < 3 { seg_len += 1 }
+            if byte != '.' { seg_all_dots = false }
+        }
+    }
+    if seg_len == 2 && seg_all_dots { bad = true }
+    bad
+}
+
+/// Rejects empty paths, NUL bytes, and any `..` parent-directory traversal component.
+pub fn validate_no_traversal_str(path: str) fails { DocError } {
+    if has_forbidden_path_bytes_or_parent_segment(path) {
+        fail .PathTraversal { path: path.clone() }
+    }
+}
+
+/// Validates a project-relative POSIX asset path strictly under `assets/`.
+/// Matches Rust `Path::components()` semantics on Unix (collapsing repeated `/`,
+/// rejecting leading `./` or `.`, ignoring interior `/.`, rejecting any `..`).
+pub fn validate_relative_asset_path(asset_rel_path: str) fails { DocError } {
+    if asset_rel_path.is_empty() || contains_nul(asset_rel_path) || asset_rel_path.contains("\\") {
+        fail .PathTraversal { path: asset_rel_path.clone() }
+    }
+    if asset_rel_path.starts_with("/") {
+        fail .PathTraversal { path: asset_rel_path.clone() }
+    }
+    let seg_count: u64 = 0
+    let first_is_assets = false
+    let saw_first_raw = false
+    let n = asset_rel_path.len()
+    let i: u64 = 0
+    while i < n {
+        while i < n && asset_rel_path.byte(i) == '/' { i += 1 }
+        if i >= n { break }
+        let start = i
+        while i < n && asset_rel_path.byte(i) != '/' { i += 1 }
+        let seg = "${asset_rel_path[start..i]}"
+        if !saw_first_raw {
+            saw_first_raw = true
+            if seg == "." { fail .PathTraversal { path: asset_rel_path.clone() } }
+        }
+        if seg == ".." { fail .PathTraversal { path: asset_rel_path.clone() } }
+        // Rust's `Path::components()` silently drops non-leading `.` segments.
+        if seg == "." { continue }
+        if seg_count == 0 { first_is_assets = seg == ASSETS_DIR_NAME }
+        seg_count += 1
+    }
+    if !first_is_assets || seg_count < 2 {
+        fail .PathTraversal { path: asset_rel_path.clone() }
+    }
+}
+
+/// Validates an external canonical absolute path reference (no traversal, no NUL bytes).
+pub fn validate_path_reference(path_ref: str) fails { DocError } {
+    if path_ref.is_empty() || contains_nul(path_ref) || !path_ref.starts_with("/") {
+        fail .PathTraversal { path: path_ref.clone() }
+    }
+    validate_no_traversal_str(path_ref)?
+}

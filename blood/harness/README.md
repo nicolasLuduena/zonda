@@ -105,13 +105,13 @@ one that also uses the command line needs the path of the Blood `zonda` in `sett
 Where Blood accepts input that Rust refuses, and is meant to, a committed case says so and why:
 
 ```
-{"name":"bad-transcript","op":"doc.project","args":{..},"gap":{"kind":"InvalidField","why":"transcripts stay raw text"}}
+{"name":"bad-transcript","op":"doc.project","args":{..},"gap":{"kind":"InvalidField","says":"transcripts","why":"transcripts stay raw text"}}
 ```
 
-It passes only while Rust answers exactly this error kind and Blood answers `ok`; what is inside that
-`ok` is not compared. When the two agree again, it fails until the mark is removed. Generated cases can't
-have gaps, so keep a generator away from such input. The summary counts the gaps of each operation, and
-`--case NAME` prints the reason.
+It passes only while Rust answers exactly this error kind with a message containing `says` and Blood answers
+`ok`; what is inside that `ok` is not compared. An empty `says` or `why` stops the run. When the two agree
+again, it fails until the mark is removed. Generated cases can't have gaps, so keep a generator away from such
+input. The summary counts the gaps of each operation, and `--case NAME` prints the reason.
 
 ## Normalisations
 

@@ -1,0 +1,237 @@
+// `SmartMedia`, `MediaKind`, and `MediaStorage`, ported from `crates/zonda-doc/src/document.rs`.
+namespace zonda.doc
+
+/// Media asset classification in `zonda-doc`.
+@derive(Copy, Eq, Show)
+pub enum MediaKind {
+    Image
+    Video
+    Audio
+    Font
+}
+
+pub fn MediaKind.as_str(k: MediaKind) -> str {
+    match k {
+        .Image => "image",
+        .Video => "video",
+        .Audio => "audio",
+        .Font => "font",
+    }
+}
+
+priv fn parse_media_kind(s: str) -> MediaKind fails { DocError } {
+    match s {
+        "image" => .Image,
+        "video" => .Video,
+        "audio" => .Audio,
+        "font" => .Font,
+        _ => fail malformed(.Data, "unknown MediaKind variant `$s`"),
+    }
+}
+
+/// Storage strategy used when ingesting a `SmartMedia` asset.
+@derive(Copy, Eq, Show)
+pub enum MediaStorage {
+    CopiedAsset
+    ReflinkedAsset
+    PathReference
+}
+
+pub fn MediaStorage.as_str(s: MediaStorage) -> str {
+    match s {
+        .CopiedAsset => "copied_asset",
+        .ReflinkedAsset => "reflinked_asset",
+        .PathReference => "path_reference",
+    }
+}
+
+priv fn parse_media_storage(s: str) -> MediaStorage fails { DocError } {
+    match s {
+        "copied_asset" => .CopiedAsset,
+        "reflinked_asset" => .ReflinkedAsset,
+        "path_reference" => .PathReference,
+        _ => fail malformed(.Data, "unknown MediaStorage variant `$s`"),
+    }
+}
+
+/// Non-destructive Smart Media asset reference stored inside `zonda.json`.
+@derive(Eq, Show)
+pub struct SmartMedia {
+    pub id: str
+    pub kind: MediaKind
+    pub storage: MediaStorage
+    pub asset_path: str
+    pub sha256: str
+    pub size_bytes: u64
+    pub width: u32
+    pub height: u32
+    pub duration: Option<zonda.time.Ticks> = .None
+}
+
+pub fn SmartMedia.validate(m: SmartMedia) fails { DocError } {
+    validate_identifier(m.id, "media.id")?
+    match m.storage {
+        .CopiedAsset | .ReflinkedAsset => validate_relative_asset_path(m.asset_path)?,
+        .PathReference => validate_path_reference(m.asset_path)?,
+    }
+    if !is_valid_sha256(m.sha256) {
+        fail .InvalidField {
+            field: "media.sha256",
+            reason: "sha256 must be a 64-character lowercase hex digest",
+        }
+    }
+    if m.size_bytes == 0 {
+        fail .InvalidField {
+            field: "media.size_bytes",
+            reason: "asset size must be greater than zero",
+        }
+    }
+    match m.kind {
+        .Image | .Video => validate_dimensions(m.width, m.height, "media.dimensions")?,
+        .Audio => {
+            if m.width != 0 || m.height != 0 {
+                fail .InvalidField {
+                    field: "media.dimensions",
+                    reason: "audio SmartMedia must have zero visual dimensions",
+                }
+            }
+        },
+        .Font => {
+            if m.width != 0 || m.height != 0 {
+                fail .InvalidField {
+                    field: "media.dimensions",
+                    reason: "font SmartMedia must have zero visual dimensions",
+                }
+            }
+            if m.storage is .PathReference {
+                fail .InvalidField {
+                    field: "media.storage",
+                    reason: "font SmartMedia must be stored inside the Project",
+                }
+            }
+        },
+    }
+    match (m.kind, m.duration) {
+        (.Image, .Some(_)) => fail .InvalidField {
+            field: "media.duration",
+            reason: "image smart media cannot declare a temporal duration",
+        },
+        (.Video, .Some(dur)) | (.Audio, .Some(dur)) => {
+            if dur <= zonda.time.ZERO {
+                fail .InvalidField {
+                    field: "media.duration",
+                    reason: "timed smart media duration must be strictly positive",
+                }
+            }
+        },
+        (.Font, .Some(_)) => fail .InvalidField {
+            field: "media.duration",
+            reason: "font smart media cannot declare a temporal duration",
+        },
+        _ => {},
+    }
+}
+
+priv fn is_valid_sha256(s: str) -> bool {
+    if s.len() != 64 { return false }
+    for i in 0..64u64 {
+        let b = s.byte(i)
+        if !((b >= '0' && b <= '9') || (b >= 'a' && b <= 'f')) { return false }
+    }
+    true
+}
+
+pub fn decode_smart_media(mut r: JsonReader) -> SmartMedia fails { DocError } {
+    r.begin_object()?
+    let id: Option<str> = .None
+    let kind: Option<MediaKind> = .None
+    let storage: Option<MediaStorage> = .None
+    let asset_path: Option<str> = .None
+    let sha256: Option<str> = .None
+    let size_bytes: Option<u64> = .None
+    let width: Option<u32> = .None
+    let height: Option<u32> = .None
+    let seen_duration = false
+    let duration: Option<zonda.time.Ticks> = .None
+    let first = true
+    while r.next_key(first)? is .Some(key) {
+        first = false
+        match key {
+            "id" => {
+                if id is .Some(_) { fail malformed(.Data, "duplicate field `id`") }
+                id = .Some(r.read_str()?)
+            },
+            "kind" => {
+                if kind is .Some(_) { fail malformed(.Data, "duplicate field `kind`") }
+                kind = .Some(parse_media_kind(r.read_str()?)?)
+            },
+            "storage" => {
+                if storage is .Some(_) { fail malformed(.Data, "duplicate field `storage`") }
+                storage = .Some(parse_media_storage(r.read_str()?)?)
+            },
+            "asset_path" => {
+                if asset_path is .Some(_) { fail malformed(.Data, "duplicate field `asset_path`") }
+                asset_path = .Some(r.read_str()?)
+            },
+            "sha256" => {
+                if sha256 is .Some(_) { fail malformed(.Data, "duplicate field `sha256`") }
+                sha256 = .Some(r.read_str()?)
+            },
+            "size_bytes" => {
+                if size_bytes is .Some(_) { fail malformed(.Data, "duplicate field `size_bytes`") }
+                size_bytes = .Some(r.read_u64()?)
+            },
+            "width" => {
+                if width is .Some(_) { fail malformed(.Data, "duplicate field `width`") }
+                width = .Some(r.read_u32()?)
+            },
+            "height" => {
+                if height is .Some(_) { fail malformed(.Data, "duplicate field `height`") }
+                height = .Some(r.read_u32()?)
+            },
+            "duration" => {
+                if seen_duration { fail malformed(.Data, "duplicate field `duration`") }
+                seen_duration = true
+                if r.read_opt_i64()? is .Some(ticks) {
+                    duration = .Some(zonda.time.Ticks.new(ticks))
+                }
+            },
+            _ => fail malformed(.Data, "unknown field `$key`"),
+        }
+    }
+    let .Some(idv) = id else { fail malformed(.Data, "missing field `id`") }
+    let .Some(kindv) = kind else { fail malformed(.Data, "missing field `kind`") }
+    let .Some(storagev) = storage else { fail malformed(.Data, "missing field `storage`") }
+    let .Some(pathv) = asset_path else { fail malformed(.Data, "missing field `asset_path`") }
+    let .Some(shav) = sha256 else { fail malformed(.Data, "missing field `sha256`") }
+    let .Some(sizev) = size_bytes else { fail malformed(.Data, "missing field `size_bytes`") }
+    let .Some(wv) = width else { fail malformed(.Data, "missing field `width`") }
+    let .Some(hv) = height else { fail malformed(.Data, "missing field `height`") }
+    SmartMedia {
+        id: move idv,
+        kind: kindv,
+        storage: storagev,
+        asset_path: move pathv,
+        sha256: move shav,
+        size_bytes: sizev,
+        width: wv,
+        height: hv,
+        duration,
+    }
+}
+
+pub fn write_smart_media(m: SmartMedia, mut w: std.json.Writer) {
+    w.begin_object()
+    w.field_str("id", m.id)
+    w.field_str("kind", m.kind.as_str())
+    w.field_str("storage", m.storage.as_str())
+    w.field_str("asset_path", m.asset_path)
+    w.field_str("sha256", m.sha256)
+    w.field_u64("size_bytes", m.size_bytes)
+    w.field_u64("width", m.width.to_u64())
+    w.field_u64("height", m.height.to_u64())
+    if m.duration is .Some(dur) {
+        w.field_i64("duration", dur.as_i64())
+    }
+    w.end_object()
+}

@@ -1,0 +1,494 @@
+// Versioned `DocumentDiff`, `DiffKind`, and `DiffOp` payloads and validation,
+// ported from `crates/zonda-proto/src/diff.rs`.
+namespace zonda.proto
+
+/// Classification of the revision transition represented by a `DocumentDiff`.
+@derive(Copy, Eq, Show)
+pub enum DiffKind {
+    Commit
+    Undo
+    Redo
+}
+
+pub fn DiffKind.as_str(k: DiffKind) -> str {
+    match k {
+        .Commit => "commit",
+        .Undo => "undo",
+        .Redo => "redo",
+    }
+}
+
+pub fn parse_diff_kind(s: str) -> DiffKind fails { ProtoError } {
+    match s {
+        "commit" => .Commit,
+        "undo" => .Undo,
+        "redo" => .Redo,
+        _ => fail proto_malformed(.Data, "unknown DiffKind variant `$s`"),
+    }
+}
+
+/// Concrete reversible document mutation emitted by `zonda.engine` inside a `DocumentDiff`.
+///
+/// `Raw` preserves unmodelled Rust `DiffOp` payloads verbatim in persisted undo history (D3)
+/// so Blood commits never drop or alter unknown history entries while refusing to replay them.
+@derive(Eq, Show)
+pub enum DiffOp {
+    ClipSplit {
+        composition_id: str
+        track_id: str
+        clip_id: str
+        clip_index: u64
+        old_duration: zonda.time.Ticks
+        left_duration: zonda.time.Ticks
+        right_clip: zonda.doc.Clip
+    }
+    ClipSplitReverted {
+        composition_id: str
+        track_id: str
+        clip_id: str
+        clip_index: u64
+        left_duration: zonda.time.Ticks
+        restored_duration: zonda.time.Ticks
+        right_clip_id: str
+    }
+    Raw {
+        op: str
+        raw_json: str
+    }
+}
+
+pub fn DiffOp.validate(op: DiffOp) fails { ProtoError } {
+    match op {
+        .ClipSplit {
+            composition_id,
+            track_id,
+            clip_id,
+            clip_index: _,
+            old_duration,
+            left_duration,
+            right_clip,
+        } => {
+            try { zonda.doc.validate_identifier(composition_id, "diff.composition_id")? } catch { e => fail .Doc(e) }
+            try { zonda.doc.validate_identifier(track_id, "diff.track_id")? } catch { e => fail .Doc(e) }
+            try { zonda.doc.validate_identifier(clip_id, "diff.clip_id")? } catch { e => fail .Doc(e) }
+            if old_duration <= zonda.time.ZERO
+                || left_duration <= zonda.time.ZERO
+                || left_duration >= old_duration
+            {
+                fail .InvalidField {
+                    field: "diff.left_duration",
+                    reason: "left_duration must satisfy 0 < left_duration < old_duration",
+                }
+            }
+            let _ = validate_clip_static(right_clip)?
+            if right_clip.id == clip_id {
+                fail .InvalidField {
+                    field: "diff.right_clip",
+                    reason: "right_clip.id must differ from source clip_id",
+                }
+            }
+            let combined = try {
+                left_duration.checked_add(right_clip.duration)?
+            } catch {
+                te => fail .Doc(.Time(te)),
+            }
+            if combined != old_duration {
+                fail .InvalidField {
+                    field: "diff.right_clip",
+                    reason: "left_duration + right_clip.duration must equal old_duration",
+                }
+            }
+        },
+        .ClipSplitReverted {
+            composition_id,
+            track_id,
+            clip_id,
+            clip_index: _,
+            left_duration,
+            restored_duration,
+            right_clip_id,
+        } => {
+            try { zonda.doc.validate_identifier(composition_id, "diff.composition_id")? } catch { e => fail .Doc(e) }
+            try { zonda.doc.validate_identifier(track_id, "diff.track_id")? } catch { e => fail .Doc(e) }
+            try { zonda.doc.validate_identifier(clip_id, "diff.clip_id")? } catch { e => fail .Doc(e) }
+            try { zonda.doc.validate_identifier(right_clip_id, "diff.right_clip_id")? } catch { e => fail .Doc(e) }
+            if right_clip_id == clip_id {
+                fail .InvalidField {
+                    field: "diff.right_clip_id",
+                    reason: "right_clip_id must differ from source clip_id",
+                }
+            }
+            if left_duration <= zonda.time.ZERO || restored_duration <= left_duration {
+                fail .InvalidField {
+                    field: "diff.restored_duration",
+                    reason: "restored_duration must be strictly greater than positive left_duration",
+                }
+            }
+        },
+        .Raw { op: op_name, raw_json } => {
+            if zonda.doc.is_blank(op_name) {
+                fail .InvalidField { field: "diff.op", reason: "unmodelled diff op tag cannot be blank" }
+            }
+            try {
+                zonda.doc.validate_json_depth(raw_json, DEFAULT_MAX_PROTO_JSON_DEPTH)?
+            } catch {
+                zonda.doc.DocError.NestingTooDeep { max_depth } => fail .NestingTooDeep { max_depth },
+                other => fail .Doc(other),
+            }
+        },
+    }
+}
+
+pub fn write_diff_op(op: DiffOp, mut w: std.json.Writer) fails { ProtoError } {
+    match op {
+        .ClipSplit {
+            composition_id,
+            track_id,
+            clip_id,
+            clip_index,
+            old_duration,
+            left_duration,
+            right_clip,
+        } => {
+            w.begin_object()
+            w.field_str("op", "clip_split")
+            w.field_str("composition_id", composition_id)
+            w.field_str("track_id", track_id)
+            w.field_str("clip_id", clip_id)
+            w.field_u64("clip_index", clip_index)
+            w.field_i64("old_duration", old_duration.as_i64())
+            w.field_i64("left_duration", left_duration.as_i64())
+            w.key("right_clip")
+            zonda.doc.write_clip(right_clip, mut w)
+            w.end_object()
+        },
+        .ClipSplitReverted {
+            composition_id,
+            track_id,
+            clip_id,
+            clip_index,
+            left_duration,
+            restored_duration,
+            right_clip_id,
+        } => {
+            w.begin_object()
+            w.field_str("op", "clip_split_reverted")
+            w.field_str("composition_id", composition_id)
+            w.field_str("track_id", track_id)
+            w.field_str("clip_id", clip_id)
+            w.field_u64("clip_index", clip_index)
+            w.field_i64("left_duration", left_duration.as_i64())
+            w.field_i64("restored_duration", restored_duration.as_i64())
+            w.field_str("right_clip_id", right_clip_id)
+            w.end_object()
+        },
+        .Raw { raw_json, .. } => {
+            try { w.raw(raw_json)? } catch { bad => fail proto_malformed(.Syntax, bad.format()) }
+        },
+    }
+}
+
+/// Strictly decodes a modelled `DiffOp`, rejecting unknown `"op"` tags with `MalformedJson(.Data)`.
+pub fn decode_diff_op(mut r: zonda.doc.JsonReader) -> DiffOp fails { ProtoError } {
+    decode_diff_op_inner(mut r, false)?
+}
+
+/// Decodes a `DiffOp`, preserving unknown `"op"` tags verbatim as `DiffOp.Raw` for D3 undo history.
+pub fn decode_diff_op_or_raw(mut r: zonda.doc.JsonReader) -> DiffOp fails { ProtoError } {
+    decode_diff_op_inner(mut r, true)?
+}
+
+priv fn decode_diff_op_inner(mut r: zonda.doc.JsonReader, allow_raw: bool) -> DiffOp fails { ProtoError } {
+    r.skip_ws()
+    let obj_start = r.at
+    let fields = read_tagged_object_fields(mut r)?
+    let obj_raw = "${r.src[obj_start..r.at]}"
+    let tag: Option<str> = .None
+    for entry in fields {
+        if entry.0 == "op" {
+            if tag is .Some(_) { fail proto_malformed(.Data, "duplicate field `op`") }
+            tag = .Some(parse_raw_str(entry.1)?)
+        }
+    }
+    let .Some(kind) = tag else { fail proto_malformed(.Data, "missing field `op`") }
+    match kind {
+        "clip_split" => decode_clip_split_fields(fields)?,
+        "clip_split_reverted" => decode_clip_split_reverted_fields(fields)?,
+        _ => {
+            if allow_raw {
+                DiffOp.Raw { op: move kind, raw_json: move obj_raw }
+            } else {
+                fail proto_malformed(.Data, "unknown DiffOp variant `$kind`")
+            }
+        },
+    }
+}
+
+priv fn decode_clip_split_fields(fields: Vec<(str, str)>) -> DiffOp fails { ProtoError } {
+    let composition_id: Option<str> = .None
+    let track_id: Option<str> = .None
+    let clip_id: Option<str> = .None
+    let clip_index: Option<u64> = .None
+    let old_duration: Option<zonda.time.Ticks> = .None
+    let left_duration: Option<zonda.time.Ticks> = .None
+    let right_clip: Option<zonda.doc.Clip> = .None
+    for entry in fields {
+        let key = entry.0
+        let raw = entry.1
+        match key {
+            "op" => {},
+            "composition_id" => {
+                if composition_id is .Some(_) { fail proto_malformed(.Data, "duplicate field `composition_id`") }
+                composition_id = .Some(parse_raw_str(raw)?)
+            },
+            "track_id" => {
+                if track_id is .Some(_) { fail proto_malformed(.Data, "duplicate field `track_id`") }
+                track_id = .Some(parse_raw_str(raw)?)
+            },
+            "clip_id" => {
+                if clip_id is .Some(_) { fail proto_malformed(.Data, "duplicate field `clip_id`") }
+                clip_id = .Some(parse_raw_str(raw)?)
+            },
+            "clip_index" => {
+                if clip_index is .Some(_) { fail proto_malformed(.Data, "duplicate field `clip_index`") }
+                clip_index = .Some(parse_raw_u64(raw)?)
+            },
+            "old_duration" => {
+                if old_duration is .Some(_) { fail proto_malformed(.Data, "duplicate field `old_duration`") }
+                old_duration = .Some(zonda.time.Ticks.new(parse_raw_i64(raw)?))
+            },
+            "left_duration" => {
+                if left_duration is .Some(_) { fail proto_malformed(.Data, "duplicate field `left_duration`") }
+                left_duration = .Some(zonda.time.Ticks.new(parse_raw_i64(raw)?))
+            },
+            "right_clip" => {
+                if right_clip is .Some(_) { fail proto_malformed(.Data, "duplicate field `right_clip`") }
+                right_clip = .Some(parse_raw_clip(raw)?)
+            },
+            _ => fail proto_malformed(.Data, "unknown field `$key`"),
+        }
+    }
+    let .Some(cid) = composition_id else { fail proto_malformed(.Data, "missing field `composition_id`") }
+    let .Some(tid) = track_id else { fail proto_malformed(.Data, "missing field `track_id`") }
+    let .Some(kid) = clip_id else { fail proto_malformed(.Data, "missing field `clip_id`") }
+    let .Some(cidx) = clip_index else { fail proto_malformed(.Data, "missing field `clip_index`") }
+    let .Some(od) = old_duration else { fail proto_malformed(.Data, "missing field `old_duration`") }
+    let .Some(ld) = left_duration else { fail proto_malformed(.Data, "missing field `left_duration`") }
+    let .Some(rc) = right_clip else { fail proto_malformed(.Data, "missing field `right_clip`") }
+    DiffOp.ClipSplit {
+        composition_id: move cid,
+        track_id: move tid,
+        clip_id: move kid,
+        clip_index: cidx,
+        old_duration: od,
+        left_duration: ld,
+        right_clip: move rc,
+    }
+}
+
+priv fn decode_clip_split_reverted_fields(fields: Vec<(str, str)>) -> DiffOp fails { ProtoError } {
+    let composition_id: Option<str> = .None
+    let track_id: Option<str> = .None
+    let clip_id: Option<str> = .None
+    let clip_index: Option<u64> = .None
+    let left_duration: Option<zonda.time.Ticks> = .None
+    let restored_duration: Option<zonda.time.Ticks> = .None
+    let right_clip_id: Option<str> = .None
+    for entry in fields {
+        let key = entry.0
+        let raw = entry.1
+        match key {
+            "op" => {},
+            "composition_id" => {
+                if composition_id is .Some(_) { fail proto_malformed(.Data, "duplicate field `composition_id`") }
+                composition_id = .Some(parse_raw_str(raw)?)
+            },
+            "track_id" => {
+                if track_id is .Some(_) { fail proto_malformed(.Data, "duplicate field `track_id`") }
+                track_id = .Some(parse_raw_str(raw)?)
+            },
+            "clip_id" => {
+                if clip_id is .Some(_) { fail proto_malformed(.Data, "duplicate field `clip_id`") }
+                clip_id = .Some(parse_raw_str(raw)?)
+            },
+            "clip_index" => {
+                if clip_index is .Some(_) { fail proto_malformed(.Data, "duplicate field `clip_index`") }
+                clip_index = .Some(parse_raw_u64(raw)?)
+            },
+            "left_duration" => {
+                if left_duration is .Some(_) { fail proto_malformed(.Data, "duplicate field `left_duration`") }
+                left_duration = .Some(zonda.time.Ticks.new(parse_raw_i64(raw)?))
+            },
+            "restored_duration" => {
+                if restored_duration is .Some(_) { fail proto_malformed(.Data, "duplicate field `restored_duration`") }
+                restored_duration = .Some(zonda.time.Ticks.new(parse_raw_i64(raw)?))
+            },
+            "right_clip_id" => {
+                if right_clip_id is .Some(_) { fail proto_malformed(.Data, "duplicate field `right_clip_id`") }
+                right_clip_id = .Some(parse_raw_str(raw)?)
+            },
+            _ => fail proto_malformed(.Data, "unknown field `$key`"),
+        }
+    }
+    let .Some(cid) = composition_id else { fail proto_malformed(.Data, "missing field `composition_id`") }
+    let .Some(tid) = track_id else { fail proto_malformed(.Data, "missing field `track_id`") }
+    let .Some(kid) = clip_id else { fail proto_malformed(.Data, "missing field `clip_id`") }
+    let .Some(cidx) = clip_index else { fail proto_malformed(.Data, "missing field `clip_index`") }
+    let .Some(ld) = left_duration else { fail proto_malformed(.Data, "missing field `left_duration`") }
+    let .Some(rd) = restored_duration else { fail proto_malformed(.Data, "missing field `restored_duration`") }
+    let .Some(rcid) = right_clip_id else { fail proto_malformed(.Data, "missing field `right_clip_id`") }
+    DiffOp.ClipSplitReverted {
+        composition_id: move cid,
+        track_id: move tid,
+        clip_id: move kid,
+        clip_index: cidx,
+        left_duration: ld,
+        restored_duration: rd,
+        right_clip_id: move rcid,
+    }
+}
+
+/// Monotonically versioned diff emitted on every committed `Transaction`, Undo, or Redo (ADR-0002).
+@derive(Eq, Show)
+pub struct DocumentDiff {
+    pub base_revision: u64
+    pub revision: u64
+    pub kind: DiffKind
+    pub label: str
+    pub ops: Vec<DiffOp>
+}
+
+pub fn DocumentDiff.validate(diff: DocumentDiff) fails { ProtoError } {
+    diff.validate_with_limits(ProtoParseLimits.default())?
+}
+
+pub fn DocumentDiff.validate_with_limits(diff: DocumentDiff, limits: ProtoParseLimits) fails { ProtoError } {
+    let expected_rev = try {
+        diff.base_revision.checked_add(1)?
+    } catch {
+        std.Overflow { .. } => fail .InvalidField {
+            field: "diff.revision",
+            reason: "base_revision overflowed u64",
+        },
+    }
+    if diff.revision != expected_rev {
+        fail .InvalidField {
+            field: "diff.revision",
+            reason: "revision must equal base_revision + 1",
+        }
+    }
+    try { zonda.doc.validate_label(diff.label, "diff.label")? } catch { e => fail .Doc(e) }
+    if diff.ops.is_empty() {
+        fail .InvalidField {
+            field: "diff.ops",
+            reason: "diff must contain at least one operation",
+        }
+    }
+    if diff.ops.len() > limits.max_commands {
+        fail .TooManyCommands { actual: diff.ops.len(), max: limits.max_commands }
+    }
+    for op in diff.ops {
+        op.validate()?
+    }
+}
+
+pub fn DocumentDiff.to_json_pretty(diff: DocumentDiff) -> str fails { ProtoError } {
+    diff.validate()?
+    let w = std.json.Writer.new()
+    w.begin_object()
+    w.field_u64("base_revision", diff.base_revision)
+    w.field_u64("revision", diff.revision)
+    w.field_str("kind", diff.kind.as_str())
+    w.field_str("label", diff.label)
+    w.key("ops")
+    w.begin_array()
+    for op in diff.ops {
+        write_diff_op(op, mut w)?
+    }
+    w.end_array()
+    w.end_object()
+    try { zonda.doc.format_pretty_newline(w.finish())? } catch { e => fail map_reader_doc_err(e) }
+}
+
+pub fn DocumentDiff.from_json_bytes(bytes: [u8]) -> DocumentDiff fails { ProtoError } {
+    DocumentDiff.from_json_bytes_with_limits(bytes, ProtoParseLimits.default())?
+}
+
+pub fn DocumentDiff.from_json_bytes_with_limits(
+    bytes: [u8],
+    limits: ProtoParseLimits,
+) -> DocumentDiff fails { ProtoError } {
+    let text = check_proto_bytes_and_utf8(bytes, limits)?
+    let diff = decode_document_diff(text)?
+    diff.validate_with_limits(limits)?
+    diff
+}
+
+pub fn DocumentDiff.from_json_str(input: str) -> DocumentDiff fails { ProtoError } {
+    DocumentDiff.from_json_bytes(input)?
+}
+
+priv fn decode_document_diff(text: str) -> DocumentDiff fails { ProtoError } {
+    let r = zonda.doc.JsonReader.new(text)
+    try { r.begin_object()? } catch { e => fail map_reader_doc_err(e) }
+    let base_revision: Option<u64> = .None
+    let revision: Option<u64> = .None
+    let kind: Option<DiffKind> = .None
+    let label: Option<str> = .None
+    let ops: Option<Vec<DiffOp>> = .None
+    let first = true
+    loop {
+        let next = try { r.next_key(first)? } catch { e => fail map_reader_doc_err(e) }
+        let .Some(key) = next else { break }
+        first = false
+        match key {
+            "base_revision" => {
+                if base_revision is .Some(_) { fail proto_malformed(.Data, "duplicate field `base_revision`") }
+                let v = try { r.read_u64()? } catch { e => fail map_reader_doc_err(e) }
+                base_revision = .Some(v)
+            },
+            "revision" => {
+                if revision is .Some(_) { fail proto_malformed(.Data, "duplicate field `revision`") }
+                let v = try { r.read_u64()? } catch { e => fail map_reader_doc_err(e) }
+                revision = .Some(v)
+            },
+            "kind" => {
+                if kind is .Some(_) { fail proto_malformed(.Data, "duplicate field `kind`") }
+                let s = try { r.read_str()? } catch { e => fail map_reader_doc_err(e) }
+                kind = .Some(parse_diff_kind(s)?)
+            },
+            "label" => {
+                if label is .Some(_) { fail proto_malformed(.Data, "duplicate field `label`") }
+                let s = try { r.read_str()? } catch { e => fail map_reader_doc_err(e) }
+                label = .Some(move s)
+            },
+            "ops" => {
+                if ops is .Some(_) { fail proto_malformed(.Data, "duplicate field `ops`") }
+                try { r.begin_array()? } catch { e => fail map_reader_doc_err(e) }
+                let list: Vec<DiffOp> = []
+                let first_o = true
+                loop {
+                    let more = try { r.next_elem(first_o)? } catch { e => fail map_reader_doc_err(e) }
+                    if !more { break }
+                    first_o = false
+                    list.push(decode_diff_op(mut r)?)
+                }
+                ops = .Some(move list)
+            },
+            _ => fail proto_malformed(.Data, "unknown field `$key`"),
+        }
+    }
+    try { r.expect_eof()? } catch { e => fail map_reader_doc_err(e) }
+    let .Some(br) = base_revision else { fail proto_malformed(.Data, "missing field `base_revision`") }
+    let .Some(rev) = revision else { fail proto_malformed(.Data, "missing field `revision`") }
+    let .Some(kv) = kind else { fail proto_malformed(.Data, "missing field `kind`") }
+    let .Some(lv) = label else { fail proto_malformed(.Data, "missing field `label`") }
+    let .Some(ov) = ops else { fail proto_malformed(.Data, "missing field `ops`") }
+    DocumentDiff {
+        base_revision: br,
+        revision: rev,
+        kind: kv,
+        label: move lv,
+        ops: move ov,
+    }
+}

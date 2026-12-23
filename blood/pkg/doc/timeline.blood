@@ -1,0 +1,526 @@
+// `Clip`, `Track`, and `Timeline`, ported from `crates/zonda-doc/src/document.rs`.
+namespace zonda.doc
+
+/// Exact 128-bit rational inequality matching `document.rs:855-875`:
+/// `source_in + duration * (num / den) <= media_duration`.
+priv fn check_source_within_media_duration(
+    source_in: zonda.time.Ticks,
+    duration: zonda.time.Ticks,
+    rate: zonda.time.Rational,
+    media_duration: zonda.time.Ticks,
+) fails { DocError } {
+    let den = rate.den().to_u64()
+    let num = rate.num().to_u64()
+    let s = std.u64.mul_wide(source_in.as_i64().to_u64(), den)
+    let d = std.u64.mul_wide(duration.as_i64().to_u64(), num)
+    let lo = s.lo.wrapping_add(d.lo)
+    let carry: u64 = if lo < s.lo { 1 } else { 0 }
+    let hi = try {
+        s.hi.checked_add(d.hi)?.checked_add(carry)?
+    } catch {
+        std.Overflow { .. } => fail .Time(.Overflow),
+    }
+    if hi >= 0x8000_0000_0000_0000u64 {
+        fail .Time(.Overflow)
+    }
+    let rhs = std.u64.mul_wide(media_duration.as_i64().to_u64(), den)
+    if hi > rhs.hi || (hi == rhs.hi && lo > rhs.lo) {
+        fail .InvalidField {
+            field: "clip.source_in",
+            reason: "clip source interval exceeds source media duration",
+        }
+    }
+}
+
+/// Bounded temporal segment placed on a `Track`.
+@derive(Eq, Show)
+pub struct Clip {
+    pub id: str
+    pub name: str
+    pub media_id: str
+    pub timeline_in: zonda.time.Ticks
+    pub duration: zonda.time.Ticks
+    pub source_in: zonda.time.Ticks
+    pub playback_rate: zonda.time.Rational
+    pub opacity: f32
+    pub transform: Transform2D
+}
+
+pub fn Clip.timeline_range(c: Clip) -> zonda.time.TimeRange fails { DocError } {
+    try { zonda.time.TimeRange.from_start_duration(c.timeline_in, c.duration)? } catch { te => fail .Time(te) }
+}
+
+pub fn Clip.source_out(c: Clip) -> zonda.time.Ticks fails { DocError } {
+    let scaled = try { c.duration.checked_mul_rational(c.playback_rate)? } catch { te => fail .Time(te) }
+    try { c.source_in.checked_add(scaled)? } catch { te => fail .Time(te) }
+}
+
+pub fn Clip.validate_structure(c: Clip) -> zonda.time.TimeRange fails { DocError } {
+    validate_identifier(c.id, "clip.id")?
+    validate_label(c.name, "clip.name")?
+    validate_identifier(c.media_id, "clip.media_id")?
+    if c.timeline_in < zonda.time.ZERO {
+        fail .InvalidField { field: "clip.timeline_in", reason: "clip timeline_in cannot be negative" }
+    }
+    if c.duration <= zonda.time.ZERO {
+        fail .InvalidField { field: "clip.duration", reason: "clip duration must be strictly positive" }
+    }
+    if c.source_in < zonda.time.ZERO {
+        fail .InvalidField { field: "clip.source_in", reason: "clip source_in cannot be negative" }
+    }
+    if !c.playback_rate.is_positive() {
+        fail .InvalidField { field: "clip.playback_rate", reason: "clip playback_rate must be strictly positive" }
+    }
+    if !is_finite_f32(c.opacity) || c.opacity < 0.0f32 || c.opacity > 1.0f32 {
+        fail .InvalidField { field: "clip.opacity", reason: "opacity must be finite and within [0.0, 1.0]" }
+    }
+    c.transform.validate()?
+    let range = c.timeline_range()?
+    let scaled_dur = try { c.duration.checked_mul_rational(c.playback_rate)? } catch { te => fail .Time(te) }
+    if scaled_dur <= zonda.time.ZERO {
+        fail .InvalidField { field: "clip.duration", reason: "clip source span must be strictly positive" }
+    }
+    let _ = try { c.source_in.checked_add(scaled_dur)? } catch { te => fail .Time(te) }
+    range
+}
+
+pub fn Clip.validate_with_transcripts(
+    c: Clip,
+    media: Map<str, SmartMedia>,
+    transcripts: Map<str, str>,
+    timeline_duration: zonda.time.Ticks,
+    track_kind: TrackKind,
+) -> zonda.time.TimeRange fails { DocError } {
+    let range = c.validate_structure()?
+    if range.end > timeline_duration {
+        fail .InvalidField { field: "clip.duration", reason: "clip interval exceeds timeline duration" }
+    }
+    match track_kind {
+        .Video => {
+            let .Some(asset) = media.get_view(c.media_id) else {
+                fail .MissingReference { kind: "smart_media", id: c.media_id.clone() }
+            }
+            if !(asset.kind is .Video) {
+                fail .InvalidField {
+                    field: "clip.media_id",
+                    reason: "video track clip must reference video SmartMedia",
+                }
+            }
+            if asset.duration is .Some(media_dur) {
+                check_source_within_media_duration(c.source_in, c.duration, c.playback_rate, media_dur)?
+            }
+        },
+        .Overlay => {
+            let .Some(asset) = media.get_view(c.media_id) else {
+                fail .MissingReference { kind: "smart_media", id: c.media_id.clone() }
+            }
+            if !(asset.kind is .Image) {
+                fail .InvalidField {
+                    field: "clip.media_id",
+                    reason: "overlay track clip must reference image SmartMedia",
+                }
+            }
+        },
+        .Caption => {
+            if !transcripts.contains(c.media_id) {
+                fail .MissingReference { kind: "transcript", id: c.media_id.clone() }
+            }
+        },
+    }
+    range
+}
+
+/// Horizontal lane within a `Timeline` holding non-overlapping `Clip`s.
+@derive(Eq, Show)
+pub struct Track {
+    pub id: str
+    pub name: str
+    pub kind: TrackKind
+    pub visible: bool
+    pub clips: Vec<Clip>
+}
+
+pub fn Track.validate_with_transcripts(
+    t: Track,
+    media: Map<str, SmartMedia>,
+    transcripts: Map<str, str>,
+    timeline_duration: zonda.time.Ticks,
+) fails { DocError } {
+    validate_identifier(t.id, "track.id")?
+    validate_label(t.name, "track.name")?
+    let seen_clip_ids: Set<str> = Set.new()
+    let ranges: Vec<zonda.time.TimeRange> = Vec.with_capacity(t.clips.len())
+    for clip in t.clips {
+        let range = clip.validate_with_transcripts(media, transcripts, timeline_duration, t.kind)?
+        if !seen_clip_ids.insert(clip.id.clone()) {
+            fail .InvalidField { field: "track.clips", reason: "duplicate clip id within track" }
+        }
+        for prev in ranges {
+            if prev.intersects(range) {
+                fail .InvalidField { field: "track.clips", reason: "clips on the same track must not overlap" }
+            }
+        }
+        ranges.push(range)
+    }
+}
+
+/// Ordered temporal container for a timed `Composition`.
+@derive(Eq, Show)
+pub struct Timeline {
+    pub width: u32
+    pub height: u32
+    pub background: ColorRgba
+    pub frame_rate: zonda.time.FrameRate
+    pub duration: zonda.time.Ticks
+    pub tracks: Vec<Track>
+}
+
+pub fn Timeline.frame_count(tl: Timeline) -> u64 fails { DocError } {
+    try { tl.frame_rate.validate()? } catch { te => fail .Time(te) }
+    if tl.duration <= zonda.time.ZERO {
+        fail .InvalidField { field: "timeline.duration", reason: "timeline duration must be strictly positive" }
+    }
+    let numerator = std.u64.mul_wide(tl.duration.as_i64().to_u64(), tl.frame_rate.num.to_u64())
+    let denominator = zonda.time.TICKS_PER_SECOND.to_u64() * tl.frame_rate.den.to_u64()
+    let (q, rem) = try {
+        std.u64.div_rem_wide(numerator, denominator)?
+    } catch {
+        std.DivByZero { .. } => fail .Time(.ZeroDenominator),
+        std.Overflow { .. } => fail .Time(.Overflow),
+    }
+    let frames = if rem > 0 {
+        try { q.checked_add(1)? } catch { std.Overflow { .. } => fail .Time(.Overflow) }
+    } else {
+        q
+    }
+    if frames > std.i64.MAX.to_u64() { fail .Time(.Overflow) }
+    if frames == 0 { 1 } else { frames }
+}
+
+pub fn Timeline.frame_tick(tl: Timeline, frame_index: u64) -> zonda.time.Ticks fails { DocError } {
+    if frame_index > std.i64.MAX.to_u64() { fail .Time(.Overflow) }
+    try { tl.frame_rate.frame_to_ticks(frame_index.cast_signed())? } catch { te => fail .Time(te) }
+}
+
+pub fn Timeline.validate_with_transcripts(
+    tl: Timeline,
+    media: Map<str, SmartMedia>,
+    transcripts: Map<str, str>,
+) fails { DocError } {
+    validate_dimensions(tl.width, tl.height, "timeline.dimensions")?
+    tl.background.validate()?
+    try { tl.frame_rate.validate()? } catch { te => fail .Time(te) }
+    if tl.duration <= zonda.time.ZERO {
+        fail .InvalidField { field: "timeline.duration", reason: "timeline duration must be strictly positive" }
+    }
+    let seen_track_ids: Set<str> = Set.new()
+    let seen_clip_ids: Set<str> = Set.new()
+    for track in tl.tracks {
+        track.validate_with_transcripts(media, transcripts, tl.duration)?
+        if !seen_track_ids.insert(track.id.clone()) {
+            fail .InvalidField { field: "timeline.tracks", reason: "duplicate track id within timeline" }
+        }
+        for clip in track.clips {
+            if !seen_clip_ids.insert(clip.id.clone()) {
+                fail .InvalidField {
+                    field: "timeline.tracks",
+                    reason: "duplicate clip id across tracks in timeline",
+                }
+            }
+        }
+    }
+}
+
+pub fn decode_rational(mut r: JsonReader) -> zonda.time.Rational fails { DocError } {
+    r.begin_object()?
+    let num: Option<i64> = .None
+    let den: Option<i64> = .None
+    let first = true
+    while r.next_key(first)? is .Some(key) {
+        first = false
+        match key {
+            "num" => {
+                if num is .Some(_) { fail malformed(.Data, "duplicate field `num`") }
+                num = .Some(r.read_i64()?)
+            },
+            "den" => {
+                if den is .Some(_) { fail malformed(.Data, "duplicate field `den`") }
+                den = .Some(r.read_i64()?)
+            },
+            _ => fail malformed(.Data, "unknown field `$key`"),
+        }
+    }
+    let .Some(nv) = num else { fail malformed(.Data, "missing field `num`") }
+    let .Some(dv) = den else { fail malformed(.Data, "missing field `den`") }
+    try { zonda.time.Rational.new(nv, dv)? } catch { te => fail malformed(.Data, te.message()) }
+}
+
+pub fn write_rational(rat: zonda.time.Rational, mut w: std.json.Writer) {
+    w.begin_object()
+    w.field_i64("num", rat.num())
+    w.field_i64("den", rat.den())
+    w.end_object()
+}
+
+pub fn decode_frame_rate(mut r: JsonReader) -> zonda.time.FrameRate fails { DocError } {
+    r.begin_object()?
+    let num: Option<u32> = .None
+    let den: Option<u32> = .None
+    let first = true
+    while r.next_key(first)? is .Some(key) {
+        first = false
+        match key {
+            "num" => {
+                if num is .Some(_) { fail malformed(.Data, "duplicate field `num`") }
+                num = .Some(r.read_u32()?)
+            },
+            "den" => {
+                if den is .Some(_) { fail malformed(.Data, "duplicate field `den`") }
+                den = .Some(r.read_u32()?)
+            },
+            _ => fail malformed(.Data, "unknown field `$key`"),
+        }
+    }
+    let .Some(nv) = num else { fail malformed(.Data, "missing field `num`") }
+    let .Some(dv) = den else { fail malformed(.Data, "missing field `den`") }
+    try { zonda.time.FrameRate.new(nv, dv)? } catch { te => fail malformed(.Data, te.message()) }
+}
+
+pub fn write_frame_rate(fps: zonda.time.FrameRate, mut w: std.json.Writer) {
+    w.begin_object()
+    w.field_u64("num", fps.num.to_u64())
+    w.field_u64("den", fps.den.to_u64())
+    w.end_object()
+}
+
+pub fn decode_clip(mut r: JsonReader) -> Clip fails { DocError } {
+    r.begin_object()?
+    let id: Option<str> = .None
+    let name: Option<str> = .None
+    let media_id: Option<str> = .None
+    let timeline_in: Option<zonda.time.Ticks> = .None
+    let duration: Option<zonda.time.Ticks> = .None
+    let source_in: Option<zonda.time.Ticks> = .None
+    let playback_rate: Option<zonda.time.Rational> = .None
+    let opacity: Option<f32> = .None
+    let transform: Option<Transform2D> = .None
+    let first = true
+    while r.next_key(first)? is .Some(key) {
+        first = false
+        match key {
+            "id" => {
+                if id is .Some(_) { fail malformed(.Data, "duplicate field `id`") }
+                id = .Some(r.read_str()?)
+            },
+            "name" => {
+                if name is .Some(_) { fail malformed(.Data, "duplicate field `name`") }
+                name = .Some(r.read_str()?)
+            },
+            "media_id" => {
+                if media_id is .Some(_) { fail malformed(.Data, "duplicate field `media_id`") }
+                media_id = .Some(r.read_str()?)
+            },
+            "timeline_in" => {
+                if timeline_in is .Some(_) { fail malformed(.Data, "duplicate field `timeline_in`") }
+                timeline_in = .Some(zonda.time.Ticks.new(r.read_i64()?))
+            },
+            "duration" => {
+                if duration is .Some(_) { fail malformed(.Data, "duplicate field `duration`") }
+                duration = .Some(zonda.time.Ticks.new(r.read_i64()?))
+            },
+            "source_in" => {
+                if source_in is .Some(_) { fail malformed(.Data, "duplicate field `source_in`") }
+                source_in = .Some(zonda.time.Ticks.new(r.read_i64()?))
+            },
+            "playback_rate" => {
+                if playback_rate is .Some(_) { fail malformed(.Data, "duplicate field `playback_rate`") }
+                playback_rate = .Some(decode_rational(mut r)?)
+            },
+            "opacity" => {
+                if opacity is .Some(_) { fail malformed(.Data, "duplicate field `opacity`") }
+                opacity = .Some(r.read_f32()?)
+            },
+            "transform" => {
+                if transform is .Some(_) { fail malformed(.Data, "duplicate field `transform`") }
+                transform = .Some(decode_transform2d(mut r)?)
+            },
+            _ => fail malformed(.Data, "unknown field `$key`"),
+        }
+    }
+    let .Some(idv) = id else { fail malformed(.Data, "missing field `id`") }
+    let .Some(namev) = name else { fail malformed(.Data, "missing field `name`") }
+    let .Some(midv) = media_id else { fail malformed(.Data, "missing field `media_id`") }
+    let .Some(tiv) = timeline_in else { fail malformed(.Data, "missing field `timeline_in`") }
+    let .Some(durv) = duration else { fail malformed(.Data, "missing field `duration`") }
+    let .Some(siv) = source_in else { fail malformed(.Data, "missing field `source_in`") }
+    let .Some(prv) = playback_rate else { fail malformed(.Data, "missing field `playback_rate`") }
+    let .Some(opv) = opacity else { fail malformed(.Data, "missing field `opacity`") }
+    let .Some(trv) = transform else { fail malformed(.Data, "missing field `transform`") }
+    Clip {
+        id: move idv,
+        name: move namev,
+        media_id: move midv,
+        timeline_in: tiv,
+        duration: durv,
+        source_in: siv,
+        playback_rate: prv,
+        opacity: opv,
+        transform: trv,
+    }
+}
+
+pub fn write_clip(c: Clip, mut w: std.json.Writer) {
+    w.begin_object()
+    w.field_str("id", c.id)
+    w.field_str("name", c.name)
+    w.field_str("media_id", c.media_id)
+    w.field_i64("timeline_in", c.timeline_in.as_i64())
+    w.field_i64("duration", c.duration.as_i64())
+    w.field_i64("source_in", c.source_in.as_i64())
+    w.key("playback_rate")
+    write_rational(c.playback_rate, mut w)
+    w.field_f32("opacity", c.opacity)
+    w.key("transform")
+    write_transform2d(c.transform, mut w)
+    w.end_object()
+}
+
+pub fn decode_track(mut r: JsonReader) -> Track fails { DocError } {
+    r.begin_object()?
+    let id: Option<str> = .None
+    let name: Option<str> = .None
+    let kind: Option<TrackKind> = .None
+    let visible: Option<bool> = .None
+    let clips: Option<Vec<Clip>> = .None
+    let first = true
+    while r.next_key(first)? is .Some(key) {
+        first = false
+        match key {
+            "id" => {
+                if id is .Some(_) { fail malformed(.Data, "duplicate field `id`") }
+                id = .Some(r.read_str()?)
+            },
+            "name" => {
+                if name is .Some(_) { fail malformed(.Data, "duplicate field `name`") }
+                name = .Some(r.read_str()?)
+            },
+            "kind" => {
+                if kind is .Some(_) { fail malformed(.Data, "duplicate field `kind`") }
+                kind = .Some(parse_track_kind(r.read_str()?)?)
+            },
+            "visible" => {
+                if visible is .Some(_) { fail malformed(.Data, "duplicate field `visible`") }
+                visible = .Some(r.read_bool()?)
+            },
+            "clips" => {
+                if clips is .Some(_) { fail malformed(.Data, "duplicate field `clips`") }
+                r.begin_array()?
+                let list: Vec<Clip> = []
+                let first_c = true
+                while r.next_elem(first_c)? {
+                    first_c = false
+                    list.push(decode_clip(mut r)?)
+                }
+                clips = .Some(move list)
+            },
+            _ => fail malformed(.Data, "unknown field `$key`"),
+        }
+    }
+    let .Some(idv) = id else { fail malformed(.Data, "missing field `id`") }
+    let .Some(namev) = name else { fail malformed(.Data, "missing field `name`") }
+    let .Some(kindv) = kind else { fail malformed(.Data, "missing field `kind`") }
+    let .Some(visv) = visible else { fail malformed(.Data, "missing field `visible`") }
+    let .Some(clipsv) = clips else { fail malformed(.Data, "missing field `clips`") }
+    Track { id: move idv, name: move namev, kind: kindv, visible: visv, clips: move clipsv }
+}
+
+pub fn write_track(t: Track, mut w: std.json.Writer) {
+    w.begin_object()
+    w.field_str("id", t.id)
+    w.field_str("name", t.name)
+    w.field_str("kind", t.kind.as_str())
+    w.field_bool("visible", t.visible)
+    w.key("clips")
+    w.begin_array()
+    for clip in t.clips { write_clip(clip, mut w) }
+    w.end_array()
+    w.end_object()
+}
+
+pub fn decode_timeline(mut r: JsonReader) -> Timeline fails { DocError } {
+    r.begin_object()?
+    let width: Option<u32> = .None
+    let height: Option<u32> = .None
+    let background: Option<ColorRgba> = .None
+    let frame_rate: Option<zonda.time.FrameRate> = .None
+    let duration: Option<zonda.time.Ticks> = .None
+    let tracks: Option<Vec<Track>> = .None
+    let first = true
+    while r.next_key(first)? is .Some(key) {
+        first = false
+        match key {
+            "width" => {
+                if width is .Some(_) { fail malformed(.Data, "duplicate field `width`") }
+                width = .Some(r.read_u32()?)
+            },
+            "height" => {
+                if height is .Some(_) { fail malformed(.Data, "duplicate field `height`") }
+                height = .Some(r.read_u32()?)
+            },
+            "background" => {
+                if background is .Some(_) { fail malformed(.Data, "duplicate field `background`") }
+                background = .Some(decode_color_rgba(mut r)?)
+            },
+            "frame_rate" => {
+                if frame_rate is .Some(_) { fail malformed(.Data, "duplicate field `frame_rate`") }
+                frame_rate = .Some(decode_frame_rate(mut r)?)
+            },
+            "duration" => {
+                if duration is .Some(_) { fail malformed(.Data, "duplicate field `duration`") }
+                duration = .Some(zonda.time.Ticks.new(r.read_i64()?))
+            },
+            "tracks" => {
+                if tracks is .Some(_) { fail malformed(.Data, "duplicate field `tracks`") }
+                r.begin_array()?
+                let list: Vec<Track> = []
+                let first_t = true
+                while r.next_elem(first_t)? {
+                    first_t = false
+                    list.push(decode_track(mut r)?)
+                }
+                tracks = .Some(move list)
+            },
+            _ => fail malformed(.Data, "unknown field `$key`"),
+        }
+    }
+    let .Some(wv) = width else { fail malformed(.Data, "missing field `width`") }
+    let .Some(hv) = height else { fail malformed(.Data, "missing field `height`") }
+    let .Some(bgv) = background else { fail malformed(.Data, "missing field `background`") }
+    let .Some(fpsv) = frame_rate else { fail malformed(.Data, "missing field `frame_rate`") }
+    let .Some(durv) = duration else { fail malformed(.Data, "missing field `duration`") }
+    let .Some(tracksv) = tracks else { fail malformed(.Data, "missing field `tracks`") }
+    Timeline {
+        width: wv,
+        height: hv,
+        background: bgv,
+        frame_rate: fpsv,
+        duration: durv,
+        tracks: move tracksv,
+    }
+}
+
+pub fn write_timeline(tl: Timeline, mut w: std.json.Writer) {
+    w.begin_object()
+    w.field_u64("width", tl.width.to_u64())
+    w.field_u64("height", tl.height.to_u64())
+    w.key("background")
+    write_color_rgba(tl.background, mut w)
+    w.key("frame_rate")
+    write_frame_rate(tl.frame_rate, mut w)
+    w.field_i64("duration", tl.duration.as_i64())
+    w.key("tracks")
+    w.begin_array()
+    for track in tl.tracks { write_track(track, mut w) }
+    w.end_array()
+    w.end_object()
+}

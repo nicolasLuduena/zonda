@@ -1,0 +1,71 @@
+// Pre-decode resource bounds for untrusted JSON documents, ported from `crates/zonda-doc/src/bounds.rs`.
+namespace zonda.doc
+
+/// Default maximum byte size allowed when loading untrusted JSON documents (4 MiB).
+pub const DEFAULT_MAX_JSON_BYTES: u64 = 4 * 1024 * 1024
+
+/// Default maximum JSON container (`{` / `[`) nesting depth allowed before decoding.
+pub const DEFAULT_MAX_JSON_DEPTH: u64 = 64
+
+/// Pre-decode resource bounds enforced before parsing untrusted JSON files.
+@derive(Copy, Eq, Show)
+pub struct ParseLimits {
+    pub max_bytes: u64 = DEFAULT_MAX_JSON_BYTES
+    pub max_depth: u64 = DEFAULT_MAX_JSON_DEPTH
+}
+
+pub fn ParseLimits.default() -> ParseLimits {
+    ParseLimits { max_bytes: DEFAULT_MAX_JSON_BYTES, max_depth: DEFAULT_MAX_JSON_DEPTH }
+}
+
+/// Pure non-recursive byte scanner enforcing JSON container nesting depth without panics.
+pub fn check_json_depth(bytes: [u8], max_depth: u64) -> bool {
+    let in_string = false
+    let escaped = false
+    let depth: u64 = 0
+    for byte in bytes {
+        if in_string {
+            if escaped {
+                escaped = false
+            } else if byte == '\\' {
+                escaped = true
+            } else if byte == '"' {
+                in_string = false
+            }
+        } else if byte == '"' {
+            in_string = true
+        } else if byte == '{' || byte == '[' {
+            if depth < std.u64.MAX { depth += 1 }
+            if depth > max_depth { return false }
+        } else if byte == '}' || byte == ']' {
+            if depth > 0 { depth -= 1 }
+        }
+    }
+    true
+}
+
+/// Validates JSON container (`{` / `[`) nesting depth in a single non-recursive linear pass
+/// before deserializing, ignoring braces inside string literals.
+pub fn validate_json_depth(bytes: [u8], max_depth: u64) fails { DocError } {
+    if !check_json_depth(bytes, max_depth) {
+        fail .NestingTooDeep { max_depth }
+    }
+}
+
+test "exact max depth is accepted and one over is rejected" {
+    let ok = std.bytes.of_str("{\"a\":{\"b\":1}}")
+    validate_json_depth(ok, 2)?
+    let over = try validate_json_depth(ok, 1)
+    assert over is .Err(.NestingTooDeep { max_depth: 1 })
+}
+
+test "escaped backslash before closing quote exits string properly" {
+    let payload = std.bytes.of_str("{\"k\":\"\\\\\",\"v\":{\"a\":{\"b\":1}}}")
+    let err = try validate_json_depth(payload, 2)
+    assert err is .Err(.NestingTooDeep { max_depth: 2 })
+}
+
+test "braces inside string literals do not count toward depth" {
+    let payload = std.bytes.of_str("\"{\\[\\\"{}\"")
+    validate_json_depth(payload, 0)?
+}

@@ -1,0 +1,312 @@
+// In-memory typed `CommandBus`, atomic transactions, and deterministic Undo/Redo stacks,
+// ported from `crates/zonda-engine/src/bus.rs`.
+namespace zonda.engine
+
+/// In-memory typed Command Bus owning a `Project`, monotonic `revision: u64`,
+/// and deterministic Undo/Redo stacks.
+pub struct CommandBus {
+    project: zonda.doc.Project
+    revision: u64
+    undo_stack: Vec<HistoryEntry>
+    redo_stack: Vec<HistoryEntry>
+}
+
+/// Creates a new `CommandBus` at `revision = 0` with empty Undo/Redo stacks.
+pub fn CommandBus.new(move project: zonda.doc.Project) -> CommandBus fails { EngineError } {
+    try { project.validate()? } catch { e => fail .Doc(e) }
+    CommandBus {
+        project: move project,
+        revision: 0,
+        undo_stack: [],
+        redo_stack: [],
+    }
+}
+
+/// Reconstructs a `CommandBus` from validated state and persisted Undo/Redo stacks
+/// (used by Ticket 6's `ProjectEngine` store loader and D3 unmodelled-history tests).
+pub fn CommandBus.from_parts(
+    move project: zonda.doc.Project,
+    revision: u64,
+    move undo_stack: Vec<HistoryEntry>,
+    move redo_stack: Vec<HistoryEntry>,
+) -> CommandBus fails { EngineError } {
+    try { project.validate()? } catch { e => fail .Doc(e) }
+    if (!undo_stack.is_empty() || !redo_stack.is_empty()) && revision == 0 {
+        fail .CorruptHistory { reason: "non-empty undo/redo history cannot have revision 0" }
+    }
+    let total = try {
+        undo_stack.len().checked_add(redo_stack.len())?
+    } catch {
+        std.Overflow { .. } => std.u64.MAX,
+    }
+    if total > MAX_HISTORY_ENTRIES {
+        fail .CorruptHistory { reason: "persisted undo/redo history exceeds maximum allowed entries" }
+    }
+    for entry in undo_stack {
+        entry.validate()?
+    }
+    for entry in redo_stack {
+        entry.validate()?
+    }
+    CommandBus {
+        project: move project,
+        revision,
+        undo_stack: move undo_stack,
+        redo_stack: move redo_stack,
+    }
+}
+
+pub fn CommandBus.project(bus: CommandBus) -> zonda.doc.Project { bus.project.clone() }
+
+pub fn CommandBus.revision(bus: CommandBus) -> u64 { bus.revision }
+
+pub fn CommandBus.can_undo(bus: CommandBus) -> bool { !bus.undo_stack.is_empty() }
+
+pub fn CommandBus.can_redo(bus: CommandBus) -> bool { !bus.redo_stack.is_empty() }
+
+pub fn CommandBus.undo_len(bus: CommandBus) -> u64 { bus.undo_stack.len() }
+
+pub fn CommandBus.redo_len(bus: CommandBus) -> u64 { bus.redo_stack.len() }
+
+pub fn CommandBus.undo_stack(bus: CommandBus) -> Vec<HistoryEntry> { bus.undo_stack.clone() }
+
+pub fn CommandBus.redo_stack(bus: CommandBus) -> Vec<HistoryEntry> { bus.redo_stack.clone() }
+
+/// Drops up to `count` oldest undo entries (used by Ticket 6 when enforcing persisted history size limits).
+pub fn CommandBus.drop_oldest_undo_entries(mut bus: CommandBus, count: u64) -> u64 {
+    let to_drop = std.num.min(count, bus.undo_stack.len())
+    if to_drop > 0 {
+        bus.undo_stack = bus.undo_stack.slice(to_drop, bus.undo_stack.len())
+    }
+    to_drop
+}
+
+/// Validates and executes every `Command` in `tx` atomically.
+///
+/// On success, increments `revision` by 1, pushes one undoable step, clears the redo stack,
+/// and returns the resulting `DocumentDiff`.
+/// On any validation or execution error, leaves `project`, `revision`, and both stacks unchanged.
+pub fn CommandBus.commit(
+    mut bus: CommandBus,
+    tx: zonda.proto.Transaction,
+    timestamp: str,
+) -> zonda.proto.DocumentDiff fails { EngineError } {
+    try { tx.validate()? } catch { e => fail .Proto(e) }
+    let next_revision = try {
+        bus.revision.checked_add(1)?
+    } catch {
+        std.Overflow { .. } => fail .RevisionOverflow,
+    }
+    if zonda.doc.is_blank(timestamp) || zonda.doc.contains_nul(timestamp) {
+        fail .Doc(.InvalidField {
+            field: "updated_at",
+            reason: "timestamp cannot be empty or contain NUL bytes",
+        })
+    }
+
+    let previous_updated_at = bus.project.updated_at.clone()
+    let candidate = bus.project.clone()
+    let forward_ops: Vec<zonda.proto.DiffOp> = Vec.with_capacity(tx.commands.len())
+    let rev_inverses: Vec<zonda.proto.DiffOp> = Vec.with_capacity(tx.commands.len())
+
+    for cmd in tx.commands {
+        let (fwd, inv) = apply_command(mut candidate, cmd)?
+        forward_ops.push(move fwd)
+        rev_inverses.push(move inv)
+    }
+
+    let inverse_ops: Vec<zonda.proto.DiffOp> = Vec.with_capacity(rev_inverses.len())
+    let idx = rev_inverses.len()
+    while idx > 0 {
+        idx -= 1
+        inverse_ops.push(rev_inverses[idx].clone())
+    }
+
+    candidate.updated_at = timestamp.clone()
+    try { candidate.validate()? } catch { e => fail .Doc(e) }
+
+    let diff = zonda.proto.DocumentDiff {
+        base_revision: bus.revision,
+        revision: next_revision,
+        kind: .Commit,
+        label: tx.label.clone(),
+        ops: forward_ops.clone(),
+    }
+    try { diff.validate()? } catch { e => fail .Proto(e) }
+
+    let stored_inverse_ops: Vec<zonda.proto.DiffOp> = match derive_inverse_ops(forward_ops) {
+        .Some(derived) => if derived == inverse_ops { [] } else { move inverse_ops },
+        .None => move inverse_ops,
+    }
+
+    let entry = HistoryEntry {
+        label: tx.label.clone(),
+        forward_ops: move forward_ops,
+        inverse_ops: move stored_inverse_ops,
+        previous_updated_at: move previous_updated_at,
+        next_updated_at: timestamp.clone(),
+    }
+    entry.validate()?
+
+    bus.project = move candidate
+    bus.revision = next_revision
+    bus.undo_stack.push(move entry)
+    bus.redo_stack.clear()
+    if bus.undo_stack.len() > MAX_HISTORY_ENTRIES {
+        let overflow = bus.undo_stack.len() - MAX_HISTORY_ENTRIES
+        bus.undo_stack = bus.undo_stack.slice(overflow, bus.undo_stack.len())
+    }
+    diff
+}
+
+/// Deterministically reverts the most recent committed `Transaction` atomically.
+pub fn CommandBus.undo(mut bus: CommandBus) -> zonda.proto.DocumentDiff fails { EngineError } {
+    if bus.undo_stack.is_empty() {
+        fail .NothingToUndo
+    }
+    let entry = bus.undo_stack[bus.undo_stack.len() - 1].clone()
+    if entry.first_unmodelled_op() is .Some(op_name) {
+        fail .Unsupported {
+            reason: "cannot undo history entry `${entry.label}`: contains unmodelled operation `$op_name`",
+        }
+    }
+    let next_revision = try {
+        bus.revision.checked_add(1)?
+    } catch {
+        std.Overflow { .. } => fail .RevisionOverflow,
+    }
+
+    let inverse_ops = entry.resolved_inverse_ops()?
+    let candidate = bus.project.clone()
+    for op in inverse_ops {
+        apply_diff_op(mut candidate, op)?
+    }
+    candidate.updated_at = entry.previous_updated_at.clone()
+    try { candidate.validate()? } catch { e => fail .Doc(e) }
+
+    let diff = zonda.proto.DocumentDiff {
+        base_revision: bus.revision,
+        revision: next_revision,
+        kind: .Undo,
+        label: entry.label.clone(),
+        ops: move inverse_ops,
+    }
+    try { diff.validate()? } catch { e => fail .Proto(e) }
+
+    let popped = try { bus.undo_stack.pop()? } catch { _ => fail .NothingToUndo }
+    bus.redo_stack.push(move popped)
+    bus.project = move candidate
+    bus.revision = next_revision
+    diff
+}
+
+/// Deterministically reapplies the most recently undone `Transaction` atomically.
+pub fn CommandBus.redo(mut bus: CommandBus) -> zonda.proto.DocumentDiff fails { EngineError } {
+    if bus.redo_stack.is_empty() {
+        fail .NothingToRedo
+    }
+    let entry = bus.redo_stack[bus.redo_stack.len() - 1].clone()
+    if entry.first_unmodelled_op() is .Some(op_name) {
+        fail .Unsupported {
+            reason: "cannot redo history entry `${entry.label}`: contains unmodelled operation `$op_name`",
+        }
+    }
+    let next_revision = try {
+        bus.revision.checked_add(1)?
+    } catch {
+        std.Overflow { .. } => fail .RevisionOverflow,
+    }
+
+    let candidate = bus.project.clone()
+    for op in entry.forward_ops {
+        apply_diff_op(mut candidate, op)?
+    }
+    candidate.updated_at = entry.next_updated_at.clone()
+    try { candidate.validate()? } catch { e => fail .Doc(e) }
+
+    let diff = zonda.proto.DocumentDiff {
+        base_revision: bus.revision,
+        revision: next_revision,
+        kind: .Redo,
+        label: entry.label.clone(),
+        ops: entry.forward_ops.clone(),
+    }
+    try { diff.validate()? } catch { e => fail .Proto(e) }
+
+    let popped = try { bus.redo_stack.pop()? } catch { _ => fail .NothingToRedo }
+    bus.undo_stack.push(move popped)
+    bus.project = move candidate
+    bus.revision = next_revision
+    diff
+}
+
+priv fn apply_command(
+    mut project: zonda.doc.Project,
+    cmd: zonda.proto.Command,
+) -> (zonda.proto.DiffOp, zonda.proto.DiffOp) fails { EngineError } {
+    match cmd {
+        .SplitClip {
+            composition_id,
+            track_id,
+            clip_id,
+            split_at,
+            new_clip_id,
+            new_clip_name,
+        } => apply_split_clip(
+            mut project,
+            composition_id,
+            track_id,
+            clip_id,
+            split_at,
+            new_clip_id,
+            new_clip_name,
+        )?,
+    }
+}
+
+priv fn apply_diff_op(
+    mut project: zonda.doc.Project,
+    op: zonda.proto.DiffOp,
+) fails { EngineError } {
+    match op {
+        .ClipSplit {
+            composition_id,
+            track_id,
+            clip_id,
+            clip_index,
+            old_duration,
+            left_duration,
+            right_clip,
+        } => replay_clip_split(
+            mut project,
+            composition_id,
+            track_id,
+            clip_id,
+            clip_index,
+            old_duration,
+            left_duration,
+            right_clip,
+        )?,
+        .ClipSplitReverted {
+            composition_id,
+            track_id,
+            clip_id,
+            clip_index,
+            left_duration,
+            restored_duration,
+            right_clip_id,
+        } => replay_clip_split_reverted(
+            mut project,
+            composition_id,
+            track_id,
+            clip_id,
+            clip_index,
+            left_duration,
+            restored_duration,
+            right_clip_id,
+        )?,
+        .Raw { op: op_name, .. } => fail .Unsupported {
+            reason: "cannot replay unmodelled operation `$op_name`",
+        },
+    }
+}
