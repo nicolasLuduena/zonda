@@ -5,6 +5,7 @@
 #include <sys/resource.h>
 #include <sys/socket.h>
 #include <sys/wait.h>
+#include <unistd.h>
 #include <webgpu/webgpu.h>
 
 #define W 64u
@@ -185,6 +186,67 @@ static bool device_lost_before_present(void) {
     return true;
 }
 
+// Calls made after the host already knows the device is gone answer 0 and print nothing.
+static bool quiet_after_lost(void) {
+    Win w = open_offscreen();
+    WGPUTexture t = red(w);
+    CHECK(show(w, t));
+    wgpuDeviceDestroy(w.device);
+    CHECK(!present(w));
+    FILE *log = tmpfile();
+    CHECK(log);
+    fflush(stderr);
+    int saved = dup(fileno(stderr));
+    CHECK(saved >= 0);
+    CHECK(dup2(fileno(log), fileno(stderr)) >= 0);
+    bool all_zero = true;
+    for (int i = 0; i < 4; i++) {
+        all_zero &= !upload(w, 4, 4, 0, 255, 0);
+        all_zero &= !upload_yuv(w, 16, 16);
+        all_zero &= !show(w, t);
+        void *d, *q;
+        all_zero &= blood_linux_lend_gpu(w.host, &d, &q) == 0;
+    }
+    fflush(stderr);
+    dup2(saved, fileno(stderr));
+    close(saved);
+    fseek(log, 0, SEEK_END);
+    long printed = ftell(log);
+    fclose(log);
+    CHECK(all_zero);
+    CHECK(printed == 0);
+    return true;
+}
+
+// NULL arguments answer 0 instead of ending the program.
+static bool null_arguments(void) {
+    UiGpu *g = ui_gpu_create(NULL, W, H, 1.0f);
+    CHECK(g);
+    void *d = NULL, *q = NULL;
+    CHECK(ui_gpu_lend(g, &d, &q) != 0);
+    CHECK(d && q);
+    CHECK(ui_gpu_lend(g, NULL, &q) == 0);
+    CHECK(ui_gpu_lend(g, &d, NULL) == 0);
+    CHECK(ui_gpu_lend(NULL, &d, &q) == 0);
+    uint8_t px[16 * 16];
+    memset(px, 128, sizeof(px));
+    const uint8_t *planes[3] = { px, px, px };
+    uint32_t strides[3] = { 16, 8, 8 };
+    CHECK(!ui_gpu_upload_external_yuv420(g, 1, NULL, strides, 16, 16));
+    CHECK(!ui_gpu_upload_external_yuv420(g, 1, planes, NULL, 16, 16));
+    WGPUTextureDescriptor td = texture_desc(WGPUTextureFormat_BGRA8Unorm);
+    WGPUTexture t = wgpuDeviceCreateTexture(d, &td);
+    CHECK(t);
+    CHECK(!ui_gpu_show_texture(NULL, 1, t));
+    CHECK(!ui_gpu_show_texture(g, 0, t));
+    CHECK(!ui_gpu_show_texture(g, UI_MAX_EXTERNAL + 1, t));
+    CHECK(!ui_gpu_show_texture(g, 1, NULL));
+    CHECK(ui_gpu_show_texture(g, 1, t));
+    wgpuTextureRelease(t);
+    ui_gpu_destroy(g);
+    return true;
+}
+
 // This process's memory, on the CPU and the GPU, in MB.
 static uint64_t memory_mb(void) {
     uint64_t kb = 0, seen[64], n = 0;
@@ -207,6 +269,39 @@ static uint64_t memory_mb(void) {
         fclose(f);
     }
     return kb / 1024;
+}
+
+// A failed YUV upload adds nothing to the hidden window's upload budget.
+static bool failed_yuv_not_staged(void) {
+    Win w = open_offscreen();
+    // Four 1920x1080 RGBA uploads are just under the 32 MB submit threshold.
+    for (int i = 0; i < 4; i++) CHECK(upload(w, 1920, 1080, 0, 255, 0));
+    wgpuDeviceDestroy(w.device);
+    uint8_t *px = malloc(1920u * 1080u);
+    CHECK(px);
+    memset(px, 128, 1920u * 1080u);
+    FILE *log = tmpfile();
+    CHECK(log);
+    fflush(stderr);
+    int saved = dup(fileno(stderr));
+    CHECK(saved >= 0);
+    CHECK(dup2(fileno(log), fileno(stderr)) >= 0);
+    const uint8_t *planes[3] = { px, px, px };
+    uint32_t strides[3] = { 1920, 960, 960 };
+    bool failed = blood_linux_upload_external_yuv420(w.host, 1, planes, strides, 1920, 1080) == 0;
+    fflush(stderr);
+    dup2(saved, fileno(stderr));
+    close(saved);
+    char text[4096];
+    fseek(log, 0, SEEK_SET);
+    size_t n = fread(text, 1, sizeof(text) - 1, log);
+    fclose(log);
+    free(px);
+    text[n] = 0;
+    CHECK(failed);
+    // If its bytes were staged, flush_uploads would test the device and say so here.
+    CHECK(strstr(text, "wgpuQueueWriteBuffer") == NULL);
+    return true;
 }
 
 // A hidden window takes uploads and never presents.
@@ -270,6 +365,9 @@ int main(void) {
         { "an image over the device's limit is refused", image_over_the_limit },
         { "a lost device answers 0 everywhere", device_lost },
         { "a lost device takes no frame", device_lost_before_present },
+        { "a lost device answers 0 without printing", quiet_after_lost },
+        { "NULL arguments answer 0", null_arguments },
+        { "a failed YUV upload is not staged", failed_yuv_not_staged },
         { "YUV uploads to an unseen window keep memory flat", unseen_yuv },
         { "RGBA uploads to an unseen window keep memory flat", unseen_rgba },
         { "frame timing works again after hiding the window", timing_after_hiding },
