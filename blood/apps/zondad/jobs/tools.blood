@@ -1,0 +1,82 @@
+/// Finds a media tool by its id where the Rust daemon does: among the built-in ones, in the
+/// configuration folder, and in the project, where a later place wins over an earlier one.
+/// `policy` says which addresses a tool behind HTTP may name.
+namespace zondad
+
+const MAX_TOOL_PLUGIN_FILES: u64 = 256
+
+pub fn find_media_tool(tool_id: str, config_dir: str, project_dir: str, policy: zonda.tools.HttpEndpointPolicy) -> Option<zonda.tools.MediaToolManifest> needs { std.sys.Fs } {
+    let found: Option<zonda.tools.MediaToolManifest> = .None
+    let whisper = zonda.tools.builtin_whisper_media_tool_manifest()
+    if whisper.id == tool_id { found = .Some(whisper) }
+    if (try zonda.tools.builtin_video_gen_starter_manifest()) is .Ok(starter) && starter.id == tool_id { found = .Some(starter) }
+    for parent in [config_dir.clone(), project_dir.clone()] {
+        for path in tool_manifest_paths(parent, parent == project_dir) {
+            let bytes = read_bounded_regular_file(path, zonda.tools.DEFAULT_MAX_PLUGIN_MANIFEST_BYTES) ?? continue
+            // A manifest for something else fails here too. Neither it nor a broken one counts.
+            let tool = zonda.tools.MediaToolManifest.from_json_bytes_with_policy(bytes, zonda.tools.PluginParseLimits.default(), policy) ?? continue
+            if tool.id == tool_id { found = .Some(tool) }
+        }
+    }
+    found
+}
+
+/// The files in `<parent>/plugins` that may describe a tool, in the order they are loaded.
+fn tool_manifest_paths(parent: str, in_project: bool) -> Vec<str> needs { std.sys.Fs } {
+    let out: Vec<str> = []
+    let root = zonda.doc.canonicalize_existing(parent) ?? return out
+    let child = try zonda.doc.verify_existing_child_within_root(root, "plugins")
+    let .Ok(.Some(plugins)) = child else { return out }
+    let names: Vec<str> = []
+    let entries = std.sys.Fs.list(plugins) ?? return out
+    for entry in entries {
+        if names.len() == MAX_TOOL_PLUGIN_FILES * 4 { break }
+        names.push(entry.name.clone())
+    }
+    names.sort_by { a, b => std.text.cmp(a, b) }
+    for i in 0..std.num.min<u64>(names.len(), MAX_TOOL_PLUGIN_FILES) {
+        let entry = zonda.doc.canonicalize_existing(std.path.join(plugins, names[i])) ?? continue
+        if !entry.starts_with("${plugins}/") { continue }
+        let stat = std.sys.Fs.lstat(entry) ?? continue
+        if stat.kind is .Dir {
+            if in_project && names[i] == "skills" { continue }
+            for file in ["plugin.json", zonda.tools.MEDIA_TOOL_MANIFEST_FILE_NAME] {
+                let child = try zonda.doc.verify_existing_child_within_root(entry, file)
+                if child is .Ok(.Some(path)) && path.starts_with("${plugins}/") { out.push(path) }
+            }
+        } else if std.text.ascii_lower_str(entry).ends_with(".json") { out.push(entry) }
+    }
+    out
+}
+
+/// The configuration folder last used with each project. The Rust daemon remembers it when it
+/// loads plugins, and a job that names no folder uses it.
+pub struct PluginFolders { priv seen: Vec<(str, str)> = [] }
+
+const MAX_PLUGIN_FOLDERS: u64 = 64
+
+pub fn PluginFolders.remember(mut f: PluginFolders, project_dir: str, config_dir: str) {
+    let rest: Vec<(str, str)> = []
+    for (project, dir) in f.seen { if project != project_dir { rest.push((project.clone(), dir.clone())) } }
+    if rest.len() == MAX_PLUGIN_FOLDERS { let _ = rest.remove(0) ?? return }
+    rest.push((project_dir.clone(), config_dir.clone()))
+    f.seen = rest
+}
+
+/// The newest folder used with `project_dir`, which really is `real`, or `None`.
+pub fn PluginFolders.find(f: PluginFolders, project_dir: str, real: str) -> Option<str> needs { std.sys.Fs } {
+    let i = f.seen.len()
+    while i > 0 {
+        i -= 1
+        let (project, dir) = f.seen[i]
+        if project == project_dir || project == real || (std.sys.Fs.resolve(project) ?? "") == real { return .Some(dir.clone()) }
+    }
+    .None
+}
+
+/// The policy for tools behind HTTP: only public HTTPS addresses, unless the replay tests set
+/// `ZT_LOOPBACK=1` to reach their own servers on this computer. The Rust daemon they run against
+/// reads the same variable.
+pub fn endpoint_policy() -> zonda.tools.HttpEndpointPolicy needs { std.sys.Env } {
+    if variable("ZT_LOOPBACK") == .Some("1") { zonda.tools.HttpEndpointPolicy.allow_loopback_for_tests() } else { zonda.tools.HttpEndpointPolicy.strict() }
+}

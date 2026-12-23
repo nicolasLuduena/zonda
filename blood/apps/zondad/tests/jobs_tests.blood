@@ -1,0 +1,341 @@
+// Jobs from request to record, with a stand-in for the Rust daemon where one is needed.
+namespace zondad
+
+fn job_tool(kind: zonda.tools.MediaToolKind, binary: str, args: Vec<str>) -> zonda.tools.MediaToolManifest {
+    let env: Map<str, str> = Map.new()
+    env.insert("JOB_KEY", "$${secret:JOB_KEY}")
+    zonda.tools.MediaToolManifest {
+        schema_version: zonda.tools.PLUGIN_MANIFEST_SCHEMA_VERSION, id: "test.image", name: "Test", version: "1.0.0", description: .None, kind,
+        binary: "", args_template: [], timeout_ms: zonda.tools.DEFAULT_MEDIA_TOOL_TIMEOUT_MS, max_output_bytes: zonda.tools.DEFAULT_MEDIA_TOOL_MAX_OUTPUT_BYTES,
+        output_format: .BinaryArtifact, default_model_path: .None,
+        backend: .Some(.Subprocess(zonda.tools.SubprocessBackendConfig { binary: binary.clone(), args_template: args.clone(), env, timeout_ms: 20_000, max_output_bytes: 100_000, output_extension: .Some("png") })),
+    }
+}
+
+fn there<T>(move value: Option<T>) -> T fails { std.Malformed } { match move value { .Some(v) => v, .None => fail std.Malformed { at: 0 } } }
+
+fn job_spec(project: str) -> MediaJobSpec {
+    MediaJobSpec { project_dir: project.clone(), config_dir: "/c", tool: job_tool(.ImageGen, PYTHON, ["{output_path}"]), params: Map.new() }
+}
+
+fn add_job(mut s: JobStore, project: str, now: str) -> MediaJobRecord fails { JobError } {
+    let spec = job_spec(project)
+    s.add(mut spec, now)?
+}
+
+test "only so many jobs run at once, and a cancelled one counts until its worker lets go" {
+    let s = JobStore.new()
+    assert !s.used()
+    let numbers: Vec<u64> = []
+    for i in 0..MAX_ACTIVE_MEDIA_JOBS {
+        let spec = job_spec("/p${i}")
+        let _ = s.add(mut spec, "t0")?
+        assert spec.slot == i
+        numbers.push(spec.number)
+    }
+    assert (try add_job(mut s, "/q", "t0")) is .Err(JobError { status: 409, .. })
+    let c = there(s.cancel("/p3", "media-job-local-4", "t1"))?
+    assert c.cancelled && c.changed && c.slot == 3 && c.number == 4
+    assert (try add_job(mut s, "/q", "t1")).is_err()
+    // The record already said it ended, so its end is no news.
+    assert s.finish(numbers[3], .Cancelled, "t2") is .None
+    assert add_job(mut s, "/q", "t3")?.job_id == "media-job-local-9"
+    assert s.occupied().len() == MAX_ACTIVE_MEDIA_JOBS
+}
+
+test "progress only grows, and nothing changes a job that ended" {
+    let s = JobStore.new()
+    let job = add_job(mut s, "/p", "t0")?
+    assert job.state == .Queued
+    assert there(s.progress(1, 0.5f32, "t1"))?.state == .Running { progress: 0.5f32 }
+    assert s.progress(1, 0.25f32, "t2") is .None
+    assert there(s.progress(1, 7.0f32, "t3"))?.state == .Running { progress: 1.0f32 }
+    let c = there(s.cancel("/p", job.job_id, "t4"))?
+    assert c.cancelled && !c.changed && c.record.state is .Running { .. }
+    let done = there(s.finish(1, .Succeeded { asset_id: "a", relative_path: "assets/a" }, "t5"))?
+    assert done.updated_at == "t5" && done.created_at == "t0"
+    assert s.finish(1, .Cancelled, "t6") is .None
+    assert s.progress(1, 1.0f32, "t6") is .None
+    let late = there(s.cancel("/p", job.job_id, "t7"))?
+    assert !late.cancelled && late.record == done
+    // Another project's job is nobody's here.
+    assert s.cancel("/other", job.job_id, "t8") is .None
+    assert s.get("/other", job.job_id) is .None
+}
+
+test "old jobs and projects are forgotten, running ones are not" {
+    let s = JobStore.new()
+    let running = add_job(mut s, "/p", "t")?
+    for n in 0..MAX_TRACKED_JOBS_PER_PROJECT + 5 {
+        let _ = add_job(mut s, "/p", "t")?
+        let _ = s.finish(n + 2, .Cancelled, "t")
+    }
+    let list = s.list("/p")
+    assert list.len() == MAX_TRACKED_JOBS_PER_PROJECT
+    assert list[list.len() - 1] == running
+    for n in 0..MAX_TRACKED_JOB_PROJECTS + 5 {
+        let spec = job_spec("/many/${n}")
+        let _ = s.add(mut spec, "t${n + 100}")?
+        let _ = s.finish(spec.number, .Cancelled, "t${n + 100}")
+    }
+    assert s.list("/p").len() == MAX_TRACKED_JOBS_PER_PROJECT
+    assert s.list("/many/0").is_empty()
+    assert s.list("/many/${MAX_TRACKED_JOB_PROJECTS + 4}").len() == 1
+    assert s.projects.len() == MAX_TRACKED_JOB_PROJECTS
+}
+
+test "bodies are taken as strictly as the Rust daemon does" {
+    let r = decode_job_start(b"{\"project_dir\":\"/p\",\"tool_id\":\"t\",\"params\":{\"n\":1.50,\"list\":[1]},\"config_dir\":null,\"media_id\":\"m\"}")?
+    assert r.project_dir == "/p" && r.tool_id == "t" && r.config_dir is .None && r.media_id == .Some("m") && r.params.len() == 2
+    for bad in [
+        "", "[]", "{}", "{\"project_dir\":\"/p\"}", "{\"project_dir\":\"/p\",\"tool_id\":\"t\",\"extra\":1}",
+        "{\"project_dir\":\"/p\",\"tool_id\":\"t\",\"tool_id\":\"u\"}", "{\"project_dir\":\"/p\",\"tool_id\":\"t\",\"params\":[]}",
+        "{\"project_dir\":1,\"tool_id\":\"t\"}", "{\"project_dir\":\"/p\",\"tool_id\":\"t\"} x",
+    ] { assert (try decode_job_start(std.bytes.of_str(bad))).is_err() }
+    let deep = "{\"project_dir\":\"/p\",\"tool_id\":\"t\",\"params\":{\"a\":${std.text.repeat("[", 80)}${std.text.repeat("]", 80)}}}"
+    assert (try decode_job_start(std.bytes.of_str(deep))).is_err()
+    assert decode_job_ref(b"{\"project_dir\":\"/p\",\"job_id\":\"j\"}", true)? == ("/p", "j")
+    assert (try decode_job_ref(b"{\"project_dir\":\"/p\"}", true)).is_err()
+    assert (try decode_job_ref(b"{\"project_dir\":\"/p\",\"job_id\":\"j\"}", false)).is_err()
+}
+
+fn text_params(entries: Vec<(str, str)>) -> Map<str, std.json.Value> {
+    let out: Map<str, std.json.Value> = Map.new()
+    for (k, v) in entries { out.insert(k.clone(), std.json.Value.Str { value: v.clone() }) }
+    out
+}
+
+test "a caller cannot choose the daemon's own paths" {
+    let tool = job_tool(.ImageGen, PYTHON, ["{output_path}"])
+    let policy = zonda.tools.HttpEndpointPolicy.strict()
+    validate_generic_start(tool, text_params([("prompt", "x")]), policy)?
+    for key in ["output_path", "OUTPUT_PATH", "output_prefix", "input_path", "media_path", "input_image_path", "mask_path", "reference_paths", "text_file_path", "reference_image_path", "end_frame_path"] {
+        assert (try validate_generic_start(tool, text_params([(key.clone(), "/etc/passwd")]), policy)) is .Err(JobError { status: 400, .. })
+    }
+    for kind in [zonda.tools.MediaToolKind.AudioSynth, .InpaintEdit] {
+        assert (try validate_generic_start(job_tool(kind, PYTHON, ["{output_path}"]), Map.new(), policy)).is_err()
+    }
+    // A shell is never a media tool.
+    assert (try validate_generic_start(job_tool(.ImageGen, "/bin/sh", ["{output_path}"]), Map.new(), policy)).is_err()
+}
+
+test "arguments are filled in one by one and mean nothing to a shell" {
+    let paths = JobPaths { output: "/p/out.x.png" }
+    let params = text_params([("prompt", "a; rm -rf / $(x) {output_path}")])
+    assert render_job_argv(["--out={output_path}", "{output_prefix}", "{prompt}", "--seed", "{seed}", "-v", "[{nothing}]"], params, paths)?
+        == ["--out=/p/out.x.png", "/p/out.x", "a; rm -rf / $(x) {output_path}", "-v", "[]"]
+    for bad in ["$${secret:KEY}", "$${env:HOME}", "$${x}", "{open", "{input_path}", "{mask_path}", "{text_file_path}", "{reference_paths}"] {
+        assert (try render_job_argv([bad.clone()], params, paths)).is_err()
+    }
+    assert (try render_job_argv(["{prompt}"], text_params([("prompt", "a\0b")]), paths)).is_err()
+    assert (try render_job_argv(["{output_path}"], params, JobPaths { output: "/p/../q" })).is_err()
+}
+
+test "one argument and all of them together have a limit" {
+    let paths = JobPaths { output: "/o" }
+    let full = std.text.repeat("x", MAX_RENDERED_SUBPROCESS_ARG_BYTES)
+    assert render_job_argv(["{a}"], text_params([("a", full.clone())]), paths)?[0].len() == MAX_RENDERED_SUBPROCESS_ARG_BYTES
+    assert (try render_job_argv(["{a}"], text_params([("a", "${full}x")]), paths)).is_err()
+    assert (try render_job_argv(["-{a}"], text_params([("a", full.clone())]), paths)).is_err()
+    let quarter = std.text.repeat("x", MAX_RENDERED_SUBPROCESS_TOTAL_ARGV_BYTES / 4)
+    assert render_job_argv(["{a}", "{a}", "{a}", "{a}"], text_params([("a", quarter.clone())]), paths)?.len() == 4
+    assert (try render_job_argv(["{a}", "{a}", "{a}", "{a}", "x"], text_params([("a", quarter.clone())]), paths)).is_err()
+}
+
+test "what the project remembers of a job holds no secret" {
+    let params = text_params([("prompt", "say ${JOB_SECRET} twice"), ("api_key", "abc"), ("ref", "$${secret:KEY}")])
+    params.insert("nested", std.json.Value.parse("{\"token\":\"t\",\"list\":[\"${JOB_SECRET}\",1]}")?)
+    let kept = sanitize_job_params(params, [JOB_SECRET])
+    assert !kept.contains("api_key")
+    assert there(kept.lookup("ref"))? == .Str { value: "[REDACTED]" }
+    for key in kept.keys_view() {
+        let text = there(kept.lookup(key))?.encode()
+        assert !text.contains(JOB_SECRET) && !text.contains("token")
+    }
+}
+
+test "our jobs join the Rust daemon's list, newest first, and anything else passes as it came" {
+    let s = JobStore.new()
+    for at in ["2026-01-02", "2026-01-04"] { let _ = add_job(mut s, "/p", at)? }
+    let body = "{\"project_dir\":\"/p\",\"jobs\":[{\"job_id\":\"media-job-2\",\"created_at\":\"2026-01-03\"},{\"job_id\":\"media-job-1\",\"created_at\":\"2026-01-01\"}]}"
+    let merged = merged_job_list(std.bytes.of_str("HTTP/1.1 200 OK\r\nA: b\r\n\r\n${body}"), s.list("/p"))?
+    let order: Vec<str> = []
+    let jobs = std.json.Cursor.new(std.bytes.of_str(merged)).field("jobs")?
+    while jobs.next_elem()? is .Some(job) { order.push(job.str_or("job_id", "")?) }
+    assert order == ["media-job-local-2", "media-job-2", "media-job-local-1", "media-job-1"]
+    for other in ["HTTP/1.1 404 Not Found\r\n\r\n{}", "HTTP/1.1 200 OK\r\n\r\nnonsense", "HTTP/1.1 200 OK"] {
+        let tx = std.bytes.Bytes.new()
+        merge_job_lists(std.bytes.of_str(other), s.list("/p"), b"", mut tx)
+        assert std.text.from_utf8_slice(tx.view_of())? == other
+    }
+}
+
+fn held_event(after: u64, text: str) -> HeldEvent { HeldEvent { project: "/p", after, until_ms: 1_000, text: text.clone() } }
+
+test "a finished job is news only after the project's change, and later news waits behind it" {
+    let d = Feed {}
+    d.held.push(held_event(0, "running"))
+    d.held.push(held_event(7, "succeeded"))
+    d.held.push(held_event(0, "next"))
+    d.release_held(10)
+    assert d.ring.end() == 1 && d.held.len() == 2
+    d.seen.insert("/p", 6)
+    d.release_held(10)
+    assert d.ring.end() == 1
+    d.seen.insert("/p", 7)
+    d.release_held(10)
+    assert d.ring.end() == 3 && d.held.is_empty()
+    // The change may have passed before anyone listened.
+    d.held.push(held_event(9, "late"))
+    d.release_held(999)
+    assert d.ring.end() == 3
+    d.release_held(1_000)
+    assert d.ring.end() == 4
+}
+
+test "cancel flags reach the slot they are for" {
+    let cancels = std.Vec.zeroed_atomic_u64(MAX_ACTIVE_MEDIA_JOBS)
+    cancel_media_jobs(cancels, [(2, 40)])
+    assert job_is_cancelled(cancels, 2, 40)
+    assert !job_is_cancelled(cancels, 2, 41)
+    assert !job_is_cancelled(cancels, 1, 40)
+}
+
+fn plan_start(project: str, tool: str, extra: str, folders: PluginFolders) -> MediaPlan needs { std.sys.Fs } {
+    plan_media_call(MEDIA_START_PATH, std.bytes.of_str("{\"project_dir\":\"${project}\",\"tool_id\":\"${tool}\"${extra}}"), folders, .None, zonda.tools.HttpEndpointPolicy.strict())
+}
+
+test "only a tool that runs here is ours" {
+    provide { std.sys.Host } {
+        let td = std.test.TempDir.with_prefix("zondad_job_plan_")?
+        defer std.test.TempDir.close_quiet(move td)
+        let project = job_project(td.path(), "p")?
+        let config = std.path.join(td.path(), "config")
+        std.sys.Fs.make_dir_all(std.path.join(config, "plugins"))?
+        put_text(std.path.join(config, "plugins/local.json"), job_tool(.ImageGen, PYTHON, ["{output_path}"]).to_json_str())?
+        put_text(std.path.join(config, "plugins/http.json"), "{\"schema_version\":1,\"id\":\"test.http\",\"name\":\"H\",\"version\":\"1\",\"kind\":\"image_gen\",\"output_format\":\"binary_artifact\",\"backend\":{\"type\":\"http_async\",\"submit\":{\"url\":\"http://127.0.0.1:9/x\",\"method\":\"POST\"},\"result\":{\"result_url_path\":\"url\",\"output_extension\":\"png\"},\"timeout_ms\":1000,\"max_response_bytes\":1000,\"max_download_bytes\":1000}}")?
+        let folders = PluginFolders {}
+        let named = ",\"config_dir\":\"${config}\""
+        assert plan_start(project, "test.image", named, folders) is .Start(_)
+        assert plan_start(project, "test.unknown", named, folders) is .Pass_on
+        assert plan_start(project, "test.image", "", folders) is .Pass_on
+        assert plan_start(project, "test.image", "${named},\"params\":{\"output_path\":\"/x\"}", folders) is .Refuse(Reply { status: 400, .. })
+        assert plan_start(project, "test.image", "${named},\"media_id\":\"none\"", folders) is .Refuse(_)
+        // A tool that names an address on this computer exists only where the policy allows it.
+        let loopback = zonda.tools.HttpEndpointPolicy.allow_loopback_for_tests()
+        assert find_media_tool("test.http", config, project, zonda.tools.HttpEndpointPolicy.strict()) is .None
+        assert find_media_tool("test.http", config, project, loopback) is .Some(_)
+        assert plan_media_call(MEDIA_START_PATH, std.bytes.of_str("{\"project_dir\":\"${project}\",\"tool_id\":\"test.http\"${named}}"), folders, .None, loopback) is .Pass_on
+        folders.remember(project, config)
+        assert plan_start(project, "test.image", "", folders) is .Start(_)
+        assert plan_media_call(MEDIA_LIST_PATH, std.bytes.of_str("{\"project_dir\":\"${project}/../p\"}"), folders, .None, zonda.tools.HttpEndpointPolicy.strict()) is .Pass_on
+        assert plan_media_call(MEDIA_GET_PATH, std.bytes.of_str("{\"project_dir\":\"${project}\",\"job_id\":\"j\"}"), folders, .None, zonda.tools.HttpEndpointPolicy.strict()) is .Get { .. }
+    }
+}
+
+/// Answers one request like the Rust daemon and hands back what was asked.
+fn stand_in(listener: std.os.Fd, status: str, body: str) -> str needs { std.sys.Net } {
+    let conn = std.sys.Net.accept(listener) ?? return ""
+    let rx = std.bytes.Bytes.new()
+    loop {
+        let n = std.sys.Net.recv_upto(conn, mut rx, 65_536) ?? 0
+        let head = std.bytes.find(rx.view_of(), 0, rx.len(), b"\r\n\r\n")
+        if n == 0 || (head < rx.len() && rx.view_of()[rx.len() - 1] == '}') { break }
+    }
+    let _ = try std.sys.Net.send(conn, "HTTP/1.1 ${status}\r\nContent-Length: ${body.len()}\r\nConnection: close\r\n\r\n${body}")
+    let _ = try std.sys.Net.close(move conn)
+    rx.to_str() ?? ""
+}
+
+const DRAW: str = "import os,struct,sys,zlib\nc=lambda t,d: struct.pack('>I',len(d))+t+d+struct.pack('>I',zlib.crc32(t+d))\nopen(sys.argv[1],'wb').write(b'\\x89PNG\\r\\n\\x1a\\n'+c(b'IHDR',struct.pack('>IIBBBBB',2,2,8,2,0,0,0))+c(b'IDAT',zlib.compress((b'\\0'+b'\\x10\\x80\\xf0'*2)*2))+c(b'IEND',b''))\n"
+
+struct Tried { outcome: JobOutcome, asked: str, project: str, assets: u64, left: u64 }
+
+/// Runs `script` as a job of a new project, against a stand-in that answers `status` and `body`.
+fn try_job(root: str, name: str, script: str, status: str, body: str, secret: str = JOB_SECRET) -> Tried needs { std.sys.Clock, std.sys.Env, std.sys.Fs, std.sys.Net, std.sys.Poll, std.sys.Process, std.sys.Random, std.tasks.Tasks, media_import.MediaImportFfi } fails { std.sys.IoError, zonda.doc.DocError, zonda.secrets.SecretError } {
+    let project = job_project(root, name)?
+    let config = std.path.join(root, "${name}-config")
+    std.sys.Fs.create_dir_mode(config, 0o700u32)?
+    let secrets = zonda.secrets.UserSecretStore.load_from_config_dir(config)?
+    let _ = secrets.set_secret("JOB_KEY", secret)?
+    let _ = secrets.save_atomic(config)?
+    let program = std.path.join(root, "${name}.py")
+    put_text(program, script)?
+    let spec = MediaJobSpec { project_dir: project.clone(), config_dir: config, tool: job_tool(.ImageGen, PYTHON, [program, "{output_path}"]), params: text_params([("prompt", "a ${JOB_SECRET}")]) }
+    let lock = std.sync.Channel.new<()>(1)
+    defer { std.sync.Channel.release(move lock) }
+    let _ = lock.send(())
+    let listener = std.sys.Net.listen(.V4 { ip: std.sys.Ipv4Addr.LOCALHOST, port: 0 }, std.sys.ListenOptions {})?
+    defer { std.sys.Net.close(move listener) ?? () }
+    let port = std.sys.Net.local_port(listener)?
+    let expects = status != ""
+    let (outcome, asked) = scope {
+        let server = fork { if expects { stand_in(listener, status, body) } else { "" } }
+        let outcome = run_media_job(spec, RustSide { port, addr: std.sys.SocketAddr.localhost(port), token: std.text.repeat("ab", 32) }, lock, || false, |_v: f32| ())
+        (outcome, std.tasks.Task.join_ok(move server))
+    }
+    let assets = count_files(std.path.join(project, "assets"))
+    let left = count_files(std.path.join(project, ".zonda/cache/media_jobs"))
+    Tried { outcome, asked, project, assets, left }
+}
+
+fn count_files(dir: str) -> u64 needs { std.sys.Fs } {
+    let entries = std.sys.Fs.list(dir) ?? return 0
+    entries.len()
+}
+
+test "a finished job is an asset of its project, and its record tells no secret" {
+    provide { std.sys.Host, std.tasks.PoolTasks, media_import.MediaImportFfi } {
+        let td = std.test.TempDir.with_prefix("zondad_job_good_")?
+        defer std.test.TempDir.close_quiet(move td)
+        let t = try_job(td.path(), "good", DRAW, "200 OK", "{\"revision\":7}")?
+        let .Succeeded { asset_id, relative_path, revision } = t.outcome else { assert false; return }
+        assert asset_id.starts_with("gen-test-image-1-") && relative_path == "assets/${asset_id}.png" && revision == 7
+        assert std.sys.Fs.exists(std.path.join(t.project, relative_path))?
+        assert t.asked.starts_with("POST /v1/projects/tx ") && t.asked.contains("\"add_smart_media\"") && t.asked.contains(asset_id)
+        assert !t.asked.contains(JOB_SECRET) && t.asked.contains("[REDACTED]")
+        assert t.assets == 1 && t.left == 0
+    }
+}
+
+test "a refused change leaves no file, and a lost answer leaves the asset" {
+    provide { std.sys.Host, std.tasks.PoolTasks, media_import.MediaImportFfi } {
+        let td = std.test.TempDir.with_prefix("zondad_job_refused_")?
+        defer std.test.TempDir.close_quiet(move td)
+        let refused = try_job(td.path(), "refused", DRAW, "409 Conflict", "{\"error\":\"no: ${JOB_SECRET}\"}")?
+        assert refused.outcome == .Failed { reason: "no: [REDACTED]" }
+        assert refused.assets == 0 && refused.left == 0
+        // The project may hold it by now, so taking the file away could break the project.
+        let lost = try_job(td.path(), "lost", DRAW, "502 Bad Gateway", "{\"error\":\"gone\"}")?
+        assert lost.outcome == .Failed { reason: "gone" }
+        assert lost.assets == 1 && lost.left == 0
+    }
+}
+
+test "a program that misbehaves changes nothing, leaves nothing and tells nothing" {
+    provide { std.sys.Host, std.tasks.PoolTasks, media_import.MediaImportFfi } {
+        let td = std.test.TempDir.with_prefix("zondad_job_bad_")?
+        defer std.test.TempDir.close_quiet(move td)
+        put_text(std.path.join(td.path(), "target"), "private")?
+        let cases: Vec<(str, str)> = [
+            ("fails", "import os,sys\nopen(sys.argv[1],'w').write('half')\nsys.exit('bad key '+os.environ['JOB_KEY'])"),
+            ("silent", "pass"),
+            ("empty", "import sys\nopen(sys.argv[1],'w')"),
+            ("large", "import sys\nopen(sys.argv[1],'w').write('x'*100001)"),
+            ("text", "import sys\nopen(sys.argv[1],'w').write('no picture')"),
+            ("link", "import os,sys\nos.symlink('${td.path()}/target',sys.argv[1])"),
+            ("pipe", "import os,sys\nos.mkfifo(sys.argv[1])"),
+            ("folder", "import os,sys\nos.mkdir(sys.argv[1])\nopen(sys.argv[1]+'/x','w')"),
+        ]
+        let newline = try_job(td.path(), "newline", "import os,sys\nsys.exit('bad key '+os.environ['JOB_KEY'])", "", "", "${JOB_SECRET}\n")?
+        assert newline.outcome is .Failed { reason } && reason.contains("bad key [REDACTED]") && !reason.contains(JOB_SECRET)
+        for (name, script) in cases {
+            let t = try_job(td.path(), name, script, "", "")?
+            let .Failed { reason } = t.outcome else { assert false; return }
+            assert !reason.contains(JOB_SECRET) && !reason.contains("private")
+            if name == "fails" { assert reason.contains("bad key [REDACTED]") }
+            assert t.assets == 0 && t.left == 0
+        }
+        assert std.sys.Fs.read_text(std.path.join(td.path(), "target"))? == "private"
+    }
+}
