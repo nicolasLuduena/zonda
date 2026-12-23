@@ -1,0 +1,234 @@
+// How the project store reads and writes the files under `assets/transcripts/`, ported from
+// `crates/zonda-engine/src/store.rs`. A file that isn't the registered transcript is left unloaded,
+// so that a damaged one never keeps the project from opening.
+namespace zonda.engine
+
+priv fn transcript_parse_limits(limits: zonda.doc.ParseLimits) -> zonda.doc.ParseLimits {
+    zonda.doc.ParseLimits {
+        max_bytes: std.num.min(limits.max_bytes, zonda.doc.MAX_TRANSCRIPT_BYTES),
+        max_depth: limits.max_depth,
+    }
+}
+
+priv fn is_missing_file(e: zonda.doc.DocError) -> bool {
+    match e {
+        .Io { kind, .. } => kind == "NotFound",
+        _ => false,
+    }
+}
+
+/// Every registered transcript whose file is there and is an exact match.
+priv fn load_project_transcript_docs(
+    canonical_dir: str,
+    project: zonda.doc.Project,
+    engine_limits: zonda.doc.ParseLimits,
+) -> Map<str, zonda.doc.TranscriptDocument> needs { std.sys.Fs } fails { EngineError } {
+    let limits = transcript_parse_limits(engine_limits)
+    let docs: Map<str, zonda.doc.TranscriptDocument> = Map.new()
+    for id in zonda.doc.sorted_keys(project.transcripts) {
+        let .Some(asset) = project.transcripts.get_view(id) else { continue }
+        let loaded = try zonda.doc.load_transcript_asset_with_limits(canonical_dir, asset.asset_path, limits)
+        match loaded {
+            .Ok(doc) => if transcript_doc_matches_asset(doc, asset) { docs.insert(id.clone(), doc.clone()) },
+            .Err(.PathTraversal { path }) => fail .Doc(.PathTraversal { path: path.clone() }),
+            // A cut that needs this transcript reports what is wrong with the file.
+            .Err(_) => {},
+        }
+    }
+    docs
+}
+
+/// Loads the transcripts that `tx` registers or cuts, before it runs.
+priv fn preload_transcripts_for_tx(
+    project_dir: str,
+    mut staged: CommandBus,
+    tx: zonda.proto.Transaction,
+    engine_limits: zonda.doc.ParseLimits,
+) needs { std.sys.Fs } fails { EngineError } {
+    let limits = transcript_parse_limits(engine_limits)
+    let project = staged.project()
+    let loaded = staged.transcript_docs()
+    let pending: Map<str, zonda.doc.TranscriptAsset> = Map.new()
+    let must_match: Set<str> = Set.new()
+    for cmd in tx.commands.view_of() {
+        match cmd {
+            .RegisterTranscript { transcript } => {
+                if !loaded.contains(transcript.id) && !pending.contains(transcript.id) {
+                    pending.insert(transcript.id.clone(), transcript.clone())
+                }
+            },
+            .TranscriptCut { transcript_id, .. } => {
+                if loaded.contains(transcript_id) { continue }
+                let .Some(asset) = project.transcripts.lookup(transcript_id) else { continue }
+                pending.insert(transcript_id.clone(), move asset)
+                let _ = must_match.insert(transcript_id.clone())
+            },
+            _ => {},
+        }
+    }
+    for id in zonda.doc.sorted_keys(pending) {
+        let .Some(asset) = pending.get_view(id) else { continue }
+        let doc = try {
+            zonda.doc.load_transcript_asset_with_limits(project_dir, asset.asset_path, limits)?
+        } catch {
+            e => {
+                // Registering works without a file, and a cut reports `NotFound` by itself.
+                if is_missing_file(e) { continue }
+                fail .Doc(e)
+            },
+        }
+        if !transcript_doc_matches_asset(doc, asset) {
+            if !must_match.contains(id) { continue }
+            if doc.id != id { fail cut_err("loaded transcript document id does not match TranscriptAsset.id") }
+            fail cut_err("transcript document metadata diverged from registered TranscriptAsset")
+        }
+        staged.insert_loaded_transcript_doc(id, move doc)?
+    }
+}
+
+/// Loads the transcripts that a redo registers again. One that it also cuts has to match.
+priv fn preload_transcripts_for_redo(
+    project_dir: str,
+    mut staged: CommandBus,
+    forward_ops: Vec<zonda.proto.DiffOp>,
+    engine_limits: zonda.doc.ParseLimits,
+) needs { std.sys.Fs } fails { EngineError } {
+    let limits = transcript_parse_limits(engine_limits)
+    let registered: Map<str, zonda.doc.TranscriptAsset> = Map.new()
+    let cut_ids: Set<str> = Set.new()
+    for op in forward_ops.view_of() {
+        match op {
+            .TranscriptRegistered { transcript } => registered.insert(transcript.id.clone(), transcript.clone()),
+            .TranscriptCutApplied { transcript_id, .. } => {
+                let _ = cut_ids.insert(transcript_id.clone())
+            },
+            _ => {},
+        }
+    }
+    let loaded = staged.transcript_docs()
+    for id in zonda.doc.sorted_keys(registered) {
+        if loaded.contains(id) { continue }
+        let .Some(asset) = registered.get_view(id) else { continue }
+        let doc = try {
+            zonda.doc.load_transcript_asset_with_limits(project_dir, asset.asset_path, limits)?
+        } catch {
+            e => {
+                if is_missing_file(e) && !cut_ids.contains(id) { continue }
+                fail .Doc(e)
+            },
+        }
+        if !transcript_doc_matches_asset(doc, asset) {
+            if !cut_ids.contains(id) { continue }
+            fail .CorruptHistory { reason: "on-disk transcript document diverged before redo replay" }
+        }
+        staged.insert_loaded_transcript_doc(id, move doc)?
+    }
+}
+
+/// One transcript file to write, and what it held before.
+priv struct TranscriptWrite {
+    file_name: str
+    doc: zonda.doc.TranscriptDocument
+    prior_bytes: Option<Vec<u8>>
+}
+
+/// The transcript files that `staged` changes. Every check happens here, before anything is written.
+priv fn collect_transcript_writes(
+    project_dir: str,
+    prev_docs: Map<str, zonda.doc.TranscriptDocument>,
+    staged: CommandBus,
+    restores: Vec<RemovedTranscriptRestore>,
+    engine_limits: zonda.doc.ParseLimits,
+) -> Vec<TranscriptWrite> needs { std.sys.Fs } fails { EngineError } {
+    let limits = transcript_parse_limits(engine_limits)
+    let project = staged.project()
+    let next_docs = staged.transcript_docs()
+    let writes: Vec<TranscriptWrite> = []
+    let seen_files: Set<str> = Set.new()
+    for id in zonda.doc.sorted_keys(next_docs) {
+        let .Some(asset) = project.transcripts.get_view(id) else { continue }
+        let .Some(doc) = next_docs.get_view(id) else { continue }
+        if prev_docs.get_view(id) is .Some(prev) && prev == doc { continue }
+        if plan_transcript_write(project_dir, asset.asset_path, doc, limits)? is .Some(write) {
+            let _ = seen_files.insert(write.file_name.clone())
+            writes.push(write)
+        }
+    }
+    for restore in restores.view_of() {
+        if seen_files.contains(transcript_file_name(restore.asset_path)?) { continue }
+        if plan_transcript_write(project_dir, restore.asset_path, restore.doc, limits)? is .Some(write) {
+            let _ = seen_files.insert(write.file_name.clone())
+            writes.push(write)
+        }
+    }
+    writes
+}
+
+priv fn transcript_file_name(asset_path: str) -> str fails { EngineError } {
+    let normalized = try {
+        zonda.doc.validate_relative_transcript_asset_path(asset_path)?
+    } catch {
+        e => fail .Doc(e),
+    }
+    let start: u64 = 0
+    for i in 0..normalized.len() {
+        if normalized.byte(i) == '/' { start = i + 1 }
+    }
+    "${normalized[start..normalized.len()]}"
+}
+
+/// None if the file already has exactly this content.
+priv fn plan_transcript_write(
+    project_dir: str,
+    asset_path: str,
+    doc: zonda.doc.TranscriptDocument,
+    limits: zonda.doc.ParseLimits,
+) -> Option<TranscriptWrite> needs { std.sys.Fs } fails { EngineError } {
+    let file_name = transcript_file_name(asset_path)?
+    try {
+        let json = doc.to_json_pretty()?
+        if json.len() > limits.max_bytes {
+            fail zonda.doc.DocError.FileTooLarge { actual: json.len(), max: limits.max_bytes }
+        }
+        let resolved = try {
+            zonda.doc.resolve_project_asset_path(project_dir, asset_path)?
+        } catch {
+            e => {
+                if !is_missing_file(e) { fail e }
+                return .Some(TranscriptWrite { file_name: move file_name, doc: doc.clone(), prior_bytes: .None })
+            },
+        }
+        let existing = zonda.doc.read_bounded_file(resolved, limits)?
+        if existing.view_of() == std.bytes.of_str(json) { return .None }
+        .Some(TranscriptWrite { file_name: move file_name, doc: doc.clone(), prior_bytes: .Some(move existing) })
+    } catch {
+        e => fail .Doc(e),
+    }
+}
+
+/// Puts back the files in `written`, newest first. As in Rust, a new file stays where it is.
+priv fn rollback_transcript_writes(project_dir: str, written: Vec<TranscriptWrite>) needs { std.sys.Fs } {
+    let i = written.len()
+    while i > 0 {
+        i -= 1
+        if written[i].prior_bytes is .Some(prior) {
+            let _ = restore_transcript_file_quiet(project_dir, written[i].file_name, prior)
+        }
+    }
+}
+
+priv fn restore_transcript_file_quiet(dir: str, file_name: str, bytes: Vec<u8>) -> bool needs { std.sys.Fs } {
+    let res = try {
+        let .Some(assets) = zonda.doc.verify_existing_child_within_root(dir, "assets")? else { return false }
+        let .Some(transcripts) = zonda.doc.verify_existing_child_within_root(
+            assets,
+            zonda.doc.TRANSCRIPTS_DIR_NAME,
+        )? else { return false }
+        let _ = zonda.doc.write_atomic(transcripts, file_name, bytes.view_of())?
+    }
+    res.is_ok()
+}
+
+priv fn save_transcript_file(dir: str, write: TranscriptWrite) needs { std.sys.Fs } fails { zonda.doc.DocError } {
+    let _ = zonda.doc.save_transcript_asset(dir, write.doc, .Some(write.file_name.clone()))?
+}

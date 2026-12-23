@@ -1,0 +1,235 @@
+/// Core types, errors, validation helpers, and `ExportControl` progress/cancellation effect
+/// for `export`, ported from `crates/zondad/src/export.rs`, `crates/zonda-render/src/offscreen.rs`,
+/// and `crates/zonda/src/main.rs`.
+namespace export
+
+/// Maximum concurrently open FFmpeg video decoder sessions cached during a timed export.
+pub const MAX_CACHED_VIDEO_DECODERS: u64 = 16u64
+
+/// Maximum allowed byte length for an explicit export `output_name` (`crates/zondad/src/export.rs`).
+pub const MAX_OUTPUT_NAME_BYTES: u64 = 256u64
+
+/// Default JPEG quality (1..=100) for static raster exports.
+pub const DEFAULT_JPG_QUALITY: u8 = render.DEFAULT_JPG_QUALITY
+
+/// Default H.264 CRF value (0..=51) for timed MP4 exports.
+pub const DEFAULT_CRF: u8 = encode.DEFAULT_CRF
+
+/// Structured errors returned by project export operations.
+@derive(Eq, Show)
+pub enum ExportError {
+    Doc(zonda.doc.DocError)
+    Time(zonda.time.TimeError)
+    Render(render.RenderError)
+    Frame(frames.FrameError)
+    Encode(encode.EncodeError)
+    Mix(mix.MixError)
+    InvalidExportRequest { reason: str }
+    ExportCancelled
+    Io { path: str, message: str }
+}
+
+pub fn ExportError.message(err: ExportError) -> str {
+    match err {
+        .Doc(d) => d.message(),
+        .Time(t) => t.message(),
+        .Render(r) => r.message(),
+        .Frame(f) => f.message(),
+        .Encode(e) => e.message(),
+        .Mix(m) => m.message(),
+        .InvalidExportRequest { reason } => "invalid export request: ${reason}",
+        .ExportCancelled => "export was cancelled",
+        .Io { path, message } => "I/O error at ${path}: ${message}",
+    }
+}
+
+/// Returns a dotted error kind identifier matching frozen Rust variant hierarchies.
+pub fn ExportError.kind(err: ExportError) -> str {
+    match err {
+        .Doc(d) => match d {
+            .PathTraversal { .. } => "Doc.PathTraversal",
+            .InvalidField { .. } => "Doc.InvalidField",
+            .MissingReference { .. } => "Doc.MissingReference",
+            .NotADirectory { .. } => "Doc.NotADirectory",
+            .AssetTooLarge { .. } => "Doc.AssetTooLarge",
+            .Io { .. } => "Doc.Io",
+            _ => "Doc.Other",
+        },
+        .Time(_) => "Time",
+        .Render(r) => match r {
+            .PathTraversal { .. } => "Render.Doc.PathTraversal",
+            .InvalidField { .. } => "Render.Doc.InvalidField",
+            .InvalidDimensions { .. } => "Render.InvalidDimensions",
+            .DeviceLost { .. } => "Render.DeviceLost",
+            .NoAdapter => "Render.NoAdapter",
+            .UnsupportedBuiltinEffect { .. } => "Render.UnsupportedBuiltinEffect",
+            .Io { .. } => "Render.Doc.Io",
+            _ => "Render.Other",
+        },
+        .Frame(f) => match f {
+            .Doc(.PathTraversal { .. }) => "Media.Doc.PathTraversal",
+            .NoVideoStream { .. } => "Media.NoVideoStream",
+            .InvalidDimensions { .. } => "Media.InvalidDimensions",
+            .OpenFailed { .. } => "Media.OpenFailed",
+            .SeekFailed { .. } => "Media.SeekFailed",
+            .DecodeFailed { .. } => "Media.DecodeFailed",
+            _ => "Media.Frame",
+        },
+        .Encode(e) => match e {
+            .InvalidDimensions { .. } => "Media.InvalidDimensions",
+            .PathTraversal { .. } => "Media.Doc.PathTraversal",
+            .NotADirectory { .. } => "Media.Doc.NotADirectory",
+            .ExportCancelled => "Media.ExportCancelled",
+            .EncodeFailed { .. } => "Media.EncodeFailed",
+            .Io { .. } => "Media.Io",
+            _ => "Media.Encode",
+        },
+        .Mix(m) => match m {
+            .Doc(.PathTraversal { .. }) => "Media.Doc.PathTraversal",
+            .Doc(.MissingReference { .. }) => "Media.Doc.MissingReference",
+            .NoAudioStream { .. } => "Media.NoAudioStream",
+            .EncodeFailed { .. } => "Media.EncodeFailed",
+            .DecodeFailed { .. } => "Media.DecodeFailed",
+            .OpenFailed { .. } => "Media.OpenFailed",
+            _ => "Media.Mix",
+        },
+        .InvalidExportRequest { .. } => "Daemon.InvalidExportRequest",
+        .ExportCancelled => "Media.ExportCancelled",
+        .Io { .. } => "Doc.Io",
+    }
+}
+
+/// Progress reporting and cooperative cancellation hook for long-running exports.
+pub service ExportControl {
+    /// Returns `true` when the caller has requested cancellation.
+    fn is_cancelled() -> bool
+    /// Invoked after each completed page (static) or encoded frame (timed).
+    fn on_progress(current_frame: u64, total_frames: u64)
+}
+
+/// Default no-op control layer (never cancels, ignores progress updates).
+pub layer NoopExportControl(): ExportControl {
+    fn is_cancelled() -> bool { false }
+    fn on_progress(_current_frame: u64, _total_frames: u64) {}
+}
+
+/// Validates a user-supplied export `output_name`, matching `crates/zondad/src/export.rs::validate_output_name`.
+pub fn validate_output_name(raw: str) -> str fails { ExportError } {
+    if raw.trim().is_empty() {
+        fail ExportError.InvalidExportRequest { reason: "output_name cannot be empty or whitespace" }
+    }
+    if raw.len() > MAX_OUTPUT_NAME_BYTES {
+        fail ExportError.InvalidExportRequest { reason: "output_name exceeds maximum allowed byte length" }
+    }
+    if raw.contains("\\") || raw.starts_with("/") {
+        fail ExportError.InvalidExportRequest { reason: "output_name must be a safe relative path within exports/" }
+    }
+    let bytes = std.bytes.of_str(raw)
+    for b in bytes {
+        if b == 0u8 {
+            fail ExportError.InvalidExportRequest { reason: "output_name must be a safe relative path within exports/" }
+        }
+    }
+    let parts = raw.split("/")
+    for seg in parts {
+        if seg.is_empty() || seg == "." || seg == ".." || seg.starts_with(".") {
+            fail ExportError.InvalidExportRequest { reason: "output_name contains forbidden path segment" }
+        }
+    }
+    raw.clone()
+}
+
+/// Resolves the default or explicit base relative output name for a deliverable/composition export,
+/// matching `crates/zondad/src/export.rs::resolve_base_output_name`.
+pub fn resolve_base_output_name(
+    explicit: Option<str>,
+    target_id: str,
+    format: zonda.doc.ExportFormat,
+    page_count: u64,
+) -> str fails { ExportError } {
+    match explicit {
+        .Some(raw) => validate_output_name(raw)?,
+        .None => {
+            if (format is .Mp4) || (format is .Pdf) || page_count <= 1u64 {
+                "${target_id}.${format.extension()}"
+            } else {
+                target_id.clone()
+            }
+        },
+    }
+}
+
+/// Request parameters for static single-page or multi-page project export (PNG/JPG/WebP).
+pub struct StaticExportRequest {
+    pub project_dir: str
+    pub project: zonda.doc.Project
+    pub deliverable_id: Option<str> = .None
+    pub composition_id: Option<str> = .None
+    pub format: zonda.doc.ExportFormat
+    pub base_rel_out: Option<str> = .None
+    pub out_dir: Option<str> = .None
+    pub guides: Option<render.GuideOverlayConfig> = .None
+    pub effect_policy: zonda.doc.EffectPolicy = .Built_in
+    pub jpg_quality: u8 = DEFAULT_JPG_QUALITY
+}
+
+/// Completed static export summary.
+pub struct StaticExportReport {
+    pub target_id: str
+    pub format: zonda.doc.ExportFormat
+    pub output_paths: Vec<str>
+    pub page_dimensions: Vec<(u32, u32)>
+    pub progress: encode.ExportJobProgress
+    pub skipped_effects: Vec<zonda.doc.SkippedEffect>
+}
+
+/// Outcome returned by `run_static_export`.
+pub enum StaticExportOutcome {
+    Completed(StaticExportReport)
+    Cancelled { current_page: u64, total_pages: u64 }
+}
+
+/// Request parameters for rendering (or exporting as PNG) a single frame at exact tick `t`.
+pub struct FrameRenderRequest {
+    pub project_dir: str
+    pub project: zonda.doc.Project
+    pub deliverable_id: Option<str> = .None
+    pub composition_id: Option<str> = .None
+    pub time: zonda.time.Ticks = zonda.time.ZERO
+    pub guides: Option<render.GuideOverlayConfig> = .None
+    pub effect_policy: zonda.doc.EffectPolicy = .Built_in
+}
+
+/// Rendered single-frame buffer plus metadata and any skipped non-built-in effects.
+pub struct FrameRenderResult {
+    pub image: render.RgbaImageBuffer
+    pub output_path: Option<str>
+    pub skipped_effects: Vec<zonda.doc.SkippedEffect>
+}
+
+/// Request parameters for timed H.264 (+ optional AAC) MP4 export.
+pub struct TimedMp4ExportRequest {
+    pub project_dir: str
+    pub project: zonda.doc.Project
+    pub deliverable_id: Option<str> = .None
+    pub composition_id: str
+    pub output_width: u32
+    pub output_height: u32
+    pub rel_out: str
+    pub out_dir: Option<str> = .None
+    pub guides: Option<render.GuideOverlayConfig> = .None
+    pub effect_policy: zonda.doc.EffectPolicy = .Built_in
+    pub crf: u8 = DEFAULT_CRF
+}
+
+/// Completed timed MP4 export summary, wrapping `encode.Mp4EncodeReport` plus omitted effects.
+pub struct TimedMp4ExportReport {
+    pub encode_report: encode.Mp4EncodeReport
+    pub skipped_effects: Vec<zonda.doc.SkippedEffect>
+}
+
+/// Outcome returned by `run_timed_mp4_export`.
+pub enum TimedMp4ExportOutcome {
+    Completed(TimedMp4ExportReport)
+    Cancelled { current_frame: u64, total_frames: u64 }
+}

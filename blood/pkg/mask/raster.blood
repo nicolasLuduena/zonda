@@ -1,0 +1,681 @@
+// Deterministic scanline brush-capsule mask rasterizer and 8-bit grayscale PNG encoder,
+// ported from `crates/zondad/src/inpaint.rs`.
+namespace zonda.mask
+
+/// Subdirectory under `<project>/.zonda/cache/` storing temporary rasterized inpaint masks.
+pub const INPAINT_MASKS_CACHE_SUBDIR: str = "inpaint_masks"
+
+/// Canonical placeholder / provenance parameter keys for `inpaint_edit` jobs.
+pub const PARAM_MASK_PATH: str = "mask_path"
+pub const PARAM_PROMPT: str = "prompt"
+pub const PARAM_MODE: str = "mode"
+pub const PARAM_SEED: str = "seed"
+pub const PROV_SOURCE_ASSET_ID: str = "source_asset_id"
+pub const PROV_APPLY_MODE: str = "apply_mode"
+pub const PROV_MASK_KIND: str = "mask_kind"
+
+pub const CACHE_DIR_NAME: str = "cache"
+pub const MAX_IMAGE_DECODE_ALLOC_BYTES: u64 = 256 * 1024 * 1024
+
+const MASK_PNG_SIG: [u8; 8] = b"\x89PNG\r\n\x1a\n"
+
+/// Squared Euclidean distance from point `(px, py)` to line segment `AB`.
+pub fn point_to_segment_dist_sq(px: f64, py: f64, ax: f64, ay: f64, bx: f64, by: f64) -> f64 {
+    let abx = bx - ax
+    let aby = by - ay
+    let ab_len_sq = abx * abx + aby * aby
+    if ab_len_sq <= 1e-12f64 {
+        let dx = px - ax
+        let dy = py - ay
+        return dx * dx + dy * dy
+    }
+    let t_raw = ((px - ax) * abx + (py - ay) * aby) / ab_len_sq
+    let t = clamp_f64(t_raw, 0.0f64, 1.0f64)
+    let cx = ax + t * abx
+    let cy = ay + t * aby
+    let dx = px - cx
+    let dy = py - cy
+    dx * dx + dy * dy
+}
+
+priv fn min_f64(a: f64, b: f64) -> f64 {
+    if a < b { a } else { b }
+}
+
+priv fn max_f64(a: f64, b: f64) -> f64 {
+    if a > b { a } else { b }
+}
+
+priv fn clamp_f64(x: f64, lo: f64, hi: f64) -> f64 {
+    if x < lo { lo } else if x > hi { hi } else { x }
+}
+
+priv fn clamp_i64(x: i64, lo: i64, hi: i64) -> i64 {
+    if x < lo { lo } else if x > hi { hi } else { x }
+}
+
+/// Precomputed brush capsule geometry for row-by-row merged-interval scanline rasterization.
+@derive(Show)
+pub struct BrushCapsule {
+    pub ax: f64
+    pub ay: f64
+    pub bx: f64
+    pub by: f64
+    pub r: f64
+    pub r_sq: f64
+    pub abx: f64
+    pub aby: f64
+    pub ab_len_sq: f64
+    pub inv_aby: f64
+    pub slab_half_w: f64
+    pub inv_abx: f64
+    pub y_min: u32
+    pub y_max: u32
+}
+
+pub fn BrushCapsule.new(
+    start: (f64, f64),
+    end: (f64, f64),
+    radius_px: f64,
+    height: u32,
+) -> Option<BrushCapsule> {
+    if height == 0 { return .None }
+    let ax = start.0
+    let ay = start.1
+    let bx = end.0
+    let by = end.1
+    let min_y_f = std.f64.floor(min_f64(ay, by) - radius_px)
+    let max_y_f = std.f64.ceil(max_f64(ay, by) + radius_px)
+    if max_y_f < 0.0f64 || min_y_f >= height.to_f64() {
+        return .None
+    }
+    let max_h: i64 = height.to_i64() - 1i64
+    let y_min = clamp_i64(min_y_f.to_i64(), 0i64, max_h).to_u32()
+    let y_max = clamp_i64(max_y_f.to_i64(), 0i64, max_h).to_u32()
+    let abx = bx - ax
+    let aby = by - ay
+    let ab_len_sq = abx * abx + aby * aby
+    let abs_aby = std.f64.abs(aby)
+    let (inv_aby, slab_half_w) = if ab_len_sq > 1e-12f64 && abs_aby > 1e-9f64 {
+        (1.0f64 / aby, radius_px * std.f64.sqrt(ab_len_sq) / abs_aby)
+    } else {
+        (0.0f64, 0.0f64)
+    }
+    let inv_abx = if ab_len_sq > 1e-12f64 && std.f64.abs(abx) > 1e-9f64 {
+        1.0f64 / abx
+    } else {
+        0.0f64
+    }
+    .Some(BrushCapsule {
+        ax,
+        ay,
+        bx,
+        by,
+        r: radius_px,
+        r_sq: radius_px * radius_px,
+        abx,
+        aby,
+        ab_len_sq,
+        inv_aby,
+        slab_half_w,
+        inv_abx,
+        y_min,
+        y_max,
+    })
+}
+
+/// Computes the exact real `px` interval `[x_lo, x_hi]` where horizontal scanline `y = py`
+/// intersects this convex capsule `dist((px, py), segment AB) <= r`.
+pub fn BrushCapsule.row_real_x_bounds(cap: BrushCapsule, py: f64) -> Option<(f64, f64)> {
+    let lo = std.f64.INFINITY
+    let hi = std.f64.NEG_INFINITY
+
+    // 1. Endpoint disk centered at A.
+    let dy_a = py - cap.ay
+    let rem_a = cap.r_sq - dy_a * dy_a
+    if rem_a >= 0.0f64 {
+        let dx = std.f64.sqrt(rem_a)
+        lo = cap.ax - dx
+        hi = cap.ax + dx
+    }
+
+    // 2. Endpoint disk centered at B.
+    let dy_b = py - cap.by
+    let rem_b = cap.r_sq - dy_b * dy_b
+    if rem_b >= 0.0f64 {
+        let dx = std.f64.sqrt(rem_b)
+        let a = cap.bx - dx
+        let b = cap.bx + dx
+        if a < lo { lo = a }
+        if b > hi { hi = b }
+    }
+
+    // 3. Oriented slab between A and B of half-width `r`.
+    if cap.ab_len_sq > 1e-12f64 {
+        let (strip_lo, strip_hi) = if cap.inv_aby != 0.0f64 {
+            let x_center = cap.ax + dy_a * (cap.abx * cap.inv_aby)
+            (x_center - cap.slab_half_w, x_center + cap.slab_half_w)
+        } else if std.f64.abs(dy_a) <= cap.r {
+            (std.f64.NEG_INFINITY, std.f64.INFINITY)
+        } else {
+            (std.f64.INFINITY, std.f64.NEG_INFINITY)
+        }
+
+        if strip_lo <= strip_hi {
+            let l = dy_a * cap.aby
+            let (proj_lo, proj_hi) = if cap.abx > 1e-9f64 {
+                (
+                    cap.ax - l * cap.inv_abx,
+                    cap.ax + (cap.ab_len_sq - l) * cap.inv_abx,
+                )
+            } else if cap.abx < -1e-9f64 {
+                (
+                    cap.ax + (cap.ab_len_sq - l) * cap.inv_abx,
+                    cap.ax - l * cap.inv_abx,
+                )
+            } else if l >= 0.0f64 && l <= cap.ab_len_sq {
+                (std.f64.NEG_INFINITY, std.f64.INFINITY)
+            } else {
+                (std.f64.INFINITY, std.f64.NEG_INFINITY)
+            }
+
+            let slab_lo = max_f64(strip_lo, proj_lo)
+            let slab_hi = min_f64(strip_hi, proj_hi)
+            if slab_lo <= slab_hi {
+                if slab_lo < lo { lo = slab_lo }
+                if slab_hi > hi { hi = slab_hi }
+            }
+        }
+    }
+
+    if lo <= hi && is_finite_f64(lo) && is_finite_f64(hi) {
+        .Some((lo, hi))
+    } else {
+        .None
+    }
+}
+
+/// Computes the exact inclusive integer pixel span `(x_start, x_end)` covered by this capsule
+/// on row `y` (bit-for-bit identical to `point_to_segment_dist_sq(x + 0.5, y + 0.5, ...) <= r_sq`).
+pub fn BrushCapsule.row_pixel_span(cap: BrushCapsule, py: f64, width: u32) -> Option<(u32, u32)> {
+    if width == 0 { return .None }
+    let .Some((x_lo, x_hi)) = cap.row_real_x_bounds(py) else { return .None }
+    let max_x: i64 = width.to_i64() - 1i64
+    let lo_f = std.f64.ceil(x_lo - 0.5f64)
+    let hi_f = std.f64.floor(x_hi - 0.5f64)
+    if hi_f < -1.0f64 || lo_f > width.to_f64() {
+        return .None
+    }
+    let x0 = clamp_i64(lo_f.to_i64(), 0i64, max_x).to_u32()
+    let x1 = clamp_i64(hi_f.to_i64(), 0i64, max_x).to_u32()
+
+    // Refine boundary pixels by at most 1 pixel for exact floating-point parity.
+    while x0 > 0
+        && point_to_segment_dist_sq(
+            (x0 - 1u32).to_f64() + 0.5f64,
+            py,
+            cap.ax,
+            cap.ay,
+            cap.bx,
+            cap.by,
+        ) <= cap.r_sq
+    {
+        x0 -= 1u32
+    }
+    while x0 <= x1
+        && point_to_segment_dist_sq(
+            x0.to_f64() + 0.5f64,
+            py,
+            cap.ax,
+            cap.ay,
+            cap.bx,
+            cap.by,
+        ) > cap.r_sq
+    {
+        x0 += 1u32
+    }
+    if x0 > x1 {
+        return .None
+    }
+    while x1 + 1u32 < width
+        && point_to_segment_dist_sq(
+            (x1 + 1u32).to_f64() + 0.5f64,
+            py,
+            cap.ax,
+            cap.ay,
+            cap.bx,
+            cap.by,
+        ) <= cap.r_sq
+    {
+        x1 += 1u32
+    }
+    while x1 >= x0
+        && point_to_segment_dist_sq(
+            x1.to_f64() + 0.5f64,
+            py,
+            cap.ax,
+            cap.ay,
+            cap.bx,
+            cap.by,
+        ) > cap.r_sq
+    {
+        if x1 == 0u32 {
+            return .None
+        }
+        x1 -= 1u32
+    }
+    if x0 <= x1 { .Some((x0, x1)) } else { .None }
+}
+
+priv fn fill_span_255(mut pixels: Vec<u8>, start: u64, end: u64) {
+    let n = pixels.len()
+    if start >= end || end > n { return }
+    let sl = pixels.items.slice_mut(start, end)
+    let len = sl.len()
+    let i: u64 = 0
+    while i < len {
+        sl[i] = 255u8
+        i += 1
+    }
+}
+
+priv fn alloc_zero_pixels(count: u64) -> Vec<u8> {
+    let out = Vec.with_capacity_u8(count)
+    let _ = out.write_zeroed_u8(count, { mut _dst: [u8] => count })
+    out
+}
+
+/// Rasterizes a deduplicated set of `BrushCapsule`s using a row-by-row merged-interval scanline
+/// sweep so every pixel is written at most once (`O(pixels + segments * rows_hit)`).
+pub fn rasterize_capsules_scanline(
+    mut pixels: Vec<u8>,
+    width: u32,
+    height: u32,
+    move capsules: Vec<BrushCapsule>,
+    is_cancelled: () -> bool,
+) fails { MaskError } {
+    if capsules.is_empty() { return }
+    capsules.sort_by({ a, b => a.y_min.cmp(b.y_min) })
+
+    let w_u64 = width.to_u64()
+    let max_x = width.saturating_sub(1u32)
+    let cap_len = capsules.len()
+    let init_cap = if cap_len < 256 { cap_len } else { 256 }
+    let active: Vec<u64> = Vec.with_capacity(init_cap)
+    let spans: Vec<(u32, u32)> = Vec.with_capacity(init_cap)
+    let next_idx: u64 = 0
+
+    let y: u32 = 0
+    while y < height {
+        if (y & 0xFu32) == 0u32 && is_cancelled() {
+            fail .MediaJobCancelled
+        }
+        while next_idx < cap_len {
+            if capsules[next_idx].y_min <= y {
+                active.push(next_idx)
+                next_idx += 1
+            } else {
+                break
+            }
+        }
+        // In-place retain `capsules[idx].y_max >= y`.
+        let write_pos: u64 = 0
+        let read_pos: u64 = 0
+        let active_len = active.len()
+        while read_pos < active_len {
+            let idx = active[read_pos]
+            if capsules[idx].y_max >= y {
+                active[write_pos] = idx
+                write_pos += 1
+            }
+            read_pos += 1
+        }
+        while active.len() > write_pos {
+            let popped = try active.pop()
+            match popped {
+                .Ok(_) => {},
+                .Err(_) => break,
+            }
+        }
+
+        if active.is_empty() {
+            y += 1
+            continue
+        }
+
+        let py = y.to_f64() + 0.5f64
+        let row_offset = y.to_u64().saturating_mul(w_u64)
+        spans.clear()
+        let full_row = false
+        let ai: u64 = 0
+        let alen = active.len()
+        while ai < alen {
+            let idx = active[ai]
+            ai += 1
+            let .Some((s, e)) = capsules[idx].row_pixel_span(py, width) else { continue }
+            if s == 0u32 && e == max_x {
+                full_row = true
+                break
+            }
+            if !spans.is_empty() {
+                let last_idx = spans.len() - 1
+                let (last_s, last_e) = spans[last_idx]
+                if s <= last_e.saturating_add(1u32) && e.saturating_add(1u32) >= last_s {
+                    let ns = if s < last_s { s } else { last_s }
+                    let ne = if e > last_e { e } else { last_e }
+                    spans[last_idx] = (ns, ne)
+                    if ns == 0u32 && ne == max_x {
+                        full_row = true
+                        break
+                    }
+                    continue
+                }
+            }
+            spans.push((s, e))
+        }
+
+        if full_row {
+            fill_span_255(mut pixels, row_offset, row_offset.saturating_add(w_u64))
+            y += 1
+            continue
+        }
+        if spans.is_empty() {
+            y += 1
+            continue
+        }
+        if spans.len() > 1 {
+            spans.sort_by({ a, b => a.0.cmp(b.0) })
+        }
+        let cur_s = spans[0].0
+        let cur_e = spans[0].1
+        let si: u64 = 1
+        let slen = spans.len()
+        while si < slen {
+            let (s, e) = spans[si]
+            si += 1
+            if s <= cur_e.saturating_add(1u32) {
+                if e > cur_e { cur_e = e }
+            } else {
+                let start = row_offset.saturating_add(cur_s.to_u64())
+                let end = row_offset.saturating_add(cur_e.to_u64()).saturating_add(1)
+                fill_span_255(mut pixels, start, end)
+                cur_s = s
+                cur_e = e
+            }
+        }
+        let start = row_offset.saturating_add(cur_s.to_u64())
+        let end = row_offset.saturating_add(cur_e.to_u64()).saturating_add(1)
+        fill_span_255(mut pixels, start, end)
+        y += 1
+    }
+}
+
+priv fn push_be32(mut out: Vec<u8>, value: u32) {
+    out.push((value >> 24).to_u8())
+    out.push((value >> 16).to_u8())
+    out.push((value >> 8).to_u8())
+    out.push(value.to_u8())
+}
+
+/// Deterministically encodes an 8-bit grayscale (`ColorType::L8`) pixel buffer into PNG bytes.
+pub fn encode_grayscale_png_deterministic(
+    width: u32,
+    height: u32,
+    pixels: [u8],
+) -> Vec<u8> fails { MaskError } {
+    if width == 0 || height == 0 {
+        fail .Transport { reason: "failed to encode grayscale inpaint mask PNG: dimensions must be non-zero" }
+    }
+    let w_u64 = width.to_u64()
+    let h_u64 = height.to_u64()
+    let expected = w_u64.saturating_mul(h_u64)
+    if pixels.len() != expected {
+        fail .Transport {
+            reason: "failed to encode grayscale inpaint mask PNG: pixel buffer length ${pixels.len()} != $expected",
+        }
+    }
+    let raw: Vec<u8> = Vec.with_capacity_u8((w_u64 + 1) * h_u64)
+    let y: u64 = 0
+    while y < h_u64 {
+        raw.push(0u8)
+        let start = y * w_u64
+        raw.push_bytes(pixels[start..start + w_u64])
+        y += 1
+    }
+    let compressed = std.compress.deflate.deflate_zlib(raw.view_of())
+    if compressed.len() > 0xFFFF_FFFFu64 {
+        fail .Transport { reason: "failed to encode grayscale inpaint mask PNG: compressed data exceeds chunk limit" }
+    }
+    let out: Vec<u8> = Vec.with_capacity_u8(8 + 25 + 12 + compressed.len() + 12)
+    for b in MASK_PNG_SIG { out.push(b) }
+    // IHDR: 13-byte payload, bit depth 8, color type 0 (grayscale), compression 0, filter 0, interlace 0.
+    push_be32(mut out, 13u32)
+    for b in b"IHDR" { out.push(b) }
+    push_be32(mut out, width)
+    push_be32(mut out, height)
+    for b in [8u8, 0u8, 0u8, 0u8, 0u8] { out.push(b) }
+    let ihdr_crc = std.hash.crc32(out.view_of()[12..29])
+    push_be32(mut out, ihdr_crc)
+    // Single IDAT chunk with zlib stream.
+    push_be32(mut out, compressed.len().to_u32())
+    let idat_start = out.len()
+    for b in b"IDAT" { out.push(b) }
+    out.push_bytes(compressed.view_of())
+    let idat_crc = std.hash.crc32(out.view_of()[idat_start..out.len()])
+    push_be32(mut out, idat_crc)
+    // Empty IEND chunk (CRC32 of "IEND" is 0xAE426082).
+    push_be32(mut out, 0u32)
+    for b in b"IEND" { out.push(b) }
+    push_be32(mut out, 0xAE42_6082u32)
+    out
+}
+
+@derive(Copy, Eq, Hash)
+priv struct CapsuleKey {
+    r: u64
+    x0: u64
+    y0: u64
+    x1: u64
+    y1: u64
+}
+
+priv fn pair_le(a: (u64, u64), b: (u64, u64)) -> bool {
+    a.0 < b.0 || (a.0 == b.0 && a.1 <= b.1)
+}
+
+/// Pure pixel-buffer rasterizer for `NormalizedRects` and `BrushStrokes` masks (no disk I/O).
+pub fn rasterize_mask_pixels_cancellable(
+    mask: InpaintMask,
+    width: u32,
+    height: u32,
+    is_cancelled: () -> bool,
+) -> Vec<u8> fails { MaskError } {
+    if is_cancelled() {
+        fail .MediaJobCancelled
+    }
+    if width == 0
+        || height == 0
+        || width > zonda.doc.MAX_CANVAS_DIMENSION
+        || height > zonda.doc.MAX_CANVAS_DIMENSION
+    {
+        fail .InvalidMediaToolRequest {
+            reason: "inpaint mask dimensions must be within 1..=MAX_CANVAS_DIMENSION",
+        }
+    }
+    try { mask.validate()? } catch { pe => fail .Proto(pe) }
+
+    let pixel_count = try { width.to_u64().checked_mul(height.to_u64())? } catch {
+        std.Overflow { .. } => fail .InvalidMediaToolRequest {
+            reason: "inpaint mask pixel count overflowed",
+        },
+    }
+    if pixel_count > MAX_IMAGE_DECODE_ALLOC_BYTES {
+        fail .InvalidMediaToolRequest {
+            reason: "inpaint mask exceeds maximum memory allocation bound",
+        }
+    }
+
+    match mask {
+        .NormalizedRects { rects } => {
+            let pixels = alloc_zero_pixels(pixel_count)
+            let w_u64 = width.to_u64()
+            let w_f = width.to_f64()
+            let h_f = height.to_f64()
+            let max_x_i = width.saturating_sub(1u32).to_i64()
+            let max_y_i = height.saturating_sub(1u32).to_i64()
+            let w_i = width.to_i64()
+            let h_i = height.to_i64()
+            for rect in rects {
+                if is_cancelled() {
+                    fail .MediaJobCancelled
+                }
+                let x0 = clamp_i64(std.f64.floor(rect.x.to_f64() * w_f).to_i64(), 0i64, max_x_i).to_u32()
+                let y0 = clamp_i64(std.f64.floor(rect.y.to_f64() * h_f).to_i64(), 0i64, max_y_i).to_u32()
+                let x1_raw = std.f64.ceil((rect.x.to_f64() + rect.width.to_f64()) * w_f).to_i64()
+                let y1_raw = std.f64.ceil((rect.y.to_f64() + rect.height.to_f64()) * h_f).to_i64()
+                let x1 = clamp_i64(x1_raw, x0.to_i64() + 1i64, w_i).to_u32()
+                let y1 = clamp_i64(y1_raw, y0.to_i64() + 1i64, h_i).to_u32()
+
+                let y = y0
+                while y < y1 {
+                    let row_start = y.to_u64().saturating_mul(w_u64).saturating_add(x0.to_u64())
+                    let row_end = y.to_u64().saturating_mul(w_u64).saturating_add(x1.to_u64())
+                    fill_span_255(mut pixels, row_start, row_end)
+                    y += 1u32
+                }
+            }
+            if is_cancelled() {
+                fail .MediaJobCancelled
+            }
+            pixels
+        },
+        .BrushStrokes { strokes } => {
+            let pixels = alloc_zero_pixels(pixel_count)
+            let w_f = width.to_f64()
+            let h_f = height.to_f64()
+            let min_dim = (if width < height { width } else { height }).to_f64()
+
+            let seen_capsules: Set<CapsuleKey> = Set.new()
+            let capsules: Vec<BrushCapsule> = []
+
+            for stroke in strokes {
+                if is_cancelled() {
+                    fail .MediaJobCancelled
+                }
+                let radius_px = max_f64(stroke.radius.to_f64() * min_dim, 1.0f64)
+                let r_bits = radius_px.to_bits()
+                let plen = stroke.points.len()
+                if plen == 1 {
+                    let pt = stroke.points[0]
+                    let cx = pt.x.to_f64() * w_f
+                    let cy = pt.y.to_f64() * h_f
+                    let key = CapsuleKey {
+                        r: r_bits,
+                        x0: cx.to_bits(),
+                        y0: cy.to_bits(),
+                        x1: cx.to_bits(),
+                        y1: cy.to_bits(),
+                    }
+                    if seen_capsules.insert(key) {
+                        if BrushCapsule.new((cx, cy), (cx, cy), radius_px, height) is .Some(cap) {
+                            capsules.push(move cap)
+                        }
+                    }
+                } else {
+                    let i: u64 = 0
+                    while i + 1 < plen {
+                        let a = stroke.points[i]
+                        let b = stroke.points[i + 1]
+                        let ax = a.x.to_f64() * w_f
+                        let ay = a.y.to_f64() * h_f
+                        let bx = b.x.to_f64() * w_f
+                        let by = b.y.to_f64() * h_f
+                        let ak = (ax.to_bits(), ay.to_bits())
+                        let bk = (bx.to_bits(), by.to_bits())
+                        let (k0, k1) = if pair_le(ak, bk) { (ak, bk) } else { (bk, ak) }
+                        let key = CapsuleKey {
+                            r: r_bits,
+                            x0: k0.0,
+                            y0: k0.1,
+                            x1: k1.0,
+                            y1: k1.1,
+                        }
+                        if seen_capsules.insert(key) {
+                            if BrushCapsule.new((ax, ay), (bx, by), radius_px, height) is .Some(cap) {
+                                capsules.push(move cap)
+                            }
+                        }
+                        i += 1
+                    }
+                }
+            }
+
+            rasterize_capsules_scanline(mut pixels, width, height, move capsules, is_cancelled)?
+            if is_cancelled() {
+                fail .MediaJobCancelled
+            }
+            pixels
+        },
+        .CacheMaskPath { .. } => fail .InvalidMediaToolRequest {
+            reason: "cache_mask_path requires filesystem read via rasterize_inpaint_mask_png",
+        },
+    }
+}
+
+priv fn never_cancelled() -> bool { false }
+
+/// Deterministically rasterizes `InpaintMask.NormalizedRects` or `InpaintMask.BrushStrokes`
+/// into an 8-bit grayscale PNG (`255` = edit region, `0` = preserve) matching `(width, height)`,
+/// or strictly validates and returns the PNG bytes of `InpaintMask.CacheMaskPath` inside
+/// `<project_dir>/.zonda/cache/`.
+pub fn rasterize_inpaint_mask_png(
+    mask: InpaintMask,
+    width: u32,
+    height: u32,
+    project_dir: str,
+) -> Vec<u8> needs { std.sys.Fs } fails { MaskError } {
+    rasterize_inpaint_mask_png_cancellable(mask, width, height, project_dir, never_cancelled)?
+}
+
+/// Cancellable variant of `rasterize_inpaint_mask_png` that aborts promptly with
+/// `MaskError.MediaJobCancelled` when `is_cancelled()` returns `true`.
+pub fn rasterize_inpaint_mask_png_cancellable(
+    mask: InpaintMask,
+    width: u32,
+    height: u32,
+    project_dir: str,
+    is_cancelled: () -> bool,
+) -> Vec<u8> needs { std.sys.Fs } fails { MaskError } {
+    if is_cancelled() {
+        fail .MediaJobCancelled
+    }
+    if width == 0
+        || height == 0
+        || width > zonda.doc.MAX_CANVAS_DIMENSION
+        || height > zonda.doc.MAX_CANVAS_DIMENSION
+    {
+        fail .InvalidMediaToolRequest {
+            reason: "inpaint mask dimensions must be within 1..=MAX_CANVAS_DIMENSION",
+        }
+    }
+    try { mask.validate()? } catch { pe => fail .Proto(pe) }
+
+    let pixel_count = try { width.to_u64().checked_mul(height.to_u64())? } catch {
+        std.Overflow { .. } => fail .InvalidMediaToolRequest {
+            reason: "inpaint mask pixel count overflowed",
+        },
+    }
+    if pixel_count > MAX_IMAGE_DECODE_ALLOC_BYTES {
+        fail .InvalidMediaToolRequest {
+            reason: "inpaint mask exceeds maximum memory allocation bound",
+        }
+    }
+
+    match mask {
+        .NormalizedRects { .. } | .BrushStrokes { .. } => {
+            let pixels = rasterize_mask_pixels_cancellable(mask, width, height, is_cancelled)?
+            encode_grayscale_png_deterministic(width, height, pixels.view_of())?
+        },
+        .CacheMaskPath { path } => read_checked_cache_mask(project_dir, path, width, height)?,
+    }
+}

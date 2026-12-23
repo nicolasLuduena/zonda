@@ -1,0 +1,194 @@
+/// The jobs the daemon remembers. Only the event loop touches it.
+namespace zondad
+
+struct TrackedJob { number: u64, slot: u64, record: MediaJobRecord }
+struct ProjectJobs { project: str, jobs: Vec<TrackedJob> }
+
+pub struct JobStore {
+    priv projects: Vec<ProjectJobs> = [],
+    /// Which job occupies each of the [[MAX_ACTIVE_MEDIA_JOBS]] worker slots; 0 is a free one.
+    /// A cancelled job keeps its slot until its worker has let go of the program.
+    priv slots: Vec<u64> = [],
+    priv last_number: u64 = 0,
+}
+
+pub fn JobStore.new() -> JobStore {
+    let slots: Vec<u64> = []
+    for _ in 0..MAX_ACTIVE_MEDIA_JOBS { slots.push(0) }
+    JobStore { projects: [], slots, last_number: 0 }
+}
+
+/// Whether this daemon ever had a job. While it had none, nothing about jobs costs anything.
+pub fn JobStore.used(s: JobStore) -> bool { s.last_number > 0 }
+
+/// Records a new queued job and gives `spec` its number and slot. Fails when too many are active.
+pub fn JobStore.add(mut s: JobStore, mut spec: MediaJobSpec, now: str) -> MediaJobRecord fails { JobError } {
+    let slot: u64 = 0
+    while slot < s.slots.len() && s.slots[slot] != 0 { slot += 1 }
+    if slot == s.slots.len() {
+        fail JobError { status: 409, message: "too many active media jobs (limit ${MAX_ACTIVE_MEDIA_JOBS})" }
+    }
+    s.last_number += 1
+    spec.number = s.last_number
+    spec.slot = slot
+    s.slots[slot] = spec.number
+    let record = MediaJobRecord {
+        job_id: "${LOCAL_JOB_ID_PREFIX}${spec.number}",
+        project_dir: spec.project_dir.clone(),
+        tool_id: spec.tool.id.clone(),
+        tool_kind: spec.tool.kind,
+        backend_kind: spec.tool.backend_kind(),
+        state: .Queued,
+        created_at: now.clone(),
+        updated_at: now.clone(),
+    }
+    s.track(move TrackedJob { number: spec.number, slot, record: record.clone() })
+    record
+}
+
+/// Puts `job` in its project's list, forgetting old jobs where a limit is reached.
+fn JobStore.track(mut s: JobStore, move job: TrackedJob) {
+    let p = s.project_index(job.record.project_dir)
+    if p == s.projects.len() {
+        if s.projects.len() >= MAX_TRACKED_JOB_PROJECTS { s.evict_project() }
+        p = s.projects.len()
+        s.projects.push(ProjectJobs { project: job.record.project_dir.clone(), jobs: [] })
+    }
+    if s.projects[p].jobs.len() >= MAX_TRACKED_JOBS_PER_PROJECT {
+        let evict: u64 = 0
+        for i in 0..s.projects[p].jobs.len() {
+            if s.projects[p].jobs[i].record.state.is_terminal() { evict = i; break }
+        }
+        let _ = s.projects[p].jobs.remove(evict) ?? return
+    }
+    s.projects[p].jobs.push(job)
+}
+
+/// Forgets the project whose jobs all ended, the longest ago.
+fn JobStore.evict_project(mut s: JobStore) {
+    let found: Option<u64> = .None
+    let oldest = ""
+    for p in 0..s.projects.len() {
+        let active = false
+        for j in s.projects[p].jobs { if !j.record.state.is_terminal() { active = true } }
+        if active { continue }
+        let n = s.projects[p].jobs.len()
+        let at = if n == 0 { "" } else { s.projects[p].jobs[n - 1].record.updated_at.clone() }
+        if found is .None || std.text.cmp(at, oldest) is .Less { found = .Some(p); oldest = at }
+    }
+    if found is .Some(p) { let _ = s.projects.remove(p) ?? return }
+}
+
+fn JobStore.project_index(s: JobStore, project: str) -> u64 {
+    let p: u64 = 0
+    while p < s.projects.len() && s.projects[p].project != project { p += 1 }
+    p
+}
+
+/// Where the job `job_id` of `project` is.
+fn JobStore.locate(s: JobStore, project: str, job_id: str) -> Option<(u64, u64)> {
+    let p = s.project_index(project)
+    if p == s.projects.len() { return .None }
+    for i in 0..s.projects[p].jobs.len() { if s.projects[p].jobs[i].record.job_id == job_id { return .Some((p, i)) } }
+    .None
+}
+
+fn JobStore.locate_number(s: JobStore, number: u64) -> Option<(u64, u64)> {
+    for p in 0..s.projects.len() {
+        for i in 0..s.projects[p].jobs.len() { if s.projects[p].jobs[i].number == number { return .Some((p, i)) } }
+    }
+    .None
+}
+
+pub fn JobStore.get(s: JobStore, project: str, job_id: str) -> Option<MediaJobRecord> {
+    let .Some((p, i)) = s.locate(project, job_id) else { return .None }
+    .Some(s.projects[p].jobs[i].record.clone())
+}
+
+/// Whether a job of `project` waits or runs. Such a project must stay where it is.
+pub fn JobStore.active_in(s: JobStore, project: str) -> bool {
+    let p = s.project_index(project)
+    if p == s.projects.len() { return false }
+    for j in s.projects[p].jobs { if !j.record.state.is_terminal() { return true } }
+    false
+}
+
+/// The project's jobs, newest first.
+pub fn JobStore.list(s: JobStore, project: str) -> Vec<MediaJobRecord> {
+    let out: Vec<MediaJobRecord> = []
+    let p = s.project_index(project)
+    if p == s.projects.len() { return out }
+    let i = s.projects[p].jobs.len()
+    while i > 0 {
+        i -= 1
+        out.push(s.projects[p].jobs[i].record.clone())
+    }
+    out
+}
+
+/// What cancelling a job did.
+pub struct Cancelling {
+    pub record: MediaJobRecord,
+    /// Whether there was anything left to cancel.
+    pub cancelled: bool,
+    /// Whether the record changed at once, because the job had not begun.
+    pub changed: bool,
+    pub slot: u64,
+    pub number: u64,
+}
+
+/// Cancels a job. One that already runs changes state when its worker has stopped the program.
+pub fn JobStore.cancel(mut s: JobStore, project: str, job_id: str, now: str) -> Option<Cancelling> {
+    let .Some((p, i)) = s.locate(project, job_id) else { return .None }
+    let ended = s.projects[p].jobs[i].record.state.is_terminal()
+    let queued = s.projects[p].jobs[i].record.state is .Queued
+    if queued {
+        s.projects[p].jobs[i].record.state = .Cancelled
+        s.projects[p].jobs[i].record.updated_at = now.clone()
+    }
+    .Some(Cancelling {
+        record: s.projects[p].jobs[i].record.clone(),
+        cancelled: !ended,
+        changed: queued,
+        slot: s.projects[p].jobs[i].slot,
+        number: s.projects[p].jobs[i].number,
+    })
+}
+
+/// Notes that a job runs and how far it is: never backwards, and never after its end. Answers the
+/// record to tell clients about, if any.
+pub fn JobStore.progress(mut s: JobStore, number: u64, value: f32, now: str) -> Option<MediaJobRecord> {
+    let .Some((p, i)) = s.locate_number(number) else { return .None }
+    let clamped = clamp_progress(value)
+    match s.projects[p].jobs[i].record.state {
+        .Queued => (),
+        .Running { progress } => if clamped < progress { return .None },
+        _ => return .None,
+    }
+    s.projects[p].jobs[i].record.state = .Running { progress: clamped }
+    s.projects[p].jobs[i].record.updated_at = now.clone()
+    .Some(s.projects[p].jobs[i].record.clone())
+}
+
+fn clamp_progress(value: f32) -> f32 {
+    // A comparison with a value that is no number is false.
+    if value > 0.0f32 && value < std.f32.INFINITY { if value > 1.0f32 { 1.0f32 } else { value } } else { 0.0f32 }
+}
+
+/// Ends a job and frees its slot. Answers the record to tell clients about, or `None` when the
+/// job had already ended, as one cancelled in the queue has.
+pub fn JobStore.finish(mut s: JobStore, number: u64, state: MediaJobState, now: str) -> Option<MediaJobRecord> {
+    for k in 0..s.slots.len() { if s.slots[k] == number { s.slots[k] = 0 } }
+    let .Some((p, i)) = s.locate_number(number) else { return .None }
+    if s.projects[p].jobs[i].record.state.is_terminal() { return .None }
+    s.projects[p].jobs[i].record.state = state.clone()
+    s.projects[p].jobs[i].record.updated_at = now.clone()
+    .Some(s.projects[p].jobs[i].record.clone())
+}
+
+/// Slot and number of every job whose worker is not done.
+pub fn JobStore.occupied(s: JobStore) -> Vec<(u64, u64)> {
+    let out: Vec<(u64, u64)> = []
+    for k in 0..s.slots.len() { if s.slots[k] != 0 { out.push((k, s.slots[k])) } }
+    out
+}

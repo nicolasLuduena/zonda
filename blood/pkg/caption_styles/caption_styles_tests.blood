@@ -1,0 +1,202 @@
+// Unit tests for `zonda.caption_styles` covering hex color parsing, flexible JSON decoding,
+// probe semantics, apply validation, FIFO/symlink-safe bounded reads, and discovery edge cases.
+namespace zonda.caption_styles
+
+test "parse_hex_color accepts strict RRGGBB and RRGGBBAA and rejects malformed forms" {
+    assert parse_hex_color("#000000")? == zonda.doc.ColorRgba.from_u8(0, 0, 0, 255)
+    assert parse_hex_color("#FFFFFF")? == zonda.doc.ColorRgba.from_u8(255, 255, 255, 255)
+    assert parse_hex_color("#11aa22")? == zonda.doc.ColorRgba.from_u8(0x11, 0xAA, 0x22, 255)
+    assert parse_hex_color("#223344Cc")? == zonda.doc.ColorRgba.from_u8(0x22, 0x33, 0x44, 0xCC)
+    assert parse_hex_color("#0F172AD8")? == zonda.doc.ColorRgba.from_u8(0x0F, 0x17, 0x2A, 0xD8)
+
+    // Missing leading `#`
+    assert (try parse_hex_color("FFFFFF")) is .Err(.InvalidField {
+        field: "brand_kit.palette",
+        reason: "hex color must start with `#` (`#RRGGBB` or `#RRGGBBAA`)",
+    })
+    assert (try parse_hex_color("")) is .Err(.InvalidField { field: "brand_kit.palette", .. })
+
+    // Wrong length
+    for bad_len in ["#", "#123", "#12345", "#1234567", "#123456789"] {
+        assert (try parse_hex_color(bad_len)) is .Err(.InvalidField {
+            field: "brand_kit.palette",
+            reason: "hex color must be `#RRGGBB` or `#RRGGBBAA`",
+        })
+    }
+
+    // Signed hex / non-hex / non-ASCII (from `brand_kit_edge_cases.rs`)
+    for bad_hex in ["#+f+f+f", "#+1+2+3", "#-10000", "#12345g", "#ZZZZZZ", "#00000é"] {
+        assert (try parse_hex_color(bad_hex)) is .Err(.InvalidField { field: "brand_kit.palette", .. })
+    }
+}
+
+test "looks_like_caption_style_manifest matches TopLevelCaptionStyleProbe rules" {
+    let lim = PluginParseLimits.default()
+    assert looks_like_caption_style_manifest("{\"caption_styles\":[]}", lim)
+    assert looks_like_caption_style_manifest("{\"id\":\"x\",\"caption_styles\":[1],\"extra\":true}", lim)
+    assert looks_like_caption_style_manifest("{\"caption_styles\":123}", lim)
+    // Null value deserializes to None -> false
+    assert !looks_like_caption_style_manifest("{\"caption_styles\":null}", lim)
+    // Missing key -> false
+    assert !looks_like_caption_style_manifest("{\"platform_presets\":[]}", lim)
+    // Duplicate key -> false
+    assert !looks_like_caption_style_manifest("{\"caption_styles\":[],\"caption_styles\":[]}", lim)
+    // Trailing garbage or broken syntax -> false
+    assert !looks_like_caption_style_manifest("{\"caption_styles\":[]} trailing", lim)
+    assert !looks_like_caption_style_manifest("{\"caption_styles\":[],\"bad\":}", lim)
+    assert !looks_like_caption_style_manifest("[]", lim)
+    // Limits respected
+    let tiny = PluginParseLimits { max_bytes: 10, max_depth: 1, max_files: 4 }
+    assert !looks_like_caption_style_manifest("{\"caption_styles\":[]}", tiny)
+    assert !looks_like_caption_style_manifest("{\"caption_styles\":[[]]}", PluginParseLimits { max_bytes: 256, max_depth: 1, max_files: 4 })
+    // Invalid UTF-8 -> false
+    let bad_utf8: Vec<u8> = [0x7Bu8, 0xFFu8, 0x7Du8]
+    assert !looks_like_caption_style_manifest(bad_utf8, lim)
+}
+
+test "manifest parser accepts both hex and ColorRgba objects and preserves error precedence" {
+    let rgba_json = r##"{"schema_version":1,"id":"pack.rgba","name":"RGBA Pack","version":"1.0.0","caption_styles":[{"id":"p1","name":"P1","style":{"mode":"pop","font_family":"Inter","font_weight":700,"active_font_weight":800,"alignment":"left","max_words_per_line":3,"base_color":{"r":1.0,"g":1.0,"b":1.0,"a":1.0},"active_color":"#FF00AA","spoken_color":{"r":0.5,"g":0.5,"b":0.5,"a":1.0},"scale_curve":{"base_scale":1.0,"peak_scale":1.2,"settle_scale":1.0,"peak_at":0.5,"easing":"linear"}}}]}"##
+    let m = CaptionStylePackManifest.from_json_str(rgba_json)?
+    assert m.caption_styles.len() == 1
+    assert m.caption_styles[0].style.active_color == zonda.doc.ColorRgba.from_u8(255, 0, 170, 255)
+    assert m.caption_styles[0].style.base_color == zonda.doc.ColorRgba { r: 1.0f32, g: 1.0f32, b: 1.0f32, a: 1.0f32 }
+
+    // Bad hex followed by syntax error must report json Syntax (matching serde RawCaptionStyle buffering)
+    let bad_hex_then_syntax = r##"{"schema_version":1,"id":"pack.x","name":"X","version":"1.0.0","caption_styles":[{"id":"p1","name":"P1","style":{"base_color":"#BAD",!!}}]}"##
+    assert (try CaptionStylePackManifest.from_json_str(bad_hex_then_syntax)) is .Err(.MalformedJson { class: .Syntax, .. })
+
+    // Unsupported schema version
+    let bad_ver = override_manifest_json("pack.v2", "p1", "P1", "#FFFFFF").replace("\"schema_version\":1", "\"schema_version\":2")
+    assert (try CaptionStylePackManifest.from_json_str(bad_ver)) is .Err(.UnsupportedSchemaVersion { found: 2, expected: 1 })
+
+    // Plugin identifier validation: `..` and whitespace -> PluginError.InvalidField; `/` -> Doc.InvalidField
+    let dotdot = override_manifest_json("pack..bad", "p1", "P1", "#FFFFFF")
+    assert (try CaptionStylePackManifest.from_json_str(dotdot)) is .Err(.InvalidField { field: "caption_style_pack.id", .. })
+    let ws_id = override_manifest_json("pack bad", "p1", "P1", "#FFFFFF")
+    assert (try CaptionStylePackManifest.from_json_str(ws_id)) is .Err(.InvalidField { field: "caption_style_pack.id", .. })
+    let slash_id = override_manifest_json("pack/bad", "p1", "P1", "#FFFFFF")
+    assert (try CaptionStylePackManifest.from_json_str(slash_id)) is .Err(.Doc(.InvalidField { field: "caption_style_pack.id", .. }))
+}
+
+test "apply rejects static compositions, non-caption tracks, and traversal discovery dirs" {
+    let project = zonda.doc.Project.new("Static & Video", "2026-12-15T12:00:00Z")?
+    project.compositions.insert(
+        "comp-static",
+        zonda.doc.Composition {
+            id: "comp-static",
+            name: "Static",
+            body: .Static { pages: [] },
+        },
+    )
+    project.compositions.insert(
+        "comp-video",
+        zonda.doc.Composition {
+            id: "comp-video",
+            name: "Video",
+            body: .Timed {
+                timeline: zonda.doc.Timeline {
+                    width: 1080,
+                    height: 1920,
+                    background: zonda.doc.ColorRgba.from_u8(0, 0, 0, 255),
+                    frame_rate: zonda.time.FrameRate.new(30, 1)?,
+                    duration: test_ms(1_000)?,
+                    tracks: [
+                        zonda.doc.Track {
+                            id: "track-vid",
+                            name: "Video",
+                            kind: .Video,
+                            visible: true,
+                            clips: [],
+                        },
+                    ],
+                },
+            },
+        },
+    )
+
+    provide { std.sys.SystemFs } {
+    let reg = CaptionStyleRegistry.discover(.None, .None)?
+    let static_err = try reg.apply_caption_style_commands(
+        CAPTION_STYLE_KARAOKE_ID,
+        project,
+        ApplyCaptionStyleOptions { composition_id: "comp-static", track_id: "t1", clip_ids: .None },
+    )
+    assert static_err is .Err(.InvalidField { field: "apply_caption_style.composition_id", .. })
+
+    let vid_err = try reg.apply_caption_style_commands(
+        CAPTION_STYLE_KARAOKE_ID,
+        project,
+        ApplyCaptionStyleOptions { composition_id: "comp-video", track_id: "track-vid", clip_ids: .None },
+    )
+    assert vid_err is .Err(.InvalidField { field: "apply_caption_style.track_id", .. })
+
+    let missing_comp = try reg.apply_caption_style_commands(
+        CAPTION_STYLE_KARAOKE_ID,
+        project,
+        ApplyCaptionStyleOptions { composition_id: "no-such-comp", track_id: "t1", clip_ids: .None },
+    )
+    assert missing_comp is .Err(.Doc(.MissingReference { kind: "composition", .. }))
+
+    let missing_track = try reg.apply_caption_style_commands(
+        CAPTION_STYLE_KARAOKE_ID,
+        project,
+        ApplyCaptionStyleOptions { composition_id: "comp-video", track_id: "no-such-track", clip_ids: .None },
+    )
+    assert missing_track is .Err(.Doc(.MissingReference { kind: "track", .. }))
+
+    // Traversal paths rejected by discover
+    let trav = try CaptionStyleRegistry.discover(.Some("/tmp/../etc"), .None)
+    assert trav is .Err(.PathTraversal { .. })
+    }
+}
+
+test "discovery handles top-level plugins json, non-regular file, too many files, and nofollow symlink guard" {
+    provide { std.sys.SystemFs } {
+    let tmp = test_temp_dir("unit-discover")?
+    defer { let _ = cleanup_dir(tmp) }
+    let cfg = std.path.join(tmp, "cfg")
+    let plugins = std.path.join(cfg, PLUGINS_DIR_NAME)
+    std.sys.Fs.make_dir_all(plugins)?
+
+    // Top-level .json file in plugins/ discovered via looks_like_caption_style_manifest
+    write_text_file(
+        std.path.join(plugins, "top-level.json"),
+        override_manifest_json("top.level.pack", "top-style", "Top Style", "#33AAFF"),
+    )?
+    // Non-regular caption-styles.json (a directory!) emits InvalidManifest warning
+    std.sys.Fs.make_dir_all(std.path.join(std.path.join(plugins, "dir-pack"), CAPTION_STYLE_MANIFEST_FILE_NAME))?
+
+    let reg = CaptionStyleRegistry.discover(.Some(cfg.clone()), .None)?
+    assert reg.caption_style("top-style").is_some()
+    let saw_not_file = false
+    for w in reg.warnings() {
+        if w.code == .InvalidManifest && w.message.contains("not a regular file") { saw_not_file = true }
+    }
+    assert saw_not_file
+
+    // TooManyFiles limit
+    let tight = PluginParseLimits { max_bytes: DEFAULT_MAX_PLUGIN_MANIFEST_BYTES, max_depth: DEFAULT_MAX_PLUGIN_MANIFEST_DEPTH, max_files: 1 }
+    let reg_tight = CaptionStyleRegistry.discover_with_limits(.Some(cfg), .None, tight)?
+    let saw_too_many = false
+    for w in reg_tight.warnings() {
+        if w.code == .TooManyFiles { saw_too_many = true }
+    }
+    assert saw_too_many
+
+    // Direct read_bounded_manifest_file refuses symlinks via .ReadNonBlockNoFollow (ELOOP -> PathTraversal)
+    let target = std.path.join(tmp, "real.json")
+    write_text_file(target, "{}")?
+    let sym = std.path.join(tmp, "sym.json")
+    std.sys.Fs.symlink(target, sym)?
+    let sym_res = try read_bounded_manifest_file(sym, 1024)
+    assert sym_res is .Err(.PathTraversal { .. })
+
+    // Deterministic sorted order of caption_styles()
+    let all = reg.caption_styles()
+    assert all.len() == 4
+    assert all[0].preset.id == "karaoke"
+    assert all[1].preset.id == "pop"
+    assert all[2].preset.id == "top-style"
+    assert all[3].preset.id == "word-highlight"
+    }
+}

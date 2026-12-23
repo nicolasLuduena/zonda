@@ -1,0 +1,1420 @@
+#!/usr/bin/env python3
+"""Phase 1 gate measurement suite (`blood/tools/measure/gate`).
+
+Runs all six Phase 1 verification checks from a fresh clone without mutating
+any user project or the frozen Rust `crates/` tree:
+
+  1. edit    — Same edit both ways (`same-as-rust`, 10-tick `zonda render-frame`
+               pixel diff = 0/255, private `tools/desk` screenshots of Rust
+               `zonda-ui` opening the Blood folder and Blood `timeline` opening
+               the Rust folder).
+  2. speed   — 1080p60 at 120 Hz: median, p99, max ms per refresh, and missed
+               refreshes (player and full timeline window).
+  3. sync    — Audio/video sync across 5 runs each (limit 4 ms): from the start,
+               across a trimmed cut, after a cut, after an undo, after a seek.
+  4. size    — Blood lines per Rust line by crate (`blood/tools/count-lines`),
+               reporting Player Blood and C separately.
+  5. build   — One-line edit rebuild time in `time`, `engine`, and window
+               (`timeline` vs `zonda-ui`), dev and release, in a scratch worktree.
+  6. harness — Full `blood/tools/heavy blood/harness/run` (0 failures).
+
+Usage:
+    blood/tools/measure/gate [--project DIR] [--shots-dir DIR] [--json OUT.json]
+                             [--only LIST] [--skip LIST]
+                             [--sync-runs N] [--bench-frames N] [--bench-repeats N]
+"""
+from __future__ import annotations
+
+import sys
+
+sys.dont_write_bytecode = True
+
+import argparse
+import hashlib
+import json
+import os
+import pathlib
+import re
+import shutil
+import signal
+import statistics
+import subprocess
+import time
+from typing import Any
+
+HERE = pathlib.Path(__file__).resolve().parent
+BLOOD = HERE.parents[1]
+REPO = BLOOD.parent
+HEAVY = BLOOD / "tools" / "heavy"
+BLOOD_BIN = BLOOD / "tools" / "blood"
+DESK = BLOOD / "tools" / "desk"
+COUNT_LINES = BLOOD / "tools" / "count-lines"
+SAME_AS_RUST = BLOOD / "apps" / "timeline" / "same-as-rust"
+MAKE_MEDIA = HERE / "make-media"
+PRIVATE = HERE / "private"
+HARNESS_RUN = BLOOD / "harness" / "run"
+
+SECOND = 705_600_000
+SYNC_LIMIT_MS = 4.0
+FLASH = SECOND // 10
+ALL_CHECKS = ("edit", "speed", "sync", "size", "build", "harness")
+
+
+def scratch_root() -> pathlib.Path:
+    return pathlib.Path(
+        os.environ.get("ZONDA_HARNESS_SCRATCH", str(pathlib.Path.home() / ".cache" / "zonda" / "harness"))
+    ).resolve()
+
+
+def cargo_target_dir(scratch: pathlib.Path) -> pathlib.Path:
+    return pathlib.Path(os.environ.get("CARGO_TARGET_DIR", str(scratch / "target"))).resolve()
+
+
+def run_cmd(
+    cmd: list[str | pathlib.Path],
+    *,
+    cwd: pathlib.Path | None = None,
+    env: dict[str, str] | None = None,
+    timeout: int | None = None,
+    check: bool = True,
+    capture: bool = True,
+) -> subprocess.CompletedProcess[str]:
+    str_cmd = [str(c) for c in cmd]
+    r = subprocess.run(
+        str_cmd,
+        cwd=str(cwd) if cwd else None,
+        env=env,
+        timeout=timeout,
+        check=False,
+        capture_output=capture,
+        text=True,
+    )
+    if check and r.returncode != 0:
+        if r.stdout:
+            print(r.stdout[-2000:], file=sys.stderr, flush=True)
+        if r.stderr:
+            print(r.stderr[-2000:], file=sys.stderr, flush=True)
+        raise subprocess.CalledProcessError(r.returncode, str_cmd, output=r.stdout, stderr=r.stderr)
+    return r
+
+
+def sha256_file(path: pathlib.Path) -> str:
+    h = hashlib.sha256()
+    with path.open("rb") as f:
+        for chunk in iter(lambda: f.read(65536), b""):
+            h.update(chunk)
+    return h.hexdigest()
+
+
+def media_duration_ticks(path: pathlib.Path) -> int:
+    r = run_cmd(
+        [
+            "ffprobe",
+            "-v",
+            "error",
+            "-show_entries",
+            "format=duration",
+            "-of",
+            "default=nw=1:nk=1",
+            path,
+        ]
+    )
+    secs = float(r.stdout.strip())
+    # Floor to 30 fps frame boundary
+    frame = SECOND // 30
+    return int(secs * 30) * frame
+
+
+def make_synthetic_project(dest: pathlib.Path, clips_dir: pathlib.Path) -> pathlib.Path:
+    """Create a valid 2-clip Zonda project from make-media clips for fresh-clone runs."""
+    run_cmd([MAKE_MEDIA, clips_dir])
+    if dest.exists():
+        shutil.rmtree(dest)
+    assets = dest / "assets"
+    assets.mkdir(parents=True)
+    (dest / ".zonda").mkdir(parents=True)
+    (dest / ".gitignore").write_text(".zonda/\n", encoding="utf-8")
+
+    c1_src = clips_dir / "plain-30.mp4"
+    c2_src = clips_dir / "bench-1080p60.mp4"
+    c1_dst = assets / "clip-a.mp4"
+    c2_dst = assets / "clip-b.mp4"
+    shutil.copy2(c1_src, c1_dst)
+    shutil.copy2(c2_src, c2_dst)
+
+    d1 = media_duration_ticks(c1_dst)
+    d2 = media_duration_ticks(c2_dst)
+    use1 = min(d1, 6 * SECOND)
+    use2 = min(d2, 6 * SECOND)
+
+    project = {
+        "schema_version": 1,
+        "title": "Gate Synthetic Cut",
+        "created_at": "2026-01-01T00:00:00Z",
+        "updated_at": "2026-01-01T00:00:00Z",
+        "media": {
+            "media-a": {
+                "id": "media-a",
+                "kind": "video",
+                "storage": "copied_asset",
+                "asset_path": "assets/clip-a.mp4",
+                "sha256": sha256_file(c1_dst),
+                "size_bytes": c1_dst.stat().st_size,
+                "width": 640,
+                "height": 360,
+                "duration": d1,
+            },
+            "media-b": {
+                "id": "media-b",
+                "kind": "video",
+                "storage": "copied_asset",
+                "asset_path": "assets/clip-b.mp4",
+                "sha256": sha256_file(c2_dst),
+                "size_bytes": c2_dst.stat().st_size,
+                "width": 1920,
+                "height": 1080,
+                "duration": d2,
+            },
+        },
+        "compositions": {
+            "comp-main": {
+                "id": "comp-main",
+                "name": "Main Timeline",
+                "body": {
+                    "kind": "timed",
+                    "timeline": {
+                        "width": 1920,
+                        "height": 1080,
+                        "background": {"r": 0.0, "g": 0.0, "b": 0.0, "a": 1.0},
+                        "frame_rate": {"num": 30, "den": 1},
+                        "duration": use1 + use2,
+                        "tracks": [
+                            {
+                                "id": "track-video-1",
+                                "name": "Video 1",
+                                "kind": "video",
+                                "visible": True,
+                                "clips": [
+                                    {
+                                        "id": "clip-a",
+                                        "name": "Clip A",
+                                        "media_id": "media-a",
+                                        "timeline_in": 0,
+                                        "duration": use1,
+                                        "source_in": 0,
+                                        "playback_rate": {"num": 1, "den": 1},
+                                        "opacity": 1.0,
+                                        "transform": {
+                                            "x": 960.0,
+                                            "y": 540.0,
+                                            "scale_x": 1.0,
+                                            "scale_y": 1.0,
+                                            "rotation_deg": 0.0,
+                                        },
+                                    },
+                                    {
+                                        "id": "clip-b",
+                                        "name": "Clip B",
+                                        "media_id": "media-b",
+                                        "timeline_in": use1,
+                                        "duration": use2,
+                                        "source_in": 0,
+                                        "playback_rate": {"num": 1, "den": 1},
+                                        "opacity": 1.0,
+                                        "transform": {
+                                            "x": 960.0,
+                                            "y": 540.0,
+                                            "scale_x": 1.0,
+                                            "scale_y": 1.0,
+                                            "rotation_deg": 0.0,
+                                        },
+                                    },
+                                ],
+                            }
+                        ],
+                    },
+                },
+            }
+        },
+        "deliverables": {
+            "deliv-mp4": {
+                "id": "deliv-mp4",
+                "name": "Gate MP4",
+                "composition_id": "comp-main",
+                "format": "mp4",
+                "width": 1920,
+                "height": 1080,
+            }
+        },
+        "ext": {},
+    }
+    (dest / "zonda.json").write_text(json.dumps(project, indent=2) + "\n", encoding="utf-8")
+    return dest
+
+
+def make_1080p60_project(dest: pathlib.Path, clips_dir: pathlib.Path) -> pathlib.Path:
+    """Create a 2-clip 1080p60 project using bench-1080p60.mp4 for timeline speed benchmarks."""
+    run_cmd([MAKE_MEDIA, clips_dir])
+    if dest.exists():
+        shutil.rmtree(dest)
+    assets = dest / "assets"
+    assets.mkdir(parents=True)
+    (dest / ".zonda").mkdir(parents=True)
+    (dest / ".gitignore").write_text(".zonda/\n", encoding="utf-8")
+
+    src = clips_dir / "bench-1080p60.mp4"
+    dst = assets / "bench-1080p60.mp4"
+    shutil.copy2(src, dst)
+    dur = media_duration_ticks(dst)
+    half = int(1.5 * SECOND)
+    project = {
+        "schema_version": 1,
+        "title": "Bench 1080p60",
+        "created_at": "2026-01-01T00:00:00Z",
+        "updated_at": "2026-01-01T00:00:00Z",
+        "media": {
+            "media-bench": {
+                "id": "media-bench",
+                "kind": "video",
+                "storage": "copied_asset",
+                "asset_path": "assets/bench-1080p60.mp4",
+                "sha256": sha256_file(dst),
+                "size_bytes": dst.stat().st_size,
+                "width": 1920,
+                "height": 1080,
+                "duration": dur,
+            }
+        },
+        "compositions": {
+            "comp-main": {
+                "id": "comp-main",
+                "name": "Bench 1080p60",
+                "body": {
+                    "kind": "timed",
+                    "timeline": {
+                        "width": 1920,
+                        "height": 1080,
+                        "background": {"r": 0.0, "g": 0.0, "b": 0.0, "a": 1.0},
+                        "frame_rate": {"num": 60, "den": 1},
+                        "duration": half * 2,
+                        "tracks": [
+                            {
+                                "id": "track-video-1",
+                                "name": "Video 1",
+                                "kind": "video",
+                                "visible": True,
+                                "clips": [
+                                    {
+                                        "id": "clip-1",
+                                        "name": "Bench Part 1",
+                                        "media_id": "media-bench",
+                                        "timeline_in": 0,
+                                        "duration": half,
+                                        "source_in": SECOND,
+                                        "playback_rate": {"num": 1, "den": 1},
+                                        "opacity": 1.0,
+                                        "transform": {
+                                            "x": 960.0,
+                                            "y": 540.0,
+                                            "scale_x": 1.0,
+                                            "scale_y": 1.0,
+                                            "rotation_deg": 0.0,
+                                        },
+                                    },
+                                    {
+                                        "id": "clip-2",
+                                        "name": "Bench Part 2",
+                                        "media_id": "media-bench",
+                                        "timeline_in": half,
+                                        "duration": half,
+                                        "source_in": int(11.29 * SECOND),
+                                        "playback_rate": {"num": 1, "den": 1},
+                                        "opacity": 1.0,
+                                        "transform": {
+                                            "x": 960.0,
+                                            "y": 540.0,
+                                            "scale_x": 1.0,
+                                            "scale_y": 1.0,
+                                            "rotation_deg": 0.0,
+                                        },
+                                    },
+                                ],
+                            }
+                        ],
+                    },
+                },
+            }
+        },
+        "deliverables": {},
+        "ext": {},
+    }
+    (dest / "zonda.json").write_text(json.dumps(project, indent=2) + "\n", encoding="utf-8")
+    return dest
+
+
+def _newest_mtime(roots: list[pathlib.Path], exts: tuple[str, ...]) -> float:
+    newest = 0.0
+    for root in roots:
+        if root.is_file():
+            newest = max(newest, root.stat().st_mtime)
+        elif root.is_dir():
+            for p in root.rglob("*"):
+                if p.is_file() and (not exts or p.suffix in exts or p.name in ("Cargo.toml", "Cargo.lock")):
+                    try:
+                        newest = max(newest, p.stat().st_mtime)
+                    except OSError:
+                        pass
+    return newest
+
+
+def ensure_rust_release_bins(target_dir: pathlib.Path, bins: list[str]) -> dict[str, pathlib.Path]:
+    paths = {b: target_dir / "release" / b for b in bins}
+    if all(p.is_file() and os.access(p, os.X_OK) for p in paths.values()):
+        src_mtime = _newest_mtime([REPO / "Cargo.lock", REPO / "Cargo.toml", REPO / "crates"], (".rs", ".toml", ".wgsl", ".ftl"))
+        if min(p.stat().st_mtime for p in paths.values()) >= src_mtime:
+            return paths
+    env = os.environ.copy()
+    env["CARGO_TARGET_DIR"] = str(target_dir)
+    cmd: list[str | pathlib.Path] = [HEAVY, "cargo", "build", "--release", "--locked", "-j8"]
+    for b in bins:
+        cmd.extend(["-p", b, "--bin", b])
+    run_cmd(cmd, cwd=REPO, env=env, timeout=1800)
+    return paths
+
+
+def ensure_blood_release_bin(app_entry: str, out_path: pathlib.Path) -> pathlib.Path:
+    out_path.parent.mkdir(parents=True, exist_ok=True)
+    if out_path.is_file() and os.access(out_path, os.X_OK):
+        src_mtime = _newest_mtime([BLOOD / "pkg", BLOOD / "apps"], (".blood", ".c", ".h"))
+        if out_path.stat().st_mtime >= src_mtime:
+            return out_path
+    run_cmd([BLOOD_BIN, "build", app_entry, "--release", "-o", out_path], cwd=BLOOD, timeout=600)
+    return out_path
+
+
+def decode_png_rgba(path: pathlib.Path) -> tuple[int, int, bytes]:
+    probe = run_cmd(
+        [
+            "ffprobe",
+            "-v",
+            "error",
+            "-select_streams",
+            "v:0",
+            "-show_entries",
+            "stream=width,height",
+            "-of",
+            "csv=p=0:s=x",
+            path,
+        ]
+    )
+    w_s, h_s = probe.stdout.strip().split("x")
+    w, h = int(w_s), int(h_s)
+    r = subprocess.run(
+        ["ffmpeg", "-nostdin", "-v", "error", "-i", str(path), "-f", "rawvideo", "-pix_fmt", "rgba", "-"],
+        check=True,
+        capture_output=True,
+    )
+    return w, h, r.stdout
+
+
+def compare_png_pixels(a: pathlib.Path, b: pathlib.Path) -> tuple[int, int, int]:
+    """Return (max_channel_diff, differing_pixels, total_pixels)."""
+    wa, ha, ba = decode_png_rgba(a)
+    wb, hb, bb = decode_png_rgba(b)
+    if (wa, ha) != (wb, hb) or len(ba) != len(bb):
+        return (255, max(wa * ha, wb * hb), max(wa * ha, wb * hb))
+    if ba == bb:
+        return (0, 0, wa * ha)
+    max_diff = 0
+    diff_px = 0
+    for i in range(0, len(ba), 4):
+        d = max(
+            abs(ba[i] - bb[i]),
+            abs(ba[i + 1] - bb[i + 1]),
+            abs(ba[i + 2] - bb[i + 2]),
+            abs(ba[i + 3] - bb[i + 3]),
+        )
+        if d:
+            diff_px += 1
+            if d > max_diff:
+                max_diff = d
+    return (max_diff, diff_px, wa * ha)
+
+
+def png_non_uniform(path: pathlib.Path) -> tuple[bool, int, int]:
+    """Verify screenshot is valid and has visual content (not single solid color)."""
+    if not path.is_file() or path.stat().st_size == 0:
+        return (False, 0, 0)
+    w, h, raw = decode_png_rgba(path)
+    if w < 100 or h < 100 or len(raw) < w * h * 4:
+        return (False, w, h)
+    # Sample ~1000 pixels across the frame
+    step = max(1, (w * h) // 1000) * 4
+    first = raw[0:3]
+    varied = sum(1 for i in range(0, len(raw) - 3, step) if raw[i : i + 3] != first)
+    return (varied > 20, w, h)
+
+
+def pick_ten_ticks(project_json: pathlib.Path) -> tuple[str, list[int]]:
+    doc = json.loads(project_json.read_text(encoding="utf-8"))
+    comp_id = None
+    tl = None
+    for cid, comp in doc.get("compositions", {}).items():
+        body = comp.get("body", {})
+        if body.get("kind") == "timed":
+            comp_id = cid
+            tl = body["timeline"]
+            break
+    if comp_id is None or tl is None:
+        raise RuntimeError(f"no timed composition in {project_json}")
+    dur = int(tl["duration"])
+    candidates: list[int] = [0]
+    for tr in tl.get("tracks", []):
+        if tr.get("kind") == "video" and tr.get("visible", True):
+            for c in tr.get("clips", []):
+                tin = int(c["timeline_in"])
+                cdur = int(c["duration"])
+                candidates.extend([tin, tin + cdur // 2, max(0, tin + cdur - 1)])
+            break
+    # Fill evenly to guarantee 10 distinct ticks within [0, dur - 1]
+    seen: set[int] = set()
+    ticks: list[int] = []
+    for t in candidates:
+        t_clamped = max(0, min(t, max(0, dur - 1)))
+        if t_clamped not in seen:
+            seen.add(t_clamped)
+            ticks.append(t_clamped)
+        if len(ticks) == 10:
+            break
+    step_count = 1
+    while len(ticks) < 10:
+        for k in range(1, 10 + step_count):
+            t_val = int(k * max(1, dur - 1) / (10 + step_count))
+            if t_val not in seen:
+                seen.add(t_val)
+                ticks.append(t_val)
+                if len(ticks) == 10:
+                    break
+        step_count += 1
+    ticks.sort()
+    return comp_id, ticks[:10]
+
+
+def capture_window_on_desk(
+    cmd: list[str],
+    out_png: pathlib.Path,
+    *,
+    extra_env: dict[str, str] | None = None,
+    settle_s: float = 3.0,
+    timeout_s: float = 35.0,
+    size: str = "1280x800",
+) -> dict[str, Any]:
+    """Start an isolated tools/desk, launch cmd, wait for window + pixels, take screenshot, stop cleanly."""
+    out_png.parent.mkdir(parents=True, exist_ok=True)
+    started = run_cmd([DESK, "start", "--size", size, "--hz", "120", "--no-portal", "--json"], timeout=45)
+    meta = json.loads(started.stdout)
+    desk_id = meta["id"]
+    desk_env = os.environ.copy()
+    desk_env.update(meta["env"])
+    if extra_env:
+        desk_env.update(extra_env)
+
+    log_path = pathlib.Path(meta["work"]) / "app.log"
+    proc: subprocess.Popen[str] | None = None
+    try:
+        with log_path.open("w", encoding="utf-8") as log_f:
+            proc = subprocess.Popen(cmd, env=desk_env, stdout=log_f, stderr=subprocess.STDOUT, text=True)
+        t0 = time.monotonic()
+        win_seen = False
+        while time.monotonic() - t0 < timeout_s:
+            if proc.poll() is not None:
+                tail = log_path.read_text(encoding="utf-8", errors="replace")[-1000:]
+                raise RuntimeError(f"app exited early (rc={proc.returncode}): {tail}")
+            w_res = run_cmd([DESK, "windows", desk_id], check=False, timeout=10)
+            if w_res.returncode == 0:
+                wins = json.loads(w_res.stdout)
+                if wins:
+                    win_seen = True
+                    break
+            time.sleep(0.25)
+        if not win_seen:
+            tail = log_path.read_text(encoding="utf-8", errors="replace")[-1000:]
+            raise RuntimeError(f"window did not appear within {timeout_s}s: {tail}")
+
+        # Let initial frames decode and paint
+        time.sleep(settle_s)
+        run_cmd([DESK, "shot", desk_id, out_png, "--screen"], timeout=20)
+        non_uniform, w, h = png_non_uniform(out_png)
+        return {"ok": non_uniform, "path": str(out_png), "width": w, "height": h}
+    finally:
+        if proc is not None and proc.poll() is None:
+            proc.terminate()
+            try:
+                proc.wait(timeout=5)
+            except subprocess.TimeoutExpired:
+                proc.kill()
+                proc.wait(timeout=5)
+        run_cmd([DESK, "stop", desk_id], check=False, timeout=20)
+
+
+# ---------------------------------------------------------------------------
+# Check 1: Same edit both ways
+# ---------------------------------------------------------------------------
+def check_edit(
+    work: pathlib.Path,
+    target_dir: pathlib.Path,
+    project_src: pathlib.Path,
+    shots_dir: pathlib.Path,
+) -> dict[str, Any]:
+    print("\n=== [1/6] Same edit both ways ===", flush=True)
+    orig_hash = sha256_file(project_src / "zonda.json")
+
+    rust_bins = ensure_rust_release_bins(target_dir, ["zonda", "zondad", "zonda-ui"])
+    timeline_bin = ensure_blood_release_bin("timeline.main", work / "bin" / "timeline")
+
+    same_work = work / "same-edit"
+    if same_work.exists():
+        shutil.rmtree(same_work)
+    same_work.mkdir(parents=True)
+
+    res = run_cmd(
+        [SAME_AS_RUST, timeline_bin, rust_bins["zonda"], rust_bins["zondad"], project_src, same_work],
+        timeout=360,
+    )
+    print(res.stdout.strip(), flush=True)
+
+    # Confirm original project was never mutated
+    if sha256_file(project_src / "zonda.json") != orig_hash:
+        raise RuntimeError("original project zonda.json was mutated!")
+
+    ours = same_work / "ours"
+    theirs = same_work / "theirs"
+
+    # Render 10 distinct ticks with Rust `zonda render-frame` on copies of both folders
+    comp_id, ticks = pick_ten_ticks(ours / "zonda.json")
+    render_work = work / "render-10"
+    if render_work.exists():
+        shutil.rmtree(render_work)
+    ours_r = render_work / "ours"
+    theirs_r = render_work / "theirs"
+    shutil.copytree(ours, ours_r)
+    shutil.copytree(theirs, theirs_r)
+
+    cli_env = {
+        "PATH": os.environ.get("PATH", "/usr/bin"),
+        "LANG": "C.UTF-8",
+        "HOME": str(render_work / "home"),
+        "ZONDA_CONFIG_DIR": str(render_work / "config"),
+        "ZONDA_RUNTIME_DIR": str(render_work / "runtime"),
+        "ZONDA_PROJECTS_DIR": str(render_work / "projects"),
+        "ZONDA_DAEMON_BIN": str(rust_bins["zondad"]),
+    }
+    (render_work / "home").mkdir(parents=True, exist_ok=True)
+
+    tick_results = []
+    max_channel_diff = 0
+    total_diff_pixels = 0
+    try:
+        for idx, t in enumerate(ticks):
+            out_name = f"gate-tick-{idx}.png"
+            for side_dir in (ours_r, theirs_r):
+                run_cmd(
+                    [
+                        rust_bins["zonda"],
+                        "render-frame",
+                        "--project",
+                        side_dir,
+                        "--composition",
+                        comp_id,
+                        "--t",
+                        str(t),
+                        "--out",
+                        out_name,
+                    ],
+                    env=cli_env,
+                    cwd=render_work,
+                    timeout=90,
+                )
+            diff_ch, diff_px, tot_px = compare_png_pixels(
+                ours_r / "exports" / out_name, theirs_r / "exports" / out_name
+            )
+            max_channel_diff = max(max_channel_diff, diff_ch)
+            total_diff_pixels += diff_px
+            tick_results.append({"tick": t, "max_diff": diff_ch, "diff_pixels": diff_px, "total_pixels": tot_px})
+    finally:
+        run_cmd([rust_bins["zonda"], "daemon", "stop"], env=cli_env, cwd=render_work, check=False, timeout=30)
+
+    print(
+        f"render-frame ({len(ticks)} ticks): max channel diff = {max_channel_diff}/255, "
+        f"differing pixels = {total_diff_pixels}",
+        flush=True,
+    )
+
+    # Pick a preview timestamp inside the first clip so both windows show a live decoded frame
+    doc_ours = json.loads((ours / "zonda.json").read_text(encoding="utf-8"))
+    preview_ms = 0
+    for comp in doc_ours.get("compositions", {}).values():
+        body = comp.get("body", {})
+        if body.get("kind") == "timed":
+            for tr in body["timeline"].get("tracks", []):
+                if tr.get("kind") == "video" and tr.get("visible", True) and tr.get("clips"):
+                    c0 = tr["clips"][0]
+                    mid_ticks = int(c0["timeline_in"]) + int(c0["duration"]) // 2
+                    preview_ms = int(mid_ticks * 1000 // SECOND)
+                    break
+            break
+
+    # Private desktop screenshots:
+    # 1) Rust zonda-ui opens Blood-edited copy (ours)
+    rust_ui_work = work / "rust-ui-env"
+    if rust_ui_work.exists():
+        shutil.rmtree(rust_ui_work)
+    (rust_ui_work / "projects").mkdir(parents=True)
+    ours_ui_copy = rust_ui_work / "projects" / "blood-edited"
+    shutil.copytree(ours, ours_ui_copy)
+    rust_shot_path = shots_dir / "rust-opens-blood.png"
+    rust_ui_env = {
+        "ZONDA_DAEMON_BIN": str(rust_bins["zondad"]),
+        "ZONDA_RUNTIME_DIR": str(rust_ui_work / "runtime"),
+        "ZONDA_CONFIG_DIR": str(rust_ui_work / "config"),
+        "ZONDA_PROJECTS_DIR": str(rust_ui_work / "projects"),
+    }
+    try:
+        rust_shot = capture_window_on_desk(
+            [
+                str(rust_bins["zonda-ui"]),
+                "--",
+                "--runtime-dir",
+                str(rust_ui_work / "runtime"),
+                "--config-dir",
+                str(rust_ui_work / "config"),
+                "--projects-dir",
+                str(rust_ui_work / "projects"),
+                "--project",
+                str(ours_ui_copy),
+                "--start-time",
+                f"{preview_ms / 1000.0:.3f}",
+            ],
+            rust_shot_path,
+            extra_env=rust_ui_env,
+            settle_s=4.5,
+        )
+    finally:
+        stop_env = os.environ.copy()
+        stop_env.update(rust_ui_env)
+        run_cmd([rust_bins["zonda"], "daemon", "stop"], env=stop_env, check=False, timeout=20)
+    print(f"Rust zonda-ui opens Blood folder: {rust_shot}", flush=True)
+
+    # 2) Blood timeline opens Rust-edited copy (theirs)
+    blood_ui_copy = work / "blood-opens-rust-copy"
+    if blood_ui_copy.exists():
+        shutil.rmtree(blood_ui_copy)
+    shutil.copytree(theirs, blood_ui_copy)
+    blood_shot_path = shots_dir / "blood-opens-rust.png"
+    blood_shot = capture_window_on_desk(
+        [str(timeline_bin), str(blood_ui_copy), "--no-sound", "--size", "1280", "800", "--at", str(preview_ms)],
+        blood_shot_path,
+        settle_s=3.0,
+    )
+    print(f"Blood timeline opens Rust folder: {blood_shot}", flush=True)
+
+    passed = (
+        res.returncode == 0
+        and max_channel_diff == 0
+        and total_diff_pixels == 0
+        and rust_shot["ok"]
+        and blood_shot["ok"]
+    )
+    return {
+        "passed": passed,
+        "same_as_rust": res.stdout.strip().splitlines(),
+        "render_frame": {
+            "ticks": tick_results,
+            "max_channel_diff": max_channel_diff,
+            "total_diff_pixels": total_diff_pixels,
+        },
+        "shots": {"rust_opens_blood": rust_shot, "blood_opens_rust": blood_shot},
+    }
+
+
+# ---------------------------------------------------------------------------
+# Private compositor helper (weston via tools/measure/private or Sway via tools/desk)
+# ---------------------------------------------------------------------------
+def has_weston() -> bool:
+    zw = os.environ.get("ZONDA_WESTON")
+    if zw:
+        return (pathlib.Path(zw) / "usr" / "bin" / "weston").is_file()
+    return shutil.which("weston") is not None
+
+
+def run_in_private_120hz(cmd: list[str | pathlib.Path], *, timeout: int = 180) -> subprocess.CompletedProcess[str]:
+    if has_weston():
+        return run_cmd([PRIVATE, "--hz", "120", "--size", "1920x1080", *cmd], timeout=timeout)
+    started = run_cmd([DESK, "start", "--size", "1920x1080", "--hz", "120", "--no-portal", "--json"], timeout=45)
+    meta = json.loads(started.stdout)
+    desk_id = meta["id"]
+    env = os.environ.copy()
+    env.update(meta["env"])
+    try:
+        return run_cmd(cmd, env=env, timeout=timeout)
+    finally:
+        run_cmd([DESK, "stop", desk_id], check=False, timeout=20)
+
+
+# ---------------------------------------------------------------------------
+# Check 2: Speed (1080p60 at 120 Hz)
+# ---------------------------------------------------------------------------
+def parse_bench_line(text: str, prefix: str) -> dict[str, float] | None:
+    m = re.search(
+        rf"^\s*{re.escape(prefix)}:\s+(?:median|p50)\s+([0-9.]+)\s+p95\s+([0-9.]+)\s+p99\s+([0-9.]+)\s+max\s+([0-9.]+)\s+ms",
+        text,
+        re.MULTILINE,
+    )
+    if not m:
+        return None
+    return {
+        "median_ms": float(m.group(1)),
+        "p95_ms": float(m.group(2)),
+        "p99_ms": float(m.group(3)),
+        "max_ms": float(m.group(4)),
+    }
+
+
+def check_speed(work: pathlib.Path, scratch: pathlib.Path, frames: int, repeats: int) -> dict[str, Any]:
+    print(f"\n=== [2/6] Speed (1080p60 at 120 Hz, {frames} refreshes x {repeats}) ===", flush=True)
+    media_work = scratch / "media"
+    media_work.mkdir(parents=True, exist_ok=True)
+    clips_dir = media_work / "clips"
+    run_cmd([MAKE_MEDIA, clips_dir])
+
+    player_check = ensure_blood_release_bin("player_check.main", media_work / "player_check")
+    timeline_bin = ensure_blood_release_bin("timeline.main", work / "bin" / "timeline")
+
+    bench_file = clips_dir / "bench-1080p60.mp4"
+    half = int(1.5 * SECOND)
+    spans_path = work / "bench-1080p60.spans"
+    spans_path.write_text(
+        f"duration {2 * half}\nspan 0 {half} {SECOND} {bench_file}\nspan {half} {half} {int(11.29 * SECOND)} {bench_file}\n",
+        encoding="utf-8",
+    )
+
+    player_runs = []
+    for i in range(1, repeats + 1):
+        load1 = os.getloadavg()[0]
+        r = run_in_private_120hz([player_check, spans_path, "--window-bench", str(frames)], timeout=120)
+        out = r.stdout.strip()
+        print(f"-- player_check window run {i} (load {load1:.1f}):\n{out}", flush=True)
+        cpu = parse_bench_line(out, "cpu + submit")
+        cut_cpu = parse_bench_line(out, "0.1 s after a cut: cpu + submit")
+        m_miss = re.search(r"(\d+)\s+missed refreshes,\s+(\d+)\s+late pictures", out)
+        player_runs.append(
+            {
+                "run": i,
+                "load1": round(load1, 2),
+                "cpu_submit": cpu,
+                "cut_cpu_submit": cut_cpu,
+                "missed_refreshes": int(m_miss.group(1)) if m_miss else None,
+                "late_pictures": int(m_miss.group(2)) if m_miss else None,
+            }
+        )
+
+    # Full Blood timeline editor window on 1080p60 (2 clips with a cut)
+    tl_proj = make_1080p60_project(work / "bench-1080p60-project", clips_dir)
+    tl_load = os.getloadavg()[0]
+    tl_res = run_in_private_120hz([timeline_bin, tl_proj, "--bench", str(frames), "--window", "--no-sound"], timeout=180)
+    tl_out = tl_res.stdout.strip()
+    print(f"-- timeline window 1080p60 (load {tl_load:.1f}):\n{tl_out}", flush=True)
+
+    # Extract "playing, all in view" block from timeline --bench
+    all_in_view = tl_out.split("playing, zoomed in")[0]
+    tl_whole = parse_bench_line(all_in_view, "whole refresh")
+    m_late = re.search(r"(\d+)\s+drawn,\s+(\d+)\s+new pictures,\s+(\d+)\s+of them late", all_in_view)
+
+    # Also measure live cuts during playback in the window (on a fresh copy)
+    tl_cuts_proj = work / "bench-1080p60-cuts-project"
+    if tl_cuts_proj.exists():
+        shutil.rmtree(tl_cuts_proj)
+    shutil.copytree(tl_proj, tl_cuts_proj)
+    cuts_load = os.getloadavg()[0]
+    cuts_res = run_in_private_120hz(
+        [timeline_bin, tl_cuts_proj, "--bench", str(min(frames, 600)), "--cuts", "--window", "--mute"],
+        timeout=180,
+    )
+    cuts_out = cuts_res.stdout.strip()
+    print(f"-- timeline window live cuts (load {cuts_load:.1f}):\n{cuts_out}", flush=True)
+    cutting_sec = cuts_out.split("playing while clips are cut")[-1]
+    cuts_no_edit = parse_bench_line(cutting_sec, "refresh without an edit")
+    cuts_with_edit = parse_bench_line(cutting_sec, "refresh with an edit or its answer")
+    m_cuts_miss = re.search(
+        r"(\d+)\s+refreshes missed,\s+(\d+)\s+of them with an edit or its answer;\s+(\d+)\s+pictures late,\s+(\d+)\s+gaps in the sound",
+        cutting_sec,
+    )
+
+    p_medians = [r["cpu_submit"]["median_ms"] for r in player_runs if r["cpu_submit"]]
+    p_p99s = [r["cpu_submit"]["p99_ms"] for r in player_runs if r["cpu_submit"]]
+    p_missed = sum(r["missed_refreshes"] or 0 for r in player_runs)
+
+    # Budget at 120 Hz is 8.33 ms; target for player is ~0.5 ms median, < 8.33 ms p99
+    passed = (
+        bool(p_medians)
+        and statistics.median(p_medians) < 2.0
+        and max(p_p99s) < 8.33
+        and tl_whole is not None
+        and tl_whole["p99_ms"] < 8.33
+    )
+    return {
+        "passed": passed,
+        "compositor": "weston+screen-clock" if has_weston() else "sway (tools/desk)",
+        "player_window": {
+            "runs": player_runs,
+            "median_of_medians_ms": round(statistics.median(p_medians), 3) if p_medians else None,
+            "worst_p99_ms": round(max(p_p99s), 3) if p_p99s else None,
+            "total_missed_refreshes": p_missed,
+        },
+        "timeline_window": {
+            "load1": round(tl_load, 2),
+            "all_in_view_whole_refresh": tl_whole,
+            "late_pictures": int(m_late.group(3)) if m_late else None,
+        },
+        "timeline_live_cuts": {
+            "load1": round(cuts_load, 2),
+            "refresh_without_edit": cuts_no_edit,
+            "refresh_with_edit": cuts_with_edit,
+            "missed_refreshes": int(m_cuts_miss.group(1)) if m_cuts_miss else None,
+            "missed_with_edit": int(m_cuts_miss.group(2)) if m_cuts_miss else None,
+            "sound_gaps": int(m_cuts_miss.group(4)) if m_cuts_miss else None,
+        },
+    }
+
+
+# ---------------------------------------------------------------------------
+# Check 3: Sync (5 scenarios x 5 runs, limit 4.0 ms)
+# ---------------------------------------------------------------------------
+SYNC_SCENARIOS: dict[str, tuple[float, list[tuple[float, float, float]], list[tuple[Any, ...]]]] = {
+    # 1. From the start (first 5 s)
+    "start": (20, [(0, 20, 0)], [(5200, "quit")]),
+    # 2. Across a trimmed cut (clip 0: 0..3s @ src 0s; clip 1: 3..8s @ src 8s -> 5s trimmed out at t=3s)
+    "trimmed_cut": (8, [(0, 3, 0), (3, 5, 8)], [(7200, "quit")]),
+    # 3. After a cut (split clip mid-playback via set_spans at 2.4s, then play across the cut at 4.0s)
+    "after_cut": (
+        12,
+        [(0, 12, 0)],
+        [(2400, "spans", 2.4, [(0, 4, 0), (4, 8, 4)]), (7200, "quit")],
+    ),
+    # 4. After an undo (start on trimmed edit, undo back to unedited timeline at 2.4s via set_spans)
+    "after_undo": (
+        12,
+        [(0, 3, 0), (3, 9, 8)],
+        [(2400, "spans", 2.4, [(0, 12, 0)]), (7200, "quit")],
+    ),
+    # 5. After a seek (forward, back, onto a beep, between beeps, while playing and paused)
+    "after_seek": (
+        20,
+        [(0, 20, 0)],
+        [
+            (2400, "seek", 7),
+            (4700, "seek", 12.5),
+            (7500, "seek", 3),
+            (9400, "pause"),
+            (9800, "seek", 5),
+            (10300, "play"),
+            (12600, "seek", 14.3),
+            (14000, "quit"),
+        ],
+    ),
+}
+
+
+def _due_flash(clips: list[tuple[float, float, float]], duration: float, position: int) -> tuple[int, int] | None:
+    pos = position % int(duration * SECOND)
+    for i, (start, length, source) in enumerate(clips):
+        inside = pos - int(start * SECOND)
+        if 0 <= inside < int(length * SECOND):
+            return i, (inside + int(source * SECOND)) * 60 // SECOND * SECOND // 60
+    return None
+
+
+def _judge_sync(
+    duration: float,
+    clips: list[tuple[float, float, float]],
+    steps: list[tuple[Any, ...]],
+    log: list[list[str]],
+    heard: list[list[str]],
+) -> tuple[list[list[float] | None], list[str], int]:
+    beeps = [int(w[1]) for w in heard if w and w[0] == "beep"]
+    ends = [int(w[1]) for w in heard if w and w[0] == "quiet"]
+    lost = sum(1 for w in heard if w and w[0] == "lost")
+    todo = list(steps)
+    cur_clips = clips
+    out: list[list[float] | None] = []
+    wrong: list[str] = []
+    lit = False
+    running = False
+    on: int | None = None
+    for w in log:
+        if not w:
+            continue
+        if w[0] == "call":
+            step = todo.pop(0)
+            if step[1] == "spans":
+                cur_clips = step[3]
+            if step[1] != "play":
+                running, on, lit = False, None, False
+        elif w[0] == "start":
+            running = True
+            if lit:
+                on = int(w[1])
+        elif w[0] == "picture":
+            shown, position = int(w[1]), int(w[2])
+            now = None if w[3] == "gap" else (int(w[3]), int(w[4]))
+            if now != _due_flash(cur_clips, duration, position):
+                wrong.append(" ".join(w))
+            was, lit = lit, now is not None and now[1] % SECOND < FLASH
+            if running and lit and not was:
+                on = shown
+            if running and was and not lit and on is not None:
+                pair = [
+                    min(((s - p) / 1e6 for s in sounds), key=abs, default=1e9)
+                    for sounds, p in ((beeps, on), (ends, shown))
+                ]
+                out.append(pair if max(map(abs, pair)) < 400 else None)
+                on = None
+    return out, wrong, lost
+
+
+def _run_sync_worker(media_work: pathlib.Path, runs: int, out_json: pathlib.Path) -> int:
+    """Executed inside the private compositor + PipeWire session."""
+    clips_dir = media_work / "clips"
+    flash_file = clips_dir / "flash-and-beep.mp4"
+    probe_bin = media_work / "beep-probe"
+    player_check = media_work / "player_check"
+
+    def write_spans(tag: str, duration: float, clips: list[tuple[float, float, float]]) -> pathlib.Path:
+        p = media_work / f"gate-{tag}.spans"
+        lines = [f"duration {int(duration * SECOND)}"]
+        for a, b, c in clips:
+            lines.append(f"span {int(a * SECOND)} {int(b * SECOND)} {int(c * SECOND)} {flash_file}")
+        p.write_text("\n".join(lines) + "\n", encoding="utf-8")
+        return p
+
+    summary: dict[str, Any] = {"limit_ms": SYNC_LIMIT_MS, "runs_per_scenario": runs, "scenarios": {}}
+    all_ok = True
+
+    for name, (duration, clips, steps) in SYNC_SCENARIOS.items():
+        scen_runs = []
+        scen_worst = 0.0
+        scen_wrong = 0
+        scen_failed = 0
+        for run_idx in range(1, runs + 1):
+            load1 = os.getloadavg()[0]
+            script_lines = []
+            for n, (ms, what, *rest) in enumerate(steps):
+                if what == "spans":
+                    at_ticks = int(rest[0] * SECOND)
+                    sp = write_spans(f"{name}-{n}", duration, rest[1])
+                    script_lines.append(f"{ms} spans {at_ticks} {sp}")
+                elif what == "seek":
+                    script_lines.append(f"{ms} seek {int(rest[0] * SECOND)}")
+                else:
+                    script_lines.append(f"{ms} {what}")
+            script_path = media_work / "gate-sync.steps"
+            script_path.write_text("\n".join(script_lines) + "\n", encoding="utf-8")
+            initial_spans = write_spans(f"{name}-init", duration, clips)
+
+            probe = subprocess.Popen([str(probe_bin)], stdout=subprocess.PIPE, text=True)
+            time.sleep(0.6)
+            try:
+                proc = subprocess.run(
+                    [str(player_check), str(initial_spans), "--do", str(script_path), "--sound", "--log"],
+                    capture_output=True,
+                    text=True,
+                    timeout=90,
+                )
+                time.sleep(0.3)
+            finally:
+                probe.send_signal(signal.SIGTERM)
+                heard_raw = probe.communicate(timeout=10)[0]
+
+            log = [ln.split() for ln in proc.stderr.splitlines()]
+            heard = [ln.split() for ln in heard_raw.splitlines()]
+            found, wrong, lost = _judge_sync(duration, clips, steps, log, heard)
+            all_off = [abs(e) for f in found if f for e in f]
+            largest = max(all_off, default=999.0)
+            missing_flash = (not found) or (None in found)
+            run_ok = (not missing_flash) and (largest <= SYNC_LIMIT_MS) and (not wrong)
+            if not run_ok:
+                scen_failed += 1
+                all_ok = False
+            scen_worst = max(scen_worst, largest)
+            scen_wrong += len(wrong)
+            flashes_fmt = " ".join("none" if f is None else f"{f[0]:+.1f}/{f[1]:+.1f}" for f in found)
+            print(
+                f"  {name:<12} run {run_idx}/{runs} (load {load1:.1f}): max {largest:.2f} ms, "
+                f"wrong={len(wrong)}, speaker_gaps={lost} [{flashes_fmt}]",
+                flush=True,
+            )
+            scen_runs.append(
+                {
+                    "run": run_idx,
+                    "load1": round(load1, 2),
+                    "largest_ms": round(largest, 3),
+                    "wrong_pictures": len(wrong),
+                    "speaker_gaps": lost,
+                    "flashes_ms": [[round(x, 2) for x in f] if f else None for f in found],
+                    "ok": run_ok,
+                }
+            )
+        summary["scenarios"][name] = {
+            "passed": scen_failed == 0,
+            "failed_runs": scen_failed,
+            "worst_ms": round(scen_worst, 3),
+            "total_wrong_pictures": scen_wrong,
+            "runs": scen_runs,
+        }
+    summary["passed"] = all_ok
+    out_json.write_text(json.dumps(summary, indent=2) + "\n", encoding="utf-8")
+    return 0
+
+
+def check_sync(work: pathlib.Path, scratch: pathlib.Path, runs: int) -> dict[str, Any]:
+    print(f"\n=== [3/6] Audio/Video sync ({runs} runs x 5 scenarios, limit {SYNC_LIMIT_MS:.1f} ms) ===", flush=True)
+    media_work = scratch / "media"
+    media_work.mkdir(parents=True, exist_ok=True)
+    run_cmd([MAKE_MEDIA, media_work / "clips"])
+    ensure_blood_release_bin("player_check.main", media_work / "player_check")
+
+    # Compile beep-probe
+    flags = run_cmd(["pkg-config", "--cflags", "--libs", "libpipewire-0.3"]).stdout.split()
+    tmp_probe = media_work / f"beep-probe.{os.getpid()}"
+    try:
+        run_cmd(["cc", "-O2", "-o", tmp_probe, HERE / "beep-probe.c", *flags, "-lm"])
+        os.replace(tmp_probe, media_work / "beep-probe")
+    except BaseException:
+        tmp_probe.unlink(missing_ok=True)
+        raise
+
+    out_json = work / "sync-results.json"
+    out_json.unlink(missing_ok=True)
+    r = run_in_private_120hz(
+        [sys.executable, __file__, "--_sync-worker", str(media_work), str(runs), str(out_json)],
+        timeout=max(300, runs * 120),
+    )
+    print(r.stdout.strip(), flush=True)
+    if r.stderr.strip():
+        print(r.stderr.strip(), file=sys.stderr, flush=True)
+    return json.loads(out_json.read_text(encoding="utf-8"))
+
+
+# ---------------------------------------------------------------------------
+# Check 4: Size (blood/tools/count-lines)
+# ---------------------------------------------------------------------------
+def check_size() -> dict[str, Any]:
+    print("\n=== [4/6] Code size (Phase 1 D5) ===", flush=True)
+    table = run_cmd([COUNT_LINES]).stdout
+    print(table.strip(), flush=True)
+    data = json.loads(run_cmd([COUNT_LINES, "--json"]).stdout)
+    data["passed"] = True
+    return data
+
+
+# ---------------------------------------------------------------------------
+# Check 5: Build time after a one-line edit (dev and release, Blood vs Rust)
+# ---------------------------------------------------------------------------
+def _apply_one_line_edit(path: pathlib.Path, marker: str, replacement: str) -> str:
+    orig = path.read_text(encoding="utf-8")
+    if marker not in orig:
+        raise RuntimeError(f"marker {marker!r} not found in {path}")
+    path.write_text(orig.replace(marker, replacement, 1), encoding="utf-8")
+    return orig
+
+
+def _time_cmd(cmd: list[str | pathlib.Path], cwd: pathlib.Path, env: dict[str, str]) -> float:
+    t0 = time.perf_counter()
+    run_cmd(cmd, cwd=cwd, env=env, timeout=1800)
+    return round(time.perf_counter() - t0, 3)
+
+
+def _time_heavy_cmd(cmd: list[str | pathlib.Path], cwd: pathlib.Path, env: dict[str, str]) -> float:
+    """Acquire blood/tools/heavy lock first, then time cmd cleanly without lock-wait bias."""
+    helper = (
+        "import subprocess, sys, time; "
+        "t0 = time.perf_counter(); "
+        "r = subprocess.run(sys.argv[1:]); "
+        "dt = time.perf_counter() - t0; "
+        "print(f'__GATE_TIME__={dt:.6f}', flush=True); "
+        "sys.exit(r.returncode)"
+    )
+    r = run_cmd([HEAVY, sys.executable, "-c", helper, *cmd], cwd=cwd, env=env, timeout=1800)
+    m = re.search(r"__GATE_TIME__=([0-9.]+)", r.stdout)
+    if not m:
+        raise RuntimeError(f"missing timing marker for {cmd}")
+    return round(float(m.group(1)), 3)
+
+
+def check_build(work: pathlib.Path, target_dir: pathlib.Path) -> dict[str, Any]:
+    print("\n=== [5/6] Build time after a one-line edit (dev & release, Blood vs Rust) ===", flush=True)
+    bench_root = work / "build-bench"
+    wt = bench_root / "repo"
+    if wt.exists():
+        run_cmd(["git", "worktree", "remove", "--force", wt], cwd=REPO, check=False)
+        if wt.exists():
+            shutil.rmtree(wt)
+    bench_root.mkdir(parents=True, exist_ok=True)
+    run_cmd(["git", "worktree", "add", "--detach", wt, "HEAD"], cwd=REPO)
+
+    wt_blood = wt / "blood"
+    wt_blood_bin = wt_blood / "tools" / "blood"
+    wt_out = bench_root / "out"
+    wt_out.mkdir(parents=True, exist_ok=True)
+    # Seed isolated Rust target dir via reflink copy of the already-warm CARGO_TARGET_DIR
+    # so external dependencies don't recompile from scratch while keeping caches clean.
+    rust_target = work / "build-bench-rust-target"
+    if not rust_target.exists() and target_dir.exists():
+        run_cmd(["cp", "-a", "--reflink=auto", target_dir, rust_target], timeout=120)
+    rust_env = os.environ.copy()
+    rust_env["CARGO_TARGET_DIR"] = str(rust_target)
+    blood_env = os.environ.copy()
+
+    results: dict[str, Any] = {"load1": round(os.getloadavg()[0], 2), "targets": {}}
+    try:
+        # Warm BOTH dev and release caches using the EXACT same `-p` invocations as the timed runs
+        # so Cargo feature unification never triggers unrelated dependency rebuilds during timing.
+        print("  warming Blood (dev & release) and Rust (dev & release) in scratch worktree...", flush=True)
+        run_cmd([wt_blood_bin, "build", "timeline.main", "-o", wt_out / "timeline-dev"], cwd=wt_blood, env=blood_env, timeout=600)
+        run_cmd([wt_blood_bin, "build", "timeline.main", "--release", "-o", wt_out / "timeline-rel"], cwd=wt_blood, env=blood_env, timeout=600)
+        run_cmd([wt_blood_bin, "check", "zonda.time", "zonda.engine"], cwd=wt_blood / "pkg", env=blood_env, timeout=300)
+        for rust_cmd in (
+            ["cargo", "build", "--locked", "-j8", "-p", "zonda-time"],
+            ["cargo", "build", "--release", "--locked", "-j8", "-p", "zonda-time"],
+            ["cargo", "build", "--locked", "-j8", "-p", "zonda-engine"],
+            ["cargo", "build", "--release", "--locked", "-j8", "-p", "zonda-engine"],
+            ["cargo", "build", "--locked", "-j8", "-p", "zonda-ui", "--bin", "zonda-ui"],
+            ["cargo", "build", "--release", "--locked", "-j8", "-p", "zonda-ui", "--bin", "zonda-ui"],
+            ["cargo", "build", "--locked", "-j8", "-p", "zondad", "--bin", "zondad"],
+            ["cargo", "build", "--release", "--locked", "-j8", "-p", "zondad", "--bin", "zondad"],
+        ):
+            run_cmd([HEAVY, *rust_cmd], cwd=wt, env=rust_env, timeout=1800)
+
+        # Unique per-run nonce so sccache / incremental caches compile a genuine fresh edit every run.
+        nonce = int(time.time())
+        edits = [
+            (
+                "time",
+                wt_blood / "pkg" / "time" / "ticks.blood",
+                "pub const TICKS_PER_SECOND: i64 = 705_600_000",
+                f"pub const TICKS_PER_SECOND: i64 = 705_600_000\nconst _GATE_TOUCH: i64 = {nonce}1",
+                wt / "crates" / "zonda-time" / "src" / "ticks.rs",
+                "pub const TICKS_PER_SECOND: i64 = 705_600_000;",
+                f"pub const TICKS_PER_SECOND: i64 = 705_600_000;\n#[allow(dead_code)] const _GATE_TOUCH: i64 = {nonce}1;",
+                "zonda.time",
+                "zonda-time",
+                "zonda-ui",
+            ),
+            (
+                "engine",
+                wt_blood / "pkg" / "engine" / "timeline.blood",
+                "namespace zonda.engine",
+                f"namespace zonda.engine\nconst _GATE_TOUCH: i64 = {nonce}1",
+                wt / "crates" / "zonda-engine" / "src" / "timeline.rs",
+                "use std::collections::{BTreeMap, BTreeSet};",
+                f"use std::collections::{{BTreeMap, BTreeSet}};\n#[allow(dead_code)] const _GATE_TOUCH: i64 = {nonce}1;",
+                "zonda.engine",
+                "zonda-engine",
+                "zondad",
+            ),
+            (
+                "window",
+                wt_blood / "apps" / "timeline" / "view.blood",
+                "namespace timeline",
+                f"namespace timeline\nconst _GATE_TOUCH: i64 = {nonce}1",
+                wt / "crates" / "zonda-ui" / "src" / "timeline.rs",
+                "use std::collections::BTreeSet;",
+                f"use std::collections::BTreeSet;\n#[allow(dead_code)] const _GATE_TOUCH: i64 = {nonce}1;",
+                None,
+                "zonda-ui",
+                "zonda-ui",
+            ),
+        ]
+
+        for name, b_file, b_old, b_new, r_file, r_old, r_new, b_pkg, r_pkg, r_bin in edits:
+            entry: dict[str, Any] = {"rust_bin": r_bin}
+            # Blood: each timed rebuild gets its own distinct 1-line edit so nothing is pre-warmed
+            orig_b = _apply_one_line_edit(b_file, b_old, b_new)
+            try:
+                entry["blood_dev_s"] = _time_cmd(
+                    [wt_blood_bin, "build", "timeline.main", "-o", wt_out / "timeline-dev"], wt_blood, blood_env
+                )
+            finally:
+                b_file.write_text(orig_b, encoding="utf-8")
+
+            orig_b = _apply_one_line_edit(b_file, b_old, b_new.replace(f"{nonce}1", f"{nonce}2"))
+            try:
+                entry["blood_release_s"] = _time_cmd(
+                    [wt_blood_bin, "build", "timeline.main", "--release", "-o", wt_out / "timeline-rel"],
+                    wt_blood,
+                    blood_env,
+                )
+            finally:
+                b_file.write_text(orig_b, encoding="utf-8")
+
+            if b_pkg:
+                orig_b = _apply_one_line_edit(b_file, b_old, b_new.replace(f"{nonce}1", f"{nonce}3"))
+                try:
+                    entry["blood_pkg_check_s"] = _time_cmd([wt_blood_bin, "check", b_pkg], wt_blood / "pkg", blood_env)
+                finally:
+                    b_file.write_text(orig_b, encoding="utf-8")
+
+            # Rust: each timed rebuild gets its own distinct 1-line edit so the target binary includes the edited crate
+            orig_r = _apply_one_line_edit(r_file, r_old, r_new)
+            try:
+                entry["rust_dev_s"] = _time_heavy_cmd(
+                    ["cargo", "build", "--locked", "-j8", "-p", r_bin, "--bin", r_bin],
+                    wt,
+                    rust_env,
+                )
+            finally:
+                r_file.write_text(orig_r, encoding="utf-8")
+
+            orig_r = _apply_one_line_edit(r_file, r_old, r_new.replace(f"{nonce}1;", f"{nonce}2;"))
+            try:
+                entry["rust_release_s"] = _time_heavy_cmd(
+                    ["cargo", "build", "--release", "--locked", "-j8", "-p", r_bin, "--bin", r_bin],
+                    wt,
+                    rust_env,
+                )
+            finally:
+                r_file.write_text(orig_r, encoding="utf-8")
+
+            if r_pkg != r_bin:
+                orig_r = _apply_one_line_edit(r_file, r_old, r_new.replace(f"{nonce}1;", f"{nonce}3;"))
+                try:
+                    entry["rust_crate_dev_s"] = _time_heavy_cmd(
+                        ["cargo", "build", "--locked", "-j8", "-p", r_pkg], wt, rust_env
+                    )
+                finally:
+                    r_file.write_text(orig_r, encoding="utf-8")
+
+                orig_r = _apply_one_line_edit(r_file, r_old, r_new.replace(f"{nonce}1;", f"{nonce}4;"))
+                try:
+                    entry["rust_crate_release_s"] = _time_heavy_cmd(
+                        ["cargo", "build", "--release", "--locked", "-j8", "-p", r_pkg], wt, rust_env
+                    )
+                finally:
+                    r_file.write_text(orig_r, encoding="utf-8")
+
+            print(
+                f"  {name:<7} | dev: Blood {entry['blood_dev_s']:5.2f}s vs Rust ({r_bin}) {entry['rust_dev_s']:5.2f}s | "
+                f"release: Blood {entry['blood_release_s']:5.2f}s vs Rust ({r_bin}) {entry['rust_release_s']:5.2f}s",
+                flush=True,
+            )
+            results["targets"][name] = entry
+
+        results["passed"] = True
+        return results
+    finally:
+        run_cmd(["git", "worktree", "remove", "--force", wt], cwd=REPO, check=False)
+        shutil.rmtree(bench_root, ignore_errors=True)
+
+
+# ---------------------------------------------------------------------------
+# Check 6: Full comparison harness
+# ---------------------------------------------------------------------------
+def check_harness() -> dict[str, Any]:
+    print("\n=== [6/6] Full comparison harness ===", flush=True)
+    t0 = time.perf_counter()
+    r = run_cmd([HEAVY, HARNESS_RUN], cwd=REPO, check=False, timeout=600)
+    elapsed = round(time.perf_counter() - t0, 2)
+    out = r.stdout.strip()
+    print(out, flush=True)
+    if r.stderr.strip():
+        print(r.stderr.strip(), file=sys.stderr, flush=True)
+    m_tot = re.search(r"(\d+)\s+comparisons?,\s+(\d+)\s+failures?", out)
+    return {
+        "passed": r.returncode == 0 and (m_tot is not None and int(m_tot.group(2)) == 0),
+        "returncode": r.returncode,
+        "elapsed_s": elapsed,
+        "total_comparisons": int(m_tot.group(1)) if m_tot else None,
+        "failures": int(m_tot.group(2)) if m_tot else None,
+        "output_tail": out.splitlines()[-25:],
+    }
+
+
+def main() -> int:
+    # Internal worker mode for running sync inside the private compositor/PipeWire session
+    if len(sys.argv) == 5 and sys.argv[1] == "--_sync-worker":
+        return _run_sync_worker(pathlib.Path(sys.argv[2]), int(sys.argv[3]), pathlib.Path(sys.argv[4]))
+
+    cli = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
+    cli.add_argument("--project", type=pathlib.Path, help="Project directory (read-only; defaults to $ZONDA_TRIAL_PROJECT or a synthetic 2-clip project)")
+    cli.add_argument("--shots-dir", type=pathlib.Path, help="Directory to save rust-opens-blood.png and blood-opens-rust.png")
+    cli.add_argument("--json", type=pathlib.Path, help="Write structured JSON results to this path")
+    cli.add_argument("--only", help=f"Comma-separated subset of {','.join(ALL_CHECKS)}")
+    cli.add_argument("--skip", help="Comma-separated checks to skip")
+    cli.add_argument("--sync-runs", type=int, default=5, help="Runs per sync scenario (default 5)")
+    cli.add_argument("--bench-frames", type=int, default=1200, help="Refreshes per speed run (default 1200)")
+    cli.add_argument("--bench-repeats", type=int, default=3, help="Speed benchmark repeats (default 3)")
+    args = cli.parse_args()
+
+    selected = list(ALL_CHECKS)
+    if args.only:
+        only = [s.strip() for s in args.only.split(",") if s.strip()]
+        bad = set(only) - set(ALL_CHECKS)
+        if bad:
+            cli.error(f"unknown check(s): {', '.join(sorted(bad))}")
+        selected = [c for c in ALL_CHECKS if c in only]
+    if args.skip:
+        skip = {s.strip() for s in args.skip.split(",") if s.strip()}
+        selected = [c for c in selected if c not in skip]
+
+    scratch = scratch_root()
+    work = scratch / "gate"
+    work.mkdir(parents=True, exist_ok=True)
+    target_dir = cargo_target_dir(scratch)
+    shots_dir = args.shots_dir.resolve() if args.shots_dir else (work / "shots")
+    shots_dir.mkdir(parents=True, exist_ok=True)
+
+    proj_env = os.environ.get("ZONDA_TRIAL_PROJECT")
+    project_src = args.project.resolve() if args.project else (pathlib.Path(proj_env).resolve() if proj_env else None)
+    if "edit" in selected and project_src is None:
+        project_src = make_synthetic_project(work / "synthetic-project", scratch / "media" / "clips")
+
+    report: dict[str, Any] = {"checks": {}}
+    if "edit" in selected:
+        assert project_src is not None
+        report["checks"]["edit"] = check_edit(work, target_dir, project_src, shots_dir)
+    if "speed" in selected:
+        report["checks"]["speed"] = check_speed(work, scratch, args.bench_frames, args.bench_repeats)
+    if "sync" in selected:
+        report["checks"]["sync"] = check_sync(work, scratch, args.sync_runs)
+    if "size" in selected:
+        report["checks"]["size"] = check_size()
+    if "build" in selected:
+        report["checks"]["build"] = check_build(work, target_dir)
+    if "harness" in selected:
+        report["checks"]["harness"] = check_harness()
+
+    all_passed = all(c.get("passed", False) for c in report["checks"].values())
+    report["passed"] = all_passed
+
+    print("\n=== Phase 1 Gate Summary ===", flush=True)
+    for name in selected:
+        status = "PASS" if report["checks"][name].get("passed") else "FAIL"
+        print(f"  {name:<10} {status}", flush=True)
+    print(f"OVERALL: {'PASS' if all_passed else 'FAIL'}", flush=True)
+
+    if args.json:
+        args.json.parent.mkdir(parents=True, exist_ok=True)
+        args.json.write_text(json.dumps(report, indent=2) + "\n", encoding="utf-8")
+
+    return 0 if all_passed else 1
+
+
+if __name__ == "__main__":
+    import traceback
+
+    try:
+        sys.exit(main())
+    except Exception:
+        traceback.print_exc(file=sys.stdout)
+        sys.stdout.flush()
+        sys.exit(1)

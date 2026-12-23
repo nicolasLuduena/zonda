@@ -1,0 +1,464 @@
+/// Translated from the `turn_compare` tests at the end of `crates/zonda-ui/src/shell.rs`: the whole
+/// window without a daemon. What needs a window that can hold pictures is in `overlay_tests.blood`.
+///
+/// Rust also ends a comparison when a copy doc is typed in, saved or made. Those tests belong to the
+/// copy docs (U11), which must ask `.UncoverCanvas(.Compare)`.
+namespace zonda_ui.panels.compare
+
+/// Two still slides ("d1-social"), a still that no deliverable shows ("comp-orphan"), and a reel ("d2-reel").
+priv const PROJECT: str = """
+    {"schema_version":1,"title":"Compare Test","created_at":"2026-12-20T00:00:00Z","updated_at":"2026-12-20T00:00:00Z",
+     "compositions":{
+       "comp-social":{"id":"comp-social","name":"Carousel","body":{"kind":"static","pages":[
+         {"id":"page-1","name":"Slide 1","width":320,"height":240,"background":{"r":0.0,"g":0.0,"b":1.0,"a":1.0},"layers":[]},
+         {"id":"page-2","name":"Slide 2","width":320,"height":240,"background":{"r":0.0,"g":0.0,"b":1.0,"a":1.0},"layers":[]}]}},
+       "comp-orphan":{"id":"comp-orphan","name":"Orphan","body":{"kind":"static","pages":[{"id":"p1","name":"Slide 1","width":64,"height":64,"background":{"r":0.0,"g":0.0,"b":0.0,"a":1.0},"layers":[]}]}},
+       "comp-v":{"id":"comp-v","name":"Reel","body":{"kind":"timed","timeline":{"width":320,"height":180,"background":{"r":0.0,"g":0.0,"b":0.0,"a":1.0},"frame_rate":{"num":30,"den":1},"duration":1411200000,"tracks":[]}}}},
+     "deliverables":{
+       "d1-social":{"id":"d1-social","name":"Carousel Post","composition_id":"comp-social","format":"png","width":320,"height":240},
+       "d2-reel":{"id":"d2-reel","name":"Reel","composition_id":"comp-v","format":"mp4","width":320,"height":180}}}
+    """
+
+priv const DIR: str = "/projects/CompareTest"
+
+priv fn picture_of(dir: str, revision: u64) -> zonda_ui.Picture fails { zonda.doc.DocError } {
+    let m = zonda_ui.Mirror { project_dir: dir.clone(), revision, can_undo: true, project: zonda.doc.Project.from_json_str(PROJECT)?, project_json: PROJECT }
+    zonda_ui.Picture { recent: [], mirror: .Some(move m), ws_live: true, commands_json: "", enabled_commands: ["edit.undo", "edit.redo"] }
+}
+
+/// The turn that led from revision 1 to 2.
+priv fn link() -> zonda.chats.TurnSnapshotLink {
+    zonda.chats.TurnSnapshotLink { pre_snapshot_id: "snap-000001", post_snapshot_id: "snap-000002", pre_revision: 1, post_revision: 2 }
+}
+
+/// A thread "t1" whose turn "turn-1" has the link above.
+priv fn thread() -> zonda.chats.ChatThread {
+    let turn = zonda.chats.ChatTurn {
+        turn_id: "turn-1", turn_index: 1, prompt: "Go", assistant_text: "Done", thought_text: .None, steps: [], attachments: []
+        status: .Completed, stop_reason: .Some(.EndTurn), error: .None, started_at: "2026-12-20T00:00:00Z", completed_at: .Some("2026-12-20T00:00:01Z")
+        snapshot_link: .Some(link()), diff_summary: .None
+    }
+    zonda.chats.ChatThread {
+        schema_version: 1, id: "t1", project_dir: DIR, profile: .Mock, title: .Some("Thread"), preferences: zonda.chats.ChatThreadPreferences.default()
+        created_at: "2026-12-20T00:00:00Z", updated_at: "2026-12-20T00:00:01Z", turns: [move turn]
+    }
+}
+
+/// The window with the project at `revision` and that thread.
+priv fn window_at(revision: u64, locale: str = "en") -> probe.Stage<zonda_ui.Shell, zonda_ui.Msg> fails { zonda.i18n.Error, zonda.doc.DocError } {
+    let s: probe.Stage<zonda_ui.Shell, zonda_ui.Msg> = probe.Stage.open(zonda_ui.Shell.new(zonda_ui.LaunchConfig { locale: .Some(locale.clone()) }, true)?, zonda_ui.WINDOW_W, zonda_ui.WINDOW_H)
+    s.app.take_in(.Connected { pid: 1u32, port: 2u16, picture: picture_of(DIR, revision)? })
+    s.app.panels.chat.pane.select_loaded_thread(thread())
+    s.app.errands.clear()
+    s.scene.invalidate()
+    s.pass(0.1)
+    s
+}
+
+priv fn send(mut s: probe.Stage<zonda_ui.Shell, zonda_ui.Msg>, msg: zonda_ui.Msg) {
+    let cmds = ui.Cmds.new<zonda_ui.Msg>()
+    s.app.on(msg, mut cmds)
+}
+
+/// Presses Compare under the turn.
+priv fn compare(mut s: probe.Stage<zonda_ui.Shell, zonda_ui.Msg>) { send(mut s, zonda_ui.from_chat(.ToggleCompareTurn { thread_id: "t1", turn_id: "turn-1" })) }
+
+priv fn is_comparing(s: probe.Stage<zonda_ui.Shell, zonda_ui.Msg>) -> bool { s.app.desk.over_canvas == .Some(.Compare) && s.app.panels.compare.turn.is_active() }
+
+/// Nothing of the comparison is left, and the button under the turn says so too.
+priv fn is_over(s: probe.Stage<zonda_ui.Shell, zonda_ui.Msg>) -> bool {
+    let c = s.app.panels.compare
+    s.app.desk.over_canvas is .None && !c.turn.is_active() && c.before.key is .None && c.after.key is .None && c.before.asked is .None && c.after.asked is .None && s.app.panels.chat.comparing_turn is .None
+}
+
+/// A picture that the window asked for since the last look.
+priv struct Asked { tag: str, body: str }
+
+priv fn asked(mut s: probe.Stage<zonda_ui.Shell, zonda_ui.Msg>) -> Vec<Asked> {
+    let all: Vec<Asked> = []
+    for e in s.app.errands {
+        if e.from == .Compare && e.ask is .Call { tag, route, body, project_dir, edits } {
+            assert route == "/v1/projects/render-frame" && project_dir == .Some(DIR) && !edits
+            all.push(Asked { tag: tag.clone(), body: (body ?? "").clone() })
+        }
+    }
+    s.app.errands.clear()
+    all
+}
+
+priv fn of(a: Asked, snapshot: str, target: str) -> bool { a.body.contains("\"snapshot_id\":\"$snapshot\"") && a.body.contains(target) && a.body.contains("\"show_safe_zones\":false") }
+
+priv fn answer(mut s: probe.Stage<zonda_ui.Shell, zonda_ui.Msg>, tag: str, move result: Result<str, str>) {
+    let out = zonda_ui.Out.new()
+    hear(mut s.app.panels.compare, .Answer { tag: tag.clone(), result: move result }, s.app.desk, mut out)
+}
+
+priv fn png(w: u32, h: u32, color: [u8; 4]) -> Vec<u8> fails { zonda.picture.PictureError } {
+    let pixels: Vec<u8> = []
+    for _ in 0..w.to_u64() * h.to_u64() { for c in color { pixels.push(c) } }
+    zonda.picture.encode_png_bytes(zonda.picture.RgbaImageBuffer.new(w, h, move pixels)?)?
+}
+
+priv fn base64(bytes: [u8]) -> str {
+    let letters = b"ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/"
+    let out: Vec<u8> = []
+    let i: u64 = 0
+    while i < bytes.len {
+        let n = bytes.len - i
+        let three = (bytes[i].to_u64() << 16) | (if n > 1 { bytes[i + 1].to_u64() << 8 } else { 0 }) | (if n > 2 { bytes[i + 2].to_u64() } else { 0 })
+        out.push(letters[(three >> 18) & 63])
+        out.push(letters[(three >> 12) & 63])
+        out.push(if n > 1 { letters[(three >> 6) & 63] } else { '=' })
+        out.push(if n > 2 { letters[three & 63] } else { '=' })
+        i += 3
+    }
+    std.text.from_utf8_lossy(out.view_of())
+}
+
+/// What the daemon answers with the picture `bytes` of a page, in the reply itself or, with
+/// `file`, in the project's cache.
+priv fn page_reply(dir: str, page: u64, w: u32, h: u32, bytes: [u8], file: Option<str> = .None) -> str {
+    let at = file ?? ".zonda/cache/qa/frame.png"
+    let j = std.json.Writer.new()
+    j.begin_object()
+    j.field_str("project_dir", dir)
+    j.field_str("deliverable_id", "d1-social")
+    j.field_str("composition_id", "comp-social")
+    j.key("target")
+    j.begin_object()
+    j.field_str("kind", "page")
+    j.field_u64("page_index", page)
+    j.end_object()
+    j.field_bool("show_safe_zones", false)
+    j.field_u64("width", w.to_u64())
+    j.field_u64("height", h.to_u64())
+    j.field_str("relative_path", at)
+    j.field_str("output_path", std.path.join(dir, at))
+    j.field_str("mime_type", "image/png")
+    j.field_u64("png_bytes", bytes.len)
+    j.field_str("sha256", zonda.doc.sha256_bytes(bytes))
+    if file is .Some(_) { j.field_null("png_base64") } else { j.field_str("png_base64", base64(bytes)) }
+    j.key("diagnostics")
+    j.begin_array()
+    j.end_array()
+    j.end_object()
+    j.finish()
+}
+
+/// The picture of `page` of the project on the stages.
+priv fn page_ok(page: u64) -> Result<str, str> fails { zonda.picture.PictureError } { .Ok(page_reply(DIR, page, 2, 2, png(2, 2, [255, 0, 0, 255])?.view_of())) }
+
+priv fn session(s: probe.Stage<zonda_ui.Shell, zonda_ui.Msg>) -> TurnCompareSession { s.app.panels.compare.turn.active() ?? TurnCompareSession { thread_id: "", turn_id: "", snapshot_link: link() } }
+
+test "the last turn needs one picture, and the button under it starts and ends the comparison" {
+    let s = window_at(2)?
+    compare(mut s)
+    assert is_comparing(s) && session(s).thread_id == "t1" && session(s).turn_id == "turn-1" && session(s).loading
+    let all = asked(mut s)
+    assert all.len() == 1 && of(all[0], "snap-000001", "\"page_index\":0")
+    assert !is_resolved(s.app.panels.compare, s.app.desk)
+    answer(mut s, all[0].tag, page_ok(0)?)
+    assert is_resolved(s.app.panels.compare, s.app.desk) && !session(s).loading
+    compare(mut s)
+    assert is_over(s)
+    // And from the start again: nothing is left of the first time.
+    compare(mut s)
+    assert is_comparing(s) && session(s).loading && asked(mut s).len() == 1
+    // An answer to the first comparison is nothing to this one.
+    answer(mut s, all[0].tag, page_ok(0)?)
+    assert session(s).loading && s.app.panels.compare.before.key is .None
+}
+
+test "whatever changes the project ends the comparison; what only reads doesn't" {
+    let s = window_at(2)?
+    // A prompt from the composer.
+    compare(mut s)
+    s.app.panels.chat.composer_input = "Make it brighter"
+    send(mut s, zonda_ui.from_chat(.SubmitComposer))
+    assert is_over(s)
+
+    // Every edit, before it is even sent.
+    let edits: Vec<zonda_ui.Ask> = [.Edit { tag: "x", transaction: "{}" }, .Undo, .Redo]
+    for route in ENDING_ROUTES { edits.push(.Call { tag: "x", route: route.clone(), body: .None, project_dir: .Some(DIR), edits: true }) }
+    for ask in move edits {
+        compare(mut s)
+        assert is_comparing(s)
+        s.app.do_ask(.Media, move ask)
+        s.app.settle()
+        assert is_over(s)
+    }
+    compare(mut s)
+    send(mut s, .Undo)
+    assert is_over(s)
+
+    compare(mut s)
+    s.app.do_ask(.Media, .Call { tag: "x", route: "/v1/projects/media/import", body: .None, project_dir: .Some(DIR), edits: false })
+    s.app.do_ask(.Export, .Call { tag: "x", route: "/v1/export/start", body: .None, project_dir: .Some(DIR), edits: true })
+    s.app.settle()
+    assert is_comparing(s)
+}
+
+test "a newer project, a lost connection and another project end the comparison" {
+    let s = window_at(2)?
+    for ours in [true, false] {
+        compare(mut s)
+        assert is_comparing(s)
+        s.app.take_in(.Synced { ours, picture: picture_of(DIR, 3)? })
+        assert is_over(s)
+    }
+    compare(mut s)
+    s.app.take_in(.Disconnected { reason: "lost" })
+    assert is_over(s)
+
+    let t = window_at(2)?
+    compare(mut t)
+    t.app.do_ask(.Player, .PlayheadAt { ticks: 500, settled: false })
+    assert t.app.panels.compare.playhead == 500
+    t.app.take_in(.Opened(picture_of("/projects/Other", 0)?))
+    assert is_over(t) && t.app.panels.compare.playhead == 0
+}
+
+test "an older turn needs two pictures, of the page that the canvas shows" {
+    let s = window_at(5)?
+    assert active_target(s.app.desk, 0) == .Some(("d1-social", .Page(0)))
+    compare(mut s)
+    assert session(s).loading
+    let first = asked(mut s)
+    assert first.len() == 2 && of(first[0], "snap-000001", "\"page_index\":0") && of(first[1], "snap-000002", "\"page_index\":0")
+
+    // An answer under a tag that nobody waits for.
+    answer(mut s, "compare-frame-99", page_ok(99)?)
+    assert s.app.panels.compare.before.key is .None && session(s).loading && session(s).error is .None
+
+    answer(mut s, first[0].tag, page_ok(0)?)
+    assert s.app.panels.compare.before.key is .Some(_) && session(s).loading && !is_resolved(s.app.panels.compare, s.app.desk)
+    answer(mut s, first[1].tag, page_ok(0)?)
+    assert s.app.panels.compare.after.key is .Some(_) && !session(s).loading && is_resolved(s.app.panels.compare, s.app.desk)
+
+    // The next slide has other pictures.
+    s.app.do_ask(.Canvas, .SelectComposition { id: .Some("comp-social"), page_id: .Some("page-2") })
+    s.app.settle()
+    assert is_comparing(s) && s.app.panels.compare.before.key is .None && s.app.panels.compare.after.key is .None && session(s).loading
+    let second = asked(mut s)
+    assert second.len() == 2 && of(second[0], "snap-000001", "\"page_index\":1") && of(second[1], "snap-000002", "\"page_index\":1")
+    // What is on its way isn't asked for twice, and a late picture of the first slide doesn't count.
+    s.app.do_ask(.Layers, .SelectDeliverable(.Some("d1-social")))
+    s.app.settle()
+    assert asked(mut s).len() == 0
+    answer(mut s, first[0].tag, page_ok(0)?)
+    assert s.app.panels.compare.before.key is .None && session(s).loading
+}
+
+test "with an older turn, one picture alone is never shown, and an error stays" {
+    let s = window_at(5)?
+    // Which of the two is answered first, and whether the first and the second answer are errors.
+    for (before_first, bad_first, bad_second) in [(true, true, false), (false, false, true), (false, true, false), (true, false, false)] {
+        compare(mut s)
+        let all = asked(mut s)
+        assert all.len() == 2
+        let one = if before_first { 0 } else { 1 }
+        answer(mut s, all[one].tag, if bad_first { .Err("snapshot corrupt") } else { page_ok(0)? })
+        assert session(s).loading == !bad_first && (session(s).error is .Some(_)) == bad_first && !is_resolved(s.app.panels.compare, s.app.desk)
+        let said = session(s).error
+        if said is .Some(text) { assert text.contains("snapshot corrupt") }
+        answer(mut s, all[1 - one].tag, if bad_second { .Err("snapshot missing") } else { page_ok(0)? })
+        assert !session(s).loading
+        if bad_first { assert session(s).error == said }
+        if bad_second { assert session(s).error is .Some(text) && text.contains("snapshot missing") }
+        assert is_resolved(s.app.panels.compare, s.app.desk) == (!bad_first && !bad_second)
+        compare(mut s)
+        assert is_over(s)
+    }
+}
+
+test "a picture that isn't the one asked for, or can't be read, is an error" {
+    let s = window_at(2)?
+    for body in [page_reply(DIR, 1, 2, 2, png(2, 2, [1, 2, 3, 255])?.view_of()), page_reply("/elsewhere", 0, 2, 2, png(2, 2, [1, 2, 3, 255])?.view_of()), page_reply(DIR, 0, 3, 2, png(2, 2, [1, 2, 3, 255])?.view_of()), "{}", "what?"] {
+        compare(mut s)
+        let all = asked(mut s)
+        answer(mut s, all[0].tag, .Ok(body.clone()))
+        assert session(s).error is .Some(_) && !session(s).loading && !is_resolved(s.app.panels.compare, s.app.desk)
+        compare(mut s)
+    }
+    assert is_over(s)
+}
+
+test "a composition without a deliverable: an error in the window's language, and nothing is asked" {
+    let said: Vec<str> = []
+    for locale in ["en", "es"] {
+        let s = window_at(2, locale)?
+        s.app.do_ask(.Layers, .SelectComposition { id: .Some("comp-orphan"), page_id: .None })
+        s.app.settle()
+        s.app.errands.clear()
+        assert active_target(s.app.desk, 0) is .None
+        compare(mut s)
+        assert asked(mut s).len() == 0
+        assert is_comparing(s) && !session(s).loading && !is_resolved(s.app.panels.compare, s.app.desk)
+        let .Some(text) = session(s).error else { assert false; return }
+        assert text != "" && !text.contains("viewport-compare-error")
+        s.scene.invalidate()
+        s.pass(0.1)
+        let t = s.tree()
+        assert t.warnings == [] && t.find(VIEWPORT_COMPARE_OVERLAY_KEY) is .Some(_) && t.find(VIEWPORT_COMPARE_DIVIDER_KEY) is .None
+        said.push(text)
+        // The other language says the same again.
+        s.app.set_locale(if locale == "en" { "es" } else { "en" })
+        said.push((session(s).error ?? "").clone())
+        // Back to the slides, and the comparison goes on.
+        s.app.do_ask(.Layers, .SelectComposition { id: .Some("comp-social"), page_id: .None })
+        s.app.settle()
+        assert asked(mut s).len() == 1 && session(s).loading && session(s).error is .None
+    }
+    assert said[0] != said[1] && said[0] == said[3] && said[1] == said[2]
+}
+
+test "an error from the daemon changes its language with the window" {
+    let s = window_at(2)?
+    compare(mut s)
+    let all = asked(mut s)
+    answer(mut s, all[0].tag, .Err("disk full"))
+    let en = session(s).error ?? ""
+    s.app.set_locale("es")
+    let es = session(s).error ?? ""
+    assert en != es && en.contains("disk full") && es.contains("disk full")
+}
+
+test "a reel: pictures are asked for when the playhead rests, not while it is pulled" {
+    let s = window_at(2)?
+    s.app.do_ask(.Layers, .SelectDeliverable(.Some("d2-reel")))
+    s.app.settle()
+    s.app.errands.clear()
+    compare(mut s)
+    let first = asked(mut s)
+    assert first.len() == 1 && of(first[0], "snap-000001", "\"ticks\":0")
+
+    for ticks in [352_800_000i64, 705_600_000] {
+        s.app.do_ask(.Player, .PlayheadAt { ticks, settled: false })
+        s.app.settle()
+    }
+    assert asked(mut s).is_empty()
+    s.app.do_ask(.Player, .PlayheadAt { ticks: 705_600_000, settled: true })
+    s.app.settle()
+    let second = asked(mut s)
+    assert second.len() == 1 && of(second[0], "snap-000001", "\"ticks\":705600000")
+    // The picture of the old place comes too late.
+    answer(mut s, first[0].tag, page_ok(0)?)
+    assert s.app.panels.compare.before.key is .None && session(s).loading && session(s).error is .None
+}
+
+test "Escape closes the drawer first, then the comparison" {
+    let s = window_at(2)?
+    compare(mut s)
+    s.scene.invalidate()
+    s.pass(0.1)
+    s.play("[{\"type\": \"key\", \"name\": \"e\", \"ctrl\": true}]")?
+    assert s.app.desk.overlay == .Some(.Export) && is_comparing(s)
+    s.play("[{\"type\": \"key\", \"name\": \"Escape\"}]")?
+    assert s.app.desk.overlay is .None && is_comparing(s)
+    s.play("[{\"type\": \"key\", \"name\": \"Escape\"}]")?
+    assert is_over(s) && s.get("chat-turn-compare-btn-0")?.text == .Some(s.app.desk.say("turn-receipt-compare"))
+}
+
+test "the mask and the comparison don't lie over the canvas together" {
+    let s = window_at(2)?
+    let img_project = """
+        {"schema_version":1,"title":"Compare Test","created_at":"2026-12-20T00:00:00Z","updated_at":"2026-12-20T00:00:00Z",
+         "media":{"media-hero":{"id":"media-hero","kind":"image","storage":"copied_asset","asset_path":"assets/media-hero.png","sha256":"6a8d958f71bb3390458acc7a976be2abe419c686ba946b33f84e80acf04f7424","size_bytes":526,"width":200,"height":160}},
+         "compositions":{"comp-social":{"id":"comp-social","name":"Carousel","body":{"kind":"static","pages":[
+           {"id":"page-1","name":"Slide 1","width":320,"height":240,"background":{"r":0.0,"g":0.0,"b":1.0,"a":1.0},"layers":[
+             {"id":"layer-hero","name":"Hero Photo","visible":true,"locked":false,"opacity":1.0,"transform":{"x":160.0,"y":120.0,"scale_x":1.0,"scale_y":1.0,"rotation_deg":0.0},"content":{"kind":"image","media_id":"media-hero"}}]}]}}},
+         "deliverables":{"d1-social":{"id":"d1-social","name":"Carousel Post","composition_id":"comp-social","format":"png","width":320,"height":240}}}
+        """
+    let m = zonda_ui.Mirror { project_dir: DIR, revision: 2, can_undo: true, project: zonda.doc.Project.from_json_str(img_project)?, project_json: img_project }
+    s.app.take_in(.Connected { pid: 1u32, port: 2u16, picture: zonda_ui.Picture { recent: [], mirror: .Some(move m), ws_live: true, commands_json: "", enabled_commands: ["edit.undo", "edit.redo"] } })
+    s.app.panels.chat.pane.select_loaded_thread(thread())
+    s.app.desk.layout.selection.selected_layer_id = .Some("layer-hero")
+    s.app.errands.clear()
+    compare(mut s)
+    send(mut s, .ToggleMask)
+    assert s.app.desk.over_canvas == .Some(.Mask) && s.app.panels.mask.is_active() && !s.app.panels.compare.turn.is_active() && s.app.panels.chat.comparing_turn is .None
+    compare(mut s)
+    assert is_comparing(s) && !s.app.panels.mask.is_active()
+    // Leaving a comparison that isn't there leaves the mask alone.
+    send(mut s, .ToggleMask)
+    s.app.do_ask(.Chat, .UncoverCanvas(.Compare))
+    assert s.app.desk.over_canvas == .Some(.Mask) && s.app.panels.mask.is_active()
+}
+
+test "the bar: its words, its buttons, and two lines when they don't fit in one" {
+    let s = window_at(2)?
+    s.scene.invalidate()
+    s.pass(0.1)
+    let canvas = s.get("canvas-gpu-viewport")?.rect
+    compare(mut s)
+    s.scene.invalidate()
+    s.pass(0.1)
+    let t = s.tree()
+    assert t.warnings == []
+    let bar = s.get(VIEWPORT_COMPARE_BAR_KEY)?.rect
+    assert bar[3] >= 28.0 && s.get(VIEWPORT_COMPARE_MODE_LABEL_KEY)?.text == .Some(s.app.desk.say("viewport-compare-split"))
+    assert s.get("canvas-gpu-viewport")?.rect[1] > canvas[1]
+    // Loading: the pictures aren't there, so neither is the divider.
+    assert t.find(VIEWPORT_COMPARE_OVERLAY_KEY) is .Some(_) && t.find(VIEWPORT_COMPARE_DIVIDER_KEY) is .None
+    s.play("[{\"key\": \"viewport-compare-toggle-btn\"}]")?
+    assert s.get(VIEWPORT_COMPARE_MODE_LABEL_KEY)?.text == .Some(s.app.desk.say("viewport-compare-before"))
+    s.play("[{\"key\": \"viewport-compare-toggle-btn\"}]")?
+    assert s.get(VIEWPORT_COMPARE_MODE_LABEL_KEY)?.text == .Some(s.app.desk.say("viewport-compare-after"))
+
+    let all = asked(mut s)
+    answer(mut s, all[0].tag, page_ok(0)?)
+    s.scene.invalidate()
+    s.pass(0.1)
+    assert s.get(VIEWPORT_COMPARE_BAR_KEY)?.rect[3] == 28.0
+    compare(mut s)
+    compare(mut s)
+    let again = asked(mut s)
+    answer(mut s, again[0].tag, .Err("the daemon could not draw this snapshot, for a reason that takes long to tell"))
+    s.scene.invalidate()
+    s.pass(0.1)
+    let tall = s.get(VIEWPORT_COMPARE_BAR_KEY)?.rect
+    assert tall[3] == 49.75 && s.tree().warnings == []
+    let exit = s.get(VIEWPORT_COMPARE_EXIT_BTN_KEY)?.rect
+    assert exit[1] > s.get(VIEWPORT_COMPARE_MODE_LABEL_KEY)?.rect[1] + 13.0 && exit[1] + exit[3] <= tall[1] + tall[3]
+    s.play("[{\"key\": \"viewport-compare-exit-btn\"}]")?
+    assert is_over(s) && s.tree().find(VIEWPORT_COMPARE_BAR_KEY) is .None && s.tree().find(VIEWPORT_COMPARE_OVERLAY_KEY) is .None
+}
+
+test "B shows the next view, except where it is a letter" {
+    let s = window_at(2)?
+    let press = "[{\"type\": \"key\", \"name\": \"b\"}]"
+    s.play(press)?
+    compare(mut s)
+    s.scene.invalidate()
+    s.pass(0.1)
+    s.play(press)?
+    assert session(s).mode == .Before
+    s.play("[{\"type\": \"key\", \"name\": \"b\", \"ctrl\": true}]")?
+    assert session(s).mode == .Before
+
+    // In the composer, from the very first key after the press on.
+    s.play("[{\"key\": \"chat-composer-input\"}, {\"t\": 0.05, \"type\": \"type\", \"text\": \"bBb\"}]")?
+    assert s.app.desk.typing && s.app.panels.chat.composer_input == "bBb" && session(s).mode == .Before && is_comparing(s)
+    // In the field for a new project's name.
+    s.play("[{\"key\": \"new-project-name-input\"}, {\"t\": 0.05, \"type\": \"type\", \"text\": \"bb\"}]")?
+    assert s.app.desk.typing && s.app.panels.projects.name == "bb" && s.app.panels.chat.composer_input == "bBb" && session(s).mode == .Before
+    // Once another thing has the focus, it is a shortcut again.
+    s.play("[{\"key\": \"viewport-compare-toggle-btn\"}]")?
+    assert !s.app.desk.typing && session(s).mode == .After
+    s.play(press)?
+    assert session(s).mode == .SplitWipe
+    // Under a drawer it does nothing.
+    s.app.show(.Export)
+    s.scene.invalidate()
+    s.pass(0.1)
+    s.play(press)?
+    assert session(s).mode == .SplitWipe
+}
+
+test "the composer goes with its tab, and the letter B is free again" {
+    let s = window_at(2)?
+    s.play("[{\"key\": \"chat-composer-input\"}]")?
+    assert s.app.desk.typing
+    send(mut s, .Tab(.CopyDoc))
+    assert !s.app.desk.typing
+}

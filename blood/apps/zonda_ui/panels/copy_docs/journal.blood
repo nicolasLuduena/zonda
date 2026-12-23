@@ -1,0 +1,679 @@
+/// Durable, atomic, symlink-safe, multi-window crash-recovery journal for unsaved Copy Doc drafts (U11).
+///
+/// Stored at `<config_dir>/copy_doc_drafts.json` with owner-only permissions (`0o600`), protected by
+/// an exclusive lock file (`.copy_doc_drafts.lock`) for multi-window lock-and-merge safety, written
+/// via exclusive `0o600` sibling temp file + `fchmod` + `fsync` (`SyncMode.Stable`) + close + atomic
+/// `rename` + parent directory `fsync`.
+///
+/// Safety guarantees:
+/// - Safely resolves a symlinked `config_dir` (e.g. dotfiles symlink) while rejecting path traversal
+///   (`..`, NUL bytes) and strictly rejecting any symlink or non-regular file (FIFO, dir, socket) at
+///   the journal file or lock file path itself.
+/// - Never silently destroys an unreadable, corrupt, unknown-version, oversized, or partially-invalid
+///   journal: keeps the existing file as a non-clobbering `0o600` `.corrupt-<ts>` backup, and returns
+///   the backup path so the UI warns the user. The backup is made last, when the new journal has
+///   passed the limits and is complete on disk, so a save that fails leaves the old journal in place
+///   with every recovered draft in it.
+/// - Never waits for another process that holds the lock: a save then fails with `Busy`.
+/// - Leaves the drafts of windows that are still running to those windows (see `session_is_live`).
+/// - Enforces the same `MAX_JOURNAL_BYTES` (16 MiB) and `MAX_JOURNAL_DRAFTS` (1,024) bounds on both
+///   save and load so `save` never writes a journal its own loader rejects.
+namespace zonda_ui.panels.copy_docs
+
+pub const DRAFT_JOURNAL_FILE_NAME: str = "copy_doc_drafts.json"
+priv const DRAFT_JOURNAL_LOCK_NAME: str = ".copy_doc_drafts.lock"
+pub const DRAFT_JOURNAL_VERSION: u64 = 1u64
+/// Hard upper bound on journal payload size read from or written to disk (16 MiB).
+pub const MAX_JOURNAL_BYTES: u64 = 16u64 * 1024u64 * 1024u64
+/// Hard upper bound on number of draft entries read from or written to disk.
+pub const MAX_JOURNAL_DRAFTS: u64 = 1024u64
+/// Owner-only permissions (`0o600`) for private unsaved draft files.
+priv const JOURNAL_FILE_MODE: u32 = 384u32
+
+@derive(Eq, Show)
+pub enum JournalError {
+    InvalidPath { path: str, reason: str }
+    SymlinkRejected { path: str }
+    TooLarge { actual: u64, max: u64 }
+    TooManyDrafts { actual: u64, max: u64 }
+    Corrupt { detail: str }
+    Io { path: str, detail: str }
+    /// Another process holds the journal's lock.
+    Busy
+    /// The new journal is in place, but may not survive a power loss.
+    NotDurable { path: str, detail: str, backup_path: Option<str> }
+}
+
+/// Whether trying again soon is of no use, because the drafts themselves have to change.
+pub fn JournalError.is_limit(e: JournalError) -> bool { e is .TooLarge { .. } | .TooManyDrafts { .. } }
+
+priv const SESSION_PREFIX: str = "w"
+
+/// When process `pid` started, in the kernel's clock ticks, unless it has ended. Together with the
+/// pid it names one process, even after the pid is used again. `None` where there is no `/proc`.
+priv fn process_start(pid: str) -> Option<str> needs { std.sys.Fs } {
+    let read: Option<str> = try std.sys.Fs.read_text("/proc/$pid/stat")
+    let .Some(stat) = read else { return .None }
+    // The program's name is in parentheses and may contain anything, parentheses too.
+    let after = stat.len()
+    while after > 0u64 && stat.byte(after - 1u64) != 41u8 { after -= 1u64 }
+    let fields = "${stat[after..]}".trim().split(" ")
+    if fields.len() < 20u64 || fields[0u64] == "Z" || fields[0u64] == "X" { return .None }
+    .Some(fields[19u64].clone())
+}
+
+/// A name for this window's drafts that tells other windows whether this one still runs.
+pub fn new_session_id() -> str needs { std.sys.Fs } {
+    let (pid, seed) = std.sys.Fs.temp_seed("copy-doc-session")
+    "$SESSION_PREFIX-$pid-${process_start("$pid") ?? "0"}-$seed"
+}
+
+/// Whether the window that `session_id` names is still running, as far as can be told from here.
+pub fn session_is_live(session_id: str) -> bool needs { std.sys.Fs } {
+    let parts = session_id.split("-")
+    if parts.len() != 4u64 || parts[0u64] != SESSION_PREFIX { return false }
+    process_start(parts[1u64]) == .Some(parts[2u64].clone())
+}
+
+/// One unsaved draft entry persisted in the crash-recovery journal.
+@derive(Eq, Show)
+pub struct JournalDraft {
+    pub project_dir: str
+    pub project_title: str
+    pub deliverable_id: str
+    pub copy_doc_id: str
+    pub copy_doc_title: str
+    pub copy_doc_path: str
+    pub text: str
+    pub seen_committed: str
+    pub external_update: bool
+    /// Session/window owner identifier for multi-window lock-and-merge isolation.
+    pub session_id: str = ""
+}
+
+/// Result of reading the draft journal on disk, preserving diagnostics about any malformed or
+/// overflow entries so callers can surface a warning and back up the original file before rewriting.
+@derive(Eq, Show)
+pub struct JournalLoadResult {
+    pub drafts: Vec<JournalDraft> = []
+    pub had_file: bool = false
+    pub skipped_entries: u64 = 0u64
+}
+
+/// Result of a durable journal save/merge, reporting any `.corrupt-<ts>` backup created.
+@derive(Eq, Show)
+pub struct JournalSaveResult {
+    pub path: str
+    pub backup_path: Option<str> = .None
+}
+
+/// Whether `a` and `b` represent the same persisted draft for explicit discard matching.
+pub fn JournalDraft.same_entry(a: JournalDraft, b: JournalDraft) -> bool {
+    a.session_id == b.session_id
+        && a.project_dir == b.project_dir
+        && a.deliverable_id == b.deliverable_id
+        && a.copy_doc_id == b.copy_doc_id
+        && a.copy_doc_path == b.copy_doc_path
+        && a.text == b.text
+}
+
+priv fn join_path(dir: str, name: str) -> str {
+    if dir.ends_with("/") { "$dir$name" } else { "$dir/$name" }
+}
+
+priv fn path_within_root(candidate: str, root: str) -> bool {
+    if candidate == root { return true }
+    let prefix = if root.ends_with("/") { root.clone() } else { "$root/" }
+    candidate.starts_with(prefix)
+}
+
+priv fn set_file_mode_0600_if_native(
+    fd: std.os.Fd,
+) needs { std.sys.Fs } fails { std.sys.IoError } {
+    if std.sys.Fs.native_fd(fd) is .None { return }
+    std.sys.set_file_mode(fd, JOURNAL_FILE_MODE)?
+}
+
+priv fn remove_temp_quiet(tmp_path: str) -> bool needs { std.sys.Fs } {
+    try {
+        std.sys.Fs.remove(tmp_path)?
+        true
+    } catch {
+        std.sys.IoError { .. } => false
+    }
+}
+
+/// Validates `config_dir` against traversal and NUL bytes, safely resolves a symlinked parent/config
+/// directory (common with dotfiles) to a real directory, creates it when `create_if_missing` is true,
+/// and returns its canonical directory path.
+priv fn validate_journal_dir(
+    config_dir: str,
+    create_if_missing: bool,
+) -> Option<str> needs { std.sys.Fs } fails { JournalError } {
+    if config_dir.is_empty() || zonda.doc.is_blank(config_dir) {
+        fail .InvalidPath { path: config_dir.clone(), reason: "config_dir cannot be empty" }
+    }
+    if zonda.doc.has_forbidden_path_bytes_or_parent_segment(config_dir) {
+        fail .InvalidPath { path: config_dir.clone(), reason: "config_dir contains traversal or NUL" }
+    }
+
+    let trimmed = config_dir.clone()
+    while trimmed.len() > 1u64 && trimmed.ends_with("/") {
+        trimmed = "${trimmed[0u64..(trimmed.len() - 1u64)]}"
+    }
+
+    let lstat_opt: Option<std.sys.Stat> = try {
+        .Some(std.sys.Fs.lstat(trimmed)?)
+    } catch { err => {
+        if err.kind is .NotFound { .None } else { fail .Io { path: trimmed.clone(), detail: "$err" } }
+    }}
+
+    match lstat_opt {
+        .Some(lst) => {
+            if !(lst.kind is .Dir) && !(lst.kind is .Symlink) {
+                fail .InvalidPath { path: trimmed.clone(), reason: "config_dir is not a directory" }
+            }
+        }
+        .None => {
+            if !create_if_missing { return .None }
+            try {
+                std.sys.Fs.make_dir_all(trimmed)?
+            } catch { err => fail .Io { path: trimmed.clone(), detail: "$err" } }
+        }
+    }
+
+    let canonical = try {
+        std.sys.Fs.resolve(trimmed)?
+    } catch { err => {
+        if err.kind is .NotFound {
+            fail .InvalidPath { path: trimmed.clone(), reason: "config_dir symlink target does not exist" }
+        }
+        fail .Io { path: trimmed.clone(), detail: "$err" }
+    }}
+    let canon_st = try {
+        std.sys.Fs.lstat(canonical)?
+    } catch { err => {
+        if err.kind is .NotFound {
+            fail .InvalidPath { path: trimmed.clone(), reason: "config_dir symlink target does not exist" }
+        }
+        fail .Io { path: canonical.clone(), detail: "$err" }
+    }}
+    if canon_st.kind is .Symlink {
+        fail .SymlinkRejected { path: canonical.clone() }
+    }
+    if !(canon_st.kind is .Dir) {
+        fail .InvalidPath { path: canonical.clone(), reason: "resolved config_dir is not a directory" }
+    }
+    .Some(canonical)
+}
+
+/// Verifies that `<canonical_dir>/<file_name>` is either absent or a regular non-symlink file
+/// strictly inside `canonical_dir` (rejecting symlinks, FIFOs, sockets, devices, and directories).
+priv fn check_regular_target(
+    canonical_dir: str,
+    file_name: str,
+) -> Option<(str, std.sys.Stat)> needs { std.sys.Fs } fails { JournalError } {
+    let target = join_path(canonical_dir, file_name)
+    let meta_opt: Option<std.sys.Stat> = try {
+        .Some(std.sys.Fs.lstat(target)?)
+    } catch { err => {
+        if err.kind is .NotFound { .None } else { fail .Io { path: target.clone(), detail: "$err" } }
+    }}
+    let .Some(st) = meta_opt else { return .None }
+    if st.kind is .Symlink {
+        fail .SymlinkRejected { path: target.clone() }
+    }
+    if !(st.kind is .File) {
+        fail .InvalidPath { path: target.clone(), reason: "draft journal path is not a regular file" }
+    }
+    let resolved = try {
+        std.sys.Fs.resolve(target)?
+    } catch { err => fail .Io { path: target.clone(), detail: "$err" } }
+    if !path_within_root(resolved, canonical_dir) {
+        fail .SymlinkRejected { path: target.clone() }
+    }
+    .Some((target, st))
+}
+
+priv fn encode_journal_json(drafts: [JournalDraft]) -> str {
+    let w = std.json.Writer.new()
+    w.begin_object()
+    w.field_u64("version", DRAFT_JOURNAL_VERSION)
+    w.key("drafts")
+    w.begin_array()
+    for d in drafts {
+        w.begin_object()
+        w.field_str("project_dir", d.project_dir)
+        w.field_str("project_title", d.project_title)
+        w.field_str("deliverable_id", d.deliverable_id)
+        w.field_str("copy_doc_id", d.copy_doc_id)
+        w.field_str("copy_doc_title", d.copy_doc_title)
+        w.field_str("copy_doc_path", d.copy_doc_path)
+        w.field_str("text", d.text)
+        w.field_str("seen_committed", d.seen_committed)
+        w.field_bool("external_update", d.external_update)
+        if !d.session_id.is_empty() {
+            w.field_str("session_id", d.session_id)
+        }
+        w.end_object()
+    }
+    w.end_array()
+    w.end_object()
+    w.finish()
+}
+
+priv fn decode_journal_json(raw: str) -> JournalLoadResult fails { JournalError } {
+    let val = try { std.json.Value.parse(raw)? } catch { _ => fail .Corrupt { detail: "invalid draft journal JSON" } }
+    if !val.is_object() { fail .Corrupt { detail: "draft journal root must be an object" } }
+    let .Some(ver_val) = val.get_view("version") else {
+        fail .Corrupt { detail: "draft journal missing version" }
+    }
+    let .Some(ver_num) = ver_val.as_u64() else {
+        fail .Corrupt { detail: "draft journal version must be an integer" }
+    }
+    if ver_num != DRAFT_JOURNAL_VERSION {
+        fail .Corrupt { detail: "unsupported draft journal version $ver_num" }
+    }
+    let .Some(arr) = val.get_view("drafts") else {
+        fail .Corrupt { detail: "draft journal missing drafts array" }
+    }
+    if !arr.is_array() {
+        fail .Corrupt { detail: "draft journal drafts must be an array" }
+    }
+    let out: Vec<JournalDraft> = []
+    let skipped: u64 = 0u64
+    let total = arr.len()
+    let limit = std.num.min(total, MAX_JOURNAL_DRAFTS)
+    if total > MAX_JOURNAL_DRAFTS {
+        skipped += total - MAX_JOURNAL_DRAFTS
+    }
+    for i in 0u64..limit {
+        let .Some(item) = arr.at_view(i) else { skipped += 1u64; continue }
+        if !item.is_object() { skipped += 1u64; continue }
+        let .Some(pdir_v) = item.get_view("project_dir") else { skipped += 1u64; continue }
+        let .Some(project_dir) = pdir_v.as_str() else { skipped += 1u64; continue }
+        let .Some(ptitle_v) = item.get_view("project_title") else { skipped += 1u64; continue }
+        let .Some(project_title) = ptitle_v.as_str() else { skipped += 1u64; continue }
+        let .Some(did_v) = item.get_view("deliverable_id") else { skipped += 1u64; continue }
+        let .Some(deliverable_id) = did_v.as_str() else { skipped += 1u64; continue }
+        let .Some(cid_v) = item.get_view("copy_doc_id") else { skipped += 1u64; continue }
+        let .Some(copy_doc_id) = cid_v.as_str() else { skipped += 1u64; continue }
+        let .Some(ctitle_v) = item.get_view("copy_doc_title") else { skipped += 1u64; continue }
+        let .Some(copy_doc_title) = ctitle_v.as_str() else { skipped += 1u64; continue }
+        let .Some(cpath_v) = item.get_view("copy_doc_path") else { skipped += 1u64; continue }
+        let .Some(copy_doc_path) = cpath_v.as_str() else { skipped += 1u64; continue }
+        let .Some(text_v) = item.get_view("text") else { skipped += 1u64; continue }
+        let .Some(text) = text_v.as_str() else { skipped += 1u64; continue }
+        let seen_committed = if item.get_view("seen_committed") is .Some(sc_v) && sc_v.as_str() is .Some(sc) {
+            sc.clone()
+        } else {
+            ""
+        }
+        let external_update = if item.get_view("external_update") is .Some(eu_v) && eu_v.as_bool() is .Some(eu) {
+            eu
+        } else {
+            false
+        }
+        let session_id = if item.get_view("session_id") is .Some(sid_v) && sid_v.as_str() is .Some(sid) {
+            sid.clone()
+        } else {
+            ""
+        }
+        // Reject corrupt/hostile entries from state while counting them so the file is backed up
+        // rather than silently dropping them.
+        if project_dir.is_empty() || zonda.doc.has_forbidden_path_bytes_or_parent_segment(project_dir) {
+            skipped += 1u64
+            continue
+        }
+        if (try zonda.doc.validate_copy_doc_path(copy_doc_path)).is_err() {
+            skipped += 1u64
+            continue
+        }
+        out.push(JournalDraft {
+            project_dir: project_dir.clone()
+            project_title: project_title.clone()
+            deliverable_id: deliverable_id.clone()
+            copy_doc_id: copy_doc_id.clone()
+            copy_doc_title: copy_doc_title.clone()
+            copy_doc_path: copy_doc_path.clone()
+            text: text.clone()
+            seen_committed: move seen_committed
+            external_update
+            session_id: move session_id
+        })
+    }
+    JournalLoadResult { drafts: move out, had_file: true, skipped_entries: skipped }
+}
+
+/// Reads and parses `<canonical_dir>/copy_doc_drafts.json` without following symlinks or exceeding
+/// `MAX_JOURNAL_BYTES`.
+priv fn read_journal_in_canonical(
+    canonical_dir: str,
+) -> JournalLoadResult needs { std.sys.Fs } fails { JournalError } {
+    let .Some((target_path, st)) = check_regular_target(canonical_dir, DRAFT_JOURNAL_FILE_NAME)? else {
+        return JournalLoadResult {}
+    }
+    if st.len > MAX_JOURNAL_BYTES {
+        fail .TooLarge { actual: st.len, max: MAX_JOURNAL_BYTES }
+    }
+    let bytes = try {
+        std.sys.Fs.read_regular_bounded_nofollow(target_path, MAX_JOURNAL_BYTES)?
+    } catch { err => {
+        if (try std.sys.Fs.lstat(target_path)) is .Ok(now_st) && now_st.len > MAX_JOURNAL_BYTES {
+            fail .TooLarge { actual: now_st.len, max: MAX_JOURNAL_BYTES }
+        }
+        fail .Io { path: target_path.clone(), detail: "$err" }
+    }}
+    if bytes.len() > MAX_JOURNAL_BYTES {
+        fail .TooLarge { actual: bytes.len(), max: MAX_JOURNAL_BYTES }
+    }
+    let text = try {
+        bytes.to_str()?
+    } catch { _ => fail .Corrupt { detail: "draft journal is not valid UTF-8" } }
+    decode_journal_json(text)?
+}
+
+/// Keeps the journal that is about to be replaced as a `0o600` `.corrupt-<ts>` file that takes no
+/// other file's place. The journal gets a second name, so it's never gone; where the file system
+/// can't do that, it's moved, and the flag says so.
+priv fn keep_unreadable_journal(
+    canonical_dir: str,
+    target_path: str,
+    ts_hint: u64,
+) -> (str, bool) needs { std.sys.Fs } fails { JournalError } {
+    // Re-verify regular non-symlink target and enforce 0o600 before keeping it.
+    let _ = check_regular_target(canonical_dir, DRAFT_JOURNAL_FILE_NAME)?
+    let mode_open = try std.sys.Fs.open(target_path, std.sys.OpenHow.ReadNonBlockNoFollow)
+    match move mode_open {
+        .Ok(fd) => {
+            let mode_res = try set_file_mode_0600_if_native(fd)
+            std.sys.Fs.close_quiet(move fd)
+            if mode_res is .Err(err) {
+                fail .Io { path: target_path.clone(), detail: "$err" }
+            }
+        }
+        .Err(err) => fail .Io { path: target_path.clone(), detail: "$err" }
+    }
+
+    let (pid, seed) = std.sys.Fs.temp_seed(DRAFT_JOURNAL_FILE_NAME)
+    let stamp = if ts_hint > 0u64 { ts_hint } else if seed > 0u64 { seed } else { pid.to_u64() }
+    for attempt in 0u64..1024u64 {
+        let name = if attempt == 0u64 {
+            "$DRAFT_JOURNAL_FILE_NAME.corrupt-$stamp"
+        } else {
+            "$DRAFT_JOURNAL_FILE_NAME.corrupt-$stamp-$attempt"
+        }
+        let candidate = join_path(canonical_dir, name)
+        let probe_res = try std.sys.Fs.lstat(candidate)
+        match probe_res {
+            .Ok(_) => continue
+            .Err(err) => {
+                if !(err.kind is .NotFound) {
+                    fail .Io { path: candidate.clone(), detail: "$err" }
+                }
+            }
+        }
+        let linked = try std.sys.Fs.link_os(std.path.OsPath.from_str(target_path), std.path.OsPath.from_str(candidate))
+        match linked {
+            .Ok(_) => return (candidate, false)
+            .Err(err) => if err.kind is .Exists { continue }
+        }
+        try {
+            std.sys.Fs.rename(target_path, candidate)?
+        } catch { err => fail .Io { path: candidate.clone(), detail: "$err" } }
+        return (candidate, true)
+    }
+    fail .Io { path: target_path.clone(), detail: "could not allocate unique corrupt journal backup path" }
+}
+
+/// Ensures `<canonical_dir>/.copy_doc_drafts.lock` is a regular `0o600` non-symlink file and
+/// returns its path.
+priv fn ensure_lock_file(canonical_dir: str) -> str needs { std.sys.Fs } fails { JournalError } {
+    let lock_path = join_path(canonical_dir, DRAFT_JOURNAL_LOCK_NAME)
+    if check_regular_target(canonical_dir, DRAFT_JOURNAL_LOCK_NAME)? is .Some(_) {
+        return lock_path
+    }
+    let created = try std.sys.Fs.open_mode_os(
+        std.path.OsPath.from_str(lock_path),
+        .CreateNew,
+        JOURNAL_FILE_MODE,
+    )
+    match move created {
+        .Ok(fd) => {
+            let mode_res = try set_file_mode_0600_if_native(fd)
+            std.sys.Fs.close_quiet(move fd)
+            if mode_res is .Err(err) {
+                fail .Io { path: lock_path.clone(), detail: "$err" }
+            }
+        }
+        .Err(err) => {
+            if !(err.kind is .Exists) {
+                fail .Io { path: lock_path.clone(), detail: "$err" }
+            }
+        }
+    }
+    // Re-verify after creation/race that lock_path is a regular non-symlink file.
+    let .Some(_) = check_regular_target(canonical_dir, DRAFT_JOURNAL_LOCK_NAME)? else {
+        fail .Io { path: lock_path.clone(), detail: "draft journal lock file missing" }
+    }
+    lock_path
+}
+
+/// Writes `payload` to a new private file next to the journal, down to the disk, and returns its path.
+priv fn write_payload_temp(
+    canonical_dir: str,
+    payload: str,
+) -> str needs { std.sys.Fs } fails { JournalError } {
+    let (pid, seed) = std.sys.Fs.temp_seed(DRAFT_JOURNAL_FILE_NAME)
+    let last_tmp = ""
+    for attempt in 0u64..64u64 {
+        let seq = std.u64.wrapping_add(seed, attempt)
+        let tmp_path = join_path(canonical_dir, ".$DRAFT_JOURNAL_FILE_NAME.tmp.$pid.$seq")
+        let opened = try std.sys.Fs.open_mode_os(
+            std.path.OsPath.from_str(tmp_path),
+            .CreateNew,
+            JOURNAL_FILE_MODE,
+        )
+        match move opened {
+            .Ok(fd) => {
+                let written = try fill_temp(move fd, payload)
+                if written is .Err(err) {
+                    let _ = remove_temp_quiet(tmp_path)
+                    fail .Io { path: tmp_path, detail: "$err" }
+                }
+                return tmp_path
+            }
+            .Err(err) => {
+                if err.kind is .Exists {
+                    last_tmp = move tmp_path
+                    continue
+                }
+                fail .Io { path: tmp_path, detail: "$err" }
+            }
+        }
+    }
+    fail .Io { path: move last_tmp, detail: "could not allocate unique temp journal file" }
+}
+
+priv fn fill_temp(move fd: std.os.Fd, bytes: [u8]) needs { std.sys.Fs } fails { std.sys.IoError } {
+    let res = try {
+        set_file_mode_0600_if_native(fd)?
+        std.sys.Fs.write_all(fd, bytes)?
+        std.sys.Fs.sync(fd, .Stable)?
+    }
+    if res is .Err(err) {
+        std.sys.Fs.close_quiet(move fd)
+        fail err
+    }
+    std.sys.Fs.close(move fd)?
+}
+
+/// Puts the finished file `tmp_path` in the journal's place, keeping the old journal as a backup
+/// when `keep_old`. On an error up to then, the old journal is where it was.
+priv fn put_in_place(
+    canonical_dir: str,
+    tmp_path: str,
+    target_path: str,
+    keep_old: bool,
+    ts_hint: u64,
+) -> Option<str> needs { std.sys.Fs } fails { JournalError } {
+    let backup: Option<(str, bool)> = .None
+    if keep_old {
+        let kept = try keep_unreadable_journal(canonical_dir, target_path, ts_hint)
+        match move kept {
+            .Ok(one) => { backup = .Some(one) }
+            .Err(err) => {
+                let _ = remove_temp_quiet(tmp_path)
+                fail err
+            }
+        }
+    }
+    let renamed = try {
+        // The backup's name has to be on disk before the journal's is reused.
+        if keep_old { std.sys.Fs.sync_dir_os(std.path.OsPath.from_str(canonical_dir))? }
+        std.sys.Fs.rename(tmp_path, target_path)?
+    }
+    if renamed is .Err(err) {
+        let _ = remove_temp_quiet(tmp_path)
+        if backup is .Some((path, moved)) {
+            let undone = if moved { (try std.sys.Fs.rename(path, target_path)).is_ok() } else { remove_temp_quiet(path) }
+            if !undone && moved { fail .NotDurable { path: target_path.clone(), detail: "$err", backup_path: .Some(path) } }
+        }
+        fail .Io { path: target_path.clone(), detail: "$err" }
+    }
+    let backup_path: Option<str> = match backup { .Some((path, _)) => .Some(path), .None => .None }
+    // Fsync parent directory so the atomic rename is durable across power loss (M4).
+    let synced = try std.sys.Fs.sync_dir_os(std.path.OsPath.from_str(canonical_dir))
+    if synced is .Err(err) { fail .NotDurable { path: canonical_dir.clone(), detail: "$err", backup_path } }
+    backup_path
+}
+
+/// What tells one version of the journal file from another without reading it.
+@derive(Copy, Eq, Show)
+pub struct JournalStamp { len: u64, modified_ns: i64, inode: u64 }
+
+pub fn journal_stamp(config_dir: str) -> Option<JournalStamp> needs { std.sys.Fs } {
+    let st = try std.sys.Fs.stat(join_path(config_dir, DRAFT_JOURNAL_FILE_NAME))
+    match st { .Ok(at) => .Some(JournalStamp { len: at.len, modified_ns: at.modified.ns, inode: at.inode }), .Err(_) => .None }
+}
+
+priv fn is_discarded_entry(entry: JournalDraft, discarded: [JournalDraft]) -> bool {
+    for d in discarded {
+        if entry.same_entry(d) { return true }
+    }
+    false
+}
+
+/// Merges `own_drafts` (tagged with `session_id`) under the journal's lock with the drafts of other
+/// windows, without the explicitly `discarded_drafts`, enforces `MAX_JOURNAL_DRAFTS` and
+/// `MAX_JOURNAL_BYTES`, and atomically writes + fsyncs file and parent directory (`0o600`). An
+/// unreadable, unknown-version, oversized or partially-invalid journal is kept as a backup.
+///
+/// When `session_id` is empty (direct single-writer save), `own_drafts` replaces all entries.
+/// With `leaving`, the drafts are written as nobody's, for the next window to offer.
+pub fn save_draft_journal(
+    config_dir: str,
+    own_drafts: [JournalDraft],
+    session_id: str = "",
+    discarded_drafts: Vec<JournalDraft> = [],
+    ts_hint: u64 = 0u64,
+    leaving: bool = false,
+) -> JournalSaveResult needs { std.sys.Fs } fails { JournalError } {
+    let .Some(canonical_dir) = validate_journal_dir(config_dir, true)? else {
+        fail .InvalidPath { path: config_dir.clone(), reason: "config_dir missing" }
+    }
+    let lock_path = ensure_lock_file(canonical_dir)?
+
+    let locked_res: Result<JournalSaveResult, JournalError> = try {
+        std.sys.Fs.with_lock(lock_path, std.os.FlockMode.ExclusiveNonBlocking) {
+            try save_locked(canonical_dir, own_drafts, session_id, discarded_drafts, ts_hint, leaving)
+        }?
+    } catch { err => {
+        if err.kind is .WouldBlock { fail .Busy }
+        fail .Io { path: lock_path.clone(), detail: "$err" }
+    }}
+    match move locked_res {
+        .Ok(res) => move res
+        .Err(err) => fail err
+    }
+}
+
+priv fn save_locked(
+    canonical_dir: str,
+    own_drafts: [JournalDraft],
+    session_id: str,
+    discarded_drafts: [JournalDraft],
+    ts_hint: u64,
+    leaving: bool,
+) -> JournalSaveResult needs { std.sys.Fs } fails { JournalError } {
+    let target_path = join_path(canonical_dir, DRAFT_JOURNAL_FILE_NAME)
+    let merged: Vec<JournalDraft> = []
+    let keep_old = false
+    if check_regular_target(canonical_dir, DRAFT_JOURNAL_FILE_NAME)? is .Some(_) {
+        let loaded = try read_journal_in_canonical(canonical_dir)
+        match move loaded {
+            .Ok(res) => {
+                keep_old = res.skipped_entries > 0u64
+                if !session_id.is_empty() {
+                    for d in res.drafts {
+                        if d.session_id == session_id { continue }
+                        if is_discarded_entry(d, discarded_drafts) && !session_is_live(d.session_id) { continue }
+                        merged.push(d.clone())
+                    }
+                }
+            }
+            .Err(err) => match err {
+                .Corrupt { .. } | .TooLarge { .. } | .TooManyDrafts { .. } => { keep_old = true }
+                other => fail other
+            }
+        }
+    }
+
+    for d in own_drafts {
+        merged.push(d.owned_by(if leaving { "" } else if !session_id.is_empty() { session_id } else { d.session_id }))
+    }
+
+    if merged.len() > MAX_JOURNAL_DRAFTS {
+        fail .TooManyDrafts { actual: merged.len(), max: MAX_JOURNAL_DRAFTS }
+    }
+    let payload = encode_journal_json(merged)
+    if payload.len() > MAX_JOURNAL_BYTES {
+        fail .TooLarge { actual: payload.len(), max: MAX_JOURNAL_BYTES }
+    }
+    let tmp_path = write_payload_temp(canonical_dir, payload)?
+    let backup_path = put_in_place(canonical_dir, tmp_path, target_path, keep_old, ts_hint)?
+    JournalSaveResult { path: target_path, backup_path }
+}
+
+/// The same draft as `session_id`'s.
+priv fn JournalDraft.owned_by(d: JournalDraft, session_id: str) -> JournalDraft {
+    JournalDraft { session_id: session_id.clone(), ..d.clone() }
+}
+
+/// Whether all of `own_drafts` are in the journal as those of `session_id`.
+pub fn journal_has_all(
+    config_dir: str,
+    own_drafts: [JournalDraft],
+    session_id: str,
+) -> bool needs { std.sys.Fs } {
+    let loaded = try load_draft_journal(config_dir)
+    let .Ok(res) = move loaded else { return false }
+    for d in own_drafts {
+        let want = d.owned_by(session_id)
+        let there = for one in res.drafts { if one == want { break true } } else { false }
+        if !there { return false }
+    }
+    true
+}
+
+/// Loads crash-recovered drafts and metadata from `<config_dir>/copy_doc_drafts.json` if present.
+/// Returns an empty result if the config directory or journal file does not exist.
+/// Resolves symlinked config directories safely while rejecting symlinks/FIFOs at the journal file.
+pub fn load_draft_journal(
+    config_dir: str,
+) -> JournalLoadResult needs { std.sys.Fs } fails { JournalError } {
+    let .Some(canonical_dir) = validate_journal_dir(config_dir, false)? else {
+        return JournalLoadResult {}
+    }
+    read_journal_in_canonical(canonical_dir)?
+}

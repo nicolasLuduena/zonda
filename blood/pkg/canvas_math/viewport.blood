@@ -1,0 +1,271 @@
+/// Pure viewport fit math and bidirectional `CanvasViewportTransform` coordinate mapping.
+/// Ported from `crates/zonda-ui/src/viewport.rs` and `crates/zonda-ui/src/canvas_transform.rs`.
+namespace zonda.canvas_math
+
+/// Minimum finite viewport zoom multiplier permitted for canvas/guide projection.
+pub const MIN_VIEWPORT_ZOOM: f32 = 0.05
+
+/// Maximum finite viewport zoom multiplier permitted for canvas/guide projection.
+pub const MAX_VIEWPORT_ZOOM: f32 = 64.0
+
+priv const MAX_FITTED_RECT_COORD: f32 = 1.0e18
+
+/// Snapshot of live render-pass origin and display scale captured during GPU compositing.
+@derive(Copy, Eq, Show)
+pub struct ViewportEffectSiteMetrics {
+    pub pass_origin: [f32; 2]
+    pub scale: f32
+}
+
+/// Bidirectional coordinate transform mapping between viewport window logical space, slot-local
+/// logical space, isolated render-pass device pixels (`pass_origin` + `scale`), and
+/// Composition canvas space, accounting for letterboxing, zoom, and pan.
+@derive(Copy, Eq, Show)
+pub struct CanvasViewportTransform {
+    pub slot_rect: [f32; 4]
+    pub fitted_rect: [f32; 4]
+    pub canvas_width: u32
+    pub canvas_height: u32
+    pub zoom: f32
+    pub pan: [f32; 2]
+    pub pass_origin: [f32; 2]
+    pub scale: f32
+}
+
+/// Computes an integer-snapped, centered, aspect-ratio-preserving destination rectangle
+/// `[x, y, w, h]` for a `canvas_width x canvas_height` canvas fitted inside `slot_rect`.
+pub fn fit_canvas_rect_in_slot(
+    slot_rect: [f32; 4],
+    canvas_width: u32,
+    canvas_height: u32,
+) -> Option<[f32; 4]> {
+    fit_canvas_rect_in_slot_with_zoom_and_pan(slot_rect, canvas_width, canvas_height, 1.0, [0.0, 0.0])
+}
+
+/// Computes an aspect-ratio-preserving destination rectangle scaled by `zoom` and centered in `slot_rect`.
+pub fn fit_canvas_rect_in_slot_with_zoom(
+    slot_rect: [f32; 4],
+    canvas_width: u32,
+    canvas_height: u32,
+    zoom: f32,
+) -> Option<[f32; 4]> {
+    fit_canvas_rect_in_slot_with_zoom_and_pan(slot_rect, canvas_width, canvas_height, zoom, [0.0, 0.0])
+}
+
+/// Single-source viewport fit math matching `fit_canvas_rect_in_slot_with_zoom_and_pan` in
+/// `crates/zonda-ui/src/viewport.rs` bit-for-bit.
+pub fn fit_canvas_rect_in_slot_with_zoom_and_pan(
+    slot_rect: [f32; 4],
+    canvas_width: u32,
+    canvas_height: u32,
+    zoom: f32,
+    pan: [f32; 2],
+) -> Option<[f32; 4]> {
+    if !std.f32.is_finite(zoom) || zoom <= 0.0 { return .None }
+    let pan_x = pan[0]
+    let pan_y = pan[1]
+    if !std.f32.is_finite(pan_x) || !std.f32.is_finite(pan_y) { return .None }
+    if canvas_width == 0 || canvas_height == 0 { return .None }
+    for i in 0u64..4 {
+        if !std.f32.is_finite(slot_rect[i]) { return .None }
+    }
+    let slot_x = slot_rect[0]
+    let slot_y = slot_rect[1]
+    let slot_w = slot_rect[2]
+    let slot_h = slot_rect[3]
+    if slot_w <= 0.0 || slot_h <= 0.0 { return .None }
+
+    let cw = canvas_width.to_f64()
+    let ch = canvas_height.to_f64()
+    let sw = slot_w.to_f64()
+    let sh = slot_h.to_f64()
+    let base_scale = std.num.min(sw / cw, sh / ch)
+    if !std.f64.is_finite(base_scale) || base_scale <= 0.0 { return .None }
+
+    let max_w = std.num.max(std.f64.floor(sw), 1.0)
+    let max_h = std.num.max(std.f64.floor(sh), 1.0)
+    let base_w = std.num.min(std.num.max(std.f64.floor(cw * base_scale), 1.0), max_w)
+    let base_h = std.num.min(std.num.max(std.f64.floor(ch * base_scale), 1.0), max_h)
+    let base_x = std.f64.floor(slot_x.to_f64() + (sw - base_w) * 0.5)
+    let base_y = std.f64.floor(slot_y.to_f64() + (sh - base_h) * 0.5)
+
+    let clamped_zoom = std.f32.clamp(zoom, MIN_VIEWPORT_ZOOM, MAX_VIEWPORT_ZOOM)
+    let is_unit_zoom = std.f32.abs(clamped_zoom - 1.0) <= 1.1920929e-7f32
+
+    let out: [f32; 4] = if is_unit_zoom && pan_x == 0.0 && pan_y == 0.0 {
+        [base_x.to_f32(), base_y.to_f32(), base_w.to_f32(), base_h.to_f32()]
+    } else {
+        let z = clamped_zoom.to_f64()
+        let fit_w = (base_w * z).to_f32()
+        let fit_h = (base_h * z).to_f32()
+        let fit_x = (base_x + base_w * 0.5 - fit_w.to_f64() * 0.5 + pan_x.to_f64()).to_f32()
+        let fit_y = (base_y + base_h * 0.5 - fit_h.to_f64() * 0.5 + pan_y.to_f64()).to_f32()
+        [fit_x, fit_y, fit_w, fit_h]
+    }
+
+    for i in 0u64..4 {
+        if !std.f32.is_finite(out[i]) || std.f32.abs(out[i]) > MAX_FITTED_RECT_COORD { return .None }
+    }
+    if out[2] <= 0.0 || out[3] <= 0.0 { return .None }
+    .Some(out)
+}
+
+/// Builds a default 1x fit-to-viewport transform (`zoom = 1.0`, `pan = [0, 0]`,
+/// `pass_origin = [0, 0]`, `scale = 1.0`) matching `fit_canvas_rect_in_slot`.
+pub fn CanvasViewportTransform.fit(
+    slot_rect: [f32; 4],
+    canvas_width: u32,
+    canvas_height: u32,
+) -> Option<CanvasViewportTransform> {
+    CanvasViewportTransform.new(
+        slot_rect,
+        canvas_width,
+        canvas_height,
+        1.0,
+        [0.0, 0.0],
+        [0.0, 0.0],
+        1.0,
+    )
+}
+
+/// Builds a full viewport coordinate transform with explicit zoom, pan, isolated render-pass
+/// `pass_origin`, and display `scale` (device pixels per logical point).
+pub fn CanvasViewportTransform.new(
+    slot_rect: [f32; 4],
+    canvas_width: u32,
+    canvas_height: u32,
+    zoom: f32,
+    pan: [f32; 2],
+    pass_origin: [f32; 2],
+    scale: f32,
+) -> Option<CanvasViewportTransform> {
+    if !std.f32.is_finite(zoom) || zoom <= 0.0 { return .None }
+    if !std.f32.is_finite(scale) || scale <= 0.0 { return .None }
+    if !std.f32.is_finite(pan[0])
+        || !std.f32.is_finite(pan[1])
+        || !std.f32.is_finite(pass_origin[0])
+        || !std.f32.is_finite(pass_origin[1]) {
+        return .None
+    }
+    let clamped_zoom = std.f32.clamp(zoom, MIN_VIEWPORT_ZOOM, MAX_VIEWPORT_ZOOM)
+    let .Some(fitted_rect) = fit_canvas_rect_in_slot_with_zoom_and_pan(
+        slot_rect,
+        canvas_width,
+        canvas_height,
+        clamped_zoom,
+        pan,
+    ) else {
+        return .None
+    }
+    .Some(CanvasViewportTransform {
+        slot_rect,
+        fitted_rect,
+        canvas_width,
+        canvas_height,
+        zoom: clamped_zoom,
+        pan,
+        pass_origin,
+        scale,
+    })
+}
+
+/// Maps a point in window logical points into Composition canvas pixel coordinates.
+pub fn CanvasViewportTransform.viewport_to_canvas(vp: CanvasViewportTransform, point: [f32; 2]) -> Option<[f32; 2]> {
+    if !std.f32.is_finite(point[0]) || !std.f32.is_finite(point[1]) { return .None }
+    let fx = vp.fitted_rect[0]
+    let fy = vp.fitted_rect[1]
+    let fw = vp.fitted_rect[2]
+    let fh = vp.fitted_rect[3]
+    if fw <= 0.0 || fh <= 0.0 || vp.canvas_width == 0 || vp.canvas_height == 0 { return .None }
+    let cx = (((point[0].to_f64() - fx.to_f64()) / fw.to_f64()) * vp.canvas_width.to_f64()).to_f32()
+    let cy = (((point[1].to_f64() - fy.to_f64()) / fh.to_f64()) * vp.canvas_height.to_f64()).to_f32()
+    if !std.f32.is_finite(cx) || !std.f32.is_finite(cy) { return .None }
+    .Some([cx, cy])
+}
+
+/// Maps a Composition canvas pixel coordinate into window logical points.
+pub fn CanvasViewportTransform.canvas_to_viewport(vp: CanvasViewportTransform, point: [f32; 2]) -> Option<[f32; 2]> {
+    if !std.f32.is_finite(point[0]) || !std.f32.is_finite(point[1]) { return .None }
+    if vp.canvas_width == 0 || vp.canvas_height == 0 { return .None }
+    let fx = vp.fitted_rect[0]
+    let fy = vp.fitted_rect[1]
+    let fw = vp.fitted_rect[2]
+    let fh = vp.fitted_rect[3]
+    let vx = (fx.to_f64() + (point[0].to_f64() / vp.canvas_width.to_f64()) * fw.to_f64()).to_f32()
+    let vy = (fy.to_f64() + (point[1].to_f64() / vp.canvas_height.to_f64()) * fh.to_f64()).to_f32()
+    if !std.f32.is_finite(vx) || !std.f32.is_finite(vy) { return .None }
+    .Some([vx, vy])
+}
+
+/// Maps a slot-local logical point into Composition canvas pixels.
+pub fn CanvasViewportTransform.slot_local_to_canvas(vp: CanvasViewportTransform, local_point: [f32; 2]) -> Option<[f32; 2]> {
+    if !std.f32.is_finite(local_point[0]) || !std.f32.is_finite(local_point[1]) { return .None }
+    vp.viewport_to_canvas([vp.slot_rect[0] + local_point[0], vp.slot_rect[1] + local_point[1]])
+}
+
+/// Maps a Composition canvas pixel coordinate into slot-local logical points.
+pub fn CanvasViewportTransform.canvas_to_slot_local(vp: CanvasViewportTransform, canvas_point: [f32; 2]) -> Option<[f32; 2]> {
+    let .Some(vpt) = vp.canvas_to_viewport(canvas_point) else { return .None }
+    let lx = vpt[0] - vp.slot_rect[0]
+    let ly = vpt[1] - vp.slot_rect[1]
+    if !std.f32.is_finite(lx) || !std.f32.is_finite(ly) { return .None }
+    .Some([lx, ly])
+}
+
+/// Maps an isolated render-pass device pixel point (accounting for `pass_origin` and `scale`)
+/// into Composition canvas pixel coordinates.
+pub fn CanvasViewportTransform.pass_device_to_canvas(vp: CanvasViewportTransform, pass_point: [f32; 2]) -> Option<[f32; 2]> {
+    if !std.f32.is_finite(pass_point[0])
+        || !std.f32.is_finite(pass_point[1])
+        || !std.f32.is_finite(vp.scale)
+        || vp.scale <= 0.0 {
+        return .None
+    }
+    let vx = ((pass_point[0].to_f64() + vp.pass_origin[0].to_f64()) / vp.scale.to_f64()).to_f32()
+    let vy = ((pass_point[1].to_f64() + vp.pass_origin[1].to_f64()) / vp.scale.to_f64()).to_f32()
+    vp.viewport_to_canvas([vx, vy])
+}
+
+/// Maps a Composition canvas pixel coordinate into isolated render-pass device pixels
+/// (accounting for `pass_origin` and `scale`).
+pub fn CanvasViewportTransform.canvas_to_pass_device(vp: CanvasViewportTransform, canvas_point: [f32; 2]) -> Option<[f32; 2]> {
+    let .Some(vpt) = vp.canvas_to_viewport(canvas_point) else { return .None }
+    let px = (vpt[0].to_f64() * vp.scale.to_f64() - vp.pass_origin[0].to_f64()).to_f32()
+    let py = (vpt[1].to_f64() * vp.scale.to_f64() - vp.pass_origin[1].to_f64()).to_f32()
+    if !std.f32.is_finite(px) || !std.f32.is_finite(py) { return .None }
+    .Some([px, py])
+}
+
+/// Converts a logical viewport pointer delta (`dx`, `dy`) into a Composition canvas pixel delta.
+pub fn CanvasViewportTransform.viewport_delta_to_canvas(vp: CanvasViewportTransform, delta: [f32; 2]) -> Option<[f32; 2]> {
+    if !std.f32.is_finite(delta[0]) || !std.f32.is_finite(delta[1]) { return .None }
+    let fw = vp.fitted_rect[2]
+    let fh = vp.fitted_rect[3]
+    if fw <= 0.0 || fh <= 0.0 || vp.canvas_width == 0 || vp.canvas_height == 0 { return .None }
+    let dcx = ((delta[0].to_f64() / fw.to_f64()) * vp.canvas_width.to_f64()).to_f32()
+    let dcy = ((delta[1].to_f64() / fh.to_f64()) * vp.canvas_height.to_f64()).to_f32()
+    if !std.f32.is_finite(dcx) || !std.f32.is_finite(dcy) { return .None }
+    .Some([dcx, dcy])
+}
+
+/// Converts a Composition-space rectangle `[x, y, w, h]` into a slot-local logical rectangle.
+pub fn CanvasViewportTransform.canvas_rect_to_slot_local(vp: CanvasViewportTransform, canvas_rect: [f32; 4]) -> Option<[f32; 4]> {
+    let x = canvas_rect[0]
+    let y = canvas_rect[1]
+    let w = canvas_rect[2]
+    let h = canvas_rect[3]
+    if !std.f32.is_finite(x)
+        || !std.f32.is_finite(y)
+        || !std.f32.is_finite(w)
+        || !std.f32.is_finite(h)
+        || w < 0.0
+        || h < 0.0 {
+        return .None
+    }
+    let .Some(p0) = vp.canvas_to_slot_local([x, y]) else { return .None }
+    let .Some(p1) = vp.canvas_to_slot_local([x + w, y + h]) else { return .None }
+    let rw = p1[0] - p0[0]
+    let rh = p1[1] - p0[1]
+    if !std.f32.is_finite(rw) || !std.f32.is_finite(rh) { return .None }
+    .Some([p0[0], p0[1], rw, rh])
+}

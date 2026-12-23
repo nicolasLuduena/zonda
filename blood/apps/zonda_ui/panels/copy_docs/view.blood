@@ -1,0 +1,568 @@
+/// Copy Docs editor panel view (U11), ported from `crates/zonda-ui/src/copy_doc_editor.rs`.
+/// Omits Social Copy platform guides / limit bar and 1-click starter templates per #213 while
+/// keeping the live Fluent grapheme counter, `kit.editor_doc` (`ui.SharedDocument`) multi-line
+/// editor, Markdown preview toggle, voiceover synthesis button, external-update conflict banner,
+/// crash-recovery journal warning banner, unsaved row marks, and recoverable-drafts panel.
+namespace zonda_ui.panels.copy_docs
+
+/// Renders the Markdown Copy Doc editor inside `slot-chat-content` when the Copy Doc tab is open.
+pub fn view(mut v: ui.View<Msg>, s: State, desk: zonda_ui.Desk) {
+    let t = desk.theme
+    let widths = zonda_ui.pane_widths(mut v, desk)
+    let chat_w = match desk.layout.mode() {
+        .ChatFirst => widths.center
+        .EditorFirst => widths.right
+    }
+    let content_w = std.num.max(chat_w - 32.0, 180.0)
+
+    // Cmd+S / Ctrl+S saves while the Copy Doc tab is active (blocked automatically by drawers).
+    for ch in [115u32, 83u32] {
+        v.key(.Char { ch }, ui.Mods { cmd: true }, Msg.Save)
+        v.key(.Char { ch }, ui.Mods { ctrl: true }, Msg.Save)
+    }
+
+    let editor_heading = desk.say("copy-doc-editor-heading")
+    let active_deliverable: Option<zonda.doc.Deliverable> = if desk.mirror is .Some(m) {
+        if resolve_active_deliverable_id(m.project, desk.layout.selection.selected_deliverable_id) is .Some(id) {
+            m.project.deliverables.lookup(id)
+        } else {
+            .None
+        }
+    } else {
+        .None
+    }
+
+    v.col(COPY_DOC_EDITOR_PANEL_KEY, ui.Box { w: .Fill, h: .Hug, gap: 12.0 }) { mut v =>
+        probe.name(mut v, COPY_DOC_EDITOR_PANEL_KEY)
+        probe.note(mut v, .Label, editor_heading)
+
+        // 1. Header row: active Deliverable on the left, saved state + New on the right.
+        view_header(mut v, s, active_deliverable, content_w, desk)
+
+        // Crash-recovery journal warning / backup banner (H1, M1).
+        view_journal_banner(mut v, s, desk)
+
+        // Recoverable drafts panel (unsaved text from closed projects, removed docs, forced syncs,
+        // or crash recovery).
+        view_recoverable_drafts(mut v, s, content_w, desk)
+
+        // No Deliverable fallback.
+        let .Some(deliverable) = active_deliverable else {
+            let no_deliv = desk.say("copy-doc-no-deliverable")
+            let st = v.style(ui.Style { font: kit.sans(11.5, ui.FACE_REGULAR), color: .Some(t.text_muted) })
+            v.text_box("copy-doc-preview-list", no_deliv, .Fill, .Hug, st)
+            probe.name(mut v, "copy-doc-preview-list")
+            return
+        }
+
+        // 2. Attached Copy Docs list.
+        view_copy_docs_list(mut v, s, deliverable, content_w, desk)
+
+        // External update notice banner (when an external edit arrived while local draft is dirty).
+        if s.editor.has_external_update() {
+            let notice_text = desk.say("copy-doc-external-update-notice")
+            let reload_label = desk.say("copy-doc-reload-external-btn")
+            kit.banner_with(mut v, COPY_DOC_SYNC_NOTICE_KEY, .Warning, notice_text, t) { mut v =>
+                v.row("actions", ui.Box { w: .Fill, h: .Hug, justify: .End }) { mut v =>
+                    view_compact_btn(mut v, COPY_DOC_RELOAD_EXTERNAL_BTN_KEY, reload_label, "", .Secondary, true, false, t, Msg.ReloadExternal)
+                }
+            }
+        }
+
+        // Inline error or confirmed status notice feedback.
+        if s.editor.error_message() is .Some(err) {
+            kit.banner(mut v, "copy-doc-error-banner", .Error, err, t)
+        } else if s.editor.status_notice() is .Some(notice) {
+            kit.banner(mut v, "copy-doc-status-notice", .Success, notice, t)
+        }
+
+        // 3. Toolbar + multi-line `kit.editor_doc` Markdown editor (or rendered Markdown preview)
+        //    + Fluent grapheme counter + optional Generate Voiceover button.
+        view_editor_group(mut v, s, content_w, desk)
+    }
+}
+
+/// Unsaved text of a project that is no longer open (or crash-recovered drafts), plus any
+/// crash-recovery journal warning banner. Drawn in place of the tabs' content without a project.
+pub fn view_drafts(mut v: ui.View<Msg>, s: State, desk: zonda_ui.Desk) {
+    let widths = zonda_ui.pane_widths(mut v, desk)
+    let chat_w = match desk.layout.mode() {
+        .ChatFirst => widths.center
+        .EditorFirst => widths.right
+    }
+    let content_w = std.num.max(chat_w - 32.0, 180.0)
+    view_journal_banner(mut v, s, desk)
+    view_recoverable_drafts(mut v, s, content_w, desk)
+}
+
+/// Shows a visible warning whenever crash-recovery journal protection is disabled, an unreadable
+/// journal was detected or backed up, or a journal flush failed (H1, M1).
+priv fn view_journal_banner(mut v: ui.View<Msg>, s: State, desk: zonda_ui.Desk) {
+    let warn_opt: Option<str> = if s.journal_warning is .Some(msg) {
+        .Some(msg.clone())
+    } else if s.journal_loaded && (desk.config_dir is .None || desk.config_dir == .Some("")) {
+        .Some(desk.say("copy-doc-journal-disabled-banner"))
+    } else {
+        .None
+    }
+    if warn_opt is .Some(warn) {
+        kit.banner(mut v, COPY_DOC_JOURNAL_BANNER_KEY, .Warning, warn, desk.theme)
+    }
+}
+
+@derive(Copy, Eq)
+priv enum CompactBtnKind { Primary, Secondary, Quiet }
+
+priv fn view_compact_btn(
+    mut v: ui.View<Msg>,
+    key: str,
+    label: str,
+    tooltip: str,
+    kind: CompactBtnKind,
+    enabled: bool,
+    selected: bool,
+    t: kit.Theme,
+    move msg: Msg,
+    pad_x_override: f32 = 0.0,
+) {
+    let font = kit.sans(12.0, if kind == .Quiet && !selected { ui.FACE_REGULAR } else { ui.FACE_SEMIBOLD })
+    let pad_x: f32 = if pad_x_override > 0.0 { pad_x_override } else { 12.0 }
+    let least = std.f32.ceil(v.measure_text(label, font)) + pad_x * 2.0
+    if !enabled {
+        let _ = move msg
+        let st = v.style(ui.Style { bg: .Some(ui.Color.clear()), corners: .Sharp, pad: ui.Insets.xy(pad_x, 0.0) })
+        v.row(key, ui.Box { w: .Hug, h: .Fixed { pt: 24.0 }, min_w: least, align: .Center, justify: .Center, style: st }) { mut v =>
+            v.describe(ui.DISABLED, "")
+            probe.name(mut v, key)
+            probe.note(mut v, .Role, "button")
+            probe.note(mut v, .Label, label)
+            if tooltip != "" {
+                probe.note(mut v, .Help, tooltip)
+                probe.note(mut v, .Description, tooltip)
+            }
+            let txt_st = v.style(ui.Style { font, color: .Some(t.text_muted) })
+            zonda_ui.unbroken(mut v, "label", label, font, txt_st)
+        }
+        return
+    }
+    let (bg, hover, fg) = match kind {
+        .Primary => (t.accent_amber, t.accent_amber_hover, t.accent_amber_ink)
+        .Secondary => (t.bg_surface_raised, t.bg_surface_hover, if selected { t.accent_amber } else { t.text_primary })
+        .Quiet => (ui.Color.clear(), t.bg_surface_hover, if selected { t.accent_amber } else { t.text_secondary })
+    }
+    let look = zonda_ui.pressable(bg, hover, t, ui.Insets.xy(pad_x, 0.0))
+    if kind == .Primary { look.pressed_border = .Some(t.text_primary) }
+    let flags: u8 = if selected { ui.SELECTABLE | ui.SELECTED } else { 0u8 }
+    zonda_ui.flat_button(mut v, key, label, ui.Box { w: .Hug, h: .Fixed { pt: 24.0 } }, look, font, fg, move msg, flags)
+    if tooltip != "" {
+        probe.note(mut v, .Help, tooltip)
+        probe.note(mut v, .Description, tooltip)
+    }
+}
+
+priv fn view_header(
+    mut v: ui.View<Msg>,
+    s: State,
+    active_deliverable: Option<zonda.doc.Deliverable>,
+    content_w: f32,
+    desk: zonda_ui.Desk,
+) {
+    let t = desk.theme
+    let new_label = desk.say("copy-doc-new-btn")
+    let new_tooltip = desk.say("copy-doc-new-tooltip")
+    let has_active_doc = s.editor.active_copy_doc_id() is .Some(_)
+    let is_dirty = has_active_doc && (s.editor.is_dirty() || s.editor.draft_content() != s.editor.committed_content())
+    let badge_text = if is_dirty { desk.say("copy-doc-dirty-badge") } else { desk.say("copy-doc-saved-badge") }
+    let badge_font = kit.sans(11.0, ui.FACE_MEDIUM)
+    let new_w = std.f32.ceil(v.measure_text(new_label, kit.sans(12.0, ui.FACE_REGULAR))) + 24.0
+    let badge_w = if has_active_doc { std.f32.ceil(v.measure_text(badge_text, badge_font)) + 16.0 } else { 0.0 }
+    let deliv_room = std.num.max(content_w - new_w - badge_w - 16.0, 40.0)
+
+    v.row("copy-doc-editor-header", ui.Box { w: .Fill, h: .Hug, align: .Center, justify: .SpaceBetween, gap: 8.0 }) { mut v =>
+        probe.name(mut v, "copy-doc-editor-header")
+        if active_deliverable is .Some(deliv) {
+            let deliv_text = desk.say_about("copy-doc-deliverable-label", "name", deliv.name)
+            let font = kit.sans(11.5, ui.FACE_MEDIUM)
+            let shown = zonda_ui.cut(mut v, deliv_text, font, deliv_room)
+            let st = v.style(ui.Style { font, color: .Some(t.text_secondary) })
+            v.text_box("copy-doc-deliverable-badge", shown, .Fill, .Hug, st)
+            probe.name(mut v, "copy-doc-deliverable-badge")
+            if shown != deliv_text { probe.note(mut v, .Label, deliv_text) }
+        } else {
+            v.rect("spacer", ui.Box { w: .Fill, h: .Fixed { pt: 1.0 } })
+            v.decorative()
+        }
+
+        v.row("copy-doc-header-actions", ui.Box { w: .Hug, h: .Hug, align: .Center, gap: 8.0 }) { mut v =>
+            probe.name(mut v, "copy-doc-header-actions")
+            if has_active_doc {
+                let badge_st = v.style(ui.Style {
+                    font: badge_font
+                    color: .Some(if is_dirty { t.accent_amber } else { t.status_ok })
+                })
+                zonda_ui.unbroken(mut v, COPY_DOC_DIRTY_BADGE_KEY, badge_text, badge_font, badge_st)
+                probe.name(mut v, COPY_DOC_DIRTY_BADGE_KEY)
+            }
+            let can_create = active_deliverable is .Some(_) && !copy_doc_tx_in_flight(s)
+            view_compact_btn(mut v, COPY_DOC_NEW_BTN_KEY, new_label, new_tooltip, .Quiet, can_create, false, t, Msg.NewDoc)
+        }
+    }
+}
+
+priv fn view_copy_docs_list(
+    mut v: ui.View<Msg>,
+    s: State,
+    deliverable: zonda.doc.Deliverable,
+    content_w: f32,
+    desk: zonda_ui.Desk,
+) {
+    let t = desk.theme
+    v.col("copy-doc-preview-list", ui.Box { w: .Fill, h: .Hug }) { mut v =>
+        probe.name(mut v, "copy-doc-preview-list")
+        if deliverable.copy_docs.is_empty() {
+            let empty_st = v.style(ui.Style { font: kit.sans(11.5, ui.FACE_REGULAR), color: .Some(t.text_muted) })
+            v.text_box("empty", desk.say("copy-doc-empty-hint"), .Fill, .Hug, empty_st)
+            return
+        }
+        let active_doc_id = s.editor.active_copy_doc_id()
+        let deliv_has_kept = s.editor.deliverable_has_kept_draft(deliverable.id)
+        let dirty_label = desk.say("copy-doc-dirty-badge")
+        let dirty_font = kit.sans(11.0, ui.FACE_MEDIUM)
+        let dirty_w = std.f32.ceil(v.measure_text(dirty_label, dirty_font)) + 8.0
+
+        for idx in 0u64..deliverable.copy_docs.len() {
+            let doc = deliverable.copy_docs[idx]
+            let is_selected = active_doc_id == .Some(doc.id.clone())
+            let has_unsaved = deliv_has_kept && s.editor.has_kept_draft_for(deliverable.id, doc)
+            let raw_body = if desk.mirror is .Some(m) { m.copy_docs.lookup(doc.path) ?? "" } else { "" }
+            let preview_body = copy_doc_preview_snippet(raw_body, MAX_COPY_DOC_PREVIEW_CHARS)
+            let card_bg = if is_selected { t.bg_surface_raised } else { t.bg_canvas }
+            let card_look = zonda_ui.pressable(card_bg, t.bg_surface_hover, t, ui.Insets.xy(8.0, 5.0))
+            let row_room = std.num.max(content_w - 16.0, 120.0)
+            let path_font = kit.mono_tabular(10.5)
+            let path_w = std.num.min(std.f32.ceil(v.measure_text(doc.path, path_font)), row_room * 0.45)
+            let unsaved_space = if has_unsaved { dirty_w } else { 0.0 }
+            let title_room = std.num.max(row_room - path_w - unsaved_space - 16.0, 40.0)
+
+            v.col("copy-doc-card-$idx", ui.Box { w: .Fill, h: .Hug, gap: 1.0, style: v.style(card_look) }) { mut v =>
+                v.on_click(Msg.SelectDoc(doc.id.clone()))
+                probe.name(mut v, "copy-doc-card-$idx")
+                probe.note(mut v, .Role, "listitem")
+                probe.note(mut v, .Label, doc.title)
+                v.describe(if is_selected { ui.SELECTABLE | ui.SELECTED } else { ui.SELECTABLE }, "")
+
+                v.row("copy-doc-card-head-$idx", ui.Box { w: .Fill, h: .Hug, align: .Center, justify: .SpaceBetween, gap: 8.0 }) { mut v =>
+                    probe.name(mut v, "copy-doc-card-head-$idx")
+                    let title_font = kit.sans(12.0, if is_selected { ui.FACE_SEMIBOLD } else { ui.FACE_MEDIUM })
+                    let title_color = if is_selected { t.text_primary } else { t.text_secondary }
+                    let shown_title = zonda_ui.cut(mut v, doc.title, title_font, title_room)
+                    let title_st = v.style(ui.Style { font: title_font, color: .Some(title_color) })
+                    v.text_box("copy-doc-title-$idx", shown_title, .Fill, .Hug, title_st)
+                    probe.name(mut v, "copy-doc-title-$idx")
+                    if shown_title != doc.title { probe.note(mut v, .Label, doc.title) }
+
+                    v.row("meta", ui.Box { w: .Hug, h: .Hug, align: .Center, gap: 8.0 }) { mut v =>
+                        if has_unsaved {
+                            let mark_st = v.style(ui.Style { font: dirty_font, color: .Some(t.accent_amber) })
+                            zonda_ui.unbroken(mut v, "copy-doc-unsaved-$idx", dirty_label, dirty_font, mark_st)
+                            probe.name(mut v, "copy-doc-unsaved-$idx")
+                        }
+                        let shown_path = zonda_ui.cut(mut v, doc.path, path_font, path_w)
+                        let path_st = v.style(ui.Style { font: path_font, color: .Some(t.text_muted) })
+                        zonda_ui.unbroken(mut v, "copy-doc-path-$idx", shown_path, path_font, path_st)
+                        probe.name(mut v, "copy-doc-path-$idx")
+                        if shown_path != doc.path { probe.note(mut v, .Label, doc.path) }
+                    }
+                }
+
+                let body_font = kit.sans(11.0, ui.FACE_REGULAR)
+                let shown_body = zonda_ui.cut(mut v, preview_body, body_font, row_room)
+                let body_st = v.style(ui.Style { font: body_font, color: .Some(t.text_muted) })
+                v.text_box("copy-doc-body-$idx", shown_body, .Fill, .Hug, body_st)
+                probe.name(mut v, "copy-doc-body-$idx")
+                if shown_body != preview_body { probe.note(mut v, .Label, preview_body) }
+            }
+        }
+    }
+}
+
+priv fn view_toolbar_groups(
+    mut v: ui.View<Msg>,
+    save_label: str,
+    save_tooltip: str,
+    can_save: bool,
+    revert_label: str,
+    revert_tooltip: str,
+    can_revert: bool,
+    preview_label: str,
+    preview_tooltip: str,
+    preview_open: bool,
+    undo_label: str,
+    can_undo: bool,
+    redo_label: str,
+    can_redo: bool,
+    pad_x: f32,
+    t: kit.Theme,
+) {
+    v.row("copy-doc-toolbar-primary", ui.Box { w: .Hug, h: .Hug, align: .Center, gap: 4.0 }) { mut v =>
+        probe.name(mut v, "copy-doc-toolbar-primary")
+        let save_kind: CompactBtnKind = if can_save { .Primary } else { .Quiet }
+        view_compact_btn(mut v, COPY_DOC_SAVE_BTN_KEY, save_label, save_tooltip, save_kind, can_save, false, t, Msg.Save, pad_x)
+        view_compact_btn(mut v, COPY_DOC_REVERT_BTN_KEY, revert_label, revert_tooltip, .Quiet, can_revert, false, t, Msg.Revert, pad_x)
+    }
+    v.row("copy-doc-toolbar-history", ui.Box { w: .Hug, h: .Hug, align: .Center, gap: 4.0 }) { mut v =>
+        probe.name(mut v, "copy-doc-toolbar-history")
+        let preview_kind: CompactBtnKind = if preview_open { .Secondary } else { .Quiet }
+        view_compact_btn(mut v, "copy-doc-preview-toggle", preview_label, preview_tooltip, preview_kind, true, preview_open, t, Msg.TogglePreview, pad_x)
+        view_compact_btn(mut v, COPY_DOC_UNDO_BTN_KEY, undo_label, "", .Quiet, can_undo, false, t, Msg.Undo, pad_x)
+        view_compact_btn(mut v, COPY_DOC_REDO_BTN_KEY, redo_label, "", .Quiet, can_redo, false, t, Msg.Redo, pad_x)
+    }
+}
+
+priv fn view_editor_group(mut v: ui.View<Msg>, s: State, content_w: f32, desk: zonda_ui.Desk) {
+    let t = desk.theme
+    let has_active_doc = s.editor.active_copy_doc_id() is .Some(_)
+    let is_dirty = has_active_doc && (s.editor.is_dirty() || s.editor.draft_content() != s.editor.committed_content())
+    let tx_busy = copy_doc_tx_in_flight(s)
+    let can_save = has_active_doc && is_dirty && !tx_busy
+    let can_revert = has_active_doc && is_dirty
+    let can_undo = desk.is_command_enabled("edit.undo")
+    let can_redo = desk.is_command_enabled("edit.redo")
+    let preview_open = s.editor.is_preview_open()
+
+    let save_label = desk.say("copy-doc-save-btn")
+    let save_tooltip = desk.say("copy-doc-save-tooltip").replace("Mod+S", "Ctrl+S")
+    let revert_label = desk.say("copy-doc-revert-btn")
+    let revert_tooltip = desk.say("copy-doc-revert-tooltip")
+    let undo_label = desk.say("copy-doc-undo-btn")
+    let redo_label = desk.say("copy-doc-redo-btn")
+    let preview_label = desk.say(if preview_open { "copy-doc-edit-btn" } else { "copy-doc-preview-btn" })
+    let preview_tooltip = desk.say(if preview_open { "copy-doc-edit-tooltip" } else { "copy-doc-preview-tooltip" })
+
+    v.col("copy-doc-editor-group", ui.Box { w: .Fill, h: .Hug, gap: 4.0 }) { mut v =>
+        probe.name(mut v, "copy-doc-editor-group")
+
+        // Toolbar: single row when all 5 labels fit naturally, wrapping cleanly into two rows on
+        // narrow Spanish windows (860x560) so "Descartar" and "Deshacer" never truncate to "Des…" (L4).
+        let tb_font = kit.sans(12.0, ui.FACE_SEMIBOLD)
+        let w_save = std.f32.ceil(v.measure_text(save_label, tb_font))
+        let w_rev = std.f32.ceil(v.measure_text(revert_label, tb_font))
+        let w_prev = std.f32.ceil(v.measure_text(preview_label, tb_font))
+        let w_undo = std.f32.ceil(v.measure_text(undo_label, tb_font))
+        let w_redo = std.f32.ceil(v.measure_text(redo_label, tb_font))
+        let single_row_w = w_save + w_rev + w_prev + w_undo + w_redo + 5.0 * 24.0 + 20.0
+        let history_row_w = w_prev + w_undo + w_redo + 3.0 * 24.0 + 8.0
+
+        if single_row_w <= content_w {
+            v.row("copy-doc-toolbar", ui.Box { w: .Fill, h: .Hug, align: .Center, justify: .SpaceBetween, gap: 6.0 }) { mut v =>
+                probe.name(mut v, "copy-doc-toolbar")
+                view_toolbar_groups(
+                    mut v, save_label, save_tooltip, can_save, revert_label, revert_tooltip, can_revert,
+                    preview_label, preview_tooltip, preview_open, undo_label, can_undo, redo_label, can_redo,
+                    12.0, t,
+                )
+            }
+        } else {
+            let compact_pad: f32 = if history_row_w <= content_w { 10.0 } else { 6.0 }
+            v.col("copy-doc-toolbar", ui.Box { w: .Fill, h: .Hug, gap: 4.0 }) { mut v =>
+                probe.name(mut v, "copy-doc-toolbar")
+                view_toolbar_groups(
+                    mut v, save_label, save_tooltip, can_save, revert_label, revert_tooltip, can_revert,
+                    preview_label, preview_tooltip, preview_open, undo_label, can_undo, redo_label, can_redo,
+                    compact_pad, t,
+                )
+            }
+        }
+
+        // Editor surface: rendered Markdown preview or multi-line `kit.editor_doc` well.
+        let draft = s.editor.draft_content()
+        if preview_open {
+            let preview_aria = desk.say("copy-doc-preview-aria-label")
+            let pane_st = v.style(ui.Style { bg: .Some(t.bg_surface), pad: ui.Insets.xy(10.0, 8.0) })
+            v.scroll("copy-doc-preview-pane", ui.Box { w: .Fill, h: .Hug, min_h: 74.0, max_h: 240.0, style: pane_st }) { mut v =>
+                probe.name(mut v, "copy-doc-preview-pane")
+                probe.note(mut v, .Label, preview_aria)
+                kit.markdown_in(mut v, "copy-doc-markdown-preview", draft, std.num.max(content_w - 20.0, 120.0), t)
+            }
+        } else {
+            view_editor_textarea(mut v, s, draft, has_active_doc, content_w, desk)
+        }
+
+        // Compact live UAX #29 grapheme counter formatted via Fluent (L5).
+        let graphemes = count_graphemes(draft)
+        let cnt_args = zonda.i18n.Args.new()
+        cnt_args.number("count", graphemes.cast_signed())
+        let counter_text = desk.say_with("copy-doc-char-count", cnt_args)
+        v.row("copy-doc-counter-row", ui.Box { w: .Fill, h: .Hug, align: .Center, justify: .SpaceBetween, gap: 8.0 }) { mut v =>
+            probe.name(mut v, "copy-doc-counter-row")
+            let cnt_font = kit.mono_tabular(10.5)
+            let cnt_st = v.style(ui.Style { font: cnt_font, color: .Some(t.text_secondary) })
+            zonda_ui.unbroken(mut v, COPY_DOC_CHAR_COUNTER_KEY, counter_text, cnt_font, cnt_st)
+            probe.name(mut v, COPY_DOC_CHAR_COUNTER_KEY)
+        }
+
+        // Generate Voiceover button — shown only when an `audio_synth` Media Tool is configured.
+        if s.catalog.has_audio_synth_tool() {
+            let vo_label = desk.say("copy-doc-generate-voiceover-btn")
+            let vo_tooltip = desk.say("copy-doc-generate-voiceover-tooltip")
+            let can_synth = has_active_doc && s.pending_audio_synth is .None
+            let vo_kind: CompactBtnKind = if can_synth { .Secondary } else { .Quiet }
+            v.row("copy-doc-voiceover-row", ui.Box { w: .Fill, h: .Hug, justify: .End }) { mut v =>
+                probe.name(mut v, "copy-doc-voiceover-row")
+                view_compact_btn(mut v, COPY_DOC_GENERATE_VOICEOVER_BTN_KEY, vo_label, vo_tooltip, vo_kind, can_synth, false, t, Msg.GenerateVoiceover)
+            }
+        }
+    }
+}
+
+/// Height of the editor, four rows and a bit: the bit shows that there is more.
+priv const EDITOR_H: f32 = 92.0
+
+priv fn view_editor_textarea(mut v: ui.View<Msg>, s: State, draft: str, has_active_doc: bool, content_w: f32, desk: zonda_ui.Desk) {
+    let t = desk.theme
+    let box_st = v.style(ui.Style { bg: .Some(t.bg_surface), corners: .Sharp })
+
+    v.col("copy-doc-editor-box", ui.Box { w: .Fill, h: .Fixed { pt: EDITOR_H }, style: box_st }) { mut v =>
+        probe.name(mut v, "copy-doc-editor-box")
+        if s.buf.shared is .Some(shared_doc) && s.buf.pane is .Some(shared_pane) {
+            let face = kit.EditorFace {
+                placeholder: desk.say("copy-doc-editor-placeholder")
+                caret: s.editor_focused && has_active_doc
+                upstream: s.buf.upstream
+                scroll: s.buf.scroll
+                follow_caret: s.buf.follow_caret
+            }
+            kit.editor_doc(
+                mut v, COPY_DOC_EDITOR_INPUT_KEY, desk.say("copy-doc-editor-aria-label"), draft, shared_doc, shared_pane, content_w, s.widths, face
+                kit.TextAreaSpec { height: EDITOR_H, disabled: !has_active_doc, plain: true }
+                t
+                |ev, seen| editor_input(ev, seen, s.buf)
+            )
+        }
+    }
+}
+
+/// What a key, a click or the wheel does to the text, given where the text is on screen.
+priv fn editor_input(ev: ui.InputEvent, seen: kit.EditorView, buf: MultiLineEdit) -> ui.Reply<Msg> {
+    let ctrl = ev.mods.cmd || ev.mods.ctrl
+    let by_word = ctrl || ev.mods.opt
+    let mode: SelectMode = if ev.mods.shift { .Extend } else { .Collapse }
+    let caret = kit.TextPos { at: buf.selection.caret, upstream: buf.upstream }
+    let act: Option<EditorAct> = match ev.kind {
+        .Down { button: .Left, clicks } => .Some(.Press { at: seen.hit(ev.x, ev.y), clicks, shift: ev.mods.shift })
+        .Move => if buf.is_pressed() { .Some(.Drag(seen.hit(ev.x, ev.y))) } else { .None }
+        .Up { button: .Left } | .Cancel => .Some(.Release)
+        .Wheel { dx: _, dy, precise: _ } => {
+            let y = seen.scrolled_by(dy)
+            // At either end the panel around the editor scrolls instead.
+            if y == seen.scroll { .None } else { .Some(.Scroll(y)) }
+        }
+        .Focus => .Some(.Focus(true))
+        .Blur => .Some(.Focus(false))
+        .Text { text } => if ctrl || text.is_empty() { .None } else { .Some(.Insert(text.clone())) }
+        .Key { key, repeat: _ } => match key {
+            .Enter => .Some(.Insert("\n"))
+            .Space => if ctrl { .None } else { .Some(.Insert(" ")) }
+            .Backspace => .Some(.Backspace { word: by_word })
+            .Delete => .Some(.Delete { word: by_word })
+            .Left => .Some(.MoveHorizontal { dir: if by_word { .WordLeft } else { .Left }, mode })
+            .Right => .Some(.MoveHorizontal { dir: if by_word { .WordRight } else { .Right }, mode })
+            .Up => if by_word { .Some(.MoveParagraph { down: false, mode }) } else { .Some(step(seen, caret, buf, false, 1u64, mode)) }
+            .Down => if by_word { .Some(.MoveParagraph { down: true, mode }) } else { .Some(step(seen, caret, buf, true, 1u64, mode)) }
+            .PageUp => if by_word { .None } else { .Some(step(seen, caret, buf, false, seen.page_rows(), mode)) }
+            .PageDown => if by_word { .None } else { .Some(step(seen, caret, buf, true, seen.page_rows(), mode)) }
+            .Home => .Some(.Place { at: if ctrl { kit.TextPos { at: 0u64 } } else { seen.layout.row_edge(caret, false) }, column: .None, mode })
+            .End => .Some(.Place { at: if ctrl { kit.TextPos { at: buf.len() } } else { seen.layout.row_edge(caret, true) }, column: .None, mode })
+            .Escape => if buf.has_selection() { .Some(.CollapseSelection) } else { .None }
+            .Char { ch } => {
+                if ctrl { return shortcut(ch, ev.mods, seen.scroll) }
+                if ch >= 32u32 && ch != 127u32 && std.text.Char.check(ch) is .Some(_) { .Some(.Insert(std.text.from_scalar(ch))) } else { .None }
+            }
+            _ => .None
+        }
+        _ => .None
+    }
+    match act { .Some(one) => .Send(.Editor { act: one, seen: .Some(seen.scroll) }), .None => .Pass }
+}
+
+priv fn step(seen: kit.EditorView, caret: kit.TextPos, buf: MultiLineEdit, down: bool, rows: u64, mode: SelectMode) -> EditorAct {
+    let (at, x) = seen.layout.vertical(caret, buf.column, down, rows)
+    .Place { at, column: .Some(x), mode }
+}
+
+/// Ctrl or Cmd with a letter.
+priv fn shortcut(ch: u32, mods: ui.Mods, scroll: f32) -> ui.Reply<Msg> {
+    if mods.opt { return .Pass }
+    // Capitals come with Shift or with Caps Lock.
+    let letter = if ch >= 65u32 && ch <= 90u32 { ch + 32u32 } else { ch }
+    let act: EditorAct = match (letter, mods.shift) {
+        (115u32, false) => return .Send(.Save)
+        (97u32, false) => .SelectAll
+        (99u32, false) => .Copy
+        (120u32, false) => .Cut
+        (118u32, false) => .Paste
+        (122u32, false) => .Undo
+        (122u32, true) | (121u32, false) => .Redo
+        _ => return .Pass
+    }
+    .Send(.Editor { act, seen: .Some(scroll) })
+}
+
+/// Lists the unsaved text that opening a Copy Doc cannot bring back, each with its own way out:
+/// copy the text, or discard it. Emits nothing when there are no recoverable drafts.
+priv fn view_recoverable_drafts(mut v: ui.View<Msg>, s: State, content_w: f32, desk: zonda_ui.Desk) {
+    let drafts = s.editor.recoverable_drafts()
+    if drafts.is_empty() { return }
+    let t = desk.theme
+
+    v.scroll(COPY_DOC_RECOVERABLE_PANEL_KEY, ui.Box { w: .Fill, h: .Hug, max_h: RECOVERABLE_PANEL_MAX_H, gap: 8.0 }) { mut v =>
+        probe.name(mut v, COPY_DOC_RECOVERABLE_PANEL_KEY)
+        let head_font = kit.sans(11.0, ui.FACE_SEMIBOLD)
+        let head_text = desk.say("copy-doc-recoverable-heading")
+        let head_st = v.style(ui.Style { font: head_font, color: .Some(t.text_muted) })
+        zonda_ui.unbroken(mut v, "heading", zonda_ui.cut(mut v, head_text, head_font, content_w), head_font, head_st)
+
+        let hint_st = v.style(ui.Style { font: kit.sans(11.5, ui.FACE_REGULAR), color: .Some(t.text_secondary) })
+        v.text_box("hint", desk.say("copy-doc-recoverable-hint"), .Fill, .Hug, hint_st)
+
+        let copy_label = desk.say("copy-doc-recoverable-copy-btn")
+        let discard_label = desk.say("copy-doc-recoverable-discard-btn")
+
+        for idx in 0u64..drafts.len() {
+            let draft = drafts[idx]
+            let source_args = zonda.i18n.Args.new()
+            source_args.text("title", copy_doc_preview_snippet(draft.copy_doc_title, MAX_SOURCE_NAME_CHARS))
+            source_args.text("path", draft.copy_doc_path)
+            source_args.text("project", copy_doc_preview_snippet(draft.project_title, MAX_SOURCE_NAME_CHARS))
+            let source_text = desk.say_with("copy-doc-recoverable-source", source_args)
+
+            v.col("copy-doc-recoverable-$idx", ui.Box { w: .Fill, h: .Hug, gap: 4.0 }) { mut v =>
+                probe.name(mut v, "copy-doc-recoverable-$idx")
+
+                // Cap source line box to 32pt so very long titles never crowd out the editor.
+                let src_st = v.style(ui.Style {
+                    font: kit.sans(11.5, ui.FACE_MEDIUM)
+                    color: .Some(t.text_primary)
+                    clip_children: true
+                })
+                v.col("source-wrap", ui.Box { w: .Fill, h: .Hug, max_h: 32.0, style: v.style(ui.Style { clip_children: true }) }) { mut v =>
+                    v.text_box("copy-doc-recoverable-source-$idx", source_text, .Fill, .Hug, src_st)
+                    probe.name(mut v, "copy-doc-recoverable-source-$idx")
+                }
+
+                let well_st = v.style(ui.Style { bg: .Some(t.bg_surface), pad: ui.Insets.xy(10.0, 8.0) })
+                v.scroll("copy-doc-recoverable-well-$idx", ui.Box { w: .Fill, h: .Hug, max_h: RECOVERABLE_TEXT_MAX_H, style: well_st }) { mut v =>
+                    probe.name(mut v, "copy-doc-recoverable-well-$idx")
+                    let txt_st = v.style(ui.Style { font: kit.sans(12.0, ui.FACE_REGULAR), color: .Some(t.text_primary) })
+                    v.text_box("copy-doc-recoverable-text-$idx", draft.text, .Fill, .Hug, txt_st)
+                    probe.name(mut v, "copy-doc-recoverable-text-$idx")
+                }
+
+                v.row("actions", ui.Box { w: .Fill, h: .Hug, justify: .End, gap: 4.0 }) { mut v =>
+                    view_compact_btn(mut v, "copy-doc-recoverable-discard-$idx", discard_label, "", .Quiet, true, false, t, Msg.DiscardRecoverable(draft.id))
+                    view_compact_btn(mut v, "copy-doc-recoverable-copy-$idx", copy_label, "", .Secondary, true, false, t, Msg.CopyRecoverable(draft.id))
+                }
+            }
+        }
+    }
+}

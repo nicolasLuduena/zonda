@@ -1,0 +1,182 @@
+/// Direction C multi-line editor: wrapped text with a caret, a selection and vertical scrolling.
+///
+/// `ui` gives its multi-line field a text and a focus, but draws neither a caret nor a selection
+/// there and doesn't scroll it. So `editor_doc` draws the text itself, row by row from
+/// `TextLayout`, and lays the field over it without ink of its own: the field takes the pointer,
+/// the keys and the focus, and is what a screen reader finds.
+namespace kit
+
+/// Space around the text, inside the scrolled part's edges.
+pub const EDITOR_PAD: f32 = 8.0
+const EDITOR_CARET_W: f32 = 2.0
+const EDITOR_CARET_H: f32 = 15.5
+/// `ui` blends in linear light, where this gives the tint that Rust gets from 0.3.
+const EDITOR_SELECTION_ALPHA: f32 = 0.1
+priv const EDITOR_BAR_INSET: f32 = 1.0
+
+/// What the caller knows about the editor besides the document's own selection.
+pub struct EditorFace {
+    /// Stands there while the text is empty.
+    pub placeholder: str = ""
+    /// Whether the caret is drawn: while the editor has the keyboard's focus.
+    pub caret: bool = false
+    /// The caret stands at the end of a wrapped row instead of at the start of the next.
+    pub upstream: bool = false
+    /// How far the text was scrolled when it was last touched.
+    pub scroll: f32 = 0.0
+    /// Scroll on from there until the caret can be seen.
+    pub follow_caret: bool = false
+}
+
+/// The editor as it is on screen. Handlers ask it where a point or a movement leads.
+pub struct EditorView {
+    pub layout: TextLayout
+    /// How far the text is scrolled now.
+    pub scroll: f32
+    /// Height of the part of the text that can be seen.
+    pub view_h: f32
+}
+
+/// The place in the text at a point of the editor's box, as pointer events give it.
+pub fn EditorView.hit(e: EditorView, x: f32, y: f32) -> TextPos {
+    e.layout.hit(x - EDITOR_PAD, y - EDITOR_PAD + e.scroll)
+}
+
+/// Rows that Page Up and Page Down move by.
+pub fn EditorView.page_rows(e: EditorView) -> u64 {
+    std.num.max(std.f32.floor(e.view_h * 0.9 / TEXT_ROW_H).to_u64(), 1u64)
+}
+
+/// The scroll offset `dy` further down, no further than the text's end.
+pub fn EditorView.scrolled_by(e: EditorView, dy: f32) -> f32 {
+    e.layout.scroll_to(e.scroll + dy, e.view_h, .None)
+}
+
+/// An editor for `text`, the text of `doc`, in a box `width` wide. `widths` says how wide its
+/// characters are in `kit.font_body()`; what it doesn't know is measured. `on_event` gets the
+/// field's input together with what is on screen. Self-names via `probe.name(mut v, key)`.
+pub fn editor_doc<Msg>(
+    mut v: ui.View<Msg>,
+    key: str,
+    label: str,
+    text: str,
+    doc: ui.SharedDocument,
+    owner: ui.authority.Owner,
+    width: f32,
+    widths: GlyphWidths,
+    face: EditorFace,
+    spec: TextAreaSpec,
+    t: Theme,
+    on_event: |ui.InputEvent, EditorView| -> ui.Reply<Msg>,
+) {
+    let h = if std.f32.is_finite(spec.height) && spec.height > 0.0 { spec.height } else { 96.0 }
+    let is_disabled = spec.disabled || spec.state is .Disabled
+    let is_focus = !is_disabled && (face.caret || spec.state is .Focus)
+    let font = font_body()
+    let selection = match doc.session(owner) { .Some(pane) => pane.selection, .None => ui.doc.Selection {} }
+    let caret = TextPos { at: selection.caret, upstream: face.upstream }
+
+    let layout = lay_out_text(text, std.num.max<f32>(width - 2.0 * EDITOR_PAD, 1.0), widths, |part| v.measure_text(part, font))
+    let view_h = std.num.max<f32>(h - 2.0 * EDITOR_PAD, TEXT_ROW_H)
+    let scroll = layout.scroll_to(face.scroll, view_h, if face.follow_caret { .Some(caret) } else { .None })
+    let seen = EditorView { layout: move layout, scroll, view_h }
+
+    let border = if is_focus { t.accent_amber } else if !is_disabled && spec.state is .Hover { t.border_strong } else { t.border_subtle }
+    let back = if spec.plain { t.bg_surface } else { t.bg_input }
+    let back_st = v.style(ui.Style {
+        bg: .Some(back)
+        border_w: if spec.plain { 0.0 } else if is_focus { 2.0 } else { 1.0 }
+        border: if spec.plain { .None } else { .Some(border) }
+        corners: .Sharp
+        clip_children: true
+    })
+    v.stack("$key-frame", ui.Box { w: spec.width, h: .Fixed { pt: h }, style: back_st }) { mut v =>
+        draw_rows(mut v, text, seen, selection, if is_focus { .Some(caret) } else { .None }, face.placeholder, width, h, is_disabled, t)
+
+        let none = ui.Color.clear()
+        let field_st = v.style(ui.Style {
+            font
+            bg: .Some(none), hover_bg: .Some(none), pressed_bg: .Some(none)
+            border_w: 0.0
+            color: .Some(none)
+            corners: .Sharp
+            pad: ui.Insets.xy(EDITOR_PAD, EDITOR_PAD)
+        })
+        v.editor_in_styled(key, label, .Fill, .Fixed { pt: h }, field_st, doc, owner)
+        if is_disabled { v.describe(ui.DISABLED, "") }
+        probe.name(mut v, key)
+        if spec.tooltip != "" { probe.note(mut v, .Help, spec.tooltip) }
+        if !is_disabled { v.on_input { move ev => on_event(ev, seen) } }
+    }
+}
+
+/// The rows that can be seen, over the selection and under the caret.
+priv fn draw_rows<Msg>(
+    mut v: ui.View<Msg>,
+    text: str,
+    seen: EditorView,
+    selection: ui.doc.Selection,
+    caret: Option<TextPos>,
+    placeholder: str,
+    width: f32,
+    h: f32,
+    is_disabled: bool,
+    t: Theme,
+) {
+    let font = font_body()
+    let layout = seen.layout
+    let first = std.f32.floor(seen.scroll / TEXT_ROW_H).to_u64()
+    let end = std.num.min(std.f32.ceil((seen.scroll + seen.view_h) / TEXT_ROW_H).to_u64(), layout.row_count())
+    let top = first.to_f32() * TEXT_ROW_H - seen.scroll
+
+    v.col("text", ui.Box { w: .Fill, h: .Fixed { pt: h }, style: v.style(ui.Style { pad: ui.Insets.xy(0.0, EDITOR_PAD) }) }) { mut v =>
+        v.col("clip", ui.Box { w: .Fill, h: .Fixed { pt: seen.view_h }, style: v.style(ui.Style { clip_children: true }) }) { mut v =>
+            let lo = std.num.min(selection.anchor, selection.caret)
+            let hi = std.num.max(selection.anchor, selection.caret)
+            for row in first..end {
+                if layout.selected(row, lo, hi) is .Some((x, wide)) {
+                    let _ = v.paint_rect(ui.PaintRect {
+                        at: ui.Rect.new(EDITOR_PAD + x, row.to_f32() * TEXT_ROW_H - seen.scroll, wide, TEXT_ROW_H)
+                        fill: t.accent_amber.with_alpha(EDITOR_SELECTION_ALPHA)
+                    })
+                }
+            }
+            // A selection says well enough where typing goes.
+            if lo == hi && caret is .Some(pos) {
+                let (x, row) = layout.caret(pos)
+                // Behind a row's hanging spaces the caret waits at the edge.
+                let shown = std.num.min<f32>(std.f32.round(EDITOR_PAD + x), width - EDITOR_CARET_W)
+                let _ = v.paint_rect(ui.PaintRect {
+                    at: ui.Rect.new(shown, row.to_f32() * TEXT_ROW_H - seen.scroll + (TEXT_ROW_H - EDITOR_CARET_H) / 2.0, EDITOR_CARET_W, EDITOR_CARET_H)
+                    fill: t.accent_amber
+                })
+            }
+            if layout.height() > seen.view_h {
+                let (bar_y, bar_h) = scroll_thumb_metrics(seen.view_h, seen.view_h / layout.height(), seen.scroll / (layout.height() - seen.view_h))
+                let _ = v.paint_rect(ui.PaintRect {
+                    at: ui.Rect.new(width - SCROLLBAR_WIDTH - EDITOR_BAR_INSET, bar_y, SCROLLBAR_WIDTH, bar_h)
+                    fill: t.border_strong
+                })
+            }
+
+            if text.is_empty() {
+                let hint_st = v.style(ui.Style { font, color: .Some(t.text_muted), pad: ui.Insets.xy(EDITOR_PAD, 0.0) })
+                v.text_box("placeholder", placeholder, .Fill, .Fixed { pt: TEXT_ROW_H }, hint_st)
+                v.decorative()
+                return
+            }
+            // Rows jump to their new place when the text scrolls, instead of gliding there.
+            let ink_st = v.style(ui.Style { transition: .Snap, font, color: .Some(if is_disabled { t.text_muted } else { t.text_primary }), pad: ui.Insets { left: EDITOR_PAD, ..ui.Insets.all(0.0) } })
+            v.list("rows", ui.Box { w: .Fill, h: .Fixed { pt: seen.view_h }, snap: true }, ui.ListAt { first, end, anchor: first, top, sticky: .None, count: layout.row_count() }) { mut v =>
+                for row in first..end {
+                    let (from, to) = layout.row_bytes(row)
+                    // Wider than the row, so that it never gets cut or wrapped a second time.
+                    v.text_box("row-$row", "${text[from..to]}", .Fixed { pt: std.f32.ceil(layout.row_width(row)) + 3.0 * EDITOR_PAD }, .Fixed { pt: TEXT_ROW_H }, ink_st)
+                }
+            }
+            v.decorative()
+        }
+        v.decorative()
+    }
+    v.decorative()
+}
