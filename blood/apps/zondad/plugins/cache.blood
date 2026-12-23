@@ -1,0 +1,417 @@
+/// The plugin registry the daemon keeps in memory: one view per (config dir, project dir),
+/// discovered on demand and replaced on explicit reload (`AppState` of
+/// `crates/zondad/src/server.rs`). All worker threads share one [[PluginCache]] behind a lock.
+namespace zondad
+
+const MAX_CACHED_PLUGIN_VIEWS: u64 = 64
+const MAX_PLUGIN_LOAD_ATTEMPTS: u64 = 3
+
+/// One cached registry view.
+struct PluginView {
+    cfg_key: str,
+    project: Option<str>,
+    registry: zonda.plugins.PluginRegistry,
+}
+
+/// The plugin cache and which config dir each project last used for plugins.
+pub struct PluginCache {
+    allow_loopback_http: bool = false,
+    entries: Map<str, PluginView> = Map.new()
+    project_configs: Map<str, str> = Map.new()
+    generation: u64 = 0
+}
+
+pub fn PluginCache.new(allow_loopback_http: bool) -> PluginCache {
+    PluginCache { allow_loopback_http, entries: Map.new(), project_configs: Map.new(), generation: 0 }
+}
+
+/// Reads the test-only loopback policy the replay shim sets on the daemon (`ZT_LOOPBACK=1`).
+pub fn plugin_loopback_from_env() -> bool needs { std.sys.Env } {
+    match variable("ZT_LOOPBACK") {
+        .Some(v) => v == "1" || v == "true" || v == "yes",
+        .None => false,
+    }
+}
+
+/// The cache key of a global view.
+fn plugin_global_view_key(canonical_cfg: str) -> str { "g:${canonical_cfg}" }
+
+/// The cache key of a project-scoped view. The length keeps the two parts apart.
+fn plugin_project_view_key(canonical_cfg: str, project: str) -> str {
+    "p${canonical_cfg.len()}:${canonical_cfg}${project}"
+}
+
+fn plugin_config_cache_key(cfg_dir: str) -> str needs { std.sys.Fs } {
+    match (try std.sys.Fs.resolve(cfg_dir)) {
+        .Ok(path) => path,
+        .Err(_) => cfg_dir.clone(),
+    }
+}
+
+priv fn plugin_cache_record_project_config(
+    cache: view std.sync.Shared<std.sync.Mutex<PluginCache>>,
+    project_dir: Option<str>,
+    cfg_dir: str,
+) {
+    let .Some(proj) = project_dir else { return () }
+    std.sync.Shared.with_mutex<PluginCache, ()>(cache, |mut c: PluginCache| {
+        if !c.project_configs.contains(proj) && c.project_configs.len() >= MAX_CACHED_PLUGIN_VIEWS {
+            let keys = c.project_configs.keys_view()
+            if keys.len() > 0 { let _ = c.project_configs.remove(keys[0].clone()) }
+        }
+        c.project_configs.insert(proj.clone(), cfg_dir.clone())
+    })
+}
+
+priv fn plugin_cache_lookup(
+    cache: view std.sync.Shared<std.sync.Mutex<PluginCache>>,
+    key: str,
+) -> (Option<zonda.plugins.PluginRegistry>, u64) {
+    std.sync.Shared.with_mutex<PluginCache, (Option<zonda.plugins.PluginRegistry>, u64)>(
+        cache,
+        |mut c: PluginCache| -> (Option<zonda.plugins.PluginRegistry>, u64) {
+            match c.entries.get_view(key) {
+                .Some(view) => (.Some(view.registry.clone()), c.generation),
+                .None => (.None, c.generation),
+            }
+        },
+    )
+}
+
+priv fn plugin_cache_evict_one(mut c: PluginCache) {
+    if c.entries.len() < MAX_CACHED_PLUGIN_VIEWS { return () }
+    let keys = c.entries.keys_view()
+    let chosen: Option<str> = .None
+    for k in keys {
+        let .Some(view) = c.entries.get_view(k) else { continue }
+        if view.project is .Some(_) { chosen = .Some(k.clone()); break }
+    }
+    if chosen is .None && keys.len() > 0 { chosen = .Some(keys[0].clone()) }
+    if chosen is .Some(evict) { let _ = c.entries.remove(evict) }
+}
+
+priv fn plugin_cache_allow_loopback(
+    cache: view std.sync.Shared<std.sync.Mutex<PluginCache>>,
+) -> bool {
+    std.sync.Shared.with_mutex<PluginCache, bool>(cache, |mut c: PluginCache| -> bool { c.allow_loopback_http })
+}
+
+/// Discovers plugins for one view with the daemon's HTTP policy.
+pub fn discover_plugins_registry(
+    cfg_dir: str,
+    project_dir: Option<str>,
+    allow_loopback_http: bool,
+) -> zonda.plugins.PluginRegistry needs { std.sys.Fs } fails { zonda.plugins.PluginError } {
+    let policy = if allow_loopback_http {
+        zonda.tools.HttpEndpointPolicy.allow_loopback_for_tests()
+    } else {
+        zonda.tools.HttpEndpointPolicy.strict()
+    }
+    zonda.plugins.PluginRegistry.discover_with_policy(
+        .Some(cfg_dir.clone()),
+        project_dir,
+        zonda.plugins.PluginParseLimits.default(),
+        policy,
+    )?
+}
+
+/// `get_or_load_plugins`: a cached view, or a fresh discovery inserted with a race retry.
+pub fn get_or_load_plugins(
+    cache: view std.sync.Shared<std.sync.Mutex<PluginCache>>,
+    cfg_dir: str,
+    project_dir: Option<str>,
+) -> zonda.plugins.PluginRegistry needs { std.sys.Fs } fails { EditError } {
+    plugin_cache_record_project_config(cache, project_dir, cfg_dir)
+    let cfg_key = plugin_config_cache_key(cfg_dir)
+    let key = match project_dir {
+        .Some(proj) => plugin_project_view_key(cfg_key, proj),
+        .None => plugin_global_view_key(cfg_key),
+    }
+    let allow_loopback = plugin_cache_allow_loopback(cache)
+    let attempt: u64 = 0
+    while attempt < MAX_PLUGIN_LOAD_ATTEMPTS {
+        let (found, start_gen) = plugin_cache_lookup(cache, key)
+        if found is .Some(registry) { return registry.clone() }
+
+        let discovered = try {
+            discover_plugins_registry(cfg_dir, project_dir, allow_loopback)?
+        } catch {
+            e => fail EditError.Plugin(e),
+        }
+
+        let decision = std.sync.Shared.with_mutex<PluginCache, (Option<zonda.plugins.PluginRegistry>, bool)>(
+            cache,
+            |mut c: PluginCache| -> (Option<zonda.plugins.PluginRegistry>, bool) {
+                match c.entries.get_view(key) {
+                    .Some(view) => (.Some(view.registry.clone()), false),
+                    .None => {
+                        if c.generation != start_gen { (.None, true) } else {
+                            if !c.entries.contains(key) { plugin_cache_evict_one(mut c) }
+                            c.entries.insert(key.clone(), PluginView {
+                                cfg_key: cfg_key.clone(),
+                                project: project_dir.clone(),
+                                registry: discovered.clone(),
+                            })
+                            (.Some(discovered.clone()), false)
+                        }
+                    },
+                }
+            },
+        )
+        let (existing, raced) = decision
+        if existing is .Some(registry) { return registry.clone() }
+        if raced && attempt + 1 < MAX_PLUGIN_LOAD_ATTEMPTS {
+            attempt += 1
+            continue
+        }
+        return discovered.clone()
+    }
+    try { discover_plugins_registry(cfg_dir, project_dir, allow_loopback)? } catch { e => fail EditError.Plugin(e) }
+}
+
+/// `reload_plugins`: discovers fresh, bumps the generation and invalidates the affected views.
+pub fn reload_plugins_registry(
+    cache: view std.sync.Shared<std.sync.Mutex<PluginCache>>,
+    cfg_dir: str,
+    project_dir: Option<str>,
+) -> zonda.plugins.PluginRegistry needs { std.sys.Fs } fails { EditError } {
+    plugin_cache_record_project_config(cache, project_dir, cfg_dir)
+    let cfg_key = plugin_config_cache_key(cfg_dir)
+    let allow_loopback = plugin_cache_allow_loopback(cache)
+    let discovered = try {
+        discover_plugins_registry(cfg_dir, project_dir, allow_loopback)?
+    } catch {
+        e => fail EditError.Plugin(e),
+    }
+
+    std.sync.Shared.with_mutex<PluginCache, ()>(cache, |mut c: PluginCache| {
+        c.generation = c.generation.saturating_add(1)
+        match project_dir {
+            .Some(proj) => {
+                let _ = c.entries.remove(plugin_global_view_key(cfg_key.clone()))
+                let key = plugin_project_view_key(cfg_key.clone(), proj.clone())
+                if !c.entries.contains(key) { plugin_cache_evict_one(mut c) }
+                c.entries.insert(key, PluginView {
+                    cfg_key: cfg_key.clone(),
+                    project: .Some(proj.clone()),
+                    registry: discovered.clone(),
+                })
+            },
+            .None => {
+                let keys = c.entries.keys_view()
+                let victims: Vec<str> = []
+                for k in keys {
+                    let .Some(view) = c.entries.get_view(k) else { continue }
+                    if view.cfg_key == cfg_key { victims.push(k.clone()) }
+                }
+                for k in victims { let _ = c.entries.remove(k) }
+                let key = plugin_global_view_key(cfg_key.clone())
+                if !c.entries.contains(key) { plugin_cache_evict_one(mut c) }
+                c.entries.insert(key, PluginView {
+                    cfg_key: cfg_key.clone(),
+                    project: .None,
+                    registry: discovered.clone(),
+                })
+            },
+        }
+    })
+    discovered
+}
+
+/// Reads `ext["zonda.skills"]` from `zonda.json` without failing the request.
+pub fn project_skills_ext_on_disk(project_dir: str) -> Option<zonda.skills.ProjectSkillsExt> needs { std.sys.Fs } {
+    let child = try zonda.doc.verify_existing_child_within_root(project_dir, zonda.doc.PROJECT_FILE_NAME)
+    let .Ok(.Some(_)) = child else { return .None }
+    let loaded = try zonda.doc.load_project_dir(project_dir)
+    let .Ok(project) = loaded else { return .None }
+    let ext = try zonda.skills.read_project_skills_ext(project)
+    match ext {
+        .Ok(value) => value,
+        .Err(_) => .None,
+    }
+}
+
+/// `refresh_project_skill_state`: applies project overrides from disk without rescanning `.md` files.
+pub fn refresh_project_skill_state(
+    registry: zonda.plugins.PluginRegistry,
+    project_dir: Option<str>,
+) -> zonda.plugins.PluginRegistry needs { std.sys.Fs } {
+    let .Some(proj) = project_dir else { return registry.clone() }
+    let updated = registry.clone()
+    updated.apply_project_disable_state(project_skills_ext_on_disk(proj))
+    updated
+}
+
+/// `resolve_effective_config_dir`, with the daemon's error shape.
+priv fn resolve_plugin_default_config(
+    default_config_dir: str,
+    config_override: Option<str>,
+ ) -> str fails { EditError } {
+    try { resolve_effective_config_dir(default_config_dir, config_override)? } catch {
+        e => fail EditError.Registry(e),
+    }
+}
+
+/// `resolve_plugin_config_dir`: an explicit config dir, the one a project last used, or the default.
+pub fn resolve_plugin_config_dir(
+    cache: view std.sync.Shared<std.sync.Mutex<PluginCache>>,
+    canonical_project: Option<str>,
+    config_override: Option<str>,
+    default_config_dir: str,
+ ) -> str fails { EditError } {
+    if config_override is .Some(raw) { return resolve_plugin_default_config(default_config_dir, .Some(raw.clone()))? }
+    let .Some(proj) = canonical_project else {
+        return resolve_plugin_default_config(default_config_dir, .None)?
+    }
+    let mapped = std.sync.Shared.with_mutex<PluginCache, Option<str>>(
+        cache,
+        |mut c: PluginCache| -> Option<str> {
+            match c.project_configs.get_view(proj) { .Some(cfg) => .Some(cfg.to_owned()), .None => .None }
+        },
+    )
+    match mapped {
+        .Some(cfg) => cfg,
+        .None => resolve_plugin_default_config(default_config_dir, .None)?,
+    }
+}
+
+/// `normalize_optional_project_dir`: traversal check, canonicalize, must be a directory.
+pub fn normalize_optional_project_dir(raw: Option<str>) -> Option<str> needs { std.sys.Fs } fails { EditError } {
+    let .Some(path) = raw else { return .None }
+    try { zonda.doc.validate_no_traversal_str(path)? } catch { e => fail EditError.Doc(e) }
+    let canonical = try { zonda.doc.canonicalize_existing(path)? } catch { e => fail EditError.Doc(e) }
+    if !registry_path_is_dir(canonical) { fail EditError.Doc(.NotADirectory { path: canonical }) }
+    .Some(canonical)
+}
+
+/// `load_plugins_response`: normalize the project, resolve the config dir, load or reload, and
+/// refresh this project's skill overrides.
+pub fn load_plugins_response(
+    cache: view std.sync.Shared<std.sync.Mutex<PluginCache>>,
+    project_dir: Option<str>,
+    config_override: Option<str>,
+    reload: bool,
+    default_config_dir: str,
+) -> zonda.plugins.PluginRegistry needs { std.sys.Fs } fails { EditError } {
+    let canonical = normalize_optional_project_dir(project_dir)?
+    let cfg_dir = resolve_plugin_config_dir(cache, canonical, config_override, default_config_dir)?
+    let registry = if reload {
+        try { reload_plugins_registry(cache, cfg_dir, canonical)? } catch { e => fail e }
+    } else {
+        try { get_or_load_plugins(cache, cfg_dir, canonical)? } catch { e => fail e }
+    }
+    refresh_project_skill_state(registry, canonical)
+}
+
+/// `handle_toggle_skill`'s global branch: save state and update every cached view for the config.
+pub fn toggle_global_skill(
+    cache: view std.sync.Shared<std.sync.Mutex<PluginCache>>,
+    cfg_dir: str,
+    skill_id: str,
+    enabled: bool,
+    project_dir: Option<str>,
+    initial_registry: zonda.plugins.PluginRegistry,
+) -> zonda.plugins.PluginRegistry needs { std.sys.Fs } fails { EditError } {
+    let skill_limits = zonda.skills.SkillLimits {
+        max_bytes: zonda.plugins.DEFAULT_MAX_PLUGIN_MANIFEST_BYTES,
+        max_depth: zonda.plugins.DEFAULT_MAX_PLUGIN_MANIFEST_DEPTH,
+        max_files: zonda.plugins.DEFAULT_MAX_PLUGIN_FILES,
+        max_skill_bytes: zonda.plugins.DEFAULT_MAX_SKILL_BYTES,
+    }
+    let state = try { zonda.skills.GlobalSkillsState.load_with_limits(cfg_dir, skill_limits)? } catch {
+        e => fail EditError.Plugin(zonda.plugins.from_skill_error(e)),
+    }
+    try { state.set_enabled(skill_id, enabled)? } catch {
+        e => fail EditError.Plugin(zonda.plugins.from_skill_error(e)),
+    }
+    let _ = try { state.save(cfg_dir)? } catch {
+        e => fail EditError.Plugin(zonda.plugins.from_skill_error(e)),
+    }
+
+    let cfg_key = plugin_config_cache_key(cfg_dir)
+    let project_key = project_dir.clone()
+    let updated = std.sync.Shared.with_mutex<PluginCache, zonda.plugins.PluginRegistry>(
+        cache,
+        |mut c: PluginCache| -> zonda.plugins.PluginRegistry {
+            let keys = c.entries.keys_view()
+            let matching: Vec<str> = []
+            for k in keys {
+                let .Some(view) = c.entries.get_view(k) else { continue }
+                if view.cfg_key == cfg_key { matching.push(k.clone()) }
+            }
+            for k in matching {
+                let .Some(view) = c.entries.get_view(k) else { continue }
+                let reg = view.registry.clone()
+                reg.apply_global_disable_state(state)
+                let cfg = view.cfg_key.clone()
+                let proj: Option<str> = match view.project { .Some(p) => .Some(p.clone()), .None => .None }
+                let next = PluginView { cfg_key: cfg, project: proj, registry: reg.clone() }
+                c.entries.insert(k.clone(), move next)
+            }
+            let key = match project_key {
+                .Some(proj) => plugin_project_view_key(cfg_key.clone(), proj),
+                .None => plugin_global_view_key(cfg_key.clone()),
+            }
+            match c.entries.get_view(key) {
+                .Some(view) => {
+                    let reg = view.registry.clone()
+                    reg.apply_global_disable_state(state)
+                    let cfg = view.cfg_key.clone()
+                    let proj: Option<str> = match view.project { .Some(p) => .Some(p.clone()), .None => .None }
+                    let next = PluginView { cfg_key: cfg, project: proj, registry: reg.clone() }
+                    c.entries.insert(key, move next)
+                    reg
+                },
+                .None => {
+                    let reg = initial_registry.clone()
+                    reg.apply_global_disable_state(state)
+                    c.entries.insert(key, PluginView {
+                        cfg_key: cfg_key.clone(),
+                        project: project_key.clone(),
+                        registry: reg.clone(),
+                    })
+                    reg
+                },
+            }
+        },
+    )
+    refresh_project_skill_state(updated, project_dir)
+}
+
+/// Updates the cached view after a project-scope toggle.
+pub fn update_cached_project_skill_state(
+    cache: view std.sync.Shared<std.sync.Mutex<PluginCache>>,
+    cfg_dir: str,
+    project_dir: str,
+    project_ext: Option<zonda.skills.ProjectSkillsExt>,
+    initial_registry: zonda.plugins.PluginRegistry,
+) -> zonda.plugins.PluginRegistry needs { std.sys.Fs } {
+    let cfg_key = plugin_config_cache_key(cfg_dir)
+    let key = plugin_project_view_key(cfg_key, project_dir)
+    std.sync.Shared.with_mutex<PluginCache, zonda.plugins.PluginRegistry>(
+        cache,
+        |mut c: PluginCache| -> zonda.plugins.PluginRegistry {
+            match c.entries.get_view(key) {
+                .Some(view) => {
+                    let reg = view.registry.clone()
+                    reg.apply_project_disable_state(project_ext)
+                    let cfg = view.cfg_key.clone()
+                    let proj: Option<str> = match view.project { .Some(p) => .Some(p.clone()), .None => .None }
+                    let next = PluginView { cfg_key: cfg, project: proj, registry: reg.clone() }
+                    c.entries.insert(key, move next)
+                    reg
+                },
+                .None => {
+                    let reg = initial_registry.clone()
+                    reg.apply_project_disable_state(project_ext)
+                    c.entries.insert(key, PluginView {
+                        cfg_key: cfg_key.clone(),
+                        project: .Some(project_dir.clone()),
+                        registry: reg.clone(),
+                    })
+                    reg
+                },
+            }
+        },
+    )
+}

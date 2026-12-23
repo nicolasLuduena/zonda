@@ -1,3 +1,7 @@
+/// Applying presets, animated caption styles and built-in WGSL effects as undoable project
+/// transactions: `POST /v1/plugins/{presets/apply,caption-styles/apply,shaders/apply-filter,
+/// shaders/apply-transition}`. The requests run on edit workers so they share the project's turn
+/// queue and broadcast their diff.
 namespace zondad
 
 pub fn styles() -> Group {
@@ -7,5 +11,102 @@ pub fn styles() -> Group {
             "/v1/plugins/presets/apply", "/v1/plugins/caption-styles/apply", "/v1/plugins/shaders/apply-filter",
             "/v1/plugins/shaders/apply-transition",
         ],
+    }
+}
+
+fn style_registry_for(
+    d: Desk,
+    config_dir: Option<str>,
+    facts: Facts,
+    cache: view std.sync.Shared<std.sync.Mutex<PluginCache>>,
+) -> zonda.plugins.PluginRegistry needs { std.sys.Fs } fails { EditError } {
+    let cfg_dir = resolve_plugin_config_dir(cache, .Some(d.project.clone()), config_dir, facts.config_dir)?
+    get_or_load_plugins(cache, cfg_dir, .Some(d.project.clone()))?
+}
+
+pub fn apply_style_in_desk(
+    mut d: Desk,
+    request: Request,
+    facts: Facts,
+    check: bool,
+    cache: view std.sync.Shared<std.sync.Mutex<PluginCache>>,
+) -> (Reply, Option<Change>) needs { std.sys.Clock, std.sys.Fs, std.sys.Net, std.sys.Poll } fails { EditError } {
+    let body = request.body.view_of()
+    match request.path {
+        "/v1/plugins/presets/apply" => {
+            let asked = read_apply_platform_preset_body(body)?
+            d.open(asked.project_dir, check)?
+            let registry = style_registry_for(d, asked.config_dir, facts, cache)?
+            let tx = try {
+                registry.build_apply_platform_preset_transaction(
+                    asked.preset_id,
+                    asked.composition_id,
+                )?
+            } catch { e => fail EditError.Plugin(e) }
+            d.change(.Commit { tx })?
+        },
+        "/v1/plugins/caption-styles/apply" => {
+            let asked = read_apply_caption_style_body(body)?
+            d.open(asked.project_dir, check)?
+            let registry = style_registry_for(d, asked.config_dir, facts, cache)?
+            let project = match d.session {
+                .Some(open) => open.store.project(),
+                .None => fail not_open(),
+            }
+            let options = zonda.caption_styles.ApplyCaptionStyleOptions {
+                composition_id: asked.composition_id,
+                track_id: asked.track_id,
+                clip_ids: asked.clip_ids,
+            }
+            let tx = try {
+                registry.build_apply_caption_style_transaction(asked.preset_id, project, options)?
+            } catch { e => fail EditError.Plugin(e) }
+            d.change(.Commit { tx })?
+        },
+        "/v1/plugins/shaders/apply-filter" => {
+            let asked = read_apply_shader_filter_body(body)?
+            d.open(asked.project_dir, check)?
+            let registry = style_registry_for(d, asked.config_dir, facts, cache)?
+            let project = match d.session {
+                .Some(open) => open.store.project(),
+                .None => fail not_open(),
+            }
+            let options = zonda.presets.ApplyShaderFilterOptions {
+                target: asked.target,
+                binding_id: asked.binding_id,
+                params: asked.params,
+            }
+            let tx = try {
+                registry.build_apply_shader_filter_transaction(asked.shader_id, project, options)?
+            } catch { e => fail EditError.Plugin(e) }
+            d.change(.Commit { tx })?
+        },
+        "/v1/plugins/shaders/apply-transition" => {
+            let asked = read_apply_clip_transition_body(body)?
+            d.open(asked.project_dir, check)?
+            let registry = style_registry_for(d, asked.config_dir, facts, cache)?
+            let project = match d.session {
+                .Some(open) => open.store.project(),
+                .None => fail not_open(),
+            }
+            let options = zonda.presets.ApplyClipTransitionOptions {
+                composition_id: asked.composition_id,
+                from_track_id: asked.from_track_id,
+                from_clip_id: asked.from_clip_id,
+                to_track_id: asked.to_track_id,
+                to_clip_id: asked.to_clip_id,
+                transition_id: asked.transition_id,
+                params: asked.params,
+            }
+            let tx = try {
+                registry.build_apply_clip_transition_transaction(
+                    asked.shader_id,
+                    project,
+                    options,
+                )?
+            } catch { e => fail EditError.Plugin(e) }
+            d.change(.Commit { tx })?
+        },
+        other => fail EditError.NotOurs { reason: "no answer for `${other}`" },
     }
 }

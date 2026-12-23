@@ -1,3 +1,154 @@
+/// `GET /v1/skills` and `POST /v1/skills/reload`: list skills with effective enabled state,
+/// active-only filtering and localized views, and reload plugins and skills from disk. Project-scoped
+/// `POST /v1/skills/toggle` runs on the edit workers because it commits a project transaction.
 namespace zondad
 
-pub fn skills() -> Group { Group { name: "skills", paths: ["/v1/skills", "/v1/skills/reload", "/v1/skills/toggle"] } }
+pub fn skills() -> Group {
+    Group {
+        name: "skills",
+        paths: ["/v1/skills", "/v1/skills/reload", "/v1/skills/toggle"],
+        reads: ["/v1/skills"],
+    }
+}
+
+/// Answers the `.Blood` `skills` list and reload routes.
+pub fn answer_skills(
+    request: Request,
+    facts: Facts,
+    cache: view std.sync.Shared<std.sync.Mutex<PluginCache>>,
+) -> Reply needs { std.sys.Fs } {
+    match (request.path, request.method) {
+        ("/v1/skills", .Get) => {
+            let query = try { skills_query(request.query)? } catch {
+                Failure { message } => return Reply.error(400, message),
+            }
+            if query.locale is .Some(tag) {
+                try { zonda.doc.validate_bcp47_language_tag(tag)? } catch {
+                    e => return doc_error_reply(e),
+                }
+            }
+            let cfg_dir = try {
+                resolve_plugin_config_dir(cache, .None, query.config_dir, facts.config_dir)?
+            } catch {
+                e => return e.to_reply(),
+            }
+            let project_dir = try {
+                normalize_optional_project_dir(query.project)?
+            } catch {
+                e => return e.to_reply(),
+            }
+            let registry = try {
+                get_or_load_plugins(cache, cfg_dir, project_dir)?
+            } catch {
+                e => return e.to_reply(),
+            }
+            let registry = refresh_project_skill_state(registry, project_dir)
+            Reply { status: 200, body: skills_response_json(registry, query.active_only, query.locale) }
+        },
+        ("/v1/skills/reload", .Post) => {
+            let req = try { read_plugin_reload_body(request.body.view_of())? } catch {
+                e => return e.to_reply(),
+            }
+            let cfg_dir = try {
+                resolve_plugin_config_dir(cache, .None, req.config_dir, facts.config_dir)?
+            } catch {
+                e => return e.to_reply(),
+            }
+            let project_dir = try {
+                normalize_optional_project_dir(req.project_dir)?
+            } catch {
+                e => return e.to_reply(),
+            }
+            let registry = try {
+                reload_plugins_registry(cache, cfg_dir, project_dir)?
+            } catch {
+                e => return e.to_reply(),
+            }
+            let registry = refresh_project_skill_state(registry, project_dir)
+            Reply { status: 200, body: skills_response_json(registry, false, .None) }
+        },
+        _ => Reply.error(405, "method not allowed"),
+    }
+}
+
+/// Runs `POST /v1/skills/toggle` inside an edit worker. Project scope commits a transaction and
+/// broadcasts its diff; global scope updates `skills-state.json` and every cached view.
+pub fn toggle_skill_in_desk(
+    mut d: Desk,
+    body: [u8],
+    facts: Facts,
+    check: bool,
+    cache: view std.sync.Shared<std.sync.Mutex<PluginCache>>,
+) -> (Reply, Option<Change>) needs { std.sys.Clock, std.sys.Fs, std.sys.Net, std.sys.Poll } fails { EditError } {
+    let req = try { read_skill_toggle_body(body)? } catch { e => fail e }
+    try { zonda.skills.validate_skill_id(req.skill_id)? } catch {
+        e => fail EditError.Plugin(zonda.plugins.from_skill_error(e)),
+    }
+    let cfg_dir = try {
+        resolve_plugin_config_dir(cache, .None, req.config_dir, facts.config_dir)?
+    } catch { e => fail e }
+    let project_dir = try { normalize_optional_project_dir(req.project_dir)? } catch { e => fail e }
+
+    let initial_registry = try {
+        get_or_load_plugins(cache, cfg_dir, project_dir)?
+    } catch { e => fail e }
+    if initial_registry.skill(req.skill_id) is .None {
+        fail EditError.Plugin(.SkillNotFound { skill_id: req.skill_id.clone() })
+    }
+
+    if req.scope == "global" {
+        let updated = try {
+            toggle_global_skill(cache, cfg_dir, req.skill_id, req.enabled, project_dir, initial_registry)?
+        } catch { e => fail e }
+        let skill = updated.skill(req.skill_id) ?? fail EditError.Plugin(.SkillNotFound { skill_id: req.skill_id })
+        let skills = updated.skills()
+        let warnings = updated.warnings()
+        return (
+            Reply { status: 200, body: skill_toggle_response_json(skill, "global", skills, warnings) },
+            .None,
+        )
+    }
+
+    let .Some(canonical_project) = project_dir else {
+        fail EditError.Plugin(.InvalidField {
+            field: "project_dir",
+            reason: "project skill toggle scope requires `project_dir`",
+        })
+    }
+
+    let global_disabled = match (try zonda.skills.GlobalSkillsState.load(cfg_dir)) {
+        .Ok(state) => state.is_disabled(req.skill_id),
+        .Err(_) => false,
+    }
+
+    d.open(canonical_project, check)?
+    let .Some(s) = d.session else { fail not_open() }
+    let tx = try {
+        zonda.skills.build_set_project_skill_enabled_transaction(
+            s.store.project(),
+            zonda.skills.SkillToggle {
+                skill_id: req.skill_id.clone(),
+                enabled: req.enabled,
+                global_disabled,
+            },
+        )?
+    } catch { e => fail EditError.Plugin(zonda.plugins.from_skill_error(e)) }
+
+    let diff = d.apply(.Commit { tx })?
+    let (_, change) = Change.of(d.project, diff)?
+    let project_ext: Option<zonda.skills.ProjectSkillsExt> = try {
+        match d.session {
+            .Some(open) => zonda.skills.read_project_skills_ext(open.store.project())?,
+            .None => .None,
+        }
+    } catch { e => fail EditError.Plugin(zonda.plugins.from_skill_error(e)) }
+
+    let updated = update_cached_project_skill_state(cache, cfg_dir, canonical_project, project_ext, initial_registry)
+    let skill = updated.skill(req.skill_id) ?? fail EditError.Plugin(.SkillNotFound { skill_id: req.skill_id })
+    let skills = updated.skills()
+    let warnings = updated.warnings()
+    (
+        Reply { status: 200, body: skill_toggle_response_json(skill, "project", skills, warnings) },
+        .Some(change),
+    )
+}
