@@ -12,8 +12,11 @@ Left out: ui's `android`, `desktop`, `examples`, `inbox`, `terminal` and `web` p
 `export_tests`, and the `batches` lists in the manifests, whose paths only work at Blood's own root.
 
 Our changes are what `../tools/vendor-blood diff` prints, and nothing else marks them. They are in
-`pkg/ui/linux/`, one line of `pkg/ui/package.blood`, four lines of `pkg/ui/linux_shell_tests.blood`,
-and a new file, `pkg/ui/window/linux_gpu.blood`. `pkg/ui/linux/third_party` also gained:
+`pkg/ui/linux/` (including `dialog_linux.c` for desktop portal file dialogs, `OpenURI` links and
+file reveal via `sd-bus` in `libsystemd`), `pkg/ui/package.blood` (linking `dialog_linux.c`,
+`optional=systemd`, and `linux/third_party/lib`), four lines of `pkg/ui/linux_shell_tests.blood`,
+and two new files: `pkg/ui/window/linux_gpu.blood` and `pkg/ui/window/linux_dialog.blood`.
+`pkg/ui/linux/third_party` also gained:
 
 - `webgpu/webgpu.h` (BSD-3-Clause, © WebGPU-Native developers) and `webgpu/wgpu.h`
   (MIT or Apache-2.0, © gfx-rs developers), both from wgpu-native v29.0.1.1.
@@ -32,6 +35,7 @@ Those don't cover what we added to the host, so run ours too, from `blood/`:
 
     tools/blood test gpu_route
     tools/blood test input_check
+    tools/blood test dialog_check
 
 Six ui tests fail, with or without our changes (`round21_field_tests` now passes with Wayland `text-input-v3` enabled):
 
