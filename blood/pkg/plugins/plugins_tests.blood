@@ -1,0 +1,364 @@
+// Unified Plugin Registry tests covering:
+// - pure built-in discovery across presets, media tools, skills, caption styles, and built-in shaders
+// - mixed `plugins/` folder discovery with tier precedence and alphabetical ordering
+// - Media Tool queries (`media_tools`, `media_tools_by_kind`, `media_tool`) and `HttpEndpointPolicy`
+// - Skill disable state (persisted global + project overrides and in-memory mutators)
+// - Settled scope (#209 shader packs, #213 social copy, #214 brand kits): one clear warning naming
+//   each dropped type while loading all other valid presets, caption styles, skills, and media tools
+// - `looks_like_*_manifest` probes and adversarial edge cases
+namespace zonda.plugins
+
+priv fn sample_caption_style_json(pack_id: str, preset_id: str, preset_name: str) -> str {
+    "{\"schema_version\":1,\"id\":${std.json.encode(pack_id)},\"name\":\"Style Pack\",\"version\":\"1.0.0\",\"caption_styles\":[{\"id\":${std.json.encode(preset_id)},\"name\":${std.json.encode(preset_name)},\"style\":{\"mode\":\"karaoke\",\"font_family\":\"Inter\",\"font_weight\":700,\"active_font_weight\":800,\"alignment\":\"center\",\"max_words_per_line\":4,\"base_color\":\"#FFFFFF\",\"active_color\":\"#FFCC00\",\"spoken_color\":\"#CCCCCC\",\"scale_curve\":{\"base_scale\":1.0,\"peak_scale\":1.15,\"settle_scale\":1.0,\"peak_at\":0.3,\"easing\":\"ease_out_cubic\"}}}]}"
+}
+
+priv fn sample_subprocess_tool_json(tool_id: str, kind: str, binary: str, output_fmt: str) -> str {
+    if kind == "transcribe" {
+        "{\"schema_version\":1,\"id\":${std.json.encode(tool_id)},\"name\":\"Tool $tool_id\",\"version\":\"1.0.0\",\"kind\":\"transcribe\",\"binary\":${std.json.encode(binary)},\"args_template\":[\"-f\",\"{audio_path}\",\"-l\",\"{language_primary}\"],\"timeout_ms\":30000,\"max_output_bytes\":1048576,\"output_format\":${std.json.encode(output_fmt)}}"
+    } else {
+        "{\"schema_version\":1,\"id\":${std.json.encode(tool_id)},\"name\":\"Tool $tool_id\",\"version\":\"1.0.0\",\"kind\":${std.json.encode(kind)},\"binary\":\"\",\"args_template\":[],\"timeout_ms\":30000,\"max_output_bytes\":1048576,\"output_format\":${std.json.encode(output_fmt)},\"backend\":{\"type\":\"subprocess\",\"binary\":${std.json.encode(binary)},\"args_template\":[\"--in\",\"{input_path}\",\"--out\",\"{output_path}\"],\"env\":{},\"timeout_ms\":30000,\"max_output_bytes\":1048576,\"output_extension\":\"png\"}}"
+    }
+}
+
+priv fn sample_loopback_http_tool_json(tool_id: str) -> str {
+    "{\"schema_version\":1,\"id\":${std.json.encode(tool_id)},\"name\":\"Loopback Tool\",\"version\":\"1.0.0\",\"kind\":\"image_gen\",\"binary\":\"\",\"args_template\":[],\"timeout_ms\":30000,\"max_output_bytes\":1048576,\"output_format\":\"binary_artifact\",\"backend\":{\"type\":\"http_async\",\"submit\":{\"url\":\"http://127.0.0.1:9999/submit\",\"method\":\"POST\",\"headers\":{},\"body_template\":{\"prompt\":\"{prompt}\"},\"job_id_path\":\"job_id\"},\"poll\":{\"url_template\":\"http://127.0.0.1:9999/jobs/{job_id}\",\"method\":\"GET\",\"headers\":{},\"interval_ms\":100,\"max_attempts\":5,\"status_path\":\"status\",\"succeeded_values\":[\"ok\"],\"failed_values\":[\"err\"]},\"result\":{\"result_url_path\":\"url\",\"output_extension\":\"png\"},\"timeout_ms\":30000,\"max_response_bytes\":1048576,\"max_download_bytes\":1048576}}"
+}
+
+priv fn sample_brand_kit_json(id: str) -> str {
+    "{\"schema_version\":1,\"id\":${std.json.encode(id)},\"name\":\"Acme Brand\",\"version\":\"1.0.0\",\"palette\":{\"primary\":\"#FF3366\"},\"typography\":{\"heading\":\"Inter\"}}"
+}
+
+priv fn sample_social_copy_json(id: str) -> str {
+    "{\"schema_version\":1,\"id\":${std.json.encode(id)},\"name\":\"Social Pack\",\"version\":\"1.0.0\",\"copy_guides\":[{\"platform_id\":\"custom-x\",\"name\":\"Custom X\",\"max_chars\":280}],\"copy_templates\":[]}"
+}
+
+priv fn sample_shader_pack_json(id: str) -> str {
+    "{\"schema_version\":1,\"id\":${std.json.encode(id)},\"name\":\"Custom Shaders\",\"version\":\"1.0.0\",\"shaders\":[{\"id\":\"custom-blur\",\"name\":\"Blur\",\"kind\":\"filter\",\"wgsl_inline\":\"@fragment fn fs_main() -> @location(0) vec4<f32> { return vec4<f32>(1.0); }\"}]}"
+}
+
+test "pure builtin registry loads all non-dropped built-ins with zero warnings" {
+    let reg = PluginRegistry.builtin()?
+    assert reg.warnings().is_empty()
+
+    // 4 built-in platform presets
+    assert reg.plugins().len() == 1u64
+    assert reg.platform_presets().len() == 4u64
+    assert reg.platform_preset(zonda.presets.PRESET_ID_9_16) is .Some(_)
+    assert reg.platform_preset(zonda.presets.PRESET_ID_4_5) is .Some(_)
+    assert reg.platform_preset(zonda.presets.PRESET_ID_1_1) is .Some(_)
+    assert reg.platform_preset(zonda.presets.PRESET_ID_16_9) is .Some(_)
+
+    // 2 built-in media tools (whisper + video-gen-byok)
+    assert reg.media_tools().len() == 2u64
+    let .Some(whisper) = reg.media_tool(BUILTIN_WHISPER_TOOL_ID) else {
+        assert false
+        return ()
+    }
+    assert whisper.plugin_id == BUILTIN_WHISPER_PLUGIN_ID
+    assert whisper.source == .BuiltIn
+    assert whisper.tool.kind == .Transcribe
+
+    let .Some(vgen) = reg.media_tool(BUILTIN_VIDEO_GEN_STARTER_TOOL_ID) else {
+        assert false
+        return ()
+    }
+    assert vgen.plugin_id == BUILTIN_VIDEO_GEN_STARTER_PLUGIN_ID
+    assert vgen.source == .BuiltIn
+    assert vgen.tool.kind == .VideoGen
+
+    assert reg.media_tools_by_kind(.Transcribe).len() == 1u64
+    assert reg.media_tools_by_kind(.VideoGen).len() == 1u64
+    assert reg.media_tools_by_kind(.ImageGen).is_empty()
+
+    // 5 built-in starter skills (all enabled by default)
+    assert reg.skills().len() == 5u64
+    assert reg.active_skills().len() == 5u64
+
+    // 3 built-in caption styles
+    assert reg.caption_styles().len() == 3u64
+    assert reg.caption_style(zonda.caption_styles.CAPTION_STYLE_KARAOKE_ID) is .Some(_)
+    assert reg.caption_style(zonda.caption_styles.CAPTION_STYLE_WORD_HIGHLIGHT_ID) is .Some(_)
+    assert reg.caption_style(zonda.caption_styles.CAPTION_STYLE_POP_ID) is .Some(_)
+
+    // 4 built-in WGSL shader effects
+    assert reg.shader_effects().len() == 4u64
+    assert reg.shader_effect(zonda.presets.SHADER_FILTER_COLOR_GRADE_ID) is .Some(_)
+    assert reg.shader_effect(zonda.presets.SHADER_FILTER_VIGNETTE_ID) is .Some(_)
+    assert reg.shader_effect(zonda.presets.SHADER_TRANSITION_CROSSFADE_ID) is .Some(_)
+    assert reg.shader_effect(zonda.presets.SHADER_TRANSITION_WIPE_HORIZONTAL_ID) is .Some(_)
+}
+
+test "left-out shader pack brand kit and social copy emit one clear warning each and load the rest" {
+    provide { std.sys.SystemFs } {
+        let tmp = std.test.TempDir.new_in("/tmp", "zonda-plugins-leftout")?
+        defer std.test.TempDir.close_quiet(move tmp)
+        let global_cfg = std.path.join(tmp.path(), "global")
+        let project_dir = std.path.join(tmp.path(), "project")
+
+        // Global plugins: top-level dropped files + valid preset + valid media tool + valid caption style + valid skill
+        let g_plugins = std.path.join(global_cfg, PLUGINS_DIR_NAME)
+        std.sys.Fs.make_dir_all(g_plugins)?
+        test_write_text(std.path.join(g_plugins, "01-brand.json"), sample_brand_kit_json("g.brand"))?
+        test_write_text(std.path.join(g_plugins, "02-copy.json"), sample_social_copy_json("g.copy"))?
+        test_write_text(std.path.join(g_plugins, "03-shader.json"), sample_shader_pack_json("g.shader"))?
+        test_write_manifest(
+            g_plugins,
+            "04-preset.json",
+            zonda.presets.PluginManifest {
+                schema_version: zonda.presets.PLUGIN_MANIFEST_SCHEMA_VERSION,
+                id: "global.good.preset",
+                name: "Global Good",
+                version: "1.0.0",
+                description: .None,
+                platform_presets: [test_make_preset("global-custom", 1200u32, 628u32)],
+            },
+        )?
+        test_write_text(
+            std.path.join(g_plugins, "05-tool.json"),
+            sample_subprocess_tool_json("global.tool.img", "image_gen", "img-bin", "binary_artifact"),
+        )?
+        test_write_text(
+            std.path.join(g_plugins, "06-style.json"),
+            sample_caption_style_json("global.styles", "global-neon", "Global Neon"),
+        )?
+        let g_skills = std.path.join(global_cfg, SKILLS_DIR_NAME)
+        std.sys.Fs.make_dir_all(g_skills)?
+        test_write_text(
+            std.path.join(g_skills, "global-guide.md"),
+            "---\nid: global-guide\nname: Global Guide\n---\nAlways keep copy crisp.\n",
+        )?
+
+        // Project plugins: subdirectory dropped files (brand-kit.json, social-copy.json, shader-pack.json)
+        // alongside valid pack files (plugin.json, tool.json, caption-styles.json) and project skill
+        let p_plugins = std.path.join(project_dir, PLUGINS_DIR_NAME)
+        let mixed_pack = std.path.join(p_plugins, "mixed-pack")
+        std.sys.Fs.make_dir_all(mixed_pack)?
+        test_write_text(std.path.join(mixed_pack, BRAND_KIT_MANIFEST_FILE_NAME), sample_brand_kit_json("p.brand"))?
+        test_write_text(std.path.join(mixed_pack, SOCIAL_COPY_MANIFEST_FILE_NAME), sample_social_copy_json("p.copy"))?
+        test_write_text(std.path.join(mixed_pack, SHADER_PACK_MANIFEST_FILE_NAME), sample_shader_pack_json("p.shader"))?
+        test_write_manifest(
+            mixed_pack,
+            PLUGIN_MANIFEST_FILE_NAME,
+            zonda.presets.PluginManifest {
+                schema_version: zonda.presets.PLUGIN_MANIFEST_SCHEMA_VERSION,
+                id: "proj.good.preset",
+                name: "Project Good",
+                version: "1.0.0",
+                description: .None,
+                platform_presets: [test_make_preset("proj-custom", 1440u32, 1080u32)],
+            },
+        )?
+        test_write_text(
+            std.path.join(mixed_pack, MEDIA_TOOL_MANIFEST_FILE_NAME),
+            sample_subprocess_tool_json("proj.tool.matte", "matte_segment", "matte-bin", "binary_artifact"),
+        )?
+        test_write_text(
+            std.path.join(mixed_pack, CAPTION_STYLE_MANIFEST_FILE_NAME),
+            sample_caption_style_json("proj.styles", "proj-bold", "Project Bold"),
+        )?
+        let p_skills = std.path.join(p_plugins, SKILLS_DIR_NAME)
+        std.sys.Fs.make_dir_all(p_skills)?
+        test_write_text(
+            std.path.join(p_skills, "proj-guide.md"),
+            "---\nid: proj-guide\nname: Project Guide\n---\nProject-specific notes.\n",
+        )?
+
+        let reg = PluginRegistry.discover(.Some(global_cfg), .Some(project_dir))?
+
+        // Exactly 6 warnings: 3 top-level in global + 3 subdirectory in project (one per dropped file!)
+        let warnings = reg.warnings()
+        assert warnings.len() == 6u64
+
+        let brand_warnings: u64 = 0u64
+        let copy_warnings: u64 = 0u64
+        let shader_warnings: u64 = 0u64
+        for w in warnings {
+            assert w.code == .InvalidManifest
+            if w.message.contains("brand kit") { brand_warnings += 1u64 }
+            if w.message.contains("social copy") { copy_warnings += 1u64 }
+            if w.message.contains("shader pack") { shader_warnings += 1u64 }
+        }
+        assert brand_warnings == 2u64
+        assert copy_warnings == 2u64
+        assert shader_warnings == 2u64
+
+        // All other valid presets, caption styles, skills, and media tools STILL loaded!
+        assert reg.platform_preset("global-custom") is .Some(p) && p.source == .Global
+        assert reg.platform_preset("proj-custom") is .Some(p) && p.source == .ProjectLocal
+        assert reg.media_tool("global.tool.img") is .Some(t) && t.source == .Global
+        assert reg.media_tool("proj.tool.matte") is .Some(t) && t.source == .ProjectLocal
+        assert reg.caption_style("global-neon") is .Some(c) && c.source == .Global
+        assert reg.caption_style("proj-bold") is .Some(c) && c.source == .ProjectLocal
+        assert reg.skill("global-guide") is .Some(s) && s.source == .Global
+        assert reg.skill("proj-guide") is .Some(s) && s.source == .Project
+
+        // Built-in 4 shader effects remain intact, and custom shaders were NOT added.
+        assert reg.shader_effects().len() == 4u64
+        assert reg.shader_effect("custom-blur") is .None
+    }
+}
+
+test "media tools tier precedence kind filtering and http endpoint policy" {
+    provide { std.sys.SystemFs } {
+        let tmp = std.test.TempDir.new_in("/tmp", "zonda-plugins-tools")?
+        defer std.test.TempDir.close_quiet(move tmp)
+        let global_cfg = std.path.join(tmp.path(), "global")
+        let project_dir = std.path.join(tmp.path(), "project")
+
+        // Global overrides built-in whisper and adds a loopback HTTP image_gen tool
+        let g_plugins = std.path.join(global_cfg, PLUGINS_DIR_NAME)
+        std.sys.Fs.make_dir_all(g_plugins)?
+        test_write_text(
+            std.path.join(g_plugins, "whisper-override.json"),
+            sample_subprocess_tool_json(BUILTIN_WHISPER_TOOL_ID, "transcribe", "my-whisper", "whisper_json"),
+        )?
+        test_write_text(
+            std.path.join(g_plugins, "loopback-img.json"),
+            sample_loopback_http_tool_json("local.img.loopback"),
+        )?
+
+        // Project overrides built-in whisper again via <pack>/tool.json
+        let p_pack = std.path.join(std.path.join(project_dir, PLUGINS_DIR_NAME), "whisper-proj")
+        std.sys.Fs.make_dir_all(p_pack)?
+        test_write_text(
+            std.path.join(p_pack, MEDIA_TOOL_MANIFEST_FILE_NAME),
+            sample_subprocess_tool_json(BUILTIN_WHISPER_TOOL_ID, "transcribe", "proj-whisper", "whisper_json"),
+        )?
+
+        // Strict policy rejects loopback HTTP tool with InvalidManifest warning
+        let strict_reg = PluginRegistry.discover(.Some(global_cfg.clone()), .Some(project_dir.clone()))?
+        assert strict_reg.media_tool("local.img.loopback") is .None
+        assert test_has_warning_code(strict_reg.warnings(), .InvalidManifest)
+        let .Some(w_tool) = strict_reg.media_tool(BUILTIN_WHISPER_TOOL_ID) else {
+            assert false
+            return ()
+        }
+        assert w_tool.source == .ProjectLocal
+        assert w_tool.tool.binary == "proj-whisper"
+
+        // Loopback test policy allows the loopback HTTP tool cleanly with zero warnings
+        let permissive_reg = PluginRegistry.discover_with_policy(
+            .Some(global_cfg),
+            .Some(project_dir),
+            PluginParseLimits.default(),
+            zonda.tools.HttpEndpointPolicy.allow_loopback_for_tests(),
+        )?
+        assert permissive_reg.warnings().is_empty()
+        let .Some(loop_tool) = permissive_reg.media_tool("local.img.loopback") else {
+            assert false
+            return ()
+        }
+        assert loop_tool.source == .Global
+        assert loop_tool.tool.kind == .ImageGen
+        assert permissive_reg.media_tools_by_kind(.ImageGen).len() == 1u64
+        assert permissive_reg.media_tools_by_kind(.Transcribe).len() == 1u64
+    }
+}
+
+test "skills disable state persisted on disk and in-memory mutators" {
+    provide { std.sys.SystemFs } {
+        let tmp = std.test.TempDir.new_in("/tmp", "zonda-plugins-skills")?
+        defer std.test.TempDir.close_quiet(move tmp)
+        let global_cfg = std.path.join(tmp.path(), "global")
+        let project_dir = std.path.join(tmp.path(), "project")
+        std.sys.Fs.make_dir_all(global_cfg)?
+        std.sys.Fs.make_dir_all(project_dir)?
+
+        // Persist global disable state disabling hook-writer and repurposer
+        let global_state = zonda.skills.GlobalSkillsState.empty()
+        global_state.set_enabled(zonda.skills.SKILL_ID_HOOK_WRITER, false)?
+        global_state.set_enabled(zonda.skills.SKILL_ID_REPURPOSER, false)?
+        let _ = global_state.save(global_cfg)?
+
+        // Persist project zonda.json re-enabling repurposer and disabling visual-brand-qa
+        let project = zonda.doc.Project.new("Skills Proj", "2026-12-22T00:00:00Z")?
+        project.ext.insert(
+            zonda.skills.SKILLS_EXT_NAMESPACE.clone(),
+            "{\"disabled\":[\"visual-brand-qa\"],\"enabled\":[\"repurposer\"]}",
+        )
+        zonda.doc.save_project_dir(project_dir, project)?
+
+        let reg = PluginRegistry.discover(.Some(global_cfg), .Some(project_dir))?
+        assert reg.warnings().is_empty()
+        assert reg.skills().len() == 5u64
+        assert reg.active_skills().len() == 3u64
+
+        assert reg.active_skill(zonda.skills.SKILL_ID_HOOK_WRITER) is .None
+        assert reg.skill(zonda.skills.SKILL_ID_HOOK_WRITER) is .Some(s) && s.disabled_by_global && !s.enabled
+
+        assert reg.active_skill(zonda.skills.SKILL_ID_REPURPOSER) is .Some(s)
+            && s.disabled_by_global && s.disabled_by_project == .Some(false)
+
+        assert reg.active_skill(zonda.skills.SKILL_ID_VISUAL_BRAND_QA) is .None
+        assert reg.skill(zonda.skills.SKILL_ID_VISUAL_BRAND_QA) is .Some(s)
+            && !s.disabled_by_global && s.disabled_by_project == .Some(true)
+
+        // Mutate global state only (preserves project override on repurposer & visual-brand-qa)
+        reg.apply_global_disable_state(zonda.skills.GlobalSkillsState.empty())
+        assert reg.active_skill(zonda.skills.SKILL_ID_HOOK_WRITER) is .Some(_)
+        assert reg.active_skill(zonda.skills.SKILL_ID_VISUAL_BRAND_QA) is .None
+
+        // Clear project overrides only
+        reg.apply_project_disable_state(.None)
+        assert reg.active_skills().len() == 5u64
+    }
+}
+
+test "top-level manifest probes match Rust serde probe rules" {
+    let lim = PluginParseLimits.default()
+
+    // Media tool probe: binary or backend non-null
+    assert looks_like_media_tool_manifest(std.bytes.of_str("{\"binary\":\"whisper\"}"), lim)
+    assert looks_like_media_tool_manifest(std.bytes.of_str("{\"backend\":{\"type\":\"http_async\"}}"), lim)
+    assert looks_like_media_tool_manifest(std.bytes.of_str("{\"binary\":\"\",\"backend\":null}"), lim)
+    assert !looks_like_media_tool_manifest(std.bytes.of_str("{\"binary\":null,\"backend\":null}"), lim)
+    assert !looks_like_media_tool_manifest(std.bytes.of_str("{\"binary\":\"a\",\"binary\":\"b\"}"), lim)
+    assert !looks_like_media_tool_manifest(std.bytes.of_str("{\"platform_presets\":[]}"), lim)
+
+    // Brand kit probe
+    assert looks_like_brand_kit_manifest(std.bytes.of_str("{\"palette\":{}}"), lim)
+    assert looks_like_brand_kit_manifest(std.bytes.of_str("{\"voice_notes\":\"bold\"}"), lim)
+    assert !looks_like_brand_kit_manifest(std.bytes.of_str("{\"palette\":null}"), lim)
+
+    // Social copy probe
+    assert looks_like_social_copy_manifest(std.bytes.of_str("{\"copy_guides\":[]}"), lim)
+    assert looks_like_social_copy_manifest(std.bytes.of_str("{\"copy_templates\":[]}"), lim)
+    assert !looks_like_social_copy_manifest(std.bytes.of_str("{\"copy_guides\":null}"), lim)
+
+    // Caption styles probe
+    assert looks_like_caption_style_manifest(std.bytes.of_str("{\"caption_styles\":[]}"), lim)
+    assert !looks_like_caption_style_manifest(std.bytes.of_str("{\"caption_styles\":null}"), lim)
+
+    // Shader pack probe
+    assert looks_like_shader_pack_manifest(std.bytes.of_str("{\"shaders\":[]}"), lim)
+    assert !looks_like_shader_pack_manifest(std.bytes.of_str("{\"shaders\":null}"), lim)
+}
+
+test "caption styles global top-level file and non-regular manifest files" {
+    provide { std.sys.SystemFs } {
+        let tmp = std.test.TempDir.new_in("/tmp", "zonda-plugins-cs-top")?
+        defer std.test.TempDir.close_quiet(move tmp)
+        let global_cfg = std.path.join(tmp.path(), "global")
+        std.sys.Fs.make_dir_all(global_cfg)?
+
+        // Top-level `<config_dir>/caption-styles.json` overrides built-in `karaoke`
+        test_write_text(
+            std.path.join(global_cfg, CAPTION_STYLE_MANIFEST_FILE_NAME),
+            sample_caption_style_json("user.top.cs", "karaoke", "Top Karaoke"),
+        )?
+
+        // Directory named `tool.json` inside a pack dir -> InvalidManifest warning
+        let bad_pack = std.path.join(std.path.join(global_cfg, PLUGINS_DIR_NAME), "bad-pack")
+        std.sys.Fs.make_dir_all(std.path.join(bad_pack, MEDIA_TOOL_MANIFEST_FILE_NAME))?
+
+        let reg = PluginRegistry.discover(.Some(global_cfg), .None)?
+        let .Some(k) = reg.caption_style("karaoke") else {
+            assert false
+            return ()
+        }
+        assert k.source == .Global
+        assert k.plugin_id == "user.top.cs"
+        assert k.preset.name == "Top Karaoke"
+        assert test_has_warning_code(reg.warnings(), .InvalidManifest)
+    }
+}
