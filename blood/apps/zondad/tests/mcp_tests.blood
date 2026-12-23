@@ -670,6 +670,126 @@ test "project tools list, create, open and switch over MCP" {
     }
 }
 
+fn close_listener_quiet(move fd: std.os.Fd) needs { std.sys.Net } {
+    let _ = try std.sys.Net.close(move fd)
+}
+
+/// A minimal Rust daemon for delete probes: answers `undo-turn` with 404 and both job lists
+/// with an empty list, three requests per delete.
+fn idle_rust_answers(listener: std.os.Fd, count: u64) needs { std.sys.Net } {
+    let not_found = "HTTP/1.1 404 Not Found\r\nContent-Length: 0\r\nConnection: close\r\n\r\n"
+    let ok = "HTTP/1.1 200 OK\r\nContent-Length: 11\r\nConnection: close\r\n\r\n{\"jobs\":[]}"
+    for i in 0..count {
+        let conn_opt: Option<std.os.Fd> = try { .Some(std.sys.Net.accept(listener)?) } catch {
+            std.sys.IoError { .. } => .None,
+        }
+        match move conn_opt {
+            .Some(conn) => {
+                let heard = std.bytes.Bytes.new()
+                let _ = try std.sys.Net.recv_upto(conn, mut heard, 65_536u64)
+                let reply = if i % 3 == 0 { not_found } else { ok }
+                let _ = try std.sys.Net.send(conn, reply)
+                let _ = try std.sys.Net.close(move conn)
+            }
+            .None => (),
+        }
+    }
+}
+
+fn run_ws_delete_checks(
+    cfg: str,
+    projects: str,
+    created_dir: str,
+    other_dir: str,
+    rust: RustSide,
+    lock: view std.sync.Shared<std.sync.Mutex<u8>>,
+) -> bool needs { std.sys.Clock, std.sys.Fs, std.sys.Net, std.sys.Poll, std.sys.Process } fails { EditError, Failure } {
+    // A live filtered feed for the target Project blocks deletion.
+    let filtered_feeds: Vec<Feed> = [Feed { stage: .Live, project: .Some(created_dir.clone()) }]
+    let filtered_facts = Facts {
+        pid: 1, stopping: false, config_dir: cfg.clone(), default_config_dir: .Some(cfg.clone()), projects_dir: .Some(projects.clone()),
+        ws_subscribers: ws_subscribed_projects(filtered_feeds),
+    }
+    let desk = Desk { project: "", session: .None, rust: rust.clone(), news: News {} }
+    let (refused, _) = desk.called_with("delete_project", "{\"project_dir\":${quoted(created_dir)},\"confirm_title\":\"Delete Me\"}", .Owner, filtered_facts, lock)?
+    if !refused.contains("project is currently open in a connected WebSocket client session") { return false }
+    if !(std.sys.Fs.exists(created_dir) ?? false) { return false }
+    let still = loaded_registry(cfg)?
+    if !(still.projects.len() == 1 && still.projects[0].path == created_dir) { return false }
+
+    // Unfiltered feeds, feeds for another Project and closed feeds do not count as subscribers.
+    let other_feeds: Vec<Feed> = [
+        Feed { stage: .Live, project: .None },
+        Feed { stage: .Greeting, project: .Some(other_dir.clone()) },
+        Feed { stage: .Free, project: .Some(created_dir.clone()) },
+    ]
+    let other_facts = Facts {
+        pid: 1, stopping: false, config_dir: cfg.clone(), default_config_dir: .Some(cfg.clone()), projects_dir: .Some(projects.clone()),
+        ws_subscribers: ws_subscribed_projects(other_feeds),
+    }
+    let call = match sort_call(std.bytes.of_str(call_text("delete_project", "{\"project_dir\":${quoted(created_dir)},\"confirm_title\":\"Delete Me\"}")), .Owner) {
+        .Queued { call, .. } => call,
+        _ => return false,
+    }
+    let open_desk = Desk { project: created_dir.clone(), session: .Some(Session.open(created_dir)?), rust: rust.clone(), news: News {} }
+    let (reply, change) = open_desk.use_tool(call, false, other_facts, lock)?
+    if !(open_desk.session is .None) { return false }
+    if !content_of(reply.body)?.contains("\"trashed_to\"") { return false }
+    let change_ok = match change { .Some(c) => c.forget_project && c.everywhere, .None => false }
+    if !change_ok { return false }
+    if std.sys.Fs.exists(created_dir) ?? true { return false }
+    if loaded_registry(cfg)?.projects.len() != 0 { return false }
+    true
+}
+
+fn delete_project_ws_scenarios(cfg: str, projects: str, root: str) -> bool needs { std.sys.Clock, std.sys.Fs, std.sys.Net, std.sys.Poll, std.sys.Process, std.tasks.Tasks } fails { EditError, Failure, std.sys.IoError } {
+    let lock = std.sync.Shared.new_mutex<u8>(0u8)
+    defer std.sync.Shared.release_mutex<u8>(move lock)
+    let nobody = RustSide { port: 1, addr: std.sys.SocketAddr.localhost(1), token: "" }
+    let create_facts = Facts {
+        pid: 1, stopping: false, config_dir: cfg.clone(), default_config_dir: .Some(cfg.clone()), projects_dir: .Some(projects.clone()),
+    }
+    let (created, _) = create_project_result(create_facts, lock, nobody, "Delete Me")?
+    let .Some(created_raw) = find_value(created, "project_dir") else { fail Failure { message: "no project_dir" } }
+    let created_dir = json_unquote(created_raw)
+    let other_dir = init_project_in(std.path.join(root, "other"), "Other", NOW)?
+
+    let listener: std.os.Fd = std.sys.Net.listen(
+        std.sys.SocketAddr.V4 { ip: std.sys.Ipv4Addr.LOCALHOST, port: 0u16 },
+        std.sys.ListenOptions {},
+    )?
+    defer close_listener_quiet(move listener)
+    let port: u16 = std.sys.Net.local_port(listener)?
+    let rust = RustSide { port, addr: std.sys.SocketAddr.localhost(port), token: "t" }
+
+    let checked: Result<bool, Failure> = scope {
+        let srv = fork { idle_rust_answers(listener, 6u64) }
+        let outcome: Result<bool, Failure> = try {
+            .Ok(run_ws_delete_checks(cfg, projects, created_dir, other_dir, rust, lock)?)
+        } catch {
+            Failure { message } => .Err(Failure { message }),
+            _ => .Err(Failure { message: "delete_project checks failed" }),
+        }
+        let _ = std.tasks.Task.join_ok(move srv)
+        outcome
+    }
+    match checked {
+        .Ok(good) => good,
+        .Err(e) => fail e,
+    }
+}
+
+test "delete_project refuses a filtered WS subscriber and succeeds with only other feeds" {
+    provide { Machine, std.tasks.PoolTasks } {
+        let td = std.test.TempDir.with_prefix("zondad_mcp_delete_ws_")?
+        defer std.test.TempDir.close_quiet(move td)
+        let root = std.sys.Fs.resolve(td.path())?
+        let cfg = std.path.join(root, "cfg")
+        let projects = std.path.join(root, "projects")
+        assert delete_project_ws_scenarios(cfg, projects, root)?
+    }
+}
+
 test "an id becomes part of a file name" {
     assert qa_slug("deliv-1_A") == "deliv-1_A"
     assert qa_slug("a/../b c") == "a____b_c"

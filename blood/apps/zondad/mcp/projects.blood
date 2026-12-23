@@ -142,27 +142,58 @@ fn has_active_export(answer: [u8]) -> bool {
     false
 }
 
-/// Why the Rust daemon cannot delete `canonical` now, if it cannot: an active chat turn, export
-/// job or media job.
-fn project_busy_reason(rust: RustSide, canonical: str) -> Option<str> needs { std.sys.Clock, std.sys.Net, std.sys.Poll } fails { EditError } {
+/// Whether `canonical` has an active chat turn (or, once S5 lands, a live ACP chat session).
+///
+/// H2 hook: until Phase 2 S5 moves chats into Blood, the Rust daemon owns that state, so this
+/// asks it with the frozen `undo-turn` probe (`409` means an active or starting turn). Rust's
+/// handler opens and caches a `ProjectSession` before it checks, so Blood drops its own
+/// `Desk.session` before calling this. This probe cannot see an idle live ACP session or its
+/// session token; once S5 and X1 land, this inspects Blood's own chat manager and thread map
+/// directly (including live ACP sessions) without asking Rust.
+fn has_active_chat_session_or_turn(rust: RustSide, canonical: str) -> bool needs { std.sys.Clock, std.sys.Net, std.sys.Poll } fails { EditError } {
     let undo_body = "{\"project_dir\":${quoted(canonical)},\"thread_id\":\"${NOBODY}\",\"turn_id\":\"${NOBODY}\"}"
     let (undo_status, _) = rust.ask("/v1/chats/undo-turn", undo_body)?
-    if undo_status == 409 { return .Some("project has an active chat turn or ACP session") }
+    if undo_status == 409 { return true }
     if undo_status != 404 { fail EditError.NotOurs { reason: "the Rust daemon cannot open the project" } }
+    false
+}
+
+/// Whether `canonical` has an active export job in the Rust daemon.
+fn has_active_export_job(rust: RustSide, canonical: str) -> bool needs { std.sys.Clock, std.sys.Net, std.sys.Poll } fails { EditError } {
     let list_body = "{\"project_dir\":${quoted(canonical)}}"
     let (export_status, export_body) = rust.ask("/v1/exports/list", list_body)?
     if export_status != 200 { fail EditError.NotOurs { reason: "the Rust daemon cannot open the project" } }
-    if has_active_export(export_body) { return .Some("project has an active export job") }
+    has_active_export(export_body)
+}
+
+/// Whether `canonical` has a running or queued media job in the Rust daemon.
+fn has_active_media_job(rust: RustSide, canonical: str) -> bool needs { std.sys.Clock, std.sys.Net, std.sys.Poll } fails { EditError } {
+    let list_body = "{\"project_dir\":${quoted(canonical)}}"
     let (job_status, job_body) = rust.ask("/v1/media-jobs/list", list_body)?
     if job_status != 200 { fail EditError.NotOurs { reason: "the Rust daemon cannot open the project" } }
-    if has_running_job(job_body) { return .Some("project has an active media job") }
-    .None
+    has_running_job(job_body)
+}
+
+/// Whether any active MCP session token is bound to `canonical`.
+///
+/// H2/X1 hook: Blood does not issue or store MCP session tokens yet (Phase 2 X1 moves that table
+/// out of Rust's `SecurityState`). The caller's own bound token is already refused in
+/// `read_tool` (`cannot delete the MCP session token's own bound Project`); once X1 lands this
+/// checks Blood's own token table and stays before the WebSocket guard to match Rust's order.
+fn has_active_mcp_token(_canonical: str) -> bool {
+    false
+}
+
+/// Whether any live or connecting filtered WebSocket feed follows `canonical` (`Front.feeds`).
+fn has_active_ws_subscriber(ws_subscribers: Vec<str>, canonical: str) -> bool {
+    ws_subscribers.contains(canonical)
 }
 
 /// `delete_project_tool`: checks the registry entry and exact title, active work, then moves the
 /// Project into the trash and removes it from the registry.
 fn delete_project_result(facts: Facts, lock: view std.sync.Shared<std.sync.Mutex<u8>>, rust: RustSide, target: str, confirm_title: str) -> (str, Change) needs { std.sys.Clock, std.sys.Fs, std.sys.Net, std.sys.Poll, std.sys.Process } fails { EditError } {
     let canonical = validate_existing_project_dir_no_symlinks(target)?
+    let ws_subscribers = facts.ws_subscribers.clone()
     let config = effective_config(facts)?
     let registry = load_project_registry(config)?
     let .Some(entry) = registry_find_by_path(registry, canonical) else {
@@ -171,13 +202,25 @@ fn delete_project_result(facts: Facts, lock: view std.sync.Shared<std.sync.Mutex
     if confirm_title != entry.title {
         fail invalid_lifecycle("confirm_title does not exactly match the registered Project title")
     }
-    match project_busy_reason(rust, canonical)? {
-        .Some(reason) => fail project_in_use(canonical, reason),
-        .None => (),
+    // Same guard order as Rust's `delete_project_tool`.
+    if has_active_chat_session_or_turn(rust, canonical)? {
+        fail project_in_use(canonical, "project has an active chat turn or ACP session")
+    }
+    if has_active_export_job(rust, canonical)? {
+        fail project_in_use(canonical, "project has an active export job")
+    }
+    if has_active_media_job(rust, canonical)? {
+        fail project_in_use(canonical, "project has an active media job")
+    }
+    if has_active_mcp_token(canonical) {
+        fail project_in_use(canonical, "project has an active MCP session token")
+    }
+    if has_active_ws_subscriber(ws_subscribers, canonical) {
+        fail project_in_use(canonical, "project is currently open in a connected WebSocket client session")
     }
     let (title, trashed_to) = trash_registered_project(config, canonical, confirm_title, lock)?
     let text = "{\"project_dir\":${quoted(canonical)},\"title\":${quoted(title)},\"trashed_to\":${quoted(trashed_to)}}"
-    (text, Change.project_events(canonical, [PROJECTS_LIST_UPDATED]))
+    (text, Change.project_deleted(canonical, [PROJECTS_LIST_UPDATED]))
 }
 
 /// Moves a checked, idle, registered Project into `<config>/trash/...` and updates the registry,
