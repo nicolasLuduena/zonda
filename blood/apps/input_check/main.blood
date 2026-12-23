@@ -1,0 +1,185 @@
+/// `input_check`: opens a window with an `on_input` canvas and a `text_field`, printing every
+/// event Blood receives to stdout so a Wayland compositor driver can verify the full host-to-Blood
+/// input pipeline.
+namespace input_check
+
+const W: f32 = 400.0
+const H: f32 = 360.0
+
+enum Msg {
+    Ev { ev: ui.InputEvent }
+    FieldEdit { change: ui.FieldChange }
+    FocusField
+    FocusPad
+    TestCursors
+    Quit
+}
+
+struct App {
+    field: ui.TextField = ui.TextField {}
+    want_cursor_test: bool = false
+    lines: Vec<str> = []
+}
+
+fn field_changed(move change: ui.FieldChange) -> Msg {
+    Msg.FieldEdit { change: move change }
+}
+
+fn fmt_mods(m: ui.Mods) -> str {
+    let s: str = ""
+    if m.cmd { s.push("C") }
+    if m.shift { s.push("S") }
+    if m.opt { s.push("A") }
+    if m.ctrl { s.push("M") }
+    if s.len == 0 { s.push("-") }
+    s
+}
+
+fn fmt_btn(b: ui.Button) -> str {
+    match b {
+        .Left => "Left"
+        .Right => "Right"
+        .Middle => "Middle"
+    }
+}
+
+fn fmt_key(k: ui.KeyIn) -> str {
+    match k {
+        .Tab => "Tab"
+        .Enter => "Enter"
+        .Escape => "Escape"
+        .Backspace => "Backspace"
+        .Space => "Space"
+        .Delete => "Delete"
+        .Home => "Home"
+        .End => "End"
+        .PageUp => "PageUp"
+        .PageDown => "PageDown"
+        .Left => "Left"
+        .Right => "Right"
+        .Up => "Up"
+        .Down => "Down"
+        .F { n } => "F${n}"
+        .Char { ch } => "U+${ch}"
+        .Hotkey { id } => "Hotkey(${id})"
+    }
+}
+
+fn fmt_event(ev: ui.InputEvent) -> str {
+    let m = fmt_mods(ev.mods)
+    match ev.kind {
+        .Down { button, clicks } => "DOWN btn=${fmt_btn(button)} clicks=${clicks} mods=${m} x=${ev.x} y=${ev.y}"
+        .Move => "MOVE mods=${m} x=${ev.x} y=${ev.y}"
+        .Up { button } => "UP btn=${fmt_btn(button)} mods=${m} x=${ev.x} y=${ev.y}"
+        .Cancel => "CANCEL"
+        .Leave => "LEAVE"
+        .Wheel { dx, dy, precise } => {
+            let p = if precise { 1u32 } else { 0u32 }
+            "WHEEL dx=${dx} dy=${dy} precise=${p} mods=${m}"
+        }
+        .Key { key, repeat } => {
+            let r = if repeat { 1u32 } else { 0u32 }
+            "KEY key=${fmt_key(key)} repeat=${r} mods=${m}"
+        }
+        .KeyUp { key } => "KEYUP key=${fmt_key(key)} mods=${m}"
+        .Mods => "MODS mods=${m}"
+        .Text { text } => "TEXT text=${text}"
+        .Composing { text, caret } => "COMPOSING text=${text} caret=${caret}"
+        .Focus => "FOCUS"
+        .Blur => "BLUR"
+    }
+}
+
+fn on_pad_input(move e: ui.InputEvent) -> ui.Reply<Msg> {
+    match e.kind {
+        .Key { key: .F { n: 1u8 }, .. } => .Send(.FocusField)
+        .Key { key: .F { n: 3u8 }, .. } => .Send(.TestCursors)
+        .Key { key: .Escape, .. } => .Send(.Quit)
+        _ => .Send(.Ev { ev: move e })
+    }
+}
+
+impl ui.App<Msg> for App {
+    fn draw(s: App, mut v: ui.View<Msg>) {
+        let t = ui.Theme.dark()
+        let bg = v.style(ui.Style { bg: .Some(t.surface) })
+        let pad_bg = v.style(ui.Style { bg: .Some(t.bg) })
+        v.col("root", ui.Box { w: .Fill, h: .Fill, gap: 8.0, style: bg }) { mut v =>
+            v.key(ui.KeyIn.F { n: 1u8 }, ui.Mods {}, .FocusField)
+            v.key(ui.KeyIn.F { n: 2u8 }, ui.Mods {}, .FocusPad)
+            v.key(ui.KeyIn.F { n: 3u8 }, ui.Mods {}, .TestCursors)
+            v.key(ui.KeyIn.Escape, ui.Mods {}, .Quit)
+            v.col("pad", ui.Box { w: .Fill, h: .Fixed(260.0), style: pad_bg }) { mut v =>
+                v.text("lbl", "input_check", ui.StyleId.none())
+            }
+            v.on_input(on_pad_input)
+            v.text_field("field", "Type here", s.field, ui.FieldSpec {}, field_changed)
+        }
+    }
+    fn on(mut s: App, msg: Msg, mut cmds: ui.Cmds<Msg>) {
+        match msg {
+            .Ev { ev } => s.lines.push(fmt_event(ev))
+            .FieldEdit { change } => {
+                let _ = s.field.apply_change(change)
+                s.lines.push("FIELD value=${s.field.value}")
+            }
+            .FocusField => {
+                cmds.focus(ui.key("root").child("field"))
+                s.lines.push("FOCUS_FIELD")
+            }
+            .FocusPad => {
+                cmds.focus(ui.key("root").child("pad"))
+                s.lines.push("FOCUS_PAD")
+            }
+            .TestCursors => { s.want_cursor_test = true }
+            .Quit => cmds.quit()
+        }
+    }
+}
+
+pub fn main() -> u8 {
+    provide { ui.WindowHost, std.sys.SystemEnv, std.sys.SystemStdio } { run() }
+}
+
+fn emit(s: str) needs { std.sys.Stdio } {
+    let _ = try std.sys.Stdio.write_out("${s}\n")
+}
+
+fn run() -> u8 needs { ui.WindowHost, std.sys.Env, std.sys.Stdio } {
+    let sh = ui.Window.open(W, H, "input_check", ui.tokens.Theme.Dark, ui.SurfaceMode.Standard {})
+    if !sh.is_open() { std.sys.Stdio.eprintln("input_check: no window"); return 1 }
+    let app = App {}
+    let w = ui.Scene.open<Msg>(64, W, H)
+    w.prefer(.Instant)
+    let first = w.step(app, mut sh, ui.OutlineText {})
+    let _ = sh.present(mut w, first, false)
+    let cap_ime = if ui.host_capabilities().has(ui.CAP_IME) { 1u32 } else { 0u32 }
+    emit("CAP_IME=${cap_ime}")
+    emit("READY")
+    let last_preedit: str = ""
+    let ev: buf<ui.engine.HostEvent> = std.buf.filled<ui.engine.HostEvent>(32, ui.engine.HostEvent { kind: 0u32, mods: 0u32, a: 0, b: 0, t_ns: 0u64 })
+    loop {
+        let into: [ui.engine.HostEvent] = std.buf.slice_mut<ui.engine.HostEvent>(mut ev, 0u64, 32u64)
+        if !sh.poll_inputs(50, mut into, mut w, mut app, ui.OutlineText {}) { break }
+        for line in app.lines {
+            emit(line)
+        }
+        app.lines.clear()
+        let cur_preedit: str = std.text.from_utf8_lossy(w.eph.preedit_text())
+        if cur_preedit != last_preedit {
+            emit("FIELD_PREEDIT text=${cur_preedit}")
+            last_preedit = cur_preedit
+        }
+        if app.want_cursor_test {
+            app.want_cursor_test = false
+            let ew = if sh.set_cursor(.ResizeEW) { 1u32 } else { 0u32 }
+            let ns = if sh.set_cursor(.ResizeNS) { 1u32 } else { 0u32 }
+            let df = if sh.set_cursor(.Default) { 1u32 } else { 0u32 }
+            emit("CURSOR ew=${ew} ns=${ns} def=${df}")
+        }
+        let kind = w.step(app, mut sh, ui.OutlineText {})
+        if !(kind is ui.engine.FrameKind.Idle) { let _ = sh.present(mut w, kind, false) }
+    }
+    sh.close()
+    0
+}
