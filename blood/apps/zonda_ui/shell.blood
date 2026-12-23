@@ -68,10 +68,18 @@ impl ui.App<Msg> for Shell {
             .SetLocale(tag) => s.set_locale(tag)
             .Toggle(one) => s.toggle(one)
             .Show(one) => s.show(one)
-            .ToggleMask => if s.desk.overlay is .None { s.desk.over_canvas = if s.desk.over_canvas == .Some(.Mask) { .None } else { .Some(.Mask) } }
+            .ToggleMask => if s.desk.overlay is .None {
+                s.desk.over_canvas = if s.desk.over_canvas == .Some(.Mask) { .None } else { .Some(.Mask) }
+                s.tell(.Some(.Chat), .SelectionChanged)
+            }
             .Escape => s.escape()
             .Section(section) => s.desk.layout.selection.active_resource_section = section
-            .Tab(tab) => s.desk.layout.selection.active_chat_tab = tab
+            .Tab(tab) => {
+                if s.desk.layout.selection.active_chat_tab != tab {
+                    s.desk.layout.selection.active_chat_tab = tab
+                    s.tell(.Some(.Chat), .SelectionChanged)
+                }
+            }
             .Splitter { handle, event, window_w } => s.on_splitter(handle, event, window_w)
             .ResetSplitters => { s.dragging = .None; s.desk.layout.reset_widths() }
             .Undo => s.edit_history("edit.undo", .Undo)
@@ -119,7 +127,10 @@ priv fn Shell.toggle(mut s: Shell, one: Overlay) {
 /// Closes the topmost thing that Escape closes.
 fn Shell.escape(mut s: Shell) {
     if s.desk.overlay is .Some(_) { s.set_overlay(.None) }
-    else if s.desk.over_canvas is .Some(_) { s.desk.over_canvas = .None }
+    else if s.desk.over_canvas is .Some(_) {
+        s.desk.over_canvas = .None
+        s.tell(.Some(.Chat), .SelectionChanged)
+    }
     else { s.dragging = .None }
 }
 
@@ -157,9 +168,17 @@ fn Shell.settle(mut s: Shell) {
 fn Shell.do_ask(mut s: Shell, from: PanelId, move ask: Ask) {
     match ask {
         .Show(one) => s.show(one)
-        .CoverCanvas(one) => s.desk.over_canvas = .Some(one)
+        .CoverCanvas(one) => {
+            s.desk.over_canvas = .Some(one)
+            s.tell(.Some(.Chat), .SelectionChanged)
+        }
         .Close => s.escape()
-        .ShowTab(tab) => s.desk.layout.selection.active_chat_tab = tab
+        .ShowTab(tab) => {
+            if s.desk.layout.selection.active_chat_tab != tab {
+                s.desk.layout.selection.active_chat_tab = tab
+                s.tell(.Some(.Chat), .SelectionChanged)
+            }
+        }
         .ShowSection(section) => s.desk.layout.selection.active_resource_section = section
         .SelectDeliverable(id) => {
             if s.desk.layout.selection.selected_deliverable_id != id {
@@ -179,7 +198,7 @@ fn Shell.do_ask(mut s: Shell, from: PanelId, move ask: Ask) {
         .SetLocale(tag) => s.set_locale(tag)
         .Say(text) => s.desk.notice = if text == "" { .None } else { .Some(Notice { text: text.clone() }) }
         .SayRefused { project_dir, keeps_draft } => s.show_refused(project_dir, keeps_draft)
-        .Call { .. } | .Edit { .. } | .Undo | .Redo | .NewProject { .. } | .OpenProject { .. } | .PickFolder { .. } | .PickFiles { .. } | .ReadClipboard { .. } =>
+        .Call { .. } | .Edit { .. } | .Undo | .Redo | .NewProject { .. } | .OpenProject { .. } | .PickFolder { .. } | .PickFiles { .. } | .ReadClipboard { .. } | .RevealExportPath { .. } =>
             s.errands.push(Errand { from, ask: move ask })
     }
 }
@@ -190,12 +209,25 @@ priv fn Shell.tell(mut s: Shell, to: Option<PanelId>, event: Event) {
 }
 
 /// What happens between two frames: takes in the news, sends what was asked for, looks after the
-/// system's dialog. Says whether the window has to be drawn anew.
+/// system's dialog, and executes host reveal errands (including OS file browser launch when not
+/// headless). Says whether the window has to be drawn anew.
+pub fn Shell.pump_host(mut s: Shell, orders: std.sync.Channel<Request>, news: std.sync.Channel<News>, mut sh: ui.Window) -> bool needs { std.sys.Clock, ui.LinuxDesktop, ui.WindowHost, std.sys.Fs, std.sys.Process } {
+    let changed = s.pump_begin(news)
+    loop {
+        changed = s.take_waiting(news) || changed
+        s.settle()
+        if s.errands.is_empty() { break }
+        for errand in move std.mem.replace(mut s.errands, []) { changed = s.run_host(move errand, orders, sh) || changed }
+        if !s.desk.headless { break }
+        changed = s.wait_for(news, HEADLESS_ACTION_NS) || changed
+    }
+    s.pump_end(mut sh, changed)
+}
+
+/// Same as `Shell.pump_host` without `std.sys.Process` (validates reveal paths on disk without
+/// launching an external OS browser).
 pub fn Shell.pump(mut s: Shell, orders: std.sync.Channel<Request>, news: std.sync.Channel<News>, mut sh: ui.Window) -> bool needs { std.sys.Clock, ui.LinuxDesktop, ui.WindowHost, std.sys.Fs } {
-    let changed = false
-    // Every notice that is there now has been on screen.
-    if s.desk.notice is .Some(n) && !n.seen { s.desk.notice = .Some(Notice { text: n.text.clone(), refused_for: n.refused_for.clone(), keeps_draft: n.keeps_draft, seen: true }) }
-    if s.desk.headless && s.desk.status is .Connecting { changed = s.wait_for(news, HEADLESS_START_NS) || changed }
+    let changed = s.pump_begin(news)
     loop {
         changed = s.take_waiting(news) || changed
         s.settle()
@@ -204,9 +236,21 @@ pub fn Shell.pump(mut s: Shell, orders: std.sync.Channel<Request>, news: std.syn
         if !s.desk.headless { break }
         changed = s.wait_for(news, HEADLESS_ACTION_NS) || changed
     }
+    s.pump_end(mut sh, changed)
+}
+
+priv fn Shell.pump_begin(mut s: Shell, news: std.sync.Channel<News>) -> bool needs { std.sys.Clock } {
+    // Every notice that is there now has been on screen.
+    if s.desk.notice is .Some(n) && !n.seen { s.desk.notice = .Some(Notice { text: n.text.clone(), refused_for: n.refused_for.clone(), keeps_draft: n.keeps_draft, seen: true }) }
+    if s.desk.headless && s.desk.status is .Connecting { return s.wait_for(news, HEADLESS_START_NS) }
+    false
+}
+
+priv fn Shell.pump_end(mut s: Shell, mut sh: ui.Window, changed: bool) -> bool needs { ui.LinuxDesktop, ui.WindowHost, std.sys.Fs } {
     let dialog_changed = s.watch_dialog(sh)
     let img_changed = s.panels.canvas.sync_image(mut sh)
-    dialog_changed || img_changed || changed
+    let chat_img_changed = s.panels.chat.pump_previews(mut sh, s.desk)
+    dialog_changed || img_changed || chat_img_changed || changed
 }
 
 /// Whether it is worth looking again soon.
@@ -232,7 +276,18 @@ priv fn Shell.wait_for(mut s: Shell, news: std.sync.Channel<News>, limit_ns: u64
     }
 }
 
-priv fn Shell.run(mut s: Shell, move errand: Errand, orders: std.sync.Channel<Request>, sh: ui.Window) -> bool needs { ui.LinuxDesktop, ui.WindowHost } {
+priv fn Shell.run_host(mut s: Shell, move errand: Errand, orders: std.sync.Channel<Request>, sh: ui.Window) -> bool needs { ui.LinuxDesktop, ui.WindowHost, std.sys.Fs, std.sys.Process } {
+    if errand.ask is .RevealExportPath { project_dir, raw_path } {
+        if !s.desk.is_open(project_dir) { return false }
+        let result = zonda_ui.panels.export.reveal_export_output(project_dir, raw_path, s.desk.headless)
+        s.tell(.Some(errand.from), .RevealResult { project_dir: project_dir.clone(), path: raw_path.clone(), result: move result })
+        s.settle()
+        return true
+    }
+    s.run(move errand, orders, sh)
+}
+
+priv fn Shell.run(mut s: Shell, move errand: Errand, orders: std.sync.Channel<Request>, sh: ui.Window) -> bool needs { ui.LinuxDesktop, ui.WindowHost, std.sys.Fs } {
     let from = errand.from
     let open = s.desk.project_dir()
     match errand.ask {
@@ -250,6 +305,13 @@ priv fn Shell.run(mut s: Shell, move errand: Errand, orders: std.sync.Channel<Re
                 s.settle()
                 return true
             }
+        }
+        .RevealExportPath { project_dir, raw_path } => {
+            if !s.desk.is_open(project_dir) { return false }
+            let result = zonda_ui.panels.export.reveal_export_output_headless(project_dir, raw_path)
+            s.tell(.Some(from), .RevealResult { project_dir: project_dir.clone(), path: raw_path.clone(), result: move result })
+            s.settle()
+            return true
         }
         _ => {}
     }

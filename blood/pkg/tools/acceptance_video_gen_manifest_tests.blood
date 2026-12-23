@@ -1,0 +1,489 @@
+// Frozen acceptance tests translated from
+// `crates/zonda-plugin/tests/acceptance_video_gen_manifest.rs`.
+namespace zonda.tools
+
+priv fn sample_video_gen_http_manifest(
+    id: str,
+    submit_url: str,
+    poll_url: str,
+    output_ext: str,
+) -> MediaToolManifest {
+    let headers: Map<str, str> = Map.new()
+    headers.insert("Authorization", "Bearer $${secret:$BUILTIN_VIDEO_GEN_STARTER_SECRET_KEY}")
+
+    MediaToolManifest {
+        schema_version: PLUGIN_MANIFEST_SCHEMA_VERSION,
+        id: id.clone(),
+        name: "BYOK Video Generator",
+        version: "1.0.0",
+        description: .Some("Declarative BYOK async video generation tool"),
+        kind: .VideoGen,
+        binary: "",
+        args_template: [],
+        timeout_ms: DEFAULT_MEDIA_TOOL_TIMEOUT_MS,
+        max_output_bytes: DEFAULT_MEDIA_TOOL_MAX_OUTPUT_BYTES,
+        output_format: .BinaryArtifact,
+        default_model_path: .None,
+        backend: .Some(.HttpAsync(HttpAsyncBackendConfig {
+            submit: HttpSubmitSpec {
+                url: submit_url.clone(),
+                method: .Post,
+                headers: headers.clone(),
+                body_template: parse_json_val(
+                    "{\"aspect_ratio\":\"{aspect_ratio}\",\"duration_secs\":\"{duration_secs}\",\"end_frame\":\"{end_frame_path}\",\"height\":720,\"prompt\":\"{prompt}\",\"reference_image\":\"{reference_image_path}\",\"seed\":\"{seed}\",\"width\":1280}",
+                ),
+                job_id_path: .Some("job_id"),
+            },
+            poll: .Some(HttpPollSpec {
+                url_template: poll_url.clone(),
+                method: .Get,
+                headers,
+                interval_ms: DEFAULT_HTTP_POLL_INTERVAL_MS,
+                max_attempts: DEFAULT_HTTP_MAX_POLL_ATTEMPTS,
+                status_path: "status",
+                progress_path: .Some("progress"),
+                succeeded_values: ["succeeded", "completed"],
+                failed_values: ["failed", "error"],
+                error_path: .Some("error"),
+            }),
+            result: HttpResultSpec {
+                result_url_path: .Some("output.url"),
+                result_base64_path: .None,
+                output_extension: output_ext.clone(),
+            },
+            timeout_ms: 180_000,
+            max_response_bytes: DEFAULT_HTTP_MAX_RESPONSE_BYTES,
+            max_download_bytes: DEFAULT_HTTP_MAX_DOWNLOAD_BYTES,
+        })),
+    }
+}
+
+priv fn sample_video_gen_subprocess_manifest(
+    id: str,
+    binary: str,
+    output_ext: str,
+) -> MediaToolManifest {
+    let env: Map<str, str> = Map.new()
+    env.insert("VIDEO_PROVIDER_KEY", "$${secret:$BUILTIN_VIDEO_GEN_STARTER_SECRET_KEY}")
+
+    MediaToolManifest {
+        schema_version: PLUGIN_MANIFEST_SCHEMA_VERSION,
+        id: id.clone(),
+        name: "Local Video Generator CLI",
+        version: "1.0.0",
+        description: .Some("Local subprocess video generation tool"),
+        kind: .VideoGen,
+        binary: "",
+        args_template: [],
+        timeout_ms: DEFAULT_MEDIA_TOOL_TIMEOUT_MS,
+        max_output_bytes: DEFAULT_MEDIA_TOOL_MAX_OUTPUT_BYTES,
+        output_format: .BinaryArtifact,
+        default_model_path: .None,
+        backend: .Some(.Subprocess(SubprocessBackendConfig {
+            binary: binary.clone(),
+            args_template: [
+                "--prompt",
+                "{prompt}",
+                "--reference-image",
+                "{reference_image_path}",
+                "--end-frame",
+                "{end_frame_path}",
+                "--aspect-ratio",
+                "{aspect_ratio}",
+                "--duration-secs",
+                "{duration_secs}",
+                "--seed",
+                "{seed}",
+                "--out",
+                "{output_path}",
+            ],
+            env,
+            timeout_ms: 120_000,
+            max_output_bytes: 16 * 1024 * 1024,
+            output_extension: .Some(output_ext.clone()),
+        })),
+    }
+}
+
+test "video_gen request and result proto bounds and strict serde" {
+    assert MAX_VIDEO_GEN_PROMPT_BYTES == 4096
+    assert MIN_VIDEO_GEN_DURATION_SECS == 1i32
+    assert MAX_VIDEO_GEN_DURATION_SECS == 60i32
+    assert MAX_VIDEO_GEN_ASPECT_RATIO_BYTES == 32
+
+    let minimal = VideoGenRequest.from_json_str(
+        "{\"prompt\":\"Slow push-in on a ceramic cup at dawn\"}",
+    )?
+    assert minimal.tool_id.is_none()
+    assert minimal.reference_image_asset_id.is_none()
+    assert minimal.end_frame_asset_id.is_none()
+    assert minimal.aspect_ratio.is_none()
+    assert minimal.duration_secs.is_none()
+    assert minimal.seed.is_none()
+    assert minimal.deliverable_id.is_none()
+    assert minimal.track_id.is_none()
+    assert minimal.timeline_start_ticks.is_none()
+    minimal.validate()?
+
+    let full = VideoGenRequest {
+        tool_id: .Some("zonda.tool.video-gen-byok"),
+        prompt: repeat_str("a", MAX_VIDEO_GEN_PROMPT_BYTES),
+        reference_image_asset_id: .Some("asset-start-frame"),
+        end_frame_asset_id: .Some("asset-end-frame"),
+        aspect_ratio: .Some("16:9"),
+        duration_secs: .Some(MAX_VIDEO_GEN_DURATION_SECS),
+        seed: .Some(987_654_321),
+        deliverable_id: .Some("deliv-hero"),
+        track_id: .Some("track-v1"),
+        timeline_start_ticks: .Some(zonda.time.Ticks.from_seconds(2)?),
+    }
+    full.validate()?
+    let encoded = full.to_json_str()
+    let decoded = VideoGenRequest.from_json_str(encoded)?
+    assert decoded == full
+
+    let with_unknown = "${encoded[0..encoded.len() - 1]},\"unexpected_field\":true}"
+    assert (try VideoGenRequest.from_json_str(with_unknown)).is_err()
+
+    let good_ars: Vec<str> = ["16:9", "9:16", "1:1", "4:5", "21:9"]
+    for ar in good_ars {
+        let req = VideoGenRequest {
+            prompt: "editorial tracking shot",
+            aspect_ratio: .Some(ar.clone()),
+            duration_secs: .Some(MIN_VIDEO_GEN_DURATION_SECS),
+            timeline_start_ticks: .Some(zonda.time.Ticks.new(0)),
+        }
+        req.validate()?
+    }
+
+    let bad_prompts: Vec<str> = ["", "   \n\t  ", repeat_str("x", MAX_VIDEO_GEN_PROMPT_BYTES + 1)]
+    for bad_prompt in bad_prompts {
+        let req = minimal.clone()
+        req.prompt = bad_prompt.clone()
+        let res = try req.validate()
+        match res {
+            .Ok(_) => assert false,
+            .Err(e) => assert !e.message().is_empty(),
+        }
+    }
+
+    let bad_durs: Vec<i32> = [0i32, -1i32, -60i32, -2_147_483_648i32, 61i32, 9999i32]
+    for bad_dur in bad_durs {
+        let req = minimal.clone()
+        req.duration_secs = .Some(bad_dur)
+        assert (try req.validate()).is_err()
+    }
+
+    let oversized_ar = "${repeat_str("1", MAX_VIDEO_GEN_ASPECT_RATIO_BYTES)}:9"
+    let bad_ars: Vec<str> = [
+        "", "   ", "wide", "16x9", "0:9", "16:0", "-16:9", "16:-9", "16:9:1", oversized_ar,
+    ]
+    for bad_ar in bad_ars {
+        let req = minimal.clone()
+        req.aspect_ratio = .Some(bad_ar.clone())
+        assert (try req.validate()).is_err()
+    }
+
+    let neg_ticks = minimal.clone()
+    neg_ticks.timeline_start_ticks = .Some(zonda.time.Ticks.new(-1))
+    assert (try neg_ticks.validate()).is_err()
+
+    let bad_ids: Vec<str> = ["", "   ", "../escape", "bad/id"]
+    for bad_id in bad_ids {
+        let r1 = minimal.clone()
+        r1.tool_id = .Some(bad_id.clone())
+        assert (try r1.validate()).is_err()
+
+        let r2 = minimal.clone()
+        r2.reference_image_asset_id = .Some(bad_id.clone())
+        assert (try r2.validate()).is_err()
+
+        let r3 = minimal.clone()
+        r3.end_frame_asset_id = .Some(bad_id.clone())
+        assert (try r3.validate()).is_err()
+
+        let r4 = minimal.clone()
+        r4.deliverable_id = .Some(bad_id.clone())
+        assert (try r4.validate()).is_err()
+
+        let r5 = minimal.clone()
+        r5.track_id = .Some(bad_id.clone())
+        assert (try r5.validate()).is_err()
+    }
+
+    // VideoGenResult validation & strict serde.
+    let valid_av = VideoGenResult {
+        job_id: "mjob-0001",
+        asset_id: "media-video-1",
+        relative_path: "assets/media-video-1.mp4",
+        duration_ticks: zonda.time.Ticks.from_seconds(4)?,
+        width: 1280u32,
+        height: 720u32,
+        frame_rate: zonda.time.FrameRate { num: 30u32, den: 1u32 },
+        has_audio: true,
+        clip_id: .Some("clip-v1"),
+        audio_clip_id: .Some("clip-a1"),
+    }
+    valid_av.validate()?
+    let res_json = valid_av.to_json_str()
+    let res_roundtrip = VideoGenResult.from_json_str(res_json)?
+    assert res_roundtrip == valid_av
+
+    let res_unknown = "${res_json[0..res_json.len() - 1]},\"extra\":123}"
+    assert (try VideoGenResult.from_json_str(res_unknown)).is_err()
+
+    let video_only = valid_av.clone()
+    video_only.has_audio = false
+    video_only.clip_id = .None
+    video_only.audio_clip_id = .None
+    video_only.validate()?
+
+    let b1 = valid_av.clone()
+    b1.job_id = ""
+    assert (try b1.validate()).is_err()
+
+    let b2 = valid_av.clone()
+    b2.asset_id = ""
+    assert (try b2.validate()).is_err()
+
+    let bad_paths: Vec<str> = ["", "../escape.mp4", "/etc/passwd"]
+    for bp in bad_paths {
+        let br = valid_av.clone()
+        br.relative_path = bp.clone()
+        assert (try br.validate()).is_err()
+    }
+
+    let bad_durs_ticks: Vec<i64> = [0i64, -100i64]
+    for bd in bad_durs_ticks {
+        let br = valid_av.clone()
+        br.duration_ticks = zonda.time.Ticks.new(bd)
+        assert (try br.validate()).is_err()
+    }
+
+    let bad_dims: Vec<(u32, u32)> = [
+        (0u32, 720u32),
+        (1280u32, 0u32),
+        (zonda.doc.MAX_CANVAS_DIMENSION + 1u32, 720u32),
+        (1280u32, zonda.doc.MAX_CANVAS_DIMENSION + 1u32),
+    ]
+    for pair in bad_dims {
+        let (w, h) = pair
+        let br = valid_av.clone()
+        br.width = w
+        br.height = h
+        assert (try br.validate()).is_err()
+    }
+}
+
+test "validate_video_gen_manifest checks http_async and subprocess rules and adversarial inputs" {
+    let expected_ph: Set<str> = Set.new()
+    for p in [
+        "{prompt}",
+        "{reference_image_path}",
+        "{end_frame_path}",
+        "{aspect_ratio}",
+        "{duration_secs}",
+        "{seed}",
+        "{output_path}",
+    ] {
+        let _ = expected_ph.insert(p.clone())
+    }
+    let actual_ph: Set<str> = Set.new()
+    for p in video_gen_placeholders() { let _ = actual_ph.insert(p.clone()) }
+    assert actual_ph.len() == expected_ph.len()
+    for p in expected_ph.items_view() { assert actual_ph.contains(p) }
+
+    let exts = allowed_video_output_extensions()
+    assert exts.len() == 3
+    assert exts.contains("mp4") && exts.contains("mov") && exts.contains("webm")
+
+    let strict = HttpEndpointPolicy.strict()
+    let loopback = HttpEndpointPolicy.allow_loopback_for_tests()
+
+    for ext in exts {
+        let hm = sample_video_gen_http_manifest(
+            "user.cloud.video",
+            "https://api.provider.example/v1/videos",
+            "https://api.provider.example/v1/videos/{job_id}",
+            ext,
+        )
+        validate_video_gen_manifest(hm, strict)?
+
+        let sm = sample_video_gen_subprocess_manifest("user.local.video", "zonda-video-cli", ext)
+        validate_video_gen_manifest(sm, strict)?
+    }
+
+    let loopback_manifest = sample_video_gen_http_manifest(
+        "test.loopback.video",
+        "http://127.0.0.1:43210/v1/videos",
+        "http://127.0.0.1:43210/v1/videos/{job_id}",
+        "mp4",
+    )
+    assert (try validate_video_gen_manifest(loopback_manifest, strict)).is_err()
+    validate_video_gen_manifest(loopback_manifest, loopback)?
+
+    let wrong_kind = sample_video_gen_http_manifest(
+        "bad.kind",
+        "https://api.provider.example/v1/videos",
+        "https://api.provider.example/v1/videos/{job_id}",
+        "mp4",
+    )
+    wrong_kind.kind = .ImageGen
+    assert (try validate_video_gen_manifest(wrong_kind, strict)).is_err()
+
+    let wrong_format = sample_video_gen_http_manifest(
+        "bad.format",
+        "https://api.provider.example/v1/videos",
+        "https://api.provider.example/v1/videos/{job_id}",
+        "mp4",
+    )
+    wrong_format.output_format = .WhisperJson
+    assert (try validate_video_gen_manifest(wrong_format, strict)).is_err()
+
+    let bad_exts: Vec<str> = [
+        "png", "jpg", "webp", "wav", "mp3", "gif", "sh", "exe", "", "../mp4",
+    ]
+    for bad_ext in bad_exts {
+        let bad_http = sample_video_gen_http_manifest(
+            "bad.http.ext",
+            "https://api.provider.example/v1/videos",
+            "https://api.provider.example/v1/videos/{job_id}",
+            bad_ext,
+        )
+        assert (try validate_video_gen_manifest(bad_http, strict)).is_err()
+
+        let bad_sub =
+            sample_video_gen_subprocess_manifest("bad.sub.ext", "zonda-video-cli", bad_ext)
+        assert (try validate_video_gen_manifest(bad_sub, strict)).is_err()
+    }
+
+    let over_max = zonda.doc.MAX_CANVAS_DIMENSION.to_i64() + 1
+    let bad_dims: Vec<(i64, i64)> = [
+        (0i64, 720i64),
+        (1280i64, 0i64),
+        (-1280i64, 720i64),
+        (1280i64, -720i64),
+        (over_max, 720i64),
+        (1280i64, over_max),
+    ]
+    for pair in bad_dims {
+        let (w, h) = pair
+        let bad_dim = sample_video_gen_http_manifest(
+            "bad.dim",
+            "https://api.provider.example/v1/videos",
+            "https://api.provider.example/v1/videos/{job_id}",
+            "mp4",
+        )
+        if bad_dim.backend.clone() is .Some(.HttpAsync(cfg)) {
+            cfg.submit.body_template =
+                parse_json_val("{\"height\":$h,\"prompt\":\"{prompt}\",\"width\":$w}")
+            bad_dim.backend = .Some(.HttpAsync(cfg))
+        }
+        assert (try validate_video_gen_manifest(bad_dim, strict)).is_err()
+    }
+
+    let bad_durs: Vec<i64> = [0i64, -5i64, MAX_VIDEO_GEN_DURATION_SECS.to_i64() + 1]
+    for bad_dur in bad_durs {
+        let m = sample_video_gen_http_manifest(
+            "bad.dur",
+            "https://api.provider.example/v1/videos",
+            "https://api.provider.example/v1/videos/{job_id}",
+            "mp4",
+        )
+        if m.backend.clone() is .Some(.HttpAsync(cfg)) {
+            cfg.submit.body_template =
+                parse_json_val("{\"duration_secs\":$bad_dur,\"prompt\":\"{prompt}\"}")
+            m.backend = .Some(.HttpAsync(cfg))
+        }
+        assert (try validate_video_gen_manifest(m, strict)).is_err()
+    }
+
+    let bad_http_ph = sample_video_gen_http_manifest(
+        "bad.http.placeholder",
+        "https://api.provider.example/v1/videos",
+        "https://api.provider.example/v1/videos/{job_id}",
+        "mp4",
+    )
+    if bad_http_ph.backend.clone() is .Some(.HttpAsync(cfg)) {
+        cfg.submit.body_template =
+            parse_json_val("{\"injected\":\"{unknown_placeholder}\",\"prompt\":\"{prompt}\"}")
+        bad_http_ph.backend = .Some(.HttpAsync(cfg))
+    }
+    assert (try validate_video_gen_manifest(bad_http_ph, strict)).is_err()
+
+    let bad_sub_ph =
+        sample_video_gen_subprocess_manifest("bad.sub.placeholder", "zonda-video-cli", "mp4")
+    if bad_sub_ph.backend.clone() is .Some(.Subprocess(cfg)) {
+        cfg.args_template.push("{unknown_placeholder}")
+        bad_sub_ph.backend = .Some(.Subprocess(cfg))
+    }
+    assert (try validate_video_gen_manifest(bad_sub_ph, strict)).is_err()
+
+    let raw_header = sample_video_gen_http_manifest(
+        "bad.raw.header",
+        "https://api.provider.example/v1/videos",
+        "https://api.provider.example/v1/videos/{job_id}",
+        "mp4",
+    )
+    if raw_header.backend.clone() is .Some(.HttpAsync(cfg)) {
+        cfg.submit.headers.insert("Authorization", "Bearer sk-live-raw-video-secret-123456")
+        raw_header.backend = .Some(.HttpAsync(cfg))
+    }
+    assert (try validate_video_gen_manifest(raw_header, strict)).is_err()
+
+    let raw_sub_env = sample_video_gen_subprocess_manifest("bad.raw.env", "zonda-video-cli", "mp4")
+    if raw_sub_env.backend.clone() is .Some(.Subprocess(cfg)) {
+        cfg.env.insert("VIDEO_API_KEY", "sk-live-raw-video-secret-123456")
+        raw_sub_env.backend = .Some(.Subprocess(cfg))
+    }
+    assert (try validate_video_gen_manifest(raw_sub_env, strict)).is_err()
+
+    let shells: Vec<str> = ["sh", "/bin/bash", "zsh", "cmd.exe", "powershell", "../bin/cli"]
+    for shell_bin in shells {
+        let bad_shell = sample_video_gen_subprocess_manifest("bad.shell", shell_bin, "mp4")
+        match (try validate_video_gen_manifest(bad_shell, strict)) {
+            .Ok(_) => assert false,
+            .Err(e) => assert !e.message().is_empty(),
+        }
+    }
+
+    let ssrf_urls: Vec<str> = [
+        "http://api.provider.example/v1/videos",
+        "https://169.254.169.254/latest/meta-data/",
+        "https://10.0.0.1/v1/videos",
+        "https://192.168.1.50/v1/videos",
+        "https://127.0.0.1/v1/videos",
+        "https://[::1]/v1/videos",
+    ]
+    for ssrf_url in ssrf_urls {
+        let bad_ssrf = sample_video_gen_http_manifest(
+            "bad.ssrf",
+            ssrf_url,
+            "https://api.provider.example/v1/videos/{job_id}",
+            "mp4",
+        )
+        assert (try validate_video_gen_manifest(bad_ssrf, strict)).is_err()
+    }
+}
+
+test "builtin video_gen starter manifest is valid unconfigured byok" {
+    assert BUILTIN_VIDEO_GEN_STARTER_PLUGIN_ID == "zonda.builtin.video-gen-byok"
+    assert BUILTIN_VIDEO_GEN_STARTER_TOOL_ID == "zonda.tool.video-gen-byok"
+    assert BUILTIN_VIDEO_GEN_STARTER_SECRET_KEY == "VIDEO_GEN_API_KEY"
+
+    let starter = builtin_video_gen_starter_manifest()?
+    assert starter.id == BUILTIN_VIDEO_GEN_STARTER_TOOL_ID
+    assert starter.kind == .VideoGen
+    assert starter.output_format == .BinaryArtifact
+    assert starter.backend_kind() == .HttpAsync
+
+    validate_video_gen_manifest(starter, HttpEndpointPolicy.strict())?
+
+    let serialized = starter.to_json_str()
+    assert serialized.contains("$${secret:$BUILTIN_VIDEO_GEN_STARTER_SECRET_KEY}")
+    assert serialized.contains("{prompt}")
+
+    // Roundtrip the bundled starter manifest through JSON.
+    let reparsed = MediaToolManifest.from_json_str(serialized)?
+    assert reparsed == starter
+}

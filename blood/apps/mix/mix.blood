@@ -1,0 +1,789 @@
+/// Blood FFI wrapper and deterministic multi-track 48 kHz stereo PCM audio mixer,
+/// ported from `crates/zonda-media/src/audio.rs`.
+namespace mix
+
+const MIX_OK: i32 = 0
+const MIX_ERR_OPEN_FAILED: i32 = 1
+const MIX_ERR_NO_AUDIO_STREAM: i32 = 2
+const MIX_ERR_DECODE_FAILED: i32 = 3
+const MIX_ERR_ENCODE_FAILED: i32 = 4
+const MIX_ERR_UNSUPPORTED_FORMAT: i32 = 5
+const MIX_ERR_PATH_TRAVERSAL: i32 = 6
+const MIX_ERR_TIME_OVERFLOW: i32 = 7
+const MIX_ERR_TIME_ZERO_DENOM: i32 = 8
+const MIX_ERR_IO: i32 = 9
+const MIX_ERR_FFMPEG_INIT: i32 = 10
+
+const PF_SAMPLE_RATE: u64 = 0
+const PF_CHANNELS: u64 = 1
+const PF_BIT_RATE: u64 = 2
+const PF_TB_NUM: u64 = 3
+const PF_TB_DEN: u64 = 4
+const PF_STREAM_DURATION: u64 = 5
+const PF_CONTAINER_DURATION: u64 = 6
+const PF_PACKET_SPAN: u64 = 7
+const PF_COUNT: u64 = 8
+
+const AV_TIME_BASE: i64 = 1_000_000
+
+pub extern service MixFfi {
+    fn probe_audio(
+        path: [u8],
+        mut out_fields: [i64],
+        mut codec_buf: [u8],
+        mut out_codec_len: u64,
+        mut err_buf: [u8],
+        mut out_errno: i32,
+    ) -> i32 = "mix_probe_audio"
+
+    fn decode_window_48k_stereo(
+        path: [u8],
+        window_start: u64,
+        has_window_end: u32,
+        window_end: u64,
+        mut out_handle: u64,
+        mut out_sample_count: u64,
+        mut err_buf: [u8],
+        mut out_errno: i32,
+    ) -> i32 = "mix_decode_window_48k_stereo"
+
+    fn pcm_buf_copy(
+        handle: u64,
+        mut dst: [f32],
+    ) -> u64 = "mix_pcm_buf_copy"
+
+    fn pcm_buf_free(handle: u64) = "mix_pcm_buf_free"
+}
+
+priv fn alloc_zero_bytes(n: u64) -> Vec<u8> {
+    let v: Vec<u8> = Vec.with_capacity(n)
+    for _ in 0..n { v.push(0u8) }
+    v
+}
+
+priv fn alloc_zero_i64s(n: u64) -> Vec<i64> {
+    let v: Vec<i64> = Vec.with_capacity(n)
+    for _ in 0..n { v.push(0i64) }
+    v
+}
+
+priv fn alloc_zero_f32s(n: u64) -> Vec<f32> {
+    let v: Vec<f32> = Vec.with_capacity(n)
+    for _ in 0..n { v.push(0.0f32) }
+    v
+}
+
+priv fn alloc_zero_f64s(n: u64) -> Vec<f64> {
+    let v: Vec<f64> = Vec.with_capacity(n)
+    for _ in 0..n { v.push(0.0) }
+    v
+}
+
+priv fn c_err_string(buf: [u8]) -> str {
+    let n: u64 = 0
+    while n < buf.len() && buf[n] != 0u8 {
+        n += 1
+    }
+    let out: Vec<u8> = Vec.with_capacity(n)
+    for i in 0..n { out.push(buf[i]) }
+    try { std.text.from_utf8(out)? } catch { std.Malformed { .. } => "invalid utf-8 error" }
+}
+
+priv fn bytes_prefix_to_str(buf: [u8], len: u64) -> str fails { MixError } {
+    let n = if len < buf.len() { len } else { buf.len() }
+    let out: Vec<u8> = Vec.with_capacity(n)
+    for i in 0..n { out.push(buf[i]) }
+    try {
+        std.text.from_utf8(out)?
+    } catch {
+        std.Malformed { .. } => fail MixError.DecodeFailed {
+            message: "non-utf8 metadata string from audio decoder",
+        },
+    }
+}
+
+priv fn map_c_error(rc: i32, path: str, err_buf: [u8], err_no: i32) -> MixError {
+    let detail = c_err_string(err_buf)
+    if rc == MIX_ERR_PATH_TRAVERSAL {
+        return MixError.Doc(zonda.doc.DocError.PathTraversal { path: path.clone() })
+    }
+    if rc == MIX_ERR_NO_AUDIO_STREAM {
+        return MixError.NoAudioStream { path: path.clone() }
+    }
+    if rc == MIX_ERR_DECODE_FAILED {
+        return MixError.DecodeFailed { message: detail }
+    }
+    if rc == MIX_ERR_ENCODE_FAILED {
+        return MixError.EncodeFailed { message: detail }
+    }
+    if rc == MIX_ERR_UNSUPPORTED_FORMAT {
+        return MixError.UnsupportedFormat { path: path.clone(), reason: detail }
+    }
+    if rc == MIX_ERR_TIME_OVERFLOW {
+        return MixError.Time(zonda.time.TimeError.Overflow)
+    }
+    if rc == MIX_ERR_TIME_ZERO_DENOM {
+        return MixError.Time(zonda.time.TimeError.ZeroDenominator)
+    }
+    if rc == MIX_ERR_FFMPEG_INIT {
+        return MixError.FfmpegInit { message: detail }
+    }
+    if rc == MIX_ERR_IO {
+        return MixError.Io { path: path.clone(), errno: err_no, detail }
+    }
+    MixError.OpenFailed { path: path.clone(), message: detail }
+}
+
+priv fn validate_path(path: str) fails { MixError } {
+    let res = try zonda.doc.validate_no_traversal_str(path)
+    match res {
+        .Ok(_) => {},
+        .Err(e) => fail MixError.Doc(e),
+    }
+}
+
+/// Probes an audio or A/V container file's best audio stream metadata without mutating disk state.
+pub fn probe_audio(path: str) -> AudioProbe needs { MixFfi } fails { MixError } {
+    validate_path(path)?
+    let pbytes = std.bytes.of_str(path)
+    let fields = alloc_zero_i64s(PF_COUNT)
+    let codec_buf = alloc_zero_bytes(128)
+    let codec_len: u64 = 0
+    let err_buf = alloc_zero_bytes(512)
+    let err_no: i32 = 0
+
+    let rc = MixFfi.probe_audio(
+        pbytes.view_of(),
+        mut fields.items.slice_mut(0, PF_COUNT),
+        mut codec_buf.items.slice_mut(0, 128),
+        mut codec_len,
+        mut err_buf.items.slice_mut(0, 512),
+        mut err_no,
+    )
+    if rc != MIX_OK {
+        fail map_c_error(rc, path, err_buf.view_of(), err_no)
+    }
+
+    let sample_rate_i = fields[PF_SAMPLE_RATE]
+    let channels_i = fields[PF_CHANNELS]
+    if sample_rate_i <= 0 || channels_i <= 0 {
+        fail MixError.UnsupportedFormat {
+            path: path.clone(),
+            reason: "audio stream has zero sample rate or channel count",
+        }
+    }
+
+    let tb_num = fields[PF_TB_NUM]
+    let tb_den = fields[PF_TB_DEN]
+    let stream_dur = fields[PF_STREAM_DURATION]
+    let container_dur = fields[PF_CONTAINER_DURATION]
+    let packet_span = fields[PF_PACKET_SPAN]
+
+    let duration = if stream_dur > 0 && tb_num > 0 && tb_den > 0 {
+        try {
+            zonda.time.Ticks.from_time_base(stream_dur, tb_num, tb_den)?
+        } catch {
+            te => fail MixError.Time(te),
+        }
+    } else if container_dur > 0 {
+        try {
+            zonda.time.Ticks.from_time_base(container_dur, 1i64, AV_TIME_BASE)?
+        } catch {
+            te => fail MixError.Time(te),
+        }
+    } else if packet_span > 0 && tb_num > 0 && tb_den > 0 {
+        try {
+            zonda.time.Ticks.from_time_base(packet_span, tb_num, tb_den)?
+        } catch {
+            te => fail MixError.Time(te),
+        }
+    } else {
+        zonda.time.ZERO
+    }
+
+    let codec_name = bytes_prefix_to_str(codec_buf.view_of(), codec_len)?
+    let bit_rate: u64 = if fields[PF_BIT_RATE] > 0 { fields[PF_BIT_RATE].to_u64() } else { 0u64 }
+
+    AudioProbe {
+        sample_rate: sample_rate_i.to_u32(),
+        channels: channels_i.to_u16(),
+        duration,
+        codec_name,
+        bit_rate,
+    }
+}
+
+/// Decodes and resamples an audio or A/V file's best audio stream into a 48 kHz interleaved
+/// stereo `f32` `StereoPcmBuffer` without mutating the source file on disk.
+pub fn decode_audio_pcm_48k_stereo(path: str) -> StereoPcmBuffer needs { MixFfi } fails { MixError } {
+    decode_audio_window_48k_stereo(path, 0u64, .None)?
+}
+
+/// Decodes and resamples only the half-open `[source_in, source_in + source_duration)` range of
+/// an audio or A/V file's best audio stream into a 48 kHz interleaved stereo `f32`
+/// `StereoPcmBuffer`, seeking near `source_in` so multi-minute files do not decode from `t = 0`.
+pub fn decode_audio_pcm_range_48k_stereo(
+    path: str,
+    source_in: zonda.time.Ticks,
+    source_duration: zonda.time.Ticks,
+) -> StereoPcmBuffer needs { MixFfi } fails { MixError } {
+    if source_in.as_i64() < 0 {
+        fail MixError.Time(zonda.time.TimeError.NegativeDuration { duration: source_in })
+    }
+    if source_duration.as_i64() <= 0 {
+        fail MixError.Time(zonda.time.TimeError.NegativeDuration { duration: source_duration })
+    }
+    let window_start = ticks_to_sample_floor(source_in, TARGET_AUDIO_SAMPLE_RATE)?
+    let end_ticks = try {
+        source_in.checked_add(source_duration)?
+    } catch {
+        te => fail MixError.Time(te),
+    }
+    let window_end = ticks_to_sample_ceil(end_ticks, TARGET_AUDIO_SAMPLE_RATE)?
+    decode_audio_window_48k_stereo(path, window_start, .Some(window_end))?
+}
+
+/// Decodes and resamples only the `[window_start, window_end)` 48 kHz stereo sample frame window
+/// of `path`'s best audio stream (or until EOF when `window_end` is `.None`).
+pub fn decode_audio_window_48k_stereo(
+    path: str,
+    window_start: u64,
+    window_end: Option<u64>,
+) -> StereoPcmBuffer needs { MixFfi } fails { MixError } {
+    validate_path(path)?
+
+    let (has_end, end_val) = match window_end {
+        .Some(e) => (1u32, e),
+        .None => (0u32, 0u64),
+    }
+    if has_end != 0u32 {
+        if end_val < window_start {
+            fail MixError.EncodeFailed {
+                message: "invalid audio decode window [$window_start, $end_val)",
+            }
+        }
+        let window_frames = end_val - window_start
+        if window_frames > MAX_AUDIO_MIX_SAMPLES {
+            fail MixError.DecodeFailed {
+                message: "requested audio window ($window_frames frames) exceeds maximum supported limit ($MAX_AUDIO_MIX_SAMPLES frames)",
+            }
+        }
+    }
+
+    let pbytes = std.bytes.of_str(path)
+    let handle: u64 = 0
+    let sample_count: u64 = 0
+    let err_buf = alloc_zero_bytes(512)
+    let err_no: i32 = 0
+
+    let rc = MixFfi.decode_window_48k_stereo(
+        pbytes.view_of(),
+        window_start,
+        has_end,
+        end_val,
+        mut handle,
+        mut sample_count,
+        mut err_buf.items.slice_mut(0, 512),
+        mut err_no,
+    )
+    if rc != MIX_OK {
+        if handle != 0 {
+            MixFfi.pcm_buf_free(handle)
+        }
+        fail map_c_error(rc, path, err_buf.view_of(), err_no)
+    }
+    defer MixFfi.pcm_buf_free(handle)
+
+    if sample_count == 0 {
+        return StereoPcmBuffer {
+            sample_rate: TARGET_AUDIO_SAMPLE_RATE,
+            samples: [],
+        }
+    }
+
+    let out = alloc_zero_f32s(sample_count)
+    let copied = MixFfi.pcm_buf_copy(handle, mut out.items.slice_mut(0, sample_count))
+    if copied != sample_count {
+        fail MixError.DecodeFailed {
+            message: "audio PCM buffer copy truncated ($copied of $sample_count samples)",
+        }
+    }
+    StereoPcmBuffer {
+        sample_rate: TARGET_AUDIO_SAMPLE_RATE,
+        samples: move out,
+    }
+}
+
+priv fn is_unit_rate(r: zonda.time.Rational) -> bool {
+    r.num() == 1 && r.den() == 1
+}
+
+/// Checks that `src_start * rate_den + k * rate_num` fits in signed 128-bit (`i128::MAX`)
+/// matching Rust's checked `i128` arithmetic, and returns `(abs_idx0, rem)` where
+/// `abs_idx0 = src_start + (k * rate_num) / rate_den` and `rem = (k * rate_num) % rate_den`.
+priv fn rational_sample_position(
+    src_start: u64,
+    k: u64,
+    rate_num: u64,
+    rate_den: u64,
+) -> (u64, u64) fails { MixError } {
+    if rate_den == 0 {
+        fail MixError.Time(zonda.time.TimeError.ZeroDenominator)
+    }
+    let i128_max_hi: u64 = 0x7FFF_FFFF_FFFF_FFFFu64
+    let base = std.u64.mul_wide(src_start, rate_den)
+    if base.hi > i128_max_hi {
+        fail MixError.Time(zonda.time.TimeError.Overflow)
+    }
+    let off = std.u64.mul_wide(k, rate_num)
+    if off.hi > i128_max_hi {
+        fail MixError.Time(zonda.time.TimeError.Overflow)
+    }
+    let sum_lo = base.lo.wrapping_add(off.lo)
+    let carry: u64 = if sum_lo < base.lo { 1u64 } else { 0u64 }
+    let sum_hi = try {
+        base.hi.checked_add(off.hi)?.checked_add(carry)?
+    } catch {
+        std.Overflow { .. } => fail MixError.Time(zonda.time.TimeError.Overflow),
+    }
+    if sum_hi > i128_max_hi {
+        fail MixError.Time(zonda.time.TimeError.Overflow)
+    }
+
+    let (q, rem) = try {
+        std.u64.div_rem_wide(off, rate_den)?
+    } catch {
+        std.DivByZero { .. } => fail MixError.Time(zonda.time.TimeError.ZeroDenominator),
+        std.Overflow { .. } => fail MixError.Time(zonda.time.TimeError.Overflow),
+    }
+    let abs_idx0 = try {
+        src_start.checked_add(q)?
+    } catch {
+        std.Overflow { .. } => fail MixError.Time(zonda.time.TimeError.Overflow),
+    }
+    (abs_idx0, rem)
+}
+
+/// Computes the exact `[window_start, window_end)` 48 kHz source sample frame range required to
+/// mix a clip span onto a timeline of `total_frames_u64` stereo frames (including interpolation
+/// margin for non-unit `playback_rate`).
+pub fn compute_span_source_window(
+    total_frames_u64: u64,
+    timeline_in: zonda.time.Ticks,
+    duration: zonda.time.Ticks,
+    source_in: zonda.time.Ticks,
+    playback_rate: zonda.time.Rational,
+) -> Option<(u64, u64)> fails { MixError } {
+    let dst_start_u64 = ticks_to_sample_floor(timeline_in, TARGET_AUDIO_SAMPLE_RATE)?
+    let clip_end_ticks = try {
+        timeline_in.checked_add(duration)?
+    } catch {
+        te => fail MixError.Time(te),
+    }
+    let raw_dst_end = ticks_to_sample_floor(clip_end_ticks, TARGET_AUDIO_SAMPLE_RATE)?
+    let dst_end_u64 = if raw_dst_end < total_frames_u64 { raw_dst_end } else { total_frames_u64 }
+    if dst_end_u64 <= dst_start_u64 {
+        return .None
+    }
+
+    let span_frames = dst_end_u64 - dst_start_u64
+    let src_start_u64 = ticks_to_sample_floor(source_in, TARGET_AUDIO_SAMPLE_RATE)?
+    let window_end_u64 = if is_unit_rate(playback_rate) {
+        try {
+            src_start_u64.checked_add(span_frames)?
+        } catch {
+            std.Overflow { .. } => fail MixError.Time(zonda.time.TimeError.Overflow),
+        }
+    } else {
+        let rate_num = playback_rate.num().to_u64()
+        let rate_den = playback_rate.den().to_u64()
+        let last_k = span_frames.saturating_sub(1u64)
+        let (max_idx0, _) = rational_sample_position(src_start_u64, last_k, rate_num, rate_den)?
+        // +2 frames ensures `idx0 + 1` is present for linear interpolation at the final output sample.
+        try {
+            max_idx0.checked_add(2u64)?
+        } catch {
+            std.Overflow { .. } => fail MixError.Time(zonda.time.TimeError.Overflow),
+        }
+    }
+    .Some((src_start_u64, window_end_u64))
+}
+
+priv fn read_sanitized_stereo_frame(samples: [f32], idx: u64) -> (f64, f64) {
+    let l: f64 = if idx < samples.len() {
+        let s = samples[idx]
+        if std.f32.is_finite(s) { s.to_f64() } else { 0.0 }
+    } else {
+        0.0
+    }
+    let idx1 = idx.saturating_add(1u64)
+    let r: f64 = if idx1 < samples.len() {
+        let s = samples[idx1]
+        if std.f32.is_finite(s) { s.to_f64() } else { 0.0 }
+    } else {
+        0.0
+    }
+    (l, r)
+}
+
+priv fn accumulate_clip_window(
+    mut acc: [f64],
+    total_frames_u64: u64,
+    pcm: StereoPcmBuffer,
+    window_start_u64: u64,
+    timeline_in: zonda.time.Ticks,
+    duration: zonda.time.Ticks,
+    source_in: zonda.time.Ticks,
+    playback_rate: zonda.time.Rational,
+    gain_f32: f32,
+) fails { MixError } {
+    if gain_f32 == 0.0f32 || pcm.frame_count() == 0 {
+        return
+    }
+    let dst_start_u64 = ticks_to_sample_floor(timeline_in, TARGET_AUDIO_SAMPLE_RATE)?
+    let clip_end_ticks = try {
+        timeline_in.checked_add(duration)?
+    } catch {
+        te => fail MixError.Time(te),
+    }
+    let raw_dst_end = ticks_to_sample_floor(clip_end_ticks, TARGET_AUDIO_SAMPLE_RATE)?
+    let dst_end_u64 = if raw_dst_end < total_frames_u64 { raw_dst_end } else { total_frames_u64 }
+    if dst_end_u64 <= dst_start_u64 {
+        return
+    }
+
+    let src_start_u64 = ticks_to_sample_floor(source_in, TARGET_AUDIO_SAMPLE_RATE)?
+    let src_frames = pcm.frame_count()
+    let gain = gain_f32.to_f64()
+    let span_frames = dst_end_u64 - dst_start_u64
+    let pcm_view = pcm.samples.view_of()
+
+    if is_unit_rate(playback_rate) {
+        let local_start = src_start_u64.saturating_sub(window_start_u64)
+        for k in 0..span_frames {
+            let local_frame = local_start.saturating_add(k)
+            if local_frame >= src_frames {
+                break
+            }
+            let src_idx = local_frame.saturating_mul(2u64)
+            let dst_idx = dst_start_u64.saturating_add(k).saturating_mul(2u64)
+            let (l, r) = read_sanitized_stereo_frame(pcm_view, src_idx)
+            if dst_idx.saturating_add(1u64) < acc.len() {
+                acc[dst_idx] = acc[dst_idx] + l * gain
+                acc[dst_idx + 1] = acc[dst_idx + 1] + r * gain
+            }
+        }
+    } else {
+        let rate_num = playback_rate.num().to_u64()
+        let rate_den = playback_rate.den().to_u64()
+        let rate_den_f64 = rate_den.to_f64()
+        for k in 0..span_frames {
+            let (abs_idx0, rem) = rational_sample_position(src_start_u64, k, rate_num, rate_den)?
+            if abs_idx0 < window_start_u64 {
+                continue
+            }
+            let local_idx0 = abs_idx0 - window_start_u64
+            if local_idx0 >= src_frames {
+                break
+            }
+            let (l0, r0) = read_sanitized_stereo_frame(pcm_view, local_idx0.saturating_mul(2u64))
+            let (l, r) = if rem == 0 || local_idx0.saturating_add(1u64) >= src_frames {
+                (l0, r0)
+            } else {
+                let frac = rem.to_f64() / rate_den_f64
+                let (l1, r1) = read_sanitized_stereo_frame(
+                    pcm_view,
+                    local_idx0.saturating_add(1u64).saturating_mul(2u64),
+                )
+                (l0 + (l1 - l0) * frac, r0 + (r1 - r0) * frac)
+            }
+            let dst_idx = dst_start_u64.saturating_add(k).saturating_mul(2u64)
+            if dst_idx.saturating_add(1u64) < acc.len() {
+                acc[dst_idx] = acc[dst_idx] + l * gain
+                acc[dst_idx + 1] = acc[dst_idx + 1] + r * gain
+            }
+        }
+    }
+}
+
+/// Deterministically mixes multiple 48 kHz stereo PCM clips onto a `[0, duration)` timeline with
+/// exact `zonda.time` integer sample placement, rational playback rate, gain scaling, and safe
+/// soft-knee clipping protection (zero NaN/Inf, strictly bounded to `[-1.0, 1.0]`).
+pub fn mix_pcm_clips(
+    duration: zonda.time.Ticks,
+    clips: [PcmMixClip],
+) -> StereoPcmBuffer fails { MixError } {
+    if duration.as_i64() <= 0 {
+        fail MixError.EncodeFailed {
+            message: "audio mix duration must be strictly positive",
+        }
+    }
+    let total_frames_u64 = ticks_to_sample_ceil(duration, TARGET_AUDIO_SAMPLE_RATE)?
+    if total_frames_u64 > MAX_AUDIO_MIX_SAMPLES {
+        fail MixError.EncodeFailed {
+            message: "audio mix sample count $total_frames_u64 exceeds maximum supported limit ($MAX_AUDIO_MIX_SAMPLES)",
+        }
+    }
+    let total_samples = try {
+        total_frames_u64.checked_mul(TARGET_AUDIO_CHANNELS.to_u64())?
+    } catch {
+        std.Overflow { .. } => fail MixError.EncodeFailed {
+            message: "audio mix buffer length overflow",
+        },
+    }
+
+    // Validate every clip before allocating the accumulation buffer.
+    for clip in clips {
+        if clip.pcm.sample_rate != TARGET_AUDIO_SAMPLE_RATE {
+            fail MixError.EncodeFailed {
+                message: "expected $TARGET_AUDIO_SAMPLE_RATE Hz PCM clip for mixing, got ${clip.pcm.sample_rate} Hz",
+            }
+        }
+        if clip.pcm.samples.len() % TARGET_AUDIO_CHANNELS.to_u64() != 0 {
+            fail MixError.EncodeFailed {
+                message: "stereo PCM clip buffer length must be even",
+            }
+        }
+        if clip.timeline_in.as_i64() < 0 {
+            fail MixError.EncodeFailed {
+                message: "clip timeline_in cannot be negative",
+            }
+        }
+        if clip.duration.as_i64() <= 0 {
+            fail MixError.EncodeFailed {
+                message: "clip duration must be strictly positive",
+            }
+        }
+        if clip.source_in.as_i64() < 0 {
+            fail MixError.EncodeFailed {
+                message: "clip source_in cannot be negative",
+            }
+        }
+        if !clip.playback_rate.is_positive() {
+            fail MixError.EncodeFailed {
+                message: "clip playback_rate must be strictly positive",
+            }
+        }
+        if !std.f32.is_finite(clip.gain) || clip.gain < 0.0f32 {
+            fail MixError.EncodeFailed {
+                message: "clip gain ${clip.gain} must be finite and non-negative",
+            }
+        }
+    }
+
+    let acc = alloc_zero_f64s(total_samples)
+    for clip in clips {
+        accumulate_clip_window(
+            mut acc.items.slice_mut(0, total_samples),
+            total_frames_u64,
+            clip.pcm,
+            0u64,
+            clip.timeline_in,
+            clip.duration,
+            clip.source_in,
+            clip.playback_rate,
+            clip.gain,
+        )?
+    }
+
+    let samples: Vec<f32> = Vec.with_capacity(total_samples)
+    for i in 0..total_samples {
+        samples.push(soft_clip_sample(acc[i]))
+    }
+
+    StereoPcmBuffer {
+        sample_rate: TARGET_AUDIO_SAMPLE_RATE,
+        samples: move samples,
+    }
+}
+
+@derive(Copy, Eq, Show)
+priv enum SourceAudioProbeStatus {
+    HasAudio
+    NoAudioStream
+    OptionalDecodeFailed
+}
+
+/// Decodes, resamples, and mixes every active audio span in an `EvaluatedAudioPlan` (including
+/// explicit `AudioTrack` clips and optional video-attached audio) into 48 kHz stereo PCM.
+///
+/// Each span decodes only its required `[source_in, source_in + duration * playback_rate)` window
+/// (seeking into the source media) and is mixed and dropped immediately so peak memory stays
+/// bounded to one span window plus the output accumulator and excerpts from long sources succeed.
+///
+/// Returns `.None` when the composition defines no explicit `AudioTrack`s AND none of its
+/// visible video clips contain an audio stream (preserving video-only MP4 export).
+pub fn mix_audio_plan(
+    project_dir: str,
+    project: zonda.doc.Project,
+    plan: zonda.doc.EvaluatedAudioPlan,
+) -> Option<StereoPcmBuffer> needs { MixFfi, std.sys.Fs } fails { MixError } {
+    validate_path(project_dir)?
+    let valid_res = try project.validate()
+    match valid_res {
+        .Ok(_) => {},
+        .Err(e) => fail MixError.Doc(e),
+    }
+
+    if plan.duration.as_i64() <= 0 {
+        fail MixError.EncodeFailed {
+            message: "audio mix duration must be strictly positive",
+        }
+    }
+    let total_frames_u64 = ticks_to_sample_ceil(plan.duration, TARGET_AUDIO_SAMPLE_RATE)?
+    if total_frames_u64 > MAX_AUDIO_MIX_SAMPLES {
+        if !plan.has_explicit_audio_tracks {
+            // Preserve video-only MP4 export for >10 min timelines that define no explicit AudioTracks.
+            return .None
+        }
+        fail MixError.EncodeFailed {
+            message: "audio mix sample count $total_frames_u64 exceeds maximum supported limit ($MAX_AUDIO_MIX_SAMPLES)",
+        }
+    }
+    let total_samples = try {
+        total_frames_u64.checked_mul(TARGET_AUDIO_CHANNELS.to_u64())?
+    } catch {
+        std.Overflow { .. } => fail MixError.EncodeFailed {
+            message: "audio mix buffer length overflow",
+        },
+    }
+
+    let source_status: Map<str, SourceAudioProbeStatus> = Map.new()
+    let has_acc = plan.has_explicit_audio_tracks
+    let acc: Vec<f64> = if has_acc { alloc_zero_f64s(total_samples) } else { [] }
+
+    for span in plan.spans {
+        if !std.f32.is_finite(span.effective_gain) || span.effective_gain < 0.0f32 {
+            fail MixError.EncodeFailed {
+                message: "clip gain ${span.effective_gain} must be finite and non-negative",
+            }
+        }
+        let .Some(media) = project.media.get_view(span.media_id) else {
+            fail MixError.Doc(zonda.doc.DocError.MissingReference {
+                kind: "smart_media",
+                id: span.media_id.clone(),
+            })
+        }
+        let canon_res = try zonda.doc.resolve_smart_media_path(project_dir, media)
+        let canonical_source = match canon_res {
+            .Ok(p) => p,
+            .Err(e) => fail MixError.Doc(e),
+        }
+
+        let cached = source_status.get_view(canonical_source)
+        match cached {
+            .Some(.NoAudioStream) => {
+                if !span.optional_video_audio {
+                    fail MixError.NoAudioStream { path: canonical_source }
+                }
+                continue
+            },
+            .Some(.OptionalDecodeFailed) => {
+                if span.optional_video_audio {
+                    continue
+                }
+            },
+            .Some(.HasAudio) | .None => {},
+        }
+
+        let maybe_win = compute_span_source_window(
+            total_frames_u64,
+            span.timeline_in,
+            span.duration,
+            span.source_in,
+            span.playback_rate,
+        )?
+        let .Some((window_start, window_end)) = maybe_win else {
+            if !span.optional_video_audio {
+                let already_has = match source_status.get_view(canonical_source) {
+                    .Some(.HasAudio) => true,
+                    _ => false,
+                }
+                if !already_has {
+                    let _ = probe_audio(canonical_source)?
+                    source_status.insert(canonical_source.clone(), SourceAudioProbeStatus.HasAudio)
+                }
+            }
+            continue
+        }
+
+        if span.effective_gain == 0.0f32 {
+            if !span.optional_video_audio {
+                let already_has = match source_status.get_view(canonical_source) {
+                    .Some(.HasAudio) => true,
+                    _ => false,
+                }
+                if !already_has {
+                    let _ = probe_audio(canonical_source)?
+                    source_status.insert(canonical_source.clone(), SourceAudioProbeStatus.HasAudio)
+                }
+            }
+            continue
+        }
+
+        let dec_res = try decode_audio_window_48k_stereo(
+            canonical_source,
+            window_start,
+            .Some(window_end),
+        )
+        match dec_res {
+            .Ok(window_pcm) => {
+                source_status.insert(canonical_source.clone(), SourceAudioProbeStatus.HasAudio)
+                if !has_acc {
+                    acc = alloc_zero_f64s(total_samples)
+                    has_acc = true
+                }
+                accumulate_clip_window(
+                    mut acc.items.slice_mut(0, total_samples),
+                    total_frames_u64,
+                    window_pcm,
+                    window_start,
+                    span.timeline_in,
+                    span.duration,
+                    span.source_in,
+                    span.playback_rate,
+                    span.effective_gain,
+                )?
+            },
+            .Err(err) => {
+                match err {
+                    .NoAudioStream { .. } => {
+                        if span.optional_video_audio {
+                            source_status.insert(
+                                canonical_source.clone(),
+                                SourceAudioProbeStatus.NoAudioStream,
+                            )
+                        } else {
+                            fail err
+                        }
+                    },
+                    .OpenFailed { .. } | .DecodeFailed { .. } | .UnsupportedFormat { .. } => {
+                        if span.optional_video_audio {
+                            source_status.insert(
+                                canonical_source.clone(),
+                                SourceAudioProbeStatus.OptionalDecodeFailed,
+                            )
+                        } else {
+                            fail err
+                        }
+                    },
+                    _ => fail err,
+                }
+            },
+        }
+    }
+
+    if !has_acc {
+        return .None
+    }
+
+    let samples: Vec<f32> = Vec.with_capacity(total_samples)
+    for i in 0..total_samples {
+        samples.push(soft_clip_sample(acc[i]))
+    }
+
+    .Some(StereoPcmBuffer {
+        sample_rate: TARGET_AUDIO_SAMPLE_RATE,
+        samples: move samples,
+    })
+}

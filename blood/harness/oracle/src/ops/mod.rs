@@ -3,6 +3,7 @@
 //! of that file. This one holds what they share.
 
 mod acp;
+mod bus_variables;
 mod caption_styles;
 mod chats;
 mod doc;
@@ -15,10 +16,13 @@ mod doc_media;
 mod doc_variables;
 mod engine;
 mod i18n;
+mod presets;
 mod proto;
 mod proto_layout;
 mod snapshots;
 mod time;
+mod tool;
+mod whisper;
 
 use std::error::Error;
 use std::fmt::Debug;
@@ -33,6 +37,7 @@ type Table = &'static [(&'static str, Op)];
 
 const TABLES: &[Table] = &[
     acp::OPS,
+    bus_variables::OPS,
     caption_styles::OPS,
     chats::OPS,
     doc::OPS,
@@ -45,10 +50,13 @@ const TABLES: &[Table] = &[
     doc_variables::OPS,
     engine::OPS,
     i18n::OPS,
+    presets::OPS,
     proto::OPS,
     proto_layout::OPS,
     snapshots::OPS,
     time::OPS,
+    tool::OPS,
+    whisper::OPS,
     FILES,
 ];
 
