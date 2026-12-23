@@ -225,7 +225,9 @@ test "only a tool that runs here is ours" {
         let loopback = zonda.tools.HttpEndpointPolicy.allow_loopback_for_tests()
         assert find_media_tool("test.http", config, project, zonda.tools.HttpEndpointPolicy.strict()) is .None
         assert find_media_tool("test.http", config, project, loopback) is .Some(_)
-        assert plan_media_call(MEDIA_START_PATH, std.bytes.of_str("{\"project_dir\":\"${project}\",\"tool_id\":\"test.http\"${named}}"), folders, .None, loopback) is .Pass_on
+        let start_http = std.bytes.of_str("{\"project_dir\":\"${project}\",\"tool_id\":\"test.http\"${named}}")
+        assert plan_media_call(MEDIA_START_PATH, start_http, folders, .None, loopback) is .Start(MediaJobSpec { policy, .. }) && policy.allows_loopback_for_tests()
+        assert plan_media_call(MEDIA_START_PATH, start_http, folders, .None, zonda.tools.HttpEndpointPolicy.strict()) is .Pass_on
         folders.remember(project, config)
         assert plan_start(project, "test.image", "", folders) is .Start(_)
         assert plan_media_call(MEDIA_LIST_PATH, std.bytes.of_str("{\"project_dir\":\"${project}/../p\"}"), folders, .None, zonda.tools.HttpEndpointPolicy.strict()) is .Pass_on
@@ -252,7 +254,7 @@ const DRAW: str = "import os,struct,sys,zlib\nc=lambda t,d: struct.pack('>I',len
 struct Tried { outcome: JobOutcome, asked: str, project: str, assets: u64, left: u64 }
 
 /// Runs `script` as a job of a new project, against a stand-in that answers `status` and `body`.
-fn try_job(root: str, name: str, script: str, status: str, body: str, secret: str = JOB_SECRET) -> Tried needs { std.sys.Clock, std.sys.Env, std.sys.Fs, std.sys.Net, std.sys.Poll, std.sys.Process, std.sys.Random, std.tasks.Tasks, media_import.MediaImportFfi } fails { std.sys.IoError, zonda.doc.DocError, zonda.secrets.SecretError } {
+fn try_job(root: str, name: str, script: str, status: str, body: str, secret: str = JOB_SECRET) -> Tried needs { std.sys.Clock, std.sys.Env, std.sys.Fs, std.sys.Net, std.sys.Poll, std.sys.Process, std.sys.Random, std.tasks.Tasks, media_import.MediaImportFfi, zonda.https_client.HttpsFfi } fails { std.sys.IoError, zonda.doc.DocError, zonda.secrets.SecretError } {
     let project = job_project(root, name)?
     let config = std.path.join(root, "${name}-config")
     std.sys.Fs.create_dir_mode(config, 0o700u32)?
@@ -261,7 +263,12 @@ fn try_job(root: str, name: str, script: str, status: str, body: str, secret: st
     let _ = secrets.save_atomic(config)?
     let program = std.path.join(root, "${name}.py")
     put_text(program, script)?
-    let spec = MediaJobSpec { project_dir: project.clone(), config_dir: config, tool: job_tool(.ImageGen, PYTHON, [program, "{output_path}"]), params: text_params([("prompt", "a ${JOB_SECRET}")]) }
+    try_spec(MediaJobSpec { project_dir: project, config_dir: config, tool: job_tool(.ImageGen, PYTHON, [program, "{output_path}"]), params: text_params([("prompt", "a ${JOB_SECRET}")]) }, status, body, || false)?
+}
+
+/// Runs the job `spec`, against a stand-in as in [[try_job]].
+fn try_spec(spec: MediaJobSpec, status: str, body: str, stopped: || -> bool) -> Tried needs { std.sys.Clock, std.sys.Env, std.sys.Fs, std.sys.Net, std.sys.Poll, std.sys.Process, std.sys.Random, std.tasks.Tasks, media_import.MediaImportFfi, zonda.https_client.HttpsFfi } fails { std.sys.IoError } {
+    let project = spec.project_dir.clone()
     let lock = std.sync.Channel.new<()>(1)
     defer { std.sync.Channel.release(move lock) }
     let _ = lock.send(())
@@ -271,7 +278,7 @@ fn try_job(root: str, name: str, script: str, status: str, body: str, secret: st
     let expects = status != ""
     let (outcome, asked) = scope {
         let server = fork { if expects { stand_in(listener, status, body) } else { "" } }
-        let outcome = run_media_job(spec, RustDaemon { port, token: std.text.repeat("ab", 32) }, lock, || false, |_v: f32| ())
+        let outcome = run_media_job(spec, RustDaemon { port, token: std.text.repeat("ab", 32) }, lock, stopped, |_v: f32| ())
         (outcome, std.tasks.Task.join_ok(move server))
     }
     let assets = count_files(std.path.join(project, "assets"))
@@ -285,7 +292,7 @@ fn count_files(dir: str) -> u64 needs { std.sys.Fs } {
 }
 
 test "a finished job is an asset of its project, and its record tells no secret" {
-    provide { std.sys.Host, std.tasks.PoolTasks, media_import.MediaImportFfi } {
+    provide { std.sys.Host, std.tasks.PoolTasks, media_import.MediaImportFfi, zonda.https_client.HttpsFfi } {
         let td = std.test.TempDir.with_prefix("zondad_job_good_")?
         defer std.test.TempDir.close_quiet(move td)
         let t = try_job(td.path(), "good", DRAW, "200 OK", "{\"revision\":7}")?
@@ -299,7 +306,7 @@ test "a finished job is an asset of its project, and its record tells no secret"
 }
 
 test "a refused change leaves no file, and a lost answer leaves the asset" {
-    provide { std.sys.Host, std.tasks.PoolTasks, media_import.MediaImportFfi } {
+    provide { std.sys.Host, std.tasks.PoolTasks, media_import.MediaImportFfi, zonda.https_client.HttpsFfi } {
         let td = std.test.TempDir.with_prefix("zondad_job_refused_")?
         defer std.test.TempDir.close_quiet(move td)
         let refused = try_job(td.path(), "refused", DRAW, "409 Conflict", "{\"error\":\"no: ${JOB_SECRET}\"}")?
@@ -313,7 +320,7 @@ test "a refused change leaves no file, and a lost answer leaves the asset" {
 }
 
 test "a program that misbehaves changes nothing, leaves nothing and tells nothing" {
-    provide { std.sys.Host, std.tasks.PoolTasks, media_import.MediaImportFfi } {
+    provide { std.sys.Host, std.tasks.PoolTasks, media_import.MediaImportFfi, zonda.https_client.HttpsFfi } {
         let td = std.test.TempDir.with_prefix("zondad_job_bad_")?
         defer std.test.TempDir.close_quiet(move td)
         put_text(std.path.join(td.path(), "target"), "private")?
