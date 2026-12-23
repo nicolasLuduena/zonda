@@ -1,0 +1,158 @@
+// Bounded RFC 4648 Base64 decoder and encoder, matching `decode_base64_bounded` in
+// `crates/zondad/src/media_job.rs` (L5516-5591) and `encode_base64_standard` in
+// `crates/zondad/src/mcp.rs`.
+namespace zonda.https_client
+
+/// Decodes a standard Base64 string (optionally prefixed with a `data:...;base64,` URI header
+/// and optionally containing ASCII whitespace) into at most `max_bytes` raw bytes.
+///
+/// Rejects oversized payloads upfront before allocating large buffers, as well as invalid
+/// lengths, non-standard characters, and malformed `=` padding.
+pub fn decode_base64_bounded(input: str, max_bytes: u64) -> Vec<u8> fails { HttpsError } {
+    let stripped = strip_data_uri_base64_prefix(input)
+    let compact: Vec<u8> = []
+    for i in 0..stripped.len() {
+        let b = stripped.byte(i)
+        if !is_rust_ascii_whitespace(b) {
+            compact.push(b)
+        }
+    }
+
+    if compact.is_empty() || (compact.len() % 4) != 0 {
+        fail .InvalidRequest { reason: "invalid base64 payload in provider result" }
+    }
+
+    let estimated_max = (compact.len() / 4).saturating_mul(3)
+    if estimated_max.saturating_sub(2) > max_bytes {
+        fail .PayloadTooLarge { actual: estimated_max, max: max_bytes }
+    }
+
+    let cap = if estimated_max < max_bytes { estimated_max } else { max_bytes }
+    let out: Vec<u8> = Vec.with_capacity(cap)
+
+    let total = compact.len()
+    let i: u64 = 0
+    while i < total {
+        let is_last = (i + 4) == total
+        let c0 = compact[i]
+        let c1 = compact[i + 1]
+        let c2 = compact[i + 2]
+        let c3 = compact[i + 3]
+
+        let v0 = b64_val(c0)?
+        let v1 = b64_val(c1)?
+        let b0 = (v0 << 2u8) | (v1 >> 4u8)
+        push_bounded_byte(mut out, b0, max_bytes)?
+
+        if c2 == '=' {
+            if !is_last || c3 != '=' {
+                fail .InvalidRequest { reason: "invalid base64 padding" }
+            }
+            break
+        }
+
+        let v2 = b64_val(c2)?
+        let b1 = (v1 << 4u8) | (v2 >> 2u8)
+        push_bounded_byte(mut out, b1, max_bytes)?
+
+        if c3 == '=' {
+            if !is_last {
+                fail .InvalidRequest { reason: "invalid base64 padding" }
+            }
+            break
+        }
+
+        let v3 = b64_val(c3)?
+        let b2 = (v2 << 6u8) | v3
+        push_bounded_byte(mut out, b2, max_bytes)?
+
+        i += 4
+    }
+
+    out
+}
+
+/// Encodes raw bytes using standard RFC 4648 Base64 with `=` padding.
+pub fn encode_base64_standard(bytes: [u8]) -> str {
+    let n = bytes.len()
+    if n == 0 {
+        return ""
+    }
+    let out_len = ((n + 2) / 3) * 4
+    let buf = std.bytes.Bytes.with_capacity(out_len)
+    let i: u64 = 0
+    while i < n {
+        let b0 = bytes[i]
+        let has_b1 = i + 1 < n
+        let has_b2 = i + 2 < n
+        let b1: u8 = if has_b1 { bytes[i + 1] } else { 0u8 }
+        let b2: u8 = if has_b2 { bytes[i + 2] } else { 0u8 }
+
+        let c0 = b0 >> 2u8
+        let c1 = ((b0 & 0x03u8) << 4u8) | (b1 >> 4u8)
+        let c2 = ((b1 & 0x0Fu8) << 2u8) | (b2 >> 6u8)
+        let c3 = b2 & 0x3Fu8
+
+        buf.push_byte(b64_char(c0))
+        buf.push_byte(b64_char(c1))
+        buf.push_byte(if has_b1 { b64_char(c2) } else { '=' })
+        buf.push_byte(if has_b2 { b64_char(c3) } else { '=' })
+
+        i += 3
+    }
+    try { buf.to_str()? } catch { std.Malformed { .. } => "\u{FFFD}" }
+}
+
+priv fn strip_data_uri_base64_prefix(input: str) -> str {
+    let found: Option<u64> = try {
+        .Some(input.find(";base64,")?)
+    } catch {
+        std.NotFound => .None,
+    }
+    match found {
+        .Some(idx) => "${input[idx + 8..input.len()]}",
+        .None => input.clone(),
+    }
+}
+
+/// Exact Rust `u8::is_ascii_whitespace`: HT (0x09), LF (0x0A), FF (0x0C), CR (0x0D), SP (0x20).
+priv fn is_rust_ascii_whitespace(b: u8) -> bool {
+    b == 0x20u8 || b == 0x09u8 || b == 0x0Au8 || b == 0x0Cu8 || b == 0x0Du8
+}
+
+priv fn b64_val(b: u8) -> u8 fails { HttpsError } {
+    if b >= 'A' && b <= 'Z' {
+        b - 'A'
+    } else if b >= 'a' && b <= 'z' {
+        (b - 'a') + 26u8
+    } else if b >= '0' && b <= '9' {
+        (b - '0') + 52u8
+    } else if b == '+' {
+        62u8
+    } else if b == '/' {
+        63u8
+    } else {
+        fail .InvalidRequest { reason: "invalid base64 character" }
+    }
+}
+
+priv fn b64_char(v: u8) -> u8 {
+    if v < 26u8 {
+        'A' + v
+    } else if v < 52u8 {
+        'a' + (v - 26u8)
+    } else if v < 62u8 {
+        '0' + (v - 52u8)
+    } else if v == 62u8 {
+        '+'
+    } else {
+        '/'
+    }
+}
+
+priv fn push_bounded_byte(mut out: Vec<u8>, byte: u8, max_bytes: u64) fails { HttpsError } {
+    if out.len() >= max_bytes {
+        fail .PayloadTooLarge { actual: out.len().saturating_add(1), max: max_bytes }
+    }
+    out.push(byte)
+}

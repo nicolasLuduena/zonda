@@ -1,0 +1,157 @@
+// Ported from `crates/zonda-plugin/tests/acceptance_starter_skills.rs`.
+namespace zonda.skills
+
+test "finds the built-in starter skills in English and Spanish with their source" {
+    provide { std.sys.Host } {
+        let found = SkillRegistry.discover(.None, .None)?
+        assert found.warnings().is_empty()
+        assert found.skills().len() == 5
+        assert found.active_skills().len() == 5
+        for id in builtin_starter_skill_ids() {
+            let .Some(resolved) = found.skill(id) else { fail std.Malformed { at: 0 } }
+            assert resolved.source == SkillSource.Builtin
+            assert resolved.enabled
+            assert resolved.path is .None
+            assert !resolved.disabled_by_global
+            assert resolved.disabled_by_project is .None
+            assert !trim(resolved.skill.name).is_empty()
+            assert !trim(resolved.skill.body).is_empty()
+            let json = std.json.encode(resolved)
+            assert json.contains("\"source\":\"builtin\"")
+            assert json.contains("\"enabled\":true")
+
+            let en = resolved.skill.for_locale("en")
+            let es = resolved.skill.for_locale("es")
+            let es_ar = resolved.skill.for_locale("es-AR")
+            let fallback = resolved.skill.for_locale("fr-FR")
+            assert en.locale == "en"
+            assert es.locale == "es"
+            assert es_ar.locale == "es"
+            assert fallback.locale == "en"
+            assert !trim(en.body).is_empty()
+            assert !trim(es.body).is_empty()
+            assert en.body != es.body
+            assert es.body == es_ar.body
+            assert en.body == fallback.body
+        }
+        for id in [SKILL_ID_HOOK_WRITER, SKILL_ID_REPURPOSER, SKILL_ID_AD_VARIANT_MATRIX, SKILL_ID_VISUAL_BRAND_QA, SKILL_ID_DESIGN_CHEAT_SHEET] {
+            assert found.skill(id) is .Some(_)
+        }
+    }
+}
+
+test "a project's skill wins over the user's, which wins over a built-in one" {
+    provide { std.sys.Host } {
+        let tmp = std.test.TempDir.new_in("/tmp", "zonda-skills-precedence")?
+        defer std.test.TempDir.close_quiet(move tmp)
+        let cfg = "${tmp.path()}/global-config"
+        let project_dir = "${tmp.path()}/my-project"
+        test_put("$cfg/$SKILLS_DIR_NAME/hook-writer.md", "---\nid: hook-writer\nname: Global Hook Writer\ndescription: Global user hook templates\nversion: 1.0.0\ntags: [hooks, global]\n---\n\n# Global Hook Writer\n\nAlways open with a 5-word curiosity gap.\n")?
+        test_put("$cfg/$SKILLS_DIR_NAME/global-cta.md", "# Global CTA Helper\n\nWrite crisp calls to action.\n")?
+
+        // The project's folder isn't there yet.
+        let global = test_discover(cfg, project_dir)?
+        assert global.warnings().is_empty()
+        let hook = global.skill(SKILL_ID_HOOK_WRITER)
+        assert hook is .Some(s) && s.source == SkillSource.Global && s.skill.name == "Global Hook Writer"
+        assert hook is .Some(s) && s.skill.body.contains("5-word curiosity gap")
+        // One file replaces every language of the built-in skill.
+        assert hook is .Some(s) && s.skill.for_locale("es").body.contains("5-word curiosity gap")
+        assert hook is .Some(s) && std.json.encode(s).contains("\"source\":\"global\"")
+        let cta = global.skill("global-cta")
+        assert cta is .Some(s) && s.source == SkillSource.Global && s.skill.name == "Global CTA Helper"
+        assert global.skill(SKILL_ID_REPURPOSER) is .Some(s) && s.source == SkillSource.Builtin
+
+        let project_skills = "$project_dir/$PLUGINS_DIR_NAME/$SKILLS_DIR_NAME"
+        test_put("$project_skills/hook-writer.md", "---\nid: hook-writer\nname: Project Hook Writer\ndescription: Campaign-specific hooks\nversion: 2.0.0\n---\n\n# Project Hook Writer\n\nLead with customer proof from our Q4 launch.\n")?
+        test_put("$project_skills/launch-qa.md", "---\nid: launch-qa\nname: Launch QA\n---\n\nCheck Q4 pricing table.\n")?
+        let merged = test_discover(cfg, project_dir)?
+        assert merged.warnings().is_empty()
+        let own = merged.skill(SKILL_ID_HOOK_WRITER)
+        assert own is .Some(s) && s.source == SkillSource.Project && s.skill.name == "Project Hook Writer"
+        assert own is .Some(s) && s.skill.body.contains("Q4 launch")
+        assert own is .Some(s) && std.json.encode(s).contains("\"source\":\"project\"")
+        assert merged.skill("global-cta") is .Some(s) && s.source == SkillSource.Global
+        assert merged.skill("launch-qa") is .Some(s) && s.source == SkillSource.Project
+        assert merged.skill(SKILL_ID_VISUAL_BRAND_QA) is .Some(s) && s.source == SkillSource.Builtin
+    }
+}
+
+test "what the user and the project have saved decides which skills are on" {
+    provide { std.sys.Host } {
+        let tmp = std.test.TempDir.new_in("/tmp", "zonda-skills-toggles")?
+        defer std.test.TempDir.close_quiet(move tmp)
+        let cfg = "${tmp.path()}/config"
+        let project = zonda.doc.Project.new("Campaign", "2026-12-15T00:00:00Z")?
+        let project_dir = test_project("${tmp.path()}/campaign", project)?
+
+        let state = GlobalSkillsState.empty()
+        state.set_enabled(SKILL_ID_HOOK_WRITER, false)?
+        state.set_enabled(SKILL_ID_REPURPOSER, false)?
+        assert state.save(cfg)?.ends_with("/$SKILLS_STATE_FILE_NAME")
+        assert GlobalSkillsState.load(cfg)? == state
+
+        let by_user = test_discover(cfg, project_dir)?
+        for id in [SKILL_ID_HOOK_WRITER, SKILL_ID_REPURPOSER] {
+            assert by_user.skill(id) is .Some(s) && !s.enabled
+            assert by_user.active_skill(id) is .None
+        }
+        for id in [SKILL_ID_AD_VARIANT_MATRIX, SKILL_ID_VISUAL_BRAND_QA, SKILL_ID_DESIGN_CHEAT_SHEET] {
+            assert by_user.active_skill(id) is .Some(_)
+        }
+        assert by_user.active_skills().len() == 3
+
+        // The project turns one more off, and one of those back on, without touching the user's file.
+        let disable = build_set_project_skill_enabled_transaction(project, SkillToggle { skill_id: SKILL_ID_VISUAL_BRAND_QA, enabled: false })?
+        disable.validate()?
+        assert test_apply_ext(mut project, disable)
+        let enable = build_set_project_skill_enabled_transaction(project, SkillToggle { skill_id: SKILL_ID_REPURPOSER, enabled: true, global_disabled: true })?
+        enable.validate()?
+        assert test_apply_ext(mut project, enable)
+        let ext = read_project_skills_ext(project)?
+        assert ext is .Some(e) && e.disabled.contains(SKILL_ID_VISUAL_BRAND_QA) && e.enabled.contains(SKILL_ID_REPURPOSER)
+        let _ = zonda.doc.save_project_dir(project_dir, project)?
+
+        let both = test_discover(cfg, project_dir)?
+        assert both.skill(SKILL_ID_HOOK_WRITER) is .Some(s) && !s.enabled
+        assert both.skill(SKILL_ID_REPURPOSER) is .Some(s) && s.enabled
+        assert both.skill(SKILL_ID_VISUAL_BRAND_QA) is .Some(s) && !s.enabled
+        assert both.skill(SKILL_ID_AD_VARIANT_MATRIX) is .Some(s) && s.enabled
+        assert [s.skill.id.clone() for s in both.active_skills()] == [SKILL_ID_AD_VARIANT_MATRIX, SKILL_ID_DESIGN_CHEAT_SHEET, SKILL_ID_REPURPOSER]
+    }
+}
+
+test "oversized, malformed and path-traversing skills give warnings and spare the others" {
+    provide { std.sys.Host } {
+        let tmp = std.test.TempDir.new_in("/tmp", "zonda-skills-hostile")?
+        defer std.test.TempDir.close_quiet(move tmp)
+        let project_dir = "${tmp.path()}/hostile-project"
+        let skills = "$project_dir/$PLUGINS_DIR_NAME/$SKILLS_DIR_NAME"
+
+        let oversized = "# Huge Skill\n\n${"a".repeat(DEFAULT_MAX_SKILL_BYTES + 2048)}"
+        test_put("$skills/01-oversized.md", oversized)?
+        let direct = try MarkdownSkill.parse_bytes(oversized, .Some("oversized"), DEFAULT_MAX_SKILL_BYTES)
+        assert direct is .Err(.SkillTooLarge { .. })
+        test_put("$skills/02-unclosed.md", "---\nid: broken\nname: Broken\n# Never closed")?
+        let bad_utf8: Vec<u8> = [0xff, 0xfe, 0x00, 0x80]
+        std.sys.Fs.write("$skills/03-bad-utf8.md", bad_utf8)?
+        test_put("$skills/04-traversal-id.md", "---\nid: ../escape-skill\nname: Bad Skill\n---\n\nBody.\n")?
+        test_put("${tmp.path()}/outside-secret.md", "---\nid: escaped-skill\nname: Escaped\n---\n\nShould never load.\n")?
+        std.sys.Fs.symlink("${tmp.path()}/outside-secret.md", "$skills/05-symlink-escape.md")?
+        test_put("$skills/06-good-sibling.md", "---\nid: good-sibling\nname: Good Sibling\n---\n\nKeep copy concise.\n")?
+
+        let found = SkillRegistry.discover_with_limits(.None, .Some(project_dir), SkillLimits {})?
+        assert found.skill("good-sibling") is .Some(_)
+        assert found.skill("escaped-skill") is .None
+        assert found.skill("../escape-skill") is .None
+        assert found.skill(SKILL_ID_HOOK_WRITER) is .Some(_)
+        // Stricter than Rust's test: exactly one warning for each bad file, in the order of the names.
+        assert test_codes(found) == [
+            SkillWarningCode.SkillTooLarge,
+            SkillWarningCode.MalformedSkill,
+            SkillWarningCode.MalformedSkill,
+            SkillWarningCode.InvalidSkill,
+            SkillWarningCode.PathTraversal,
+        ]
+    }
+}

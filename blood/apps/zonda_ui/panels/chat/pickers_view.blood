@@ -1,0 +1,637 @@
+/// Transient overlay state, model/effort/mode pickers, elevated-autonomy detection,
+/// and the attach-files / project-assets popover for the ACP Chat composer (U9b).
+/// Ported from `crates/zonda-ui/src/chat_view.rs` (`3b04b1d`).
+namespace zonda_ui.panels.chat
+
+/// Which floating picker or popover is currently open in the composer (at most one).
+@derive(Copy, Eq, Show)
+pub enum OpenComposerOverlay {
+    None
+    ModelPicker
+    EffortPicker
+    ModePicker
+    AttachPopover
+}
+
+/// Transient open/search state for the chat composer's pickers and attach popover.
+@derive(Eq)
+pub struct ChatComposerUiState {
+    pub open_overlay: OpenComposerOverlay = .None
+    pub overlay_anchor: Option<ui.Rect> = .None
+    pub attach_search: str = ""
+}
+
+pub fn ChatComposerUiState.has_open_popover(ui_st: ChatComposerUiState) -> bool {
+    !(ui_st.open_overlay is .None)
+}
+
+pub fn ChatComposerUiState.close_all(mut ui_st: ChatComposerUiState) {
+    ui_st.open_overlay = .None
+    ui_st.overlay_anchor = .None
+    ui_st.attach_search = ""
+}
+
+pub fn ChatComposerUiState.close_attach_popover(mut ui_st: ChatComposerUiState) {
+    if ui_st.open_overlay == .AttachPopover {
+        ui_st.open_overlay = .None
+        ui_st.overlay_anchor = .None
+    }
+    ui_st.attach_search = ""
+}
+
+/// Lowercases ASCII letters for case-insensitive matching (`is_elevated_autonomy_mode` and search).
+priv fn lower_ascii_text(s: str) -> str {
+    std.text.ascii_lower_str(s)
+}
+
+/// Returns `true` when an ACP mode value or display name represents elevated autonomy
+/// (matching `is_elevated_autonomy_mode` in `crates/zonda-ui/src/chat_view.rs:648-654`).
+pub fn is_elevated_autonomy_mode(value: str, name: str) -> bool {
+    let val_l = lower_ascii_text(value)
+    let name_l = lower_ascii_text(name)
+    for needle in ["auto", "bypass", "yolo", "full", "trust"] {
+        if val_l.contains(needle) || name_l.contains(needle) {
+            return true
+        }
+    }
+    false
+}
+
+/// Shared Direction C quiet composer trigger button anchored via `kit.button_anchored`
+/// so floating `kit.popover` overlays anchor directly above their trigger without shifting layout.
+@inline
+priv fn composer_anchored_trigger(
+    mut v: ui.View<Msg>,
+    key: str,
+    label: str,
+    tooltip: str,
+    elevated: bool,
+    t: kit.Theme,
+    move fallback_msg: Msg,
+    on_press: |ui.Rect| -> Msg,
+    max_label_w: f32 = 0.0,
+) {
+    let font = kit.sans(kit.TYPE_UI_PT, ui.FACE_REGULAR)
+    let shown = if max_label_w > 0.0 { zonda_ui.cut(mut v, label, font, max_label_w) } else { label.clone() }
+    let kind: kit.ButtonKind = if elevated { .Selected } else { .Quiet }
+    kit.button_anchored(
+        mut v,
+        key,
+        shown,
+        kit.ButtonSpec { kind, size: .Md, tooltip: tooltip.clone(), aria_label: label.clone() },
+        t,
+        move fallback_msg,
+        |rect| on_press(rect),
+    )
+    probe.note(mut v, .Description, tooltip)
+}
+
+priv fn option_current_name(option: zonda.acp.SessionConfigOption) -> str {
+    for choice in option.options {
+        if choice.value == option.current_value {
+            return choice.name.clone()
+        }
+    }
+    option.current_value.clone()
+}
+
+/// Computes the display string for the model picker trigger button.
+priv fn model_picker_display(desk: zonda_ui.Desk, option: zonda.acp.SessionConfigOption) -> str {
+    "${desk.say("chat-model-label")}: ${option_current_name(option)}"
+}
+
+/// Computes the display string for the effort picker trigger button.
+priv fn effort_picker_display(desk: zonda_ui.Desk, option: zonda.acp.SessionConfigOption) -> str {
+    "${desk.say("chat-effort-label")}: ${option_current_name(option)}"
+}
+
+/// Computes `(display, elevated)` for the mode picker trigger button.
+priv fn mode_picker_display(
+    desk: zonda_ui.Desk,
+    mode_option: Option<zonda.acp.SessionConfigOption>,
+    fallback_policy: zonda.acp.FallbackPermissionPolicy,
+) -> (str, bool) {
+    let label_key = desk.say("chat-mode-label")
+    match mode_option {
+        .Some(option) => {
+            let current_name = option_current_name(option)
+            let elevated = is_elevated_autonomy_mode(option.current_value, current_name)
+            ("$label_key: $current_name", elevated)
+        }
+        .None => {
+            let name = desk.say(match fallback_policy {
+                .Ask => "chat-mode-fallback-ask",
+                .AutoApprove => "chat-mode-fallback-auto-approve",
+            })
+            ("$label_key: $name", fallback_policy == .AutoApprove)
+        }
+    }
+}
+
+pub fn view_model_picker(
+    mut v: ui.View<Msg>,
+    desk: zonda_ui.Desk,
+    option: zonda.acp.SessionConfigOption,
+    max_w: f32 = 0.0,
+) {
+    let display = model_picker_display(desk, option)
+    let tooltip = desk.say("chat-model-tooltip")
+    let t = desk.theme
+    composer_anchored_trigger(
+        mut v,
+        "chat-model-picker-btn",
+        display,
+        tooltip,
+        false,
+        t,
+        Msg.ToggleModelPicker,
+        |rect| Msg.ToggleModelPickerAt(rect),
+        max_w,
+    )
+}
+
+pub fn view_effort_picker(
+    mut v: ui.View<Msg>,
+    desk: zonda_ui.Desk,
+    option: zonda.acp.SessionConfigOption,
+    max_w: f32 = 0.0,
+) {
+    let display = effort_picker_display(desk, option)
+    let tooltip = desk.say("chat-effort-tooltip")
+    let t = desk.theme
+    composer_anchored_trigger(
+        mut v,
+        "chat-effort-picker-btn",
+        display,
+        tooltip,
+        false,
+        t,
+        Msg.ToggleEffortPicker,
+        |rect| Msg.ToggleEffortPickerAt(rect),
+        max_w,
+    )
+}
+
+pub fn view_mode_picker(
+    mut v: ui.View<Msg>,
+    desk: zonda_ui.Desk,
+    mode_option: Option<zonda.acp.SessionConfigOption>,
+    fallback_policy: zonda.acp.FallbackPermissionPolicy,
+    max_w: f32 = 0.0,
+) {
+    let (display, elevated) = mode_picker_display(desk, mode_option, fallback_policy)
+    let tooltip = desk.say("chat-mode-tooltip")
+    let t = desk.theme
+    composer_anchored_trigger(
+        mut v,
+        "chat-mode-picker-btn",
+        display,
+        tooltip,
+        elevated,
+        t,
+        Msg.ToggleModePicker,
+        |rect| Msg.ToggleModePickerAt(rect),
+        max_w,
+    )
+}
+
+/// Renders one selectable option row inside a composer picker popup (`chat-{id}-option-{value}`).
+priv fn view_picker_option_row(
+    mut v: ui.View<Msg>,
+    key: str,
+    name: str,
+    description: Option<str>,
+    selected: bool,
+    elevated: bool,
+    t: kit.Theme,
+    move msg: Msg,
+) {
+    let title_color = if elevated { t.accent_amber } else { t.text_primary }
+    let bg = if selected { t.bg_surface_hover } else { ui.Color.clear() }
+    let row_st = v.style(ui.Style {
+        bg: .Some(bg)
+        hover_bg: .Some(t.bg_surface_hover)
+        pressed_bg: .Some(bg)
+        border_w: 2.0
+        border: .Some(ui.Color.clear())
+        hover_border: .Some(ui.Color.clear())
+        pressed_border: .Some(t.accent_amber)
+        radius: kit.RADIUS_SQUARE
+        corners: .Sharp
+        pad: ui.Insets.xy(8.0, 5.0)
+    })
+    let row_h: f32 = if description is .Some(d) && !d.is_empty() { 40.0 } else { 28.0 }
+    v.row(key, ui.Box { w: .Fill, h: .Fixed { pt: row_h }, gap: 6.0, align: .Center, style: row_st }) { mut v =>
+        v.on_click(move msg)
+        let flags: u8 = if selected { ui.SELECTABLE | ui.SELECTED } else { ui.SELECTABLE }
+        v.describe(flags, "")
+        probe.name(mut v, key)
+        probe.note(mut v, .Role, "option")
+        probe.note(mut v, .Label, name)
+        v.col("text", ui.Box { w: .Fill, h: .Hug, gap: 2.0 }) { mut v =>
+            let title_st = v.style(ui.Style { font: kit.font_ui_compact(), color: .Some(title_color) })
+            v.text_box("title", name, .Fill, .Hug, title_st)
+            if description is .Some(desc) && !desc.is_empty() {
+                let desc_st = v.style(ui.Style { font: kit.font_small(), color: .Some(t.text_muted) })
+                v.text_box("description", desc, .Fill, .Hug, desc_st)
+            }
+        }
+    }
+}
+
+priv fn estimate_options_popup_height(option: zonda.acp.SessionConfigOption) -> f32 {
+    let h: f32 = 8.0
+    for i in 0u64..option.options.len() {
+        let choice = option.options[i]
+        let row_h: f32 = if choice.description is .Some(d) && !d.is_empty() { 40.0 } else { 28.0 }
+        h += row_h
+        if i > 0u64 { h += 2.0 }
+    }
+    std.num.min<f32>(260.0, std.num.max<f32>(36.0, h))
+}
+
+/// Renders the open floating composer picker or attach popover anchored above its trigger button
+/// at the window root (never shifting the chat transcript, and dismissing on outside click or Escape).
+pub fn view_composer_overlays(mut v: ui.View<Msg>, s: State, desk: zonda_ui.Desk) {
+    if !s.composer_ui.has_open_popover() { return }
+    let config = s.pane.active_session_config()
+    let model_option: Option<zonda.acp.SessionConfigOption> = match config {
+        .Some(cfg) => cfg.model_option(),
+        .None => .None,
+    }
+    let effort_option: Option<zonda.acp.SessionConfigOption> = match config {
+        .Some(cfg) => cfg.effort_option(),
+        .None => .None,
+    }
+    let mode_option: Option<zonda.acp.SessionConfigOption> = match config {
+        .Some(cfg) => cfg.mode_option(),
+        .None => .None,
+    }
+    let fallback_policy = pane_active_fallback_policy(s.pane)
+    let pane_w = chat_pane_width(mut v, desk)
+    let slot_avail = std.num.max<f32>(160.0, pane_w - 32.0)
+    let anchor = s.composer_ui.overlay_anchor
+
+    match s.composer_ui.open_overlay {
+        .ModelPicker => {
+            if model_option is .Some(opt) {
+                view_model_picker_popup(mut v, desk, opt, slot_avail, anchor)
+            }
+        }
+        .EffortPicker => {
+            if effort_option is .Some(opt) {
+                view_effort_picker_popup(mut v, desk, opt, slot_avail, anchor)
+            }
+        }
+        .ModePicker => {
+            view_mode_picker_popup(mut v, desk, mode_option, fallback_policy, slot_avail, anchor)
+        }
+        .AttachPopover => {
+            view_attach_popover(mut v, s, desk, slot_avail, anchor)
+        }
+        .None => {}
+    }
+}
+
+/// Renders the open model picker floating popover anchored above `chat-model-picker-btn`.
+pub fn view_model_picker_popup(
+    mut v: ui.View<Msg>,
+    desk: zonda_ui.Desk,
+    option: zonda.acp.SessionConfigOption,
+    avail_w: f32,
+    anchor: Option<ui.Rect> = .None,
+) {
+    let t = desk.theme
+    let label = desk.say("chat-model-label")
+    let popup_w = std.num.min<f32>(260.0, std.num.max<f32>(160.0, avail_w))
+    let est_h = estimate_options_popup_height(option)
+    kit.popover(
+        mut v,
+        "chat-model-popup",
+        true,
+        kit.PopoverSpec {
+            width: popup_w
+            max_height: 260.0
+            pad: 4.0
+            side: .Top
+            align: .Start
+            gap: 4.0
+            anchor
+            est_height: est_h
+            dismiss_on_outside: true
+            dismiss_on_escape: true
+        },
+        t,
+        Msg.CloseComposerOverlays,
+    ) { mut v =>
+        let panel_id = v.scope_id()
+        probe.note_id(mut v, panel_id, .Role, "listbox")
+        probe.note_id(mut v, panel_id, .Label, label)
+        v.scroll("options", ui.Box { w: .Fill, h: .Hug, max_h: 252.0, gap: 2.0 }) { mut v =>
+            for choice in option.options {
+                view_picker_option_row(
+                    mut v,
+                    "chat-model-option-${choice.value}",
+                    choice.name,
+                    choice.description,
+                    choice.value == option.current_value,
+                    false,
+                    t,
+                    Msg.ChooseModel(choice.value.clone()),
+                )
+            }
+        }
+    }
+}
+
+/// Renders the open effort picker floating popover anchored above `chat-effort-picker-btn`.
+pub fn view_effort_picker_popup(
+    mut v: ui.View<Msg>,
+    desk: zonda_ui.Desk,
+    option: zonda.acp.SessionConfigOption,
+    avail_w: f32,
+    anchor: Option<ui.Rect> = .None,
+) {
+    let t = desk.theme
+    let label = desk.say("chat-effort-label")
+    let popup_w = std.num.min<f32>(240.0, std.num.max<f32>(160.0, avail_w))
+    let est_h = estimate_options_popup_height(option)
+    kit.popover(
+        mut v,
+        "chat-effort-popup",
+        true,
+        kit.PopoverSpec {
+            width: popup_w
+            max_height: 260.0
+            pad: 4.0
+            side: .Top
+            align: .Start
+            gap: 4.0
+            anchor
+            est_height: est_h
+            dismiss_on_outside: true
+            dismiss_on_escape: true
+        },
+        t,
+        Msg.CloseComposerOverlays,
+    ) { mut v =>
+        let panel_id = v.scope_id()
+        probe.note_id(mut v, panel_id, .Role, "listbox")
+        probe.note_id(mut v, panel_id, .Label, label)
+        v.scroll("options", ui.Box { w: .Fill, h: .Hug, max_h: 252.0, gap: 2.0 }) { mut v =>
+            for choice in option.options {
+                view_picker_option_row(
+                    mut v,
+                    "chat-effort-option-${choice.value}",
+                    choice.name,
+                    choice.description,
+                    choice.value == option.current_value,
+                    false,
+                    t,
+                    Msg.ChooseEffort(choice.value.clone()),
+                )
+            }
+        }
+    }
+}
+
+/// Renders the open mode / fallback permission policy floating popover anchored above `chat-mode-picker-btn`.
+pub fn view_mode_picker_popup(
+    mut v: ui.View<Msg>,
+    desk: zonda_ui.Desk,
+    mode_option: Option<zonda.acp.SessionConfigOption>,
+    fallback_policy: zonda.acp.FallbackPermissionPolicy,
+    avail_w: f32,
+    anchor: Option<ui.Rect> = .None,
+) {
+    let t = desk.theme
+    let label = desk.say("chat-mode-label")
+    let popup_w = std.num.min<f32>(240.0, std.num.max<f32>(160.0, avail_w))
+    let est_h = match mode_option {
+        .Some(opt) => estimate_options_popup_height(opt),
+        .None => 66.0,
+    }
+    kit.popover(
+        mut v,
+        "chat-mode-popup",
+        true,
+        kit.PopoverSpec {
+            width: popup_w
+            max_height: 260.0
+            pad: 4.0
+            side: .Top
+            align: .Start
+            gap: 4.0
+            anchor
+            est_height: est_h
+            dismiss_on_outside: true
+            dismiss_on_escape: true
+        },
+        t,
+        Msg.CloseComposerOverlays,
+    ) { mut v =>
+        let panel_id = v.scope_id()
+        probe.note_id(mut v, panel_id, .Role, "listbox")
+        probe.note_id(mut v, panel_id, .Label, label)
+        v.scroll("options", ui.Box { w: .Fill, h: .Hug, max_h: 252.0, gap: 2.0 }) { mut v =>
+            match mode_option {
+                .Some(option) => {
+                    for choice in option.options {
+                        let elevated = is_elevated_autonomy_mode(choice.value, choice.name)
+                        view_picker_option_row(
+                            mut v,
+                            "chat-mode-option-${choice.value}",
+                            choice.name,
+                            choice.description,
+                            choice.value == option.current_value,
+                            elevated,
+                            t,
+                            Msg.ChooseMode(choice.value.clone()),
+                        )
+                    }
+                }
+                .None => {
+                    view_picker_option_row(
+                        mut v,
+                        "chat-mode-option-ask",
+                        desk.say("chat-mode-fallback-ask"),
+                        .None,
+                        fallback_policy == .Ask,
+                        false,
+                        t,
+                        Msg.ChooseFallbackPolicy(.Ask),
+                    )
+                    view_picker_option_row(
+                        mut v,
+                        "chat-mode-option-auto_approve",
+                        desk.say("chat-mode-fallback-auto-approve"),
+                        .None,
+                        fallback_policy == .AutoApprove,
+                        true,
+                        t,
+                        Msg.ChooseFallbackPolicy(.AutoApprove),
+                    )
+                }
+            }
+        }
+    }
+}
+
+priv fn matches_attach_query(query: str, haystacks: [str]) -> bool {
+    if query.is_empty() { return true }
+    for h in haystacks {
+        if lower_ascii_text(h).contains(query) { return true }
+    }
+    false
+}
+
+/// Renders the floating attach popover (`Browse files…`, asset search input, and project Smart
+/// Media and Copy Docs list) anchored above `chat-attach-btn`.
+pub fn view_attach_popover(
+    mut v: ui.View<Msg>,
+    s: State,
+    desk: zonda_ui.Desk,
+    avail_w: f32,
+    anchor: Option<ui.Rect> = .None,
+) {
+    let t = desk.theme
+    let popup_w = std.num.min<f32>(320.0, std.num.max<f32>(200.0, avail_w))
+    let popover_label = desk.say("chat-attach-button")
+    let browse_label = desk.say("chat-attach-browse")
+    let search_placeholder = desk.say("chat-attach-search-placeholder")
+    let assets = project_attachable_assets(desk)
+    let query = lower_ascii_text("${s.composer_ui.attach_search.trim()}")
+
+    let media_items: Vec<ProjectAttachableAsset> = []
+    let doc_items: Vec<ProjectAttachableAsset> = []
+    let seen_media: Set<str> = Set.new()
+    let seen_docs: Set<str> = Set.new()
+    for asset in assets {
+        match asset {
+            .SmartMedia { asset_id, name, kind_label } => {
+                let hay: [str; 3] = [asset_id.clone(), name.clone(), kind_label.clone()]
+                if matches_attach_query(query, hay) && seen_media.insert(asset_id.clone()) {
+                    media_items.push(asset.clone())
+                }
+            }
+            .CopyDoc { doc_id, title, path } => {
+                let hay: [str; 3] = [doc_id.clone(), title.clone(), path.clone()]
+                if matches_attach_query(query, hay) && seen_docs.insert(doc_id.clone()) {
+                    doc_items.push(asset.clone())
+                }
+            }
+        }
+    }
+
+    let list_est: f32 = if media_items.is_empty() && doc_items.is_empty() {
+        24.0
+    } else {
+        let rows_h = (media_items.len() + doc_items.len()).to_f32() * 42.0
+        let hdgs_h = (if !media_items.is_empty() { 18.0 } else { 0.0 }) + (if !doc_items.is_empty() { 18.0 } else { 0.0 })
+        std.num.min<f32>(220.0, rows_h + hdgs_h)
+    }
+    let est_h = std.num.min<f32>(320.0, 16.0 + 24.0 + 30.0 + 12.0 + list_est)
+
+    kit.popover(
+        mut v,
+        "chat-attach-popover",
+        true,
+        kit.PopoverSpec {
+            width: popup_w
+            max_height: 320.0
+            pad: 8.0
+            side: .Top
+            align: .Start
+            gap: 4.0
+            anchor
+            est_height: est_h
+            dismiss_on_outside: true
+            dismiss_on_escape: true
+        },
+        t,
+        Msg.CloseComposerOverlays,
+    ) { mut v =>
+        let panel_id = v.scope_id()
+        probe.note_id(mut v, panel_id, .Label, popover_label)
+
+        kit.button(
+            mut v,
+            "chat-attach-browse-btn",
+            browse_label,
+            kit.ButtonSpec { kind: .Secondary, size: .Md, fill: true },
+            t,
+            Msg.BrowseAttachFiles,
+        )
+
+        let search_well_st = v.style(ui.Style { bg: .Some(t.bg_input), pad: ui.Insets.xy(4.0, 2.0) })
+        v.col("search-well", ui.Box { w: .Fill, h: .Hug, style: search_well_st }) { mut v =>
+            let field_st = v.style(ui.Style {
+                font: kit.sans(12.0, ui.FACE_REGULAR)
+                bg: .Some(t.bg_input)
+                hover_bg: .Some(t.bg_input)
+                pressed_bg: .Some(t.bg_input)
+                border_w: 2.0
+                border: .Some(ui.Color.clear())
+                hover_border: .Some(ui.Color.clear())
+                pressed_border: .Some(t.accent_amber)
+                color: .Some(if s.composer_ui.attach_search == "" { t.text_muted } else { t.text_primary })
+                caret_ink: .Some(t.accent_amber)
+                corners: .Sharp
+                pad: ui.Insets.xy(6.0, 4.0)
+            })
+            v.field(
+                "chat-attach-asset-picker",
+                search_placeholder,
+                s.composer_ui.attach_search,
+                ui.FieldSpec { w: .Fill, h: .Fixed { pt: 26.0 }, style: field_st },
+            ) { move txt => Msg.AttachSearchChanged(move txt) }
+            probe.name(mut v, "chat-attach-asset-picker")
+            v.on_key(.Escape, ui.Mods {}, Msg.CloseComposerOverlays)
+            zonda_ui.keep_undo_keys(mut v, Msg.Nothing)
+        }
+
+        v.scroll("chat-attach-asset-list", ui.Box { w: .Fill, h: .Hug, max_h: 220.0, gap: 4.0 }) { mut v =>
+            probe.name(mut v, "chat-attach-asset-list")
+            if media_items.is_empty() && doc_items.is_empty() {
+                let empty_st = v.style(ui.Style { font: kit.sans(11.5, ui.FACE_REGULAR), color: .Some(t.text_muted) })
+                v.text_box("chat-attach-empty-project", desk.say("chat-attach-empty-project"), .Fill, .Hug, empty_st)
+                probe.name(mut v, "chat-attach-empty-project")
+            } else {
+                let heading_st = v.style(ui.Style { font: kit.sans(11.0, ui.FACE_SEMIBOLD), color: .Some(t.text_muted) })
+                if !media_items.is_empty() {
+                    v.text_box("chat-attach-media-heading", desk.say("chat-attach-project-media"), .Fill, .Hug, heading_st)
+                    probe.name(mut v, "chat-attach-media-heading")
+                    for asset in media_items {
+                        if asset is .SmartMedia { asset_id, name, kind_label } {
+                            kit.list_row(
+                                mut v,
+                                "chat-attach-smart-media-$asset_id",
+                                name.clone(),
+                                kit.ListRowSpec { subtitle: kind_label.clone(), height: 38.0 },
+                                t,
+                                Msg.PickProjectAsset(asset.clone()),
+                            )
+                        }
+                    }
+                }
+                if !doc_items.is_empty() {
+                    v.text_box("chat-attach-docs-heading", desk.say("chat-attach-project-docs"), .Fill, .Hug, heading_st)
+                    probe.name(mut v, "chat-attach-docs-heading")
+                    for asset in doc_items {
+                        if asset is .CopyDoc { doc_id, title, path } {
+                            let display_name = if zonda.doc.is_blank(title) { path.clone() } else { title.clone() }
+                            kit.list_row(
+                                mut v,
+                                "chat-attach-copy-doc-$doc_id",
+                                display_name,
+                                kit.ListRowSpec { subtitle: path.clone(), height: 38.0 },
+                                t,
+                                Msg.PickProjectAsset(asset.clone()),
+                            )
+                        }
+                    }
+                }
+            }
+        }
+    }
+}
