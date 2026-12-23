@@ -73,32 +73,83 @@ def match_flashes_and_beeps(
     *,
     window_ms: float = 400.0,
 ) -> dict[str, Any]:
-    """Pair each display flash timestamp with the closest audio beep timestamp."""
+    """Pair display flash timestamps with audio beep timestamps one-to-one in time order."""
+    max_win_ns = int(window_ms * 1e6)
+    ordered_flashes = sorted(enumerate(flashes), key=lambda item: int(item[1]["shown_ns"]))
+    ordered_beeps = sorted(int(b) for b in beeps_ns)
+
+    n = len(ordered_flashes)
+    m = len(ordered_beeps)
+
+    # DP maximizing matched pairs in strictly increasing time order, breaking ties by
+    # minimizing total |beep_ns - flash_ns|. Each beep matches at most one flash.
+    dp: list[list[tuple[int, int]]] = [[(0, 0) for _ in range(m + 1)] for _ in range(n + 1)]
+    choice: list[list[int]] = [[0 for _ in range(m + 1)] for _ in range(n + 1)]
+    # choice codes: 1 = skip flash, 2 = skip beep, 3 = pair (i-1, j-1)
+    for i in range(1, n + 1):
+        fns = int(ordered_flashes[i - 1][1]["shown_ns"])
+        for j in range(1, m + 1):
+            best = dp[i - 1][j]
+            act = 1
+            if dp[i][j - 1] > best:
+                best = dp[i][j - 1]
+                act = 2
+            err = abs(ordered_beeps[j - 1] - fns)
+            if err <= max_win_ns:
+                cand = (dp[i - 1][j - 1][0] + 1, dp[i - 1][j - 1][1] - err)
+                if cand > best:
+                    best = cand
+                    act = 3
+            dp[i][j] = best
+            choice[i][j] = act
+
+    flash_to_beep: dict[int, int] = {}
+    used_beep_indices: set[int] = set()
+    i, j = n, m
+    while i > 0 and j > 0:
+        act = choice[i][j]
+        if act == 3:
+            flash_to_beep[i - 1] = ordered_beeps[j - 1]
+            used_beep_indices.add(j - 1)
+            i -= 1
+            j -= 1
+        elif act == 1:
+            i -= 1
+        else:
+            j -= 1
+
     pairs: list[dict[str, Any]] = []
     offsets: list[float] = []
-    max_win_ns = int(window_ms * 1e6)
-
-    for idx, fl in enumerate(flashes):
+    for pos, (orig_idx, fl) in enumerate(ordered_flashes):
         fns = int(fl["shown_ns"])
-        best_b = min(beeps_ns, key=lambda b: abs(b - fns), default=None)
-        if best_b is not None and abs(best_b - fns) <= max_win_ns:
-            off_ms = (best_b - fns) / 1e6
+        if pos in flash_to_beep:
+            bns = flash_to_beep[pos]
+            off_ms = (bns - fns) / 1e6
             offsets.append(off_ms)
             pairs.append(
                 {
-                    "index": idx,
+                    "index": orig_idx,
                     "flash_ns": fns,
-                    "beep_ns": best_b,
+                    "beep_ns": bns,
                     "offset_ms": round(off_ms, 2),
                 }
             )
         else:
-            pairs.append({"index": idx, "flash_ns": fns, "beep_ns": None, "offset_ms": None})
+            pairs.append({"index": orig_idx, "flash_ns": fns, "beep_ns": None, "offset_ms": None})
+
+    unpaired_beeps_ns = [b for idx, b in enumerate(ordered_beeps) if idx not in used_beep_indices]
+    unpaired_flashes = n - len(offsets)
+    unpaired_beeps = len(unpaired_beeps_ns)
+    complete = n > 0 and len(offsets) == n and m == n
 
     result: dict[str, Any] = {
-        "flash_count": len(flashes),
-        "beep_count": len(beeps_ns),
+        "flash_count": n,
+        "beep_count": m,
         "matched_count": len(offsets),
+        "unpaired_flashes": unpaired_flashes,
+        "unpaired_beeps": unpaired_beeps,
+        "unpaired_beeps_ns": unpaired_beeps_ns,
+        "complete": complete,
         "pairs": pairs,
         "offsets_ms": [round(o, 2) for o in offsets],
     }
@@ -114,6 +165,27 @@ def match_flashes_and_beeps(
     else:
         result.update({"mean_ms": None, "min_ms": None, "max_ms": None, "max_abs_ms": None})
     return result
+
+
+def validate_sync(result: dict[str, Any], *, max_ms: float | None = None) -> str | None:
+    """Return an error reason if sync measurement is incomplete or exceeds max_ms, else None."""
+    flashes = int(result.get("flash_count", 0))
+    beeps = int(result.get("beep_count", 0))
+    matched = int(result.get("matched_count", 0))
+    max_abs = result.get("max_abs_ms")
+    if matched == 0 or max_abs is None:
+        return "no matched flash+beep pairs observed"
+    if matched != flashes or flashes != beeps:
+        return (
+            f"unpaired or mismatched flash/beep counts "
+            f"(flashes={flashes}, beeps={beeps}, matched={matched})"
+        )
+    if max_ms is not None and float(max_abs) > max_ms:
+        return (
+            f"A/V sync max |offset| {float(max_abs):.2f} ms > {max_ms:.2f} ms "
+            f"(offsets: {result.get('offsets_ms', [])})"
+        )
+    return None
 
 
 class SyncMonitor:
