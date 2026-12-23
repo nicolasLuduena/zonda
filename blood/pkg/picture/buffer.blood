@@ -1,0 +1,191 @@
+/// RGBA8 image buffers, parity metrics and small color helpers, ported from
+/// `crates/zonda-render/src/image_io.rs`.
+namespace zonda.picture
+
+/// Default JPEG quality (1–100) for static raster and PDF image exports.
+pub const DEFAULT_JPG_QUALITY: u8 = 92
+
+/// Maximum canvas or image pixel dimension accepted by `zonda-doc`.
+pub const MAX_CANVAS_DIMENSION: u32 = 16_384
+
+/// Maximum file size eligible for Smart Media copy import (25 MiB).
+pub const MAX_COPY_IMPORT_BYTES: u64 = 25 * 1024 * 1024
+
+/// Straight (non-premultiplied) 8-bit sRGB RGBA pixel buffer in row-major order.
+@derive(Eq, Show)
+pub struct RgbaImageBuffer {
+    width: u32
+    height: u32
+    pixels: Vec<u8>
+}
+
+pub fn RgbaImageBuffer.new(width: u32, height: u32, move pixels: Vec<u8>) -> RgbaImageBuffer fails { PictureError } {
+    if width == 0 || height == 0 || width > MAX_CANVAS_DIMENSION || height > MAX_CANVAS_DIMENSION {
+        fail .InvalidDimensions { width, height }
+    }
+    let expected = checked_rgba_bytes(width, height)?
+    if pixels.len() != expected {
+        fail .InvalidBufferLength { expected, actual: pixels.len() }
+    }
+    RgbaImageBuffer { width, height, pixels }
+}
+
+fn checked_rgba_bytes(width: u32, height: u32) -> u64 fails { PictureError } {
+    try {
+        width.to_u64().checked_mul(height.to_u64())?.checked_mul(4)?
+    } catch {
+        std.Overflow { .. } => fail .InvalidDimensions { width, height },
+    }
+}
+
+priv fn validate_rgba_buffer(img: view RgbaImageBuffer) -> () fails { PictureError } {
+    if img.width == 0 || img.height == 0 || img.width > MAX_CANVAS_DIMENSION || img.height > MAX_CANVAS_DIMENSION {
+        fail .InvalidDimensions { width: img.width, height: img.height }
+    }
+    let expected = checked_rgba_bytes(img.width, img.height)?
+    if img.pixels.len() != expected {
+        fail .InvalidBufferLength { expected, actual: img.pixels.len() }
+    }
+}
+
+/// Quantitative image parity metrics comparing two RGBA8 images.
+@derive(Copy, Show)
+pub struct ParityMetrics {
+    max_channel_delta: u8
+    psnr_db: f64
+}
+
+/// Computes max per-channel absolute delta and PSNR (dB) between two identically sized RGBA8 images.
+pub fn compare_rgba_images(a: view RgbaImageBuffer, b: view RgbaImageBuffer) -> ParityMetrics fails { PictureError } {
+    if a.width != b.width || a.height != b.height || a.pixels.len() != b.pixels.len() {
+        fail .ImageDimensionMismatch { left: (a.width, a.height), right: (b.width, b.height) }
+    }
+    let max_delta: u8 = 0
+    let sum_sq: f64 = 0.0
+    let pixels_a = a.pixels.view_of()
+    let pixels_b = b.pixels.view_of()
+    for i in 0..pixels_a.len() {
+        let lhs = pixels_a[i]
+        let rhs = pixels_b[i]
+        let diff: u8 = if lhs >= rhs { lhs - rhs } else { rhs - lhs }
+        if diff > max_delta { max_delta = diff }
+        let d = diff.to_f64()
+        sum_sq += d * d
+    }
+    let psnr_db: f64 = if sum_sq == 0.0 {
+        std.f64.INFINITY
+    } else {
+        let mse = sum_sq / a.pixels.len().to_f64()
+        10.0 * std.f64.log10((255.0 * 255.0) / mse)
+    }
+    ParityMetrics { max_channel_delta: max_delta, psnr_db }
+}
+
+/// Converts a straight RGBA8 buffer into opaque RGB8 by compositing transparent pixels over white.
+pub fn rgba8_to_rgb8_over_white(img: view RgbaImageBuffer) -> Vec<u8> fails { PictureError } {
+    validate_rgba_buffer(img)?
+    let pixel_count = img.width.to_u64() * img.height.to_u64()
+    let rgb: Vec<u8> = Vec.with_capacity(pixel_count * 3)
+    let pixels = img.pixels.view_of()
+    for i in 0..pixel_count {
+        let at = i * 4
+        let r = pixels[at]
+        let g = pixels[at + 1]
+        let b = pixels[at + 2]
+        let a = pixels[at + 3]
+        if a == 255 {
+            rgb.push(r)
+            rgb.push(g)
+            rgb.push(b)
+        } else if a == 0 {
+            rgb.push(255)
+            rgb.push(255)
+            rgb.push(255)
+        } else {
+            let alpha = a.to_u16()
+            let inv = 255u16 - alpha
+            let cr = ((r.to_u16() * alpha + 255u16 * inv + 127u16) / 255u16).to_u8()
+            let cg = ((g.to_u16() * alpha + 255u16 * inv + 127u16) / 255u16).to_u8()
+            let cb = ((b.to_u16() * alpha + 255u16 * inv + 127u16) / 255u16).to_u8()
+            rgb.push(cr)
+            rgb.push(cg)
+            rgb.push(cb)
+        }
+    }
+    rgb
+}
+
+/// Converts an IEEE-754 binary16 (half-float) bit pattern into `f32`.
+pub fn f16_to_f32(bits: u16) -> f32 {
+    let sign = (bits >> 15).to_u32() & 1
+    let exp = (bits >> 10).to_u32() & 0x1F
+    let frac = bits.to_u32() & 0x03FF
+    let f32_bits: u32 = if exp == 0 {
+        if frac == 0 {
+            sign << 31
+        } else {
+            let m = frac
+            let e: i32 = -14
+            while (m & 0x0400) == 0 {
+                m = m << 1
+                e -= 1
+            }
+            let trimmed = m & 0x03FF
+            let new_exp = (e + 127).to_u32()
+            (sign << 31) | (new_exp << 23) | (trimmed << 13)
+        }
+    } else if exp == 31 {
+        (sign << 31) | (0xFF << 23) | (frac << 13)
+    } else {
+        let new_exp = exp + 112
+        (sign << 31) | (new_exp << 23) | (frac << 13)
+    }
+    std.f32.from_bits(f32_bits)
+}
+
+/// Encodes a linear RGB channel in `[0.0, 1.0]` to sRGB `[0.0, 1.0]`.
+pub fn linear_to_srgb_channel(c: f32) -> f32 {
+    let x = std.f32.clamp(c, 0.0, 1.0)
+    if x <= 0.003_130_8 {
+        x * 12.92
+    } else {
+        1.055 * std.f32.pow(x, 1.0 / 2.4) - 0.055
+    }
+}
+
+/// Returns `true` for a JPEG without its end marker, as when it is still being written.
+///
+/// The decoder accepts such a file and fills the missing part with gray.
+pub fn is_cut_off_jpeg(bytes: [u8]) -> bool {
+    if bytes.len() < 2 || bytes[0] != 0xFF || bytes[1] != 0xD8 {
+        return false
+    }
+    let at: u64 = 2
+    while at < bytes.len() {
+        let remaining = bytes.len() - at
+        if remaining >= 2 && bytes[at] == 0xFF && bytes[at + 1] == 0xD9 {
+            return false
+        }
+        if remaining >= 2 && bytes[at] == 0xFF {
+            let second = bytes[at + 1]
+            // Not a segment: an escaped 0xFF in the compressed pixels, or a marker without data.
+            if second == 0x00 || second == 0x01 || (second >= 0xD0 && second <= 0xD7) {
+                at += 2
+                continue
+            }
+            if second == 0xFF {
+                at += 1
+                continue
+            }
+            // Skipped by its length, because a thumbnail inside it has its own end marker.
+            if remaining < 4 { return true }
+            let length = std.bytes.load_u16_be(bytes, at + 2).to_u64()
+            let next = at + 2 + length
+            if next > bytes.len() { return true }
+            at = next
+            continue
+        }
+        at += 1
+    }
+    true
+}

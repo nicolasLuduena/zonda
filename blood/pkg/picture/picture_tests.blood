@@ -1,0 +1,418 @@
+// Translated from the `#[cfg(test)] mod tests` in `crates/zonda-render/src/image_io.rs`.
+namespace zonda.picture
+
+priv fn push_u32_be(mut out: Vec<u8>, value: u32) {
+    out.push((value >> 24).to_u8())
+    out.push((value >> 16).to_u8())
+    out.push((value >> 8).to_u8())
+    out.push(value.to_u8())
+}
+
+test "a jpeg is cut off until its last byte is written" {
+    let pixels: Vec<u8> = Vec.with_capacity(64 * 64 * 4)
+    for i in 0u64..64 * 64 {
+        pixels.push((i % 251).to_u8())
+        pixels.push((i / 64).to_u8())
+        pixels.push(77)
+        pixels.push(255)
+    }
+    let img = RgbaImageBuffer.new(64, 64, move pixels)?
+    let jpeg = encode_jpg_bytes(img, 90)?
+    let thumbnail: [u8; 10] = [0xFF, 0xE1, 0, 8, 0xFF, 0xD8, 0xFF, 0xD9, 0, 0]
+    let with_thumbnail: Vec<u8> = Vec.with_capacity(jpeg.len() + 10)
+    with_thumbnail.push(jpeg[0])
+    with_thumbnail.push(jpeg[1])
+    for b in thumbnail { with_thumbnail.push(b) }
+    for i in 2u64..jpeg.len() { with_thumbnail.push(jpeg[i]) }
+
+    for written in 2u64..with_thumbnail.len() {
+        assert is_cut_off_jpeg(with_thumbnail.view_of()[0..written])
+    }
+    assert !is_cut_off_jpeg(with_thumbnail.view_of())
+    for b in b"some cameras append data" { with_thumbnail.push(b) }
+    assert !is_cut_off_jpeg(with_thumbnail.view_of())
+    assert !is_cut_off_jpeg(b"\x89PNG")
+}
+
+test "f16_to_f32 handles common values" {
+    assert f16_to_f32(0x0000) == 0.0
+    assert f16_to_f32(0x3C00) == 1.0
+    assert f16_to_f32(0x3800) == 0.5
+    assert f16_to_f32(0xBC00) == -1.0
+}
+
+test "png encode decode roundtrip is exact" {
+    let img = RgbaImageBuffer.new(
+        2,
+        2,
+        [255u8, 0, 0, 255, 0, 255, 0, 255, 0, 0, 255, 128, 255, 255, 255, 0].to_vec(),
+    )?
+    let bytes = encode_png_bytes(img)?
+    assert bytes[25] == 6
+    let decoded = decode_png_bytes(bytes.view_of())?
+    assert decoded == img
+
+    // Opaque input still writes RGBA8 (color type 6), like Rust's explicit ColorType::Rgba8.
+    let opaque = RgbaImageBuffer.new(2, 1, [1u8, 2, 3, 255, 4, 5, 6, 255].to_vec())?
+    let opaque_png = encode_png_bytes(opaque)?
+    assert opaque_png[25] == 6
+    assert decode_png_bytes(opaque_png.view_of())? == opaque
+}
+
+test "jpg and webp encode decode roundtrip and quality bounds" {
+    let pixels: Vec<u8> = Vec.with_capacity(16 * 16 * 4)
+    for y in 0u8..16u8 {
+        for x in 0u8..16u8 {
+            pixels.push(x * 16)
+            pixels.push(y * 16)
+            pixels.push(128)
+            pixels.push(255)
+        }
+    }
+    let img = RgbaImageBuffer.new(16, 16, move pixels)?
+
+    let bad0 = try encode_jpg_bytes(img, 0)
+    assert bad0.is_err()
+    let bad101 = try encode_jpg_bytes(img, 101)
+    assert bad101.is_err()
+
+    let jpg_bytes = encode_jpg_bytes(img, DEFAULT_JPG_QUALITY)?
+    assert jpg_bytes[0] == 0xFF
+    assert jpg_bytes[1] == 0xD8
+    assert jpg_bytes[2] == 0xFF
+    let jpg_decoded = decode_image_bytes(jpg_bytes.view_of())?
+    let jpg_metrics = compare_rgba_images(img, jpg_decoded)?
+    assert jpg_metrics.psnr_db >= 35.0
+
+    let webp_bytes = encode_webp_bytes(img)?
+    assert webp_bytes.len() >= 12
+    assert std.bytes.eq(webp_bytes.view_of()[0..4], b"RIFF")
+    assert std.bytes.eq(webp_bytes.view_of()[8..12], b"WEBP")
+    let webp_decoded = decode_image_bytes(webp_bytes.view_of())?
+    assert webp_decoded == img
+}
+
+test "rgba8_to_rgb8_over_white flattens alpha deterministically" {
+    let img = RgbaImageBuffer.new(
+        2,
+        1,
+        [0u8, 0, 0, 0, 100, 50, 200, 255].to_vec(),
+    )?
+    let rgb = rgba8_to_rgb8_over_white(img)?
+    assert rgb == [255u8, 255, 255, 100, 50, 200].to_vec()
+}
+
+test "validate_rgba_png_file accepts rgba and rejects rgb empty and symlinks" {
+    provide { std.sys.Host } {
+        let dir = std.r#test.TempDir.with_prefix("picture_png")?
+        defer std.r#test.TempDir.close_quiet(move dir)
+
+        // 1. Valid RGBA PNG (color type 6) passes.
+        let rgba_img = RgbaImageBuffer.new(
+            2,
+            1,
+            [255u8, 0, 0, 255, 0, 255, 0, 0].to_vec(),
+        )?
+        let rgba_bytes = encode_png_bytes(rgba_img)?
+        let rgba_path = dir.join("valid_rgba.png")?
+        std.sys.Fs.write(rgba_path, rgba_bytes)?
+        let dims = validate_rgba_png_file(rgba_path, MAX_COPY_IMPORT_BYTES)?
+        assert dims == (2u32, 1u32)
+
+        // 2. Opaque RGB PNG (color type 2) is rejected with a generic message. The vendored
+        //    decoder/encoder library's `png_encode` stores RGB8 when every alpha is 255.
+        let rgb_source = image.Image { w: 2, h: 1, pixels: [255u8, 0, 0, 255, 0, 255, 0, 255].to_vec() }
+        let rgb_bytes = image.png_encode(rgb_source)?
+        let rgb_path = dir.join("opaque_rgb.png")?
+        std.sys.Fs.write(rgb_path, rgb_bytes)?
+        let rgb_result = try validate_rgba_png_file(rgb_path, MAX_COPY_IMPORT_BYTES)
+        match rgb_result {
+            .Ok(_) => assert false,
+            .Err(err) => {
+                let msg = err.message()
+                assert msg.contains("color type 2")
+                assert !msg.contains("matte_segment")
+            },
+        }
+
+        // 3. Empty file is rejected cleanly.
+        let empty_path = dir.join("empty.png")?
+        std.sys.Fs.write(empty_path, Vec.new<u8>())?
+        let empty_result = try validate_rgba_png_file(empty_path, MAX_COPY_IMPORT_BYTES)
+        assert empty_result.is_err()
+
+        // 4. Symlinks and FIFOs are rejected cleanly without blocking on Unix.
+        let link_path = dir.join("link_rgba.png")?
+        std.sys.Fs.symlink(rgba_path, link_path)?
+        let link_result = try validate_rgba_png_file(link_path, MAX_COPY_IMPORT_BYTES)
+        match link_result {
+            .Ok(_) => assert false,
+            .Err(err) => assert err.message().contains("symlink"),
+        }
+
+        let fifo_path = dir.join("pipe_rgba.png")?
+        let cmd = std.sys.command("/usr/bin/mkfifo")
+        std.sys.arg(mut cmd, fifo_path)
+        let ran = std.sys.Process.run_status(cmd)?
+        assert ran.status is std.sys.Exit.Code { code: 0 }
+        let fifo_result = try validate_rgba_png_file(fifo_path, MAX_COPY_IMPORT_BYTES)
+        match fifo_result {
+            .Ok(_) => assert false,
+            .Err(err) => assert err.message().contains("regular PNG"),
+        }
+        let fifo_read = try read_image_file_bounded(fifo_path)
+        match fifo_read {
+            .Ok(_) => assert false,
+            .Err(err) => assert err.message().contains("expected regular image file"),
+        }
+    }
+}
+
+test "validate_raster_image_bytes accepts png jpg webp and rejects corrupt or bmp" {
+    let pixels: Vec<u8> = [
+        200u8, 40, 20, 255, 10, 200, 30, 255, 20, 30, 200, 255, 255, 255, 255, 255, 10, 20,
+        30, 255, 40, 50, 60, 255, 70, 80, 90, 255, 100, 110, 120, 255, 130, 140, 150, 255,
+        160, 170, 180, 255, 190, 200, 210, 255, 220, 230, 240, 255, 250, 240, 230, 255,
+        220, 210, 200, 255, 190, 180, 170, 255, 160, 150, 140, 255,
+    ].to_vec()
+    let img = RgbaImageBuffer.new(4, 4, move pixels)?
+
+    let png = encode_png_bytes(img)?
+    assert validate_raster_image_bytes(png.view_of())? == (4u32, 4u32, "png")
+    let jpg = encode_jpg_bytes(img, DEFAULT_JPG_QUALITY)?
+    assert validate_raster_image_bytes(jpg.view_of())? == (4u32, 4u32, "jpg")
+    let webp = encode_webp_bytes(img)?
+    assert validate_raster_image_bytes(webp.view_of())? == (4u32, 4u32, "webp")
+
+    // Scanless JPEG and empty payloads must fail full decode.
+    let scanless: [u8; 17] = [0xFF, 0xD8, 0xFF, 0xC0, 0x00, 0x0B, 0x08, 0x00, 0x04, 0x00, 0x04, 0x01, 0x01, 0x11, 0x00, 0xFF, 0xD9]
+    let scanless_result = try validate_raster_image_bytes(scanless)
+    assert scanless_result.is_err()
+    let empty: Vec<u8> = Vec.new<u8>()
+    let empty_result = try validate_raster_image_bytes(empty.view_of())
+    assert empty_result.is_err()
+
+    // BMP is unsupported by image_gen raster validation.
+    let bmp: Vec<u8> = Vec.filled(54, 0u8)
+    bmp[0] = 66u8
+    bmp[1] = 77u8
+    let bmp_result = try validate_raster_image_bytes(bmp.view_of())
+    assert bmp_result.is_err()
+}
+
+test "pre_decode_rgba_dimension_cap_accepts_8192_and_rejects_over_cap_grayscale_png_before_decode" {
+    assert (try validate_decoded_rgba_dimensions(8192, 8192)).is_ok()
+
+    let r1 = try validate_decoded_rgba_dimensions(8193, 8193)
+    match r1 {
+        .Ok(()) => assert false,
+        .Err(err) => assert err == PictureError.InvalidDimensions { width: 8193, height: 8193 },
+    }
+    let r2 = try validate_decoded_rgba_dimensions(16384, 16384)
+    match r2 {
+        .Ok(()) => assert false,
+        .Err(err) => assert err == PictureError.InvalidDimensions { width: 16384, height: 16384 },
+    }
+
+    // Build a compact 16384x16384 Luma8 (grayscale) PNG header with valid IHDR CRC and no IDAT
+    // scanlines: pre-decode dimension enforcement MUST return `InvalidDimensions` immediately
+    // before attempting pixel allocation or IDAT decoding.
+    let ihdr_type_and_data: Vec<u8> = Vec.with_capacity(17)
+    for b in b"IHDR" { ihdr_type_and_data.push(b) }
+    push_u32_be(mut ihdr_type_and_data, 16384)
+    push_u32_be(mut ihdr_type_and_data, 16384)
+    for b in [8u8, 0, 0, 0, 0] { ihdr_type_and_data.push(b) }
+    let crc = std.hash.crc32(ihdr_type_and_data.view_of())
+
+    let giant: Vec<u8> = Vec.with_capacity(70)
+    for b in b"\x89PNG\r\n\x1a\n" { giant.push(b) }
+    push_u32_be(mut giant, 13)
+    for b in ihdr_type_and_data { giant.push(b) }
+    push_u32_be(mut giant, crc)
+    // Empty IDAT chunk (with valid CRC) lets `png` finish header parsing without any scanlines
+    // so `into_dimensions()` yields (16384, 16384) and our pre-decode cap rejects it cleanly.
+    push_u32_be(mut giant, 0)
+    for b in b"IDAT" { giant.push(b) }
+    let idat_crc = std.hash.crc32(b"IDAT")
+    push_u32_be(mut giant, idat_crc)
+
+    let validated = try validate_raster_image_bytes(giant.view_of())
+    match validated {
+        .Ok(_) => assert false,
+        .Err(err) => assert err == PictureError.InvalidDimensions { width: 16384, height: 16384 },
+    }
+    let decoded = try decode_image_bytes(giant.view_of())
+    match decoded {
+        .Ok(_) => assert false,
+        .Err(err) => assert err == PictureError.InvalidDimensions { width: 16384, height: 16384 },
+    }
+
+    // A single dimension above 16384 with a small pixel count hits Rust's ImageReader
+    // dimension limit (`ImageDecode`) before the RGBA allocation-budget check.
+    let wide: Vec<u8> = Vec.with_capacity(70)
+    for b in b"\x89PNG\r\n\x1a\n" { wide.push(b) }
+    push_u32_be(mut wide, 13)
+    for b in b"IHDR" { wide.push(b) }
+    push_u32_be(mut wide, 20_000)
+    push_u32_be(mut wide, 1)
+    for b in [8u8, 6, 0, 0, 0] { wide.push(b) }
+    let wide_crc = std.hash.crc32(wide.view_of()[12..29])
+    push_u32_be(mut wide, wide_crc)
+    push_u32_be(mut wide, 0)
+    for b in b"IDAT" { wide.push(b) }
+    push_u32_be(mut wide, std.hash.crc32(b"IDAT"))
+    let wide_result = try validate_raster_image_bytes(wide.view_of())
+    match wide_result {
+        .Ok(_) => assert false,
+        .Err(err) => assert err.kind() == "ImageDecode",
+    }
+}
+
+priv fn push_u32_le(mut out: Vec<u8>, value: u32) {
+    out.push(value.to_u8())
+    out.push((value >> 8).to_u8())
+    out.push((value >> 16).to_u8())
+    out.push((value >> 24).to_u8())
+}
+
+priv fn webp_body() -> Vec<u8> {
+    let body: Vec<u8> = Vec.new<u8>()
+    for b in b"WEBP" { body.push(b) }
+    body
+}
+
+priv fn push_webp_chunk(mut out: Vec<u8>, fourcc: [u8], payload: [u8]) {
+    for b in fourcc { out.push(b) }
+    push_u32_le(mut out, payload.len().to_u32())
+    for b in payload { out.push(b) }
+    if (payload.len() & 1) == 1 { out.push(0) }
+}
+
+priv fn finish_webp(body: [u8]) -> Vec<u8> {
+    let out: Vec<u8> = Vec.with_capacity(8 + body.len())
+    for b in b"RIFF" { out.push(b) }
+    push_u32_le(mut out, body.len().to_u32())
+    for b in body { out.push(b) }
+    out
+}
+
+priv fn vp8x_payload(flags: u8, width: u32, height: u32) -> Vec<u8> {
+    let wm1 = width - 1
+    let hm1 = height - 1
+    let out: Vec<u8> = Vec.with_capacity(10)
+    out.push(flags)
+    out.push(0)
+    out.push(0)
+    out.push(0)
+    out.push((wm1 & 0xFF).to_u8())
+    out.push(((wm1 >> 8) & 0xFF).to_u8())
+    out.push(((wm1 >> 16) & 0xFF).to_u8())
+    out.push((hm1 & 0xFF).to_u8())
+    out.push(((hm1 >> 8) & 0xFF).to_u8())
+    out.push(((hm1 >> 16) & 0xFF).to_u8())
+    out
+}
+
+priv fn vp8_keyframe_header(width: u16, height: u16) -> Vec<u8> {
+    let w = width & 0x3FFF
+    let h = height & 0x3FFF
+    let out: Vec<u8> = Vec.with_capacity(10)
+    for b in [0x10u8, 0x00, 0x00, 0x9D, 0x01, 0x2A] { out.push(b) }
+    out.push(w.to_u8())
+    out.push((w >> 8).to_u8())
+    out.push(h.to_u8())
+    out.push((h >> 8).to_u8())
+    out
+}
+
+test "webp pre decode validator blocks vp8x oom bomb animated anmf panic and malformed chunks" {
+    // 1. Valid static WebP (lossless VP8L from encoder) passes both paths cleanly.
+    let valid_img = RgbaImageBuffer.new(
+        4,
+        4,
+        [
+            255u8, 0, 0, 255, 0, 255, 0, 255, 0, 0, 255, 255, 255, 255, 0, 255, 255, 0, 255, 255,
+            0, 255, 255, 255, 128, 128, 128, 255, 0, 0, 0, 255, 10, 20, 30, 255, 40, 50, 60,
+            255, 70, 80, 90, 255, 100, 110, 120, 255, 130, 140, 150, 255, 160, 170, 180, 255,
+            190, 200, 210, 255, 220, 230, 240, 255,
+        ].to_vec(),
+    )?
+    let valid_webp = encode_webp_bytes(valid_img)?
+    assert validate_raster_image_bytes(valid_webp.view_of())? == (4u32, 4u32, "webp")
+    assert decode_image_bytes(valid_webp.view_of())? == valid_img
+
+    // 2. Static VP8X (1x1) + VP8 keyframe (16383x16383) OOM bomb MUST fail pre-decode without
+    //    allocating 384 MiB inside `image-webp`.
+    let bomb_body = webp_body()
+    let bomb_vp8x = vp8x_payload(0, 1, 1)
+    let bomb_vp8 = vp8_keyframe_header(16383, 16383)
+    push_webp_chunk(mut bomb_body, b"VP8X", bomb_vp8x.view_of())
+    push_webp_chunk(mut bomb_body, b"VP8 ", bomb_vp8.view_of())
+    let oom_bomb = finish_webp(bomb_body.view_of())
+    let bomb_result = try validate_raster_image_bytes(oom_bomb.view_of())
+    match bomb_result {
+        .Ok(_) => assert false,
+        .Err(err) => assert err == PictureError.InvalidDimensions { width: 16383, height: 16383 },
+    }
+    let bomb_decode = try decode_image_bytes(oom_bomb.view_of())
+    match bomb_decode {
+        .Ok(_) => assert false,
+        .Err(err) => assert err == PictureError.InvalidDimensions { width: 16383, height: 16383 },
+    }
+
+    // 3. Animated WebP (VP8X 1x1 + ANIM + ANMF 1x1 + ALPH 1x1 + VP8 2x2) MUST fail pre-decode
+    //    cleanly without panicking inside `image-webp`.
+    let anmf_payload: Vec<u8> = Vec.with_capacity(40)
+    for _ in 0..16u64 { anmf_payload.push(0) }
+    let alph_payload: [u8; 2] = [0x00, 0xFF]
+    push_webp_chunk(mut anmf_payload, b"ALPH", alph_payload)
+    let vp8_2x2 = vp8_keyframe_header(2, 2)
+    push_webp_chunk(mut anmf_payload, b"VP8 ", vp8_2x2.view_of())
+    let anim_body = webp_body()
+    let anim_vp8x = vp8x_payload(0x12, 1, 1)
+    let anim_anim: [u8; 6] = [0, 0, 0, 0, 0, 0]
+    push_webp_chunk(mut anim_body, b"VP8X", anim_vp8x.view_of())
+    push_webp_chunk(mut anim_body, b"ANIM", anim_anim)
+    push_webp_chunk(mut anim_body, b"ANMF", anmf_payload.view_of())
+    let animated_panic_payload = finish_webp(anim_body.view_of())
+    let anim1 = try validate_raster_image_bytes(animated_panic_payload.view_of())
+    assert anim1.is_err()
+    let anim2 = try decode_image_bytes(animated_panic_payload.view_of())
+    assert anim2.is_err()
+
+    // 4. Truncated, odd-padded-overflow, trailing-garbage, and missing-bitstream RIFF payloads
+    //    must all return Err cleanly without panicking.
+    let truncated_chunk: [u8; 20] = [82, 73, 70, 70, 20, 0, 0, 0, 87, 69, 66, 80, 86, 80, 56, 32, 0xFF, 0xFF, 0xFF, 0x7F]
+    let trunc1 = try validate_raster_image_bytes(truncated_chunk)
+    assert trunc1.is_err()
+    let trunc2 = try decode_image_bytes(truncated_chunk)
+    assert trunc2.is_err()
+
+    let only_body = webp_body()
+    let only_vp8x = vp8x_payload(0, 4, 4)
+    push_webp_chunk(mut only_body, b"VP8X", only_vp8x.view_of())
+    let header_only_vp8x = finish_webp(only_body.view_of())
+    let only1 = try validate_raster_image_bytes(header_only_vp8x.view_of())
+    assert only1.is_err()
+    let only2 = try decode_image_bytes(header_only_vp8x.view_of())
+    assert only2.is_err()
+
+    let trailing_garbage = valid_webp.clone()
+    for b in b"JUNK\x04\x00\x00\x00ABCD" { trailing_garbage.push(b) }
+    let trail1 = try validate_raster_image_bytes(trailing_garbage.view_of())
+    assert trail1.is_err()
+    let trail2 = try decode_image_bytes(trailing_garbage.view_of())
+    assert trail2.is_err()
+
+    let alpha_body = webp_body()
+    let alpha_vp8x = vp8x_payload(0x10, 1, 1)
+    push_webp_chunk(mut alpha_body, b"VP8X", alpha_vp8x.view_of())
+    push_webp_chunk(mut alpha_body, b"ALPH", alph_payload)
+    let vp8l_header: [u8; 5] = [0x2F, 0, 0, 0, 0]
+    push_webp_chunk(mut alpha_body, b"VP8L", vp8l_header)
+    let alph_with_vp8l = finish_webp(alpha_body.view_of())
+    let alph1 = try validate_raster_image_bytes(alph_with_vp8l.view_of())
+    assert alph1.is_err()
+    let alph2 = try decode_image_bytes(alph_with_vp8l.view_of())
+    assert alph2.is_err()
+}

@@ -1,0 +1,205 @@
+// Fixtures in `tests/fixtures/` and hostile file/size limits.
+namespace zonda.picture
+
+priv fn fixture(name: str) -> Vec<u8> needs { std.sys.Fs } fails { std.sys.IoError } {
+    let first = try std.sys.Fs.read("../../tests/fixtures/$name")
+    match first {
+        .Ok(bytes) => bytes,
+        .Err(_) => std.sys.Fs.read("tests/fixtures/$name")?,
+    }
+}
+
+priv fn fixture_path(name: str) -> str {
+    "../../tests/fixtures/$name"
+}
+
+test "every fixture image decodes with its dimensions" {
+    provide { std.sys.Host } {
+        for name in ["image_quad.bmp", "image_quad.gif", "image_quad.jpg", "image_quad.webp"] {
+            let bytes = fixture(name)?
+            let img = decode_image_bytes(bytes.view_of())?
+            assert img.width == 16
+            assert img.height == 6
+            assert img.pixels.len() == 16 * 6 * 4
+        }
+        let png = fixture("a2_sample_quad.png")?
+        let img = decode_image_bytes(png.view_of())?
+        assert img.width == 32
+        assert img.height == 32
+        assert img.pixels.len() == 32 * 32 * 4
+        assert decode_png_bytes(png.view_of())? == img
+    }
+}
+
+test "raster validation accepts png jpeg webp fixtures and refuses bmp gif" {
+    provide { std.sys.Host } {
+        let png = fixture("a2_sample_quad.png")?
+        assert validate_raster_image_bytes(png.view_of())? == (32u32, 32u32, "png")
+        let jpg = fixture("image_quad.jpg")?
+        assert validate_raster_image_bytes(jpg.view_of())? == (16u32, 6u32, "jpg")
+        let webp = fixture("image_quad.webp")?
+        assert validate_raster_image_bytes(webp.view_of())? == (16u32, 6u32, "webp")
+        let bmp = fixture("image_quad.bmp")?
+        assert (try validate_raster_image_bytes(bmp.view_of())).is_err()
+        let gif = fixture("image_quad.gif")?
+        assert (try validate_raster_image_bytes(gif.view_of())).is_err()
+    }
+}
+
+test "fixture images roundtrip losslessly through png and webp and jpeg meets quality" {
+    provide { std.sys.Host } {
+        let png = fixture("a2_sample_quad.png")?
+        let img = decode_image_bytes(png.view_of())?
+        let png_encoded = encode_png_bytes(img)?
+        assert decode_image_bytes(png_encoded.view_of())? == img
+        let webp_encoded = encode_webp_bytes(img)?
+        assert decode_image_bytes(webp_encoded.view_of())? == img
+        let jpg_encoded = encode_jpg_bytes(img, DEFAULT_JPG_QUALITY)?
+        let jpg_decoded = decode_image_bytes(jpg_encoded.view_of())?
+        let metrics = compare_rgba_images(img, jpg_decoded)?
+        assert metrics.psnr_db >= 35.0
+    }
+}
+
+test "validate_rgba_png_file accepts the png fixture and rejects non-png fixtures" {
+    provide { std.sys.Host } {
+        assert validate_rgba_png_file(fixture_path("a2_sample_quad.png"), MAX_COPY_IMPORT_BYTES)? == (32u32, 32u32)
+        assert (try validate_rgba_png_file(fixture_path("image_quad.jpg"), MAX_COPY_IMPORT_BYTES)).is_err()
+        assert (try validate_rgba_png_file(fixture_path("image_quad.bmp"), MAX_COPY_IMPORT_BYTES)).is_err()
+    }
+}
+
+test "oversized payloads and files are refused before decoding" {
+    provide { std.sys.Host } {
+        let huge: Vec<u8> = Vec.filled(MAX_COPY_IMPORT_BYTES + 1, 0u8)
+        let decode_result = try decode_image_bytes(huge.view_of())
+        match decode_result {
+            .Ok(_) => assert false,
+            .Err(err) => assert err == PictureError.Doc(DocError.AssetTooLarge {
+                actual: MAX_COPY_IMPORT_BYTES + 1,
+                max: MAX_COPY_IMPORT_BYTES,
+            }),
+        }
+        let raster_result = try validate_raster_image_bytes(huge.view_of())
+        match raster_result {
+            .Ok(_) => assert false,
+            .Err(err) => assert err == PictureError.Doc(DocError.AssetTooLarge {
+                actual: MAX_COPY_IMPORT_BYTES + 1,
+                max: MAX_COPY_IMPORT_BYTES,
+            }),
+        }
+
+        let dir = std.r#test.TempDir.with_prefix("picture_limits")?
+        defer std.r#test.TempDir.close_quiet(move dir)
+        let png_path = dir.join("small.png")?
+        let png = fixture("a2_sample_quad.png")?
+        std.sys.Fs.write(png_path, png)?
+        let small_limit = try validate_rgba_png_file(png_path, 10)
+        match small_limit {
+            .Ok(_) => assert false,
+            .Err(err) => assert err == PictureError.Doc(DocError.AssetTooLarge {
+                actual: png.len(),
+                max: 10,
+            }),
+        }
+
+        // A sparse file claiming more than 25 MiB is refused from metadata, before reading.
+        let large_path = dir.join("large.bin")?
+        std.sys.Fs.write(large_path, [1u8])?
+        let fd = std.sys.Fs.open(large_path, .WriteOnly)?
+        defer std.sys.Fs.close_quiet(move fd)
+        std.sys.Fs.truncate(fd, MAX_COPY_IMPORT_BYTES + 1)?
+        let read_result = try read_image_file_bounded(large_path)
+        match read_result {
+            .Ok(_) => assert false,
+            .Err(err) => assert err == PictureError.Doc(DocError.AssetTooLarge {
+                actual: MAX_COPY_IMPORT_BYTES + 1,
+                max: MAX_COPY_IMPORT_BYTES,
+            }),
+        }
+    }
+}
+
+test "read_image_file_bounded reads valid files and refuses missing and non-regular files" {
+    provide { std.sys.Host } {
+        let dir = std.r#test.TempDir.with_prefix("picture_read")?
+        defer std.r#test.TempDir.close_quiet(move dir)
+        let path = dir.join("quad.png")?
+        let bytes = fixture("a2_sample_quad.png")?
+        std.sys.Fs.write(path, bytes)?
+        let read_back = read_image_file_bounded(path)?
+        assert read_back == bytes
+
+        let missing = dir.join("missing.png")?
+        let missing_result = try read_image_file_bounded(missing)
+        match missing_result {
+            .Ok(_) => assert false,
+            .Err(err) => assert err.kind() == "Io",
+        }
+
+        let folder = dir.join("folder")?
+        std.sys.Fs.make_dir_all(folder)?
+        let folder_result = try read_image_file_bounded(folder)
+        match folder_result {
+            .Ok(_) => assert false,
+            .Err(err) => assert err == PictureError.ImageDecode { message: "expected regular image file at $folder" },
+        }
+    }
+}
+
+test "file_stamp follows metadata and changes when the file changes" {
+    provide { std.sys.Host } {
+        let dir = std.r#test.TempDir.with_prefix("picture_stamp")?
+        defer std.r#test.TempDir.close_quiet(move dir)
+        let path = dir.join("file.bin")?
+        std.sys.Fs.write(path, [1u8, 2, 3])?
+        let first = FileStamp.read(path)
+        assert first.is_some()
+        assert FileStamp.read(path) == first
+
+        let link = dir.join("link.bin")?
+        std.sys.Fs.symlink(path, link)?
+        assert FileStamp.read(link) == first
+
+        std.sys.Fs.write(path, [1u8, 2, 3, 4])?
+        let changed = FileStamp.read(path)
+        assert changed.is_some()
+        assert changed != first
+
+        let missing = dir.join("missing.bin")?
+        assert FileStamp.read(missing).is_none()
+    }
+}
+
+test "decoded fixture pixels match Rust zonda-render digests" {
+    provide { std.sys.Host } {
+        // SHA-256 of the raw RGBA pixels decoded by Rust `zonda-render` (image 0.25.10).
+        // GIF: Rust's build omits the `gif` feature and refuses GIF; this digest matches
+        // ImageMagick's frame-1 decode for image_quad.gif.
+        let png = decode_image_bytes(fixture("a2_sample_quad.png")?.view_of())?
+        assert std.bytes.eq(std.crypto.sha256(png.pixels.view_of()), [
+            0xd0, 0x38, 0x00, 0x8e, 0xa3, 0x9f, 0x17, 0x3c, 0xde, 0x07, 0xa0, 0x11, 0xc7, 0xd7, 0x47, 0x73,
+            0x93, 0xda, 0xa4, 0x95, 0x6e, 0x10, 0x2f, 0x77, 0x87, 0xa5, 0x59, 0x06, 0x00, 0xe0, 0x08, 0xf4,
+        ])
+        let bmp = decode_image_bytes(fixture("image_quad.bmp")?.view_of())?
+        assert std.bytes.eq(std.crypto.sha256(bmp.pixels.view_of()), [
+            0x7a, 0x35, 0x58, 0x25, 0x2a, 0x32, 0x78, 0x8a, 0xb4, 0x9b, 0x20, 0x45, 0x90, 0xcb, 0x72, 0x52,
+            0xe6, 0x5f, 0x58, 0x0d, 0x9c, 0x88, 0x56, 0xda, 0xff, 0x55, 0xbe, 0x4f, 0x0a, 0x37, 0xf1, 0x4b,
+        ])
+        let jpg = decode_image_bytes(fixture("image_quad.jpg")?.view_of())?
+        assert std.bytes.eq(std.crypto.sha256(jpg.pixels.view_of()), [
+            0xec, 0x6c, 0x24, 0x61, 0xbf, 0xe6, 0x3b, 0x8a, 0xd5, 0xed, 0xd0, 0xc3, 0x91, 0x6e, 0x7e, 0x5e,
+            0xae, 0x97, 0x15, 0xb9, 0x68, 0xaa, 0xe2, 0xd4, 0x19, 0xac, 0x24, 0x64, 0x11, 0x8a, 0xec, 0x19,
+        ])
+        let webp = decode_image_bytes(fixture("image_quad.webp")?.view_of())?
+        assert std.bytes.eq(std.crypto.sha256(webp.pixels.view_of()), [
+            0x43, 0xc0, 0xfe, 0x26, 0xc4, 0x48, 0xf7, 0x18, 0x72, 0x09, 0xce, 0x4d, 0x22, 0xf0, 0x41, 0x25,
+            0x4a, 0x31, 0x7b, 0xd0, 0xac, 0x1d, 0x8c, 0x8d, 0x20, 0x23, 0xbe, 0x17, 0x36, 0x80, 0xa8, 0x66,
+        ])
+        let gif = decode_image_bytes(fixture("image_quad.gif")?.view_of())?
+        assert std.bytes.eq(std.crypto.sha256(gif.pixels.view_of()), [
+            0x07, 0xcd, 0xea, 0xb5, 0x88, 0x56, 0xd9, 0xb2, 0x3a, 0xff, 0xea, 0x92, 0xee, 0x7c, 0x86, 0x31,
+            0x9a, 0x7c, 0x95, 0x34, 0xd8, 0x43, 0x3e, 0x95, 0x3d, 0xec, 0x00, 0xee, 0x03, 0xac, 0xc3, 0x3a,
+        ])
+    }
+}
