@@ -87,16 +87,30 @@ fn work_media_jobs(
 ) needs { std.sys.Clock, std.sys.Env, std.sys.Fs, std.sys.Net, std.sys.Poll, std.sys.Process, std.sys.Random, media_import.MediaImportFfi, zonda.https_client.HttpsFfi } {
     loop {
         let spec = jobs.recv() ?? return
-        let outcome = run_media_job(spec, rust, commit_lock,
-            || job_is_cancelled(cancels, spec.slot, spec.number),
-            |value: f32| {
-                if done.len() < MAX_WAITING_REPORTS {
-                    let _ = done.send(Done.Job_progress { number: spec.number, value })
-                    waker.wake()
-                }
-            },
-        )
-        let _ = done.send(Done.Job_ended { number: spec.number, outcome })
+        let (outcome, voice_outcome): (JobOutcome, Option<VoiceOutcome>) = match spec.voice {
+            .Some(_) => run_media_job_full(spec, rust, commit_lock,
+                || job_is_cancelled(cancels, spec.slot, spec.number),
+                |value: f32| {
+                    if done.len() < MAX_WAITING_REPORTS {
+                        let _ = done.send(Done.Job_progress { number: spec.number, value })
+                        waker.wake()
+                    }
+                },
+            ),
+            .None => (
+                run_media_job(spec, rust, commit_lock,
+                    || job_is_cancelled(cancels, spec.slot, spec.number),
+                    |value: f32| {
+                        if done.len() < MAX_WAITING_REPORTS {
+                            let _ = done.send(Done.Job_progress { number: spec.number, value })
+                            waker.wake()
+                        }
+                    },
+                ),
+                .None,
+            ),
+        }
+        let _ = done.send(Done.Job_ended { number: spec.number, caller: spec.caller, outcome, voice_outcome })
         waker.wake()
     }
 }
@@ -115,33 +129,136 @@ fn job_is_cancelled(cancels: Vec<std.sync.Atomic<u64>>, slot: u64, number: u64) 
 /// Runs one job from start to end. `stopped` says whether it was cancelled, `report` gets how far
 /// it is. No secret is in the outcome.
 fn run_media_job(spec: MediaJobSpec, rust: RustDaemon, commit_lock: std.sync.Channel<()>, stopped: || -> bool, report: |f32| -> ()) -> JobOutcome needs { std.sys.Clock, std.sys.Env, std.sys.Fs, std.sys.Net, std.sys.Poll, std.sys.Process, std.sys.Random, media_import.MediaImportFfi, zonda.https_client.HttpsFfi } {
-    if stopped() { return .Cancelled }
+    let (outcome, _) = run_media_job_full(spec, rust, commit_lock, stopped, report)
+    outcome
+}
+
+fn voice_cancelled_outcome() -> VoiceOutcome {
+    .Err { status: 500, message: "transport error: audio_synth job was cancelled" }
+}
+
+/// Runs one job from start to end, also returning the synchronous HTTP reply for `audio_synth`.
+pub fn run_media_job_full(spec: MediaJobSpec, rust: RustDaemon, commit_lock: std.sync.Channel<()>, stopped: || -> bool, report: |f32| -> ()) -> (JobOutcome, Option<VoiceOutcome>) needs { std.sys.Clock, std.sys.Env, std.sys.Fs, std.sys.Net, std.sys.Poll, std.sys.Process, std.sys.Random, media_import.MediaImportFfi, zonda.https_client.HttpsFfi } {
+    let is_voice = spec.voice is .Some(_)
+    if stopped() {
+        return (.Cancelled, if is_voice { .Some(voice_cancelled_outcome()) } else { .None })
+    }
     let loaded = try zonda.secrets.UserSecretStore.load_from_config_dir(spec.config_dir)
     let store = match loaded {
         .Ok(store) => store,
-        .Err(e) => return .Failed { reason: e.message() },
+        .Err(e) => {
+            let msg = e.message()
+            let voice_err: Option<VoiceOutcome> = if is_voice { .Some(VoiceOutcome.Err { status: 500, message: "transport error: ${msg}" }) } else { .None }
+            return (.Failed { reason: msg }, voice_err)
+        }
     }
     let secrets = secret_forms(store.all_secret_values_for_redaction())
     report(0.0f32)
     let files = JobFiles {}
-    let result = try {
+    let result: Result<(JobOutcome, Option<VoiceOutcome>), VoiceError> = try {
         // Each kind of tool leaves its artifact at `files.artifact`; the rest is the same for all.
         let ran = match spec.tool.effective_backend() {
-            .Subprocess(cfg) => execute_local_job(spec, cfg, store, mut secrets, mut files, stopped, report)?,
-            .HttpAsync(cfg) => execute_https_job(spec, cfg, store, mut secrets, mut files, stopped, report)?,
+            .Subprocess(cfg) => try {
+                execute_local_job(spec, cfg, store, mut secrets, mut files, stopped, report)?
+            } catch { je => fail map_job_error_for_voice(je, is_voice) },
+            .HttpAsync(cfg) => try {
+                execute_https_job(spec, cfg, store, mut secrets, mut files, stopped, report)?
+            } catch { je => fail map_job_error_for_voice(je, is_voice) },
         }
-        if !ran || stopped() { JobOutcome.Cancelled } else {
-            let max = job_artifact_limit(spec.tool)
-            // After this point the job finishes even when it is cancelled, like any edit under way.
-            let made = commit_artifact(spec, files.artifact, max, secrets, rust, commit_lock)?
-            JobOutcome.Succeeded { asset_id: made.asset_id, relative_path: made.relative_path, revision: made.revision }
+        if !ran || stopped() {
+            (JobOutcome.Cancelled, if is_voice { .Some(voice_cancelled_outcome()) } else { .None })
+        } else {
+            match spec.voice {
+                .Some(voice_spec) => {
+                    let made = import_and_commit_audio_synth_artifact(spec, voice_spec, files.artifact, secrets, rust, commit_lock)?
+                    (
+                        JobOutcome.Succeeded { asset_id: made.asset_id, relative_path: made.relative_path, revision: made.revision },
+                        .Some(.Ok { json: made.response_json }),
+                    )
+                }
+                .None => {
+                    let max = job_artifact_limit(spec.tool)
+                    // After this point the job finishes even when it is cancelled, like any edit under way.
+                    let made = try { commit_artifact(spec, files.artifact, max, secrets, rust, commit_lock)? } catch {
+                        je => fail map_job_error_for_voice(je, false),
+                    }
+                    (JobOutcome.Succeeded { asset_id: made.asset_id, relative_path: made.relative_path, revision: made.revision }, .None)
+                }
+            }
         }
     }
     files.discard()
     match result {
-        .Ok(outcome) => outcome,
-        .Err(e) => if stopped() { .Cancelled } else { .Failed { reason: zonda.secrets.redact_secrets_in_text(e.message, secrets) } },
+        .Ok(pair) => pair,
+        .Err(err) => {
+            if stopped() {
+                (.Cancelled, if is_voice { .Some(voice_cancelled_outcome()) } else { .None })
+            } else if is_voice {
+                let cleaned = redact_and_sanitize_audio_synth_error(err, secrets)
+                let msg = cleaned.message()
+                (.Failed { reason: msg.clone() }, .Some(.Err { status: cleaned.status(), message: msg }))
+            } else {
+                let redacted = zonda.secrets.redact_secrets_in_text(err.message(), secrets)
+                (.Failed { reason: redacted }, .None)
+            }
+        }
     }
+}
+
+fn map_job_error_for_voice(je: JobError, is_voice: bool) -> VoiceError {
+    if !is_voice { return .Engine { message: je.message.clone() } }
+    let message = je.message.clone()
+    match je.status {
+        400 => {
+            let invalid_prefix = "invalid media tool request: "
+            let secret_prefix = "missing referenced secret `"
+            let secret_req_prefix = "invalid secret store request: "
+            if message.starts_with(invalid_prefix) {
+                .InvalidMediaToolRequest { reason: "${message[invalid_prefix.len()..message.len()]}" }
+            } else if message.starts_with(secret_prefix) && message.ends_with("`") && message.len() > secret_prefix.len() {
+                .MissingSecretReference { reference: "${message[secret_prefix.len()..message.len() - 1]}" }
+            } else if message.starts_with(secret_req_prefix) {
+                .InvalidSecretRequest { reason: "${message[secret_req_prefix.len()..message.len()]}" }
+            } else {
+                .Engine { message }
+            }
+        }
+        409 => {
+            if message.starts_with("too many active media jobs") {
+                .TooManyActiveMediaJobs { limit: MAX_ACTIVE_MEDIA_JOBS }
+            } else {
+                .Transport { reason: message }
+            }
+        }
+        413 => .MediaToolOutputTooLarge {
+            tool_id: parse_voice_tool_id(message) ?? "audio_synth",
+            max_bytes: parse_voice_u64_after(message, "maximum limit of ", " bytes") ?? 0,
+        },
+        504 => .MediaToolTimeout {
+            tool_id: parse_voice_tool_id(message) ?? "audio_synth",
+            timeout_ms: parse_voice_u64_after(message, "timed out after ", " ms") ?? 0,
+        },
+        _ => .Transport { reason: message },
+    }
+}
+
+fn parse_voice_tool_id(message: str) -> Option<str> {
+    let prefix = "media tool `"
+    if !message.starts_with(prefix) { return .None }
+    let rest = "${message[prefix.len()..message.len()]}"
+    let end: u64 = 0
+    while end < rest.len() && rest.byte(end) != '`' { end += 1 }
+    if end == 0 || end == rest.len() { return .None }
+    .Some("${rest[0..end]}")
+}
+
+fn parse_voice_u64_after(message: str, marker: str, suffix: str) -> Option<u64> {
+    let at = try { message.find(marker)? } catch { std.NotFound { .. } => return .None }
+    let rest = "${message[at + marker.len()..message.len()]}"
+    if !rest.ends_with(suffix) { return .None }
+    let number = "${rest[0..rest.len() - suffix.len()]}"
+    let parsed: Option<u64> = try std.num.parse_u64(number)
+    parsed
 }
 
 /// The temporary files of a job, `""` for those it does not need.
