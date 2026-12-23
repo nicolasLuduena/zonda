@@ -1,15 +1,244 @@
-/// The mask painted over the canvas for AI inpainting. Drawn while `desk.over_canvas` is `.Mask`.
-/// Not built yet (U23). README.md, "Panels", says how to fill this in.
+/// Mask Overlay Mode panel (Phase 2 U23): non-destructive box & brush mask drawing over
+/// a selected unlocked Image Layer, reconciled against live project mirrors, dispatching
+/// `POST /v1/media-jobs/inpaint` (Magic Erase & Generative Fill).
+///
+/// Ported from `crates/zonda-ui/src/inpaint_mask.rs` and the 6 mask shell handlers in
+/// `crates/zonda-ui/src/shell.rs`.
 namespace zonda_ui.panels.mask
 
-@derive(Copy)
-pub struct State {}
+pub const TAG_INPAINT_EDIT: str = "mask-inpaint-edit"
 
-@derive(Copy)
-pub enum Msg { Nothing }
+/// Private state owned by the Mask Overlay panel.
+pub struct State {
+    pub overlay: InpaintMaskOverlayState = InpaintMaskOverlayState.new()
+}
 
-pub fn view(mut v: ui.View<Msg>, _s: State, desk: zonda_ui.Desk) { zonda_ui.stub(mut v, "mask", "U23", desk) }
+/// Messages produced by the Mask Overlay toolbar and canvas drag routing.
+pub enum Msg {
+    SetTool(MaskToolKind)
+    SetBrushRadius(f32)
+    SetApplyMode(InpaintApplyMode)
+    ClearMask
+    PromptChanged(str)
+    SubmitErase
+    SubmitFill
+    SubmitAuto
+    Cancel
+    Nothing
+}
 
-pub fn on(mut _s: State, _msg: Msg, _desk: zonda_ui.Desk, mut _out: zonda_ui.Out, mut _cmds: ui.Cmds<zonda_ui.Msg>) {}
+/// Fallback panel view entry point (the active overlay renders inside `canvas`'s `viewport-layer`
+/// via `view_in_viewport` so its parent hierarchy and slot coordinates match Rust 1:1).
+pub fn view(mut _v: ui.View<Msg>, _s: State, _desk: zonda_ui.Desk) {}
 
-pub fn hear(mut _s: State, _event: zonda_ui.Event, _desk: zonda_ui.Desk, mut _out: zonda_ui.Out) {}
+pub fn State.is_active(s: State) -> bool { s.overlay.is_active() }
+
+pub fn State.target_composition_id(s: State) -> Option<str> { s.overlay.target_composition_id() }
+
+pub fn State.target_page_id(s: State) -> Option<str> { s.overlay.target_page_id() }
+
+pub fn State.target_layer_id(s: State) -> Option<str> { s.overlay.target_layer_id() }
+
+/// Validates the currently selected static layer in `desk` and enters Mask Overlay Mode.
+/// Mirrors `ShellState::enter_inpaint_mask_overlay` (`crates/zonda-ui/src/shell.rs:3859-3894`).
+pub fn State.try_enter(
+    mut s: State,
+    desk: zonda_ui.Desk,
+    active_static: Option<zonda_ui.panels.canvas.ActiveStaticCanvas>,
+    selected_layer_id: Option<str>,
+) -> Result<(), InpaintMaskOverlayError> {
+    let .Some(sel_id) = selected_layer_id else {
+        return .Err(.NoSelectedLayer)
+    }
+    let .Some(m) = desk.mirror else {
+        return .Err(.NoSelectedLayer)
+    }
+    let .Some((comp_id, page_id)) = resolve_active_static_ids(desk, active_static) else {
+        return .Err(.NoSelectedLayer)
+    }
+    s.overlay.enter_for_selected_layer(m.project, comp_id, page_id, sel_id)
+}
+
+/// Cancels Mask Overlay Mode and resets local mask/prompt state.
+/// Mirrors `ShellState::cancel_inpaint_mask_overlay` (`crates/zonda-ui/src/shell.rs:3896-3899`).
+pub fn State.cancel_overlay(mut s: State) {
+    s.overlay.cancel()
+}
+
+/// Checks whether the active mask target still exists as a visible, unlocked Image Layer on
+/// the currently active static page.
+/// Mirrors `ShellState::reconcile_inpaint_mask_overlay` (`crates/zonda-ui/src/shell.rs:3901-3925`).
+pub fn State.is_still_valid(
+    s: State,
+    desk: zonda_ui.Desk,
+    active_static: Option<zonda_ui.panels.canvas.ActiveStaticCanvas>,
+) -> bool {
+    if !s.overlay.is_active() { return false }
+    let .Some(m) = desk.mirror else { return false }
+    let .Some((comp_id, page_id)) = resolve_active_static_ids(desk, active_static) else { return false }
+    if s.overlay.target_composition_id() != .Some(comp_id.clone())
+        || s.overlay.target_page_id() != .Some(page_id.clone()) {
+        return false
+    }
+    let .Some(tid) = s.overlay.target_layer_id() else { return false }
+    let .Some(layer) = find_static_layer(m.project, comp_id, page_id, tid) else { return false }
+    layer.visible && !layer.locked && (layer.content is .Image { .. })
+}
+
+/// Handles a canvas viewport pointer drag while Mask Overlay Mode is active.
+/// Mirrors `ShellState::handle_inpaint_mask_drag` (`crates/zonda-ui/src/shell.rs:3954-3991`).
+pub fn State.handle_viewport_drag(
+    mut s: State,
+    ev: ui.DragEvent,
+    desk: zonda_ui.Desk,
+    canvas: zonda_ui.panels.canvas.State,
+) {
+    if !s.overlay.is_active() { return }
+    let .Some(m) = desk.mirror else { return }
+    let .Some((comp_id, page_id, canvas_w, canvas_h)) = resolve_active_static_page_dims(desk, canvas.active_static) else { return }
+    if !std.f32.is_finite(ev.rect.w) || !std.f32.is_finite(ev.rect.h) || ev.rect.w <= 0.0 || ev.rect.h <= 0.0 {
+        return
+    }
+    let (pass_origin, scale) = match canvas.viewport_site_metrics {
+        .Some(metrics) => (metrics.pass_origin, metrics.scale)
+        .None => ([0.0f32, 0.0f32], 1.0f32)
+    }
+    let .Some(vp) = zonda.canvas_math.CanvasViewportTransform.new(
+        [ev.rect.x, ev.rect.y, ev.rect.w, ev.rect.h],
+        canvas_w,
+        canvas_h,
+        canvas.zoom,
+        [canvas.pan_x, canvas.pan_y],
+        pass_origin,
+        scale,
+    ) else { return }
+
+    let local_start_x = ev.start_x - ev.rect.x
+    let local_start_y = ev.start_y - ev.rect.y
+    let local_pt = match ev.kind {
+        .Start => [local_start_x, local_start_y]
+        .Move | .End | .Cancel => [local_start_x + ev.dx, local_start_y + ev.dy]
+    }
+    let .Some(canvas_pt) = vp.slot_local_to_canvas(local_pt) else { return }
+    let .Some(uv) = s.overlay.canvas_point_to_layer_uv(m.project, comp_id, page_id, canvas_pt) else { return }
+
+    match ev.kind {
+        .Start => s.overlay.begin_drag(uv)
+        .Move => s.overlay.update_drag(uv)
+        .End => {
+            s.overlay.update_drag(uv)
+            s.overlay.end_drag()
+        }
+        .Cancel => {
+            // Drop any in-flight drag preview without committing.
+            s.overlay.set_tool(s.overlay.tool())
+        }
+    }
+}
+
+/// Validates the mask/prompt and submits `POST /v1/media-jobs/inpaint` via `out`.
+/// Mirrors `ShellState::submit_inpaint_mask_edit` (`crates/zonda-ui/src/shell.rs:3927-3952`).
+pub fn State.submit_edit(
+    mut s: State,
+    use_prompt: bool,
+    desk: zonda_ui.Desk,
+    mut out: zonda_ui.Out,
+) {
+    let built = if use_prompt {
+        s.overlay.build_fill_request(.None)
+    } else {
+        s.overlay.build_erase_request(.None)
+    }
+    match move built {
+        .Ok(request) => {
+            s.overlay.cancel()
+            out.ask(.Close)
+            out.ask(.Say(""))
+            let .Some(project_dir) = desk.project_dir() else { return }
+            let encoded = try inpaint_edit_start_body(project_dir, request, desk.launch.config_dir)
+            match move encoded {
+                .Ok(body) => {
+                    out.call_project_edit(desk, TAG_INPAINT_EDIT, "/v1/media-jobs/inpaint", .Some(move body))
+                }
+                .Err(err) => {
+                    out.ask(.Say(desk.say_about("media-jobs-action-failed", "reason", err.message())))
+                }
+            }
+        }
+        .Err(err) => {
+            out.ask(.Say(desk.say(err.message_key())))
+        }
+    }
+}
+
+pub fn on(mut s: State, msg: Msg, desk: zonda_ui.Desk, mut out: zonda_ui.Out, mut _cmds: ui.Cmds<zonda_ui.Msg>) {
+    match msg {
+        .SetTool(tool) => s.overlay.set_tool(tool)
+        .SetBrushRadius(radius) => s.overlay.set_brush_radius(radius)
+        .SetApplyMode(mode) => s.overlay.set_apply_mode(mode)
+        .ClearMask => s.overlay.clear_mask()
+        .PromptChanged(text) => s.overlay.set_prompt(text)
+        .SubmitErase => s.submit_edit(false, desk, mut out)
+        .SubmitFill => s.submit_edit(true, desk, mut out)
+        .SubmitAuto => {
+            let use_prompt = !s.overlay.prompt().trim().is_empty()
+            s.submit_edit(use_prompt, desk, mut out)
+        }
+        .Cancel => {
+            s.overlay.cancel()
+            out.ask(.Close)
+        }
+        .Nothing => {}
+    }
+}
+
+pub fn hear(mut s: State, event: zonda_ui.Event, desk: zonda_ui.Desk, mut out: zonda_ui.Out) {
+    match event {
+        .ProjectChanged => s.overlay.cancel()
+        .Answer { tag, result } => {
+            if tag == TAG_INPAINT_EDIT {
+                if result is .Err(reason) {
+                    out.ask(.Say(desk.say_about("media-jobs-action-failed", "reason", reason)))
+                }
+            }
+        }
+        _ => {}
+    }
+}
+
+priv fn resolve_active_static_ids(
+    desk: zonda_ui.Desk,
+    active_static: Option<zonda_ui.panels.canvas.ActiveStaticCanvas>,
+) -> Option<(str, str)> {
+    if active_static is .Some(a) {
+        return .Some((a.composition_id.clone(), a.page_id.clone()))
+    }
+    let .Some(m) = desk.mirror else { return .None }
+    let .Some(resolved) = zonda_ui.panels.canvas.resolve_active_static_composition(
+        m.project,
+        desk.layout.selection.selected_deliverable_id,
+        desk.composition_id,
+    ) else { return .None }
+    if resolved.pages.is_empty() { return .None }
+    let idx = zonda_ui.panels.canvas.active_page_index_in(resolved.pages.view_of(), desk.page_id)
+    .Some((resolved.id.clone(), resolved.pages[idx].id.clone()))
+}
+
+priv fn resolve_active_static_page_dims(
+    desk: zonda_ui.Desk,
+    active_static: Option<zonda_ui.panels.canvas.ActiveStaticCanvas>,
+) -> Option<(str, str, u32, u32)> {
+    if active_static is .Some(a) {
+        return .Some((a.composition_id.clone(), a.page_id.clone(), a.scene.canvas_width, a.scene.canvas_height))
+    }
+    let .Some(m) = desk.mirror else { return .None }
+    let .Some(resolved) = zonda_ui.panels.canvas.resolve_active_static_composition(
+        m.project,
+        desk.layout.selection.selected_deliverable_id,
+        desk.composition_id,
+    ) else { return .None }
+    if resolved.pages.is_empty() { return .None }
+    let idx = zonda_ui.panels.canvas.active_page_index_in(resolved.pages.view_of(), desk.page_id)
+    let page = resolved.pages[idx]
+    .Some((resolved.id.clone(), page.id.clone(), page.width, page.height))
+}

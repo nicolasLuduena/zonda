@@ -68,7 +68,13 @@ impl ui.App<Msg> for Shell {
             .SetLocale(tag) => s.set_locale(tag)
             .Toggle(one) => s.toggle(one)
             .Show(one) => s.show(one)
-            .ToggleMask => if s.desk.overlay is .None { s.cover(if s.desk.over_canvas == .Some(.Mask) { .None } else { .Some(.Mask) }) }
+            .ToggleMask => if s.desk.overlay is .None {
+                if s.desk.over_canvas == .Some(.Mask) {
+                    s.cancel_inpaint_mask_overlay()
+                } else {
+                    s.enter_inpaint_mask_overlay()
+                }
+            }
             .Escape => s.escape()
             .Section(section) => s.desk.layout.selection.active_resource_section = section
             .Tab(tab) => {
@@ -125,13 +131,16 @@ priv fn Shell.toggle(mut s: Shell, one: Overlay) {
 /// Closes the topmost thing that Escape closes.
 fn Shell.escape(mut s: Shell) {
     if s.desk.overlay is .Some(_) { s.set_overlay(.None) }
-    else if s.desk.over_canvas == .Some(.Mask) { s.cover(.None) }
+    else if s.desk.over_canvas == .Some(.Mask) { s.cancel_inpaint_mask_overlay() }
     else if s.dragging is .Some(_) { s.dragging = .None }
     else { s.cover(.None) }
 }
 
 /// Lays something over the canvas, or takes it away, and tells those who care.
 fn Shell.cover(mut s: Shell, now: Option<OverCanvas>) {
+    if s.desk.over_canvas == .Some(.Mask) && now != .Some(.Mask) {
+        s.panels.mask.cancel_overlay()
+    }
     s.desk.over_canvas = now
     s.tell(.Some(.Chat), .SelectionChanged)
     s.tell(.Some(.Compare), .SelectionChanged)
@@ -143,6 +152,37 @@ fn Shell.uncover(mut s: Shell, one: OverCanvas) { if s.desk.over_canvas == .Some
 priv fn Shell.push_errand(mut s: Shell, from: PanelId, move ask: Ask) {
     if zonda_ui.panels.compare.ends_compare(ask) { s.uncover(.Compare) }
     s.errands.push(Errand { from, ask: move ask })
+}
+
+/// Validates the selected static Image Layer and enters Mask Overlay Mode without mutating the document.
+pub fn Shell.enter_inpaint_mask_overlay(mut s: Shell) {
+    let sel_id = s.panels.canvas.effective_selected_layer_id(s.desk)
+    match s.panels.mask.try_enter(s.desk, s.panels.canvas.active_static, sel_id) {
+        .Ok(()) => {
+            s.desk.notice = .None
+            s.panels.canvas.cancel_active_drag()
+            s.cover(.Some(.Mask))
+        }
+        .Err(err) => {
+            s.desk.notice = .Some(Notice { text: s.desk.say(err.message_key()) })
+        }
+    }
+}
+
+/// Exits Mask Overlay Mode and clears local mask geometry and prompt text.
+pub fn Shell.cancel_inpaint_mask_overlay(mut s: Shell) {
+    s.panels.mask.cancel_overlay()
+    if s.desk.over_canvas == .Some(.Mask) {
+        s.cover(.None)
+    }
+}
+
+/// Cancels Mask Overlay Mode whenever the active mirror, page, or target Image Layer is no longer valid.
+fn Shell.reconcile_inpaint_mask_overlay(mut s: Shell) {
+    if !s.panels.mask.is_active() && s.desk.over_canvas != .Some(.Mask) { return }
+    if !s.panels.mask.is_still_valid(s.desk, s.panels.canvas.active_static) {
+        s.cancel_inpaint_mask_overlay()
+    }
 }
 
 /// Undo and Redo from the keyboard: not under an open drawer, and only when the daemon offers them.
@@ -179,7 +219,7 @@ fn Shell.settle(mut s: Shell) {
 fn Shell.do_ask(mut s: Shell, from: PanelId, move ask: Ask) {
     match ask {
         .Show(one) => s.show(one)
-        .CoverCanvas(one) => s.cover(.Some(one))
+        .CoverCanvas(one) => if one == .Mask { s.enter_inpaint_mask_overlay() } else { s.cover(.Some(one)) }
         .UncoverCanvas(one) => s.uncover(one)
         .CompareTurn { thread_id, turn_id, link } => {
             s.cover(.Some(.Compare))
@@ -200,6 +240,7 @@ fn Shell.do_ask(mut s: Shell, from: PanelId, move ask: Ask) {
             if s.desk.layout.selection.selected_deliverable_id != id {
                 s.desk.layout.selection.selected_deliverable_id = id.clone()
                 s.tell(.None, .SelectionChanged)
+                s.reconcile_inpaint_mask_overlay()
             }
         }
         .SelectComposition { id, page_id } => {
@@ -207,9 +248,15 @@ fn Shell.do_ask(mut s: Shell, from: PanelId, move ask: Ask) {
                 s.desk.composition_id = id.clone()
                 s.desk.page_id = page_id.clone()
                 s.tell(.None, .SelectionChanged)
+                s.reconcile_inpaint_mask_overlay()
             }
         }
-        .SelectLayer(id) => s.desk.layout.selection.selected_layer_id = id.clone()
+        .SelectLayer(id) => {
+            if s.panels.mask.is_active() && s.panels.mask.target_layer_id() != id {
+                s.cancel_inpaint_mask_overlay()
+            }
+            s.desk.layout.selection.selected_layer_id = id.clone()
+        }
         .SetMode(mode) => s.desk.layout.set_mode(mode)
         .SetLocale(tag) => s.set_locale(tag)
         .Say(text) => s.desk.notice = if text == "" { .None } else { .Some(Notice { text: text.clone() }) }
@@ -392,6 +439,7 @@ fn Shell.take_in(mut s: Shell, move news: News) {
         .Synced { ours, picture } => {
             s.adopt(move picture)
             s.tell(.None, .Synced { ours })
+            s.reconcile_inpaint_mask_overlay()
         }
         .RecentChanged(recent) => s.desk.recent = move recent
         .Live(event) => s.tell(.None, .Live { event: move event })
@@ -430,6 +478,7 @@ priv fn Shell.opened(mut s: Shell, move picture: Picture) {
     s.desk.composition_id = .None
     s.desk.page_id = .None
     s.desk.over_canvas = .None
+    s.panels.mask.cancel_overlay()
     s.tell(.None, .ProjectChanged)
 }
 
