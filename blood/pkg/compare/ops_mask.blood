@@ -1,0 +1,582 @@
+// Differential harness operations and seeded generators for `zonda.mask` (`mask.*`).
+namespace zonda.compare
+
+priv fn mask_ops() -> Vec<Op> {
+    [
+        Op { name: "mask.inpaint_proto", ported: true, cases: 2500, least_ok: 35 },
+        Op { name: "mask.matte_proto", ported: true, cases: 2500, least_ok: 35 },
+        Op { name: "mask.rasterize", ported: true, cases: 2500, least_ok: 70 },
+        Op { name: "mask.validate_png", ported: true, cases: 2000, least_ok: 30 },
+    ]
+}
+
+priv fn generate_mask(op: str, mut r: std.rand.Rng) -> str {
+    match op {
+        "mask.inpaint_proto" => gen_inpaint_proto_case(mut r),
+        "mask.matte_proto" => gen_matte_proto_case(mut r),
+        "mask.rasterize" => gen_rasterize_case(mut r),
+        "mask.validate_png" => gen_validate_png_case(mut r),
+        _ => "{}",
+    }
+}
+
+priv fn mask_f_str(v: u64, denom: u64) -> str {
+    let whole = v / denom
+    let rem = v % denom
+    if rem == 0 {
+        "$whole.0"
+    } else if denom == 1000 {
+        let d0 = rem / 100
+        let d1 = (rem / 10) % 10
+        let d2 = rem % 10
+        "$whole.$d0$d1$d2"
+    } else {
+        let f = v.to_f64() / denom.to_f64()
+        let out: str = ""
+        std.text.push_f64_shortest_compact(mut out, f)
+        out
+    }
+}
+
+priv fn rand_unit_str(mut r: std.rand.Rng) -> str {
+    match r.below(8) {
+        0 => "0.0",
+        1 => "1.0",
+        2 => "0.5",
+        3 => "0.25",
+        4 => "0.75",
+        _ => mask_f_str(r.below(1001), 1000),
+    }
+}
+
+priv fn rand_valid_rect_json(mut r: std.rand.Rng) -> str {
+    let xi = r.below(900)
+    let yi = r.below(900)
+    let max_w = 1000 - xi
+    let max_h = 1000 - yi
+    let wi = r.below(max_w) + 1
+    let hi = r.below(max_h) + 1
+    "{\"x\":${mask_f_str(xi, 1000)},\"y\":${mask_f_str(yi, 1000)},\"width\":${mask_f_str(wi, 1000)},\"height\":${mask_f_str(hi, 1000)}}"
+}
+
+priv fn rand_valid_stroke_json(mut r: std.rand.Rng, max_pts: u64) -> str {
+    let pt_count = r.below(max_pts) + 1
+    let pts: Vec<str> = []
+    for _ in 0..pt_count {
+        pts.push("{\"x\":${rand_unit_str(mut r)},\"y\":${rand_unit_str(mut r)}}")
+    }
+    let rad = match r.below(8) {
+        0 => "0.00001",
+        1 => "0.01",
+        2 => "0.05",
+        3 => "0.125",
+        4 => "0.25",
+        5 => "1.0",
+        _ => mask_f_str(r.below(400) + 1, 1000),
+    }
+    "{\"points\":[${std.text.join(pts, ",")}],\"radius\":$rad}"
+}
+
+priv fn rand_valid_mask_json(mut r: std.rand.Rng, allow_cache: bool) -> str {
+    let kind_roll = if allow_cache { r.below(3) } else { r.below(2) }
+    match kind_roll {
+        0 => {
+            let n = r.below(4) + 1
+            let rects: Vec<str> = []
+            for _ in 0..n { rects.push(rand_valid_rect_json(mut r)) }
+            "{\"kind\":\"normalized_rects\",\"rects\":[${std.text.join(rects, ",")}]}"
+        },
+        1 => {
+            let n = r.below(3) + 1
+            let strokes: Vec<str> = []
+            for _ in 0..n { strokes.push(rand_valid_stroke_json(mut r, 5)) }
+            "{\"kind\":\"brush_strokes\",\"strokes\":[${std.text.join(strokes, ",")}]}"
+        },
+        _ => {
+            let paths = [
+                ".zonda/cache/mask.png",
+                ".zonda/cache/inpaint_masks/job-42.png",
+                ".zonda/cache/sub/nested/MASK.PNG",
+            ]
+            "{\"kind\":\"cache_mask_path\",\"path\":${std.json.encode(paths[r.below(paths.len())])}}"
+        },
+    }
+}
+
+// ============================================================================
+// 1. mask.inpaint_proto
+// ============================================================================
+
+priv fn gen_inpaint_proto_case(mut r: std.rand.Rng) -> str {
+    let roll = r.below(1000)
+    if roll < 320 {
+        // Valid InpaintEditRequest
+        let parts: Vec<str> = []
+        let apply_mode_roll = r.below(4)
+        let has_layer = apply_mode_roll >= 2 || r.below(2) == 0
+        let has_asset = !has_layer || r.below(2) == 0
+        if has_asset { parts.push("\"asset_id\":\"media-${r.below(20)}\"") }
+        if r.below(2) == 0 { parts.push("\"composition_id\":\"comp-${r.below(5)}\"") }
+        if r.below(2) == 0 { parts.push("\"page_id\":\"page-${r.below(5)}\"") }
+        if has_layer { parts.push("\"layer_id\":\"layer-${r.below(10)}\"") }
+        if r.below(2) == 0 {
+            let tools = ["mock.inpaint.local", "a", "tool_v2-beta.1", "x.y.z"]
+            parts.push("\"tool_id\":${std.json.encode(tools[r.below(tools.len())])}")
+        }
+        parts.push("\"mask\":${rand_valid_mask_json(mut r, true)}")
+        match r.below(6) {
+            0 => parts.push("\"prompt\":null"),
+            1 => parts.push("\"prompt\":\"\""),
+            2 => parts.push("\"prompt\":\"  \\t\\n\\u00a0 \""),
+            3 => parts.push("\"prompt\":\"  clean ceramic surface  \""),
+            4 => parts.push("\"prompt\":\"warm sunlight\""),
+            _ => {},
+        }
+        if r.below(3) == 0 { parts.push("\"seed\":${r.below(100_000)}") }
+        match apply_mode_roll {
+            0 => {},
+            1 => parts.push("\"apply_mode\":\"import_only\""),
+            2 => parts.push("\"apply_mode\":\"replace_layer_asset\""),
+            _ => parts.push("\"apply_mode\":\"add_layer_above\""),
+        }
+        let body = "{${std.text.join(parts, ",")}}"
+        "{\"mode\":\"request\",\"text\":${std.json.encode(body)}}"
+    } else if roll < 440 {
+        // Valid InpaintMask
+        let body = rand_valid_mask_json(mut r, true)
+        "{\"mode\":\"mask\",\"text\":${std.json.encode(body)}}"
+    } else if roll < 540 {
+        // Valid InpaintEditResult
+        let mode_str = if r.below(2) == 0 { "erase" } else { "inpaint" }
+        let apply_modes = ["import_only", "replace_layer_asset", "add_layer_above"]
+        let am = apply_modes[r.below(apply_modes.len())]
+        let parts: Vec<str> = [
+            "\"job_id\":\"mjob-${r.below(50)}\"",
+            "\"tool_id\":\"mock.inpaint\"",
+            "\"mode\":\"$mode_str\"",
+            "\"source_asset_id\":\"media-1\"",
+            "\"apply_mode\":\"$am\"",
+        ]
+        if r.below(2) == 0 { parts.push("\"output_asset_id\":\"media-out-1\"") }
+        if r.below(2) == 0 { parts.push("\"output_relative_path\":\"assets/out.png\"") }
+        if r.below(2) == 0 { parts.push("\"applied_layer_id\":\"layer-1\"") }
+        let body = "{${std.text.join(parts, ",")}}"
+        "{\"mode\":\"result\",\"text\":${std.json.encode(body)}}"
+    } else if roll < 800 {
+        // Domain validation failures (InvalidField / Doc.InvalidField / Doc.PathTraversal)
+        let bad_cases = [
+            // Missing target
+            ("request", "{\"mask\":{\"kind\":\"normalized_rects\",\"rects\":[{\"x\":0.1,\"y\":0.1,\"width\":0.2,\"height\":0.2}]}}"),
+            // ReplaceLayerAsset without layer_id
+            ("request", "{\"asset_id\":\"m1\",\"apply_mode\":\"replace_layer_asset\",\"mask\":{\"kind\":\"normalized_rects\",\"rects\":[{\"x\":0.1,\"y\":0.1,\"width\":0.2,\"height\":0.2}]}}"),
+            // AddLayerAbove without layer_id
+            ("request", "{\"asset_id\":\"m1\",\"apply_mode\":\"add_layer_above\",\"mask\":{\"kind\":\"normalized_rects\",\"rects\":[{\"x\":0.1,\"y\":0.1,\"width\":0.2,\"height\":0.2}]}}"),
+            // Invalid asset_id (Doc.InvalidField)
+            ("request", "{\"asset_id\":\"../evil\",\"mask\":{\"kind\":\"normalized_rects\",\"rects\":[{\"x\":0.1,\"y\":0.1,\"width\":0.2,\"height\":0.2}]}}"),
+            // Invalid tool_id
+            ("request", "{\"asset_id\":\"m1\",\"tool_id\":\".leading\",\"mask\":{\"kind\":\"normalized_rects\",\"rects\":[{\"x\":0.1,\"y\":0.1,\"width\":0.2,\"height\":0.2}]}}"),
+            ("request", "{\"asset_id\":\"m1\",\"tool_id\":\"a..b\",\"mask\":{\"kind\":\"normalized_rects\",\"rects\":[{\"x\":0.1,\"y\":0.1,\"width\":0.2,\"height\":0.2}]}}"),
+            ("request", "{\"asset_id\":\"m1\",\"tool_id\":\"bad tool\",\"mask\":{\"kind\":\"normalized_rects\",\"rects\":[{\"x\":0.1,\"y\":0.1,\"width\":0.2,\"height\":0.2}]}}"),
+            // NUL in prompt
+            ("request", "{\"asset_id\":\"m1\",\"prompt\":\"a\\u0000b\",\"mask\":{\"kind\":\"normalized_rects\",\"rects\":[{\"x\":0.1,\"y\":0.1,\"width\":0.2,\"height\":0.2}]}}"),
+            // Empty rects / bad rect coords
+            ("mask", "{\"kind\":\"normalized_rects\",\"rects\":[]}"),
+            ("mask", "{\"kind\":\"normalized_rects\",\"rects\":[{\"x\":-0.1,\"y\":0.0,\"width\":0.5,\"height\":0.5}]}"),
+            ("mask", "{\"kind\":\"normalized_rects\",\"rects\":[{\"x\":0.0,\"y\":0.0,\"width\":0.0,\"height\":0.5}]}"),
+            ("mask", "{\"kind\":\"normalized_rects\",\"rects\":[{\"x\":0.6,\"y\":0.0,\"width\":0.5,\"height\":0.5}]}"),
+            ("mask", "{\"kind\":\"normalized_rects\",\"rects\":[{\"x\":1e39,\"y\":0.0,\"width\":0.5,\"height\":0.5}]}"),
+            // Bad brush strokes
+            ("mask", "{\"kind\":\"brush_strokes\",\"strokes\":[]}"),
+            ("mask", "{\"kind\":\"brush_strokes\",\"strokes\":[{\"points\":[],\"radius\":0.1}]}"),
+            ("mask", "{\"kind\":\"brush_strokes\",\"strokes\":[{\"points\":[{\"x\":0.5,\"y\":0.5}],\"radius\":0.0}]}"),
+            ("mask", "{\"kind\":\"brush_strokes\",\"strokes\":[{\"points\":[{\"x\":0.5,\"y\":0.5}],\"radius\":1.01}]}"),
+            ("mask", "{\"kind\":\"brush_strokes\",\"strokes\":[{\"points\":[{\"x\":-0.01,\"y\":0.5}],\"radius\":0.1}]}"),
+            // Bad cache mask paths
+            ("mask", "{\"kind\":\"cache_mask_path\",\"path\":\"\"}"),
+            ("mask", "{\"kind\":\"cache_mask_path\",\"path\":\" .zonda/cache/m.png\"}"),
+            ("mask", "{\"kind\":\"cache_mask_path\",\"path\":\"assets/hero.png\"}"),
+            ("mask", "{\"kind\":\"cache_mask_path\",\"path\":\".zonda/cache/\"}"),
+            ("mask", "{\"kind\":\"cache_mask_path\",\"path\":\".zonda/cache/../escape.png\"}"),
+            ("mask", "{\"kind\":\"cache_mask_path\",\"path\":\".zonda/cache/.hidden.png\"}"),
+            ("mask", "{\"kind\":\"cache_mask_path\",\"path\":\".zonda/cache/.png\"}"),
+            ("mask", "{\"kind\":\"cache_mask_path\",\"path\":\".zonda/cache/mask.jpg\"}"),
+            ("mask", "{\"kind\":\"cache_mask_path\",\"path\":\".zonda/cache/a:b.png\"}"),
+            ("mask", "{\"kind\":\"cache_mask_path\",\"path\":\".zonda/cache/a\\u0007b.png\"}"),
+        ]
+        let pick = bad_cases[r.below(bad_cases.len())]
+        "{\"mode\":${std.json.encode(pick.0)},\"text\":${std.json.encode(pick.1)}}"
+    } else {
+        // Malformed JSON: Eof, Syntax, Data (unknown field, duplicate field, wrong type, unknown variant)
+        let bad_json = [
+            ("request", ""),
+            ("request", "{bad"),
+            ("request", "{\"asset_id\":\"m1\",\"mask\":{\"kind\":\"normalized_rects\",\"rects\":[]},\"extra\":1}"),
+            ("request", "{\"asset_id\":\"m1\",\"asset_id\":\"m2\",\"mask\":{\"kind\":\"normalized_rects\",\"rects\":[]}}"),
+            ("request", "{\"asset_id\":\"m1\",\"apply_mode\":null,\"mask\":{\"kind\":\"normalized_rects\",\"rects\":[]}}"),
+            ("request", "{\"asset_id\":\"m1\",\"apply_mode\":\"bogus\",\"mask\":{\"kind\":\"normalized_rects\",\"rects\":[]}}"),
+            ("request", "{\"asset_id\":\"m1\",\"seed\":-1,\"mask\":{\"kind\":\"normalized_rects\",\"rects\":[]}}"),
+            ("mask", "{\"kind\":\"unknown_kind\"}"),
+            ("mask", "{\"rects\":[]}"),
+            ("mask", "{\"kind\":\"normalized_rects\",\"rects\":[{\"x\":0.1,\"y\":0.1,\"width\":0.2,\"height\":0.2,\"z\":1}]}"),
+            ("mask", "{\"kind\":\"cache_mask_path\",\"path\":\".zonda/cache/m.png\",\"extra\":true}"),
+            ("mask", "{\"kind\":\"normalized_rects\",\"rects\":[{\"x\":1e400,\"y\":0.0,\"width\":0.5,\"height\":0.5}]}"),
+            ("result", "{\"job_id\":\"j\",\"tool_id\":\"t\",\"mode\":\"bogus\",\"source_asset_id\":\"s\",\"apply_mode\":\"import_only\"}"),
+            ("result", "{\"job_id\":\"j\",\"tool_id\":\"t\",\"mode\":\"erase\",\"source_asset_id\":\"s\",\"apply_mode\":\"import_only\",\"extra\":1}"),
+            ("result", "{\"job_id\":\"j\"}"),
+        ]
+        let pick = bad_json[r.below(bad_json.len())]
+        "{\"mode\":${std.json.encode(pick.0)},\"text\":${std.json.encode(pick.1)}}"
+    }
+}
+
+// ============================================================================
+// 2. mask.matte_proto
+// ============================================================================
+
+priv fn rand_valid_hint_json(mut r: std.rand.Rng) -> str {
+    if r.below(2) == 0 {
+        "{\"kind\":\"point\",\"x\":${rand_unit_str(mut r)},\"y\":${rand_unit_str(mut r)}}"
+    } else {
+        let xi = r.below(900)
+        let yi = r.below(900)
+        let wi = r.below(1000 - xi) + 1
+        let hi = r.below(1000 - yi) + 1
+        "{\"kind\":\"box\",\"x\":${mask_f_str(xi, 1000)},\"y\":${mask_f_str(yi, 1000)},\"width\":${mask_f_str(wi, 1000)},\"height\":${mask_f_str(hi, 1000)}}"
+    }
+}
+
+priv fn gen_matte_proto_case(mut r: std.rand.Rng) -> str {
+    let roll = r.below(1000)
+    if roll < 300 {
+        // Valid MatteSegmentRequest
+        let parts: Vec<str> = []
+        let am_roll = r.below(4)
+        let has_layer = am_roll >= 2 || r.below(2) == 0
+        let has_asset = !has_layer || r.below(2) == 0
+        if has_asset { parts.push("\"asset_id\":\"media-${r.below(15)}\"") }
+        if r.below(2) == 0 { parts.push("\"composition_id\":\"comp-${r.below(4)}\"") }
+        if r.below(2) == 0 { parts.push("\"page_id\":\"page-${r.below(4)}\"") }
+        if has_layer { parts.push("\"layer_id\":\"layer-${r.below(8)}\"") }
+        if r.below(2) == 0 { parts.push("\"tool_id\":\"user.matte.birefnet\"") }
+        match r.below(3) {
+            0 => parts.push("\"foreground_hint\":${rand_valid_hint_json(mut r)}"),
+            1 => parts.push("\"foreground_hint\":null"),
+            _ => {},
+        }
+        match am_roll {
+            0 => {},
+            1 => parts.push("\"apply_mode\":\"import_only\""),
+            2 => parts.push("\"apply_mode\":\"replace_layer_asset\""),
+            _ => parts.push("\"apply_mode\":\"add_layer_above\""),
+        }
+        let body = "{${std.text.join(parts, ",")}}"
+        "{\"mode\":\"request\",\"text\":${std.json.encode(body)}}"
+    } else if roll < 420 {
+        // Valid MatteForegroundHint
+        let body = rand_valid_hint_json(mut r)
+        "{\"mode\":\"hint\",\"text\":${std.json.encode(body)}}"
+    } else if roll < 540 {
+        // Valid MatteSegmentResult
+        let am_roll = r.below(3)
+        let am = match am_roll {
+            0 => "import_only",
+            1 => "replace_layer_asset",
+            _ => "add_layer_above",
+        }
+        let w = r.below(2048) + 1
+        let h = r.below(2048) + 1
+        let hex_ch = ["0", "a", "f", "9"][r.below(4)]
+        let sha = hex_ch.repeat(64)
+        let parts: Vec<str> = [
+            "\"job_id\":\"media-job-${r.below(50)}\"",
+            "\"tool_id\":\"user.matte.birefnet\"",
+            "\"source_asset_id\":\"media-src\"",
+            "\"output_asset_id\":\"media-cut-${r.below(50)}\"",
+            "\"relative_path\":\"assets/cutout-${r.below(20)}.png\"",
+            "\"width\":$w",
+            "\"height\":$h",
+            "\"sha256\":\"$sha\"",
+            "\"apply_mode\":\"$am\"",
+        ]
+        if r.below(2) == 0 { parts.push("\"composition_id\":\"comp-main\"") }
+        if r.below(2) == 0 { parts.push("\"page_id\":\"page-1\"") }
+        if am_roll >= 1 { parts.push("\"target_layer_id\":\"layer-subject\"") }
+        if am_roll == 2 { parts.push("\"created_layer_id\":\"layer-subject-cutout\"") }
+        if r.below(2) == 0 { parts.push("\"revision\":${r.below(100)}") }
+        let body = "{${std.text.join(parts, ",")}}"
+        "{\"mode\":\"result\",\"text\":${std.json.encode(body)}}"
+    } else if roll < 800 {
+        // Validation errors
+        let sha = "a".repeat(64)
+        let bad_cases = [
+            ("request", "{}"),
+            ("request", "{\"asset_id\":\"m1\",\"apply_mode\":\"replace_layer_asset\"}"),
+            ("request", "{\"asset_id\":\"m1\",\"apply_mode\":\"add_layer_above\"}"),
+            ("request", "{\"asset_id\":\"a..b\"}"),
+            ("request", "{\"asset_id\":\"../escape\"}"),
+            ("request", "{\"asset_id\":\"m1\",\"tool_id\":\"bad..tool\"}"),
+            ("hint", "{\"kind\":\"point\",\"x\":-0.01,\"y\":0.5}"),
+            ("hint", "{\"kind\":\"point\",\"x\":1.01,\"y\":0.5}"),
+            ("hint", "{\"kind\":\"box\",\"x\":0.0,\"y\":0.0,\"width\":0.0,\"height\":0.5}"),
+            ("hint", "{\"kind\":\"box\",\"x\":1.0,\"y\":0.0,\"width\":1e-17,\"height\":0.5}"),
+            ("hint", "{\"kind\":\"box\",\"x\":1e-17,\"y\":0.0,\"width\":1.0,\"height\":0.5}"),
+            ("hint", "{\"kind\":\"box\",\"x\":0.0,\"y\":1.0,\"width\":0.5,\"height\":1e-17}"),
+            ("hint", "{\"kind\":\"box\",\"x\":0.6,\"y\":0.1,\"width\":0.5,\"height\":0.5}"),
+            ("result", "{\"job_id\":\"j\",\"tool_id\":\"t\",\"source_asset_id\":\"s\",\"output_asset_id\":\"o\",\"relative_path\":\"assets/.\",\"width\":16,\"height\":16,\"sha256\":\"$sha\",\"apply_mode\":\"import_only\"}"),
+            ("result", "{\"job_id\":\"j\",\"tool_id\":\"t\",\"source_asset_id\":\"s\",\"output_asset_id\":\"o\",\"relative_path\":\"assets/dir/\",\"width\":16,\"height\":16,\"sha256\":\"$sha\",\"apply_mode\":\"import_only\"}"),
+            ("result", "{\"job_id\":\"j\",\"tool_id\":\"t\",\"source_asset_id\":\"s\",\"output_asset_id\":\"o\",\"relative_path\":\"assets//a.png\",\"width\":16,\"height\":16,\"sha256\":\"$sha\",\"apply_mode\":\"import_only\"}"),
+            ("result", "{\"job_id\":\"j\",\"tool_id\":\"t\",\"source_asset_id\":\"s\",\"output_asset_id\":\"o\",\"relative_path\":\"../escape.png\",\"width\":16,\"height\":16,\"sha256\":\"$sha\",\"apply_mode\":\"import_only\"}"),
+            ("result", "{\"job_id\":\"j\",\"tool_id\":\"t\",\"source_asset_id\":\"s\",\"output_asset_id\":\"o\",\"relative_path\":\"assets/a.png\",\"width\":0,\"height\":16,\"sha256\":\"$sha\",\"apply_mode\":\"import_only\"}"),
+            ("result", "{\"job_id\":\"j\",\"tool_id\":\"t\",\"source_asset_id\":\"s\",\"output_asset_id\":\"o\",\"relative_path\":\"assets/a.png\",\"width\":16385,\"height\":16,\"sha256\":\"$sha\",\"apply_mode\":\"import_only\"}"),
+            ("result", "{\"job_id\":\"j\",\"tool_id\":\"t\",\"source_asset_id\":\"s\",\"output_asset_id\":\"o\",\"relative_path\":\"assets/a.png\",\"width\":16,\"height\":16,\"sha256\":\"ABC\",\"apply_mode\":\"import_only\"}"),
+            ("result", "{\"job_id\":\"j\",\"tool_id\":\"t\",\"source_asset_id\":\"s\",\"output_asset_id\":\"o\",\"relative_path\":\"assets/a.png\",\"width\":16,\"height\":16,\"sha256\":\"$sha\",\"apply_mode\":\"replace_layer_asset\"}"),
+            ("result", "{\"job_id\":\"j\",\"tool_id\":\"t\",\"source_asset_id\":\"s\",\"output_asset_id\":\"o\",\"relative_path\":\"assets/a.png\",\"width\":16,\"height\":16,\"sha256\":\"$sha\",\"apply_mode\":\"add_layer_above\",\"target_layer_id\":\"l1\"}"),
+        ]
+        let pick = bad_cases[r.below(bad_cases.len())]
+        "{\"mode\":${std.json.encode(pick.0)},\"text\":${std.json.encode(pick.1)}}"
+    } else if roll < 920 {
+        // Malformed JSON / unknown fields / nesting depth
+        let bad_json = [
+            ("request", ""),
+            ("request", "{\"asset_id\":\"m1\",\"rogue\":true}"),
+            ("request", "{\"asset_id\":\"m1\",\"apply_mode\":\"overwrite_source\"}"),
+            ("request", "${"[".repeat(65)}${"]".repeat(65)}"),
+            ("hint", "{\"kind\":\"point\",\"x\":0.5,\"y\":0.5,\"extra\":1}"),
+            ("hint", "{\"kind\":\"circle\",\"x\":0.5,\"y\":0.5}"),
+            ("hint", "{\"kind\":\"point\",\"x\":1e400,\"y\":0.5}"),
+            ("result", "{\"job_id\":\"j\",\"unexpected\":1}"),
+        ]
+        let pick = bad_json[r.below(bad_json.len())]
+        "{\"mode\":${std.json.encode(pick.0)},\"text\":${std.json.encode(pick.1)}}"
+    } else {
+        // Invalid UTF-8 bytes on MatteSegmentRequest::from_json_bytes
+        let hexes = ["ff", "7bff7d", "7b2261223a22c328227d", "7b2261223a22eda080227d"]
+        "{\"mode\":\"request\",\"hex\":\"${hexes[r.below(hexes.len())]}\"}"
+    }
+}
+
+// ============================================================================
+// 3. mask.rasterize
+// ============================================================================
+
+priv fn gen_rasterize_case(mut r: std.rand.Rng) -> str {
+    let roll = r.below(1000)
+    if roll < 680 {
+        // Seeded random brush strokes & capsules across diverse dimensions and edge geometries.
+        let (w, h) = match r.below(8) {
+            0 => (1u64, 1u64),
+            1 => (r.below(16) + 1, r.below(16) + 1),
+            2 => (r.below(64) + 1, r.below(64) + 1),
+            3 => (r.below(96) + 1, r.below(96) + 1),
+            4 => (128u64, 37u64),
+            5 => (37u64, 128u64),
+            6 => (192u64, 128u64),
+            _ => (256u64, 192u64),
+        }
+        let stroke_count = r.below(5) + 1
+        let strokes: Vec<str> = []
+        for s_i in 0..stroke_count {
+            let geom = r.below(7)
+            if geom == 0 {
+                // Single-point dot
+                let pt = "{\"x\":${rand_unit_str(mut r)},\"y\":${rand_unit_str(mut r)}}"
+                let rad = mask_f_str(r.below(300) + 1, 1000)
+                strokes.push("{\"points\":[$pt],\"radius\":$rad}")
+            } else if geom == 1 {
+                // Strictly horizontal segment (tests inv_aby == 0 slab branch)
+                let y = rand_unit_str(mut r)
+                let rad = mask_f_str(r.below(250) + 1, 1000)
+                strokes.push("{\"points\":[{\"x\":${rand_unit_str(mut r)},\"y\":$y},{\"x\":${rand_unit_str(mut r)},\"y\":$y}],\"radius\":$rad}")
+            } else if geom == 2 {
+                // Strictly vertical segment (tests abx == 0 slab branch)
+                let x = rand_unit_str(mut r)
+                let rad = mask_f_str(r.below(250) + 1, 1000)
+                strokes.push("{\"points\":[{\"x\":$x,\"y\":${rand_unit_str(mut r)}},{\"x\":$x,\"y\":${rand_unit_str(mut r)}}],\"radius\":$rad}")
+            } else if geom == 3 {
+                // Degenerate zero-length two-point segment + reversed duplicate
+                let x = rand_unit_str(mut r)
+                let y = rand_unit_str(mut r)
+                let rad = mask_f_str(r.below(200) + 1, 1000)
+                strokes.push("{\"points\":[{\"x\":$x,\"y\":$y},{\"x\":$x,\"y\":$y}],\"radius\":$rad}")
+            } else if geom == 4 && s_i == 0 {
+                // Diagonal corner-to-corner with tiny sub-pixel radius
+                strokes.push("{\"points\":[{\"x\":0.0,\"y\":0.0},{\"x\":1.0,\"y\":1.0},{\"x\":0.0,\"y\":1.0},{\"x\":1.0,\"y\":0.0}],\"radius\":0.00001}")
+            } else if geom == 5 {
+                // Large radius triggering full_row fast path
+                let rad = if r.below(2) == 0 { "1.0" } else { "0.6" }
+                strokes.push("{\"points\":[{\"x\":${rand_unit_str(mut r)},\"y\":${rand_unit_str(mut r)}},{\"x\":${rand_unit_str(mut r)},\"y\":${rand_unit_str(mut r)}}],\"radius\":$rad}")
+            } else {
+                strokes.push(rand_valid_stroke_json(mut r, 6))
+            }
+        }
+        let mask = "{\"kind\":\"brush_strokes\",\"strokes\":[${std.text.join(strokes, ",")}]}"
+        "{\"mask\":${std.json.encode(mask)},\"width\":$w,\"height\":$h}"
+    } else if roll < 900 {
+        // Seeded NormalizedRects
+        let w = r.below(96) + 1
+        let h = r.below(96) + 1
+        let n = r.below(5) + 1
+        let rects: Vec<str> = []
+        for _ in 0..n { rects.push(rand_valid_rect_json(mut r)) }
+        let mask = "{\"kind\":\"normalized_rects\",\"rects\":[${std.text.join(rects, ",")}]}"
+        "{\"mask\":${std.json.encode(mask)},\"width\":$w,\"height\":$h}"
+    } else {
+        // Invalid dimensions or invalid mask
+        match r.below(5) {
+            0 => "{\"mask\":\"{\\\"kind\\\":\\\"normalized_rects\\\",\\\"rects\\\":[{\\\"x\\\":0.0,\\\"y\\\":0.0,\\\"width\\\":1.0,\\\"height\\\":1.0}]}\",\"width\":0,\"height\":16}",
+            1 => "{\"mask\":\"{\\\"kind\\\":\\\"normalized_rects\\\",\\\"rects\\\":[{\\\"x\\\":0.0,\\\"y\\\":0.0,\\\"width\\\":1.0,\\\"height\\\":1.0}]}\",\"width\":16385,\"height\":16}",
+            2 => "{\"mask\":\"{\\\"kind\\\":\\\"normalized_rects\\\",\\\"rects\\\":[]}\",\"width\":16,\"height\":16}",
+            3 => "{\"mask\":\"{\\\"kind\\\":\\\"brush_strokes\\\",\\\"strokes\\\":[{\\\"points\\\":[{\\\"x\\\":0.5,\\\"y\\\":0.5}],\\\"radius\\\":0.0}]}\",\"width\":16,\"height\":16}",
+            _ => "{\"mask\":\"not json\",\"width\":16,\"height\":16}",
+        }
+    }
+}
+
+// ============================================================================
+// 4. mask.validate_png
+// ============================================================================
+
+priv fn push_png_chunk(mut out: std.bytes.Bytes, tag: [u8], payload: [u8]) {
+    out.push_u32_be(payload.len().to_u32())
+    let crc_start = out.len()
+    out.push_bytes(tag)
+    out.push_bytes(payload)
+    let crc = std.hash.crc32(out.view_of()[crc_start..out.len()])
+    out.push_u32_be(crc)
+}
+
+priv fn make_valid_png(w: u32, h: u32, color_type: u8, bit_depth: u8, mut r: std.rand.Rng) -> Vec<u8> {
+    let bpp: u64 = match color_type {
+        0u8 => if bit_depth == 16u8 { 2 } else { 1 },
+        2u8 => if bit_depth == 16u8 { 6 } else { 3 },
+        3u8 => 1,
+        4u8 => if bit_depth == 16u8 { 4 } else { 2 },
+        _ => if bit_depth == 16u8 { 8 } else { 4 },
+    }
+    let row_bytes = w.to_u64() * bpp
+    let raw = std.bytes.Bytes.with_capacity((row_bytes + 1) * h.to_u64())
+    for _ in 0..h.to_u64() {
+        raw.push_byte(0u8)
+        for _ in 0..row_bytes {
+            let v = if color_type == 3u8 { r.below(4).to_u8() } else { r.below(256).to_u8() }
+            raw.push_byte(v)
+        }
+    }
+    let compressed = std.compress.deflate.deflate_zlib(raw.view_of())
+
+    let out = std.bytes.Bytes.new()
+    out.push_bytes([0x89u8, 0x50u8, 0x4Eu8, 0x47u8, 0x0Du8, 0x0Au8, 0x1Au8, 0x0Au8])
+    let ihdr = std.bytes.Bytes.new()
+    ihdr.push_u32_be(w)
+    ihdr.push_u32_be(h)
+    ihdr.push_byte(bit_depth)
+    ihdr.push_byte(color_type)
+    ihdr.push_byte(0u8)
+    ihdr.push_byte(0u8)
+    ihdr.push_byte(0u8)
+    push_png_chunk(mut out, b"IHDR", ihdr.view_of())
+    if color_type == 3u8 {
+        let plte: [u8; 12] = [0u8, 0u8, 0u8, 255u8, 255u8, 255u8, 128u8, 128u8, 128u8, 255u8, 0u8, 0u8]
+        push_png_chunk(mut out, b"PLTE", plte)
+    }
+    push_png_chunk(mut out, b"IDAT", compressed.view_of())
+    push_png_chunk(mut out, b"IEND", [])
+    std.bytes.Bytes.into_vec(move out)
+}
+
+priv fn make_oversized_ihdr_png(w: u32, h: u32) -> Vec<u8> {
+    let out = std.bytes.Bytes.new()
+    out.push_bytes([0x89u8, 0x50u8, 0x4Eu8, 0x47u8, 0x0Du8, 0x0Au8, 0x1Au8, 0x0Au8])
+    let ihdr = std.bytes.Bytes.new()
+    ihdr.push_u32_be(w)
+    ihdr.push_u32_be(h)
+    ihdr.push_bytes([8u8, 0u8, 0u8, 0u8, 0u8])
+    push_png_chunk(mut out, b"IHDR", ihdr.view_of())
+    push_png_chunk(mut out, b"IDAT", [0x78u8, 0x9Cu8, 0x03u8, 0x00u8, 0x00u8, 0x00u8, 0x00u8, 0x01u8])
+    push_png_chunk(mut out, b"IEND", [])
+    std.bytes.Bytes.into_vec(move out)
+}
+
+priv fn gen_validate_png_case(mut r: std.rand.Rng) -> str {
+    let roll = r.below(1000)
+    if roll < 420 {
+        // Valid PNG across all color types (L8, RGB8, LA8, RGBA8, Indexed, L16) matching expected dims.
+        let w = (r.below(24) + 1).to_u32()
+        let h = (r.below(24) + 1).to_u32()
+        let (ct, bd) = match r.below(6) {
+            0 => (0u8, 8u8),
+            1 => (2u8, 8u8),
+            2 => (4u8, 8u8),
+            3 => (6u8, 8u8),
+            4 => (3u8, 8u8),
+            _ => (0u8, 16u8),
+        }
+        let png = make_valid_png(w, h, ct, bd, mut r)
+        "{\"hex\":\"${std.enc.hex_str(png.view_of())}\",\"expected_width\":$w,\"expected_height\":$h}"
+    } else if roll < 620 {
+        // Wrong size: smaller OR larger than expected!
+        let w = (r.below(20) + 2).to_u32()
+        let h = (r.below(20) + 2).to_u32()
+        let ct: u8 = if r.below(2) == 0 { 0u8 } else { 6u8 }
+        let png = make_valid_png(w, h, ct, 8u8, mut r)
+        let (ew, eh) = match r.below(4) {
+            0 => (w + 1u32, h),
+            1 => (w, h + 1u32),
+            2 => (w - 1u32, h),
+            _ => (w, h - 1u32),
+        }
+        "{\"hex\":\"${std.enc.hex_str(png.view_of())}\",\"expected_width\":$ew,\"expected_height\":$eh}"
+    } else if roll < 740 {
+        // Oversized / bomb IHDR dimensions
+        let (bw, bh) = match r.below(4) {
+            0 => (16_385u32, 16u32),
+            1 => (65_536u32, 65_536u32),
+            2 => (0u32, 16u32),
+            _ => (10_000u32, 10_000u32),
+        }
+        let png = make_oversized_ihdr_png(bw, bh)
+        "{\"hex\":\"${std.enc.hex_str(png.view_of())}\",\"expected_width\":32,\"expected_height\":32}"
+    } else if roll < 900 {
+        // Malformed PNGs: truncated, bad IHDR CRC, corrupted IDAT zlib, bad IDAT CRC
+        let w = (r.below(12) + 2).to_u32()
+        let h = (r.below(12) + 2).to_u32()
+        let png = make_valid_png(w, h, 0u8, 8u8, mut r)
+        match r.below(4) {
+            0 => {
+                // Truncate randomly after signature (keep >= 8 bytes so signature passes)
+                let cut = 8 + r.below(png.len() - 8)
+                let sub = png.slice(0, cut)
+                "{\"hex\":\"${std.enc.hex_str(sub.view_of())}\",\"expected_width\":$w,\"expected_height\":$h}"
+            },
+            1 => {
+                // Flip a byte in IHDR CRC
+                png[30] = png[30] ^ 0xFFu8
+                "{\"hex\":\"${std.enc.hex_str(png.view_of())}\",\"expected_width\":$w,\"expected_height\":$h}"
+            },
+            2 => {
+                // Corrupt IDAT payload byte
+                if png.len() > 45 { png[43] = png[43] ^ 0xFFu8 }
+                "{\"hex\":\"${std.enc.hex_str(png.view_of())}\",\"expected_width\":$w,\"expected_height\":$h}"
+            },
+            _ => {
+                // Invalid color type in IHDR (recompute CRC so header parser rejects color type)
+                png[25] = 7u8
+                let crc = std.hash.crc32(png.view_of()[12..29])
+                png[29] = (crc >> 24).to_u8()
+                png[30] = (crc >> 16).to_u8()
+                png[31] = (crc >> 8).to_u8()
+                png[32] = crc.to_u8()
+                "{\"hex\":\"${std.enc.hex_str(png.view_of())}\",\"expected_width\":$w,\"expected_height\":$h}"
+            },
+        }
+    } else {
+        // Non-PNG bytes (empty, JPEG, WebP, random junk)
+        let bytes = match r.below(4) {
+            0 => [],
+            1 => gen_jpeg(8u32, 8u32),
+            2 => gen_webp(8u32, 8u32),
+            _ => random_junk(mut r),
+        }
+        "{\"hex\":\"${std.enc.hex_str(bytes.view_of())}\",\"expected_width\":8,\"expected_height\":8}"
+    }
+}

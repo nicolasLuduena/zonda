@@ -1,0 +1,448 @@
+// Pure inpaint & matte target resolution, unique layer ID allocation, and matte apply
+// command builders, ported from `crates/zondad/src/inpaint.rs` and `crates/zondad/src/media_job.rs`.
+namespace zonda.mask
+
+/// Resolved static Image Layer coordinates targeted by an `inpaint_edit` operation.
+@derive(Eq, Show)
+pub struct InpaintLayerTarget {
+    pub composition_id: str
+    pub page_id: str
+    pub layer_id: str
+}
+
+/// Validated source image path and optional target Image Layer metadata resolved in memory
+/// (before any image disk I/O).
+@derive(Eq, Show)
+pub struct ResolvedInpaintTargetMeta {
+    pub source_asset_id: str
+    pub source_image_path: str
+    pub layer_target: Option<InpaintLayerTarget> = .None
+}
+
+/// Target layer coordinates resolved for `matte_segment` layer-apply modes.
+@derive(Eq, Show)
+pub struct MatteLayerTarget {
+    pub composition_id: str
+    pub page_id: str
+    pub layer_id: str
+}
+
+/// Pure post-execution plan for applying a completed `matte_segment` cutout asset.
+@derive(Eq, Show)
+pub struct MatteSegmentJobPlan {
+    pub source_asset_id: str
+    pub apply_mode: MatteApplyMode
+    pub layer_target: Option<MatteLayerTarget> = .None
+}
+
+/// Resolves and validates the source Image Smart Media asset and optional target static Image Layer
+/// metadata for an `inpaint_edit` request.
+pub fn resolve_inpaint_target_metadata(
+    canonical_dir: str,
+    project: zonda.doc.Project,
+    req: InpaintEditRequest,
+) -> ResolvedInpaintTargetMeta needs { std.sys.Fs } fails { MaskError } {
+    try { req.validate()? } catch { pe => fail .Proto(pe) }
+
+    let (source_asset_id, layer_target) = if req.layer_id is .Some(layer_id) {
+        let matches: Vec<(str, str, zonda.doc.Layer)> = []
+        for comp_id in zonda.doc.sorted_keys(project.compositions) {
+            if req.composition_id is .Some(expected_comp) {
+                if comp_id != expected_comp { continue }
+            }
+            let .Some(comp) = project.compositions.get_view(comp_id) else { continue }
+            if comp.body is .Static { pages } {
+                for page in pages {
+                    if req.page_id is .Some(expected_page) {
+                        if page.id != expected_page { continue }
+                    }
+                    for layer in page.layers {
+                        if layer.id == layer_id {
+                            matches.push((comp_id.clone(), page.id.clone(), layer.clone()))
+                        }
+                    }
+                }
+            }
+        }
+        if matches.is_empty() {
+            fail .InvalidMediaToolRequest {
+                reason: "target layer_id was not found in static compositions",
+            }
+        }
+        if matches.len() > 1 {
+            fail .InvalidMediaToolRequest {
+                reason: "target layer_id is ambiguous across compositions/pages; specify composition_id and page_id",
+            }
+        }
+        let (comp_id, page_id, layer) = matches[0].clone()
+        let layer_media_id = match layer.content {
+            .Image { media_id } => media_id.clone(),
+            .Text { .. } | .Shape(_) => fail .InvalidMediaToolRequest {
+                reason: "inpaint_edit target layer must be an Image Layer",
+            },
+        }
+        if req.apply_mode == .ReplaceLayerAsset && layer.locked {
+            fail .InvalidMediaToolRequest {
+                reason: "cannot replace_layer_asset on a locked Image Layer",
+            }
+        }
+        let src_id = match req.asset_id {
+            .Some(explicit_asset) => explicit_asset.clone(),
+            .None => layer_media_id,
+        }
+        (
+            src_id,
+            Option.Some(InpaintLayerTarget {
+                composition_id: comp_id,
+                page_id,
+                layer_id: layer.id.clone(),
+            }),
+        )
+    } else if req.asset_id is .Some(asset_id) {
+        let no_target: Option<InpaintLayerTarget> = .None
+        (asset_id.clone(), no_target)
+    } else {
+        fail .InvalidMediaToolRequest {
+            reason: "inpaint_edit requires either asset_id or layer_id",
+        }
+    }
+
+    let .Some(media) = project.media.get_cloned(source_asset_id) else {
+        fail .InvalidMediaToolRequest {
+            reason: "source asset_id was not found in Project Smart Media",
+        }
+    }
+    if media.kind != .Image {
+        fail .InvalidMediaToolRequest {
+            reason: "inpaint_edit source Smart Media must be an image asset",
+        }
+    }
+
+    let source_image_path = try { zonda.doc.resolve_smart_media_path(canonical_dir, media)? } catch {
+        de => fail .Doc(de)
+    }
+
+    ResolvedInpaintTargetMeta {
+        source_asset_id,
+        source_image_path,
+        layer_target,
+    }
+}
+
+/// Finds a static Layer by exact `(composition_id, page_id, layer_id)` coordinates.
+pub fn find_static_layer(
+    project: zonda.doc.Project,
+    composition_id: str,
+    page_id: str,
+    layer_id: str,
+) -> Option<zonda.doc.Layer> {
+    let .Some(comp) = project.compositions.get_view(composition_id) else { return .None }
+    let .Static { pages } = comp.body else { return .None }
+    for page in pages {
+        if page.id == page_id {
+            for layer in page.layers {
+                if layer.id == layer_id {
+                    return .Some(layer.clone())
+                }
+            }
+            return .None
+        }
+    }
+    .None
+}
+
+/// Finds a static Layer together with its 0-based index and owning `Page`.
+pub fn find_static_layer_with_index(
+    project: zonda.doc.Project,
+    composition_id: str,
+    page_id: str,
+    layer_id: str,
+) -> (u64, zonda.doc.Page, zonda.doc.Layer) fails { MaskError } {
+    let .Some(comp) = project.compositions.get_view(composition_id) else {
+        fail .Engine(.NotFound { kind: "composition", id: composition_id.clone() })
+    }
+    let .Static { pages } = comp.body else {
+        fail .InvalidMediaToolRequest {
+            reason: "matte_segment layer target must live in a static composition",
+        }
+    }
+    for page in pages {
+        if page.id == page_id {
+            for idx in 0..page.layers.len() {
+                if page.layers[idx].id == layer_id {
+                    return (idx, page.clone(), page.layers[idx].clone())
+                }
+            }
+            fail .Engine(.NotFound { kind: "layer", id: layer_id.clone() })
+        }
+    }
+    fail .Engine(.NotFound { kind: "page", id: page_id.clone() })
+}
+
+/// Resolves a `matte_segment` target static layer across compositions/pages, enforcing uniqueness
+/// when `composition_id` or `page_id` is omitted.
+pub fn find_matte_layer_target(
+    project: zonda.doc.Project,
+    composition_id: Option<str>,
+    page_id: Option<str>,
+    layer_id: str,
+) -> (str, str, zonda.doc.Layer) fails { MaskError } {
+    if composition_id is .Some(cid) {
+        if page_id is .Some(pid) {
+            let (_idx, _page, layer) = find_static_layer_with_index(project, cid, pid, layer_id)?
+            return (cid.clone(), pid.clone(), layer)
+        }
+    }
+
+    let found: Vec<(str, str, zonda.doc.Layer)> = []
+    for cid in zonda.doc.sorted_keys(project.compositions) {
+        if composition_id is .Some(filter_cid) {
+            if cid != filter_cid { continue }
+        }
+        let .Some(comp) = project.compositions.get_view(cid) else { continue }
+        let .Static { pages } = comp.body else { continue }
+        for page in pages {
+            if page_id is .Some(filter_pid) {
+                if page.id != filter_pid { continue }
+            }
+            for layer in page.layers {
+                if layer.id == layer_id {
+                    found.push((cid.clone(), page.id.clone(), layer.clone()))
+                }
+            }
+        }
+    }
+
+    if found.is_empty() {
+        fail .Engine(.NotFound { kind: "layer", id: layer_id.clone() })
+    }
+    if found.len() > 1 {
+        fail .InvalidMediaToolRequest {
+            reason: "matte_segment layer_id matched multiple pages; specify composition_id and page_id",
+        }
+    }
+    found[0].clone()
+}
+
+/// Resolves the target static layer (when requested) and strictly read-only source image asset
+/// for a `matte_segment` request before spawning the async job.
+pub fn resolve_matte_segment_target(
+    canonical_dir: str,
+    project: zonda.doc.Project,
+    req: MatteSegmentRequest,
+) -> (str, str, Option<MatteLayerTarget>) needs { std.sys.Fs } fails { MaskError } {
+    let (resolved_asset_id, layer_target) = if req.layer_id is .Some(layer_id) {
+        let (comp_id, page_id, layer) = find_matte_layer_target(
+            project,
+            req.composition_id,
+            req.page_id,
+            layer_id,
+        )?
+        let .Image { media_id: layer_media_id } = layer.content else {
+            fail .InvalidMediaToolRequest {
+                reason: "matte_segment target layer must be an Image Layer",
+            }
+        }
+        if req.apply_mode == .ReplaceLayerAsset && layer.locked {
+            fail .Engine(.LayerLocked { layer_id: layer.id.clone() })
+        }
+        let asset_id = match req.asset_id {
+            .Some(id) => id.clone(),
+            .None => layer_media_id.clone(),
+        }
+        (
+            asset_id,
+            Option.Some(MatteLayerTarget {
+                composition_id: comp_id,
+                page_id,
+                layer_id: layer.id.clone(),
+            }),
+        )
+    } else if req.asset_id is .Some(asset_id) {
+        let no_target: Option<MatteLayerTarget> = .None
+        (asset_id.clone(), no_target)
+    } else {
+        fail .InvalidMediaToolRequest {
+            reason: "matte_segment requires asset_id or layer_id",
+        }
+    }
+
+    let .Some(source_media) = project.media.get_cloned(resolved_asset_id) else {
+        fail .Doc(.MissingReference { kind: "smart_media", id: resolved_asset_id.clone() })
+    }
+    if source_media.kind != .Image {
+        fail .InvalidMediaToolRequest {
+            reason: "matte_segment source Smart Media asset must be an image",
+        }
+    }
+    if resolved_asset_id.contains("..") {
+        fail .InvalidMediaToolRequest {
+            reason: "matte_segment source asset_id cannot contain parent-directory segments",
+        }
+    }
+    if layer_target is .Some(target) {
+        if target.composition_id.contains("..")
+            || target.page_id.contains("..")
+            || target.layer_id.contains("..")
+        {
+            fail .InvalidMediaToolRequest {
+                reason: "matte_segment target layer coordinates cannot contain parent-directory segments",
+            }
+        }
+    }
+
+    let source_path = try { zonda.doc.resolve_smart_media_path(canonical_dir, source_media)? } catch {
+        de => fail .Doc(de)
+    }
+    (resolved_asset_id, source_path, layer_target)
+}
+
+priv fn layer_id_exists(existing: Vec<zonda.doc.Layer>, candidate: str) -> bool {
+    for l in existing {
+        if l.id == candidate { return true }
+    }
+    false
+}
+
+/// Allocates a unique layer ID for `InpaintApplyMode.AddLayerAbove` using a caller-provided seed.
+pub fn allocate_unique_inpaint_layer_id_with_seed(
+    base_layer_id: str,
+    existing: Vec<zonda.doc.Layer>,
+    seed: u64,
+) -> str {
+    let rng = std.rand.seeded(seed)
+    let attempt: u64 = 1
+    while attempt <= 10_000 {
+        let hex = format_hex8(rng.next().to_u32())
+        let candidate = "$base_layer_id-inpaint-$attempt-$hex"
+        if !layer_id_exists(existing, candidate) {
+            return candidate
+        }
+        attempt += 1
+    }
+    "$base_layer_id-inpaint-${existing.len() + 1}"
+}
+
+/// Allocates a unique layer ID for `InpaintApplyMode.AddLayerAbove` deterministically in pure code.
+pub fn allocate_unique_inpaint_layer_id(
+    base_layer_id: str,
+    existing: Vec<zonda.doc.Layer>,
+) -> str {
+    let seed = std.hash.xxh64(base_layer_id, existing.len())
+    allocate_unique_inpaint_layer_id_with_seed(base_layer_id, existing, seed)
+}
+
+/// Allocates a unique cutout layer ID (`<base>-cutout`, `<base>-cutout-2`, ...).
+pub fn allocate_unique_cutout_layer_id(
+    base_layer_id: str,
+    existing_layers: Vec<zonda.doc.Layer>,
+) -> str {
+    let candidate = "$base_layer_id-cutout"
+    if !layer_id_exists(existing_layers, candidate) {
+        return candidate
+    }
+    let idx: u32 = 2
+    while idx <= 10_000 {
+        let next = "$base_layer_id-cutout-$idx"
+        if !layer_id_exists(existing_layers, next) {
+            return next
+        }
+        idx += 1
+    }
+    "$base_layer_id-cutout-${existing_layers.len() + 1}"
+}
+
+/// Builds the transaction description, `zonda.proto.Command` list, and optional created layer ID
+/// for applying a completed `matte_segment` cutout asset to `project`.
+pub fn build_matte_apply_commands(
+    project: zonda.doc.Project,
+    plan: MatteSegmentJobPlan,
+    imported_asset_id: str,
+    tool_id: str,
+) -> (str, Vec<zonda.proto.Command>, Option<str>) fails { MaskError } {
+    match plan.apply_mode {
+        .ImportOnly => (
+            "Matte cutout `$imported_asset_id` via `$tool_id`",
+            [],
+            .None,
+        ),
+        .ReplaceLayerAsset => {
+            let .Some(target) = plan.layer_target else {
+                fail .InvalidMediaToolRequest {
+                    reason: "replace_layer_asset requires a resolved target layer",
+                }
+            }
+            let (_idx, _page, target_layer) = find_static_layer_with_index(
+                project,
+                target.composition_id,
+                target.page_id,
+                target.layer_id,
+            )?
+            if target_layer.locked {
+                fail .Engine(.LayerLocked { layer_id: target.layer_id.clone() })
+            }
+            if !(target_layer.content is .Image { .. }) {
+                fail .InvalidMediaToolRequest {
+                    reason: "matte_segment target layer must be an Image Layer",
+                }
+            }
+            let cmd = zonda.proto.Command.UpdateLayer {
+                composition_id: target.composition_id.clone(),
+                page_id: target.page_id.clone(),
+                layer_id: target.layer_id.clone(),
+                name: .None,
+                opacity: .None,
+                transform: .None,
+                content: .Some(zonda.doc.LayerKind.Image {
+                    media_id: imported_asset_id.clone(),
+                }),
+            }
+            (
+                "Remove background on layer `${target.layer_id}` via `$tool_id`",
+                [move cmd],
+                .None,
+            )
+        },
+        .AddLayerAbove => {
+            let .Some(target) = plan.layer_target else {
+                fail .InvalidMediaToolRequest {
+                    reason: "add_layer_above requires a resolved target layer",
+                }
+            }
+            let (target_idx, page, target_layer) = find_static_layer_with_index(
+                project,
+                target.composition_id,
+                target.page_id,
+                target.layer_id,
+            )?
+            if !(target_layer.content is .Image { .. }) {
+                fail .InvalidMediaToolRequest {
+                    reason: "matte_segment target layer must be an Image Layer",
+                }
+            }
+            let new_id = allocate_unique_cutout_layer_id(target.layer_id, page.layers)
+            let new_layer = zonda.doc.Layer {
+                id: new_id.clone(),
+                name: target_layer.name.clone(),
+                visible: true,
+                locked: false,
+                opacity: target_layer.opacity,
+                transform: target_layer.transform,
+                content: zonda.doc.LayerKind.Image {
+                    media_id: imported_asset_id.clone(),
+                },
+            }
+            let cmd = zonda.proto.Command.AddLayer {
+                composition_id: target.composition_id.clone(),
+                page_id: target.page_id.clone(),
+                layer: move new_layer,
+                index: .Some(target_idx.saturating_add(1)),
+            }
+            (
+                "Add cutout layer above `${target.layer_id}` via `$tool_id`",
+                [move cmd],
+                .Some(new_id),
+            )
+        },
+    }
+}
