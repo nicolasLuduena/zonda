@@ -1,0 +1,532 @@
+#!/usr/bin/env python3
+"""Count non-blank, non-comment, non-test, non-proof code lines for Phase 1 (D5).
+
+Compares Blood packages against the corresponding frozen Rust items listed in
+Phase 1 decision D5, crate by crate, and reports `apps/player` C and Blood
+separately (since Rust has no live playback engine counterpart).
+
+Usage:
+    blood/tools/count-lines [--json] [--files]
+"""
+from __future__ import annotations
+
+import sys
+
+sys.dont_write_bytecode = True
+
+import argparse
+import json
+import pathlib
+import re
+
+REPO = pathlib.Path(__file__).resolve().parents[2]
+
+
+def strip_comments(text: str, lang: str) -> tuple[str, str]:
+    """Remove comments while keeping newlines.
+
+    Returns (code_without_comments, code_with_strings_masked) where the second
+    string replaces string/char literal bodies with underscores so brace/keyword
+    scanners never trigger inside literals.
+    """
+    out: list[str] = []
+    nos: list[str] = []
+    i = 0
+    n = len(text)
+    raw_re = re.compile(r'(?:b|c)?r(#*)"')
+    char_re = re.compile(r"'(\\u\{[^}]*\}|\\x[0-9a-fA-F]{2}|\\.|[^\\'])'")
+    while i < n:
+        c = text[i]
+        if text.startswith("//", i):
+            j = text.find("\n", i)
+            i = n if j < 0 else j
+            continue
+        if text.startswith("/*", i):
+            if lang == "c":
+                j = text.find("*/", i + 2)
+                j = n if j < 0 else j + 2
+            else:
+                depth = 1
+                j = i + 2
+                while j < n and depth > 0:
+                    if text.startswith("/*", j):
+                        depth += 1
+                        j += 2
+                    elif text.startswith("*/", j):
+                        depth -= 1
+                        j += 2
+                    else:
+                        j += 1
+            nl = "\n" * text.count("\n", i, j)
+            out.append(nl)
+            nos.append(nl)
+            i = j
+            continue
+        if lang == "rust":
+            if c in "rbc" and (i == 0 or not (text[i - 1].isalnum() or text[i - 1] == "_")):
+                m = raw_re.match(text, i)
+                if m:
+                    end_delim = '"' + m.group(1)
+                    j = text.find(end_delim, m.end())
+                    j = n if j < 0 else j + len(end_delim)
+                    tok = text[i:j]
+                    out.append(tok)
+                    nos.append(re.sub(r"[^\n]", "_", tok))
+                    i = j
+                    continue
+            if c == "'":
+                m = char_re.match(text, i)
+                if m:
+                    tok = m.group(0)
+                    out.append(tok)
+                    nos.append("_" * len(tok))
+                    i = m.end()
+                    continue
+        if c == '"':
+            j = i + 1
+            while j < n and text[j] != '"':
+                j += 2 if text[j] == "\\" else 1
+            j = min(j + 1, n)
+            tok = text[i:j]
+            out.append(tok)
+            nos.append(re.sub(r"[^\n]", "_", tok))
+            i = j
+            continue
+        out.append(c)
+        nos.append(c)
+        i += 1
+    return "".join(out), "".join(nos)
+
+
+def _skip_rust_block(nos: str, open_brace: int) -> int:
+    depth = 0
+    j = open_brace
+    n = len(nos)
+    while j < n:
+        ch = nos[j]
+        if ch == "{":
+            depth += 1
+        elif ch == "}":
+            depth -= 1
+            if depth == 0:
+                return j + 1
+        j += 1
+    return n
+
+
+def rust_code_lines(rel_path: str) -> set[int]:
+    """Return 1-based line numbers of live non-test, non-proof Rust code."""
+    text = (REPO / rel_path).read_text(encoding="utf-8")
+    code, nos = strip_comments(text, "rust")
+    lines = code.split("\n")
+    dead: set[int] = set()
+
+    # 1. #[cfg(test)] items and modules
+    cfg_re = re.compile(r"#\[cfg\((?:test|all\(test[^\]]*|any\(test\))\)\]")
+    attr_re = re.compile(r"\s*#\[")
+    for m in cfg_re.finditer(nos):
+        start_line = nos.count("\n", 0, m.start())
+        j = m.end()
+        while True:
+            k = attr_re.match(nos, j)
+            if not k:
+                break
+            d = 0
+            j = k.end() - 1
+            while j < len(nos):
+                if nos[j] == "[":
+                    d += 1
+                elif nos[j] == "]":
+                    d -= 1
+                j += 1
+                if d == 0:
+                    break
+        d = 0
+        p = 0
+        while j < len(nos):
+            ch = nos[j]
+            if ch in "([":
+                p += 1
+            elif ch in ")]":
+                p -= 1
+            elif ch == "{":
+                d += 1
+            elif ch == "}":
+                d -= 1
+                if d <= 0:
+                    if d == 0:
+                        j += 1
+                    break
+            elif ch in ";," and d == 0 and p <= 0:
+                j += 1
+                break
+            j += 1
+        end_line = nos.count("\n", 0, j)
+        dead.update(range(start_line, end_line + 1))
+
+    # 2. Verus proof/spec functions and inline proof { ... } blocks
+    proof_fn_re = re.compile(
+        r"(?m)^\s*(?:pub(?:\([^)]*\))?\s+)?(?:open\s+|closed\s+)?(?:proof|spec(?:\([^)]*\))?)\s+fn\b"
+    )
+    for m in proof_fn_re.finditer(nos):
+        start_line = nos.count("\n", 0, m.start())
+        brace = nos.find("{", m.end())
+        if brace < 0:
+            continue
+        end = _skip_rust_block(nos, brace)
+        dead.update(range(start_line, nos.count("\n", 0, end) + 1))
+
+    for m in re.finditer(r"\bproof\s*\{", nos):
+        start_line = nos.count("\n", 0, m.start())
+        brace = nos.find("{", m.start())
+        end = _skip_rust_block(nos, brace)
+        dead.update(range(start_line, nos.count("\n", 0, end) + 1))
+
+    # 3. Verus clauses (requires / ensures / decreases / invariant) before body `{` or `;`
+    verus_clause_re = re.compile(r"(?m)^([ \t]*)(?:requires|ensures|decreases|invariant)\b")
+    for m in verus_clause_re.finditer(nos):
+        start_line = nos.count("\n", 0, m.start())
+        clause_indent = len(m.group(1))
+        j = m.end()
+        d = 0
+        p = 0
+        end_line = start_line
+        while j < len(nos):
+            ch = nos[j]
+            if ch in "([":
+                p += 1
+            elif ch in ")]":
+                p -= 1
+            elif ch == "{":
+                cur_line = nos.count("\n", 0, j)
+                cur_indent = len(lines[cur_line]) - len(lines[cur_line].lstrip(" \t"))
+                if d == 0 and p == 0 and cur_indent < clause_indent:
+                    end_line = max(start_line, cur_line - 1)
+                    break
+                d += 1
+            elif ch == "}":
+                if d > 0:
+                    d -= 1
+            elif ch == ";" and d == 0 and p == 0:
+                end_line = nos.count("\n", 0, j)
+                break
+            j += 1
+        dead.update(range(start_line, end_line + 1))
+
+    for m in re.finditer(r"(?m)^\s*verus!\s*\{", nos):
+        start_line = nos.count("\n", 0, m.start())
+        brace = nos.find("{", m.start())
+        end = _skip_rust_block(nos, brace)
+        end_line = nos.count("\n", 0, end - 1)
+        dead.add(start_line)
+        if lines[end_line].strip() == "}":
+            dead.add(end_line)
+
+    for idx, line in enumerate(lines):
+        stripped = line.strip()
+        if not stripped:
+            continue
+        if (
+            stripped.startswith("use vstd::")
+            or stripped.startswith("#[verifier::")
+            or stripped.startswith("#[cfg(verus_keep_ghost)]")
+        ):
+            dead.add(idx)
+
+    return {i + 1 for i, line in enumerate(lines) if line.strip() and i not in dead}
+
+
+def count_rust_ranges(spec: list[tuple[str, list[tuple[int, int]]]]) -> tuple[int, list[tuple[str, int]]]:
+    total = 0
+    per_file: list[tuple[str, int]] = []
+    for rel_path, ranges in spec:
+        live = rust_code_lines(rel_path)
+        n = sum(1 for ln in live if any(a <= ln <= b for a, b in ranges))
+        total += n
+        per_file.append((rel_path, n))
+    return total, per_file
+
+
+def count_blood_file(rel_path: str) -> int:
+    text = (REPO / rel_path).read_text(encoding="utf-8")
+    code, nos = strip_comments(text, "blood")
+    dead: set[int] = set()
+    for m in re.finditer(r"(?m)^\s*(?:@test\s+)?test\s+", nos):
+        start_line = nos.count("\n", 0, m.start())
+        brace = nos.find("{", m.end())
+        if brace < 0:
+            continue
+        end = _skip_rust_block(nos, brace)
+        dead.update(range(start_line, nos.count("\n", 0, end) + 1))
+    return sum(1 for i, line in enumerate(code.split("\n")) if line.strip() and i not in dead)
+
+
+def count_c_file(rel_path: str) -> int:
+    text = (REPO / rel_path).read_text(encoding="utf-8")
+    code, _ = strip_comments(text, "c")
+    return sum(1 for line in code.split("\n") if line.strip())
+
+
+# Exact D5 Phase 1 scope (PHASE1-PLAN.md §1 D5) against frozen Rust at 3b04b1d.
+# Every line range was verified directly against crates/ at 3b04b1d.
+D5_CRATES = [
+    {
+        "crate": "zonda-time",
+        "blood_files": [
+            "blood/pkg/time/error.blood",
+            "blood/pkg/time/rational.blood",
+            "blood/pkg/time/ticks.blood",
+            "blood/pkg/time/json.blood",
+        ],
+        "rust_ranges": [
+            # TimeError
+            ("crates/zonda-time/src/error.rs", [(1, 24)]),
+            # Rational struct, new/from_i128/num/den/is_positive, gcd_u128, serde
+            ("crates/zonda-time/src/rational.rs", [(135, 379), (817, 863), (885, 905)]),
+            # Ticks core + checked_mul_rational + FrameRate (D5) + TimeRange (D5) + div helpers + serde
+            (
+                "crates/zonda-time/src/ticks.rs",
+                [(94, 414), (455, 760), (842, 955), (1042, 1237)],
+            ),
+        ],
+        "note": "includes 591 lines of strict streaming JSON in time/json.blood (Rust uses serde derive)",
+    },
+    {
+        "crate": "zonda-doc",
+        "blood_files": [
+            "blood/pkg/doc/audio.blood",
+            "blood/pkg/doc/bounds.blood",
+            "blood/pkg/doc/color.blood",
+            "blood/pkg/doc/composition.blood",
+            "blood/pkg/doc/error.blood",
+            "blood/pkg/doc/eval.blood",
+            "blood/pkg/doc/json.blood",
+            "blood/pkg/doc/load.blood",
+            "blood/pkg/doc/media.blood",
+            "blood/pkg/doc/media_path.blood",
+            "blood/pkg/doc/project.blood",
+            "blood/pkg/doc/timeline.blood",
+            "blood/pkg/doc/validate.blood",
+            "blood/pkg/doc/write.blood",
+        ],
+        "rust_ranges": [
+            # DocError
+            ("crates/zonda-doc/src/error.rs", [(1, 85)]),
+            # ColorRgba, Transform2D, SmartMedia & enums, Clip, Track, Timeline, Composition, id/label/dim checks
+            ("crates/zonda-doc/src/document.rs", [(40, 266), (711, 1282), (1376, 1435)]),
+            # AudioTrack / AudioClip
+            ("crates/zonda-doc/src/audio.rs", [(1, 195)]),
+            # Project struct, validate, to_json_pretty, from_json_*, load_project_dir_with_limits, write_atomic
+            ("crates/zonda-doc/src/project.rs", [(45, 72), (305, 622), (705, 871)]),
+            # ParseLimits, check_json_depth, validate_json_depth, read_bounded_file
+            ("crates/zonda-doc/src/bounds.rs", [(1, 40), (160, 315)]),
+            # Path validation helpers used by load_project_dir and media_path
+            ("crates/zonda-doc/src/paths.rs", [(158, 220), (572, 745)]),
+            # validate_path_reference, resolve_smart_media_path, validate_relative_asset_path, resolve_project_asset_path
+            ("crates/zonda-doc/src/media.rs", [(65, 84), (618, 761)]),
+            # Video-layer eval subset
+            ("crates/zonda-doc/src/eval.rs", [(1555, 1652)]),
+        ],
+        "note": "Phase 1 file set on blood-main also includes ~690 net lines added to project/composition/json in Phase 2 D1-D3",
+    },
+    {
+        "crate": "zonda-proto",
+        "blood_files": [
+            "blood/pkg/proto/bounds.blood",
+            "blood/pkg/proto/command.blood",
+            "blood/pkg/proto/diff.blood",
+            "blood/pkg/proto/error.blood",
+        ],
+        "rust_ranges": [
+            ("crates/zonda-proto/src/error.rs", [(1, 32)]),
+            ("crates/zonda-proto/src/bounds.rs", [(1, 57)]),
+            # SplitClip, TrimClip variants + validate arms + Transaction + timeline static helpers
+            (
+                "crates/zonda-proto/src/command.rs",
+                [(355, 378), (938, 965), (1494, 1607), (2071, 2215)],
+            ),
+            # ClipTrimmed, ClipSplit, ClipSplitReverted + validate arms + DocumentDiff
+            (
+                "crates/zonda-proto/src/diff.rs",
+                [(678, 710), (1425, 1485), (1830, 1925)],
+            ),
+        ],
+        "note": "includes manual JSON encode/decode + strict bounds (Rust uses serde derive)",
+    },
+    {
+        "crate": "zonda-engine",
+        "blood_files": [
+            "blood/pkg/engine/bus.blood",
+            "blood/pkg/engine/error.blood",
+            "blood/pkg/engine/history.blood",
+            "blood/pkg/engine/history_file.blood",
+            "blood/pkg/engine/store.blood",
+            "blood/pkg/engine/timeline.blood",
+        ],
+        "rust_ranges": [
+            ("crates/zonda-engine/src/error.rs", [(1, 92)]),
+            # timeline.rs split/trim + replay arms
+            ("crates/zonda-engine/src/timeline.rs", [(15, 504), (1415, 1592)]),
+            # bus.rs struct, commit, undo, redo + timeline helpers
+            ("crates/zonda-engine/src/bus.rs", [(32, 205), (213, 485)]),
+            # history.rs entry, two derived inverses, persisted file read/write
+            (
+                "crates/zonda-engine/src/history.rs",
+                [(18, 125), (418, 435), (695, 745), (990, 1188)],
+            ),
+            # store.rs open, commit, undo, redo, persist_and_swap
+            ("crates/zonda-engine/src/store.rs", [(27, 122), (167, 190), (320, 465)]),
+        ],
+        "note": "in-memory CommandBus + atomic disk ProjectStore + undo_history.json",
+    },
+    {
+        "crate": "zonda-ui (rules)",
+        "blood_files": [
+            "blood/apps/timeline/clips.blood",
+            "blood/apps/timeline/edits.blood",
+            "blood/apps/timeline/playback.blood",
+            "blood/apps/timeline/project.blood",
+            "blood/apps/timeline/scale.blood",
+            "blood/apps/timeline/trim.blood",
+        ],
+        "rust_ranges": [
+            # ui/timeline.rs snapshot, selection, next_unique_clip_id, split/trim builders, trim targets, availability
+            (
+                "crates/zonda-ui/src/timeline.rs",
+                [(12, 250), (282, 650), (797, 924)],
+            ),
+            # ui/playback.rs active timed composition resolution + loop/tick clamp
+            ("crates/zonda-ui/src/playback.rs", [(156, 210), (589, 638)]),
+        ],
+        "note": "D5 UI timeline/playback rules; full window app (view/draw/main/session/worker) listed below",
+    },
+]
+
+TIMELINE_WINDOW_FILES = [
+    "blood/apps/timeline/draw.blood",
+    "blood/apps/timeline/main.blood",
+    "blood/apps/timeline/session.blood",
+    "blood/apps/timeline/view.blood",
+    "blood/apps/timeline/worker.blood",
+]
+
+TIMELINE_HARNESS_FILES = [
+    "blood/apps/timeline/bench.blood",
+    "blood/apps/timeline/selftest.blood",
+    "blood/apps/timeline/sources.blood",
+]
+
+PLAYER_BLOOD_FILES = [
+    "blood/apps/player/grid.blood",
+    "blood/apps/player/player.blood",
+    "blood/apps/player/schedule.blood",
+]
+
+PLAYER_C_FILES = [
+    "blood/apps/player/decode.c",
+    "blood/apps/player/sound.c",
+    "blood/apps/player/media.h",
+]
+
+
+def gather() -> dict:
+    crates_out = []
+    tot_blood = 0
+    tot_rust = 0
+    for spec in D5_CRATES:
+        b_files = [(f, count_blood_file(f)) for f in spec["blood_files"]]
+        b_sum = sum(n for _, n in b_files)
+        r_sum, r_files = count_rust_ranges(spec["rust_ranges"])
+        tot_blood += b_sum
+        tot_rust += r_sum
+        crates_out.append(
+            {
+                "crate": spec["crate"],
+                "blood": b_sum,
+                "rust": r_sum,
+                "ratio": round(b_sum / r_sum, 2) if r_sum else None,
+                "blood_files": b_files,
+                "rust_files": r_files,
+                "note": spec["note"],
+            }
+        )
+
+    win_files = [(f, count_blood_file(f)) for f in TIMELINE_WINDOW_FILES]
+    win_sum = sum(n for _, n in win_files)
+    har_files = [(f, count_blood_file(f)) for f in TIMELINE_HARNESS_FILES]
+    har_sum = sum(n for _, n in har_files)
+
+    p_blood_files = [(f, count_blood_file(f)) for f in PLAYER_BLOOD_FILES]
+    p_blood_sum = sum(n for _, n in p_blood_files)
+    p_c_files = [(f, count_c_file(f)) for f in PLAYER_C_FILES]
+    p_c_sum = sum(n for _, n in p_c_files)
+
+    return {
+        "d5_crates": crates_out,
+        "d5_total": {
+            "blood": tot_blood,
+            "rust": tot_rust,
+            "ratio": round(tot_blood / tot_rust, 2) if tot_rust else None,
+        },
+        "timeline_window": {"blood": win_sum, "files": win_files},
+        "timeline_harness": {"blood": har_sum, "files": har_files},
+        "player": {
+            "blood": p_blood_sum,
+            "blood_files": p_blood_files,
+            "c": p_c_sum,
+            "c_files": p_c_files,
+            "total": p_blood_sum + p_c_sum,
+        },
+    }
+
+
+def main() -> int:
+    cli = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
+    cli.add_argument("--json", action="store_true", help="Emit JSON summary")
+    cli.add_argument("--files", action="store_true", help="Print per-file counts")
+    args = cli.parse_args()
+
+    data = gather()
+    if args.json:
+        print(json.dumps(data, indent=2))
+        return 0
+
+    print("Phase 1 code size (non-blank, non-comment, non-test, non-proof lines)")
+    print()
+    print(f"{'Crate (D5 scope)':<22} {'Blood':>8} {'Rust':>8} {'Blood/Rust':>11}")
+    print("-" * 52)
+    for row in data["d5_crates"]:
+        ratio = f"{row['ratio']:.2f}x" if row["ratio"] is not None else "n/a"
+        print(f"{row['crate']:<22} {row['blood']:>8} {row['rust']:>8} {ratio:>11}")
+    print("-" * 52)
+    tot = data["d5_total"]
+    print(f"{'D5 total':<22} {tot['blood']:>8} {tot['rust']:>8} {tot['ratio']:>10.2f}x")
+    print()
+    print("Separate components (no direct D5 Rust counterpart):")
+    print(f"  {'apps/timeline window':<22} {data['timeline_window']['blood']:>8} Blood  (view/draw/main/session/worker)")
+    print(f"  {'apps/timeline harness':<22} {data['timeline_harness']['blood']:>8} Blood  (bench/selftest/sources, excluded above)")
+    print(f"  {'apps/player (Blood)':<22} {data['player']['blood']:>8} Blood  (player/schedule/grid)")
+    print(f"  {'apps/player (C)':<22} {data['player']['c']:>8} C      (decode.c/sound.c/media.h)")
+    print(f"  {'apps/player (total)':<22} {data['player']['total']:>8} total  (Blood + C)")
+
+    if args.files:
+        print("\nPer-file breakdown:")
+        for row in data["d5_crates"]:
+            print(f"\n[{row['crate']}] ({row['note']})")
+            for f, n in row["blood_files"]:
+                print(f"  Blood  {n:5d}  {f}")
+            for f, n in row["rust_files"]:
+                print(f"  Rust   {n:5d}  {f}")
+        print("\n[apps/timeline window]")
+        for f, n in data["timeline_window"]["files"]:
+            print(f"  Blood  {n:5d}  {f}")
+        print("\n[apps/player]")
+        for f, n in data["player"]["blood_files"]:
+            print(f"  Blood  {n:5d}  {f}")
+        for f, n in data["player"]["c_files"]:
+            print(f"  C      {n:5d}  {f}")
+    return 0
+
+
+if __name__ == "__main__":
+    sys.exit(main())
