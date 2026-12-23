@@ -1,0 +1,738 @@
+namespace zonda.snapshots;
+
+/// Unicode General_Category=Control (Cc): U+0000..=U+001F and U+007F..=U+009F.
+/// Exact match to Rust's `char::is_control`.
+pub fn is_control_char(cp: u32) -> bool {
+    cp <= 0x1Fu32 || (cp >= 0x7Fu32 && cp <= 0x9Fu32)
+}
+
+/// Returns true if `s` contains a NUL byte (`\0`).
+pub fn contains_nul(s: str) -> bool {
+    let i: u64 = 0
+    let n = s.len()
+    while i < n {
+        if s.byte(i) == 0u8 { return true }
+        i += 1
+    }
+    false
+}
+
+/// Returns true if any Unicode scalar value in `s` is a control character (`char::is_control`).
+pub fn has_control_char(s: str) -> bool {
+    for cp in s.chars() {
+        if is_control_char(cp) { return true }
+    }
+    false
+}
+
+/// Returns true if `s` is ASCII hexadecimal of exact length 64.
+pub fn is_valid_sha256_hex(s: str) -> bool {
+    if s.len() != 64 { return false }
+    let i: u64 = 0
+    while i < 64 {
+        let b = s.byte(i)
+        let ok = (b >= 48u8 && b <= 57u8)
+            || (b >= 97u8 && b <= 102u8)
+            || (b >= 65u8 && b <= 70u8)
+        if !ok { return false }
+        i += 1
+    }
+    true
+}
+
+/// Computes lowercase 64-character SHA-256 hex digest of `data` (matching `zonda_doc::sha256_bytes`).
+pub fn sha256_hex(data: [u8]) -> str {
+    let h: [u8; 32] = std.crypto.sha256(data)
+    let v: Vec<u8> = Vec.with_capacity(32)
+    let i: u64 = 0
+    while i < 32 {
+        v.push(h[i])
+        i += 1
+    }
+    std.text.to_hex(v)
+}
+
+/// Validates a domain identifier (matching `zonda_doc::validate_identifier`).
+pub fn validate_identifier(id: str, field: str) fails { SnapshotError } {
+    if id.trim().is_empty() {
+        fail SnapshotError.InvalidField {
+            field: field.clone(),
+            reason: "identifier cannot be empty or whitespace",
+        }
+    }
+    if contains_nul(id) || has_control_char(id) {
+        fail SnapshotError.InvalidField {
+            field: field.clone(),
+            reason: "identifier cannot contain NUL or control characters",
+        }
+    }
+    if id.contains("/") || id.contains("\\") || id == "." || id == ".." {
+        fail SnapshotError.InvalidField {
+            field: field.clone(),
+            reason: "identifier cannot contain path separators or relative segments",
+        }
+    }
+}
+
+/// Validates a display label (matching `zonda_doc::validate_label`).
+pub fn validate_label(name: str, field: str) fails { SnapshotError } {
+    if name.trim().is_empty() {
+        fail SnapshotError.InvalidField {
+            field: field.clone(),
+            reason: "name cannot be empty or whitespace",
+        }
+    }
+    if contains_nul(name) {
+        fail SnapshotError.InvalidField {
+            field: field.clone(),
+            reason: "name cannot contain NUL bytes",
+        }
+    }
+}
+
+/// Validates a Time Travel Snapshot label (matching `snapshots.rs::validate_snapshot_label`).
+pub fn validate_snapshot_label(label: str) fails { SnapshotError } {
+    validate_label(label, "snapshot.label")?
+    if label.len() > MAX_SNAPSHOT_LABEL_BYTES {
+        fail SnapshotError.InvalidField {
+            field: "snapshot.label",
+            reason: "snapshot label exceeds maximum allowed length (256 bytes)",
+        }
+    }
+    if has_control_char(label) {
+        fail SnapshotError.InvalidField {
+            field: "snapshot.label",
+            reason: "snapshot label cannot contain control characters",
+        }
+    }
+}
+
+/// Validates a Time Travel Snapshot timestamp (matching `snapshots.rs::validate_snapshot_timestamp`).
+pub fn validate_snapshot_timestamp(timestamp: str) fails { SnapshotError } {
+    if timestamp.trim().is_empty() || contains_nul(timestamp) || has_control_char(timestamp) {
+        fail SnapshotError.InvalidField {
+            field: "snapshot.created_at",
+            reason: "snapshot timestamp cannot be empty or contain control characters",
+        }
+    }
+}
+
+/// Validates a project-relative POSIX Copy Doc path strictly under `docs/` ending with `.md`.
+/// Exact match to `zonda_doc::validate_copy_doc_path`.
+pub fn validate_copy_doc_path(rel_path: str) -> str fails { SnapshotError } {
+    if rel_path.is_empty()
+        || contains_nul(rel_path)
+        || rel_path.contains("\\")
+        || rel_path.starts_with("/")
+        || rel_path.ends_with("/")
+        || rel_path.contains("//")
+        || has_control_char(rel_path)
+    {
+        fail SnapshotError.PathTraversal { path: rel_path.clone() }
+    }
+
+    let raw_segs = rel_path.split("/")
+    let segments: Vec<str> = []
+    for seg in raw_segs {
+        if seg.is_empty()
+            || seg == "."
+            || seg == ".."
+            || seg.starts_with(".")
+            || has_control_char(seg)
+        {
+            fail SnapshotError.PathTraversal { path: rel_path.clone() }
+        }
+        if seg.trim().is_empty() || seg.starts_with(" ") || seg.ends_with(" ") {
+            fail SnapshotError.InvalidField {
+                field: "copy_doc.path",
+                reason: "Copy Doc path segments cannot have leading or trailing whitespace",
+            }
+        }
+        segments.push(seg.clone())
+    }
+
+    if segments.len() < 2
+        || segments[0] != DOCS_DIR_NAME
+        || segments.len() > MAX_COPY_DOC_DIR_DEPTH + 1
+    {
+        fail SnapshotError.PathTraversal { path: rel_path.clone() }
+    }
+
+    if rel_path.len() > MAX_COPY_DOC_PATH_BYTES {
+        fail SnapshotError.InvalidField {
+            field: "copy_doc.path",
+            reason: "Copy Doc path exceeds maximum allowed length",
+        }
+    }
+
+    let file_name = segments[segments.len() - 1]
+    if !file_name.ends_with(".md") {
+        fail SnapshotError.InvalidField {
+            field: "copy_doc.path",
+            reason: "Copy Doc path must end with `.md`",
+        }
+    }
+    let stem = "${file_name[0..(file_name.len() - 3)]}"
+    if stem.trim().is_empty() || stem == "." || stem == ".." {
+        fail SnapshotError.InvalidField {
+            field: "copy_doc.path",
+            reason: "Copy Doc filename stem cannot be empty",
+        }
+    }
+
+    std.text.join(segments, "/")
+}
+
+/// Validates Markdown Copy Doc content bounds and rejects NUL bytes.
+/// Exact match to `zonda_doc::validate_copy_doc_content`.
+pub fn validate_copy_doc_content(content: str) fails { SnapshotError } {
+    if content.len() > MAX_COPY_DOC_BYTES {
+        fail SnapshotError.FileTooLarge {
+            actual: content.len(),
+            max: MAX_COPY_DOC_BYTES,
+        }
+    }
+    if contains_nul(content) {
+        fail SnapshotError.InvalidField {
+            field: "copy_doc.content",
+            reason: "Copy Doc content cannot contain NUL bytes",
+        }
+    }
+}
+
+/// Pure non-recursive byte scanner enforcing JSON container (`{` / `[`) nesting depth,
+/// ignoring braces inside string literals. Exact match to `zonda_doc::check_json_depth`.
+pub fn check_json_depth(bytes: [u8], max_depth: u64) -> bool {
+    let in_string = false
+    let escaped = false
+    let depth: u64 = 0
+    let i: u64 = 0
+    let n = bytes.len
+    while i < n {
+        let byte = bytes[i]
+        if in_string {
+            if escaped {
+                escaped = false
+            } else if byte == 92u8 {
+                escaped = true
+            } else if byte == 34u8 {
+                in_string = false
+            }
+        } else if byte == 34u8 {
+            in_string = true
+        } else if byte == 123u8 || byte == 91u8 {
+            if depth < std.u64.MAX { depth += 1 }
+            if depth > max_depth { return false }
+        } else if byte == 125u8 || byte == 93u8 {
+            if depth > 0 { depth -= 1 }
+        }
+        i += 1
+    }
+    true
+}
+
+/// Validates JSON container nesting depth prior to decoding.
+/// Exact match to `zonda_doc::validate_json_depth`.
+pub fn validate_json_depth(bytes: [u8], max_depth: u64) fails { SnapshotError } {
+    if !check_json_depth(bytes, max_depth) {
+        fail SnapshotError.NestingTooDeep { max_depth }
+    }
+}
+
+/// Decodes UTF-8 bytes to `str`, mapping invalid UTF-8 to `SnapshotError.InvalidUtf8`.
+pub fn decode_utf8_bytes(bytes: [u8]) -> str fails { SnapshotError } {
+    try {
+        std.text.from_utf8_slice(bytes)?
+    } catch {
+        std.Malformed { at } => fail SnapshotError.InvalidUtf8 {
+            valid_up_to: at,
+            detail: "invalid utf-8 sequence at byte ${at}",
+        }
+    }
+}
+
+/// Metadata extracted from `project.transcripts[id]` for snapshot consistency checks.
+pub struct ProjectTranscriptMeta {
+    pub id: str,
+    pub language: str,
+    pub word_count: u64,
+    pub duration: i64,
+    pub sha256: str,
+}
+
+/// Structural summary extracted from a validated `Project` JSON object.
+pub struct ProjectSummary {
+    pub updated_at: str,
+    pub attached_copy_doc_paths: Vec<str>,
+    pub transcripts: Map<str, ProjectTranscriptMeta>,
+}
+
+priv fn is_known_project_field(key: str) -> bool {
+    match key {
+        "schema_version"
+        | "title"
+        | "created_at"
+        | "updated_at"
+        | "media"
+        | "transcripts"
+        | "variables"
+        | "variable_bindings"
+        | "compositions"
+        | "audio_tracks"
+        | "timed_shapes"
+        | "deliverables"
+        | "ext" => true,
+        _ => false,
+    }
+}
+
+priv fn json_field_i64(node: std.json.DocNode, key: str) -> Option<i64> {
+    let .Some(child) = node.get(key) else { return .None }
+    child.as_i64()
+}
+
+priv fn json_field_u64(node: std.json.DocNode, key: str) -> Option<u64> {
+    let .Some(child) = node.get(key) else { return .None }
+    child.as_u64()
+}
+
+priv fn json_field_str(node: std.json.DocNode, key: str) -> Option<str> {
+    let .Some(child) = node.get(key) else { return .None }
+    child.as_str()
+}
+
+/// Validates a `Project` JSON object (top-level `deny_unknown_fields`, required fields,
+/// `schema_version == 1`, non-empty title/timestamps) and extracts attached Copy Doc paths
+/// and registered `TranscriptAsset` metadata.
+pub fn validate_project_node(root: std.json.DocNode) -> ProjectSummary fails { SnapshotError } {
+    if !root.is_object() {
+        fail SnapshotError.MalformedJson { detail: "expected project JSON object" }
+    }
+
+    let has_schema = false
+    let has_title = false
+    let has_created = false
+    let has_updated = false
+    let schema_ver: u32 = 0
+    let updated_at: str = ""
+
+    let fields = root.fields()
+    while fields.next(root) is .Some(f) {
+        let key = f.key_str()
+        if !is_known_project_field(key) {
+            fail SnapshotError.MalformedJson {
+                detail: "unknown field `${key}` in project JSON",
+            }
+        }
+        if key == "schema_version" {
+            let .Some(v) = root.get("schema_version") else {
+                fail SnapshotError.MalformedJson { detail: "missing schema_version" }
+            }
+            let .Some(n) = v.as_u64() else {
+                fail SnapshotError.MalformedJson { detail: "schema_version must be an unsigned integer" }
+            }
+            if n > 4_294_967_295u64 {
+                fail SnapshotError.MalformedJson { detail: "schema_version out of u32 range" }
+            }
+            schema_ver = n.to_u32()
+            has_schema = true
+        } else if key == "title" {
+            let .Some(t) = json_field_str(root, "title") else {
+                fail SnapshotError.MalformedJson { detail: "title must be a string" }
+            }
+            validate_label(t, "project.title")?
+            has_title = true
+        } else if key == "created_at" {
+            let .Some(c) = json_field_str(root, "created_at") else {
+                fail SnapshotError.MalformedJson { detail: "created_at must be a string" }
+            }
+            if c.trim().is_empty() || contains_nul(c) {
+                fail SnapshotError.InvalidField {
+                    field: "project.created_at",
+                    reason: "timestamp cannot be empty or contain NUL bytes",
+                }
+            }
+            has_created = true
+        } else if key == "updated_at" {
+            let .Some(u) = json_field_str(root, "updated_at") else {
+                fail SnapshotError.MalformedJson { detail: "updated_at must be a string" }
+            }
+            if u.trim().is_empty() || contains_nul(u) {
+                fail SnapshotError.InvalidField {
+                    field: "project.updated_at",
+                    reason: "timestamp cannot be empty or contain NUL bytes",
+                }
+            }
+            updated_at = u
+            has_updated = true
+        }
+    }
+
+    if !has_schema || !has_title || !has_created || !has_updated {
+        fail SnapshotError.MalformedJson {
+            detail: "project JSON missing required metadata fields",
+        }
+    }
+    if schema_ver != PROJECT_SCHEMA_VERSION {
+        fail SnapshotError.UnsupportedSchemaVersion {
+            found: schema_ver,
+            expected: PROJECT_SCHEMA_VERSION,
+        }
+    }
+
+    let attached_paths: Vec<str> = []
+    if root.get("deliverables") is .Some(delivs) {
+        if !delivs.is_object() {
+            fail SnapshotError.MalformedJson { detail: "deliverables must be an object" }
+        }
+        let dit = delivs.fields()
+        while dit.next(delivs) is .Some(df) {
+            let dk = df.key_str()
+            if delivs.get(dk) is .Some(deliv) {
+                if deliv.get("copy_docs") is .Some(cdocs) {
+                    if !cdocs.is_array() {
+                        fail SnapshotError.MalformedJson { detail: "deliverable.copy_docs must be an array" }
+                    }
+                    let cit = cdocs.elems()
+                    while cit.next(cdocs) is .Some(cd) {
+                        if json_field_str(cd, "path") is .Some(p) {
+                            let norm = validate_copy_doc_path(p)?
+                            if norm != p {
+                                fail SnapshotError.InvalidField {
+                                    field: "copy_doc.path",
+                                    reason: "Copy Doc path must be normalized POSIX `docs/.../*.md`",
+                                }
+                            }
+                            attached_paths.push(p)
+                        }
+                    }
+                }
+            }
+        }
+    }
+
+    let transcripts: Map<str, ProjectTranscriptMeta> = Map.new()
+    if root.get("transcripts") is .Some(trs) {
+        if !trs.is_object() {
+            fail SnapshotError.MalformedJson { detail: "transcripts must be an object" }
+        }
+        let tit = trs.fields()
+        while tit.next(trs) is .Some(tf) {
+            let tk = tf.key_str()
+            if trs.get(tk) is .Some(tval) {
+                let tid = json_field_str(tval, "id") ?? tk.clone()
+                let lang = json_field_str(tval, "language") ?? ""
+                let wcount = json_field_u64(tval, "word_count") ?? 0u64
+                let dur = json_field_i64(tval, "duration") ?? 0i64
+                let sha = json_field_str(tval, "sha256") ?? ""
+                transcripts.insert(
+                    tk.clone(),
+                    ProjectTranscriptMeta {
+                        id: tid,
+                        language: lang,
+                        word_count: wcount,
+                        duration: dur,
+                        sha256: sha,
+                    },
+                )
+            }
+        }
+    }
+
+    ProjectSummary {
+        updated_at,
+        attached_copy_doc_paths: attached_paths,
+        transcripts,
+    }
+}
+
+/// Parses and validates raw `Project` JSON bytes under `limits`.
+pub fn parse_and_validate_project_bytes(
+    bytes: [u8],
+    limits: ParseLimits,
+) -> (str, ProjectSummary) fails { SnapshotError } {
+    if bytes.len > limits.max_bytes {
+        fail SnapshotError.FileTooLarge {
+            actual: bytes.len,
+            max: limits.max_bytes,
+        }
+    }
+    validate_json_depth(bytes, limits.max_depth)?
+    let text = decode_utf8_bytes(bytes)?
+    let doc = try {
+        std.json.Doc.parse_bytes(bytes)?
+    } catch {
+        b => fail SnapshotError.MalformedJson { detail: b.format() }
+    }
+    let summary = validate_project_node(doc.root())?
+    (text, summary)
+}
+
+/// Validates Copy Doc map bounds, paths, contents, and that every attached `deliverable.copy_docs`
+/// path in `summary` is present in `copy_docs`. Matches `bus.rs::validate_copy_docs_consistency`.
+pub fn validate_copy_docs_consistency(
+    summary: ProjectSummary,
+    copy_docs: Map<str, str>,
+) fails { SnapshotError } {
+    if copy_docs.len() > MAX_COPY_DOCS_PER_PROJECT {
+        fail SnapshotError.InvalidField {
+            field: "copy_docs",
+            reason: "project exceeds maximum allowed Copy Docs (256)",
+        }
+    }
+    for path in copy_docs.keys_view() {
+        let .Some(content) = copy_docs.get_view(path) else { continue }
+        let normalized = validate_copy_doc_path(path)?
+        if normalized != path {
+            fail SnapshotError.InvalidField {
+                field: "copy_docs",
+                reason: "Copy Doc path must be normalized POSIX `docs/.../*.md`",
+            }
+        }
+        validate_copy_doc_content(content)?
+    }
+    for attached in summary.attached_copy_doc_paths {
+        if !copy_docs.contains(attached) {
+            fail SnapshotError.CorruptHistory {
+                reason: "copy_docs state is missing an attached CopyDoc path from project",
+            }
+        }
+    }
+}
+
+/// Parsed fields of a `TranscriptDocument` JSON payload needed for snapshot validation.
+pub struct TranscriptSummary {
+    pub id: str,
+    pub language: str,
+    pub word_count: u64,
+    pub duration: i64,
+}
+
+priv fn is_known_transcript_field(key: str) -> bool {
+    match key {
+        "schema_version" | "id" | "source_media_id" | "language" | "words" => true,
+        _ => false,
+    }
+}
+
+/// Validates a `TranscriptDocument` JSON payload under `limits` and returns its structural summary.
+pub fn parse_and_validate_transcript_bytes(
+    bytes: [u8],
+    limits: ParseLimits,
+) -> (str, TranscriptSummary) fails { SnapshotError } {
+    if bytes.len > limits.max_bytes {
+        fail SnapshotError.FileTooLarge {
+            actual: bytes.len,
+            max: limits.max_bytes,
+        }
+    }
+    validate_json_depth(bytes, limits.max_depth)?
+    let text = decode_utf8_bytes(bytes)?
+    let doc = try {
+        std.json.Doc.parse_bytes(bytes)?
+    } catch {
+        b => fail SnapshotError.MalformedJson { detail: b.format() }
+    }
+    let root = doc.root()
+    if !root.is_object() {
+        fail SnapshotError.MalformedJson { detail: "expected transcript JSON object" }
+    }
+
+    let has_schema = false
+    let has_id = false
+    let has_lang = false
+    let has_words = false
+    let schema_ver: u32 = 0
+    let id: str = ""
+    let language: str = ""
+    let word_count: u64 = 0
+    let duration: i64 = 0
+
+    let fields = root.fields()
+    while fields.next(root) is .Some(f) {
+        let key = f.key_str()
+        if !is_known_transcript_field(key) {
+            fail SnapshotError.MalformedJson {
+                detail: "unknown field `${key}` in transcript JSON",
+            }
+        }
+        if key == "schema_version" {
+            let .Some(n) = json_field_u64(root, "schema_version") else {
+                fail SnapshotError.MalformedJson { detail: "transcript schema_version must be integer" }
+            }
+            if n > 4_294_967_295u64 {
+                fail SnapshotError.MalformedJson { detail: "transcript schema_version out of range" }
+            }
+            schema_ver = n.to_u32()
+            has_schema = true
+        } else if key == "id" {
+            let .Some(s) = json_field_str(root, "id") else {
+                fail SnapshotError.MalformedJson { detail: "transcript id must be a string" }
+            }
+            validate_identifier(s, "transcript.id")?
+            id = s
+            has_id = true
+        } else if key == "source_media_id" {
+            if root.get("source_media_id") is .Some(sm) {
+                if !sm.is_null() {
+                    let .Some(s) = sm.as_str() else {
+                        fail SnapshotError.MalformedJson { detail: "transcript source_media_id must be string" }
+                    }
+                    validate_identifier(s, "transcript.source_media_id")?
+                }
+            }
+        } else if key == "language" {
+            let .Some(s) = json_field_str(root, "language") else {
+                fail SnapshotError.MalformedJson { detail: "transcript language must be a string" }
+            }
+            if s.trim().is_empty() || contains_nul(s) {
+                fail SnapshotError.InvalidField {
+                    field: "transcript.language",
+                    reason: "invalid BCP-47 language tag",
+                }
+            }
+            language = s
+            has_lang = true
+        } else if key == "words" {
+            let .Some(ws) = root.get("words") else {
+                fail SnapshotError.MalformedJson { detail: "missing words" }
+            }
+            if !ws.is_array() {
+                fail SnapshotError.MalformedJson { detail: "transcript words must be an array" }
+            }
+            let idx: u64 = 0
+            let prev_end: i64 = -1
+            let wit = ws.elems()
+            while wit.next(ws) is .Some(w) {
+                let .Some(w_idx) = json_field_u64(w, "index") else {
+                    fail SnapshotError.MalformedJson { detail: "word.index must be u32" }
+                }
+                if w_idx != idx {
+                    fail SnapshotError.InvalidField {
+                        field: "transcript.words.index",
+                        reason: "word indices must be dense and zero-based",
+                    }
+                }
+                let .Some(w_text) = json_field_str(w, "text") else {
+                    fail SnapshotError.MalformedJson { detail: "word.text must be string" }
+                }
+                validate_label(w_text, "transcript.words.text")?
+                if w_text.len() > 256 {
+                    fail SnapshotError.InvalidField {
+                        field: "transcript.words.text",
+                        reason: "word text exceeds maximum byte length",
+                    }
+                }
+                let .Some(start) = json_field_i64(w, "start") else {
+                    fail SnapshotError.MalformedJson { detail: "word.start must be integer" }
+                }
+                let .Some(end) = json_field_i64(w, "end") else {
+                    fail SnapshotError.MalformedJson { detail: "word.end must be integer" }
+                }
+                if start < 0 {
+                    fail SnapshotError.InvalidField {
+                        field: "transcript.words.start",
+                        reason: "word start tick cannot be negative",
+                    }
+                }
+                if end <= start {
+                    fail SnapshotError.InvalidField {
+                        field: "transcript.words.end",
+                        reason: "word end tick must be strictly greater than start tick",
+                    }
+                }
+                if prev_end >= 0 && start < prev_end {
+                    fail SnapshotError.InvalidField {
+                        field: "transcript.words",
+                        reason: "transcript words must be monotonic and non-overlapping",
+                    }
+                }
+                if w.get("confidence_bps") is .Some(cb) {
+                    if !cb.is_null() {
+                        let .Some(conf) = cb.as_u64() else {
+                            fail SnapshotError.MalformedJson { detail: "word.confidence_bps must be u16" }
+                        }
+                        if conf > 10_000 {
+                            fail SnapshotError.InvalidField {
+                                field: "transcript.words.confidence_bps",
+                                reason: "confidence_bps must be within 0..=10000",
+                            }
+                        }
+                    }
+                }
+                prev_end = end
+                duration = end
+                idx += 1
+            }
+            if idx == 0 {
+                fail SnapshotError.InvalidField {
+                    field: "transcript.words",
+                    reason: "transcript must contain at least one timed word",
+                }
+            }
+            if idx > 100_000 {
+                fail SnapshotError.InvalidField {
+                    field: "transcript.words",
+                    reason: "transcript exceeds maximum allowed word count",
+                }
+            }
+            word_count = idx
+            has_words = true
+        }
+    }
+
+    if !has_schema || !has_id || !has_lang || !has_words {
+        fail SnapshotError.MalformedJson {
+            detail: "transcript JSON missing required fields",
+        }
+    }
+    if schema_ver != PROJECT_SCHEMA_VERSION {
+        fail SnapshotError.UnsupportedSchemaVersion {
+            found: schema_ver,
+            expected: PROJECT_SCHEMA_VERSION,
+        }
+    }
+
+    (
+        text,
+        TranscriptSummary {
+            id,
+            language,
+            word_count,
+            duration,
+        },
+    )
+}
+
+/// Validates transcript documents against `project.transcripts` (matching
+/// `bus.rs::validate_transcript_docs_consistency`).
+pub fn validate_transcript_docs_consistency(
+    summary: ProjectSummary,
+    transcript_docs: Map<str, str>,
+    limits: ParseLimits,
+) fails { SnapshotError } {
+    let tr_limits = ParseLimits {
+        max_bytes: if limits.max_bytes < MAX_TRANSCRIPT_BYTES { limits.max_bytes } else { MAX_TRANSCRIPT_BYTES },
+        max_depth: limits.max_depth,
+    }
+    for tid in transcript_docs.keys_view() {
+        let .Some(tr_json) = transcript_docs.get_view(tid) else { continue }
+        let raw: [u8] = tr_json
+        let (_, parsed) = parse_and_validate_transcript_bytes(raw, tr_limits)?
+        if parsed.id != tid {
+            fail SnapshotError.CorruptHistory {
+                reason: "loaded transcript document key does not match TranscriptDocument.id",
+            }
+        }
+        if summary.transcripts.get_view(tid) is .Some(asset) {
+            if parsed.language != asset.language
+                || parsed.word_count != asset.word_count
+                || parsed.duration != asset.duration
+            {
+                fail SnapshotError.CorruptHistory {
+                    reason: "loaded transcript document diverged from registered TranscriptAsset",
+                }
+            }
+        }
+    }
+}
