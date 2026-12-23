@@ -431,3 +431,124 @@ test "video_gen request validates prompt nul and aspect ratio upper bound" {
         assert rr.is_err()
     }
 }
+
+test "M1 video_gen request and result return ProtoError identity and Doc.PathTraversal" {
+    let bad_req = VideoGenRequest { prompt: "   " }
+    match (try bad_req.validate()) {
+        .Ok(_) => assert false,
+        .Err(e) => {
+            assert e.kind() == "InvalidField"
+            assert e.message().starts_with("invalid protocol field `video_gen.prompt`:")
+        },
+    }
+
+    match (try validate_aspect_ratio("0:9")) {
+        .Ok(_) => assert false,
+        .Err(e) => {
+            assert e.kind() == "InvalidField"
+            assert e.message().starts_with("invalid protocol field `video_gen.aspect_ratio`:")
+        },
+    }
+
+    let trav = VideoGenResult {
+        job_id: "media-job-1",
+        asset_id: "vid-1",
+        relative_path: "a/../b",
+        duration_ticks: zonda.time.Ticks.new(705_600_000),
+        width: 640u32,
+        height: 360u32,
+        frame_rate: zonda.time.FrameRate { num: 24u32, den: 1u32 },
+        has_audio: false,
+    }
+    match (try trav.validate()) {
+        .Ok(_) => assert false,
+        .Err(e) => {
+            assert e.kind() == "Doc.PathTraversal"
+            assert e.message() == "path traversal or symlink escape rejected: a/../b"
+        },
+    }
+}
+
+test "M2 serde externally tagged unit enum maps and syntax vs data classification" {
+    let map_enum_json = "{\"schema_version\":1,\"id\":\"test.enum.map\",\"name\":\"Enum Map\",\"version\":\"1.0.0\",\"kind\":{\"video_gen\":null},\"output_format\":{\"binary_artifact\":null},\"backend\":{\"type\":\"http_async\",\"submit\":{\"url\":\"https://api.example.com/v1/videos\",\"method\":{\"PUT\":null},\"body_template\":{\"prompt\":\"{prompt}\"}},\"result\":{\"result_url_path\":\"url\",\"output_extension\":\"mp4\"},\"timeout_ms\":30000,\"max_response_bytes\":1048576,\"max_download_bytes\":10485760}}"
+    let m = MediaToolManifest.from_json_str(map_enum_json)?
+    assert m.kind == .VideoGen
+    assert m.output_format == .BinaryArtifact
+
+    // Top-level `"kind":5` must classify as `json Syntax`.
+    let bad_kind_json = "{\"schema_version\":1,\"id\":\"test.bad.kind\",\"name\":\"Bad\",\"version\":\"1.0.0\",\"kind\":5,\"binary\":\"tool\",\"args_template\":[\"{audio_path}\"]}"
+    match (try MediaToolManifest.from_json_str(bad_kind_json)) {
+        .Ok(_) => assert false,
+        .Err(e) => {
+            assert e.kind() == "MalformedJson"
+            assert e.foreign_class() == .Some("json Syntax")
+        },
+    }
+
+    // Wrong type inside internally-tagged `backend` stays `json Data` (serde Content buffering).
+    let bad_method_json = "{\"schema_version\":1,\"id\":\"test.bad.method\",\"name\":\"Bad\",\"version\":\"1.0.0\",\"kind\":\"video_gen\",\"output_format\":\"binary_artifact\",\"backend\":{\"type\":\"http_async\",\"submit\":{\"url\":\"https://api.example.com/v1/videos\",\"method\":5,\"body_template\":{\"prompt\":\"{prompt}\"}},\"result\":{\"result_url_path\":\"url\",\"output_extension\":\"mp4\"},\"timeout_ms\":30000,\"max_response_bytes\":1048576,\"max_download_bytes\":10485760}}"
+    match (try MediaToolManifest.from_json_str(bad_method_json)) {
+        .Ok(_) => assert false,
+        .Err(e) => {
+            assert e.kind() == "MalformedJson"
+            assert e.foreign_class() == .Some("json Data")
+        },
+    }
+}
+
+test "M3 invalid utf8 reports true valid_up_to byte offset" {
+    let bytes: Vec<u8> = [0x61u8, 0xE2u8, 0x82u8]
+    match (try MediaToolManifest.from_json_bytes(bytes)) {
+        .Ok(_) => assert false,
+        .Err(e) => {
+            assert e.kind() == "InvalidUtf8"
+            assert e.foreign_class() == .Some("utf8 at 1")
+        },
+    }
+}
+
+test "L1 video_gen result decode rejects zero frame_rate numerator or denominator" {
+    let zero_num = "{\"job_id\":\"j1\",\"asset_id\":\"a1\",\"relative_path\":\"assets/a.mp4\",\"duration_ticks\":100,\"width\":640,\"height\":360,\"frame_rate\":{\"num\":0,\"den\":1},\"has_audio\":false}"
+    match (try VideoGenResult.from_json_str(zero_num)) {
+        .Ok(_) => assert false,
+        .Err(e) => {
+            assert e.kind() == "MalformedJson"
+            assert e.foreign_class() == .Some("json Data")
+        },
+    }
+    let zero_den = "{\"job_id\":\"j1\",\"asset_id\":\"a1\",\"relative_path\":\"assets/a.mp4\",\"duration_ticks\":100,\"width\":640,\"height\":360,\"frame_rate\":{\"num\":24,\"den\":0},\"has_audio\":false}"
+    match (try VideoGenResult.from_json_str(zero_den)) {
+        .Ok(_) => assert false,
+        .Err(e) => {
+            assert e.kind() == "MalformedJson"
+            assert e.foreign_class() == .Some("json Data")
+        },
+    }
+}
+
+test "L2 255 KB env ref body template validates in linear time" {
+    // 31_875 * 8 bytes = 255_000 bytes of `${env:A}` inside a video_gen body_template.
+    let big = repeat_str("$${env:A}", 31_875)
+    let m = http_video_manifest(parse_json_val("{\"prompt\":\"$big\"}"))
+    validate_video_gen_manifest(m, HttpEndpointPolicy.strict())?
+}
+
+test "L3 provenance from_json_str guards against 200000 nested arrays without stack overflow" {
+    let open = repeat_str("[", 200_000)
+    let close = repeat_str("]", 200_000)
+    let top_nested = "$open$close"
+    match (try MediaProvenanceExt.from_json_str(top_nested)) {
+        .Ok(_) => assert false,
+        .Err(e) => assert e.kind() == "MalformedJson",
+    }
+
+    let sha = repeat_str("a", 64)
+    let inner_nested = "{\"schema_version\":1,\"entries\":{\"a1\":{\"asset_id\":\"a1\",\"relative_path\":\"assets/a1.mp4\",\"tool_id\":\"t1\",\"tool_kind\":\"video_gen\",\"backend_kind\":\"http_async\",\"created_at\":\"2026-01-01T00:00:00Z\",\"sanitized_params\":{\"x\":$open$close},\"asset_sha256\":\"$sha\"}}}"
+    match (try MediaProvenanceExt.from_json_str(inner_nested)) {
+        .Ok(_) => assert false,
+        .Err(e) => {
+            assert e.kind() == "MalformedJson"
+            assert e.foreign_class() == .Some("json Syntax")
+        },
+    }
+}

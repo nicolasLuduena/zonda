@@ -679,9 +679,12 @@ pub fn MediaToolManifest.from_json_bytes_with_policy(
     let text = try {
         std.text.from_utf8_slice(bytes)?
     } catch {
-        std.Malformed { at } => fail .InvalidUtf8 {
-            valid_up_to: at,
-            detail: "invalid utf-8 sequence at byte $at",
+        std.Malformed { at } => {
+            let valid = utf8_valid_up_to(bytes, at)
+            fail .InvalidUtf8 {
+                valid_up_to: valid,
+                detail: "invalid utf-8 sequence at byte $valid",
+            }
         },
     }
     let r = zonda.doc.JsonReader.new(text)
@@ -843,7 +846,31 @@ pub fn read_media_provenance_ext(
     let .Some(raw) = project.ext.lookup(MEDIA_PROVENANCE_EXT_NAMESPACE) else {
         return .None
     }
-    .Some(MediaProvenanceExt.from_json_str(raw)?)
+    let parsed = try {
+        MediaProvenanceExt.from_json_str(raw)?
+    } catch {
+        // `Project.ext` already holds validated JSON (`serde_json::Value` in Rust), so
+        // `serde_json::from_value` classifies decoding mismatches as `Data`.
+        ToolError.MalformedJson { detail, .. } => fail .MalformedJson { class: .Data, detail },
+        other => fail other,
+    }
+    .Some(parsed)
+}
+
+priv fn utf8_valid_up_to(bytes: [u8], bad_at: u64) -> u64 {
+    let i = if bad_at > 4 { bad_at - 4 } else { 0 }
+    while i < bad_at && i < bytes.len && (bytes[i] & 0xC0) == 0x80 { i += 1 }
+    while i < bytes.len {
+        let step = try std.bytes.utf8_step(bytes, i)
+        match step {
+            .Ok(width) => {
+                if width == 0 { return i }
+                i += width
+            },
+            .Err(_) => return i,
+        }
+    }
+    i
 }
 
 // ── Field validators (exact parity with Rust) ─────────────────────────────────
@@ -1029,17 +1056,24 @@ priv fn validate_json_path(path: str, field: str) fails { ToolError } {
 
 priv fn validate_secret_and_env_refs(value: str, field: str) -> bool fails { ToolError } {
     let found_ref = false
-    let rest = value.clone()
-    loop {
+    let n = value.len()
+    let pos: u64 = 0
+    while pos < n {
         let start_opt: Option<u64> = try {
-            .Some(rest.find("$${")?)
+            .Some(value.find_from("$${", pos)?)
         } catch {
             std.NotFound => .None,
         }
         let .Some(start) = start_opt else { break }
-        let after = "${rest[start + 2..rest.len()]}"
+        let inner_start = start + 2
+        if inner_start >= n {
+            fail .InvalidField {
+                field: field.clone(),
+                reason: "unclosed `$${...}` secret/env reference",
+            }
+        }
         let end_opt: Option<u64> = try {
-            .Some(after.find("}")?)
+            .Some(value.find_from("}", inner_start)?)
         } catch {
             std.NotFound => .None,
         }
@@ -1049,7 +1083,7 @@ priv fn validate_secret_and_env_refs(value: str, field: str) -> bool fails { Too
                 reason: "unclosed `$${...}` secret/env reference",
             }
         }
-        let inner = "${after[0..end]}"
+        let inner = "${value[inner_start..end]}"
         if inner.starts_with("secret:") {
             let secret_key = "${inner[7..inner.len()]}"
             validate_secret_key_name(secret_key)?
@@ -1064,36 +1098,45 @@ priv fn validate_secret_and_env_refs(value: str, field: str) -> bool fails { Too
                 reason: "unsupported `$${...}` reference scheme (only `$${secret:...}` and `$${env:...}` are allowed)",
             }
         }
-        rest = "${after[end + 1..after.len()]}"
+        pos = end + 1
     }
     found_ref
 }
 
 priv fn strip_secret_and_env_refs(value: str) -> str {
     let out: str = ""
-    let rest = value.clone()
-    loop {
+    let n = value.len()
+    let pos: u64 = 0
+    while pos < n {
         let start_opt: Option<u64> = try {
-            .Some(rest.find("$${")?)
+            .Some(value.find_from("$${", pos)?)
         } catch {
             std.NotFound => .None,
         }
         let .Some(start) = start_opt else { break }
-        out.push("${rest[0..start]}")
-        let after = "${rest[start + 2..rest.len()]}"
+        if start > pos {
+            out.push("${value[pos..start]}")
+        }
+        let inner_start = start + 2
+        if inner_start >= n {
+            pos = n
+            break
+        }
         let end_opt: Option<u64> = try {
-            .Some(after.find("}")?)
+            .Some(value.find_from("}", inner_start)?)
         } catch {
             std.NotFound => .None,
         }
         if end_opt is .Some(end) {
-            rest = "${after[end + 1..after.len()]}"
+            pos = end + 1
         } else {
-            rest = ""
+            pos = n
             break
         }
     }
-    out.push(rest)
+    if pos < n {
+        out.push("${value[pos..n]}")
+    }
     out
 }
 
@@ -1298,23 +1341,34 @@ priv fn validate_general_args_template(args_template: Vec<str>) fails { ToolErro
             }
         }
 
-        let rest = without_refs
-        loop {
-            let open_opt: Option<u64> = try { .Some(rest.find("{")?) } catch { std.NotFound => .None }
-            let .Some(open_idx) = open_opt else { break }
-            let after_open = "${rest[open_idx + 1..rest.len()]}"
-            let close_opt: Option<u64> = try {
-                .Some(after_open.find("}")?)
+        let wn = without_refs.len()
+        let pos: u64 = 0
+        while pos < wn {
+            let open_opt: Option<u64> = try {
+                .Some(without_refs.find_from("{", pos)?)
             } catch {
                 std.NotFound => .None,
             }
-            let .Some(close_rel) = close_opt else {
+            let .Some(open_idx) = open_opt else { break }
+            let name_start = open_idx + 1
+            if name_start >= wn {
                 fail .InvalidField {
                     field: "media_tool.backend.args_template",
                     reason: "unclosed placeholder in args_template",
                 }
             }
-            let name = "${after_open[0..close_rel]}"
+            let close_opt: Option<u64> = try {
+                .Some(without_refs.find_from("}", name_start)?)
+            } catch {
+                std.NotFound => .None,
+            }
+            let .Some(close_idx) = close_opt else {
+                fail .InvalidField {
+                    field: "media_tool.backend.args_template",
+                    reason: "unclosed placeholder in args_template",
+                }
+            }
+            let name = "${without_refs[name_start..close_idx]}"
             let name_bad = name.is_empty() || name.len() > 64
             if !name_bad {
                 for i in 0..name.len() {
@@ -1331,12 +1385,19 @@ priv fn validate_general_args_template(args_template: Vec<str>) fails { ToolErro
                     reason: "invalid placeholder name in args_template",
                 }
             }
-            rest = "${after_open[close_rel + 1..after_open.len()]}"
+            pos = close_idx + 1
         }
-        if rest.contains("}") {
-            fail .InvalidField {
-                field: "media_tool.backend.args_template",
-                reason: "unmatched closing brace in args_template",
+        if pos < wn {
+            let trailing_close: Option<u64> = try {
+                .Some(without_refs.find_from("}", pos)?)
+            } catch {
+                std.NotFound => .None,
+            }
+            if trailing_close.is_some() {
+                fail .InvalidField {
+                    field: "media_tool.backend.args_template",
+                    reason: "unmatched closing brace in args_template",
+                }
             }
         }
     }
@@ -1365,23 +1426,27 @@ priv fn validate_legacy_args_template(args_template: Vec<str>) fails { ToolError
                 reason: "args_template entry cannot contain NUL bytes",
             }
         }
-        let rest = arg.clone()
-        loop {
-            let open_opt: Option<u64> = try { .Some(rest.find("{")?) } catch { std.NotFound => .None }
-            let .Some(open_idx) = open_opt else { break }
-            let after_open = "${rest[open_idx..rest.len()]}"
-            let close_opt: Option<u64> = try {
-                .Some(after_open.find("}")?)
+        let an = arg.len()
+        let pos: u64 = 0
+        while pos < an {
+            let open_opt: Option<u64> = try {
+                .Some(arg.find_from("{", pos)?)
             } catch {
                 std.NotFound => .None,
             }
-            let .Some(close_rel) = close_opt else {
+            let .Some(open_idx) = open_opt else { break }
+            let close_opt: Option<u64> = try {
+                .Some(arg.find_from("}", open_idx)?)
+            } catch {
+                std.NotFound => .None,
+            }
+            let .Some(close_idx) = close_opt else {
                 fail .InvalidField {
                     field: "media_tool.args_template",
                     reason: "unclosed placeholder in args_template",
                 }
             }
-            let token = "${after_open[0..close_rel + 1]}"
+            let token = "${arg[open_idx..close_idx + 1]}"
             match token {
                 "{audio_path}" => references_audio = true,
                 "{output_prefix}" => references_output_prefix = true,
@@ -1392,12 +1457,19 @@ priv fn validate_legacy_args_template(args_template: Vec<str>) fails { ToolError
                     reason: "unsupported placeholder in args_template (allowed: {audio_path}, {language}, {language_primary}, {model_path}, {output_prefix}, {output_path})",
                 },
             }
-            rest = "${after_open[close_rel + 1..after_open.len()]}"
+            pos = close_idx + 1
         }
-        if rest.contains("}") {
-            fail .InvalidField {
-                field: "media_tool.args_template",
-                reason: "unmatched closing brace in args_template",
+        if pos < an {
+            let trailing_close: Option<u64> = try {
+                .Some(arg.find_from("}", pos)?)
+            } catch {
+                std.NotFound => .None,
+            }
+            if trailing_close.is_some() {
+                fail .InvalidField {
+                    field: "media_tool.args_template",
+                    reason: "unmatched closing brace in args_template",
+                }
             }
         }
     }
@@ -1606,13 +1678,107 @@ priv fn write_provenance_ext(ext: MediaProvenanceExt, mut w: std.json.Writer) {
     w.end_object()
 }
 
-priv fn read_json_value(mut r: zonda.doc.JsonReader) -> std.json.Value fails { zonda.doc.DocError } {
+/// Non-recursive single-value JSON nesting guard so deeply nested arbitrary values
+/// (e.g. `sanitized_params`) fail cleanly with `MalformedJson(.Syntax)` instead of
+/// overflowing the call stack, matching `serde_json`'s recursion limit.
+priv fn check_next_json_value_depth(
+    src: str,
+    start: u64,
+    max_depth: u64,
+) fails { zonda.doc.DocError } {
+    let n = src.len()
+    let i = start
+    while i < n {
+        let b = src.byte(i)
+        if b == ' ' || b == '\t' || b == '\n' || b == '\r' {
+            i += 1
+        } else {
+            break
+        }
+    }
+    if i >= n { return () }
+    let first = src.byte(i)
+    if first != '{' && first != '[' { return () }
+    let depth: u64 = 0
+    let in_string = false
+    let escaped = false
+    while i < n {
+        let b = src.byte(i)
+        if in_string {
+            if escaped {
+                escaped = false
+            } else if b == '\\' {
+                escaped = true
+            } else if b == '"' {
+                in_string = false
+            }
+        } else if b == '"' {
+            in_string = true
+        } else if b == '{' || b == '[' {
+            depth += 1
+            if depth > max_depth {
+                fail zonda.doc.malformed(.Syntax, "recursion limit exceeded")
+            }
+        } else if b == '}' || b == ']' {
+            if depth == 0 { return () }
+            depth -= 1
+            if depth == 0 { return () }
+        }
+        i += 1
+    }
+}
+
+priv fn read_json_value(
+    mut r: zonda.doc.JsonReader,
+    max_depth: u64,
+) -> std.json.Value fails { zonda.doc.DocError } {
+    check_next_json_value_depth(r.src, r.at, max_depth)?
     let raw = r.read_canonical_value()?
     try {
         std.json.decode<std.json.Value>(raw)?
     } catch {
         bad => fail zonda.doc.malformed(.Syntax, bad.format()),
     }
+}
+
+priv fn decode_media_tool_kind(mut r: zonda.doc.JsonReader) -> MediaToolKind fails { zonda.doc.DocError } {
+    let (s, is_map) = r.read_enum_variant_head()?
+    let .Some(k) = MediaToolKind.from_str(s) else {
+        fail zonda.doc.malformed(.Data, "unknown MediaToolKind `$s`")
+    }
+    if is_map { r.finish_enum_variant_map()? }
+    k
+}
+
+priv fn decode_output_format(
+    mut r: zonda.doc.JsonReader,
+) -> MediaToolOutputFormat fails { zonda.doc.DocError } {
+    let (s, is_map) = r.read_enum_variant_head()?
+    let .Some(f) = MediaToolOutputFormat.from_str(s) else {
+        fail zonda.doc.malformed(.Data, "unknown MediaToolOutputFormat `$s`")
+    }
+    if is_map { r.finish_enum_variant_map()? }
+    f
+}
+
+priv fn decode_backend_kind(
+    mut r: zonda.doc.JsonReader,
+) -> MediaToolBackendKind fails { zonda.doc.DocError } {
+    let (s, is_map) = r.read_enum_variant_head()?
+    let .Some(k) = MediaToolBackendKind.from_str(s) else {
+        fail zonda.doc.malformed(.Data, "unknown MediaToolBackendKind `$s`")
+    }
+    if is_map { r.finish_enum_variant_map()? }
+    k
+}
+
+priv fn decode_http_method(mut r: zonda.doc.JsonReader) -> HttpMethod fails { zonda.doc.DocError } {
+    let (s, is_map) = r.read_enum_variant_head()?
+    let .Some(m) = HttpMethod.from_str(s) else {
+        fail zonda.doc.malformed(.Data, "unknown HttpMethod `$s`")
+    }
+    if is_map { r.finish_enum_variant_map()? }
+    m
 }
 
 priv fn read_string_vec(mut r: zonda.doc.JsonReader) -> Vec<str> fails { zonda.doc.DocError } {
@@ -1681,24 +1847,12 @@ priv fn read_media_tool_manifest(
             "name" => name = .Some(r.read_str()?),
             "version" => version = .Some(r.read_str()?),
             "description" => description = read_opt_str(mut r)?,
-            "kind" => {
-                let s = r.read_str()?
-                let .Some(k) = MediaToolKind.from_str(s) else {
-                    fail zonda.doc.malformed(.Data, "unknown MediaToolKind `$s`")
-                }
-                kind = .Some(k)
-            },
+            "kind" => kind = .Some(decode_media_tool_kind(mut r)?),
             "binary" => binary = r.read_str()?,
             "args_template" => args_template = read_string_vec(mut r)?,
             "timeout_ms" => timeout_ms = r.read_u64()?,
             "max_output_bytes" => max_output_bytes = r.read_u64()?,
-            "output_format" => {
-                let s = r.read_str()?
-                let .Some(f) = MediaToolOutputFormat.from_str(s) else {
-                    fail zonda.doc.malformed(.Data, "unknown MediaToolOutputFormat `$s`")
-                }
-                output_format = f
-            },
+            "output_format" => output_format = decode_output_format(mut r)?,
             "default_model_path" => default_model_path = read_opt_str(mut r)?,
             "backend" => {
                 if try_read_null(mut r)? {
@@ -1737,27 +1891,34 @@ priv fn read_media_tool_manifest(
 priv fn read_backend(mut r: zonda.doc.JsonReader) -> MediaToolBackend fails { zonda.doc.DocError } {
     // Capture the raw object JSON first so we can inspect `"type"` regardless of key order,
     // matching serde's internally tagged enum decoding (`#[serde(tag = "type")]`).
+    // Because `read_raw_value` already validates JSON syntax/EOF (matching serde `Content`
+    // buffering), any subsequent decoding mismatch is classified as `Data`.
     let raw = r.read_raw_value()?
-    let r1 = zonda.doc.JsonReader.new(raw)
-    r1.begin_object()?
-    let tag: Option<str> = .None
-    let first = true
-    while r1.next_key(first)? is .Some(key) {
-        first = false
-        if key == "type" {
-            tag = .Some(r1.read_str()?)
-        } else {
-            let _ = r1.read_raw_value()?
+    try {
+        let r1 = zonda.doc.JsonReader.new(raw)
+        r1.begin_object()?
+        let tag: Option<str> = .None
+        let first = true
+        while r1.next_key(first)? is .Some(key) {
+            first = false
+            if key == "type" {
+                tag = .Some(r1.read_str()?)
+            } else {
+                let _ = r1.read_raw_value()?
+            }
         }
-    }
-    let .Some(kind_str) = tag else {
-        fail zonda.doc.malformed(.Data, "missing tag field `type`")
-    }
-    let r2 = zonda.doc.JsonReader.new(raw)
-    match kind_str {
-        "subprocess" => .Subprocess(read_subprocess_backend(mut r2)?),
-        "http_async" => .HttpAsync(read_http_async_backend(mut r2)?),
-        _ => fail zonda.doc.malformed(.Data, "unknown backend type `$kind_str`"),
+        let .Some(kind_str) = tag else {
+            fail zonda.doc.malformed(.Data, "missing tag field `type`")
+        }
+        let r2 = zonda.doc.JsonReader.new(raw)
+        match kind_str {
+            "subprocess" => .Subprocess(read_subprocess_backend(mut r2)?),
+            "http_async" => .HttpAsync(read_http_async_backend(mut r2)?),
+            _ => fail zonda.doc.malformed(.Data, "unknown backend type `$kind_str`"),
+        }
+    } catch {
+        zonda.doc.DocError.MalformedJson { detail, .. } => fail zonda.doc.malformed(.Data, detail),
+        other => fail other,
     }
 }
 
@@ -1867,15 +2028,9 @@ priv fn read_submit_spec(mut r: zonda.doc.JsonReader) -> HttpSubmitSpec fails { 
         }
         match key {
             "url" => url = .Some(r.read_str()?),
-            "method" => {
-                let s = r.read_str()?
-                let .Some(m) = HttpMethod.from_str(s) else {
-                    fail zonda.doc.malformed(.Data, "unknown HttpMethod `$s`")
-                }
-                method = m
-            },
+            "method" => method = decode_http_method(mut r)?,
             "headers" => headers = read_string_map(mut r)?,
-            "body_template" => body_template = read_json_value(mut r)?,
+            "body_template" => body_template = read_json_value(mut r, 128)?,
             "job_id_path" => job_id_path = read_opt_str(mut r)?,
             _ => fail zonda.doc.malformed(.Data, "unknown field `$key`"),
         }
@@ -1906,13 +2061,7 @@ priv fn read_poll_spec(mut r: zonda.doc.JsonReader) -> HttpPollSpec fails { zond
         }
         match key {
             "url_template" => url_template = .Some(r.read_str()?),
-            "method" => {
-                let s = r.read_str()?
-                let .Some(m) = HttpMethod.from_str(s) else {
-                    fail zonda.doc.malformed(.Data, "unknown HttpMethod `$s`")
-                }
-                method = m
-            },
+            "method" => method = decode_http_method(mut r)?,
             "headers" => headers = read_string_map(mut r)?,
             "interval_ms" => interval_ms = .Some(r.read_u64()?),
             "max_attempts" => max_attempts = .Some(r.read_u32()?),
@@ -2028,27 +2177,15 @@ priv fn read_provenance_entry(
             "asset_id" => asset_id = .Some(r.read_str()?),
             "relative_path" => relative_path = .Some(r.read_str()?),
             "tool_id" => tool_id = .Some(r.read_str()?),
-            "tool_kind" => {
-                let s = r.read_str()?
-                let .Some(k) = MediaToolKind.from_str(s) else {
-                    fail zonda.doc.malformed(.Data, "unknown MediaToolKind `$s`")
-                }
-                tool_kind = .Some(k)
-            },
-            "backend_kind" => {
-                let s = r.read_str()?
-                let .Some(k) = MediaToolBackendKind.from_str(s) else {
-                    fail zonda.doc.malformed(.Data, "unknown MediaToolBackendKind `$s`")
-                }
-                backend_kind = .Some(k)
-            },
+            "tool_kind" => tool_kind = .Some(decode_media_tool_kind(mut r)?),
+            "backend_kind" => backend_kind = .Some(decode_backend_kind(mut r)?),
             "created_at" => created_at = .Some(r.read_str()?),
             "sanitized_params" => {
                 r.begin_object()?
                 let pf = true
                 while r.next_key(pf)? is .Some(pk) {
                     pf = false
-                    let pv = read_json_value(mut r)?
+                    let pv = read_json_value(mut r, 124)?
                     sanitized_params.insert(move pk, move pv)
                 }
             },

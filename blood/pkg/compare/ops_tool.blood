@@ -4,12 +4,20 @@ namespace zonda.compare
 priv fn tool_ops() -> Vec<Op> {
     [
         Op { name: "tool.check_url", ported: true, cases: 10000, least_ok: 20 },
+        Op { name: "tool.manifest", ported: true, cases: 5000, least_ok: 20 },
+        Op { name: "tool.video_gen", ported: true, cases: 5000, least_ok: 20 },
+        Op { name: "tool.provenance", ported: true, cases: 3000, least_ok: 20 },
+        Op { name: "tool.check_ip", ported: true, cases: 5000, least_ok: 20 },
     ]
 }
 
 priv fn generate_tool(op: str, mut r: std.rand.Rng) -> str {
     match op {
         "tool.check_url" => gen_tool_check_url(mut r),
+        "tool.manifest" => gen_tool_manifest(mut r),
+        "tool.video_gen" => gen_tool_video_gen(mut r),
+        "tool.provenance" => gen_tool_provenance(mut r),
+        "tool.check_ip" => gen_tool_check_ip(mut r),
         _ => "{}",
     }
 }
@@ -434,4 +442,552 @@ priv fn repeat_char_a(n: u64) -> str {
     let out = std.bytes.Bytes.with_capacity(n)
     for _ in 0..n { out.push_byte('a') }
     try { out.to_str()? } catch { std.Malformed { .. } => "a" }
+}
+
+// ── `tool.manifest` generator ─────────────────────────────────────────────────
+
+priv fn gen_tool_manifest(mut r: std.rand.Rng) -> str {
+    let policy = if r.below(4) == 0 { "loopback" } else { "strict" }
+    let roll = r.below(100)
+
+    // 1. Invalid UTF-8 bytes sent via `hex` (exercises M3 `utf8_valid_up_to` offsets).
+    if roll < 8 {
+        let hex = pick_str(
+            [
+                "61e282",
+                "ff",
+                "80",
+                "7b22736368656d615f76657273696f6e223a31c0af7d",
+                "6162636465f09f98",
+                "6162c2",
+                "7be282287d",
+                "7b2261223a22e282227d",
+            ],
+            mut r,
+        )
+        let w = std.json.Writer.new()
+        w.begin_object()
+        w.field_str("hex", hex)
+        w.field_str("policy", policy)
+        w.end_object()
+        return w.finish()
+    }
+
+    // 2. Pre-decode bounds: `ManifestTooLarge` and `NestingTooDeep`.
+    if roll < 14 {
+        let w = std.json.Writer.new()
+        w.begin_object()
+        if r.below(2) == 0 {
+            w.field_str("text", gen_valid_legacy_manifest(mut r))
+            w.field_u64("max_bytes", 32 + r.below(64))
+        } else {
+            let depth = 10 + r.below(6)
+            let nested = gen_nested_arrays(depth)
+            let body = "{\"schema_version\":1,\"id\":\"a.b\",\"name\":\"N\",\"version\":\"1\",\"kind\":\"image_gen\",\"output_format\":\"binary_artifact\",\"backend\":{\"type\":\"http_async\",\"submit\":{\"url\":\"https://api.example.com/v1\",\"body_template\":$nested},\"result\":{\"result_url_path\":\"url\",\"output_extension\":\"png\"},\"timeout_ms\":1000,\"max_response_bytes\":1024,\"max_download_bytes\":1024}}"
+            w.field_str("text", body)
+            w.field_u64("max_depth", 6)
+        }
+        w.field_str("policy", policy)
+        w.end_object()
+        return w.finish()
+    }
+
+    // 3. Valid manifests (legacy flat, subprocess, http_async, video_gen, audio_synth,
+    //    externally-tagged unit enum maps like `{"video_gen":null}` / `{"PUT":null}`).
+    if roll < 48 {
+        let pick = r.below(6)
+        let (text, check_vg) = match pick {
+            0 => (gen_valid_legacy_manifest(mut r), false),
+            1 => (gen_valid_subprocess_manifest(mut r), false),
+            2 => (gen_valid_http_manifest(mut r, policy), false),
+            3 => (gen_valid_video_gen_manifest(mut r, policy), r.below(2) == 0),
+            4 => (gen_valid_audio_synth_manifest(mut r, policy), false),
+            _ => (gen_valid_map_enum_manifest(mut r), r.below(2) == 0),
+        }
+        let w = std.json.Writer.new()
+        w.begin_object()
+        w.field_str("text", text)
+        w.field_str("policy", policy)
+        if check_vg { w.field_bool("validate_video_gen", true) }
+        w.end_object()
+        return w.finish()
+    }
+
+    // 4. Malformed JSON, serde enum shapes (Syntax vs Data inside/outside `backend`),
+    //    unknown/duplicate/missing fields, EOF, lone surrogates.
+    if roll < 68 {
+        let bad_json = pick_str(
+            [
+                "",
+                "{",
+                "[]",
+                "{\"schema_version\":1,\"id\":\"a.b\",\"name\":\"N\",\"version\":\"1\",\"kind\":5,\"binary\":\"whisper-cli\",\"args_template\":[\"{audio_path}\"]}",
+                "{\"schema_version\":1,\"id\":\"a.b\",\"name\":\"N\",\"version\":\"1\",\"kind\":null,\"binary\":\"whisper-cli\",\"args_template\":[\"{audio_path}\"]}",
+                "{\"schema_version\":1,\"id\":\"a.b\",\"name\":\"N\",\"version\":\"1\",\"kind\":{},\"binary\":\"whisper-cli\",\"args_template\":[\"{audio_path}\"]}",
+                "{\"schema_version\":1,\"id\":\"a.b\",\"name\":\"N\",\"version\":\"1\",\"kind\":{\"video_gen\":1},\"binary\":\"whisper-cli\",\"args_template\":[\"{audio_path}\"]}",
+                "{\"schema_version\":1,\"id\":\"a.b\",\"name\":\"N\",\"version\":\"1\",\"kind\":{\"video_gen\":null,\"x\":1},\"binary\":\"whisper-cli\",\"args_template\":[\"{audio_path}\"]}",
+                "{\"schema_version\":1,\"id\":\"a.b\",\"name\":\"N\",\"version\":\"1\",\"kind\":\"bogus\",\"binary\":\"whisper-cli\",\"args_template\":[\"{audio_path}\"]}",
+                "{\"schema_version\":1,\"id\":\"a.b\",\"name\":\"N\",\"version\":\"1\",\"kind\":\"transcribe\",\"output_format\":5,\"binary\":\"whisper-cli\",\"args_template\":[\"{audio_path}\"]}",
+                "{\"schema_version\":1,\"id\":\"a.b\",\"name\":\"N\",\"version\":\"1\",\"kind\":\"video_gen\",\"output_format\":\"binary_artifact\",\"backend\":{\"type\":\"http_async\",\"submit\":{\"url\":\"https://api.example.com/v1\",\"method\":5,\"body_template\":{\"prompt\":\"{prompt}\"}},\"result\":{\"result_url_path\":\"url\",\"output_extension\":\"mp4\"},\"timeout_ms\":1000,\"max_response_bytes\":1024,\"max_download_bytes\":1024}}",
+                "{\"schema_version\":1,\"id\":\"a.b\",\"name\":\"N\",\"version\":\"1\",\"kind\":\"video_gen\",\"output_format\":\"binary_artifact\",\"backend\":{\"type\":\"http_async\",\"submit\":{\"url\":\"https://api.example.com/v1\",\"method\":{\"PUT\":1},\"body_template\":{\"prompt\":\"{prompt}\"}},\"result\":{\"result_url_path\":\"url\",\"output_extension\":\"mp4\"},\"timeout_ms\":1000,\"max_response_bytes\":1024,\"max_download_bytes\":1024}}",
+                "{\"schema_version\":1,\"id\":\"a.b\",\"name\":\"N\",\"version\":\"1\",\"kind\":\"video_gen\",\"output_format\":\"binary_artifact\",\"backend\":{\"type\":\"unknown_backend\"}}",
+                "{\"schema_version\":1,\"id\":\"a.b\",\"name\":\"N\",\"version\":\"1\",\"kind\":\"video_gen\",\"output_format\":\"binary_artifact\",\"backend\":5}",
+                "{\"schema_version\":1,\"id\":\"a.b\",\"name\":\"N\",\"version\":\"1\",\"kind\":\"video_gen\",\"output_format\":\"binary_artifact\",\"backend\":{\"submit\":{\"url\":\"https://api.example.com/v1\"}}}",
+                "{\"schema_version\":1,\"id\":\"a.b\",\"name\":\"N\",\"version\":\"1\",\"kind\":\"transcribe\",\"binary\":\"whisper-cli\",\"args_template\":[\"{audio_path}\"],\"unknown_field\":1}",
+                "{\"schema_version\":1,\"schema_version\":1,\"id\":\"a.b\",\"name\":\"N\",\"version\":\"1\",\"kind\":\"transcribe\",\"binary\":\"whisper-cli\",\"args_template\":[\"{audio_path}\"]}",
+                "{\"schema_version\":1,\"id\":\"a.b\",\"name\":\"N\",\"version\":\"1\"}",
+                "{\"schema_version\":1,\"id\":\"a.b\",\"name\":\"\\uD800\",\"version\":\"1\",\"kind\":\"transcribe\"}",
+                "{\"schema_version\":1,\"id\":\"a.b\",\"name\":\"N\",\"version\":\"1\",\"kind\":\"transcribe\",\"binary\":\"whisper-cli\",\"args_template\":[\"{audio_path}\"]} trailing",
+            ],
+            mut r,
+        )
+        let w = std.json.Writer.new()
+        w.begin_object()
+        w.field_str("text", bad_json)
+        w.field_str("policy", policy)
+        w.end_object()
+        return w.finish()
+    }
+
+    // 5. Validation errors: UnsupportedSchemaVersion, Doc.InvalidField, PathTraversal, InvalidField.
+    let (bad_manifest, check_vg) = gen_invalid_manifest(mut r)
+    let w = std.json.Writer.new()
+    w.begin_object()
+    w.field_str("text", bad_manifest)
+    w.field_str("policy", policy)
+    if check_vg { w.field_bool("validate_video_gen", true) }
+    w.end_object()
+    w.finish()
+}
+
+priv fn gen_nested_arrays(depth: u64) -> str {
+    let out = std.bytes.Bytes.with_capacity(depth * 2)
+    for _ in 0..depth { out.push_byte('[') }
+    for _ in 0..depth { out.push_byte(']') }
+    try { out.to_str()? } catch { std.Malformed { .. } => "[]" }
+}
+
+priv fn gen_valid_legacy_manifest(mut r: std.rand.Rng) -> str {
+    let out_arg = pick_str(["-f", "{output_prefix}", "{output_path}", "{language}"], mut r)
+    let model = if r.below(2) == 0 { ",\"default_model_path\":\"models/base.bin\"" } else { "" }
+    let desc = if r.below(2) == 0 { ",\"description\":\"Whisper legacy\"" } else { ",\"description\":null" }
+    "{\"schema_version\":1,\"id\":\"user.whisper-${r.below(99)}\",\"name\":\"Whisper\",\"version\":\"1.0.0\"$desc,\"kind\":\"transcribe\",\"binary\":\"whisper-cli\",\"args_template\":[\"-i\",\"{audio_path}\",\"$out_arg\"],\"timeout_ms\":60000,\"max_output_bytes\":1048576$model}"
+}
+
+priv fn gen_valid_subprocess_manifest(mut r: std.rand.Rng) -> str {
+    let kind = pick_str(["transcribe", "image_gen", "matte_segment", "inpaint_edit"], mut r)
+    let fmt = if kind == "image_gen" { "binary_artifact" } else { pick_str(["whisper_json", "binary_artifact"], mut r) }
+    let ext = if kind == "image_gen" { pick_str(["png", "jpg", "webp"], mut r) } else { "bin" }
+    "{\"schema_version\":1,\"id\":\"user.sub-${r.below(99)}\",\"name\":\"Sub Tool\",\"version\":\"0.2.0\",\"kind\":\"$kind\",\"output_format\":\"$fmt\",\"backend\":{\"type\":\"subprocess\",\"binary\":\"zonda-cli\",\"args_template\":[\"--in\",\"{input_path}\",\"--out\",\"{output_path}\"],\"env\":{\"API_KEY\":\"$${secret:MY_KEY}\",\"MODE\":\"fast\"},\"timeout_ms\":30000,\"max_output_bytes\":2097152,\"output_extension\":\"$ext\"}}"
+}
+
+priv fn gen_valid_http_manifest(mut r: std.rand.Rng, policy: str) -> str {
+    let base = if policy == "loopback" && r.below(2) == 0 {
+        "http://127.0.0.1:43210"
+    } else {
+        "https://api.example.com"
+    }
+    let method = pick_str(["\"POST\"", "\"PUT\"", "\"GET\"", "{\"PUT\":null}"], mut r)
+    let poll = if r.below(2) == 0 {
+        ",\"poll\":{\"url_template\":\"$base/v1/jobs/{job_id}\",\"method\":\"GET\",\"headers\":{\"Authorization\":\"Bearer $${secret:API_KEY}\"},\"interval_ms\":1000,\"max_attempts\":30,\"status_path\":\"status\",\"progress_path\":\"progress\",\"succeeded_values\":[\"done\"],\"failed_values\":[\"failed\"],\"error_path\":\"err\"}"
+    } else {
+        ""
+    }
+    let job_id = if poll.is_empty() { "" } else { ",\"job_id_path\":\"id\"" }
+    let ext = pick_str(["png", "JPG", "webp"], mut r)
+    "{\"schema_version\":1,\"id\":\"user.img-${r.below(99)}\",\"name\":\"Cloud Image\",\"version\":\"1.0.0\",\"kind\":\"image_gen\",\"output_format\":\"binary_artifact\",\"backend\":{\"type\":\"http_async\",\"submit\":{\"url\":\"$base/v1/gen\",\"method\":$method,\"headers\":{\"Authorization\":\"Bearer $${secret:API_KEY}\"},\"body_template\":{\"prompt\":\"{prompt}\",\"count\":1}$job_id}$poll,\"result\":{\"result_url_path\":\"out.url\",\"output_extension\":\"$ext\"},\"timeout_ms\":60000,\"max_response_bytes\":1048576,\"max_download_bytes\":10485760}}"
+}
+
+priv fn gen_valid_video_gen_manifest(mut r: std.rand.Rng, policy: str) -> str {
+    let base = if policy == "loopback" && r.below(2) == 0 {
+        "http://localhost:8080"
+    } else {
+        "https://api.example.com"
+    }
+    let ext = pick_str(["mp4", "mov", "webm"], mut r)
+    if r.below(3) == 0 {
+        "{\"schema_version\":1,\"id\":\"user.vid-sub-${r.below(99)}\",\"name\":\"Local Video\",\"version\":\"1.0.0\",\"kind\":\"video_gen\",\"output_format\":\"binary_artifact\",\"backend\":{\"type\":\"subprocess\",\"binary\":\"video-cli\",\"args_template\":[\"--prompt\",\"{prompt}\",\"--out\",\"{output_path}\"],\"env\":{\"VIDEO_API_KEY\":\"$${secret:VID_KEY}\"},\"timeout_ms\":60000,\"max_output_bytes\":4194304,\"output_extension\":\"$ext\"}}"
+    } else {
+        let dur = pick_str(["5", "\"{duration_secs}\""], mut r)
+        let ar = pick_str(["\"16:9\"", "\"{aspect_ratio}\""], mut r)
+        "{\"schema_version\":1,\"id\":\"user.vid-http-${r.below(99)}\",\"name\":\"Cloud Video\",\"version\":\"1.0.0\",\"kind\":\"video_gen\",\"output_format\":\"binary_artifact\",\"backend\":{\"type\":\"http_async\",\"submit\":{\"url\":\"$base/v1/videos\",\"method\":\"POST\",\"headers\":{\"Authorization\":\"Bearer $${env:VID_TOKEN}\"},\"body_template\":{\"prompt\":\"{prompt}\",\"width\":1280,\"height\":720,\"duration_secs\":$dur,\"aspect_ratio\":$ar},\"job_id_path\":\"id\"},\"poll\":{\"url_template\":\"$base/v1/videos/{job_id}\",\"method\":\"GET\",\"interval_ms\":500,\"max_attempts\":10,\"status_path\":\"status\",\"succeeded_values\":[\"ok\"],\"failed_values\":[\"err\"]},\"result\":{\"result_url_path\":\"url\",\"output_extension\":\"$ext\"},\"timeout_ms\":120000,\"max_response_bytes\":1048576,\"max_download_bytes\":10485760}}"
+    }
+}
+
+priv fn gen_valid_audio_synth_manifest(mut r: std.rand.Rng, policy: str) -> str {
+    let base = if policy == "loopback" && r.below(2) == 0 {
+        "http://[::1]:9000"
+    } else {
+        "https://tts.example.com"
+    }
+    let ext = pick_str(["wav", "mp3", "flac", "m4a", "ogg"], mut r)
+    "{\"schema_version\":1,\"id\":\"user.tts-${r.below(99)}\",\"name\":\"Cloud TTS\",\"version\":\"1.0.0\",\"kind\":\"audio_synth\",\"output_format\":\"binary_artifact\",\"backend\":{\"type\":\"http_async\",\"submit\":{\"url\":\"$base/v1/tts/{voice_id}\",\"method\":\"POST\",\"body_template\":{\"text\":\"{text}\"}},\"result\":{\"result_base64_path\":\"audio_b64\",\"output_extension\":\"$ext\"},\"timeout_ms\":30000,\"max_response_bytes\":1048576,\"max_download_bytes\":10485760}}"
+}
+
+priv fn gen_valid_map_enum_manifest(mut r: std.rand.Rng) -> str {
+    let kind = pick_str(["{\"video_gen\":null}", "{\"image_gen\":null}", "{\"audio_synth\":null}"], mut r)
+    let ext = if kind.contains("video_gen") { "mp4" } else if kind.contains("audio_synth") { "wav" } else { "png" }
+    let meth = pick_str(["{\"POST\":null}", "{\"PUT\":null}", "{\"GET\":null}"], mut r)
+    "{\"schema_version\":1,\"id\":\"user.map-enum-${r.below(99)}\",\"name\":\"Map Enum\",\"version\":\"1.0.0\",\"kind\":$kind,\"output_format\":{\"binary_artifact\":null},\"backend\":{\"type\":\"http_async\",\"submit\":{\"url\":\"https://api.example.com/v1/run\",\"method\":$meth,\"body_template\":{\"prompt\":\"{prompt}\"}},\"result\":{\"result_url_path\":\"url\",\"output_extension\":\"$ext\"},\"timeout_ms\":30000,\"max_response_bytes\":1048576,\"max_download_bytes\":10485760}}"
+}
+
+priv fn gen_invalid_manifest(mut r: std.rand.Rng) -> (str, bool) {
+    match r.below(18) {
+        0 => ("{\"schema_version\":2,\"id\":\"a.b\",\"name\":\"N\",\"version\":\"1\",\"kind\":\"transcribe\",\"binary\":\"whisper-cli\",\"args_template\":[\"{audio_path}\"]}", false),
+        1 => ("{\"schema_version\":1,\"id\":\"\",\"name\":\"N\",\"version\":\"1\",\"kind\":\"transcribe\",\"binary\":\"whisper-cli\",\"args_template\":[\"{audio_path}\"]}", false),
+        2 => ("{\"schema_version\":1,\"id\":\"a..b\",\"name\":\"N\",\"version\":\"1\",\"kind\":\"transcribe\",\"binary\":\"whisper-cli\",\"args_template\":[\"{audio_path}\"]}", false),
+        3 => ("{\"schema_version\":1,\"id\":\"a.b\",\"name\":\"   \",\"version\":\"1\",\"kind\":\"transcribe\",\"binary\":\"whisper-cli\",\"args_template\":[\"{audio_path}\"]}", false),
+        4 => ("{\"schema_version\":1,\"id\":\"a.b\",\"name\":\"N\",\"version\":\"1\",\"kind\":\"transcribe\",\"binary\":\"../bin/whisper\",\"args_template\":[\"{audio_path}\"]}", false),
+        5 => ("{\"schema_version\":1,\"id\":\"a.b\",\"name\":\"N\",\"version\":\"1\",\"kind\":\"transcribe\",\"binary\":\"whisper-cli\",\"args_template\":[\"{audio_path}\"],\"default_model_path\":\"models/../secret.bin\"}", false),
+        6 => ("{\"schema_version\":1,\"id\":\"a.b\",\"name\":\"N\",\"version\":\"1\",\"kind\":\"transcribe\",\"binary\":\"/bin/bash\",\"args_template\":[\"{audio_path}\"]}", false),
+        7 => ("{\"schema_version\":1,\"id\":\"a.b\",\"name\":\"N\",\"version\":\"1\",\"kind\":\"transcribe\",\"binary\":\"whisper-cli\",\"args_template\":[\"{output_prefix}\",\"{output_path}\",\"{audio_path}\"]}", false),
+        8 => ("{\"schema_version\":1,\"id\":\"a.b\",\"name\":\"N\",\"version\":\"1\",\"kind\":\"audio_synth\",\"output_format\":\"binary_artifact\",\"binary\":\"piper\",\"args_template\":[\"{audio_path}\"]}", false),
+        9 => ("{\"schema_version\":1,\"id\":\"a.b\",\"name\":\"N\",\"version\":\"1\",\"kind\":\"image_gen\",\"output_format\":\"whisper_json\",\"binary\":\"cli\",\"args_template\":[\"{audio_path}\"]}", false),
+        10 => ("{\"schema_version\":1,\"id\":\"a.b\",\"name\":\"N\",\"version\":\"1\",\"kind\":\"video_gen\",\"output_format\":\"binary_artifact\",\"backend\":{\"type\":\"http_async\",\"submit\":{\"url\":\"https://api.example.com/v1\",\"body_template\":{\"prompt\":\"{bad_ph}\"}},\"result\":{\"result_url_path\":\"url\",\"output_extension\":\"mp4\"},\"timeout_ms\":30000,\"max_response_bytes\":1024,\"max_download_bytes\":1024}}", true),
+        11 => ("{\"schema_version\":1,\"id\":\"a.b\",\"name\":\"N\",\"version\":\"1\",\"kind\":\"video_gen\",\"output_format\":\"binary_artifact\",\"backend\":{\"type\":\"http_async\",\"submit\":{\"url\":\"https://api.example.com/v1\",\"body_template\":{\"prompt\":\"{prompt}\",\"width\":0}},\"result\":{\"result_url_path\":\"url\",\"output_extension\":\"mp4\"},\"timeout_ms\":30000,\"max_response_bytes\":1024,\"max_download_bytes\":1024}}", true),
+        12 => ("{\"schema_version\":1,\"id\":\"a.b\",\"name\":\"N\",\"version\":\"1\",\"kind\":\"video_gen\",\"output_format\":\"binary_artifact\",\"backend\":{\"type\":\"http_async\",\"submit\":{\"url\":\"https://api.example.com/v1\",\"body_template\":{\"prompt\":\"{prompt}\",\"duration_secs\":61}},\"result\":{\"result_url_path\":\"url\",\"output_extension\":\"mp4\"},\"timeout_ms\":30000,\"max_response_bytes\":1024,\"max_download_bytes\":1024}}", true),
+        13 => ("{\"schema_version\":1,\"id\":\"a.b\",\"name\":\"N\",\"version\":\"1\",\"kind\":\"video_gen\",\"output_format\":\"binary_artifact\",\"backend\":{\"type\":\"http_async\",\"submit\":{\"url\":\"https://api.example.com/v1\",\"body_template\":{\"prompt\":\"{prompt}\"}},\"result\":{\"result_url_path\":\"url\",\"output_extension\":\"png\"},\"timeout_ms\":30000,\"max_response_bytes\":1024,\"max_download_bytes\":1024}}", true),
+        14 => ("{\"schema_version\":1,\"id\":\"a.b\",\"name\":\"N\",\"version\":\"1\",\"kind\":\"video_gen\",\"output_format\":\"binary_artifact\",\"backend\":{\"type\":\"subprocess\",\"binary\":\"vid-cli\",\"args_template\":[\"{prompt}\"],\"timeout_ms\":30000,\"max_output_bytes\":1024}}", true),
+        15 => ("{\"schema_version\":1,\"id\":\"a.b\",\"name\":\"N\",\"version\":\"1\",\"kind\":\"image_gen\",\"output_format\":\"binary_artifact\",\"backend\":{\"type\":\"http_async\",\"submit\":{\"url\":\"https://api.example.com/v1\",\"headers\":{\"Host\":\"evil.example\"},\"body_template\":{\"prompt\":\"{prompt}\"}},\"result\":{\"result_url_path\":\"url\",\"output_extension\":\"png\"},\"timeout_ms\":30000,\"max_response_bytes\":1024,\"max_download_bytes\":1024}}", false),
+        16 => ("{\"schema_version\":1,\"id\":\"a.b\",\"name\":\"N\",\"version\":\"1\",\"kind\":\"image_gen\",\"output_format\":\"binary_artifact\",\"backend\":{\"type\":\"http_async\",\"submit\":{\"url\":\"https://api.example.com/v1\",\"headers\":{\"Authorization\":\"Bearer sk-live-raw1234567890\"},\"body_template\":{\"prompt\":\"{prompt}\"}},\"result\":{\"result_url_path\":\"url\",\"output_extension\":\"png\"},\"timeout_ms\":30000,\"max_response_bytes\":1024,\"max_download_bytes\":1024}}", false),
+        _ => ("{\"schema_version\":1,\"id\":\"a.b\",\"name\":\"N\",\"version\":\"1\",\"kind\":\"image_gen\",\"output_format\":\"binary_artifact\",\"backend\":{\"type\":\"subprocess\",\"binary\":\"cli\",\"args_template\":[\"$${secret:KEY}\"],\"timeout_ms\":30000,\"max_output_bytes\":1024,\"output_extension\":\"png\"}}", false),
+    }
+}
+
+// ── `tool.video_gen` generator ────────────────────────────────────────────────
+
+priv fn gen_tool_video_gen(mut r: std.rand.Rng) -> str {
+    let roll = r.below(100)
+    if roll < 42 {
+        gen_video_gen_request_case(mut r)
+    } else if roll < 84 {
+        gen_video_gen_result_case(mut r)
+    } else {
+        gen_video_gen_aspect_ratio_case(mut r)
+    }
+}
+
+priv fn gen_video_gen_request_case(mut r: std.rand.Rng) -> str {
+    let text = if r.below(10) < 4 {
+        // Valid minimal or full request.
+        if r.below(2) == 0 {
+            "{\"prompt\":\"Slow push-in shot ${r.below(100)}\"}"
+        } else {
+            let ar = pick_str(["16:9", "9:16", "1:1", "4:5", "21:9", "16384:1"], mut r)
+            let dur = 1 + r.below(60)
+            let ticks = r.below(5) * 705_600_000
+            let opt_null = if r.below(3) == 0 { ",\"end_frame_asset_id\":null" } else { ",\"end_frame_asset_id\":\"asset-end\"" }
+            "{\"tool_id\":\"zonda.tool.video\",\"prompt\":\"Sunset over mountains\",\"reference_image_asset_id\":\"asset-ref\"$opt_null,\"aspect_ratio\":\"$ar\",\"duration_secs\":$dur,\"seed\":42,\"deliverable_id\":\"deliv-1\",\"track_id\":\"track-v1\",\"timeline_start_ticks\":$ticks}"
+        }
+    } else {
+        pick_str(
+            [
+                "{\"prompt\":\"\"}",
+                "{\"prompt\":\"   \\n\\t  \"}",
+                "{\"prompt\":\"hello\\u0000world\"}",
+                "{\"prompt\":\"${repeat_char_a(4097)}\"}",
+                "{\"prompt\":\"ok\",\"duration_secs\":0}",
+                "{\"prompt\":\"ok\",\"duration_secs\":-1}",
+                "{\"prompt\":\"ok\",\"duration_secs\":61}",
+                "{\"prompt\":\"ok\",\"duration_secs\":3000000000}",
+                "{\"prompt\":\"ok\",\"aspect_ratio\":\"0:9\"}",
+                "{\"prompt\":\"ok\",\"aspect_ratio\":\"16:0\"}",
+                "{\"prompt\":\"ok\",\"aspect_ratio\":\"16385:9\"}",
+                "{\"prompt\":\"ok\",\"aspect_ratio\":\"16:9:1\"}",
+                "{\"prompt\":\"ok\",\"aspect_ratio\":\"16: 9\"}",
+                "{\"prompt\":\"ok\",\"timeline_start_ticks\":-1}",
+                "{\"prompt\":\"ok\",\"tool_id\":\"../escape\"}",
+                "{\"prompt\":\"ok\",\"reference_image_asset_id\":\"bad/id\"}",
+                "{\"prompt\":\"ok\",\"end_frame_asset_id\":\"\"}",
+                "{\"prompt\":\"ok\",\"deliverable_id\":\"bad id\"}",
+                "{\"prompt\":\"ok\",\"track_id\":\"bad\\\\id\"}",
+                "{\"prompt\":\"ok\",\"extra_field\":true}",
+                "{\"prompt\":\"ok\",\"prompt\":\"dup\"}",
+                "{}",
+                "{\"prompt\":123}",
+                "{",
+            ],
+            mut r,
+        )
+    }
+    let w = std.json.Writer.new()
+    w.begin_object()
+    w.field_str("mode", "request")
+    w.field_str("text", text)
+    w.end_object()
+    w.finish()
+}
+
+priv fn gen_video_gen_result_case(mut r: std.rand.Rng) -> str {
+    let text = if r.below(10) < 4 {
+        let num = pick_str(["24", "30", "60", "24000"], mut r)
+        let den = if num == "24000" { "1001" } else { "1" }
+        let has_audio = if r.below(2) == 0 { "true" } else { "false" }
+        let clips = if has_audio == "true" {
+            ",\"clip_id\":\"clip-v1\",\"audio_clip_id\":\"clip-a1\""
+        } else if r.below(2) == 0 {
+            ",\"clip_id\":null,\"audio_clip_id\":null"
+        } else {
+            ""
+        }
+        "{\"job_id\":\"job-${r.below(100)}\",\"asset_id\":\"asset-${r.below(100)}\",\"relative_path\":\"assets/out.mp4\",\"duration_ticks\":705600000,\"width\":1280,\"height\":720,\"frame_rate\":{\"num\":$num,\"den\":$den},\"has_audio\":$has_audio$clips}"
+    } else {
+        pick_str(
+            [
+                // M1: `a/../b` must return `Doc.PathTraversal`!
+                "{\"job_id\":\"j1\",\"asset_id\":\"a1\",\"relative_path\":\"a/../b\",\"duration_ticks\":100,\"width\":640,\"height\":360,\"frame_rate\":{\"num\":24,\"den\":1},\"has_audio\":false}",
+                "{\"job_id\":\"j1\",\"asset_id\":\"a1\",\"relative_path\":\"../escape.mp4\",\"duration_ticks\":100,\"width\":640,\"height\":360,\"frame_rate\":{\"num\":24,\"den\":1},\"has_audio\":false}",
+                "{\"job_id\":\"j1\",\"asset_id\":\"a1\",\"relative_path\":\"/etc/passwd\",\"duration_ticks\":100,\"width\":640,\"height\":360,\"frame_rate\":{\"num\":24,\"den\":1},\"has_audio\":false}",
+                "{\"job_id\":\"j1\",\"asset_id\":\"a1\",\"relative_path\":\"assets\\\\out.mp4\",\"duration_ticks\":100,\"width\":640,\"height\":360,\"frame_rate\":{\"num\":24,\"den\":1},\"has_audio\":false}",
+                "{\"job_id\":\"j1\",\"asset_id\":\"a1\",\"relative_path\":\"   \",\"duration_ticks\":100,\"width\":640,\"height\":360,\"frame_rate\":{\"num\":24,\"den\":1},\"has_audio\":false}",
+                // L1: zero frame_rate rejected during decode (`MalformedJson` / `json Data`).
+                "{\"job_id\":\"j1\",\"asset_id\":\"a1\",\"relative_path\":\"assets/a.mp4\",\"duration_ticks\":100,\"width\":640,\"height\":360,\"frame_rate\":{\"num\":0,\"den\":1},\"has_audio\":false}",
+                "{\"job_id\":\"j1\",\"asset_id\":\"a1\",\"relative_path\":\"assets/a.mp4\",\"duration_ticks\":100,\"width\":640,\"height\":360,\"frame_rate\":{\"num\":24,\"den\":0},\"has_audio\":false}",
+                "{\"job_id\":\"j1\",\"asset_id\":\"a1\",\"relative_path\":\"assets/a.mp4\",\"duration_ticks\":100,\"width\":640,\"height\":360,\"frame_rate\":{\"num\":24,\"den\":1,\"extra\":1},\"has_audio\":false}",
+                "{\"job_id\":\"j1\",\"asset_id\":\"a1\",\"relative_path\":\"assets/a.mp4\",\"duration_ticks\":0,\"width\":640,\"height\":360,\"frame_rate\":{\"num\":24,\"den\":1},\"has_audio\":false}",
+                "{\"job_id\":\"j1\",\"asset_id\":\"a1\",\"relative_path\":\"assets/a.mp4\",\"duration_ticks\":-5,\"width\":640,\"height\":360,\"frame_rate\":{\"num\":24,\"den\":1},\"has_audio\":false}",
+                "{\"job_id\":\"j1\",\"asset_id\":\"a1\",\"relative_path\":\"assets/a.mp4\",\"duration_ticks\":100,\"width\":0,\"height\":360,\"frame_rate\":{\"num\":24,\"den\":1},\"has_audio\":false}",
+                "{\"job_id\":\"j1\",\"asset_id\":\"a1\",\"relative_path\":\"assets/a.mp4\",\"duration_ticks\":100,\"width\":16385,\"height\":360,\"frame_rate\":{\"num\":24,\"den\":1},\"has_audio\":false}",
+                "{\"job_id\":\"\",\"asset_id\":\"a1\",\"relative_path\":\"assets/a.mp4\",\"duration_ticks\":100,\"width\":640,\"height\":360,\"frame_rate\":{\"num\":24,\"den\":1},\"has_audio\":false}",
+                "{\"job_id\":\"j1\",\"asset_id\":\"../bad\",\"relative_path\":\"assets/a.mp4\",\"duration_ticks\":100,\"width\":640,\"height\":360,\"frame_rate\":{\"num\":24,\"den\":1},\"has_audio\":false}",
+                "{\"job_id\":\"j1\",\"asset_id\":\"a1\",\"relative_path\":\"assets/a.mp4\",\"duration_ticks\":100,\"width\":640,\"height\":360,\"frame_rate\":{\"num\":24,\"den\":1},\"has_audio\":false,\"clip_id\":\"bad/id\"}",
+                "{\"job_id\":\"j1\",\"asset_id\":\"a1\",\"relative_path\":\"assets/a.mp4\",\"duration_ticks\":100,\"width\":640,\"height\":360,\"frame_rate\":{\"num\":24,\"den\":1},\"has_audio\":false,\"audio_clip_id\":\"\"}",
+                "{\"job_id\":\"j1\",\"asset_id\":\"a1\",\"relative_path\":\"assets/a.mp4\",\"duration_ticks\":100,\"width\":640,\"height\":360,\"frame_rate\":{\"num\":24,\"den\":1},\"has_audio\":false,\"unknown\":1}",
+                "{\"job_id\":\"j1\",\"job_id\":\"j2\",\"asset_id\":\"a1\",\"relative_path\":\"assets/a.mp4\",\"duration_ticks\":100,\"width\":640,\"height\":360,\"frame_rate\":{\"num\":24,\"den\":1},\"has_audio\":false}",
+                "{\"job_id\":\"j1\"}",
+                "[1,2,3]",
+            ],
+            mut r,
+        )
+    }
+    let w = std.json.Writer.new()
+    w.begin_object()
+    w.field_str("mode", "result")
+    w.field_str("text", text)
+    w.end_object()
+    w.finish()
+}
+
+priv fn gen_video_gen_aspect_ratio_case(mut r: std.rand.Rng) -> str {
+    let ratio = pick_str(
+        [
+            "16:9",
+            "9:16",
+            "1:1",
+            "16384:16384",
+            "16385:9",
+            "0:9",
+            "16:0",
+            "",
+            "16x9",
+            "16:9:1",
+            "-16:9",
+            "16: 9",
+            "16:\t9",
+            "4294967296:9",
+            "9:4294967296",
+            "111111111111111111111111111111111:9",
+        ],
+        mut r,
+    )
+    let w = std.json.Writer.new()
+    w.begin_object()
+    w.field_str("mode", "aspect_ratio")
+    w.field_str("ratio", ratio)
+    w.end_object()
+    w.finish()
+}
+
+// ── `tool.provenance` generator ───────────────────────────────────────────────
+
+priv fn gen_tool_provenance(mut r: std.rand.Rng) -> str {
+    let sha_ok = "0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef"
+    let text = if r.below(10) < 4 {
+        // Valid provenance documents (empty, single, multi, with source_asset_id, map-enum forms).
+        match r.below(4) {
+            0 => "{\"schema_version\":1}",
+            1 => "{\"schema_version\":1,\"entries\":{}}",
+            2 => {
+                let tk = pick_str(["\"video_gen\"", "{\"video_gen\":null}", "\"image_gen\"", "\"audio_synth\""], mut r)
+                let bk = pick_str(["\"http_async\"", "{\"http_async\":null}", "\"subprocess\"", "{\"subprocess\":null}"], mut r)
+                let params = if r.below(2) == 0 {
+                    "{\"source_asset_id\":\"src-1\",\"steps\":20,\"z\":true,\"a\":null}"
+                } else {
+                    "{\"source_asset_id\":42,\"prompt\":\"hi\"}"
+                }
+                "{\"schema_version\":1,\"entries\":{\"asset-1\":{\"asset_id\":\"asset-1\",\"relative_path\":\"assets/a1.mp4\",\"tool_id\":\"zonda.tool.vid\",\"tool_kind\":$tk,\"backend_kind\":$bk,\"created_at\":\"2026-12-20T00:00:00Z\",\"sanitized_params\":$params,\"asset_sha256\":\"$sha_ok\"}}}"
+            },
+            _ => "{\"schema_version\":1,\"entries\":{\"b\":{\"asset_id\":\"b\",\"relative_path\":\"assets/b.png\",\"tool_id\":\"t2\",\"tool_kind\":\"matte_segment\",\"backend_kind\":\"subprocess\",\"created_at\":\"2026-12-20T00:00:00Z\",\"asset_sha256\":\"$sha_ok\"},\"a\":{\"asset_id\":\"a\",\"relative_path\":\"assets/a.png\",\"tool_id\":\"t1\",\"tool_kind\":\"inpaint_edit\",\"backend_kind\":\"http_async\",\"created_at\":\"2026-12-20T00:00:00Z\",\"sanitized_params\":{\"source_asset_id\":\"orig-1\"},\"asset_sha256\":\"$sha_ok\"}}}",
+        }
+    } else {
+        pick_str(
+            [
+                "{\"schema_version\":2,\"entries\":{}}",
+                "{\"schema_version\":1,\"entries\":{\"wrong-key\":{\"asset_id\":\"asset-1\",\"relative_path\":\"assets/a.mp4\",\"tool_id\":\"t1\",\"tool_kind\":\"video_gen\",\"backend_kind\":\"http_async\",\"created_at\":\"2026-12-20T00:00:00Z\",\"asset_sha256\":\"$sha_ok\"}}}",
+                "{\"schema_version\":1,\"entries\":{\"../bad\":{\"asset_id\":\"../bad\",\"relative_path\":\"assets/a.mp4\",\"tool_id\":\"t1\",\"tool_kind\":\"video_gen\",\"backend_kind\":\"http_async\",\"created_at\":\"2026-12-20T00:00:00Z\",\"asset_sha256\":\"$sha_ok\"}}}",
+                "{\"schema_version\":1,\"entries\":{\"a1\":{\"asset_id\":\"a1\",\"relative_path\":\"assets/../escape.mp4\",\"tool_id\":\"t1\",\"tool_kind\":\"video_gen\",\"backend_kind\":\"http_async\",\"created_at\":\"2026-12-20T00:00:00Z\",\"asset_sha256\":\"$sha_ok\"}}}",
+                "{\"schema_version\":1,\"entries\":{\"a1\":{\"asset_id\":\"a1\",\"relative_path\":\"   \",\"tool_id\":\"t1\",\"tool_kind\":\"video_gen\",\"backend_kind\":\"http_async\",\"created_at\":\"2026-12-20T00:00:00Z\",\"asset_sha256\":\"$sha_ok\"}}}",
+                "{\"schema_version\":1,\"entries\":{\"a1\":{\"asset_id\":\"a1\",\"relative_path\":\"assets/a.mp4\",\"tool_id\":\"\",\"tool_kind\":\"video_gen\",\"backend_kind\":\"http_async\",\"created_at\":\"2026-12-20T00:00:00Z\",\"asset_sha256\":\"$sha_ok\"}}}",
+                "{\"schema_version\":1,\"entries\":{\"a1\":{\"asset_id\":\"a1\",\"relative_path\":\"assets/a.mp4\",\"tool_id\":\"t1\",\"tool_kind\":\"video_gen\",\"backend_kind\":\"http_async\",\"created_at\":\"  \",\"asset_sha256\":\"$sha_ok\"}}}",
+                // Uppercase SHA-256 hex rejected.
+                "{\"schema_version\":1,\"entries\":{\"a1\":{\"asset_id\":\"a1\",\"relative_path\":\"assets/a.mp4\",\"tool_id\":\"t1\",\"tool_kind\":\"video_gen\",\"backend_kind\":\"http_async\",\"created_at\":\"2026-12-20T00:00:00Z\",\"asset_sha256\":\"0123456789ABCDEF0123456789abcdef0123456789abcdef0123456789abcdef\"}}}",
+                // Wrong SHA-256 length.
+                "{\"schema_version\":1,\"entries\":{\"a1\":{\"asset_id\":\"a1\",\"relative_path\":\"assets/a.mp4\",\"tool_id\":\"t1\",\"tool_kind\":\"video_gen\",\"backend_kind\":\"http_async\",\"created_at\":\"2026-12-20T00:00:00Z\",\"asset_sha256\":\"deadbeef\"}}}",
+                // Enum Syntax vs Data.
+                "{\"schema_version\":1,\"entries\":{\"a1\":{\"asset_id\":\"a1\",\"relative_path\":\"assets/a.mp4\",\"tool_id\":\"t1\",\"tool_kind\":5,\"backend_kind\":\"http_async\",\"created_at\":\"2026-12-20T00:00:00Z\",\"asset_sha256\":\"$sha_ok\"}}}",
+                "{\"schema_version\":1,\"entries\":{\"a1\":{\"asset_id\":\"a1\",\"relative_path\":\"assets/a.mp4\",\"tool_id\":\"t1\",\"tool_kind\":\"video_gen\",\"backend_kind\":5,\"created_at\":\"2026-12-20T00:00:00Z\",\"asset_sha256\":\"$sha_ok\"}}}",
+                "{\"schema_version\":1,\"entries\":{\"a1\":{\"asset_id\":\"a1\",\"relative_path\":\"assets/a.mp4\",\"tool_id\":\"t1\",\"tool_kind\":\"unknown\",\"backend_kind\":\"http_async\",\"created_at\":\"2026-12-20T00:00:00Z\",\"asset_sha256\":\"$sha_ok\"}}}",
+                // Deep nesting inside sanitized_params (L3).
+                "{\"schema_version\":1,\"entries\":{\"a1\":{\"asset_id\":\"a1\",\"relative_path\":\"assets/a.mp4\",\"tool_id\":\"t1\",\"tool_kind\":\"video_gen\",\"backend_kind\":\"http_async\",\"created_at\":\"2026-12-20T00:00:00Z\",\"sanitized_params\":{\"x\":${gen_nested_arrays(200)}},\"asset_sha256\":\"$sha_ok\"}}}",
+                gen_nested_arrays(200),
+                "{\"schema_version\":1,\"unknown\":1}",
+                "{",
+            ],
+            mut r,
+        )
+    }
+    let w = std.json.Writer.new()
+    w.begin_object()
+    w.field_str("text", text)
+    w.end_object()
+    w.finish()
+}
+
+// ── `tool.check_ip` generator ─────────────────────────────────────────────────
+
+priv fn gen_tool_check_ip(mut r: std.rand.Rng) -> str {
+    let policy = if r.below(3) == 0 { "loopback" } else { "strict" }
+    let roll = r.below(100)
+    let ip = if roll < 30 {
+        // Public & boundary IPv4
+        if r.below(2) == 0 {
+            pick_str(
+                [
+                    "1.1.1.1",
+                    "8.8.8.8",
+                    "9.255.255.255",
+                    "11.0.0.1",
+                    "100.63.255.255",
+                    "100.128.0.1",
+                    "126.255.255.255",
+                    "128.0.0.1",
+                    "169.253.255.255",
+                    "169.255.0.1",
+                    "172.15.255.255",
+                    "172.32.0.1",
+                    "192.0.1.255",
+                    "192.0.3.1",
+                    "192.167.255.255",
+                    "192.169.0.1",
+                    "198.17.255.255",
+                    "198.20.0.1",
+                    "198.51.99.255",
+                    "198.51.101.1",
+                    "203.0.112.255",
+                    "203.0.114.1",
+                    "223.255.255.255",
+                ],
+                mut r,
+            )
+        } else {
+            "${r.below(256)}.${r.below(256)}.${r.below(256)}.${r.below(256)}"
+        }
+    } else if roll < 55 {
+        // Forbidden IPv4 ranges
+        match r.below(11) {
+            0 => "0.${r.below(256)}.${r.below(256)}.${r.below(256)}",
+            1 => "10.${r.below(256)}.${r.below(256)}.${r.below(256)}",
+            2 => "100.${64 + r.below(64)}.${r.below(256)}.${r.below(256)}",
+            3 => "127.${r.below(256)}.${r.below(256)}.${r.below(256)}",
+            4 => "169.254.${r.below(256)}.${r.below(256)}",
+            5 => "172.${16 + r.below(16)}.${r.below(256)}.${r.below(256)}",
+            6 => "192.168.${r.below(256)}.${r.below(256)}",
+            7 => "198.${18 + r.below(2)}.${r.below(256)}.${r.below(256)}",
+            8 => "${224 + r.below(16)}.${r.below(256)}.${r.below(256)}.${r.below(256)}",
+            9 => "${240 + r.below(16)}.${r.below(256)}.${r.below(256)}.${r.below(256)}",
+            _ => pick_str(["192.0.2.1", "198.51.100.1", "203.0.113.1", "255.255.255.255"], mut r),
+        }
+    } else if roll < 85 {
+        // Public & forbidden IPv6 (Global Unicast, Teredo, 6to4, ISATAP, NAT64, ORCHID, doc, loopback, v4-mapped)
+        pick_str(
+            [
+                "::",
+                "::1",
+                "0:0:0:0:0:0:0:1",
+                "::0.0.0.1",
+                "::127.0.0.1",
+                "::ffff:127.0.0.1",
+                "::ffff:1.1.1.1",
+                "::ffff:0:10.0.0.1",
+                "64:ff9b::169.254.169.254",
+                "64:ff9b:1::10.0.0.1",
+                "100::1",
+                "fe80::1",
+                "fc00::1",
+                "fd00::1",
+                "ff02::1",
+                "1fff::1",
+                "4000::1",
+                "2000::1",
+                "2001:0000:4136:e378:8000:63bf:3fff:fdd2",
+                "2001:1::1",
+                "2001:2:0::1",
+                "2001:2:1::1",
+                "2001:f::1",
+                "2001:10::1",
+                "2001:1f::1",
+                "2001:20::1",
+                "2001:2f::1",
+                "2001:30::1",
+                "2001:db7::1",
+                "2001:db8::1",
+                "2001:db9::1",
+                "2002:0a00:0001::1",
+                "2003::1",
+                "2606:4700:4700::1111",
+                "2606:4700::5efe:169.254.169.254",
+                "2606:4700::200:5efe:10.0.0.1",
+                "2606:4700::300:5efe:1.1.1.1",
+                "2606:4700::400:5efe:10.0.0.1",
+                "2606:4700::5eff:10.0.0.1",
+                "3ffe::1",
+                "3fff::1",
+                "3fff:0fff::1",
+                "3fff:1000::1",
+            ],
+            mut r,
+        )
+    } else {
+        // Malformed IP literals
+        pick_str(
+            [
+                "",
+                "localhost",
+                "0177.0.0.1",
+                "127.0.0.256",
+                "127.1",
+                "1.2.3.4.5",
+                " 1.1.1.1",
+                "+1.1.1.1",
+                "[::1]",
+                ":::1",
+                "2001::1::2",
+                "2001:db8::1%eth0",
+                "1:2:3:4:5:6:7:8:9",
+                "1:2:3:4::5:6:7:8",
+                "gggg::1",
+                "::ffff:01.0.0.1",
+                "::ffff:999.0.0.1",
+                "2001:db8:",
+                ":2001:db8",
+            ],
+            mut r,
+        )
+    }
+    let w = std.json.Writer.new()
+    w.begin_object()
+    w.field_str("ip", ip)
+    w.field_str("policy", policy)
+    w.end_object()
+    w.finish()
 }

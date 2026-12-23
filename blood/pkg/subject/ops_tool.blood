@@ -4,13 +4,16 @@ namespace zonda.subject
 priv fn run_tool(op: str, a: std.json.Value) -> str fails { Fail } {
     match op {
         "tool.check_url" => run_tool_check_url(a)?,
+        "tool.manifest" => run_tool_manifest(a)?,
+        "tool.video_gen" => run_tool_video_gen(a)?,
+        "tool.provenance" => run_tool_provenance(a)?,
+        "tool.check_ip" => run_tool_check_ip(a)?,
         _ => fail unknown(op),
     }
 }
 
-priv fn run_tool_check_url(a: std.json.Value) -> str fails { Fail } {
-    let url = text_arg(a, "url")?
-    let policy = match a.get_view("policy") {
+priv fn parse_tool_policy(a: std.json.Value) -> zonda.tools.HttpEndpointPolicy fails { Fail } {
+    match a.get_view("policy") {
         .None => zonda.tools.HttpEndpointPolicy.strict(),
         .Some(v) => match v.as_str() {
             .Some("strict") => zonda.tools.HttpEndpointPolicy.strict(),
@@ -19,6 +22,11 @@ priv fn run_tool_check_url(a: std.json.Value) -> str fails { Fail } {
             .None => zonda.tools.HttpEndpointPolicy.strict(),
         },
     }
+}
+
+priv fn run_tool_check_url(a: std.json.Value) -> str fails { Fail } {
+    let url = text_arg(a, "url")?
+    let policy = parse_tool_policy(a)?
     let is_download = match a.get_view("mode") {
         .None => false,
         .Some(v) => match v.as_str() {
@@ -47,6 +55,126 @@ priv fn run_tool_check_url(a: std.json.Value) -> str fails { Fail } {
         },
         .Err(e) => fail tool_fail(e),
     }
+}
+
+priv fn run_tool_manifest(a: std.json.Value) -> str fails { Fail } {
+    let raw = bytes_arg(a)?
+    let policy = parse_tool_policy(a)?
+    let limits = zonda.tools.PluginParseLimits.default()
+    if a.get_view("max_bytes") is .Some(v) {
+        if v.as_u64() is .Some(mb) { limits.max_bytes = mb }
+    }
+    if a.get_view("max_depth") is .Some(v) {
+        if v.as_u64() is .Some(md) { limits.max_depth = md }
+    }
+    let check_vg = match a.get_view("validate_video_gen") {
+        .Some(v) => v.as_bool() ?? false,
+        .None => false,
+    }
+    let res = try {
+        let m = zonda.tools.MediaToolManifest.from_json_bytes_with_policy(raw, limits, policy)?
+        if check_vg {
+            zonda.tools.validate_video_gen_manifest(m, policy)?
+        }
+        m
+    }
+    match res {
+        .Ok(m) => {
+            let w = std.json.Writer.new()
+            w.begin_object()
+            w.field_str("backend_kind", m.backend_kind().as_str())
+            w.field_bool("uses_output_file", m.uses_output_file())
+            try { w.field_raw("manifest", m.to_json_str())? } catch { bad => fail Fail.BadRequest(bad.format()) }
+            w.end_object()
+            w.finish()
+        },
+        .Err(e) => fail tool_fail(e),
+    }
+}
+
+priv fn run_tool_video_gen(a: std.json.Value) -> str fails { Fail } {
+    let mode = text_arg(a, "mode")?
+    match mode {
+        "request" => {
+            let raw = text_arg(a, "text")?
+            let res = try {
+                let req = zonda.tools.VideoGenRequest.from_json_str(raw)?
+                req.validate()?
+                req.to_json_str()
+            }
+            match res {
+                .Ok(encoded) => encoded,
+                .Err(e) => fail proto_fail(e),
+            }
+        },
+        "result" => {
+            let raw = text_arg(a, "text")?
+            let res = try {
+                let r = zonda.tools.VideoGenResult.from_json_str(raw)?
+                r.validate()?
+                r.to_json_str()
+            }
+            match res {
+                .Ok(encoded) => encoded,
+                .Err(e) => fail proto_fail(e),
+            }
+        },
+        "aspect_ratio" => {
+            let ratio = text_arg(a, "ratio")?
+            let res = try zonda.tools.validate_aspect_ratio(ratio)
+            match res {
+                .Ok(_) => "true",
+                .Err(e) => fail proto_fail(e),
+            }
+        },
+        other => fail Fail.BadRequest("unknown mode `$other`"),
+    }
+}
+
+priv fn run_tool_provenance(a: std.json.Value) -> str fails { Fail } {
+    let raw = text_arg(a, "text")?
+    let res = try zonda.tools.MediaProvenanceExt.from_json_str(raw)
+    match res {
+        .Ok(ext) => {
+            let w = std.json.Writer.new()
+            w.begin_object()
+            try { w.field_raw("ext", ext.to_json_str())? } catch { bad => fail Fail.BadRequest(bad.format()) }
+            w.key("source_asset_ids")
+            w.begin_object()
+            for k in zonda.doc.sorted_keys(ext.entries) {
+                let .Some(entry) = ext.entries.get_view(k) else { continue }
+                w.key(k)
+                match entry.source_asset_id() {
+                    .Some(s) => w.str(s),
+                    .None => w.null(),
+                }
+            }
+            w.end_object()
+            w.end_object()
+            w.finish()
+        },
+        .Err(e) => fail tool_fail(e),
+    }
+}
+
+priv fn run_tool_check_ip(a: std.json.Value) -> str fails { Fail } {
+    let raw = text_arg(a, "ip")?
+    let policy = parse_tool_policy(a)?
+    let w = std.json.Writer.new()
+    w.begin_object()
+    match zonda.tools.parse_ip_addr(raw) {
+        .Some(ip) => {
+            w.field_bool("parsed", true)
+            w.field_bool("forbidden", zonda.tools.is_forbidden_endpoint_ip(ip, policy))
+        },
+        .None => {
+            w.field_bool("parsed", false)
+            w.key("forbidden")
+            w.null()
+        },
+    }
+    w.end_object()
+    w.finish()
 }
 
 priv fn tool_fail(e: zonda.tools.ToolError) -> Fail {

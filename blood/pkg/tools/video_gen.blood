@@ -122,32 +122,35 @@ priv fn is_video_gen_placeholder(token: str) -> bool {
 }
 
 priv fn validate_video_placeholders_in_str(s: str, field: str) fails { ToolError } {
-    let rest = s.clone()
-    loop {
-        let open_opt: Option<u64> = try { .Some(rest.find("{")?) } catch { std.NotFound => .None }
-        let .Some(open_idx) = open_opt else { break }
-        let prefix = "${rest[0..open_idx]}"
-        if prefix.contains("}") {
-            fail .InvalidField {
-                field: field.clone(),
-                reason: "unmatched closing brace in video_gen template",
-            }
-        }
-        let is_dollar_ref = open_idx > 0 && rest.byte(open_idx - 1) == '$'
-        let after_open = "${rest[open_idx + 1..rest.len()]}"
-        let close_opt: Option<u64> = try {
-            .Some(after_open.find("}")?)
+    let n = s.len()
+    let pos: u64 = 0
+    while pos < n {
+        let open_opt: Option<u64> = try {
+            .Some(s.find_from("{", pos)?)
         } catch {
             std.NotFound => .None,
         }
-        let .Some(close_rel) = close_opt else {
+        let .Some(open_idx) = open_opt else { break }
+        let close_opt: Option<u64> = try {
+            .Some(s.find_from("}", pos)?)
+        } catch {
+            std.NotFound => .None,
+        }
+        let .Some(close_idx) = close_opt else {
             fail .InvalidField {
                 field: field.clone(),
                 reason: "unclosed placeholder in video_gen template",
             }
         }
+        if close_idx < open_idx {
+            fail .InvalidField {
+                field: field.clone(),
+                reason: "unmatched closing brace in video_gen template",
+            }
+        }
+        let is_dollar_ref = open_idx > pos && s.byte(open_idx - 1) == '$'
         if !is_dollar_ref {
-            let token = "${rest[open_idx..open_idx + 1 + close_rel + 1]}"
+            let token = "${s[open_idx..close_idx + 1]}"
             if !is_video_gen_placeholder(token) {
                 fail .InvalidField {
                     field: field.clone(),
@@ -155,12 +158,19 @@ priv fn validate_video_placeholders_in_str(s: str, field: str) fails { ToolError
                 }
             }
         }
-        rest = "${after_open[close_rel + 1..after_open.len()]}"
+        pos = close_idx + 1
     }
-    if rest.contains("}") {
-        fail .InvalidField {
-            field: field.clone(),
-            reason: "unmatched closing brace in video_gen template",
+    if pos < n {
+        let trailing_close: Option<u64> = try {
+            .Some(s.find_from("}", pos)?)
+        } catch {
+            std.NotFound => .None,
+        }
+        if trailing_close.is_some() {
+            fail .InvalidField {
+                field: field.clone(),
+                reason: "unmatched closing brace in video_gen template",
+            }
         }
     }
 }
@@ -276,7 +286,7 @@ priv fn validate_static_video_aspect_ratio(value: std.json.Value) fails { ToolEr
 }
 
 /// Validates a `W:H` aspect ratio string with strictly positive bounded integer components.
-pub fn validate_aspect_ratio(ratio: str) fails { ToolError } {
+pub fn validate_aspect_ratio(ratio: str) fails { zonda.proto.ProtoError } {
     if ratio.is_empty() || ratio.len() > MAX_VIDEO_GEN_ASPECT_RATIO_BYTES {
         fail .InvalidField {
             field: "video_gen.aspect_ratio",
@@ -370,7 +380,7 @@ pub struct VideoGenRequest {
     pub timeline_start_ticks: Option<zonda.time.Ticks> = .None
 }
 
-pub fn VideoGenRequest.validate(req: VideoGenRequest) fails { ToolError } {
+pub fn VideoGenRequest.validate(req: VideoGenRequest) fails { zonda.proto.ProtoError } {
     if req.tool_id is .Some(id) {
         try { zonda.doc.validate_identifier(id, "video_gen.tool_id")? } catch { e => fail .Doc(e) }
     }
@@ -454,15 +464,14 @@ pub fn VideoGenRequest.to_json_str(req: VideoGenRequest) -> str {
     w.finish()
 }
 
-pub fn VideoGenRequest.from_json_str(text: str) -> VideoGenRequest fails { ToolError } {
+pub fn VideoGenRequest.from_json_str(text: str) -> VideoGenRequest fails { zonda.proto.ProtoError } {
     let r = zonda.doc.JsonReader.new(text)
     try {
         let req = read_video_gen_request(mut r)?
         r.expect_eof()?
         req
     } catch {
-        zonda.doc.DocError.MalformedJson { class, detail } => fail .MalformedJson { class, detail },
-        other => fail .Doc(other),
+        other => fail zonda.proto.map_reader_doc_err(other),
     }
 }
 
@@ -550,7 +559,7 @@ pub struct VideoGenResult {
     pub audio_clip_id: Option<str> = .None
 }
 
-pub fn VideoGenResult.validate(res: VideoGenResult) fails { ToolError } {
+pub fn VideoGenResult.validate(res: VideoGenResult) fails { zonda.proto.ProtoError } {
     try {
         zonda.doc.validate_identifier(res.job_id, "video_gen_result.job_id")?
         zonda.doc.validate_identifier(res.asset_id, "video_gen_result.asset_id")?
@@ -568,8 +577,10 @@ pub fn VideoGenResult.validate(res: VideoGenResult) fails { ToolError } {
             reason: "relative_path must be a non-empty project-relative POSIX path",
         }
     }
-    if zonda.doc.has_forbidden_path_bytes_or_parent_segment(res.relative_path) {
-        fail .PathTraversal { path: res.relative_path.clone() }
+    try {
+        zonda.doc.validate_no_traversal_str(res.relative_path)?
+    } catch {
+        e => fail .Doc(e),
     }
     if res.duration_ticks.value <= 0 {
         fail .InvalidField {
@@ -632,15 +643,14 @@ pub fn VideoGenResult.to_json_str(res: VideoGenResult) -> str {
     w.finish()
 }
 
-pub fn VideoGenResult.from_json_str(text: str) -> VideoGenResult fails { ToolError } {
+pub fn VideoGenResult.from_json_str(text: str) -> VideoGenResult fails { zonda.proto.ProtoError } {
     let r = zonda.doc.JsonReader.new(text)
     try {
         let res = read_video_gen_result(mut r)?
         r.expect_eof()?
         res
     } catch {
-        zonda.doc.DocError.MalformedJson { class, detail } => fail .MalformedJson { class, detail },
-        other => fail .Doc(other),
+        other => fail zonda.proto.map_reader_doc_err(other),
     }
 }
 
@@ -673,7 +683,7 @@ priv fn read_video_gen_result(
             "duration_ticks" => duration_ticks = .Some(zonda.time.Ticks.new(r.read_i64()?)),
             "width" => width = .Some(r.read_u32()?),
             "height" => height = .Some(r.read_u32()?),
-            "frame_rate" => frame_rate = .Some(read_frame_rate(mut r)?),
+            "frame_rate" => frame_rate = .Some(zonda.doc.decode_frame_rate(mut r)?),
             "has_audio" => has_audio = .Some(r.read_bool()?),
             "clip_id" => clip_id = read_opt_str(mut r)?,
             "audio_clip_id" => audio_clip_id = read_opt_str(mut r)?,
@@ -700,28 +710,4 @@ priv fn read_video_gen_result(
         clip_id,
         audio_clip_id,
     }
-}
-
-priv fn read_frame_rate(
-    mut r: zonda.doc.JsonReader,
-) -> zonda.time.FrameRate fails { zonda.doc.DocError } {
-    r.begin_object()?
-    let num: Option<u32> = .None
-    let den: Option<u32> = .None
-    let seen: Set<str> = Set.new()
-    let first = true
-    while r.next_key(first)? is .Some(key) {
-        first = false
-        if !seen.insert(key.clone()) {
-            fail zonda.doc.malformed(.Data, "duplicate field `$key`")
-        }
-        match key {
-            "num" => num = .Some(r.read_u32()?),
-            "den" => den = .Some(r.read_u32()?),
-            _ => fail zonda.doc.malformed(.Data, "unknown field `$key`"),
-        }
-    }
-    let .Some(n) = num else { fail zonda.doc.malformed(.Data, "missing field `num`") }
-    let .Some(d) = den else { fail zonda.doc.malformed(.Data, "missing field `den`") }
-    zonda.time.FrameRate { num: n, den: d }
 }
