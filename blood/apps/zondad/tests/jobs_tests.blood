@@ -250,6 +250,23 @@ const DRAW: str = "import os,struct,sys,zlib\nc=lambda t,d: struct.pack('>I',len
 
 struct Tried { outcome: JobOutcome, asked: str, project: str, assets: u64, left: u64 }
 
+/// Runs a job against a stand-in for our front door that answers `status` and `body`, or against
+/// none. Answers what the stand-in was asked as well.
+fn run_with_stand_in(spec: MediaJobSpec, status: str, body: str) -> (JobOutcome, str) needs { std.sys.Clock, std.sys.Env, std.sys.Fs, std.sys.Net, std.sys.Poll, std.sys.Process, std.sys.Random, std.tasks.Tasks, media_import.MediaImportFfi } fails { std.sys.IoError } {
+    let lock = std.sync.Channel.new<()>(1)
+    defer { std.sync.Channel.release(move lock) }
+    let _ = lock.send(())
+    let listener = std.sys.Net.listen(.V4 { ip: std.sys.Ipv4Addr.LOCALHOST, port: 0 }, std.sys.ListenOptions {})?
+    defer { std.sys.Net.close(move listener) ?? () }
+    let port = std.sys.Net.local_port(listener)?
+    let expects = status != ""
+    scope {
+        let server = fork { if expects { stand_in(listener, status, body) } else { "" } }
+        let outcome = run_media_job(spec, RustSide { port, addr: std.sys.SocketAddr.localhost(port), token: std.text.repeat("ab", 32) }, lock, || false, |_v: f32| ())
+        (outcome, std.tasks.Task.join_ok(move server))
+    }
+}
+
 /// Runs `script` as a job of a new project, against a stand-in that answers `status` and `body`.
 fn try_job(root: str, name: str, script: str, status: str, body: str, secret: str = JOB_SECRET, purpose: MediaUse = MediaUse.Keep, agent: str = "") -> Tried needs { std.sys.Clock, std.sys.Env, std.sys.Fs, std.sys.Net, std.sys.Poll, std.sys.Process, std.sys.Random, std.tasks.Tasks, media_import.MediaImportFfi } fails { std.sys.IoError, zonda.doc.DocError, zonda.secrets.SecretError, zonda.time.TimeError } {
     let project = job_project(root, name)?
@@ -262,18 +279,7 @@ fn try_job(root: str, name: str, script: str, status: str, body: str, secret: st
     let program = std.path.join(root, "${name}.py")
     put_text(program, script)?
     let spec = MediaJobSpec { project_dir: project.clone(), config_dir: config, tool: job_tool(.ImageGen, PYTHON, [program, "{output_path}"]), params: text_params([("prompt", "a ${JOB_SECRET}")]), purpose: purpose.clone(), agent: agent.clone() }
-    let lock = std.sync.Channel.new<()>(1)
-    defer { std.sync.Channel.release(move lock) }
-    let _ = lock.send(())
-    let listener = std.sys.Net.listen(.V4 { ip: std.sys.Ipv4Addr.LOCALHOST, port: 0 }, std.sys.ListenOptions {})?
-    defer { std.sys.Net.close(move listener) ?? () }
-    let port = std.sys.Net.local_port(listener)?
-    let expects = status != ""
-    let (outcome, asked) = scope {
-        let server = fork { if expects { stand_in(listener, status, body) } else { "" } }
-        let outcome = run_media_job(spec, RustSide { port, addr: std.sys.SocketAddr.localhost(port), token: std.text.repeat("ab", 32) }, lock, || false, |_v: f32| ())
-        (outcome, std.tasks.Task.join_ok(move server))
-    }
+    let (outcome, asked) = run_with_stand_in(spec, status, body)?
     let assets = count_files(std.path.join(project, "assets"))
     let left = count_files(std.path.join(project, ".zonda/cache/media_jobs"))
     Tried { outcome, asked, project, assets, left }

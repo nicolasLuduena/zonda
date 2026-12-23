@@ -1,0 +1,149 @@
+/// Works out what a request for a cutout or for an edit inside a mask comes down to, before
+/// anything runs, in the order of `start_matte_segment_job_for_state` and
+/// `start_inpaint_job_for_state` of `crates/zondad/src/server.rs`. Tools behind HTTP, and projects
+/// that do not open, are left to the Rust daemon ([[open_job_site]]).
+namespace zondad
+
+/// How many uploaded masks are decoded at once. Each may take [[zonda.mask.MAX_IMAGE_DECODE_ALLOC_BYTES]].
+const MAX_MASK_DECODES: u64 = 2
+
+/// What a job that edits inside a mask needs besides its [[MediaJobSpec]].
+@derive(Eq)
+pub struct InpaintJob {
+    mode: zonda.mask.InpaintMode,
+    apply_mode: zonda.mask.InpaintApplyMode,
+    mask: zonda.mask.InpaintMask,
+    layer: Option<zonda.mask.InpaintLayerTarget> = .None,
+    /// The size of the picture, and so of the mask ([[measure_inpaint]]).
+    width: u32 = 0,
+    height: u32 = 0,
+    /// The uploaded mask as it was when it was checked. The file may be another by the time the job runs.
+    uploaded: Option<Vec<u8>> = .None,
+}
+
+fn job_mask_error(e: zonda.mask.MaskError) -> JobError {
+    let message = e.message()
+    match e {
+        .Doc(inner) => job_doc_error(inner),
+        // Agents hear of a missing page or layer in words of their own (`map_daemon_error`).
+        .Engine(.NotFound { kind, id }) => JobError { status: 400, message, to_agent: "AgentHost resource not found: ${kind} `${id}` not found" },
+        .Proto(_) | .Engine(_) | .InvalidMediaToolRequest { .. } | .NotAFile { .. } => JobError { status: 400, message },
+        .MediaJobCancelled => JobError { status: 409, message },
+        .PayloadTooLarge { .. } => JobError { status: 413, message },
+        .Io { kind, .. } => JobError { status: if kind == "NotFound" { 404 } else { 500 }, message },
+        .Transport { .. } => JobError { status: 500, message },
+    }
+}
+
+/// The asked tool, which must be of `kind`, or else the first one by its id.
+fn tool_of_kind(asked: Option<str>, tools: Vec<InstalledTool>, kind: zonda.tools.MediaToolKind, wrong: str, none: str) -> zonda.tools.MediaToolManifest fails { JobError } {
+    if asked is .Some(id) {
+        let tool = named_tool(id, tools)?
+        if tool.kind != kind { fail invalid_job(wrong) }
+        return tool
+    }
+    let first: Option<zonda.tools.MediaToolManifest> = .None
+    for it in tools {
+        if it.tool.kind != kind { continue }
+        if first is .None || (first is .Some(best) && std.text.cmp(it.tool.id, best.id) is .Less) { first = .Some(it.tool.clone()) }
+    }
+    let .Some(tool) = first else { fail invalid_job(none) }
+    tool
+}
+
+/// Fails for a request that is ours to refuse.
+fn plan_matte(place: JobPlace, request: zonda.mask.MatteSegmentRequest, settings: PlanSettings) -> MediaPlan needs { std.sys.Fs } fails { JobError } {
+    try { request.validate()? } catch { e => fail JobError { status: 400, message: e.message() } }
+    for path in [place.project_dir.clone(), (place.config_dir ?? place.project_dir).clone()] { try { zonda.doc.validate_no_traversal_str(path)? } catch { e => fail job_doc_error(e) } }
+    let .Some(site) = open_job_site(place, settings) else { return .Pass_on }
+    let tool = tool_of_kind(request.tool_id, site.tools, .MatteSegment, "selected media tool does not support matte_segment", "no matte_segment media tool is configured")?
+    if !site.takes(tool) { return .Pass_on }
+    let (source_asset_id, source, layer_target) = try { zonda.mask.resolve_matte_segment_target(site.project_dir, site.project, request)? } catch { e => fail job_mask_error(e) }
+    try { tool.validate_with_policy(settings.policy)? } catch { e => fail JobError { status: 400, message: e.message() } }
+
+    let recorded: Map<str, std.json.Value> = Map.new()
+    recorded.insert(zonda.mask.PROV_APPLY_MODE.clone(), text_param(request.apply_mode.as_str()))
+    let hint = "null"
+    if request.foreground_hint is .Some(given) {
+        hint = given.to_json_str()
+        if (try zonda.acp.parse_json_strict(hint)) is .Ok(value) { recorded.insert("foreground_hint", value) }
+    }
+    let params = recorded.clone()
+    params.insert("hint_json", text_param(hint))
+    .Start(MediaJobSpec {
+        project_dir: site.project_dir, config_dir: site.config_dir, tool, params, recorded: .Some(recorded), media_id: .Some(source_asset_id.clone()), media_path: .Some(source),
+        purpose: .Matte { plan: zonda.mask.MatteSegmentJobPlan { source_asset_id, apply_mode: request.apply_mode, layer_target } },
+    })
+}
+
+/// The same for an edit. The pictures are not looked at yet: that is for [[measure_inpaint]].
+fn plan_inpaint(place: JobPlace, request: zonda.mask.InpaintEditRequest, settings: PlanSettings) -> MediaPlan needs { std.sys.Fs } fails { JobError } {
+    // For agents even a path that leads out of its folder is only one more bad request here.
+    try { request.validate()? } catch { e => fail JobError { status: 400, message: e.message(), to_agent: "${HOST_REFUSED}${e.message()}" } }
+    let .Some(site) = open_job_site(place, settings) else { return .Pass_on }
+    let tool = tool_of_kind(request.tool_id, site.tools, .InpaintEdit, "selected media tool is not an inpaint_edit tool", "no inpaint_edit media tool plugin is registered")?
+    if !site.takes(tool) { return .Pass_on }
+    let target = try { zonda.mask.resolve_inpaint_target_metadata(site.project_dir, site.project, request)? } catch { e => fail job_mask_error(e) }
+
+    let mode = request.effective_mode()
+    let params: Map<str, std.json.Value> = Map.new()
+    params.insert(zonda.mask.PARAM_PROMPT.clone(), text_param(request.normalized_prompt() ?? ""))
+    params.insert(zonda.mask.PARAM_MODE.clone(), text_param(mode.as_str()))
+    let recorded = params.clone()
+    recorded.insert(zonda.mask.PROV_APPLY_MODE.clone(), text_param(request.apply_mode.as_str()))
+    recorded.insert(zonda.mask.PROV_MASK_KIND.clone(), text_param(request.mask.kind_str()))
+    if request.seed is .Some(n) { recorded.insert(zonda.mask.PARAM_SEED.clone(), number_param("${n}")) }
+    // Without a seed the tool gets an empty one, not a shorter list of arguments.
+    params.insert(zonda.mask.PARAM_SEED.clone(), if request.seed is .Some(n) { number_param("${n}") } else { std.json.Value.Null })
+    .Start(MediaJobSpec {
+        project_dir: site.project_dir, config_dir: site.config_dir, tool, params, recorded: .Some(recorded), media_id: .Some(target.source_asset_id), media_path: .Some(target.source_image_path),
+        purpose: .Inpaint { job: InpaintJob { mode, apply_mode: request.apply_mode, mask: request.mask.clone(), layer: target.layer_target } },
+    })
+}
+
+/// Measures the picture of an edit that was planned, and checks and keeps the mask that was
+/// uploaded for it. `turns` holds one token for each mask that may be decoded now.
+fn measure_inpaint(mut spec: MediaJobSpec, settings: PlanSettings, turns: std.sync.Channel<()>) needs { std.sys.Fs } fails { JobError } {
+    let .Inpaint { job: planned } = spec.purpose else { return }
+    let job = planned.clone()
+    let source = spec.media_path ?? ""
+    if job.mask is .CacheMaskPath { path } {
+        if settings.full { fail too_many_jobs() }
+        let .Ok(_) = turns.try_recv() else { fail JobError { status: 429, message: "too many concurrent inpaint cache mask decodes in flight (limit ${MAX_MASK_DECODES})" } }
+        defer { let _ = turns.send(()) }
+        try {
+            let (width, height) = zonda.mask.probe_image_dimensions_bounded(source)?
+            job.width = width
+            job.height = height
+            job.uploaded = .Some(zonda.mask.read_checked_cache_mask(spec.project_dir, path, width, height)?)
+        } catch { e => fail job_mask_error(e) }
+    } else {
+        let (width, height) = try { zonda.mask.probe_image_dimensions_bounded(source)? } catch { e => fail job_mask_error(e) }
+        job.width = width
+        job.height = height
+    }
+    try { spec.tool.validate_with_policy(settings.policy)? } catch { e => fail JobError { status: 400, message: e.message() } }
+    spec.purpose = .Inpaint { job }
+}
+
+/// [[measure_inpaint]] for a request over HTTP.
+fn measured_plan(move plan: MediaPlan, settings: PlanSettings, turns: std.sync.Channel<()>) -> MediaPlan needs { std.sys.Fs } {
+    match move plan {
+        .Start(spec) => {
+            let done = try measure_inpaint(mut spec, settings, turns)
+            match done { .Ok(_) => .Start(spec), .Err(e) => .Refuse(Reply.error(e.status, e.message)) }
+        }
+        other => other,
+    }
+}
+
+/// The same for an agent's call.
+fn measured_call(move sorted: Sorted, settings: PlanSettings, turns: std.sync.Channel<()>) -> Sorted needs { std.sys.Fs } {
+    match move sorted {
+        .Job { id, project, spec, waits } => {
+            let done = try measure_inpaint(mut spec, settings, turns)
+            match done { .Ok(_) => .Job { id, project, spec, waits }, .Err(e) => .Answered { reply: tool_refusal(id, job_refusal(e.message)) } }
+        }
+        other => other,
+    }
+}

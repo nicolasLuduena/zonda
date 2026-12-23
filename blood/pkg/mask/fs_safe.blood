@@ -396,29 +396,42 @@ pub fn read_checked_cache_mask(
     bytes
 }
 
+/// The directory `child_name` strictly inside `canonical_parent`, if there is one. Anything else of
+/// that name fails.
+priv fn existing_checked_subdir(
+    canonical_parent: str,
+    child_name: str,
+) -> Option<str> needs { std.sys.Fs } fails { MaskError } {
+    let existing = try { zonda.doc.verify_existing_child_within_root(canonical_parent, child_name)? } catch {
+        de => fail .Doc(de)
+    }
+    let .Some(path) = existing else { return .None }
+    let st = try { std.sys.Fs.stat(path)? } catch { err => fail mask_io_error(path, err) }
+    if !(st.kind is .Dir) {
+        fail .Doc(.NotADirectory { path: path.clone() })
+    }
+    if !path_starts_with(path, canonical_parent) {
+        fail .Doc(.PathTraversal { path: path.clone() })
+    }
+    .Some(path)
+}
+
 /// Ensures `child_name` exists as a non-symlink directory strictly inside `canonical_parent`.
 pub fn ensure_checked_subdir(
     canonical_parent: str,
     child_name: str,
 ) -> str needs { std.sys.Fs } fails { MaskError } {
-    let existing = try { zonda.doc.verify_existing_child_within_root(canonical_parent, child_name)? } catch {
-        de => fail .Doc(de)
-    }
-    match existing {
-        .Some(path) => {
-            let st = try { std.sys.Fs.stat(path)? } catch { err => fail mask_io_error(path, err) }
-            if !(st.kind is .Dir) {
-                fail .Doc(.NotADirectory { path: path.clone() })
-            }
-            if !path_starts_with(path, canonical_parent) {
-                fail .Doc(.PathTraversal { path: path.clone() })
-            }
-            path
-        },
+    match existing_checked_subdir(canonical_parent, child_name)? {
+        .Some(path) => path,
         .None => {
             let dir = join_path(canonical_parent, child_name)
-            try { std.sys.Fs.create_dir_mode(dir, 493u32)? } catch {
-                err => fail mask_io_error(dir, err)
+            let made = try std.sys.Fs.create_dir_mode(dir, 493u32)
+            if made is .Err(err) {
+                // Another job may have made it since. Then it is checked like one that was there.
+                if err.kind is .Exists && existing_checked_subdir(canonical_parent, child_name)? is .Some(path) {
+                    return path
+                }
+                fail mask_io_error(dir, err)
             }
             let canonical = canonicalize_mask_path(dir)?
             if !path_starts_with(canonical, canonical_parent) {
@@ -767,17 +780,25 @@ pub fn validate_inpaint_output_image(path: str) -> (u32, u32) needs { std.sys.Fs
         max_pixels: MAX_IMAGE_DECODE_PIXELS,
         max_chunks: MAX_IMAGE_DECODE_CHUNKS,
     }
-    let inspected_out = try image.inspect(view_bytes, caps)
-    let header = match inspected_out {
-        .Ok(h) => h,
-        .Err(_) => fail .InvalidMediaToolRequest {
-            reason: "inpaint_edit tool output image header dimensions exceed allowed bounds",
-        },
+    let size: Option<(u32, u32)> = if is_png {
+        // Only the header: a PNG that breaks off after it has a size, and fails to decode below.
+        match parse_png_info_header(view_bytes) {
+            .Some((w, h, native_bpp)) if w.to_u64().saturating_mul(h.to_u64()).saturating_mul(native_bpp) <= MAX_IMAGE_DECODE_ALLOC_BYTES => .Some((w, h)),
+            _ => .None,
+        }
+    } else {
+        let inspected_out = try image.inspect(view_bytes, caps)
+        match inspected_out { .Ok(h) => .Some((h.w, h.h)), .Err(_) => .None }
     }
-    if header.w == 0
-        || header.h == 0
-        || header.w > zonda.doc.MAX_CANVAS_DIMENSION
-        || header.h > zonda.doc.MAX_CANVAS_DIMENSION
+    let .Some((header_w, header_h)) = size else {
+        fail .InvalidMediaToolRequest {
+            reason: "inpaint_edit tool output image header dimensions exceed allowed bounds",
+        }
+    }
+    if header_w == 0
+        || header_h == 0
+        || header_w > zonda.doc.MAX_CANVAS_DIMENSION
+        || header_h > zonda.doc.MAX_CANVAS_DIMENSION
     {
         fail .InvalidMediaToolRequest {
             reason: "inpaint_edit tool output image dimensions exceed allowed bounds",

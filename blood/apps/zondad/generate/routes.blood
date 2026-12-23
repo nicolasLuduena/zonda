@@ -31,10 +31,11 @@ fn plan_typed_start(path: str, body: [u8], settings: PlanSettings) -> MediaPlan 
 // ---- Agents ----
 
 /// Whether `tool` is one of ours that starts a job. `media_tool` is the one inside `run_media_tool`.
-fn starts_job(tool: str, media_tool: str) -> bool { tool == "generate_image" || tool == "video_gen" || (tool == "run_media_tool" && media_tool == "image_gen") }
+fn starts_job(tool: str, media_tool: str) -> bool { tool == "generate_image" || tool == "video_gen" || (tool == "run_media_tool" && media_tool == "image_gen") || tool == MATTE_TOOL || tool == INPAINT_TOOL }
 
 /// Plans the job that an agent's call asks for. A failure is what the agent reads.
 fn plan_agent_job(id: str, tool: str, args: ToolArgs, caller: Caller, settings: PlanSettings) -> Sorted needs { std.sys.Fs } fails { Failure } {
+    if tool == MATTE_TOOL || tool == INPAINT_TOOL { return plan_agent_mask_job(id, tool, args, caller, settings)? }
     let asked = args.text("project_dir")?
     let video = tool == "video_gen"
     let allowed: Vec<str> = if video { video_request_fields() } else if tool == "run_media_tool" { ["tool_name", "args"] } else { image_request_fields() }
@@ -69,8 +70,9 @@ const HOST_REFUSED: str = "AgentHost rejected operation: "
 /// of its folder (`map_daemon_error`).
 fn job_refusal(message: str) -> str { if message.starts_with("path traversal or symlink escape rejected: ") { message.clone() } else { "${HOST_REFUSED}${message}" } }
 
-/// An agent that waits for its picture. `who` is a client's [[Front.name]], `id` its request's.
-struct WaitingAgent { number: u64, who: u64, id: str, limit_ms: u64, until_ms: u64 }
+/// An agent that waits for its picture. `who` is a client's [[Front.name]], `id` its request's, and
+/// `matte` says that it is a cutout, for which an agent waits as long as it takes.
+struct WaitingAgent { number: u64, who: u64, id: str, matte: bool = false, limit_ms: u64, until_ms: u64 }
 
 /// Starts the job that client `i` asked for over MCP. A video is worth a job id at once; for a
 /// picture the agent waits.
@@ -78,9 +80,11 @@ fn Front.start_agent_job(mut f: Front, i: u64, id: str, planned: MediaJobSpec, w
     let spec = planned.clone()
     spec.agent = f.clients[i].agent.clone()
     let limit_ms = (match spec.tool.effective_backend() { .Subprocess(cfg) => cfg.timeout_ms, .HttpAsync(cfg) => cfg.timeout_ms }) + IMAGE_GRACE_MS
+    let matte = spec.purpose is .Matte { .. }
+    let until_ms = if matte { std.u64.MAX } else { f.now.ms + limit_ms }
     let started = try f.start_job(mut spec)
     match started {
-        .Ok(_) if waits => f.media.waiting.push(WaitingAgent { number: spec.number, who: f.name(i), id: id.clone(), limit_ms, until_ms: f.now.ms + limit_ms }),
+        .Ok(_) if waits => f.media.waiting.push(WaitingAgent { number: spec.number, who: f.name(i), id: id.clone(), matte, limit_ms, until_ms }),
         .Ok(record) => f.answer(i, tool_answer(id, as_value(job_response(record), false))),
         .Err(e) => f.answer(i, tool_refusal(id, "${HOST_REFUSED}${e.message}")),
     }
@@ -93,8 +97,10 @@ fn Front.answer_waiting(mut f: Front, number: u64, outcome: JobOutcome) needs { 
         if agent.number != number { f.media.waiting.push(agent); continue }
         let reply = match outcome {
             .Succeeded { made: .Image(result), .. } => tool_answer(agent.id, as_value(result.to_json(), false)),
+            .Succeeded { made: .Matte(result), .. } => tool_answer(agent.id, as_value(result.to_json_str(), false)),
             .Succeeded { .. } => tool_refusal(agent.id, "${HOST_REFUSED}transport error: the job made no picture"),
             .Failed { reason } => tool_refusal(agent.id, "${HOST_REFUSED}transport error: ${reason}"),
+            .Cancelled if agent.matte => tool_refusal(agent.id, "${HOST_REFUSED}transport error: media job was cancelled"),
             .Cancelled => tool_refusal(agent.id, "${HOST_REFUSED}invalid media tool request: media job was cancelled"),
         }
         f.answer_agent(agent, reply)
