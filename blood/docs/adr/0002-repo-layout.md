@@ -11,11 +11,12 @@ Apps need `pkg/ui` with our host patch. A fresh worktree must build with one com
 
 | Path under `blood/` | What |
 |---|---|
-| `pkg/*` | Our pure packages. `pkg/workspace.blood` makes this folder a workspace of its own |
+| `pkg/*` | Our pure packages and the comparison harness's two programs. `pkg/workspace.blood` makes this folder a workspace of its own |
 | `apps/*` | Programs with a window |
 | `vendor/blood/` | Upstream's `ui`, `abi` and `verify` with our patch and their licences; also a workspace, for running their tests |
 | `workspace.blood` | All of it together |
-| `tools/blood` | Runs the toolchain. Fetches the 52 MB wgpu library when missing, checked by SHA-256 |
+| `harness/` | The rest of the harness: cases, scenarios, the Rust oracle and `run` |
+| `tools/blood` | Runs the toolchain. Fetches Blood 0.0.19 and the 52 MB wgpu library when missing, checked by SHA-256, into `~/.cache/zonda` (or `$ZONDA_BLOOD_CACHE`), which all worktrees share |
 
 - Build an app from `blood/`: `tools/blood build hello.main -o out/hello`.
 - Check and test pure code from `blood/pkg/`: `../tools/blood test`.

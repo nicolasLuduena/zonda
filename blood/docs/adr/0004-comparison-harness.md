@@ -23,7 +23,7 @@ also need projects written by one version to open in the other.
 - **The harness has to prove itself.** It fails on zero cases, on crashes and hangs even when both
   sides do the same, and on an operation that never succeeds. `--selftest` damages one side in every
   way it should notice, and `run mutants` plants bugs in the Blood code.
-- **The driver is written in Blood.** File formats (SQLite, gzip, PNG) are read by the Rust program,
+- **The driver is written in Blood** (`pkg/compare`, beside the Blood side in `pkg/subject`, so building them never loads `ui`). File formats (SQLite, gzip, PNG) are read by the Rust program,
   whichever side wrote them. That avoids trusting a Blood decoder to judge a Blood encoder.
 
 ## Alternatives rejected

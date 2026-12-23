@@ -2,6 +2,8 @@
 
 Zonda is a local-first, non-destructive creative studio and media composition workspace built in Rust, featuring a strict layered architecture (`zonda-doc` core, exact rational/integer `zonda-time`, `zonda-ui` on `anomalyco/rune`, Fluent BCP-47 i18n, and agent-native Plugins, Skills, and ACP integration).
 
+**Working under `blood/`** (the rebuild of Zonda in the Blood language): read `blood/AGENTS.md`; its commands and rules replace the Rust ones there.
+
 Agent workflow and verification conventions live under `docs/agents/`:
 
 - `docs/agents/issue-tracker.md` — GitHub Issues conventions and wayfinding operations
