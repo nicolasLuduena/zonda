@@ -12,9 +12,11 @@ pub extern service Media {
     fn hash_pictures() = "player_hash_pictures"
     fn sound_open(mute: u64) -> u64 = "player_sound_open"
     fn sound_add(path: [u8], from: i64, count: i64) -> u64 = "player_sound_add"
-    fn sound_gate(gate: u64, playing: u64, open_ns: u64) = "player_sound_gate"
-    fn sound_ready() -> u64 = "player_sound_ready"
-    fn sound_heard(gate: u64, mut sample: u64, mut ns: u64) -> u64 = "player_sound_heard"
+    fn sound_cue(cue: u64) = "player_sound_cue"
+    fn sound_ready(cue: u64) -> u64 = "player_sound_ready"
+    fn sound_free_ns() -> u64 = "player_sound_free_ns"
+    fn sound_play(cue: u64, ns: u64) = "player_sound_play"
+    fn sound_heard(cue: u64, mut sample: u64, mut ns: u64) -> u64 = "player_sound_heard"
     fn sound_underruns() -> u64 = "player_sound_underruns"
     fn sound_take(mut stereo: [f32]) -> u64 = "player_sound_take"
     fn sound_close() = "player_sound_close"
@@ -33,32 +35,43 @@ pub enum Picture { Black, Frame { turn: u64, at: i64 } }
 @derive(Copy, Eq, Show)
 pub struct Choice { picture: Picture, settled: bool }
 
+/// A lane decodes the pictures of `turn`: all of them, or those from some time in it on. `at` is the
+/// last one taken from it.
 @derive(Copy)
-struct Lane { turn: Option<u64> = .None, at: Option<i64> = .None }
+struct Lane { turn: Option<u64> = .None, all: bool = false, at: Option<i64> = .None }
 
-/// How long to wait for a sound server that takes no samples.
+/// How long to hold the first picture for a sound server that takes no samples.
 const SOUND_WAIT_NS: u64 = 700_000_000
 
 /// Plays spans on a timeline, round and round. A program has one: the threads and the speaker behind
 /// it are shared.
+///
+/// Playing starts from a cue, a place on the timeline: at `open`, after a pause, a seek or an edit. The
+/// player shows the picture there and holds it while the sound is decoded. Then it picks a refresh that
+/// the sound can still make, and from that one on the picture moves and the sound is heard.
 pub struct Player {
     schedule: Schedule
     lanes: Vec<Lane>
-    next_turn: u64 = 0
+    grid: Grid = Grid {}
     cursor: SoundCursor = SoundCursor {}
     window: Option<Window> = .None
     sound: bool
+    /// The sound server did not answer in time. Playing starts without it until it does.
+    deaf: bool = false
     playing: bool = false
-    /// The refresh from which the clock runs. `.None` while paused or waiting for the first picture.
-    started_ns: Option<u64> = .None
-    /// Raised at every play and pause: a reading of the sound clock belongs to one gate.
-    gate: u64 = 0
-    /// Where the clock starts from. It never reads less.
+    /// Raised at every cue, so that what was decoded, played or timed for another is told apart.
+    cue: u64 = 0
+    /// The place of the cue, on the clock that keeps counting. The time never reads less.
     floor: i64 = 0
+    /// When the wait for the first picture and the sound of the cue began.
+    waiting_ns: Option<u64> = .None
+    /// The moment at which `floor` is on the screen and heard. `.None` until it is known.
+    started_ns: Option<u64> = .None
     /// The time shown last, on the clock that keeps counting.
     at: i64 = 0
     /// When the refresh that `at` is for reaches the screen.
     shown_ns: u64 = 0
+    /// `.None`: nothing since the last seek or edit.
     showing: Option<Picture> = .None
     late: u64 = 0
 }
@@ -70,8 +83,7 @@ pub fn Player.open(move spans: Vec<Span>, duration: zonda.time.Ticks, sound: Sou
     let lanes: Vec<Lane> = []
     for _ in 0..Media.lanes() { lanes.push(Lane {}) }
     let p = Player { schedule, lanes, sound: on }
-    p.fill_lanes(0)
-    if on { p.fill_sound() }
+    p.go(0)
     p
 }
 
@@ -85,18 +97,66 @@ pub fn Player.close(mut p: Player) needs { Media } {
     Media.sound_close()
 }
 
-pub fn Player.play(mut p: Player) { p.playing = true }
+/// From now on present a frame after every `pump`, also when the picture stays: the display reports its
+/// timing only then.
+pub fn Player.play(mut p: Player) {
+    if !p.playing { p.grid.rested() }
+    p.playing = true
+}
 
 /// Stops at the picture on the screen.
 pub fn Player.pause(mut p: Player) needs { Media } {
+    if !p.playing { return }
     p.playing = false
-    p.started_ns = .None
-    p.floor = p.at
-    p.gate += 1
-    Media.sound_gate(p.gate, 0, 0)
+    p.cue_at(p.at)
 }
 
-/// The place on the timeline that is on the screen.
+/// Goes to `to`, or to the nearest place on the timeline, and goes on playing if it was. When this
+/// returns, no picture from before is shown any more. The one on the screen stays until the new one is
+/// decoded. Of the sound, only what the speaker already has is still heard, and 5 ms to fade it out.
+pub fn Player.seek(mut p: Player, to: zonda.time.Ticks) needs { Media } {
+    p.go(p.at / p.schedule.duration * p.schedule.duration + p.schedule.within(to))
+}
+
+/// Plays another list of clips, from `at` on, as `seek` does. The timeline keeps its duration. When the
+/// list can't be played, nothing changes.
+pub fn Player.set_spans(mut p: Player, move spans: Vec<Span>, at: zonda.time.Ticks) needs { Media } fails { BadSpans } {
+    p.schedule = Schedule.new(move spans, zonda.time.Ticks.new(p.schedule.duration))?
+    for lane in mut p.lanes { lane = Lane {} }
+    if p.schedule.spans.is_empty() {
+        for i in 0..p.lanes.len() { Media.lane_start(i, "", 0, 0) } // closes their files
+    }
+    p.go(p.schedule.within(at))
+}
+
+/// Moves to `t`, on the clock that keeps counting. Lanes that wait at the start of a later clip stay.
+fn Player.go(mut p: Player, t: i64) needs { Media } {
+    p.showing = .None
+    let on = if p.schedule.spans.is_empty() { 0 } else { p.schedule.turn_from(t) }
+    for i in 0..p.lanes.len() {
+        let l = p.lanes[i]
+        if !l.all || l.at is .Some(_) || (l.turn ?? 0) <= on { p.lanes[i] = Lane {} }
+    }
+    p.cue_at(t)
+    p.fill_lanes(t)
+}
+
+/// Stops the clock at `t` and decodes the sound from there.
+fn Player.cue_at(mut p: Player, t: i64) needs { Media } {
+    p.cue += 1
+    p.floor = t
+    p.at = t
+    p.waiting_ns = .None
+    p.started_ns = .None
+    if p.sound {
+        Media.sound_cue(p.cue)
+        p.cursor = p.schedule.cursor(t)
+        p.window = .None
+        p.fill_sound()
+    }
+}
+
+/// The place on the timeline that is on the screen, or will be after a seek.
 pub fn Player.position(p: Player) -> zonda.time.Ticks { zonda.time.Ticks.new(p.at % p.schedule.duration) }
 
 /// Call once per refresh, before drawing, with the time that refresh will be on the screen. It
@@ -106,7 +166,7 @@ pub fn Player.position(p: Player) -> zonda.time.Ticks { zonda.time.Ticks.new(p.a
 pub fn Player.pump(mut p: Player, sh: ui.Window, slot: ui.ExternalSlot, shown_ns: u64, refresh_ns: u64) -> u64 needs { Media, ui.WindowHost } {
     let refresh = refresh_ns
     let told = Media.next_shown_ns(sh.host_handle(), mut refresh)
-    let shown = if told > 0 { told } else { shown_ns }
+    let shown = if told > 0 { p.grid.report(told, refresh) } else { p.grid.guess(shown_ns, refresh) }
     if p.sound { p.fill_sound() }
     // Aim at the middle of the refresh: at an edge, a picture could land on either side of it.
     let t = std.num.max(p.clock(shown + refresh / 2), p.at)
@@ -116,10 +176,8 @@ pub fn Player.pump(mut p: Player, sh: ui.Window, slot: ui.ExternalSlot, shown_ns
     p.shown_ns = shown
     if p.started_ns is .Some(_) {
         if !choice.settled { p.late += 1 }
-    } else if p.playing && choice.settled && (!p.sound || Media.sound_ready() == 1) {
-        p.started_ns = .Some(shown)
-        p.gate += 1
-        if p.sound { Media.sound_gate(p.gate, 1, shown) }
+    } else if p.playing && choice.settled {
+        p.start(choice.picture, shown, refresh)
     }
     // Until the first picture is decoded the slot keeps what the caller put there.
     if p.showing == .Some(choice.picture) || (!choice.settled && choice.picture == .Black) { return 0 }
@@ -129,6 +187,31 @@ pub fn Player.pump(mut p: Player, sh: ui.Window, slot: ui.ExternalSlot, shown_ns
     }
     if took > 0 { p.showing = .Some(choice.picture) }
     took
+}
+
+/// Starts the clock, on the refresh at `shown` or a later one, once the display's timing is known and
+/// the sound is ready.
+fn Player.start(mut p: Player, picture: Picture, shown: u64, refresh: u64) needs { Media, ui.WindowHost } {
+    if !p.grid.known() { return }
+    let from = shown
+    if p.sound {
+        let free = Media.sound_free_ns()
+        if free > 0 { p.deaf = false }
+        if free == 0 || Media.sound_ready(p.cue) == 0 {
+            let now = ui.WindowHost.now_ns()
+            let since = p.waiting_ns ?? now
+            p.waiting_ns = .Some(since)
+            if !p.deaf && now < since + SOUND_WAIT_NS { return }
+            p.deaf = free == 0
+        }
+        from = std.num.max(from, free)
+    }
+    // How long the picture has been on by now, if it is not at its start.
+    let on: i64 = 0
+    if picture is .Frame { turn, at } { on = std.num.max(p.schedule.source_time(turn, p.floor) - at, 0) }
+    let start = start_ns(from, shown, refresh, on)
+    p.started_ns = .Some(start)
+    if p.sound { Media.sound_play(p.cue, start) }
 }
 
 /// Size of the picture on the screen, or `.None` in a gap.
@@ -145,7 +228,8 @@ pub fn Player.picture_size(p: Player) -> Option<(u64, u64)> needs { Media } {
 /// Refreshes, since `open`, whose picture was not decoded in time.
 pub fn Player.late(p: Player) -> u64 { p.late }
 
-pub fn Player.has_sound(p: Player) -> bool { p.sound }
+/// False without a sound server, and while it takes no samples.
+pub fn Player.has_sound(p: Player) -> bool needs { Media } { p.sound && (!p.deaf || Media.sound_free_ns() > 0) }
 
 pub fn Player.underruns(_p: Player) -> u64 needs { Media } { Media.sound_underruns() }
 
@@ -175,17 +259,22 @@ pub fn Player.choose(mut p: Player, t: i64) -> Choice needs { Media } {
     }
 }
 
-/// Gives lanes that are done with their clip the next ones, so that each is decoded ahead.
+/// Has a lane for the clip that is on at `t` and for each of the next, so that they are decoded ahead.
 pub fn Player.fill_lanes(mut p: Player, t: i64) needs { Media } {
     if p.schedule.spans.is_empty() { return }
-    while p.schedule.turn(p.next_turn).end <= t { p.next_turn += 1 }
-    for i in 0..p.lanes.len() {
-        if p.lanes[i].turn is .Some(turn) && p.schedule.turn(turn).end > t { continue }
-        let span = p.schedule.spans[p.schedule.turn(p.next_turn).span]
-        let from = span.source_in.value
-        Media.lane_start(i, span.path, from, from + span.duration.value)
-        p.lanes[i] = Lane { turn: .Some(p.next_turn) }
-        p.next_turn += 1
+    let on = p.schedule.turn_from(t)
+    let end = on + p.lanes.len()
+    for n in on..end {
+        if p.lane_of(n) is .Some(_) { continue }
+        for i in 0..p.lanes.len() {
+            if p.lanes[i].turn is .Some(old) && old >= on && old < end { continue }
+            let turn = p.schedule.turn(n)
+            let span = p.schedule.spans[turn.span]
+            let skipped = std.num.max(t - turn.start, 0)
+            Media.lane_start(i, span.path, span.source_in.value + skipped, span.source_in.value + span.duration.value)
+            p.lanes[i] = Lane { turn: .Some(n), all: skipped == 0 }
+            break
+        }
     }
 }
 
@@ -209,24 +298,17 @@ pub fn Player.lane_of(p: Player, turn: u64) -> Option<u64> {
     .None
 }
 
-/// The time on the timeline at `at_ns`: that of the sound heard then, or of the monotonic clock when
-/// there is no sound.
-fn Player.clock(mut p: Player, at_ns: u64) -> i64 needs { Media, ui.WindowHost } {
+/// The time on the timeline at `at_ns`: that of the sound heard then, or of the monotonic clock as long
+/// as nothing was heard. The sound starts on that clock, and joins it there when it comes later.
+fn Player.clock(p: Player, at_ns: u64) -> i64 needs { Media } {
     let .Some(started) = p.started_ns else { return p.floor }
-    let t = p.floor
+    let t = p.floor + ticks_in(at_ns.to_i64() - started.to_i64())
     if p.sound {
         let sample: u64 = 0
         let ns: u64 = 0
-        if Media.sound_heard(p.gate, mut sample, mut ns) == 1 {
-            t = sample.to_i64() * SAMPLE + ticks_in(at_ns.to_i64() - ns.to_i64())
-        } else if ui.WindowHost.now_ns() > started + SOUND_WAIT_NS {
-            // Go on without it, or the picture would wait for ever.
-            p.sound = false
-            Media.sound_gate(p.gate, 0, 0)
-            p.started_ns = .Some(at_ns)
+        if Media.sound_heard(p.cue, mut sample, mut ns) == 1 {
+            t = (p.floor / SAMPLE + sample.to_i64()) * SAMPLE + ticks_in(at_ns.to_i64() - ns.to_i64())
         }
-    } else {
-        t += ticks_in(at_ns.to_i64() - started.to_i64())
     }
     std.num.max(t, p.floor)
 }
