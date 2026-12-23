@@ -274,6 +274,7 @@ UI_LINUX_INTERNAL void drain_wake(LinuxShell *s) {
 
 // Keyboard focus reaching or leaving the window, sent once per change as the Mac's key-window events.
 UI_LINUX_INTERNAL void set_focus(LinuxShell *s, bool on) {
+    compose_reset(s);
     if (s->focused == on) return;
     s->focused = on;
     push(s, (HostEvent){ .kind = on ? EV_FOCUS : EV_BLUR, .t_ns = mono_ns() });
@@ -485,9 +486,73 @@ UI_LINUX_INTERNAL uint32_t xkb_mods(struct xkb_state *st) {
 }
 
 static uint64_t toggle_fullscreen(LinuxShell *s);
+static void push_text(LinuxShell *s, uint32_t ch, uint32_t mods, uint64_t ts);
+
+// Dead keys and Compose sequences, from the locale's Compose table. EV_TEXT is Unicode in every
+// locale, so C and POSIX, like a locale with no table, use the en_US.UTF-8 one.
+static void compose_open(LinuxShell *s) {
+    if (!s->xkb_ctx || s->compose) return;
+    const char *loc = getenv("LC_ALL");
+    if (!loc || !loc[0]) loc = getenv("LC_CTYPE");
+    if (!loc || !loc[0]) loc = getenv("LANG");
+    struct xkb_compose_table *table = NULL;
+    if (loc && loc[0] && strcmp(loc, "C") != 0 && strcmp(loc, "POSIX") != 0) {
+        table = xkb_compose_table_new_from_locale(s->xkb_ctx, loc, XKB_COMPOSE_COMPILE_NO_FLAGS);
+    }
+    if (!table) table = xkb_compose_table_new_from_locale(s->xkb_ctx, "en_US.UTF-8", XKB_COMPOSE_COMPILE_NO_FLAGS);
+    if (!table) return;
+    s->compose = xkb_compose_state_new(table, XKB_COMPOSE_STATE_NO_FLAGS);
+    xkb_compose_table_unref(table);
+}
+
+static void compose_close(LinuxShell *s) {
+    if (s->compose) xkb_compose_state_unref(s->compose);
+    s->compose = NULL;
+    s->compose_held = false;
+}
+
+// Drops an open sequence. compose_held stays, so a key still down keeps its repeats silent.
+UI_LINUX_INTERNAL void compose_reset(LinuxShell *s) {
+    if (s->compose) xkb_compose_state_reset(s->compose);
+}
+
+// Feeds one pressed key to the Compose state; true when a sequence took it. A key that breaks a
+// sequence types nothing, as in Xlib.
+static bool compose_key(LinuxShell *s, xkb_keysym_t sym, uint32_t mods, bool is_repeat, uint64_t ts) {
+    if (!s->compose) return false;
+    if (is_repeat) return s->compose_held;
+    // Shift, AltGr and the other modifiers are ignored here and leave the sequence open.
+    if (xkb_compose_state_feed(s->compose, sym) == XKB_COMPOSE_FEED_IGNORED) return false;
+    if ((mods & (MOD_PRIMARY | MOD_ALT | MOD_SUPER)) != 0) {
+        compose_reset(s);
+        s->compose_held = false;
+        return false;
+    }
+    enum xkb_compose_status status = xkb_compose_state_get_status(s->compose);
+    if (status == XKB_COMPOSE_COMPOSED) {
+        char out[256];
+        int need = xkb_compose_state_get_utf8(s->compose, out, sizeof(out));
+        size_t len = need > 0 ? strnlen(out, sizeof(out)) : 0u;
+        len = ui_utf8_clamp((const uint8_t *)out, len, len);
+        for (size_t i = 0u; i < len; i++) {
+            if (((uint8_t)out[i] & 0xC0u) == 0x80u) continue;
+            push_text(s, ui_utf8_scalar_at((const uint8_t *)out, len, i), mods, ts);
+        }
+    }
+    if (status == XKB_COMPOSE_COMPOSED || status == XKB_COMPOSE_CANCELLED) compose_reset(s);
+    s->compose_held = status != XKB_COMPOSE_NOTHING;
+    return s->compose_held;
+}
 
 static inline uint32_t linux_key_event_mods(uint32_t mods, bool is_repeat) {
     return is_repeat ? (mods | MOD_REPEAT) : mods;
+}
+
+// Typed text: a character that is not text on the wire is dropped.
+static void push_text(LinuxShell *s, uint32_t ch, uint32_t mods, uint64_t ts) {
+    if (ch >= 32u && ch != 127u && (ch < 0xD800u || ch > 0xDFFFu) && (ch < 0xF700u || ch > 0xF8FFu) && ch <= 0x10FFFFu) {
+        push(s, (HostEvent){ .kind = EV_TEXT, .mods = mods, .b = (int32_t)ch, .t_ns = ts });
+    }
 }
 
 // One resolved keysym (with its Unicode scalar for plain text, or 0) as a HostEvent.
@@ -496,6 +561,7 @@ UI_LINUX_INTERNAL void key_down_sym_repeat(LinuxShell *s, xkb_keysym_t sym, uint
     uint32_t mods = xkb_mods(s->xkb_st);
     uint32_t ev_mods = linux_key_event_mods(mods, is_repeat);
     uint64_t ts = mono_ns();
+    if (compose_key(s, sym, mods, is_repeat, ts)) return;
     int32_t named = named_key_code(sym);
     // The chords the shell owns, as the Mac's menu bar owns Quit and Enter Full Screen, run here
     // and nowhere else.
@@ -512,11 +578,8 @@ UI_LINUX_INTERNAL void key_down_sym_repeat(LinuxShell *s, xkb_keysym_t sym, uint
         if (ch >= 'A' && ch <= 'Z') ch += 32u;
         if (ch >= 32u && ch < 0xF700u) push(s, (HostEvent){ .kind = EV_KEY, .mods = ev_mods, .a = (int32_t)ch, .t_ns = ts });
     } else {
-        // Typed text: the character with Shift and Alt applied; a key that types nothing is not text.
-        uint32_t ch = text_ch;
-        if (ch >= 32u && ch != 127u && (ch < 0xD800u || ch > 0xDFFFu) && (ch < 0xF700u || ch > 0xF8FFu) && ch <= 0x10FFFFu) {
-            push(s, (HostEvent){ .kind = EV_TEXT, .mods = ev_mods, .b = (int32_t)ch, .t_ns = ts });
-        }
+        // The character with Shift and Alt applied; a key that types nothing is not text.
+        push_text(s, text_ch, ev_mods, ts);
     }
 }
 
@@ -687,6 +750,7 @@ uint64_t blood_linux_open_kind(uint64_t w, uint64_t h, const uint8_t *title, uin
         s->gpu = ui_gpu_create(NULL, s->w_pt, s->h_pt, s->scale);
         ok = s->gpu != NULL;
     } else {
+        if (!s->no_key) compose_open(s);
         const char *wl = getenv("WAYLAND_DISPLAY");
         const char *x = getenv("DISPLAY");
         ok = (wl && wl[0] && open_wayland(s)) || (x && x[0] && open_x11(s));
@@ -1615,6 +1679,7 @@ static void destroy_shell(LinuxShell *s, bool save_png) {
     ui_gpu_destroy(s->gpu);
     teardown_wayland(s);
     teardown_x11(s);
+    compose_close(s);
     if (s->xkb_ctx) xkb_context_unref(s->xkb_ctx);
     if (s->wake_fds[0] >= 0) close(s->wake_fds[0]);
     if (s->wake_fds[1] >= 0) close(s->wake_fds[1]);
@@ -1713,6 +1778,7 @@ uint64_t blood_ui_adopt(uint64_t host) {
     if (s->gpu) (void)ui_gpu_post_next(s->gpu, NULL, NULL);
     if (s->kind == UI_SURFACE_HEADLESS) s->custom_headless = true;
     s->rep_active = false;
+    compose_reset(s);
 #if UI_LINUX_HAS_TEXT_INPUT
     s->ime_preedit_len = 0u;
     s->ime_preedit[0] = '\0';

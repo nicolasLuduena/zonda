@@ -723,6 +723,7 @@ static uint8_t x11_xkb_mod_bit(struct xkb_keymap *map, const char *name) {
 }
 
 static void x11_install_xkb_map(LinuxShell *s, struct xkb_keymap *map, struct xkb_state *nst) {
+    compose_reset(s);
     if (s->xkb_st) xkb_state_unref(s->xkb_st);
     if (s->xkb_map) xkb_keymap_unref(s->xkb_map);
     s->xkb_map = map;
@@ -1202,6 +1203,7 @@ UI_LINUX_INTERNAL void pump_x11(LinuxShell *s) {
                 s->no_key, synthetic, (uint8_t)kr->detail, (uint32_t)kr->time, (uint32_t)XCB_CURRENT_TIME);
         } else if (type == XCB_FOCUS_IN || type == XCB_FOCUS_OUT) {
             s->x11_has_rel = false;
+            compose_reset(s);
             // A keyboard grab (a menu, a WM drag) or the pointer's own focus moves no window focus.
             const xcb_focus_in_event_t *fe = (const xcb_focus_in_event_t *)ev;
             if (!s->no_key && fe->mode == XCB_NOTIFY_MODE_NORMAL && fe->detail != XCB_NOTIFY_DETAIL_POINTER) {

@@ -45,6 +45,7 @@
 #  define UI_LINUX_HAS_XRANDR 0
 #endif
 #include <xkbcommon/xkbcommon.h>
+#include <xkbcommon/xkbcommon-compose.h>
 #include <xkbcommon/xkbcommon-keysyms.h>
 
 #ifndef UI_LINUX_A11Y_ENABLED
@@ -198,6 +199,8 @@ typedef struct LinuxShell {
     struct xkb_context   *xkb_ctx;
     struct xkb_keymap    *xkb_map;
     struct xkb_state     *xkb_st;
+    struct xkb_compose_state *compose; // NULL without a Compose table: keys then type as they are
+    bool                  compose_held; // the last key went into a sequence, so its repeats type nothing
     int32_t               rep_rate;
     int32_t               rep_delay_ms;
     bool                  rep_active;
@@ -302,6 +305,7 @@ UI_LINUX_INTERNAL void     resize_gpu_for_shell(LinuxShell *s);
 UI_LINUX_INTERNAL void     set_size(LinuxShell *s, uint32_t w, uint32_t h);
 UI_LINUX_INTERNAL void     shell_die(LinuxShell *s);
 UI_LINUX_INTERNAL uint32_t xkb_mods(struct xkb_state *st);
+UI_LINUX_INTERNAL void     compose_reset(LinuxShell *s);
 UI_LINUX_INTERNAL void     key_down(LinuxShell *s, uint32_t key);
 UI_LINUX_INTERNAL void     key_down_sym_repeat(LinuxShell *s, xkb_keysym_t sym, uint32_t text_ch, bool is_repeat);
 UI_LINUX_INTERNAL void     key_down_repeat(LinuxShell *s, uint32_t key, bool is_repeat);
