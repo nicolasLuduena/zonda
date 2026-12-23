@@ -1,0 +1,166 @@
+namespace zondad
+
+/// Every path of the Rust daemon (`crates/zondad/src/server.rs`), with who should answer it.
+const RUST_PATHS: str = r"
+Blood /v1/health
+Blood /v1/shutdown
+Blood /v1/ws
+Rust /v1/commands
+Rust /v1/projects
+Rust /v1/projects/new
+Rust /v1/projects/open
+Rust /v1/projects/snapshot
+Rust /v1/projects/snapshots/list
+Rust /v1/projects/snapshots/create
+Rust /v1/projects/snapshots/restore
+Rust /v1/projects/render-frame
+Rust /v1/projects/tx
+Rust /v1/projects/transcript/doc
+Rust /v1/projects/transcript/cut
+Rust /v1/projects/undo
+Rust /v1/projects/redo
+Rust /v1/projects/media/import
+Rust /v1/projects/media/status
+Rust /v1/projects/media/relink
+Rust /v1/projects/media/consolidate
+Rust /v1/plugins
+Rust /v1/plugins/reload
+Rust /v1/skills
+Rust /v1/skills/reload
+Rust /v1/skills/toggle
+Rust /v1/plugins/presets/apply
+Left_out /v1/plugins/brand-kits/apply
+Rust /v1/plugins/caption-styles/apply
+Rust /v1/plugins/shaders/apply-filter
+Rust /v1/plugins/shaders/apply-transition
+Left_out /v1/plugins/social-copy/instantiate
+Left_out /v1/plugins/social-copy/evaluate
+Rust /v1/plugins/tools/transcribe
+Rust /v1/chats/start
+Rust /v1/chats/list
+Rust /v1/chats/get
+Rust /v1/chats/prompt
+Rust /v1/chats/config
+Rust /v1/chats/cancel
+Rust /v1/chats/close
+Rust /v1/chats/agent-status
+Rust /v1/chats/agent-install
+Rust /v1/chats/permission
+Rust /v1/chats/turn-diff
+Rust /v1/chats/undo-turn
+Left_out /v1/external-mcp
+Left_out /v1/external-mcp/upsert
+Left_out /v1/external-mcp/toggle
+Left_out /v1/external-mcp/delete
+Rust /v1/exports/start
+Rust /v1/exports/list
+Rust /v1/exports/get
+Rust /v1/exports/cancel
+Rust /v1/secrets
+Rust /v1/secrets/set
+Rust /v1/secrets/check
+Rust /v1/secrets/delete
+Rust /v1/media-jobs/start
+Rust /v1/media-jobs/image-gen
+Rust /v1/media-jobs/matte-segment
+Rust /v1/media-jobs/video-gen
+Rust /v1/media-jobs/inpaint
+Rust /v1/media-jobs/list
+Rust /v1/media-jobs/get
+Rust /v1/media-jobs/cancel
+Rust /v1/media-tools/audio-synth
+Rust /v1/mcp"
+
+test "every path of the Rust daemon is in one line of the table, and nothing else is" {
+    let lines = routes()
+    for row in RUST_PATHS.trim().lines() {
+        let words = row.split(" ")
+        let .Some(i) = find_route(lines, words[1]) else { fail Failure { message: "no route for ${row}" } }
+        assert std.text.show(lines[i].owner) == "Owner.${words[0]}"
+        let covering: u64 = 0
+        for line in lines { for p in line.group.paths { if covers(p, words[1]) { covering += 1 } } }
+        assert covering == 1
+    }
+    for path in ["/", "/v1", "/v1/healthz", "/v1/health/", "/v2/health", "/v1/projects/", "/v1/external", "/v1/plugins/brand-kits"] {
+        assert find_route(lines, path) == .None
+    }
+}
+
+test "a left-out group has words for its answer, and reads are paths of their group" {
+    for line in routes() {
+        if line.owner is .Left_out { assert line.group.feature != "" }
+        for read in line.group.reads {
+            let known = false
+            for p in line.group.paths { if covers(p, read) { known = true } }
+            assert known
+        }
+    }
+}
+
+test "a request writes unless its method or its group says otherwise" {
+    assert projects().writes(.Post, "/v1/projects/tx")
+    assert !projects().writes(.Post, "/v1/projects/snapshot")
+    assert !projects().writes(.Get, "/v1/projects")
+    assert chats().writes(.Post, "/v1/chats/something-new")
+}
+
+test "the project of a request is found in its body, also inside an MCP call" {
+    assert project_of(b"{\"base_revision\":3,\"project_dir\":\"/a \\u00e9\"}") == "/a é"
+    assert project_of(b"{\"path\":\"/b\"}") == "/b"
+    assert project_of(b"{\"jsonrpc\":\"2.0\",\"method\":\"tools/call\",\"params\":{\"name\":\"x\",\"arguments\":{\"project_dir\":\"/c\"}}}") == "/c"
+    for body in ["", "[]", "{}", "{\"project_dir\":3}", "{\"project_dir\":", "nonsense", "{\"params\":{}}"] { assert project_of(std.bytes.of_str(body)) == "" }
+}
+
+test "the event feed takes one parameter and refuses others" {
+    assert only_parameter("", "project")? == .None
+    assert only_parameter("project=%2Fhome%2Fa+b%2Fd%C3%ADa", "project")? == .Some("/home/a b/día")
+    for query in ["projet=/a", "project=/a&project=/b", "project=/a&x=1", "project=%zz", "project=%ff"] {
+        assert (try only_parameter(query, "project")).is_err()
+    }
+}
+
+fn asked(method: http.Method, path: str) -> Request {
+    let none = std.bytes.Bytes.new()
+    Request { method, method_text: "", target: path.clone(), path: path.clone(), query: "", headers: none, socket_key: "", body: std.bytes.Bytes.new() }
+}
+
+test "health names this daemon, and only a request to stop stops it" {
+    let up = Facts { pid: 41, stopping: false }
+    let health = answer("daemon", asked(.Get, "/v1/health"), up)
+    assert health.status == 200
+    assert health.body == "{\"status\":\"ok\",\"pid\":41,\"protocol_version\":1}"
+    assert !health.stops
+    assert answer("daemon", asked(.Get, "/v1/health"), Facts { stopping: true, ..up }).body.contains("shutting_down")
+    let stop = answer("daemon", asked(.Post, "/v1/shutdown"), up)
+    assert stop.body == "{\"status\":\"shutting_down\"}"
+    assert stop.stops
+    let wrong = answer("daemon", asked(.Get, "/v1/shutdown"), up)
+    assert wrong.status == 405
+    assert !wrong.stops
+}
+
+test "an error has the Rust daemon's shape" {
+    let tx = std.bytes.Bytes.new()
+    Reply.error(501, "a \"quoted\" thing").write(http.date_header(std.time.Timestamp { ns: 0 }), mut tx)
+    let text = tx.to_str()?
+    assert text.starts_with("HTTP/1.1 501 Not Implemented\r\n")
+    assert text.contains("\r\nContent-Type: application/json\r\n")
+    assert text.contains("\r\nConnection: close\r\n")
+    assert text.ends_with("\r\n\r\n{\"error\":\"a \\\"quoted\\\" thing\"}")
+}
+
+/// What the loop makes of a request whose head announces `size` bytes of body.
+fn announced(size: str) -> str {
+    let conn = http.Conn.open(LIMITS, 0)
+    conn.rx.push_str("POST /v1/projects/tx HTTP/1.1\r\nHost: 127.0.0.1:4321\r\nContent-Length: ${size}\r\n\r\n")
+    let taker = Taker { request: .None }
+    http.received_with(mut conn, mut taker, LIMITS, http.Now { ms: 0, date: [32u8; 37] })
+    conn.tx.to_str() ?? ""
+}
+
+test "a body over 1 MiB is refused from its head, before it is sent" {
+    assert announced("1048576") == ""
+    let refusal = announced("1048577")
+    assert refusal.starts_with("HTTP/1.1 413 ")
+    assert refusal.ends_with("{\"error\":\"request payload exceeds maximum allowed size (1048577 bytes > 1048576 bytes)\"}")
+}

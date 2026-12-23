@@ -1,0 +1,295 @@
+/// Live events for WebSocket clients. The Rust daemon makes the events; for each project someone
+/// follows, and for all projects together, the loop keeps one connection to it (a [[Feed]]) and
+/// passes its events to everyone who follows the same.
+///
+/// The Rust daemon refuses to delete a project that a client follows. With one feed per followed
+/// project it still sees that.
+namespace zondad
+
+/// Bytes put in one client's queue at a time. More waits in the feed's [[Ring]].
+const BATCH: u64 = 65_536
+/// The largest event accepted from the Rust daemon: what its own clients accept.
+const MAX_EVENT: u64 = 67_108_864
+/// The largest message accepted from a client. Clients have nothing to say but pings.
+const MAX_HEARD: u64 = 65_536
+
+@derive(Eq, Show, Copy)
+enum FeedStage {
+    /// The slot is unused.
+    Free,
+    Dialling,
+    /// The upgrade request is sent; the Rust daemon has not said hello yet.
+    Greeting,
+    Live,
+}
+
+struct Feed {
+    serial: u32 = 0,
+    stage: FeedStage = FeedStage.Free,
+    fd: i32 = -1,
+    watching: u8 = 0,
+    /// The project followed, or `None` for all of them.
+    project: Option<str> = .None,
+    rx: std.bytes.Bytes = std.bytes.Bytes.new(),
+    tx: std.bytes.Bytes = std.bytes.Bytes.new(),
+    sent: u64 = 0,
+    upgraded: bool = false,
+    ring: Ring = Ring.new(),
+    /// The slots of the clients that get these events, or will once the feed is `Live`.
+    followers: Vec<u64> = [],
+    /// The project's newest revision among the events passed on.
+    revision: u64 = 0,
+}
+
+@derive(std.Json)
+struct Hello { r#type: str, protocol_version: u32, subscribed_project: Option<str> }
+
+@derive(std.Json)
+struct Resync { r#type: str, project_dir: str, latest_revision: u64 }
+
+fn text_frame(text: str) -> std.bytes.Bytes { http.ws_encode_frame(true, http.WS_OPCODE_TEXT, std.bytes.of_str(text), .None) }
+
+/// Starts client `i`'s subscription: `request` asks for the events of one project or of all.
+fn Front.subscribe(mut f: Front, i: u64, move request: Request) needs { std.sys.Net, std.sys.Poll } {
+    if !(request.method is .Get) { f.answer(i, Reply.error(405, "method not allowed")); return }
+    let asked = try only_parameter(request.query, "project")
+    let project = match asked {
+        .Ok(project) => project,
+        .Err(e) => { f.answer(i, Reply.error(400, e.message)); return }
+    }
+    if request.socket_key == "" { f.answer(i, Reply.error(426, "a WebSocket upgrade is required")); return }
+    f.clients[i].request = .Some(move request)
+    match project {
+        .None => f.join_feed(i, .None),
+        .Some(path) => {
+            if climbs(path) { f.answer(i, Reply.error(400, "path traversal or symlink escape rejected: ${path}")); return }
+            f.jobs.push(Job.Resolve { who: f.name(i), path })
+        }
+    }
+}
+
+/// Lets client `i` follow the feed of `project`, opening it when nobody does yet. The client's
+/// upgrade is completed only once events flow, so it misses none after its handshake.
+fn Front.join_feed(mut f: Front, i: u64, project: Option<str>) needs { std.sys.Net, std.sys.Poll } {
+    for k in 0..f.feeds.len() {
+        if !(f.feeds[k].stage is .Free) && f.feeds[k].project == project {
+            f.clients[i].feed = k
+            f.feeds[k].followers.push(i)
+            if f.feeds[k].stage is .Live { f.greet(i) }
+            return
+        }
+    }
+    let .Some((fd, connected)) = dial(f.port) else { f.unreachable(i); return }
+    let k: u64 = 0
+    while k < f.feeds.len() && !(f.feeds[k].stage is .Free) { k += 1 }
+    if k == f.feeds.len() { f.feeds.push(Feed {}) }
+    let query = ""
+    if project is .Some(path) {
+        query.push("?project=")
+        std.enc.push_percent(mut query, path, .Component)
+    }
+    let tx = std.bytes.Bytes.new()
+    tx.push_str("GET ${EVENTS_PATH}${query} HTTP/1.1\r\nHost: 127.0.0.1:${f.port}\r\nAuthorization: Bearer ${f.token}\r\nConnection: Upgrade\r\nUpgrade: websocket\r\nSec-WebSocket-Version: 13\r\nSec-WebSocket-Key: ${FEED_KEY}\r\n\r\n")
+    f.feeds[k] = Feed { serial: f.feeds[k].serial + 1, stage: .Dialling, fd, project: project.clone(), tx: move tx, followers: [i] }
+    f.clients[i].feed = k
+    if connected { f.feeds[k].stage = .Greeting; f.send_feed(k) }
+    f.rewatch_feed(k)
+}
+
+/// The key exists to stop caches between two parties; ours talk directly, so it may be fixed.
+const FEED_KEY: str = "em9uZGFkLWZlZWQta2V5IQ=="
+
+/// Completes client `i`'s upgrade and says hello; events from now on are for it too.
+fn Front.greet(mut f: Front, i: u64) needs { std.sys.Net, std.sys.Poll } {
+    let .Some(request) = std.mem.take(mut f.clients[i].request) else { return }
+    let k = f.clients[i].feed
+    let _ = http.write_websocket_upgrade(mut f.clients[i].conn.tx, request.socket_key, "", f.now.date)
+    let hello = Hello { r#type: "hello", protocol_version: PROTOCOL, subscribed_project: f.feeds[k].project.clone() }
+    f.clients[i].conn.tx.push_bytes(text_frame(std.json.encode(hello)).view_of())
+    f.clients[i].at = f.feeds[k].ring.end()
+    f.clients[i].stage = .Listening
+    f.pump(i)
+}
+
+/// Moves events from client `i`'s feed to its socket until it has all of them or takes no more.
+fn Front.pump(mut f: Front, i: u64) needs { std.sys.Net, std.sys.Poll } {
+    loop {
+        f.flush(i)
+        if !(f.clients[i].stage is .Listening) || f.clients[i].conn.tx.len() > 0 { return }
+        let k = f.clients[i].feed
+        while f.clients[i].conn.tx.len() < BATCH {
+            match f.feeds[k].ring.next_for(f.clients[i].at) {
+                .Wait => break,
+                .Event { at } => {
+                    f.feeds[k].ring.read(at, mut f.clients[i].conn.tx)
+                    f.clients[i].at = at + 1
+                }
+                .Missed { from } => {
+                    let resync = Resync { r#type: "resync_required", project_dir: f.feeds[k].project.clone() ?? "", latest_revision: f.feeds[k].revision }
+                    f.clients[i].conn.tx.push_bytes(text_frame(std.json.encode(resync)).view_of())
+                    f.clients[i].at = from
+                }
+            }
+        }
+        if f.clients[i].conn.tx.len() == 0 { return }
+    }
+}
+
+/// What client `i` sent. Only pings and its goodbye matter.
+fn Front.hear(mut f: Front, i: u64, bytes: [u8]) needs { std.sys.Net, std.sys.Poll } {
+    f.clients[i].conn.feed_raw(bytes)
+    loop {
+        match http.ws_decode_frame(f.clients[i].conn.rx.view_of(), MAX_HEARD) {
+            .Incomplete => return,
+            .Malformed | .TooLarge { .. } => { f.dismiss(i, 1002); return }
+            .Frame { frame, consumed } => {
+                if !frame.masked { f.dismiss(i, 1002); return }
+                f.clients[i].conn.rx.consume(consumed)
+                match frame.opcode {
+                    http.WS_OPCODE_CLOSE => { f.dismiss(i, 1000); return }
+                    http.WS_OPCODE_PING => f.clients[i].conn.tx.push_bytes(http.ws_encode_frame(true, http.WS_OPCODE_PONG, frame.payload, .None).view_of()),
+                    _ => (),
+                }
+            }
+        }
+    }
+}
+
+/// Says goodbye to client `i` and closes its connection.
+fn Front.dismiss(mut f: Front, i: u64, code: u16) needs { std.sys.Net, std.sys.Poll } {
+    f.unsubscribe(i)
+    let reason = std.bytes.Bytes.new()
+    reason.push_u16_be(code)
+    f.clients[i].conn.tx.push_bytes(http.ws_encode_frame(true, http.WS_OPCODE_CLOSE, reason.view_of(), .None).view_of())
+    f.leave(i)
+}
+
+/// Takes client `i` off its feed, and closes the feed after the last one.
+fn Front.unsubscribe(mut f: Front, i: u64) needs { std.sys.Net, std.sys.Poll } {
+    let k = f.clients[i].feed
+    if k >= f.feeds.len() || !f.feeds[k].followers.contains(i) { return }
+    let rest: Vec<u64> = []
+    for j in f.feeds[k].followers { if j != i { rest.push(j) } }
+    f.feeds[k].followers = rest
+    if f.feeds[k].followers.len() == 0 { f.close_feed(k) } else { f.forget_seen(k) }
+}
+
+fn Front.close_feed(mut f: Front, k: u64) needs { std.sys.Net, std.sys.Poll } {
+    hang_up(mut f.poller, f.feeds[k].fd)
+    f.feeds[k] = Feed { serial: f.feeds[k].serial }
+}
+
+/// Lets go of the events that every follower of feed `k` has.
+fn Front.forget_seen(mut f: Front, k: u64) {
+    if f.feeds[k].ring.held() == 0 { return }
+    let seen = f.feeds[k].ring.end()
+    for i in f.feeds[k].followers { if f.clients[i].stage is .Listening { seen = std.num.min<u64>(seen, f.clients[i].at) } }
+    f.feeds[k].ring.release(seen)
+}
+
+fn Front.rewatch_feed(mut f: Front, k: u64) needs { std.sys.Poll } {
+    if f.feeds[k].fd < 0 { return }
+    let writing = f.feeds[k].stage is .Dialling || f.feeds[k].sent < f.feeds[k].tx.len()
+    let want = if writing { READ | WRITE } else { READ }
+    watch(mut f.poller, f.feeds[k].fd, token(KIND_FEED, f.feeds[k].serial, k), f.feeds[k].watching, want)
+    f.feeds[k].watching = want
+}
+
+fn Front.send_feed(mut f: Front, k: u64) needs { std.sys.Net } {
+    while f.feeds[k].sent < f.feeds[k].tx.len() {
+        match sockets().write(f.feeds[k].fd, f.feeds[k].tx, f.feeds[k].sent) {
+            .Moved { n } => f.feeds[k].sent += n,
+            _ => return,
+        }
+    }
+    f.feeds[k].tx.clear()
+    f.feeds[k].sent = 0
+}
+
+fn Front.feed_ready(mut f: Front, k: u64, e: std.sys.PollEvent) needs { std.sys.Net, std.sys.Poll } {
+    if f.feeds[k].stage is .Dialling {
+        if !dialled(f.feeds[k].fd) { f.feed_lost(k); return }
+        f.feeds[k].stage = .Greeting
+    }
+    if e.writable { f.send_feed(k) }
+    if e.readable || e.hangup || e.error {
+        match receive(f.feeds[k].fd, mut f.feeds[k].rx, READ_SIZE * 4) {
+            .Moved { .. } => if !f.read_feed(k) { f.feed_lost(k); return },
+            .Blocked => (),
+            .Ended | .Failed => { f.feed_lost(k); return }
+        }
+        // Closing a feed frees its slot, and passing events on can lose the last follower.
+        if f.feeds[k].stage is .Free { return }
+    }
+    f.rewatch_feed(k)
+}
+
+/// Reads the frames that arrived on feed `k` and passes them on. Answers `false` when the feed is
+/// over or makes no sense.
+fn Front.read_feed(mut f: Front, k: u64) -> bool needs { std.sys.Net, std.sys.Poll } {
+    if !f.feeds[k].upgraded {
+        let rx = f.feeds[k].rx.view_of()
+        let end = std.bytes.find(rx, 0, rx.len(), b"\r\n\r\n") + 4
+        if end > rx.len() { return rx.len() <= MAX_HEAD }
+        if !std.bytes.starts_with(rx, b"HTTP/1.1 101 ") { return false }
+        f.feeds[k].rx.consume(end)
+        f.feeds[k].upgraded = true
+    }
+    let at: u64 = 0
+    let good = loop {
+        match http.ws_decode_frame(f.feeds[k].rx.view_range(at, f.feeds[k].rx.len()), MAX_EVENT) {
+            .Incomplete => break true,
+            .Malformed | .TooLarge { .. } => break false,
+            .Frame { frame, consumed } => {
+                at += consumed
+                match frame.opcode {
+                    // The Rust daemon sends every event as one frame.
+                    http.WS_OPCODE_TEXT if frame.fin => f.event(k, frame.payload),
+                    http.WS_OPCODE_PING => f.feeds[k].tx.push_bytes(http.ws_encode_frame(true, http.WS_OPCODE_PONG, frame.payload, .Some([0u8, 0, 0, 0])).view_of()),
+                    http.WS_OPCODE_PONG => (),
+                    _ => break false,
+                }
+            }
+        }
+    }
+    f.feeds[k].rx.consume(at)
+    let followers = f.feeds[k].followers.clone()
+    for i in followers {
+        if !(f.clients[i].stage is .Waiting) { f.pump(i) } else if f.feeds[k].stage is .Live { f.greet(i) }
+        f.settle(i)
+        // The feed goes with its last follower.
+        if f.feeds[k].stage is .Free { return true }
+    }
+    f.forget_seen(k)
+    good
+}
+
+/// One event of feed `k`. The first is the Rust daemon's hello to us; clients get our own.
+fn Front.event(mut f: Front, k: u64, payload: Vec<u8>) {
+    if f.feeds[k].stage is .Greeting { f.feeds[k].stage = .Live; return }
+    if f.feeds[k].project is .Some(_) { if revision_of(payload) is .Some(n) { f.feeds[k].revision = n } }
+    f.feeds[k].ring.push(http.ws_encode_frame(true, http.WS_OPCODE_TEXT, payload, .None))
+}
+
+/// The project revision an event leaves its receivers at, for the two kinds that have one.
+fn revision_of(event: [u8]) -> Option<u64> {
+    try {
+        let c = std.json.Cursor.new(event)
+        match c.str_or("type", "")? {
+            "diff" => c.opt_u64("revision")?,
+            "resync_required" => c.opt_u64("latest_revision")?,
+            _ => .None,
+        }
+    } catch { std.json.Bad { .. } => .None }
+}
+
+/// Feed `k` ended. Its followers are let go: they connect again and compare revisions, which is
+/// also how they recover when the Rust daemon itself goes away.
+fn Front.feed_lost(mut f: Front, k: u64) needs { std.sys.Net, std.sys.Poll } {
+    let followers = std.mem.replace(mut f.feeds[k].followers, [])
+    f.close_feed(k)
+    for i in followers {
+        if f.clients[i].stage is .Waiting { f.unreachable(i) } else { f.dismiss(i, 1001) }
+        f.settle(i)
+    }
+}

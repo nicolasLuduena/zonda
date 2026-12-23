@@ -1,0 +1,66 @@
+namespace zondad
+
+test "writes for one daemon overlap and the other daemon's waits for all of them" {
+    let t = Turns.new()
+    assert t.enter("/a", 1, .Rust)
+    assert t.enter("/a", 2, .Rust)
+    assert !t.enter("/a", 3, .Blood)
+    assert t.leave("/a", 1) == []
+    assert t.leave("/a", 2) == [3u64]
+}
+
+test "a write that waits holds back later ones, so nobody waits forever" {
+    let t = Turns.new()
+    assert t.enter("/a", 1, .Blood)
+    assert !t.enter("/a", 2, .Rust)
+    assert !t.enter("/a", 3, .Blood)
+    assert !t.enter("/a", 4, .Blood)
+    assert t.leave("/a", 1) == [2u64]
+    assert t.leave("/a", 2) == [3u64, 4]
+}
+
+test "projects do not wait for each other" {
+    let t = Turns.new()
+    assert t.enter("/a", 1, .Blood)
+    assert t.enter("/b", 2, .Rust)
+}
+
+test "a client that gives up its place lets the ones behind it go on" {
+    let t = Turns.new()
+    assert t.enter("/a", 1, .Rust)
+    assert !t.enter("/a", 2, .Blood)
+    assert !t.enter("/a", 3, .Rust)
+    assert t.leave("/a", 2) == [3u64]
+    assert t.leave("/a", 1) == []
+    assert t.leave("/a", 3) == []
+    assert t.leave("/a", 3) == []
+    assert t.lines.len() == 0
+}
+
+test "two daemons never write to one project at the same time, in any order of events" {
+    let seed: u64 = 7
+    for _ in 0..200u64 {
+        let t = Turns.new()
+        let running: Vec<(u64, Side)> = []
+        let sides: Map<u64, Side> = Map.new<u64, Side>()
+        let waiting: Vec<u64> = []
+        for who in 0..40u64 {
+            seed = (seed * 48271) % 2147483647
+            let side: Side = if seed % 2 == 0 { .Blood } else { .Rust }
+            sides.insert(who, side)
+            if t.enter("/a", who, side) { running.push((who, side)) } else { waiting.push(who) }
+            seed = (seed * 48271) % 2147483647
+            if seed % 3 == 0 && running.len() > 0 {
+                let (gone, _) = running.remove(seed % running.len())?
+                for ready in t.leave("/a", gone) { running.push((ready, sides.get(ready)?)) }
+            }
+            for (_, side) in running { assert side == running[0].1 }
+        }
+        while running.len() > 0 {
+            let (gone, _) = running.remove(0)?
+            for ready in t.leave("/a", gone) { running.push((ready, sides.get(ready)?)) }
+            for (_, side) in running { assert side == running[0].1 }
+        }
+        assert t.lines.len() == 0
+    }
+}

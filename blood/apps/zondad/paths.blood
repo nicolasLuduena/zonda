@@ -1,0 +1,65 @@
+namespace zondad
+
+/// Whether `path` climbs out of a folder with `..`.
+pub fn climbs(path: str) -> bool {
+    for part in path.split("/") { if part == ".." { return true } }
+    false
+}
+
+fn refuse_climbing(path: str) fails { Failure } {
+    if climbs(path) { fail Failure { message: "path traversal or symlink escape rejected: ${path}" } }
+}
+
+/// The folder `daemon.json` goes in: the one asked for, `$XDG_RUNTIME_DIR/zonda`, or the
+/// configuration folder. `runtime_dir` and `config_dir` already hold the environment's choice.
+pub fn runtime_folder(runtime_dir: str, config_dir: str) -> str needs { std.sys.Env } fails { Failure } {
+    let dir = if runtime_dir != "" { runtime_dir.clone() } else if variable("XDG_RUNTIME_DIR") is .Some(xdg) {
+        std.path.join(xdg, "zonda")
+    } else if config_dir != "" { config_dir.clone() } else if variable("XDG_CONFIG_HOME") is .Some(xdg) {
+        std.path.join(xdg, "zonda")
+    } else if variable("HOME") is .Some(home) { std.path.join(home, ".config/zonda") } else {
+        fail Failure { message: "unable to determine default home directory; pass --runtime-dir / --config-dir / --projects-dir" }
+    }
+    refuse_climbing(dir)?
+    dir
+}
+
+/// The value of an environment variable that is set and not empty.
+pub fn variable(name: str) -> Option<str> needs { std.sys.Env } {
+    let .Some(value) = std.sys.Env.var(name) else { return .None }
+    if value == "" { .None } else { .Some(value) }
+}
+
+/// Makes `path` a folder only this user can open, creating it when it is missing, and answers
+/// where it really is. A symbolic link in its place is refused.
+pub fn private_folder(path: str) -> str needs { std.sys.Fs } fails { Failure } {
+    refuse_climbing(path)?
+    let there = kind_of(path)?
+    if there is .Some(.Symlink) { fail Failure { message: "path traversal or symlink escape rejected: ${path}" } }
+    try {
+        if there is .None {
+            let parent = std.path.parent(path) ?? "."
+            std.sys.Fs.make_dir_all(if parent == "" { "." } else { parent })?
+            // Another daemon starting now may have made it in between.
+            let made = try std.sys.Fs.create_dir_mode(path, 0o700)
+            if made is .Err(e) && !(e.kind is .Exists) { fail e }
+        }
+        let real = std.sys.Fs.resolve(path)?
+        let fd = std.sys.Fs.open(real, .Read)?
+        defer { std.sys.Fs.close(move fd) ?? () }
+        if !(std.sys.Fs.stat_fd(fd)?.kind is .Dir) { fail Failure { message: "expected a directory at ${real}" } }
+        std.sys.set_file_mode(fd, 0o700)?
+        real
+    } catch {
+        std.sys.IoError { kind, .. } => fail io_failure(path, kind),
+        _ => ?,
+    }
+}
+
+/// What is at `path` itself, or `None` when nothing is.
+pub fn kind_of(path: str) -> Option<std.sys.FileKind> needs { std.sys.Fs } fails { Failure } {
+    try { .Some(std.sys.Fs.stat(path)?.kind) } catch {
+        std.sys.IoError { kind: .NotFound, .. } => .None,
+        std.sys.IoError { kind, .. } => fail io_failure(path, kind),
+    }
+}

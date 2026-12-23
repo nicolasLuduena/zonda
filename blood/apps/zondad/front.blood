@@ -1,0 +1,535 @@
+/// The daemon's one event loop. It owns every socket: clients, the requests passed on to the Rust
+/// daemon, and the event feeds. No connection has a thread; what may wait for the disk goes to a
+/// worker, and its result comes back through `done`.
+///
+/// A connection carries one request and is closed after the answer, which is how Zonda's own
+/// clients use the Rust daemon.
+namespace zondad
+
+/// How often the loop looks at deadlines and at the Rust daemon when nothing else happens.
+const TICK_MS: u64 = 250
+/// How often it checks that `daemon.json` is still its own.
+const WATCH_MS: u64 = 500
+/// How long clients get to read their last answer once the daemon stops.
+const FAREWELL_MS: u64 = 2_000
+/// Bytes waiting for one client before we stop reading what the Rust daemon sends it.
+const HIGH_WATER: u64 = 262_144
+const READ_SIZE: u64 = 65_536
+/// Room for a request head. Paths travel in the query, and one can be 4 KiB before it is encoded.
+const MAX_HEAD: u64 = 65_536
+const LIMITS: http.Config = http.Config { max_body: MAX_BODY }
+
+/// What an event from the poller is about: the kind in the top byte, then the slot's `serial`,
+/// then the slot. A slot is reused with another serial, so a late event finds nobody.
+const KIND_LISTENER: u64 = 1
+const KIND_SIGNAL: u64 = 2
+const KIND_WAKE: u64 = 3
+const KIND_CLIENT: u64 = 4
+const KIND_UPSTREAM: u64 = 5
+const KIND_FEED: u64 = 6
+
+fn token(kind: u64, serial: u32, slot: u64) -> std.sys.Token { std.sys.Token { raw: (kind << 56) | ((serial & 0xff_ffff).to_u64() << 32) | slot } }
+
+const READ: u8 = 1
+const WRITE: u8 = 2
+
+/// Work for a worker, and what comes back. `who` is a client's [[Front.name]].
+enum Job {
+    /// Where `path` really is, so that two names of a project share a queue and a feed.
+    Resolve { who: u64, path: str },
+    Answer { who: u64, group: str, request: Request, facts: Facts },
+}
+enum Done {
+    Resolved { who: u64, path: str },
+    Answered { who: u64, reply: Reply },
+}
+
+/// Where a client's one request is.
+@derive(Eq, Show, Copy)
+enum Stage {
+    /// The slot is unused.
+    Free,
+    /// The request is still arriving.
+    Asking,
+    /// It waits for a worker, for its turn to write, or for an event feed.
+    Waiting,
+    /// The Rust daemon has it.
+    Passed,
+    /// The client left while the Rust daemon was writing for it. The slot keeps the project's
+    /// turn until the Rust daemon is done.
+    Abandoned,
+    /// It is a WebSocket that gets events.
+    Listening,
+    /// The answer is going out.
+    Leaving,
+}
+
+/// The connection to the Rust daemon that carries one client's request.
+struct Upstream {
+    fd: i32 = -1,
+    connected: bool = false,
+    watching: u8 = 0,
+    tx: std.bytes.Bytes = std.bytes.Bytes.new(),
+    sent: u64 = 0,
+    answered: bool = false,
+}
+
+struct Client {
+    serial: u32 = 0,
+    fd: i32 = -1,
+    conn: http.Conn,
+    stage: Stage = Stage.Free,
+    watching: u8 = 0,
+    shut: bool = false,
+    request: Option<Request> = .None,
+    /// An agent's own token, sent on with its request instead of ours.
+    agent: str = "",
+    /// The project whose queue this request is in, or `""`.
+    project: str = "",
+    up: Upstream = Upstream {},
+    /// While `Listening`: its feed, and the next event it gets.
+    feed: u64 = 0,
+    at: u64 = 0,
+}
+
+struct Front {
+    poller: std.sys.Poller,
+    listener: i32,
+    accepting: bool,
+    gate: Gate,
+    lines: Vec<Line>,
+    pid: u32,
+    /// The Rust daemon's port and token.
+    port: u16,
+    token: str,
+    clients: Vec<Client>,
+    feeds: Vec<Feed>,
+    turns: Turns,
+    /// Work the main loop gives to the workers after this round.
+    jobs: Vec<Job>,
+    now: http.Now,
+    stopping: bool,
+}
+
+/// Collects the one request a connection carries.
+struct Taker { request: Option<Request> }
+
+impl http.Handler for Taker {
+    fn check_head(mut _t: Taker, head: http.RequestHead, _rx: [u8], date: [u8], mut tx: std.bytes.Bytes) -> bool {
+        if head.content_length <= MAX_BODY { return true }
+        Reply.too_large().write(date, mut tx)
+        false
+    }
+    fn handle(mut t: Taker, wire: http.WireRequest, rx: [u8], _date: [u8], _close: bool, mut _tx: std.bytes.Bytes) { t.request = .Some(Request.take(rx, wire)) }
+}
+
+/// One non-blocking read of at most `max` bytes onto the end of `into`.
+fn receive(fd: i32, mut into: std.bytes.Bytes, max: u64) -> http.Flow needs { std.sys.Net } {
+    let socket = std.os.from_raw(fd)
+    defer { let _ = std.os.into_raw(move socket) }
+    try {
+        let n = std.sys.Net.recv_upto(socket, mut into, max)?
+        if n == 0 { http.Flow.Ended } else { http.Flow.Moved { n } }
+    } catch {
+        std.sys.IoError { kind: .WouldBlock, .. } => http.Flow.Blocked,
+        std.sys.IoError { .. } => http.Flow.Failed,
+    }
+}
+
+fn sockets() -> http.SocketTransport { http.SocketTransport { listener: -1 } }
+
+/// Starts a connection to the Rust daemon: its descriptor, and whether it is already up.
+fn dial(port: u16) -> Option<(i32, bool)> needs { std.sys.Net } {
+    let started = std.sys.Net.connect_start(std.sys.SocketAddr.localhost(port)) ?? return .None
+    match move started {
+        .Connected { fd } => .Some((std.os.into_raw(move fd), true)),
+        .InProgress { fd } => .Some((std.os.into_raw(move fd), false)),
+    }
+}
+
+fn dialled(fd: i32) -> bool needs { std.sys.Net } {
+    let socket = std.os.from_raw(fd)
+    defer { let _ = std.os.into_raw(move socket) }
+    try { std.sys.Net.connect_finish(socket)?; true } catch { std.sys.IoError { .. } => false }
+}
+
+/// Makes the poller report `want` for `fd`, which it now reports `have` for.
+fn watch(mut p: std.sys.Poller, fd: i32, t: std.sys.Token, have: u8, want: u8) needs { std.sys.Poll } {
+    if have == want || fd < 0 { return }
+    if want == 0 { std.sys.Poll.deregister(mut p, fd) ?? (); return }
+    let interest = match want {
+        READ => std.sys.Interest.of(.Readable),
+        WRITE => std.sys.Interest.of(.Writable),
+        _ => std.sys.Interest.of(.Readable).with(.Writable),
+    }
+    if have == 0 { std.sys.Poll.register(mut p, fd, t, interest) ?? () } else { std.sys.Poll.modify(mut p, fd, t, interest) ?? () }
+}
+
+fn hang_up(mut p: std.sys.Poller, fd: i32) needs { std.sys.Net, std.sys.Poll } {
+    if fd < 0 { return }
+    std.sys.Poll.deregister(mut p, fd) ?? ()
+    sockets().close(fd)
+}
+
+/// How a slot is called outside the loop, where it may be reused in the meantime.
+fn Front.name(f: Front, i: u64) -> u64 { (f.clients[i].serial.to_u64() << 32) | i }
+
+fn Front.find(f: Front, who: u64) -> Option<u64> {
+    let i = who & 0xffff_ffff
+    if i < f.clients.len() && f.name(i) == who && !(f.clients[i].stage is .Free) { .Some(i) } else { .None }
+}
+
+fn Front.read_clock(mut f: Front) needs { std.sys.Clock } {
+    f.now = http.Now { ms: std.sys.Clock.now() / 1_000_000, date: http.date_header(std.sys.Clock.wall()) }
+}
+
+// ---- Clients ----
+
+/// Takes the connections that are waiting. Answers `false` when the system has no descriptor
+/// left for one: it stays queued, so asking again at once would spin.
+fn Front.accept(mut f: Front) -> bool needs { std.sys.Net, std.sys.Poll } {
+    for _ in 0..64u64 {
+        let listener = std.os.from_raw(f.listener)
+        let got = try std.sys.Net.accept_nonblocking(listener)
+        let _ = std.os.into_raw(move listener)
+        match move got {
+            .Ok(fd) => f.welcome(std.os.into_raw(move fd)),
+            .Err(e) => return match e.kind {
+                .WouldBlock => true,
+                .Other { code } => code != std.os.EMFILE && code != std.os.ENFILE,
+                _ => true,
+            },
+        }
+    }
+    true
+}
+
+fn Front.welcome(mut f: Front, fd: i32) needs { std.sys.Poll } {
+    let conn = http.Conn.open(LIMITS, f.now.ms).with_limits(http.ConnLimits { max_head: MAX_HEAD, max_headers: 100, max_body: MAX_BODY })
+    let i: u64 = 0
+    while i < f.clients.len() && !(f.clients[i].stage is .Free) { i += 1 }
+    if i == f.clients.len() {
+        f.clients.push(Client { fd, conn: move conn, stage: .Asking })
+    } else {
+        f.clients[i] = Client { serial: f.clients[i].serial + 1, fd, conn: move conn, stage: .Asking }
+    }
+    f.rewatch(i)
+}
+
+/// Asks the poller for what client `i` waits for next.
+fn Front.rewatch(mut f: Front, i: u64) needs { std.sys.Poll } {
+    let pending = f.clients[i].conn.tx.len() - f.clients[i].conn.sent
+    let want = match f.clients[i].stage {
+        .Free | .Abandoned => return,
+        .Asking | .Leaving => match http.interest(f.clients[i].conn) { .Read => READ, .Write => WRITE, .Nothing => 0u8 },
+        // A client that leaves is noticed by reading. One that sends events' pings without
+        // reading the answers is not read until it does.
+        .Listening => if pending == 0 { READ } else if pending < HIGH_WATER { READ | WRITE } else { WRITE },
+        .Waiting | .Passed => if pending == 0 { READ } else { READ | WRITE },
+    }
+    let t = token(KIND_CLIENT, f.clients[i].serial, i)
+    watch(mut f.poller, f.clients[i].fd, t, f.clients[i].watching, want)
+    f.clients[i].watching = want
+    if f.clients[i].up.fd >= 0 {
+        let up = f.clients[i].up.sent < f.clients[i].up.tx.len() || !f.clients[i].up.connected
+        let want_up = (if up { WRITE } else { 0 }) | (if pending < HIGH_WATER && f.clients[i].up.connected { READ } else { 0 })
+        let tu = token(KIND_UPSTREAM, f.clients[i].serial, i)
+        watch(mut f.poller, f.clients[i].up.fd, tu, f.clients[i].up.watching, want_up)
+        f.clients[i].up.watching = want_up
+    }
+}
+
+fn Front.client_ready(mut f: Front, i: u64, e: std.sys.PollEvent) needs { std.sys.Net, std.sys.Poll } {
+    if e.readable || e.hangup || e.error { f.read_client(i) }
+    if e.writable && f.clients[i].fd >= 0 { f.flush(i) }
+    if f.clients[i].stage is .Listening {
+        f.pump(i)
+        if f.clients[i].stage is .Listening { f.forget_seen(f.clients[i].feed) }
+    }
+    f.settle(i)
+}
+
+fn Front.read_client(mut f: Front, i: u64) needs { std.sys.Net, std.sys.Poll } {
+    let fd = f.clients[i].fd
+    match f.clients[i].stage {
+        .Asking | .Leaving => {
+            match receive(fd, mut f.clients[i].conn.rx, READ_SIZE) {
+                .Moved { .. } => (),
+                .Blocked => return,
+                .Ended | .Failed => { f.clients[i].conn.hung_up(); return }
+            }
+            f.advance(i)
+        }
+        .Waiting | .Passed | .Listening => {
+            let heard = std.bytes.Bytes.new()
+            match receive(fd, mut heard, READ_SIZE) {
+                .Moved { .. } => if f.clients[i].stage is .Listening { f.hear(i, heard.view_of()) },
+                .Blocked => (),
+                .Ended | .Failed => f.lost(i),
+            }
+        }
+        .Free | .Abandoned => (),
+    }
+}
+
+/// Looks at what has arrived of client `i`'s request, and acts on it once it is whole.
+fn Front.advance(mut f: Front, i: u64) needs { std.sys.Net, std.sys.Poll } {
+    if f.clients[i].stage is .Asking && !f.clients[i].conn.head_checked() {
+        let end = std.bytes.find(f.clients[i].conn.rx.view_of(), 0, f.clients[i].conn.rx.len(), b"\r\n\r\n") + 4
+        if end <= f.clients[i].conn.rx.len() {
+            let checked = try f.gate.check(f.clients[i].conn.rx.view_range(0, end))
+            match checked {
+                .Ok(.Owner) => (),
+                .Ok(.Agent { token }) => f.clients[i].agent = token,
+                .Err(refusal) => { f.answer(i, Reply.error(refusal.status, refusal.message)); return }
+            }
+        }
+    }
+    let taker = Taker { request: .None }
+    http.received_with(mut f.clients[i].conn, mut taker, LIMITS, f.now)
+    let Taker { request } = move taker
+    match move request {
+        .Some(request) => f.dispatch(i, move request),
+        .None => {
+            if !(f.clients[i].stage is .Asking) || !(f.clients[i].conn.phase() is .Writing { keep: false, .. }) { return }
+            f.clients[i].stage = .Leaving
+            // The parser refuses a body that grows past the limit on the way in its own words.
+            let tx = f.clients[i].conn.tx.view_of()
+            if tx.len() > 12 && std.bytes.starts_with(tx, b"HTTP/1.1 413") {
+                f.clients[i].conn.tx.clear()
+                f.answer(i, Reply.too_large())
+            }
+        }
+    }
+}
+
+/// Sends `reply` to client `i` as its answer.
+fn Front.answer(mut f: Front, i: u64, reply: Reply) needs { std.sys.Net, std.sys.Poll } {
+    if f.clients[i].conn.tx.len() == 0 { reply.write(f.now.date, mut f.clients[i].conn.tx) }
+    if reply.stops { f.stopping = true }
+    f.leave(i)
+}
+
+/// Closes client `i`'s connection once everything queued for it is out.
+fn Front.leave(mut f: Front, i: u64) needs { std.sys.Net, std.sys.Poll } {
+    f.clients[i].stage = .Leaving
+    if f.clients[i].conn.sent < f.clients[i].conn.tx.len() {
+        f.clients[i].conn.set_phase(.Writing { keep: false, until_ms: f.now.ms + LIMITS.write_ms })
+        f.flush(i)
+    } else {
+        f.clients[i].conn.set_phase(.Closing { until_ms: f.now.ms + LIMITS.linger_ms })
+    }
+}
+
+/// Writes what is queued for client `i` until the socket takes no more.
+fn Front.flush(mut f: Front, i: u64) needs { std.sys.Net, std.sys.Poll } {
+    while f.clients[i].conn.sent < f.clients[i].conn.tx.len() {
+        match sockets().write(f.clients[i].fd, f.clients[i].conn.tx, f.clients[i].conn.sent) {
+            .Moved { n } => http.wrote(mut f.clients[i].conn, n, LIMITS, f.now.ms),
+            .Blocked => return,
+            .Ended | .Failed => {
+                if f.clients[i].stage is .Asking || f.clients[i].stage is .Leaving { f.clients[i].conn.hung_up() } else { f.lost(i) }
+                return
+            }
+        }
+    }
+}
+
+/// Brings client `i`'s slot in line with its connection: shuts our side after the last byte,
+/// frees the slot once it is over, and tells the poller what to wait for.
+fn Front.settle(mut f: Front, i: u64) needs { std.sys.Net, std.sys.Poll } {
+    match f.clients[i].stage {
+        .Free | .Abandoned => return,
+        .Asking | .Leaving => match f.clients[i].conn.phase() {
+            .Closed => { f.free(i); return }
+            .Closing { .. } => if !f.clients[i].shut {
+                f.clients[i].shut = true
+                sockets().shutdown_write(f.clients[i].fd)
+            },
+            _ => (),
+        },
+        _ => (),
+    }
+    f.rewatch(i)
+}
+
+fn Front.free(mut f: Front, i: u64) needs { std.sys.Net, std.sys.Poll } {
+    hang_up(mut f.poller, f.clients[i].fd)
+    hang_up(mut f.poller, f.clients[i].up.fd)
+    f.clients[i] = Client { serial: f.clients[i].serial, conn: http.Conn.open(LIMITS, 0) }
+}
+
+/// Client `i` went away before it had its whole answer.
+fn Front.lost(mut f: Front, i: u64) needs { std.sys.Net, std.sys.Poll } {
+    match f.clients[i].stage {
+        .Listening => { f.unsubscribe(i); f.free(i) }
+        .Waiting => { f.unsubscribe(i); f.end_turn(i); f.free(i) }
+        .Passed => {
+            // The Rust daemon stops its work when a client leaves, so it is told that ours did.
+            // If it was writing, the project's turn lasts until it confirms by closing its side.
+            let busy = f.clients[i].project != "" && f.clients[i].up.connected && f.clients[i].up.sent == f.clients[i].up.tx.len()
+            if !busy { f.end_turn(i); f.free(i); return }
+            hang_up(mut f.poller, f.clients[i].fd)
+            f.clients[i].fd = -1
+            f.clients[i].stage = .Abandoned
+            sockets().shutdown_write(f.clients[i].up.fd)
+            watch(mut f.poller, f.clients[i].up.fd, token(KIND_UPSTREAM, f.clients[i].serial, i), f.clients[i].up.watching, READ)
+            f.clients[i].up.watching = READ
+        }
+        _ => (),
+    }
+}
+
+// ---- Requests ----
+
+fn Front.dispatch(mut f: Front, i: u64, move request: Request) needs { std.sys.Net, std.sys.Poll } {
+    // From here on the connection is bytes we queue ourselves: the answer may come much later.
+    f.clients[i].conn.enter_upgraded()
+    f.clients[i].conn.tx.clear()
+    f.clients[i].stage = .Waiting
+    let .Some(n) = find_route(f.lines, request.path) else { f.answer(i, Reply.error(404, "not found")); return }
+    let group = f.lines[n].group.name.clone()
+    match f.lines[n].owner {
+        .Left_out => f.answer(i, Reply.error(501, "${f.lines[n].group.feature} is not supported in this version")),
+        .Blood => {
+            if group == "events" { f.subscribe(i, move request); return }
+            f.jobs.push(Job.Answer { who: f.name(i), group, request: move request, facts: Facts { pid: f.pid, stopping: f.stopping } })
+        }
+        .Rust => {
+            let project = if f.lines[n].group.writes(request.method, request.path) { project_of(request.body.view_of()) } else { "" }
+            f.clients[i].request = .Some(move request)
+            if project == "" { f.pass_on(i) } else { f.jobs.push(Job.Resolve { who: f.name(i), path: project }) }
+        }
+    }
+}
+
+/// A worker finished something for a client, who may be gone by now.
+fn Front.finished(mut f: Front, move done: Done) needs { std.sys.Net, std.sys.Poll } {
+    match move done {
+        .Answered { who, reply } => {
+            let .Some(i) = f.find(who) else { if reply.stops { f.stopping = true }; return }
+            f.answer(i, reply)
+            f.settle(i)
+        }
+        .Resolved { who, path } => {
+            let .Some(i) = f.find(who) else { return }
+            if f.clients[i].request is .Some(r) && r.path == EVENTS_PATH {
+                f.join_feed(i, .Some(path))
+            } else {
+                f.clients[i].project = path.clone()
+                if f.turns.enter(path, who, .Rust) { f.pass_on(i) }
+            }
+            f.settle(i)
+        }
+    }
+}
+
+/// Ends client `i`'s place in its project's queue and starts whoever it held up.
+fn Front.end_turn(mut f: Front, i: u64) needs { std.sys.Net, std.sys.Poll } {
+    if f.clients[i].project == "" { return }
+    let project = std.mem.replace(mut f.clients[i].project, "")
+    for who in f.turns.leave(project, f.name(i)) {
+        if f.find(who) is .Some(next) { f.pass_on(next); f.settle(next) }
+    }
+}
+
+/// Sends client `i`'s request to the Rust daemon, on a connection of its own.
+fn Front.pass_on(mut f: Front, i: u64) needs { std.sys.Net, std.sys.Poll } {
+    let .Some(request) = std.mem.take(mut f.clients[i].request) else { return }
+    let .Some((fd, connected)) = dial(f.port) else { f.unreachable(i); return }
+    let bearer = if f.clients[i].agent != "" { f.clients[i].agent } else { f.token }
+    let tx = std.bytes.Bytes.new()
+    tx.push_str("${request.method_text} ${request.target} HTTP/1.1\r\nHost: 127.0.0.1:${f.port}\r\nAuthorization: Bearer ${bearer}\r\nConnection: close\r\nContent-Length: ${request.body.len()}\r\n")
+    tx.push_bytes(request.headers.view_of())
+    tx.push_str("\r\n")
+    tx.push_bytes(request.body.view_of())
+    f.clients[i].up = Upstream { fd, connected, tx: move tx }
+    f.clients[i].stage = .Passed
+    if connected { f.send_upstream(i) }
+}
+
+fn Front.unreachable(mut f: Front, i: u64) needs { std.sys.Net, std.sys.Poll } {
+    f.end_turn(i)
+    f.answer(i, Reply.error(502, "the Rust daemon did not answer"))
+}
+
+fn Front.send_upstream(mut f: Front, i: u64) needs { std.sys.Net } {
+    while f.clients[i].up.sent < f.clients[i].up.tx.len() {
+        match sockets().write(f.clients[i].up.fd, f.clients[i].up.tx, f.clients[i].up.sent) {
+            .Moved { n } => f.clients[i].up.sent += n,
+            // An answer that comes before the whole request is sent is read all the same.
+            _ => return,
+        }
+    }
+}
+
+fn Front.upstream_ready(mut f: Front, i: u64, e: std.sys.PollEvent) needs { std.sys.Net, std.sys.Poll } {
+    if !f.clients[i].up.connected {
+        if !dialled(f.clients[i].up.fd) {
+            f.close_upstream(i)
+            f.unreachable(i)
+            f.settle(i)
+            return
+        }
+        f.clients[i].up.connected = true
+    }
+    if e.writable { f.send_upstream(i) }
+    if e.readable || e.hangup || e.error { f.read_upstream(i) }
+    if !(f.clients[i].stage is .Free) { f.settle(i) }
+}
+
+fn Front.close_upstream(mut f: Front, i: u64) needs { std.sys.Net, std.sys.Poll } {
+    hang_up(mut f.poller, f.clients[i].up.fd)
+    f.clients[i].up = Upstream {}
+}
+
+/// Moves the Rust daemon's answer to client `i` as it arrives, byte for byte.
+fn Front.read_upstream(mut f: Front, i: u64) needs { std.sys.Net, std.sys.Poll } {
+    if f.clients[i].stage is .Abandoned { f.await_abandoned(i); return }
+    while f.clients[i].conn.tx.len() - f.clients[i].conn.sent < HIGH_WATER {
+        // Drop what is sent, or a long answer to a slow client would pile up whole.
+        if f.clients[i].conn.sent > HIGH_WATER {
+            f.clients[i].conn.tx.consume(f.clients[i].conn.sent)
+            f.clients[i].conn.sent = 0
+        }
+        match receive(f.clients[i].up.fd, mut f.clients[i].conn.tx, READ_SIZE) {
+            .Moved { .. } => {
+                f.clients[i].up.answered = true
+                f.flush(i)
+                if !(f.clients[i].stage is .Passed) { return }
+            }
+            .Blocked => return,
+            .Ended | .Failed => {
+                let answered = f.clients[i].up.answered
+                f.close_upstream(i)
+                if !answered { f.unreachable(i); return }
+                f.end_turn(i)
+                f.leave(i)
+                return
+            }
+        }
+    }
+}
+
+/// Waits for the Rust daemon to be done with a client that left.
+fn Front.await_abandoned(mut f: Front, i: u64) needs { std.sys.Net, std.sys.Poll } {
+    let unread = std.bytes.Bytes.new()
+    loop {
+        match receive(f.clients[i].up.fd, mut unread, READ_SIZE) {
+            .Moved { .. } => unread.clear(),
+            .Blocked => return,
+            .Ended | .Failed => { f.end_turn(i); f.free(i); return }
+        }
+    }
+}
+
+// ---- Time ----
+
+/// Ends requests and answers that take too long.
+fn Front.tick(mut f: Front) needs { std.sys.Net, std.sys.Poll } {
+    for i in 0..f.clients.len() {
+        if !(f.clients[i].stage is .Asking) && !(f.clients[i].stage is .Leaving) { continue }
+        http.tick(mut f.clients[i].conn, LIMITS, f.now)
+        f.settle(i)
+    }
+}

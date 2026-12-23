@@ -1,0 +1,110 @@
+namespace zondad
+
+/// The largest request body the daemon accepts.
+pub const MAX_BODY: u64 = 1_048_576
+
+/// One whole request that passed the [[Gate]].
+pub struct Request {
+    method: http.Method,
+    /// The method as sent, and the path with its query: what a forwarded request starts with.
+    method_text: str,
+    target: str,
+    path: str,
+    query: str,
+    /// The header lines that go along when the request is forwarded: all but the ones that
+    /// belong to this connection or to this daemon.
+    headers: std.bytes.Bytes,
+    /// A WebSocket client's key, or `""` when this is not a WebSocket upgrade.
+    socket_key: str,
+    body: std.bytes.Bytes,
+}
+
+/// Copies the request `wire` found in `rx`.
+pub fn Request.take(rx: [u8], wire: http.WireRequest) -> Request {
+    let head = wire.head
+    let target = part(rx, head.target)
+    let method = std.bytes.find_byte(rx, 0, rx.len(), ' ')
+    let body = std.bytes.Bytes.new()
+    body.push_bytes(rx[wire.body.off.to_u64()..wire.body.off.to_u64() + wire.body.len.to_u64()])
+    Request {
+        method: head.method,
+        method_text: std.text.from_utf8_slice(rx[0..method]) ?? "",
+        target: std.text.from_utf8_slice(target) ?? "",
+        path: http.path(rx, head),
+        query: http.query_text(rx, head),
+        headers: kept_headers(rx, head),
+        socket_key: socket_key(rx, head),
+        body: move body,
+    }
+}
+
+fn part(rx: [u8], s: std.bytes.Span) -> [u8] from { rx } { rx[s.off.to_u64()..s.off.to_u64() + s.len.to_u64()] }
+
+fn header(rx: [u8], head: http.RequestHead, name: str) -> str {
+    let span = http.header(rx, head, name) ?? return ""
+    std.text.from_utf8_slice(part(rx, span)) ?? ""
+}
+
+fn socket_key(rx: [u8], head: http.RequestHead) -> str {
+    if !head.is_upgrade() || !(head.method is .Get) { return "" }
+    if !header(rx, head, "Upgrade").eq_ignore_ascii_case("websocket") || header(rx, head, "Sec-WebSocket-Version") != "13" { return "" }
+    let key = header(rx, head, "Sec-WebSocket-Key")
+    if http.websocket_accept_key(key) == "" { "" } else { key }
+}
+
+/// Header lines that end here. Our bearer token is one of them: the Rust daemon has its own.
+fn stays_here(name: [u8]) -> bool {
+    for own in ["host", "authorization", "connection", "content-length", "transfer-encoding", "expect", "upgrade", "keep-alive", "te", "trailer", "proxy-connection", "proxy-authorization"] {
+        if std.bytes.eq_ignore_ascii_case(name, 0, name.len(), own) { return true }
+    }
+    false
+}
+
+fn kept_headers(rx: [u8], head: http.RequestHead) -> std.bytes.Bytes {
+    let out = std.bytes.Bytes.new()
+    let lines = part(rx, head.headers)
+    let at: u64 = 0
+    while at < lines.len() {
+        let end = std.num.min<u64>(std.bytes.find(lines, at, lines.len(), b"\r\n"), lines.len())
+        let colon = std.bytes.find_byte(lines, at, end, ':')
+        if colon < end && !stays_here(lines[at..colon]) {
+            out.push_bytes(lines[at..end])
+            out.push_str("\r\n")
+        }
+        at = end + 2
+    }
+    out
+}
+
+/// The query's one parameter `name`, or `None` when the query is empty. The Rust daemon refuses
+/// parameters it does not know, so anything else fails.
+pub fn only_parameter(query: str, name: str) -> Option<str> fails { Failure } {
+    let found: Option<str> = .None
+    for pair in query.split("&") {
+        if pair == "" { continue }
+        let eq = std.bytes.find_byte(pair, 0, pair.len(), '=')
+        let key = decode(pair[0..eq])?
+        if key != name { fail Failure { message: "unknown field `${key}`, expected `${name}`" } }
+        if found is .Some(_) { fail Failure { message: "duplicate field `${name}`" } }
+        found = .Some(if eq < pair.len() { decode(pair[eq + 1..pair.len()])? } else { "" })
+    }
+    found
+}
+
+fn decode(text: str) -> str fails { Failure } {
+    let out = ""
+    std.enc.push_percent_decode_form(mut out, text) ?? fail Failure { message: "malformed query string" }
+    out
+}
+
+/// The project folder a JSON body is about, or `""` when it names none. MCP calls carry it among
+/// the tool's arguments.
+pub fn project_of(body: [u8]) -> str { project_in(body) ?? "" }
+
+fn project_in(body: [u8]) -> str fails { std.json.Bad } {
+    let c = std.json.Cursor.new(body)
+    for name in ["project_dir", "path"] { if c.opt_str(name)? is .Some(dir) { return dir } }
+    let .Some(params) = c.opt_field("params")? else { return "" }
+    let .Some(args) = params.opt_field("arguments")? else { return "" }
+    args.opt_str("project_dir")? ?? ""
+}

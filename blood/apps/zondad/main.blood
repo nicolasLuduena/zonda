@@ -1,0 +1,126 @@
+/// `zondad`: Zonda's local daemon, a drop-in for the Rust one. It takes the same arguments,
+/// writes the same `daemon.json` and speaks the same HTTP and WebSocket API.
+namespace zondad
+
+const USAGE: str = r"Zonda local loopback control-plane daemon
+
+Usage: zondad [--bind ADDR:PORT] [--runtime-dir DIR] [--config-dir DIR] [--projects-dir DIR]
+
+  --bind          Loopback address to listen on [env: ZONDA_DAEMON_BIND] [default: 127.0.0.1:0]
+  --runtime-dir   Where daemon.json goes [env: ZONDA_RUNTIME_DIR]
+  --config-dir    Settings and plugins [env: ZONDA_CONFIG_DIR]
+  --projects-dir  Where new projects go [env: ZONDA_PROJECTS_DIR]"
+
+/// Enough for a few slow disks at once; a worker is only busy while it reads or resolves files.
+const WORKERS: u64 = 8
+
+/// The parts of the system the daemon uses.
+layer Machine = { std.sys.SystemEnv, std.sys.SystemFs, std.sys.SystemProcess, std.sys.SystemStdio, std.sys.Clock.Live, std.sys.Net.Live, std.sys.Poll.Live, std.sys.Random.Live, std.sys.Signals.Live }
+
+struct Options { bind: str, runtime_dir: str, config_dir: str, projects_dir: str }
+
+pub fn main() -> u8 {
+    provide { Machine, std.sys.ProcSys, Parent, std.tasks.PoolTasks } {
+        let args = std.os.args()
+        if args.len() > 0 && args[0] == CHILD_ARG { return become_rust_daemon(args.slice(1, args.len())) }
+        if args.contains("--help") || args.contains("-h") {
+            std.sys.Stdio.write_out(std.bytes.of_str("${USAGE}\n")) ?? ()
+            return 0
+        }
+        try { start(options(args)?)?; 0u8 } catch {
+            Failure { message } => { std.sys.Stdio.eprintln("zondad error: ${message}"); 1u8 }
+        }
+    }
+}
+
+fn options(args: Vec<str>) -> Options needs { std.sys.Env } fails { Failure } {
+    let o = Options {
+        bind: variable("ZONDA_DAEMON_BIND") ?? "127.0.0.1:0",
+        runtime_dir: variable("ZONDA_RUNTIME_DIR") ?? "",
+        config_dir: variable("ZONDA_CONFIG_DIR") ?? "",
+        projects_dir: variable("ZONDA_PROJECTS_DIR") ?? "",
+    }
+    let i: u64 = 0
+    while i < args.len() {
+        let eq = std.bytes.find_byte(args[i], 0, args[i].len(), '=')
+        let name = "${args[i][0..eq]}"
+        let value = ""
+        if eq < args[i].len() { value = "${args[i][eq + 1..args[i].len()]}" } else {
+            i += 1
+            if i == args.len() { fail Failure { message: "a value is required for `${name}`" } }
+            value = args[i].clone()
+        }
+        match name {
+            "--bind" => o.bind = value,
+            "--runtime-dir" => o.runtime_dir = value,
+            "--config-dir" => o.config_dir = value,
+            "--projects-dir" => o.projects_dir = value,
+            _ => fail Failure { message: "unexpected argument `${name}`" },
+        }
+        i += 1
+    }
+    o
+}
+
+/// The address to listen on, which must be this machine's own (ADR-0002).
+fn loopback(text: str) -> std.sys.SocketAddr fails { Failure } {
+    let addr = std.sys.SocketAddr.parse(text) ?? fail Failure { message: "invalid value `${text}` for `--bind`" }
+    let own = match addr {
+        .V4 { ip, .. } => ip.octets()[0] == 127,
+        .V6 { ip, .. } => ip == std.sys.Ipv6Addr.LOCALHOST,
+    }
+    if !own { fail Failure { message: "non-loopback bind address rejected: ${text} (zondad binds strictly to 127.0.0.1 or [::1])" } }
+    addr
+}
+
+/// Runs the daemon until it is asked to stop, or returns at once when another one already
+/// answers for this runtime folder.
+fn start(o: Options) needs { std.sys.Clock, std.sys.Env, std.sys.Fs, std.sys.Net, std.sys.Poll, std.sys.Process, std.sys.Random, std.sys.Signals, std.tasks.Tasks } fails { Failure } {
+    let addr = loopback(o.bind)?
+    let folder = private_folder(runtime_folder(o.runtime_dir, o.config_dir)?)?
+    let until = std.sys.Clock.now() + CONVERGE_MS * 1_000_000
+    loop {
+        if take_lock(folder)? is .Some(lock) {
+            let ran = try serve(addr, folder, o)
+            std.sys.Fs.close(move lock) ?? ()
+            return ran?
+        }
+        if read_discovery(folder) is .Some(other) && is_healthy(other, addr.is_v6(), until) { return }
+        if std.sys.Clock.now() > until {
+            fail Failure { message: "failed to acquire zondad instance lock or converge on healthy daemon in ${folder}" }
+        }
+        std.sys.Clock.sleep(std.time.millis(25))
+    }
+}
+
+fn serve(addr: std.sys.SocketAddr, folder: str, o: Options) needs { std.sys.Clock, std.sys.Env, std.sys.Fs, std.sys.Net, std.sys.Poll, std.sys.Process, std.sys.Random, std.sys.Signals, std.tasks.Tasks } fails { Failure } {
+    // Watching signals must start before any thread does, so that no thread dies of one.
+    let signals = std.sys.Signals.open([std.sys.Signal.Term, .Int, .Hup]) ?? fail Failure { message: "cannot watch for signals" }
+    defer { std.sys.Signals.close(move signals) ?? () }
+    let listener = std.sys.Net.listen(addr, std.sys.ListenOptions { backlog: 1024 }) ?? fail Failure { message: "cannot listen on ${o.bind}" }
+    let listening = std.os.into_raw(move listener)
+    defer { if listening >= 0 { sockets().close(listening) } }
+
+    let passed: Vec<str> = []
+    if o.config_dir != "" { passed.push("--config-dir"); passed.push(o.config_dir.clone()) }
+    if o.projects_dir != "" { passed.push("--projects-dir"); passed.push(o.projects_dir.clone()) }
+    let child = Child.start(rust_program()?, folder, passed)?
+    defer { child.finish() }
+
+    let socket = std.os.from_raw(listening)
+    let port = std.sys.Net.local_port(socket) ?? 0
+    std.sys.Net.set_nonblocking(socket, true) ?? ()
+    let _ = std.os.into_raw(move socket)
+    let me = Discovery { pid: std.sys.Process.pid(), port, token: new_token()?, protocol_version: PROTOCOL }
+    let poller = std.sys.Poll.open() ?? fail Failure { message: "cannot wait for sockets" }
+    let f = Front {
+        poller, listener: listening, accepting: false, gate: Gate.new(port, me.token, child.token), lines: routes(), pid: me.pid,
+        port: child.port, token: child.token.clone(), clients: [], feeds: [], turns: Turns.new(), jobs: [],
+        now: http.Now { ms: 0, date: [0u8; 37] }, stopping: false,
+    }
+    write_discovery(folder, me)?
+    defer { remove_discovery(folder, me) }
+    listening = -1
+    let clean = run(mut f, mut child, signals, folder, me)?
+    if !clean { fail Failure { message: "the Rust daemon ended unexpectedly" } }
+}

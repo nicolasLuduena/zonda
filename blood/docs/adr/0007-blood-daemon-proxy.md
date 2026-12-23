@@ -1,0 +1,40 @@
+# Blood ADR-0007: Blood's zondad stands in front of the Rust one
+
+- **Status:** Accepted
+- **Date:** 2026-12-23
+
+## Context
+
+The Rust daemon has about 70 routes. They are ported in many tickets, and the app, the CLI and agents must keep working after each of them. ADR-0002 at the repository root sets what any Zonda daemon must refuse.
+
+## Decision
+
+Blood's `zondad` replaces the Rust one from the first day. It takes the same arguments, writes the same `daemon.json` and is the only daemon a client can find. What it can't answer yet it passes to a Rust `zondad` that it starts itself.
+
+- **One line per group of routes.** `apps/zondad/routes.blood` gives each group an owner: `.Blood`, `.Rust` or `.Left_out`. A ported group changes one word there, adds an arm to `answer`, and keeps its code in the folder of the group. A left-out group answers 501 with `{"error":"… is not supported in this version"}`; nothing reads or writes its files, `external-mcp.json` included.
+- **Security is Blood's.** `Host`, `Origin` and the bearer token are checked on the raw request head, before routing and before the body is read, in the order and words of the Rust version. Tokens are compared as SHA-256 digests in constant time. Heads are limited to 64 KiB and 100 headers, bodies to 1 MiB.
+- **The Rust daemon is hidden.** Its runtime folder is `rust/` inside ours, open only to this user. Its token stays in that folder and in our process: a forwarded request loses its `Authorization` header and gets the inner token, and a client that presents the inner token is refused.
+- **Agents are the exception.** The Rust daemon still issues session tokens, so only it can check them. On `/v1/mcp`, and nowhere else, a well-formed token that isn't ours is passed on *unchanged*. It never becomes the inner token, which would give an agent the whole API.
+- **The Rust daemon can't outlive us.** The process we start first asks the kernel for `SIGTERM` when its parent dies, checks that the parent is still there, and only then becomes the Rust daemon. That holds when we are killed with `SIGKILL`. At a normal stop we send `SIGTERM`, wait up to 10 seconds, then kill it. Locks are `flock`s, so a dead daemon never holds one; a new daemon waits for the old Rust one's lock before it starts another.
+- **We don't outlive it either.** If it ends by itself, its undo history and running chats are gone. We stop with exit code 1 and clients start a new daemon, as they do when the Rust version crashes. Starting it again behind their backs would hide the loss.
+- **One loop, no thread per connection.** One thread owns every socket. Eight workers do what may wait for the disk. A connection carries one request, which is how our clients already use the daemon.
+- **One feed per followed project.** Clients that follow the same project share one WebSocket to the Rust daemon and one ring of 1,024 events or 16 MiB. A client that falls behind the ring gets `resync_required` and continues from the oldest event left, as in Rust. Its place in the ring is a number, so a slow client costs no more memory than a fast one.
+- **Writes to one project take turns between daemons.** A write waits for every earlier write to that project that belongs to the *other* daemon. Writes for the same daemon overlap, because each daemon orders its own, and a chat prompt that waits for a permission answer would otherwise block the answer. If the client of a write leaves, its turn lasts until the Rust daemon has closed its side.
+
+## Rejected
+
+- **The vendored `http` reactor.** It keeps its poller to itself, so the upstream sockets and the feeds couldn't share its loop, and it frames answers again instead of passing bytes on. We use its sans-IO parser and WebSocket codec.
+- **A thread per connection.** Blood allows 255 threads; the lab's 290th listener hung.
+- **Clients talk to both daemons.** Every client would have to know which routes moved, and there would be two tokens to protect.
+- **A strict queue for all writes.** See above: it can deadlock a chat with its own permission question.
+- **Handing the inner token over by pipe or environment.** The Rust daemon is frozen and only writes `daemon.json`.
+
+## Consequences
+
+- **Open until the first write group moves to `.Blood`:** the Rust daemon tells its agents its own address, so their MCP calls, and the writes that its chats and media jobs do in the background, don't pass our queue. Today every write is Rust's and it orders them itself. The ticket that moves the first write must close this.
+- **`.Left_out` closes routes, not features.** The frozen Rust daemon still offers brand kits and social copy as MCP tools and commands, and gives its agents the servers in an existing `external-mcp.json`. That ends when the `mcp`, `commands` and `chats` groups move.
+- `/v1/external-mcp` answers 501 even for a folder that Rust would refuse with a 4xx. Two frozen tests in `acceptance_secrets_config_dir_guard` check that 4xx, and need adapting for a daemon without the feature.
+- Two processes run: Blood's needs 5 to 8 MB with 320 clients, the Rust one what it always did.
+- `zondad-rust` must be installed beside `zondad`, or named by `ZONDA_RUST_DAEMON_BIN`.
+- Deviations from Rust: unknown paths and wrong methods get a JSON body, where Rust's is empty; a body over the limit is refused before its path is looked at; a WebSocket client may send at most 64 KiB per message; paths and settings must be UTF-8.
+- When every group is `.Blood`, `child.blood`, `turns.blood`, the forwarding in `front.blood` and the feeds in `hub.blood` are deleted.
