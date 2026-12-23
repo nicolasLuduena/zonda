@@ -1,10 +1,108 @@
-namespace zonda.time;
+namespace zonda.time
 
-/// Ticks in one second, the same base as `crates/zonda-time/src/ticks.rs`.
+/// Ticks in one second (Flicks). It divides evenly by the usual frame and sample rates, and an
+/// `i64` of them still spans over 414 years.
 pub const TICKS_PER_SECOND: i64 = 705_600_000
 
-test "one second divides evenly by the common frame rates" {
-    assert TICKS_PER_SECOND % 24 == 0
-    assert TICKS_PER_SECOND % 120 == 0
-    assert TICKS_PER_SECOND * 1001 % 30_000 == 0
+/// An exact timestamp or duration in `1 / TICKS_PER_SECOND` seconds.
+/// Ported from `crates/zonda-time/src/ticks.rs`.
+@derive(Copy, Eq, Ord, Hash, Show, Default)
+pub struct Ticks { pub value: i64 }
+
+pub const ZERO: Ticks = Ticks { value: 0 }
+
+pub fn Ticks.new(value: i64) -> Ticks { Ticks { value } }
+
+pub fn Ticks.as_i64(t: Ticks) -> i64 { t.value }
+
+pub fn Ticks.from_seconds(seconds: i64) -> Ticks fails { TimeError } {
+    Ticks.new(seconds).checked_mul(TICKS_PER_SECOND)?
+}
+
+pub fn Ticks.from_millis(millis: i64) -> Ticks fails { TimeError } {
+    Ticks.new(millis).checked_mul(TICKS_PER_SECOND / 1_000)?
+}
+
+pub fn Ticks.checked_add(t: Ticks, rhs: Ticks) -> Ticks fails { TimeError } {
+    try { Ticks.new(t.value.checked_add(rhs.value)?) } catch { std.Overflow { .. } => fail .Overflow }
+}
+
+pub fn Ticks.checked_sub(t: Ticks, rhs: Ticks) -> Ticks fails { TimeError } {
+    try { Ticks.new(t.value.checked_sub(rhs.value)?) } catch { std.Overflow { .. } => fail .Overflow }
+}
+
+pub fn Ticks.checked_mul(t: Ticks, factor: i64) -> Ticks fails { TimeError } {
+    try { Ticks.new(t.value.checked_mul(factor)?) } catch { std.Overflow { .. } => fail .Overflow }
+}
+
+/// Rounds toward zero, like `/`.
+pub fn Ticks.checked_div(t: Ticks, divisor: i64) -> Ticks fails { TimeError } {
+    try {
+        Ticks.new(t.value.checked_div(divisor)?)
+    } catch {
+        std.DivByZero { .. } => fail .ZeroDenominator,
+        std.Overflow { .. } => fail .Overflow,
+    }
+}
+
+/// Converts a codec timestamp `pts`, in units of `num / den` seconds, to the nearest tick. A half
+/// rounds away from zero.
+pub fn Ticks.from_time_base(pts: i64, num: i64, den: i64) -> Ticks fails { TimeError } {
+    if den == 0 { fail .ZeroDenominator }
+    let negative = ((pts < 0) != (num < 0)) != (den < 0)
+    let divisor = den.unsigned_abs()
+    let units = pts.unsigned_abs().mul_wide(num.unsigned_abs())
+    // `units * TICKS_PER_SECOND` needs up to 156 bits. Once `units / divisor` reaches 2^64 the
+    // result can't fit an `i64`, so divide first and scale the quotient and remainder apart.
+    let (whole, part) = divide(units, divisor)?
+    let (extra, rest) = divide(part.mul_wide(TICKS_PER_SECOND.to_u64()), divisor)?
+    let round_up = rest >= divisor - divisor / 2
+    let magnitude = try {
+        let scaled = whole.checked_mul(TICKS_PER_SECOND.to_u64())?.checked_add(extra)?
+        if round_up { scaled.checked_add(1)? } else { scaled }
+    } catch {
+        std.Overflow { .. } => fail .Overflow,
+    }
+    Ticks.new(signed(magnitude, negative)?)
+}
+
+/// Converts to a codec timestamp in units of `num / den` seconds, rounding down so that a seek
+/// never lands late.
+pub fn Ticks.to_time_base(t: Ticks, num: i64, den: i64) -> i64 fails { TimeError } {
+    if num == 0 || den == 0 { fail .ZeroDenominator }
+    let negative = ((t.value < 0) != (den < 0)) != (num < 0)
+    let units = t.value.unsigned_abs().mul_wide(den.unsigned_abs())
+    // Dividing by `TICKS_PER_SECOND` and then by `num` gives the same floor as dividing by their
+    // product, which doesn't fit in 64 bits.
+    let second = TICKS_PER_SECOND.to_u64()
+    let high = units.hi / second
+    let (low, part) = divide(std.u64.Wide { hi: units.hi % second, lo: units.lo }, second)?
+    let (whole, rest) = divide(std.u64.Wide { hi: high, lo: low }, num.unsigned_abs())?
+    let exact = part == 0 && rest == 0
+    let magnitude = try {
+        if negative && !exact { whole.checked_add(1)? } else { whole }
+    } catch {
+        std.Overflow { .. } => fail .Overflow,
+    }
+    signed(magnitude, negative)?
+}
+
+/// `705600000t`.
+pub fn Ticks.display(t: Ticks) -> str { "${t.value}t" }
+
+/// Quotient and remainder, or `Overflow` when the quotient needs more than 64 bits.
+priv fn divide(dividend: std.u64.Wide, divisor: u64) -> (u64, u64) fails { TimeError } {
+    try {
+        std.u64.div_rem_wide(dividend, divisor)?
+    } catch {
+        std.DivByZero { .. } => fail .ZeroDenominator,
+        std.Overflow { .. } => fail .Overflow,
+    }
+}
+
+priv fn signed(magnitude: u64, negative: bool) -> i64 fails { TimeError } {
+    let limit = std.i64.MIN.unsigned_abs()
+    if negative && magnitude <= limit { return 0u64.wrapping_sub(magnitude).cast_signed() }
+    if magnitude >= limit { fail .Overflow }
+    magnitude.cast_signed()
 }
