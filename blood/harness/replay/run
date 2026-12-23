@@ -1,11 +1,10 @@
 #!/usr/bin/env bash
 # Runs Rust's frozen daemon (crates/zondad/tests/) or CLI (crates/zonda/tests/)
-# integration tests against any external `zondad` or `zonda` binary.
+# integration tests against any external `zondad` or `zonda` binary. No Rust daemon or CLI is built.
 #
 # Usage:
 #   blood/harness/replay/run daemon [--left-out] PROGRAM [TEST-FILE..] [-- EXTRA-ARGS..]
 #   blood/harness/replay/run cli    [--left-out] PROGRAM [TEST-FILE..] [-- EXTRA-ARGS..]
-#   blood/harness/replay/run build-rust
 #
 # Exit codes:
 #   0  all executed tests passed
@@ -31,9 +30,10 @@ timeout_secs=${ZONDA_REPLAY_TIMEOUT:-300}
 # The 2 files in crates/zonda/tests/ that inspect the Rust repo instead of running `zonda`.
 CLI_NON_BINARY_TESTS="acceptance_ci_workflow acceptance_workspace_architecture"
 
-# The 14 daemon test files adapted under --left-out (11 patched directly + 3 including chat_support).
+# The 15 daemon test files adapted under --left-out (12 patched directly + 3 including chat_support).
 LEFT_OUT_ADAPTED_TESTS=(
     acceptance_ai_native_mcp_e2e
+    acceptance_campaign_pack_e2e
     acceptance_chat_live_snapshot
     acceptance_chat_step_order_persistence
     acceptance_chat_turn_recovery
@@ -51,6 +51,7 @@ LEFT_OUT_ADAPTED_TESTS=(
 # Those of them that replay-adapt.patch changes themselves.
 LEFT_OUT_PATCHED_TESTS=(
     acceptance_ai_native_mcp_e2e
+    acceptance_campaign_pack_e2e
     acceptance_chat_step_order_persistence
     acceptance_export_jobs_ws
     acceptance_mcp_create_brand_kit
@@ -69,6 +70,9 @@ LEFT_OUT_ADAPTED_CLI_TESTS=(
     acceptance_text_export_cli
 )
 
+# The daemon test file that also runs `zonda`.
+DAEMON_TEST_WITH_CLI="acceptance_campaign_pack_e2e"
+
 FLAKY_DAEMON_FILE="daemon_edge_cases"
 FLAKY_DAEMON_TEST="mirror_applies_all_diff_op_variants_identically_to_server_snapshot"
 
@@ -77,7 +81,6 @@ usage() {
 Usage:
   blood/harness/replay/run daemon [--left-out] PROGRAM [TEST-FILE..] [-- EXTRA-ARGS..]
   blood/harness/replay/run cli    [--left-out] PROGRAM [TEST-FILE..] [-- EXTRA-ARGS..]
-  blood/harness/replay/run build-rust
 
 Environment:
   ZONDA_REPLAY_SCRATCH       Scratch and staged workspace dir (default: ~/.cache/zonda/replay)
@@ -85,12 +88,21 @@ Environment:
   ZONDA_REPLAY_JOBS          Cargo build parallelism (default: 8)
   ZONDA_REPLAY_TEST_THREADS  Rust test harness threads per file (default: 6)
   ZONDA_REPLAY_TIMEOUT       Per-test-file timeout in seconds (default: 300)
+  ZONDA_CLI_BIN              The `zonda` that `run daemon` uses (default: the one beside PROGRAM)
+  ZONDA_DAEMON_BIN           The `zondad` that `run cli` uses (default: the one beside PROGRAM)
 EOF
 }
 
 die() {
     echo "replay error: $*" >&2
     exit 2
+}
+
+# Prints the absolute path of program $2, which the messages call $1.
+executable() {
+    [ -e "$2" ] || die "$1 does not exist: $2"
+    [ -x "$2" ] && [ ! -d "$2" ] || die "$1 is not an executable file: $2"
+    printf '%s/%s\n' "$(cd "$(dirname "$2")" && pwd)" "$(basename "$2")"
 }
 
 is_in_list() {
@@ -141,7 +153,7 @@ check_lockfile() {
     packages() { awk '/^name = /{n=$3} /^version = /{print n, $3}' "$1" | sort -u; }
     local extra
     extra=$(comm -23 <(packages "$here/Cargo.lock") <(packages "$repo_root/Cargo.lock") \
-        | grep -Ev '^"(zondad-real|zonda-rust|zonda-mock-acp-left-out)" ' || true)
+        | grep -Ev '^"(zondad-real|zonda-mock-acp-left-out)" ' || true)
     if [ -n "$extra" ]; then
         die "replay/Cargo.lock differs from frozen Cargo.lock: $extra"
     fi
@@ -160,7 +172,6 @@ stage_workspace() {
         ensure_symlink "$repo_root/crates/$crate" "$ws/crates/$crate"
     done
     ensure_symlink "$repo_root/crates/zondad/src" "$ws/crates/zondad-real-src"
-    ensure_symlink "$repo_root/crates/zonda/src" "$ws/crates/zonda-real-src"
 
     sync_file "$here/rust-toolchain.toml" "$ws/rust-toolchain.toml"
     sync_file "$here/Cargo.lock" "$ws/Cargo.lock"
@@ -168,14 +179,9 @@ stage_workspace() {
     # Workspace Cargo.toml (rewriting ../../../crates/ -> crates/ inside scratch ws).
     sed 's|\.\./\.\./\.\./crates/|crates/|g' "$here/Cargo.toml" | sync_text "$ws/Cargo.toml"
 
-    # zondad-real (library + zondad-rust binary).
+    # zondad-real (the frozen library, for its client and types).
     sed 's|\.\./\.\./\.\./\.\./\.\./crates/zondad/src/lib\.rs|../zondad-real-src/lib.rs|g' \
         "$here/crates/zondad-real/Cargo.toml" | sync_text "$ws/crates/zondad-real/Cargo.toml"
-    sync_file "$here/crates/zondad-real/src/main.rs" "$ws/crates/zondad-real/src/main.rs"
-
-    # zonda-rust (real Rust CLI binary).
-    sed 's|\.\./\.\./\.\./\.\./\.\./crates/zonda/src/main\.rs|../zonda-real-src/main.rs|g' \
-        "$here/crates/zonda-rust/Cargo.toml" | sync_text "$ws/crates/zonda-rust/Cargo.toml"
 
     # zondad shim crate + explicit [[test]] entries for --left-out adapted copies.
     {
@@ -362,7 +368,7 @@ while [ $# -gt 0 ]; do
             parsing_extra=1
             shift
             ;;
-        daemon|cli|build-rust)
+        daemon|cli)
             if [ -z "$mode" ]; then
                 mode=$1
             elif [ -z "$program" ]; then
@@ -377,9 +383,7 @@ while [ $# -gt 0 ]; do
             ;;
         *)
             if [ -z "$mode" ]; then
-                die "expected mode (daemon, cli, or build-rust), got: $1"
-            elif [ "$mode" = "build-rust" ]; then
-                die "build-rust takes no positional arguments"
+                die "expected mode (daemon or cli), got: $1"
             elif [ -z "$program" ]; then
                 program=$1
             else
@@ -395,19 +399,11 @@ if [ -z "$mode" ]; then
     exit 2
 fi
 
-if [ "$mode" != "build-rust" ]; then
-    if [ -z "$program" ]; then
-        usage
-        die "missing PROGRAM argument for mode '$mode'"
-    fi
-    if [ ! -e "$program" ]; then
-        die "PROGRAM does not exist: $program"
-    fi
-    if [ ! -x "$program" ] || [ -d "$program" ]; then
-        die "PROGRAM is not an executable file: $program"
-    fi
-    program=$(cd "$(dirname "$program")" && printf '%s/%s' "$(pwd)" "$(basename "$program")")
+if [ -z "$program" ]; then
+    usage
+    die "missing PROGRAM argument for mode '$mode'"
 fi
+program=$(executable PROGRAM "$program")
 
 mkdir -p "$scratch" "$target_dir"
 export CARGO_TARGET_DIR="$target_dir"
@@ -419,15 +415,6 @@ check_lockfile
 stage_workspace
 
 ws=$scratch/ws
-
-if [ "$mode" = "build-rust" ]; then
-    cargo build --manifest-path "$ws/Cargo.toml" --locked -j "$jobs" \
-        -p zondad-real --bin zondad-rust \
-        -p zonda-rust --bin zonda-rust
-    echo "zondad-rust: $target_dir/debug/zondad-rust"
-    echo "zonda-rust:  $target_dir/debug/zonda-rust"
-    exit 0
-fi
 
 # Resolve requested test files.
 test_files=()
@@ -466,6 +453,17 @@ else
             test_files+=("$name")
         done
     fi
+fi
+
+# The other program that the tests need. It is one under test as well, never one of Rust's.
+daemon_program=$program
+cli_program=$program
+if [ "$mode" = "cli" ]; then
+    daemon_program=$(executable "the zondad for run cli (set ZONDA_DAEMON_BIN)" \
+        "${ZONDA_DAEMON_BIN:-$(dirname "$program")/zondad}")
+elif is_in_list "$DAEMON_TEST_WITH_CLI" "${test_files[@]}"; then
+    cli_program=$(executable "the zonda for $DAEMON_TEST_WITH_CLI (set ZONDA_CLI_BIN)" \
+        "${ZONDA_CLI_BIN:-$(dirname "$program")/zonda}")
 fi
 
 if [ $left_out -eq 1 ]; then
@@ -514,8 +512,8 @@ if [ "$mode" = "daemon" ]; then
         -p zonda-acp --bin zonda-mock-acp \
         -p zonda-plugin --bin zonda-mock-whisper
 
-    # Build shim binaries + real Rust zonda CLI (used by acceptance_campaign_pack_e2e) + adapted mock ACP if --left-out.
-    bin_args=(-p zondad --bin zondad -p zonda --bin zonda -p zonda-rust --bin zonda-rust)
+    # Build shim binaries + adapted mock ACP if --left-out.
+    bin_args=(-p zondad --bin zondad -p zonda --bin zonda)
     if [ $left_out -eq 1 ]; then
         bin_args+=(-p zonda-mock-acp-left-out --bin zonda-mock-acp-left-out)
     fi
@@ -533,10 +531,8 @@ if [ "$mode" = "daemon" ]; then
     run_cargo_json cargo test --manifest-path "$ws/Cargo.toml" --locked --no-run -j "$jobs" \
         -p zondad "${cargo_test_args[@]}"
 else
-    # Build CLI shim + zondad-rust fallback daemon + requested CLI test binaries.
-    run_cargo_json cargo build --manifest-path "$ws/Cargo.toml" --locked -j "$jobs" \
-        -p zonda --bin zonda \
-        -p zondad-real --bin zondad-rust
+    # Build CLI shim + requested CLI test binaries.
+    run_cargo_json cargo build --manifest-path "$ws/Cargo.toml" --locked -j "$jobs" -p zonda --bin zonda
 
     cargo_test_args=()
     for name in "${test_files[@]}"; do
@@ -612,27 +608,15 @@ unset XDG_RUNTIME_DIR
 export XDG_CONFIG_HOME="$run_tmp/xdg-config"
 unset ZT_LOOPBACK
 
+export ZT_DAEMON="$daemon_program"
+export ZONDA_DAEMON_BIN="$daemon_program"
+export ZT_ZONDA="$cli_program"
 if [ "$mode" = "daemon" ]; then
-    export ZT_DAEMON="$program"
-    export ZONDA_DAEMON_BIN="$program"
-    export ZT_ZONDA="$target_dir/debug/zonda-rust"
     export ZONDA_MOCK_WHISPER_BIN="$target_dir/debug/zonda-mock-whisper"
     if [ $left_out -eq 1 ]; then
         export ZONDA_MOCK_ACP_BIN="$target_dir/debug/zonda-mock-acp-left-out"
     else
         export ZONDA_MOCK_ACP_BIN="$target_dir/debug/zonda-mock-acp"
-    fi
-else
-    export ZT_ZONDA="$program"
-    prog_dir=$(dirname "$program")
-    shim_zondad="$target_dir/debug/zondad"
-    if [ -n "${ZONDA_DAEMON_BIN:-}" ]; then
-        export ZT_DAEMON="$ZONDA_DAEMON_BIN"
-    elif [ -x "$prog_dir/zondad" ] && [ "$prog_dir/zondad" != "$shim_zondad" ]; then
-        export ZT_DAEMON="$prog_dir/zondad"
-    else
-        export ZONDA_DAEMON_BIN="$target_dir/debug/zondad-rust"
-        export ZT_DAEMON="$target_dir/debug/zondad-rust"
     fi
 fi
 
