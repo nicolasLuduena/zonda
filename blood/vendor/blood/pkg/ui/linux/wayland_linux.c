@@ -397,10 +397,16 @@ static void kbd_enter(void *d, struct wl_keyboard *k, uint32_t ser, struct wl_su
     wl_clip_set_serial(s, ser);
     set_focus(s, true);
 }
+// The pointer may stay over the surface after the keyboard stops reporting modifiers.
+static void reset_keyboard_state(LinuxShell *s) {
+    s->rep_active = false;
+    if (s->xkb_st) xkb_state_update_mask(s->xkb_st, 0, 0, 0, 0, 0, 0);
+}
 static void kbd_leave(void *d, struct wl_keyboard *k, uint32_t ser, struct wl_surface *sf) {
     (void)k; (void)ser; (void)sf;
-    ((LinuxShell *)d)->rep_active = false;
-    set_focus((LinuxShell *)d, false);
+    LinuxShell *s = d;
+    reset_keyboard_state(s);
+    set_focus(s, false);
 }
 static void kbd_key(void *d, struct wl_keyboard *k, uint32_t ser, uint32_t t, uint32_t key, uint32_t state) {
     (void)k; (void)t;
@@ -490,14 +496,20 @@ static void ptr_motion(void *d, struct wl_pointer *p, uint32_t t, wl_fixed_t x, 
     double us = (double)ui_scale_of(s);
     s->ptr_x = wl_fixed_to_double(x) / us;
     s->ptr_y = wl_fixed_to_double(y) / us;
-    push_point(s, EV_MOVE, s->ptr_x, s->ptr_y);
+    push_point(s, EV_MOVE, xkb_mods(s->xkb_st), s->ptr_x, s->ptr_y);
 }
 // A press and a release carry the point they happened at, so the host can tell a click from a drag.
 static void ptr_button(void *d, struct wl_pointer *p, uint32_t ser, uint32_t t, uint32_t button, uint32_t state) {
     (void)p; (void)t;
     LinuxShell *s = d;
     if (state == WL_POINTER_BUTTON_STATE_PRESSED) wl_clip_set_serial(s, ser);
-    if (button == 0x110u) push_point(s, state == WL_POINTER_BUTTON_STATE_PRESSED ? EV_DOWN : EV_UP, s->ptr_x, s->ptr_y);
+    uint32_t btn_bits = 0u;
+    if (button == 0x110u) btn_bits = LINUX_BUTTON_LEFT;
+    else if (button == 0x111u) btn_bits = LINUX_BUTTON_RIGHT;
+    else if (button == 0x112u) btn_bits = LINUX_BUTTON_MIDDLE;
+    else return;
+    uint32_t kind = state == WL_POINTER_BUTTON_STATE_PRESSED ? EV_DOWN : EV_UP;
+    push_point(s, kind, xkb_mods(s->xkb_st) | btn_bits, s->ptr_x, s->ptr_y);
 }
 // Wayland scrolls down by positive points; the Mac's deltas run the other way, a wheel notch at 24.
 static void ptr_axis(void *d, struct wl_pointer *p, uint32_t t, uint32_t axis, wl_fixed_t v) {
@@ -505,7 +517,7 @@ static void ptr_axis(void *d, struct wl_pointer *p, uint32_t t, uint32_t axis, w
     LinuxShell *s = d;
     if (axis != WL_POINTER_AXIS_VERTICAL_SCROLL) return;
     double dy = -wl_fixed_to_double(v) * (s->axis_fine ? 1.0 : 2.4);
-    ui_linux_push(s, (HostEvent){ .kind = EV_SCROLL, .b = clamp_fp16(dy), .t_ns = mono_ns() });
+    ui_linux_push(s, (HostEvent){ .kind = EV_SCROLL, .mods = xkb_mods(s->xkb_st), .b = clamp_fp16(dy), .t_ns = mono_ns() });
 }
 static void ptr_frame(void *d, struct wl_pointer *p) { (void)d; (void)p; }
 static void ptr_source(void *d, struct wl_pointer *p, uint32_t source) {
@@ -524,7 +536,7 @@ static void release_wl_keyboard(LinuxShell *s) {
     if (s->wl_seat_ver >= 3u) wl_keyboard_release(s->wl_kbd);
     else wl_keyboard_destroy(s->wl_kbd);
     s->wl_kbd = NULL;
-    s->rep_active = false;
+    reset_keyboard_state(s);
 }
 
 static void release_wl_pointer(LinuxShell *s) {
