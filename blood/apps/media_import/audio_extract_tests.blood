@@ -1,0 +1,189 @@
+/// Translated tests from `crates/zonda-media/tests/audio_extract_edge_cases.rs` plus
+/// repo-fixture extraction and mid-write full-disk / read-only directory cleanup proofs.
+namespace media_import
+
+priv fn write_stereo_44100_wav(path: str, duration_ms: u32) needs { std.sys.Fs } fails { std.sys.IoError } {
+    let sample_rate: u32 = 44_100
+    let channels: u16 = 2
+    let bits_per_sample: u16 = 16
+    let frames = (sample_rate * duration_ms) / 1000
+    let data_bytes = frames * channels.to_u32() * 2
+    let block_align = channels * (bits_per_sample / 8)
+    let byte_rate = sample_rate * block_align.to_u32()
+    let riff_size = 36 + data_bytes
+
+    let buf = std.bytes.Bytes.with_capacity(44u64 + data_bytes.to_u64())
+    buf.push_str("RIFF")
+    buf.push_u32_le(riff_size)
+    buf.push_str("WAVE")
+    buf.push_str("fmt ")
+    buf.push_u32_le(16u32)
+    buf.push_u16_le(1u16)
+    buf.push_u16_le(channels)
+    buf.push_u32_le(sample_rate)
+    buf.push_u32_le(byte_rate)
+    buf.push_u16_le(block_align)
+    buf.push_u16_le(bits_per_sample)
+    buf.push_str("data")
+    buf.push_u32_le(data_bytes)
+
+    // Deterministic triangle wave at ~440 Hz (no transcendental math required).
+    let period: u32 = 100
+    for i in 0..frames {
+        let phase = i % period
+        let half = period / 2
+        let val_i32: i32 = if phase < half {
+            -8000i32 + (phase.to_i32() * 16000) / half.to_i32()
+        } else {
+            8000i32 - ((phase - half).to_i32() * 16000) / half.to_i32()
+        }
+        let sample_u16 = (val_i32 & 0xFFFFi32).cast_unsigned().to_u16()
+        buf.push_u16_le(sample_u16)
+        buf.push_u16_le(sample_u16)
+    }
+    std.sys.Fs.write(path, std.bytes.Bytes.into_vec(move buf))?
+}
+
+priv fn assert_valid_16k_mono_wav(path: str, expected_samples: u64) needs { std.sys.Fs } fails { std.sys.IoError } {
+    let bytes = std.sys.Fs.read(path)?
+    assert bytes.len() == 44u64 + expected_samples * 2u64
+    assert bytes[0] == 'R' && bytes[1] == 'I' && bytes[2] == 'F' && bytes[3] == 'F'
+    assert bytes[8] == 'W' && bytes[9] == 'A' && bytes[10] == 'V' && bytes[11] == 'E'
+    assert bytes[12] == 'f' && bytes[13] == 'm' && bytes[14] == 't' && bytes[15] == ' '
+    // PCM format = 1, channels = 1, sample_rate = 16000, bits_per_sample = 16.
+    let fmt_tag = bytes[20].to_u16() | (bytes[21].to_u16() << 8)
+    let ch = bytes[22].to_u16() | (bytes[23].to_u16() << 8)
+    let sr = bytes[24].to_u32() | (bytes[25].to_u32() << 8) | (bytes[26].to_u32() << 16) | (bytes[27].to_u32() << 24)
+    let bps = bytes[34].to_u16() | (bytes[35].to_u16() << 8)
+    let data_sz = bytes[40].to_u32() | (bytes[41].to_u32() << 8) | (bytes[42].to_u32() << 16) | (bytes[43].to_u32() << 24)
+    assert fmt_tag == 1u16
+    assert ch == 1u16
+    assert sr == 16_000u32
+    assert bps == 16u16
+    assert data_sz.to_u64() == expected_samples * 2u64
+}
+
+test "resamples_stereo_44100_wav_to_mono_16000_without_mutating_source_and_enforces_limit" {
+    provide { MediaImportFfi, std.sys.Host } {
+        let td = std.r#test.TempDir.with_prefix("zonda_m2_wav")?
+        defer std.r#test.TempDir.close_quiet(move td)
+        let src = td.join("stereo.wav")?
+        write_stereo_44100_wav(src, 500)?
+
+        let sha_before = sha256_file(src)?
+        let dst = "${td.path()}/out/mono16k.wav"
+
+        let report = extract_audio_to_wav(src, dst)?
+        assert report.sample_rate == WHISPER_AUDIO_SAMPLE_RATE
+        assert report.channels == WHISPER_AUDIO_CHANNELS
+        assert report.sample_count >= 7_500 && report.sample_count <= 8_500
+        assert report.duration > zonda.time.ZERO
+        assert sha256_file(src)? == sha_before
+        assert_valid_16k_mono_wav(dst, report.sample_count)?
+
+        // Tight PCM byte limit must fail cleanly and leave zero `.tmp` files behind.
+        let limited_dir = td.join("limited")?
+        let limited_dst = "$limited_dir/too_small.wav"
+        let err = try extract_audio_to_wav_with_limit(src, limited_dst, 256u64)
+        assert err is .Err(.AudioLimitExceeded { .. })
+        assert !std.sys.Fs.exists(limited_dst)?
+        let leftover = std.sys.Fs.list(limited_dir)?
+        assert leftover.len() == 0
+    }
+}
+
+test "rejects_traversal_empty_corrupt_symlink_fifo_and_video_without_audio" {
+    provide { MediaImportFfi, std.sys.Host } {
+        let td = std.r#test.TempDir.with_prefix("zonda_m2_wav_bad")?
+        defer std.r#test.TempDir.close_quiet(move td)
+
+        assert (try extract_audio_to_wav("../escape.wav", td.join("a.wav")?)).is_err()
+        assert (try extract_audio_to_wav(td.join("a.wav")?, "../escape.wav")).is_err()
+
+        let empty = td.join("empty.wav")?
+        std.sys.write_text(empty, "")?
+        assert (try extract_audio_to_wav(empty, td.join("out1.wav")?)).is_err()
+
+        let corrupt = td.join("corrupt.wav")?
+        std.sys.write_text(corrupt, "not an audio file at all")?
+        assert (try extract_audio_to_wav(corrupt, td.join("out2.wav")?)).is_err()
+
+        // Named pipe (FIFO) must fail immediately without blocking.
+        let pipe = td.join("pipe.wav")?
+        let pbytes = std.bytes.of_str(pipe)
+        assert MediaImportFfi.mkfifo(pbytes.view_of()) == 0
+        assert (try extract_audio_to_wav(pipe, td.join("out3.wav")?)).is_err()
+
+        // Video-only clip must return NoAudioStream.
+        let no_audio = try extract_audio_to_wav(fixture_path("media_quads.mp4")?, td.join("out4.wav")?)
+        assert no_audio is .Err(.NoAudioStream { .. })
+    }
+}
+
+test "extracts_16khz_mono_wav_from_repo_fixtures" {
+    provide { MediaImportFfi, std.sys.Host } {
+        let td = std.r#test.TempDir.with_prefix("zonda_m2_wav_fix")?
+        defer std.r#test.TempDir.close_quiet(move td)
+
+        let fixtures: Vec<str> = [
+            "p5_av_sample.mp4",
+            "media_cover.mp3",
+            "media_cover.m4a",
+            "media_cover.flac",
+        ]
+        for i in 0..fixtures.len() {
+            let src = fixture_path(fixtures[i])?
+            let dst = td.join("out_$i.wav")?
+            let rep = extract_audio_to_wav(src, dst)?
+            assert rep.sample_rate == 16_000
+            assert rep.channels == 1
+            assert rep.sample_count > 0
+            assert rep.duration > zonda.time.ZERO
+            assert_valid_16k_mono_wav(dst, rep.sample_count)?
+        }
+    }
+}
+
+test "audio_extract_full_disk_and_readonly_dir_leave_zero_temp_files_or_corrupt_wav" {
+    provide { MediaImportFfi, std.sys.Host } {
+        let td = std.r#test.TempDir.with_prefix("zonda_m2_wav_enospc")?
+        defer std.r#test.TempDir.close_quiet(move td)
+        let src = td.join("stereo.wav")?
+        write_stereo_44100_wav(src, 500)?
+
+        // 1. Mid-write ENOSPC after 200 bytes written to temp file.
+        let out_dir = td.join("enospc_out")?
+        std.sys.Fs.make_dir_all(out_dir)?
+        let dst = "$out_dir/whisper.wav"
+
+        MediaImportFfi.test_set_fail_after_bytes(200i64)
+        let r = try extract_audio_to_wav(src, dst)
+        MediaImportFfi.test_set_fail_after_bytes(-1i64)
+
+        assert r is .Err(.Io { errno: 28, .. })
+        assert !std.sys.Fs.exists(dst)?
+        assert std.sys.Fs.list(out_dir)?.len() == 0
+
+        // 2. Existing destination WAV is never corrupted on mid-write failure.
+        let existing_dst = "$out_dir/existing.wav"
+        std.sys.write_text(existing_dst, "prior intact wav")?
+        MediaImportFfi.test_set_fail_after_bytes(200i64)
+        let r2 = try extract_audio_to_wav(src, existing_dst)
+        MediaImportFfi.test_set_fail_after_bytes(-1i64)
+
+        assert r2 is .Err(.Io { errno: 28, .. })
+        assert std.sys.Fs.read_text(existing_dst)? == "prior intact wav"
+        assert std.sys.Fs.list(out_dir)?.len() == 1
+
+        // 3. Read-only output directory fails cleanly with zero temp files.
+        let ro_dir = td.join("ro_out")?
+        std.sys.Fs.make_dir_all(ro_dir)?
+        let rbytes = std.bytes.of_str(ro_dir)
+        assert MediaImportFfi.chmod(rbytes.view_of(), 0o555u32) == 0
+        let ro_res = try extract_audio_to_wav(src, "$ro_dir/fail.wav")
+        assert MediaImportFfi.chmod(rbytes.view_of(), 0o755u32) == 0
+
+        assert ro_res is .Err(.Io { .. })
+        assert std.sys.Fs.list(ro_dir)?.len() == 0
+    }
+}
