@@ -531,8 +531,96 @@ pub fn SceneRenderer.cached_shape_pipeline_count(r: SceneRenderer) -> u64 {
     if r.has_gpu { r.gpu.shape_pipelines.len() } else { 0u64 }
 }
 
+pub fn SceneRenderer.cached_runtime_pipeline_count(r: SceneRenderer) -> u64 {
+    if r.has_gpu { r.effects_slot.cached_runtime_pipeline_count() } else { 0u64 }
+}
+
+pub fn SceneRenderer.runtime_pipeline_cached_for(
+    r: SceneRenderer,
+    shader_hash: str,
+    kind: ShaderKind,
+    format: u32,
+) -> bool {
+    r.has_gpu && r.effects_slot.runtime_pipeline_cached_for(shader_hash, kind, format)
+}
+
+pub fn SceneRenderer.prepare_frame_effects(
+    mut r: SceneRenderer,
+    queue: u64,
+    project_dir: str,
+    frame: EvaluatedFrame,
+) needs { Wgpu, Memory, WgpuCallbacks, text.TextFfi, std.Unsafe, std.sys.Fs, std.sys.Stdio } fails { RenderError } {
+    if !r.has_gpu { fail RenderError.DeviceNotInitialized }
+    r.gpu.check_alive(queue)?
+    r.text_slot.begin_prepare_frame(frame)?
+    let flags = PrepareFlags { keep_first_images: r.keep_first_images, skip_unimplemented: r.skip_unimplemented_slots }
+    r.effects_slot.prepare_frame_effects(mut r.gpu, mut r.text_slot, queue, project_dir, frame, flags)?
+}
+
 pub fn SceneRenderer.probe_buffer(r: SceneRenderer) -> u64 {
     if r.has_gpu { r.gpu.uniform_buffer } else { 0u64 }
+}
+
+pub fn SceneRenderer.cached_text_count(r: SceneRenderer) -> u64 {
+    if r.has_gpu { r.text_slot.cached_count() } else { 0u64 }
+}
+
+pub fn SceneRenderer.cached_text_bytes(r: SceneRenderer) -> u64 {
+    if r.has_gpu { r.text_slot.cached_bytes() } else { 0u64 }
+}
+
+pub fn SceneRenderer.set_project_fonts(
+    mut r: SceneRenderer,
+    fonts: text.ProjectFonts,
+    cache: text.FontCache,
+) -> bool needs { Wgpu, text.TextFfi } {
+    r.text_slot.set_project_fonts(fonts, cache)
+}
+
+pub fn SceneRenderer.load_project_fonts(
+    mut r: SceneRenderer,
+    project_dir: str,
+    project: zonda.doc.Project,
+) -> bool needs { Wgpu, text.TextFfi, std.sys.Fs } {
+    r.text_slot.load_project_fonts(project_dir, project)
+}
+
+pub fn SceneRenderer.close_text_engine(mut r: SceneRenderer) needs { text.TextFfi } {
+    r.text_slot.close_engine()
+}
+
+pub fn SceneRenderer.shape_text_layer(
+    mut r: SceneRenderer,
+    layer: EvaluatedTextLayer,
+) -> text.TextLayoutMetrics needs { text.TextFfi } fails { RenderError } {
+    r.text_slot.shape_text(layer)?
+}
+
+pub fn SceneRenderer.shape_caption_layer(
+    mut r: SceneRenderer,
+    layer: EvaluatedCaptionLayer,
+) -> text.TextLayoutMetrics needs { text.TextFfi } fails { RenderError } {
+    r.text_slot.shape_caption(layer)?
+}
+
+pub fn SceneRenderer.prepare_text_layers(
+    mut r: SceneRenderer,
+    queue: u64,
+    scene: EvaluatedScene,
+) needs { Wgpu, Memory, WgpuCallbacks, text.TextFfi, std.Unsafe } fails { RenderError } {
+    if !r.has_gpu { fail RenderError.DeviceNotInitialized }
+    r.gpu.check_alive(queue)?
+    r.text_slot.prepare_layers(mut r.gpu, queue, scene.layers)?
+}
+
+pub fn SceneRenderer.prepare_frame_text_layers(
+    mut r: SceneRenderer,
+    queue: u64,
+    frame: EvaluatedFrame,
+) needs { Wgpu, Memory, WgpuCallbacks, text.TextFfi, std.Unsafe } fails { RenderError } {
+    if !r.has_gpu { fail RenderError.DeviceNotInitialized }
+    r.gpu.check_alive(queue)?
+    r.text_slot.prepare_layers(mut r.gpu, queue, frame.layers)?
 }
 
 pub fn SceneRenderer.image_texture_handle(r: SceneRenderer, media_id: str) -> Option<u64> {
@@ -866,7 +954,7 @@ pub fn SceneRenderer.prepare_frame_images_from_project(
     queue: u64,
     project_dir: str,
     frame: EvaluatedFrame,
-) needs { Wgpu, Memory, WgpuCallbacks, std.Unsafe, std.sys.Fs, std.sys.Stdio } fails { RenderError } {
+) needs { Wgpu, Memory, WgpuCallbacks, text.TextFfi, std.Unsafe, std.sys.Fs, std.sys.Stdio } fails { RenderError } {
     if !r.has_gpu { fail RenderError.DeviceNotInitialized }
     r.gpu.check_alive(queue)?
     let keep_first = r.keep_first_images
@@ -879,8 +967,12 @@ pub fn SceneRenderer.prepare_frame_images_from_project(
             .Video(_) => {},
             .Audio(_) => {},
             .Shape(sh) => sh.validate()?,
-            .Text(tx) => r.text_slot.prepare_text(mut r.gpu, queue, project_dir, tx, skip)?,
-            .Caption(cp) => r.text_slot.prepare_caption(mut r.gpu, queue, project_dir, cp, skip)?,
+            .Text(tx) => if !r.effects_slot.has_test_label(tx.layer_id) {
+                r.text_slot.prepare_text(mut r.gpu, queue, project_dir, tx, skip)?
+            },
+            .Caption(cp) => if !r.effects_slot.has_test_label(cp.track_id) {
+                r.text_slot.prepare_caption(mut r.gpu, queue, project_dir, cp, skip)?
+            },
             .Filtered(_) => {},
             .Transition(_) => {},
         }
@@ -894,7 +986,7 @@ pub fn SceneRenderer.prepare_scene_from_project(
     queue: u64,
     project_dir: str,
     scene: EvaluatedScene,
-) needs { Wgpu, Memory, WgpuCallbacks, std.Unsafe, std.sys.Fs, std.sys.Stdio } fails { RenderError } {
+) needs { Wgpu, Memory, WgpuCallbacks, text.TextFfi, std.Unsafe, std.sys.Fs, std.sys.Stdio } fails { RenderError } {
     let frame = EvaluatedFrame.from_scene(scene)
     r.prepare_frame_images_from_project(queue, project_dir, frame)?
 }
@@ -1078,8 +1170,16 @@ pub fn SceneRenderer.render_frame_into_pass_with_guides(
                 Wgpu.draw(pass, 6u32, 1u32, 0u32, 0u32)
             },
             // R3 slot: canvas text & animated captions
-            .Text(tx) => r.text_slot.draw_text(mut r.gpu, queue, pass, rgba_pipeline, tx, frame.canvas_width, frame.canvas_height, params, slot_opacity, srgb_flag, skip)?,
-            .Caption(cp) => r.text_slot.draw_caption(mut r.gpu, queue, pass, rgba_pipeline, cp, frame.canvas_width, frame.canvas_height, params, slot_opacity, srgb_flag, skip)?,
+            .Text(tx) => if r.effects_slot.has_test_label(tx.layer_id) {
+                r.effects_slot.draw_test_label(mut r.gpu, queue, pass, rgba_pipeline, tx.layer_id, tx.transform, tx.opacity, frame.canvas_width, frame.canvas_height, params, slot_opacity, srgb_flag)?
+            } else {
+                r.text_slot.draw_text(mut r.gpu, queue, pass, rgba_pipeline, tx, frame.canvas_width, frame.canvas_height, params, slot_opacity, srgb_flag, skip)?
+            },
+            .Caption(cp) => if r.effects_slot.has_test_label(cp.track_id) {
+                r.effects_slot.draw_test_label(mut r.gpu, queue, pass, rgba_pipeline, cp.track_id, cp.transform, cp.opacity, frame.canvas_width, frame.canvas_height, params, slot_opacity, srgb_flag)?
+            } else {
+                r.text_slot.draw_caption(mut r.gpu, queue, pass, rgba_pipeline, cp, frame.canvas_width, frame.canvas_height, params, slot_opacity, srgb_flag, skip)?
+            },
             // R5 slot: built-in shader filters & clip-to-clip transitions
             .Filtered(fl) => r.effects_slot.draw_filtered(mut r.gpu, queue, pass, layer_idx, fl, frame, params, slot_opacity, srgb_flag, skip)?,
             .Transition(tr) => r.effects_slot.draw_transition(mut r.gpu, queue, pass, layer_idx, tr, frame, params, slot_opacity, srgb_flag, skip)?,
@@ -1106,7 +1206,7 @@ pub fn SceneRenderer.render_frame_to_target(
     frame: EvaluatedFrame,
     params: ViewportDrawParams,
     guides: Option<GuideOverlayConfig>,
-) needs { Wgpu, Memory, WgpuCallbacks, std.Unsafe, std.sys.Fs, std.sys.Stdio } fails { RenderError } {
+) needs { Wgpu, Memory, WgpuCallbacks, text.TextFfi, std.Unsafe, std.sys.Fs, std.sys.Stdio } fails { RenderError } {
     if !r.has_gpu { fail RenderError.DeviceNotInitialized }
     if target.texture == 0u64 || target.view == 0u64 {
         fail RenderError.InvalidField { field: "target", reason: "render target is closed or uninitialized" }
@@ -1164,7 +1264,7 @@ pub fn SceneRenderer.render_scene_to_target(
     scene: EvaluatedScene,
     params: ViewportDrawParams,
     guides: Option<GuideOverlayConfig>,
-) needs { Wgpu, Memory, WgpuCallbacks, std.Unsafe, std.sys.Fs, std.sys.Stdio } fails { RenderError } {
+) needs { Wgpu, Memory, WgpuCallbacks, text.TextFfi, std.Unsafe, std.sys.Fs, std.sys.Stdio } fails { RenderError } {
     let frame = EvaluatedFrame.from_scene(scene)
     r.render_frame_to_target(queue, target, project_dir, frame, params, guides)?
 }

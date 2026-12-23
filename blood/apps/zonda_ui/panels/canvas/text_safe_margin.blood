@@ -1,0 +1,654 @@
+/// Dynamic scaling text safe-margin & overflow warning overlays, bidirectional viewport
+/// coordinate transform, and variable-binding-aware text measurement/overflow detection.
+/// Ported from `crates/zonda-ui/src/canvas_transform.rs` and `crates/zonda-ui/src/inspector_view.rs`.
+namespace zonda_ui.panels.canvas
+
+/// Stable element key prefix for dynamic scaling text safe-margin frames.
+pub const TEXT_SAFE_MARGIN_FRAME_KEY_PREFIX: str = "canvas-text-safe-margin-"
+
+/// Stable element key prefix for text-overflow warning badges on the canvas.
+pub const TEXT_SAFE_MARGIN_BADGE_KEY_PREFIX: str = "canvas-text-overflow-badge-"
+
+/// Stable element key for the text-overflow caption strip under the viewport stage.
+pub const TEXT_OVERFLOW_STRIP_KEY: str = "canvas-text-overflow-strip"
+
+/// Height of the text-overflow caption strip under the viewport stage.
+pub const TEXT_OVERFLOW_STRIP_H: f32 = 22.0
+
+/// Proportional safe-margin pad around a Text layer as a fraction of its font size.
+pub const TEXT_SAFE_MARGIN_FONT_RATIO: f32 = 0.25
+
+/// Minimum safe-margin frame pad in canvas pixels on either axis.
+pub const MIN_TEXT_SAFE_MARGIN_CANVAS_PX: f32 = 6.0
+
+/// Default edge-margin ratio (5% of canvas dimensions) matching `LayoutDiagnosticsConfig::default`.
+pub const DEFAULT_TEXT_SAFE_MARGIN_RATIO: f32 = 0.05
+
+priv const DEG_TO_RAD_F64: f64 = 0.017453292519943295
+
+/// Returns the deterministic element key for a Text layer's safe-margin indicator frame.
+pub fn text_safe_margin_frame_key(layer_id: str) -> str {
+    "$TEXT_SAFE_MARGIN_FRAME_KEY_PREFIX$layer_id"
+}
+
+/// Returns the deterministic element key for a Text layer's canvas overflow warning badge.
+pub fn text_overflow_badge_key(layer_id: str) -> str {
+    "$TEXT_SAFE_MARGIN_BADGE_KEY_PREFIX$layer_id"
+}
+
+/// Visual status of a Text layer's dynamic scaling safe-margin frame.
+@derive(Copy, Eq, Show)
+pub enum TextSafeMarginStatus {
+    Normal
+    OverflowWarning
+}
+
+/// Compact pixel overflow summary for an overflowing Text layer.
+@derive(Copy, Eq, Show)
+pub struct TextOverflowSummary {
+    pub overflow_x_px: f32
+    pub overflow_y_px: f32
+}
+
+/// Per-layer text overflow entry decoded from daemon `render-frame` diagnostics.
+@derive(Eq, Show)
+pub struct LayerTextOverflow {
+    pub layer_id: str
+    pub overflow_x_px: f32
+    pub overflow_y_px: f32
+}
+
+/// Slot-local and canvas-space geometry for a Text layer's proportional safe-margin frame and
+/// overflow warning state.
+@derive(Eq, Show)
+pub struct TextSafeMarginOverlay {
+    pub layer_id: str
+    pub layer_name: str
+    pub text_bounds_canvas: [f32; 4]
+    pub safe_margin_canvas: [f32; 4]
+    pub frame_slot_local: [f32; 4]
+    pub rotation_deg: f32
+    pub status: TextSafeMarginStatus
+    pub overflow_x_px: f32
+    pub overflow_y_px: f32
+}
+
+/// Bidirectional coordinate transform mapping between viewport window logical space, slot-local
+/// logical space, isolated render-pass device pixels (`pass_origin` + `scale`), and
+/// Composition canvas space, accounting for letterboxing, zoom, and pan.
+@derive(Copy, Eq, Show)
+pub struct CanvasViewportTransform {
+    pub slot_rect: [f32; 4]
+    pub fitted_rect: [f32; 4]
+    pub canvas_width: u32
+    pub canvas_height: u32
+    pub zoom: f32
+    pub pan: [f32; 2]
+    pub pass_origin: [f32; 2]
+    pub scale: f32
+}
+
+/// Builds a default 1x fit-to-viewport transform matching `fit_canvas_rect_in_slot`.
+pub fn CanvasViewportTransform.fit(
+    slot_rect: [f32; 4],
+    canvas_width: u32,
+    canvas_height: u32,
+) -> Option<CanvasViewportTransform> {
+    CanvasViewportTransform.new(slot_rect, canvas_width, canvas_height, 1.0, [0.0, 0.0], [0.0, 0.0], 1.0)
+}
+
+/// Builds a full viewport coordinate transform with explicit zoom, pan, pass origin, and scale.
+pub fn CanvasViewportTransform.new(
+    slot_rect: [f32; 4],
+    canvas_width: u32,
+    canvas_height: u32,
+    zoom: f32,
+    pan: [f32; 2],
+    pass_origin: [f32; 2],
+    scale: f32,
+) -> Option<CanvasViewportTransform> {
+    if !std.f32.is_finite(zoom) || zoom <= 0.0 { return .None }
+    if !std.f32.is_finite(scale) || scale <= 0.0 { return .None }
+    if !std.f32.is_finite(pan[0])
+        || !std.f32.is_finite(pan[1])
+        || !std.f32.is_finite(pass_origin[0])
+        || !std.f32.is_finite(pass_origin[1]) {
+        return .None
+    }
+    let clamped_zoom = std.f32.clamp(zoom, MIN_VIEWPORT_ZOOM, MAX_VIEWPORT_ZOOM)
+    let .Some(fitted_rect) = fit_canvas_rect_in_slot_with_zoom_and_pan(
+        slot_rect,
+        canvas_width,
+        canvas_height,
+        clamped_zoom,
+        pan,
+    ) else {
+        return .None
+    }
+    .Some(CanvasViewportTransform {
+        slot_rect,
+        fitted_rect,
+        canvas_width,
+        canvas_height,
+        zoom: clamped_zoom,
+        pan,
+        pass_origin,
+        scale,
+    })
+}
+
+/// Maps a point in window logical points into Composition canvas pixel coordinates.
+pub fn CanvasViewportTransform.viewport_to_canvas(vp: CanvasViewportTransform, point: [f32; 2]) -> Option<[f32; 2]> {
+    if !std.f32.is_finite(point[0]) || !std.f32.is_finite(point[1]) { return .None }
+    let fx = vp.fitted_rect[0]
+    let fy = vp.fitted_rect[1]
+    let fw = vp.fitted_rect[2]
+    let fh = vp.fitted_rect[3]
+    if fw <= 0.0 || fh <= 0.0 || vp.canvas_width == 0 || vp.canvas_height == 0 { return .None }
+    let cx = (((point[0].to_f64() - fx.to_f64()) / fw.to_f64()) * vp.canvas_width.to_f64()).to_f32()
+    let cy = (((point[1].to_f64() - fy.to_f64()) / fh.to_f64()) * vp.canvas_height.to_f64()).to_f32()
+    if !std.f32.is_finite(cx) || !std.f32.is_finite(cy) { return .None }
+    .Some([cx, cy])
+}
+
+/// Maps a Composition canvas pixel coordinate into window logical points.
+pub fn CanvasViewportTransform.canvas_to_viewport(vp: CanvasViewportTransform, point: [f32; 2]) -> Option<[f32; 2]> {
+    if !std.f32.is_finite(point[0]) || !std.f32.is_finite(point[1]) { return .None }
+    if vp.canvas_width == 0 || vp.canvas_height == 0 { return .None }
+    let fx = vp.fitted_rect[0]
+    let fy = vp.fitted_rect[1]
+    let fw = vp.fitted_rect[2]
+    let fh = vp.fitted_rect[3]
+    let vx = (fx.to_f64() + (point[0].to_f64() / vp.canvas_width.to_f64()) * fw.to_f64()).to_f32()
+    let vy = (fy.to_f64() + (point[1].to_f64() / vp.canvas_height.to_f64()) * fh.to_f64()).to_f32()
+    if !std.f32.is_finite(vx) || !std.f32.is_finite(vy) { return .None }
+    .Some([vx, vy])
+}
+
+/// Maps a slot-local logical point into Composition canvas pixels.
+pub fn CanvasViewportTransform.slot_local_to_canvas(vp: CanvasViewportTransform, local_point: [f32; 2]) -> Option<[f32; 2]> {
+    if !std.f32.is_finite(local_point[0]) || !std.f32.is_finite(local_point[1]) { return .None }
+    vp.viewport_to_canvas([vp.slot_rect[0] + local_point[0], vp.slot_rect[1] + local_point[1]])
+}
+
+/// Maps a Composition canvas pixel coordinate into slot-local logical points.
+pub fn CanvasViewportTransform.canvas_to_slot_local(vp: CanvasViewportTransform, canvas_point: [f32; 2]) -> Option<[f32; 2]> {
+    let .Some(vpt) = vp.canvas_to_viewport(canvas_point) else { return .None }
+    let lx = vpt[0] - vp.slot_rect[0]
+    let ly = vpt[1] - vp.slot_rect[1]
+    if !std.f32.is_finite(lx) || !std.f32.is_finite(ly) { return .None }
+    .Some([lx, ly])
+}
+
+/// Converts a Composition-space rectangle `[x, y, w, h]` into a slot-local logical rectangle.
+pub fn CanvasViewportTransform.canvas_rect_to_slot_local(vp: CanvasViewportTransform, canvas_rect: [f32; 4]) -> Option<[f32; 4]> {
+    let x = canvas_rect[0]
+    let y = canvas_rect[1]
+    let w = canvas_rect[2]
+    let h = canvas_rect[3]
+    if !std.f32.is_finite(x)
+        || !std.f32.is_finite(y)
+        || !std.f32.is_finite(w)
+        || !std.f32.is_finite(h)
+        || w < 0.0
+        || h < 0.0 {
+        return .None
+    }
+    let .Some(p0) = vp.canvas_to_slot_local([x, y]) else { return .None }
+    let .Some(p1) = vp.canvas_to_slot_local([x + w, y + h]) else { return .None }
+    let rw = p1[0] - p0[0]
+    let rh = p1[1] - p0[1]
+    if !std.f32.is_finite(rw) || !std.f32.is_finite(rh) { return .None }
+    .Some([p0[0], p0[1], rw, rh])
+}
+
+/// Cached single-pass measurement and overflow evaluation for a visible static Text layer.
+@derive(Copy, Eq, Show)
+pub struct EvaluatedTextMeasurement {
+    pub natural_size: [f32; 2]
+    pub resolved_font_size: f32
+    pub overflow: Option<TextOverflowSummary>
+}
+
+priv struct ResolvedTextLayer {
+    text: str
+    language: str
+    style: zonda.doc.TextStyle
+    opacity: f32
+}
+
+priv fn find_composition_id_for_page(project: zonda.doc.Project, page: zonda.doc.Page) -> Option<str> {
+    let exact_match: Option<str> = .None
+    let keys = project.compositions.keys()
+    keys.sort()
+    for comp_id in keys {
+        if project.compositions.get_view(comp_id) is .Some(comp) {
+            if comp.body is .Static { pages } {
+                let matched = for p in pages {
+                    if p == page { break true }
+                } else {
+                    false
+                }
+                if matched {
+                    if exact_match is .Some(_) { return .None }
+                    exact_match = .Some(comp_id.clone())
+                }
+            }
+        }
+    }
+    if exact_match is .Some(_) { return exact_match }
+
+    let id_match: Option<str> = .None
+    for comp_id in keys {
+        if project.compositions.get_view(comp_id) is .Some(comp) {
+            if comp.body is .Static { pages } {
+                let matched = for p in pages {
+                    if p.id == page.id { break true }
+                } else {
+                    false
+                }
+                if matched {
+                    if id_match is .Some(_) { return .None }
+                    id_match = .Some(comp_id.clone())
+                }
+            }
+        }
+    }
+    id_match
+}
+
+priv fn resolve_text_layer_with_bindings(
+    project: zonda.doc.Project,
+    composition_id: Option<str>,
+    page_id: str,
+    layer: zonda.doc.Layer,
+) -> Option<ResolvedTextLayer> {
+    if !layer.visible { return .None }
+    let .Text { text, language, style } = layer.content else { return .None }
+
+    let resolved_opacity = layer.opacity
+    let resolved_text = text.clone()
+    let resolved_style = style.clone()
+
+    if composition_id is .Some(comp_id) {
+        if project.layer_binding(comp_id, page_id, layer.id, .Opacity) is .Some(var_id)
+            && project.variable(var_id.as_str()) is .Some(v)
+            && v.value is .Scalar(op) {
+            resolved_opacity = op
+        }
+        if project.layer_binding(comp_id, page_id, layer.id, .TextContent) is .Some(var_id)
+            && project.variable(var_id.as_str()) is .Some(v)
+            && v.value is .String(bound_text) {
+            resolved_text = bound_text.clone()
+        }
+        if project.layer_binding(comp_id, page_id, layer.id, .TextFontFamily) is .Some(var_id)
+            && project.variable(var_id.as_str()) is .Some(v)
+            && v.value is .Font(bound_family) {
+            resolved_style.font_family = bound_family.clone()
+        }
+        if project.layer_binding(comp_id, page_id, layer.id, .TextFontSize) is .Some(var_id)
+            && project.variable(var_id.as_str()) is .Some(v)
+            && v.value is .Scalar(bound_size) {
+            resolved_style.font_size = bound_size
+        }
+    }
+
+    if !std.f32.is_finite(resolved_opacity) || resolved_opacity <= 0.0 || resolved_opacity > 1.0 {
+        return .None
+    }
+    if (try resolved_style.validate()) is .Err(_) { return .None }
+
+    .Some(ResolvedTextLayer {
+        text: resolved_text,
+        language: language.clone(),
+        style: resolved_style,
+        opacity: resolved_opacity,
+    })
+}
+
+priv fn approx_char_width_factor(cp: u32) -> f32 {
+    if cp == ' ' { return 0.28 }
+    if cp == 'i' || cp == 'l' || cp == 'I' || cp == '!' || cp == '.' || cp == ',' || cp == ':' || cp == ';' || cp == '|' {
+        return 0.28
+    }
+    if cp == 'f' || cp == 'j' || cp == 'r' || cp == 't' { return 0.36 }
+    if cp == 'm' || cp == 'w' || cp == 'M' || cp == 'W' { return 0.84 }
+    if cp >= 'A' && cp <= 'Z' { return 0.68 }
+    if cp >= '0' && cp <= '9' { return 0.56 }
+    0.54
+}
+
+/// Fallback proportional span width measurement used when no live UI host font shaper is present.
+pub fn measure_span_fallback(span: str, font_size: f32, font_weight: u16) -> f32 {
+    let weight_mul: f32 = if font_weight >= 600u16 { 1.05 } else { 1.0 }
+    let sum: f32 = 0.0
+    for cp in span.chars() {
+        sum += approx_char_width_factor(cp) * font_size * weight_mul
+    }
+    sum
+}
+
+/// Measures natural wrapped text bounds `[width, height]` in canvas pixels, allowing an
+/// unbreakable word wider than `style.max_width` to report its true natural width (matching
+/// Parley shaping so box overflow is accurately detected).
+priv fn measure_text_wrapped(
+    text: str,
+    style: zonda.doc.TextStyle,
+    measure_span: |str| -> f32,
+) -> Option<[f32; 2]> {
+    let font_size = style.font_size
+    if !std.f32.is_finite(font_size) || font_size <= 0.0 { return .None }
+    let line_height = font_size * 1.15
+    if zonda.doc.is_blank(text) {
+        return .Some([1.0, std.num.max(line_height, 1.0)])
+    }
+    let max_w_opt: Option<f32> = match style.max_width {
+        .Some(mw) if std.f32.is_finite(mw) && mw > 0.0 => .Some(mw),
+        _ => .None,
+    }
+    let space_w = std.num.max(measure_span(" "), font_size * 0.25)
+    let max_line_w: f32 = 0.0
+    let total_lines: u64 = 0
+
+    for para in text.split("\n") {
+        let pstr = "${para}"
+        if max_w_opt is .Some(max_w) {
+            let cur_w: f32 = 0.0
+            let has_word = false
+            for raw_word in pstr.split(" ") {
+                let word = "${raw_word}"
+                if word.is_empty() { continue }
+                let ww = measure_span(word)
+                if !has_word {
+                    cur_w = ww
+                    has_word = true
+                } else if cur_w + space_w + ww <= max_w {
+                    cur_w = cur_w + space_w + ww
+                } else {
+                    if cur_w > max_line_w { max_line_w = cur_w }
+                    total_lines += 1
+                    cur_w = ww
+                }
+            }
+            if cur_w > max_line_w { max_line_w = cur_w }
+            total_lines += 1
+        } else {
+            let lw = measure_span(pstr)
+            if lw > max_line_w { max_line_w = lw }
+            total_lines += 1
+        }
+    }
+    if total_lines == 0 { total_lines = 1 }
+    let w = std.num.max(max_line_w, 1.0)
+    let h = std.num.max(total_lines.to_f32() * line_height, font_size)
+    if !std.f32.is_finite(w) || !std.f32.is_finite(h) || w <= 0.0 || h <= 0.0 {
+        return .None
+    }
+    .Some([w, h])
+}
+
+/// Measures natural wrapped text bounds purely without a UI host.
+pub fn measure_text_natural_size_pure(text: str, style: zonda.doc.TextStyle) -> Option<[f32; 2]> {
+    measure_text_wrapped(text, style, { span => measure_span_fallback(span, style.font_size, style.font_weight) })
+}
+
+priv fn clean_positive_overflow(v: f64) -> f32 {
+    if !std.f64.is_finite(v) || v <= 0.0 { return 0.0 }
+    let out = v.to_f32()
+    if !std.f32.is_finite(out) || out <= 0.0 { 0.0 } else { out }
+}
+
+/// Evaluates `TextOverflow` deltas matching `push_text_overflow` in `blood/pkg/diagnostics/engine.blood`.
+priv fn compute_text_overflow_from_size(
+    natural_size: [f32; 2],
+    max_width: Option<f32>,
+    transform: zonda.doc.Transform2D,
+    canvas_width: u32,
+    canvas_height: u32,
+) -> Option<TextOverflowSummary> {
+    let mw = natural_size[0]
+    let mh = natural_size[1]
+    if !std.f32.is_finite(mw) || !std.f32.is_finite(mh) || mw <= 0.0 || mh <= 0.0 { return .None }
+    if canvas_width == 0 || canvas_height == 0 { return .None }
+
+    let abs_sx = std.f32.abs(transform.scale_x).to_f64()
+    let abs_sy = std.f32.abs(transform.scale_y).to_f64()
+    let box_overflow_x: f64 = match max_width {
+        .Some(declared_w) if std.f32.is_finite(declared_w) && declared_w > 0.0 => {
+            std.num.max(mw.to_f64() - declared_w.to_f64(), 0.0) * abs_sx
+        }
+        _ => 0.0,
+    }
+
+    let hw = 0.5 * mw.to_f64() * abs_sx
+    let hh = 0.5 * mh.to_f64() * abs_sy
+    let rad = transform.rotation_deg.to_f64() * DEG_TO_RAD_F64
+    let c = std.f64.abs(std.f64.cos(rad))
+    let s = std.f64.abs(std.f64.sin(rad))
+    let aabb_hw = hw * c + hh * s
+    let aabb_hh = hw * s + hh * c
+    let min_x = transform.x.to_f64() - aabb_hw
+    let max_x = transform.x.to_f64() + aabb_hw
+    let min_y = transform.y.to_f64() - aabb_hh
+    let max_y = transform.y.to_f64() + aabb_hh
+
+    let cw = canvas_width.to_f64()
+    let ch = canvas_height.to_f64()
+    let ratio = DEFAULT_TEXT_SAFE_MARGIN_RATIO.to_f64()
+    let margin_x = cw * ratio
+    let margin_y = ch * ratio
+    let margin_overflow_x = std.num.max(margin_x - min_x, 0.0) + std.num.max(max_x - (cw - margin_x), 0.0)
+    let margin_overflow_y = std.num.max(margin_y - min_y, 0.0) + std.num.max(max_y - (ch - margin_y), 0.0)
+
+    let ox = clean_positive_overflow(std.num.max(box_overflow_x, margin_overflow_x))
+    let oy = clean_positive_overflow(margin_overflow_y)
+    if ox > 0.0 || oy > 0.0 {
+        .Some(TextOverflowSummary { overflow_x_px: ox, overflow_y_px: oy })
+    } else {
+        .None
+    }
+}
+
+priv fn lookup_daemon_overflow(
+    daemon_overflows: Option<[LayerTextOverflow]>,
+    layer_id: str,
+) -> Option<TextOverflowSummary> {
+    let .Some(list) = daemon_overflows else { return .None }
+    for entry in list {
+        if entry.layer_id == layer_id {
+            return .Some(TextOverflowSummary {
+                overflow_x_px: entry.overflow_x_px,
+                overflow_y_px: entry.overflow_y_px,
+            })
+        }
+    }
+    .None
+}
+
+/// Evaluates natural bounds and text overflow deltas for a single visible Text layer on `page`,
+/// resolving any bound `Project` Variables.
+pub fn evaluate_single_text_layer_overflow_with_measurer(
+    project: zonda.doc.Project,
+    composition_id: Option<str>,
+    page: zonda.doc.Page,
+    layer: zonda.doc.Layer,
+    effective_transform: zonda.doc.Transform2D,
+    daemon_overflows: Option<[LayerTextOverflow]>,
+    measure_span: |str, zonda.doc.TextStyle| -> f32,
+) -> Option<EvaluatedTextMeasurement> {
+    if (try effective_transform.validate()) is .Err(_)
+        || std.f32.abs(effective_transform.scale_x) <= 0.0
+        || std.f32.abs(effective_transform.scale_y) <= 0.0 {
+        return .None
+    }
+    let comp_id: Option<str> = match composition_id {
+        .Some(cid) => .Some(cid.clone()),
+        .None => find_composition_id_for_page(project, page),
+    }
+    let .Some(resolved) = resolve_text_layer_with_bindings(project, comp_id, page.id, layer) else {
+        return .None
+    }
+    let resolved_font_size = resolved.style.font_size
+    let .Some(natural_size) = measure_text_wrapped(
+        resolved.text,
+        resolved.style,
+        { span => measure_span(span, resolved.style) },
+    ) else {
+        return .None
+    }
+    if zonda.doc.is_blank(resolved.text) {
+        return .Some(EvaluatedTextMeasurement {
+            natural_size,
+            resolved_font_size,
+            overflow: .None,
+        })
+    }
+
+    // Prefer authoritative Parley overflow deltas from daemon `render-frame` diagnostics when
+    // available for this exact page/revision; otherwise fall back to pure Blood overflow math.
+    let overflow = if daemon_overflows is .Some(_) {
+        lookup_daemon_overflow(daemon_overflows, layer.id)
+    } else {
+        compute_text_overflow_from_size(
+            natural_size,
+            resolved.style.max_width,
+            effective_transform,
+            page.width,
+            page.height,
+        )
+    }
+
+    .Some(EvaluatedTextMeasurement {
+        natural_size,
+        resolved_font_size,
+        overflow,
+    })
+}
+
+/// Measures every visible Text layer on `page` using the host's live font shaping via
+/// `v.measure_text` and optional authoritative daemon `render-frame` overflow diagnostics.
+pub fn measure_page_text_layers_in_view<M>(
+    mut v: ui.View<M>,
+    project: zonda.doc.Project,
+    composition_id: Option<str>,
+    page: zonda.doc.Page,
+    transform_override: Option<(str, zonda.doc.Transform2D)>,
+    daemon_overflows: Option<[LayerTextOverflow]>,
+) -> Map<str, EvaluatedTextMeasurement> {
+    let comp_id: Option<str> = match composition_id {
+        .Some(cid) => .Some(cid.clone()),
+        .None => find_composition_id_for_page(project, page),
+    }
+    let out: Map<str, EvaluatedTextMeasurement> = Map.new()
+    for layer in page.layers {
+        if !(layer.content is .Text { .. }) { continue }
+        let eff = match transform_override {
+            .Some((oid, tr)) if oid == layer.id => tr,
+            _ => layer.transform,
+        }
+        if evaluate_single_text_layer_overflow_with_measurer(
+            project,
+            comp_id,
+            page,
+            layer,
+            eff,
+            daemon_overflows,
+            { span, style =>
+                let face = if style.font_weight >= 600u16 { ui.FACE_BOLD } else { ui.FACE_REGULAR }
+                let font = ui.Font.sized(style.font_size, face)
+                let measured = v.measure_text(span, font)
+                if std.f32.is_finite(measured) && measured > 0.0 {
+                    measured
+                } else {
+                    measure_span_fallback(span, style.font_size, style.font_weight)
+                }
+            },
+        ) is .Some(m) {
+            out.insert(layer.id.clone(), m)
+        }
+    }
+    out
+}
+
+/// Computes dynamic scaling text safe-margin indicator overlays in slot-local logical points from
+/// precomputed per-layer text measurements.
+pub fn compute_text_safe_margin_overlays_from_measurements(
+    page: zonda.doc.Page,
+    selected_layer_id: Option<str>,
+    transform_override: Option<(str, zonda.doc.Transform2D)>,
+    viewport: CanvasViewportTransform,
+    measurements: Map<str, EvaluatedTextMeasurement>,
+) -> Vec<TextSafeMarginOverlay> {
+    let overlays: Vec<TextSafeMarginOverlay> = []
+    for layer in page.layers {
+        let .Some(measured) = measurements.get_view(layer.id) else { continue }
+        let eff = match transform_override {
+            .Some((oid, tr)) if oid == layer.id => tr,
+            _ => layer.transform,
+        }
+        if (try eff.validate()) is .Err(_)
+            || std.f32.abs(eff.scale_x) <= 0.0
+            || std.f32.abs(eff.scale_y) <= 0.0 {
+            continue
+        }
+
+        let is_selected = selected_layer_id == .Some(layer.id.clone())
+        if !is_selected && measured.overflow is .None { continue }
+
+        let nat_w = measured.natural_size[0]
+        let nat_h = measured.natural_size[1]
+        let abs_sx = std.f32.abs(eff.scale_x)
+        let abs_sy = std.f32.abs(eff.scale_y)
+        let half_w = 0.5 * nat_w.to_f64() * abs_sx.to_f64()
+        let half_h = 0.5 * nat_h.to_f64() * abs_sy.to_f64()
+        let cx = eff.x.to_f64()
+        let cy = eff.y.to_f64()
+        let text_bounds_canvas = [
+            (cx - half_w).to_f32(),
+            (cy - half_h).to_f32(),
+            (2.0 * half_w).to_f32(),
+            (2.0 * half_h).to_f32(),
+        ]
+        let finite_bounds = true
+        for i in 0u64..4 {
+            if !std.f32.is_finite(text_bounds_canvas[i]) { finite_bounds = false }
+        }
+        if !finite_bounds { continue }
+
+        let pad_x = std.num.max(
+            measured.resolved_font_size * TEXT_SAFE_MARGIN_FONT_RATIO * abs_sx,
+            MIN_TEXT_SAFE_MARGIN_CANVAS_PX,
+        )
+        let pad_y = std.num.max(
+            measured.resolved_font_size * TEXT_SAFE_MARGIN_FONT_RATIO * abs_sy,
+            MIN_TEXT_SAFE_MARGIN_CANVAS_PX,
+        )
+        let safe_margin_canvas = [
+            text_bounds_canvas[0] - pad_x,
+            text_bounds_canvas[1] - pad_y,
+            text_bounds_canvas[2] + 2.0 * pad_x,
+            text_bounds_canvas[3] + 2.0 * pad_y,
+        ]
+        let .Some(frame_slot_local) = viewport.canvas_rect_to_slot_local(safe_margin_canvas) else {
+            continue
+        }
+
+        let (status, ox, oy) = match measured.overflow {
+            .Some(ov) => (TextSafeMarginStatus.OverflowWarning, ov.overflow_x_px, ov.overflow_y_px),
+            .None => (TextSafeMarginStatus.Normal, 0.0f32, 0.0f32),
+        }
+
+        overlays.push(TextSafeMarginOverlay {
+            layer_id: layer.id.clone(),
+            layer_name: layer.name.clone(),
+            text_bounds_canvas,
+            safe_margin_canvas,
+            frame_slot_local,
+            rotation_deg: eff.rotation_deg,
+            status,
+            overflow_x_px: ox,
+            overflow_y_px: oy,
+        })
+    }
+    overlays
+}

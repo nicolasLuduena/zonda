@@ -1,0 +1,448 @@
+/// Translated from `crates/zonda-ui/tests/acceptance_text_safe_margin_overlay.rs` and
+/// `crates/zonda-ui/src/canvas_transform.rs` text safe-margin variable-binding tests.
+namespace zonda_ui.panels.canvas
+
+priv fn tsm_seed_text_overlay_project() -> zonda.doc.Project fails { zonda.doc.DocError } {
+    let project = zonda.doc.Project.new("Text Safe Margin Studio", "2026-12-20T10:00:00Z")?
+    let layers: Vec<zonda.doc.Layer> = [
+        zonda.doc.Layer {
+            id: "layer-headline-ok",
+            name: "Clean Headline",
+            visible: true,
+            locked: false,
+            opacity: 1.0,
+            transform: zonda.doc.Transform2D {
+                x: 400.0,
+                y: 180.0,
+                scale_x: 1.0,
+                scale_y: 1.0,
+                rotation_deg: 0.0,
+            },
+            content: .Text {
+                text: "Zonda Studio",
+                language: "en",
+                style: zonda.doc.TextStyle {
+                    font_family: "Liberation Sans",
+                    font_size: 36.0,
+                    font_weight: 700u16,
+                    color: zonda.doc.ColorRgba.from_u8(248u8, 250u8, 252u8, 255u8),
+                    alignment: .Center,
+                    max_width: .Some(360.0),
+                },
+            },
+        },
+        zonda.doc.Layer {
+            id: "layer-headline-overflow",
+            name: "Overflow Headline",
+            visible: true,
+            locked: false,
+            opacity: 1.0,
+            transform: zonda.doc.Transform2D {
+                x: 400.0,
+                y: 380.0,
+                scale_x: 1.0,
+                scale_y: 1.0,
+                rotation_deg: 0.0,
+            },
+            content: .Text {
+                text: "SUPERLONGUNBREAKABLEHEADLINETHATOVERFLOWSITSBOX",
+                language: "en",
+                style: zonda.doc.TextStyle {
+                    font_family: "Liberation Sans",
+                    font_size: 36.0,
+                    font_weight: 700u16,
+                    color: zonda.doc.ColorRgba.from_u8(255u8, 220u8, 120u8, 255u8),
+                    alignment: .Center,
+                    max_width: .Some(120.0),
+                },
+            },
+        },
+        zonda.doc.Layer {
+            id: "layer-hidden-overflow",
+            name: "Hidden Overflow",
+            visible: false,
+            locked: false,
+            opacity: 1.0,
+            transform: zonda.doc.Transform2D {
+                x: 400.0,
+                y: 500.0,
+                scale_x: 1.0,
+                scale_y: 1.0,
+                rotation_deg: 0.0,
+            },
+            content: .Text {
+                text: "HIDDENUNBREAKABLEOVERFLOWTEXT",
+                language: "en",
+                style: zonda.doc.TextStyle {
+                    font_family: "Liberation Sans",
+                    font_size: 40.0,
+                    font_weight: 700u16,
+                    color: zonda.doc.ColorRgba.from_u8(255u8, 255u8, 255u8, 255u8),
+                    alignment: .Center,
+                    max_width: .Some(80.0),
+                },
+            },
+        },
+    ]
+    let page = zonda.doc.Page {
+        id: "page-1",
+        name: "Hero Slide",
+        width: 800u32,
+        height: 600u32,
+        background: zonda.doc.ColorRgba.from_u8(20u8, 24u8, 34u8, 255u8),
+        layers: move layers,
+    }
+    project.compositions.insert("comp-text-qa", zonda.doc.Composition {
+        id: "comp-text-qa",
+        name: "Typography Stage",
+        body: .Static { pages: [move page] },
+    })
+    project.deliverables.insert("deliv-text-qa", zonda.doc.Deliverable {
+        id: "deliv-text-qa",
+        name: "Hero Graphic",
+        composition_id: "comp-text-qa",
+        format: .Png,
+        width: 800u32,
+        height: 600u32,
+        copy_docs: [],
+    })
+    project
+}
+
+priv fn tsm_first_page(project: zonda.doc.Project) -> zonda.doc.Page fails { zonda.doc.DocError } {
+    let .Some(comp) = project.compositions.get_view("comp-text-qa") else {
+        fail .InvalidField { field: "comp-text-qa", reason: "expected comp-text-qa" }
+    }
+    let .Static { pages } = comp.body else {
+        fail .InvalidField { field: "comp-text-qa", reason: "expected static composition" }
+    }
+    pages[0].clone()
+}
+
+priv fn tsm_assert_approx(actual: f32, expected: f32, tol: f32) {
+    assert std.f32.abs(actual - expected) <= tol
+}
+
+priv fn tsm_find_overlay(overlays: [TextSafeMarginOverlay], layer_id: str) -> Option<TextSafeMarginOverlay> {
+    for ov in overlays {
+        if ov.layer_id == layer_id { return .Some(ov.clone()) }
+    }
+    .None
+}
+
+priv fn tsm_detect_text_layer_overflow(
+    project: zonda.doc.Project,
+    page: zonda.doc.Page,
+    layer: zonda.doc.Layer,
+    effective_transform: zonda.doc.Transform2D,
+) -> Option<TextOverflowSummary> {
+    let .Some(m) = evaluate_single_text_layer_overflow_with_measurer(
+        project,
+        .None,
+        page,
+        layer,
+        effective_transform,
+        .None,
+        { span, style => measure_span_fallback(span, style.font_size, style.font_weight) },
+    ) else {
+        return .None
+    }
+    m.overflow
+}
+
+priv fn tsm_compute_overlays(
+    project: zonda.doc.Project,
+    page: zonda.doc.Page,
+    selected_layer_id: Option<str>,
+    transform_override: Option<(str, zonda.doc.Transform2D)>,
+    viewport: CanvasViewportTransform,
+) -> Vec<TextSafeMarginOverlay> {
+    let out: Map<str, EvaluatedTextMeasurement> = Map.new()
+    for layer in page.layers {
+        if !(layer.content is .Text { .. }) { continue }
+        let eff = match transform_override {
+            .Some((oid, tr)) if oid == layer.id => tr,
+            _ => layer.transform,
+        }
+        if evaluate_single_text_layer_overflow_with_measurer(
+            project,
+            .None,
+            page,
+            layer,
+            eff,
+            .None,
+            { span, style => measure_span_fallback(span, style.font_size, style.font_weight) },
+        ) is .Some(m) {
+            out.insert(layer.id.clone(), m)
+        }
+    }
+    compute_text_safe_margin_overlays_from_measurements(
+        page,
+        selected_layer_id,
+        transform_override,
+        viewport,
+        out,
+    )
+}
+
+test "text safe margin overlay scales accurately across zoom, pan, and viewport resize" {
+    let project = tsm_seed_text_overlay_project()?
+    let page = tsm_first_page(project)?
+
+    assert TEXT_SAFE_MARGIN_FONT_RATIO > 0.0 && TEXT_SAFE_MARGIN_FONT_RATIO < 1.0
+    assert MIN_TEXT_SAFE_MARGIN_CANVAS_PX > 0.0
+    assert text_safe_margin_frame_key("layer-headline-ok") == "${TEXT_SAFE_MARGIN_FRAME_KEY_PREFIX}layer-headline-ok"
+    assert text_overflow_badge_key("layer-headline-overflow") == "canvas-text-overflow-badge-layer-headline-overflow"
+
+    let .Some(vp_1x) = CanvasViewportTransform.fit([0.0, 0.0, 800.0, 600.0], 800u32, 600u32) else {
+        assert false
+        return
+    }
+
+    // 1. No selection -> ONLY the overflowing visible Text layer gets an overlay (hidden skipped!)
+    let unselected = tsm_compute_overlays(project, page, .None, .None, vp_1x)
+    assert unselected.len() == 1
+    let ov_overflow = unselected[0]
+    assert ov_overflow.layer_id == "layer-headline-overflow"
+    assert ov_overflow.status == .OverflowWarning
+    assert ov_overflow.overflow_x_px > 50.0
+    assert ov_overflow.safe_margin_canvas[2] > ov_overflow.text_bounds_canvas[2]
+        && ov_overflow.safe_margin_canvas[3] > ov_overflow.text_bounds_canvas[3]
+
+    // 2. Selecting `layer-headline-ok` emits BOTH: Normal frame for selected + OverflowWarning for overflowing
+    let with_ok = tsm_compute_overlays(project, page, .Some("layer-headline-ok"), .None, vp_1x)
+    assert with_ok.len() == 2
+    let .Some(ok_ov) = tsm_find_overlay(with_ok.view_of(), "layer-headline-ok") else {
+        assert false
+        return
+    }
+    assert ok_ov.status == .Normal
+    assert ok_ov.overflow_x_px == 0.0 && ok_ov.overflow_y_px == 0.0
+
+    // 3. Zoom 1.0x -> 2.0x doubles slot-local width & height accurately
+    let .Some(vp_2x) = CanvasViewportTransform.new(
+        [0.0, 0.0, 800.0, 600.0],
+        800u32,
+        600u32,
+        2.0,
+        [0.0, 0.0],
+        [0.0, 0.0],
+        1.0,
+    ) else {
+        assert false
+        return
+    }
+    let at_2x = tsm_compute_overlays(project, page, .Some("layer-headline-ok"), .None, vp_2x)
+    let .Some(ok_2x) = tsm_find_overlay(at_2x.view_of(), "layer-headline-ok") else { assert false; return }
+    tsm_assert_approx(ok_2x.frame_slot_local[2], ok_ov.frame_slot_local[2] * 2.0, 1.0)
+    tsm_assert_approx(ok_2x.frame_slot_local[3], ok_ov.frame_slot_local[3] * 2.0, 1.0)
+
+    // 4. Pan by [+30, -20] shifts slot-local x/y by [+30, -20] without altering dimensions
+    let .Some(vp_panned) = CanvasViewportTransform.new(
+        [0.0, 0.0, 800.0, 600.0],
+        800u32,
+        600u32,
+        1.0,
+        [30.0, -20.0],
+        [0.0, 0.0],
+        1.0,
+    ) else {
+        assert false
+        return
+    }
+    let panned = tsm_compute_overlays(project, page, .Some("layer-headline-ok"), .None, vp_panned)
+    let .Some(ok_panned) = tsm_find_overlay(panned.view_of(), "layer-headline-ok") else { assert false; return }
+    tsm_assert_approx(ok_panned.frame_slot_local[0], ok_ov.frame_slot_local[0] + 30.0, 1.0)
+    tsm_assert_approx(ok_panned.frame_slot_local[1], ok_ov.frame_slot_local[1] - 20.0, 1.0)
+    tsm_assert_approx(ok_panned.frame_slot_local[2], ok_ov.frame_slot_local[2], 1.0)
+
+    // 5. Viewport resize (800x600 -> 400x300) halves slot-local frame dimensions proportionally
+    let .Some(vp_half) = CanvasViewportTransform.fit([0.0, 0.0, 400.0, 300.0], 800u32, 600u32) else {
+        assert false
+        return
+    }
+    let at_half = tsm_compute_overlays(project, page, .Some("layer-headline-ok"), .None, vp_half)
+    let .Some(ok_half) = tsm_find_overlay(at_half.view_of(), "layer-headline-ok") else { assert false; return }
+    tsm_assert_approx(ok_half.frame_slot_local[2], ok_ov.frame_slot_local[2] * 0.5, 1.0)
+    tsm_assert_approx(ok_half.frame_slot_local[3], ok_ov.frame_slot_local[3] * 0.5, 1.0)
+
+    // 6. Overflow helper detects overflow accurately and returns None for clean/NaN transform
+    let ok_layer = page.layers[0]
+    let ov_layer = page.layers[1]
+    assert tsm_detect_text_layer_overflow(project, page, ok_layer, ok_layer.transform) is .None
+    let .Some(detected) = tsm_detect_text_layer_overflow(project, page, ov_layer, ov_layer.transform) else {
+        assert false
+        return
+    }
+    assert detected.overflow_x_px > 50.0
+
+    let bad_transform = zonda.doc.Transform2D {
+        x: std.f32.NAN,
+        y: 0.0,
+        scale_x: 1.0,
+        scale_y: 1.0,
+        rotation_deg: 0.0,
+    }
+    assert tsm_detect_text_layer_overflow(project, page, ov_layer, bad_transform) is .None
+}
+
+test "text safe margin overlays respect variable bindings and spaced layer ids" {
+    let project = zonda.doc.Project.new("Bound Text", "2026-12-20T10:00:00Z")?
+    let var_text_id = zonda.doc.VariableId.new("copy.headline")?
+    let var_size_id = zonda.doc.VariableId.new("type.size")?
+    project.variables.insert(var_text_id.as_str(), zonda.doc.Variable {
+        id: var_text_id.clone(),
+        name: .Some("Headline"),
+        value: .String("SUPERLONGUNBREAKABLEBOUNDVARIABLEHEADLINETEXT"),
+    })
+    project.variables.insert(var_size_id.as_str(), zonda.doc.Variable {
+        id: var_size_id.clone(),
+        name: .Some("Headline Size"),
+        value: .Scalar(42.0),
+    })
+
+    let spaced_layer = zonda.doc.Layer {
+        id: "layer headline 1",
+        name: "Bound Headline",
+        visible: true,
+        locked: false,
+        opacity: 1.0,
+        transform: zonda.doc.Transform2D {
+            x: 400.0,
+            y: 300.0,
+            scale_x: 1.0,
+            scale_y: 1.0,
+            rotation_deg: 0.0,
+        },
+        content: .Text {
+            text: "Short",
+            language: "en",
+            style: zonda.doc.TextStyle {
+                font_family: "Liberation Sans",
+                font_size: 16.0,
+                font_weight: 700u16,
+                color: zonda.doc.ColorRgba.from_u8(255u8, 255u8, 255u8, 255u8),
+                alignment: .Center,
+                max_width: .Some(120.0),
+            },
+        },
+    }
+    let page = zonda.doc.Page {
+        id: "page-1",
+        name: "Slide 1",
+        width: 800u32,
+        height: 600u32,
+        background: zonda.doc.ColorRgba.from_u8(20u8, 24u8, 34u8, 255u8),
+        layers: [move spaced_layer],
+    }
+    project.compositions.insert("comp-bound", zonda.doc.Composition {
+        id: "comp-bound",
+        name: "Bound Comp",
+        body: .Static { pages: [page.clone()] },
+    })
+    let _ = project.set_layer_binding("comp-bound", "page-1", "layer headline 1", .TextContent, .Some(var_text_id))
+    let _ = project.set_layer_binding("comp-bound", "page-1", "layer headline 1", .TextFontSize, .Some(var_size_id))
+
+    let .Some(vp) = CanvasViewportTransform.fit([0.0, 0.0, 800.0, 600.0], 800u32, 600u32) else {
+        assert false
+        return
+    }
+    let overlays = tsm_compute_overlays(project, page, .None, .None, vp)
+    assert overlays.len() == 1
+    assert overlays[0].layer_id == "layer headline 1"
+    assert overlays[0].status == .OverflowWarning
+    assert overlays[0].overflow_x_px > 50.0
+    assert text_safe_margin_frame_key("layer headline 1") == "canvas-text-safe-margin-layer headline 1"
+}
+
+test "fluent i18n catalog provides en and es copy for text safe margin and overflow warnings" {
+    let en = zonda.i18n.bundled()?
+    let es = zonda.i18n.bundled()?
+    es.set_locale("es")?
+    let fr = zonda.i18n.bundled()?
+    fr.set_locale("fr-FR")?
+
+    for plain_key in [
+        "canvas-text-safe-margin-label",
+        "canvas-text-overflow-warning-label",
+        "inspector-text-overflow-badge",
+    ] {
+        let en_val = en.format_key(plain_key, zonda.i18n.Args.new())
+        let es_val = es.format_key(plain_key, zonda.i18n.Args.new())
+        let fr_val = fr.format_key(plain_key, zonda.i18n.Args.new())
+        assert !en_val.trim().is_empty() && en_val != plain_key
+        assert !es_val.trim().is_empty() && es_val != plain_key
+        assert en_val != es_val
+        assert en_val == fr_val
+    }
+
+    let args = zonda.i18n.Args.new()
+    args.number("dx", 42)
+    args.number("dy", 12)
+    for arg_key in ["canvas-text-overflow-badge", "inspector-text-overflow-detail"] {
+        let en_val = en.format_key(arg_key, args)
+        let es_val = es.format_key(arg_key, args)
+        assert !en_val.trim().is_empty() && en_val != arg_key && en_val.contains("42")
+        assert !es_val.trim().is_empty() && es_val != arg_key && es_val.contains("42")
+        assert en_val != es_val
+    }
+}
+
+test "headless UI renders text safe margin frame, overflow strip, zoom/pan, and daemon diagnostics in EN and ES" {
+    let project = tsm_seed_text_overlay_project()?
+    let stage = sz_stage_from_project(project, "/projects/text-safe-margin", "en", .EditorFirst)?
+
+    let overflow_frame_key = text_safe_margin_frame_key("layer-headline-overflow")
+    let ok_frame_key = text_safe_margin_frame_key("layer-headline-ok")
+    let overflow_badge_key = text_overflow_badge_key("layer-headline-overflow")
+
+    // t0: overflowing text layer shows safe-margin warning frame and overflow strip automatically!
+    let t0 = stage.tree()
+    assert t0.warnings == []
+    assert t0.find(overflow_frame_key) is .Some(_)
+    assert stage.get(overflow_frame_key)?.label == .Some("Text overflow warning")
+    assert t0.find(ok_frame_key) is .None
+    assert t0.find(TEXT_OVERFLOW_STRIP_KEY) is .Some(_)
+    assert t0.find(overflow_badge_key) is .Some(b) && (b.text ?? "").contains("Overflow +")
+
+    // t1 -> t2: zoom (1.25x) & pan (+40pt) scale and translate the safe-margin frame cleanly.
+    let rect_1x = stage.get(overflow_frame_key)?.rect
+    stage.play("[{\"t\": 0.04, \"type\": \"key\", \"name\": \"=\", \"ctrl\": true}, {\"t\": 0.08, \"type\": \"key\", \"name\": \"Left\", \"alt\": true}]")?
+    let t2 = stage.tree()
+    assert t2.warnings == []
+    let rect_zoomed = stage.get(overflow_frame_key)?.rect
+    assert rect_zoomed[2] > rect_1x[2] * 1.15 && rect_zoomed[3] > rect_1x[3] * 1.15
+    assert std.f64.abs(rect_zoomed[0] - rect_1x[0]) > 10.0
+
+    // Reset zoom/pan and select `layer-headline-ok`: normal safe-margin frame appears cleanly!
+    stage.play("[{\"t\": 0.04, \"type\": \"key\", \"name\": \"0\", \"ctrl\": true}]")?
+    stage.app.do_ask(.Layers, .SelectLayer(.Some("layer-headline-ok")))
+    stage.app.settle()
+    stage.scene.invalidate()
+    stage.pass(0.1)
+    let t3 = stage.tree()
+    assert t3.warnings == []
+    assert t3.find(ok_frame_key) is .Some(_)
+    assert stage.get(ok_frame_key)?.label == .Some("Text safe margin")
+
+    // Authoritative daemon render-frame text_overflow diagnostic drives exact +dx x dy badge copy
+    let png = make_solid_rgba_png(2u32, 2u32, [20u8, 24u8, 34u8, 255u8])?
+    let sha = zonda.doc.sha256_bytes(png.view_of())
+    let b64 = encode_b64_for_test(png.view_of())
+    let diag_reply = "{\"project_dir\":\"/projects/text-safe-margin\",\"deliverable_id\":\"deliv-text-qa\",\"composition_id\":\"comp-text-qa\",\"target\":{\"kind\":\"page\",\"page_index\":0},\"show_safe_zones\":false,\"width\":2,\"height\":2,\"relative_path\":\".zonda/cache/qa/t.png\",\"output_path\":\"/projects/text-safe-margin/.zonda/cache/qa/t.png\",\"mime_type\":\"image/png\",\"png_bytes\":${png.len()},\"sha256\":\"$sha\",\"png_base64\":\"$b64\",\"diagnostics\":[{\"kind\":\"text_overflow\",\"layer_id\":\"layer-headline-overflow\",\"overflow_x_px\":412.2,\"overflow_y_px\":0.0}]}"
+    let dummy_out = zonda_ui.Out.new()
+    stage.app.panels.canvas.in_flight_seq = .Some(7u64)
+    stage.app.panels.canvas.render_in_flight = true
+    hear(mut stage.app.panels.canvas, .Answer { tag: "canvas-render-frame-7", result: .Ok(diag_reply) }, stage.app.desk, mut dummy_out)
+    stage.scene.invalidate()
+    stage.pass(0.1)
+    assert stage.get(overflow_badge_key)?.text == .Some("Overflow +413×0 px")
+
+    // Switch to Spanish -> localized frame labels and overflow badge copy
+    stage.play("[{\"t\": 0.04, \"type\": \"tap\", \"key\": \"locale-btn-es\", \"hold\": 0.02}]")?
+    let es_tree = stage.tree()
+    assert es_tree.warnings == []
+    assert stage.get(overflow_frame_key)?.label == .Some("Aviso de desbordamiento de texto")
+    assert stage.get(ok_frame_key)?.label == .Some("Margen seguro de texto")
+    assert stage.get(overflow_badge_key)?.text == .Some("Desborde +413×0 px")
+}

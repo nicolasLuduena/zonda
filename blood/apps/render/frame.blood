@@ -258,21 +258,36 @@ pub struct EvaluatedVideoLayer {
     opacity: f32
 }
 
-/// Extension stub for R3 (canvas text).
+/// Evaluated canvas text layer (Phase 2 R5).
 pub struct EvaluatedTextLayer {
     layer_id: str
     text: str = ""
     language: str = "en"
+    style: zonda.doc.TextStyle = default_text_style()
     transform: Transform2D = Transform2D.identity()
     opacity: f32 = 1.0
     raw_json: str = ""
 }
 
-/// Extension stub for R3 (animated captions).
+/// Evaluated animated caption layer (Phase 2 R5).
 pub struct EvaluatedCaptionLayer {
     track_id: str
+    active_clip_id: Option<str> = .None
+    active_word_index: Option<u64> = .None
     full_text: str = ""
     language: str = "en"
+    mode: zonda.doc.CaptionAnimationMode = .WordHighlight
+    font_family: str = "sans-serif"
+    font_size: f32 = 24.0
+    alignment: zonda.doc.TextAlignment = .Center
+    max_width: Option<f32> = .None
+    base_color: zonda.doc.ColorRgba = zonda.doc.ColorRgba.from_u8(255u8, 255u8, 255u8, 255u8)
+    active_color: zonda.doc.ColorRgba = zonda.doc.ColorRgba.from_u8(255u8, 255u8, 255u8, 255u8)
+    spoken_color: zonda.doc.ColorRgba = zonda.doc.ColorRgba.from_u8(255u8, 255u8, 255u8, 255u8)
+    background_pill: Option<zonda.doc.CaptionPillStyle> = .None
+    outline: Option<zonda.doc.CaptionOutlineStyle> = .None
+    shadow: Option<zonda.doc.CaptionShadowStyle> = .None
+    words: Vec<zonda.doc.EvaluatedCaptionWord> = []
     transform: Transform2D = Transform2D.identity()
     opacity: f32 = 1.0
     raw_json: str = ""
@@ -284,15 +299,24 @@ pub struct EvaluatedAudioLayer {
     media_id: str
 }
 
-/// Extension stub for R5 (built-in shader filters).
+/// Evaluated layer with one or more built-in shader filter passes (Phase 2 R6).
 pub struct EvaluatedFilteredLayer {
     layer_id: str = ""
+    source: Option<EvaluatedVisualSource> = .None
+    filters: Vec<EvaluatedShaderPass> = []
     raw_json: str = ""
 }
 
-/// Extension stub for R5 (clip-to-clip transitions).
+/// Evaluated clip-to-clip transition layer (Phase 2 R6).
 pub struct EvaluatedTransitionLayer {
     transition_id: str
+    from: Option<EvaluatedTransitionInput> = .None
+    to: Option<EvaluatedTransitionInput> = .None
+    shader: Option<EvaluatedShaderPass> = .None
+    overlap_start: i64 = 0
+    overlap_duration: i64 = 0
+    elapsed_ticks: i64 = 0
+    progress_bps: u16 = 0u16
     progress: f32 = 0.0
     raw_json: str = ""
 }
@@ -346,7 +370,7 @@ pub fn EvaluatedFrame.from_scene(scene: EvaluatedScene) -> EvaluatedFrame {
     }
 }
 
-priv fn clone_fill(f: ShapeFill) -> ShapeFill {
+fn clone_fill(f: ShapeFill) -> ShapeFill {
     match f {
         .None => .None,
         .Solid(c) => .Solid(c),
@@ -374,19 +398,13 @@ priv fn clone_layer(l: EvaluatedLayer) -> EvaluatedLayer {
             shape: ShapeLayer { geometry: v.shape.geometry, fill: clone_fill(v.shape.fill), stroke: v.shape.stroke },
             transform: v.transform, opacity: v.opacity,
         }),
-        .Text(v) => .Text(EvaluatedTextLayer {
-            layer_id: v.layer_id.clone(), text: v.text.clone(), language: v.language.clone(),
-            transform: v.transform, opacity: v.opacity, raw_json: v.raw_json.clone(),
-        }),
-        .Caption(v) => .Caption(EvaluatedCaptionLayer {
-            track_id: v.track_id.clone(), full_text: v.full_text.clone(), language: v.language.clone(),
-            transform: v.transform, opacity: v.opacity, raw_json: v.raw_json.clone(),
-        }),
+        .Text(v) => .Text(clone_text_layer(v)),
+        .Caption(v) => .Caption(clone_caption_layer(v)),
         .Audio(v) => .Audio(EvaluatedAudioLayer {
             track_id: v.track_id.clone(), clip_id: v.clip_id.clone(), media_id: v.media_id.clone(),
         }),
-        .Filtered(v) => .Filtered(EvaluatedFilteredLayer { layer_id: v.layer_id.clone(), raw_json: v.raw_json.clone() }),
-        .Transition(v) => .Transition(EvaluatedTransitionLayer { transition_id: v.transition_id.clone(), progress: v.progress, raw_json: v.raw_json.clone() }),
+        .Filtered(v) => .Filtered(clone_filtered_layer(v)),
+        .Transition(v) => .Transition(clone_transition_layer(v)),
     }
 }
 
@@ -507,11 +525,11 @@ pub enum Picture {
     Frame(EvaluatedFrame),
 }
 
-priv fn json_err(field: str, err: std.json.Bad) -> RenderError {
+fn json_err(field: str, err: std.json.Bad) -> RenderError {
     RenderError.InvalidField { field: field.clone(), reason: err.format() }
 }
 
-priv fn parse_color_cursor(c: std.json.Cursor) -> ColorRgba fails { RenderError } {
+fn parse_color_cursor(c: std.json.Cursor) -> ColorRgba fails { RenderError } {
     try {
         ColorRgba {
             r: c.field("r")?.as_f64()?.to_f32(),
@@ -522,7 +540,7 @@ priv fn parse_color_cursor(c: std.json.Cursor) -> ColorRgba fails { RenderError 
     } catch { e => fail json_err("color", e) }
 }
 
-priv fn parse_transform_cursor(c: std.json.Cursor) -> Transform2D fails { RenderError } {
+fn parse_transform_cursor(c: std.json.Cursor) -> Transform2D fails { RenderError } {
     try {
         Transform2D {
             x: c.field("x")?.as_f64()?.to_f32(),
@@ -534,14 +552,14 @@ priv fn parse_transform_cursor(c: std.json.Cursor) -> Transform2D fails { Render
     } catch { e => fail json_err("transform", e) }
 }
 
-priv fn parse_storage_str(s: str) -> MediaStorage fails { RenderError } {
+fn parse_storage_str(s: str) -> MediaStorage fails { RenderError } {
     if s == "copied_asset" { .CopiedAsset }
     else if s == "reflinked_asset" { .ReflinkedAsset }
     else if s == "path_reference" { .PathReference }
     else { fail RenderError.InvalidField { field: "storage", reason: "unknown MediaStorage `${s}`" } }
 }
 
-priv fn parse_shape_cursor(c: std.json.Cursor) -> ShapeLayer fails { RenderError } {
+fn parse_shape_cursor(c: std.json.Cursor) -> ShapeLayer fails { RenderError } {
     let gc = try { c.field("geometry")? } catch { e => fail json_err("shape.geometry", e) }
     let prim = try { gc.field("primitive")?.as_str()? } catch { e => fail json_err("shape.geometry.primitive", e) }
     let geometry: ShapeGeometry = if prim == "rect" {
@@ -605,7 +623,7 @@ priv fn parse_shape_cursor(c: std.json.Cursor) -> ShapeLayer fails { RenderError
 
 const U32_MAX_U64: u64 = 4294967295u64
 
-priv fn parse_u32_field(cur: std.json.Cursor, field: str, err_name: str) -> u32 fails { RenderError } {
+fn parse_u32_field(cur: std.json.Cursor, field: str, err_name: str) -> u32 fails { RenderError } {
     let raw = try { cur.field(field)?.as_u64()? } catch { e => fail json_err(err_name, e) }
     if raw > U32_MAX_U64 {
         fail RenderError.InvalidField { field: err_name.clone(), reason: "value ${raw} exceeds u32::MAX" }
@@ -613,7 +631,7 @@ priv fn parse_u32_field(cur: std.json.Cursor, field: str, err_name: str) -> u32 
     raw.to_u32()
 }
 
-priv fn raw_cursor_str(c: std.json.Cursor) -> str fails { RenderError } {
+fn raw_cursor_str(c: std.json.Cursor) -> str fails { RenderError } {
     let raw = try { c.raw()? } catch { e => fail json_err("layer.raw", e) }
     try { std.text.from_utf8_slice(raw)? } catch { _ => fail RenderError.InvalidField { field: "layer.raw", reason: "invalid UTF-8" } }
 }
@@ -657,36 +675,18 @@ priv fn parse_layer_cursor(c: std.json.Cursor) -> EvaluatedLayer fails { RenderE
         let opacity = try { c.field("opacity")?.as_f64()?.to_f32() } catch { e => fail json_err("shape.opacity", e) }
         .Shape(EvaluatedShapeLayer { layer_id, shape: move shape, transform, opacity })
     } else if lk == "text" {
-        let layer_id = try { c.field("layer_id")?.as_str()? } catch { e => fail json_err("text.layer_id", e) }
-        let text = try { c.str_or("text", "")? } catch { e => fail json_err("text.text", e) }
-        let language = try { c.str_or("language", "en")? } catch { e => fail json_err("text.language", e) }
-        let opacity = try { c.f64_or("opacity", 1.0)?.to_f32() } catch { e => fail json_err("text.opacity", e) }
-        let transform = match (try { c.opt_field("transform")? } catch { e => fail json_err("text.transform", e) }) {
-            .Some(tc) => parse_transform_cursor(tc)?,
-            .None => Transform2D.identity(),
-        }
-        .Text(EvaluatedTextLayer { layer_id, text, language, transform, opacity, raw_json: raw_cursor_str(c)? })
+        .Text(parse_text_layer_cursor(c)?)
     } else if lk == "caption" {
-        let track_id = try { c.field("track_id")?.as_str()? } catch { e => fail json_err("caption.track_id", e) }
-        let full_text = try { c.str_or("full_text", "")? } catch { e => fail json_err("caption.full_text", e) }
-        let language = try { c.str_or("language", "en")? } catch { e => fail json_err("caption.language", e) }
-        let opacity = try { c.f64_or("opacity", 1.0)?.to_f32() } catch { e => fail json_err("caption.opacity", e) }
-        let transform = match (try { c.opt_field("transform")? } catch { e => fail json_err("caption.transform", e) }) {
-            .Some(tc) => parse_transform_cursor(tc)?,
-            .None => Transform2D.identity(),
-        }
-        .Caption(EvaluatedCaptionLayer { track_id, full_text, language, transform, opacity, raw_json: raw_cursor_str(c)? })
+        .Caption(parse_caption_layer_cursor(c)?)
     } else if lk == "audio" {
         let track_id = try { c.str_or("track_id", "")? } catch { e => fail json_err("audio.track_id", e) }
         let clip_id = try { c.str_or("clip_id", "")? } catch { e => fail json_err("audio.clip_id", e) }
         let media_id = try { c.str_or("media_id", "")? } catch { e => fail json_err("audio.media_id", e) }
         .Audio(EvaluatedAudioLayer { track_id, clip_id, media_id })
     } else if lk == "filtered" {
-        .Filtered(EvaluatedFilteredLayer { layer_id: "", raw_json: raw_cursor_str(c)? })
+        .Filtered(parse_filtered_layer_cursor(c)?)
     } else if lk == "transition" {
-        let transition_id = try { c.str_or("transition_id", "")? } catch { e => fail json_err("transition.transition_id", e) }
-        let progress = try { c.f64_or("progress", 0.0)?.to_f32() } catch { e => fail json_err("transition.progress", e) }
-        .Transition(EvaluatedTransitionLayer { transition_id, progress, raw_json: raw_cursor_str(c)? })
+        .Transition(parse_transition_layer_cursor(c)?)
     } else {
         fail RenderError.InvalidField { field: "layer_kind", reason: "unknown layer_kind `${lk}`" }
     }
