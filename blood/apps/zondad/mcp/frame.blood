@@ -403,7 +403,7 @@ fn render_one(
         .Scene(scene) => (scene.output_width, scene.output_height),
         .Frame(frame) => (frame.output_width, frame.output_height),
     }
-    let qa_dir = qa_folder(folder)?
+    let cache_qa_dir = qa_folder(folder)?
     let (fonts, cache) = load_project_fonts(folder, project)
     let deterministic_name: Option<str> = match snapshot_key {
         .Some((snapshot_id, payload_sha256)) => .Some(snapshot_qa_png_filename(
@@ -417,7 +417,7 @@ fn render_one(
         .None => .None,
     }
     if deterministic_name is .Some(file_name) {
-        if validated_cached_png(qa_dir, file_name, expected_width, expected_height) is .Some(hit) {
+        if validated_cached_png(cache_qa_dir, file_name, expected_width, expected_height) is .Some(hit) {
             let (output_path, png) = hit
             let report = layout_diagnostics(project, composition_id, target, fonts, cache)?
             let png_bytes = png.len()
@@ -504,13 +504,14 @@ fn render_one(
         e => fail EditError.Chat(.HostRejected { reason: e.message() })
     }
     let file_name = deterministic_name ?? qa_png_filename(deliverable_id, ask.target, ask.show_safe_zones)?
+    let qa_dir = qa_folder(folder)?
     let written = try { zonda.doc.write_atomic(qa_dir, file_name, png.view_of())? } catch {
         e => fail EditError.Chat(.HostRejected { reason: e.message() })
     }
     let canonical_written = try { std.sys.Fs.resolve(written)? } catch {
         _ => fail EditError.Chat(.HostRejected { reason: "cannot resolve `${written}`" })
     }
-    if !canonical_written.starts_with(qa_dir) {
+    if !is_within(canonical_written, qa_dir) {
         fail EditError.Chat(.PathTraversal { path: canonical_written })
     }
     let sha256 = zonda.doc.sha256_bytes(png.view_of())
@@ -618,26 +619,13 @@ pub fn inspect_layout_answer(
 /// Parses the strict `RenderFrameHttpRequest` body (`POST /v1/projects/render-frame`).
 fn decode_render_frame_http(body: [u8]) -> RenderFrameAsk fails { EditError } {
     let text = bounded_text(body)?
-    let r = zonda.doc.JsonReader.new(text)
-    let fields = try { r.read_raw_map()? } catch { e => fail bad_json(e) }
-    let allowed: Vec<str> = ["project_dir", "deliverable_id", "target", "show_safe_zones", "snapshot_id"]
-    for key in zonda.doc.sorted_keys(fields) {
-        if !allowed.contains(key) {
-            fail EditError.Refused {
-                status: 400,
-                message: "malformed JSON payload: unknown field `${key}`, expected one of `project_dir`, `deliverable_id`, `target`, `show_safe_zones`, `snapshot_id`",
-            }
-        }
-    }
-    let required = ["project_dir", "deliverable_id", "target"]
-    for key in required {
-        if !fields.contains(key) {
-            fail EditError.Refused {
-                status: 400,
-                message: "malformed JSON payload: missing field `${key}`",
-            }
-        }
-    }
+    let fields = try {
+        raw_fields(
+            text,
+            ["project_dir", "deliverable_id", "target", "show_safe_zones", "snapshot_id"],
+            ["project_dir", "deliverable_id", "target"],
+        )?
+    } catch { e => fail bad_json(e) }
     let project_dir = try { serde_text(fields.get_cloned("project_dir") ?? "")? } catch { e => fail bad_json(e) }
     let deliverable_id = try { serde_text(fields.get_cloned("deliverable_id") ?? "")? } catch { e => fail bad_json(e) }
     let show_safe_zones = match fields.get_cloned("show_safe_zones") {
@@ -666,11 +654,16 @@ fn decode_render_frame_http(body: [u8]) -> RenderFrameAsk fails { EditError } {
 }
 
 fn decode_http_target(raw: str) -> zonda.acp.RenderFrameTarget fails { EditError } {
-    let r = zonda.doc.JsonReader.new(raw)
-    let fields = try { r.read_raw_map()? } catch {
-        _ => fail EditError.Refused {
-            status: 400,
-            message: "malformed JSON payload: invalid type for `target`, expected a map",
+    let fields = try {
+        raw_fields(raw, ["kind", "page_index", "ticks"], ["kind"])?
+    } catch {
+        e => {
+            let probe = zonda.doc.JsonReader.new(raw)
+            if probe.peek() is .Some('{') { fail bad_json(e) }
+            fail EditError.Refused {
+                status: 400,
+                message: "malformed JSON payload: invalid type for `target`, expected a map",
+            }
         }
     }
 
