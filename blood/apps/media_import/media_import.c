@@ -9,6 +9,7 @@
 #include <limits.h>
 #include <stdatomic.h>
 #include <stdbool.h>
+#include <stdckdint.h>
 #include <stdint.h>
 #include <stdio.h>
 #include <stdlib.h>
@@ -111,6 +112,22 @@ static _Thread_local int64_t g_test_written_bytes = 0;
 void m2_test_set_fail_after_bytes(int64_t limit) {
     g_test_fail_after_bytes = limit;
     g_test_written_bytes = 0;
+}
+
+static int64_t sat_add_i64(int64_t a, int64_t b) {
+    int64_t out = 0;
+    if (ckd_add(&out, a, b)) {
+        return (b >= 0) ? INT64_MAX : INT64_MIN;
+    }
+    return out;
+}
+
+static int64_t sat_sub_i64(int64_t a, int64_t b) {
+    int64_t out = 0;
+    if (ckd_sub(&out, a, b)) {
+        return (b < 0) ? INT64_MAX : INT64_MIN;
+    }
+    return out;
 }
 
 static void ensure_ffmpeg_init(void) {
@@ -744,6 +761,64 @@ int32_t m2_is_same_filesystem(
     return same;
 }
 
+int32_t m2_canonicalize_dir(
+    const uint8_t *path_ptr,
+    size_t path_len,
+    uint8_t *canon_buf,
+    size_t canon_cap,
+    uint64_t *out_canon_len,
+    uint8_t *err_buf,
+    size_t err_cap,
+    int32_t *out_errno
+) {
+    if (out_errno) *out_errno = 0;
+    if (out_canon_len) *out_canon_len = 0;
+    if (has_forbidden_path_bytes_or_parent(path_ptr, path_len)) {
+        set_err((char *)err_buf, err_cap, "path traversal rejected");
+        return M2_ERR_PATH_TRAVERSAL;
+    }
+    char *path = dup_slice(path_ptr, path_len);
+    if (!path) {
+        set_err((char *)err_buf, err_cap, "out of memory");
+        return M2_ERR_IO;
+    }
+    char *canon = realpath(path, NULL);
+    if (!canon) {
+        int e = errno;
+        if (out_errno) *out_errno = e;
+        set_err((char *)err_buf, err_cap, path);
+        free(path);
+        return M2_ERR_IO;
+    }
+    struct stat st;
+    if (stat(canon, &st) != 0) {
+        int e = errno;
+        if (out_errno) *out_errno = e;
+        set_err((char *)err_buf, err_cap, canon);
+        free(canon);
+        free(path);
+        return M2_ERR_IO;
+    }
+    if (!S_ISDIR(st.st_mode)) {
+        set_err((char *)err_buf, err_cap, canon);
+        free(canon);
+        free(path);
+        return M2_ERR_NOT_A_DIRECTORY;
+    }
+    size_t clen = strlen(canon);
+    if (!canon_buf || clen > canon_cap) {
+        set_err((char *)err_buf, err_cap, "canonical path exceeds buffer");
+        free(canon);
+        free(path);
+        return M2_ERR_IO;
+    }
+    memcpy(canon_buf, canon, clen);
+    if (out_canon_len) *out_canon_len = (uint64_t)clen;
+    free(canon);
+    free(path);
+    return M2_OK;
+}
+
 // Test / diagnostic POSIX helpers: lstat info, mkfifo, symlink, chmod, set_len.
 // out_info[0]=dev, [1]=ino, [2]=nlink, [3]=size, [4]=mtime_sec, [5]=mtime_nsec, [6]=is_symlink, [7]=is_file
 int32_t m2_lstat_info(
@@ -976,9 +1051,11 @@ int32_t m2_probe_video(
         stream->codecpar->nb_coded_side_data,
         AV_PKT_DATA_DISPLAYMATRIX
     );
-    if (sd && sd->data && sd->size >= 36 && matrix_buf && matrix_cap >= 36) {
+    if (sd && sd->data && sd->size >= 20 && matrix_buf && matrix_cap >= 36) {
         out_fields[M2_VF_HAS_MATRIX] = 1;
-        memcpy(matrix_buf, sd->data, 36);
+        size_t copy_len = sd->size < 36 ? sd->size : 36;
+        memset(matrix_buf, 0, 36);
+        memcpy(matrix_buf, sd->data, copy_len);
     }
 
     out_fields[M2_VF_AVG_FPS_NUM] = stream->avg_frame_rate.num;
@@ -1207,10 +1284,10 @@ int32_t m2_probe_audio(
                 }
                 if (pkt->stream_index == aidx) {
                     int64_t dur = (pkt->duration > 0) ? pkt->duration : 0;
-                    total_dur += dur;
+                    total_dur = sat_add_i64(total_dur, dur);
                     if (pkt->pts != AV_NOPTS_VALUE) {
                         if (!has_pts || pkt->pts < min_pts) min_pts = pkt->pts;
-                        int64_t end = pkt->pts + dur;
+                        int64_t end = sat_add_i64(pkt->pts, dur);
                         if (!has_pts || end > max_end) max_end = end;
                         has_pts = true;
                     }
@@ -1218,7 +1295,7 @@ int32_t m2_probe_audio(
                 av_packet_unref(pkt);
             }
             av_packet_free(&pkt);
-            int64_t span = (has_pts && max_end > min_pts) ? (max_end - min_pts) : total_dur;
+            int64_t span = (has_pts && max_end > min_pts) ? sat_sub_i64(max_end, min_pts) : total_dur;
             out_fields[M2_AF_PACKET_SPAN] = (span > 0) ? span : 0;
         }
     }
@@ -1338,8 +1415,11 @@ static int write_resampled_frame(
         set_err(err_buf, err_cap, "extracted audio exceeds maximum byte limit");
         return M2_ERR_AUDIO_LIMIT_EXCEEDED;
     }
-    if (!resampled->data[0]) {
-        set_err(err_buf, err_cap, "resampled audio plane missing");
+    if (!resampled->data[0]
+        || resampled->linesize[0] < 0
+        || (uint64_t)resampled->linesize[0] < byte_len)
+    {
+        set_err(err_buf, err_cap, "resampled audio plane missing or shorter than sample count");
         return M2_ERR_DECODE_FAILED;
     }
     if (bfd_write(bfd, resampled->data[0], (size_t)byte_len, out_errno) != 0) {

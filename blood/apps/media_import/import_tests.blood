@@ -613,7 +613,7 @@ test "ttf_and_otf_import_as_portable_non_destructive_smart_media_and_reject_malf
         let hbytes = std.bytes.of_str(huge_ttf)
         assert MediaImportFfi.truncate(hbytes.view_of(), 512u64 * 1024 * 1024) == 0
         let huge_res = try smart_media_import(bad_proj, huge_ttf, "f5", ImportOptions.default())
-        assert huge_res is .Err(.AssetTooLarge { .. })
+        assert huge_res is .Err(.Doc(.AssetTooLarge { .. }))
 
         assert asset_count(bad_proj)? == 0
     }
@@ -752,5 +752,143 @@ test "atomic_staging_full_disk_and_readonly_failure_leaves_zero_temp_files" {
 
         assert ro_res is .Err(.Io { .. })
         assert asset_count(ro_proj)? == 0
+    }
+}
+
+// ============================================================================
+// Review regression tests: upfront project_dir validation (M2) and MKV overflow (M1)
+// ============================================================================
+
+test "smart_media_import_rejects_missing_and_nondir_project_dir_upfront_even_for_large_source" {
+    provide { MediaImportFfi, std.sys.Host } {
+        let td = std.r#test.TempDir.with_prefix("zonda_m2_projdir")?
+        defer std.r#test.TempDir.close_quiet(move td)
+
+        // >25 MiB valid MP4 source (would otherwise take the large PathReference/reflink path).
+        let large_src = td.join("large_clip.mp4")?
+        write_large_valid_mp4(large_src, MAX_COPY_IMPORT_BYTES + 4096)?
+
+        // 1. Missing project_dir must fail with Io (ENOENT) even for >25 MiB source.
+        let missing_proj = td.join("does_not_exist_proj")?
+        let r_missing = try smart_media_import(missing_proj, large_src, "media-missing-proj", ImportOptions.default())
+        assert r_missing is .Err(.Io { .. })
+
+        // 2. Non-directory project_dir (regular file) must fail with Doc(NotADirectory) even for >25 MiB source.
+        let file_proj = td.join("not_a_dir")?
+        std.sys.write_text(file_proj, "regular file, not a directory")?
+        let r_nondir = try smart_media_import(file_proj, large_src, "media-nondir-proj", ImportOptions.default())
+        assert r_nondir is .Err(.Doc(.NotADirectory { .. }))
+
+        // 3. Upfront ordering check: both checks must trigger BEFORE touching source_path (even if source is missing).
+        let missing_src = td.join("also_missing.mp4")?
+        let r_order_missing = try smart_media_import(missing_proj, missing_src, "media-order-1", ImportOptions.default())
+        match r_order_missing {
+            .Err(.Io { path, .. }) => assert path == missing_proj,
+            _ => assert false,
+        }
+        let r_order_nondir = try smart_media_import(file_proj, missing_src, "media-order-2", ImportOptions.default())
+        assert r_order_nondir is .Err(.Doc(.NotADirectory { .. }))
+    }
+}
+
+priv fn push_ebml_vint_size(mut buf: std.bytes.Bytes, value: u64) {
+    if value < 0x7Fu64 {
+        buf.push_byte((0x80u64 | value).to_u8())
+    } else {
+        buf.push_byte((0x40u64 | ((value >> 8) & 0x3Fu64)).to_u8())
+        buf.push_byte((value & 0xFFu64).to_u8())
+    }
+}
+
+priv fn ebml_elem(id: [u8], payload: [u8]) -> Vec<u8> {
+    let out = std.bytes.Bytes.with_capacity(id.len() + 2 + payload.len())
+    out.push_bytes(id)
+    push_ebml_vint_size(mut out, payload.len())
+    out.push_bytes(payload)
+    std.bytes.Bytes.into_vec(move out)
+}
+
+/// Builds a minimal Matroska Opus audio file with no header Duration, `rel_ts = 100`, and
+/// `BlockDuration = i64::MAX - 15` (triggers signed int64 overflow in `total_dur += dur`,
+/// `pts + dur`, and `max_end - min_pts` if packet duration scanning does not saturate).
+priv fn build_overflow_block_duration_mkv() -> Vec<u8> {
+    // EBML header: DocType="matroska", DocTypeVersion=4, DocTypeReadVersion=2.
+    let ebml_body = std.bytes.Bytes.new()
+    ebml_body.push_bytes(ebml_elem([0x42u8, 0x82u8], std.bytes.of_str("matroska").view_of()).view_of())
+    ebml_body.push_bytes(ebml_elem([0x42u8, 0x87u8], [4u8]).view_of())
+    ebml_body.push_bytes(ebml_elem([0x42u8, 0x85u8], [2u8]).view_of())
+    let ebml = ebml_elem([0x1Au8, 0x45u8, 0xDFu8, 0xA3u8], ebml_body.view_of())
+
+    // Segment Info: TimestampScale = 1_000_000 (1 ms), deliberately NO Duration element.
+    let info_body = std.bytes.Bytes.new()
+    info_body.push_bytes(ebml_elem([0x2Au8, 0xD7u8, 0xB1u8], [0x0Fu8, 0x42u8, 0x40u8]).view_of())
+    let info = ebml_elem([0x15u8, 0x49u8, 0xA9u8, 0x66u8], info_body.view_of())
+
+    // OpusHead (19 bytes): "OpusHead", version=1, ch=1, pre-skip=0, rate=48000, gain=0, map=0.
+    let opus_head: Vec<u8> = [
+        'O', 'p', 'u', 's', 'H', 'e', 'a', 'd',
+        1u8, 1, 0, 0,
+        0x80, 0xBB, 0x00, 0x00,
+        0, 0, 0,
+    ]
+    // Audio settings: SamplingFrequency = 48000.0 (IEEE-754 f32 0x473B8000), Channels = 1.
+    let audio_body = std.bytes.Bytes.new()
+    audio_body.push_bytes(ebml_elem([0xB5u8], [0x47u8, 0x3Bu8, 0x80u8, 0x00u8]).view_of())
+    audio_body.push_bytes(ebml_elem([0x9Fu8], [1u8]).view_of())
+    let audio_el = ebml_elem([0xE1u8], audio_body.view_of())
+
+    // TrackEntry: TrackNumber=1, TrackUID=1, TrackType=2 (audio), CodecID="A_OPUS", CodecPrivate, Audio.
+    let te_body = std.bytes.Bytes.new()
+    te_body.push_bytes(ebml_elem([0xD7u8], [1u8]).view_of())
+    te_body.push_bytes(ebml_elem([0x73u8, 0xC5u8], [1u8]).view_of())
+    te_body.push_bytes(ebml_elem([0x83u8], [2u8]).view_of())
+    te_body.push_bytes(ebml_elem([0x86u8], std.bytes.of_str("A_OPUS").view_of()).view_of())
+    te_body.push_bytes(ebml_elem([0x63u8, 0xA2u8], opus_head.view_of()).view_of())
+    te_body.push_bytes(audio_el.view_of())
+    let tracks = ebml_elem([0x16u8, 0x54u8, 0xAEu8, 0x6Bu8], ebml_elem([0xAEu8], te_body.view_of()).view_of())
+
+    // Block: track=1 (0x81), rel_ts=100 (0x00, 0x64), flags=0x00, 3-byte Opus silent frame.
+    let blk_payload: Vec<u8> = [0x81u8, 0x00, 0x64, 0x00, 0xFC, 0xFF, 0xFE]
+    let blk = ebml_elem([0xA1u8], blk_payload.view_of())
+    // BlockDuration = INT64_MAX - 15 = 0x7FFFFFFFFFFFFFF0.
+    let blk_dur = ebml_elem(
+        [0x9Bu8],
+        [0x7Fu8, 0xFF, 0xFF, 0xFF, 0xFF, 0xFF, 0xFF, 0xF0],
+    )
+    let bg_body = std.bytes.Bytes.new()
+    bg_body.push_bytes(blk.view_of())
+    bg_body.push_bytes(blk_dur.view_of())
+    let bg = ebml_elem([0xA0u8], bg_body.view_of())
+
+    // Cluster: Timestamp=0, two BlockGroups (triggers both `pts + dur` and `total_dur += dur`).
+    let cl_body = std.bytes.Bytes.new()
+    cl_body.push_bytes(ebml_elem([0xE7u8], [0u8]).view_of())
+    cl_body.push_bytes(bg.view_of())
+    cl_body.push_bytes(bg.view_of())
+    let cluster = ebml_elem([0x1Fu8, 0x43u8, 0xB6u8, 0x75u8], cl_body.view_of())
+
+    let seg_body = std.bytes.Bytes.new()
+    seg_body.push_bytes(info.view_of())
+    seg_body.push_bytes(tracks.view_of())
+    seg_body.push_bytes(cluster.view_of())
+    let segment = ebml_elem([0x18u8, 0x53u8, 0x80u8, 0x67u8], seg_body.view_of())
+
+    let file = std.bytes.Bytes.with_capacity(ebml.len() + segment.len())
+    file.push_bytes(ebml.view_of())
+    file.push_bytes(segment.view_of())
+    std.bytes.Bytes.into_vec(move file)
+}
+
+test "probe_audio_handles_overflowing_matroska_block_duration_without_ub" {
+    provide { MediaImportFfi, std.sys.Host } {
+        let td = std.r#test.TempDir.with_prefix("zonda_m2_mkv_ovf")?
+        defer std.r#test.TempDir.close_quiet(move td)
+        let mkv = td.join("overflow_dur.mkv")?
+        std.sys.Fs.write(mkv, build_overflow_block_duration_mkv())?
+
+        // Packet span saturates to INT64_MAX - 100 (or INT64_MAX); converting to ticks must fail
+        // cleanly with TimeError.Overflow rather than crashing or triggering signed overflow UB.
+        let r = try probe_audio(mkv)
+        assert r is .Err(.Time(.Overflow))
     }
 }

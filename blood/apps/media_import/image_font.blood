@@ -1,41 +1,7 @@
-/// Image magic/dimension/structure validation, SFNT font validation, and asset filename checks,
-/// ported from `crates/zonda-doc/src/{media,font}.rs`.
+/// Image magic routing and thin `MediaError`-adapting wrappers over `zonda.doc`
+/// (`blood/pkg/doc/{image_check,font_info,media_files}.blood`), ported from
+/// `crates/zonda-media/src/import.rs`.
 namespace media_import
-
-const MAX_FONT_TABLES: u64 = 128
-const MAX_FONT_AXES: u16 = 64
-const MAX_KERN_SUBTABLES: u64 = 64
-const MAX_FONT_VARIATION_WORK: u64 = 16_384
-
-// ============================================================================
-// Binary reading helpers
-// ============================================================================
-
-priv fn u16_be(b: [u8], off: u64) -> u16 {
-    (b[off].to_u16() << 8) | b[off + 1].to_u16()
-}
-
-priv fn u32_be(b: [u8], off: u64) -> u32 {
-    (b[off].to_u32() << 24)
-        | (b[off + 1].to_u32() << 16)
-        | (b[off + 2].to_u32() << 8)
-        | b[off + 3].to_u32()
-}
-
-priv fn u16_le(b: [u8], off: u64) -> u16 {
-    b[off].to_u16() | (b[off + 1].to_u16() << 8)
-}
-
-priv fn u32_le(b: [u8], off: u64) -> u32 {
-    b[off].to_u32()
-        | (b[off + 1].to_u32() << 8)
-        | (b[off + 2].to_u32() << 16)
-        | (b[off + 3].to_u32() << 24)
-}
-
-priv fn i32_le(b: [u8], off: u64) -> i32 {
-    u32_le(b, off).cast_signed()
-}
 
 priv fn bytes_eq4(b: [u8], off: u64, a: u8, c: u8, d: u8, e: u8) -> bool {
     if off + 4 > b.len() { return false }
@@ -50,60 +16,52 @@ priv fn starts_with_str(b: [u8], s: str) -> bool {
     true
 }
 
-// ============================================================================
-// Asset filename validation & disambiguation
-// ============================================================================
-
-/// Validates a single-component asset filename (no separators, traversal, NUL, or blank).
+/// Validates a single-component asset filename by delegating to `zonda.doc`.
 pub fn validate_asset_file_name(name: str) -> str fails { MediaError } {
-    if zonda.doc.is_blank(name) {
-        fail MediaError.Doc(zonda.doc.DocError.InvalidField {
-            field: "asset_file_name",
-            reason: "asset file name cannot be empty or whitespace",
-        })
+    let r = try zonda.doc.validate_asset_file_name(name)
+    match r {
+        .Ok(v) => v,
+        .Err(d) => fail MediaError.Doc(d),
     }
-    if name == "."
-        || name == ".."
-        || name.contains("..")
-        || name.contains("/")
-        || name.contains("\\")
-        || zonda.doc.contains_nul(name)
-    {
-        fail MediaError.Doc(zonda.doc.DocError.PathTraversal { path: name.clone() })
-    }
-    name.clone()
 }
 
-/// Extracts the final path component of `path` as the default asset filename.
+/// Extracts the final path component of `source_path` (matching Rust's `Path::file_name`)
+/// as the default asset filename and validates it via `zonda.doc.validate_asset_file_name`.
 pub fn requested_asset_name(source_path: str, explicit: Option<str>) -> str fails { MediaError } {
     let raw = match explicit {
         .Some(name) => name,
         .None => {
-            let n = source_path.len()
-            let end = n
-            while end > 0 && source_path.byte(end - 1) == '/' {
-                end -= 1
+            let scan = source_path.len()
+            let inferred: Option<str> = .None
+            loop {
+                while scan > 0 && source_path.byte(scan - 1) == '/' {
+                    scan -= 1
+                }
+                if scan == 0 { break }
+                let seg_end = scan
+                while scan > 0 && source_path.byte(scan - 1) != '/' {
+                    scan -= 1
+                }
+                let seg = "${source_path[scan..seg_end]}"
+                if seg == "." { continue }
+                if seg == ".." { break }
+                inferred = .Some(seg)
+                break
             }
-            if end == 0 {
+            let .Some(name) = inferred else {
                 fail MediaError.Doc(zonda.doc.DocError.InvalidField {
                     field: "asset_file_name",
                     reason: "source path must end with a valid UTF-8 file name",
                 })
             }
-            let start = end
-            while start > 0 && source_path.byte(start - 1) != '/' {
-                start -= 1
-            }
-            "${source_path[start..end]}"
+            name
         },
     }
     validate_asset_file_name(raw)?
 }
 
-// ============================================================================
-// Image magic, dimension probing, and complete-structure validation
-// ============================================================================
-
+/// Returns `true` for standard still image container magic bytes (PNG, JPEG, BMP, WebP, GIF),
+/// so `smart_media_import` routes them away from FFmpeg's `image2` demuxer.
 pub fn is_known_image_magic(bytes: [u8]) -> bool {
     let is_png = bytes.len() >= 8
         && bytes[0] == 0x89u8
@@ -123,823 +81,36 @@ pub fn is_known_image_magic(bytes: [u8]) -> bool {
     is_png || is_jpeg || is_bmp || is_webp || is_gif
 }
 
-priv fn probe_png(bytes: [u8]) -> Option<(u32, u32)> {
-    if bytes.len() < 24 { return .None }
-    if bytes[0] != 0x89u8 || bytes[1] != 'P' || bytes[2] != 'N' || bytes[3] != 'G'
-        || bytes[4] != 0x0Du8 || bytes[5] != 0x0Au8 || bytes[6] != 0x1Au8 || bytes[7] != 0x0Au8
-    {
-        return .None
-    }
-    let ihdr_len = u32_be(bytes, 8)
-    if ihdr_len < 13 || !bytes_eq4(bytes, 12, 'I', 'H', 'D', 'R') {
-        return .None
-    }
-    .Some((u32_be(bytes, 16), u32_be(bytes, 20)))
-}
-
-priv fn probe_jpeg(bytes: [u8]) -> Option<(u32, u32)> {
-    if bytes.len() < 2 || bytes[0] != 0xFFu8 || bytes[1] != 0xD8u8 {
-        return .None
-    }
-    let i: u64 = 2
-    while i < bytes.len() {
-        while i < bytes.len() && bytes[i] == 0xFFu8 {
-            i += 1
-        }
-        if i >= bytes.len() { return .None }
-        let marker = bytes[i]
-        i += 1
-        if marker == 0xD9u8 || marker == 0xDAu8 { return .None }
-        if i + 2 > bytes.len() { return .None }
-        let seg_len = u16_be(bytes, i).to_u64()
-        if seg_len < 2 { return .None }
-        let is_sof = (marker >= 0xC0u8 && marker <= 0xC3u8)
-            || (marker >= 0xC5u8 && marker <= 0xC7u8)
-            || (marker >= 0xC9u8 && marker <= 0xCBu8)
-            || (marker >= 0xCDu8 && marker <= 0xCFu8)
-        if is_sof {
-            if seg_len < 7 || i + 7 > bytes.len() { return .None }
-            let h = u16_be(bytes, i + 3).to_u32()
-            let w = u16_be(bytes, i + 5).to_u32()
-            return .Some((w, h))
-        }
-        if i + seg_len > bytes.len() { return .None }
-        i += seg_len
-    }
-    .None
-}
-
-priv fn probe_bmp(bytes: [u8]) -> Option<(u32, u32)> {
-    if bytes.len() < 26 || bytes[0] != 'B' || bytes[1] != 'M' { return .None }
-    let dib_size = u32_le(bytes, 14)
-    if dib_size < 40 { return .None }
-    let w = i32_le(bytes, 18)
-    let h = i32_le(bytes, 22)
-    if w <= 0 || h == 0 { return .None }
-    .Some((w.to_i64().unsigned_abs().to_u32(), h.to_i64().unsigned_abs().to_u32()))
-}
-
-priv fn probe_webp(bytes: [u8]) -> Option<(u32, u32)> {
-    if bytes.len() < 16 || !starts_with_str(bytes, "RIFF") || !bytes_eq4(bytes, 8, 'W', 'E', 'B', 'P') {
-        return .None
-    }
-    if bytes_eq4(bytes, 12, 'V', 'P', '8', 'X') {
-        if bytes.len() < 30 { return .None }
-        let w_m1 = bytes[24].to_u32() | (bytes[25].to_u32() << 8) | (bytes[26].to_u32() << 16)
-        let h_m1 = bytes[27].to_u32() | (bytes[28].to_u32() << 8) | (bytes[29].to_u32() << 16)
-        return .Some((w_m1 + 1, h_m1 + 1))
-    }
-    if bytes_eq4(bytes, 12, 'V', 'P', '8', ' ') {
-        if bytes.len() < 30 { return .None }
-        if bytes[23] != 0x9Du8 || bytes[24] != 0x01u8 || bytes[25] != 0x2Au8 { return .None }
-        let w = (u16_le(bytes, 26) & 0x3FFFu16).to_u32()
-        let h = (u16_le(bytes, 28) & 0x3FFFu16).to_u32()
-        return .Some((w, h))
-    }
-    if bytes_eq4(bytes, 12, 'V', 'P', '8', 'L') {
-        if bytes.len() < 25 || bytes[20] != 0x2Fu8 { return .None }
-        let bits = u32_le(bytes, 21)
-        let w = (bits & 0x3FFFu32) + 1
-        let h = ((bits >> 14) & 0x3FFFu32) + 1
-        return .Some((w, h))
-    }
-    .None
-}
-
-priv fn probe_gif(bytes: [u8]) -> Option<(u32, u32)> {
-    if bytes.len() < 10 { return .None }
-    if !starts_with_str(bytes, "GIF87a") && !starts_with_str(bytes, "GIF89a") { return .None }
-    .Some((u16_le(bytes, 6).to_u32(), u16_le(bytes, 8).to_u32()))
-}
-
-priv fn jpeg_has_eoi_after_sos(bytes: [u8]) -> bool {
-    let at: u64 = 2
-    while at < bytes.len() {
-        while at < bytes.len() && bytes[at] != 0xFFu8 { at += 1 }
-        while at < bytes.len() && bytes[at] == 0xFFu8 { at += 1 }
-        if at >= bytes.len() { return false }
-        let marker = bytes[at]
-        at += 1
-        if marker == 0xDAu8 {
-            // Search remaining bytes for EOI (0xFF 0xD9).
-            let j = at
-            while j + 1 < bytes.len() {
-                if bytes[j] == 0xFFu8 && bytes[j + 1] == 0xD9u8 { return true }
-                j += 1
-            }
-            return false
-        }
-        if marker == 0xD9u8 { return false }
-        if marker == 0x00u8 || marker == 0x01u8 || (marker >= 0xD0u8 && marker <= 0xD7u8) {
-            continue
-        }
-        if at + 2 > bytes.len() { return false }
-        let seg_len = u16_be(bytes, at).to_u64()
-        if seg_len < 2 || at + seg_len > bytes.len() { return false }
-        at += seg_len
-    }
-    false
-}
-
-priv fn webp_has_picture(bytes: [u8], total_expected: u64) -> bool {
-    let off: u64 = 12
-    while off + 8 <= total_expected {
-        let len = u32_le(bytes, off + 4).to_u64()
-        let data_start = off + 8
-        if data_start + len > total_expected { return false }
-        if len > 0
-            && (bytes_eq4(bytes, off, 'V', 'P', '8', ' ')
-                || bytes_eq4(bytes, off, 'V', 'P', '8', 'L')
-                || bytes_eq4(bytes, off, 'A', 'N', 'M', 'F'))
-        {
-            return true
-        }
-        let padded = len + (len % 2)
-        if data_start + padded > total_expected { break }
-        off = data_start + padded
-    }
-    false
-}
-
-priv fn bmp_rle_is_complete(bytes: [u8], start: u64, width: u32, height: u32, is_rle4: bool) -> bool {
-    let w = width.to_u64()
-    let h = height.to_u64()
-    let x: u64 = 0
-    let y: u64 = 0
-    let at = start
-    while y < h && !(y + 1 == h && x >= w) {
-        if at + 2 > bytes.len() { return false }
-        let count = bytes[at]
-        let value = bytes[at + 1]
-        at += 2
-        if count == 0 && value == 0 {
-            x = 0
-            y += 1
-        } else if count == 0 && value == 1 {
-            return true
-        } else if count == 0 && value == 2 {
-            if at + 2 > bytes.len() { return false }
-            x += bytes[at].to_u64()
-            y += bytes[at + 1].to_u64()
-            at += 2
-        } else if count == 0 {
-            let pixels = value.to_u64()
-            let len = if is_rle4 { (pixels + 1) / 2 } else { pixels }
-            let padded = len + (len % 2)
-            if at + padded > bytes.len() { return false }
-            at += padded
-            x += pixels
-        } else {
-            x += count.to_u64()
-        }
-    }
-    true
-}
-
-priv fn gif_color_table_len(flags: u8) -> u64 {
-    if (flags & 0x80u8) == 0 {
-        0u64
-    } else {
-        3u64 << ((flags & 0x07u8).to_u64() + 1)
-    }
-}
-
-priv fn gif_skip_sub_blocks(bytes: [u8], start: u64) -> Option<u64> {
-    let at = start
-    while at < bytes.len() {
-        let len = bytes[at].to_u64()
-        if at + 1 + len > bytes.len() { return .None }
-        at = at + 1 + len
-        if len == 0 { return .Some(at) }
-    }
-    .None
-}
-
-priv fn gif_has_picture_and_trailer(bytes: [u8]) -> bool {
-    if bytes.len() < 14 { return false }
-    let at = 13 + gif_color_table_len(bytes[10])
-    let has_picture = false
-    while at < bytes.len() {
-        let b = bytes[at]
-        if b == 0x00u8 {
-            at += 1
-        } else if b == 0x21u8 {
-            let .Some(next) = gif_skip_sub_blocks(bytes, at + 2) else { return false }
-            at = next
-        } else if b == 0x2Cu8 {
-            if at + 11 > bytes.len() { return false }
-            let flags = bytes[at + 9]
-            let data_off = at + 11 + gif_color_table_len(flags)
-            let .Some(next) = gif_skip_sub_blocks(bytes, data_off) else { return false }
-            at = next
-            has_picture = true
-        } else if b == 0x3Bu8 {
-            return has_picture
-        } else {
-            return false
-        }
-    }
-    false
-}
-
-/// Probes dimensions and validates complete image structure (PNG, JPEG, BMP, WebP, GIF).
-pub fn validate_and_probe_image(bytes: [u8], path: str) -> (u32, u32) fails { MediaError } {
-    if bytes.is_empty() {
-        fail MediaError.InvalidImage { path: path.clone(), reason: "image file is empty" }
-    }
-    let dims: Option<(u32, u32)> = match probe_png(bytes) {
-        .Some(d) => .Some(d),
-        .None => match probe_jpeg(bytes) {
-            .Some(d) => .Some(d),
-            .None => match probe_bmp(bytes) {
-                .Some(d) => .Some(d),
-                .None => match probe_webp(bytes) {
-                    .Some(d) => .Some(d),
-                    .None => probe_gif(bytes),
-                },
-            },
-        },
-    }
-    let .Some((width, height)) = dims else {
-        fail MediaError.InvalidImage { path: path.clone(), reason: "unrecognized or corrupted image header" }
-    }
-    if width == 0 || height == 0 {
-        fail MediaError.InvalidImage { path: path.clone(), reason: "image dimensions must be non-zero" }
-    }
-    if width > MAX_CANVAS_DIMENSION || height > MAX_CANVAS_DIMENSION {
-        fail MediaError.InvalidImage { path: path.clone(), reason: "image dimensions exceed maximum supported limit" }
-    }
-
-    // Complete structure validation matching `crates/zonda-doc/src/media.rs`.
-    if bytes.len() >= 8 && bytes[0] == 0x89u8 && bytes[1] == 'P' && bytes[2] == 'N' && bytes[3] == 'G' {
-        let offset: u64 = 8
-        let saw_ihdr = false
-        let saw_idat = false
-        let saw_iend = false
-        while offset < bytes.len() {
-            if offset + 12 > bytes.len() {
-                fail MediaError.InvalidImage { path: path.clone(), reason: "truncated PNG chunk" }
-            }
-            let chunk_len = u32_be(bytes, offset).to_u64()
-            let crc_end = offset + 12 + chunk_len
-            if crc_end > bytes.len() {
-                fail MediaError.InvalidImage { path: path.clone(), reason: "truncated PNG chunk payload or CRC" }
-            }
-            if !saw_ihdr {
-                if !bytes_eq4(bytes, offset + 4, 'I', 'H', 'D', 'R') || chunk_len != 13 {
-                    fail MediaError.InvalidImage { path: path.clone(), reason: "PNG must begin with valid 13-byte IHDR chunk" }
-                }
-                saw_ihdr = true
-            } else if bytes_eq4(bytes, offset + 4, 'I', 'D', 'A', 'T') {
-                if chunk_len > 0 { saw_idat = true }
-            } else if bytes_eq4(bytes, offset + 4, 'I', 'E', 'N', 'D') {
-                if chunk_len != 0 {
-                    fail MediaError.InvalidImage { path: path.clone(), reason: "PNG IEND chunk must be empty" }
-                }
-                saw_iend = true
-                break
-            }
-            offset = crc_end
-        }
-        if !saw_ihdr || !saw_idat || !saw_iend {
-            fail MediaError.InvalidImage { path: path.clone(), reason: "incomplete or truncated PNG image data" }
-        }
-        return (width, height)
-    }
-
-    if bytes.len() >= 2 && bytes[0] == 0xFFu8 && bytes[1] == 0xD8u8 {
-        if !jpeg_has_eoi_after_sos(bytes) {
-            fail MediaError.InvalidImage { path: path.clone(), reason: "truncated JPEG missing EOI marker" }
-        }
-        return (width, height)
-    }
-
-    if bytes.len() >= 12 && starts_with_str(bytes, "RIFF") && bytes_eq4(bytes, 8, 'W', 'E', 'B', 'P') {
-        let riff_len = u32_le(bytes, 4).to_u64()
-        let total_expected = riff_len + 8
-        if total_expected < 16 || bytes.len() < total_expected {
-            fail MediaError.InvalidImage { path: path.clone(), reason: "truncated WebP payload" }
-        }
-        if !webp_has_picture(bytes, total_expected) {
-            fail MediaError.InvalidImage { path: path.clone(), reason: "WebP has no complete picture data" }
-        }
-        return (width, height)
-    }
-
-    if bytes.len() >= 54 && bytes[0] == 'B' && bytes[1] == 'M' {
-        let pixel_offset = u32_le(bytes, 10).to_u64()
-        if pixel_offset < 54 || pixel_offset >= bytes.len() {
-            fail MediaError.InvalidImage { path: path.clone(), reason: "truncated BMP pixel payload" }
-        }
-        let bpp = u16_le(bytes, 28).to_u64()
-        let compression = u32_le(bytes, 30)
-        if compression == 1 || compression == 2 {
-            if !bmp_rle_is_complete(bytes, pixel_offset, width, height, compression == 2) {
-                fail MediaError.InvalidImage { path: path.clone(), reason: "truncated BMP pixel payload" }
-            }
-        } else {
-            let expected: u64 = if compression == 0 || compression == 3 || compression == 6 {
-                let row_bits = width.to_u64() * bpp
-                let row_bytes = ((row_bits + 31) / 32) * 4
-                row_bytes * height.to_u64()
-            } else {
-                u32_le(bytes, 34).to_u64()
-            }
-            if bytes.len() - pixel_offset < expected {
-                fail MediaError.InvalidImage { path: path.clone(), reason: "truncated BMP pixel payload" }
-            }
-        }
-        return (width, height)
-    }
-
-    if starts_with_str(bytes, "GIF87a") || starts_with_str(bytes, "GIF89a") {
-        if !gif_has_picture_and_trailer(bytes) {
-            fail MediaError.InvalidImage { path: path.clone(), reason: "incomplete or truncated GIF image data" }
-        }
-        return (width, height)
-    }
-
-    fail MediaError.InvalidImage { path: path.clone(), reason: "unsupported or incomplete image format" }
-}
-
-// ============================================================================
-// Font candidate detection & SFNT validation (matching `crates/zonda-doc/src/font.rs`)
-// ============================================================================
-
-priv fn ascii_lower(b: u8) -> u8 {
-    if b >= 'A' && b <= 'Z' { b + 32 } else { b }
-}
-
-priv fn eq_ascii_ci(s: str, target: str) -> bool {
-    if s.len() != target.len() { return false }
-    for i in 0..s.len() {
-        if ascii_lower(s.byte(i)) != ascii_lower(target.byte(i)) { return false }
-    }
-    true
-}
-
-priv fn path_extension(path: str) -> Option<str> {
-    let n = path.len()
-    let i = n
-    while i > 0 {
-        i -= 1
-        let b = path.byte(i)
-        if b == '/' || b == '\\' { return .None }
-        if b == '.' {
-            if i == 0 || path.byte(i - 1) == '/' || path.byte(i - 1) == '\\' { return .None }
-            return .Some("${path[i + 1..n]}")
-        }
-    }
-    .None
-}
-
-priv fn is_sfnt_magic(bytes: [u8]) -> bool {
-    (bytes.len() >= 4 && bytes[0] == 0x00u8 && bytes[1] == 0x01u8 && bytes[2] == 0x00u8 && bytes[3] == 0x00u8)
-        || starts_with_str(bytes, "OTTO")
-        || starts_with_str(bytes, "true")
-}
-
-/// Returns `true` when a file claims to be a font by extension or leading magic bytes.
-pub fn is_font_candidate(path: str, leading_bytes: [u8]) -> bool {
-    let has_ext = match path_extension(path) {
-        .Some(ext) => eq_ascii_ci(ext, "ttf")
-            || eq_ascii_ci(ext, "otf")
-            || eq_ascii_ci(ext, "ttc")
-            || eq_ascii_ci(ext, "otc")
-            || eq_ascii_ci(ext, "woff")
-            || eq_ascii_ci(ext, "woff2"),
-        .None => false,
-    }
-    if has_ext { return true }
-    is_sfnt_magic(leading_bytes)
-        || starts_with_str(leading_bytes, "ttcf")
-        || starts_with_str(leading_bytes, "wOFF")
-        || starts_with_str(leading_bytes, "wOF2")
-}
-
-@derive(Copy, Eq, Show)
-priv struct SfntTable {
-    tag: u32
-    offset: u64
-    length: u64
-}
-
-priv fn tag4(a: u8, b: u8, c: u8, d: u8) -> u32 {
-    (a.to_u32() << 24) | (b.to_u32() << 16) | (c.to_u32() << 8) | d.to_u32()
-}
-
-priv fn is_loaded_font_table(tag: u32) -> bool {
-    tag == tag4('B', 'A', 'S', 'E')
-        || tag == tag4('C', 'F', 'F', ' ')
-        || tag == tag4('C', 'F', 'F', '2')
-        || tag == tag4('G', 'D', 'E', 'F')
-        || tag == tag4('G', 'P', 'O', 'S')
-        || tag == tag4('G', 'S', 'U', 'B')
-        || tag == tag4('H', 'V', 'A', 'R')
-        || tag == tag4('M', 'V', 'A', 'R')
-        || tag == tag4('O', 'S', '/', '2')
-        || tag == tag4('S', 'T', 'A', 'T')
-        || tag == tag4('a', 'v', 'a', 'r')
-        || tag == tag4('c', 'm', 'a', 'p')
-        || tag == tag4('f', 'v', 'a', 'r')
-        || tag == tag4('g', 'l', 'y', 'f')
-        || tag == tag4('g', 'v', 'a', 'r')
-        || tag == tag4('h', 'e', 'a', 'd')
-        || tag == tag4('h', 'h', 'e', 'a')
-        || tag == tag4('h', 'm', 't', 'x')
-        || tag == tag4('k', 'e', 'r', 'n')
-        || tag == tag4('l', 'o', 'c', 'a')
-        || tag == tag4('m', 'a', 'x', 'p')
-        || tag == tag4('n', 'a', 'm', 'e')
-        || tag == tag4('p', 'o', 's', 't')
-}
-
-priv fn find_table(tables: Vec<SfntTable>, tag: u32) -> Option<SfntTable> {
-    for i in 0..tables.len() {
-        if tables[i].tag == tag { return .Some(tables[i]) }
-    }
-    .None
-}
-
-priv fn is_joiner(cp: u32) -> bool {
-    cp == 0x200Cu32 || cp == 0x200Du32
-}
-
-priv fn is_invisible(cp: u32) -> bool {
-    cp == 0x00ADu32
-        || cp == 0x034Fu32
-        || cp == 0x061Cu32
-        || (cp >= 0x115Fu32 && cp <= 0x1160u32)
-        || (cp >= 0x180Bu32 && cp <= 0x180Fu32)
-        || cp == 0x200Bu32
-        || cp == 0x200Eu32
-        || cp == 0x200Fu32
-        || (cp >= 0x2028u32 && cp <= 0x202Eu32)
-        || (cp >= 0x2060u32 && cp <= 0x206Fu32)
-        || cp == 0x3164u32
-        || (cp >= 0xFE00u32 && cp <= 0xFE0Fu32)
-        || cp == 0xFEFFu32
-        || cp == 0xFFA0u32
-        || (cp >= 0xE0000u32 && cp <= 0xE01EFu32)
-}
-
-priv fn push_utf8_cp(mut out: std.bytes.Bytes, cp: u32) {
-    if cp < 0x80u32 {
-        out.push_byte(cp.to_u8())
-    } else if cp < 0x800u32 {
-        out.push_byte((0xC0u32 | (cp >> 6)).to_u8())
-        out.push_byte((0x80u32 | (cp & 0x3Fu32)).to_u8())
-    } else if cp < 0x10000u32 {
-        out.push_byte((0xE0u32 | (cp >> 12)).to_u8())
-        out.push_byte((0x80u32 | ((cp >> 6) & 0x3Fu32)).to_u8())
-        out.push_byte((0x80u32 | (cp & 0x3Fu32)).to_u8())
-    } else {
-        out.push_byte((0xF0u32 | (cp >> 18)).to_u8())
-        out.push_byte((0x80u32 | ((cp >> 12) & 0x3Fu32)).to_u8())
-        out.push_byte((0x80u32 | ((cp >> 6) & 0x3Fu32)).to_u8())
-        out.push_byte((0x80u32 | (cp & 0x3Fu32)).to_u8())
-    }
-}
-
-priv fn decode_name_record_str(
+/// Probes and structurally validates complete image bytes via `zonda.doc.probe_image_bytes`,
+/// returning `(width, height, size_bytes, sha256)`.
+pub fn probe_image_bytes(
     bytes: [u8],
-    str_start: u64,
-    str_len: u64,
-    platform_id: u16,
-    encoding_id: u16,
-) -> Option<str> {
-    if str_start + str_len > bytes.len() { return .None }
-    let out = std.bytes.Bytes.new()
-    let chars_decoded: u64 = 0
-    let max_chars = MAX_FONT_FAMILY_BYTES + 1
-
-    if platform_id == 0 || (platform_id == 3 && (encoding_id == 0 || encoding_id == 1 || encoding_id == 10)) {
-        // UTF-16BE
-        if str_len % 2 != 0 { return .None }
-        let i: u64 = 0
-        while i < str_len && chars_decoded < max_chars {
-            let unit = u16_be(bytes, str_start + i).to_u32()
-            i += 2
-            let cp: u32 = if unit >= 0xD800u32 && unit <= 0xDBFFu32 {
-                if i + 2 > str_len {
-                    0xFFFDu32
-                } else {
-                    let low = u16_be(bytes, str_start + i).to_u32()
-                    if low >= 0xDC00u32 && low <= 0xDFFFu32 {
-                        i += 2
-                        0x10000u32 + ((unit - 0xD800u32) << 10) + (low - 0xDC00u32)
-                    } else {
-                        0xFFFDu32
-                    }
-                }
-            } else if unit >= 0xDC00u32 && unit <= 0xDFFFu32 {
-                0xFFFDu32
-            } else {
-                unit
-            }
-            push_utf8_cp(mut out, cp)
-            chars_decoded += 1
-        }
-    } else if platform_id == 1 && encoding_id == 0 {
-        // Mac Roman (ASCII subset; non-ASCII mapped conservatively to Latin-1 or rejected if invalid)
-        let i: u64 = 0
-        while i < str_len && chars_decoded < max_chars {
-            let b = bytes[str_start + i]
-            if b < 0x80u8 {
-                out.push_byte(b)
-            } else {
-                push_utf8_cp(mut out, b.to_u32())
-            }
-            i += 1
-            chars_decoded += 1
-        }
-    } else {
-        return .None
+    declared_size: u64,
+    path: str,
+) -> (u32, u32, u64, str) fails { MediaError } {
+    let r = try zonda.doc.probe_image_bytes(bytes, declared_size, path)
+    match r {
+        .Ok(info) => info,
+        .Err(d) => fail MediaError.Doc(d),
     }
-
-    let decoded = try { out.to_str()? } catch { std.Malformed { .. } => return .None }
-    .Some(decoded)
 }
 
-priv fn is_usable_family_name(name: str) -> bool {
-    if name.is_empty() || name.len() > MAX_FONT_FAMILY_BYTES { return false }
-    let all_joiners = true
-    for cp in name.chars() {
-        if zonda.doc.is_control(cp) || is_invisible(cp) || cp == 0xFFFDu32 {
-            return false
-        }
-        if !is_joiner(cp) { all_joiners = false }
-    }
-    !all_joiners
+/// Probes and validates image dimensions and complete structure via `zonda.doc.probe_image_bytes`.
+pub fn validate_and_probe_image(bytes: [u8], path: str) -> (u32, u32) fails { MediaError } {
+    let (width, height, _, _) = probe_image_bytes(bytes, bytes.len(), path)?
+    (width, height)
 }
 
-priv fn find_usable_name(bytes: [u8], name_tbl: SfntTable, target_id: u16) -> Option<str> {
-    let base = name_tbl.offset
-    let len = name_tbl.length
-    if len < 6 || base + len > bytes.len() { return .None }
-    let format = u16_be(bytes, base)
-    if format != 0 && format != 1 { return .None }
-    let count = u16_be(bytes, base + 2).to_u64()
-    let string_offset = u16_be(bytes, base + 4).to_u64()
-    if 6 + count * 12 > len || string_offset > len { return .None }
-
-    let has_best = false
-    let best_rank: u8 = 0
-    let best_name: str = ""
-
-    for i in 0..count {
-        let rec = base + 6 + i * 12
-        let platform_id = u16_be(bytes, rec)
-        let encoding_id = u16_be(bytes, rec + 2)
-        let lang_id = u16_be(bytes, rec + 4)
-        let name_id = u16_be(bytes, rec + 6)
-        if name_id != target_id { continue }
-
-        let rank: u8 = if lang_id == 0x0409u16 {
-            2u8
-        } else if lang_id == 0u16 {
-            1u8
-        } else {
-            0u8
-        }
-        if has_best && best_rank >= rank { continue }
-
-        let slen = u16_be(bytes, rec + 8).to_u64()
-        let soff = u16_be(bytes, rec + 10).to_u64()
-        if string_offset + soff + slen > len { continue }
-        let .Some(decoded) = decode_name_record_str(
-            bytes, base + string_offset + soff, slen, platform_id, encoding_id,
-        ) else { continue }
-        let trimmed = decoded.trim()
-        if is_usable_family_name(trimmed) {
-            has_best = true
-            best_rank = rank
-            best_name = trimmed
-        }
-    }
-    if has_best { .Some(best_name) } else { .None }
+/// Returns `true` when a file claims to be a font by extension or leading bytes (`zonda.doc`).
+pub fn is_font_candidate(path: str, leading_bytes: [u8]) -> bool {
+    zonda.doc.is_font_candidate(path, leading_bytes)
 }
 
-priv fn validate_cmap_has_unicode(bytes: [u8], cmap: SfntTable) -> bool {
-    let base = cmap.offset
-    let len = cmap.length
-    if len < 4 || base + len > bytes.len() { return false }
-    let num_tables = u16_be(bytes, base + 2).to_u64()
-    if 4 + num_tables * 8 > len { return false }
-    for i in 0..num_tables {
-        let rec = base + 4 + i * 8
-        let platform = u16_be(bytes, rec)
-        let encoding = u16_be(bytes, rec + 2)
-        let sub_off = u32_be(bytes, rec + 4).to_u64()
-        let is_unicode = platform == 0 || (platform == 3 && (encoding == 0 || encoding == 1 || encoding == 10))
-        if !is_unicode { continue }
-        if sub_off + 2 > len { continue }
-        let fmt = u16_be(bytes, base + sub_off)
-        if fmt == 4 {
-            if sub_off + 14 > len { continue }
-            let sub_len = u16_be(bytes, base + sub_off + 2).to_u64()
-            if sub_len >= 14 && sub_off + sub_len <= len { return true }
-        } else if fmt == 12 || fmt == 13 {
-            if sub_off + 16 > len { continue }
-            let sub_len = u32_be(bytes, base + sub_off + 4).to_u64()
-            if sub_len >= 16 && sub_off + sub_len <= len { return true }
-        } else if fmt == 0 || fmt == 6 || fmt == 10 {
-            if sub_off + 6 <= len { return true }
-        }
-    }
-    false
-}
-
-priv fn check_variation_store(bytes: [u8], store_base: u64, table_end: u64) -> bool {
-    if store_base + 8 > table_end { return true }
-    let fmt = u16_be(bytes, store_base)
-    if fmt != 1 { return true }
-    let region_off = u32_be(bytes, store_base + 2).to_u64()
-    let data_count = u16_be(bytes, store_base + 6).to_u64()
-    if store_base + region_off + 4 > table_end { return true }
-    let axes = u16_be(bytes, store_base + region_off).to_u64()
-    if store_base + 8 + data_count * 4 > table_end { return true }
-    for i in 0..data_count {
-        let data_off = u32_be(bytes, store_base + 8 + i * 4).to_u64()
-        if data_off == 0 { continue }
-        let dpos = store_base + data_off
-        if dpos + 6 > table_end { continue }
-        let region_idx_count = u16_be(bytes, dpos + 4).to_u64()
-        if region_idx_count * axes > MAX_FONT_VARIATION_WORK {
-            return false
-        }
-    }
-    true
-}
-
-/// Validates TrueType / OpenType SFNT structure and extracts the usable family name,
-/// matching `crates/zonda-doc/src/font.rs::font_family_name`.
+/// Validates a TrueType / OpenType font and extracts its usable family name via `zonda.doc`.
 pub fn font_family_name(bytes: [u8]) -> str fails { MediaError } {
-    if !is_sfnt_magic(bytes) {
-        fail MediaError.InvalidFont { reason: "only TrueType and OpenType fonts are supported" }
+    let r = try zonda.doc.font_family_name(bytes)
+    match r {
+        .Ok(name) => name,
+        .Err(d) => fail MediaError.Doc(d),
     }
-    if bytes.len() < 12 {
-        fail MediaError.InvalidFont { reason: "table directory is malformed" }
-    }
-    let num_tables = u16_be(bytes, 4).to_u64()
-    if num_tables == 0 {
-        fail MediaError.InvalidFont { reason: "table directory is malformed" }
-    }
-    if num_tables > MAX_FONT_TABLES {
-        fail MediaError.InvalidFont { reason: "table directory has too many tables" }
-    }
-    let dir_end = 12 + num_tables * 16
-    if dir_end > bytes.len() {
-        fail MediaError.InvalidFont { reason: "table directory is malformed" }
-    }
-
-    let tables: Vec<SfntTable> = Vec.with_capacity(num_tables)
-    let loaded_bytes: u64 = 0
-    for i in 0..num_tables {
-        let rec = 12 + i * 16
-        let tag = u32_be(bytes, rec)
-        let offset = u32_be(bytes, rec + 8).to_u64()
-        let length = u32_be(bytes, rec + 12).to_u64()
-        if offset + length > bytes.len() {
-            fail MediaError.InvalidFont { reason: "table lies outside the file" }
-        }
-        if is_loaded_font_table(tag) {
-            loaded_bytes += length
-        }
-        tables.push(SfntTable { tag, offset, length })
-    }
-
-    if loaded_bytes > bytes.len() {
-        fail MediaError.InvalidFont { reason: "tables overlap" }
-    }
-
-    let has_glyf = find_table(tables, tag4('g', 'l', 'y', 'f')).is_some()
-    let has_loca = find_table(tables, tag4('l', 'o', 'c', 'a')).is_some()
-    let has_cff = find_table(tables, tag4('C', 'F', 'F', ' ')).is_some()
-    let has_cff2 = find_table(tables, tag4('C', 'F', 'F', '2')).is_some()
-    if !((has_glyf && has_loca) || has_cff || has_cff2) {
-        fail MediaError.InvalidFont { reason: "font has no scalable outlines" }
-    }
-
-    let .Some(head) = find_table(tables, tag4('h', 'e', 'a', 'd')) else {
-        fail MediaError.InvalidFont { reason: "missing `head` table" }
-    }
-    if head.length < 54 {
-        fail MediaError.InvalidFont { reason: "missing `head` table" }
-    }
-    // Check OpenType head magic number 0x5F0F3CF5 at offset 12.
-    if u32_be(bytes, head.offset + 12) != 0x5F0F3CF5u32 {
-        fail MediaError.InvalidFont { reason: "missing `head` table" }
-    }
-    let upem = u16_be(bytes, head.offset + 18)
-    if upem < 16 || upem > 16_384 {
-        fail MediaError.InvalidFont { reason: "units per em is out of range" }
-    }
-
-    let .Some(maxp) = find_table(tables, tag4('m', 'a', 'x', 'p')) else {
-        fail MediaError.InvalidFont { reason: "missing `maxp` table" }
-    }
-    if maxp.length < 6 {
-        fail MediaError.InvalidFont { reason: "missing `maxp` table" }
-    }
-    let num_glyphs = u16_be(bytes, maxp.offset + 4).to_u64()
-    if num_glyphs == 0 {
-        fail MediaError.InvalidFont { reason: "font has no glyphs" }
-    }
-
-    let .Some(hhea) = find_table(tables, tag4('h', 'h', 'e', 'a')) else {
-        fail MediaError.InvalidFont { reason: "missing `hhea` table" }
-    }
-    if hhea.length < 36 {
-        fail MediaError.InvalidFont { reason: "missing `hhea` table" }
-    }
-    let num_hmetrics = u16_be(bytes, hhea.offset + 34).to_u64()
-
-    let .Some(hmtx) = find_table(tables, tag4('h', 'm', 't', 'x')) else {
-        fail MediaError.InvalidFont { reason: "missing `hmtx` table" }
-    }
-    let min_hmtx = if num_glyphs >= num_hmetrics {
-        num_hmetrics * 4 + (num_glyphs - num_hmetrics) * 2
-    } else {
-        num_hmetrics * 4
-    }
-    if hmtx.length < min_hmtx {
-        fail MediaError.InvalidFont { reason: "missing `hmtx` table" }
-    }
-
-    let .Some(cmap) = find_table(tables, tag4('c', 'm', 'a', 'p')) else {
-        fail MediaError.InvalidFont { reason: "missing Unicode character map" }
-    }
-    if !validate_cmap_has_unicode(bytes, cmap) {
-        fail MediaError.InvalidFont { reason: "missing Unicode character map" }
-    }
-
-    if find_table(tables, tag4('f', 'v', 'a', 'r')) is .Some(fvar) {
-        if fvar.length >= 16 {
-            let axis_count = u16_be(bytes, fvar.offset + 8)
-            if axis_count > MAX_FONT_AXES {
-                fail MediaError.InvalidFont { reason: "font has too many variation axes" }
-            }
-        }
-    }
-
-    if find_table(tables, tag4('k', 'e', 'r', 'n')) is .Some(kern) {
-        if kern.length >= 4 {
-            let ver = u16_be(bytes, kern.offset)
-            let ntables: u64 = if ver == 0 {
-                u16_be(bytes, kern.offset + 2).to_u64()
-            } else if kern.length >= 8 {
-                u32_be(bytes, kern.offset + 4).to_u64()
-            } else {
-                0u64
-            }
-            if ntables > MAX_KERN_SUBTABLES {
-                fail MediaError.InvalidFont { reason: "font has too many kerning tables" }
-            }
-        }
-    }
-
-    if find_table(tables, tag4('M', 'V', 'A', 'R')) is .Some(mvar) {
-        if mvar.length >= 12 {
-            let ivs_off = u16_be(bytes, mvar.offset + 10).to_u64()
-            if ivs_off > 0 && !check_variation_store(bytes, mvar.offset + ivs_off, mvar.offset + mvar.length) {
-                fail MediaError.InvalidFont { reason: "font has too many variation regions" }
-            }
-        }
-    }
-
-    if find_table(tables, tag4('a', 'v', 'a', 'r')) is .Some(avar) {
-        if avar.length >= 16 && u16_be(bytes, avar.offset) >= 2 {
-            // Version 2 avar has axisSegmentMaps followed by varStore offset; check conservatively.
-            let axis_count = u16_be(bytes, avar.offset + 6).to_u64()
-            let cur = avar.offset + 8
-            let end = avar.offset + avar.length
-            let ok_walk = for _ in 0..axis_count {
-                if cur + 2 > end { break false }
-                let pairs = u16_be(bytes, cur).to_u64()
-                cur += 2 + pairs * 4
-                if cur > end { break false }
-            } else {
-                true
-            }
-            if ok_walk && cur + 8 <= end {
-                let var_store_off = u32_be(bytes, cur + 4).to_u64()
-                if var_store_off > 0 && !check_variation_store(bytes, avar.offset + var_store_off, end) {
-                    fail MediaError.InvalidFont { reason: "font has too many variation regions" }
-                }
-            }
-        }
-    }
-
-    let .Some(name_tbl) = find_table(tables, tag4('n', 'a', 'm', 'e')) else {
-        fail MediaError.InvalidFont { reason: "missing `name` table" }
-    }
-    // Prefer TYPOGRAPHIC_FAMILY_NAME (16), else FAMILY_NAME (1).
-    if find_usable_name(bytes, name_tbl, 16u16) is .Some(fam) {
-        return fam
-    }
-    if find_usable_name(bytes, name_tbl, 1u16) is .Some(fam) {
-        return fam
-    }
-    fail MediaError.InvalidFont { reason: "font has no usable family name" }
 }

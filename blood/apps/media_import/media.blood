@@ -91,6 +91,14 @@ pub extern service MediaImportFfi {
 
     fn is_same_filesystem(a: [u8], b: [u8]) -> i32 = "m2_is_same_filesystem"
 
+    fn canonicalize_dir(
+        path: [u8],
+        mut canon_buf: [u8],
+        mut out_canon_len: u64,
+        mut err_buf: [u8],
+        mut out_errno: i32,
+    ) -> i32 = "m2_canonicalize_dir"
+
     fn probe_video(
         path: [u8],
         mut out_fields: [i64],
@@ -419,8 +427,18 @@ pub fn probe_video(path: str) -> VideoProbe needs { MediaImportFfi } fails { Med
     let (width, height) = geometry.display_size()
     let codec_name = bytes_prefix_to_str(codec_buf.view_of(), codec_len)?
     let flags = fields[VF_FLAGS]
-    let audio_ch = if fields[VF_AUDIO_CHANNELS] > 0 { fields[VF_AUDIO_CHANNELS].cast_unsigned().to_u16() } else { 0u16 }
-    let audio_sr = if fields[VF_AUDIO_SAMPLE_RATE] > 0 { fields[VF_AUDIO_SAMPLE_RATE].cast_unsigned().to_u32() } else { 0u32 }
+    let max_u16 = std.u16.MAX.to_i64()
+    let max_u32 = std.u32.MAX.to_i64()
+    let audio_ch = if fields[VF_AUDIO_CHANNELS] > 0 && fields[VF_AUDIO_CHANNELS] <= max_u16 {
+        fields[VF_AUDIO_CHANNELS].cast_unsigned().to_u16()
+    } else {
+        0u16
+    }
+    let audio_sr = if fields[VF_AUDIO_SAMPLE_RATE] > 0 && fields[VF_AUDIO_SAMPLE_RATE] <= max_u32 {
+        fields[VF_AUDIO_SAMPLE_RATE].cast_unsigned().to_u32()
+    } else {
+        0u32
+    }
 
     VideoProbe {
         width,
@@ -482,10 +500,19 @@ pub fn probe_audio(path: str) -> AudioProbe needs { MediaImportFfi } fails { Med
         zonda.time.ZERO
     }
 
+    let raw_sr = fields[AF_SAMPLE_RATE]
+    let raw_ch = fields[AF_CHANNELS]
+    if raw_sr <= 0 || raw_sr > std.u32.MAX.to_i64() || raw_ch <= 0 || raw_ch > std.u16.MAX.to_i64() {
+        fail MediaError.UnsupportedFormat {
+            path: path.clone(),
+            reason: "audio stream has out-of-range sample rate or channel count",
+        }
+    }
+
     let codec_name = bytes_prefix_to_str(codec_buf.view_of(), codec_len)?
     AudioProbe {
-        sample_rate: fields[AF_SAMPLE_RATE].cast_unsigned().to_u32(),
-        channels: fields[AF_CHANNELS].cast_unsigned().to_u16(),
+        sample_rate: raw_sr.cast_unsigned().to_u32(),
+        channels: raw_ch.cast_unsigned().to_u16(),
         duration,
         codec_name,
         bit_rate: fields[AF_BIT_RATE].cast_unsigned(),
@@ -512,6 +539,9 @@ pub fn extract_audio_to_wav_with_limit(
     validate_path_no_traversal(source_path)?
     validate_path_no_traversal(output_wav_path)?
 
+    let riff_max = std.u32.MAX.to_u64()
+    let effective_max = if max_pcm_bytes < riff_max { max_pcm_bytes } else { riff_max }
+
     let sbytes = std.bytes.of_str(source_path)
     let dbytes = std.bytes.of_str(output_wav_path)
     let sample_count: u64 = 0
@@ -522,14 +552,14 @@ pub fn extract_audio_to_wav_with_limit(
     let rc = MediaImportFfi.extract_audio_wav(
         sbytes.view_of(),
         dbytes.view_of(),
-        max_pcm_bytes,
+        effective_max,
         mut sample_count,
         mut actual_bytes,
         mut err_buf.items.slice_mut(0, 512),
         mut err_no,
     )
     if rc != M2_OK {
-        fail map_c_error(rc, source_path, err_buf.view_of(), err_no, actual_bytes, max_pcm_bytes, "", "")
+        fail map_c_error(rc, source_path, err_buf.view_of(), err_no, actual_bytes, effective_max, "", "")
     }
 
     if sample_count > std.i64.MAX.cast_unsigned() {
@@ -546,7 +576,7 @@ pub fn extract_audio_to_wav_with_limit(
 }
 
 /// Reads and validates a font file without mutating it.
-pub fn probe_font_file(path: str) -> FontProbe needs { MediaImportFfi } fails { MediaError } {
+pub fn probe_font_file(path: str) -> zonda.doc.FontProbe needs { MediaImportFfi } fails { MediaError } {
     validate_path_no_traversal(path)?
     let pbytes = std.bytes.of_str(path)
     let magic = alloc_zero_bytes(16)
@@ -568,15 +598,15 @@ pub fn probe_font_file(path: str) -> FontProbe needs { MediaImportFfi } fails { 
     )
     if irc != M2_OK {
         if irc == M2_ERR_OPEN_FAILED {
-            fail MediaError.InvalidFont { reason: "font must be a regular file" }
+            fail MediaError.Doc(zonda.doc.DocError.InvalidFont { reason: "font must be a regular file" })
         }
         fail map_c_error(irc, path, err_buf.view_of(), err_no, 0, 0, "", "")
     }
     if size_bytes == 0 {
-        fail MediaError.InvalidFont { reason: "font file is empty" }
+        fail MediaError.Doc(zonda.doc.DocError.InvalidFont { reason: "font file is empty" })
     }
     if size_bytes > MAX_COPY_IMPORT_BYTES {
-        fail MediaError.AssetTooLarge { actual: size_bytes, max: MAX_COPY_IMPORT_BYTES }
+        fail MediaError.Doc(zonda.doc.DocError.AssetTooLarge { actual: size_bytes, max: MAX_COPY_IMPORT_BYTES })
     }
 
     let data = alloc_zero_bytes(size_bytes)
@@ -591,17 +621,36 @@ pub fn probe_font_file(path: str) -> FontProbe needs { MediaImportFfi } fails { 
     )
     if rrc != M2_OK {
         if rrc == M2_ERR_AUDIO_LIMIT_EXCEEDED {
-            fail MediaError.AssetTooLarge { actual: read_len, max: MAX_COPY_IMPORT_BYTES }
+            fail MediaError.Doc(zonda.doc.DocError.AssetTooLarge { actual: read_len, max: MAX_COPY_IMPORT_BYTES })
         }
         fail map_c_error(rrc, path, err_buf.view_of(), err_no, 0, 0, "", "")
     }
     if read_len != size_bytes {
-        fail MediaError.InvalidFont { reason: "font file changed while it was read" }
+        fail MediaError.Doc(zonda.doc.DocError.InvalidFont { reason: "font file changed while it was read" })
     }
 
     let family_name = font_family_name(data.view_of())?
-    let digest = sha256_bytes(data.view_of())
-    FontProbe { family_name, size_bytes, sha256: digest }
+    let digest = zonda.doc.sha256_bytes(data.view_of())
+    zonda.doc.FontProbe { family_name, size_bytes, sha256: digest }
+}
+
+priv fn canonicalize_project_dir(project_dir: str) -> str needs { MediaImportFfi } fails { MediaError } {
+    let pbytes = std.bytes.of_str(project_dir)
+    let canon_buf = alloc_zero_bytes(4096)
+    let canon_len: u64 = 0
+    let err_buf = alloc_zero_bytes(512)
+    let err_no: i32 = 0
+    let rc = MediaImportFfi.canonicalize_dir(
+        pbytes.view_of(),
+        mut canon_buf.items.slice_mut(0, 4096),
+        mut canon_len,
+        mut err_buf.items.slice_mut(0, 512),
+        mut err_no,
+    )
+    if rc != M2_OK {
+        fail map_c_error(rc, project_dir, err_buf.view_of(), err_no, 0, 0, "", "")
+    }
+    bytes_prefix_to_str(canon_buf.view_of(), canon_len)?
 }
 
 priv fn copy_asset_ffi(
@@ -699,6 +748,10 @@ pub fn smart_media_import(
     validate_path_no_traversal(source_path)?
     validate_media_id(media_id)?
 
+    // Canonicalize and verify `project_dir` is an existing directory BEFORE touching `source_path`
+    // (matching `crates/zonda-media/src/import.rs:51-60`, including for large PathReference imports).
+    let canonical_project = canonicalize_project_dir(project_dir)?
+
     // Open source read-only (`O_NOFOLLOW | O_NONBLOCK`) to inspect metadata and magic bytes.
     let sbytes = std.bytes.of_str(source_path)
     let magic = alloc_zero_bytes(16)
@@ -732,7 +785,7 @@ pub fn smart_media_import(
     // 1. Font candidates (checked before image & FFmpeg probes).
     if is_font_candidate(source_path, magic_slice.view_of()) {
         let fprobe = probe_font_file(source_path)?
-        let asset_path = copy_asset_ffi(project_dir, source_path, requested_name, explicit_name, fprobe.sha256)?
+        let asset_path = copy_asset_ffi(canonical_project, source_path, requested_name, explicit_name, fprobe.sha256)?
         let media = zonda.doc.SmartMedia {
             id: media_id.clone(),
             kind: .Font,
@@ -751,7 +804,7 @@ pub fn smart_media_import(
     // 2. Known still image magic bytes (routed away from FFmpeg image2 demuxer).
     if is_known_image_magic(magic_slice.view_of()) {
         if size_bytes > MAX_COPY_IMPORT_BYTES {
-            fail MediaError.AssetTooLarge { actual: size_bytes, max: MAX_COPY_IMPORT_BYTES }
+            fail MediaError.Doc(zonda.doc.DocError.AssetTooLarge { actual: size_bytes, max: MAX_COPY_IMPORT_BYTES })
         }
         let img_bytes = alloc_zero_bytes(size_bytes)
         let img_len: u64 = 0
@@ -765,21 +818,20 @@ pub fn smart_media_import(
         )
         if rrc != M2_OK {
             if rrc == M2_ERR_AUDIO_LIMIT_EXCEEDED {
-                fail MediaError.AssetTooLarge { actual: img_len, max: MAX_COPY_IMPORT_BYTES }
+                fail MediaError.Doc(zonda.doc.DocError.AssetTooLarge { actual: img_len, max: MAX_COPY_IMPORT_BYTES })
             }
             fail map_c_error(rrc, source_path, err_buf.view_of(), err_no, 0, 0, "", "")
         }
         let actual_img = img_bytes.slice(0, img_len)
-        let (width, height) = validate_and_probe_image(actual_img.view_of(), source_path)?
-        let digest = sha256_bytes(actual_img.view_of())
-        let asset_path = copy_asset_ffi(project_dir, source_path, requested_name, explicit_name, digest)?
+        let (width, height, probed_len, digest) = probe_image_bytes(actual_img.view_of(), size_bytes, source_path)?
+        let asset_path = copy_asset_ffi(canonical_project, source_path, requested_name, explicit_name, digest)?
         let media = zonda.doc.SmartMedia {
             id: media_id.clone(),
             kind: .Image,
             storage: .CopiedAsset,
             asset_path,
             sha256: digest,
-            size_bytes: img_len,
+            size_bytes: probed_len,
             width,
             height,
             duration: .None,
@@ -830,14 +882,14 @@ pub fn smart_media_import(
     let should_copy = size_bytes <= MAX_COPY_IMPORT_BYTES || options.is_ai_generated
 
     let (storage, asset_path): (zonda.doc.MediaStorage, str) = if should_copy {
-        let ap = copy_asset_ffi(project_dir, source_path, requested_name, explicit_name, digest)?
+        let ap = copy_asset_ffi(canonical_project, source_path, requested_name, explicit_name, digest)?
         (zonda.doc.MediaStorage.CopiedAsset, ap)
     } else {
         let canonical_source = bytes_prefix_to_str(canon_buf.view_of(), canon_len)?
         let csbytes = std.bytes.of_str(canonical_source)
-        let pbytes = std.bytes.of_str(project_dir)
+        let pbytes = std.bytes.of_str(canonical_project)
         if MediaImportFfi.is_same_filesystem(csbytes.view_of(), pbytes.view_of()) != 0 {
-            match try_reflink_asset_ffi(project_dir, canonical_source, requested_name, explicit_name, digest)? {
+            match try_reflink_asset_ffi(canonical_project, canonical_source, requested_name, explicit_name, digest)? {
                 .Some(ap) => (zonda.doc.MediaStorage.ReflinkedAsset, ap),
                 .None => (zonda.doc.MediaStorage.PathReference, canonical_source),
             }
