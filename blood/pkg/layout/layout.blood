@@ -1,0 +1,530 @@
+/// Pure, deterministic state machine for Zonda's swappable 3-pane resizable workspace.
+/// Ported from `crates/zonda-ui/src/layout.rs`.
+namespace zonda.layout
+
+/// Default initial desktop window width in logical points.
+pub const DEFAULT_WINDOW_WIDTH: f32 = 1160.0
+/// Default left Resources sidebar width in logical points.
+pub const DEFAULT_LEFT_WIDTH: f32 = 260.0
+/// Default right Canvas & Preview pane width in Chat-First mode.
+pub const DEFAULT_CHAT_FIRST_RIGHT_WIDTH: f32 = 430.0
+/// Default right Chat & Inspector pane width in Editor-First mode (leaves large Center Canvas).
+pub const DEFAULT_EDITOR_FIRST_RIGHT_WIDTH: f32 = 330.0
+/// Interactive hit-target width of each vertical pane splitter handle.
+pub const SPLITTER_WIDTH: f32 = 6.0
+
+/// Minimum width of the Left Resources sidebar so controls never collapse.
+pub const MIN_LEFT_WIDTH: f32 = 220.0
+/// Maximum width of the Left Resources sidebar.
+pub const MAX_LEFT_WIDTH: f32 = 420.0
+/// Minimum width of the Center Primary pane (Chat & Copy or Canvas & Multi-Track Timeline).
+pub const MIN_CENTER_WIDTH: f32 = 300.0
+/// Minimum width of the Right Secondary pane (Canvas & Preview or Chat & Inspector).
+pub const MIN_RIGHT_WIDTH: f32 = 280.0
+/// Maximum width of the Right Secondary pane.
+pub const MAX_RIGHT_WIDTH: f32 = 680.0
+
+/// Swappable workspace arrangement modes in Zonda.
+@derive(Copy, Eq, Hash, Show)
+pub enum WorkspaceMode {
+    /// Default mode: Left = Resources, Center = Chat & Copy, Right = Canvas & compact Timeline/Slide Strip.
+    ChatFirst
+    /// Studio mode: Left = Resources, Center = Large Canvas & Multi-Track Timeline, Right = Chat & Inspector.
+    EditorFirst
+}
+
+impl std.Default for WorkspaceMode {
+    fn default() -> WorkspaceMode { WorkspaceMode.ChatFirst }
+}
+
+/// Toggles between `ChatFirst` and `EditorFirst`.
+pub fn WorkspaceMode.toggle(mode: WorkspaceMode) -> WorkspaceMode {
+    match mode {
+        WorkspaceMode.ChatFirst => WorkspaceMode.EditorFirst
+        WorkspaceMode.EditorFirst => WorkspaceMode.ChatFirst
+    }
+}
+
+/// Returns the left-to-right horizontal ordering of the three primary pane slots.
+pub fn WorkspaceMode.pane_order(mode: WorkspaceMode) -> [PaneSlot; 3] {
+    match mode {
+        WorkspaceMode.ChatFirst => [PaneSlot.Resources, PaneSlot.Chat, PaneSlot.Canvas]
+        WorkspaceMode.EditorFirst => [PaneSlot.Resources, PaneSlot.Canvas, PaneSlot.Chat]
+    }
+}
+
+/// Returns the pane slot rendered in the Center Primary region.
+pub fn WorkspaceMode.center_slot(mode: WorkspaceMode) -> PaneSlot {
+    match mode {
+        WorkspaceMode.ChatFirst => PaneSlot.Chat
+        WorkspaceMode.EditorFirst => PaneSlot.Canvas
+    }
+}
+
+/// Returns the pane slot rendered in the Right Secondary region.
+pub fn WorkspaceMode.right_slot(mode: WorkspaceMode) -> PaneSlot {
+    match mode {
+        WorkspaceMode.ChatFirst => PaneSlot.Canvas
+        WorkspaceMode.EditorFirst => PaneSlot.Chat
+    }
+}
+
+/// Returns the Fluent `.ftl` key for this mode's button label.
+pub fn WorkspaceMode.label_key(mode: WorkspaceMode) -> str {
+    match mode {
+        WorkspaceMode.ChatFirst => "layout-mode-chat-first"
+        WorkspaceMode.EditorFirst => "layout-mode-editor-first"
+    }
+}
+
+/// Returns the Fluent `.ftl` key for this mode's hover tooltip.
+pub fn WorkspaceMode.tooltip_key(mode: WorkspaceMode) -> str {
+    match mode {
+        WorkspaceMode.ChatFirst => "layout-mode-chat-first-tooltip"
+        WorkspaceMode.EditorFirst => "layout-mode-editor-first-tooltip"
+    }
+}
+
+/// Parses an optional `--layout` CLI argument without panicking on invalid input.
+pub fn WorkspaceMode.from_cli_arg(raw: str) -> Option<WorkspaceMode> {
+    let trimmed = raw.trim()
+    let lower = ascii_lower_str(trimmed)
+    match lower {
+        "chat-first" | "chat" => .Some(WorkspaceMode.ChatFirst)
+        "editor-first" | "editor" | "studio" => .Some(WorkspaceMode.EditorFirst)
+        _ => .None
+    }
+}
+
+/// Stable logical identity of each of the three resizable workspace pane slots.
+@derive(Copy, Eq, Hash, Show)
+pub enum PaneSlot {
+    /// Left Resources sidebar (Projects Switcher + U3a–U3e panels).
+    Resources
+    /// Chat & Copy / Chat & Inspector slot (U5a–U5e).
+    Chat
+    /// Canvas & Timeline / Slide Strip slot (U4a–U4e).
+    Canvas
+}
+
+/// Returns the stable element key for this pane container.
+pub fn PaneSlot.element_key(slot: PaneSlot) -> str {
+    match slot {
+        PaneSlot.Resources => "pane-slot-resources"
+        PaneSlot.Chat => "pane-slot-chat"
+        PaneSlot.Canvas => "pane-slot-canvas"
+    }
+}
+
+/// Returns the mode-aware Fluent `.ftl` key for this pane's header title.
+pub fn PaneSlot.title_key(slot: PaneSlot, mode: WorkspaceMode) -> str {
+    match slot {
+        PaneSlot.Resources => "pane-resources-title"
+        PaneSlot.Chat => match mode {
+            WorkspaceMode.ChatFirst => "pane-chat-copy-title"
+            WorkspaceMode.EditorFirst => "pane-chat-inspector-title"
+        }
+        PaneSlot.Canvas => match mode {
+            WorkspaceMode.ChatFirst => "pane-canvas-compact-title"
+            WorkspaceMode.EditorFirst => "pane-canvas-studio-title"
+        }
+    }
+}
+
+/// Returns the mode-aware Fluent `.ftl` key for this pane's descriptive subtitle.
+pub fn PaneSlot.subtitle_key(slot: PaneSlot, mode: WorkspaceMode) -> str {
+    match slot {
+        PaneSlot.Resources => "pane-resources-subtitle"
+        PaneSlot.Chat => match mode {
+            WorkspaceMode.ChatFirst => "pane-chat-copy-subtitle"
+            WorkspaceMode.EditorFirst => "pane-chat-inspector-subtitle"
+        }
+        PaneSlot.Canvas => match mode {
+            WorkspaceMode.ChatFirst => "pane-canvas-compact-subtitle"
+            WorkspaceMode.EditorFirst => "pane-canvas-studio-subtitle"
+        }
+    }
+}
+
+/// Interactive vertical splitter handles between adjacent workspace panes.
+@derive(Copy, Eq, Hash, Show)
+pub enum SplitterHandle {
+    /// Resizes the boundary between the Left Resources sidebar and the Center Primary pane.
+    LeftCenter
+    /// Resizes the boundary between the Center Primary pane and the Right Secondary pane.
+    CenterRight
+}
+
+/// Returns the stable element key for this splitter handle.
+pub fn SplitterHandle.element_key(handle: SplitterHandle) -> str {
+    match handle {
+        SplitterHandle.LeftCenter => "splitter-left-center"
+        SplitterHandle.CenterRight => "splitter-center-right"
+    }
+}
+
+/// Returns the Fluent `.ftl` key for this splitter's accessible label.
+pub fn SplitterHandle.label_key(handle: SplitterHandle) -> str {
+    match handle {
+        SplitterHandle.LeftCenter => "splitter-left-center-label"
+        SplitterHandle.CenterRight => "splitter-center-right-label"
+    }
+}
+
+/// Returns the Fluent `.ftl` key for this splitter's hover tooltip.
+pub fn SplitterHandle.tooltip_key(handle: SplitterHandle) -> str {
+    match handle {
+        SplitterHandle.LeftCenter => "splitter-left-center-tooltip"
+        SplitterHandle.CenterRight => "splitter-center-right-tooltip"
+    }
+}
+
+/// Slot sections in the Left Resources sidebar reserved for U3a–U3e panels.
+@derive(Copy, Eq, Hash, Show)
+pub enum ResourceSection {
+    Deliverables
+    Layers
+    Media
+    BrandPresets
+    Skills
+}
+
+impl std.Default for ResourceSection {
+    fn default() -> ResourceSection { ResourceSection.Deliverables }
+}
+
+/// Ordered list of Left Sidebar resource slot sections.
+pub const ALL_RESOURCE_SECTIONS: [ResourceSection; 5] = [
+    ResourceSection.Deliverables
+    ResourceSection.Layers
+    ResourceSection.Media
+    ResourceSection.BrandPresets
+    ResourceSection.Skills
+]
+
+/// Returns the stable element key for this resource slot row.
+pub fn ResourceSection.element_key(section: ResourceSection) -> str {
+    match section {
+        ResourceSection.Deliverables => "resource-slot-deliverables"
+        ResourceSection.Layers => "resource-slot-layers"
+        ResourceSection.Media => "resource-slot-media"
+        ResourceSection.BrandPresets => "resource-slot-brand-presets"
+        ResourceSection.Skills => "resource-slot-skills"
+    }
+}
+
+/// Returns the Fluent `.ftl` key for this resource slot label.
+pub fn ResourceSection.label_key(section: ResourceSection) -> str {
+    match section {
+        ResourceSection.Deliverables => "resource-section-deliverables"
+        ResourceSection.Layers => "resource-section-layers"
+        ResourceSection.Media => "resource-section-media"
+        ResourceSection.BrandPresets => "resource-section-brand-presets"
+        ResourceSection.Skills => "resource-section-skills"
+    }
+}
+
+/// Sub-tabs inside the Chat / Copy / Transcript / Inspector pane reserved for U5a–U5e surfaces.
+@derive(Copy, Eq, Hash, Show)
+pub enum ChatPaneTab {
+    Chat
+    CopyDoc
+    Transcript
+    Inspector
+}
+
+impl std.Default for ChatPaneTab {
+    fn default() -> ChatPaneTab { ChatPaneTab.Chat }
+}
+
+/// Ordered list of Chat pane tabs.
+pub const ALL_CHAT_PANE_TABS: [ChatPaneTab; 4] = [
+    ChatPaneTab.Chat
+    ChatPaneTab.CopyDoc
+    ChatPaneTab.Transcript
+    ChatPaneTab.Inspector
+]
+
+/// Returns the stable element key for this tab button.
+pub fn ChatPaneTab.element_key(tab: ChatPaneTab) -> str {
+    match tab {
+        ChatPaneTab.Chat => "chat-tab-chat"
+        ChatPaneTab.CopyDoc => "chat-tab-copy"
+        ChatPaneTab.Transcript => "chat-tab-transcript"
+        ChatPaneTab.Inspector => "chat-tab-inspector"
+    }
+}
+
+/// Returns the Fluent `.ftl` key for this tab label.
+pub fn ChatPaneTab.label_key(tab: ChatPaneTab) -> str {
+    match tab {
+        ChatPaneTab.Chat => "chat-tab-chat"
+        ChatPaneTab.CopyDoc => "chat-tab-copy"
+        ChatPaneTab.Transcript => "chat-tab-transcript"
+        ChatPaneTab.Inspector => "chat-tab-inspector"
+    }
+}
+
+/// Returns a balanced flex-grow weight so longer localized labels (e.g. Spanish
+/// `Transcripción`) fit comfortably inside the 330pt Editor-First right pane without clipping.
+pub fn ChatPaneTab.tab_flex_weight(tab: ChatPaneTab) -> f32 {
+    match tab {
+        ChatPaneTab.Chat => 0.72
+        ChatPaneTab.CopyDoc => 0.98
+        ChatPaneTab.Transcript => 1.38
+        ChatPaneTab.Inspector => 0.98
+    }
+}
+
+/// Active workspace selection state preserved across Chat-First <-> Editor-First switches.
+@derive(Eq, Show)
+pub struct WorkspaceSelection {
+    pub selected_deliverable_id: Option<str> = .None
+    pub selected_layer_id: Option<str> = .None
+    pub active_resource_section: ResourceSection = .Deliverables
+    pub active_chat_tab: ChatPaneTab = .Chat
+}
+
+impl std.Default for WorkspaceSelection {
+    fn default() -> WorkspaceSelection { WorkspaceSelection {} }
+}
+
+/// Concrete clamped pixel widths for the three workspace panes and two splitters.
+@derive(Copy, Eq, Show)
+pub struct ResolvedPaneWidths {
+    pub left: f32
+    pub center: f32
+    pub right: f32
+    pub splitter: f32
+}
+
+/// Total horizontal width occupied by the three panes and both splitters.
+pub fn ResolvedPaneWidths.total(w: ResolvedPaneWidths) -> f32 {
+    w.left + w.center + w.right + 2.0 * w.splitter
+}
+
+/// Pure, deterministic state machine for Zonda's swappable 3-pane resizable workspace.
+@derive(Eq, Show)
+pub struct WorkspaceLayout {
+    priv mode_val: WorkspaceMode = .ChatFirst
+    priv left_width: f32 = DEFAULT_LEFT_WIDTH
+    priv chat_first_right_width: f32 = DEFAULT_CHAT_FIRST_RIGHT_WIDTH
+    priv editor_first_right_width: f32 = DEFAULT_EDITOR_FIRST_RIGHT_WIDTH
+    priv viewport_width_val: f32 = DEFAULT_WINDOW_WIDTH
+    pub selection: WorkspaceSelection = WorkspaceSelection {}
+}
+
+impl std.Default for WorkspaceLayout {
+    fn default() -> WorkspaceLayout { WorkspaceLayout.new(DEFAULT_WINDOW_WIDTH) }
+}
+
+/// Creates a new workspace layout in `WorkspaceMode.ChatFirst` with validated defaults.
+pub fn WorkspaceLayout.new(viewport_width: f32) -> WorkspaceLayout {
+    WorkspaceLayout {
+        mode_val: WorkspaceMode.ChatFirst
+        left_width: DEFAULT_LEFT_WIDTH
+        chat_first_right_width: DEFAULT_CHAT_FIRST_RIGHT_WIDTH
+        editor_first_right_width: DEFAULT_EDITOR_FIRST_RIGHT_WIDTH
+        viewport_width_val: sanitize_viewport(viewport_width)
+        selection: WorkspaceSelection {}
+    }
+}
+
+/// Returns the active workspace mode (`ChatFirst` or `EditorFirst`).
+pub fn WorkspaceLayout.mode(l: WorkspaceLayout) -> WorkspaceMode {
+    l.mode_val
+}
+
+/// Switches to `mode` while preserving active selection state and left sidebar width.
+pub fn WorkspaceLayout.set_mode(mut l: WorkspaceLayout, mode: WorkspaceMode) {
+    l.mode_val = mode
+}
+
+/// Toggles between `ChatFirst` and `EditorFirst`, preserving selection and left width.
+pub fn WorkspaceLayout.toggle_mode(mut l: WorkspaceLayout) -> WorkspaceMode {
+    l.mode_val = l.mode_val.toggle()
+    l.mode_val
+}
+
+/// Returns the current left-to-right pane ordering.
+pub fn WorkspaceLayout.pane_order(l: WorkspaceLayout) -> [PaneSlot; 3] {
+    l.mode_val.pane_order()
+}
+
+/// Returns the last observed logical viewport width.
+pub fn WorkspaceLayout.viewport_width(l: WorkspaceLayout) -> f32 {
+    l.viewport_width_val
+}
+
+/// Updates the logical viewport width, safely ignoring non-finite inputs and clamping negatives.
+pub fn WorkspaceLayout.set_viewport_width(mut l: WorkspaceLayout, width: f32) {
+    if !std.f32.is_finite(width) {
+        return
+    }
+    l.viewport_width_val = f32_max(width, 0.0)
+}
+
+/// Computes exact clamped pane widths that fit `viewport_width` without collapsing any pane
+/// below its minimum (when `viewport_width` can accommodate the minimums) or producing NaN/Inf.
+pub fn WorkspaceLayout.resolved_widths(l: WorkspaceLayout) -> ResolvedPaneWidths {
+    let total_splitters = 2.0 * SPLITTER_WIDTH
+    let min_sum = MIN_LEFT_WIDTH + MIN_CENTER_WIDTH + MIN_RIGHT_WIDTH
+    let avail = f32_max(l.viewport_width_val - total_splitters, 0.0)
+
+    if avail >= min_sum {
+        let max_left = f32_min(MAX_LEFT_WIDTH, avail - MIN_CENTER_WIDTH - MIN_RIGHT_WIDTH)
+        let left = f32_clamp(l.left_width, MIN_LEFT_WIDTH, f32_max(max_left, MIN_LEFT_WIDTH))
+
+        let max_right = f32_min(MAX_RIGHT_WIDTH, avail - left - MIN_CENTER_WIDTH)
+        let right = f32_clamp(l.active_right_width(), MIN_RIGHT_WIDTH, f32_max(max_right, MIN_RIGHT_WIDTH))
+
+        let center = f32_max(avail - left - right, MIN_CENTER_WIDTH)
+        ResolvedPaneWidths {
+            left
+            center
+            right
+            splitter: SPLITTER_WIDTH
+        }
+    } else {
+        let splitter = if l.viewport_width_val >= total_splitters {
+            SPLITTER_WIDTH
+        } else {
+            f32_max(l.viewport_width_val * 0.5, 0.0)
+        }
+        let usable = f32_max(l.viewport_width_val - 2.0 * splitter, 0.0)
+        let scale = usable / min_sum
+        let left = f32_max(MIN_LEFT_WIDTH * scale, 0.0)
+        let right = f32_max(MIN_RIGHT_WIDTH * scale, 0.0)
+        let center = f32_max(usable - left - right, 0.0)
+        ResolvedPaneWidths {
+            left
+            center
+            right
+            splitter
+        }
+    }
+}
+
+/// Returns the dynamic `(min, max)` bounds for the Left Resources pane given current viewport
+/// and Right pane width so Center never collapses below `MIN_CENTER_WIDTH`.
+pub fn WorkspaceLayout.left_width_bounds(l: WorkspaceLayout) -> (f32, f32) {
+    let avail = f32_max(l.viewport_width_val - 2.0 * SPLITTER_WIDTH, 0.0)
+    let current_right = l.resolved_widths().right
+    let max_by_center = f32_max(avail - current_right - MIN_CENTER_WIDTH, MIN_LEFT_WIDTH)
+    let max_left = f32_max(f32_min(MAX_LEFT_WIDTH, max_by_center), MIN_LEFT_WIDTH)
+    (MIN_LEFT_WIDTH, max_left)
+}
+
+/// Returns the dynamic `(min, max)` bounds for the Right Secondary pane given current viewport
+/// and Left pane width so Center never collapses below `MIN_CENTER_WIDTH`.
+pub fn WorkspaceLayout.right_width_bounds(l: WorkspaceLayout) -> (f32, f32) {
+    let avail = f32_max(l.viewport_width_val - 2.0 * SPLITTER_WIDTH, 0.0)
+    let current_left = l.resolved_widths().left
+    let max_by_center = f32_max(avail - current_left - MIN_CENTER_WIDTH, MIN_RIGHT_WIDTH)
+    let max_right = f32_max(f32_min(MAX_RIGHT_WIDTH, max_by_center), MIN_RIGHT_WIDTH)
+    (MIN_RIGHT_WIDTH, max_right)
+}
+
+/// Sets the Left Resources pane width, clamping cleanly to `left_width_bounds()`.
+/// Ignores non-finite values and returns the effective resolved left width.
+pub fn WorkspaceLayout.set_left_width(mut l: WorkspaceLayout, requested: f32) -> f32 {
+    if !std.f32.is_finite(requested) {
+        return l.resolved_widths().left
+    }
+    let (min_w, max_w) = l.left_width_bounds()
+    let clamped = f32_clamp(requested, min_w, max_w)
+    l.left_width = clamped
+    l.resolved_widths().left
+}
+
+/// Sets the Right Secondary pane width for the active mode, clamping cleanly to
+/// `right_width_bounds()`. Ignores non-finite values and returns the effective right width.
+pub fn WorkspaceLayout.set_right_width(mut l: WorkspaceLayout, requested: f32) -> f32 {
+    if !std.f32.is_finite(requested) {
+        return l.resolved_widths().right
+    }
+    let (min_w, max_w) = l.right_width_bounds()
+    let clamped = f32_clamp(requested, min_w, max_w)
+    match l.mode_val {
+        WorkspaceMode.ChatFirst => l.chat_first_right_width = clamped
+        WorkspaceMode.EditorFirst => l.editor_first_right_width = clamped
+    }
+    l.resolved_widths().right
+}
+
+/// Applies a pointer drag delta `dx` relative to the pane's width at drag start.
+///
+/// - `LeftCenter`: dragging right (`+dx`) widens Left and narrows Center.
+/// - `CenterRight`: dragging left (`-dx`) widens Right and narrows Center; dragging right
+///   (`+dx`) shrinks Right and widens Center.
+pub fn WorkspaceLayout.resize_splitter_from_start(
+    mut l: WorkspaceLayout,
+    handle: SplitterHandle,
+    start_width: f32,
+    dx: f32,
+) -> f32 {
+    if !std.f32.is_finite(start_width) || !std.f32.is_finite(dx) {
+        return match handle {
+            SplitterHandle.LeftCenter => l.resolved_widths().left
+            SplitterHandle.CenterRight => l.resolved_widths().right
+        }
+    }
+    match handle {
+        SplitterHandle.LeftCenter => l.set_left_width(start_width + dx)
+        SplitterHandle.CenterRight => l.set_right_width(start_width - dx)
+    }
+}
+
+/// Resets pane widths back to the default tactile proportions while preserving mode and selection.
+pub fn WorkspaceLayout.reset_widths(mut l: WorkspaceLayout) {
+    l.left_width = DEFAULT_LEFT_WIDTH
+    l.chat_first_right_width = DEFAULT_CHAT_FIRST_RIGHT_WIDTH
+    l.editor_first_right_width = DEFAULT_EDITOR_FIRST_RIGHT_WIDTH
+}
+
+priv fn WorkspaceLayout.active_right_width(l: WorkspaceLayout) -> f32 {
+    match l.mode_val {
+        WorkspaceMode.ChatFirst => l.chat_first_right_width
+        WorkspaceMode.EditorFirst => l.editor_first_right_width
+    }
+}
+
+priv fn sanitize_viewport(width: f32) -> f32 {
+    if std.f32.is_finite(width) {
+        f32_max(width, 0.0)
+    } else {
+        DEFAULT_WINDOW_WIDTH
+    }
+}
+
+priv fn f32_max(a: f32, b: f32) -> f32 {
+    if a >= b { a } else { b }
+}
+
+priv fn f32_min(a: f32, b: f32) -> f32 {
+    if a <= b { a } else { b }
+}
+
+priv fn f32_clamp(x: f32, lo: f32, hi: f32) -> f32 {
+    if x < lo { lo } else if x > hi { hi } else { x }
+}
+
+priv fn ascii_lower_str(s: str) -> str {
+    let out: str = ""
+    std.text.reserve(mut out, s.len())
+    let i: u64 = 0u64
+    let n = s.len()
+    while i < n {
+        let b = s.byte(i)
+        if b >= 65u8 && b <= 90u8 {
+            out.push_char(std.text.Char((b + 32u8).to_u32()))
+        } else {
+            let ch = std.text.decode_char(s, i)
+            out.push_char(ch.c)
+            i += ch.len
+            continue
+        }
+        i += 1u64
+    }
+    out
+}

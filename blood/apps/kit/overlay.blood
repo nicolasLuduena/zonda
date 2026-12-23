@@ -1,0 +1,443 @@
+/// Direction C overlays: popovers, menus, dialogs (modals), and edge-anchored drawers.
+/// Square corners, zero shadows, opaque Direction C surfaces, modal scrim at 0.68 alpha,
+/// and automatic ADR-0006 self-naming via `probe.name` / `probe.name_id`.
+namespace kit
+
+/// Edge for `kit.drawer`.
+@derive(Copy, Eq, Hash, Show)
+pub enum DrawerEdge { Left, Right, Top, Bottom }
+
+impl std.Default for DrawerEdge {
+    fn default() -> DrawerEdge { DrawerEdge.Right }
+}
+
+/// Placement side for `kit.popover` and `kit.menu`.
+@derive(Copy, Eq, Hash, Show)
+pub enum PopoverSide { Top, Bottom, Left, Right }
+
+impl std.Default for PopoverSide {
+    fn default() -> PopoverSide { PopoverSide.Bottom }
+}
+
+/// Cross-axis alignment for `kit.popover` and `kit.menu`.
+@derive(Copy, Eq, Hash, Show)
+pub enum PopoverAlign { Start, Center, End }
+
+impl std.Default for PopoverAlign {
+    fn default() -> PopoverAlign { PopoverAlign.Start }
+}
+
+/// Configuration for `kit.popover`.
+@derive(Copy)
+pub struct PopoverSpec {
+    pub width: f32 = 260.0
+    pub max_height: f32 = 360.0
+    pub pad: f32 = 12.0
+    pub side: PopoverSide = .Bottom
+    pub align: PopoverAlign = .Start
+    pub dismiss_on_outside: bool = true
+    pub dismiss_on_escape: bool = true
+}
+
+priv fn popover_spacers(side: PopoverSide, align: PopoverAlign) -> (bool, bool, bool, bool) {
+    let lead = align is .Center | .End
+    let trail = align is .Start | .Center
+    match side {
+        PopoverSide.Top => (false, true, lead, trail)
+        PopoverSide.Bottom => (true, false, lead, trail)
+        PopoverSide.Left => (lead, trail, false, true)
+        PopoverSide.Right => (lead, trail, true, false)
+    }
+}
+
+/// Square, borderless/subtle-bordered Direction C overlay popover.
+/// Self-names the panel via `probe.name_id(mut v, panel, key)`.
+@inline
+pub fn popover<Msg: std.Clone>(
+    mut v: ui.View<Msg>,
+    key: str,
+    open: bool,
+    spec: PopoverSpec,
+    t: Theme,
+    move on_close: Msg,
+    body: |mut ui.View<Msg>| -> (),
+) {
+    if !open {
+        let _ = move on_close
+        return
+    }
+    let w_pt = ui.nonneg_f32(spec.width)
+    let max_h = ui.nonneg_f32(spec.max_height)
+    let panel_w: ui.Sizing = if w_pt > 0.0 { .Fixed { pt: w_pt } } else { .Hug }
+    let (pad_top, pad_bottom, pad_left, pad_right) = popover_spacers(spec.side, spec.align)
+
+    let stack_st = v.style(ui.Style {
+        overlay: true
+        blocks_input: spec.dismiss_on_outside
+        bg: if spec.dismiss_on_outside { .Some(t.bg_canvas.with_alpha(0.32)) } else { .None }
+    })
+    v.stack("${key}-overlay", ui.Box { style: stack_st, w: .Fill, h: .Fill }, |mut v| {
+        if spec.dismiss_on_escape {
+            v.key(.Escape, ui.Mods {}, on_close.clone())
+        }
+        if spec.dismiss_on_outside {
+            let back_st = v.style(ui.Style { bg: .Some(ui.Color.clear()), pad: ui.Insets.zero() })
+            v.rect("backdrop", ui.Box { style: back_st, w: .Fill, h: .Fill })
+            v.on_click(on_close.clone())
+            v.decorative()
+        }
+        v.col("frame", ui.Box { w: .Fill, h: .Fill, style: v.style(ui.Style { pad: ui.Insets.all(8.0) }) }, |mut v| {
+            if pad_top { v.spacer("top", .Fixed { pt: 0.0 }, .Fill) }
+            v.row("middle", ui.Box { w: .Fill, h: .Hug }, |mut v| {
+                if pad_left { v.spacer("left", .Fill, .Fixed { pt: 0.0 }) }
+                let panel_st = v.style(ui.Style {
+                    overlay: true
+                    blocks_input: true
+                    bg: .Some(t.bg_surface_raised)
+                    border_w: 1.0
+                    border: .Some(t.border_subtle)
+                    radius: RADIUS_SQUARE
+                    corners: .Sharp
+                    pad: ui.Insets.all(ui.nonneg_f32(spec.pad))
+                    clip_children: max_h > 0.0
+                })
+                v.col("panel", ui.Box { w: panel_w, h: .Hug, max_h, gap: 6.0, style: panel_st }, |mut v| {
+                    let panel = v.scope_id()
+                    probe.name_id(mut v, panel, key)
+                    probe.note_id(mut v, panel, .Role, "dialog")
+                    v.describe(ui.EXPANDED, "popover")
+                    body(mut v)
+                })
+                if pad_right { v.spacer("right", .Fill, .Fixed { pt: 0.0 }) }
+            })
+            if pad_bottom { v.spacer("bottom", .Fixed { pt: 0.0 }, .Fill) }
+        })
+    })
+    let _ = move on_close
+}
+
+/// One entry in a Direction C `kit.menu` or `kit.menu_card`.
+pub enum MenuItem {
+    Action {
+        key: str
+        label: str
+        shortcut: str = ""
+        disabled: bool = false
+        destructive: bool = false
+        state: VisualState = .Auto
+    }
+    Separator
+    Section { label: str }
+}
+
+/// Renders the square Direction C menu items inside an already-open menu container.
+/// Every action item names itself with `item.key` and `.Role` `"menuitem"`.
+@inline
+pub fn menu_card<Msg>(
+    mut v: ui.View<Msg>,
+    key: str,
+    width: f32,
+    items: [MenuItem],
+    highlighted: Option<u64>,
+    t: Theme,
+    on_select: |u64| -> Msg,
+) {
+    let w_sizing: ui.Sizing = if std.f32.is_finite(width) && width > 0.0 { .Fixed { pt: width } } else { .Fill }
+    let card_st = v.style(ui.Style {
+        bg: .Some(t.bg_surface_raised)
+        border_w: 1.0
+        border: .Some(t.border_subtle)
+        radius: RADIUS_SQUARE
+        corners: .Sharp
+        pad: ui.Insets.all(4.0)
+    })
+    v.col(key, ui.Box { w: w_sizing, h: .Hug, gap: 2.0, style: card_st }, |mut v| {
+        probe.name(mut v, key)
+        probe.note(mut v, .Role, "menu")
+        for i in 0u64..items.len() {
+            match items[i] {
+                MenuItem.Separator => {
+                    v.col_ix(i, ui.Box { w: .Fill, h: .Hug, style: v.style(ui.Style { pad: ui.Insets.xy(4.0, 3.0) }) }, |mut v| {
+                        let line_st = v.style(ui.Style { bg: .Some(t.border_subtle) })
+                        v.col("line", ui.Box { w: .Fill, h: .Fixed { pt: 1.0 }, style: line_st }, |mut v| {
+                            v.decorative()
+                        })
+                    })
+                }
+                MenuItem.Section { label } => {
+                    v.row_ix(i, ui.Box { w: .Fill, h: .Hug, style: v.style(ui.Style { pad: ui.Insets { left: 8.0, top: 6.0, right: 8.0, bottom: 2.0 } }) }, |mut v| {
+                        let lbl_st = v.style(ui.Style { font: font_small_medium(), color: .Some(t.text_muted) })
+                        v.text("heading", label, lbl_st)
+                    })
+                }
+                MenuItem.Action { key: item_key, label, shortcut, disabled, destructive, state } => {
+                    let is_disabled = disabled || state is .Disabled
+                    let is_hl = !is_disabled && (highlighted == .Some(i) || state is .Hover)
+                    let is_focus = !is_disabled && state is .Focus
+                    let fg = if is_disabled {
+                        t.text_muted
+                    } else if destructive {
+                        t.status_error
+                    } else {
+                        t.text_primary
+                    }
+                    if is_disabled {
+                        let row_st = v.style(ui.Style {
+                            bg: .Some(ui.Color.clear())
+                            radius: RADIUS_SQUARE
+                            corners: .Sharp
+                            pad: ui.Insets.xy(8.0, 5.0)
+                        })
+                        v.row(item_key, ui.Box { w: .Fill, h: .Fixed { pt: 28.0 }, gap: 8.0, align: .Center, style: row_st }, |mut v| {
+                            probe.name(mut v, item_key)
+                            probe.note(mut v, .Role, "menuitem")
+                            v.describe(ui.DISABLED, "")
+                            let lbl_st = v.style(ui.Style { font: font_ui(), color: .Some(t.text_muted) })
+                            v.text_box("label", label, .Fill, .Hug, lbl_st)
+                            if shortcut != "" {
+                                let sc_st = v.style(ui.Style { font: font_mono(), color: .Some(t.text_muted) })
+                                v.text("shortcut", shortcut, sc_st)
+                            }
+                        })
+                    } else {
+                        let bg = if is_hl {
+                            if destructive { t.status_error_soft } else { t.bg_surface_hover }
+                        } else {
+                            ui.Color.clear()
+                        }
+                        let hover_bg = if destructive { t.status_error_soft } else { t.bg_surface_hover }
+                        let id = v.scope_id().child(item_key)
+                        let row_st = v.style(ui.Style {
+                            bg: .Some(bg)
+                            hover_bg: .Some(hover_bg)
+                            pressed_bg: .Some(t.border_subtle)
+                            border_w: if is_focus { 2.0 } else { 0.0 }
+                            border: if is_focus { .Some(t.accent_amber) } else { .None }
+                            radius: RADIUS_SQUARE
+                            corners: .Sharp
+                            pad: ui.Insets.xy(8.0, 5.0)
+                            focus_for: id
+                        })
+                        v.row(item_key, ui.Box { w: .Fill, h: .Fixed { pt: 28.0 }, gap: 8.0, align: .Center, style: row_st }, |mut v| {
+                            v.on_click(on_select(i))
+                            let flags = if is_hl { ui.SELECTABLE | ui.SELECTED } else { ui.SELECTABLE }
+                            v.describe(flags, shortcut)
+                            probe.name(mut v, item_key)
+                            probe.note(mut v, .Role, "menuitem")
+                            probe.note(mut v, .Label, label)
+                            let lbl_st = v.style(ui.Style { font: font_ui(), color: .Some(fg) })
+                            v.text_box("label", label, .Fill, .Hug, lbl_st)
+                            if shortcut != "" {
+                                let sc_st = v.style(ui.Style { font: font_mono(), color: .Some(t.text_muted) })
+                                v.text("shortcut", shortcut, sc_st)
+                            }
+                        })
+                    }
+                }
+            }
+        }
+    })
+}
+
+/// Overlay menu using `kit.popover` and `kit.menu_card`.
+/// Self-names the menu (`key`) and every `MenuItem.Action` (`item.key`) with `.Role` `"menuitem"`.
+@inline
+pub fn menu<Msg: std.Clone>(
+    mut v: ui.View<Msg>,
+    key: str,
+    open: bool,
+    items: [MenuItem],
+    highlighted: Option<u64>,
+    spec: PopoverSpec,
+    t: Theme,
+    move on_close: Msg,
+    on_select: |u64| -> Msg,
+) {
+    if !open || items.len() == 0u64 {
+        let _ = move on_close
+        return
+    }
+    let pop_spec = PopoverSpec { pad: 0.0, ..spec }
+    let inner_t = t.clone()
+    popover(mut v, "${key}-popover", true, pop_spec, t, move on_close, |mut v| {
+        menu_card(mut v, key, 0.0, items, highlighted, inner_t, |i| on_select(i))
+    })
+}
+
+/// Configuration for `kit.dialog`.
+@derive(Copy)
+pub struct DialogSpec {
+    pub width: f32 = 420.0
+    pub dismiss_on_scrim: bool = true
+    pub dismiss_on_escape: bool = true
+}
+
+/// Centered square Direction C modal dialog (`scrim = bg_canvas @ 0.68`, fill `bg_surface`, zero shadows).
+/// Self-names the dialog panel via `probe.name_id(mut v, panel, key)`.
+@inline
+pub fn dialog<Msg: std.Clone>(
+    mut v: ui.View<Msg>,
+    key: str,
+    open: bool,
+    title: str,
+    spec: DialogSpec,
+    t: Theme,
+    move on_close: Msg,
+    body: |mut ui.View<Msg>| -> (),
+) {
+    if !open {
+        let _ = move on_close
+        return
+    }
+    let w = if std.f32.is_finite(spec.width) && spec.width > 0.0 { spec.width } else { 420.0 }
+    let stack_st = v.style(ui.Style {
+        overlay: true
+        blocks_input: true
+        bg: .Some(t.scrim)
+    })
+    v.stack("${key}-overlay", ui.Box { style: stack_st, w: .Fill, h: .Fill }, |mut v| {
+        let backdrop_st = v.style(ui.Style { bg: .Some(ui.Color.clear()), pad: ui.Insets.zero() })
+        v.rect("backdrop", ui.Box { style: backdrop_st, w: .Fill, h: .Fill })
+        if spec.dismiss_on_scrim {
+            v.on_click(on_close.clone())
+        }
+        v.decorative()
+        v.col("center", ui.Box.fill(), |mut v| {
+            v.spacer("top", .Fixed { pt: 0.0 }, .Fill)
+            v.row("middle", ui.Box { w: .Fill, h: .Hug }, |mut v| {
+                v.spacer("left", .Fill, .Fixed { pt: 0.0 })
+                let panel_st = v.style(ui.Style {
+                    overlay: true
+                    blocks_input: true
+                    bg: .Some(t.bg_surface)
+                    border_w: 1.0
+                    border: .Some(t.border_subtle)
+                    radius: RADIUS_SQUARE
+                    corners: .Sharp
+                    pad: ui.Insets.all(20.0)
+                })
+                v.col("panel", ui.Box { style: panel_st, w: .Fixed { pt: w }, h: .Hug, gap: 14.0 }, |mut v| {
+                    let panel = v.scope_id()
+                    v.describe_dialog()
+                    probe.name_id(mut v, panel, key)
+                    if title != "" { probe.note_id(mut v, panel, .Label, title) }
+                    if spec.dismiss_on_escape {
+                        v.key(.Escape, ui.Mods {}, on_close.clone())
+                    }
+                    if title != "" {
+                        let title_st = v.style(ui.Style {
+                            font: sans(TYPE_MD_H1_PT, ui.FACE_SEMIBOLD)
+                            color: .Some(t.text_primary)
+                        })
+                        v.text("title", title, title_st)
+                    }
+                    body(mut v)
+                })
+                v.spacer("right", .Fill, .Fixed { pt: 0.0 })
+            })
+            v.spacer("bottom", .Fixed { pt: 0.0 }, .Fill)
+        })
+    })
+    let _ = move on_close
+}
+
+/// Configuration for `kit.drawer`.
+@derive(Copy)
+pub struct DrawerSpec {
+    pub edge: DrawerEdge = .Right
+    pub size: f32 = 360.0
+    pub dismiss_on_scrim: bool = true
+    pub dismiss_on_escape: bool = true
+}
+
+@inline
+priv fn drawer_panel<Msg>(
+    mut v: ui.View<Msg>,
+    key: str,
+    title: str,
+    w: ui.Sizing,
+    h: ui.Sizing,
+    t: Theme,
+    move on_escape: Option<Msg>,
+    body: |mut ui.View<Msg>| -> (),
+) {
+    let panel_st = v.style(ui.Style {
+        overlay: true
+        blocks_input: true
+        bg: .Some(t.bg_surface)
+        border_w: 1.0
+        border: .Some(t.border_subtle)
+        radius: RADIUS_SQUARE
+        corners: .Sharp
+        pad: ui.Insets.all(20.0)
+    })
+    v.col("panel", ui.Box { style: panel_st, w, h, gap: 14.0 }, |mut v| {
+        let panel = v.scope_id()
+        v.describe_dialog()
+        probe.name_id(mut v, panel, key)
+        if title != "" { probe.note_id(mut v, panel, .Label, title) }
+        if move on_escape is .Some(msg) {
+            v.key(.Escape, ui.Mods {}, move msg)
+        }
+        if title != "" {
+            let title_st = v.style(ui.Style {
+                font: sans(TYPE_MD_H1_PT, ui.FACE_SEMIBOLD)
+                color: .Some(t.text_primary)
+            })
+            v.text("title", title, title_st)
+        }
+        body(mut v)
+    })
+}
+
+/// Edge-anchored square Direction C drawer overlay (`scrim = bg_canvas @ 0.68`, fill `bg_surface`, zero shadows).
+/// Self-names the drawer panel via `probe.name_id(mut v, panel, key)`.
+@inline
+pub fn drawer<Msg: std.Clone>(
+    mut v: ui.View<Msg>,
+    key: str,
+    open: bool,
+    title: str,
+    spec: DrawerSpec,
+    t: Theme,
+    move on_close: Msg,
+    body: |mut ui.View<Msg>| -> (),
+) {
+    if !open {
+        let _ = move on_close
+        return
+    }
+    let sheet_size = if std.f32.is_finite(spec.size) && spec.size > 0.0 { spec.size } else { 360.0 }
+    let stack_st = v.style(ui.Style {
+        overlay: true
+        blocks_input: true
+        bg: .Some(t.scrim)
+    })
+    v.stack("${key}-overlay", ui.Box { style: stack_st, w: .Fill, h: .Fill }, |mut v| {
+        let backdrop_st = v.style(ui.Style { bg: .Some(ui.Color.clear()), pad: ui.Insets.zero() })
+        v.rect("backdrop", ui.Box { style: backdrop_st, w: .Fill, h: .Fill })
+        if spec.dismiss_on_scrim {
+            v.on_click(on_close.clone())
+        }
+        v.decorative()
+        let esc_msg: Option<Msg> = if spec.dismiss_on_escape { .Some(on_close.clone()) } else { .None }
+        let is_horiz = spec.edge is .Left | .Right
+        let pad_top = spec.edge is .Bottom
+        let pad_bottom = spec.edge is .Top
+        let pad_left = spec.edge is .Right
+        let pad_right = spec.edge is .Left
+        let panel_w: ui.Sizing = if is_horiz { .Fixed { pt: sheet_size } } else { .Fill }
+        let panel_h: ui.Sizing = if is_horiz { .Fill } else { .Fixed { pt: sheet_size } }
+        let mid_h: ui.Sizing = if is_horiz { .Fill } else { .Hug }
+        v.col("anchor", ui.Box.fill(), |mut v| {
+            if pad_top { v.spacer("top", .Fixed { pt: 0.0 }, .Fill) }
+            v.row("middle", ui.Box { w: .Fill, h: mid_h }, |mut v| {
+                if pad_left { v.spacer("left", .Fill, .Fixed { pt: 0.0 }) }
+                drawer_panel(mut v, key, title, panel_w, panel_h, t, move esc_msg, |mut v| body(mut v))
+                if pad_right { v.spacer("right", .Fill, .Fixed { pt: 0.0 }) }
+            })
+            if pad_bottom { v.spacer("bottom", .Fixed { pt: 0.0 }, .Fill) }
+        })
+    })
+    let _ = move on_close
+}

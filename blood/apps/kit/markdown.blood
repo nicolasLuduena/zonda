@@ -1,0 +1,419 @@
+/// Direction C Markdown renderer built on `blood/pkg/vendor/md` (`md.parse_events`).
+/// Matches `zonda_markdown_style` in `crates/zonda-ui/src/kit.rs`:
+/// H1 16pt / H2 14.5pt / H3 13pt / H4 12.5pt semibold, 12.5pt body, 11pt tabular mono code blocks
+/// on `bg_input` with square corners, 2pt `border_strong` blockquote bar with 12pt indent,
+/// `accent_amber` links, `border_subtle` horizontal rules and borderless GFM pipe tables.
+namespace kit
+
+@derive(Copy)
+priv enum InlineKind {
+    Plain
+    Strong
+    Em
+    Code
+    Link
+    Del
+}
+
+priv struct InlineSpan {
+    kind: InlineKind
+    text: str
+}
+
+priv struct InlineAcc {
+    spans: Vec<InlineSpan> = []
+    strong: u64 = 0u64
+    em: u64 = 0u64
+    del: u64 = 0u64
+    link: u64 = 0u64
+}
+
+priv enum MdBlock {
+    Heading { level: u64, spans: Vec<InlineSpan> }
+    Para { spans: Vec<InlineSpan> }
+    Quote { spans: Vec<InlineSpan> }
+    ListItem { marker: str, depth: u64, spans: Vec<InlineSpan> }
+    Code { lang: str, body: str }
+    Rule
+    Table { headers: Vec<str>, rows: Vec<Vec<str>> }
+    Raw { text: str }
+}
+
+priv fn heading_pt(level: u64) -> f32 {
+    match level {
+        1u64 => TYPE_MD_H1_PT
+        2u64 => TYPE_MD_H2_PT
+        3u64 => TYPE_MD_H3_PT
+        _ => TYPE_MD_H4_PT
+    }
+}
+
+priv fn push_inline(mut acc: InlineAcc, ev: md.Inline) {
+    match ev {
+        md.Inline.Text { text } => {
+            let s = std.text.from_utf8_lossy(text)
+            if s != "" {
+                let kind = if acc.link > 0u64 {
+                    InlineKind.Link
+                } else if acc.del > 0u64 {
+                    InlineKind.Del
+                } else if acc.strong > 0u64 {
+                    InlineKind.Strong
+                } else if acc.em > 0u64 {
+                    InlineKind.Em
+                } else {
+                    InlineKind.Plain
+                }
+                acc.spans.push(InlineSpan { kind, text: move s })
+            }
+        }
+        md.Inline.Code { text } => {
+            let s = std.text.from_utf8_lossy(text)
+            acc.spans.push(InlineSpan { kind: .Code, text: move s })
+        }
+        md.Inline.Html { text } => {
+            let s = std.text.from_utf8_lossy(text)
+            if s != "" { acc.spans.push(InlineSpan { kind: .Plain, text: move s }) }
+        }
+        md.Inline.Autolink { kind: _, text, safe: _ } => {
+            let s = std.text.from_utf8_lossy(text)
+            if s != "" { acc.spans.push(InlineSpan { kind: .Link, text: move s }) }
+        }
+        md.Inline.Open { tag } => match tag {
+            md.Tag.Strong => acc.strong += 1u64
+            md.Tag.Em => acc.em += 1u64
+            md.Tag.Del => acc.del += 1u64
+        }
+        md.Inline.Close { tag } => match tag {
+            md.Tag.Strong => if acc.strong > 0u64 { acc.strong -= 1u64 }
+            md.Tag.Em => if acc.em > 0u64 { acc.em -= 1u64 }
+            md.Tag.Del => if acc.del > 0u64 { acc.del -= 1u64 }
+        }
+        md.Inline.Link { dest: _, title: _, safe: _ } => acc.link += 1u64
+        md.Inline.EndLink => if acc.link > 0u64 { acc.link -= 1u64 }
+        md.Inline.Image { dest: _, title: _, safe: _ } => {}
+        md.Inline.EndImage => {}
+        md.Inline.Break { kind } => {
+            let ch = match kind {
+                md.BreakKind.Soft => " "
+                md.BreakKind.Hard => "\n"
+            }
+            acc.spans.push(InlineSpan { kind: .Plain, text: ch })
+        }
+    }
+}
+
+priv fn collect_inlines(mut inlines: md.Inlines, raw: [u8], is_cell: bool) -> Vec<InlineSpan> {
+    let acc = InlineAcc {}
+    if is_cell {
+        inlines.parse_cell(raw, |ev| { push_inline(mut acc, ev) })
+    } else {
+        inlines.parse(raw, |ev| { push_inline(mut acc, ev) })
+    }
+    acc.spans
+}
+
+priv fn plain_from_spans(spans: [InlineSpan]) -> str {
+    let out: str = ""
+    for sp in spans {
+        match sp.kind {
+            InlineKind.Code => {
+                out.push("`")
+                out.push(sp.text)
+                out.push("`")
+            }
+            _ => out.push(sp.text)
+        }
+    }
+    out
+}
+
+priv fn has_rich_spans(spans: [InlineSpan]) -> bool {
+    for sp in spans {
+        if !(sp.kind is .Plain) { return true }
+    }
+    false
+}
+
+priv fn split_pipe_cells(line: [u8], expected: u64) -> Vec<str> {
+    let raw = std.text.from_utf8_lossy(line).trim().clone()
+    let trimmed = if raw.starts_with("|") { "${raw[1..raw.len()]}" } else { raw.clone() }
+    let trimmed2 = if trimmed.ends_with("|") { "${trimmed[0..trimmed.len() - 1]}" } else { trimmed.clone() }
+    let out: Vec<str> = []
+    for part in trimmed2.split("|") {
+        out.push(part.trim().clone())
+        if out.len() >= expected { break }
+    }
+    if expected > out.len() {
+        let missing = expected - out.len()
+        out.reserve(missing)
+        for _i in 0u64..missing { out.push("") }
+    }
+    out
+}
+
+priv fn parse_table_block(
+    table_text: [u8],
+    columns: [md.TableColumn],
+    layout: md.TableLayout,
+    mut inlines: md.Inlines,
+) -> MdBlock {
+    let col_count = if layout.end > layout.start { layout.end - layout.start } else { 0u64 }
+    let headers: Vec<str> = []
+    for c in 0u64..col_count {
+        let col_def = columns[layout.start + c]
+        let spans = collect_inlines(mut inlines, col_def.cell.slice(table_text), true)
+        headers.push(plain_from_spans(spans))
+    }
+    let rows: Vec<Vec<str>> = []
+    let pos = layout.body
+    while pos < table_text.len {
+        let nl = std.bytes.find_byte(table_text, pos, table_text.len, 10u8)
+        let line = table_text[pos..nl]
+        pos = if nl < table_text.len { nl + 1u64 } else { table_text.len }
+        if line.len == 0u64 { continue }
+        let raw_cells = split_pipe_cells(line, col_count)
+        let row: Vec<str> = []
+        for c in 0u64..col_count {
+            let cell_str = if c < raw_cells.len() { raw_cells[c] } else { "" }
+            let spans = collect_inlines(mut inlines, std.bytes.of_str(cell_str), true)
+            row.push(plain_from_spans(spans))
+        }
+        rows.push(move row)
+    }
+    MdBlock.Table { headers: move headers, rows: move rows }
+}
+
+priv fn parse_markdown_blocks(source: str) -> Vec<MdBlock> {
+    let blocks: Vec<MdBlock> = []
+    let quote_depth: u64 = 0u64
+    let list_prefix: str = ""
+    let list_depth: u64 = 0u64
+
+    md.parse_events(source, .Gfm, |batch, mut inlines| {
+        for ev in batch.events {
+            match ev {
+                md.Block.Quote { count } => quote_depth += count
+                md.Block.EndQuote { count } => {
+                    quote_depth = if quote_depth > count { quote_depth - count } else { 0u64 }
+                }
+                md.Block.Item { kind, position: _, task } => {
+                    list_depth += 1u64
+                    list_prefix = match kind {
+                        md.ListKind.Bullet => match task {
+                            md.TaskState.Unchecked => "[ ] "
+                            md.TaskState.Checked => "[x] "
+                            md.TaskState.None => "• "
+                        }
+                        md.ListKind.Ordered { start } => "$start. "
+                    }
+                }
+                md.Block.EndItem => {
+                    list_depth = if list_depth > 0u64 { list_depth - 1u64 } else { 0u64 }
+                    list_prefix = ""
+                }
+                md.Block.EndList { kind: _, count } => {
+                    list_depth = if list_depth > count { list_depth - count } else { 0u64 }
+                    list_prefix = ""
+                }
+                md.Block.Heading { level, text } => {
+                    let spans = collect_inlines(mut inlines, text.slice(batch.text), false)
+                    blocks.push(MdBlock.Heading { level, spans: move spans })
+                }
+                md.Block.Para { text, parent: _ } => {
+                    let spans = collect_inlines(mut inlines, text.slice(batch.text), false)
+                    let prefix = list_prefix.clone()
+                    list_prefix = ""
+                    if quote_depth > 0u64 {
+                        blocks.push(MdBlock.Quote { spans: move spans })
+                    } else if prefix != "" {
+                        blocks.push(MdBlock.ListItem { marker: move prefix, depth: list_depth, spans: move spans })
+                    } else {
+                        blocks.push(MdBlock.Para { spans: move spans })
+                    }
+                }
+                md.Block.Rule => blocks.push(MdBlock.Rule)
+                md.Block.Code { info, text } => {
+                    let lang = std.text.from_utf8_lossy(info.slice(batch.text)).trim().clone()
+                    let code_raw = std.text.from_utf8_lossy(text.slice(batch.text))
+                    let body = if code_raw.ends_with("\n") {
+                        "${code_raw[0..code_raw.len() - 1]}"
+                    } else {
+                        move code_raw
+                    }
+                    blocks.push(MdBlock.Code { lang: move lang, body: move body })
+                }
+                md.Block.Raw { text } => {
+                    let raw = std.text.from_utf8_lossy(text.slice(batch.text)).trim().clone()
+                    if raw != "" { blocks.push(MdBlock.Raw { text: move raw }) }
+                }
+                md.Block.Table { text, layout } => {
+                    blocks.push(parse_table_block(text.slice(batch.text), batch.columns, layout, mut inlines))
+                }
+            }
+        }
+    })
+    blocks
+}
+
+priv fn draw_inline_runs<Msg>(
+    mut v: ui.View<Msg>,
+    key: str,
+    spans: [InlineSpan],
+    base_pt: f32,
+    base_color: ui.Color,
+    base_face: u8,
+    t: Theme,
+) {
+    if spans.len() == 0u64 { return }
+    if !has_rich_spans(spans) {
+        let joined = plain_from_spans(spans)
+        let st = v.style(ui.Style { font: sans(base_pt, base_face), color: .Some(base_color) })
+        v.text_box(key, joined, .Fill, .Hug, st)
+        return
+    }
+    v.row(key, ui.Box { w: .Fill, h: .Hug, gap: 0.0, align: .Center }, |mut v| {
+        for i in 0u64..spans.len() {
+            let sp = spans[i]
+            match sp.kind {
+                InlineKind.Plain => {
+                    let st = v.style(ui.Style { font: sans(base_pt, base_face), color: .Some(base_color) })
+                    v.text_box("s-$i", sp.text, .Hug, .Hug, st)
+                }
+                InlineKind.Strong => {
+                    let st = v.style(ui.Style { font: sans(base_pt, ui.FACE_SEMIBOLD), color: .Some(base_color) })
+                    v.text_box("s-$i", sp.text, .Hug, .Hug, st)
+                }
+                InlineKind.Em => {
+                    let st = v.style(ui.Style { font: sans(base_pt, ui.FACE_LIGHT), color: .Some(t.text_secondary) })
+                    v.text_box("s-$i", sp.text, .Hug, .Hug, st)
+                }
+                InlineKind.Link => {
+                    let st = v.style(ui.Style { font: sans(base_pt, ui.FACE_SEMIBOLD), color: .Some(t.accent_amber) })
+                    v.text_box("s-$i", sp.text, .Hug, .Hug, st)
+                }
+                InlineKind.Del => {
+                    let st = v.style(ui.Style { font: sans(base_pt, base_face), color: .Some(t.text_muted) })
+                    v.text_box("s-$i", sp.text, .Hug, .Hug, st)
+                }
+                InlineKind.Code => {
+                    let code_bg = v.style(ui.Style {
+                        bg: .Some(t.bg_input)
+                        radius: RADIUS_SQUARE
+                        corners: .Sharp
+                        pad: ui.Insets.xy(4.0, 1.0)
+                    })
+                    v.row("c-$i", ui.Box { w: .Hug, h: .Hug, style: code_bg }, |mut v| {
+                        let st = v.style(ui.Style { font: mono_tabular(TYPE_MD_CODE_PT), color: .Some(t.text_primary) })
+                        v.text("code", sp.text, st)
+                    })
+                }
+            }
+        }
+    })
+}
+
+priv fn draw_table<Msg>(mut v: ui.View<Msg>, key: str, headers: [str], rows: [Vec<str>], t: Theme) {
+    let col_count = headers.len()
+    if col_count == 0u64 { return }
+    let tracks: Vec<ui.GridTrack> = [.Fr { n: 1.0 } for _i in 0u64..col_count]
+
+    v.col(key, ui.Box { w: .Fill, h: .Hug, gap: 0.0 }, |mut v| {
+        let hdr_st = v.style(ui.Style {
+            bg: .Some(t.bg_surface_raised)
+            pad: ui.Insets.xy(8.0, 6.0)
+        })
+        v.grid("header", ui.Box { w: .Fill, h: .Hug, gap: 8.0, style: hdr_st }, tracks, |mut v| {
+            for c in 0u64..col_count {
+                let st = v.style(ui.Style { font: font_ui_medium(), color: .Some(t.text_primary) })
+                v.text_box("h-$c", headers[c], .Fill, .Hug, st)
+            }
+        })
+        let rule_st = v.style(ui.Style { bg: .Some(t.border_subtle) })
+        v.col("rule-hdr", ui.Box { w: .Fill, h: .Fixed { pt: 1.0 }, style: rule_st }, |mut v| { v.decorative() })
+
+        for r in 0u64..rows.len() {
+            let row_st = v.style(ui.Style { pad: ui.Insets.xy(8.0, 5.0) })
+            v.grid("r-$r", ui.Box { w: .Fill, h: .Hug, gap: 8.0, style: row_st }, tracks, |mut v| {
+                for c in 0u64..col_count {
+                    let cell = if c < rows[r].len() { rows[r][c] } else { "" }
+                    let st = v.style(ui.Style { font: font_ui(), color: .Some(t.text_secondary) })
+                    v.text_box("c-$c", cell, .Fill, .Hug, st)
+                }
+            })
+            let sep_st = v.style(ui.Style { bg: .Some(t.border_subtle) })
+            v.col("sep-$r", ui.Box { w: .Fill, h: .Fixed { pt: 1.0 }, style: sep_st }, |mut v| { v.decorative() })
+        }
+    })
+}
+
+/// Renders Markdown (`source`) using `md.parse_events` in GFM mode with Direction C styling.
+/// Self-names the outer container with `probe.name(mut v, key)`.
+pub fn markdown<Msg>(mut v: ui.View<Msg>, key: str, source: str, t: Theme) {
+    let blocks = parse_markdown_blocks(source)
+    v.col(key, ui.Box { w: .Fill, h: .Hug, gap: 8.0 }, |mut v| {
+        probe.name(mut v, key)
+        for i in 0u64..blocks.len() {
+            match blocks[i] {
+                MdBlock.Heading { level, spans } => {
+                    draw_inline_runs(mut v, "b-$i", spans, heading_pt(level), t.text_primary, ui.FACE_SEMIBOLD, t)
+                }
+                MdBlock.Para { spans } => {
+                    draw_inline_runs(mut v, "b-$i", spans, TYPE_BODY_PT, t.text_primary, ui.FACE_REGULAR, t)
+                }
+                MdBlock.Quote { spans } => {
+                    let q_st = v.style(ui.Style { pad: ui.Insets { left: 0.0, top: 2.0, right: 0.0, bottom: 2.0 } })
+                    v.row("b-$i", ui.Box { w: .Fill, h: .Hug, gap: 12.0, style: q_st }, |mut v| {
+                        let bar_st = v.style(ui.Style { bg: .Some(t.border_strong) })
+                        v.col("qbar", ui.Box { w: .Fixed { pt: 2.0 }, h: .Fill, style: bar_st }, |mut v| {
+                            v.decorative()
+                        })
+                        v.col("qbody", ui.Box { w: .Fill, h: .Hug }, |mut v| {
+                            draw_inline_runs(mut v, "qtext", spans, TYPE_BODY_PT, t.text_secondary, ui.FACE_REGULAR, t)
+                        })
+                    })
+                }
+                MdBlock.ListItem { marker, depth, spans } => {
+                    let indent = (if depth > 1u64 { depth - 1u64 } else { 0u64 }).to_f32() * 14.0
+                    let li_st = v.style(ui.Style { pad: ui.Insets { left: indent, top: 0.0, right: 0.0, bottom: 0.0 } })
+                    v.row("b-$i", ui.Box { w: .Fill, h: .Hug, gap: 6.0, style: li_st }, |mut v| {
+                        let m_st = v.style(ui.Style { font: font_ui_medium(), color: .Some(t.accent_amber) })
+                        v.text("marker", marker, m_st)
+                        v.col("item", ui.Box { w: .Fill, h: .Hug }, |mut v| {
+                            draw_inline_runs(mut v, "ptext", spans, TYPE_BODY_PT, t.text_primary, ui.FACE_REGULAR, t)
+                        })
+                    })
+                }
+                MdBlock.Rule => {
+                    let rule_st = v.style(ui.Style { bg: .Some(t.border_subtle) })
+                    v.col("b-$i", ui.Box { w: .Fill, h: .Fixed { pt: 1.0 }, style: rule_st }, |mut v| {
+                        v.decorative()
+                    })
+                }
+                MdBlock.Code { lang, body } => {
+                    let box_st = v.style(ui.Style {
+                        bg: .Some(t.bg_input)
+                        radius: RADIUS_SQUARE
+                        corners: .Sharp
+                        pad: ui.Insets.xy(10.0, 8.0)
+                    })
+                    v.col("b-$i", ui.Box { w: .Fill, h: .Hug, gap: 4.0, style: box_st }, |mut v| {
+                        if lang != "" {
+                            let lang_st = v.style(ui.Style { font: font_mono(), color: .Some(t.text_muted) })
+                            v.text("lang", lang, lang_st)
+                        }
+                        let code_st = v.style(ui.Style { font: mono_tabular(TYPE_MD_CODE_PT), color: .Some(t.text_primary) })
+                        v.text_box("code", body, .Fill, .Hug, code_st)
+                    })
+                }
+                MdBlock.Raw { text } => {
+                    let st = v.style(ui.Style { font: font_mono(), color: .Some(t.text_muted) })
+                    v.text_box("b-$i", text, .Fill, .Hug, st)
+                }
+                MdBlock.Table { headers, rows } => {
+                    draw_table(mut v, "b-$i", headers, rows, t)
+                }
+            }
+        }
+    })
+}
