@@ -1,0 +1,961 @@
+/// Translated frozen acceptance tests from `crates/zonda-render/tests/acceptance_effect_alpha_parity.rs`
+/// (all 15 tests for Issue #179: filters and transitions keep one straight-in / premultiplied-out alpha contract).
+///
+/// Uses the package-private test-only `test_only_wgsl_pass` helper for the 3 tiny
+/// synthetic test shaders (`PASS_THROUGH`, `INVERT`, `CROSSFADE`), and `test_upload_label_for_effects`
+/// to supply realistic antialiased alpha-mask text textures and multi-color pill+outline+shadow caption
+/// textures until R5's `text_slot` cache lookup is merged.
+namespace render
+
+const AP_WIDTH: u32 = 240u32
+const AP_HEIGHT: u32 = 160u32
+const AP_IMAGE_WIDTH: u32 = 96u32
+const AP_IMAGE_HEIGHT: u32 = 64u32
+const AP_TOLERANCE: u8 = 2u8
+
+const AP_UNIFORMS_WGSL: str = r##"
+struct EffectUniforms {
+    control: vec4<f32>,
+    resolution: vec4<f32>,
+    p0: vec4<f32>,
+    p1: vec4<f32>,
+    p2: vec4<f32>,
+    p3: vec4<f32>,
+}
+
+@group(0) @binding(0)
+var<uniform> params: EffectUniforms;
+
+fn srgb_to_linear(c: vec3<f32>) -> vec3<f32> {
+    let lo = c / 12.92;
+    let hi = pow((c + 0.055) / 1.055, vec3<f32>(2.4));
+    return select(hi, lo, c <= vec3<f32>(0.04045));
+}
+
+fn finish(straight: vec4<f32>) -> vec4<f32> {
+    let rgb = clamp(straight.rgb, vec3<f32>(0.0), vec3<f32>(1.0));
+    let alpha = clamp(straight.a * params.control.y, 0.0, 1.0);
+    let out_rgb = select(srgb_to_linear(rgb), rgb, params.control.z > 0.5);
+    return vec4<f32>(out_rgb * alpha, alpha);
+}
+"##
+
+const AP_FILTER_BINDINGS_WGSL: str = r##"
+@group(1) @binding(0)
+var input_tex: texture_2d<f32>;
+
+@group(1) @binding(1)
+var input_sampler: sampler;
+"##
+
+const AP_PASS_THROUGH_WGSL: str = r##"
+@fragment
+fn fs_filter(@location(0) uv: vec2<f32>) -> @location(0) vec4<f32> {
+    return finish(textureSample(input_tex, input_sampler, uv));
+}
+"##
+
+const AP_INVERT_WGSL: str = r##"
+@fragment
+fn fs_filter(@location(0) uv: vec2<f32>) -> @location(0) vec4<f32> {
+    let texel = textureSample(input_tex, input_sampler, uv);
+    return finish(vec4<f32>(vec3<f32>(1.0) - texel.rgb, texel.a));
+}
+"##
+
+const AP_CROSSFADE_WGSL: str = r##"
+@group(1) @binding(0)
+var from_tex: texture_2d<f32>;
+
+@group(1) @binding(1)
+var to_tex: texture_2d<f32>;
+
+@group(1) @binding(2)
+var input_sampler: sampler;
+
+@fragment
+fn fs_transition(@location(0) uv: vec2<f32>) -> @location(0) vec4<f32> {
+    let from_px = textureSample(from_tex, input_sampler, uv);
+    let to_px = textureSample(to_tex, input_sampler, uv);
+    return finish(mix(from_px, to_px, clamp(params.control.x, 0.0, 1.0)));
+}
+"##
+
+priv fn ap_rgba(r: f32, g: f32, b: f32, a: f32) -> ColorRgba { ColorRgba { r, g, b, a } }
+priv fn ap_white() -> ColorRgba { ap_rgba(1.0, 1.0, 1.0, 1.0) }
+priv fn ap_black() -> ColorRgba { ap_rgba(0.0, 0.0, 0.0, 1.0) }
+priv fn ap_yellow() -> ColorRgba { ap_rgba(1.0, 1.0, 0.0, 1.0) }
+priv fn ap_page() -> ColorRgba { ap_rgba(0.45, 0.65, 0.8, 1.0) }
+
+priv fn ap_card() -> ShapeGeometry { .Rect { width: 120.0, height: 80.0, corner_radius: 22.0 } }
+priv fn ap_disc() -> ShapeGeometry { .Ellipse { width: 110.0, height: 74.0 } }
+
+priv fn ap_at(x: f32, y: f32) -> Transform2D {
+    Transform2D { x, y, scale_x: 1.0, scale_y: 1.0, rotation_deg: 0.0 }
+}
+
+priv fn ap_pass_through() -> EvaluatedShaderPass {
+    test_only_wgsl_pass(
+        "fx", "shader", .Filter,
+        "${AP_UNIFORMS_WGSL}${AP_FILTER_BINDINGS_WGSL}${AP_PASS_THROUGH_WGSL}",
+        zero_effect_params(),
+    )
+}
+
+priv fn ap_invert() -> EvaluatedShaderPass {
+    test_only_wgsl_pass(
+        "fx", "shader", .Filter,
+        "${AP_UNIFORMS_WGSL}${AP_FILTER_BINDINGS_WGSL}${AP_INVERT_WGSL}",
+        zero_effect_params(),
+    )
+}
+
+priv fn ap_pass_throughs(n: u64) -> Vec<EvaluatedShaderPass> {
+    let out: Vec<EvaluatedShaderPass> = []
+    let i: u64 = 0u64
+    while i < n { out.push(ap_pass_through()); i += 1u64 }
+    out
+}
+
+priv fn ap_shape(
+    geometry: ShapeGeometry,
+    fill: ColorRgba,
+    stroke: Option<ShapeStroke>,
+    opacity: f32,
+    transform: Transform2D,
+) -> EvaluatedVisualSource {
+    .Shape(EvaluatedShapeLayer {
+        layer_id: "badge",
+        shape: ShapeLayer { geometry, fill: .Solid(fill), stroke },
+        transform,
+        opacity,
+    })
+}
+
+priv fn ap_image(asset: str, opacity: f32, transform: Transform2D) -> EvaluatedVisualSource {
+    .Image(EvaluatedImageLayer {
+        layer_id: "layer-${asset}",
+        media_id: "media-${asset}",
+        asset_path: "assets/${asset}.png",
+        source_width: AP_IMAGE_WIDTH,
+        source_height: AP_IMAGE_HEIGHT,
+        transform,
+        opacity,
+    })
+}
+
+priv fn ap_text_source(key: str, opacity: f32, transform: Transform2D) -> EvaluatedVisualSource {
+    .Text(EvaluatedTextLayer {
+        layer_id: key.clone(),
+        text: "Soft Edges",
+        language: "en",
+        transform,
+        opacity,
+    })
+}
+
+priv fn ap_caption_source(key: str, opacity: f32, transform: Transform2D) -> EvaluatedVisualSource {
+    .Caption(EvaluatedCaptionLayer {
+        track_id: key.clone(),
+        full_text: "Glow Pill",
+        language: "en",
+        transform,
+        opacity,
+    })
+}
+
+priv fn ap_plain(src: EvaluatedVisualSource) -> EvaluatedLayer {
+    match clone_visual_source(src) {
+        .Image(l) => .Image(l),
+        .Video(l) => .Video(l),
+        .Shape(l) => .Shape(l),
+        .Text(l) => .Text(l),
+        .Caption(l) => .Caption(l),
+    }
+}
+
+priv fn ap_filtered(src: EvaluatedVisualSource, filters: Vec<EvaluatedShaderPass>) -> EvaluatedLayer {
+    .Filtered(EvaluatedFilteredLayer {
+        source: .Some(clone_visual_source(src)),
+        filters: clone_shader_passes(filters),
+    })
+}
+
+priv fn ap_input(src: EvaluatedVisualSource, filters: Vec<EvaluatedShaderPass>) -> EvaluatedTransitionInput {
+    EvaluatedTransitionInput {
+        source: clone_visual_source(src),
+        filters: clone_shader_passes(filters),
+    }
+}
+
+priv fn ap_crossfade(
+    from: EvaluatedTransitionInput,
+    to: EvaluatedTransitionInput,
+    progress_bps: u16,
+) -> EvaluatedLayer {
+    .Transition(EvaluatedTransitionLayer {
+        transition_id: "crossfade",
+        from: .Some(clone_transition_input(from)),
+        to: .Some(clone_transition_input(to)),
+        shader: .Some(test_only_wgsl_pass(
+            "fx", "shader", .Transition,
+            "${AP_UNIFORMS_WGSL}${AP_CROSSFADE_WGSL}",
+            zero_effect_params(),
+        )),
+        overlap_start: 0,
+        overlap_duration: 705600000,
+        elapsed_ticks: (progress_bps.to_i64() / 10) * 705600,
+        progress_bps,
+        progress: progress_bps.to_f32() / 10000.0,
+    })
+}
+
+/// Builds a soft-edged antialiased glyph-like alpha mask (straight white RGB + smooth coverage),
+/// matching `RasterizedText` for plain `Text` layers (`is_color = false`, 1px edge padding).
+priv fn build_antialiased_text_mask(w: u32, h: u32) -> Vec<u8> {
+    let out: Vec<u8> = Vec.with_capacity(w.to_u64() * h.to_u64() * 4u64)
+    let y: u32 = 0u32
+    while y < h {
+        let x: u32 = 0u32
+        while x < w {
+            // Multiple crisp-to-soft stroke strokes & rings simulating "Soft Edges" glyph coverage.
+            let fx = x.to_f32() + 0.5
+            let fy = y.to_f32() + 0.5
+            let in_pad = x == 0u32 || y == 0u32 || x + 1u32 == w || y + 1u32 == h
+            let a_f: f32 = if in_pad {
+                0.0
+            } else {
+                // Repeating glyph stems + curved loops with smooth 2px antialiased falloff.
+                let cell_x = (fx % 18.0) - 9.0
+                let cy = fy - (h.to_f32() * 0.5)
+                let d_ring = std.f32.abs(std.f32.sqrt(cell_x * cell_x + cy * cy) - 7.5)
+                let cov_ring = std.f32.clamp(1.6 - d_ring * 0.65, 0.0, 1.0)
+                let d_stem = std.f32.max(std.f32.abs(cell_x + 4.5) - 1.8, std.f32.abs(cy) - 11.0)
+                let cov_stem = std.f32.clamp(0.8 - d_stem * 0.7, 0.0, 1.0)
+                std.f32.max(cov_ring, cov_stem)
+            }
+            let a = std.f32.round(a_f * 255.0).to_u8()
+            out.push(255u8); out.push(255u8); out.push(255u8); out.push(a)
+            x += 1u32
+        }
+        y += 1u32
+    }
+    out
+}
+
+/// Builds a straight-RGBA multi-color caption texture with translucent pill, outline, blurred
+/// shadow, and antialiased word glyphs (`is_color = true`), matching caption rasterization.
+priv fn build_caption_rgba(
+    w: u32,
+    h: u32,
+    text_col: ColorRgba,
+    active_col: ColorRgba,
+    pill_col: ColorRgba,
+    outline_col: ColorRgba,
+    shadow_col: ColorRgba,
+) -> Vec<u8> {
+    let out: Vec<u8> = Vec.with_capacity(w.to_u64() * h.to_u64() * 4u64)
+    let half_w = w.to_f32() * 0.5
+    let half_h = h.to_f32() * 0.5
+    let y: u32 = 0u32
+    while y < h {
+        let x: u32 = 0u32
+        while x < w {
+            let fx = x.to_f32() + 0.5
+            let fy = y.to_f32() + 0.5
+            let in_pad = x == 0u32 || y == 0u32 || x + 1u32 == w || y + 1u32 == h
+            let pr: f32 = 0.0
+            let pg: f32 = 0.0
+            let pb: f32 = 0.0
+            let pa: f32 = 0.0
+            if !in_pad {
+                // 1. Blurred shadow under pill/glyphs
+                let sx = (fx - (half_w * 0.55 + 5.0)) / 36.0
+                let sy = (fy - (half_h + 6.0)) / 18.0
+                let sd = std.f32.sqrt(sx * sx + sy * sy)
+                let sh_cov = std.f32.clamp((1.15 - sd) * 3.0, 0.0, 1.0) * shadow_col.a
+                pr = shadow_col.r * sh_cov
+                pg = shadow_col.g * sh_cov
+                pb = shadow_col.b * sh_cov
+                pa = sh_cov
+
+                // 2. Active-word rounded pill on left half
+                let px_d = std.f32.max(std.f32.abs(fx - half_w * 0.52) - 34.0, std.f32.abs(fy - half_h) - 16.0)
+                let pill_cov = std.f32.clamp(0.75 - px_d * 0.5, 0.0, 1.0) * pill_col.a
+                pr = pill_col.r * pill_cov + pr * (1.0 - pill_cov)
+                pg = pill_col.g * pill_cov + pg * (1.0 - pill_cov)
+                pb = pill_col.b * pill_cov + pb * (1.0 - pill_cov)
+                pa = pill_cov + pa * (1.0 - pill_cov)
+
+                // 3. Outline + glyph strokes across both words
+                let cell_x = (fx % 16.0) - 8.0
+                let cy = fy - half_h
+                let d_glyph = std.f32.abs(std.f32.sqrt(cell_x * cell_x + cy * cy) - 6.0)
+                let out_cov = std.f32.clamp(2.8 - d_glyph * 0.8, 0.0, 1.0) * outline_col.a
+                pr = outline_col.r * out_cov + pr * (1.0 - out_cov)
+                pg = outline_col.g * out_cov + pg * (1.0 - out_cov)
+                pb = outline_col.b * out_cov + pb * (1.0 - out_cov)
+                pa = out_cov + pa * (1.0 - out_cov)
+
+                let fg = if fx < half_w { active_col } else { text_col }
+                let fg_cov = std.f32.clamp(1.4 - d_glyph * 0.9, 0.0, 1.0) * fg.a
+                pr = fg.r * fg_cov + pr * (1.0 - fg_cov)
+                pg = fg.g * fg_cov + pg * (1.0 - fg_cov)
+                pb = fg.b * fg_cov + pb * (1.0 - fg_cov)
+                pa = fg_cov + pa * (1.0 - fg_cov)
+            }
+            if pa > 0.0001 {
+                let sr = std.f32.clamp(pr / pa, 0.0, 1.0)
+                let sg = std.f32.clamp(pg / pa, 0.0, 1.0)
+                let sb = std.f32.clamp(pb / pa, 0.0, 1.0)
+                out.push(std.f32.round(sr * 255.0).to_u8())
+                out.push(std.f32.round(sg * 255.0).to_u8())
+                out.push(std.f32.round(sb * 255.0).to_u8())
+                out.push(std.f32.round(std.f32.clamp(pa, 0.0, 1.0) * 255.0).to_u8())
+            } else {
+                out.push(0u8); out.push(0u8); out.push(0u8); out.push(0u8)
+            }
+            x += 1u32
+        }
+        y += 1u32
+    }
+    out
+}
+
+priv fn ap_soft_disc_alpha(x: u32, y: u32) -> u8 {
+    let dx = (x.to_f32() + 0.5 - AP_IMAGE_WIDTH.to_f32() / 2.0) / (AP_IMAGE_WIDTH.to_f32() / 2.0)
+    let dy = (y.to_f32() + 0.5 - AP_IMAGE_HEIGHT.to_f32() / 2.0) / (AP_IMAGE_HEIGHT.to_f32() / 2.0)
+    let dist = std.f32.sqrt(dx * dx + dy * dy)
+    std.f32.clamp((0.9 - dist) * 6.0 * 255.0, 0.0, 255.0).to_u8()
+}
+
+priv fn ap_write_png(assets: str, name: str, move pixels: Vec<u8>) needs { std.sys.Fs } fails { RenderError } {
+    let buf = RgbaImageBuffer.new(AP_IMAGE_WIDTH, AP_IMAGE_HEIGHT, move pixels)?
+    let png = encode_png_bytes(buf)?
+    let p = std.path.join(assets, "${name}.png")
+    let wr = try std.sys.Fs.write(p, png)
+    if wr is .Err(e) { fail RenderError.Io { path: p, message: e.kind.message() } }
+}
+
+priv fn ap_write_test_images(dir: str) needs { std.sys.Fs } fails { RenderError } {
+    let assets = std.path.join(dir, "assets")
+    let mk_res = try std.sys.Fs.make_dir_all(assets)
+    if mk_res is .Err(e) { fail RenderError.Io { path: assets, message: e.kind.message() } }
+
+    let g_px: Vec<u8> = Vec.with_capacity(AP_IMAGE_WIDTH.to_u64() * AP_IMAGE_HEIGHT.to_u64() * 4u64)
+    let gi_px: Vec<u8> = Vec.with_capacity(AP_IMAGE_WIDTH.to_u64() * AP_IMAGE_HEIGHT.to_u64() * 4u64)
+    let m_px: Vec<u8> = Vec.with_capacity(AP_IMAGE_WIDTH.to_u64() * AP_IMAGE_HEIGHT.to_u64() * 4u64)
+    let w_px: Vec<u8> = Vec.with_capacity(AP_IMAGE_WIDTH.to_u64() * AP_IMAGE_HEIGHT.to_u64() * 4u64)
+
+    let y: u32 = 0u32
+    while y < AP_IMAGE_HEIGHT {
+        let x: u32 = 0u32
+        while x < AP_IMAGE_WIDTH {
+            let xb = x.to_u8()
+            let yb = y.to_u8()
+            let a1 = (xb / 2u8) * 5u8
+            let alpha_g = if a1 >= yb { a1 } else { yb }
+            g_px.push(xb * 2u8 + 40u8); g_px.push(255u8 - yb * 3u8); g_px.push(60u8 + yb * 2u8); g_px.push(alpha_g)
+            gi_px.push(215u8 - xb * 2u8); gi_px.push(yb * 3u8); gi_px.push(195u8 - yb * 2u8); gi_px.push(alpha_g)
+            let disc_a = ap_soft_disc_alpha(x, y)
+            m_px.push(255u8); m_px.push(0u8); m_px.push(255u8); m_px.push(disc_a)
+            w_px.push(255u8); w_px.push(255u8); w_px.push(255u8); w_px.push(disc_a)
+            x += 1u32
+        }
+        y += 1u32
+    }
+    ap_write_png(assets, "gradient", move g_px)?
+    ap_write_png(assets, "gradient-inverted", move gi_px)?
+    ap_write_png(assets, "magenta-disc", move m_px)?
+    ap_write_png(assets, "white-disc", move w_px)?
+}
+
+struct ApStage {
+    gpu: OffscreenGpu
+    renderer: SceneRenderer
+    project: str
+}
+
+priv fn ApStage.new(tag: str) -> ApStage needs { Wgpu, Memory, WgpuCallbacks, std.Unsafe, std.sys.Fs, std.sys.Env } fails { RenderError } {
+    let dir_res = try temp_test_dir("ap-${tag}")
+    let dir = match dir_res {
+        .Ok(d) => d,
+        .Err(e) => fail RenderError.Io { path: tag.clone(), message: e.kind.message() },
+    }
+    ap_write_test_images(dir)?
+    let gpu = OffscreenGpu.new()?
+    let renderer = SceneRenderer.new()
+    let _ = renderer.ensure_device(gpu.device_key(), gpu.device())
+    ApStage { gpu, renderer, project: dir }
+}
+
+priv fn ApStage.close(mut st: ApStage) needs { Wgpu, Memory, WgpuCallbacks, std.Unsafe, std.sys.Fs } {
+    st.renderer.release_gpu()
+    st.gpu.close()
+    rm_tree(st.project)
+}
+
+priv fn ApStage.upload_text(mut st: ApStage, key: str, color: ColorRgba) needs { Wgpu, WgpuCallbacks, std.Unsafe } fails { RenderError } {
+    let w = 148u32
+    let h = 38u32
+    let mask = build_antialiased_text_mask(w, h)
+    test_upload_label_for_effects(
+        mut st.renderer, st.gpu.queue(), key, w, h, 144.0, 34.0, 2.0, 2.0, false, color, mask.view_of(),
+    )?
+}
+
+priv fn ApStage.upload_colorful_caption(mut st: ApStage, key: str) needs { Wgpu, WgpuCallbacks, std.Unsafe } fails { RenderError } {
+    let w = 160u32
+    let h = 52u32
+    let rgba = build_caption_rgba(
+        w, h,
+        ap_rgba(0.95, 0.96, 0.98, 1.0),
+        ap_rgba(0.98, 0.8, 0.1, 1.0),
+        ap_rgba(0.85, 0.2, 0.3, 0.6),
+        ap_rgba(0.1, 0.35, 0.15, 0.8),
+        ap_rgba(0.3, 0.1, 0.55, 0.7),
+    )
+    test_upload_label_for_effects(
+        mut st.renderer, st.gpu.queue(), key, w, h, 146.0, 38.0, 7.0, 7.0, true, ap_white(), rgba.view_of(),
+    )?
+}
+
+priv fn ApStage.upload_white_caption(mut st: ApStage, key: str) needs { Wgpu, WgpuCallbacks, std.Unsafe } fails { RenderError } {
+    let w = 160u32
+    let h = 52u32
+    let rgba = build_caption_rgba(
+        w, h,
+        ap_white(),
+        ap_white(),
+        ap_rgba(1.0, 1.0, 1.0, 0.8),
+        ap_white(),
+        ap_white(),
+    )
+    test_upload_label_for_effects(
+        mut st.renderer, st.gpu.queue(), key, w, h, 146.0, 38.0, 7.0, 7.0, true, ap_white(), rgba.view_of(),
+    )?
+}
+
+priv fn ap_target(scale: f32) -> ViewportDrawParams {
+    ViewportDrawParams.full_target(
+        (AP_WIDTH.to_f32() * scale).to_u32(),
+        (AP_HEIGHT.to_f32() * scale).to_u32(),
+        FORMAT_BGRA8_UNORM,
+        true,
+    )
+}
+
+priv fn ap_canvas_targets() -> [ViewportDrawParams; 3] {
+    [
+        ViewportDrawParams.full_target(AP_WIDTH, AP_HEIGHT, FORMAT_BGRA8_UNORM, true),
+        ViewportDrawParams.full_target(AP_WIDTH, AP_HEIGHT, FORMAT_RGBA16_FLOAT, true),
+        ViewportDrawParams.full_target(AP_WIDTH, AP_HEIGHT, FORMAT_BGRA8_UNORM_SRGB, false),
+    ]
+}
+
+priv fn ApStage.render_with(
+    mut st: ApStage,
+    background: ColorRgba,
+    move layer: EvaluatedLayer,
+    params: ViewportDrawParams,
+) -> RgbaImageBuffer needs { Wgpu, Memory, WgpuCallbacks, std.Unsafe, std.sys.Fs, std.sys.Stdio } fails { RenderError } {
+    let frame = EvaluatedFrame {
+        time: 0,
+        composition_id: "comp",
+        page_id: .None,
+        canvas_width: AP_WIDTH,
+        canvas_height: AP_HEIGHT,
+        output_width: AP_WIDTH,
+        output_height: AP_HEIGHT,
+        background,
+        layers: [move layer],
+    }
+    st.gpu.render_frame_offscreen(mut st.renderer, st.project, frame, params)?
+}
+
+priv fn ApStage.render(
+    mut st: ApStage,
+    move layer: EvaluatedLayer,
+) -> RgbaImageBuffer needs { Wgpu, Memory, WgpuCallbacks, std.Unsafe, std.sys.Fs, std.sys.Stdio } fails { RenderError } {
+    st.render_with(ap_page(), move layer, ap_target(1.0))?
+}
+
+priv fn ap_to_u8(c: ColorRgba) -> [u8; 4] {
+    [
+        std.f32.round(c.r * 255.0).to_u8(),
+        std.f32.round(c.g * 255.0).to_u8(),
+        std.f32.round(c.b * 255.0).to_u8(),
+        std.f32.round(c.a * 255.0).to_u8(),
+    ]
+}
+
+priv fn ap_u8_diff(a: u8, b: u8) -> u8 {
+    if a >= b { a - b } else { b - a }
+}
+
+priv fn ap_px_delta(a: [u8; 4], b: [u8; 4]) -> u8 {
+    let d0 = ap_u8_diff(a[0], b[0])
+    let d1 = ap_u8_diff(a[1], b[1])
+    let d2 = ap_u8_diff(a[2], b[2])
+    let d3 = ap_u8_diff(a[3], b[3])
+    std.num.max(std.num.max(d0, d1), std.num.max(d2, d3))
+}
+
+priv fn ap_assert_visible(img: RgbaImageBuffer, page: ColorRgba) {
+    let p = ap_to_u8(page)
+    let drawn: u64 = 0u64
+    let i: u64 = 0u64
+    while i < img.pixels.len() {
+        let px: [u8; 4] = [img.pixels[i], img.pixels[i + 1u64], img.pixels[i + 2u64], img.pixels[i + 3u64]]
+        if ap_px_delta(px, p) > 20u8 { drawn += 1u64 }
+        i += 4u64
+    }
+    assert drawn > 200u64
+}
+
+priv fn ap_assert_same(actual: RgbaImageBuffer, expected: RgbaImageBuffer) {
+    assert actual.width == expected.width && actual.height == expected.height
+    let max_d: u8 = 0u8
+    let i: u64 = 0u64
+    while i < actual.pixels.len() {
+        let d = ap_u8_diff(actual.pixels[i], expected.pixels[i])
+        if d > max_d { max_d = d }
+        i += 1u64
+    }
+    assert max_d <= AP_TOLERANCE
+}
+
+priv fn ApStage.assert_filters_keep(
+    mut st: ApStage,
+    src: EvaluatedVisualSource,
+) needs { Wgpu, Memory, WgpuCallbacks, std.Unsafe, std.sys.Fs, std.sys.Stdio } fails { RenderError } {
+    let targets = ap_canvas_targets()
+    let ti: u64 = 0u64
+    while ti < 3u64 {
+        let params = targets[ti]
+        let expected = st.render_with(ap_page(), ap_plain(src), params)?
+        ap_assert_visible(expected, ap_page())
+        let n: u64 = 1u64
+        while n <= 2u64 {
+            let actual = st.render_with(ap_page(), ap_filtered(src, ap_pass_throughs(n)), params)?
+            ap_assert_same(actual, expected)
+            n += 1u64
+        }
+        ti += 1u64
+    }
+}
+
+priv fn ApStage.assert_transitions_keep(
+    mut st: ApStage,
+    src: EvaluatedVisualSource,
+) needs { Wgpu, Memory, WgpuCallbacks, std.Unsafe, std.sys.Fs, std.sys.Stdio } fails { RenderError } {
+    let other = ap_image("gradient", 1.0, ap_at(70.0, 60.0))
+    let targets = ap_canvas_targets()
+    let ti: u64 = 0u64
+    while ti < 3u64 {
+        let params = targets[ti]
+        let expected = st.render_with(ap_page(), ap_plain(src), params)?
+        ap_assert_visible(expected, ap_page())
+
+        let a0 = st.render_with(ap_page(), ap_crossfade(ap_input(src, []), ap_input(other, []), 0u16), params)?
+        ap_assert_same(a0, expected)
+
+        let a1 = st.render_with(ap_page(), ap_crossfade(ap_input(other, []), ap_input(src, []), 10000u16), params)?
+        ap_assert_same(a1, expected)
+
+        let a2 = st.render_with(ap_page(), ap_crossfade(ap_input(src, []), ap_input(src, []), 5000u16), params)?
+        ap_assert_same(a2, expected)
+
+        ti += 1u64
+    }
+}
+
+// --- All 15 translated tests from crates/zonda-render/tests/acceptance_effect_alpha_parity.rs ---
+
+test "alpha parity 1: pass_through_filters_keep_text" {
+    provide { Wgpu, Memory, WgpuCallbacks, std.Unsafe, std.sys.FsSys, std.sys.SystemFs, std.sys.SystemStdio, std.sys.SystemEnv } {
+        let st = ApStage.new("t1")?
+        st.upload_text("t-solid", ap_rgba(0.9, 0.35, 0.1, 1.0))?
+        st.assert_filters_keep(ap_text_source("t-solid", 1.0, ap_at(120.0, 80.0)))?
+        st.upload_text("t-faded", ap_rgba(0.2, 0.1, 0.6, 0.7))?
+        st.assert_filters_keep(ap_text_source("t-faded", 0.6, ap_at(121.3, 78.6)))?
+        st.close()
+    }
+}
+
+test "alpha parity 2: pass_through_filters_keep_captions_with_pill_outline_and_shadow" {
+    provide { Wgpu, Memory, WgpuCallbacks, std.Unsafe, std.sys.FsSys, std.sys.SystemFs, std.sys.SystemStdio, std.sys.SystemEnv } {
+        let st = ApStage.new("t2")?
+        st.upload_colorful_caption("cap")?
+        st.assert_filters_keep(ap_caption_source("cap", 1.0, ap_at(120.0, 80.0)))?
+        st.assert_filters_keep(ap_caption_source("cap", 0.55, ap_at(118.4, 82.7)))?
+        st.close()
+    }
+}
+
+test "alpha parity 3: pass_through_filters_keep_shapes" {
+    provide { Wgpu, Memory, WgpuCallbacks, std.Unsafe, std.sys.FsSys, std.sys.SystemFs, std.sys.SystemStdio, std.sys.SystemEnv } {
+        let st = ApStage.new("t3")?
+        let fill = ap_rgba(0.95, 0.45, 0.1, 0.5)
+        let stroke: Option<ShapeStroke> = .Some(ShapeStroke { color: ap_rgba(0.1, 0.3, 0.9, 0.7), width: 8.0 })
+        st.assert_filters_keep(ap_shape(ap_card(), fill, stroke, 1.0, ap_at(120.0, 80.0)))?
+        st.assert_filters_keep(ap_shape(ap_disc(), ap_rgba(0.9, 0.2, 0.3, 1.0), .None, 1.0, ap_at(120.0, 80.0)))?
+        st.assert_filters_keep(ap_shape(ap_disc(), fill, stroke, 0.6, ap_at(121.0, 79.0)))?
+        st.close()
+    }
+}
+
+test "alpha parity 4: pass_through_filters_keep_transparent_images" {
+    provide { Wgpu, Memory, WgpuCallbacks, std.Unsafe, std.sys.FsSys, std.sys.SystemFs, std.sys.SystemStdio, std.sys.SystemEnv } {
+        let st = ApStage.new("t4")?
+        st.assert_filters_keep(ap_image("gradient", 1.0, ap_at(120.0, 80.0)))?
+        st.assert_filters_keep(ap_image("gradient", 0.6, ap_at(120.0, 80.0)))?
+        st.close()
+    }
+}
+
+priv fn ap_check_invert_pair(
+    mut st_in: ApStage,
+    src: EvaluatedVisualSource,
+    inv_src: EvaluatedVisualSource,
+    other_src: EvaluatedVisualSource,
+) needs { Wgpu, Memory, WgpuCallbacks, std.Unsafe, std.sys.Fs, std.sys.Stdio } fails { RenderError } {
+    let original = st_in.render(ap_plain(src))?
+    let expected = st_in.render(ap_plain(inv_src))?
+    ap_assert_visible(expected, ap_page())
+    let once = st_in.render(ap_filtered(src, [ap_invert()]))?
+    ap_assert_same(once, expected)
+    let twice = st_in.render(ap_filtered(src, [ap_invert(), ap_invert()]))?
+    ap_assert_same(twice, original)
+    let tr = ap_crossfade(ap_input(src, [ap_invert()]), ap_input(other_src, []), 0u16)
+    let actual = st_in.render(move tr)?
+    ap_assert_same(actual, expected)
+}
+
+test "alpha parity 5: an_inverting_filter_draws_the_inverted_color_at_any_alpha" {
+    provide { Wgpu, Memory, WgpuCallbacks, std.Unsafe, std.sys.FsSys, std.sys.SystemFs, std.sys.SystemStdio, std.sys.SystemEnv } {
+        let st = ApStage.new("t5")?
+        let center = ap_at(120.0, 80.0)
+        let color = ap_rgba(0.9, 0.35, 0.1, 0.5)
+        let inv = ap_rgba(0.1, 0.65, 0.9, 0.5)
+        st.upload_text("t-orig", color)?
+        st.upload_text("t-inv", inv)?
+
+        let s0_a = ap_shape(ap_card(), color, .Some(ShapeStroke { color: inv, width: 6.0 }), 0.8, center)
+        let s0_b = ap_shape(ap_card(), inv, .Some(ShapeStroke { color, width: 6.0 }), 0.8, center)
+        let s1_a = ap_text_source("t-orig", 0.8, center)
+        let s1_b = ap_text_source("t-inv", 0.8, center)
+        let s2_a = ap_image("gradient", 0.8, center)
+        let s2_b = ap_image("gradient-inverted", 0.8, center)
+
+        ap_check_invert_pair(mut st, s0_a, s0_b, s0_a)?
+        ap_check_invert_pair(mut st, s1_a, s1_b, s0_a)?
+        ap_check_invert_pair(mut st, s2_a, s2_b, s0_a)?
+        st.close()
+    }
+}
+
+test "alpha parity 6: pass_through_filters_keep_scaled_and_fractionally_placed_layers" {
+    provide { Wgpu, Memory, WgpuCallbacks, std.Unsafe, std.sys.FsSys, std.sys.SystemFs, std.sys.SystemStdio, std.sys.SystemEnv } {
+        let st = ApStage.new("t6")?
+        st.upload_text("t-yellow", ap_yellow())?
+        let placements: [Transform2D; 3] = [
+            ap_at(120.4, 79.7),
+            Transform2D { x: 120.0, y: 80.0, scale_x: 1.7, scale_y: 1.4, rotation_deg: 0.0 },
+            Transform2D { x: 119.5, y: 80.25, scale_x: 1.0, scale_y: 1.0, rotation_deg: 20.0 },
+        ]
+        let scales: [f32; 3] = [1.0, 2.5, 0.75]
+        let pi: u64 = 0u64
+        while pi < 3u64 {
+            let pl = placements[pi]
+            let srcs: Vec<EvaluatedVisualSource> = [
+                ap_text_source("t-yellow", 0.8, pl),
+                ap_image("magenta-disc", 0.8, pl),
+            ]
+            let si: u64 = 0u64
+            while si < srcs.len() {
+                let src = srcs[si]
+                let sci: u64 = 0u64
+                while sci < 3u64 {
+                    let params = ap_target(scales[sci])
+                    let expected = st.render_with(ap_page(), ap_plain(src), params)?
+                    ap_assert_visible(expected, ap_page())
+                    let n: u64 = 1u64
+                    while n <= 2u64 {
+                        let actual = st.render_with(ap_page(), ap_filtered(src, ap_pass_throughs(n)), params)?
+                        ap_assert_same(actual, expected)
+                        n += 1u64
+                    }
+                    sci += 1u64
+                }
+                si += 1u64
+            }
+            pi += 1u64
+        }
+        st.close()
+    }
+}
+
+test "alpha parity 7: effects_leave_no_dark_fringe_around_edges" {
+    provide { Wgpu, Memory, WgpuCallbacks, std.Unsafe, std.sys.FsSys, std.sys.SystemFs, std.sys.SystemStdio, std.sys.SystemEnv } {
+        let st = ApStage.new("t7")?
+        st.upload_text("t-white", ap_white())?
+        let placements: [Transform2D; 3] = [
+            ap_at(120.0, 80.0),
+            ap_at(120.4, 79.7),
+            Transform2D { x: 120.0, y: 80.0, scale_x: 1.6, scale_y: 1.6, rotation_deg: 15.0 },
+        ]
+        let scales: [f32; 3] = [1.0, 2.5, 0.5]
+        let pi: u64 = 0u64
+        while pi < 3u64 {
+            let pl = placements[pi]
+            let srcs: Vec<EvaluatedVisualSource> = [
+                ap_text_source("t-white", 1.0, pl),
+                ap_shape(ap_card(), ap_white(), .None, 0.9, pl),
+                ap_shape(ap_disc(), ap_white(), .Some(ShapeStroke { color: ap_white(), width: 7.0 }), 1.0, pl),
+                ap_image("white-disc", 1.0, pl),
+            ]
+            let si: u64 = 0u64
+            while si < srcs.len() {
+                let src = srcs[si]
+                let sci: u64 = 0u64
+                while sci < 3u64 {
+                    let params = ap_target(scales[sci])
+                    let case_i: u64 = 0u64
+                    while case_i < 4u64 {
+                        let layer: EvaluatedLayer = if case_i == 0u64 {
+                            ap_filtered(src, ap_pass_throughs(1u64))
+                        } else if case_i == 1u64 {
+                            ap_filtered(src, ap_pass_throughs(2u64))
+                        } else if case_i == 2u64 {
+                            ap_crossfade(ap_input(src, []), ap_input(src, []), 0u16)
+                        } else {
+                            ap_crossfade(ap_input(src, ap_pass_throughs(1u64)), ap_input(src, []), 0u16)
+                        }
+                        let on_black = st.render_with(ap_black(), clone_layer(layer), params)?
+                        ap_assert_visible(on_black, ap_black())
+                        let on_white = st.render_with(ap_white(), move layer, params)?
+                        let darkest: u8 = 255u8
+                        let bi: u64 = 0u64
+                        while bi < on_white.pixels.len() {
+                            if on_white.pixels[bi] < darkest { darkest = on_white.pixels[bi] }
+                            bi += 1u64
+                        }
+                        assert darkest >= 255u8 - AP_TOLERANCE
+                        case_i += 1u64
+                    }
+                    sci += 1u64
+                }
+                si += 1u64
+            }
+            pi += 1u64
+        }
+        st.close()
+    }
+}
+
+test "alpha parity 8: effects_never_darken_the_edges_of_a_scaled_caption" {
+    provide { Wgpu, Memory, WgpuCallbacks, std.Unsafe, std.sys.FsSys, std.sys.SystemFs, std.sys.SystemStdio, std.sys.SystemEnv } {
+        let st = ApStage.new("t8")?
+        st.upload_white_caption("cap-white")?
+        let pl = Transform2D { x: 120.4, y: 79.7, scale_x: 1.5, scale_y: 1.5, rotation_deg: 0.0 }
+        let src = ap_caption_source("cap-white", 1.0, pl)
+        let expected = st.render_with(ap_white(), ap_plain(src), ap_target(1.0))?
+        let case_i: u64 = 0u64
+        while case_i < 3u64 {
+            let layer: EvaluatedLayer = if case_i == 0u64 {
+                ap_filtered(src, ap_pass_throughs(1u64))
+            } else if case_i == 1u64 {
+                ap_filtered(src, ap_pass_throughs(2u64))
+            } else {
+                ap_crossfade(ap_input(src, []), ap_input(src, []), 0u16)
+            }
+            let on_black = st.render_with(ap_black(), clone_layer(layer), ap_target(1.0))?
+            ap_assert_visible(on_black, ap_black())
+            let actual = st.render_with(ap_white(), move layer, ap_target(1.0))?
+            let darkened: u8 = 0u8
+            let bi: u64 = 0u64
+            while bi < actual.pixels.len() {
+                let exp_b = expected.pixels[bi]
+                let act_b = actual.pixels[bi]
+                let d = if exp_b > act_b { exp_b - act_b } else { 0u8 }
+                if d > darkened { darkened = d }
+                bi += 1u64
+            }
+            assert darkened <= AP_TOLERANCE
+            case_i += 1u64
+        }
+        st.close()
+    }
+}
+
+test "alpha parity 9: effects_keep_the_flat_areas_of_a_zoomed_translucent_shape" {
+    provide { Wgpu, Memory, WgpuCallbacks, std.Unsafe, std.sys.FsSys, std.sys.SystemFs, std.sys.SystemStdio, std.sys.SystemEnv } {
+        let st = ApStage.new("t9")?
+        let fill = ap_rgba(0.95, 0.45, 0.1, 0.5)
+        let stroke: Option<ShapeStroke> = .Some(ShapeStroke { color: ap_rgba(0.1, 0.3, 0.9, 0.7), width: 12.0 })
+        let src = ap_shape(ap_card(), fill, stroke, 0.8, ap_at(120.4, 79.7))
+        let params = ap_target(2.5)
+        let expected = st.render_with(ap_page(), ap_plain(src), params)?
+        let w = expected.width
+        let h = expected.height
+
+        let case_i: u64 = 0u64
+        while case_i < 3u64 {
+            let layer: EvaluatedLayer = if case_i == 0u64 {
+                ap_filtered(src, ap_pass_throughs(1u64))
+            } else if case_i == 1u64 {
+                ap_filtered(src, ap_pass_throughs(2u64))
+            } else {
+                ap_crossfade(ap_input(src, []), ap_input(src, []), 0u16)
+            }
+            let actual = st.render_with(ap_page(), move layer, params)?
+            let y: u32 = 0u32
+            while y < h {
+                let x: u32 = 0u32
+                while x < w {
+                    let a = px_at(actual, x, y)
+                    let e = px_at(expected, x, y)
+                    if ap_px_delta(a, e) > AP_TOLERANCE {
+                        // Must only happen outside flat 11x11 neighborhoods.
+                        let flat = true
+                        let y0 = if y >= 5u32 { y - 5u32 } else { 0u32 }
+                        let y1 = std.num.min(y + 5u32, h - 1u32)
+                        let x0 = if x >= 5u32 { x - 5u32 } else { 0u32 }
+                        let x1 = std.num.min(x + 5u32, w - 1u32)
+                        let ny = y0
+                        while ny <= y1 && flat {
+                            let nx = x0
+                            while nx <= x1 && flat {
+                                if ap_px_delta(px_at(expected, nx, ny), e) > 1u8 { flat = false }
+                                nx += 1u32
+                            }
+                            ny += 1u32
+                        }
+                        assert !flat
+                    }
+                    x += 1u32
+                }
+                y += 1u32
+            }
+            case_i += 1u64
+        }
+        st.close()
+    }
+}
+
+test "alpha parity 10: transitions_keep_translucent_images_and_shapes" {
+    provide { Wgpu, Memory, WgpuCallbacks, std.Unsafe, std.sys.FsSys, std.sys.SystemFs, std.sys.SystemStdio, std.sys.SystemEnv } {
+        let st = ApStage.new("t10")?
+        let turned = Transform2D { x: 118.3, y: 83.6, scale_x: 1.4, scale_y: 0.9, rotation_deg: 25.0 }
+        let fill = ap_rgba(0.95, 0.45, 0.1, 0.5)
+        let stroke: Option<ShapeStroke> = .Some(ShapeStroke { color: ap_rgba(0.1, 0.3, 0.9, 0.7), width: 8.0 })
+
+        st.assert_transitions_keep(ap_image("gradient", 1.0, ap_at(120.0, 80.0)))?
+        st.assert_transitions_keep(ap_shape(ap_card(), fill, stroke, 1.0, ap_at(120.0, 80.0)))?
+        st.assert_transitions_keep(ap_shape(ap_disc(), fill, .None, 1.0, ap_at(120.0, 80.0)))?
+
+        st.assert_transitions_keep(ap_image("gradient", 0.6, turned))?
+        st.assert_transitions_keep(ap_shape(ap_card(), fill, stroke, 0.6, turned))?
+        st.assert_transitions_keep(ap_shape(ap_disc(), fill, .None, 0.6, turned))?
+        st.close()
+    }
+}
+
+test "alpha parity 11: transitions_draw_text_like_the_plain_layer" {
+    provide { Wgpu, Memory, WgpuCallbacks, std.Unsafe, std.sys.FsSys, std.sys.SystemFs, std.sys.SystemStdio, std.sys.SystemEnv } {
+        let st = ApStage.new("t11")?
+        st.upload_text("t-solid", ap_rgba(0.9, 0.35, 0.1, 1.0))?
+        st.assert_transitions_keep(ap_text_source("t-solid", 1.0, ap_at(120.0, 80.0)))?
+        let turned = Transform2D { x: 110.5, y: 90.25, scale_x: 1.3, scale_y: 1.1, rotation_deg: -12.0 }
+        st.upload_text("t-faded", ap_rgba(0.2, 0.1, 0.6, 0.8))?
+        st.assert_transitions_keep(ap_text_source("t-faded", 0.6, turned))?
+        st.close()
+    }
+}
+
+test "alpha parity 12: transitions_draw_captions_like_the_plain_layer" {
+    provide { Wgpu, Memory, WgpuCallbacks, std.Unsafe, std.sys.FsSys, std.sys.SystemFs, std.sys.SystemStdio, std.sys.SystemEnv } {
+        let st = ApStage.new("t12")?
+        st.upload_colorful_caption("cap")?
+        st.assert_transitions_keep(ap_caption_source("cap", 1.0, ap_at(120.0, 80.0)))?
+        let turned = Transform2D { x: 118.4, y: 82.7, scale_x: 1.2, scale_y: 1.2, rotation_deg: 10.0 }
+        st.assert_transitions_keep(ap_caption_source("cap", 0.55, turned))?
+        st.close()
+    }
+}
+
+test "alpha parity 13: a_transition_between_text_and_caption_shows_both" {
+    provide { Wgpu, Memory, WgpuCallbacks, std.Unsafe, std.sys.FsSys, std.sys.SystemFs, std.sys.SystemStdio, std.sys.SystemEnv } {
+        let st = ApStage.new("t13")?
+        st.upload_text("t-black", ap_black())?
+        st.upload_colorful_caption("cap")?
+        let from = ap_text_source("t-black", 1.0, ap_at(120.0, 40.0))
+        let to = ap_caption_source("cap", 1.0, ap_at(120.0, 115.0))
+        let halfway = st.render(ap_crossfade(ap_input(from, []), ap_input(to, []), 5000u16))?
+        let page = ap_to_u8(ap_page())
+        let half_bytes = (AP_WIDTH.to_u64() * AP_HEIGHT.to_u64() / 2u64) * 4u64
+        let top: u64 = 0u64
+        let bottom: u64 = 0u64
+        let i: u64 = 0u64
+        while i < halfway.pixels.len() {
+            let px: [u8; 4] = [halfway.pixels[i], halfway.pixels[i + 1u64], halfway.pixels[i + 2u64], halfway.pixels[i + 3u64]]
+            if ap_px_delta(px, page) > 20u8 {
+                if i < half_bytes { top += 1u64 } else { bottom += 1u64 }
+            }
+            i += 4u64
+        }
+        assert top > 200u64
+        assert bottom > 200u64
+        st.close()
+    }
+}
+
+test "alpha parity 14: a_transition_input_without_glyphs_draws_nothing" {
+    provide { Wgpu, Memory, WgpuCallbacks, std.Unsafe, std.sys.FsSys, std.sys.SystemFs, std.sys.SystemStdio, std.sys.SystemEnv } {
+        let st = ApStage.new("t14")?
+        test_upload_empty_label_for_effects(mut st.renderer, "t-empty")
+        let empty = ap_text_source("t-empty", 1.0, ap_at(120.0, 80.0))
+        let actual = st.render(ap_crossfade(ap_input(empty, []), ap_input(empty, []), 5000u16))?
+        let page = ap_to_u8(ap_page())
+        let i: u64 = 0u64
+        while i < actual.pixels.len() {
+            let px: [u8; 4] = [actual.pixels[i], actual.pixels[i + 1u64], actual.pixels[i + 2u64], actual.pixels[i + 3u64]]
+            assert ap_px_delta(px, page) <= 1u8
+            i += 4u64
+        }
+        st.close()
+    }
+}
+
+test "alpha parity 15: filtered_transition_inputs_keep_their_look" {
+    provide { Wgpu, Memory, WgpuCallbacks, std.Unsafe, std.sys.FsSys, std.sys.SystemFs, std.sys.SystemStdio, std.sys.SystemEnv } {
+        let st = ApStage.new("t15")?
+        st.upload_text("t-black", ap_black())?
+        st.upload_colorful_caption("cap")?
+        let fill = ap_rgba(0.95, 0.45, 0.1, 0.5)
+        let stroke: Option<ShapeStroke> = .Some(ShapeStroke { color: ap_rgba(0.1, 0.3, 0.9, 0.7), width: 8.0 })
+        let center = ap_at(120.0, 80.0)
+        let srcs: Vec<EvaluatedVisualSource> = [
+            ap_image("gradient", 0.7, center),
+            ap_shape(ap_card(), fill, stroke, 0.7, center),
+            ap_text_source("t-black", 0.7, center),
+            ap_caption_source("cap", 0.7, center),
+        ]
+        let si: u64 = 0u64
+        while si < srcs.len() {
+            let src = srcs[si]
+            let expected = st.render(ap_plain(src))?
+            ap_assert_visible(expected, ap_page())
+            let n: u64 = 1u64
+            while n <= 2u64 {
+                let tr = ap_crossfade(ap_input(src, ap_pass_throughs(n)), ap_input(src, ap_pass_throughs(n)), 0u16)
+                let actual = st.render(move tr)?
+                ap_assert_same(actual, expected)
+                n += 1u64
+            }
+            si += 1u64
+        }
+        st.close()
+    }
+}

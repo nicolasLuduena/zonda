@@ -1,0 +1,157 @@
+/// Translated frozen acceptance tests from `crates/zonda-render/tests/acceptance_filtered_shape_limits.rs`:
+/// a filtered Shape that does not fit in one GPU texture is refused with its real size instead
+/// of being drawn squeezed, and leaves the renderer usable.
+namespace render
+
+const FSL_SIZE: u32 = 64u32
+const FSL_STROKE: f32 = 4.0
+const FSL_AA_MARGIN: u32 = 8u32
+
+const FSL_PASS_THROUGH_WGSL: str = r##"
+struct EffectUniforms {
+    control: vec4<f32>,
+    resolution: vec4<f32>,
+    p0: vec4<f32>,
+    p1: vec4<f32>,
+    p2: vec4<f32>,
+    p3: vec4<f32>,
+}
+
+@group(0) @binding(0)
+var<uniform> params: EffectUniforms;
+
+@group(1) @binding(0)
+var input_tex: texture_2d<f32>;
+
+@group(1) @binding(1)
+var input_sampler: sampler;
+
+@fragment
+fn fs_filter(@location(0) uv: vec2<f32>) -> @location(0) vec4<f32> {
+    let texel = textureSample(input_tex, input_sampler, uv);
+    let alpha = texel.a * params.control.y;
+    return vec4<f32>(texel.rgb * alpha, alpha);
+}
+"##
+
+priv fn fsl_stroked(geometry: ShapeGeometry) -> ShapeLayer {
+    ShapeLayer {
+        geometry,
+        fill: .Solid(ColorRgba.from_u8(255u8, 0u8, 0u8, 255u8)),
+        stroke: .Some(ShapeStroke {
+            color: ColorRgba.from_u8(0u8, 0u8, 255u8, 255u8),
+            width: FSL_STROKE,
+        }),
+    }
+}
+
+priv fn fsl_rect(width: f32, height: f32) -> ShapeGeometry {
+    .Rect { width, height, corner_radius: 0.0 }
+}
+
+priv fn fsl_render_filtered(
+    mut gpu: OffscreenGpu,
+    mut renderer: SceneRenderer,
+    move shape: ShapeLayer,
+) -> RgbaImageBuffer needs { Wgpu, Memory, WgpuCallbacks, std.Unsafe, std.sys.Fs, std.sys.Stdio } fails { RenderError } {
+    let center = FSL_SIZE.to_f32() / 2.0
+    let pass = test_only_wgsl_pass(
+        "fx", "pass-through", .Filter, FSL_PASS_THROUGH_WGSL, zero_effect_params(),
+    )
+    let frame = EvaluatedFrame {
+        time: 0,
+        composition_id: "comp",
+        page_id: .None,
+        canvas_width: FSL_SIZE,
+        canvas_height: FSL_SIZE,
+        output_width: FSL_SIZE,
+        output_height: FSL_SIZE,
+        background: ColorRgba.from_u8(0u8, 0u8, 0u8, 255u8),
+        layers: [.Filtered(EvaluatedFilteredLayer {
+            source: .Some(.Shape(EvaluatedShapeLayer {
+                layer_id: "ribbon",
+                shape: move shape,
+                transform: Transform2D { x: center, y: center, scale_x: 1.0, scale_y: 1.0, rotation_deg: 0.0 },
+                opacity: 1.0,
+            })),
+            filters: [move pass],
+        })],
+    }
+    gpu.render_frame_rgba(mut renderer, ".", frame)?
+}
+
+priv fn fsl_texture_limit(gpu: OffscreenGpu) -> u32 {
+    std.num.min(gpu.max_texture_dimension_2d(), MAX_CANVAS_DIMENSION)
+}
+
+test "filtered shape limits 1: an_oversized_filtered_shape_is_refused_with_its_real_size" {
+    provide { Wgpu, Memory, WgpuCallbacks, std.Unsafe, std.sys.FsSys, std.sys.SystemFs, std.sys.SystemStdio } {
+        let gpu = OffscreenGpu.new()?
+        let renderer = SceneRenderer.new()
+        let limit = fsl_texture_limit(gpu)
+        let long = limit.to_f32()
+        let stroke = FSL_STROKE.to_u32()
+
+        let geoms: [ShapeGeometry; 4] = [
+            fsl_rect(long, 2.0),
+            fsl_rect(2.0, long),
+            .Ellipse { width: long, height: 2.0 },
+            .Line { x2: -long, y2: 0.0 },
+        ]
+        let min_ws: [u32; 4] = [limit + stroke, 2u32 + stroke, limit + stroke, limit + stroke]
+        let min_hs: [u32; 4] = [2u32 + stroke, limit + stroke, 2u32 + stroke, stroke]
+
+        let i: u64 = 0u64
+        while i < 4u64 {
+            let res = try fsl_render_filtered(mut gpu, mut renderer, fsl_stroked(geoms[i]))
+            match res {
+                .Err(RenderError.InvalidDimensions { width, height }) => {
+                    assert width >= min_ws[i] && width <= min_ws[i] + FSL_AA_MARGIN
+                    assert height >= min_hs[i] && height <= min_hs[i] + FSL_AA_MARGIN
+                },
+                _ => assert false,
+            }
+            i += 1u64
+        }
+
+        // The refused shapes leave the renderer usable.
+        let small = fsl_render_filtered(mut gpu, mut renderer, fsl_stroked(fsl_rect(30.0, 30.0)))?
+        assert px_at(small, FSL_SIZE / 2u32, FSL_SIZE / 2u32) == [255u8, 0u8, 0u8, 255u8]
+
+        renderer.release_gpu()
+        gpu.close()
+    }
+}
+
+test "filtered shape limits 2: a_filtered_shape_within_the_limit_is_drawn_at_its_real_size" {
+    provide { Wgpu, Memory, WgpuCallbacks, std.Unsafe, std.sys.FsSys, std.sys.SystemFs, std.sys.SystemStdio } {
+        let gpu = OffscreenGpu.new()?
+        let renderer = SceneRenderer.new()
+        let long = (fsl_texture_limit(gpu) - FSL_STROKE.to_u32() - 2u32 * FSL_AA_MARGIN).to_f32()
+
+        let wide = fsl_render_filtered(mut gpu, mut renderer, fsl_stroked(fsl_rect(long, 12.0)))?
+        let tall = fsl_render_filtered(mut gpu, mut renderer, fsl_stroked(fsl_rect(12.0, long)))?
+
+        let center = FSL_SIZE / 2u32
+        let alongs: [u32; 3] = [0u32, center, FSL_SIZE - 1u32]
+        let acrosses: [u32; 3] = [center, center + 6u32, center + 10u32]
+        let colors: [[u8; 4]; 3] = [
+            [255u8, 0u8, 0u8, 255u8],
+            [0u8, 0u8, 255u8, 255u8],
+            [0u8, 0u8, 0u8, 255u8],
+        ]
+        let ai: u64 = 0u64
+        while ai < 3u64 {
+            let ci: u64 = 0u64
+            while ci < 3u64 {
+                assert px_at(wide, alongs[ai], acrosses[ci]) == colors[ci]
+                assert px_at(tall, acrosses[ci], alongs[ai]) == colors[ci]
+                ci += 1u64
+            }
+            ai += 1u64
+        }
+
+        renderer.release_gpu()
+        gpu.close()
+    }
+}

@@ -1,0 +1,725 @@
+/// Built-in shader effect definitions, security gate (#209), EffectUniforms packing,
+/// `ShapeLayer.painted_size`, `compute_text_quad_ndc`, and F7 JSON decoding for `Filtered`
+/// and `Transition` layers (Phase 2 R6).
+///
+/// Security invariant (#209): production rendering resolves shaders ONLY to one of the 6 exact
+/// built-in WGSL texts compiled from `zonda.data` (4 current + 2 legacy v0.2.0/v0.3.0). Untrusted
+/// project WGSL never reaches the GPU shader compiler.
+namespace render
+
+pub const SHADER_EFFECT_UNIFORM_BYTES: u32 = 96u32
+pub const EFFECT_UNIFORM_FLOATS: u64 = 24u64
+pub const MAX_CACHED_RUNTIME_MODULES: u64 = 128u64
+pub const MAX_CACHED_RUNTIME_PIPELINES: u64 = 256u64
+pub const MAX_WGSL_SHADER_BYTES: u64 = 64u64 * 1024u64
+pub const SHAPE_AA_MARGIN: u32 = 6u32
+
+/// Premultiplied pre-pass format (`Rgba16Float`), preventing 8-bit quantization artifacts on
+/// nearly transparent pixels before converting back to straight alpha.
+pub const PREMULTIPLIED_FORMAT: u32 = FORMAT_RGBA16_FLOAT
+/// Straight-alpha intermediate format (`Rgba8Unorm`) sampled by filter & transition shaders.
+pub const STRAIGHT_FORMAT: u32 = FORMAT_RGBA8_UNORM
+
+/// Exact SHA-256 digests of the 6 built-in WGSL shader texts in `zonda.data`.
+pub const BUILTIN_COLOR_GRADE_SHA256: str =
+    "79d7636d8184d2f2f934a2ed9aff75b90642d1bb9adf982ee495848d05559268"
+pub const BUILTIN_VIGNETTE_SHA256: str =
+    "1adb23626d4ceb9335a12af4e64ae32aa9feb77eccb3525d3546e7e6a7fe77d9"
+pub const BUILTIN_CROSSFADE_SHA256: str =
+    "3c352ee1d738cb7fb810656ecbac3a083b39440f74aaf681b43ff5ea4332f7db"
+pub const BUILTIN_WIPE_HORIZONTAL_SHA256: str =
+    "8babb1375d47b6289e9db2b6a3b1749908474cf4c48d30cadadf0de3a4adce11"
+pub const BUILTIN_CROSSFADE_LEGACY_020_SHA256: str =
+    "bd4d7b389cf12883ade85621050eedd6afa813d3a876889fd7abd71854049e5a"
+pub const BUILTIN_WIPE_HORIZONTAL_LEGACY_020_SHA256: str =
+    "43d441f6c23e3dc843eaca977cf783029e0b807d7d9bdcbbbab2431bc9973535"
+
+@derive(Copy, Eq, Show)
+pub enum ShaderKind {
+    Filter,
+    Transition,
+}
+
+pub fn ShaderKind.as_str(k: ShaderKind) -> str {
+    match k {
+        .Filter => "filter",
+        .Transition => "transition",
+    }
+}
+
+pub fn ShaderKind.entry_point(k: ShaderKind) -> str {
+    match k {
+        .Filter => "fs_filter",
+        .Transition => "fs_transition",
+    }
+}
+
+/// All 6 built-in effect variants recognized by Zonda's production renderer (4 current + 2 legacy
+/// v0.2.0/v0.3.0 transition revisions).
+@derive(Copy, Eq, Show)
+pub enum BuiltinEffect {
+    ColorGrade,
+    Vignette,
+    Crossfade,
+    WipeHorizontal,
+    CrossfadeLegacy020,
+    WipeHorizontalLegacy020,
+}
+
+pub fn BuiltinEffect.name(e: BuiltinEffect) -> str {
+    match e {
+        .ColorGrade => "color-grade",
+        .Vignette => "vignette",
+        .Crossfade => "crossfade",
+        .WipeHorizontal => "wipe-horizontal",
+        .CrossfadeLegacy020 => "crossfade-0.2.0",
+        .WipeHorizontalLegacy020 => "wipe-horizontal-0.2.0",
+    }
+}
+
+pub fn BuiltinEffect.kind(e: BuiltinEffect) -> ShaderKind {
+    match e {
+        .ColorGrade | .Vignette => .Filter,
+        .Crossfade | .WipeHorizontal | .CrossfadeLegacy020 | .WipeHorizontalLegacy020 => .Transition,
+    }
+}
+
+pub fn BuiltinEffect.sha256(e: BuiltinEffect) -> str {
+    match e {
+        .ColorGrade => BUILTIN_COLOR_GRADE_SHA256,
+        .Vignette => BUILTIN_VIGNETTE_SHA256,
+        .Crossfade => BUILTIN_CROSSFADE_SHA256,
+        .WipeHorizontal => BUILTIN_WIPE_HORIZONTAL_SHA256,
+        .CrossfadeLegacy020 => BUILTIN_CROSSFADE_LEGACY_020_SHA256,
+        .WipeHorizontalLegacy020 => BUILTIN_WIPE_HORIZONTAL_LEGACY_020_SHA256,
+    }
+}
+
+/// Looks up the exact built-in WGSL text from `zonda.data` for `e`. Never returns untrusted project text.
+pub fn BuiltinEffect.wgsl(e: BuiltinEffect) -> str fails { RenderError } {
+    let .Some(code) = zonda.data.builtin_effect_wgsl_by_digest(e.sha256(), e.kind().as_str()) else {
+        fail RenderError.UnsupportedBuiltinEffect { key: e.name() }
+    }
+    code
+}
+
+/// Classifies `(sha256, kind)` against the 6 exact built-in shader texts.
+pub fn BuiltinEffect.from_digest(sha256: str, kind: ShaderKind) -> Option<BuiltinEffect> {
+    match kind {
+        .Filter => {
+            if sha256 == BUILTIN_COLOR_GRADE_SHA256 { .Some(.ColorGrade) }
+            else if sha256 == BUILTIN_VIGNETTE_SHA256 { .Some(.Vignette) }
+            else { .None }
+        },
+        .Transition => {
+            if sha256 == BUILTIN_CROSSFADE_SHA256 { .Some(.Crossfade) }
+            else if sha256 == BUILTIN_WIPE_HORIZONTAL_SHA256 { .Some(.WipeHorizontal) }
+            else if sha256 == BUILTIN_CROSSFADE_LEGACY_020_SHA256 { .Some(.CrossfadeLegacy020) }
+            else if sha256 == BUILTIN_WIPE_HORIZONTAL_LEGACY_020_SHA256 { .Some(.WipeHorizontalLegacy020) }
+            else { .None }
+        },
+    }
+}
+
+/// Looks up a built-in effect by canonical name and kind.
+pub fn BuiltinEffect.from_name(name: str, kind: ShaderKind) -> Option<BuiltinEffect> {
+    match kind {
+        .Filter => {
+            if name == "color-grade" { .Some(.ColorGrade) }
+            else if name == "vignette" { .Some(.Vignette) }
+            else { .None }
+        },
+        .Transition => {
+            if name == "crossfade" { .Some(.Crossfade) }
+            else if name == "wipe-horizontal" { .Some(.WipeHorizontal) }
+            else if name == "crossfade-0.2.0" { .Some(.CrossfadeLegacy020) }
+            else if name == "wipe-horizontal-0.2.0" { .Some(.WipeHorizontalLegacy020) }
+            else { .None }
+        },
+    }
+}
+
+/// Computes lowercase 64-char SHA-256 hex digest of UTF-8 text.
+pub fn sha256_str(text: str) -> str {
+    let bytes = std.bytes.of_str(text)
+    std.enc.hex_32(std.crypto.sha256(bytes.view_of()))
+}
+
+/// Source of an `EvaluatedShaderPass`.
+///
+/// - `.Builtin(eff)`: canonical production source carrying ONLY a recognized built-in effect.
+/// - `.UnverifiedInline { wgsl }`: raw inline text from F7 JSON; NEVER compiled directly—only
+///   length-checked, SHA-256 hashed, and matched against the 6 built-in digests, then substituted
+///   from `zonda.data`.
+/// - `.AssetFile { path }`: always rejected in production (file-stored shaders are never built-in).
+pub enum ShaderPassSource {
+    Builtin(BuiltinEffect),
+    UnverifiedInline { wgsl: str },
+    AssetFile { path: str },
+}
+
+pub struct EvaluatedShaderPass {
+    binding_id: str
+    shader_id: str
+    kind: ShaderKind
+    source: ShaderPassSource
+    expected_sha256: Option<str> = .None
+    uniform_params: [[f32; 4]; 4]
+    priv test_only_wgsl_src: Option<str> = .None
+}
+
+/// Constructs a production shader pass referencing a canonical `BuiltinEffect` by enum/name.
+pub fn EvaluatedShaderPass.builtin(
+    binding_id: str,
+    shader_id: str,
+    effect: BuiltinEffect,
+    uniform_params: [[f32; 4]; 4],
+) -> EvaluatedShaderPass {
+    EvaluatedShaderPass {
+        binding_id: binding_id.clone(),
+        shader_id: shader_id.clone(),
+        kind: effect.kind(),
+        source: .Builtin(effect),
+        expected_sha256: .Some(effect.sha256()),
+        uniform_params,
+    }
+}
+
+/// TEST-ONLY package-private helper for translated Rust acceptance tests
+/// (`acceptance_effect_alpha_parity`, `effect_precision`, `acceptance_filtered_shape_limits`)
+/// that supply tiny synthetic WGSL test shaders (pass-through, invert, double-alpha,
+/// outgoing-only). NEVER callable outside `namespace render` and NEVER used on project WGSL.
+priv fn test_only_wgsl_pass(
+    binding_id: str,
+    shader_id: str,
+    kind: ShaderKind,
+    wgsl: str,
+    uniform_params: [[f32; 4]; 4],
+) -> EvaluatedShaderPass {
+    EvaluatedShaderPass {
+        binding_id: binding_id.clone(),
+        shader_id: shader_id.clone(),
+        kind,
+        source: .UnverifiedInline { wgsl: "" },
+        expected_sha256: .None,
+        uniform_params,
+        test_only_wgsl_src: .Some(wgsl.clone()),
+    }
+}
+
+pub fn zero_effect_params() -> [[f32; 4]; 4] {
+    [
+        [0.0, 0.0, 0.0, 0.0],
+        [0.0, 0.0, 0.0, 0.0],
+        [0.0, 0.0, 0.0, 0.0],
+        [0.0, 0.0, 0.0, 0.0],
+    ]
+}
+
+/// Resolves an `EvaluatedShaderPass` into `(trusted_wgsl, sha256_hex)`.
+///
+/// Production security gate (#209):
+/// - `.Builtin(eff)` -> returns the exact static WGSL from `zonda.data`.
+/// - `.UnverifiedInline { wgsl }` -> rejects payloads > `MAX_WGSL_SHADER_BYTES` before hashing,
+///   computes SHA-256 of `wgsl` (never trusting `expected_sha256` or `shader_id`), checks
+///   `expected_sha256` if set, matches `(digest, kind)` against the 6 built-ins, and returns the
+///   static `zonda.data` WGSL. Unrecognized shaders are rejected and NEVER reach wgpu's compiler.
+/// - `.AssetFile { path }` -> always rejected with `UnsupportedBuiltinEffect`.
+/// - Package-private `test_only_wgsl_src` -> test-only path (unreachable from external packages
+///   and never constructed from project/JSON data).
+pub fn resolve_shader_pass(pass: EvaluatedShaderPass) -> (str, str) fails { RenderError } {
+    if pass.test_only_wgsl_src is .Some(wgsl) {
+        let actual = sha256_str(wgsl)
+        if pass.expected_sha256 is .Some(exp) {
+            if exp != actual {
+                fail RenderError.ShaderHashMismatch { expected: exp.clone(), actual }
+            }
+        }
+        return (wgsl.clone(), actual)
+    }
+    match pass.source {
+        .Builtin(eff) => {
+            if eff.kind() != pass.kind {
+                fail RenderError.InvalidShaderSyntax {
+                    message: "built-in effect `${eff.name()}` kind does not match pass kind `${pass.kind.as_str()}`",
+                }
+            }
+            let digest = eff.sha256()
+            if pass.expected_sha256 is .Some(exp) {
+                if exp != digest {
+                    fail RenderError.ShaderHashMismatch { expected: exp.clone(), actual: digest }
+                }
+            }
+            let wgsl = eff.wgsl()?
+            (wgsl, digest)
+        },
+        .UnverifiedInline { wgsl } => {
+            if wgsl.len() > MAX_WGSL_SHADER_BYTES {
+                fail RenderError.ShaderComplexityExceeded {
+                    reason: "inline WGSL shader exceeds maximum size (${wgsl.len()} bytes > ${MAX_WGSL_SHADER_BYTES} bytes)",
+                }
+            }
+            let actual = sha256_str(wgsl)
+            if pass.expected_sha256 is .Some(exp) {
+                if exp != actual {
+                    fail RenderError.ShaderHashMismatch { expected: exp.clone(), actual }
+                }
+            }
+            let .Some(eff) = BuiltinEffect.from_digest(actual, pass.kind) else {
+                fail RenderError.UnsupportedBuiltinEffect { key: pass.shader_id.clone() }
+            }
+            let trusted_wgsl = eff.wgsl()?
+            (trusted_wgsl, eff.sha256())
+        },
+        .AssetFile { path } => {
+            fail RenderError.UnsupportedBuiltinEffect { key: path.clone() }
+        },
+    }
+}
+
+pub enum EvaluatedVisualSource {
+    Image(EvaluatedImageLayer),
+    Video(EvaluatedVideoLayer),
+    Shape(EvaluatedShapeLayer),
+    Text(EvaluatedTextLayer),
+    Caption(EvaluatedCaptionLayer),
+}
+
+pub struct EvaluatedTransitionInput {
+    source: EvaluatedVisualSource
+    filters: Vec<EvaluatedShaderPass> = []
+}
+
+/// `[width, height]` that a `ShapeLayer` paints around its center before its layer transform,
+/// matching `crates/zonda-doc/src/shape.rs::ShapeLayer::painted_size`.
+pub fn ShapeLayer.painted_size(s: ShapeLayer) -> [f32; 2] {
+    let stroke_width: f32 = match s.stroke {
+        .Some(st) => if st.color.a > 0.0 { st.width } else { 0.0 },
+        .None => 0.0,
+    }
+    let (w, h) = match s.geometry {
+        .Rect { width, height, .. } => (width, height),
+        .Ellipse { width, height } => (width, height),
+        .Line { x2, y2 } => (std.f32.abs(x2), std.f32.abs(y2)),
+    }
+    [w + stroke_width, h + stroke_width]
+}
+
+/// Exact port of `crates/zonda-render/src/renderer.rs::compute_text_quad_ndc`.
+pub fn compute_text_quad_ndc(
+    transform: Transform2D,
+    layout_width: f32,
+    layout_height: f32,
+    offset_x: f32,
+    offset_y: f32,
+    tex_width: u32,
+    tex_height: u32,
+    canvas_width: u32,
+    canvas_height: u32,
+    params: ViewportDrawParams,
+) -> [[f32; 4]; 4] {
+    let sx = transform.scale_x.to_f64()
+    let sy = transform.scale_y.to_f64()
+    let left0 = (-0.5 * layout_width.to_f64() - offset_x.to_f64()) * sx
+    let right0 = left0 + tex_width.to_f64() * sx
+    let top0 = (-0.5 * layout_height.to_f64() - offset_y.to_f64()) * sy
+    let bottom0 = top0 + tex_height.to_f64() * sy
+
+    let t = exact_sin_cos_deg(transform.rotation_deg.to_f64())
+    let cx = transform.x.to_f64()
+    let cy = transform.y.to_f64()
+
+    let snap = t.sin == 0.0
+        && t.cos == 1.0
+        && std.f64.abs(sx - 1.0) < 1e-6
+        && std.f64.abs(sy - 1.0) < 1e-6
+    let (left, right, top, bottom) = if snap {
+        let qx = std.f64.round(cx + left0)
+        let qy = std.f64.round(cy + top0)
+        (
+            qx - cx,
+            qx - cx + tex_width.to_f64(),
+            qy - cy,
+            qy - cy + tex_height.to_f64(),
+        )
+    } else {
+        (left0, right0, top0, bottom0)
+    }
+
+    let c0 = canvas_point_to_ndc(cx + (left * t.cos - top * t.sin), cy + (left * t.sin + top * t.cos), canvas_width, canvas_height, params)
+    let c1 = canvas_point_to_ndc(cx + (right * t.cos - top * t.sin), cy + (right * t.sin + top * t.cos), canvas_width, canvas_height, params)
+    let c2 = canvas_point_to_ndc(cx + (left * t.cos - bottom * t.sin), cy + (left * t.sin + bottom * t.cos), canvas_width, canvas_height, params)
+    let c3 = canvas_point_to_ndc(cx + (right * t.cos - bottom * t.sin), cy + (right * t.sin + bottom * t.cos), canvas_width, canvas_height, params)
+    [
+        [c0[0], c0[1], 0.0, 0.0],
+        [c1[0], c1[1], 1.0, 0.0],
+        [c2[0], c2[1], 0.0, 1.0],
+        [c3[0], c3[1], 1.0, 1.0],
+    ]
+}
+
+priv fn push_f32x4(mut out: Vec<f32>, a: f32, b: f32, c: f32, d: f32) {
+    out.push(a); out.push(b); out.push(c); out.push(d)
+}
+
+/// Packs one `EffectUniforms` (24 floats = 96 bytes) into `out`.
+pub fn pack_effect_uniforms(
+    mut out: Vec<f32>,
+    control: [f32; 4],
+    resolution: [f32; 4],
+    params: [[f32; 4]; 4],
+) {
+    out.clear()
+    push_f32x4(mut out, control[0], control[1], control[2], control[3])
+    push_f32x4(mut out, resolution[0], resolution[1], resolution[2], resolution[3])
+    let row: u64 = 0u64
+    while row < 4u64 {
+        let p = params[row]
+        push_f32x4(mut out, p[0], p[1], p[2], p[3])
+        row += 1u64
+    }
+    assert out.len() == EFFECT_UNIFORM_FLOATS
+}
+
+// --- Cloning helpers for frame.blood ---
+
+fn clone_shader_source(src: ShaderPassSource) -> ShaderPassSource {
+    match src {
+        .Builtin(eff) => .Builtin(eff),
+        .UnverifiedInline { wgsl } => .UnverifiedInline { wgsl: wgsl.clone() },
+        .AssetFile { path } => .AssetFile { path: path.clone() },
+    }
+}
+
+fn clone_shader_pass(p: EvaluatedShaderPass) -> EvaluatedShaderPass {
+    EvaluatedShaderPass {
+        binding_id: p.binding_id.clone(),
+        shader_id: p.shader_id.clone(),
+        kind: p.kind,
+        source: clone_shader_source(p.source),
+        expected_sha256: match p.expected_sha256 {
+            .Some(h) => .Some(h.clone()),
+            .None => .None,
+        },
+        uniform_params: p.uniform_params,
+        test_only_wgsl_src: match p.test_only_wgsl_src {
+            .Some(w) => .Some(w.clone()),
+            .None => .None,
+        },
+    }
+}
+
+fn clone_shader_passes(passes: Vec<EvaluatedShaderPass>) -> Vec<EvaluatedShaderPass> {
+    let out: Vec<EvaluatedShaderPass> = []
+    for p in passes { out.push(clone_shader_pass(p)) }
+    out
+}
+
+fn clone_visual_source(src: EvaluatedVisualSource) -> EvaluatedVisualSource {
+    match src {
+        .Image(v) => .Image(EvaluatedImageLayer {
+            layer_id: v.layer_id.clone(), media_id: v.media_id.clone(), asset_path: v.asset_path.clone(),
+            source_width: v.source_width, source_height: v.source_height, transform: v.transform, opacity: v.opacity,
+        }),
+        .Video(v) => .Video(EvaluatedVideoLayer {
+            track_id: v.track_id.clone(), clip_id: v.clip_id.clone(), media_id: v.media_id.clone(),
+            storage: v.storage, asset_path: v.asset_path.clone(), source_time: v.source_time,
+            source_width: v.source_width, source_height: v.source_height, transform: v.transform, opacity: v.opacity,
+        }),
+        .Shape(v) => .Shape(EvaluatedShapeLayer {
+            layer_id: v.layer_id.clone(),
+            shape: ShapeLayer { geometry: v.shape.geometry, fill: clone_fill(v.shape.fill), stroke: v.shape.stroke },
+            transform: v.transform, opacity: v.opacity,
+        }),
+        .Text(v) => .Text(EvaluatedTextLayer {
+            layer_id: v.layer_id.clone(), text: v.text.clone(), language: v.language.clone(),
+            transform: v.transform, opacity: v.opacity, raw_json: v.raw_json.clone(),
+        }),
+        .Caption(v) => .Caption(EvaluatedCaptionLayer {
+            track_id: v.track_id.clone(), full_text: v.full_text.clone(), language: v.language.clone(),
+            transform: v.transform, opacity: v.opacity, raw_json: v.raw_json.clone(),
+        }),
+    }
+}
+
+fn clone_transition_input(inp: EvaluatedTransitionInput) -> EvaluatedTransitionInput {
+    EvaluatedTransitionInput {
+        source: clone_visual_source(inp.source),
+        filters: clone_shader_passes(inp.filters),
+    }
+}
+
+fn clone_filtered_layer(v: EvaluatedFilteredLayer) -> EvaluatedFilteredLayer {
+    EvaluatedFilteredLayer {
+        layer_id: v.layer_id.clone(),
+        source: match v.source {
+            .Some(s) => .Some(clone_visual_source(s)),
+            .None => .None,
+        },
+        filters: clone_shader_passes(v.filters),
+        raw_json: v.raw_json.clone(),
+    }
+}
+
+fn clone_transition_layer(v: EvaluatedTransitionLayer) -> EvaluatedTransitionLayer {
+    EvaluatedTransitionLayer {
+        transition_id: v.transition_id.clone(),
+        from: match v.from {
+            .Some(f) => .Some(clone_transition_input(f)),
+            .None => .None,
+        },
+        to: match v.to {
+            .Some(t) => .Some(clone_transition_input(t)),
+            .None => .None,
+        },
+        shader: match v.shader {
+            .Some(sh) => .Some(clone_shader_pass(sh)),
+            .None => .None,
+        },
+        overlap_start: v.overlap_start,
+        overlap_duration: v.overlap_duration,
+        elapsed_ticks: v.elapsed_ticks,
+        progress_bps: v.progress_bps,
+        progress: v.progress,
+        raw_json: v.raw_json.clone(),
+    }
+}
+
+// --- F7 JSON parsing for Filtered and Transition layers ---
+
+priv fn parse_shader_kind_str(s: str) -> ShaderKind fails { RenderError } {
+    if s == "filter" { .Filter }
+    else if s == "transition" { .Transition }
+    else { fail RenderError.InvalidField { field: "shader.kind", reason: "unknown ShaderKind `${s}`" } }
+}
+
+priv fn parse_uniform_params_cursor(mut arr: std.json.Cursor) -> [[f32; 4]; 4] fails { RenderError } {
+    let out = zero_effect_params()
+    let row: u64 = 0u64
+    while row < 4u64 {
+        let elem = try { arr.next_elem()? } catch { e => fail json_err("shader.uniform_params", e) }
+        let .Some(row_cur) = elem else {
+            fail RenderError.InvalidField { field: "shader.uniform_params", reason: "expected 4x4 uniform_params array" }
+        }
+        let col: u64 = 0u64
+        while col < 4u64 {
+            let cell = try { row_cur.next_elem()? } catch { e => fail json_err("shader.uniform_params", e) }
+            let .Some(v_cur) = cell else {
+                fail RenderError.InvalidField { field: "shader.uniform_params", reason: "expected 4 floats per uniform_params row" }
+            }
+            let v = try { v_cur.as_f64()?.to_f32() } catch { e => fail json_err("shader.uniform_params", e) }
+            out[row][col] = v
+            col += 1u64
+        }
+        row += 1u64
+    }
+    out
+}
+
+/// Parses an F7 `ShaderPassJson`. NEVER sets `test_only_wgsl_src`; untrusted inline WGSL is kept as
+/// `UnverifiedInline` so `resolve_shader_pass` hashes and gates it against the 6 built-ins.
+fn parse_shader_pass_cursor(c: std.json.Cursor) -> EvaluatedShaderPass fails { RenderError } {
+    let binding_id = try { c.field("binding_id")?.as_str()? } catch { e => fail json_err("shader.binding_id", e) }
+    let shader_id = try { c.field("shader_id")?.as_str()? } catch { e => fail json_err("shader.shader_id", e) }
+    let kind_s = try { c.field("kind")?.as_str()? } catch { e => fail json_err("shader.kind", e) }
+    let kind = parse_shader_kind_str(kind_s)?
+    let expected_sha256 = try { c.opt_str("expected_sha256")? } catch { e => fail json_err("shader.expected_sha256", e) }
+    let params_cur = try { c.field("uniform_params")? } catch { e => fail json_err("shader.uniform_params", e) }
+    let uniform_params = parse_uniform_params_cursor(mut params_cur)?
+
+    let sc = try { c.field("source")? } catch { e => fail json_err("shader.source", e) }
+    let storage = try { sc.field("storage")?.as_str()? } catch { e => fail json_err("shader.source.storage", e) }
+    let source: ShaderPassSource = if storage == "inline" {
+        let wgsl = try { sc.field("wgsl")?.as_str()? } catch { e => fail json_err("shader.source.wgsl", e) }
+        // D8 `EffectPolicy.Built_in` strips raw WGSL to `""` and puts the gate-verified built-in
+        // digest in `expected_sha256`. Resolve ONLY to one of the 6 static built-ins in `zonda.data`.
+        if wgsl == "" {
+            match expected_sha256 {
+                .Some(digest) => match BuiltinEffect.from_digest(digest, kind) {
+                    .Some(eff) => .Builtin(eff),
+                    .None => .UnverifiedInline { wgsl: "" },
+                },
+                .None => .UnverifiedInline { wgsl: "" },
+            }
+        } else {
+            .UnverifiedInline { wgsl }
+        }
+    } else if storage == "asset_file" {
+        let path = try { sc.field("path")?.as_str()? } catch { e => fail json_err("shader.source.path", e) }
+        .AssetFile { path }
+    } else {
+        fail RenderError.InvalidField { field: "shader.source.storage", reason: "unknown shader storage `${storage}`" }
+    }
+
+    EvaluatedShaderPass {
+        binding_id,
+        shader_id,
+        kind,
+        source: move source,
+        expected_sha256,
+        uniform_params,
+    }
+}
+
+fn parse_visual_source_cursor(c: std.json.Cursor) -> EvaluatedVisualSource fails { RenderError } {
+    let sk = try { c.field("source_kind")?.as_str()? } catch { e => fail json_err("source.source_kind", e) }
+    if sk == "image" {
+        let tc = try { c.field("transform")? } catch { e => fail json_err("source.image.transform", e) }
+        let transform = parse_transform_cursor(tc)?
+        let layer_id = try { c.field("layer_id")?.as_str()? } catch { e => fail json_err("source.image.layer_id", e) }
+        let media_id = try { c.field("media_id")?.as_str()? } catch { e => fail json_err("source.image.media_id", e) }
+        let asset_path = try { c.field("asset_path")?.as_str()? } catch { e => fail json_err("source.image.asset_path", e) }
+        let source_width = parse_u32_field(c, "source_width", "source.image.source_width")?
+        let source_height = parse_u32_field(c, "source_height", "source.image.source_height")?
+        let opacity = try { c.field("opacity")?.as_f64()?.to_f32() } catch { e => fail json_err("source.image.opacity", e) }
+        .Image(EvaluatedImageLayer {
+            layer_id, media_id, asset_path, source_width, source_height, transform, opacity,
+        })
+    } else if sk == "video" {
+        let tc = try { c.field("transform")? } catch { e => fail json_err("source.video.transform", e) }
+        let transform = parse_transform_cursor(tc)?
+        let storage_str = try { c.field("storage")?.as_str()? } catch { e => fail json_err("source.video.storage", e) }
+        let storage = parse_storage_str(storage_str)?
+        let track_id = try { c.field("track_id")?.as_str()? } catch { e => fail json_err("source.video.track_id", e) }
+        let clip_id = try { c.field("clip_id")?.as_str()? } catch { e => fail json_err("source.video.clip_id", e) }
+        let media_id = try { c.field("media_id")?.as_str()? } catch { e => fail json_err("source.video.media_id", e) }
+        let asset_path = try { c.field("asset_path")?.as_str()? } catch { e => fail json_err("source.video.asset_path", e) }
+        let source_time = try { c.field("source_time")?.as_i64()? } catch { e => fail json_err("source.video.source_time", e) }
+        let source_width = parse_u32_field(c, "source_width", "source.video.source_width")?
+        let source_height = parse_u32_field(c, "source_height", "source.video.source_height")?
+        let opacity = try { c.field("opacity")?.as_f64()?.to_f32() } catch { e => fail json_err("source.video.opacity", e) }
+        .Video(EvaluatedVideoLayer {
+            track_id, clip_id, media_id, storage, asset_path, source_time, source_width, source_height, transform, opacity,
+        })
+    } else if sk == "shape" {
+        let sc = try { c.field("shape")? } catch { e => fail json_err("source.shape.shape", e) }
+        let tc = try { c.field("transform")? } catch { e => fail json_err("source.shape.transform", e) }
+        let shape = parse_shape_cursor(sc)?
+        let transform = parse_transform_cursor(tc)?
+        let layer_id = try { c.field("layer_id")?.as_str()? } catch { e => fail json_err("source.shape.layer_id", e) }
+        let opacity = try { c.field("opacity")?.as_f64()?.to_f32() } catch { e => fail json_err("source.shape.opacity", e) }
+        .Shape(EvaluatedShapeLayer { layer_id, shape: move shape, transform, opacity })
+    } else if sk == "text" {
+        let layer_id = try { c.field("layer_id")?.as_str()? } catch { e => fail json_err("source.text.layer_id", e) }
+        let text = try { c.str_or("text", "")? } catch { e => fail json_err("source.text.text", e) }
+        let language = try { c.str_or("language", "en")? } catch { e => fail json_err("source.text.language", e) }
+        let opacity = try { c.f64_or("opacity", 1.0)?.to_f32() } catch { e => fail json_err("source.text.opacity", e) }
+        let transform = match (try { c.opt_field("transform")? } catch { e => fail json_err("source.text.transform", e) }) {
+            .Some(tc) => parse_transform_cursor(tc)?,
+            .None => Transform2D.identity(),
+        }
+        .Text(EvaluatedTextLayer { layer_id, text, language, transform, opacity, raw_json: raw_cursor_str(c)? })
+    } else if sk == "caption" {
+        let track_id = try { c.field("track_id")?.as_str()? } catch { e => fail json_err("source.caption.track_id", e) }
+        let full_text = try { c.str_or("full_text", "")? } catch { e => fail json_err("source.caption.full_text", e) }
+        let language = try { c.str_or("language", "en")? } catch { e => fail json_err("source.caption.language", e) }
+        let opacity = try { c.f64_or("opacity", 1.0)?.to_f32() } catch { e => fail json_err("source.caption.opacity", e) }
+        let transform = match (try { c.opt_field("transform")? } catch { e => fail json_err("source.caption.transform", e) }) {
+            .Some(tc) => parse_transform_cursor(tc)?,
+            .None => Transform2D.identity(),
+        }
+        .Caption(EvaluatedCaptionLayer { track_id, full_text, language, transform, opacity, raw_json: raw_cursor_str(c)? })
+    } else {
+        fail RenderError.InvalidField { field: "source.source_kind", reason: "unknown source_kind `${sk}`" }
+    }
+}
+
+priv fn parse_shader_passes_cursor(mut arr: std.json.Cursor) -> Vec<EvaluatedShaderPass> fails { RenderError } {
+    let out: Vec<EvaluatedShaderPass> = []
+    loop {
+        let elem = try { arr.next_elem()? } catch { e => fail json_err("filters", e) }
+        let .Some(item) = elem else { break }
+        out.push(parse_shader_pass_cursor(item)?)
+    }
+    out
+}
+
+priv fn parse_transition_input_cursor(c: std.json.Cursor) -> EvaluatedTransitionInput fails { RenderError } {
+    let sc = try { c.field("source")? } catch { e => fail json_err("transition_input.source", e) }
+    let source = parse_visual_source_cursor(sc)?
+    let fc = try { c.field("filters")? } catch { e => fail json_err("transition_input.filters", e) }
+    let filters = parse_shader_passes_cursor(mut fc)?
+    EvaluatedTransitionInput { source: move source, filters: move filters }
+}
+
+fn parse_filtered_layer_cursor(c: std.json.Cursor) -> EvaluatedFilteredLayer fails { RenderError } {
+    let sc = try { c.field("source")? } catch { e => fail json_err("filtered.source", e) }
+    let source = parse_visual_source_cursor(sc)?
+    let fc = try { c.field("filters")? } catch { e => fail json_err("filtered.filters", e) }
+    let filters = parse_shader_passes_cursor(mut fc)?
+    EvaluatedFilteredLayer {
+        layer_id: "",
+        source: .Some(move source),
+        filters: move filters,
+        raw_json: raw_cursor_str(c)?,
+    }
+}
+
+fn parse_transition_layer_cursor(c: std.json.Cursor) -> EvaluatedTransitionLayer fails { RenderError } {
+    let transition_id = try { c.field("transition_id")?.as_str()? } catch { e => fail json_err("transition.transition_id", e) }
+    let from_c = try { c.field("from")? } catch { e => fail json_err("transition.from", e) }
+    let from_in = parse_transition_input_cursor(from_c)?
+    let to_c = try { c.field("to")? } catch { e => fail json_err("transition.to", e) }
+    let to_in = parse_transition_input_cursor(to_c)?
+    let sh_c = try { c.field("shader")? } catch { e => fail json_err("transition.shader", e) }
+    let shader = parse_shader_pass_cursor(sh_c)?
+    let overlap_start = try { c.i64_or("overlap_start", 0i64)? } catch { e => fail json_err("transition.overlap_start", e) }
+    let overlap_duration = try { c.i64_or("overlap_duration", 0i64)? } catch { e => fail json_err("transition.overlap_duration", e) }
+    let elapsed_ticks = try { c.i64_or("elapsed_ticks", 0i64)? } catch { e => fail json_err("transition.elapsed_ticks", e) }
+    let progress_bps_u64 = try { c.u64_or("progress_bps", 0u64)? } catch { e => fail json_err("transition.progress_bps", e) }
+    let progress = try { c.f64_or("progress", 0.0)?.to_f32() } catch { e => fail json_err("transition.progress", e) }
+    EvaluatedTransitionLayer {
+        transition_id,
+        from: .Some(move from_in),
+        to: .Some(move to_in),
+        shader: .Some(move shader),
+        overlap_start,
+        overlap_duration,
+        elapsed_ticks,
+        progress_bps: progress_bps_u64.to_u16(),
+        progress,
+        raw_json: raw_cursor_str(c)?,
+    }
+}
+
+/// Resolves an `EvaluatedFilteredLayer` from either its typed fields or fallback `raw_json`.
+fn resolve_filtered_layer_data(layer: EvaluatedFilteredLayer) -> (EvaluatedVisualSource, Vec<EvaluatedShaderPass>) fails { RenderError } {
+    if layer.source is .Some(src) {
+        return (clone_visual_source(src), clone_shader_passes(layer.filters))
+    }
+    if layer.raw_json != "" {
+        let bytes = std.bytes.of_str(layer.raw_json)
+        let cur = std.json.Cursor.new(bytes.view_of())
+        let parsed = parse_filtered_layer_cursor(cur)?
+        if parsed.source is .Some(src) {
+            return (move src, move parsed.filters)
+        }
+    }
+    fail RenderError.InvalidField { field: "filtered.source", reason: "filtered layer is missing visual source" }
+}
+
+/// Resolves an `EvaluatedTransitionLayer` from either its typed fields or fallback `raw_json`.
+fn resolve_transition_layer_data(
+    layer: EvaluatedTransitionLayer,
+) -> (EvaluatedTransitionInput, EvaluatedTransitionInput, EvaluatedShaderPass, f32) fails { RenderError } {
+    if layer.from is .Some(f) {
+        if layer.to is .Some(t) {
+            if layer.shader is .Some(sh) {
+                return (clone_transition_input(f), clone_transition_input(t), clone_shader_pass(sh), layer.progress)
+            }
+        }
+    }
+    if layer.raw_json != "" {
+        let bytes = std.bytes.of_str(layer.raw_json)
+        let cur = std.json.Cursor.new(bytes.view_of())
+        let parsed = parse_transition_layer_cursor(cur)?
+        if parsed.from is .Some(f) {
+            if parsed.to is .Some(t) {
+                if parsed.shader is .Some(sh) {
+                    return (move f, move t, move sh, parsed.progress)
+                }
+            }
+        }
+    }
+    fail RenderError.InvalidField { field: "transition", reason: "transition layer is missing from/to/shader" }
+}
