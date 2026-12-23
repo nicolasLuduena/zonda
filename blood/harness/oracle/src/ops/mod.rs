@@ -20,6 +20,8 @@ mod proto;
 mod proto_layout;
 mod snapshots;
 mod time;
+mod tool;
+mod whisper;
 
 use std::error::Error;
 use std::fmt::Debug;
@@ -51,6 +53,8 @@ const TABLES: &[Table] = &[
     proto_layout::OPS,
     snapshots::OPS,
     time::OPS,
+    tool::OPS,
+    whisper::OPS,
     FILES,
 ];
 
