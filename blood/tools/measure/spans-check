@@ -1,5 +1,6 @@
 #!/usr/bin/env python3
 """spans-check [--footage DIR] [--seed N] [CASE...]: does the player choose the frames and samples Rust does?
+spans-check --app [--footage DIR] [--seed N]: does the window put the clips Rust does on the timeline?
 
 Each case is a list of clips with cuts between them. For every frame boundary inside a clip, one tick
 either side, both ends of every clip and some random positions, it asks three sources for the frame:
@@ -19,6 +20,11 @@ a clip's sound by counting from the start of the file, or by time stamps if the 
 
 --footage adds cuts through every video file below DIR. The player does not turn pictures yet, so of a
 file with a rotation it plays a copy without.
+
+--app compares apps/timeline with Rust's `eval` on made-up projects, and on DIR/project: at 1,000 random
+ticks each, and around both ends of every clip, the clip, the media and the exact source tick must be the
+same. They are asked of the clips, of the joined spans and of the list that the player gets, which leaves
+out files that are missing and clips at another speed. No media is decoded.
 
 Files and builds go to $ZONDA_HARNESS_SCRATCH/media (default ~/.cache/zonda/harness/media). Exit status
 1: a difference."""
@@ -244,16 +250,155 @@ def same_frame(case, rust, mine):
     return False
 
 
+# The Rust side of --app: every video clip on at each tick, as `eval` says, with tabs between the words.
+EVAL_TOML = """[workspace]
+[package]
+name = "zonda-eval-oracle"
+version = "0.0.0"
+edition = "2024"
+[dependencies]
+zonda-doc = {{ path = "{crates}/zonda-doc" }}
+zonda-time = {{ path = "{crates}/zonda-time" }}
+"""
+EVAL_RS = """use std::path::Path;
+use zonda_doc::{eval, load_project_dir, resolve_smart_media_path};
+
+fn main() -> Result<(), Box<dyn std::error::Error>> {
+    let args: Vec<String> = std::env::args().skip(1).collect();
+    let [dir, composition, ticks] = args.as_slice() else { return Err("DIR COMPOSITION TICKS".into()) };
+    let (dir, project) = load_project_dir(Path::new(dir))?;
+    for t in std::fs::read_to_string(ticks)?.lines() {
+        for v in eval(&project, composition, zonda_time::Ticks::new(t.parse()?))?.video_layers() {
+            let path = resolve_smart_media_path(&dir, &project.media[&v.media_id]);
+            let path = path.map_or("-".into(), |p| p.display().to_string());
+            println!("{t}\\t{}\\t{}\\t{}\\t{}\\t{path}", v.track_id, v.clip_id, v.media_id, v.source_time.as_i64());
+        }
+    }
+    Ok(())
+}
+"""
+
+
+def write_if_new(path, text):
+    path.parent.mkdir(parents=True, exist_ok=True)
+    if not path.exists() or path.read_text() != text:
+        path.write_text(text)
+
+
+def made_up_project(folder, rng):
+    """A project with cuts, gaps, trims, other speeds, hidden and further tracks, and a file that is gone."""
+    media = [f"media-{i}" for i in range(4)]
+    (folder / "assets").mkdir(parents=True, exist_ok=True)
+    for i, name in enumerate(media):
+        (folder / f"assets/{name}.mp4").unlink(missing_ok=True)
+        if i < 3:
+            (folder / f"assets/{name}.mp4").write_bytes(b"not looked at")
+
+    def track(name, visible):
+        clips, at, before = [], 0, None
+        for i in range(rng.randrange(1, 40)):
+            if rng.random() < 0.3:
+                at += rng.choice([1, rng.randrange(1, SECOND), rng.randrange(1, 5 * SECOND)])
+                before = None
+            length = rng.choice([1, 2, rng.randrange(1, SECOND), rng.randrange(1, 20 * SECOND)])
+            if before and rng.random() < 0.5:
+                which, source, rate = before
+                source += rng.choice([0, 0, 0, 1])
+            else:
+                which, source = rng.choice(media), rng.randrange(30 * SECOND)
+                rate = rng.choice([(1, 1)] * 6 + [(2, 1), (1, 2), (3, 2), (1001, 1000), (24000, 1001)])
+            if length * rate[0] < rate[1]:
+                rate = (1, 1) # shorter than a tick of its file, which Rust refuses
+            clips.append({"id": f"{name}-{i}", "name": f"Clip {i}", "media_id": which, "timeline_in": at, "duration": length,
+                          "source_in": source, "playback_rate": {"num": rate[0], "den": rate[1]}, "opacity": 1.0,
+                          "transform": {"x": 960.0, "y": 540.0, "scale_x": 1.0, "scale_y": 1.0, "rotation_deg": 0.0}})
+            at += length
+            before = (which, source + length * rate[0] // rate[1], rate)
+        rng.shuffle(clips)
+        return at, {"id": name, "name": name, "kind": "video", "visible": visible, "clips": clips}
+
+    tracks = [track("hidden", False), (0, {"id": "empty", "name": "empty", "kind": "video", "visible": True, "clips": []}),
+              track("shown", True), track("above", True)]
+    tracks = tracks[rng.randrange(3):]
+    project = {
+        "schema_version": 1, "title": "Made up", "created_at": "2026-01-01T00:00:00Z", "updated_at": "2026-01-01T00:00:00Z",
+        "media": {m: {"id": m, "kind": "video", "storage": "copied_asset", "asset_path": f"assets/{m}.mp4", "sha256": "0" * 64,
+                      "size_bytes": 13, "width": 1920, "height": 1080} for m in media},
+        "compositions": {"comp": {"id": "comp", "name": "Main", "body": {"kind": "timed", "timeline": {
+            "width": 1920, "height": 1080, "background": {"r": 0.0, "g": 0.0, "b": 0.0, "a": 1.0},
+            "frame_rate": {"num": 30, "den": 1}, "duration": max(end for end, _ in tracks) + rng.randrange(1, SECOND),
+            "tracks": [t for _, t in tracks]}}}},
+        "ext": {},
+    }
+    (folder / "zonda.json").write_text(json.dumps(project, indent=2))
+
+
+def check_app(o, env, lock):
+    """Compares apps/timeline with Rust's `eval`, project by project."""
+    crate = WORK / "eval-oracle"
+    write_if_new(crate / "Cargo.toml", EVAL_TOML.format(crates=BLOOD.parent / "crates"))
+    write_if_new(crate / "src/main.rs", EVAL_RS)
+    (crate / "Cargo.lock").write_bytes((BLOOD / "harness/media/Cargo.lock").read_bytes()) # the app's own versions
+    run("flock", lock, "cargo", "build", "--release", "--offline", "--quiet", cwd=crate, env=env)
+    oracle, app = pathlib.Path(env["CARGO_TARGET_DIR"]) / "release/zonda-eval-oracle", WORK / "timeline"
+    run("tools/blood", "build", "timeline.main", "--release", "-o", app, cwd=BLOOD, stdout=subprocess.DEVNULL)
+
+    rng, projects = random.Random(o.seed), []
+    for i in range(20):
+        projects.append(WORK / f"projects/{i}")
+        made_up_project(projects[-1], rng)
+    if o.footage:
+        projects.append(o.footage / "project")
+    at, failed = WORK / "app.ticks", 0
+    print("| Project | Clips | Ticks | In a gap | Not played | Different from Rust |")
+    print("|---|---|---|---|---|---|")
+    for folder in projects:
+        facts = json.loads((folder / "zonda.json").read_text())
+        chosen = min(facts.get("deliverables", {}).items(), default=(None, {}))[1].get("composition_id") or min(facts["compositions"])
+        timeline = facts["compositions"][chosen]["body"]["timeline"]
+        shown = next(t for t in timeline["tracks"] if t["kind"] == "video" and t["visible"] and t["clips"])
+        clips = {c["id"]: c for c in shown["clips"]}
+        ticks = [rng.randrange(timeline["duration"]) for _ in range(1000)]
+        ends = {e + by for c in clips.values() for e in (c["timeline_in"], c["timeline_in"] + c["duration"]) for by in (-1, 0, 1)}
+        ticks += sorted(t for t in ends if 0 <= t < timeline["duration"])
+        at.write_text("".join(f"{t}\n" for t in ticks))
+        rust = {}
+        for line in run(oracle, folder, chosen, at, stdout=subprocess.PIPE).stdout.splitlines():
+            t, track, *rest = line.split("\t")
+            if track == shown["id"]:
+                rust[int(t)] = rest
+        want, gaps, unplayed = [], 0, 0
+        for t in ticks:
+            clip, media, source, path = rust.get(t, ["-"] * 4)
+            gaps += clip == "-"
+            if clip != "-" and (path == "-" or clips[clip]["playback_rate"]["num"] != clips[clip]["playback_rate"]["den"]):
+                unplayed += 1
+                path = "-"
+            want.append("\t".join([str(t), clip, media, source, media, source, path, source if path != "-" else "-"]))
+        mine = run(app, folder, "--sources", at, stdout=subprocess.PIPE).stdout.splitlines()
+        assert len(mine) == len(want), f"{len(mine)} answers for {len(want)} ticks"
+        wrong = [(r, m) for r, m in zip(want, mine) if r != m]
+        failed += bool(wrong)
+        for r, m in wrong[:3]:
+            print(f"  wrong: Rust {r!r}, window {m!r}", file=sys.stderr)
+        name = folder.name if folder.parent == WORK / "projects" else "the trial project"
+        print(f"| {name} | {len(clips)} | {len(ticks)} | {gaps} | {unplayed} | {len(wrong)} |", flush=True)
+    return failed > 0
+
+
 def main():
     cli = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
     cli.add_argument("--footage", type=pathlib.Path)
     cli.add_argument("--seed", type=int, default=1)
     cli.add_argument("--oracle-only", action="store_true", help="compare Rust with ffprobe, without the player")
+    cli.add_argument("--app", action="store_true", help="compare the window's list of clips with Rust's, not the player")
     cli.add_argument("cases", nargs="*", metavar="CASE", help="part of a case's name")
     o = cli.parse_args()
     WORK.mkdir(parents=True, exist_ok=True)
     env = {**os.environ, "CARGO_TARGET_DIR": os.environ.get("CARGO_TARGET_DIR", str(SCRATCH / "media-target"))}
     lock = pathlib.Path(os.environ.get("ZONDA_BLOOD_CACHE", pathlib.Path.home() / ".cache/zonda")) / "heavy.lock"
+    if o.app:
+        return check_app(o, env, lock)
     run("flock", lock, "cargo", "build", "--release", "--locked", "--quiet", cwd=BLOOD / "harness/media", env=env)
     oracle = pathlib.Path(env["CARGO_TARGET_DIR"]) / "release/zonda-media-oracle"
     player = WORK / "player_check"

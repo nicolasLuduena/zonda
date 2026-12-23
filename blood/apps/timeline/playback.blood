@@ -1,0 +1,84 @@
+/// Between the view's wishes and the player. The position it reports is the one asked for from the
+/// moment it is asked; the player follows as fast as it can decode.
+namespace timeline
+
+struct Playback {
+    player: player.Player
+    playing: bool = false
+    at: i64 = 0
+    /// Where the user went that the player hasn't been told yet, and when they went there.
+    asked: Option<i64> = .None
+    asked_ns: u64 = 0
+    /// How many seeks the player was given.
+    seeks: u64 = 0
+}
+
+/// Dragging along the ruler asks for a place every refresh, and a new seek throws away the picture that
+/// is being decoded for the last one. So a seek waits until that picture is on the screen, and the newest
+/// one goes next: the picture follows the pointer as fast as decoding allows. If the pointer rests this
+/// long, nobody wants the older picture any more and the seek goes at once.
+const REST_NS: u64 = 100_000_000
+
+fn Playback.open(cut: Cut, sound: player.Sound) -> Playback needs { player.Media } fails { player.BadSpans } {
+    // Without a timeline the player still needs a length.
+    let duration = zonda.time.Ticks.new(std.num.max(cut.duration.value, 1))
+    Playback { player: player.Player.open(cut.spans.clone(), duration, sound)? }
+}
+
+fn Playback.carry_out(mut p: Playback, w: Wishes, now_ns: u64) needs { player.Media } {
+    if w.playing == .Some(false) {
+        let moving = p.player.started_ns is .Some(_) && p.asked is .None
+        p.playing = false
+        p.player.pause()
+        if moving { p.at = p.player.position().value }
+    }
+    if w.seek is .Some(to) { p.go(to.value, now_ns) }
+    if w.playing == .Some(true) {
+        p.playing = true
+        p.player.play()
+    }
+}
+
+fn Playback.go(mut p: Playback, to: i64, now_ns: u64) {
+    p.at = to
+    p.asked = .Some(to)
+    p.asked_ns = now_ns
+}
+
+/// One refresh. Returns the nanoseconds the new picture took to upload, or 0 when it stays.
+fn Playback.refresh(mut p: Playback, sh: ui.Window, now_ns: u64, shown_ns: u64) -> u64 needs { player.Media, ui.WindowHost } {
+    if p.asked is .Some(to) && (p.player.showing is .Some(_) || now_ns >= p.asked_ns + REST_NS) {
+        p.asked = .None
+        p.seeks += 1
+        p.player.seek(zonda.time.Ticks.new(to))
+    }
+    let took = p.player.pump(sh, SLOT, shown_ns, REFRESH_NS)
+    // Until the clock runs again, the place asked for stands: also the very end, which the player
+    // doesn't know as a place.
+    if p.playing && p.asked is .None && p.player.started_ns is .Some(_) { p.at = p.player.position().value }
+    took
+}
+
+/// Whether the picture on the screen is not yet that of the playhead.
+fn Playback.waiting(p: Playback) -> bool { p.asked is .Some(_) || p.player.showing is .None }
+
+fn Playback.fill(p: Playback, mut t: Timeline) needs { player.Media } {
+    t.playhead = zonda.time.Ticks.new(p.at)
+    t.playing = p.playing
+    // While a seek is under way the last picture stays.
+    let .Some(showing) = p.player.showing else { return }
+    match showing {
+        .Frame { .. } => {
+            t.picture = .Some(ui.ImageId.external(SLOT))
+            t.unreadable = false
+            if p.player.picture_size() is .Some(size) {
+                t.picture_w = size.0.to_u32()
+                t.picture_h = size.1.to_u32()
+            }
+        }
+        .Black => {
+            t.picture = .None
+            t.unreadable = p.player.schedule.at(p.player.position().value) is .Some(_)
+        }
+    }
+}
