@@ -1,0 +1,340 @@
+// `zonda-engine`: Variables, Layer bindings and Copy Docs, in memory and in a project folder. The same
+// two operations as `blood/harness/oracle/src/ops/bus_variables.rs`.
+namespace zonda.subject
+
+/// Longer texts are answered as their hash, so that a case at a size limit stays small.
+const BV_LONGEST_TEXT: u64 = 32 * 1024
+
+priv fn run_bus_variables(op: str, a: std.json.Value) -> str needs { std.sys.Fs } fails { Fail } {
+    match op {
+        "bus.variables_copy" => run_bus_variables_copy(a)?,
+        "store.variables_copy" => run_store_variables_copy(a)?,
+        _ => fail unknown(op),
+    }
+}
+
+priv fn bv_hash(text: str) -> str { zonda.doc.sha256_bytes(std.bytes.of_str(text)) }
+
+priv fn bv_brief(text: str) -> str {
+    if text.len() <= BV_LONGEST_TEXT { std.json.encode(text) } else { std.json.encode("sha256 ${bv_hash(text)}") }
+}
+
+priv fn bv_doc_fail(e: zonda.doc.DocError) -> Fail { engine_fail(zonda.engine.EngineError.Doc(e.clone())) }
+
+priv fn bv_project_text(project: zonda.doc.Project) -> str fails { Fail } {
+    try { project.to_json_pretty()? } catch { e => fail bv_doc_fail(e) }
+}
+
+priv fn run_bus_variables_copy(a: std.json.Value) -> str fails { Fail } {
+    let project_text = text_arg(a, "project")?
+    let project = try { zonda.doc.Project.from_json_str(project_text)? } catch { e => fail bv_doc_fail(e) }
+    let docs = bv_text_map(a, "copy_docs")?
+    bv_fill(a, mut project, mut docs)
+    let revision: u64 = match a.get_view("revision") {
+        .Some(value) => value.as_u64() ?? 0,
+        .None => 0,
+    }
+    let undo = decode_history_args(bv_texts(a, "undo")?)?
+    let redo = decode_history_args(bv_texts(a, "redo")?)?
+    let bus = try {
+        zonda.engine.CommandBus.from_parts_with_copy_docs(move project, move docs, revision, move undo, move redo)?
+    } catch {
+        e => fail engine_fail(e),
+    }
+    let steps: Vec<str> = []
+    let states: Vec<str> = []
+    for step in bv_list(a, "steps")? {
+        let result: Result<zonda.proto.DocumentDiff, zonda.engine.EngineError> = match step.as_str() {
+            .Some("undo") => try bus.undo(),
+            .Some("redo") => try bus.redo(),
+            .Some(other) => fail .BadRequest("unknown step $other"),
+            .None => {
+                let commit = bv_commit_text(step)?
+                let at = text_arg(step, "at")?
+                let parsed = try zonda.proto.Transaction.from_json_str(commit)
+                match parsed {
+                    .Ok(tx) => try bus.commit(tx, at),
+                    .Err(e) => .Err(zonda.engine.EngineError.Proto(e)),
+                }
+            },
+        }
+        steps.push(bv_step_json(result))
+        let whole = "${bv_project_text(bus.project())?}${bv_map_json(bus.copy_docs())}"
+        states.push(std.json.encode("${bus.revision()} ${bv_hash(whole)}"))
+    }
+    let undo_text = bv_stack(bus.undo_stack())?
+    let redo_text = bv_stack(bus.redo_stack())?
+    "{\"steps\":[${std.text.join(steps, ",")}],\"states\":[${std.text.join(states, ",")}],\"project\":${bv_brief(bv_project_text(bus.project())?)},\"copy_docs\":${bv_brief(bv_map_json(bus.copy_docs()))},\"undo\":$undo_text,\"redo\":$redo_text}"
+}
+
+priv fn bv_stack(entries: Vec<zonda.engine.HistoryEntry>) -> str fails { Fail } {
+    let text = try { zonda.engine.history_stack_to_json_pretty(entries)? } catch { e => fail engine_fail(e) }
+    bv_brief(text)
+}
+
+/// Adds as many Variables and loose and attached Copy Docs as `fill` says: the limits are too high to
+/// send that many.
+priv fn bv_fill(
+    a: std.json.Value,
+    mut project: zonda.doc.Project,
+    mut docs: Map<str, str>,
+) {
+    let .Some(fill) = a.get_view("fill") else { return }
+    for i in 0..bv_count(fill, "vars") {
+        let id = "fill.$i"
+        project.variables.insert(id.clone(), zonda.doc.Variable { id: zonda.doc.VariableId { raw: id }, value: .Scalar(0.5f32) })
+    }
+    for i in 0..bv_count(fill, "docs") { docs.insert("docs/fill/$i.md", "") }
+    let attached = bv_count(fill, "attached")
+    if attached > 0 && project.deliverables.lookup("d1") is .Some(deliverable) {
+        for i in 0..attached {
+            let path = "docs/attached/$i.md"
+            docs.insert(path.clone(), "")
+            deliverable.copy_docs.push(zonda.doc.CopyDoc { id: "fill-$i", title: "Fill", path, language: .None })
+        }
+        project.deliverables.insert("d1", move deliverable)
+    }
+}
+
+priv fn bv_count(fill: std.json.Value, key: str) -> u64 {
+    match fill.get_view(key) {
+        .Some(value) => value.as_u64() ?? 0,
+        .None => 0,
+    }
+}
+
+priv fn bv_list(a: std.json.Value, key: str) -> Vec<std.json.Value> fails { Fail } {
+    let .Some(value) = a.get_view(key) else { return [] }
+    let .List { items } = value else { fail missing(key) }
+    let out: Vec<std.json.Value> = []
+    for i in 0..items.len() { out.push(items[i].clone()) }
+    out
+}
+
+priv fn bv_texts(a: std.json.Value, key: str) -> Vec<str> fails { Fail } {
+    let out: Vec<str> = []
+    for item in bv_list(a, key)? {
+        let .Some(text) = item.as_str() else { fail missing(key) }
+        out.push(text)
+    }
+    out
+}
+
+priv fn bv_text_map(a: std.json.Value, key: str) -> Map<str, str> fails { Fail } {
+    let out: Map<str, str> = Map.new()
+    let .Some(value) = a.get_view(key) else { return out }
+    let .Object { keys, values } = value else { fail missing(key) }
+    for i in 0..keys.len() {
+        let .Some(text) = values[i].as_str() else { fail missing(key) }
+        out.insert(keys[i].clone(), text)
+    }
+    out
+}
+
+priv fn bv_map_json(docs: Map<str, str>) -> str {
+    let rows: Vec<str> = []
+    for key in zonda.doc.sorted_keys(docs) {
+        rows.push("${std.json.encode(key)}:${std.json.encode(docs.lookup(key) ?? "")}")
+    }
+    "{${std.text.join(rows, ",")}}"
+}
+
+/// The Transaction text of a `{"commit":..,"at":..}` step. `big` is how many letters stand for `@BIG@`.
+priv fn bv_commit_text(step: std.json.Value) -> str fails { Fail } {
+    let commit = text_arg(step, "commit")?
+    let big = bv_count(step, "big")
+    commit.replace("@BIG@", "x".repeat(big))
+}
+
+priv fn bv_step_json(result: Result<zonda.proto.DocumentDiff, zonda.engine.EngineError>) -> str {
+    let problem: Fail = match result {
+        .Ok(diff) => {
+            let rendered = try diff.to_json_pretty()
+            match rendered {
+                .Ok(text) => return "{\"ok\":${bv_brief(text)}}",
+                .Err(e) => engine_fail(zonda.engine.EngineError.Proto(e)),
+            }
+        },
+        .Err(e) => engine_fail(e),
+    }
+    bv_fail_step(problem)
+}
+
+priv fn bv_fail_step(problem: Fail) -> str {
+    match problem {
+        .Domain(p) => "{\"err\":${problem_json(p)}}",
+        .BadRequest(why) => "{\"bad\":${std.json.encode(why)}}",
+    }
+}
+
+/// The same on a project folder, with other programs' edits, planted links and folders that refuse
+/// writes in between. Every step also answers with a list of all files and their hashes.
+priv fn run_store_variables_copy(a: std.json.Value) -> str needs { std.sys.Fs } fails { Fail } {
+    let project_text = text_arg(a, "project")?
+    let project = try { zonda.doc.Project.from_json_str(project_text)? } catch { e => fail bv_doc_fail(e) }
+    let (pid, seed) = std.sys.Fs.temp_seed("e6")
+    let base = "/tmp/zonda-e6-blood-${pid}-${seed}"
+    copy_doc_io_make_dir("$base/proj/docs")?
+    copy_doc_io_make_dir("$base/outside")?
+    let root = try { zonda.doc.canonicalize_existing(base)? } catch { e => fail bv_doc_fail(e) }
+    let locked: Vec<str> = []
+    let res = try bv_store_steps(a, project, root, mut locked)
+    for path in locked { let _ = bv_chmod(path, 493u32) }
+    let _ = copy_doc_io_remove_quiet(root)
+    match res {
+        .Ok(answer) => answer,
+        .Err(e) => fail e,
+    }
+}
+
+priv fn bv_store_steps(
+    a: std.json.Value,
+    project: zonda.doc.Project,
+    root: str,
+    mut locked: Vec<str>,
+) -> str needs { std.sys.Fs } fails { Fail } {
+    let dir = "$root/proj"
+    let _ = try { zonda.doc.save_project_dir(dir, project)? } catch { e => fail bv_doc_fail(e) }
+    let docs = bv_text_map(a, "copy_docs")?
+    for path in zonda.doc.sorted_keys(docs) { bv_put("$dir/$path", docs.lookup(path) ?? "")? }
+    // None or one: a list, because that can be changed in place.
+    let engine: Vec<zonda.engine.ProjectStore> = []
+    let steps: Vec<str> = []
+    let states: Vec<str> = []
+    let files: Vec<str> = []
+    for step in bv_list(a, "steps")? {
+        let answer = bv_store_step(step, dir, root, mut locked, mut engine)?
+        steps.push(bv_without_temp_number(answer.replace(root, "<root>")))
+        let found: Vec<str> = []
+        bv_tree(root, "", mut found)?
+        files.push("[${std.text.join(found, ",")}]")
+        states.push(if engine.is_empty() { "null" } else { bv_state(engine[0])? })
+    }
+    "{\"steps\":[${std.text.join(steps, ",")}],\"states\":[${std.text.join(states, ",")}],\"files\":[${std.text.join(files, ",")}]}"
+}
+
+priv fn bv_store_step(
+    step: std.json.Value,
+    dir: str,
+    root: str,
+    mut locked: Vec<str>,
+    mut engine: Vec<zonda.engine.ProjectStore>,
+) -> str needs { std.sys.Fs } fails { Fail } {
+    if step.get_view("do") is .Some(_) {
+        let target = "$dir/${text_arg(step, "path")?}"
+        let done = match text_arg(step, "do")? {
+            "put" => {
+                let is_link = try { std.sys.Fs.stat(target)?.kind is .Symlink } catch { std.sys.IoError { .. } => false }
+                if is_link { false } else {
+                    let res = try bv_put(target, text_arg(step, "text")?)
+                    res.is_ok()
+                }
+            },
+            "remove" => {
+                let is_file = try { !(std.sys.Fs.stat(target)?.kind is .Dir) } catch { std.sys.IoError { .. } => false }
+                // `Fs.remove` would delete an empty folder too.
+                if !is_file { false } else {
+                    let res = try std.sys.Fs.remove(target)
+                    res.is_ok()
+                }
+            },
+            "folder" => {
+                let res = try std.sys.Fs.create_dir_mode(target, 493u32)
+                res.is_ok()
+            },
+            "link" => {
+                let res = try std.sys.Fs.symlink("$root/${text_arg(step, "to")?}", target)
+                res.is_ok()
+            },
+            "lock" => {
+                locked.push(target.clone())
+                bv_chmod(target, 365u32)
+            },
+            "unlock" => bv_chmod(target, 493u32),
+            other => fail .BadRequest("unknown step $other"),
+        }
+        return "{\"ok\":$done}"
+    }
+    let word = step.as_str() ?? ""
+    if engine.is_empty() || word == "reopen" {
+        engine.clear()
+        let opened = try zonda.engine.ProjectStore.open(dir)
+        match opened {
+            .Ok(store) => engine.push(move store),
+            .Err(e) => return bv_fail_step(engine_fail(e)),
+        }
+    }
+    if word == "reopen" { return "{\"ok\":true}" }
+    let result: Result<zonda.proto.DocumentDiff, zonda.engine.EngineError> = match word {
+        "undo" => try engine[0].undo(),
+        "redo" => try engine[0].redo(),
+        _ => {
+            let commit = bv_commit_text(step)?
+            let at = text_arg(step, "at")?
+            let parsed = try zonda.proto.Transaction.from_json_str(commit)
+            match parsed {
+                .Ok(tx) => try engine[0].commit(tx, at),
+                .Err(e) => .Err(zonda.engine.EngineError.Proto(e)),
+            }
+        },
+    }
+    bv_step_json(result)
+}
+
+priv fn bv_state(store: zonda.engine.ProjectStore) -> str fails { Fail } {
+    let whole = "${bv_project_text(store.project())?}${bv_map_json(store.copy_docs())}"
+    std.json.encode("${store.revision()} ${store.undo_len()} ${store.redo_len()} ${bv_hash(whole)}")
+}
+
+priv fn bv_put(path: str, content: str) needs { std.sys.Fs } fails { Fail } {
+    copy_doc_io_make_parent(path)?
+    copy_doc_io_write_raw(path, std.bytes.of_str(content))?
+}
+
+/// Only for folders, so that a planted link is never followed.
+priv fn bv_chmod(path: str, mode: u32) -> bool needs { std.sys.Fs } {
+    try {
+        if !(std.sys.Fs.stat(path)?.kind is .Dir) { return false }
+        let fd = std.sys.Fs.open(path, .Read)?
+        defer std.sys.Fs.close_quiet(move fd)
+        std.sys.set_file_mode(fd, mode)?
+        true
+    } catch { std.sys.IoError { .. } => false }
+}
+
+/// Every file and folder below `dir`, by name, as JSON strings; links are named and not followed.
+priv fn bv_tree(dir: str, rel: str, mut into: Vec<str>) needs { std.sys.Fs } fails { Fail } {
+    let names: Vec<str> = []
+    try {
+        for entry in std.sys.Fs.list("$dir/$rel")? { names.push(entry.name.clone()) }
+    } catch { e => fail copy_doc_io_bad_io(e) }
+    names.sort()
+    for name in names {
+        let child = if rel == "" { name.clone() } else { "$rel/$name" }
+        let kind = try { std.sys.Fs.stat("$dir/$child")?.kind } catch { e => fail copy_doc_io_bad_io(e) }
+        match kind {
+            .Dir => {
+                into.push(std.json.encode("$child/"))
+                bv_tree(dir, child, mut into)?
+            },
+            .File => {
+                let bytes = try { std.sys.Fs.read("$dir/$child")? } catch { e => fail copy_doc_io_bad_io(e) }
+                into.push(std.json.encode(bv_without_temp_number("$child ${zonda.doc.sha256_bytes(bytes)}")))
+            },
+            _ => into.push(std.json.encode("$child link")),
+        }
+    }
+}
+
+/// `.a.md.tmp.<pid>.<n>` becomes `.a.md.tmp.N`: temporary files carry the number of their process.
+priv fn bv_without_temp_number(text: str) -> str {
+    let parts = text.split(".tmp.")
+    let out = parts[0].clone()
+    for i in 1..parts.len() {
+        let from: u64 = 0
+        while from < parts[i].len() && (parts[i].byte(from) == '.' || (parts[i].byte(from) >= '0' && parts[i].byte(from) <= '9')) { from += 1 }
+        out.push(".tmp.N")
+        out.push(parts[i][from..])
+    }
+    out
+}

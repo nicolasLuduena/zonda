@@ -1,0 +1,431 @@
+// Translated built-in shader effect tests from:
+// - `crates/zonda-plugin/tests/acceptance_wgsl_shader_packs.rs` (:147, built-in half; custom shader
+//   packs and naga validation dropped per #209)
+namespace zonda.presets
+
+priv fn fx_ms(millis: i64) -> zonda.time.Ticks fails { zonda.time.TimeError } {
+    zonda.time.Ticks.from_millis(millis)?
+}
+
+priv fn build_fx_test_project() -> zonda.doc.Project fails { zonda.doc.DocError } {
+    let project = zonda.doc.Project.new("Shader Plugin Test", "2026-04-10T00:00:00Z")?
+    let sha64 = "bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb"
+    let media_ids: [str; 2] = ["img-a", "img-b"]
+    for id in media_ids {
+        project.media.insert(
+            id.clone(),
+            zonda.doc.SmartMedia {
+                id: id.clone(),
+                kind: .Image,
+                storage: .CopiedAsset,
+                asset_path: "assets/$id.png",
+                sha256: sha64.clone(),
+                size_bytes: 128u64,
+                width: 64u32,
+                height: 64u32,
+                duration: .None,
+            },
+        )
+    }
+    project.compositions.insert(
+        "comp-static",
+        zonda.doc.Composition {
+            id: "comp-static",
+            name: "Static",
+            body: .Static {
+                pages: [zonda.doc.Page {
+                    id: "p1",
+                    name: "Page 1",
+                    width: 64u32,
+                    height: 64u32,
+                    background: zonda.doc.ColorRgba.from_u8(0u8, 0u8, 0u8, 255u8),
+                    layers: [zonda.doc.Layer {
+                        id: "l1",
+                        name: "Hero",
+                        visible: true,
+                        locked: false,
+                        opacity: 1.0f32,
+                        transform: zonda.doc.Transform2D.identity(),
+                        content: .Image { media_id: "img-a" },
+                    }],
+                }],
+            },
+        },
+    )
+    let t0 = try { fx_ms(0i64)? } catch { te => fail .Time(te) }
+    let t500 = try { fx_ms(500i64)? } catch { te => fail .Time(te) }
+    let t1500 = try { fx_ms(1_500i64)? } catch { te => fail .Time(te) }
+    let t2000 = try { fx_ms(2_000i64)? } catch { te => fail .Time(te) }
+    project.compositions.insert(
+        "comp-timed",
+        zonda.doc.Composition {
+            id: "comp-timed",
+            name: "Timed",
+            body: .Timed {
+                timeline: zonda.doc.Timeline {
+                    width: 64u32,
+                    height: 64u32,
+                    background: zonda.doc.ColorRgba.from_u8(0u8, 0u8, 0u8, 255u8),
+                    frame_rate: zonda.time.FrameRate { num: 30u32, den: 1u32 },
+                    duration: t2000,
+                    tracks: [
+                        zonda.doc.Track {
+                            id: "t1",
+                            name: "T1",
+                            kind: .Overlay,
+                            visible: true,
+                            clips: [zonda.doc.Clip {
+                                id: "c1",
+                                name: "Clip 1",
+                                media_id: "img-a",
+                                timeline_in: t0,
+                                duration: t1500,
+                                source_in: zonda.time.ZERO,
+                                playback_rate: zonda.time.Rational { num: 1i64, den: 1i64 },
+                                opacity: 1.0f32,
+                                transform: zonda.doc.Transform2D.identity(),
+                            }],
+                        },
+                        zonda.doc.Track {
+                            id: "t2",
+                            name: "T2",
+                            kind: .Overlay,
+                            visible: true,
+                            clips: [zonda.doc.Clip {
+                                id: "c2",
+                                name: "Clip 2",
+                                media_id: "img-b",
+                                timeline_in: t500,
+                                duration: t1500,
+                                source_in: zonda.time.ZERO,
+                                playback_rate: zonda.time.Rational { num: 1i64, den: 1i64 },
+                                opacity: 1.0f32,
+                                transform: zonda.doc.Transform2D.identity(),
+                            }],
+                        },
+                    ],
+                },
+            },
+        },
+    )
+    project
+}
+
+test "discovers builtin wgsl effects and emits pure commands without mutating project" {
+    provide { std.sys.SystemFs } {
+        let dir = std.r#test.TempDir.new_in("/tmp", "zpresets-fx")?
+        defer std.r#test.TempDir.close_quiet(move dir)
+        let root = dir.path()
+        let cfg_dir = std.path.join(root, "cfg")
+        let proj_dir = std.path.join(root, "proj")
+        std.sys.Fs.make_dir_all(proj_dir)?
+
+        let project = build_fx_test_project()?
+        let before_json = project.to_json_pretty()?
+
+        // 1. Built-in discovery loads all 4 starter shaders with zero warnings and exact digests.
+        let reg = PluginRegistry.discover(.Some(cfg_dir), .Some(proj_dir))?
+        assert reg.warnings().is_empty()
+        assert reg.shader_effects().len() == 4u64
+
+        let expected: [(str, str); 4] = [
+            (SHADER_FILTER_COLOR_GRADE_ID, zonda.doc.BUILTIN_COLOR_GRADE_SHA256),
+            (SHADER_FILTER_VIGNETTE_ID, zonda.doc.BUILTIN_VIGNETTE_SHA256),
+            (SHADER_TRANSITION_CROSSFADE_ID, zonda.doc.BUILTIN_CROSSFADE_SHA256),
+            (SHADER_TRANSITION_WIPE_HORIZONTAL_ID, zonda.doc.BUILTIN_WIPE_HORIZONTAL_SHA256),
+        ]
+        for (id, expected_sha) in expected {
+            let .Some(resolved) = reg.shader_effect(id) else {
+                assert false
+                continue
+            }
+            assert resolved.source == .BuiltIn
+            assert resolved.plugin_id == BUILTIN_SHADER_PACK_PLUGIN_ID
+            assert resolved.sha256.len() == 64u64
+            assert resolved.sha256 == expected_sha
+        }
+
+        // 2. Applying built-in filters to static PageLayer and timed TrackClip emits pure Transactions.
+        let filter_params: Map<str, zonda.doc.ShaderParamValue> = Map.new()
+        filter_params.insert("brightness", .Float(0.25f32))
+        filter_params.insert("contrast", .Float(1.5f32))
+        let tx_filter_layer = reg.build_apply_shader_filter_transaction(
+            SHADER_FILTER_COLOR_GRADE_ID,
+            project,
+            ApplyShaderFilterOptions {
+                target: .PageLayer {
+                    composition_id: "comp-static",
+                    page_id: "p1",
+                    layer_id: "l1",
+                },
+                binding_id: .None,
+                params: move filter_params,
+            },
+        )?
+        assert tx_filter_layer.label == "Apply WGSL Filter color-grade"
+        assert tx_filter_layer.commands.len() == 1u64
+        tx_filter_layer.validate()?
+        assert project.to_json_pretty()? == before_json
+        assert zonda.doc.read_shader_effects_ext(project)? is .None
+
+        let vig_params: Map<str, zonda.doc.ShaderParamValue> = Map.new()
+        vig_params.insert("strength", .Float(0.8f32))
+        let tx_filter_clip = reg.build_apply_shader_filter_transaction(
+            SHADER_FILTER_VIGNETTE_ID,
+            project,
+            ApplyShaderFilterOptions {
+                target: .TrackClip {
+                    composition_id: "comp-timed",
+                    track_id: "t1",
+                    clip_id: "c1",
+                },
+                binding_id: .Some("vig-main"),
+                params: move vig_params,
+            },
+        )?
+        assert tx_filter_clip.label == "Apply WGSL Filter vignette"
+        assert tx_filter_clip.commands.len() == 1u64
+        tx_filter_clip.validate()?
+        assert project.to_json_pretty()? == before_json
+
+        // 3. Applying built-in transitions emits pure validated Transactions without mutating project.
+        let wipe_params: Map<str, zonda.doc.ShaderParamValue> = Map.new()
+        wipe_params.insert("softness", .Float(0.05f32))
+        let tx_wipe = reg.build_apply_clip_transition_transaction(
+            SHADER_TRANSITION_WIPE_HORIZONTAL_ID,
+            project,
+            ApplyClipTransitionOptions {
+                composition_id: "comp-timed",
+                from_track_id: "t1",
+                from_clip_id: "c1",
+                to_track_id: "t2",
+                to_clip_id: "c2",
+                transition_id: .None,
+                params: move wipe_params,
+            },
+        )?
+        assert tx_wipe.label == "Apply WGSL Transition wipe-horizontal"
+        assert tx_wipe.commands.len() == 1u64
+        tx_wipe.validate()?
+        assert project.to_json_pretty()? == before_json
+
+        let tx_crossfade = reg.build_apply_clip_transition_transaction(
+            SHADER_TRANSITION_CROSSFADE_ID,
+            project,
+            ApplyClipTransitionOptions {
+                composition_id: "comp-timed",
+                from_track_id: "t1",
+                from_clip_id: "c1",
+                to_track_id: "t2",
+                to_clip_id: "c2",
+                transition_id: .Some("tr-xfade"),
+                params: Map.new(),
+            },
+        )?
+        assert tx_crossfade.label == "Apply WGSL Transition crossfade"
+        assert tx_crossfade.commands.len() == 1u64
+        tx_crossfade.validate()?
+        assert project.to_json_pretty()? == before_json
+    }
+}
+
+test "custom shader packs on disk are ignored and only six builtin digests validate" {
+    provide { std.sys.SystemFs } {
+        let dir = std.r#test.TempDir.new_in("/tmp", "zpresets-no-custom")?
+        defer std.r#test.TempDir.close_quiet(move dir)
+        let root = dir.path()
+        let proj_dir = std.path.join(root, "proj")
+        let pack_dir = std.path.join(std.path.join(proj_dir, PLUGINS_DIR_NAME), "custom-fx")
+        std.sys.Fs.make_dir_all(pack_dir)?
+
+        let custom_manifest = "{\"schema_version\":1,\"id\":\"studio.custom.fx\",\"name\":\"Custom\",\"version\":\"1.0.0\",\"shaders\":[{\"id\":\"red-boost\",\"name\":\"Red Boost\",\"kind\":\"filter\",\"wgsl_inline\":\"@fragment fn fs_filter() -> @location(0) vec4<f32> { return vec4<f32>(1.0); }\"}]}"
+        let raw: [u8] = custom_manifest
+        let bytes: Vec<u8> = Vec.with_capacity<u8>(raw.len())
+        bytes.push_bytes(raw)
+        std.sys.Fs.write(std.path.join(pack_dir, SHADER_PACK_MANIFEST_FILE_NAME), bytes)?
+        std.sys.Fs.write(std.path.join(std.path.join(proj_dir, PLUGINS_DIR_NAME), "custom_shaders.json"), bytes)?
+
+        let reg = PluginRegistry.discover(.None, .Some(proj_dir))?
+        assert reg.shader_effect("red-boost") is .None
+        assert reg.shader_effects().len() == 4u64
+        assert reg.warnings().is_empty()
+
+        // All 6 built-in texts (4 current + 2 legacy 0.2.0/0.3.0) validate with matching kind,
+        // and fail with mismatched kind.
+        let all_builtin = zonda.data.builtin_effects()
+        assert all_builtin.len() == 6u64
+        for eff in all_builtin {
+            let kind: zonda.doc.ShaderKind = if eff.kind == "filter" { .Filter } else { .Transition }
+            let wrong_kind: zonda.doc.ShaderKind = if eff.kind == "filter" { .Transition } else { .Filter }
+            let digest = validate_builtin_wgsl_source(eff.wgsl, kind, zonda.doc.MAX_WGSL_SHADER_BYTES)?
+            assert digest == eff.sha256
+            let wrong = try validate_builtin_wgsl_source(eff.wgsl, wrong_kind, zonda.doc.MAX_WGSL_SHADER_BYTES)
+            assert wrong is .Err(PluginError.InvalidShader { .. })
+        }
+
+        // Unknown/custom WGSL text is always rejected.
+        let custom_err = try validate_builtin_wgsl_source(
+            "@fragment fn fs_filter() -> @location(0) vec4<f32> { return vec4<f32>(1.0); }",
+            .Filter,
+            zonda.doc.MAX_WGSL_SHADER_BYTES,
+        )
+        assert custom_err is .Err(PluginError.InvalidShader { .. })
+    }
+}
+
+test "shader filter and transition validation errors match rust semantics" {
+    let reg = PluginRegistry.builtin()?
+    let project = build_fx_test_project()?
+
+    // Unknown shader -> ShaderNotFound
+    let r_nf = try reg.apply_shader_filter_commands(
+        "nonexistent",
+        project,
+        ApplyShaderFilterOptions {
+            target: .PageLayer { composition_id: "comp-static", page_id: "p1", layer_id: "l1" },
+        },
+    )
+    assert r_nf is .Err(PluginError.ShaderNotFound { .. })
+
+    // Transition shader passed to apply_shader_filter -> InvalidField
+    let r_kind = try reg.apply_shader_filter_commands(
+        SHADER_TRANSITION_CROSSFADE_ID,
+        project,
+        ApplyShaderFilterOptions {
+            target: .PageLayer { composition_id: "comp-static", page_id: "p1", layer_id: "l1" },
+        },
+    )
+    assert r_kind is .Err(PluginError.InvalidField { field: "shader_id", .. })
+
+    // Filter shader passed to apply_clip_transition -> InvalidField
+    let r_tkind = try reg.apply_clip_transition_commands(
+        SHADER_FILTER_VIGNETTE_ID,
+        project,
+        ApplyClipTransitionOptions {
+            composition_id: "comp-timed",
+            from_track_id: "t1",
+            from_clip_id: "c1",
+            to_track_id: "t2",
+            to_clip_id: "c2",
+        },
+    )
+    assert r_tkind is .Err(PluginError.InvalidField { field: "shader_id", .. })
+
+    // Caption track rejected for clip transition -> InvalidField
+    let proj_with_cap = build_fx_test_project()?
+    if proj_with_cap.compositions.remove("comp-timed") is .Some(comp_timed) {
+        let updated_body = match comp_timed.body {
+            .Timed { timeline } => {
+                let tl = timeline.clone()
+                let t0 = fx_ms(0i64)?
+                let t1500 = fx_ms(1_500i64)?
+                tl.tracks.push(zonda.doc.Track {
+                    id: "t-cap",
+                    name: "Captions",
+                    kind: .Caption,
+                    visible: true,
+                    clips: [zonda.doc.Clip {
+                        id: "c-cap",
+                        name: "Cap Clip",
+                        media_id: "tr-1",
+                        timeline_in: t0,
+                        duration: t1500,
+                        source_in: zonda.time.ZERO,
+                        playback_rate: zonda.time.Rational { num: 1i64, den: 1i64 },
+                        opacity: 1.0f32,
+                        transform: zonda.doc.Transform2D.identity(),
+                    }],
+                })
+                zonda.doc.CompositionKind.Timed { timeline: move tl }
+            },
+            .Static { pages } => zonda.doc.CompositionKind.Static { pages: pages.clone() },
+        }
+        proj_with_cap.compositions.insert(
+            "comp-timed",
+            zonda.doc.Composition {
+                id: comp_timed.id.clone(),
+                name: comp_timed.name.clone(),
+                body: move updated_body,
+            },
+        )
+    }
+    let r_cap = try reg.apply_clip_transition_commands(
+        SHADER_TRANSITION_CROSSFADE_ID,
+        proj_with_cap,
+        ApplyClipTransitionOptions {
+            composition_id: "comp-timed",
+            from_track_id: "t-cap",
+            from_clip_id: "c-cap",
+            to_track_id: "t2",
+            to_clip_id: "c2",
+        },
+    )
+    assert r_cap is .Err(PluginError.InvalidField { field: "apply_clip_transition", .. })
+
+    // PageLayer on timed comp -> InvalidField
+    let r_wrong_comp = try reg.apply_shader_filter_commands(
+        SHADER_FILTER_VIGNETTE_ID,
+        project,
+        ApplyShaderFilterOptions {
+            target: .PageLayer { composition_id: "comp-timed", page_id: "p1", layer_id: "l1" },
+        },
+    )
+    assert r_wrong_comp is .Err(PluginError.InvalidField { field: "apply_shader_filter.target", .. })
+
+    // Missing layer -> Doc.MissingReference
+    let r_miss_layer = try reg.apply_shader_filter_commands(
+        SHADER_FILTER_VIGNETTE_ID,
+        project,
+        ApplyShaderFilterOptions {
+            target: .PageLayer { composition_id: "comp-static", page_id: "p1", layer_id: "missing" },
+        },
+    )
+    assert r_miss_layer is .Err(PluginError.Doc(zonda.doc.DocError.MissingReference { kind: "layer", .. }))
+
+    // Conflicting overlapping transition on same clip -> Doc.InvalidField
+    let cmds1 = reg.apply_clip_transition_commands(
+        SHADER_TRANSITION_CROSSFADE_ID,
+        project,
+        ApplyClipTransitionOptions {
+            composition_id: "comp-timed",
+            from_track_id: "t1",
+            from_clip_id: "c1",
+            to_track_id: "t2",
+            to_clip_id: "c2",
+            transition_id: .Some("tr-1"),
+        },
+    )?
+    match cmds1[0] {
+        zonda.proto.Command.SetProjectExt { r#namespace: ns, value: .Some(val) } => {
+            project.ext.insert(ns.clone(), val.clone())
+        },
+        _ => { assert false },
+    }
+    // Same transition_id replaces cleanly (upsert):
+    let _ = reg.apply_clip_transition_commands(
+        SHADER_TRANSITION_WIPE_HORIZONTAL_ID,
+        project,
+        ApplyClipTransitionOptions {
+            composition_id: "comp-timed",
+            from_track_id: "t1",
+            from_clip_id: "c1",
+            to_track_id: "t2",
+            to_clip_id: "c2",
+            transition_id: .Some("tr-1"),
+        },
+    )?
+    // Different transition_id sharing overlapping clips conflicts:
+    let r_conflict = try reg.apply_clip_transition_commands(
+        SHADER_TRANSITION_WIPE_HORIZONTAL_ID,
+        project,
+        ApplyClipTransitionOptions {
+            composition_id: "comp-timed",
+            from_track_id: "t1",
+            from_clip_id: "c1",
+            to_track_id: "t2",
+            to_clip_id: "c2",
+            transition_id: .Some("tr-2"),
+        },
+    )
+    assert r_conflict is .Err(PluginError.Doc(zonda.doc.DocError.InvalidField { field: "ext.zonda.shader_effects.transitions", .. }))
+}

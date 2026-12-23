@@ -1,0 +1,1053 @@
+// Static layer and shape layer command, replay, and persistence tests (Wave 3 E2),
+// translating the static portions of `crates/zonda-engine/tests/acceptance_shape_commands_and_undo.rs`
+// plus comprehensive coverage from `acceptance_command_bus_and_undo_redo.rs`,
+// `engine_edge_cases.rs`, and `acceptance_ai_native_commands_engine.rs`.
+namespace zonda.engine
+
+priv const SHA_IMG: str = "1111111111111111111111111111111111111111111111111111111111111111"
+priv const SHA_AUD: str = "2222222222222222222222222222222222222222222222222222222222222222"
+priv const SHA_FNT: str = "3333333333333333333333333333333333333333333333333333333333333333"
+
+priv fn color_u8(r: u8, g: u8, b: u8, a: u8) -> zonda.doc.ColorRgba {
+    zonda.doc.ColorRgba.from_u8(r, g, b, a)
+}
+
+priv fn identity_transform() -> zonda.doc.Transform2D {
+    zonda.doc.Transform2D {
+        x: 0.0f32,
+        y: 0.0f32,
+        scale_x: 1.0f32,
+        scale_y: 1.0f32,
+        rotation_deg: 0.0f32,
+    }
+}
+
+priv fn sample_text_style() -> zonda.doc.TextStyle {
+    zonda.doc.TextStyle {
+        font_family: "sans-serif",
+        font_size: 28.0f32,
+        font_weight: 700u16,
+        color: color_u8(255u8, 255u8, 255u8, 255u8),
+        alignment: .Center,
+        max_width: .Some(300.0f32),
+    }
+}
+
+priv fn seed_static_and_timed_project() -> zonda.doc.Project fails { zonda.doc.DocError, zonda.time.TimeError } {
+    let project = zonda.doc.Project.new("B1 Shape Engine Studio", "2026-12-20T11:00:00Z")?
+
+    project.media.insert("m-img", zonda.doc.SmartMedia {
+        id: "m-img",
+        kind: .Image,
+        storage: .CopiedAsset,
+        asset_path: "assets/hero.png",
+        sha256: SHA_IMG,
+        size_bytes: 1024,
+        width: 400,
+        height: 300,
+        duration: .None,
+    })
+    project.media.insert("m-aud", zonda.doc.SmartMedia {
+        id: "m-aud",
+        kind: .Audio,
+        storage: .CopiedAsset,
+        asset_path: "assets/bed.wav",
+        sha256: SHA_AUD,
+        size_bytes: 2048,
+        width: 0,
+        height: 0,
+        duration: .Some(zonda.time.Ticks.from_seconds(3)?),
+    })
+    project.media.insert("m-font", zonda.doc.SmartMedia {
+        id: "m-font",
+        kind: .Font,
+        storage: .CopiedAsset,
+        asset_path: "assets/inter.ttf",
+        sha256: SHA_FNT,
+        size_bytes: 4096,
+        width: 0,
+        height: 0,
+        duration: .None,
+    })
+
+    let title_layer = zonda.doc.Layer {
+        id: "layer-title",
+        name: "Title",
+        visible: true,
+        locked: false,
+        opacity: 1.0f32,
+        transform: zonda.doc.Transform2D {
+            x: 200.0f32,
+            y: 60.0f32,
+            scale_x: 1.0f32,
+            scale_y: 1.0f32,
+            rotation_deg: 0.0f32,
+        },
+        content: .Text {
+            text: "Shapes",
+            language: "en",
+            style: sample_text_style(),
+        },
+    }
+
+    let page1 = zonda.doc.Page {
+        id: "page-1",
+        name: "Page 1",
+        width: 400u32,
+        height: 300u32,
+        background: color_u8(19u8, 17u8, 18u8, 255u8),
+        layers: [move title_layer],
+    }
+
+    let page2 = zonda.doc.Page {
+        id: "page-2",
+        name: "Page 2",
+        width: 400u32,
+        height: 300u32,
+        background: color_u8(30u8, 30u8, 34u8, 255u8),
+        layers: [],
+    }
+
+    project.compositions.insert("comp-static", zonda.doc.Composition {
+        id: "comp-static",
+        name: "Static Poster",
+        body: .Static { pages: [move page1, move page2] },
+    })
+
+    project.compositions.insert("comp-timed", zonda.doc.Composition {
+        id: "comp-timed",
+        name: "Timed Cut",
+        body: .Timed {
+            timeline: zonda.doc.Timeline {
+                width: 400u32,
+                height: 300u32,
+                background: color_u8(10u8, 12u8, 16u8, 255u8),
+                frame_rate: zonda.time.FrameRate.new(30, 1)?,
+                duration: zonda.time.Ticks.from_seconds(3)?,
+                tracks: [],
+            },
+        },
+    })
+
+    project.deliverables.insert("deliv-static", zonda.doc.Deliverable {
+        id: "deliv-static",
+        name: "Poster PNG",
+        composition_id: "comp-static",
+        format: .Png,
+        width: 400u32,
+        height: 300u32,
+        copy_docs: [],
+    })
+
+    project.validate()?
+    project
+}
+
+priv fn seed_project_dir(root: str, name: str, project: zonda.doc.Project) -> str needs { std.sys.Fs } fails { std.sys.IoError, zonda.doc.DocError } {
+    let dir = "$root/$name"
+    std.sys.Fs.create_dir_mode(dir, 511u32)?
+    let _ = zonda.doc.save_project_dir(dir, project)?
+    zonda.doc.canonicalize_existing(dir)?
+}
+
+priv fn page_layers(project: zonda.doc.Project, comp_id: str, page_id: str) -> Vec<zonda.doc.Layer> {
+    let .Some(comp) = project.compositions.lookup(comp_id) else { return [] }
+    let .Some(page) = comp.page(page_id) else { return [] }
+    page.layers
+}
+
+// Translated from `acceptance_shape_commands_and_undo::shape_commands_and_variable_bindings_commit_undo_redo_atomically_across_restarts` (static scope).
+test "static shape commands commit, evaluate, persist across restarts, undo, and redo atomically" {
+    provide { std.sys.Host } {
+        let td = std.test.TempDir.new_in("/tmp", "zonda_e2_shape")?
+        defer std.test.TempDir.close_quiet(move td)
+
+        let seeded = seed_static_and_timed_project()?
+        let initial_json = seeded.to_json_pretty()?
+        let dir = seed_project_dir(td.path(), "shape-undo-redo", seeded)?
+        let store = ProjectStore.open(dir)?
+
+        let amber = color_u8(231u8, 164u8, 59u8, 255u8)
+        let teal = color_u8(140u8, 184u8, 197u8, 255u8)
+
+        // Tx 1: AddShapeLayer at index 0 (below existing Title layer).
+        let tx1 = zonda.proto.Transaction.single(
+            "Add rounded hero card",
+            zonda.proto.Command.AddShapeLayer {
+                composition_id: "comp-static",
+                page_id: "page-1",
+                layer_id: "shape-card",
+                name: "Hero Card",
+                visible: true,
+                locked: false,
+                opacity: 1.0f32,
+                transform: zonda.doc.Transform2D {
+                    x: 200.0f32,
+                    y: 160.0f32,
+                    scale_x: 1.0f32,
+                    scale_y: 1.0f32,
+                    rotation_deg: 0.0f32,
+                },
+                shape: zonda.doc.ShapeLayer {
+                    geometry: .Rect { width: 220.0f32, height: 110.0f32, corner_radius: 12.0f32 },
+                    fill: .Solid(amber),
+                    stroke: .Some(zonda.doc.ShapeStroke { color: teal, width: 2.0f32 }),
+                },
+                index: .Some(0),
+            },
+        )?
+        let diff1 = store.commit(tx1, "2026-12-20T11:01:00Z")?
+        assert diff1.revision == 1
+        assert diff1.kind == .Commit
+
+        let scene1 = zonda.doc.eval_static_composition(store.project(), "comp-static")?
+        assert scene1.layers.len() == 2
+        match scene1.layers[0] {
+            .Shape(s) => {
+                assert s.layer_id == "shape-card"
+                assert s.shape.fill == .Solid(amber)
+                assert s.shape.stroke == .Some(zonda.doc.ShapeStroke { color: teal, width: 2.0f32 })
+            },
+            _ => assert false,
+        }
+        let state_after_tx1 = store.project().to_json_pretty()?
+
+        // Tx 2: UpdateShapeLayer (switch to LinearGradient, clear stroke, update corner_radius).
+        let gradient_fill = zonda.doc.ShapeFill.LinearGradient {
+            angle_deg: 30.0f32,
+            stops: [
+                zonda.doc.GradientStop { offset: 0.0f32, color: amber },
+                zonda.doc.GradientStop { offset: 1.0f32, color: teal },
+            ],
+        }
+        let tx2 = zonda.proto.Transaction.single(
+            "Restyle card with gradient and larger radius",
+            zonda.proto.Command.UpdateShapeLayer {
+                composition_id: "comp-static",
+                page_id: "page-1",
+                layer_id: "shape-card",
+                geometry: .None,
+                fill: .Some(gradient_fill.clone()),
+                stroke: .Some(.Clear),
+                corner_radius: .Some(24.0f32),
+            },
+        )?
+        let diff2 = store.commit(tx2, "2026-12-20T11:02:00Z")?
+        assert diff2.revision == 2
+
+        let scene2 = zonda.doc.eval_static_composition(store.project(), "comp-static")?
+        match scene2.layers[0] {
+            .Shape(s) => {
+                assert s.shape.fill == gradient_fill
+                assert s.shape.stroke is .None
+                assert s.shape.geometry == .Rect { width: 220.0f32, height: 110.0f32, corner_radius: 24.0f32 }
+            },
+            _ => assert false,
+        }
+        let state_after_tx2 = store.project().to_json_pretty()?
+
+        // Tx 3: Switch geometry to Ellipse, then set stroke back.
+        let tx3 = zonda.proto.Transaction.single(
+            "Switch to stroked ellipse",
+            zonda.proto.Command.UpdateShapeLayer {
+                composition_id: "comp-static",
+                page_id: "page-1",
+                layer_id: "shape-card",
+                geometry: .Some(.Ellipse { width: 140.0f32, height: 90.0f32 }),
+                fill: .None,
+                stroke: .Some(.Set { stroke: zonda.doc.ShapeStroke { color: amber, width: 3.5f32 } }),
+                corner_radius: .None,
+            },
+        )?
+        let diff3 = store.commit(tx3, "2026-12-20T11:03:00Z")?
+        assert diff3.revision == 3
+        let state_after_tx3 = store.project().to_json_pretty()?
+
+        // Reopen from disk and verify full deterministic undo & redo chain.
+        let reopened = ProjectStore.open(dir)?
+        assert reopened.project().to_json_pretty()? == state_after_tx3
+
+        let _ = reopened.undo()?
+        assert reopened.project().to_json_pretty()? == state_after_tx2
+        let _ = reopened.undo()?
+        assert reopened.project().to_json_pretty()? == state_after_tx1
+        let _ = reopened.undo()?
+        assert reopened.project().to_json_pretty()? == initial_json
+
+        let _ = reopened.redo()?
+        assert reopened.project().to_json_pretty()? == state_after_tx1
+        let _ = reopened.redo()?
+        assert reopened.project().to_json_pretty()? == state_after_tx2
+        let _ = reopened.redo()?
+        assert reopened.project().to_json_pretty()? == state_after_tx3
+    }
+}
+
+// Translated from `acceptance_shape_commands_and_undo::adversarial_invalid_shape_commands_roll_back_entire_transaction_atomically` (static scope).
+test "adversarial invalid shape commands roll back multi-command transactions atomically" {
+    provide { std.sys.Host } {
+        let td = std.test.TempDir.new_in("/tmp", "zonda_e2_adv")?
+        defer std.test.TempDir.close_quiet(move td)
+
+        let seeded = seed_static_and_timed_project()?
+        let bus = CommandBus.new(seeded.clone())?
+
+        let setup_tx = zonda.proto.Transaction.new(
+            "Seed ellipse and locked rect",
+            [
+                zonda.proto.Command.AddShapeLayer {
+                    composition_id: "comp-static",
+                    page_id: "page-1",
+                    layer_id: "shape-ellipse",
+                    name: "Unlocked Ellipse",
+                    visible: true,
+                    locked: false,
+                    opacity: 1.0f32,
+                    transform: identity_transform(),
+                    shape: zonda.doc.ShapeLayer {
+                        geometry: .Ellipse { width: 100.0f32, height: 60.0f32 },
+                        fill: .Solid(color_u8(200u8, 100u8, 50u8, 255u8)),
+                        stroke: .None,
+                    },
+                    index: .None,
+                },
+                zonda.proto.Command.AddShapeLayer {
+                    composition_id: "comp-static",
+                    page_id: "page-1",
+                    layer_id: "shape-locked",
+                    name: "Locked Rect",
+                    visible: true,
+                    locked: true,
+                    opacity: 1.0f32,
+                    transform: identity_transform(),
+                    shape: zonda.doc.ShapeLayer {
+                        geometry: .Rect { width: 100.0f32, height: 60.0f32, corner_radius: 4.0f32 },
+                        fill: .Solid(color_u8(100u8, 100u8, 100u8, 255u8)),
+                        stroke: .None,
+                    },
+                    index: .None,
+                },
+            ],
+        )?
+        let _ = bus.commit(setup_tx, "2026-12-20T11:20:00Z")?
+        let baseline_json = bus.project().to_json_pretty()?
+        let baseline_rev = bus.revision()
+
+        // 1. Multi-command tx mutates layer visibility, then tries to update a locked Shape -> rolls back atomically.
+        let locked_tx = zonda.proto.Transaction.new(
+            "Hide title then update locked shape",
+            [
+                zonda.proto.Command.SetLayerVisibility {
+                    composition_id: "comp-static",
+                    page_id: "page-1",
+                    layer_id: "layer-title",
+                    visible: false,
+                },
+                zonda.proto.Command.UpdateShapeLayer {
+                    composition_id: "comp-static",
+                    page_id: "page-1",
+                    layer_id: "shape-locked",
+                    geometry: .None,
+                    fill: .Some(.Solid(color_u8(255u8, 0u8, 0u8, 255u8))),
+                    stroke: .None,
+                    corner_radius: .None,
+                },
+            ],
+        )?
+        let locked_res = try bus.commit(locked_tx, "2026-12-20T11:21:00Z")
+        assert locked_res == .Err(.LayerLocked { layer_id: "shape-locked" })
+        assert bus.project().to_json_pretty()? == baseline_json
+        assert bus.revision() == baseline_rev
+
+        // 2. Setting corner_radius on an Ellipse layer rejects atomically.
+        let bad_radius_tx = zonda.proto.Transaction.new(
+            "Hide title then set corner_radius on ellipse",
+            [
+                zonda.proto.Command.SetLayerVisibility {
+                    composition_id: "comp-static",
+                    page_id: "page-1",
+                    layer_id: "layer-title",
+                    visible: false,
+                },
+                zonda.proto.Command.UpdateShapeLayer {
+                    composition_id: "comp-static",
+                    page_id: "page-1",
+                    layer_id: "shape-ellipse",
+                    geometry: .None,
+                    fill: .None,
+                    stroke: .None,
+                    corner_radius: .Some(12.0f32),
+                },
+            ],
+        )?
+        let bad_radius_res = try bus.commit(bad_radius_tx, "2026-12-20T11:22:00Z")
+        assert bad_radius_res is .Err(.Doc(.InvalidField { field: "command.corner_radius", .. }))
+        assert bus.project().to_json_pretty()? == baseline_json
+        assert bus.revision() == baseline_rev
+
+        // 3. UpdateShapeLayer targeting a Text layer rejects atomically.
+        let wrong_kind_tx = zonda.proto.Transaction.new(
+            "UpdateShapeLayer on text layer",
+            [
+                zonda.proto.Command.SetLayerVisibility {
+                    composition_id: "comp-static",
+                    page_id: "page-1",
+                    layer_id: "layer-title",
+                    visible: false,
+                },
+                zonda.proto.Command.UpdateShapeLayer {
+                    composition_id: "comp-static",
+                    page_id: "page-1",
+                    layer_id: "layer-title",
+                    geometry: .None,
+                    fill: .Some(.None),
+                    stroke: .None,
+                    corner_radius: .None,
+                },
+            ],
+        )?
+        let wrong_kind_res = try bus.commit(wrong_kind_tx, "2026-12-20T11:23:00Z")
+        assert wrong_kind_res is .Err(.Doc(.InvalidField { field: "command.layer_id", .. }))
+        assert bus.project().to_json_pretty()? == baseline_json
+        assert bus.revision() == baseline_rev
+
+        // 4. Duplicate Shape layer ID fails with DuplicateId.
+        let dup_tx = zonda.proto.Transaction.single(
+            "Duplicate shape id",
+            zonda.proto.Command.AddShapeLayer {
+                composition_id: "comp-static",
+                page_id: "page-1",
+                layer_id: "shape-ellipse",
+                name: "Dup",
+                visible: true,
+                locked: false,
+                opacity: 1.0f32,
+                transform: identity_transform(),
+                shape: zonda.doc.ShapeLayer {
+                    geometry: .Rect { width: 20.0f32, height: 20.0f32, corner_radius: 0.0f32 },
+                    fill: .None,
+                    stroke: .None,
+                },
+                index: .None,
+            },
+        )?
+        let dup_res = try bus.commit(dup_tx, "2026-12-20T11:24:00Z")
+        assert dup_res == .Err(.DuplicateId { kind: "layer", id: "shape-ellipse" })
+        assert bus.project().to_json_pretty()? == baseline_json
+
+        // 5. Protocol-level static validation rejects NaN rect width and negative stroke width.
+        let nan_tx = try zonda.proto.Transaction.single(
+            "NaN rect",
+            zonda.proto.Command.AddShapeLayer {
+                composition_id: "comp-static",
+                page_id: "page-1",
+                layer_id: "shape-nan",
+                name: "Bad",
+                visible: true,
+                locked: false,
+                opacity: 1.0f32,
+                transform: identity_transform(),
+                shape: zonda.doc.ShapeLayer {
+                    geometry: .Rect { width: 0.0f32 / 0.0f32, height: 20.0f32, corner_radius: 0.0f32 },
+                    fill: .None,
+                    stroke: .None,
+                },
+                index: .None,
+            },
+        )
+        assert nan_tx is .Err(_)
+
+        let neg_stroke_tx = try zonda.proto.Transaction.single(
+            "Negative stroke width",
+            zonda.proto.Command.UpdateShapeLayer {
+                composition_id: "comp-static",
+                page_id: "page-1",
+                layer_id: "shape-ellipse",
+                geometry: .None,
+                fill: .None,
+                stroke: .Some(.Set {
+                    stroke: zonda.doc.ShapeStroke {
+                        color: color_u8(255u8, 255u8, 255u8, 255u8),
+                        width: -3.0f32,
+                    },
+                }),
+                corner_radius: .None,
+            },
+        )
+        assert neg_stroke_tx is .Err(_)
+
+        // 6. Persisted ProjectStore leaves zonda.json byte-identical on rejected AddShapeLayer (timed comp).
+        let dir = seed_project_dir(td.path(), "shape-disk-rollback", seeded)?
+        let store = ProjectStore.open(dir)?
+        let doc_path = "$dir/${zonda.doc.PROJECT_FILE_NAME}"
+        let before_bytes = std.sys.Fs.read(doc_path)?
+        let bad_comp_tx = zonda.proto.Transaction.single(
+            "Add shape on timed composition",
+            zonda.proto.Command.AddShapeLayer {
+                composition_id: "comp-timed",
+                page_id: "page-1",
+                layer_id: "shape-timed-err",
+                name: "Wrong Comp",
+                visible: true,
+                locked: false,
+                opacity: 1.0f32,
+                transform: identity_transform(),
+                shape: zonda.doc.ShapeLayer {
+                    geometry: .Line { x2: 100.0f32, y2: 0.0f32 },
+                    fill: .None,
+                    stroke: .None,
+                },
+                index: .None,
+            },
+        )?
+        let bad_comp_res = try store.commit(bad_comp_tx, "2026-12-20T11:25:00Z")
+        assert bad_comp_res is .Err(.Doc(.InvalidField { field: "composition_id", .. }))
+        assert std.sys.Fs.read(doc_path)? == before_bytes
+    }
+}
+
+test "update_shape_layer applies geometry before corner_radius and checks lock before kind" {
+    let seeded = seed_static_and_timed_project()?
+    let bus = CommandBus.new(seeded)?
+
+    // Add an ellipse and lock the text layer.
+    let setup = zonda.proto.Transaction.new(
+        "Setup",
+        [
+            zonda.proto.Command.AddShapeLayer {
+                composition_id: "comp-static",
+                page_id: "page-1",
+                layer_id: "s1",
+                name: "Ellipse",
+                visible: true,
+                locked: false,
+                opacity: 1.0f32,
+                transform: identity_transform(),
+                shape: zonda.doc.ShapeLayer {
+                    geometry: .Ellipse { width: 80.0f32, height: 60.0f32 },
+                    fill: .Solid(color_u8(10u8, 20u8, 30u8, 255u8)),
+                    stroke: .None,
+                },
+                index: .None,
+            },
+            zonda.proto.Command.SetLayerLock {
+                composition_id: "comp-static",
+                page_id: "page-1",
+                layer_id: "layer-title",
+                locked: true,
+            },
+        ],
+    )?
+    let _ = bus.commit(setup, "2026-12-20T12:00:00Z")?
+
+    // Switching Ellipse -> Rect AND supplying corner_radius in the same UpdateShapeLayer succeeds.
+    let swap_ok = zonda.proto.Transaction.single(
+        "Ellipse to Rect with corner_radius",
+        zonda.proto.Command.UpdateShapeLayer {
+            composition_id: "comp-static",
+            page_id: "page-1",
+            layer_id: "s1",
+            geometry: .Some(.Rect { width: 100.0f32, height: 80.0f32, corner_radius: 2.0f32 }),
+            fill: .None,
+            stroke: .None,
+            corner_radius: .Some(15.0f32),
+        },
+    )?
+    let _ = bus.commit(swap_ok, "2026-12-20T12:01:00Z")?
+    let layers = page_layers(bus.project(), "comp-static", "page-1")
+    match layers[1].content {
+        .Shape(sh) => assert sh.geometry == .Rect { width: 100.0f32, height: 80.0f32, corner_radius: 15.0f32 },
+        _ => assert false,
+    }
+
+    // Rect corner_radius > 0.5 * min(width, height) fails validation.
+    let too_round = zonda.proto.Transaction.single(
+        "Radius exceeds half min dim",
+        zonda.proto.Command.UpdateShapeLayer {
+            composition_id: "comp-static",
+            page_id: "page-1",
+            layer_id: "s1",
+            geometry: .None,
+            fill: .None,
+            stroke: .None,
+            corner_radius: .Some(45.0f32),
+        },
+    )?
+    let round_res = try bus.commit(too_round, "2026-12-20T12:02:00Z")
+    assert round_res is .Err(.Doc(.InvalidField { field: "shape.geometry.corner_radius", .. }))
+
+    // Switching Rect -> Line AND supplying corner_radius fails.
+    let swap_bad = zonda.proto.Transaction.single(
+        "Rect to Line with corner_radius",
+        zonda.proto.Command.UpdateShapeLayer {
+            composition_id: "comp-static",
+            page_id: "page-1",
+            layer_id: "s1",
+            geometry: .Some(.Line { x2: 50.0f32, y2: 10.0f32 }),
+            fill: .None,
+            stroke: .None,
+            corner_radius: .Some(5.0f32),
+        },
+    )?
+    let swap_bad_res = try bus.commit(swap_bad, "2026-12-20T12:03:00Z")
+    assert swap_bad_res is .Err(.Doc(.InvalidField { field: "command.corner_radius", .. }))
+
+    // UpdateShapeLayer on a LOCKED Text layer returns LayerLocked (lock check runs before Shape kind check).
+    let locked_text = zonda.proto.Transaction.single(
+        "UpdateShapeLayer on locked text",
+        zonda.proto.Command.UpdateShapeLayer {
+            composition_id: "comp-static",
+            page_id: "page-1",
+            layer_id: "layer-title",
+            geometry: .None,
+            fill: .Some(.None),
+            stroke: .None,
+            corner_radius: .None,
+        },
+    )?
+    let locked_text_res = try bus.commit(locked_text, "2026-12-20T12:04:00Z")
+    assert locked_text_res == .Err(.LayerLocked { layer_id: "layer-title" })
+}
+
+test "add_layer, transform, reorder, visibility, lock, and bounds precedence" {
+    let seeded = seed_static_and_timed_project()?
+    let bus = CommandBus.new(seeded)?
+
+    let img_layer = zonda.doc.Layer {
+        id: "layer-img",
+        name: "Hero Image",
+        visible: true,
+        locked: true,
+        opacity: 0.9f32,
+        transform: identity_transform(),
+        content: .Image { media_id: "m-img" },
+    }
+
+    // OOB AddLayer index fails with IndexOutOfBounds.
+    let oob_add = zonda.proto.Transaction.single(
+        "OOB add",
+        zonda.proto.Command.AddLayer {
+            composition_id: "comp-static",
+            page_id: "page-1",
+            layer: img_layer.clone(),
+            index: .Some(2),
+        },
+    )?
+    let oob_res = try bus.commit(oob_add, "2026-12-20T13:00:00Z")
+    assert oob_res == .Err(.IndexOutOfBounds { index: 2, len: 1 })
+
+    // Invalid media validation runs before composition lookup (matches Rust order).
+    let bad_media_layer = zonda.doc.Layer {
+        id: "layer-bad-media",
+        name: "Audio As Image",
+        visible: true,
+        locked: false,
+        opacity: 1.0f32,
+        transform: identity_transform(),
+        content: .Image { media_id: "m-aud" },
+    }
+    let bad_media_tx = zonda.proto.Transaction.single(
+        "Bad media on missing comp",
+        zonda.proto.Command.AddLayer {
+            composition_id: "comp-missing",
+            page_id: "page-1",
+            layer: move bad_media_layer,
+            index: .None,
+        },
+    )?
+    let bad_media_res = try bus.commit(bad_media_tx, "2026-12-20T13:00:30Z")
+    assert bad_media_res is .Err(.Doc(.InvalidField { field: "layer.content.media_id", .. }))
+
+    // Add locked image layer at index 1, plus duplicate layer id on page-2 (allowed across pages!).
+    let add_tx = zonda.proto.Transaction.new(
+        "Add image layers on page-1 and page-2",
+        [
+            zonda.proto.Command.AddLayer {
+                composition_id: "comp-static",
+                page_id: "page-1",
+                layer: img_layer.clone(),
+                index: .None,
+            },
+            zonda.proto.Command.AddLayer {
+                composition_id: "comp-static",
+                page_id: "page-2",
+                layer: img_layer.clone(),
+                index: .Some(0),
+            },
+        ],
+    )?
+    let _ = bus.commit(add_tx, "2026-12-20T13:01:00Z")?
+    assert page_layers(bus.project(), "comp-static", "page-1").len() == 2
+    assert page_layers(bus.project(), "comp-static", "page-2").len() == 1
+
+    // ReorderLayer on LOCKED layer with OOB to_index returns IndexOutOfBounds (NOT LayerLocked!).
+    let reorder_oob_locked = zonda.proto.Transaction.single(
+        "Reorder locked OOB",
+        zonda.proto.Command.ReorderLayer {
+            composition_id: "comp-static",
+            page_id: "page-1",
+            layer_id: "layer-img",
+            to_index: 5,
+        },
+    )?
+    assert (try bus.commit(reorder_oob_locked, "2026-12-20T13:02:00Z"))
+        == .Err(.IndexOutOfBounds { index: 5, len: 2 })
+
+    // ReorderLayer on LOCKED layer in bounds returns LayerLocked.
+    let reorder_locked = zonda.proto.Transaction.single(
+        "Reorder locked",
+        zonda.proto.Command.ReorderLayer {
+            composition_id: "comp-static",
+            page_id: "page-1",
+            layer_id: "layer-img",
+            to_index: 0,
+        },
+    )?
+    assert (try bus.commit(reorder_locked, "2026-12-20T13:02:10Z"))
+        == .Err(.LayerLocked { layer_id: "layer-img" })
+
+    // SetLayerVisibility IS allowed on a locked layer.
+    let hide_locked = zonda.proto.Transaction.single(
+        "Hide locked layer",
+        zonda.proto.Command.SetLayerVisibility {
+            composition_id: "comp-static",
+            page_id: "page-1",
+            layer_id: "layer-img",
+            visible: false,
+        },
+    )?
+    let _ = bus.commit(hide_locked, "2026-12-20T13:02:20Z")?
+    assert !page_layers(bus.project(), "comp-static", "page-1")[1].visible
+
+    // Unlock + Reorder + Transform (non-power-of-two f32) in one atomic tx; undo restores locked state & order.
+    let before_unlock = bus.project().to_json_pretty()?
+    let compound = zonda.proto.Transaction.new(
+        "Unlock, reorder, and transform",
+        [
+            zonda.proto.Command.SetLayerLock {
+                composition_id: "comp-static",
+                page_id: "page-1",
+                layer_id: "layer-img",
+                locked: false,
+            },
+            zonda.proto.Command.ReorderLayer {
+                composition_id: "comp-static",
+                page_id: "page-1",
+                layer_id: "layer-img",
+                to_index: 0,
+            },
+            zonda.proto.Command.TransformLayer {
+                composition_id: "comp-static",
+                page_id: "page-1",
+                layer_id: "layer-img",
+                transform: zonda.doc.Transform2D {
+                    x: 123.456f32,
+                    y: -78.901f32,
+                    scale_x: 1.35f32,
+                    scale_y: 0.72f32,
+                    rotation_deg: 27.5f32,
+                },
+            },
+        ],
+    )?
+    let _ = bus.commit(compound, "2026-12-20T13:03:00Z")?
+    let after_unlock = bus.project().to_json_pretty()?
+    let layers_after = page_layers(bus.project(), "comp-static", "page-1")
+    assert layers_after[0].id == "layer-img"
+    assert !layers_after[0].locked
+    assert layers_after[1].id == "layer-title"
+
+    let _ = bus.undo()?
+    assert bus.project().to_json_pretty()? == before_unlock
+    let _ = bus.redo()?
+    assert bus.project().to_json_pretty()? == after_unlock
+}
+
+test "update_layer and remove_layer prune variable bindings and restore byte-identically on undo" {
+    let project = seed_static_and_timed_project()?
+    let accent_id = zonda.doc.VariableId.new("color.accent")?
+    let op_id = zonda.doc.VariableId.new("scalar.op")?
+    project.variables.insert("color.accent", zonda.doc.Variable {
+        id: accent_id.clone(),
+        name: .Some("Accent"),
+        value: .Color(color_u8(231u8, 164u8, 59u8, 255u8)),
+        ext: Map.new(),
+    })
+    project.variables.insert("scalar.op", zonda.doc.Variable {
+        id: op_id.clone(),
+        name: .Some("Opacity"),
+        value: .Scalar(0.5f32),
+        ext: Map.new(),
+    })
+    // Add an image layer on page-1 and bind opacity on it, plus text color on layer-title.
+    let img_layer = zonda.doc.Layer {
+        id: "layer-image",
+        name: "Image",
+        visible: true,
+        locked: false,
+        opacity: 1.0f32,
+        transform: identity_transform(),
+        content: .Image { media_id: "m-img" },
+    }
+    let locked_layer = zonda.doc.Layer {
+        id: "layer-locked",
+        name: "Locked",
+        visible: true,
+        locked: true,
+        opacity: 1.0f32,
+        transform: identity_transform(),
+        content: .Image { media_id: "m-img" },
+    }
+    let .Some(comp) = project.compositions.lookup("comp-static") else { assert false }
+    let pages = comp.pages()
+    pages[0].layers.push(move img_layer)
+    pages[0].layers.push(move locked_layer)
+    project.compositions.insert("comp-static", zonda.doc.Composition {
+        id: comp.id,
+        name: comp.name,
+        body: .Static { pages: move pages },
+    })
+    let _ = project.set_layer_binding("comp-static", "page-1", "layer-title", .TextColor, .Some(accent_id.clone()))
+    let _ = project.set_layer_binding("comp-static", "page-1", "layer-image", .Opacity, .Some(op_id.clone()))
+    project.validate()?
+
+    let bus = CommandBus.new(move project)?
+
+    // 1. UpdateLayer updates name, opacity, transform, and content.
+    let updated_content = zonda.doc.LayerKind.Text {
+        text: "Updated Headline",
+        language: "es",
+        style: sample_text_style(),
+    }
+    let upd_tx = zonda.proto.Transaction.single(
+        "Update title layer",
+        zonda.proto.Command.UpdateLayer {
+            composition_id: "comp-static",
+            page_id: "page-1",
+            layer_id: "layer-title",
+            name: .Some("Headline Updated"),
+            opacity: .Some(0.65f32),
+            transform: .Some(zonda.doc.Transform2D {
+                x: 100.0f32,
+                y: 50.0f32,
+                scale_x: 1.5f32,
+                scale_y: 1.25f32,
+                rotation_deg: 15.0f32,
+            }),
+            content: .Some(updated_content.clone()),
+        },
+    )?
+    let upd_diff = bus.commit(upd_tx, "2026-12-20T14:01:00Z")?
+    assert upd_diff.ops[0] is .LayerUpdated { layer_id: "layer-title", .. }
+    let l0 = page_layers(bus.project(), "comp-static", "page-1")[0]
+    assert l0.name == "Headline Updated"
+    assert l0.opacity == 0.65f32
+    assert l0.content == updated_content
+
+    // 2. Switching a TextColor-bound Text layer to Image fails project validation with UnsupportedBindingTarget.
+    let bad_switch = zonda.proto.Transaction.single(
+        "Incompatible content switch",
+        zonda.proto.Command.UpdateLayer {
+            composition_id: "comp-static",
+            page_id: "page-1",
+            layer_id: "layer-title",
+            name: .None,
+            opacity: .None,
+            transform: .None,
+            content: .Some(.Image { media_id: "m-img" }),
+        },
+    )?
+    let bad_switch_res = try bus.commit(bad_switch, "2026-12-20T14:01:30Z")
+    assert bad_switch_res is .Err(.Doc(.UnsupportedBindingTarget { layer_id: "layer-title", .. }))
+
+    // 3. Locked layer rejects UpdateLayer and RemoveLayer with LayerLocked.
+    let locked_upd = zonda.proto.Transaction.single(
+        "Update locked",
+        zonda.proto.Command.UpdateLayer {
+            composition_id: "comp-static",
+            page_id: "page-1",
+            layer_id: "layer-locked",
+            name: .Some("Nope"),
+            opacity: .None,
+            transform: .None,
+            content: .None,
+        },
+    )?
+    assert (try bus.commit(locked_upd, "2026-12-20T14:01:40Z")) == .Err(.LayerLocked { layer_id: "layer-locked" })
+
+    let locked_rm = zonda.proto.Transaction.single(
+        "Remove locked",
+        zonda.proto.Command.RemoveLayer {
+            composition_id: "comp-static",
+            page_id: "page-1",
+            layer_id: "layer-locked",
+        },
+    )?
+    assert (try bus.commit(locked_rm, "2026-12-20T14:01:50Z")) == .Err(.LayerLocked { layer_id: "layer-locked" })
+
+    // 4. RemoveLayer on layer-image prunes ONLY layer-image's variable binding, leaving layer-title's binding intact.
+    let before_remove_json = bus.project().to_json_pretty()?
+    let rm_tx = zonda.proto.Transaction.single(
+        "Remove bound image layer",
+        zonda.proto.Command.RemoveLayer {
+            composition_id: "comp-static",
+            page_id: "page-1",
+            layer_id: "layer-image",
+        },
+    )?
+    let rm_diff = bus.commit(rm_tx, "2026-12-20T14:02:00Z")?
+    assert rm_diff.ops[0] == .LayerRemoved {
+        composition_id: "comp-static",
+        page_id: "page-1",
+        index: 1,
+        layer_id: "layer-image",
+    }
+    let after_remove_json = bus.project().to_json_pretty()?
+    assert bus.project().variable_bindings.len() == 1
+    assert bus.project().variable_bindings[0].layer_id == "layer-title"
+
+    // Undo restores both layer-image AND its Opacity binding byte-identically (via DocumentReplaced inverse).
+    let undo_diff = bus.undo()?
+    assert undo_diff.ops[0] is .DocumentReplaced { .. }
+    assert bus.project().to_json_pretty()? == before_remove_json
+
+    // Redo replays LayerRemoved and prunes the binding again byte-identically.
+    let redo_diff = bus.redo()?
+    assert redo_diff.ops[0] is .LayerRemoved { .. }
+    assert bus.project().to_json_pretty()? == after_remove_json
+}
+
+test "replay_layers_op detects every history divergence and corruption condition" {
+    let project = seed_static_and_timed_project()?
+    let p_layers = page_layers(project, "comp-static", "page-1")
+    let title = p_layers[0].clone()
+    let docs: Map<str, str> = Map.new()
+
+    // LayerAdded: missing page, OOB index, duplicate layer id.
+    let c1 = project.clone()
+    assert (try apply_diff_op(mut c1, mut docs, .LayerAdded {
+        composition_id: "comp-static",
+        page_id: "missing-page",
+        index: 0,
+        layer: title.clone(),
+    })) is .Err(.CorruptHistory { .. })
+
+    let c2 = project.clone()
+    assert (try apply_diff_op(mut c2, mut docs, .LayerAdded {
+        composition_id: "comp-static",
+        page_id: "page-1",
+        index: 5,
+        layer: zonda.doc.Layer {
+            id: "l-new",
+            name: "New",
+            visible: true,
+            locked: false,
+            opacity: 1.0f32,
+            transform: identity_transform(),
+            content: .Image { media_id: "m-img" },
+        },
+    })) is .Err(.CorruptHistory { .. })
+
+    let c3 = project.clone()
+    assert (try apply_diff_op(mut c3, mut docs, .LayerAdded {
+        composition_id: "comp-static",
+        page_id: "page-1",
+        index: 0,
+        layer: title.clone(),
+    })) is .Err(.CorruptHistory { .. })
+
+    // LayerRemoved: OOB index, diverged layer_id.
+    let c4 = project.clone()
+    assert (try apply_diff_op(mut c4, mut docs, .LayerRemoved {
+        composition_id: "comp-static",
+        page_id: "page-1",
+        index: 3,
+        layer_id: "layer-title",
+    })) is .Err(.CorruptHistory { .. })
+
+    let c5 = project.clone()
+    assert (try apply_diff_op(mut c5, mut docs, .LayerRemoved {
+        composition_id: "comp-static",
+        page_id: "page-1",
+        index: 0,
+        layer_id: "wrong-id",
+    })) is .Err(.CorruptHistory { .. })
+
+    // LayerTransformed: diverged old_transform.
+    let c6 = project.clone()
+    assert (try apply_diff_op(mut c6, mut docs, .LayerTransformed {
+        composition_id: "comp-static",
+        page_id: "page-1",
+        layer_id: "layer-title",
+        old_transform: identity_transform(),
+        new_transform: identity_transform(),
+    })) is .Err(.CorruptHistory { .. })
+
+    // LayerReordered: OOB index and diverged layer_id.
+    let c7 = project.clone()
+    assert (try apply_diff_op(mut c7, mut docs, .LayerReordered {
+        composition_id: "comp-static",
+        page_id: "page-1",
+        layer_id: "layer-title",
+        from_index: 0,
+        to_index: 2,
+    })) is .Err(.CorruptHistory { .. })
+
+    let c8 = project.clone()
+    assert (try apply_diff_op(mut c8, mut docs, .LayerReordered {
+        composition_id: "comp-static",
+        page_id: "page-1",
+        layer_id: "wrong-id",
+        from_index: 0,
+        to_index: 0,
+    })) is .Err(.CorruptHistory { .. })
+
+    // LayerVisibilityChanged: diverged old_visible.
+    let c9 = project.clone()
+    assert (try apply_diff_op(mut c9, mut docs, .LayerVisibilityChanged {
+        composition_id: "comp-static",
+        page_id: "page-1",
+        layer_id: "layer-title",
+        old_visible: false,
+        new_visible: true,
+    })) is .Err(.CorruptHistory { .. })
+
+    // LayerLockChanged: diverged old_locked.
+    let c10 = project.clone()
+    assert (try apply_diff_op(mut c10, mut docs, .LayerLockChanged {
+        composition_id: "comp-static",
+        page_id: "page-1",
+        layer_id: "layer-title",
+        old_locked: true,
+        new_locked: false,
+    })) is .Err(.CorruptHistory { .. })
+
+    // LayerUpdated: diverged old_layer.
+    let wrong_old = zonda.doc.Layer {
+        id: title.id.clone(),
+        name: "Diverged Name",
+        visible: title.visible,
+        locked: title.locked,
+        opacity: title.opacity,
+        transform: title.transform,
+        content: title.content.clone(),
+    }
+    let c11 = project.clone()
+    assert (try apply_diff_op(mut c11, mut docs, .LayerUpdated {
+        composition_id: "comp-static",
+        page_id: "page-1",
+        layer_id: "layer-title",
+        old_layer: move wrong_old,
+        new_layer: title.clone(),
+    })) is .Err(.CorruptHistory { .. })
+
+    // DocumentReplaced: diverged project state.
+    let other_proj = zonda.doc.Project.new("Different Title", "2026-12-20T11:00:00Z")?
+    let c12 = project.clone()
+    assert (try apply_diff_op(mut c12, mut docs, .DocumentReplaced {
+        previous: move other_proj,
+        next: project.clone(),
+        previous_copy_docs: Map.new(),
+        next_copy_docs: Map.new(),
+    })) is .Err(.CorruptHistory { .. })
+}

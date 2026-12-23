@@ -1,0 +1,467 @@
+// Generator for Phase 2 E3 (`tracks` and `clips`) differential oracle cases in `bus.timeline`:
+// covers `add_track`, `remove_track`, `reorder_track`, `set_track_visibility`, `update_timeline`,
+// `move_clip`, `ripple_delete` (clip, single-track range, all-tracks range with audio & timed shapes),
+// `add_clip`, `update_clip`, `remove_clip`, caption `split_clip`/`trim_clip`, full undo/redo round-trips,
+// `CorruptHistory` replay divergence, `RevisionOverflow`, and every error kind Rust can return.
+namespace zonda.compare
+
+const E3_SEC: i64 = 705_600_000
+const E3_HALF: i64 = 352_800_000
+const E3_SHA_A: str = "4444444444444444444444444444444444444444444444444444444444444444"
+const E3_SHA_B: str = "5555555555555555555555555555555555555555555555555555555555555555"
+const E3_SHA_C: str = "6666666666666666666666666666666666666666666666666666666666666666"
+const E3_TRANSFORM: str = "{\"x\":64.0,\"y\":48.0,\"scale_x\":1.0,\"scale_y\":1.0,\"rotation_deg\":0.0}"
+
+priv fn generate_e3_timeline_case(mut r: std.rand.Rng) -> str {
+    let mode = r.below(100)
+    if mode < 5 {
+        return make_e3_corrupt_or_overflow_case(mut r)
+    }
+    let with_locked_shape = mode >= 5 && mode < 15
+    let with_shader_ext = mode >= 15 && mode < 25
+    let project = build_e3_project(mut r, with_locked_shape, with_shader_ext)
+
+    let steps: Vec<str> = []
+    let tx_seq: u64 = 1
+    let step_idx: u64 = 1
+
+    if mode < 50 {
+        // Structured round-trip mode: commit 1..4 targeted E3 transactions, then undo all, then redo all!
+        let commits = r.below(3) + 2
+        for _ in 0..commits {
+            let tx = make_e3_tx(mut r, tx_seq, with_locked_shape)
+            tx_seq += 1
+            let ts = "2026-01-01T00:00:${two_digits(step_idx)}Z"
+            step_idx += 1
+            steps.push("{\"commit\":${std.json.encode(tx)},\"at\":\"$ts\"}")
+        }
+        // Unwind every commit (plus occasionally one extra undo to hit NothingToUndo).
+        let undos = commits + (if r.below(4) == 0 { 1 } else { 0 })
+        for _ in 0..undos {
+            steps.push("\"undo\"")
+        }
+        // Redo all (or branch mid-way on 1/3 of cases).
+        let redos = if r.below(3) == 0 && commits > 1 { commits - 1 } else { commits }
+        for _ in 0..redos {
+            steps.push("\"redo\"")
+        }
+        if r.below(3) == 0 {
+            let tx_branch = make_e3_tx(mut r, tx_seq, with_locked_shape)
+            let ts = "2026-01-01T00:00:${two_digits(step_idx)}Z"
+            steps.push("{\"commit\":${std.json.encode(tx_branch)},\"at\":\"$ts\"}")
+            steps.push("\"undo\"")
+            steps.push("\"redo\"")
+        }
+    } else {
+        // Mixed stateful fuzzing: commits (valid + boundary + error), undos, redos interleaved.
+        let count = r.below(8) + 3
+        for _ in 0..count {
+            let roll = r.below(100)
+            if roll < 68 {
+                let tx = make_e3_tx(mut r, tx_seq, with_locked_shape)
+                tx_seq += 1
+                let ts = "2026-01-01T00:00:${two_digits(step_idx)}Z"
+                step_idx += 1
+                steps.push("{\"commit\":${std.json.encode(tx)},\"at\":\"$ts\"}")
+            } else if roll < 86 {
+                steps.push("\"undo\"")
+            } else {
+                steps.push("\"redo\"")
+            }
+        }
+    }
+
+    "{\"project\":${std.json.encode(project)},\"steps\":[${std.text.join(steps, ",")}]}"
+}
+
+priv fn build_e3_project(mut r: std.rand.Rng, locked_shape: bool, with_shader_ext: bool) -> str {
+    let s1 = E3_SEC
+    let s2 = 2 * E3_SEC
+    let s3 = 3 * E3_SEC
+    let s4 = 4 * E3_SEC
+    let s5 = 5 * E3_SEC
+    let s6 = 6 * E3_SEC
+    let s8 = 8 * E3_SEC
+    let s10 = 10 * E3_SEC
+
+    let media = "\"m-v1\":{\"id\":\"m-v1\",\"kind\":\"video\",\"storage\":\"copied_asset\",\"asset_path\":\"assets/v1.mp4\",\"sha256\":\"$E3_SHA_A\",\"size_bytes\":8192,\"width\":128,\"height\":96,\"duration\":$s10},\"m-v2\":{\"id\":\"m-v2\",\"kind\":\"video\",\"storage\":\"copied_asset\",\"asset_path\":\"assets/v2.mp4\",\"sha256\":\"$E3_SHA_B\",\"size_bytes\":4096,\"width\":128,\"height\":96,\"duration\":$s2},\"m-nodur\":{\"id\":\"m-nodur\",\"kind\":\"video\",\"storage\":\"path_reference\",\"asset_path\":\"/opt/raw.mp4\",\"sha256\":\"$E3_SHA_C\",\"size_bytes\":4096,\"width\":128,\"height\":96},\"m-img\":{\"id\":\"m-img\",\"kind\":\"image\",\"storage\":\"copied_asset\",\"asset_path\":\"assets/badge.png\",\"sha256\":\"$E3_SHA_B\",\"size_bytes\":512,\"width\":32,\"height\":32},\"m-aud\":{\"id\":\"m-aud\",\"kind\":\"audio\",\"storage\":\"copied_asset\",\"asset_path\":\"assets/bed.wav\",\"sha256\":\"$E3_SHA_A\",\"size_bytes\":2048,\"width\":0,\"height\":0,\"duration\":$s10},\"m-font\":{\"id\":\"m-font\",\"kind\":\"font\",\"storage\":\"copied_asset\",\"asset_path\":\"assets/font.ttf\",\"sha256\":\"$E3_SHA_C\",\"size_bytes\":1024,\"width\":0,\"height\":0}"
+    let transcripts = "\"tr-1\":{\"id\":\"tr-1\",\"source_media_id\":\"m-v1\",\"language\":\"en\",\"asset_path\":\"assets/transcripts/tr-1.json\",\"sha256\":\"$E3_SHA_C\",\"size_bytes\":256,\"word_count\":4,\"duration\":$s4},\"tr-2\":{\"id\":\"tr-2\",\"language\":\"en\",\"asset_path\":\"assets/transcripts/tr-2.json\",\"sha256\":\"$E3_SHA_B\",\"size_bytes\":128,\"word_count\":2,\"duration\":$s2}"
+
+    let clip_v1_a = "{\"id\":\"clip-a\",\"name\":\"Clip A\",\"media_id\":\"m-v1\",\"timeline_in\":0,\"duration\":$s2,\"source_in\":0,\"playback_rate\":{\"num\":1,\"den\":1},\"opacity\":1.0,\"transform\":$E3_TRANSFORM}"
+    let clip_v1_b = "{\"id\":\"clip-b\",\"name\":\"Clip B\",\"media_id\":\"m-v2\",\"timeline_in\":$s2,\"duration\":$s2,\"source_in\":0,\"playback_rate\":{\"num\":1,\"den\":1},\"opacity\":0.9,\"transform\":$E3_TRANSFORM}"
+    let clip_v1_c = "{\"id\":\"clip-a-r\",\"name\":\"Colliding Suffix\",\"media_id\":\"m-v1\",\"timeline_in\":$s5,\"duration\":$s2,\"source_in\":$s1,\"playback_rate\":{\"num\":1,\"den\":1},\"opacity\":1.0,\"transform\":$E3_TRANSFORM}"
+    let clip_v2_a = "{\"id\":\"clip-long\",\"name\":\"Straddler\",\"media_id\":\"m-v1\",\"timeline_in\":0,\"duration\":$s6,\"source_in\":$s1,\"playback_rate\":{\"num\":1,\"den\":1},\"opacity\":0.8,\"transform\":$E3_TRANSFORM}"
+    let clip_v2_slow = "{\"id\":\"clip-slow\",\"name\":\"Slow Mo\",\"media_id\":\"m-v1\",\"timeline_in\":$s6,\"duration\":300,\"source_in\":0,\"playback_rate\":{\"num\":1,\"den\":3},\"opacity\":1.0,\"transform\":$E3_TRANSFORM}"
+    let clip_ov1 = "{\"id\":\"clip-ov1\",\"name\":\"Logo Left\",\"media_id\":\"m-img\",\"timeline_in\":$s1,\"duration\":$s2,\"source_in\":0,\"playback_rate\":{\"num\":1,\"den\":1},\"opacity\":0.85,\"transform\":$E3_TRANSFORM}"
+    let clip_ov2 = "{\"id\":\"clip-ov2\",\"name\":\"Logo Right\",\"media_id\":\"m-img\",\"timeline_in\":$s3,\"duration\":$s2,\"source_in\":0,\"playback_rate\":{\"num\":1,\"den\":1},\"opacity\":0.75,\"transform\":$E3_TRANSFORM}"
+    let clip_cap1 = "{\"id\":\"clip-cap1\",\"name\":\"Sub 1\",\"media_id\":\"tr-1\",\"timeline_in\":0,\"duration\":$s2,\"source_in\":0,\"playback_rate\":{\"num\":1,\"den\":1},\"opacity\":1.0,\"transform\":$E3_TRANSFORM}"
+    let clip_cap2 = "{\"id\":\"clip-cap2\",\"name\":\"Sub 2\",\"media_id\":\"tr-2\",\"timeline_in\":$s3,\"duration\":$s1,\"source_in\":0,\"playback_rate\":{\"num\":1,\"den\":1},\"opacity\":1.0,\"transform\":$E3_TRANSFORM}"
+
+    let t_v1 = "{\"id\":\"track-v1\",\"name\":\"Video 1\",\"kind\":\"video\",\"visible\":true,\"clips\":[$clip_v1_a,$clip_v1_b,$clip_v1_c]}"
+    let t_v2 = "{\"id\":\"track-v2\",\"name\":\"Video 2\",\"kind\":\"video\",\"visible\":true,\"clips\":[$clip_v2_a,$clip_v2_slow]}"
+    let t_ov1 = "{\"id\":\"track-ov1\",\"name\":\"Overlay 1\",\"kind\":\"overlay\",\"visible\":true,\"clips\":[$clip_ov1,$clip_ov2]}"
+    let t_ov2 = "{\"id\":\"track-ov2\",\"name\":\"Overlay 2\",\"kind\":\"overlay\",\"visible\":false,\"clips\":[]}"
+    let t_cap1 = "{\"id\":\"track-cap1\",\"name\":\"Captions 1\",\"kind\":\"caption\",\"visible\":true,\"clips\":[$clip_cap1,$clip_cap2]}"
+    let t_cap2 = "{\"id\":\"track-cap2\",\"name\":\"Captions 2\",\"kind\":\"caption\",\"visible\":true,\"clips\":[]}"
+
+    let comp_main = "\"comp-main\":{\"id\":\"comp-main\",\"name\":\"Main\",\"body\":{\"kind\":\"timed\",\"timeline\":{\"width\":128,\"height\":96,\"background\":{\"r\":0.0,\"g\":0.0,\"b\":0.0,\"a\":1.0},\"frame_rate\":{\"num\":30,\"den\":1},\"duration\":$s8,\"tracks\":[$t_v1,$t_v2,$t_ov1,$t_ov2,$t_cap1,$t_cap2]}}}"
+    let comp_static = "\"comp-static\":{\"id\":\"comp-static\",\"name\":\"Cover\",\"body\":{\"kind\":\"static\",\"pages\":[{\"id\":\"p1\",\"name\":\"One\",\"width\":64,\"height\":64,\"background\":{\"r\":0.0,\"g\":0.0,\"b\":0.0,\"a\":1.0},\"layers\":[]}]}}"
+
+    let a_slow_clips = if r.below(3) == 0 {
+        ",{\"id\":\"ac-slow\",\"name\":\"Slow Aud\",\"media_id\":\"m-aud\",\"timeline_in\":$s6,\"duration\":300,\"source_in\":0,\"playback_rate\":{\"num\":1,\"den\":3},\"gain\":1.0,\"muted\":false}"
+    } else {
+        ""
+    }
+    let audio_tracks = "\"comp-main\":[{\"id\":\"track-a1\",\"name\":\"Dialogue\",\"gain\":1.0,\"muted\":false,\"clips\":[{\"id\":\"ac-up\",\"name\":\"Up\",\"media_id\":\"m-aud\",\"timeline_in\":0,\"duration\":$s1,\"source_in\":0,\"playback_rate\":{\"num\":1,\"den\":1},\"gain\":1.0,\"muted\":false},{\"id\":\"ac-straddle\",\"name\":\"Bed\",\"media_id\":\"m-aud\",\"timeline_in\":$s1,\"duration\":$s5,\"source_in\":$s1,\"playback_rate\":{\"num\":1,\"den\":1},\"gain\":0.75,\"muted\":false}$a_slow_clips]}]"
+
+    let rect = "{\"geometry\":{\"primitive\":\"rect\",\"width\":100.0,\"height\":40.0,\"corner_radius\":0.0},\"fill\":{\"kind\":\"solid\",\"r\":1.0,\"g\":0.5,\"b\":0.0,\"a\":1.0}}"
+    let locked_flag = if locked_shape { "true" } else { "false" }
+    let timed_shapes = "\"comp-main\":[{\"id\":\"ts-cov1\",\"name\":\"Covered 1\",\"timeline_in\":$s1,\"duration\":$s1,\"visible\":true,\"locked\":$locked_flag,\"opacity\":1.0,\"transform\":$E3_TRANSFORM,\"shape\":$rect},{\"id\":\"ts-trim\",\"name\":\"Trimmed\",\"timeline_in\":0,\"duration\":$s2,\"visible\":true,\"locked\":false,\"opacity\":0.8,\"transform\":$E3_TRANSFORM,\"shape\":$rect},{\"id\":\"ts-cov2\",\"name\":\"Covered 2\",\"timeline_in\":$s1,\"duration\":$s1,\"visible\":true,\"locked\":false,\"opacity\":1.0,\"transform\":$E3_TRANSFORM,\"shape\":$rect},{\"id\":\"ts-down\",\"name\":\"Downstream\",\"timeline_in\":$s4,\"duration\":$s2,\"visible\":true,\"locked\":false,\"opacity\":1.0,\"transform\":$E3_TRANSFORM,\"shape\":$rect}]"
+
+    let ext = if with_shader_ext {
+        "\"zonda.shader_effects\":{\"schema_version\":1,\"shaders\":{\"xfade\":{\"id\":\"xfade\",\"name\":\"Fade\",\"kind\":\"transition\",\"source\":{\"storage\":\"inline\",\"wgsl\":\"fn fs_transition() {}\"}}},\"transitions\":{\"comp-main\":[{\"id\":\"tr-sh-1\",\"from_track_id\":\"track-v1\",\"from_clip_id\":\"clip-a\",\"to_track_id\":\"track-v2\",\"to_clip_id\":\"clip-long\",\"shader_id\":\"xfade\"}]}}"
+    } else {
+        "\"zonda.shader_effects\":{\"schema_version\":1}"
+    }
+
+    "{\"schema_version\":1,\"title\":\"E3 Lab ${r.below(100)}\",\"created_at\":\"2026-01-01T00:00:00Z\",\"updated_at\":\"2026-01-01T00:00:00Z\",\"media\":{$media},\"transcripts\":{$transcripts},\"compositions\":{$comp_main,$comp_static},\"audio_tracks\":{$audio_tracks},\"timed_shapes\":{$timed_shapes},\"ext\":{$ext}}"
+}
+
+priv fn make_e3_tx(mut r: std.rand.Rng, seq: u64, locked_shape: bool) -> str {
+    let cmd_count: u64 = if r.below(3) == 0 { 2 } else { 1 }
+    let cmds: Vec<str> = []
+    for k in 0..cmd_count {
+        cmds.push(make_e3_cmd(mut r, seq * 10 + k, locked_shape))
+    }
+    "{\"label\":\"E3 tx $seq\",\"commands\":[${std.text.join(cmds, ",")}]}"
+}
+
+priv fn make_e3_cmd(mut r: std.rand.Rng, id: u64, locked_shape: bool) -> str {
+    if locked_shape && r.below(3) == 0 {
+        return "{\"type\":\"ripple_delete\",\"composition_id\":\"comp-main\",\"target\":{\"mode\":\"range\",\"range\":{\"start\":$E3_SEC,\"end\":${2 * E3_SEC}}}}"
+    }
+    match r.below(12) {
+        0 => make_e3_add_track(mut r, id),
+        1 => make_e3_remove_track(mut r),
+        2 => make_e3_reorder_track(mut r),
+        3 => make_e3_set_track_visibility(mut r),
+        4 => make_e3_update_timeline(mut r),
+        5 => make_e3_move_clip(mut r),
+        6 | 7 => make_e3_ripple_delete(mut r),
+        8 => make_e3_add_clip(mut r, id),
+        9 => make_e3_update_clip(mut r, id),
+        10 => make_e3_remove_clip(mut r),
+        _ => make_e3_caption_split_or_trim(mut r, id),
+    }
+}
+
+priv fn make_e3_add_track(mut r: std.rand.Rng, id: u64) -> str {
+    let comp = if r.below(12) == 0 {
+        pick(mut r, ["comp-static", "comp-missing"])
+    } else {
+        "comp-main"
+    }
+    let kind = pick(mut r, ["video", "overlay", "caption"])
+    let tid = match r.below(8) {
+        0 => "track-v1",
+        1 => "track-a1",
+        _ => "track-new-$id",
+    }
+    let clips = match r.below(5) {
+        0 => {
+            let cid = if r.below(2) == 0 { "clip-a" } else { "clip-in-tr-$id" }
+            let mid = match kind {
+                "video" => "m-v1",
+                "overlay" => "m-img",
+                _ => "tr-1",
+            }
+            "[{\"id\":\"$cid\",\"name\":\"Track Clip\",\"media_id\":\"$mid\",\"timeline_in\":0,\"duration\":$E3_SEC,\"source_in\":0,\"playback_rate\":{\"num\":1,\"den\":1},\"opacity\":1.0,\"transform\":$E3_TRANSFORM}]"
+        },
+        _ => "[]",
+    }
+    let idx_field = match r.below(6) {
+        0 => "",
+        1 => ",\"index\":null",
+        2 => ",\"index\":0",
+        3 => ",\"index\":2",
+        4 => ",\"index\":6",
+        _ => ",\"index\":99",
+    }
+    "{\"type\":\"add_track\",\"composition_id\":\"$comp\",\"track\":{\"id\":\"$tid\",\"name\":\"Track $id\",\"kind\":\"$kind\",\"visible\":${r.below(2) == 0},\"clips\":$clips}$idx_field}"
+}
+
+priv fn make_e3_remove_track(mut r: std.rand.Rng) -> str {
+    let comp = if r.below(10) == 0 {
+        pick(mut r, ["comp-static", "comp-missing"])
+    } else {
+        "comp-main"
+    }
+    let tid = pick(mut r, ["track-v2", "track-ov2", "track-cap2", "track-ov1", "track-missing"])
+    "{\"type\":\"remove_track\",\"composition_id\":\"$comp\",\"track_id\":\"$tid\"}"
+}
+
+priv fn make_e3_reorder_track(mut r: std.rand.Rng) -> str {
+    let comp = if r.below(10) == 0 {
+        pick(mut r, ["comp-static", "comp-missing"])
+    } else {
+        "comp-main"
+    }
+    let tid = pick(mut r, ["track-v1", "track-v2", "track-ov1", "track-ov2", "track-cap1", "track-cap2", "track-missing"])
+    let to_idx = pick(mut r, ["0", "1", "2", "3", "5", "6", "99"])
+    "{\"type\":\"reorder_track\",\"composition_id\":\"$comp\",\"track_id\":\"$tid\",\"to_index\":$to_idx}"
+}
+
+priv fn make_e3_set_track_visibility(mut r: std.rand.Rng) -> str {
+    let comp = if r.below(10) == 0 {
+        pick(mut r, ["comp-static", "comp-missing"])
+    } else {
+        "comp-main"
+    }
+    let tid = pick(mut r, ["track-v1", "track-v2", "track-ov1", "track-ov2", "track-cap1", "track-missing"])
+    let vis = if r.below(2) == 0 { "true" } else { "false" }
+    "{\"type\":\"set_track_visibility\",\"composition_id\":\"$comp\",\"track_id\":\"$tid\",\"visible\":$vis}"
+}
+
+priv fn make_e3_update_timeline(mut r: std.rand.Rng) -> str {
+    let comp = if r.below(8) == 0 {
+        pick(mut r, ["comp-static", "comp-missing"])
+    } else {
+        "comp-main"
+    }
+    match r.below(6) {
+        0 => "{\"type\":\"update_timeline\",\"composition_id\":\"$comp\",\"duration\":${10 * E3_SEC}}",
+        1 => "{\"type\":\"update_timeline\",\"composition_id\":\"$comp\",\"duration\":${7 * E3_SEC}}",
+        2 => "{\"type\":\"update_timeline\",\"composition_id\":\"$comp\",\"duration\":$E3_SEC}",
+        3 => "{\"type\":\"update_timeline\",\"composition_id\":\"$comp\",\"frame_rate\":{\"num\":24,\"den\":1}}",
+        4 => "{\"type\":\"update_timeline\",\"composition_id\":\"$comp\",\"background\":{\"r\":0.1,\"g\":0.2,\"b\":0.3,\"a\":1.0}}",
+        _ => "{\"type\":\"update_timeline\",\"composition_id\":\"$comp\",\"duration\":${9 * E3_SEC},\"frame_rate\":{\"num\":60,\"den\":1},\"background\":{\"r\":0.0,\"g\":0.0,\"b\":0.0,\"a\":1.0}}",
+    }
+}
+
+priv fn make_e3_move_clip(mut r: std.rand.Rng) -> str {
+    let comp = if r.below(12) == 0 {
+        pick(mut r, ["comp-static", "comp-missing"])
+    } else {
+        "comp-main"
+    }
+    match r.below(10) {
+        0 => {
+            // Same-track move (reorder after clip-b or self-overlapping shift or 1-tick overlap).
+            let pos = pick(mut r, ["$E3_HALF", "${4 * E3_SEC}", "${2 * E3_SEC - 1}", "${7 * E3_SEC}", "0"])
+            "{\"type\":\"move_clip\",\"composition_id\":\"$comp\",\"track_id\":\"track-v1\",\"clip_id\":\"clip-a\",\"new_timeline_in\":$pos}"
+        },
+        1 => {
+            // Same-track move of clip-b before clip-a or touching boundary.
+            let pos = pick(mut r, ["${3 * E3_SEC}", "${2 * E3_SEC}", "${2 * E3_SEC - 1}", "${5 * E3_SEC - 1}"])
+            "{\"type\":\"move_clip\",\"composition_id\":\"$comp\",\"track_id\":\"track-v1\",\"clip_id\":\"clip-b\",\"target_track_id\":null,\"new_timeline_in\":$pos}"
+        },
+        2 => {
+            // Cross-track video -> video (valid at 6.5s or overlap at 0 or past end).
+            let pos = pick(mut r, ["${6 * E3_SEC + 500}", "0", "${7 * E3_SEC}"])
+            "{\"type\":\"move_clip\",\"composition_id\":\"$comp\",\"track_id\":\"track-v1\",\"clip_id\":\"clip-a\",\"target_track_id\":\"track-v2\",\"new_timeline_in\":$pos}"
+        },
+        3 => {
+            // Cross-track overlay -> overlay.
+            let pos = pick(mut r, ["0", "${2 * E3_SEC}", "${6 * E3_SEC}"])
+            "{\"type\":\"move_clip\",\"composition_id\":\"$comp\",\"track_id\":\"track-ov1\",\"clip_id\":\"clip-ov1\",\"target_track_id\":\"track-ov2\",\"new_timeline_in\":$pos}"
+        },
+        4 => {
+            // Cross-track caption -> caption.
+            let pos = pick(mut r, ["0", "${4 * E3_SEC}", "${6 * E3_SEC}"])
+            "{\"type\":\"move_clip\",\"composition_id\":\"$comp\",\"track_id\":\"track-cap1\",\"clip_id\":\"clip-cap1\",\"target_track_id\":\"track-cap2\",\"new_timeline_in\":$pos}"
+        },
+        5 | 6 => {
+            // IncompatibleTrackKind: video->overlay, overlay->video, caption->video, video->caption.
+            match r.below(4) {
+                0 => "{\"type\":\"move_clip\",\"composition_id\":\"$comp\",\"track_id\":\"track-v1\",\"clip_id\":\"clip-a\",\"target_track_id\":\"track-ov2\",\"new_timeline_in\":0}",
+                1 => "{\"type\":\"move_clip\",\"composition_id\":\"$comp\",\"track_id\":\"track-ov1\",\"clip_id\":\"clip-ov1\",\"target_track_id\":\"track-v2\",\"new_timeline_in\":${6 * E3_SEC + 500}}",
+                2 => "{\"type\":\"move_clip\",\"composition_id\":\"$comp\",\"track_id\":\"track-cap1\",\"clip_id\":\"clip-cap1\",\"target_track_id\":\"track-v2\",\"new_timeline_in\":${6 * E3_SEC + 500}}",
+                _ => "{\"type\":\"move_clip\",\"composition_id\":\"$comp\",\"track_id\":\"track-v1\",\"clip_id\":\"clip-a\",\"target_track_id\":\"track-cap2\",\"new_timeline_in\":0}",
+            }
+        },
+        7 => {
+            // Doc.Time.Overflow: new_timeline_in near i64::MAX so start + duration overflows.
+            "{\"type\":\"move_clip\",\"composition_id\":\"$comp\",\"track_id\":\"track-v1\",\"clip_id\":\"clip-a\",\"new_timeline_in\":9223372036854775800}"
+        },
+        8 => {
+            // Missing target track or clip -> NotFound.
+            if r.below(2) == 0 {
+                "{\"type\":\"move_clip\",\"composition_id\":\"$comp\",\"track_id\":\"track-v1\",\"clip_id\":\"clip-a\",\"target_track_id\":\"track-missing\",\"new_timeline_in\":0}"
+            } else {
+                "{\"type\":\"move_clip\",\"composition_id\":\"$comp\",\"track_id\":\"track-v1\",\"clip_id\":\"clip-missing\",\"new_timeline_in\":0}"
+            }
+        },
+        _ => "{\"type\":\"move_clip\",\"composition_id\":\"$comp\",\"track_id\":\"track-v1\",\"clip_id\":\"clip-b\",\"target_track_id\":\"track-v1\",\"new_timeline_in\":${4 * E3_SEC}}",
+    }
+}
+
+priv fn make_e3_ripple_delete(mut r: std.rand.Rng) -> str {
+    let comp = if r.below(12) == 0 {
+        pick(mut r, ["comp-static", "comp-missing"])
+    } else {
+        "comp-main"
+    }
+    match r.below(9) {
+        0 => {
+            // RippleDelete Clip on video/overlay/caption track.
+            match r.below(4) {
+                0 => "{\"type\":\"ripple_delete\",\"composition_id\":\"$comp\",\"target\":{\"mode\":\"clip\",\"track_id\":\"track-v1\",\"clip_id\":\"clip-a\"}}",
+                1 => "{\"type\":\"ripple_delete\",\"composition_id\":\"$comp\",\"target\":{\"mode\":\"clip\",\"track_id\":\"track-ov1\",\"clip_id\":\"clip-ov1\"}}",
+                2 => "{\"type\":\"ripple_delete\",\"composition_id\":\"$comp\",\"target\":{\"mode\":\"clip\",\"track_id\":\"track-cap1\",\"clip_id\":\"clip-cap1\"}}",
+                _ => "{\"type\":\"ripple_delete\",\"composition_id\":\"$comp\",\"target\":{\"mode\":\"clip\",\"track_id\":\"track-v1\",\"clip_id\":\"clip-missing\"}}",
+            }
+        },
+        1 | 2 => {
+            // All-track Range [1s, 2s) or [1s, 3s): straddles clip-long, removes ts-cov1 & ts-cov2, trims ts-trim, shifts ts-down, ripples audio!
+            let (st, en) = if r.below(2) == 0 { (E3_SEC, 2 * E3_SEC) } else { (E3_SEC, 3 * E3_SEC) }
+            "{\"type\":\"ripple_delete\",\"composition_id\":\"$comp\",\"target\":{\"mode\":\"range\",\"range\":{\"start\":$st,\"end\":$en}}}"
+        },
+        3 => {
+            // All-track Range [0, 6s): removes ALL timed shapes (tests map key deletion!).
+            "{\"type\":\"ripple_delete\",\"composition_id\":\"$comp\",\"target\":{\"mode\":\"range\",\"range\":{\"start\":0,\"end\":${6 * E3_SEC}}}}"
+        },
+        4 => {
+            // Single-track Range straddling clip-a on track-v1 (triggers clip-a-r -> clip-a-r2 collision!)
+            "{\"type\":\"ripple_delete\",\"composition_id\":\"$comp\",\"target\":{\"mode\":\"range\",\"track_id\":\"track-v1\",\"range\":{\"start\":$E3_HALF,\"end\":$E3_SEC}}}"
+        },
+        5 => {
+            // Single-track Range on track-ov1 (left-edge + right-edge partial overlap).
+            "{\"type\":\"ripple_delete\",\"composition_id\":\"$comp\",\"target\":{\"mode\":\"range\",\"track_id\":\"track-ov1\",\"range\":{\"start\":${2 * E3_SEC},\"end\":${4 * E3_SEC}}}}"
+        },
+        6 => {
+            // Misaligned rational ripple on clip-slow / ac-slow (6s + 50 .. 6s + 100, not divisible by 3 -> InvalidTimelineEdit!).
+            let st = 6 * E3_SEC + 50
+            let en = 6 * E3_SEC + 100
+            let tid_part = if r.below(2) == 0 { "" } else { "\"track_id\":\"track-v2\"," }
+            "{\"type\":\"ripple_delete\",\"composition_id\":\"$comp\",\"target\":{\"mode\":\"range\",$tid_part\"range\":{\"start\":$st,\"end\":$en}}}"
+        },
+        7 => {
+            // Aligned rational ripple on clip-slow (6s + 30 .. 6s + 90 -> valid!).
+            let st = 6 * E3_SEC + 30
+            let en = 6 * E3_SEC + 90
+            "{\"type\":\"ripple_delete\",\"composition_id\":\"$comp\",\"target\":{\"mode\":\"range\",\"track_id\":\"track-v2\",\"range\":{\"start\":$st,\"end\":$en}}}"
+        },
+        _ => {
+            // Out-of-bounds range past timeline duration (8s + 1) -> InvalidTimelineEdit.
+            "{\"type\":\"ripple_delete\",\"composition_id\":\"$comp\",\"target\":{\"mode\":\"range\",\"range\":{\"start\":${7 * E3_SEC},\"end\":${8 * E3_SEC + 1}}}}"
+        },
+    }
+}
+
+priv fn make_e3_add_clip(mut r: std.rand.Rng, id: u64) -> str {
+    let comp = if r.below(10) == 0 {
+        pick(mut r, ["comp-static", "comp-missing"])
+    } else {
+        "comp-main"
+    }
+    match r.below(8) {
+        0 => {
+            // Valid video clip in free gap [4s, 5s) on track-v1 or [7s, 8s).
+            let st = if r.below(2) == 0 { 4 * E3_SEC } else { 7 * E3_SEC }
+            "{\"type\":\"add_clip\",\"composition_id\":\"$comp\",\"track_id\":\"track-v1\",\"clip\":{\"id\":\"add-v-$id\",\"name\":\"Added V\",\"media_id\":\"m-v1\",\"timeline_in\":$st,\"duration\":$E3_SEC,\"source_in\":0,\"playback_rate\":{\"num\":1,\"den\":1},\"opacity\":0.8,\"transform\":$E3_TRANSFORM}}"
+        },
+        1 => {
+            // Valid overlay clip on track-ov2.
+            "{\"type\":\"add_clip\",\"composition_id\":\"$comp\",\"track_id\":\"track-ov2\",\"clip\":{\"id\":\"add-ov-$id\",\"name\":\"Added OV\",\"media_id\":\"m-img\",\"timeline_in\":$E3_SEC,\"duration\":$E3_SEC,\"source_in\":0,\"playback_rate\":{\"num\":1,\"den\":1},\"opacity\":1.0,\"transform\":$E3_TRANSFORM}}"
+        },
+        2 => {
+            // Valid caption clip on track-cap2.
+            "{\"type\":\"add_clip\",\"composition_id\":\"$comp\",\"track_id\":\"track-cap2\",\"clip\":{\"id\":\"add-cap-$id\",\"name\":\"Added Cap\",\"media_id\":\"tr-1\",\"timeline_in\":$E3_SEC,\"duration\":$E3_SEC,\"source_in\":0,\"playback_rate\":{\"num\":1,\"den\":1},\"opacity\":1.0,\"transform\":$E3_TRANSFORM}}"
+        },
+        3 => {
+            // 1-tick overlap on track-v1 -> ClipOverlap!
+            "{\"type\":\"add_clip\",\"composition_id\":\"$comp\",\"track_id\":\"track-v1\",\"clip\":{\"id\":\"add-ovl-$id\",\"name\":\"Overlap\",\"media_id\":\"m-v1\",\"timeline_in\":${4 * E3_SEC - 1},\"duration\":$E3_SEC,\"source_in\":0,\"playback_rate\":{\"num\":1,\"den\":1},\"opacity\":1.0,\"transform\":$E3_TRANSFORM}}"
+        },
+        4 => {
+            // Duplicate clip id (existing timeline clip or audio clip!) -> DuplicateId.
+            let dup = if r.below(2) == 0 { "clip-a" } else { "ac-up" }
+            "{\"type\":\"add_clip\",\"composition_id\":\"$comp\",\"track_id\":\"track-v1\",\"clip\":{\"id\":\"$dup\",\"name\":\"Dup\",\"media_id\":\"m-v1\",\"timeline_in\":${4 * E3_SEC},\"duration\":$E3_SEC,\"source_in\":0,\"playback_rate\":{\"num\":1,\"den\":1},\"opacity\":1.0,\"transform\":$E3_TRANSFORM}}"
+        },
+        5 => {
+            // Wrong media kind (image on video track) -> Doc.InvalidField.
+            "{\"type\":\"add_clip\",\"composition_id\":\"$comp\",\"track_id\":\"track-v1\",\"clip\":{\"id\":\"add-wk-$id\",\"name\":\"Wrong Kind\",\"media_id\":\"m-img\",\"timeline_in\":${4 * E3_SEC},\"duration\":$E3_SEC,\"source_in\":0,\"playback_rate\":{\"num\":1,\"den\":1},\"opacity\":1.0,\"transform\":$E3_TRANSFORM}}"
+        },
+        6 => {
+            // Missing media / transcript reference -> Doc.MissingReference.
+            let (tid, mid) = if r.below(2) == 0 { ("track-v1", "m-missing") } else { ("track-cap2", "tr-missing") }
+            "{\"type\":\"add_clip\",\"composition_id\":\"$comp\",\"track_id\":\"$tid\",\"clip\":{\"id\":\"add-mr-$id\",\"name\":\"Missing Ref\",\"media_id\":\"$mid\",\"timeline_in\":${4 * E3_SEC},\"duration\":$E3_SEC,\"source_in\":0,\"playback_rate\":{\"num\":1,\"den\":1},\"opacity\":1.0,\"transform\":$E3_TRANSFORM}}"
+        },
+        _ => {
+            // Past timeline end -> Doc.InvalidField.
+            "{\"type\":\"add_clip\",\"composition_id\":\"$comp\",\"track_id\":\"track-v1\",\"clip\":{\"id\":\"add-oob-$id\",\"name\":\"Past End\",\"media_id\":\"m-v1\",\"timeline_in\":${7 * E3_SEC + 1},\"duration\":$E3_SEC,\"source_in\":0,\"playback_rate\":{\"num\":1,\"den\":1},\"opacity\":1.0,\"transform\":$E3_TRANSFORM}}"
+        },
+    }
+}
+
+priv fn make_e3_update_clip(mut r: std.rand.Rng, id: u64) -> str {
+    let comp = if r.below(10) == 0 {
+        pick(mut r, ["comp-static", "comp-missing"])
+    } else {
+        "comp-main"
+    }
+    match r.below(7) {
+        0 => "{\"type\":\"update_clip\",\"composition_id\":\"$comp\",\"track_id\":\"track-v1\",\"clip_id\":\"clip-a\",\"name\":\"Updated $id\",\"opacity\":0.5}",
+        1 => "{\"type\":\"update_clip\",\"composition_id\":\"$comp\",\"track_id\":\"track-v1\",\"clip_id\":\"clip-a\",\"timeline_in\":0,\"duration\":$E3_SEC,\"source_in\":$E3_HALF}",
+        2 => "{\"type\":\"update_clip\",\"composition_id\":\"$comp\",\"track_id\":\"track-v1\",\"clip_id\":\"clip-a\",\"duration\":${2 * E3_SEC + 1}}",
+        3 => "{\"type\":\"update_clip\",\"composition_id\":\"$comp\",\"track_id\":\"track-v1\",\"clip_id\":\"clip-b\",\"source_in\":$E3_SEC,\"duration\":${2 * E3_SEC}}",
+        4 => "{\"type\":\"update_clip\",\"composition_id\":\"$comp\",\"track_id\":\"track-v1\",\"clip_id\":\"clip-a\",\"media_id\":\"m-missing\"}",
+        5 => "{\"type\":\"update_clip\",\"composition_id\":\"$comp\",\"track_id\":\"track-v1\",\"clip_id\":\"clip-missing\",\"name\":\"Nope\"}",
+        _ => "{\"type\":\"update_clip\",\"composition_id\":\"$comp\",\"track_id\":\"track-ov1\",\"clip_id\":\"clip-ov1\",\"opacity\":0.25,\"transform\":{\"x\":10.0,\"y\":20.0,\"scale_x\":2.0,\"scale_y\":2.0,\"rotation_deg\":45.0}}",
+    }
+}
+
+priv fn make_e3_remove_clip(mut r: std.rand.Rng) -> str {
+    let comp = if r.below(10) == 0 {
+        pick(mut r, ["comp-static", "comp-missing"])
+    } else {
+        "comp-main"
+    }
+    match r.below(4) {
+        0 => "{\"type\":\"remove_clip\",\"composition_id\":\"$comp\",\"track_id\":\"track-v1\",\"clip_id\":\"clip-b\"}",
+        1 => "{\"type\":\"remove_clip\",\"composition_id\":\"$comp\",\"track_id\":\"track-ov1\",\"clip_id\":\"clip-ov2\"}",
+        2 => "{\"type\":\"remove_clip\",\"composition_id\":\"$comp\",\"track_id\":\"track-cap1\",\"clip_id\":\"clip-cap2\"}",
+        _ => "{\"type\":\"remove_clip\",\"composition_id\":\"$comp\",\"track_id\":\"track-v1\",\"clip_id\":\"clip-missing\"}",
+    }
+}
+
+priv fn make_e3_caption_split_or_trim(mut r: std.rand.Rng, id: u64) -> str {
+    match r.below(4) {
+        0 => "{\"type\":\"split_clip\",\"composition_id\":\"comp-main\",\"track_id\":\"track-cap1\",\"clip_id\":\"clip-cap1\",\"split_at\":$E3_SEC,\"new_clip_id\":\"cap-split-$id\",\"new_clip_name\":\"Sub Right\"}",
+        1 => "{\"type\":\"trim_clip\",\"composition_id\":\"comp-main\",\"track_id\":\"track-cap1\",\"clip_id\":\"clip-cap1\",\"timeline_in\":0,\"duration\":$E3_SEC,\"source_in\":$E3_SEC}",
+        2 => {
+            // Caption trim exceeding transcript duration (tr-1 duration = 4s; source_in=3s + dur=2s = 5s > 4s -> SourceBoundsOutOfRange!)
+            "{\"type\":\"trim_clip\",\"composition_id\":\"comp-main\",\"track_id\":\"track-cap1\",\"clip_id\":\"clip-cap1\",\"timeline_in\":0,\"duration\":${2 * E3_SEC},\"source_in\":${3 * E3_SEC}}"
+        },
+        _ => {
+            // Bounded transcript caption trim within tr-2 (duration 2s -> succeeds!).
+            "{\"type\":\"trim_clip\",\"composition_id\":\"comp-main\",\"track_id\":\"track-cap1\",\"clip_id\":\"clip-cap2\",\"timeline_in\":${3 * E3_SEC},\"duration\":$E3_HALF,\"source_in\":$E3_SEC}"
+        },
+    }
+}
+
+priv fn make_e3_corrupt_or_overflow_case(mut r: std.rand.Rng) -> str {
+    let project = build_e3_project(mut r, false, false)
+    if r.below(4) == 0 {
+        // RevisionOverflow at u64::MAX
+        let tx = "{\"label\":\"Overflow rev\",\"commands\":[{\"type\":\"set_track_visibility\",\"composition_id\":\"comp-main\",\"track_id\":\"track-v1\",\"visible\":false}]}"
+        return "{\"project\":${std.json.encode(project)},\"revision\":18446744073709551615,\"steps\":[{\"commit\":${std.json.encode(tx)},\"at\":\"2026-01-01T00:00:01Z\"}]}"
+    }
+    // Divergent preloaded history entry -> CorruptHistory on undo/redo for E3 DiffOps!
+    let bad_op = match r.below(9) {
+        0 => "{\"op\":\"track_removed\",\"composition_id\":\"comp-main\",\"index\":0,\"track_id\":\"track-wrong\"}",
+        1 => "{\"op\":\"track_reordered\",\"composition_id\":\"comp-main\",\"track_id\":\"track-wrong\",\"from_index\":0,\"to_index\":1}",
+        2 => "{\"op\":\"track_visibility_changed\",\"composition_id\":\"comp-main\",\"track_id\":\"track-v1\",\"old_visible\":false,\"new_visible\":true}",
+        3 => "{\"op\":\"clip_moved\",\"composition_id\":\"comp-main\",\"from_track_id\":\"track-v1\",\"from_index\":0,\"to_track_id\":\"track-v2\",\"to_index\":0,\"clip_id\":\"clip-a\",\"old_timeline_in\":999,\"new_timeline_in\":0}",
+        4 => "{\"op\":\"clip_removed\",\"composition_id\":\"comp-main\",\"track_id\":\"track-v1\",\"index\":99,\"clip\":{\"id\":\"clip-a\",\"name\":\"Clip A\",\"media_id\":\"m-v1\",\"timeline_in\":0,\"duration\":$E3_SEC,\"source_in\":0,\"playback_rate\":{\"num\":1,\"den\":1},\"opacity\":1.0,\"transform\":$E3_TRANSFORM}}",
+        5 => "{\"op\":\"clip_updated\",\"composition_id\":\"comp-main\",\"track_id\":\"track-v1\",\"clip_id\":\"clip-a\",\"old_clip\":{\"id\":\"clip-a\",\"name\":\"Wrong Name\",\"media_id\":\"m-v1\",\"timeline_in\":0,\"duration\":${2 * E3_SEC},\"source_in\":0,\"playback_rate\":{\"num\":1,\"den\":1},\"opacity\":1.0,\"transform\":$E3_TRANSFORM},\"new_clip\":{\"id\":\"clip-a\",\"name\":\"New\",\"media_id\":\"m-v1\",\"timeline_in\":0,\"duration\":${2 * E3_SEC},\"source_in\":0,\"playback_rate\":{\"num\":1,\"den\":1},\"opacity\":1.0,\"transform\":$E3_TRANSFORM}}",
+        6 => "{\"op\":\"track_added\",\"composition_id\":\"comp-main\",\"index\":99,\"track\":{\"id\":\"t-oob\",\"name\":\"OOB\",\"kind\":\"video\",\"visible\":true,\"clips\":[]}}",
+        7 => "{\"op\":\"clip_added\",\"composition_id\":\"comp-main\",\"track_id\":\"track-v1\",\"index\":0,\"clip\":{\"id\":\"clip-a\",\"name\":\"Dup\",\"media_id\":\"m-v1\",\"timeline_in\":${4 * E3_SEC},\"duration\":$E3_SEC,\"source_in\":0,\"playback_rate\":{\"num\":1,\"den\":1},\"opacity\":1.0,\"transform\":$E3_TRANSFORM}}",
+        _ => "{\"op\":\"timeline_ripple_applied\",\"composition_id\":\"comp-main\",\"removed_range\":{\"start\":0,\"end\":$E3_SEC},\"track_transitions\":[{\"track_id\":\"track-v1\",\"old_clips\":[],\"new_clips\":[]}]}",
+    }
+    let entry = "{\"label\":\"Divergent E3\",\"forward_ops\":[$bad_op],\"inverse_ops\":[$bad_op],\"previous_updated_at\":\"2026-01-01T00:00:00Z\",\"next_updated_at\":\"2026-01-01T00:00:01Z\"}"
+    if r.below(2) == 0 {
+        "{\"project\":${std.json.encode(project)},\"revision\":1,\"undo\":[${std.json.encode(entry)}],\"steps\":[\"undo\"]}"
+    } else {
+        "{\"project\":${std.json.encode(project)},\"revision\":1,\"redo\":[${std.json.encode(entry)}],\"steps\":[\"redo\"]}"
+    }
+}

@@ -1,0 +1,529 @@
+// Frozen acceptance tests translated from
+// `crates/zonda-plugin/tests/acceptance_media_tool_generalized.rs`.
+namespace zonda.tools
+
+priv fn sample_subprocess_image_manifest(id: str, binary: str) -> MediaToolManifest {
+    let env: Map<str, str> = Map.new()
+    env.insert("PROVIDER_API_KEY", "$${secret:IMAGE_PROVIDER_KEY}")
+    env.insert("MODEL_DIR", "$${env:LOCAL_MODELS_DIR}")
+
+    MediaToolManifest {
+        schema_version: PLUGIN_MANIFEST_SCHEMA_VERSION,
+        id: id.clone(),
+        name: "Local Image Generator",
+        version: "1.0.0",
+        description: .Some("Declarative subprocess image generation tool"),
+        kind: .ImageGen,
+        binary: "",
+        args_template: [],
+        timeout_ms: DEFAULT_MEDIA_TOOL_TIMEOUT_MS,
+        max_output_bytes: DEFAULT_MEDIA_TOOL_MAX_OUTPUT_BYTES,
+        output_format: .BinaryArtifact,
+        default_model_path: .None,
+        backend: .Some(.Subprocess(SubprocessBackendConfig {
+            binary: binary.clone(),
+            args_template: ["--prompt", "{prompt}", "--out", "{output_path}"],
+            env,
+            timeout_ms: 60_000,
+            max_output_bytes: 8 * 1024 * 1024,
+            output_extension: .Some("png"),
+        })),
+    }
+}
+
+priv fn sample_http_async_manifest(id: str, submit_url: str, poll_url: str) -> MediaToolManifest {
+    let headers: Map<str, str> = Map.new()
+    headers.insert("Authorization", "Bearer $${secret:IMAGE_PROVIDER_KEY}")
+    headers.insert("X-Workspace-Org", "$${env:PROVIDER_ORG}")
+
+    MediaToolManifest {
+        schema_version: PLUGIN_MANIFEST_SCHEMA_VERSION,
+        id: id.clone(),
+        name: "BYOK Cloud Image Generator",
+        version: "1.0.0",
+        description: .Some("Declarative BYOK HTTPS submit+poll Media Tool"),
+        kind: .ImageGen,
+        binary: "",
+        args_template: [],
+        timeout_ms: DEFAULT_MEDIA_TOOL_TIMEOUT_MS,
+        max_output_bytes: DEFAULT_MEDIA_TOOL_MAX_OUTPUT_BYTES,
+        output_format: .BinaryArtifact,
+        default_model_path: .None,
+        backend: .Some(.HttpAsync(HttpAsyncBackendConfig {
+            submit: HttpSubmitSpec {
+                url: submit_url.clone(),
+                method: .Post,
+                headers: headers.clone(),
+                body_template: parse_json_val(
+                    "{\"height\":1024,\"prompt\":\"{prompt}\",\"width\":1024}",
+                ),
+                job_id_path: .Some("job_id"),
+            },
+            poll: .Some(HttpPollSpec {
+                url_template: poll_url.clone(),
+                method: .Get,
+                headers,
+                interval_ms: DEFAULT_HTTP_POLL_INTERVAL_MS,
+                max_attempts: DEFAULT_HTTP_MAX_POLL_ATTEMPTS,
+                status_path: "status",
+                progress_path: .Some("progress"),
+                succeeded_values: ["succeeded", "completed"],
+                failed_values: ["failed", "error"],
+                error_path: .Some("error"),
+            }),
+            result: HttpResultSpec {
+                result_url_path: .Some("output.url"),
+                result_base64_path: .None,
+                output_extension: "png",
+            },
+            timeout_ms: 120_000,
+            max_response_bytes: DEFAULT_HTTP_MAX_RESPONSE_BYTES,
+            max_download_bytes: DEFAULT_HTTP_MAX_DOWNLOAD_BYTES,
+        })),
+    }
+}
+
+test "legacy whisper manifest json without backend remains backward compatible" {
+    let legacy_json = "{
+        \"schema_version\": 1,
+        \"id\": \"zonda.tool.whisper\",
+        \"name\": \"Legacy Whisper\",
+        \"version\": \"1.0.0\",
+        \"description\": \"Pre-ADR-0005 Whisper manifest without backend field\",
+        \"kind\": \"transcribe\",
+        \"binary\": \"whisper-cli\",
+        \"args_template\": [\"-f\", \"{audio_path}\", \"-l\", \"{language_primary}\", \"-of\", \"{output_prefix}\"],
+        \"timeout_ms\": 300000,
+        \"max_output_bytes\": 4194304,
+        \"output_format\": \"whisper_json\",
+        \"default_model_path\": null
+    }"
+
+    let manifest = MediaToolManifest.from_json_str(legacy_json)?
+    assert manifest.id == "zonda.tool.whisper"
+    assert manifest.kind == .Transcribe
+    assert manifest.backend.is_none()
+    assert manifest.backend_kind() == .Subprocess
+
+    match manifest.effective_backend() {
+        .Subprocess(cfg) => {
+            assert cfg.binary == "whisper-cli"
+            assert cfg.timeout_ms == 300_000
+            assert cfg.max_output_bytes == 4_194_304
+            assert cfg.env.len() == 0
+        },
+        .HttpAsync(_) => assert false,
+    }
+
+    // Re-serialization must not emit a spurious `backend` field for legacy manifests.
+    let serialized = manifest.to_json_str()
+    assert !serialized.contains("\"backend\"")
+
+    // Also verify the bundled `BUILTIN_WHISPER_JSON` parses cleanly.
+    let bundled = MediaToolManifest.from_json_str(zonda.data.BUILTIN_WHISPER_JSON)?
+    assert bundled.id == "zonda.tool.whisper"
+    assert bundled.uses_output_file()
+}
+
+test "media tool kind and backend kind cover all ADR-0005 variants with snake_case serde" {
+    let kind_cases: Vec<(MediaToolKind, str)> = [
+        (.Transcribe, "transcribe"),
+        (.ImageGen, "image_gen"),
+        (.MatteSegment, "matte_segment"),
+        (.AudioSynth, "audio_synth"),
+        (.VideoGen, "video_gen"),
+        (.InpaintEdit, "inpaint_edit"),
+    ]
+    for pair in kind_cases {
+        let (kind, expected) = pair
+        assert kind.as_str() == expected
+        let decoded = MediaToolKind.from_str(expected)
+        assert decoded == .Some(kind)
+    }
+
+    let backend_cases: Vec<(MediaToolBackendKind, str)> = [
+        (.Subprocess, "subprocess"),
+        (.HttpAsync, "http_async"),
+    ]
+    for pair in backend_cases {
+        let (bk, expected) = pair
+        assert bk.as_str() == expected
+        let decoded = MediaToolBackendKind.from_str(expected)
+        assert decoded == .Some(bk)
+    }
+}
+
+test "subprocess backend validates env secret refs and rejects shells traversal and raw secrets" {
+    let valid = sample_subprocess_image_manifest("user.image.local", "flux-local-cli")
+    valid.validate()?
+    assert valid.backend_kind() == .Subprocess
+
+    let json_text = valid.to_json_pretty()?
+    let roundtripped = MediaToolManifest.from_json_str(json_text)?
+    assert roundtripped == valid
+
+    let forbidden_bins: Vec<str> = [
+        "sh",
+        "/bin/sh",
+        "bash",
+        "/usr/bin/bash",
+        "zsh",
+        "dash",
+        "fish",
+        "env",
+        "cmd",
+        "cmd.exe",
+        "powershell",
+        "powershell.exe",
+        "pwsh",
+        "../bin/flux-local-cli",
+        "flux-cli; rm -rf /",
+        "flux-cli && echo pwned",
+        "",
+        "   ",
+    ]
+    for forbidden_bin in forbidden_bins {
+        let bad = sample_subprocess_image_manifest("bad.shell", forbidden_bin)
+        let r = try bad.validate()
+        assert r.is_err()
+    }
+
+    let raw_envs: Vec<(str, str)> = [
+        ("OPENAI_API_KEY", "sk-live-1234567890abcdef1234567890"),
+        ("REPLICATE_API_TOKEN", "r8_raw_token_literal_value_12345"),
+        ("AUTHORIZATION", "Bearer raw-secret-token-value"),
+        ("PROVIDER_SECRET", "literal-secret-not-a-reference"),
+    ]
+    for pair in raw_envs {
+        let (env_key, raw_val) = pair
+        let bad = sample_subprocess_image_manifest("bad.raw_env", "flux-local-cli")
+        if bad.backend.clone() is .Some(.Subprocess(cfg)) {
+            cfg.env.insert(env_key.clone(), raw_val.clone())
+            bad.backend = .Some(.Subprocess(cfg))
+        }
+        let r = try bad.validate()
+        assert r.is_err()
+    }
+
+    let raw_in_args = sample_subprocess_image_manifest("bad.raw_arg", "flux-local-cli")
+    if raw_in_args.backend.clone() is .Some(.Subprocess(cfg)) {
+        cfg.args_template.push("--api-key=sk-live-1234567890abcdef1234567890")
+        raw_in_args.backend = .Some(.Subprocess(cfg))
+    }
+    let ra = try raw_in_args.validate()
+    assert ra.is_err()
+
+    let bad_refs: Vec<str> = [
+        "$${secret:}",
+        "$${env:}",
+        "$${secret:../escape}",
+        "$${secret:bad space}",
+        "$${env:BAD/NAME}",
+        "$${secret:unclosed",
+    ]
+    for bad_ref in bad_refs {
+        let bad = sample_subprocess_image_manifest("bad.ref", "flux-local-cli")
+        if bad.backend.clone() is .Some(.Subprocess(cfg)) {
+            cfg.env.insert("PROVIDER_API_KEY", bad_ref.clone())
+            bad.backend = .Some(.Subprocess(cfg))
+        }
+        let r = try bad.validate()
+        assert r.is_err()
+    }
+
+    let bad_timeout = sample_subprocess_image_manifest("bad.to", "flux-local-cli")
+    if bad_timeout.backend.clone() is .Some(.Subprocess(cfg)) {
+        cfg.timeout_ms = MAX_MEDIA_TOOL_TIMEOUT_MS + 1
+        bad_timeout.backend = .Some(.Subprocess(cfg))
+    }
+    assert (try bad_timeout.validate()).is_err()
+
+    let zero_bytes = sample_subprocess_image_manifest("bad.zero_out", "flux-local-cli")
+    if zero_bytes.backend.clone() is .Some(.Subprocess(cfg)) {
+        cfg.max_output_bytes = 0
+        zero_bytes.backend = .Some(.Subprocess(cfg))
+    }
+    assert (try zero_bytes.validate()).is_err()
+
+    let bad_exts: Vec<str> = ["", "../png", "png/sh", ".png", "png\0"]
+    for bad_ext in bad_exts {
+        let bad = sample_subprocess_image_manifest("bad.ext", "flux-local-cli")
+        if bad.backend.clone() is .Some(.Subprocess(cfg)) {
+            cfg.output_extension = .Some(bad_ext.clone())
+            bad.backend = .Some(.Subprocess(cfg))
+        }
+        assert (try bad.validate()).is_err()
+    }
+
+    assert MAX_MEDIA_TOOL_OUTPUT_BYTES >= DEFAULT_MEDIA_TOOL_MAX_OUTPUT_BYTES
+}
+
+test "http_async backend enforces https-only ssrf policy bounds and named secret refs" {
+    let valid = sample_http_async_manifest(
+        "user.cloud.image",
+        "https://api.provider.example/v1/images",
+        "https://api.provider.example/v1/jobs/{job_id}",
+    )
+    valid.validate()?
+    assert valid.backend_kind() == .HttpAsync
+
+    let rendered = valid.to_json_pretty()?
+    let parsed = MediaToolManifest.from_json_str(rendered)?
+    assert parsed == valid
+
+    // Single-shot base64 manifest (no poll endpoint).
+    let direct_b64 = valid.clone()
+    direct_b64.id = "user.cloud.image-b64"
+    if direct_b64.backend.clone() is .Some(.HttpAsync(cfg)) {
+        cfg.submit.job_id_path = .None
+        cfg.poll = .None
+        cfg.result.result_url_path = .None
+        cfg.result.result_base64_path = .Some("data.image_b64")
+        direct_b64.backend = .Some(.HttpAsync(cfg))
+    }
+    direct_b64.validate()?
+
+    let strict = HttpEndpointPolicy.strict()
+    assert !strict.allows_loopback_for_tests()
+
+    let blocked_urls: Vec<str> = [
+        "http://api.provider.example/v1/images",
+        "file:///etc/passwd",
+        "ftp://api.provider.example/out.png",
+        "javascript:alert(1)",
+        "https://user:pass@api.provider.example/v1/images",
+        "https://127.0.0.1/v1/images",
+        "https://127.0.0.1:8443/v1/images",
+        "http://127.0.0.1:8080/v1/images",
+        "https://localhost/v1/images",
+        "https://api.localhost/v1/images",
+        "https://[::1]/v1/images",
+        "https://0.0.0.0/v1/images",
+        "https://[::]/v1/images",
+        "https://10.0.0.1/v1/images",
+        "https://172.16.0.5/v1/images",
+        "https://192.168.1.10/v1/images",
+        "https://169.254.169.254/latest/meta-data/",
+        "https://100.64.0.1/v1/images",
+        "https://[fe80::1]/v1/images",
+        "https://[fc00::1]/v1/images",
+        "https://[::ffff:127.0.0.1]/v1/images",
+        "https://[::ffff:169.254.169.254]/latest/meta-data/",
+        "https://api.provider.example/v1\r\nX-Injected: 1",
+        "",
+    ]
+    for blocked_url in blocked_urls {
+        assert (try validate_http_endpoint_url(blocked_url, strict)).is_err()
+        let bad_submit = sample_http_async_manifest(
+            "bad.ssrf.submit",
+            blocked_url,
+            "https://api.provider.example/v1/jobs/{job_id}",
+        )
+        assert (try bad_submit.validate()).is_err()
+        let bad_poll = sample_http_async_manifest(
+            "bad.ssrf.poll",
+            "https://api.provider.example/v1/images",
+            blocked_url,
+        )
+        assert (try bad_poll.validate()).is_err()
+    }
+
+    let loopback_policy = HttpEndpointPolicy.allow_loopback_for_tests()
+    assert loopback_policy.allows_loopback_for_tests()
+
+    let allowed_loopbacks: Vec<str> = [
+        "http://127.0.0.1:43210/v1/generate",
+        "http://[::1]:43210/v1/generate",
+        "http://localhost:43210/v1/generate",
+        "https://127.0.0.1:43210/v1/generate",
+    ]
+    for url in allowed_loopbacks {
+        validate_http_endpoint_url(url, loopback_policy)?
+    }
+
+    let still_blocked: Vec<str> = [
+        "http://api.provider.example/v1/generate",
+        "https://169.254.169.254/latest/meta-data/",
+        "http://169.254.169.254/latest/meta-data/",
+        "https://10.0.0.1/v1/generate",
+        "https://172.16.0.1/v1/generate",
+        "https://192.168.1.1/v1/generate",
+        "https://0.0.0.0/v1/generate",
+        "https://[::ffff:169.254.169.254]/latest/meta-data/",
+    ]
+    for url in still_blocked {
+        assert (try validate_http_endpoint_url(url, loopback_policy)).is_err()
+    }
+
+    // Untrusted JSON cannot smuggle an `allow_loopback` field (`deny_unknown_fields`).
+    let smuggled = valid.to_json_str().replace(
+        "\"type\":\"http_async\"",
+        "\"type\":\"http_async\",\"allow_loopback\":true",
+    )
+    assert (try MediaToolManifest.from_json_str(smuggled)).is_err()
+
+    // Raw credentials in HTTP headers or body_template must be rejected.
+    let raw_headers: Vec<(str, str)> = [
+        ("Authorization", "Bearer sk-live-rawtoken1234567890"),
+        ("authorization", "Basic dXNlcjpwYXNz"),
+        ("X-Api-Key", "raw-api-key-literal-123456"),
+        ("Api-Key", "r8_raw_replicate_token_123456"),
+        ("X-Auth-Token", "literal-token-without-secret-ref"),
+    ]
+    for pair in raw_headers {
+        let (header_name, raw_value) = pair
+        let bad = valid.clone()
+        if bad.backend.clone() is .Some(.HttpAsync(cfg)) {
+            cfg.submit.headers.insert(header_name.clone(), raw_value.clone())
+            bad.backend = .Some(.HttpAsync(cfg))
+        }
+        assert (try bad.validate()).is_err()
+    }
+
+    let raw_body_secret = valid.clone()
+    if raw_body_secret.backend.clone() is .Some(.HttpAsync(cfg)) {
+        cfg.submit.body_template = parse_json_val(
+            "{\"api_key\":\"sk-live-rawtoken1234567890\",\"prompt\":\"{prompt}\"}",
+        )
+        raw_body_secret.backend = .Some(.HttpAsync(cfg))
+    }
+    assert (try raw_body_secret.validate()).is_err()
+
+    // Resource bounds.
+    let zero_polls = valid.clone()
+    if zero_polls.backend.clone() is .Some(.HttpAsync(cfg)) {
+        if cfg.poll.clone() is .Some(p) {
+            p.max_attempts = 0u32
+            cfg.poll = .Some(p)
+        }
+        zero_polls.backend = .Some(.HttpAsync(cfg))
+    }
+    assert (try zero_polls.validate()).is_err()
+
+    let excessive_polls = valid.clone()
+    if excessive_polls.backend.clone() is .Some(.HttpAsync(cfg)) {
+        if cfg.poll.clone() is .Some(p) {
+            p.max_attempts = MAX_HTTP_POLL_ATTEMPTS + 1u32
+            cfg.poll = .Some(p)
+        }
+        excessive_polls.backend = .Some(.HttpAsync(cfg))
+    }
+    assert (try excessive_polls.validate()).is_err()
+
+    let too_fast_poll = valid.clone()
+    if too_fast_poll.backend.clone() is .Some(.HttpAsync(cfg)) {
+        if cfg.poll.clone() is .Some(p) {
+            p.interval_ms = MIN_HTTP_POLL_INTERVAL_MS - 1
+            cfg.poll = .Some(p)
+        }
+        too_fast_poll.backend = .Some(.HttpAsync(cfg))
+    }
+    assert (try too_fast_poll.validate()).is_err()
+
+    let too_slow_poll = valid.clone()
+    if too_slow_poll.backend.clone() is .Some(.HttpAsync(cfg)) {
+        if cfg.poll.clone() is .Some(p) {
+            p.interval_ms = MAX_HTTP_POLL_INTERVAL_MS + 1
+            cfg.poll = .Some(p)
+        }
+        too_slow_poll.backend = .Some(.HttpAsync(cfg))
+    }
+    assert (try too_slow_poll.validate()).is_err()
+
+    let huge_resp = valid.clone()
+    if huge_resp.backend.clone() is .Some(.HttpAsync(cfg)) {
+        cfg.max_response_bytes = MAX_HTTP_RESPONSE_BYTES + 1
+        huge_resp.backend = .Some(.HttpAsync(cfg))
+    }
+    assert (try huge_resp.validate()).is_err()
+
+    let huge_dl = valid.clone()
+    if huge_dl.backend.clone() is .Some(.HttpAsync(cfg)) {
+        cfg.max_download_bytes = MAX_HTTP_DOWNLOAD_BYTES + 1
+        huge_dl.backend = .Some(.HttpAsync(cfg))
+    }
+    assert (try huge_dl.validate()).is_err()
+
+    let missing_extractor = valid.clone()
+    if missing_extractor.backend.clone() is .Some(.HttpAsync(cfg)) {
+        cfg.result.result_url_path = .None
+        cfg.result.result_base64_path = .None
+        missing_extractor.backend = .Some(.HttpAsync(cfg))
+    }
+    assert (try missing_extractor.validate()).is_err()
+
+    // Pre-decode manifest bounds still apply under `from_json_bytes_with_policy`.
+    let huge: Vec<u8> = Vec.with_capacity(DEFAULT_MAX_PLUGIN_MANIFEST_BYTES + 1)
+    for _ in 0..(DEFAULT_MAX_PLUGIN_MANIFEST_BYTES + 1) { huge.push(' ') }
+    let huge_res = try MediaToolManifest.from_json_bytes_with_policy(
+        huge,
+        PluginParseLimits.default(),
+        loopback_policy,
+    )
+    assert huge_res is .Err(.ManifestTooLarge { .. })
+
+    let deep_depth = DEFAULT_MAX_PLUGIN_MANIFEST_DEPTH + 4
+    let deep = "${repeat_str("[", deep_depth)}${repeat_str("]", deep_depth)}"
+    let deep_res = try MediaToolManifest.from_json_bytes_with_policy(
+        std.bytes.of_str(deep),
+        PluginParseLimits.default(),
+        loopback_policy,
+    )
+    assert deep_res is .Err(.NestingTooDeep { .. })
+}
+
+test "media provenance ext roundtrips and secret key name validation" {
+    let valid_keys: Vec<str> = ["OPENAI_API_KEY", "FAL_KEY", "provider-key_1", "_PRIVATE_1"]
+    for valid_key in valid_keys {
+        validate_secret_key_name(valid_key)?
+    }
+    let invalid_keys: Vec<str> = [
+        "",
+        "   ",
+        "../secret",
+        "key/sub",
+        "key with space",
+        "key:colon",
+        "key$$var",
+        "key\0nul",
+        repeat_str("A", 65),
+    ]
+    for invalid_key in invalid_keys {
+        assert (try validate_secret_key_name(invalid_key)).is_err()
+    }
+
+    assert MEDIA_PROVENANCE_EXT_NAMESPACE == "zonda.media_provenance"
+    let project = zonda.doc.Project.new("Provenance Test", "2026-12-20T00:00:00Z")?
+    assert read_media_provenance_ext(project)?.is_none()
+
+    let sanitized_params: Map<str, std.json.Value> = Map.new()
+    sanitized_params.insert("prompt", parse_json_val("\"editorial studio portrait\""))
+    sanitized_params.insert("seed", parse_json_val("42"))
+    sanitized_params.insert(MEDIA_PROVENANCE_SOURCE_ASSET_ID_KEY.clone(), parse_json_val("\"src-1\""))
+
+    let entry = MediaProvenanceEntry {
+        asset_id: "media-gen-1",
+        relative_path: "assets/gen-1.png",
+        tool_id: "user.cloud.image",
+        tool_kind: .ImageGen,
+        backend_kind: .HttpAsync,
+        created_at: "2026-12-20T00:01:00Z",
+        sanitized_params,
+        asset_sha256: repeat_str("a", 64),
+    }
+    assert entry.source_asset_id() == .Some("src-1")
+
+    let entries: Map<str, MediaProvenanceEntry> = Map.new()
+    entries.insert(entry.asset_id.clone(), entry.clone())
+    let ext_doc = MediaProvenanceExt {
+        schema_version: MEDIA_PROVENANCE_SCHEMA_VERSION,
+        entries,
+    }
+
+    project.ext.insert(MEDIA_PROVENANCE_EXT_NAMESPACE.clone(), ext_doc.to_json_str())
+    project.validate()?
+
+    let .Some(loaded) = read_media_provenance_ext(project)? else { assert false }
+    assert loaded == ext_doc
+    assert loaded.entries.lookup("media-gen-1") == .Some(entry)
+}

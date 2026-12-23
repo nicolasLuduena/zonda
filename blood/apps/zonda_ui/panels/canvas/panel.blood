@@ -24,6 +24,11 @@ pub struct RenderRequestKey {
 /// Private state owned by the Canvas panel.
 pub struct State {
     pub active_static: Option<ActiveStaticCanvas> = .None
+    pub base_static_scene: Option<zonda.doc.EvaluatedScene> = .None
+    pub manipulation: zonda.canvas_math.CanvasManipulationState = zonda.canvas_math.CanvasManipulationState.new()
+    pub pending_layer_preview: Option<PendingLayerPreview> = .None
+    pub viewport_rect: Option<[f32; 4]> = .None
+    pub viewport_site_metrics: Option<zonda.canvas_math.ViewportEffectSiteMetrics> = .None
     pub safe_zones_enabled: bool = false
     pub safe_zone_preset: Option<ResolvedSafeZonePreset> = .None
     pub zoom: f32 = 1.0
@@ -63,6 +68,9 @@ pub enum Msg {
     PanBy(f32, f32)
     ResetViewport
     ScrollSlideStrip { delta: f32, max_scroll: f32 }
+    ViewportDrag(ui.DragEvent)
+    ScaleHandleDrag { handle: zonda.canvas_math.ScaleHandle, ev: ui.DragEvent, slot_w: f32, slot_h: f32 }
+    CancelDrag
     Nothing
 }
 
@@ -145,6 +153,10 @@ pub fn State.active_guide_overlay(s: State) -> Option<GuideOverlayConfig> {
 /// Drops per-project cached canvas state when switching projects or closing a project.
 pub fn State.clear_for_project_switch(mut s: State) {
     s.active_static = .None
+    s.base_static_scene = .None
+    s.manipulation.clear_selection()
+    s.pending_layer_preview = .None
+    s.viewport_rect = .None
     s.safe_zone_preset = .None
     s.reset_viewport()
     s.slide_strip_scroll_x = 0.0
@@ -219,6 +231,9 @@ pub fn State.release_image(mut s: State, mut sh: ui.Window) needs { ui.WindowHos
 pub fn State.refresh_from_desk(mut s: State, desk: zonda_ui.Desk, mut out: zonda_ui.Out) {
     let .Some(m) = desk.mirror else {
         s.active_static = .None
+        s.base_static_scene = .None
+        s.manipulation.clear_selection()
+        s.pending_layer_preview = .None
         s.safe_zone_preset = .None
         s.skipped_effects.clear()
         return
@@ -253,13 +268,25 @@ pub fn State.refresh_from_desk(mut s: State, desk: zonda_ui.Desk, mut out: zonda
     if move evaluated is .Some(canvas) {
         let comp_id = canvas.composition_id.clone()
         let page_id = canvas.page_id.clone()
+        s.base_static_scene = .Some(canvas.scene.clone())
         s.active_static = .Some(move canvas)
+        if resolve_active_static_page(desk.mirror, s.active_static, selected_deliv) is .Some(active_page) {
+            s.manipulation.sync_with_page(active_page)
+        } else {
+            s.manipulation.clear_selection()
+        }
+        if s.manipulation.active_drag() is .Some(drag) {
+            s.apply_live_canvas_preview(drag.layer_id, drag.preview_transform)
+        }
         s.refresh_active_safe_zone_preset(desk)
         s.skipped_effects = skipped_effect_names_for_active(proj, comp_id, .Some(page_id))
         return
     }
 
     s.active_static = .None
+    s.base_static_scene = .None
+    s.manipulation.clear_selection()
+    s.pending_layer_preview = .None
     s.refresh_active_safe_zone_preset(desk)
     if desk.active_composition_id() is .Some(comp_id) {
         if proj.compositions.get_view(comp_id) is .Some(comp) {
@@ -353,6 +380,11 @@ pub fn on(mut s: State, msg: Msg, desk: zonda_ui.Desk, mut out: zonda_ui.Out, mu
                 s.slide_strip_scroll_x = std.f32.clamp(s.slide_strip_scroll_x + delta, 0.0, hi)
             }
         }
+        .ViewportDrag(ev) => s.handle_canvas_viewport_drag(ev, desk, mut out)
+        .ScaleHandleDrag { handle, ev, slot_w, slot_h } => {
+            s.handle_canvas_scale_handle_drag(handle, ev, slot_w, slot_h, desk, mut out)
+        }
+        .CancelDrag => s.cancel_active_drag()
         .Nothing => {}
     }
 }
@@ -373,6 +405,8 @@ priv fn trigger_select_page(mut s: State, page_id: str, desk: zonda_ui.Desk, mut
 
     s.pending_select_page_id = .None
     s.pending_fallback_reply = .None
+    s.manipulation.clear_selection()
+    s.pending_layer_preview = .None
     s.reset_viewport()
     out.ask(.SelectLayer(.None))
     out.ask(.SelectComposition { id: .Some(resolved.id.clone()), page_id: .Some(page_id.clone()) })
@@ -459,13 +493,18 @@ pub fn hear(mut s: State, event: zonda_ui.Event, desk: zonda_ui.Desk, mut out: z
             let prev_comp: Option<str> = if s.active_static is .Some(a) { .Some(a.composition_id.clone()) } else { .None }
             let prev_page: Option<str> = if s.active_static is .Some(a) { .Some(a.page_id.clone()) } else { .None }
             s.pending_fallback_reply = .None
+            s.pending_layer_preview = .None
             s.refresh_from_desk(desk, mut out)
             let next_comp: Option<str> = if s.active_static is .Some(a) { .Some(a.composition_id.clone()) } else { .None }
             let next_page: Option<str> = if s.active_static is .Some(a) { .Some(a.page_id.clone()) } else { .None }
             if prev_comp != next_comp {
+                s.manipulation.clear_selection()
+                out.ask(.SelectLayer(.None))
                 s.reset_viewport()
                 s.slide_strip_scroll_x = 0.0
             } else if prev_page != next_page {
+                s.manipulation.clear_selection()
+                out.ask(.SelectLayer(.None))
                 s.reset_viewport()
             }
             maybe_request_render_frame(mut s, desk, mut out, false, true)
@@ -475,19 +514,32 @@ pub fn hear(mut s: State, event: zonda_ui.Event, desk: zonda_ui.Desk, mut out: z
             maybe_request_render_frame(mut s, desk, mut out, false, true)
         }
         .Synced { .. } => {
+            s.pending_layer_preview = .None
+            let had_sel = s.manipulation.selected_layer_id.clone()
             s.refresh_from_desk(desk, mut out)
+            if had_sel is .Some(_) && s.manipulation.selected_layer_id is .None {
+                out.ask(.SelectLayer(.None))
+            }
             maybe_request_render_frame(mut s, desk, mut out, true, true)
         }
         .EventsMissed => {
+            s.pending_layer_preview = .None
             s.refresh_from_desk(desk, mut out)
             maybe_request_render_frame(mut s, desk, mut out, true, true)
         }
         .Disconnected => {
+            s.cancel_active_drag()
+            s.pending_layer_preview = .None
             s.render_in_flight = false
             s.in_flight_seq = .None
             s.pending_fallback_reply = .None
             s.tx_in_flight = false
             s.pending_select_page_id = .None
+        }
+        .OverlayChanged { now, .. } => {
+            if now is .Some(_) {
+                s.cancel_active_drag()
+            }
         }
         .Refused { tag, .. } => {
             if parse_render_frame_tag_seq(tag) is .Some(seq) {
@@ -498,6 +550,9 @@ pub fn hear(mut s: State, event: zonda_ui.Event, desk: zonda_ui.Desk, mut out: z
             } else if tag == TAG_ADD_PAGE || tag == TAG_REORDER_PAGE {
                 s.tx_in_flight = false
                 s.pending_select_page_id = .None
+            } else if tag == TAG_TRANSFORM_LAYER {
+                s.pending_layer_preview = .None
+                s.restore_committed_canvas_scene()
             }
         }
         .Answer { tag, result } => {
@@ -519,6 +574,11 @@ pub fn hear(mut s: State, event: zonda_ui.Event, desk: zonda_ui.Desk, mut out: z
                 s.tx_in_flight = false
                 if result is .Err(_) {
                     s.pending_select_page_id = .None
+                }
+            } else if tag == TAG_TRANSFORM_LAYER {
+                s.pending_layer_preview = .None
+                if result is .Err(_) {
+                    s.restore_committed_canvas_scene()
                 }
             }
         }

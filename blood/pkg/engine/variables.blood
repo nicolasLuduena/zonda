@@ -1,9 +1,247 @@
-// Command family stub for E6: variables and layer variable bindings.
+// E6: Variables and Layer variable bindings,
+// ported from `crates/zonda-engine/src/bus.rs` (`apply_command`).
 namespace zonda.engine
 
 pub fn apply_variables_command(
-    mut _project: zonda.doc.Project,
+    mut project: zonda.doc.Project,
     cmd: zonda.proto.Command,
 ) -> (zonda.proto.DiffOp, zonda.proto.DiffOp) fails { EngineError } {
-    fail .Unsupported { reason: "command `${cmd.tag_name()}` is not yet supported" }
+    match cmd {
+        .DefineVariable { variable } => apply_define_variable(mut project, variable)?,
+        .SetVariable { variable_id, value, ext } => apply_set_variable(mut project, variable_id, value, ext)?,
+        .BindLayerVariable { composition_id, page_id, layer_id, property, variable_id } => {
+            apply_bind_layer_variable(mut project, composition_id, page_id, layer_id, property, variable_id)?
+        },
+        .DeleteVariable { variable_id } => apply_delete_variable(mut project, variable_id)?,
+        other => fail .Unsupported { reason: "command `${other.tag_name()}` is not a variables command" },
+    }
+}
+
+priv fn apply_define_variable(
+    mut project: zonda.doc.Project,
+    variable: zonda.doc.Variable,
+) -> (zonda.proto.DiffOp, zonda.proto.DiffOp) fails { EngineError } {
+    try { variable.validate()? } catch { e => fail .Doc(e) }
+    if project.variables.contains(variable.id.raw) {
+        fail .DuplicateId { kind: "variable", id: variable.id.as_str() }
+    }
+    if project.variables.len() >= zonda.doc.MAX_VARIABLES {
+        fail .Doc(.InvalidField {
+            field: "variables",
+            reason: "project exceeds maximum allowed variable definitions",
+        })
+    }
+    project.variables.insert(variable.id.as_str(), variable.clone())
+    (
+        zonda.proto.DiffOp.VariableDefined { variable: variable.clone() },
+        zonda.proto.DiffOp.VariableRemoved { variable_id: variable.id.clone() },
+    )
+}
+
+/// Changes a Variable's value but never its type. `ext: .None` keeps the current metadata, while an
+/// empty map clears it.
+priv fn apply_set_variable(
+    mut project: zonda.doc.Project,
+    variable_id: zonda.doc.VariableId,
+    value: zonda.doc.VariableValue,
+    ext: Option<Map<str, str>>,
+) -> (zonda.proto.DiffOp, zonda.proto.DiffOp) fails { EngineError } {
+    try { value.validate()? } catch { e => fail .Doc(e) }
+    if ext is .Some(map) {
+        try {
+            zonda.doc.validate_ext_map(map, "variable.ext", zonda.doc.DEFAULT_MAX_JSON_DEPTH)?
+        } catch {
+            e => fail .Doc(e),
+        }
+    }
+    let .Some(existing) = project.variables.lookup(variable_id.raw) else {
+        fail .NotFound { kind: "variable", id: variable_id.as_str() }
+    }
+    let expected = existing.value_type()
+    let actual = value.value_type()
+    if actual != expected {
+        fail .VariableTypeMismatch { variable_id: variable_id.as_str(), expected, actual }
+    }
+    let old_value = existing.value.clone()
+    let old_ext = existing.ext.clone()
+    let new_ext = match ext {
+        .Some(updated) => updated.clone(),
+        .None => old_ext.clone(),
+    }
+    existing.value = value.clone()
+    existing.ext = new_ext.clone()
+    project.variables.insert(variable_id.as_str(), move existing)
+    (
+        zonda.proto.DiffOp.VariableUpdated {
+            variable_id: variable_id.clone(),
+            old_value: old_value.clone(),
+            new_value: value.clone(),
+            old_ext: old_ext.clone(),
+            new_ext: new_ext.clone(),
+        },
+        zonda.proto.DiffOp.VariableUpdated {
+            variable_id: variable_id.clone(),
+            old_value: value.clone(),
+            new_value: move old_value,
+            old_ext: move new_ext,
+            new_ext: move old_ext,
+        },
+    )
+}
+
+/// Finds a Layer on a static Composition's Page, with the errors of Rust's `find_page`.
+priv fn find_bindable_layer(
+    project: zonda.doc.Project,
+    composition_id: str,
+    page_id: str,
+    layer_id: str,
+) -> zonda.doc.Layer fails { EngineError } {
+    let .Some(comp) = project.compositions.get_view(composition_id) else {
+        fail .NotFound { kind: "composition", id: composition_id.clone() }
+    }
+    let pages = match comp.body {
+        .Static { pages } => pages,
+        .Timed { .. } => fail .Doc(.InvalidField {
+            field: "composition_id",
+            reason: "page commands require a static composition",
+        }),
+    }
+    for page in pages {
+        if page.id != page_id { continue }
+        for layer in page.layers {
+            if layer.id == layer_id { return layer.clone() }
+        }
+        fail .NotFound { kind: "layer", id: layer_id.clone() }
+    }
+    fail .NotFound { kind: "page", id: page_id.clone() }
+}
+
+priv fn apply_bind_layer_variable(
+    mut project: zonda.doc.Project,
+    composition_id: str,
+    page_id: str,
+    layer_id: str,
+    property: zonda.doc.LayerProperty,
+    variable_id: Option<zonda.doc.VariableId>,
+) -> (zonda.proto.DiffOp, zonda.proto.DiffOp) fails { EngineError } {
+    let layer = find_bindable_layer(project, composition_id, page_id, layer_id)?
+    if layer.locked {
+        fail .LayerLocked { layer_id: layer_id.clone() }
+    }
+    // Checked for an unbind too, so clearing a property the Layer can't have is an error.
+    try {
+        property.validate_target_layer_kind(layer.id, layer.content.target_kind())?
+    } catch {
+        e => fail .Doc(e),
+    }
+    if variable_id is .Some(target) {
+        let .Some(variable) = project.variables.lookup(target.raw) else {
+            fail .NotFound { kind: "variable", id: target.as_str() }
+        }
+        let expected = property.expected_type()
+        let actual = variable.value_type()
+        if actual != expected {
+            fail .VariableTypeMismatch { variable_id: target.as_str(), expected, actual }
+        }
+        try {
+            property.validate_for_layer(layer, variable.value, target)?
+        } catch {
+            e => fail .Doc(e),
+        }
+        // Rebinding a slot in place never needs room for another binding.
+        let is_new_slot = project.layer_binding(composition_id, page_id, layer_id, property).is_none()
+        if is_new_slot && project.variable_bindings.len() >= zonda.doc.MAX_VARIABLE_BINDINGS {
+            fail .Doc(.InvalidField {
+                field: "variable_bindings",
+                reason: "project exceeds maximum allowed variable bindings",
+            })
+        }
+    }
+    let old_variable_id = project.set_layer_binding(composition_id, page_id, layer_id, property, variable_id)
+    (
+        zonda.proto.DiffOp.LayerVariableBound {
+            composition_id: composition_id.clone(),
+            page_id: page_id.clone(),
+            layer_id: layer_id.clone(),
+            property,
+            old_variable_id: old_variable_id.clone(),
+            new_variable_id: variable_id.clone(),
+        },
+        zonda.proto.DiffOp.LayerVariableBound {
+            composition_id: composition_id.clone(),
+            page_id: page_id.clone(),
+            layer_id: layer_id.clone(),
+            property,
+            old_variable_id: variable_id.clone(),
+            new_variable_id: move old_variable_id,
+        },
+    )
+}
+
+/// Deletes a Variable and everything that refers to it. When something did, the inverse is the whole
+/// previous document, because `VariableDefined` alone would not bring the references back.
+priv fn apply_delete_variable(
+    mut project: zonda.doc.Project,
+    variable_id: zonda.doc.VariableId,
+) -> (zonda.proto.DiffOp, zonda.proto.DiffOp) fails { EngineError } {
+    let .Some(variable) = project.variables.lookup(variable_id.raw) else {
+        fail .NotFound { kind: "variable", id: variable_id.as_str() }
+    }
+    let forward = zonda.proto.DiffOp.VariableRemoved { variable_id: variable_id.clone() }
+    if !variable_is_referenced(project, variable_id) {
+        let _ = project.variables.remove(variable_id.raw)
+        return (move forward, zonda.proto.DiffOp.VariableDefined { variable: move variable })
+    }
+    let before = project.clone()
+    let _ = project.variables.remove(variable_id.raw)
+    prune_variable_references(mut project, variable_id)
+    (
+        move forward,
+        zonda.proto.DiffOp.DocumentReplaced {
+            previous: project.clone(),
+            next: move before,
+            previous_copy_docs: Map.new(),
+            next_copy_docs: Map.new(),
+        },
+    )
+}
+
+priv fn variable_is_referenced(project: zonda.doc.Project, variable_id: zonda.doc.VariableId) -> bool {
+    for binding in project.variable_bindings {
+        if binding.variable_id == variable_id { return true }
+    }
+    for comp_id in zonda.doc.sorted_keys(project.timed_shapes) {
+        let .Some(shapes) = project.timed_shapes.get_view(comp_id) else { continue }
+        for shape in shapes.view_of() {
+            if uses_variable(shape.fill_variable, variable_id) || uses_variable(shape.stroke_variable, variable_id) {
+                return true
+            }
+        }
+    }
+    false
+}
+
+/// Timed shapes keep the bare id.
+priv fn uses_variable(slot: Option<str>, variable_id: zonda.doc.VariableId) -> bool {
+    match slot {
+        .Some(bound) => bound == variable_id.raw,
+        .None => false,
+    }
+}
+
+/// Drops every Layer binding to `variable_id` and clears it from timed shape fills and strokes.
+pub fn prune_variable_references(mut project: zonda.doc.Project, variable_id: zonda.doc.VariableId) {
+    let kept: Vec<zonda.doc.LayerVariableBinding> = []
+    for binding in project.variable_bindings {
+        if binding.variable_id != variable_id { kept.push(binding.clone()) }
+    }
+    project.variable_bindings = move kept
+    for comp_id in zonda.doc.sorted_keys(project.timed_shapes) {
+        let .Some(shapes) = project.timed_shapes.lookup(comp_id) else { continue }
+        for i in 0..shapes.len() {
+            if uses_variable(shapes[i].fill_variable, variable_id) { shapes[i].fill_variable = .None }
+            if uses_variable(shapes[i].stroke_variable, variable_id) { shapes[i].stroke_variable = .None }
+        }
+        project.timed_shapes.insert(comp_id.clone(), move shapes)
+    }
 }

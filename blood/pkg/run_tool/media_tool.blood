@@ -1,0 +1,421 @@
+// Media-tool subprocess orchestration, symlink-checked temporary cache/output file guards,
+// and bounded output file reading, ported from `crates/zondad/src/media_tool.rs`.
+namespace zonda.run_tool
+
+const CACHE_DIR_NAME: str = "cache"
+const AUDIO_CACHE_DIR_NAME: str = "audio"
+const MAX_STEM_CHARS: u64 = 80
+
+/// Managed temporary extracted WAV path under `<project>/.zonda/cache/audio/`.
+/// Call `cleanup()` (e.g. via `defer`) to delete the WAV file and any `<path>.json` sidecar.
+@derive(Eq, Show)
+pub struct TempWavFile {
+    pub path: str
+}
+
+/// Removes the temporary WAV file and any defensive `<path>.json` sidecar if present.
+pub fn TempWavFile.cleanup(f: TempWavFile) needs { std.sys.Fs } {
+    let _ = remove_if_present(f.path)
+    let _ = remove_if_present("${f.path}.json")
+}
+
+/// Managed temporary output file prefix for tools using `{output_prefix}` or `{output_path}`.
+/// Call `cleanup()` (e.g. via `defer`) to remove `<prefix>.json`.
+@derive(Eq, Show)
+pub struct TempOutputFile {
+    pub prefix: str
+    pub json_path: str
+}
+
+/// Removes `<prefix>.json` if present.
+pub fn TempOutputFile.cleanup(f: TempOutputFile) needs { std.sys.Fs } {
+    let _ = remove_if_present(f.json_path)
+}
+
+priv fn remove_if_present(path: str) -> bool needs { std.sys.Fs } {
+    try {
+        std.sys.Fs.remove(path)?
+        true
+    } catch {
+        std.sys.IoError { .. } => false,
+    }
+}
+
+/// Sanitizes a filename stem to a bounded, single-segment safe string matching
+/// `crates/zondad/src/media_tool.rs::sanitize_single_segment_stem`.
+pub fn sanitize_single_segment_stem(raw: str) -> str {
+    let out: str = ""
+    let count: u64 = 0
+    for cp in raw.chars() {
+        if count >= MAX_STEM_CHARS { break }
+        if cp == '/' || cp == '\\' || cp == 0 || zonda.doc.is_control(cp) {
+            out.push("_")
+        } else {
+            let encoded = encode_char_utf8(cp)
+            out.push(encoded)
+        }
+        count += 1
+    }
+    let replaced = out.replace("..", "__")
+    if zonda.doc.is_blank(replaced) || replaced == "." {
+        "audio"
+    } else {
+        replaced
+    }
+}
+
+/// Ensures `child_name` exists as a non-symlink directory strictly inside `canonical_parent`.
+pub fn ensure_checked_subdir(
+    canonical_parent: str,
+    child_name: str,
+) -> str needs { std.sys.Fs } fails { RunToolError } {
+    let existing_opt = try {
+        zonda.doc.verify_existing_child_within_root(canonical_parent, child_name)?
+    } catch {
+        de => fail .Doc(de),
+    }
+    match existing_opt {
+        .Some(existing) => {
+            let st = try { std.sys.Fs.lstat(existing)? } catch { err => fail run_io_error(existing, err) }
+            if !(st.kind is .Dir) {
+                fail .NotADirectory { path: existing }
+            }
+            if !path_starts_with_dir(existing, canonical_parent) {
+                fail .PathTraversal { path: existing }
+            }
+            existing
+        },
+        .None => {
+            let dir = join_dir_child(canonical_parent, child_name)
+            try { std.sys.Fs.create_dir_mode(dir, 511u32)? } catch { err => fail run_io_error(dir, err) }
+            let canonical = try {
+                zonda.doc.canonicalize_existing(dir)?
+            } catch {
+                de => fail .Doc(de),
+            }
+            if !path_starts_with_dir(canonical, canonical_parent) {
+                fail .PathTraversal { path: canonical }
+            }
+            canonical
+        },
+    }
+}
+
+/// Allocates a validated, symlink-checked temporary WAV destination under
+/// `<project>/.zonda/cache/audio/` without mutating source media.
+pub fn allocate_temp_audio_wav_path(
+    canonical_project_dir: str,
+    source_path: str,
+) -> TempWavFile needs { std.sys.Fs, std.sys.Process, std.sys.Random, std.sys.Clock } fails { RunToolError } {
+    let internals = ensure_checked_subdir(canonical_project_dir, zonda.doc.INTERNALS_DIR_NAME)?
+    let cache_dir = ensure_checked_subdir(internals, CACHE_DIR_NAME)?
+    let audio_dir = ensure_checked_subdir(cache_dir, AUDIO_CACHE_DIR_NAME)?
+
+    let raw_stem = path_file_stem(source_path) ?? "audio"
+    let safe_stem = sanitize_single_segment_stem(raw_stem)
+    let pid = std.sys.Process.pid()
+    let now = std.sys.Clock.now()
+    let suffix = random_hex_u32()
+
+    let file_name = "extract-$pid-$now-$suffix-$safe_stem.wav"
+    let full_path = join_dir_child(audio_dir, file_name)
+    if zonda.doc.has_forbidden_path_bytes_or_parent_segment(full_path) {
+        fail .PathTraversal { path: full_path }
+    }
+    TempWavFile { path: move full_path }
+}
+
+/// Allocates a unique temporary output prefix alongside `audio_wav_path` (`out-<pid>-<now>-<hex>`).
+pub fn allocate_temp_output_prefix(
+    audio_wav_path: str,
+) -> TempOutputFile needs { std.sys.Process, std.sys.Random, std.sys.Clock } fails { RunToolError } {
+    let parent_dir = path_parent_dir(audio_wav_path)
+    let pid = std.sys.Process.pid()
+    let now = std.sys.Clock.now()
+    let suffix = random_hex_u32()
+
+    let prefix = join_dir_child(parent_dir, "out-$pid-$now-$suffix")
+    let json_path = "$prefix.json"
+    if zonda.doc.has_forbidden_path_bytes_or_parent_segment(prefix) {
+        fail .PathTraversal { path: prefix }
+    }
+    if zonda.doc.has_forbidden_path_bytes_or_parent_segment(json_path) {
+        fail .PathTraversal { path: json_path }
+    }
+    TempOutputFile { prefix: move prefix, json_path: move json_path }
+}
+
+/// Reads a regular, non-symlink output file up to `max_output_bytes`, rejecting symlinks,
+/// non-regular files (directories/FIFOs/devices), and files exceeding `max_output_bytes`.
+pub fn read_bounded_output_file(
+    path: str,
+    tool_id: str,
+    max_output_bytes: u64,
+) -> Vec<u8> needs { std.sys.Fs } fails { RunToolError } {
+    let sym_meta = try { std.sys.Fs.lstat(path)? } catch { err => fail run_io_error(path, err) }
+    if sym_meta.kind is .Symlink {
+        fail .PathTraversal { path: path.clone() }
+    }
+    if !(sym_meta.kind is .File) {
+        fail .NotAFile { path: path.clone() }
+    }
+    if sym_meta.len > max_output_bytes {
+        fail .OutputTooLarge { tool_id: tool_id.clone(), max_bytes: max_output_bytes }
+    }
+
+    let fd = try { std.sys.Fs.open(path, .Read)? } catch { err => fail run_io_error(path, err) }
+    defer std.sys.Fs.close_quiet(move fd)
+
+    // Re-check fstat on the open descriptor against TOCTOU replacement.
+    let fd_meta = try { std.sys.Fs.stat_fd(fd)? } catch { err => fail run_io_error(path, err) }
+    if !(fd_meta.kind is .File) {
+        fail .NotAFile { path: path.clone() }
+    }
+    if fd_meta.len > max_output_bytes {
+        fail .OutputTooLarge { tool_id: tool_id.clone(), max_bytes: max_output_bytes }
+    }
+
+    let cap = if fd_meta.len < max_output_bytes { fd_meta.len } else { max_output_bytes }
+    let buf = std.bytes.Bytes.with_capacity(cap)
+    let limit_plus_one = max_output_bytes.saturating_add(1)
+    let total: u64 = 0
+    while total < limit_plus_one {
+        let got = try {
+            std.sys.Fs.read_some_max(fd, mut buf, limit_plus_one - total)?
+        } catch {
+            err => fail run_io_error(path, err),
+        }
+        if got == 0 { break }
+        total += got
+    }
+    let bytes = std.bytes.Bytes.into_vec(move buf)
+    if bytes.len() > max_output_bytes {
+        fail .OutputTooLarge { tool_id: tool_id.clone(), max_bytes: max_output_bytes }
+    }
+    bytes
+}
+
+/// Executes a declarative `zonda.tools.MediaToolManifest` subprocess directly via OS argv
+/// without a secret store.
+pub fn run_media_tool_subprocess(
+    tool: zonda.tools.MediaToolManifest,
+    audio_wav_path: str,
+    language: str,
+    model_path: Option<str>,
+) -> Vec<u8> needs { std.sys.Process, std.sys.Fs, std.sys.Clock, std.sys.Env, std.sys.Random } fails { RunToolError } {
+    run_media_tool_subprocess_with_secrets(tool, audio_wav_path, language, model_path, .None)?
+}
+
+/// Executes a declarative `zonda.tools.MediaToolManifest` subprocess directly via OS argv
+/// (NEVER via a shell), snapshotting host env BEFORE spawning, validating the full manifest
+/// (including credential-leak rejection), resolving `${secret:...}`/`${env:...}` templates
+/// in `backend.env`, redacting secrets from error stderr, and cleaning up temporary output files.
+pub fn run_media_tool_subprocess_with_secrets(
+    tool: zonda.tools.MediaToolManifest,
+    audio_wav_path: str,
+    language: str,
+    model_path: Option<str>,
+    secret_store: Option<zonda.secrets.UserSecretStore>,
+) -> Vec<u8> needs { std.sys.Process, std.sys.Fs, std.sys.Clock, std.sys.Env, std.sys.Random } fails { RunToolError } {
+    let host_env = snapshot_host_env()
+    run_media_tool_subprocess_with_env(
+        tool,
+        audio_wav_path,
+        language,
+        model_path,
+        secret_store,
+        host_env,
+    )?
+}
+
+/// Executes a declarative `zonda.tools.MediaToolManifest` subprocess using a pre-captured
+/// `host_env` snapshot (`snapshot_host_env()`). Requires only shareable services so it can be
+/// called directly inside structured `fork { ... }` tasks.
+pub fn run_media_tool_subprocess_with_env(
+    tool: zonda.tools.MediaToolManifest,
+    audio_wav_path: str,
+    language: str,
+    model_path: Option<str>,
+    secret_store: Option<zonda.secrets.UserSecretStore>,
+    host_env: Map<str, str>,
+) -> Vec<u8> needs { std.sys.Process, std.sys.Fs, std.sys.Clock, std.sys.Random } fails { RunToolError } {
+    let sub_cfg = match tool.effective_backend() {
+        .Subprocess(cfg) => cfg,
+        .HttpAsync(_) => {
+            fail .InvalidRequest {
+                reason: "synchronous transcription requires a Subprocess Media Tool; use start_media_job for HttpAsync backends",
+            }
+        },
+    }
+
+    let uses_file = tool.uses_output_file()
+    let output_guard: Option<TempOutputFile> = if uses_file {
+        .Some(allocate_temp_output_prefix(audio_wav_path)?)
+    } else {
+        .None
+    }
+    defer {
+        if output_guard is .Some(g) { g.cleanup() }
+    }
+
+    let output_prefix_opt: Option<str> = match output_guard {
+        .Some(g) => .Some(g.prefix.clone()),
+        .None => .None,
+    }
+    // `render_argv_with_output` validates the full `zonda.tools.MediaToolManifest`, including
+    // credential checks on `backend.env` and `backend.args_template`, before spawning.
+    let argv = try {
+        tool.render_argv_with_output(audio_wav_path, language, model_path, output_prefix_opt)?
+    } catch {
+        te => fail .Tool(te),
+    }
+
+    let resolved_env: Map<str, str> = Map.new()
+    let redactions: Vec<str> = []
+    if !sub_cfg.env.is_empty() {
+        let store = match secret_store {
+            .Some(s) => s.clone(),
+            .None => zonda.secrets.UserSecretStore.new(),
+        }
+        let env_keys = zonda.doc.sorted_keys(sub_cfg.env)
+        for k in env_keys {
+            let .Some(raw_val) = sub_cfg.env.get_view(k) else { continue }
+            let (resolved, secrets) = try {
+                store.resolve_template_tracking(raw_val, |name: str| -> Option<str> {
+                    match host_env.get_view(name) {
+                        .Some(v) => .Some(v.to_owned()),
+                        .None => .None,
+                    }
+                })?
+            } catch {
+                se => fail .Secret(se),
+            }
+            for s in secrets {
+                if !redactions.contains(s) {
+                    redactions.push(s.clone())
+                }
+            }
+            resolved_env.insert(k.clone(), move resolved)
+        }
+    }
+
+    let out = run_bounded_subprocess(BoundedSubprocessRequest {
+        tool_id: tool.id.clone(),
+        program: sub_cfg.binary.clone(),
+        args: move argv,
+        cwd: "",
+        env_policy: .InheritSanitized(host_env.clone()),
+        env_overrides: move resolved_env,
+        redactions: move redactions,
+        timeout_ms: sub_cfg.timeout_ms,
+        max_output_bytes: sub_cfg.max_output_bytes,
+        drain_stdout_only: uses_file,
+    })?
+
+    if output_guard is .Some(g) {
+        return read_bounded_output_file(g.json_path, tool.id, sub_cfg.max_output_bytes)?
+    }
+    out.stdout
+}
+
+priv fn random_hex_u32() -> str needs { std.sys.Random, std.sys.Clock } {
+    let raw = try std.sys.Random.bytes(4)
+    let bytes: Vec<u8> = match move raw {
+        .Ok(b) if b.len() >= 4 => move b,
+        _ => {
+            let t = std.sys.Clock.now()
+            [
+                (t & 0xFF).to_u8(),
+                ((t >> 8) & 0xFF).to_u8(),
+                ((t >> 16) & 0xFF).to_u8(),
+                ((t >> 24) & 0xFF).to_u8(),
+            ]
+        },
+    }
+    let hex_chars = "0123456789abcdef"
+    let out = std.bytes.Bytes.with_capacity(8)
+    for i in 0..4u64 {
+        let b = bytes[i]
+        out.push_byte(hex_chars.byte((b >> 4).to_u64()))
+        out.push_byte(hex_chars.byte((b & 0x0F).to_u64()))
+    }
+    std.text.from_utf8_lossy(out.view_of())
+}
+
+priv fn join_dir_child(dir: str, child: str) -> str {
+    if dir == "" || dir == "." {
+        child.clone()
+    } else if dir.ends_with("/") {
+        "$dir$child"
+    } else {
+        "$dir/$child"
+    }
+}
+
+priv fn path_parent_dir(path: str) -> str {
+    let end = path.len()
+    while end > 1 && path.byte(end - 1) == '/' { end -= 1 }
+    let slash = end
+    while slash > 0 && path.byte(slash - 1) != '/' { slash -= 1 }
+    if slash == 0 {
+        "."
+    } else if slash == 1 {
+        "/"
+    } else {
+        "${path[..slash - 1]}"
+    }
+}
+
+priv fn path_file_stem(path: str) -> Option<str> {
+    let end = path.len()
+    while end > 0 && path.byte(end - 1) == '/' { end -= 1 }
+    if end == 0 { return .None }
+    let start = end
+    while start > 0 && path.byte(start - 1) != '/' { start -= 1 }
+    let name = "${path[start..end]}"
+    if name == "." || name == ".." { return .None }
+    let dot = name.len()
+    let i = name.len()
+    while i > 1 {
+        i -= 1
+        if name.byte(i) == '.' {
+            dot = i
+            break
+        }
+    }
+    .Some("${name[..dot]}")
+}
+
+priv fn path_starts_with_dir(path: str, root: str) -> bool {
+    if root == "" { return false }
+    let end = root.len()
+    while end > 1 && root.byte(end - 1) == '/' { end -= 1 }
+    let normalized = "${root[..end]}"
+    if normalized == "/" {
+        path.starts_with("/")
+    } else if path == normalized {
+        true
+    } else {
+        path.starts_with("$normalized/")
+    }
+}
+
+priv fn encode_char_utf8(cp: u32) -> str {
+    let b = std.bytes.Bytes.with_capacity(4)
+    if cp < 0x80 {
+        b.push_byte(cp.to_u8())
+    } else if cp < 0x800 {
+        b.push_byte((0xC0 | (cp >> 6)).to_u8())
+        b.push_byte((0x80 | (cp & 0x3F)).to_u8())
+    } else if cp < 0x10000 {
+        b.push_byte((0xE0 | (cp >> 12)).to_u8())
+        b.push_byte((0x80 | ((cp >> 6) & 0x3F)).to_u8())
+        b.push_byte((0x80 | (cp & 0x3F)).to_u8())
+    } else {
+        b.push_byte((0xF0 | (cp >> 18)).to_u8())
+        b.push_byte((0x80 | ((cp >> 12) & 0x3F)).to_u8())
+        b.push_byte((0x80 | ((cp >> 6) & 0x3F)).to_u8())
+        b.push_byte((0x80 | (cp & 0x3F)).to_u8())
+    }
+    std.text.from_utf8_lossy(b.view_of())
+}
