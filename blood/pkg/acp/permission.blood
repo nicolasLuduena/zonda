@@ -94,8 +94,9 @@ pub fn PermissionDecision.to_rpc_result(d: PermissionDecision) -> str {
     }
 }
 
-/// Decodes a `PermissionDecision` from untrusted JSON bytes, matching Rust's UTF-8 validation and
-/// `serde_json` error classification (`InvalidUtf8` / `MalformedJson`).
+/// Decodes a `PermissionDecision` from untrusted JSON bytes, matching Rust's UTF-8 validation,
+/// `serde` internally-tagged enum (both object and sequence forms), and `serde_json` streaming
+/// error classification (`InvalidUtf8` / `MalformedJson`).
 pub fn PermissionDecision.from_json_bytes(bytes: [u8]) -> PermissionDecision fails { AcpError } {
     let text = try {
         std.text.from_utf8_slice(bytes)?
@@ -108,107 +109,55 @@ pub fn PermissionDecision.from_json_bytes(bytes: [u8]) -> PermissionDecision fai
             }
         },
     }
-    // Internally-tagged serde enums parse the entire JSON value first (so syntax/EOF errors
-    // anywhere in the value take precedence over data errors like unknown fields).
-    let parsed = try std.json.Value.parse(text)
-    let value = match parsed {
-        .Ok(v) => v,
-        .Err(bad) => fail AcpError.MalformedJson {
-            class: classify_json_error(text, bad),
-            reason: bad.format(),
-        },
-    }
-    // Check that all numbers inside the value fit f64 and no lone UTF-16 surrogates appear
-    // (serde_json reports both as Category::Syntax).
-    if has_out_of_range_number(value) {
-        fail AcpError.MalformedJson {
-            class: "json Syntax",
-            reason: "number out of range",
-        }
-    }
-    if has_unpaired_surrogate(text) {
-        fail AcpError.MalformedJson {
-            class: "json Syntax",
-            reason: "lone surrogate in hex escape",
-        }
-    }
-    // Match serde's internally-tagged enum decoding: `#[serde(tag = "outcome", deny_unknown_fields)]`
-    // takes the first `outcome` tag, checks `deny_unknown_fields` on the struct variant `Selected`,
-    // and (a serde quirk on internally-tagged unit variants) ignores extra fields on `Cancelled`.
-    let .Object { keys, values } = value else {
-        fail AcpError.MalformedJson { class: "json Data", reason: "expected object for PermissionDecision" }
-    }
-    let tag_idx: Option<u64> = .None
-    let tag_str: Option<str> = .None
-    for i in 0..keys.len() {
-        if keys.get(i) == "outcome" {
-            if tag_idx.is_some() {
-                fail AcpError.MalformedJson { class: "json Data", reason: "duplicate field `outcome`" }
-            }
-            let .Some(s) = values.get(i).as_str() else {
-                fail AcpError.MalformedJson { class: "json Data", reason: "expected string for `outcome`" }
-            }
-            tag_idx = .Some(i)
-            tag_str = .Some(s)
-        }
-    }
-    let .Some(tag_pos) = tag_idx else {
-        fail AcpError.MalformedJson { class: "json Data", reason: "missing tag `outcome`" }
-    }
-    let .Some(tag) = tag_str else {
-        fail AcpError.MalformedJson { class: "json Data", reason: "missing tag `outcome`" }
-    }
-    match tag {
-        "cancelled" => .Cancelled,
-        "selected" => {
-            let option_id: Option<str> = .None
-            for i in 0..keys.len() {
-                if i == tag_pos { continue }
-                let k = keys.get(i)
-                if k == "option_id" {
-                    if option_id.is_some() {
-                        fail AcpError.MalformedJson { class: "json Data", reason: "duplicate field `option_id`" }
+    let parsed = parse_tagged_enum(text, "outcome", ["selected", "cancelled"])?
+    let decision = match parsed.content {
+        .Map { tag, entries } => match tag {
+            // Rust `#[serde(tag = "outcome", deny_unknown_fields)]` ignores extra fields on
+            // internally-tagged unit variants in map form.
+            "cancelled" => PermissionDecision.Cancelled,
+            "selected" => {
+                let option_id: Option<str> = .None
+                for entry in entries {
+                    if entry.key == "option_id" {
+                        if option_id.is_some() {
+                            fail json_data("duplicate field `option_id`")
+                        }
+                        let .Some(s) = entry.value.as_str() else {
+                            fail json_data("expected string for `option_id`")
+                        }
+                        option_id = .Some(s)
+                    } else {
+                        fail json_data("unknown field `${entry.key}`")
                     }
-                    let .Some(s) = values.get(i).as_str() else {
-                        fail AcpError.MalformedJson { class: "json Data", reason: "expected string for `option_id`" }
-                    }
-                    option_id = .Some(s)
-                } else {
-                    fail AcpError.MalformedJson { class: "json Data", reason: "unknown field `$k`" }
                 }
-            }
-            let .Some(id) = option_id else {
-                fail AcpError.MalformedJson { class: "json Data", reason: "missing field `option_id`" }
-            }
-            .Selected { option_id: id }
+                let .Some(id) = option_id else {
+                    fail json_data("missing field `option_id`")
+                }
+                PermissionDecision.Selected { option_id: id }
+            },
+            _ => fail json_data("unknown variant `$tag`"),
         },
-        _ => fail AcpError.MalformedJson { class: "json Data", reason: "unknown variant `$tag`" },
+        .Seq { tag, items } => match tag {
+            "cancelled" => {
+                if !items.is_empty() {
+                    fail json_data("invalid length ${items.len()}, expected 0 elements in sequence")
+                }
+                PermissionDecision.Cancelled
+            },
+            "selected" => {
+                if items.len() != 1 {
+                    fail json_data("invalid length ${items.len()}, expected 1 element in sequence")
+                }
+                let .Some(id) = items[0].as_str() else {
+                    fail json_data("expected string for `option_id`")
+                }
+                PermissionDecision.Selected { option_id: id }
+            },
+            _ => fail json_data("unknown variant `$tag`"),
+        },
     }
-}
-
-priv fn has_out_of_range_number(v: std.json.Value) -> bool {
-    match v {
-        .Number { value } => {
-            let f = try std.num.parse_f64(value.text)
-            match f {
-                .Ok(n) => !n.is_finite(),
-                .Err(_) => true,
-            }
-        },
-        .List { items } => {
-            for i in 0..items.len() {
-                if has_out_of_range_number(items.get(i)) { return true }
-            }
-            false
-        },
-        .Object { values, .. } => {
-            for i in 0..values.len() {
-                if has_out_of_range_number(values.get(i)) { return true }
-            }
-            false
-        },
-        _ => false,
-    }
+    check_trailing_json(text, parsed.end_pos)?
+    decision
 }
 
 /// One item of a prompt turn's stream: something the agent did, or something it asks.

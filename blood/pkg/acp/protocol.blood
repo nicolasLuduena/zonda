@@ -164,137 +164,283 @@ pub fn AgentEvent.encode_json(ev: AgentEvent) -> str {
 }
 
 pub fn AgentEvent.decode_json(text: str) -> AgentEvent fails { AcpError } {
-    let parsed = try std.json.Value.parse(text)
-    let v = match parsed {
-        .Ok(val) => val,
-        .Err(bad) => fail AcpError.MalformedJson {
-            class: classify_json_error(text, bad),
-            reason: bad.format(),
+    let parsed = parse_tagged_enum(
+        text,
+        "event",
+        [
+            "message_chunk",
+            "thought_chunk",
+            "tool_call",
+            "tool_call_update",
+            "config_options_updated",
+            "current_mode_updated",
+            "turn_completed",
+            "turn_failed",
+        ],
+    )?
+    let event = match parsed.content {
+        .Map { tag, entries } => match tag {
+            "message_chunk" => AgentEvent.MessageChunk {
+                text: decode_single_str_entry(entries, "text")?,
+            },
+            "thought_chunk" => AgentEvent.ThoughtChunk {
+                text: decode_single_str_entry(entries, "text")?,
+            },
+            "tool_call" => AgentEvent.ToolCall(decode_tool_call_step_map(entries)?),
+            "tool_call_update" => AgentEvent.ToolCallUpdate(decode_tool_call_update_map(entries)?),
+            "config_options_updated" => {
+                let cfg_val = decode_single_entry(entries, "config")?
+                AgentEvent.ConfigOptionsUpdated {
+                    config: SessionConfigState.from_json_value(cfg_val)?,
+                }
+            },
+            "current_mode_updated" => AgentEvent.CurrentModeUpdated {
+                mode_id: decode_single_str_entry(entries, "mode_id")?,
+            },
+            "turn_completed" => {
+                let sr_val = decode_single_entry(entries, "stop_reason")?
+                AgentEvent.TurnCompleted {
+                    stop_reason: decode_stop_reason_value(sr_val)?,
+                }
+            },
+            "turn_failed" => AgentEvent.TurnFailed {
+                error: decode_single_str_entry(entries, "error")?,
+            },
+            _ => fail json_data("unknown event variant `$tag`"),
+        },
+        .Seq { tag, items } => match tag {
+            "message_chunk" => {
+                if items.len() != 1 {
+                    fail json_data("invalid length ${items.len()}, expected 1 element in sequence")
+                }
+                let .Some(s) = items[0].as_str() else {
+                    fail json_data("expected string for `text`")
+                }
+                AgentEvent.MessageChunk { text: s }
+            },
+            "thought_chunk" => {
+                if items.len() != 1 {
+                    fail json_data("invalid length ${items.len()}, expected 1 element in sequence")
+                }
+                let .Some(s) = items[0].as_str() else {
+                    fail json_data("expected string for `text`")
+                }
+                AgentEvent.ThoughtChunk { text: s }
+            },
+            "tool_call" => AgentEvent.ToolCall(decode_tool_call_step_seq(items)?),
+            "tool_call_update" => AgentEvent.ToolCallUpdate(decode_tool_call_update_seq(items)?),
+            "config_options_updated" => {
+                if items.len() != 1 {
+                    fail json_data("invalid length ${items.len()}, expected 1 element in sequence")
+                }
+                AgentEvent.ConfigOptionsUpdated {
+                    config: SessionConfigState.from_json_value(items[0])?,
+                }
+            },
+            "current_mode_updated" => {
+                if items.len() != 1 {
+                    fail json_data("invalid length ${items.len()}, expected 1 element in sequence")
+                }
+                let .Some(s) = items[0].as_str() else {
+                    fail json_data("expected string for `mode_id`")
+                }
+                AgentEvent.CurrentModeUpdated { mode_id: s }
+            },
+            "turn_completed" => {
+                if items.len() != 1 {
+                    fail json_data("invalid length ${items.len()}, expected 1 element in sequence")
+                }
+                AgentEvent.TurnCompleted {
+                    stop_reason: decode_stop_reason_value(items[0])?,
+                }
+            },
+            "turn_failed" => {
+                if items.len() != 1 {
+                    fail json_data("invalid length ${items.len()}, expected 1 element in sequence")
+                }
+                let .Some(s) = items[0].as_str() else {
+                    fail json_data("expected string for `error`")
+                }
+                AgentEvent.TurnFailed { error: s }
+            },
+            _ => fail json_data("unknown event variant `$tag`"),
         },
     }
-    let .Object { keys, values } = v else {
-        fail AcpError.MalformedJson { class: "json Data", reason: "expected object for AgentEvent" }
-    }
-    let .Some(tag_val) = v.get_view("event") else {
-        fail AcpError.MalformedJson { class: "json Data", reason: "missing tag `event`" }
-    }
-    let .Some(tag) = tag_val.as_str() else {
-        fail AcpError.MalformedJson { class: "json Data", reason: "expected string for `event`" }
-    }
-    match tag {
-        "message_chunk" => {
-            check_known_keys(keys, ["event", "text"])?
-            .MessageChunk { text: require_str(v, "text")? }
-        },
-        "thought_chunk" => {
-            check_known_keys(keys, ["event", "text"])?
-            .ThoughtChunk { text: require_str(v, "text")? }
-        },
-        "tool_call" => {
-            check_known_keys(keys, ["event", "tool_call_id", "title", "kind", "status", "raw_input"])?
-            let tool_call_id = require_str(v, "tool_call_id")?
-            let title = require_str(v, "title")?
-            let kind = optional_str(v, "kind")?
-            let status_str = require_str(v, "status")?
-            let .Some(status) = parse_tool_call_status(status_str) else {
-                fail AcpError.MalformedJson { class: "json Data", reason: "invalid `status`" }
-            }
-            let raw_input: Option<std.json.Value> = match v.get_view("raw_input") {
-                .None => .None,
-                .Some(rv) if rv.is_null() => .None,
-                .Some(rv) => .Some(rv.to_owned()),
-            }
-            .ToolCall(ToolCallStep { tool_call_id, title, kind, status, raw_input })
-        },
-        "tool_call_update" => {
-            check_known_keys(keys, ["event", "tool_call_id", "title", "status", "raw_output"])?
-            let tool_call_id = require_str(v, "tool_call_id")?
-            let title = optional_str(v, "title")?
-            let status: Option<ToolCallStatus> = match v.get_view("status") {
-                .None => .None,
-                .Some(sv) if sv.is_null() => .None,
-                .Some(sv) => match sv.as_str() {
-                    .Some(s) => match parse_tool_call_status(s) {
-                        .Some(st) => .Some(st),
-                        .None => fail AcpError.MalformedJson { class: "json Data", reason: "invalid `status`" },
-                    },
-                    .None => fail AcpError.MalformedJson { class: "json Data", reason: "expected string for `status`" },
-                },
-            }
-            let raw_output: Option<std.json.Value> = match v.get_view("raw_output") {
-                .None => .None,
-                .Some(rv) if rv.is_null() => .None,
-                .Some(rv) => .Some(rv.to_owned()),
-            }
-            .ToolCallUpdate(ToolCallUpdate { tool_call_id, title, status, raw_output })
-        },
-        "config_options_updated" => {
-            check_known_keys(keys, ["event", "config"])?
-            let .Some(cfg_v) = v.get_view("config") else {
-                fail AcpError.MalformedJson { class: "json Data", reason: "missing field `config`" }
-            }
-            .ConfigOptionsUpdated { config: SessionConfigState.from_json_value(cfg_v)? }
-        },
-        "current_mode_updated" => {
-            check_known_keys(keys, ["event", "mode_id"])?
-            .CurrentModeUpdated { mode_id: require_str(v, "mode_id")? }
-        },
-        "turn_completed" => {
-            check_known_keys(keys, ["event", "stop_reason"])?
-            let sr = require_str(v, "stop_reason")?
-            let stop_reason: StopReason = match sr {
-                "end_turn" => .EndTurn,
-                "cancelled" => .Cancelled,
-                "max_tokens" => .MaxTokens,
-                "refusal" => .Refusal,
-                "error" => .Error,
-                _ => fail AcpError.MalformedJson { class: "json Data", reason: "invalid `stop_reason`" },
-            }
-            .TurnCompleted { stop_reason }
-        },
-        "turn_failed" => {
-            check_known_keys(keys, ["event", "error"])?
-            .TurnFailed { error: require_str(v, "error")? }
-        },
-        _ => fail AcpError.MalformedJson { class: "json Data", reason: "unknown event variant `$tag`" },
-    }
+    check_trailing_json(text, parsed.end_pos)?
+    event
 }
 
-priv fn check_known_keys(keys: buf<str>, allowed: [str]) fails { AcpError } {
-    let seen: Set<str> = Set.new()
-    for i in 0..keys.len() {
-        let k = keys.get(i)
-        let ok = for j in 0..allowed.len {
-            if k == allowed[j] { break true }
-        } else { false }
-        if !ok {
-            fail AcpError.MalformedJson { class: "json Data", reason: "unknown field `$k`" }
-        }
-        if !seen.insert(k.clone()) {
-            fail AcpError.MalformedJson { class: "json Data", reason: "duplicate field `$k`" }
+priv fn decode_single_entry(entries: [TaggedEntry], field: str) -> std.json.Value fails { AcpError } {
+    let found: Option<std.json.Value> = .None
+    for entry in entries {
+        if entry.key == field {
+            if found.is_some() {
+                fail json_data("duplicate field `$field`")
+            }
+            found = .Some(entry.value.clone())
+        } else {
+            fail json_data("unknown field `${entry.key}`")
         }
     }
+    let .Some(v) = found else {
+        fail json_data("missing field `$field`")
+    }
+    v
 }
 
-priv fn require_str(v: std.json.Value, key: str) -> str fails { AcpError } {
-    let .Some(fv) = v.get_view(key) else {
-        fail AcpError.MalformedJson { class: "json Data", reason: "missing field `$key`" }
-    }
-    let .Some(s) = fv.as_str() else {
-        fail AcpError.MalformedJson { class: "json Data", reason: "expected string for `$key`" }
+priv fn decode_single_str_entry(entries: [TaggedEntry], field: str) -> str fails { AcpError } {
+    let v = decode_single_entry(entries, field)?
+    let .Some(s) = v.as_str() else {
+        fail json_data("expected string for `$field`")
     }
     s
 }
 
-priv fn optional_str(v: std.json.Value, key: str) -> Option<str> fails { AcpError } {
-    match v.get_view(key) {
-        .None => .None,
-        .Some(fv) if fv.is_null() => .None,
-        .Some(fv) => match fv.as_str() {
-            .Some(s) => .Some(s),
-            .None => fail AcpError.MalformedJson { class: "json Data", reason: "expected string for `$key`" },
-        },
+priv fn decode_stop_reason_value(v: std.json.Value) -> StopReason fails { AcpError } {
+    let .Some(sr) = v.as_str() else {
+        fail json_data("expected string for `stop_reason`")
     }
+    match sr {
+        "end_turn" => .EndTurn,
+        "cancelled" => .Cancelled,
+        "max_tokens" => .MaxTokens,
+        "refusal" => .Refusal,
+        "error" => .Error,
+        _ => fail json_data("invalid `stop_reason`"),
+    }
+}
+
+priv fn decode_tool_call_status_value(v: std.json.Value) -> ToolCallStatus fails { AcpError } {
+    let .Some(s) = v.as_str() else {
+        fail json_data("expected string for `status`")
+    }
+    let .Some(st) = parse_tool_call_status(s) else {
+        fail json_data("invalid `status`")
+    }
+    st
+}
+
+priv fn decode_optional_str_value(v: std.json.Value, field: str) -> Option<str> fails { AcpError } {
+    if v.is_null() { return .None }
+    let .Some(s) = v.as_str() else {
+        fail json_data("expected string for `$field`")
+    }
+    .Some(s)
+}
+
+priv fn decode_tool_call_step_map(entries: [TaggedEntry]) -> ToolCallStep fails { AcpError } {
+    let tool_call_id: Option<str> = .None
+    let title: Option<str> = .None
+    let has_kind = false
+    let kind: Option<str> = .None
+    let status: Option<ToolCallStatus> = .None
+    let has_raw_input = false
+    let raw_input: Option<std.json.Value> = .None
+
+    for entry in entries {
+        match entry.key {
+            "tool_call_id" => {
+                if tool_call_id.is_some() { fail json_data("duplicate field `tool_call_id`") }
+                let .Some(s) = entry.value.as_str() else { fail json_data("expected string for `tool_call_id`") }
+                tool_call_id = .Some(s)
+            },
+            "title" => {
+                if title.is_some() { fail json_data("duplicate field `title`") }
+                let .Some(s) = entry.value.as_str() else { fail json_data("expected string for `title`") }
+                title = .Some(s)
+            },
+            "kind" => {
+                if has_kind { fail json_data("duplicate field `kind`") }
+                has_kind = true
+                kind = decode_optional_str_value(entry.value, "kind")?
+            },
+            "status" => {
+                if status.is_some() { fail json_data("duplicate field `status`") }
+                status = .Some(decode_tool_call_status_value(entry.value)?)
+            },
+            "raw_input" => {
+                if has_raw_input { fail json_data("duplicate field `raw_input`") }
+                has_raw_input = true
+                raw_input = if entry.value.is_null() { .None } else { .Some(entry.value.clone()) }
+            },
+            _ => fail json_data("unknown field `${entry.key}`"),
+        }
+    }
+    let .Some(id) = tool_call_id else { fail json_data("missing field `tool_call_id`") }
+    let .Some(t) = title else { fail json_data("missing field `title`") }
+    let .Some(st) = status else { fail json_data("missing field `status`") }
+    ToolCallStep { tool_call_id: id, title: t, kind, status: st, raw_input }
+}
+
+priv fn decode_tool_call_step_seq(items: [std.json.Value]) -> ToolCallStep fails { AcpError } {
+    if items.len < 4 || items.len > 5 {
+        fail json_data("invalid length ${items.len}, expected 4 or 5 elements for ToolCallStep")
+    }
+    let .Some(tool_call_id) = items[0].as_str() else { fail json_data("expected string for `tool_call_id`") }
+    let .Some(title) = items[1].as_str() else { fail json_data("expected string for `title`") }
+    let kind = decode_optional_str_value(items[2], "kind")?
+    let status = decode_tool_call_status_value(items[3])?
+    let raw_input: Option<std.json.Value> = if items.len == 5 && !items[4].is_null() {
+        .Some(items[4].clone())
+    } else {
+        .None
+    }
+    ToolCallStep { tool_call_id, title, kind, status, raw_input }
+}
+
+priv fn decode_tool_call_update_map(entries: [TaggedEntry]) -> ToolCallUpdate fails { AcpError } {
+    let tool_call_id: Option<str> = .None
+    let has_title = false
+    let title: Option<str> = .None
+    let has_status = false
+    let status: Option<ToolCallStatus> = .None
+    let has_raw_output = false
+    let raw_output: Option<std.json.Value> = .None
+
+    for entry in entries {
+        match entry.key {
+            "tool_call_id" => {
+                if tool_call_id.is_some() { fail json_data("duplicate field `tool_call_id`") }
+                let .Some(s) = entry.value.as_str() else { fail json_data("expected string for `tool_call_id`") }
+                tool_call_id = .Some(s)
+            },
+            "title" => {
+                if has_title { fail json_data("duplicate field `title`") }
+                has_title = true
+                title = decode_optional_str_value(entry.value, "title")?
+            },
+            "status" => {
+                if has_status { fail json_data("duplicate field `status`") }
+                has_status = true
+                status = if entry.value.is_null() { .None } else { .Some(decode_tool_call_status_value(entry.value)?) }
+            },
+            "raw_output" => {
+                if has_raw_output { fail json_data("duplicate field `raw_output`") }
+                has_raw_output = true
+                raw_output = if entry.value.is_null() { .None } else { .Some(entry.value.clone()) }
+            },
+            _ => fail json_data("unknown field `${entry.key}`"),
+        }
+    }
+    let .Some(id) = tool_call_id else { fail json_data("missing field `tool_call_id`") }
+    ToolCallUpdate { tool_call_id: id, title, status, raw_output }
+}
+
+priv fn decode_tool_call_update_seq(items: [std.json.Value]) -> ToolCallUpdate fails { AcpError } {
+    if items.len < 1 || items.len > 4 {
+        fail json_data("invalid length ${items.len}, expected 1..=4 elements for ToolCallUpdate")
+    }
+    let .Some(tool_call_id) = items[0].as_str() else { fail json_data("expected string for `tool_call_id`") }
+    let title: Option<str> = if items.len >= 2 {
+        decode_optional_str_value(items[1], "title")?
+    } else { .None }
+    let status: Option<ToolCallStatus> = if items.len >= 3 && !items[2].is_null() {
+        .Some(decode_tool_call_status_value(items[2])?)
+    } else { .None }
+    let raw_output: Option<std.json.Value> = if items.len == 4 && !items[3].is_null() {
+        .Some(items[3].clone())
+    } else { .None }
+    ToolCallUpdate { tool_call_id, title, status, raw_output }
 }
 
 /// Parses an ACP `session/update` notification `params.update` JSON object into a typed `AgentEvent`.

@@ -268,3 +268,143 @@ test "AcpError messages and kinds match Rust wording" {
     assert e4.kind() == "UnknownPermissionRequest"
     assert e4.message() == "no permission request `perm-999` is waiting for an answer"
 }
+
+// --- serde sequence forms, error precedence, and -0 canonicalization (H1-H3, M4) ---
+
+test "PermissionDecision decodes serde sequence forms and rejects invalid sequences" {
+    assert PermissionDecision.from_json_bytes(std.bytes.of_str("[\"cancelled\"]"))? == .Cancelled
+    assert PermissionDecision.from_json_bytes(std.bytes.of_str("[\"selected\",\"a\"]"))? == .Selected { option_id: "a" }
+
+    assert (try PermissionDecision.from_json_bytes(std.bytes.of_str("[\"cancelled\",\"extra\"]"))) is .Err(.MalformedJson { class: "json Data", .. })
+    assert (try PermissionDecision.from_json_bytes(std.bytes.of_str("[\"selected\"]"))) is .Err(.MalformedJson { class: "json Data", .. })
+    assert (try PermissionDecision.from_json_bytes(std.bytes.of_str("[\"selected\",\"a\",\"extra\"]"))) is .Err(.MalformedJson { class: "json Data", .. })
+    assert (try PermissionDecision.from_json_bytes(std.bytes.of_str("[\"selected\",123]"))) is .Err(.MalformedJson { class: "json Data", .. })
+    assert (try PermissionDecision.from_json_bytes(std.bytes.of_str("[]"))) is .Err(.MalformedJson { class: "json Data", .. })
+    assert (try PermissionDecision.from_json_bytes(std.bytes.of_str("[\"cancelled\"] trailing"))) is .Err(.MalformedJson { class: "json Syntax", .. })
+    assert (try PermissionDecision.from_json_bytes(std.bytes.of_str("[\"selected\",\"a\"] trailing"))) is .Err(.MalformedJson { class: "json Syntax", .. })
+}
+
+test "PermissionDecision streaming error class precedence matches Rust serde_json" {
+    let data_cases: Vec<str> = [
+        "{\"text\":\"[1\"}",
+        "truee",
+        "falsee",
+        "nulll",
+        "1.2.3",
+        "0x1",
+        "1_0",
+        "[1",
+        "[1,]",
+        "[1 2]",
+        "[\"x\",1",
+        "[\"x\",",
+        "[\"x\"",
+        "{\"outcome\":\"unknown\",",
+        "{\"outcome\":123,}",
+        "{\"outcome\":\"selected\"} trailing",
+        "[\"selected\"] trailing",
+        "{\"outcome\":\"cancelled\",\"outcome\" 1}",
+    ]
+    for raw in data_cases {
+        let res = try PermissionDecision.from_json_bytes(std.bytes.of_str(raw))
+        assert res is .Err(.MalformedJson { class: "json Data", .. })
+    }
+
+    let eof_cases: Vec<str> = [
+        "[\"selected\",1",
+        "[\"selected\",\"a\",1",
+        "[\"cancelled\",",
+        "{\"a\":1",
+        "{\"outcome\":\"cancelled\"",
+        "\"\\u12\"",
+    ]
+    for raw in eof_cases {
+        let res = try PermissionDecision.from_json_bytes(std.bytes.of_str(raw))
+        assert res is .Err(.MalformedJson { class: "json Eof", .. })
+    }
+
+    let syntax_cases: Vec<str> = [
+        "{\"outcome\":\"cancelled\",}",
+        "{\"outcome\":\"cancelled\"} trailing",
+        "[\"selected\",\"a\",]",
+        "01",
+        "1e999",
+        "{\"a\":\"\\uD800\"}",
+    ]
+    for raw in syntax_cases {
+        let res = try PermissionDecision.from_json_bytes(std.bytes.of_str(raw))
+        assert res is .Err(.MalformedJson { class: "json Syntax", .. })
+    }
+}
+
+test "AgentEvent and SessionConfigState decode serde sequence forms" {
+    assert AgentEvent.decode_json("[\"message_chunk\",\"hi\"]")? == .MessageChunk { text: "hi" }
+    assert AgentEvent.decode_json("[\"thought_chunk\",\"hi\"]")? == .ThoughtChunk { text: "hi" }
+    assert AgentEvent.decode_json("[\"current_mode_updated\",\"plan\"]")? == .CurrentModeUpdated { mode_id: "plan" }
+    assert AgentEvent.decode_json("[\"turn_completed\",\"end_turn\"]")? == .TurnCompleted { stop_reason: .EndTurn }
+    assert AgentEvent.decode_json("[\"turn_failed\",\"boom\"]")? == .TurnFailed { error: "boom" }
+
+    assert AgentEvent.decode_json("[\"config_options_updated\",{\"options\":[]}]")? == .ConfigOptionsUpdated {
+        config: SessionConfigState { options: [] },
+    }
+    assert AgentEvent.decode_json("[\"config_options_updated\",[]]")? == .ConfigOptionsUpdated {
+        config: SessionConfigState { options: [] },
+    }
+    let nested_cfg = AgentEvent.decode_json("[\"config_options_updated\",[[[\"model\",\"Model\",null,\"model\",\"config_option\",\"opus-4\",[[\"opus-4\",\"Opus 4\",\"Desc\",\"Anthropic\"],[\"sonnet-4\",\"Sonnet 4\"]]]]]]")?
+    assert nested_cfg == .ConfigOptionsUpdated {
+        config: SessionConfigState {
+            options: [SessionConfigOption {
+                id: "model",
+                name: "Model",
+                description: .None,
+                category: .Model,
+                mechanism: .ConfigOption,
+                current_value: "opus-4",
+                options: [
+                    SessionConfigChoice {
+                        value: "opus-4",
+                        name: "Opus 4",
+                        description: .Some("Desc"),
+                        group: .Some("Anthropic"),
+                    },
+                    SessionConfigChoice {
+                        value: "sonnet-4",
+                        name: "Sonnet 4",
+                        description: .None,
+                        group: .None,
+                    },
+                ],
+            }],
+        },
+    }
+
+    let tc = AgentEvent.decode_json("[\"tool_call\",\"tc-1\",\"Inspect\",null,\"in_progress\"]")?
+    assert tc == .ToolCall(ToolCallStep {
+        tool_call_id: "tc-1",
+        title: "Inspect",
+        kind: .None,
+        status: .InProgress,
+        raw_input: .None,
+    })
+
+    let tcu = AgentEvent.decode_json("[\"tool_call_update\",\"tc-1\"]")?
+    assert tcu == .ToolCallUpdate(ToolCallUpdate {
+        tool_call_id: "tc-1",
+        title: .None,
+        status: .None,
+        raw_output: .None,
+    })
+
+    assert (try AgentEvent.decode_json("truee")) is .Err(.MalformedJson { class: "json Data", .. })
+    assert (try AgentEvent.decode_json("[1")) is .Err(.MalformedJson { class: "json Data", .. })
+    assert (try AgentEvent.decode_json("[\"message_chunk\",\"hi\"] trailing")) is .Err(.MalformedJson { class: "json Syntax", .. })
+}
+
+test "negative zero canonicalizes to -0.0 like serde_json" {
+    let v = std.json.Value.parse("{\"a\":-0,\"b\":[-0,0,-0.0]}")?
+    assert encode_json_value_canonical(v) == "{\"a\":-0.0,\"b\":[-0.0,0,-0.0]}"
+
+    let upd = std.json.Value.parse("{\"sessionUpdate\":\"tool_call\",\"toolCallId\":\"tc-1\",\"rawInput\":-0}")?
+    let .Some(ev) = parse_session_update(upd) else { assert false; return () }
+    assert ev.encode_json() == "{\"event\":\"tool_call\",\"tool_call_id\":\"tc-1\",\"title\":\"Tool call\",\"kind\":null,\"status\":\"pending\",\"raw_input\":-0.0}"
+}
