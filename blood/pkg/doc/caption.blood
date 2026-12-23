@@ -1,0 +1,1274 @@
+// Animated caption styles, persisted caption-style extension, and evaluated caption geometry,
+// ported from `crates/zonda-doc/src/caption.rs`.
+namespace zonda.doc
+
+/// Current schema version for `Project.ext["zonda.caption_styles"]`.
+pub const CAPTION_STYLE_EXT_SCHEMA_VERSION: u32 = 1
+
+/// Minimum number of words grouped into a single visible caption phrase.
+pub const MIN_CAPTION_WORDS_PER_LINE: u8 = 1
+
+/// Maximum number of words grouped into a single visible caption phrase.
+pub const MAX_CAPTION_WORDS_PER_LINE: u8 = 32
+
+/// Minimum active/base scale factor accepted on a `CaptionScaleCurve`.
+pub const MIN_CAPTION_SCALE: f32 = 0.25f32
+
+/// Maximum active/base scale factor accepted on a `CaptionScaleCurve`.
+pub const MAX_CAPTION_SCALE: f32 = 4.0f32
+
+/// Maximum horizontal/vertical padding in canvas pixels for a `CaptionPillStyle`.
+pub const MAX_CAPTION_PILL_PADDING_PX: f32 = 128.0f32
+
+/// Maximum corner radius in canvas pixels for a `CaptionPillStyle`.
+pub const MAX_CAPTION_PILL_RADIUS_PX: f32 = 128.0f32
+
+/// Maximum glyph outline thickness in canvas pixels for a `CaptionOutlineStyle`.
+pub const MAX_CAPTION_OUTLINE_WIDTH_PX: f32 = 16.0f32
+
+/// Maximum absolute drop-shadow offset in canvas pixels for a `CaptionShadowStyle`.
+pub const MAX_CAPTION_SHADOW_OFFSET_PX: f32 = 128.0f32
+
+/// Maximum drop-shadow blur radius in canvas pixels for a `CaptionShadowStyle`.
+pub const MAX_CAPTION_SHADOW_BLUR_PX: f32 = 32.0f32
+
+/// Maximum number of caption tracks that may carry style bindings inside one Project.
+pub const MAX_CAPTION_TRACK_STYLES: u64 = 256
+
+/// Maximum number of per-clip style overrides permitted on a single caption track.
+pub const MAX_CAPTION_CLIP_OVERRIDES_PER_TRACK: u64 = 4_096
+
+/// Default inter-word silence threshold (1.5 s in exact `zonda-time` ticks) that starts a new phrase.
+pub const DEFAULT_CAPTION_MAX_GAP_TICKS: zonda.time.Ticks =
+    zonda.time.Ticks.new(zonda.time.TICKS_PER_SECOND + (zonda.time.TICKS_PER_SECOND / 2))
+
+priv const CAPTION_MAX_STYLE_REF_ID_BYTES: u64 = 128
+
+/// Animation mode governing how active, spoken, and upcoming words in a caption phrase are rendered.
+@derive(Copy, Eq, Show)
+pub enum CaptionAnimationMode {
+    Karaoke
+    WordHighlight
+    Pop
+}
+
+pub fn CaptionAnimationMode.as_str(m: CaptionAnimationMode) -> str {
+    match m {
+        .Karaoke => "karaoke",
+        .WordHighlight => "word_highlight",
+        .Pop => "pop",
+    }
+}
+
+priv fn parse_caption_animation_mode(s: str) -> CaptionAnimationMode fails { DocError } {
+    match s {
+        "karaoke" => .Karaoke,
+        "word_highlight" => .WordHighlight,
+        "pop" => .Pop,
+        _ => fail malformed(.Data, "unknown CaptionAnimationMode variant `$s`"),
+    }
+}
+
+/// Deterministic polynomial easing curve applied to active-word caption scale animations.
+@derive(Copy, Eq, Show)
+pub enum CaptionEasing {
+    Linear
+    EaseOutCubic
+    EaseOutBack
+    SpringPop
+}
+
+pub fn CaptionEasing.as_str(e: CaptionEasing) -> str {
+    match e {
+        .Linear => "linear",
+        .EaseOutCubic => "ease_out_cubic",
+        .EaseOutBack => "ease_out_back",
+        .SpringPop => "spring_pop",
+    }
+}
+
+priv fn parse_caption_easing(s: str) -> CaptionEasing fails { DocError } {
+    match s {
+        "linear" => .Linear,
+        "ease_out_cubic" => .EaseOutCubic,
+        "ease_out_back" => .EaseOutBack,
+        "spring_pop" => .SpringPop,
+        _ => fail malformed(.Data, "unknown CaptionEasing variant `$s`"),
+    }
+}
+
+/// Deterministic active-word scale animation curve evaluated purely from exact progress.
+@derive(Copy, Eq, Show)
+pub struct CaptionScaleCurve {
+    pub base_scale: f32
+    pub peak_scale: f32
+    pub settle_scale: f32
+    pub peak_at: f32
+    pub easing: CaptionEasing
+}
+
+pub fn CaptionScaleCurve.validate(c: CaptionScaleCurve) fails { DocError } {
+    validate_caption_scale(c.base_scale, "caption_style.scale_curve.base_scale")?
+    validate_caption_scale(c.peak_scale, "caption_style.scale_curve.peak_scale")?
+    validate_caption_scale(c.settle_scale, "caption_style.scale_curve.settle_scale")?
+    if !is_finite_f32(c.peak_at) || c.peak_at <= 0.0f32 || c.peak_at > 1.0f32 {
+        fail .InvalidField {
+            field: "caption_style.scale_curve.peak_at",
+            reason: "peak_at must be finite and within (0.0, 1.0]",
+        }
+    }
+    match c.easing {
+        .Linear | .EaseOutCubic | .EaseOutBack | .SpringPop => {},
+    }
+}
+
+priv fn validate_caption_scale(val: f32, field: str) fails { DocError } {
+    if !is_finite_f32(val) || val < MIN_CAPTION_SCALE || val > MAX_CAPTION_SCALE {
+        fail .InvalidField {
+            field: field.clone(),
+            reason: "scale factor must be finite and within [0.25, 4.0]",
+        }
+    }
+}
+
+/// Evaluates the deterministic scale factor for normalized active-word `progress` in `[0.0, 1.0]`.
+pub fn CaptionScaleCurve.evaluate(c: CaptionScaleCurve, progress: f32) -> f32 {
+    let t = clamp_f32(progress, 0.0f32, 1.0f32)
+    if t <= 0.0f32 {
+        return clamp_f32(c.base_scale, MIN_CAPTION_SCALE, MAX_CAPTION_SCALE)
+    }
+
+    let peak_at = clamp_f32(c.peak_at, std.f32.EPSILON, 1.0f32)
+    let raw = if t <= peak_at {
+        let u = clamp_f32(t / peak_at, 0.0f32, 1.0f32)
+        let eased = match c.easing {
+            .Linear => u,
+            .EaseOutCubic | .SpringPop => ease_out_cubic(u),
+            .EaseOutBack => ease_out_back(u),
+        }
+        c.base_scale + (c.peak_scale - c.base_scale) * eased
+    } else if peak_at >= 1.0f32 {
+        c.peak_scale
+    } else {
+        let u = clamp_f32((t - peak_at) / (1.0f32 - peak_at), 0.0f32, 1.0f32)
+        let eased = match c.easing {
+            .Linear => u,
+            .EaseOutCubic | .EaseOutBack => ease_out_cubic(u),
+            .SpringPop => {
+                let inv = 1.0f32 - u
+                let smooth = 1.0f32 - inv * inv * (3.0f32 - 2.0f32 * inv)
+                let dip = -0.18f32 * u * inv * inv
+                clamp_f32(smooth + dip, 0.0f32, 1.0f32)
+            },
+        }
+        c.peak_scale + (c.settle_scale - c.peak_scale) * eased
+    }
+
+    clamp_f32(raw, MIN_CAPTION_SCALE, MAX_CAPTION_SCALE)
+}
+
+priv fn clamp_f32(x: f32, lo: f32, hi: f32) -> f32 {
+    if x < lo { lo } else if x > hi { hi } else { x }
+}
+
+priv fn ease_out_cubic(u: f32) -> f32 {
+    let inv = 1.0f32 - u
+    1.0f32 - inv * inv * inv
+}
+
+priv fn ease_out_back(u: f32) -> f32 {
+    let c1 = 1.70158f32
+    let c3 = c1 + 1.0f32
+    let x = u - 1.0f32
+    1.0f32 + c3 * x * x * x + c1 * x * x
+}
+
+/// Scope determining whether a background pill is drawn behind the active word or full phrase.
+@derive(Copy, Eq, Show)
+pub enum CaptionPillScope {
+    None
+    ActiveWord
+    Phrase
+}
+
+pub fn CaptionPillScope.as_str(s: CaptionPillScope) -> str {
+    match s {
+        .None => "none",
+        .ActiveWord => "active_word",
+        .Phrase => "phrase",
+    }
+}
+
+priv fn parse_caption_pill_scope(s: str) -> CaptionPillScope fails { DocError } {
+    match s {
+        "none" => .None,
+        "active_word" => .ActiveWord,
+        "phrase" => .Phrase,
+        _ => fail malformed(.Data, "unknown CaptionPillScope variant `$s`"),
+    }
+}
+
+/// Rounded-rectangle background pill parameters for animated captions.
+@derive(Copy, Eq, Show)
+pub struct CaptionPillStyle {
+    pub scope: CaptionPillScope
+    pub color: ColorRgba
+    pub padding_x: f32
+    pub padding_y: f32
+    pub corner_radius: f32
+}
+
+pub fn CaptionPillStyle.validate(p: CaptionPillStyle) fails { DocError } {
+    match p.scope {
+        .None | .ActiveWord | .Phrase => {},
+    }
+    p.color.validate()?
+    if !is_finite_f32(p.padding_x) || p.padding_x < 0.0f32 || p.padding_x > MAX_CAPTION_PILL_PADDING_PX {
+        fail .InvalidField {
+            field: "caption_style.background_pill.padding_x",
+            reason: "pill padding_x must be finite and within [0.0, 128.0]",
+        }
+    }
+    if !is_finite_f32(p.padding_y) || p.padding_y < 0.0f32 || p.padding_y > MAX_CAPTION_PILL_PADDING_PX {
+        fail .InvalidField {
+            field: "caption_style.background_pill.padding_y",
+            reason: "pill padding_y must be finite and within [0.0, 128.0]",
+        }
+    }
+    if !is_finite_f32(p.corner_radius) || p.corner_radius < 0.0f32 || p.corner_radius > MAX_CAPTION_PILL_RADIUS_PX {
+        fail .InvalidField {
+            field: "caption_style.background_pill.corner_radius",
+            reason: "pill corner_radius must be finite and within [0.0, 128.0]",
+        }
+    }
+}
+
+/// Glyph outline/stroke parameters for animated captions.
+@derive(Copy, Eq, Show)
+pub struct CaptionOutlineStyle {
+    pub color: ColorRgba
+    pub width_px: f32
+}
+
+pub fn CaptionOutlineStyle.validate(o: CaptionOutlineStyle) fails { DocError } {
+    o.color.validate()?
+    if !is_finite_f32(o.width_px) || o.width_px < 0.0f32 || o.width_px > MAX_CAPTION_OUTLINE_WIDTH_PX {
+        fail .InvalidField {
+            field: "caption_style.outline.width_px",
+            reason: "outline width_px must be finite and within [0.0, 16.0]",
+        }
+    }
+}
+
+/// Glyph drop-shadow parameters for animated captions.
+@derive(Copy, Eq, Show)
+pub struct CaptionShadowStyle {
+    pub color: ColorRgba
+    pub offset_x: f32
+    pub offset_y: f32
+    pub blur_px: f32
+}
+
+pub fn CaptionShadowStyle.validate(s: CaptionShadowStyle) fails { DocError } {
+    s.color.validate()?
+    if !is_finite_f32(s.offset_x)
+        || s.offset_x < -MAX_CAPTION_SHADOW_OFFSET_PX
+        || s.offset_x > MAX_CAPTION_SHADOW_OFFSET_PX
+    {
+        fail .InvalidField {
+            field: "caption_style.shadow.offset_x",
+            reason: "shadow offset_x must be finite and within [-128.0, 128.0]",
+        }
+    }
+    if !is_finite_f32(s.offset_y)
+        || s.offset_y < -MAX_CAPTION_SHADOW_OFFSET_PX
+        || s.offset_y > MAX_CAPTION_SHADOW_OFFSET_PX
+    {
+        fail .InvalidField {
+            field: "caption_style.shadow.offset_y",
+            reason: "shadow offset_y must be finite and within [-128.0, 128.0]",
+        }
+    }
+    if !is_finite_f32(s.blur_px) || s.blur_px < 0.0f32 || s.blur_px > MAX_CAPTION_SHADOW_BLUR_PX {
+        fail .InvalidField {
+            field: "caption_style.shadow.blur_px",
+            reason: "shadow blur_px must be finite and within [0.0, 32.0]",
+        }
+    }
+}
+
+/// Generic Core animated caption styling parameters evaluated purely by evaluation and rendered by
+/// the text renderer.
+@derive(Eq, Show)
+pub struct CaptionStyle {
+    pub mode: CaptionAnimationMode
+    pub font_family: str
+    pub font_size: Option<f32> = .None
+    pub font_weight: u16
+    pub active_font_weight: u16
+    pub alignment: TextAlignment
+    pub max_width: Option<f32> = .None
+    pub max_words_per_line: u8
+    pub max_gap_ticks: Option<zonda.time.Ticks> = .None
+    pub base_color: ColorRgba
+    pub active_color: ColorRgba
+    pub spoken_color: ColorRgba
+    pub scale_curve: CaptionScaleCurve
+    pub background_pill: Option<CaptionPillStyle> = .None
+    pub outline: Option<CaptionOutlineStyle> = .None
+    pub shadow: Option<CaptionShadowStyle> = .None
+}
+
+pub fn CaptionStyle.validate(s: CaptionStyle) fails { DocError } {
+    match s.mode {
+        .Karaoke | .WordHighlight | .Pop => {},
+    }
+
+    if is_blank(s.font_family) {
+        fail .InvalidField {
+            field: "caption_style.font_family",
+            reason: "font family cannot be empty or whitespace",
+        }
+    }
+    if s.font_family.len() > MAX_FONT_FAMILY_BYTES {
+        fail .InvalidField {
+            field: "caption_style.font_family",
+            reason: "font family exceeds maximum length",
+        }
+    }
+    if contains_nul(s.font_family) || contains_control(s.font_family) {
+        fail .InvalidField {
+            field: "caption_style.font_family",
+            reason: "font family cannot contain NUL or control characters",
+        }
+    }
+
+    if s.font_size is .Some(size) {
+        if !is_finite_f32(size) || size < MIN_FONT_SIZE || size > MAX_FONT_SIZE {
+            fail .InvalidField {
+                field: "caption_style.font_size",
+                reason: "font size must be finite and within [1.0, 1024.0]",
+            }
+        }
+    }
+
+    if s.font_weight < MIN_FONT_WEIGHT || s.font_weight > MAX_FONT_WEIGHT {
+        fail .InvalidField {
+            field: "caption_style.font_weight",
+            reason: "font weight must be within [1, 1000]",
+        }
+    }
+    if s.active_font_weight < MIN_FONT_WEIGHT || s.active_font_weight > MAX_FONT_WEIGHT {
+        fail .InvalidField {
+            field: "caption_style.active_font_weight",
+            reason: "active_font_weight must be within [1, 1000]",
+        }
+    }
+
+    match s.alignment {
+        .Start | .Center | .End | .Left | .Right => {},
+    }
+
+    if s.max_width is .Some(width) {
+        if !is_finite_f32(width) || width <= 0.0f32 || width > MAX_CANVAS_DIMENSION.to_f32() {
+            fail .InvalidField {
+                field: "caption_style.max_width",
+                reason: "max_width must be finite, positive, and within maximum canvas width",
+            }
+        }
+    }
+
+    if s.max_words_per_line < MIN_CAPTION_WORDS_PER_LINE || s.max_words_per_line > MAX_CAPTION_WORDS_PER_LINE {
+        fail .InvalidField {
+            field: "caption_style.max_words_per_line",
+            reason: "max_words_per_line must be within 1..=32",
+        }
+    }
+
+    if s.max_gap_ticks is .Some(gap) && gap < zonda.time.ZERO {
+        fail .InvalidField {
+            field: "caption_style.max_gap_ticks",
+            reason: "max_gap_ticks cannot be negative",
+        }
+    }
+
+    s.base_color.validate()?
+    s.active_color.validate()?
+    s.spoken_color.validate()?
+    s.scale_curve.validate()?
+
+    if s.background_pill is .Some(pill) { pill.validate()? }
+    if s.outline is .Some(stroke) { stroke.validate()? }
+    if s.shadow is .Some(drop_shadow) { drop_shadow.validate()? }
+}
+
+/// Concrete resolved caption style persisted inside `Project.ext["zonda.caption_styles"]` along with
+/// optional provenance metadata (`preset_id`, `plugin_id`) for inspection.
+@derive(Eq, Show)
+pub struct AppliedCaptionStyleRef {
+    pub preset_id: Option<str> = .None
+    pub plugin_id: Option<str> = .None
+    pub style: CaptionStyle
+}
+
+pub fn AppliedCaptionStyleRef.validate(r: AppliedCaptionStyleRef) fails { DocError } {
+    if r.preset_id is .Some(pid) { validate_style_ref_id(pid, "caption_styles.preset_id")? }
+    if r.plugin_id is .Some(plid) { validate_style_ref_id(plid, "caption_styles.plugin_id")? }
+    r.style.validate()?
+}
+
+priv fn validate_style_ref_id(value: str, field: str) fails { DocError } {
+    let bad = value.is_empty()
+        || value.len() > CAPTION_MAX_STYLE_REF_ID_BYTES
+        || value.contains("..")
+    let bytes_ok = !bad && style_ref_bytes_ok(value)
+    if !bytes_ok {
+        fail .InvalidField {
+            field: field.clone(),
+            reason: "style reference identifier must be non-empty ASCII [A-Za-z0-9._:-] without '..'",
+        }
+    }
+}
+
+priv fn style_ref_bytes_ok(value: str) -> bool {
+    for i in 0..value.len() {
+        let b = value.byte(i)
+        let ok = (b >= '0' && b <= '9') || (b >= 'a' && b <= 'z') || (b >= 'A' && b <= 'Z')
+            || b == '-' || b == '_' || b == '.' || b == ':'
+        if !ok { return false }
+    }
+    true
+}
+
+/// Per-track animated caption style binding supporting a track-wide style and optional per-clip overrides.
+@derive(Eq, Show)
+pub struct CaptionTrackStyle {
+    pub track_style: Option<AppliedCaptionStyleRef> = .None
+    pub clip_styles: Map<str, AppliedCaptionStyleRef>
+}
+
+pub fn CaptionTrackStyle.validate(t: CaptionTrackStyle) fails { DocError } {
+    if t.track_style is .Some(ts) { ts.validate()? }
+    if t.clip_styles.len() > MAX_CAPTION_CLIP_OVERRIDES_PER_TRACK {
+        fail .InvalidField {
+            field: "caption_styles.clip_styles",
+            reason: "caption track exceeds maximum allowed per-clip style overrides",
+        }
+    }
+    for clip_id in sorted_keys(t.clip_styles) {
+        validate_identifier(clip_id, "caption_styles.clip_id")?
+        let .Some(style_ref) = t.clip_styles.get_view(clip_id) else { continue }
+        style_ref.validate()?
+    }
+}
+
+/// Resolves the effective `CaptionStyle` for `clip_id` (clip override takes precedence over track style).
+pub fn CaptionTrackStyle.style_for_clip(t: CaptionTrackStyle, clip_id: str) -> Option<CaptionStyle> {
+    if t.clip_styles.get_view(clip_id) is .Some(entry) { return .Some(entry.style.clone()) }
+    if t.track_style is .Some(entry) { return .Some(entry.style.clone()) }
+    .None
+}
+
+/// Namespaced document payload stored under `Project.ext["zonda.caption_styles"]`.
+@derive(Eq, Show)
+pub struct AppliedCaptionStylesExt {
+    pub schema_version: u32
+    pub tracks: Map<str, Map<str, CaptionTrackStyle>>
+}
+
+pub fn AppliedCaptionStylesExt.default() -> AppliedCaptionStylesExt {
+    AppliedCaptionStylesExt {
+        schema_version: CAPTION_STYLE_EXT_SCHEMA_VERSION,
+        tracks: Map.new(),
+    }
+}
+
+pub fn AppliedCaptionStylesExt.validate(e: AppliedCaptionStylesExt) fails { DocError } {
+    if e.schema_version != CAPTION_STYLE_EXT_SCHEMA_VERSION {
+        fail .UnsupportedSchemaVersion {
+            found: e.schema_version,
+            expected: CAPTION_STYLE_EXT_SCHEMA_VERSION,
+        }
+    }
+
+    let total_tracks: u64 = 0
+    for comp_id in sorted_keys(e.tracks) {
+        validate_identifier(comp_id, "caption_styles.composition_id")?
+        let .Some(comp_tracks) = e.tracks.get_view(comp_id) else { continue }
+        for track_id in sorted_keys(comp_tracks) {
+            validate_identifier(track_id, "caption_styles.track_id")?
+            total_tracks = total_tracks.saturating_add(1)
+            if total_tracks > MAX_CAPTION_TRACK_STYLES {
+                fail .InvalidField {
+                    field: "caption_styles.tracks",
+                    reason: "project exceeds maximum allowed styled caption tracks",
+                }
+            }
+            let .Some(track_style) = comp_tracks.get_view(track_id) else { continue }
+            track_style.validate()?
+        }
+    }
+}
+
+/// Looks up the `CaptionTrackStyle` assigned to `(composition_id, track_id)`.
+pub fn AppliedCaptionStylesExt.track_style(
+    e: AppliedCaptionStylesExt,
+    composition_id: str,
+    track_id: str,
+) -> Option<CaptionTrackStyle> {
+    let .Some(comp_tracks) = e.tracks.get_view(composition_id) else { return .None }
+    let .Some(track_style) = comp_tracks.get_view(track_id) else { return .None }
+    .Some(track_style.to_owned())
+}
+
+/// Reads and validates `Project.ext["zonda.caption_styles"]` if present.
+pub fn read_caption_styles_ext(project: Project) -> Option<AppliedCaptionStylesExt> fails { DocError } {
+    let .Some(raw) = project.ext.lookup(CAPTION_STYLE_EXT_NAMESPACE) else { return .None }
+    let r = JsonReader.new(raw)
+    let parsed = decode_applied_caption_styles_ext(mut r)?
+    r.expect_eof()?
+    parsed.validate()?
+    .Some(parsed)
+}
+
+/// Validates and stores `ext` into `Project.ext["zonda.caption_styles"]`.
+pub fn write_caption_styles_ext(
+    mut project: Project,
+    ext: AppliedCaptionStylesExt,
+) fails { DocError } {
+    ext.validate()?
+    let w = std.json.Writer.new()
+    write_applied_caption_styles_ext(ext, mut w)
+    let compact = w.finish()
+    let r = JsonReader.new(compact)
+    let value = r.read_canonical_value()?
+    r.expect_eof()?
+    project.ext.insert(CAPTION_STYLE_EXT_NAMESPACE.clone(), value)
+}
+
+/// Playback state of an individual word within an `EvaluatedCaptionLayer` at exact tick `t`.
+@derive(Copy, Eq, Show)
+pub enum CaptionWordState {
+    Upcoming
+    Active
+    Spoken
+}
+
+/// Pure, deterministically evaluated word state inside an `EvaluatedCaptionLayer`.
+@derive(Eq, Show)
+pub struct EvaluatedCaptionWord {
+    pub clip_id: str
+    pub word_index: u64
+    pub text: str
+    pub byte_start: u64
+    pub byte_end: u64
+    pub state: CaptionWordState
+    pub timeline_in: zonda.time.Ticks
+    pub duration: zonda.time.Ticks
+    pub elapsed_ticks: zonda.time.Ticks
+    pub progress_bps: u16
+    pub progress: f32
+    pub scale: f32
+    pub color: ColorRgba
+    pub font_weight: u16
+}
+
+/// Pure, deterministically evaluated animated caption layer emitted at exact tick `t` for styled
+/// `TrackKind.Caption` tracks.
+@derive(Eq, Show)
+pub struct EvaluatedCaptionLayer {
+    pub track_id: str
+    pub active_clip_id: Option<str>
+    pub active_word_index: Option<u64>
+    pub full_text: str
+    pub language: str
+    pub mode: CaptionAnimationMode
+    pub font_family: str
+    pub font_size: f32
+    pub alignment: TextAlignment
+    pub max_width: Option<f32>
+    pub base_color: ColorRgba
+    pub active_color: ColorRgba
+    pub spoken_color: ColorRgba
+    pub background_pill: Option<CaptionPillStyle>
+    pub outline: Option<CaptionOutlineStyle>
+    pub shadow: Option<CaptionShadowStyle>
+    pub words: Vec<EvaluatedCaptionWord>
+    pub transform: Transform2D
+    pub opacity: f32
+}
+
+pub fn EvaluatedCaptionLayer.pill_rect(
+    l: EvaluatedCaptionLayer,
+    phrase: [i32; 4],
+    active_word: Option<[i32; 4]>,
+) -> Option<[i32; 4]> {
+    let .Some(pill) = l.background_pill else { return .None }
+    if !(pill.color.a > 0.0f32) { return .None }
+    let words = match pill.scope {
+        .None => return .None,
+        .Phrase => phrase,
+        .ActiveWord => match active_word {
+            .Some(box) => box,
+            .None => return .None,
+        },
+    }
+    let pad_x = std.f32.to_i32_sat(std.f32.round(pill.padding_x))
+    let pad_y = std.f32.to_i32_sat(std.f32.round(pill.padding_y))
+    .Some(grow_rect(words, pad_x, pad_y))
+}
+
+/// Grows `bounds` to cover the background pill, outline and shadow painted around the words.
+pub fn EvaluatedCaptionLayer.cover_decorations(
+    l: EvaluatedCaptionLayer,
+    bounds: [i32; 4],
+    phrase: [i32; 4],
+    active_word: Option<[i32; 4]>,
+) -> [i32; 4] {
+    let out = bounds
+    if l.pill_rect(phrase, active_word) is .Some(box) { out = union_rect(out, box) }
+    if l.painted_outline() is .Some(outline) {
+        let width = std.f32.to_i32_sat(std.f32.ceil(outline.width_px))
+        out = union_rect(out, grow_rect(phrase, width, width))
+    }
+    if l.painted_shadow() is .Some(shadow) {
+        let dx = std.f32.to_i32_sat(std.f32.round(shadow.offset_x))
+        let dy = std.f32.to_i32_sat(std.f32.round(shadow.offset_y))
+        let blur = std.f32.to_i32_sat(std.f32.ceil(shadow.blur_px))
+        let box = grow_rect(phrase, blur, blur)
+        let moved = [
+            std.i32.saturating_add(box[0], dx),
+            std.i32.saturating_add(box[1], dy),
+            std.i32.saturating_add(box[2], dx),
+            std.i32.saturating_add(box[3], dy),
+        ]
+        out = union_rect(out, moved)
+    }
+    out
+}
+
+/// Estimates visual bounds from the size of the layout box alone.
+pub fn EvaluatedCaptionLayer.estimate_visual_bounds(
+    l: EvaluatedCaptionLayer,
+    size: [f32; 2],
+) -> [f32; 4] {
+    let width = size[0]
+    let height = size[1]
+    if !l.has_decorations() {
+        return [0.0f32, 0.0f32, width, height]
+    }
+    let layout_box = [
+        0i32,
+        0i32,
+        std.f32.to_i32_sat(std.f32.ceil(width)),
+        std.f32.to_i32_sat(std.f32.ceil(height)),
+    ]
+    let active_word: Option<[i32; 4]> = match l.active_word_index {
+        .Some(_) => .Some(layout_box),
+        .None => .None,
+    }
+    let covered = l.cover_decorations(layout_box, layout_box, active_word)
+    [
+        covered[0].to_f32(),
+        covered[1].to_f32(),
+        covered[2].to_f32(),
+        covered[3].to_f32(),
+    ]
+}
+
+/// Whether anything is painted around the words: a pill, an outline or a shadow.
+pub fn EvaluatedCaptionLayer.has_decorations(l: EvaluatedCaptionLayer) -> bool {
+    l.pill_rect([0i32, 0, 0, 0], .Some([0i32, 0, 0, 0])).is_some()
+        || l.painted_outline().is_some()
+        || l.painted_shadow().is_some()
+}
+
+/// The outline, unless it is too thin or too transparent to be seen.
+pub fn EvaluatedCaptionLayer.painted_outline(
+    l: EvaluatedCaptionLayer,
+) -> Option<CaptionOutlineStyle> {
+    let .Some(outline) = l.outline else { return .None }
+    if !(outline.width_px > 0.0f32 && outline.color.a > 0.0f32) { return .None }
+    .Some(outline)
+}
+
+/// The shadow, unless it is fully transparent.
+pub fn EvaluatedCaptionLayer.painted_shadow(
+    l: EvaluatedCaptionLayer,
+) -> Option<CaptionShadowStyle> {
+    let .Some(shadow) = l.shadow else { return .None }
+    if !(shadow.color.a > 0.0f32) { return .None }
+    .Some(shadow)
+}
+
+priv fn grow_rect(rect: [i32; 4], by_x: i32, by_y: i32) -> [i32; 4] {
+    [
+        std.i32.saturating_sub(rect[0], by_x),
+        std.i32.saturating_sub(rect[1], by_y),
+        std.i32.saturating_add(rect[2], by_x),
+        std.i32.saturating_add(rect[3], by_y),
+    ]
+}
+
+priv fn union_rect(a: [i32; 4], b: [i32; 4]) -> [i32; 4] {
+    [std.num.min(a[0], b[0]), std.num.min(a[1], b[1]), std.num.max(a[2], b[2]), std.num.max(a[3], b[3])]
+}
+
+/// Computes exact integer basis-point progress (`0..=10_000`) from exact ticks.
+pub fn progress_bps_from_ticks(elapsed: zonda.time.Ticks, duration: zonda.time.Ticks) -> u16 {
+    if duration <= zonda.time.ZERO || elapsed <= zonda.time.ZERO {
+        return 0
+    }
+    if elapsed >= duration {
+        return 10_000
+    }
+    let numerator = std.u64.mul_wide(elapsed.as_i64().to_u64(), 10_000u64)
+    let res = try {
+        std.u64.div_rem_wide(numerator, duration.as_i64().to_u64())?
+    } catch {
+        std.DivByZero { .. } => (0u64, 0u64),
+        std.Overflow { .. } => (10_000u64, 0u64),
+    }
+    let bps = res.0
+    if bps > 10_000u64 { 10_000 } else { bps.to_u16() }
+}
+
+/// Computes deterministic normalized progress in `[0.0, 1.0]` directly from exact ticks.
+pub fn progress_f32_from_ticks(elapsed: zonda.time.Ticks, duration: zonda.time.Ticks) -> f32 {
+    if duration <= zonda.time.ZERO || elapsed <= zonda.time.ZERO {
+        return 0.0f32
+    }
+    if elapsed >= duration {
+        return 1.0f32
+    }
+    let ratio = elapsed.as_i64().to_f64() / duration.as_i64().to_f64()
+    clamp_f32(ratio.to_f32(), 0.0f32, 1.0f32)
+}
+
+pub fn decode_caption_scale_curve(mut r: JsonReader) -> CaptionScaleCurve fails { DocError } {
+    r.begin_object()?
+    let base_scale: Option<f32> = .None
+    let peak_scale: Option<f32> = .None
+    let settle_scale: Option<f32> = .None
+    let peak_at: Option<f32> = .None
+    let easing: Option<CaptionEasing> = .None
+    let first = true
+    while r.next_key(first)? is .Some(key) {
+        first = false
+        match key {
+            "base_scale" => {
+                if base_scale is .Some(_) { fail malformed(.Data, "duplicate field `base_scale`") }
+                base_scale = .Some(r.read_f32()?)
+            },
+            "peak_scale" => {
+                if peak_scale is .Some(_) { fail malformed(.Data, "duplicate field `peak_scale`") }
+                peak_scale = .Some(r.read_f32()?)
+            },
+            "settle_scale" => {
+                if settle_scale is .Some(_) { fail malformed(.Data, "duplicate field `settle_scale`") }
+                settle_scale = .Some(r.read_f32()?)
+            },
+            "peak_at" => {
+                if peak_at is .Some(_) { fail malformed(.Data, "duplicate field `peak_at`") }
+                peak_at = .Some(r.read_f32()?)
+            },
+            "easing" => {
+                if easing is .Some(_) { fail malformed(.Data, "duplicate field `easing`") }
+                easing = .Some(parse_caption_easing(r.read_str()?)?)
+            },
+            _ => fail malformed(.Data, "unknown field `$key`"),
+        }
+    }
+    let .Some(bs) = base_scale else { fail malformed(.Data, "missing field `base_scale`") }
+    let .Some(ps) = peak_scale else { fail malformed(.Data, "missing field `peak_scale`") }
+    let .Some(ss) = settle_scale else { fail malformed(.Data, "missing field `settle_scale`") }
+    let .Some(pa) = peak_at else { fail malformed(.Data, "missing field `peak_at`") }
+    let .Some(ev) = easing else { fail malformed(.Data, "missing field `easing`") }
+    CaptionScaleCurve {
+        base_scale: bs,
+        peak_scale: ps,
+        settle_scale: ss,
+        peak_at: pa,
+        easing: ev,
+    }
+}
+
+pub fn write_caption_scale_curve(c: CaptionScaleCurve, mut w: std.json.Writer) {
+    w.begin_object()
+    w.field_f32("base_scale", c.base_scale)
+    w.field_f32("peak_scale", c.peak_scale)
+    w.field_f32("settle_scale", c.settle_scale)
+    w.field_f32("peak_at", c.peak_at)
+    w.field_str("easing", c.easing.as_str())
+    w.end_object()
+}
+
+pub fn decode_caption_pill_style(mut r: JsonReader) -> CaptionPillStyle fails { DocError } {
+    r.begin_object()?
+    let scope: Option<CaptionPillScope> = .None
+    let color: Option<ColorRgba> = .None
+    let padding_x: Option<f32> = .None
+    let padding_y: Option<f32> = .None
+    let corner_radius: Option<f32> = .None
+    let first = true
+    while r.next_key(first)? is .Some(key) {
+        first = false
+        match key {
+            "scope" => {
+                if scope is .Some(_) { fail malformed(.Data, "duplicate field `scope`") }
+                scope = .Some(parse_caption_pill_scope(r.read_str()?)?)
+            },
+            "color" => {
+                if color is .Some(_) { fail malformed(.Data, "duplicate field `color`") }
+                color = .Some(decode_color_rgba(mut r)?)
+            },
+            "padding_x" => {
+                if padding_x is .Some(_) { fail malformed(.Data, "duplicate field `padding_x`") }
+                padding_x = .Some(r.read_f32()?)
+            },
+            "padding_y" => {
+                if padding_y is .Some(_) { fail malformed(.Data, "duplicate field `padding_y`") }
+                padding_y = .Some(r.read_f32()?)
+            },
+            "corner_radius" => {
+                if corner_radius is .Some(_) { fail malformed(.Data, "duplicate field `corner_radius`") }
+                corner_radius = .Some(r.read_f32()?)
+            },
+            _ => fail malformed(.Data, "unknown field `$key`"),
+        }
+    }
+    let .Some(sv) = scope else { fail malformed(.Data, "missing field `scope`") }
+    let .Some(cv) = color else { fail malformed(.Data, "missing field `color`") }
+    let .Some(pxv) = padding_x else { fail malformed(.Data, "missing field `padding_x`") }
+    let .Some(pyv) = padding_y else { fail malformed(.Data, "missing field `padding_y`") }
+    let .Some(crv) = corner_radius else { fail malformed(.Data, "missing field `corner_radius`") }
+    CaptionPillStyle {
+        scope: sv,
+        color: cv,
+        padding_x: pxv,
+        padding_y: pyv,
+        corner_radius: crv,
+    }
+}
+
+pub fn write_caption_pill_style(p: CaptionPillStyle, mut w: std.json.Writer) {
+    w.begin_object()
+    w.field_str("scope", p.scope.as_str())
+    w.key("color")
+    write_color_rgba(p.color, mut w)
+    w.field_f32("padding_x", p.padding_x)
+    w.field_f32("padding_y", p.padding_y)
+    w.field_f32("corner_radius", p.corner_radius)
+    w.end_object()
+}
+
+pub fn decode_caption_outline_style(mut r: JsonReader) -> CaptionOutlineStyle fails { DocError } {
+    r.begin_object()?
+    let color: Option<ColorRgba> = .None
+    let width_px: Option<f32> = .None
+    let first = true
+    while r.next_key(first)? is .Some(key) {
+        first = false
+        match key {
+            "color" => {
+                if color is .Some(_) { fail malformed(.Data, "duplicate field `color`") }
+                color = .Some(decode_color_rgba(mut r)?)
+            },
+            "width_px" => {
+                if width_px is .Some(_) { fail malformed(.Data, "duplicate field `width_px`") }
+                width_px = .Some(r.read_f32()?)
+            },
+            _ => fail malformed(.Data, "unknown field `$key`"),
+        }
+    }
+    let .Some(cv) = color else { fail malformed(.Data, "missing field `color`") }
+    let .Some(wv) = width_px else { fail malformed(.Data, "missing field `width_px`") }
+    CaptionOutlineStyle { color: cv, width_px: wv }
+}
+
+pub fn write_caption_outline_style(o: CaptionOutlineStyle, mut w: std.json.Writer) {
+    w.begin_object()
+    w.key("color")
+    write_color_rgba(o.color, mut w)
+    w.field_f32("width_px", o.width_px)
+    w.end_object()
+}
+
+pub fn decode_caption_shadow_style(mut r: JsonReader) -> CaptionShadowStyle fails { DocError } {
+    r.begin_object()?
+    let color: Option<ColorRgba> = .None
+    let offset_x: Option<f32> = .None
+    let offset_y: Option<f32> = .None
+    let blur_px: Option<f32> = .None
+    let first = true
+    while r.next_key(first)? is .Some(key) {
+        first = false
+        match key {
+            "color" => {
+                if color is .Some(_) { fail malformed(.Data, "duplicate field `color`") }
+                color = .Some(decode_color_rgba(mut r)?)
+            },
+            "offset_x" => {
+                if offset_x is .Some(_) { fail malformed(.Data, "duplicate field `offset_x`") }
+                offset_x = .Some(r.read_f32()?)
+            },
+            "offset_y" => {
+                if offset_y is .Some(_) { fail malformed(.Data, "duplicate field `offset_y`") }
+                offset_y = .Some(r.read_f32()?)
+            },
+            "blur_px" => {
+                if blur_px is .Some(_) { fail malformed(.Data, "duplicate field `blur_px`") }
+                blur_px = .Some(r.read_f32()?)
+            },
+            _ => fail malformed(.Data, "unknown field `$key`"),
+        }
+    }
+    let .Some(cv) = color else { fail malformed(.Data, "missing field `color`") }
+    let .Some(oxv) = offset_x else { fail malformed(.Data, "missing field `offset_x`") }
+    let .Some(oyv) = offset_y else { fail malformed(.Data, "missing field `offset_y`") }
+    let .Some(bpv) = blur_px else { fail malformed(.Data, "missing field `blur_px`") }
+    CaptionShadowStyle { color: cv, offset_x: oxv, offset_y: oyv, blur_px: bpv }
+}
+
+pub fn write_caption_shadow_style(s: CaptionShadowStyle, mut w: std.json.Writer) {
+    w.begin_object()
+    w.key("color")
+    write_color_rgba(s.color, mut w)
+    w.field_f32("offset_x", s.offset_x)
+    w.field_f32("offset_y", s.offset_y)
+    w.field_f32("blur_px", s.blur_px)
+    w.end_object()
+}
+
+pub fn decode_caption_style(mut r: JsonReader) -> CaptionStyle fails { DocError } {
+    r.begin_object()?
+    let mode: Option<CaptionAnimationMode> = .None
+    let font_family: Option<str> = .None
+    let seen_font_size = false
+    let font_size: Option<f32> = .None
+    let font_weight: Option<u16> = .None
+    let active_font_weight: Option<u16> = .None
+    let alignment: Option<TextAlignment> = .None
+    let seen_max_width = false
+    let max_width: Option<f32> = .None
+    let max_words_per_line: Option<u8> = .None
+    let seen_max_gap_ticks = false
+    let max_gap_ticks: Option<zonda.time.Ticks> = .None
+    let base_color: Option<ColorRgba> = .None
+    let active_color: Option<ColorRgba> = .None
+    let spoken_color: Option<ColorRgba> = .None
+    let scale_curve: Option<CaptionScaleCurve> = .None
+    let seen_background_pill = false
+    let background_pill: Option<CaptionPillStyle> = .None
+    let seen_outline = false
+    let outline: Option<CaptionOutlineStyle> = .None
+    let seen_shadow = false
+    let shadow: Option<CaptionShadowStyle> = .None
+    let first = true
+    while r.next_key(first)? is .Some(key) {
+        first = false
+        match key {
+            "mode" => {
+                if mode is .Some(_) { fail malformed(.Data, "duplicate field `mode`") }
+                mode = .Some(parse_caption_animation_mode(r.read_str()?)?)
+            },
+            "font_family" => {
+                if font_family is .Some(_) { fail malformed(.Data, "duplicate field `font_family`") }
+                font_family = .Some(r.read_str()?)
+            },
+            "font_size" => {
+                if seen_font_size { fail malformed(.Data, "duplicate field `font_size`") }
+                seen_font_size = true
+                font_size = doc_json_read_opt_f32(mut r)?
+            },
+            "font_weight" => {
+                if font_weight is .Some(_) { fail malformed(.Data, "duplicate field `font_weight`") }
+                font_weight = .Some(doc_json_read_u16(mut r)?)
+            },
+            "active_font_weight" => {
+                if active_font_weight is .Some(_) { fail malformed(.Data, "duplicate field `active_font_weight`") }
+                active_font_weight = .Some(doc_json_read_u16(mut r)?)
+            },
+            "alignment" => {
+                if alignment is .Some(_) { fail malformed(.Data, "duplicate field `alignment`") }
+                alignment = .Some(parse_text_alignment(r.read_str()?)?)
+            },
+            "max_width" => {
+                if seen_max_width { fail malformed(.Data, "duplicate field `max_width`") }
+                seen_max_width = true
+                max_width = doc_json_read_opt_f32(mut r)?
+            },
+            "max_words_per_line" => {
+                if max_words_per_line is .Some(_) { fail malformed(.Data, "duplicate field `max_words_per_line`") }
+                max_words_per_line = .Some(doc_json_read_u8(mut r)?)
+            },
+            "max_gap_ticks" => {
+                if seen_max_gap_ticks { fail malformed(.Data, "duplicate field `max_gap_ticks`") }
+                seen_max_gap_ticks = true
+                max_gap_ticks = doc_json_read_opt_ticks(mut r)?
+            },
+            "base_color" => {
+                if base_color is .Some(_) { fail malformed(.Data, "duplicate field `base_color`") }
+                base_color = .Some(decode_color_rgba(mut r)?)
+            },
+            "active_color" => {
+                if active_color is .Some(_) { fail malformed(.Data, "duplicate field `active_color`") }
+                active_color = .Some(decode_color_rgba(mut r)?)
+            },
+            "spoken_color" => {
+                if spoken_color is .Some(_) { fail malformed(.Data, "duplicate field `spoken_color`") }
+                spoken_color = .Some(decode_color_rgba(mut r)?)
+            },
+            "scale_curve" => {
+                if scale_curve is .Some(_) { fail malformed(.Data, "duplicate field `scale_curve`") }
+                scale_curve = .Some(decode_caption_scale_curve(mut r)?)
+            },
+            "background_pill" => {
+                if seen_background_pill { fail malformed(.Data, "duplicate field `background_pill`") }
+                seen_background_pill = true
+                if !doc_json_try_null(mut r) {
+                    background_pill = .Some(decode_caption_pill_style(mut r)?)
+                }
+            },
+            "outline" => {
+                if seen_outline { fail malformed(.Data, "duplicate field `outline`") }
+                seen_outline = true
+                if !doc_json_try_null(mut r) {
+                    outline = .Some(decode_caption_outline_style(mut r)?)
+                }
+            },
+            "shadow" => {
+                if seen_shadow { fail malformed(.Data, "duplicate field `shadow`") }
+                seen_shadow = true
+                if !doc_json_try_null(mut r) {
+                    shadow = .Some(decode_caption_shadow_style(mut r)?)
+                }
+            },
+            _ => fail malformed(.Data, "unknown field `$key`"),
+        }
+    }
+    let .Some(mv) = mode else { fail malformed(.Data, "missing field `mode`") }
+    let .Some(ffv) = font_family else { fail malformed(.Data, "missing field `font_family`") }
+    let .Some(fwv) = font_weight else { fail malformed(.Data, "missing field `font_weight`") }
+    let .Some(afwv) = active_font_weight else { fail malformed(.Data, "missing field `active_font_weight`") }
+    let .Some(av) = alignment else { fail malformed(.Data, "missing field `alignment`") }
+    let .Some(mwpl) = max_words_per_line else { fail malformed(.Data, "missing field `max_words_per_line`") }
+    let .Some(bcv) = base_color else { fail malformed(.Data, "missing field `base_color`") }
+    let .Some(acv) = active_color else { fail malformed(.Data, "missing field `active_color`") }
+    let .Some(scv) = spoken_color else { fail malformed(.Data, "missing field `spoken_color`") }
+    let .Some(scc) = scale_curve else { fail malformed(.Data, "missing field `scale_curve`") }
+    CaptionStyle {
+        mode: mv,
+        font_family: move ffv,
+        font_size,
+        font_weight: fwv,
+        active_font_weight: afwv,
+        alignment: av,
+        max_width,
+        max_words_per_line: mwpl,
+        max_gap_ticks,
+        base_color: bcv,
+        active_color: acv,
+        spoken_color: scv,
+        scale_curve: scc,
+        background_pill,
+        outline,
+        shadow,
+    }
+}
+
+pub fn write_caption_style(s: CaptionStyle, mut w: std.json.Writer) {
+    w.begin_object()
+    w.field_str("mode", s.mode.as_str())
+    w.field_str("font_family", s.font_family)
+    if s.font_size is .Some(size) { w.field_f32("font_size", size) }
+    w.field_u64("font_weight", s.font_weight.to_u64())
+    w.field_u64("active_font_weight", s.active_font_weight.to_u64())
+    w.field_str("alignment", s.alignment.as_str())
+    if s.max_width is .Some(width) { w.field_f32("max_width", width) }
+    w.field_u64("max_words_per_line", s.max_words_per_line.to_u64())
+    if s.max_gap_ticks is .Some(gap) { w.field_i64("max_gap_ticks", gap.as_i64()) }
+    w.key("base_color")
+    write_color_rgba(s.base_color, mut w)
+    w.key("active_color")
+    write_color_rgba(s.active_color, mut w)
+    w.key("spoken_color")
+    write_color_rgba(s.spoken_color, mut w)
+    w.key("scale_curve")
+    write_caption_scale_curve(s.scale_curve, mut w)
+    if s.background_pill is .Some(pill) {
+        w.key("background_pill")
+        write_caption_pill_style(pill, mut w)
+    }
+    if s.outline is .Some(outline) {
+        w.key("outline")
+        write_caption_outline_style(outline, mut w)
+    }
+    if s.shadow is .Some(shadow) {
+        w.key("shadow")
+        write_caption_shadow_style(shadow, mut w)
+    }
+    w.end_object()
+}
+
+pub fn decode_applied_caption_style_ref(mut r: JsonReader) -> AppliedCaptionStyleRef fails { DocError } {
+    r.begin_object()?
+    let seen_preset = false
+    let preset_id: Option<str> = .None
+    let seen_plugin = false
+    let plugin_id: Option<str> = .None
+    let style: Option<CaptionStyle> = .None
+    let first = true
+    while r.next_key(first)? is .Some(key) {
+        first = false
+        match key {
+            "preset_id" => {
+                if seen_preset { fail malformed(.Data, "duplicate field `preset_id`") }
+                seen_preset = true
+                preset_id = doc_json_read_opt_str(mut r)?
+            },
+            "plugin_id" => {
+                if seen_plugin { fail malformed(.Data, "duplicate field `plugin_id`") }
+                seen_plugin = true
+                plugin_id = doc_json_read_opt_str(mut r)?
+            },
+            "style" => {
+                if style is .Some(_) { fail malformed(.Data, "duplicate field `style`") }
+                style = .Some(decode_caption_style(mut r)?)
+            },
+            _ => fail malformed(.Data, "unknown field `$key`"),
+        }
+    }
+    let .Some(sv) = style else { fail malformed(.Data, "missing field `style`") }
+    AppliedCaptionStyleRef { preset_id, plugin_id, style: sv }
+}
+
+pub fn write_applied_caption_style_ref(a: AppliedCaptionStyleRef, mut w: std.json.Writer) {
+    w.begin_object()
+    if a.preset_id is .Some(pid) { w.field_str("preset_id", pid) }
+    if a.plugin_id is .Some(plid) { w.field_str("plugin_id", plid) }
+    w.key("style")
+    write_caption_style(a.style, mut w)
+    w.end_object()
+}
+
+pub fn decode_caption_track_style(mut r: JsonReader) -> CaptionTrackStyle fails { DocError } {
+    r.begin_object()?
+    let seen_track_style = false
+    let track_style: Option<AppliedCaptionStyleRef> = .None
+    let clip_styles: Option<Map<str, AppliedCaptionStyleRef>> = .None
+    let first = true
+    while r.next_key(first)? is .Some(key) {
+        first = false
+        match key {
+            "track_style" => {
+                if seen_track_style { fail malformed(.Data, "duplicate field `track_style`") }
+                seen_track_style = true
+                if !doc_json_try_null(mut r) {
+                    track_style = .Some(decode_applied_caption_style_ref(mut r)?)
+                }
+            },
+            "clip_styles" => {
+                if clip_styles is .Some(_) { fail malformed(.Data, "duplicate field `clip_styles`") }
+                r.begin_object()?
+                let map: Map<str, AppliedCaptionStyleRef> = Map.new()
+                let first_c = true
+                while r.next_key(first_c)? is .Some(clip_id) {
+                    first_c = false
+                    let value = decode_applied_caption_style_ref(mut r)?
+                    map.insert(move clip_id, move value)
+                }
+                clip_styles = .Some(move map)
+            },
+            _ => fail malformed(.Data, "unknown field `$key`"),
+        }
+    }
+    let cs = match clip_styles {
+        .Some(m) => move m,
+        .None => Map.new(),
+    }
+    CaptionTrackStyle { track_style, clip_styles: move cs }
+}
+
+pub fn write_caption_track_style(t: CaptionTrackStyle, mut w: std.json.Writer) {
+    w.begin_object()
+    if t.track_style is .Some(ts) {
+        w.key("track_style")
+        write_applied_caption_style_ref(ts, mut w)
+    }
+    if t.clip_styles.len() > 0 {
+        w.key("clip_styles")
+        w.begin_object()
+        for clip_id in sorted_keys(t.clip_styles) {
+            let .Some(style_ref) = t.clip_styles.get_view(clip_id) else { continue }
+            w.key(clip_id)
+            write_applied_caption_style_ref(style_ref, mut w)
+        }
+        w.end_object()
+    }
+    w.end_object()
+}
+
+pub fn decode_applied_caption_styles_ext(
+    mut r: JsonReader,
+) -> AppliedCaptionStylesExt fails { DocError } {
+    r.begin_object()?
+    let schema_version: Option<u32> = .None
+    let tracks: Option<Map<str, Map<str, CaptionTrackStyle>>> = .None
+    let first = true
+    while r.next_key(first)? is .Some(key) {
+        first = false
+        match key {
+            "schema_version" => {
+                if schema_version is .Some(_) { fail malformed(.Data, "duplicate field `schema_version`") }
+                schema_version = .Some(doc_json_read_u32(mut r)?)
+            },
+            "tracks" => {
+                if tracks is .Some(_) { fail malformed(.Data, "duplicate field `tracks`") }
+                r.begin_object()?
+                let outer: Map<str, Map<str, CaptionTrackStyle>> = Map.new()
+                let first_c = true
+                while r.next_key(first_c)? is .Some(comp_id) {
+                    first_c = false
+                    r.begin_object()?
+                    let inner: Map<str, CaptionTrackStyle> = Map.new()
+                    let first_t = true
+                    while r.next_key(first_t)? is .Some(track_id) {
+                        first_t = false
+                        let value = decode_caption_track_style(mut r)?
+                        inner.insert(move track_id, move value)
+                    }
+                    outer.insert(move comp_id, move inner)
+                }
+                tracks = .Some(move outer)
+            },
+            _ => fail malformed(.Data, "unknown field `$key`"),
+        }
+    }
+    let .Some(sv) = schema_version else { fail malformed(.Data, "missing field `schema_version`") }
+    let tr = match tracks {
+        .Some(m) => move m,
+        .None => Map.new(),
+    }
+    AppliedCaptionStylesExt { schema_version: sv, tracks: move tr }
+}
+
+pub fn write_applied_caption_styles_ext(e: AppliedCaptionStylesExt, mut w: std.json.Writer) {
+    w.begin_object()
+    w.field_u64("schema_version", e.schema_version.to_u64())
+    w.key("tracks")
+    w.begin_object()
+    for comp_id in sorted_keys(e.tracks) {
+        let .Some(comp_tracks) = e.tracks.get_view(comp_id) else { continue }
+        w.key(comp_id)
+        w.begin_object()
+        for track_id in sorted_keys(comp_tracks) {
+            let .Some(track_style) = comp_tracks.get_view(track_id) else { continue }
+            w.key(track_id)
+            write_caption_track_style(track_style, mut w)
+        }
+        w.end_object()
+    }
+    w.end_object()
+    w.end_object()
+}
