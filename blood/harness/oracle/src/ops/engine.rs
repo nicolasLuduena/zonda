@@ -5,8 +5,10 @@ use std::fmt::Debug;
 use std::path::Path;
 
 use serde_json::{Value, json};
-use zonda_doc::{Project, init_project_in_dir};
-use zonda_engine::{CommandBus, EngineError, ProjectEngine, SnapshotKind};
+use zonda_doc::{INTERNALS_DIR_NAME, Project, init_project_in_dir, save_project_dir};
+use zonda_engine::{
+    CommandBus, EngineError, ProjectEngine, SnapshotKind, UNDO_HISTORY_FILE_NAME,
+};
 use zonda_proto::{DocumentDiff, Transaction};
 
 use super::{Table, answer, bad, domain, missing, ok, part, text};
@@ -37,6 +39,12 @@ pub const OPS: Table = &[
     ("engine.restore", |a| {
         diff(open(a)?.restore_snapshot(text(a, "id")?))
     }),
+    // Phase 1 disk-backed project store (without snapshots)
+    ("store.seed", store_seed),
+    ("store.state", store_state),
+    ("store.commit", store_commit),
+    ("store.undo", |a| diff(open(a)?.undo())),
+    ("store.redo", |a| diff(open(a)?.redo())),
 ];
 
 /// Answers `{"steps":[{"ok":..} or {"err":..}, ..], ..}`. The driver knows this form and counts the
@@ -188,6 +196,52 @@ fn engine_open(a: &Args) -> Answer {
 
 fn open(a: &Args) -> Result<ProjectEngine, Fail> {
     domain(ProjectEngine::open(Path::new(text(a, "dir")?)))
+}
+
+fn json_text_arg(a: &Args, key: &str) -> Result<String, Fail> {
+    let val = part(a, key)?;
+    Ok(match val.as_str() {
+        Some(s) => s.to_string(),
+        None => val.to_string(),
+    })
+}
+
+fn store_seed(a: &Args) -> Answer {
+    let dir = Path::new(text(a, "dir")?);
+    let project_str = json_text_arg(a, "project")?;
+    let project = domain(Project::from_json_str(&project_str).map_err(EngineError::Doc))?;
+    std::fs::create_dir_all(dir).map_err(|e| Fail::BadRequest(e.to_string()))?;
+    domain(save_project_dir(dir, &project).map_err(EngineError::Doc))?;
+    answer(project.to_json_pretty().map_err(EngineError::Doc))
+}
+
+fn store_state(a: &Args) -> Answer {
+    let engine = open(a)?;
+    let history_path = engine
+        .project_dir()
+        .join(INTERNALS_DIR_NAME)
+        .join(UNDO_HISTORY_FILE_NAME);
+    let history = if history_path.exists() {
+        Some(std::fs::read_to_string(&history_path).map_err(|e| Fail::BadRequest(e.to_string()))?)
+    } else {
+        None
+    };
+    Ok(format!(
+        "{{\"project\":{},\"revision\":{},\"can_undo\":{},\"can_redo\":{},\"undo_len\":{},\"redo_len\":{},\"history\":{}}}",
+        answer(engine.project().to_json_pretty().map_err(EngineError::Doc))?,
+        engine.revision(),
+        engine.can_undo(),
+        engine.can_redo(),
+        engine.undo_len(),
+        engine.redo_len(),
+        ok(history)?,
+    ))
+}
+
+fn store_commit(a: &Args) -> Answer {
+    let tx_str = json_text_arg(a, "tx")?;
+    let tx = domain(Transaction::from_json_str(&tx_str).map_err(EngineError::Proto))?;
+    diff(open(a)?.commit(tx, text(a, "at")?))
 }
 
 /// Diffs are compared as the exact text `zonda --json` prints.
