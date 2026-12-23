@@ -1,0 +1,166 @@
+namespace zonda.data
+
+@derive(std.Json)
+struct DigestEntry {
+    filter: str,
+    sha256: str,
+}
+
+@derive(std.Json)
+struct SchemaDigests {
+    no_filter: str,
+    categories: Vec<DigestEntry>,
+    commands: Vec<DigestEntry>,
+    titles: Vec<DigestEntry>,
+    unknown: Vec<DigestEntry>,
+}
+
+priv fn ascii_lower(s: str) -> str {
+    let out = std.bytes.Bytes.with_capacity(s.len())
+    for i in 0..s.len() {
+        let b = s.byte(i)
+        if b >= 65u8 && b <= 90u8 {
+            out.push_byte(b + 32u8)
+        } else {
+            out.push_byte(b)
+        }
+    }
+    out.to_str() ?? ""
+}
+
+priv fn sha256_hex(text: str) -> str {
+    std.enc.hex_32(std.crypto.sha256(std.bytes.of_str(text).view_of()))
+}
+
+priv fn command_digest(filter: str) -> str {
+    sha256_hex(command_schema(.Some(filter.clone())))
+}
+
+priv fn check_digest(entry: DigestEntry) needs { std.test.Asserts } {
+    assert command_digest(entry.filter) == entry.sha256
+}
+
+test "command_schema equals Rust for no filter, every command, category and title, and an unknown filter" {
+    let digests = std.json.decode<SchemaDigests>(COMMAND_SCHEMA_DIGESTS_JSON)?
+    assert command_schema(.None) == COMMAND_SCHEMA_JSON
+    let none_digest = sha256_hex(command_schema(.None))
+    assert none_digest == digests.no_filter
+    for entry in digests.categories {
+        check_digest(entry)
+    }
+    for entry in digests.commands {
+        check_digest(entry)
+    }
+    for entry in digests.titles {
+        check_digest(entry)
+    }
+    for entry in digests.unknown {
+        check_digest(entry)
+    }
+    assert command_schema(.Some("not_a_command")).contains("\"oneOf\":[]")
+}
+
+test "tools and skills contain none of the left-out names or terms" {
+    let tools_lower = ascii_lower(TOOL_DESCRIPTORS_JSON)
+    let skills_lower = ascii_lower(BUILTIN_STARTER_SKILLS_JSON)
+    let needles = [
+        "brand kit",
+        "kit de marca",
+        "apply_brand_kit",
+        "create_brand_kit",
+        "instantiate_copy_template",
+        "evaluate_copy_guide",
+        "pdf",
+    ]
+    for needle in needles {
+        assert !tools_lower.contains(needle)
+        assert !skills_lower.contains(needle)
+    }
+    assert !tools_lower.contains("brand_kits")
+    assert !tools_lower.contains("social_copy")
+}
+
+test "builtin manifests, commands and tool descriptors are present" {
+    for kind in [
+        "platform_presets",
+        "whisper",
+        "video_gen",
+        "image_gen",
+        "image_gen_byok",
+        "image_gen_local",
+        "image_gen_templates",
+        "starter_skills",
+        "caption_styles",
+        "shader_pack",
+    ] {
+        assert builtin(kind).is_some()
+    }
+    assert builtin("not_a_kind").is_none()
+
+    let tools = std.json.Value.parse(tool_descriptors())?
+    assert tools.len() == 40
+    let commands = std.json.Value.parse(builtin_commands())?
+    assert commands.len() == 10
+    assert !builtin_commands().contains("brand_kit.apply")
+
+    let skills = std.json.Value.parse(builtin("starter_skills") ?? "")?
+    assert skills.len() == 5
+    for id in ["hook-writer", "repurposer", "ad-variant-matrix", "visual-brand-qa", "design-cheat-sheet"] {
+        assert builtin("starter_skills").is_some() && (builtin("starter_skills") ?? "").contains(id)
+    }
+}
+
+test "builtin effects have all six known texts and digest lookups" {
+    let effects = builtin_effects()
+    assert effects.len() == 6
+    let expected = [
+        ("color-grade", "filter", "79d7636d8184d2f2f934a2ed9aff75b90642d1bb9adf982ee495848d05559268"),
+        ("vignette", "filter", "1adb23626d4ceb9335a12af4e64ae32aa9feb77eccb3525d3546e7e6a7fe77d9"),
+        ("crossfade", "transition", "3c352ee1d738cb7fb810656ecbac3a083b39440f74aaf681b43ff5ea4332f7db"),
+        ("wipe-horizontal", "transition", "8babb1375d47b6289e9db2b6a3b1749908474cf4c48d30cadadf0de3a4adce11"),
+        ("crossfade", "transition", "bd4d7b389cf12883ade85621050eedd6afa813d3a876889fd7abd71854049e5a"),
+        ("wipe-horizontal", "transition", "43d441f6c23e3dc843eaca977cf783029e0b807d7d9bdcbbbab2431bc9973535"),
+    ]
+    for effect in effects {
+        assert sha256_hex(effect.wgsl) == effect.sha256
+        let matched = false
+        for (id, kind, digest) in expected {
+            if effect.id == id && effect.kind == kind && effect.sha256 == digest {
+                matched = true
+            }
+        }
+        assert matched
+    }
+
+    let color = builtin_effect("color-grade")
+    assert color is .Some(_)
+    assert builtin_effect("no-such-effect").is_none()
+    assert builtin_effect_digest("color-grade") == .Some("79d7636d8184d2f2f934a2ed9aff75b90642d1bb9adf982ee495848d05559268")
+    assert builtin_effect_wgsl("crossfade") is .Some(_)
+    assert builtin_effect_wgsl("no-such-effect").is_none()
+
+    let current = builtin_effect_by_digest(
+        "3c352ee1d738cb7fb810656ecbac3a083b39440f74aaf681b43ff5ea4332f7db",
+        "transition",
+    )
+    assert current is .Some(_)
+    let legacy = builtin_effect_by_digest(
+        "bd4d7b389cf12883ade85621050eedd6afa813d3a876889fd7abd71854049e5a",
+        "transition",
+    )
+    match legacy {
+        .Some(effect) => {
+            assert effect.id == "crossfade"
+            assert effect.version == "0.2.0-0.3.0"
+        },
+        .None => assert false,
+    }
+    assert builtin_effect_by_digest(
+        "bd4d7b389cf12883ade85621050eedd6afa813d3a876889fd7abd71854049e5a",
+        "filter",
+    ).is_none()
+    assert builtin_effect_wgsl_by_digest(
+        "43d441f6c23e3dc843eaca977cf783029e0b807d7d9bdcbbbab2431bc9973535",
+        "transition",
+    ) is .Some(_)
+}
