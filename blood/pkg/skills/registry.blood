@@ -1,0 +1,353 @@
+// Finding skills on disk, ported from the skills part of `crates/zonda-plugin/src/registry.rs`. A bad
+// file never stops the others: it becomes a warning.
+namespace zonda.skills
+
+/// The folder of a project's plugins, `skills/` among them.
+pub const PLUGINS_DIR_NAME: str = "plugins"
+
+/// Rust's `PluginWarningCode`, as far as skills use it.
+@derive(Copy, Eq, Show, std.Json)
+@std.Json(rename_all: "snake_case")
+pub enum SkillWarningCode {
+    NestingTooDeep
+    SkillTooLarge
+    MalformedSkill
+    InvalidSkill
+    PathTraversal
+    TooManyFiles
+    IoError
+}
+
+/// Rust's `PluginSource`: the names that `SkillSource` has in a warning.
+@derive(Copy, Eq, Show, std.Json)
+@std.Json(rename_all: "snake_case")
+pub enum WarningSource {
+    BuiltIn
+    Global
+    ProjectLocal
+}
+
+pub fn SkillSource.warning_source(s: SkillSource) -> WarningSource {
+    match s {
+        .Builtin => .BuiltIn,
+        .Global => .Global,
+        .Project => .ProjectLocal,
+    }
+}
+
+/// Why something on disk was skipped.
+@derive(Eq, Show, std.Json)
+@std.Json(deny_unknown_fields)
+pub struct SkillWarning {
+    pub source: WarningSource
+    pub path: str
+    pub code: SkillWarningCode
+    pub message: str
+}
+
+/// Every skill that was found, the ones that are off included.
+pub struct SkillRegistry {
+    /// Sorted by id.
+    priv skills: Vec<ResolvedSkill> = []
+    priv warnings: Vec<SkillWarning> = []
+}
+
+/// Finds the built-in skills, those in `<config_dir>/skills/` and those in `<project>/plugins/skills/`,
+/// and applies what the user and the project have turned off. Fails only on a `..` in a folder's name.
+pub fn SkillRegistry.discover(config_dir: Option<str>, project_dir: Option<str>) -> SkillRegistry needs { std.sys.Fs } fails { SkillError } {
+    SkillRegistry.discover_with_limits(config_dir, project_dir, SkillLimits {})?
+}
+
+pub fn SkillRegistry.discover_with_limits(
+    config_dir: Option<str>,
+    project_dir: Option<str>,
+    limits: SkillLimits,
+) -> SkillRegistry needs { std.sys.Fs } fails { SkillError } {
+    if config_dir is .Some(dir) { check_no_traversal(dir)? }
+    if project_dir is .Some(dir) { check_no_traversal(dir)? }
+    let found = SkillRegistry {}
+    for skill in move builtin_starter_skills()? { found.register(move skill, .Builtin, .None) }
+    if config_dir is .Some(dir) { found.scan_global(dir, limits) }
+    if project_dir is .Some(dir) { found.scan_project(dir, limits) }
+    let global = match config_dir {
+        .Some(dir) => found.load_global_state(dir, limits),
+        .None => GlobalSkillsState.empty(),
+    }
+    let project: Option<ProjectSkillsExt> = match project_dir {
+        .Some(dir) => found.load_project_ext(dir),
+        .None => .None,
+    }
+    found.apply_disable_state(global, project)
+    found
+}
+
+/// All skills, on and off, sorted by id.
+pub fn SkillRegistry.skills(r: SkillRegistry) -> [ResolvedSkill] from { r } { r.skills.view_of() }
+
+/// The skills that are on, sorted by id.
+pub fn SkillRegistry.active_skills(r: SkillRegistry) -> Vec<ResolvedSkill> {
+    [found.clone() for found in r.skills if found.enabled]
+}
+
+pub fn SkillRegistry.skill(r: SkillRegistry, id: str) -> Option<ResolvedSkill> {
+    let at = r.position(id)
+    if at < r.skills.len() && r.skills[at].skill.id == id { .Some(r.skills[at].clone()) } else { .None }
+}
+
+/// The skill `id` if it is on.
+pub fn SkillRegistry.active_skill(r: SkillRegistry, id: str) -> Option<ResolvedSkill> {
+    match r.skill(id) {
+        .Some(found) if found.enabled => .Some(found.clone()),
+        _ => .None,
+    }
+}
+
+pub fn SkillRegistry.warnings(r: SkillRegistry) -> [SkillWarning] from { r } { r.warnings.view_of() }
+
+/// Sets what is on from both states, without looking at the disk again.
+pub fn SkillRegistry.apply_disable_state(mut r: SkillRegistry, global: GlobalSkillsState, project: Option<ProjectSkillsExt>) {
+    r.apply_global_disable_state(global)
+    r.apply_project_disable_state(project)
+}
+
+/// Applies the user's state and keeps what the project says.
+pub fn SkillRegistry.apply_global_disable_state(mut r: SkillRegistry, global: GlobalSkillsState) {
+    for found in mut r.skills {
+        found.disabled_by_global = global.is_disabled(found.skill.id)
+        found.enabled = !(found.disabled_by_project ?? found.disabled_by_global)
+    }
+}
+
+/// Applies what the project says and keeps the user's state.
+pub fn SkillRegistry.apply_project_disable_state(mut r: SkillRegistry, project: Option<ProjectSkillsExt>) {
+    for found in mut r.skills {
+        found.disabled_by_project = match project {
+            .Some(ext) => ext.disabled_override(found.skill.id),
+            .None => .None,
+        }
+        found.enabled = !(found.disabled_by_project ?? found.disabled_by_global)
+    }
+}
+
+/// Where the skill `id` is or would be.
+priv fn SkillRegistry.position(r: SkillRegistry, id: str) -> u64 {
+    let low: u64 = 0
+    let high = r.skills.len()
+    while low < high {
+        let mid = (low + high) / 2
+        if std.text.cmp(r.skills[mid].skill.id, id) is .Less { low = mid + 1 } else { high = mid }
+    }
+    low
+}
+
+/// Adds a skill. It replaces one with the same id from the same or an earlier source.
+priv fn SkillRegistry.register(mut r: SkillRegistry, move skill: MarkdownSkill, source: SkillSource, path: Option<str>) {
+    let at = r.position(skill.id)
+    let same = at < r.skills.len() && r.skills[at].skill.id == skill.id
+    if same && source.rank() < r.skills[at].source.rank() { return () }
+    let found = ResolvedSkill { skill: move skill, source, enabled: true, path: path.clone() }
+    if same {
+        r.skills[at] = move found
+    } else {
+        r.skills.push(move found)
+        r.skills.sort_by(|a: ResolvedSkill, b: ResolvedSkill| -> std.Ordering { std.text.cmp(a.skill.id, b.skill.id) })
+    }
+}
+
+priv fn SkillRegistry.warn(mut r: SkillRegistry, source: SkillSource, path: str, code: SkillWarningCode, message: str) {
+    r.warnings.push(SkillWarning { source: source.warning_source(), path: path.clone(), code, message: message.clone() })
+}
+
+/// The warning for an error of this package.
+priv fn SkillRegistry.warn_error(mut r: SkillRegistry, source: SkillSource, path: str, e: SkillError) {
+    let code: SkillWarningCode = match e {
+        .SkillTooLarge { .. } | .ManifestTooLarge { .. } | .Doc(.FileTooLarge { .. }) => .SkillTooLarge,
+        .NestingTooDeep { .. } | .Doc(.NestingTooDeep { .. }) => .NestingTooDeep,
+        .MalformedSkill { .. } | .MalformedJson { .. } | .InvalidUtf8 { .. } => .MalformedSkill,
+        .PathTraversal { .. } | .Doc(.PathTraversal { .. }) => .PathTraversal,
+        .UnsupportedSchemaVersion { .. }
+        | .InvalidField { .. }
+        | .Proto(_)
+        | .Doc(.InvalidField { .. })
+        | .Doc(.InvalidProjectName { .. }) => .InvalidSkill,
+        .Doc(_) | .Io { .. } => .IoError,
+    }
+    r.warn(source, path, code, e.message())
+}
+
+/// `dir` with its links resolved, or `.None`, with a warning unless it just isn't there.
+priv fn SkillRegistry.open_root(mut r: SkillRegistry, source: SkillSource, dir: str, what: str) -> Option<str> needs { std.sys.Fs } {
+    let root = try { zonda.doc.canonicalize_existing(dir)? } catch { e => {
+        if !(e is .Io { kind: "NotFound", .. }) {
+            r.warn(source, dir, .IoError, "failed to canonicalize $what directory: ${e.foreign_text() ?? e.message()}")
+        }
+        return .None
+    }}
+    if is_dir(root) { .Some(root) } else { .None }
+}
+
+/// Reads the `skills` folder in `parent`.
+priv fn SkillRegistry.scan_child(mut r: SkillRegistry, source: SkillSource, parent: str, escaped: str, limits: SkillLimits) needs { std.sys.Fs } {
+    let child = try { zonda.doc.verify_existing_child_within_root(parent, SKILLS_DIR_NAME)? } catch {
+        zonda.doc.DocError.PathTraversal { path } => {
+            r.warn(source, path, .PathTraversal, escaped)
+            return ()
+        },
+        e => {
+            r.warn(source, join_path(parent, SKILLS_DIR_NAME), .IoError, e.message())
+            return ()
+        },
+    }
+    let .Some(root) = child else { return () }
+    if !is_dir(root) {
+        let whose = if source is .Global { "global" } else { "project" }
+        r.warn(source, root, .InvalidSkill, "$whose skills path exists but is not a directory")
+        return ()
+    }
+    r.scan_skills_root(source, root, limits)
+}
+
+priv fn SkillRegistry.scan_global(mut r: SkillRegistry, config_dir: str, limits: SkillLimits) needs { std.sys.Fs } {
+    let .Some(root) = r.open_root(.Global, config_dir, "global config") else { return () }
+    r.scan_child(.Global, root, "global skills directory escapes config root via symlink", limits)
+}
+
+priv fn SkillRegistry.scan_project(mut r: SkillRegistry, project_dir: str, limits: SkillLimits) needs { std.sys.Fs } {
+    let .Some(root) = r.open_root(.Project, project_dir, "project") else { return () }
+    // Whoever looks for the other plugins warns about a bad `plugins` folder.
+    let plugins = try zonda.doc.verify_existing_child_within_root(root, PLUGINS_DIR_NAME)
+    let .Ok(.Some(plugins_root)) = plugins else { return () }
+    if !is_dir(plugins_root) { return () }
+    r.scan_child(.Project, plugins_root, "project skills directory escapes plugins root via symlink", limits)
+}
+
+/// A name in a skills folder. On Linux it can be any bytes, and `text` is what Rust shows of them.
+priv struct Entry {
+    text: str
+    raw: Vec<u8>
+}
+
+/// Loads every `.md` file of a skills folder, in the order of their names.
+priv fn SkillRegistry.scan_skills_root(mut r: SkillRegistry, source: SkillSource, root: str, limits: SkillLimits) needs { std.sys.Fs } {
+    let listed = try { std.sys.Fs.list_lossless(root)? } catch { e => {
+        r.warn(source, root, .IoError, "failed to read skills directory: ${e.kind.message()}")
+        return ()
+    }}
+    let entries: Vec<Entry> = []
+    for entry in listed.entries { entries.push(Entry { text: entry.name.clone(), raw: std.bytes.of_str(entry.name) }) }
+    for raw in listed.invalid { entries.push(Entry { text: std.text.from_utf8_lossy(raw), raw: raw.clone() }) }
+    entries.sort_by(|a: Entry, b: Entry| -> std.Ordering { std.text.cmp(a.text, b.text) })
+    let scanned: u64 = 0
+    for entry in entries {
+        if scanned >= limits.max_files {
+            r.warn(source, root, .TooManyFiles, "skills directory exceeded maximum scanned entry limit (${limits.max_files})")
+            return ()
+        }
+        scanned += 1
+        r.scan_entry(source, root, entry, limits)
+    }
+}
+
+priv fn SkillRegistry.scan_entry(mut r: SkillRegistry, source: SkillSource, root: str, entry: Entry, limits: SkillLimits) needs { std.sys.Fs } {
+    let shown = join_path(root, entry.text)
+    let utf8 = try std.text.from_utf8_slice(entry.raw)
+    let file = match utf8 {
+        .Ok(name) => {
+            let resolved = try { zonda.doc.canonicalize_existing(join_path(root, name))? } catch { e => {
+                if e is .Io { kind: "NotFound", .. } {
+                    r.warn(source, shown, .PathTraversal, "dangling symlink or unreadable skill entry rejected")
+                } else {
+                    r.warn(source, shown, .IoError, "failed to resolve skill entry `$name`: ${e.foreign_text() ?? e.message()}")
+                }
+                return ()
+            }}
+            if !is_within(resolved, root) {
+                r.warn(source, shown, .PathTraversal, "skill entry escapes skills root via symlink")
+                return ()
+            }
+            if !is_file(resolved) { return () }
+            std.path.OsPath.from_str(resolved)
+        },
+        .Err(_) => {
+            // `Fs.resolve` can't be asked about such a name, so a link with one is never followed.
+            let path = std.path.OsPath.from_bytes(raw_path(root, entry.raw))
+            let kind = try { std.sys.Fs.stat_os(path)?.kind } catch { std.sys.IoError { .. } => return () }
+            if kind is .Symlink {
+                r.warn(source, shown, .PathTraversal, "skill entry escapes skills root via symlink")
+            }
+            if !(kind is .File) { return () }
+            path
+        },
+    }
+    let .Some(stem) = markdown_stem(entry.raw) else { return () }
+    let id: Option<str> = try { Option.Some(std.text.from_utf8_slice(stem)?) } catch { std.Malformed { .. } => .None }
+    r.load_file(source, file, id, limits.max_skill_bytes)
+}
+
+priv fn raw_path(root: str, name: [u8]) -> Vec<u8> {
+    let out = std.bytes.of_str(join_path(root, ""))
+    for b in name { out.push(b) }
+    out
+}
+
+/// What stands before the `.md` of a file name, or `.None` if it has no such ending.
+priv fn markdown_stem(name: [u8]) -> Option<Vec<u8>> {
+    let n = name.len()
+    if n < 4 || name[n - 3] != '.' { return .None }
+    if (name[n - 2] != 'm' && name[n - 2] != 'M') || (name[n - 1] != 'd' && name[n - 1] != 'D') { return .None }
+    .Some(name[..n - 3].to_vec())
+}
+
+priv fn SkillRegistry.load_file(mut r: SkillRegistry, source: SkillSource, file: std.path.OsPath, fallback_id: Option<str>, max: u64) needs { std.sys.Fs } {
+    let shown = std.text.from_utf8_lossy(file.view_of())
+    let bytes = try { read_bounded(file, max)? } catch {
+        zonda.doc.DocError.FileTooLarge { actual, .. } => {
+            r.warn(source, shown, .SkillTooLarge, "skill markdown exceeds size limit ($actual bytes > $max bytes)")
+            return ()
+        },
+        e => {
+            r.warn(source, shown, .IoError, e.message())
+            return ()
+        },
+    }
+    let skill = try { MarkdownSkill.parse_bytes(bytes, fallback_id, max)? } catch { e => {
+        r.warn_error(source, shown, e)
+        return ()
+    }}
+    r.register(move skill, source, .Some(shown))
+}
+
+/// The user's state, or a warning and nothing turned off.
+priv fn SkillRegistry.load_global_state(mut r: SkillRegistry, config_dir: str, limits: SkillLimits) -> GlobalSkillsState needs { std.sys.Fs } {
+    try { GlobalSkillsState.load_with_limits(config_dir, limits)? } catch { e => {
+        r.warn_error(.Global, join_path(config_dir, SKILLS_STATE_FILE_NAME), e)
+        GlobalSkillsState.empty()
+    }}
+}
+
+/// What the project's `zonda.json` says about skills. A folder that isn't a project says nothing.
+priv fn SkillRegistry.load_project_ext(mut r: SkillRegistry, project_dir: str) -> Option<ProjectSkillsExt> needs { std.sys.Fs } {
+    let resolved = try zonda.doc.canonicalize_existing(project_dir)
+    let .Ok(root) = resolved else { return .None }
+    if !is_dir(root) { return .None }
+    let document = join_path(root, zonda.doc.PROJECT_FILE_NAME)
+    let child = try { zonda.doc.verify_existing_child_within_root(root, zonda.doc.PROJECT_FILE_NAME)? } catch {
+        zonda.doc.DocError.PathTraversal { path } => {
+            r.warn(.Project, path, .PathTraversal, "zonda.json escapes project root via symlink")
+            return .None
+        },
+        e => {
+            r.warn(.Project, document, .IoError, e.message())
+            return .None
+        },
+    }
+    if child is .None { return .None }
+    let project = try { zonda.doc.load_project_dir(root)? } catch { e => {
+        r.warn(.Project, document, .InvalidSkill, "failed to read project skill overrides from zonda.json: ${e.message()}")
+        return .None
+    }}
+    try { read_project_skills_ext(project)? } catch { e => {
+        r.warn_error(.Project, document, e)
+        .None
+    }}
+}

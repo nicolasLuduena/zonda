@@ -1,0 +1,402 @@
+// `zonda.caption_styles` operations for the comparison harness.
+namespace zonda.subject
+
+@derive(Copy, std.Json)
+@std.Json(deny_unknown_fields)
+priv struct CaptionStylesLimitsArg {
+    max_bytes: u64 = 262_144u64
+    max_depth: u64 = 32u64
+    max_files: u64 = 256u64
+}
+
+@derive(std.Json)
+@std.Json(deny_unknown_fields)
+priv struct CaptionStylesSetupFile {
+    kind: str
+    path: str
+    text: Option<str> = .None
+    hex: Option<str> = .None
+    target: Option<str> = .None
+}
+
+@derive(std.Json)
+@std.Json(deny_unknown_fields)
+priv struct CaptionStylesDiscoverArgs {
+    use_global: bool = true
+    use_project: bool = true
+    global_dir_override: Option<str> = .None
+    project_dir_override: Option<str> = .None
+    limits: Option<CaptionStylesLimitsArg> = .None
+    files: Vec<CaptionStylesSetupFile> = []
+}
+
+priv fn run_caption_styles(op: str, a: std.json.Value) -> str needs { std.sys.Fs } fails { Fail } {
+    match op {
+        "caption_styles.hex" => run_caption_styles_hex(a)?,
+        "caption_styles.parse" => run_caption_styles_parse(a)?,
+        "caption_styles.apply" => run_caption_styles_apply(a)?,
+        "caption_styles.discover" => run_caption_styles_discover(a)?,
+        _ => fail unknown(op),
+    }
+}
+
+priv fn caption_styles_fail(e: zonda.caption_styles.PluginError) -> Fail {
+    let foreign: Option<Foreign> = match (e.foreign_class(), e.foreign_text()) {
+        (.Some(class), .Some(text)) => .Some(Foreign { class, text }),
+        _ => .None,
+    }
+    Fail.Domain(Problem { kind: e.kind(), message: e.message(), foreign })
+}
+
+priv fn run_caption_styles_hex(a: std.json.Value) -> str fails { Fail } {
+    let input = text_arg(a, "text")?
+    match (try zonda.caption_styles.parse_hex_color(input)) {
+        .Ok(rgba) => {
+            let w = std.json.Writer.new()
+            zonda.doc.write_color_rgba(rgba, mut w)
+            w.finish()
+        },
+        .Err(e) => fail caption_styles_fail(e),
+    }
+}
+
+priv fn run_caption_styles_parse(a: std.json.Value) -> str fails { Fail } {
+    let raw = bytes_arg(a)?
+    let max_bytes = zonda.caption_styles.DEFAULT_MAX_PLUGIN_MANIFEST_BYTES
+    if a.get_view("max_bytes") is .Some(v) {
+        let .Some(n) = v.as_u64() else { fail missing("max_bytes") }
+        max_bytes = n
+    }
+    let max_depth = zonda.caption_styles.DEFAULT_MAX_PLUGIN_MANIFEST_DEPTH
+    if a.get_view("max_depth") is .Some(v) {
+        let .Some(n) = v.as_u64() else { fail missing("max_depth") }
+        max_depth = n
+    }
+    let limits = zonda.caption_styles.PluginParseLimits {
+        max_bytes,
+        max_depth,
+        max_files: zonda.caption_styles.DEFAULT_MAX_PLUGIN_FILES,
+    }
+    match (try zonda.caption_styles.CaptionStylePackManifest.from_json_bytes_with_limits(raw, limits)) {
+        .Ok(manifest) => manifest.to_json_compact(),
+        .Err(e) => fail caption_styles_fail(e),
+    }
+}
+
+priv fn run_caption_styles_apply(a: std.json.Value) -> str needs { std.sys.Fs } fails { Fail } {
+    let project_json = text_arg(a, "project")?
+    let project = match (try zonda.doc.Project.from_json_str(project_json)) {
+        .Ok(p) => p,
+        .Err(e) => fail Fail.BadRequest("invalid project fixture: ${e.message()}"),
+    }
+
+    if a.get_view("raw_ext") is .Some(raw_ext_val) {
+        let .Some(raw_ext_str) = raw_ext_val.as_str() else { fail missing("raw_ext") }
+        let r = zonda.doc.JsonReader.new(raw_ext_str)
+        let canon = match (try {
+            let v = r.read_canonical_value()?
+            r.expect_eof()?
+            v
+        }) {
+            .Ok(v) => v,
+            .Err(e) => fail Fail.BadRequest("invalid raw_ext: ${e.message()}"),
+        }
+        project.ext.insert(zonda.doc.CAPTION_STYLE_EXT_NAMESPACE.clone(), move canon)
+    }
+
+    let .Some(opt_val) = a.get_view("options") else { fail missing("options") }
+    let opt_json = std.json.encode(opt_val)
+    let opt_reader = zonda.doc.JsonReader.new(opt_json)
+    let options = match (try {
+        let o = zonda.caption_styles.decode_apply_caption_style_options(mut opt_reader)?
+        try { opt_reader.expect_eof()? } catch { e => fail zonda.caption_styles.map_reader_doc_err(e) }
+        o
+    }) {
+        .Ok(o) => o,
+        .Err(_) => fail Fail.BadRequest("invalid options"),
+    }
+
+    let mode: str = match a.get_view("mode") {
+        .Some(v) => match v.as_str() {
+            .Some(s) => s.clone(),
+            .None => "transaction",
+        },
+        .None => "transaction",
+    }
+
+    if a.get_view("custom_manifest") is .Some(cm_val) {
+        let .Some(cm_str) = cm_val.as_str() else { fail missing("custom_manifest") }
+        let manifest = match (try zonda.caption_styles.CaptionStylePackManifest.from_json_str(cm_str)) {
+            .Ok(m) => m,
+            .Err(e) => fail Fail.BadRequest("invalid custom_manifest: ${e.message()}"),
+        }
+        if manifest.caption_styles.is_empty() {
+            fail Fail.BadRequest("custom_manifest has no presets")
+        }
+        let preset = manifest.caption_styles[0].clone()
+        let plugin_id: str = match a.get_view("plugin_id") {
+            .Some(v) => match v.as_str() {
+                .Some(s) => s.clone(),
+                .None => manifest.id.clone(),
+            },
+            .None => manifest.id.clone(),
+        }
+        return match mode {
+            "commands" => {
+                let cmds = match (try preset.apply_commands(plugin_id, project, options)) {
+                    .Ok(c) => c,
+                    .Err(e) => fail caption_styles_fail(e),
+                }
+                encode_commands_array(cmds)?
+            },
+            "transaction" => {
+                let tx = match (try preset.build_apply_transaction(plugin_id, project, options)) {
+                    .Ok(t) => t,
+                    .Err(e) => fail caption_styles_fail(e),
+                }
+                let pretty = match (try tx.to_json_pretty()) {
+                    .Ok(s) => s,
+                    .Err(e) => fail Fail.BadRequest("tx pretty: ${e.message()}"),
+                }
+                std.json.encode(pretty)
+            },
+            _ => fail Fail.BadRequest("unknown mode `$mode`"),
+        }
+    }
+
+    let preset_id = text_arg(a, "preset_id")?
+    let reg = match (try zonda.caption_styles.CaptionStyleRegistry.discover(.None, .None)) {
+        .Ok(r) => r,
+        .Err(e) => fail Fail.BadRequest("builtin registry failed: ${e.message()}"),
+    }
+
+    match mode {
+        "commands" => {
+            let cmds = match (try reg.apply_caption_style_commands(preset_id, project, options)) {
+                .Ok(c) => c,
+                .Err(e) => fail caption_styles_fail(e),
+            }
+            encode_commands_array(cmds)?
+        },
+        "transaction" => {
+            let tx = match (try reg.build_apply_caption_style_transaction(preset_id, project, options)) {
+                .Ok(t) => t,
+                .Err(e) => fail caption_styles_fail(e),
+            }
+            let pretty = match (try tx.to_json_pretty()) {
+                .Ok(s) => s,
+                .Err(e) => fail Fail.BadRequest("tx pretty: ${e.message()}"),
+            }
+            std.json.encode(pretty)
+        },
+        _ => fail Fail.BadRequest("unknown mode `$mode`"),
+    }
+}
+
+priv fn encode_commands_array(cmds: Vec<zonda.proto.Command>) -> str fails { Fail } {
+    let w = std.json.Writer.new()
+    w.begin_array()
+    for cmd in cmds {
+        let res = try zonda.proto.write_command(cmd, mut w)
+        if res is .Err(e) {
+            fail Fail.BadRequest("encode command: ${e.message()}")
+        }
+    }
+    w.end_array()
+    w.finish()
+}
+
+priv fn run_caption_styles_discover(a: std.json.Value) -> str needs { std.sys.Fs } fails { Fail } {
+    let args = try {
+        std.json.decode<CaptionStylesDiscoverArgs>(std.json.encode(a))?
+    } catch {
+        std.json.Bad { .. } => fail Fail.BadRequest("caption_styles.discover arguments"),
+    }
+    let limits = match args.limits {
+        .Some(l) => zonda.caption_styles.PluginParseLimits {
+            max_bytes: l.max_bytes,
+            max_depth: l.max_depth,
+            max_files: l.max_files,
+        },
+        .None => zonda.caption_styles.PluginParseLimits.default(),
+    }
+
+    let (pid, nonce) = std.sys.Fs.temp_seed("caption-styles-op")
+    let root = "/tmp/zonda-caption-styles-subject-$pid-$nonce"
+    let _ = try { std.sys.Fs.make_dir_all(root)? } catch {
+        e => fail Fail.BadRequest("caption_styles temp dir: ${e.kind.message()}"),
+    }
+    defer { let _ = cs_remove_tree_quiet(root) }
+
+    for f in args.files {
+        let full = std.path.join(root, f.path)
+        match f.kind {
+            "mkdir" => {
+                try { std.sys.Fs.make_dir_all(full)? } catch {
+                    e => fail Fail.BadRequest("mkdir: ${e.kind.message()}"),
+                }
+            },
+            "write_text" => {
+                if cs_parent(full) is .Some(p) {
+                    try { std.sys.Fs.make_dir_all(p)? } catch {
+                        e => fail Fail.BadRequest("parent mkdir: ${e.kind.message()}"),
+                    }
+                }
+                let text = match f.text {
+                    .Some(s) => s,
+                    .None => "",
+                }
+                let bytes: [u8] = text
+                let out: Vec<u8> = []
+                for i in 0..bytes.len { out.push(bytes[i]) }
+                try { std.sys.Fs.write(full, out)? } catch {
+                    e => fail Fail.BadRequest("write_text: ${e.kind.message()}"),
+                }
+            },
+            "write_hex" => {
+                if cs_parent(full) is .Some(p) {
+                    try { std.sys.Fs.make_dir_all(p)? } catch {
+                        e => fail Fail.BadRequest("parent mkdir: ${e.kind.message()}"),
+                    }
+                }
+                let hex = match f.hex {
+                    .Some(s) => s,
+                    .None => "",
+                }
+                let out = chats_hex_bytes(hex)?
+                try { std.sys.Fs.write(full, out)? } catch {
+                    e => fail Fail.BadRequest("write_hex: ${e.kind.message()}"),
+                }
+            },
+            "symlink" => {
+                if cs_parent(full) is .Some(p) {
+                    try { std.sys.Fs.make_dir_all(p)? } catch {
+                        e => fail Fail.BadRequest("parent mkdir: ${e.kind.message()}"),
+                    }
+                }
+                let .Some(target_rel) = f.target else { fail missing("target") }
+                let target = std.path.join(root, target_rel)
+                try { std.sys.Fs.symlink(target, full)? } catch {
+                    e => fail Fail.BadRequest("symlink: ${e.kind.message()}"),
+                }
+            },
+            _ => fail Fail.BadRequest("unknown setup file kind `${f.kind}`"),
+        }
+    }
+
+    let global_path: Option<str> = match args.global_dir_override {
+        .Some(ov) => .Some(ov.clone()),
+        .None => if args.use_global { .Some(std.path.join(root, "config")) } else { .None },
+    }
+    let project_path: Option<str> = match args.project_dir_override {
+        .Some(ov) => .Some(ov.clone()),
+        .None => if args.use_project { .Some(std.path.join(root, "project")) } else { .None },
+    }
+
+    let reg = match (try zonda.caption_styles.CaptionStyleRegistry.discover_with_limits(
+        global_path,
+        project_path,
+        limits,
+    )) {
+        .Ok(r) => r,
+        .Err(e) => fail caption_styles_fail(e),
+    }
+
+    let canon_root = match (try zonda.doc.canonicalize_existing(root)) {
+        .Ok(c) => c,
+        .Err(_) => root.clone(),
+    }
+
+    let w = std.json.Writer.new()
+    w.begin_object()
+    w.key("caption_styles")
+    w.begin_array()
+    for s in reg.caption_styles() {
+        let norm_path: Option<str> = match s.manifest_path {
+            .Some(p) => .Some(cs_normalize_root(p, canon_root, root)),
+            .None => .None,
+        }
+        zonda.caption_styles.write_resolved_caption_style(
+            zonda.caption_styles.ResolvedCaptionStyle {
+                preset: s.preset.clone(),
+                plugin_id: s.plugin_id.clone(),
+                source: s.source,
+                manifest_path: move norm_path,
+            },
+            mut w,
+        )
+    }
+    w.end_array()
+    w.key("warnings")
+    w.begin_array()
+    for warn in reg.warnings() {
+        let norm_path = cs_normalize_root(warn.path, canon_root, root)
+        let norm_msg = cs_normalize_warning_message(
+            warn.code,
+            cs_normalize_root(warn.message, canon_root, root),
+        )
+        zonda.caption_styles.write_plugin_warning(
+            zonda.caption_styles.PluginWarning {
+                source: warn.source,
+                path: move norm_path,
+                code: warn.code,
+                message: move norm_msg,
+            },
+            mut w,
+        )
+    }
+    w.end_array()
+    w.end_object()
+    w.finish()
+}
+
+priv fn cs_remove_tree_quiet(path: str) -> bool needs { std.sys.Fs } {
+    try {
+        std.sys.Fs.remove_tree(path)?
+        true
+    } catch {
+        std.sys.IoError { .. } => false,
+    }
+}
+
+priv fn cs_parent(path: str) -> Option<str> {
+    let bytes: [u8] = path
+    let end: u64 = bytes.len
+    while end > 0 && bytes[end - 1] == '/' { end -= 1 }
+    let i: u64 = end
+    while i > 0 {
+        if bytes[i - 1] == '/' {
+            let p_end: u64 = i - 1
+            if p_end == 0 { return .Some("/") }
+            return .Some("${path[..p_end]}")
+        }
+        i -= 1
+    }
+    .None
+}
+
+priv fn cs_normalize_root(text: str, canon_root: str, raw_root: str) -> str {
+    let s = text.replace(canon_root, "<root>")
+    s.replace(raw_root, "<root>")
+}
+
+priv fn cs_normalize_warning_message(
+    code: zonda.caption_styles.PluginWarningCode,
+    message: str,
+) -> str {
+    if code == .MalformedManifest {
+        if message.starts_with("malformed plugin manifest JSON: ") {
+            return "malformed plugin manifest JSON: <foreign>"
+        }
+        if message.starts_with("invalid UTF-8 in plugin manifest: ") {
+            return "invalid UTF-8 in plugin manifest: <foreign>"
+        }
+    }
+    if code == .IoError && message.starts_with("I/O error at ") {
+        let colon = try message.find(": ")
+        if colon is .Ok(pos) {
+            return "${message[..pos]}: <foreign>"
+        }
+    }
+    message.clone()
+}

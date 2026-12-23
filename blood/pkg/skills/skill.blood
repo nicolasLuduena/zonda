@@ -1,0 +1,287 @@
+// The Markdown Skill itself: its limits, checks and languages, ported from
+// `crates/zonda-plugin/src/skill.rs`.
+namespace zonda.skills
+
+/// The folder of the skills, in `<config_dir>/` and in `<project>/plugins/`.
+pub const SKILLS_DIR_NAME: str = "skills"
+
+/// The largest `.md` skill file that is read (128 KiB).
+pub const DEFAULT_MAX_SKILL_BYTES: u64 = 128 * 1024
+
+/// The largest frontmatter, in bytes (8 KiB) and in lines.
+pub const MAX_SKILL_FRONTMATTER_BYTES: u64 = 8 * 1024
+pub const MAX_SKILL_FRONTMATTER_LINES: u64 = 64
+
+pub const MAX_SKILL_TAGS: u64 = 32
+
+pub const MAX_SKILL_DESCRIPTION_BYTES: u64 = 2048
+
+const DEFAULT_LOCALE: str = "en"
+
+/// The ids of the five skills that come with Zonda.
+pub const SKILL_ID_HOOK_WRITER: str = "hook-writer"
+pub const SKILL_ID_REPURPOSER: str = "repurposer"
+pub const SKILL_ID_AD_VARIANT_MATRIX: str = "ad-variant-matrix"
+pub const SKILL_ID_VISUAL_BRAND_QA: str = "visual-brand-qa"
+pub const SKILL_ID_DESIGN_CHEAT_SHEET: str = "design-cheat-sheet"
+
+pub fn builtin_starter_skill_ids() -> Vec<str> {
+    [SKILL_ID_HOOK_WRITER, SKILL_ID_REPURPOSER, SKILL_ID_AD_VARIANT_MATRIX, SKILL_ID_VISUAL_BRAND_QA, SKILL_ID_DESIGN_CHEAT_SHEET]
+}
+
+/// Where a skill was found. A later source wins over an earlier one.
+@derive(Copy, Eq, Show, std.Json)
+@std.Json(rename_all: "snake_case")
+pub enum SkillSource {
+    Builtin
+    /// `<config_dir>/skills/`
+    Global
+    /// `<project>/plugins/skills/`
+    Project
+}
+
+pub fn SkillSource.rank(s: SkillSource) -> u64 {
+    match s {
+        .Builtin => 0,
+        .Global => 1,
+        .Project => 2,
+    }
+}
+
+/// One language of a skill that has several.
+@derive(Eq, Show, std.Json)
+@std.Json(deny_unknown_fields)
+pub struct LocalizedSkillVariant {
+    pub name: str
+    pub description: Option<str> = .None
+    pub body: str
+    pub raw_markdown: str
+}
+
+pub fn LocalizedSkillVariant.validate(v: LocalizedSkillVariant) fails { SkillError } {
+    check_label(v.name, "skill.localized.name")?
+    if v.description is .Some(text) { validate_description(text)? }
+    validate_markdown_body(v.body, "skill.localized.body")?
+    validate_markdown_body(v.raw_markdown, "skill.localized.raw_markdown")?
+}
+
+/// A skill in the language it was asked for.
+@derive(Eq, Show)
+pub struct LocalizedSkillView {
+    pub locale: str
+    pub name: str
+    pub description: Option<str>
+    pub body: str
+    pub raw_markdown: str
+}
+
+/// A parsed and checked `.md` skill.
+@derive(std.Json)
+@std.Json(deny_unknown_fields)
+pub struct MarkdownSkill {
+    pub id: str
+    pub name: str
+    pub description: Option<str> = .None
+    pub version: Option<str> = .None
+    pub locale: Option<str> = .None
+    pub tags: Vec<str> = []
+    pub body: str
+    pub raw_markdown: str
+    /// By language tag. JSON keeps the order of the map, and Rust writes the keys sorted: use
+    /// `set_localized`.
+    @std.Json(omit_empty: true) pub localized: Map<str, LocalizedSkillVariant> = Map.new()
+}
+
+/// Parses untrusted bytes. `fallback_id` is the file name without `.md`, for a skill that has no `id`.
+pub fn MarkdownSkill.parse_bytes(bytes: [u8], fallback_id: Option<str>, max_bytes: u64) -> MarkdownSkill fails { SkillError } {
+    if bytes.len() > max_bytes { fail .SkillTooLarge { actual: bytes.len(), max: max_bytes } }
+    let input = decode_utf8(bytes)?
+    if zonda.doc.contains_nul(input) { fail malformed_skill("skill markdown cannot contain NUL bytes") }
+    let parts = split_frontmatter(input)?
+    let fm = match parts.frontmatter {
+        .Some(raw) => parse_frontmatter(raw)?,
+        .None => Frontmatter {},
+    }
+    let id: str = match fm.id {
+        .Some(explicit) => explicit.clone(),
+        .None => match fallback_id {
+            .Some(stem) => stem.clone(),
+            .None => fail invalid_field("skill.id", "skill must specify an `id` in frontmatter or filename"),
+        },
+    }
+    validate_skill_id(id)?
+    let body = trim(parts.body)
+    let name: str = match fm.name {
+        .Some(explicit) => explicit.clone(),
+        .None => first_heading(body) ?? id.clone(),
+    }
+    let skill = MarkdownSkill {
+        id,
+        name,
+        description: fm.description.clone(),
+        version: fm.version.clone(),
+        locale: fm.locale.clone(),
+        tags: fm.tags.clone(),
+        body,
+        raw_markdown: input,
+        localized: Map.new(),
+    }
+    skill.validate()?
+    skill
+}
+
+/// Parses text of at most `DEFAULT_MAX_SKILL_BYTES`.
+pub fn MarkdownSkill.parse_str(input: str, fallback_id: Option<str>) -> MarkdownSkill fails { SkillError } {
+    MarkdownSkill.parse_bytes(input, fallback_id, DEFAULT_MAX_SKILL_BYTES)?
+}
+
+pub fn MarkdownSkill.validate(s: MarkdownSkill) fails { SkillError } {
+    validate_skill_id(s.id)?
+    check_label(s.name, "skill.name")?
+    if s.description is .Some(text) { validate_description(text)? }
+    if s.version is .Some(version) { check_label(version, "skill.version")? }
+    if s.locale is .Some(tag) { check_language_tag(tag)? }
+    if s.tags.len() > MAX_SKILL_TAGS { fail too_many_tags() }
+    for tag in s.tags { check_label(tag, "skill.tags")? }
+    validate_markdown_body(s.body, "skill.body")?
+    validate_markdown_body(s.raw_markdown, "skill.raw_markdown")?
+    for tag in zonda.doc.sorted_keys(s.localized) {
+        check_language_tag(tag)?
+        if s.localized.get_view(tag) is .Some(variant) { variant.validate()? }
+    }
+}
+
+/// Replaces the languages of the skill, the last of two with the same tag winning.
+pub fn MarkdownSkill.set_localized(mut s: MarkdownSkill, variants: Vec<(str, LocalizedSkillVariant)>) {
+    let by_tag: Map<str, LocalizedSkillVariant> = Map.new()
+    for entry in variants { by_tag.insert(entry.0.clone(), entry.1.clone()) }
+    let sorted: Map<str, LocalizedSkillVariant> = Map.new()
+    for tag in zonda.doc.sorted_keys(by_tag) {
+        if by_tag.get_cloned(tag) is .Some(variant) { sorted.insert(tag.clone(), move variant) }
+    }
+    s.localized = move sorted
+}
+
+/// The skill in the language `tag`, else in its primary language (`es` for `es-AR`), else in English.
+/// A skill in one language, as every file on disk is, is the same for every `tag`.
+pub fn MarkdownSkill.for_locale(s: MarkdownSkill, tag: str) -> LocalizedSkillView {
+    if s.localized.len() > 0 {
+        let wanted = ascii_lower(trim(tag).replace("_", "-"))
+        if s.find_localized(wanted) is .Some(found) { return found }
+        let dash = wanted.find("-") ?? wanted.len()
+        if dash < wanted.len() {
+            if s.find_localized(wanted[..dash]) is .Some(found) { return found }
+        }
+        if s.find_localized(DEFAULT_LOCALE) is .Some(found) { return found }
+    }
+    LocalizedSkillView {
+        locale: s.locale.clone() ?? DEFAULT_LOCALE,
+        name: s.name.clone(),
+        description: s.description.clone(),
+        body: s.body.clone(),
+        raw_markdown: s.raw_markdown.clone(),
+    }
+}
+
+priv fn MarkdownSkill.find_localized(s: MarkdownSkill, wanted_lower: str) -> Option<LocalizedSkillView> {
+    for tag in zonda.doc.sorted_keys(s.localized) {
+        if ascii_lower(tag) != wanted_lower { continue }
+        let .Some(v) = s.localized.get_view(tag) else { continue }
+        return .Some(LocalizedSkillView {
+            locale: tag.clone(),
+            name: v.name.clone(),
+            description: v.description.clone(),
+            body: v.body.clone(),
+            raw_markdown: v.raw_markdown.clone(),
+        })
+    }
+    .None
+}
+
+/// A copy whose own name, description, locale and text are those of `for_locale`.
+pub fn MarkdownSkill.with_locale(s: MarkdownSkill, tag: str) -> MarkdownSkill {
+    let found = s.for_locale(tag)
+    let out = s.clone()
+    out.name = found.name.clone()
+    out.description = found.description.clone()
+    out.locale = .Some(found.locale.clone())
+    out.body = found.body.clone()
+    out.raw_markdown = found.raw_markdown.clone()
+    out
+}
+
+/// A skill with the place it was found and whether it is on.
+@derive(std.Json)
+@std.Json(deny_unknown_fields)
+pub struct ResolvedSkill {
+    pub skill: MarkdownSkill
+    pub source: SkillSource
+    pub enabled: bool
+    /// The file, with links resolved. A built-in skill has none.
+    pub path: Option<str> = .None
+    pub disabled_by_global: bool = false
+    /// What the project says, if anything: `true` is off, `false` is on whatever the user's setting is.
+    pub disabled_by_project: Option<bool> = .None
+}
+
+pub fn ResolvedSkill.with_locale(r: ResolvedSkill, tag: str) -> ResolvedSkill {
+    let out = r.clone()
+    out.skill = r.skill.with_locale(tag)
+    out
+}
+
+/// The skills that come with Zonda, in English and Spanish.
+pub fn builtin_starter_skills() -> Vec<MarkdownSkill> fails { SkillError } {
+    let text = zonda.data.builtin("starter_skills") ?? "[]"
+    let skills = try { std.json.decode<Vec<MarkdownSkill>>(text)? } catch {
+        bad => fail .MalformedJson { class: .Data, detail: bad.format() },
+    }
+    for skill in skills { skill.validate()? }
+    skills
+}
+
+/// Refuses an id that could name another folder, or that has white space or outer dots.
+pub fn validate_skill_id(id: str) fails { SkillError } {
+    try { zonda.doc.validate_identifier(id, "skill.id")? } catch { e => fail .Doc(e) }
+    let blank = false
+    for c in id.chars() { if zonda.doc.is_unicode_whitespace(c) { blank = true } }
+    // `validate_identifier` has already refused `/` and `\`.
+    if blank || id.contains("..") || id.starts_with(".") || id.ends_with(".") {
+        fail invalid_field(
+            "skill.id",
+            "skill id cannot contain path separators, traversal segments, leading/trailing dots, or whitespace",
+        )
+    }
+}
+
+priv fn check_label(text: str, field: str) fails { SkillError } {
+    try { zonda.doc.validate_label(text, field)? } catch { e => fail .Doc(e) }
+}
+
+priv fn check_language_tag(tag: str) fails { SkillError } {
+    try { zonda.doc.validate_bcp47_language_tag(tag)? } catch { e => fail .Doc(e) }
+}
+
+priv fn validate_description(text: str) fails { SkillError } {
+    if zonda.doc.contains_nul(text) { fail invalid_field("skill.description", "description cannot contain NUL bytes") }
+    if text.len() > MAX_SKILL_DESCRIPTION_BYTES {
+        fail invalid_field("skill.description", "description exceeds maximum allowed length")
+    }
+}
+
+priv fn validate_markdown_body(body: str, field: str) fails { SkillError } {
+    if zonda.doc.contains_nul(body) { fail invalid_field(field, "skill markdown cannot contain NUL bytes") }
+    for c in body.chars() {
+        if !zonda.doc.is_unicode_whitespace(c) && !zonda.doc.is_control(c) { return () }
+    }
+    fail invalid_field(field, "skill markdown body cannot be empty")
+}
+
+priv fn decode_utf8(raw: [u8]) -> str fails { SkillError } {
+    try { std.text.from_utf8_slice(raw)? } catch {
+        std.Malformed { at } => {
+            let (valid_up_to, detail) = utf8_error(raw) ?? (at, "invalid utf-8")
+            fail .InvalidUtf8 { valid_up_to, detail }
+        },
+    }
+}

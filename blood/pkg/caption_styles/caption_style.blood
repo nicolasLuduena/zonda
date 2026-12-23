@@ -1,0 +1,1171 @@
+// Declarative Animated Caption Style Pack manifest, preset validation, flexible hex/RGBA decoding,
+// and typed `zonda.proto` apply commands/transactions, ported from
+// `crates/zonda-plugin/src/caption_style.rs` and `registry.rs::looks_like_caption_style_manifest`.
+namespace zonda.caption_styles
+
+/// Standard manifest filename inside an Animated Caption Style Pack subdirectory
+/// (`<plugins>/<pack>/caption-styles.json`).
+pub const CAPTION_STYLE_MANIFEST_FILE_NAME: str = "caption-styles.json"
+
+/// Maximum number of caption style presets allowed inside a single pack manifest.
+pub const MAX_CAPTION_STYLES_PER_MANIFEST: u64 = 64
+
+/// Maximum UTF-8 byte length allowed for a caption style preset or manifest description.
+pub const MAX_CAPTION_STYLE_DESCRIPTION_BYTES: u64 = 2_048
+
+/// Target options when applying a declarative `CaptionStylePreset` onto a timed Composition's
+/// caption track or specific caption clips via `zonda.proto.Command`s.
+@derive(Eq, Show)
+pub struct ApplyCaptionStyleOptions {
+    pub composition_id: str
+    pub track_id: str
+    /// Optional subset of caption clip IDs on `track_id` to style.
+    /// When `.None`, applies the style to the entire caption track (`track_style`).
+    /// When `.Some(ids)`, applies per-clip overrides (`clip_styles`) to each listed clip ID.
+    pub clip_ids: Option<Vec<str>> = .None
+}
+
+/// Validates all target identifiers and bounds statically.
+pub fn ApplyCaptionStyleOptions.validate(opts: ApplyCaptionStyleOptions) fails { PluginError } {
+    try {
+        zonda.doc.validate_identifier(opts.composition_id, "apply_caption_style.composition_id")?
+    } catch {
+        e => fail .Doc(e),
+    }
+    try {
+        zonda.doc.validate_identifier(opts.track_id, "apply_caption_style.track_id")?
+    } catch {
+        e => fail .Doc(e),
+    }
+
+    if opts.clip_ids is .Some(ids) {
+        if ids.is_empty() {
+            fail .InvalidField {
+                field: "apply_caption_style.clip_ids",
+                reason: "clip_ids cannot be empty when specified (omit to target whole track)",
+            }
+        }
+        if ids.len() > zonda.doc.MAX_CAPTION_CLIP_OVERRIDES_PER_TRACK {
+            fail .InvalidField {
+                field: "apply_caption_style.clip_ids",
+                reason: "clip_ids exceeds maximum allowed clip overrides per track",
+            }
+        }
+        let seen: Set<str> = Set.new()
+        for cid in ids {
+            try {
+                zonda.doc.validate_identifier(cid, "apply_caption_style.clip_ids")?
+            } catch {
+                e => fail .Doc(e),
+            }
+            if !seen.insert(cid.clone()) {
+                fail .InvalidField {
+                    field: "apply_caption_style.clip_ids",
+                    reason: "duplicate clip_id in clip_ids",
+                }
+            }
+        }
+    }
+}
+
+/// A single declarative animated caption style preset (for example `karaoke`, `word-highlight`,
+/// or `pop`).
+@derive(Eq, Show)
+pub struct CaptionStylePreset {
+    pub id: str
+    pub name: str
+    pub description: Option<str> = .None
+    pub style: zonda.doc.CaptionStyle
+}
+
+/// Validates all fields and Core `CaptionStyle` bounds exhaustively.
+pub fn CaptionStylePreset.validate(p: CaptionStylePreset) fails { PluginError } {
+    validate_plugin_identifier(p.id, "caption_style.id")?
+    try {
+        zonda.doc.validate_label(p.name, "caption_style.name")?
+    } catch {
+        e => fail .Doc(e),
+    }
+    if p.description is .Some(desc) {
+        if desc.len() > MAX_CAPTION_STYLE_DESCRIPTION_BYTES {
+            fail .InvalidField {
+                field: "caption_style.description",
+                reason: "description exceeds maximum byte length",
+            }
+        }
+        if zonda.doc.contains_nul(desc) {
+            fail .InvalidField {
+                field: "caption_style.description",
+                reason: "description cannot contain NUL bytes",
+            }
+        }
+    }
+    try {
+        p.style.validate()?
+    } catch {
+        e => fail .Doc(e),
+    }
+}
+
+/// Emits typed `zonda.proto.Command`s applying this caption style preset to the targeted
+/// caption track or caption clips in `project` without mutating `project` directly (ADR-0001).
+pub fn CaptionStylePreset.apply_commands(
+    p: CaptionStylePreset,
+    plugin_id: str,
+    project: zonda.doc.Project,
+    options: ApplyCaptionStyleOptions,
+) -> Vec<zonda.proto.Command> fails { PluginError } {
+    p.validate()?
+    validate_plugin_identifier(plugin_id, "plugin.id")?
+    options.validate()?
+
+    let .Some(composition) = project.compositions.get_view(options.composition_id) else {
+        fail .Doc(.MissingReference {
+            kind: "composition",
+            id: options.composition_id.clone(),
+        })
+    }
+
+    let timeline = match composition.body {
+        .Timed { timeline } => timeline,
+        .Static { .. } => fail .InvalidField {
+            field: "apply_caption_style.composition_id",
+            reason: "caption styles can only be applied to timed compositions",
+        },
+    }
+
+    let found_track: Option<zonda.doc.Track> = .None
+    for t in timeline.tracks {
+        if t.id == options.track_id {
+            found_track = .Some(t.clone())
+            break
+        }
+    }
+    let .Some(track) = found_track else {
+        fail .Doc(.MissingReference {
+            kind: "track",
+            id: options.track_id.clone(),
+        })
+    }
+    if track.kind != .Caption {
+        fail .InvalidField {
+            field: "apply_caption_style.track_id",
+            reason: "target track must have TrackKind::Caption",
+        }
+    }
+
+    if options.clip_ids is .Some(clip_ids) {
+        let existing_clip_ids: Set<str> = Set.new()
+        for c in track.clips {
+            let _ = existing_clip_ids.insert(c.id.clone())
+        }
+        for clip_id in clip_ids {
+            if !existing_clip_ids.contains(clip_id) {
+                fail .Doc(.MissingReference {
+                    kind: "clip",
+                    id: clip_id.clone(),
+                })
+            }
+        }
+    }
+
+    let existing_ext = try {
+        zonda.doc.read_caption_styles_ext(project)?
+    } catch {
+        e => fail .Doc(e),
+    }
+    let ext_state = match existing_ext {
+        .Some(s) => move s,
+        .None => zonda.doc.AppliedCaptionStylesExt.default(),
+    }
+
+    let style_ref = zonda.doc.AppliedCaptionStyleRef {
+        preset_id: .Some(p.id.clone()),
+        plugin_id: .Some(plugin_id.clone()),
+        style: p.style.clone(),
+    }
+    try {
+        style_ref.validate()?
+    } catch {
+        e => fail .Doc(e),
+    }
+
+    let comp_tracks: Map<str, zonda.doc.CaptionTrackStyle> = match ext_state.tracks.remove(options.composition_id) {
+        .Some(m) => move m,
+        .None => Map.new(),
+    }
+    let entry: zonda.doc.CaptionTrackStyle = match comp_tracks.remove(options.track_id) {
+        .Some(ts) => move ts,
+        .None => zonda.doc.CaptionTrackStyle { track_style: .None, clip_styles: Map.new() },
+    }
+
+    match options.clip_ids {
+        .None => {
+            entry.track_style = .Some(move style_ref)
+        },
+        .Some(clip_ids) => {
+            for clip_id in clip_ids {
+                entry.clip_styles.insert(clip_id.clone(), style_ref.clone())
+            }
+        },
+    }
+
+    comp_tracks.insert(options.track_id.clone(), move entry)
+    ext_state.tracks.insert(options.composition_id.clone(), move comp_tracks)
+
+    try {
+        ext_state.validate()?
+    } catch {
+        e => fail .Doc(e),
+    }
+
+    let w = std.json.Writer.new()
+    zonda.doc.write_applied_caption_styles_ext(ext_state, mut w)
+    let compact = w.finish()
+    let r = zonda.doc.JsonReader.new(compact)
+    let ext_value = try {
+        let v = r.read_canonical_value()?
+        r.expect_eof()?
+        v
+    } catch {
+        e => fail map_reader_doc_err(e),
+    }
+
+    let cmd = zonda.proto.Command.SetProjectExt {
+        r#namespace: zonda.doc.CAPTION_STYLE_EXT_NAMESPACE.clone(),
+        value: .Some(move ext_value),
+    }
+    try {
+        cmd.validate()?
+    } catch {
+        e => fail .Proto(e),
+    }
+    [move cmd]
+}
+
+/// Builds a validated atomic `zonda.proto.Transaction` applying this caption style preset.
+pub fn CaptionStylePreset.build_apply_transaction(
+    p: CaptionStylePreset,
+    plugin_id: str,
+    project: zonda.doc.Project,
+    options: ApplyCaptionStyleOptions,
+) -> zonda.proto.Transaction fails { PluginError } {
+    let commands = p.apply_commands(plugin_id, project, options)?
+    let label = "Apply Caption Style ${p.id} to ${options.track_id}"
+    try {
+        zonda.proto.Transaction.new(label, move commands)?
+    } catch {
+        e => fail .Proto(e),
+    }
+}
+
+/// Declarative Animated Caption Style Pack plugin manifest (`caption-styles.json`).
+@derive(Eq, Show)
+pub struct CaptionStylePackManifest {
+    pub schema_version: u32
+    pub id: str
+    pub name: str
+    pub version: str
+    pub description: Option<str> = .None
+    pub caption_styles: Vec<CaptionStylePreset>
+}
+
+/// Validates all manifest fields, bounds, and unique preset IDs exhaustively.
+pub fn CaptionStylePackManifest.validate(m: CaptionStylePackManifest) fails { PluginError } {
+    if m.schema_version != PLUGIN_MANIFEST_SCHEMA_VERSION {
+        fail .UnsupportedSchemaVersion {
+            found: m.schema_version,
+            expected: PLUGIN_MANIFEST_SCHEMA_VERSION,
+        }
+    }
+    validate_plugin_identifier(m.id, "caption_style_pack.id")?
+    try {
+        zonda.doc.validate_label(m.name, "caption_style_pack.name")?
+    } catch {
+        e => fail .Doc(e),
+    }
+    try {
+        zonda.doc.validate_label(m.version, "caption_style_pack.version")?
+    } catch {
+        e => fail .Doc(e),
+    }
+    if m.description is .Some(desc) {
+        if desc.len() > MAX_CAPTION_STYLE_DESCRIPTION_BYTES {
+            fail .InvalidField {
+                field: "caption_style_pack.description",
+                reason: "description exceeds maximum byte length",
+            }
+        }
+        if zonda.doc.contains_nul(desc) {
+            fail .InvalidField {
+                field: "caption_style_pack.description",
+                reason: "description cannot contain NUL bytes",
+            }
+        }
+    }
+    if m.caption_styles.is_empty() {
+        fail .InvalidField {
+            field: "caption_style_pack.caption_styles",
+            reason: "caption style pack must define at least one preset",
+        }
+    }
+    if m.caption_styles.len() > MAX_CAPTION_STYLES_PER_MANIFEST {
+        fail .InvalidField {
+            field: "caption_style_pack.caption_styles",
+            reason: "caption style pack exceeds maximum preset count",
+        }
+    }
+
+    let seen_ids: Set<str> = Set.new()
+    for preset in m.caption_styles {
+        preset.validate()?
+        if !seen_ids.insert(preset.id.clone()) {
+            fail .InvalidField {
+                field: "caption_style_pack.caption_styles",
+                reason: "duplicate caption style preset id within manifest",
+            }
+        }
+    }
+}
+
+/// Parses and validates an untrusted caption style pack manifest using `PluginParseLimits.default()`.
+pub fn CaptionStylePackManifest.from_json_bytes(
+    bytes: [u8],
+) -> CaptionStylePackManifest fails { PluginError } {
+    CaptionStylePackManifest.from_json_bytes_with_limits(bytes, PluginParseLimits.default())?
+}
+
+/// Parses and validates an untrusted caption style pack manifest with explicit pre-decode
+/// byte-size and JSON nesting-depth bounds.
+pub fn CaptionStylePackManifest.from_json_bytes_with_limits(
+    bytes: [u8],
+    limits: PluginParseLimits,
+) -> CaptionStylePackManifest fails { PluginError } {
+    if bytes.len > limits.max_bytes {
+        fail .ManifestTooLarge { actual: bytes.len, max: limits.max_bytes }
+    }
+    try {
+        zonda.doc.validate_json_depth(bytes, limits.max_depth)?
+    } catch {
+        zonda.doc.DocError.NestingTooDeep { max_depth } => fail .NestingTooDeep { max_depth },
+        other => fail .Doc(other),
+    }
+    let text = validate_utf8_bytes(bytes)?
+    let r = zonda.doc.JsonReader.new(text)
+    let manifest = decode_caption_style_pack_manifest(mut r)?
+    try {
+        r.expect_eof()?
+    } catch {
+        e => fail map_reader_doc_err(e),
+    }
+    manifest.validate()?
+    manifest
+}
+
+/// Parses and validates an untrusted UTF-8 caption style pack JSON string.
+pub fn CaptionStylePackManifest.from_json_str(
+    input: str,
+) -> CaptionStylePackManifest fails { PluginError } {
+    CaptionStylePackManifest.from_json_bytes(input)?
+}
+
+/// Encodes `CaptionStylePackManifest` to compact JSON matching Rust's `serde_json::to_string`.
+pub fn CaptionStylePackManifest.to_json_compact(m: CaptionStylePackManifest) -> str {
+    let w = std.json.Writer.new()
+    write_caption_style_pack_manifest(m, mut w)
+    w.finish()
+}
+
+/// Reads and validates applied caption style bindings persisted in `Project.ext["zonda.caption_styles"]`.
+pub fn read_applied_caption_styles(
+    project: zonda.doc.Project,
+) -> Option<zonda.doc.AppliedCaptionStylesExt> fails { PluginError } {
+    try {
+        zonda.doc.read_caption_styles_ext(project)?
+    } catch {
+        e => fail .Doc(e),
+    }
+}
+
+/// Lightweight top-level JSON probe matching Rust's `TopLevelCaptionStyleProbe` and
+/// `looks_like_caption_style_manifest`: returns `true` iff `bytes` is within `limits`, valid UTF-8,
+/// valid JSON object with a single non-null `"caption_styles"` top-level key and no trailing tokens.
+pub fn looks_like_caption_style_manifest(bytes: [u8], limits: PluginParseLimits) -> bool {
+    if bytes.len > limits.max_bytes { return false }
+    if !zonda.doc.check_json_depth(bytes, limits.max_depth) { return false }
+    let text = match (try std.text.from_utf8_slice(bytes)) {
+        .Ok(s) => s,
+        .Err(_) => return false,
+    }
+    let res = try {
+        let r = zonda.doc.JsonReader.new(text)
+        r.begin_object()?
+        let seen_caption_styles = false
+        let has_non_null = false
+        let first = true
+        while r.next_key(first)? is .Some(key) {
+            first = false
+            if key == "caption_styles" {
+                if seen_caption_styles {
+                    fail zonda.doc.malformed(.Data, "duplicate field `caption_styles`")
+                }
+                seen_caption_styles = true
+                if !zonda.doc.doc_json_try_null(mut r) {
+                    r.skip_any_value()?
+                    has_non_null = true
+                }
+            } else {
+                r.skip_any_value()?
+            }
+        }
+        r.expect_eof()?
+        has_non_null
+    }
+    match res {
+        .Ok(flag) => flag,
+        .Err(_) => false,
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Flexible JSON decoding (hex or ColorRgba) and canonical writing
+// ---------------------------------------------------------------------------
+
+priv fn validate_utf8_bytes(bytes: [u8]) -> str fails { PluginError } {
+    try {
+        std.text.from_utf8_slice(bytes)?
+    } catch {
+        std.Malformed { at } => {
+            let valid = utf8_valid_up_to(bytes, at)
+            fail .InvalidUtf8 {
+                valid_up_to: valid,
+                detail: "invalid utf-8 sequence at byte $valid",
+            }
+        },
+    }
+}
+
+priv fn utf8_valid_up_to(bytes: [u8], bad_at: u64) -> u64 {
+    let i = if bad_at > 4 { bad_at - 4 } else { 0 }
+    while i < bad_at && i < bytes.len && (bytes[i] & 0xC0) == 0x80 { i += 1 }
+    while i < bytes.len {
+        let step = try std.bytes.utf8_step(bytes, i)
+        match step {
+            .Ok(width) => {
+                if width == 0 { return i }
+                i += width
+            },
+            .Err(_) => return i,
+        }
+    }
+    i
+}
+
+priv enum ColorOrHex {
+    Hex(str)
+    Rgba(zonda.doc.ColorRgba)
+}
+
+priv fn ColorOrHex.into_rgba(c: ColorOrHex) -> zonda.doc.ColorRgba fails { PluginError } {
+    match c {
+        .Hex(raw) => {
+            try {
+                parse_hex_color(raw)?
+            } catch {
+                e => fail plugin_malformed(.Data, e.message()),
+            }
+        },
+        .Rgba(rgba) => rgba,
+    }
+}
+
+priv struct RawCaptionPillStyle {
+    scope: zonda.doc.CaptionPillScope
+    color: ColorOrHex
+    padding_x: f32
+    padding_y: f32
+    corner_radius: f32
+}
+
+priv struct RawCaptionOutlineStyle {
+    color: ColorOrHex
+    width_px: f32
+}
+
+priv struct RawCaptionShadowStyle {
+    color: ColorOrHex
+    offset_x: f32
+    offset_y: f32
+    blur_px: f32
+}
+
+priv struct RawCaptionStyle {
+    mode: zonda.doc.CaptionAnimationMode
+    font_family: str
+    font_size: Option<f32> = .None
+    font_weight: u16
+    active_font_weight: u16
+    alignment: zonda.doc.TextAlignment
+    max_width: Option<f32> = .None
+    max_words_per_line: u8
+    max_gap_ticks: Option<zonda.time.Ticks> = .None
+    base_color: ColorOrHex
+    active_color: ColorOrHex
+    spoken_color: ColorOrHex
+    scale_curve: zonda.doc.CaptionScaleCurve
+    background_pill: Option<RawCaptionPillStyle> = .None
+    outline: Option<RawCaptionOutlineStyle> = .None
+    shadow: Option<RawCaptionShadowStyle> = .None
+}
+
+/// Decodes `ColorOrHex` matching Rust `#[serde(untagged)]`:
+/// buffers/validates full JSON syntax & EOF first (so syntax errors never turn into `Data`),
+/// then matches `Hex(String)` or `Rgba(ColorRgba)`, failing with `Data` if neither matches.
+priv fn decode_color_or_hex(mut r: zonda.doc.JsonReader) -> ColorOrHex fails { PluginError } {
+    let peek = r.peek()
+    let .Some(b) = peek else {
+        fail plugin_malformed(.Eof, "EOF while parsing a color")
+    }
+    if b == '"' {
+        let raw = try { r.read_str()? } catch { e => fail map_reader_doc_err(e) }
+        return .Hex(move raw)
+    }
+    if b == '{' {
+        let raw_obj = try { r.read_raw_value()? } catch { e => fail map_reader_doc_err(e) }
+        let sub = zonda.doc.JsonReader.new(raw_obj)
+        let rgba_res = try {
+            let rgba = zonda.doc.decode_color_rgba(mut sub)?
+            sub.expect_eof()?
+            rgba
+        }
+        match rgba_res {
+            .Ok(rgba) => return .Rgba(rgba),
+            .Err(_) => fail plugin_malformed(.Data, "data did not match any variant of untagged enum ColorOrHex"),
+        }
+    }
+    try { r.skip_any_value()? } catch { e => fail map_reader_doc_err(e) }
+    fail plugin_malformed(.Data, "data did not match any variant of untagged enum ColorOrHex")
+}
+
+priv fn decode_caption_animation_mode(
+    mut r: zonda.doc.JsonReader,
+) -> zonda.doc.CaptionAnimationMode fails { PluginError } {
+    let (name, is_map) = try { r.read_enum_variant_head()? } catch { e => fail map_reader_doc_err(e) }
+    let mode: zonda.doc.CaptionAnimationMode = match name {
+        "karaoke" => .Karaoke,
+        "word_highlight" => .WordHighlight,
+        "pop" => .Pop,
+        _ => fail plugin_malformed(.Data, "unknown CaptionAnimationMode variant `$name`"),
+    }
+    if is_map {
+        try { r.finish_enum_variant_map()? } catch { e => fail map_reader_doc_err(e) }
+    }
+    mode
+}
+
+priv fn decode_text_alignment(
+    mut r: zonda.doc.JsonReader,
+) -> zonda.doc.TextAlignment fails { PluginError } {
+    let (name, is_map) = try { r.read_enum_variant_head()? } catch { e => fail map_reader_doc_err(e) }
+    let alignment: zonda.doc.TextAlignment = match name {
+        "start" => .Start,
+        "center" => .Center,
+        "end" => .End,
+        "left" => .Left,
+        "right" => .Right,
+        _ => fail plugin_malformed(.Data, "unknown TextAlignment variant `$name`"),
+    }
+    if is_map {
+        try { r.finish_enum_variant_map()? } catch { e => fail map_reader_doc_err(e) }
+    }
+    alignment
+}
+
+priv fn decode_caption_pill_scope(
+    mut r: zonda.doc.JsonReader,
+) -> zonda.doc.CaptionPillScope fails { PluginError } {
+    let (name, is_map) = try { r.read_enum_variant_head()? } catch { e => fail map_reader_doc_err(e) }
+    let scope: zonda.doc.CaptionPillScope = match name {
+        "none" => .None,
+        "active_word" => .ActiveWord,
+        "phrase" => .Phrase,
+        _ => fail plugin_malformed(.Data, "unknown CaptionPillScope variant `$name`"),
+    }
+    if is_map {
+        try { r.finish_enum_variant_map()? } catch { e => fail map_reader_doc_err(e) }
+    }
+    scope
+}
+
+priv fn decode_caption_easing(
+    mut r: zonda.doc.JsonReader,
+) -> zonda.doc.CaptionEasing fails { PluginError } {
+    let (name, is_map) = try { r.read_enum_variant_head()? } catch { e => fail map_reader_doc_err(e) }
+    let easing: zonda.doc.CaptionEasing = match name {
+        "linear" => .Linear,
+        "ease_out_cubic" => .EaseOutCubic,
+        "ease_out_back" => .EaseOutBack,
+        "spring_pop" => .SpringPop,
+        _ => fail plugin_malformed(.Data, "unknown CaptionEasing variant `$name`"),
+    }
+    if is_map {
+        try { r.finish_enum_variant_map()? } catch { e => fail map_reader_doc_err(e) }
+    }
+    easing
+}
+
+priv fn decode_scale_curve_strict(
+    mut r: zonda.doc.JsonReader,
+) -> zonda.doc.CaptionScaleCurve fails { PluginError } {
+    try { r.begin_object()? } catch { e => fail map_reader_doc_err(e) }
+    let base_scale: Option<f32> = .None
+    let peak_scale: Option<f32> = .None
+    let settle_scale: Option<f32> = .None
+    let peak_at: Option<f32> = .None
+    let easing: Option<zonda.doc.CaptionEasing> = .None
+    let first = true
+    loop {
+        let key_opt = try { r.next_key(first)? } catch { e => fail map_reader_doc_err(e) }
+        let .Some(key) = key_opt else { break }
+        first = false
+        match key {
+            "base_scale" => {
+                if base_scale is .Some(_) { fail plugin_malformed(.Data, "duplicate field `base_scale`") }
+                base_scale = .Some(try { r.read_f32()? } catch { e => fail map_reader_doc_err(e) })
+            },
+            "peak_scale" => {
+                if peak_scale is .Some(_) { fail plugin_malformed(.Data, "duplicate field `peak_scale`") }
+                peak_scale = .Some(try { r.read_f32()? } catch { e => fail map_reader_doc_err(e) })
+            },
+            "settle_scale" => {
+                if settle_scale is .Some(_) { fail plugin_malformed(.Data, "duplicate field `settle_scale`") }
+                settle_scale = .Some(try { r.read_f32()? } catch { e => fail map_reader_doc_err(e) })
+            },
+            "peak_at" => {
+                if peak_at is .Some(_) { fail plugin_malformed(.Data, "duplicate field `peak_at`") }
+                peak_at = .Some(try { r.read_f32()? } catch { e => fail map_reader_doc_err(e) })
+            },
+            "easing" => {
+                if easing is .Some(_) { fail plugin_malformed(.Data, "duplicate field `easing`") }
+                easing = .Some(decode_caption_easing(mut r)?)
+            },
+            _ => fail plugin_malformed(.Data, "unknown field `$key`"),
+        }
+    }
+    let .Some(bs) = base_scale else { fail plugin_malformed(.Data, "missing field `base_scale`") }
+    let .Some(ps) = peak_scale else { fail plugin_malformed(.Data, "missing field `peak_scale`") }
+    let .Some(ss) = settle_scale else { fail plugin_malformed(.Data, "missing field `settle_scale`") }
+    let .Some(pa) = peak_at else { fail plugin_malformed(.Data, "missing field `peak_at`") }
+    let .Some(ev) = easing else { fail plugin_malformed(.Data, "missing field `easing`") }
+    zonda.doc.CaptionScaleCurve {
+        base_scale: bs,
+        peak_scale: ps,
+        settle_scale: ss,
+        peak_at: pa,
+        easing: ev,
+    }
+}
+
+priv fn decode_raw_pill_style(mut r: zonda.doc.JsonReader) -> RawCaptionPillStyle fails { PluginError } {
+    try { r.begin_object()? } catch { e => fail map_reader_doc_err(e) }
+    let scope: Option<zonda.doc.CaptionPillScope> = .None
+    let color: Option<ColorOrHex> = .None
+    let padding_x: Option<f32> = .None
+    let padding_y: Option<f32> = .None
+    let corner_radius: Option<f32> = .None
+    let first = true
+    loop {
+        let key_opt = try { r.next_key(first)? } catch { e => fail map_reader_doc_err(e) }
+        let .Some(key) = key_opt else { break }
+        first = false
+        match key {
+            "scope" => {
+                if scope is .Some(_) { fail plugin_malformed(.Data, "duplicate field `scope`") }
+                scope = .Some(decode_caption_pill_scope(mut r)?)
+            },
+            "color" => {
+                if color is .Some(_) { fail plugin_malformed(.Data, "duplicate field `color`") }
+                color = .Some(decode_color_or_hex(mut r)?)
+            },
+            "padding_x" => {
+                if padding_x is .Some(_) { fail plugin_malformed(.Data, "duplicate field `padding_x`") }
+                padding_x = .Some(try { r.read_f32()? } catch { e => fail map_reader_doc_err(e) })
+            },
+            "padding_y" => {
+                if padding_y is .Some(_) { fail plugin_malformed(.Data, "duplicate field `padding_y`") }
+                padding_y = .Some(try { r.read_f32()? } catch { e => fail map_reader_doc_err(e) })
+            },
+            "corner_radius" => {
+                if corner_radius is .Some(_) { fail plugin_malformed(.Data, "duplicate field `corner_radius`") }
+                corner_radius = .Some(try { r.read_f32()? } catch { e => fail map_reader_doc_err(e) })
+            },
+            _ => fail plugin_malformed(.Data, "unknown field `$key`"),
+        }
+    }
+    let .Some(sv) = scope else { fail plugin_malformed(.Data, "missing field `scope`") }
+    let .Some(cv) = color else { fail plugin_malformed(.Data, "missing field `color`") }
+    let .Some(pxv) = padding_x else { fail plugin_malformed(.Data, "missing field `padding_x`") }
+    let .Some(pyv) = padding_y else { fail plugin_malformed(.Data, "missing field `padding_y`") }
+    let .Some(crv) = corner_radius else { fail plugin_malformed(.Data, "missing field `corner_radius`") }
+    RawCaptionPillStyle {
+        scope: sv,
+        color: move cv,
+        padding_x: pxv,
+        padding_y: pyv,
+        corner_radius: crv,
+    }
+}
+
+priv fn decode_raw_outline_style(
+    mut r: zonda.doc.JsonReader,
+) -> RawCaptionOutlineStyle fails { PluginError } {
+    try { r.begin_object()? } catch { e => fail map_reader_doc_err(e) }
+    let color: Option<ColorOrHex> = .None
+    let width_px: Option<f32> = .None
+    let first = true
+    loop {
+        let key_opt = try { r.next_key(first)? } catch { e => fail map_reader_doc_err(e) }
+        let .Some(key) = key_opt else { break }
+        first = false
+        match key {
+            "color" => {
+                if color is .Some(_) { fail plugin_malformed(.Data, "duplicate field `color`") }
+                color = .Some(decode_color_or_hex(mut r)?)
+            },
+            "width_px" => {
+                if width_px is .Some(_) { fail plugin_malformed(.Data, "duplicate field `width_px`") }
+                width_px = .Some(try { r.read_f32()? } catch { e => fail map_reader_doc_err(e) })
+            },
+            _ => fail plugin_malformed(.Data, "unknown field `$key`"),
+        }
+    }
+    let .Some(cv) = color else { fail plugin_malformed(.Data, "missing field `color`") }
+    let .Some(wv) = width_px else { fail plugin_malformed(.Data, "missing field `width_px`") }
+    RawCaptionOutlineStyle { color: move cv, width_px: wv }
+}
+
+priv fn decode_raw_shadow_style(
+    mut r: zonda.doc.JsonReader,
+) -> RawCaptionShadowStyle fails { PluginError } {
+    try { r.begin_object()? } catch { e => fail map_reader_doc_err(e) }
+    let color: Option<ColorOrHex> = .None
+    let offset_x: Option<f32> = .None
+    let offset_y: Option<f32> = .None
+    let blur_px: Option<f32> = .None
+    let first = true
+    loop {
+        let key_opt = try { r.next_key(first)? } catch { e => fail map_reader_doc_err(e) }
+        let .Some(key) = key_opt else { break }
+        first = false
+        match key {
+            "color" => {
+                if color is .Some(_) { fail plugin_malformed(.Data, "duplicate field `color`") }
+                color = .Some(decode_color_or_hex(mut r)?)
+            },
+            "offset_x" => {
+                if offset_x is .Some(_) { fail plugin_malformed(.Data, "duplicate field `offset_x`") }
+                offset_x = .Some(try { r.read_f32()? } catch { e => fail map_reader_doc_err(e) })
+            },
+            "offset_y" => {
+                if offset_y is .Some(_) { fail plugin_malformed(.Data, "duplicate field `offset_y`") }
+                offset_y = .Some(try { r.read_f32()? } catch { e => fail map_reader_doc_err(e) })
+            },
+            "blur_px" => {
+                if blur_px is .Some(_) { fail plugin_malformed(.Data, "duplicate field `blur_px`") }
+                blur_px = .Some(try { r.read_f32()? } catch { e => fail map_reader_doc_err(e) })
+            },
+            _ => fail plugin_malformed(.Data, "unknown field `$key`"),
+        }
+    }
+    let .Some(cv) = color else { fail plugin_malformed(.Data, "missing field `color`") }
+    let .Some(oxv) = offset_x else { fail plugin_malformed(.Data, "missing field `offset_x`") }
+    let .Some(oyv) = offset_y else { fail plugin_malformed(.Data, "missing field `offset_y`") }
+    let .Some(bpv) = blur_px else { fail plugin_malformed(.Data, "missing field `blur_px`") }
+    RawCaptionShadowStyle { color: move cv, offset_x: oxv, offset_y: oyv, blur_px: bpv }
+}
+
+priv fn decode_caption_style_flexible(
+    mut r: zonda.doc.JsonReader,
+) -> zonda.doc.CaptionStyle fails { PluginError } {
+    try { r.begin_object()? } catch { e => fail map_reader_doc_err(e) }
+    let mode: Option<zonda.doc.CaptionAnimationMode> = .None
+    let font_family: Option<str> = .None
+    let seen_font_size = false
+    let font_size: Option<f32> = .None
+    let font_weight: Option<u16> = .None
+    let active_font_weight: Option<u16> = .None
+    let alignment: Option<zonda.doc.TextAlignment> = .None
+    let seen_max_width = false
+    let max_width: Option<f32> = .None
+    let max_words_per_line: Option<u8> = .None
+    let seen_max_gap_ticks = false
+    let max_gap_ticks: Option<zonda.time.Ticks> = .None
+    let base_color: Option<ColorOrHex> = .None
+    let active_color: Option<ColorOrHex> = .None
+    let spoken_color: Option<ColorOrHex> = .None
+    let scale_curve: Option<zonda.doc.CaptionScaleCurve> = .None
+    let seen_background_pill = false
+    let background_pill: Option<RawCaptionPillStyle> = .None
+    let seen_outline = false
+    let outline: Option<RawCaptionOutlineStyle> = .None
+    let seen_shadow = false
+    let shadow: Option<RawCaptionShadowStyle> = .None
+    let first = true
+    loop {
+        let key_opt = try { r.next_key(first)? } catch { e => fail map_reader_doc_err(e) }
+        let .Some(key) = key_opt else { break }
+        first = false
+        match key {
+            "mode" => {
+                if mode is .Some(_) { fail plugin_malformed(.Data, "duplicate field `mode`") }
+                mode = .Some(decode_caption_animation_mode(mut r)?)
+            },
+            "font_family" => {
+                if font_family is .Some(_) { fail plugin_malformed(.Data, "duplicate field `font_family`") }
+                font_family = .Some(try { r.read_str()? } catch { e => fail map_reader_doc_err(e) })
+            },
+            "font_size" => {
+                if seen_font_size { fail plugin_malformed(.Data, "duplicate field `font_size`") }
+                seen_font_size = true
+                font_size = try { zonda.doc.doc_json_read_opt_f32(mut r)? } catch { e => fail map_reader_doc_err(e) }
+            },
+            "font_weight" => {
+                if font_weight is .Some(_) { fail plugin_malformed(.Data, "duplicate field `font_weight`") }
+                font_weight = .Some(try { zonda.doc.doc_json_read_u16(mut r)? } catch { e => fail map_reader_doc_err(e) })
+            },
+            "active_font_weight" => {
+                if active_font_weight is .Some(_) { fail plugin_malformed(.Data, "duplicate field `active_font_weight`") }
+                active_font_weight = .Some(try { zonda.doc.doc_json_read_u16(mut r)? } catch { e => fail map_reader_doc_err(e) })
+            },
+            "alignment" => {
+                if alignment is .Some(_) { fail plugin_malformed(.Data, "duplicate field `alignment`") }
+                alignment = .Some(decode_text_alignment(mut r)?)
+            },
+            "max_width" => {
+                if seen_max_width { fail plugin_malformed(.Data, "duplicate field `max_width`") }
+                seen_max_width = true
+                max_width = try { zonda.doc.doc_json_read_opt_f32(mut r)? } catch { e => fail map_reader_doc_err(e) }
+            },
+            "max_words_per_line" => {
+                if max_words_per_line is .Some(_) { fail plugin_malformed(.Data, "duplicate field `max_words_per_line`") }
+                max_words_per_line = .Some(try { zonda.doc.doc_json_read_u8(mut r)? } catch { e => fail map_reader_doc_err(e) })
+            },
+            "max_gap_ticks" => {
+                if seen_max_gap_ticks { fail plugin_malformed(.Data, "duplicate field `max_gap_ticks`") }
+                seen_max_gap_ticks = true
+                max_gap_ticks = try { zonda.doc.doc_json_read_opt_ticks(mut r)? } catch { e => fail map_reader_doc_err(e) }
+            },
+            "base_color" => {
+                if base_color is .Some(_) { fail plugin_malformed(.Data, "duplicate field `base_color`") }
+                base_color = .Some(decode_color_or_hex(mut r)?)
+            },
+            "active_color" => {
+                if active_color is .Some(_) { fail plugin_malformed(.Data, "duplicate field `active_color`") }
+                active_color = .Some(decode_color_or_hex(mut r)?)
+            },
+            "spoken_color" => {
+                if spoken_color is .Some(_) { fail plugin_malformed(.Data, "duplicate field `spoken_color`") }
+                spoken_color = .Some(decode_color_or_hex(mut r)?)
+            },
+            "scale_curve" => {
+                if scale_curve is .Some(_) { fail plugin_malformed(.Data, "duplicate field `scale_curve`") }
+                scale_curve = .Some(decode_scale_curve_strict(mut r)?)
+            },
+            "background_pill" => {
+                if seen_background_pill { fail plugin_malformed(.Data, "duplicate field `background_pill`") }
+                seen_background_pill = true
+                if !zonda.doc.doc_json_try_null(mut r) {
+                    background_pill = .Some(decode_raw_pill_style(mut r)?)
+                }
+            },
+            "outline" => {
+                if seen_outline { fail plugin_malformed(.Data, "duplicate field `outline`") }
+                seen_outline = true
+                if !zonda.doc.doc_json_try_null(mut r) {
+                    outline = .Some(decode_raw_outline_style(mut r)?)
+                }
+            },
+            "shadow" => {
+                if seen_shadow { fail plugin_malformed(.Data, "duplicate field `shadow`") }
+                seen_shadow = true
+                if !zonda.doc.doc_json_try_null(mut r) {
+                    shadow = .Some(decode_raw_shadow_style(mut r)?)
+                }
+            },
+            _ => fail plugin_malformed(.Data, "unknown field `$key`"),
+        }
+    }
+
+    let .Some(mv) = mode else { fail plugin_malformed(.Data, "missing field `mode`") }
+    let .Some(ffv) = font_family else { fail plugin_malformed(.Data, "missing field `font_family`") }
+    let .Some(fwv) = font_weight else { fail plugin_malformed(.Data, "missing field `font_weight`") }
+    let .Some(afwv) = active_font_weight else { fail plugin_malformed(.Data, "missing field `active_font_weight`") }
+    let .Some(av) = alignment else { fail plugin_malformed(.Data, "missing field `alignment`") }
+    let .Some(mwpl) = max_words_per_line else { fail plugin_malformed(.Data, "missing field `max_words_per_line`") }
+    let .Some(bc_raw) = base_color else { fail plugin_malformed(.Data, "missing field `base_color`") }
+    let .Some(ac_raw) = active_color else { fail plugin_malformed(.Data, "missing field `active_color`") }
+    let .Some(sc_raw) = spoken_color else { fail plugin_malformed(.Data, "missing field `spoken_color`") }
+    let .Some(scc) = scale_curve else { fail plugin_malformed(.Data, "missing field `scale_curve`") }
+
+    let raw = RawCaptionStyle {
+        mode: mv,
+        font_family: move ffv,
+        font_size,
+        font_weight: fwv,
+        active_font_weight: afwv,
+        alignment: av,
+        max_width,
+        max_words_per_line: mwpl,
+        max_gap_ticks,
+        base_color: move bc_raw,
+        active_color: move ac_raw,
+        spoken_color: move sc_raw,
+        scale_curve: scc,
+        background_pill: move background_pill,
+        outline: move outline,
+        shadow: move shadow,
+    }
+
+    let base_rgba = raw.base_color.into_rgba()?
+    let active_rgba = raw.active_color.into_rgba()?
+    let spoken_rgba = raw.spoken_color.into_rgba()?
+
+    let resolved_pill: Option<zonda.doc.CaptionPillStyle> = match raw.background_pill {
+        .Some(pill) => .Some(zonda.doc.CaptionPillStyle {
+            scope: pill.scope,
+            color: pill.color.into_rgba()?,
+            padding_x: pill.padding_x,
+            padding_y: pill.padding_y,
+            corner_radius: pill.corner_radius,
+        }),
+        .None => .None,
+    }
+
+    let resolved_outline: Option<zonda.doc.CaptionOutlineStyle> = match raw.outline {
+        .Some(stroke) => .Some(zonda.doc.CaptionOutlineStyle {
+            color: stroke.color.into_rgba()?,
+            width_px: stroke.width_px,
+        }),
+        .None => .None,
+    }
+
+    let resolved_shadow: Option<zonda.doc.CaptionShadowStyle> = match raw.shadow {
+        .Some(drop_shadow) => .Some(zonda.doc.CaptionShadowStyle {
+            color: drop_shadow.color.into_rgba()?,
+            offset_x: drop_shadow.offset_x,
+            offset_y: drop_shadow.offset_y,
+            blur_px: drop_shadow.blur_px,
+        }),
+        .None => .None,
+    }
+
+    zonda.doc.CaptionStyle {
+        mode: raw.mode,
+        font_family: raw.font_family.clone(),
+        font_size: raw.font_size,
+        font_weight: raw.font_weight,
+        active_font_weight: raw.active_font_weight,
+        alignment: raw.alignment,
+        max_width: raw.max_width,
+        max_words_per_line: raw.max_words_per_line,
+        max_gap_ticks: raw.max_gap_ticks,
+        base_color: base_rgba,
+        active_color: active_rgba,
+        spoken_color: spoken_rgba,
+        scale_curve: raw.scale_curve,
+        background_pill: resolved_pill,
+        outline: resolved_outline,
+        shadow: resolved_shadow,
+    }
+}
+
+pub fn decode_caption_style_preset(
+    mut r: zonda.doc.JsonReader,
+) -> CaptionStylePreset fails { PluginError } {
+    try { r.begin_object()? } catch { e => fail map_reader_doc_err(e) }
+    let id: Option<str> = .None
+    let name: Option<str> = .None
+    let seen_description = false
+    let description: Option<str> = .None
+    let style: Option<zonda.doc.CaptionStyle> = .None
+    let first = true
+    loop {
+        let key_opt = try { r.next_key(first)? } catch { e => fail map_reader_doc_err(e) }
+        let .Some(key) = key_opt else { break }
+        first = false
+        match key {
+            "id" => {
+                if id is .Some(_) { fail plugin_malformed(.Data, "duplicate field `id`") }
+                id = .Some(try { r.read_str()? } catch { e => fail map_reader_doc_err(e) })
+            },
+            "name" => {
+                if name is .Some(_) { fail plugin_malformed(.Data, "duplicate field `name`") }
+                name = .Some(try { r.read_str()? } catch { e => fail map_reader_doc_err(e) })
+            },
+            "description" => {
+                if seen_description { fail plugin_malformed(.Data, "duplicate field `description`") }
+                seen_description = true
+                description = try { zonda.doc.doc_json_read_opt_str(mut r)? } catch { e => fail map_reader_doc_err(e) }
+            },
+            "style" => {
+                if style is .Some(_) { fail plugin_malformed(.Data, "duplicate field `style`") }
+                style = .Some(decode_caption_style_flexible(mut r)?)
+            },
+            _ => fail plugin_malformed(.Data, "unknown field `$key`"),
+        }
+    }
+    let .Some(idv) = id else { fail plugin_malformed(.Data, "missing field `id`") }
+    let .Some(nv) = name else { fail plugin_malformed(.Data, "missing field `name`") }
+    let .Some(sv) = style else { fail plugin_malformed(.Data, "missing field `style`") }
+    CaptionStylePreset {
+        id: move idv,
+        name: move nv,
+        description: move description,
+        style: move sv,
+    }
+}
+
+pub fn decode_caption_style_pack_manifest(
+    mut r: zonda.doc.JsonReader,
+) -> CaptionStylePackManifest fails { PluginError } {
+    try { r.begin_object()? } catch { e => fail map_reader_doc_err(e) }
+    let schema_version: Option<u32> = .None
+    let id: Option<str> = .None
+    let name: Option<str> = .None
+    let version: Option<str> = .None
+    let seen_description = false
+    let description: Option<str> = .None
+    let caption_styles: Option<Vec<CaptionStylePreset>> = .None
+    let first = true
+    loop {
+        let key_opt = try { r.next_key(first)? } catch { e => fail map_reader_doc_err(e) }
+        let .Some(key) = key_opt else { break }
+        first = false
+        match key {
+            "schema_version" => {
+                if schema_version is .Some(_) { fail plugin_malformed(.Data, "duplicate field `schema_version`") }
+                schema_version = .Some(try { zonda.doc.doc_json_read_u32(mut r)? } catch { e => fail map_reader_doc_err(e) })
+            },
+            "id" => {
+                if id is .Some(_) { fail plugin_malformed(.Data, "duplicate field `id`") }
+                id = .Some(try { r.read_str()? } catch { e => fail map_reader_doc_err(e) })
+            },
+            "name" => {
+                if name is .Some(_) { fail plugin_malformed(.Data, "duplicate field `name`") }
+                name = .Some(try { r.read_str()? } catch { e => fail map_reader_doc_err(e) })
+            },
+            "version" => {
+                if version is .Some(_) { fail plugin_malformed(.Data, "duplicate field `version`") }
+                version = .Some(try { r.read_str()? } catch { e => fail map_reader_doc_err(e) })
+            },
+            "description" => {
+                if seen_description { fail plugin_malformed(.Data, "duplicate field `description`") }
+                seen_description = true
+                description = try { zonda.doc.doc_json_read_opt_str(mut r)? } catch { e => fail map_reader_doc_err(e) }
+            },
+            "caption_styles" => {
+                if caption_styles is .Some(_) { fail plugin_malformed(.Data, "duplicate field `caption_styles`") }
+                try { r.begin_array()? } catch { e => fail map_reader_doc_err(e) }
+                let list: Vec<CaptionStylePreset> = []
+                let first_elem = true
+                loop {
+                    let more = try { r.next_elem(first_elem)? } catch { e => fail map_reader_doc_err(e) }
+                    if !more { break }
+                    first_elem = false
+                    list.push(decode_caption_style_preset(mut r)?)
+                }
+                caption_styles = .Some(move list)
+            },
+            _ => fail plugin_malformed(.Data, "unknown field `$key`"),
+        }
+    }
+    let .Some(sv) = schema_version else { fail plugin_malformed(.Data, "missing field `schema_version`") }
+    let .Some(idv) = id else { fail plugin_malformed(.Data, "missing field `id`") }
+    let .Some(nv) = name else { fail plugin_malformed(.Data, "missing field `name`") }
+    let .Some(vv) = version else { fail plugin_malformed(.Data, "missing field `version`") }
+    let .Some(cs) = caption_styles else { fail plugin_malformed(.Data, "missing field `caption_styles`") }
+    CaptionStylePackManifest {
+        schema_version: sv,
+        id: move idv,
+        name: move nv,
+        version: move vv,
+        description: move description,
+        caption_styles: move cs,
+    }
+}
+
+pub fn write_caption_style_preset(p: CaptionStylePreset, mut w: std.json.Writer) {
+    w.begin_object()
+    w.field_str("id", p.id)
+    w.field_str("name", p.name)
+    if p.description is .Some(desc) { w.field_str("description", desc) }
+    w.key("style")
+    zonda.doc.write_caption_style(p.style, mut w)
+    w.end_object()
+}
+
+pub fn write_caption_style_pack_manifest(m: CaptionStylePackManifest, mut w: std.json.Writer) {
+    w.begin_object()
+    w.field_u64("schema_version", m.schema_version.to_u64())
+    w.field_str("id", m.id)
+    w.field_str("name", m.name)
+    w.field_str("version", m.version)
+    if m.description is .Some(desc) { w.field_str("description", desc) }
+    w.key("caption_styles")
+    w.begin_array()
+    for preset in m.caption_styles {
+        write_caption_style_preset(preset, mut w)
+    }
+    w.end_array()
+    w.end_object()
+}
+
+pub fn decode_apply_caption_style_options(
+    mut r: zonda.doc.JsonReader,
+) -> ApplyCaptionStyleOptions fails { PluginError } {
+    try { r.begin_object()? } catch { e => fail map_reader_doc_err(e) }
+    let composition_id: Option<str> = .None
+    let track_id: Option<str> = .None
+    let seen_clip_ids = false
+    let clip_ids: Option<Vec<str>> = .None
+    let first = true
+    loop {
+        let key_opt = try { r.next_key(first)? } catch { e => fail map_reader_doc_err(e) }
+        let .Some(key) = key_opt else { break }
+        first = false
+        match key {
+            "composition_id" => {
+                if composition_id is .Some(_) { fail plugin_malformed(.Data, "duplicate field `composition_id`") }
+                composition_id = .Some(try { r.read_str()? } catch { e => fail map_reader_doc_err(e) })
+            },
+            "track_id" => {
+                if track_id is .Some(_) { fail plugin_malformed(.Data, "duplicate field `track_id`") }
+                track_id = .Some(try { r.read_str()? } catch { e => fail map_reader_doc_err(e) })
+            },
+            "clip_ids" => {
+                if seen_clip_ids { fail plugin_malformed(.Data, "duplicate field `clip_ids`") }
+                seen_clip_ids = true
+                if !zonda.doc.doc_json_try_null(mut r) {
+                    try { r.begin_array()? } catch { e => fail map_reader_doc_err(e) }
+                    let list: Vec<str> = []
+                    let first_elem = true
+                    loop {
+                        let more = try { r.next_elem(first_elem)? } catch { e => fail map_reader_doc_err(e) }
+                        if !more { break }
+                        first_elem = false
+                        list.push(try { r.read_str()? } catch { e => fail map_reader_doc_err(e) })
+                    }
+                    clip_ids = .Some(move list)
+                }
+            },
+            _ => fail plugin_malformed(.Data, "unknown field `$key`"),
+        }
+    }
+    let .Some(cid) = composition_id else { fail plugin_malformed(.Data, "missing field `composition_id`") }
+    let .Some(tid) = track_id else { fail plugin_malformed(.Data, "missing field `track_id`") }
+    ApplyCaptionStyleOptions {
+        composition_id: move cid,
+        track_id: move tid,
+        clip_ids: move clip_ids,
+    }
+}

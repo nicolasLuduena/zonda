@@ -1,0 +1,252 @@
+/// Gathering all media in the project (Consolidate), ported from
+/// `crates/zonda-media/src/relink.rs`.
+namespace media_import
+
+/// Summary of one external `PathReference` asset materialized into `<project>/assets/`.
+@derive(Eq, Show)
+pub struct ConsolidateEntry {
+    pub media_id: str
+    pub previous_path: str
+    pub new_path: str
+    pub storage: zonda.doc.MediaStorage
+    pub size_bytes: u64
+    pub sha256: str
+    pub media: zonda.doc.SmartMedia
+}
+
+/// Writes the JSON object that the daemon answers with for one consolidated asset.
+pub fn write_consolidate_entry(e: ConsolidateEntry, mut w: std.json.Writer) {
+    w.begin_object()
+    w.field_str("media_id", e.media_id)
+    w.field_str("previous_path", e.previous_path)
+    w.field_str("new_path", e.new_path)
+    w.field_str("storage", e.storage.as_str())
+    w.field_u64("size_bytes", e.size_bytes)
+    w.field_str("sha256", e.sha256)
+    w.key("media")
+    zonda.doc.write_smart_media(e.media, mut w)
+    w.end_object()
+}
+
+/// Output of `consolidate_project_media`, including updated `SmartMedia` records and any newly
+/// created files in `<project>/assets/` so callers can clean up safely if a Transaction commit fails.
+@derive(Eq, Show)
+pub struct ConsolidateReport {
+    pub consolidated: Vec<ConsolidateEntry>
+    pub already_local_count: u64
+    pub created_asset_files: Vec<str>
+}
+
+/// Removes files newly created in `<project>/assets/` by this consolidate call only when the
+/// persisted `zonda.json` on disk no longer references them (never breaking a saved project if an
+/// earlier restore failed, and never touching pre-existing assets or external source files).
+pub fn ConsolidateReport.rollback_created_files(
+    report: ConsolidateReport,
+    project_dir: str,
+) needs { std.sys.Fs } {
+    remove_unreferenced_assets(project_dir, report.created_asset_files)
+}
+
+/// Commits `report` as one undoable Transaction, as the daemon's consolidate request does. When that
+/// fails, the project is as before and the files the consolidate created are removed again.
+pub fn commit_consolidate(
+    mut store: zonda.engine.ProjectStore,
+    report: ConsolidateReport,
+    timestamp: str,
+) -> zonda.proto.DocumentDiff needs { std.sys.Fs } fails { zonda.engine.EngineError } {
+    let media: Vec<zonda.doc.SmartMedia> = []
+    for entry in report.consolidated { media.push(entry.media.clone()) }
+    let committed = try commit_media_updates(mut store, "Consolidate media into project", media, timestamp)
+    match committed {
+        .Ok(diff) => diff,
+        .Err(err) => {
+            report.rollback_created_files(store.project_dir())
+            fail err
+        },
+    }
+}
+
+/// An external source that was checked before anything is written.
+priv struct ValidatedSource {
+    media: zonda.doc.SmartMedia
+    canonical_source: str
+    requested_name: str
+    size_bytes: u64
+    sha256: str
+}
+
+/// Non-destructively materializes external `PathReference` assets into `<project>/assets/` so the
+/// Project becomes self-contained and portable:
+///
+/// - Enforces `MAX_BULK_MEDIA_BATCH` upfront before performing any file I/O.
+/// - Pre-validates every target `PathReference` source (exists, regular non-symlink readable file,
+///   and SHA-256 matches `SmartMedia.sha256`) before writing any files into `assets/`.
+/// - Assets `<= 25 MiB`: atomic stream-copy into `<project>/assets/` (`CopiedAsset`).
+/// - Assets `> 25 MiB`: attempts zero-byte OS CoW reflink (`FICLONE`) on the same filesystem
+///   (`ReflinkedAsset`), falling back to a full atomic stream-copy (`CopiedAsset`) when reflinks are
+///   unsupported or cross-device.
+/// - Verifies staged bytes match the expected SHA-256 before atomic no-replace publication.
+/// - NEVER creates hardlinks to source files, NEVER creates symlinks, and NEVER mutates sources.
+pub fn consolidate_project_media(
+    project_dir: str,
+    project: zonda.doc.Project,
+    media_ids: Vec<str>,
+) -> ConsolidateReport needs { MediaImportFfi, std.sys.Fs } fails { MediaError } {
+    validate_path_no_traversal(project_dir)?
+    let canonical_project = canonicalize_project_dir(project_dir)?
+    for id in media_ids {
+        validate_media_id(id)?
+        if !project.media.contains(id) { fail MediaError.MediaNotFound { media_id: id.clone() } }
+    }
+
+    let targets: Vec<zonda.doc.SmartMedia> = []
+    let already_local_count: u64 = 0
+    for key in zonda.doc.sorted_keys(project.media) {
+        let .Some(media) = project.media.get_cloned(key) else { continue }
+        if !media_ids.is_empty() && !media_ids.contains(media.id) { continue }
+        if media.storage is .PathReference {
+            targets.push(media)
+        } else {
+            already_local_count += 1
+        }
+    }
+    if targets.len() > MAX_BULK_MEDIA_BATCH {
+        fail MediaError.BatchLimitExceeded { actual: targets.len(), max: MAX_BULK_MEDIA_BATCH }
+    }
+
+    let report = ConsolidateReport { consolidated: [], already_local_count, created_asset_files: [] }
+    if targets.is_empty() { return report }
+
+    // Every source is checked before `<project>/assets/` is touched.
+    let sources: Vec<ValidatedSource> = []
+    for media in targets { sources.push(validate_consolidate_source(canonical_project, media)?) }
+
+    let canonical_assets = ensure_assets_dir(canonical_project)?
+    let materialized = try materialize_sources(canonical_project, canonical_assets, sources, mut report)
+    if materialized is .Err(err) {
+        for path in report.created_asset_files { let _ = remove_file_quiet(path) }
+        fail err
+    }
+    report
+}
+
+priv fn validate_consolidate_source(
+    canonical_project: str,
+    media: zonda.doc.SmartMedia,
+) -> ValidatedSource needs { MediaImportFfi, std.sys.Fs } fails { MediaError } {
+    let missing = MediaError.MissingSource { media_id: media.id.clone(), expected_path: media.asset_path.clone() }
+    let resolved = try zonda.doc.resolve_smart_media_path(canonical_project, media)
+    let canonical_source = match resolved {
+        .Ok(path) => path,
+        .Err(err) => {
+            if err is .Io { kind, .. } && kind == "NotFound" { fail missing }
+            fail MediaError.Doc(err)
+        },
+    }
+
+    // Opened read-only, to verify that the source can be read.
+    let inspected = try inspect_media_file(canonical_source)
+    let size_bytes = match inspected {
+        .Ok((_, size)) => size,
+        .Err(MediaError.Io { errno, .. }) if errno == std.os.ENOENT => fail missing,
+        .Err(MediaError.OpenFailed { .. }) => fail MediaError.OpenFailed {
+            path: canonical_source,
+            message: "consolidate source must be a regular file",
+        },
+        .Err(err) => fail err,
+    }
+    if size_bytes == 0 {
+        fail MediaError.OpenFailed { path: canonical_source, message: "consolidate source file is empty" }
+    }
+
+    let requested_name = requested_asset_name(canonical_source, .None)?
+    let sha256 = doc_sha256_file(canonical_source)?
+    if sha256 != media.sha256 {
+        fail MediaError.ChecksumMismatch {
+            media_id: media.id.clone(),
+            expected: media.sha256.clone(),
+            actual: sha256,
+        }
+    }
+    ValidatedSource { media: media.clone(), canonical_source, requested_name, size_bytes, sha256 }
+}
+
+priv fn ensure_assets_dir(canonical_project: str) -> str needs { MediaImportFfi } fails { MediaError } {
+    let pbytes = std.bytes.of_str(canonical_project)
+    let assets = alloc_zero_bytes(PATH_BUF_BYTES)
+    let assets_len: u64 = 0
+    let err_buf = alloc_zero_bytes(ERR_BUF_BYTES)
+    let err_no: i32 = 0
+    let rc = MediaImportFfi.ensure_assets_dir(
+        pbytes,
+        mut assets.items.slice_mut(0, PATH_BUF_BYTES),
+        mut assets_len,
+        mut err_buf.items.slice_mut(0, ERR_BUF_BYTES),
+        mut err_no,
+    )
+    if rc != M2_OK { fail map_c_error(rc, canonical_project, err_buf, err_no, 0, 0, "", "") }
+    bytes_prefix_to_str(assets, assets_len)?
+}
+
+/// Publishes one source in `assets/`: how it is stored, its project-relative path, and whether the
+/// file is new.
+priv fn materialize_source(
+    canonical_project: str,
+    canonical_assets: str,
+    source: ValidatedSource,
+) -> (zonda.doc.MediaStorage, str, bool) needs { MediaImportFfi } fails { MediaError } {
+    let from = source.canonical_source
+    let same_filesystem = MediaImportFfi.is_same_filesystem(
+        std.bytes.of_str(from),
+        std.bytes.of_str(canonical_assets),
+    ) != 0
+    if source.size_bytes > MAX_COPY_IMPORT_BYTES && same_filesystem {
+        let cloned = try_reflink_asset_ffi(canonical_project, from, source.requested_name, false, source.sha256)?
+        if cloned is .Some((path, created)) { return (.ReflinkedAsset, path, created) }
+    }
+    let (path, created) = copy_asset_ffi(canonical_project, from, source.requested_name, false, source.sha256)?
+    (.CopiedAsset, path, created)
+}
+
+priv fn materialize_sources(
+    canonical_project: str,
+    canonical_assets: str,
+    sources: Vec<ValidatedSource>,
+    mut report: ConsolidateReport,
+) needs { MediaImportFfi, std.sys.Fs } fails { MediaError } {
+    for source in sources {
+        let (storage, new_path, created) = materialize_source(canonical_project, canonical_assets, source)?
+        let published = "$canonical_project/$new_path"
+        if created { report.created_asset_files.push(published.clone()) }
+
+        let published_size = inspect_entry(std.bytes.of_str(published))?.size
+        if published_size != source.size_bytes {
+            let actual = try doc_sha256_file(published)
+            fail MediaError.ChecksumMismatch {
+                media_id: source.media.id.clone(),
+                expected: source.sha256.clone(),
+                actual: actual.ok() ?? "",
+            }
+        }
+
+        let updated = zonda.doc.SmartMedia {
+            storage,
+            asset_path: new_path.clone(),
+            sha256: source.sha256.clone(),
+            size_bytes: published_size,
+            ..source.media.clone()
+        }
+        validate_smart_media(updated)?
+        report.consolidated.push(ConsolidateEntry {
+            media_id: source.media.id.clone(),
+            previous_path: source.media.asset_path.clone(),
+            new_path,
+            storage,
+            size_bytes: published_size,
+            sha256: source.sha256.clone(),
+            media: updated,
+        })
+    }
+    // Also for files that were there: a run that was stopped may have published them.
+    sync_published_assets(canonical_project)?
+}
