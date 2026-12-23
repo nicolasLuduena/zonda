@@ -1,0 +1,503 @@
+/// Reading `CFF ` and `CFF2` tables for `outline_cost.blood`, the way the Rust `read-fonts` crate
+/// does. Places are counted from the start of the table.
+namespace text
+
+/// A numbered list of byte strings. The default one is empty.
+@derive(Copy)
+struct CffIndex { count: u64 = 0, off_size: u64 = 0, offsets: u64 = 0, data: u64 = 0 }
+
+/// The INDEX at `at`, or `.None` when there is none.
+fn read_index(t: [u8], at: u64, cff2: bool) -> Option<CffIndex> {
+    let left = if at > t.len() { 0 } else { t.len() - at }
+    let head: u64 = if cff2 { 4 } else { 2 }
+    let count = if cff2 { u32_at(t, at).to_u64() } else { u16_at(t, at).to_u64() }
+    if left == head && count == 0 { return .Some(CffIndex {}) }
+    if left < head + 1 { return .None }
+    let off_size = t[at + head].to_u64()
+    let offsets = at + head + 1
+    .Some(CffIndex { count, off_size, offsets, data: offsets + (count + 1) * off_size })
+}
+
+/// Where the entry `i` starts, after `x.data`.
+fn CffIndex.offset(x: CffIndex, t: [u8], i: u64) -> Option<u64> {
+    if i > x.count || x.off_size == 0 || x.off_size > 4 || x.data > t.len() { return .None }
+    let v: u64 = 0
+    let at = x.offsets + i * x.off_size
+    for b in t[at..at + x.off_size] { v = v << 8 | b.to_u64() }
+    if v == 0 { .None } else { .Some(v - 1) }
+}
+
+fn CffIndex.get(x: CffIndex, t: [u8], i: u64) -> Option<Range> {
+    let .Some(start) = x.offset(t, i) else { return .None }
+    let .Some(end) = x.offset(t, i + 1) else { return .None }
+    if start > end || x.data + end > t.len() { .None } else { .Some(Range { start: x.data + start, end: x.data + end }) }
+}
+
+/// Where the INDEX ends, when it starts at `at`.
+fn CffIndex.end(x: CffIndex, t: [u8], at: u64) -> Option<u64> {
+    if x.count == 0 { return .Some(at + 2) }
+    let .Some(size) = x.offset(t, x.count) else { return .None }
+    if x.data + size > t.len() { .None } else { .Some(x.data + size) }
+}
+
+/// What a charstring calls with `number`.
+fn CffIndex.subroutine(x: CffIndex, t: [u8], number: i32) -> Option<Range> {
+    let i = number.to_i64() + if x.count < 1240 { 107 } else if x.count < 33900 { 1131 } else { 32768 }
+    if i < 0 { .None } else { x.get(t, i.to_u64()) }
+}
+
+/// The first Top DICT and the global subroutines.
+@derive(Copy)
+struct CffTop { dict: Range, subrs: CffIndex }
+
+fn read_cff(t: [u8]) -> Option<CffTop> {
+    if t.len() < 4 { return .None }
+    let at = std.num.max(t[2].to_u64(), 4)
+    let dict: Option<Range> = .None
+    // Names, Top DICTs, strings.
+    for part in 0..3 {
+        let .Some(x) = read_index(t, at, false) else { return .None }
+        if part == 1 { dict = x.get(t, 0) }
+        let .Some(end) = x.end(t, at) else { return .None }
+        at = end
+    }
+    let .Some(subrs) = read_index(t, at, false) else { return .None }
+    let .Some(dict) = dict else { return .None }
+    .Some(CffTop { dict, subrs })
+}
+
+fn read_cff2(t: [u8]) -> Option<CffTop> {
+    if t.len() < 5 { return .None }
+    let start = std.num.max(t[2].to_u64(), 5)
+    let end = start + u16_at(t, 3).to_u64()
+    let .Some(subrs) = read_index(t, end, true) else { return .None }
+    .Some(CffTop { dict: if end > t.len() { NOWHERE } else { Range { start, end } }, subrs })
+}
+
+/// 16.16 fixed point, which wraps around.
+fn wrap(v: i64) -> i32 {
+    let low = v & 0xffffffff
+    (if low >= 0x80000000 { low - 0x100000000 } else { low }).to_i32()
+}
+fn fixed_mul(a: i32, b: i32) -> i32 {
+    let ab = a.to_i64() * b.to_i64()
+    wrap((ab + 0x8000 - if ab < 0 { 1 } else { 0 }) >> 16)
+}
+fn fixed_div(a: i32, b: i32) -> i32 {
+    let ua = std.i64.abs(a.to_i64())
+    let ub = std.i64.abs(b.to_i64())
+    let r = if ub == 0 { 0x7fffffffi64 } else { ((ua << 16) + (ub >> 1)) / ub }
+    wrap(if (a < 0) != (b < 0) { -r } else { r })
+}
+
+/// The operands of a DICT or a charstring. What was taken off stays where it was: an operator that
+/// finds the stack empty gets the first place.
+struct CffStack { values: Vec<i32>, fixed: Vec<bool>, len: u64 = 0 }
+
+const CFF_STACK: u64 = 513
+
+fn CffStack.new() -> CffStack { CffStack { values: Vec.filled(CFF_STACK, 0i32), fixed: Vec.filled(CFF_STACK, false) } }
+
+/// Each of these is false or `.None` when the reader stops there.
+fn CffStack.push(mut s: CffStack, value: i32, fixed: bool) -> bool {
+    if s.len == CFF_STACK { return false }
+    s.values[s.len] = value
+    s.fixed[s.len] = fixed
+    s.len += 1
+    true
+}
+fn CffStack.push_int(mut s: CffStack, value: i32) -> bool { s.push(value, false) }
+fn CffStack.push_fixed(mut s: CffStack, value: i32) -> bool { s.push(value, true) }
+
+fn CffStack.int(s: CffStack, i: u64) -> Option<i32> { if s.fixed[i] { .None } else { .Some(s.values[i]) } }
+fn CffStack.number(s: CffStack, i: u64) -> i32 { if s.fixed[i] { s.values[i] } else { wrap(s.values[i].to_i64() * 65536) } }
+
+fn CffStack.pop(mut s: CffStack) -> u64 {
+    if s.len > 0 { s.len -= 1 }
+    s.len
+}
+fn CffStack.pop_int(mut s: CffStack) -> Option<i32> { let i = s.pop(); s.int(i) }
+fn CffStack.pop_fixed(mut s: CffStack) -> i32 { let i = s.pop(); s.number(i) }
+
+fn CffStack.exchange(mut s: CffStack) -> bool {
+    if s.len < 2 { return false }
+    s.values.swap(s.len - 1, s.len - 2)
+    s.fixed.swap(s.len - 1, s.len - 2)
+    true
+}
+
+/// Moves the last `count` operands around by `by` places.
+fn CffStack.roll(mut s: CffStack, count: i32, by: i32) -> bool {
+    if count < 2 { return true }
+    let n = count.to_u64()
+    if n > s.len { return false }
+    let first = s.len - n
+    let shift = ((by.to_i64() % count.to_i64() + count.to_i64()) % count.to_i64()).to_u64()
+    let values: Vec<i32> = []
+    let fixed: Vec<bool> = []
+    let i: u64 = 0
+    while i < n {
+        values.push(s.values[first + (i + n - shift) % n])
+        fixed.push(s.fixed[first + (i + n - shift) % n])
+        i += 1
+    }
+    i = 0
+    while i < n { s.values[first + i] = values[i]; s.fixed[first + i] = fixed[i]; i += 1 }
+    true
+}
+
+/// Turns differences into running totals, as DICTs store some lists.
+fn CffStack.add_up(mut s: CffStack) {
+    if s.len < 2 { return }
+    let sum: i32 = 0
+    let i: u64 = 0
+    while i < s.len {
+        sum = wrap(sum.to_i64() + s.number(i).to_i64())
+        s.values[i] = sum
+        s.fixed[i] = true
+        i += 1
+    }
+}
+
+fn CffStack.blend(mut s: CffStack, t: [u8], blend: CffBlend) -> bool {
+    let .Some(wanted) = s.pop_int() else { return false }
+    if wanted < 0 || wanted.to_u64() > s.len { return false }
+    let n = wanted.to_u64()
+    if s.len < n * (blend.count + 1) { return false }
+    let start = s.len - n * (blend.count + 1)
+    let i = start
+    while i < s.len { s.values[i] = s.number(i); s.fixed[i] = true; i += 1 }
+    let of: u64 = 0
+    while of < blend.count {
+        let .Some(scalar) = blend.scalar(t, of) else { return false }
+        i = 0
+        while scalar != 0 && i < n {
+            let more = fixed_mul(s.values[start + n + blend.count * i + of], scalar)
+            s.values[start + i] = wrap(s.values[start + i].to_i64() + more.to_i64())
+            i += 1
+        }
+        of += 1
+    }
+    s.len = start + n
+    true
+}
+
+/// The regions that one entry of an item variation store uses. `count` is how many of the `said`
+/// there is room for: all or none.
+@derive(Copy)
+struct StoreRegions { said: u64, at: u64, count: u64 }
+
+fn store_entries(t: [u8], store: u64) -> u64 {
+    let n = u16_at(t, store + 6).to_u64()
+    if store + 8 + n * 4 > t.len() { 0 } else { n }
+}
+fn store_regions(t: [u8], store: u64, entry: u64) -> Option<StoreRegions> {
+    if entry >= store_entries(t, store) { return .None }
+    let offset = u32_at(t, store + 8 + entry * 4).to_u64()
+    let at = store + offset
+    if offset == 0 || at + 6 > t.len() { return .None }
+    let said = u16_at(t, at + 4).to_u64()
+    .Some(StoreRegions { said, at: at + 6, count: if at + 6 + said * 2 > t.len() { 0 } else { said } })
+}
+/// Where the list of regions is.
+fn store_list(t: [u8], store: u64) -> Option<u64> {
+    let offset = u32_at(t, store + 2).to_u64()
+    if offset == 0 || store + offset + 4 > t.len() { .None } else { .Some(store + offset) }
+}
+fn store_axes(t: [u8], store: u64) -> u64 { if store_list(t, store) is .Some(list) { u16_at(t, list).to_u64() } else { 0 } }
+
+/// How much a region counts at `coords`.
+fn region_scalar(t: [u8], store: u64, coords: [i32], number: u64) -> Option<i32> {
+    let .Some(list) = store_list(t, store) else { return .None }
+    let axes = u16_at(t, list).to_u64()
+    let regions = u16_at(t, list + 2).to_u64()
+    if number >= regions || list + 4 + regions * axes * 6 > t.len() { return .None }
+    let scalar: i64 = 65536
+    let i: u64 = 0
+    while i < axes {
+        let at = list + 4 + (number * axes + i) * 6
+        let low = i16_at(t, at)
+        let top = i16_at(t, at + 2)
+        let high = i16_at(t, at + 4)
+        let coord: i32 = if i < coords.len() { coords[i] } else { 0 }
+        i += 1
+        if top == 0 || coord == top || low > top || top > high || (low < 0 && high > 0) { continue }
+        if coord < low || coord > high { return .Some(0) }
+        scalar = if coord < top { ratio(scalar, coord - low, top - low) } else { ratio(scalar, high - coord, high - top) }
+    }
+    .Some(wrap(scalar))
+}
+
+/// The variation data that the `blend` operator applies. The default one has none.
+struct CffBlend {
+    there: bool = false
+    store: u64 = 0
+    coords: Vec<i32> = []
+    entry: u64 = 0
+    regions: u64 = 0, count: u64 = 0
+    /// Of the first `KEPT_REGIONS`.
+    kept: Vec<i32> = []
+}
+
+fn CffBlend.select(mut b: CffBlend, t: [u8], entry: u64) -> bool {
+    b.entry = entry
+    b.count = 0
+    b.kept.clear()
+    let .Some(regions) = store_regions(t, b.store, entry) else { return false }
+    if store_list(t, b.store).is_none() { return false }
+    let i: u64 = 0
+    while i < std.num.min(regions.count, KEPT_REGIONS) {
+        let .Some(scalar) = region_scalar(t, b.store, b.coords.view_of(), u16_at(t, regions.at + i * 2).to_u64()) else { return false }
+        b.kept.push(scalar)
+        i += 1
+    }
+    b.regions = regions.at
+    b.count = regions.count
+    true
+}
+/// The `vsindex` operator.
+fn CffBlend.change(mut b: CffBlend, t: [u8], entry: i32) -> bool {
+    let wanted = (entry & 0xffff).to_u64()
+    b.there && (wanted == b.entry || b.select(t, wanted))
+}
+fn CffBlend.scalar(b: CffBlend, t: [u8], i: u64) -> Option<i32> {
+    if i < b.kept.len() { .Some(b.kept[i]) } else { region_scalar(t, b.store, b.coords.view_of(), u16_at(t, b.regions + i * 2).to_u64()) }
+}
+
+/// What a DICT says, as far as it matters here.
+@derive(Copy)
+enum DictEntry {
+    Charstrings(u64), Private { start: u64, end: u64 }, Store(u64), FontDicts(u64), FontSelect(u64)
+    Subrs(u64), StoreIndex(u64), Charset(u64), Ros, Other
+    /// Something that can't be read. The next entry may be fine.
+    Bad
+}
+
+struct DictReader { at: u64, end: u64, stack: CffStack }
+
+fn read_dict(dict: Range) -> DictReader { DictReader { at: dict.start, end: dict.end, stack: CffStack.new() } }
+
+fn as_offset(v: i32) -> u64 { if v >= 0 { v.to_u64() } else { std.u64.MAX - (-(v.to_i64() + 1)).to_u64() } }
+
+fn DictReader.next(mut r: DictReader, t: [u8], mut blend: CffBlend) -> Option<DictEntry> {
+    while r.at < r.end {
+        let op = t[r.at].to_u32()
+        r.at += 1
+        let left = r.end - r.at
+        if op == 28 || op == 29 || (op >= 32 && op <= 254) {
+            let size: u64 = if op == 28 { 2 } else if op == 29 { 4 } else if op >= 247 { 1 } else { 0 }
+            if left < size { return .Some(.Bad) }
+            let value = if op == 29 { wrap(u32_at(t, r.at).to_i64()) } else { small_int(t, r.at, op) }
+            r.at += size
+            if !r.stack.push_int(value) { return .Some(.Bad) }
+            continue
+        }
+        if op == 30 {
+            if !r.skip_decimal(t) { return .Some(.Bad) }
+            // No operator that matters here takes a decimal, so its value doesn't either.
+            if !r.stack.push_fixed(0) { return .Some(.Bad) }
+            continue
+        }
+        if op == 12 {
+            if left == 0 { return .Some(.Bad) }
+            op = 1200 + t[r.at].to_u32()
+            r.at += 1
+        }
+        if op == 23 {
+            if !blend.there || !r.stack.blend(t, blend) { return .Some(.Bad) }
+            continue
+        }
+        if op == 22 {
+            let .Some(entry) = r.stack.int(0) else { return .Some(.Bad) }
+            if !blend.change(t, entry) { return .Some(.Bad) }
+        }
+        let known = r.entry(op)
+        r.stack.len = 0
+        if known is .Some(entry) { return .Some(entry) }
+    }
+    .None
+}
+
+/// A number that is not 5 bytes long, whose first byte is `op`.
+fn small_int(t: [u8], at: u64, op: u32) -> i32 {
+    let b = op.to_i32()
+    if b == 28 { i16_at(t, at) } else if b <= 246 { b - 139 } else if b <= 250 { (b - 247) * 256 + t[at].to_i32() + 108 } else { -(b - 251) * 256 - t[at].to_i32() - 108 }
+}
+
+/// Reads past a decimal number.
+fn DictReader.skip_decimal(mut r: DictReader, t: [u8]) -> bool {
+    // 0 in the integer, 1 in the fraction, 2 in the exponent.
+    let phase: u32 = 0
+    while r.at < r.end {
+        let b = t[r.at]
+        r.at += 1
+        for half in [b >> 4, b & 15] {
+            let n = half.to_u32()
+            if n <= 9 { continue }
+            if phase == 0 && n == 14 { continue }
+            if phase == 0 && n == 10 { phase = 1; continue }
+            if phase < 2 && (n == 11 || n == 12) { phase = 2; continue }
+            return true
+        }
+    }
+    false
+}
+
+/// `.None` for an operator that doesn't exist, and for `FontMatrix`, which has no use here.
+fn DictReader.entry(mut r: DictReader, op: u32) -> Option<DictEntry> {
+    let int = if r.stack.len > 0 { r.stack.int(r.stack.len - 1) } else { r.stack.int(0) }
+    let needs_int = false
+    let entry: DictEntry = .Other
+    let at = as_offset(int ?? 0)
+    match op {
+        17 => { entry = .Charstrings(at); needs_int = true }
+        24 => { entry = .Store(at); needs_int = true }
+        1236 => { entry = .FontDicts(at); needs_int = true }
+        1237 => { entry = .FontSelect(at); needs_int = true }
+        19 => { entry = .Subrs(at); needs_int = true }
+        15 => { entry = .Charset(at); needs_int = true }
+        22 => { entry = .StoreIndex(at & 0xffff); needs_int = true }
+        18 => {
+            let len = r.stack.int(0)
+            let start = r.stack.int(1)
+            if len.is_none() || start.is_none() { return .Some(.Bad) }
+            let from = as_offset(start ?? 0)
+            let size = as_offset(len ?? 0)
+            if size > std.u64.MAX - from { return .Some(.Bad) }
+            entry = .Private { start: from, end: from + size }
+        }
+        1230 => {
+            if r.stack.int(0).is_none() || r.stack.int(1).is_none() { return .Some(.Bad) }
+            entry = .Ros
+        }
+        6 | 7 | 8 | 9 | 1212 | 1213 => r.stack.add_up()
+        0 | 1 | 2 | 3 | 4 | 13 | 16 | 1200 | 1201 | 1205 | 1206 | 1214 | 1217 | 1219 | 1220 | 1221 | 1222 | 1233 | 1234 | 1235 | 1238 => { needs_int = true }
+        5 | 10 | 11 | 14 | 20 | 21 | 1202 | 1203 | 1204 | 1208 | 1209 | 1210 | 1211 | 1218 | 1223 | 1231 | 1232 => {}
+        _ => { return .None }
+    }
+    if needs_int && int.is_none() { .Some(.Bad) } else { .Some(entry) }
+}
+
+/// Which Font DICT a glyph uses.
+fn font_select(t: [u8], at: u64, glyph: u32) -> Option<u64> {
+    let g = glyph.to_u64()
+    let format = t[at]
+    if format == 0 { return if at + 1 + g < t.len() { .Some(t[at + 1 + g].to_u64()) } else { .None } }
+    let wide = format == 4
+    let count = if wide { u32_at(t, at + 1).to_u64() } else { u16_at(t, at + 1).to_u64() }
+    let size: u64 = if wide { 6 } else { 3 }
+    let first = at + if wide { 5 } else { 3 }
+    let end = first + count * size
+    if end > t.len() || count == 0 { return .None }
+    // The last range that starts at or before the glyph.
+    let low: u64 = 0
+    let high = count
+    while low < high {
+        let mid = (low + high) / 2
+        let start = if wide { u32_at(t, first + mid * size) } else { u16_at(t, first + mid * size) }
+        if start <= glyph { low = mid + 1 } else { high = mid }
+    }
+    let range = first + (low - std.num.min(low, 1)) * size
+    let start = if wide { u32_at(t, range) } else { u16_at(t, range) }
+    let stop = if wide { u32_at(t, end) } else { u16_at(t, end) }
+    if glyph < start || glyph >= stop { return .None }
+    .Some(if wide { u16_at(t, range + 4).to_u64() } else { t[range + 2].to_u64() })
+}
+fn can_select(t: [u8], at: u64) -> bool {
+    if at >= t.len() { return false }
+    match t[at] { 0 => true, 3 => at + 5 <= t.len(), 4 => at + 9 <= t.len(), _ => false }
+}
+
+/// Codes `first..first + count` name the strings from `sid` on.
+@derive(Copy)
+struct CodeRun { first: i32, sid: u32, count: i32 }
+const STANDARD_ENCODING: [CodeRun; 14] = [
+    CodeRun { first: 32, sid: 1, count: 95 }, CodeRun { first: 161, sid: 96, count: 15 }, CodeRun { first: 177, sid: 111, count: 4 }
+    CodeRun { first: 182, sid: 115, count: 8 }, CodeRun { first: 191, sid: 123, count: 1 }, CodeRun { first: 193, sid: 124, count: 8 }
+    CodeRun { first: 202, sid: 132, count: 2 }, CodeRun { first: 205, sid: 134, count: 4 }, CodeRun { first: 225, sid: 138, count: 1 }
+    CodeRun { first: 227, sid: 139, count: 1 }, CodeRun { first: 232, sid: 140, count: 4 }, CodeRun { first: 241, sid: 144, count: 1 }
+    CodeRun { first: 245, sid: 145, count: 1 }, CodeRun { first: 248, sid: 146, count: 4 }
+]
+/// The strings that glyphs are named after, as a first one and how many follow on: Expert, then
+/// ExpertSubset.
+const EXPERT: [u32; 34] = [0u32, 2, 229, 10, 13, 3, 99, 1, 239, 10, 27, 2, 249, 18, 109, 2, 267, 52, 158, 1, 155, 1, 163, 1, 319, 8, 150, 1, 164, 1, 169, 1, 327, 52]
+const EXPERT_SUBSET: [u32; 46] = [0u32, 2, 231, 2, 235, 4, 13, 3, 99, 1, 239, 10, 27, 2, 249, 3, 253, 14, 109, 2, 267, 4, 272, 1, 300, 3, 305, 1, 314, 2, 158, 1, 155, 1, 163, 1, 320, 7, 150, 1, 164, 1, 169, 1, 327, 20]
+
+/// The string that names a character of the standard encoding, for the `seac` operator.
+fn standard_name(code: i32) -> Option<u32> {
+    if code < 0 || code > 255 { return .None }
+    for run in STANDARD_ENCODING { if code >= run.first && code < run.first + run.count { return .Some(run.sid + (code - run.first).to_u32()) } }
+    .Some(0)
+}
+
+/// How a font names its glyphs. A place of 0 to 2 is one of the predefined character sets.
+@derive(Copy)
+struct Charset { at: u64, glyphs: u64 }
+
+/// The character set of the first font, or the standard one for a font of `count` glyphs.
+fn read_charset(t: [u8], count: u64) -> Charset {
+    let standard = Charset { at: 0, glyphs: count }
+    let .Some(top) = read_cff(t) else { return standard }
+    let r = read_dict(top.dict)
+    let none = CffBlend {}
+    let at: Option<u64> = .None
+    let glyphs: Option<u64> = .None
+    loop {
+        let .Some(entry) = r.next(t, mut none) else { break }
+        match entry {
+            .Charset(place) => { at = .Some(place) }
+            .Charstrings(place) => {
+                if place > t.len() || t.len() - place < 3 { return standard }
+                glyphs = .Some(u16_at(t, place).to_u64())
+            }
+            .Ros => { return standard }
+            _ => {}
+        }
+    }
+    let .Some(at) = at else { return standard }
+    let .Some(glyphs) = glyphs else { return standard }
+    if at > 2 && (at >= t.len() || t[at] > 2) { return standard }
+    Charset { at, glyphs }
+}
+
+/// The first glyph with this name.
+fn Charset.find(c: Charset, t: [u8], name: u32) -> Option<u64> {
+    let glyph = c.look(t, name)
+    if glyph is .Some(g) && g < c.glyphs { glyph } else { .None }
+}
+fn Charset.look(c: Charset, t: [u8], name: u32) -> Option<u64> {
+    if c.at == 0 { return if name <= 228 { .Some(name.to_u64()) } else { .None } }
+    if c.at == 1 { return find_name(EXPERT, name) }
+    if c.at == 2 { return find_name(EXPERT_SUBSET, name) }
+    if name == 0 { return .Some(0) }
+    let format = t[c.at]
+    let at = c.at + 1
+    let glyph: u64 = 1
+    if format == 0 {
+        while glyph < c.glyphs && at + 2 <= t.len() {
+            if u16_at(t, at) == name { return .Some(glyph) }
+            at += 2
+            glyph += 1
+        }
+        return .None
+    }
+    let size: u64 = if format == 1 { 3 } else { 4 }
+    while at + size <= t.len() {
+        let first = u16_at(t, at)
+        let more = if format == 1 { t[at + 2].to_u32() } else { u16_at(t, at + 2) }
+        if name >= first && name <= first + more { return .Some(glyph + (name - first).to_u64()) }
+        glyph += more.to_u64() + 1
+        at += size
+    }
+    .None
+}
+fn find_name(runs: [u32], name: u32) -> Option<u64> {
+    let glyph: u64 = 0
+    let i: u64 = 0
+    while i < runs.len() {
+        if name >= runs[i] && name < runs[i] + runs[i + 1] { return .Some(glyph + (name - runs[i]).to_u64()) }
+        glyph += runs[i + 1].to_u64()
+        i += 2
+    }
+    .None
+}

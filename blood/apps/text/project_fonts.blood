@@ -1,0 +1,192 @@
+/// The fonts a Project brings along, as `ProjectFonts` in `fonts.rs`.
+///
+/// Rust shares font bytes between threads and keeps them in static lists. Here one `FontCache` owns the
+/// bytes and whoever draws or measures text owns the cache. A `ProjectFonts` only names the fonts.
+namespace text
+
+/// Maximum number of font files loaded for one Project. Unusable files count too.
+pub const MAX_PROJECT_FONTS: u64 = 64
+/// Maximum combined size of the font files loaded for one Project.
+const MAX_PROJECT_FONT_BYTES: u64 = 134217728
+
+/// Bounds of the cache of validated font files.
+const MAX_CACHED_FONTS: u64 = 256
+const MAX_CACHED_FONT_BYTES: u64 = 268435456
+
+/// Projects whose usable fonts are remembered for `already_loaded`.
+const MAX_REMEMBERED_PROJECTS: u64 = 32
+
+struct ProjectFont { family_name: str, sha256: str }
+
+/// The fonts a Project can use by family name, in addition to the bundled ones, in the order they were
+/// loaded in. Two values are equal when they hold the same files, so a caller can keep one next to an
+/// engine and call `TextEngine.use_fonts` only for another.
+pub struct ProjectFonts { fonts: Vec<ProjectFont> = [] }
+
+/// Only the bundled fonts.
+pub fn ProjectFonts.none() -> ProjectFonts { ProjectFonts {} }
+
+/// Content hashes of the loaded fonts, in registration order.
+pub fn ProjectFonts.content_hashes(p: ProjectFonts) -> Vec<str> {
+    let out: Vec<str> = []
+    for font in p.fonts { out.push(font.sha256.clone()) }
+    out
+}
+
+fn ProjectFonts.has(p: ProjectFonts, sha256: str) -> bool { p.fonts.any { font => font.sha256 == sha256 } }
+
+impl std.Eq for ProjectFonts {
+    fn eq(a: ProjectFonts, b: ProjectFonts) -> bool { a.content_hashes() == b.content_hashes() }
+}
+
+/// A validated font, with only the tables text needs.
+struct FontFile { sha256: str, family_name: str, data: Vec<u8> }
+
+/// What came of reading one font file. A file that can't be used is remembered too, so that a broken
+/// asset is not read and hashed again for every frame.
+struct CachedFont {
+    path: str
+    stamp: zonda.picture.FileStamp
+    /// The import record the file was checked against.
+    sha256: str
+    size_bytes: u64
+    /// Its data, in `FontCache.files` under the same `sha256`, or 0 when it is unusable.
+    bytes: u64
+}
+
+struct LoadedProject {
+    records: Vec<zonda.doc.SmartMedia>
+    usable: Vec<str>
+}
+
+/// Font files that were read, for the fonts of any number of Projects.
+///
+/// Loading a Project can push out the fonts of one loaded long before, never its own. Load a Project
+/// again before giving its fonts to an engine.
+pub struct FontCache {
+    /// Least recently used first.
+    entries: Vec<CachedFont> = []
+    files: Vec<FontFile> = []
+    /// Most recently loaded last.
+    loaded: Vec<LoadedProject> = []
+}
+
+pub fn FontCache.new() -> FontCache { FontCache {} }
+
+/// The font assets of a Project, by id.
+fn font_records(project: zonda.doc.Project) -> Vec<zonda.doc.SmartMedia> {
+    let out: Vec<zonda.doc.SmartMedia> = []
+    for id in zonda.doc.sorted_keys(project.media) {
+        if project.media.get_view(id) is .Some(media) { if media.kind == zonda.doc.MediaKind.Font { out.push(media.to_owned()) } }
+    }
+    out
+}
+
+/// Loads every usable font asset of `project` from disk.
+///
+/// A font that is missing, altered since import, malformed, or over the Project limits is left out:
+/// text that names it is drawn in another font, and measures with a `FontFallback`.
+pub fn FontCache.load(mut c: FontCache, project_dir: str, project: zonda.doc.Project) -> ProjectFonts needs { std.sys.Fs } {
+    c.load_records(project_dir, font_records(project))
+}
+
+fn FontCache.load_records(mut c: FontCache, project_dir: str, records: Vec<zonda.doc.SmartMedia>) -> ProjectFonts needs { std.sys.Fs } {
+    let out = ProjectFonts {}
+    // Counted before each load, so records of files that turn out unusable are bounded too.
+    let attempts: u64 = 0
+    let remaining = MAX_PROJECT_FONT_BYTES
+    for media in records {
+        if attempts >= MAX_PROJECT_FONTS { break }
+        if media.size_bytes > remaining || out.has(media.sha256) { continue }
+        attempts += 1
+        remaining -= media.size_bytes
+        if c.load_one(project_dir, media) is .Some(font) { out.fonts.push(font) }
+    }
+    if !records.is_empty() { c.remember(records, out) }
+    out
+}
+
+/// What the last `load` of `project` found, without touching the disk, for callers that measure text
+/// but don't know the Project's folder.
+///
+/// Projects are told apart by their font records, so another Project's copy of a font never stands in
+/// for one that is missing here. Copies of one Project have the same records, and get the fonts of
+/// the copy loaded last.
+pub fn FontCache.already_loaded(c: FontCache, project: zonda.doc.Project) -> ProjectFonts {
+    let records = font_records(project)
+    let out = ProjectFonts {}
+    let at = c.loaded.find_index { known => known.records == records }
+    if at is .Some(i) {
+        for sha256 in c.loaded[i].usable {
+            let file = c.files.find_index { file => file.sha256 == sha256 }
+            if file is .Some(f) { out.fonts.push(ProjectFont { family_name: c.files[f].family_name.clone(), sha256: sha256.clone() }) }
+        }
+    }
+    out
+}
+
+fn FontCache.remember(mut c: FontCache, records: Vec<zonda.doc.SmartMedia>, fonts: ProjectFonts) {
+    c.loaded.retain { known => known.records != records }
+    c.loaded.push(LoadedProject { records: records.clone(), usable: fonts.content_hashes() })
+    if c.loaded.len() > MAX_REMEMBERED_PROJECTS { c.loaded.drop_front(c.loaded.len() - MAX_REMEMBERED_PROJECTS) }
+}
+
+fn FontCache.load_one(mut c: FontCache, project_dir: str, media: zonda.doc.SmartMedia) -> Option<ProjectFont> needs { std.sys.Fs } {
+    let resolved = try zonda.doc.resolve_smart_media_path(project_dir, media)
+    let .Ok(path) = resolved else { return .None }
+    let .Some(stamp) = zonda.picture.FileStamp.read(path) else { return .None }
+    let known = c.entries.find_index { e => e.path == path && e.sha256 == media.sha256 && e.size_bytes == media.size_bytes }
+    if known is .Some(i) {
+        let removed = try c.entries.remove(i)
+        if removed is .Ok(entry) {
+            if entry.stamp == stamp {
+                let is_usable = entry.bytes > 0
+                c.entries.push(entry)
+                return if is_usable { c.named(media.sha256) } else { .None }
+            }
+        }
+    }
+    let bytes: u64 = 0
+    let result = try read_verified(path, media)
+    // A failed read may work next time. Any other failure stays until the file or its record changes.
+    if result is .Err(why) && why is .Io { .. } { c.evict(); return .None }
+    if result is .Ok(file) {
+        bytes = file.data.len()
+        if c.named(media.sha256).is_none() { c.files.push(move file) }
+    }
+    c.entries.push(CachedFont { path, stamp, sha256: media.sha256.clone(), size_bytes: media.size_bytes, bytes })
+    c.evict()
+    if bytes > 0 { c.named(media.sha256) } else { .None }
+}
+
+fn FontCache.named(c: FontCache, sha256: str) -> Option<ProjectFont> {
+    let at = c.files.find_index { file => file.sha256 == sha256 }
+    match at {
+        .Some(i) => .Some(ProjectFont { family_name: c.files[i].family_name.clone(), sha256: sha256.clone() }),
+        .None => .None,
+    }
+}
+
+fn FontCache.evict(mut c: FontCache) {
+    let total: u64 = 0
+    for entry in c.entries { total += entry.bytes }
+    let evicted: u64 = 0
+    while c.entries.len() - evicted > MAX_CACHED_FONTS || total > MAX_CACHED_FONT_BYTES {
+        total -= c.entries[evicted].bytes
+        evicted += 1
+    }
+    if evicted > 0 { c.entries.drop_front(evicted) }
+    let used: Vec<str> = []
+    for entry in c.entries { if entry.bytes > 0 { used.push(entry.sha256.clone()) } }
+    c.files.retain { file => used.contains(file.sha256) }
+}
+
+/// Reads a font file and checks it is still the file that was imported.
+fn read_verified(path: str, media: zonda.doc.SmartMedia) -> FontFile needs { std.sys.Fs } fails { zonda.doc.DocError } {
+    let bytes = zonda.doc.read_font_file(path, .Some(media.size_bytes))?
+    if zonda.doc.sha256_bytes(bytes) != media.sha256 {
+        fail zonda.doc.DocError.InvalidFont { reason: "font file differs from its Smart Media record" }
+    }
+    let family_name = zonda.doc.font_family_name(bytes)?
+    FontFile { sha256: media.sha256.clone(), family_name, data: loaded_tables(bytes) }
+}

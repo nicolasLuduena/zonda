@@ -1,0 +1,452 @@
+/// Shapes, measures and rasterizes canvas text: `TextEngine` and `measure_text` in `text.rs`.
+///
+/// Captions (Phase 2 R5) use the same parts: `lay_out` with a `Span` for each word, whose `brush` is
+/// the word's index, then `place_glyphs`, then the pixels of `pixels.blood`.
+namespace text
+
+/// Maximum pixel width or height permitted for a single rasterized text layer texture.
+pub const MAX_TEXT_TEXTURE_DIMENSION: u32 = 4096
+/// Maximum RGBA8 rasterization memory permitted for a single text layer (64 MiB).
+const MAX_TEXT_RASTER_BYTES: u64 = 67108864
+/// Maximum combined outline length, in pixels, rasterized for a single text layer.
+///
+/// The rasterizer's time grows with the pixels an outline crosses. Text cannot use this much legibly:
+/// it would fill the largest texture with edges one pixel apart.
+const MAX_TEXT_OUTLINE_LENGTH: f32 = 16777216.0
+/// Maximum work a font may cause while the outlines of a single text layer are read, in units of
+/// about a nanosecond of an optimized build.
+const MAX_OUTLINE_WORK: u64 = 1000000000
+/// Maximum distance in pixels between a glyph's origin and any edge of its outline.
+const MAX_GLYPH_OFFSET: f32 = 65536.0
+/// Transparent margin around rasterized text quads, against edge artifacts of bilinear filtering.
+const RASTER_EDGE_PADDING: i64 = 1
+
+/// The `brush` of text that is no caption word's.
+const NO_WORD: u32 = 0xffffffff
+
+/// A text layer at one moment, as `zonda-doc` evaluates it.
+pub struct EvaluatedTextLayer {
+    layer_id: str
+    text: str
+    language: str
+    style: zonda.doc.TextStyle
+    transform: zonda.doc.Transform2D = zonda.doc.Transform2D.identity()
+    opacity: f32 = 1.0
+}
+
+/// Summary metrics of a shaped text layer.
+@derive(Eq, Show)
+pub struct TextLayoutMetrics { width: f32, height: f32, line_count: u64, glyph_count: u64, language: str }
+
+/// A text texture ready for upload.
+pub struct RasterizedText {
+    width: u32
+    height: u32
+    /// The layout box in canvas pixels, the center box of the layer's transform.
+    layout_width: f32
+    layout_height: f32
+    /// Where the layout's origin is inside the texture, right and down from its corner.
+    offset_x: f32
+    offset_y: f32
+    /// Straight RGBA8 pixels. For plain text RGB is uniformly 255, so that linear filtering never puts
+    /// a dark fringe around glyphs; the shader applies the color.
+    rgba8: Vec<u8>
+    /// True when the pixels already carry their colors, as captions do.
+    is_color: bool
+}
+
+/// One drawn glyph, in pixels from the layout's origin. `mask` is its coverage, in `Placed.masks`.
+@derive(Copy)
+struct PlacedGlyph { left: i64, top: i64, right: i64, bottom: i64, mask: u64, brush: u32 }
+
+/// The index of the caption word this glyph belongs to, if any.
+fn PlacedGlyph.word_index(g: PlacedGlyph) -> Option<u64> { if g.brush == NO_WORD { .None } else { .Some(g.brush.to_u64()) } }
+
+/// The glyphs of a layout that draw something, and the pictures they share.
+struct Placed { glyphs: Vec<PlacedGlyph> = [], masks: Vec<Mask> = [] }
+
+/// A layout and what was found while validating and measuring it.
+struct Shaped { layout: Layout, metrics: TextLayoutMetrics }
+
+/// Lays out and draws text with the bundled fonts and those of one Project. It holds handles that
+/// `close` gives back.
+pub struct TextEngine { fonts: Fonts, project_fonts: ProjectFonts }
+
+/// Only the bundled fonts.
+pub fn TextEngine.new() -> TextEngine needs { TextFfi } { TextEngine { fonts: Fonts.new(), project_fonts: ProjectFonts.none() } }
+
+/// The bundled fonts and `project_fonts`, whose bytes `cache` has.
+///
+/// Bundled fonts come first, so a Project font that reuses a bundled family name adds styles to that
+/// family and never replaces the bundled ones.
+pub fn TextEngine.with_project_fonts(project_fonts: ProjectFonts, cache: FontCache) -> TextEngine needs { TextFfi } {
+    let e = TextEngine { fonts: Fonts.new(), project_fonts: project_fonts.clone() }
+    for font in project_fonts.fonts {
+        let at = cache.files.find_index { file => file.sha256 == font.sha256 }
+        // Registered under the name shown at import, whatever other names the file carries.
+        if at is .Some(i) { e.fonts.add(font.family_name, font.sha256, cache.files[i].data.clone()) }
+    }
+    e
+}
+
+/// Changes to other Project fonts. It costs nothing when they are the same.
+pub fn TextEngine.use_fonts(mut e: TextEngine, project_fonts: ProjectFonts, cache: FontCache) needs { TextFfi } {
+    if e.project_fonts == project_fonts { return }
+    e.close()
+    e = TextEngine.with_project_fonts(project_fonts, cache)
+}
+
+pub fn TextEngine.close(mut e: TextEngine) needs { TextFfi } { e.fonts.close() }
+
+/// The families to shape `text` with: the requested one, then the bundled sans face.
+///
+/// A Project font can expand every character into hundreds of glyphs, and the glyph limit only
+/// applies once shaping is done, so text for one is limited up front. That does not limit the work or
+/// memory a crafted font can make shaping use, however short the text is.
+fn TextEngine.families(e: TextEngine, text: str, font_family: str) -> Vec<u64> fails { TextError } {
+    let out: Vec<u64> = []
+    if e.fonts.find(e.fonts.resolve_family(font_family)) is .Some(family) { out.push(family) }
+    if !out.contains(SANS) { out.push(SANS) }
+    let in_project = false
+    for family in out { for font in e.fonts.families[family].fonts { in_project = in_project || !e.fonts.list[font].bundled } }
+    if in_project && text.len() > MAX_TEXT_GLYPHS {
+        let count: u64 = 0
+        for _ in text.chars() { count += 1 }
+        if count > MAX_TEXT_GLYPHS { fail too_much("text in a Project font exceeds maximum supported characters (${MAX_TEXT_GLYPHS})") }
+    }
+    out
+}
+
+/// The font that text in `family` uses first at `weight`, in `Fonts.list`.
+fn TextEngine.first_font(e: TextEngine, family: u64, weight: f32) -> Option<u64> {
+    let order = e.fonts.query([family], weight)
+    if order.is_empty() { .None } else { .Some(order[0]) }
+}
+
+/// Describes the Project font with this content hash, or returns `.None` when it is not loaded.
+pub fn TextEngine.loaded_font(e: TextEngine, sha256: str) -> Option<zonda.doc.ImportedFont> {
+    if sha256 == "" { return .None }
+    let at = e.fonts.list.find_index { font => font.sha256 == sha256 }
+    let .Some(i) = at else { return .None }
+    // A font that loses at its own weight loses at every other weight too.
+    let weight = std.f32.min(std.f32.max(e.fonts.list[i].weight, zonda.doc.MIN_FONT_WEIGHT.to_f32()), zonda.doc.MAX_FONT_WEIGHT.to_f32())
+    let family = e.fonts.list[i].family
+    let is_first = e.first_font(family, weight) == .Some(i)
+    let known = e.project_fonts.fonts.find_index { font => font.sha256 == sha256 }
+    let .Some(name) = known else { return .None }
+    .Some(zonda.doc.ImportedFont {
+        family_name: e.project_fonts.fonts[name].family_name.clone()
+        usage: if is_first { zonda.doc.FontUsage.Used } else { zonda.doc.FontUsage.Shadowed }
+        replaces: []
+    })
+}
+
+/// Content hash of the Project font that text in `family_name` uses first, for every weight a style
+/// can have. Empty stands for a bundled font, or no font of that name.
+fn TextEngine.first_project_fonts(e: TextEngine, family_name: str) -> Vec<str> {
+    let family = e.fonts.family(family_name)
+    let out: Vec<str> = []
+    let weight = zonda.doc.MIN_FONT_WEIGHT.to_u32()
+    while weight <= zonda.doc.MAX_FONT_WEIGHT.to_u32() {
+        let first: Option<u64> = if family is .Some(f) { e.first_font(f, weight.to_f32()) } else { .None }
+        out.push(if first is .Some(i) { e.fonts.list[i].sha256.clone() } else { "" })
+        weight += 1
+    }
+    out
+}
+
+fn family_on_disk(project_dir: str, media: zonda.doc.SmartMedia) -> str needs { std.sys.Fs } fails { zonda.doc.DocError } {
+    let path = zonda.doc.resolve_smart_media_path(project_dir, media)?
+    zonda.doc.probe_font_file(path)?.family_name.clone()
+}
+
+/// Describes a font right after its import, when `project` already lists it. `e` is left with the
+/// Project's fonts.
+///
+/// Returns `.None` when `media` is not a font, or its file can no longer be read as one.
+pub fn TextEngine.imported_font(mut e: TextEngine, mut cache: FontCache, project_dir: str, project: zonda.doc.Project, media: zonda.doc.SmartMedia) -> Option<zonda.doc.ImportedFont> needs { TextFfi, std.sys.Fs } {
+    if media.kind != zonda.doc.MediaKind.Font { return .None }
+    let fonts = cache.load(project_dir, project)
+    e.use_fonts(fonts, cache)
+    let .Some(font) = e.loaded_font(media.sha256) else {
+        let read = try family_on_disk(project_dir, media)
+        let .Ok(family_name) = read else { return .None }
+        return .Some(zonda.doc.ImportedFont { family_name, usage: zonda.doc.FontUsage.NotLoaded, replaces: [] })
+    }
+    let before: Vec<zonda.doc.SmartMedia> = []
+    for record in font_records(project) { if record.id != media.id { before.push(record.clone()) } }
+    let fonts_before = cache.load_records(project_dir, before)
+    let families: Vec<str> = []
+    for known in fonts_before.fonts { if !families.contains(known.family_name) { families.push(known.family_name.clone()) } }
+    e.use_fonts(fonts_before, cache)
+    let firsts: Vec<Vec<str>> = []
+    for family in families { firsts.push(e.first_project_fonts(family)) }
+    e.use_fonts(fonts, cache)
+    let replaced: Vec<str> = []
+    let i: u64 = 0
+    for family in families {
+        let now = e.first_project_fonts(family)
+        let k: u64 = 0
+        while k < now.len() {
+            if now[k] != firsts[i][k] && firsts[i][k] != "" && !replaced.contains(firsts[i][k]) { replaced.push(firsts[i][k].clone()) }
+            k += 1
+        }
+        i += 1
+    }
+    for record in before { if replaced.contains(record.sha256) { font.replaces.push(record.id.clone()) } }
+    .Some(font)
+}
+
+/// The first visible run of `l` drawn in a family other than `requested`.
+fn TextEngine.find_font_fallback(e: TextEngine, l: Layout, text: str, requested: str) -> Option<zonda.doc.FontFallback> {
+    let wanted = e.fonts.find(e.fonts.resolve_family(requested))
+    for line in l.lines {
+        for placed in l.place(line) {
+            let run = l.runs[placed.run]
+            // Spaces and line breaks draw nothing, so their font does not matter.
+            let bytes = l.text_range(run)
+            if zonda.doc.is_blank(text[bytes.start..bytes.end]) { continue }
+            let family = e.fonts.list[e.fonts.instances[run.font].font].family
+            if wanted != .Some(family) {
+                return .Some(zonda.doc.FontFallback { requested: requested.clone(), resolved: e.fonts.families[family].name.clone() })
+            }
+        }
+    }
+    .None
+}
+
+/// Shapes a text layer, only to measure it.
+pub fn TextEngine.shape_text_layer(mut e: TextEngine, layer: EvaluatedTextLayer) -> TextLayoutMetrics needs { TextFfi } fails { TextError } {
+    let tongue = validate_text_layer(layer)?
+    e.shape(layer.text, layer.style, tongue)?.metrics
+}
+
+/// Measures the layout box of styled text in canvas pixels, the same that a text layer is drawn in,
+/// and reports whether its family resolved.
+pub fn TextEngine.measure_text(mut e: TextEngine, text: str, language: str, style: zonda.doc.TextStyle) -> zonda.doc.TextMeasurement needs { TextFfi } fails { TextError } {
+    let tongue = validate_text_inputs(text, language, style)?
+    let shaped = e.shape(text, style, tongue)?
+    let measured = zonda.doc.TextMeasurement.from([shaped.layout.w, shaped.layout.h])
+    measured.font_fallback = e.find_font_fallback(shaped.layout, text, style.font_family)
+    measured
+}
+
+fn is_finite(v: f32) -> bool { std.f32.abs(v) <= std.f32.MAX }
+
+fn TextEngine.shape(mut e: TextEngine, text: str, style: zonda.doc.TextStyle, tongue: Tongue) -> Shaped needs { TextFfi } fails { TextError } {
+    let families = e.families(text, style.font_family)?
+    e.finish_layout(text, Paragraph {
+        families
+        look: Look { size: style.font_size, weight: style.font_weight.to_f32(), brush: NO_WORD }
+        language: tongue.shaping.clone()
+        width: style.max_width
+        align: style.alignment
+    }, tongue.canonical)?
+}
+
+/// Lays `p` out and measures it.
+fn TextEngine.finish_layout(mut e: TextEngine, text: str, p: Paragraph, language: str) -> Shaped needs { TextFfi } fails { TextError } {
+    let l = lay_out(mut e.fonts, text, p)?
+    if !is_finite(l.content) || !is_finite(l.height) || !is_finite(l.w) { fail invalid("Parley produced non-finite ${p.kind} layout dimensions") }
+    let metrics = TextLayoutMetrics { width: l.content, height: l.height, line_count: l.lines.len(), glyph_count: l.glyph_count, language: language.clone() }
+    Shaped { layout: l, metrics }
+}
+
+/// Draws a text layer, or returns `.None` when nothing of it is visible.
+pub fn TextEngine.rasterize_text_layer(mut e: TextEngine, layer: EvaluatedTextLayer, device_max_texture_dim: u32) -> Option<RasterizedText> needs { TextFfi } fails { TextError } {
+    let max_dim = std.num.min(device_max_texture_dim, MAX_TEXT_TEXTURE_DIMENSION)
+    if max_dim == 0 { fail TextError.InvalidDimensions { width: 0, height: 0 } }
+    let tongue = validate_text_layer(layer)?
+    let l = e.shape(layer.text, layer.style, tongue)?.layout
+    if l.glyph_count == 0 { return .None }
+    let w = std.f32.ceil(l.w)
+    let h = std.f32.ceil(l.h)
+    if w > max_dim.to_f32() || h > max_dim.to_f32() {
+        fail too_much("shaped text bounds (${w.to_i64()}x${h.to_i64()}) exceed maximum raster dimension (${max_dim})")
+    }
+    let placed = e.place_glyphs(l, max_dim, "text")?
+    if placed.glyphs.is_empty() { return .None }
+
+    let x0: i64 = 0
+    let y0: i64 = 0
+    let x1 = w.to_i64()
+    let y1 = h.to_i64()
+    for g in placed.glyphs {
+        x0 = std.num.min(x0, g.left)
+        y0 = std.num.min(y0, g.top)
+        x1 = std.num.max(x1, g.right)
+        y1 = std.num.max(y1, g.bottom)
+    }
+    x0 -= RASTER_EDGE_PADDING
+    y0 -= RASTER_EDGE_PADDING
+    let width = x1 + RASTER_EDGE_PADDING - x0
+    let height = y1 + RASTER_EDGE_PADDING - y0
+    if width > max_dim.to_i64() || height > max_dim.to_i64() {
+        fail too_much("rasterized text texture (${width}x${height}) exceeds maximum dimension (${max_dim})")
+    }
+    let bytes = (width * height * 4).to_u64()
+    if bytes > MAX_TEXT_RASTER_BYTES { fail too_much("rasterized text buffer (${bytes} bytes) exceeds limit (${MAX_TEXT_RASTER_BYTES} bytes)") }
+
+    // White everywhere, so that filtering never blends dark transparent neighbours into an edge.
+    let rgba8: Vec<u8> = Vec.filled(bytes, 255u8)
+    let i: u64 = 3
+    while i < bytes { rgba8[i] = 0; i += 4 }
+    let row = width.to_u64() * 4
+    for g in placed.glyphs {
+        let .Some(mask) = placed.masks.get_view(g.mask) else { continue }
+        let wide = mask.w.to_u64()
+        let at = (g.top - y0).to_u64() * row + (g.left - x0).to_u64() * 4 + 3
+        let y: u64 = 0
+        while y < mask.h.to_u64() {
+            let x: u64 = 0
+            while x < wide {
+                let c = mask.alpha[y * wide + x]
+                if c != 0 { rgba8[at + x * 4] = blend_alpha_over(c, rgba8[at + x * 4]) }
+                x += 1
+            }
+            at += row
+            y += 1
+        }
+    }
+    .Some(RasterizedText {
+        width: width.to_u32(), height: height.to_u32()
+        layout_width: l.w, layout_height: l.h
+        offset_x: (-x0).to_f32(), offset_y: (-y0).to_f32()
+        rgba8, is_color: false
+    })
+}
+
+/// The glyphs of one font at one size and variation that a layer has drawn, so that a repeated one is
+/// drawn only once. A glyph that draws nothing has the mask `NOTHING`.
+struct GlyphRasters { font: u64, size: f32, coords: Vec<i32>, known: Map<u32, u64> }
+
+const NOTHING: u64 = 0xffffffffffffffff
+
+fn outlines_too_complex() -> TextError { too_much("glyph outlines are too complex to rasterize") }
+
+/// The nearest whole pixel. The limits stand in for what doesn't fit.
+fn to_pixel(v: f32) -> i64 {
+    if v >= 2147483647.0 { 2147483647 } else if v <= -2147483648.0 { -2147483648 } else if v == v { std.f32.round(v).to_i64() } else { 0 }
+}
+
+/// Rasterizes every glyph of `l` that draws something. `kind` is what an error calls the layer.
+fn TextEngine.place_glyphs(e: TextEngine, l: Layout, max_dim: u32, kind: str) -> Placed needs { TextFfi } fails { TextError } {
+    let out = Placed {}
+    let total_bytes: u64 = 0
+    let rasters: Vec<GlyphRasters> = []
+    let length: f32 = 0.0
+    let budget = OutlineBudget.new(MAX_OUTLINE_WORK)
+    for line in l.lines {
+        for run in l.place(line) {
+            let size = l.runs[run.run].size
+            let instance = l.runs[run.run].font
+            let font = e.fonts.instances[instance].font
+            let data = e.fonts.list[font].data.view_of()
+            // Made first, because HarfBuzz reads the outlines as soon as it draws.
+            let .Some(costs) = OutlineCosts.new(data, e.fonts.instances[instance].coords.view_of(), mut budget) else { fail outlines_too_complex() }
+            let known = rasters.find_index { r => r.font == font && r.size == size && r.coords == e.fonts.instances[instance].coords }
+            let group = known ?? rasters.len()
+            if known.is_none() { rasters.push(GlyphRasters { font, size, coords: e.fonts.instances[instance].coords.clone(), known: Map.new<u32, u64>() }) }
+            for g in run.glyphs {
+                if g.id > 65535 { fail invalid("glyph id ${g.id} exceeds 16-bit OpenType range") }
+                let mask = rasters[group].known.lookup(g.id)
+                if mask.is_none() {
+                    if !costs.charge(data, g.id, mut budget) { fail outlines_too_complex() }
+                    let drawn = NOTHING
+                    if costs.kind != .None {
+                        let steps = outline(e.fonts.instances[instance].handle, e.fonts.pen, g.id, size / e.fonts.list[font].upem)
+                        let .Some(steps) = steps else { fail outlines_too_complex() }
+                        if !steps.is_empty() {
+                            length += outline_length(steps.view_of(), max_dim)?
+                            // Written so that a NaN length is refused too.
+                            if !(length <= MAX_TEXT_OUTLINE_LENGTH) { fail outlines_too_complex() }
+                            let picture = rasterize(steps.view_of())
+                            if picture.w > 0 && picture.h > 0 {
+                                drawn = out.masks.len()
+                                out.masks.push(move picture)
+                            }
+                        }
+                    }
+                    rasters[group].known.insert(g.id, drawn)
+                    mask = .Some(drawn)
+                }
+                let i = mask ?? NOTHING
+                let .Some(m) = out.masks.get_view(i) else { continue }
+                total_bytes += m.alpha.len()
+                if total_bytes > MAX_TEXT_RASTER_BYTES { fail too_much("${kind} glyph rasterization memory exceeds limit") }
+                // Every picture is within `max_dim` pixels.
+                let left = to_pixel(g.x) + m.left.to_i64()
+                let top = to_pixel(g.y) - m.top.to_i64()
+                out.glyphs.push(PlacedGlyph { left, top, right: left + m.w.to_i64(), bottom: top + m.h.to_i64(), mask: i, brush: run.brush })
+            }
+        }
+    }
+    out
+}
+
+/// How far a pen goes along an outline, once it is known to fit.
+///
+/// Project fonts are untrusted, so an outline is drawn only when it fits and stays within the layer's
+/// `MAX_TEXT_OUTLINE_LENGTH`. Embedded bitmaps are never read, because their decoding and stated size
+/// can't be bounded here.
+fn outline_length(steps: [Step], max_dim: u32) -> f32 fails { TextError } {
+    let b = bounds(steps)
+    let limit = max_dim.to_f32()
+    let most = MAX_GLYPH_OFFSET
+    // Written so that a NaN edge is refused too. The offset limit keeps placement exact.
+    let fits = b.x1 - b.x0 <= limit && b.y1 - b.y0 <= limit && b.x0 >= -most && b.y0 >= -most && b.x1 <= most && b.y1 <= most
+    if !fits { fail too_much("glyph outline exceeds maximum raster dimension (${max_dim})") }
+    // Counts at least one pixel for each point, so edges too short to cross a pixel are not free.
+    let walk = Walk {}
+    for step in steps {
+        match step {
+            .Move(p) => walk.to(p)
+            .Line(p) => walk.to(p)
+            .Quad { c, to } => { walk.to(c); walk.to(to) }
+            .Cubic { a, b: second, to } => { walk.to(a); walk.to(second); walk.to(to) }
+            .Close => {}
+        }
+    }
+    walk.length
+}
+
+@derive(Copy)
+struct Walk { length: f32 = 0.0, at: Point = Point { x: 0.0, y: 0.0 }, started: bool = false }
+fn Walk.to(mut w: Walk, p: Point) {
+    if w.started { w.length += 1.0 + std.f32.abs(p.x - w.at.x) + std.f32.abs(p.y - w.at.y) }
+    w.at = p
+    w.started = true
+}
+
+/// The lines that `text` has whatever its width.
+fn count_explicit_lines(text: str) -> u64 {
+    if text == "" { return 0 }
+    let lines: u64 = 1
+    let after_return = false
+    for c in text.chars() {
+        if c == 10 && after_return { after_return = false; continue }
+        after_return = c == 13
+        if (c >= 10 && c <= 13) || c == 0x85 || c == 0x2028 || c == 0x2029 { lines += 1 }
+    }
+    lines
+}
+
+fn validate_text_inputs(text: str, language: str, style: zonda.doc.TextStyle) -> Tongue fails { TextError } {
+    if text.len() > zonda.doc.MAX_TEXT_LAYER_BYTES {
+        fail invalid("text length (${text.len()} bytes) exceeds maximum allowed limit (${zonda.doc.MAX_TEXT_LAYER_BYTES} bytes)")
+    }
+    if zonda.doc.contains_nul(text) { fail invalid("text layer content cannot contain NUL bytes") }
+    if count_explicit_lines(text) > MAX_TEXT_LINES { fail too_much("text line count exceeds maximum supported limit (${MAX_TEXT_LINES})") }
+    try {
+        zonda.doc.validate_bcp47_language_tag(language)?
+        style.validate()?
+    } catch { e => fail invalid(e.message()) }
+    resolve_language(language)
+}
+
+fn validate_text_layer(layer: EvaluatedTextLayer) -> Tongue fails { TextError } {
+    let tongue = validate_text_inputs(layer.text, layer.language, layer.style)?
+    try { layer.transform.validate()? } catch { e => fail invalid(e.message()) }
+    if !(layer.opacity >= 0.0 && layer.opacity <= 1.0) { fail invalid("text layer opacity must be finite and within [0.0, 1.0]") }
+    tongue
+}

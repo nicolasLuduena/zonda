@@ -1,0 +1,167 @@
+/// Pixel work on straight RGBA8 pictures, from the end of `text.rs`: glyphs over glyphs, and the
+/// pills, shadows and outlines of captions (Phase 2 R5).
+namespace text
+
+fn float_channel_to_u8(v: f32) -> u8 { if v >= 1.0 { 255 } else if v > 0.0 { std.f32.round(v * 255.0).to_u8() } else { 0 } }
+
+fn color_to_u8(c: zonda.doc.ColorRgba) -> [u8; 4] {
+    [float_channel_to_u8(c.r), float_channel_to_u8(c.g), float_channel_to_u8(c.b), float_channel_to_u8(c.a)]
+}
+
+/// `a * b / 255`, rounded.
+fn share(a: u8, b: u8) -> u8 { ((a.to_u32() * b.to_u32() + 127) / 255).to_u8() }
+
+/// How glyphs that touch share a pixel.
+fn blend_alpha_over(src: u8, dst: u8) -> u8 { src + share(dst, 255 - src) }
+
+/// Draws a color over the pixel that starts at `at`.
+fn blend_straight_rgba_over(mut rgba8: Vec<u8>, at: u64, color: [u8; 4], alpha: u8) {
+    let sa = alpha.to_u32()
+    if sa == 0 || at + 4 > rgba8.len() { return }
+    let da = rgba8[at + 3].to_u32()
+    let left = 255 - sa
+    let out_a = sa + (da * left + 127) / 255
+    let i: u64 = 0
+    while i < 3 {
+        let over = color[i].to_u32() * sa
+        let under = (rgba8[at + i].to_u32() * da * left + 127) / 255
+        rgba8[at + i] = std.num.min((over + under + out_a / 2) / out_a, 255).to_u8()
+        i += 1
+    }
+    rgba8[at + 3] = out_a.to_u8()
+}
+
+/// Draws `color` where `mask` covers.
+fn tint(mut rgba8: Vec<u8>, mask: [u8], color: [u8; 4]) {
+    let i: u64 = 0
+    while i < mask.len() {
+        if mask[i] != 0 { blend_straight_rgba_over(mut rgba8, i * 4, color, share(mask[i], color[3])) }
+        i += 1
+    }
+}
+
+/// A box `[left, top, right, bottom]` that grows to hold others.
+@derive(Copy)
+struct Bounds { box: Option<[i64; 4]> = .None }
+fn Bounds.add(mut b: Bounds, x0: i64, y0: i64, x1: i64, y1: i64) {
+    b.box = match b.box {
+        .Some(o) => .Some([std.num.min(o[0], x0), std.num.min(o[1], y0), std.num.max(o[2], x1), std.num.max(o[3], y1)]),
+        .None => .Some([x0, y0, x1, y1]),
+    }
+}
+
+/// Draws a rectangle with smooth, round corners. `rect` is `[left, top, right, bottom]`.
+fn draw_rounded_rect_over(mut rgba8: Vec<u8>, w: u64, h: u64, rect: [i64; 4], corner_radius: f32, color: [u8; 4]) {
+    if rect[2] <= rect[0] || rect[3] <= rect[1] || color[3] == 0 { return }
+    let half_w = (rect[2] - rect[0]).to_f32() * 0.5
+    let half_h = (rect[3] - rect[1]).to_f32() * 0.5
+    let cx = rect[0].to_f32() + half_w
+    let cy = rect[1].to_f32() + half_h
+    let r = std.f32.min(std.f32.max(corner_radius, 0.0), std.f32.min(half_w, half_h))
+    let y = std.num.max(rect[1] - 1, 0).to_u64()
+    let y_end = std.num.min(std.num.max(rect[3] + 1, 0).to_u64(), h)
+    let x_start = std.num.max(rect[0] - 1, 0).to_u64()
+    let x_end = std.num.min(std.num.max(rect[2] + 1, 0).to_u64(), w)
+    while y < y_end {
+        let qy = std.f32.abs(y.to_f32() + 0.5 - cy) - (half_h - r)
+        let x = x_start
+        while x < x_end {
+            let qx = std.f32.abs(x.to_f32() + 0.5 - cx) - (half_w - r)
+            let ox = std.f32.max(qx, 0.0)
+            let oy = std.f32.max(qy, 0.0)
+            let outside = std.f32.sqrt(ox * ox + oy * oy) + std.f32.min(std.f32.max(qx, qy), 0.0) - r
+            blend_straight_rgba_over(mut rgba8, (y * w + x) * 4, color, share(float_channel_to_u8(0.5 - outside), color[3]))
+            x += 1
+        }
+        y += 1
+    }
+}
+
+/// Draws the shadow of `mask`, `dx` and `dy` away from it.
+fn composite_drop_shadow(mut rgba8: Vec<u8>, mask: [u8], w: u64, h: u64, dx: f32, dy: f32, blur: f32, color: zonda.doc.ColorRgba) {
+    let moved: Vec<u8> = Vec.filled(w * h, 0u8)
+    let ox = to_pixel(dx)
+    let oy = to_pixel(dy)
+    let y: u64 = 0
+    while y < h {
+        let to_y = y.to_i64() + oy
+        let x: u64 = 0
+        while to_y >= 0 && to_y < h.to_i64() && x < w {
+            let to_x = x.to_i64() + ox
+            if to_x >= 0 && to_x < w.to_i64() { moved[to_y.to_u64() * w + to_x.to_u64()] = mask[y * w + x] }
+            x += 1
+        }
+        y += 1
+    }
+    let radius = std.num.min(std.num.max(to_pixel(blur), 0), 32).to_u64()
+    let soft = separable_box_blur(moved.view_of(), w, h, radius)
+    tint(mut rgba8, soft.view_of(), color_to_u8(color))
+}
+
+/// Averages each pixel with those up to `radius` away, along rows and then along columns. What is
+/// outside counts as nothing.
+fn separable_box_blur(src: [u8], w: u64, h: u64, radius: u64) -> Vec<u8> {
+    if radius == 0 || w == 0 || h == 0 { return src.to_vec() }
+    let across: Vec<u8> = Vec.filled(w * h, 0u8)
+    let y: u64 = 0
+    while y < h { blur_line(src, mut across, y * w, 1, w, radius); y += 1 }
+    let out: Vec<u8> = Vec.filled(w * h, 0u8)
+    let x: u64 = 0
+    while x < w { blur_line(across.view_of(), mut out, x, w, h, radius); x += 1 }
+    out
+}
+/// One row or column: `count` pixels, `step` apart. Keeps a running sum of the window.
+fn blur_line(src: [u8], mut out: Vec<u8>, start: u64, step: u64, count: u64, radius: u64) {
+    let window = (radius * 2 + 1).to_u32()
+    let sum: u32 = 0
+    let i: u64 = 0
+    while i < std.num.min(radius, count) { sum += src[start + i * step].to_u32(); i += 1 }
+    i = 0
+    while i < count {
+        if i + radius < count { sum += src[start + (i + radius) * step].to_u32() }
+        if i > radius { sum -= src[start + (i - radius - 1) * step].to_u32() }
+        out[start + i * step] = ((sum + window / 2) / window).to_u8()
+        i += 1
+    }
+}
+
+/// How much a pixel `dx` and `dy` away counts for an outline.
+@derive(Copy)
+struct Reach { dx: i64, dy: i64, weight: u8 }
+
+/// Draws an outline `width` pixels wide around `mask`.
+fn composite_glyph_outline(mut rgba8: Vec<u8>, mask: [u8], w: u64, h: u64, width: f32, color: zonda.doc.ColorRgba) {
+    let radius = std.f32.ceil(width).to_i64()
+    if radius <= 0 { return }
+    let kernel: Vec<Reach> = []
+    let dy = -radius
+    while dy <= radius {
+        let dx = -radius
+        while dx <= radius {
+            let weight = float_channel_to_u8(width + 0.5 - std.f32.sqrt((dx * dx + dy * dy).to_f32()))
+            if weight > 0 { kernel.push(Reach { dx, dy, weight }) }
+            dx += 1
+        }
+        dy += 1
+    }
+    let wide: Vec<u8> = Vec.filled(w * h, 0u8)
+    let y: u64 = 0
+    while y < h {
+        let x: u64 = 0
+        while x < w {
+            let c = mask[y * w + x]
+            if c != 0 {
+                for k in kernel {
+                    let nx = x.to_i64() + k.dx
+                    let ny = y.to_i64() + k.dy
+                    if nx < 0 || ny < 0 || nx >= w.to_i64() || ny >= h.to_i64() { continue }
+                    let at = ny.to_u64() * w + nx.to_u64()
+                    wide[at] = std.num.max(wide[at], share(c, k.weight))
+                }
+            }
+            x += 1
+        }
+        y += 1
+    }
+    tint(mut rgba8, wide.view_of(), color_to_u8(color))
+}

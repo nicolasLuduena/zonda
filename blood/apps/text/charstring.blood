@@ -1,0 +1,422 @@
+/// Follows the charstrings of a `CFF ` or `CFF2` font without drawing them, to charge every
+/// subroutine each time it is called: `CffOutlines` in `outline_cost.rs`, and the parts of
+/// `read-fonts` that it runs.
+namespace text
+
+/// The parts of a table that drawing a glyph reads. The default one has no glyphs.
+struct Cff {
+    /// In the font's file.
+    table: Range = NOWHERE
+    cff2: bool = false
+    global_subrs: CffIndex = CffIndex {}
+    charstrings: CffIndex = CffIndex {}
+    font_dicts: CffIndex = CffIndex {}
+    select: Option<u64> = .None
+    private: Range = NOWHERE
+    /// The variation store, and work units to select variation data and to apply it once.
+    store: Option<u64> = .None
+    select_cost: u64 = 0
+    blend_cost: u64 = 0
+    /// Work units to look up the two characters that `seac` combines.
+    seac_cost: u64 = 0
+    subfonts: Vec<Subfont> = []
+}
+
+/// What one Private DICT says about the glyphs that use it.
+@derive(Copy)
+struct Subfont {
+    index: u64
+    /// Work units to read it, which the reader does again for every glyph.
+    cost: u64
+    subrs: Option<u64>
+    entry: u64
+}
+
+/// Reads what the whole font shares, as the reader does, so both follow the same programs. `.None`
+/// when it can't, or can't afford it.
+fn Cff.new(data: [u8], table: Range, top: CffTop, cff2: bool, mut budget: OutlineBudget) -> Option<Cff> {
+    let t = data[table.start..table.end]
+    let c = Cff { table, cff2, global_subrs: top.subrs }
+    let r = read_dict(top.dict)
+    let none = CffBlend {}
+    loop {
+        let .Some(entry) = r.next(t, mut none) else { break }
+        match entry {
+            .Bad => { return .None }
+            .Charstrings(at) => {
+                let .Some(x) = read_index(t, at, cff2) else { return .None }
+                c.charstrings = x
+            }
+            .FontDicts(at) => {
+                let .Some(x) = read_index(t, at, cff2) else { return .None }
+                c.font_dicts = x
+            }
+            .FontSelect(at) => {
+                if !can_select(t, at) { return .None }
+                c.select = .Some(at)
+            }
+            .Private { start, end } => { c.private = Range { start, end } }
+            .Store(at) => {
+                if !cff2 { continue }
+                // The store follows its two-byte length.
+                if at > t.len() || t.len() - at < 10 { return .None }
+                let store = at + 2
+                let entries = store_entries(t, store)
+                if !budget.spend(u16_at(t, store + 6).to_u64() * PROGRAM_BYTE_COST) { return .None }
+                let regions: u64 = 0
+                let i: u64 = 0
+                while i < entries {
+                    if store_regions(t, store, i) is .Some(entry) { regions = std.num.max(regions, entry.said) }
+                    i += 1
+                }
+                let cost = REGION_COST + store_axes(t, store) * AXIS_COST
+                c.store = .Some(store)
+                c.select_cost = std.num.min(regions, KEPT_REGIONS) * cost
+                c.blend_cost = regions + (regions - std.num.min(regions, KEPT_REGIONS)) * cost
+            }
+            _ => {}
+        }
+    }
+    // Every `seac` reads the first Top DICT again and searches the character set twice, which has at
+    // least the 256 names of a predefined one. `CFF2` gets here too, and is read as if it were `CFF`.
+    let again: u64 = if read_cff(t) is .Some(first) { dict_cost(t[first.dict.start..first.dict.end]) } else { 0 }
+    c.seac_cost = again + 2 * std.num.max(c.charstrings.count, 256)
+    .Some(c)
+}
+
+/// Charges for one glyph. False when it can't be afforded.
+fn Cff.charge(mut c: Cff, data: [u8], coords: [i32], glyph: u32, mut budget: OutlineBudget) -> bool {
+    if !budget.spend(GLYPH_COST) || !budget.spend(advance_cost(data, glyph, coords)) { return false }
+    let t = data[c.table.start..c.table.end]
+    let index: u64 = if c.select is .Some(at) { font_select(t, at, glyph) ?? 0 } else { 0 }
+    let known = c.subfonts.find_index { x => x.index == index }
+    let subfont = Subfont { index, cost: 0, subrs: .None, entry: 0 }
+    if known is .Some(i) {
+        subfont = c.subfonts[i]
+        if !budget.spend(subfont.cost) { return false }
+    } else {
+        // Nothing is drawn when a Private DICT can't be read.
+        let .Some(read) = c.read_subfont(t, coords, index, mut budget) else { return budget.left.is_some() }
+        subfont = read
+        c.subfonts.push(read)
+    }
+    let .Some(code) = c.charstrings.get(t, glyph.to_u64()) else { return true }
+    let run = Program { stack: CffStack.new(), storage: Vec.filled(32, 0i32) }
+    if subfont.subrs is .Some(at) {
+        let .Some(subrs) = read_index(t, at, c.cff2) else { return true }
+        run.subrs = subrs
+    }
+    if c.store is .Some(store) {
+        if !budget.spend(c.select_cost) { return false }
+        run.blend = CffBlend { there: true, store, coords: coords.to_vec() }
+        if !run.blend.select(t, subfont.entry) { return true }
+    }
+    if !c.charge_code(t, code, mut budget) { return false }
+    // Every call is charged before it is made, and any other failure stops the reader at the same
+    // place.
+    if c.run(mut run, t, code, 0, mut budget) == .Went { let _ = c.end_char(mut run, t, 0, mut budget) }
+    budget.left.is_some()
+}
+
+/// Reads a Private DICT after charging for it. `.None` when it is malformed, or when `budget` ran out.
+fn Cff.read_subfont(c: Cff, t: [u8], coords: [i32], index: u64, mut budget: OutlineBudget) -> Option<Subfont> {
+    let s = Subfont { index, cost: 0, subrs: .None, entry: 0 }
+    let private = c.private
+    if c.font_dicts.count != 0 {
+        let .Some(dict) = c.font_dicts.get(t, index) else { return .None }
+        s.cost += dict_cost(t[dict.start..dict.end])
+        if !budget.spend(s.cost) { return .None }
+        private = NOWHERE
+        let r = read_dict(dict)
+        let none = CffBlend {}
+        loop {
+            let .Some(entry) = r.next(t, mut none) else { break }
+            match entry {
+                .Private { start, end } => { private = Range { start, end } }
+                .Bad => { return .None }
+                _ => {}
+            }
+        }
+    }
+    if private.start > private.end || private.end > t.len() { return .None }
+    let d = t[private.start..private.end]
+    let blend = CffBlend {}
+    let cost: u64 = 0
+    if c.store is .Some(store) {
+        cost = std.u64.saturating_add(c.select_cost, std.u64.saturating_add(times(count_bytes(d, 22), c.select_cost), times(count_bytes(d, 23), c.blend_cost)))
+        if !budget.spend(cost) { return .None }
+        s.cost += cost
+        blend = CffBlend { there: true, store, coords: coords.to_vec() }
+        if !blend.select(t, 0) { return .None }
+    }
+    cost = dict_cost(d)
+    if !budget.spend(cost) { return .None }
+    s.cost += cost
+    let r = read_dict(private)
+    loop {
+        let .Some(entry) = r.next(t, mut blend) else { break }
+        match entry {
+            .Subrs(offset) => {
+                if offset > std.u64.MAX - private.start { return .None }
+                s.subrs = .Some(private.start + offset)
+            }
+            .StoreIndex(entry) => { s.entry = entry }
+            .Bad => { return .None }
+            _ => {}
+        }
+    }
+    .Some(s)
+}
+
+/// Work units to look up a glyph's advance, which the reader does for some charstrings.
+fn advance_cost(data: [u8], glyph: u32, coords: [i32]) -> u64 {
+    let hvar = table(data, "HVAR")
+    if coords.is_empty() || hvar.len() < 20 { return 0 }
+    let entry: u64 = 0
+    let map = u32_at(hvar, 8).to_u64()
+    if map != 0 && map + 4 <= hvar.len() && hvar[map] <= 1 {
+        let wide = hvar[map] == 1
+        let count = if wide { u32_at(hvar, map + 2).to_u64() } else { u16_at(hvar, map + 2).to_u64() }
+        let format = hvar[map + 1].to_u32()
+        let size = ((format & 0x30) >> 4).to_u64() + 1
+        let first = map + if wide { 6 } else { 4 }
+        if count > 0 {
+            if first + count * size > hvar.len() { return 0 }
+            let at = first + std.num.min(glyph.to_u64(), count - 1) * size
+            let v: u64 = 0
+            for b in hvar[at..at + size] { v = v << 8 | b.to_u64() }
+            entry = (v >> ((format & 15) + 1).to_u64()) & 0xffff
+        }
+    }
+    let store = u32_at(hvar, 4).to_u64()
+    if store == 0 || store + 8 > hvar.len() { return 0 }
+    if store_regions(hvar, store, entry) is .Some(regions) { regions.said * (REGION_COST + store_axes(hvar, store) * AXIS_COST) } else { 0 }
+}
+
+/// Charges for every byte of a charstring, and more for those that may be slow operators.
+fn Cff.charge_code(c: Cff, t: [u8], code: Range, mut budget: OutlineBudget) -> bool {
+    let d = t[code.start..code.end]
+    if !budget.spend(d.len() * PROGRAM_BYTE_COST) || !budget.spend(count_bytes(d, 12) * ESCAPE_COST) { return false }
+    c.store.is_none() || (budget.spend(times(count_bytes(d, 15), c.select_cost)) && budget.spend(times(count_bytes(d, 16), c.blend_cost)))
+}
+
+/// What a glyph's charstrings share while they run.
+struct Program {
+    stack: CffStack
+    storage: Vec<i32>
+    subrs: CffIndex = CffIndex {}
+    blend: CffBlend = CffBlend {}
+    stems: u64 = 0
+    steps: u32 = 0
+    flexing: bool = false
+    in_seac: bool = false
+}
+
+/// How a charstring ended: the reader stops, it goes on, or the glyph is complete.
+@derive(Eq, Copy)
+enum Ran { Failed, Went, Ended }
+
+const MAX_CALLS: u32 = 10
+const MAX_CHARSTRING_STEPS: u32 = 1000000
+
+fn Cff.run(c: Cff, mut p: Program, t: [u8], code: Range, depth: u32, mut budget: OutlineBudget) -> Ran {
+    if depth > MAX_CALLS { return .Failed }
+    let at = code.start
+    while at < code.end {
+        p.steps += 1
+        if p.steps > MAX_CHARSTRING_STEPS { return .Failed }
+        let op = t[at].to_u32()
+        at += 1
+        if op == 28 || op >= 32 {
+            let size: u64 = if op == 28 { 2 } else if op == 255 { 4 } else if op >= 247 { 1 } else { 0 }
+            if code.end - at < size { return .Failed }
+            let fits = if op == 255 { p.stack.push_fixed(wrap(u32_at(t, at).to_i64())) } else { p.stack.push_int(small_int(t, at, op)) }
+            if !fits { return .Failed }
+            at += size
+            continue
+        }
+        if op == 12 {
+            if at == code.end { p.stack.len = 0; continue }
+            op = 1200 + t[at].to_u32()
+            at += 1
+        }
+        match op {
+            // Stems, then masks with a bit for each.
+            1 | 3 | 18 | 23 => { p.stems += p.stack.len / 2; p.stack.len = 0 }
+            19 | 20 => {
+                p.stems += p.stack.len / 2
+                p.stack.len = 0
+                if (p.stems + 7) / 8 > code.end - at { return .Failed }
+                at += (p.stems + 7) / 8
+            }
+            21 => { if !p.flexing { p.stack.len = 0 } }
+            4 | 22 => {
+                if !p.flexing { p.stack.len = 0 }
+                else if !p.stack.push_int(0) || (op == 4 && !p.stack.exchange()) { return .Failed }
+            }
+            10 | 29 => {
+                let .Some(number) = p.stack.pop_int() else { return .Failed }
+                let subrs = if op == 10 { p.subrs } else { c.global_subrs }
+                let .Some(subr) = subrs.subroutine(t, number) else { return .Failed }
+                if !budget.spend(CALL_COST) || !c.charge_code(t, subr, mut budget) { return .Failed }
+                if c.run(mut p, t, subr, depth + 1, mut budget) == .Failed { return .Failed }
+            }
+            11 => { return .Went }
+            14 => { return if c.end_char(mut p, t, depth, mut budget) { .Ended } else { .Failed } }
+            15 => {
+                if !p.blend.there { return .Failed }
+                let .Some(entry) = p.stack.pop_int() else { return .Failed }
+                if !p.blend.change(t, entry) { return .Failed }
+            }
+            16 => { if !p.blend.there || !p.stack.blend(t, p.blend) { return .Failed } }
+            1206 => { if !c.accent(mut p, t, false, depth, mut budget) { return .Failed } }
+            // `hsbw`, `sbw`, `dotsection`, `pop` and `setcurrentpoint` only mean something in Type 1.
+            13 | 1207 | 1200 | 1217 | 1233 => {}
+            1203 | 1204 | 1205 | 1209 | 1210 | 1211 | 1212 | 1214 | 1215 | 1216 | 1218 | 1220 | 1221 | 1222 | 1224 | 1226 | 1227 | 1228 | 1229 | 1230 => {
+                if !p.compute(op) { return .Failed }
+            }
+            // Lines, curves, and what doesn't exist.
+            _ => { p.stack.len = 0 }
+        }
+    }
+    .Went
+}
+
+/// The `endchar` operator, which may still combine two characters.
+fn Cff.end_char(c: Cff, mut p: Program, t: [u8], depth: u32, mut budget: OutlineBudget) -> bool {
+    p.stack.len <= 1 || c.accent(mut p, t, true, depth, mut budget)
+}
+
+/// Runs an accent and the character under it: the `seac` operator, or an `endchar` with operands.
+fn Cff.accent(c: Cff, mut p: Program, t: [u8], accent_first: bool, depth: u32, mut budget: OutlineBudget) -> bool {
+    if p.in_seac { return false }
+    p.in_seac = true
+    let .Some(accent) = p.stack.pop_int() else { return false }
+    let .Some(base) = p.stack.pop_int() else { return false }
+    if !budget.spend(c.seac_cost) { return false }
+    let charset = read_charset(t, c.charstrings.count)
+    let accent = c.character(t, charset, accent)
+    let base = c.character(t, charset, base)
+    let accent_code = accent ?? NOWHERE
+    let base_code = base ?? NOWHERE
+    if accent.is_none() || base.is_none() {
+        // Looking for a character that is not there can read on to the end of the table.
+        let _ = budget.spend(t.len())
+        return false
+    }
+    for code in [base_code, accent_code] {
+        if !budget.spend(CALL_COST) || !c.charge_code(t, code, mut budget) { return false }
+    }
+    for code in if accent_first { [accent_code, base_code] } else { [base_code, accent_code] } {
+        p.stack.len = 0
+        p.stems = 0
+        if c.run(mut p, t, code, depth + 1, mut budget) == .Failed { return false }
+    }
+    p.in_seac = false
+    true
+}
+
+/// The charstring of a character in the standard encoding.
+fn Cff.character(c: Cff, t: [u8], charset: Charset, code: i32) -> Option<Range> {
+    let .Some(name) = standard_name(code) else { return .None }
+    let .Some(glyph) = charset.find(t, name) else { return .None }
+    c.charstrings.get(t, glyph)
+}
+
+/// The operators that only move numbers around. False when the reader stops there.
+fn Program.compute(mut p: Program, op: u32) -> bool {
+    match op {
+        1203 | 1204 | 1215 => {
+            let b = p.stack.pop_fixed()
+            let a = p.stack.pop_fixed()
+            let yes = if op == 1203 { a != 0 && b != 0 } else if op == 1204 { a != 0 || b != 0 } else { a == b }
+            p.stack.push_int(if yes { 1 } else { 0 })
+        }
+        1205 => { let a = p.stack.pop_fixed(); p.stack.push_int(if a == 0 { 1 } else { 0 }) }
+        1209 | 1214 => {
+            let a = p.stack.pop_fixed().to_i64()
+            let b = if op == 1209 { std.i64.abs(a) } else { -a }
+            p.stack.push_fixed(std.num.min(b, 0x7fffffff).to_i32())
+        }
+        1210 => { let b = p.stack.pop_fixed(); let a = p.stack.pop_fixed(); p.stack.push_fixed(wrap(a.to_i64() + b.to_i64())) }
+        1211 => { let b = p.stack.pop_fixed(); let a = p.stack.pop_fixed(); p.stack.push_fixed(wrap(a.to_i64() - b.to_i64())) }
+        1212 => { let b = p.stack.pop_fixed(); let a = p.stack.pop_fixed(); p.stack.push_fixed(fixed_div(a, b)) }
+        1224 => { let b = p.stack.pop_fixed(); let a = p.stack.pop_fixed(); p.stack.push_fixed(fixed_mul(a, b)) }
+        1226 => { let a = p.stack.pop_fixed(); p.stack.push_fixed(fixed_sqrt(a)) }
+        1218 => { let _ = p.stack.pop(); true }
+        1227 => { let a = p.stack.pop_fixed(); p.stack.push_fixed(a) && p.stack.push_fixed(a) }
+        1228 => p.stack.exchange()
+        1229 => {
+            let .Some(i) = p.stack.pop_int() else { return false }
+            let n = p.stack.len
+            if n == 0 { return true }
+            let from_top: u64 = if i < 0 { 0 } else { std.num.min(i.to_u64(), n - 1) }
+            let value = p.stack.number(n - 1 - from_top)
+            p.stack.push_fixed(value)
+        }
+        1230 => {
+            let .Some(by) = p.stack.pop_int() else { return false }
+            let .Some(count) = p.stack.pop_int() else { return false }
+            p.stack.roll(count, by)
+        }
+        1220 => {
+            let .Some(i) = p.stack.pop_int() else { return false }
+            let value = p.stack.pop_fixed()
+            if i >= 0 && i < 32 { p.storage[i.to_u64()] = value }
+            true
+        }
+        1221 => {
+            let .Some(i) = p.stack.pop_int() else { return false }
+            i < 0 || i >= 32 || p.stack.push_fixed(p.storage[i.to_u64()])
+        }
+        1222 => p.choose()
+        1216 => p.call_other()
+        _ => true
+    }
+}
+
+fn Program.choose(mut p: Program) -> bool {
+    let d = p.stack.pop_fixed()
+    let c = p.stack.pop_fixed()
+    let b = p.stack.pop_fixed()
+    let a = p.stack.pop_fixed()
+    p.stack.push_fixed(if c <= d { a } else { b })
+}
+
+/// `callothersubr`: the routines that Type 1 fonts had in PostScript.
+fn Program.call_other(mut p: Program) -> bool {
+    let .Some(routine) = p.stack.pop_int() else { return false }
+    let .Some(args) = p.stack.pop_int() else { return false }
+    if routine == 0 && args == 3 {
+        p.flexing = false
+        let y = p.stack.pop_fixed()
+        let x = p.stack.pop_fixed()
+        p.stack.len = 0
+        return p.stack.push_fixed(x) && p.stack.push_fixed(y)
+    }
+    if routine == 1 && args == 0 { p.flexing = true; return true }
+    if routine == 12 || routine == 13 { p.stack.len = 0; return true }
+    if routine >= 20 && routine <= 23 && args == 2 {
+        let b = p.stack.pop_fixed()
+        let a = p.stack.pop_fixed()
+        if routine == 23 && b == 0 { return false }
+        return p.stack.push_fixed(if routine == 20 { wrap(a.to_i64() + b.to_i64()) } else if routine == 21 { wrap(a.to_i64() - b.to_i64()) } else if routine == 22 { fixed_mul(a, b) } else { fixed_div(a, b) })
+    }
+    if routine == 27 && args == 4 { return p.choose() }
+    if (routine >= 14 && routine <= 25) || routine == 27 { return false }
+    let gone: u64 = if args < 0 { p.stack.len } else { std.num.min(args.to_u64(), p.stack.len) }
+    p.stack.len -= gone
+    true
+}
+
+fn fixed_sqrt(v: i32) -> i32 {
+    if v <= 0 { return 0 }
+    let root = if v < 10 { v } else { v >> 1 }
+    // Halving gets there in fewer steps than a number has bits.
+    for _ in 0..64 {
+        let next = wrap((root.to_i64() + fixed_div(v, root).to_i64() + 1) >> 1)
+        if next == root || next == 0 { return next }
+        root = next
+    }
+    root
+}
