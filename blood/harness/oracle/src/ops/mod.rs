@@ -3,6 +3,7 @@
 //! of that file. This one holds what they share.
 
 mod acp;
+mod bus_variables;
 mod chats;
 mod doc;
 mod doc_captions;
@@ -33,6 +34,7 @@ type Table = &'static [(&'static str, Op)];
 
 const TABLES: &[Table] = &[
     acp::OPS,
+    bus_variables::OPS,
     chats::OPS,
     doc::OPS,
     doc_captions::OPS,
