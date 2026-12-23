@@ -1,0 +1,323 @@
+// `ExportFormat`, `Deliverable`, and attached `CopyDoc` document record validation,
+// ported from `crates/zonda-doc/src/document.rs` and `crates/zonda-doc/src/copy_doc.rs`.
+namespace zonda.doc
+
+/// Project subdirectory holding attached Markdown Copy Docs.
+pub const DOCS_DIR_NAME: str = "docs"
+
+/// Maximum UTF-8 byte length accepted for a project-relative Copy Doc path.
+pub const MAX_COPY_DOC_PATH_BYTES: u64 = 512
+
+/// Maximum number of attached `CopyDoc` records allowed on a single `Deliverable`.
+pub const MAX_COPY_DOCS_PER_DELIVERABLE: u64 = 64
+
+priv const MAX_COPY_DOC_DIR_DEPTH: u64 = 8
+
+/// First-class attached Markdown document record referenced by a `Deliverable`.
+@derive(Eq, Show)
+pub struct CopyDoc {
+    pub id: str
+    pub title: str
+    pub path: str
+    pub language: Option<str> = .None
+}
+
+pub fn CopyDoc.validate(d: CopyDoc) fails { DocError } {
+    validate_identifier(d.id, "copy_doc.id")?
+    validate_label(d.title, "copy_doc.title")?
+    let _ = validate_copy_doc_path(d.path)?
+    if d.language is .Some(tag) {
+        let res = try validate_bcp47_language_tag(tag)
+        if res.is_err() {
+            fail .InvalidField {
+                field: "copy_doc.language",
+                reason: "invalid BCP-47 language tag",
+            }
+        }
+    }
+}
+
+/// Validates a project-relative POSIX Copy Doc path strictly under `docs/` ending with `.md`.
+pub fn validate_copy_doc_path(rel_path: str) -> str fails { DocError } {
+    if rel_path.is_empty()
+        || contains_nul(rel_path)
+        || rel_path.contains("\\")
+        || rel_path.starts_with("/")
+        || rel_path.ends_with("/")
+        || rel_path.contains("//")
+        || contains_control(rel_path)
+    {
+        fail .PathTraversal { path: rel_path.clone() }
+    }
+
+    let raw_segs = rel_path.split("/")
+    for raw_seg in raw_segs {
+        if raw_seg.is_empty()
+            || raw_seg == "."
+            || raw_seg == ".."
+            || raw_seg.starts_with(".")
+            || contains_control(raw_seg)
+        {
+            fail .PathTraversal { path: rel_path.clone() }
+        }
+    }
+
+    for seg in raw_segs {
+        if seg.is_empty() || seg.starts_with(".") {
+            fail .PathTraversal { path: rel_path.clone() }
+        }
+        if is_blank(seg) || seg.starts_with(" ") || seg.ends_with(" ") {
+            fail .InvalidField {
+                field: "copy_doc.path",
+                reason: "Copy Doc path segments cannot have leading or trailing whitespace",
+            }
+        }
+    }
+
+    if raw_segs.is_empty()
+        || raw_segs[0] != DOCS_DIR_NAME
+        || raw_segs.len() < 2
+        || raw_segs.len() > MAX_COPY_DOC_DIR_DEPTH + 1
+    {
+        fail .PathTraversal { path: rel_path.clone() }
+    }
+
+    if rel_path.len() > MAX_COPY_DOC_PATH_BYTES {
+        fail .InvalidField {
+            field: "copy_doc.path",
+            reason: "Copy Doc path exceeds maximum allowed length",
+        }
+    }
+
+    let file_name = raw_segs[raw_segs.len() - 1]
+    if !file_name.ends_with(".md") {
+        fail .InvalidField {
+            field: "copy_doc.path",
+            reason: "Copy Doc path must end with `.md`",
+        }
+    }
+    let stem = "${file_name[0..(file_name.len() - 3)]}"
+    if is_blank(stem) || stem == "." || stem == ".." {
+        fail .InvalidField {
+            field: "copy_doc.path",
+            reason: "Copy Doc filename stem cannot be empty",
+        }
+    }
+
+    std.text.join(raw_segs, "/")
+}
+
+pub fn decode_copy_doc(mut r: JsonReader) -> CopyDoc fails { DocError } {
+    r.begin_object()?
+    let id: Option<str> = .None
+    let title: Option<str> = .None
+    let path: Option<str> = .None
+    let seen_language = false
+    let language: Option<str> = .None
+    let first = true
+    while r.next_key(first)? is .Some(key) {
+        first = false
+        match key {
+            "id" => {
+                if id is .Some(_) { fail malformed(.Data, "duplicate field `id`") }
+                id = .Some(r.read_str()?)
+            },
+            "title" => {
+                if title is .Some(_) { fail malformed(.Data, "duplicate field `title`") }
+                title = .Some(r.read_str()?)
+            },
+            "path" => {
+                if path is .Some(_) { fail malformed(.Data, "duplicate field `path`") }
+                path = .Some(r.read_str()?)
+            },
+            "language" => {
+                if seen_language { fail malformed(.Data, "duplicate field `language`") }
+                seen_language = true
+                if r.peek() == .Some('n') {
+                    r.skip_any_value()?
+                    language = .None
+                } else {
+                    language = .Some(r.read_str()?)
+                }
+            },
+            _ => fail malformed(.Data, "unknown field `$key`"),
+        }
+    }
+    let .Some(idv) = id else { fail malformed(.Data, "missing field `id`") }
+    let .Some(titlev) = title else { fail malformed(.Data, "missing field `title`") }
+    let .Some(pathv) = path else { fail malformed(.Data, "missing field `path`") }
+    CopyDoc { id: move idv, title: move titlev, path: move pathv, language: move language }
+}
+
+pub fn write_copy_doc(d: CopyDoc, mut w: std.json.Writer) {
+    w.begin_object()
+    w.field_str("id", d.id)
+    w.field_str("title", d.title)
+    w.field_str("path", d.path)
+    if d.language is .Some(lang) {
+        w.field_str("language", lang)
+    }
+    w.end_object()
+}
+
+/// Target export format for a `Deliverable` (keeps `Pdf` so the format stays whole).
+@derive(Copy, Eq, Show)
+pub enum ExportFormat {
+    Png
+    Jpg
+    Webp
+    Pdf
+    Mp4
+}
+
+pub fn ExportFormat.extension(f: ExportFormat) -> str {
+    match f {
+        .Png => "png",
+        .Jpg => "jpg",
+        .Webp => "webp",
+        .Pdf => "pdf",
+        .Mp4 => "mp4",
+    }
+}
+
+priv fn parse_export_format(s: str) -> ExportFormat fails { DocError } {
+    match s {
+        "png" => .Png,
+        "jpg" => .Jpg,
+        "webp" => .Webp,
+        "pdf" => .Pdf,
+        "mp4" => .Mp4,
+        _ => fail malformed(.Data, "unknown ExportFormat variant `$s`"),
+    }
+}
+
+/// Concrete exportable output unit binding target format, dimensions, and attached Copy Docs
+/// to a `Composition`.
+@derive(Eq, Show)
+pub struct Deliverable {
+    pub id: str
+    pub name: str
+    pub composition_id: str
+    pub format: ExportFormat
+    pub width: u32
+    pub height: u32
+    pub copy_docs: Vec<CopyDoc> = []
+}
+
+pub fn Deliverable.validate(d: Deliverable, compositions: Map<str, Composition>) fails { DocError } {
+    validate_identifier(d.id, "deliverable.id")?
+    validate_label(d.name, "deliverable.name")?
+    validate_identifier(d.composition_id, "deliverable.composition_id")?
+    if !compositions.contains(d.composition_id) {
+        fail .MissingReference { kind: "composition", id: d.composition_id.clone() }
+    }
+    validate_dimensions(d.width, d.height, "deliverable.dimensions")?
+    if d.copy_docs.len() > MAX_COPY_DOCS_PER_DELIVERABLE {
+        fail .InvalidField {
+            field: "deliverable.copy_docs",
+            reason: "deliverable exceeds maximum attached copy docs",
+        }
+    }
+    let seen_ids: Set<str> = Set.new()
+    let seen_paths: Set<str> = Set.new()
+    for doc in d.copy_docs {
+        doc.validate()?
+        if !seen_ids.insert(doc.id.clone()) {
+            fail .InvalidField {
+                field: "deliverable.copy_docs",
+                reason: "duplicate copy doc id within deliverable",
+            }
+        }
+        if !seen_paths.insert(doc.path.clone()) {
+            fail .InvalidField {
+                field: "deliverable.copy_docs",
+                reason: "duplicate copy doc path within deliverable",
+            }
+        }
+    }
+}
+
+pub fn decode_deliverable(mut r: JsonReader) -> Deliverable fails { DocError } {
+    r.begin_object()?
+    let id: Option<str> = .None
+    let name: Option<str> = .None
+    let composition_id: Option<str> = .None
+    let format: Option<ExportFormat> = .None
+    let width: Option<u32> = .None
+    let height: Option<u32> = .None
+    let seen_copy_docs = false
+    let copy_docs: Vec<CopyDoc> = []
+    let first = true
+    while r.next_key(first)? is .Some(key) {
+        first = false
+        match key {
+            "id" => {
+                if id is .Some(_) { fail malformed(.Data, "duplicate field `id`") }
+                id = .Some(r.read_str()?)
+            },
+            "name" => {
+                if name is .Some(_) { fail malformed(.Data, "duplicate field `name`") }
+                name = .Some(r.read_str()?)
+            },
+            "composition_id" => {
+                if composition_id is .Some(_) { fail malformed(.Data, "duplicate field `composition_id`") }
+                composition_id = .Some(r.read_str()?)
+            },
+            "format" => {
+                if format is .Some(_) { fail malformed(.Data, "duplicate field `format`") }
+                format = .Some(parse_export_format(r.read_str()?)?)
+            },
+            "width" => {
+                if width is .Some(_) { fail malformed(.Data, "duplicate field `width`") }
+                width = .Some(r.read_u32()?)
+            },
+            "height" => {
+                if height is .Some(_) { fail malformed(.Data, "duplicate field `height`") }
+                height = .Some(r.read_u32()?)
+            },
+            "copy_docs" => {
+                if seen_copy_docs { fail malformed(.Data, "duplicate field `copy_docs`") }
+                seen_copy_docs = true
+                r.begin_array()?
+                let first_d = true
+                while r.next_elem(first_d)? {
+                    first_d = false
+                    copy_docs.push(decode_copy_doc(mut r)?)
+                }
+            },
+            _ => fail malformed(.Data, "unknown field `$key`"),
+        }
+    }
+    let .Some(idv) = id else { fail malformed(.Data, "missing field `id`") }
+    let .Some(namev) = name else { fail malformed(.Data, "missing field `name`") }
+    let .Some(cidv) = composition_id else { fail malformed(.Data, "missing field `composition_id`") }
+    let .Some(fmtv) = format else { fail malformed(.Data, "missing field `format`") }
+    let .Some(wv) = width else { fail malformed(.Data, "missing field `width`") }
+    let .Some(hv) = height else { fail malformed(.Data, "missing field `height`") }
+    Deliverable {
+        id: move idv,
+        name: move namev,
+        composition_id: move cidv,
+        format: fmtv,
+        width: wv,
+        height: hv,
+        copy_docs: move copy_docs,
+    }
+}
+
+pub fn write_deliverable(d: Deliverable, mut w: std.json.Writer) {
+    w.begin_object()
+    w.field_str("id", d.id)
+    w.field_str("name", d.name)
+    w.field_str("composition_id", d.composition_id)
+    w.field_str("format", d.format.extension())
+    w.field_u64("width", d.width.to_u64())
+    w.field_u64("height", d.height.to_u64())
+    if !d.copy_docs.is_empty() {
+        w.key("copy_docs")
+        w.begin_array()
+        for doc in d.copy_docs { write_copy_doc(doc, mut w) }
+        w.end_array()
+    }
+    w.end_object()
+}

@@ -26,10 +26,10 @@ pub fn parse_track_kind(s: str) -> TrackKind fails { DocError } {
     }
 }
 
-/// Composition body: static pages (kept as raw JSON array per D3) or a timed `Timeline`.
+/// Composition structural variant: ordered static `Page`s (`t = 0` fast path) or timed `Timeline`.
 @derive(Eq, Show)
 pub enum CompositionKind {
-    Static { raw_pages: str }
+    Static { pages: Vec<Page> }
     Timed { timeline: Timeline }
 }
 
@@ -41,6 +41,193 @@ pub struct Composition {
     pub body: CompositionKind
 }
 
+/// Returns the ordered `Page` list for a static `Composition` (empty for timed).
+pub fn Composition.pages(c: Composition) -> Vec<Page> {
+    match c.body {
+        .Static { pages } => pages.clone(),
+        .Timed { .. } => [],
+    }
+}
+
+/// Returns the number of ordered `Page`s in this static `Composition` (0 for timed).
+pub fn Composition.page_count(c: Composition) -> u64 {
+    match c.body {
+        .Static { pages } => pages.len(),
+        .Timed { .. } => 0,
+    }
+}
+
+/// Looks up a `Page` by its unique identifier within this `Composition`.
+pub fn Composition.page(c: Composition, page_id: str) -> Option<Page> {
+    match c.body {
+        .Static { pages } => {
+            for p in pages {
+                if p.id == page_id { return .Some(p.clone()) }
+            }
+            .None
+        },
+        .Timed { .. } => .None,
+    }
+}
+
+/// Inserts a validated `Page` at `index` (or appends to the end when `index` is `.None`).
+pub fn Composition.add_page(mut c: Composition, move page: Page, index: Option<u64>) fails { DocError } {
+    page.validate_structure()?
+    let insert_at: u64 = match c.body {
+        .Static { pages } => {
+            if pages.len() >= MAX_STATIC_PAGES {
+                fail .InvalidField {
+                    field: "composition.pages",
+                    reason: "static composition exceeds maximum supported page count",
+                }
+            }
+            for existing in pages {
+                if existing.id == page.id {
+                    fail .InvalidField {
+                        field: "composition.pages",
+                        reason: "duplicate page id within composition",
+                    }
+                }
+            }
+            match index {
+                .Some(i) if i <= pages.len() => i,
+                .Some(_) => fail .InvalidField {
+                    field: "composition.pages",
+                    reason: "page insert index out of bounds",
+                },
+                .None => pages.len(),
+            }
+        },
+        .Timed { .. } => fail .InvalidField {
+            field: "composition.body",
+            reason: "page operations apply only to static compositions",
+        },
+    }
+    let prev = std.mem.replace(mut c.body, .Static { pages: [] })
+    match move prev {
+        .Static { pages } => {
+            try {
+                pages.insert(insert_at, move page)?
+            } catch {
+                std.NotFound { .. } => {
+                    c.body = .Static { pages: move pages }
+                    fail .InvalidField {
+                        field: "composition.pages",
+                        reason: "page insert index out of bounds",
+                    }
+                },
+            }
+            c.body = .Static { pages: move pages }
+        },
+        other => c.body = move other,
+    }
+}
+
+/// Moves the `Page` with `page_id` to `new_index`, preserving the relative order of other pages.
+pub fn Composition.reorder_page(mut c: Composition, page_id: str, new_index: u64) fails { DocError } {
+    let old_index: u64 = match c.body {
+        .Static { pages } => {
+            let found: Option<u64> = .None
+            for i in 0..pages.len() {
+                if pages[i].id == page_id {
+                    found = .Some(i)
+                    break
+                }
+            }
+            let .Some(idx) = found else {
+                fail .MissingReference { kind: "page", id: page_id.clone() }
+            }
+            if new_index >= pages.len() {
+                fail .InvalidField {
+                    field: "composition.pages",
+                    reason: "page reorder target index out of bounds",
+                }
+            }
+            idx
+        },
+        .Timed { .. } => fail .InvalidField {
+            field: "composition.body",
+            reason: "page operations apply only to static compositions",
+        },
+    }
+    if old_index != new_index {
+        let prev = std.mem.replace(mut c.body, .Static { pages: [] })
+        match move prev {
+            .Static { pages } => {
+                try {
+                    let page = pages.remove(old_index)?
+                    pages.insert(new_index, move page)?
+                } catch {
+                    std.NotFound { .. } => {
+                        c.body = .Static { pages: move pages }
+                        fail .InvalidField {
+                            field: "composition.pages",
+                            reason: "page reorder target index out of bounds",
+                        }
+                    },
+                }
+                c.body = .Static { pages: move pages }
+            },
+            other => c.body = move other,
+        }
+    }
+}
+
+/// Removes and returns the `Page` with `page_id`, refusing to remove the last remaining page.
+pub fn Composition.remove_page(mut c: Composition, page_id: str) -> Page fails { DocError } {
+    let index: u64 = match c.body {
+        .Static { pages } => {
+            let found: Option<u64> = .None
+            for i in 0..pages.len() {
+                if pages[i].id == page_id {
+                    found = .Some(i)
+                    break
+                }
+            }
+            let .Some(idx) = found else {
+                fail .MissingReference { kind: "page", id: page_id.clone() }
+            }
+            if pages.len() <= 1 {
+                fail .InvalidField {
+                    field: "composition.pages",
+                    reason: "cannot remove the last remaining page from a static composition",
+                }
+            }
+            idx
+        },
+        .Timed { .. } => fail .InvalidField {
+            field: "composition.body",
+            reason: "page operations apply only to static compositions",
+        },
+    }
+    let prev = std.mem.replace(mut c.body, .Static { pages: [] })
+    match move prev {
+        .Static { pages } => {
+            let removed = try {
+                pages.remove(index)?
+            } catch {
+                _ => {
+                    c.body = .Static { pages: move pages }
+                    fail .MissingReference { kind: "page", id: page_id.clone() }
+                },
+            }
+            c.body = .Static { pages: move pages }
+            removed
+        },
+        other => {
+            c.body = move other
+            fail .InvalidField {
+                field: "composition.body",
+                reason: "page operations apply only to static compositions",
+            }
+        },
+    }
+}
+
+pub fn Composition.validate(c: Composition, media: Map<str, SmartMedia>) fails { DocError } {
+    c.validate_with_transcripts(media, Map.new())?
+}
+
 pub fn Composition.validate_with_transcripts(
     c: Composition,
     media: Map<str, SmartMedia>,
@@ -49,22 +236,32 @@ pub fn Composition.validate_with_transcripts(
     validate_identifier(c.id, "composition.id")?
     validate_label(c.name, "composition.name")?
     match c.body {
-        .Static { raw_pages } => {
-            if is_empty_json_array(raw_pages)? {
+        .Static { pages } => {
+            if pages.is_empty() {
                 fail .InvalidField {
                     field: "composition.pages",
                     reason: "static composition must contain at least 1 page",
                 }
             }
+            if pages.len() > MAX_STATIC_PAGES {
+                fail .InvalidField {
+                    field: "composition.pages",
+                    reason: "static composition exceeds maximum supported page count",
+                }
+            }
+            let seen_page_ids: Set<str> = Set.new()
+            for page in pages {
+                page.validate(media)?
+                if !seen_page_ids.insert(page.id.clone()) {
+                    fail .InvalidField {
+                        field: "composition.pages",
+                        reason: "duplicate page id within composition",
+                    }
+                }
+            }
         },
         .Timed { timeline } => timeline.validate_with_transcripts(media, transcripts)?,
     }
-}
-
-priv fn is_empty_json_array(raw: str) -> bool fails { DocError } {
-    let r = JsonReader.new(raw)
-    r.begin_array()?
-    !r.next_elem(true)?
 }
 
 pub fn decode_composition(mut r: JsonReader) -> Composition fails { DocError } {
@@ -100,7 +297,7 @@ pub fn decode_composition(mut r: JsonReader) -> Composition fails { DocError } {
 priv fn decode_composition_kind(mut r: JsonReader) -> CompositionKind fails { DocError } {
     r.begin_object()?
     let kind: Option<str> = .None
-    let pages: Option<str> = .None
+    let pages: Option<Vec<Page>> = .None
     let timeline: Option<Timeline> = .None
     let first = true
     while r.next_key(first)? is .Some(key) {
@@ -112,15 +309,14 @@ priv fn decode_composition_kind(mut r: JsonReader) -> CompositionKind fails { Do
             },
             "pages" => {
                 if pages is .Some(_) { fail malformed(.Data, "duplicate field `pages`") }
-                r.skip_ws()
-                let start = r.at
                 r.begin_array()?
+                let list: Vec<Page> = []
                 let first_p = true
                 while r.next_elem(first_p)? {
                     first_p = false
-                    r.skip_any_value()?
+                    list.push(decode_page(mut r)?)
                 }
-                pages = .Some("${r.src[start..r.at]}")
+                pages = .Some(move list)
             },
             "timeline" => {
                 if timeline is .Some(_) { fail malformed(.Data, "duplicate field `timeline`") }
@@ -134,7 +330,7 @@ priv fn decode_composition_kind(mut r: JsonReader) -> CompositionKind fails { Do
         "static" => {
             if timeline is .Some(_) { fail malformed(.Data, "unknown field `timeline`") }
             let .Some(p) = pages else { fail malformed(.Data, "missing field `pages`") }
-            .Static { raw_pages: move p }
+            .Static { pages: move p }
         },
         "timed" => {
             if pages is .Some(_) { fail malformed(.Data, "unknown field `pages`") }
@@ -145,16 +341,19 @@ priv fn decode_composition_kind(mut r: JsonReader) -> CompositionKind fails { Do
     }
 }
 
-pub fn write_composition(c: Composition, mut w: std.json.Writer) fails { DocError } {
+pub fn write_composition(c: Composition, mut w: std.json.Writer) {
     w.begin_object()
     w.field_str("id", c.id)
     w.field_str("name", c.name)
     w.key("body")
     w.begin_object()
     match c.body {
-        .Static { raw_pages } => {
+        .Static { pages } => {
             w.field_str("kind", "static")
-            try { w.field_raw("pages", raw_pages)? } catch { bad => fail malformed(.Syntax, bad.format()) }
+            w.key("pages")
+            w.begin_array()
+            for page in pages { write_page(page, mut w) }
+            w.end_array()
         },
         .Timed { timeline } => {
             w.field_str("kind", "timed")

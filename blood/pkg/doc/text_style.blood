@@ -1,0 +1,181 @@
+// `TextAlignment` and `TextStyle`, ported from `crates/zonda-doc/src/document.rs`.
+namespace zonda.doc
+
+/// Maximum UTF-8 byte length accepted for a single text `Layer`.
+pub const MAX_TEXT_LAYER_BYTES: u64 = 64 * 1024
+
+/// Maximum UTF-8 byte length accepted for a font family name.
+pub const MAX_FONT_FAMILY_BYTES: u64 = 256
+
+/// Minimum font size in canvas pixels accepted for a text `Layer`.
+pub const MIN_FONT_SIZE: f32 = 1.0f32
+
+/// Maximum font size in canvas pixels accepted for a text `Layer`.
+pub const MAX_FONT_SIZE: f32 = 1_024.0f32
+
+/// Minimum OpenType/CSS font weight accepted for a text `Layer`.
+pub const MIN_FONT_WEIGHT: u16 = 1
+
+/// Maximum OpenType/CSS font weight accepted for a text `Layer`.
+pub const MAX_FONT_WEIGHT: u16 = 1_000
+
+/// Horizontal paragraph alignment for a styled text `Layer`.
+@derive(Copy, Eq, Show)
+pub enum TextAlignment {
+    Start
+    Center
+    End
+    Left
+    Right
+}
+
+pub fn TextAlignment.as_str(a: TextAlignment) -> str {
+    match a {
+        .Start => "start",
+        .Center => "center",
+        .End => "end",
+        .Left => "left",
+        .Right => "right",
+    }
+}
+
+priv fn parse_text_alignment(s: str) -> TextAlignment fails { DocError } {
+    match s {
+        "start" => .Start,
+        "center" => .Center,
+        "end" => .End,
+        "left" => .Left,
+        "right" => .Right,
+        _ => fail malformed(.Data, "unknown TextAlignment variant `$s`"),
+    }
+}
+
+/// Typography styling for a multilingual text `Layer`.
+@derive(Eq, Show)
+pub struct TextStyle {
+    pub font_family: str
+    pub font_size: f32
+    pub font_weight: u16
+    pub color: ColorRgba
+    pub alignment: TextAlignment
+    pub max_width: Option<f32> = .None
+}
+
+pub fn TextStyle.validate(s: TextStyle) fails { DocError } {
+    if is_blank(s.font_family) {
+        fail .InvalidField {
+            field: "layer.content.style.font_family",
+            reason: "font family cannot be empty or whitespace",
+        }
+    }
+    if s.font_family.len() > MAX_FONT_FAMILY_BYTES {
+        fail .InvalidField {
+            field: "layer.content.style.font_family",
+            reason: "font family exceeds maximum length",
+        }
+    }
+    if contains_nul(s.font_family) || contains_control(s.font_family) {
+        fail .InvalidField {
+            field: "layer.content.style.font_family",
+            reason: "font family cannot contain NUL or control characters",
+        }
+    }
+    if !is_finite_f32(s.font_size) || s.font_size < MIN_FONT_SIZE || s.font_size > MAX_FONT_SIZE {
+        fail .InvalidField {
+            field: "layer.content.style.font_size",
+            reason: "font size must be finite and within [1.0, 1024.0]",
+        }
+    }
+    if s.font_weight < MIN_FONT_WEIGHT || s.font_weight > MAX_FONT_WEIGHT {
+        fail .InvalidField {
+            field: "layer.content.style.font_weight",
+            reason: "font weight must be within [1, 1000]",
+        }
+    }
+    s.color.validate()?
+    if s.max_width is .Some(width) {
+        if !is_finite_f32(width) || width <= 0.0f32 || width > MAX_CANVAS_DIMENSION.to_f32() {
+            fail .InvalidField {
+                field: "layer.content.style.max_width",
+                reason: "max_width must be finite, positive, and within maximum canvas width",
+            }
+        }
+    }
+}
+
+pub fn decode_text_style(mut r: JsonReader) -> TextStyle fails { DocError } {
+    r.begin_object()?
+    let font_family: Option<str> = .None
+    let font_size: Option<f32> = .None
+    let font_weight: Option<u16> = .None
+    let color: Option<ColorRgba> = .None
+    let alignment: Option<TextAlignment> = .None
+    let seen_max_width = false
+    let max_width: Option<f32> = .None
+    let first = true
+    while r.next_key(first)? is .Some(key) {
+        first = false
+        match key {
+            "font_family" => {
+                if font_family is .Some(_) { fail malformed(.Data, "duplicate field `font_family`") }
+                font_family = .Some(r.read_str()?)
+            },
+            "font_size" => {
+                if font_size is .Some(_) { fail malformed(.Data, "duplicate field `font_size`") }
+                font_size = .Some(r.read_f32()?)
+            },
+            "font_weight" => {
+                if font_weight is .Some(_) { fail malformed(.Data, "duplicate field `font_weight`") }
+                let raw_w = r.read_u64()?
+                if raw_w > 65_535 { fail malformed(.Data, "u16 out of range") }
+                font_weight = .Some(raw_w.to_u16())
+            },
+            "color" => {
+                if color is .Some(_) { fail malformed(.Data, "duplicate field `color`") }
+                color = .Some(decode_color_rgba(mut r)?)
+            },
+            "alignment" => {
+                if alignment is .Some(_) { fail malformed(.Data, "duplicate field `alignment`") }
+                alignment = .Some(parse_text_alignment(r.read_str()?)?)
+            },
+            "max_width" => {
+                if seen_max_width { fail malformed(.Data, "duplicate field `max_width`") }
+                seen_max_width = true
+                if r.peek() == .Some('n') {
+                    r.skip_any_value()?
+                    max_width = .None
+                } else {
+                    max_width = .Some(r.read_f32()?)
+                }
+            },
+            _ => fail malformed(.Data, "unknown field `$key`"),
+        }
+    }
+    let .Some(ff) = font_family else { fail malformed(.Data, "missing field `font_family`") }
+    let .Some(fs) = font_size else { fail malformed(.Data, "missing field `font_size`") }
+    let .Some(fw) = font_weight else { fail malformed(.Data, "missing field `font_weight`") }
+    let .Some(col) = color else { fail malformed(.Data, "missing field `color`") }
+    let .Some(al) = alignment else { fail malformed(.Data, "missing field `alignment`") }
+    TextStyle {
+        font_family: move ff,
+        font_size: fs,
+        font_weight: fw,
+        color: col,
+        alignment: al,
+        max_width,
+    }
+}
+
+pub fn write_text_style(s: TextStyle, mut w: std.json.Writer) {
+    w.begin_object()
+    w.field_str("font_family", s.font_family)
+    w.field_f32("font_size", s.font_size)
+    w.field_u64("font_weight", s.font_weight.to_u64())
+    w.key("color")
+    write_color_rgba(s.color, mut w)
+    w.field_str("alignment", s.alignment.as_str())
+    if s.max_width is .Some(width) {
+        w.field_f32("max_width", width)
+    }
+    w.end_object()
+}

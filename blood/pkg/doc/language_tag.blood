@@ -1,0 +1,200 @@
+// Structural BCP-47 language tag validation without hardcoded language allowlists,
+// ported from `crates/zonda-doc/src/document.rs` (`validate_bcp47_language_tag`).
+namespace zonda.doc
+
+/// Maximum ASCII byte length accepted for a BCP-47 language tag on a text `Layer`.
+pub const MAX_TEXT_LANGUAGE_TAG_BYTES: u64 = 64
+
+/// Validates a generic BCP-47 language tag (for example `"en"`, `"es"`, `"es-419"`, `"zh-Hant-TW"`,
+/// `"zh-cmn-Hans-CN"`, `"de-DE-1901"`, or `"x-studio"`) structurally without any hardcoded
+/// language allowlist.
+pub fn validate_bcp47_language_tag(tag: str) fails { DocError } {
+    if tag.is_empty() {
+        fail invalid_lang("language tag cannot be empty")
+    }
+    if tag.len() > MAX_TEXT_LANGUAGE_TAG_BYTES {
+        fail invalid_lang("language tag exceeds maximum length")
+    }
+    for i in 0..tag.len() {
+        let b = tag.byte(i)
+        if b > 0x7F || (!is_ascii_alnum(b) && b != '-') {
+            fail invalid_lang("language tag must contain only ASCII alphanumeric characters and hyphens")
+        }
+    }
+
+    let subtags = tag.split("-")
+    if subtags.is_empty() {
+        fail invalid_lang("language tag missing primary language subtag")
+    }
+    let primary = subtags[0]
+
+    // Private-use-only BCP-47 tags: `x` followed by one or more 1..=8 alphanumeric subtags.
+    if primary == "x" || primary == "X" {
+        let count: u64 = 0
+        for i in 1..subtags.len() {
+            let subtag = subtags[i]
+            if subtag.is_empty() || subtag.len() > 8 {
+                fail invalid_lang("BCP-47 private-use subtag length must be within 1..=8")
+            }
+            count += 1
+        }
+        if count == 0 {
+            fail invalid_lang("BCP-47 private-use tag must contain at least one subtag after `x`")
+        }
+        return ()
+    }
+
+    let primary_is_iso = primary.len() >= 2 && primary.len() <= 3 && is_ascii_alpha_all(primary)
+    let primary_is_registered = primary.len() >= 5 && primary.len() <= 8 && is_ascii_alpha_all(primary)
+    if !primary_is_iso && !primary_is_registered {
+        fail invalid_lang("primary BCP-47 language subtag must be 2 to 3 (or 5 to 8) ASCII letters, or `x` private-use")
+    }
+
+    let idx: u64 = 1
+    let n = subtags.len()
+
+    // Optional extended-language subtags (RFC 5646 §2.2.2: up to 3 `3ALPHA` subtags after a 2-3 letter primary).
+    if primary_is_iso {
+        let extlang_count: u64 = 0
+        while extlang_count < 3 && idx < n {
+            let next = subtags[idx]
+            if next.len() == 3 && is_ascii_alpha_all(next) {
+                idx += 1
+                extlang_count += 1
+            } else {
+                break
+            }
+        }
+    }
+
+    // Optional script subtag (4 ASCII letters) and/or region subtag (2 ASCII letters or 3 ASCII digits).
+    let has_region = false
+    if idx < n {
+        let next = subtags[idx]
+        if next.len() == 4 && is_ascii_alpha_all(next) {
+            idx += 1
+            if idx < n && is_region_subtag(subtags[idx]) {
+                idx += 1
+                has_region = true
+            }
+        } else if is_region_subtag(next) {
+            idx += 1
+            has_region = true
+        } else if next.len() == 2 || next.len() == 3 {
+            fail invalid_lang("BCP-47 region subtag must be 2 ASCII letters or 3 ASCII digits")
+        }
+    }
+
+    // Optional variant / extension / private-use subtags.
+    let in_private_use = false
+    let in_extension = false
+    let expect_extension_value = false
+    let seen_singletons: Set<u8> = Set.new()
+    let seen_variants: Set<str> = Set.new()
+
+    while idx < n {
+        let subtag = subtags[idx]
+        idx += 1
+
+        if subtag.is_empty() || subtag.len() > 8 {
+            fail invalid_lang("BCP-47 subtag length must be within 1..=8")
+        }
+
+        if in_private_use {
+            expect_extension_value = false
+            continue
+        }
+
+        if subtag.len() == 1 {
+            if expect_extension_value {
+                fail invalid_lang("BCP-47 singleton subtag must be followed by at least one value subtag")
+            }
+            let lower = ascii_lower_byte(subtag.byte(0))
+            if lower == 'x' {
+                in_private_use = true
+                in_extension = false
+                expect_extension_value = true
+            } else {
+                if !seen_singletons.insert(lower) {
+                    fail invalid_lang("duplicate BCP-47 extension singleton subtag")
+                }
+                in_extension = true
+                expect_extension_value = true
+            }
+            continue
+        }
+
+        if in_extension {
+            if subtag.len() < 2 {
+                fail invalid_lang("BCP-47 extension subtag must be at least 2 characters")
+            }
+            expect_extension_value = false
+            continue
+        }
+
+        // Otherwise must be a valid BCP-47 variant subtag (5..=8 alnum, or 4 alnum starting with digit).
+        let is_variant = (subtag.len() >= 5 && subtag.len() <= 8)
+            || (subtag.len() == 4 && is_ascii_digit(subtag.byte(0)))
+        if !is_variant {
+            let reason = if has_region {
+                "invalid BCP-47 variant or extension subtag"
+            } else {
+                "invalid BCP-47 script, region, or variant subtag"
+            }
+            fail invalid_lang(reason)
+        }
+        if !seen_variants.insert(ascii_lower_str(subtag)) {
+            fail invalid_lang("duplicate BCP-47 variant subtag")
+        }
+    }
+
+    if expect_extension_value {
+        fail invalid_lang("BCP-47 singleton subtag cannot terminate a language tag")
+    }
+}
+
+priv fn invalid_lang(reason: str) -> DocError {
+    DocError.InvalidField { field: "layer.content.language", reason: reason.clone() }
+}
+
+priv fn is_ascii_alpha(b: u8) -> bool {
+    (b >= 'A' && b <= 'Z') || (b >= 'a' && b <= 'z')
+}
+
+priv fn is_ascii_digit(b: u8) -> bool {
+    b >= '0' && b <= '9'
+}
+
+priv fn is_ascii_alnum(b: u8) -> bool {
+    is_ascii_alpha(b) || is_ascii_digit(b)
+}
+
+priv fn is_ascii_alpha_all(s: str) -> bool {
+    for i in 0..s.len() {
+        if !is_ascii_alpha(s.byte(i)) { return false }
+    }
+    true
+}
+
+priv fn is_ascii_digit_all(s: str) -> bool {
+    for i in 0..s.len() {
+        if !is_ascii_digit(s.byte(i)) { return false }
+    }
+    true
+}
+
+priv fn is_region_subtag(s: str) -> bool {
+    (s.len() == 2 && is_ascii_alpha_all(s)) || (s.len() == 3 && is_ascii_digit_all(s))
+}
+
+priv fn ascii_lower_byte(b: u8) -> u8 {
+    if b >= 'A' && b <= 'Z' { b + 32 } else { b }
+}
+
+priv fn ascii_lower_str(s: str) -> str {
+    let buf = std.bytes.Bytes.with_capacity(s.len())
+    for i in 0..s.len() {
+        buf.push_byte(ascii_lower_byte(s.byte(i)))
+    }
+    try { buf.to_str()? } catch { std.Malformed { .. } => s.clone() }
+}

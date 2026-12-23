@@ -18,8 +18,8 @@ pub const CAPTION_STYLE_EXT_NAMESPACE: str = "zonda.caption_styles"
 pub const SHADER_EFFECTS_EXT_NAMESPACE: str = "zonda.shader_effects"
 
 /// Core project document persisted in `zonda.json`.
-/// Unmodelled sections (`transcripts`, `variables`, `variable_bindings`, `timed_shapes`,
-/// `deliverables`, `ext`) preserve their JSON payloads for lossless round-trips.
+/// Unmodelled sections (`transcripts`, `variables`, `variable_bindings`, `ext`)
+/// preserve their JSON payloads for lossless round-trips.
 pub struct Project {
     pub schema_version: u32
     pub title: str
@@ -31,8 +31,8 @@ pub struct Project {
     pub variable_bindings: Vec<str>
     pub compositions: Map<str, Composition>
     pub audio_tracks: Map<str, Vec<AudioTrack>>
-    pub timed_shapes: Map<str, str>
-    pub deliverables: Map<str, str>
+    pub timed_shapes: Map<str, Vec<TimedShapeLayer>>
+    pub deliverables: Map<str, Deliverable>
     pub ext: Map<str, str>
 }
 
@@ -125,6 +125,54 @@ pub fn Project.validate(p: Project) fails { DocError } {
             }
         }
     }
+    for comp_id in sorted_keys(p.timed_shapes) {
+        let .Some(shapes) = p.timed_shapes.get_view(comp_id) else { continue }
+        let .Some(comp) = p.compositions.get_view(comp_id) else {
+            fail .MissingReference { kind: "composition", id: comp_id.clone() }
+        }
+        let timeline = match comp.body {
+            .Timed { timeline } => timeline,
+            .Static { .. } => fail .InvalidField {
+                field: "timed_shapes",
+                reason: "timed shapes require a timed composition",
+            },
+        }
+        if shapes.len() > MAX_TIMED_SHAPES_PER_COMPOSITION {
+            fail .InvalidField {
+                field: "timed_shapes",
+                reason: "composition exceeds maximum allowed timed shape layers",
+            }
+        }
+        let seen_shape_ids: Set<str> = Set.new()
+        for shape in shapes.view_of() {
+            let _ = shape.validate(timeline.duration, p.variables)?
+            if !seen_shape_ids.insert(shape.id.clone()) {
+                fail .InvalidField {
+                    field: "timed_shapes",
+                    reason: "duplicate timed shape id within composition",
+                }
+            }
+        }
+    }
+    let seen_copy_doc_paths: Set<str> = Set.new()
+    for key in sorted_keys(p.deliverables) {
+        let .Some(deliv) = p.deliverables.get_view(key) else { continue }
+        if key != deliv.id {
+            fail .InvalidField {
+                field: "deliverables",
+                reason: "deliverables map key must match Deliverable.id",
+            }
+        }
+        deliv.validate(p.compositions)?
+        for doc in deliv.copy_docs {
+            if !seen_copy_doc_paths.insert(doc.path.clone()) {
+                fail .InvalidField {
+                    field: "deliverables.copy_docs",
+                    reason: "duplicate copy doc path across deliverables",
+                }
+            }
+        }
+    }
     for key in sorted_keys(p.ext) {
         if is_blank(key) || contains_nul(key) || contains_control(key) {
             fail .InvalidField {
@@ -180,10 +228,10 @@ pub fn Project.to_json_pretty(p: Project) -> str fails { DocError } {
     write_raw_map_opt(mut w, "transcripts", p.transcripts)?
     write_raw_map_opt(mut w, "variables", p.variables)?
     write_raw_array_opt(mut w, "variable_bindings", p.variable_bindings)?
-    write_compositions_map_opt(mut w, p.compositions)?
+    write_compositions_map_opt(mut w, p.compositions)
     write_audio_tracks_map_opt(mut w, p.audio_tracks)
-    write_raw_map_opt(mut w, "timed_shapes", p.timed_shapes)?
-    write_raw_map_opt(mut w, "deliverables", p.deliverables)?
+    write_timed_shapes_map_opt(mut w, p.timed_shapes)
+    write_deliverables_map_opt(mut w, p.deliverables)
     write_raw_map_always(mut w, "ext", p.ext)?
     w.end_object()
     format_pretty_newline(w.finish())?
@@ -239,10 +287,47 @@ pub fn Project.add_audio_track(mut p: Project, composition_id: str, move track: 
     p.audio_tracks.insert(composition_id.clone(), move existing)
 }
 
-/// Reads `composition_id` from a raw deliverable entry, for selecting which composition to open.
+/// Returns the ordered `TimedShapeLayer` list attached to `composition_id` (empty if none).
+pub fn Project.timed_shapes_for(p: Project, composition_id: str) -> Vec<TimedShapeLayer> {
+    p.timed_shapes.lookup(composition_id) ?? []
+}
+
+/// Validates and appends a `TimedShapeLayer` to a timed `Composition` without mutating on error.
+pub fn Project.add_timed_shape(mut p: Project, composition_id: str, move shape: TimedShapeLayer) fails { DocError } {
+    let .Some(comp) = p.compositions.get_view(composition_id) else {
+        fail .MissingReference { kind: "composition", id: composition_id.clone() }
+    }
+    let timeline = match comp.body {
+        .Timed { timeline } => timeline,
+        .Static { .. } => fail .InvalidField {
+            field: "timed_shapes",
+            reason: "timed shapes require a timed composition",
+        },
+    }
+    let _ = shape.validate(timeline.duration, p.variables)?
+    let existing = p.timed_shapes.lookup(composition_id) ?? []
+    if existing.len() >= MAX_TIMED_SHAPES_PER_COMPOSITION {
+        fail .InvalidField {
+            field: "timed_shapes",
+            reason: "composition exceeds maximum allowed timed shape layers",
+        }
+    }
+    for s in existing {
+        if s.id == shape.id {
+            fail .InvalidField {
+                field: "timed_shapes",
+                reason: "duplicate timed shape id within composition",
+            }
+        }
+    }
+    existing.push(move shape)
+    p.timed_shapes.insert(composition_id.clone(), move existing)
+}
+
+/// Reads `composition_id` from a deliverable entry, for selecting which composition to open.
 pub fn Project.deliverable_composition_id(p: Project, deliv_id: str) -> Option<str> {
-    let .Some(raw) = p.deliverables.lookup(deliv_id) else { return .None }
-    extract_json_str_field(raw, "composition_id")
+    let .Some(d) = p.deliverables.get_view(deliv_id) else { return .None }
+    .Some(d.composition_id.clone())
 }
 
 /// Returns the `composition_id` of the first deliverable in sorted key order, if any.
@@ -319,28 +404,6 @@ pub fn Project.has_shader_transitions(p: Project, composition_id: str) -> bool {
     res ?? true
 }
 
-priv fn extract_json_str_field(raw: str, want_key: str) -> Option<str> {
-    let r = JsonReader.new(raw)
-    let res: Option<Option<str>> = try {
-        r.begin_object()?
-        let found: Option<str> = .None
-        let first = true
-        while r.next_key(first)? is .Some(key) {
-            first = false
-            if key == want_key {
-                found = .Some(r.read_str()?)
-            } else {
-                r.skip_any_value()?
-            }
-        }
-        found
-    }
-    match res {
-        .Some(v) => v,
-        .None => .None,
-    }
-}
-
 priv fn utf8_valid_up_to(bytes: [u8], bad_at: u64) -> u64 {
     let i = if bad_at > 4 { bad_at - 4 } else { 0 }
     while i < bad_at && i < bytes.len && (bytes[i] & 0xC0) == 0x80 { i += 1 }
@@ -369,14 +432,14 @@ priv fn write_media_map_opt(mut w: std.json.Writer, map: Map<str, SmartMedia>) {
     w.end_object()
 }
 
-priv fn write_compositions_map_opt(mut w: std.json.Writer, map: Map<str, Composition>) fails { DocError } {
+priv fn write_compositions_map_opt(mut w: std.json.Writer, map: Map<str, Composition>) {
     if map.len() == 0 { return () }
     w.key("compositions")
     w.begin_object()
     for k in sorted_keys(map) {
         let .Some(comp) = map.get_view(k) else { continue }
         w.key(k)
-        write_composition(comp, mut w)?
+        write_composition(comp, mut w)
     }
     w.end_object()
 }
@@ -391,6 +454,32 @@ priv fn write_audio_tracks_map_opt(mut w: std.json.Writer, map: Map<str, Vec<Aud
         w.begin_array()
         for track in tracks.view_of() { write_audio_track(track, mut w) }
         w.end_array()
+    }
+    w.end_object()
+}
+
+priv fn write_timed_shapes_map_opt(mut w: std.json.Writer, map: Map<str, Vec<TimedShapeLayer>>) {
+    if map.len() == 0 { return () }
+    w.key("timed_shapes")
+    w.begin_object()
+    for k in sorted_keys(map) {
+        let .Some(shapes) = map.get_view(k) else { continue }
+        w.key(k)
+        w.begin_array()
+        for shape in shapes.view_of() { write_timed_shape_layer(shape, mut w) }
+        w.end_array()
+    }
+    w.end_object()
+}
+
+priv fn write_deliverables_map_opt(mut w: std.json.Writer, map: Map<str, Deliverable>) {
+    if map.len() == 0 { return () }
+    w.key("deliverables")
+    w.begin_object()
+    for k in sorted_keys(map) {
+        let .Some(deliv) = map.get_view(k) else { continue }
+        w.key(k)
+        write_deliverable(deliv, mut w)
     }
     w.end_object()
 }
@@ -433,8 +522,8 @@ priv fn decode_project(text: str) -> Project fails { DocError } {
     let variable_bindings: Option<Vec<str>> = .None
     let compositions: Option<Map<str, Composition>> = .None
     let audio_tracks: Option<Map<str, Vec<AudioTrack>>> = .None
-    let timed_shapes: Option<Map<str, str>> = .None
-    let deliverables: Option<Map<str, str>> = .None
+    let timed_shapes: Option<Map<str, Vec<TimedShapeLayer>>> = .None
+    let deliverables: Option<Map<str, Deliverable>> = .None
     let ext: Option<Map<str, str>> = .None
     let first = true
     while r.next_key(first)? is .Some(key) {
@@ -482,11 +571,11 @@ priv fn decode_project(text: str) -> Project fails { DocError } {
             },
             "timed_shapes" => {
                 if timed_shapes is .Some(_) { fail malformed(.Data, "duplicate field `timed_shapes`") }
-                timed_shapes = .Some(r.read_raw_map()?)
+                timed_shapes = .Some(read_timed_shapes_map(mut r)?)
             },
             "deliverables" => {
                 if deliverables is .Some(_) { fail malformed(.Data, "duplicate field `deliverables`") }
-                deliverables = .Some(r.read_raw_map()?)
+                deliverables = .Some(read_deliverables_map(mut r)?)
             },
             "ext" => {
                 if ext is .Some(_) { fail malformed(.Data, "duplicate field `ext`") }
@@ -555,6 +644,36 @@ priv fn read_audio_tracks_map(mut r: JsonReader) -> Map<str, Vec<AudioTrack>> fa
             list.push(decode_audio_track(mut r)?)
         }
         out.insert(move key, move list)
+    }
+    out
+}
+
+priv fn read_timed_shapes_map(mut r: JsonReader) -> Map<str, Vec<TimedShapeLayer>> fails { DocError } {
+    r.begin_object()?
+    let out: Map<str, Vec<TimedShapeLayer>> = Map.new()
+    let first = true
+    while r.next_key(first)? is .Some(key) {
+        first = false
+        r.begin_array()?
+        let list: Vec<TimedShapeLayer> = []
+        let first_s = true
+        while r.next_elem(first_s)? {
+            first_s = false
+            list.push(decode_timed_shape_layer(mut r)?)
+        }
+        out.insert(move key, move list)
+    }
+    out
+}
+
+priv fn read_deliverables_map(mut r: JsonReader) -> Map<str, Deliverable> fails { DocError } {
+    r.begin_object()?
+    let out: Map<str, Deliverable> = Map.new()
+    let first = true
+    while r.next_key(first)? is .Some(key) {
+        first = false
+        let item = decode_deliverable(mut r)?
+        out.insert(move key, move item)
     }
     out
 }
