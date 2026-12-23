@@ -1,0 +1,747 @@
+/// Pure data model, bounded JSON catalog decoding, BCP-47 localization, key sanitization,
+/// and deterministic state machine for the Skills sidebar panel (U20).
+/// Ported from `crates/zonda-ui/src/skills.rs`.
+namespace zonda_ui.panels.skills
+
+/// Canonical command-registry identifier for reloading discovered Plugins and Markdown Skills.
+pub const PALETTE_CMD_RELOAD_PLUGINS_ID: str = "plugins.reload"
+
+/// Maximum number of discovered Skills retained in a parsed `SkillsCatalog`.
+pub const MAX_CATALOG_SKILLS: u64 = 256
+
+/// Maximum UTF-8 byte length permitted for a canonical Skill identifier.
+pub const MAX_SKILL_ID_LEN: u64 = 128
+
+priv const MAX_RAW_SKILLS_SCAN: u64 = 512
+priv const MAX_SKILL_NAME_BYTES: u64 = 256
+priv const MAX_SKILL_DESCRIPTION_BYTES: u64 = 2048
+priv const MAX_LOCALIZED_VARIANTS_PER_SKILL: u64 = 64
+priv const MAX_LOCALE_TAG_BYTES: u64 = 64
+priv const DEFAULT_SKILL_LOCALE: str = "en"
+
+/// Discovery tier / source provenance reported by `zondad` for a resolved Markdown Skill.
+@derive(Copy, Eq, Hash, Show)
+pub enum SkillProvenance {
+    Builtin
+    Global
+    Project
+}
+
+impl std.Default for SkillProvenance {
+    fn default() -> SkillProvenance { .Builtin }
+}
+
+/// Returns the Fluent `.ftl` key for this provenance tier's display badge.
+pub fn SkillProvenance.badge_key(p: SkillProvenance) -> str {
+    match p {
+        .Builtin => "skills-source-builtin"
+        .Global => "skills-source-global"
+        .Project => "skills-source-project"
+    }
+}
+
+/// Returns the canonical wire tag (`"builtin"`, `"global"`, `"project"`).
+fn SkillProvenance.as_wire_str(p: SkillProvenance) -> str {
+    match p {
+        .Builtin => "builtin"
+        .Global => "global"
+        .Project => "project"
+    }
+}
+
+/// Target persistence scope used when toggling a Skill's enabled/disabled state via `zondad`.
+@derive(Copy, Eq, Hash, Show)
+pub enum SkillToggleScope {
+    /// Persists per-user under `<config_dir>/skills-state.json`.
+    Global
+    /// Persists per-project inside `zonda.json` `ext["zonda.skills"]`.
+    Project
+}
+
+impl std.Default for SkillToggleScope {
+    fn default() -> SkillToggleScope { .Global }
+}
+
+/// Returns the Fluent `.ftl` key for this scope's segmented control label.
+pub fn SkillToggleScope.label_key(s: SkillToggleScope) -> str {
+    match s {
+        .Global => "skills-scope-global"
+        .Project => "skills-scope-project"
+    }
+}
+
+/// Returns the Fluent `.ftl` key for this scope's hover tooltip.
+pub fn SkillToggleScope.tooltip_key(s: SkillToggleScope) -> str {
+    match s {
+        .Global => "skills-scope-global-tooltip"
+        .Project => "skills-scope-project-tooltip"
+    }
+}
+
+/// Returns the wire tag sent in `POST /v1/skills/toggle`.
+pub fn SkillToggleScope.as_wire_str(s: SkillToggleScope) -> str {
+    match s {
+        .Global => "global"
+        .Project => "project"
+    }
+}
+
+/// Localized display metadata for one BCP-47 language variant of a bundled Starter Skill.
+@derive(Eq, Show)
+pub struct SkillLocalizedMeta {
+    pub name: str
+    pub description: Option<str> = .None
+}
+
+/// Compact summary of an enabled Skill, localized for display in chat badges.
+@derive(Eq, Show)
+pub struct ActiveSkillBadge {
+    pub id: str
+    pub name: str
+    pub description: Option<str> = .None
+    pub source: str
+}
+
+/// Read-only UI view model for a discovered Markdown Skill fetched from `zondad`.
+@derive(Eq, Show)
+pub struct SkillItem {
+    pub id: str
+    pub name: str
+    pub description: Option<str> = .None
+    pub source: SkillProvenance = .Builtin
+    pub enabled: bool = true
+    pub disabled_by_global: bool = false
+    pub disabled_by_project: Option<bool> = .None
+    pub localized: Map<str, SkillLocalizedMeta> = Map.new()
+}
+
+/// Resolves the Skill display name for `locale` (exact BCP-47 -> primary subtag -> `"en"` -> base).
+pub fn SkillItem.localized_name(item: SkillItem, locale: str) -> str {
+    if item.resolve_localized_variant(locale) is .Some(variant) {
+        return variant.name.clone()
+    }
+    item.name.clone()
+}
+
+/// Resolves the optional Skill description for `locale` using BCP-47 fallback rules.
+fn SkillItem.localized_description(item: SkillItem, locale: str) -> Option<str> {
+    if item.resolve_localized_variant(locale) is .Some(variant) {
+        return variant.description.clone()
+    }
+    item.description.clone()
+}
+
+/// Converts this Skill into an `ActiveSkillBadge` localized for `locale`.
+pub fn SkillItem.to_active_badge(item: SkillItem, locale: str) -> ActiveSkillBadge {
+    ActiveSkillBadge {
+        id: item.id.clone()
+        name: item.localized_name(locale)
+        description: item.localized_description(locale)
+        source: item.source.as_wire_str()
+    }
+}
+
+priv fn SkillItem.resolve_localized_variant(item: SkillItem, bcp47_tag: str) -> Option<SkillLocalizedMeta> {
+    if item.localized.is_empty() { return .None }
+    let normalized = std.text.ascii_lower_str(bcp47_tag.trim().replace("_", "-"))
+    if normalized != "" {
+        if item.find_localized_exact(normalized) is .Some(exact) {
+            return .Some(exact)
+        }
+        let dash = try normalized.find("-")
+        if dash is .Ok(pos) {
+            let primary = "${normalized[..pos]}"
+            if item.find_localized_exact(primary) is .Some(primary_match) {
+                return .Some(primary_match)
+            }
+        }
+    }
+    item.find_localized_exact(DEFAULT_SKILL_LOCALE)
+}
+
+priv fn SkillItem.find_localized_exact(item: SkillItem, target_lower: str) -> Option<SkillLocalizedMeta> {
+    let keys = item.localized.keys()
+    keys.sort()
+    for tag in keys {
+        if std.text.ascii_lower_str(tag) == target_lower {
+            return item.localized.get_cloned(tag)
+        }
+    }
+    .None
+}
+
+/// Decoded Skills catalog returned by `/v1/skills`, `/v1/skills/reload`, `/v1/skills/toggle`,
+/// `/v1/plugins`, or `/v1/plugins/reload`.
+@derive(Eq, Show)
+pub struct SkillsCatalog {
+    pub skills: Vec<SkillItem> = []
+    pub warning_count: u64 = 0
+}
+
+/// Parses a `zondad` skills or plugins JSON payload into a deterministically ordered,
+/// bounded `SkillsCatalog` without panicking on malformed or hostile entries.
+pub fn SkillsCatalog.from_json_str(raw: str) -> Result<SkillsCatalog, str> {
+    parse_catalog_cursor(std.json.Cursor.new(raw))
+}
+
+/// Returns enabled Skills formatted as localized `ActiveSkillBadge` items for `locale`.
+pub fn SkillsCatalog.active_badges(cat: SkillsCatalog, locale: str) -> Vec<ActiveSkillBadge> {
+    [skill.to_active_badge(locale) for skill in cat.skills if skill.enabled]
+}
+
+priv fn parse_catalog_cursor(root: std.json.Cursor) -> Result<SkillsCatalog, str> {
+    let root_kind = try root.kind()
+    let .Ok(.Object) = root_kind else {
+        return .Err("skills payload must be a JSON object")
+    }
+
+    let warning_count: u64 = 0
+    let skills: Vec<SkillItem> = []
+    let seen_ids: Map<str, bool> = Map.new()
+
+    let cur = root
+    loop {
+        let next = try cur.next_field()
+        let .Ok(opt_f) = next else { return .Err("skills payload must be a JSON object") }
+        let .Some(f) = opt_f else { break }
+        if f.key_eq("warnings") {
+            let wk = try f.value.kind()
+            if wk is .Ok(.Array) {
+                let wcur = f.value
+                loop {
+                    let elem = try wcur.next_elem()
+                    let .Ok(.Some(_)) = elem else { break }
+                    warning_count += 1
+                }
+            }
+        } else if f.key_eq("skills") {
+            let sk = try f.value.kind()
+            if !(sk is .Ok(.Array)) {
+                return .Err("skills field must be a JSON array")
+            }
+            let scur = f.value
+            let scanned: u64 = 0
+            while scanned < MAX_RAW_SKILLS_SCAN {
+                let elem = try scur.next_elem()
+                let .Ok(.Some(entry)) = elem else { break }
+                scanned += 1
+                if skills.len() >= MAX_CATALOG_SKILLS { break }
+                if parse_skill_entry(entry) is .Some(item) && !seen_ids.contains(item.id) {
+                    seen_ids.insert(item.id.clone(), true)
+                    skills.push(move item)
+                }
+            }
+        }
+    }
+
+    sort_skills_by_id(mut skills)
+    .Ok(SkillsCatalog { skills, warning_count })
+}
+
+priv fn sort_skills_by_id(mut skills: Vec<SkillItem>) {
+    let n = skills.len()
+    if n <= 1 { return }
+    // Deterministic insertion sort by skill id (`<= 256` entries).
+    let i: u64 = 1
+    while i < n {
+        let j = i
+        while j > 0 && skills[j].id < skills[j - 1].id {
+            skills.swap(j, j - 1)
+            j -= 1
+        }
+        i += 1
+    }
+}
+
+priv fn parse_skill_entry(entry: std.json.Cursor) -> Option<SkillItem> {
+    let ek = try entry.kind()
+    if !(ek is .Ok(.Object)) { return .None }
+
+    let id: Option<str> = .None
+    let name: Option<str> = .None
+    let description: Option<str> = .None
+    let localized: Map<str, SkillLocalizedMeta> = Map.new()
+    let has_skill_obj = false
+    let source: SkillProvenance = .Builtin
+    let enabled = true
+    let disabled_by_global = false
+    let disabled_by_project: Option<bool> = .None
+
+    let cur = entry
+    loop {
+        let next = try cur.next_field()
+        let .Ok(.Some(f)) = next else { break }
+        if f.key_eq("skill") {
+            let sk = try f.value.kind()
+            if sk is .Ok(.Object) {
+                has_skill_obj = true
+                let sfields = f.value
+                loop {
+                    let snext = try sfields.next_field()
+                    let .Ok(.Some(sf)) = snext else { break }
+                    if sf.key_eq("id") {
+                        if (try sf.value.as_str()) is .Ok(raw_id) { id = .Some(raw_id) }
+                    } else if sf.key_eq("name") {
+                        if (try sf.value.as_str()) is .Ok(raw_name) {
+                            if bounded_text(raw_name, MAX_SKILL_NAME_BYTES) is .Some(clean) && clean.trim() != "" {
+                                name = .Some(clean)
+                            }
+                        }
+                    } else if sf.key_eq("description") {
+                        if (try sf.value.as_str()) is .Ok(raw_desc) {
+                            if bounded_text(raw_desc, MAX_SKILL_DESCRIPTION_BYTES) is .Some(clean) && clean.trim() != "" {
+                                description = .Some(clean)
+                            }
+                        }
+                    } else if sf.key_eq("localized") {
+                        localized = parse_localized_map(sf.value)
+                    }
+                }
+            }
+        } else if f.key_eq("source") {
+            if (try f.value.as_str()) is .Ok(raw_src) {
+                source = parse_provenance(raw_src)
+            }
+        } else if f.key_eq("enabled") {
+            if (try f.value.as_bool()) is .Ok(v) { enabled = v }
+        } else if f.key_eq("disabled_by_global") {
+            if (try f.value.as_bool()) is .Ok(v) { disabled_by_global = v }
+        } else if f.key_eq("disabled_by_project") {
+            if (try f.value.as_bool()) is .Ok(v) { disabled_by_project = .Some(v) }
+        }
+    }
+
+    if !has_skill_obj { return .None }
+    let .Some(skill_id) = id else { return .None }
+    if validate_skill_id(skill_id) is .Err(_) { return .None }
+    let .Some(skill_name) = name else { return .None }
+
+    .Some(SkillItem {
+        id: skill_id
+        name: skill_name
+        description
+        source
+        enabled
+        disabled_by_global
+        disabled_by_project
+        localized
+    })
+}
+
+priv fn parse_localized_map(val: std.json.Cursor) -> Map<str, SkillLocalizedMeta> {
+    let out: Map<str, SkillLocalizedMeta> = Map.new()
+    let lk = try val.kind()
+    if !(lk is .Ok(.Object)) { return out }
+    let cur = val
+    let scanned: u64 = 0
+    loop {
+        if scanned >= MAX_LOCALIZED_VARIANTS_PER_SKILL { break }
+        let next = try cur.next_field()
+        let .Ok(opt_f) = next else { break }
+        let .Some(f) = opt_f else { break }
+        scanned += 1
+        let ok_tag = try f.key_str()
+        if ok_tag is .Ok(tag) && tag != "" && tag.len() <= MAX_LOCALE_TAG_BYTES && !has_nul_or_control(tag) {
+            if parse_localized_entry(f.value) is .Some(meta) {
+                out.insert(tag.clone(), meta.clone())
+            }
+        }
+    }
+    out
+}
+
+priv fn parse_localized_entry(val: std.json.Cursor) -> Option<SkillLocalizedMeta> {
+    let vk = try val.kind()
+    if !(vk is .Ok(.Object)) { return .None }
+    let loc_name: Option<str> = .None
+    let loc_desc: Option<str> = .None
+    let vcur = val
+    loop {
+        let vnext = try vcur.next_field()
+        let .Ok(.Some(vf)) = vnext else { break }
+        if vf.key_eq("name") {
+            if (try vf.value.as_str()) is .Ok(raw_n) {
+                if bounded_text(raw_n, MAX_SKILL_NAME_BYTES) is .Some(clean) && clean.trim() != "" {
+                    loc_name = .Some(clean)
+                }
+            }
+        } else if vf.key_eq("description") {
+            if (try vf.value.as_str()) is .Ok(raw_d) {
+                if bounded_text(raw_d, MAX_SKILL_DESCRIPTION_BYTES) is .Some(clean) && clean.trim() != "" {
+                    loc_desc = .Some(clean)
+                }
+            }
+        }
+    }
+    let .Some(n) = loc_name else { return .None }
+    .Some(SkillLocalizedMeta { name: n.clone(), description: loc_desc.clone() })
+}
+
+priv fn parse_provenance(raw: str) -> SkillProvenance {
+    match raw {
+        "global" => .Global
+        "project" | "project_local" => .Project
+        _ => .Builtin
+    }
+}
+
+priv fn bounded_text(raw: str, max_bytes: u64) -> Option<str> {
+    if raw.len() > max_bytes || has_nul_byte(raw) { return .None }
+    .Some(raw.clone())
+}
+
+priv fn has_nul_byte(s: str) -> bool {
+    for b in std.bytes.of_str(s) {
+        if b == 0u8 { return true }
+    }
+    false
+}
+
+priv fn is_unicode_control(cp: u32) -> bool {
+    cp <= 0x1Fu32 || (cp >= 0x7Fu32 && cp <= 0x9Fu32)
+}
+
+priv fn is_unicode_whitespace(cp: u32) -> bool {
+    if cp == 0x20u32 || (cp >= 0x09u32 && cp <= 0x0Du32) || cp == 0x85u32 || cp == 0xA0u32 { return true }
+    if cp == 0x1680u32 || (cp >= 0x2000u32 && cp <= 0x200Au32) { return true }
+    cp == 0x2028u32 || cp == 0x2029u32 || cp == 0x202Fu32 || cp == 0x205Fu32 || cp == 0x3000u32
+}
+
+priv fn has_nul_or_control(s: str) -> bool {
+    let at: u64 = 0
+    while at < s.len() {
+        let dec = std.text.decode_char(s, at)
+        let cp: u32 = dec.c
+        if cp == 0u32 || is_unicode_control(cp) { return true }
+        at += dec.len
+    }
+    false
+}
+
+/// Validates a Skill identifier before dispatching toggle or lookup requests to `zondad`.
+/// Returns a Fluent `.ftl` error key on rejection so error messages never leak raw English text.
+pub fn validate_skill_id(id: str) -> Result<(), str> {
+    if id == "" || id.len() > MAX_SKILL_ID_LEN {
+        return .Err("skills-err-id-bounds")
+    }
+    if id.contains("..") || id.starts_with(".") || id.ends_with(".") {
+        return .Err("skills-err-id-traversal")
+    }
+    if id.contains("/") || id.contains("\\") {
+        return .Err("skills-err-id-traversal")
+    }
+    let at: u64 = 0
+    while at < id.len() {
+        let dec = std.text.decode_char(id, at)
+        let cp: u32 = dec.c
+        if cp == 0u32 || is_unicode_control(cp) || is_unicode_whitespace(cp) {
+            return .Err("skills-err-id-charset")
+        }
+        at += dec.len
+    }
+    .Ok(())
+}
+
+/// Sanitizes an arbitrary Skill identifier into a stable lowercase element key segment.
+pub fn sanitize_skill_key_segment(raw: str) -> str {
+    let buf: Vec<u8> = []
+    let prev_dot = false
+    let at: u64 = 0
+    while at < raw.len() {
+        let dec = std.text.decode_char(raw, at)
+        let cp: u32 = dec.c
+        let lower = if cp >= 65u32 && cp <= 90u32 { cp + 32u32 } else { cp }
+        let is_ok = (lower >= 97u32 && lower <= 122u32) || (lower >= 48u32 && lower <= 57u32) || lower == 95u32 || lower == 45u32
+        if is_ok {
+            buf.push(lower.to_u8())
+            prev_dot = false
+        } else if lower == 46u32 {
+            if !prev_dot {
+                buf.push(46u8)
+                prev_dot = true
+            }
+        } else {
+            buf.push(45u8)
+            prev_dot = false
+        }
+        at += dec.len
+    }
+    let full = std.text.from_utf8_lossy(buf)
+    let start: u64 = 0
+    let end = full.len()
+    while start < end && full.byte(start) == '.' { start += 1 }
+    while end > start && full.byte(end - 1) == '.' { end -= 1 }
+    if start >= end { "skill" } else { "${full[start..end]}" }
+}
+
+/// Returns the deterministic element key for a Skill card container.
+fn skill_item_element_key(skill_id: str) -> str {
+    "skill-item-${sanitize_skill_key_segment(skill_id)}"
+}
+
+/// Returns the deterministic element key for a Skill enable/disable toggle control.
+fn skill_toggle_element_key(skill_id: str) -> str {
+    "skill-toggle-${sanitize_skill_key_segment(skill_id)}"
+}
+
+/// Returns the deterministic element key for a Skill provenance badge.
+fn skill_source_badge_element_key(skill_id: str) -> str {
+    "skill-source-${sanitize_skill_key_segment(skill_id)}"
+}
+
+/// Allocates deterministic, collision-free element key segments for a slice of Skill IDs.
+pub fn allocate_unique_skill_key_segments(skill_ids: [str]) -> Vec<str> {
+    let seen: Map<str, bool> = Map.new()
+    let out: Vec<str> = []
+    for raw in skill_ids {
+        let base = sanitize_skill_key_segment(raw)
+        if !seen.contains(base) {
+            seen.insert(base.clone(), true)
+            out.push(base)
+            continue
+        }
+        let suffix: u64 = 2
+        loop {
+            let candidate = "$base-$suffix"
+            if !seen.contains(candidate) {
+                seen.insert(candidate.clone(), true)
+                out.push(candidate)
+                break
+            }
+            suffix = zonda.client.saturating_add_u64(suffix, 1)
+        }
+    }
+    out
+}
+
+/// Maps known internal Skills error keys and sentinels into localized Fluent messages.
+pub fn localize_skill_error_reason(catalog: zonda.i18n.Catalog, reason: str) -> str {
+    let trimmed = reason.trim()
+    let prefix = "mirror diff apply failed:"
+    let stripped = if trimmed.starts_with(prefix) { trimmed[prefix.len()..].trim() } else { trimmed }
+    let key: Option<str> = match stripped {
+        "skills-err-id-bounds" => .Some("skills-err-id-bounds")
+        "skills-err-id-traversal" => .Some("skills-err-id-traversal")
+        "skills-err-id-charset" => .Some("skills-err-id-charset")
+        "skills-err-no-active-project" | "project skill toggle scope requires `project_dir`" | "no active project" | "no active project mirror" => .Some("skills-err-no-active-project")
+        "skills-err-disconnected" => .Some("skills-err-disconnected")
+        _ => .None
+    }
+    match key {
+        .Some(ftl_key) => catalog.format_key(ftl_key, zonda.i18n.Args.new())
+        .None => reason.clone()
+    }
+}
+
+/// Pure, deterministic state machine for the Left Sidebar Skills panel.
+/// Tracks discovered Skills, provenance, persistence toggle scope, in-flight concurrency guards,
+/// and monotonic generation / project-directory staleness guards across async daemon responses.
+@derive(Eq, Show)
+pub struct SkillsPanelState {
+    pub skills: Vec<SkillItem> = []
+    pub warning_count: u64 = 0
+    pub active_project_dir: Option<str> = .None
+    pub toggle_scope: SkillToggleScope = .Global
+    pub generation: u64 = 0
+    pub min_valid_generation: u64 = 0
+    pub last_applied_generation: u64 = 0
+    pub reload_gen: Option<u64> = .None
+    pub pending_toggles: Map<str, u64> = Map.new()
+    pub status_notice: Option<str> = .None
+    pub error_message: Option<str> = .None
+}
+
+fn SkillsPanelState.new() -> SkillsPanelState { SkillsPanelState {} }
+
+/// Updates the requested toggle persistence scope, clamping `Project` back to `Global` when
+/// no Project is active.
+pub fn SkillsPanelState.set_toggle_scope(mut s: SkillsPanelState, scope: SkillToggleScope, has_active_project: bool) {
+    s.toggle_scope = if has_active_project { scope } else { .Global }
+}
+
+/// Resolves the effective persistence scope for toggling `skill_id`.
+/// Uses `Global` when no Project is active; uses `Project` when the user selected `Project`
+/// scope OR when the Skill already carries a per-project override (`disabled_by_project`).
+pub fn SkillsPanelState.effective_toggle_scope(s: SkillsPanelState, skill_id: str, has_active_project: bool) -> SkillToggleScope {
+    if !has_active_project { return .Global }
+    if s.toggle_scope == .Project { return .Project }
+    for item in s.skills {
+        if item.id == skill_id {
+            return if item.disabled_by_project is .Some(_) { .Project } else { .Global }
+        }
+    }
+    .Global
+}
+
+pub fn SkillsPanelState.is_reload_in_flight(s: SkillsPanelState) -> bool { s.reload_gen is .Some(_) }
+
+pub fn SkillsPanelState.is_toggle_pending(s: SkillsPanelState, skill_id: str) -> bool {
+    s.pending_toggles.contains(skill_id)
+}
+
+pub fn SkillsPanelState.has_pending_toggles(s: SkillsPanelState) -> bool { !s.pending_toggles.is_empty() }
+
+pub fn SkillsPanelState.set_status_notice(mut s: SkillsPanelState, notice: Option<str>) {
+    if notice is .Some(_) { s.error_message = .None }
+    s.status_notice = notice.clone()
+}
+
+pub fn SkillsPanelState.set_error_message(mut s: SkillsPanelState, error: Option<str>) {
+    if error is .Some(_) { s.status_notice = .None }
+    s.error_message = error.clone()
+}
+
+/// Starts an exclusive manual Reload operation, returning its monotonic request generation or
+/// `.None` if a reload is already in flight.
+pub fn SkillsPanelState.begin_reload(mut s: SkillsPanelState) -> Option<u64> {
+    if s.reload_gen is .Some(_) { return .None }
+    s.generation = zonda.client.saturating_add_u64(s.generation, 1)
+    s.reload_gen = .Some(s.generation)
+    s.error_message = .None
+    s.status_notice = .None
+    .Some(s.generation)
+}
+
+/// Starts an exclusive toggle operation for `skill_id`, returning its monotonic request
+/// generation or `.None` if a reload or a toggle for `skill_id` is already in flight.
+pub fn SkillsPanelState.begin_toggle(mut s: SkillsPanelState, skill_id: str) -> Option<u64> {
+    if s.reload_gen is .Some(_) || s.pending_toggles.contains(skill_id) { return .None }
+    s.generation = zonda.client.saturating_add_u64(s.generation, 1)
+    s.pending_toggles.insert(skill_id.clone(), s.generation)
+    s.error_message = .None
+    .Some(s.generation)
+}
+
+/// Applies a refreshed `SkillsCatalog` when `project_dir` and `request_gen` match current
+/// active state; silently drops stale cross-project or superseded responses.
+pub fn SkillsPanelState.apply_catalog(mut s: SkillsPanelState, project_dir: Option<str>, request_gen: Option<u64>, catalog: SkillsCatalog) -> bool {
+    if project_dir != s.active_project_dir { return false }
+    if request_gen is .Some(req_gen) {
+        if req_gen < s.min_valid_generation || req_gen < s.last_applied_generation { return false }
+        if s.reload_gen is .Some(active_reload) && req_gen < active_reload { return false }
+        if req_gen > s.last_applied_generation { s.last_applied_generation = req_gen }
+        if s.reload_gen == .Some(req_gen) { s.reload_gen = .None }
+    }
+    s.skills = catalog.skills.clone()
+    s.warning_count = catalog.warning_count
+    s.error_message = .None
+    true
+}
+
+/// Completes an in-flight reload when reload finishes for the active Project, clearing `reload_gen`
+/// even when `catalog` is `.None` and applying the refreshed catalog when present.
+pub fn SkillsPanelState.finish_reload_catalog(mut s: SkillsPanelState, project_dir: Option<str>, catalog: Option<SkillsCatalog>) -> bool {
+    if project_dir != s.active_project_dir { return false }
+    if s.reload_gen is .Some(active_reload) {
+        s.reload_gen = .None
+        if active_reload > s.last_applied_generation { s.last_applied_generation = active_reload }
+    }
+    if catalog is .Some(cat) {
+        s.skills = cat.skills.clone()
+        s.warning_count = cat.warning_count
+        s.error_message = .None
+    }
+    true
+}
+
+/// Applies the persisted result of a Skill toggle when `project_dir` and `request_gen` match
+/// the active in-flight toggle; drops stale cross-project or superseded responses.
+pub fn SkillsPanelState.apply_toggle_result(mut s: SkillsPanelState, project_dir: Option<str>, request_gen: u64, skill_id: str, catalog: SkillsCatalog) -> bool {
+    if project_dir != s.active_project_dir { return false }
+    if request_gen < s.min_valid_generation { return false }
+    if s.pending_toggles.get_cloned(skill_id) != .Some(request_gen) { return false }
+    let _ = s.pending_toggles.remove(skill_id)
+    if request_gen > s.last_applied_generation { s.last_applied_generation = request_gen }
+    s.skills = catalog.skills.clone()
+    s.warning_count = catalog.warning_count
+    s.error_message = .None
+    true
+}
+
+/// Clears in-flight reload state and sets a localized error banner if a reload was pending.
+pub fn SkillsPanelState.fail_reload(mut s: SkillsPanelState, error: str) {
+    if s.reload_gen is .Some(_) {
+        s.reload_gen = .None
+        s.set_error_message(.Some(error.clone()))
+    }
+}
+
+/// Clears a specific in-flight reload if it matches `request_gen` (for `.Refused`).
+pub fn SkillsPanelState.cancel_reload(mut s: SkillsPanelState, request_gen: u64) {
+    if s.reload_gen == .Some(request_gen) { s.reload_gen = .None }
+}
+
+/// Clears a specific in-flight toggle if it matches `(skill_id, request_gen)` (for `.Refused` or per-request failure).
+pub fn SkillsPanelState.fail_toggle(mut s: SkillsPanelState, skill_id: str, request_gen: u64, error: str) {
+    if s.pending_toggles.get_cloned(skill_id) == .Some(request_gen) {
+        let _ = s.pending_toggles.remove(skill_id)
+        s.set_error_message(.Some(error.clone()))
+    }
+}
+
+/// Clears a specific in-flight toggle without setting a panel error banner (e.g. when refused on project switch).
+pub fn SkillsPanelState.cancel_toggle(mut s: SkillsPanelState, skill_id: str, request_gen: u64) {
+    if s.pending_toggles.get_cloned(skill_id) == .Some(request_gen) {
+        let _ = s.pending_toggles.remove(skill_id)
+    }
+}
+
+/// Clears only the oldest (lowest-generation) in-flight toggle guard on a FIFO daemon toggle
+/// error so concurrent toggles for other Skills can still apply cleanly.
+fn SkillsPanelState.fail_oldest_pending_toggle(mut s: SkillsPanelState, error: str) {
+    let oldest_id: Option<str> = .None
+    let oldest_gen: u64 = 0
+    let keys = s.pending_toggles.keys()
+    keys.sort()
+    for skill_id in keys {
+        if s.pending_toggles.get_cloned(skill_id) is .Some(g) {
+            if oldest_id is .None || g < oldest_gen {
+                oldest_id = .Some(skill_id.clone())
+                oldest_gen = g
+            }
+        }
+    }
+    if oldest_id is .Some(skill_id) {
+        let _ = s.pending_toggles.remove(skill_id)
+        s.set_error_message(.Some(error.clone()))
+    }
+}
+
+/// Clears all in-flight toggle guards and sets a localized error banner if any toggle was pending.
+pub fn SkillsPanelState.fail_pending_toggles(mut s: SkillsPanelState, error: str) {
+    if !s.pending_toggles.is_empty() {
+        s.pending_toggles.clear()
+        s.set_error_message(.Some(error.clone()))
+    }
+}
+
+/// Clears skills, transient notices/errors, and in-flight flags on Project switch, advancing
+/// `generation` so any prior-project async responses are rejected.
+pub fn SkillsPanelState.reset_for_project_switch(mut s: SkillsPanelState, next_project_dir: Option<str>) {
+    s.generation = zonda.client.saturating_add_u64(s.generation, 1)
+    s.min_valid_generation = s.generation
+    s.last_applied_generation = s.generation
+    s.active_project_dir = next_project_dir.clone()
+    if s.active_project_dir is .None {
+        s.toggle_scope = .Global
+    }
+    s.skills.clear()
+    s.warning_count = 0
+    s.reload_gen = .None
+    s.pending_toggles.clear()
+    s.status_notice = .None
+    s.error_message = .None
+}
+
+/// Clears skills and transient in-flight state on daemon disconnect, advancing `generation`.
+pub fn SkillsPanelState.reset_for_disconnect(mut s: SkillsPanelState) {
+    s.generation = zonda.client.saturating_add_u64(s.generation, 1)
+    s.min_valid_generation = s.generation
+    s.last_applied_generation = s.generation
+    s.skills.clear()
+    s.warning_count = 0
+    s.reload_gen = .None
+    s.pending_toggles.clear()
+    s.status_notice = .None
+    s.error_message = .None
+}

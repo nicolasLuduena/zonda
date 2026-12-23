@@ -1,0 +1,922 @@
+/// Translated tests for U20 Skills sidebar panel:
+/// - Unit tests from `crates/zonda-ui/src/skills.rs` (`mod tests`)
+/// - Acceptance tests from `crates/zonda-ui/tests/acceptance_skills_sidebar.rs`
+///   (catalog/state machine, en/es Fluent localization, offline Stage UI/event wiring,
+///   live `zondad` `/v1/skills*` endpoints, and headless `probe` UI provenance/toggle/reload).
+namespace zonda_ui.panels.skills
+
+priv fn make_sample_skill(id: str, name: str, source: SkillProvenance, enabled: bool) -> SkillItem {
+    SkillItem {
+        id: id.clone()
+        name: name.clone()
+        description: .Some("Description for $name")
+        source
+        enabled
+        disabled_by_global: !enabled
+        disabled_by_project: .None
+        localized: Map.new()
+    }
+}
+
+priv fn find_skill(skills: [SkillItem], id: str) -> Option<SkillItem> {
+    for s in skills {
+        if s.id == id { return .Some(s.clone()) }
+    }
+    .None
+}
+
+priv fn has_bidi_isolate(s: str) -> bool {
+    s.contains("\u{2068}") || s.contains("\u{2069}")
+}
+
+// ---------------------------------------------------------------------------
+// 1. Unit tests from `crates/zonda-ui/src/skills.rs`
+// ---------------------------------------------------------------------------
+
+test "allocate_unique_segments_avoids_suffix_cascade_collisions" {
+    let segs = allocate_unique_skill_key_segments(["a:1", "a-1", "a-1-2", "a/1"])
+    assert segs.len() == 4
+    let unique: Map<str, bool> = Map.new()
+    for s in segs { unique.insert(s.clone(), true) }
+    assert unique.len() == 4
+    assert segs[0] == "a-1"
+    assert segs[1] == "a-1-2"
+    assert segs[2] == "a-1-2-2"
+    assert segs[3] == "a-1-3"
+}
+
+test "effective_toggle_scope_prefers_project_when_project_override_exists" {
+    let state = SkillsPanelState.new()
+    let proj: Option<str> = .Some("/tmp/zonda/proj")
+    state.reset_for_project_switch(proj)
+    let cat = SkillsCatalog {
+        skills: [
+            SkillItem {
+                id: "hook-writer", name: "Hook Writer", source: .Builtin
+                enabled: false, disabled_by_global: false, disabled_by_project: .Some(true)
+            }
+            SkillItem {
+                id: "repurposer", name: "Repurposer", source: .Global
+                enabled: true, disabled_by_global: false, disabled_by_project: .None
+            }
+        ]
+        warning_count: 0
+    }
+    assert state.apply_catalog(proj, .None, cat)
+    assert state.toggle_scope == .Global
+    assert state.effective_toggle_scope("hook-writer", true) == .Project
+    assert state.effective_toggle_scope("repurposer", true) == .Global
+    assert state.effective_toggle_scope("hook-writer", false) == .Global
+}
+
+test "concurrent_toggles_on_distinct_skills_complete_independently" {
+    let state = SkillsPanelState.new()
+    let proj: Option<str> = .Some("/tmp/zonda/proj")
+    state.reset_for_project_switch(proj)
+    let .Some(g1) = state.begin_toggle("hook-writer") else { assert false; return }
+    let .Some(g2) = state.begin_toggle("repurposer") else { assert false; return }
+    assert state.is_toggle_pending("hook-writer")
+    assert state.is_toggle_pending("repurposer")
+    assert state.begin_toggle("hook-writer") is .None
+
+    let empty = SkillsCatalog {}
+    assert state.apply_toggle_result(proj, g1, "hook-writer", empty)
+    assert !state.is_toggle_pending("hook-writer")
+    assert state.is_toggle_pending("repurposer")
+
+    // Replaying g1 must be rejected now that it completed.
+    assert !state.apply_toggle_result(proj, g1, "hook-writer", empty)
+
+    assert state.apply_toggle_result(proj, g2, "repurposer", empty)
+    assert !state.is_toggle_pending("repurposer")
+}
+
+test "validate_skill_id_and_catalog_accept_utf8_and_namespaced_ids_and_reject_invalid" {
+    for valid in ["campaña-q4", "guión-reels", "team:qa", "org:brand.v2"] {
+        assert validate_skill_id(valid) is .Ok(_)
+    }
+
+    let over_limit = "a".repeat(MAX_SKILL_ID_LEN + 1)
+    for invalid in [
+        "", over_limit, "../escape", "bad..id", ".hidden", "trailing."
+        "a/b", "a\\b", "bad id", "bad\tid", "bad\nid", "bad\0id"
+    ] {
+        assert validate_skill_id(invalid) is .Err(_)
+    }
+
+    let payload = """
+        {
+          "skills": [
+            { "skill": { "id": "campaña-q4", "name": "Campaña Q4" }, "source": "project", "enabled": true },
+            { "skill": { "id": "team:qa", "name": "Team QA" }, "source": "global", "enabled": true },
+            { "skill": { "id": "../escape", "name": "Invalid" }, "source": "project", "enabled": true }
+          ],
+          "warnings": []
+        }
+        """
+    let .Ok(catalog) = SkillsCatalog.from_json_str(payload) else { assert false; return }
+    let ids = [s.id.clone() for s in catalog.skills]
+    assert ids == ["campaña-q4", "team:qa"]
+}
+
+test "fail_oldest_pending_toggle_preserves_later_concurrent_toggle_result" {
+    let state = SkillsPanelState.new()
+    let proj: Option<str> = .Some("/tmp/zonda/proj")
+    state.reset_for_project_switch(proj)
+
+    let .Some(g1) = state.begin_toggle("skill-a") else { assert false; return }
+    let .Some(g2) = state.begin_toggle("skill-b") else { assert false; return }
+    assert g2 > g1
+
+    state.fail_oldest_pending_toggle("toggle A failed")
+    assert !state.is_toggle_pending("skill-a")
+    assert state.is_toggle_pending("skill-b")
+    assert state.error_message == .Some("toggle A failed")
+
+    let updated = SkillsCatalog {
+        skills: [
+            SkillItem {
+                id: "skill-b", name: "Skill B", source: .Builtin
+                enabled: false, disabled_by_global: true, disabled_by_project: .None
+            }
+        ]
+        warning_count: 0
+    }
+    assert state.apply_toggle_result(proj, g2, "skill-b", updated)
+    assert !state.is_toggle_pending("skill-b")
+    assert state.skills.len() == 1 && !state.skills[0].enabled
+    assert state.error_message is .None
+}
+
+test "unsolicited_catalog_push_preserves_in_flight_reload_until_finish_or_error" {
+    let state = SkillsPanelState.new()
+    let proj: Option<str> = .Some("/tmp/zonda/proj")
+    let other: Option<str> = .Some("/tmp/zonda/other")
+    state.reset_for_project_switch(proj)
+
+    let .Some(reload_gen) = state.begin_reload() else { assert false; return }
+    assert state.is_reload_in_flight()
+
+    let unsolicited = SkillsCatalog {
+        skills: [make_sample_skill("hook-writer", "Hook Writer", .Builtin, true)]
+        warning_count: 0
+    }
+    assert state.apply_catalog(proj, .None, unsolicited)
+    assert state.is_reload_in_flight()
+    assert state.begin_reload() is .None
+
+    assert !state.finish_reload_catalog(other, .None)
+    assert state.is_reload_in_flight()
+
+    assert state.finish_reload_catalog(proj, .None)
+    assert !state.is_reload_in_flight()
+
+    let .Some(reload_gen2) = state.begin_reload() else { assert false; return }
+    assert reload_gen2 > reload_gen
+    assert state.apply_catalog(proj, .Some(reload_gen2), SkillsCatalog {})
+    assert !state.is_reload_in_flight()
+
+    assert state.begin_reload() is .Some(_)
+    state.fail_reload("reload failed")
+    assert !state.is_reload_in_flight()
+    assert state.error_message == .Some("reload failed")
+}
+
+// ---------------------------------------------------------------------------
+// 2. Acceptance tests from `crates/zonda-ui/tests/acceptance_skills_sidebar.rs`
+// ---------------------------------------------------------------------------
+
+test "skills_module_catalog_parsing_localization_validation_and_state_machine" {
+    assert PALETTE_CMD_RELOAD_PLUGINS_ID == "plugins.reload"
+    assert MAX_CATALOG_SKILLS == 256
+    assert MAX_SKILL_ID_LEN == 128
+
+    // 1. Provenance & scope Fluent key mappings.
+    assert SkillProvenance.Builtin.badge_key() == "skills-source-builtin"
+    assert SkillProvenance.Global.badge_key() == "skills-source-global"
+    assert SkillProvenance.Project.badge_key() == "skills-source-project"
+
+    let default_scope: SkillToggleScope = std.Default.default()
+    assert default_scope == .Global
+    assert SkillToggleScope.Global.label_key() == "skills-scope-global"
+    assert SkillToggleScope.Project.label_key() == "skills-scope-project"
+
+    // 2. Deterministic element keys, collision-free segments, and skill ID validation.
+    assert sanitize_skill_key_segment("hook-writer") == "hook-writer"
+    assert skill_item_element_key("hook-writer") == "skill-item-hook-writer"
+    assert skill_toggle_element_key("hook-writer") == "skill-toggle-hook-writer"
+    assert skill_source_badge_element_key("hook-writer") == "skill-source-hook-writer"
+
+    let sanitized_unsafe = sanitize_skill_key_segment("pack:my/skill name")
+    assert sanitized_unsafe != "" && !sanitized_unsafe.contains(":") && !sanitized_unsafe.contains("/") && !sanitized_unsafe.contains(" ")
+
+    assert allocate_unique_skill_key_segments(["hook-writer", "repurposer"]) == ["hook-writer", "repurposer"]
+
+    let colliding = allocate_unique_skill_key_segments(["team:qa", "team/qa", "team qa"])
+    assert colliding.len() == 3
+    let unique_set: Map<str, bool> = Map.new()
+    for seg in colliding { unique_set.insert(seg.clone(), true) }
+    assert unique_set.len() == 3
+
+    let max_len_id = "a".repeat(MAX_SKILL_ID_LEN)
+    let over_len_id = "a".repeat(MAX_SKILL_ID_LEN + 1)
+    for valid in ["hook-writer", "repurposer", "ad-variant-matrix", "visual-brand-qa", "launch-checklist", max_len_id] {
+        assert validate_skill_id(valid) is .Ok(_)
+    }
+    for invalid in ["", "   ", "../escape", "a/b", "a\\b", "bad..id", ".hidden", "trailing.", "bad id", "bad\0id", "bad\nid", over_len_id] {
+        assert validate_skill_id(invalid) is .Err(_)
+    }
+
+    // 3. BCP-47 localization resolution on SkillItem (exact -> primary subtag -> fallback).
+    let localized: Map<str, SkillLocalizedMeta> = Map.new()
+    localized.insert("en", SkillLocalizedMeta { name: "Hook Writer", description: .Some("Crafts scroll-stopping hooks.") })
+    localized.insert("es", SkillLocalizedMeta { name: "Redactor de Ganchos", description: .Some("Crea ganchos de apertura.") })
+    let bilingual = SkillItem {
+        id: "hook-writer", name: "Hook Writer", description: .Some("Crafts scroll-stopping hooks.")
+        source: .Builtin, enabled: true, localized
+    }
+    assert bilingual.localized_name("en") == "Hook Writer"
+    assert bilingual.localized_name("es") == "Redactor de Ganchos"
+    assert bilingual.localized_name("es-AR") == "Redactor de Ganchos"
+    assert bilingual.localized_name("fr") == "Hook Writer"
+    assert bilingual.localized_description("es") == .Some("Crea ganchos de apertura.")
+    assert bilingual.localized_description("es-MX") == .Some("Crea ganchos de apertura.")
+    assert bilingual.localized_description("en") == .Some("Crafts scroll-stopping hooks.")
+
+    let single_file_override = make_sample_skill("repurposer", "Global Repurposer Studio", .Global, true)
+    assert single_file_override.localized_name("es") == "Global Repurposer Studio"
+
+    // 4. SkillsCatalog.from_json_str parsing, active_badges, and adversarial resilience.
+    let sample_json = """
+        {
+          "skills": [
+            {
+              "skill": {
+                "id": "visual-brand-qa",
+                "name": "Project Visual QA Override",
+                "description": "Project checklist",
+                "body": "Audit frames.",
+                "raw_markdown": "# Audit"
+              },
+              "source": "project",
+              "enabled": true,
+              "disabled_by_global": false,
+              "disabled_by_project": null
+            },
+            {
+              "skill": {
+                "id": "hook-writer",
+                "name": "Hook Writer",
+                "description": "English desc",
+                "body": "Write hooks.",
+                "raw_markdown": "# Hook",
+                "localized": {
+                  "en": { "name": "Hook Writer", "description": "English desc" },
+                  "es": { "name": "Redactor de Ganchos", "description": "Descripcion en espanol" }
+                }
+              },
+              "source": "builtin",
+              "enabled": true,
+              "disabled_by_global": false,
+              "disabled_by_project": null
+            },
+            {
+              "skill": {
+                "id": "repurposer",
+                "name": "Global Repurposer",
+                "description": "Global workflow"
+              },
+              "source": "global",
+              "enabled": false,
+              "disabled_by_global": true,
+              "disabled_by_project": null
+            },
+            {
+              "skill": { "id": "../escape", "name": "Malicious" },
+              "source": "project",
+              "enabled": true
+            }
+          ],
+          "warnings": [
+            { "source": "project_local", "path": "bad.md", "code": "invalid_skill", "message": "rejected" }
+          ]
+        }
+        """
+    let .Ok(catalog) = SkillsCatalog.from_json_str(sample_json) else { assert false; return }
+    assert catalog.warning_count == 1
+    assert catalog.skills.len() == 3
+
+    let .Some(hw) = find_skill(catalog.skills, "hook-writer") else { assert false; return }
+    assert hw.source == .Builtin && hw.enabled && hw.localized_name("es") == "Redactor de Ganchos"
+
+    let .Some(rep) = find_skill(catalog.skills, "repurposer") else { assert false; return }
+    assert rep.source == .Global && !rep.enabled && rep.disabled_by_global
+
+    let .Some(qa) = find_skill(catalog.skills, "visual-brand-qa") else { assert false; return }
+    assert qa.source == .Project && qa.enabled
+
+    let es_badges = catalog.active_badges("es")
+    assert es_badges.len() == 2
+    assert es_badges.any(|b| b.id == "hook-writer" && b.name == "Redactor de Ganchos")
+    assert es_badges.any(|b| b.id == "visual-brand-qa" && b.name == "Project Visual QA Override")
+    assert !es_badges.any(|b| b.id == "repurposer")
+
+    // Adversarial non-object root / non-array skills rejected without panic.
+    assert SkillsCatalog.from_json_str("\"not-an-object\"") is .Err(_)
+    assert SkillsCatalog.from_json_str("null") is .Err(_)
+    assert SkillsCatalog.from_json_str("{\"skills\": \"bad\"}") is .Err(_)
+
+    // Oversized catalog bounded to MAX_CATALOG_SKILLS.
+    let entries: Vec<str> = []
+    for i in 0u64..(MAX_CATALOG_SKILLS + 24) {
+        entries.push("{\"skill\":{\"id\":\"skill-$i\",\"name\":\"Skill $i\"},\"source\":\"project\",\"enabled\":true}")
+    }
+    let big_json = "{\"skills\":[${std.text.join(entries, ",")}],\"warnings\":[]}"
+    let .Ok(bounded) = SkillsCatalog.from_json_str(big_json) else { assert false; return }
+    assert bounded.skills.len() == MAX_CATALOG_SKILLS
+
+    // 5. SkillsPanelState generation guards, scope fallback, and project-switch isolation.
+    let state = SkillsPanelState.new()
+    assert state.skills.is_empty() && state.warning_count == 0 && state.toggle_scope == .Global
+    assert !state.is_reload_in_flight() && !state.is_toggle_pending("hook-writer")
+    assert state.generation == 0 && state.active_project_dir is .None
+    assert state.status_notice is .None && state.error_message is .None
+
+    state.set_toggle_scope(.Project, false)
+    assert state.toggle_scope == .Global
+    assert state.effective_toggle_scope("hook-writer", false) == .Global
+
+    let proj_a: Option<str> = .Some("/tmp/zonda/project-a")
+    let proj_b: Option<str> = .Some("/tmp/zonda/project-b")
+    state.reset_for_project_switch(proj_a)
+    assert state.active_project_dir == proj_a
+
+    state.set_toggle_scope(.Project, true)
+    assert state.toggle_scope == .Project
+    assert state.effective_toggle_scope("hook-writer", true) == .Project
+    assert state.effective_toggle_scope("hook-writer", false) == .Global
+    state.set_toggle_scope(.Global, true)
+    assert state.toggle_scope == .Global
+
+    let .Some(gen1) = state.begin_reload() else { assert false; return }
+    assert state.is_reload_in_flight()
+    assert state.begin_reload() is .None
+
+    assert !state.apply_catalog(proj_b, .Some(gen1), catalog)
+    assert state.is_reload_in_flight()
+
+    assert state.apply_catalog(proj_a, .Some(gen1), catalog)
+    assert !state.is_reload_in_flight() && state.skills.len() == 3 && state.warning_count == 1
+
+    let .Some(gen2) = state.begin_reload() else { assert false; return }
+    assert gen2 > gen1
+    let empty_cat = SkillsCatalog {}
+    assert !state.apply_catalog(proj_a, .Some(gen1), empty_cat)
+    assert state.apply_catalog(proj_a, .Some(gen2), catalog)
+
+    let .Some(t_gen1) = state.begin_toggle("hook-writer") else { assert false; return }
+    assert state.is_toggle_pending("hook-writer")
+    assert state.begin_toggle("hook-writer") is .None
+    assert !state.apply_toggle_result(proj_b, t_gen1, "hook-writer", empty_cat)
+
+    let toggled_cat = SkillsCatalog {
+        skills: [make_sample_skill("hook-writer", "Hook Writer", .Builtin, false)]
+        warning_count: 0
+    }
+    assert state.apply_toggle_result(proj_a, t_gen1, "hook-writer", toggled_cat)
+    assert !state.is_toggle_pending("hook-writer")
+    assert state.skills.len() == 1 && !state.skills[0].enabled
+
+    let .Some(t_gen_old) = state.begin_toggle("hook-writer") else { assert false; return }
+    state.reset_for_project_switch(proj_b)
+    assert state.active_project_dir == proj_b
+    assert state.skills.is_empty() && !state.is_toggle_pending("hook-writer")
+    assert !state.apply_toggle_result(proj_a, t_gen_old, "hook-writer", catalog)
+
+    assert state.apply_catalog(proj_b, .None, catalog)
+    assert state.skills.len() == 3
+
+    assert state.begin_reload() is .Some(_)
+    state.reset_for_disconnect()
+    assert !state.is_reload_in_flight() && !state.is_toggle_pending("hook-writer")
+}
+
+test "fluent_i18n_localizes_skills_and_plugins_reload_in_en_and_es" {
+    let catalog = zonda.i18n.bundled()?
+    let none = zonda.i18n.Args.new()
+
+    // 1. Exact provenance badge translations required in en & es.
+    assert catalog.lookup_for("en", "skills-source-builtin", none) == "Built-in"
+    assert catalog.lookup_for("en", "skills-source-global", none) == "Global"
+    assert catalog.lookup_for("en", "skills-source-project", none) == "Project override"
+    assert catalog.lookup_for("es", "skills-source-builtin", none) == "Integrada"
+    assert catalog.lookup_for("es", "skills-source-global", none) == "Global"
+    assert catalog.lookup_for("es", "skills-source-project", none) == "Override de proyecto"
+
+    // 2. Lockstep parity across all 28 U3e Fluent keys in en & es (no missing keys, no bidi isolates).
+    for key in [
+        "cmd-category-plugins", "cmd-plugins-reload-title", "skills-panel-heading"
+        "skills-reload-btn", "skills-reloading-btn", "skills-reload-tooltip"
+        "skills-scope-project", "skills-scope-global-tooltip", "skills-scope-project-tooltip"
+        "skills-source-builtin", "skills-source-project"
+        "skills-toggle-enabled", "skills-toggle-disabled", "skills-toggle-pending"
+        "skills-empty", "skills-err-id-bounds", "skills-err-id-traversal"
+        "skills-err-id-charset", "skills-err-no-active-project", "skills-err-disconnected"
+    ] {
+        let en = catalog.lookup_for("en", key, none)
+        let es = catalog.lookup_for("es", key, none)
+        assert en != key && es != key
+        assert !has_bidi_isolate(en) && !has_bidi_isolate(es)
+        assert en != es
+    }
+
+    for cognate in ["skills-scope-global", "skills-source-global"] {
+        let en = catalog.lookup_for("en", cognate, none)
+        let es = catalog.lookup_for("es", cognate, none)
+        assert en != cognate && es != cognate
+        assert !has_bidi_isolate(en) && !has_bidi_isolate(es)
+    }
+
+    let name_args = zonda.i18n.Args.new()
+    name_args.text("name", "Hook Writer")
+    for key in ["skills-toggle-disable-tooltip", "skills-toggle-enable-tooltip"] {
+        let en = catalog.lookup_for("en", key, name_args)
+        let es = catalog.lookup_for("es", key, name_args)
+        assert en != key && es != key && en != es
+        assert !has_bidi_isolate(en) && !has_bidi_isolate(es)
+    }
+
+    let count_args = zonda.i18n.Args.new()
+    count_args.number("count", 3)
+    for key in ["skills-reloaded-notice", "skills-warnings-count"] {
+        let en = catalog.lookup_for("en", key, count_args)
+        let es = catalog.lookup_for("es", key, count_args)
+        assert en != key && es != key && en != es
+        assert !has_bidi_isolate(en) && !has_bidi_isolate(es)
+    }
+    assert catalog.lookup_for("en", "skills-warnings-count", count_args).contains("3")
+    assert catalog.lookup_for("es", "skills-warnings-count", count_args).contains("3")
+
+    let reason_args = zonda.i18n.Args.new()
+    reason_args.text("reason", "loopback offline")
+    for key in ["skills-fetch-failed", "skills-toggle-failed"] {
+        let en = catalog.lookup_for("en", key, reason_args)
+        let es = catalog.lookup_for("es", key, reason_args)
+        assert en != key && es != key && en != es
+        assert en.contains("loopback offline") && es.contains("loopback offline")
+        assert !has_bidi_isolate(en) && !has_bidi_isolate(es)
+    }
+
+    // Error sentinel localization helper.
+    assert localize_skill_error_reason(catalog, "mirror diff apply failed: no active project") == catalog.lookup_for("en", "skills-err-no-active-project", none)
+    assert localize_skill_error_reason(catalog, "skills-err-disconnected") == catalog.lookup_for("en", "skills-err-disconnected", none)
+    assert localize_skill_error_reason(catalog, "custom error") == "custom error"
+}
+
+// ---------------------------------------------------------------------------
+// 3. Offline panel state, event dispatch, and view rendering tests (`probe.Stage`)
+// ---------------------------------------------------------------------------
+
+test "skills_panel_view_empty_banners_scope_and_daemon_calls_offline" {
+    let shell = zonda_ui.Shell.new(zonda_ui.LaunchConfig { locale: .Some("en") }, true)?
+    shell.desk.layout.selection.active_resource_section = .Skills
+    shell.desk.switcher_open = false
+    let stage: probe.Stage<zonda_ui.Shell, zonda_ui.Msg> = probe.Stage.open(move shell, zonda_ui.WINDOW_W, zonda_ui.WINDOW_H)
+
+    // Disconnected, no project: shows empty state, project scope disabled, reload disabled.
+    let empty_tree = stage.tree()
+    assert empty_tree.warnings == []
+    assert empty_tree.find("skills-panel") is .Some(_)
+    assert empty_tree.find("skills-empty") is .Some(_)
+    assert stage.get("btn-skills-scope-project")?.disabled
+    assert stage.get("btn-reload-skills")?.disabled
+
+    // Connect with a project and feed a catalog + warning + notice.
+    let proj_json = "{\"schema_version\":1,\"title\":\"Skills Studio\",\"created_at\":\"2026-12-15T00:00:00Z\",\"updated_at\":\"2026-12-15T00:00:00Z\",\"compositions\":{},\"deliverables\":{}}"
+    let m = zonda_ui.Mirror {
+        project_dir: "/projects/skills-studio", revision: 1
+        project: zonda.doc.Project.from_json_str(proj_json)?, project_json: proj_json
+    }
+    stage.app.desk.status = .Connected { pid: 1u32, port: 2u16 }
+    stage.app.desk.mirror = .Some(move m)
+    let out = zonda_ui.Out.new()
+    hear(mut stage.app.panels.skills, .ProjectChanged, stage.app.desk, mut out)
+    // Should have dispatched an initial GET /v1/skills read call.
+    assert stage.app.panels.skills.in_flight.len() == 1
+    let fetch_tag = stage.app.panels.skills.in_flight.keys()[0].clone()
+
+    let cat_json = """
+        {
+          "skills": [
+            { "skill": { "id": "hook-writer", "name": "Hook Writer" }, "source": "builtin", "enabled": true },
+            { "skill": { "id": "repurposer", "name": "Repurposer" }, "source": "global", "enabled": false, "disabled_by_global": true }
+          ],
+          "warnings": [{ "code": "warn", "message": "w" }]
+        }
+        """
+    hear(mut stage.app.panels.skills, .Answer { tag: fetch_tag, result: .Ok(cat_json) }, stage.app.desk, mut out)
+    stage.app.panels.skills.model.set_status_notice(.Some("Reloaded 2 skills."))
+    stage.scene.invalidate()
+    stage.pass(0.1)
+
+    let tree = stage.tree()
+    assert tree.warnings == []
+    assert tree.find("skills-empty") is .None
+    assert tree.find("skills-status-notice") is .Some(_)
+    assert tree.find("skills-warnings-banner") is .Some(_)
+    assert tree.find("skill-item-hook-writer") is .Some(_)
+    assert tree.find("skill-toggle-hook-writer") is .Some(e) && e.checked && !e.disabled
+    assert tree.find("skill-toggle-repurposer") is .Some(e) && !e.checked && !e.disabled
+    assert !stage.get("btn-skills-scope-project")?.disabled
+    assert !stage.get("btn-reload-skills")?.disabled
+
+    // Switch scope to Project via UI tap.
+    stage.play("[{\"t\": 0.02, \"type\": \"tap\", \"key\": \"btn-skills-scope-project\", \"hold\": 0.02}]")?
+    assert stage.app.panels.skills.model.toggle_scope == .Project
+
+    // Tap toggle in Project scope: enqueues mutating Call with edits = true!
+    stage.app.errands.clear()
+    stage.play("[{\"t\": 0.02, \"type\": \"tap\", \"key\": \"skill-toggle-hook-writer\", \"hold\": 0.02}]")?
+    assert stage.app.errands.len() == 1
+    assert stage.app.errands[0].ask is .Call { route: "/v1/skills/toggle", edits: true, project_dir: .Some("/projects/skills-studio"), .. }
+    assert stage.app.panels.skills.model.is_toggle_pending("hook-writer")
+
+    // Refused clears pending toggle cleanly.
+    let toggle_tag = stage.app.panels.skills.in_flight.keys()[0].clone()
+    hear(mut stage.app.panels.skills, .Refused { tag: toggle_tag, project_dir: "/projects/skills-studio" }, stage.app.desk, mut out)
+    assert !stage.app.panels.skills.model.is_toggle_pending("hook-writer")
+
+    // Switch back to Global scope: toggle enqueues non-project Call with edits = false.
+    stage.play("[{\"t\": 0.02, \"type\": \"tap\", \"key\": \"btn-skills-scope-global\", \"hold\": 0.02}]")?
+    assert stage.app.panels.skills.model.toggle_scope == .Global
+    stage.app.errands.clear()
+    stage.play("[{\"t\": 0.02, \"type\": \"tap\", \"key\": \"skill-toggle-hook-writer\", \"hold\": 0.02}]")?
+    assert stage.app.errands.len() == 1
+    assert stage.app.errands[0].ask is .Call { route: "/v1/skills/toggle", edits: false, project_dir: .None, .. }
+
+    // Error banner replaces status notice when error_message is set.
+    let global_tag = stage.app.panels.skills.in_flight.keys()[0].clone()
+    hear(mut stage.app.panels.skills, .Answer { tag: global_tag, result: .Err("skills-err-disconnected") }, stage.app.desk, mut out)
+    stage.scene.invalidate()
+    stage.pass(0.1)
+    assert stage.tree().find("skills-error-banner") is .Some(_)
+    assert stage.tree().find("skills-status-notice") is .None
+}
+
+// ---------------------------------------------------------------------------
+// 4. Live daemon & headless UI acceptance tests (`zondad` + `probe`)
+// ---------------------------------------------------------------------------
+
+priv struct SkillsLab { root: str, zondad: str }
+
+priv fn find_zondad_bin() -> Option<str> needs { std.sys.Env, std.sys.Fs } {
+    if std.sys.Env.var("ZONDA_DAEMON_BIN") is .Some(bin) && bin != "" { return .Some(bin.clone()) }
+    for near in ["../target/debug/zondad", "../target/release/zondad", "../../target/debug/zondad", "../../target/release/zondad"] {
+        if std.sys.Fs.exists(near) ?? false {
+            let whole = try std.sys.Fs.resolve(near)
+            if whole is .Ok(path) { return .Some(path.clone()) }
+        }
+    }
+    .None
+}
+
+priv fn SkillsLab.open(name: str) -> Option<SkillsLab> needs { std.sys.Env, std.sys.Fs, std.sys.Stdio, std.sys.Clock } fails { std.sys.IoError } {
+    let .Some(zondad) = find_zondad_bin() else {
+        std.sys.Stdio.eprintln("skipped, no zondad: set ZONDA_DAEMON_BIN")
+        return .None
+    }
+    let root = std.path.join(std.sys.Env.var("TMPDIR") ?? "/tmp", "zonda-skills-$name-${std.sys.Clock.now()}")
+    std.sys.Fs.make_dir_all(root)?
+    std.sys.Fs.make_dir_all(std.path.join(root, "config"))?
+    std.sys.Fs.make_dir_all(std.path.join(root, "ZondaProjects"))?
+    .Some(SkillsLab { root, zondad })
+}
+
+priv fn SkillsLab.at(l: SkillsLab, rel: str) -> str { std.path.join(l.root, rel) }
+
+priv fn SkillsLab.paths(l: SkillsLab) -> zonda.client.DaemonPaths {
+    zonda.client.DaemonPaths {
+        runtime_dir: l.at("runtime")
+        config_dir: l.at("config")
+        projects_dir: l.at("ZondaProjects")
+        daemon_bin_override: .Some(l.zondad.clone())
+    }
+}
+
+priv fn SkillsLab.close(l: SkillsLab) needs { std.sys.Fs, std.os.Libc, std.sys.Net, std.sys.Poll, std.sys.Clock } {
+    let info = try zonda.client.DiscoveryInfo.read_from_dir(l.at("runtime"))
+    if info is .Ok(at) {
+        let client = try zonda.client.DaemonClient.from_endpoint("127.0.0.1:${at.port}", at.token)
+        if client is .Ok(c) { let _ = try c.shutdown() }
+    }
+    let _ = try std.sys.Fs.remove_tree(l.root)
+}
+
+priv fn write_skill_md(path: str, content: str) needs { std.sys.Fs } fails { std.sys.IoError } {
+    if (try std.path.parent(path)) is .Ok(dir) { std.sys.Fs.make_dir_all(dir)? }
+    std.sys.write_text(path, content)?
+}
+
+priv fn create_static_skills_project(dir: str) -> str needs { std.sys.Fs } fails { std.sys.IoError } {
+    std.sys.Fs.make_dir_all(dir)?
+    let json = """
+        {
+          "schema_version": 1,
+          "title": "Skills Studio",
+          "created_at": "2026-12-15T00:00:00Z",
+          "updated_at": "2026-12-15T00:00:00Z",
+          "compositions": {
+            "comp-hero": {
+              "id": "comp-hero",
+              "name": "Campaign Hero",
+              "body": {
+                "kind": "static",
+                "pages": [{
+                  "id": "page-1",
+                  "name": "Slide 1",
+                  "width": 800,
+                  "height": 600,
+                  "background": {"r": 0.078, "g": 0.094, "b": 0.125, "a": 1.0},
+                  "layers": []
+                }]
+              }
+            }
+          },
+          "deliverables": {
+            "deliv-hero": {
+              "id": "deliv-hero",
+              "name": "Hero Graphic",
+              "composition_id": "comp-hero",
+              "format": "png",
+              "width": 800,
+              "height": 600,
+              "copy_docs": []
+            }
+          }
+        }
+        """
+    std.sys.write_text(std.path.join(dir, "zonda.json"), json)?
+    let resolved = try std.sys.Fs.resolve(dir)
+    match resolved { .Ok(p) => p, .Err(_) => dir.clone() }
+}
+
+priv fn element_contains_text(tree: probe.Tree, key: str, expected: str) -> bool {
+    let .Some(el) = tree.find(key) else { return false }
+    if el.text is .Some(t) && t.contains(expected) { return true }
+    if el.label is .Some(t) && t.contains(expected) { return true }
+    if el.help is .Some(t) && t.contains(expected) { return true }
+    let outer = el.rect
+    for child in tree.elements {
+        let .Some(t) = child.text else { continue }
+        if !t.contains(expected) { continue }
+        let cx = child.rect[0] + child.rect[2] * 0.5
+        let cy = child.rect[1] + child.rect[3] * 0.5
+        if cx >= outer[0] - 0.5 && cx <= outer[0] + outer[2] + 0.5 && cy >= outer[1] - 0.5 && cy <= outer[1] + outer[3] + 0.5 {
+            return true
+        }
+    }
+    false
+}
+
+priv fn all_tree_texts(tree: probe.Tree) -> Vec<str> {
+    let out: Vec<str> = []
+    for e in tree.elements {
+        if e.text is .Some(t) { out.push(t.clone()) }
+        if e.label is .Some(t) { out.push(t.clone()) }
+        if e.help is .Some(t) { out.push(t.clone()) }
+    }
+    out
+}
+
+test "daemon_skills_endpoints_list_toggle_and_reload_live" {
+    provide {
+        std.os.Libc, std.sys.Env.Snapshot, std.sys.SystemFs, std.sys.SystemStdio
+        std.sys.SystemProcess, std.sys.Clock.Live, std.sys.Net.Live, std.sys.Poll.Live, std.sys.Random.Live
+    } {
+        let .Some(lab) = SkillsLab.open("daemon")? else { return }
+        defer lab.close()
+
+        let proj_dir = create_static_skills_project(lab.at("ZondaProjects/skills-live"))?
+        let cfg_dir = lab.at("config")
+        let client = zonda.client.DaemonClient.connect_or_spawn(lab.paths())?
+
+        // 1. Initial GET /v1/skills discovers all 5 built-in starter skills (en & es).
+        let en_route = build_list_skills_route(.Some(proj_dir.clone()), .Some(cfg_dir.clone()))?
+        let en_raw = client.call(en_route)?
+        let .Ok(en_cat) = SkillsCatalog.from_json_str(en_raw) else { assert false; return }
+        assert en_cat.warning_count == 0
+        assert en_cat.skills.len() == 5
+        for id in ["hook-writer", "repurposer", "ad-variant-matrix", "visual-brand-qa", "design-cheat-sheet"] {
+            let .Some(item) = find_skill(en_cat.skills, id) else { assert false; return }
+            assert item.source == .Builtin && item.enabled
+        }
+
+        let es_route = build_list_skills_route(.Some(proj_dir.clone()), .Some(cfg_dir.clone()), .Some("es"))?
+        let es_raw = client.call(es_route)?
+        let .Ok(es_cat) = SkillsCatalog.from_json_str(es_raw) else { assert false; return }
+        let .Some(es_hw) = find_skill(es_cat.skills, "hook-writer") else { assert false; return }
+        assert es_hw.localized_name("es") == "Redactor de Ganchos"
+
+        // 2. Write global & project overrides + new project skill, then POST /v1/skills/reload live.
+        write_skill_md(std.path.join(cfg_dir, "skills/repurposer.md"), "---\nid: repurposer\nname: Global Repurposer Studio\ndescription: Global repurposer override.\n---\n\nGlobal body.\n")?
+        write_skill_md(std.path.join(proj_dir, "plugins/skills/visual-brand-qa.md"), "---\nid: visual-brand-qa\nname: Project Visual QA Override\ndescription: Project QA checklist.\n---\n\nProject QA body.\n")?
+        write_skill_md(std.path.join(proj_dir, "plugins/skills/launch-checklist.md"), "---\nid: launch-checklist\nname: Launch Checklist\ndescription: Pre-launch checks.\n---\n\nCheck everything.\n")?
+
+        let reload_body = build_reload_skills_body(.Some(proj_dir.clone()), .Some(cfg_dir.clone()))?
+        let reloaded_raw = client.call("/v1/skills/reload", .Some(reload_body))?
+        let .Ok(reloaded) = SkillsCatalog.from_json_str(reloaded_raw) else { assert false; return }
+        assert reloaded.warning_count == 0 && reloaded.skills.len() == 6
+        assert find_skill(reloaded.skills, "hook-writer") is .Some(s) && s.source == .Builtin
+        assert find_skill(reloaded.skills, "repurposer") is .Some(s) && s.source == .Global
+        assert find_skill(reloaded.skills, "visual-brand-qa") is .Some(s) && s.source == .Project
+        assert find_skill(reloaded.skills, "launch-checklist") is .Some(s) && s.source == .Project
+
+        // 3. Toggle skills disabled in Global and Project scopes and verify disk persistence.
+        let .Ok(global_off_body) = build_toggle_skill_body("hook-writer", false, .Global, .Some(proj_dir.clone()), .Some(cfg_dir.clone())) else { assert false; return }
+        let global_off_raw = client.call("/v1/skills/toggle", .Some(global_off_body))?
+        let .Ok(after_global_off) = SkillsCatalog.from_json_str(global_off_raw) else { assert false; return }
+        assert find_skill(after_global_off.skills, "hook-writer") is .Some(s) && !s.enabled && s.disabled_by_global
+
+        let state_text = std.sys.Fs.read_text(std.path.join(cfg_dir, "skills-state.json"))?
+        assert state_text.contains("\"hook-writer\"")
+
+        let .Ok(proj_off_body) = build_toggle_skill_body("visual-brand-qa", false, .Project, .Some(proj_dir.clone()), .Some(cfg_dir.clone())) else { assert false; return }
+        let proj_off_raw = client.call("/v1/skills/toggle", .Some(proj_off_body))?
+        let .Ok(after_proj_off) = SkillsCatalog.from_json_str(proj_off_raw) else { assert false; return }
+        assert find_skill(after_proj_off.skills, "visual-brand-qa") is .Some(s) && !s.enabled && s.disabled_by_project == .Some(true)
+
+        // Re-enable both.
+        let .Ok(hw_on_body) = build_toggle_skill_body("hook-writer", true, .Global, .Some(proj_dir.clone()), .Some(cfg_dir.clone())) else { assert false; return }
+        let .Ok(after_hw_on) = SkillsCatalog.from_json_str(client.call("/v1/skills/toggle", .Some(hw_on_body))?) else { assert false; return }
+        assert find_skill(after_hw_on.skills, "hook-writer") is .Some(s) && s.enabled
+
+        let .Ok(qa_on_body) = build_toggle_skill_body("visual-brand-qa", true, .Project, .Some(proj_dir.clone()), .Some(cfg_dir.clone())) else { assert false; return }
+        let .Ok(after_qa_on) = SkillsCatalog.from_json_str(client.call("/v1/skills/toggle", .Some(qa_on_body))?) else { assert false; return }
+        assert find_skill(after_qa_on.skills, "visual-brand-qa") is .Some(s) && s.enabled
+
+        // 4. Adversarial client-side validation.
+        assert (try build_list_skills_route(.Some("../escape"), .Some(cfg_dir.clone()))) is .Err(_)
+        assert (try build_list_skills_route(.Some(proj_dir.clone()), .Some("../escape"))) is .Err(_)
+        assert (try build_reload_skills_body(.Some("../escape"), .Some(cfg_dir.clone()))) is .Err(_)
+        assert build_toggle_skill_body("../escape", false, .Global, .Some(proj_dir.clone()), .Some(cfg_dir.clone())) is .Err(_)
+        assert build_toggle_skill_body("hook-writer", false, .Project, .None, .Some(cfg_dir.clone())) is .Err(_)
+
+        client.shutdown()?
+    }
+}
+
+priv fn run_skills_ui(
+    lab: SkillsLab,
+    name: str,
+    script: str,
+    project_dir: str,
+    locale: str,
+    more: Vec<str>,
+) -> u8
+    needs { ui.WindowHost, ui.LinuxDesktop, std.sys.Env, std.sys.Fs, std.sys.Stdio, std.sys.Clock, std.os.Libc, std.sys.Process, std.sys.Net, std.sys.Poll, std.sys.Random, std.tasks.Tasks }
+    fails { std.sys.IoError, probe.Refused, zonda.i18n.Error } {
+    let args: Vec<str> = ["--tree", lab.at("$name.json"), "--fps", "120"]
+    if script != "" {
+        std.sys.write_text(lab.at("$name-script.json"), script)?
+        args.push("--script")
+        args.push(lab.at("$name-script.json"))
+    }
+    for a in more { args.push(a.clone()) }
+    let launch = zonda_ui.LaunchConfig {
+        runtime_dir: .Some(lab.at("runtime"))
+        config_dir: .Some(lab.at("config"))
+        projects_dir: .Some(lab.at("ZondaProjects"))
+        project: .Some(project_dir.clone())
+        locale: .Some(locale.clone())
+    }
+    let plan = probe.Plan.parse(args)?
+    let paths = lab.paths()
+    let app = zonda_ui.Shell.new(launch, plan.headless)?
+    let orders = std.sync.Channel.new<zonda_ui.Request>(0)
+    defer { std.sync.Channel.release(move orders) }
+    let news = std.sync.Channel.new<zonda_ui.News>(0)
+    defer { std.sync.Channel.release(move news) }
+    scope {
+        let side = fork { zonda_ui.work(orders, news, paths, launch) }
+        let status = probe.run(plan, probe.Look { title: app.desk.say("app-window-title"), width: zonda_ui.WINDOW_W, height: zonda_ui.WINDOW_H }, mut app) { mut app, mut sh, _now => app.pump(orders, news, sh) }
+        std.sync.Channel.close(orders)
+        std.tasks.Task.join_ok(move side)
+        status
+    }
+}
+
+test "headless_skills_sidebar_provenance_toggle_and_live_reload_en_and_es" {
+    provide {
+        ui.WindowHost, ui.LinuxDesktop, std.os.Libc, std.tasks.PoolTasks, std.sys.Env.Snapshot, std.sys.SystemFs, std.sys.SystemStdio
+        std.sys.SystemProcess, std.sys.Clock.Live, std.sys.Net.Live, std.sys.Poll.Live, std.sys.Random.Live
+    } {
+        let .Some(lab) = SkillsLab.open("headless")? else { return }
+        defer lab.close()
+
+        let project_dir = create_static_skills_project(lab.at("ZondaProjects/skills-studio"))?
+        let config_dir = lab.at("config")
+
+        // Seed all three provenance tiers simultaneously.
+        write_skill_md(std.path.join(config_dir, "skills/repurposer.md"), "---\nid: repurposer\nname: Global Repurposer Studio\ndescription: Global override.\nversion: 1.0.0\n---\n\nGlobal body.\n")?
+        write_skill_md(std.path.join(project_dir, "plugins/skills/visual-brand-qa.md"), "---\nid: visual-brand-qa\nname: Project Visual QA Override\ndescription: Project QA checklist.\nversion: 1.0.0\n---\n\nProject body.\n")?
+
+        let en_cat = zonda.i18n.bundled()?
+        let es_cat = zonda.i18n.bundled()?
+        es_cat.set_locale("es")?
+        let none = zonda.i18n.Args.new()
+        let en_on = en_cat.format_key("skills-toggle-enabled", none)
+        let en_off = en_cat.format_key("skills-toggle-disabled", none)
+        let es_on = es_cat.format_key("skills-toggle-enabled", none)
+
+        let open_script = """
+            [
+              {"t": 0.04, "type": "tap", "key": "projects-switcher-trigger", "hold": 0.02},
+              {"t": 0.10, "type": "tap", "key": "resource-slot-skills", "hold": 0.02}
+            ]
+            """
+
+        // --- Run 1: Open Skills panel in English ---
+        assert run_skills_ui(lab, "en", open_script, project_dir, "en", ["--at", "0.24"])? == 0
+        let en_tree = probe.Tree.parse(std.sys.Fs.read_text(lab.at("en.json"))?)?
+        assert en_tree.warnings == []
+        for expected_key in [
+            "skills-panel", "btn-reload-skills", "skills-scope-bar", "btn-skills-scope-global", "btn-skills-scope-project"
+            "skill-item-ad-variant-matrix", "skill-toggle-ad-variant-matrix", "skill-source-ad-variant-matrix"
+            "skill-item-design-cheat-sheet", "skill-toggle-design-cheat-sheet", "skill-source-design-cheat-sheet"
+            "skill-item-hook-writer", "skill-toggle-hook-writer", "skill-source-hook-writer"
+            "skill-item-repurposer", "skill-toggle-repurposer", "skill-source-repurposer"
+            "skill-item-visual-brand-qa", "skill-toggle-visual-brand-qa", "skill-source-visual-brand-qa"
+        ] {
+            assert en_tree.find(expected_key) is .Some(_)
+        }
+        assert element_contains_text(en_tree, "skill-source-hook-writer", "Built-in")
+        assert element_contains_text(en_tree, "skill-source-ad-variant-matrix", "Built-in")
+        assert element_contains_text(en_tree, "skill-source-repurposer", "Global")
+        assert element_contains_text(en_tree, "skill-source-visual-brand-qa", "Project override")
+        for toggle_key in ["skill-toggle-ad-variant-matrix", "skill-toggle-hook-writer", "skill-toggle-repurposer", "skill-toggle-visual-brand-qa"] {
+            assert element_contains_text(en_tree, toggle_key, en_on)
+        }
+
+        // --- Run 2: Open Skills panel in Spanish ---
+        assert run_skills_ui(lab, "es", open_script, project_dir, "es", ["--at", "0.24"])? == 0
+        let es_tree = probe.Tree.parse(std.sys.Fs.read_text(lab.at("es.json"))?)?
+        assert es_tree.warnings == []
+        assert element_contains_text(es_tree, "skill-source-hook-writer", "Integrada")
+        assert element_contains_text(es_tree, "skill-source-ad-variant-matrix", "Integrada")
+        assert element_contains_text(es_tree, "skill-source-repurposer", "Global")
+        assert element_contains_text(es_tree, "skill-source-visual-brand-qa", "Override de proyecto")
+        for toggle_key in ["skill-toggle-ad-variant-matrix", "skill-toggle-hook-writer", "skill-toggle-repurposer", "skill-toggle-visual-brand-qa"] {
+            assert element_contains_text(es_tree, toggle_key, es_on)
+        }
+        let es_texts = all_tree_texts(es_tree)
+        assert es_texts.contains(es_cat.format_key("resource-section-skills", none))
+        assert es_texts.contains(es_cat.format_key("skills-reload-btn", none))
+
+        // --- Run 3 Step A: Tap skill-toggle-hook-writer to disable and persist on disk ---
+        let step_a_script = """
+            [
+              {"t": 0.04, "type": "tap", "key": "projects-switcher-trigger", "hold": 0.02},
+              {"t": 0.10, "type": "tap", "key": "resource-slot-skills", "hold": 0.02},
+              {"t": 0.20, "type": "tap", "key": "skill-toggle-hook-writer", "hold": 0.02}
+            ]
+            """
+        assert run_skills_ui(lab, "step-a", step_a_script, project_dir, "en", ["--tree-at", "0.16", "--at", "0.36"])? == 0
+        let step_a_before = probe.Tree.parse(std.sys.Fs.read_text(lab.at("step-a.0.json"))?)?
+        let step_a_after = probe.Tree.parse(std.sys.Fs.read_text(lab.at("step-a.json"))?)?
+        assert step_a_before.warnings == [] && step_a_after.warnings == []
+        assert element_contains_text(step_a_before, "skill-toggle-hook-writer", en_on)
+        assert element_contains_text(step_a_after, "skill-toggle-hook-writer", en_off)
+        assert element_contains_text(step_a_after, "skill-toggle-repurposer", en_on)
+
+        let persisted = std.sys.Fs.read_text(std.path.join(config_dir, "skills-state.json"))?
+        assert persisted.contains("\"hook-writer\"")
+
+        // --- Run 3 Step B: Write new project skill WITHOUT restarting zondad, verify live reload ---
+        let pid_before = zonda.client.DiscoveryInfo.read_from_dir(lab.at("runtime"))?.pid
+        write_skill_md(std.path.join(project_dir, "plugins/skills/launch-checklist.md"), "---\nid: launch-checklist\nname: Launch Checklist\ndescription: Pre-launch checklist.\nversion: 1.0.0\n---\n\nVerify before publishing.\n")?
+
+        let step_b_script = """
+            [
+              {"t": 0.04, "type": "tap", "key": "projects-switcher-trigger", "hold": 0.02},
+              {"t": 0.10, "type": "tap", "key": "resource-slot-skills", "hold": 0.02},
+              {"t": 0.22, "type": "tap", "key": "btn-reload-skills", "hold": 0.02}
+            ]
+            """
+        assert run_skills_ui(lab, "step-b", step_b_script, project_dir, "en", ["--tree-at", "0.17", "--at", "0.40"])? == 0
+        let pid_after = zonda.client.DiscoveryInfo.read_from_dir(lab.at("runtime"))?.pid
+        assert pid_before == pid_after
+
+        let t0 = probe.Tree.parse(std.sys.Fs.read_text(lab.at("step-b.0.json"))?)?
+        let t1 = probe.Tree.parse(std.sys.Fs.read_text(lab.at("step-b.json"))?)?
+        assert t0.warnings == [] && t1.warnings == []
+
+        assert element_contains_text(t0, "skill-toggle-hook-writer", en_off)
+        assert t0.find("skill-item-launch-checklist") is .None
+
+        assert t1.find("skill-item-launch-checklist") is .Some(_)
+        assert element_contains_text(t1, "skill-item-launch-checklist", "Launch Checklist")
+        assert element_contains_text(t1, "skill-source-launch-checklist", "Project override")
+        assert element_contains_text(t1, "skill-toggle-launch-checklist", en_on)
+        assert element_contains_text(t1, "skill-toggle-hook-writer", en_off)
+    }
+}
