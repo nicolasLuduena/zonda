@@ -83,14 +83,7 @@ pub fn on(mut s: State, msg: Msg, desk: zonda_ui.Desk, mut out: zonda_ui.Out, mu
         }
         .RevealPath(raw_path) => {
             let .Some(m) = desk.mirror else { return }
-            match display_export_path(m.project_dir, raw_path) {
-                .Some(shown) => {
-                    s.set_reveal_outcome(.Some(.Ready(desk.say_about("export-reveal-ready", "path", shown))))
-                }
-                .None => {
-                    s.set_reveal_outcome(.Some(.Failed(desk.say_about("export-reveal-failed", "reason", "export target escapes <project>/exports/"))))
-                }
-            }
+            out.ask(.RevealExportPath { project_dir: m.project_dir.clone(), raw_path: raw_path.clone() })
         }
         .Nothing => {}
     }
@@ -98,11 +91,34 @@ pub fn on(mut s: State, msg: Msg, desk: zonda_ui.Desk, mut out: zonda_ui.Out, mu
 
 pub fn hear(mut s: State, event: zonda_ui.Event, desk: zonda_ui.Desk, mut out: zonda_ui.Out) {
     match event {
+        .OverlayChanged { was, now } => {
+            if was == .Some(.Export) && now != .Some(.Export) {
+                s.close_drawer()
+            } else if now == .Some(.Export) && was != .Some(.Export) {
+                s.open = true
+                s.reveal_status = .None
+                if desk.mirror is .Some(m) {
+                    s.ensure_initialized(m.project, desk.layout.selection.selected_deliverable_id)
+                    if desk.is_connected() {
+                        request_list_exports(mut s, desk, mut out)
+                    }
+                } else {
+                    s.focused_deliverable_id = .None
+                    s.selected_deliverables.clear()
+                    s.selected_profiles.clear()
+                }
+            }
+        }
+        .SelectionChanged => {
+            if !s.user_interacted && desk.mirror is .Some(m) {
+                s.ensure_initialized(m.project, desk.layout.selection.selected_deliverable_id)
+            }
+        }
         .ProjectChanged => {
             s.clear_for_project_switch()
             if desk.mirror is .Some(m) {
                 s.sync_with_project(m.project, desk.layout.selection.selected_deliverable_id)
-                if desk.overlay == .Some(.Export) && desk.is_connected() {
+                if desk.is_connected() {
                     request_list_exports(mut s, desk, mut out)
                 }
             }
@@ -110,7 +126,7 @@ pub fn hear(mut s: State, event: zonda_ui.Event, desk: zonda_ui.Desk, mut out: z
         .Connected => {
             if desk.mirror is .Some(m) {
                 s.sync_with_project(m.project, desk.layout.selection.selected_deliverable_id)
-                if desk.overlay == .Some(.Export) && s.listed_project_dir != .Some(m.project_dir.clone()) {
+                if s.listed_project_dir != .Some(m.project_dir.clone()) {
                     request_list_exports(mut s, desk, mut out)
                 }
             }
@@ -125,8 +141,20 @@ pub fn hear(mut s: State, event: zonda_ui.Event, desk: zonda_ui.Desk, mut out: z
         }
         .EventsMissed => {
             s.listed_project_dir = .None
-            if desk.overlay == .Some(.Export) && desk.mirror is .Some(_) && desk.is_connected() {
+            if desk.mirror is .Some(_) && desk.is_connected() {
                 request_list_exports(mut s, desk, mut out)
+            }
+        }
+        .RevealResult { project_dir, result, .. } => {
+            if !desk.is_open(project_dir) { return }
+            match result {
+                .Ok(shown) => s.set_reveal_outcome(.Some(.Ready(desk.say_about("export-reveal-ready", "path", shown))))
+                .Err(reason) => s.set_reveal_outcome(.Some(.Failed(desk.say_about("export-reveal-failed", "reason", reason))))
+            }
+        }
+        .Refused { tag, .. } => {
+            if tag == TAG_LIST {
+                s.listed_project_dir = .None
             }
         }
         .Answer { tag, result } => {
@@ -144,10 +172,20 @@ pub fn hear(mut s: State, event: zonda_ui.Event, desk: zonda_ui.Desk, mut out: z
                                     }
                                 }
                             }
-                            .Err(reason) => out.ask(.Say(desk.say_about("export-action-failed", "reason", reason))),
+                            .Err(reason) => {
+                                s.listed_project_dir = .None
+                                if desk.overlay == .Some(.Export) {
+                                    out.ask(.Say(desk.say_about("export-action-failed", "reason", reason)))
+                                }
+                            }
                         }
                     }
-                    .Err(reason) => out.ask(.Say(desk.say_about("export-action-failed", "reason", reason))),
+                    .Err(reason) => {
+                        s.listed_project_dir = .None
+                        if desk.overlay == .Some(.Export) {
+                            out.ask(.Say(desk.say_about("export-action-failed", "reason", reason)))
+                        }
+                    }
                 }
             } else if tag == TAG_START {
                 match result {
