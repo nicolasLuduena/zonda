@@ -27,8 +27,8 @@ pub fn RegistryError.status(err: RegistryError) -> u16 {
         | .InvalidRegistryEntry { .. }
         | .NotAFile { .. }
         | .InvalidUtf8 { .. }
-        | .MalformedJson { .. } => 400,
-        .MissingHomeDir => 500,
+        | .MalformedJson { .. }
+        | .MissingHomeDir => 400,
         .Io { kind: .NotFound, .. } => 404,
         .Io { .. } => 500,
     }
@@ -144,15 +144,7 @@ pub fn ProjectRegistry.load_with_limits(
     let .Some(registry_path) = maybe_path else {
         return ProjectRegistry.empty()
     }
-    if !registry_path_is_file(registry_path) {
-        fail .NotAFile { path: registry_path }
-    }
-
-    let bytes = try {
-        zonda.doc.read_bounded_file(registry_path, limits)?
-    } catch {
-        e => fail .Doc(e),
-    }
+    let bytes = read_bounded_regular_file(registry_path, limits.max_bytes)?
     try { zonda.doc.validate_json_depth(bytes, limits.max_depth)? } catch { e => fail .Doc(e) }
 
     let text = try {
@@ -371,6 +363,58 @@ priv fn decode_registry_entry(mut r: zonda.doc.JsonReader) -> RegistryEntry fail
     let .Some(t) = title else { fail .MalformedJson { detail: "missing field `title`" } }
     let .Some(lo) = last_opened else { fail .MalformedJson { detail: "missing field `last_opened`" } }
     RegistryEntry { path: p, title: t, last_opened: lo }
+}
+
+/// Opens `path` non-blockingly without following symlinks (`O_NONBLOCK | O_NOFOLLOW`),
+/// verifies on the opened descriptor that it is a regular file within `max_bytes`, and
+/// reads at most `max_bytes + 1` bytes to guard against concurrent growth or writerless FIFOs.
+pub fn read_bounded_regular_file(
+    path: str,
+    max_bytes: u64,
+) -> Vec<u8> needs { std.sys.Fs } fails { RegistryError } {
+    let fd = try {
+        std.sys.Fs.open(path, .ReadNonBlockNoFollow)?
+    } catch {
+        std.sys.IoError { kind, .. } => {
+            if kind is .Other { code } && code == std.os.ELOOP {
+                fail .Doc(.PathTraversal { path: path.clone() })
+            }
+            fail .Io { path: path.clone(), kind, detail: kind.message() }
+        },
+    }
+    defer std.sys.Fs.close_quiet(move fd)
+
+    let st = try {
+        std.sys.Fs.stat_fd(fd)?
+    } catch {
+        std.sys.IoError { kind, .. } => fail .Io { path: path.clone(), kind, detail: kind.message() },
+    }
+    if !(st.kind is .File) {
+        fail .NotAFile { path: path.clone() }
+    }
+    if st.len > max_bytes {
+        fail .Doc(.FileTooLarge { actual: st.len, max: max_bytes })
+    }
+
+    let initial_cap = if st.len < max_bytes { st.len } else { max_bytes }
+    let cap = if initial_cap < 65_536 { initial_cap } else { 65_536 }
+    let buf = std.bytes.Bytes.with_capacity(cap)
+    let read_cap = if max_bytes == std.u64.MAX { max_bytes } else { max_bytes + 1 }
+    let total: u64 = 0
+    while total < read_cap {
+        let got = try {
+            std.sys.Fs.read_some_max(fd, mut buf, read_cap - total)?
+        } catch {
+            std.sys.IoError { kind, .. } => fail .Io { path: path.clone(), kind, detail: kind.message() },
+        }
+        if got == 0 { break }
+        total += got
+    }
+    let bytes = std.bytes.Bytes.into_vec(move buf)
+    if bytes.len() > max_bytes {
+        fail .Doc(.FileTooLarge { actual: bytes.len(), max: max_bytes })
+    }
+    bytes
 }
 
 priv fn path_exists_follow(path: str) -> bool needs { std.sys.Fs } {
