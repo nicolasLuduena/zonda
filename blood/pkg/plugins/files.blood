@@ -1,0 +1,212 @@
+// FIFO-safe, symlink-safe (`.ReadNonBlockNoFollow` + `stat_fd`), pre-read bounded file I/O
+// and path helpers for `zonda.plugins`.
+namespace zonda.plugins
+
+/// Joins one child name onto `dir` (matching Rust `Path::join` for a relative single segment).
+priv fn join_path(dir: str, child: str) -> str {
+    if dir.ends_with("/") { "$dir$child" } else { "$dir/$child" }
+}
+
+/// Whether `path` equals `root` or lies strictly beneath it (both canonicalized).
+priv fn path_within(path: str, root: str) -> bool {
+    if root.is_empty() { return false }
+    let end = root.len()
+    while end > 1u64 && root.byte(end - 1u64) == '/' { end -= 1u64 }
+    let norm = "${root[..end]}"
+    if norm == "/" {
+        path.starts_with("/")
+    } else if path == norm {
+        true
+    } else {
+        path.starts_with("$norm/")
+    }
+}
+
+/// Returns the `FileKind` of `path` following symlinks, or `.None` on error (matching Rust `is_dir`/`is_file`).
+priv fn file_kind_follow(path: str) -> Option<std.sys.FileKind> needs { std.sys.Fs } {
+    try {
+        Option.Some(std.sys.Fs.stat_follow_os(std.path.OsPath.from_str(path))?.kind)
+    } catch {
+        std.sys.IoError { .. } => .None,
+    }
+}
+
+priv fn path_is_dir(path: str) -> bool needs { std.sys.Fs } {
+    file_kind_follow(path) is .Some(.Dir)
+}
+
+priv fn path_is_file(path: str) -> bool needs { std.sys.Fs } {
+    file_kind_follow(path) is .Some(.File)
+}
+
+/// Returns `true` iff `path` has a `.json` extension (ASCII case-insensitive, at least one byte
+/// before `.json`, matching Rust `Path::extension`).
+priv fn has_json_extension(path: str) -> bool {
+    let end = path.len()
+    while end > 0u64 && path.byte(end - 1u64) == '/' { end -= 1u64 }
+    let start = end
+    while start > 0u64 && path.byte(start - 1u64) != '/' { start -= 1u64 }
+    let name_len = end - start
+    if name_len <= 5u64 { return false }
+    if path.byte(end - 5u64) != '.' { return false }
+    ascii_lower(path.byte(end - 4u64)) == 'j'
+        && ascii_lower(path.byte(end - 3u64)) == 's'
+        && ascii_lower(path.byte(end - 2u64)) == 'o'
+        && ascii_lower(path.byte(end - 1u64)) == 'n'
+}
+
+/// Returns the bytes before a `.md` extension (ASCII case-insensitive, at least one byte before
+/// `.md`, matching Rust `Path::extension` + `Path::file_stem`).
+priv fn markdown_stem(name: [u8]) -> Option<Vec<u8>> {
+    let n = name.len()
+    if n < 4u64 || name[n - 3u64] != '.' { return .None }
+    let m = ascii_lower(name[n - 2u64])
+    let d = ascii_lower(name[n - 1u64])
+    if m != 'm' || d != 'd' { return .None }
+    .Some(name[..n - 3u64].to_vec())
+}
+
+priv fn ascii_lower(b: u8) -> u8 {
+    if b >= 'A' && b <= 'Z' { b + 32u8 } else { b }
+}
+
+priv fn raw_child_path(root: str, name: [u8]) -> Vec<u8> {
+    let out = std.bytes.of_str(join_path(root, ""))
+    for b in name { out.push(b) }
+    out
+}
+
+/// Opens `path` with `.ReadNonBlockNoFollow` and verifies via `stat_fd` that the opened descriptor
+/// is a regular file, then reads at most `max_bytes`.
+///
+/// - Prevents FIFO hangs (`O_NONBLOCK`) and TOCTOU symlink swaps (`O_NOFOLLOW` -> `ELOOP` -> `PathTraversal`).
+/// - Rejects non-regular files (directories, FIFOs, devices, sockets) after opening the fd.
+/// - Enforces `max_bytes` both from `fstat` metadata and while streaming bytes.
+pub fn read_bounded_regular_file(
+    path: str,
+    max_bytes: u64,
+) -> Vec<u8> needs { std.sys.Fs } fails { PluginError } {
+    read_bounded_regular_file_os(std.path.OsPath.from_str(path), max_bytes)?
+}
+
+/// Same as `read_bounded_regular_file`, accepting an `OsPath` for non-UTF-8 skill filenames.
+priv fn read_bounded_regular_file_os(
+    path: std.path.OsPath,
+    max_bytes: u64,
+) -> Vec<u8> needs { std.sys.Fs } fails { PluginError } {
+    let shown = std.text.from_utf8_lossy(path.view_of())
+    let fd = try {
+        std.sys.Fs.open_mode_os(path, .ReadNonBlockNoFollow, 0)?
+    } catch {
+        std.sys.IoError { kind: .Other { code }, .. } => {
+            if code == std.os.ELOOP {
+                fail .PathTraversal { path: shown }
+            }
+            fail io_plugin_error(shown, .Other { code })
+        },
+        std.sys.IoError { kind, .. } => fail io_plugin_error(shown, kind),
+    }
+    defer std.sys.Fs.close_quiet(move fd)
+
+    let st = try {
+        std.sys.Fs.stat_fd(fd)?
+    } catch {
+        std.sys.IoError { kind, .. } => fail io_plugin_error(shown, kind),
+    }
+    if !(st.kind is .File) {
+        fail .Io {
+            path: shown,
+            kind: "InvalidInput",
+            detail: "path is not a regular file",
+        }
+    }
+    if st.len > max_bytes {
+        fail .ManifestTooLarge { actual: st.len, max: max_bytes }
+    }
+
+    let initial_cap = if st.len < max_bytes { st.len } else { max_bytes }
+    let cap = if initial_cap < 65_536u64 { initial_cap } else { 65_536u64 }
+    let buf = std.bytes.Bytes.with_capacity(cap)
+    let read_cap = if max_bytes == std.u64.MAX { max_bytes } else { max_bytes + 1u64 }
+    let total: u64 = 0u64
+    while total < read_cap {
+        let got = try {
+            std.sys.Fs.read_some_max(fd, mut buf, read_cap - total)?
+        } catch {
+            std.sys.IoError { kind, .. } => fail io_plugin_error(shown, kind),
+        }
+        if got == 0u64 { break }
+        total += got
+    }
+    let bytes = std.bytes.Bytes.into_vec(move buf)
+    if bytes.len() > max_bytes {
+        fail .ManifestTooLarge { actual: bytes.len(), max: max_bytes }
+    }
+    bytes
+}
+
+/// Verifies `path` can be safely opened with `.ReadNonBlockNoFollow` and is a regular file via `stat_fd`,
+/// without reading its contents (used for left-out manifest files like `brand-kit.json`, `social-copy.json`,
+/// and `shaders.json` so a FIFO or TOCTOU symlink swap is still caught safely).
+priv fn verify_regular_file_safe(path: str) needs { std.sys.Fs } fails { PluginError } {
+    let fd = try {
+        std.sys.Fs.open(path, .ReadNonBlockNoFollow)?
+    } catch {
+        std.sys.IoError { kind: .Other { code }, .. } => {
+            if code == std.os.ELOOP {
+                fail .PathTraversal { path: path.clone() }
+            }
+            fail io_plugin_error(path, .Other { code })
+        },
+        std.sys.IoError { kind, .. } => fail io_plugin_error(path, kind),
+    }
+    defer std.sys.Fs.close_quiet(move fd)
+
+    let st = try {
+        std.sys.Fs.stat_fd(fd)?
+    } catch {
+        std.sys.IoError { kind, .. } => fail io_plugin_error(path, kind),
+    }
+    if !(st.kind is .File) {
+        fail .Io {
+            path: path.clone(),
+            kind: "InvalidInput",
+            detail: "path is not a regular file",
+        }
+    }
+}
+
+priv fn io_plugin_error(path: str, kind: std.sys.IoKind) -> PluginError {
+    PluginError.Io {
+        path: path.clone(),
+        kind: io_kind_name(kind),
+        detail: kind.message(),
+    }
+}
+
+priv fn io_kind_name(kind: std.sys.IoKind) -> str {
+    match kind {
+        .NotFound => "NotFound",
+        .Denied => "PermissionDenied",
+        .Exists => "AlreadyExists",
+        .NotDir => "NotADirectory",
+        .IsDir => "IsADirectory",
+        .Invalid => "InvalidInput",
+        .NotEmpty => "DirectoryNotEmpty",
+        .TimedOut => "TimedOut",
+        .BrokenPipe => "BrokenPipe",
+        .UnexpectedEof => "UnexpectedEof",
+        .WouldBlock => "WouldBlock",
+        .Other { code } => {
+            if code == std.os.ELOOP {
+                "FilesystemLoop"
+            } else if code == std.os.ENAMETOOLONG {
+                "InvalidFilename"
+            } else if code == std.os.EROFS {
+                "ReadOnlyFilesystem"
+            } else {
+                "Other"
+            }
+        },
+    }
+}
