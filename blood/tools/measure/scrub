@@ -1,0 +1,51 @@
+#!/usr/bin/env python3
+"""scrub [--count N] [--seed N]: does a seek show the frame that Rust gives, and does it leave anything open?
+
+Seeks to random positions on a timeline of clips from several files, with gaps, one after another, and
+compares the first picture after each with harness/media. Then the player seeks and gets a new list of
+clips as many times again without waiting for a picture. The program counts its threads and open files
+before, between and after, always resting at the same place. Build both sides with spans-check first.
+
+Exit status 1: a wrong picture, or a count that is not what it was."""
+import argparse, os, pathlib, random, subprocess, sys
+
+HERE = pathlib.Path(__file__).resolve().parent
+SCRATCH = pathlib.Path(os.environ.get("ZONDA_HARNESS_SCRATCH", pathlib.Path.home() / ".cache/zonda/harness"))
+WORK = SCRATCH / "media"
+SECOND = 705_600_000
+CLIPS = [  # timeline_in, duration, source_in, in seconds
+    (0, 3, 1.2, "plain-30.mp4"), (3, 2, 9.1, "plain-2997.mp4"), (5.5, 4, 0.3, "one-keyframe.mp4"),
+    (9.5, 3, 6.01, "open-gop.mkv"), (12.5, 1, 4, "silent-30.mp4"), (14, 5, 7, "bench-1080p60.mp4"), (19, 0.2, 2, "far-start.mkv")]
+
+
+def main():
+    if "ZONDA_PRIVATE" not in os.environ:  # never on the user's own screen and speaker
+        return subprocess.run([HERE / "private", *sys.argv]).returncode
+    cli = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
+    cli.add_argument("--count", type=int, default=200)
+    cli.add_argument("--seed", type=int, default=1)
+    o = cli.parse_args()
+    subprocess.run([HERE / "make-media", WORK / "clips"], check=True)
+    length = 20 * SECOND
+    spans, ticks = WORK / "scrub.spans", WORK / "scrub.ticks"
+    spans.write_text(f"duration {length}\n" + "".join(
+        f"span {int(a * SECOND)} {int(b * SECOND)} {int(c * SECOND)} {WORK}/clips/{f}\n" for a, b, c, f in CLIPS))
+    rng = random.Random(o.seed)
+    ticks.write_text("".join(f"{rng.randrange(length)}\n" for _ in range(o.count)))
+    rust = subprocess.run([SCRATCH / "media-target/release/zonda-media-oracle", spans, ticks, WORK / "scrub.pcm"],
+                          check=True, capture_output=True, text=True).stdout.splitlines()
+    run = subprocess.run([WORK / "player_check", spans, "--scrub", ticks], capture_output=True, text=True, timeout=600)
+    print(run.stderr, end="")
+    mine = [line for line in run.stdout.splitlines() if line[:1].isdigit()]
+    counts = [line.split(maxsplit=3)[1:] for line in run.stdout.splitlines() if line.startswith("open ")]
+    wrong = [(r, m) for r, m in zip(rust, mine) if r != m]
+    print(f"{len(mine) - len(wrong)} of {o.count} pictures are Rust's, {sum(m.endswith('gap') for m in mine)} of them gaps", *wrong[:3])
+    print("\n".join(line for line in run.stdout.splitlines() if line.startswith("from seek")))
+    for files, threads, when in counts:
+        print(f"{files:>4} files {threads:>4} threads  {when}")
+    playing, closed = ({tuple(c[:2]) for c in group} for group in (counts[:4], counts[4:]))
+    return bool(run.returncode or wrong or len(mine) != o.count or len(counts) != 6 or len(playing) != 1 or len(closed) != 1)
+
+
+if __name__ == "__main__":
+    sys.exit(main())

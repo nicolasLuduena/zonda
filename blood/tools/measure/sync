@@ -1,64 +1,185 @@
 #!/usr/bin/env python3
-"""sync [SPANS] [player_check options]: how far the sound is from the picture.
+"""sync [--repeat N] [--offscreen] [--log DIR] [WHAT...]: how far the sound is from the picture.
 
-Plays flash-and-beep.mp4, or a file of spans made from it, for 10 s at 120 Hz, records the speaker with
-beep-probe, and prints sound minus picture for every flash. Positive: the sound came late. The picture's
-time is when the display said the refresh would be on the screen; `latency` checks that part."""
-import os, pathlib, signal, statistics, subprocess, sys, time
+Plays flash-and-beep.mp4 on the private screen at 120 Hz, records the speaker with beep-probe, and prints
+sound minus picture for every flash, in ms. Positive: the sound came late. WHAT is one or more of
+
+  start   the first 5 s
+  loop    a timeline of 3 s, three times round
+  seek    jumps onto a beep and between beeps, forward and back, while playing and while paused
+  spans   set_spans to another list of clips and back, while playing
+  pause   30 s of pause, then on
+  asleep  a sound server that stops answering before the start, and once more while playing. Only
+          flashes a second or more after the server is back count
+  stop    how long the old sound goes on after set_spans, seek and pause: a tone, then silence
+
+or all of them. Each flash gives two numbers. The first is for its start. The second is for its end, and
+is the only one that a picture of a held start can give: that one is on the screen before the clock runs,
+so its start counts from the refresh the player chose. The picture's time is when the display said the
+refresh would be on the screen (`latency` checks that part); --offscreen has no display and uses the
+player's own times. Also counted: pictures that don't belong to the position the player was at, and the
+time from each call to the first new picture and to the first moving one.
+
+Exit status 1: a sound more than 4 ms from its picture, or a wrong picture."""
+import argparse, os, pathlib, signal, statistics, subprocess, sys, threading, time
 
 HERE = pathlib.Path(__file__).resolve().parent
 WORK = pathlib.Path(os.environ.get("ZONDA_HARNESS_SCRATCH", pathlib.Path.home() / ".cache/zonda/harness")) / "media"
 SECOND = 705_600_000
+LIMIT = 4.0
+FLASH = SECOND // 10
+WHOLE = [(0, 20, 0)]  # clips as (timeline_in, duration, source_in), in seconds
+OTHER = [(0, 6, 9), (6.5, 13, 3)]
+# duration of the timeline, clips, steps. A step is (ms, words); positions in seconds.
+ASLEEP = ((0.9, 3), (6, 7))  # seconds from the launch of the player
+RUNS = {
+    "start": (20, WHOLE, [(5200, "quit")]),
+    "loop": (3, [(0, 3, 2)], [(10200, "quit")]),
+    "seek": (20, WHOLE, [(2400, "seek", 7), (4700, "seek", 12.5), (7500, "seek", 3), (9400, "pause"), (9800, "seek", 5),
+                         (10300, "play"), (12600, "seek", 14.3), (14000, "quit")]),
+    "spans": (20, WHOLE, [(2400, "spans", 4, OTHER), (4900, "spans", 7, WHOLE), (7300, "spans", 5.7, OTHER), (10300, "quit")]),
+    "asleep": (20, WHOLE, [(0, "pause"), (1500, "play"), (11000, "quit")]),
+    "pause": (20, WHOLE, [(2600, "pause"), (32600, "play"), (35700, "quit")]),
+}
 
 
-def flash_spans():
-    """The clips file for one clip of all 20 s."""
-    subprocess.run([HERE / "make-media", WORK / "clips"], check=True)
-    spans = WORK / "flash.spans"
-    spans.write_text(f"duration {20 * SECOND}\nspan 0 {20 * SECOND} 0 {WORK}/clips/flash-and-beep.mp4\n")
-    return spans
+def write_spans(name, duration, clips, file="flash-and-beep.mp4"):
+    path = WORK / f"{name}.spans"
+    lines = [f"duration {int(duration * SECOND)}"]
+    lines += [f"span {int(a * SECOND)} {int(b * SECOND)} {int(c * SECOND)} {WORK}/clips/{file}" for a, b, c in clips]
+    path.write_text("\n".join(lines) + "\n")
+    return path
 
 
-def flashes(log):
-    """When each flash is due on the screen: the first picture whose time in the file is in the flash."""
-    out, lit = [], False
-    for line in log.splitlines():
-        word = line.split()
-        if word[:1] != ["picture"]:
-            continue
-        now = word[3] != "gap" and int(word[4]) % SECOND < SECOND // 10
-        if now and not lit:
-            out.append(int(word[1]))
-        lit = now
-    return out
+def play(spans, steps, options, asleep=()):
+    """Runs the player with a script. Returns what it logged and what beep-probe heard, as words."""
+    speaker = int(os.environ["ZONDA_PRIVATE_SPEAKER"])
+    timers = [threading.Timer(0.6 + at, os.kill, (speaker, what)) for a, b in asleep for at, what in ((a, signal.SIGSTOP), (b, signal.SIGCONT))]
+    for timer in timers:
+        timer.start()
+    script = WORK / "sync.steps"
+    script.write_text("".join(" ".join(map(str, s)) + "\n" for s in steps))
+    probe = subprocess.Popen([WORK / "beep-probe"], stdout=subprocess.PIPE, text=True)
+    time.sleep(0.6)
+    try:
+        run = subprocess.run([WORK / "player_check", spans, "--do", script, "--sound", "--log", *options],
+                             capture_output=True, text=True, timeout=90)
+        time.sleep(0.3)
+    finally:
+        probe.send_signal(signal.SIGTERM)
+        for timer in timers:
+            timer.cancel()
+        os.kill(speaker, signal.SIGCONT)
+        heard = [line.split() for line in probe.communicate()[0].splitlines()]
+    return [line.split() for line in run.stderr.splitlines()], heard
+
+
+def due(clips, duration, position):
+    """The picture that belongs at a position in ticks: (clip, its time in the file), or None in a gap."""
+    for i, (start, length, source) in enumerate(clips):
+        inside = position % int(duration * SECOND) - int(start * SECOND)
+        if 0 <= inside < length * SECOND:
+            return i, (inside + int(source * SECOND)) * 60 // SECOND * SECOND // 60
+    return None
+
+
+def judge(name, log, heard):
+    """The differences for the start and the end of each flash, and the count of wrong pictures."""
+    duration, clips, steps = RUNS[name]
+    beeps = [int(w[1]) for w in heard if w[0] == "beep"]
+    todo = [s for s in steps]
+    out, wrong, waits, lit, running, on, call = [], [], [], False, False, None, None
+    for w in log:
+        if w[0] == "call":
+            step = todo.pop(0)
+            if step[1] == "spans":
+                clips = step[3]
+            if step[1] != "play":
+                running, on, lit = False, None, False
+            call = [int(w[1]), step[1], int(w[2]), None]
+        elif w[0] == "start":
+            running = True
+            if lit:
+                on = int(w[1])
+            if call:
+                waits.append((*call[1:], (int(w[1]) - call[0]) / 1e6))
+                call = None
+        elif w[0] == "picture":
+            shown, position = int(w[1]), int(w[2])
+            now = None if w[3] == "gap" else (int(w[3]), int(w[4]))
+            if now != due(clips, duration, position):
+                wrong.append(" ".join(w))
+            if call and call[3] is None:
+                call[3] = (shown - call[0]) / 1e6
+            was, lit = lit, now is not None and now[1] % SECOND < FLASH
+            if running and lit and not was:
+                on = shown
+            if running and was and not lit and on:
+                beep = min(beeps, key=lambda b: abs(b - on), default=None)
+                heard_it = beep is not None and abs(beep - on) < 400e6
+                out.append(((beep - on) / 1e6, (beep - shown) / 1e6 + 100) if heard_it else None)
+                on = None
+        else:
+            print("  " + " ".join(w))
+    return out, wrong, waits
+
+
+def stop(options):
+    """The sound after a call that ends it: how long it goes on, in ms."""
+    tone, none = write_spans("tone", 12, [(0, 6, 0)], "plain-30.mp4"), write_spans("none", 12, [], "")
+    log, heard = play(tone, [(1500, "spans", 0, none), (2500, "spans", 0, tone), (4000, "seek", 8 * SECOND), (5000, "seek", 0),
+                             (6500, "pause"), (7500, "quit")], options)
+    quiet = [int(w[1]) for w in heard if w[0] == "quiet"]
+    calls = [(int(w[1]), w[4]) for w in log if w[0] == "call"]
+    ends = [(what, next(((q - at) / 1e6 for q in quiet if q > at), None)) for at, what in (calls[0], calls[2], calls[4])]
+    print("old sound after the call, ms:", ", ".join(f"{what} {'?' if e is None else f'{e:.1f}'}" for what, e in ends), flush=True)
 
 
 def main():
     if "ZONDA_PRIVATE" not in os.environ:  # never on the user's own screen and speaker
         return subprocess.run([HERE / "private", *sys.argv]).returncode
-    given = sys.argv[1:]
-    spans = given.pop(0) if given and not given[0].startswith("--") else flash_spans()
+    cli = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
+    cli.add_argument("--repeat", type=int, default=1)
+    cli.add_argument("--offscreen", action="store_true")
+    cli.add_argument("--log", type=pathlib.Path, help="keep what the player said and the probe heard")
+    cli.add_argument("what", nargs="*", metavar="WHAT")
+    o = cli.parse_args()
+    if unknown := set(o.what) - {*RUNS, "stop"}:
+        cli.error(f"unknown: {', '.join(unknown)}")
+    subprocess.run([HERE / "make-media", WORK / "clips"], check=True)
     flags = subprocess.run(["pkg-config", "--cflags", "--libs", "libpipewire-0.3"], check=True, capture_output=True, text=True).stdout.split()
-    WORK.mkdir(parents=True, exist_ok=True)
     subprocess.run(["cc", "-O2", "-o", WORK / "beep-probe", HERE / "beep-probe.c", *flags, "-lm"], check=True)
-    probe = subprocess.Popen([WORK / "beep-probe"], stdout=subprocess.PIPE, text=True)
-    time.sleep(0.6)
-    try:
-        play = subprocess.run([WORK / "player_check", spans, "--window-bench", "1200", "--sound", "--log", *given],
-                              capture_output=True, text=True, timeout=90)
-    finally:
-        probe.send_signal(signal.SIGTERM)
-        beeps = [int(line.split()[1]) for line in probe.communicate()[0].splitlines()]
-    print(play.stdout.strip())
-    print("".join(l + "\n" for l in play.stderr.splitlines() if not l.startswith("picture")), end="")
-    seen, off = flashes(play.stderr), []
-    for f in seen:
-        beep = min(beeps, key=lambda b: abs(b - f), default=None)
-        if beep is not None and abs(beep - f) < 400e6:
-            off.append((beep - f) / 1e6)
-    print(f"{len(seen)} flashes, {len(beeps)} beeps; sound after picture, ms:", " ".join(f"{e:+.1f}" for e in off))
-    if off:
-        print(f"mean {statistics.mean(off):+.2f}  min {min(off):+.2f}  max {max(off):+.2f}")
+    options, failed = ["--offscreen"] if o.offscreen else [], 0
+    for name in o.what or [*RUNS, "stop"]:
+        for i in range(1, o.repeat + 1):
+            load = os.getloadavg()[0]
+            print(f"== {name}{', offscreen' if o.offscreen else ''}, run {i}, load {load:.1f}")
+            if name == "stop":
+                stop(options)
+                continue
+            duration, clips, steps = RUNS[name]
+            script = []
+            for n, (ms, what, *rest) in enumerate(steps):
+                rest = [int(rest[0] * SECOND), *rest[1:]] if rest else []
+                if what == "spans":
+                    rest[1] = write_spans(f"sync-{n}", duration, rest[1])
+                script.append((ms, what, *rest))
+            log, heard = play(write_spans("sync", duration, clips), script, options, ASLEEP if name == "asleep" else ())
+            if o.log:
+                o.log.mkdir(parents=True, exist_ok=True)
+                (o.log / f"{name}{'-off' if o.offscreen else ''}-{i}.txt").write_text("".join(" ".join(w) + "\n" for w in log + heard))
+            found, wrong, waits = judge(name, log, heard)
+            print("sound after picture, ms:", " ".join("none" if f is None else f"{f[0]:+.1f}/{f[1]:+.1f}" for f in found))
+            counted = found[2:4] + found[-2:] if name == "asleep" else found
+            all_off = [abs(e) for f in counted if f for e in f]
+            print(f"largest {max(all_off, default=0):.2f}; {len(wrong)} wrong pictures", *wrong[:3])
+            if waits:
+                print("ms from call to first picture, to start:", ", ".join(f"{what} {'-' if a is None else f'{a:.0f}'}, {b:.0f}" for what, _, a, b in waits),
+                      f"; longest call {max(w[1] for w in waits) / 1e6:.2f}")
+            failed += not found or None in counted or max(all_off) > LIMIT or bool(wrong)
+            sys.stdout.flush()
+    print(f"{failed} runs over the limit" if failed else "all within the limit")
+    return failed > 0
 
 
 if __name__ == "__main__":

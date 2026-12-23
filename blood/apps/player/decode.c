@@ -263,7 +263,7 @@ static void *lane_main(void *arg) {
         l->trashed = 0;
         pthread_mutex_unlock(&l->mu);
         for (int i = 0; i < trashed; i++) drop(&trash[i]);
-        decode_clip(l, job, path, from, until, &sws);
+        if (path[0]) decode_clip(l, job, path, from, until, &sws);
         pthread_mutex_lock(&l->mu);
         if (l->job == job) l->done = true;
     }
@@ -275,9 +275,10 @@ static void *lane_main(void *arg) {
 uint64_t player_lanes(void) { return LANES; }
 
 // Starts lane `i` on a clip: its pictures for the source times `from` to `until`. Whatever the lane
-// held is dropped, and the file opens in the background.
+// held is dropped, and the file opens in the background. An empty path only drops it.
 void player_lane_start(uint64_t i, const uint8_t *path, uint64_t len, int64_t from, int64_t until) {
     Lane *l = &lanes[i];
+    if (!l->started && !len) { l->done = true; return; }
     if (!l->started) {
         pthread_mutex_init(&l->mu, NULL);
         pthread_cond_init(&l->cv, NULL);
@@ -358,14 +359,19 @@ static struct {
     pthread_mutex_t mu;
     pthread_cond_t cv;
     _Atomic bool quit;
+    _Atomic uint64_t cue; // raised when what is queued and decoded stops being wanted
+    uint64_t writing;     // the thread's own: the cue it decodes for
     Window q[WINDOWS];
     int head, count;
 } W = { .mu = PTHREAD_MUTEX_INITIALIZER, .cv = PTHREAD_COND_INITIALIZER };
 
-// Writes to the ring as it drains. NULL: silence. False: the player is closing.
+// Whether the player closes or went elsewhere.
+static bool stale(void) { return atomic_load(&W.quit) || atomic_load(&W.cue) != W.writing; }
+
+// Writes to the ring as it drains. NULL: silence. False: it is not wanted any more.
 static bool feed(const float *stereo, int64_t frames) {
     while (frames > 0) {
-        if (atomic_load(&W.quit)) return false;
+        if (stale()) return false;
         uint32_t n = ring_space();
         if (n > frames) n = (uint32_t)frames;
         if (n == 0) { nanosleep(&(struct timespec){ 0, 5000000 }, NULL); continue; }
@@ -429,7 +435,7 @@ static bool fit_resampler(Decoding *d, AVFrame *f) {
 static bool decode_window(Decoding *d, bool seeked) {
     AVFrame *f = av_frame_alloc();
     bool any = false, missed = false;
-    while (f && d->at < d->until && !atomic_load(&W.quit) && source_next(&d->src, f)) {
+    while (f && d->at < d->until && !stale() && source_next(&d->src, f)) {
         if (f->nb_samples == 0) continue;
         if (!any && seeked) {
             int64_t pts = f->best_effort_timestamp != AV_NOPTS_VALUE ? f->best_effort_timestamp : f->pts, t = 0;
@@ -475,10 +481,21 @@ static void *sound_main(void *arg) {
         pthread_mutex_lock(&W.mu);
         while (!W.count && !W.quit) pthread_cond_wait(&W.cv, &W.mu);
         if (W.count) { w = W.q[W.head]; W.head = (W.head + 1) % WINDOWS; W.count--; }
+        uint64_t cue = atomic_load(&W.cue);
         pthread_mutex_unlock(&W.mu);
         if (W.quit) return NULL;
+        if (cue != W.writing) { W.writing = cue; ring_cue(cue); }
         play_window(&w);
     }
+}
+
+// Stops the sound and forgets the windows. Those added next belong to `cue`.
+void player_sound_cue(uint64_t cue) {
+    ring_stop();
+    pthread_mutex_lock(&W.mu);
+    W.count = 0;
+    atomic_store(&W.cue, cue);
+    pthread_mutex_unlock(&W.mu);
 }
 
 // Queues the next `count` samples of the timeline: those of the file at `path` from sample `from`
@@ -508,6 +525,7 @@ void player_decode_close(void) {
     if (W.started) pthread_join(W.thread, NULL);
     W.started = W.quit = false;
     W.head = W.count = 0;
+    W.cue = W.writing = 0;
     for (int i = 0; i < LANES; i++) {
         Lane *l = &lanes[i];
         if (!l->started) continue;

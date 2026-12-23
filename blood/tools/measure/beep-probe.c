@@ -1,5 +1,6 @@
-// Listens to the default speaker's monitor and names the moment each beep starts, on the monotonic
-// clock: "beep NS". `sync` compares them with the pictures.
+// Listens to the default speaker's monitor and names the moments, on the monotonic clock, at which each
+// sound starts ("beep NS") and at which it ended ("quiet NS", said 0.1 s later). `sync` compares them
+// with the pictures.
 #define _GNU_SOURCE
 #include <math.h>
 #include <stdio.h>
@@ -9,7 +10,7 @@
 #include <spa/param/audio/format-utils.h>
 static struct pw_main_loop *loop;
 static struct pw_stream *st;
-static long quiet = 1 << 20;
+static long quiet = 1 << 20; // samples since the last one that was loud
 static void on_process(void *arg) {
     (void)arg;
     struct pw_time t;
@@ -22,8 +23,9 @@ static void on_process(void *arg) {
     // the lag was exactly one buffer at both 256 and 1024 frames.
     long long first = t.now - n * 1000000000LL / 48000 - (long long)(t.delay * 1000000000LL * t.rate.num / t.rate.denom);
     for (unsigned i = 0; s && i < n; i++) {
-        if (fabsf(s[i]) > 0.02f) { if (quiet > 4800) printf("beep %lld delay %lld n %u\n", first + i * 1000000000LL / 48000, (long long)t.delay, n); quiet = 0; }
-        else quiet++;
+        long long at = first + i * 1000000000LL / 48000;
+        if (fabsf(s[i]) > 0.02f) { if (quiet > 4800) printf("beep %lld\n", at); quiet = 0; }
+        else if (++quiet == 4800) printf("quiet %lld\n", at - 100000000LL);
     }
     fflush(stdout);
     pw_stream_queue_buffer(st, b);
