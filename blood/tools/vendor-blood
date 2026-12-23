@@ -1,0 +1,62 @@
+#!/bin/bash
+# Maintains vendor/blood: the parts of Blood we build from source, with our Linux host patch in them.
+#
+#   vendor-blood diff            what we changed in the vendored code
+#   vendor-blood update COMMIT   moves to another Blood commit, keeping our changes (three-way merge)
+#   vendor-blood finish          after `update` stopped on conflicts and you resolved and committed them
+#
+# Works in $ZONDA_BLOOD_SCRATCH (default: ~/.cache/zonda/blood-upstream). ZONDA_BLOOD_UPSTREAM names
+# a clone to read from instead of GitHub. After an update, run the tests listed in vendor/README.md.
+set -euo pipefail
+B=$(cd "$(dirname "$0")/.." && pwd)
+V=$B/vendor/blood
+PIN=$(cat "$B/vendor/blood.commit")
+UP=${ZONDA_BLOOD_UPSTREAM:-https://github.com/anomalyco/blood.git}
+S=${ZONDA_BLOOD_SCRATCH:-$HOME/.cache/zonda/blood-upstream}
+M=$S/merge
+
+# The files we take, at commit $1, as the whole contents of the merge folder.
+take() {
+    [ -d "$S/upstream" ] || git clone -q --filter=blob:none --no-checkout "$UP" "$S/upstream"
+    git -C "$S/upstream" cat-file -e "$1^{commit}" 2>/dev/null || git -C "$S/upstream" fetch -q origin "$1"
+    find "$M" -mindepth 1 -maxdepth 1 ! -name .git -exec rm -r {} +
+    git -C "$S/upstream" archive "$1" LICENSE THIRD-PARTY-NOTICES.md UNICODE-LICENSE.txt pkg/abi pkg/verify pkg/ui | tar -x -C "$M"
+    (cd "$M/pkg" && rm -r abi/export_tests ui/{android,desktop,examples,inbox,terminal,web} ui/android_vk_tests.blood)
+    # `batches` globs start at the workspace root, which is another folder here.
+    find "$M" -name package.blood -exec sed -i '/^    batches: \[/,/^    \]/d' {} +
+    printf '%s\n' '/// The vendored packages alone, for running their own tests from this folder.' \
+        'Workspace { members: ["pkg/**"] }' > "$M/workspace.blood"
+}
+commit() { git -C "$M" add -Af && git -C "$M" -c user.name=vendor -c user.email=vendor@localhost commit -qm "$1" --allow-empty; }
+
+# Leaves the merge folder on branch `new`, with commit $1 pristine and branch `ours` beside it.
+prepare() {
+    rm -rf "$M"; mkdir -p "$M"; git init -qb base "$M"
+    take "$PIN"; commit "Blood $PIN"
+    git -C "$M" checkout -qb ours
+    find "$M" -mindepth 1 -maxdepth 1 ! -name .git -exec rm -r {} +
+    git -C "$B" ls-files -z vendor/blood | (cd "$B" && tar -c --null -T -) | tar -x -C "$M" --strip-components=2
+    commit "Zonda's changes"
+    git -C "$M" checkout -qb new base
+}
+install_merged() {
+    [ -f "$S/target" ] || { echo "vendor-blood: no update to finish" >&2; exit 1; }
+    [ -z "$(git -C "$M" status --porcelain)" ] || { echo "vendor-blood: commit your resolution in $M first" >&2; exit 1; }
+    rsync -a --delete --exclude=.git --exclude=.blood --exclude=/pkg/ui/linux/third_party/lib "$M/" "$V/"
+    mv "$S/target" "$B/vendor/blood.commit"
+    echo "vendor/blood is now Blood $(cat "$B/vendor/blood.commit") with our changes. Run the tests in vendor/README.md, then commit."
+}
+
+case ${1:-} in
+diff)
+    prepare; git -C "$M" diff base ours ;;
+update)
+    [ $# = 2 ] || { echo "usage: vendor-blood update COMMIT" >&2; exit 2; }
+    prepare; take "$2"; commit "Blood $2"
+    git -C "$S/upstream" rev-parse "$2^{commit}" > "$S/target"
+    git -C "$M" -c user.name=vendor -c user.email=vendor@localhost merge -q ours -m "Zonda's changes" || {
+        echo "vendor-blood: resolve the conflicts in $M, commit there, then run: vendor-blood finish" >&2; exit 1; }
+    install_merged ;;
+finish) install_merged ;;
+*) sed -n '2,10s/^# \{0,1\}//p' "$0"; exit 2 ;;
+esac

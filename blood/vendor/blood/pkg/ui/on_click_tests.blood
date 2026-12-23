@@ -1,0 +1,218 @@
+namespace ui.on_click_tests
+
+@derive(Copy, Eq, Show)
+priv enum Msg {
+    Noop
+    Row
+    Delete
+    Card
+    Replaced
+    Dismiss
+    ScrollBad
+    FieldBad
+    Child
+    MemoRow
+}
+
+@derive(Copy, Eq)
+priv enum ChildMsg { Ping }
+
+priv fn wrap_child(move _m: ChildMsg) -> Msg { .Child }
+priv fn ignore_field(move _c: ui.FieldChange) -> Msg { .FieldBad }
+
+@derive(Copy)
+priv struct ClickApp {
+    last: Msg = .Noop
+    clicks: u64 = 0u64
+    disable_card: bool = false
+    show_backdrop: bool = false
+    clickable_backdrop: bool = false
+    replace_msg: bool = false
+    query_hover: bool = false
+    show_scope: bool = true
+    memo_rev: u64 = 1u64
+}
+
+priv fn click_app_draw(s: ClickApp, mut v: ui.View<Msg>) {
+    // Calling on_click on an empty view is a safe no-op.
+    v.on_click(.Noop)
+    v.stack("root", ui.Box { w: .Fixed(300.0), h: .Fixed(260.0) }) { mut v =>
+        v.col("body", ui.Box { w: .Fill, h: .Fill, gap: 8.0 }) { mut v =>
+            let body_id = v.scope_id()
+            let row_id = body_id.child("row")
+            // Clickable row containing a child delete button.
+            v.row("row", ui.Box { w: .Fixed(200.0), h: .Fixed(40.0) }) { mut v =>
+                v.on_click(.Row)
+                v.describe(0u8, "Open item")
+                v.text("lbl", "Item", ui.StyleId.none())
+                v.spacer("gap", .Fixed(80.0), .Fixed(1.0))
+                v.button_box("del", "Del", .Fixed(50.0), .Fixed(30.0), ui.StyleId.none(), .Delete)
+            }
+            // Clickable rect with optional disabled state and replacement message.
+            let card_st = v.style(ui.Style { bg: .Some(ui.Color.from_rgb(0x223344u32, 1.0)) })
+            v.rect("card", ui.Box { style: card_st, w: .Fixed(120.0), h: .Fixed(32.0) })
+            v.on_click(.Card)
+            if s.replace_msg { v.on_click(.Replaced) }
+            if s.disable_card { v.describe(ui.DISABLED, "Disabled card") }
+            // Clickable container inside a memoized col_rev.
+            v.col_rev("memo", s.memo_rev, ui.Box { w: .Fixed(120.0), h: .Fixed(24.0) }) { mut v =>
+                v.on_click(.MemoRow)
+                v.text("mlbl", "Memo", ui.StyleId.none())
+            }
+            // Scroll container and text field reject on_click without corrupting routing.
+            v.scroll("sc", ui.Box { w: .Fixed(120.0), h: .Fixed(24.0) }) { mut v =>
+                v.on_click(.ScrollBad)
+                v.spacer("tall", .Fixed(120.0), .Fixed(200.0))
+            }
+            v.text_field("tf", "Name", ui.TextField {}, ui.FieldSpec {}, ignore_field)
+            v.on_click(.FieldBad)
+            // View.scope guards against mutating an outer node before emitting any child.
+            if s.show_scope {
+                v.stack("outer", ui.Box { w: .Fixed(120.0), h: .Fixed(24.0) }) { mut v =>
+                    v.on_click(.Row)
+                    v.scope("sub", wrap_child) { mut cv =>
+                        cv.on_click(.Ping)
+                        cv.rect("inner", ui.Box { w: .Fixed(60.0), h: .Fixed(24.0) })
+                        cv.on_click(.Ping)
+                    }
+                }
+            }
+            if s.query_hover && v.is_hovered(row_id) {
+                v.text("row_hot", "HOT", ui.StyleId.none())
+            }
+        }
+        if s.show_backdrop {
+            let bd_st = v.style(ui.Style { overlay: true, blocks_input: true, bg: .Some(ui.Color.srgb(0u8, 0u8, 0u8, 0.5)) })
+            v.stack("backdrop", ui.Box { style: bd_st, w: .Fill, h: .Fill }) { mut v =>
+                if s.clickable_backdrop { v.on_click(.Dismiss) }
+            }
+        }
+    }
+}
+
+priv fn click_app_on(mut s: ClickApp, move msg: Msg, move cmds: ui.Cmds<Msg>) -> ui.Cmds<Msg> {
+    s.last = msg
+    s.clicks = s.clicks + 1u64
+    cmds
+}
+
+priv fn step_scene(mut w: ui.Scene<Msg>, app: ClickApp, mut sh: ui.FakeShell) {
+    let _ = w.step_with(app, mut sh, ui.OutlineText {}, click_app_draw)
+}
+
+priv fn rect_of(w: ui.Scene<Msg>, id: ui.Id) -> ui.Rect {
+    let .Some(ix) = w.slab.shown.find(id) else {
+        assert false
+        return ui.Rect.zero()
+    }
+    w.slab.shown.presented[ix]
+}
+
+priv fn click_at(mut w: ui.Scene<Msg>, mut app: ClickApp, x: f32, y: f32) {
+    w.input_with(mut app, .Move { x, y }, click_app_draw, click_app_on)
+    w.input_with(mut app, .Down { x, y }, click_app_draw, click_app_on)
+    w.input_with(mut app, .Up { x, y }, click_app_draw, click_app_on)
+}
+
+test "View.on_click routes clicks, nested child precedence, hover, replace-in-place, disabled, and a11y" {
+    let app = ClickApp {}
+    let w = ui.Scene.open<Msg>(64, 300.0, 260.0)
+    let sh = ui.FakeShell {}
+    w.prefer(.Instant)
+    step_scene(mut w, app, mut sh)
+
+    let body = ui.Id.root().child("root").child("body")
+    let row_id = body.child("row")
+    let del_id = row_id.child("del")
+    let card_id = body.child("card")
+    let memo_id = body.child("memo")
+    let sc_id = body.child("sc")
+    let tf_id = body.child("tf")
+    let outer_id = body.child("outer")
+    let inner_id = outer_id.child("sub").child("inner")
+
+    // Accessibility role becomes Role.Button for Seat.Plain clickable container.
+    let .Some(rix) = w.a11y.curr.find(row_id) else { assert false; return }
+    assert w.a11y.curr.nodes[rix].role == .Button
+    // Scroll container keeps Role.ScrollView and no msg slot.
+    let .Some(six) = w.slab.v.decl.find(sc_id) else { assert false; return }
+    assert w.slab.v.decl.msg[six.to_u64()] is .None
+    // Text field keeps Role.TextField and no msg slot.
+    let .Some(tix) = w.a11y.curr.find(tf_id) else { assert false; return }
+    assert w.a11y.curr.nodes[tix].role == .TextField
+    let .Some(tdecl) = w.slab.v.decl.find(tf_id) else { assert false; return }
+    assert w.slab.v.decl.msg[tdecl.to_u64()] is .None
+
+    // Click row background -> .Row; click child button -> .Delete.
+    let rr = rect_of(w, row_id)
+    let dr = rect_of(w, del_id)
+    click_at(mut w, mut app, rr.x + 2.0, rr.y + rr.h * 0.5)
+    assert app.last == .Row && app.clicks == 1u64
+    click_at(mut w, mut app, dr.x + dr.w * 0.5, dr.y + dr.h * 0.5)
+    assert app.last == .Delete && app.clicks == 2u64
+
+    // Hovering clickable row flips View.is_hovered.
+    app.query_hover = true
+    w.input_with(mut app, .Move { x: rr.x + 2.0, y: rr.y + rr.h * 0.5 }, click_app_draw, click_app_on)
+    w.invalidate()
+    step_scene(mut w, app, mut sh)
+    assert w.slab.v.decl.find(body.child("row_hot")) is .Some(_)
+
+    // Clickable rect and keyboard Activate work.
+    let cr = rect_of(w, card_id)
+    click_at(mut w, mut app, cr.x + cr.w * 0.5, cr.y + cr.h * 0.5)
+    assert app.last == .Card && app.clicks == 3u64
+    w.input_with(mut app, .Activate { id: card_id }, click_app_draw, click_app_on)
+    assert app.last == .Card && app.clicks == 4u64
+
+    // Calling on_click twice replaces message in place without growing actions.
+    app.replace_msg = true
+    w.invalidate()
+    step_scene(mut w, app, mut sh)
+    click_at(mut w, mut app, cr.x + cr.w * 0.5, cr.y + cr.h * 0.5)
+    assert app.last == .Replaced && app.clicks == 5u64
+
+    // Disabled clickable rect ignores clicks.
+    app.disable_card = true
+    w.invalidate()
+    step_scene(mut w, app, mut sh)
+    click_at(mut w, mut app, cr.x + cr.w * 0.5, cr.y + cr.h * 0.5)
+    assert app.clicks == 5u64
+
+    // Memoized col_rev keeps on_click across cached rebuilds.
+    let mr = rect_of(w, memo_id)
+    click_at(mut w, mut app, mr.x + mr.w * 0.5, mr.y + mr.h * 0.5)
+    assert app.last == .MemoRow && app.clicks == 6u64
+
+    // View.scope msg_floor keeps outer node's .Row intact while inner routes .Child.
+    let or_r = rect_of(w, outer_id)
+    let ir_r = rect_of(w, inner_id)
+    click_at(mut w, mut app, ir_r.x + ir_r.w * 0.5, ir_r.y + ir_r.h * 0.5)
+    assert app.last == .Child && app.clicks == 7u64
+    click_at(mut w, mut app, or_r.x + or_r.w - 4.0, or_r.y + or_r.h * 0.5)
+    assert app.last == .Row && app.clicks == 8u64
+
+    // Modal backdrop blocks underlying clickable row; clickable backdrop emits .Dismiss.
+    app.show_backdrop = true
+    app.clickable_backdrop = false
+    w.invalidate()
+    step_scene(mut w, app, mut sh)
+    click_at(mut w, mut app, rr.x + 2.0, rr.y + rr.h * 0.5)
+    assert app.clicks == 8u64
+    app.clickable_backdrop = true
+    w.invalidate()
+    step_scene(mut w, app, mut sh)
+    click_at(mut w, mut app, rr.x + 2.0, rr.y + rr.h * 0.5)
+    assert app.last == .Dismiss && app.clicks == 9u64
+
+    // Warm rebuild of View.on_click (outside View.scope's fresh child Vec) allocates zero heap memory.
+    app.show_scope = false
+    for _ in 0..4u64 {
+        w.invalidate()
+        step_scene(mut w, app, mut sh)
+    }
+    let before = std.perf.heap_allocs()
+    w.invalidate()
+    step_scene(mut w, app, mut sh)
+    assert std.perf.heap_allocs() == before
+}
