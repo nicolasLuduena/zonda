@@ -179,7 +179,7 @@ fn Shell.do_ask(mut s: Shell, from: PanelId, move ask: Ask) {
         .SetLocale(tag) => s.set_locale(tag)
         .Say(text) => s.desk.notice = if text == "" { .None } else { .Some(Notice { text: text.clone() }) }
         .SayRefused { project_dir, keeps_draft } => s.show_refused(project_dir, keeps_draft)
-        .Call { .. } | .Edit { .. } | .Undo | .Redo | .NewProject { .. } | .OpenProject { .. } | .PickFolder { .. } | .PickFiles { .. } | .ReadClipboard { .. } =>
+        .Call { .. } | .Edit { .. } | .Undo | .Redo | .NewProject { .. } | .OpenProject { .. } | .PickFolder { .. } | .PickFiles { .. } | .ReadClipboard { .. } | .WriteClipboard { .. } =>
             s.errands.push(Errand { from, ask: move ask })
     }
 }
@@ -192,7 +192,8 @@ priv fn Shell.tell(mut s: Shell, to: Option<PanelId>, event: Event) {
 /// What happens between two frames: takes in the news, sends what was asked for, looks after the
 /// system's dialog. Says whether the window has to be drawn anew.
 pub fn Shell.pump(mut s: Shell, orders: std.sync.Channel<Request>, news: std.sync.Channel<News>, mut sh: ui.Window) -> bool needs { std.sys.Clock, ui.LinuxDesktop, ui.WindowHost, std.sys.Fs } {
-    let changed = false
+    let changed = s.panels.copy_docs.load_journal_if_needed(s.desk)
+    s.panels.copy_docs.tick_clock(std.sys.Clock.now())
     // Every notice that is there now has been on screen.
     if s.desk.notice is .Some(n) && !n.seen { s.desk.notice = .Some(Notice { text: n.text.clone(), refused_for: n.refused_for.clone(), keeps_draft: n.keeps_draft, seen: true }) }
     if s.desk.headless && s.desk.status is .Connecting { changed = s.wait_for(news, HEADLESS_START_NS) || changed }
@@ -206,6 +207,7 @@ pub fn Shell.pump(mut s: Shell, orders: std.sync.Channel<Request>, news: std.syn
     }
     let dialog_changed = s.watch_dialog(sh)
     let img_changed = s.panels.canvas.sync_image(mut sh)
+    s.panels.copy_docs.flush_journal_if_dirty(s.desk)
     dialog_changed || img_changed || changed
 }
 
@@ -250,6 +252,13 @@ priv fn Shell.run(mut s: Shell, move errand: Errand, orders: std.sync.Channel<Re
                 s.settle()
                 return true
             }
+        }
+        .WriteClipboard { tag, text } => {
+            let ok = sh.clipboard_write(text)
+            let result: Result<str, str> = if ok { .Ok("") } else { .Err("clipboard write failed") }
+            s.tell(.Some(from), .Answer { tag: tag.clone(), result })
+            s.settle()
+            return true
         }
         _ => {}
     }
@@ -310,9 +319,9 @@ fn Shell.take_in(mut s: Shell, move news: News) {
             s.tell(.None, .Disconnected)
         }
         .Opened(picture) => s.opened(move picture)
-        .Synced { ours, picture } => {
+        .Synced { ours, history, picture } => {
             s.adopt(move picture)
-            s.tell(.None, .Synced { ours })
+            s.tell(.None, .Synced { ours, history })
         }
         .RecentChanged(recent) => s.desk.recent = move recent
         .Live(event) => s.tell(.None, .Live { event: move event })

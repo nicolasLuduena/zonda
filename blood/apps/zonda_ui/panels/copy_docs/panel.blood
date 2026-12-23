@@ -1,44 +1,557 @@
-/// Copy docs (U11): the texts that go with a deliverable.
-/// The editor is not built yet. README.md, "Panels", says how to fill this in. What is here is the
-/// frame's share of it: when a save counts as saved, and which doc a request made (`requests.blood`).
+/// Copy docs (U11): the Markdown editor that never loses a draft.
+///
+/// Wires `CopyDocEditorState`, `SocialCopyCatalog` (`audio_synth` voiceover discovery),
+/// `PendingSaveNotice`, `Request`, and the durable atomic crash-recovery journal to the shell's
+/// `on` / `hear` / `pump` lifecycle.
 namespace zonda_ui.panels.copy_docs
 
+pub const REQUEST: str = "copy-doc"
+priv const TAG_PLUGINS: str = "copy-doc-plugins"
+priv const TAG_COPY_DRAFT: str = "copy-doc-copy-recoverable"
+priv const TAG_PASTE_EDITOR: str = "copy-doc-paste-editor"
+priv const TAG_AUDIO_SYNTH_PREFIX: str = "copy-doc-audio-synth-"
+/// Minimum interval between consecutive recoverable-draft discards (300 ms), preventing a double
+/// click from accidentally discarding the next draft that shifts up under the cursor.
+priv const DISCARD_REPEAT_GUARD_NS: u64 = 300_000_000u64
+
 pub struct State {
+    pub editor: CopyDocEditorState = CopyDocEditorState.new()
+    pub catalog: SocialCopyCatalog = SocialCopyCatalog.new()
     /// The save that the mirror hasn't shown yet.
-    saving: Option<PendingSaveNotice> = .None
+    pub saving: Option<PendingSaveNotice> = .None
     /// Requests without an answer, oldest first. Send each with the tag `REQUEST`.
-    requests: Vec<Request> = []
-    /// Deliverable and doc that the editor shows.
-    open: Option<(str, str)> = .None
-    /// One line above the editor.
-    notice: str = ""
+    pub requests: Vec<Request> = []
+    /// Deliverable and doc that the editor shows (kept synced with `editor` for compatibility).
+    pub open: Option<(str, str)> = .None
+    /// One line above the editor (kept synced with `editor.status_notice()` for compatibility).
+    pub notice: str = ""
+    /// Copy Doc ID created by `NewDoc` waiting to become active once the mirror receives it.
+    pub pending_select_copy_doc_id: Option<str> = .None
+    /// In-flight voiceover synthesis request `(request_id, project_dir)`.
+    pub pending_audio_synth: Option<(u64, str)> = .None
+    pub next_audio_synth_id: u64 = 1u64
+    /// FIFO list of project dirs for in-flight `/v1/plugins` queries so stale replies are ignored.
+    pub plugins_pending_projects: Vec<Option<str>> = []
+    pub plugins_fetched_for: Option<str> = .None
+    /// Latest monotonic timestamp supplied by `Shell.pump` (0 when running pure unit tests).
+    pub now_ns: u64 = 0u64
+    pub last_discard_ns: Option<u64> = .None
+    /// Crash-recovery journal lifecycle flags.
+    pub journal_loaded: bool = false
+    pub journal_dirty: bool = false
+    pub journal_has_file: bool = false
+    pub journal_error: Option<str> = .None
 }
 
-pub const REQUEST: str = "copy-doc"
+pub enum Msg {
+    SelectDoc(str)
+    DraftChanged(str)
+    AppendText(str)
+    Backspace
+    InsertNewline
+    PasteRequest
+    Save
+    Revert
+    Undo
+    Redo
+    NewDoc
+    TogglePreview
+    ReloadExternal
+    CopyRecoverable(u64)
+    DiscardRecoverable(u64)
+    GenerateVoiceover
+    Nothing
+}
 
-@derive(Copy)
-pub enum Msg { Nothing }
+/// Whether a non-history Copy Doc transaction (`Save` / `Create`) is currently in flight.
+pub fn copy_doc_tx_in_flight(s: State) -> bool {
+    for r in s.requests {
+        if r != .History { return true }
+    }
+    false
+}
 
-pub fn view(mut v: ui.View<Msg>, _s: State, desk: zonda_ui.Desk) { zonda_ui.stub(mut v, "copy-docs", "U11", desk) }
+/// Updates the monotonic clock from `Shell.pump` for the discard double-click guard.
+pub fn State.tick_clock(mut s: State, now_ns: u64) {
+    s.now_ns = now_ns
+}
 
-/// Unsaved text of a project that is no longer open. Drawn in place of the tabs' content while there
-/// is no project.
-pub fn view_drafts(mut _v: ui.View<Msg>, _s: State, _desk: zonda_ui.Desk) {}
-
-pub fn on(mut _s: State, _msg: Msg, _desk: zonda_ui.Desk, mut _out: zonda_ui.Out, mut _cmds: ui.Cmds<zonda_ui.Msg>) {}
-
-pub fn hear(mut s: State, event: zonda_ui.Event, desk: zonda_ui.Desk, mut _out: zonda_ui.Out) {
-    match event {
-        .ProjectChanged | .Disconnected => { s.saving = .None; s.requests.clear(); s.open = .None; s.notice = "" }
-        .Synced { .. } => {
-            let words: Option<str> = if s.saving is .Some(save) { save.confirmed(desk) } else { .None }
-            if words is .Some(text) { s.saving = .None; s.notice = text.clone() }
+/// Loads crash-recovered drafts from `<config_dir>/copy_doc_drafts.json` once at startup.
+/// Returns `true` when at least one recovered draft was loaded so the UI invalidates.
+pub fn State.load_journal_if_needed(mut s: State, desk: zonda_ui.Desk) -> bool needs { std.sys.Fs } {
+    if s.journal_loaded { return false }
+    s.journal_loaded = true
+    let .Some(cfg) = desk.config_dir else { return false }
+    if cfg.is_empty() { return false }
+    let loaded = try load_draft_journal(cfg)
+    match loaded {
+        .Ok(drafts) => {
+            s.journal_error = .None
+            if drafts.is_empty() { return false }
+            s.journal_has_file = true
+            let added = s.editor.restore_recovered_drafts(drafts)
+            added > 0u64
         }
-        // By now the mirror holds what was made.
-        .Answer { tag, result } if tag == REQUEST => {
-            let asked = s.requests.try_remove(0)
-            if result is .Ok(_) && asked is .Some(request) { for made in request.written_docs() { s.open = .Some(made.clone()) } }
+        .Err(err) => {
+            s.journal_error = .Some("$err")
+            false
+        }
+    }
+}
+
+/// Atomically flushes the crash-recovery journal to `<config_dir>/copy_doc_drafts.json` whenever
+/// unsaved drafts changed since the last flush.
+pub fn State.flush_journal_if_dirty(mut s: State, desk: zonda_ui.Desk) needs { std.sys.Fs } {
+    if !s.journal_dirty { return }
+    s.journal_dirty = false
+    let .Some(cfg) = desk.config_dir else { return }
+    if cfg.is_empty() { return }
+    let drafts = s.editor.snapshot_unsaved_drafts()
+    if drafts.is_empty() && !s.journal_has_file { return }
+    let saved = try save_draft_journal(cfg, drafts)
+    match saved {
+        .Ok(_) => {
+            s.journal_has_file = true
+            s.journal_error = .None
+        }
+        .Err(err) => {
+            s.journal_error = .Some("$err")
+        }
+    }
+}
+
+priv fn sync_open_pair(mut s: State) {
+    if s.editor.active_deliverable_id() is .Some(d) && s.editor.active_copy_doc_id() is .Some(c) {
+        s.open = .Some((d, c))
+    } else {
+        s.open = .None
+    }
+}
+
+priv fn localize_copy_doc_error(desk: zonda_ui.Desk, key_or_reason: str) -> str {
+    let resolved = desk.say(key_or_reason)
+    if resolved != key_or_reason { return resolved }
+    desk.say_about("tx-dispatch-failed", "reason", key_or_reason)
+}
+
+priv fn request_plugins(mut s: State, desk: zonda_ui.Desk, mut out: zonda_ui.Out) {
+    if !desk.is_connected() { return }
+    let project_dir = desk.project_dir()
+    let params: Vec<(str, str)> = []
+    if project_dir is .Some(dir) {
+        params.push(("project", dir.clone()))
+    }
+    if desk.config_dir is .Some(cfg) && !cfg.is_empty() {
+        params.push(("config_dir", cfg.clone()))
+    }
+    let route_res = try zonda.client.build_query_route("/v1/plugins", params)
+    let .Ok(route) = move route_res else { return }
+    s.plugins_fetched_for = project_dir.clone()
+    s.plugins_pending_projects.push(project_dir.clone())
+    out.ask(.Call { tag: TAG_PLUGINS, route, body: .None, project_dir, edits: false })
+}
+
+priv fn sync_editor(mut s: State, desk: zonda_ui.Desk, force_replace_draft: bool) {
+    let .Some(m) = desk.mirror else {
+        let had = s.editor.has_any_dirty_draft()
+        s.editor.clear_for_project_switch()
+        s.open = .None
+        if had { s.journal_dirty = true }
+        return
+    }
+    let selected_deliv = desk.layout.selection.selected_deliverable_id.clone()
+    let before_snap = s.editor.snapshot_unsaved_drafts()
+    if s.pending_select_copy_doc_id is .Some(pending_id) {
+        if s.editor.active_copy_doc_id() == .Some(pending_id.clone()) {
+            s.pending_select_copy_doc_id = .None
+        } else if s.editor.select_copy_doc(m, selected_deliv, pending_id) is .Some(_) {
+            s.pending_select_copy_doc_id = .None
+            sync_open_pair(mut s)
+            if s.editor.snapshot_unsaved_drafts() != before_snap { s.journal_dirty = true }
+            return
+        }
+    }
+    let _ = s.editor.sync_with_mirror(m, selected_deliv, force_replace_draft)
+    sync_open_pair(mut s)
+    if s.editor.snapshot_unsaved_drafts() != before_snap { s.journal_dirty = true }
+}
+
+priv fn open_deliverable_with_unsaved_draft(s: State, mut out: zonda_ui.Out) {
+    if s.editor.is_dirty() || !s.editor.has_unsaved_draft_in_current_project() { return }
+    if s.editor.first_reachable_kept_draft() is .Some((deliv_id, _)) {
+        out.ask(.SelectDeliverable(.Some(deliv_id)))
+    }
+}
+
+priv fn trigger_save(mut s: State, desk: zonda_ui.Desk, mut out: zonda_ui.Out) {
+    if copy_doc_tx_in_flight(s) { return }
+    if !s.editor.is_dirty() { return }
+    if desk.mirror is .None { return }
+    let tx_label = desk.say("copy-doc-tx-update")
+    match s.editor.build_save_transaction_json(tx_label) {
+        .Ok(tx_json) => {
+            out.ask(.Say(""))
+            s.editor.set_error_message(.None)
+            s.editor.set_status_notice(.None)
+            s.notice = ""
+            if s.editor.active_copy_doc_path() is .Some(path) {
+                s.saving = .Some(PendingSaveNotice {
+                    path
+                    expected_content: s.editor.draft_content()
+                })
+            } else {
+                s.saving = .None
+            }
+            s.requests.push(.Save)
+            out.ask(.Edit { tag: REQUEST, transaction: move tx_json })
+        }
+        .Err(err_key) => {
+            s.saving = .None
+            let localized = localize_copy_doc_error(desk, err_key)
+            s.editor.set_error_message(.Some(localized))
+        }
+    }
+}
+
+priv fn trigger_new_doc(mut s: State, desk: zonda_ui.Desk, mut out: zonda_ui.Out) {
+    if copy_doc_tx_in_flight(s) { return }
+    let .Some(m) = desk.mirror else { return }
+    let .Some(deliv_id) = resolve_active_deliverable_id(m.project, desk.layout.selection.selected_deliverable_id) else {
+        return
+    }
+    let next_idx: u64 = if m.project.deliverables.get_view(deliv_id) is .Some(d) {
+        d.copy_docs.len() + 1u64
+    } else {
+        1u64
+    }
+    let title_args = zonda.i18n.Args.new()
+    title_args.number("index", next_idx.cast_signed())
+    let default_title = desk.say_with("copy-doc-default-title", title_args)
+    let tx_label = desk.say("copy-doc-tx-create")
+    let lang: Option<str> = .Some(desk.i18n.resolved_locale())
+
+    match build_create_copy_doc_transaction_json(
+        m.project,
+        m.copy_docs,
+        deliv_id,
+        default_title,
+        lang,
+        tx_label,
+    ) {
+        .Ok((doc, tx_json)) => {
+            out.ask(.Say(""))
+            s.editor.set_error_message(.None)
+            s.editor.set_status_notice(.None)
+            s.notice = ""
+            s.saving = .None
+            s.pending_select_copy_doc_id = .Some(doc.id.clone())
+            s.requests.push(.Create { deliverable_id: deliv_id.clone(), copy_doc_id: doc.id.clone() })
+            out.ask(.Edit { tag: REQUEST, transaction: move tx_json })
+        }
+        .Err(err_key) => {
+            s.saving = .None
+            let localized = localize_copy_doc_error(desk, err_key)
+            s.editor.set_error_message(.Some(localized))
+        }
+    }
+}
+
+priv fn trigger_generate_voiceover(mut s: State, desk: zonda_ui.Desk, mut out: zonda_ui.Out) {
+    if s.pending_audio_synth is .Some(_) { return }
+    let .Some(m) = desk.mirror else { return }
+    let tool_ids = s.catalog.audio_synth_tool_ids()
+    let default_tool: Option<str> = if tool_ids.is_empty() { .None } else { .Some(tool_ids[0u64].clone()) }
+    let fallback_locale = desk.i18n.resolved_locale()
+
+    match build_copy_doc_audio_synth_request(
+        m.project,
+        s.editor,
+        fallback_locale,
+        default_tool,
+        .None,
+        .None,
+    ) {
+        .Ok(req) => {
+            out.ask(.Say(""))
+            s.editor.set_error_message(.None)
+            s.editor.set_status_notice(.None)
+            s.notice = ""
+            let req_id = s.next_audio_synth_id
+            s.next_audio_synth_id = if s.next_audio_synth_id == std.u64.MAX { 1u64 } else { s.next_audio_synth_id + 1u64 }
+            s.pending_audio_synth = .Some((req_id, m.project_dir.clone()))
+            let body = req.to_daemon_body_json(m.project_dir, desk.config_dir)
+            out.call_project_edit(desk, "$TAG_AUDIO_SYNTH_PREFIX$req_id", "/v1/media-tools/audio-synth", .Some(body))
+        }
+        .Err(err_key) => {
+            let localized_reason = localize_copy_doc_error(desk, err_key)
+            let msg = desk.say_about("audio-synth-failed-notice", "reason", localized_reason)
+            s.editor.set_status_notice(.None)
+            s.notice = ""
+            s.editor.set_error_message(.Some(msg.clone()))
+            out.ask(.Say(msg))
+        }
+    }
+}
+
+pub fn on(mut s: State, msg: Msg, desk: zonda_ui.Desk, mut out: zonda_ui.Out, mut _cmds: ui.Cmds<zonda_ui.Msg>) {
+    match msg {
+        .SelectDoc(doc_id) => {
+            s.pending_select_copy_doc_id = .None
+            s.saving = .None
+            let .Some(m) = desk.mirror else { return }
+            let selected_deliv = desk.layout.selection.selected_deliverable_id.clone()
+            if s.editor.select_copy_doc(m, selected_deliv, doc_id) is .Some(_) {
+                sync_open_pair(mut s)
+                s.notice = ""
+                s.journal_dirty = true
+            }
+        }
+        .DraftChanged(next) => {
+            if s.editor.active_copy_doc_id() is .None { return }
+            if s.editor.draft_content() != next {
+                s.editor.set_draft_content(next)
+                s.saving = .None
+                s.notice = ""
+                s.journal_dirty = true
+            }
+        }
+        .AppendText(chunk) => {
+            if s.editor.active_copy_doc_id() is .None || chunk.is_empty() { return }
+            let next = s.editor.draft_content()
+            next.push(chunk)
+            s.editor.set_draft_content(next)
+            s.saving = .None
+            s.notice = ""
+            s.journal_dirty = true
+        }
+        .Backspace => {
+            if s.editor.active_copy_doc_id() is .None { return }
+            let cur = s.editor.draft_content()
+            if cur.is_empty() { return }
+            let next = pop_last_grapheme(cur)
+            s.editor.set_draft_content(next)
+            s.saving = .None
+            s.notice = ""
+            s.journal_dirty = true
+        }
+        .InsertNewline => {
+            if s.editor.active_copy_doc_id() is .None { return }
+            let next = s.editor.draft_content()
+            next.push("\n")
+            s.editor.set_draft_content(next)
+            s.saving = .None
+            s.notice = ""
+            s.journal_dirty = true
+        }
+        .PasteRequest => {
+            if s.editor.active_copy_doc_id() is .None { return }
+            out.ask(.ReadClipboard { tag: TAG_PASTE_EDITOR })
+        }
+        .Save => trigger_save(mut s, desk, mut out)
+        .Revert => {
+            if s.editor.active_copy_doc_id() is .None { return }
+            s.saving = .None
+            s.notice = ""
+            let _ = s.editor.revert_draft()
+            s.journal_dirty = true
+        }
+        .Undo => {
+            if !desk.is_command_enabled("edit.undo") { return }
+            s.saving = .None
+            s.notice = ""
+            s.editor.set_error_message(.None)
+            s.editor.set_status_notice(.None)
+            out.ask(.Say(""))
+            out.ask(.Undo)
+        }
+        .Redo => {
+            if !desk.is_command_enabled("edit.redo") { return }
+            s.saving = .None
+            s.notice = ""
+            s.editor.set_error_message(.None)
+            s.editor.set_status_notice(.None)
+            out.ask(.Say(""))
+            out.ask(.Redo)
+        }
+        .NewDoc => trigger_new_doc(mut s, desk, mut out)
+        .TogglePreview => s.editor.toggle_preview()
+        .ReloadExternal => {
+            s.saving = .None
+            s.notice = ""
+            let _ = s.editor.accept_external_update()
+            s.journal_dirty = true
+        }
+        .CopyRecoverable(id) => {
+            if s.editor.recoverable_draft_text(id) is .Some(text) {
+                out.ask(.WriteClipboard { tag: TAG_COPY_DRAFT, text })
+            }
+        }
+        .DiscardRecoverable(id) => {
+            if s.now_ns > 0u64 && s.last_discard_ns is .Some(last) {
+                if s.now_ns >= last && (s.now_ns - last) < DISCARD_REPEAT_GUARD_NS { return }
+            }
+            if s.editor.discard_recoverable_draft(id) {
+                if s.now_ns > 0u64 { s.last_discard_ns = .Some(s.now_ns) }
+                s.journal_dirty = true
+            }
+        }
+        .GenerateVoiceover => trigger_generate_voiceover(mut s, desk, mut out)
+        .Nothing => {}
+    }
+}
+
+pub fn hear(mut s: State, event: zonda_ui.Event, desk: zonda_ui.Desk, mut out: zonda_ui.Out) {
+    match event {
+        .ProjectChanged => {
+            s.saving = .None
+            s.requests.clear()
+            s.pending_select_copy_doc_id = .None
+            s.pending_audio_synth = .None
+            s.notice = ""
+            s.plugins_fetched_for = .None
+            sync_editor(mut s, desk, false)
+            open_deliverable_with_unsaved_draft(s, mut out)
+            if desk.is_connected() { request_plugins(mut s, desk, mut out) }
+            s.journal_dirty = true
+        }
+        .Connected => {
+            s.pending_audio_synth = .None
+            sync_editor(mut s, desk, false)
+            let cur_dir = desk.project_dir()
+            if s.plugins_fetched_for != cur_dir {
+                request_plugins(mut s, desk, mut out)
+            }
+        }
+        .Disconnected => {
+            // Keep unsaved drafts intact across daemon disconnects! Only clear in-flight requests.
+            s.saving = .None
+            s.requests.clear()
+            s.pending_select_copy_doc_id = .None
+            s.pending_audio_synth = .None
+            s.plugins_pending_projects.clear()
+            s.plugins_fetched_for = .None
+            s.notice = ""
+        }
+        .SelectionChanged => {
+            s.pending_select_copy_doc_id = .None
+            sync_editor(mut s, desk, false)
+        }
+        .EventsMissed => {
+            sync_editor(mut s, desk, false)
+            if desk.is_connected() { request_plugins(mut s, desk, mut out) }
+        }
+        .Synced { ours: _, history } => {
+            sync_editor(mut s, desk, history)
+            let words: Option<str> = if s.saving is .Some(save) { save.confirmed(desk) } else { .None }
+            if words is .Some(text) {
+                s.saving = .None
+                s.notice = text.clone()
+                s.editor.set_status_notice(.Some(text))
+            }
+        }
+        .Clipboard { tag, text } => {
+            if tag == TAG_PASTE_EDITOR && s.editor.active_copy_doc_id() is .Some(_) && !text.is_empty() {
+                let next = s.editor.draft_content()
+                next.push(text)
+                s.editor.set_draft_content(next)
+                s.saving = .None
+                s.notice = ""
+                s.journal_dirty = true
+            }
+        }
+        .Refused { tag, project_dir } => {
+            if tag == REQUEST {
+                let asked = s.requests.try_remove(0u64)
+                s.pending_select_copy_doc_id = .None
+                s.saving = .None
+                if asked is .Some(.Save) && s.editor.keeps_draft_of(project_dir) {
+                    out.ask(.SayRefused { project_dir: project_dir.clone(), keeps_draft: true })
+                }
+            } else if tag == TAG_PLUGINS {
+                let _ = s.plugins_pending_projects.try_remove(0u64)
+            } else if tag.starts_with(TAG_AUDIO_SYNTH_PREFIX) {
+                if s.pending_audio_synth is .Some((req_id, _)) && tag == "$TAG_AUDIO_SYNTH_PREFIX$req_id" {
+                    s.pending_audio_synth = .None
+                }
+            }
+        }
+        .Answer { tag, result } => {
+            if tag == REQUEST {
+                let asked = s.requests.try_remove(0u64)
+                match result {
+                    .Ok(_) => {
+                        if asked is .Some(request) {
+                            let written = request.written_docs()
+                            for (deliv_id, copy_doc_id) in written {
+                                let _ = s.editor.replace_draft_of(deliv_id, copy_doc_id)
+                                s.open = .Some((deliv_id.clone(), copy_doc_id.clone()))
+                            }
+                            if !written.is_empty() { s.journal_dirty = true }
+                        }
+                    }
+                    .Err(reason) => {
+                        s.pending_select_copy_doc_id = .None
+                        s.saving = .None
+                        if asked is .Some(req) && req != .History {
+                            let localized = localize_copy_doc_error(desk, reason)
+                            s.editor.set_error_message(.Some(localized))
+                        }
+                    }
+                }
+            } else if tag == TAG_PLUGINS {
+                let expected_dir = s.plugins_pending_projects.try_remove(0u64)
+                let stale = if expected_dir is .Some(exp) { exp != desk.project_dir() } else { false }
+                if !stale && result is .Ok(body) {
+                    if SocialCopyCatalog.from_plugins_json(body) is .Ok(cat) {
+                        s.catalog = move cat
+                    }
+                }
+            } else if tag == TAG_COPY_DRAFT {
+                if result is .Err(_) {
+                    out.ask(.Say(desk.say("copy-doc-recoverable-copy-failed")))
+                }
+            } else if tag.starts_with(TAG_AUDIO_SYNTH_PREFIX) {
+                handle_audio_synth_answer(mut s, tag, result, desk, mut out)
+            }
         }
         _ => {}
+    }
+}
+
+priv fn handle_audio_synth_answer(
+    mut s: State,
+    tag: str,
+    result: Result<str, str>,
+    desk: zonda_ui.Desk,
+    mut out: zonda_ui.Out,
+) {
+    let .Some((pending_id, pending_dir)) = s.pending_audio_synth.clone() else { return }
+    if tag != "$TAG_AUDIO_SYNTH_PREFIX$pending_id" { return }
+    if !desk.is_open(pending_dir) { return }
+    s.pending_audio_synth = .None
+    match result {
+        .Ok(body) => match parse_audio_synth_response_path(body) {
+            .Ok(rel_path) => {
+                out.ask(.Say(""))
+                s.editor.set_error_message(.None)
+                let notice = desk.say_about("audio-synth-completed-notice", "path", rel_path)
+                s.notice = notice.clone()
+                s.editor.set_status_notice(.Some(notice))
+            }
+            .Err(reason) => {
+                let msg = desk.say_about("audio-synth-failed-notice", "reason", reason)
+                s.notice = ""
+                s.editor.set_status_notice(.None)
+                s.editor.set_error_message(.Some(msg.clone()))
+                out.ask(.Say(msg))
+            }
+        }
+        .Err(reason) => {
+            let msg = desk.say_about("audio-synth-failed-notice", "reason", reason)
+            s.notice = ""
+            s.editor.set_status_notice(.None)
+            s.editor.set_error_message(.Some(msg.clone()))
+            out.ask(.Say(msg))
+        }
     }
 }

@@ -1,0 +1,581 @@
+/// Translated from `crates/zonda-ui/tests/acceptance_copy_doc_editor.rs` and unit tests in
+/// `crates/zonda-ui/src/copy_doc_editor.rs` (omitting social copy templates and the platform
+/// character-limit bar per #213 while testing all kept constants, UAX #29 graphemes,
+/// `CopyDocEditorState`, `SocialCopyCatalog` (`audio_synth`), `build_copy_doc_audio_synth_request`,
+/// i18n coverage, and headless UI edit/save/undo/redo/preview/external-sync flows).
+namespace zonda_ui.panels.copy_docs
+
+priv const TEST_INITIAL_CAPTION_EN: str = "Launch cut ready for review."
+priv const TEST_TYPED_SUFFIX_EN: str = " #zonda"
+priv const TEST_INITIAL_SCRIPT_EN: str = "# Voiceover Script\n\nKeep the pacing tight.\n"
+priv const TEST_SPANISH_COPY: str = "¡Campaña áéíóúñ¿¡ lista!"
+
+priv fn sample_project_with_docs(
+    title: str,
+    timed: bool,
+    docs: [(str, str, str, Option<str>, str)],
+) -> (zonda.doc.Project, Map<str, str>) fails { zonda.doc.DocError } {
+    let base_json = if timed {
+        """
+        {"schema_version":1,"title":${zonda_ui.json_text(title)},"created_at":"2026-12-16T00:00:00Z","updated_at":"2026-12-16T00:00:00Z",
+         "compositions":{"comp-social":{"id":"comp-social","name":"Social Cut","body":{"kind":"timed","timeline":{"width":1080,"height":1920,"background":{"r":0.08,"g":0.09,"b":0.13,"a":1.0},"frame_rate":{"num":30,"den":1},"duration":705600000,"tracks":[]}}}},
+         "deliverables":{}}
+        """
+    } else {
+        """
+        {"schema_version":1,"title":${zonda_ui.json_text(title)},"created_at":"2026-12-16T00:00:00Z","updated_at":"2026-12-16T00:00:00Z",
+         "compositions":{"comp-social":{"id":"comp-social","name":"Social Cut","body":{"kind":"static","pages":[{"id":"page-1","name":"Slide 1","width":1080,"height":1350,"background":{"r":0.08,"g":0.09,"b":0.13,"a":1.0},"layers":[]}]}}},
+         "deliverables":{}}
+        """
+    }
+    let project = zonda.doc.Project.from_json_str(base_json)?
+    let copy_docs: Vec<zonda.doc.CopyDoc> = []
+    let body_map: Map<str, str> = Map.new()
+    for (id, doc_title, path, lang, body) in docs {
+        copy_docs.push(zonda.doc.CopyDoc { id: id.clone(), title: doc_title.clone(), path: path.clone(), language: lang.clone() })
+        body_map.insert(path.clone(), body.clone())
+    }
+    project.deliverables.insert("deliv-social", zonda.doc.Deliverable {
+        id: "deliv-social"
+        name: "Campaign Post"
+        composition_id: "comp-social"
+        format: if timed { .Mp4 } else { .Png }
+        width: 1080u32
+        height: if timed { 1920u32 } else { 1350u32 }
+        copy_docs
+    })
+    (project, body_map)
+}
+
+priv fn sample_mirror(
+    dir: str,
+    rev: u64,
+    timed: bool,
+    docs: [(str, str, str, Option<str>, str)],
+) -> zonda_ui.Mirror fails { zonda.doc.DocError } {
+    let (project, body_map) = sample_project_with_docs("State Studio", timed, docs)?
+    zonda_ui.Mirror { project_dir: dir.clone(), revision: rev, project, copy_docs: body_map }
+}
+
+test "copy_doc_editor constants, CopyLimitStatusUi, and audio_synth plugins catalog parsing" {
+    assert COPY_DOC_EDITOR_PANEL_KEY == "copy-doc-editor-panel"
+    assert COPY_DOC_EDITOR_INPUT_KEY == "copy-doc-editor-input"
+    assert COPY_DOC_SAVE_BTN_KEY == "copy-doc-save-btn"
+    assert COPY_DOC_REVERT_BTN_KEY == "copy-doc-revert-btn"
+    assert COPY_DOC_RECOVERABLE_PANEL_KEY == "copy-doc-recoverable-panel"
+    assert COPY_DOC_UNDO_BTN_KEY == "copy-doc-undo-btn"
+    assert COPY_DOC_REDO_BTN_KEY == "copy-doc-redo-btn"
+    assert COPY_DOC_NEW_BTN_KEY == "copy-doc-new-btn"
+    assert COPY_DOC_CHAR_COUNTER_KEY == "copy-doc-char-counter"
+    assert COPY_DOC_DIRTY_BADGE_KEY == "copy-doc-dirty-badge"
+    assert COPY_DOC_SYNC_NOTICE_KEY == "copy-doc-sync-notice"
+    assert COPY_DOC_RELOAD_EXTERNAL_BTN_KEY == "copy-doc-reload-external-btn"
+    assert COPY_DOC_GENERATE_VOICEOVER_BTN_KEY == "copy-doc-generate-voiceover-btn"
+
+    assert CopyLimitStatusUi.Ok != CopyLimitStatusUi.Warning
+    assert CopyLimitStatusUi.Warning != CopyLimitStatusUi.Overflow
+
+    // Parse /v1/plugins JSON with valid audio_synth tools, non-audio_synth tools, duplicates, and hostile IDs.
+    let plugins_json = """
+        {
+          "plugins": [],
+          "media_tools": [
+            {"tool": {"id": "tts-zeta", "kind": "audio_synth"}},
+            {"tool": {"id": "img-gen", "kind": "image_gen"}},
+            {"tool": {"id": "tts-alpha", "kind": "audio_synth"}},
+            {"tool": {"id": "tts-alpha", "kind": "audio_synth"}},
+            {"tool": {"id": "../evil", "kind": "audio_synth"}},
+            {"tool": {"id": "bad/slash", "kind": "audio_synth"}},
+            {"tool": {"id": "", "kind": "audio_synth"}}
+          ]
+        }
+        """
+    let cat = SocialCopyCatalog.from_plugins_json(plugins_json)
+    assert cat is .Ok(c)
+        && c.has_audio_synth_tool()
+        && c.audio_synth_tool_ids() == ["tts-alpha", "tts-zeta"]
+
+    let empty_cat = SocialCopyCatalog.from_plugins_json("{\"media_tools\":[]}")
+    assert empty_cat is .Ok(c) && !c.has_audio_synth_tool() && c.audio_synth_tool_ids().is_empty()
+
+    // Adversarial top-level JSON rejected cleanly.
+    assert SocialCopyCatalog.from_plugins_json("\"not-an-object\"").is_err()
+    assert SocialCopyCatalog.from_plugins_json("42").is_err()
+    assert SocialCopyCatalog.from_plugins_json("not json").is_err()
+}
+
+test "UAX #29 grapheme counting, pop_last_grapheme, and preview snippet across Spanish and emoji" {
+    let spanish = "¡Diseño áéíóúñ¿¡!"
+    assert count_graphemes(spanish) == 17u64
+    assert spanish.len() > 17u64
+    assert count_graphemes("e\u{0301}") == 1u64
+    assert count_graphemes("👨‍👩‍👧‍👦") == 1u64
+    assert count_graphemes("🇦🇷") == 1u64
+    assert count_graphemes(TEST_SPANISH_COPY) == 24u64
+    assert TEST_SPANISH_COPY.len() == 34u64
+    assert count_graphemes("") == 0u64
+
+    assert pop_last_grapheme("abc") == "ab"
+    assert pop_last_grapheme("hi 👨‍👩‍👧‍👦") == "hi "
+    assert pop_last_grapheme("e\u{0301}") == ""
+    assert pop_last_grapheme("") == ""
+
+    let multiline = "Line 1\nLine 2\r\n${"á".repeat(300u64)}"
+    let snippet = copy_doc_preview_snippet(multiline, MAX_COPY_DOC_PREVIEW_CHARS)
+    assert count_graphemes(snippet) == MAX_COPY_DOC_PREVIEW_CHARS
+    assert !snippet.contains("\n") && !snippet.contains("\r")
+    assert snippet.starts_with("Line 1 Line 2  ááá")
+}
+
+test "copy_doc_editor state transactions, external updates, tab switching, and adversarial guards" {
+    let docs: Vec<(str, str, str, Option<str>, str)> = [
+        ("copy-caption", "Hero Caption", "docs/caption.md", .Some("en"), TEST_INITIAL_CAPTION_EN)
+        ("copy-script", "Voiceover Script", "docs/script.md", .Some("en"), TEST_INITIAL_SCRIPT_EN)
+    ]
+    let m = sample_mirror("/zonda-tests/state-studio", 1u64, false, docs)?
+
+    // Active deliverable resolution.
+    assert resolve_active_deliverable_id(m.project, .Some("deliv-social")) == .Some("deliv-social")
+    assert resolve_active_deliverable_id(m.project, .Some("nonexistent")) == .Some("deliv-social")
+    assert resolve_active_deliverable_id(m.project, .None) == .Some("deliv-social")
+    let empty_proj = zonda.doc.Project.new("Empty", "2026-12-16T00:00:00Z")?
+    assert resolve_active_deliverable_id(empty_proj, .None) is .None
+
+    let editor = CopyDocEditorState.new()
+    assert editor.active_copy_doc_id() is .None && !editor.is_dirty()
+    assert editor.build_save_transaction_json("Save") == .Err("copy-doc-err-no-active-doc")
+
+    assert editor.sync_with_mirror(m, .Some("deliv-social"), false) == .Some(TEST_INITIAL_CAPTION_EN)
+    assert editor.active_deliverable_id() == .Some("deliv-social")
+    assert editor.active_copy_doc_id() == .Some("copy-caption")
+    assert editor.active_copy_doc_path() == .Some("docs/caption.md")
+    assert editor.committed_content() == TEST_INITIAL_CAPTION_EN
+    assert editor.draft_content() == TEST_INITIAL_CAPTION_EN
+    assert !editor.is_dirty() && !editor.has_external_update()
+
+    // Idempotent sync returns None.
+    assert editor.sync_with_mirror(m, .Some("deliv-social"), false) is .None
+
+    // Editing marks dirty and builds a valid UpdateCopyDoc transaction JSON.
+    let edited = "$TEST_INITIAL_CAPTION_EN$TEST_TYPED_SUFFIX_EN"
+    editor.set_draft_content(edited)
+    assert editor.is_dirty() && editor.draft_content() == edited
+
+    // Selecting already-active tab preserves unsaved draft.
+    assert editor.select_copy_doc(m, .Some("deliv-social"), "copy-caption") is .None
+    assert editor.is_dirty() && editor.draft_content() == edited
+
+    let save_tx = editor.build_save_transaction_json("Save caption")
+    assert save_tx is .Ok(json)
+        && json.contains("\"type\":\"update_copy_doc\"")
+        && json.contains("\"deliverable_id\":\"deliv-social\"")
+        && json.contains("\"copy_doc_id\":\"copy-caption\"")
+        && json.contains("#zonda")
+
+    // Adversarial validation: oversized and NUL bytes rejected before dispatch.
+    editor.set_draft_content("x".repeat(zonda.doc.MAX_COPY_DOC_BYTES + 1u64))
+    assert editor.build_save_transaction_json("Oversized") == .Err("copy-doc-err-content-too-large")
+    editor.set_draft_content("Hostile\0NUL copy")
+    assert editor.build_save_transaction_json("NUL") == .Err("copy-doc-err-content-nul")
+
+    // Revert restores committed content.
+    assert editor.revert_draft() == TEST_INITIAL_CAPTION_EN
+    assert !editor.is_dirty()
+
+    // External update while clean updates immediately.
+    let ext_v1 = "Updated by external ACP agent V1.\n"
+    let m2 = sample_mirror("/zonda-tests/state-studio", 2u64, false, [
+        ("copy-caption", "Hero Caption", "docs/caption.md", .Some("en"), ext_v1.clone())
+        ("copy-script", "Voiceover Script", "docs/script.md", .Some("en"), TEST_INITIAL_SCRIPT_EN)
+    ])?
+    assert editor.sync_with_mirror(m2, .Some("deliv-social"), false) == .Some(ext_v1.clone())
+    assert editor.draft_content() == ext_v1 && !editor.is_dirty() && !editor.has_external_update()
+
+    // External update while dirty preserves local draft and sets has_external_update().
+    editor.set_draft_content("Local unsaved edit")
+    let ext_v2 = "Updated by external ACP agent V2.\n"
+    let m3 = sample_mirror("/zonda-tests/state-studio", 3u64, false, [
+        ("copy-caption", "Hero Caption", "docs/caption.md", .Some("en"), ext_v2.clone())
+        ("copy-script", "Voiceover Script", "docs/script.md", .Some("en"), TEST_INITIAL_SCRIPT_EN)
+    ])?
+    assert editor.sync_with_mirror(m3, .Some("deliv-social"), false) is .None
+    assert editor.draft_content() == "Local unsaved edit"
+    assert editor.committed_content() == ext_v2
+    assert editor.has_external_update()
+
+    // Accepting external update replaces draft and clears flags.
+    assert editor.accept_external_update() == ext_v2
+    assert !editor.is_dirty() && !editor.has_external_update()
+
+    // Tab switching preserves drafts per document.
+    assert editor.select_copy_doc(m3, .Some("deliv-social"), "copy-script") == .Some(TEST_INITIAL_SCRIPT_EN)
+    assert editor.active_copy_doc_id() == .Some("copy-script")
+    assert editor.select_copy_doc(m3, .Some("deliv-social"), "unknown-doc") is .None
+
+    // Create Copy Doc avoids path/ID collisions and validates deliverable/language/exhaustion.
+    let created = build_create_copy_doc_transaction_json(
+        m.project, m.copy_docs, "deliv-social", "New Copy Doc", .Some("es"), "Create Copy Doc"
+    )
+    assert created is .Ok((doc, json))
+        && doc.path == "docs/copy.md"
+        && doc.language == .Some("es")
+        && json.contains("\"type\":\"create_copy_doc\"")
+
+    assert build_create_copy_doc_transaction_json(
+        m.project, m.copy_docs, "../bad", "Title", .None, "Create"
+    ) is .Err("copy-doc-err-invalid-deliverable")
+    assert build_create_copy_doc_transaction_json(
+        m.project, m.copy_docs, "missing-deliv", "Title", .None, "Create"
+    ) is .Err("copy-doc-err-deliverable-not-found")
+    assert build_create_copy_doc_transaction_json(
+        m.project, m.copy_docs, "deliv-social", "Title", .Some("not a valid tag!!!"), "Create"
+    ) is .Err("copy-doc-err-invalid-language")
+
+    let saturated: Map<str, str> = Map.new()
+    for idx in 1u64..(MAX_NEW_COPY_DOC_ATTEMPTS + 1u64) {
+        let p = if idx == 1u64 { "docs/copy.md" } else { "docs/copy-$idx.md" }
+        saturated.insert(p, "occupied")
+    }
+    assert build_create_copy_doc_transaction_json(
+        m.project, saturated, "deliv-social", "Title", .None, "Create"
+    ) is .Err("copy-doc-err-path-allocation-failed")
+}
+
+test "build_copy_doc_audio_synth_request handles clean vs dirty, static vs timed, and validation" {
+    let m_static = sample_mirror("/zonda-tests/vo-static", 1u64, false, [
+        ("copy-script", "Script", "docs/script.md", .Some("es"), "Hola mundo")
+    ])?
+    let editor = CopyDocEditorState.new()
+    assert build_copy_doc_audio_synth_request(m_static.project, editor, "en", .Some("tts-1"), .None, .None) is .Err("copy-doc-err-no-active-doc")
+
+    let _ = editor.sync_with_mirror(m_static, .Some("deliv-social"), false)
+    // Clean doc -> passes copy_doc_path, omits text, static deliverable omits timeline placement.
+    let clean_req = build_copy_doc_audio_synth_request(m_static.project, editor, "en", .Some("tts-1"), .Some("voice-es"), .Some(1.0f32))
+    assert clean_req is .Ok(r)
+        && r.copy_doc_path == .Some("docs/script.md")
+        && r.text is .None
+        && r.language == "es"
+        && r.tool_id == .Some("tts-1")
+        && r.deliverable_id is .None
+        && r.timeline_start_ticks is .None
+
+    // Dirty doc on timed deliverable -> passes inline text and timeline_start_ticks = 0.
+    let m_timed = sample_mirror("/zonda-tests/vo-timed", 1u64, true, [
+        ("copy-script", "Script", "docs/script.md", .None, "Original")
+    ])?
+    let timed_editor = CopyDocEditorState.new()
+    let _ = timed_editor.sync_with_mirror(m_timed, .Some("deliv-social"), false)
+    timed_editor.set_draft_content("Unsaved voiceover text")
+    let dirty_req = build_copy_doc_audio_synth_request(m_timed.project, timed_editor, "en", .Some("tts-1"), .None, .None)
+    assert dirty_req is .Ok(r)
+        && r.text == .Some("Unsaved voiceover text")
+        && r.copy_doc_path is .None
+        && r.language == "en"
+        && r.deliverable_id == .Some("deliv-social")
+        && r.timeline_start_ticks == .Some(0i64)
+
+    // Hostile voice_id values rejected cleanly.
+    for bad_voice in [".", " . ", "..", "a/b", "$${secret:tts_key}"] {
+        assert build_copy_doc_audio_synth_request(m_static.project, editor, "en", .Some("tts-1"), .Some(bad_voice.clone()), .None).is_err()
+    }
+    // Out-of-bounds speed rejected.
+    assert build_copy_doc_audio_synth_request(m_static.project, editor, "en", .Some("tts-1"), .None, .Some(0.1f32)).is_err()
+    assert build_copy_doc_audio_synth_request(m_static.project, editor, "en", .Some("tts-1"), .None, .Some(5.0f32)).is_err()
+}
+
+test "audio_synth panel guard blocks double-submit and ignores stale or cross-project replies" {
+    let desk = zonda_ui.Desk.new(zonda_ui.LaunchConfig {}, true)?
+    let m_a = sample_mirror("/zonda-tests/proj-a", 1u64, true, [
+        ("copy-script", "Script", "docs/script.md", .Some("en"), "Voiceover line")
+    ])?
+    desk.mirror = .Some(m_a)
+    desk.status = .Connected { pid: 1u32, port: 8080u16 }
+
+    let s = State {}
+    s.catalog = match SocialCopyCatalog.from_plugins_json("{\"media_tools\":[{\"tool\":{\"id\":\"tts-1\",\"kind\":\"audio_synth\"}}]}") {
+        .Ok(c) => c
+        .Err(_) => SocialCopyCatalog.new()
+    }
+    let out = zonda_ui.Out.new()
+    let cmds = ui.Cmds.new<zonda_ui.Msg>()
+    hear(mut s, .Connected, desk, mut out)
+
+    // 1. Trigger voiceover -> pending_audio_synth is set.
+    on(mut s, .GenerateVoiceover, desk, mut out, mut cmds)
+    assert s.pending_audio_synth == .Some((1u64, "/zonda-tests/proj-a"))
+
+    // 2. Second trigger while pending is ignored (req_id stays 1).
+    on(mut s, .GenerateVoiceover, desk, mut out, mut cmds)
+    assert s.pending_audio_synth == .Some((1u64, "/zonda-tests/proj-a"))
+
+    // 3. Mismatched request_id answer is ignored.
+    hear(mut s, .Answer { tag: "copy-doc-audio-synth-999", result: .Ok("{\"result\":{\"relative_path\":\"assets/stale.wav\"}}") }, desk, mut out)
+    assert s.pending_audio_synth == .Some((1u64, "/zonda-tests/proj-a"))
+    assert s.editor.status_notice() is .None
+
+    // 4. Matching answer clears pending and sets localized completion notice.
+    hear(mut s, .Answer { tag: "copy-doc-audio-synth-1", result: .Ok("{\"result\":{\"relative_path\":\"assets/vo-1.wav\"}}") }, desk, mut out)
+    assert s.pending_audio_synth is .None
+    assert s.editor.status_notice() is .Some(msg) && msg.contains("assets/vo-1.wav")
+
+    // 5. Project switch clears in-flight voiceover; stale Project A reply does not touch Project B.
+    on(mut s, .GenerateVoiceover, desk, mut out, mut cmds)
+    assert s.pending_audio_synth == .Some((2u64, "/zonda-tests/proj-a"))
+    let m_b = sample_mirror("/zonda-tests/proj-b", 1u64, false, [
+        ("copy-script", "Script", "docs/script.md", .Some("en"), "Other")
+    ])?
+    desk.mirror = .Some(m_b)
+    hear(mut s, .ProjectChanged, desk, mut out)
+    assert s.pending_audio_synth is .None
+    hear(mut s, .Answer { tag: "copy-doc-audio-synth-2", result: .Err("boom") }, desk, mut out)
+    assert s.editor.error_message() is .None
+}
+
+test "Fluent i18n catalog covers all kept Copy Doc editor and voiceover keys in EN and ES" {
+    let en = zonda.i18n.bundled()?
+    let es = zonda.i18n.bundled()?
+    es.set_locale("es")?
+
+    let required: Vec<str> = [
+        "copy-doc-editor-heading", "copy-doc-deliverable-label", "copy-doc-no-deliverable",
+        "copy-doc-new-btn", "copy-doc-new-tooltip", "copy-doc-default-title",
+        "copy-doc-save-btn", "copy-doc-save-tooltip", "copy-doc-revert-btn", "copy-doc-revert-tooltip",
+        "copy-doc-undo-btn", "copy-doc-redo-btn", "copy-doc-dirty-badge", "copy-doc-saved-badge",
+        "copy-doc-saved-notice", "copy-doc-external-update-notice", "copy-doc-reload-external-btn",
+        "copy-doc-editor-placeholder", "copy-doc-editor-aria-label",
+        "copy-doc-preview-btn", "copy-doc-edit-btn", "copy-doc-preview-tooltip", "copy-doc-edit-tooltip",
+        "copy-doc-preview-aria-label",
+        "copy-doc-tx-update", "copy-doc-tx-create",
+        "copy-doc-err-no-active-doc", "copy-doc-err-content-too-large", "copy-doc-err-content-nul",
+        "copy-doc-err-invalid-content", "copy-doc-err-invalid-tx",
+        "copy-doc-err-invalid-deliverable", "copy-doc-err-deliverable-not-found",
+        "copy-doc-err-invalid-language", "copy-doc-err-path-allocation-failed",
+        "copy-doc-generate-voiceover-btn", "copy-doc-generate-voiceover-tooltip",
+        "audio-synth-completed-notice", "audio-synth-failed-notice",
+        "copy-doc-err-invalid-voiceover-request",
+        "copy-doc-recoverable-heading", "copy-doc-recoverable-hint",
+        "copy-doc-recoverable-source", "copy-doc-recoverable-copy-btn",
+        "copy-doc-recoverable-discard-btn", "copy-doc-recoverable-copy-failed",
+        "copy-doc-save-refused-other-project",
+    ]
+    for key in required {
+        let en_val = en.format_key(key, zonda.i18n.Args.new())
+        let es_val = es.format_key(key, zonda.i18n.Args.new())
+        assert en_val != key && !zonda.doc.is_blank(en_val)
+        assert es_val != key && !zonda.doc.is_blank(es_val)
+        assert !en_val.contains("\u{2068}") && !en_val.contains("\u{2069}")
+        assert !es_val.contains("\u{2068}") && !es_val.contains("\u{2069}")
+    }
+
+    for distinct in [
+        "copy-doc-editor-heading", "copy-doc-new-btn", "copy-doc-save-btn",
+        "copy-doc-revert-btn", "copy-doc-undo-btn", "copy-doc-redo-btn",
+        "copy-doc-dirty-badge", "copy-doc-saved-badge",
+        "copy-doc-external-update-notice", "copy-doc-reload-external-btn",
+        "copy-doc-recoverable-heading", "copy-doc-recoverable-discard-btn",
+    ] {
+        assert en.format_key(distinct, zonda.i18n.Args.new()) != es.format_key(distinct, zonda.i18n.Args.new())
+    }
+}
+
+test "stage UI: Copy Doc tab typing, live counter, preview toggle, external sync notice, and Ctrl+S" {
+    let m = sample_mirror("/zonda-tests/stage-ui", 1u64, false, [
+        ("copy-caption", "Launch Caption", "docs/caption.md", .Some("en"), TEST_INITIAL_CAPTION_EN)
+        ("copy-script", "Voiceover Script", "docs/script.md", .Some("en"), TEST_INITIAL_SCRIPT_EN)
+    ])?
+    let stage: probe.Stage<zonda_ui.Shell, zonda_ui.Msg> = probe.Stage.open(zonda_ui.Shell.new(zonda_ui.LaunchConfig { locale: .Some("en") }, true)?, zonda_ui.WINDOW_W, zonda_ui.WINDOW_H)
+    stage.app.take_in(.Connected {
+        pid: 1u32
+        port: 9999u16
+        picture: zonda_ui.Picture { recent: [], mirror: .Some(m), ws_live: true, commands_json: "", enabled_commands: ["edit.undo"] }
+    })
+    stage.app.errands.clear()
+    stage.scene.invalidate()
+    stage.pass(0.1)
+
+    // Switch to Copy Doc tab.
+    stage.play("[{\"t\": 0.02, \"type\": \"tap\", \"key\": \"chat-tab-copy\", \"hold\": 0.02}]")?
+    let t0 = stage.tree()
+    assert t0.warnings == []
+    for k in [
+        COPY_DOC_EDITOR_PANEL_KEY, "copy-doc-preview-list", "copy-doc-card-0", "copy-doc-card-1",
+        COPY_DOC_EDITOR_INPUT_KEY, COPY_DOC_CHAR_COUNTER_KEY, COPY_DOC_DIRTY_BADGE_KEY,
+        COPY_DOC_SAVE_BTN_KEY, COPY_DOC_REVERT_BTN_KEY, COPY_DOC_UNDO_BTN_KEY,
+        COPY_DOC_REDO_BTN_KEY, COPY_DOC_NEW_BTN_KEY, "copy-doc-preview-toggle",
+    ] {
+        assert t0.find(k) is .Some(_)
+    }
+    assert t0.find(COPY_DOC_CHAR_COUNTER_KEY) is .Some(e) && e.text == .Some("${count_graphemes(TEST_INITIAL_CAPTION_EN)} chars")
+    assert t0.find(COPY_DOC_DIRTY_BADGE_KEY) is .Some(e) && e.text == .Some("Saved")
+
+    // Tap editor and type " #zonda" -> live counter updates and dirty badge turns Unsaved.
+    stage.play("[{\"t\": 0.02, \"type\": \"tap\", \"key\": \"$COPY_DOC_EDITOR_INPUT_KEY\", \"hold\": 0.02}, {\"t\": 0.08, \"type\": \"type\", \"text\": \"$TEST_TYPED_SUFFIX_EN\", \"every\": 0.01}]")?
+    let t1 = stage.tree()
+    assert t1.warnings == []
+    let expected_cnt = count_graphemes("$TEST_INITIAL_CAPTION_EN$TEST_TYPED_SUFFIX_EN")
+    assert t1.find(COPY_DOC_CHAR_COUNTER_KEY) is .Some(e) && e.text == .Some("$expected_cnt chars")
+    assert t1.find(COPY_DOC_DIRTY_BADGE_KEY) is .Some(e) && e.text == .Some("Unsaved")
+
+    // Ctrl+Z inside editor input MUST NOT emit project Undo errand.
+    stage.app.errands.clear()
+    stage.play("[{\"t\": 0.02, \"type\": \"key\", \"name\": \"z\", \"ctrl\": true}]")?
+    assert stage.app.errands.is_empty()
+
+    // External update while dirty shows COPY_DOC_SYNC_NOTICE_KEY + COPY_DOC_RELOAD_EXTERNAL_BTN_KEY and keeps local draft.
+    let m_ext = sample_mirror("/zonda-tests/stage-ui", 2u64, false, [
+        ("copy-caption", "Launch Caption", "docs/caption.md", .Some("en"), "External agent text.")
+        ("copy-script", "Voiceover Script", "docs/script.md", .Some("en"), TEST_INITIAL_SCRIPT_EN)
+    ])?
+    stage.app.take_in(.Synced {
+        ours: false
+        picture: zonda_ui.Picture { recent: [], mirror: .Some(m_ext), ws_live: true, commands_json: "", enabled_commands: ["edit.undo"] }
+    })
+    stage.scene.invalidate()
+    stage.pass(0.1)
+    let t_ext = stage.tree()
+    assert t_ext.find(COPY_DOC_SYNC_NOTICE_KEY) is .Some(_)
+    assert t_ext.find(COPY_DOC_RELOAD_EXTERNAL_BTN_KEY) is .Some(_)
+    assert stage.app.panels.copy_docs.editor.draft_content() == "$TEST_INITIAL_CAPTION_EN$TEST_TYPED_SUFFIX_EN"
+
+    // Toggle Markdown preview and back.
+    stage.play("[{\"t\": 0.02, \"type\": \"tap\", \"key\": \"copy-doc-preview-toggle\", \"hold\": 0.02}]")?
+    assert stage.tree().find("copy-doc-preview-pane") is .Some(_)
+    assert stage.tree().find("copy-doc-markdown-preview") is .Some(_)
+    stage.play("[{\"t\": 0.02, \"type\": \"tap\", \"key\": \"copy-doc-preview-toggle\", \"hold\": 0.02}]")?
+    assert stage.tree().find(COPY_DOC_EDITOR_INPUT_KEY) is .Some(_)
+
+    // Click Reload External -> replaces draft with external text and clears sync notice.
+    stage.play("[{\"t\": 0.02, \"type\": \"tap\", \"key\": \"$COPY_DOC_RELOAD_EXTERNAL_BTN_KEY\", \"hold\": 0.02}]")?
+    let t_reloaded = stage.tree()
+    assert t_reloaded.find(COPY_DOC_SYNC_NOTICE_KEY) is .None
+    assert stage.app.panels.copy_docs.editor.draft_content() == "External agent text."
+    assert !stage.app.panels.copy_docs.editor.is_dirty()
+
+    // Type again and press Ctrl+S -> emits UpdateCopyDoc Edit errand.
+    stage.play("[{\"t\": 0.02, \"type\": \"tap\", \"key\": \"$COPY_DOC_EDITOR_INPUT_KEY\", \"hold\": 0.02}, {\"t\": 0.08, \"type\": \"type\", \"text\": \"!\", \"every\": 0.01}]")?
+    stage.app.errands.clear()
+    stage.play("[{\"t\": 0.02, \"type\": \"key\", \"name\": \"s\", \"ctrl\": true}]")?
+    assert stage.app.errands.len() == 1u64
+}
+
+test "live daemon headless: EN edit, save to disk, tab switch, undo/redo, new doc, and ES 24-grapheme count" {
+    provide {
+        ui.WindowHost, ui.LinuxDesktop, std.os.Libc, std.tasks.PoolTasks, std.sys.Env.Snapshot, std.sys.SystemFs, std.sys.SystemStdio
+        std.sys.SystemProcess, std.sys.Clock.Live, std.sys.Net.Live, std.sys.Poll.Live, std.sys.Random.Live
+    } {
+        let found = find_zondad()
+        assert found is .Some(_) || found is .None
+        let .Some(zondad) = found else {
+            std.sys.Stdio.eprintln("skipped, no zondad: set ZONDA_DAEMON_BIN")
+            return
+        }
+        let root = std.path.join(std.sys.Env.var("TMPDIR") ?? "/tmp", "zonda-u11-editor-${std.sys.Clock.now()}")
+        let runtime_dir = std.path.join(root, "runtime")
+        let config_dir = std.path.join(root, "config")
+        let projects_dir = std.path.join(root, "ZondaProjects")
+        std.sys.Fs.make_dir_all(config_dir)?
+        std.sys.Fs.make_dir_all(projects_dir)?
+        defer {
+            shutdown_daemon(runtime_dir)
+            let _ = try std.sys.Fs.remove_tree(root)
+        }
+
+        let en_dir = seed_copy_project(std.path.join(projects_dir, "copy-editor-en"), "Copy Studio EN", [
+            ("deliv-social", [
+                DocSpec { id: "copy-caption", title: "Launch Caption", path: "docs/caption.md", text: TEST_INITIAL_CAPTION_EN }
+                DocSpec { id: "copy-script", title: "Voiceover Script", path: "docs/script.md", text: TEST_INITIAL_SCRIPT_EN }
+            ])
+        ])?
+        let paths = zonda.client.DaemonPaths {
+            runtime_dir: runtime_dir.clone()
+            config_dir: config_dir.clone()
+            projects_dir: projects_dir.clone()
+            daemon_bin_override: .Some(zondad)
+        }
+        let en_launch = zonda_ui.LaunchConfig {
+            runtime_dir: .Some(runtime_dir.clone())
+            config_dir: .Some(config_dir.clone())
+            projects_dir: .Some(projects_dir.clone())
+            project: .Some(en_dir.clone())
+            locale: .Some("en")
+        }
+
+        // Run 1: open Copy tab, edit, save, switch tabs, undo, redo, create new doc.
+        let s1 = std.path.join(root, "run1.json")
+        std.sys.write_text(s1, """
+            [
+              {"t": 0.05, "type": "tap", "key": "chat-tab-copy", "hold": 0.02},
+              {"t": 0.18, "type": "tap", "key": "copy-doc-editor-input", "hold": 0.02},
+              {"t": 0.24, "type": "type", "text": " #zonda", "every": 0.01},
+              {"t": 0.45, "type": "tap", "key": "copy-doc-save-btn", "hold": 0.02},
+              {"t": 0.85, "type": "tap", "key": "copy-doc-card-1", "hold": 0.02},
+              {"t": 1.05, "type": "tap", "key": "copy-doc-card-0", "hold": 0.02},
+              {"t": 1.25, "type": "tap", "key": "copy-doc-undo-btn", "hold": 0.02},
+              {"t": 1.65, "type": "tap", "key": "copy-doc-redo-btn", "hold": 0.02},
+              {"t": 2.05, "type": "tap", "key": "copy-doc-new-btn", "hold": 0.02}
+            ]
+            """)?
+        let t1_path = std.path.join(root, "run1.tree.json")
+        let rc1 = zonda_ui.run_with(
+            probe.Plan.parse(["--script", s1, "--tree", t1_path.clone(), "--tree-at", "0.14,0.38,0.75,0.98,1.55,1.95", "--fps", "120", "--at", "2.45"])?,
+            en_launch,
+            paths,
+        )
+        if rc1 != 0u8 { shutdown_daemon(runtime_dir) }
+        assert rc1 == 0u8
+
+        let init_g = count_graphemes(TEST_INITIAL_CAPTION_EN)
+        let edited_g = count_graphemes("$TEST_INITIAL_CAPTION_EN$TEST_TYPED_SUFFIX_EN")
+        let script_g = count_graphemes(TEST_INITIAL_SCRIPT_EN)
+
+        let r0 = probe.Tree.parse(std.sys.Fs.read_text(std.path.join(root, "run1.tree.0.json"))?)?
+        assert r0.warnings == []
+        assert r0.find(COPY_DOC_CHAR_COUNTER_KEY) is .Some(e) && e.text == .Some("$init_g chars")
+
+        let r1 = probe.Tree.parse(std.sys.Fs.read_text(std.path.join(root, "run1.tree.1.json"))?)?
+        assert r1.find(COPY_DOC_CHAR_COUNTER_KEY) is .Some(e) && e.text == .Some("$edited_g chars")
+        assert r1.find(COPY_DOC_DIRTY_BADGE_KEY) is .Some(e) && e.text == .Some("Unsaved")
+
+        let r2 = probe.Tree.parse(std.sys.Fs.read_text(std.path.join(root, "run1.tree.2.json"))?)?
+        assert r2.find(COPY_DOC_CHAR_COUNTER_KEY) is .Some(e) && e.text == .Some("$edited_g chars")
+        assert r2.find(COPY_DOC_DIRTY_BADGE_KEY) is .Some(e) && e.text == .Some("Saved")
+
+        let r3 = probe.Tree.parse(std.sys.Fs.read_text(std.path.join(root, "run1.tree.3.json"))?)?
+        assert r3.find(COPY_DOC_CHAR_COUNTER_KEY) is .Some(e) && e.text == .Some("$script_g chars")
+
+        let r4 = probe.Tree.parse(std.sys.Fs.read_text(std.path.join(root, "run1.tree.4.json"))?)?
+        assert r4.find(COPY_DOC_CHAR_COUNTER_KEY) is .Some(e) && e.text == .Some("$init_g chars")
+
+        let r5 = probe.Tree.parse(std.sys.Fs.read_text(std.path.join(root, "run1.tree.5.json"))?)?
+        assert r5.find(COPY_DOC_CHAR_COUNTER_KEY) is .Some(e) && e.text == .Some("$edited_g chars")
+
+        let r_final = probe.Tree.parse(std.sys.Fs.read_text(t1_path)?)?
+        assert r_final.warnings == []
+        assert r_final.find("copy-doc-card-2") is .Some(_)
+        assert std.sys.Fs.read_text(std.path.join(en_dir, "docs/caption.md"))? == "$TEST_INITIAL_CAPTION_EN$TEST_TYPED_SUFFIX_EN"
+        assert std.sys.Fs.exists(std.path.join(en_dir, "docs/copy.md"))?
+
+        // Run 2 (ES): Spanish locale reports exact 24 graphemes (NOT 34 UTF-8 bytes!).
+        let es_dir = seed_copy_project(std.path.join(projects_dir, "copy-editor-es"), "Estudio de Textos", [
+            ("deliv-social", [
+                DocSpec { id: "copy-es", title: "Descripción Principal", path: "docs/caption.md", text: TEST_SPANISH_COPY }
+            ])
+        ])?
+        let es_launch = zonda_ui.LaunchConfig {
+            runtime_dir: .Some(runtime_dir.clone())
+            config_dir: .Some(config_dir.clone())
+            projects_dir: .Some(projects_dir.clone())
+            project: .Some(es_dir.clone())
+            locale: .Some("es")
+        }
+        let s2 = std.path.join(root, "run2.json")
+        std.sys.write_text(s2, "[{\"t\": 0.05, \"type\": \"tap\", \"key\": \"chat-tab-copy\", \"hold\": 0.02}]")?
+        let t2_path = std.path.join(root, "run2.tree.json")
+        let rc2 = zonda_ui.run_with(probe.Plan.parse(["--script", s2, "--tree", t2_path.clone(), "--fps", "120", "--at", "0.25"])?, es_launch, paths)
+        shutdown_daemon(runtime_dir)
+        assert rc2 == 0u8
+        let es_tree = probe.Tree.parse(std.sys.Fs.read_text(t2_path)?)?
+        assert es_tree.warnings == []
+        assert es_tree.find(COPY_DOC_CHAR_COUNTER_KEY) is .Some(e) && e.text == .Some("24 caracteres")
+    }
+}

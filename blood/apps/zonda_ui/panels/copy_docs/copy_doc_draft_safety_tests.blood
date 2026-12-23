@@ -1,0 +1,1016 @@
+/// Translated from `crates/zonda-ui/tests/acceptance_copy_doc_draft_safety.rs`, PLUS
+/// atomic/symlink/traversal draft-journal security tests and a real kill-and-reopen
+/// crash-recovery test verifying that unsaved drafts typed before an abrupt exit are
+/// immediately offered in `COPY_DOC_RECOVERABLE_PANEL_KEY` on restart.
+namespace zonda_ui.panels.copy_docs
+
+priv const DS_DIR_A: str = "/zonda-tests/project-a"
+priv const DS_DIR_B: str = "/zonda-tests/project-b"
+priv const DS_TITLE_A: str = "Studio A"
+priv const DS_TITLE_B: str = "Studio B"
+
+priv const DS_CAPTION: str = "Caption committed text."
+priv const DS_SCRIPT: str = "Script committed text."
+priv const DS_TEASER: str = "Teaser committed text."
+priv const DS_DRAFT: str = "Unsaved caption draft: ¡áéñ! 👨‍👩‍👧‍👦\n\nsecond line\n"
+
+priv struct DocSpec { id: str, title: str, path: str, text: str }
+
+priv fn caption_doc(text: str = DS_CAPTION) -> DocSpec {
+    DocSpec { id: "copy-caption", title: "Hero Caption", path: "docs/caption.md", text: text.clone() }
+}
+
+priv fn script_doc(text: str = DS_SCRIPT) -> DocSpec {
+    DocSpec { id: "copy-script", title: "Voiceover Script", path: "docs/script.md", text: text.clone() }
+}
+
+priv fn teaser_doc(text: str = DS_TEASER) -> DocSpec {
+    DocSpec { id: "copy-teaser", title: "Teaser Post", path: "docs/teaser.md", text: text.clone() }
+}
+
+priv fn ds_mirror(
+    dir: str,
+    title: str,
+    groups: [(str, Vec<DocSpec>)],
+) -> zonda_ui.Mirror fails { zonda.doc.DocError } {
+    let project = zonda.doc.Project.new(title, "2026-12-22T00:00:00Z")?
+    let pages: Vec<zonda.doc.Page> = [zonda.doc.Page {
+        id: "page-1"
+        name: "Slide 1"
+        width: 1080u32
+        height: 1350u32
+        background: zonda.doc.ColorRgba.from_u8(20u8, 24u8, 34u8, 255u8)
+        layers: []
+    }]
+    project.compositions.insert("comp-social", zonda.doc.Composition {
+        id: "comp-social", name: "Social Cut", body: .Static { pages }
+    })
+    let body_map: Map<str, str> = Map.new()
+    for (deliv_id, docs) in groups {
+        let copy_docs: Vec<zonda.doc.CopyDoc> = []
+        for d in docs {
+            copy_docs.push(zonda.doc.CopyDoc {
+                id: d.id.clone(), title: d.title.clone(), path: d.path.clone(), language: .Some("en")
+            })
+            body_map.insert(d.path.clone(), d.text.clone())
+        }
+        project.deliverables.insert(deliv_id.clone(), zonda.doc.Deliverable {
+            id: deliv_id.clone()
+            name: "Deliverable $deliv_id"
+            composition_id: "comp-social"
+            format: .Png
+            width: 1080u32
+            height: 1350u32
+            copy_docs
+        })
+    }
+    project.validate()?
+    zonda_ui.Mirror { project_dir: dir.clone(), revision: 1u64, project, copy_docs: body_map }
+}
+
+priv fn project_a() -> zonda_ui.Mirror fails { zonda.doc.DocError } {
+    ds_mirror(DS_DIR_A, DS_TITLE_A, [("deliv-1", [caption_doc(), script_doc()])])?
+}
+
+priv fn check_returned(editor: CopyDocEditorState, before: str, returned: Option<str>) {
+    match returned {
+        .Some(text) => assert text == editor.draft_content()
+        .None => assert before == editor.draft_content()
+    }
+}
+
+priv fn sync_with(mut editor: CopyDocEditorState, m: zonda_ui.Mirror, deliv: Option<str>, force: bool) {
+    let before = editor.draft_content()
+    let returned = editor.sync_with_mirror(m, deliv, force)
+    check_returned(editor, before, returned)
+}
+
+priv fn sync_d(mut editor: CopyDocEditorState, m: zonda_ui.Mirror, deliv: str) {
+    sync_with(mut editor, m, .Some(deliv.clone()), false)
+}
+
+priv fn force_sync_d(mut editor: CopyDocEditorState, m: zonda_ui.Mirror, deliv: str) {
+    sync_with(mut editor, m, .Some(deliv.clone()), true)
+}
+
+priv fn select_d(mut editor: CopyDocEditorState, m: zonda_ui.Mirror, deliv: str, doc: str) {
+    let before = editor.draft_content()
+    let returned = editor.select_copy_doc(m, .Some(deliv.clone()), doc)
+    check_returned(editor, before, returned)
+    assert editor.active_copy_doc_id() == .Some(doc.clone())
+}
+
+priv fn select_if_needed(mut editor: CopyDocEditorState, m: zonda_ui.Mirror, doc: str) {
+    if editor.active_copy_doc_id() != .Some(doc.clone()) {
+        select_d(mut editor, m, "deliv-1", doc)
+    }
+}
+
+priv fn editor_with_dirty_caption(m: zonda_ui.Mirror) -> CopyDocEditorState {
+    let editor = CopyDocEditorState.new()
+    sync_d(mut editor, m, "deliv-1")
+    assert editor.active_copy_doc_id() == .Some("copy-caption")
+    editor.set_draft_content(DS_DRAFT)
+    assert editor.is_dirty()
+    editor
+}
+
+priv fn recoverable_texts(editor: CopyDocEditorState) -> Vec<str> {
+    let out: Vec<str> = [d.text.clone() for d in editor.recoverable_drafts()]
+    out.sort()
+    out
+}
+
+priv fn recoverable_with_text(editor: CopyDocEditorState, target: str) -> RecoverableDraft {
+    for d in editor.recoverable_drafts() {
+        if d.text == target { return d.clone() }
+    }
+    assert false
+    RecoverableDraft { id: 0u64, project_title: "", copy_doc_title: "", copy_doc_path: "", text: "" }
+}
+
+priv fn assert_shows_draft(editor: CopyDocEditorState, doc: str, draft: str) {
+    assert editor.active_copy_doc_id() == .Some(doc.clone())
+    assert editor.draft_content() == draft
+    assert editor.is_dirty()
+    assert editor.has_any_dirty_draft()
+    assert editor.has_unsaved_draft_in_current_project()
+}
+
+priv fn assert_shows_committed(editor: CopyDocEditorState, doc: str, committed: str) {
+    assert editor.active_copy_doc_id() == .Some(doc.clone())
+    assert editor.committed_content() == committed
+    assert editor.draft_content() == committed
+    assert !editor.is_dirty() && !editor.has_external_update()
+}
+
+priv fn assert_nothing_unsaved(editor: CopyDocEditorState) {
+    assert !editor.has_any_dirty_draft()
+    assert !editor.has_unsaved_draft_in_current_project()
+    assert editor.recoverable_drafts().is_empty()
+}
+
+priv fn assert_only_recoverable(editor: CopyDocEditorState, expected_sorted: [str]) {
+    let want: Vec<str> = [t.clone() for t in expected_sorted]
+    want.sort()
+    assert recoverable_texts(editor) == want
+    assert editor.recoverable_drafts().len() == expected_sorted.len()
+    assert editor.has_any_dirty_draft()
+    assert !editor.has_unsaved_draft_in_current_project()
+}
+
+// --- AC1: Deliverable switches ---
+
+test "switching to a deliverable without copy docs keeps and restores the draft" {
+    let m = ds_mirror(DS_DIR_A, DS_TITLE_A, [
+        ("deliv-1", [caption_doc(), script_doc()])
+        ("deliv-empty", [])
+    ])?
+    let editor = editor_with_dirty_caption(m)
+    for _ in 0u64..2u64 {
+        sync_d(mut editor, m, "deliv-empty")
+        assert editor.active_copy_doc_id() is .None
+        assert editor.active_copy_doc_path() is .None
+        assert editor.draft_content() == ""
+        assert !editor.is_dirty()
+        assert editor.build_save_transaction_json("Save").is_err()
+        assert editor.has_any_dirty_draft()
+        assert editor.has_unsaved_draft_in_current_project()
+        assert editor.recoverable_drafts().is_empty()
+    }
+    sync_d(mut editor, m, "deliv-1")
+    assert_shows_draft(editor, "copy-caption", DS_DRAFT)
+    assert editor.committed_content() == DS_CAPTION && !editor.has_external_update()
+
+    assert editor.revert_draft() == DS_CAPTION
+    assert_nothing_unsaved(editor)
+    sync_d(mut editor, m, "deliv-empty")
+    sync_d(mut editor, m, "deliv-1")
+    assert_shows_committed(editor, "copy-caption", DS_CAPTION)
+    assert_nothing_unsaved(editor)
+}
+
+test "a draft survives a moment without any deliverable" {
+    let m = project_a()?
+    let no_delivs = ds_mirror(DS_DIR_A, DS_TITLE_A, [])?
+    for force in [false, true] {
+        let editor = editor_with_dirty_caption(m)
+        sync_with(mut editor, no_delivs, .Some("deliv-1"), force)
+        assert editor.active_deliverable_id() is .None && editor.active_copy_doc_id() is .None
+        assert editor.draft_content() == "" && !editor.is_dirty()
+        assert_only_recoverable(editor, [DS_DRAFT])
+
+        sync_with(mut editor, no_delivs, .None, force)
+        assert_only_recoverable(editor, [DS_DRAFT])
+
+        sync_with(mut editor, m, .None, force)
+        assert_shows_draft(editor, "copy-caption", DS_DRAFT)
+        assert !editor.has_external_update() && editor.recoverable_drafts().is_empty()
+    }
+}
+
+test "deliverables reusing a copy doc id keep separate drafts" {
+    let other = DocSpec { id: "copy-caption", title: "Other Caption", path: "docs/other.md", text: "Other text." }
+    let m = ds_mirror(DS_DIR_A, DS_TITLE_A, [("deliv-1", [caption_doc()]), ("deliv-2", [other.clone()])])?
+    let editor = editor_with_dirty_caption(m)
+
+    sync_d(mut editor, m, "deliv-2")
+    assert editor.active_copy_doc_path() == .Some("docs/other.md")
+    assert_shows_committed(editor, "copy-caption", "Other text.")
+    assert editor.deliverable_has_kept_draft("deliv-1")
+    assert !editor.deliverable_has_kept_draft("deliv-2")
+    editor.set_draft_content("Other draft")
+
+    sync_d(mut editor, m, "deliv-1")
+    assert_shows_draft(editor, "copy-caption", DS_DRAFT)
+    sync_d(mut editor, m, "deliv-2")
+    assert_shows_draft(editor, "copy-caption", "Other draft")
+
+    let without_first = ds_mirror(DS_DIR_A, DS_TITLE_A, [("deliv-2", [other])])?
+    sync_d(mut editor, without_first, "deliv-2")
+    assert_shows_draft(editor, "copy-caption", "Other draft")
+    assert recoverable_texts(editor) == [DS_DRAFT]
+}
+
+// --- AC2: Copy Docs and Deliverables that go away ---
+
+test "removing a copy doc turns its draft into a discardable recoverable draft" {
+    let m = project_a()?
+    let caption_gone = ds_mirror(DS_DIR_A, DS_TITLE_A, [("deliv-1", [script_doc()])])?
+
+    for put_away in [false, true] {
+        let editor = editor_with_dirty_caption(m)
+        if put_away {
+            select_d(mut editor, m, "deliv-1", "copy-script")
+            assert editor.has_unsaved_draft_in_current_project()
+        }
+        sync_d(mut editor, caption_gone, "deliv-1")
+        assert_shows_committed(editor, "copy-script", DS_SCRIPT)
+        assert_only_recoverable(editor, [DS_DRAFT])
+
+        let listed = recoverable_with_text(editor, DS_DRAFT)
+        assert listed.copy_doc_title == "Hero Caption"
+        assert listed.copy_doc_path == "docs/caption.md"
+        assert listed.project_title == DS_TITLE_A
+
+        sync_d(mut editor, caption_gone, "deliv-1")
+        force_sync_d(mut editor, caption_gone, "deliv-1")
+        assert_only_recoverable(editor, [DS_DRAFT])
+
+        assert !editor.discard_recoverable_draft(listed.id + 1_000_000u64)
+        assert_only_recoverable(editor, [DS_DRAFT])
+
+        assert editor.discard_recoverable_draft(listed.id)
+        assert_nothing_unsaved(editor)
+        assert_shows_committed(editor, "copy-script", DS_SCRIPT)
+        assert !editor.discard_recoverable_draft(listed.id)
+
+        sync_d(mut editor, m, "deliv-1")
+        select_d(mut editor, m, "deliv-1", "copy-caption")
+        assert_shows_committed(editor, "copy-caption", DS_CAPTION)
+        assert_nothing_unsaved(editor)
+    }
+}
+
+test "removing a whole deliverable keeps every draft and discards one at a time" {
+    let m = ds_mirror(DS_DIR_A, DS_TITLE_A, [
+        ("deliv-1", [caption_doc(), script_doc()])
+        ("deliv-2", [teaser_doc()])
+    ])?
+    let editor = editor_with_dirty_caption(m)
+    select_d(mut editor, m, "deliv-1", "copy-script")
+    editor.set_draft_content("Script draft")
+
+    let first_gone = ds_mirror(DS_DIR_A, DS_TITLE_A, [("deliv-2", [teaser_doc()])])?
+    sync_d(mut editor, first_gone, "deliv-1")
+    assert editor.active_deliverable_id() == .Some("deliv-2")
+    assert_shows_committed(editor, "copy-teaser", DS_TEASER)
+    assert_only_recoverable(editor, [DS_DRAFT, "Script draft"])
+
+    editor.set_draft_content("Teaser draft")
+    assert editor.has_unsaved_draft_in_current_project()
+    let _ = editor.revert_draft()
+    assert_only_recoverable(editor, [DS_DRAFT, "Script draft"])
+
+    let script = recoverable_with_text(editor, "Script draft")
+    assert script.copy_doc_title == "Voiceover Script" && script.copy_doc_path == "docs/script.md"
+    assert editor.discard_recoverable_draft(script.id)
+    assert_only_recoverable(editor, [DS_DRAFT])
+
+    sync_d(mut editor, m, "deliv-1")
+    select_d(mut editor, m, "deliv-1", "copy-script")
+    assert_shows_committed(editor, "copy-script", DS_SCRIPT)
+    assert editor.has_unsaved_draft_in_current_project()
+    select_d(mut editor, m, "deliv-1", "copy-caption")
+    assert_shows_draft(editor, "copy-caption", DS_DRAFT)
+    assert editor.recoverable_drafts().is_empty()
+}
+
+test "a copy doc that comes back gets its draft back" {
+    let m = project_a()?
+    let caption_gone = ds_mirror(DS_DIR_A, DS_TITLE_A, [("deliv-1", [script_doc()])])?
+
+    for force in [false, true] {
+        let editor = editor_with_dirty_caption(m)
+        sync_d(mut editor, caption_gone, "deliv-1")
+        let stale_id = recoverable_with_text(editor, DS_DRAFT).id
+
+        sync_with(mut editor, m, .Some("deliv-1"), force)
+        assert editor.recoverable_drafts().is_empty()
+        assert editor.has_unsaved_draft_in_current_project()
+        assert !editor.discard_recoverable_draft(stale_id)
+
+        select_if_needed(mut editor, m, "copy-caption")
+        assert_shows_draft(editor, "copy-caption", DS_DRAFT)
+        assert editor.committed_content() == DS_CAPTION && !editor.has_external_update()
+    }
+
+    // Came back with different content -> draft wins and external update is flagged.
+    let changed = ds_mirror(DS_DIR_A, DS_TITLE_A, [("deliv-1", [caption_doc("Rewritten caption."), script_doc()])])?
+    let editor = editor_with_dirty_caption(m)
+    sync_d(mut editor, caption_gone, "deliv-1")
+    sync_d(mut editor, changed, "deliv-1")
+    select_if_needed(mut editor, changed, "copy-caption")
+    assert_shows_draft(editor, "copy-caption", DS_DRAFT)
+    assert editor.committed_content() == "Rewritten caption." && editor.has_external_update()
+
+    // Came back holding draft's exact text -> nothing unsaved any more.
+    let same = ds_mirror(DS_DIR_A, DS_TITLE_A, [("deliv-1", [caption_doc(DS_DRAFT), script_doc()])])?
+    let editor2 = editor_with_dirty_caption(m)
+    sync_d(mut editor2, caption_gone, "deliv-1")
+    sync_d(mut editor2, same, "deliv-1")
+    assert_nothing_unsaved(editor2)
+    select_if_needed(mut editor2, same, "copy-caption")
+    assert_shows_committed(editor2, "copy-caption", DS_DRAFT)
+}
+
+// --- AC3: Projects ---
+
+test "drafts follow their project even when two projects use the same ids" {
+    let a = project_a()?
+    let b = ds_mirror(DS_DIR_B, DS_TITLE_B, [
+        ("deliv-1", [caption_doc("Project B caption."), script_doc("Project B script.")])
+    ])?
+    let editor = editor_with_dirty_caption(a)
+    select_d(mut editor, a, "deliv-1", "copy-script")
+    editor.set_draft_content("Script draft in A")
+
+    for _ in 0u64..3u64 {
+        editor.clear_for_project_switch()
+        assert editor.active_deliverable_id() is .None && editor.active_copy_doc_id() is .None
+        assert editor.draft_content() == "" && !editor.is_dirty()
+        assert_only_recoverable(editor, [DS_DRAFT, "Script draft in A"])
+    }
+
+    sync_d(mut editor, b, "deliv-1")
+    assert_shows_committed(editor, "copy-caption", "Project B caption.")
+    select_d(mut editor, b, "deliv-1", "copy-script")
+    assert_shows_committed(editor, "copy-script", "Project B script.")
+    assert_only_recoverable(editor, [DS_DRAFT, "Script draft in A"])
+    assert recoverable_with_text(editor, DS_DRAFT).project_title == DS_TITLE_A
+
+    editor.set_draft_content("Script draft in B")
+    assert editor.has_unsaved_draft_in_current_project()
+
+    editor.clear_for_project_switch()
+    sync_d(mut editor, a, "deliv-1")
+    assert_shows_draft(editor, "copy-caption", DS_DRAFT)
+    assert !editor.has_external_update()
+    assert recoverable_texts(editor) == ["Script draft in B"]
+    let from_b = recoverable_with_text(editor, "Script draft in B")
+    assert from_b.project_title == DS_TITLE_B
+    select_d(mut editor, a, "deliv-1", "copy-script")
+    assert_shows_draft(editor, "copy-script", "Script draft in A")
+
+    assert editor.discard_recoverable_draft(from_b.id)
+    assert_shows_draft(editor, "copy-script", "Script draft in A")
+    editor.clear_for_project_switch()
+    sync_d(mut editor, b, "deliv-1")
+    select_d(mut editor, b, "deliv-1", "copy-script")
+    assert_shows_committed(editor, "copy-script", "Project B script.")
+    assert_only_recoverable(editor, [DS_DRAFT, "Script draft in A"])
+
+    for d in editor.recoverable_drafts() {
+        assert editor.discard_recoverable_draft(d.id)
+    }
+    assert_nothing_unsaved(editor)
+}
+
+test "a mirror of another project never receives the visible draft" {
+    let a = project_a()?
+    let b = ds_mirror(DS_DIR_B, DS_TITLE_B, [("deliv-1", [caption_doc(), script_doc()])])?
+
+    for force in [false, true] {
+        let editor = editor_with_dirty_caption(a)
+        sync_with(mut editor, b, .Some("deliv-1"), force)
+        assert_shows_committed(editor, "copy-caption", DS_CAPTION)
+        assert_only_recoverable(editor, [DS_DRAFT])
+
+        sync_with(mut editor, a, .Some("deliv-1"), force)
+        assert_shows_draft(editor, "copy-caption", DS_DRAFT)
+        assert editor.recoverable_drafts().is_empty()
+    }
+
+    let editor = editor_with_dirty_caption(a)
+    editor.clear_for_project_switch()
+    select_d(mut editor, b, "deliv-1", "copy-caption")
+    assert_shows_committed(editor, "copy-caption", DS_CAPTION)
+    assert_only_recoverable(editor, [DS_DRAFT])
+    editor.clear_for_project_switch()
+    select_d(mut editor, a, "deliv-1", "copy-caption")
+    assert_shows_draft(editor, "copy-caption", DS_DRAFT)
+    assert editor.recoverable_drafts().is_empty()
+}
+
+test "a recoverable draft of a removed copy doc survives project switches" {
+    let a = project_a()?
+    let a_no_cap = ds_mirror(DS_DIR_A, DS_TITLE_A, [("deliv-1", [script_doc()])])?
+    let b = ds_mirror(DS_DIR_B, DS_TITLE_B, [("deliv-1", [caption_doc()])])?
+    let editor = editor_with_dirty_caption(a)
+    sync_d(mut editor, a_no_cap, "deliv-1")
+
+    editor.clear_for_project_switch()
+    assert_only_recoverable(editor, [DS_DRAFT])
+    sync_d(mut editor, b, "deliv-1")
+    assert_shows_committed(editor, "copy-caption", DS_CAPTION)
+    assert_only_recoverable(editor, [DS_DRAFT])
+
+    editor.clear_for_project_switch()
+    sync_d(mut editor, a_no_cap, "deliv-1")
+    assert_shows_committed(editor, "copy-script", DS_SCRIPT)
+    assert_only_recoverable(editor, [DS_DRAFT])
+
+    sync_d(mut editor, a, "deliv-1")
+    select_if_needed(mut editor, a, "copy-caption")
+    assert_shows_draft(editor, "copy-caption", DS_DRAFT)
+}
+
+// --- Forced syncs (Undo, Redo, restore) ---
+
+test "a forced sync leaves drafts alone when their copy doc did not change" {
+    let m = project_a()?
+    let editor = editor_with_dirty_caption(m)
+    force_sync_d(mut editor, m, "deliv-1")
+    assert_shows_draft(editor, "copy-caption", DS_DRAFT)
+
+    let script_changed = ds_mirror(DS_DIR_A, DS_TITLE_A, [("deliv-1", [caption_doc(), script_doc("Undone script.")])])?
+    force_sync_d(mut editor, script_changed, "deliv-1")
+    assert_shows_draft(editor, "copy-caption", DS_DRAFT)
+    assert !editor.has_external_update() && editor.recoverable_drafts().is_empty()
+
+    select_d(mut editor, script_changed, "deliv-1", "copy-script")
+    let caption_changed = ds_mirror(DS_DIR_A, DS_TITLE_A, [("deliv-1", [caption_doc("Undone caption."), script_doc()])])?
+    force_sync_d(mut editor, caption_changed, "deliv-1")
+    assert_shows_committed(editor, "copy-script", DS_SCRIPT)
+    assert editor.has_unsaved_draft_in_current_project() && editor.recoverable_drafts().is_empty()
+
+    select_d(mut editor, caption_changed, "deliv-1", "copy-caption")
+    assert_shows_draft(editor, "copy-caption", DS_DRAFT)
+    assert editor.committed_content() == "Undone caption." && editor.has_external_update()
+}
+
+test "a forced sync that replaces the visible draft keeps the replaced text recoverable" {
+    let m = project_a()?
+    let undone = ds_mirror(DS_DIR_A, DS_TITLE_A, [("deliv-1", [caption_doc("Undone caption."), script_doc()])])?
+    let editor = editor_with_dirty_caption(m)
+
+    force_sync_d(mut editor, undone, "deliv-1")
+    assert_shows_committed(editor, "copy-caption", "Undone caption.")
+    assert_only_recoverable(editor, [DS_DRAFT])
+    let replaced = recoverable_with_text(editor, DS_DRAFT)
+    assert replaced.copy_doc_title == "Hero Caption" && replaced.project_title == DS_TITLE_A
+
+    sync_d(mut editor, undone, "deliv-1")
+    select_d(mut editor, undone, "deliv-1", "copy-script")
+    select_d(mut editor, undone, "deliv-1", "copy-caption")
+    assert_shows_committed(editor, "copy-caption", "Undone caption.")
+    assert_only_recoverable(editor, [DS_DRAFT])
+
+    editor.set_draft_content("Second draft")
+    force_sync_d(mut editor, m, "deliv-1")
+    assert_shows_committed(editor, "copy-caption", DS_CAPTION)
+    assert_only_recoverable(editor, [DS_DRAFT, "Second draft"])
+    assert recoverable_with_text(editor, DS_DRAFT).id != recoverable_with_text(editor, "Second draft").id
+
+    editor.set_draft_content("Third draft")
+    let caption_gone = ds_mirror(DS_DIR_A, DS_TITLE_A, [("deliv-1", [script_doc()])])?
+    force_sync_d(mut editor, caption_gone, "deliv-1")
+    assert_only_recoverable(editor, [DS_DRAFT, "Second draft", "Third draft"])
+    force_sync_d(mut editor, m, "deliv-1")
+    select_if_needed(mut editor, m, "copy-caption")
+    assert_shows_draft(editor, "copy-caption", "Third draft")
+    let want: Vec<str> = [DS_DRAFT, "Second draft"]
+    want.sort()
+    assert recoverable_texts(editor) == want
+}
+
+test "a forced sync to the draft's own text leaves nothing unsaved" {
+    let m = project_a()?
+    let redone = ds_mirror(DS_DIR_A, DS_TITLE_A, [("deliv-1", [caption_doc(DS_DRAFT), script_doc()])])?
+    let editor = editor_with_dirty_caption(m)
+    force_sync_d(mut editor, redone, "deliv-1")
+    assert_shows_committed(editor, "copy-caption", DS_DRAFT)
+    assert_nothing_unsaved(editor)
+}
+
+test "a forced sync that removes copy docs keeps all their drafts" {
+    let m = ds_mirror(DS_DIR_A, DS_TITLE_A, [("deliv-1", [caption_doc(), script_doc(), teaser_doc()])])?
+    let editor = editor_with_dirty_caption(m)
+    select_d(mut editor, m, "deliv-1", "copy-script")
+    editor.set_draft_content("Script draft")
+
+    let restored = ds_mirror(DS_DIR_A, DS_TITLE_A, [("deliv-1", [teaser_doc("Old teaser.")])])?
+    force_sync_d(mut editor, restored, "deliv-1")
+    assert_shows_committed(editor, "copy-teaser", "Old teaser.")
+    assert_only_recoverable(editor, [DS_DRAFT, "Script draft"])
+}
+
+// --- External updates, delayed saves, volume, hostile drafts ---
+
+test "showing a draft again reports a change made while it was put away" {
+    let m = ds_mirror(DS_DIR_A, DS_TITLE_A, [("deliv-1", [caption_doc(), script_doc()]), ("deliv-empty", [])])?
+    let changed = ds_mirror(DS_DIR_A, DS_TITLE_A, [("deliv-1", [caption_doc("Agent rewrite."), script_doc()]), ("deliv-empty", [])])?
+    let b = ds_mirror(DS_DIR_B, DS_TITLE_B, [("deliv-1", [caption_doc()])])?
+
+    // Behind another Copy Doc.
+    let e1 = editor_with_dirty_caption(m)
+    select_d(mut e1, m, "deliv-1", "copy-script")
+    sync_d(mut e1, changed, "deliv-1")
+    select_d(mut e1, changed, "deliv-1", "copy-caption")
+    assert_shows_draft(e1, "copy-caption", DS_DRAFT)
+    assert e1.committed_content() == "Agent rewrite." && e1.has_external_update()
+    assert e1.accept_external_update() == "Agent rewrite." && !e1.has_any_dirty_draft()
+
+    // Behind an empty Deliverable.
+    let e2 = editor_with_dirty_caption(m)
+    sync_d(mut e2, m, "deliv-empty")
+    sync_d(mut e2, changed, "deliv-1")
+    assert_shows_draft(e2, "copy-caption", DS_DRAFT)
+    assert e2.committed_content() == "Agent rewrite." && e2.has_external_update()
+
+    // While another Project was open.
+    let e3 = editor_with_dirty_caption(m)
+    e3.clear_for_project_switch()
+    sync_d(mut e3, b, "deliv-1")
+    e3.clear_for_project_switch()
+    sync_d(mut e3, changed, "deliv-1")
+    assert_shows_draft(e3, "copy-caption", DS_DRAFT)
+    assert e3.committed_content() == "Agent rewrite." && e3.has_external_update()
+
+    // Flagged while visible, then put away and reopened.
+    let e4 = editor_with_dirty_caption(m)
+    sync_d(mut e4, changed, "deliv-1")
+    assert e4.has_external_update()
+    select_d(mut e4, changed, "deliv-1", "copy-script")
+    assert !e4.has_external_update()
+    select_d(mut e4, changed, "deliv-1", "copy-caption")
+    assert_shows_draft(e4, "copy-caption", DS_DRAFT)
+    assert e4.has_external_update()
+}
+
+test "a save that lands after the user moved on clears the draft" {
+    let m = project_a()?
+    let saved = ds_mirror(DS_DIR_A, DS_TITLE_A, [("deliv-1", [caption_doc(DS_DRAFT), script_doc()])])?
+
+    let e1 = editor_with_dirty_caption(m)
+    assert e1.build_save_transaction_json("Save").is_ok()
+    select_d(mut e1, m, "deliv-1", "copy-script")
+    assert e1.has_unsaved_draft_in_current_project()
+    sync_d(mut e1, saved, "deliv-1")
+    assert_nothing_unsaved(e1)
+    select_d(mut e1, saved, "deliv-1", "copy-caption")
+    assert_shows_committed(e1, "copy-caption", DS_DRAFT)
+
+    let b = ds_mirror(DS_DIR_B, DS_TITLE_B, [("deliv-1", [teaser_doc()])])?
+    let e2 = editor_with_dirty_caption(m)
+    e2.clear_for_project_switch()
+    sync_d(mut e2, b, "deliv-1")
+    assert_only_recoverable(e2, [DS_DRAFT])
+    e2.clear_for_project_switch()
+    sync_d(mut e2, saved, "deliv-1")
+    assert_shows_committed(e2, "copy-caption", DS_DRAFT)
+    assert_nothing_unsaved(e2)
+}
+
+test "no number of drafts evicts an older one" {
+    let per_deliv: u64 = 50u64
+    let delivs: Vec<str> = ["deliv-1", "deliv-2", "deliv-3"]
+    let total = per_deliv * delivs.len()
+
+    let groups: Vec<(str, Vec<DocSpec>)> = []
+    for d in delivs {
+        let docs: Vec<DocSpec> = []
+        for i in 0u64..per_deliv {
+            docs.push(DocSpec {
+                id: "copy-$i", title: "Title $d $i", path: "docs/$d-$i.md", text: "Committed."
+            })
+        }
+        groups.push((d.clone(), move docs))
+    }
+    let m = ds_mirror(DS_DIR_A, DS_TITLE_A, groups)?
+    let editor = CopyDocEditorState.new()
+    for (deliv, docs) in groups {
+        sync_d(mut editor, m, deliv)
+        for doc in docs {
+            if editor.active_deliverable_id() != .Some(deliv.clone()) || editor.active_copy_doc_id() != .Some(doc.id.clone()) {
+                select_d(mut editor, m, deliv, doc.id)
+            }
+            editor.set_draft_content("Draft of ${doc.path}")
+        }
+    }
+
+    editor.clear_for_project_switch()
+    let listed = editor.recoverable_drafts()
+    assert listed.len() == total
+    let ids: Set<u64> = Set.new()
+    for draft in listed {
+        assert ids.insert(draft.id)
+        assert draft.text == "Draft of ${draft.copy_doc_path}"
+    }
+
+    for (deliv, docs) in groups {
+        sync_d(mut editor, m, deliv)
+        for doc in docs {
+            if editor.active_deliverable_id() != .Some(deliv.clone()) || editor.active_copy_doc_id() != .Some(doc.id.clone()) {
+                select_d(mut editor, m, deliv, doc.id)
+            }
+            assert editor.draft_content() == "Draft of ${doc.path}" && editor.is_dirty()
+        }
+    }
+
+    sync_d(mut editor, ds_mirror(DS_DIR_A, DS_TITLE_A, [])?, "deliv-1")
+    assert editor.recoverable_drafts().len() == total
+    assert !editor.has_unsaved_draft_in_current_project()
+}
+
+test "drafts that cannot be saved are kept verbatim" {
+    let m = project_a()?
+    let caption_gone = ds_mirror(DS_DIR_A, DS_TITLE_A, [("deliv-1", [script_doc()])])?
+    let hostiles: Vec<str> = [
+        "x".repeat(zonda.doc.MAX_COPY_DOC_BYTES + 1u64)
+        "Pasted\0NUL and \u{202e}bidi\r\n"
+        ""
+    ]
+    for hostile in hostiles {
+        let editor = editor_with_dirty_caption(m)
+        editor.set_draft_content(hostile)
+        sync_d(mut editor, caption_gone, "deliv-1")
+        assert editor.recoverable_drafts().len() == 1u64
+        assert editor.recoverable_drafts()[0u64].text == hostile
+        editor.clear_for_project_switch()
+        sync_d(mut editor, m, "deliv-1")
+        assert editor.draft_content() == hostile && editor.is_dirty()
+    }
+}
+
+test "a new copy doc does not take over the draft of a removed one, and path reuse stays isolated" {
+    let m1 = ds_mirror(DS_DIR_A, DS_TITLE_A, [("deliv-1", [caption_doc("Old"), script_doc()])])?
+    let editor = editor_with_dirty_caption(m1)
+    editor.set_draft_content("Draft of the removed doc")
+    // Different file reusing the same copy_doc_id must never receive the old draft.
+    let reused_id_new_path = ds_mirror(DS_DIR_A, DS_TITLE_A, [
+        ("deliv-1", [DocSpec { id: "copy-caption", title: "New File", path: "docs/different.md", text: "Fresh file" }])
+    ])?
+    sync_d(mut editor, reused_id_new_path, "deliv-1")
+    assert editor.active_copy_doc_path() == .Some("docs/different.md")
+    assert !editor.is_dirty() && editor.draft_content() == "Fresh file"
+    assert_only_recoverable(editor, ["Draft of the removed doc"])
+
+    // replace_draft_of when a new doc reuses both ID and path turns the old draft recoverable.
+    let e2 = editor_with_dirty_caption(m1)
+    let _ = e2.replace_draft_of("deliv-1", "copy-caption")
+    assert !e2.is_dirty()
+    assert_only_recoverable(e2, [DS_DRAFT])
+}
+
+test "refused copy doc save emits SayRefused with keeps_draft=true" {
+    let desk = zonda_ui.Desk.new(zonda_ui.LaunchConfig {}, true)?
+    let a = project_a()?
+    let b = ds_mirror(DS_DIR_B, DS_TITLE_B, [("deliv-1", [teaser_doc()])])?
+    desk.mirror = .Some(a)
+
+    let s = State {}
+    let out = zonda_ui.Out.new()
+    let cmds = ui.Cmds.new<zonda_ui.Msg>()
+    hear(mut s, .Connected, desk, mut out)
+    on(mut s, .DraftChanged("Unsaved text in A"), desk, mut out, mut cmds)
+    on(mut s, .Save, desk, mut out, mut cmds)
+    assert s.requests == [.Save]
+
+    // Project switched to B before Save reached daemon -> B opens, then Save returns Refused.
+    desk.mirror = .Some(b)
+    hear(mut s, .ProjectChanged, desk, mut out)
+    // Re-add Save request as if it was still in flight when ProjectChanged arrived or refused first.
+    s.requests.push(.Save)
+    let out2 = zonda_ui.Out.new()
+    hear(mut s, .Refused { tag: REQUEST, project_dir: DS_DIR_A }, desk, mut out2)
+    assert s.editor.keeps_draft_of(DS_DIR_A)
+}
+
+// --- Atomic, symlink-safe crash-recovery journal tests ---
+
+test "draft journal persists atomically with 0o600 permissions and rejects symlinks and traversal" {
+    provide { std.sys.SystemFs, std.sys.Env.Snapshot, std.sys.Clock.Live } {
+        let root = std.path.join(std.sys.Env.var("TMPDIR") ?? "/tmp", "zonda-u11-journal-${std.sys.Clock.now()}")
+        std.sys.Fs.make_dir_all(root)?
+        defer { let _ = try std.sys.Fs.remove_tree(root) }
+
+        let cfg = std.path.join(root, "config")
+        let drafts: Vec<JournalDraft> = [JournalDraft {
+            project_dir: "/projects/a"
+            project_title: "Studio A"
+            deliverable_id: "deliv-1"
+            copy_doc_id: "copy-caption"
+            copy_doc_title: "Hero Caption"
+            copy_doc_path: "docs/caption.md"
+            text: DS_DRAFT
+            seen_committed: DS_CAPTION
+            external_update: false
+        }]
+        let saved_path = save_draft_journal(cfg, drafts)?
+        assert (std.sys.Fs.stat(saved_path)?.mode & 0o777u16) == 0o600u16
+        let loaded = load_draft_journal(cfg)?
+        assert loaded == drafts
+
+        // Empty list clears the journal cleanly.
+        let _ = save_draft_journal(cfg, [])?
+        assert load_draft_journal(cfg)?.is_empty()
+
+        // Traversal and empty paths rejected.
+        assert (try save_draft_journal("", drafts)).is_err()
+        assert (try save_draft_journal("/tmp/../escape", drafts)).is_err()
+        assert (try load_draft_journal("/tmp/../escape")).is_err()
+
+        // Symlinked journal file rejected on both load and save.
+        let outside = std.path.join(root, "outside.json")
+        std.sys.write_text(outside, "{\"version\":1,\"drafts\":[]}")?
+        let sym_cfg = std.path.join(root, "sym_cfg")
+        std.sys.Fs.make_dir_all(sym_cfg)?
+        let sym_file = std.path.join(sym_cfg, DRAFT_JOURNAL_FILE_NAME)
+        std.sys.Fs.symlink(outside, sym_file)?
+        assert (try load_draft_journal(sym_cfg)) is .Err(.SymlinkRejected { .. })
+        assert (try save_draft_journal(sym_cfg, drafts)) is .Err(.SymlinkRejected { .. })
+
+        // Symlinked config directory itself rejected on both load and save.
+        let sym_dir = std.path.join(root, "sym_dir")
+        std.sys.Fs.symlink(cfg, sym_dir)?
+        assert (try load_draft_journal(sym_dir)) is .Err(.SymlinkRejected { .. })
+        assert (try save_draft_journal(sym_dir, drafts)) is .Err(.SymlinkRejected { .. })
+
+        // Corrupt JSON rejected without panicking.
+        let bad_cfg = std.path.join(root, "bad_cfg")
+        std.sys.Fs.make_dir_all(bad_cfg)?
+        std.sys.write_text(std.path.join(bad_cfg, DRAFT_JOURNAL_FILE_NAME), "{not valid json")?
+        assert (try load_draft_journal(bad_cfg)) is .Err(.Corrupt { .. })
+    }
+}
+
+// --- Live daemon headless helpers ---
+
+priv fn find_zondad() -> Option<str> needs { std.sys.Env, std.sys.Fs } {
+    if std.sys.Env.var("ZONDA_DAEMON_BIN") is .Some(bin) && bin != "" { return .Some(bin.clone()) }
+    for near in ["../target/debug/zondad", "../target/release/zondad", "../../target/debug/zondad", "../../target/release/zondad"] {
+        if std.sys.Fs.exists(near) ?? false {
+            if (try std.sys.Fs.resolve(near)) is .Ok(path) { return .Some(path.clone()) }
+        }
+    }
+    .None
+}
+
+priv fn seed_copy_project(
+    dir: str,
+    title: str,
+    groups: [(str, Vec<DocSpec>)],
+) -> str needs { std.sys.Fs } fails { std.sys.IoError, zonda.doc.DocError } {
+    std.sys.Fs.make_dir_all(dir)?
+    let m = ds_mirror(dir, title, groups)?
+    let _ = zonda.doc.save_project_dir(dir, m.project)?
+    for (_, docs) in groups {
+        for d in docs {
+            let _ = zonda.doc.write_copy_doc_atomic(dir, d.path, d.text)?
+        }
+    }
+    std.sys.Fs.resolve(dir)?
+}
+
+priv fn shutdown_daemon(runtime_dir: str) needs { std.sys.Fs, std.os.Libc, std.sys.Net, std.sys.Poll, std.sys.Clock } {
+    let info = try zonda.client.DiscoveryInfo.read_from_dir(runtime_dir)
+    if info is .Ok(at) {
+        let client = try zonda.client.DaemonClient.from_endpoint("127.0.0.1:${at.port}", at.token)
+        if client is .Ok(c) { let _ = try c.shutdown() }
+    }
+}
+
+test "headless project switch keeps typed text until discarded, never saving to disk" {
+    provide {
+        ui.WindowHost, ui.LinuxDesktop, std.os.Libc, std.tasks.PoolTasks, std.sys.Env.Snapshot, std.sys.SystemFs, std.sys.SystemStdio
+        std.sys.SystemProcess, std.sys.Clock.Live, std.sys.Net.Live, std.sys.Poll.Live, std.sys.Random.Live
+    } {
+        let found = find_zondad()
+        assert found is .Some(_) || found is .None
+        let .Some(zondad) = found else {
+            std.sys.Stdio.eprintln("skipped, no zondad: set ZONDA_DAEMON_BIN")
+            return
+        }
+        let root = std.path.join(std.sys.Env.var("TMPDIR") ?? "/tmp", "zonda-u11-switch-${std.sys.Clock.now()}")
+        let runtime_dir = std.path.join(root, "runtime")
+        let config_dir = std.path.join(root, "config")
+        let projects_dir = std.path.join(root, "ZondaProjects")
+        std.sys.Fs.make_dir_all(config_dir)?
+        std.sys.Fs.make_dir_all(projects_dir)?
+        defer {
+            shutdown_daemon(runtime_dir)
+            let _ = try std.sys.Fs.remove_tree(root)
+        }
+
+        let b_caption = "Other studio copy, much longer than the first one."
+        let dir_a = seed_copy_project(std.path.join(projects_dir, "studio-a"), DS_TITLE_A, [("deliv-1", [caption_doc(), script_doc()])])?
+        let dir_b = seed_copy_project(std.path.join(projects_dir, "studio-b"), DS_TITLE_B, [("deliv-1", [caption_doc(b_caption)])])?
+
+        let paths = zonda.client.DaemonPaths {
+            runtime_dir: runtime_dir.clone()
+            config_dir: config_dir.clone()
+            projects_dir: projects_dir.clone()
+            daemon_bin_override: .Some(zondad)
+        }
+        let client = zonda.client.DaemonClient.connect_or_spawn(paths)?
+        for d in [dir_b.clone(), dir_a.clone()] {
+            let body = "{\"path\":${zonda_ui.json_text(d)},\"config_dir\":${zonda_ui.json_text(config_dir)}}"
+            let _ = client.call("/v1/projects/open", .Some(body))?
+        }
+
+        let script = """
+            [
+              {"t": 0.05, "type": "tap", "key": "chat-tab-copy", "hold": 0.02},
+              {"t": 0.16, "type": "tap", "key": "copy-doc-editor-input", "hold": 0.02},
+              {"t": 0.22, "type": "type", "text": " #zonda", "every": 0.01},
+              {"t": 0.45, "type": "tap", "key": "recent-project-1", "hold": 0.02},
+              {"t": 1.20, "type": "tap", "key": "recent-project-1", "hold": 0.02},
+              {"t": 1.95, "type": "tap", "key": "recent-project-1", "hold": 0.02},
+              {"t": 2.35, "type": "tap", "key": "copy-doc-recoverable-discard-0", "hold": 0.02},
+              {"t": 3.00, "type": "tap", "key": "recent-project-1", "hold": 0.02}
+            ]
+            """
+        let script_path = std.path.join(root, "script.json")
+        let tree_path = std.path.join(root, "tree.json")
+        std.sys.write_text(script_path, script)?
+        let args: Vec<str> = [
+            "--script", script_path, "--tree", tree_path.clone(),
+            "--tree-at", "0.38,1.05,1.80,2.80",
+            "--fps", "120", "--at", "3.60",
+        ]
+        let launch = zonda_ui.LaunchConfig {
+            runtime_dir: .Some(runtime_dir.clone())
+            config_dir: .Some(config_dir.clone())
+            projects_dir: .Some(projects_dir.clone())
+            project: .Some(dir_a.clone())
+            locale: .Some("en")
+        }
+        let rc = zonda_ui.run_with(probe.Plan.parse(args)?, launch, paths)
+        shutdown_daemon(runtime_dir)
+        assert rc == 0u8
+
+        let edited = "$DS_CAPTION #zonda"
+        // 0: Typed in A, unsaved, no recoverable panel.
+        let t0 = probe.Tree.parse(std.sys.Fs.read_text(std.path.join(root, "tree.0.json"))?)?
+        assert t0.warnings == []
+        assert t0.find(COPY_DOC_CHAR_COUNTER_KEY) is .Some(e) && e.text == .Some("${count_graphemes(edited)} chars")
+        assert t0.find(COPY_DOC_DIRTY_BADGE_KEY) is .Some(e) && e.text == .Some("Unsaved")
+        assert t0.find(COPY_DOC_RECOVERABLE_PANEL_KEY) is .None
+
+        // 1: Switched to B -> B's clean doc + A's draft in recoverable panel.
+        let t1 = probe.Tree.parse(std.sys.Fs.read_text(std.path.join(root, "tree.1.json"))?)?
+        assert t1.warnings == []
+        assert t1.find("copy-doc-card-1") is .None
+        assert t1.find(COPY_DOC_CHAR_COUNTER_KEY) is .Some(e) && e.text == .Some("${count_graphemes(b_caption)} chars")
+        assert t1.find(COPY_DOC_DIRTY_BADGE_KEY) is .Some(e) && e.text == .Some("Saved")
+        assert t1.find(COPY_DOC_RECOVERABLE_PANEL_KEY) is .Some(_)
+        assert t1.find("copy-doc-recoverable-text-0") is .Some(e) && e.text == .Some(edited.clone())
+        assert t1.find("copy-doc-recoverable-source-0") is .Some(e)
+            && (e.text ?? "").contains("Hero Caption")
+            && (e.text ?? "").contains("docs/caption.md")
+            && (e.text ?? "").contains(DS_TITLE_A)
+
+        // 2: Switched back to A -> draft restored to editor, recoverable panel gone.
+        let t2 = probe.Tree.parse(std.sys.Fs.read_text(std.path.join(root, "tree.2.json"))?)?
+        assert t2.find("copy-doc-card-1") is .Some(_)
+        assert t2.find(COPY_DOC_CHAR_COUNTER_KEY) is .Some(e) && e.text == .Some("${count_graphemes(edited)} chars")
+        assert t2.find(COPY_DOC_DIRTY_BADGE_KEY) is .Some(e) && e.text == .Some("Unsaved")
+        assert t2.find(COPY_DOC_RECOVERABLE_PANEL_KEY) is .None
+
+        // 3: Discarded from B -> panel gone, B clean.
+        let t3 = probe.Tree.parse(std.sys.Fs.read_text(std.path.join(root, "tree.3.json"))?)?
+        assert t3.find("copy-doc-card-1") is .None
+        assert t3.find(COPY_DOC_RECOVERABLE_PANEL_KEY) is .None
+        assert t3.find(COPY_DOC_DIRTY_BADGE_KEY) is .Some(e) && e.text == .Some("Saved")
+
+        // Final: Back in A -> committed text, nothing unsaved, disk never modified.
+        let t4 = probe.Tree.parse(std.sys.Fs.read_text(tree_path)?)?
+        assert t4.find("copy-doc-card-1") is .Some(_)
+        assert t4.find(COPY_DOC_CHAR_COUNTER_KEY) is .Some(e) && e.text == .Some("${count_graphemes(DS_CAPTION)} chars")
+        assert t4.find(COPY_DOC_DIRTY_BADGE_KEY) is .Some(e) && e.text == .Some("Saved")
+        assert t4.find(COPY_DOC_RECOVERABLE_PANEL_KEY) is .None
+        assert std.sys.Fs.read_text(std.path.join(dir_a, "docs/caption.md"))? == DS_CAPTION
+        assert std.sys.Fs.read_text(std.path.join(dir_b, "docs/caption.md"))? == b_caption
+    }
+}
+
+test "crash recovery: draft typed before abrupt exit is offered again on restart and cleared on discard" {
+    provide {
+        ui.WindowHost, ui.LinuxDesktop, std.os.Libc, std.tasks.PoolTasks, std.sys.Env.Snapshot, std.sys.SystemFs, std.sys.SystemStdio
+        std.sys.SystemProcess, std.sys.Clock.Live, std.sys.Net.Live, std.sys.Poll.Live, std.sys.Random.Live
+    } {
+        let found = find_zondad()
+        assert found is .Some(_) || found is .None
+        let .Some(zondad) = found else {
+            std.sys.Stdio.eprintln("skipped, no zondad: set ZONDA_DAEMON_BIN")
+            return
+        }
+        let root = std.path.join(std.sys.Env.var("TMPDIR") ?? "/tmp", "zonda-u11-crash-${std.sys.Clock.now()}")
+        let runtime_dir = std.path.join(root, "runtime")
+        let config_dir = std.path.join(root, "config")
+        let projects_dir = std.path.join(root, "ZondaProjects")
+        std.sys.Fs.make_dir_all(config_dir)?
+        std.sys.Fs.make_dir_all(projects_dir)?
+        defer {
+            shutdown_daemon(runtime_dir)
+            let _ = try std.sys.Fs.remove_tree(root)
+        }
+
+        let dir_a = seed_copy_project(std.path.join(projects_dir, "studio-crash"), DS_TITLE_A, [
+            ("deliv-1", [caption_doc(), script_doc()])
+        ])?
+        let paths = zonda.client.DaemonPaths {
+            runtime_dir: runtime_dir.clone()
+            config_dir: config_dir.clone()
+            projects_dir: projects_dir.clone()
+            daemon_bin_override: .Some(zondad)
+        }
+        let launch = zonda_ui.LaunchConfig {
+            runtime_dir: .Some(runtime_dir.clone())
+            config_dir: .Some(config_dir.clone())
+            projects_dir: .Some(projects_dir.clone())
+            project: .Some(dir_a.clone())
+            locale: .Some("en")
+        }
+
+        // Session 1: User opens Copy Doc, types unsaved draft, and exits abruptly WITHOUT saving.
+        let typed = " CRASH-SURVIVAL-DRAFT ¡ñ!"
+        let s1_script = std.path.join(root, "s1.json")
+        std.sys.write_text(s1_script, """
+            [
+              {"t": 0.05, "type": "tap", "key": "chat-tab-copy", "hold": 0.02},
+              {"t": 0.16, "type": "tap", "key": "copy-doc-editor-input", "hold": 0.02},
+              {"t": 0.22, "type": "type", "text": "$typed", "every": 0.01}
+            ]
+            """)?
+        let rc1 = zonda_ui.run_with(probe.Plan.parse(["--script", s1_script, "--tree", std.path.join(root, "s1.tree.json"), "--fps", "120", "--at", "0.60"])?, launch, paths)
+        if rc1 != 0u8 { shutdown_daemon(runtime_dir) }
+        assert rc1 == 0u8
+
+        // Journal must exist on disk with 0o600 permissions while committed docs/caption.md is untouched.
+        let journal_file = std.path.join(config_dir, DRAFT_JOURNAL_FILE_NAME)
+        assert std.sys.Fs.exists(journal_file)?
+        assert (std.sys.Fs.stat(journal_file)?.mode & 0o777u16) == 0o600u16
+        assert std.sys.Fs.read_text(std.path.join(dir_a, "docs/caption.md"))? == DS_CAPTION
+
+        // Session 2 (fresh Shell instance, same config_dir & project):
+        // The unsaved draft MUST be offered in COPY_DOC_RECOVERABLE_PANEL_KEY!
+        let s2_script = std.path.join(root, "s2.json")
+        std.sys.write_text(s2_script, """
+            [
+              {"t": 0.05, "type": "tap", "key": "chat-tab-copy", "hold": 0.02},
+              {"t": 0.40, "type": "tap", "key": "copy-doc-recoverable-discard-0", "hold": 0.02}
+            ]
+            """)?
+        let s2_tree = std.path.join(root, "s2.tree.json")
+        let rc2 = zonda_ui.run_with(probe.Plan.parse(["--script", s2_script, "--tree", s2_tree.clone(), "--tree-at", "0.25", "--fps", "120", "--at", "0.60"])?, launch, paths)
+        if rc2 != 0u8 { shutdown_daemon(runtime_dir) }
+        assert rc2 == 0u8
+
+        let recovered_tree = probe.Tree.parse(std.sys.Fs.read_text(std.path.join(root, "s2.tree.0.json"))?)?
+        assert recovered_tree.warnings == []
+        assert recovered_tree.find(COPY_DOC_RECOVERABLE_PANEL_KEY) is .Some(_)
+        assert recovered_tree.find("copy-doc-recoverable-text-0") is .Some(e) && e.text == .Some("$DS_CAPTION$typed")
+        assert recovered_tree.find("copy-doc-recoverable-source-0") is .Some(e)
+            && (e.text ?? "").contains("Hero Caption")
+            && (e.text ?? "").contains("docs/caption.md")
+            && (e.text ?? "").contains(DS_TITLE_A)
+        // Committed file was NOT silently overwritten.
+        assert std.sys.Fs.read_text(std.path.join(dir_a, "docs/caption.md"))? == DS_CAPTION
+
+        // After discarding in Session 2, recoverable panel is gone.
+        let after_discard = probe.Tree.parse(std.sys.Fs.read_text(s2_tree)?)?
+        assert after_discard.find(COPY_DOC_RECOVERABLE_PANEL_KEY) is .None
+
+        // Session 3: Discarded draft must NEVER resurrect on a subsequent restart.
+        let s3_script = std.path.join(root, "s3.json")
+        std.sys.write_text(s3_script, "[{\"t\": 0.05, \"type\": \"tap\", \"key\": \"chat-tab-copy\", \"hold\": 0.02}]")?
+        let s3_tree = std.path.join(root, "s3.tree.json")
+        let rc3 = zonda_ui.run_with(probe.Plan.parse(["--script", s3_script, "--tree", s3_tree.clone(), "--fps", "120", "--at", "0.25"])?, launch, paths)
+        shutdown_daemon(runtime_dir)
+        assert rc3 == 0u8
+        let s3_parsed = probe.Tree.parse(std.sys.Fs.read_text(s3_tree)?)?
+        assert s3_parsed.find(COPY_DOC_RECOVERABLE_PANEL_KEY) is .None
+    }
+}

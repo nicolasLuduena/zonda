@@ -1,0 +1,340 @@
+/// Durable, atomic, symlink-safe crash-recovery journal for unsaved Copy Doc drafts (U11).
+///
+/// Stored at `<config_dir>/copy_doc_drafts.json` with owner-only permissions (`0o600`), written via
+/// exclusive sibling temp file + `fsync` (`SyncMode.Stable`) + close + atomic `rename`.
+/// Rejects path traversal (`..`, NUL bytes) and any symlink at the config directory or journal
+/// file path so an attacker cannot redirect writes or reads outside the config directory.
+namespace zonda_ui.panels.copy_docs
+
+pub const DRAFT_JOURNAL_FILE_NAME: str = "copy_doc_drafts.json"
+pub const DRAFT_JOURNAL_VERSION: u64 = 1u64
+/// Hard upper bound on journal payload size read from disk (16 MiB).
+pub const MAX_JOURNAL_BYTES: u64 = 16u64 * 1024u64 * 1024u64
+/// Owner-only permissions (`0o600`) for private unsaved draft files.
+priv const JOURNAL_FILE_MODE: u32 = 384u32
+priv const MAX_JOURNAL_DRAFTS: u64 = 1024u64
+
+@derive(Eq, Show)
+pub enum JournalError {
+    InvalidPath { path: str, reason: str }
+    SymlinkRejected { path: str }
+    TooLarge { actual: u64, max: u64 }
+    Corrupt { detail: str }
+    Io { path: str, detail: str }
+}
+
+/// One unsaved draft entry persisted in the crash-recovery journal.
+@derive(Eq, Show)
+pub struct JournalDraft {
+    pub project_dir: str
+    pub project_title: str
+    pub deliverable_id: str
+    pub copy_doc_id: str
+    pub copy_doc_title: str
+    pub copy_doc_path: str
+    pub text: str
+    pub seen_committed: str
+    pub external_update: bool
+}
+
+priv fn join_path(dir: str, name: str) -> str {
+    if dir.ends_with("/") { "$dir$name" } else { "$dir/$name" }
+}
+
+priv fn path_within_root(candidate: str, root: str) -> bool {
+    if candidate == root { return true }
+    let prefix = if root.ends_with("/") { root.clone() } else { "$root/" }
+    candidate.starts_with(prefix)
+}
+
+/// Validates `config_dir` against traversal and NUL bytes, ensures it is a real non-symlink
+/// directory (creating it if missing when `create_if_missing` is true), and returns its
+/// canonical path.
+priv fn validate_journal_dir(
+    config_dir: str,
+    create_if_missing: bool,
+) -> Option<str> needs { std.sys.Fs } fails { JournalError } {
+    if config_dir.is_empty() || zonda.doc.is_blank(config_dir) {
+        fail .InvalidPath { path: config_dir.clone(), reason: "config_dir cannot be empty" }
+    }
+    if zonda.doc.has_forbidden_path_bytes_or_parent_segment(config_dir) {
+        fail .InvalidPath { path: config_dir.clone(), reason: "config_dir contains traversal or NUL" }
+    }
+
+    // Check every existing ancestor / leaf segment for symlinks on the explicit path.
+    // `std.sys.Fs.stat` uses lstat semantics on Blood's SystemFs (returning `.Symlink` for links).
+    let trimmed = config_dir.clone()
+    while trimmed.len() > 1u64 && trimmed.ends_with("/") {
+        trimmed = "${trimmed[0u64..(trimmed.len() - 1u64)]}"
+    }
+
+    let meta_opt: Option<std.sys.Stat> = try {
+        .Some(std.sys.Fs.stat(trimmed)?)
+    } catch { err => {
+        if err.kind is .NotFound { .None } else { fail .Io { path: trimmed.clone(), detail: "$err" } }
+    }}
+
+    match meta_opt {
+        .Some(st) => {
+            if st.kind is .Symlink {
+                fail .SymlinkRejected { path: trimmed.clone() }
+            }
+            if !(st.kind is .Dir) {
+                fail .InvalidPath { path: trimmed.clone(), reason: "config_dir is not a directory" }
+            }
+        }
+        .None => {
+            if !create_if_missing { return .None }
+            try {
+                std.sys.Fs.make_dir_all(trimmed)?
+            } catch { err => fail .Io { path: trimmed.clone(), detail: "$err" } }
+            let created_st = try {
+                std.sys.Fs.stat(trimmed)?
+            } catch { err => fail .Io { path: trimmed.clone(), detail: "$err" } }
+            if created_st.kind is .Symlink {
+                fail .SymlinkRejected { path: trimmed.clone() }
+            }
+            if !(created_st.kind is .Dir) {
+                fail .InvalidPath { path: trimmed.clone(), reason: "config_dir is not a directory" }
+            }
+        }
+    }
+
+    let canonical = try {
+        std.sys.Fs.resolve(trimmed)?
+    } catch { err => fail .Io { path: trimmed.clone(), detail: "$err" } }
+    let canon_st = try {
+        std.sys.Fs.stat(canonical)?
+    } catch { err => fail .Io { path: canonical.clone(), detail: "$err" } }
+    if canon_st.kind is .Symlink {
+        fail .SymlinkRejected { path: canonical.clone() }
+    }
+    if !(canon_st.kind is .Dir) {
+        fail .InvalidPath { path: canonical.clone(), reason: "resolved config_dir is not a directory" }
+    }
+    .Some(canonical)
+}
+
+/// Verifies that `<canonical_dir>/<DRAFT_JOURNAL_FILE_NAME>` is either absent or a regular
+/// non-symlink file strictly inside `canonical_dir`.
+priv fn check_journal_target(
+    canonical_dir: str,
+) -> Option<(str, std.sys.Stat)> needs { std.sys.Fs } fails { JournalError } {
+    let target = join_path(canonical_dir, DRAFT_JOURNAL_FILE_NAME)
+    let meta_opt: Option<std.sys.Stat> = try {
+        .Some(std.sys.Fs.stat(target)?)
+    } catch { err => {
+        if err.kind is .NotFound { .None } else { fail .Io { path: target.clone(), detail: "$err" } }
+    }}
+    let .Some(st) = meta_opt else { return .None }
+    if st.kind is .Symlink {
+        fail .SymlinkRejected { path: target.clone() }
+    }
+    if !(st.kind is .File) {
+        fail .InvalidPath { path: target.clone(), reason: "draft journal path is not a regular file" }
+    }
+    let resolved = try {
+        std.sys.Fs.resolve(target)?
+    } catch { err => fail .Io { path: target.clone(), detail: "$err" } }
+    if !path_within_root(resolved, canonical_dir) {
+        fail .SymlinkRejected { path: target.clone() }
+    }
+    .Some((target, st))
+}
+
+priv fn encode_journal_json(drafts: [JournalDraft]) -> str {
+    let w = std.json.Writer.new()
+    w.begin_object()
+    w.field_u64("version", DRAFT_JOURNAL_VERSION)
+    w.key("drafts")
+    w.begin_array()
+    for d in drafts {
+        w.begin_object()
+        w.field_str("project_dir", d.project_dir)
+        w.field_str("project_title", d.project_title)
+        w.field_str("deliverable_id", d.deliverable_id)
+        w.field_str("copy_doc_id", d.copy_doc_id)
+        w.field_str("copy_doc_title", d.copy_doc_title)
+        w.field_str("copy_doc_path", d.copy_doc_path)
+        w.field_str("text", d.text)
+        w.field_str("seen_committed", d.seen_committed)
+        w.field_bool("external_update", d.external_update)
+        w.end_object()
+    }
+    w.end_array()
+    w.end_object()
+    w.finish()
+}
+
+priv fn decode_journal_json(raw: str) -> Vec<JournalDraft> fails { JournalError } {
+    let val = try { std.json.Value.parse(raw)? } catch { _ => fail .Corrupt { detail: "invalid draft journal JSON" } }
+    if !val.is_object() { fail .Corrupt { detail: "draft journal root must be an object" } }
+    let .Some(ver_val) = val.get_view("version") else {
+        fail .Corrupt { detail: "draft journal missing version" }
+    }
+    let .Some(ver_num) = ver_val.as_u64() else {
+        fail .Corrupt { detail: "draft journal version must be an integer" }
+    }
+    if ver_num != DRAFT_JOURNAL_VERSION {
+        fail .Corrupt { detail: "unsupported draft journal version" }
+    }
+    let .Some(arr) = val.get_view("drafts") else {
+        fail .Corrupt { detail: "draft journal missing drafts array" }
+    }
+    if !arr.is_array() {
+        fail .Corrupt { detail: "draft journal drafts must be an array" }
+    }
+    let out: Vec<JournalDraft> = []
+    let limit = std.num.min(arr.len(), MAX_JOURNAL_DRAFTS)
+    for i in 0u64..limit {
+        let .Some(item) = arr.at_view(i) else { continue }
+        if !item.is_object() { continue }
+        let .Some(pdir_v) = item.get_view("project_dir") else { continue }
+        let .Some(project_dir) = pdir_v.as_str() else { continue }
+        let .Some(ptitle_v) = item.get_view("project_title") else { continue }
+        let .Some(project_title) = ptitle_v.as_str() else { continue }
+        let .Some(did_v) = item.get_view("deliverable_id") else { continue }
+        let .Some(deliverable_id) = did_v.as_str() else { continue }
+        let .Some(cid_v) = item.get_view("copy_doc_id") else { continue }
+        let .Some(copy_doc_id) = cid_v.as_str() else { continue }
+        let .Some(ctitle_v) = item.get_view("copy_doc_title") else { continue }
+        let .Some(copy_doc_title) = ctitle_v.as_str() else { continue }
+        let .Some(cpath_v) = item.get_view("copy_doc_path") else { continue }
+        let .Some(copy_doc_path) = cpath_v.as_str() else { continue }
+        let .Some(text_v) = item.get_view("text") else { continue }
+        let .Some(text) = text_v.as_str() else { continue }
+        let seen_committed = if item.get_view("seen_committed") is .Some(sc_v) && sc_v.as_str() is .Some(sc) {
+            sc.clone()
+        } else {
+            ""
+        }
+        let external_update = if item.get_view("external_update") is .Some(eu_v) && eu_v.as_bool() is .Some(eu) {
+            eu
+        } else {
+            false
+        }
+        // Validate identifiers and path fields so corrupt or hostile entries never poison state.
+        if project_dir.is_empty() || zonda.doc.has_forbidden_path_bytes_or_parent_segment(project_dir) { continue }
+        if (try zonda.doc.validate_copy_doc_path(copy_doc_path)).is_err() { continue }
+        out.push(JournalDraft {
+            project_dir: project_dir.clone()
+            project_title: project_title.clone()
+            deliverable_id: deliverable_id.clone()
+            copy_doc_id: copy_doc_id.clone()
+            copy_doc_title: copy_doc_title.clone()
+            copy_doc_path: copy_doc_path.clone()
+            text: text.clone()
+            seen_committed: move seen_committed
+            external_update
+        })
+    }
+    out
+}
+
+/// Atomically persists `drafts` to `<config_dir>/copy_doc_drafts.json` (`0o600`, `fsync`, `rename`).
+/// Rejects path traversal and symlinks.
+pub fn save_draft_journal(
+    config_dir: str,
+    drafts: [JournalDraft],
+) -> str needs { std.sys.Fs } fails { JournalError } {
+    let .Some(canonical_dir) = validate_journal_dir(config_dir, true)? else {
+        fail .InvalidPath { path: config_dir.clone(), reason: "config_dir missing" }
+    }
+    let _ = check_journal_target(canonical_dir)?
+    let target_path = join_path(canonical_dir, DRAFT_JOURNAL_FILE_NAME)
+    let payload = encode_journal_json(drafts)
+
+    let (pid, _seed) = std.sys.Fs.temp_seed(DRAFT_JOURNAL_FILE_NAME)
+    let last_tmp = ""
+    for attempt in 0u64..64u64 {
+        let tmp_path = join_path(canonical_dir, ".$DRAFT_JOURNAL_FILE_NAME.tmp.$pid.$attempt")
+        let opened = try std.sys.Fs.open_mode_os(
+            std.path.OsPath.from_str(tmp_path),
+            .CreateNew,
+            JOURNAL_FILE_MODE,
+        )
+        match opened {
+            .Ok(fd) => return finish_journal_write(move fd, tmp_path, target_path, payload)?
+            .Err(err) => {
+                if err.kind is .Exists {
+                    last_tmp = move tmp_path
+                    continue
+                }
+                fail .Io { path: tmp_path, detail: "$err" }
+            }
+        }
+    }
+    fail .Io { path: move last_tmp, detail: "could not allocate unique temp journal file" }
+}
+
+priv fn remove_temp_quiet(tmp_path: str) -> bool needs { std.sys.Fs } {
+    try {
+        std.sys.Fs.remove(tmp_path)?
+        true
+    } catch {
+        std.sys.IoError { .. } => false
+    }
+}
+
+priv fn finish_journal_write(
+    move fd: std.os.Fd,
+    tmp_path: str,
+    target_path: str,
+    bytes: [u8],
+) -> str needs { std.sys.Fs } fails { JournalError } {
+    let write_res = try {
+        std.sys.Fs.write_all(fd, bytes)?
+        std.sys.Fs.sync(fd, .Stable)?
+    }
+    match write_res {
+        .Ok(_) => {}
+        .Err(err) => {
+            std.sys.Fs.close_quiet(move fd)
+            let _ = remove_temp_quiet(tmp_path)
+            fail .Io { path: tmp_path.clone(), detail: "$err" }
+        }
+    }
+    let close_res = try std.sys.Fs.close(move fd)
+    match close_res {
+        .Ok(_) => {}
+        .Err(err) => {
+            let _ = remove_temp_quiet(tmp_path)
+            fail .Io { path: tmp_path.clone(), detail: "$err" }
+        }
+    }
+    let rename_res = try std.sys.Fs.rename(tmp_path, target_path)
+    match rename_res {
+        .Ok(_) => target_path.clone()
+        .Err(err) => {
+            let _ = remove_temp_quiet(tmp_path)
+            fail .Io { path: target_path.clone(), detail: "$err" }
+        }
+    }
+}
+
+/// Loads crash-recovered drafts from `<config_dir>/copy_doc_drafts.json` if present.
+/// Returns an empty list if the config directory or journal file does not exist.
+/// Rejects path traversal, symlinks, and oversized payloads.
+pub fn load_draft_journal(
+    config_dir: str,
+) -> Vec<JournalDraft> needs { std.sys.Fs } fails { JournalError } {
+    let .Some(canonical_dir) = validate_journal_dir(config_dir, false)? else {
+        return []
+    }
+    let .Some((target_path, st)) = check_journal_target(canonical_dir)? else {
+        return []
+    }
+    if st.len > MAX_JOURNAL_BYTES {
+        fail .TooLarge { actual: st.len, max: MAX_JOURNAL_BYTES }
+    }
+    let bytes = try {
+        std.sys.Fs.read(target_path)?
+    } catch { err => fail .Io { path: target_path.clone(), detail: "$err" } }
+    if bytes.len() > MAX_JOURNAL_BYTES {
+        fail .TooLarge { actual: bytes.len(), max: MAX_JOURNAL_BYTES }
+    }
+    let text = try {
+        std.text.from_utf8_slice(bytes)?
+    } catch { _ => fail .Corrupt { detail: "draft journal is not valid UTF-8" } }
+    decode_journal_json(text)?
+}
