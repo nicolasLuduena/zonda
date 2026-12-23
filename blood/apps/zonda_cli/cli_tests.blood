@@ -70,10 +70,22 @@ test "parse_args: tx, history, snapshot, daemon, media, transcript, and conflict
     assert parse_args(["snapshot", "create", "--auto", "--json"])
         is .Run { parsed: Parsed { command: .SnapshotCreate { label: .None, auto: true, project: ".", json: true }, .. } }
     assert parse_args(["snapshot", "create"]) is .Error { .. }
+    assert parse_args(["snapshot", "create", "-x"]) is .Error { .. }
+    assert parse_args(["snapshot", "create", "--", "-dash-label"])
+        is .Run { parsed: Parsed { command: .SnapshotCreate { label: .Some("-dash-label"), auto: false, project: ".", json: false }, .. } }
+    assert parse_args(["snapshot", "create", "--auto", "--project", "/p", "--", "-dash-label"])
+        is .Run { parsed: Parsed { command: .SnapshotCreate { label: .Some("-dash-label"), auto: true, project: "/p", json: false }, .. } }
     assert parse_args(["snapshot", "ls", "--project=/p"])
         is .Run { parsed: Parsed { command: .SnapshotLs { project: "/p", json: false }, .. } }
     assert parse_args(["snapshot", "restore", "snap-000001"])
         is .Run { parsed: Parsed { command: .SnapshotRestore { id: "snap-000001", project: ".", json: false }, .. } }
+    assert parse_args(["snapshot", "restore", "-x"]) is .Error { .. }
+    assert parse_args(["snapshot", "restore", "--", "-dash-id"])
+        is .Run { parsed: Parsed { command: .SnapshotRestore { id: "-dash-id", project: ".", json: false }, .. } }
+    assert parse_args(["project", "open", "--", "-dash-path"])
+        is .Run { parsed: Parsed { command: .ProjectOpen { path: "-dash-path", json: false }, .. } }
+    assert parse_args(["import", "--", "-dash-src.png"])
+        is .Run { parsed: Parsed { command: .Import { source: "-dash-src.png", project: ".", id: .None, name: .None, ai_generated: false }, .. } }
 
     assert parse_args(["daemon", "status"])
         is .Run { parsed: Parsed { command: .DaemonStatus, .. } }
@@ -198,15 +210,114 @@ test "prepare_runtime_dir_for_spawn tightens unlocked dir and preserves locked o
         prepare_runtime_dir_for_spawn(rt2)
         assert std.sys.Fs.exists(dj2)?
 
-        // 3. Symlinked runtime_dir is untouched.
+        // 3. Symlinked runtime_dir (bare, trailing `/.`, and trailing `/./`) is untouched
+        //    and `<target>/daemon.json` is never unlinked.
         let target: str = std.path.join(base, "real-target")
         std.sys.Fs.make_dir_all(target)?
+        let target_dj: str = std.path.join(target, zonda.client.DISCOVERY_FILE_NAME)
+        std.sys.Fs.write(target_dj, std.bytes.of_str("{}"))?
         chmod_path(target, 0o755u32)?
+        chmod_path(target_dj, 0o644u32)?
         let link: str = std.path.join(base, "rt-link")
         std.sys.Fs.symlink(target, link)?
 
         prepare_runtime_dir_for_spawn(link)
-        let tst: std.sys.CStat = std.os.lstat(target)?
-        assert (std.sys.stat_mode(tst).to_u32() & 0o777u32) == 0o755u32
+        let tst1: std.sys.CStat = std.os.lstat(target)?
+        assert (std.sys.stat_mode(tst1).to_u32() & 0o777u32) == 0o755u32
+        assert std.sys.Fs.exists(target_dj)?
+
+        prepare_runtime_dir_for_spawn("$link/.")
+        let tst2: std.sys.CStat = std.os.lstat(target)?
+        assert (std.sys.stat_mode(tst2).to_u32() & 0o777u32) == 0o755u32
+        assert std.sys.Fs.exists(target_dj)?
+
+        prepare_runtime_dir_for_spawn("$link/./")
+        let tst3: std.sys.CStat = std.os.lstat(target)?
+        assert (std.sys.stat_mode(tst3).to_u32() & 0o777u32) == 0o755u32
+        assert std.sys.Fs.exists(target_dj)?
+    }
+}
+
+priv fn seed_snapshot_db(db_path: str) needs { std.sys.Fs } fails { bsqlite.Error } {
+    let db: bsqlite.Database = bsqlite.Database.open_rw(db_path)?
+    defer bsqlite.Database.close(move db)
+    let _ = db.exec(
+        "CREATE TABLE snapshots (snapshot_id TEXT PRIMARY KEY, kind TEXT NOT NULL, label TEXT NOT NULL); INSERT INTO snapshots VALUES ('snap-1', 'named', 'Initial');",
+    )?
+}
+
+priv fn read_snapshot_kind_label(db_path: str) -> (Option<str>, Option<str>) needs { std.sys.Fs } fails { bsqlite.Error } {
+    let db: bsqlite.Database = bsqlite.Database.open(db_path)?
+    defer bsqlite.Database.close(move db)
+    let rows: bsqlite.RowSet = db.query(
+        "SELECT kind, label FROM snapshots WHERE snapshot_id = 'snap-1'",
+    )?
+    if rows.len() != 1u64 {
+        return (.None, .None)
+    }
+    let kind: Option<str> = match rows.cell(0u64, 0u64) {
+        .Some(v) => v.as_str(),
+        .None => .None,
+    }
+    let label: Option<str> = match rows.cell(0u64, 1u64) {
+        .Some(v) => v.as_str(),
+        .None => .None,
+    }
+    (kind, label)
+}
+
+test "patch_snapshot_auto rejects symlinked .zonda or history.db and updates valid db" {
+    provide { std.sys.Host, std.os.Libc } {
+        let now: u64 = std.sys.Clock.now()
+        let base: str = "/tmp/zonda-cli-snap-unit-$now"
+        std.sys.Fs.make_dir_all(base)?
+        defer {
+            let _ = try { std.sys.Fs.remove_tree(base)?; true } catch { std.sys.IoError { .. } => false }
+        }
+
+        // Real target db with one named snapshot row.
+        let real_internals: str = std.path.join(base, "real-internals")
+        std.sys.Fs.make_dir_all(real_internals)?
+        let real_db_path: str = std.path.join(real_internals, "history.db")
+        seed_snapshot_db(real_db_path)?
+
+        // 1. Symlinked `.zonda` directory is rejected without touching target db.
+        let sym_proj: str = std.path.join(base, "sym-proj")
+        std.sys.Fs.make_dir_all(sym_proj)?
+        std.sys.Fs.symlink(real_internals, std.path.join(sym_proj, zonda.doc.INTERNALS_DIR_NAME))?
+        assert (try patch_snapshot_auto(sym_proj, "snap-1", "Hacked"))
+            is .Err(CliError.Doc(zonda.doc.DocError.PathTraversal { .. }))
+
+        // 2. Non-directory `.zonda` file is rejected.
+        let file_proj: str = std.path.join(base, "file-proj")
+        std.sys.Fs.make_dir_all(file_proj)?
+        std.sys.Fs.write(std.path.join(file_proj, zonda.doc.INTERNALS_DIR_NAME), std.bytes.of_str("x"))?
+        assert (try patch_snapshot_auto(file_proj, "snap-1", "Hacked"))
+            is .Err(CliError.Doc(zonda.doc.DocError.NotADirectory { .. }))
+
+        // 3. Symlinked `history.db` inside real `.zonda` directory is rejected.
+        let sym_db_proj: str = std.path.join(base, "sym-db-proj")
+        let sym_db_internals: str = std.path.join(sym_db_proj, zonda.doc.INTERNALS_DIR_NAME)
+        std.sys.Fs.make_dir_all(sym_db_internals)?
+        std.sys.Fs.symlink(real_db_path, std.path.join(sym_db_internals, "history.db"))?
+        assert (try patch_snapshot_auto(sym_db_proj, "snap-1", "Hacked"))
+            is .Err(CliError.Doc(zonda.doc.DocError.PathTraversal { .. }))
+
+        // Verify real target db was never modified by the rejected symlink calls.
+        let untouched: (Option<str>, Option<str>) = read_snapshot_kind_label(real_db_path)?
+        assert untouched.0 == .Some("named")
+        assert untouched.1 == .Some("Initial")
+
+        // 4. Real project with non-symlink `.zonda/history.db` succeeds.
+        let ok_proj: str = std.path.join(base, "ok-proj")
+        let ok_internals: str = std.path.join(ok_proj, zonda.doc.INTERNALS_DIR_NAME)
+        std.sys.Fs.make_dir_all(ok_internals)?
+        let ok_db_path: str = std.path.join(ok_internals, "history.db")
+        seed_snapshot_db(ok_db_path)?
+
+        patch_snapshot_auto(ok_proj, "snap-1", "Auto checkpoint (rev 1)")?
+        let updated: (Option<str>, Option<str>) = read_snapshot_kind_label(ok_db_path)?
+        assert updated.0 == .Some("auto")
+        assert updated.1 == .Some("Auto checkpoint (rev 1)")
     }
 }

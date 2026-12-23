@@ -42,11 +42,7 @@ priv fn run_snapshot_create(
         .None => if auto { "Auto checkpoint (rev $revision)" } else { request_label.clone() },
     }
     if auto {
-        let db_path: str = std.path.join(
-            std.path.join(project_dir, zonda.doc.INTERNALS_DIR_NAME),
-            "history.db",
-        )
-        patch_snapshot_auto(db_path, snapshot_id, final_label)?
+        patch_snapshot_auto(project_dir, snapshot_id, final_label)?
     }
 
     let kind: str = if auto { "auto" } else { "named" }
@@ -67,12 +63,43 @@ priv fn run_snapshot_create(
     }
 }
 
+priv const SNAPSHOT_DB_BUSY_TIMEOUT_NS: i64 = 5_000_000_000i64
+
 /// The daemon's create route always records `kind = 'named'`; rewrite the row to `auto`
 /// (and its resolved label) in `.zonda/history.db` through the pure-Blood SQLite writer.
-priv fn patch_snapshot_auto(db_path: str, snapshot_id: str, label: str) needs { std.sys.Fs } fails { CliError } {
-    let db: bsqlite.Database = try { bsqlite.Database.open_rw_trusted(db_path)? } catch {
+fn patch_snapshot_auto(
+    project_dir: str,
+    snapshot_id: str,
+    label: str,
+) -> () needs { std.sys.Fs, std.os.Libc } fails { CliError } {
+    let internals_dir: str = std.path.join(project_dir, zonda.doc.INTERNALS_DIR_NAME)
+    let internals_st: std.sys.CStat = try { std.os.lstat(internals_dir)? } catch {
+        std.os.Errno { .. } => fail CliError.Doc(zonda.doc.DocError.NotADirectory { path: internals_dir.clone() }),
+    }
+    let internals_kind: u32 = std.sys.stat_mode(internals_st).to_u32() & S_IFMT_MASK
+    if internals_kind == S_IFLNK_KIND {
+        fail CliError.Doc(zonda.doc.DocError.PathTraversal { path: internals_dir.clone() })
+    }
+    if internals_kind != S_IFDIR_KIND {
+        fail CliError.Doc(zonda.doc.DocError.NotADirectory { path: internals_dir.clone() })
+    }
+
+    let db_path: str = std.path.join(internals_dir, "history.db")
+    let db_st: std.sys.CStat = try { std.os.lstat(db_path)? } catch {
+        std.os.Errno { .. } => fail CliError.NotAFile { path: db_path.clone() },
+    }
+    let db_kind: u32 = std.sys.stat_mode(db_st).to_u32() & S_IFMT_MASK
+    if db_kind == S_IFLNK_KIND {
+        fail CliError.Doc(zonda.doc.DocError.PathTraversal { path: db_path.clone() })
+    }
+    if db_kind != S_IFREG_KIND {
+        fail CliError.NotAFile { path: db_path.clone() }
+    }
+
+    let db: bsqlite.Database = try { bsqlite.Database.open_rw(db_path)? } catch {
         e => fail CliError.Sqlite(e),
     }
+    db.set_busy_timeout(std.time.Duration { ns: SNAPSHOT_DB_BUSY_TIMEOUT_NS })
     let params: Vec<bsqlite.OwnedVal> = [
         bsqlite.OwnedVal.text(label),
         bsqlite.OwnedVal.text(snapshot_id),
