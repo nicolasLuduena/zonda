@@ -12,7 +12,17 @@ priv fn io_kind_name(kind: std.sys.IoKind) -> str {
         .NotDir => "NotADirectory",
         .IsDir => "IsADirectory",
         .Invalid => "InvalidInput",
-        .Other { .. } => "Other",
+        .Other { code } => {
+            if code == std.os.ELOOP {
+                "FilesystemLoop"
+            } else if code == std.os.ENAMETOOLONG {
+                "InvalidFilename"
+            } else if code == std.os.EROFS {
+                "ReadOnlyFilesystem"
+            } else {
+                "Other"
+            }
+        },
         .NotEmpty => "DirectoryNotEmpty",
         .TimedOut => "TimedOut",
         .BrokenPipe => "BrokenPipe",
@@ -42,12 +52,20 @@ priv fn join_path(dir: str, child: str) -> str {
 
 /// Component-wise `Path::starts_with` for canonical absolute paths.
 priv fn path_starts_with(path: str, root: str) -> bool {
-    if root == "/" {
+    if root == "" {
+        return false
+    }
+    let end = root.len()
+    while end > 1 && root.byte(end - 1) == '/' {
+        end -= 1
+    }
+    let normalized = "${root[..end]}"
+    if normalized == "/" {
         path.starts_with("/")
-    } else if path == root {
+    } else if path == normalized {
         true
     } else {
-        path.starts_with("$root/")
+        path.starts_with("$normalized/")
     }
 }
 
@@ -65,10 +83,11 @@ priv fn path_is_file(path: str) -> bool needs { std.sys.Fs } {
 
 /// Canonicalizes `path` as `std::fs::canonicalize` does: every component must exist and
 /// symlinks are expanded. `Fs.resolve` leaves missing trailing components folded, so an
-/// existence check is required to keep Rust's `NotFound` error.
-priv fn canonicalize_existing(path: str) -> str needs { std.sys.Fs } fails { DocError } {
+/// existence check on the original path is required to keep Rust's `NotFound` and
+/// `NotADirectory` errors (including a trailing `/` on a regular file or symlink target).
+pub fn canonicalize_existing(path: str) -> str needs { std.sys.Fs } fails { DocError } {
     let resolved = try { std.sys.Fs.resolve(path)? } catch { err => fail io_error(path, err) }
-    let _ = try { std.sys.Fs.stat(resolved)? } catch { err => fail io_error(path, err) }
+    let _ = try { std.sys.Fs.stat_follow_os(std.path.OsPath.from_str(path))? } catch { err => fail io_error(path, err) }
     resolved
 }
 
@@ -118,7 +137,7 @@ pub fn verify_existing_child_within_root(
         }
         fail io_error(candidate, err)
     }}
-    let _ = try { std.sys.Fs.stat(canonical)? } catch { err => {
+    let _ = try { std.sys.Fs.stat_follow_os(std.path.OsPath.from_str(candidate))? } catch { err => {
         if err.kind is .NotFound {
             fail .PathTraversal { path: candidate.clone() }
         }
