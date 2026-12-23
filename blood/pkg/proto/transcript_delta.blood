@@ -1,0 +1,638 @@
+// Exact-tick remapping across cuts and compact reversible transcript and clip deltas,
+// ported from `crates/zonda-proto/src/transcript_delta.rs`. The types and their JSON live in
+// `diff_types.blood`.
+namespace zonda.proto
+
+/// How many places of a repeated word a resync looks at.
+priv const DELTA_MAX_ANCHOR_PROBES: u64 = 8
+
+/// How many words ahead a resync looks on each side.
+priv const DELTA_LOCAL_SCAN_LIMIT: u64 = 64
+
+priv fn delta_time_err(e: zonda.time.TimeError) -> ProtoError { ProtoError.Doc(.Time(e)) }
+
+priv fn delta_field_err(field: str, reason: str) -> ProtoError {
+    ProtoError.InvalidField { field: field.clone(), reason: reason.clone() }
+}
+
+/// Maps a pre-cut tick across sorted, disjoint `removed_ranges` into post-cut coordinates.
+pub fn collapse_tick_across_removed_ranges(
+    tick: zonda.time.Ticks,
+    removed_ranges: Vec<zonda.time.TimeRange>,
+) -> zonda.time.Ticks fails { ProtoError } {
+    try {
+        let removed_before = zonda.time.ZERO
+        for range in removed_ranges.view_of() {
+            if tick <= range.start { break }
+            let overlap_end = if tick < range.end { tick } else { range.end }
+            removed_before = removed_before.checked_add(overlap_end.checked_sub(range.start)?)?
+        }
+        tick.checked_sub(removed_before)?
+    } catch {
+        e => fail delta_time_err(e),
+    }
+}
+
+/// Inverse of `collapse_tick_across_removed_ranges` for the start tick of any positive-duration
+/// segment that was disjoint from every range in `removed_ranges`.
+pub fn expand_tick_across_removed_ranges(
+    collapsed_start: zonda.time.Ticks,
+    removed_ranges: Vec<zonda.time.TimeRange>,
+) -> zonda.time.Ticks fails { ProtoError } {
+    try {
+        let shift = zonda.time.ZERO
+        for range in removed_ranges.view_of() {
+            let collapsed_cut = range.start.checked_sub(shift)?
+            if collapsed_start < collapsed_cut { break }
+            shift = shift.checked_add(range.end.checked_sub(range.start)?)?
+        }
+        collapsed_start.checked_add(shift)?
+    } catch {
+        e => fail delta_time_err(e),
+    }
+}
+
+/// One word of a transcript that an inverse delta puts together again. `original_index` is set for
+/// a word that the cut had removed.
+priv struct RestoredWord {
+    start: zonda.time.Ticks
+    end: zonda.time.Ticks
+    text: str
+    confidence_bps: Option<u16>
+    original_index: Option<u32>
+}
+
+/// Rebuilds a `TranscriptDocument` by applying a forward (`reverted = false`) or inverse
+/// (`reverted = true`) transcript cut, using only the removed ranges and the removed words.
+pub fn apply_transcript_words_delta(
+    current: zonda.doc.TranscriptDocument,
+    transcript_removed_ranges: Vec<zonda.time.TimeRange>,
+    removed_words: Vec<zonda.doc.TranscriptWord>,
+    reverted: bool,
+) -> zonda.doc.TranscriptDocument fails { ProtoError } {
+    try { current.validate()? } catch { e => fail .Doc(e) }
+    let words = if reverted {
+        restore_transcript_words(current, transcript_removed_ranges, removed_words)?
+    } else {
+        remove_transcript_words(current, transcript_removed_ranges, removed_words)?
+    }
+    let updated = zonda.doc.TranscriptDocument {
+        schema_version: current.schema_version,
+        id: current.id.clone(),
+        source_media_id: current.source_media_id.clone(),
+        language: current.language.clone(),
+        words: move words,
+    }
+    try { updated.validate()? } catch { e => fail .Doc(e) }
+    updated
+}
+
+priv fn remove_transcript_words(
+    current: zonda.doc.TranscriptDocument,
+    transcript_removed_ranges: Vec<zonda.time.TimeRange>,
+    removed_words: Vec<zonda.doc.TranscriptWord>,
+) -> Vec<zonda.doc.TranscriptWord> fails { ProtoError } {
+    let next_removed: u64 = 0
+    let new_words: Vec<zonda.doc.TranscriptWord> = Vec.with_capacity(current.words.len())
+    for word in current.words.view_of() {
+        let word_range = try {
+            zonda.time.TimeRange.new(word.start, word.end)?
+        } catch {
+            e => fail delta_time_err(e),
+        }
+        let covered = for removed in transcript_removed_ranges.view_of() {
+            if removed.start <= word_range.start && word_range.end <= removed.end { break true }
+            if removed.intersects(word_range) {
+                fail delta_field_err(
+                    "diff.transcript_removed_ranges",
+                    "transcript cut boundary cannot split inside a single word",
+                )
+            }
+        } else { false }
+        if covered {
+            let .Some(expected) = removed_words.get_view(next_removed) else {
+                fail delta_field_err(
+                    "diff.removed_words",
+                    "transcript cut delta is missing a removed word",
+                )
+            }
+            next_removed += 1
+            if expected != word {
+                fail delta_field_err(
+                    "diff.removed_words",
+                    "removed word in transcript cut delta diverged from current transcript",
+                )
+            }
+            continue
+        }
+        let new_start = collapse_tick_across_removed_ranges(word.start, transcript_removed_ranges)?
+        let new_end = collapse_tick_across_removed_ranges(word.end, transcript_removed_ranges)?
+        // `validate` allows 100,000 words, so an index always fits.
+        let index = new_words.len().to_u32()
+        new_words.push(zonda.doc.TranscriptWord {
+            index,
+            text: word.text.clone(),
+            start: new_start,
+            end: new_end,
+            confidence_bps: word.confidence_bps,
+        })
+    }
+    if next_removed < removed_words.len() {
+        fail delta_field_err(
+            "diff.removed_words",
+            "transcript cut delta contains extra removed words not present in current transcript",
+        )
+    }
+    new_words
+}
+
+priv fn restore_transcript_words(
+    current: zonda.doc.TranscriptDocument,
+    transcript_removed_ranges: Vec<zonda.time.TimeRange>,
+    removed_words: Vec<zonda.doc.TranscriptWord>,
+) -> Vec<zonda.doc.TranscriptWord> fails { ProtoError } {
+    let combined: Vec<RestoredWord> = Vec.with_capacity(current.words.len() + removed_words.len())
+    for word in current.words.view_of() {
+        let duration = try { word.end.checked_sub(word.start)? } catch { e => fail delta_time_err(e) }
+        let start = expand_tick_across_removed_ranges(word.start, transcript_removed_ranges)?
+        let end = try { start.checked_add(duration)? } catch { e => fail delta_time_err(e) }
+        combined.push(RestoredWord {
+            start,
+            end,
+            text: word.text.clone(),
+            confidence_bps: word.confidence_bps,
+            original_index: .None,
+        })
+    }
+    for word in removed_words.view_of() {
+        combined.push(RestoredWord {
+            start: word.start,
+            end: word.end,
+            text: word.text.clone(),
+            confidence_bps: word.confidence_bps,
+            original_index: .Some(word.index),
+        })
+    }
+    combined.sort_by(|a: RestoredWord, b: RestoredWord| -> std.Ordering {
+        if a.start != b.start { return a.start.cmp(b.start) }
+        a.end.cmp(b.end)
+    })
+    let restored: Vec<zonda.doc.TranscriptWord> = Vec.with_capacity(combined.len())
+    for word in combined.view_of() {
+        let index = restored.len()
+        if word.original_index is .Some(expected) && expected.to_u64() != index {
+            fail delta_field_err(
+                "diff.removed_words",
+                "restored removed word index diverged from pre-cut position",
+            )
+        }
+        if index > std.u32.MAX.to_u64() {
+            fail delta_field_err("diff.transcript", "restored transcript word index overflow")
+        }
+        restored.push(zonda.doc.TranscriptWord {
+            index: index.to_u32(),
+            text: word.text.clone(),
+            start: word.start,
+            end: word.end,
+            confidence_bps: word.confidence_bps,
+        })
+    }
+    restored
+}
+
+/// Applies a compact `TrackClipsDelta` forward (`reverted = false`) or inversely (`reverted = true`)
+/// onto the clips of a `Track`.
+pub fn apply_track_clips_delta(
+    current_clips: Vec<zonda.doc.Clip>,
+    track_kind: zonda.doc.TrackKind,
+    transcript_id: str,
+    removed_ranges: Vec<zonda.time.TimeRange>,
+    transcript_removed_ranges: Vec<zonda.time.TimeRange>,
+    delta: TrackClipsDelta,
+    reverted: bool,
+) -> Vec<zonda.doc.Clip> fails { ProtoError } {
+    let to_remove = if reverted { delta.inserted_clips.clone() } else { delta.removed_clips.clone() }
+    let to_insert = if reverted { delta.removed_clips.clone() } else { delta.inserted_clips.clone() }
+    let working = current_clips.clone()
+
+    // The last one first, so that the indices of the others stay true.
+    let left = to_remove.len()
+    while left > 0 {
+        left -= 1
+        let index = to_remove[left].index
+        if index >= working.len() {
+            fail delta_field_err("diff.track_deltas", "track delta clip index out of bounds")
+        }
+        if working[index] != to_remove[left].clip {
+            fail delta_field_err("diff.track_deltas", "track clip diverged from transcript cut delta")
+        }
+        working = delta_without(working, index)
+    }
+
+    let shifted: Vec<zonda.doc.Clip> = Vec.with_capacity(working.len() + to_insert.len())
+    for clip in working.view_of() {
+        let moved = clip.clone()
+        moved.timeline_in = delta_remap_tick(clip.timeline_in, removed_ranges, reverted)?
+        if track_kind is .Caption && clip.media_id == transcript_id {
+            moved.source_in = delta_remap_tick(clip.source_in, transcript_removed_ranges, reverted)?
+        }
+        shifted.push(move moved)
+    }
+
+    for entry in to_insert.view_of() {
+        if entry.index > shifted.len() {
+            fail delta_field_err("diff.track_deltas", "track delta insert index out of bounds")
+        }
+        shifted = delta_with(shifted, entry.index, entry.clip)
+    }
+    shifted
+}
+
+/// Applies a compact `AudioTrackClipsDelta` forward (`reverted = false`) or inversely
+/// (`reverted = true`) onto the clips of an `AudioTrack`.
+pub fn apply_audio_track_clips_delta(
+    current_clips: Vec<zonda.doc.AudioClip>,
+    removed_ranges: Vec<zonda.time.TimeRange>,
+    delta: AudioTrackClipsDelta,
+    reverted: bool,
+) -> Vec<zonda.doc.AudioClip> fails { ProtoError } {
+    let to_remove = if reverted { delta.inserted_clips.clone() } else { delta.removed_clips.clone() }
+    let to_insert = if reverted { delta.removed_clips.clone() } else { delta.inserted_clips.clone() }
+    let working = current_clips.clone()
+
+    let left = to_remove.len()
+    while left > 0 {
+        left -= 1
+        let index = to_remove[left].index
+        if index >= working.len() {
+            fail delta_field_err("diff.audio_track_deltas", "audio track delta clip index out of bounds")
+        }
+        if working[index] != to_remove[left].clip {
+            fail delta_field_err("diff.audio_track_deltas", "audio clip diverged from transcript cut delta")
+        }
+        working = delta_without(working, index)
+    }
+
+    let shifted: Vec<zonda.doc.AudioClip> = Vec.with_capacity(working.len() + to_insert.len())
+    for clip in working.view_of() {
+        let moved = clip.clone()
+        moved.timeline_in = delta_remap_tick(clip.timeline_in, removed_ranges, reverted)?
+        shifted.push(move moved)
+    }
+
+    for entry in to_insert.view_of() {
+        if entry.index > shifted.len() {
+            fail delta_field_err("diff.audio_track_deltas", "audio track delta insert index out of bounds")
+        }
+        shifted = delta_with(shifted, entry.index, entry.clip)
+    }
+    if shifted.len() > zonda.doc.MAX_AUDIO_CLIPS_PER_TRACK {
+        fail delta_field_err(
+            "diff.audio_track_deltas",
+            "audio track delta exceeds maximum allowed clip count",
+        )
+    }
+    shifted
+}
+
+priv fn delta_remap_tick(
+    tick: zonda.time.Ticks,
+    ranges: Vec<zonda.time.TimeRange>,
+    reverted: bool,
+) -> zonda.time.Ticks fails { ProtoError } {
+    if reverted {
+        expand_tick_across_removed_ranges(tick, ranges)?
+    } else {
+        collapse_tick_across_removed_ranges(tick, ranges)?
+    }
+}
+
+priv fn delta_without<T: std.Clone>(items: Vec<T>, index: u64) -> Vec<T> {
+    let out: Vec<T> = Vec.with_capacity(items.len())
+    for i in 0..items.len() {
+        if i != index { out.push(items[i].clone()) }
+    }
+    out
+}
+
+priv fn delta_with<T: std.Clone>(items: Vec<T>, index: u64, item: T) -> Vec<T> {
+    let out: Vec<T> = Vec.with_capacity(items.len() + 1)
+    for i in 0..index { out.push(items[i].clone()) }
+    out.push(item.clone())
+    for i in index..items.len() { out.push(items[i].clone()) }
+    out
+}
+
+/// Builds the most compact exact reversible delta from `old` to `new`.
+pub fn TranscriptDocDelta.from_docs(
+    old: Option<zonda.doc.TranscriptDocument>,
+    new: Option<zonda.doc.TranscriptDocument>,
+) -> TranscriptDocDelta fails { ProtoError } {
+    if old is .Some(old_doc) && new is .Some(new_doc) {
+        if old_doc.schema_version == new_doc.schema_version
+            && old_doc.id == new_doc.id
+            && old_doc.source_media_id == new_doc.source_media_id
+            && old_doc.language == new_doc.language
+        {
+            // `to_json_pretty` validates, the old document first as in Rust.
+            try { old_doc.validate()? } catch { e => fail .Doc(e) }
+            try { new_doc.validate()? } catch { e => fail .Doc(e) }
+            let old_sha256 = transcript_doc_sha256(old_doc)?
+            let new_sha256 = transcript_doc_sha256(new_doc)?
+            return TranscriptDocDelta.Patched {
+                old_sha256,
+                new_sha256,
+                hunks: diff_transcript_words(old_doc.words, new_doc.words),
+            }
+        }
+    }
+    TranscriptDocDelta.Replaced { old_transcript_doc: old.clone(), new_transcript_doc: new.clone() }
+}
+
+priv fn transcript_doc_sha256(doc: zonda.doc.TranscriptDocument) -> str fails { ProtoError } {
+    let json = try { doc.to_json_pretty()? } catch { e => fail .Doc(e) }
+    zonda.doc.sha256_bytes(json)
+}
+
+/// Applies this delta to `current`, checking the exact state before and the checksum after.
+pub fn TranscriptDocDelta.apply(
+    d: TranscriptDocDelta,
+    current: Option<zonda.doc.TranscriptDocument>,
+) -> Option<zonda.doc.TranscriptDocument> fails { ProtoError } {
+    match d {
+        .Replaced { old_transcript_doc, new_transcript_doc } => {
+            if current != old_transcript_doc {
+                fail delta_field_err("diff.delta", "transcript document state diverged from delta")
+            }
+            if new_transcript_doc is .Some(doc) {
+                try { doc.validate()? } catch { e => fail .Doc(e) }
+            }
+            new_transcript_doc.clone()
+        },
+        .Patched { old_sha256, new_sha256, hunks } => {
+            let .Some(current_doc) = current else {
+                fail delta_field_err(
+                    "diff.delta",
+                    "patched transcript delta requires an existing transcript document",
+                )
+            }
+            try { current_doc.validate()? } catch { e => fail .Doc(e) }
+            if transcript_doc_sha256(current_doc)? != old_sha256 {
+                fail delta_field_err(
+                    "diff.delta.old_sha256",
+                    "current transcript document checksum diverged from patch",
+                )
+            }
+            let rebuilt = zonda.doc.TranscriptDocument {
+                schema_version: current_doc.schema_version,
+                id: current_doc.id.clone(),
+                source_media_id: current_doc.source_media_id.clone(),
+                language: current_doc.language.clone(),
+                words: patch_transcript_words(current_doc.words, hunks)?,
+            }
+            try { rebuilt.validate()? } catch { e => fail .Doc(e) }
+            if transcript_doc_sha256(rebuilt)? != new_sha256 {
+                fail delta_field_err(
+                    "diff.delta.new_sha256",
+                    "rebuilt transcript document checksum diverged from patch",
+                )
+            }
+            .Some(move rebuilt)
+        },
+    }
+}
+
+priv fn patch_transcript_words(
+    words: Vec<zonda.doc.TranscriptWord>,
+    hunks: Vec<TranscriptWordHunk>,
+) -> Vec<zonda.doc.TranscriptWord> fails { ProtoError } {
+    let field = "diff.delta.hunks"
+    let cursor: u64 = 0
+    let out: Vec<zonda.doc.TranscriptWord> = Vec.with_capacity(words.len())
+    for hunk in hunks.view_of() {
+        match hunk {
+            .Shared { count, tick_shift } => {
+                let end = cursor + count.to_u64()
+                if end > words.len() {
+                    fail delta_field_err(field, "shared hunk extends past current transcript words")
+                }
+                for i in cursor..end {
+                    let word = words[i].clone()
+                    let start = shift_ticks_exact(word.start, tick_shift)?
+                    let stop = shift_ticks_exact(word.end, tick_shift)?
+                    out.push(zonda.doc.TranscriptWord {
+                        index: patched_word_index(out.len())?,
+                        text: word.text,
+                        start,
+                        end: stop,
+                        confidence_bps: word.confidence_bps,
+                    })
+                }
+                cursor = end
+            },
+            .Replace { old_words, new_words } => {
+                let end = cursor + old_words.len()
+                if end > words.len() {
+                    fail delta_field_err(field, "replace hunk extends past current transcript words")
+                }
+                for i in 0..old_words.len() {
+                    if words[cursor + i] != old_words[i] {
+                        fail delta_field_err(field, "replace hunk old_words diverged from current transcript")
+                    }
+                }
+                cursor = end
+                for word in new_words.view_of() {
+                    if word.index != patched_word_index(out.len())? {
+                        fail delta_field_err(field, "replace hunk new_words index is not densely ordered")
+                    }
+                    out.push(word.clone())
+                }
+            },
+        }
+    }
+    if cursor != words.len() {
+        fail delta_field_err(field, "transcript patch did not consume all words of current transcript")
+    }
+    out
+}
+
+priv fn patched_word_index(len: u64) -> u32 fails { ProtoError } {
+    if len > std.u32.MAX.to_u64() {
+        fail delta_field_err("diff.delta.hunks", "patched transcript word index overflow")
+    }
+    len.to_u32()
+}
+
+priv fn shift_ticks_exact(tick: zonda.time.Ticks, delta: i64) -> zonda.time.Ticks fails { ProtoError } {
+    try {
+        zonda.time.Ticks.new(tick.as_i64().checked_add(delta)?)
+    } catch {
+        std.Overflow { .. } => fail delta_field_err("diff.delta.hunks", "shifted tick overflow"),
+    }
+}
+
+/// How far `new_word` lies behind `old_word`, if they agree in text, duration and confidence. Both
+/// come from validated documents, so no difference of their ticks overflows.
+priv fn words_shift_delta(
+    old_word: zonda.doc.TranscriptWord,
+    new_word: zonda.doc.TranscriptWord,
+) -> Option<i64> {
+    let old_start = old_word.start.as_i64()
+    let new_start = new_word.start.as_i64()
+    if old_word.end.as_i64() - old_start != new_word.end.as_i64() - new_start
+        || old_word.confidence_bps != new_word.confidence_bps
+        || old_word.text != new_word.text
+    {
+        return .None
+    }
+    .Some(new_start - old_start)
+}
+
+priv fn run_match_len(
+    old: Vec<zonda.doc.TranscriptWord>,
+    old_start: u64,
+    new: Vec<zonda.doc.TranscriptWord>,
+    new_start: u64,
+    shift: i64,
+    cap: u64,
+) -> u64 {
+    let matched: u64 = 0
+    while matched < cap {
+        let .Some(ow) = old.get_view(old_start + matched) else { break }
+        let .Some(nw) = new.get_view(new_start + matched) else { break }
+        if words_shift_delta(ow, nw) != .Some(shift) { break }
+        matched += 1
+    }
+    matched
+}
+
+/// Where each kind of word (text, duration, confidence) stands in a transcript, in ascending order.
+priv struct WordPositions {
+    ids: Map<str, u64>
+    places: Vec<Vec<u64>>
+}
+
+priv fn word_signature(word: zonda.doc.TranscriptWord) -> str {
+    let confidence = match word.confidence_bps {
+        .Some(bps) => "$bps",
+        .None => "",
+    }
+    "${word.end.as_i64() - word.start.as_i64()} $confidence ${word.text}"
+}
+
+priv fn index_words(words: Vec<zonda.doc.TranscriptWord>) -> WordPositions {
+    let ids: Map<str, u64> = Map.new()
+    let places: Vec<Vec<u64>> = []
+    for i in 0..words.len() {
+        let signature = word_signature(words[i])
+        if ids.lookup(signature) is .Some(id) {
+            places[id].push(i)
+        } else {
+            ids.insert(move signature, places.len())
+            places.push([i])
+        }
+    }
+    WordPositions { ids: move ids, places: move places }
+}
+
+/// The first few places of `word` from `from` on.
+priv fn WordPositions.probe(p: WordPositions, word: zonda.doc.TranscriptWord, from: u64) -> Vec<u64> {
+    let .Some(id) = p.ids.lookup(word_signature(word)) else { return [] }
+    let .Some(places) = p.places.get_view(id) else { return [] }
+    let lo: u64 = 0
+    let hi = places.len()
+    while lo < hi {
+        let mid = lo + (hi - lo) / 2
+        if places[mid] < from { lo = mid + 1 } else { hi = mid }
+    }
+    places.slice(lo, std.num.min(places.len(), lo + DELTA_MAX_ANCHOR_PROBES))
+}
+
+/// A pair of equal words where both transcripts go on together.
+@derive(Copy)
+priv struct ResyncPoint {
+    run: u64
+    cost: u64
+    old_at: u64
+    new_at: u64
+}
+
+/// A run of two or more beats a single word; then the smaller distance wins, then the longer run.
+priv fn ResyncPoint.better_than(p: ResyncPoint, best: Option<ResyncPoint>) -> bool {
+    let .Some(b) = best else { return true }
+    if (p.run >= 2) != (b.run >= 2) { return p.run >= 2 }
+    p.cost < b.cost || (p.cost == b.cost && p.run > b.run)
+}
+
+priv fn resync_at(
+    old: Vec<zonda.doc.TranscriptWord>,
+    old_i: u64,
+    old_at: u64,
+    new: Vec<zonda.doc.TranscriptWord>,
+    new_i: u64,
+    new_at: u64,
+) -> Option<ResyncPoint> {
+    let .Some(shift) = words_shift_delta(old[old_at], new[new_at]) else { return .None }
+    .Some(ResyncPoint {
+        run: run_match_len(old, old_at, new, new_at, shift, 4),
+        cost: (old_at - old_i) + (new_at - new_i),
+        old_at,
+        new_at,
+    })
+}
+
+priv fn diff_transcript_words(
+    old: Vec<zonda.doc.TranscriptWord>,
+    new: Vec<zonda.doc.TranscriptWord>,
+) -> Vec<TranscriptWordHunk> {
+    let new_positions = index_words(new)
+    let old_positions = index_words(old)
+    let hunks: Vec<TranscriptWordHunk> = []
+    let old_i: u64 = 0
+    let new_i: u64 = 0
+
+    while old_i < old.len() && new_i < new.len() {
+        if words_shift_delta(old[old_i], new[new_i]) is .Some(shift) {
+            let longest = std.num.min(old.len() - old_i, new.len() - new_i)
+            let matched = run_match_len(old, old_i, new, new_i, shift, longest)
+            hunks.push(TranscriptWordHunk.Shared { count: matched.to_u32(), tick_shift: shift })
+            old_i += matched
+            new_i += matched
+            continue
+        }
+
+        // The nearest place where both go on together: first the next old words in the new
+        // transcript, then the next new words in the old one.
+        let best: Option<ResyncPoint> = .None
+        for old_at in old_i..std.num.min(old.len(), old_i + DELTA_LOCAL_SCAN_LIMIT) {
+            for new_at in new_positions.probe(old[old_at], new_i) {
+                if resync_at(old, old_i, old_at, new, new_i, new_at) is .Some(point) {
+                    if point.better_than(best) { best = .Some(point) }
+                }
+            }
+        }
+        for new_at in new_i..std.num.min(new.len(), new_i + DELTA_LOCAL_SCAN_LIMIT) {
+            for old_at in old_positions.probe(new[new_at], old_i) {
+                if resync_at(old, old_i, old_at, new, new_i, new_at) is .Some(point) {
+                    if point.better_than(best) { best = .Some(point) }
+                }
+            }
+        }
+
+        let .Some(next) = best else { break }
+        hunks.push(TranscriptWordHunk.Replace {
+            old_words: old.slice(old_i, next.old_at),
+            new_words: new.slice(new_i, next.new_at),
+        })
+        old_i = next.old_at
+        new_i = next.new_at
+    }
+
+    if old_i < old.len() || new_i < new.len() {
+        hunks.push(TranscriptWordHunk.Replace {
+            old_words: old.slice(old_i, old.len()),
+            new_words: new.slice(new_i, new.len()),
+        })
+    }
+    hunks
+}

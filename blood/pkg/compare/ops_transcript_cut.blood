@@ -1,0 +1,1052 @@
+// Cases for cutting a video by deleting words: `bus.transcript_cut` in memory, `store.transcript_cut` in
+// a project folder, and `transcript.delta` for the functions behind them. Projects are built with the
+// ported types, so that every checksum fits; both sides still get plain JSON. Corrupt histories are
+// real ones with one thing changed.
+namespace zonda.compare
+
+/// Ticks of one millisecond.
+const TC_MS: i64 = 705_600
+
+priv fn transcript_cut_ops() -> Vec<Op> {
+    [
+        Op { name: "bus.transcript_cut", ported: true, cases: 20_000 },
+        Op { name: "store.transcript_cut", ported: true, cases: 500 },
+        Op { name: "transcript.delta", ported: true, cases: 20_000 },
+    ]
+}
+
+priv fn generate_transcript_cut(op: str, mut r: std.rand.Rng) -> str {
+    match op {
+        "bus.transcript_cut" => if r.below(4) == 0 { tc_corrupt_case(mut r) } else { tc_bus_case(mut r) },
+        "store.transcript_cut" => tc_store_case(mut r),
+        "transcript.delta" => tc_delta_case(mut r),
+        _ => "{}",
+    }
+}
+
+priv fn tc_chance(mut r: std.rand.Rng, one_in: u64) -> bool { r.below(one_in) == 0 }
+
+priv fn tc_ms(ms: i64) -> zonda.time.Ticks { zonda.time.Ticks.new(ms * TC_MS) }
+
+priv fn tc_below(mut r: std.rand.Rng, n: i64) -> i64 { r.range_i64(0, if n > 0 { n } else { 1 }) }
+
+// ---- Documents ----
+
+priv fn tc_word_text(mut r: std.rand.Rng, few: bool) -> str {
+    if few { return pick(mut r, ["la", "la", "la", "no", "sí"]) }
+    pick(mut r, ["hola", "niño", "ñandú", "the", "cut", "um", "uh", "\"quoted\"", "日本", "a", "word,", "última", "the"])
+}
+
+/// `count` words from `start_ms` on, with pauses between some of them.
+priv fn tc_words(mut r: std.rand.Rng, count: u64, start_ms: i64, few: bool) -> Vec<zonda.doc.TranscriptWord> {
+    let words: Vec<zonda.doc.TranscriptWord> = []
+    let at = start_ms
+    for i in 0..count {
+        let len = 50 * (1 + tc_below(mut r, 6))
+        words.push(zonda.doc.TranscriptWord {
+            index: i.to_u32(),
+            text: tc_word_text(mut r, few),
+            start: tc_ms(at),
+            end: tc_ms(at + len),
+            confidence_bps: if tc_chance(mut r, 3) { .None } else { .Some(r.below(10_001).to_u16()) },
+        })
+        at += len
+        if r.below(5) < 2 { at += 50 * (1 + tc_below(mut r, 10)) }
+    }
+    words
+}
+
+priv fn tc_new_doc(id: str, source: Option<str>, language: str, words: Vec<zonda.doc.TranscriptWord>) -> zonda.doc.TranscriptDocument {
+    zonda.doc.TranscriptDocument {
+        schema_version: zonda.doc.TRANSCRIPT_SCHEMA_VERSION,
+        id: id.clone(),
+        source_media_id: source.clone(),
+        language: language.clone(),
+        words: words.clone(),
+    }
+}
+
+/// The text that the document's file has, or "" if the document is not valid.
+priv fn tc_doc_text(doc: zonda.doc.TranscriptDocument) -> str {
+    let text = try doc.to_json_pretty()
+    if text is .Ok(json) { json.clone() } else { "" }
+}
+
+/// Any document as JSON, valid or not.
+priv fn tc_raw_doc(doc: zonda.doc.TranscriptDocument) -> str {
+    let w = std.json.Writer.new()
+    zonda.doc.write_transcript_document(doc, mut w)
+    w.finish()
+}
+
+priv fn tc_asset(doc: zonda.doc.TranscriptDocument) -> zonda.doc.TranscriptAsset {
+    let text = tc_doc_text(doc)
+    zonda.doc.TranscriptAsset {
+        id: doc.id.clone(),
+        source_media_id: doc.source_media_id.clone(),
+        language: doc.language.clone(),
+        asset_path: "assets/transcripts/${doc.id}.json",
+        sha256: zonda.doc.sha256_bytes(std.bytes.of_str(text)),
+        size_bytes: text.len(),
+        word_count: doc.words.len().to_u32(),
+        duration: doc.duration(),
+    }
+}
+
+priv fn tc_asset_json(asset: zonda.doc.TranscriptAsset) -> str {
+    let w = std.json.Writer.new()
+    zonda.doc.write_transcript_asset(asset, mut w)
+    w.finish()
+}
+
+// ---- Projects ----
+
+priv fn tc_media(id: str, kind: zonda.doc.MediaKind, path: str, ms: Option<i64>) -> zonda.doc.SmartMedia {
+    let sized = !(kind is .Audio)
+    zonda.doc.SmartMedia {
+        id: id.clone(),
+        kind,
+        storage: .CopiedAsset,
+        asset_path: path.clone(),
+        sha256: "a".repeat(64),
+        size_bytes: 1024,
+        width: if sized { 1080 } else { 0 },
+        height: if sized { 1920 } else { 0 },
+        duration: if ms is .Some(value) { .Some(tc_ms(value)) } else { .None },
+    }
+}
+
+priv fn tc_rate(mut r: std.rand.Rng) -> (i64, i64) {
+    if r.below(4) != 0 { return (1, 1) }
+    match r.below(5) { 0 => (2, 1), 1 => (1, 2), 2 => (3, 2), 3 => (1, 3), _ => (7, 5) }
+}
+
+/// Clips that don't overlap, from 0 to at most `end_ms`. `from_transcript` keeps captions in step.
+priv fn tc_clips(mut r: std.rand.Rng, prefix: str, media: str, end_ms: i64, caption_offset: Option<i64>) -> Vec<zonda.doc.Clip> {
+    let clips: Vec<zonda.doc.Clip> = []
+    let at = if caption_offset is .Some(offset) { offset } else { 50 * tc_below(mut r, 6) }
+    let whole = tc_chance(mut r, 3)
+    for i in 0..6 {
+        let left = end_ms - at
+        if left < 50 { break }
+        let len = if whole { left } else { 50 * (1 + tc_below(mut r, if left / 50 < 40 { left / 50 } else { 40 })) }
+        // Some clips start a few ticks off, so that a cut can't be undone by shifting alone.
+        let (num, den): (i64, i64) = if caption_offset is .None && prefix != "o" { tc_rate(mut r) } else { (1, 1) }
+        let .Ok(rate) = (try zonda.time.Rational.new(num, den)) else { break }
+        let source = if caption_offset is .Some(offset) { at - offset } else if prefix == "o" { 0 } else { 50 * tc_below(mut r, 8) }
+        clips.push(zonda.doc.Clip {
+            id: "$prefix$i",
+            name: "clip $prefix$i",
+            media_id: media.clone(),
+            timeline_in: tc_ms(at),
+            duration: tc_ms(len),
+            source_in: tc_ms(source),
+            playback_rate: rate,
+            opacity: if tc_chance(mut r, 6) { -0.0f32 } else { 0.5f32 },
+            transform: zonda.doc.Transform2D.identity(),
+        })
+        at += len
+        if tc_chance(mut r, 2) { at += 50 * tc_below(mut r, 10) }
+    }
+    clips
+}
+
+priv fn tc_track(id: str, kind: zonda.doc.TrackKind, clips: Vec<zonda.doc.Clip>) -> zonda.doc.Track {
+    zonda.doc.Track { id: id.clone(), name: id.clone(), kind, visible: true, clips: clips.clone() }
+}
+
+priv fn tc_audio_track(mut r: std.rand.Rng, id: str, prefix: str, end_ms: i64) -> zonda.doc.AudioTrack {
+    let clips: Vec<zonda.doc.AudioClip> = []
+    for clip in tc_clips(mut r, prefix, "aud", end_ms, .None) {
+        clips.push(zonda.doc.AudioClip {
+            id: clip.id.clone(),
+            name: clip.name.clone(),
+            media_id: "aud",
+            timeline_in: clip.timeline_in,
+            duration: clip.duration,
+            source_in: clip.source_in,
+            playback_rate: clip.playback_rate,
+            gain: if tc_chance(mut r, 5) { -0.0f32 } else { 1.0f32 },
+            muted: tc_chance(mut r, 4),
+        })
+    }
+    zonda.doc.AudioTrack { id: id.clone(), name: id.clone(), gain: 1.0f32, muted: false, clips: move clips }
+}
+
+priv fn tc_composition(id: str, tracks: Vec<zonda.doc.Track>, duration_ms: i64) -> zonda.doc.Composition {
+    zonda.doc.Composition {
+        id: id.clone(),
+        name: id.clone(),
+        body: .Timed {
+            timeline: zonda.doc.Timeline {
+                width: 1080,
+                height: 1920,
+                background: zonda.doc.ColorRgba { r: 0.0f32, g: 0.0f32, b: 0.0f32, a: 1.0f32 },
+                frame_rate: zonda.time.FrameRate.new(30, 1) ?? zonda.time.FrameRate { num: 30, den: 1 },
+                duration: tc_ms(duration_ms),
+                tracks: tracks.clone(),
+            },
+        },
+    }
+}
+
+priv fn tc_shapes(mut r: std.rand.Rng, end_ms: i64) -> Vec<zonda.doc.TimedShapeLayer> {
+    let shapes: Vec<zonda.doc.TimedShapeLayer> = []
+    for i in 0..r.below(5) {
+        let at = 50 * tc_below(mut r, end_ms / 50)
+        shapes.push(zonda.doc.TimedShapeLayer {
+            id: "s$i",
+            name: "shape $i",
+            timeline_in: tc_ms(at),
+            duration: tc_ms(50 * (1 + tc_below(mut r, (end_ms - at) / 50))),
+            visible: true,
+            locked: tc_chance(mut r, 12),
+            opacity: 0.5f32,
+            transform: zonda.doc.Transform2D.identity(),
+            shape: zonda.doc.ShapeLayer {
+                geometry: .Rect { width: 40.0f32, height: 20.0f32, corner_radius: 4.0f32 },
+                fill: .Solid(zonda.doc.ColorRgba { r: 1.0f32, g: 0.5f32, b: 0.0f32, a: 1.0f32 }),
+            },
+            fill_variable: if tc_chance(mut r, 4) { .Some("accent") } else { .None },
+        })
+    }
+    shapes
+}
+
+priv struct TcWorld {
+    project: zonda.doc.Project
+    docs: Map<str, zonda.doc.TranscriptDocument>
+    words: u64
+    /// Where on the timeline the transcript starts.
+    offset_ms: i64
+}
+
+priv fn tc_world(mut r: std.rand.Rng) -> TcWorld fails { zonda.doc.DocError } {
+    let project = zonda.doc.Project.new("E7", "2026-01-01T00:00:00Z")?
+    // A few long ones with many equal words, for the limits of the search in `diff_transcript_words`.
+    let count = if tc_chance(mut r, 60) { 66 + r.below(40) } else { 1 + r.below(9) }
+    let lead = if tc_chance(mut r, 2) { 0 } else { 50 * (1 + tc_below(mut r, 8)) }
+    let source: Option<str> = if tc_chance(mut r, 3) { .None } else { .Some("vid") }
+    let doc = tc_new_doc("tr-1", source, pick(mut r, ["es", "en-US"]), tc_words(mut r, count, lead, tc_chance(mut r, 4)))
+    let other = tc_new_doc("tr-2", .None, "en", tc_words(mut r, 3, 0, false))
+    let loose = tc_new_doc("tr-3", .None, "en", tc_words(mut r, 4, 100, false))
+
+    let spoken_ms = doc.duration().as_i64() / TC_MS
+    let offset_ms = if r.below(3) != 0 { 0 } else { 50 * (1 + tc_below(mut r, 12)) }
+    let end_ms = offset_ms + spoken_ms + (if tc_chance(mut r, 2) { 0 } else { 50 * tc_below(mut r, 20) })
+    let source_ms = end_ms * 3 + 2000
+    project.media.insert("vid", tc_media("vid", .Video, "assets/vid.mp4", .Some(source_ms)))
+    project.media.insert("aud", tc_media("aud", .Audio, "assets/aud.wav", .Some(source_ms)))
+    project.media.insert("img", tc_media("img", .Image, "assets/img.png", .None))
+    project.variables.insert("accent", zonda.doc.Variable {
+        id: zonda.doc.VariableId { raw: "accent" },
+        value: .Color(zonda.doc.ColorRgba { r: 1.0f32, g: 0.0f32, b: 0.0f32, a: 1.0f32 }),
+    })
+    project.transcripts.insert("tr-1", tc_asset(doc))
+    project.transcripts.insert("tr-2", tc_asset(other))
+
+    let tracks: Vec<zonda.doc.Track> = [tc_track("v", .Video, tc_clips(mut r, "v", "vid", end_ms, .None))]
+    if tc_chance(mut r, 2) { tracks.push(tc_track("o", .Overlay, tc_clips(mut r, "o", "img", end_ms, .None))) }
+    if r.below(5) != 0 {
+        tracks.push(tc_track("c", .Caption, tc_clips(mut r, "c", "tr-1", offset_ms + spoken_ms, .Some(offset_ms))))
+    }
+    if tc_chance(mut r, 4) {
+        let second_ms = other.duration().as_i64() / TC_MS
+        tracks.push(tc_track("c-b", .Caption, tc_clips(mut r, "b", "tr-2", if second_ms < end_ms { second_ms } else { end_ms }, .Some(0))))
+    }
+    // The id that splitting `v0` would give its second half.
+    if tc_chance(mut r, 12) && end_ms >= 100 {
+        let taken = tc_clips(mut r, "o", "img", 50, .Some(0))
+        if !taken.is_empty() {
+            taken[0].id = "v0-r"
+            tracks.push(tc_track("taken", .Overlay, taken))
+        }
+    }
+    project.compositions.insert("main", tc_composition("main", tracks, end_ms))
+    let shared: Vec<zonda.doc.Track> = [tc_track("x-v", .Video, tc_clips(mut r, "xv", "vid", 500, .None))]
+    match r.below(20) {
+        0 => shared.push(tc_track("x-c", .Caption, tc_clips(mut r, "xc", "tr-1", if spoken_ms < 500 { spoken_ms } else { 500 }, .Some(0)))),
+        1 => shared.push(tc_track("x-c", .Caption, tc_clips(mut r, "xc", "tr-2", 100, .Some(0)))),
+        _ => {},
+    }
+    project.compositions.insert("extra", tc_composition("extra", shared, 500))
+    project.compositions.insert("poster", zonda.doc.Composition { id: "poster", name: "poster", body: .Static { pages: [tc_page()] } })
+
+    let audio: Vec<zonda.doc.AudioTrack> = []
+    for i in 0..r.below(3) { audio.push(tc_audio_track(mut r, "a$i", "a$i-", end_ms)) }
+    if !audio.is_empty() { project.audio_tracks.insert("main", move audio) }
+    let shapes = tc_shapes(mut r, end_ms)
+    if !shapes.is_empty() { project.timed_shapes.insert("main", move shapes) }
+
+    let docs: Map<str, zonda.doc.TranscriptDocument> = Map.new()
+    if r.below(25) != 0 { docs.insert("tr-1", move doc) }
+    if tc_chance(mut r, 2) { docs.insert("tr-2", move other) }
+    // Loaded, but the project doesn't know it yet.
+    if tc_chance(mut r, 3) { docs.insert("tr-3", move loose) }
+    TcWorld { project: move project, docs: move docs, words: count, offset_ms }
+}
+
+priv fn tc_page() -> zonda.doc.Page {
+    zonda.doc.Page {
+        id: "p1",
+        name: "p1",
+        width: 64,
+        height: 64,
+        background: zonda.doc.ColorRgba { r: 0.0f32, g: 0.0f32, b: 0.0f32, a: 1.0f32 },
+        layers: [],
+    }
+}
+
+// ---- Commands ----
+
+priv fn tc_word_span(mut r: std.rand.Rng, words: u64, valid: bool) -> str {
+    let last = if valid { words } else { words + 2 }
+    let from = r.below(last)
+    let to = from + r.below(3)
+    let end = if valid && to >= words { words - 1 } else { to }
+    if !valid && tc_chance(mut r, 4) { return "{\"kind\":\"words\",\"start_index\":${end + 1},\"end_index\":$from}" }
+    "{\"kind\":\"words\",\"start_index\":$from,\"end_index\":$end}"
+}
+
+priv fn tc_span(mut r: std.rand.Rng, words: u64) -> str {
+    match r.below(12) {
+        0 => "{\"kind\":\"silence\"}",
+        1 | 2 => "{\"kind\":\"silence\",\"after_word_index\":${r.below(words + 1)}}",
+        3 | 4 => "{\"kind\":\"silences_over\",\"min_duration\":${50 * tc_below(mut r, 12) * TC_MS}}",
+        5 => tc_word_span(mut r, words, false),
+        _ => tc_word_span(mut r, words, true),
+    }
+}
+
+priv fn tc_spans(mut r: std.rand.Rng, words: u64, keep: bool) -> Vec<str> {
+    let spans: Vec<str> = []
+    let count = if tc_chance(mut r, 80) { 0 } else { 1 + r.below(if tc_chance(mut r, 3) { 5 } else { 2 }) }
+    for _ in 0..count {
+        spans.push(if keep && r.below(30) != 0 { tc_word_span(mut r, words, r.below(12) != 0) } else { tc_span(mut r, words) })
+    }
+    spans
+}
+
+priv fn tc_cut(mut r: std.rand.Rng, id: str, words: u64, offset_ms: i64) -> str {
+    let keep = tc_chance(mut r, 4)
+    let composition = if tc_chance(mut r, 40) { pick(mut r, ["extra", "poster", "gone"]) } else { "main" }
+    let offset = if tc_chance(mut r, 12) { offset_ms + 50 * r.range_i64(-3, 4) } else { offset_ms }
+    let offset_json = if offset == 0 && tc_chance(mut r, 2) { "" } else { ",\"timeline_offset\":${offset * TC_MS + (if tc_chance(mut r, 15) { 7 } else { 0 })}" }
+    let mode = if keep { "keep_spans" } else { "delete_spans" }
+    let spans = std.text.join(tc_spans(mut r, words, keep), ",")
+    "{\"type\":\"transcript_cut\",\"composition_id\":\"$composition\",\"transcript_id\":\"$id\",\"mode\":\"$mode\",\"spans\":[$spans]$offset_json}"
+}
+
+priv fn tc_register(mut r: std.rand.Rng, world: TcWorld) -> str {
+    let asset = match r.below(6) {
+        0 => tc_asset(tc_new_doc("tr-1", .None, "en", tc_words(mut r, 2, 0, false))),
+        1 => {
+            let missing = tc_asset(tc_new_doc("tr-4", .Some(pick(mut r, ["gone", "img"])), "en", tc_words(mut r, 2, 0, false)))
+            missing
+        },
+        2 => tc_asset(tc_new_doc("tr-3", .None, "en", tc_words(mut r, 4, 100, false))),
+        3 => tc_asset(tc_new_doc("tr-4", .Some("vid"), "es", tc_words(mut r, 2, 0, false))),
+        _ => {
+            if world.docs.lookup("tr-3") is .Some(doc) { tc_asset(doc) } else {
+                tc_asset(tc_new_doc("tr-5", .None, "es", tc_words(mut r, 2, 0, false)))
+            }
+        },
+    }
+    "{\"type\":\"register_transcript\",\"transcript\":${tc_asset_json(asset)}}"
+}
+
+priv fn tc_command(mut r: std.rand.Rng, world: TcWorld) -> str {
+    match r.below(24) {
+        0 | 1 => tc_register(mut r, world),
+        2 => tc_cut(mut r, pick(mut r, ["tr-2", "tr-3", "tr-9"]), 3, 0),
+        // Undoing this one replaces the whole project, which unloads transcripts that it doesn't know.
+        3 => "{\"type\":\"delete_variable\",\"variable_id\":\"accent\"}",
+        4 => "{\"type\":\"set_timed_shape_lock\",\"composition_id\":\"main\",\"shape_id\":\"s${r.below(3)}\",\"locked\":${tc_chance(mut r, 2)}}",
+        5 => "{\"type\":\"ripple_delete\",\"composition_id\":\"main\",\"target\":{\"mode\":\"clip\",\"track_id\":\"v\",\"clip_id\":\"v${r.below(3)}\"}}",
+        6 => "{\"type\":\"remove_audio_track\",\"composition_id\":\"main\",\"track_id\":\"a0\"}",
+        7 => "{\"type\":\"remove_track\",\"composition_id\":\"main\",\"track_id\":\"${pick(mut r, ["o", "c", "v"])}\"}",
+        _ => tc_cut(mut r, "tr-1", world.words, world.offset_ms),
+    }
+}
+
+priv fn tc_commit(commands: Vec<str>, step: u64) -> str {
+    let commit = "{\"label\":\"step $step\",\"commands\":[${std.text.join(commands, ",")}]}"
+    "{\"commit\":${std.json.encode(commit)},\"at\":\"2026-01-01T00:01:${10 + step}Z\"}"
+}
+
+priv fn tc_steps(mut r: std.rand.Rng, world: TcWorld) -> Vec<str> {
+    let steps: Vec<str> = []
+    for i in 0..3 + r.below(4) {
+        let which = r.below(8)
+        if i > 0 && which < 2 { steps.push("\"undo\"") } else if i > 0 && which == 2 {
+            // Down to the start and up again.
+            for _ in 0..2 { steps.push("\"undo\"") }
+            for _ in 0..2 { steps.push("\"redo\"") }
+        } else {
+            let commands: Vec<str> = []
+            let count: u64 = if tc_chance(mut r, 4) { 2 } else { 1 }
+            for _ in 0..count { commands.push(tc_command(mut r, world)) }
+            steps.push(tc_commit(commands, i))
+        }
+    }
+    steps.push("\"undo\"")
+    if tc_chance(mut r, 2) { steps.push("\"redo\"") }
+    steps
+}
+
+priv fn tc_args(project: str, docs: Map<str, str>, history: str, steps: Vec<str>) -> str {
+    let rows: Vec<str> = []
+    for id in docs.keys_view() { rows.push("${std.json.encode(id)}:${std.json.encode(docs.lookup(id) ?? "")}") }
+    "{\"project\":${std.json.encode(project)},\"transcripts\":{${std.text.join(rows, ",")}}$history,\"steps\":[${std.text.join(steps, ",")}]}"
+}
+
+priv fn tc_doc_texts(docs: Map<str, zonda.doc.TranscriptDocument>) -> Map<str, str> {
+    let out: Map<str, str> = Map.new()
+    for id in docs.keys_view() { if docs.lookup(id) is .Some(doc) { out.insert(id.clone(), tc_raw_doc(doc)) } }
+    out
+}
+
+/// A loaded transcript that the project or the format doesn't allow.
+priv fn tc_damage_docs(mut r: std.rand.Rng, mut docs: Map<str, zonda.doc.TranscriptDocument>) {
+    let .Some(doc) = docs.lookup("tr-1") else { return }
+    let last = doc.words.len() - 1
+    match r.below(6) {
+        0 => doc.id = "tr-0",
+        1 => doc.language = "fr",
+        2 => doc.words[last].end = tc_ms(1_000_000),
+        3 => doc.words[last].index = 77,
+        4 => doc.words[0].text = "other",
+        _ => doc.source_media_id = .Some("aud"),
+    }
+    docs.insert("tr-1", move doc)
+}
+
+priv fn tc_bus_case(mut r: std.rand.Rng) -> str {
+    let .Ok(world) = (try tc_world(mut r)) else { return "{}" }
+    let .Ok(project) = (try world.project.to_json_pretty()) else { return "{}" }
+    let steps = tc_steps(mut r, world)
+    if tc_chance(mut r, 20) { tc_damage_docs(mut r, mut world.docs) }
+    tc_args(project, tc_doc_texts(world.docs), "", steps)
+}
+
+// ---- Damaged histories ----
+
+/// Commits something for real, then changes the project, a transcript or the history behind its back.
+priv fn tc_corrupt_case(mut r: std.rand.Rng) -> str {
+    let made: Option<str> = try tc_corrupt_case_or_fail(mut r)
+    if made is .Some(case) { case.clone() } else { tc_bus_case(mut r) }
+}
+
+priv fn tc_corrupt_case_or_fail(
+    mut r: std.rand.Rng,
+) -> str fails { zonda.doc.DocError, zonda.engine.EngineError, zonda.proto.ProtoError } {
+    let world = tc_world(mut r)?
+    let bus = zonda.engine.CommandBus.new_with_assets(world.project.clone(), Map.new(), world.docs.clone())?
+    // Most cuts of one word work; when none of them does, this becomes an ordinary case.
+    let word = r.below(world.words)
+    let offset = world.offset_ms * TC_MS
+    let cut = "{\"type\":\"transcript_cut\",\"composition_id\":\"main\",\"transcript_id\":\"tr-1\",\"mode\":\"delete_spans\",\"spans\":[{\"kind\":\"words\",\"start_index\":$word,\"end_index\":$word}],\"timeline_offset\":$offset}"
+    let command = if tc_chance(mut r, 8) { tc_register(mut r, world) } else { cut }
+    let tx = zonda.proto.Transaction.from_json_str("{\"label\":\"cut\",\"commands\":[$command]}")?
+    let _ = bus.commit(tx, "2026-01-01T00:01:00Z")?
+    let undone = tc_chance(mut r, 2)
+    if undone { let _ = bus.undo()? }
+
+    let project = bus.project()
+    let docs = bus.transcript_docs()
+    let stack = if undone { bus.redo_stack() } else { bus.undo_stack() }
+    let entry = stack[0].clone()
+    if r.below(5) != 0 {
+        if tc_chance(mut r, 2) {
+            tc_damage_project(mut r, mut project, mut docs)
+        } else {
+            entry.forward_ops[0] = tc_damage_op(mut r, entry.forward_ops[0])
+        }
+    }
+    match r.below(20) {
+        0 | 1 => entry = tc_docs_updated_entry(mut r, docs)?,
+        2 | 3 => entry = tc_replaced_entry(mut r, project, docs, undone),
+        _ => {},
+    }
+    let w = std.json.Writer.new()
+    zonda.engine.write_history_entry(entry, mut w)?
+    let key = if undone { "redo" } else { "undo" }
+    let steps: Vec<str> = if undone { ["\"redo\"", "\"undo\"", "\"redo\""] } else { ["\"undo\"", "\"redo\"", "\"undo\""] }
+    let history = ",\"revision\":3,\"$key\":[${std.json.encode(w.finish())}]"
+    tc_args(project.to_json_pretty()?, tc_doc_texts(docs), history, steps)
+}
+
+priv fn tc_damage_project(
+    mut r: std.rand.Rng,
+    mut project: zonda.doc.Project,
+    mut docs: Map<str, zonda.doc.TranscriptDocument>,
+) {
+    let main = project.compositions.lookup("main")
+    let timeline: zonda.doc.Timeline = match main {
+        .Some(comp) => match comp.body {
+            .Timed { timeline: found } => found.clone(),
+            .Static { .. } => return,
+        },
+        .None => return,
+    }
+    match r.below(14) {
+        0 => {
+            if project.transcripts.lookup("tr-1") is .Some(asset) {
+                asset.sha256 = "b".repeat(64)
+                project.transcripts.insert("tr-1", asset)
+            }
+        },
+        1 => { let _ = docs.remove("tr-1") },
+        2 | 3 => {
+            if docs.lookup("tr-1") is .Some(doc) {
+                doc.words[r.below(doc.words.len())].text = "changed"
+                docs.insert("tr-1", doc)
+            }
+        },
+        4 => timeline.duration = zonda.time.Ticks.new(timeline.duration.as_i64() + TC_MS),
+        5 => timeline.tracks[0].id = "renamed",
+        6 | 7 => {
+            let at = r.below(timeline.tracks.len())
+            if !timeline.tracks[at].clips.is_empty() {
+                if tc_chance(mut r, 2) { timeline.tracks[at].clips = timeline.tracks[at].clips.slice(1, timeline.tracks[at].clips.len()) } else { timeline.tracks[at].clips[0].name = "changed" }
+            }
+        },
+        8 => { let _ = project.audio_tracks.remove("main") },
+        9 => {
+            let tracks = project.audio_tracks_for("main")
+            if !tracks.is_empty() {
+                if tc_chance(mut r, 2) || tracks[0].clips.is_empty() { tracks[0].id = "renamed" } else { tracks[0].clips = tracks[0].clips.slice(1, tracks[0].clips.len()) }
+                project.audio_tracks.insert("main", move tracks)
+            }
+        },
+        10 => { let _ = project.timed_shapes.remove("main") },
+        11 => {
+            let shapes = project.timed_shapes_for("main")
+            if !shapes.is_empty() {
+                shapes[0].name = "changed"
+                project.timed_shapes.insert("main", move shapes)
+            }
+        },
+        12 => {
+            // The composition is gone, or it is a poster now.
+            let _ = project.audio_tracks.remove("main")
+            let _ = project.timed_shapes.remove("main")
+            let _ = project.compositions.remove("main")
+            if tc_chance(mut r, 2) {
+                project.compositions.insert("main", zonda.doc.Composition { id: "main", name: "main", body: .Static { pages: [tc_page()] } })
+            }
+            return
+        },
+        _ => {
+            // Nothing uses the transcript, and the project forgets it.
+            for i in 0..timeline.tracks.len() { if timeline.tracks[i].kind is .Caption { timeline.tracks[i].clips = [] } }
+            let _ = project.transcripts.remove("tr-1")
+        },
+    }
+    project.compositions.insert("main", zonda.doc.Composition { id: "main", name: "main", body: .Timed { timeline: move timeline } })
+}
+
+priv fn tc_damage_op(mut r: std.rand.Rng, op: zonda.proto.DiffOp) -> zonda.proto.DiffOp {
+    let .TranscriptCutApplied {
+        composition_id,
+        transcript_id,
+        removed_ranges,
+        transcript_removed_ranges,
+        old_timeline_duration,
+        new_timeline_duration,
+        track_deltas,
+        audio_track_deltas,
+        timed_shape_transitions,
+        old_transcript_asset,
+        new_transcript_asset,
+        removed_words,
+        reverted,
+    } = op else { return op.clone() }
+    let tracks = track_deltas.clone()
+    let audio = audio_track_deltas.clone()
+    let shapes = timed_shape_transitions.clone()
+    let words = removed_words.clone()
+    let ranges = removed_ranges.clone()
+    let word_ranges = transcript_removed_ranges.clone()
+    let new_asset = new_transcript_asset.clone()
+    let old_asset = old_transcript_asset.clone()
+    let backwards = reverted
+    match r.below(12) {
+        0 => backwards = !reverted,
+        1 => if !words.is_empty() { words[0].text = "changed" },
+        2 => if !tracks.is_empty() { tracks[0].track_id = "gone" },
+        3 => if !audio.is_empty() { audio[0].track_id = "gone" },
+        4 => if !shapes.is_empty() { shapes = shapes.slice(1, shapes.len()) },
+        5 => new_asset.sha256 = "b".repeat(64),
+        6 => old_asset.sha256 = "b".repeat(64),
+        7 => if !ranges.is_empty() { ranges[0].end = zonda.time.Ticks.new(ranges[0].end.as_i64() + TC_MS) },
+        8 => if !word_ranges.is_empty() { word_ranges[0].end = zonda.time.Ticks.new(word_ranges[0].end.as_i64() + TC_MS) },
+        9 => for track in mut tracks { track.removed_clips = [] },
+        10 => for track in mut tracks { track.inserted_clips = [] },
+        _ => for i in 0..audio.len() { if tc_chance(mut r, 2) { audio[i].inserted_clips = [] } else { audio[i].removed_clips = [] } },
+    }
+    .TranscriptCutApplied {
+        composition_id: composition_id.clone(),
+        transcript_id: transcript_id.clone(),
+        removed_ranges: move ranges,
+        transcript_removed_ranges: move word_ranges,
+        old_timeline_duration,
+        new_timeline_duration,
+        track_deltas: move tracks,
+        audio_track_deltas: move audio,
+        timed_shape_transitions: move shapes,
+        old_transcript_asset: move old_asset,
+        new_transcript_asset: move new_asset,
+        removed_words: move words,
+        reverted: backwards,
+    }
+}
+
+/// A step that only loads, changes or unloads transcripts, as restoring a snapshot records it.
+priv fn tc_docs_updated_entry(
+    mut r: std.rand.Rng,
+    docs: Map<str, zonda.doc.TranscriptDocument>,
+) -> zonda.engine.HistoryEntry fails { zonda.proto.ProtoError } {
+    let updates: Map<str, zonda.proto.TranscriptDocDelta> = Map.new()
+    for id in ["tr-1", "tr-2", "tr-8"] {
+        if tc_chance(mut r, 2) { continue }
+        let known = docs.lookup(id)
+        let fresh = if known is .Some(doc) { tc_edited(mut r, doc) } else { tc_new_doc(id, .None, "en", tc_words(mut r, 3, 0, false)) }
+        let from: Option<zonda.doc.TranscriptDocument> = if tc_chance(mut r, 4) { .None } else { known.clone() }
+        let to: Option<zonda.doc.TranscriptDocument> = if tc_chance(mut r, 4) && from is .Some(_) { .None } else { .Some(fresh) }
+        // Half of them as the undo step sees it, whose "new" side is what the bus holds now.
+        let delta = if tc_chance(mut r, 2) { zonda.proto.TranscriptDocDelta.from_docs(from, to)? } else { zonda.proto.TranscriptDocDelta.from_docs(to, from)? }
+        updates.insert(id.clone(), move delta)
+    }
+    let op = zonda.proto.DiffOp.TranscriptDocsUpdated { updates: move updates }
+    zonda.engine.HistoryEntry {
+        label: "docs",
+        forward_ops: [move op],
+        inverse_ops: [],
+        previous_updated_at: "2026-01-01T00:00:00Z",
+        next_updated_at: "2026-01-01T00:01:00Z",
+    }
+}
+
+/// A step that replaced the whole project, maybe with another transcript under the same id.
+priv fn tc_replaced_entry(
+    mut r: std.rand.Rng,
+    project: zonda.doc.Project,
+    docs: Map<str, zonda.doc.TranscriptDocument>,
+    undone: bool,
+) -> zonda.engine.HistoryEntry {
+    let other = project.clone()
+    for id in ["tr-1", "tr-2"] {
+        let .Some(doc) = docs.lookup(id) else { continue }
+        match r.below(4) {
+            0 => {},
+            1 => {
+                let _ = other.transcripts.remove(id)
+            },
+            2 => other.transcripts.insert(id.clone(), tc_asset(tc_edited(mut r, doc))),
+            _ => {
+                // Everything that the project says about it is the same, except the checksum.
+                doc.words[r.below(doc.words.len())].text = "otra"
+                other.transcripts.insert(id.clone(), tc_asset(doc))
+            },
+        }
+    }
+    let (previous, next) = if undone { (project.clone(), move other) } else { (move other, project.clone()) }
+    zonda.engine.HistoryEntry {
+        label: "replaced",
+        forward_ops: [.DocumentReplaced { previous, next, previous_copy_docs: Map.new(), next_copy_docs: Map.new() }],
+        inverse_ops: [],
+        previous_updated_at: "2026-01-01T00:00:00Z",
+        next_updated_at: "2026-01-01T00:01:00Z",
+    }
+}
+
+/// A few words changed, inserted, removed or moved in time; valid again afterwards.
+priv fn tc_edited(mut r: std.rand.Rng, doc: zonda.doc.TranscriptDocument) -> zonda.doc.TranscriptDocument {
+    let words = doc.words.clone()
+    for _ in 0..1 + r.below(3) {
+        let at = r.below(words.len())
+        match r.below(5) {
+            0 => words[at].text = tc_word_text(mut r, true),
+            1 => {
+                if words.len() > 1 {
+                    let left = words.slice(0, at)
+                    for i in at + 1..words.len() { left.push(words[i].clone()) }
+                    words = move left
+                }
+            },
+            2 => {
+                // Everything from here on is later.
+                let by = 50 * (1 + tc_below(mut r, 4)) * TC_MS
+                for i in at..words.len() {
+                    words[i].start = zonda.time.Ticks.new(words[i].start.as_i64() + by)
+                    words[i].end = zonda.time.Ticks.new(words[i].end.as_i64() + by)
+                }
+            },
+            3 => {
+                let last = words[words.len() - 1].clone()
+                last.start = last.end
+                last.end = zonda.time.Ticks.new(last.end.as_i64() + 100 * TC_MS)
+                words.push(move last)
+            },
+            _ => words[at].confidence_bps = .Some(r.below(10_001).to_u16()),
+        }
+    }
+    for i in 0..words.len() { words[i].index = i.to_u32() }
+    let out = doc.clone()
+    out.words = move words
+    if tc_chance(mut r, 10) { out.language = "pt-BR" }
+    out
+}
+
+// ---- A project folder ----
+
+priv fn tc_store_case(mut r: std.rand.Rng) -> str {
+    let .Ok(world) = (try tc_world(mut r)) else { return "{}" }
+    let .Ok(project) = (try world.project.to_json_pretty()) else { return "{}" }
+    let files: Map<str, str> = Map.new()
+    for id in world.docs.keys_view() {
+        let .Some(doc) = world.docs.lookup(id) else { continue }
+        let text = match r.below(16) {
+            0 => "{not json",
+            1 => tc_doc_text(tc_edited(mut r, doc)),
+            // The same content, but not the same bytes.
+            2 => tc_raw_doc(doc),
+            3 => tc_doc_text(tc_new_doc("tr-0", .None, "en", doc.words)),
+            _ => tc_doc_text(doc),
+        }
+        files.insert("assets/transcripts/$id.json", text)
+    }
+    let steps: Vec<str> = []
+    if tc_chance(mut r, 6) && world.docs.lookup("tr-3") is .Some(doc) {
+        // Registered and cut in one step: undoing it must also put the file back.
+        let register = "{\"type\":\"register_transcript\",\"transcript\":${tc_asset_json(tc_asset(doc))}}"
+        steps.push(tc_commit([register, tc_cut(mut r, "tr-3", 4, 0)], 0))
+        steps.push("\"undo\"")
+        if tc_chance(mut r, 2) { steps.push(tc_file_step(mut r, "tr-3", doc)) }
+        steps.push("\"redo\"")
+    }
+    for step in tc_steps(mut r, world) {
+        if tc_chance(mut r, 6) && world.docs.lookup("tr-1") is .Some(doc) { steps.push(tc_file_step(mut r, "tr-1", doc)) }
+        if tc_chance(mut r, 8) { steps.push("\"reopen\"") }
+        steps.push(step.clone())
+    }
+    let rows: Vec<str> = []
+    for path in files.keys_view() { rows.push("\"$path\":${std.json.encode(files.lookup(path) ?? "")}") }
+    "{\"project\":${std.json.encode(project)},\"copy_docs\":{${std.text.join(rows, ",")}},\"steps\":[${std.text.join(steps, ",")}]}"
+}
+
+/// What another program, or a full disk, does to the project folder between two steps.
+priv fn tc_file_step(mut r: std.rand.Rng, id: str, doc: zonda.doc.TranscriptDocument) -> str {
+    let path = "assets/transcripts/$id.json"
+    match r.below(10) {
+        0 | 1 => "{\"do\":\"remove\",\"path\":\"$path\"}",
+        2 => "{\"do\":\"put\",\"path\":\"$path\",\"text\":\"{damaged\"}",
+        3 => "{\"do\":\"put\",\"path\":\"$path\",\"text\":${std.json.encode(tc_doc_text(tc_edited(mut r, doc)))}}",
+        4 | 5 => "{\"do\":\"lock\",\"path\":\"assets/transcripts\"}",
+        6 => "{\"do\":\"unlock\",\"path\":\"assets/transcripts\"}",
+        // The history can't be saved, after the transcript was.
+        7 => "{\"do\":\"lock\",\"path\":\".zonda\"}",
+        8 => "{\"do\":\"unlock\",\"path\":\".zonda\"}",
+        _ => "{\"do\":\"lock\",\"path\":\".\"}",
+    }
+}
+
+// ---- The functions by themselves ----
+
+priv fn tc_range_list(mut r: std.rand.Rng) -> Vec<(i64, i64)> {
+    let out: Vec<(i64, i64)> = []
+    let at = tc_below(mut r, 4) * 50
+    for _ in 0..r.below(5) {
+        let end = at + 50 * (1 + tc_below(mut r, 6))
+        out.push((at, end))
+        at = end + 50 * tc_below(mut r, 6)
+    }
+    // Out of order, overlapping, backwards or at the edge of the number range.
+    if !out.is_empty() && tc_chance(mut r, 10) {
+        let i = r.below(out.len())
+        let (start, end) = out[i]
+        out[i] = match r.below(4) { 0 => (end, start), 1 => (start, start), 2 => (start - 500, end), _ => (start, end + 500) }
+    }
+    out
+}
+
+/// `unit` ticks for every number, so that small ranges are tested as well as real ones.
+priv fn tc_ranges_text(ranges: Vec<(i64, i64)>, unit: i64) -> str {
+    let rows: Vec<str> = []
+    for range in ranges {
+        let (start, end) = range
+        rows.push("[${start * unit},${end * unit}]")
+    }
+    "[${std.text.join(rows, ",")}]"
+}
+
+priv fn tc_texts(items: Vec<str>) -> str {
+    let rows: Vec<str> = []
+    for item in items { rows.push(std.json.encode(item)) }
+    "[${std.text.join(rows, ",")}]"
+}
+
+priv fn tc_delta_case(mut r: std.rand.Rng) -> str {
+    match r.below(12) {
+        0 => tc_tick_case(mut r, "collapse"),
+        1 => tc_tick_case(mut r, "expand"),
+        2 => tc_words_case(mut r),
+        3 => tc_clips_case(mut r),
+        4 => tc_audio_clips_case(mut r),
+        5 | 6 | 7 => tc_from_docs_case(mut r),
+        8 | 9 => tc_apply_case(mut r),
+        _ => tc_plan_case(mut r),
+    }
+}
+
+priv fn tc_tick_case(mut r: std.rand.Rng, name: str) -> str {
+    let unit = pick_i64(mut r, [1, TC_MS])
+    let tick = match r.below(12) {
+        0 => r.range_i64(-3, 0),
+        1 => std.i64.MAX - tc_below(mut r, 2000),
+        2 => std.i64.MIN,
+        _ => 25 * tc_below(mut r, 60) * unit + r.range_i64(-1, 2),
+    }
+    "{\"fn\":\"$name\",\"tick\":$tick,\"ranges\":${tc_ranges_text(tc_range_list(mut r), unit)}}"
+}
+
+priv fn pick_i64(mut r: std.rand.Rng, items: [i64]) -> i64 { items[r.below(items.len())] }
+
+/// Removes words from a document, or puts them back, sometimes with ranges that don't fit.
+priv fn tc_words_case(mut r: std.rand.Rng) -> str {
+    let doc = tc_new_doc("tr-1", .None, "es", tc_words(mut r, 2 + r.below(8), 50 * tc_below(mut r, 3), false))
+    let from = r.below(doc.words.len())
+    let to = std.num.min(from + r.below(3), doc.words.len() - 1)
+    let start = doc.words[from].start
+    let end = doc.words[to].end
+    let ranges: Vec<zonda.time.TimeRange> = [zonda.time.TimeRange { start, end }]
+    if to + 2 < doc.words.len() && tc_chance(mut r, 2) {
+        ranges.push(zonda.time.TimeRange { start: doc.words[to + 2].start, end: doc.words[to + 2].end })
+    }
+    let removed: Vec<zonda.doc.TranscriptWord> = []
+    for word in doc.words { for range in ranges { if range.start <= word.start && word.end <= range.end { removed.push(word.clone()) } } }
+    let reverted = tc_chance(mut r, 2)
+    let given = if reverted {
+        let cut = try zonda.proto.apply_transcript_words_delta(doc, ranges, removed, false)
+        if cut is .Ok(short) { short.clone() } else { doc.clone() }
+    } else { doc.clone() }
+    match r.below(12) {
+        0 => ranges[0].end = zonda.time.Ticks.new(ranges[0].end.as_i64() + 25 * TC_MS),
+        1 => removed[0].text = "changed",
+        2 => removed = [],
+        3 => given = tc_edited(mut r, given),
+        4 => ranges = [],
+        5 => removed.push(removed[0].clone()),
+        6 => given.language = "",
+        _ => {},
+    }
+    let words: Vec<str> = []
+    for word in removed {
+        let w = std.json.Writer.new()
+        zonda.doc.write_transcript_word(word, mut w)
+        words.push(w.finish())
+    }
+    "{\"fn\":\"words\",\"doc\":${std.json.encode(tc_raw_doc(given))},\"ranges\":${tc_time_ranges(ranges)},\"removed_words\":${tc_texts(words)},\"reverted\":$reverted}"
+}
+
+priv fn tc_time_ranges(ranges: Vec<zonda.time.TimeRange>) -> str {
+    let rows: Vec<str> = []
+    for range in ranges { rows.push("[${range.start.as_i64()},${range.end.as_i64()}]") }
+    "[${std.text.join(rows, ",")}]"
+}
+
+priv fn tc_clip_texts(clips: Vec<zonda.doc.Clip>) -> Vec<str> {
+    let out: Vec<str> = []
+    for clip in clips {
+        let w = std.json.Writer.new()
+        zonda.doc.write_clip(clip, mut w)
+        out.push(w.finish())
+    }
+    out
+}
+
+/// Where a delta says a clip was: mostly a place that exists.
+priv fn tc_index(mut r: std.rand.Rng, len: u64) -> u64 { if tc_chance(mut r, 8) { r.below(len + 3) } else { r.below(len + 1) } }
+
+priv fn tc_clips_case(mut r: std.rand.Rng) -> str {
+    let caption = tc_chance(mut r, 2)
+    let clips = tc_clips(mut r, "k", if tc_chance(mut r, 4) { "tr-2" } else { "tr-1" }, 2000, if caption { .Some(100) } else { .None })
+    let extra = tc_clips(mut r, "n", "tr-1", 600, .None)
+    let removed: Vec<zonda.proto.IndexedClip> = []
+    let inserted: Vec<zonda.proto.IndexedClip> = []
+    for i in 0..clips.len() {
+        if r.below(3) != 0 { continue }
+        let clip = clips[i].clone()
+        if tc_chance(mut r, 12) { clip.name = "changed" }
+        removed.push(zonda.proto.IndexedClip { index: if tc_chance(mut r, 12) { tc_index(mut r, clips.len()) } else { i }, clip })
+    }
+    for clip in extra { if tc_chance(mut r, 3) { inserted.push(zonda.proto.IndexedClip { index: tc_index(mut r, clips.len() + inserted.len()), clip: clip.clone() }) } }
+    let delta = zonda.proto.TrackClipsDelta { track_id: "k", removed_clips: move removed, inserted_clips: move inserted }
+    let w = std.json.Writer.new()
+    zonda.proto.write_track_clips_delta(delta, mut w)
+    let kind = if caption { "caption" } else { pick(mut r, ["video", "overlay", "caption"]) }
+    "{\"fn\":\"clips\",\"kind\":\"$kind\",\"clips\":${tc_texts(tc_clip_texts(clips))},\"ranges\":${tc_ranges_text(tc_range_list(mut r), TC_MS)},\"transcript_ranges\":${tc_ranges_text(tc_range_list(mut r), TC_MS)},\"delta\":${std.json.encode(w.finish())},\"reverted\":${tc_chance(mut r, 2)}}"
+}
+
+priv fn tc_audio_clips_case(mut r: std.rand.Rng) -> str {
+    let clips = tc_audio_track(mut r, "k", "k", 2000).clips
+    let extra = tc_audio_track(mut r, "n", "n", 600).clips
+    let removed: Vec<zonda.proto.IndexedAudioClip> = []
+    let inserted: Vec<zonda.proto.IndexedAudioClip> = []
+    for i in 0..clips.len() {
+        if r.below(3) != 0 { continue }
+        let clip = clips[i].clone()
+        if tc_chance(mut r, 12) { clip.name = "changed" }
+        removed.push(zonda.proto.IndexedAudioClip { index: if tc_chance(mut r, 12) { tc_index(mut r, clips.len()) } else { i }, clip })
+    }
+    for clip in extra { if tc_chance(mut r, 3) { inserted.push(zonda.proto.IndexedAudioClip { index: tc_index(mut r, clips.len() + inserted.len()), clip: clip.clone() }) } }
+    let delta = zonda.proto.AudioTrackClipsDelta { track_id: "k", removed_clips: move removed, inserted_clips: move inserted }
+    let w = std.json.Writer.new()
+    zonda.proto.write_audio_track_clips_delta(delta, mut w)
+    let texts: Vec<str> = []
+    for clip in clips {
+        let cw = std.json.Writer.new()
+        zonda.doc.write_audio_clip(clip, mut cw)
+        texts.push(cw.finish())
+    }
+    "{\"fn\":\"audio_clips\",\"clips\":${tc_texts(texts)},\"ranges\":${tc_ranges_text(tc_range_list(mut r), TC_MS)},\"delta\":${std.json.encode(w.finish())},\"reverted\":${tc_chance(mut r, 2)}}"
+}
+
+/// Two versions of a transcript. Some are long and repeat few words, for the limits of the search.
+priv fn tc_doc_pair(mut r: std.rand.Rng) -> (zonda.doc.TranscriptDocument, zonda.doc.TranscriptDocument) {
+    if tc_chance(mut r, 20) { return tc_search_limit_pair(mut r) }
+    let long = tc_chance(mut r, 10)
+    let count = if long { 70 + r.below(120) } else { 1 + r.below(12) }
+    let old = tc_new_doc("tr-1", .None, "es", tc_words(mut r, count, 0, tc_chance(mut r, 2)))
+    let new = tc_edited(mut r, old)
+    if long && tc_chance(mut r, 2) {
+        // More than the search looks ahead was cut from the middle.
+        let from = r.below(5)
+        let words = old.words.slice(0, from)
+        for i in from + 60 + r.below(9)..old.words.len() { words.push(old.words[i].clone()) }
+        if !words.is_empty() {
+            for i in 0..words.len() { words[i].index = i.to_u32() }
+            new.words = move words
+        }
+    }
+    (move old, move new)
+}
+
+/// Two transcripts that only go on together right before or after the search gives up: behind many
+/// places of one word, or behind many words that the other one doesn't have.
+priv fn tc_search_limit_pair(mut r: std.rand.Rng) -> (zonda.doc.TranscriptDocument, zonda.doc.TranscriptDocument) {
+    let old: Vec<str> = []
+    let new: Vec<str> = []
+    if tc_chance(mut r, 2) {
+        // Each place but the last is followed by another word, so only the last one is worth it.
+        for i in 0..5 + r.below(5) { for text in ["viejo$i", "la"] { old.push(text.clone()) } }
+        for i in 0..5 + r.below(5) { for text in ["nuevo$i", "la"] { new.push(text.clone()) } }
+    } else {
+        for i in 0..60 + r.below(8) { old.push("viejo$i") }
+        for i in 0..60 + r.below(8) { new.push("nuevo$i") }
+    }
+    for i in 0..1 + r.below(4) {
+        old.push("fin$i")
+        new.push("fin$i")
+    }
+    if tc_chance(mut r, 2) { return (tc_even_doc(new), tc_even_doc(old)) }
+    (tc_even_doc(old), tc_even_doc(new))
+}
+
+/// These words, all equally long and without pauses.
+priv fn tc_even_doc(texts: Vec<str>) -> zonda.doc.TranscriptDocument {
+    let words: Vec<zonda.doc.TranscriptWord> = []
+    for i in 0..texts.len() {
+        let at = i.to_i64() * 100
+        words.push(zonda.doc.TranscriptWord {
+            index: i.to_u32(),
+            text: texts[i].clone(),
+            start: tc_ms(at),
+            end: tc_ms(at + 100),
+            confidence_bps: .None,
+        })
+    }
+    tc_new_doc("tr-1", .None, "es", words)
+}
+
+priv fn tc_from_docs_case(mut r: std.rand.Rng) -> str {
+    let (old, new) = tc_doc_pair(mut r)
+    if tc_chance(mut r, 25) { new.words[0].index = 9 }
+    let old_text = if tc_chance(mut r, 15) { "null" } else { std.json.encode(tc_raw_doc(old)) }
+    let new_text = if tc_chance(mut r, 15) { "null" } else { std.json.encode(tc_raw_doc(new)) }
+    "{\"fn\":\"from_docs\",\"old\":$old_text,\"new\":$new_text}"
+}
+
+/// A delta, whole or with one thing changed, on the document it was made for or on another.
+priv fn tc_apply_case(mut r: std.rand.Rng) -> str {
+    let (old, new) = tc_doc_pair(mut r)
+    let from: Option<zonda.doc.TranscriptDocument> = if tc_chance(mut r, 10) { .None } else { .Some(old.clone()) }
+    let .Ok(delta) = (try zonda.proto.TranscriptDocDelta.from_docs(from, .Some(new.clone()))) else {
+        return tc_from_docs_case(mut r)
+    }
+    if delta is .Patched { old_sha256, new_sha256, hunks } {
+        let changed = hunks.clone()
+        let old_sha = old_sha256.clone()
+        let new_sha = new_sha256.clone()
+        if !changed.is_empty() {
+            let at = r.below(changed.len())
+            match r.below(14) {
+                0 | 1 | 2 | 3 | 4 => changed[at] = tc_damage_hunk(mut r, changed[at]),
+                5 => changed.push(changed[at].clone()),
+                6 => old_sha = "c".repeat(64),
+                7 => new_sha = "c".repeat(64),
+                8 => changed = [],
+                9 => new_sha = old_sha.clone(),
+                _ => {},
+            }
+        }
+        delta = .Patched { old_sha256: move old_sha, new_sha256: move new_sha, hunks: move changed }
+    }
+    let w = std.json.Writer.new()
+    zonda.proto.write_transcript_doc_delta(delta, mut w)
+    let doc = match r.below(10) {
+        0 => "null",
+        1 => std.json.encode(tc_raw_doc(new)),
+        _ => if from is .Some(before) { std.json.encode(tc_raw_doc(before)) } else { "null" },
+    }
+    let name = pick(mut r, ["apply", "apply", "apply", "invert", "validate"])
+    "{\"fn\":\"$name\",\"delta\":${std.json.encode(w.finish())},\"doc\":$doc}"
+}
+
+priv fn tc_damage_hunk(mut r: std.rand.Rng, hunk: zonda.proto.TranscriptWordHunk) -> zonda.proto.TranscriptWordHunk {
+    match hunk {
+        .Shared { count, tick_shift } => match r.below(5) {
+            0 => .Shared { count: count + 1, tick_shift },
+            1 => .Shared { count: 0, tick_shift },
+            2 => .Shared { count, tick_shift: std.i64.MAX },
+            3 => .Shared { count, tick_shift: tick_shift - 2000 * TC_MS },
+            _ => .Shared { count, tick_shift: tick_shift + 1 },
+        },
+        .Replace { old_words, new_words } => match r.below(4) {
+            0 => .Replace { old_words: [], new_words: new_words.clone() },
+            1 => .Replace { old_words: old_words.clone(), new_words: [] },
+            2 => .Replace { old_words: [], new_words: [] },
+            _ => .Replace { old_words: new_words.clone(), new_words: old_words.clone() },
+        },
+    }
+}
+
+priv fn tc_plan_case(mut r: std.rand.Rng) -> str {
+    let count = 1 + r.below(9)
+    let doc = tc_new_doc("tr-1", .None, "es", tc_words(mut r, count, 50 * tc_below(mut r, 3), false))
+    if tc_chance(mut r, 40) { doc.words = [] }
+    let keep = tc_chance(mut r, 3)
+    let spans = tc_spans(mut r, count, keep)
+    // These limits never reach the engine through a command, which checks them first.
+    if tc_chance(mut r, 60) {
+        spans = []
+        for i in 0..zonda.proto.MAX_TRANSCRIPT_CUT_SPANS + r.below(2) { spans.push("{\"kind\":\"words\",\"start_index\":0,\"end_index\":0}") }
+    }
+    let offset = match r.below(12) { 0 => -1, 1 => std.i64.MAX - 5, _ => 50 * tc_below(mut r, 5) * TC_MS }
+    let spare = 50 * r.range_i64(-1, 5) * TC_MS
+    let duration = if tc_chance(mut r, 20) || offset > 1_000_000_000_000 { 0 - tc_below(mut r, 2) } else { offset + doc.duration().as_i64() + spare }
+    if offset > 1_000_000_000_000 && tc_chance(mut r, 2) { duration = std.i64.MAX }
+    let mode = if keep { "keep_spans" } else { "delete_spans" }
+    "{\"fn\":\"plan\",\"doc\":${std.json.encode(tc_raw_doc(doc))},\"mode\":\"$mode\",\"spans\":${tc_texts(spans)},\"offset\":$offset,\"duration\":$duration}"
+}
