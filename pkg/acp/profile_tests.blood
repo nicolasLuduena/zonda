@@ -71,6 +71,11 @@ test "agent profiles support all configured kinds and validate argv safety" {
     let out_err = profile_refused(zero_out)
     assert out_err.message().contains("limits.max_outbound_prompt_bytes")
 
+    let zero_rpc = AgentProfile.custom(.Mock, "/usr/bin/mock-acp", [])
+    zero_rpc.limits.max_outbound_rpc_bytes = 0
+    let rpc_err = profile_refused(zero_rpc)
+    assert rpc_err.message().contains("limits.max_outbound_rpc_bytes")
+
     let zero_depth = AgentProfile.custom(.Mock, "/usr/bin/mock-acp", [])
     zero_depth.limits.max_json_depth = 0
     let depth_err = profile_refused(zero_depth)
@@ -130,6 +135,52 @@ test "locate program tells installed from missing" {
         }
         assert found.starts_with("/")
         assert std.sys.Fs.exists(found)?
+    }
+}
+
+test "the mock agent comes from the variable or PATH, never from the working folder" {
+    provide { std.sys.MemFs, std.sys.SystemProcess } {
+        // Relative paths are what a program sees of its working folder, here a downloaded project.
+        for dir in ["out", "../out", "/bin"] { std.sys.Fs.make_dir_all(dir)? }
+        for planted in ["zonda-mock-acp", "out/zonda-mock-acp", "../out/zonda-mock-acp"] {
+            std.sys.write_text(planted, "")?
+            assert profile_is_regular_file(planted)
+        }
+        for path in ["/bin", "", ":/bin:", ".:out:../out:/bin"] {
+            let env: std.sys.EnvMap = std.sys.EnvMap.from([("PATH", path.clone())])?
+            provide { std.sys.Env.Fixed(env) } {
+                assert (try find_mock_acp_binary()) is .Err(.MockBinaryNotFound)
+            }
+        }
+
+        std.sys.write_text("/bin/zonda-mock-acp", "")?
+        std.sys.write_text("/named", "")?
+        let env: std.sys.EnvMap = std.sys.EnvMap.from([("PATH", ".:out:/bin")])?
+        provide { std.sys.Env.Fixed(env.clone()) } {
+            assert find_mock_acp_binary()? == "/bin/zonda-mock-acp"
+        }
+        provide { std.sys.Env.Fixed(env.clone().set("ZONDA_MOCK_ACP_BIN", "/named")?) } {
+            assert find_mock_acp_binary()? == "/named"
+        }
+        // A mistyped variable is an error, not a reason to start another program.
+        provide { std.sys.Env.Fixed(env.set("ZONDA_MOCK_ACP_BIN", "/nmaed")?) } {
+            assert (try find_mock_acp_binary()) is .Err(.InvalidProfile { field: "ZONDA_MOCK_ACP_BIN", .. })
+        }
+    }
+}
+
+test "a relative ZONDA_MOCK_ACP_BIN is refused, even when it names a file in the working folder" {
+    provide { std.sys.MemFs, std.sys.SystemProcess } {
+        std.sys.Fs.make_dir_all("out")?
+        for planted in ["zonda-mock-acp", "out/zonda-mock-acp", "./out/zonda-mock-acp"] {
+            std.sys.write_text(planted, "")?
+            assert profile_is_regular_file(planted)
+            let env: std.sys.EnvMap = std.sys.EnvMap.from([("ZONDA_MOCK_ACP_BIN", planted.clone())])?
+            provide { std.sys.Env.Fixed(env) } {
+                let refused = try find_mock_acp_binary()
+                assert refused is .Err(.InvalidProfile { field: "ZONDA_MOCK_ACP_BIN", reason }) && reason.contains("not an absolute path")
+            }
+        }
     }
 }
 

@@ -1,0 +1,449 @@
+/// `media_open.h`, which every package opens media with. Its tests are here because `media_open` itself
+/// is not in the `app-tests` command of docs/agents/verification.md.
+namespace media_import
+
+const NOT_MEDIA: str = "not a video or audio file that Zonda can open"
+
+/// What `media_open` makes of `path`: the name of its format, or the reason that it doesn't open.
+priv struct Opening { ok: bool, text: str }
+
+priv fn c_text(bytes: Vec<u8>) -> str fails { std.Malformed } {
+    let text: Vec<u8> = []
+    for b in bytes {
+        if b == 0 { break }
+        text.push(b)
+    }
+    std.text.from_utf8(text)?
+}
+
+priv fn open_media(path: str) -> Opening needs { media_open.Watch } fails { std.Malformed } {
+    let text = Vec.filled(256, 0u8)
+    let r = media_open.Watch.try_open(std.bytes.of_str(path).view_of(), mut text.items.slice_mut(0, 256))
+    Opening { ok: r >= 0, text: c_text(text)? }
+}
+
+test "a playlist is refused, whatever its name, and no file that it names is opened" {
+    provide { media_open.Watch, std.sys.Host } {
+        let td = std.r#test.TempDir.with_prefix("media_open")?
+        defer std.r#test.TempDir.close_quiet(move td)
+        let lists = media_open.playlists(std.sys.Fs.resolve(td.path())?, fixture_path("p5_av_sample.mp4")?)?
+        for path in lists.paths {
+            let watch = lists.watch()
+            let o = open_media(path)?
+            assert !media_open.opened(watch)
+            assert !o.ok && o.text == NOT_MEDIA
+        }
+        // The watch does notice, and the film itself is fine.
+        let watch = lists.watch()
+        assert open_media(lists.film)?.ok
+        assert media_open.opened(watch)
+    }
+}
+
+test "a playlist with a picture's name is refused, also where a pattern in the name hides what it is" {
+    provide { media_open.Watch, std.sys.Host } {
+        let td = std.r#test.TempDir.with_prefix("media_open_names")?
+        defer std.r#test.TempDir.close_quiet(move td)
+        let lists = media_open.playlists(std.sys.Fs.resolve(td.path())?, fixture_path("p5_av_sample.mp4")?)?
+        for list in lists.paths {
+            for name in ["list.tiff", "list.tga", "list.svg", "list%03d.tiff", "list{1}.png"] {
+                let path = std.path.join(std.path.parent(lists.film)?, name)
+                std.sys.Fs.write(path, std.sys.Fs.read(list)?)?
+                let watch = lists.watch()
+                let o = open_media(path)?
+                assert !media_open.opened(watch)
+                assert !o.ok && o.text == NOT_MEDIA
+            }
+        }
+    }
+}
+
+test "a picture opens by its contents, and not the files that fit a pattern in its name" {
+    provide { media_open.Watch, std.sys.Host } {
+        let td = std.r#test.TempDir.with_prefix("media_open_pattern")?
+        defer std.r#test.TempDir.close_quiet(move td)
+        for (format, end) in [("tiff_pipe", "tiff"), ("png_pipe", "png"), ("jpeg_pipe", "jpg")] {
+            // shot1 and shot001 are other pictures, which FFmpeg opens in place of shot{1} and shot%03d.
+            let other = td.join("shot1.$end")?
+            let made = std.sys.Process.run_status(std.sys.argv_command("ffmpeg -v error -f lavfi -i testsrc2=s=640x480 -frames:v 1 -update 1 -f image2 $other".split(" ")))?
+            assert made.status is std.sys.Exit.Code { code: 0 }
+            let picture = std.sys.Fs.read(other)?
+            let series = td.join("shot001.$end")?
+            std.sys.Fs.write(series, picture)?
+            for name in ["shot", "shot{1}", "shot%03d", "shot?", "shot*"] {
+                let path = td.join("$name.$end")?
+                std.sys.Fs.write(path, picture)?
+                let watch = media_open.Watch.watch(-1, std.bytes.of_str(other).view_of())
+                assert media_open.Watch.watch(watch, std.bytes.of_str(series).view_of()) == watch
+                let o = open_media(path)?
+                assert !media_open.opened(watch)
+                assert o.ok && o.text == format
+            }
+        }
+    }
+}
+
+test "a damaged file is not media, and a file that isn't there is not found" {
+    provide { media_open.Watch, std.sys.Host } {
+        let td = std.r#test.TempDir.with_prefix("media_open_bad")?
+        defer std.r#test.TempDir.close_quiet(move td)
+        let film = std.sys.Fs.read(fixture_path("p5_av_sample.mp4")?)?
+        film.truncate(128)
+        let cut = td.join("cut.mp4")?
+        std.sys.Fs.write(cut, film)?
+        let noise = td.join("noise.mp4")?
+        std.sys.write_text(noise, "totally corrupt bytes")?
+        assert open_media(cut)?.text == NOT_MEDIA
+        assert open_media(noise)?.text == NOT_MEDIA
+        assert open_media(td.join("gone.mp4")?)?.text == "No such file or directory"
+    }
+}
+
+test "a film is not opened through another protocol than a plain file" {
+    provide { media_open.Watch, std.sys.Host } {
+        let td = std.r#test.TempDir.with_prefix("media_open_protocol")?
+        defer std.r#test.TempDir.close_quiet(move td)
+        let lists = media_open.playlists(std.sys.Fs.resolve(td.path())?, fixture_path("p5_av_sample.mp4")?)?
+        let film = lists.film
+        for name in ["concat:$film", "subfile,,start,0,end,0,,:$film", "cache:$film", "async:$film", "concat:$film|x.tiff"] {
+            let watch = lists.watch()
+            let o = open_media(name)?
+            assert !media_open.opened(watch)
+            assert !o.ok
+        }
+        assert open_media("file:$film")?.ok
+    }
+}
+
+/// Where `what` stands in `bytes` last, before `end`.
+priv fn last_before(bytes: Vec<u8>, what: str, end: u64) -> u64 {
+    let w = std.bytes.of_str(what)
+    let at = end - w.len()
+    loop {
+        let same = true
+        for i in 0..w.len() { if bytes[at + i] != w[i] { same = false } }
+        if same { return at }
+        assert at > 0
+        at -= 1
+    }
+}
+
+test "a MOV that says its film is in another file doesn't have that file opened" {
+    provide { media_open.Watch, std.sys.Host } {
+        let td = std.r#test.TempDir.with_prefix("media_open_dref")?
+        defer std.r#test.TempDir.close_quiet(move td)
+        let lists = media_open.playlists(std.sys.Fs.resolve(td.path())?, fixture_path("p5_av_sample.mp4")?)?
+
+        // A Macintosh alias to other.mp4 in the same folder, in place of the first track's own reference.
+        // FFmpeg reads the two levels and the path; what is zero here says nothing.
+        let alias = std.bytes.Bytes.new()
+        alias.push_u32_be(180)
+        alias.push_str("alis")
+        for _ in 0..134 { alias.push_byte(0) }
+        alias.push_u16_be(1) // levels up from this file
+        alias.push_u16_be(1) // levels down to the other
+        for _ in 0..16 { alias.push_byte(0) }
+        alias.push_u16_be(2) // the path, and its length
+        alias.push_u16_be(10)
+        alias.push_str("/other.mp4")
+        alias.push_u32_be(0xFFFF_0000)
+        assert alias.len() == 180
+
+        let film = std.sys.Fs.read(lists.film)?
+        let dref = last_before(film, "dref", last_before(film, "trak", film.len()))
+        for name in ["dref", "dinf", "minf", "mdia", "trak", "moov"] {
+            let at = last_before(film, name, dref + 4) - 4
+            let size = (film[at + 2].to_u64() << 8) + film[at + 3].to_u64() + alias.len() - 12
+            assert film[at] == 0 && film[at + 1] == 0 && size < 65536
+            film[at + 2] = (size >> 8).to_u8()
+            film[at + 3] = (size & 0xFF).to_u8()
+        }
+        // After the name come a version and a count, 4 bytes each, then the one reference of 12 bytes.
+        let mov = std.bytes.Bytes.new()
+        mov.push_bytes(film.slice(0, dref + 12).view_of())
+        mov.push_bytes(alias.view_of())
+        mov.push_bytes(film.slice(dref + 24, film.len()).view_of())
+        let path = td.join("alias.mov")?
+        std.sys.Fs.write(path, std.bytes.Bytes.into_vec(mov))?
+
+        let watch = lists.watch()
+        let o = open_media(path)?
+        assert !media_open.opened(watch)
+        assert o.ok
+    }
+}
+
+test "an SVG doesn't have the files that it names opened" {
+    provide { media_open.Watch, std.sys.Host } {
+        let td = std.r#test.TempDir.with_prefix("media_open_svg")?
+        defer std.r#test.TempDir.close_quiet(move td)
+        let lists = media_open.playlists(std.sys.Fs.resolve(td.path())?, fixture_path("p5_av_sample.mp4")?)?
+        let film = lists.film
+        let path = td.join("picture.svg")?
+        // FFmpeg takes it for an SVG when a line starts with the tag. No external entity: with one the whole
+        // picture fails to parse, and nothing after it is tried.
+        std.sys.write_text(path, "<?xml version=\"1.0\"?>\n<svg xmlns=\"http://www.w3.org/2000/svg\" xmlns:xi=\"http://www.w3.org/2001/XInclude\" width=\"64\" height=\"48\"><style>@import url(\"file://$film\");</style><image href=\"other.mp4\" width=\"9\" height=\"9\"/><image href=\"file://$film\" width=\"9\" height=\"9\"/><xi:include href=\"file://$film\" parse=\"text\"/></svg>\n")?
+        let watch = lists.watch()
+        let o = open_media(path)?
+        assert !media_open.opened(watch)
+        assert o.ok && o.text == "svg_pipe"
+    }
+}
+
+/// A part of a RIFF file: its name, its size and what is in it.
+priv fn riff(name: str, body: std.bytes.Bytes) -> std.bytes.Bytes {
+    let out = std.bytes.Bytes.new()
+    out.push_str(name)
+    out.push_u32_le(body.len().to_u32())
+    out.push_bytes(body.view_of())
+    if body.len() % 2 == 1 { out.push_byte(0) }
+    out
+}
+
+/// A list of parts in a RIFF file.
+priv fn riff_list(kind: str, name: str, parts: Vec<std.bytes.Bytes>) -> std.bytes.Bytes {
+    let body = std.bytes.Bytes.new()
+    body.push_str(name)
+    for p in parts { body.push_bytes(p.view_of()) }
+    riff(kind, body)
+}
+
+test "an AVI with subtitles gives back its memory" {
+    provide { media_open.Watch, std.sys.Host } {
+        let td = std.r#test.TempDir.with_prefix("media_open_avi")?
+        defer std.r#test.TempDir.close_quiet(move td)
+
+        // One stream of subtitles, with eight packets that each hold an SRT file of 200 kB.
+        let packet = std.bytes.Bytes.new()
+        packet.push_str("GAB2")
+        packet.push_byte(0)
+        packet.push_u16_le(2)
+        packet.push_u32_le(2) // the length of the title, which is empty
+        for _ in 0..4 { packet.push_u16_le(0) }
+        packet.push_str("1\n00:00:00,000 --> 00:00:01,000\n")
+        for _ in 0..200_000 { packet.push_byte('a') }
+        let stream = std.bytes.Bytes.new()
+        stream.push_str("txts")
+        for n in [0u32, 0, 0, 0, 1, 1, 0, 8, 0, 0, 0, 0, 0] { stream.push_u32_le(n) } // one packet a second
+        let packets: Vec<std.bytes.Bytes> = []
+        for _ in 0..8 { packets.push(riff("00tx", packet)) }
+        let head = std.bytes.Bytes.new()
+        for _ in 0..56 { head.push_byte(0) }
+        let avi = riff_list("RIFF", "AVI ", [
+            riff_list("LIST", "hdrl", [riff("avih", head), riff_list("LIST", "strl", [riff("strh", stream), riff("strf", std.bytes.Bytes.new())])])
+            riff_list("LIST", "movi", packets)
+        ])
+        let path = td.join("subtitles.avi")?
+        std.sys.Fs.write(path, std.bytes.Bytes.into_vec(avi))?
+
+        assert open_media(path)?.text == "avi"
+        let before = media_open.Watch.held()
+        for _ in 0..5 { assert open_media(path)?.ok }
+        let grown = media_open.Watch.held() - before
+        assert grown < 500_000
+    }
+}
+
+/// Formats of FFmpeg that are not on the list of `media_open`. `srt` and `ass` are on it for the subtitles
+/// inside an AVI, but no file of theirs opens: `media_open.playlists` has one of each.
+priv fn refused_formats() -> Vec<str> {
+    let lists: Vec<str> = [
+        // They open other files, by a name in the file or beside it.
+        "concat dash hls imf image2 mlv vobsub webm_dash_manifest"
+        // They open a connection, a disc, a script or, with libmodplug, instruments in other files.
+        "rtp rtsp sap sdp dvdvideo avisynth vapoursynth libmodplug"
+        // Subtitles and other text, without video or sound.
+        "aqtitle dvbsub dvbtxt ffmetadata jacosub lrc mcc microdvd mpl2 mpsub pjs rcwt realtext sami scc stl subviewer subviewer1 sup tedcaptions vplayer webvtt"
+        // Raw data: FFmpeg opens these only for who names the format, or the size of the picture.
+        "bitpacked codec2raw data f32be f32le f64be f64le g726 g726le image2pipe mpegtsraw rawvideo s16be s24be s24le s32be s32le u16be u24be u24le u32be u32le v210 v210x vidc"
+    ]
+    let names: Vec<str> = []
+    for l in lists { for name in l.split(" ") { names.push(name.clone()) } }
+    names
+}
+
+test "every format that FFmpeg reads is opened, or refused for a reason" {
+    provide { media_open.Watch } {
+        let refused = refused_formats()
+        let i: i32 = 0
+        loop {
+            let name = Vec.filled(256, 0u8)
+            let listed = media_open.Watch.format(i, mut name.items.slice_mut(0, 256))
+            if listed < 0 { break }
+            let name = c_text(name)?
+            if (listed == 1) == refused.contains(name) { assert name == "refused, or on the list of media_open.h" }
+            i += 1
+        }
+        assert i > 300
+    }
+}
+
+test "a file of every format that FFmpeg can write opens" {
+    provide { media_open.Watch, std.sys.Host } {
+        // FFmpeg's name for the format, the file, what is in it (video, audio or a picture), and options.
+        let table = """
+            mov|a.mov|v|
+            mov|a.mp4|v|
+            mov|a.3gp|v|-s 176x144 -c:v h263
+            mov|s.m4a|a|
+            matroska|a.mkv|v|
+            matroska|a.webm|v|-c:v libvpx
+            avi|a.avi|v|
+            asf|a.wmv|v|
+            flv|a.flv|v|
+            mpeg|a.mpg|v|
+            mpegts|a.ts|v|
+            mxf|a.mxf|v|
+            gxf|a.gxf|v|-s 720x576
+            dv|a.dv|v|-s 720x576 -pix_fmt yuv420p
+            wtv|a.wtv|v|
+            nut|a.nut|v|
+            rm|a.rm|v|-s 176x144 -c:v rv10
+            swf|a.swf|v|
+            roq|a.roq|v|-s 128x128 -r 30
+            film_cpk|a.cpk|v|-c:v cinepak -f film_cpk
+            filmstrip|a.flm|v|-pix_fmt rgba -f filmstrip
+            smjpeg|a.smjpeg|v|-c:v mjpeg -f smjpeg
+            mpjpeg|a.mjpg|v|-c:v mjpeg -f mpjpeg
+            yuv4mpegpipe|a.y4m|v|
+            mpegvideo|a.m1v|v|
+            mpegvideo|a.m2v|v|
+            m4v|a.m4v|v|-c:v mpeg4 -f m4v
+            h261|a.h261|v|-s 176x144
+            h263|a.h263|v|-s 176x144
+            h264|a.h264|v|
+            hevc|a.hevc|v|-x265-params log-level=none
+            ivf|a.ivf|v|
+            obu|a.obu|v|
+            dirac|a.drc|v|-c:v vc2 -pix_fmt yuv422p
+            dnxhd|a.dnxhd|v|-s 1920x1080 -pix_fmt yuv422p -b:v 120M
+            gif|a.gif|v|
+            apng|a.apng|v|
+            fits|a.fits|v|
+            ogg|a.ogv|v|
+            ogg|s.opus|a|
+            wav|s.wav|a|
+            w64|s.w64|a|
+            aiff|s.aiff|a|
+            caf|s.caf|a|
+            au|s.au|a|
+            voc|s.voc|a|
+            sox|s.sox|a|
+            rso|s.rso|a|
+            ircam|s.sf|a|-f ircam
+            ast|s.ast|a|
+            mmf|s.mmf|a|-ar 8000
+            mp3|s.mp3|a|
+            mp3|s.mp2|a|
+            aac|s.aac|a|
+            loas|s.latm|a|-c:a aac
+            flac|s.flac|a|
+            ac3|s.ac3|a|
+            eac3|s.eac3|a|
+            dts|s.dts|a|-ar 48000 -ac 2 -strict -2
+            truehd|s.thd|a|-ar 48000 -strict -2 -c:a truehd -f truehd
+            mlp|s.mlp|a|-ar 48000 -strict -2
+            tta|s.tta|a|
+            wv|s.wv|a|
+            spdif|s.spdif|a|-ar 48000 -c:a ac3
+            amr|s.amr|a|-ar 8000 -ac 1
+            gsm|s.gsm|a|-ar 8000 -ac 1
+            g722|s.g722|a|-ar 16000
+            g723_1|s.tco|a|-ar 8000 -ac 1 -b:a 6300
+            sbc|s.sbc|a|
+            aptx|s.aptx|a|-ar 48000 -ac 2
+            aptx_hd|s.aptxhd|a|-ar 48000 -ac 2 -c:a aptx_hd -f aptx_hd
+            adx|s.adx|a|
+            alp|s.tun|a|-ar 22050
+            apm|s.apm|a|-ar 22050 -c:a adpcm_ima_apm -f apm
+            argo_asf|s.asf|a|-c:a adpcm_argo -f argo_asf
+            kvag|s.vag|a|-ar 22050 -ac 1
+            wsaud|s.aud|a|-c:a adpcm_ima_ws -f wsaud
+            daud|s.302|a|-ar 96000 -ac 6
+            dfpwm|s.dfpwm|a|-ar 48000 -ac 1
+            alaw|s.al|a|
+            mulaw|s.ul|a|
+            s16le|s.sw|a|
+            s8|s.sb|a|
+            u16le|s.uw|a|
+            u8|s.ub|a|
+            tiff_pipe|i.tiff|i|
+            j2k_pipe|i.jp2|i|
+            j2k_pipe|i.j2k|i|
+            jpegls_pipe|i.jls|i|
+            jpegxl_pipe|i.jxl|i|
+            bmp_pipe|i.bmp|i|
+            dpx_pipe|i.dpx|i|
+            exr_pipe|i.exr|i|
+            hdr_pipe|i.hdr|i|
+            pbm_pipe|i.pbm|i|
+            pcx_pipe|i.pcx|i|
+            pfm_pipe|i.pfm|i|
+            pgm_pipe|i.pgm|i|
+            pgmyuv_pipe|i.pgmyuv|i|
+            phm_pipe|i.phm|i|
+            png_pipe|i.png|i|
+            ppm_pipe|i.ppm|i|
+            qoi_pipe|i.qoi|i|
+            sgi_pipe|i.sgi|i|
+            sunrast_pipe|i.ras|i|
+            vbn_pipe|i.vbn|i|-pix_fmt rgba
+            webp_pipe|i.webp|i|
+            xbm_pipe|i.xbm|i|
+            xwd_pipe|i.xwd|i|
+            ico|a.ico|v|-frames:v 1
+            """
+        let td = std.r#test.TempDir.with_prefix("media_open_formats")?
+        defer std.r#test.TempDir.close_quiet(move td)
+        let args: Vec<str> = "ffmpeg -v error -f lavfi -i testsrc2=s=128x96:r=25:d=0.2 -f lavfi -i sine=r=44100:d=0.2".split(" ")
+        let files: Vec<(str, str)> = []
+        for line in table.lines() {
+            let row = line.trim().split("|")
+            if row.len() != 4 { continue }
+            let path = td.join(row[1])?
+            let kind = match row[2] {
+                "a" => "-map 1",
+                "i" => "-map 0 -frames:v 1 -update 1 -f image2",
+                _ => "-map 0",
+            }
+            for a in "$kind ${row[3]}".trim().split(" ") { args.push(a.clone()) }
+            args.push(path.clone())
+            files.push((row[0].clone(), path))
+        }
+        let made = std.sys.Process.run_status(std.sys.argv_command(args))?
+        if !(made.status is std.sys.Exit.Code { code: 0 }) { assert made.stderr == "" }
+        for f in files {
+            let o = open_media(f.1)?
+            if !o.ok || !o.text.split(",").contains(f.0) { assert "${f.1}: ${o.text}" == f.0 }
+        }
+        assert files.len() > 100
+    }
+}
+
+/// Every C file and Blood file under `dir` that names FFmpeg's own open function.
+priv fn bypasses(dir: str, mut found: Vec<str>, mut read: u64) needs { std.sys.Fs } fails { std.sys.IoError, std.Malformed } {
+    for e in std.sys.Fs.list(dir)? {
+        let path = std.path.join(dir, e.name)
+        if e.kind is .Dir {
+            bypasses(path, mut found, mut read)?
+            continue
+        }
+        let code = false
+        for end in [".c", ".h", ".inc", ".cc", ".cpp", ".hpp", ".blood"] { if e.name.ends_with(end) { code = true } }
+        if !code { continue }
+        let text = std.sys.Fs.read_text(path)?
+        read += 1
+        if text.contains("avformat_open_input") { found.push(path) }
+    }
+}
+
+test "only media_open.h opens media with FFmpeg" {
+    provide { std.sys.FsSys, std.sys.SystemFs } {
+        let found: Vec<str> = []
+        let read: u64 = 0
+        for dir in ["apps", "pkg", "harness", "tools", "vendor"] { bypasses(dir, mut found, mut read)? }
+        assert read > 500
+        found.sort()
+        assert found == ["apps/media_import/media_open_tests.blood", "apps/media_open/media_open.h"]
+    }
+}

@@ -16,6 +16,10 @@ Our changes are what `../tools/vendor-blood diff` prints, and nothing else marks
 file reveal via `sd-bus` in `libsystemd`), `pkg/ui/package.blood` (linking `dialog_linux.c`,
 `optional=systemd`, and `linux/third_party/lib`), four lines of `pkg/ui/linux_shell_tests.blood`,
 and two new files: `pkg/ui/window/linux_gpu.blood` and `pkg/ui/window/linux_dialog.blood`.
+Outside the host there are two: `pkg/ui/routing/routes.blood` keeps decorative parts out of the Tab
+order, and `pkg/ui/slab/field.blood`, `routing/ephemera.blood` and `step.blood` let the pointer select
+in single-line fields (`press_field`, `drag_field`), which upstream only places the caret in. The test
+of the latter is in `apps/kit/kit_tests.blood`.
 `pkg/ui/linux/third_party` also gained:
 
 - `webgpu/webgpu.h` (BSD-3-Clause, © WebGPU-Native developers) and `webgpu/wgpu.h`

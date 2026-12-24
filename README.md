@@ -27,11 +27,17 @@ tools/blood build --release zonda_cli.main -o out/zonda_cli
 ### Running tests
 
 ```bash
+# The mock agent that some ACP acceptance tests in pkg/ start (from the repo root; again after changing apps/mock_acp)
+tools/blood build mock_acp.main -o out/zonda-mock-acp
+
 # Pure packages (fastest — loads only pkg/)
 (cd pkg && ../tools/blood test)
 
 # App / FFI packages (run from repo root)
-tools/blood test apps/render apps/text apps/media_import apps/zondad apps/zonda_ui
+tools/blood test apps/render apps/text apps/media_import apps/mock_acp apps/zondad apps/zonda_ui
+
+# apps/media_import makes a file of each media format with the `ffmpeg` program: it needs a full build,
+# with encoders such as libx264, libx265, libvpx, libaom, libtheora, libopencore-amrnb and libgsm
 
 # Multi-client daemon soak test
 harness/soak/run check out/zondad

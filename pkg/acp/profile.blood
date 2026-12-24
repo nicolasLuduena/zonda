@@ -331,6 +331,12 @@ pub fn AgentProfile.validate(p: AgentProfile) fails { AcpError } {
             reason: "max_message_bytes must be greater than zero",
         }
     }
+    if p.limits.max_outbound_rpc_bytes == 0 {
+        fail AcpError.InvalidProfile {
+            field: "limits.max_outbound_rpc_bytes",
+            reason: "max_outbound_rpc_bytes must be greater than zero",
+        }
+    }
     if p.limits.max_outbound_prompt_bytes == 0 {
         fail AcpError.InvalidProfile {
             field: "limits.max_outbound_prompt_bytes",
@@ -373,15 +379,28 @@ pub fn find_program_on_path(name: str) -> Option<str> needs { std.sys.Env, std.s
     find_program_in_path_list(name, path_var)
 }
 
-/// Locates the deterministic `zonda-mock-acp` binary via `ZONDA_MOCK_ACP_BIN`, sibling to the
-/// current executable (including `target/<profile>/` from `deps/`), or `PATH`.
+/// Locates the deterministic `zonda-mock-acp` binary (`apps/mock_acp`) via `ZONDA_MOCK_ACP_BIN`,
+/// sibling to the current executable (including `target/<profile>/` from `deps/`), or `PATH`.
+/// Never looks in the working folder: the daemon inherits it from whoever started it, and it may be
+/// a downloaded project that brings a program of this name. The variable must be the absolute path of a
+/// file; anything else is an error.
 pub fn find_mock_acp_binary() -> str needs { std.sys.Env, std.sys.Fs, std.sys.Process } fails { AcpError } {
     let exe_name = if std.os.target() is .Windows { "zonda-mock-acp.exe" } else { "zonda-mock-acp" }
     if std.sys.Env.var("ZONDA_MOCK_ACP_BIN") is .Some(explicit) && !explicit.is_empty() {
         validate_no_traversal(explicit)?
-        if profile_is_regular_file(explicit) {
-            return explicit
+        if !std.path.is_abs_in(std.path.host_flavor(), explicit) {
+            fail AcpError.InvalidProfile {
+                field: "ZONDA_MOCK_ACP_BIN",
+                reason: "`$explicit` is not an absolute path",
+            }
         }
+        if !profile_is_regular_file(explicit) {
+            fail AcpError.InvalidProfile {
+                field: "ZONDA_MOCK_ACP_BIN",
+                reason: "`$explicit` is not a file",
+            }
+        }
+        return explicit
     }
     if (try std.sys.Process.self_path()) is .Ok(current) {
         if std.path.parent_view(current) is .Some(parent_v) {
@@ -402,6 +421,8 @@ pub fn find_mock_acp_binary() -> str needs { std.sys.Env, std.sys.Fs, std.sys.Pr
     }
     if std.sys.Env.var("PATH") is .Some(path_var) {
         for dir in std.path.split_paths(path_var) {
+            // An empty or relative entry means a place in the working folder.
+            if !std.path.is_abs_in(std.path.host_flavor(), dir) { continue }
             let candidate = std.path.join(dir, exe_name)
             if profile_is_regular_file(candidate) {
                 return candidate

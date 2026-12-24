@@ -63,6 +63,7 @@ Good to know:
 - Never block. Requests run on another thread. For something later, use `cmds.after(ns, zonda_ui.from_layers(.Tick))`.
 - A panel's shortcuts are `v.key(..)` in its view, so they work only while it is drawn. A drawer blocks the keys of what lies below it. The frame's own shortcuts are in `shortcuts` in `frame.blood`.
 - Escape is bound once, in `frame.blood`, and `Shell.escape` says in which order it ends, closes, leaves or lets go. Don't bind it in a panel: a drawer or a field with something to clear first gets its own close message from there.
+- Text that someone may want to copy, such as an answer or an error, uses `kit.selectable_text` or `kit.selectable_markdown`; an error uses `zonda_ui.banner`. Give the panel a `Text(kit.TextAct)` message and pass it on with `out.answer_text`. There is one selection in the window, in `desk.text`, and Escape forgets it before it lets go of a clip or layer.
 - Drawers use `kit.drawer`. Its close message must `out.ask(.Close)`.
 - `ui` gives the wheel only to the topmost `on_input` under the pointer. A row in a list that listens to the wheel has to send it on itself.
 - After a text field of your own, call `keep_undo_keys`, or Ctrl+Z also undoes the project. `quiet_field` does it for you.
@@ -103,7 +104,8 @@ From the repository root:
 
 ```sh
 tools/blood check apps/zonda_ui
-ZONDA_DAEMON_BIN=$PWD/out/zondad tools/blood test apps/zonda_ui
+tools/blood build zondad.main -o out/zondad && tools/blood build mock_acp.main -o out/zonda-mock-acp
+ZONDA_DAEMON_BIN=$PWD/out/zondad ZONDA_MOCK_ACP_BIN=$PWD/out/zonda-mock-acp tools/blood test apps/zonda_ui
 ```
 
 Without `zondad`, the live tests print "skipped" and pass. In a `probe.Stage`, `zonda_ui.TO_SPANISH` switches the language from the command bar.

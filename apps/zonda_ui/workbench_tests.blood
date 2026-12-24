@@ -324,6 +324,7 @@ priv fn left(s: probe.Stage<Shell, Msg>) -> str {
     if p.transcript.find_open { on.push("find") }
     if s.app.desk.over_canvas is .Some(_) { on.push("cover") }
     if s.app.desk.typing { on.push("field") }
+    if s.app.desk.text.selection is .Some(sel) { on.push(if sel.is_held { "drag" } else { "text" }) }
     if s.app.picked() is .Some(_) { on.push("pick") }
     std.text.join(on, " ")
 }
@@ -517,4 +518,165 @@ test "the open bar keeps the name of what is picked, and hears when the pick cha
     assert s.get("palette-token")?.label == .Some("Badge")
     synced(mut s, "\"id\":\"clip-ov1\"", "\"id\":\"clip-new\"")?
     assert s.tree().find("palette-token") is .None && offered(s).is_empty()
+}
+
+/// What pointing at rows asked for since the last look.
+priv fn pointed_at(mut out: Out) -> str {
+    let said: Vec<str> = []
+    for (_, ask) in out.take() { if ask is .Preview { label, .. } { said.push(label.clone()) } else if ask is .EndPreview { said.push("end") } }
+    std.text.join(said, " ")
+}
+
+priv fn pointing(id: str, title: str, label: str) -> zonda_ui.panels.palette.PaletteItem {
+    zonda_ui.panels.palette.PaletteItem { id: id.clone(), title: title.clone(), category: "Test", action: .Undo, point: if label == "" { .None } else { .Some(ask_for(label, "{}")) } }
+}
+
+test "when the rows of the bar are made anew, the chosen one is pointed at anew, whichever it is then" {
+    let s = window_with_project()?
+    let cmds = ui.Cmds.new<Msg>()
+    let out = Out { from: .Palette }
+    s.app.panels.palette.set_extra_items("test", [pointing("one", "Zzgild one", "One"), pointing("two", "Zzgild two", "")])
+    zonda_ui.panels.palette.on_open(mut s.app.panels.palette, s.app.desk, mut out, mut cmds)
+    zonda_ui.panels.palette.on(mut s.app.panels.palette, .QueryChanged("zzgild"), s.app.desk, mut out, mut cmds)
+    assert pointed_at(mut out) == "One"
+    // A sync ended the preview.
+    zonda_ui.panels.palette.hear(mut s.app.panels.palette, .Synced { ours: true }, s.app.desk, mut out)
+    assert pointed_at(mut out) == "One"
+    // The same row stands for something else now.
+    zonda_ui.panels.palette.on(mut s.app.panels.palette, .SetExtraItems { source: "test", items: [pointing("one", "Zzgild one", "Other"), pointing("two", "Zzgild two", "")] }, s.app.desk, mut out, mut cmds)
+    assert pointed_at(mut out) == "Other"
+    // Then it is gone, and the row chosen instead has nothing to show.
+    zonda_ui.panels.palette.on(mut s.app.panels.palette, .SetExtraItems { source: "test", items: [pointing("two", "Zzgild two", "")] }, s.app.desk, mut out, mut cmds)
+    assert pointed_at(mut out) == "end"
+    zonda_ui.panels.palette.hear(mut s.app.panels.palette, .Synced { ours: true }, s.app.desk, mut out)
+    assert pointed_at(mut out) == ""
+    zonda_ui.panels.palette.on(mut s.app.panels.palette, .SetExtraItems { source: "test", items: [pointing("one", "Zzgild one", "One")] }, s.app.desk, mut out, mut cmds)
+    assert pointed_at(mut out) == "One"
+    // Another scope has other rows.
+    s.app.panels.palette.enter(.Projects, s.app.desk, mut out)
+    assert pointed_at(mut out) == "end"
+}
+
+test "leaving the Project tab gives a new name up, and Escape in the chat box then leaves only that box" {
+    let s = zonda_ui.panels.layers.layers_window("a-deck")?
+    for way in 0u64..3 {
+        press(mut s, "btn-deliverable-rename-a-deck")?
+        press(mut s, "deliverable-rename-input-a-deck")?
+        write(mut s, "Other")?
+        assert left(s) == "field" && s.app.panels.projects.rename_typing
+        if way == 0 { press(mut s, "left-tab-media")? }
+        else if way == 1 { s.app.do_ask(.Chat, .ShowSection(.Media)); s.app.settle(); redraw(mut s) }
+        else { let cmds = ui.Cmds.new<Msg>(); s.app.on(Msg.LeftPane { open: false, window_w: 1440.0 }, mut cmds); redraw(mut s) }
+        assert left(s) == "" && !s.app.panels.projects.rename_typing && s.app.panels.projects.rename_input == ""
+        press(mut s, "chat-composer-input")?
+        assert left(s) == "field"
+        hit(mut s, "Escape")?
+        assert left(s) == ""
+        let cmds = ui.Cmds.new<Msg>()
+        s.app.on(Msg.LeftPane { open: true, window_w: 1440.0 }, mut cmds)
+        s.app.on(Msg.LeftTab(.Project), mut cmds)
+        redraw(mut s)
+        assert s.tree().find("deliverable-rename-input-a-deck") is .None && s.tree().find("btn-deliverable-rename-a-deck") is .Some(_)
+    }
+    // Pressing the tab that is there already leaves nothing.
+    press(mut s, "btn-deliverable-rename-a-deck")?
+    let cmds = ui.Cmds.new<Msg>()
+    s.app.on(Msg.LeftTab(.Project), mut cmds)
+    redraw(mut s)
+    assert s.tree().find("deliverable-rename-input-a-deck") is .Some(_)
+}
+
+test "a window that gets too narrow for the left pane gives a new name up" {
+    let s = zonda_ui.panels.layers.layers_window("a-deck")?
+    s.app.fit_width(1440.0)
+    press(mut s, "btn-deliverable-rename-a-deck")?
+    press(mut s, "deliverable-rename-input-a-deck")?
+    write(mut s, "Other")?
+    s.app.fit_width(1300.0)
+    assert left(s) == "field" && s.app.panels.projects.rename_input != ""
+    s.app.fit_width(860.0)
+    assert !s.app.desk.layout.is_left_open()
+    assert left(s) == "" && !s.app.panels.projects.rename_typing && s.app.panels.projects.rename_input == ""
+}
+
+// ---- Text to read, beside what is picked and what a preview shows
+
+/// A window on `output` with an answered question in the chat, and `key` picked.
+priv fn read_beside(output: str, key: str) -> probe.Stage<Shell, Msg> fails { zonda.i18n.Error, zonda.doc.DocError, probe.Refused } {
+    let s = zonda_ui.panels.layers.layers_window(output)?
+    press(mut s, key)?
+    press(mut s, "chat-tab-chat")?
+    let turn = zonda_ui.panels.chat.make_turn("turn-1", 1u64, "Make a poster", "It is ready.", .Completed)
+    s.app.panels.chat.pane.select_loaded_thread(zonda_ui.panels.chat.make_thread("thread-1", [move turn]))
+    redraw(mut s)
+    s
+}
+
+test "Escape forgets the selected text before it lets go of a layer or a clip" {
+    for (output, key) in [("a-deck", "layer-item-page-1-box-1"), ("b-reel", "timeline-clip-clip-v1")] {
+        let s = read_beside(output, key)?
+        let at = s.get("chat-turn-prompt-text-0")?.rect
+        s.play("[{\"type\": \"drag\", \"x\": ${at[0] + 0.5}, \"y\": ${at[1] + 8.0}, \"dx\": 31.2, \"dy\": 0, \"dur\": 0.1}]")?
+        assert left(s) == "text pick"
+        s.app.errands.clear()
+        hit(mut s, "c", true)?
+        assert s.app.errands.len() == 1 && s.app.errands[0].ask is .WriteClipboard { text, .. } && text == "Make"
+        for rest in ["pick", ""] { hit(mut s, "Escape")?; assert left(s) == rest }
+    }
+}
+
+test "a click on a text to read selects nothing, so Escape lets go of the pick at once" {
+    for (output, key) in [("a-deck", "layer-item-page-1-box-1"), ("b-reel", "timeline-clip-clip-v1")] {
+        let s = read_beside(output, key)?
+        let at = s.get("chat-turn-prompt-text-0")?.rect
+        s.play("[{\"type\": \"tap\", \"x\": ${at[0] + 20.0}, \"y\": ${at[1] + 8.0}, \"hold\": 0.02}]")?
+        assert s.app.picked() is .Some(_)
+        hit(mut s, "Escape")?
+        assert left(s) == ""
+    }
+}
+
+test "Escape ends a selection that is still being made, and the pointer selects no more until it is pressed again" {
+    let s = read_beside("a-deck", "layer-item-page-1-box-1")?
+    let r = s.get("chat-turn-prompt-text-0")?.rect
+    let (x, y) = (r[0].to_f32() + 0.5, r[1].to_f32() + 8.0)
+    s.scene.input(mut s.app, .Move { x, y })
+    s.scene.input(mut s.app, .Down { x, y })
+    s.scene.input(mut s.app, .Move { x: x + 40.0, y })
+    assert left(s) == "drag pick"
+    hit(mut s, "Escape")?
+    assert left(s) == "pick"
+    s.scene.input(mut s.app, .Move { x: x + 70.0, y })
+    s.scene.input(mut s.app, .Up { x: x + 70.0, y })
+    assert left(s) == "pick"
+}
+
+test "selecting text in the chat changes neither the pick nor a preview, wherever the pointer ends" {
+    let s = read_beside("b-reel", "timeline-clip-clip-v1")?
+    let pick = s.app.picked()
+    s.app.desk.preview = Preview { label: "shown", mirror: s.app.desk.mirror.clone() }
+    s.app.previews.drawn = true
+    redraw(mut s)
+    for end in ["timeline-clip-clip-ov1", "timeline-lane-video-rail", "slot-canvas-viewport"] {
+        s.app.errands.clear()
+        let (a, b) = (s.get("chat-turn-markdown-0")?.rect, s.get(end)?.rect)
+        let (x, y) = (a[0] + 60.0, a[1] + 8.0)
+        s.play("[{\"type\": \"drag\", \"x\": $x, \"y\": $y, \"dx\": ${b[0] + b[2] / 2.0 - x}, \"dy\": ${b[1] + b[3] / 2.0 - y}, \"dur\": 0.1}]")?
+        assert s.app.desk.text.selected_in("chat/thread-1/chat-turn-markdown-0") is .Some(_)
+        assert s.app.picked() == pick && s.app.desk.is_previewing() && s.app.desk.preview.label == "shown"
+        assert s.app.errands.is_empty() && s.app.desk.playhead == zonda.time.ZERO
+        assert !s.app.panels.timeline.is_dragging() && !s.app.panels.canvas.manipulation.is_dragging()
+    }
+}
+
+test "selecting the message on the canvas moves nothing on the canvas" {
+    let s = read_beside("b-reel", "timeline-clip-clip-v1")?
+    s.app.panels.player.fault = .Some("no decoder for this film")
+    redraw(mut s)
+    let pick = s.app.picked()
+    s.app.errands.clear()
+    let at = s.get("video-fault")?.rect
+    s.play("[{\"type\": \"drag\", \"x\": ${at[0] + 12.5}, \"y\": ${at[1] + 16.0}, \"dx\": 60, \"dy\": 0, \"dur\": 0.1}]")?
+    assert s.app.desk.text.selected_in("video-fault") is .Some(_)
+    assert s.app.picked() == pick && !s.app.panels.canvas.manipulation.is_dragging() && s.app.errands.is_empty()
 }

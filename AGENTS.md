@@ -23,6 +23,8 @@ There are three nested Blood workspaces. Blood loads the whole workspace even wh
 
 `tools/blood` is the pinned `0.0.19` toolchain and fetches what it lacks (toolchain, `wgpu-native`, HarfBuzz) into `${ZONDA_BLOOD_CACHE:-$HOME/.cache/zonda}`. Read `tools/blood guide`, `guide std`, `guide ffi` before writing Blood; the language is newer than your training.
 
+The tests in `pkg/acp/acceptance_client_tests.blood` that start the mock agent (`apps/mock_acp`) fail with `MockBinaryNotFound` until you build it: `tools/blood build mock_acp.main -o out/zonda-mock-acp`, from `.`. They look in `out/`; `ZONDA_MOCK_ACP_BIN` names another one, by its absolute path. The daemon never looks in its working folder, only beside itself and on `PATH`.
+
 Commit new files before timing a build: uncommitted ones make checks several times slower.
 
 ## Sharing the machine
@@ -76,6 +78,7 @@ C and shaders:
 | A C struct parameter `x: S` is passed as `const S*` | `move x: S` passes by value |
 | Blood can't embed a file | `tools/embed-wgsl` / `tools/embed-text` writes a string + test catching stale copies |
 | Off-screen mode hides window-only bugs | Take a private-screen screenshot too |
+| `avformat_open_input` follows a playlist renamed to `.mp4` to other files | `media_open` from `apps/media_open/media_open.h`; a test refuses the other |
 
 Packages:
 
