@@ -23,17 +23,18 @@ Zonda never reads, keeps, logs or returns a credential, and sends no prompt to f
 
 Where it can't be done as one would like:
 
-- **Claude Code** has no `authenticate`. ACP means its login command for a terminal. Zonda runs it without one: it opens the browser and waits for it to report back. The code it would also take from the terminal can't be passed on. We saw it open the browser and wait; finishing that way was not tried, because it needs a real account. The same command is in the method's `terminal`, as the fallback. Over SSH, or where it may not open a browser, it offers only a `terminal` method.
-- **Codex** reads an API key from its environment or its own settings. Zonda has no way to hand it one, so `api-key` is only named.
-- **Gemini CLI** without a browser prints an address and asks for a code, on the output meant for messages. Zonda ends it and answers one `terminal` method: plain `gemini`. An agent that was once signed in with Google opens the browser as soon as it starts, so checks and chats start it with `NO_BROWSER=true`.
+- **Claude Code** has no `authenticate`. ACP means its login command for a terminal. Zonda runs it without one: it opens the browser and waits for it to report back. The code it would also take from the terminal can't be passed on. We saw it open the browser and wait; finishing that way was not tried, because it needs a real account. The same command is in the method's `terminal`, as the fallback. The agent process that offered the method is ended first. Zonda runs only the two commands it knows, with exactly their arguments: `--cli auth login --claudeai` and `--cli auth login --console`. Anything else, or a method that asks for environment variables, is a `terminal` method that Zonda doesn't start.
+- **Claude Code over SSH** needs a terminal, because it asks for a pasted code there. `terminalAuthMethods()` in the adapter's `dist/auth-methods.js` decides this with `isRemote`: one of `NO_BROWSER`, `SSH_CONNECTION`, `SSH_CLIENT`, `SSH_TTY` or `CLAUDE_CODE_REMOTE` is set. It then offers `claude-login` (`--cli`) in place of `claude-ai-login`, but **`console-login` keeps its id and arguments**. So Zonda looks at the same five variables and answers `terminal` for both.
+- **Codex** takes an API key from `_meta["api-key"].apiKey` on `authenticate`, or from its environment. Zonda uses neither, because it would have to hold the key. So `api-key` is only named.
+- **Gemini CLI** without a browser prints an address and asks for a code, on the output meant for messages. It does so while it starts or, on a fresh install, during `authenticate`. Zonda ends it and answers `oauth-personal` as a `terminal` method: plain `gemini`. An agent that was once signed in with Google opens the browser as soon as it starts, so checks and chats start it with `NO_BROWSER=true`. A sign-in starts it that way first too, to see what it offers, and only then starts it again with the browser. That takes one more start of the agent (about 3 seconds). An unknown method or `gemini-api-key` is answered after that first look and opens nothing. If the agent signs in while it starts, it gets no `authenticate`, which would open a second page. It also takes a key in `_meta["api-key"]`, which Zonda doesn't use for the same reason as with Codex.
 - **OpenCode** answers `authenticate` with success and does nothing. Its login needs a terminal: `opencode acp --login`. Because it works without an account, it never counts as signed out, and `auth_methods` comes with `ready`.
 - Left out: Gemini's `vertex-ai` and every `gateway` method. They need an address or a cloud account set up elsewhere.
 
-No agent takes an API key or a pasted code through ACP in a way that Zonda could use without holding the credential. A field for one in Zonda would have nowhere to send it.
+Codex and Gemini CLI would take an API key through ACP, but only from a client that holds it. No agent takes a pasted code that way. So Zonda has no field for either.
 
 ## Routes
 
-All `POST`, all answer `ChatAgentStatusResponse`. `project_dir` may be left out or `null`. The agent then runs in an empty folder of ours, `agents/.no-project` in the config folder.
+All `POST`, all answer `ChatAgentStatusResponse`. `project_dir` may be left out or `null`. The agent then runs in a folder of ours, `agents/.no-project-<agent>` in the config folder. It is emptied first, unless another check or sign-in of that agent is using it.
 
 | Route | Body |
 |---|---|
@@ -52,13 +53,15 @@ All `POST`, all answer `ChatAgentStatusResponse`. `project_dir` may be left out 
 | `kind` | What to do |
 |---|---|
 | `browser` | Call the sign-in route. The browser opens by itself. |
-| `terminal` | Have the person run `terminal` (`program`, `args`, `env`), then ask for the status. |
+| `terminal` | Have the person run `terminal` (`program`, `args`), then ask for the status. |
 | `api_key` | Have the person set the key up in the agent itself, then ask for the status. |
+
+`terminal` also has an `env`, which is always `{}`. None of the four agents asks for a variable, and Zonda passes on none.
 
 Signing in:
 
 - The answer comes when it is over, with the state found by a fresh check. Without `method_id`, the agent's first `browser` method is used. If the chosen or only method is not `browser`, nothing is started and the answer is `signed_out`.
-- It ends after five minutes. If it did not work, the answer is `signed_out` and `detail` says why.
+- It ends after five minutes, or when the agent leaves more than 256 KiB of Zonda's answers unread. If it did not work, the answer is `signed_out` and `detail` says why.
 - Asking again for the same agent replaces the running sign-in, whose request gets 409. Hanging up ends the sign-in and its processes. Other agents, checks and installs go on.
 - An unknown `method_id` gets 400.
 - It always signs in anew, even when somebody is signed in already.
