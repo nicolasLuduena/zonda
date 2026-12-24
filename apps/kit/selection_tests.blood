@@ -1,0 +1,201 @@
+namespace kit
+
+@derive(Copy)
+priv enum Look { Text, Markdown, Banner }
+
+/// A text to read with a second one, a field and a button below it.
+priv struct Reader {
+    look: Look = .Text
+    source: str
+    width: f32 = 300.0
+    tools: TextTools = TextTools.new()
+    copied: Vec<str> = []
+    draft: str = "draft"
+    presses: u64 = 0u64
+}
+
+priv enum ReaderMsg { Text(TextAct), Draft(str), Press }
+
+priv fn reader_text(move act: TextAct) -> ReaderMsg { .Text(move act) }
+
+priv fn reader(source: str) -> Reader { Reader { source: source.clone() } }
+
+impl ui.App<ReaderMsg> for Reader {
+    fn draw(s: Self, mut v: ui.View<ReaderMsg>) {
+        let t = theme()
+        v.col("page", ui.Box { w: .Fixed { pt: s.width }, h: .Fill, gap: 20.0 }) { mut v =>
+            let spot = TextSpot { owner: "one", width: s.width }
+            match s.look {
+                .Text => selectable_text(mut v, "one", s.source, font_ui(), t.text_primary, spot, s.tools, t, reader_text)
+                .Markdown => selectable_markdown(mut v, "one", s.source, spot, s.tools, t, reader_text)
+                .Banner => banner_box(mut v, "one", .Error, t) { mut v =>
+                    banner_message(mut v, "one", s.source, spot, s.tools, t, reader_text)
+                    button_primary(mut v, "press", "Press", t, .Press)
+                }
+            }
+            selectable_text(mut v, "two", "Another text", font_ui(), t.text_primary, TextSpot { owner: "two", width: s.width }, s.tools, t, reader_text)
+            v.field("draft", "Draft", s.draft, ui.FieldSpec {}) { move text => .Draft(move text) }
+            probe.name(mut v, "draft")
+        }
+    }
+    fn on(mut s: Self, msg: ReaderMsg, mut _cmds: ui.Cmds<ReaderMsg>) {
+        match msg {
+            .Text(act) => {
+                act.change(mut s.tools.selection)
+                if act is .Copy(text) { s.copied.push(text.clone()) }
+            }
+            .Draft(text) => s.draft = text.clone()
+            .Press => s.presses += 1u64
+        }
+    }
+}
+
+/// Without a window every letter is 0.6 of the size wide.
+priv const LETTER_W: f32 = 7.5
+priv const LINE_H: f32 = 17.0
+priv const COPY: str = "[{\"type\": \"key\", \"name\": \"c\", \"ctrl\": true}]"
+
+priv fn open_reader(move app: Reader) -> probe.Stage<Reader, ReaderMsg> { probe.Stage.open(move app, 600.0, 500.0) }
+
+/// Drags from one letter's edge to another's, both as column and row of the first text.
+priv fn drag(mut s: probe.Stage<Reader, ReaderMsg>, from: (u64, u64), to: (u64, u64)) fails { probe.Refused } {
+    let x = from.0.to_f32() * LETTER_W + 0.5
+    let y = (from.1.to_f32() + 0.5) * LINE_H
+    let dx = (to.0.to_f32() - from.0.to_f32()) * LETTER_W
+    let dy = (to.1.to_f32() - from.1.to_f32()) * LINE_H
+    s.play("[{\"type\": \"drag\", \"x\": $x, \"y\": $y, \"dx\": $dx, \"dy\": $dy, \"dur\": 0.1}]")?
+}
+
+priv fn selected(s: probe.Stage<Reader, ReaderMsg>) -> str {
+    let .Some(now) = s.app.tools.selection else { return "nothing" }
+    "${now.owner} ${now.span().from}..${now.span().to}"
+}
+
+test "a drag selects the letters between its ends, and Ctrl+C copies them" {
+    let s = open_reader(reader("The quick brown fox"))
+    drag(mut s, (4u64, 0u64), (9u64, 0u64))?
+    assert selected(s) == "one 4..9"
+    s.play(COPY)?
+    assert s.app.copied == ["quick"]
+    // Backwards is the same.
+    drag(mut s, (9u64, 0u64), (4u64, 0u64))?
+    s.play(COPY)?
+    assert s.app.copied == ["quick", "quick"]
+}
+
+test "a drag over several lines copies the text as it was written" {
+    // The first paragraph wraps after "eta ".
+    let source = "alpha beta gamma delta epsilon zeta eta theta\nsecond línea\n\nend"
+    let s = open_reader(reader(source))
+    drag(mut s, (6u64, 0u64), (3u64, 1u64))?
+    s.play(COPY)?
+    assert s.app.copied == ["beta gamma delta epsilon zeta eta the"]
+    // Beyond the last line and the first it's everything.
+    drag(mut s, (0u64, 0u64), (0u64, 30u64))?
+    s.play(COPY)?
+    assert s.app.copied[1] == source
+}
+
+test "accents, emoji and other letters of several bytes are copied whole" {
+    let s = open_reader(reader("año 👩‍🚀 niñez"))
+    // Headless every scalar is one letter wide: the emoji is three.
+    drag(mut s, (0u64, 0u64), (2u64, 0u64))?
+    s.play(COPY)?
+    drag(mut s, (4u64, 0u64), (7u64, 0u64))?
+    s.play(COPY)?
+    s.play("[{\"type\": \"drag\", \"x\": 0.5, \"y\": 8, \"dx\": 400, \"dy\": 0, \"dur\": 0.1}]")?
+    s.play(COPY)?
+    assert s.app.copied == ["añ", "👩‍🚀", "año 👩‍🚀 niñez"]
+}
+
+/// Presses a letter of the first text quickly, `times` in a row, and then leaves it alone for a while.
+priv fn click(mut s: probe.Stage<Reader, ReaderMsg>, column: f32, row: u64, times: u64) fails { probe.Refused } {
+    let x = column * LETTER_W
+    let y = (row.to_f32() + 0.5) * LINE_H
+    let steps: Vec<str> = []
+    for i in 0u64..times { steps.push("{\"t\": ${i.to_f64() * 0.1}, \"type\": \"tap\", \"x\": $x, \"y\": $y, \"hold\": 0.02}") }
+    s.play("[${std.text.join(steps, ", ")}]")?
+    s.pass(1.0)
+}
+
+test "two clicks select a word and three a line" {
+    let s = open_reader(reader("It's the año_2 (last) one\nnext line"))
+    let words: [(f32, str); 5] = [(1.5, "It's"), (10.5, "año_2"), (13.8, "año_2"), (15.5, "("), (17.5, "last")]
+    for (column, word) in words {
+        click(mut s, column, 0u64, 2u64)?
+        s.play(COPY)?
+        assert s.app.copied[s.app.copied.len() - 1u64] == word
+    }
+    click(mut s, 10.5, 0u64, 3u64)?
+    s.play(COPY)?
+    assert s.app.copied[s.app.copied.len() - 1u64] == "It's the año_2 (last) one"
+    click(mut s, 30.0, 1u64, 3u64)?
+    s.play(COPY)?
+    assert s.app.copied[s.app.copied.len() - 1u64] == "next line"
+}
+
+test "one click selects nothing, and nothing is copied then" {
+    let s = open_reader(reader("The quick brown fox"))
+    drag(mut s, (4u64, 0u64), (9u64, 0u64))?
+    click(mut s, 5.0, 0u64, 1u64)?
+    s.play(COPY)?
+    assert s.app.copied.is_empty() && s.app.tools.selected_in("one") is .None
+}
+
+test "a selection ends with a press elsewhere, and a second text takes it over" {
+    let s = open_reader(reader("The quick brown fox"))
+    drag(mut s, (4u64, 0u64), (9u64, 0u64))?
+    // On nothing.
+    s.play("[{\"type\": \"tap\", \"x\": 500, \"y\": 450}]")?
+    assert selected(s) == "nothing"
+    // On another text.
+    drag(mut s, (4u64, 0u64), (9u64, 0u64))?
+    s.play("[{\"type\": \"drag\", \"x\": 0.5, \"y\": 45, \"dx\": 53, \"dy\": 0, \"dur\": 0.1}]")?
+    assert selected(s) == "two 0..7"
+    s.play(COPY)?
+    assert s.app.copied == ["Another"]
+    // On a field, whose keys stay its own.
+    s.play("[{\"key\": \"draft\"}]")?
+    assert selected(s) == "nothing"
+    s.play(COPY)?
+    assert s.app.copied.len() == 1u64
+}
+
+test "Markdown is copied without its marks, in separate paragraphs, items and cells" {
+    let source = "# Title\n\nSome **bold** `code`.\n\n- One\n- **Two:** more\n  - Deep\n\n> Said\n\n```sh\nls -l\nrm x\n```\n\n| A | B |\n| - | - |\n| 1 | 2 |"
+    let s = open_reader(Reader { look: .Markdown, ..reader(source) })
+    s.play("[{\"type\": \"drag\", \"x\": 0.5, \"y\": 5, \"dx\": 100, \"dy\": 480, \"dur\": 0.1}]")?
+    s.play(COPY)?
+    assert s.app.copied == ["Title\n\nSome bold code.\n\n• One\n• Two: more\n  • Deep\n\nSaid\n\nls -l\nrm x\n\nA\tB\n1\t2"]
+}
+
+test "a point on Markdown finds the letter that is drawn there" {
+    let source = "First **bold** and `code` here.\n\n- **Item:** that is long enough to be wrapped to a second line of the list\n\n> A *quote* here"
+    let s = open_reader(Reader { look: .Markdown, ..reader(source) })
+    let checked: u64 = 0u64
+    for e in s.tree().elements {
+        let .Some(text) = e.text else { continue }
+        if e.rect[1] > s.get("one")?.rect[3] { continue }
+        let words = text.trim()
+        let lead = (text.len() - text.trim_start().len()).to_f64() * 7.5
+        // Two clicks on the first letter of each piece select the word that it starts.
+        let x = e.rect[0] + lead + 2.0
+        let y = e.rect[1] + e.rect[3] / 2.0
+        s.play("[{\"type\": \"tap\", \"x\": $x, \"y\": $y, \"hold\": 0.02}, {\"t\": 0.1, \"type\": \"tap\", \"x\": $x, \"y\": $y, \"hold\": 0.02}]")?
+        s.play(COPY)?
+        s.pass(1.0)
+        assert words.starts_with(s.app.copied[s.app.copied.len() - 1u64])
+        checked += 1u64
+    }
+    assert checked >= 10u64
+}
+
+test "the message of a banner is selected, and its button still works" {
+    let s = open_reader(Reader { look: .Banner, ..reader("Export failed: disk full") })
+    // The message is 12 to the right of the banner's edge and 8 below it.
+    s.play("[{\"type\": \"drag\", \"x\": 12.5, \"y\": 16, \"dx\": 45, \"dy\": 0, \"dur\": 0.1}]")?
+    s.play(COPY)?
+    assert s.app.copied == ["Export"]
+    s.play("[{\"key\": \"press\"}]")?
+    assert s.app.presses == 1u64 && selected(s) == "nothing"
+}

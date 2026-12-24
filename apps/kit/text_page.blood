@@ -36,6 +36,12 @@ struct StyledText {
     color: ui.Color
 }
 
+fn plain_text(text: str, pt: f32, face: u8, color: ui.Color) -> StyledText {
+    let out = StyledText { pt, face, color }
+    out.push(.Plain, text)
+    out
+}
+
 fn StyledText.push(mut s: StyledText, kind: InlineKind, text: str) {
     if text.is_empty() { return }
     s.text.push(text)
@@ -65,17 +71,23 @@ struct PlacedText {
     /// How long its lines may be.
     width: f32
     line_h: f32
+    /// Where it starts in the page's text, if it is part of it.
+    at: Option<u64> = .None
 }
 
 fn PlacedText.height(p: PlacedText) -> f32 { p.layout.row_count().to_f32() * p.line_h }
 
 /// Laid-out paragraphs, top to bottom and left to right, over boxes and rules without text.
-struct TextPage {
+pub struct TextPage {
     texts: Vec<PlacedText> = []
     marks: Vec<ui.PaintRect> = []
     /// Where the next paragraph goes.
     height: f32 = 0.0
+    /// What is copied when all of it is selected.
+    text: str = ""
 }
+
+pub fn TextPage.new() -> TextPage { TextPage {} }
 
 /// Wraps `styled` to `width` and puts it at `x`, below what `height` counts. Returns its height,
 /// which `height` doesn't count yet, so that more can stand beside it.
@@ -88,6 +100,71 @@ fn TextPage.put(mut p: TextPage, move styled: StyledText, x: f32, width: f32, fo
 
 fn TextPage.mark(mut p: TextPage, x: f32, y: f32, w: f32, h: f32, fill: ui.Color) {
     p.marks.push(ui.PaintRect { at: ui.Rect.new(x, y, w, h), fill })
+}
+
+/// Makes the paragraph that was put last part of the page's text, after `between` and what is
+/// there already. A paragraph that isn't can't be selected.
+fn TextPage.include(mut p: TextPage, between: str) {
+    if p.texts.is_empty() { return }
+    if !p.text.is_empty() { p.text.push(between) }
+    let last = p.texts.len() - 1u64
+    p.texts[last].at = .Some(p.text.len())
+    p.text.push(p.texts[last].styled.text)
+}
+
+/// The top edge of what can be selected.
+fn TextPage.top(p: TextPage) -> f32 {
+    for one in p.texts { if one.at is .Some(_) { return one.y } }
+    0.0
+}
+
+/// The line that is nearest to a point, as its paragraph and its row in that.
+fn TextPage.nearest_line(p: TextPage, x: f32, y: f32) -> Option<(u64, u64)> {
+    let best: Option<u64> = .None
+    let (best_y, best_x): (f32, f32) = (0.0, 0.0)
+    for n in 0u64..p.texts.len() {
+        let one = p.texts[n]
+        if one.at is .None { continue }
+        let off_y = outside(y, one.y, one.y + one.height())
+        let off_x = outside(x, one.x, one.x + std.num.min<f32>(one.width, one.layout.row_width(0u64)))
+        if best is .None || off_y < best_y || off_y == best_y && off_x < best_x { best = .Some(n); best_y = off_y; best_x = off_x }
+    }
+    let .Some(n) = best else { return .None }
+    let one = p.texts[n]
+    let row = if y > one.y { std.f32.floor((y - one.y) / one.line_h).to_u64() } else { 0u64 }
+    .Some((n, std.num.min(row, one.layout.row_count() - 1u64)))
+}
+
+/// Whether there are words at this point.
+fn TextPage.is_on_words(p: TextPage, x: f32, y: f32) -> bool {
+    let .Some((n, row)) = p.nearest_line(x, y) else { return false }
+    let one = p.texts[n]
+    let right = one.x + std.num.min<f32>(one.width, one.layout.row_width(row))
+    x >= one.x && x <= right && y >= one.y && y < one.y + one.height()
+}
+
+/// How far `at` is from the stretch between `lo` and `hi`.
+priv fn outside(at: f32, lo: f32, hi: f32) -> f32 { std.num.max<f32>(std.num.max<f32>(lo - at, at - hi), 0.0) }
+
+/// Paints what is selected on the open container, for a page whose top left corner is at `x`, `y` in it.
+pub fn TextPage.paint_selection<Msg>(p: TextPage, mut v: ui.View<Msg>, part: TextSpan, x: f32, y: f32, t: Theme) {
+    for n in 0u64..p.texts.len() { p.paint_line(mut v, n, part, x, y, t) }
+}
+
+/// `paint_selection` for the paragraph `n` alone, for a page whose lines are in containers of their own.
+pub fn TextPage.paint_line<Msg>(p: TextPage, mut v: ui.View<Msg>, n: u64, part: TextSpan, x: f32, y: f32, t: Theme) {
+    let one = p.texts[n]
+    let .Some(at) = one.at else { return }
+    if part.to < at || part.from > at + one.styled.text.len() { return }
+    let (lo, hi) = (if part.from > at { part.from - at } else { 0u64 }, part.to - at)
+    for row in 0u64..one.layout.row_count() {
+        let .Some((left, wide)) = one.layout.selected(row, lo, hi) else { continue }
+        // Spaces that hang over the end of a line aren't shown.
+        let w = std.num.min<f32>(wide, one.width - left)
+        if w > 0.0 {
+            let _ = v.paint_rect(ui.PaintRect { at: ui.Rect.new(x + one.x + left, y + one.y + row.to_f32() * one.line_h, w, one.line_h), fill: t.accent_amber.with_alpha(EDITOR_SELECTION_ALPHA) })
+        }
+    }
 }
 
 priv fn StyledText.lay_out(s: StyledText, width: f32, fonts: FontWidths, measure: |str, ui.Font| -> f32) -> TextLayout {
@@ -151,12 +228,15 @@ priv fn PlacedText.pieces(p: PlacedText, row: u64) -> Vec<Piece> {
     out
 }
 
-/// Draws the page in a box `width` wide. The box names itself with `probe.name(mut v, key)`.
-fn draw_page<Msg>(mut v: ui.View<Msg>, key: str, page: TextPage, width: ui.Sizing, t: Theme) {
-    v.col(key, ui.Box { w: width, h: .Fixed { pt: page.height } }) { mut v =>
+/// Draws the page over what is `selected` of it, in a box that names itself `key`.
+fn draw_page<Msg>(mut v: ui.View<Msg>, key: str, page: TextPage, selected: Option<TextSpan>, t: Theme) {
+    v.col(key, ui.Box { w: .Fill, h: .Fixed { pt: page.height } }) { mut v =>
         probe.name(mut v, key)
+        // Its lines are pieces of the text, so whoever looks for the words finds them here.
+        if page.text != "" { probe.note(mut v, .Label, page.text) }
         for mark in page.marks { let _ = v.paint_rect(mark) }
         for one in page.texts { paint_looks(mut v, one, t) }
+        if selected is .Some(part) { page.paint_selection(mut v, part, 0.0, 0.0, t) }
 
         let bottom: f32 = 0.0
         let i: u64 = 0u64

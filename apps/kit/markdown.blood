@@ -6,6 +6,8 @@
 /// borderless GFM pipe tables. `TextPage` wraps the text and says where each of its lines stands.
 namespace kit
 
+/// What is copied between two paragraphs.
+priv const PARAGRAPH: str = "\n\n"
 priv const BLOCK_GAP: f32 = 8.0
 priv const QUOTE_BAR_W: f32 = 2.0
 priv const QUOTE_INDENT: f32 = 14.0
@@ -258,14 +260,8 @@ priv fn styled(spans: [InlineSpan], pt: f32, face: u8, color: ui.Color) -> Style
     out
 }
 
-priv fn plain(text: str, pt: f32, face: u8, color: ui.Color) -> StyledText {
-    let out = StyledText { pt, face, color }
-    out.push(.Plain, text)
-    out
-}
-
 /// Lays Markdown out for a page `width` wide.
-priv fn markdown_page(source: str, width: f32, fonts: FontWidths, t: Theme, measure: |str, ui.Font| -> f32) -> TextPage {
+fn markdown_page(source: str, width: f32, fonts: FontWidths, t: Theme, measure: |str, ui.Font| -> f32) -> TextPage {
     let blocks = parse_markdown_blocks(source)
     let page = TextPage {}
     for i in 0u64..blocks.len() {
@@ -273,22 +269,29 @@ priv fn markdown_page(source: str, width: f32, fonts: FontWidths, t: Theme, meas
         match blocks[i] {
             MdBlock.Heading { level, spans } => {
                 page.height += page.put(styled(spans, heading_pt(level), ui.FACE_SEMIBOLD, t.text_primary), 0.0, width, fonts, measure)
+                page.include(PARAGRAPH)
             }
             MdBlock.Para { spans } => {
                 page.height += page.put(styled(spans, TYPE_BODY_PT, ui.FACE_REGULAR, t.text_primary), 0.0, width, fonts, measure)
+                page.include(PARAGRAPH)
             }
             MdBlock.Quote { spans } => {
                 let top = page.height
                 page.height += QUOTE_PAD
                 page.height += page.put(styled(spans, TYPE_BODY_PT, ui.FACE_REGULAR, t.text_secondary), QUOTE_INDENT, width - QUOTE_INDENT, fonts, measure) + QUOTE_PAD
+                page.include(PARAGRAPH)
                 page.mark(0.0, top, QUOTE_BAR_W, page.height - top, t.border_strong)
             }
             MdBlock.ListItem { marker, depth, spans } => {
                 let indent = (if depth > 1u64 { depth - 1u64 } else { 0u64 }).to_f32() * LIST_INDENT
                 // The marker has the first of the item's lines to itself.
-                let one_line = page.put(plain(marker, TYPE_BODY_PT, ui.FACE_SEMIBOLD, t.accent_amber), indent, std.f32.MAX, fonts, measure)
+                let one_line = page.put(plain_text(marker, TYPE_BODY_PT, ui.FACE_SEMIBOLD, t.accent_amber), indent, std.f32.MAX, fonts, measure)
+                let nested = "  ".repeat(if depth > 1u64 { depth - 1u64 } else { 0u64 })
+                let follows = i > 0u64 && blocks[i - 1u64] is .ListItem { .. }
+                page.include("${if follows { "\n" } else { PARAGRAPH }}$nested")
                 let left = indent + page.texts[page.texts.len() - 1u64].layout.row_width(0u64) + MARKER_GAP
                 let h = page.put(styled(spans, TYPE_BODY_PT, ui.FACE_REGULAR, t.text_primary), left, width - left, fonts, measure)
+                page.include("")
                 page.height += std.num.max<f32>(one_line, h)
             }
             MdBlock.Rule => {
@@ -300,22 +303,24 @@ priv fn markdown_page(source: str, width: f32, fonts: FontWidths, t: Theme, meas
                 let inner = width - 2.0 * CODE_PAD_X
                 page.height += CODE_PAD_Y
                 if lang != "" {
-                    page.height += page.put(plain(lang, TYPE_MONO_PT, ui.FACE_TABULAR_MONO, t.text_muted), CODE_PAD_X, inner, fonts, measure) + CODE_LANG_GAP
+                    page.height += page.put(plain_text(lang, TYPE_MONO_PT, ui.FACE_TABULAR_MONO, t.text_muted), CODE_PAD_X, inner, fonts, measure) + CODE_LANG_GAP
                 }
-                page.height += page.put(plain(body, TYPE_MD_CODE_PT, ui.FACE_TABULAR_MONO, t.text_primary), CODE_PAD_X, inner, fonts, measure) + CODE_PAD_Y
+                page.height += page.put(plain_text(body, TYPE_MD_CODE_PT, ui.FACE_TABULAR_MONO, t.text_primary), CODE_PAD_X, inner, fonts, measure) + CODE_PAD_Y
+                page.include(PARAGRAPH)
                 page.mark(0.0, top, width, page.height - top, t.bg_input)
             }
             MdBlock.Raw { text } => {
-                page.height += page.put(plain(text, TYPE_MONO_PT, ui.FACE_TABULAR_MONO, t.text_muted), 0.0, width, fonts, measure)
+                page.height += page.put(plain_text(text, TYPE_MONO_PT, ui.FACE_TABULAR_MONO, t.text_muted), 0.0, width, fonts, measure)
+                page.include(PARAGRAPH)
             }
             MdBlock.Table { headers, rows } => {
                 let top = page.height
-                page.put_cells(headers, width, 6.0, ui.FACE_SEMIBOLD, t.text_primary, fonts, measure)
+                page.put_cells(headers, PARAGRAPH, width, 6.0, ui.FACE_SEMIBOLD, t.text_primary, fonts, measure)
                 page.mark(0.0, top, width, page.height - top, t.bg_surface_raised)
                 page.mark(0.0, page.height, width, 1.0, t.border_subtle)
                 page.height += 1.0
                 for row in rows {
-                    page.put_cells(row, width, 5.0, ui.FACE_REGULAR, t.text_secondary, fonts, measure)
+                    page.put_cells(row, "\n", width, 5.0, ui.FACE_REGULAR, t.text_secondary, fonts, measure)
                     page.mark(0.0, page.height, width, 1.0, t.border_subtle)
                     page.height += 1.0
                 }
@@ -325,8 +330,8 @@ priv fn markdown_page(source: str, width: f32, fonts: FontWidths, t: Theme, meas
     page
 }
 
-/// Puts one row of a table below the page, with `pad` above and below it. Its columns are equally wide.
-priv fn TextPage.put_cells(mut p: TextPage, cells: [str], width: f32, pad: f32, face: u8, color: ui.Color, fonts: FontWidths, measure: |str, ui.Font| -> f32) {
+/// Puts one row of a table below the page, with `pad` above and below it and `between` before it. Its columns are equally wide.
+priv fn TextPage.put_cells(mut p: TextPage, cells: [str], between: str, width: f32, pad: f32, face: u8, color: ui.Color, fonts: FontWidths, measure: |str, ui.Font| -> f32) {
     if cells.len == 0u64 { return }
     let n = cells.len.to_f32()
     let cell_w = (width - 2.0 * CELL_PAD_X - (n - 1.0) * CELL_GAP) / n
@@ -334,7 +339,8 @@ priv fn TextPage.put_cells(mut p: TextPage, cells: [str], width: f32, pad: f32, 
     let tallest: f32 = 0.0
     for c in 0u64..cells.len {
         let left = CELL_PAD_X + c.to_f32() * (cell_w + CELL_GAP)
-        tallest = std.num.max<f32>(tallest, p.put(plain(cells[c], TYPE_UI_PT, face, color), left, cell_w, fonts, measure))
+        tallest = std.num.max<f32>(tallest, p.put(plain_text(cells[c], TYPE_UI_PT, face, color), left, cell_w, fonts, measure))
+        p.include(if c == 0u64 { between } else { "\t" })
     }
     p.height += tallest + pad
 }
@@ -346,5 +352,5 @@ priv fn TextPage.put_cells(mut p: TextPage, cells: [str], width: f32, pad: f32, 
 pub fn markdown_in<Msg>(mut v: ui.View<Msg>, key: str, source: str, max_width: f32, fonts: FontWidths, t: Theme) {
     let width = if std.f32.is_finite(max_width) && max_width > 0.0 { max_width } else { std.num.max<f32>(200.0, v.width() - 48.0) }
     let page = markdown_page(source, width, fonts, t) { part, font => v.measure_text(part, font) }
-    draw_page(mut v, key, page, .Fill, t)
+    draw_page(mut v, key, page, .None, t)
 }
