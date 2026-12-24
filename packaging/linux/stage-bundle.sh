@@ -69,18 +69,23 @@ done
 # 2. FFmpeg, and what only it needs. The other libraries that the programs link are part of every desktop
 # system, and talk to its compositor, sound server, fonts, certificates and GPU drivers: those must be the
 # system's own, and so must all that they need, or an older copy of ours would take its place in them too.
+# So must what the GPU drivers use, and the rest of GLib, whose libraries only work with each other.
 declare -A PATHS=() SYSTEM=()
 while read -r name path; do
   PATHS["${name}"]="${path}"
-done < <(ldd "${STAGE_DIR}"/bin/* | awk '$2 == "=>" && $3 != "not" {print $1, $3}')
+done < <(ldd "${STAGE_DIR}"/bin/* | awk '$1 ~ /^lib/ && $2 == "=>" && $3 != "not" {print $1, $3}')
 mapfile -t DIRECT < <(readelf -d "${STAGE_DIR}"/bin/* | sed -n 's/.*(NEEDED).*\[\(.*\)\]/\1/p' | sort -u)
-for name in "${DIRECT[@]}" libstdc++.so.6 libmvec.so.1 libX11.so.6 libdrm.so.2; do
-  case "${name}" in libav*.so.*|libsw*.so.*) continue ;; esac
-  [[ -n "${PATHS[${name}]:-}" ]] || continue
+is_direct() { printf '%s\n' "${DIRECT[@]}" | grep -qxF -- "$1"; }
+for name in "${!PATHS[@]}"; do
+  case "${name}" in
+    libav*.so.*|libsw*.so.*) continue ;;
+    libstdc++.so.*|libmvec.so.*|libdrm.so.*|libX*.so.*|libxcb*.so.*|libgio-2.0.so.*) ;;
+    *) is_direct "${name}" || continue ;;
+  esac
   SYSTEM["${name}"]=1
   while read -r needed; do
     SYSTEM["${needed}"]=1
-  done < <(ldd "${PATHS[${name}]}" | awk '$2 == "=>" {print $1}')
+  done < <(ldd "${PATHS[${name}]}" 2>/dev/null | awk '$2 == "=>" {print $1}')
 done
 for name in "${!PATHS[@]}"; do
   [[ -z "${SYSTEM[${name}]:-}" ]] || continue

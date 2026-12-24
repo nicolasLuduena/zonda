@@ -116,6 +116,17 @@ remove_managed_symlink() {
   fi
 }
 
+refresh_xdg() {
+  if command -v update-desktop-database >/dev/null 2>&1; then
+    update-desktop-database -q "${XDG_DATA_DIR}/applications" 2>/dev/null || true
+  fi
+  if command -v gtk-update-icon-cache >/dev/null 2>&1; then
+    gtk-update-icon-cache -q -t -f "${XDG_DATA_DIR}/icons/hicolor" 2>/dev/null || true
+  elif command -v gtk4-update-icon-cache >/dev/null 2>&1; then
+    gtk4-update-icon-cache -q -t -f "${XDG_DATA_DIR}/icons/hicolor" 2>/dev/null || true
+  fi
+}
+
 if [[ "${UNINSTALL}" -eq 1 ]]; then
   RECEIPT="${PREFIX}/install.json"
   if [[ ! -f "${RECEIPT}" ]]; then
@@ -140,6 +151,7 @@ if [[ "${UNINSTALL}" -eq 1 ]]; then
       rm -f "${icon}"
     fi
   done
+  refresh_xdg
   remove_managed_symlink "${LOCAL_BIN}/${PKG_NAME}" "${PREFIX}/bin/${PKG_NAME}"
   remove_managed_symlink "${LOCAL_BIN}/${CLI_NAME}" "${PREFIX}/bin/${CLI_NAME}"
 
@@ -338,14 +350,7 @@ EOF
     INSTALLED_ICONS_JSON="[$(IFS=,; echo "${icons_json_entries[*]}")]"
   fi
 
-  if command -v update-desktop-database >/dev/null 2>&1; then
-    update-desktop-database -q "${APPS_DIR}" 2>/dev/null || true
-  fi
-  if command -v gtk-update-icon-cache >/dev/null 2>&1; then
-    gtk-update-icon-cache -q -t -f "${XDG_DATA_DIR}/icons/hicolor" 2>/dev/null || true
-  elif command -v gtk4-update-icon-cache >/dev/null 2>&1; then
-    gtk4-update-icon-cache -q -t -f "${XDG_DATA_DIR}/icons/hicolor" 2>/dev/null || true
-  fi
+  refresh_xdg
 fi
 
 # Write rune-update's InstallReceipt (`schema: 1`), which `--uninstall` reads too.
