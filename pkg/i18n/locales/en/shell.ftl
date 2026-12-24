@@ -351,9 +351,9 @@ deliverables-err-unchanged-name = Deliverable { $id } already has that name.
 deliverables-err-protocol = Could not construct valid protocol transaction: { $reason }
 
 # Studio ACP Chat Pane (U5a)
-chat-agent-claude-code = Claude Code
-chat-agent-gemini-cli = Gemini CLI
-chat-agent-codex = Codex
+chat-agent-claude-code = Claude
+chat-agent-gemini-cli = Gemini
+chat-agent-codex = ChatGPT (Codex)
 chat-agent-opencode = OpenCode
 chat-agent-mock = Mock Agent
 chat-agent-label = Agent
@@ -378,11 +378,11 @@ chat-agent-install = Install
 chat-agent-install-tooltip = Download this agent into Zonda's folder
 chat-active-agent-badge = Agent: { $agent }
 chat-skills-label = Skills
-chat-threads-heading = THREADS
-chat-new-thread = + New Thread
-chat-new-thread-tooltip = Start a new thread
-chat-thread-untitled = Untitled Thread
-chat-empty-thread = Describe what you want to make or change.
+chat-threads-heading = Past conversations
+chat-new-thread = New
+chat-new-thread-tooltip = Start a new conversation
+chat-thread-untitled = New conversation
+chat-empty-thread = Say what you want changed. You can undo anything the AI does.
 chat-turn-you-label = You
 chat-turn-assistant-label = Assistant
 chat-turn-status-running = Working…
@@ -415,8 +415,8 @@ chat-cancel-tooltip = Stop the agent
 chat-action-failed = Chat request failed: { $reason }
 chat-turn-interrupted = Zonda stopped before this turn finished.
 chat-unreadable-notice = { $count ->
-    [one] 1 thread could not be loaded: { $names }. Its file was left as it is.
-   *[other] { $count } threads could not be loaded: { $names }. Their files were left as they are.
+    [one] 1 conversation could not be loaded: { $names }. Its file was left as it is.
+   *[other] { $count } conversations could not be loaded: { $names }. Their files were left as they are.
 }
 chat-permission-question = Allow { $agent } to do this?
 chat-permission-unnamed-action = Use a tool it did not describe.
@@ -428,7 +428,7 @@ chat-permission-reject-once = Deny
 chat-permission-reject-once-tooltip = Do not let the agent do this
 chat-permission-reject-always = Always deny
 chat-permission-reject-always-tooltip = Do not let the agent do this, and stop it asking again
-chat-permission-other-thread = An agent is waiting for your approval in another thread.
+chat-permission-other-thread = The AI is waiting for your answer in another conversation.
 chat-permission-review-button = Review request
 
 # Left Sidebar Hierarchical Layer Tree (U3b)
@@ -598,15 +598,15 @@ skills-panel-heading = Skills
 skills-reload-btn = Reload
 skills-reloading-btn = Reloading…
 skills-reload-tooltip = Reload skills from disk
-skills-scope-global = Global
-skills-scope-project = Project
+skills-scope-global = All projects
+skills-scope-project = This project
 skills-scope-global-tooltip = Save these switches for all projects
 skills-scope-project-tooltip = Save these switches for this project only
 skills-source-builtin = Built-in
 skills-source-global = Global
 skills-source-project = Project override
-skills-toggle-enabled = Enabled
-skills-toggle-disabled = Disabled
+skills-toggle-enabled = On
+skills-toggle-disabled = Off
 skills-toggle-pending = Saving…
 skills-toggle-disable-tooltip = Disable skill { $name }
 skills-toggle-enable-tooltip = Enable skill { $name }
@@ -679,7 +679,7 @@ history-open-button = Versions
 error-banner-dismiss = Dismiss
 
 # Issue #111 chat composer, attachments, media/copy-doc controls, and transcript find
-chat-attach-button = + Attach
+chat-attach-button = Attach
 chat-attach-tooltip = Attach files or project media
 chat-attach-browse = Browse files…
 chat-attach-project-media = Project Smart Media
@@ -690,7 +690,7 @@ chat-attach-chip-copy-doc = Copy Doc
 chat-attach-remove-tooltip = Remove attachment
 chat-attach-drop-hint = Drop files here to attach
 chat-model-label = Model
-chat-model-tooltip = Choose the model for this thread
+chat-model-tooltip = Choose the model for this conversation
 chat-effort-label = Effort
 chat-effort-tooltip = Choose how much thought the model spends
 chat-mode-label = Mode
@@ -1034,3 +1034,55 @@ palette-clip-later = Move later
 palette-clip-remove = Remove and close the gap
 cmd-look-light = Switch to the light look
 cmd-look-dark = Switch to the dark look
+
+# Chat (redesign R1)
+chat-list-tooltip = Past conversations
+chat-list-search = Search conversations
+chat-list-none = No conversation has these words in its name.
+chat-list-empty = No conversations yet.
+chat-list-more = { $count ->
+    [one] 1 more. Search to find it.
+   *[other] { $count } more. Search to find them.
+}
+chat-list-requests = { $count ->
+    [one] 1 request
+   *[other] { $count } requests
+}
+chat-list-nothing-sent = Nothing sent yet
+chat-list-waits = Waiting for your answer
+chat-rename = Rename
+chat-rename-tooltip = Rename this conversation (F2)
+chat-rename-hint = Automatic name
+chat-rename-failed = Could not rename the conversation: { $reason }
+cmd-chat-rename = Rename this conversation
+chat-when-now = Just now
+chat-when-minutes = { $count } min ago
+chat-when-hours = { $count } h ago
+chat-when-yesterday = Yesterday
+chat-when-days = { $count } days ago
+chat-when-date = { $day } { $month ->
+    [jan] Jan
+    [feb] Feb
+    [mar] Mar
+    [apr] Apr
+    [may] May
+    [jun] Jun
+    [jul] Jul
+    [aug] Aug
+    [sep] Sep
+    [oct] Oct
+    [nov] Nov
+   *[dec] Dec
+}
+chat-sending = Sending…
+chat-steps-failed = { $count } failed
+chat-steps-show = Show what the AI did
+chat-steps-hide = Hide what the AI did
+chat-turn-before = Before
+chat-turn-before-tooltip = Go back to how it was before this request
+chat-turn-after = After
+chat-turn-after-tooltip = Go back to how it was after this request
+chat-turn-after-now = This is how it is now
+chat-ai-tooltip = Change the AI, its model or its effort
+chat-skill-drop = Take this skill out of the message
+skills-pick-tooltip = Use it in your next message

@@ -10,6 +10,9 @@ priv struct TurnSeqKey {
     turn_id: str
 }
 
+/// What was sent and isn't known to have arrived. `thread_id` is empty for a chat that starts with it.
+pub struct SendingMessage { pub thread_id: str, pub prompt: str, pub attachments: Vec<str> = [] }
+
 /// Pure UI state machine for the ACP Chat Pane.
 pub struct ChatPaneState {
     priv selected_profile_val: zonda.chats.AgentProfileKind = .ClaudeCode
@@ -44,6 +47,8 @@ pub struct ChatPaneState {
     /// Whether a file drag is currently hovering the composer drop target.
     pub drop_hovered_val: bool = false
     priv fallback_permission_policy: zonda.acp.FallbackPermissionPolicy = .Ask
+    /// A message on its way to the daemon, which shows below the conversation until it is there.
+    priv sending: Option<SendingMessage> = .None
     /// Questions agents are waiting on, oldest first.
     priv pending_permissions: Vec<ChatPermissionPrompt> = []
     priv id_counter: u64 = 0
@@ -520,6 +525,10 @@ pub fn ChatPaneState.set_threads(mut s: ChatPaneState, move threads: Vec<zonda.c
         for summary in threads {
             if summary.id == active.id {
                 s.active_thread_origin_profile = .Some(summary.profile)
+                let updated = active.clone()
+                updated.title = summary.title.clone()
+                updated.title_source = summary.title_source
+                s.active_thread_val = .Some(move updated)
                 break
             }
         }
@@ -547,14 +556,7 @@ fn ChatPaneState.set_listing(mut s: ChatPaneState, move listing: ChatListing) {
 
 /// Lists a thread the daemon just returned, for when the list itself could not be refreshed.
 fn ChatPaneState.list_thread(mut s: ChatPaneState, thread: zonda.chats.ChatThread) {
-    let summary = zonda.chats.ChatThreadSummary {
-        id: thread.id.clone(),
-        profile: thread.profile,
-        title: thread.title.clone(),
-        turn_count: thread.turns.len(),
-        created_at: thread.created_at.clone(),
-        updated_at: thread.updated_at.clone(),
-    }
+    let summary = thread.summary()
     let updated = for i in 0..s.threads_val.len() {
         if s.threads_val[i].id == thread.id {
             s.threads_val[i] = summary.clone()
@@ -568,6 +570,30 @@ fn ChatPaneState.list_thread(mut s: ChatPaneState, thread: zonda.chats.ChatThrea
             next.push(existing.clone())
         }
         s.threads_val = move next
+    }
+    s.bump_revision()
+}
+
+/// What the chat `thread_id` is called, if it has a name.
+fn ChatPaneState.title_of(s: ChatPaneState, thread_id: str) -> Option<str> {
+    if s.active_thread_val is .Some(open) && open.id == thread_id { return open.title.clone() }
+    for one in s.threads_val { if one.id == thread_id { return one.title.clone() } }
+    .None
+}
+
+/// Calls the chat `thread_id` this from now on, wherever it is shown.
+fn ChatPaneState.set_title(mut s: ChatPaneState, thread_id: str, title: Option<str>, source: Option<zonda.chats.ChatTitleSource>) {
+    for i in 0..s.threads_val.len() {
+        if s.threads_val[i].id == thread_id {
+            s.threads_val[i].title = title.clone()
+            s.threads_val[i].title_source = source
+        }
+    }
+    if s.active_thread_val is .Some(open) && open.id == thread_id {
+        let updated = open.clone()
+        updated.title = title.clone()
+        updated.title_source = source
+        s.active_thread_val = .Some(move updated)
     }
     s.bump_revision()
 }
@@ -698,6 +724,7 @@ fn ChatPaneState.reset_for_project(mut s: ChatPaneState) {
     s.step_keys_val.clear()
     s.last_sequences = Map.new()
     s.pending_permissions.clear()
+    s.sending = .None
     s.staged_attachments_val.clear()
     s.drop_hovered_val = false
     s.fallback_permission_policy = .Ask
@@ -804,6 +831,7 @@ fn ChatPaneState.refresh_active_thread(
         let updated = active.clone()
         updated.turns = thread.turns.clone()
         updated.title = thread.title.clone()
+        updated.title_source = thread.title_source
         updated.updated_at = thread.updated_at.clone()
         s.active_thread_val = .Some(move updated)
     }
@@ -880,6 +908,23 @@ fn ChatPaneState.take_refresh_request(mut s: ChatPaneState) -> bool {
     let was = s.needs_refresh
     s.needs_refresh = false
     was
+}
+
+fn ChatPaneState.set_sending(mut s: ChatPaneState, message: Option<SendingMessage>) {
+    if s.sending is .None && message is .None { return }
+    s.sending = message.clone()
+    s.bump_revision()
+}
+
+/// The message on its way, if it belongs to the chat on screen.
+fn ChatPaneState.sending_here(s: ChatPaneState) -> Option<SendingMessage> {
+    let .Some(message) = s.sending else { return .None }
+    // News of the turn can come before the answer to the request that began it.
+    if s.active_thread_val is .Some(open) && open.turns.len() > 0 && open.turns[open.turns.len() - 1].status == .Running && open.turns[open.turns.len() - 1].prompt == message.prompt { return .None }
+    match s.active_thread_val {
+        .Some(open) => if open.id == message.thread_id { .Some(message.clone()) } else { .None }
+        .None => if message.thread_id == "" || s.preferred_thread_id_val == .Some(message.thread_id.clone()) { .Some(message.clone()) } else { .None }
+    }
 }
 
 priv fn pane_is_turn_running(s: ChatPaneState) -> bool {

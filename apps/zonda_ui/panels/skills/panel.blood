@@ -21,6 +21,8 @@ pub enum Msg {
     SetScope(SkillToggleScope)
     Reload
     Toggle(str)
+    /// Puts this skill into the next message.
+    Pick { id: str, name: str }
     /// Somebody selects or copies some of a banner.
     Text(kit.TextAct)
     Nothing
@@ -28,8 +30,9 @@ pub enum Msg {
 
 fn text_msg(move act: kit.TextAct) -> Msg { .Text(move act) }
 
-pub fn on(mut s: State, msg: Msg, desk: zonda_ui.Desk, mut out: zonda_ui.Out, mut _cmds: ui.Cmds<zonda_ui.Msg>) {
+pub fn on(mut s: State, msg: Msg, desk: zonda_ui.Desk, mut out: zonda_ui.Out, mut cmds: ui.Cmds<zonda_ui.Msg>) {
     match msg {
+        .Pick { id, name } => cmds.send(zonda_ui.from_chat(.PickSkill(zonda_ui.panels.chat.PickedSkill { id: id.clone(), name: name.clone() })))
         .Text(act) => out.answer_text(act)
         .SetScope(scope) => s.model.set_toggle_scope(scope, desk.mirror is .Some(_))
         .Reload => trigger_reload(mut s, desk, mut out)
@@ -371,7 +374,9 @@ pub fn view(mut v: ui.View<Msg>, s: State, desk: zonda_ui.Desk) {
         probe.name(mut v, "skills-panel")
         probe.note(mut v, .Label, heading_label)
 
-        toolbar_row(mut v, s, desk, has_project, is_connected, reloading)
+        v.row("skills-title", ui.Box { w: .Fill, h: .Hug, align: .Center, justify: .SpaceBetween }) { mut v =>
+            v.text("words", desk.say("skills-open-tooltip"), v.style(ui.Style { font: kit.font_ui_medium(), color: .Some(t.text_primary) }))
+        }
 
         let room = std.num.max(zonda_ui.skills_popover_width(mut v, desk) - 24.0, 80.0)
         if s.model.error_message is .Some(err_msg) {
@@ -393,10 +398,13 @@ pub fn view(mut v: ui.View<Msg>, s: State, desk: zonda_ui.Desk) {
                 let look = v.style(ui.Style { font: kit.sans(12.0, ui.FACE_REGULAR), color: .Some(t.text_muted) })
                 v.text_box("text", desk.say("skills-empty"), .Fill, .Hug, look)
             }
+            toolbar_row(mut v, s, desk, has_project, is_connected, reloading)
             return
         }
 
         skills_list(mut v, s, desk, active_locale, is_connected, reloading)
+        zonda_ui.hairline(mut v, "line", t)
+        toolbar_row(mut v, s, desk, has_project, is_connected, reloading)
     }
 }
 
@@ -528,29 +536,31 @@ priv fn skill_row(
     let source_key = skill_source_badge_element_key(seg)
     let toggle_key = skill_toggle_element_key(seg)
 
-    v.row(item_key, ui.Box { w: .Fill, h: .Hug, min_h: 38.75, gap: 8.0, align: .Center, justify: .SpaceBetween, style: v.style(ui.Style { pad: ui.Insets.xy(8.0, 4.0) }) }) { mut v =>
+    v.row(item_key, ui.Box { w: .Fill, h: .Hug, min_h: 38.75, gap: 8.0, align: .Center, justify: .SpaceBetween, style: v.style(ui.Style { pad: ui.Insets { right: 4.0 } }) }) { mut v =>
         probe.name(mut v, item_key)
         probe.note(mut v, .Role, "listitem")
         probe.note(mut v, .Label, display_name)
 
-        v.col("title-block", ui.Box { w: .Fill, h: .Hug, gap: 2.0 }) { mut v =>
-            v.row("skill-title-row-$seg", ui.Box { w: .Fill, h: .Hug, gap: 6.0, align: .Center, justify: .SpaceBetween }) { mut v =>
-                probe.name(mut v, "skill-title-row-$seg")
-                let name_font = kit.sans(13.0, ui.FACE_MEDIUM)
-                let shown_name = zonda_ui.cut(mut v, display_name, name_font, title_room)
-                let name_look = v.style(ui.Style { font: name_font, color: .Some(if skill.enabled { t.text_primary } else { t.text_muted }) })
-                v.text_box("skill-name-$seg", shown_name, .Fill, .Hug, name_look)
-                probe.name(mut v, "skill-name-$seg")
-                if shown_name != display_name { probe.note(mut v, .Label, display_name) }
+        // Pressing its name puts it into the message. The switch says whether the AI may use it by itself.
+        let look = zonda_ui.pressable(ui.Color.clear(), t.bg_surface_hover, t, ui.Insets.xy(6.0, 4.0))
+        v.col("skill-pick-$seg", ui.Box { w: .Fill, h: .Hug, gap: 1.0, style: v.style(look) }) { mut v =>
+            v.on_click(Msg.Pick { id: skill.id.clone(), name: display_name.clone() })
+            probe.name(mut v, "skill-pick-$seg")
+            probe.note(mut v, .Role, "button")
+            probe.note(mut v, .Label, display_name)
+            probe.note(mut v, .Help, desk.say("skills-pick-tooltip"))
+            let name_font = kit.font_ui_medium()
+            zonda_ui.line(mut v, "skill-name-$seg", display_name, name_font, t.text_primary, title_room)
+            probe.name(mut v, "skill-name-$seg")
+            if skill.localized_description(active_locale) is .Some(said) {
+                v.text_box("skill-about-$seg", said, .Fill, .Hug, v.style(ui.Style { font: kit.font_small(), color: .Some(t.text_secondary) }))
+                probe.name(mut v, "skill-about-$seg")
             }
-            v.row("skill-meta-row-$seg", ui.Box { w: .Fill, h: .Hug, align: .Center }) { mut v =>
-                probe.name(mut v, "skill-meta-row-$seg")
-                v.rect("skill-toggle-dot-$seg", ui.Box { w: .Fixed { pt: 0.0 }, h: .Fixed { pt: 0.0 } })
-                probe.name(mut v, "skill-toggle-dot-$seg")
-                v.decorative()
+            // Where it comes from matters only when it didn't come with Zonda.
+            if skill.source != .Builtin {
                 v.row(source_key, ui.Box { w: .Hug, h: .Hug, align: .Center }) { mut v =>
                     probe.name(mut v, source_key)
-                    zonda_ui.line(mut v, "text", provenance_label, kit.sans(12.0, ui.FACE_REGULAR), t.text_muted, title_room)
+                    zonda_ui.line(mut v, "text", provenance_label, kit.font_small(), t.text_muted, title_room)
                 }
             }
         }

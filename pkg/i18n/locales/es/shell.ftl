@@ -351,9 +351,9 @@ deliverables-err-unchanged-name = El entregable { $id } ya tiene ese nombre.
 deliverables-err-protocol = No se pudo construir una transacción de protocolo válida: { $reason }
 
 # Panel de Chat ACP del Estudio (U5a)
-chat-agent-claude-code = Claude Code
-chat-agent-gemini-cli = Gemini CLI
-chat-agent-codex = Codex
+chat-agent-claude-code = Claude
+chat-agent-gemini-cli = Gemini
+chat-agent-codex = ChatGPT (Codex)
 chat-agent-opencode = OpenCode
 chat-agent-mock = Agente simulado
 chat-agent-label = Agente
@@ -378,11 +378,11 @@ chat-agent-install = Instalar
 chat-agent-install-tooltip = Descargar este agente en la carpeta de Zonda
 chat-active-agent-badge = Agente: { $agent }
 chat-skills-label = Habilidades
-chat-threads-heading = HILOS
-chat-new-thread = + Nuevo hilo
-chat-new-thread-tooltip = Iniciar un hilo nuevo
-chat-thread-untitled = Hilo sin título
-chat-empty-thread = Describe lo que quieres crear o cambiar.
+chat-threads-heading = Conversaciones anteriores
+chat-new-thread = Nueva
+chat-new-thread-tooltip = Empezar una conversación nueva
+chat-thread-untitled = Conversación nueva
+chat-empty-thread = Di qué quieres cambiar. Puedes deshacer todo lo que haga la IA.
 chat-turn-you-label = Tú
 chat-turn-assistant-label = Asistente
 chat-turn-status-running = Trabajando…
@@ -415,8 +415,8 @@ chat-cancel-tooltip = Detener al agente
 chat-action-failed = Error en el chat: { $reason }
 chat-turn-interrupted = Zonda se detuvo antes de que terminara este turno.
 chat-unreadable-notice = { $count ->
-    [one] No se pudo cargar 1 hilo: { $names }. Su archivo no se modificó.
-   *[other] No se pudieron cargar { $count } hilos: { $names }. Sus archivos no se modificaron.
+    [one] No se pudo cargar 1 conversación: { $names }. Su archivo no se modificó.
+   *[other] No se pudieron cargar { $count } conversaciones: { $names }. Sus archivos no se modificaron.
 }
 chat-permission-question = ¿Permitir que { $agent } haga esto?
 chat-permission-unnamed-action = Usar una herramienta que no describió.
@@ -428,7 +428,7 @@ chat-permission-reject-once = Denegar
 chat-permission-reject-once-tooltip = No deja que el agente lo haga
 chat-permission-reject-always = Denegar siempre
 chat-permission-reject-always-tooltip = No deja que el agente lo haga ni que vuelva a pedirlo
-chat-permission-other-thread = Un agente espera tu aprobación en otro hilo.
+chat-permission-other-thread = La IA espera tu respuesta en otra conversación.
 chat-permission-review-button = Revisar solicitud
 
 # Árbol jerárquico de capas en la barra lateral izquierda (U3b)
@@ -598,15 +598,15 @@ skills-panel-heading = Habilidades
 skills-reload-btn = Recargar
 skills-reloading-btn = Recargando…
 skills-reload-tooltip = Recargar habilidades desde el disco
-skills-scope-global = Global
-skills-scope-project = Proyecto
+skills-scope-global = Todos los proyectos
+skills-scope-project = Este proyecto
 skills-scope-global-tooltip = Guardar estos ajustes para todos los proyectos
 skills-scope-project-tooltip = Guardar estos ajustes solo para este proyecto
 skills-source-builtin = Integrada
 skills-source-global = Global
 skills-source-project = Override de proyecto
-skills-toggle-enabled = Activa
-skills-toggle-disabled = Inactiva
+skills-toggle-enabled = Activada
+skills-toggle-disabled = Desactivada
 skills-toggle-pending = Guardando…
 skills-toggle-disable-tooltip = Desactivar habilidad { $name }
 skills-toggle-enable-tooltip = Activar habilidad { $name }
@@ -679,7 +679,7 @@ history-open-button = Versiones
 error-banner-dismiss = Descartar
 
 # Issue #111 controles del compositor de chat, adjuntos, medios/copia de documentos y búsqueda en transcripción
-chat-attach-button = + Adjuntar
+chat-attach-button = Adjuntar
 chat-attach-tooltip = Adjuntar archivos o medios del proyecto
 chat-attach-browse = Examinar archivos…
 chat-attach-project-media = Medios inteligentes del proyecto
@@ -690,7 +690,7 @@ chat-attach-chip-copy-doc = Documento de texto
 chat-attach-remove-tooltip = Quitar adjunto
 chat-attach-drop-hint = Suelta archivos aquí para adjuntar
 chat-model-label = Modelo
-chat-model-tooltip = Elige el modelo para este hilo
+chat-model-tooltip = Elegir el modelo de esta conversación
 chat-effort-label = Esfuerzo
 chat-effort-tooltip = Elige cuánto razonamiento dedica el modelo
 chat-mode-label = Modo
@@ -1034,3 +1034,58 @@ palette-clip-later = Mover después
 palette-clip-remove = Quitar y cerrar el hueco
 cmd-look-light = Cambiar al aspecto claro
 cmd-look-dark = Cambiar al aspecto oscuro
+
+# Chat (redesign R1)
+chat-list-tooltip = Conversaciones anteriores
+chat-list-search = Buscar conversaciones
+chat-list-none = Ninguna conversación tiene esas palabras en su nombre.
+chat-list-empty = Todavía no hay conversaciones.
+chat-list-more = { $count ->
+    [one] 1 más. Búscala para encontrarla.
+   *[other] { $count } más. Búscalas para encontrarlas.
+}
+chat-list-requests = { $count ->
+    [one] 1 pedido
+   *[other] { $count } pedidos
+}
+chat-list-nothing-sent = Todavía sin pedidos
+chat-list-waits = Espera tu respuesta
+chat-rename = Renombrar
+chat-rename-tooltip = Renombrar esta conversación (F2)
+chat-rename-hint = Nombre automático
+chat-rename-failed = No se pudo renombrar la conversación: { $reason }
+cmd-chat-rename = Renombrar esta conversación
+chat-when-now = Recién
+chat-when-minutes = hace { $count } min
+chat-when-hours = hace { $count } h
+chat-when-yesterday = Ayer
+chat-when-days = hace { $count } días
+chat-when-date = { $day } { $month ->
+    [jan] ene
+    [feb] feb
+    [mar] mar
+    [apr] abr
+    [may] may
+    [jun] jun
+    [jul] jul
+    [aug] ago
+    [sep] sep
+    [oct] oct
+    [nov] nov
+   *[dec] dic
+}
+chat-sending = Enviando…
+chat-steps-failed = { $count ->
+    [one] 1 falló
+   *[other] { $count } fallaron
+}
+chat-steps-show = Mostrar lo que hizo la IA
+chat-steps-hide = Ocultar lo que hizo la IA
+chat-turn-before = Antes
+chat-turn-before-tooltip = Volver a como estaba antes de este pedido
+chat-turn-after = Después
+chat-turn-after-tooltip = Volver a como quedó después de este pedido
+chat-turn-after-now = Así está ahora
+chat-ai-tooltip = Cambiar la IA, su modelo o su esfuerzo
+chat-skill-drop = Quitar esta habilidad del mensaje
+skills-pick-tooltip = Usarla en tu próximo mensaje

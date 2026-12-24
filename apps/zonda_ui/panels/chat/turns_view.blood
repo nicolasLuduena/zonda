@@ -298,33 +298,38 @@ fn long_thread_h(mut v: ui.View<Msg>) -> f32 { std.num.max<f32>(240.0, v.height(
 
 fn is_long_thread(thread: zonda.chats.ChatThread) -> bool { thread.turns.len() > VIRTUALIZE_TURN_THRESHOLD }
 
+/// What opens the steps that stand together as the `n`th of this turn, in `ChatPaneState.expanded_steps`.
+fn step_block_key(turn_id: str, n: u64) -> str { "steps:$turn_id:$n" }
+
+/// How high a message on its way is, about.
+priv const SENDING_H: f32 = 72.0
+
 priv fn estimate_turn_height(
     turn: zonda.chats.ChatTurn,
     pane: ChatPaneState,
     has_expanded: bool,
     turn_step_keys: [StepRenderKeys],
 ) -> f32 {
-    let h: f32 = 84.0
-    let prompt_lines = 1u64 + turn.prompt.len() / 52u64
+    let h: f32 = 52.0
+    let prompt_lines = 1u64 + turn.prompt.len() / 46u64
     h += prompt_lines.to_f32() * 18.0
     let reply_lines = if turn.assistant_text.is_empty() { 0u64 } else { 1u64 + turn.assistant_text.len() / 52u64 }
     h += reply_lines.to_f32() * 18.0
-    if has_expanded {
-        for si in 0u64..turn.steps.len() {
-            h += STEP_ROW_H + 4.0
-            let ex_key = if si < turn_step_keys.len {
-                turn_step_keys[si].expand_key
-            } else {
-                turn.steps[si].tool_call_id
-            }
-            if pane_is_step_expanded(pane, ex_key) {
-                h += 92.0
-            }
+    // Steps with no text between them are one row until it is opened.
+    let block: u64 = 0u64
+    let is_open = false
+    for si in 0u64..turn.steps.len() {
+        if si == 0u64 || turn.steps[si].text_offset != turn.steps[si - 1u64].text_offset {
+            h += STEP_ROW_H + 8.0
+            is_open = has_expanded && pane_is_step_expanded(pane, step_block_key(turn.turn_id, block))
+            block += 1u64
         }
-    } else {
-        h += turn.steps.len().to_f32() * (STEP_ROW_H + 4.0)
+        if !is_open { continue }
+        h += STEP_ROW_H
+        let ex_key = if si < turn_step_keys.len { turn_step_keys[si].expand_key } else { turn.steps[si].tool_call_id }
+        if pane_is_step_expanded(pane, ex_key) { h += 92.0 }
     }
-    if should_show_turn_receipt(turn) { h += 56.0 }
+    if should_show_turn_receipt(turn) { h += 50.0 }
     h + 14.0
 }
 
@@ -336,6 +341,7 @@ priv fn total_estimated_turns_height(turns: [zonda.chats.ChatTurn], pane: ChatPa
         let tk: [StepRenderKeys] = if i < all_keys.len { all_keys[i].view_of() } else { [] }
         total += estimate_turn_height(turns[i], pane, has_expanded, tk)
     }
+    if pane.sending_here() is .Some(_) { total += SENDING_H }
     total
 }
 
@@ -429,14 +435,14 @@ pub fn view_messages(mut v: ui.View<Msg>, s: State, desk: zonda_ui.Desk, avail_w
     let .Some(thread) = s.pane.active_thread_val else {
         v.col("chat-thread-messages", ui.Box { w: .Fill, h: .Hug, gap: 14.0 }) { mut v =>
             probe.name(mut v, "chat-thread-messages")
-            view_empty_thread_card(mut v, desk)
+            if s.pane.sending_here() is .Some(message) { view_sending(mut v, message, desk, avail_w) } else { view_empty_thread_card(mut v, desk) }
         }
         return
     }
     if thread.turns.is_empty() {
         v.col("chat-thread-messages", ui.Box { w: .Fill, h: .Hug, gap: 14.0 }) { mut v =>
             probe.name(mut v, "chat-thread-messages")
-            view_empty_thread_card(mut v, desk)
+            if s.pane.sending_here() is .Some(message) { view_sending(mut v, message, desk, avail_w) } else { view_empty_thread_card(mut v, desk) }
         }
         return
     }
@@ -445,6 +451,7 @@ pub fn view_messages(mut v: ui.View<Msg>, s: State, desk: zonda_ui.Desk, avail_w
     if is_long_thread(thread) {
         let view_h = long_thread_h(mut v)
         let at = compute_virtual_turn_window(thread.turns.view_of(), s.pane, s.turn_scroll_y, view_h, 220.0)
+        let sending = s.pane.sending_here()
         v.list("chat-thread-messages", ui.Box { w: .Fill, h: .Fixed { pt: view_h } }, at) { mut v =>
             probe.name(mut v, "chat-thread-messages")
             for turn_idx in at.first..at.end {
@@ -456,6 +463,11 @@ pub fn view_messages(mut v: ui.View<Msg>, s: State, desk: zonda_ui.Desk, avail_w
                 }
                 v.col("vturn-${turn_idx}", ui.Box { w: .Fill, h: .Hug, style: v.style(ui.Style { pad: ui.Insets { bottom: 14.0 } }) }) { mut v =>
                     view_turn(mut v, s, desk, thread.id, turn_idx, turn, turn_step_keys, avail_w)
+                    // It belongs to the last row, for it isn't one of the turns yet.
+                    if sending is .Some(message) && turn_idx + 1u64 == thread.turns.len() {
+                        v.spacer("gap", .Fill, .Fixed { pt: 14.0 })
+                        view_sending(mut v, message, desk, avail_w)
+                    }
                 }
             }
         }
@@ -482,6 +494,44 @@ pub fn view_messages(mut v: ui.View<Msg>, s: State, desk: zonda_ui.Desk, avail_w
             }
             view_turn(mut v, s, desk, thread.id, turn_idx, turn, turn_step_keys, avail_w)
         }
+        if s.pane.sending_here() is .Some(message) { view_sending(mut v, message, desk, avail_w) }
+    }
+}
+
+/// The box around something the person asked, at the right and no wider than its words.
+@inline
+priv fn asked_box(mut v: ui.View<Msg>, key: str, text: str, avail_w: f32, desk: zonda_ui.Desk, body: |mut ui.View<Msg>, f32| -> ()) {
+    let t = desk.theme
+    let most = std.f32.floor(avail_w * 0.88) - 24.0
+    let longest: f32 = 48.0
+    for line in text.split("\n") {
+        // A long line fills the box whatever its exact width.
+        longest = std.num.max<f32>(longest, if line.len() > 400u64 { most } else { std.f32.ceil(v.measure_text(line, kit.font_body())) + 2.0 })
+    }
+    let words_w = std.num.min<f32>(longest, most)
+    let look = v.style(ui.Style { bg: .Some(t.bg_surface_raised), radius: 14.0, clip_children: true, pad: ui.Insets.xy(12.0, 8.0) })
+    v.col(key, ui.Box { w: .Fixed { pt: words_w + 24.0 }, h: .Hug, gap: 2.0, style: look }) { mut v =>
+        probe.name(mut v, key)
+        body(mut v, words_w)
+    }
+}
+
+/// What was just sent, until the daemon has it.
+priv fn view_sending(mut v: ui.View<Msg>, message: SendingMessage, desk: zonda_ui.Desk, avail_w: f32) {
+    let t = desk.theme
+    let small = v.style(ui.Style { font: kit.font_small(), color: .Some(t.text_muted) })
+    v.col("chat-sending", ui.Box { w: .Fill, h: .Hug, align: .End, gap: 4.0 }) { mut v =>
+        probe.name(mut v, "chat-sending")
+        let words = if message.prompt == "" { std.text.join(message.attachments, " · ") } else { message.prompt.clone() }
+        asked_box(mut v, "chat-sending-prompt", words, avail_w, desk) { mut v, w =>
+            let look = v.style(ui.Style { font: kit.font_body(), color: .Some(t.text_secondary) })
+            v.text_box("words", words, .Fixed { pt: w }, .Hug, look)
+            if message.prompt != "" && !message.attachments.is_empty() {
+                v.text_box("files", single_line(std.text.join(message.attachments, " · ")), .Fixed { pt: w }, .Hug, small)
+            }
+        }
+        zonda_ui.unbroken(mut v, "chat-sending-label", desk.say("chat-sending"), kit.font_small(), small)
+        probe.name(mut v, "chat-sending-label")
     }
 }
 
@@ -493,29 +543,26 @@ pub fn view_empty_thread_card(mut v: ui.View<Msg>, desk: zonda_ui.Desk) {
     probe.name(mut v, "chat-thread-empty")
 }
 
-priv fn view_reply_header(
-    mut v: ui.View<Msg>,
-    turn_idx: u64,
-    assistant_label: str,
-    status_key_str: str,
-    status_label: str,
-    status_fg: ui.Color,
-    t: kit.Theme,
-) {
-    v.row("chat-turn-reply-header-${turn_idx}", ui.Box { w: .Fill, h: .Hug, align: .Center, gap: 8.0 }) { mut v =>
-        probe.name(mut v, "chat-turn-reply-header-${turn_idx}")
-        let asst_font = kit.sans(12.0, ui.FACE_SEMIBOLD)
-        let asst_st = v.style(ui.Style { font: asst_font, color: .Some(t.text_muted) })
-        zonda_ui.unbroken(mut v, "speaker", assistant_label, asst_font, asst_st)
-
-        let st_key = "chat-turn-status-${status_key_str}-${turn_idx}"
-        v.row(st_key, ui.Box { w: .Hug, h: .Hug, align: .Center }) { mut v =>
-            probe.name(mut v, st_key)
-            let status_font = kit.sans(12.0, ui.FACE_MEDIUM)
-            let st_look = v.style(ui.Style { font: status_font, color: .Some(status_fg) })
-            zonda_ui.unbroken(mut v, "label", status_label, status_font, st_look)
-        }
+/// How an answer stands, over its first words. One that simply ended says nothing: its words do.
+priv fn view_reply_status(mut v: ui.View<Msg>, turn_idx: u64, turn: zonda.chats.ChatTurn, desk: zonda_ui.Desk) {
+    let t = desk.theme
+    let (status_ftl, color): (str, ui.Color) = match (turn.status, turn.stop_reason) {
+        (.Completed, .Some(.MaxTokens)) => ("chat-turn-status-max-tokens", t.text_secondary),
+        (.Completed, .Some(.Refusal)) => ("chat-turn-status-refusal", t.text_secondary),
+        _ => (turn_status_label_key(turn.status), turn_status_color(turn.status, t)),
     }
+    let key = "chat-turn-status-${turn_status_as_key_str(turn.status)}-${turn_idx}"
+    v.row(key, ui.Box { w: .Fill, h: .Hug, align: .Center }) { mut v =>
+        probe.name(mut v, key)
+        let font = kit.sans(12.0, ui.FACE_MEDIUM)
+        zonda_ui.unbroken(mut v, "label", desk.say(status_ftl), font, v.style(ui.Style { font, color: .Some(color) }))
+    }
+}
+
+/// Whether there is more to say about the answer than its words do.
+priv fn has_status(turn: zonda.chats.ChatTurn) -> bool {
+    let is_plain_end = turn.status == .Completed && !(turn.stop_reason is .Some(.MaxTokens) | .Some(.Refusal))
+    !is_plain_end || zonda.doc.is_blank(turn.assistant_text) && turn.steps.is_empty()
 }
 
 priv fn view_turn_error(mut v: ui.View<Msg>, s: State, turn_idx: u64, raw_err: str, desk: zonda_ui.Desk, avail_w: f32) {
@@ -544,30 +591,22 @@ pub fn view_turn(
     avail_w: f32,
 ) {
     let t = desk.theme
-    let you_label = desk.say("chat-turn-you-label")
-    let assistant_label = desk.say("chat-turn-assistant-label")
-    let (status_ftl, status_fg): (str, ui.Color) = match (turn.status, turn.stop_reason) {
-        (.Completed, .Some(.MaxTokens)) => ("chat-turn-status-max-tokens", t.text_secondary),
-        (.Completed, .Some(.Refusal)) => ("chat-turn-status-refusal", t.text_secondary),
-        _ => (turn_status_label_key(turn.status), turn_status_color(turn.status, t)),
-    }
-    let status_label = desk.say(status_ftl)
-    let status_key_str = turn_status_as_key_str(turn.status)
-
     v.col("chat-turn-${turn_idx}", ui.Box { w: .Fill, h: .Hug, gap: 8.0 }) { mut v =>
         probe.name(mut v, "chat-turn-${turn_idx}")
 
-        v.row("chat-turn-header-${turn_idx}", ui.Box { w: .Fill, h: .Hug }) { mut v =>
+        v.row("chat-turn-header-${turn_idx}", ui.Box { w: .Fill, h: .Hug, align: .Center, justify: .End, gap: 8.0 }) { mut v =>
             probe.name(mut v, "chat-turn-header-${turn_idx}")
-            v.col(
-                "chat-turn-prompt-${turn_idx}",
-                ui.Box { w: .Fill, h: .Hug, gap: 2.0, style: v.style(ui.Style { clip_children: true }) },
-            ) { mut v =>
-                probe.name(mut v, "chat-turn-prompt-${turn_idx}")
-                let you_st = v.style(ui.Style { font: kit.sans(12.0, ui.FACE_SEMIBOLD), color: .Some(t.text_muted) })
-                v.text("you", you_label, you_st)
+            let when = when_words(desk, turn.started_at, s.now_s)
+            // Beside what is said, where it fits.
+            if when != "" && v.measure_text(when, kit.font_small()) + 8.0 <= avail_w * 0.12 + std.num.max<f32>(0.0, avail_w * 0.88 - 24.0 - v.measure_text(turn.prompt, kit.font_body())) {
+                let look = v.style(ui.Style { font: kit.font_small(), color: .Some(t.text_muted) })
+                zonda_ui.unbroken(mut v, "chat-turn-when-${turn_idx}", when, kit.font_small(), look)
+                probe.name(mut v, "chat-turn-when-${turn_idx}")
+            }
+            asked_box(mut v, "chat-turn-prompt-${turn_idx}", if turn.prompt == "" { "        " } else { turn.prompt }, avail_w, desk) { mut v, words_w =>
+                probe.note(mut v, .Label, desk.say("chat-turn-you-label"))
                 let prompt_key = "chat-turn-prompt-text-${turn_idx}"
-                kit.selectable_text(mut v, prompt_key, turn.prompt, kit.font_body(), t.text_primary, turn_spot(mut v, s, prompt_key, avail_w), desk.text, t, text_msg)
+                kit.selectable_text(mut v, prompt_key, turn.prompt, kit.font_body(), t.text_primary, turn_spot(mut v, s, prompt_key, words_w), desk.text, t, text_msg)
                 if !turn.attachments.is_empty() {
                     let names: Vec<str> = [att.name.clone() for att in turn.attachments]
                     let joined = single_line(std.text.join(names, " · "))
@@ -584,6 +623,7 @@ pub fn view_turn(
         let reply_emitted = false
         let items = ordered_items(turn)
         let block_idx: u64 = 0u64
+        let step_block: u64 = 0u64
         let i: u64 = 0u64
         while i < items.len() {
             let suffix = if block_idx / 2u64 == 0u64 { "" } else { "-${block_idx / 2u64}" }
@@ -594,7 +634,7 @@ pub fn view_turn(
                         reply_emitted = true
                         v.col("chat-turn-reply-${turn_idx}", ui.Box { w: .Fill, h: .Hug, gap: 2.0 }) { mut v =>
                             probe.name(mut v, "chat-turn-reply-${turn_idx}")
-                            view_reply_header(mut v, turn_idx, assistant_label, status_key_str, status_label, status_fg, t)
+                            if has_status(turn) { view_reply_status(mut v, turn_idx, turn, desk) }
                             kit.selectable_markdown(mut v, md_key, segment, turn_spot(mut v, s, md_key, avail_w), desk.text, t, text_msg)
                         }
                     } else {
@@ -608,7 +648,8 @@ pub fn view_turn(
                         i += 1u64
                     }
                     let steps_key = "chat-turn-steps-${turn_idx}${suffix}"
-                    view_step_block(mut v, s, desk, steps_key, turn_idx, turn, items.view_of(), run_start, i, step_keys, avail_w)
+                    view_step_block(mut v, s, desk, steps_key, turn_idx, turn, items.view_of(), run_start, i, step_keys, step_block, avail_w)
+                    step_block += 1u64
                 }
             }
             block_idx += 1u64
@@ -618,10 +659,10 @@ pub fn view_turn(
             .Some(e) if !zonda.doc.is_blank(e) => .Some(e.clone()),
             _ => .None,
         }
-        if !reply_emitted {
+        if !reply_emitted && has_status(turn) {
             v.col("chat-turn-reply-${turn_idx}", ui.Box { w: .Fill, h: .Hug, gap: 2.0 }) { mut v =>
                 probe.name(mut v, "chat-turn-reply-${turn_idx}")
-                view_reply_header(mut v, turn_idx, assistant_label, status_key_str, status_label, status_fg, t)
+                view_reply_status(mut v, turn_idx, turn, desk)
                 if turn_err is .Some(err) {
                     view_turn_error(mut v, s, turn_idx, err, desk, avail_w)
                 }
@@ -638,8 +679,8 @@ pub fn view_turn(
     }
 }
 
-/// Compact Turn Receipt strip under a mutating AI turn showing `Rev A → B`, a localized summary
-/// of changed items, a Compare (Before / After) toggle, and 1-click Undo turn.
+/// What a request changed, with the project before and after it: pointing shows it on the canvas, pressing goes back
+/// to it. Compare shows both side by side.
 pub fn view_turn_receipt(
     mut v: ui.View<Msg>,
     s: State,
@@ -656,42 +697,31 @@ pub fn view_turn_receipt(
         .None => false,
     }
     let receipt = build_turn_receipt_view(desk, link, turn.diff_summary, is_comparing)
+    let is_busy = pane_is_turn_running(s.pane)
+    let is_now = desk.mirror is .Some(m) && m.revision == link.post_revision
 
-    v.col("chat-turn-receipt-${turn_idx}", ui.Box { w: .Fill, h: .Hug }) { mut v =>
+    v.col("chat-turn-receipt-${turn_idx}", ui.Box { w: .Fill, h: .Hug, gap: 4.0 }) { mut v =>
         probe.name(mut v, "chat-turn-receipt-${turn_idx}")
-        zonda_ui.hairline(mut v, "line", t)
-        v.col("in", ui.Box { w: .Fill, h: .Hug, gap: 6.0, style: v.style(ui.Style { pad: ui.Insets { top: 8.0 } }) }) { mut v =>
-            v.row("meta", ui.Box { w: .Fill, h: .Hug, align: .Center, gap: 8.0 }) { mut v =>
-                let rev_font = kit.numbers(12.0)
-                let rev_st = v.style(ui.Style { font: rev_font, color: .Some(t.text_secondary) })
-                let rev_w = std.f32.ceil(v.measure_text(receipt.revision_label, rev_font))
-                zonda_ui.unbroken(mut v, "chat-turn-receipt-rev-${turn_idx}", receipt.revision_label, rev_font, rev_st)
-                probe.name(mut v, "chat-turn-receipt-rev-${turn_idx}")
-
-                let sum_room = std.num.max<f32>(40.0, avail_w - rev_w - 8.0)
-                let sum_key = "chat-turn-receipt-summary-${turn_idx}"
-                zonda_ui.line(mut v, sum_key, receipt.summary_text, kit.sans(12.0, ui.FACE_REGULAR), t.text_secondary, sum_room)
-                probe.name(mut v, sum_key)
+        let sum_key = "chat-turn-receipt-summary-${turn_idx}"
+        zonda_ui.line(mut v, sum_key, receipt.summary_text, kit.font_small(), t.text_muted, avail_w)
+        probe.name(mut v, sum_key)
+        v.row("actions", ui.Box { w: .Fill, h: .Hug, align: .Center, gap: 6.0 }) { mut v =>
+            for side in [TurnSide.Before, TurnSide.After] {
+                let (key, label, tip) = match side { .Before => ("chat-turn-before-btn-${turn_idx}", "chat-turn-before", "chat-turn-before-tooltip"), .After => ("chat-turn-after-btn-${turn_idx}", "chat-turn-after", if is_now { "chat-turn-after-now" } else { "chat-turn-after-tooltip" }) }
+                let is_pointed = s.pointed_turn == .Some((turn.turn_id.clone(), side))
+                let kind: kit.ButtonKind = if is_pointed || side == .After && is_now { .Selected } else { .Secondary }
+                let go = match side { .Before => Msg.UndoTurn { thread_id: thread_id.clone(), turn_id: turn.turn_id.clone() }, .After => if is_now { Msg.LeaveTurn } else { Msg.GoToAfter { thread_id: thread_id.clone(), turn_id: turn.turn_id.clone() } } }
+                kit.button(mut v, key, desk.say(label), kit.ButtonSpec { kind, size: .Sm, tooltip: desk.say(tip), disabled: is_busy }, t, move go)
+                if !is_busy { on_pointing(mut v, Msg.PointTurn { turn_id: turn.turn_id.clone(), side }, Msg.LeaveTurn) }
             }
-            v.row("actions", ui.Box { w: .Fill, h: .Hug, align: .Center, gap: 6.0 }) { mut v =>
-                let cmp_kind: kit.ButtonKind = if is_comparing { .Selected } else { .Secondary }
-                kit.button(
-                    mut v,
-                    "chat-turn-compare-btn-${turn_idx}",
-                    receipt.compare_label,
-                    kit.ButtonSpec { kind: cmp_kind, size: .Sm, tooltip: receipt.compare_tooltip },
-                    t,
-                    Msg.ToggleCompareTurn { thread_id: thread_id.clone(), turn_id: turn.turn_id.clone() },
-                )
-                kit.button(
-                    mut v,
-                    "chat-turn-undo-btn-${turn_idx}",
-                    receipt.undo_label,
-                    kit.ButtonSpec { kind: .Quiet, size: .Sm, tooltip: receipt.undo_tooltip },
-                    t,
-                    Msg.UndoTurn { thread_id: thread_id.clone(), turn_id: turn.turn_id.clone() },
-                )
-            }
+            kit.button(
+                mut v,
+                "chat-turn-compare-btn-${turn_idx}",
+                receipt.compare_label,
+                kit.ButtonSpec { kind: if is_comparing { .Selected } else { .Quiet }, size: .Sm, tooltip: receipt.compare_tooltip },
+                t,
+                Msg.ToggleCompareTurn { thread_id: thread_id.clone(), turn_id: turn.turn_id.clone() },
+            )
         }
     }
 }
