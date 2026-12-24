@@ -281,6 +281,43 @@ test "an agent that asks and never reads the answers ends its session" {
     }
 }
 
+test "an agent that can no longer be answered ends its session at once" {
+    provide { std.sys.SystemProcess, std.sys.SystemFs, std.sys.Clock.Live, std.sys.SystemEnv } {
+        let tmp = std.r#test.TempDir.with_prefix("zonda-a1-shut")?
+        defer tmp.close_quiet()
+        // It asks for more than a pipe holds, stops reading for good once all of that is read, and
+        // stays.
+        let shuts = "yes '$PING' | head -n 1500; sleep 0.5; exec <&-; exec sleep 60"
+        let from = std.sys.Clock.now()
+        let s = AcpSession.launch(agent(PLAIN, "*'\"authenticate\"'*) $shuts ;;"), tmp.path())?
+        defer s.close()
+        assert s.start_within(SOON)?
+        assert (try s.sign_in_within("web", 30_000_000_000)) is .Err(_) && s.is_closed()
+
+        // The same from an agent that has yet to find out who is signed in, and in a turn.
+        let t = AcpSession.launch(agent(ASKABLE, "*'\"auth/status\"'*) printf '{\"jsonrpc\":\"2.0\",\"id\":%s,\"result\":{}}\\n' \"$$id\"; $shuts ;;"), tmp.path())?
+        defer t.close()
+        assert t.start_within(SOON)?
+        assert (try t.auth_state_within(30_000_000_000)) is .Err(_) && t.is_closed()
+
+        let p = AcpSession.spawn(agent(PLAIN, "*'\"session/new\"'*) printf '{\"jsonrpc\":\"2.0\",\"id\":%s,\"result\":{\"sessionId\":\"s\"}}\\n' \"$$id\" ;; *'\"session/prompt\"'*) $shuts ;;"), tmp.path(), [])?
+        defer p.close()
+        p.start_prompt("hello")?
+        assert (try p.next_item_within(30_000_000_000)) is .Err(_) && p.is_closed()
+        assert std.sys.Clock.now() - from < 9_000_000_000
+    }
+}
+
+test "an agent may ask for something with a very long name" {
+    provide { std.sys.SystemProcess, std.sys.SystemFs, std.sys.Clock.Live, std.sys.SystemEnv } {
+        let tmp = std.r#test.TempDir.with_prefix("zonda-a1-long")?
+        defer tmp.close_quiet()
+        let s = AcpSession.launch(agent(PLAIN, "*'\"authenticate\"'*) web=$$id; printf '{\"jsonrpc\":\"2.0\",\"id\":1,\"method\":\"'; head -c 360000 /dev/zero | tr '\\0' m; printf '\"}\\n'; sleep 0.1; IFS= read -r l; case \"$$l\" in *-32601*) printf '{\"jsonrpc\":\"2.0\",\"id\":%s,\"result\":{}}\\n' \"$$web\" ;; esac ;;"), tmp.path())?
+        defer s.close()
+        assert s.start_within(SOON)? && s.sign_in_within("web", SOON)?
+    }
+}
+
 test "an agent that is slow to read gets every answer whole" {
     provide { std.sys.SystemProcess, std.sys.SystemFs, std.sys.Clock.Live, std.sys.SystemEnv } {
         let tmp = std.r#test.TempDir.with_prefix("zonda-a1-slow")?

@@ -446,7 +446,7 @@ pub fn AcpSession.auth_state_within(
     // An agent that has yet to find out says so, and tells when it knows.
     while s.auth_state is .Unknown {
         match s.read_bounded_line_until(.Some(deadline))? {
-            .TimedOut => return .None,
+            .TimedOut => { s.fail_if_ended()?; return .None },
             .Eof => { s.closed = true; fail AcpError.SessionClosed },
             .Line(line) => {
                 if !line.is_empty() {
@@ -1029,7 +1029,11 @@ priv fn AcpSession.next_item_until(
         let line_read = try s.read_bounded_line_until(deadline_opt)
         has_read = true
         match move line_read {
-            .Ok(.TimedOut) => return .TimedOut,
+            .Ok(.TimedOut) => {
+                // It may have ended meanwhile, which is told above.
+                if s.closed { continue }
+                return .TimedOut
+            },
             .Ok(.Eof) => {
                 s.closed = true
                 s.active_turn = .None
@@ -1104,7 +1108,7 @@ priv fn AcpSession.await_rpc(
     loop {
         let line_read = try s.read_bounded_line_until(.Some(deadline))
         match move line_read {
-            .Ok(.TimedOut) => return .None,
+            .Ok(.TimedOut) => { s.fail_if_ended()?; return .None },
             .Ok(.Eof) => {
                 s.closed = true
                 s.fail_active_turn(.SessionClosed)
@@ -1258,7 +1262,9 @@ priv fn AcpSession.handle_incoming_json(
         // Not Found so the agent never deadlocks waiting for a reply.
         if value.get_view("id") is .Some(req_id) {
             let id_json = req_id.encode()
-            let err_msg = std.json.encode("unsupported client method `$method`")
+            // A method of any length would make an answer too long to wait for the agent.
+            let named = if method.len <= MAX_NAMED_METHOD_BYTES { " `$method`" } else { "" }
+            let err_msg = std.json.encode("unsupported client method$named")
             let reply = "{\"jsonrpc\":\"2.0\",\"id\":$id_json,\"error\":{\"code\":-32601,\"message\":$err_msg}}"
             let _ = try s.send_reply(reply)
         }
@@ -1672,6 +1678,8 @@ priv fn AcpSession.read_bounded_line_until(
             },
             .Ok(_) => continue,
             .Err(io_err) if io_err.kind == .TimedOut => {
+                // Nothing more is there, and nothing can be answered: no use in waiting.
+                if s.reply_failure is .Some(_) && deadline_opt is .Some(_) { return .TimedOut }
                 match deadline_opt {
                     .Some(0u64) => return .TimedOut,
                     .Some(dl) => if std.sys.Clock.now() >= dl { return .TimedOut },

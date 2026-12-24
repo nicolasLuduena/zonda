@@ -180,7 +180,7 @@ test "without a project an agent runs in an empty folder of ours" {
         // While one is in there, neither another agent nor another check of the same one empties it.
         b.install(.GeminiCli, "[]", false, [OPENS_ALWAYS])?
         let .Ok(plan) = plan_agent(b.cfg, "", .Codex, .None, .None) else { assert false; return }
-        let room = AgentRoom.enter(plan)?
+        let room = AgentRoom.enter(plan, || -> bool { true })?
         let in_use = try {
             std.sys.write_text("$folder/in-use", "x")?
             let states = [b.check(.GeminiCli).state, b.check(.Codex).state]
@@ -196,6 +196,23 @@ test "without a project an agent runs in an empty folder of ours" {
         std.sys.Fs.make_dir_all("${b.root}/elsewhere/kept")?
         std.sys.Fs.symlink("${b.root}/elsewhere", folder)?
         assert b.check(.Codex).state is .Failed && std.sys.Fs.exists("${b.root}/elsewhere/kept")?
+        // Nor while somebody else uses it, so that nobody can empty it and find out.
+        let fd = std.sys.Fs.open_mode_os(std.path.OsPath.from_str("$folder.lock"), .ReadWriteCreateNoFollow, 0o600)?
+        let seen = try {
+            std.sys.Fs.lock(fd, .Shared)?
+            let linked = b.check(.Codex).state
+            // One who keeps it to themselves is waited for only as long as the answer is wanted.
+            std.sys.Fs.lock(fd, .Exclusive)?
+            let until = std.sys.Clock.now() + 100_000_000
+            let gave_up = match (try AgentRoom.enter(plan, || -> bool { std.sys.Clock.now() < until })) {
+                .Ok(r) => { r.leave(); false },
+                .Err(_) => true,
+            }
+            (linked, gave_up)
+        }
+        std.sys.Fs.close_quiet(move fd)
+        let (linked, gave_up) = seen?
+        assert linked is .Failed && gave_up
         // Without a folder of ours there is nowhere to run.
         assert chat_agent_status(ChatSettingsConfig.new(), "", ChatAgentStatusRequest { profile: .Mock, program: .Some("sh") }).state is .Failed
     }
