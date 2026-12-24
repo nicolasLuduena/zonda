@@ -62,7 +62,9 @@ Good to know:
 
 - Never block. Requests run on another thread. For something later, use `cmds.after(ns, zonda_ui.from_layers(.Tick))`.
 - A panel's shortcuts are `v.key(..)` in its view, so they work only while it is drawn. A drawer blocks the keys of what lies below it. The frame's own shortcuts are in `shortcuts` in `frame.blood`.
-- Drawers use `kit.drawer`, which closes on Escape. Its close message must `out.ask(.Close)`.
+- Escape is bound once, in `frame.blood`, and `Shell.escape` says in which order it ends, closes, leaves or lets go. Don't bind it in a panel: a drawer or a field with something to clear first gets its own close message from there.
+- Drawers use `kit.drawer`. Its close message must `out.ask(.Close)`.
+- `ui` gives the wheel only to the topmost `on_input` under the pointer. A row in a list that listens to the wheel has to send it on itself.
 - After a text field of your own, call `keep_undo_keys`, or Ctrl+Z also undoes the project. `quiet_field` does it for you.
 - Also call `tell_typing` after every text field outside of the drawers and the palette: a plain Space plays a reel, `/` opens the command bar, and a plain B is a shortcut while the canvas compares a chat turn. `quiet_field` does this too. A field that goes away while it has the keyboard says nothing, so its panel must then ask `.Typing(false)` itself.
 - Whatever changes the project ends that comparison by itself. For a change that isn't sent yet, such as typing in a copy doc, ask `.UncoverCanvas(.Compare)`. The player tells it the time with `.PlayheadAt`.

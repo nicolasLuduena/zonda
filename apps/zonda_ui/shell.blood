@@ -47,6 +47,10 @@ pub enum Msg {
 /// A request that has no answer yet.
 priv struct Awaited { id: u64, from: PanelId, tag: str, edits: bool, is_copy_doc_save: bool = false }
 
+/// The panels with text fields in the left pane, and in the right one.
+priv const LEFT_FIELDS: [PanelId; 3] = [.Projects, .Layers, .Media]
+priv const RIGHT_FIELDS: [PanelId; 3] = [.Chat, .CopyDocs, .Transcript]
+
 /// An ask that needs the world outside, waiting for the next `pump`.
 priv struct Errand { from: PanelId, ask: Ask }
 
@@ -58,6 +62,8 @@ pub struct Shell {
     tip: Tip = Tip {}
     /// The tab to go back to when what was picked on the canvas is let go.
     priv tab_back: Option<zonda.layout.ChatPaneTab> = .None
+    /// The panel whose text field last got the keyboard.
+    priv typing_in: Option<PanelId> = .None
     /// This message chose a tab itself.
     priv tab_chosen: bool = false
     /// The look that the window itself was told of.
@@ -104,10 +110,10 @@ impl ui.App<Msg> for Shell {
                     s.enter_inpaint_mask_overlay()
                 }
             }
-            .Escape => s.escape()
+            .Escape => s.escape(mut cmds)
             .Bar(scope) => s.open_bar(scope)
-            .LeftTab(tab) => { s.desk.layout.selection.left_tab = tab; s.desk.typing = false }
-            .LeftPane { open, window_w } => { s.desk.layout.set_viewport_width(window_w); s.desk.layout.set_left_open(open); s.desk.typing = false }
+            .LeftTab(tab) => { s.desk.layout.selection.left_tab = tab; s.forget_typing(LEFT_FIELDS) }
+            .LeftPane { open, window_w } => { s.desk.layout.set_viewport_width(window_w); s.desk.layout.set_left_open(open); if !open { s.forget_typing(LEFT_FIELDS) } }
             .Tab(tab) => s.choose_tab(tab)
             .Splitter { handle, event, window_w } => s.on_splitter(handle, event, window_w)
             .ResetSplitters => { s.dragging = .None; s.desk.layout.reset_widths() }
@@ -129,6 +135,7 @@ impl ui.App<Msg> for Shell {
         }
         s.settle()
         s.follow_pick(pick)
+        s.tell_bar_of_pick(pick)
         let is_palette = s.desk.overlay == .Some(.Palette)
         if !was_palette && is_palette {
             s.panels.palette.set_extra_items("messages", zonda_ui.panels.palette.message_items(s.panels.chat, s.desk))
@@ -170,7 +177,7 @@ priv fn Shell.follow_loss(mut s: Shell, before: Option<str>) {
 priv fn Shell.show_tab(mut s: Shell, tab: zonda.layout.ChatPaneTab) {
     if s.desk.layout.selection.active_chat_tab == tab { return }
     s.desk.layout.selection.active_chat_tab = tab
-    s.desk.typing = false
+    s.forget_typing(RIGHT_FIELDS)
     s.tell(.Some(.Chat), .SelectionChanged)
 }
 
@@ -246,11 +253,56 @@ priv fn Shell.open_bar(mut s: Shell, scope: zonda_ui.panels.palette.Scope) {
     s.show(.Palette)
 }
 
-/// Closes the topmost thing that Escape closes.
-fn Shell.escape(mut s: Shell) {
+/// Escape does one thing, the first of these that there is to do, wherever the keyboard is: it ends a
+/// drag, closes the open menu, popover or bar, closes what lies over the canvas, leaves the text field,
+/// or lets go of what is picked.
+priv fn Shell.escape(mut s: Shell, mut cmds: ui.Cmds<Msg>) {
+    if s.end_drag(mut cmds) { return }
+    if s.desk.overlay is .Some(one) {
+        // The panel closes it, for some have something to forget first.
+        s.say_to(match one {
+            .Palette => .Palette(.Escape)
+            .Export => .Export(.Close)
+            .TimeTravel => .TimeTravel(.Close)
+            .Providers => .Providers(.Close)
+            .ImageGen | .VideoGen => .Generate(.Close)
+        }, mut cmds)
+        return
+    }
+    if chat_popover(s) { s.say_to(.Chat(.CloseComposerOverlays), mut cmds); return }
+    if s.panels.transcript.find_open && s.desk.mirror is .Some(_) && s.desk.layout.selection.active_chat_tab == .Transcript { s.say_to(.Transcript(.CloseFind), mut cmds); return }
+    if s.desk.over_canvas is .Some(_) { s.close_top(); return }
+    if s.desk.typing {
+        // Leaving a new name unsaid means keeping the old one.
+        if s.panels.projects.rename_typing { s.say_to(.Projects(.CancelRename), mut cmds) }
+        s.desk.typing = false
+        cmds.focus(ui.Id.none())
+        return
+    }
+    if s.picked() is .Some(_) { s.let_go() }
+}
+
+/// Ends the drag that is going on, and says whether there was one.
+priv fn Shell.end_drag(mut s: Shell, mut cmds: ui.Cmds<Msg>) -> bool {
+    if s.dragging is .Some(_) { s.dragging = .None; return true }
+    if s.panels.timeline.is_dragging() { s.say_to(.Timeline(.CancelDrag), mut cmds); return true }
+    if s.panels.canvas.manipulation.is_dragging() { s.say_to(.Canvas(.CancelDrag), mut cmds); return true }
+    if s.panels.compare.drag_from is .Some(_) { s.panels.compare.drag_from = .None; return true }
+    s.panels.mask.cancel_drag()
+}
+
+priv fn Shell.say_to(mut s: Shell, move msg: PanelMsg, mut cmds: ui.Cmds<Msg>) { s.panels.on(msg, s.desk, mut s.out, mut cmds) }
+
+/// A field that went away can't say any more that it lost the keyboard. One in another pane keeps it.
+priv fn Shell.forget_typing(mut s: Shell, gone: [PanelId]) {
+    let .Some(one) = s.typing_in else { return }
+    for id in gone { if id == one { s.desk.typing = false } }
+}
+
+/// Closes the topmost thing that a panel can ask to close.
+fn Shell.close_top(mut s: Shell) {
     if s.desk.overlay is .Some(_) { s.set_overlay(.None) }
     else if s.desk.over_canvas == .Some(.Mask) { s.cancel_inpaint_mask_overlay() }
-    else if s.dragging is .Some(_) { s.dragging = .None }
     else { s.cover(.None) }
 }
 
@@ -258,7 +310,7 @@ fn Shell.escape(mut s: Shell) {
 fn Shell.cover(mut s: Shell, now: Option<OverCanvas>) {
     if s.desk.over_canvas == .Some(.Mask) && now != .Some(.Mask) {
         s.panels.mask.cancel_overlay()
-        s.desk.typing = false
+        s.forget_typing([PanelId.Mask])
     }
     if now == .Some(.Compare) {
         // It compares one moment, so the film stands still there.
@@ -369,8 +421,8 @@ fn Shell.do_ask(mut s: Shell, from: PanelId, move ask: Ask) {
             s.desk.playhead = s.panels.player.position()
         }
         .PlayheadAt { ticks, settled } => s.tell(.Some(.Compare), .PlayheadAt { ticks, settled })
-        .Typing(yes) => s.desk.typing = yes
-        .Close => s.escape()
+        .Typing(yes) => { s.desk.typing = yes; if yes { s.typing_in = .Some(from) } }
+        .Close => s.close_top()
         .ShowTab(tab) => s.choose_tab(tab)
         .ShowSection(section) => s.show_section(section)
         .SelectDeliverable(id) => {
@@ -694,6 +746,12 @@ fn Shell.take_in(mut s: Shell, move news: News) {
     s.settle()
     // News can take a pick away, but only a person makes one, so nothing here brings Edit up.
     if s.tab_chosen { s.tab_back = .None } else { s.follow_loss(pick) }
+    s.tell_bar_of_pick(pick)
+}
+
+/// The open command bar names what is picked and offers what can be done to it.
+priv fn Shell.tell_bar_of_pick(mut s: Shell, before: Option<str>) {
+    if s.desk.overlay == .Some(.Palette) && s.picked() != before { s.panels.palette.refresh(s.desk) }
 }
 
 priv fn Shell.adopt(mut s: Shell, move picture: Picture) {

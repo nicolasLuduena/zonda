@@ -20,6 +20,8 @@ pub struct State {
     pub pending_select_clip: Option<(str, str)> = .None
     pub active_composition_id: Option<str> = .None
     pub clip_drag: Option<ClipDragPreview> = .None
+    /// The playhead is being pulled along the ruler.
+    pub scrubbing: bool = false
     /// Something can generate a video. The shell says so, as `ShellState::has_configured_video_gen_trigger()`.
     pub video_gen_trigger_enabled: bool = false
     pub last_error: Option<str> = .None
@@ -287,7 +289,8 @@ impl std.Show for State {
 pub enum Msg {
     SelectClip { track_id: str, clip_id: str, is_audio: bool }
     SelectClipFromTree { track_id: str, clip_id: str }
-    Scrub { fraction: f32, settle: bool }
+    /// The playhead is pulled along the ruler: `kind` says where in the drag this is.
+    Scrub { fraction: f32, kind: ui.DragKind }
     Split
     TrimIn
     TrimOut
@@ -295,11 +298,10 @@ pub enum Msg {
     RippleDelete
     OpenVideoGen
     ClipDrag { track_id: str, clip_id: str, is_audio: bool, event: ui.DragEvent, rail_w: f32 }
-    CancelClipDrag
+    /// Ends the drag of a clip without an edit, or that of the playhead where it is.
+    CancelDrag
     /// Nothing is picked any more.
     LetGo
-    /// Escape with the keyboard in the timeline: ends a drag, else lets go.
-    Escape
     Nothing
 }
 
@@ -327,6 +329,9 @@ pub fn State.select_timeline_clip_from_tree(mut s: State, desk: zonda_ui.Desk, t
     s.select_timeline_clip(track_id, clip_id, is_audio)
 }
 
+/// Whether a clip or the playhead is being dragged.
+pub fn State.is_dragging(s: State) -> bool { s.clip_drag is .Some(_) || s.scrubbing }
+
 pub fn on(mut s: State, msg: Msg, desk: zonda_ui.Desk, mut out: zonda_ui.Out, mut _cmds: ui.Cmds<zonda_ui.Msg>) {
     match msg {
         .SelectClip { track_id, clip_id, is_audio } => {
@@ -336,9 +341,13 @@ pub fn on(mut s: State, msg: Msg, desk: zonda_ui.Desk, mut out: zonda_ui.Out, mu
             s.select_timeline_clip_from_tree(desk, track_id, clip_id)
         }
         // The playhead is the player's.
-        .Scrub { fraction, settle } => {
-            if desk.mirror is .Some(m) && desk.active_composition_id() is .Some(comp_id) && get_timed_timeline(m.project, comp_id) is .Some(timeline) {
-                out.ask(.Seek { ticks: normalized_to_ticks(fraction, timeline.duration).as_i64(), settled: settle })
+        .Scrub { fraction, kind } => {
+            if kind is .Start { s.scrubbing = true }
+            // A drag that has ended goes on sending until the button is up.
+            if !s.scrubbing { return }
+            if kind is .End | .Cancel { s.scrubbing = false }
+            if !(kind is .Cancel) && desk.mirror is .Some(m) && desk.active_composition_id() is .Some(comp_id) && get_timed_timeline(m.project, comp_id) is .Some(timeline) {
+                out.ask(.Seek { ticks: normalized_to_ticks(fraction, timeline.duration).as_i64(), settled: kind is .End })
             }
         }
         .Split => trigger_timeline_split(mut s, desk, mut out)
@@ -350,11 +359,11 @@ pub fn on(mut s: State, msg: Msg, desk: zonda_ui.Desk, mut out: zonda_ui.Out, mu
         .ClipDrag { track_id, clip_id, is_audio, event, rail_w } => {
             handle_clip_drag(mut s, track_id, clip_id, is_audio, event, rail_w, desk, mut out)
         }
-        .CancelClipDrag => {
+        .CancelDrag => {
             s.clip_drag = .None
+            if s.scrubbing { s.scrubbing = false; out.ask(.Seek { ticks: desk.playhead.as_i64(), settled: true }) }
         }
         .LetGo => out.ask(.LetGo)
-        .Escape => if s.clip_drag is .Some(_) { s.clip_drag = .None } else { out.ask(.LetGo) }
         .Nothing => {}
     }
 }
@@ -365,6 +374,7 @@ pub fn hear(mut s: State, event: zonda_ui.Event, desk: zonda_ui.Desk, mut _out: 
             s.selected_clip = .None
             s.pending_select_clip = .None
             s.clip_drag = .None
+            s.scrubbing = false
             s.last_error = .None
             reconcile_with_desk(mut s, desk)
         }
@@ -374,6 +384,7 @@ pub fn hear(mut s: State, event: zonda_ui.Event, desk: zonda_ui.Desk, mut _out: 
                 s.selected_clip = .None
                 s.pending_select_clip = .None
                 s.clip_drag = .None
+                s.scrubbing = false
             }
             reconcile_with_desk(mut s, desk)
         }

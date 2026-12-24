@@ -18,6 +18,8 @@ pub struct State {
     wheel: f32 = 0.0
     /// The row that was last told to be pointed at.
     pointed: str = ""
+    /// The name of what is picked, from when the rows were made.
+    picked: Option<str> = .None
 }
 
 /// The scope that shows, while the menu is open.
@@ -25,12 +27,12 @@ pub fn State.scope(s: State) -> Option<Scope> { if s.palette.is_open() { s.palet
 
 /// Shows only this kind of thing: now if the menu is open, else as soon as it opens.
 fn State.enter(mut s: State, scope: Scope, desk: zonda_ui.Desk) {
-    if s.palette.is_open() { s.palette.open(build_items(s, desk), .Some(scope), trailing_items(desk, "")) } else { s.next_scope = .Some(scope) }
+    if s.palette.is_open() { s.picked = pick_name(desk); s.palette.open(build_items(s, desk), .Some(scope), trailing_items(desk, "")) } else { s.next_scope = .Some(scope) }
 }
 
 /// Makes the rows again from what is so now. What was typed and the chosen row stay.
-priv fn State.refresh(mut s: State, desk: zonda_ui.Desk) {
-    if s.palette.is_open() { s.palette.set_items(build_items(s, desk), trailing_items(desk, s.palette.query())) }
+fn State.refresh(mut s: State, desk: zonda_ui.Desk) {
+    if s.palette.is_open() { s.picked = pick_name(desk); s.palette.set_items(build_items(s, desk), trailing_items(desk, s.palette.query())) }
 }
 
 /// Asks for what pointing at the chosen row does, once each time another row is chosen. This is the one
@@ -58,8 +60,6 @@ pub enum Msg {
     Point(u64)
     /// Takes the token before the text away: out of the scope, or nothing picked any more.
     LeaveToken
-    /// Something that the rows are made of has changed.
-    Refresh
     /// Clears what was typed, and with nothing typed closes the bar.
     Escape
     Close
@@ -114,7 +114,7 @@ pub fn build_items(s: State, desk: zonda_ui.Desk) -> Vec<PaletteItem> {
         for item in group { extras.push(item.clone()) }
     }
 
-    let items = leading_items(desk)
+    let items = leading_items(desk, s.picked)
     let commands = build_palette_items_for_workspace(
         desk.i18n,
         registry,
@@ -125,7 +125,6 @@ pub fn build_items(s: State, desk: zonda_ui.Desk) -> Vec<PaletteItem> {
         extras.view_of(),
     )
     name_recent(mut commands, desk)
-    let picked = pick_name(desk)
     let nothing_shown = desk.mirror is .None || desk.active_composition_id() is .None
     for it in move commands {
         // `go.new_project` makes one too, and lets the person name it.
@@ -133,7 +132,7 @@ pub fn build_items(s: State, desk: zonda_ui.Desk) -> Vec<PaletteItem> {
         if it.id == PALETTE_CMD_TOGGLE_SAFE_ZONES_ID && nothing_shown { continue }
         // These two work on the picked layer, so they stand with the others that do.
         if it.id == PALETTE_CMD_REMOVE_BACKGROUND_ID || it.id == PALETTE_CMD_INPAINT_MASK_OVERLAY_ID {
-            if picked is .Some(name) && !is_clip_picked(desk) { it.category = name.clone(); it.on_pick = true }
+            if s.picked is .Some(name) && !is_clip_picked(desk) { it.category = name.clone(); it.on_pick = true }
         }
         items.push(move it)
     }
@@ -141,7 +140,7 @@ pub fn build_items(s: State, desk: zonda_ui.Desk) -> Vec<PaletteItem> {
     items
 }
 
-priv fn is_clip_picked(desk: zonda_ui.Desk) -> bool { desk.active_composition_id() is .Some(id) && desk.is_timed(id) }
+priv fn is_clip_picked(desk: zonda_ui.Desk) -> bool { picked_clip(desk) is .Some(_) }
 
 /// Builds the validated `/v1/commands` query route with optional `project` and `config_dir` parameters.
 /// Refuses path-traversal segments (`..`) before constructing the request URL.
@@ -178,6 +177,7 @@ priv fn request_commands(desk: zonda_ui.Desk, mut out: zonda_ui.Out) {
 /// search input, and triggers non-blocking `/v1/commands` (and snapshots) refresh from `zondad`.
 pub fn on_open(mut s: State, desk: zonda_ui.Desk, mut out: zonda_ui.Out, mut cmds: ui.Cmds<zonda_ui.Msg>) {
     let scope = std.mem.replace(mut s.next_scope, .None)
+    s.picked = pick_name(desk)
     s.palette.open(build_items(s, desk), scope, trailing_items(desk, ""))
     s.pointed = ""
     s.tell_pointed(mut out)
@@ -202,7 +202,7 @@ pub fn on(mut s: State, msg: Msg, desk: zonda_ui.Desk, mut out: zonda_ui.Out, mu
     match msg {
         .QueryChanged(text) => {
             // The rows were made when the bar opened; only what says the typed text is new.
-            if !s.palette.is_open() { s.palette.open(build_items(s, desk)) }
+            if !s.palette.is_open() { s.picked = pick_name(desk); s.palette.open(build_items(s, desk)) }
             s.palette.set_query_typed(text, trailing_items(desk, text))
         }
         // The keys go back to the field, in case Tab had taken them to a row.
@@ -228,13 +228,9 @@ pub fn on(mut s: State, msg: Msg, desk: zonda_ui.Desk, mut out: zonda_ui.Out, mu
         .Point(idx) => s.palette.point(idx)
         .LeaveToken => {
             if s.palette.scope() is .Some(_) { s.palette.leave_scope() }
-            else if pick_name(desk) is .Some(_) {
-                out.ask(.LetGo)
-                cmds.send(zonda_ui.from_palette(.Refresh))
-            }
+            else if s.picked is .Some(_) { out.ask(.LetGo) }
             cmds.focus(input_id())
         }
-        .Refresh => s.refresh(desk)
         .Escape => {
             if s.palette.query() == "" { s.palette.close(); out.ask(.Close) } else {
                 s.palette.set_query_typed("", trailing_items(desk, ""))
@@ -394,9 +390,9 @@ priv fn execute_action(move action: PaletteAction, desk: zonda_ui.Desk, mut out:
         .OpenThread { thread_id } => { out.ask(.ShowTab(.Chat)); cmds.send(zonda_ui.from_chat(.SelectThread(thread_id))) }
         .SwitchLook { look } => out.ask(.SetLook(look))
         .ToggleLeftPane { open } => cmds.send(zonda_ui.Msg.LeftPane { open, window_w: desk.layout.viewport_width() })
-        .ToggleLayerVisibility => if picked_layer(desk) is .Some((target, _, _, _)) { cmds.send(zonda_ui.from_layers(.ToggleVisibility(target))) }
-        .ToggleLayerLock => if picked_layer(desk) is .Some((target, _, _, _)) { cmds.send(zonda_ui.from_layers(.ToggleLock(target))) }
-        .MoveLayer { direction } => if picked_layer(desk) is .Some((target, _, _, _)) { cmds.send(zonda_ui.from_layers(.Reorder { target, direction })) }
+        .ToggleLayerVisibility => if picked_layer(desk) is .Some(one) { cmds.send(zonda_ui.from_layers(.ToggleVisibility(one.target))) }
+        .ToggleLayerLock => if picked_layer(desk) is .Some(one) { cmds.send(zonda_ui.from_layers(.ToggleLock(one.target))) }
+        .MoveLayer { direction } => if picked_layer(desk) is .Some(one) { cmds.send(zonda_ui.from_layers(.Reorder { target: one.target, direction })) }
         .SplitClip => cmds.send(zonda_ui.from_timeline(.Split))
         .TrimClip { start } => cmds.send(zonda_ui.from_timeline(if start { .TrimIn } else { .TrimOut }))
         .MoveClip { by } => cmds.send(zonda_ui.from_timeline(.Move(by)))

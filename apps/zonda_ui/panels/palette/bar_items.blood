@@ -12,7 +12,7 @@ pub fn pick_name(desk: zonda_ui.Desk) -> Option<str> {
         let .Some(comp_id) = desk.active_composition_id() else { return .None }
         return .Some(clip_name(m.project, comp_id, clip) ?? desk.say("palette-picked-clip"))
     }
-    if picked_layer(desk) is .Some((_, name, _, _)) { .Some(name) } else { .None }
+    if picked_layer(desk) is .Some(one) { .Some(one.name.clone()) } else { .None }
 }
 
 priv fn clip_name(project: zonda.doc.Project, comp_id: str, clip: zonda_ui.panels.timeline.SelectedTimelineClip) -> Option<str> {
@@ -31,9 +31,17 @@ priv fn picked_clip(desk: zonda_ui.Desk) -> Option<zonda_ui.panels.timeline.Sele
     if desk.is_timed(id) { desk.selected_timeline_clip.clone() } else { .None }
 }
 
-/// The picked layer, its name, and whether it shows and is locked. Copied pages have layers with the same
+/// What can be done to this clip where the playhead is, as the timeline's own buttons say it.
+priv fn clip_edits(desk: zonda_ui.Desk, clip: zonda_ui.panels.timeline.SelectedTimelineClip) -> zonda_ui.panels.timeline.TimelineEditAvailability {
+    if desk.mirror is .Some(m) && desk.active_composition_id() is .Some(id) { zonda_ui.panels.timeline.compute_edit_availability(m.project, id, .Some(clip.clone()), desk.playhead) } else { zonda_ui.panels.timeline.TimelineEditAvailability {} }
+}
+
+/// The picked layer as the lists show it, and which way it can go.
+struct PickedLayer { target: zonda_ui.panels.layers.LayerTarget, name: str, visible: bool, locked: bool, can_rise: bool, can_sink: bool }
+
+/// The picked layer. Copied pages have layers with the same
 /// id, so the page that shows goes first.
-fn picked_layer(desk: zonda_ui.Desk) -> Option<(zonda_ui.panels.layers.LayerTarget, str, bool, bool)> {
+fn picked_layer(desk: zonda_ui.Desk) -> Option<PickedLayer> {
     let .Some(m) = desk.mirror else { return .None }
     let .Some(comp_id) = desk.active_composition_id() else { return .None }
     let .Some(layer_id) = desk.layout.selection.selected_layer_id else { return .None }
@@ -42,33 +50,38 @@ fn picked_layer(desk: zonda_ui.Desk) -> Option<(zonda_ui.panels.layers.LayerTarg
     let shown = zonda_ui.panels.canvas.active_page_index_in(pages.view_of(), desk.page_id)
     for turn in 0..pages.len() {
         let page = pages[(shown + turn) % pages.len()]
-        for layer in page.layers {
+        for i in 0..page.layers.len() {
+            let layer = page.layers[i]
             if layer.id == layer_id {
-                return .Some((zonda_ui.panels.layers.LayerTarget { composition_id: comp_id.clone(), page_id: page.id.clone(), layer_id: layer_id.clone() }, layer.name.clone(), layer.visible, layer.locked))
+                let target = zonda_ui.panels.layers.LayerTarget { composition_id: comp_id.clone(), page_id: page.id.clone(), layer_id: layer_id.clone() }
+                let (can_rise, can_sink) = zonda_ui.panels.layers.layer_moves(page, i)
+                return .Some(PickedLayer { target, name: layer.name.clone(), visible: layer.visible, locked: layer.locked, can_rise, can_sink })
             }
         }
     }
     .None
 }
 
-/// Builds the rows that go before the daemon's commands.
-priv fn leading_items(desk: zonda_ui.Desk) -> Vec<PaletteItem> {
+/// Builds the rows that go before the daemon's commands. `picked` is the name of what is picked. What can't
+/// be done to it now is left out.
+priv fn leading_items(desk: zonda_ui.Desk, picked: Option<str>) -> Vec<PaletteItem> {
     let items: Vec<PaletteItem> = []
-    if pick_name(desk) is .Some(name) {
-        if picked_clip(desk) is .Some(_) {
-            for (id, key, action) in [
-                ("clip.split", "timeline-action-split", PaletteAction.SplitClip)
-                ("clip.trim_in", "timeline-action-trim-in", PaletteAction.TrimClip { start: true })
-                ("clip.trim_out", "timeline-action-trim-out", PaletteAction.TrimClip { start: false })
-                ("clip.move_left", "palette-clip-earlier", PaletteAction.MoveClip { by: -1i64 })
-                ("clip.move_right", "palette-clip-later", PaletteAction.MoveClip { by: 1i64 })
-                ("clip.ripple_delete", "palette-clip-remove", PaletteAction.RippleDeleteClip)
-            ] { items.push(on_pick(id, desk.say(key), name, action)) }
-        } else if picked_layer(desk) is .Some((_, _, visible, locked)) {
-            items.push(on_pick("layer.visibility", desk.say(if visible { "palette-layer-hide" } else { "palette-layer-show" }), name, .ToggleLayerVisibility))
-            items.push(on_pick("layer.lock", desk.say(if locked { "palette-layer-unlock" } else { "palette-layer-lock" }), name, .ToggleLayerLock))
-            items.push(on_pick("layer.forward", desk.say("palette-layer-forward"), name, .MoveLayer { direction: .Up }))
-            items.push(on_pick("layer.backward", desk.say("palette-layer-backward"), name, .MoveLayer { direction: .Down }))
+    if picked is .Some(name) {
+        if picked_clip(desk) is .Some(clip) {
+            let can = clip_edits(desk, clip)
+            for (works, id, key, action) in [
+                (can.can_split, "clip.split", "timeline-action-split", PaletteAction.SplitClip)
+                (can.can_trim_in, "clip.trim_in", "timeline-action-trim-in", PaletteAction.TrimClip { start: true })
+                (can.can_trim_out, "clip.trim_out", "timeline-action-trim-out", PaletteAction.TrimClip { start: false })
+                (can.can_move_left, "clip.move_left", "palette-clip-earlier", PaletteAction.MoveClip { by: -1i64 })
+                (can.can_move_right, "clip.move_right", "palette-clip-later", PaletteAction.MoveClip { by: 1i64 })
+                (can.can_ripple_delete, "clip.ripple_delete", "palette-clip-remove", PaletteAction.RippleDeleteClip)
+            ] { if works { items.push(on_pick(id, desk.say(key), name, action)) } }
+        } else if picked_layer(desk) is .Some(one) {
+            items.push(on_pick("layer.visibility", desk.say(if one.visible { "palette-layer-hide" } else { "palette-layer-show" }), name, .ToggleLayerVisibility))
+            items.push(on_pick("layer.lock", desk.say(if one.locked { "palette-layer-unlock" } else { "palette-layer-lock" }), name, .ToggleLayerLock))
+            if one.can_rise { items.push(on_pick("layer.forward", desk.say("palette-layer-forward"), name, .MoveLayer { direction: .Up })) }
+            if one.can_sink { items.push(on_pick("layer.backward", desk.say("palette-layer-backward"), name, .MoveLayer { direction: .Down })) }
         }
     }
     let go = desk.say("palette-group-go-to")

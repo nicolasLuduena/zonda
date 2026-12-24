@@ -202,9 +202,8 @@ test "Tab goes to a result, which gets the focus ring and is the one that Enter 
     let s = window_with_project()?
     hit(mut s, "k", true)?
     hit(mut s, "Tab")?
-    hit(mut s, "Tab")?
     let t = s.tree()
-    let slot = if s.get("palette-item-0")?.focused { "palette-item-0" } else { "palette-item-1" }
+    let slot = "palette-item-0"
     assert s.get(slot)?.focused && s.get(slot)?.focus_visible && s.get(slot)?.selected
     let d = s.scene.slab.v.decl
     let ring = false
@@ -269,9 +268,253 @@ test "the row under the pointer is the chosen one, and the wheel goes through th
     hit(mut s, "k", true)?
     s.play("[{\"type\": \"move\", \"key\": \"palette-item-2\"}]")?
     assert s.get("palette-item-2")?.selected && !s.get("palette-item-0")?.selected
-    let at = s.get("palette-item-2")?.rect
-    let before = s.app.panels.palette.palette.selected_index()
-    s.scene.input(mut s.app, .Wheel { x: at[0].to_f32() + 20.0, y: at[1].to_f32() + 10.0, dy: 20.0 })
-    s.pass(0.1)
-    assert s.app.panels.palette.palette.selected_index() == before + 1
+    // The pointer rests on one row, which is the chosen one only at first.
+    assert turns(mut s, "palette-item-2", 1.0)? == [3u64, 4, 5, 6, 7]
+    assert turns(mut s, "palette-item-0", -1.0)? == [6u64, 5, 4, 3, 2]
+    // And on what is no row: the name of a group.
+    assert turns(mut s, "palette-group-0", 1.0)? == [3u64, 4, 5, 6, 7]
+}
+
+/// The row that is chosen after each of five notches of the wheel over `key`.
+priv fn turns(mut s: probe.Stage<Shell, Msg>, key: str, dy: f32) -> Vec<u64> fails { probe.Refused } {
+    let at = s.get(key)?.rect
+    let rows: Vec<u64> = []
+    for _ in 0u64..5 {
+        s.scene.input(mut s.app, .Wheel { x: at[0].to_f32() + 20.0, y: at[1].to_f32() + 10.0, dy })
+        s.pass(0.1)
+        rows.push(s.app.panels.palette.palette.selected_index())
+    }
+    rows
+}
+
+// ---- Escape
+
+/// The deck with a picture in it instead of the box, for only a picture can be masked.
+priv fn deck_of_pictures() -> probe.Stage<Shell, Msg> fails { zonda.i18n.Error, zonda.doc.DocError, probe.Refused } {
+    let s = zonda_ui.panels.layers.layers_window("a-deck")?
+    synced(mut s, "\"content\":{\"kind\":\"shape\",\"geometry\":{\"primitive\":\"rect\",\"width\":80.0,\"height\":60.0,\"corner_radius\":0.0},\"fill\":{\"kind\":\"solid\",\"r\":0.9,\"g\":0.3,\"b\":0.1,\"a\":1.0}}", "\"content\":{\"kind\":\"image\",\"media_id\":\"m-badge\"}")?
+    s
+}
+
+/// The button of the mouse goes down in the middle of `key`, or this part of its width, and moves on.
+priv fn grab(mut s: probe.Stage<Shell, Msg>, key: str, at: f64 = 0.5) -> (f32, f32) fails { probe.Refused } {
+    let r = s.get(key)?.rect
+    let (x, y) = ((r[0] + r[2] * at).to_f32(), (r[1] + r[3] / 2.0).to_f32())
+    s.scene.input(mut s.app, .Move { x, y })
+    s.scene.input(mut s.app, .Down { x, y })
+    s.pass(0.05)
+    s.scene.input(mut s.app, .Move { x: x + 12.0, y: y + 6.0 })
+    s.pass(0.05)
+    (x, y)
+}
+
+priv fn drop(mut s: probe.Stage<Shell, Msg>, at: (f32, f32)) {
+    s.scene.input(mut s.app, .Move { x: at.0 + 20.0, y: at.1 + 6.0 })
+    s.scene.input(mut s.app, .Up { x: at.0 + 20.0, y: at.1 + 6.0 })
+    s.pass(0.05)
+}
+
+/// What Escape could still end, close, leave or let go.
+priv fn left(s: probe.Stage<Shell, Msg>) -> str {
+    let on: Vec<str> = []
+    let p = s.app.panels
+    if s.app.dragging is .Some(_) || p.timeline.is_dragging() || p.canvas.manipulation.is_dragging() || p.compare.drag_from is .Some(_) || p.mask.overlay.is_dragging() { on.push("drag") }
+    if s.app.desk.overlay is .Some(_) { on.push("overlay") }
+    if zonda_ui.panels.chat.has_open_popover(p.chat) { on.push("popover") }
+    if p.transcript.find_open { on.push("find") }
+    if s.app.desk.over_canvas is .Some(_) { on.push("cover") }
+    if s.app.desk.typing { on.push("field") }
+    if s.app.picked() is .Some(_) { on.push("pick") }
+    std.text.join(on, " ")
+}
+
+test "Escape ends the drag, then closes the bar, then the comparison, then lets go: one at a time" {
+    let s = zonda_ui.panels.layers.layers_window("a-deck")?
+    press(mut s, "layer-item-page-1-box-1")?
+    s.app.cover(.Some(.Compare))
+    redraw(mut s)
+    let at = grab(mut s, "splitter-left-center")?
+    hit(mut s, "k", true)?
+    assert left(s) == "drag overlay cover pick"
+    for rest in ["overlay cover pick", "cover pick", "pick", "", ""] {
+        hit(mut s, "Escape")?
+        assert left(s) == rest
+    }
+    drop(mut s, at)
+}
+
+test "Escape closes what lies over the canvas before it leaves the text field, and that before it lets go" {
+    for over in [OverCanvas.Compare, .Mask] {
+        let s = deck_of_pictures()?
+        press(mut s, "layer-item-page-1-box-1")?
+        press(mut s, "chat-tab-chat")?
+        press(mut s, "chat-composer-input")?
+        write(mut s, "draft")?
+        s.app.do_ask(.Canvas, .CoverCanvas(over))
+        s.app.settle()
+        redraw(mut s)
+        assert left(s) == "cover field pick"
+        for rest in ["field pick", "pick", ""] {
+            hit(mut s, "Escape")?
+            assert left(s) == rest
+        }
+        assert s.app.panels.chat.composer_input == "draft" && !s.get("chat-composer-input")?.focused
+    }
+}
+
+test "Escape closes a popover of the chat, and the find bar, before anything below them" {
+    let s = zonda_ui.panels.layers.layers_window("a-deck")?
+    press(mut s, "layer-item-page-1-box-1")?
+    press(mut s, "chat-tab-chat")?
+    s.app.cover(.Some(.Compare))
+    redraw(mut s)
+    press(mut s, "chat-attach-btn")?
+    press(mut s, "chat-attach-asset-picker")?
+    assert left(s) == "popover cover pick"
+    for rest in ["cover pick", "pick", ""] { hit(mut s, "Escape")?; assert left(s) == rest }
+
+    let r = zonda_ui.panels.layers.layers_window("b-reel")?
+    press(mut r, "timeline-clip-clip-v1")?
+    press(mut r, "chat-tab-transcript")?
+    hit(mut r, "f", true)?
+    assert left(r) == "find pick" || left(r) == "find field pick"
+    for rest in ["pick", ""] { hit(mut r, "Escape")?; assert left(r) == rest }
+}
+
+test "Escape gives a new name up only when nothing lies over the canvas, and keeps the pick" {
+    let s = zonda_ui.panels.layers.layers_window("a-deck")?
+    press(mut s, "layer-item-page-1-box-1")?
+    s.app.cover(.Some(.Compare))
+    redraw(mut s)
+    press(mut s, "btn-deliverable-rename-a-deck")?
+    press(mut s, "deliverable-rename-input-a-deck")?
+    assert left(s) == "cover field pick"
+    hit(mut s, "Escape")?
+    assert left(s) == "field pick" && s.tree().find("deliverable-rename-input-a-deck") is .Some(_)
+    hit(mut s, "Escape")?
+    assert left(s) == "pick" && s.tree().find("deliverable-rename-input-a-deck") is .None
+    hit(mut s, "Escape")?
+    assert left(s) == ""
+}
+
+test "Escape lets go wherever the keyboard is: after a pick in Layers, in the inspector, on the timeline's buttons" {
+    let s = zonda_ui.panels.layers.layers_window("a-deck")?
+    press(mut s, "layer-item-page-1-box-1")?
+    hit(mut s, "Escape")?
+    assert left(s) == "" && tab_of(s) == .Chat
+    press(mut s, "layer-item-page-1-box-1")?
+    press(mut s, "inspector-transform-group")?
+    hit(mut s, "Escape")?
+    assert left(s) == ""
+
+    let r = zonda_ui.panels.layers.layers_window("b-reel")?
+    press(mut r, "layer-clip-item-track-ov1-clip-ov1")?
+    hit(mut r, "Escape")?
+    assert left(r) == ""
+    press(mut r, "timeline-clip-clip-v1")?
+    press(mut r, "inspector-clip-section")?
+    hit(mut r, "Escape")?
+    assert left(r) == ""
+    // A button of the timeline has the keyboard, and the comparison is open: that closes first.
+    press(mut r, "timeline-clip-clip-ov1")?
+    press(mut r, "btn-timeline-move-right")?
+    r.app.cover(.Some(.Compare))
+    redraw(mut r)
+    assert r.get("btn-timeline-move-right")?.focused && left(r) == "cover pick"
+    hit(mut r, "Escape")?
+    assert left(r) == "pick"
+    hit(mut r, "Escape")?
+    assert left(r) == ""
+}
+
+test "Escape ends each kind of drag and nothing else, and what the mouse does until it lets go counts no more" {
+    let r = zonda_ui.panels.layers.layers_window("b-reel")?
+    press(mut r, "timeline-clip-clip-v1")?
+    r.app.errands.clear()
+    for key in ["timeline-clip-clip-v1", "video-playhead-track"] {
+        let at = grab(mut r, key)?
+        assert left(r) == "drag pick"
+        hit(mut r, "Escape")?
+        assert left(r) == "pick"
+        let playhead = r.app.desk.playhead
+        drop(mut r, at)
+        assert left(r) == "pick" && r.app.desk.playhead == playhead && !r.app.errands.any(|e| e.ask is .Edit { .. })
+    }
+    let s = deck_of_pictures()?
+    press(mut s, "layer-item-page-1-box-1")?
+    s.app.errands.clear()
+    let at = grab(mut s, "canvas-gpu-viewport")?
+    assert left(s) == "drag pick"
+    hit(mut s, "Escape")?
+    assert left(s) == "pick"
+    drop(mut s, at)
+    assert left(s) == "pick" && !s.app.errands.any(|e| e.ask is .Edit { .. })
+    s.app.do_ask(.Canvas, .CoverCanvas(.Mask))
+    s.app.settle()
+    redraw(mut s)
+    let on = grab(mut s, "canvas-gpu-viewport")?
+    assert left(s) == "drag cover pick"
+    hit(mut s, "Escape")?
+    assert left(s) == "cover pick"
+    drop(mut s, on)
+    assert left(s) == "cover pick" && s.app.panels.mask.overlay.rects.is_empty()
+}
+
+// ---- What can be done to what is picked
+
+/// The rows of the bar that do what [[EDITS]] do, in the same order.
+priv const CLIP_ROWS: [str; 6] = ["clip.split", "clip.trim_in", "clip.trim_out", "clip.move_left", "clip.move_right", "clip.ripple_delete"]
+
+/// The commands in the open bar that work on what is picked.
+priv fn offered(s: probe.Stage<Shell, Msg>) -> Vec<str> { [m.item.id.clone() for m in s.app.panels.palette.palette.filtered() if m.item.on_pick] }
+
+test "what can't be done to a clip is off on the timeline and left out of the bar" {
+    let s = zonda_ui.panels.layers.layers_window("b-reel")?
+    synced(mut s, "\"deliverables\":{", "\"audio_tracks\":{\"comp-reel\":[{\"id\":\"track-a1\",\"name\":\"Music\",\"gain\":1.0,\"muted\":false,\"clips\":[{\"id\":\"clip-a1\",\"name\":\"Song\",\"media_id\":\"m-video\",\"timeline_in\":0,\"duration\":705600000,\"source_in\":0,\"playback_rate\":{\"num\":1,\"den\":1},\"gain\":1.0,\"muted\":false}]}]},\"deliverables\":{")?
+    press(mut s, "timeline-clip-clip-a1")?
+    assert s.app.desk.selected_timeline_clip is .Some(c) && c.is_audio
+    for key in EDITS { assert s.get(key)?.disabled }
+    hit(mut s, "k", true)?
+    assert s.get("palette-token")?.label == .Some("Song") && offered(s).is_empty()
+    hit(mut s, "Escape")?
+    // At its start a clip can't be split or trimmed. In its middle it can.
+    press(mut s, "timeline-clip-clip-v1")?
+    for split in [false, true] {
+        if split {
+            s.app.do_ask(.Player, .Seek { ticks: 705_600_000 / 2, settled: true })
+            s.app.settle()
+            redraw(mut s)
+        }
+        // The open bar takes the timeline's place in a window as low as this one.
+        let on = [!s.get(key)?.disabled for key in EDITS]
+        hit(mut s, "k", true)?
+        let ids = offered(s)
+        for i in 0..EDITS.len() { assert on[i] == ids.contains(CLIP_ROWS[i]) }
+        assert ids.contains("clip.split") == split
+        hit(mut s, "Escape")?
+    }
+}
+
+test "the bar offers to move a layer only where there is room above or below it" {
+    let s = zonda_ui.panels.layers.layers_window("a-deck")?
+    press(mut s, "layer-item-page-1-box-1")?
+    hit(mut s, "k", true)?
+    let ids = offered(s)
+    assert ids.contains("layer.visibility") && !ids.contains("layer.forward") && !ids.contains("layer.backward")
+}
+
+test "the open bar keeps the name of what is picked, and hears when the pick changes" {
+    let s = zonda_ui.panels.layers.layers_window("b-reel")?
+    press(mut s, "timeline-clip-clip-ov1")?
+    hit(mut s, "k", true)?
+    // Not told of it, the bar doesn't go through the project again to draw.
+    let had = s.app.desk.selected_timeline_clip.clone()
+    s.app.desk.selected_timeline_clip = .None
+    redraw(mut s)
+    assert s.get("palette-token")?.label == .Some("Brand Bug")
+    s.app.desk.selected_timeline_clip = had
+    synced(mut s, "\"name\":\"Brand Bug\"", "\"name\":\"Badge\"")?
+    assert s.get("palette-token")?.label == .Some("Badge")
+    synced(mut s, "\"id\":\"clip-ov1\"", "\"id\":\"clip-new\"")?
+    assert s.tree().find("palette-token") is .None && offered(s).is_empty()
 }
