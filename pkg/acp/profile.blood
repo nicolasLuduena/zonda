@@ -374,20 +374,21 @@ pub fn find_program_on_path(name: str) -> Option<str> needs { std.sys.Env, std.s
 }
 
 /// Locates the deterministic `zonda-mock-acp` binary (`apps/mock_acp`) via `ZONDA_MOCK_ACP_BIN`,
-/// sibling to the current executable (including `target/<profile>/` from `deps/`), `PATH`, or the
-/// `out/` of this checkout, as seen from the repo root or from `pkg/`.
+/// sibling to the current executable (including `target/<profile>/` from `deps/`), or `PATH`.
+/// Never looks in the working folder: the daemon inherits it from whoever started it, and it may be
+/// a downloaded project that brings a program of this name. A variable that names no file is an error.
 pub fn find_mock_acp_binary() -> str needs { std.sys.Env, std.sys.Fs, std.sys.Process } fails { AcpError } {
-    find_mock_acp_binary_from(".")?
-}
-
-/// The same with `folder` as the working directory.
-fn find_mock_acp_binary_from(folder: str) -> str needs { std.sys.Env, std.sys.Fs, std.sys.Process } fails { AcpError } {
     let exe_name = if std.os.target() is .Windows { "zonda-mock-acp.exe" } else { "zonda-mock-acp" }
     if std.sys.Env.var("ZONDA_MOCK_ACP_BIN") is .Some(explicit) && !explicit.is_empty() {
         validate_no_traversal(explicit)?
-        if profile_is_regular_file(explicit) {
-            return explicit
+        if !profile_is_regular_file(explicit) {
+            fail AcpError.InvalidProfile {
+                field: "ZONDA_MOCK_ACP_BIN",
+                reason: "`$explicit` is not a file",
+            }
         }
+        // Absolute, since the agent is started in the project's folder, which may hold the same path.
+        return if profile_is_absolute(explicit) { explicit } else { std.sys.Fs.resolve(explicit) ?? fail AcpError.MockBinaryNotFound }
     }
     if (try std.sys.Process.self_path()) is .Ok(current) {
         if std.path.parent_view(current) is .Some(parent_v) {
@@ -408,19 +409,20 @@ fn find_mock_acp_binary_from(folder: str) -> str needs { std.sys.Env, std.sys.Fs
     }
     if std.sys.Env.var("PATH") is .Some(path_var) {
         for dir in std.path.split_paths(path_var) {
+            // An empty or relative entry means a place in the working folder.
+            if !profile_is_absolute(dir) { continue }
             let candidate = std.path.join(dir, exe_name)
             if profile_is_regular_file(candidate) {
                 return candidate
             }
         }
     }
-    for built in ["out", "../out"] {
-        let candidate = std.path.join(std.path.join(folder, built), exe_name)
-        if profile_is_regular_file(candidate) {
-            return std.sys.Fs.resolve(candidate) ?? fail AcpError.MockBinaryNotFound
-        }
-    }
     fail AcpError.MockBinaryNotFound
+}
+
+priv fn profile_is_absolute(path: str) -> bool {
+    if std.os.target() is .Windows { return path.starts_with("\\\\") || path.len() > 2 && path[1..].starts_with(":") && (path.byte(2) == '\\' || path.byte(2) == '/') }
+    path.starts_with("/")
 }
 
 priv fn profile_is_regular_file(path: str) -> bool needs { std.sys.Fs } {

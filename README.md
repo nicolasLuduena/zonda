@@ -27,7 +27,7 @@ tools/blood build --release zonda_cli.main -o out/zonda_cli
 ### Running tests
 
 ```bash
-# The mock agent that 19 ACP tests in pkg/ start (from the repo root; again after changing apps/mock_acp)
+# The mock agent that the ACP acceptance tests in pkg/ start (from the repo root; again after changing apps/mock_acp)
 tools/blood build mock_acp.main -o out/zonda-mock-acp
 
 # Pure packages (fastest — loads only pkg/)

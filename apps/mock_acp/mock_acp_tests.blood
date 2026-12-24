@@ -1,5 +1,5 @@
 /// What the acceptance tests of `pkg/acp` don't reach: the flags, the script file, and turns that
-/// can't use the MCP server. They drive the agent as a client does, through stdin and stdout.
+/// use the MCP server. They drive the agent as a client does, through stdin and stdout.
 namespace mock_acp
 
 /// Feeds `lines` to an agent started with `args` and answers what it wrote before it ended.
@@ -20,20 +20,84 @@ priv fn prompt(text: str) -> str {
     """
 }
 
-/// Plays a prompt in a session whose Zonda MCP server is at a port where nothing listens.
-priv fn error_of_turn(args: Vec<str>, text: str) -> str needs { std.sys.Clock, std.sys.Fs, std.sys.Net, std.sys.Poll } fails { std.sys.IoError, std.Malformed, std.json.Bad } {
+const TOKEN: str = "abababababababababababababababababababababababababababababababab"
+
+/// Plays a prompt in a session whose Zonda MCP server is at `port`, and answers what came after the
+/// reply to `session/new`.
+priv fn play_with_server(port: u16, args: Vec<str>, text: str) -> Vec<std.json.Value> needs { std.sys.Clock, std.sys.Fs, std.sys.Net, std.sys.Poll } fails { std.sys.IoError, std.Malformed, std.json.Bad } {
     let server = """
-        {"name":"zonda","type":"http","url":"http://127.0.0.1:1/v1/mcp","headers":[{"name":"Authorization","value":"Bearer ${"ab".repeat(32)}"}]}
+        {"name":"zonda","type":"http","url":"http://127.0.0.1:$port/v1/mcp","headers":[{"name":"Authorization","value":"Bearer $TOKEN"}]}
         """
     let said = play(args, ["{\"id\":1,\"method\":\"session/new\",\"params\":{\"cwd\":\"/p\",\"mcpServers\":[$server]}}", prompt(text)])?
-    text_at(said[said.len() - 1], ["error", "message"]) ?? "no error"
+    said[1..].to_vec()
+}
+
+/// The same with a server that gives `results` in turn. Answers what the agent said, and the
+/// requests that the server got.
+priv fn play_with_replies(args: Vec<str>, text: str, results: Vec<str>) -> (Vec<std.json.Value>, Vec<str>) needs {
+    std.sys.Clock, std.sys.Fs, std.sys.Net, std.sys.Poll, std.tasks.Tasks
+} fails { std.sys.IoError } {
+    let listener = std.sys.Net.listen(.V4 { ip: std.sys.Ipv4Addr.LOCALHOST, port: 0 }, std.sys.ListenOptions {})?
+    defer { std.sys.Net.close(move listener) ?? () }
+    let port = std.sys.Net.local_port(listener)?
+    scope {
+        let server = fork { serve(listener, results) }
+        let said: Option<Vec<std.json.Value>> = try play_with_server(port, args, text)
+        // A visitor without a request ends the server, however many requests it got.
+        let _: Option<()> = try knock(port)
+        let requests = std.tasks.Task.join_ok(move server)
+        (said ?? [], requests)
+    }
+}
+
+priv fn knock(port: u16) needs { std.sys.Net } fails { std.sys.IoError } {
+    std.sys.Net.close(std.sys.Net.connect(std.sys.SocketAddr.localhost(port), .None)?)?
+}
+
+/// Answers each request with the next of `results`, until a visitor sends nothing.
+priv fn serve(listener: std.os.Fd, results: Vec<str>) -> Vec<str> needs { std.sys.Net } {
+    let requests: Vec<str> = []
+    loop {
+        let conn = std.sys.Net.accept(listener) ?? break
+        defer { std.sys.Net.close(move conn) ?? () }
+        let got = std.bytes.Bytes.new()
+        while !is_whole(got.to_str() ?? "") && (std.sys.Net.recv_upto(conn, mut got, 65_536) ?? 0) > 0 {}
+        let request = got.to_str() ?? ""
+        if request == "" { break }
+        let i = requests.len()
+        let body = if i < results.len() { "{\"jsonrpc\":\"2.0\",\"id\":${i + 1},${results[i]}}" } else { "{}" }
+        requests.push(request)
+        std.sys.Net.send(conn, "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: ${body.len()}\r\nConnection: close\r\n\r\n$body") ?? ()
+    }
+    requests
+}
+
+/// Whether an HTTP request has arrived with all of its body. Every body here ends the request's JSON.
+priv fn is_whole(request: str) -> bool {
+    let .Some(body) = body_of(request) else { return false }
+    parse(std.bytes.of_str(body)).is_some()
+}
+
+priv fn body_of(request: str) -> Option<str> {
+    let at: Option<u64> = try request.find("\r\n\r\n")
+    match at { .Some(at) => .Some("${request[at + 4..]}"), .None => .None }
+}
+
+/// The replies to the handshake: every tool that Zonda promises, except `missing`.
+priv fn handshake(missing: str = "") -> Vec<str> {
+    let tools = ["{\"name\":${quote(name)}}" for name in zonda.acp.ZONDA_MCP_TOOL_NAMES if name != missing]
+    ["\"result\":{}", "\"result\":{\"tools\":[${std.text.join(tools, ",")}]}"]
+}
+
+priv fn tool_statuses(said: [std.json.Value]) -> Vec<str> {
+    [status for m in said if text_at(m, ["params", "update", "status"]) is .Some(status)]
 }
 
 test "flags are read, and what isn't understood is skipped" {
     assert Options.parse([]) == Options {}
-    let all = Options.parse(["--what", "--label", "Ann", "--no-mcp-http", "--delay-ms", "40", "--script", "s.json", "--config-mode", "legacy"])
-    assert all == Options { label: "Ann", delay_ms: 40, mcp_http: false, script: .Some("s.json"), config: .Legacy }
-    assert Options.parse(["--delay-ms", "soon", "--config-mode", "odd", "--label"]) == Options {}
+    let all = Options.parse(["--what", "--label", "Ann", "--no-mcp-http", "--script", "s.json", "--config-mode", "legacy"])
+    assert all == Options { label: "Ann", mcp_http: false, script: .Some("s.json"), config: .Legacy }
+    assert Options.parse(["--config-mode", "odd", "--label"]) == Options {}
 }
 
 test "lines that aren't messages are skipped, and an unknown request is refused" {
@@ -59,15 +123,99 @@ test "a turn without a usable MCP server says why" {
     provide { std.sys.SystemFs, std.sys.Clock.Live, std.sys.Net.Live, std.sys.Poll.Live } {
         let none = play([], ["{\"id\":1,\"method\":\"session/new\",\"params\":{}}", prompt("[mcp-edit]")])?
         assert text_at(none[1], ["error", "message"]) == .Some("no Zonda HTTP MCP server provided in session/new mcpServers")
-        assert error_of_turn([], "[mcp-edit]")?.starts_with("MCP `initialize` failed: ")
-        assert error_of_turn([], "[mcp-script]")? == "missing --script <path> CLI argument for [mcp-script]"
+        // Nothing listens at port 1.
+        for (text, why) in [("[mcp-edit]", "MCP `initialize` failed: "), ("[mcp-script]", "missing --script <path> CLI argument for [mcp-script]")] {
+            let said = play_with_server(1, [], text)?
+            assert (text_at(said[said.len() - 1], ["error", "message"]) ?? "").starts_with(why)
+        }
     }
 }
 
-test "an MCP server that is remote, or has no port, is not used" {
-    for url in ["https://127.0.0.1:1/v1/mcp", "http://example.com:80/v1/mcp", "http://127.0.0.1/v1/mcp"] {
-        let servers = std.json.Value.parse("[{\"name\":\"zonda\",\"type\":\"http\",\"url\":${quote(url)},\"headers\":[{\"name\":\"Authorization\",\"value\":\"Bearer x\"}]}]")?
-        assert McpServer.find(servers) is .None
+test "an MCP server that is remote, or lacks a port or a token, is refused with the reason" {
+    for (url, token, why) in [
+        ("https://127.0.0.1:1/v1/mcp", "Bearer x", "not http"),
+        ("http://example.com:80/v1/mcp", "Bearer x", "not a loopback address"),
+        ("http://127.0.0.1/v1/mcp", "Bearer x", "with a port"),
+        ("http://127.0.0.1:1/v1/mcp", "x", "no bearer token"),
+    ] {
+        let servers = std.json.Value.parse("[{\"name\":\"zonda\",\"type\":\"http\",\"url\":${quote(url)},\"headers\":[{\"name\":\"Authorization\",\"value\":${quote(token)}}]}]")?
+        let refused = try McpServer.find(servers)
+        assert refused is .Err(e) && e.message.contains(why)
+    }
+}
+
+test "[mcp-edit] looks at the project, commits one Transaction and tells its revision" {
+    provide { std.sys.Host, std.tasks.PoolTasks } {
+        let results = handshake()
+        results.push("\"result\":{\"structuredContent\":{\"project\":{\"title\":\"Launch\"}}}")
+        results.push("\"result\":{}")
+        results.push("\"result\":{\"structuredContent\":{\"revision\":7}}")
+        let (said, requests) = play_with_replies([], "[mcp-edit]", results)?
+
+        assert tool_statuses(said) == ["in_progress", "in_progress", "completed", "completed"]
+        assert text_at(said[said.len() - 2], ["params", "update", "content", "text"]) == .Some("Inspected 'Launch' and committed multi-edit MCP Transaction (rev 7).")
+        assert text_at(said[said.len() - 1], ["result", "stopReason"]) == .Some("end_turn")
+
+        let asked: Vec<str> = []
+        for request in requests {
+            assert request.starts_with("POST /v1/mcp HTTP/1.1\r\n") && request.contains("Authorization: Bearer $TOKEN\r\n")
+            let message = std.json.Value.parse(body_of(request) ?? "")?
+            asked.push(text_at(message, ["params", "name"]) ?? text_at(message, ["method"]) ?? "?")
+            if text_at(message, ["params", "name"]) is .Some(_) { assert text_at(message, ["params", "arguments", "project_dir"]) == .Some("/p") }
+        }
+        assert asked == ["initialize", "tools/list", "inspect_project", "inspect_copy_docs", "dispatch_transaction"]
+        let sent = std.json.Value.parse(body_of(requests[4]) ?? "")?
+        let commands = at(sent, ["params", "arguments", "transaction", "commands"]) ?? .Null
+        let kinds: Vec<str> = []
+        for i in 0..commands.len() { if commands.at_view(i) is .Some(c) { kinds.push(text_at(c, ["type"]) ?? "?") } }
+        assert kinds == ["rename_page", "upsert_copy_doc", "upsert_copy_doc"]
+    }
+}
+
+test "a turn fails with the reason when the server lacks a tool or refuses a call" {
+    provide { std.sys.Host, std.tasks.PoolTasks } {
+        let refusing = handshake()
+        refusing.push("\"error\":{\"code\":-32000,\"message\":\"busy\"}")
+        let failing = handshake()
+        failing.push("\"result\":{\"isError\":true}")
+        for (results, why) in [
+            (handshake("render_frame"), "missing required tool `render_frame`"),
+            (refusing, "MCP RPC error on `inspect_project`"),
+            (failing, "MCP tool `inspect_project` returned error"),
+        ] {
+            let (said, _) = play_with_replies([], "[mcp-edit]", results)?
+            assert tool_statuses(said) == ["in_progress", "failed"]
+            assert (text_at(said[said.len() - 1], ["error", "message"]) ?? "").contains(why)
+        }
+    }
+}
+
+test "[mcp-script] plays its steps, and asks after a job until it has ended" {
+    provide { std.sys.Host, std.tasks.PoolTasks } {
+        let tmp = std.r#test.TempDir.with_prefix("zonda-mock-play")?
+        defer tmp.close_quiet()
+        let script = tmp.join("script.json")?
+        std.sys.write_text(script, """
+            {"steps":[{"id":"make","tool":"generate_image","kind":"edit","arguments":{"project_dir":"$$CWD"}},
+            {"id":"wait","tool":"get_job","arguments":{"job_id":"$$LAST_JOB_ID"},"poll_until_terminal":true}]}
+            """)?
+        let results = handshake()
+        for state in ["queued", "running", "succeeded"] {
+            results.push("\"result\":{\"structuredContent\":{\"job\":{\"job_id\":\"j1\",\"state\":{\"state\":${quote(state)}}}}}")
+        }
+        let (said, requests) = play_with_replies(["--script", script], "[mcp-script]", results)?
+        assert tool_statuses(said) == ["in_progress", "completed", "in_progress", "completed"]
+        assert text_at(said[said.len() - 2], ["params", "update", "content", "text"]) == .Some("Completed scripted ACP turn (2 MCP step(s)).")
+        assert requests.len() == 5 && requests[2].contains("\"project_dir\":\"/p\"")
+        assert requests[3].contains("\"job_id\":\"j1\"") && requests[4].contains("\"job_id\":\"j1\"")
+    }
+}
+
+test "a message may nest as deep as in Rust, and a line that never ends is an error" {
+    provide { std.sys.SystemFs, std.sys.Clock.Live, std.sys.Net.Live, std.sys.Poll.Live } {
+        assert play([], ["{\"id\":1,\"method\":\"nope\",\"params\":${"[".repeat(100)}${"]".repeat(100)}}"])?.len() == 1
+        let why = try { play([], ["x".repeat(MAX_LINE_BYTES + 1)])?; "played" } catch { std.sys.IoError { path, .. } => path, e => fail e }
+        assert why.starts_with("line of over ")
     }
 }
 
@@ -97,18 +245,4 @@ test "script arguments get the project's folder and the last job" {
     assert fill_in(.Some(given.clone()), "s", "/p", .Some("j1"))? == "{\"project_dir\":\"/p\",\"job_id\":\"j1\",\"note\":\"$$CWD\"}"
     assert (try fill_in(.Some(given), "s", "/p", .None)) is .Err(_)
     assert fill_in(.None, "s", "/p", .None)? == "{}"
-}
-
-test "a script can demand what the session's context says" {
-    let context = std.json.Value.parse("{\"locale\":\"es\",\"skills\":[{\"id\":\"a\"}]}")?
-    for (wanted, met) in [("{}", true), ("{\"locale\":\"es\",\"required_skills\":[\"a\"]}", true), ("{\"locale\":\"en\"}", false), ("{\"required_skills\":[\"a\",\"b\"]}", false), ("{\"brand_kit_id\":\"k\"}", false)] {
-        assert (try check_context(std.json.Value.parse(wanted)?, .Some(context.clone()))).is_ok() == met
-    }
-    assert (try check_context(context, .None)) is .Err(_)
-}
-
-test "a prompt names the page and the moment to render" {
-    assert number_after("[mcp-render-frame] Page 3, tick -40 safe_zones", "page") == 3
-    assert number_after("[mcp-render-frame] Page 3, tick -40 safe_zones", "tick") == -40
-    assert number_after("page", "page") == 0 && number_after("", "page") == 0
 }

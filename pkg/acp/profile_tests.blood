@@ -133,32 +133,45 @@ test "locate program tells installed from missing" {
     }
 }
 
-test "the mock agent is found in out/ from the repo root and from pkg/, after the variable and PATH" {
-    provide { std.sys.SystemFs, std.sys.SystemEnv, std.sys.SystemProcess } {
-        let tmp = std.r#test.TempDir.with_prefix("zonda-mock-lookup")?
-        defer tmp.close_quiet()
-        let root = std.sys.Fs.resolve(tmp.path())?
-        let from_pkg = std.path.join(root, "pkg")
-        let on_path = std.path.join(root, "bin")
-        for dir in [from_pkg.clone(), on_path.clone(), std.path.join(root, "out")] { std.sys.Fs.make_dir_all(dir)? }
-        let env: std.sys.EnvMap = std.sys.EnvMap.from([("PATH", on_path.clone())])?
-
-        provide { std.sys.Env.Fixed(env.clone()) } {
-            assert (try find_mock_acp_binary_from(root)) is .Err(.MockBinaryNotFound)
-            let built = std.path.join(root, "out/zonda-mock-acp")
-            std.sys.write_text(built, "")?
-            assert find_mock_acp_binary_from(root)? == built
-            // Absolute and without `..`, since the agent is started in the project's folder.
-            assert find_mock_acp_binary_from(from_pkg)? == built
-
-            let installed = std.path.join(on_path, "zonda-mock-acp")
-            std.sys.write_text(installed, "")?
-            assert find_mock_acp_binary_from(root)? == installed
+test "the mock agent comes from the variable or PATH, never from the working folder" {
+    provide { std.sys.MemFs, std.sys.SystemProcess } {
+        // Relative paths are what a program sees of its working folder, here a downloaded project.
+        for dir in ["out", "../out", "/bin"] { std.sys.Fs.make_dir_all(dir)? }
+        for planted in ["zonda-mock-acp", "out/zonda-mock-acp", "../out/zonda-mock-acp"] {
+            std.sys.write_text(planted, "")?
+            assert profile_is_regular_file(planted)
         }
-        let named = std.path.join(root, "named")
-        std.sys.write_text(named, "")?
-        provide { std.sys.Env.Fixed(env.set("ZONDA_MOCK_ACP_BIN", named)?) } {
-            assert find_mock_acp_binary_from(root)? == named
+        for path in ["/bin", "", ":/bin:", ".:out:../out:/bin"] {
+            let env: std.sys.EnvMap = std.sys.EnvMap.from([("PATH", path.clone())])?
+            provide { std.sys.Env.Fixed(env) } {
+                assert (try find_mock_acp_binary()) is .Err(.MockBinaryNotFound)
+            }
+        }
+
+        std.sys.write_text("/bin/zonda-mock-acp", "")?
+        std.sys.write_text("/named", "")?
+        let env: std.sys.EnvMap = std.sys.EnvMap.from([("PATH", ".:out:/bin")])?
+        provide { std.sys.Env.Fixed(env.clone()) } {
+            assert find_mock_acp_binary()? == "/bin/zonda-mock-acp"
+        }
+        provide { std.sys.Env.Fixed(env.clone().set("ZONDA_MOCK_ACP_BIN", "/named")?) } {
+            assert find_mock_acp_binary()? == "/named"
+        }
+        // A mistyped variable is an error, not a reason to start another program.
+        provide { std.sys.Env.Fixed(env.set("ZONDA_MOCK_ACP_BIN", "/nmaed")?) } {
+            assert (try find_mock_acp_binary()) is .Err(.InvalidProfile { field: "ZONDA_MOCK_ACP_BIN", .. })
+        }
+    }
+}
+
+test "a relative ZONDA_MOCK_ACP_BIN becomes absolute, since the agent starts in the project's folder" {
+    provide { std.sys.SystemFs, std.sys.SystemProcess } {
+        // Any file will do: this package's manifest, from `pkg/` or from the repo root.
+        let relative = if profile_is_regular_file("acp/package.blood") { "acp/package.blood" } else { "pkg/acp/package.blood" }
+        let env: std.sys.EnvMap = std.sys.EnvMap.from([("ZONDA_MOCK_ACP_BIN", relative)])?
+        provide { std.sys.Env.Fixed(env) } {
+            let found = find_mock_acp_binary()?
+            assert found.starts_with("/") && found.ends_with("/pkg/acp/package.blood")
         }
     }
 }

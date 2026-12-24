@@ -17,21 +17,23 @@ struct McpServer {
     calls: u64 = 0
 }
 
-/// Finds it among the `mcpServers` of `session/new`.
-fn McpServer.find(servers: std.json.Value) -> Option<McpServer> {
+/// Finds it among the `mcpServers` of `session/new`, or says why there's none to use.
+fn McpServer.find(servers: std.json.Value) -> McpServer fails { McpFailure } {
     for i in 0..servers.len() {
         let .Some(server) = servers.at_view(i) else { break }
         let config = zonda.acp.McpServerConfig.from_json_value(server) ?? continue
         if config.name != zonda.acp.ZONDA_MCP_SERVER_NAME { continue }
         let .Http { url, headers } = config.transport else { continue }
-        let rest = std.text.strip_prefix(url, "http://") ?? return .None
+        let rest = std.text.strip_prefix(url, "http://") ?? fail unusable("its URL is not http")
         let slash = rest.find("/") ?? rest.len()
-        let address = zonda.client.validate_loopback_endpoint("${rest[..slash]}") ?? return .None
-        let token = std.text.strip_prefix(headers.lookup("Authorization") ?? "", "Bearer ") ?? return .None
-        return .Some(McpServer { address, route: if slash < rest.len() { "${rest[slash..]}" } else { "/" }, token })
+        let address = zonda.client.validate_loopback_endpoint("${rest[..slash]}") ?? fail unusable("its URL is not a loopback address with a port")
+        let token = std.text.strip_prefix(headers.lookup("Authorization") ?? "", "Bearer ") ?? fail unusable("it has no bearer token")
+        return McpServer { address, route: if slash < rest.len() { "${rest[slash..]}" } else { "/" }, token }
     }
-    .None
+    fail McpFailure { message: "no Zonda HTTP MCP server provided in session/new mcpServers" }
 }
+
+priv fn unusable(why: str) -> McpFailure { McpFailure { message: "cannot use the Zonda MCP server of session/new: $why" } }
 
 /// Sends one request and answers the whole reply.
 fn McpServer.ask(mut s: McpServer, method: str, params: str) -> std.json.Value needs {
@@ -88,28 +90,22 @@ enum Work {
     Inspect
     /// One Transaction with several Commands.
     Edit
-    /// Two Transactions.
-    EditTwice
-    /// Pictures of the first static and the first timed Deliverable.
-    Render
 }
 
 fn Work.asked_for(prompt: str) -> Option<Work> {
-    if prompt.contains("[mcp-render-frame]") { return .Some(.Render) }
-    if prompt.contains("[mcp-multi-tx]") { return .Some(.EditTwice) }
     if prompt.contains("[mcp-edit]") { return .Some(.Edit) }
     if prompt.contains("[mcp-inspect-only]") { return .Some(.Inspect) }
     .None
 }
 
-fn Agent.play_work(a: Agent, id: std.json.Value, session: str, work: Work, prompt: str) needs {
+fn Agent.play_work(a: Agent, id: std.json.Value, session: str, work: Work) needs {
     std.sys.Clock, std.sys.Net, std.sys.Poll, std.sys.Stdio
 } fails { std.sys.IoError } {
-    let .Some(server) = McpServer.find(a.session.mcp_servers) else { return refuse_without_server(id)? }
+    let server = try { McpServer.find(a.session.mcp_servers)? } catch { McpFailure { message } => return refuse(id, -32000, message)? }
     let call = "tc-${a.turns}-discover"
     start_tool(session, call, "Discover Zonda MCP tools", "read")?
     try {
-        let summary = a.do_work(mut server, session, work, prompt)?
+        let summary = a.do_work(mut server, session, work)?
         end_tool(session, call, "completed", "{\"summary\":${quote(summary)}}")?
         say(session, summary)?
         end_turn(id)?
@@ -122,12 +118,8 @@ fn Agent.play_work(a: Agent, id: std.json.Value, session: str, work: Work, promp
     }
 }
 
-fn refuse_without_server(id: std.json.Value) needs { std.sys.Stdio } fails { std.sys.IoError } {
-    refuse(id, -32000, "no Zonda HTTP MCP server provided in session/new mcpServers")?
-}
-
 /// Answers what the turn did, in a sentence.
-priv fn Agent.do_work(a: Agent, mut server: McpServer, session: str, work: Work, prompt: str) -> str needs {
+priv fn Agent.do_work(a: Agent, mut server: McpServer, session: str, work: Work) -> str needs {
     std.sys.Clock, std.sys.Net, std.sys.Poll, std.sys.Stdio
 } fails { std.sys.IoError, McpFailure } {
     let tools = server.greet()?
@@ -136,31 +128,21 @@ priv fn Agent.do_work(a: Agent, mut server: McpServer, session: str, work: Work,
     let project = at(inspected, ["structuredContent", "project"]) ?? .Null
     let title = text_at(project, ["title"]) ?? "unknown"
     if work == .Inspect { return "Discovered $tools MCP tools and inspected project '$title'." }
-    if work == .Render {
-        let count = a.render(mut server, session, project, prompt)?
-        return "Rendered $count visual QA frame(s) for '$title'."
-    }
 
     let _ = server.call("inspect_copy_docs", folder)?
     let call = "tc-${a.turns}-edit"
     start_tool(session, call, "Dispatch Zonda Transaction via MCP", "edit")?
-    if work == .Edit {
-        let revision = a.dispatch(mut server, "AI MCP multi-edit (Composition + Copy Docs)", [
-            rename_page("AI Updated Slide 1"),
-            write_doc("docs/caption.md", "# Launch Caption\n\nUpdated by mock ACP agent via Zonda MCP.\n"),
-            write_doc("docs/notes.md", "# AI Turn Notes\n\nCreated during MCP edit turn.\n"),
-        ])?
-        end_tool(session, call, "completed", "{\"revision\":$revision}")?
-        return "Inspected '$title' and committed multi-edit MCP Transaction (rev $revision)."
-    }
-    let first = a.dispatch(mut server, "AI MCP edit 1 (Composition)", [rename_page("Multi-Tx Slide 1")])?
-    let second = a.dispatch(mut server, "AI MCP edit 2 (Copy Doc)", [write_doc("docs/caption.md", "# Launch Caption\n\nUpdated in second MCP Transaction.\n")])?
-    end_tool(session, call, "completed", "{\"revisions\":[$first,$second]}")?
-    "Committed 2 MCP Transactions in one turn (revs $first, $second)."
+    let revision = a.commit(mut server, "AI MCP multi-edit (Composition + Copy Docs)", [
+        rename_page("AI Updated Slide 1"),
+        write_doc("docs/caption.md", "# Launch Caption\n\nUpdated by mock ACP agent via Zonda MCP.\n"),
+        write_doc("docs/notes.md", "# AI Turn Notes\n\nCreated during MCP edit turn.\n"),
+    ])?
+    end_tool(session, call, "completed", "{\"revision\":$revision}")?
+    "Inspected '$title' and committed multi-edit MCP Transaction (rev $revision)."
 }
 
 /// Commits `commands` as one Transaction and answers the revision it made.
-priv fn Agent.dispatch(a: Agent, mut server: McpServer, label: str, commands: Vec<str>) -> u64 needs {
+priv fn Agent.commit(a: Agent, mut server: McpServer, label: str, commands: Vec<str>) -> u64 needs {
     std.sys.Clock, std.sys.Net, std.sys.Poll
 } fails { McpFailure } {
     let result = server.call("dispatch_transaction", """
@@ -179,69 +161,4 @@ priv fn write_doc(path: str, content: str) -> str {
     """
     {"type":"upsert_copy_doc","path":${quote(path)},"content":${quote(content)}}
     """
-}
-
-/// Renders a page of the first static Deliverable and a moment of the first timed one, and answers
-/// how many there were. The prompt may say `page N`, `tick N` and `safe_zones`.
-priv fn Agent.render(a: Agent, mut server: McpServer, session: str, project: std.json.Value, prompt: str) -> u64 needs {
-    std.sys.Clock, std.sys.Net, std.sys.Poll, std.sys.Stdio
-} fails { std.sys.IoError, McpFailure } {
-    let call = "tc-${a.turns}-render-frame"
-    start_tool(session, call, "Visual QA render_frame via MCP", "read")?
-    let targets = [
-        ("static", "{\"kind\":\"page\",\"page_index\":${number_after(prompt, "page")}}"),
-        ("timed", "{\"kind\":\"tick\",\"ticks\":${number_after(prompt, "tick")}}"),
-    ]
-    let renders: Vec<str> = []
-    for (kind, target) in targets {
-        let .Some(deliverable) = first_deliverable(project, kind) else { continue }
-        let result = server.call("render_frame", """
-            {"project_dir":${quote(a.session.cwd)},"deliverable_id":${quote(deliverable)},"target":$target,"show_safe_zones":${prompt.contains("safe_zones")}}
-            """)?
-        renders.push(describe_render(result)?)
-    }
-    if renders.is_empty() { fail McpFailure { message: "no static or timed deliverables found to render" } }
-    end_tool(session, call, "completed", "{\"renders\":[${std.text.join(renders, ",")}]}")?
-    renders.len()
-}
-
-/// The first Deliverable, by id, whose Composition is of this kind.
-priv fn first_deliverable(project: std.json.Value, kind: str) -> Option<str> {
-    let .Some(.Object { keys, .. }) = at(project, ["deliverables"]) else { return .None }
-    let ids: Vec<str> = []
-    for i in 0..keys.len() { ids.push(keys.get(i).clone()) }
-    ids.sort()
-    for id in ids {
-        let .Some(composition) = text_at(project, ["deliverables", id.clone(), "composition_id"]) else { continue }
-        if text_at(project, ["compositions", composition, "body", "kind"]) is .Some(found) && found == kind { return .Some(id.clone()) }
-    }
-    .None
-}
-
-/// The number that follows `word` in the prompt, or zero.
-fn number_after(prompt: str, word: str) -> i64 {
-    let words = std.text.split_whitespace(prompt)
-    for i in 1..words.len() {
-        if !std.text.eq_ignore_ascii_case(words[i - 1], word) { continue }
-        let digits = std.text.trim_bytes(words[i]) { b => !(b >= '0' && b <= '9') && b != '-' }
-        let number: Option<i64> = try std.num.parse_i64(digits)
-        if number is .Some(n) { return n }
-    }
-    0
-}
-
-/// The parts of a `render_frame` result that a test looks at, without the picture itself.
-fn describe_render(result: std.json.Value) -> str fails { McpFailure } {
-    let content = at(result, ["structuredContent"]) ?? fail McpFailure { message: "render_frame result missing structuredContent" }
-    let fields: Vec<str> = []
-    for name in ["deliverable_id", "composition_id", "target", "output_path", "relative_path", "width", "height", "mime_type", "sha256"] {
-        fields.push("\"$name\":${json_or_null(at(content, [name.clone()]))}")
-    }
-    let items = at(result, ["content"]) ?? .Null
-    let has_picture = false
-    for i in 0..items.len() {
-        let .Some(item) = items.at_view(i) else { break }
-        if text_at(item, ["type"]) == .Some("image") && text_at(item, ["mimeType"]) == .Some("image/png") && (text_at(item, ["data"]) ?? "") != "" { has_picture = true }
-    }
-    "{${std.text.join(fields, ",")},\"has_image_content\":$has_picture}"
 }

@@ -1,7 +1,7 @@
 /// The agent: its session, and how it plays each prompt.
 namespace mock_acp
 
-/// How long a `[slow]` turn takes when `--delay-ms` doesn't say.
+/// How long a `[slow]` turn takes.
 const SLOW_MS: u64 = 5_000
 
 struct Session {
@@ -29,11 +29,12 @@ pub fn Agent.new(move options: Options) -> Agent {
     Agent { options, inbox: Inbox.new(), session: Session { config } }
 }
 
-/// Answers messages until stdin closes or a turn ends the agent. Fails when stdout is gone.
+/// Answers messages until stdin closes or a turn ends the agent. Fails when stdout is gone or a
+/// line is too long.
 pub fn Agent.run(mut a: Agent) needs {
     std.sys.Clock, std.sys.Fs, std.sys.Net, std.sys.Poll, std.sys.Stdio
 } fails { std.sys.IoError } {
-    while a.inbox.next(.None) is .Message { value } {
+    while a.inbox.next(.None)? is .Message { value } {
         let .Some(method) = text_at(value, ["method"]) else { continue }
         // A notification gets no answer, and outside a turn there's nothing to cancel.
         let .Some(id) = at(value, ["id"]) else { continue }
@@ -181,23 +182,20 @@ priv fn Agent.play(mut a: Agent, id: std.json.Value, message: std.json.Value) ->
     } else if prompt.text.contains("[mcp-script]") {
         a.play_script(id, session)?
     } else if Work.asked_for(prompt.text) is .Some(work) {
-        a.play_work(id, session, work, prompt.text)?
+        a.play_work(id, session, work)?
     } else if prompt.text.contains("[oversize]") {
         // This and the next two break the client's limits, so the turn has no end.
         say(session, "x".repeat(8192))?
     } else if prompt.text.contains("[deep-json]") {
-        start_tool(session, "tc-deep", "Deep", "read", "in_progress", "${"[".repeat(80)}0${"]".repeat(80)}")?
+        notify(session, """
+            {"sessionUpdate":"tool_call","toolCallId":"tc-deep","title":"Deep","status":"in_progress","rawInput":${"[".repeat(80)}0${"]".repeat(80)}}
+            """)?
     } else if prompt.text.contains("[malformed]") {
         send("{not valid json!!!")?
     } else if prompt.text.contains("[hang-ignore-cancel]") {
         start_tool(session, "tc-${a.turns}-hang", "Unresponsive step", "exec")?
         // Deaf to `session/cancel` and to the end of stdin, until the client kills it.
         while true { std.sys.Clock.sleep(std.time.seconds(60)) }
-    } else if prompt.text.contains("[huge-step]") {
-        let blob = "{\"blob\":\"${"B".repeat(256 * 1024)}\"}"
-        start_tool(session, "tc-${a.turns}-huge", "Huge payload step", "read", "in_progress", blob)?
-        end_tool(session, "tc-${a.turns}-huge", "completed", blob)?
-        end_turn(id)?
     } else if prompt.text.contains("[permission-risky]") {
         return a.ask_permission(id, session, [REJECT, Choice { name: "Allow once", ..ALLOW }, ALLOW_ALWAYS])?
     } else if prompt.text.contains("[permission-reject-only]") {
@@ -210,7 +208,7 @@ priv fn Agent.play(mut a: Agent, id: std.json.Value, message: std.json.Value) ->
     true
 }
 
-/// A turn that inspects the project and repeats the prompt. `[slow]` and `--delay-ms` stretch it,
+/// A turn that inspects the project and repeats the prompt. `[slow]` stretches it,
 /// `session/cancel` cuts the wait short, and `[exit-after-turn]` ends the agent afterwards.
 priv fn Agent.play_plainly(mut a: Agent, id: std.json.Value, session: str, prompt: Prompt) -> bool needs {
     std.sys.Clock, std.sys.Poll, std.sys.Stdio
@@ -219,12 +217,11 @@ priv fn Agent.play_plainly(mut a: Agent, id: std.json.Value, session: str, promp
     start_tool(session, call, "Inspect project", "read", "in_progress", """
         {"turn":${a.turns},"prompt":${quote(prompt.text)}}
         """)?
-    if a.options.delay_ms > 0 || prompt.text.contains("[slow]") {
+    if prompt.text.contains("[slow]") {
         say(session, "Turn ${a.turns} started... ")?
-        let ms = if a.options.delay_ms > 0 { a.options.delay_ms } else { SLOW_MS }
-        let until = std.sys.Clock.now().saturating_add(ms.saturating_mul(1_000_000))
+        let until = std.sys.Clock.now() + SLOW_MS * 1_000_000
         loop {
-            match a.inbox.next(.Some(until)) {
+            match a.inbox.next(.Some(until))? {
                 .Quiet => break,
                 .Closed => return false,
                 .Message { value } => if text_at(value, ["method"]) == .Some("session/cancel") {

@@ -2,8 +2,7 @@
 ///
 /// `steps` holds the calls: `tool`, `arguments`, and optionally `id`, `title`, `kind` and
 /// `poll_until_terminal`, which repeats the call until its job has ended. In the arguments,
-/// `"project_dir": "$CWD"` and `"job_id": "$LAST_JOB_ID"` are filled in. `require_context` holds
-/// what the session's Zonda context must say: `locale`, `brand_kit_id` and `required_skills`.
+/// `"project_dir": "$CWD"` and `"job_id": "$LAST_JOB_ID"` are filled in.
 namespace mock_acp
 
 const MAX_SCRIPT_BYTES: u64 = 2 * 1024 * 1024
@@ -27,7 +26,7 @@ priv fn unreadable(path: str, why: std.sys.IoError) -> McpFailure {
 fn Agent.play_script(a: Agent, id: std.json.Value, session: str) needs {
     std.sys.Clock, std.sys.Fs, std.sys.Net, std.sys.Poll, std.sys.Stdio
 } fails { std.sys.IoError } {
-    let .Some(server) = McpServer.find(a.session.mcp_servers) else { return refuse_without_server(id)? }
+    let server = try { McpServer.find(a.session.mcp_servers)? } catch { McpFailure { message } => return refuse(id, -32000, message)? }
     try {
         let count = a.run_script(mut server, session)?
         say(session, "Completed scripted ACP turn ($count MCP step(s)).")?
@@ -44,7 +43,6 @@ priv fn Agent.run_script(a: Agent, mut server: McpServer, session: str) -> u64 n
 } fails { std.sys.IoError, McpFailure } {
     let .Some(path) = a.options.script else { fail McpFailure { message: "missing --script <path> CLI argument for [mcp-script]" } }
     let script = load_script(path)?
-    if at(script, ["require_context"]) is .Some(wanted) { check_context(wanted, a.session.context)? }
     let _ = server.greet()?
     let steps = at(script, ["steps"]) ?? .Null
     if !steps.is_array() { fail McpFailure { message: "script JSON missing `steps` array" } }
@@ -62,12 +60,7 @@ priv fn Agent.run_script(a: Agent, mut server: McpServer, session: str) -> u64 n
         try {
             let result = if polls { poll(mut server, name, tool, arguments)? } else { server.call(tool, arguments)? }
             if text_at(result, ["structuredContent", "job", "job_id"]) is .Some(job) { last_job = .Some(job) }
-            let output = if tool == "render_frame" {
-                "{\"renders\":[${describe_render(result)?}]}"
-            } else {
-                "{\"tool\":${quote(tool)},\"structuredContent\":${json_or_null(at(result, ["structuredContent"]))}}"
-            }
-            end_tool(session, call, "completed", output)?
+            end_tool(session, call, "completed", "{\"tool\":${quote(tool)},\"structuredContent\":${json_or_null(at(result, ["structuredContent"]))}}")?
         } catch {
             McpFailure { message } => {
                 end_tool(session, call, "failed", "{\"error\":${quote(message)}}")?
@@ -111,30 +104,4 @@ fn fill_in(arguments: Option<std.json.Value>, step: str, cwd: str, last_job: Opt
         fields.push("${quote(name)}:$filled")
     }
     "{${std.text.join(fields, ",")}}"
-}
-
-/// Fails unless the session's Zonda context says what the script wants.
-fn check_context(wanted: std.json.Value, context: Option<std.json.Value>) fails { McpFailure } {
-    let .Some(actual) = context else {
-        fail McpFailure { message: "script required zondaContext but none was received in session/new or session/prompt" }
-    }
-    check_context_text("locale", text_at(wanted, ["locale"]), text_at(actual, ["locale"]))?
-    check_context_text("brand_kit_id", text_at(wanted, ["brand_kit_id"]), text_at(actual, ["brand_kit", "brand_kit_id"]))?
-    let active: Vec<str> = []
-    let skills = at(actual, ["skills"]) ?? .Null
-    for i in 0..skills.len() {
-        if skills.at_view(i) is .Some(skill) && text_at(skill, ["id"]) is .Some(id) { active.push(id) }
-    }
-    let required = at(wanted, ["required_skills"]) ?? .Null
-    for i in 0..required.len() {
-        if required.at_view(i) is .Some(skill) && skill.as_str() is .Some(id) && !active.contains(id) {
-            fail McpFailure { message: "zondaContext missing required active skill `$id`; received [${std.text.join(active, ", ")}]" }
-        }
-    }
-}
-
-priv fn check_context_text(name: str, wanted: Option<str>, actual: Option<str>) fails { McpFailure } {
-    if wanted.is_some() && actual != wanted {
-        fail McpFailure { message: "zondaContext $name mismatch: expected `${wanted ?? ""}`, got `${actual ?? "none"}`" }
-    }
 }

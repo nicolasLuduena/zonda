@@ -4,6 +4,9 @@ namespace mock_acp
 /// The longest line the agent takes: twice what `zonda.acp` sends by default.
 const MAX_LINE_BYTES: u64 = 2 * zonda.acp.DEFAULT_MAX_OUTBOUND_PROMPT_BYTES
 
+/// How deep a message may nest, as in the Rust mock. A deeper one is skipped like any other junk.
+const MAX_JSON_DEPTH: u64 = 128
+
 pub enum Heard {
     Message { value: std.json.Value }
     /// Nothing came in time.
@@ -21,8 +24,8 @@ pub struct Inbox {
 pub fn Inbox.new() -> Inbox { Inbox { bytes: std.bytes.Bytes.new() } }
 
 /// The next message, skipping lines that aren't JSON. With `until`, waits no longer than that time
-/// on `std.sys.Clock`.
-pub fn Inbox.next(mut i: Inbox, until: Option<u64>) -> Heard needs { std.sys.Clock, std.sys.Poll, std.sys.Stdio } {
+/// on `std.sys.Clock`. Fails when a line is longer than `MAX_LINE_BYTES`.
+pub fn Inbox.next(mut i: Inbox, until: Option<u64>) -> Heard needs { std.sys.Clock, std.sys.Poll, std.sys.Stdio } fails { std.sys.IoError } {
     loop {
         while i.take_line() is .Some(line) {
             if parse(line) is .Some(value) { return .Message { value } }
@@ -30,7 +33,8 @@ pub fn Inbox.next(mut i: Inbox, until: Option<u64>) -> Heard needs { std.sys.Clo
         if i.ended { return .Closed }
         if until is .Some(at) && !stdin_ready(at) { return .Quiet }
         let got: u64 = std.sys.Stdio.read_in(mut i.bytes) ?? 0
-        i.ended = got == 0 || i.bytes.len() > MAX_LINE_BYTES
+        i.ended = got == 0
+        if i.bytes.len() > MAX_LINE_BYTES { fail std.sys.IoError { kind: .Invalid, path: "line of over $MAX_LINE_BYTES bytes on stdin" } }
     }
 }
 
@@ -69,7 +73,7 @@ priv fn stdin_ready(until: u64) -> bool needs { std.sys.Clock, std.sys.Poll } {
 
 /// A JSON value from bytes that came from elsewhere, or `.None`.
 fn parse(bytes: [u8]) -> Option<std.json.Value> {
-    zonda.acp.validate_json_depth(bytes, zonda.acp.DEFAULT_MAX_ACP_JSON_DEPTH) ?? return .None
+    zonda.acp.validate_json_depth(bytes, MAX_JSON_DEPTH) ?? return .None
     .Some(std.json.Value.parse_bytes(bytes) ?? return .None)
 }
 
@@ -84,12 +88,9 @@ fn json_or_null(value: Option<std.json.Value>) -> str {
 
 /// What `path` leads to from `v`, one name to a step.
 fn at(v: std.json.Value, path: [str]) -> Option<std.json.Value> {
-    let here = v.clone()
-    for name in path {
-        let .Some(next) = here.get_view(name) else { return .None }
-        here = next.to_owned()
-    }
-    .Some(here)
+    if path.is_empty() { return .Some(v.clone()) }
+    let .Some(next) = v.get_view(path[0]) else { return .None }
+    at(next, path[1..])
 }
 
 fn text_at(v: std.json.Value, path: [str]) -> Option<str> {

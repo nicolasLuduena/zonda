@@ -23,7 +23,7 @@ There are three nested Blood workspaces. Blood loads the whole workspace even wh
 
 `tools/blood` is the pinned `0.0.19` toolchain and fetches what it lacks (toolchain, `wgpu-native`, HarfBuzz) into `${ZONDA_BLOOD_CACHE:-$HOME/.cache/zonda}`. Read `tools/blood guide`, `guide std`, `guide ffi` before writing Blood; the language is newer than your training.
 
-19 tests of `pkg/acp` start the mock agent (`apps/mock_acp`) and fail with `MockBinaryNotFound` until you build it: `tools/blood build mock_acp.main -o out/zonda-mock-acp`, from `.`. They look in `out/`; `ZONDA_MOCK_ACP_BIN` names another one.
+The tests in `pkg/acp/acceptance_client_tests.blood` start the mock agent (`apps/mock_acp`) and fail with `MockBinaryNotFound` until you build it: `tools/blood build mock_acp.main -o out/zonda-mock-acp`, from `.`. They look in `out/`; `ZONDA_MOCK_ACP_BIN` names another one. The daemon never looks in its working folder, only beside itself and on `PATH`.
 
 Commit new files before timing a build: uncommitted ones make checks several times slower.
 
