@@ -83,7 +83,7 @@ Good to know:
 | `media` | left, Media (`resource-slot-media-body`); the tab counts missing files |
 | `presets` | right, Edit, while nothing is picked |
 | `inspector` | right, Edit |
-| `chat` | right, Chat: `view`, `view_composer` at the foot, `view_banner` below the tabs; `waits_for_answer` marks the tab |
+| `chat` | right, Chat: `view_header` (name, list of conversations, New), `view`, `view_composer` at the foot, `view_banner` below the tabs; `waits_for_answer` marks the tab. `view_connect_place` is the empty place for connecting an AI |
 | `skills` | over the message box (`skills-popover`), from the button `btn-composer-skills` |
 | `copy_docs` | right, Caption; `view_drafts` when no project is open |
 | `transcript` | right, Transcript, only for what runs in time |
