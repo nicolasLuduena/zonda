@@ -109,7 +109,8 @@ fn plan_agent(
 /// always left again.
 linear struct AgentRoom { cwd: str, priv lock: Option<std.os.Fd> }
 
-fn AgentRoom.enter(p: AgentPlan) -> AgentRoom needs { std.sys.Fs } fails { Failure } {
+/// Fails once it is not `wanted` any more, should another program keep the folder to itself.
+fn AgentRoom.enter(p: AgentPlan, wanted: || -> bool) -> AgentRoom needs { std.sys.Clock, std.sys.Fs } fails { Failure } {
     if p.project != "" { return AgentRoom { cwd: p.project.clone(), lock: .None } }
     let .Some(agents) = p.agents_dir else { fail Failure { message: "this Zonda has no folder to run agents in" } }
     let cwd = std.path.join(agents, no_project_folder(p.profile.kind))
@@ -122,7 +123,17 @@ fn AgentRoom.enter(p: AgentPlan) -> AgentRoom needs { std.sys.Fs } fails { Failu
     let ready = try {
         if (try std.sys.Fs.lock(lock, .ExclusiveNonBlocking)) is .Ok(_) { empty_folder(cwd)? }
         // Waits at most for somebody else to empty it.
-        std.sys.Fs.lock(lock, .Shared)?
+        loop {
+            match (try std.sys.Fs.lock(lock, .SharedNonBlocking)) {
+                .Ok(_) => break,
+                .Err(e) => {
+                    if e.kind != .WouldBlock || !wanted() { fail e }
+                    std.sys.Clock.sleep(std.time.millis(10))
+                },
+            }
+        }
+        // Whoever emptied it looked at it then.
+        check_folder(cwd)?
     }
     if move ready is .Err(std.sys.IoError { kind, .. }) {
         std.sys.Fs.close_quiet(move lock)
@@ -139,9 +150,13 @@ fn AgentRoom.leave(move r: AgentRoom) needs { std.sys.Fs } {
 /// Makes the folder `path`, or empties it.
 priv fn empty_folder(path: str) needs { std.sys.Fs } fails { std.sys.IoError } {
     if !std.sys.Fs.exists(path)? { std.sys.Fs.create_dir_mode(path, 0o700)? }
-    // Not a link to somewhere else.
-    if !(std.sys.Fs.stat(path)?.kind is .Dir) { fail std.sys.io(.NotDir, path) }
+    check_folder(path)?
     for left in std.sys.Fs.list(path)? { std.sys.Fs.remove_tree(std.path.join(path, left.name)) ?? () }
+}
+
+/// Fails unless `path` is a folder itself, not a link to one somewhere else.
+priv fn check_folder(path: str) needs { std.sys.Fs } fails { std.sys.IoError } {
+    if !(std.sys.Fs.stat(path)?.kind is .Dir) { fail std.sys.io(.NotDir, path) }
 }
 
 /// One thing to wait for an agent with.
@@ -163,6 +178,7 @@ fn agent_step(mut s: zonda.acp.AcpSession, step: AgentStep, wanted: || -> bool) 
     }
     let deadline = std.sys.Clock.now() + limit_ns
     loop {
+        if !wanted() { fail zonda.acp.AcpError.SessionClosed }
         let is_done = match step {
             .Start { .. } => s.start_within(AGENT_LOOK_NS)?,
             .AskState => s.auth_state_within(AGENT_LOOK_NS)?.is_some(),
@@ -170,7 +186,6 @@ fn agent_step(mut s: zonda.acp.AcpSession, step: AgentStep, wanted: || -> bool) 
             .SignIn { method: id } => s.sign_in_within(id, AGENT_LOOK_NS)?,
         }
         if is_done { return }
-        if !wanted() { fail zonda.acp.AcpError.SessionClosed }
         if std.sys.Clock.now() >= deadline {
             if step is .AskState { return }
             fail zonda.acp.AcpError.no_answer(method)
@@ -202,7 +217,7 @@ fn offers_of(s: zonda.acp.AcpSession) -> Vec<zonda.acp.AuthMethod> needs { std.s
 
 /// Starts the agent and answers in which state it is.
 fn check_agent(p: AgentPlan, wanted: || -> bool) -> ChatAgentStatusResponse needs { std.sys.Clock, std.sys.Env, std.sys.Fs, std.sys.Process } {
-    let room = match (try AgentRoom.enter(p)) {
+    let room = match (try AgentRoom.enter(p, wanted)) {
         .Ok(r) => move r,
         .Err(Failure { message }) => return p.failed(.HostRejected { reason: message }),
     }
@@ -282,7 +297,7 @@ enum SignInChoice {
 /// Answers what the agent offers, and what went wrong.
 fn AgentPlan.sign_in(p: AgentPlan, method_id: Option<str>, wanted: || -> bool) -> (Vec<zonda.acp.AuthMethod>, Option<SignInProblem>)
     needs { std.sys.Clock, std.sys.Env, std.sys.Fs, std.sys.Process } fails { SignInRefusal } {
-    let room = match (try AgentRoom.enter(p)) {
+    let room = match (try AgentRoom.enter(p, wanted)) {
         .Ok(r) => move r,
         .Err(Failure { message }) => return ([], .Some(.Broken { error: .HostRejected { reason: message } })),
     }
