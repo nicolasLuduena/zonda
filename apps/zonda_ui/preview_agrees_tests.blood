@@ -1,0 +1,516 @@
+/// What a preview must agree with and must not touch: the whole canvas pane, the playhead, a project that
+/// moves on, and everybody else who follows the project. On a real daemon, as in `preview_tests.blood`.
+namespace zonda_ui
+
+fn Eye.tree(e: Eye) -> probe.Tree { probe.Tree.of_scene(e.scene) }
+
+fn Eye.has(e: Eye, key: str) -> bool { e.tree().find(key) is .Some(_) }
+
+fn Eye.text(e: Eye, key: str) -> str { if e.tree().find(key) is .Some(one) { one.text ?? "" } else { "" } }
+
+/// Where the canvas is in the window.
+fn Eye.slot(e: Eye) -> [f64; 4] { if e.tree().find("canvas-gpu-viewport") is .Some(one) { one.rect } else { [0.0, 0.0, 0.0, 0.0] } }
+
+fn change_all(move commands: Vec<zonda.proto.Command>) -> str fails { zonda.proto.ProtoError } { zonda.proto.Transaction.new("Try", move commands)?.to_json_pretty()? }
+
+/// The deck's deliverable, on another composition.
+fn show_in_deck(composition: str) -> str fails { zonda.proto.ProtoError } { change_of(.UpdateDeliverable { deliverable_id: "deliv-deck", composition_id: .Some(composition.clone()) })? }
+
+/// Takes in news until `m` of the project is there, for 10 s at most.
+fn hear_until(mut app: Shell, news: std.sync.Channel<News>, is_there: |Mirror| -> bool) -> bool needs { std.sys.Clock } {
+    let until = std.sys.Clock.now() + 10_000_000_000
+    loop {
+        if app.desk.mirror is .Some(m) && is_there(m) { return true }
+        if std.sys.Clock.now() > until { return false }
+        if news.recv_timeout(20_000_000) is .Ok(one) { app.take_in(move one) }
+    }
+}
+
+/// A project without anything gets its first output.
+fn try_empty(mut app: Shell, mut eye: Eye, dir: str, paths: zonda.client.DaemonPaths, orders: std.sync.Channel<Request>, news: std.sync.Channel<News>, jobs: std.sync.Channel<PreviewJob>, answers: std.sync.Channel<PreviewAnswer>)
+    needs {
+        ui.WindowHost, ui.LinuxDesktop, std.sys.Clock, std.sys.Fs, std.sys.Stdio, std.sys.Net, std.sys.Poll, std.sys.Random, std.os.Libc, player.Media, ui.LinuxGpu
+        render.Wgpu, render.Memory, render.WgpuCallbacks, text.TextFfi, std.Unsafe
+    } fails { std.sys.IoError, std.Malformed, zonda.picture.PictureError, zonda.proto.ProtoError, zonda.doc.DocError, zonda.time.TimeError, zonda.client.ClientError, zonda.snapshots.SnapshotError } {
+    eye.frames(mut app, orders, news, jobs, answers)
+    assert !eye.has("canvas-gpu-viewport") && !eye.has("canvas-viewport-bar")
+    let first = change_all([
+        .CreateComposition { composition: zonda.doc.Composition { id: "comp-deck", name: "Deck", body: .Static { pages: [page_of("one", RED)] } } }
+        .CreateDeliverable { deliverable: zonda.doc.Deliverable { id: "deliv-deck", name: "Launch", composition_id: "comp-deck", format: .Png, width: 320, height: 240 } }
+    ])?
+    app.do_ask(.Layers, ask_for("First", first))
+    eye.frames(mut app, orders, news, jobs, answers)
+    assert app.desk.is_previewing() && eye.has("canvas-viewport-bar")
+    assert count_of(eye.canvas()?, RED) > 5000
+    assert eye.tree().find("canvas-active-deliverable-badge") is .Some(badge) && (badge.label ?? "").contains("Launch")
+    app.do_ask(.Layers, .EndPreview)
+    eye.frames(mut app, orders, news, jobs, answers)
+    assert !eye.has("canvas-gpu-viewport")
+    let .Some(m) = app.desk.mirror else { assert false; return }
+    assert m.revision == 0 && m.project.compositions.is_empty()
+
+    // Kept, it looks the same.
+    app.do_ask(.Layers, ask_for("First", first))
+    eye.frames(mut app, orders, news, jobs, answers)
+    let (seen, slot) = (eye.canvas()?, eye.slot())
+    app.do_ask(.Layers, .Edit { tag: "first", transaction: first })
+    eye.frames(mut app, orders, news, jobs, answers)
+    assert !app.desk.is_previewing() && eye.slot() == slot && largest_step(eye.canvas()?, seen) <= 1
+}
+
+/// From pages to a reel and back: the pane has the parts and the room of what it shows.
+fn try_kinds(mut app: Shell, mut eye: Eye, dir: str, paths: zonda.client.DaemonPaths, orders: std.sync.Channel<Request>, news: std.sync.Channel<News>, jobs: std.sync.Channel<PreviewJob>, answers: std.sync.Channel<PreviewAnswer>)
+    needs {
+        ui.WindowHost, ui.LinuxDesktop, std.sys.Clock, std.sys.Fs, std.sys.Stdio, std.sys.Net, std.sys.Poll, std.sys.Random, std.os.Libc, player.Media, ui.LinuxGpu
+        render.Wgpu, render.Memory, render.WgpuCallbacks, text.TextFfi, std.Unsafe
+    } fails { std.sys.IoError, std.Malformed, zonda.picture.PictureError, zonda.proto.ProtoError, zonda.doc.DocError, zonda.time.TimeError, zonda.client.ClientError, zonda.snapshots.SnapshotError } {
+    let daemon = daemon_of(paths)?
+    eye.frames(mut app, orders, news, jobs, answers)
+    app.do_ask(.Layers, .SelectDeliverable(.Some("deliv-deck")))
+    eye.frames(mut app, orders, news, jobs, answers)
+    let _ = daemon.call("/v1/projects/snapshots/create", .Some("{\"project_dir\":${json_text(dir)},\"label\":\"pages\"}"))?
+    let pages = zonda.snapshots.list_snapshots(dir)?[0].snapshot_id.clone()
+    let (page_slot, page_picture) = (eye.slot(), eye.canvas()?)
+    let page_title = eye.text("canvas-dimensions-pill")
+    assert eye.has("slot-slide-strip") && !eye.has("slot-video-transport") && count_of(page_picture, RED) > 5000
+
+    // The reel in place of the pages.
+    app.do_ask(.Layers, ask_for("Reel", show_in_deck("comp-reel")?))
+    eye.frames(mut app, orders, news, jobs, answers)
+    assert app.desk.is_previewing()
+    assert !eye.has("slot-slide-strip") && eye.has("slot-video-transport") && eye.has("video-hud-overlay") && eye.has("timeline-lane-video") && eye.has("video-viewport-bar")
+    assert eye.text("video-hud-timecode") != ""
+    let (reel_slot, reel_picture) = (eye.slot(), eye.canvas()?)
+    // Nothing of it can be worked on, for the project has no such clip.
+    let cmds = ui.Cmds.new<Msg>()
+    app.on(Msg.Panel(.Timeline(.SelectClip { track_id: "track-v1", clip_id: "clip-1", is_audio: false })), mut cmds)
+    assert !app.desk.is_previewing() && app.panels.timeline.selected_clip is .None
+    app.on(Msg.Panel(.Player(.Toggle)), mut cmds)
+    app.on(Msg.Panel(.Timeline(.Split)), mut cmds)
+    assert !app.panels.player.playing && app.errands.is_empty()
+    eye.frames(mut app, orders, news, jobs, answers)
+    assert eye.slot() == page_slot && eye.canvas()? == page_picture
+
+    // Kept, the reel has the same room and nearly the same picture.
+    app.do_ask(.Layers, .Edit { tag: "reel", transaction: show_in_deck("comp-reel")? })
+    eye.frames(mut app, orders, news, jobs, answers)
+    assert !app.desk.is_previewing() && eye.slot() == reel_slot
+    let film = eye.canvas()?
+    let apart = parts_apart(film, reel_picture)
+    std.sys.Stdio.eprintln("the reel and its preview differ in $apart of 1000 pixels")
+    assert apart <= 80
+
+    // And back, to the older version.
+    app.do_ask(.Layers, .Preview { label: "pages", change: .Snapshot(pages) })
+    eye.frames(mut app, orders, news, jobs, answers)
+    assert app.desk.is_previewing()
+    assert eye.has("slot-slide-strip") && !eye.has("slot-video-transport") && !eye.has("video-hud-overlay")
+    assert eye.slot() == page_slot && eye.text("canvas-dimensions-pill") == page_title && largest_step(eye.canvas()?, page_picture) <= 1
+    app.do_ask(.Layers, .EndPreview)
+    eye.frames(mut app, orders, news, jobs, answers)
+    assert eye.slot() == reel_slot && eye.has("slot-video-transport") && !eye.has("slot-slide-strip")
+}
+
+/// A page of another size, one with effects of its own, and the texture afterwards.
+fn try_page(mut app: Shell, mut eye: Eye, dir: str, paths: zonda.client.DaemonPaths, orders: std.sync.Channel<Request>, news: std.sync.Channel<News>, jobs: std.sync.Channel<PreviewJob>, answers: std.sync.Channel<PreviewAnswer>)
+    needs {
+        ui.WindowHost, ui.LinuxDesktop, std.sys.Clock, std.sys.Fs, std.sys.Stdio, std.sys.Net, std.sys.Poll, std.sys.Random, std.os.Libc, player.Media, ui.LinuxGpu
+        render.Wgpu, render.Memory, render.WgpuCallbacks, text.TextFfi, std.Unsafe
+    } fails { std.sys.IoError, std.Malformed, zonda.picture.PictureError, zonda.proto.ProtoError, zonda.doc.DocError, zonda.time.TimeError, zonda.client.ClientError, zonda.snapshots.SnapshotError } {
+    eye.frames(mut app, orders, news, jobs, answers)
+    app.do_ask(.Layers, .SelectDeliverable(.Some("deliv-deck")))
+    eye.frames(mut app, orders, news, jobs, answers)
+    let (slot, before) = (eye.slot(), eye.canvas()?)
+
+    // An effect that is not built in is left out, as on the canvas, and doesn't cost the preview.
+    app.do_ask(.Layers, ask_for("Blue", paint("one", BLUE)?))
+    eye.frames(mut app, orders, news, jobs, answers)
+    assert app.desk.preview.label == "Blue" && count_of(eye.canvas()?, BLUE) > 5000
+    assert eye.has("canvas-skipped-effects-strip") && eye.slot() == slot
+
+    // Without the effect the strip has nothing to say. Its room stays, so that nothing jumps.
+    app.do_ask(.Layers, ask_for("Plain", change_of(.SetProjectExt { r#namespace: "zonda.shader_effects", value: .None })?))
+    eye.frames(mut app, orders, news, jobs, answers)
+    assert app.desk.preview.label == "Plain" && !eye.has("canvas-skipped-effects-strip") && eye.slot() == slot
+
+    // Tall instead of wide: the picture has the height of its place, and nothing of the old one is beside it.
+    app.do_ask(.Layers, ask_for("Tall", change_all([.ResizeComposition { composition_id: "comp-deck", width: 120, height: 480 }, .SetPageBackground { composition_id: "comp-deck", page_id: "one", background: color_of(GOLD) }])?))
+    eye.frames(mut app, orders, news, jobs, answers)
+    let tall = eye.canvas()?
+    assert app.desk.preview.label == "Tall" && eye.slot() == slot && eye.text("canvas-dimensions-pill").contains("480")
+    let gold = count_of(tall, GOLD).to_f64()
+    let whole = slot[3] * slot[3] / 4.0 * (tall.len() / 3).to_f64() / (slot[2] * slot[3])
+    std.sys.Stdio.eprintln("the tall page has ${(gold / whole * 100.0).round()} % of its place")
+    // Nearly all of it but the box of 80 by 60.
+    assert gold > whole * 0.8 && gold < whole && count_of(tall, RED) == 0
+
+    // The texture outlives the preview for a moment, for the next one.
+    app.do_ask(.Layers, .EndPreview)
+    let kept = app.panels.canvas.preview_image
+    assert !kept.is_none()
+    let now = std.sys.Clock.now() + 60_000_000_000
+    assert !app.rest_previews(now, mut eye.sh) && !app.rest_previews(now + PICTURE_REST_NS - 1, mut eye.sh)
+    app.do_ask(.Layers, ask_for("Blue", paint("one", BLUE)?))
+    assert !app.rest_previews(now + PICTURE_REST_NS * 2, mut eye.sh) && !app.panels.canvas.preview_image.is_none()
+    let _ = app.pump_previews(jobs, answers, mut eye.sh)
+    assert app.desk.is_previewing() && !app.rest_previews(now + PICTURE_REST_NS * 9, mut eye.sh)
+    app.do_ask(.Layers, .EndPreview)
+    assert !app.rest_previews(now, mut eye.sh) && app.rest_previews(now + PICTURE_REST_NS, mut eye.sh)
+    assert app.panels.canvas.preview_image.is_none()
+    eye.frames(mut app, orders, news, jobs, answers)
+    assert eye.canvas()? == before
+}
+
+/// The playhead goes elsewhere while a preview is on the canvas, or on its way.
+fn try_playhead(mut app: Shell, mut eye: Eye, dir: str, paths: zonda.client.DaemonPaths, orders: std.sync.Channel<Request>, news: std.sync.Channel<News>, jobs: std.sync.Channel<PreviewJob>, answers: std.sync.Channel<PreviewAnswer>)
+    needs {
+        ui.WindowHost, ui.LinuxDesktop, std.sys.Clock, std.sys.Fs, std.sys.Stdio, std.sys.Net, std.sys.Poll, std.sys.Random, std.os.Libc, player.Media, ui.LinuxGpu
+        render.Wgpu, render.Memory, render.WgpuCallbacks, text.TextFfi, std.Unsafe
+    } fails { std.sys.IoError, std.Malformed, zonda.picture.PictureError, zonda.proto.ProtoError, zonda.doc.DocError, zonda.time.TimeError, zonda.client.ClientError, zonda.snapshots.SnapshotError } {
+    eye.frames(mut app, orders, news, jobs, answers)
+    app.do_ask(.Layers, .SelectDeliverable(.Some("deliv-reel")))
+    eye.frames(mut app, orders, news, jobs, answers)
+    let half = zonda.time.Ticks.from_seconds(1)?.value / 2
+    let small = change_of(.UpdateClip { composition_id: "comp-reel", track_id: "track-v1", clip_id: "clip-1", transform: .Some(zonda.doc.Transform2D { x: 64.0f32, y: 48.0f32, scale_x: 0.5f32, scale_y: 0.5f32, rotation_deg: 0.0f32 }) })?
+    let cmds = ui.Cmds.new<Msg>()
+    app.do_ask(.Timeline, .Seek { ticks: half, settled: true })
+    eye.frames(mut app, orders, news, jobs, answers)
+    app.do_ask(.Layers, ask_for("Small", small))
+    eye.frames(mut app, orders, news, jobs, answers)
+    assert app.desk.is_previewing()
+    app.on(Msg.Panel(.Player(.Reset)), mut cmds)
+    assert !app.desk.is_previewing() && !app.previews.is_waiting() && app.panels.player.position() == zonda.time.ZERO
+
+    // A shorter film: the playhead of the project stays, and the pane shows the end of what it shows.
+    app.do_ask(.Timeline, .Seek { ticks: half, settled: true })
+    eye.frames(mut app, orders, news, jobs, answers)
+    app.do_ask(.Layers, ask_for("Short", change_all([
+        .TrimClip { composition_id: "comp-reel", track_id: "track-v1", clip_id: "clip-1", timeline_in: zonda.time.ZERO, duration: zonda.time.Ticks.new(half / 2), source_in: zonda.time.ZERO }
+        .UpdateTimeline { composition_id: "comp-reel", duration: .Some(zonda.time.Ticks.new(half / 2)) }
+    ])?))
+    eye.frames(mut app, orders, news, jobs, answers)
+    assert app.desk.preview.label == "Short" && app.panels.player.position().value == half
+    assert eye.text("video-hud-timecode") == eye.text("video-transport-duration") && eye.text("video-hud-timecode") != ""
+
+    // Whoever else moves it: the preview is made anew for that moment.
+    app.panels.player.at = zonda.time.Ticks.new(half / 4)
+    app.settle()
+    assert app.previews.is_waiting()
+    let _ = app.pump_previews(jobs, answers, mut eye.sh)
+    assert app.desk.preview.label == "Short" && !app.previews.is_waiting()
+    app.settle()
+    assert app.desk.is_previewing() && !app.previews.is_waiting()
+}
+
+/// A project that somebody else changes, or that is read from the disk again.
+fn try_moving_project(mut app: Shell, mut eye: Eye, dir: str, paths: zonda.client.DaemonPaths, orders: std.sync.Channel<Request>, news: std.sync.Channel<News>, jobs: std.sync.Channel<PreviewJob>, answers: std.sync.Channel<PreviewAnswer>)
+    needs {
+        ui.WindowHost, ui.LinuxDesktop, std.sys.Clock, std.sys.Fs, std.sys.Stdio, std.sys.Net, std.sys.Poll, std.sys.Random, std.os.Libc, player.Media, ui.LinuxGpu
+        render.Wgpu, render.Memory, render.WgpuCallbacks, text.TextFfi, std.Unsafe
+    } fails { std.sys.IoError, std.Malformed, zonda.picture.PictureError, zonda.proto.ProtoError, zonda.doc.DocError, zonda.time.TimeError, zonda.client.ClientError, zonda.snapshots.SnapshotError } {
+    let daemon = daemon_of(paths)?
+    eye.frames(mut app, orders, news, jobs, answers)
+    app.do_ask(.Layers, .SelectDeliverable(.Some("deliv-deck")))
+    eye.frames(mut app, orders, news, jobs, answers)
+    // The file changes on the disk and keeps its revision.
+    app.do_ask(.Layers, ask_for("Blue", paint("one", BLUE)?))
+    eye.frames(mut app, orders, news, jobs, answers)
+    assert app.desk.is_previewing()
+    let p = zonda.doc.Project.from_json_str(std.sys.Fs.read_text("$dir/zonda.json")?)?
+    p.title = "From the disk"
+    std.sys.write_text("$dir/zonda.json", p.to_json_pretty()?)?
+    let _ = daemon.call("/v1/projects/open", .Some("{\"path\":${json_text(dir)}}"))?
+    assert hear_until(mut app, news) { m => m.project.title == "From the disk" }
+    let .Some(m) = app.desk.mirror else { assert false; return }
+    assert m.revision == 0 && !app.desk.is_previewing()
+    app.do_ask(.Layers, ask_for("Blue", paint("one", BLUE)?))
+    eye.frames(mut app, orders, news, jobs, answers)
+    // Not the kept one, which has the old title.
+    assert app.desk.shown() is .Some(now) && app.desk.is_previewing() && now.project.title == "From the disk"
+    app.do_ask(.Layers, .EndPreview)
+
+    // Another client was quicker. The window has not heard of it, so its wish is for an old project.
+    app.desk.headless = false
+    let _ = daemon.call("/v1/projects/tx", .Some("{\"project_dir\":${json_text(dir)},\"transaction\":${paint("two", GOLD)?}}"))?
+    app.do_ask(.Timeline, ask_for("Green", paint("one", GREEN)?))
+    let _ = app.pump_previews(jobs, answers, mut eye.sh)
+    let old = answers.recv_timeout(20_000_000_000)
+    let .Ok(outdated) = move old else { assert false; return }
+    assert outdated.made is .Err(.Outdated)
+    assert app.fit_preview(move outdated, mut eye.sh) is .Outdated
+    assert !app.previews.is_waiting() && !app.desk.is_previewing() && app.desk.notice is .None
+    // With the news it is made anew, for whoever wanted it still does.
+    assert hear_until(mut app, news) { m => m.revision == 1 }
+    assert app.previews.is_waiting()
+    app.desk.headless = true
+    eye.frames(mut app, orders, news, jobs, answers)
+    assert app.desk.preview.label == "Green" && page_color(app.desk.shown(), "one") == .Some(color_of(GREEN)) && page_color(app.desk.shown(), "two") == .Some(color_of(GOLD))
+
+    // One that is on the screen ends with the next change, and one that nobody wants any more doesn't come back.
+    let _ = daemon.call("/v1/projects/tx", .Some("{\"project_dir\":${json_text(dir)},\"transaction\":${paint("two", RED)?}}"))?
+    assert hear_until(mut app, news) { m => m.revision == 2 }
+    assert !app.desk.is_previewing() && !app.previews.is_waiting()
+}
+
+/// Only the panel that asked hears of a refusal, and what it asks for then is made at once.
+fn try_refusals(mut app: Shell, mut eye: Eye, dir: str, paths: zonda.client.DaemonPaths, orders: std.sync.Channel<Request>, news: std.sync.Channel<News>, jobs: std.sync.Channel<PreviewJob>, answers: std.sync.Channel<PreviewAnswer>)
+    needs {
+        ui.WindowHost, ui.LinuxDesktop, std.sys.Clock, std.sys.Fs, std.sys.Stdio, std.sys.Net, std.sys.Poll, std.sys.Random, std.os.Libc, player.Media, ui.LinuxGpu
+        render.Wgpu, render.Memory, render.WgpuCallbacks, text.TextFfi, std.Unsafe
+    } fails { std.sys.IoError, std.Malformed, zonda.picture.PictureError, zonda.proto.ProtoError, zonda.doc.DocError, zonda.time.TimeError, zonda.client.ClientError, zonda.snapshots.SnapshotError } {
+    eye.frames(mut app, orders, news, jobs, answers)
+    app.do_ask(.Layers, .SelectDeliverable(.Some("deliv-deck")))
+    eye.frames(mut app, orders, news, jobs, answers)
+    app.desk.headless = false
+    app.do_ask(.Timeline, ask_for("Bad", paint("no-such-page", RED)?))
+    let _ = app.pump_previews(jobs, answers, mut eye.sh)
+    let got = answers.recv_timeout(20_000_000_000)
+    let .Ok(refusal) = move got else { assert false; return }
+    let taken = app.fit_preview(move refusal, mut eye.sh)
+    let .Refused { to, event } = taken else { assert false; return }
+    let .PreviewRefused { label, reason } = event else { assert false; return }
+    assert to == .Timeline && label == "Bad" && reason.contains("no-such-page")
+    let hearing: u64 = 0
+    for id in [PanelId.Projects, .Layers, .Media, .Presets, .Skills, .Canvas, .Player, .Timeline, .Mask, .Compare, .Chat, .Transcript, .CopyDocs, .Inspector, .Palette, .Export, .TimeTravel, .Providers, .Generate] {
+        if meant(.Some(to), id) { hearing += 1 }
+    }
+    assert hearing == 1 && meant(.Some(to), .Timeline)
+    app.desk.headless = true
+
+    // The panel answers the refusal with another wish.
+    app.do_ask(.Timeline, ask_for("Bad", paint("no-such-page", RED)?))
+    app.out.speak_for(.Timeline)
+    app.out.ask(ask_for("Good", paint("one", BLUE)?))
+    let from = std.sys.Clock.now()
+    assert app.pump_previews(jobs, answers, mut eye.sh)
+    assert app.desk.preview.label == "Good" && !app.previews.is_waiting() && std.sys.Clock.now() - from < HEADLESS_ACTION_NS / 2
+}
+
+/// Nobody who follows the project hears of a preview, and its texts stay as they are.
+fn try_followers(mut app: Shell, mut eye: Eye, dir: str, paths: zonda.client.DaemonPaths, orders: std.sync.Channel<Request>, news: std.sync.Channel<News>, jobs: std.sync.Channel<PreviewJob>, answers: std.sync.Channel<PreviewAnswer>)
+    needs {
+        ui.WindowHost, ui.LinuxDesktop, std.sys.Clock, std.sys.Fs, std.sys.Stdio, std.sys.Net, std.sys.Poll, std.sys.Random, std.os.Libc, player.Media, ui.LinuxGpu
+        render.Wgpu, render.Memory, render.WgpuCallbacks, text.TextFfi, std.Unsafe
+    } fails { std.sys.IoError, std.Malformed, zonda.picture.PictureError, zonda.proto.ProtoError, zonda.doc.DocError, zonda.time.TimeError, zonda.client.ClientError, zonda.snapshots.SnapshotError } {
+    let daemon = daemon_of(paths)?
+    eye.frames(mut app, orders, news, jobs, answers)
+    app.do_ask(.Layers, .SelectDeliverable(.Some("deliv-deck")))
+    let copy = change_of(.CreateCopyDoc { deliverable_id: "deliv-deck", copy_doc: zonda.doc.CopyDoc { id: "post", title: "Post", path: "docs/post.md" }, content: "# As it is\n" })?
+    app.do_ask(.Layers, .Edit { tag: "copy", transaction: copy })
+    eye.frames(mut app, orders, news, jobs, answers)
+    let .Some(own) = app.desk.mirror else { assert false; return }
+    assert own.copy_docs.len() == 1 && own.transcript_docs is .Some(all) && all.len() == 1
+    let state = files_of(dir)?
+    assert state.contains("post.md") && state.contains("spoken.json")
+    let _ = daemon.call("/v1/projects/snapshots/create", .Some("{\"project_dir\":${json_text(dir)},\"label\":\"first\"}"))?
+    let version = zonda.snapshots.list_snapshots(dir)?[0].snapshot_id.clone()
+    let files = files_of(dir)?
+
+    let ws = daemon.connect_ws(.Some(dir.clone()))?
+    let done: Option<()> = try hear_nothing(mut app, mut eye, dir, version, files, mut ws, orders, news, jobs, answers)
+    ws.close()
+    assert done is .Some(_)
+}
+
+/// The previews, with `ws` listening.
+fn hear_nothing(mut app: Shell, mut eye: Eye, dir: str, version: str, files: str, mut ws: zonda.client.WsStream, orders: std.sync.Channel<Request>, news: std.sync.Channel<News>, jobs: std.sync.Channel<PreviewJob>, answers: std.sync.Channel<PreviewAnswer>)
+    needs {
+        ui.WindowHost, ui.LinuxDesktop, std.sys.Clock, std.sys.Fs, std.sys.Stdio, std.sys.Net, std.sys.Poll, std.sys.Random, std.os.Libc, player.Media, ui.LinuxGpu
+        render.Wgpu, render.Memory, render.WgpuCallbacks, text.TextFfi, std.Unsafe
+    } fails { std.sys.IoError, std.Malformed, zonda.picture.PictureError, zonda.proto.ProtoError, zonda.doc.DocError, zonda.time.TimeError, zonda.client.ClientError, zonda.snapshots.SnapshotError } {
+    assert ws.next_event(5_000)? is .Some(.Hello { .. })
+    app.do_ask(.Layers, ask_for("Text", change_of(.UpsertCopyDoc { path: "docs/post.md", content: "# Other\n" })?))
+    eye.frames(mut app, orders, news, jobs, answers)
+    let .Some(other) = app.desk.shown() else { assert false; return }
+    assert other.copy_docs.get_view("docs/post.md") == .Some("# Other\n")
+    // Left out, which is not the same as none.
+    assert other.transcript_docs is .None && other.project.transcripts.len() == 1
+    app.do_ask(.Layers, .Preview { label: "first", change: .Snapshot(version.clone()) })
+    eye.frames(mut app, orders, news, jobs, answers)
+    assert app.desk.preview.label == "first"
+    app.do_ask(.Layers, ask_for("Bad", paint("no-such-page", RED)?))
+    eye.frames(mut app, orders, news, jobs, answers)
+    app.do_ask(.Layers, .EndPreview)
+    let heard = try ws.next_event(500)
+    assert heard is .Err(.Timeout { .. })
+    assert files_of(dir)? == files
+    let .Some(same) = app.desk.mirror else { assert false; return }
+    assert same.copy_docs.get_view("docs/post.md") == .Some("# As it is\n") && same.transcript_docs is .Some(still) && still.len() == 1
+
+    // It does hear the edit itself.
+    app.do_ask(.Layers, .Edit { tag: "text", transaction: change_of(.UpsertCopyDoc { path: "docs/post.md", content: "# Other\n" })? })
+    eye.frames(mut app, orders, news, jobs, answers)
+    assert ws.next_event(5_000)? is .Some(.Diff { .. })
+    assert files_of(dir)? != files
+}
+
+/// A deck whose first page has a layer with an effect of its own, which no canvas runs.
+fn save_deck_with_effect(dir: str) needs { std.sys.Fs } fails { std.sys.IoError, std.Malformed, zonda.doc.DocError, zonda.time.TimeError } {
+    save_reel_and_deck(dir)?
+    let p = zonda.doc.Project.from_json_str(std.sys.Fs.read_text("$dir/zonda.json")?)?
+    let ext = zonda.doc.AppliedShaderEffectsExt.default()
+    ext.shaders.insert("own", zonda.doc.ShaderAsset { id: "own", name: "Own", kind: .Filter, source: .Inline { wgsl: "fn fs_filter() {}" }, sha256: .None, params: [] })
+    let layers: Map<str, Vec<zonda.doc.ShaderFilterBinding>> = Map.new()
+    layers.insert("box-one", [zonda.doc.ShaderFilterBinding { id: "f", shader_id: "own", enabled: true, params: Map.new() }])
+    let pages: Map<str, Map<str, Vec<zonda.doc.ShaderFilterBinding>>> = Map.new()
+    pages.insert("one", move layers)
+    ext.layer_filters.insert("comp-deck", move pages)
+    zonda.doc.write_shader_effects_ext(mut p, ext)?
+    std.sys.write_text("$dir/zonda.json", p.to_json_pretty()?)?
+}
+
+fn save_deck_with_transcript(dir: str) needs { std.sys.Fs } fails { std.sys.IoError, std.Malformed, zonda.doc.DocError, zonda.time.TimeError } {
+    save_reel_and_deck(dir)?
+    let p = zonda.doc.Project.from_json_str(std.sys.Fs.read_text("$dir/zonda.json")?)?
+    let spoken = zonda.doc.TranscriptDocument { schema_version: 1u32, id: "spoken", language: "en", words: [zonda.doc.TranscriptWord { index: 0u32, text: "Hello", start: zonda.time.ZERO, end: zonda.time.Ticks.from_millis(500)?, confidence_bps: .None }] }
+    p.transcripts.insert("spoken", zonda.doc.save_transcript_asset(dir, spoken, .None)?)
+    std.sys.write_text("$dir/zonda.json", p.to_json_pretty()?)?
+}
+
+test "a preview puts the first output of an empty project on the canvas" {
+    provide {
+        ui.WindowHost, ui.LinuxDesktop, std.os.Libc, std.tasks.PoolTasks, std.sys.Env.Snapshot, std.sys.FsSys, std.sys.SystemFs, std.sys.SystemStdio
+        std.sys.SystemProcess, std.sys.Clock.Live, std.sys.Net.Live, std.sys.Poll.Live, std.sys.Random.Live
+        player.Media, ui.LinuxGpu, render.Wgpu, render.Memory, render.WgpuCallbacks, std.Unsafe, text.HarfBuzz, text.Memory, text.Pens, text.BundledFiles
+        frames.FramesFfi
+    } {
+        let .Some(lab) = Lab.open("preview")? else { return }
+        defer lab.close()
+        let dir = lab.at("ZondaProjects/Shown")
+        std.sys.Fs.make_dir_all(dir)?
+        std.sys.write_text("$dir/zonda.json", zonda.doc.Project.new("Empty", "2026-12-15T00:00:00Z")?.to_json_pretty()?)?
+        let paths = lab.paths()
+        assert beside_previews(dir, paths) { mut app, mut eye, orders, news, jobs, answers =>
+            try { try_empty(mut app, mut eye, dir, paths, orders, news, jobs, answers)?; 0u8 } catch { zonda.client.ClientError.HttpStatus { status, message } => { std.sys.Stdio.eprintln("the daemon: $status $message"); 1u8 }, std.sys.IoError { kind, .. } => { std.sys.Stdio.eprintln("a file: ${kind.message()}"); 1u8 }, zonda.client.ClientError.Timeout { .. } => { std.sys.Stdio.eprintln("the daemon took too long"); 1u8 }, _ => { std.sys.Stdio.eprintln("something else failed"); 1u8 } }
+        } == 0
+    }
+}
+
+test "a preview from pages to a reel and back has the room of what it shows" {
+    provide {
+        ui.WindowHost, ui.LinuxDesktop, std.os.Libc, std.tasks.PoolTasks, std.sys.Env.Snapshot, std.sys.FsSys, std.sys.SystemFs, std.sys.SystemStdio
+        std.sys.SystemProcess, std.sys.Clock.Live, std.sys.Net.Live, std.sys.Poll.Live, std.sys.Random.Live
+        player.Media, ui.LinuxGpu, render.Wgpu, render.Memory, render.WgpuCallbacks, std.Unsafe, text.HarfBuzz, text.Memory, text.Pens, text.BundledFiles
+        frames.FramesFfi
+    } {
+        let .Some(lab) = Lab.open("preview")? else { return }
+        defer lab.close()
+        let dir = lab.at("ZondaProjects/Shown")
+        save_reel_and_deck(dir)?
+        let paths = lab.paths()
+        assert beside_previews(dir, paths) { mut app, mut eye, orders, news, jobs, answers =>
+            try { try_kinds(mut app, mut eye, dir, paths, orders, news, jobs, answers)?; 0u8 } catch { zonda.client.ClientError.HttpStatus { status, message } => { std.sys.Stdio.eprintln("the daemon: $status $message"); 1u8 }, std.sys.IoError { kind, .. } => { std.sys.Stdio.eprintln("a file: ${kind.message()}"); 1u8 }, zonda.client.ClientError.Timeout { .. } => { std.sys.Stdio.eprintln("the daemon took too long"); 1u8 }, _ => { std.sys.Stdio.eprintln("something else failed"); 1u8 } }
+        } == 0
+    }
+}
+
+test "a preview of a page of another size, or with an effect that is left out" {
+    provide {
+        ui.WindowHost, ui.LinuxDesktop, std.os.Libc, std.tasks.PoolTasks, std.sys.Env.Snapshot, std.sys.FsSys, std.sys.SystemFs, std.sys.SystemStdio
+        std.sys.SystemProcess, std.sys.Clock.Live, std.sys.Net.Live, std.sys.Poll.Live, std.sys.Random.Live
+        player.Media, ui.LinuxGpu, render.Wgpu, render.Memory, render.WgpuCallbacks, std.Unsafe, text.HarfBuzz, text.Memory, text.Pens, text.BundledFiles
+        frames.FramesFfi
+    } {
+        let .Some(lab) = Lab.open("preview")? else { return }
+        defer lab.close()
+        let dir = lab.at("ZondaProjects/Shown")
+        save_deck_with_effect(dir)?
+        let paths = lab.paths()
+        assert beside_previews(dir, paths) { mut app, mut eye, orders, news, jobs, answers =>
+            try { try_page(mut app, mut eye, dir, paths, orders, news, jobs, answers)?; 0u8 } catch { zonda.client.ClientError.HttpStatus { status, message } => { std.sys.Stdio.eprintln("the daemon: $status $message"); 1u8 }, std.sys.IoError { kind, .. } => { std.sys.Stdio.eprintln("a file: ${kind.message()}"); 1u8 }, zonda.client.ClientError.Timeout { .. } => { std.sys.Stdio.eprintln("the daemon took too long"); 1u8 }, _ => { std.sys.Stdio.eprintln("something else failed"); 1u8 } }
+        } == 0
+    }
+}
+
+test "a preview follows the playhead, and Reset ends it" {
+    provide {
+        ui.WindowHost, ui.LinuxDesktop, std.os.Libc, std.tasks.PoolTasks, std.sys.Env.Snapshot, std.sys.FsSys, std.sys.SystemFs, std.sys.SystemStdio
+        std.sys.SystemProcess, std.sys.Clock.Live, std.sys.Net.Live, std.sys.Poll.Live, std.sys.Random.Live
+        player.Media, ui.LinuxGpu, render.Wgpu, render.Memory, render.WgpuCallbacks, std.Unsafe, text.HarfBuzz, text.Memory, text.Pens, text.BundledFiles
+        frames.FramesFfi
+    } {
+        let .Some(lab) = Lab.open("preview")? else { return }
+        defer lab.close()
+        let dir = lab.at("ZondaProjects/Shown")
+        save_reel_and_deck(dir)?
+        let paths = lab.paths()
+        assert beside_previews(dir, paths) { mut app, mut eye, orders, news, jobs, answers =>
+            try { try_playhead(mut app, mut eye, dir, paths, orders, news, jobs, answers)?; 0u8 } catch { zonda.client.ClientError.HttpStatus { status, message } => { std.sys.Stdio.eprintln("the daemon: $status $message"); 1u8 }, std.sys.IoError { kind, .. } => { std.sys.Stdio.eprintln("a file: ${kind.message()}"); 1u8 }, zonda.client.ClientError.Timeout { .. } => { std.sys.Stdio.eprintln("the daemon took too long"); 1u8 }, _ => { std.sys.Stdio.eprintln("something else failed"); 1u8 } }
+        } == 0
+    }
+}
+
+test "a preview for a project that moved on is dropped quietly and asked for again" {
+    provide {
+        ui.WindowHost, ui.LinuxDesktop, std.os.Libc, std.tasks.PoolTasks, std.sys.Env.Snapshot, std.sys.FsSys, std.sys.SystemFs, std.sys.SystemStdio
+        std.sys.SystemProcess, std.sys.Clock.Live, std.sys.Net.Live, std.sys.Poll.Live, std.sys.Random.Live
+        player.Media, ui.LinuxGpu, render.Wgpu, render.Memory, render.WgpuCallbacks, std.Unsafe, text.HarfBuzz, text.Memory, text.Pens, text.BundledFiles
+        frames.FramesFfi
+    } {
+        let .Some(lab) = Lab.open("preview")? else { return }
+        defer lab.close()
+        let dir = lab.at("ZondaProjects/Shown")
+        save_reel_and_deck(dir)?
+        let paths = lab.paths()
+        assert beside_previews(dir, paths) { mut app, mut eye, orders, news, jobs, answers =>
+            try { try_moving_project(mut app, mut eye, dir, paths, orders, news, jobs, answers)?; 0u8 } catch { zonda.client.ClientError.HttpStatus { status, message } => { std.sys.Stdio.eprintln("the daemon: $status $message"); 1u8 }, std.sys.IoError { kind, .. } => { std.sys.Stdio.eprintln("a file: ${kind.message()}"); 1u8 }, zonda.client.ClientError.Timeout { .. } => { std.sys.Stdio.eprintln("the daemon took too long"); 1u8 }, _ => { std.sys.Stdio.eprintln("something else failed"); 1u8 } }
+        } == 0
+    }
+}
+
+test "a preview that is refused is told to the panel that asked, and to no other" {
+    provide {
+        ui.WindowHost, ui.LinuxDesktop, std.os.Libc, std.tasks.PoolTasks, std.sys.Env.Snapshot, std.sys.FsSys, std.sys.SystemFs, std.sys.SystemStdio
+        std.sys.SystemProcess, std.sys.Clock.Live, std.sys.Net.Live, std.sys.Poll.Live, std.sys.Random.Live
+        player.Media, ui.LinuxGpu, render.Wgpu, render.Memory, render.WgpuCallbacks, std.Unsafe, text.HarfBuzz, text.Memory, text.Pens, text.BundledFiles
+        frames.FramesFfi
+    } {
+        let .Some(lab) = Lab.open("preview")? else { return }
+        defer lab.close()
+        let dir = lab.at("ZondaProjects/Shown")
+        save_reel_and_deck(dir)?
+        let paths = lab.paths()
+        assert beside_previews(dir, paths) { mut app, mut eye, orders, news, jobs, answers =>
+            try { try_refusals(mut app, mut eye, dir, paths, orders, news, jobs, answers)?; 0u8 } catch { zonda.client.ClientError.HttpStatus { status, message } => { std.sys.Stdio.eprintln("the daemon: $status $message"); 1u8 }, std.sys.IoError { kind, .. } => { std.sys.Stdio.eprintln("a file: ${kind.message()}"); 1u8 }, zonda.client.ClientError.Timeout { .. } => { std.sys.Stdio.eprintln("the daemon took too long"); 1u8 }, _ => { std.sys.Stdio.eprintln("something else failed"); 1u8 } }
+        } == 0
+    }
+}
+
+test "a preview is heard by nobody, and leaves texts and transcripts on the disk alone" {
+    provide {
+        ui.WindowHost, ui.LinuxDesktop, std.os.Libc, std.tasks.PoolTasks, std.sys.Env.Snapshot, std.sys.FsSys, std.sys.SystemFs, std.sys.SystemStdio
+        std.sys.SystemProcess, std.sys.Clock.Live, std.sys.Net.Live, std.sys.Poll.Live, std.sys.Random.Live
+        player.Media, ui.LinuxGpu, render.Wgpu, render.Memory, render.WgpuCallbacks, std.Unsafe, text.HarfBuzz, text.Memory, text.Pens, text.BundledFiles
+        frames.FramesFfi
+    } {
+        let .Some(lab) = Lab.open("preview")? else { return }
+        defer lab.close()
+        let dir = lab.at("ZondaProjects/Shown")
+        save_deck_with_transcript(dir)?
+        let paths = lab.paths()
+        assert beside_previews(dir, paths) { mut app, mut eye, orders, news, jobs, answers =>
+            try { try_followers(mut app, mut eye, dir, paths, orders, news, jobs, answers)?; 0u8 } catch { zonda.client.ClientError.HttpStatus { status, message } => { std.sys.Stdio.eprintln("the daemon: $status $message"); 1u8 }, std.sys.IoError { kind, .. } => { std.sys.Stdio.eprintln("a file: ${kind.message()}"); 1u8 }, zonda.client.ClientError.Timeout { .. } => { std.sys.Stdio.eprintln("the daemon took too long"); 1u8 }, _ => { std.sys.Stdio.eprintln("something else failed"); 1u8 } }
+        } == 0
+    }
+}
+
+test "kept previews count all that they hold, and those of an older state are dropped" {
+    let p = zonda.doc.Project.new("Kept", "2026-12-15T00:00:00Z")?
+    let look = PreviewLook { deliverable: .None, composition: .None, page_id: .None, page_index: 0 }
+    let ask = PreviewAsk { project_dir: "/p", revision: 3, loaded: 1, change: .Transaction("0"), look, at: zonda.time.ZERO }
+    let texts: Map<str, str> = Map.new()
+    texts.insert("copy/a.md", "x".repeat(400))
+    // No picture, and still 1009 bytes each.
+    let made = PreviewMade { project: p, project_json: "y".repeat(200), copy_docs: move texts, picture: .None }
+    let kept = KeptPreviews.of(4000)
+    for i in 0u64..6 { kept.keep(PreviewAsk { change: .Transaction("$i"), ..ask.clone() }, made) }
+    assert kept.len() == 3
+    assert kept.again(PreviewAsk { change: .Transaction("2"), ..ask.clone() }) is .None
+    assert kept.again(PreviewAsk { change: .Transaction("5"), ..ask.clone() }) is .Some(_)
+    // One that is too large for all of it drops none of the others.
+    let large = PreviewMade { project_json: "y".repeat(2000), ..made.clone() }
+    kept.keep(PreviewAsk { change: .Transaction("large"), ..ask.clone() }, large)
+    assert kept.len() == 3
+    // The same revision, loaded once more.
+    assert kept.again(PreviewAsk { loaded: 2, change: .Transaction("5"), ..ask.clone() }) is .None && kept.len() == 0
+}
