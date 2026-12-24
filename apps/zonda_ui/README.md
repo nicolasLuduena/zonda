@@ -9,7 +9,8 @@ The frame (top bar with the command bar, three panes, shortcuts, language, the c
 | `slots.blood` | All panels wired in |
 | `desk.blood` | What panels share: `Desk`, `Ask`, `Event`, `Out` |
 | `bridge.blood` | The thread that talks to `zondad` |
-| `widgets.blood` | Small pieces that `apps/kit` lacks |
+| `widgets.blood`, `signs.blood` | Small pieces that `apps/kit` lacks, and the small signs with their buttons |
+| `pictures.blood` | The thread that makes the small pictures of outputs and files, kept until what they show changes |
 | `launch.blood`, `main.blood` | Command line, window, headless run |
 
 ## The window
@@ -63,6 +64,9 @@ Good to know:
 - Never block. Requests run on another thread. For something later, use `cmds.after(ns, zonda_ui.from_layers(.Tick))`.
 - A panel's shortcuts are `v.key(..)` in its view, so they work only while it is drawn. A drawer blocks the keys of what lies below it. The frame's own shortcuts are in `shortcuts` in `frame.blood`.
 - Escape is bound once, in `frame.blood`, and `Shell.escape` says in which order it ends, closes, leaves or lets go. Don't bind it in a panel: a drawer or a field with something to clear first gets its own close message from there.
+- **Following the pointer.** What pointing or focus reveals isn't heard with `v.on_input`, which draws the window anew at every move. `Shell.follow` looks once before each frame at what is under the pointer and what has the keyboard, and tells the panels only when that is another thing. A place it has to know goes into `Shell.watched`. In a `probe.Stage` a test calls `zonda_ui.look` for it.
+- A long list draws only the rows near the visible part: `rows_in_sight`, with `desk.seen`.
+- What has `v.on_drag` hears no click of the pointer. Take an `.End` without a move as the press, and keep `on_click` for the keyboard.
 - Text that someone may want to copy, such as an answer or an error, uses `kit.selectable_text` or `kit.selectable_markdown`; an error uses `zonda_ui.banner`. Give the panel a `Text(kit.TextAct)` message and pass it on with `out.answer_text`. There is one selection in the window, in `desk.text`, and Escape forgets it before it lets go of a clip or layer.
 - Drawers use `kit.drawer`. Its close message must `out.ask(.Close)`.
 - `ui` gives the wheel only to the topmost `on_input` under the pointer. A row in a list that listens to the wheel has to send it on itself.
@@ -78,9 +82,9 @@ Good to know:
 
 | Folder | Where |
 |---|---|
-| `projects` | left, Project: the outputs (`resource-slot-deliverables-body`) |
+| `projects` | left, Project: the outputs (`resource-slot-deliverables-body`); `view_menu` over the window for New and for each output |
 | `layers` | left, Project, below the outputs (`resource-slot-layers-body`) |
-| `media` | left, Media (`resource-slot-media-body`); the tab counts missing files |
+| `media` | left, Media (`resource-slot-media-body`); `view_menu` and `view_dragged` over the window; the tab counts missing files. `place.blood` builds the one transaction that pointing, pressing and dropping a file share |
 | `presets` | right, Edit, while nothing is picked |
 | `inspector` | right, Edit |
 | `chat` | right, Chat: `view`, `view_composer` at the foot, `view_banner` below the tabs; `waits_for_answer` marks the tab |
