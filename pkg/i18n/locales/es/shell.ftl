@@ -689,6 +689,7 @@ chat-attach-search-placeholder = Buscar medios inteligentes y documentos de text
 chat-attach-chip-copy-doc = Documento de texto
 chat-attach-remove-tooltip = Quitar adjunto
 chat-attach-drop-hint = Suelta archivos aquí para adjuntar
+chat-recap-notice = { $agent } no puede volver a abrir este chat. Tu próximo mensaje incluirá un resumen.
 chat-model-label = Modelo
 chat-model-tooltip = Elige el modelo para este hilo
 chat-effort-label = Esfuerzo

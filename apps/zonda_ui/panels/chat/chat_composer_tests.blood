@@ -129,7 +129,7 @@ priv fn composer_stage(launch: zonda_ui.LaunchConfig) -> probe.Stage<zonda_ui.Sh
 
 test "fluent_chat_composer_keys_localized_in_en_and_es_without_jargon" {
     let catalog = zonda.i18n.bundled()?
-    let composer_keys: [str; 16] = [
+    let composer_keys: [str; 17] = [
         "chat-attach-button",
         "chat-attach-tooltip",
         "chat-attach-browse",
@@ -138,6 +138,7 @@ test "fluent_chat_composer_keys_localized_in_en_and_es_without_jargon" {
         "chat-attach-empty-project",
         "chat-attach-remove-tooltip",
         "chat-attach-drop-hint",
+        "chat-recap-notice",
         "chat-model-label",
         "chat-model-tooltip",
         "chat-effort-label",
@@ -404,6 +405,41 @@ test "composer_attach_popover_browse_search_project_assets_chips_and_send" {
     assert pane_staged_attachments(s.app.panels.chat.pane).len == 0u64
     assert s.tree().find("chat-attachment-chip-0") is .None
     assert s.app.errands.len() == 1 && s.app.errands[0].ask is .Call { route: "/v1/chats/start", edits: true, .. }
+}
+
+priv fn has_recap_notice(mut s: probe.Stage<zonda_ui.Shell, zonda_ui.Msg>) -> bool {
+    s.scene.invalidate()
+    s.pass(0.1)
+    s.tree().find("chat-recap-notice") is .Some(_)
+}
+
+test "the composer says when the chosen agent gets a summary, until the message is sent" {
+    let s = composer_stage(zonda_ui.LaunchConfig {})?
+    let thread = unit_empty_thread("old")
+    s.app.panels.chat.pane.apply_thread_snapshot(thread.clone(), .None)
+    assert !has_recap_notice(mut s)
+    thread.turns.push(zonda.chats.ChatTurn { turn_id: "turn-1", turn_index: 1, prompt: "Hi", assistant_text: "Hello", status: .Failed, started_at: "2026-12-24T10:00:00Z" })
+    let mine = s.app.panels.chat.pane.selected_profile()
+    let other: zonda.chats.AgentProfileKind = if mine == .Codex { .GeminiCli } else { .Codex }
+    for (knows, is_told) in [(Option<zonda.chats.AgentProfileKind>.None, true), (.Some(other), true), (.Some(mine), false)] {
+        let body = "{\"project_dir\":\"/p\",\"thread\":${std.json.encode(thread)}${if knows is .Some(k) { ",\"continues_with\":${std.json.encode(k)}" } else { "" }}}"
+        let snap = decode_chat_thread_response(body)?
+        assert snap.continues_with == knows
+        s.app.panels.chat.pane.apply_thread_snapshot(move snap.thread, snap.live_sequence, snap.continues_with)
+        s.app.panels.chat.pane.set_selected_profile(mine)
+        assert has_recap_notice(mut s) == is_told
+    }
+    // The message is sent, and then the turn is over before the daemon is asked again.
+    s.app.panels.chat.pane.apply_thread_snapshot(thread.clone(), .None)
+    s.app.panels.chat.pane.set_selected_profile(mine)
+    assert has_recap_notice(mut s)
+    s.app.panels.chat.pane.begin_optimistic_turn("old", "turn-2", 2, "More", "2026-12-24T10:01:00Z")
+    assert !has_recap_notice(mut s)
+    thread.turns.push(zonda.chats.ChatTurn { turn_id: "turn-2", turn_index: 2, prompt: "More", assistant_text: "Yes", status: .Completed, started_at: "2026-12-24T10:01:00Z" })
+    s.app.panels.chat.pane.active_thread_val = .Some(thread.clone())
+    assert !has_recap_notice(mut s)
+    assert s.app.panels.chat.pane.refresh_active_thread(ChatThreadSnapshot { thread: thread.clone(), continues_with: .Some(mine) })
+    assert !has_recap_notice(mut s)
 }
 
 test "failed_prompt_restores_text_only_when_composer_empty_and_restores_attachments" {

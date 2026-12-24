@@ -689,6 +689,7 @@ chat-attach-search-placeholder = Search Smart Media and Copy Docs…
 chat-attach-chip-copy-doc = Copy Doc
 chat-attach-remove-tooltip = Remove attachment
 chat-attach-drop-hint = Drop files here to attach
+chat-recap-notice = { $agent } can't reopen this chat. Your next message will include a summary of it.
 chat-model-label = Model
 chat-model-tooltip = Choose the model for this thread
 chat-effort-label = Effort
