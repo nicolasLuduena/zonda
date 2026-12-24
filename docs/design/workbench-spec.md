@@ -13,8 +13,9 @@ Always: outputs and layers left, canvas centre, conversation right. That is toda
 - **Look:** `.work` tokens in `style.css`, light and dark. Rounded floating panels with gaps on a tinted stage, pill command bar, blue for selection and the main action. Icons only where they are standard (play, close, chevron), each with a label and tooltip; words elsewhere.
 - **Top bar:** project name (switcher), Undo, Redo; the command bar in the centre; Versions, Export.
 - **Command bar:** the palette, always visible, no scrim. `Ctrl+K`, `Ctrl+Shift+P` and `/` focus it. Results open below it, grouped, and end with "ask your agent" for the typed text. With a layer or clip selected it shows its name as a token and lists its commands first. Scopes such as Versions, Projects and Messages are the same menu, filtered. At its right end: the agent in use and its state.
-- **Left:** Outputs (thumbnail, name, kind), then Layers, then Media, Brand and sizes, Skills as rows that expand in place. Collapsible with `Ctrl+B`, and by itself when the window is narrow (#236).
-- **Right:** tabs Chat, Edit, Caption, and Transcript for video only. Selecting a layer or clip shows Edit; letting go returns to the tab before.
+- **Left:** tabs Project and Media. Project: Outputs (thumbnail, name, kind), then Layers. Media: everything imported, as pictures; pointing at one shows it on the page, pressing or dragging adds it; import, relink and copy into project live here. Collapsible with `Ctrl+B`, and by itself when the window is narrow (#236).
+- **Right:** tabs Chat, Edit, Caption, and Transcript for video only. Selecting a layer or clip shows Edit; letting go returns to the tab before. With nothing selected, Edit holds the output's sizes (the platform presets). There is no Brand section: brand kits are dropped (#214).
+- **Skills:** a button in the message box opens them above it. Pressing a skill puts it in the message; each has a switch, for this project or for all. The command bar lists them too.
 - **Below the canvas:** pages, or transport and timeline.
 - **Words:** Output for Deliverable, Carousel/Poster/Reel for Static/Timed, Versions for History, Edit for Inspector, Caption for Copy Doc, Media for Smart Media. Only the shown text changes; code, keys and `GLOSSARY.md` terms stay.
 

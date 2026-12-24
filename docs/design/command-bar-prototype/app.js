@@ -8,7 +8,7 @@ const early = clone(DOC); early[0].pages[0].layers[2].text = 'Make it once. Ship
 const S = {
   start: false, v: { doc: clone(DOC), d: 0, p: 0, sel: null, safe: false }, pv: null, pvl: null,
   hist: [{ label: ago[0], when: 'Yesterday', doc: early }, { label: ago[1], when: 'Today', doc: clone(DOC) }], at: 1,
-  open: false, q: '', ix: 0, scope: null, hover: null, t: 2.2, ht: null, play: false, tab: 'Chat', back: 'Chat', was: null, th: 0, list: false, focus: null, threads: [], exp: false, pick: { 0: 1, 1: 1, 2: 1 },
+  open: false, q: '', ix: 0, scope: null, hover: null, t: 2.2, ht: null, play: false, tab: 'Chat', back: 'Chat', was: null, th: 0, list: false, focus: null, side: 'Project', skills: false, skill: null, scope2: 'This project', threads: [], exp: false, pick: { 0: 1, 1: 1, 2: 1 },
   agents: null, agent: null, sim: 'found', menu: false, queue: null, toast: null, ren: null, guide: false, edit: null,
 };
 // The states are the ones zondad reports today (pkg ChatAgentState), plus 'signin', which it lacks.
@@ -126,6 +126,7 @@ function commands() {
     { g: o.name, t: 'Add page', s: '', do: addPage });
   r.push({ g: o.name, t: S.v.safe ? 'Hide safe area' : 'Show safe area', s: 'where app buttons cover the picture', keys: 'zones guides', do: v => { v.safe = !v.safe; } });
   r.splice(v.sel ? layerCmds(v).length : 0, 0, ...asks);
+  r.push(...SKILLS.map(k => ({ g: 'Skills', t: k.n, s: k.d, keys: 'skill agent', run: () => useSkill(k) })), ...MEDIA.filter(fits).map(m => ({ g: 'Media', t: m[0], s: 'add to ' + (o.clips ? 'the reel' : 'this page'), keys: 'media image video insert place', do: addMedia(m) })));
   const past = S.threads.flatMap((t, ti) => [...t.msgs].reverse().map(m => ({ g: 'You asked before', t: m.q, s: m.day + ', ' + t.name, keys: 'past messages chat history ' + m.a, run: () => reveal(ti, m) })));
   if (S.scope === 'Messages') return past;
   r.push(...outs, ...pages.slice(o.pages.length > 1 ? 0 : 1), ...make,
@@ -197,7 +198,7 @@ function Page({ o, p = 0, t, live, style, children }) {
     const w = o.words.find(w => t >= w[1] && t < w[1] + .4), near = o.words.filter(w => w[1] <= t && w[1] > t - 1.6).slice(-3);
     body = html`<img class="bgi" src=${frame(src)} alt="" />${t >= 6 && html`<${Layer} l=${mark(.33, 320)} />`}${near.length > 0 && html`<div class="l" style=${{ left: '50%', top: '80%', width: U(900), fontSize: U(84), fontWeight: 700, textAlign: 'center', color: WHITE }}>${near.map(n => html`<span style=${{ color: n === w ? ORANGE : WHITE }}>${n[0]} </span>`)}</div>`}`;
   } else body = pg.layers.filter(l => !l.hidden).map(l => l.type === 'bg' ? html`<img class="bgi" key=${l.id} src=${'img/' + l.src} alt="" draggable="false" />` : html`<${Layer} key=${l.id} l=${l} live=${live} sel=${live && v.sel === l.id} />`);
-  return html`<div class=${cx('page', live && 'live')} style=${{ aspectRatio: `${o.w}/${o.h}`, ...style }} onPointerDown=${live ? () => { S.open && shut(); S.v.sel && set({ v: { ...S.v, sel: null } }); } : undefined}>${body}${live && S.guide && html`<div class="guide" />`}${live && v.safe && html`<div class="safe" />`}${children}</div>`;
+  return html`<div class=${cx('page', live && 'live')} style=${{ aspectRatio: `${o.w}/${o.h}`, ...style }} onDragOver=${live ? e => { if (!S.dragging) return; e.preventDefault(); const q = e.currentTarget.getBoundingClientRect(); S.at2 = [(e.clientX - q.left) / q.width, (e.clientY - q.top) / q.height]; preview('Add ' + S.dragging[0], addMedia(S.dragging, ...S.at2)); } : undefined} onDrop=${live ? e => { e.preventDefault(); if (S.dragging) commit('Add ' + S.dragging[0], addMedia(S.dragging, ...S.at2)); S.dragging = null; } : undefined} onPointerDown=${live ? () => { S.open && shut(); S.v.sel && set({ v: { ...S.v, sel: null } }); } : undefined}>${body}${live && S.guide && html`<div class="guide" />`}${live && v.safe && html`<div class="safe" />`}${children}</div>`;
 }
 const box = (o, m) => { const k = m / Math.max(o.w, o.h); return { width: o.w * k + 'px', height: o.h * k + 'px' }; };
 // Moving across a thumbnail goes through its pages, or through the film.
@@ -218,6 +219,22 @@ function Stage() {
 const Note = () => { const v = V(), o = out(v), h = S.hover && page(v).layers.find(l => l.id === S.hover); return html`<div class="note num">${S.pv && S.pvl ? html`<b class="cut">Preview: ${S.pvl}</b>` : h ? html`<span>${h.name}. ${h.type === 'text' ? 'Double-click to write, drag to move' : 'Drag to move'}</span>` : html`<span>${o.w} × ${o.h}</span>`}</div>`; };
 
 /* ---- panels ---- */
+// Media. Pointing shows it on the page, pressing or dragging adds it.
+const MEDIA = [['hero-gradient', 'jpg', 'Image'], ['poster-sunset', 'jpg', 'Image'], ['pattern-grid', 'jpg', 'Image'], ['brand-mark', 'png', 'Image'], ['reel-footage', '', 'Video, 0:09'], ['music-bed', '', 'Audio, 0:09']];
+const addMedia = ([n, ext, kind], x = .5, y = .5) => v => { const o = out(v); if (o.clips) { if (kind[0] === 'V') o.clips.push({ id: 'shot-' + o.clips.length + 'm', name: n, src: 0, dur: 3 }); } else if (ext) newLayer(v, { id: n, name: n.replace('-', ' ').replace(/^./, c => c.toUpperCase()), type: 'img', src: n + '.' + ext, x, y, w: n === 'brand-mark' ? 240 : 560, opacity: 1 }); };
+const fits = ([, ext, kind]) => out(S.v).clips ? kind[0] === 'V' : !!ext;
+function MediaItem({ m }) {
+  const [x, setX] = useState(null), [n, ext, kind] = m, ok = fits(m), used = !ext ? 'Used in Launch Reel' : S.v.doc.filter(o => JSON.stringify(o.pages).includes(n + '.')).map(o => o.name).join(', ');
+  return html`<button class=${cx('med', !ok && 'no')} draggable=${ok} data-tip=${ok ? (used.startsWith('Used') ? used : used ? 'Used in ' + used : 'Not used yet') : ext ? 'Goes on a page, not in a reel' : 'Goes in a reel'} onDragStart=${e => { S.dragging = m; e.dataTransfer.setData('text/plain', n); }} onDragEnd=${() => { S.dragging = null; clear(); }}
+    onMouseEnter=${() => ok && preview('Add ' + n, addMedia(m))} onMouseLeave=${() => { setX(null); clear(); }} onMouseMove=${e => { const r = e.currentTarget.getBoundingClientRect(); setX((e.clientX - r.left) / r.width); }} onClick=${() => ok ? commit('Add ' + n, addMedia(m)) : say(ext ? 'Open a page to use this' : 'Open a reel to use this')}>
+    <span class="pic">${ext ? html`<img src=${'img/' + n + '.' + ext} alt="" draggable="false" />` : kind[0] === 'V' ? html`<img src=${frame((x ?? .75) * 9)} alt="" draggable="false" />${x !== null && html`<i style=${{ left: x * 100 + '%' }} />`}` : html`<span class="wave">${wave(26, 1.1)}</span>`}</span><span class="cut">${n}</span><span class="dim">${kind}</span></button>`;
+}
+const Media = () => html`<div class="head">In this project<button class="btn" data-tip="Your originals are never changed" onClick=${stub('Importing')}>Import</button></div><div class="grid">${MEDIA.map(m => html`<${MediaItem} key=${m[0]} m=${m} />`)}</div><p class="drop dim">Drop files anywhere in the window to add them</p>`;
+const Left = () => html`<div class="tabs" role="tablist">${['Project', 'Media'].map(t => html`<button role="tab" aria-selected=${S.side === t} class=${cx('btn', S.side === t && 'on')} onClick=${() => set({ side: t })}>${t}</button>`)}</div>${S.side === 'Project' ? html`<${Outputs} /><${Layers} />` : html`<${Media} />`}`;
+// Skills. What the agent knows how to do; they live where you talk to it.
+const SKILLS = [['Hook Writer', 'Opening lines that stop the scroll', 1], ['Ad Variant Matrix', 'Several versions of one ad to test', 1], ['Visual Brand QA', 'Checks colors, type and spacing', 1], ['Repurposer', 'Turns a video into a reel, carousel and post', 1], ['Design Cheat Sheet', 'Layout rules the agent follows', 0]].map(([n, d, on]) => ({ n, d, on: !!on }));
+const useSkill = k => { k.on = true; shut(); set({ skill: k.n, skills: false, tab: 'Chat', list: false }); setTimeout(() => $('#reply')?.focus()); };
+const Skills = () => html`<div class="skills" role="dialog" aria-label="Skills"><h4>What your agent knows how to do</h4>${SKILLS.map(k => html`<div class=${cx('sk', !k.on && 'off')}><button onClick=${() => useSkill(k)}><b>${k.n}</b><span class="dim">${k.d}</span></button><button class="switch" role="switch" aria-checked=${k.on} aria-label=${k.n} data-tip=${k.on ? 'The agent may use this by itself' : 'Only when you pick it'} onClick=${() => { k.on = !k.on; draw(); }} /></div>`)}<footer><span class="dim">Switches for</span>${['This project', 'All projects'].map(x => html`<button class=${cx('btn', S.scope2 === x && 'on')} onClick=${() => set({ scope2: x })}>${x}</button>`)}</footer></div>`;
 function Outputs() {
   const v = V();
   return html`<div class="head">Outputs<button class="btn" data-tip="New carousel, poster or reel" onClick=${() => openBar('Make')}>New</button></div>
@@ -258,11 +275,11 @@ function Msg({ m, last }) {
 function Chat() {
   const t = thread(), log = useRef(), [text, setText] = useState(''); let day;
   useLayoutEffect(() => { const el = log.current; if (!el) return; const f = el.querySelector('.here'); f && f !== el.querySelector('.msg:last-of-type') ? f.scrollIntoView({ block: 'center' }) : el.scrollTop = el.scrollHeight; }, [S.th, S.focus, t.msgs.length, S.list, S.focus?.busy]);
-  const send = () => { const q = text.trim(); if (!q || t.msgs.at(-1)?.busy) return; setText(''); ask(q, ASKS.find(a => a.t.toLowerCase() === q.toLowerCase())); };
+  const send = () => { const q = text.trim(); if (!q || t.msgs.at(-1)?.busy) return; setText(''); const k = S.skill; S.skill = null; S.skills = false; ask(k ? k + ': ' + q : q, ASKS.find(a => a.t.toLowerCase() === q.toLowerCase())); };
   return html`<div class="chat"><div class="thr"><button class="btn cut" aria-expanded=${S.list} data-tip="Past conversations" onClick=${() => set({ list: !S.list })}>${t.name}<i class=${cx('chev', S.list && 'up')} /></button><button class="btn" data-tip="Start a new conversation" onClick=${newChat}>New</button></div>
   ${S.list ? html`<div class="log">${S.threads.map((x, i) => html`<button class=${cx('conv', i === S.th && 'on')} onClick=${() => set({ th: i, list: false, focus: null })}><b class="cut">${x.name}</b><span class="dim">${x.when}</span><span class="dim cut">${x.msgs.at(-1)?.q || 'Nothing sent yet'}</span></button>`)}<button class="conv" onClick=${() => openBar('Messages')}><b>Find a message</b><span class="dim" /><span class="dim">Search everything you asked</span></button></div>`
   : html`<div class="log" ref=${log} role="log">${t.msgs.map((m, i) => html`${m.day !== day && (day = m.day, html`<h5>${m.day}</h5>`)}<${Msg} key=${m.day + m.at + m.q} m=${m} last=${i === t.msgs.length - 1} />`)}${!t.msgs.length && html`<p class="dim none">Say what you want changed. Your agent does it, and you can undo it.</p>`}</div>`}
-  <div class="say">${!S.list && !text && html`<div class="tries">${ASKS.map(a => html`<button class="btn" onClick=${() => ask(a.t, a)}>${a.t}</button>`)}</div>`}<textarea id="reply" rows="2" aria-label=${'Message ' + (S.agent ? agentName(S.agent) : 'your agent')} placeholder=${agentReady() ? 'Message ' + agentName(S.agent) : 'Message your agent'} value=${text} onInput=${e => setText(e.target.value)} onKeyDown=${e => { e.stopPropagation(); if (e.key === 'Enter' && !e.shiftKey) { e.preventDefault(); send(); } }} /><button class="btn main" disabled=${!text.trim()} onClick=${send}>Send</button></div></div>`;
+  <div class="say">${S.skills && html`<${Skills} />`}${!S.list && !text && !S.skill && !S.skills && html`<div class="tries">${ASKS.map(a => html`<button class="btn" onClick=${() => ask(a.t, a)}>${a.t}</button>`)}</div>`}<textarea id="reply" rows="2" aria-label=${'Message ' + (S.agent ? agentName(S.agent) : 'your agent')} placeholder=${agentReady() ? 'Message ' + agentName(S.agent) : 'Message your agent'} value=${text} onInput=${e => setText(e.target.value)} onKeyDown=${e => { e.stopPropagation(); if (e.key === 'Enter' && !e.shiftKey) { e.preventDefault(); send(); } }} /><button class="btn main" disabled=${!text.trim()} onClick=${send}>Send</button><span class="with"><button class=${cx('btn', S.skills && 'on')} aria-expanded=${S.skills} data-tip="What your agent knows how to do" onClick=${() => set({ skills: !S.skills })}>Skills</button>${S.skill && html`<button class="tok" data-tip="Click to remove" onClick=${() => set({ skill: null })}>${S.skill}</button>`}</span></div></div>`;
 }
 const Side = () => html`<div class="tabs" role="tablist">${['Chat', 'Edit', 'Caption'].map(t => html`<button role="tab" aria-selected=${S.tab === t} class=${cx('btn', S.tab === t && 'on')} onClick=${() => set({ tab: t })}>${t}</button>`)}</div>
   ${S.tab === 'Edit' ? html`<${Edit} />` : S.tab === 'Chat' ? html`<${Chat} />` : html`<div class="sec"><label>Posted with ${out(V()).name}<textarea id="f-copy" rows="12" value=${out(V()).copy} onChange=${e => commit('Edit caption', v => { out(v).copy = e.target.value; })} /></label></div>`}`;
@@ -290,7 +307,7 @@ function Timeline() {
 let last; function tick(n) { if (!S.play) return; const D = length(out(S.v)); if (!D) return set({ play: false }); S.t = (S.t + Math.min(.1, (n - last) / 1000)) % D; last = n; draw(); requestAnimationFrame(tick); }
 function toggle() { if (!out(S.v).clips) return; set({ play: !S.play, ht: null }); last = performance.now(); requestAnimationFrame(tick); }
 /* ---- the window ---- */
-const Bench = () => html`<main class="bench"><aside class="pane a"><${Outputs} /><${Layers} /></aside><div class="mid"><${Stage} /><${Strip} /></div><aside class="pane z"><${Side} /></aside></main>`;
+const Bench = () => html`<main class="bench"><aside class="pane a"><${Left} /></aside><div class="mid"><${Stage} /><${Strip} /></div><aside class="pane z"><${Side} /></aside></main>`;
 
 const Start = () => html`<main class="start"><h1>What are you making?</h1><div class="kinds">${[['Carousel', 'Pages people swipe', 0, 1080, 1350], ['Poster', 'One still image', 1, 1080, 1080], ['Reel', 'Vertical video', 2, 1080, 1920], ['Wide video', 'For YouTube and web', 2, 1920, 1080]].map(([n, s, d, w, h]) => {
     const o = { ...DOC[d], w, h }, b = box({ w, h }, h > 1400 ? 250 : w > 1400 ? 250 : h * .13 + 30); return html`<button class="kind" onClick=${() => { commit('', v => go(v, d)); set({ start: false, open: false }); say('Opened the sample project. A new one would start empty.'); }}><div class="st" style=${b}>${(d ? [0] : [2, 1, 0]).map(p => html`<${Page} o=${o} p=${p} t=${7} />`)}</div><span><b>${n}</b><span class="dim">${s}</span></span></button>`; })}</div>
@@ -315,7 +332,7 @@ function draw() {
 
 
 /* ---- keys, outside clicks, tips ---- */
-addEventListener('pointerdown', e => { if (S.open && !e.target.closest('.bar')) shut(); if ((S.exp || S.menu) && !e.target.closest('.pop,.top')) set({ exp: false, menu: false }); });
+addEventListener('pointerdown', e => { if (S.open && !e.target.closest('.bar')) shut(); if (S.skills && !e.target.closest('.say')) set({ skills: false }); if ((S.exp || S.menu) && !e.target.closest('.pop,.top')) set({ exp: false, menu: false }); });
 addEventListener('keydown', e => {
   const k = e.key.toLowerCase(), mod = e.ctrlKey || e.metaKey, typing = e.target.closest?.('input,textarea,[contenteditable]');
   const on = fn => { e.preventDefault(); fn(); };
@@ -332,7 +349,7 @@ addEventListener('keydown', e => {
   else if (k === 's' && out(S.v).clips) commit('Split here', splitAt);
   else if (k === 't' && !out(S.v).clips) commit('Add text', v => newLayer(v, txt('Text', .5, 'New text', 72, 700, 700)));
   else if ((k === 'delete' || k === 'backspace') && byKey('Del')) commit('Delete', byKey('Del').do);
-  else if (k === 'escape') { if (S.exp || S.menu) set({ exp: false, menu: false }); else if (S.v.sel) set({ v: { ...S.v, sel: null } });  }
+  else if (k === 'escape') { if (S.exp || S.menu || S.skills) set({ exp: false, menu: false, skills: false }); else if (S.v.sel) set({ v: { ...S.v, sel: null } });  }
   else if (k.startsWith('arrow') && lay(S.v)?.x !== undefined) on(() => commit('Nudge', v => { const l = lay(v); if (k === 'arrowleft') l.x -= .005; if (k === 'arrowright') l.x += .005; if (k === 'arrowup') l.y -= .005; if (k === 'arrowdown') l.y += .005; }));
 });
 let tipT, tipN, tipEl, warm = 0;
