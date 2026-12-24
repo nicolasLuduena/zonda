@@ -401,7 +401,7 @@ test "composer_attach_popover_browse_search_project_assets_chips_and_send" {
 
     // Click Send -> clears chips & input, dispatches mutating start/prompt call.
     s.play("[{\"key\": \"chat-send-btn\"}]")?
-    assert s.app.panels.chat.submit_pending
+    assert s.app.panels.chat.is_sending()
     assert pane_staged_attachments(s.app.panels.chat.pane).len == 0u64
     assert s.tree().find("chat-attachment-chip-0") is .None
     assert s.app.errands.len() == 1 && s.app.errands[0].ask is .Call { route: "/v1/chats/start", edits: true, .. }
@@ -442,6 +442,73 @@ test "the composer says when the chosen agent gets a summary, until the message 
     assert !has_recap_notice(mut s)
 }
 
+priv fn old_chat(id: str) -> zonda.chats.ChatThread {
+    let thread = unit_empty_thread(id)
+    thread.turns.push(zonda.chats.ChatTurn { turn_id: "turn-1", turn_index: 1, prompt: "Hi", assistant_text: "Hello", status: .Completed, started_at: "2026-12-24T10:00:00Z" })
+    thread
+}
+
+/// What the daemon answers for `thread`, whose agent `knows` it.
+priv fn chat_body(dir: str, thread: zonda.chats.ChatThread, knows: Option<zonda.chats.AgentProfileKind>) -> str {
+    "{\"project_dir\":${zonda_ui.json_text(dir)},\"thread\":${std.json.encode(thread)}${if knows is .Some(k) { ",\"continues_with\":${std.json.encode(k)}" } else { "" }}}"
+}
+
+test "after the daemon was started anew the open chat is read again, and the composer says when the agent gets a summary" {
+    let s = composer_stage(zonda_ui.LaunchConfig {})?
+    let mine = s.app.panels.chat.pane.selected_profile()
+    let dir = s.app.desk.project_dir() ?? ""
+    let out = zonda_ui.Out.new()
+    hear(mut s.app.panels.chat, .Connected, s.app.desk, mut out)
+    hear(mut s.app.panels.chat, .Answer { tag: TAG_GET, result: .Ok(chat_body(dir, old_chat("old"), .Some(mine))) }, s.app.desk, mut out)
+    s.app.panels.chat.pane.set_selected_profile(mine)
+    assert !has_recap_notice(mut s)
+    hear(mut s.app.panels.chat, .Disconnected, s.app.desk, mut out)
+    assert !has_recap_notice(mut s)
+    let again = zonda_ui.Out.new()
+    hear(mut s.app.panels.chat, .Connected, s.app.desk, mut again)
+    assert s.app.panels.chat.refresh_pending == .Some("old")
+    hear(mut s.app.panels.chat, .Answer { tag: refresh_tag_for("old"), result: .Ok(chat_body(dir, old_chat("old"), .None)) }, s.app.desk, mut again)
+    assert has_recap_notice(mut s)
+}
+
+test "a message on its way is shown and can be cancelled, and another chat takes its own" {
+    let s = composer_stage(zonda_ui.LaunchConfig { chat_prompt: .Some("First") })?
+    let dir = s.app.desk.project_dir() ?? ""
+    let out = zonda_ui.Out.new()
+    hear(mut s.app.panels.chat, .Answer { tag: TAG_GET, result: .Ok(chat_body(dir, old_chat("one"), .None)) }, s.app.desk, mut out)
+    assert has_recap_notice(mut s)
+    s.play("[{\"key\": \"chat-send-btn\"}]")?
+    assert !has_recap_notice(mut s)
+    assert s.tree().find("chat-cancel-btn") is .Some(_) && s.tree().find("chat-send-btn") is .None
+    assert s.app.panels.chat.pane.active_thread() is .Some(t) && t.turns.len() == 2 && t.turns[1].prompt == "First" && t.turns[1].turn_id == "turn-2"
+
+    // A chat that is read before the daemon has the message does not look idle.
+    hear(mut s.app.panels.chat, .Answer { tag: TAG_GET, result: .Ok(chat_body(dir, old_chat("one"), .None)) }, s.app.desk, mut out)
+    assert !has_recap_notice(mut s) && s.tree().find("chat-cancel-btn") is .Some(_)
+
+    hear(mut s.app.panels.chat, .Answer { tag: TAG_GET, result: .Ok(chat_body(dir, old_chat("two"), .None)) }, s.app.desk, mut out)
+    assert has_recap_notice(mut s)
+    s.app.panels.chat.composer_input = "Second"
+    s.scene.invalidate()
+    s.pass(0.1)
+    s.play("[{\"key\": \"chat-send-btn\"}]")?
+    assert s.app.panels.chat.pending_prompts.len() == 2
+
+    // The first chat's agent does not start. That is nothing for the chat on screen.
+    s.app.panels.chat.composer_input = ""
+    hear(mut s.app.panels.chat, .Answer { tag: prompt_tag_for("one"), result: .Err("agent offline") }, s.app.desk, mut out)
+    assert s.app.panels.chat.composer_input == "" && s.app.panels.chat.is_sending()
+    let ack = "{\"project_dir\":${zonda_ui.json_text(dir)},\"thread_id\":\"two\",\"turn_id\":\"turn-2\",\"turn_index\":2}"
+    hear(mut s.app.panels.chat, .Answer { tag: prompt_tag_for("two"), result: .Ok(ack) }, s.app.desk, mut out)
+    assert !s.app.panels.chat.is_sending()
+    assert s.app.panels.chat.pane.active_thread() is .Some(t) && t.id == "two" && t.turns.len() == 2
+
+    // Its own chat gets the message back.
+    hear(mut s.app.panels.chat, .Answer { tag: TAG_GET, result: .Ok(chat_body(dir, old_chat("one"), .None)) }, s.app.desk, mut out)
+    assert s.app.panels.chat.composer_input == "First" && s.app.panels.chat.pending_prompts.is_empty()
+    assert has_recap_notice(mut s)
+}
+
 test "failed_prompt_restores_text_only_when_composer_empty_and_restores_attachments" {
     let s = composer_stage(zonda_ui.LaunchConfig { chat_prompt: .Some("Draft prompt") })?
     s.app.panels.chat.pane.stage_local_files(["/tmp/ref.png"])
@@ -451,7 +518,7 @@ test "failed_prompt_restores_text_only_when_composer_empty_and_restores_attachme
     // Submit prompt -> composer clears, pending prompt & attachment held.
     s.play("[{\"key\": \"chat-send-btn\"}]")?
     assert s.app.panels.chat.composer_input == ""
-    assert s.app.panels.chat.pending_prompt == .Some("Draft prompt")
+    assert s.app.panels.chat.pending_prompts[0].prompt == "Draft prompt"
 
     // Case 1: User already typed a new draft before failure arrives -> keep user's new text, still restore attachment.
     s.app.panels.chat.composer_input = "New draft"
@@ -459,7 +526,7 @@ test "failed_prompt_restores_text_only_when_composer_empty_and_restores_attachme
     hear(mut s.app.panels.chat, .Answer { tag: TAG_PROMPT_START, result: .Err("daemon busy") }, s.app.desk, mut out)
     assert s.app.panels.chat.composer_input == "New draft"
     assert pane_staged_attachments(s.app.panels.chat.pane).len == 1u64
-    assert !s.app.panels.chat.submit_pending
+    assert !s.app.panels.chat.is_sending()
 
     // Case 2: Composer is empty when failure arrives -> restore pending prompt text.
     s.app.panels.chat.composer_input = "Second attempt"

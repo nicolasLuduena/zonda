@@ -183,3 +183,61 @@ test "workspace: order of the panes, splitters and their limits, what a change o
         for key in ["mode-btn-chat-first", "mode-btn-editor-first"] { assert help_of(es, key) != "" && help_of(es, key) != help_of(chat, key) }
     }
 }
+
+/// An agent that answers everything at once.
+priv const QUICK_AGENT: str = r#"while read -r l; do id=${l#*\"id\":}; id=${id%%[,\}]*}; case "$l" in *initialize*) r='"protocolVersion":1' ;; *session/new*) r='"sessionId":"s"' ;; *) r='"stopReason":"end_turn"' ;; esac; echo "{\"jsonrpc\":\"2.0\",\"id\":$id,\"result\":{$r}}"; done"#
+
+/// Sends a request about chat `thread` of the project in `dir`, whose agent is the shell script `agent`.
+priv fn send_chat(orders: std.sync.Channel<Request>, id: u64, dir: str, action: str, thread: str, agent: str, more: str) {
+    let body = "{\"project_dir\":${json_text(dir)},\"thread_id\":${json_text(thread)},\"program\":\"sh\",\"args\":[\"-c\",${json_text(agent)}]$more}"
+    let _ = orders.send(Request { id, project_dir: .Some(dir.clone()), order: .Call { route: "/v1/chats/$action", body: .Some(body) } })
+}
+
+/// Waits for the end of a request, and answers its number and whether it went well.
+priv fn next_done(news: std.sync.Channel<News>) -> (u64, bool) {
+    loop {
+        let got = news.recv_timeout(20_000_000_000)
+        let .Ok(one) = move got else { return (0, false) }
+        if move one is .Done { id, outcome } { return (id, outcome is .Ok(_)) }
+    }
+}
+
+test "while an agent starts only its own chat waits, and the end of the window waits no longer than for other requests" {
+    provide {
+        std.os.Libc, std.tasks.PoolTasks, std.sys.Env.Snapshot, std.sys.SystemFs, std.sys.SystemStdio
+        std.sys.SystemProcess, std.sys.Clock.Live, std.sys.Net.Live, std.sys.Poll.Live, std.sys.Random.Live
+    } {
+        let .Some(lab) = Lab.open("starting")? else { return }
+        defer lab.close()
+        save_project(lab.at("ZondaProjects/Film"), "Film")?
+        let dir = std.sys.Fs.resolve(lab.at("ZondaProjects/Film"))?
+        let orders = std.sync.Channel.new<Request>(0)
+        defer { std.sync.Channel.release(move orders) }
+        let news = std.sync.Channel.new<News>(0)
+        defer { std.sync.Channel.release(move news) }
+        let launch = LaunchConfig { project: .Some(dir.clone()) }
+        let paths = lab.paths()
+        let (starts, ends, closed_in) = scope {
+            let side = fork { work(orders, news, paths, launch) }
+            send_chat(orders, 1, dir, "start", "one", QUICK_AGENT, ",\"profile\":\"mock\"")
+            send_chat(orders, 2, dir, "start", "two", QUICK_AGENT, ",\"profile\":\"mock\"")
+            let starts = [next_done(news), next_done(news)]
+            send_chat(orders, 3, dir, "prompt", "one", "sleep 3", ",\"prompt\":\"Go\"")
+            send_chat(orders, 4, dir, "config", "one", QUICK_AGENT, ",\"fallback_permission_policy\":\"ask\"")
+            send_chat(orders, 5, dir, "prompt", "two", QUICK_AGENT, ",\"prompt\":\"Go\"")
+            let _ = orders.send(Request { id: 6, project_dir: .Some(dir.clone()), order: .Undo })
+            let ends = [next_done(news), next_done(news), next_done(news), next_done(news)]
+            send_chat(orders, 7, dir, "prompt", "one", "sleep 60", ",\"prompt\":\"Go\"")
+            std.sys.Clock.sleep(std.time.millis(300))
+            let began = std.sys.Clock.now()
+            std.sync.Channel.close(orders)
+            std.tasks.Task.join_ok(move side)
+            (starts, ends, std.sys.Clock.now() - began)
+        }
+        assert starts == [(1u64, true), (2, true)]
+        assert ends[0].0 + ends[1].0 == 5 + 6
+        // The agent of the first chat never answers, and the setting of that chat comes after its prompt.
+        assert ends[2] == (3u64, false) && ends[3] == (4u64, true)
+        assert closed_in < 13_000_000_000
+    }
+}
