@@ -1,0 +1,159 @@
+/// What a chat is called, and who said so.
+///
+/// A chat keeps the first words of its first request (`prompt_title`) and the title its agent sent
+/// (`agent_title`) apart from the name a person gave it. The person's name is shown if there is
+/// one, then the agent's title, then the first words.
+namespace zonda.chats
+
+/// Who a chat's title comes from.
+@derive(Copy, Eq, Hash, Show, std.Json)
+@std.Json(rename_all: "snake_case")
+pub enum ChatTitleSource {
+    /// The first words of its first request.
+    Prompt
+    /// Its agent sent it.
+    Agent
+    /// A person typed it. Nothing replaces it but another name, or none, by a person.
+    User
+}
+
+/// The longest title a person or an agent may give a chat.
+pub const MAX_CHAT_TITLE_CHARS: u64 = 120
+/// The longest title made of a request's first words.
+const FIRST_WORDS_CHARS: u64 = 60
+
+/// Characters that break a line or do nothing visible but change what is around them.
+priv fn is_unprintable(c: u32) -> bool {
+    c < 0x20 || (c >= 0x7f && c <= 0x9f) || c == 0x2028 || c == 0x2029 || is_direction_mark(c)
+}
+
+/// Marks that turn the direction of text, with which a title could pass for another.
+priv fn is_direction_mark(c: u32) -> bool {
+    (c >= 0x202a && c <= 0x202e) || (c >= 0x2066 && c <= 0x2069)
+}
+
+priv fn is_space(c: u32) -> bool { is_unprintable(c) || c == 0x20 || c == 0xa0 || c == 0x200b || c == 0x3000 || c == 0xfeff }
+
+/// `text` as one line of at most `max` characters, cut between two words when it is longer. Only a
+/// first word that is too long by itself is cut in the middle.
+pub fn title_line(text: str, max: u64 = MAX_CHAT_TITLE_CHARS) -> str {
+    let line = ""
+    let count: u64 = 0
+    let words_end: u64 = 0
+    let has_gap = false
+    for (i, c) in text.char_indices() {
+        if is_space(c) { has_gap = count > 0; continue }
+        if has_gap {
+            words_end = line.len()
+            has_gap = false
+            if count + 1 >= max { return line }
+            line.push(" ")
+            count += 1
+        }
+        if count == max { return if words_end > 0 { "${line[0..words_end]}" } else { line } }
+        line.push(text[i..i + char_len(c)])
+        count += 1
+    }
+    line
+}
+
+/// How many bytes `c` takes in a text.
+priv fn char_len(c: u32) -> u64 { if c < 0x80 { 1 } else if c < 0x800 { 2 } else if c < 0x10000 { 3 } else { 4 } }
+
+/// Why `title` cannot be the name of a chat, or `None` when it can. An empty one can: it takes the
+/// name away.
+pub fn title_problem(title: str) -> Option<str> {
+    let count: u64 = 0
+    for c in title.trim().chars() {
+        if is_unprintable(c) { return .Some("title cannot contain line breaks or control characters") }
+        count += 1
+        if count > MAX_CHAT_TITLE_CHARS { return .Some("title exceeds maximum allowed length (${MAX_CHAT_TITLE_CHARS} characters)") }
+    }
+    .None
+}
+
+priv fn some_line(text: str, max: u64) -> Option<str> {
+    let line = title_line(text, max)
+    if line.is_empty() { .None } else { .Some(line) }
+}
+
+priv fn ChatThread.first_words(t: ChatThread) -> Option<str> {
+    for turn in t.turns { if some_line(turn.prompt, FIRST_WORDS_CHARS) is .Some(words) { return .Some(words) } }
+    .None
+}
+
+/// The title to show and its source. A title without a source is from before sources were kept,
+/// when only a person could give one.
+pub fn ChatThread.shown_title(t: ChatThread) -> (Option<str>, Option<ChatTitleSource>) {
+    let is_typed = match t.title_source { .None | .Some(.User) => true, _ => false }
+    if is_typed && t.title is .Some(title) && !title_line(title).is_empty() { return (.Some(title.clone()), .Some(.User)) }
+    if t.agent_title is .Some(title) { return (.Some(title.clone()), .Some(.Agent)) }
+    let words = t.prompt_title.clone()
+    if words is .None { words = t.first_words() }
+    if words is .None { return (.None, .None) }
+    (words, .Some(.Prompt))
+}
+
+/// Notes the first words of the first request, unless that was done, and what is shown now.
+pub fn ChatThread.settle_title(mut t: ChatThread) {
+    if t.prompt_title is .None { t.prompt_title = t.first_words() }
+    let (title, source) = t.shown_title()
+    t.title = title
+    t.title_source = source
+}
+
+/// Gives the chat the name a person typed. An empty one brings the automatic title back.
+pub fn ChatThread.name_by_user(mut t: ChatThread, name: str) {
+    t.title = some_line(name, MAX_CHAT_TITLE_CHARS)
+    // Without a title, what the source says does not count.
+    t.title_source = .Some(.User)
+    t.settle_title()
+}
+
+/// Notes the title the agent sent. An empty one takes back what it sent before.
+pub fn ChatThread.name_by_agent(mut t: ChatThread, title: str) {
+    // A title without a source is a person's, and must be known as that first.
+    t.settle_title()
+    t.agent_title = some_line(title, MAX_CHAT_TITLE_CHARS)
+    t.settle_title()
+}
+
+/// Takes over the names that a person and the agent gave `newer`, which is this chat later on, but
+/// not the first words of a request that this one does not have.
+pub fn ChatThread.keep_names_of(mut t: ChatThread, newer: ChatThread) {
+    let (title, source) = newer.shown_title()
+    t.agent_title = newer.agent_title.clone()
+    t.title = if source is .Some(.User) { title } else { .None }
+    t.title_source = .Some(.User)
+    t.settle_title()
+}
+
+// ---- `POST /v1/chats/rename` ----
+
+pub const CHAT_RENAME_PATH: str = "/v1/chats/rename"
+
+@derive(Eq, Show, std.Json)
+@std.Json(deny_unknown_fields)
+pub struct ChatRenameRequest {
+    pub project_dir: str
+    pub thread_id: str
+    /// Empty to go back to the automatic title.
+    pub title: str
+}
+
+/// `thread` is the chat's entry in `/v1/chats/list` from now on.
+@derive(Eq, Show, std.Json)
+@std.Json(deny_unknown_fields)
+pub struct ChatRenameResponse {
+    pub project_dir: str
+    pub thread: ChatThreadSummary
+}
+
+/// The body of a request to [[CHAT_RENAME_PATH]].
+pub fn chat_rename_request_body(project_dir: str, thread_id: str, title: str) -> str {
+    std.json.encode(ChatRenameRequest { project_dir: project_dir.clone(), thread_id: thread_id.clone(), title: title.clone() })
+}
+
+pub fn decode_chat_rename_response(text: str) -> ChatRenameResponse fails { std.json.Bad } {
+    std.json.decode<ChatRenameResponse>(text)?
+}

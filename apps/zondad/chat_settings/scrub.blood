@@ -427,6 +427,25 @@ priv fn encode_ws_agent_event(
     std.bytes.Bytes.into_vec(move out)
 }
 
+/// The least of a secret's beginning that is taken out at the end of a title.
+const MIN_SECRET_START_BYTES: u64 = 8
+
+/// A chat's title without `secrets`. A title is cut short, so one from before a secret was known may
+/// end in the middle of it.
+fn scrub_title(title: str, secrets: Vec<str>) -> str {
+    let clean = zonda.redact.scrub_string(title, secrets)
+    for secret in secrets {
+        let len = std.num.min<u64>(clean.len(), secret.len())
+        while len >= MIN_SECRET_START_BYTES {
+            if secret.is_char_boundary(len) && clean.ends_with(secret[..len]) {
+                return "${clean[..clean.len() - len]}${zonda.redact.REDACTED_VALUE}"
+            }
+            len -= 1
+        }
+    }
+    clean
+}
+
 // ---- HTTP response scrubbing for `/v1/chats/get` and `/v1/chats/list` (H3) ----
 
 priv fn scrub_chat_step_value(
@@ -553,8 +572,8 @@ priv fn scrub_chat_thread_value(thread_val: std.json.Value, secrets: Vec<str>) -
                 let k = keys[i]
                 let v = values[i]
                 let next_v = match k {
-                    "title" => match v.as_str() {
-                        .Some(s) => std.json.Value.Str { value: zonda.redact.scrub_string(s, secrets) },
+                    "title" | "prompt_title" | "agent_title" => match v.as_str() {
+                        .Some(s) => std.json.Value.Str { value: scrub_title(s, secrets) },
                         .None => v.clone(),
                     },
                     "turns" => match v {
@@ -587,7 +606,7 @@ priv fn scrub_chat_summary_value(summary_val: std.json.Value, secrets: Vec<str>)
                 let v = values[i]
                 let next_v = match k {
                     "title" => match v.as_str() {
-                        .Some(s) => std.json.Value.Str { value: zonda.redact.scrub_string(s, secrets) },
+                        .Some(s) => std.json.Value.Str { value: scrub_title(s, secrets) },
                         .None => v.clone(),
                     },
                     _ => v.clone(),
@@ -624,7 +643,8 @@ priv fn scrub_unreadable_chat_value(entry_val: std.json.Value, secrets: Vec<str>
 }
 
 /// Scrubs the JSON body of an answer about chats (`/v1/chats/get`, `/v1/chats/list`,
-/// `/v1/chats/config`, `/v1/chats/prompt`, `/v1/chats/permission`, `/v1/chats/cancel`), good or
+/// `/v1/chats/rename`, `/v1/chats/config`, `/v1/chats/prompt`, `/v1/chats/permission`,
+/// `/v1/chats/cancel`), good or
 /// bad. Step `text_offset`s stay aligned, a running turn's partial secret is held back, and a body
 /// that is no JSON is scrubbed as text.
 pub fn scrub_chat_http_body(path: str, body: [u8], secrets: Vec<str>) -> Vec<u8> {
@@ -692,6 +712,11 @@ pub fn scrub_chat_http_body(path: str, body: [u8], secrets: Vec<str>) -> Vec<u8>
                     }
                     obj.push(k, next_v)
                 }
+                std.bytes.of_str(obj.finish().encode())
+            } else if path == zonda.chats.CHAT_RENAME_PATH && val.get_view("thread") is .Some(_) {
+                let obj = std.json.object()
+                let count = if keys.len() < values.len() { keys.len() } else { values.len() }
+                for i in 0..count { obj.push(keys[i], if keys[i] == "thread" { scrub_chat_summary_value(values[i], secrets) } else { values[i].clone() }) }
                 std.bytes.of_str(obj.finish().encode())
             } else if path == "/v1/chats/config" {
                 let obj = std.json.object()
