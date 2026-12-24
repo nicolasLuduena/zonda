@@ -175,3 +175,61 @@ test "Dev Mode palette entries are localized in English and Spanish" {
     assert cat.lookup_exact_locale("es", "cmd-dev-mark-bug-title") == .Some("Marcar error en el rastro")
     assert cat.lookup_exact_locale("es", "dev-hud-title") == .Some("MODO DESARROLLO")
 }
+
+test "redaction scrubs JSON-escaped secrets, tab/multi-space Bearer tokens, and query strings" {
+    let sec = "pa\"ss\\word-REG"
+    let json_line = "{\"kind\":\"daemon\",\"error\":${json_str("error near ${sec} end")}}"
+    let scrubbed = scrub_line(json_line, [sec])
+    assert scrubbed.contains("[REDACTED]")
+    assert !scrubbed.contains("word-REG")
+
+    assert scrub_line("Bearer\ttabTOKEN777", []) == "Bearer\t[REDACTED]"
+    assert scrub_line("Bearer  doublespaceTOKEN666", []) == "Bearer  [REDACTED]"
+    assert scrub_line("authorization: bearer lower999", []) == "authorization: bearer [REDACTED]"
+    assert scrub_line("BEARER upper888", []) == "BEARER [REDACTED]"
+
+    assert strip_query("/v1/secrets/list?config_dir=/tmp/secret&a=1") == "/v1/secrets/list"
+    assert strip_query("/v1/projects/tx") == "/v1/projects/tx"
+}
+
+test "runtime toggle updates shared active flag, sets 0700 trace dir, and 0600 lock file" {
+    provide { ui.WindowHost, ui.LinuxDesktop, std.sys.Env.Snapshot, std.sys.SystemFs, std.sys.Clock.Live } {
+        let root = temp_root("rt_toggle")?
+        defer { let _ = try std.sys.Fs.remove_tree(root) }
+        let trace_dir = std.path.join(root, "private-traces")
+        let trace_path = std.path.join(trace_dir, "trace.jsonl")
+        let launch = zonda_ui.LaunchConfig {
+            dev_mode: false
+            trace_dir: .Some(trace_dir.clone())
+            trace_path: .Some(trace_path.clone())
+            trace_start_ns: std.sys.Clock.now()
+        }
+        let flag = std.sync.Shared.new_atomic<u8>(0u8)
+        defer { std.sync.Shared.release_atomic<u8>(move flag) }
+
+        let shell = zonda_ui.Shell.new(launch, true)?
+        let s: probe.Stage<zonda_ui.Shell, zonda_ui.Msg> = probe.Stage.open(move shell, zonda_ui.WINDOW_W, zonda_ui.WINDOW_H)
+        let sh = ui.Window.headless(.Dark)
+        set_active(flag, s.app.dev.enabled)
+        assert !is_active(flag)
+        assert !(std.sys.Fs.exists(trace_dir) ?? false)
+
+        // Toggle Dev Mode on at runtime via Command Palette.
+        s.play("[{\"type\": \"key\", \"name\": \"p\", \"ctrl\": true, \"shift\": true}, {\"t\": 0.08, \"type\": \"type\", \"text\": \"dev mode\", \"every\": 0.02}, {\"t\": 0.35, \"type\": \"key\", \"name\": \"Enter\"}]")?
+        let _ = s.app.tend_dev(mut sh)
+        set_active(flag, s.app.dev.enabled)
+        assert s.app.dev.enabled && is_active(flag)
+        assert (std.sys.Fs.stat(trace_dir)?.mode & 0o777u16) == 0o700u16
+        s.app.dev.trace.flush()
+        let lock_path = "${trace_path}.lock"
+        if std.sys.Fs.exists(lock_path) ?? false {
+            assert (std.sys.Fs.stat(lock_path)?.mode & 0o777u16) == 0o600u16
+        }
+
+        // Toggle Dev Mode off at runtime: shared flag drops back to false.
+        s.play("[{\"type\": \"key\", \"name\": \"p\", \"ctrl\": true, \"shift\": true}, {\"t\": 0.08, \"type\": \"type\", \"text\": \"dev mode\", \"every\": 0.02}, {\"t\": 0.35, \"type\": \"key\", \"name\": \"Enter\"}]")?
+        let _ = s.app.tend_dev(mut sh)
+        set_active(flag, s.app.dev.enabled)
+        assert !s.app.dev.enabled && !is_active(flag)
+    }
+}

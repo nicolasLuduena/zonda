@@ -67,16 +67,27 @@ struct Worker {
     trace_enabled: bool = false
     trace_path: str = ""
     trace_start_ns: u64 = 0u64
+    trace_secrets: Vec<str> = []
 }
 
-/// Runs until `orders` is closed.
-fn work(orders: std.sync.Channel<Request>, news: std.sync.Channel<News>, paths: zonda.client.DaemonPaths, launch: LaunchConfig)
-    needs { std.sys.Env, std.sys.Fs, std.os.Libc, std.sys.Process, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.Stdio } {
+/// Runs until `orders` is closed, syncing daemon trace logging live against `dev_active` when supplied.
+fn work(
+    orders: std.sync.Channel<Request>,
+    news: std.sync.Channel<News>,
+    paths: zonda.client.DaemonPaths,
+    launch: LaunchConfig,
+    move dev_active: Option<std.sync.Shared<std.sync.Atomic<u8>>> = .None,
+) needs { std.sys.Env, std.sys.Fs, std.os.Libc, std.sys.Process, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.Stdio } {
+    defer {
+        if move dev_active is .Some(flag) { std.sync.Shared.release_atomic<u8>(move flag) }
+    }
     let trace_path: str = if launch.trace_path is .Some(p) { p.clone() } else { "" }
+    let trace_on = if dev_active is .Some(flag) { zonda_ui.dev.is_active(flag) } else { launch.dev_mode }
     let w = Worker {
         paths: paths.clone(), url: launch.daemon_url.clone()
-        trace_enabled: launch.dev_mode, trace_path: trace_path,
+        trace_enabled: trace_on, trace_path: trace_path,
         trace_start_ns: launch.trace_start_ns
+        trace_secrets: zonda_ui.dev.collect_known_secrets(paths.runtime_dir, paths.config_dir)
     }
     let ws: Option<zonda.client.WsStream> = .None
     try {
@@ -90,6 +101,7 @@ fn work(orders: std.sync.Channel<Request>, news: std.sync.Channel<News>, paths: 
         err => { log("no connection to the daemon", err); w.client = .None; tell(news, News.Disconnected { reason: err.message() }) }
     }
     loop {
+        if dev_active is .Some(flag) { w.trace_enabled = zonda_ui.dev.is_active(flag) }
         let next: Option<Request> = .None
         if ws is .Some(_) {
             let got = orders.try_recv()
@@ -124,7 +136,13 @@ priv fn Worker.connect(mut w: Worker) needs { std.sys.Env, std.sys.Fs, std.os.Li
     } else {
         w.client = .Some(zonda.client.DaemonClient.connect_or_spawn(w.paths)?)
     }
+    w.refresh_trace_secrets()
     w.list_again()
+}
+
+priv fn Worker.refresh_trace_secrets(mut w: Worker) needs { std.sys.Fs, std.os.Libc } {
+    let loaded = zonda_ui.dev.collect_known_secrets(w.paths.runtime_dir, w.paths.config_dir)
+    w.trace_secrets = zonda.redact.merge_secret_lists(w.trace_secrets, loaded)
 }
 
 priv fn Worker.connected(w: Worker, ws_live: bool) -> News needs { std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Stdio } {
@@ -268,16 +286,18 @@ priv fn Worker.serve(mut w: Worker, move r: Request, mut ws: Option<zonda.client
     }
     let method = order_method(r.order)
     let route = order_route(r.order)
+    let clean_route = zonda_ui.dev.strip_query(route)
     let key = banner_key(r.order)
     let started = std.sys.Clock.now()
     let outcome = try {
         let reply = w.carry_out(r, mut ws, news)?
-        w.log_daemon(method, route, true, started, "")
+        if clean_route == "/v1/secrets/set" { w.refresh_trace_secrets() }
+        w.log_daemon(method, clean_route, true, started, "")
         Outcome.Ok(move reply)
     } catch {
         err => {
             w.check_alive(mut ws, news, err)
-            w.log_daemon(method, route, false, started, err.message())
+            w.log_daemon(method, clean_route, false, started, err.message())
             Outcome.Err { key, reason: err.message() }
         }
     }
@@ -309,12 +329,12 @@ priv fn Worker.log_daemon(w: Worker, method: str, route: str, ok: bool, started_
     let latency = if now > started_ns { (now - started_ns) / 1_000_000u64 } else { 0u64 }
     let fields: Vec<str> = [
         zonda_ui.dev.field_str("method", method)
-        zonda_ui.dev.field_str("path", route)
+        zonda_ui.dev.field_str("path", zonda_ui.dev.strip_query(route))
         zonda_ui.dev.field_str("status", if ok { "ok" } else { "error" })
         zonda_ui.dev.field_u64("latency_ms", latency)
     ]
     if !ok && error != "" { fields.push(zonda_ui.dev.field_str("error", error)) }
-    zonda_ui.dev.append_remote(w.trace_path, "daemon", fields.view_of(), w.trace_start_ns, [])
+    zonda_ui.dev.append_remote(w.trace_path, "daemon", fields.view_of(), w.trace_start_ns, w.trace_secrets)
 }
 
 priv fn banner_key(order: Order) -> str {
@@ -462,7 +482,7 @@ priv fn Worker.log_ws_event(w: Worker, event: zonda.client.WsEvent) needs { std.
         zonda_ui.dev.field_str("action", "ws_event")
         zonda_ui.dev.field_str("event", ws_event_name(event))
     ]
-    zonda_ui.dev.append_remote(w.trace_path, "daemon", fields.view_of(), w.trace_start_ns, [])
+    zonda_ui.dev.append_remote(w.trace_path, "daemon", fields.view_of(), w.trace_start_ns, w.trace_secrets)
 }
 
 priv fn Worker.log_ws_error(w: Worker, message: str) needs { std.sys.Clock, std.sys.Fs, std.sys.Stdio } {
@@ -471,7 +491,7 @@ priv fn Worker.log_ws_error(w: Worker, message: str) needs { std.sys.Clock, std.
         zonda_ui.dev.field_str("action", "ws_error")
         zonda_ui.dev.field_str("error", message)
     ]
-    zonda_ui.dev.append_remote(w.trace_path, "daemon", fields.view_of(), w.trace_start_ns, [])
+    zonda_ui.dev.append_remote(w.trace_path, "daemon", fields.view_of(), w.trace_start_ns, w.trace_secrets)
 }
 
 priv fn Worker.listen_again(mut w: Worker, mut ws: Option<zonda.client.WsStream>, news: std.sync.Channel<News>, reason: str)

@@ -260,6 +260,7 @@ pub fn snapshot_path(trace_dir: str) -> str { std.path.join(trace_dir, METRICS_F
 pub fn write_snapshot(trace_dir: str, sample: MetricSample) needs { std.sys.Fs, std.sys.Stdio } {
     if trace_dir == "" { return }
     try {
+        let _ = prepare_dir(trace_dir)
         std.sys.Fs.make_dir_all(trace_dir)?
         let json = std.json.encode(sample)
         let bytes = std.bytes.of_str(json)
@@ -288,26 +289,53 @@ fn stopped(flag: std.sync.Shared<std.sync.Atomic<u8>>) -> bool {
     })
 }
 
+pub fn is_active(flag: std.sync.Shared<std.sync.Atomic<u8>>) -> bool {
+    std.sync.Shared.with<std.sync.Atomic<u8>, bool>(flag, |word: std.sync.Atomic<u8>| -> bool {
+        std.sync.Atomic.load(word, std.sync.Ordering.Acquire) != 0u8
+    })
+}
+
+pub fn set_active(flag: std.sync.Shared<std.sync.Atomic<u8>>, on: bool) {
+    let val: u8 = if on { 1u8 } else { 0u8 }
+    std.sync.Shared.with<std.sync.Atomic<u8>, ()>(flag, |word: std.sync.Atomic<u8>| {
+        std.sync.Atomic.store(word, val, std.sync.Ordering.Release)
+    })
+}
+
 pub fn request_stop(flag: std.sync.Shared<std.sync.Atomic<u8>>) {
     std.sync.Shared.with<std.sync.Atomic<u8>, ()>(flag, |word: std.sync.Atomic<u8>| {
         std.sync.Atomic.store(word, 1u8, std.sync.Ordering.Release)
     })
 }
 
-/// Off-thread 1 Hz sampler loop. It reads `/proc` and PSI, never touches UI state, and exits
-/// within 100 ms of `stop` being set.
-pub fn metrics_worker(runtime_dir: str, trace_dir: str, stop: std.sync.Shared<std.sync.Atomic<u8>>)
-    needs { std.sys.Fs, std.sys.Clock, std.sys.Process, std.sys.Stdio } {
+/// Off-thread 1 Hz sampler loop gated by `active`. Reads zero `/proc` files and touches no
+/// folder while `active` is false; starts/stops within 100 ms when Dev Mode is toggled at runtime.
+pub fn metrics_worker(
+    runtime_dir: str,
+    trace_dir: str,
+    active: std.sync.Shared<std.sync.Atomic<u8>>,
+    stop: std.sync.Shared<std.sync.Atomic<u8>>,
+) needs { std.sys.Fs, std.sys.Clock, std.sys.Process, std.sys.Stdio } {
     let ui_pid = std.sys.Process.pid()
     let sampler = Sampler.new(ui_pid)
-    try { std.sys.Fs.make_dir_all(trace_dir)? } catch {
-        std.sys.IoError { kind, .. } => { std.sys.Stdio.eprintln("dev metrics folder: ${kind.message()}"); return }
-    }
+    let was_active = false
     while !stopped(stop) {
+        if !is_active(active) {
+            if was_active {
+                sampler = Sampler.new(ui_pid)
+                was_active = false
+            }
+            std.sys.Clock.sleep(std.time.millis(100))
+            continue
+        }
+        if !was_active {
+            let _ = prepare_dir(trace_dir)
+            was_active = true
+        }
         let sample = sampler.sample(runtime_dir)
         write_snapshot(trace_dir, sample)
         let ticks: u64 = 0u64
-        while ticks < 10u64 && !stopped(stop) {
+        while ticks < 10u64 && !stopped(stop) && is_active(active) {
             std.sys.Clock.sleep(std.time.millis(100))
             ticks += 1u64
         }

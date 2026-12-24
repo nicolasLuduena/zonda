@@ -18,6 +18,41 @@ pub fn restrict_file(path: str) -> bool needs { std.sys.Fs } {
     try { std.sys.set_file_mode(fd, FILE_MODE_0600)?; true } catch { std.sys.IoError { .. } => false }
 }
 
+/// Ensures `dir` exists and has private `0700` permissions.
+pub fn prepare_dir(dir: str) -> bool needs { std.sys.Fs } {
+    if dir == "" { return false }
+    try {
+        std.sys.Fs.make_dir_all(dir)?
+        let fd = std.sys.Fs.open(dir, std.sys.OpenHow.Read)?
+        defer { std.sys.Fs.close_quiet(move fd) }
+        std.sys.set_file_mode(fd, DIR_MODE_0700)?
+        true
+    } catch {
+        std.sys.IoError { .. } => false
+    }
+}
+
+/// Drops any `?query...` suffix from a daemon route before it reaches the trace.
+pub fn strip_query(route: str) -> str {
+    for i in 0u64..route.len() {
+        if route.byte(i) == 63u8 { return "${route[0..i]}" }
+    }
+    route.clone()
+}
+
+/// Collects the daemon bearer token (when present) and stored user secrets from `<config_dir>/secrets.json`.
+pub fn collect_known_secrets(runtime_dir: str, config_dir: str) -> Vec<str> needs { std.sys.Fs, std.os.Libc } {
+    let raw: Vec<str> = []
+    if runtime_dir != "" {
+        let info = try zonda.client.DiscoveryInfo.read_from_dir(runtime_dir)
+        if info is .Ok(disc) && disc.token != "" {
+            raw.push(disc.token.clone())
+        }
+    }
+    let user = if config_dir != "" { zonda.redact.load_scrubbed_user_secrets(config_dir) } else { [] }
+    zonda.redact.merge_secret_lists(raw, user)
+}
+
 /// Resolves the folder that holds Dev Mode traces. `--trace-dir` wins, then
 /// `$XDG_STATE_HOME/zonda/traces`, then `~/.local/state/zonda/traces`.
 pub fn resolve_trace_dir(override_dir: Option<str>) -> str needs { std.sys.Env } {
@@ -126,16 +161,9 @@ pub fn Trace.queued_count(t: Trace) -> u64 { t.pending.len() }
 pub fn Trace.queued_bytes(t: Trace) -> u64 { t.pending_bytes }
 
 /// Creates the trace folder with private permissions. No-op unless Dev Mode is on.
-pub fn Trace.prepare(t: Trace) needs { std.sys.Fs, std.sys.Stdio } {
+pub fn Trace.prepare(t: Trace) needs { std.sys.Fs } {
     if !t.enabled || t.dir == "" { return }
-    try {
-        std.sys.Fs.make_dir_all(t.dir)?
-        let fd = std.sys.Fs.open(t.dir, std.sys.OpenHow.Read)?
-        defer { std.sys.Fs.close_quiet(move fd) }
-        std.sys.set_file_mode(fd, DIR_MODE_0700)?
-    } catch {
-        std.sys.IoError { kind, .. } => std.sys.Stdio.eprintln("dev trace folder: ${kind.message()}")
-    }
+    let _ = prepare_dir(t.dir)
 }
 
 /// Escapes `value` as a JSON string.
@@ -190,13 +218,14 @@ pub fn Trace.record(mut t: Trace, kind: str, fields: [str]) {
     t.events_queued += 1u64
 }
 
-/// Redacts configured secrets, bearer tokens, and secret-looking JSON fields from one line.
+/// Redacts configured secrets (including RFC 8259 JSON-escaped forms) and bearer tokens from one line.
 pub fn scrub_line(text: str, secrets: Vec<str>) -> str {
-    let first = zonda.redact.scrub_string(text, secrets)
+    let expanded = zonda.redact.expand_secrets_with_json_escaped(secrets)
+    let first = zonda.redact.scrub_string(text, expanded)
     redact_bearer_tokens(first)
 }
 
-/// Replaces the token after `Bearer ` (case-insensitive) with `[REDACTED]`.
+/// Replaces the token after `Bearer` + one or more spaces/tabs (case-insensitive) with `[REDACTED]`.
 pub fn redact_bearer_tokens(text: str) -> str {
     if text.len() == 0u64 { return text.clone() }
     let out = ""
@@ -209,12 +238,19 @@ pub fn redact_bearer_tokens(text: str) -> str {
             && ascii_lower_byte(text.byte(i + 3u64)) == 'r'
             && ascii_lower_byte(text.byte(i + 4u64)) == 'e'
             && ascii_lower_byte(text.byte(i + 5u64)) == 'r'
-            && text.byte(i + 6u64) == 32u8
+            && is_horiz_ws(text.byte(i + 6u64))
         if hit {
-            std.text.push(mut out, text[i..i + 7u64])
-            i += 7u64
-            while i < text.len() && is_token_char(text.byte(i)) { i += 1u64 }
-            std.text.push(mut out, "[REDACTED]")
+            let ws_end = i + 7u64
+            while ws_end < text.len() && is_horiz_ws(text.byte(ws_end)) { ws_end += 1u64 }
+            let tok_end = ws_end
+            while tok_end < text.len() && is_token_char(text.byte(tok_end)) { tok_end += 1u64 }
+            std.text.push(mut out, text[i..ws_end])
+            if tok_end > ws_end {
+                std.text.push(mut out, "[REDACTED]")
+                i = tok_end
+            } else {
+                i = ws_end
+            }
         } else {
             let ch = std.text.decode_char(text, i)
             std.text.push_scalar(mut out, ch.c)
@@ -225,6 +261,8 @@ pub fn redact_bearer_tokens(text: str) -> str {
 }
 
 priv fn ascii_lower_byte(b: u8) -> u8 { if b >= 65u8 && b <= 90u8 { b + 32u8 } else { b } }
+
+priv fn is_horiz_ws(b: u8) -> bool { b == 32u8 || b == 9u8 }
 
 priv fn is_token_char(b: u8) -> bool {
     !(b == 32u8 || b == 34u8 || b == 39u8 || b == 44u8 || b == 59u8 || b == 123u8 || b == 125u8 || b == 10u8 || b == 13u8 || b == 9u8)
@@ -260,18 +298,29 @@ pub fn write_batch(path: str, text: str) needs { std.sys.Fs } fails { std.sys.Io
     write_batch_with_limit(path, text, MAX_TRACE_BYTES)?
 }
 
+priv fn ensure_private_file(path: str) needs { std.sys.Fs } fails { std.sys.IoError } {
+    let lfd = std.sys.Fs.open_mode_os(std.path.OsPath.from_str(path), std.sys.OpenHow.Append, FILE_MODE_0600)?
+    defer { std.sys.Fs.close_quiet(move lfd) }
+    std.sys.set_file_mode(lfd, FILE_MODE_0600)?
+}
+
 /// Testable rotation boundary: identical to [[write_batch]] with an explicit byte cap.
 pub fn write_batch_with_limit(path: str, text: str, limit_bytes: u64) needs { std.sys.Fs } fails { std.sys.IoError } {
     if path == "" || text.is_empty() { return }
     let parent = std.path.parent(path) ?? ""
-    if parent != "" { std.sys.Fs.make_dir_all(parent)? }
+    if parent != "" {
+        let _ = prepare_dir(parent)
+        std.sys.Fs.make_dir_all(parent)?
+    }
     let lock_path = "${path}.lock"
     let locked = try {
+        ensure_private_file(lock_path)?
         std.sys.Fs.with_lock(lock_path, std.os.FlockMode.Exclusive, || {
             append_locked(path, text, limit_bytes)?
         })?
         true
     } catch { std.sys.IoError { .. } => false }
+    let _ = restrict_file(lock_path)
     if locked { return }
     // A parent directory or a filesystem without flock can still take a plain append.
     append_locked(path, text, limit_bytes)?
@@ -323,6 +372,7 @@ pub fn append_remote(path: str, kind: str, fields: [str], base_ns: u64, secrets:
 pub struct State {
     pub trace: Trace = Trace.new()
     pub enabled: bool = false
+    pub needs_prepare: bool = false
     pub hud_visible: bool = true
     pub hud_collapsed: bool = false
     pub pending_bookmark: bool = false
@@ -358,8 +408,14 @@ pub struct State {
 
 pub fn State.new() -> State { State {} }
 
+pub fn State.add_secrets(mut d: State, extra: Vec<str>) {
+    if extra.is_empty() { return }
+    d.trace.secrets = zonda.redact.merge_secret_lists(d.trace.secrets, extra)
+}
+
 pub fn State.enable(mut d: State, dir: str, path: str, start_ns: u64) {
     d.enabled = true
+    d.needs_prepare = true
     d.hud_visible = true
     d.hud_collapsed = false
     d.pending_bookmark = false
@@ -390,6 +446,7 @@ pub fn State.enable(mut d: State, dir: str, path: str, start_ns: u64) {
 
 pub fn State.disable(mut d: State) {
     d.enabled = false
+    d.needs_prepare = false
     d.hud_visible = false
     d.hud_collapsed = false
     d.pending_bookmark = false
