@@ -1609,3 +1609,166 @@ test "E3 CorruptHistory replay guards reject diverged history entries without mu
         assert candidate.to_json_pretty()? == before
     }
 }
+
+/// A project from before clips were checked against their source: a caption and a sound that both
+/// go on for 4 s, over a transcript and a recording of 2 s.
+priv fn e3_project_past_source_end() -> zonda.doc.Project fails { zonda.doc.DocError, zonda.time.TimeError } {
+    let project = zonda.doc.Project.new("Long clips", "2026-12-15T12:00:00Z")?
+    let s2 = zonda.time.Ticks.from_seconds(2)?
+    let s4 = zonda.time.Ticks.from_seconds(4)?
+    let rat_one = zonda.time.Rational.new(1, 1)?
+    project.media.insert("a1", e3_audio("a1", .Some(s2)))
+    project.transcripts.insert(
+        "tr-1",
+        zonda.doc.TranscriptAsset {
+            id: "tr-1",
+            language: "en",
+            asset_path: "assets/transcripts/tr-1.json",
+            sha256: "c".repeat(64),
+            size_bytes: 256,
+            word_count: 4,
+            duration: s2,
+        },
+    )
+    project.compositions.insert(
+        "comp",
+        zonda.doc.Composition {
+            id: "comp",
+            name: "Cut",
+            body: .Timed {
+                timeline: zonda.doc.Timeline {
+                    width: 128,
+                    height: 96,
+                    background: zonda.doc.ColorRgba.from_u8(0, 0, 0, 255),
+                    frame_rate: zonda.time.FrameRate.new(30, 1)?,
+                    duration: zonda.time.Ticks.from_seconds(10)?,
+                    tracks: [e3_caption_track("t-cap", e3_caption("cap-1", s4)?)],
+                },
+            },
+        },
+    )
+    project.audio_tracks.insert("comp", [
+        zonda.doc.AudioTrack {
+            id: "t-audio",
+            name: "Sound",
+            gain: 1.0f32,
+            clips: [
+                zonda.doc.AudioClip {
+                    id: "snd-1",
+                    name: "Sound",
+                    media_id: "a1",
+                    timeline_in: zonda.time.ZERO,
+                    duration: s4,
+                    source_in: zonda.time.ZERO,
+                    playback_rate: rat_one,
+                    gain: 1.0f32,
+                },
+            ],
+        },
+    ])
+    project
+}
+
+priv fn e3_caption(id: str, duration: zonda.time.Ticks) -> zonda.doc.Clip fails { zonda.time.TimeError } {
+    zonda.doc.Clip {
+        id: id.clone(),
+        name: "Hello",
+        media_id: "tr-1",
+        timeline_in: zonda.time.ZERO,
+        duration,
+        source_in: zonda.time.ZERO,
+        playback_rate: zonda.time.Rational.new(1, 1)?,
+        opacity: 1.0f32,
+        transform: e3_transform(),
+    }
+}
+
+priv fn e3_caption_track(id: str, clip: zonda.doc.Clip) -> zonda.doc.Track {
+    zonda.doc.Track { id: id.clone(), name: "Captions", kind: .Caption, visible: true, clips: [clip.clone()] }
+}
+
+test "a new caption can't go on past the end of its transcript" {
+    let project = e3_project_past_source_end()?
+    let s4 = zonda.time.Ticks.from_seconds(4)?
+    let .Some(first) = project.compositions.lookup("comp") else { assert false; return }
+    let second = zonda.doc.Composition { id: "comp-2", name: "Second", body: first.body.clone() }
+    let bus = CommandBus.new(move project)?
+    let late = e3_caption("cap-2", s4)?
+    late.timeline_in = s4
+    for command in [
+        zonda.proto.Command.AddClip { composition_id: "comp", track_id: "t-cap", clip: late.clone() },
+        .AddTrack { composition_id: "comp", track: e3_caption_track("t-new", late), index: .None },
+        .CreateComposition { composition: second },
+    ] {
+        let tx = zonda.proto.Transaction.single("Too long", command.clone())?
+        assert (try bus.commit(tx, "2026-12-15T12:01:00Z")) is .Err(.Doc(.InvalidField { field: "clip.source_in", .. }))
+    }
+}
+
+test "a project whose clips already go on past their source still opens, saves and edits" {
+    provide { std.sys.Host } {
+        let td = std.test.TempDir.new_in("/tmp", "zonda_182")?
+        defer std.test.TempDir.close_quiet(move td)
+        let dir = "${td.path()}/proj"
+        std.sys.Fs.create_dir(dir)?
+        let old = e3_project_past_source_end()?
+        let _ = zonda.doc.save_project_dir(dir, old)?
+        let store = ProjectStore.open(dir)?
+        assert store.project().to_json_pretty()? == old.to_json_pretty()?
+
+        let update = zonda.proto.Command.UpdateClip {
+            composition_id: "comp",
+            track_id: "t-cap",
+            clip_id: "cap-1",
+            name: .Some("Renamed"),
+            media_id: .None,
+            timeline_in: .Some(zonda.time.Ticks.from_seconds(1)?),
+            duration: .None,
+            source_in: .None,
+            playback_rate: .None,
+            opacity: .Some(0.5f32),
+            transform: .None,
+        }
+        // Edits that leave the source alone, on the clips themselves and around them.
+        for command in [
+            update.clone(),
+            .UpdateTimeline { composition_id: "comp", duration: .Some(zonda.time.Ticks.from_seconds(12)?), frame_rate: .None, background: .None },
+            .RemoveClip { composition_id: "comp", track_id: "t-cap", clip_id: "cap-1" },
+            .RemoveTrack { composition_id: "comp", track_id: "t-cap" },
+        ] {
+            let _ = store.commit(zonda.proto.Transaction.single("Edit", command.clone())?, "2026-12-15T12:01:00Z")?
+            let _ = store.undo()?
+            assert store.project().compositions.lookup("comp") == old.compositions.lookup("comp")
+            assert store.project().audio_tracks.lookup("comp") == old.audio_tracks.lookup("comp")
+        }
+        assert ProjectStore.open(dir)?.project().compositions.lookup("comp") == old.compositions.lookup("comp")
+
+        let quieter = zonda.proto.Command.UpdateAudioTrack {
+            composition_id: "comp",
+            track_id: "t-audio",
+            name: .None,
+            gain: .Some(0.5f32),
+            muted: .None,
+        }
+        let _ = store.commit(zonda.proto.Transaction.single("Quieter", quieter)?, "2026-12-15T12:02:00Z")?
+
+        // Moving the clip further into its source is a new mistake.
+        if update is .UpdateClip { composition_id, track_id, clip_id, .. } {
+            let further = zonda.proto.Command.UpdateClip {
+                composition_id: composition_id.clone(),
+                track_id: track_id.clone(),
+                clip_id: clip_id.clone(),
+                name: .None,
+                media_id: .None,
+                timeline_in: .None,
+                duration: .None,
+                source_in: .Some(zonda.time.Ticks.new(1)),
+                playback_rate: .None,
+                opacity: .None,
+                transform: .None,
+            }
+            let tx = zonda.proto.Transaction.single("Further in", further)?
+            assert (try store.commit(tx, "2026-12-15T12:03:00Z")) is .Err(.Doc(.InvalidField { field: "clip.source_in", .. }))
+        }
+    }
+}
