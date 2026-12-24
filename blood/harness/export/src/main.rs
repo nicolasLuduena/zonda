@@ -140,6 +140,13 @@ struct SkillEdit {
     new: String,
 }
 
+#[derive(Deserialize)]
+struct ToolEdit {
+    tool: String,
+    old: String,
+    new: String,
+}
+
 struct FileEntry {
     name: &'static str,
     content: String,
@@ -419,6 +426,43 @@ fn tool_descriptors_file() -> Result<String, String> {
             "filtering list_plugins kinds changed {kinds_before} to {}",
             kinds.len()
         ));
+    }
+
+    let edits_path = Path::new(env!("CARGO_MANIFEST_DIR")).join("edits/tools.json");
+    let edits_text = fs::read_to_string(&edits_path)
+        .map_err(|err| format!("cannot read {}: {err}", edits_path.display()))?;
+    let edits: Vec<ToolEdit> = serde_json::from_str(&edits_text)
+        .map_err(|err| format!("cannot parse {}: {err}", edits_path.display()))?;
+    let mut applied = vec![false; edits.len()];
+    for edit in &edits {
+        let tool = tools
+            .iter_mut()
+            .find(|tool| tool.name == edit.tool)
+            .ok_or_else(|| format!("tool edit names missing tool {:?}", edit.tool))?;
+        if tool.description != edit.old {
+            return Err(format!(
+                "tool edit no longer matches in {}: {:?}",
+                edit.tool, edit.old
+            ));
+        }
+        tool.description = edit.new.clone();
+        let index = edits
+            .iter()
+            .position(|candidate| {
+                candidate.tool == edit.tool
+                    && candidate.old == edit.old
+                    && candidate.new == edit.new
+            })
+            .ok_or_else(|| "internal error: tool edit not found".to_string())?;
+        applied[index] = true;
+    }
+    for (edit, was_applied) in edits.iter().zip(applied) {
+        if !was_applied {
+            return Err(format!(
+                "tool edit for {} was never applied: {:?}",
+                edit.tool, edit.old
+            ));
+        }
     }
 
     let text = to_json(&tools)?;

@@ -1,0 +1,324 @@
+namespace zondad
+
+priv const DAEMON_AU_TIMEOUT_NS: u64 = 20_000_000_000
+
+priv fn dau_write_registry_npm(
+    path: str,
+    state_dir: str,
+    npm_pkg: str,
+    bin_name: str,
+) needs { std.sys.Fs } fails { std.sys.IoError } {
+    let script = r###"#!/bin/sh
+STATE="@STATE@"
+PKG="@PKG@"
+BIN="@BIN@"
+VER=$(cat "$STATE/version" 2>/dev/null || printf '99.1.0')
+MODE=$(cat "$STATE/mode" 2>/dev/null || printf 'ok')
+printf '%s\n' "$@" >> "$STATE/npm-invoked"
+case "$1" in
+  view|info|show)
+    if [ "$MODE" = "offline" ]; then
+      printf 'npm error network EAI_AGAIN registry.npmjs.org\n' >&2
+      exit 1
+    fi
+    if [ "$MODE" = "slow_view" ]; then
+      exec sleep 10
+    fi
+    for a in "$@"; do
+      if [ "$a" = "--json" ]; then
+        printf '"%s"\n' "$VER"
+        exit 0
+      fi
+    done
+    printf '%s\n' "$VER"
+    exit 0
+    ;;
+  install|i)
+    if [ "$MODE" = "offline" ]; then
+      printf 'npm error network EAI_AGAIN registry.npmjs.org\n' >&2
+      exit 1
+    fi
+    mkdir -p "node_modules/$PKG" node_modules/.bin
+    printf '{"name":"%s","version":"%s"}\n' "$PKG" "$VER" > "node_modules/$PKG/package.json"
+    if [ "$MODE" = "smoke_fail" ]; then
+      printf '#!/bin/sh\ncase "$1" in --version|-v|-V|version) printf "%s\\n"; exit 0 ;; esac\nprintf "broken initialize %s\\n" >&2\nexit 1\n' "$VER" "$VER" > "node_modules/.bin/$BIN"
+      chmod +x "node_modules/.bin/$BIN"
+      exit 0
+    fi
+    cat > "node_modules/.bin/$BIN" <<EOF
+#!/bin/sh
+case "\$1" in
+  --version|-v|-V|version) printf '%s\n' "$VER"; exit 0 ;;
+esac
+while IFS= read -r line; do
+  id=\${line#*\"id\":}
+  id=\${id%%[,\}]*}
+  case "\$line" in
+    *'"method":"initialize"'*)
+      printf '{"jsonrpc":"2.0","id":%s,"result":{"protocolVersion":1,"agentInfo":{"name":"hermetic-adapter","version":"%s"},"agentCapabilities":{"promptCapabilities":{"image":true,"audio":false,"embeddedContext":true}}}}\n' "\$id" "$VER" ;;
+    *'"method":"session/new"'*)
+      printf '{"jsonrpc":"2.0","id":%s,"result":{"sessionId":"sess-1","configOptions":[{"id":"model","name":"Model","category":"model","type":"select","currentValue":"opus-5.6","options":[{"value":"opus-5.6","name":"Opus 5.6"}]}]}}\n' "\$id" ;;
+  esac
+done
+EOF
+    chmod +x "node_modules/.bin/$BIN"
+    exit 0
+    ;;
+esac
+exit 1
+"###
+    let rendered = script
+        .replace("@STATE@", state_dir)
+        .replace("@PKG@", npm_pkg)
+        .replace("@BIN@", bin_name)
+    write_exec_script(path, rendered)?
+}
+
+test "check_managed_agent_update_if_due throttles to 24h via timestamp file in agents_dir and upgrades atomically" {
+    assert MANAGED_UPDATE_CHECK_INTERVAL_SECS == 86_400
+
+    provide { std.sys.SystemFs, std.sys.SystemEnv, std.sys.SystemProcess, std.sys.Clock.Test } {
+        std.sys.Clock.Test.advance(std.time.nanos(1_770_000_000_000_000_000u64))
+
+        let tmp = std.test.TempDir.new_in("/tmp", "zonda-au-throttle-")?
+        defer std.test.TempDir.close_quiet(move tmp)
+        let root = tmp.path().clone()
+        let state = std.path.join(root, "state")
+        let agents_dir = std.path.join(root, "agents")
+        std.sys.Fs.make_dir_all(state)?
+        std.sys.Fs.write(std.path.join(state, "version"), std.bytes.of_str("99.1.0"))?
+        std.sys.Fs.write(std.path.join(state, "mode"), std.bytes.of_str("ok"))?
+
+        let npm = std.path.join(root, "fake-npm")
+        dau_write_registry_npm(npm, state, "@agentclientprotocol/claude-agent-acp", "claude-agent-acp")?
+
+        let _v1 = zonda.acp.install_managed_agent(agents_dir, .ClaudeCode, .Some(npm.clone()), DAEMON_AU_TIMEOUT_NS)?
+        assert zonda.acp.managed_agent_installed_version(agents_dir, .ClaudeCode) == .Some("99.1.0")
+
+        // Bump registry to 99.2.0 and run first due check -> upgrades atomically.
+        std.sys.Fs.write(std.path.join(state, "version"), std.bytes.of_str("99.2.0"))?
+        let cfg = ChatSettingsConfig {
+            config_dir: .None,
+            agents_dir: .Some(agents_dir.clone()),
+            npm_program: .Some(npm.clone()),
+        }
+        let first = check_managed_agent_update_if_due(cfg, .ClaudeCode, false)
+        assert first is .Upgraded { previous_version: "99.1.0", version: "99.2.0", .. }
+        assert zonda.acp.managed_agent_installed_version(agents_dir, .ClaudeCode) == .Some("99.2.0")
+
+        // Bump registry to 99.3.0, clear invocation marker, and advance only 23 hours (< 24h).
+        std.sys.Fs.write(std.path.join(state, "version"), std.bytes.of_str("99.3.0"))?
+        let marker = std.path.join(state, "npm-invoked")
+        if std.sys.Fs.exists(marker)? {
+            std.sys.Fs.remove(marker)?
+        }
+        std.sys.Clock.Test.advance(std.time.nanos(82_800_000_000_000u64))
+
+        // Construct a brand-new ChatSettingsConfig to prove throttling persists via timestamp file in agents_dir.
+        let fresh_cfg = ChatSettingsConfig {
+            config_dir: .None,
+            agents_dir: .Some(agents_dir.clone()),
+            npm_program: .Some(npm),
+        }
+        let throttled = check_managed_agent_update_if_due(fresh_cfg, .ClaudeCode, false)
+        assert throttled is .Skipped { .. }
+        assert !(std.sys.Fs.exists(marker)?)
+        assert zonda.acp.managed_agent_installed_version(agents_dir, .ClaudeCode) == .Some("99.2.0")
+
+        // Advance 2 more hours (25h total > 24h) -> now due and upgrades to 99.3.0.
+        std.sys.Clock.Test.advance(std.time.nanos(7_200_000_000_000u64))
+        let due_again = check_managed_agent_update_if_due(cfg, .ClaudeCode, false)
+        assert due_again is .Upgraded { previous_version: "99.2.0", version: "99.3.0", .. }
+        assert zonda.acp.managed_agent_installed_version(agents_dir, .ClaudeCode) == .Some("99.3.0")
+    }
+}
+
+test "check_managed_agent_update_if_due never swaps under an active turn" {
+    provide { std.sys.SystemFs, std.sys.SystemEnv, std.sys.SystemProcess, std.sys.Clock.Test } {
+        std.sys.Clock.Test.advance(std.time.nanos(1_770_000_000_000_000_000u64))
+
+        let tmp = std.test.TempDir.new_in("/tmp", "zonda-au-turn-")?
+        defer std.test.TempDir.close_quiet(move tmp)
+        let root = tmp.path().clone()
+        let state = std.path.join(root, "state")
+        let agents_dir = std.path.join(root, "agents")
+        std.sys.Fs.make_dir_all(state)?
+        std.sys.Fs.write(std.path.join(state, "version"), std.bytes.of_str("99.1.0"))?
+        std.sys.Fs.write(std.path.join(state, "mode"), std.bytes.of_str("ok"))?
+
+        let npm = std.path.join(root, "fake-npm")
+        dau_write_registry_npm(npm, state, "@agentclientprotocol/claude-agent-acp", "claude-agent-acp")?
+
+        let v1_program = zonda.acp.install_managed_agent(agents_dir, .ClaudeCode, .Some(npm.clone()), DAEMON_AU_TIMEOUT_NS)?
+        std.sys.Fs.write(std.path.join(state, "version"), std.bytes.of_str("99.2.0"))?
+
+        let cfg = ChatSettingsConfig {
+            config_dir: .None,
+            agents_dir: .Some(agents_dir.clone()),
+            npm_program: .Some(npm),
+        }
+
+        // Active turn in progress -> MUST NOT swap the adapter on disk.
+        let skipped = check_managed_agent_update_if_due(cfg, .ClaudeCode, true)
+        assert skipped is .Skipped { .. }
+        assert zonda.acp.managed_agent_installed_version(agents_dir, .ClaudeCode) == .Some("99.1.0")
+        assert zonda.acp.managed_agent_program(agents_dir, .ClaudeCode) == .Some(v1_program)
+
+        // Once the turn finishes (advancing clock >= 24h to be independent of whether the skipped check touched timestamp),
+        // the upgrade proceeds cleanly.
+        std.sys.Clock.Test.advance(std.time.nanos(86_401_000_000_000u64))
+        let upgraded = check_managed_agent_update_if_due(cfg, .ClaudeCode, false)
+        assert upgraded is .Upgraded { previous_version: "99.1.0", version: "99.2.0", .. }
+        assert zonda.acp.managed_agent_installed_version(agents_dir, .ClaudeCode) == .Some("99.2.0")
+    }
+}
+
+test "check_managed_agent_update_if_due is offline-safe and rolls back on broken smoke check" {
+    provide { std.sys.SystemFs, std.sys.SystemEnv, std.sys.SystemProcess, std.sys.Clock.Test } {
+        std.sys.Clock.Test.advance(std.time.nanos(1_770_000_000_000_000_000u64))
+
+        let tmp = std.test.TempDir.new_in("/tmp", "zonda-au-offline-")?
+        defer std.test.TempDir.close_quiet(move tmp)
+        let root = tmp.path().clone()
+        let project = std.path.join(root, "proj")
+        make_test_project(project, "Offline")?
+        let state = std.path.join(root, "state")
+        let agents_dir = std.path.join(root, "agents")
+        std.sys.Fs.make_dir_all(state)?
+        std.sys.Fs.write(std.path.join(state, "version"), std.bytes.of_str("99.1.0"))?
+        std.sys.Fs.write(std.path.join(state, "mode"), std.bytes.of_str("ok"))?
+
+        let npm = std.path.join(root, "fake-npm")
+        dau_write_registry_npm(npm, state, "@agentclientprotocol/claude-agent-acp", "claude-agent-acp")?
+
+        let _v1 = zonda.acp.install_managed_agent(agents_dir, .ClaudeCode, .Some(npm.clone()), DAEMON_AU_TIMEOUT_NS)?
+
+        let cfg = ChatSettingsConfig {
+            config_dir: .None,
+            agents_dir: .Some(agents_dir.clone()),
+            npm_program: .Some(npm),
+        }
+
+        // 1. Offline mode: fails silently as Skipped without breaking existing agent.
+        std.sys.Fs.write(std.path.join(state, "mode"), std.bytes.of_str("offline"))?
+        let offline = check_managed_agent_update_if_due(cfg, .ClaudeCode, false)
+        assert offline is .Skipped { .. }
+        assert zonda.acp.managed_agent_installed_version(agents_dir, .ClaudeCode) == .Some("99.1.0")
+
+        let status_offline = chat_agent_status(
+            cfg,
+            project,
+            ChatAgentStatusRequest { project_dir: project.clone(), profile: .ClaudeCode, program: .None, args: .None },
+        )
+        assert status_offline.state == .Ready
+        assert status_offline.installed_version == .Some("99.1.0")
+
+        // 2. Broken 99.2.0 fails initialize -> RolledBack, old 99.1.0 still Ready, available_version exposed.
+        std.sys.Clock.Test.advance(std.time.nanos(86_401_000_000_000u64))
+        std.sys.Fs.write(std.path.join(state, "version"), std.bytes.of_str("99.2.0"))?
+        std.sys.Fs.write(std.path.join(state, "mode"), std.bytes.of_str("smoke_fail"))?
+        let rolled = check_managed_agent_update_if_due(cfg, .ClaudeCode, false)
+        assert rolled is .RolledBack { current_version: "99.1.0", .. }
+        assert zonda.acp.managed_agent_installed_version(agents_dir, .ClaudeCode) == .Some("99.1.0")
+
+        let status_after = chat_agent_status(
+            cfg,
+            project,
+            ChatAgentStatusRequest { project_dir: project.clone(), profile: .ClaudeCode, program: .None, args: .None },
+        )
+        assert status_after.state == .Ready
+        assert status_after.agent_version == .Some("99.1.0")
+        assert status_after.installed_version == .Some("99.1.0")
+        assert status_after.available_version == .Some("99.2.0")
+    }
+}
+
+test "chat_agent_status and POST /v1/chats/agent-status expose installed and available versions without blocking on slow registry" {
+    provide { Machine } {
+        let tmp = std.test.TempDir.new_in("/tmp", "zonda-au-status-")?
+        defer std.test.TempDir.close_quiet(move tmp)
+        let root = tmp.path().clone()
+        let project = std.path.join(root, "proj")
+        make_test_project(project, "StatusVersions")?
+        let state = std.path.join(root, "state")
+        let agents_dir = std.path.join(root, "agents")
+        std.sys.Fs.make_dir_all(state)?
+        std.sys.Fs.write(std.path.join(state, "version"), std.bytes.of_str("99.1.0"))?
+        std.sys.Fs.write(std.path.join(state, "mode"), std.bytes.of_str("ok"))?
+
+        let npm = std.path.join(root, "fake-npm")
+        dau_write_registry_npm(npm, state, "@agentclientprotocol/claude-agent-acp", "claude-agent-acp")?
+
+        let _v1 = zonda.acp.install_managed_agent(agents_dir, .ClaudeCode, .Some(npm.clone()), DAEMON_AU_TIMEOUT_NS)?
+
+        let cfg = ChatSettingsConfig {
+            config_dir: .None,
+            agents_dir: .Some(agents_dir.clone()),
+            npm_program: .Some(npm),
+        }
+
+        // Observe 99.2.0 via a rolled-back update check so installed=99.1.0 and available=99.2.0.
+        std.sys.Fs.write(std.path.join(state, "version"), std.bytes.of_str("99.2.0"))?
+        std.sys.Fs.write(std.path.join(state, "mode"), std.bytes.of_str("smoke_fail"))?
+        let rolled = check_managed_agent_update_if_due(cfg, .ClaudeCode, false)
+        assert rolled is .RolledBack { current_version: "99.1.0", .. }
+
+        // Now make registry hang for 10 seconds on npm view; chat_agent_status MUST NOT block.
+        std.sys.Fs.write(std.path.join(state, "mode"), std.bytes.of_str("slow_view"))?
+        let started = std.sys.Clock.now()
+        let status = chat_agent_status(
+            cfg,
+            project,
+            ChatAgentStatusRequest { project_dir: project.clone(), profile: .ClaudeCode, program: .None, args: .None },
+        )
+        let elapsed_ns = std.sys.Clock.now() - started
+        assert elapsed_ns < 3_000_000_000u64
+        assert status.state == .Ready
+        assert status.installed_version == .Some("99.1.0")
+        assert status.available_version == .Some("99.2.0")
+
+        let encoded = status.encode_json()
+        assert encoded.contains("\"installed_version\":\"99.1.0\"")
+        assert encoded.contains("\"available_version\":\"99.2.0\"")
+
+        // HTTP route /v1/chats/agent-status returns the same version fields in JSON.
+        let facts = Facts {
+            pid: 99,
+            stopping: false,
+            agents_dir: .Some(agents_dir),
+        }
+        let lock = std.sync.Channel.new<()>(1)
+        defer { std.sync.Channel.release(move lock) }
+        let _ = lock.send(())
+        let req = post_request(
+            "/v1/chats/agent-status",
+            "{\"project_dir\":${std.json.encode(project)},\"profile\":\"claude-code\"}",
+        )
+        let reply = answer_chat_settings(req, facts, lock)
+        assert reply.status == 200
+        assert reply.body.contains("\"state\":\"ready\"")
+        assert reply.body.contains("\"installed_version\":\"99.1.0\"")
+        assert reply.body.contains("\"available_version\":\"99.2.0\"")
+    }
+}
+
+test "check_managed_agent_update_if_due handles missing agents_dir, uninstalled kinds, and mock safely" {
+    provide { std.sys.SystemFs, std.sys.SystemEnv, std.sys.SystemProcess, std.sys.Clock.Test } {
+        std.sys.Clock.Test.advance(std.time.nanos(1_770_000_000_000_000_000u64))
+
+        let no_dir = check_managed_agent_update_if_due(ChatSettingsConfig.new(), .ClaudeCode, false)
+        assert (no_dir is .NotInstalled) || (no_dir is .Skipped { .. })
+
+        let tmp = std.test.TempDir.new_in("/tmp", "zonda-au-empty-")?
+        defer std.test.TempDir.close_quiet(move tmp)
+        let missing_agents = std.path.join(tmp.path(), "no-agents-yet")
+        let cfg = ChatSettingsConfig.new().with_agents_dir(missing_agents)
+
+        let uninst = check_managed_agent_update_if_due(cfg, .Codex, false)
+        assert uninst is .NotInstalled
+
+        let mock_out = check_managed_agent_update_if_due(cfg, .Mock, false)
+        assert (mock_out is .NotInstalled) || (mock_out is .Skipped { .. })
+        assert !(std.sys.Fs.exists(missing_agents)?)
+    }
+}

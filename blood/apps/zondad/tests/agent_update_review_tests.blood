@@ -1,0 +1,54 @@
+// Review regression test for #224: production preference env wiring in resolve_agent_profile.
+namespace zondad
+
+priv fn arf_write_exec(path: str, body: str) needs { std.sys.Fs } fails { std.sys.IoError } {
+    if std.path.parent_view(path) is .Some(parent_v) {
+        std.sys.Fs.make_dir_all("$parent_v")?
+    }
+    std.sys.Fs.write(path, std.bytes.of_str(body))?
+    let fd = std.sys.Fs.open(path, .ReadWrite)?
+    defer std.sys.Fs.close_quiet(move fd)
+    std.sys.set_file_mode(fd, 493u32)?
+}
+
+test "resolve_agent_profile honors the agent binary preference environment variable" {
+    provide { std.sys.SystemFs, std.sys.SystemEnv, std.sys.SystemProcess } {
+        let tmp = std.test.TempDir.new_in("/tmp", "zonda-pref-env-")?
+        defer std.test.TempDir.close_quiet(move tmp)
+        let root = tmp.path().clone()
+        let agents = std.path.join(root, "agents")
+        let path_dir = std.path.join(root, "path-bin")
+        let kind_dir = std.path.join(agents, "codex")
+        let managed_rel = "1.0.0/node_modules/.bin/codex-acp"
+        let managed_bin = std.path.join(kind_dir, managed_rel)
+        arf_write_exec(managed_bin, "#!/bin/sh\nexit 0\n")?
+        std.sys.Fs.write(
+            std.path.join(kind_dir, "metadata.json"),
+            std.bytes.of_str("{\"installed_version\":\"1.0.0\",\"available_version\":\"1.0.0\"}"),
+        )?
+        let path_bin = std.path.join(path_dir, "codex-acp")
+        arf_write_exec(
+            path_bin,
+            "#!/bin/sh\ncase \"$1\" in --version|-v|-V|version) printf '2.0.0\\n'; exit 0 ;; esac\nexit 0\n",
+        )?
+
+        let env_system = std.sys.EnvMap.from([
+            ("PATH", path_dir.clone()),
+            (zonda.acp.AGENT_BINARY_PREFERENCE_ENV, "system"),
+        ])?
+        provide { std.sys.Env.Fixed(move env_system) } {
+            let profile = resolve_agent_profile(.Codex, .None, .None, .Some(agents.clone()))?
+            assert profile.program == "codex-acp"
+            assert profile.locate_program() == .Some(path_bin.clone())
+        }
+
+        let env_managed = std.sys.EnvMap.from([
+            ("PATH", path_dir),
+            (zonda.acp.AGENT_BINARY_PREFERENCE_ENV, "managed"),
+        ])?
+        provide { std.sys.Env.Fixed(move env_managed) } {
+            let profile = resolve_agent_profile(.Codex, .None, .None, .Some(agents))?
+            assert profile.program == managed_bin
+        }
+    }
+}

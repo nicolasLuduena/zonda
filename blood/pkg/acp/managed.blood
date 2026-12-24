@@ -3,12 +3,47 @@ namespace zonda.acp
 /// How long npm may take before the install is abandoned (600 seconds, in nanoseconds).
 pub const AGENT_INSTALL_TIMEOUT_NS: u64 = 600_000_000_000
 
+/// Short dedicated timeout for the registry `npm view` lookup so offline registries never stall
+/// user installs or background checks for the full install timeout.
+pub const AGENT_RESOLVE_TIMEOUT_NS: u64 = 15_000_000_000
+
+/// Bounds the registry lookup timeout by both the caller's timeout and the short resolve timeout.
+pub fn effective_resolve_timeout_ns(requested_ns: u64) -> u64 {
+    if requested_ns == 0 {
+        0u64
+    } else if requested_ns < AGENT_RESOLVE_TIMEOUT_NS {
+        requested_ns
+    } else {
+        AGENT_RESOLVE_TIMEOUT_NS
+    }
+}
+
 /// How much of npm's output is kept to explain a failure.
 priv const NPM_OUTPUT_TAIL_BYTES: u64 = 4096
+
+/// File inside `<agents_dir>/<kind>/` recording the installed and last-seen available versions.
+priv const MANAGED_METADATA_FILE: str = "metadata.json"
 
 /// The manifest written into the staging folder so npm installs there instead of walking up
 /// to a parent project.
 priv const STAGING_MANIFEST: str = "{\"name\":\"zonda-managed-agent\",\"private\":true}\n"
+
+/// Installed and last-seen registry versions for a managed ACP adapter.
+@derive(Eq, Show)
+pub struct ManagedVersionMetadata {
+    pub installed_version: Option<str> = .None
+    pub available_version: Option<str> = .None
+}
+
+/// Outcome of an automatic or explicit managed-adapter update attempt.
+@derive(Eq, Show)
+pub enum ManagedUpdateOutcome {
+    NotInstalled
+    UpToDate { version: str }
+    Upgraded { previous_version: str, version: str, program: str }
+    Skipped { reason: str }
+    RolledBack { current_version: str, attempted_version: Option<str>, detail: str }
+}
 
 /// The npm release Zonda installs to reach an agent.
 /// Ported from `crates/zonda-acp/src/managed.rs`.
@@ -33,25 +68,25 @@ pub fn managed_agent_package(kind: AgentProfileKind) -> Option<ManagedAgentPacka
     match kind {
         .ClaudeCode => .Some(ManagedAgentPackage {
             npm_package: "@agentclientprotocol/claude-agent-acp",
-            version: "0.118.1",
+            version: "latest",
             bin: "claude-agent-acp",
             args: [],
         }),
         .GeminiCli => .Some(ManagedAgentPackage {
             npm_package: "@google/gemini-cli",
-            version: "0.74.0",
+            version: "latest",
             bin: "gemini",
             args: ["--acp"],
         }),
         .Codex => .Some(ManagedAgentPackage {
             npm_package: "@agentclientprotocol/codex-acp",
-            version: "2.16.1",
+            version: "latest",
             bin: "codex-acp",
             args: [],
         }),
         .OpenCode => .Some(ManagedAgentPackage {
             npm_package: "@opencode/cli",
-            version: "2.6.4",
+            version: "latest",
             bin: "opencode",
             args: ["acp"],
         }),
@@ -253,11 +288,331 @@ priv fn resolve_bin_path(
     resolve_bin_path_for(install_root, kind, package, os, arch, is_musl_linux(), cpu_supports_avx2())
 }
 
-/// The executable Zonda installed for `kind` at its pinned release, if it is there.
+priv fn managed_kind_dir(agents_dir: str, kind: AgentProfileKind) -> str {
+    std.path.join(agents_dir, kind.as_str())
+}
+
+priv fn managed_metadata_path(agents_dir: str, kind: AgentProfileKind) -> str {
+    std.path.join(managed_kind_dir(agents_dir, kind), MANAGED_METADATA_FILE)
+}
+
+priv fn parse_u64_opt(s: str) -> Option<u64> {
+    let parsed: Option<u64> = try std.num.parse_u64(s)
+    parsed
+}
+
+priv fn parse_version_core(v: str) -> Option<(u64, u64, u64)> {
+    if v.is_empty() || v.len() > 64 { return .None }
+    for i in 0..v.len() {
+        let b = v.byte(i)
+        let ok = (b >= 48u8 && b <= 57u8)
+            || (b >= 65u8 && b <= 90u8)
+            || (b >= 97u8 && b <= 122u8)
+            || b == 46u8
+            || b == 45u8
+            || b == 43u8
+        if !ok { return .None }
+    }
+    if v.contains("..") || v.starts_with(".") || v.starts_with("-") || v.starts_with("+") {
+        return .None
+    }
+    let core_end = v.len()
+    for i in 0..v.len() {
+        let b = v.byte(i)
+        if b == 45u8 || b == 43u8 {
+            core_end = i
+            break
+        }
+    }
+    let core = "${v[..core_end]}"
+    let parts = core.split(".")
+    if parts.len() == 0 || parts.len() > 3 { return .None }
+    let major = match parse_u64_opt(parts[0]) {
+        .Some(n) => n,
+        .None => return .None,
+    }
+    let minor = if parts.len() > 1 {
+        match parse_u64_opt(parts[1]) { .Some(n) => n, .None => return .None }
+    } else { 0u64 }
+    let patch = if parts.len() > 2 {
+        match parse_u64_opt(parts[2]) { .Some(n) => n, .None => return .None }
+    } else { 0u64 }
+    .Some((major, minor, patch))
+}
+
+/// Returns true when `v` is a safe semver-like version usable as an install directory name.
+pub fn is_safe_managed_version(v: str) -> bool {
+    match parse_version_core(v) {
+        .Some(_) => true,
+        .None => false,
+    }
+}
+
+priv fn compare_text(a: str, b: str) -> i64 {
+    let n = if a.len() < b.len() { a.len() } else { b.len() }
+    for i in 0..n {
+        let ab = a.byte(i)
+        let bb = b.byte(i)
+        if ab < bb { return -1i64 }
+        if ab > bb { return 1i64 }
+    }
+    if a.len() < b.len() { return -1i64 }
+    if a.len() > b.len() { return 1i64 }
+    0i64
+}
+
+priv fn parse_prerelease(v: str) -> Option<str> {
+    let end = v.len()
+    for i in 0..v.len() {
+        if v.byte(i) == 43u8 {
+            end = i
+            break
+        }
+    }
+    let no_build = "${v[..end]}"
+    for i in 0..no_build.len() {
+        if no_build.byte(i) == 45u8 {
+            return .Some("${no_build[i + 1..]}")
+        }
+    }
+    .None
+}
+
+priv fn compare_prerelease(a: str, b: str) -> i64 {
+    let ap = parse_prerelease(a)
+    let bp = parse_prerelease(b)
+    match (ap, bp) {
+        (.None, .None) => 0i64,
+        (.None, .Some(_)) => 1i64,
+        (.Some(_), .None) => -1i64,
+        (.Some(pa), .Some(pb)) => {
+            let ai = pa.split(".")
+            let bi = pb.split(".")
+            let n = if ai.len() < bi.len() { ai.len() } else { bi.len() }
+            for i in 0..n {
+                let an = parse_u64_opt(ai[i])
+                let bn = parse_u64_opt(bi[i])
+                let cmp = match (an, bn) {
+                    (.Some(x), .Some(y)) => if x < y { -1i64 } else if x > y { 1i64 } else { 0i64 },
+                    (.Some(_), .None) => -1i64,
+                    (.None, .Some(_)) => 1i64,
+                    (.None, .None) => compare_text(ai[i], bi[i]),
+                }
+                if cmp != 0 { return cmp }
+            }
+            if ai.len() < bi.len() { return -1i64 }
+            if ai.len() > bi.len() { return 1i64 }
+            0i64
+        },
+    }
+}
+
+priv fn compare_versions(a: str, b: str) -> i64 {
+    let at = match parse_version_core(a) { .Some(t) => t, .None => (0u64, 0u64, 0u64) }
+    let bt = match parse_version_core(b) { .Some(t) => t, .None => (0u64, 0u64, 0u64) }
+    if at.0 != bt.0 { return if at.0 < bt.0 { -1i64 } else { 1i64 } }
+    if at.1 != bt.1 { return if at.1 < bt.1 { -1i64 } else { 1i64 } }
+    if at.2 != bt.2 { return if at.2 < bt.2 { -1i64 } else { 1i64 } }
+    compare_prerelease(a, b)
+}
+
+/// Extracts a semver token from a version command's output (`1.2.3`, `v1.2.3`, `tool 1.2.3`).
+pub fn parse_version_output(raw: str) -> Option<str> {
+    for line in raw.lines() {
+        let trimmed = trim_managed_whitespace(line)
+        if trimmed.is_empty() { continue }
+        let candidates = [
+            trimmed.clone(),
+            trim_quotes(trimmed),
+        ]
+        for candidate in candidates {
+            if is_safe_managed_version(candidate) {
+                return .Some(candidate.clone())
+            }
+        }
+        for word in std.text.split_whitespace(trimmed) {
+            let stripped = trim_quotes(word)
+            if is_safe_managed_version(stripped) {
+                return .Some(stripped.clone())
+            }
+            if stripped.starts_with("v") || stripped.starts_with("V") {
+                let rest = "${stripped[1..]}"
+                if is_safe_managed_version(rest) {
+                    return .Some(rest.clone())
+                }
+            }
+        }
+    }
+    .None
+}
+
+priv fn trim_managed_whitespace(s: str) -> str {
+    let start = 0u64
+    let end = s.len()
+    while start < end {
+        let b = s.byte(start)
+        if b == 32u8 || b == 9u8 || b == 10u8 || b == 13u8 { start += 1 } else { break }
+    }
+    while end > start {
+        let b = s.byte(end - 1)
+        if b == 32u8 || b == 9u8 || b == 10u8 || b == 13u8 { end -= 1 } else { break }
+    }
+    "${s[start..end]}"
+}
+
+priv fn trim_quotes(s: str) -> str {
+    if s.len() >= 2 && s.byte(0) == 34u8 && s.byte(s.len() - 1) == 34u8 {
+        "${s[1..s.len() - 1]}"
+    } else {
+        s.clone()
+    }
+}
+
+priv fn read_managed_metadata(agents_dir: str, kind: AgentProfileKind) -> ManagedVersionMetadata needs { std.sys.Fs } {
+    let path = managed_metadata_path(agents_dir, kind)
+    let text_res: Result<str, ()> = try {
+        .Ok(std.sys.Fs.read_text(path)?)
+    } catch {
+        std.sys.IoError { .. } => .Err(()),
+        std.Malformed { .. } => .Err(()),
+    }
+    let text = match text_res {
+        .Ok(t) => t,
+        .Err(_) => return ManagedVersionMetadata {},
+    }
+    let parsed = try std.json.Value.parse(text)
+    let value = match parsed {
+        .Ok(v) => v,
+        .Err(_) => return ManagedVersionMetadata {},
+    }
+    let meta = ManagedVersionMetadata {}
+    if value.get_view("installed_version") is .Some(iv) {
+        if iv.as_str() is .Some(s) && is_safe_managed_version(s) {
+            meta.installed_version = .Some(s)
+        }
+    }
+    if value.get_view("available_version") is .Some(av) {
+        if av.as_str() is .Some(s) && is_safe_managed_version(s) {
+            meta.available_version = .Some(s)
+        }
+    }
+    meta
+}
+
+priv fn encode_managed_metadata(meta: ManagedVersionMetadata) -> str {
+    let installed = match meta.installed_version {
+        .Some(v) => std.json.encode(v),
+        .None => "null",
+    }
+    let available = match meta.available_version {
+        .Some(v) => std.json.encode(v),
+        .None => "null",
+    }
+    "{\"installed_version\":$installed,\"available_version\":$available}"
+}
+
+priv fn write_managed_metadata(
+    agents_dir: str,
+    kind: AgentProfileKind,
+    meta: ManagedVersionMetadata,
+) -> () needs { std.sys.Fs } fails { AgentInstallError } {
+    let kind_dir = managed_kind_dir(agents_dir, kind)
+    let made = try std.sys.Fs.make_dir_all(kind_dir)
+    match made {
+        .Ok(_) => (),
+        .Err(e) => fail managed_io_error(kind_dir, e),
+    }
+    let path = managed_metadata_path(agents_dir, kind)
+    let wrote = try std.sys.Fs.write_atomic(path, std.bytes.of_str(encode_managed_metadata(meta)))
+    match wrote {
+        .Ok(_) => (),
+        .Err(e) => fail managed_io_error(path, e),
+    }
+}
+
+priv fn update_available_version_best_effort(agents_dir: str, kind: AgentProfileKind, version: str) needs { std.sys.Fs } {
+    let meta = read_managed_metadata(agents_dir, kind)
+    meta.available_version = .Some(version.clone())
+    let outcome = try write_managed_metadata(agents_dir, kind, meta)
+    match outcome {
+        .Ok(_) => (),
+        .Err(_) => (),
+    }
+}
+
+priv fn is_real_release_dir(agents_dir: str, kind: AgentProfileKind, version: str) -> bool needs { std.sys.Fs } {
+    let release_dir = std.path.join(managed_kind_dir(agents_dir, kind), version)
+    let stat_res = try std.sys.Fs.stat(release_dir)
+    match stat_res {
+        .Ok(stat) => stat.kind is .Dir,
+        .Err(_) => false,
+    }
+}
+
+priv fn resolve_managed_bin_for_version(
+    agents_dir: str,
+    kind: AgentProfileKind,
+    package: ManagedAgentPackage,
+    version: str,
+) -> Option<str> needs { std.sys.Fs } {
+    if !is_real_release_dir(agents_dir, kind, version) { return .None }
+    let install_root = std.path.join(managed_kind_dir(agents_dir, kind), version)
+    resolve_bin_path(install_root, kind, package)
+}
+
+/// Removes older releases and abandoned staging folders, keeping the currently installed
+/// release. Callers must ensure no turn still depends on an older release.
+pub fn cleanup_stale_managed_releases(agents_dir: str, kind: AgentProfileKind) needs { std.sys.Fs } {
+    let .Some(_) = managed_agent_package(kind) else { return () }
+    let .Some(version) = managed_agent_installed_version(agents_dir, kind) else { return () }
+    let kind_dir = managed_kind_dir(agents_dir, kind)
+    let final_dir = std.path.join(kind_dir, version)
+    cleanup_other_releases(kind_dir, final_dir)
+}
+
+/// The installed managed version for `kind`, from its metadata file (falling back to scanning
+/// version directories for older installs).
+pub fn managed_agent_installed_version(agents_dir: str, kind: AgentProfileKind) -> Option<str> needs { std.sys.Fs } {
+    let .Some(package) = managed_agent_package(kind) else { return .None }
+    let meta = read_managed_metadata(agents_dir, kind)
+    if meta.installed_version is .Some(v) {
+        if is_real_release_dir(agents_dir, kind, v)
+            && resolve_managed_bin_for_version(agents_dir, kind, package, v) is .Some(_) {
+            return .Some(v)
+        }
+    }
+    let kind_dir = managed_kind_dir(agents_dir, kind)
+    let listed = try std.sys.Fs.list(kind_dir)
+    let entries = match listed {
+        .Ok(list) => list,
+        .Err(_) => return .None,
+    }
+    let best: Option<str> = .None
+    for entry in entries {
+        if entry.name.starts_with(".") { continue }
+        let version = entry.name.clone()
+        if !is_safe_managed_version(version) { continue }
+        if !is_real_release_dir(agents_dir, kind, version) { continue }
+        if resolve_managed_bin_for_version(agents_dir, kind, package, version) is .None { continue }
+        match best {
+            .Some(current) => if compare_versions(version, current) > 0 { best = .Some(version) },
+            .None => best = .Some(version),
+        }
+    }
+    best
+}
+
+/// The last available registry version observed for `kind`, if any.
+pub fn managed_agent_available_version(agents_dir: str, kind: AgentProfileKind) -> Option<str> needs { std.sys.Fs } {
+    let meta = read_managed_metadata(agents_dir, kind)
+    meta.available_version
+}
+
+/// The executable Zonda installed for `kind` at its installed/latest release, if it is there.
 pub fn managed_agent_program(agents_dir: str, kind: AgentProfileKind) -> Option<str> needs { std.sys.Fs } {
     let .Some(package) = managed_agent_package(kind) else { return .None }
-    let install_root = std.path.join(std.path.join(agents_dir, kind.as_str()), package.version)
-    resolve_bin_path(install_root, kind, package)
+    let .Some(version) = managed_agent_installed_version(agents_dir, kind) else { return .None }
+    resolve_managed_bin_for_version(agents_dir, kind, package, version)
 }
 
 /// Why an agent could not be installed.
@@ -269,6 +624,7 @@ pub enum AgentInstallError {
     TimedOut { seconds: u64 }
     NpmFailed { package: str, detail: str }
     BinMissing { package: str, bin: str }
+    SmokeFailed { package: str, detail: str }
 }
 
 /// Exact Rust variant name for harness error reporting.
@@ -280,6 +636,7 @@ pub fn AgentInstallError.kind(e: AgentInstallError) -> str {
         .TimedOut { .. } => "TimedOut",
         .NpmFailed { .. } => "NpmFailed",
         .BinMissing { .. } => "BinMissing",
+        .SmokeFailed { .. } => "SmokeFailed",
     }
 }
 
@@ -292,6 +649,7 @@ pub fn AgentInstallError.message(e: AgentInstallError) -> str {
         .TimedOut { seconds } => "npm did not finish within $seconds seconds",
         .NpmFailed { package, detail } => "npm could not install $package: $detail",
         .BinMissing { package, bin } => "$package was installed but does not provide `$bin`",
+        .SmokeFailed { package, detail } => "$package failed its ACP initialize check: $detail",
     }
 }
 
@@ -350,21 +708,25 @@ priv fn prepare_staging(staging: str) -> () needs { std.sys.Fs } fails { AgentIn
     }
 }
 
-/// Moves a finished staging folder to `final_dir`, then drops every other entry of `kind_dir`
-/// (older pinned releases and abandoned staging folders) on a best-effort basis.
-priv fn promote_staging(staging: str, final_dir: str, kind_dir: str) -> () needs { std.sys.Fs } fails { AgentInstallError } {
+/// Moves a finished staging folder to `final_dir` (replacing any same-version folder).
+priv fn rename_staging_to(staging: str, final_dir: str) -> () needs { std.sys.Fs } fails { AgentInstallError } {
     remove_dir_if_present(final_dir)?
     let renamed = try std.sys.Fs.rename(staging, final_dir)
     match renamed {
         .Ok(_) => (),
         .Err(e) => fail managed_io_error(final_dir, e),
     }
+}
+
+/// Drops every other folder of `kind_dir` (older releases and abandoned staging folders), keeping
+/// metadata files and `final_dir`, on a best-effort basis.
+priv fn cleanup_other_releases(kind_dir: str, final_dir: str) needs { std.sys.Fs } {
     let listed = try std.sys.Fs.list(kind_dir)
     match listed {
         .Ok(entries) => {
             for entry in entries {
                 let path = std.path.join(kind_dir, entry.name)
-                if path != final_dir {
+                if path != final_dir && !entry.name.is_empty() {
                     let entry_stat = try std.sys.Fs.stat(path)
                     if entry_stat is .Ok(stat) && (stat.kind is .Dir || stat.kind is .Symlink) {
                         let _removed = try std.sys.Fs.remove_tree(path)
@@ -565,56 +927,283 @@ priv fn run_npm_install(
     }
 }
 
-/// Installs the pinned release for `kind` under `agents_dir` and returns its executable.
+priv fn resolve_npm_program(npm_program: Option<str>) -> Result<str, AgentInstallError> needs { std.sys.Env, std.sys.Fs } {
+    match npm_program {
+        .Some(explicit) => .Ok(explicit.clone()),
+        .None => match find_program_on_path("npm") {
+            .Some(found) => .Ok(found),
+            .None => .Err(AgentInstallError.NpmNotFound),
+        },
+    }
+}
+
+/// Resolves the latest version published for `package` through `npm view` (OS argv, bounded by
+/// `timeout_ns`), rejecting unsafe or non-semver output before it can name a directory.
+priv fn resolve_latest_version(
+    npm: str,
+    package: ManagedAgentPackage,
+    timeout_ns: u64,
+) -> Result<str, AgentInstallError> needs { std.sys.Process } {
+    if timeout_ns == 0 {
+        return .Err(AgentInstallError.TimedOut { seconds: 0 })
+    }
+    let cmd = std.sys.command(npm)
+    cmd.args = ["view", package.npm_package.clone(), "version", "--json"]
+    cmd.timeout_ns = timeout_ns
+    let run_res = try std.sys.run_bytes(cmd, 0)
+    let output = match move run_res {
+        .Ok(output) => output,
+        .Err(e) => {
+            if e.kind is .NotFound { return .Err(AgentInstallError.NpmNotFound) }
+            if e.kind is .TimedOut {
+                return .Err(AgentInstallError.TimedOut { seconds: timeout_ns / 1_000_000_000 })
+            }
+            return .Err(AgentInstallError.Io {
+                path: npm.clone(),
+                kind: acp_io_kind_name(e.kind),
+                reason: e.kind.message(),
+            })
+        },
+    }
+    if !exit_is_success(output.status) {
+        return .Err(AgentInstallError.NpmFailed {
+            package: package.spec(),
+            detail: npm_failure_summary(output),
+        })
+    }
+    let raw = std.text.from_utf8_lossy(output.stdout.view_of())
+    match parse_version_output(raw) {
+        .Some(version) => .Ok(version),
+        .None => .Err(AgentInstallError.NpmFailed {
+            package: package.spec(),
+            detail: "npm returned an unusable version",
+        }),
+    }
+}
+
+priv fn cleanup_staging_quiet(staging: str) needs { std.sys.Fs } {
+    let _cleanup = try remove_dir_if_present(staging)
+}
+
+/// Installs `package` into a sibling staging folder, verifies its executable is contained, and
+/// runs a fast ACP `initialize` smoke handshake against the staged binary. Any failure removes
+/// the staging folder and leaves existing releases untouched.
+priv fn stage_agent_release(
+    agents_dir: str,
+    kind: AgentProfileKind,
+    npm: str,
+    package: ManagedAgentPackage,
+    timeout_ns: u64,
+) -> Result<str, AgentInstallError> needs { std.sys.Clock, std.sys.Env, std.sys.Fs, std.sys.Process } {
+    let kind_dir = managed_kind_dir(agents_dir, kind)
+    let staging = std.path.join(kind_dir, ".staging-${package.version}-${std.sys.Process.pid()}")
+    let prep = try prepare_staging(staging)
+    match move prep {
+        .Ok(_) => (),
+        .Err(e) => return .Err(move e),
+    }
+    let installed = try run_npm_install(npm, staging, package, timeout_ns)
+    match move installed {
+        .Ok(_) => (),
+        .Err(e) => {
+            cleanup_staging_quiet(staging)
+            return .Err(move e)
+        },
+    }
+    let .Some(bin) = resolve_bin_path(staging, kind, package) else {
+        cleanup_staging_quiet(staging)
+        return .Err(AgentInstallError.BinMissing {
+            package: package.spec(),
+            bin: package.bin.clone(),
+        })
+    }
+    let profile = AgentProfile {
+        kind,
+        program: bin.clone(),
+        args: package.args.clone(),
+        env: Map.new(),
+        limits: AcpLimits.default(),
+    }
+    let smoke = try AcpSession.initialize_only(profile, staging)
+    match move smoke {
+        .Ok(session) => session.close(),
+        .Err(err) => {
+            cleanup_staging_quiet(staging)
+            return .Err(AgentInstallError.SmokeFailed {
+                package: package.spec(),
+                detail: err.message(),
+            })
+        },
+    }
+    .Ok(staging)
+}
+
+/// Installs the latest release for `kind` under `agents_dir` and returns its executable.
 /// Already installed is success. `npm_program` overrides the `npm` found on `PATH`.
 pub fn install_managed_agent(
     agents_dir: str,
     kind: AgentProfileKind,
     npm_program: Option<str>,
     timeout_ns: u64,
-) -> str needs { std.sys.Env, std.sys.Fs, std.sys.Process } fails { AgentInstallError } {
-    let .Some(package) = managed_agent_package(kind) else {
+) -> str needs { std.sys.Clock, std.sys.Env, std.sys.Fs, std.sys.Process } fails { AgentInstallError } {
+    let .Some(base_package) = managed_agent_package(kind) else {
         fail AgentInstallError.NotInstallable
     }
     if managed_agent_program(agents_dir, kind) is .Some(existing) {
         return existing
     }
-    let npm = match npm_program {
-        .Some(explicit) => explicit.clone(),
-        .None => match find_program_on_path("npm") {
-            .Some(found) => found,
-            .None => fail AgentInstallError.NpmNotFound,
-        },
+    if timeout_ns == 0 {
+        fail AgentInstallError.TimedOut { seconds: 0 }
     }
-    let kind_dir = std.path.join(agents_dir, kind.as_str())
-    let final_dir = std.path.join(kind_dir, package.version)
-    let staging = std.path.join(kind_dir, ".staging-${package.version}-${std.sys.Process.pid()}")
-
-    prepare_staging(staging)?
-
-    let installed = try run_npm_install(npm, staging, package, timeout_ns)
-    let outcome: Result<(), AgentInstallError> = match move installed {
-        .Ok(_) => {
-            if resolve_bin_path(staging, kind, package) is .Some(_) {
-                .Ok(())
-            } else {
-                .Err(AgentInstallError.BinMissing { package: package.spec(), bin: package.bin.clone() })
-            }
-        },
-        .Err(e) => .Err(move e),
+    let npm_res = resolve_npm_program(npm_program)
+    let npm = match move npm_res {
+        .Ok(found) => found,
+        .Err(err) => fail err,
     }
-    match move outcome {
+    let latest_res = resolve_latest_version(npm, base_package, effective_resolve_timeout_ns(timeout_ns))
+    let version = match move latest_res {
+        .Ok(version) => version,
+        .Err(err) => fail err,
+    }
+    let package = ManagedAgentPackage {
+        npm_package: base_package.npm_package.clone(),
+        version: version.clone(),
+        bin: base_package.bin.clone(),
+        args: base_package.args.clone(),
+    }
+    let staged_res = stage_agent_release(agents_dir, kind, npm, package, timeout_ns)
+    let staging = match move staged_res {
+        .Ok(path) => path,
+        .Err(err) => fail err,
+    }
+    let kind_dir = managed_kind_dir(agents_dir, kind)
+    let final_dir = std.path.join(kind_dir, version)
+    let renamed = try rename_staging_to(staging, final_dir)
+    match move renamed {
         .Ok(_) => (),
-        .Err(e) => {
-            let _cleanup = try remove_dir_if_present(staging)
-            fail e
+        .Err(err) => {
+            cleanup_staging_quiet(staging)
+            fail err
         },
     }
-
-    promote_staging(staging, final_dir, kind_dir)?
-
+    let wrote = try write_managed_metadata(
+        agents_dir,
+        kind,
+        ManagedVersionMetadata {
+            installed_version: .Some(version.clone()),
+            available_version: .Some(version.clone()),
+        },
+    )
+    match move wrote {
+        .Ok(_) => (),
+        .Err(err) => {
+            cleanup_staging_quiet(final_dir)
+            fail err
+        },
+    }
+    cleanup_other_releases(kind_dir, final_dir)
     match managed_agent_program(agents_dir, kind) {
         .Some(program) => program,
         .None => fail AgentInstallError.BinMissing { package: package.spec(), bin: package.bin.clone() },
+    }
+}
+
+/// Checks the registry for a newer release of an already-installed adapter and upgrades it
+/// atomically. Never fails: network/registry problems are `.Skipped`, failed staged smoke checks
+/// or promotion are `.RolledBack` with the previous working adapter left in place.
+pub fn upgrade_managed_agent(
+    agents_dir: str,
+    kind: AgentProfileKind,
+    npm_program: Option<str>,
+    timeout_ns: u64,
+) -> ManagedUpdateOutcome needs { std.sys.Clock, std.sys.Env, std.sys.Fs, std.sys.Process } {
+    let .Some(base_package) = managed_agent_package(kind) else {
+        return .NotInstalled
+    }
+    let .Some(current_version) = managed_agent_installed_version(agents_dir, kind) else {
+        return .NotInstalled
+    }
+    if managed_agent_program(agents_dir, kind) is .None {
+        return .NotInstalled
+    }
+    let npm_res = resolve_npm_program(npm_program)
+    let npm = match move npm_res {
+        .Ok(found) => found,
+        .Err(err) => return .Skipped { reason: err.message() },
+    }
+    let latest_res = resolve_latest_version(npm, base_package, effective_resolve_timeout_ns(timeout_ns))
+    let latest = match move latest_res {
+        .Ok(version) => version,
+        .Err(err) => return .Skipped { reason: err.message() },
+    }
+    if !is_safe_managed_version(latest) {
+        return .Skipped { reason: "registry returned an unsafe version" }
+    }
+    update_available_version_best_effort(agents_dir, kind, latest)
+    if compare_versions(latest, current_version) <= 0 {
+        return .UpToDate { version: current_version }
+    }
+    let package = ManagedAgentPackage {
+        npm_package: base_package.npm_package.clone(),
+        version: latest.clone(),
+        bin: base_package.bin.clone(),
+        args: base_package.args.clone(),
+    }
+    let staged_res = stage_agent_release(agents_dir, kind, npm, package, timeout_ns)
+    let staging = match move staged_res {
+        .Ok(path) => path,
+        .Err(err) => return .RolledBack {
+            current_version: current_version.clone(),
+            attempted_version: .Some(latest.clone()),
+            detail: err.message(),
+        },
+    }
+    let kind_dir = managed_kind_dir(agents_dir, kind)
+    let final_dir = std.path.join(kind_dir, latest)
+    let renamed = try rename_staging_to(staging, final_dir)
+    match move renamed {
+        .Ok(_) => (),
+        .Err(err) => {
+            cleanup_staging_quiet(staging)
+            return .RolledBack {
+                current_version: current_version.clone(),
+                attempted_version: .Some(latest.clone()),
+                detail: err.message(),
+            }
+        },
+    }
+    let .Some(new_program) = resolve_bin_path(final_dir, kind, package) else {
+        cleanup_staging_quiet(final_dir)
+        return .RolledBack {
+            current_version: current_version.clone(),
+            attempted_version: .Some(latest.clone()),
+            detail: "upgraded adapter executable is missing",
+        }
+    }
+    let wrote = try write_managed_metadata(
+        agents_dir,
+        kind,
+        ManagedVersionMetadata {
+            installed_version: .Some(latest.clone()),
+            available_version: .Some(latest.clone()),
+        },
+    )
+    match move wrote {
+        .Ok(_) => (),
+        .Err(err) => {
+            cleanup_staging_quiet(final_dir)
+            return .RolledBack {
+                current_version: current_version.clone(),
+                attempted_version: .Some(latest.clone()),
+                detail: err.message(),
+            }
+        },
+    }
+    // Keep the previous release until an idle update check can clean it up: an active turn may
+    // still be running from the old release while this upgrade promotes the new one.
+    .Upgraded {
+        previous_version: current_version,
+        version: latest,
+        program: new_program,
     }
 }

@@ -82,17 +82,80 @@ pub fn AgentProfile.custom(kind: AgentProfileKind, program: str, move args: Vec<
     }
 }
 
+/// Preference for whether a managed install or a system `PATH` binary wins for an agent.
+@derive(Copy, Eq, Show)
+pub enum AgentBinaryPreference {
+    Auto
+    PreferSystem
+    PreferManaged
+}
+
+/// Environment variable users can set to `system`, `managed`, or `auto` to choose whether a
+/// managed install or a `PATH` binary wins when both exist.
+pub const AGENT_BINARY_PREFERENCE_ENV: str = "ZONDA_AGENT_BINARY_PREFERENCE"
+
+pub fn AgentBinaryPreference.parse(raw: str) -> AgentBinaryPreference {
+    let lower = ascii_lower_str(raw.trim())
+    match lower {
+        "system" => .PreferSystem,
+        "managed" => .PreferManaged,
+        _ => .Auto,
+    }
+}
+
+pub fn agent_binary_preference_from_env() -> AgentBinaryPreference needs { std.sys.Env } {
+    match std.sys.Env.var(AGENT_BINARY_PREFERENCE_ENV) {
+        .Some(raw) => AgentBinaryPreference.parse(raw),
+        .None => .Auto,
+    }
+}
+
 /// Returns the default OS argv profile for a supported ACP agent harness, looking only on `PATH`.
 pub fn AgentProfile.for_kind(kind: AgentProfileKind) -> AgentProfile needs { std.sys.Env, std.sys.Fs, std.sys.Process } fails { AcpError } {
     AgentProfile.for_kind_in(kind, .None)?
 }
 
-/// Returns the default OS argv profile for a supported ACP agent harness. The release Zonda
-/// installed under `agents_dir` wins; otherwise the first launch candidate found on `PATH` is
-/// used, and when none is installed the first candidate is returned.
+/// Returns the default OS argv profile using automatic `PATH` versus managed precedence.
 pub fn AgentProfile.for_kind_in(
     kind: AgentProfileKind,
     agents_dir: Option<str>,
+) -> AgentProfile needs { std.sys.Env, std.sys.Fs, std.sys.Process } fails { AcpError } {
+    AgentProfile.for_kind_with_preference(kind, agents_dir, .Auto)?
+}
+
+/// Probes a bare program's `--version` output on `PATH`. `.None` when missing, failing, or
+/// not reporting a parseable version.
+priv fn probe_path_program_version(program: str) -> Option<str> needs { std.sys.Env, std.sys.Fs, std.sys.Process } {
+    let .Some(path) = find_program_on_path(program) else { return .None }
+    let cmd = std.sys.command(path)
+    cmd.args = ["--version"]
+    cmd.timeout_ns = 2_000_000_000u64
+    let run_res = try std.sys.run_bytes(cmd, 4096)
+    let output = match run_res {
+        .Ok(out) => out,
+        .Err(_) => return .None,
+    }
+    let ok = match output.status {
+        .Code { code } => code == 0,
+        _ => false,
+    }
+    if !ok { return .None }
+    let stdout = std.text.from_utf8_lossy(output.stdout.view_of())
+    if parse_version_output(stdout) is .Some(v) {
+        return .Some(v)
+    }
+    let stderr = std.text.from_utf8_lossy(output.stderr.view_of())
+    parse_version_output(stderr)
+}
+
+/// Returns the default OS argv profile for a supported ACP agent harness. Under `.Auto`, the
+/// managed release under `agents_dir` wins only while it is at least as new as the `PATH` binary
+/// (or the `PATH` binary's version cannot be determined); `.PreferSystem` / `.PreferManaged`
+/// force one side when available. When neither is installed the first candidate is returned.
+pub fn AgentProfile.for_kind_with_preference(
+    kind: AgentProfileKind,
+    agents_dir: Option<str>,
+    preference: AgentBinaryPreference,
 ) -> AgentProfile needs { std.sys.Env, std.sys.Fs, std.sys.Process } fails { AcpError } {
     if kind is .Mock {
         let program = find_mock_acp_binary()?
@@ -108,7 +171,60 @@ pub fn AgentProfile.for_kind_in(
         .Some(dir) => managed_agent_program(dir, kind),
         .None => .None,
     }
-    if managed_program is .Some(program) {
+    let managed_version: Option<str> = match agents_dir {
+        .Some(dir) => managed_agent_installed_version(dir, kind),
+        .None => .None,
+    }
+    let candidates = profile_launch_candidates(kind)
+    if candidates.len() == 0 {
+        fail AcpError.InvalidProfile {
+            field: "kind",
+            reason: "no launch command is known for this agent",
+        }
+    }
+    let path_index: Option<u64> = .None
+    for i in 0..candidates.len() {
+        if find_program_on_path(candidates[i].program).is_some() {
+            path_index = .Some(i)
+            break
+        }
+    }
+    // Probe the PATH binary only when Auto actually needs to compare both installed candidates.
+    let should_probe_path = preference is .Auto && managed_program.is_some() && path_index.is_some()
+    let path_version: Option<str> = if should_probe_path {
+        match path_index {
+            .Some(i) => probe_path_program_version(candidates[i].program),
+            .None => .None,
+        }
+    } else {
+        .None
+    }
+    let prefer_managed = match preference {
+        .PreferManaged => managed_program.is_some(),
+        .PreferSystem => match path_index {
+            .Some(_) => false,
+            .None => managed_program.is_some(),
+        },
+        .Auto => match managed_program {
+            .None => false,
+            .Some(_) => match path_index {
+                .None => true,
+                .Some(_) => match (managed_version, path_version) {
+                    (.Some(mv), .Some(pv)) => compare_versions(mv, pv) >= 0,
+                    (.Some(_), .None) => true,
+                    (.None, _) => true,
+                },
+            },
+        },
+    }
+    if prefer_managed {
+        let program = match managed_program {
+            .Some(p) => p,
+            .None => fail AcpError.InvalidProfile {
+                field: "kind",
+                reason: "no launch command is known for this agent",
+            },
+        }
         let package = match managed_agent_package(kind) {
             .Some(package) => package,
             .None => fail AcpError.InvalidProfile {
@@ -124,19 +240,9 @@ pub fn AgentProfile.for_kind_in(
             limits: AcpLimits.default(),
         }
     }
-    let candidates = profile_launch_candidates(kind)
-    if candidates.len() == 0 {
-        fail AcpError.InvalidProfile {
-            field: "kind",
-            reason: "no launch command is known for this agent",
-        }
-    }
-    let chosen_index: u64 = 0
-    for i in 0..candidates.len() {
-        if find_program_on_path(candidates[i].program).is_some() {
-            chosen_index = i
-            break
-        }
+    let chosen_index = match path_index {
+        .Some(i) => i,
+        .None => 0u64,
     }
     let chosen = candidates[chosen_index]
     AgentProfile {

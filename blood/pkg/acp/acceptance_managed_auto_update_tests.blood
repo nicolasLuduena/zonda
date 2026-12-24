@@ -1,0 +1,476 @@
+namespace zonda.acp
+
+priv const AUTO_UPDATE_TEST_TIMEOUT_NS: u64 = 20_000_000_000
+
+priv fn au_write_exec(path: str, body: str) needs { std.sys.Fs } fails { std.sys.IoError } {
+    if std.path.parent_view(path) is .Some(parent_v) {
+        std.sys.Fs.make_dir_all("$parent_v")?
+    }
+    std.sys.Fs.write(path, std.bytes.of_str(body))?
+    let fd = std.sys.Fs.open(path, .ReadWrite)?
+    defer std.sys.Fs.close_quiet(move fd)
+    std.sys.set_file_mode(fd, 493u32)?
+}
+
+/// Writes a hermetic POSIX `/bin/sh` binary that:
+/// - answers `--version` / `-v` / `-V` / `version` with `version` (only shell builtins, works with empty PATH),
+/// - speaks ACP JSON-RPC 2.0 `initialize` + `session/new` reporting `version` when `healthy == true`,
+/// - or exits 1 with stderr when `healthy == false`.
+priv fn au_write_acp_adapter_bin(
+    path: str,
+    version: str,
+    healthy: bool,
+    required_arg: str,
+) needs { std.sys.Fs } fails { std.sys.IoError } {
+    let check_arg = if required_arg.is_empty() {
+        ""
+    } else {
+        r###"if [ "$1" != "@ARG@" ]; then exit 2; fi
+"###.replace("@ARG@", required_arg)
+    }
+    let template = if healthy {
+        r###"#!/bin/sh
+case "$1" in
+  --version|-v|-V|version) printf '@VER@\n'; exit 0 ;;
+esac
+@CHECK_ARG@while IFS= read -r line; do
+  id=${line#*\"id\":}
+  id=${id%%[,\}]*}
+  case "$line" in
+    *'"method":"initialize"'*)
+      printf '{"jsonrpc":"2.0","id":%s,"result":{"protocolVersion":1,"agentInfo":{"name":"fake-adapter","version":"@VER@"},"agentCapabilities":{"promptCapabilities":{"image":true,"audio":false,"embeddedContext":true}}}}\n' "$id" ;;
+    *'"method":"session/new"'*)
+      printf '{"jsonrpc":"2.0","id":%s,"result":{"sessionId":"sess-1","configOptions":[]}}\n' "$id" ;;
+  esac
+done
+"###
+    } else {
+        r###"#!/bin/sh
+case "$1" in
+  --version|-v|-V|version) printf '@VER@\n'; exit 0 ;;
+esac
+printf 'fatal: broken adapter @VER@\n' >&2
+exit 1
+"###
+    }
+    let body = template.replace("@VER@", version).replace("@CHECK_ARG@", check_arg)
+    au_write_exec(path, body)?
+}
+
+/// Writes a hermetic fake `npm` driven by state files in `state_dir`:
+/// - `version`: version string returned by `npm view`/`info`/`show` and written into `node_modules/<pkg>/package.json`
+/// - `mode`: `ok` | `smoke_fail` | `offline` | `escape_symlink` | `hang`
+/// - `outside_target`: target path used when `mode == escape_symlink`
+/// - `record`: file where `npm install` records `pwd`, `package.json`, and argv
+priv fn au_write_registry_npm(
+    path: str,
+    state_dir: str,
+    npm_pkg: str,
+    bin_name: str,
+) needs { std.sys.Fs } fails { std.sys.IoError } {
+    let script = r###"#!/bin/sh
+STATE="@STATE@"
+PKG="@PKG@"
+BIN="@BIN@"
+VER=$(cat "$STATE/version" 2>/dev/null || printf '0.125.0')
+MODE=$(cat "$STATE/mode" 2>/dev/null || printf 'ok')
+printf '%s\n' "$@" >> "$STATE/all-calls"
+case "$1" in
+  view|info|show)
+    if [ "$MODE" = "offline" ]; then
+      printf 'npm error network EAI_AGAIN registry.npmjs.org\n' >&2
+      exit 1
+    fi
+    if [ "$MODE" = "hang" ]; then
+      exec sleep 30
+    fi
+    for a in "$@"; do
+      if [ "$a" = "--json" ]; then
+        printf '"%s"\n' "$VER"
+        exit 0
+      fi
+    done
+    printf '%s\n' "$VER"
+    exit 0
+    ;;
+  install|i)
+    { pwd; cat package.json 2>/dev/null || true; printf '%s\n' "$@"; } > "$STATE/install-call"
+    if [ "$MODE" = "offline" ]; then
+      printf 'npm error network EAI_AGAIN registry.npmjs.org\n' >&2
+      exit 1
+    fi
+    if [ "$MODE" = "hang" ]; then
+      exec sleep 30
+    fi
+    mkdir -p "node_modules/$PKG" node_modules/.bin
+    printf '{"name":"%s","version":"%s"}\n' "$PKG" "$VER" > "node_modules/$PKG/package.json"
+    if [ "$MODE" = "escape_symlink" ]; then
+      TARGET=$(cat "$STATE/outside_target")
+      ln -s "$TARGET" "node_modules/.bin/$BIN"
+      exit 0
+    fi
+    if [ "$MODE" = "smoke_fail" ]; then
+      printf '#!/bin/sh\ncase "$1" in --version|-v|-V|version) printf "%s\\n"; exit 0 ;; esac\nprintf "broken initialize %s\\n" >&2\nexit 1\n' "$VER" "$VER" > "node_modules/.bin/$BIN"
+      chmod +x "node_modules/.bin/$BIN"
+      exit 0
+    fi
+    cat > "node_modules/.bin/$BIN" <<EOF
+#!/bin/sh
+case "\$1" in
+  --version|-v|-V|version) printf '%s\n' "$VER"; exit 0 ;;
+esac
+while IFS= read -r line; do
+  id=\${line#*\"id\":}
+  id=\${id%%[,\}]*}
+  case "\$line" in
+    *'"method":"initialize"'*)
+      printf '{"jsonrpc":"2.0","id":%s,"result":{"protocolVersion":1,"agentInfo":{"name":"fake-adapter","version":"%s"},"agentCapabilities":{"promptCapabilities":{"image":true,"audio":false,"embeddedContext":true}}}}\n' "\$id" "$VER" ;;
+    *'"method":"session/new"'*)
+      printf '{"jsonrpc":"2.0","id":%s,"result":{"sessionId":"sess-1","configOptions":[]}}\n' "\$id" ;;
+  esac
+done
+EOF
+    chmod +x "node_modules/.bin/$BIN"
+    exit 0
+    ;;
+esac
+printf 'unexpected npm subcommand: %s\n' "$1" >&2
+exit 1
+"###
+    let rendered = script
+        .replace("@STATE@", state_dir)
+        .replace("@PKG@", npm_pkg)
+        .replace("@BIN@", bin_name)
+    au_write_exec(path, rendered)?
+}
+
+priv fn au_has_staging_entries(dir: str) -> bool needs { std.sys.Fs } {
+    let listed = try std.sys.Fs.list(dir)
+    match listed {
+        .Ok(entries) => {
+            for entry in entries {
+                if entry.name.starts_with(".staging") {
+                    return true
+                }
+            }
+            false
+        },
+        .Err(_) => false,
+    }
+}
+
+priv fn au_is_exact_semver_pin(v: str) -> bool {
+    let parts = v.split(".")
+    if parts.len() != 3 { return false }
+    for part in parts {
+        if part.is_empty() { return false }
+        for i in 0..part.len() {
+            let b = part.byte(i)
+            if b < 48u8 || b > 57u8 { return false }
+        }
+    }
+    true
+}
+
+test "fresh managed install resolves latest compatible version, writes metadata, and smoke-tests initialize" {
+    // None of the four real adapters may hardcode an exact patch pin.
+    let kinds: Vec<AgentProfileKind> = [.ClaudeCode, .GeminiCli, .Codex, .OpenCode]
+    let old_pins = ["0.118.1", "0.74.0", "2.16.1", "2.6.4"]
+    for i in 0..kinds.len() {
+        let .Some(pkg) = managed_agent_package(kinds[i]) else {
+            assert false
+            continue
+        }
+        assert pkg.version != old_pins[i]
+        assert !au_is_exact_semver_pin(pkg.version)
+        assert pkg.spec() == "${pkg.npm_package}@${pkg.version}"
+    }
+    assert managed_agent_package(.Mock) is .None
+
+    provide { std.sys.Clock.Live, std.sys.SystemFs, std.sys.SystemEnv, std.sys.SystemProcess } {
+        let tmp = std.r#test.TempDir.with_prefix("au_fresh_")?
+        let root = tmp.path().clone()
+        defer std.r#test.TempDir.close_quiet(move tmp)
+
+        let state = std.path.join(root, "state")
+        let agents = std.path.join(root, "agents")
+        std.sys.Fs.make_dir_all(state)?
+        std.sys.Fs.write(std.path.join(state, "version"), std.bytes.of_str("0.125.0"))?
+        std.sys.Fs.write(std.path.join(state, "mode"), std.bytes.of_str("ok"))?
+
+        let npm = std.path.join(root, "fake-npm")
+        au_write_registry_npm(npm, state, "@agentclientprotocol/claude-agent-acp", "claude-agent-acp")?
+
+        assert managed_agent_program(agents, .ClaudeCode) is .None
+        assert managed_agent_installed_version(agents, .ClaudeCode) is .None
+
+        let program = install_managed_agent(agents, .ClaudeCode, .Some(npm), AUTO_UPDATE_TEST_TIMEOUT_NS)?
+        assert std.sys.Fs.exists(program)?
+        assert managed_agent_program(agents, .ClaudeCode) == .Some(program)
+        assert managed_agent_installed_version(agents, .ClaudeCode) == .Some("0.125.0")
+        assert !au_has_staging_entries(std.path.join(agents, "claude-code"))
+
+        // Verify npm install used security flags and staged inside a sibling staging folder.
+        let install_log = std.sys.Fs.read_text(std.path.join(state, "install-call"))?
+        assert install_log.contains("--ignore-scripts")
+        assert install_log.contains("--no-audit")
+        assert install_log.contains("--no-fund")
+        assert install_log.contains("--loglevel=error")
+        assert !install_log.contains("@0.118.1")
+    }
+}
+
+test "fresh managed install rejects staged binary that fails ACP initialize and cleans staging" {
+    provide { std.sys.Clock.Live, std.sys.SystemFs, std.sys.SystemEnv, std.sys.SystemProcess } {
+        let tmp = std.r#test.TempDir.with_prefix("au_fresh_fail_")?
+        let root = tmp.path().clone()
+        defer std.r#test.TempDir.close_quiet(move tmp)
+
+        let state = std.path.join(root, "state")
+        let agents = std.path.join(root, "agents")
+        std.sys.Fs.make_dir_all(state)?
+        std.sys.Fs.write(std.path.join(state, "version"), std.bytes.of_str("0.125.0"))?
+        std.sys.Fs.write(std.path.join(state, "mode"), std.bytes.of_str("smoke_fail"))?
+
+        let npm = std.path.join(root, "fake-npm")
+        au_write_registry_npm(npm, state, "@agentclientprotocol/claude-agent-acp", "claude-agent-acp")?
+
+        let res = try install_managed_agent(agents, .ClaudeCode, .Some(npm), AUTO_UPDATE_TEST_TIMEOUT_NS)
+        assert res.is_err()
+        assert managed_agent_program(agents, .ClaudeCode) is .None
+        assert managed_agent_installed_version(agents, .ClaudeCode) is .None
+        assert !au_has_staging_entries(std.path.join(agents, "claude-code"))
+    }
+}
+
+test "upgrade_managed_agent atomically upgrades when newer version is available and skips when up to date" {
+    provide { std.sys.Clock.Live, std.sys.SystemFs, std.sys.SystemEnv, std.sys.SystemProcess } {
+        let tmp = std.r#test.TempDir.with_prefix("au_upgrade_")?
+        let root = tmp.path().clone()
+        defer std.r#test.TempDir.close_quiet(move tmp)
+
+        let state = std.path.join(root, "state")
+        let agents = std.path.join(root, "agents")
+        let cwd = std.path.join(root, "proj")
+        std.sys.Fs.make_dir_all(state)?
+        std.sys.Fs.make_dir_all(cwd)?
+        std.sys.Fs.write(std.path.join(state, "version"), std.bytes.of_str("1.9.0"))?
+        std.sys.Fs.write(std.path.join(state, "mode"), std.bytes.of_str("ok"))?
+
+        let npm = std.path.join(root, "fake-npm")
+        au_write_registry_npm(npm, state, "@agentclientprotocol/claude-agent-acp", "claude-agent-acp")?
+
+        // Not installed yet -> NotInstalled.
+        assert upgrade_managed_agent(agents, .ClaudeCode, .Some(npm.clone()), AUTO_UPDATE_TEST_TIMEOUT_NS) is .NotInstalled
+
+        // Fresh install of 1.9.0.
+        let v1_program = install_managed_agent(agents, .ClaudeCode, .Some(npm.clone()), AUTO_UPDATE_TEST_TIMEOUT_NS)?
+        assert managed_agent_installed_version(agents, .ClaudeCode) == .Some("1.9.0")
+        assert std.sys.Fs.exists(v1_program)?
+
+        // Same version available -> UpToDate.
+        let same = upgrade_managed_agent(agents, .ClaudeCode, .Some(npm.clone()), AUTO_UPDATE_TEST_TIMEOUT_NS)
+        assert same == ManagedUpdateOutcome.UpToDate { version: "1.9.0" }
+
+        // Newer version 1.10.0 (numeric semver: 10 > 9!) -> atomic staged upgrade.
+        std.sys.Fs.write(std.path.join(state, "version"), std.bytes.of_str("1.10.0"))?
+        let upgraded = upgrade_managed_agent(agents, .ClaudeCode, .Some(npm), AUTO_UPDATE_TEST_TIMEOUT_NS)
+        let upgraded_prog = match upgraded {
+            .Upgraded { previous_version, version, program } => {
+                assert previous_version == "1.9.0"
+                assert version == "1.10.0"
+                program
+            },
+            _ => {
+                assert false
+                ""
+            },
+        }
+        assert managed_agent_installed_version(agents, .ClaudeCode) == .Some("1.10.0")
+        assert managed_agent_program(agents, .ClaudeCode) == .Some(upgraded_prog.clone())
+        assert !au_has_staging_entries(std.path.join(agents, "claude-code"))
+
+        // Live ACP handshake on the upgraded binary confirms 1.10.0 is running.
+        let session = AcpSession.spawn(AgentProfile.custom(.ClaudeCode, upgraded_prog, []), cwd, [])?
+        defer session.close()
+        assert session.initialize_result().agent_version == .Some("1.10.0")
+    }
+}
+
+test "upgrade_managed_agent rolls back cleanly on failed initialize leaving previous binary working" {
+    provide { std.sys.Clock.Live, std.sys.SystemFs, std.sys.SystemEnv, std.sys.SystemProcess } {
+        let tmp = std.r#test.TempDir.with_prefix("au_rollback_")?
+        let root = tmp.path().clone()
+        defer std.r#test.TempDir.close_quiet(move tmp)
+
+        let state = std.path.join(root, "state")
+        let agents = std.path.join(root, "agents")
+        let cwd = std.path.join(root, "proj")
+        std.sys.Fs.make_dir_all(state)?
+        std.sys.Fs.make_dir_all(cwd)?
+        std.sys.Fs.write(std.path.join(state, "version"), std.bytes.of_str("1.9.0"))?
+        std.sys.Fs.write(std.path.join(state, "mode"), std.bytes.of_str("ok"))?
+
+        let npm = std.path.join(root, "fake-npm")
+        au_write_registry_npm(npm, state, "@agentclientprotocol/claude-agent-acp", "claude-agent-acp")?
+
+        let v1_program = install_managed_agent(agents, .ClaudeCode, .Some(npm.clone()), AUTO_UPDATE_TEST_TIMEOUT_NS)?
+        assert managed_agent_installed_version(agents, .ClaudeCode) == .Some("1.9.0")
+
+        // Registry now serves broken 1.10.0 that fails ACP initialize.
+        std.sys.Fs.write(std.path.join(state, "version"), std.bytes.of_str("1.10.0"))?
+        std.sys.Fs.write(std.path.join(state, "mode"), std.bytes.of_str("smoke_fail"))?
+
+        let outcome = upgrade_managed_agent(agents, .ClaudeCode, .Some(npm), AUTO_UPDATE_TEST_TIMEOUT_NS)
+        match outcome {
+            .RolledBack { current_version, .. } => assert current_version == "1.9.0",
+            _ => assert false,
+        }
+
+        // Previous working adapter and metadata must be completely untouched, staging deleted.
+        assert !au_has_staging_entries(std.path.join(agents, "claude-code"))
+        assert managed_agent_installed_version(agents, .ClaudeCode) == .Some("1.9.0")
+        assert managed_agent_program(agents, .ClaudeCode) == .Some(v1_program.clone())
+
+        let session = AcpSession.spawn(AgentProfile.custom(.ClaudeCode, v1_program, []), cwd, [])?
+        defer session.close()
+        assert session.initialize_result().agent_version == .Some("1.9.0")
+    }
+}
+
+test "upgrade_managed_agent is offline-safe and preserves existing install on registry error" {
+    provide { std.sys.Clock.Live, std.sys.SystemFs, std.sys.SystemEnv, std.sys.SystemProcess } {
+        let tmp = std.r#test.TempDir.with_prefix("au_offline_")?
+        let root = tmp.path().clone()
+        defer std.r#test.TempDir.close_quiet(move tmp)
+
+        let state = std.path.join(root, "state")
+        let agents = std.path.join(root, "agents")
+        std.sys.Fs.make_dir_all(state)?
+        std.sys.Fs.write(std.path.join(state, "version"), std.bytes.of_str("1.9.0"))?
+        std.sys.Fs.write(std.path.join(state, "mode"), std.bytes.of_str("ok"))?
+
+        let npm = std.path.join(root, "fake-npm")
+        au_write_registry_npm(npm, state, "@agentclientprotocol/claude-agent-acp", "claude-agent-acp")?
+
+        let v1_program = install_managed_agent(agents, .ClaudeCode, .Some(npm.clone()), AUTO_UPDATE_TEST_TIMEOUT_NS)?
+
+        // Go offline: registry errors must be swallowed as Skipped without disturbing the install.
+        std.sys.Fs.write(std.path.join(state, "mode"), std.bytes.of_str("offline"))?
+        let outcome = upgrade_managed_agent(agents, .ClaudeCode, .Some(npm), AUTO_UPDATE_TEST_TIMEOUT_NS)
+        assert outcome is .Skipped { .. }
+        assert managed_agent_installed_version(agents, .ClaudeCode) == .Some("1.9.0")
+        assert managed_agent_program(agents, .ClaudeCode) == .Some(v1_program)
+    }
+}
+
+test "upgrade_managed_agent rejects escaping symlink, traversal version, and timeout without harming old install" {
+    provide { std.sys.Clock.Live, std.sys.SystemFs, std.sys.SystemEnv, std.sys.SystemProcess } {
+        let tmp = std.r#test.TempDir.with_prefix("au_sec_")?
+        let root = tmp.path().clone()
+        defer std.r#test.TempDir.close_quiet(move tmp)
+
+        let state = std.path.join(root, "state")
+        let agents = std.path.join(root, "agents")
+        std.sys.Fs.make_dir_all(state)?
+        std.sys.Fs.write(std.path.join(state, "version"), std.bytes.of_str("1.9.0"))?
+        std.sys.Fs.write(std.path.join(state, "mode"), std.bytes.of_str("ok"))?
+
+        let npm = std.path.join(root, "fake-npm")
+        au_write_registry_npm(npm, state, "@agentclientprotocol/claude-agent-acp", "claude-agent-acp")?
+
+        let v1_program = install_managed_agent(agents, .ClaudeCode, .Some(npm.clone()), AUTO_UPDATE_TEST_TIMEOUT_NS)?
+
+        // 1. Escaping symlink pointing outside agents_dir (even to a valid ACP binary) is rejected.
+        let outside = std.path.join(root, "outside-acp")
+        au_write_acp_adapter_bin(outside, "1.10.0", true, "")?
+        std.sys.Fs.write(std.path.join(state, "outside_target"), std.bytes.of_str(outside))?
+        std.sys.Fs.write(std.path.join(state, "version"), std.bytes.of_str("1.10.0"))?
+        std.sys.Fs.write(std.path.join(state, "mode"), std.bytes.of_str("escape_symlink"))?
+        let esc_outcome = upgrade_managed_agent(agents, .ClaudeCode, .Some(npm.clone()), AUTO_UPDATE_TEST_TIMEOUT_NS)
+        assert esc_outcome is .RolledBack { current_version: "1.9.0", .. }
+        assert managed_agent_installed_version(agents, .ClaudeCode) == .Some("1.9.0")
+        assert managed_agent_program(agents, .ClaudeCode) == .Some(v1_program.clone())
+        assert !au_has_staging_entries(std.path.join(agents, "claude-code"))
+
+        // 2. Hostile traversal / shell-metacharacter version string from registry is rejected safely.
+        let pwn_marker = std.path.join(root, "pwned")
+        std.sys.Fs.write(std.path.join(state, "version"), std.bytes.of_str("../../evil; touch ${pwn_marker}"))?
+        std.sys.Fs.write(std.path.join(state, "mode"), std.bytes.of_str("ok"))?
+        let trav_outcome = upgrade_managed_agent(agents, .ClaudeCode, .Some(npm.clone()), AUTO_UPDATE_TEST_TIMEOUT_NS)
+        assert (trav_outcome is .RolledBack { .. }) || (trav_outcome is .Skipped { .. })
+        assert !(std.sys.Fs.exists(pwn_marker)?)
+        assert managed_agent_installed_version(agents, .ClaudeCode) == .Some("1.9.0")
+        assert managed_agent_program(agents, .ClaudeCode) == .Some(v1_program.clone())
+
+        // 3. Timeout during upgrade leaves previous install intact and cleans staging.
+        std.sys.Fs.write(std.path.join(state, "version"), std.bytes.of_str("1.11.0"))?
+        std.sys.Fs.write(std.path.join(state, "mode"), std.bytes.of_str("hang"))?
+        let hang_outcome = upgrade_managed_agent(agents, .ClaudeCode, .Some(npm), 300_000_000)
+        assert (hang_outcome is .RolledBack { .. }) || (hang_outcome is .Skipped { .. })
+        assert managed_agent_installed_version(agents, .ClaudeCode) == .Some("1.9.0")
+        assert managed_agent_program(agents, .ClaudeCode) == .Some(v1_program)
+        assert !au_has_staging_entries(std.path.join(agents, "claude-code"))
+    }
+}
+
+test "AgentProfile.for_kind_in does not shadow newer PATH binary and honors explicit preference" {
+    provide { std.sys.Clock.Live, std.sys.SystemFs, std.sys.SystemEnv, std.sys.SystemProcess } {
+        let tmp = std.r#test.TempDir.with_prefix("au_path_prec_")?
+        let root = tmp.path().clone()
+        defer std.r#test.TempDir.close_quiet(move tmp)
+
+        let state = std.path.join(root, "state")
+        let agents = std.path.join(root, "agents")
+        let fake_path_dir = std.path.join(root, "path-bin")
+        std.sys.Fs.make_dir_all(state)?
+        std.sys.Fs.make_dir_all(fake_path_dir)?
+        std.sys.Fs.write(std.path.join(state, "version"), std.bytes.of_str("1.9.0"))?
+        std.sys.Fs.write(std.path.join(state, "mode"), std.bytes.of_str("ok"))?
+
+        let npm = std.path.join(root, "fake-npm")
+        au_write_registry_npm(npm, state, "@agentclientprotocol/codex-acp", "codex-acp")?
+
+        let managed_bin = install_managed_agent(agents, .Codex, .Some(npm), AUTO_UPDATE_TEST_TIMEOUT_NS)?
+        assert managed_agent_installed_version(agents, .Codex) == .Some("1.9.0")
+
+        let path_bin = std.path.join(fake_path_dir, "codex-acp")
+
+        // 1. Newer PATH binary (1.10.0 > 1.9.0 numeric semver) MUST NOT be shadowed by managed 1.9.0.
+        au_write_acp_adapter_bin(path_bin, "1.10.0", true, "")?
+        let env_map1 = std.sys.EnvMap.from([("PATH", fake_path_dir.clone())])?
+        provide { std.sys.Env.Fixed(move env_map1) } {
+            let auto_prof = AgentProfile.for_kind_in(.Codex, .Some(agents.clone()))?
+            assert auto_prof.locate_program() == .Some(path_bin.clone())
+            assert !auto_prof.program.starts_with(agents)
+
+            // Explicit PreferManaged overrides newer PATH.
+            let pref_managed = AgentProfile.for_kind_with_preference(.Codex, .Some(agents.clone()), .PreferManaged)?
+            assert pref_managed.locate_program() == .Some(managed_bin.clone())
+
+            // Explicit PreferSystem also chooses PATH.
+            let pref_sys = AgentProfile.for_kind_with_preference(.Codex, .Some(agents.clone()), .PreferSystem)?
+            assert pref_sys.locate_program() == .Some(path_bin.clone())
+        }
+
+        // 2. Older PATH binary (1.8.0 < 1.9.0) loses to managed 1.9.0 in Auto, but wins under PreferSystem.
+        au_write_acp_adapter_bin(path_bin, "1.8.0", true, "")?
+        let env_map2 = std.sys.EnvMap.from([("PATH", fake_path_dir.clone())])?
+        provide { std.sys.Env.Fixed(move env_map2) } {
+            let auto_prof = AgentProfile.for_kind_in(.Codex, .Some(agents.clone()))?
+            assert auto_prof.locate_program() == .Some(managed_bin.clone())
+
+            let pref_sys = AgentProfile.for_kind_with_preference(.Codex, .Some(agents.clone()), .PreferSystem)?
+            assert pref_sys.locate_program() == .Some(path_bin.clone())
+            assert !pref_sys.program.starts_with(agents)
+        }
+
+        // 3. PATH binary whose version cannot be determined falls back safely to managed install.
+        au_write_exec(path_bin, "#!/bin/sh\nexit 1\n")?
+        let env_map3 = std.sys.EnvMap.from([("PATH", fake_path_dir)])?
+        provide { std.sys.Env.Fixed(move env_map3) } {
+            let auto_prof = AgentProfile.for_kind_in(.Codex, .Some(agents))?
+            assert auto_prof.locate_program() == .Some(managed_bin)
+        }
+    }
+}
