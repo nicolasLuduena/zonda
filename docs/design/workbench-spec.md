@@ -55,6 +55,18 @@ Contract (built in A1):
 - `POST /v1/chats/agent-sign-in` with `profile`, optional `method_id`, optional `project_dir`, answers `ChatAgentStatusResponse` once sign-in is over, at most five minutes later. Asking again replaces the running one (409 for the old), hanging up cancels it.
 - `project_dir` becomes optional for agent status and install too: first run has no project.
 
+## Second round
+
+The frame, previews, conversation names and sign-in are built. What is inside the panels still looks and reads as before. Five tasks, each with its own files under `apps/zonda_ui/`; `shell`, `frame`, `desk`, `bridge` and `apps/kit` are shared: smallest change, listed in the report.
+
+Decisions of the first round that hold for all: only a person picks a clip or layer; Escape is bound once, in `Shell.escape`; a press on anything laid out from a preview only ends the preview; what edits reads `desk.mirror`; actions that can't work are disabled, or left out of the command bar; disabled text has at least 3:1; errors use `zonda_ui.banner`; text a person may want to copy uses `kit.selectable_text`.
+
+- **R1 Chat** (`panels/chat`, not agent states; `panels/skills`): shots `conversations`, `workbench`, `skills`. One header with the conversation's name and the list of past ones, newest first, instead of the Agent and Skills tables and the row of threads. Names and Rename as above (`chat_title_updated`, `/v1/chats/rename`, `thread.summary()`; never the raw id). Requests as rows with Before/After of what they changed. A sent message appears at once and goes back to the box when it fails (#220). Steps in one row that opens (#225). Message box: AI in use, Skills, Attach, permission mode, Send. Skills reachable with no project open.
+- **R2 Connecting an AI and first run** (new `panels/connect`; agent states and checks of `panels/chat`; `bridge` for Cancel): shots `first-run`, `first-run-connect`, `connect-*`. All of "Connecting an AI" above. "What are you making?" starts a carousel, poster or reel, or opens a project. Tested with fake agents only.
+- **R3 Project and Media** (`panels/projects`, `layers`, `media`, `generate`): shots `workbench`, `media`. Outputs with picture, name and kind, one New; Rename, Hide, Lock and order show on pointing or focus, and always when set. Media as pictures.
+- **R4 Edit, Brand and Versions** (`panels/inspector`, `presets`, `copy_docs`, `time_travel`, `compare`, `palette` rows): shots `brand`, `workbench`. Every place that offers a value previews it on pointing: colors, fonts, sizes, versions, commands of the bar. Brand shows the project's colors, fonts, logo and voice; leave room for kits (#214), show no dead button.
+- **R5 Player and timeline** (`panels/player`, `timeline`, `transcript`, `mask`, `export`): one clear play button under the canvas, time, step, mute, loop, `Space` (#223); clip actions near the clip; no debug words such as `YUV420P`. Also: the window remembers light or dark.
+
 ## Rules for every task
 
 - Read `AGENTS.md`, this file, `apps/zonda_ui/README.md`, and `tools/blood guide` topics you need.
@@ -63,7 +75,7 @@ Contract (built in A1):
 - Keep widget keys (`probe.name`) that still make sense. Every control has a label, works from the keyboard and shows focus. Text contrast is at least 4.5:1.
 - No blocking in the UI thread, and drawing stays under 8.33 ms.
 - Tests: change an expectation only where this spec changes what it checks, and never delete or loosen a check of behavior, data safety or security. Changes under `tests/fixtures` or `tests/snapshots` go in their own commit, `test(redesign): amend frozen tests`, listed in your report.
-- Add tests for new behavior. Run with `ZONDA_DAEMON_BIN=$PWD/out/zondad` (build it first). The UI suite takes about 45 s and passed 493 of 493 at the start. While working, run single packages or `-k`; run independent checks side by side in one call, but at most one full suite or release build at a time (`tools/heavy`).
+- Add tests for new behavior. Run with `ZONDA_DAEMON_BIN=$PWD/out/zondad` (build it first). The UI suite takes about 45 s. While working, run single packages or `-k`; run independent checks side by side in one call, but at most one full suite or release build at a time (`tools/heavy`).
 - Look at your work: `scripts/ui-snap.sh`, or `out/zonda_ui --snap` with `--size` 1440x900 and 860x560, in `en` and `es`. Open the pictures and compare them with the prototype. Never use the user's real desktop, daemon, `~/ZondaProjects` or config; pass your own `--runtime-dir`, `--config-dir`, `--projects-dir`. Demo project: `scripts/demo-project.sh --no-build` with the same three options.
 - Big scratch goes to `/home/batman/orca/scratch/zonda/<task>/`; delete it at the end. Stop processes you started by PID.
 - Commit in small steps on your branch, no attribution lines. Never push, open a PR, or touch other branches.
