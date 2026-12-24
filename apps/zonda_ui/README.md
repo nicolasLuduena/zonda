@@ -8,6 +8,7 @@ The frame (top bar with the command bar, three panes, shortcuts, language, the c
 | `frame.blood` | What is drawn, and where each panel's view goes |
 | `slots.blood` | All panels wired in |
 | `desk.blood` | What panels share: `Desk`, `Ask`, `Event`, `Out` |
+| `choice.blood` | A choice that shows on pointing and is kept on pressing; the slider |
 | `bridge.blood` | The thread that talks to `zondad` |
 | `widgets.blood` | Small pieces that `apps/kit` lacks |
 | `launch.blood`, `main.blood` | Command line, window, headless run |
@@ -29,7 +30,16 @@ name ▾  Undo  Redo   [ command bar                ]   Versions  Export     60 
 - **Right pane.** Picking a layer or a clip shows Edit. Letting it go returns to the tab from before, unless a tab was chosen by hand meanwhile (`Shell.follow_pick`). A panel only changes the selection; the tab follows.
 - **Bringing a panel up.** Ask `.ShowSection(..)` or `.ShowTab(..)`, and let the shell find the place and open the left pane.
 - **Canvas height.** `stage_place` says where the canvas starts and how high it is. It moves down while the command bar's menu is open, so the menu never covers the picture. Whatever is placed over the canvas from outside (the film) takes its place from there too.
-- **`slot-brand`** is an empty place, waiting for brand kits (#214).
+- **`slot-brand`** holds the Brand panel. Brand kits (#214) go above its colors.
+
+## Pointing shows, pressing keeps
+
+`choice.blood` holds the rule for every control that offers a choice. A `Choice` is a transaction with the words for it, and there is one function that builds it, for pointing and for pressing: `inspector.make`, `brand.make`, `presets.size_choice`, and `palette/points.blood` for the bar.
+
+- Pointing, or reaching it with Tab, sends `choice.point()` (`Ask.Preview`). Leaving sends `.EndPreview`. Pressing sends `choice.keep()`. `while_pointed(mut v, on, off)` binds the first two to the last widget.
+- Build a choice from `desk.mirror`. Only what draws the picture reads `desk.shown()`.
+- `zonda_ui.slider` shows each step of a pull and keeps the last as one change. Escape gives it up.
+- `choices_tests.blood` points at each kind of choice and presses it, on a real daemon: the result must equal the preview, and one undo takes it back. Add a new kind of choice to its lists.
 
 ## The command bar
 
@@ -81,6 +91,7 @@ Good to know:
 | `projects` | left, Project: the outputs (`resource-slot-deliverables-body`) |
 | `layers` | left, Project, below the outputs (`resource-slot-layers-body`) |
 | `media` | left, Media (`resource-slot-media-body`); the tab counts missing files |
+| `brand` | left, Brand (`slot-brand`): the project's colors, fonts, logo and voice, which are its variables |
 | `presets` | right, Edit, while nothing is picked |
 | `inspector` | right, Edit |
 | `chat` | right, Chat: `view`, `view_composer` at the foot, `view_banner` below the tabs; `waits_for_answer` marks the tab |
@@ -94,7 +105,7 @@ Good to know:
 | `compare` | `view_bar` and `view_overlay`, both drawn by `panels/canvas/view.blood` |
 | `palette` | the command bar's menu, over the window (Ctrl+K) |
 | `export` | over the window (Ctrl+E) |
-| `time_travel` | over the window (Ctrl+Shift+H) |
+| `time_travel` | the versions, over the right side (Ctrl+Shift+H), leaving the canvas in view |
 | `providers` | over the window (Ctrl+Shift+K); `view_chip` in the top bar |
 | `generate` | over the window (Ctrl+Shift+G, Ctrl+Shift+V) |
 
