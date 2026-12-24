@@ -1,0 +1,65 @@
+/// What a turn's events cost in the chat file.
+namespace zondad
+
+fn output_of(value: std.json.Value) -> zonda.acp.AgentEvent {
+    .ToolCallUpdate(zonda.acp.ToolCallUpdate { tool_call_id: "t", title: .None, status: .None, raw_output: .Some(value.clone()) })
+}
+
+fn printed_cost(value: std.json.Value) -> u64 {
+    let bare = zonda.chats.ToolCallRecord { tool_call_id: "", title: "", status: .Pending }
+    let full = zonda.chats.ToolCallRecord { tool_call_id: "", title: "", status: .Pending, raw_output: .Some(value.clone()) }
+    less(pretty_cost(std.json.encode_pretty(full)), pretty_cost(std.json.encode_pretty(bare)))
+}
+
+/// `payload_cost` works out what saving would write. This holds the two together.
+test "a payload costs what it takes in the chat file" {
+    let digits = "1234567890".repeat(40)
+    let texts: Vec<str> = [
+        "null", "true", "false", "[]", "{}",
+        "0", "-0", "-0.0", "7", "-12", "1.0", "1.50", "0.1", "-1.50e3", "1E2", "1e2", "1e+2", "1e15", "1e16", "1e17", "-1e15", "123456789e10",
+        "1e20", "1e21", "1e22", "1e308", "1e309", "-1e999", "1e-4", "1e-5", "1e-6", "1e-7", "5e-324", "1e-400", "0.000001", "0.00000123",
+        "9007199254740993", "9007199254740993.0", "9223372036854775807", "-9223372036854775808", "-9223372036854775809",
+        "18446744073709551615", "18446744073709551616", "123456789012345678901234567890",
+        "${digits[..300]}", "${digits}", "-${digits}", "0.${digits}", "${digits}e-390", "0.${"0".repeat(400)}1",
+        "\"\"", "\"plain\"", "\"a \\\"quote\\\", a \\\\, a \\/ and /\"", "\"\\b\\f\\n\\r\\t\"", "\"\\u0000\\u0001\\u001f\\u007f\\u0080\\u2028\"",
+        "\"ñ ✓ 日本語 🙂\"", "\"\\ud83d\\ude42\"", "\"1e15\"",
+    ]
+    let cases = texts.clone()
+    for text in texts {
+        cases.push("[${text}]")
+        cases.push("{\"k\":${text}}")
+        cases.push("[${text},{\"z\":[[${text}],${text}],\"a \\\"\\n\\u0001ñ\":{\"\":${text}}},[]]")
+    }
+    cases.push("[${std.text.join(texts, ",")}]")
+    cases.push("${"[".repeat(60)}1e15${"]".repeat(60)}")
+    for text in cases {
+        let value = std.json.Value.parse(text)?
+        let cost = printed_cost(value)
+        assert "${text} ${payload_cost(value, 1_000_000)}" == "${text} ${cost}"
+        // It need not be exact once it is too much.
+        if cost > 0 { assert payload_cost(value, cost - 1) >= cost }
+    }
+    // Saving keeps the last of members with the same name. All of them are counted.
+    let twice = std.json.Value.parse("{\"a\":1e15,\"a\":2}")?
+    assert payload_cost(twice, 1_000_000) >= printed_cost(twice)
+}
+
+test "a payload that saving would make too large is refused" {
+    // 3.2 MB as the agent wrote them, 5.1 MB in the file.
+    let live = LiveTurn.new(blank_turn(), 4 * 1024 * 1024, [])
+    assert (try live.record(output_of(std.json.Value.parse("[${"1e15,".repeat(160_000)}1e15]")?))) is .Err(_)
+}
+
+test "a payload far too large for the chat file is refused at once" {
+    provide { std.sys.Clock.Live } {
+        for text in ["[${"0,".repeat(4_000_000)}0]", "1".repeat(15_000_000)] {
+            let event = output_of(std.json.Value.parse(text)?)
+            let live = LiveTurn.new(blank_turn(), 4 * 1024 * 1024, [])
+            let began = std.sys.Clock.now()
+            assert (try live.record(event)) is .Err(_)
+            // All chats wait meanwhile. To print the list takes seconds.
+            assert std.sys.Clock.now() - began < 1_000_000_000
+            assert live.turn.steps.is_empty() && live.spent == 0
+        }
+    }
+}
