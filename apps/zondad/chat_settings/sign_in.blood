@@ -230,6 +230,7 @@ fn chat_agent_sign_in(cfg: ChatSettingsConfig, project: str, req: ChatAgentSignI
     if !wanted() { fail SignInRefusal.NotWanted }
     match problem {
         .Some(.Broken { error }) => p.failed(error),
+        .Some(.NoBrowser) => p.needs_terminal(),
         .Some(.StillOut { why }) => p.signed_out(offered, why),
         .None => {
             // Some agents say that they signed in without having done anything.
@@ -244,6 +245,8 @@ fn chat_agent_sign_in(cfg: ChatSettingsConfig, project: str, req: ChatAgentSignI
 enum SignInProblem {
     Broken { error: zonda.acp.AcpError }
     StillOut { why: Option<str> }
+    /// The agent wanted to open the browser and could not.
+    NoBrowser
 }
 
 /// Answers what the agent offers, and what went wrong.
@@ -257,7 +260,7 @@ fn AgentPlan.sign_in(p: AgentPlan, method_id: Option<str>, wanted: || -> bool) -
     let limit_ns = if kind is .GeminiCli { zonda.acp.SIGN_IN_TIMEOUT_NS } else { zonda.acp.HANDSHAKE_TIMEOUT_NS }
     match (try agent_step(mut s, .Start { limit_ns }, wanted)) {
         .Ok(_) => (),
-        .Err(.AuthRequired { .. }) => return (no_browser_methods(kind), .Some(.StillOut { why: .Some("the agent could not open a browser on this computer") })),
+        .Err(.AuthRequired { .. }) => return ([], .Some(.NoBrowser)),
         .Err(e) => return ([], .Some(.Broken { error: e })),
     }
     let offered = zonda.acp.auth_methods_for(kind, s.auth_methods())
@@ -282,12 +285,16 @@ fn AgentPlan.sign_in(p: AgentPlan, method_id: Option<str>, wanted: || -> bool) -
     }
 }
 
-/// How to sign in where the agent cannot open a browser. Gemini CLI then shows an address and asks
-/// for a code, which only its own terminal takes.
-fn no_browser_methods(kind: zonda.acp.AgentProfileKind) -> Vec<zonda.acp.AuthMethod> {
-    let methods = zonda.acp.auth_methods_before_start(kind)
-    for i in 0..methods.len() { methods[i].kind = .Terminal; methods[i].terminal = .Some(zonda.acp.AuthTerminal {}) }
-    methods
+/// The answer where the agent cannot open a browser. Gemini CLI then shows an address and asks for
+/// a code, which only its own terminal takes, when it is started without arguments.
+fn AgentPlan.needs_terminal(p: AgentPlan) -> ChatAgentStatusResponse {
+    let methods = zonda.acp.auth_methods_before_start(p.profile.kind)
+    let answer = p.signed_out(methods, .Some("the agent could not open a browser on this computer"))
+    for i in 0..answer.auth_methods.len() {
+        answer.auth_methods[i].kind = .Terminal
+        answer.auth_methods[i].terminal = .Some(ChatTerminalCommand { program: p.profile.program.clone() })
+    }
+    answer
 }
 
 /// Runs the agent's own login command until it ends.
