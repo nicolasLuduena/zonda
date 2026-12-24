@@ -10,17 +10,13 @@ set -euo pipefail
 STAGE_DIR=""
 RUNTIME_BIN=""
 OUT_PATH=""
-EXPECTED_VERSION=""
-EXPECTED_CHANNEL=""
 
 usage() {
   cat <<'EOF'
-Usage: build-appimage.sh --stage-dir <dir> --runtime <runtime-x86_64> --out <Zonda.AppImage> [options]
+Usage: build-appimage.sh --stage-dir <dir> --runtime <runtime-x86_64> --out <Zonda.AppImage>
   --stage-dir <dir>         Staged Linux bundle dir produced by stage-bundle.sh
   --runtime <file>          Pinned AppImage/type2-runtime ELF64 runtime-x86_64 binary
   --out <file>              Output .AppImage file path
-  --expected-version <ver>  Expected version for --version banner smoke check
-  --expected-channel <ch>   Expected channel (stable|beta|dev|local) for smoke check
 EOF
 }
 
@@ -29,8 +25,6 @@ while [[ $# -gt 0 ]]; do
     --stage-dir) STAGE_DIR="$2"; shift 2 ;;
     --runtime) RUNTIME_BIN="$2"; shift 2 ;;
     --out) OUT_PATH="$2"; shift 2 ;;
-    --expected-version) EXPECTED_VERSION="$2"; shift 2 ;;
-    --expected-channel) EXPECTED_CHANNEL="$2"; shift 2 ;;
     -h|--help) usage; exit 0 ;;
     *) echo "error: unknown argument: $1" >&2; usage >&2; exit 2 ;;
   esac
@@ -108,24 +102,14 @@ if [[ "${HSQS_MAGIC}" != "hsqs" ]]; then
   exit 1
 fi
 
-# Smoke-check AppImage via APPIMAGE_EXTRACT_AND_RUN=1 (works even in FUSE-less CI containers).
+# The app starts from the AppImage: unpacked, which works without FUSE, and mounted where FUSE is there.
 EXTRACT_TMP="${WORK_DIR}/extract-check"
 mkdir -p "${EXTRACT_TMP}"
-actual_banner="$(env -u LD_LIBRARY_PATH APPIMAGE_EXTRACT_AND_RUN=1 TMPDIR="${EXTRACT_TMP}" "${OUT_PATH}" --version)"
-echo "Verified AppImage --version (extract-and-run): ${actual_banner}"
-
-if [[ -n "${EXPECTED_VERSION}" && -n "${EXPECTED_CHANNEL}" ]]; then
-  expected_banner="zonda ${EXPECTED_VERSION} (${EXPECTED_CHANNEL})"
-  if [[ "${actual_banner}" != "${expected_banner}" ]]; then
-    echo "error: AppImage --version mismatch: expected '${expected_banner}', got '${actual_banner}'" >&2
-    exit 1
-  fi
-fi
-
-# Also smoke-check FUSE mount path when /dev/fuse is accessible.
+env -u LD_LIBRARY_PATH APPIMAGE_EXTRACT_AND_RUN=1 TMPDIR="${EXTRACT_TMP}" "${OUT_PATH}" --help >/dev/null
+echo "Verified that the AppImage starts (extract-and-run)"
 if [[ -r /dev/fuse && -w /dev/fuse ]]; then
-  if fuse_banner="$(env -u LD_LIBRARY_PATH -u APPIMAGE_EXTRACT_AND_RUN "${OUT_PATH}" --version 2>/dev/null)"; then
-    echo "Verified AppImage --version (FUSE): ${fuse_banner}"
+  if env -u LD_LIBRARY_PATH -u APPIMAGE_EXTRACT_AND_RUN "${OUT_PATH}" --help >/dev/null 2>&1; then
+    echo "Verified that the AppImage starts (FUSE)"
   else
     echo "Note: /dev/fuse present but FUSE mount unavailable in this environment; extract-and-run verified."
   fi

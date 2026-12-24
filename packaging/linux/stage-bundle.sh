@@ -1,169 +1,140 @@
 #!/usr/bin/env bash
-# Stage a self-contained Linux x64 Zonda bundle directory ready for:
-#   - `zonda-pack pack-dir <stage> zonda-<ver>-linux-x64.tar.zst` (`linux-x64-zst`)
-#   - `packaging/linux/build-appimage.sh` (`linux-x64-appimage`)
+# Stage a Linux x64 Zonda bundle from release builds of the three programs, for the `.tar.zst` archive
+# (`--archive`) and for `packaging/linux/build-appimage.sh`. docs/blood/adr/0009 has the reasons.
 #
 # Layout produced inside <stage-dir>:
-#   bin/zonda-ui              (GUI shell; DT_RPATH=$ORIGIN/../lib)
-#   bin/zondad                (local control-plane daemon; DT_RPATH=$ORIGIN/../lib)
-#   bin/zonda                 (CLI; DT_RPATH=$ORIGIN/../lib)
-#   lib/lib{av,sw}*.so.<ver>  (dereferenced FFmpeg 9.x SONAME shared libraries, zero symlinks)
+#   bin/zonda-ui, bin/zondad, bin/zonda   (DT_RPATH=$ORIGIN/../lib)
+#   lib/lib*.so.<ver>                     (FFmpeg and the libraries that only it needs, zero symlinks)
+#   share/zonda-ui/install-linux.sh       (uninstalls an installed bundle)
 #   share/applications/com.zonda.studio.desktop
 #   share/icons/hicolor/<size>x<size>/apps/zonda-ui.png
-#   share/doc/zonda-ui/LICENSE-FFMPEG.txt (when present in FFmpeg SDK)
+#   share/doc/zonda-ui/LICENSE-FFMPEG.txt (with --ffmpeg-license)
 set -euo pipefail
 
 SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
 REPO_ROOT="$(cd "${SCRIPT_DIR}/../.." && pwd)"
 
-TARGET_DIR="${REPO_ROOT}/target/release"
-STAGE_DIR="${REPO_ROOT}/dist/zonda-linux-x64"
-FFMPEG_LIB_DIR="${FFMPEG_DIR:+${FFMPEG_DIR}/lib}"
-FFMPEG_LICENSE="${FFMPEG_DIR:+${FFMPEG_DIR}/LICENSE.txt}"
+BIN_DIR="${REPO_ROOT}/out"
+STAGE_DIR="${REPO_ROOT}/out/bundle/stage"
+ARCHIVE=""
+FFMPEG_LICENSE=""
 EXPECTED_VERSION=""
-EXPECTED_CHANNEL=""
+MAX_GLIBC=""
 
 usage() {
   cat <<'EOF'
 Usage: stage-bundle.sh [options]
-  --target-dir <dir>        Cargo profile output dir containing zonda-ui, zondad, zonda
-  --stage-dir <dir>         Destination staging directory (recreated cleanly)
-  --ffmpeg-lib-dir <dir>    Directory containing FFmpeg 9.x shared libraries (lib*.so*)
-  --ffmpeg-license <file>   Optional FFmpeg LICENSE.txt path to bundle
-  --expected-version <ver>  Expected version for --version banner smoke check
-  --expected-channel <ch>   Expected channel (stable|beta|dev|local) for smoke check
+  --bin-dir <dir>           Dir with zonda_ui, zondad and zonda_cli, built with --release (default: out)
+  --stage-dir <dir>         Destination staging directory (recreated cleanly; default: out/bundle/stage)
+  --archive <file>          Also pack the staged bundle into this .tar.zst
+  --ffmpeg-license <file>   Optional FFmpeg license text to bundle
+  --expected-version <ver>  Fail unless the staged `zonda --version` reports this version
+  --max-glibc <ver>         Fail when a staged file needs a newer glibc than this
 EOF
 }
 
 while [[ $# -gt 0 ]]; do
   case "$1" in
-    --target-dir) TARGET_DIR="$2"; shift 2 ;;
+    --bin-dir) BIN_DIR="$2"; shift 2 ;;
     --stage-dir) STAGE_DIR="$2"; shift 2 ;;
-    --ffmpeg-lib-dir) FFMPEG_LIB_DIR="$2"; shift 2 ;;
+    --archive) ARCHIVE="$2"; shift 2 ;;
     --ffmpeg-license) FFMPEG_LICENSE="$2"; shift 2 ;;
     --expected-version) EXPECTED_VERSION="$2"; shift 2 ;;
-    --expected-channel) EXPECTED_CHANNEL="$2"; shift 2 ;;
+    --max-glibc) MAX_GLIBC="$2"; shift 2 ;;
     -h|--help) usage; exit 0 ;;
     *) echo "error: unknown argument: $1" >&2; usage >&2; exit 2 ;;
   esac
 done
 
-for bin in zonda-ui zondad zonda; do
-  if [[ ! -x "${TARGET_DIR}/${bin}" ]]; then
-    echo "error: expected executable ${TARGET_DIR}/${bin}" >&2
-    exit 1
-  fi
+die() { echo "error: $*" >&2; exit 1; }
+for tool in patchelf readelf ldd zstd; do
+  command -v "${tool}" >/dev/null || die "${tool} not found"
 done
-
-if [[ -z "${FFMPEG_LIB_DIR}" || ! -d "${FFMPEG_LIB_DIR}" ]]; then
-  if command -v pkg-config >/dev/null 2>&1 && pkg-config --exists libavcodec; then
-    FFMPEG_LIB_DIR="$(pkg-config --variable=libdir libavcodec)"
-  fi
-fi
-
-if [[ -z "${FFMPEG_LIB_DIR}" || ! -d "${FFMPEG_LIB_DIR}" ]]; then
-  echo "error: could not locate FFmpeg shared library directory (pass --ffmpeg-lib-dir or set FFMPEG_DIR)" >&2
-  exit 1
-fi
+unset LD_LIBRARY_PATH
 
 rm -rf "${STAGE_DIR}"
-mkdir -p "${STAGE_DIR}/bin" "${STAGE_DIR}/lib" "${STAGE_DIR}/share/applications" "${STAGE_DIR}/share/doc/zonda-ui"
+mkdir -p "${STAGE_DIR}/bin" "${STAGE_DIR}/lib" "${STAGE_DIR}/share/applications" \
+  "${STAGE_DIR}/share/doc/zonda-ui" "${STAGE_DIR}/share/zonda-ui"
 
-# 1. Stage binaries and verify embedded $ORIGIN/../lib search path.
-for bin in zonda-ui zondad zonda; do
-  install -m 0755 "${TARGET_DIR}/${bin}" "${STAGE_DIR}/bin/${bin}"
-  rpath_info="$(readelf -d "${STAGE_DIR}/bin/${bin}" | grep -E '\((RPATH|RUNPATH)\)' || true)"
-  if [[ "${rpath_info}" != *'$ORIGIN/../lib'* ]]; then
-    echo "error: ${bin} is missing \$ORIGIN/../lib RPATH/RUNPATH (got: ${rpath_info:-<none>})" >&2
-    echo "hint: build with RUSTFLAGS=\"-C link-arg=-Wl,--disable-new-dtags -C link-arg=-Wl,-rpath,\\\$ORIGIN/../lib\"" >&2
-    exit 1
-  fi
+# 1. The programs, under the names that they have when installed. They find libraries in ../lib before the
+# system's. It is DT_RPATH and not DT_RUNPATH, because only that holds for what the libraries need too.
+PROGRAMS=(zonda-ui zondad zonda)
+declare -A BUILT=([zonda-ui]=zonda_ui [zondad]=zondad [zonda]=zonda_cli)
+for bin in "${PROGRAMS[@]}"; do
+  [[ -x "${BIN_DIR}/${BUILT[${bin}]}" ]] || die "expected executable ${BIN_DIR}/${BUILT[${bin}]}"
+  install -m 0755 "${BIN_DIR}/${BUILT[${bin}]}" "${STAGE_DIR}/bin/${bin}"
+  patchelf --force-rpath --set-rpath '$ORIGIN/../lib' "${STAGE_DIR}/bin/${bin}"
 done
 
-# 2. Copy all FFmpeg 9.x shared libraries by dereferenced SONAME (zero symlinks for deterministic zonda-pack).
-shopt -s nullglob
-copied_libs=0
-declare -A seen_sonames=()
-for lib_prefix in libavcodec libavdevice libavfilter libavformat libavutil libswresample libswscale libpostproc; do
-  for candidate in "${FFMPEG_LIB_DIR}/${lib_prefix}.so" "${FFMPEG_LIB_DIR}/${lib_prefix}.so."*; do
-    [[ -e "${candidate}" ]] || continue
-    # Skip linker scripts or non-ELF files.
-    head -c 4 "${candidate}" 2>/dev/null | grep -q $'\x7fELF' || continue
-    soname="$(readelf -d "${candidate}" 2>/dev/null | sed -n 's/.*(SONAME).*Library soname: \[\(.*\)\]/\1/p' | head -n 1)"
-    if [[ -z "${soname}" ]]; then
-      continue
-    fi
-    if [[ -n "${seen_sonames[${soname}]:-}" ]]; then
-      continue
-    fi
-    seen_sonames["${soname}"]=1
-    cp -L "${candidate}" "${STAGE_DIR}/lib/${soname}"
-    chmod 0644 "${STAGE_DIR}/lib/${soname}"
-    copied_libs=$((copied_libs + 1))
-  done
+# 2. FFmpeg, and what only it needs. The other libraries that the programs link are part of every desktop
+# system, and talk to its compositor, sound server, fonts, certificates and GPU drivers: those must be the
+# system's own, and so must all that they need, or an older copy of ours would take its place in them too.
+declare -A PATHS=() SYSTEM=()
+while read -r name path; do
+  PATHS["${name}"]="${path}"
+done < <(ldd "${STAGE_DIR}"/bin/* | awk '$2 == "=>" && $3 != "not" {print $1, $3}')
+mapfile -t DIRECT < <(readelf -d "${STAGE_DIR}"/bin/* | sed -n 's/.*(NEEDED).*\[\(.*\)\]/\1/p' | sort -u)
+for name in "${DIRECT[@]}" libstdc++.so.6 libmvec.so.1 libX11.so.6 libdrm.so.2; do
+  case "${name}" in libav*.so.*|libsw*.so.*) continue ;; esac
+  [[ -n "${PATHS[${name}]:-}" ]] || continue
+  SYSTEM["${name}"]=1
+  while read -r needed; do
+    SYSTEM["${needed}"]=1
+  done < <(ldd "${PATHS[${name}]}" | awk '$2 == "=>" {print $1}')
 done
+for name in "${!PATHS[@]}"; do
+  [[ -z "${SYSTEM[${name}]:-}" ]] || continue
+  install -m 0644 "$(realpath "${PATHS[${name}]}")" "${STAGE_DIR}/lib/${name}"
+done
+[[ -n "$(find "${STAGE_DIR}/lib" -name 'libavcodec.so.*')" ]] || die "the programs do not link FFmpeg's shared libraries"
 
-if [[ "${copied_libs}" -lt 6 ]]; then
-  echo "error: expected at least 6 FFmpeg shared libraries in ${FFMPEG_LIB_DIR}, copied ${copied_libs}" >&2
-  exit 1
-fi
-
-# 3. Stage FreeDesktop desktop entry, hicolor icons, and FFmpeg license.
-install -m 0644 "${REPO_ROOT}/packaging/linux/com.zonda.studio.desktop" \
-  "${STAGE_DIR}/share/applications/com.zonda.studio.desktop"
-
+# 3. The desktop entry, icons, installer and FFmpeg license.
+install -m 0644 "${SCRIPT_DIR}/com.zonda.studio.desktop" "${STAGE_DIR}/share/applications/com.zonda.studio.desktop"
+install -m 0755 "${SCRIPT_DIR}/install.sh" "${STAGE_DIR}/share/zonda-ui/install-linux.sh"
 for sz in 16 22 24 32 48 64 128 256 512; do
-  src_icon="${REPO_ROOT}/packaging/icons/hicolor/${sz}x${sz}/apps/zonda-ui.png"
-  if [[ ! -f "${src_icon}" ]]; then
-    echo "error: missing app icon ${src_icon}" >&2
-    exit 1
-  fi
-  dst_icon_dir="${STAGE_DIR}/share/icons/hicolor/${sz}x${sz}/apps"
-  mkdir -p "${dst_icon_dir}"
-  install -m 0644 "${src_icon}" "${dst_icon_dir}/zonda-ui.png"
+  icon="icons/hicolor/${sz}x${sz}/apps/zonda-ui.png"
+  install -D -m 0644 "${REPO_ROOT}/packaging/${icon}" "${STAGE_DIR}/share/${icon}"
 done
-
-if [[ -n "${FFMPEG_LICENSE}" && -f "${FFMPEG_LICENSE}" ]]; then
+if [[ -n "${FFMPEG_LICENSE}" ]]; then
   install -m 0644 "${FFMPEG_LICENSE}" "${STAGE_DIR}/share/doc/zonda-ui/LICENSE-FFMPEG.txt"
 fi
 
-# 4. Verify self-contained FFmpeg dynamic linking with LD_LIBRARY_PATH unset.
-stage_lib_real="$(realpath "${STAGE_DIR}/lib")"
-for bin in zonda-ui zondad zonda; do
-  ldd_out="$(env -u LD_LIBRARY_PATH ldd "${STAGE_DIR}/bin/${bin}")"
-  if echo "${ldd_out}" | grep -Fq "not found"; then
-    echo "error: unresolved shared library in staged ${bin}:" >&2
-    echo "${ldd_out}" >&2
-    exit 1
-  fi
-  while IFS= read -r line; do
-    resolved="$(echo "${line}" | awk '{print $3}')"
-    resolved_real=""
-    if [[ -n "${resolved}" && -e "${resolved}" ]]; then
-      resolved_real="$(realpath "${resolved}")"
+# 4. Every library must come from where step 2 says.
+stage_lib="$(realpath "${STAGE_DIR}/lib")"
+for bin in "${PROGRAMS[@]}"; do
+  while read -r name _ path _; do
+    if [[ "${path}" == not ]]; then
+      die "${bin} does not find ${name}"
+    elif [[ -e "${stage_lib}/${name}" && "$(realpath "${path}")" != "${stage_lib}/${name}" ]]; then
+      die "${bin} takes ${name} from ${path}, not from the bundle"
     fi
-    if [[ -z "${resolved_real}" || "${resolved_real}" != "${stage_lib_real}/"* ]]; then
-      echo "error: ${bin} resolved FFmpeg lib outside staged lib dir: ${line}" >&2
-      echo "expected prefix: ${stage_lib_real}/" >&2
-      exit 1
-    fi
-  done < <(echo "${ldd_out}" | grep -E 'lib(avcodec|avdevice|avfilter|avformat|avutil|swresample|swscale)\.so' || true)
+  done < <(ldd "${STAGE_DIR}/bin/${bin}" | grep -F '=>')
 done
 
-# 5. Smoke-check --version banners cleanly without LD_LIBRARY_PATH.
-actual_ui_banner="$(env -u LD_LIBRARY_PATH "${STAGE_DIR}/bin/zonda-ui" --version)"
-echo "Verified staged bin/zonda-ui banner: ${actual_ui_banner}"
-if [[ -n "${EXPECTED_VERSION}" && -n "${EXPECTED_CHANNEL}" ]]; then
-  expected_banner="zonda ${EXPECTED_VERSION} (${EXPECTED_CHANNEL})"
-  if [[ "${actual_ui_banner}" != "${expected_banner}" ]]; then
-    echo "error: zonda-ui --version mismatch: expected '${expected_banner}', got '${actual_ui_banner}'" >&2
-    exit 1
-  fi
+# 5. The oldest system that it runs on.
+needs() { readelf -VW "${STAGE_DIR}"/bin/* "${STAGE_DIR}"/lib/* | grep -oE "Name: $1_[0-9.]+" | sed "s/.*_//" | sort -Vu | tail -n 1; }
+glibc="$(needs GLIBC)"
+echo "Needs glibc ${glibc}, libstdc++ GLIBCXX_$(needs GLIBCXX), and from the system:"
+for name in "${DIRECT[@]}"; do
+  [[ -z "${SYSTEM[${name}]:-}" ]] || echo "  ${name}"
+done
+if [[ -n "${MAX_GLIBC}" && "$(printf '%s\n' "${glibc}" "${MAX_GLIBC}" | sort -V | tail -n 1)" != "${MAX_GLIBC}" ]]; then
+  die "it needs glibc ${glibc}, newer than ${MAX_GLIBC}"
 fi
 
-actual_daemon_banner="$(env -u LD_LIBRARY_PATH "${STAGE_DIR}/bin/zondad" --version)"
-echo "Verified staged bin/zondad banner: ${actual_daemon_banner}"
-actual_cli_banner="$(env -u LD_LIBRARY_PATH "${STAGE_DIR}/bin/zonda" --version)"
-echo "Verified staged bin/zonda banner: ${actual_cli_banner}"
+# 6. The programs start.
+banner="$("${STAGE_DIR}/bin/zonda" --version)"
+echo "Verified staged bin/zonda: ${banner}"
+if [[ -n "${EXPECTED_VERSION}" && "${banner}" != "zonda ${EXPECTED_VERSION}" ]]; then
+  die "zonda --version mismatch: expected 'zonda ${EXPECTED_VERSION}', got '${banner}'"
+fi
+"${STAGE_DIR}/bin/zondad" --help >/dev/null || die "bin/zondad does not start"
+"${STAGE_DIR}/bin/zonda-ui" --help >/dev/null || die "bin/zonda-ui does not start"
+echo "Staged Linux x64 bundle at ${STAGE_DIR} ($(find "${stage_lib}" -type f | wc -l) libraries, $(du -sh "${STAGE_DIR}" | cut -f1))"
 
-echo "Staged Linux x64 bundle at ${STAGE_DIR} (${copied_libs} FFmpeg shared libs)"
+if [[ -n "${ARCHIVE}" ]]; then
+  mkdir -p "$(dirname "${ARCHIVE}")"
+  tar --sort=name --owner=0 --group=0 --numeric-owner -cf - -C "${STAGE_DIR}" bin lib share \
+    | zstd -q -19 -T0 -f -o "${ARCHIVE}"
+  echo "Packed ${ARCHIVE} ($(stat -c '%s' "${ARCHIVE}") bytes)"
+fi

@@ -1,0 +1,63 @@
+#!/usr/bin/env bash
+# Tests install.sh in a private HOME: it installs, installs over itself and uninstalls, and leaves alone
+# what is not Zonda's.
+#   packaging/linux/test-install [ARCHIVE]
+# Without an archive it makes a small one, whose programs only print a version.
+set -euo pipefail
+here=$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)
+T=$(mktemp -d); trap 'rm -rf "$T"' EXIT
+die() { echo "test-install: $*" >&2; exit 1; }
+
+if [ $# -gt 0 ]; then
+    archive=$(realpath "$1")
+else
+    mkdir -p "$T/stage/bin" "$T/stage/share/zonda-ui" "$T/stage/share/icons/hicolor/256x256/apps"
+    for name in zonda zondad zonda-ui; do
+        printf '#!/bin/sh\necho "zonda 1.2.3"\n' > "$T/stage/bin/$name"
+        chmod 755 "$T/stage/bin/$name"
+    done
+    # The app knows no `--version`, and opens a window.
+    printf '#!/bin/sh\nexit 1\n' > "$T/stage/bin/zonda-ui"
+    cp "$here/install.sh" "$T/stage/share/zonda-ui/install-linux.sh"
+    cp "$here/../icons/hicolor/256x256/apps/zonda-ui.png" "$T/stage/share/icons/hicolor/256x256/apps/"
+    archive=$T/zonda-1.2.3-linux-x64.tar.zst
+    tar --zstd -cf "$archive" -C "$T/stage" bin share
+fi
+
+# Nothing of the user's: not their HOME, nor their running daemon.
+export HOME=$T/home XDG_RUNTIME_DIR=$T/run XDG_DATA_HOME=$T/home/.local/share
+unset XDG_CONFIG_HOME XDG_STATE_HOME XDG_CACHE_HOME LD_LIBRARY_PATH ZONDA_RUNTIME_DIR ZONDA_CONFIG_DIR ZONDA_PROJECTS_DIR
+mkdir -p "$HOME/.local/bin" "$XDG_DATA_HOME/icons/hicolor/16x16/apps" "$HOME/ZondaProjects/film"
+mkdir -m 700 "$XDG_RUNTIME_DIR"
+echo mine > "$HOME/ZondaProjects/film/zonda.json"
+echo mine > "$XDG_DATA_HOME/icons/hicolor/16x16/apps/zonda-ui.png"
+files() { (cd "$HOME" && find . ! -type d -exec sha256sum {} +; find . -type l) | LC_ALL=C sort; }
+before=$(files)
+
+prefix=$HOME/.local/lib/zonda-ui
+desktop=$XDG_DATA_HOME/applications/com.zonda.studio.desktop
+"$here/install.sh" --archive "$archive"
+"$here/install.sh" --archive "$archive" > "$T/again.log"
+[ -f "$prefix/install.json" ] || die "no receipt"
+[[ $("$HOME/.local/bin/zonda" --version) == "zonda "* ]] || die "zonda does not start from ~/.local/bin"
+[ "$(readlink "$HOME/.local/bin/zonda-ui")" = "$prefix/bin/zonda-ui" ] || die "zonda-ui is not linked"
+grep -qxF "Exec=$prefix/bin/zonda-ui %U" "$desktop" || die "the desktop entry does not start the app"
+[ -f "$XDG_DATA_HOME/icons/hicolor/256x256/apps/zonda-ui.png" ] || die "no icon"
+
+# As the installer says to do it, with the copy that it installed.
+uninstall=$(sed -n 's/^  To uninstall: //p' "$T/again.log")
+eval "$uninstall"
+[ ! -e "$prefix" ] || die "still there: $prefix"
+# The icon cache and desktop database are the system's tools' own.
+rm -f "$XDG_DATA_HOME/icons/hicolor/icon-theme.cache" "$XDG_DATA_HOME/applications/mimeinfo.cache"
+[ "$(files)" = "$before" ] || die "not as before: $(diff <(echo "$before") <(files))"
+! "$here/install.sh" --uninstall 2> /dev/null || die "uninstalled what was not installed"
+
+# A second copy elsewhere doesn't take the desktop entry, and removing it leaves the first alone.
+"$here/install.sh" --archive "$archive" > /dev/null
+"$here/install.sh" --archive "$archive" --prefix "$HOME/other copy" --no-xdg > /dev/null
+echo mine > "$HOME/other copy/notes.txt"
+"$here/install.sh" --prefix "$HOME/other copy" --uninstall
+[ "$(ls "$HOME/other copy")" = notes.txt ] || die "removed a file that is not Zonda's, or left one that is"
+[ -x "$prefix/bin/zonda-ui" ] && [ -L "$HOME/.local/bin/zonda" ] && [ -f "$desktop" ] || die "removed the other copy"
+echo "test-install: passed"

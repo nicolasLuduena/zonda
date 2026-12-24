@@ -1,10 +1,13 @@
 #!/usr/bin/env python3
-"""Manage Zonda release changesets (`.changesets/*.md`), Cargo.toml workspace version,
-and `CHANGELOG.md`.
+"""Manage Zonda release changesets (`.changesets/*.md`), Zonda's version, and
+`CHANGELOG.md`.
+
+The version is the `VERSION` in `pkg/proto/version.blood`, which the programs report.
 
 Commands:
     scripts/release-changeset.py add --bump <patch|minor|major> --slug <name> --summary <text>
     scripts/release-changeset.py status
+    scripts/release-changeset.py version
     scripts/release-changeset.py prepare [--version X.Y.Z] [--date YYYY-MM-DD]
     scripts/release-changeset.py notes <version>
 """
@@ -20,7 +23,7 @@ from pathlib import Path
 
 ROOT = Path(__file__).resolve().parent.parent
 CHANGESETS_DIR = ROOT / ".changesets"
-CARGO_TOML = ROOT / "Cargo.toml"
+VERSION_FILE = ROOT / "pkg" / "proto" / "version.blood"
 CHANGELOG = ROOT / "CHANGELOG.md"
 
 BUMP_ORDER = {"patch": 1, "minor": 2, "major": 3}
@@ -30,6 +33,7 @@ SECTION_TITLES = {
     "patch": "Fixes & Improvements",
 }
 SEMVER_RE = re.compile(r"^(?P<major>0|[1-9]\d*)\.(?P<minor>0|[1-9]\d*)\.(?P<patch>0|[1-9]\d*)(?:-(?P<pre>[0-9A-Za-z.-]+))?$")
+VERSION_RE = re.compile(r'(?m)^(pub const VERSION: str = ")([^"]+)(")$')
 SLUG_RE = re.compile(r"^[a-z0-9][a-z0-9-]*$")
 FRONTMATTER_RE = re.compile(r"\A---\s*\n(?P<meta>.*?)\n---\s*\n(?P<body>.*)\Z", re.DOTALL)
 
@@ -41,32 +45,22 @@ class Changeset:
     summary: str
 
 
-def read_workspace_version(cargo_path: Path = CARGO_TOML) -> str:
-    text = cargo_path.read_text(encoding="utf-8")
-    m = re.search(
-        r"(?ms)^\[workspace\.package\]\s*.*?^version\s*=\s*\"([^\"]+)\"",
-        text,
-    )
+def read_version() -> str:
+    m = VERSION_RE.search(VERSION_FILE.read_text(encoding="utf-8"))
     if not m:
-        raise ValueError(f"could not find [workspace.package] version in {cargo_path}")
-    return m.group(1)
+        raise ValueError(f"could not find VERSION in {VERSION_FILE}")
+    return m.group(2)
 
 
-def write_workspace_version(new_version: str, cargo_path: Path = CARGO_TOML) -> None:
-    text = cargo_path.read_text(encoding="utf-8")
-    pattern = re.compile(
-        r"(?ms)(^\[workspace\.package\]\s*.*?^version\s*=\s*\")([^\"]+)(\")"
-    )
-    updated, count = pattern.subn(rf"\g<1>{new_version}\g<3>", text, count=1)
-    if count != 1:
-        raise ValueError(f"failed to update [workspace.package] version in {cargo_path}")
-    cargo_path.write_text(updated, encoding="utf-8")
+def write_version(new_version: str) -> None:
+    text = VERSION_FILE.read_text(encoding="utf-8")
+    VERSION_FILE.write_text(VERSION_RE.sub(rf"\g<1>{new_version}\g<3>", text), encoding="utf-8")
 
 
 def bump_semver(current: str, bump: str) -> str:
     m = SEMVER_RE.match(current.strip())
     if not m:
-        raise ValueError(f"unsupported workspace version `{current}` (expected SemVer X.Y.Z)")
+        raise ValueError(f"unsupported version `{current}` (expected SemVer X.Y.Z)")
     major = int(m.group("major"))
     minor = int(m.group("minor"))
     patch = int(m.group("patch"))
@@ -207,7 +201,7 @@ def cmd_add(args: argparse.Namespace) -> int:
 
 
 def cmd_status(_args: argparse.Namespace) -> int:
-    current = read_workspace_version()
+    current = read_version()
     changesets = load_changesets()
     if not changesets:
         print(f"current version: {current}")
@@ -223,8 +217,13 @@ def cmd_status(_args: argparse.Namespace) -> int:
     return 0
 
 
+def cmd_version(_args: argparse.Namespace) -> int:
+    print(read_version())
+    return 0
+
+
 def cmd_prepare(args: argparse.Namespace) -> int:
-    current = read_workspace_version()
+    current = read_version()
     changesets = load_changesets()
     if not changesets:
         print("error: no pending changesets in .changesets/", file=sys.stderr)
@@ -237,7 +236,7 @@ def cmd_prepare(args: argparse.Namespace) -> int:
     release_date = args.date or dt.date.today().isoformat()
     body = render_release_body(changesets)
 
-    write_workspace_version(next_version)
+    write_version(next_version)
     prepend_changelog(next_version, release_date, body)
     for cs in changesets:
         cs.path.unlink()
@@ -268,8 +267,11 @@ def main() -> int:
     p_status = sub.add_parser("status", help="Preview next version and release notes")
     p_status.set_defaults(func=cmd_status)
 
+    p_version = sub.add_parser("version", help="Print the current version")
+    p_version.set_defaults(func=cmd_version)
+
     p_prepare = sub.add_parser(
-        "prepare", help="Bump Cargo.toml, update CHANGELOG.md, and consume changesets"
+        "prepare", help="Bump the version, update CHANGELOG.md, and consume changesets"
     )
     p_prepare.add_argument("--version", help="Explicit version override (X.Y.Z)")
     p_prepare.add_argument("--date", help="Release date override (YYYY-MM-DD)")

@@ -1,0 +1,114 @@
+name: Prepare Release
+
+# With changesets on `main`, keeps the release pull request up to date. When that was merged, which uses up
+# the changesets, publishes the release.
+on:
+  push:
+    branches: [main]
+  workflow_dispatch:
+    inputs:
+      version:
+        description: Another version than the changesets ask for (X.Y.Z)
+        required: false
+        type: string
+
+permissions: {}
+
+jobs:
+  plan:
+    name: Find what to do
+    if: github.ref == 'refs/heads/main'
+    runs-on: ubuntu-26.04
+    timeout-minutes: 5
+    permissions:
+      contents: read
+    outputs:
+      next: ${{ steps.plan.outputs.next }}
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - id: plan
+        env:
+          GH_TOKEN: ${{ github.token }}
+          GH_REPO: ${{ github.repository }}
+        run: |
+          set -euo pipefail
+          VERSION=$(python3 scripts/release-changeset.py version)
+          NEXT=nothing
+          if [ -n "$(find .changesets -name '*.md' ! -name README.md)" ]; then
+            NEXT=prepare
+          elif [ "$GITHUB_EVENT_NAME" = workflow_dispatch ]; then
+            echo "::error::There are no changesets in .changesets/."
+            exit 1
+          elif python3 scripts/release-changeset.py notes "$VERSION" > /dev/null && ! gh release view "v$VERSION" > /dev/null; then
+            NEXT=publish
+          fi
+          echo "Version $VERSION, next: $NEXT"
+          echo "next=$NEXT" >> "$GITHUB_OUTPUT"
+
+  prepare:
+    name: Update the release pull request
+    needs: plan
+    if: needs.plan.outputs.next == 'prepare'
+    runs-on: ubuntu-26.04
+    timeout-minutes: 10
+    permissions:
+      contents: write
+      pull-requests: write
+    concurrency:
+      group: release-pull-request
+    steps:
+      # GitHub runs no checks on a pull request made with its own token. RELEASE_PR_TOKEN can be one that does.
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          token: ${{ secrets.RELEASE_PR_TOKEN || github.token }}
+      - env:
+          GH_TOKEN: ${{ secrets.RELEASE_PR_TOKEN || github.token }}
+          INPUT_VERSION: ${{ inputs.version }}
+        run: |
+          set -euo pipefail
+          BRANCH=chore/release
+          if [ "$(git ls-remote origin refs/heads/main | cut -f1)" != "$GITHUB_SHA" ]; then
+            echo "main has moved on, and the run for its new commit does this."
+            exit 0
+          fi
+          ARGS=(prepare)
+          if [ -n "$INPUT_VERSION" ]; then ARGS+=(--version "$INPUT_VERSION"); fi
+          python3 scripts/release-changeset.py "${ARGS[@]}"
+          VERSION=$(python3 scripts/release-changeset.py version)
+
+          git config user.name "github-actions[bot]"
+          git config user.email "41898282+github-actions[bot]@users.noreply.github.com"
+          git checkout -q -B "$BRANCH"
+          git add -A pkg/proto/version.blood CHANGELOG.md .changesets
+          git commit -q -m "chore(release): prepare v$VERSION"
+          git push --force origin "$BRANCH"
+
+          {
+            echo "## Release v$VERSION"
+            echo
+            python3 scripts/release-changeset.py notes "$VERSION"
+            echo
+            echo "---"
+            echo "Each merge to \`main\` that brings a changeset updates this pull request."
+            echo
+            echo "Merging it builds the Linux archive and AppImage and publishes them as release \`v$VERSION\`. Before that, an ADR must settle FFmpeg's licence: see \`FFMPEG_LICENCE_ADR\` in \`.github/workflows/release-bundle.yml\`."
+          } > "$RUNNER_TEMP/body.md"
+          TITLE="chore(release): v$VERSION"
+          PR=$(gh pr list --head "$BRANCH" --base main --state open --json number --jq '.[0].number // empty')
+          if [ -n "$PR" ]; then
+            gh pr edit "$PR" --title "$TITLE" --body-file "$RUNNER_TEMP/body.md"
+          else
+            gh pr create --base main --head "$BRANCH" --title "$TITLE" --body-file "$RUNNER_TEMP/body.md"
+          fi
+
+  publish:
+    name: Release
+    needs: plan
+    if: needs.plan.outputs.next == 'publish'
+    permissions:
+      contents: write
+    uses: ./.github/workflows/release-bundle.yml
+    with:
+      publish: true
