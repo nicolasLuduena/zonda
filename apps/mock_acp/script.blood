@@ -1,0 +1,140 @@
+/// `[mcp-script]`: a turn that calls the MCP tools listed in the JSON file of `--script`.
+///
+/// `steps` holds the calls: `tool`, `arguments`, and optionally `id`, `title`, `kind` and
+/// `poll_until_terminal`, which repeats the call until its job has ended. In the arguments,
+/// `"project_dir": "$CWD"` and `"job_id": "$LAST_JOB_ID"` are filled in. `require_context` holds
+/// what the session's Zonda context must say: `locale`, `brand_kit_id` and `required_skills`.
+namespace mock_acp
+
+const MAX_SCRIPT_BYTES: u64 = 2 * 1024 * 1024
+const MAX_SCRIPT_STEPS: u64 = 64
+/// How often a job is asked after, 25 ms apart.
+const MAX_POLLS: u64 = 400
+
+fn load_script(path: str) -> std.json.Value needs { std.sys.Fs } fails { McpFailure } {
+    let stat = try { std.sys.Fs.lstat(path)? } catch { e => fail unreadable(path, e) }
+    if stat.kind == .Symlink { fail McpFailure { message: "script path `$path` must not be a symlink" } }
+    if stat.kind != .File { fail McpFailure { message: "script path `$path` is not a regular file" } }
+    if stat.len > MAX_SCRIPT_BYTES { fail McpFailure { message: "script file exceeds maximum $MAX_SCRIPT_BYTES bytes" } }
+    let bytes = try { std.sys.Fs.read_regular_bounded_nofollow(path, MAX_SCRIPT_BYTES)? } catch { e => fail unreadable(path, e) }
+    parse(bytes.view_of()) ?? fail McpFailure { message: "invalid script JSON `$path`" }
+}
+
+priv fn unreadable(path: str, why: std.sys.IoError) -> McpFailure {
+    McpFailure { message: "failed reading script `$path`: ${why.kind.message()}" }
+}
+
+fn Agent.play_script(a: Agent, id: std.json.Value, session: str) needs {
+    std.sys.Clock, std.sys.Fs, std.sys.Net, std.sys.Poll, std.sys.Stdio
+} fails { std.sys.IoError } {
+    let .Some(server) = McpServer.find(a.session.mcp_servers) else { return refuse_without_server(id)? }
+    try {
+        let count = a.run_script(mut server, session)?
+        say(session, "Completed scripted ACP turn ($count MCP step(s)).")?
+        end_turn(id)?
+    } catch {
+        McpFailure { message } => refuse(id, -32001, message)?,
+        e => fail e,
+    }
+}
+
+/// Runs the script and answers how many steps it had.
+priv fn Agent.run_script(a: Agent, mut server: McpServer, session: str) -> u64 needs {
+    std.sys.Clock, std.sys.Fs, std.sys.Net, std.sys.Poll, std.sys.Stdio
+} fails { std.sys.IoError, McpFailure } {
+    let .Some(path) = a.options.script else { fail McpFailure { message: "missing --script <path> CLI argument for [mcp-script]" } }
+    let script = load_script(path)?
+    if at(script, ["require_context"]) is .Some(wanted) { check_context(wanted, a.session.context)? }
+    let _ = server.greet()?
+    let steps = at(script, ["steps"]) ?? .Null
+    if !steps.is_array() { fail McpFailure { message: "script JSON missing `steps` array" } }
+    if steps.len() > MAX_SCRIPT_STEPS { fail McpFailure { message: "script exceeds maximum $MAX_SCRIPT_STEPS steps" } }
+
+    let last_job: Option<str> = .None
+    for i in 0..steps.len() {
+        let .Some(step) = steps.at_view(i) else { break }
+        let name = text_at(step, ["id"]) ?? "step-$i"
+        let .Some(tool) = text_at(step, ["tool"]) else { fail McpFailure { message: "script step `$name` missing `tool` string" } }
+        let arguments = fill_in(at(step, ["arguments"]), name, a.session.cwd, last_job)?
+        let polls = at(step, ["poll_until_terminal"]) == .Some(.Bool { value: true })
+        let call = "tc-${a.turns}-$name"
+        start_tool(session, call, text_at(step, ["title"]) ?? "MCP Tool Call", text_at(step, ["kind"]) ?? "read")?
+        try {
+            let result = if polls { poll(mut server, name, tool, arguments)? } else { server.call(tool, arguments)? }
+            if text_at(result, ["structuredContent", "job", "job_id"]) is .Some(job) { last_job = .Some(job) }
+            let output = if tool == "render_frame" {
+                "{\"renders\":[${describe_render(result)?}]}"
+            } else {
+                "{\"tool\":${quote(tool)},\"structuredContent\":${json_or_null(at(result, ["structuredContent"]))}}"
+            }
+            end_tool(session, call, "completed", output)?
+        } catch {
+            McpFailure { message } => {
+                end_tool(session, call, "failed", "{\"error\":${quote(message)}}")?
+                fail McpFailure { message }
+            },
+            e => fail e,
+        }
+    }
+    steps.len()
+}
+
+/// Repeats a call until the job it asks after has ended.
+priv fn poll(mut server: McpServer, step: str, tool: str, arguments: str) -> std.json.Value needs {
+    std.sys.Clock, std.sys.Net, std.sys.Poll
+} fails { McpFailure } {
+    for _ in 0..MAX_POLLS {
+        let result = server.call(tool, arguments)?
+        if (text_at(result, ["structuredContent", "job", "state", "state"]) ?? "") is "succeeded" | "failed" | "cancelled" { return result }
+        std.sys.Clock.sleep(std.time.millis(25))
+    }
+    fail McpFailure { message: "script step `$step` timed out polling `$tool` for terminal state" }
+}
+
+/// The step's arguments as JSON, with `$CWD` and `$LAST_JOB_ID` filled in.
+fn fill_in(arguments: Option<std.json.Value>, step: str, cwd: str, last_job: Option<str>) -> str fails { McpFailure } {
+    let .Some(given) = arguments else { return "{}" }
+    let .Object { keys, values } = given else { return json(given) }
+    let fields: Vec<str> = []
+    for i in 0..keys.len() {
+        let name: str = keys.get(i).clone()
+        let value = values.get(i)
+        let said = value.as_str() ?? ""
+        let filled = if name == "project_dir" && said == "$$CWD" {
+            quote(cwd)
+        } else if name == "job_id" && said == "$$LAST_JOB_ID" {
+            let .Some(job) = last_job else { fail McpFailure { message: "script step `$step` referenced $$LAST_JOB_ID before any job was started" } }
+            quote(job)
+        } else {
+            json(value)
+        }
+        fields.push("${quote(name)}:$filled")
+    }
+    "{${std.text.join(fields, ",")}}"
+}
+
+/// Fails unless the session's Zonda context says what the script wants.
+fn check_context(wanted: std.json.Value, context: Option<std.json.Value>) fails { McpFailure } {
+    let .Some(actual) = context else {
+        fail McpFailure { message: "script required zondaContext but none was received in session/new or session/prompt" }
+    }
+    check_context_text("locale", text_at(wanted, ["locale"]), text_at(actual, ["locale"]))?
+    check_context_text("brand_kit_id", text_at(wanted, ["brand_kit_id"]), text_at(actual, ["brand_kit", "brand_kit_id"]))?
+    let active: Vec<str> = []
+    let skills = at(actual, ["skills"]) ?? .Null
+    for i in 0..skills.len() {
+        if skills.at_view(i) is .Some(skill) && text_at(skill, ["id"]) is .Some(id) { active.push(id) }
+    }
+    let required = at(wanted, ["required_skills"]) ?? .Null
+    for i in 0..required.len() {
+        if required.at_view(i) is .Some(skill) && skill.as_str() is .Some(id) && !active.contains(id) {
+            fail McpFailure { message: "zondaContext missing required active skill `$id`; received [${std.text.join(active, ", ")}]" }
+        }
+    }
+}
+
+priv fn check_context_text(name: str, wanted: Option<str>, actual: Option<str>) fails { McpFailure } {
+    if wanted.is_some() && actual != wanted {
+        fail McpFailure { message: "zondaContext $name mismatch: expected `${wanted ?? ""}`, got `${actual ?? "none"}`" }
+    }
+}

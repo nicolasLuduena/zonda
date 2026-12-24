@@ -1,0 +1,46 @@
+/// Turns that ask the client before they "write" a file.
+namespace mock_acp
+
+struct Choice { id: str, name: str, kind: str }
+
+const ALLOW: Choice = Choice { id: "allow", name: "Allow", kind: "allow_once" }
+const ALLOW_ALWAYS: Choice = Choice { id: "allow_always", name: "Always Allow", kind: "allow_always" }
+const REJECT: Choice = Choice { id: "reject", name: "Reject", kind: "reject_once" }
+const REJECT_ALWAYS: Choice = Choice { id: "reject_always", name: "Always reject", kind: "reject_always" }
+
+/// Asks with `choices`, waits for the answer and reports it. Cancelling the turn doesn't answer the
+/// question: the client still has to. False when stdin closed meanwhile.
+fn Agent.ask_permission(mut a: Agent, id: std.json.Value, session: str, choices: [Choice]) -> bool needs {
+    std.sys.Clock, std.sys.Poll, std.sys.Stdio
+} fails { std.sys.IoError } {
+    let call = "tc-${a.turns}-perm"
+    let question = "mock-permission-${a.turns}"
+    let options: Vec<str> = []
+    for c in choices {
+        options.push("""
+            {"optionId":${quote(c.id)},"name":${quote(c.name)},"kind":${quote(c.kind)}}
+            """)
+    }
+    start_tool(session, call, "Write notes.txt", "edit", "pending", "{\"path\":\"notes.txt\"}")?
+    send("""
+        {"jsonrpc":"2.0","id":${quote(question)},"method":"session/request_permission","params":{"sessionId":${quote(session)},
+        "toolCall":{"toolCallId":${quote(call)},"title":"Write notes.txt","kind":"edit"},"options":[${std.text.join(options, ",")}]}}
+        """)?
+
+    let cancelled = false
+    let answer = loop {
+        let .Message { value } = a.inbox.next(.None) else { return false }
+        if text_at(value, ["method"]) == .Some("session/cancel") { cancelled = true }
+        if (text_at(value, ["id"]) ?? "") == question { break value }
+    }
+    let chosen: Option<str> = if text_at(answer, ["result", "outcome", "outcome"]) == .Some("selected") { text_at(answer, ["result", "outcome", "optionId"]) } else { .None }
+    let (status, report) = match chosen {
+        .Some(option) if option.starts_with("allow") => ("completed", "Permission granted ($option)."),
+        .Some(option) => ("failed", "Permission denied ($option)."),
+        .None => ("cancelled", "Permission request cancelled."),
+    }
+    end_tool(session, call, status, "{\"decision\":${std.json.encode(chosen)}}")?
+    say(session, report)?
+    end_turn(id, if cancelled { "cancelled" } else { "end_turn" })?
+    true
+}

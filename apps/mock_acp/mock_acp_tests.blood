@@ -1,0 +1,114 @@
+/// What the acceptance tests of `pkg/acp` don't reach: the flags, the script file, and turns that
+/// can't use the MCP server. They drive the agent as a client does, through stdin and stdout.
+namespace mock_acp
+
+/// Feeds `lines` to an agent started with `args` and answers what it wrote before it ended.
+priv fn play(args: Vec<str>, lines: Vec<str>) -> Vec<std.json.Value> needs { std.sys.Clock, std.sys.Fs, std.sys.Net, std.sys.Poll } fails { std.sys.IoError, std.Malformed, std.json.Bad } {
+    provide { std.sys.Stdio.Capture } {
+        std.sys.Stdio.Capture.feed_text(std.text.join(lines, "\n"))
+        let agent = Agent.new(Options.parse(args))
+        agent.run()?
+        let said: Vec<std.json.Value> = []
+        for line in std.sys.Stdio.Capture.stdout_text()?.lines() { said.push(std.json.Value.parse(line)?) }
+        said
+    }
+}
+
+priv fn prompt(text: str) -> str {
+    """
+    {"jsonrpc":"2.0","id":9,"method":"session/prompt","params":{"sessionId":"s","prompt":[{"type":"text","text":${quote(text)}}]}}
+    """
+}
+
+/// Plays a prompt in a session whose Zonda MCP server is at a port where nothing listens.
+priv fn error_of_turn(args: Vec<str>, text: str) -> str needs { std.sys.Clock, std.sys.Fs, std.sys.Net, std.sys.Poll } fails { std.sys.IoError, std.Malformed, std.json.Bad } {
+    let server = """
+        {"name":"zonda","type":"http","url":"http://127.0.0.1:1/v1/mcp","headers":[{"name":"Authorization","value":"Bearer ${"ab".repeat(32)}"}]}
+        """
+    let said = play(args, ["{\"id\":1,\"method\":\"session/new\",\"params\":{\"cwd\":\"/p\",\"mcpServers\":[$server]}}", prompt(text)])?
+    text_at(said[said.len() - 1], ["error", "message"]) ?? "no error"
+}
+
+test "flags are read, and what isn't understood is skipped" {
+    assert Options.parse([]) == Options {}
+    let all = Options.parse(["--what", "--label", "Ann", "--no-mcp-http", "--delay-ms", "40", "--script", "s.json", "--config-mode", "legacy"])
+    assert all == Options { label: "Ann", delay_ms: 40, mcp_http: false, script: .Some("s.json"), config: .Legacy }
+    assert Options.parse(["--delay-ms", "soon", "--config-mode", "odd", "--label"]) == Options {}
+}
+
+test "lines that aren't messages are skipped, and an unknown request is refused" {
+    provide { std.sys.SystemFs, std.sys.Clock.Live, std.sys.Net.Live, std.sys.Poll.Live } {
+        let deep = "${"[".repeat(5000)}${"]".repeat(5000)}"
+        let said = play([], ["junk", "", "[1]", deep, "{\"method\":\"nope\"}", "{\"id\":\"q\",\"method\":\"nope\"}"])?
+        assert said.len() == 1
+        assert text_at(said[0], ["id"]) == .Some("q") && json_or_null(at(said[0], ["error", "code"])) == "-32601"
+    }
+}
+
+test "a slow turn ends at once when it is cancelled, and the agent plays the next one" {
+    provide { std.sys.SystemFs, std.sys.Clock.Live, std.sys.Net.Live, std.sys.Poll.Live } {
+        let began = std.sys.Clock.now()
+        let said = play([], [prompt("[slow] a"), "{\"method\":\"session/cancel\"}", prompt("b")])?
+        assert std.sys.Clock.now() - began < 2_000_000_000
+        let reasons = [reason for m in said if text_at(m, ["result", "stopReason"]) is .Some(reason)]
+        assert reasons == ["cancelled", "end_turn"]
+    }
+}
+
+test "a turn without a usable MCP server says why" {
+    provide { std.sys.SystemFs, std.sys.Clock.Live, std.sys.Net.Live, std.sys.Poll.Live } {
+        let none = play([], ["{\"id\":1,\"method\":\"session/new\",\"params\":{}}", prompt("[mcp-edit]")])?
+        assert text_at(none[1], ["error", "message"]) == .Some("no Zonda HTTP MCP server provided in session/new mcpServers")
+        assert error_of_turn([], "[mcp-edit]")?.starts_with("MCP `initialize` failed: ")
+        assert error_of_turn([], "[mcp-script]")? == "missing --script <path> CLI argument for [mcp-script]"
+    }
+}
+
+test "an MCP server that is remote, or has no port, is not used" {
+    for url in ["https://127.0.0.1:1/v1/mcp", "http://example.com:80/v1/mcp", "http://127.0.0.1/v1/mcp"] {
+        let servers = std.json.Value.parse("[{\"name\":\"zonda\",\"type\":\"http\",\"url\":${quote(url)},\"headers\":[{\"name\":\"Authorization\",\"value\":\"Bearer x\"}]}]")?
+        assert McpServer.find(servers) is .None
+    }
+}
+
+test "a script must be a small regular file with JSON in it" {
+    provide { std.sys.SystemFs, std.sys.SystemEnv } {
+        let tmp = std.r#test.TempDir.with_prefix("zonda-mock-script")?
+        defer tmp.close_quiet()
+        let good = tmp.join("good.json")?
+        std.sys.write_text(good, "{\"steps\":[]}")?
+        assert json(load_script(good)?) == "{\"steps\":[]}"
+
+        let link = tmp.join("link.json")?
+        std.sys.Fs.symlink(good, link)?
+        let big = tmp.join("big.json")?
+        std.sys.write_text(big, " ".repeat(MAX_SCRIPT_BYTES + 1))?
+        let bad = tmp.join("bad.json")?
+        std.sys.write_text(bad, "{")?
+        for (path, why) in [(link, "must not be a symlink"), (big, "exceeds maximum"), (bad, "invalid script JSON"), (tmp.path(), "not a regular file"), (tmp.join("none")?, "failed reading")] {
+            let refused = try load_script(path)
+            assert refused is .Err(e) && e.message.contains(why)
+        }
+    }
+}
+
+test "script arguments get the project's folder and the last job" {
+    let given = std.json.Value.parse("{\"project_dir\":\"$$CWD\",\"job_id\":\"$$LAST_JOB_ID\",\"note\":\"$$CWD\"}")?
+    assert fill_in(.Some(given.clone()), "s", "/p", .Some("j1"))? == "{\"project_dir\":\"/p\",\"job_id\":\"j1\",\"note\":\"$$CWD\"}"
+    assert (try fill_in(.Some(given), "s", "/p", .None)) is .Err(_)
+    assert fill_in(.None, "s", "/p", .None)? == "{}"
+}
+
+test "a script can demand what the session's context says" {
+    let context = std.json.Value.parse("{\"locale\":\"es\",\"skills\":[{\"id\":\"a\"}]}")?
+    for (wanted, met) in [("{}", true), ("{\"locale\":\"es\",\"required_skills\":[\"a\"]}", true), ("{\"locale\":\"en\"}", false), ("{\"required_skills\":[\"a\",\"b\"]}", false), ("{\"brand_kit_id\":\"k\"}", false)] {
+        assert (try check_context(std.json.Value.parse(wanted)?, .Some(context.clone()))).is_ok() == met
+    }
+    assert (try check_context(context, .None)) is .Err(_)
+}
+
+test "a prompt names the page and the moment to render" {
+    assert number_after("[mcp-render-frame] Page 3, tick -40 safe_zones", "page") == 3
+    assert number_after("[mcp-render-frame] Page 3, tick -40 safe_zones", "tick") == -40
+    assert number_after("page", "page") == 0 && number_after("", "page") == 0
+}

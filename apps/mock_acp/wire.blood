@@ -1,0 +1,151 @@
+/// JSON-RPC messages, one to a line, over stdin and stdout.
+namespace mock_acp
+
+/// The longest line the agent takes: twice what `zonda.acp` sends by default.
+const MAX_LINE_BYTES: u64 = 2 * zonda.acp.DEFAULT_MAX_OUTBOUND_PROMPT_BYTES
+
+pub enum Heard {
+    Message { value: std.json.Value }
+    /// Nothing came in time.
+    Quiet
+    Closed
+}
+
+pub struct Inbox {
+    priv bytes: std.bytes.Bytes
+    /// How much of `bytes` is known to hold no line break.
+    priv scanned: u64 = 0
+    priv ended: bool = false
+}
+
+pub fn Inbox.new() -> Inbox { Inbox { bytes: std.bytes.Bytes.new() } }
+
+/// The next message, skipping lines that aren't JSON. With `until`, waits no longer than that time
+/// on `std.sys.Clock`.
+pub fn Inbox.next(mut i: Inbox, until: Option<u64>) -> Heard needs { std.sys.Clock, std.sys.Poll, std.sys.Stdio } {
+    loop {
+        while i.take_line() is .Some(line) {
+            if parse(line) is .Some(value) { return .Message { value } }
+        }
+        if i.ended { return .Closed }
+        if until is .Some(at) && !stdin_ready(at) { return .Quiet }
+        let got: u64 = std.sys.Stdio.read_in(mut i.bytes) ?? 0
+        i.ended = got == 0 || i.bytes.len() > MAX_LINE_BYTES
+    }
+}
+
+/// The next whole line held already, or the rest once the input has ended.
+priv fn Inbox.take_line(mut i: Inbox) -> Option<Vec<u8>> {
+    let len = i.bytes.len()
+    let end = match std.bytes.find_byte_opt(i.bytes.view_range(i.scanned, len), '\n') {
+        .Some(at) => i.scanned + at,
+        .None => {
+            i.scanned = len
+            if !i.ended || len == 0 { return .None }
+            len
+        },
+    }
+    let line = i.bytes.view_range(0, end).to_vec()
+    i.bytes.consume(std.num.min(end + 1, len))
+    i.scanned = 0
+    .Some(line)
+}
+
+/// Whether stdin has something to read, or has ended, before `until`.
+priv fn stdin_ready(until: u64) -> bool needs { std.sys.Clock, std.sys.Poll } {
+    // What can't be watched, such as a file, never makes a reader wait.
+    let poller = std.sys.Poll.open() ?? return true
+    defer { std.sys.Poll.close(mut poller) ?? () }
+    let watched = try std.sys.Poll.register(mut poller, 0, std.sys.Token { raw: 0 }, std.sys.Interest.of(.Readable))
+    if watched is .Err(_) { return true }
+    let events: Vec<std.sys.PollEvent> = []
+    loop {
+        let now = std.sys.Clock.now()
+        if now >= until { return false }
+        let ready = std.sys.Poll.wait(mut poller, mut events, .Some(until - now)) ?? return true
+        if ready > 0 { return true }
+    }
+}
+
+/// A JSON value from bytes that came from elsewhere, or `.None`.
+fn parse(bytes: [u8]) -> Option<std.json.Value> {
+    zonda.acp.validate_json_depth(bytes, zonda.acp.DEFAULT_MAX_ACP_JSON_DEPTH) ?? return .None
+    .Some(std.json.Value.parse_bytes(bytes) ?? return .None)
+}
+
+fn quote(text: str) -> str { std.json.encode(text) }
+
+/// Encodes with sorted keys, so that what the agent echoes doesn't depend on how it was written.
+fn json(value: std.json.Value) -> str { zonda.acp.encode_json_value_canonical(value) }
+
+fn json_or_null(value: Option<std.json.Value>) -> str {
+    match value { .Some(v) => json(v), .None => "null" }
+}
+
+/// What `path` leads to from `v`, one name to a step.
+fn at(v: std.json.Value, path: [str]) -> Option<std.json.Value> {
+    let here = v.clone()
+    for name in path {
+        let .Some(next) = here.get_view(name) else { return .None }
+        here = next.to_owned()
+    }
+    .Some(here)
+}
+
+fn text_at(v: std.json.Value, path: [str]) -> Option<str> {
+    match at(v, path) { .Some(found) => found.as_str(), .None => .None }
+}
+
+/// Writes `message` as one line. A raw line break is never part of a JSON string, so those in
+/// `message` are layout and are dropped.
+fn send(message: str) needs { std.sys.Stdio } fails { std.sys.IoError } {
+    let line = message.replace("\n", "")
+    line.push("\n")
+    std.sys.Stdio.write_out(line)?
+}
+
+fn respond(id: std.json.Value, result: str) needs { std.sys.Stdio } fails { std.sys.IoError } {
+    send("""
+        {"jsonrpc":"2.0","id":${json(id)},"result":$result}
+        """)?
+}
+
+fn refuse(id: std.json.Value, code: i64, message: str) needs { std.sys.Stdio } fails { std.sys.IoError } {
+    send("""
+        {"jsonrpc":"2.0","id":${json(id)},"error":{"code":$code,"message":${quote(message)}}}
+        """)?
+}
+
+/// Sends the session update `update`, a JSON object.
+fn notify(session: str, update: str) needs { std.sys.Stdio } fails { std.sys.IoError } {
+    send("""
+        {"jsonrpc":"2.0","method":"session/update","params":{"sessionId":${quote(session)},"update":$update}}
+        """)?
+}
+
+fn say(session: str, text: str) needs { std.sys.Stdio } fails { std.sys.IoError } {
+    notify(session, """
+        {"sessionUpdate":"agent_message_chunk","content":{"type":"text","text":${quote(text)}}}
+        """)?
+}
+
+fn end_turn(id: std.json.Value, reason: str = "end_turn") needs { std.sys.Stdio } fails { std.sys.IoError } {
+    respond(id, """
+        {"stopReason":${quote(reason)}}
+        """)?
+}
+
+/// Announces the tool call `call`. `input` is JSON, or empty for none.
+fn start_tool(session: str, call: str, title: str, kind: str, status: str = "in_progress", input: str = "") needs { std.sys.Stdio } fails { std.sys.IoError } {
+    let more = if input == "" { "" } else { ",\"rawInput\":$input" }
+    notify(session, """
+        {"sessionUpdate":"tool_call","toolCallId":${quote(call)},"title":${quote(title)},"kind":${quote(kind)},"status":${quote(status)}$more}
+        """)?
+}
+
+/// Reports how the tool call `call` went. `output` is JSON.
+fn end_tool(session: str, call: str, status: str, output: str) needs { std.sys.Stdio } fails { std.sys.IoError } {
+    notify(session, """
+        {"sessionUpdate":"tool_call_update","toolCallId":${quote(call)},"status":${quote(status)},"rawOutput":$output}
+        """)?
+}
