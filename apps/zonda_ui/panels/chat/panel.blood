@@ -132,6 +132,12 @@ pub enum Msg {
     ToggleModePickerAt(ui.Rect)
     ToggleAttachPopover
     ToggleAttachPopoverAt(ui.Rect)
+    /// Sent by the command bar: asks this without touching what is being written.
+    AskFor(str)
+    /// Puts this into the message box, after what is there.
+    WriteDraft(str)
+    ToggleSkills
+    ToggleSkillsAt(ui.Rect)
     CloseComposerOverlays
     AttachSearchChanged(str)
     BrowseAttachFiles
@@ -143,11 +149,7 @@ pub enum Msg {
 }
 
 priv fn chat_body_width<M>(mut v: ui.View<M>, desk: zonda_ui.Desk) -> f32 {
-    let widths = zonda_ui.pane_widths(mut v, desk)
-    let pane_w = match desk.layout.mode() {
-        .ChatFirst => widths.center,
-        .EditorFirst => widths.right,
-    }
+    let pane_w = zonda_ui.pane_widths(mut v, desk).right
     std.num.max<f32>(160.0, pane_w - 32.0)
 }
 
@@ -167,8 +169,8 @@ priv fn chat_body_memo_rev(s: State, desk: zonda_ui.Desk, avail_w: f32, view_h: 
     }
     let cmp_active: u64 = if desk.over_canvas == .Some(.Compare) { 1u64 } else { 0u64 }
     h = (h ^ cmp_active) * 0x1000_0000_01B3u64
-    let mode_tag: u64 = match desk.layout.mode() { .ChatFirst => 1u64, .EditorFirst => 2u64 }
-    h = (h ^ mode_tag) * 0x1000_0000_01B3u64
+    let look_tag: u64 = match desk.theme.look { .Dark => 1u64, .Light => 2u64 }
+    h = (h ^ look_tag) * 0x1000_0000_01B3u64
     let w_bucket = std.f32.round(avail_w * 4.0).to_u64()
     h = (h ^ w_bucket) * 0x1000_0000_01B3u64
     let h_bucket = std.f32.round(std.num.max<f32>(0.0, view_h) * 4.0).to_u64()
@@ -214,6 +216,14 @@ pub fn view_overlay(mut v: ui.View<Msg>, s: State, desk: zonda_ui.Desk) {
 pub fn has_open_popover(s: State) -> bool {
     s.composer_ui.has_open_popover()
 }
+
+/// The skills lie open over the message box. The frame draws them, for they are another panel's.
+/// Returns the button they hang from, when that is known.
+pub fn State.skills_open(s: State) -> bool { s.composer_ui.open_overlay == .Skills }
+
+pub fn State.skills_anchor(s: State) -> Option<ui.Rect> { if s.skills_open() { s.composer_ui.overlay_anchor } else { .None } }
+
+pub fn State.open_skills(mut s: State) { if !s.skills_open() { toggle_overlay_at(mut s, .Skills, .None) } }
 
 /// Below the pane's header, over every tab, while an agent waits for a permission. U10.
 pub fn view_banner(mut v: ui.View<Msg>, s: State, desk: zonda_ui.Desk) {
@@ -646,6 +656,24 @@ priv fn choose_category_option(
     send_chat_config_update(mut s, desk, mut out, .Some(option_id), .Some(value.clone()), .None)
 }
 
+/// Sends `text` as a message of its own; the draft and its attachments stay. What can't be sent now is
+/// added to the draft, so that it isn't lost.
+priv fn ask_for(mut s: State, text: str, desk: zonda_ui.Desk, mut out: zonda_ui.Out) {
+    if pane_is_turn_running(s.pane) || s.submit_pending || desk.mirror is .None || !s.pane.can_submit_prompt(text) {
+        write_draft(mut s, text)
+        return
+    }
+    let draft = std.mem.replace(mut s.composer_input, text.clone())
+    let staged = std.mem.replace(mut s.pane.staged_attachments_val, [])
+    submit_composer(mut s, desk, mut out)
+    s.composer_input = draft
+    s.pane.staged_attachments_val = move staged
+}
+
+priv fn write_draft(mut s: State, text: str) {
+    s.composer_input = if zonda.doc.is_blank(s.composer_input) { text.clone() } else { "${s.composer_input} $text" }
+}
+
 priv fn submit_composer(mut s: State, desk: zonda_ui.Desk, mut out: zonda_ui.Out) {
     if pane_is_turn_running(s.pane) || s.submit_pending { return }
     let .Some(dir) = desk.project_dir() else { return }
@@ -940,6 +968,10 @@ pub fn on(mut s: State, msg: Msg, desk: zonda_ui.Desk, mut out: zonda_ui.Out, mu
         .ToggleModePickerAt(rect) => toggle_overlay_at(mut s, .ModePicker, .Some(rect))
         .ToggleAttachPopover => toggle_overlay_at(mut s, .AttachPopover, .None)
         .ToggleAttachPopoverAt(rect) => toggle_overlay_at(mut s, .AttachPopover, .Some(rect))
+        .AskFor(text) => ask_for(mut s, text, desk, mut out)
+        .WriteDraft(text) => write_draft(mut s, text)
+        .ToggleSkills => toggle_overlay_at(mut s, .Skills, .None)
+        .ToggleSkillsAt(rect) => toggle_overlay_at(mut s, .Skills, .Some(rect))
         .CloseComposerOverlays => s.composer_ui.close_all()
         .AttachSearchChanged(txt) => s.composer_ui.attach_search = txt.clone()
         .BrowseAttachFiles => {

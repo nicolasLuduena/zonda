@@ -14,8 +14,6 @@ priv const HEADLESS_ACTION_NS: u64 = 30_000_000_000
 priv const HEADLESS_START_NS: u64 = 5_000_000_000
 
 pub enum Msg {
-    ToggleSwitcher
-    SetMode(zonda.layout.WorkspaceMode)
     SetLocale(str)
     SetLook(kit.Look)
     /// Opens it, or closes it when it is open.
@@ -23,7 +21,11 @@ pub enum Msg {
     Show(Overlay)
     ToggleMask
     Escape
-    Section(zonda.layout.ResourceSection)
+    /// Opens the command bar in this scope, or closes it when it is there already.
+    Bar(zonda_ui.panels.palette.Scope)
+    LeftTab(zonda.layout.LeftTab)
+    /// Shows or collapses the left pane of a window this wide.
+    LeftPane { open: bool, window_w: f32 }
     Tab(zonda.layout.ChatPaneTab)
     /// `window_w` is the width that the panes had to share in the frame that sent this.
     Splitter { handle: zonda.layout.SplitterHandle, event: kit.SplitterEvent, window_w: f32 }
@@ -54,6 +56,10 @@ pub struct Shell {
     /// The splitter that is being dragged, and how wide its pane was at the start.
     dragging: Option<(zonda.layout.SplitterHandle, f32)> = .None
     tip: Tip = Tip {}
+    /// The tab to go back to when what was picked on the canvas is let go.
+    priv tab_back: Option<zonda.layout.ChatPaneTab> = .None
+    /// This message chose a tab itself.
+    priv tab_chosen: bool = false
     /// The look that the window itself was told of.
     priv dressed: Option<kit.Look> = .None
     priv out: Out
@@ -66,7 +72,7 @@ pub struct Shell {
 }
 
 pub fn Shell.new(launch: LaunchConfig, headless: bool) -> Shell fails { zonda.i18n.Error } {
-    let s = Shell { desk: Desk.new(launch, headless)?, panels: Panels { projects: zonda_ui.panels.projects.State.new(launch) }, out: Out.new() }
+    let s = Shell { desk: Desk.new(launch, headless)?, out: Out.new() }
     if launch.locale is .Some(tag) { s.set_locale(tag) }
     if launch.dev_mode {
         let dir = launch.trace_dir ?? ""
@@ -83,10 +89,10 @@ impl ui.App<Msg> for Shell {
     fn on(mut s: Self, msg: Msg, mut cmds: ui.Cmds<Msg>) {
         if s.dev.enabled { s.record_msg(msg) }
         let was_palette = s.desk.overlay == .Some(.Palette)
+        let pick = s.picked()
+        s.tab_chosen = false
         s.tip.dismiss()
         match msg {
-            .ToggleSwitcher => s.desk.switcher_open = !s.desk.switcher_open
-            .SetMode(mode) => s.desk.layout.set_mode(mode)
             .SetLocale(tag) => s.set_locale(tag)
             .SetLook(look) => s.desk.theme = kit.theme_of(look)
             .Toggle(one) => s.toggle(one)
@@ -99,14 +105,10 @@ impl ui.App<Msg> for Shell {
                 }
             }
             .Escape => s.escape()
-            .Section(section) => s.desk.layout.selection.active_resource_section = section
-            .Tab(tab) => {
-                if s.desk.layout.selection.active_chat_tab != tab {
-                    s.desk.layout.selection.active_chat_tab = tab
-                    s.desk.typing = false
-                    s.tell(.Some(.Chat), .SelectionChanged)
-                }
-            }
+            .Bar(scope) => s.open_bar(scope)
+            .LeftTab(tab) => { s.desk.layout.selection.left_tab = tab; s.desk.typing = false }
+            .LeftPane { open, window_w } => { s.desk.layout.set_viewport_width(window_w); s.desk.layout.set_left_open(open); s.desk.typing = false }
+            .Tab(tab) => s.choose_tab(tab)
             .Splitter { handle, event, window_w } => s.on_splitter(handle, event, window_w)
             .ResetSplitters => { s.dragging = .None; s.desk.layout.reset_widths() }
             .Undo => s.edit_history("edit.undo", .Undo)
@@ -126,8 +128,10 @@ impl ui.App<Msg> for Shell {
             .DevCollapseHud => s.dev.hud_collapsed = !s.dev.hud_collapsed
         }
         s.settle()
+        s.follow_pick(pick)
         let is_palette = s.desk.overlay == .Some(.Palette)
         if !was_palette && is_palette {
+            s.panels.palette.set_extra_items("messages", zonda_ui.panels.palette.message_items(s.panels.chat, s.desk))
             s.out.speak_for(.Palette)
             zonda_ui.panels.palette.on_open(mut s.panels.palette, s.desk, mut s.out, mut cmds)
             s.settle()
@@ -135,6 +139,75 @@ impl ui.App<Msg> for Shell {
             zonda_ui.panels.palette.on_close(mut s.panels.palette, mut cmds)
         }
     }
+}
+
+/// The clip or the layer that is picked in what the canvas shows.
+fn Shell.picked(s: Shell) -> Option<str> {
+    if s.desk.selected_timeline_clip is .Some(c) && s.desk.active_composition_id() is .Some(id) && s.desk.is_timed(id) { return .Some("${c.track_id}/${c.clip_id}") }
+    s.desk.layout.selection.selected_layer_id.clone()
+}
+
+/// Picking a layer or a clip shows Edit, and letting it go shows the tab from before, unless a tab was
+/// chosen by hand meanwhile.
+fn Shell.follow_pick(mut s: Shell, before: Option<str>) {
+    if s.tab_chosen { s.tab_back = .None; return }
+    let now = s.picked()
+    if now == before { return }
+    let tab = s.desk.layout.selection.active_chat_tab
+    if now is .Some(_) {
+        if tab != .Inspector { s.tab_back = .Some(tab); s.show_tab(.Inspector) }
+    } else if s.tab_back is .Some(back) {
+        s.tab_back = .None
+        if tab == .Inspector { s.show_tab(back) }
+    }
+    s.settle()
+}
+
+priv fn Shell.show_tab(mut s: Shell, tab: zonda.layout.ChatPaneTab) {
+    if s.desk.layout.selection.active_chat_tab == tab { return }
+    s.desk.layout.selection.active_chat_tab = tab
+    s.desk.typing = false
+    s.tell(.Some(.Chat), .SelectionChanged)
+}
+
+priv fn Shell.choose_tab(mut s: Shell, tab: zonda.layout.ChatPaneTab) {
+    s.tab_chosen = true
+    s.show_tab(tab)
+}
+
+/// Where each panel is that a command can bring up.
+fn Shell.show_section(mut s: Shell, section: zonda.layout.ResourceSection) {
+    match section {
+        .Deliverables | .Layers => s.show_left(.Project)
+        .Media => s.show_left(.Media)
+        .BrandPresets => {
+            s.let_go()
+            s.choose_tab(.Inspector)
+        }
+        .Skills => {
+            s.choose_tab(.Chat)
+            s.panels.chat.open_skills()
+        }
+    }
+}
+
+priv fn Shell.show_left(mut s: Shell, tab: zonda.layout.LeftTab) {
+    s.desk.layout.set_left_open(true)
+    s.desk.layout.selection.left_tab = tab
+}
+
+/// Nothing is picked any more.
+priv fn Shell.let_go(mut s: Shell) {
+    s.do_ask(.Canvas, .SelectLayer(.None))
+    s.panels.canvas.manipulation.selected_layer_id = .None
+    s.panels.timeline.selected_clip = .None
+    s.desk.selected_timeline_clip = .None
+}
+
+/// What doesn't run in time has no transcript.
+priv fn Shell.leave_transcript(mut s: Shell) {
+    if s.desk.layout.selection.active_chat_tab != .Transcript { return }
+    if s.desk.active_composition_id() is .Some(id) && !s.desk.is_timed(id) { s.show_tab(.Chat) }
 }
 
 /// With a tag that nobody can read the language stays as it is.
@@ -162,6 +235,13 @@ priv fn Shell.toggle(mut s: Shell, one: Overlay) {
     s.show(one)
 }
 
+/// The command bar with the versions, the projects or the messages in it.
+priv fn Shell.open_bar(mut s: Shell, scope: zonda_ui.panels.palette.Scope) {
+    if s.desk.overlay == .Some(.Palette) && s.panels.palette.scope() == .Some(scope) { s.set_overlay(.None); return }
+    s.panels.palette.enter(scope, s.desk)
+    s.show(.Palette)
+}
+
 /// Closes the topmost thing that Escape closes.
 fn Shell.escape(mut s: Shell) {
     if s.desk.overlay is .Some(_) { s.set_overlay(.None) }
@@ -174,6 +254,7 @@ fn Shell.escape(mut s: Shell) {
 fn Shell.cover(mut s: Shell, now: Option<OverCanvas>) {
     if s.desk.over_canvas == .Some(.Mask) && now != .Some(.Mask) {
         s.panels.mask.cancel_overlay()
+        s.desk.typing = false
     }
     if now == .Some(.Compare) {
         // It compares one moment, so the film stands still there.
@@ -225,9 +306,9 @@ fn Shell.reconcile_inpaint_mask_overlay(mut s: Shell) {
     }
 }
 
-/// Undo and Redo from the keyboard: not under an open drawer, and only when the daemon offers them.
+/// Undo and Redo: not under an open drawer, and only when the daemon offers them.
 fn Shell.edit_history(mut s: Shell, command: str, move ask: Ask) {
-    if !s.desk.has_blocking_modal() && s.desk.is_command_enabled(command) { s.push_errand(.Projects, move ask) }
+    if !s.desk.has_open_drawer() && s.desk.is_command_enabled(command) { s.push_errand(.Projects, move ask) }
 }
 
 fn Shell.on_splitter(mut s: Shell, handle: zonda.layout.SplitterHandle, event: kit.SplitterEvent, window_w: f32) {
@@ -286,18 +367,13 @@ fn Shell.do_ask(mut s: Shell, from: PanelId, move ask: Ask) {
         .PlayheadAt { ticks, settled } => s.tell(.Some(.Compare), .PlayheadAt { ticks, settled })
         .Typing(yes) => s.desk.typing = yes
         .Close => s.escape()
-        .ShowTab(tab) => {
-            if s.desk.layout.selection.active_chat_tab != tab {
-                s.desk.layout.selection.active_chat_tab = tab
-                s.desk.typing = false
-                s.tell(.Some(.Chat), .SelectionChanged)
-            }
-        }
-        .ShowSection(section) => s.desk.layout.selection.active_resource_section = section
+        .ShowTab(tab) => s.choose_tab(tab)
+        .ShowSection(section) => s.show_section(section)
         .SelectDeliverable(id) => {
             if s.desk.layout.selection.selected_deliverable_id != id {
                 s.desk.layout.selection.selected_deliverable_id = id.clone()
                 s.tell(.None, .SelectionChanged)
+                s.leave_transcript()
                 s.reconcile_inpaint_mask_overlay()
             }
         }
@@ -306,6 +382,7 @@ fn Shell.do_ask(mut s: Shell, from: PanelId, move ask: Ask) {
                 s.desk.composition_id = id.clone()
                 s.desk.page_id = page_id.clone()
                 s.tell(.None, .SelectionChanged)
+                s.leave_transcript()
                 s.reconcile_inpaint_mask_overlay()
             }
         }
@@ -315,8 +392,9 @@ fn Shell.do_ask(mut s: Shell, from: PanelId, move ask: Ask) {
             }
             s.desk.layout.selection.selected_layer_id = id.clone()
         }
+        .LetGo => s.let_go()
+        .OpenBar(scope) => { s.panels.palette.enter(scope, s.desk); s.show(.Palette) }
         .SelectTimelineClip { track_id, clip_id } => s.panels.timeline.select_timeline_clip_from_tree(s.desk, track_id, clip_id)
-        .SetMode(mode) => s.desk.layout.set_mode(mode)
         .SetLocale(tag) => s.set_locale(tag)
         .SetLook(look) => s.desk.theme = kit.theme_of(look)
         .Say(text) => s.desk.notice = if text == "" { .None } else { .Some(Notice { text: text.clone() }) }
@@ -638,6 +716,7 @@ priv fn Shell.opened(mut s: Shell, move picture: Picture) {
     s.desk.composition_id = .None
     s.desk.page_id = .None
     s.desk.over_canvas = .None
+    s.tab_back = .None
     s.panels.mask.cancel_overlay()
     s.tell(.None, .ProjectChanged)
 }
@@ -752,15 +831,15 @@ priv fn shell_msg_panel(msg: Msg) -> str {
 
 priv fn shell_msg_name(msg: Msg) -> str {
     match msg {
-        .ToggleSwitcher => "ToggleSwitcher"
-        .SetMode(_) => "SetMode"
         .SetLocale(_) => "SetLocale"
         .SetLook(_) => "SetLook"
         .Toggle(_) => "Toggle"
         .Show(_) => "Show"
         .ToggleMask => "ToggleMask"
         .Escape => "Escape"
-        .Section(_) => "Section"
+        .Bar(_) => "Bar"
+        .LeftTab(_) => "LeftTab"
+        .LeftPane { .. } => "LeftPane"
         .Tab(_) => "Tab"
         .Splitter { .. } => "Splitter"
         .ResetSplitters => "ResetSplitters"
@@ -784,7 +863,7 @@ priv fn shell_msg_input_action(msg: Msg) -> str {
             .Cancel => "drag-cancel"
             .Step { .. } => "drag-step"
         }
-        .ToggleSwitcher | .ResetSplitters | .DismissNotice | .Panel(_) => "pointer"
+        .Bar(_) | .LeftTab(_) | .ResetSplitters | .DismissNotice | .Panel(_) => "pointer"
         _ => "key"
     }
 }
@@ -815,8 +894,9 @@ priv fn ask_variant(ask: Ask) -> str {
         .SelectDeliverable(_) => "SelectDeliverable"
         .SelectComposition { .. } => "SelectComposition"
         .SelectLayer(_) => "SelectLayer"
+        .LetGo => "LetGo"
+        .OpenBar(_) => "OpenBar"
         .SelectTimelineClip { .. } => "SelectTimelineClip"
-        .SetMode(_) => "SetMode"
         .SetLocale(_) => "SetLocale"
         .SetLook(_) => "SetLook"
         .Say(_) => "Say"
