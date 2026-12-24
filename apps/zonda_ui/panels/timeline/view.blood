@@ -7,6 +7,8 @@ pub const TIMELINE_LANE_GAP: f32 = 8.0
 pub const PLAYHEAD_NEEDLE_W: f32 = 9.0
 priv const LANE_PLAYHEAD_W: f32 = 2.0
 priv const RULER_H: f32 = 22.0
+/// Right of its mark, and clear of the playhead when that is at the start.
+priv const RULER_LABEL_IN: f32 = 12.0
 priv const CLIP_ROW_H: f32 = 26.0
 priv const OVERVIEW_H: f32 = 10.0
 priv const EMPTY_LANE_H: f32 = 20.0
@@ -15,7 +17,7 @@ priv const DOCK_PAD_X: f32 = 28.0
 priv const LEAST_CLIP_W: f32 = 4.0
 /// Neighbours narrower than this are drawn as one block, captions already where no word fits.
 priv const CROWDED_W: f32 = 8.0
-priv const CROWDED_CAPTION_W: f32 = 24.0
+priv const CROWDED_CAPTION_W: f32 = 40.0
 
 priv fn lane_h(kind: TimelineLaneKind, empty: bool) -> f32 {
     if empty { return EMPTY_LANE_H }
@@ -89,7 +91,16 @@ pub fn view(mut v: ui.View<Msg>, s: State, desk: zonda_ui.Desk, keys: bool = tru
     }
     // Not on the container inside: `ui` lets nobody else have the input of one that scrolls.
     zoom_with_wheel(mut v, false)
-    if !look.part.is_whole(look.duration) { view_overview(mut v, desk, look) }
+}
+
+/// At the foot of the pane, over its padding, so that the lanes have the same room however close one looks.
+pub fn view_foot(mut v: ui.View<Msg>, s: State, desk: zonda_ui.Desk) {
+
+    let .Some(film) = zonda_ui.panels.player.shown_film(desk) else { return }
+    let part = s.part(film.duration)
+    if part.is_whole(film.duration) { return }
+    let rail_w = std.num.max(zonda_ui.pane_widths(mut v, desk).center - DOCK_PAD_X - TIMELINE_LABEL_W - TIMELINE_LANE_GAP, 120.0)
+    v.col("foot", ui.Box { w: .Fill, h: .Fill, justify: .End, style: v.style(ui.Style { pad: ui.Insets.xy(DOCK_PAD_X * 0.5, 0.0) }) }) { mut v => view_overview(mut v, desk, Look { part, duration: film.duration, rail_w }) }
 }
 
 /// None of these needs Ctrl, so none may work while somebody types.
@@ -273,8 +284,8 @@ priv fn view_ruler_row(mut v: ui.View<Msg>, desk: zonda_ui.Desk, look: Look, lin
                 let _ = v.paint_rect(ui.PaintRect { at: ui.Rect.new(std.num.min(x, look.rail_w - 1.0), RULER_H - high, 1.0, high), fill: t.border_strong, radius: 0.0 })
                 if m.label == "" { continue }
                 let w = std.f32.ceil(v.measure_text(m.label, font)) + 2.0
-                if x + 4.0 + w > look.rail_w { continue }
-                let _ = v.paint_text(m.label, ui.PaintText { at: ui.Rect.new(x + 4.0, 3.0, w, 14.0), color: t.text_muted, font })
+                if x + RULER_LABEL_IN + w > look.rail_w { continue }
+                let _ = v.paint_text(m.label, ui.PaintText { at: ui.Rect.new(x + RULER_LABEL_IN, 3.0, w, 14.0), color: t.text_muted, font })
             }
             playhead_box(mut v, desk, "video-playhead-fill", 0, line)
             playhead_box(mut v, desk, "video-playhead-needle", 1, line)
@@ -416,7 +427,7 @@ priv fn view_clips(mut v: ui.View<Msg>, s: State, desk: zonda_ui.Desk, lane: Tim
     let least = if lane.lane_kind is .Captions { CROWDED_CAPTION_W } else { CROWDED_W }
     let per_pt = look.part.span.to_f64() / look.rail_w.to_f64()
     let wide = (least.to_f64() * per_pt).to_i64()
-    let near = (6.0 * per_pt).to_i64()
+    let near = (if lane.lane_kind is .Captions { 12.0 } else { 6.0 } * per_pt).to_i64()
     let i: u64 = 0
     let last: Option<u64> = .None
     while i < lane.clips.len() {
@@ -538,14 +549,18 @@ priv fn view_strip(mut v: ui.View<Msg>, clip: TimelineClipView, image: ui.ImageI
     v.row("pictures", ui.Box { w: .Fill, h: .Fill }) { mut v =>
         v.decorative()
         let i: u64 = 0
-        while i < shown {
+        let used: f32 = 0.0
+        while i < shown && used < w {
             let which = picture_at(first + i, count, tiles)
             // Neighbours in the image stay together.
             let next = i + 1
             while next < shown && picture_at(first + next, count, tiles) == which + next - i { next += 1 }
             // The one that begins left of the edge shows what is right of it.
             let skip = if i == 0 { off } else { 0.0f32 }
-            view_piece(mut v, if i == 0 { key.clone() } else { "piece-$i" }, image, h * aspect, h, which.to_f32() * tile_w + skip, (next - i).to_f32() * tile_w - skip)
+            // The last one ends with the clip.
+            let piece_w = std.num.min((next - i).to_f32() * tile_w - skip, w - used)
+            view_piece(mut v, if i == 0 { key.clone() } else { "$key-$i" }, image, h * aspect, h, which.to_f32() * tile_w + skip, piece_w)
+            used += piece_w
             i = next
         }
     }
@@ -566,12 +581,19 @@ priv fn view_piece(mut v: ui.View<Msg>, key: str, image: ui.ImageId, image_w: f3
         probe.name(mut v, key)
         v.decorative()
         // What is wider than its row and stands at the end of it sticks out at the start.
-        v.row("rest", ui.Box { w: .Fixed { pt: std.num.max(image_w - skip, 0.0) }, h: .Fill, justify: .End }) { mut v => v.image("image", ui.Size { w: image_w, h }, image) }
+        v.row("rest", ui.Box { w: .Fixed { pt: std.num.max(image_w - skip, 0.0) }, h: .Fill, justify: .End, style: v.style(ui.Style { clip_children: true }) }) { mut v => v.image("image", ui.Size { w: image_w, h }, image) }
     }
 }
 
 priv fn view_clip_name(mut v: ui.View<Msg>, clip: TimelineClipView, desk: zonda_ui.Desk, w: f32) {
     let t = desk.theme
+    if clip.lane_kind is .Captions {
+        // Nothing is behind these words but the tint.
+        v.row("words", ui.Box { w: .Fill, h: .Fill, align: .Center, style: v.style(ui.Style { pad: ui.Insets.xy(5.0, 0.0) }) }) { mut v =>
+            zonda_ui.line(mut v, "name", clip.name, kit.sans(11.0, ui.FACE_MEDIUM), t.text_primary, std.num.max(w - 12.0, 10.0))
+        }
+        return
+    }
     v.row("timeline-clip-label-row-${clip.clip_id}", ui.Box { w: .Fill, h: .Fill, align: if clip.lane_kind is .Video { .Start } else { .Center }, style: v.style(ui.Style { pad: ui.Insets.xy(if w >= 60.0 { 9.0 } else { 5.0 }, 3.0) }) }) { mut v =>
         probe.name(mut v, "timeline-clip-label-row-${clip.clip_id}")
         v.row("timeline-clip-scrim-${clip.clip_id}", ui.Box { w: .Hug, h: .Hug, style: v.style(ui.Style { bg: .Some(t.bg_surface), radius: 4.0, pad: ui.Insets.xy(4.0, 1.0) }) }) { mut v =>
