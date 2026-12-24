@@ -16,6 +16,39 @@ pub const STARTUP_DETAIL_MAX_CHARS: u64 = 400
 /// Maximum buffered streaming items per active turn (matching Rust's `mpsc::channel(256)`).
 pub const MAX_QUEUED_ITEMS: u64 = 256
 
+/// How many bytes of streaming items are buffered before further ones are dropped. That is four
+/// times what a chat file can hold; images take no room, as their data is not kept.
+pub const MAX_QUEUED_BYTES: u64 = 16 * 1024 * 1024
+
+/// About how much memory one JSON value takes besides its text.
+const JSON_VALUE_BYTES: u64 = 64
+
+/// About how much memory `event` takes while it is buffered.
+pub fn queued_event_bytes(event: AgentEvent) -> u64 {
+    match event {
+        .MessageChunk { text } | .ThoughtChunk { text } => text.len(),
+        .ToolCall(step) => step.tool_call_id.len() + step.title.len() + (step.kind ?? "").len() + json_bytes(step.raw_input),
+        .ToolCallUpdate(update) => update.tool_call_id.len() + (update.title ?? "").len() + json_bytes(update.raw_output),
+        .ConfigOptionsUpdated { .. } | .CurrentModeUpdated { .. } => event.encode_json().len(),
+        .TurnCompleted { .. } | .TurnFailed { .. } => 0,
+    }
+}
+
+priv fn json_bytes(value: Option<std.json.Value>) -> u64 {
+    match value { .Some(v) => json_value_bytes(v), .None => 0 }
+}
+
+priv fn json_value_bytes(value: std.json.Value) -> u64 {
+    let bytes = JSON_VALUE_BYTES
+    match value {
+        .Str { value: text } => bytes += text.len(),
+        .List { items } => for i in 0..items.len() { bytes += json_value_bytes(items[i]) },
+        .Object { keys, values } => for i in 0..keys.len() { bytes += keys[i].len() + json_value_bytes(values[i]) },
+        _ => (),
+    }
+    bytes
+}
+
 /// Line and wall-clock bounds for non-blocking idle stdout draining in `ensure_alive_idle` so
 /// a flooding agent cannot wedge `start_prompt`, `cancel`, or `set_config_option`.
 pub const IDLE_DRAIN_MAX_LINES: u64 = 64
