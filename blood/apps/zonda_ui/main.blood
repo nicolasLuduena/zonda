@@ -32,8 +32,9 @@ priv fn help() -> u8 needs { std.sys.Stdio } {
 }
 
 /// What the command line says about the project and the daemon. `.None`: it said why not.
-fn asked(plan: probe.Plan) -> Option<(LaunchConfig, zonda.client.DaemonPaths)> needs { std.sys.Env, std.sys.Stdio } {
-    let launch = LaunchConfig.parse(plan.rest)
+fn asked(plan: probe.Plan) -> Option<(LaunchConfig, zonda.client.DaemonPaths)> needs { std.sys.Env, std.sys.Stdio, std.sys.Clock, std.sys.Process } {
+    let parsed = LaunchConfig.parse(plan.rest)
+    let launch = zonda_ui.dev.resolve_launch(move parsed)
     let paths = try { zonda.client.DaemonPaths.resolve(launch.runtime_dir, launch.config_dir, launch.projects_dir)? } catch {
         err => { std.sys.Stdio.eprintln(err.message()); return .None }
     }
@@ -46,8 +47,12 @@ fn run_playing(plan: probe.Plan, launch: LaunchConfig, paths: zonda.client.Daemo
         ui.WindowHost, ui.LinuxDesktop, std.sys.Env, std.sys.Fs, std.sys.Stdio, std.sys.Clock, std.os.Libc, std.sys.Process, std.sys.Net, std.sys.Poll, std.sys.Random, std.tasks.Tasks
         player.Media, ui.LinuxGpu, render.Wgpu, render.Memory, render.WgpuCallbacks, text.TextFfi, std.Unsafe
     } {
-    beside_daemon(plan.headless, launch, paths) { mut app, orders, news =>
-        show(plan, mut app) { mut app, mut sh => if app.desk.headless { app.pump(orders, news, mut sh) } else { app.pump_host(orders, news, mut sh) } }
+    beside_daemon(plan.headless, launch, paths) { mut app, orders, news, dev_active =>
+        show(plan, mut app) { mut app, mut sh =>
+            let changed = if app.desk.headless { app.pump(orders, news, mut sh) } else { app.pump_host(orders, news, mut sh) }
+            zonda_ui.dev.set_active(dev_active, app.dev.enabled)
+            changed
+        }
     }
 }
 
@@ -57,7 +62,7 @@ fn run_with_strips(plan: probe.Plan, launch: LaunchConfig, paths: zonda.client.D
         ui.WindowHost, ui.LinuxDesktop, std.sys.Env, std.sys.Fs, std.sys.Stdio, std.sys.Clock, std.os.Libc, std.sys.Process, std.sys.Net, std.sys.Poll, std.sys.Random, std.tasks.Tasks
         player.Media, ui.LinuxGpu, render.Wgpu, render.Memory, render.WgpuCallbacks, text.TextFfi, std.Unsafe, frames.FramesFfi, mix.MixFfi
     } {
-    beside_daemon(plan.headless, launch, paths) { mut app, orders, news =>
+    beside_daemon(plan.headless, launch, paths) { mut app, orders, news, dev_active =>
         let strip_jobs = std.sync.Channel.new<zonda_ui.panels.timeline.TimelineCacheJob>(0)
         defer { std.sync.Channel.release(move strip_jobs) }
         let strip_results = std.sync.Channel.new<zonda_ui.panels.timeline.TimelineCacheResult>(0)
@@ -65,7 +70,9 @@ fn run_with_strips(plan: probe.Plan, launch: LaunchConfig, paths: zonda.client.D
         scope {
             let strips = fork { zonda_ui.panels.timeline.cache_worker_work(strip_jobs, strip_results) }
             let status = show(plan, mut app) { mut app, mut sh =>
-                if app.desk.headless { app.pump_with_timeline_cache(orders, news, strip_jobs, strip_results, mut sh) } else { app.pump_host_with_timeline_cache(orders, news, strip_jobs, strip_results, mut sh) }
+                let changed = if app.desk.headless { app.pump_with_timeline_cache(orders, news, strip_jobs, strip_results, mut sh) } else { app.pump_host_with_timeline_cache(orders, news, strip_jobs, strip_results, mut sh) }
+                zonda_ui.dev.set_active(dev_active, app.dev.enabled)
+                changed
             }
             // Nothing that still waits is made any more.
             app.panels.timeline.stop_strip_cache_worker()
@@ -80,20 +87,39 @@ fn look_of(app: Shell) -> probe.Look { probe.Look { title: app.desk.say("app-win
 
 /// Makes the app and runs `drive` with the daemon's side next to it, then ends both.
 @inline
-fn beside_daemon(headless: bool, launch: LaunchConfig, paths: zonda.client.DaemonPaths, drive: |mut Shell, std.sync.Channel<Request>, std.sync.Channel<News>| -> u8) -> u8
+fn beside_daemon(headless: bool, launch: LaunchConfig, paths: zonda.client.DaemonPaths, drive: |mut Shell, std.sync.Channel<Request>, std.sync.Channel<News>, std.sync.Shared<std.sync.Atomic<u8>>| -> u8) -> u8
     needs { std.sys.Env, std.sys.Fs, std.sys.Stdio, std.sys.Clock, std.os.Libc, std.sys.Process, std.sys.Net, std.sys.Poll, std.sys.Random, std.tasks.Tasks } {
     let app = try { Shell.new(launch, headless)? } catch { err => { std.sys.Stdio.eprintln("the messages can't be read: ${err.message()}"); return 1u8 } }
     app.desk.config_dir = .Some(paths.config_dir.clone())
+    app.dev.add_secrets(zonda_ui.dev.collect_known_secrets(paths.runtime_dir, paths.config_dir))
+    if launch.dev_mode { app.dev.trace.prepare() }
     let orders = std.sync.Channel.new<Request>(0)
     defer { std.sync.Channel.release(move orders) }
     let news = std.sync.Channel.new<News>(0)
     defer { std.sync.Channel.release(move news) }
+    let dev_active = std.sync.Shared.new_atomic<u8>(if launch.dev_mode { 1u8 } else { 0u8 })
+    defer { std.sync.Shared.release_atomic<u8>(move dev_active) }
+    let dev_stop = std.sync.Shared.new_atomic<u8>(0u8)
+    defer { std.sync.Shared.release_atomic<u8>(move dev_stop) }
     scope {
-        let side = fork { work(orders, news, paths, launch) }
-        let status = drive(mut app, orders, news)
+        let dev_worker = fork {
+            let active = dev_active.share()
+            defer { std.sync.Shared.release_atomic<u8>(move active) }
+            let stop = dev_stop.share()
+            defer { std.sync.Shared.release_atomic<u8>(move stop) }
+            zonda_ui.dev.metrics_worker(paths.runtime_dir.clone(), launch.trace_dir ?? "", active, stop)
+        }
+        let side = fork {
+            let active = dev_active.share()
+            work(orders, news, paths, launch, .Some(move active))
+        }
+        let status = drive(mut app, orders, news, dev_active)
         // Keystrokes in the last batch are never lost (L2).
+        app.dev.trace.flush()
         app.panels.copy_docs.close_journal(app.desk)
         std.sync.Channel.close(orders)
+        zonda_ui.dev.request_stop(dev_stop)
+        std.tasks.Task.join_ok(move dev_worker)
         std.tasks.Task.join_ok(move side)
         status
     }
@@ -114,6 +140,7 @@ priv fn show(plan: probe.Plan, mut app: Shell, pump: |mut Shell, mut ui.Window| 
     let sh = ui.Window.open(WINDOW_W, WINDOW_H, app.desk.say("app-window-title"), .Dark, .Standard { min_w_pt: MIN_WINDOW_W, min_h_pt: MIN_WINDOW_H })
     if !sh.is_open() { std.sys.Stdio.eprintln("zonda: no window could be opened"); return 1u8 }
     defer {
+        app.dev.trace.flush()
         app.panels.copy_docs.close_journal(app.desk)
         app.panels.player.close(mut sh)
         app.panels.canvas.release_image(mut sh)
@@ -131,6 +158,17 @@ priv fn show(plan: probe.Plan, mut app: Shell, pump: |mut Shell, mut ui.Window| 
         let into: [ui.engine.HostEvent] = std.buf.slice_mut<ui.engine.HostEvent>(mut events, 0, 64)
         if !sh.poll_inputs(wait, mut into, mut w, mut app, ui.OutlineText {}) { break }
         if pump(mut app, mut sh) { w.invalidate() }
+        if app.dev.pending_tree_path != "" {
+            let tree_path = std.mem.replace(mut app.dev.pending_tree_path, "")
+            let tree = probe.Tree.of_scene(w)
+            let scrubbed = zonda_ui.dev.scrub_line(tree.json(), app.dev.trace.secrets)
+            try {
+                std.sys.write_text(tree_path, scrubbed)?
+                let _ = zonda_ui.dev.restrict_file(tree_path)
+            } catch {
+                std.sys.IoError { kind, .. } => std.sys.Stdio.eprintln("dev tree snapshot: ${kind.message()}")
+            }
+        }
         shown = !(app.refresh_window(mut w, mut sh, ui.WindowHost.now_ns()) is .Idle)
         let _ = sh.set_cursor(cursor(app, w))
     }
@@ -147,5 +185,7 @@ fn Shell.refresh_window(mut app: Shell, mut w: ui.Scene<Msg>, mut sh: ui.Window,
     let kind = w.step_host(app, mut sh)
     let moved = zonda_ui.panels.player.follow(mut app.panels.player, app.desk, mut w, mut sh, !(kind is .Idle))
     if kind is .Idle && (moved || tended.picture || app.panels.player.is_playing()) { kind = .Paint }
-    if sh.present(mut w, kind, true) == 0 { .Idle } else { kind }
+    if sh.present(mut w, kind, true) == 0 { return .Idle }
+    if app.dev.enabled { app.dev.observe_frame(now_ns) }
+    kind
 }

@@ -31,6 +31,14 @@ pub enum Msg {
     Redo
     DismissNotice
     Panel(PanelMsg)
+    /// Toggle Dev Mode on or off.
+    DevToggle
+    /// Capture a bug bookmark now (F12 / HUD / palette).
+    DevMarkBug
+    /// Copy the active trace path to the system clipboard.
+    DevCopyTrace
+    /// Collapse or expand the live performance HUD.
+    DevCollapseHud
 }
 
 /// A request that has no answer yet.
@@ -50,11 +58,19 @@ pub struct Shell {
     priv awaited: Vec<Awaited> = []
     priv next_id: u64 = 1
     priv dialog: Option<(PanelId, str)> = .None
+    /// Dev Mode: trace buffer, F12 bookmarks, frame telemetry, and HUD state.
+    dev: zonda_ui.dev.State = zonda_ui.dev.State.new()
 }
 
 pub fn Shell.new(launch: LaunchConfig, headless: bool) -> Shell fails { zonda.i18n.Error } {
     let s = Shell { desk: Desk.new(launch, headless)?, panels: Panels { projects: zonda_ui.panels.projects.State.new(launch) }, out: Out.new() }
     if launch.locale is .Some(tag) { s.set_locale(tag) }
+    if launch.dev_mode {
+        let dir = launch.trace_dir ?? ""
+        let path = launch.trace_path ?? ""
+        s.dev.enable(dir, path, launch.trace_start_ns)
+        s.desk.dev_mode = true
+    }
     s
 }
 
@@ -62,6 +78,7 @@ impl ui.App<Msg> for Shell {
     fn draw(s: Self, mut v: ui.View<Msg>) { view(s, mut v) }
 
     fn on(mut s: Self, msg: Msg, mut cmds: ui.Cmds<Msg>) {
+        if s.dev.enabled { s.record_msg(msg) }
         let was_palette = s.desk.overlay == .Some(.Palette)
         s.tip.dismiss()
         match msg {
@@ -91,7 +108,18 @@ impl ui.App<Msg> for Shell {
             .Undo => s.edit_history("edit.undo", .Undo)
             .Redo => s.edit_history("edit.redo", .Redo)
             .DismissNotice => s.desk.notice = .None
-            .Panel(m) => s.panels.on(m, s.desk, mut s.out, mut cmds)
+            .Panel(m) => {
+                let dev_on = s.dev.enabled
+                let is_player = dev_on && m is .Player(_)
+                let is_timeline = dev_on && m is .Timeline(_)
+                s.panels.on(m, s.desk, mut s.out, mut cmds)
+                if is_player { s.record_player_state() }
+                else if is_timeline { s.record_player_spans() }
+            }
+            .DevToggle => s.toggle_dev_mode()
+            .DevMarkBug => s.request_bookmark()
+            .DevCopyTrace => s.dev.pending_copy_trace = true
+            .DevCollapseHud => s.dev.hud_collapsed = !s.dev.hud_collapsed
         }
         s.settle()
         let is_palette = s.desk.overlay == .Some(.Palette)
@@ -237,6 +265,7 @@ priv fn Shell.can_make_videos(s: Shell) -> bool {
 }
 
 fn Shell.do_ask(mut s: Shell, from: PanelId, move ask: Ask) {
+    if s.dev.enabled { s.record_ask(from, ask) }
     match ask {
         .Show(one) => s.show(one)
         .CoverCanvas(one) => if one == .Mask { s.enter_inpaint_mask_overlay() } else { s.cover(.Some(one)) }
@@ -287,8 +316,24 @@ fn Shell.do_ask(mut s: Shell, from: PanelId, move ask: Ask) {
         .SetLocale(tag) => s.set_locale(tag)
         .Say(text) => s.desk.notice = if text == "" { .None } else { .Some(Notice { text: text.clone() }) }
         .SayRefused { project_dir, keeps_draft } => s.show_refused(project_dir, keeps_draft)
-        .Call { .. } | .Edit { .. } | .Undo | .Redo | .NewProject { .. } | .OpenProject { .. } | .PickFolder { .. } | .PickFiles { .. } | .ReadClipboard { .. } | .WriteClipboard { .. } | .RevealExportPath { .. } =>
+        .ToggleDevMode => s.toggle_dev_mode()
+        .MarkBugInTrace => s.request_bookmark()
+        .CopyTracePath => s.dev.pending_copy_trace = true
+        .Call { .. } | .Edit { .. } | .Undo | .Redo | .NewProject { .. } | .OpenProject { .. } | .PickFolder { .. } | .PickFiles { .. } | .ReadClipboard { .. } | .WriteClipboard { .. } | .RevealExportPath { .. } => {
+            if ask is .Call { route, body, .. } && zonda_ui.dev.strip_query(route) == "/v1/secrets/set" {
+                if body is .Some(raw) {
+                    let parsed = try std.json.Value.parse(raw)
+                    if parsed is .Ok(v) {
+                        if v.get_view("value") is .Some(sv) {
+                            if sv.as_str() is .Some(sec) && sec != "" {
+                                s.dev.add_secrets([sec.clone()])
+                            }
+                        }
+                    }
+                }
+            }
             s.push_errand(from, move ask)
+        }
     }
 }
 
@@ -300,7 +345,7 @@ priv fn Shell.tell(mut s: Shell, to: Option<PanelId>, event: Event) {
 /// What happens between two frames: takes in the news, sends what was asked for, looks after the
 /// system's dialog, and executes host reveal errands (including OS file browser launch when not
 /// headless). Says whether the window has to be drawn anew.
-pub fn Shell.pump_host(mut s: Shell, orders: std.sync.Channel<Request>, news: std.sync.Channel<News>, mut sh: ui.Window) -> bool needs { std.sys.Clock, ui.LinuxDesktop, ui.WindowHost, std.sys.Fs, std.sys.Process } {
+pub fn Shell.pump_host(mut s: Shell, orders: std.sync.Channel<Request>, news: std.sync.Channel<News>, mut sh: ui.Window) -> bool needs { std.sys.Clock, ui.LinuxDesktop, ui.WindowHost, std.sys.Fs, std.sys.Process, std.sys.Env } {
     let changed = s.pump_begin(news)
     loop {
         changed = s.take_waiting(news) || changed
@@ -310,7 +355,9 @@ pub fn Shell.pump_host(mut s: Shell, orders: std.sync.Channel<Request>, news: st
         if !s.desk.headless { break }
         changed = s.wait_for(news, HEADLESS_ACTION_NS) || changed
     }
-    s.pump_end(mut sh, changed)
+    let tended = s.pump_end(mut sh, changed)
+    let snapped = if s.dev.enabled { s.finish_external_snap() } else { false }
+    tended || snapped
 }
 
 /// Live/headless window pump with background timeline strip channels wired in.
@@ -321,7 +368,7 @@ pub fn Shell.pump_host_with_timeline_cache(
     strip_jobs: std.sync.Channel<zonda_ui.panels.timeline.TimelineCacheJob>,
     strip_results: std.sync.Channel<zonda_ui.panels.timeline.TimelineCacheResult>,
     mut sh: ui.Window,
-) -> bool needs { std.sys.Clock, ui.LinuxDesktop, ui.WindowHost, std.sys.Fs, std.sys.Process } {
+) -> bool needs { std.sys.Clock, ui.LinuxDesktop, ui.WindowHost, std.sys.Fs, std.sys.Process, std.sys.Env } {
     let changed = s.pump_host(orders, news, mut sh)
     let timeline_changed = s.panels.timeline.pump_strip_cache(mut sh, s.desk, strip_jobs, strip_results)
     changed || timeline_changed
@@ -358,7 +405,9 @@ pub fn Shell.pump_with_timeline_cache(
 }
 
 priv fn Shell.pump_begin(mut s: Shell, news: std.sync.Channel<News>) -> bool needs { std.sys.Clock, std.sys.Fs } {
-    s.panels.copy_docs.tick_clock(std.sys.Clock.now())
+    let now = std.sys.Clock.now()
+    if s.dev.enabled { s.dev.observe_clock(now) }
+    s.panels.copy_docs.tick_clock(now)
     let changed = s.panels.copy_docs.load_journal_if_needed(s.desk)
     // Every notice that is there now has been on screen.
     if s.desk.notice is .Some(n) && !n.seen { s.desk.notice = .Some(Notice { text: n.text.clone(), refused_for: n.refused_for.clone(), keeps_draft: n.keeps_draft, seen: true }) }
@@ -366,7 +415,8 @@ priv fn Shell.pump_begin(mut s: Shell, news: std.sync.Channel<News>) -> bool nee
     changed
 }
 
-priv fn Shell.pump_end(mut s: Shell, mut sh: ui.Window, changed: bool) -> bool needs { ui.LinuxDesktop, ui.WindowHost, std.sys.Fs } {
+priv fn Shell.pump_end(mut s: Shell, mut sh: ui.Window, changed: bool) -> bool needs { ui.LinuxDesktop, ui.WindowHost, std.sys.Fs, std.sys.Clock } {
+    let dev_changed = if s.dev.enabled { s.tend_dev(mut sh) } else { false }
     let dialog_changed = s.watch_dialog(sh)
     let img_changed = s.panels.canvas.sync_image(mut sh)
     let fonts_changed = s.panels.media.sync_fonts(s.desk)
@@ -374,7 +424,7 @@ priv fn Shell.pump_end(mut s: Shell, mut sh: ui.Window, changed: bool) -> bool n
     let chat_img_changed = s.panels.chat.pump_previews(mut sh, s.desk)
     let editor_changed = s.panels.copy_docs.look_after_editor(s.desk, sh)
     let journal_changed = s.panels.copy_docs.flush_journal_if_dirty(s.desk, false)
-    dialog_changed || editor_changed || img_changed || fonts_changed || compare_img_changed || chat_img_changed || journal_changed || changed
+    dialog_changed || editor_changed || img_changed || fonts_changed || compare_img_changed || chat_img_changed || journal_changed || dev_changed || changed
 }
 
 /// Lets the player do its part of a refresh: `now_ns` is the time of it, `size` the window's in points.
@@ -627,4 +677,330 @@ fn Shell.show_refused(mut s: Shell, project_dir: str, keeps_draft: bool) {
     }
     let key = if keeps_draft { "copy-doc-save-refused-other-project" } else { "edit-refused-other-project" }
     s.desk.notice = .Some(Notice { text: s.desk.say_about(key, "project", title), refused_for: .Some(project_dir.clone()), keeps_draft })
+}
+
+// ---- Dev Mode instrumentation
+
+priv fn panel_id_name(id: PanelId) -> str {
+    match id {
+        .Projects => "projects"
+        .Layers => "layers"
+        .Media => "media"
+        .Presets => "presets"
+        .Skills => "skills"
+        .Canvas => "canvas"
+        .Player => "player"
+        .Timeline => "timeline"
+        .Mask => "mask"
+        .Compare => "compare"
+        .Chat => "chat"
+        .Transcript => "transcript"
+        .CopyDocs => "copy_docs"
+        .Inspector => "inspector"
+        .Palette => "palette"
+        .Export => "export"
+        .TimeTravel => "time_travel"
+        .Providers => "providers"
+        .Generate => "generate"
+    }
+}
+
+priv fn panel_msg_panel(p: PanelMsg) -> str {
+    match p {
+        .Projects(_) => "projects"
+        .Layers(_) => "layers"
+        .Media(_) => "media"
+        .Presets(_) => "presets"
+        .Skills(_) => "skills"
+        .Canvas(_) => "canvas"
+        .Player(_) => "player"
+        .Timeline(_) => "timeline"
+        .Mask(_) => "mask"
+        .Compare(_) => "compare"
+        .Chat(_) => "chat"
+        .Transcript(_) => "transcript"
+        .CopyDocs(_) => "copy_docs"
+        .Inspector(_) => "inspector"
+        .Palette(_) => "palette"
+        .Export(_) => "export"
+        .TimeTravel(_) => "time_travel"
+        .Providers(_) => "providers"
+        .Generate(_) => "generate"
+    }
+}
+
+priv fn shell_msg_panel(msg: Msg) -> str {
+    match msg {
+        .Panel(p) => panel_msg_panel(p)
+        _ => "shell"
+    }
+}
+
+priv fn shell_msg_name(msg: Msg) -> str {
+    match msg {
+        .ToggleSwitcher => "ToggleSwitcher"
+        .SetMode(_) => "SetMode"
+        .SetLocale(_) => "SetLocale"
+        .Toggle(_) => "Toggle"
+        .Show(_) => "Show"
+        .ToggleMask => "ToggleMask"
+        .Escape => "Escape"
+        .Section(_) => "Section"
+        .Tab(_) => "Tab"
+        .Splitter { .. } => "Splitter"
+        .ResetSplitters => "ResetSplitters"
+        .Undo => "Undo"
+        .Redo => "Redo"
+        .DismissNotice => "DismissNotice"
+        .Panel(p) => panel_msg_panel(p)
+        .DevToggle => "DevToggle"
+        .DevMarkBug => "DevMarkBug"
+        .DevCopyTrace => "DevCopyTrace"
+        .DevCollapseHud => "DevCollapseHud"
+    }
+}
+
+priv fn shell_msg_input_action(msg: Msg) -> str {
+    match msg {
+        .Splitter { event, .. } => match event {
+            .Start => "drag-start"
+            .Drag { .. } => "drag-move"
+            .End { .. } => "drag-end"
+            .Cancel => "drag-cancel"
+            .Step { .. } => "drag-step"
+        }
+        .ToggleSwitcher | .ResetSplitters | .DismissNotice | .Panel(_) => "pointer"
+        _ => "key"
+    }
+}
+
+priv fn ask_variant(ask: Ask) -> str {
+    match ask {
+        .Call { .. } => "Call"
+        .Edit { .. } => "Edit"
+        .Undo => "Undo"
+        .Redo => "Redo"
+        .NewProject { .. } => "NewProject"
+        .OpenProject { .. } => "OpenProject"
+        .PickFolder { .. } => "PickFolder"
+        .PickFiles { .. } => "PickFiles"
+        .ReadClipboard { .. } => "ReadClipboard"
+        .WriteClipboard { .. } => "WriteClipboard"
+        .RevealExportPath { .. } => "RevealExportPath"
+        .Show(_) => "Show"
+        .CoverCanvas(_) => "CoverCanvas"
+        .UncoverCanvas(_) => "UncoverCanvas"
+        .CompareTurn { .. } => "CompareTurn"
+        .Seek { .. } => "Seek"
+        .PlayheadAt { .. } => "PlayheadAt"
+        .Close => "Close"
+        .Typing(_) => "Typing"
+        .ShowTab(_) => "ShowTab"
+        .ShowSection(_) => "ShowSection"
+        .SelectDeliverable(_) => "SelectDeliverable"
+        .SelectComposition { .. } => "SelectComposition"
+        .SelectLayer(_) => "SelectLayer"
+        .SelectTimelineClip { .. } => "SelectTimelineClip"
+        .SetMode(_) => "SetMode"
+        .SetLocale(_) => "SetLocale"
+        .Say(_) => "Say"
+        .SayRefused { .. } => "SayRefused"
+        .ToggleDevMode => "ToggleDevMode"
+        .MarkBugInTrace => "MarkBugInTrace"
+        .CopyTracePath => "CopyTracePath"
+    }
+}
+
+/// Records one window message and a concise input event. Only variant/panel names are written;
+/// field values, prompts, and raw secret text never reach the trace.
+priv fn Shell.record_msg(mut s: Shell, msg: Msg) {
+    if !s.dev.enabled { return }
+    let panel = shell_msg_panel(msg)
+    let name = shell_msg_name(msg)
+    let action = shell_msg_input_action(msg)
+    s.dev.trace.record("msg", [
+        zonda_ui.dev.field_str("panel", panel)
+        zonda_ui.dev.field_str("name", name)
+    ])
+    if action == "drag-move" && !s.dev.can_log_drag() { return }
+    if action == "drag-move" { s.dev.note_drag_logged() }
+    s.dev.trace.record("input", [
+        zonda_ui.dev.field_str("action", action)
+        zonda_ui.dev.field_str("panel", panel)
+        zonda_ui.dev.field_str("element", name)
+    ])
+}
+
+priv fn Shell.record_ask(mut s: Shell, from: PanelId, ask: Ask) {
+    if !s.dev.enabled { return }
+    let panel = panel_id_name(from)
+    let name = ask_variant(ask)
+    s.dev.trace.record("ask", [
+        zonda_ui.dev.field_str("panel", panel)
+        zonda_ui.dev.field_str("name", name)
+    ])
+    if ask is .Seek { ticks, settled } {
+        s.dev.trace.record("player", [
+            zonda_ui.dev.field_str("action", "seek")
+            zonda_ui.dev.field_i64("tick", ticks)
+            zonda_ui.dev.field_bool("active", s.panels.player.is_playing())
+            zonda_ui.dev.field_bool("settled", settled)
+        ])
+    }
+}
+
+priv fn Shell.record_player_state(mut s: Shell) {
+    if !s.dev.enabled { return }
+    let active = s.panels.player.is_playing()
+    s.dev.trace.record("player", [
+        zonda_ui.dev.field_str("action", if active { "play" } else { "pause" })
+        zonda_ui.dev.field_i64("tick", s.panels.player.position().value)
+        zonda_ui.dev.field_bool("active", active)
+    ])
+}
+
+priv fn Shell.record_player_spans(mut s: Shell) {
+    if !s.dev.enabled { return }
+    s.dev.trace.record("player", [
+        zonda_ui.dev.field_str("action", "set_spans")
+        zonda_ui.dev.field_i64("tick", s.panels.player.position().value)
+        zonda_ui.dev.field_bool("active", s.panels.player.is_playing())
+    ])
+}
+
+fn Shell.toggle_dev_mode(mut s: Shell) {
+    if s.dev.enabled {
+        s.dev.pending_disable = true
+        return
+    }
+    let dir = s.desk.launch.trace_dir ?? ""
+    let path = s.desk.launch.trace_path ?? ""
+    let start_ns = if s.desk.launch.trace_start_ns != 0u64 { s.desk.launch.trace_start_ns } else { s.dev.now_ns }
+    s.dev.enable(dir, path, start_ns)
+    s.desk.dev_mode = true
+    s.dev.trace.observe_clock(s.dev.now_ns)
+}
+
+fn Shell.request_bookmark(mut s: Shell) {
+    if s.dev.enabled { s.dev.pending_bookmark = true }
+}
+
+priv fn bookmark_stamp(serial: u64) -> str needs { std.sys.Clock } {
+    let raw = std.time.format_rfc3339(std.sys.Clock.wall())
+    let safe = raw.replace(":", "-")
+    "${safe}-$serial"
+}
+
+/// Handles bookmark capture, clipboard copy, metrics refresh, and buffered trace flushing.
+/// Runs once per pump with the window for screenshot/clipboard access.
+pub fn Shell.tend_dev(mut s: Shell, mut sh: ui.Window) -> bool needs { ui.WindowHost, std.sys.Fs, std.sys.Clock } {
+    if !s.dev.enabled { return false }
+    if s.dev.needs_prepare {
+        s.dev.needs_prepare = false
+        s.dev.trace.prepare()
+    }
+    let now = std.sys.Clock.now()
+    s.dev.observe_clock(now)
+    let changed = false
+    if s.dev.toast != "" && !s.dev.toast_active() {
+        s.dev.toast = ""
+        changed = true
+    }
+    if s.dev.pending_copy_trace {
+        s.dev.pending_copy_trace = false
+        let path = s.dev.trace.path.clone()
+        let copied = if path != "" { sh.clipboard_write(path) } else { false }
+        s.dev.last_clipboard_text = path.clone()
+        s.dev.trace.record("msg", [
+            zonda_ui.dev.field_str("panel", "dev")
+            zonda_ui.dev.field_str("name", "CopyTracePath")
+            zonda_ui.dev.field_bool("clipboard_ok", copied)
+        ])
+        s.dev.trace.flush()
+        let toast = s.desk.say(if copied { "dev-toast-copied" } else { "dev-toast-copy-failed" })
+        s.dev.set_toast(toast, now)
+        changed = true
+    }
+    if s.dev.pending_bookmark {
+        s.dev.pending_bookmark = false
+        s.dev.bookmark_serial += 1u64
+        let stamp = bookmark_stamp(s.dev.bookmark_serial)
+        let dir = s.dev.trace.dir.clone()
+        let snap_path = if dir != "" { std.path.join(dir, "snap-${stamp}.png") } else { "" }
+        let tree_path = if dir != "" { std.path.join(dir, "tree-${stamp}.json") } else { "" }
+        let snap_ok = if snap_path != "" { sh.screenshot(snap_path) } else { false }
+        if snap_ok { let _ = zonda_ui.dev.restrict_file(snap_path) }
+        let trace_path = s.dev.trace.path.clone()
+        let copied = if trace_path != "" { sh.clipboard_write(trace_path) } else { false }
+        s.dev.last_bookmark_snap = if snap_ok { snap_path.clone() } else { "" }
+        s.dev.last_bookmark_tree = tree_path.clone()
+        s.dev.last_bookmark_trace = trace_path.clone()
+        s.dev.last_bookmark_clipboard = copied
+        s.dev.last_clipboard_text = trace_path.clone()
+        s.dev.pending_tree_path = tree_path.clone()
+        let defer_event = !snap_ok && !s.desk.headless && snap_path != ""
+        if defer_event {
+            // A live Wayland surface has no offscreen readback; let the host's process-capable
+            // pump finish the external grab and then record the bookmark event.
+            s.dev.pending_bookmark_event = true
+            s.dev.pending_bookmark_serial = s.dev.bookmark_serial
+            s.dev.pending_bookmark_trace = trace_path.clone()
+            s.dev.pending_bookmark_snap = snap_path.clone()
+            s.dev.pending_bookmark_tree = tree_path.clone()
+            s.dev.pending_bookmark_clipboard = copied
+            s.dev.pending_external_snap = snap_path.clone()
+        } else {
+            s.dev.trace.record("bookmark", [
+                zonda_ui.dev.field_u64("serial", s.dev.bookmark_serial)
+                zonda_ui.dev.field_str("trace_path", trace_path)
+                zonda_ui.dev.field_str("snapshot", snap_path)
+                zonda_ui.dev.field_bool("snapshot_saved", snap_ok)
+                zonda_ui.dev.field_str("tree", tree_path)
+                zonda_ui.dev.field_bool("clipboard_copied", copied)
+            ])
+            s.dev.trace.flush()
+        }
+        let toast = s.desk.say(if copied { "dev-toast-bookmark-copied" } else { "dev-toast-bookmark" })
+        s.dev.set_toast(toast, now)
+        changed = true
+    }
+    s.dev.refresh_metrics(now)
+    if s.dev.pending_disable {
+        s.dev.pending_disable = false
+        s.dev.trace.flush()
+        s.dev.disable()
+        s.desk.dev_mode = false
+        changed = true
+    }
+    if s.dev.enabled { s.dev.trace.flush_if_due(now, false) }
+    changed
+}
+
+
+/// Completes a deferred bookmark snapshot through the Wayland screencopy helpers available to
+/// the host pump (`std.sys.Process`), then records and flushes the bookmark event.
+pub fn Shell.finish_external_snap(mut s: Shell) -> bool needs { std.sys.Fs, std.sys.Env, std.sys.Process } {
+    if !s.dev.enabled { return false }
+    let snap_path = std.mem.replace(mut s.dev.pending_external_snap, "")
+    let saved = if snap_path != "" { zonda_ui.dev.capture_window_png(snap_path) } else { false }
+    if saved { let _ = zonda_ui.dev.restrict_file(snap_path) }
+    if s.dev.pending_bookmark_event {
+        s.dev.pending_bookmark_event = false
+        if saved { s.dev.last_bookmark_snap = snap_path.clone() }
+        let serial = s.dev.pending_bookmark_serial
+        let trace_path = s.dev.pending_bookmark_trace.clone()
+        let tree_path = s.dev.pending_bookmark_tree.clone()
+        let copied = s.dev.pending_bookmark_clipboard
+        s.dev.trace.record("bookmark", [
+            zonda_ui.dev.field_u64("serial", serial)
+            zonda_ui.dev.field_str("trace_path", trace_path)
+            zonda_ui.dev.field_str("snapshot", snap_path)
+            zonda_ui.dev.field_bool("snapshot_saved", saved)
+            zonda_ui.dev.field_str("tree", tree_path)
+            zonda_ui.dev.field_bool("clipboard_copied", copied)
+        ])
+        s.dev.trace.flush()
+        if saved { return true }
+    }
+    snap_path != ""
 }
