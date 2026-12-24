@@ -149,12 +149,6 @@ test "L2 export and render-frame validate flags and PDF refusal" {
     assert CliError.message(CliError.UnsupportedFeature { feature: "PDF export" })
         == "PDF export is not supported in this version"
 
-    assert path_file_stem("dir/My Clip!!.mp4") is .Some("My Clip!!")
-    assert path_file_stem("dir/.hidden") is .Some(".hidden")
-    assert path_file_stem("dir/trailing/") is .Some("trailing")
-    assert trim_ascii_dashes("--a-b--") == "a-b"
-    assert trim_ascii_dashes("---") == ""
-
     assert (try validate_render_frame_args(-1i64, false, false))
         is .Err(CliError.Doc(_))
     assert (try validate_render_frame_args(0i64, true, true))
@@ -246,86 +240,77 @@ test "prepare_runtime_dir_for_spawn tightens unlocked dir and preserves locked o
     }
 }
 
-priv fn seed_snapshot_db(db_path: str) needs { std.sys.Fs } fails { bsqlite.Error } {
-    let db: bsqlite.Database = bsqlite.Database.open_rw(db_path)?
-    defer bsqlite.Database.close(move db)
-    let _ = db.exec(
-        "CREATE TABLE snapshots (snapshot_id TEXT PRIMARY KEY, kind TEXT NOT NULL, label TEXT NOT NULL); INSERT INTO snapshots VALUES ('snap-1', 'named', 'Initial');",
-    )?
+/// Makes the CLI find a daemon at `port` in `runtime`.
+priv fn announce_daemon(runtime: str, port: u16) needs { std.sys.Fs, std.sys.Process } fails { std.sys.IoError } {
+    std.sys.Fs.create_dir_mode(runtime, 0o700u32)?
+    let discovery = std.path.join(runtime, zonda.client.DISCOVERY_FILE_NAME)
+    std.sys.Fs.write(discovery, std.bytes.of_str(
+        "{\"pid\":${std.sys.Process.pid()},\"port\":$port,\"token\":\"${"ab".repeat(32)}\",\"protocol_version\":1}",
+    ))?
+    chmod_path(discovery, 0o600u32)?
 }
 
-priv fn read_snapshot_kind_label(db_path: str) -> (Option<str>, Option<str>) needs { std.sys.Fs } fails { bsqlite.Error } {
-    let db: bsqlite.Database = bsqlite.Database.open(db_path)?
-    defer bsqlite.Database.close(move db)
-    let rows: bsqlite.RowSet = db.query(
-        "SELECT kind, label FROM snapshots WHERE snapshot_id = 'snap-1'",
-    )?
-    if rows.len() != 1u64 {
-        return (.None, .None)
-    }
-    let kind: Option<str> = match rows.cell(0u64, 0u64) {
-        .Some(v) => v.as_str(),
-        .None => .None,
-    }
-    let label: Option<str> = match rows.cell(0u64, 1u64) {
-        .Some(v) => v.as_str(),
-        .None => .None,
-    }
-    (kind, label)
+/// Says it is well, takes one request, and answers `body`, or hangs up without a word.
+priv fn answer_once(listener: std.os.Fd, body: Option<str>) -> str needs { std.sys.Net } {
+    let _ = take_request(listener, .Some("{\"status\":\"ok\",\"pid\":1,\"protocol_version\":1}"), false)
+    take_request(listener, body, true)
 }
 
-test "patch_snapshot_auto rejects symlinked .zonda or history.db and updates valid db" {
-    provide { std.sys.Host, std.os.Libc } {
-        let now: u64 = std.sys.Clock.now()
-        let base: str = "/tmp/zonda-cli-snap-unit-$now"
-        std.sys.Fs.make_dir_all(base)?
-        defer {
-            let _ = try { std.sys.Fs.remove_tree(base)?; true } catch { std.sys.IoError { .. } => false }
+priv fn take_request(listener: std.os.Fd, answer: Option<str>, has_body: bool) -> str needs { std.sys.Net } {
+    let conn = std.sys.Net.accept(listener) ?? return ""
+    let rx = std.bytes.Bytes.new()
+    loop {
+        let n = std.sys.Net.recv_upto(conn, mut rx, 65_536) ?? 0
+        let got = rx.to_str() ?? ""
+        if n == 0 || (got.contains("\r\n\r\n") && (!has_body || got.ends_with("}"))) { break }
+    }
+    if answer is .Some(body) {
+        let _ = try std.sys.Net.send(conn, "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: ${body.len()}\r\nConnection: close\r\n\r\n$body")
+    }
+    hang_up(move conn)
+    rx.to_str() ?? ""
+}
+
+priv fn hang_up(move fd: std.os.Fd) needs { std.sys.Net } { let _ = try std.sys.Net.close(move fd) }
+
+priv fn import_for_test(global: GlobalOpts, folder: str) -> str needs { std.sys.Env, std.sys.Fs, std.sys.Stdio, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Process, std.os.Libc } {
+    let tried = try run_import(global, std.path.join(folder, "one.png"), folder, .None, .Some("first.png"), true)
+    match tried { .Ok(_) => "ok", .Err(e) => e.message() }
+}
+
+test "import leaves the project to the daemon, whether it answers, stops halfway or isn't there" {
+    provide { std.sys.Host, std.os.Libc, std.tasks.PoolTasks } {
+        let td = std.test.TempDir.with_prefix("zonda_cli_import_")?
+        defer std.test.TempDir.close_quiet(move td)
+        let folder = std.sys.Fs.resolve(td.path())?
+        std.sys.write_text(std.path.join(folder, "one.png"), "png")?
+        std.sys.write_text(std.path.join(folder, "zonda.json"), "as it was")?
+        let runtime = std.path.join(folder, "rt")
+        let global = GlobalOpts { runtime_dir: .Some(runtime.clone()), config_dir: .Some(std.path.join(folder, "cfg")), projects_dir: .None }
+
+        // Nobody is there, and nobody can be started.
+        provide { std.sys.Env.Fixed(std.sys.EnvMap.from([("ZONDA_DAEMON_BIN", std.path.join(folder, "gone"))])?) } {
+            assert import_for_test(global, folder) == zonda.client.ClientError.DaemonBinaryNotFound.message()
         }
 
-        // Real target db with one named snapshot row.
-        let real_internals: str = std.path.join(base, "real-internals")
-        std.sys.Fs.make_dir_all(real_internals)?
-        let real_db_path: str = std.path.join(real_internals, "history.db")
-        seed_snapshot_db(real_db_path)?
-
-        // 1. Symlinked `.zonda` directory is rejected without touching target db.
-        let sym_proj: str = std.path.join(base, "sym-proj")
-        std.sys.Fs.make_dir_all(sym_proj)?
-        std.sys.Fs.symlink(real_internals, std.path.join(sym_proj, zonda.doc.INTERNALS_DIR_NAME))?
-        assert (try patch_snapshot_auto(sym_proj, "snap-1", "Hacked"))
-            is .Err(CliError.Doc(zonda.doc.DocError.PathTraversal { .. }))
-
-        // 2. Non-directory `.zonda` file is rejected.
-        let file_proj: str = std.path.join(base, "file-proj")
-        std.sys.Fs.make_dir_all(file_proj)?
-        std.sys.Fs.write(std.path.join(file_proj, zonda.doc.INTERNALS_DIR_NAME), std.bytes.of_str("x"))?
-        assert (try patch_snapshot_auto(file_proj, "snap-1", "Hacked"))
-            is .Err(CliError.Doc(zonda.doc.DocError.NotADirectory { .. }))
-
-        // 3. Symlinked `history.db` inside real `.zonda` directory is rejected.
-        let sym_db_proj: str = std.path.join(base, "sym-db-proj")
-        let sym_db_internals: str = std.path.join(sym_db_proj, zonda.doc.INTERNALS_DIR_NAME)
-        std.sys.Fs.make_dir_all(sym_db_internals)?
-        std.sys.Fs.symlink(real_db_path, std.path.join(sym_db_internals, "history.db"))?
-        assert (try patch_snapshot_auto(sym_db_proj, "snap-1", "Hacked"))
-            is .Err(CliError.Doc(zonda.doc.DocError.PathTraversal { .. }))
-
-        // Verify real target db was never modified by the rejected symlink calls.
-        let untouched: (Option<str>, Option<str>) = read_snapshot_kind_label(real_db_path)?
-        assert untouched.0 == .Some("named")
-        assert untouched.1 == .Some("Initial")
-
-        // 4. Real project with non-symlink `.zonda/history.db` succeeds.
-        let ok_proj: str = std.path.join(base, "ok-proj")
-        let ok_internals: str = std.path.join(ok_proj, zonda.doc.INTERNALS_DIR_NAME)
-        std.sys.Fs.make_dir_all(ok_internals)?
-        let ok_db_path: str = std.path.join(ok_internals, "history.db")
-        seed_snapshot_db(ok_db_path)?
-
-        patch_snapshot_auto(ok_proj, "snap-1", "Auto checkpoint (rev 1)")?
-        let updated: (Option<str>, Option<str>) = read_snapshot_kind_label(ok_db_path)?
-        assert updated.0 == .Some("auto")
-        assert updated.1 == .Some("Auto checkpoint (rev 1)")
+        let listener = std.sys.Net.listen(
+            std.sys.SocketAddr.V4 { ip: std.sys.Ipv4Addr.LOCALHOST, port: 0u16 },
+            std.sys.ListenOptions {},
+        )?
+        defer hang_up(move listener)
+        announce_daemon(runtime, std.sys.Net.local_port(listener)?)?
+        let media = "{\"id\":\"media-one\",\"asset_path\":\"assets/first.png\",\"width\":4,\"height\":3}"
+        for (answer, said) in [(Option<str>.Some("{\"media\":$media}"), "ok"), (.None, "zondad stopped answering during the import")] {
+            let (asked, told) = scope {
+                let daemon = fork { answer_once(listener, answer) }
+                let told = import_for_test(global, folder)
+                (std.tasks.Task.join_ok(move daemon), told)
+            }
+            assert told.starts_with(said)
+            assert asked.starts_with("POST /v1/projects/media/import ")
+            assert asked.ends_with("{\"project_dir\":\"$folder\",\"source_path\":\"$folder/one.png\",\"asset_file_name\":\"first.png\",\"is_ai_generated\":true}")
+        }
+        assert std.sys.Fs.read_text(std.path.join(folder, "zonda.json"))? == "as it was"
+        assert !std.sys.Fs.exists(std.path.join(folder, "assets"))?
     }
 }
