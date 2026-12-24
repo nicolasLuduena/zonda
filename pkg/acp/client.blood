@@ -74,6 +74,14 @@ pub linear struct AcpSession {
     priv queued_items: Vec<QueuedTurnEntry>
     priv queue_head: u64
     priv stdout_buf: std.bytes.Bytes
+    /// What the agent has yet to take: answers to its requests, or the rest of a message.
+    priv outbox: std.bytes.Bytes
+    /// How much of the outbox it has taken.
+    priv outbox_at: u64
+    /// Why an answer could not be given, which ended the session.
+    priv reply_failure: Option<AcpError>
+    /// Whether it wanted a sign-in code in place of an answer, see [`is_sign_in_prompt`].
+    priv wants_code: bool
     priv stderr_tail: std.bytes.Bytes
     priv stderr_eof: bool
     priv child_pid: u32
@@ -233,6 +241,10 @@ pub fn AcpSession.launch(
         queued_items: [],
         queue_head: 0,
         stdout_buf: std.bytes.Bytes.new(),
+        outbox: std.bytes.Bytes.new(),
+        outbox_at: 0,
+        reply_failure: .None,
+        wants_code: false,
         stderr_tail: std.bytes.Bytes.new(),
         stderr_eof: false,
         child_pid,
@@ -434,9 +446,12 @@ pub fn AcpSession.auth_state_within(
             .TimedOut => return .None,
             .Eof => { s.closed = true; fail AcpError.SessionClosed },
             .Line(line) => {
-                if line.is_empty() { continue }
-                let value = s.parse_incoming_frame(line)?
-                let _ = s.handle_incoming_json(value, .None)
+                if !line.is_empty() {
+                    let value = s.parse_incoming_frame(line)?
+                    let _ = s.handle_incoming_json(value, .None)
+                    s.fail_if_ended()?
+                }
+                if s.auth_state is .Unknown && std.sys.Clock.now() >= deadline { return .None }
             },
         }
     }
@@ -460,6 +475,9 @@ pub fn AcpSession.sign_in_within(
 
 /// Whether `initialize` was answered.
 pub fn AcpSession.has_started(s: AcpSession) -> bool { s.started }
+
+/// Whether the agent failed with [`AcpError.AuthRequired`] because it wants a code in its terminal.
+pub fn AcpSession.wants_code(s: AcpSession) -> bool { s.wants_code }
 
 /// The ways to sign in that the agent offered.
 pub fn AcpSession.auth_methods(s: AcpSession) -> Vec<AuthMethod> { s.auth_methods.clone() }
@@ -718,6 +736,7 @@ pub fn AcpSession.next_event_within(
                     },
                 }
                 let _ = declined
+                if std.sys.Clock.now() >= deadline { return .TimedOut }
             },
             .Done => return .Done,
             .TimedOut => return .TimedOut,
@@ -973,6 +992,7 @@ priv fn AcpSession.next_item_until(
     mut s: AcpSession,
     deadline_opt: Option<u64>,
 ) -> TurnPoll needs { std.sys.Process, std.sys.Clock } fails { AcpError } {
+    let has_read = false
     loop {
         if s.pop_queued() is .Some(entry) {
             match move entry {
@@ -987,10 +1007,13 @@ priv fn AcpSession.next_item_until(
         if s.closed {
             s.active_turn = .None
             s.pending_permissions.clear()
-            fail AcpError.SessionClosed
+            fail s.reply_failure.clone() ?? AcpError.SessionClosed
         }
+        // Lines that are there already are read without waiting, and there may be no end of them.
+        if has_read && deadline_opt is .Some(dl) && std.sys.Clock.now() >= dl { return .TimedOut }
 
         let line_read = try s.read_bounded_line_until(deadline_opt)
+        has_read = true
         match move line_read {
             .Ok(.TimedOut) => return .TimedOut,
             .Ok(.Eof) => {
@@ -1074,14 +1097,19 @@ priv fn AcpSession.await_rpc(
                 fail AcpError.SessionClosed
             },
             .Ok(.Line(line)) => {
-                if line.is_empty() { continue }
-                let value = s.parse_incoming_frame(line)?
-                if s.handle_incoming_json(value, .Some(request_id)) is .Some(rpc_res) {
-                    return match move rpc_res {
-                        .Ok(val) => .Some(val),
-                        .Err(err) => fail err,
+                if !line.is_empty() {
+                    let value = s.parse_incoming_frame(line)?
+                    if s.handle_incoming_json(value, .Some(request_id)) is .Some(rpc_res) {
+                        return match move rpc_res {
+                            .Ok(val) => .Some(val),
+                            .Err(err) => fail err,
+                        }
                     }
+                    s.fail_if_ended()?
                 }
+                // Lines that are there already are read without waiting, and there may be no end of
+                // them.
+                if std.sys.Clock.now() >= deadline { return .None }
             },
             .Err(err) => {
                 s.closed = true
@@ -1098,6 +1126,15 @@ priv fn AcpSession.await_rpc(
                 }
             },
         }
+    }
+}
+
+/// Fails when an answer that could not be given has ended the session.
+priv fn AcpSession.fail_if_ended(mut s: AcpSession) fails { AcpError } {
+    if s.reply_failure is .Some(err) {
+        let why = err.clone()
+        s.fail_active_turn(why.clone())
+        fail why
     }
 }
 
@@ -1142,6 +1179,7 @@ priv fn AcpSession.parse_incoming_frame(
         .Ok(v) => v,
         .Err(bad) => {
             let err = if is_sign_in_prompt(s.profile_kind, bytes) {
+                s.wants_code = true
                 AcpError.AuthRequired { reason: "the agent asks for a sign-in code in its own terminal" }
             } else {
                 AcpError.MalformedJson { class: classify_json_error(text, bad), reason: bad.format() }
@@ -1207,16 +1245,7 @@ priv fn AcpSession.handle_incoming_json(
             let id_json = req_id.encode()
             let err_msg = std.json.encode("unsupported client method `$method`")
             let reply = "{\"jsonrpc\":\"2.0\",\"id\":$id_json,\"error\":{\"code\":-32601,\"message\":$err_msg}}"
-            let replied = try {
-                s.write_raw_line_within(reply, sat_add_u64(std.sys.Clock.now(), HANDSHAKE_TIMEOUT_NS))?
-                true
-            } catch {
-                err => {
-                    if is_broken_pipe_acp(err) { s.closed = true }
-                    false
-                },
-            }
-            let _ = replied
+            let _ = try s.send_reply(reply)
         }
         return .None
     }
@@ -1293,16 +1322,7 @@ priv fn AcpSession.handle_permission_request(
         }
     }
 
-    let declined = try {
-        s.write_permission_result(rpc_id_json, .Cancelled)?
-        true
-    } catch {
-        err => {
-            if is_broken_pipe_acp(err) { s.closed = true }
-            false
-        },
-    }
-    let _ = declined
+    let _ = try s.write_permission_result(rpc_id_json, .Cancelled)
 }
 
 priv fn AcpSession.answer_permission_internal(
@@ -1333,7 +1353,7 @@ priv fn AcpSession.write_permission_result(
 ) needs { std.sys.Process, std.sys.Clock } fails { AcpError } {
     let result_json = decision.to_rpc_result()
     let reply = "{\"jsonrpc\":\"2.0\",\"id\":$rpc_id_json,\"result\":$result_json}"
-    s.write_raw_line_within(reply, sat_add_u64(std.sys.Clock.now(), HANDSHAKE_TIMEOUT_NS))?
+    s.send_reply(reply)?
 }
 
 priv fn AcpSession.decline_pending_permissions(mut s: AcpSession) needs { std.sys.Process, std.sys.Clock } {
@@ -1343,16 +1363,7 @@ priv fn AcpSession.decline_pending_permissions(mut s: AcpSession) needs { std.sy
     }
     for k in keys {
         if s.pending_permissions.remove(k) is .Some(waiting) {
-            let declined = try {
-                s.write_permission_result(waiting.rpc_id_json, .Cancelled)?
-                true
-            } catch {
-                err => {
-                    if is_broken_pipe_acp(err) { s.closed = true }
-                    false
-                },
-            }
-            let _ = declined
+            let _ = try s.write_permission_result(waiting.rpc_id_json, .Cancelled)
         }
     }
 }
@@ -1386,6 +1397,7 @@ priv fn AcpSession.ensure_alive_idle(mut s: AcpSession) needs { std.sys.Process,
                 if line.is_empty() { continue }
                 let value = s.parse_incoming_frame(line)?
                 let _ = s.handle_incoming_json(value, .None)
+                s.fail_if_ended()?
             },
             .Err(err) => {
                 s.closed = true
@@ -1496,24 +1508,36 @@ priv fn AcpSession.drain_stderr_nonblocking(mut s: AcpSession) needs { std.sys.P
     }
 }
 
-/// Writes one message. When the agent does not take all of it in time the session is closed: the
-/// part that is in the pipe would run together with the next message.
-priv fn AcpSession.write_raw_line_within(
-    mut s: AcpSession,
-    line: str,
-    deadline_ns: u64,
-) needs { std.sys.Process, std.sys.Clock } fails { AcpError } {
-    let payload = std.bytes.Bytes.with_capacity(line.len() + 1)
-    payload.push_str(line)
-    payload.push_byte('\n')
-    let raw = payload.view_of()
-    let sent: u64 = 0
-    while sent < raw.len {
+/// Answers a request of the agent without waiting for it to take the answer: what it leaves is
+/// given to it while its output is read. An answer that cannot be given ends the session.
+priv fn AcpSession.send_reply(mut s: AcpSession, line: str) needs { std.sys.Process } fails { AcpError } {
+    if s.reply_failure is .Some(err) { fail err.clone() }
+    s.outbox.consume(s.outbox_at)
+    s.outbox_at = 0
+    s.outbox.push_str(line)
+    s.outbox.push_byte('\n')
+    s.flush_outbox()?
+    if s.outbox.len() - s.outbox_at > MAX_WAITING_REPLY_BYTES {
+        fail s.end_for(AcpError.Protocol { reason: "the agent asks for more and more without reading the answers" })
+    }
+}
+
+priv fn AcpSession.end_for(mut s: AcpSession, move err: AcpError) -> AcpError {
+    s.closed = true
+    s.outbox.clear()
+    s.outbox_at = 0
+    s.reply_failure = .Some(err.clone())
+    err
+}
+
+/// Gives the agent as much of the outbox as it takes now. Failing to ends the session.
+priv fn AcpSession.flush_outbox(mut s: AcpSession) needs { std.sys.Process } fails { AcpError } {
+    while s.outbox_at < s.outbox.len() {
         let child_opt = std.mem.replace(mut s.child, .None)
         let write_res: Result<u64, std.sys.IoError> = match move child_opt {
             .Some(c) => {
                 let r: Result<u64, std.sys.IoError> = try {
-                    .Ok(c.write_some(raw[sent..])?)
+                    .Ok(c.write_some(s.outbox.view_of()[s.outbox_at..])?)
                 } catch {
                     e => .Err(e),
                 }
@@ -1523,26 +1547,33 @@ priv fn AcpSession.write_raw_line_within(
             .None => fail AcpError.SessionClosed,
         }
         match write_res {
-            .Ok(n) => {
-                if n == 0 {
-                    fail AcpError.Io {
-                        path: "<acp-stdin>",
-                        kind: "BrokenPipe",
-                        reason: "broken pipe",
-                    }
-                }
-                sent += n
-            },
-            .Err(io_err) if io_err.kind == .WouldBlock => {
-                if std.sys.Clock.now() >= deadline_ns {
-                    s.closed = true
-                    fail AcpError.Protocol { reason: "timed out writing ACP frame" }
-                }
-                s.drain_stderr_nonblocking()
-                std.sys.Clock.sleep(std.time.millis(1))
-            },
-            .Err(io_err) => fail io_error_to_acp("<acp-stdin>", io_err),
+            .Ok(0) => fail s.end_for(AcpError.Io { path: "<acp-stdin>", kind: "BrokenPipe", reason: "broken pipe" }),
+            .Ok(n) => s.outbox_at += n,
+            .Err(io_err) if io_err.kind == .WouldBlock => return,
+            .Err(io_err) => fail s.end_for(io_error_to_acp("<acp-stdin>", io_err)),
         }
+    }
+    s.outbox.clear()
+    s.outbox_at = 0
+}
+
+/// Writes one message, after what is in the outbox. When the agent does not take all of it in time
+/// the session is closed: the part that is in the pipe would run together with the next message.
+priv fn AcpSession.write_raw_line_within(
+    mut s: AcpSession,
+    line: str,
+    deadline_ns: u64,
+) needs { std.sys.Process, std.sys.Clock } fails { AcpError } {
+    s.outbox.push_str(line)
+    s.outbox.push_byte('\n')
+    loop {
+        s.flush_outbox()?
+        if s.outbox.is_empty() { return }
+        if std.sys.Clock.now() >= deadline_ns {
+            fail s.end_for(AcpError.Protocol { reason: "timed out writing ACP frame" })
+        }
+        s.drain_stderr_nonblocking()
+        std.sys.Clock.sleep(std.time.millis(1))
     }
 }
 
@@ -1553,6 +1584,8 @@ priv fn AcpSession.read_bounded_line_until(
     let max_bytes = s.limits.max_message_bytes
     let nonblock_reads: u64 = 0
     loop {
+        // Why it failed is kept, and what the agent said before is still read.
+        let _ = try s.flush_outbox()
         let buf_view = s.stdout_buf.view_of()
         if std.bytes.find_byte_opt(buf_view, '\n') is .Some(nl_pos) {
             if nl_pos > max_bytes {

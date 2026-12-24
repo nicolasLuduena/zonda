@@ -48,7 +48,9 @@ pub struct AuthMethod {
 @derive(Eq)
 pub struct AuthTerminal {
     pub args: Vec<str> = []
-    pub env: Map<str, str> = Map.new()
+    /// Whether that is all the agent asked for. None of the four agents asks for environment
+    /// variables too, and what one asks for is not passed on.
+    pub is_whole: bool = true
 }
 
 /// What an agent says about its user. Who the user is, which it may say too, is dropped unread.
@@ -97,7 +99,7 @@ priv fn parse_auth_method(v: std.json.Value) -> Option<AuthMethod> {
     let id = text_field(v, "id")
     if !is_plain_text(id) || id.len() > MAX_AUTH_METHOD_ID_BYTES { return .None }
     let name = short_text(text_field(v, "name"), MAX_AUTH_NAME_CHARS)
-    let kind = if v.get_view("type") is .Some(t) { t.as_str() ?? "?" } else { "agent" }
+    let kind = if given(v, "type") is .Some(t) { t.as_str() ?? "?" } else { "agent" }
     let terminal: Option<AuthTerminal> = match kind {
         "agent" => .None,
         "terminal" => match parse_auth_terminal(v) { .Some(t) => .Some(move t), .None => return .None },
@@ -114,7 +116,7 @@ priv fn parse_auth_method(v: std.json.Value) -> Option<AuthMethod> {
 
 priv fn parse_auth_terminal(v: std.json.Value) -> Option<AuthTerminal> {
     let args: Vec<str> = []
-    if v.get_view("args") is .Some(raw) {
+    if given(v, "args") is .Some(raw) {
         let .List { items } = raw else { return .None }
         if items.len() > MAX_AUTH_ARGS { return .None }
         for i in 0..items.len() {
@@ -123,17 +125,18 @@ priv fn parse_auth_terminal(v: std.json.Value) -> Option<AuthTerminal> {
             args.push(arg)
         }
     }
-    let env: Map<str, str> = Map.new()
-    if v.get_view("env") is .Some(raw) {
-        let .Object { keys, values } = raw else { return .None }
-        if keys.len() > MAX_AUTH_ARGS || keys.len() != values.len() { return .None }
-        for i in 0..keys.len() {
-            let value = values[i].as_str() ?? return .None
-            if !is_safe_auth_env(keys[i]) || !(value.is_empty() || is_plain_text(value)) || value.len() > MAX_AUTH_ARG_BYTES { return .None }
-            env.insert(keys[i].clone(), value)
-        }
+    let is_whole = match given(v, "env") {
+        .None => true,
+        .Some(.Object { keys, .. }) => keys.len() == 0,
+        .Some(_) => return .None,
     }
-    .Some(AuthTerminal { args: move args, env: move env })
+    .Some(AuthTerminal { args: move args, is_whole })
+}
+
+/// The field `key` of `v`. One that is `null` counts as left out.
+priv fn given(v: std.json.Value, key: str) -> Option<view std.json.Value> {
+    let .Some(found) = v.get_view(key) else { return .None }
+    if found.is_null() { .None } else { .Some(found) }
 }
 
 priv fn text_field(v: std.json.Value, key: str) -> str {
@@ -158,35 +161,35 @@ priv fn short_text(raw: str, max: u64) -> str {
     out
 }
 
-/// Whether an agent may set the variable `name` for its login command. What decides which code
-/// runs, or whom it trusts and talks to, is not the agent's to change.
-pub fn is_safe_auth_env(name: str) -> bool {
-    if name.is_empty() || name.len() > MAX_AUTH_METHOD_ID_BYTES { return false }
-    let upper = ""
-    for i in 0..name.len() {
-        let b = name.byte(i)
-        let digit = b >= '0' && b <= '9'
-        if !((b >= 'a' && b <= 'z') || (b >= 'A' && b <= 'Z') || b == '_' || (digit && i > 0)) { return false }
-        std.text.push_scalar(mut upper, (if b >= 'a' && b <= 'z' { b - 32 } else { b }).to_u32())
+/// Claude Code's login commands that Zonda starts by itself, as `claude-agent-acp` documents them.
+/// They open the browser and hear back from it without a terminal.
+priv fn known_claude_login(id: str) -> Vec<str> {
+    match id {
+        "claude-ai-login" => ["--cli", "auth", "login", "--claudeai"],
+        "console-login" => ["--cli", "auth", "login", "--console"],
+        _ => [],
     }
-    for prefix in ["LD_", "DYLD_", "NODE_", "NPM_", "PYTHON", "PERL", "RUBY", "JAVA_", "BASH_", "GIT_", "SSL_", "OPENSSL_", "CURL_", "XDG_"] {
-        if upper.starts_with(prefix) { return false }
+}
+
+/// Whether Claude Code, started from here, takes this for a computer that its user is not sitting
+/// at. Its login then asks for a code in the terminal, under the same name and with the same
+/// arguments. The same variables as in `claude-agent-acp`'s `auth-methods.js`.
+pub fn is_remote_login() -> bool needs { std.sys.Env } {
+    for name in ["NO_BROWSER", "SSH_CONNECTION", "SSH_CLIENT", "SSH_TTY", "CLAUDE_CODE_REMOTE"] {
+        if (std.sys.Env.var(name) ?? "") != "" { return true }
     }
-    for exact in ["PATH", "HOME", "SHELL", "ENV", "IFS", "SHELLOPTS", "PS4", "PROMPT_COMMAND", "BROWSER", "EDITOR", "VISUAL", "PAGER", "TMPDIR", "REQUESTS_CA_BUNDLE"] {
-        if upper == exact { return false }
-    }
-    !upper.ends_with("_PROXY")
+    false
 }
 
 /// The offers of `methods` that Zonda shows for a `kind` agent. Those that need an address or a
 /// cloud account set up elsewhere are left out, and those that ask least of the person come first.
-pub fn auth_methods_for(kind: AgentProfileKind, methods: Vec<AuthMethod>) -> Vec<AuthMethod> {
+/// `is_remote` is [`is_remote_login`].
+pub fn auth_methods_for(kind: AgentProfileKind, methods: Vec<AuthMethod>, is_remote: bool) -> Vec<AuthMethod> {
     let out: Vec<AuthMethod> = []
     for m in methods {
         if m.id == "vertex-ai" || m.id.starts_with("gateway") { continue }
         let shown = m.clone()
-        // Claude Code's login command opens the browser and hears back from it without a terminal.
-        if kind is .ClaudeCode && (m.id == "claude-ai-login" || m.id == "console-login") && m.terminal is .Some(_) { shown.kind = .Browser }
+        if kind is .ClaudeCode && !is_remote && m.terminal is .Some(t) && t.is_whole && !t.args.is_empty() && t.args == known_claude_login(m.id) { shown.kind = .Browser }
         out.push(move shown)
     }
     let sorted: Vec<AuthMethod> = []
@@ -202,7 +205,10 @@ pub fn auth_methods_for(kind: AgentProfileKind, methods: Vec<AuthMethod>) -> Vec
 /// What an agent offers that asked for its user before it answered `initialize`.
 pub fn auth_methods_before_start(kind: AgentProfileKind) -> Vec<AuthMethod> {
     match kind {
-        .GeminiCli => [AuthMethod { id: "oauth-personal", name: "Log in with Google", description: "Log in with your Google account" }],
+        .GeminiCli => [
+            AuthMethod { id: "oauth-personal", name: "Log in with Google", description: "Log in with your Google account" },
+            AuthMethod { id: "gemini-api-key", name: "Gemini API key", description: "Use an API key with Gemini Developer API", kind: .ApiKey },
+        ],
         _ => [],
     }
 }
@@ -238,9 +244,7 @@ pub fn LoginCommand.start(
     cmd.args = profile.args.clone()
     for a in terminal.args { cmd.args.push(a.clone()) }
     cmd.cwd = cwd.clone()
-    let env = profile.env.clone()
-    for k in sorted_string_keys(terminal.env) { env.insert(k.clone(), terminal.env.lookup(k) ?? "") }
-    if env.len() > 0 { cmd.env = .Some(build_merged_env(env)) }
+    if profile.env.len() > 0 { cmd.env = .Some(build_merged_env(profile.env)) }
     let child = try std.sys.spawn_io(cmd, std.sys.SpawnOptions {
         stdin: .Pipe,
         stdout: .Capture,

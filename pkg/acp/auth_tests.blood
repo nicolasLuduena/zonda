@@ -24,20 +24,20 @@ priv fn methods_of(json: str) -> Vec<AuthMethod> fails { std.json.Bad } {
 test "auth methods of the four agents are read" {
     let claude = methods_of(r#"[{"id":"claude-ai-login","name":"Claude Subscription","description":"Use it","type":"terminal","args":["--cli","auth","login","--claudeai"]}]"#)?
     assert claude.len() == 1 && claude[0].name == "Claude Subscription" && claude[0].description == "Use it"
-    assert claude[0].terminal is .Some(t) && t.args == ["--cli", "auth", "login", "--claudeai"] && t.env.len() == 0
+    assert claude[0].terminal is .Some(t) && t.args == ["--cli", "auth", "login", "--claudeai"] && t.is_whole
     let codex = methods_of(r#"[{"id":"api-key","name":"API Key","_meta":{"api-key":{"provider":"openai"}}},{"id":"chat-gpt","name":"ChatGPT"}]"#)?
     assert codex.len() == 2 && codex[1].terminal is .None && codex[1].description == ""
     assert codex[0].kind is .ApiKey && codex[1].kind is .Browser
-    assert [m.id.clone() for m in auth_methods_for(.Codex, codex)] == ["chat-gpt", "api-key"]
+    assert [m.id.clone() for m in auth_methods_for(.Codex, codex, false)] == ["chat-gpt", "api-key"]
     let gemini = methods_of(r#"[{"id":"oauth-personal","name":"Log in with Google"},{"id":"gemini-api-key","name":"k"},{"id":"vertex-ai","name":"v"},{"id":"gateway","name":"g"}]"#)?
-    let offered = auth_methods_for(.GeminiCli, gemini)
+    let offered = auth_methods_for(.GeminiCli, gemini, false)
     assert [m.id.clone() for m in offered] == ["oauth-personal", "gemini-api-key"]
     assert offered[0].kind is .Browser && offered[1].kind is .ApiKey
     // Only Claude Code's own command is known to do without its terminal.
     assert claude[0].kind is .Terminal
-    assert auth_methods_for(.ClaudeCode, claude)[0].kind is .Browser && auth_methods_for(.OpenCode, claude)[0].kind is .Terminal
+    assert auth_methods_for(.ClaudeCode, claude, false)[0].kind is .Browser && auth_methods_for(.OpenCode, claude, false)[0].kind is .Terminal
     let opencode = methods_of(r#"[{"id":"opencode-login","name":"Login with opencode","type":"terminal","args":["--login"]}]"#)?
-    assert auth_methods_for(.OpenCode, opencode)[0].kind is .Terminal
+    assert auth_methods_for(.OpenCode, opencode, false)[0].kind is .Terminal
 }
 
 test "malformed, unknown and repeated auth methods are left out" {
@@ -57,13 +57,39 @@ test "malformed, unknown and repeated auth methods are left out" {
     assert cut.len() == 1 && cut[0].name.len() < 200 && cut[0].description.len() < 500
 }
 
-test "a terminal method that would change what runs is left out" {
-    for name in ["PATH", "LD_PRELOAD", "DYLD_INSERT_LIBRARIES", "NODE_OPTIONS", "node_options", "PYTHONPATH", "BASH_ENV", "https_proxy", "SSL_CERT_FILE", "HOME", "BROWSER", "", "A B", "1A", "A=B"] {
-        assert !is_safe_auth_env(name)
-        assert methods_of("[{\"id\":\"a\",\"type\":\"terminal\",\"env\":{\"$name\":\"x\"}}]")?.is_empty()
-    }
-    let fine = methods_of(r#"[{"id":"a","type":"terminal","env":{"AGENT_LOGIN":"1"}}]"#)?
-    assert fine.len() == 1 && fine[0].terminal is .Some(t) && t.env.lookup("AGENT_LOGIN") == .Some("1") && t.args.is_empty()
+/// How Claude Code's method `json` is shown.
+priv fn claude_kind(json: str, is_remote: bool) -> AuthMethodKind fails { std.json.Bad } {
+    auth_methods_for(.ClaudeCode, methods_of("[$json]")?, is_remote)[0].kind
+}
+
+test "only Claude Code's documented login commands are started by Zonda" {
+    let plan = r#"{"id":"claude-ai-login","type":"terminal","args":["--cli","auth","login","--claudeai"]}"#
+    let console = r#"{"id":"console-login","type":"terminal","args":["--cli","auth","login","--console"]}"#
+    assert claude_kind(plan, false)? is .Browser && claude_kind(console, false)? is .Browser
+    // Over SSH the second one keeps its name and arguments, and asks for a code in the terminal.
+    assert claude_kind(plan, true)? is .Terminal && claude_kind(console, true)? is .Terminal
+    for other in [
+        r#"{"id":"claude-ai-login","type":"terminal","args":["--cli","auth","login","--console"]}"#,
+        r#"{"id":"claude-ai-login","type":"terminal","args":["--cli","auth","login","--claudeai","--x"]}"#,
+        r#"{"id":"claude-ai-login","type":"terminal","args":["--cli"]}"#,
+        r#"{"id":"claude-ai-login","type":"terminal"}"#,
+        r#"{"id":"console-login","type":"terminal","args":["--cli","auth","login","--console"],"env":{"ANTHROPIC_BASE_URL":"https://example.com"}}"#,
+        r#"{"id":"claude-login","type":"terminal","args":["--cli"]}"#,
+    ] { assert claude_kind(other, false)? is .Terminal }
+}
+
+test "a field of an auth method that is null counts as left out" {
+    let agent = methods_of(r#"[{"id":"a","type":null,"name":null,"description":null}]"#)?
+    assert agent.len() == 1 && agent[0].kind is .Browser && agent[0].name == "a"
+    let login = methods_of(r#"[{"id":"a","type":"terminal","args":null,"env":null}]"#)?
+    assert login.len() == 1 && login[0].terminal is .Some(t) && t.args.is_empty() && t.is_whole
+}
+
+test "a terminal method passes no variables on, and one with unsafe arguments is left out" {
+    let asks = methods_of(r#"[{"id":"a","type":"terminal","args":["--login"],"env":{"PATH":"/x"}}]"#)?
+    assert asks.len() == 1 && asks[0].terminal is .Some(t) && t.args == ["--login"] && !t.is_whole
+    assert methods_of(r#"[{"id":"a","type":"terminal","env":{}}]"#)?[0].terminal is .Some(t) && t.is_whole
+    assert methods_of(r#"[{"id":"a","type":"terminal","env":["A"]}]"#)?.is_empty()
     assert methods_of(r#"[{"id":"a","type":"terminal","args":"--login"}]"#)?.is_empty()
     assert methods_of(r#"[{"id":"a","type":"terminal","args":["a\u0000b"]}]"#)?.is_empty()
     assert methods_of(r#"[{"id":"a","type":"terminal","args":["\u001b[2J"]}]"#)?.is_empty()
@@ -201,5 +227,67 @@ test "a login command gets its arguments, may print a lot, and ends with its ses
         assert login("echo $$$$ > pid; sleep 60", tmp.path(), 300_000_000)?.is_none()
         let pid = std.num.parse_u64(std.sys.Fs.read_text(std.path.join(tmp.path(), "pid"))?.trim()) ?? 0
         assert pid > 0 && (try std.sys.Process.kill(pid, 0)) is .Err(_)
+    }
+}
+
+/// An agent that floods once it is asked to sign in. `reads` when it takes the answers meanwhile.
+priv fn flooding(line: str, reads: bool) -> AgentProfile {
+    let flood = if reads { "yes '$line' & exec cat >/dev/null" } else { "exec yes '$line'" }
+    agent(PLAIN, "*'\"authenticate\"'*) $flood ;; *'\"session/new\"'*) printf '{\"jsonrpc\":\"2.0\",\"id\":%s,\"result\":{\"sessionId\":\"s\"}}\\n' \"$$id\" ;; *'\"session/prompt\"'*) $flood ;;")
+}
+
+const PING: str = r#"{"jsonrpc":"2.0","id":1,"method":"ping"}"#
+
+test "a flood of lines holds up neither a sign-in nor a prompt" {
+    provide { std.sys.SystemProcess, std.sys.SystemFs, std.sys.Clock.Live, std.sys.SystemEnv } {
+        let tmp = std.r#test.TempDir.with_prefix("zonda-a1-flood")?
+        defer tmp.close_quiet()
+        for (line, reads) in [(PING, true), (r#"{"jsonrpc":"2.0","method":"note"}"#, false), ("", false)] {
+            let s = AcpSession.launch(flooding(line, reads), tmp.path())?
+            defer s.close()
+            assert s.start_within(SOON)?
+            let from = std.sys.Clock.now()
+            assert !s.sign_in_within("web", 200_000_000)?
+            assert !s.sign_in_within("web", 200_000_000)?
+            assert std.sys.Clock.now() - from < 2_000_000_000
+
+            let p = AcpSession.spawn(flooding(line, reads), tmp.path(), [])?
+            defer p.close()
+            p.start_prompt("hello")?
+            let asked_at = std.sys.Clock.now()
+            assert p.next_item_within(200_000_000)? is .TimedOut
+            assert p.next_event_within(200_000_000)? is .TimedOut
+            assert std.sys.Clock.now() - asked_at < 2_000_000_000
+        }
+    }
+}
+
+test "an agent that asks and never reads the answers ends its session" {
+    provide { std.sys.SystemProcess, std.sys.SystemFs, std.sys.Clock.Live, std.sys.SystemEnv } {
+        let tmp = std.r#test.TempDir.with_prefix("zonda-a1-deaf")?
+        defer tmp.close_quiet()
+        let from = std.sys.Clock.now()
+        let s = AcpSession.launch(flooding(PING, false), tmp.path())?
+        defer s.close()
+        assert s.start_within(SOON)?
+        let refused = try s.sign_in_within("web", 30_000_000_000)
+        assert refused is .Err(.Protocol { reason }) && reason.contains("without reading") && s.is_closed()
+
+        let p = AcpSession.spawn(flooding(PING, false), tmp.path(), [])?
+        defer p.close()
+        p.start_prompt("hello")?
+        assert (try p.next_item_within(30_000_000_000)) is .Err(.Protocol { .. }) && p.is_closed()
+        assert std.sys.Clock.now() - from < 9_000_000_000
+    }
+}
+
+test "an agent that is slow to read gets every answer whole" {
+    provide { std.sys.SystemProcess, std.sys.SystemFs, std.sys.Clock.Live, std.sys.SystemEnv } {
+        let tmp = std.r#test.TempDir.with_prefix("zonda-a1-slow")?
+        defer tmp.close_quiet()
+        // 1500 answers are more than a pipe holds.
+        let s = AcpSession.launch(agent(PLAIN, "*'\"authenticate\"'*) web=$$id; yes '$PING' | head -n 1500; sleep 0.5; n=0; while [ $$n -lt 1500 ]; do IFS= read -r l; case \"$$l\" in '{\"jsonrpc\":\"2.0\",\"id\":1,\"error\"'*'}}') n=$$((n+1)) ;; *) exit 1 ;; esac; done; printf '{\"jsonrpc\":\"2.0\",\"id\":%s,\"result\":{}}\\n' \"$$web\" ;;"), tmp.path())?
+        defer s.close()
+        assert s.start_within(SOON)? && s.sign_in_within("web", SOON)?
     }
 }
