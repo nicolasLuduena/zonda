@@ -625,3 +625,48 @@ test "the mixer rests while nobody takes its samples" {
         assert processor_time()? - before < 15
     }
 }
+
+fn settle_film(mut f: Film, p: zonda.doc.Project, view: FilmView, mut sh: ui.Window, most: u64)
+    needs { Media, ui.WindowHost, ui.LinuxGpu, render.Wgpu, render.Memory, render.WgpuCallbacks, text.TextFfi, std.Unsafe, std.sys.Fs, std.sys.Stdio, std.sys.Clock } {
+    for _ in 0..most {
+        std.sys.Clock.sleep(std.time.nanos(HZ120))
+        let now = ui.WindowHost.now_ns()
+        f.pump(p, view, mut sh, now + 2 * HZ120, HZ120)
+        if f.is_settled() { return }
+    }
+}
+
+test "a direct seek clears any stale pending wish so playback stays at the latest scrub position" {
+    provide {
+        Media, ui.WindowHost, ui.LinuxGpu, render.Wgpu, render.Memory, render.WgpuCallbacks, text.HarfBuzz, text.Memory, text.Pens, text.BundledFiles
+        std.Unsafe, std.sys.FsSys, std.sys.SystemFs, std.sys.SystemEnv, std.sys.Clock.Live, std.sys.SystemStdio
+    } {
+        let td = std.r#test.TempDir.with_prefix("film_wish")?
+        defer std.r#test.TempDir.close_quiet(move td)
+        let dir = td.path().clone()
+        let p = zonda.doc.Project.new("Wish", "2026-12-15T10:00:00Z")?
+        add_media(mut p, dir, "quads", "v1_bt709_quads.mp4", .Video, 128, 96)?
+        add_timed(mut p, "c", 128, 96, 2000, [track("v", .Video, [clip("q1", "quads", 0, 1000, 0, 1, 1)?, clip("q2", "quads", 1000, 1000, 0, 1, 1)?])])?
+        let sh = window()
+        let view = FilmView.whole(128, 96)
+        let f = Film.open(p, dir, "c", SLOT, .Off, false)?
+        settle_film(mut f, p, view, mut sh, 120)
+        assert f.is_settled()
+        // Reach the drag state where an older seek waits in `wish` when the prior frame settles.
+        f.seek(ms(200))
+        f.went_ns = 1u64
+        f.seek(ms(800))
+        assert f.wish == .Some(ms(800))
+        f.settled = true
+        // A direct seek before the next pump must forget the stale 800 ms wish.
+        f.seek(ms(1500))
+        assert f.wish is .None
+        assert f.position() == ms(1500)
+        f.play()
+        assert f.position() == ms(1500)
+        pump_live(mut f, p, view, mut sh, 150, ms(1600))
+        assert f.position() > ms(1500)
+        f.close(mut sh)
+        sh.close()
+    }
+}
