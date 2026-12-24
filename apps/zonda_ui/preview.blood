@@ -46,7 +46,10 @@ struct PreviewAnswer { number: u64, made: Result<PreviewMade, NoPreview> }
 enum Taken { Late, Shown, Outdated, Refused { to: PanelId, event: Event } }
 
 /// Who wants which preview now.
-priv struct Wished { from: PanelId, label: str, ask: PreviewAsk, over: Option<OverCanvas>, shown: bool = false }
+priv struct Wished { from: PanelId, label: str, ask: PreviewAsk, over: Option<OverCanvas>, shown: bool = false
+    /// The daemon had another state, or was busy. It is asked again at `retry_at`, after `tries` times.
+    missed: bool = false, retry_at: Option<u64> = .None, tries: u64 = 0
+}
 
 /// The window's side.
 struct Previews {
@@ -60,10 +63,18 @@ struct Previews {
     priv loads: u64 = 0
     /// Since when the picture of the last preview is not needed.
     priv idle_since: Option<u64> = .None
+    /// The frame on the screen shows a preview, or did when the pointer went down.
+    priv drawn: bool = false
+    /// The drag that goes on began in such a frame, so none of it counts.
+    priv pressed: bool = false
 }
 
 /// So long after the last preview its picture stays on the GPU, for the next one to use its texture.
 const PICTURE_REST_NS: u64 = 1_000_000_000
+/// How long a wish waits that met a busy daemon, and how often it is asked again by itself. After that it
+/// is asked when somebody points at the same thing again, or when the project changes.
+const RETRY_NS: u64 = 300_000_000
+const MOST_RETRIES: u64 = 3
 /// How many answers one pump takes in at most, so that a panel which answers every refusal with a new
 /// wish can't hold the window.
 priv const MOST_ANSWERS: u64 = 8
@@ -98,9 +109,9 @@ priv fn Shell.look(s: Shell) -> PreviewLook {
 /// those need the canvas for the real project.
 fn Shell.start_preview(mut s: Shell, from: PanelId, label: str, change: zonda.client.PreviewChange) {
     let .Some(m) = s.desk.mirror else { return }
-    if !s.desk.is_connected() || s.panels.player.playing || s.panels.canvas.manipulation.is_dragging() || s.desk.over_canvas == .Some(.Mask) { return }
+    if !s.desk.is_connected() || s.panels.player.playing || s.panels.canvas.manipulation.is_dragging() || s.panels.timeline.clip_drag is .Some(_) || s.desk.over_canvas == .Some(.Mask) { return }
     let ask = PreviewAsk { project_dir: m.project_dir.clone(), revision: m.revision, loaded: s.previews.loads, change: change.clone(), look: s.look(), at: s.panels.player.position() }
-    let same = if s.previews.wished is .Some(w) { w.ask == ask && w.label == label } else { false }
+    let same = if s.previews.wished is .Some(w) { w.ask == ask && w.label == label && !w.missed } else { false }
     if same { return }
     s.wish_preview(Wished { from, label: label.clone(), ask: move ask, over: s.desk.over_canvas })
 }
@@ -114,7 +125,7 @@ priv fn Shell.wish_preview(mut s: Shell, move wished: Wished) {
 
 /// Does `Ask.EndPreview`: the project is back on the canvas with the next frame.
 fn Shell.end_preview(mut s: Shell) {
-    s.previews = Previews { number: s.previews.number + 1, loads: s.previews.loads, idle_since: s.previews.idle_since }
+    s.previews = Previews { number: s.previews.number + 1, loads: s.previews.loads, idle_since: s.previews.idle_since, drawn: s.previews.drawn, pressed: s.previews.pressed }
     s.desk.preview = Preview {}
 }
 
@@ -140,6 +151,20 @@ fn Shell.keep_preview(mut s: Shell) {
     // What is still on the screen, of this wish or the one before it, was made for the old state.
     if !same_state { s.desk.preview = Preview {} }
     s.wish_preview(move anew)
+}
+
+/// Whether the wish is asked again by itself.
+fn Previews.will_retry(p: Previews) -> bool { p.wished is .Some(w) && w.missed && w.tries < MOST_RETRIES }
+
+/// Asks again for what met a busy daemon, once its time has come. No news come of that, unlike of a project
+/// that changed.
+fn Shell.retry_preview(mut s: Shell, now_ns: u64) {
+    if !s.previews.will_retry() { return }
+    let .Some(w) = s.previews.wished else { return }
+    let again = w.clone()
+    let .Some(at) = again.retry_at else { again.retry_at = .Some(now_ns + RETRY_NS); s.previews.wished = .Some(move again); return }
+    if now_ns < at { return }
+    s.wish_preview(Wished { missed: false, retry_at: .None, tries: again.tries + 1, ..move again })
 }
 
 /// Gives the picture's texture back some time after the last preview, not between two in a row. Says
@@ -172,9 +197,39 @@ fn message_ends_preview(m: PanelMsg) -> bool {
     }
 }
 
+/// Where in a drag this message is, when its place was measured in what the canvas pane shows.
+priv fn drag_of(m: PanelMsg) -> Option<ui.DragKind> {
+    match m {
+        .Canvas(.ViewportDrag(ev)) => .Some(ev.kind)
+        .Canvas(.ScaleHandleDrag { ev, .. }) => .Some(ev.kind)
+        .Timeline(.ClipDrag { event, .. }) => .Some(event.kind)
+        .Timeline(.Scrub { kind, .. }) => .Some(kind)
+        _ => .None
+    }
+}
+
+/// Whether this presses something that only a preview has at that place: a clip, the ruler, a page or the
+/// canvas. Such a press ends the preview and does nothing else, and neither does the drag that it begins.
+/// The buttons of the pane work on the open project and don't count.
+fn Shell.is_press_on_preview(mut s: Shell, m: PanelMsg) -> bool {
+    let shown = s.desk.is_previewing() || s.previews.drawn
+    let .Some(kind) = drag_of(m) else { return shown && (m is .Timeline(.SelectClip { .. }) || m is .Canvas(.SelectPage(_))) }
+    if kind is .Start { s.previews.pressed = shown }
+    let dropped = s.previews.pressed
+    if kind is .End || kind is .Cancel { s.previews.pressed = false }
+    dropped
+}
+
 /// Between two frames: sends the newest wish and takes in what is ready. Without a window it waits for the
 /// answer, as for every action. Says whether the window has to be drawn anew.
 fn Shell.pump_previews(mut s: Shell, jobs: std.sync.Channel<PreviewJob>, answers: std.sync.Channel<PreviewAnswer>, mut sh: ui.Window) -> bool needs { ui.WindowHost } {
+    let changed = s.trade_previews(jobs, answers, mut sh)
+    // The next frame is built from this. Until then a press lands in the one before it.
+    s.previews.drawn = s.desk.is_previewing()
+    changed
+}
+
+priv fn Shell.trade_previews(mut s: Shell, jobs: std.sync.Channel<PreviewJob>, answers: std.sync.Channel<PreviewAnswer>, mut sh: ui.Window) -> bool needs { ui.WindowHost } {
     let changed = false
     for _ in 0..MOST_ANSWERS {
         // Again after each answer: a panel may wish for something else when it hears of a refusal.
@@ -222,8 +277,13 @@ fn Shell.fit_preview(mut s: Shell, move answer: PreviewAnswer, mut sh: ui.Window
             if s.previews.wished is .Some(now) { s.previews.wished = .Some(Wished { shown: true, ..now.clone() }) }
             .Shown
         }
-        // The wish stays. `keep_preview` makes it anew when the project of now is there.
-        .Err(.Outdated) => { s.desk.preview = Preview {}; .Outdated }
+        // The wish stays. `keep_preview` makes it anew when the project of now is there, and `retry_preview`
+        // asks again if none comes.
+        .Err(.Outdated) => {
+            s.desk.preview = Preview {}
+            if s.previews.wished is .Some(now) { s.previews.wished = .Some(Wished { missed: true, retry_at: .None, ..now.clone() }) }
+            .Outdated
+        }
         .Err(.Refused(reason)) => { s.end_preview(); .Refused { to: from, event: .PreviewRefused { label, reason } } }
     }
 }
