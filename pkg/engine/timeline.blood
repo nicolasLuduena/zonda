@@ -160,9 +160,11 @@ pub fn validate_clip_source_bounds(
             let .Some(asset) = media.get_view(check.media_id) else {
                 fail .Doc(.MissingReference { kind: "smart_media", id: check.media_id.clone() })
             }
+            // A photo has no end to run past.
+            if asset.kind is .Image { return }
             if !(asset.kind is .Video) {
                 fail .InvalidTimelineEdit {
-                    reason: "video track clip must reference video SmartMedia",
+                    reason: "video track clip must reference video or image SmartMedia",
                 }
             }
             match asset.duration {
@@ -290,6 +292,23 @@ priv fn check_rational_source_ceiling(
     }
 }
 
+/// A photo on a video track: it has no place in a source and no speed, whatever an edit takes off its start.
+priv fn is_track_photo(track_kind: zonda.doc.TrackKind, media: Map<str, zonda.doc.SmartMedia>, media_id: str) -> bool {
+    track_kind is .Video && media.get_view(media_id) is .Some(asset) && asset.kind is .Image
+}
+
+/// Where `clip` starts in its source once `cut` is taken off its start.
+priv fn source_in_after(
+    clip: zonda.doc.Clip,
+    cut: zonda.time.Ticks,
+    track_kind: zonda.doc.TrackKind,
+    media: Map<str, zonda.doc.SmartMedia>,
+) -> zonda.time.Ticks fails { EngineError } {
+    if is_track_photo(track_kind, media, clip.media_id) { return zonda.time.ZERO }
+    let source_advance = exact_scaled_ticks(cut, clip.playback_rate)?
+    try { clip.source_in.checked_add(source_advance)? } catch { te => fail .Doc(.Time(te)) }
+}
+
 /// Computes `delta * rate` requiring an exact integer tick result (zero remainder),
 /// matching `timeline.rs:exact_scaled_ticks`.
 pub fn exact_scaled_ticks(delta: zonda.time.Ticks, rate: zonda.time.Rational) -> zonda.time.Ticks fails { EngineError } {
@@ -394,6 +413,8 @@ pub fn apply_trim_clip(
     let old_source_in = original.source_in
     let media_id = original.media_id.clone()
     let playback_rate = original.playback_rate
+    // A trim at the start sends a source that moves along.
+    let source_in = if is_track_photo(track.kind, project.media, media_id) { zonda.time.ZERO } else { source_in }
     validate_clip_source_bounds(
         SourceBoundsCheck {
             clip_id: clip_id.clone(),
@@ -499,11 +520,7 @@ pub fn apply_split_clip(
             reason: "left split segment must span at least one source tick",
         }
     }
-    let right_source_in = try {
-        original.source_in.checked_add(source_advance)?
-    } catch {
-        te => fail .Doc(.Time(te)),
-    }
+    let right_source_in = source_in_after(original, left_duration, track.kind, project.media)?
 
     validate_clip_source_bounds(
         SourceBoundsCheck {
@@ -634,7 +651,7 @@ pub fn apply_move_clip(
             let .Some(asset) = project.media.get_view(media_id) else {
                 fail .Doc(.MissingReference { kind: "smart_media", id: media_id.clone() })
             }
-            if !(asset.kind is .Video) {
+            if !(asset.kind is .Video | .Image) {
                 fail .IncompatibleTrackKind {
                     clip_id: clip_id.clone(),
                     target_track_id: to_track_id.clone(),
@@ -858,12 +875,7 @@ pub fn compute_ripple_deleted_clips_for_range(
             } catch {
                 te => fail .Doc(.Time(te)),
             }
-            let source_advance = exact_scaled_ticks(cut_head, clip.playback_rate)?
-            let new_source_in = try {
-                clip.source_in.checked_add(source_advance)?
-            } catch {
-                te => fail .Doc(.Time(te)),
-            }
+            let new_source_in = source_in_after(clip, cut_head, track_kind, media)?
             validate_clip_source_bounds(
                 SourceBoundsCheck {
                     clip_id: clip.id.clone(),
@@ -907,12 +919,7 @@ pub fn compute_ripple_deleted_clips_for_range(
         } catch {
             te => fail .Doc(.Time(te)),
         }
-        let source_advance = exact_scaled_ticks(skip_from_clip_start, clip.playback_rate)?
-        let right_source_in = try {
-            clip.source_in.checked_add(source_advance)?
-        } catch {
-            te => fail .Doc(.Time(te)),
-        }
+        let right_source_in = source_in_after(clip, skip_from_clip_start, track_kind, media)?
 
         validate_clip_source_bounds(
             SourceBoundsCheck {
