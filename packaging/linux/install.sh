@@ -80,10 +80,13 @@ if [[ -L "${PREFIX}" || ( -e "${PREFIX}" && ! -d "${PREFIX}" ) ]]; then
   echo "error: refusing ${PREFIX}: it exists and is not a regular directory" >&2
   exit 1
 fi
-if [[ -L "${PREFIX}/install.json" ]]; then
-  echo "error: refusing ${PREFIX}: its install.json is a symlink" >&2
-  exit 1
-fi
+# The receipt and the list of installed files, which say what to remove.
+for record in install.json share "share/${PKG_NAME}" "share/${PKG_NAME}/files"; do
+  if [[ -L "${PREFIX}/${record}" ]]; then
+    echo "error: refusing ${PREFIX}: its ${record} is a symlink" >&2
+    exit 1
+  fi
+done
 
 # The checks compare where the folders really are, so that no symlink on the way hides one.
 REAL_PREFIX="$(realpath -m -- "${PREFIX}")"
@@ -131,7 +134,8 @@ wrote_icon() {
   local esc="${1//\\/\\\\}"
   esc="${esc//\"/\\\"}"
   [[ -f "$1" && ! -L "$1" && -f "${PREFIX}/install.json" ]] \
-    && grep -Fq "\"${esc}\"" <(sed -n '/^ *"installed_icons":/,/]/p' "${PREFIX}/install.json")
+    && grep -aFq "\"${esc}\"" \
+      <(LC_ALL=C grep -azoE '"installed_icons": *\[([[:space:],]|"([^"\]|\\.)*")*\]' "${PREFIX}/install.json")
 }
 
 # Removes the files that an installation in this folder brought, and the folders that this leaves empty.
