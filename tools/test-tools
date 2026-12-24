@@ -1,6 +1,8 @@
 #!/bin/bash
-# Tests tools/vendor-blood and tools/heavy against data-loss, race, and stale-cache cases.
-# Needs no network. Pass alternate paths as $1 (vendor-blood) and optional $2 (heavy) to test another copy.
+# Tests tools/vendor-blood and tools/heavy against data-loss, race, and stale-cache cases, and that
+# tools/ci-test never passes without having run what it was asked to.
+# Needs no network. Pass alternate paths as $1 (vendor-blood) and optional $2 (heavy) and $3 (ci-test) to
+# test another copy.
 set -euo pipefail
 
 TOOL=$(readlink -f "${1:-$(dirname "$0")/vendor-blood}")
@@ -11,6 +13,7 @@ elif [ -x "$(dirname "$TOOL")/heavy" ]; then
 else
     HEAVY=$(readlink -f "$(dirname "$0")/heavy")
 fi
+CI_TEST=$(readlink -f "${3:-$(dirname "$0")/ci-test}")
 
 TMP=$(mktemp -d "${TMPDIR:-/tmp}/zonda-test-tools.XXXXXX")
 PIDS=()
@@ -647,7 +650,7 @@ else
     fail "6: heavy lock held by background child or after kill (bg_ok=$bg_ok kill_ok=$kill_ok)"
 fi
 
-# --- Case 7 (Fix 4): heavy uses /run/user/<uid>/zonda-heavy.lock and ignores XDG_RUNTIME_DIR ---
+# --- Case 7 (Fix 4): heavy uses /run/user/<uid>/zonda-heavy-cargo.lock and ignores XDG_RUNTIME_DIR ---
 UID_NUM=$(id -u)
 RUN_DIR="/run/user/$UID_NUM"
 if [ -d "$RUN_DIR" ] && [ ! -L "$RUN_DIR" ] && [ -O "$RUN_DIR" ] && [ -w "$RUN_DIR" ]; then
@@ -661,15 +664,15 @@ if [ -d "$RUN_DIR" ] && [ ! -L "$RUN_DIR" ] && [ -O "$RUN_DIR" ] && [ -w "$RUN_D
     H7_CPID=$(cat "$H7_CHILD_FILE" 2>/dev/null || true)
     [ -n "$H7_CPID" ] && PIDS+=("$H7_CPID")
     run_locked=0; tmp_free=0; xdg_empty=0
-    flock -n "$RUN_DIR/zonda-heavy.lock" true 2>/dev/null || run_locked=1
-    flock -n "/tmp/zonda-heavy-$UID_NUM.lock" true 2>/dev/null && tmp_free=1
+    flock -n "$RUN_DIR/zonda-heavy-cargo.lock" true 2>/dev/null || run_locked=1
+    flock -n "/tmp/zonda-heavy-$UID_NUM-cargo.lock" true 2>/dev/null && tmp_free=1
     [ -z "$(ls -A "$FAKE_XDG")" ] && xdg_empty=1
     kill -TERM "$H7_PID" 2>/dev/null || true
     [ -n "$H7_CPID" ] && kill -TERM "$H7_CPID" 2>/dev/null || true
     wait "$H7_PID" 2>/dev/null || true
     [ -n "$H7_CPID" ] && wait "$H7_CPID" 2>/dev/null || true
     if [ "$run_locked" = 1 ] && [ "$tmp_free" = 1 ] && [ "$xdg_empty" = 1 ]; then
-        pass "7: heavy locks $RUN_DIR/zonda-heavy.lock and ignores XDG_RUNTIME_DIR"
+        pass "7: heavy locks $RUN_DIR/zonda-heavy-cargo.lock and ignores XDG_RUNTIME_DIR"
     else
         fail "7: heavy used wrong lock path (run_locked=$run_locked tmp_free=$tmp_free xdg_empty=$xdg_empty)"
     fi
@@ -725,6 +728,90 @@ if run_vb "$R1" "$S1" update "$C3" >/dev/null 2>&1 && [ "$(cat "$R1/vendor/blood
 else
     fail "8b: interrupted first clone broke vendor-blood"
 fi
+
+# --- Case 9: ci-test runs every test of the packages it is given, or fails and says why ---
+# A checkout with a fake `blood`: the tests of package P are the lines of P/tests, `ran` gets what was run, and
+# `summary` replaces the last line of a run. As the real one, it takes `P/` for `P`, and fails without tests.
+# The script gets lists of its own, of tests in these packages.
+C=$TMP/r9
+mkdir -p "$C/tools" "$C/out"
+sed "/^LEFT_OUT=(/,/^)/d; /^ALONE=(/,/^)/d; /^die() /i LEFT_OUT=('mixed.left out' left.one)\nALONE=('mixed.slow one' alone.one alone.two)" \
+    "$CI_TEST" > "$C/tools/ci-test"
+touch "$C/out/zondad" "$C/out/zonda-mock-acp"
+cat > "$C/tools/blood" <<'EOF'
+#!/bin/bash
+shift; json=0; list=0; names=()
+while [ $# -gt 0 ]; do
+    case $1 in
+        --json) json=1 ;;
+        --list) list=1 ;;
+        --exact | --show-output) ;;
+        --slowest) shift ;;
+        -k) names+=("$2"); shift ;;
+        -*) echo "{\"ok\":false,\"message\":\"unknown flag '$1'\"}"; exit 2 ;;
+        *) if [ -f "$1/tests" ]; then mapfile -t -O ${#names[@]} names < "$1/tests"; else refused+=" $1"; fi ;;
+    esac
+    shift
+done
+n=${#names[@]}
+if [ $list = 1 ]; then
+    if [ $json = 1 ]; then jq -cn '{choices: [$ARGS.positional[] | {name: .}]}' --args -- "${names[@]}"
+    elif [ "$n" = 0 ]; then echo "refused$refused: unknown test target"; fi
+    exit $((n ? 0 : 2))
+fi
+printf '%s\n' "${names[@]}" >> ran
+[ ! -f summary ] || { cat summary; exit 0; }
+echo "ok listed=0 picked=$n executed=$n passed=$n failed=0 skipped=0 refused=0"
+EOF
+chmod +x "$C/tools/blood" "$C/tools/ci-test" "$C"/out/*
+mkdir -p "$C"/apps/{plain,empty,mixed,alone,left}; touch "$C"/apps/{plain,empty,mixed,alone,left}/package.blood
+printf 'plain.one\nplain.two words\n' > "$C/apps/plain/tests"
+printf 'mixed.one\nmixed.slow one\nmixed.left out\n' > "$C/apps/mixed/tests"
+printf 'alone.one\nalone.two\n' > "$C/apps/alone/tests"
+printf 'left.one\n' > "$C/apps/left/tests"
+
+# Runs ci-test with the arguments; `rc`, `out` and the sorted names it `ran` tell what it did.
+ci() {
+    rm -f "$C/ran"; rc=0
+    out=$("$C/tools/ci-test" "$@" 2>&1) || rc=$?
+    ran=$(LC_ALL=C sort "$C/ran" 2>/dev/null || true)
+}
+# Case $1: ci-test with the rest of the arguments passes, and runs the tests in $2, one per line, once each.
+ci_runs() {
+    local name=$1 want=$2; shift 2
+    ci "$@"
+    if [ "$rc" = 0 ] && [ "$ran" = "$want" ]; then pass "$name"; else fail "$name" "rc=$rc ran: ${ran:-nothing} / $out"; fi
+}
+# Case $1: ci-test with the rest of the arguments fails, runs nothing, and says $2.
+ci_refuses() {
+    local name=$1 says=$2; shift 2
+    ci "$@"
+    if [ "$rc" != 0 ] && [ -z "$ran" ] && [[ $out == *"$says"* ]]; then pass "$name"
+    else fail "$name" "rc=$rc ran: ${ran:-nothing} / ${out:-no output}"; fi
+}
+MIXED=$'mixed.one\nmixed.slow one'
+ci_runs "9a: ci-test runs every test of a package but those left out" "$MIXED" apps/mixed
+ci_runs "9b: and also with a slash after its name" "$MIXED" apps/mixed/
+ci_runs "9c: and once when it is named twice" "$MIXED" apps/mixed apps/mixed/
+ci_runs "9d: and when all of them run alone" $'alone.one\nalone.two' apps/alone
+ci_refuses "9e: ci-test refuses a package that is not there" apps/gone apps/plain apps/gone
+ci_refuses "9f: ci-test refuses a package without tests, with Blood's words" "unknown test target" apps/plain apps/empty
+ci_refuses "9g: ci-test refuses a flag that Blood doesn't know" --bogus --bogus
+ci_refuses "9h: ci-test refuses a flag that Blood knows" -k -k plain.one
+ci_refuses "9i: ci-test refuses a package whose tests are all left out" "left out" apps/left
+why=
+for summary in 'ok listed=0 picked=2 executed=0 passed=0 failed=0 skipped=2 refused=0' \
+    'ok listed=0 picked=2 executed=2 passed=1 failed=0 skipped=1 refused=0' 'all went well'; do
+    echo "$summary" > "$C/summary"
+    ci apps/plain
+    [ "$rc" != 0 ] || why+="passed with: $summary; "
+done
+rm "$C/summary"
+if [ -z "$why" ]; then pass "9j: ci-test fails unless every test ran and passed"; else fail "9j: ci-test" "$why"; fi
+sed -i 's/slow one/renamed/' "$C/apps/mixed/tests"
+ci_refuses "9k: ci-test refuses a name in its lists that is no longer a test" "mixed.slow one" apps/mixed
+rm "$C/apps/mixed/package.blood"
+ci_refuses "9l: ci-test refuses a name in its lists whose package is gone, whatever it runs" "mixed.left out" apps/plain
 
 echo "Summary: $PASS passed, $FAIL failed"
 [ "$FAIL" -eq 0 ]

@@ -5,34 +5,62 @@ namespace zondad
 const GITIGNORE: str = ".gitignore"
 const GITIGNORE_ENTRY: str = ".zonda/"
 
+/// A project being made: where, and what of it wasn't there before.
+struct NewProject {
+    folder: str
+    made_folder: bool = false
+    made_internals: bool = false
+    ignored: IgnoreChange = .Unchanged
+    saved: bool = false
+}
+
+/// What making the project did to `.gitignore`. `Changed` holds what it said before.
+enum IgnoreChange { Unchanged, New, Changed(Vec<u8>) }
+
 /// Makes an empty project called `title` in `folder`, which may exist but must not hold one yet.
-/// Answers where it really is.
-fn init_project(folder: str, title: str, now: str) -> str needs { std.sys.Fs } fails { EditError } {
-    try {
-        zonda.doc.validate_no_traversal_str(folder)?
-        let project = zonda.doc.Project.new(title, now)?
-        let there = path_exists_follow(folder)
-        if there {
-            let kind = try std.sys.Fs.stat_follow_os(std.path.OsPath.from_str(folder))
-            if !(kind is .Ok(st) && st.kind is .Dir) { fail zonda.doc.DocError.NotADirectory { path: folder.clone() } }
-        } else { make_folder(folder)? }
-        let real = zonda.doc.canonicalize_existing(folder)?
-        if there && zonda.doc.verify_existing_child_within_root(real, zonda.doc.PROJECT_FILE_NAME)? is .Some(_) {
-            fail zonda.doc.DocError.Io { path: real, kind: "ProjectAlreadyExists", detail: "" }
-        }
-        make_internals(real)?
-        ignore_internals(real)?
-        let _ = zonda.doc.save_project_dir(real, project)?
-        real
-    } catch {
-        zonda.doc.DocError.Io { path, kind: "ProjectAlreadyExists", .. } => fail EditError.Refused { status: 400, message: "project already exists at ${path}" },
-        zonda.doc.DocError.Io { path, kind: "NotAFile", .. } => fail EditError.Refused { status: 400, message: "expected a regular file at ${path}" },
-        e => fail EditError.Doc(e),
+/// If it can't, the folder is left as it was.
+fn init_project(folder: str, title: str, now: str) -> NewProject needs { std.sys.Fs } fails { EditError } {
+    let made = NewProject { folder: folder.clone() }
+    let filled = try fill_new_project(mut made, title, now)
+    if filled is .Err(e) {
+        unmake_project(made)
+        fail new_project_error(e.clone())
+    }
+    made
+}
+
+/// Nothing in the folder is looked into or changed before the checks are done.
+fn fill_new_project(mut made: NewProject, title: str, now: str) needs { std.sys.Fs } fails { zonda.doc.DocError } {
+    zonda.doc.validate_no_traversal_str(made.folder)?
+    let project = zonda.doc.Project.new(title, now)?
+    let there = path_exists_follow(made.folder)
+    if there {
+        let kind = try std.sys.Fs.stat_follow_os(std.path.OsPath.from_str(made.folder))
+        if !(kind is .Ok(st) && st.kind is .Dir) { fail zonda.doc.DocError.NotADirectory { path: made.folder.clone() } }
+    } else {
+        make_folder(made.folder)?
+        made.made_folder = true
+    }
+    made.folder = zonda.doc.canonicalize_existing(made.folder)?
+    if there && zonda.doc.verify_existing_child_within_root(made.folder, zonda.doc.PROJECT_FILE_NAME)? is .Some(_) {
+        fail zonda.doc.DocError.Io { path: made.folder.clone(), kind: "ProjectAlreadyExists", detail: "" }
+    }
+    made.made_internals = make_internals(made.folder)?
+    made.ignored = ignore_internals(made.folder)?
+    let _ = zonda.doc.save_project_dir(made.folder, project)?
+    made.saved = true
+}
+
+fn new_project_error(move e: zonda.doc.DocError) -> EditError {
+    match move e {
+        .Io { path, kind: "ProjectAlreadyExists", .. } => EditError.Refused { status: 400, message: "project already exists at ${path}" },
+        .Io { path, kind: "NotAFile", .. } => EditError.Refused { status: 400, message: "expected a regular file at ${path}" },
+        other => EditError.Doc(other),
     }
 }
 
 /// Makes an empty project called `name` in `root/name`.
-fn init_project_in(root: str, name: str, now: str) -> str needs { std.sys.Fs } fails { EditError } {
+fn init_project_in(root: str, name: str, now: str) -> NewProject needs { std.sys.Fs } fails { EditError } {
     let (real_root, valid) = try {
         let valid = zonda.doc.validate_project_name(name)?
         zonda.doc.validate_no_traversal_str(root)?
@@ -44,10 +72,54 @@ fn init_project_in(root: str, name: str, now: str) -> str needs { std.sys.Fs } f
     } catch { e => fail EditError.Doc(e) }
     let target = std.path.join(real_root, valid)
     let made = init_project(target, valid, now)?
-    if made != real_root && !made.starts_with(if real_root == "/" { "/" } else { "${real_root}/" }) {
+    if made.folder != real_root && !made.folder.starts_with(if real_root == "/" { "/" } else { "${real_root}/" }) {
+        unmake_project(made)
         fail EditError.Doc(.PathTraversal { path: target })
     }
     made
+}
+
+/// Opens the project just made and puts it on the list of recent ones. If either fails, what was
+/// made goes again.
+fn open_new_project(
+    made: NewProject,
+    config: str,
+    lock: view std.sync.Shared<std.sync.Mutex<u8>>,
+) -> Session needs { std.sys.Clock, std.sys.Fs } fails { EditError } {
+    let opened = try {
+        let s = Session.open(made.folder)?
+        list_opened(lock, config, made.folder, s.store.project().title)?
+        s
+    }
+    match move opened {
+        .Ok(s) => s,
+        .Err(e) => {
+            unmake_project(made)
+            fail e
+        },
+    }
+}
+
+/// Takes back what was made, as far as that works: the failure that led here is the one to report.
+fn unmake_project(made: NewProject) needs { std.sys.Fs } {
+    let ignore = std.path.join(made.folder, GITIGNORE)
+    let _ = made.saved && remove_quiet(std.path.join(made.folder, zonda.doc.PROJECT_FILE_NAME))
+    let _ = match made.ignored {
+        .Unchanged => true,
+        .New => remove_quiet(ignore),
+        .Changed(before) => {
+            let put_back = try std.sys.Fs.write_atomic(ignore, before.view_of())
+            put_back.is_ok()
+        },
+    }
+    // With the `/` only an empty folder goes, not what somebody put there in the meantime.
+    let _ = made.made_internals && remove_quiet("${std.path.join(made.folder, zonda.doc.INTERNALS_DIR_NAME)}/")
+    let _ = made.made_folder && remove_quiet("${made.folder}/")
+}
+
+fn remove_quiet(path: str) -> bool needs { std.sys.Fs } {
+    let gone = try std.sys.Fs.remove(path)
+    gone.is_ok()
 }
 
 fn io_doc_error(path: str, kind: std.sys.IoKind) -> zonda.doc.DocError {
@@ -59,30 +131,39 @@ fn make_folder(path: str) needs { std.sys.Fs } fails { zonda.doc.DocError } {
     try { std.sys.Fs.make_dir_all(path)? } catch { std.sys.IoError { kind, .. } => fail io_doc_error(path, kind) }
 }
 
-fn make_internals(folder: str) needs { std.sys.Fs } fails { zonda.doc.DocError } {
+/// Answers whether they weren't there yet.
+fn make_internals(folder: str) -> bool needs { std.sys.Fs } fails { zonda.doc.DocError } {
     if zonda.doc.verify_existing_child_within_root(folder, zonda.doc.INTERNALS_DIR_NAME)? is .Some(there) {
         if !registry_path_is_dir(there) { fail zonda.doc.DocError.NotADirectory { path: there } }
-        return
+        return false
     }
     make_folder(std.path.join(folder, zonda.doc.INTERNALS_DIR_NAME))?
+    true
 }
 
 /// Keeps `.zonda/` out of the project's Git history, leaving what `.gitignore` says already.
-fn ignore_internals(folder: str) needs { std.sys.Fs } fails { zonda.doc.DocError } {
+fn ignore_internals(folder: str) -> IgnoreChange needs { std.sys.Fs } fails { zonda.doc.DocError } {
     let text = ""
+    let change = IgnoreChange.New
     if zonda.doc.verify_existing_child_within_root(folder, GITIGNORE)? is .Some(path) {
-        // The folder is anybody's: opening a pipe here would wait for a writer that never comes.
-        let raw = try { read_bounded_regular_file(path, zonda.doc.ParseLimits.default().max_bytes)? } catch {
-            RegistryError.Doc(e) => fail e,
-            RegistryError.Io { path, kind, .. } => fail io_doc_error(path, kind),
-            _ => fail zonda.doc.DocError.Io { path, kind: "NotAFile", detail: "" },
-        }
+        let raw = read_ignore_file(path)?
         text = std.text.from_utf8_slice(raw) ?? fail zonda.doc.DocError.InvalidUtf8 { valid_up_to: 0, detail: "invalid utf-8 sequence in ${GITIGNORE}" }
-        for line in text.lines() { if line.trim() == GITIGNORE_ENTRY || line.trim() == ".zonda" { return } }
+        for line in text.lines() { if line.trim() == GITIGNORE_ENTRY || line.trim() == ".zonda" { return .Unchanged } }
         if text != "" && !text.ends_with("\n") { text.push("\n") }
+        change = .Changed(move raw)
     }
     text.push("${GITIGNORE_ENTRY}\n")
     let _ = zonda.doc.write_atomic(folder, GITIGNORE, std.bytes.of_str(text))?
+    change
+}
+
+/// The folder is anybody's: opening a pipe here would wait for a writer that never comes.
+fn read_ignore_file(path: str) -> Vec<u8> needs { std.sys.Fs } fails { zonda.doc.DocError } {
+    try { read_bounded_regular_file(path, zonda.doc.ParseLimits.default().max_bytes)? } catch {
+        RegistryError.Doc(e) => fail e,
+        RegistryError.Io { path: at, kind, .. } => fail io_doc_error(at, kind),
+        _ => fail zonda.doc.DocError.Io { path: path.clone(), kind: "NotAFile", detail: "" },
+    }
 }
 
 /// Where new projects go when the request does not say: `resolve_projects_dir` of

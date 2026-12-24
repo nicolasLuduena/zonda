@@ -1,0 +1,88 @@
+#!/bin/bash
+# Runs the tests of the packages it is given as CI does: all of them but those in LEFT_OUT. It fails when
+# there is anything that it was asked to run and didn't.
+#   tools/ci-test apps/zonda_ui apps/text
+# Build zondad and zonda-mock-acp into out/ first for apps/zonda_ui. Without them some tests fail, and others
+# print "skipped" and pass, so a "skipped" in the output is a failure here.
+set -euo pipefail
+cd "$(dirname "$0")/.."
+
+# Every test that CI leaves out, by its full name, with the reason above it.
+LEFT_OUT=(
+    # They start `zonda-mock-media-tool`, which has not been written in Blood yet. Without it they pass
+    # without testing anything, here and on every other machine.
+    'zonda_ui.panels.generate.live_daemon_roundtrip_image_gen_video_gen_and_audio_synth'
+    'zonda_ui.panels.mask.headless_live_daemon_inpaint_mask_overlay_draw_cancel_and_erase_e2e'
+    'zonda_ui.panels.mask.daemon_connection_and_bridge_matte_segment_end_to_end'
+    # Must draw a film more than 40 times in half a second of real time. GitHub's runners have no GPU, and
+    # drawing on their CPU gets to 21, even with nothing else running.
+    'zonda_ui.panels.player.while it plays the window is never built, and looks as if it had been'
+)
+
+# Tests that come close to a time limit, their own or the 30 seconds that Blood gives any test. GitHub's
+# slower runners keep them within it only while no other test runs.
+ALONE=(
+    'zonda_ui.panels.chat.benchmark: 500 chat turns scroll and layout under 8 ms per frame'
+    'zonda_ui.panels.timeline.strips: benchmark 1-hour project scroll refresh under 8 ms'
+    'zonda_ui.panels.player.playback at 120 Hz in the whole app: paused, played and paused again, autoplay, Spanish'
+    'zonda_ui.panels.projects.headless_deliverables_sidebar_list_create_rename_switch_en_es_e2e'
+    'zonda_ui.panels.time_travel.headless live UI: open drawer, create checkpoint, restore, undo, redo in EN and ES'
+    'zonda_ui.panels.layers.headless layers tree toggles reorder undo redo in en and es'
+    'text.outline programs that draw nothing still use up the outline budget'
+    'text.charstring variations use up the outline budget each time they apply'
+    'text.dual-table hostile fonts cannot bypass outline cost accounting'
+    'text.accents that are not in the font use up the outline budget'
+)
+
+die() { echo "ci-test: $*" >&2; exit 1; }
+[ $# -gt 0 ] || { echo "usage: ci-test PACKAGE..." >&2; exit 2; }
+export ZONDA_DAEMON_BIN=$PWD/out/zondad ZONDA_MOCK_ACP_BIN=$PWD/out/zonda-mock-acp
+for bin in "$ZONDA_DAEMON_BIN" "$ZONDA_MOCK_ACP_BIN"; do
+    [ -x "$bin" ] || echo "ci-test: $bin is not built, so the tests that start it will fail" >&2
+done
+
+# GitHub's runner leaves files of its own open in every program that it starts, and a test checks that
+# the daemon's programs get none.
+for fd in "/proc/$$/fd"/*; do
+    fd=${fd##*/}
+    [ "$fd" -le 2 ] || [ "$fd" = 255 ] || exec {fd}>&-
+done
+
+# The names of all tests of the packages.
+all=
+for package in "$@"; do
+    [ -f "$package/package.blood" ] || die "not the folder of a package: $package"
+    list=$(tools/blood test --list --json "$package" | jq -r '.choices[].name') \
+        || { tools/blood test --list "$package" >&2 || true; die "Blood finds no tests in $package"; }
+    all+=$list$'\n'
+done
+all=$(LC_ALL=C sort -u <<< "${all%$'\n'}")
+
+# A name in the lists above that is no longer a test must not go unnoticed.
+for name in "${LEFT_OUT[@]}" "${ALONE[@]}"; do
+    package=${name%%.*}
+    [ -f "apps/$package/package.blood" ] || die "there is no package $package, for the test: $name"
+    [[ $'\n'$all != *$'\n'"$package".* ]] || grep -qxF -- "$name" <<< "$all" || die "there is no test called: $name"
+done
+# grep fails when it prints nothing.
+left_out=$(grep -xF -f <(printf '%s\n' "${LEFT_OUT[@]}") <<< "$all") || true
+alone=$(grep -xF -f <(printf '%s\n' "${ALONE[@]}") <<< "$all") || true
+together=$(grep -vxF -f <(printf '%s\n' "${LEFT_OUT[@]}" "${ALONE[@]}") <<< "$all") || true
+[ -n "$together$alone" ] || die "all tests of $* are left out"
+
+log=$(mktemp); trap 'rm -f "$log"' EXIT
+failed=0
+# Runs the tests named, one per line, at the same time. Blood may not answer from an earlier run.
+run() {
+    local name n picks=()
+    while IFS= read -r name; do picks+=(-k "$name"); done <<< "$1"
+    n=$((${#picks[@]} / 2))
+    BLOOD_NO_VERDICT_CACHE=1 tools/blood test --exact --slowest 10 --show-output "${picks[@]}" 2>&1 | tee "$log" || failed=1
+    grep -qx "ok listed=0 picked=$n executed=$n passed=$n failed=0 skipped=0 refused=0" "$log" \
+        || { echo "ci-test: not all of these $n tests ran and passed" >&2; failed=1; }
+    if grep '^skipped' "$log"; then echo "ci-test: the tests above did nothing" >&2; failed=1; fi
+}
+[ -z "$together" ] || run "$together"
+while IFS= read -r name; do [ -z "$name" ] || run "$name"; done <<< "$alone"
+[ -z "$left_out" ] || printf 'Left out, for the reasons in tools/ci-test:\n%s\n' "$left_out"
+exit $failed

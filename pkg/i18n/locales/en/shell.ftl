@@ -152,7 +152,7 @@ slide-strip-card-tooltip = Select page { $index }: { $name } ({ $width } × { $h
 slide-strip-tx-add-page = Add page
 slide-strip-tx-reorder-page = Reorder page
 tx-dispatch-failed = Could not apply edit: { $reason }
-edit-refused-other-project = Not applied: “{ $project }” was no longer the open project. Neither project was changed. Open “{ $project }” and try again.
+edit-refused-other-project = Not applied: “{ $project }” was no longer the open project. Open “{ $project }” and try again.
 
 # 120Hz In-Process Video Playback, Transport & HUD Telemetry (U4c)
 pane-canvas-video-title = Canvas and timeline
@@ -689,6 +689,7 @@ chat-attach-search-placeholder = Search Smart Media and Copy Docs…
 chat-attach-chip-copy-doc = Copy Doc
 chat-attach-remove-tooltip = Remove attachment
 chat-attach-drop-hint = Drop files here to attach
+chat-recap-notice = { $agent } can't reopen this chat. Your next message will include a summary of it.
 chat-model-label = Model
 chat-model-tooltip = Choose the model for this thread
 chat-effort-label = Effort
