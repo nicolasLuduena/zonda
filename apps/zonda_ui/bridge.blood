@@ -55,6 +55,12 @@ priv const LISTEN_MS: u64 = 15
 priv const IDLE_NS: u64 = 1_000_000_000
 /// How long the daemon has to say that it is alive after a connection broke.
 priv const ALIVE_MS: u64 = 250
+/// How many calls about agents may wait at once: a check of each of the four, an install and a
+/// sign-in.
+priv const AGENT_CALLERS: u64 = 6
+
+/// A call about an agent, which may take minutes. `side` is what the worker knew when it came.
+priv struct AgentCall { id: u64, route: str, body: str, side: Worker }
 
 struct Worker {
     paths: zonda.client.DaemonPaths
@@ -77,6 +83,49 @@ fn work(
     paths: zonda.client.DaemonPaths,
     launch: LaunchConfig,
     move dev_active: Option<std.sync.Shared<std.sync.Atomic<u8>>> = .None,
+) needs { std.sys.Env, std.sys.Fs, std.os.Libc, std.sys.Process, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.Stdio, std.tasks.Tasks } {
+    let agent_calls = std.sync.Channel.new<AgentCall>(0)
+    defer { std.sync.Channel.release(move agent_calls) }
+    let closing = std.sync.Atomic.new(false)
+    scope {
+        let callers = Vec.new_linear<std.tasks.Task<(), std.tasks.NoError>>()
+        for _ in 0..AGENT_CALLERS { callers.push_linear(fork { call_agents(agent_calls, news, closing) }) }
+        serve_orders(orders, news, agent_calls, paths, launch, move dev_active)
+        // Nobody waits for these any more, and a sign-in may go on for minutes.
+        closing.store(true, .SeqCst)
+        std.sync.Channel.close(agent_calls)
+        for one in move callers { std.tasks.Task.join_ok(move one) }
+    }
+}
+
+/// Does the calls about agents, so that no other request waits for them.
+priv fn call_agents(calls: std.sync.Channel<AgentCall>, news: std.sync.Channel<News>, closing: std.sync.Atomic<bool>)
+    needs { std.sys.Fs, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Stdio } {
+    loop {
+        let got = try calls.recv()
+        let .Ok(call) = move got else { return }
+        let started = std.sys.Clock.now()
+        let outcome = try {
+            let reply = call.side.the_client()?.call_agent(call.route, call.body, || !closing.load(.SeqCst))?
+            call.side.log_daemon("POST", call.route, true, started, "")
+            Outcome.Ok(move reply)
+        } catch {
+            err => {
+                call.side.log_daemon("POST", call.route, false, started, err.message())
+                Outcome.Err { key: "", reason: err.message() }
+            }
+        }
+        tell(news, News.Done { id: call.id, outcome: move outcome })
+    }
+}
+
+priv fn serve_orders(
+    orders: std.sync.Channel<Request>,
+    news: std.sync.Channel<News>,
+    agent_calls: std.sync.Channel<AgentCall>,
+    paths: zonda.client.DaemonPaths,
+    launch: LaunchConfig,
+    move dev_active: Option<std.sync.Shared<std.sync.Atomic<u8>>>,
 ) needs { std.sys.Env, std.sys.Fs, std.os.Libc, std.sys.Process, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.Stdio } {
     defer {
         if move dev_active is .Some(flag) { std.sync.Shared.release_atomic<u8>(move flag) }
@@ -112,7 +161,7 @@ fn work(
             if got is .Err(.Closed) { break }
             if move got is .Ok(request) { next = .Some(move request) }
         }
-        if move next is .Some(request) { w.serve(move request, mut ws, news) }
+        if move next is .Some(request) { w.serve(move request, mut ws, news, agent_calls) }
         else if ws is .Some(_) { w.listen(mut ws, news) }
         else if w.client is .Some(_) { w.listen_again(mut ws, news, "no event stream") }
     }
@@ -269,7 +318,7 @@ priv fn Worker.refresh(mut w: Worker) needs { std.sys.Net, std.sys.Poll, std.sys
 }
 
 /// Does one request and says how it ended, after the news that it caused.
-priv fn Worker.serve(mut w: Worker, move r: Request, mut ws: Option<zonda.client.WsStream>, news: std.sync.Channel<News>)
+priv fn Worker.serve(mut w: Worker, move r: Request, mut ws: Option<zonda.client.WsStream>, news: std.sync.Channel<News>, agent_calls: std.sync.Channel<AgentCall>)
     needs { std.sys.Env, std.sys.Fs, std.os.Libc, std.sys.Process, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.Stdio } {
     if w.client is .None {
         let again = try w.connect()
@@ -282,6 +331,10 @@ priv fn Worker.serve(mut w: Worker, move r: Request, mut ws: Option<zonda.client
     }
     if r.project_dir is .Some(dir) && !(w.mirror is .Some(m) && m.project_dir == dir) {
         tell(news, News.Done { id: r.id, outcome: .Refused { project_dir: dir.clone() } })
+        return
+    }
+    if r.order is .Call { route, body: .Some(body) } && zonda.client.agent_call_limit_ms(route) is .Some(_) {
+        let _ = agent_calls.send(AgentCall { id: r.id, route: route.clone(), body: body.clone(), side: w.beside() })
         return
     }
     let method = order_method(r.order)
@@ -302,6 +355,14 @@ priv fn Worker.serve(mut w: Worker, move r: Request, mut ws: Option<zonda.client
         }
     }
     tell(news, News.Done { id: r.id, outcome: move outcome })
+}
+
+/// What a call needs that is made beside the worker.
+priv fn Worker.beside(w: Worker) -> Worker {
+    Worker {
+        paths: w.paths.clone(), url: w.url.clone(), client: w.client.clone()
+        trace_enabled: w.trace_enabled, trace_path: w.trace_path.clone(), trace_start_ns: w.trace_start_ns, trace_secrets: w.trace_secrets.clone()
+    }
 }
 
 priv fn order_method(order: Order) -> str {

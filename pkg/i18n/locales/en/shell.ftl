@@ -985,3 +985,8 @@ inpaint-mask-err-layer-hidden = Make this Image Layer visible before running Mag
 inpaint-mask-err-empty-mask = Draw at least one box or brush mask region before submitting.
 inpaint-mask-err-prompt-too-long = Prompt exceeds the maximum allowed byte length.
 inpaint-mask-err-invalid-request = Mask edit request failed validation bounds.
+
+# Signing in to an agent (redesign A1)
+chat-agent-status-signed-out = Signed out
+chat-agent-status-signed-out-help = { $agent } is installed, but nobody is signed in to it.
+chat-turn-signed-out = The agent is signed out. Sign in to it, then send this again.
