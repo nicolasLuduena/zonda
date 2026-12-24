@@ -70,14 +70,15 @@ Good to know:
 
 ## Checking
 
-From `blood/`:
+From the repo root:
 
 ```sh
 tools/blood check zonda_ui && tools/blood lint zonda_ui
-ZONDA_DAEMON_BIN=/path/to/zondad tools/blood test apps/zonda_ui
+tools/blood build zondad.main -o out/zondad && tools/blood build mock_acp.main -o out/zonda-mock-acp
+ZONDA_DAEMON_BIN=$PWD/out/zondad ZONDA_MOCK_ACP_BIN=$PWD/out/zonda-mock-acp tools/blood test apps/zonda_ui
 ```
 
-Without `zondad`, the tests in `live_tests.blood` print "skipped" and pass. With Blood's own `zondad`, give them the mock agent that does without brand kits (#214): `ZONDA_MOCK_ACP_BIN=$PWD/tools/x2/mock_tools/mock_acp_left_out.py X2_FROZEN_MOCK_ACP=$bin/zonda-mock-acp`.
+Without `zondad`, the tests in `live_tests.blood` print "skipped" and pass. Those that chat also need the mock agent.
 
 Against the Rust window, for both languages and layouts:
 
@@ -90,10 +91,10 @@ tools/compare-ui apps/zonda_ui/flows/frame.json --app zonda_ui.main --place 13 -
 `compare.json` needs a project with a chat turn in it. Make one with the mock agent, in a copy, and give both windows that copy:
 
 ```sh
-bin=${CARGO_TARGET_DIR:-$HOME/.cache/zonda/harness/target}/debug; dir=$(mktemp -d)
-export ZONDA_DAEMON_BIN=$bin/zondad ZONDA_MOCK_ACP_BIN=$bin/zonda-mock-acp
+tools/blood build zonda_ui.main -o out/zonda_ui; dir=$(mktemp -d)
+export ZONDA_DAEMON_BIN=$PWD/out/zondad ZONDA_MOCK_ACP_BIN=$PWD/out/zonda-mock-acp
 cp -r apps/zonda_ui/flows/compare-project "$dir/project"
-$bin/zonda-ui --script apps/zonda_ui/flows/compare-seed.json --snap "$dir/seed.png" -- \
+out/zonda_ui --script apps/zonda_ui/flows/compare-seed.json --snap "$dir/seed.png" -- \
   --runtime-dir "$dir/run" --config-dir "$dir/config" --projects-dir "$dir/projects" --project "$dir/project" \
   --chat-profile mock --chat-thread thread-diff --chat-prompt "[mcp-edit] Update slide title and launch copy"
 tools/compare-ui apps/zonda_ui/flows/compare.json --app zonda_ui.main --place 13 --size 17 \

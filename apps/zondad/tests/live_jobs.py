@@ -3,8 +3,8 @@
 
     live_jobs.py ZONDAD [--pairs N] [--mock-acp MOCK_ACP] [--compare FROZEN_ZONDAD]
 
-`blood test` checks the same rules against stand-ins. MOCK_ACP is the frozen
-`zonda-mock-acp-left-out`; with it, an agent makes pictures in a chat. FROZEN_ZONDAD is the daemon of
+`blood test` checks the same rules against stand-ins. MOCK_ACP is the mock
+agent of `apps/mock_acp`; with it, an agent makes pictures in a chat. FROZEN_ZONDAD is the daemon of
 `crates/`; with it, cutouts and edits inside a mask are also asked of that one, on its own, which must
 do and say the same. Everything happens in a temporary folder with a daemon of its own, which is
 stopped at the end.
