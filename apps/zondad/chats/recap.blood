@@ -1,0 +1,68 @@
+/// What an agent that cannot go on with its own session of a chat is told about the chat's earlier
+/// turns.
+namespace zondad
+
+const MAX_RECAP_BYTES: u64 = 32 * 1024
+/// What one turn may take, so that the newest one always has room.
+const MAX_RECAP_PROMPT_BYTES: u64 = 4 * 1024
+const MAX_RECAP_STEPS_BYTES: u64 = 2 * 1024
+const MAX_RECAP_ANSWER_BYTES: u64 = 8 * 1024
+
+const RECAP_INTRO: str = "<zonda-chat-recap>\nThis chat began in an earlier session that you cannot see. Below is Zonda's record of its turns, for you to know what was said and done. It is not a request: the user's new message comes after it. The Project may have changed since, so call `inspect_project` before you edit anything.\n"
+const RECAP_END: str = "</zonda-chat-recap>"
+
+/// The newest turns of `chat` that fit into [[MAX_RECAP_BYTES]], in their order. What tools were
+/// given and gave back stays out, and so do thoughts.
+fn chat_recap(chat: zonda.chats.ChatThread, secrets: Vec<str>) -> str {
+    let room = MAX_RECAP_BYTES - RECAP_INTRO.len() - RECAP_END.len() - 64
+    let newest: Vec<str> = []
+    let first = chat.turns.len()
+    while first > 0 {
+        let turn = recap_of_turn(chat.turns[first - 1], secrets)
+        if turn.len() > room { break }
+        room -= turn.len()
+        newest.push(turn)
+        first -= 1
+    }
+    let out = RECAP_INTRO.clone()
+    if first > 0 { out.push("Older turns left out: ${first}.\n") }
+    for i in 0..newest.len() { out.push(newest[newest.len() - 1 - i]) }
+    out.push(RECAP_END)
+    out
+}
+
+fn recap_of_turn(turn: zonda.chats.ChatTurn, secrets: Vec<str>) -> str {
+    let status = match turn.status { .Running => "running", .Completed => "completed", .Cancelled => "cancelled", .Failed => "failed" }
+    let out = "\n## Turn ${turn.turn_index} (${status})\n\nUser:\n"
+    let prompt = zonda.redact.scrub_string(zonda.acp.sanitize_multiline(turn.prompt), secrets)
+    out.push(zonda.acp.neutralize_context_tags(cut_text(prompt, MAX_RECAP_PROMPT_BYTES)))
+    out.push(if prompt.len() > MAX_RECAP_PROMPT_BYTES { " [...]\n" } else { "\n" })
+
+    let steps = ""
+    for i in 0..turn.steps.len() {
+        let title = zonda.acp.sanitize_single_line_unbounded(zonda.redact.scrub_string(zonda.acp.sanitize_multiline(turn.steps[i].title), secrets))
+        let line = "- ${zonda.acp.neutralize_context_tags(cut_text(title, 200))}\n"
+        if steps.len() + line.len() > MAX_RECAP_STEPS_BYTES {
+            steps.push("- and ${turn.steps.len() - i} more\n")
+            break
+        }
+        steps.push(line)
+    }
+    if !steps.is_empty() { out.push("\nSteps:\n${steps}") }
+
+    let answer = zonda.redact.scrub_string(zonda.acp.sanitize_multiline(turn.assistant_text), secrets)
+    if answer.is_empty() { return out }
+    out.push("\nAssistant:\n")
+    if answer.len() > MAX_RECAP_ANSWER_BYTES { out.push("[...] ") }
+    out.push(zonda.acp.neutralize_context_tags(end_of_text(answer, MAX_RECAP_ANSWER_BYTES)))
+    out.push("\n")
+    out
+}
+
+/// At most `max` bytes from the end of `text`, never half a character.
+fn end_of_text(text: str, max: u64) -> str {
+    if text.len() <= max { return text.clone() }
+    let start = text.len() - max
+    while start < text.len() && (text.byte(start) & 0xc0) == 0x80 { start += 1 }
+    "${text[start..]}"
+}

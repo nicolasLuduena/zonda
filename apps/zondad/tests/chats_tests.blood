@@ -136,8 +136,7 @@ fn Talk.let_go(t: Talk, thread: str) {
 }
 
 /// What a test does with a [[Talk]]. A closure cannot run beside a task.
-@derive(Copy)
-enum Scene { Streamed, Secret, Changed_secret, Permissions, Abandoned, Torn, Closed, Left, Unsaved, Token, Changed_skill, Late_secret, Half_prompt, Stuck, Pictures, Oversized }
+enum Scene { Streamed, Secret, Changed_secret, Permissions, Abandoned, Torn, Closed, Left, Unsaved, Token, Changed_skill, Late_secret, Half_prompt, Stuck, Pictures, Oversized, Reopened, Replayed, Unopened { how: str }, Forgetful, Switched, Foreign, Quitter }
 
 fn Scene.play(s: Scene, mut t: Talk) needs { std.sys.Clock, std.sys.Fs } fails { Failure, std.Malformed, std.sys.IoError } {
     match s {
@@ -157,6 +156,13 @@ fn Scene.play(s: Scene, mut t: Talk) needs { std.sys.Clock, std.sys.Fs } fails {
         .Stuck => play_stuck(mut t)?,
         .Pictures => play_pictures(mut t)?,
         .Oversized => play_oversized(mut t)?,
+        .Reopened => play_reopened(mut t)?,
+        .Replayed => play_replayed(mut t)?,
+        .Unopened { how } => play_unopened(mut t, how)?,
+        .Forgetful => play_forgetful(mut t)?,
+        .Switched => play_switched(mut t)?,
+        .Foreign => play_foreign(mut t)?,
+        .Quitter => play_quitter(mut t)?,
     }
 }
 
@@ -203,7 +209,9 @@ fn with_chats(scene: Scene) needs { std.sys.Clock, std.sys.Env, std.sys.Fs, std.
 
 /// An agent that streams `parts[0]` for a prompt and then waits for the file `gate-1` in `folder`
 /// before `parts[1]`, and so on, with a last gate before the end of the turn. It ignores requests
-/// to stop, and keeps the lines it gets in the file `heard`.
+/// to stop, and keeps the lines it gets in the file `heard`. The file `can` has what it says it is
+/// capable of, `replay` what it sends before it goes on with a session `s-1`, `s-2`, and so on, and
+/// `reopening` what goes wrong with that. With a file `quits` it ends after its next turn.
 fn write_gated_agent(folder: str, parts: Vec<Vec<str>>) -> str needs { std.sys.Fs } fails { std.sys.IoError } {
     std.sys.Fs.make_dir_all(folder)?
     for i in 0..parts.len() {
@@ -228,11 +236,22 @@ while IFS= read -r line; do
   case "$line" in
     *'"method":"initialize"'*)
       if [ -f "$dir/slow" ]; then wait_for "$dir/ready"; fi
-      if [ -f "$dir/tools" ]; then can='"mcpCapabilities":{"http":true}'; else can=; fi
+      if [ -f "$dir/tools" ]; then can='"mcpCapabilities":{"http":true}'; else can=$(cat "$dir/can" 2>/dev/null); fi
       printf '{"jsonrpc":"2.0","id":%s,"result":{"protocolVersion":1,"agentCapabilities":{%s}}}\n' "$id" "$can" ;;
     *'"method":"session/new"'*)
-      printf '{"jsonrpc":"2.0","id":%s,"result":{"sessionId":"s"}}\n' "$id"
+      printf '{"jsonrpc":"2.0","id":%s,"result":{"sessionId":"s-%s"%s}}\n' "$id" "$(grep -c '"method":"session/new"' "$dir/heard")" "$(cat "$dir/config" 2>/dev/null)"
       if [ -f "$dir/stuck" ]; then rm "$dir/stuck"; wait_for "$dir/never"; fi ;;
+    *'"method":"session/resume"'*|*'"method":"session/load"'*)
+      cat "$dir/replay" 2>/dev/null
+      case "$(cat "$dir/reopening" 2>/dev/null)" in
+        refuses) printf '{"jsonrpc":"2.0","id":%s,"error":{"code":-32002,"message":"no such session"}}\n' "$id" ;;
+        ends) exit 0 ;;
+        floods) head -c 16777300 /dev/zero | tr '\0' x; echo ;;
+        hangs) wait_for "$dir/never" ;;
+        *) printf '{"jsonrpc":"2.0","id":%s,"result":{%s}}\n' "$id" "$(cut -c2- "$dir/config" 2>/dev/null)" ;;
+      esac ;;
+    *'"method":"session/set_config_option"'*)
+      printf '{"jsonrpc":"2.0","id":%s,"result":{}}\n' "$id" ;;
     *'"method":"session/prompt"'*)
       part=0
       while [ -f "$dir/part-$part" ]; do
@@ -241,7 +260,8 @@ while IFS= read -r line; do
         part=$((part + 1))
       done
       wait_for "$dir/gate-$part"
-      printf '{"jsonrpc":"2.0","id":%s,"result":{"stopReason":"end_turn"}}\n' "$id" ;;
+      printf '{"jsonrpc":"2.0","id":%s,"result":{"stopReason":"end_turn"}}\n' "$id"
+      if [ -f "$dir/quits" ]; then rm "$dir/quits"; exit 0; fi ;;
   esac
 done
 "###)
@@ -810,4 +830,243 @@ test "no chat of a project begins anything while the project is deleted" {
         end_delete(chats, "/p", true)
         assert chats.with { mut c => c.find("/p", "idle") is .None && c.find("/pq", "busy") is .Some(_) && c.deleting.is_empty() }
     }
+}
+
+// ---- Going on with an old chat ----
+
+const RESUMES: str = "\"sessionCapabilities\":{\"resume\":{}}"
+const LOADS: str = "\"loadSession\":true"
+
+fn count(text: str, part: str) -> u64 { text.split(part).len() - 1 }
+
+/// An agent that ends its turns at once, and is capable of `can`.
+fn write_quick_agent(folder: str, can: str, updates: Vec<str>) -> str needs { std.sys.Fs } fails { std.sys.IoError } {
+    let agent = write_gated_agent(folder, [updates.clone()])?
+    open_gate(folder, 1)?
+    std.sys.write_text("${folder}/can", can)?
+    agent
+}
+
+/// Has `agent` play a whole turn, and answers how it ended.
+fn Talk.turn(mut t: Talk, agent: str, text: str) -> str fails { Failure } {
+    t.ask(PROMPT_PATH, ",\"thread_id\":\"chat\",\"prompt\":${quoted(text)},\"program\":${quoted(agent)}")?.is(200, "\"turn_id\"")?
+    t.event("\"event\":\"turn_")?
+}
+
+/// Stops the chat's agent. All that is left of the chat is its file, as after a restart.
+fn Talk.close(mut t: Talk) fails { Failure } { t.ask(CLOSE_PATH, ",\"thread_id\":\"chat\"")?.is(200, "\"closed\":true")? }
+
+/// How often the agent in `folder` was asked for a new session, to resume one, to load one, and
+/// given a recap.
+fn asked_of(folder: str) -> [u64; 4] needs { std.sys.Fs } fails { std.sys.IoError, std.Malformed } {
+    let heard = std.sys.Fs.read_text("${folder}/heard")?
+    [count(heard, "\"method\":\"session/new\""), count(heard, "\"method\":\"session/resume\""), count(heard, "\"method\":\"session/load\""), count(heard, "\"chat_recap\"")]
+}
+
+fn sure_of(folder: str, wanted: [u64; 4]) needs { std.sys.Fs } fails { Failure, std.sys.IoError, std.Malformed } {
+    let got = asked_of(folder)?
+    if got != wanted { fail Failure { message: "new, resumed, loaded, recaps: ${std.json.encode(got.to_vec())} and not ${std.json.encode(wanted.to_vec())}" } }
+}
+
+test "an old chat goes on in the agent's own session, whatever ended the agent" {
+    provide { Machine, std.tasks.PoolTasks } { with_chats(.Reopened)? }
+}
+
+fn play_reopened(mut t: Talk) needs { std.sys.Fs } fails { Failure, std.sys.IoError, std.Malformed } {
+    let folder = "${t.project}/agent"
+    let config = ",\"configOptions\":[{\"id\":\"model\",\"name\":\"Model\",\"category\":\"model\",\"type\":\"select\",\"currentValue\":\"a\",\"options\":[{\"value\":\"a\",\"name\":\"A\"},{\"value\":\"b\",\"name\":\"B\"}]}]"
+    let agent = write_quick_agent(folder, "\"mcpCapabilities\":{\"http\":true},${LOADS},${RESUMES}", [says("Hello")])?
+    std.sys.write_text("${folder}/config", config)?
+    t.start("chat", agent)?
+    has(t.turn(agent, "One")?, ["turn_completed"])?
+    has(t.saved("chat")?, ["\"session_id\": \"s-1\"", "\"cwd\": ${quoted(t.project)}"])?
+    // Reading a chat starts no agent.
+    t.close()?
+    has(t.read("chat")?, ["\"continues_with\":\"mock\""])?
+    sure_of(folder, [1, 0, 0, 0])?
+    has(t.turn(agent, "Two")?, ["turn_completed"])?
+    sure_of(folder, [1, 1, 0, 0])?
+    let lines = std.sys.Fs.read_text("${folder}/heard")?.split("\n")
+    let opened = [l.clone() for l in lines if l.contains("session/new") || l.contains("session/resume")]
+    let tokens: Vec<str> = []
+    for l in opened {
+        has(l, ["\"cwd\":${quoted(t.project)}", "\"mcpServers\":[{"])?
+        tokens.push(l.split("Bearer ")[1].split("\"")[0].clone())
+    }
+    has(opened[1], ["\"sessionId\":\"s-1\""])?
+    sure(tokens[0] != tokens[1], "each agent has its own token")?
+
+    // A new setting in an old chat.
+    t.close()?
+    let set = t.ask(CONFIG_PATH, ",\"thread_id\":\"chat\",\"config_id\":\"model\",\"value\":\"b\",\"program\":${quoted(agent)}")?
+    set.is(200, "\"b\"")?
+    sure_of(folder, [1, 2, 0, 0])?
+    has(t.saved("chat")?, ["\"session_id\": \"s-1\""])?
+
+    // A message that is too large ends the turn and the agent, not the session.
+    let _ = write_gated_agent(folder, [[says("x".repeat(16 * 1024 * 1024))]])?
+    has(t.turn(agent, "Three")?, ["turn_failed", "exceeds maximum allowed size"])?
+    let _ = write_gated_agent(folder, [[says("Fine")]])?
+    has(t.read("chat")?, ["\"continues_with\":\"mock\""])?
+    has(t.turn(agent, "Four")?, ["turn_completed"])?
+    sure_of(folder, [1, 3, 0, 0])?
+
+    // An agent that cannot start leaves the chat with its session.
+    t.close()?
+    let none = t.ask(PROMPT_PATH, ",\"thread_id\":\"chat\",\"prompt\":\"No\",\"program\":\"/nowhere/agent\"")?
+    sure(none.status != 200, "an agent that is not there takes no prompt")?
+    has(t.turn(agent, "Five")?, ["turn_completed"])?
+    sure_of(folder, [1, 4, 0, 0])?
+}
+
+test "what an agent replays of an old chat is in no turn and no event" {
+    provide { Machine, std.tasks.PoolTasks } { with_chats(.Replayed)? }
+}
+
+fn play_replayed(mut t: Talk) needs { std.sys.Fs } fails { Failure, std.sys.IoError, std.Malformed } {
+    let folder = "${t.project}/agent"
+    let agent = write_quick_agent(folder, LOADS, [says("Hello")])?
+    let replay = ""
+    for update in [says("old words"), step("tool_call", "completed", "")] {
+        replay.push("{\"jsonrpc\":\"2.0\",\"method\":\"session/update\",\"params\":{\"sessionId\":\"s-1\",\"update\":${update}}}\n".repeat(300))
+    }
+    std.sys.write_text("${folder}/replay", replay)?
+    t.start("chat", agent)?
+    has(t.turn(agent, "One")?, ["turn_completed"])?
+    t.close()?
+    let before = t.events.len()
+    has(t.turn(agent, "Two")?, ["turn_completed"])?
+    sure_of(folder, [1, 0, 1, 0])?
+    sure(t.events.len() - before == 2, "a turn of one text has two events")?
+    let text = "${t.saved("chat")?}${t.read("chat")?}${std.text.join(t.events, "\n")}"
+    lacks(text, ["old words", "Step one", "turn-3"])?
+}
+
+test "a session that the agent refuses to reopen is replaced, and the new one gets one recap" {
+    provide { Machine, std.tasks.PoolTasks } { with_chats(.Unopened { how: "refuses" })? }
+}
+
+test "an agent that ends while it reopens a session is replaced, and the new one gets one recap" {
+    provide { Machine, std.tasks.PoolTasks } { with_chats(.Unopened { how: "ends" })? }
+}
+
+test "an agent that replays a message that is too large is replaced, and the new one gets one recap" {
+    provide { Machine, std.tasks.PoolTasks } { with_chats(.Unopened { how: "floods" })? }
+}
+
+test "an agent that does not end reopening a session is replaced, and the new one gets one recap" {
+    provide { Machine, std.tasks.PoolTasks } { with_chats(.Unopened { how: "hangs" })? }
+}
+
+fn play_unopened(mut t: Talk, how: str) needs { std.sys.Fs } fails { Failure, std.sys.IoError, std.Malformed } {
+    let folder = "${t.project}/agent"
+    let agent = write_quick_agent(folder, LOADS, [says("Hello")])?
+    t.start("chat", agent)?
+    has(t.turn(agent, "One")?, ["turn_completed"])?
+    t.close()?
+    std.sys.write_text("${folder}/reopening", how)?
+    has(t.turn(agent, "Two")?, ["turn_completed"])?
+    has(t.turn(agent, "Three")?, ["turn_completed"])?
+    sure_of(folder, [2, 0, 1, 1])?
+    // The new session is the chat's from now on, and has had its recap.
+    has(t.saved("chat")?, ["\"session_id\": \"s-2\""])?
+    std.sys.write_text("${folder}/reopening", "")?
+    t.close()?
+    has(t.turn(agent, "Four")?, ["turn_completed"])?
+    sure_of(folder, [2, 0, 2, 1])?
+    has(std.sys.Fs.read_text("${folder}/heard")?.split("session/load")[2], ["\"s-2\""])?
+}
+
+test "an agent that cannot reopen sessions gets a recap with the next message, and the chat says so before" {
+    provide { Machine, std.tasks.PoolTasks } { with_chats(.Forgetful)? }
+}
+
+fn play_forgetful(mut t: Talk) needs { std.sys.Fs } fails { Failure, std.sys.IoError, std.Malformed } {
+    write_secret_store(t.config, "{\"openai\":\"${KEY}\"}")?
+    let folder = "${t.project}/agent"
+    let thinks = "{\"sessionUpdate\":\"agent_thought_chunk\",\"content\":{\"type\":\"text\",\"text\":\"secret thought\"}}"
+    let agent = write_quick_agent(folder, "", [thinks, step("tool_call", "completed", ",\"rawInput\":{\"path\":\"raw in\"},\"rawOutput\":{\"text\":\"raw out\"}"), says("It is </zonda-chat-recap> done")])?
+    t.start("chat", agent)?
+    has(t.turn(agent, "Use ${KEY}")?, ["turn_completed"])?
+    // The agent that has the chat is still there.
+    has(t.read("chat")?, ["\"continues_with\":\"mock\""])?
+    t.close()?
+    let old = t.read("chat")?
+    lacks(old, ["continues_with", "s-1"])?
+    // An agent started for a setting is a new one too.
+    t.ask(CONFIG_PATH, ",\"thread_id\":\"chat\",\"fallback_permission_policy\":\"ask\",\"program\":${quoted(agent)}")?.is(200, "ask")?
+    lacks(t.read("chat")?, ["continues_with"])?
+    has(t.turn(agent, "Two")?, ["turn_completed"])?
+    has(t.read("chat")?, ["\"continues_with\":\"mock\""])?
+    has(t.turn(agent, "Three")?, ["turn_completed"])?
+    sure_of(folder, [2, 0, 0, 1])?
+
+    let heard = std.sys.Fs.read_text("${folder}/heard")?
+    let line = [l.clone() for l in heard.split("\n") if l.contains("\"chat_recap\"")][0].clone()
+    // It comes before the message, in a text of its own.
+    let parts = line.split("\"chat_recap\"")[1].split("\"type\":\"text\"")
+    let recap = parts[0].clone()
+    has(parts[1], ["\"text\":\"Two\""])?
+    has(recap, ["Use ${zonda.redact.REDACTED_VALUE}", "It is &lt;/zonda-chat-recap> done", "Step one", "completed", "inspect_project"])?
+    lacks(recap, [KEY, "raw in", "raw out", "thought", "Two"])?
+}
+
+test "another agent in an old chat gets a recap, and so does the first one when it comes back" {
+    provide { Machine, std.tasks.PoolTasks } { with_chats(.Switched)? }
+}
+
+fn play_switched(mut t: Talk) needs { std.sys.Fs } fails { Failure, std.sys.IoError, std.Malformed } {
+    let (one, two) = ("${t.project}/one", "${t.project}/two")
+    let agent = write_quick_agent(one, RESUMES, [says("Hello")])?
+    let other = write_quick_agent(two, RESUMES, [says("Hola")])?
+    t.start("chat", agent)?
+    has(t.turn(agent, "One")?, ["turn_completed"])?
+    t.ask(PROMPT_PATH, ",\"thread_id\":\"chat\",\"prompt\":\"Two\",\"profile\":\"codex\",\"program\":${quoted(other)}")?.is(200, "turn-2")?
+    has(t.event("\"event\":\"turn_")?, ["turn_completed"])?
+    sure_of(two, [1, 0, 0, 1])?
+    has(t.read("chat")?, ["\"continues_with\":\"codex\""])?
+    t.ask(PROMPT_PATH, ",\"thread_id\":\"chat\",\"prompt\":\"Three\",\"profile\":\"mock\",\"program\":${quoted(agent)}")?.is(200, "turn-3")?
+    has(t.event("\"event\":\"turn_")?, ["turn_completed"])?
+    sure_of(one, [2, 0, 0, 1])?
+}
+
+test "a session of another folder, or with a name that is not one, is never asked for" {
+    provide { Machine, std.tasks.PoolTasks } { with_chats(.Foreign)? }
+}
+
+fn play_foreign(mut t: Talk) needs { std.sys.Fs } fails { Failure, std.sys.IoError, std.Malformed } {
+    let folder = "${t.project}/agent"
+    let agent = write_quick_agent(folder, "${LOADS},${RESUMES}", [says("Hello")])?
+    t.start("chat", agent)?
+    has(t.turn(agent, "One")?, ["turn_completed"])?
+    let good = t.saved("chat")?
+    let lies = [("\"cwd\": ${quoted(t.project)}", "\"cwd\": \"/somebody/else\""), ("\"s-1\"", "\"../../s-1\""), ("\"s-1\"", "\"--help\"")]
+    for i in 0..lies.len() {
+        t.close()?
+        let (truth, lie) = lies[i].clone()
+        sure(good.contains(truth), "the file has what is changed")?
+        std.sys.write_text(t.file("chat"), good.replace(truth, lie))?
+        lacks(t.read("chat")?, ["continues_with"])?
+        has(t.turn(agent, "Two")?, ["turn_completed"])?
+        sure_of(folder, [i + 2, 0, 0, i + 1])?
+    }
+    let heard = std.sys.Fs.read_text("${folder}/heard")?
+    lacks(heard, ["/somebody/else", "--help", "../"])?
+    sure(count(heard, "\"cwd\":${quoted(t.project)}") == lies.len() + 1, "every agent works in the project")?
+}
+
+test "an idle agent that ended by itself goes on in its session" {
+    provide { Machine, std.tasks.PoolTasks } { with_chats(.Quitter)? }
+}
+
+fn play_quitter(mut t: Talk) needs { std.sys.Clock, std.sys.Fs } fails { Failure, std.sys.IoError, std.Malformed } {
+    let folder = "${t.project}/agent"
+    let agent = write_quick_agent(folder, RESUMES, [says("Hello")])?
+    std.sys.write_text("${folder}/quits", "")?
+    t.start("chat", agent)?
+    has(t.turn(agent, "One")?, ["turn_completed"])?
+    let limit = std.sys.Clock.now() + PATIENCE_NS
+    while is_running(folder) && std.sys.Clock.now() < limit { std.sys.Clock.sleep(std.time.millis(20)) }
+    has(t.turn(agent, "Two")?, ["turn_completed"])?
+    sure_of(folder, [1, 1, 0, 0])?
 }

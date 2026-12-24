@@ -142,9 +142,14 @@ fn named_chat(body: [u8]) -> (str, str) needs { std.sys.Fs } fails { EditError }
 
 // ---- Reading and starting chats ----
 
-fn chat_reply(project: str, chat: zonda.chats.ChatThread, live_sequence: Option<u64>) -> Reply {
-    let live = if live_sequence is .Some(n) { ",\"live_sequence\":${n}" } else { "" }
-    Reply { status: 200, body: "{\"project_dir\":${quoted(project)},\"thread\":${std.json.encode(chat)}${live}}" }
+/// `knows` is the agent that has or can reopen the chat's session. Every other one gets a recap
+/// with the next prompt. What the session is called concerns nobody else.
+fn chat_reply(project: str, chat: zonda.chats.ChatThread, live_sequence: Option<u64>, knows: Option<zonda.chats.AgentProfileKind>) -> Reply {
+    let shown = chat.clone()
+    shown.agent_session = .None
+    let more = if live_sequence is .Some(n) { ",\"live_sequence\":${n}" } else { "" }
+    if knows is .Some(kind) { more.push(",\"continues_with\":${std.json.encode(kind)}") }
+    Reply { status: 200, body: "{\"project_dir\":${quoted(project)},\"thread\":${std.json.encode(shown)}${more}}" }
 }
 
 fn ChatDesk.start_chat(d: ChatDesk, body: [u8], settings: ChatSettingsConfig) -> Reply needs { std.sys.Clock, std.sys.Env, std.sys.Fs, std.sys.Process, std.sys.Random } fails { EditError } {
@@ -167,7 +172,7 @@ fn ChatDesk.start_chat(d: ChatDesk, body: [u8], settings: ChatSettingsConfig) ->
         let clean = clean_thread(chat, d.secrets())
         let _ = store.save_thread(clean)?
         d.chats.with { mut c => c.choose_agent(project, thread, profile) }
-        chat_reply(project, clean, .None)
+        chat_reply(project, clean, .None, .None)
     } catch { e => fail EditError.Chat(e) }
 }
 
@@ -182,7 +187,12 @@ fn list_chats(body: [u8]) -> Reply needs { std.sys.Fs } fails { EditError } {
 fn ChatDesk.get_chat(d: ChatDesk, body: [u8]) -> Reply needs { std.sys.Clock, std.sys.Fs, std.sys.Stdio } fails { EditError } {
     let (project, thread) = named_chat(body)?
     let (chat, live) = try { d.read_chat(project, thread)? } catch { e => fail EditError.Chat(e) }
-    chat_reply(project, chat, live)
+    let knows: Option<zonda.chats.AgentProfileKind> = .None
+    if chat.agent_session is .Some(session) && !session.needs_recap && session.cwd == project {
+        let can_reopen = session.can_reopen && zonda.acp.is_safe_session_id(session.session_id)
+        if can_reopen || d.chats.with({ mut c => c.has_agent(project, thread) }) { knows = .Some(session.profile) }
+    }
+    chat_reply(project, chat, live, knows)
 }
 
 /// What a turn changed, which is worked out from its two snapshots when the chat does not say.
@@ -350,7 +360,9 @@ fn ChatDesk.prepare_turn(
     let clean = clean_thread(chat, secrets)
     let _ = store.save_thread(clean)?
     let bytes = std.json.encode_pretty(clean).len() + 1
-    let live = LiveTurn.new(turn, less(less(zonda.acp.DEFAULT_MAX_CHAT_FILE_BYTES, bytes), TURN_END_BYTES), secrets)
+    // The agent's session is written down while the turn runs.
+    let kept_free = TURN_END_BYTES + SESSION_BYTES + quoted(key.project).len()
+    let live = LiveTurn.new(turn, less(less(zonda.acp.DEFAULT_MAX_CHAT_FILE_BYTES, bytes), kept_free), secrets)
     let is_live = d.chats.with { mut c => c.set_live(key.id, live, agent.profile) }
     if !is_live {
         d.put_back(key, before)
@@ -398,7 +410,7 @@ fn ChatDesk.change_config(d: ChatDesk, who: u64, body: [u8], settings: ChatSetti
             let agent = choose_agent(choice, known, chat, settings)?
             let has_turn = d.chats.with { mut c => c.wants_turn(key.id) }
             if agent.afresh && has_turn { fail zonda.acp.AcpError.TurnInProgress }
-            ConfigChange { who, request: asked.clone(), profile: agent.profile, afresh: agent.afresh, preferences: read_preferences(chat.preferences) }
+            ConfigChange { who, request: asked.clone(), profile: agent.profile, afresh: agent.afresh, preferences: read_preferences(chat.preferences), chat: OldChat { session: chat.agent_session.clone(), has_turns: !chat.turns.is_empty() } }
         }
         match move prepared {
             .Ok(change) => if !d.hand_in(key, .Config { change }) { fail zonda.acp.AcpError.SessionClosed },
