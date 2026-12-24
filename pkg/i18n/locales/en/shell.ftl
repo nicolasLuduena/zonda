@@ -37,12 +37,8 @@ stage-empty-subtitle = Name a new project, or open an existing folder.
 stage-project-path-label = WORKSPACE PATH
 stage-mirror-heading = READ-ONLY MIRROR
 stage-deliverables-count = { $count ->
-    [one] 1 deliverable
-   *[other] { $count } deliverables
-}
-stage-compositions-count = { $count ->
-    [one] 1 composition
-   *[other] { $count } compositions
+    [one] 1 output
+   *[other] { $count } outputs
 }
 stage-ws-live = WS Live
 stage-ws-syncing = Syncing…
@@ -736,7 +732,7 @@ inspector-color-label = Color
 inspector-language-label = Language
 inspector-media-heading = Source media
 inspector-media-id-label = Picture
-inspector-dimensions-label = Dimensions
+inspector-dimensions-label = Size
 inspector-timing-heading = Timing
 inspector-clip-in-label = Starts at
 inspector-clip-duration-label = Lasts
@@ -890,7 +886,7 @@ media-jobs-action-failed = Media job action failed: { $reason }
 cmd-category-layer = Layer
 cmd-layer-remove-background-title = Remove Background
 inspector-remove-background-button = Remove Background
-matte-segment-setup-hint = Configure a matte_segment Media Tool plugin to enable background removal.
+matte-segment-setup-hint = Add a plugin that removes backgrounds to use this.
 matte-segment-running-hint = Removing background…
 matte-segment-select-image-hint = Select an Image layer to remove its background.
 matte-segment-replace-layer-label = Replace Layer Asset
@@ -1089,6 +1085,7 @@ versions-days-ago = { $count ->
 versions-go-back-to = Go back to { $name }
 versions-compare = Compare
 versions-compare-tooltip = See it side by side with how it is now
+preview-says = Preview: { $name }
 brand-colors = Colors
 brand-fonts = Fonts
 brand-logo = Logo
@@ -1101,16 +1098,19 @@ brand-everywhere = Changes it everywhere it is used.
 brand-mix-hue = Hue
 brand-mix-strength = Strength
 brand-mix-light = Brightness
-brand-empty = This project has no colors or fonts of its own yet. Take them from the design, and changing one later changes it everywhere.
+brand-empty = This project has no colors or fonts of its own yet. Take those it is made with, and changing one later changes it everywhere.
 brand-empty-design = This project has no colors or fonts of its own yet. Add a color, or put something on a page to take them from.
-brand-take = Use the colors and fonts in this project
-brand-color-primary = Main
+brand-take = Take them from the design
+brand-color-primary = Primary
 brand-color-accent = Accent
-brand-color-secondary = Second
+brand-color-secondary = Secondary
 brand-color-text = Text
+brand-color-surface = Surface
+brand-color-background = Background
 brand-color-numbered = Color { $number }
 brand-font-heading = Headings
 brand-font-text = Text
+brand-font-mono = Fixed width
 brand-font-numbered = Font { $number }
 brand-logo-choose = Choose
 brand-logo-replace = Replace
@@ -1120,6 +1120,6 @@ brand-logo-none = Choose one of the project’s pictures, and it is always at ha
 brand-logo-no-pictures = This project has no pictures yet.
 brand-logo-import = Go to Media
 brand-voice-hint = How your brand talks. Your AI reads this.
-brand-voice-placeholder = Friendly and short. No exclamation marks.
+brand-voice-placeholder = Friendly and short.
 brand-tx-use = Use a brand color or font
 brand-tx-change = Change the brand

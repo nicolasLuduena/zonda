@@ -37,12 +37,8 @@ stage-empty-subtitle = Ponle nombre a un proyecto nuevo o abre una carpeta exist
 stage-project-path-label = RUTA DEL ESPACIO
 stage-mirror-heading = ESPEJO DE SOLO LECTURA
 stage-deliverables-count = { $count ->
-    [one] 1 entregable
-   *[other] { $count } entregables
-}
-stage-compositions-count = { $count ->
-    [one] 1 composición
-   *[other] { $count } composiciones
+    [one] 1 salida
+   *[other] { $count } salidas
 }
 stage-ws-live = WS Activo
 stage-ws-syncing = Sincronizando…
@@ -736,7 +732,7 @@ inspector-color-label = Color
 inspector-language-label = Idioma
 inspector-media-heading = Medio de origen
 inspector-media-id-label = Imagen
-inspector-dimensions-label = Medidas
+inspector-dimensions-label = Tamaño
 inspector-timing-heading = Tiempos
 inspector-clip-in-label = Empieza en
 inspector-clip-duration-label = Dura
@@ -890,7 +886,7 @@ media-jobs-action-failed = Error en el trabajo multimedia: { $reason }
 cmd-category-layer = Capa
 cmd-layer-remove-background-title = Quitar fondo
 inspector-remove-background-button = Quitar fondo
-matte-segment-setup-hint = Configura un complemento Media Tool matte_segment para habilitar la eliminación de fondo.
+matte-segment-setup-hint = Añade un complemento que quite fondos para usarlo.
 matte-segment-running-hint = Quitando el fondo…
 matte-segment-select-image-hint = Selecciona una capa de imagen para quitar su fondo.
 matte-segment-replace-layer-label = Reemplazar activo de capa
@@ -1089,6 +1085,7 @@ versions-days-ago = { $count ->
 versions-go-back-to = Volver a { $name }
 versions-compare = Comparar
 versions-compare-tooltip = Verla lado a lado con cómo está ahora
+preview-says = Vista previa: { $name }
 brand-colors = Colores
 brand-fonts = Tipografías
 brand-logo = Logo
@@ -1101,16 +1098,19 @@ brand-everywhere = Lo cambia en todos los sitios donde se usa.
 brand-mix-hue = Tono
 brand-mix-strength = Intensidad
 brand-mix-light = Brillo
-brand-empty = Este proyecto aún no tiene colores ni tipografías propios. Tómalos del diseño y, si después cambias uno, cambiará en todas partes.
+brand-empty = Este proyecto aún no tiene colores ni tipografías propios. Toma los que ya usa y, si después cambias uno, cambiará en todas partes.
 brand-empty-design = Este proyecto aún no tiene colores ni tipografías propios. Añade un color, o pon algo en una página para tomarlos de ahí.
-brand-take = Usar los colores y tipografías de este proyecto
+brand-take = Usar los del diseño
 brand-color-primary = Principal
 brand-color-accent = Acento
 brand-color-secondary = Secundario
 brand-color-text = Texto
+brand-color-surface = Superficie
+brand-color-background = Fondo
 brand-color-numbered = Color { $number }
 brand-font-heading = Títulos
 brand-font-text = Texto
+brand-font-mono = Ancho fijo
 brand-font-numbered = Tipografía { $number }
 brand-logo-choose = Elegir
 brand-logo-replace = Cambiar
@@ -1120,6 +1120,6 @@ brand-logo-none = Elige una de las imágenes del proyecto y la tendrás siempre 
 brand-logo-no-pictures = Este proyecto aún no tiene imágenes.
 brand-logo-import = Ir a Medios
 brand-voice-hint = Cómo habla tu marca. Tu IA lee esto.
-brand-voice-placeholder = Cercana y breve. Sin signos de exclamación.
+brand-voice-placeholder = Cercana y breve.
 brand-tx-use = Usar un color o tipografía de la marca
 brand-tx-change = Cambiar la marca
