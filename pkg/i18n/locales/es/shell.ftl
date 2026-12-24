@@ -443,9 +443,9 @@ layers-lock-lock-tooltip = Bloquear capa { $name }
 layers-lock-unlock-tooltip = Desbloquear capa { $name }
 layers-locked-badge = Bloqueada
 layers-move-up-label = Subir capa
-layers-move-up-tooltip = Subir { $name } en el orden de apilamiento
+layers-move-up-tooltip = Trae { $name } un lugar hacia delante, Alt+Arriba
 layers-move-down-label = Bajar capa
-layers-move-down-tooltip = Bajar { $name } en el orden de apilamiento
+layers-move-down-tooltip = Lleva { $name } un lugar hacia atrás, Alt+Abajo
 layers-tx-toggle-visibility = Alternar visibilidad de capa
 layers-tx-toggle-lock = Alternar bloqueo de capa
 layers-tx-reorder = Reordenar capa
@@ -1057,3 +1057,7 @@ outputs-delete = Eliminar
 outputs-copy-name = { $name } (copia)
 outputs-tx-duplicate = Duplicar { $name }
 outputs-tx-delete = Eliminar { $name }
+layers-caption-words = { $count ->
+    [one] { $count } palabra
+   *[other] { $count } palabras
+}

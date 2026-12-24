@@ -443,9 +443,9 @@ layers-lock-lock-tooltip = Lock layer { $name }
 layers-lock-unlock-tooltip = Unlock layer { $name }
 layers-locked-badge = Locked
 layers-move-up-label = Move layer up
-layers-move-up-tooltip = Move { $name } forward in stacking order
+layers-move-up-tooltip = Move { $name } to the front by one, Alt+Up
 layers-move-down-label = Move layer down
-layers-move-down-tooltip = Move { $name } backward in stacking order
+layers-move-down-tooltip = Move { $name } to the back by one, Alt+Down
 layers-tx-toggle-visibility = Toggle layer visibility
 layers-tx-toggle-lock = Toggle layer lock
 layers-tx-reorder = Reorder layer
@@ -1057,3 +1057,7 @@ outputs-delete = Delete
 outputs-copy-name = { $name } copy
 outputs-tx-duplicate = Duplicate { $name }
 outputs-tx-delete = Delete { $name }
+layers-caption-words = { $count ->
+    [one] { $count } word
+   *[other] { $count } words
+}
