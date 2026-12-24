@@ -55,6 +55,9 @@ pub struct State {
     pub composer_ui: ChatComposerUiState = ChatComposerUiState {}
     pub submit_pending: bool = false
     pub pending_prompt: Option<str> = .None
+    /// What was asked from the command bar and isn't known to be sent. It outlives a change of project,
+    /// so that a refusal can still put it into the message box.
+    asked: Option<str> = .None
     pub pending_attachments: Vec<StagedChatAttachment> = []
     pub pending_submit: Option<PendingChatPrompt> = .None
     pub pending_config: Option<PendingChatConfig> = .None
@@ -659,7 +662,7 @@ priv fn choose_category_option(
 /// Sends `text` as a message of its own; the draft and its attachments stay. What can't be sent now is
 /// added to the draft, so that it isn't lost.
 priv fn ask_for(mut s: State, text: str, desk: zonda_ui.Desk, mut out: zonda_ui.Out) {
-    if pane_is_turn_running(s.pane) || s.submit_pending || desk.mirror is .None || !s.pane.can_submit_prompt(text) {
+    if pane_is_turn_running(s.pane) || s.submit_pending || s.asked is .Some(_) || desk.mirror is .None || zonda.doc.is_blank(text) {
         write_draft(mut s, text)
         return
     }
@@ -668,6 +671,20 @@ priv fn ask_for(mut s: State, text: str, desk: zonda_ui.Desk, mut out: zonda_ui.
     submit_composer(mut s, desk, mut out)
     s.composer_input = draft
     s.pane.staged_attachments_val = move staged
+    if s.submit_pending { s.asked = .Some(text.clone()) } else { write_draft(mut s, text) }
+}
+
+/// Puts what was not sent back into the message box: what was asked from the command bar after the
+/// draft, what was sent from the box itself only while nothing newer stands there.
+priv fn give_back(mut s: State) {
+    if std.mem.replace(mut s.asked, .None) is .Some(text) {
+        s.pending_prompt = .None
+        write_draft(mut s, text)
+    } else if std.mem.replace(mut s.pending_prompt, .None) is .Some(pending) && s.composer_input.is_empty() {
+        s.composer_input = pending
+    }
+    let attachments = std.mem.replace(mut s.pending_attachments, [])
+    s.pane.restore_pending_attachments(move attachments)
 }
 
 priv fn write_draft(mut s: State, text: str) {
@@ -750,13 +767,7 @@ priv fn restore_failed_submit(mut s: State, desk: zonda_ui.Desk, mut out: zonda_
     request_chat_agent_check(mut s, desk, mut out, true)
     s.submit_pending = false
     s.pending_submit = .None
-    if std.mem.replace(mut s.pending_prompt, .None) is .Some(pending) {
-        if s.composer_input.is_empty() {
-            s.composer_input = pending
-        }
-    }
-    let pending_att = std.mem.replace(mut s.pending_attachments, [])
-    s.pane.restore_pending_attachments(move pending_att)
+    give_back(mut s)
     s.pane.set_cancel_requested(false)
     s.pane.set_chat_error(.Some(desk.say_about("chat-action-failed", "reason", reason)))
 }
@@ -1099,9 +1110,8 @@ pub fn hear(mut s: State, event: zonda_ui.Event, desk: zonda_ui.Desk, mut out: z
                 s.pane.set_cancel_requested(false)
             } else if tag == TAG_PROMPT || tag == TAG_PROMPT_START {
                 s.submit_pending = false
-                s.pending_prompt = .None
-                s.pending_attachments.clear()
                 s.pending_submit = .None
+                give_back(mut s)
             } else if tag == TAG_CONFIG_START || config_tag_profile(tag).is_some() {
                 s.pending_config = .None
             } else if agent_check_tag_profile(tag) is .Some(profile) {
@@ -1306,7 +1316,11 @@ priv fn handle_answer(
         return
     }
     if tag == TAG_PROMPT_START {
-        let .Some(pending) = std.mem.replace(mut s.pending_submit, .None) else { return }
+        let .Some(pending) = std.mem.replace(mut s.pending_submit, .None) else {
+            // The project or the connection went meanwhile, so the prompt itself was never sent.
+            if !s.submit_pending { give_back(mut s) }
+            return
+        }
         let .Some(dir) = desk.project_dir() else {
             restore_failed_submit(mut s, desk, mut out, "no active project")
             return
@@ -1365,6 +1379,7 @@ priv fn handle_answer(
                         let pending_attachments = std.mem.replace(mut s.pending_attachments, [])
                         let prompt = std.mem.replace(mut s.pending_prompt, .None) ?? (if pending_submit is .Some(p) { p.prompt.clone() } else { "" })
                         s.submit_pending = false
+                        s.asked = .None
                         if desk.is_open(ack.project_dir) {
                             s.pane.begin_optimistic_turn(
                                 ack.thread_id.clone(),
