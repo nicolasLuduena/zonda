@@ -765,8 +765,8 @@ turn-receipt-compare-tooltip = Comparar antes y después en el visor
 turn-receipt-undo = Deshacer turno
 turn-receipt-undo-tooltip = Restaurar el proyecto a la instantánea capturada antes de este turno
 turn-receipt-summary-deliverables = { $count ->
-    [one] 1 entregable
-   *[other] { $count } entregables
+    [one] 1 salida
+   *[other] { $count } salidas
 }
 turn-receipt-summary-layers = { $count ->
     [one] 1 capa
@@ -1058,6 +1058,7 @@ cmd-chat-rename = Renombrar esta conversación
 chat-when-now = Recién
 chat-when-minutes = hace { $count } min
 chat-when-hours = hace { $count } h
+chat-when-today = Hoy
 chat-when-yesterday = Ayer
 chat-when-days = hace { $count } días
 chat-when-date = { $day } { $month ->

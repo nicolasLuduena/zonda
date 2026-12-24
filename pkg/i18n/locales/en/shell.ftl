@@ -765,8 +765,8 @@ turn-receipt-compare-tooltip = Compare before and after in the viewport
 turn-receipt-undo = Undo turn
 turn-receipt-undo-tooltip = Restore the project to the snapshot captured before this turn
 turn-receipt-summary-deliverables = { $count ->
-    [one] 1 deliverable
-   *[other] { $count } deliverables
+    [one] 1 output
+   *[other] { $count } outputs
 }
 turn-receipt-summary-layers = { $count ->
     [one] 1 layer
@@ -1058,6 +1058,7 @@ cmd-chat-rename = Rename this conversation
 chat-when-now = Just now
 chat-when-minutes = { $count } min ago
 chat-when-hours = { $count } h ago
+chat-when-today = Today
 chat-when-yesterday = Yesterday
 chat-when-days = { $count } days ago
 chat-when-date = { $day } { $month ->
