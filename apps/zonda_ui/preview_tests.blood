@@ -4,6 +4,73 @@
 namespace zonda_ui
 
 
+/// What a test expected and did not find. The tests below fail with this and use no `assert` next to the
+/// daemon: that would end the test at once, and leave the daemon running.
+struct Unmet { what: str }
+
+fn sure(is_so: bool, what: str) fails { Unmet } { if !is_so { fail Unmet { what: what.clone() } } }
+
+/// The tests on a real daemon.
+enum Story { Pages, Reel, Empty, Kinds, Page, Playhead, Moving, Refusals, Followers, Presses, Moves, Busy }
+
+/// Plays one: 0 when all is as it should be, or when there is no daemon to play it on. Closes the lab in
+/// either case.
+fn run_story(story: Story) -> u8
+    needs {
+        ui.WindowHost, ui.LinuxDesktop, std.sys.Env, std.sys.Fs, std.sys.Stdio, std.sys.Clock, std.os.Libc, std.sys.Process, std.sys.Net, std.sys.Poll, std.sys.Random, std.tasks.Tasks
+        player.Media, ui.LinuxGpu, render.Wgpu, render.Memory, render.WgpuCallbacks, text.TextFfi, std.Unsafe, frames.FramesFfi
+    } {
+    let opened = try Lab.open("preview")
+    let .Ok(found) = move opened else { std.sys.Stdio.eprintln("no folder for the test"); return 1u8 }
+    let .Some(lab) = found else { return 0u8 }
+    let dir = lab.at("ZondaProjects/Shown")
+    let paths = lab.paths()
+    let saved: Option<()> = try save_for(story, dir)
+    let status = if saved is .None { std.sys.Stdio.eprintln("the project was not saved"); 1u8 } else {
+        beside_previews(dir, paths) { mut app, mut eye, orders, news, jobs, answers => play(story, mut app, mut eye, dir, paths, orders, news, jobs, answers) }
+    }
+    lab.close()
+    status
+}
+
+priv fn save_for(story: Story, dir: str) needs { std.sys.Fs } fails { std.sys.IoError, std.Malformed, zonda.doc.DocError, zonda.time.TimeError } {
+    match story {
+        .Empty => {
+            std.sys.Fs.make_dir_all(dir)?
+            std.sys.write_text("$dir/zonda.json", zonda.doc.Project.new("Empty", "2026-12-15T00:00:00Z")?.to_json_pretty()?)?
+        }
+        .Page => save_deck_with_effect(dir)?
+        .Followers => save_deck_with_transcript(dir)?
+        _ => save_reel_and_deck(dir)?
+    }
+}
+
+priv fn play(story: Story, mut app: Shell, mut eye: Eye, dir: str, paths: zonda.client.DaemonPaths, orders: std.sync.Channel<Request>, news: std.sync.Channel<News>, jobs: std.sync.Channel<PreviewJob>, answers: std.sync.Channel<PreviewAnswer>) -> u8
+    needs {
+        ui.WindowHost, ui.LinuxDesktop, std.sys.Clock, std.sys.Fs, std.sys.Stdio, std.sys.Net, std.sys.Poll, std.sys.Random, std.os.Libc, player.Media, ui.LinuxGpu
+        render.Wgpu, render.Memory, render.WgpuCallbacks, text.TextFfi, std.Unsafe
+    } {
+    try {
+        match story {
+            .Pages => try_pages(mut app, mut eye, dir, paths, orders, news, jobs, answers)?
+            .Reel => try_reel(mut app, mut eye, dir, orders, news, jobs, answers)?
+            .Empty => try_empty(mut app, mut eye, dir, paths, orders, news, jobs, answers)?
+            .Kinds => try_kinds(mut app, mut eye, dir, paths, orders, news, jobs, answers)?
+            .Page => try_page(mut app, mut eye, dir, paths, orders, news, jobs, answers)?
+            .Playhead => try_playhead(mut app, mut eye, dir, paths, orders, news, jobs, answers)?
+            .Moving => try_moving_project(mut app, mut eye, dir, paths, orders, news, jobs, answers)?
+            .Refusals => try_refusals(mut app, mut eye, dir, paths, orders, news, jobs, answers)?
+            .Followers => try_followers(mut app, mut eye, dir, paths, orders, news, jobs, answers)?
+            .Presses => try_presses(mut app, mut eye, dir, paths, orders, news, jobs, answers)?
+            .Moves => try_moves(mut app, mut eye, dir, paths, orders, news, jobs, answers)?
+            .Busy => try_busy(mut app, mut eye, dir, paths, orders, news, jobs, answers)?
+        }
+        0u8
+    } catch {
+        Unmet { what } => { std.sys.Stdio.eprintln("not so: $what"); 1u8 }
+    }
+}
+
 /// The window without a screen, and what can be seen in it.
 struct Eye { sh: ui.Window, scene: ui.Scene<Msg>, now: u64 = 1_000_000_000, shot: str }
 
@@ -28,10 +95,10 @@ fn Eye.frames(mut e: Eye, mut app: Shell, orders: std.sync.Channel<Request>, new
 }
 
 /// The pixels of the canvas.
-fn Eye.canvas(e: Eye) -> Vec<u8> needs { ui.WindowHost, std.sys.Fs } fails { std.sys.IoError, zonda.picture.PictureError } {
-    assert e.sh.screenshot(e.shot)
-    let whole = zonda.picture.decode_png_bytes(std.sys.Fs.read(e.shot)?)?
-    let .Some(slot) = probe.Tree.of_scene(e.scene).find("canvas-gpu-viewport") else { assert false; return [] }
+fn Eye.canvas(e: Eye) -> Vec<u8> needs { ui.WindowHost, std.sys.Fs } fails { Unmet } {
+    sure(e.sh.screenshot(e.shot), "e.sh.screenshot(e.shot)")?
+    let whole = try { zonda.picture.decode_png_bytes(std.sys.Fs.read(e.shot) ?? [])? } catch { e => fail Unmet { what: "a screenshot: ${e.message()}" } }
+    let .Some(slot) = probe.Tree.of_scene(e.scene).find("canvas-gpu-viewport") else { fail Unmet { what: "probe.Tree.of_scene(e.scene).find('canvas-gpu-viewport') is .Some" } }
     let (x0, y0, w, h) = (slot.rect[0].to_u64(), slot.rect[1].to_u64(), slot.rect[2].to_u64(), slot.rect[3].to_u64())
     let out: Vec<u8> = []
     for y in y0..y0 + h { for x in x0..x0 + w { for c in 0u64..3 { out.push(whole.pixels[(y * whole.width.to_u64() + x) * 4 + c]) } } }
@@ -69,14 +136,18 @@ fn parts_apart(a: Vec<u8>, b: Vec<u8>) -> u64 {
 }
 
 /// Every file and folder of a project, with its bytes.
-fn files_of(folder: str) -> str needs { std.sys.Fs } fails { std.sys.IoError } {
+fn files_of(folder: str) -> str needs { std.sys.Fs } fails { Unmet } {
+    try { hashes_in(folder)? } catch { std.sys.IoError { kind, .. } => fail Unmet { what: "the files of the project: ${kind.message()}" } }
+}
+
+priv fn hashes_in(folder: str) -> str needs { std.sys.Fs } fails { std.sys.IoError } {
     let names: Vec<str> = []
     for e in std.sys.Fs.list(folder)? { names.push(e.name.clone()) }
     std.Vec.sort(mut names)
     let out = ""
     for name in names {
         let path = std.path.join(folder, name)
-        out.push(if std.sys.Fs.stat(path)?.kind is .Dir { "$path\n${files_of(path)?}" } else { "$path ${zonda.doc.sha256_bytes(std.sys.Fs.read(path)?)}\n" })
+        out.push(if std.sys.Fs.stat(path)?.kind is .Dir { "$path\n${hashes_in(path)?}" } else { "$path ${zonda.doc.sha256_bytes(std.sys.Fs.read(path)?)}\n" })
     }
     out
 }
@@ -108,9 +179,9 @@ fn save_reel_and_deck(dir: str) needs { std.sys.Fs } fails { std.sys.IoError, st
     std.sys.write_text("$dir/zonda.json", p.to_json_pretty()?)?
 }
 
-fn paint(page: str, c: [u8; 3]) -> str fails { zonda.proto.ProtoError } { change_of(.SetPageBackground { composition_id: "comp-deck", page_id: page.clone(), background: color_of(c) })? }
+fn paint(page: str, c: [u8; 3]) -> str fails { Unmet } { change_of(.SetPageBackground { composition_id: "comp-deck", page_id: page.clone(), background: color_of(c) })? }
 
-fn change_of(move command: zonda.proto.Command) -> str fails { zonda.proto.ProtoError } { zonda.proto.Transaction.new("Try", [move command])?.to_json_pretty()? }
+fn change_of(move command: zonda.proto.Command) -> str fails { Unmet } { change_all([move command])? }
 
 fn ask_for(label: str, transaction: str) -> Ask { .Preview { label: label.clone(), change: .Transaction(transaction.clone()) } }
 
@@ -148,21 +219,35 @@ fn beside_previews(dir: str, paths: zonda.client.DaemonPaths, drive: |mut Shell,
     }
 }
 
-fn daemon_of(paths: zonda.client.DaemonPaths) -> zonda.client.DaemonClient needs { std.sys.Fs, std.os.Libc } fails { zonda.client.ClientError } {
-    zonda.client.DaemonClient.from_discovery(zonda.client.DiscoveryInfo.read_from_dir(paths.runtime_dir)?)?
+fn daemon_of(paths: zonda.client.DaemonPaths) -> zonda.client.DaemonClient needs { std.sys.Fs, std.os.Libc } fails { Unmet } {
+    try { zonda.client.DaemonClient.from_discovery(zonda.client.DiscoveryInfo.read_from_dir(paths.runtime_dir)?)? } catch { e => fail Unmet { what: "a daemon: ${e.message()}" } }
 }
+
+/// What the daemon answers to somebody else than the window.
+fn told(daemon: zonda.client.DaemonClient, route: str, body: Option<str>) -> str needs { std.sys.Net, std.sys.Poll, std.sys.Clock } fails { Unmet } {
+    try { daemon.call(route, body)? } catch { e => fail Unmet { what: "an answer to $route: ${e.message()}" } }
+}
+
+/// The ids of the versions of a project, the newest first.
+fn versions_of(dir: str) -> Vec<str> needs { std.sys.Fs, std.sys.Clock } fails { Unmet } {
+    let found = try { zonda.snapshots.list_snapshots(dir)? } catch { _ => fail Unmet { what: "the versions can be read" } }
+    [v.snapshot_id.clone() for v in found]
+}
+
+/// One second of film.
+const SECOND: i64 = zonda.time.TICKS_PER_SECOND
 
 /// Still pages: edits, a version, pages that come and go, and all that ends a preview.
 fn try_pages(mut app: Shell, mut eye: Eye, dir: str, paths: zonda.client.DaemonPaths, orders: std.sync.Channel<Request>, news: std.sync.Channel<News>, jobs: std.sync.Channel<PreviewJob>, answers: std.sync.Channel<PreviewAnswer>)
     needs { ui.WindowHost, ui.LinuxDesktop, std.sys.Clock, std.sys.Fs, std.sys.Stdio, std.sys.Net, std.sys.Poll, std.os.Libc, player.Media, ui.LinuxGpu, render.Wgpu, render.Memory, render.WgpuCallbacks, text.TextFfi, std.Unsafe }
-    fails { std.sys.IoError, zonda.picture.PictureError, zonda.proto.ProtoError, zonda.client.ClientError, zonda.snapshots.SnapshotError } {
+    fails { Unmet } {
+    eye.frames(mut app, orders, news, jobs, answers)
     let daemon = daemon_of(paths)?
     let here = "{\"project_dir\":${json_text(dir)}"
-    eye.frames(mut app, orders, news, jobs, answers)
     app.do_ask(.Layers, .SelectDeliverable(.Some("deliv-deck")))
     app.do_ask(.Layers, .SelectComposition { id: .Some("comp-deck"), page_id: .Some("two") })
-    let _ = daemon.call("/v1/projects/snapshots/create", .Some("$here,\"label\":\"first\"}"))?
-    let version = zonda.snapshots.list_snapshots(dir)?[0].snapshot_id.clone()
+    let _ = told(daemon, "/v1/projects/snapshots/create", .Some("$here,\"label\":\"first\"}"))?
+    let version = versions_of(dir)?[0].clone()
     // Something to undo and something to redo, so that both could be lost.
     app.do_ask(.Layers, .Edit { tag: "a", transaction: paint("two", GOLD)? })
     eye.frames(mut app, orders, news, jobs, answers)
@@ -170,56 +255,54 @@ fn try_pages(mut app: Shell, mut eye: Eye, dir: str, paths: zonda.client.DaemonP
     eye.frames(mut app, orders, news, jobs, answers)
     app.do_ask(.Layers, .Undo)
     eye.frames(mut app, orders, news, jobs, answers)
-    let .Some(m) = app.desk.mirror else { assert false; return }
-    assert m.can_undo && m.can_redo
+    let .Some(m) = app.desk.mirror else { fail Unmet { what: "app.desk.mirror is .Some" } }
+    sure(m.can_undo && m.can_redo, "m.can_undo && m.can_redo")?
     let (revision, json) = (m.revision, m.project_json.clone())
     let before = eye.canvas()?
-    assert count_of(before, GOLD) > 5000
+    sure(count_of(before, GOLD) > 5000, "count_of(before, GOLD) > 5000")?
     let files = files_of(dir)?
-    let state = daemon.call("/v1/projects/snapshot", .Some("$here}"))?
+    let state = told(daemon, "/v1/projects/snapshot", .Some("$here}"))?
 
     // An edit, then a version in its place, then nothing.
     app.do_ask(.Layers, ask_for("Red", paint("two", RED)?))
     eye.frames(mut app, orders, news, jobs, answers)
-    assert app.desk.is_previewing() && app.desk.preview.label == "Red"
-    assert page_color(app.desk.shown(), "two") == .Some(color_of(RED)) && page_color(app.desk.mirror, "two") == .Some(color_of(GOLD))
+    sure(app.desk.is_previewing() && app.desk.preview.label == "Red", "app.desk.is_previewing() && app.desk.preview.label == 'Red'")?
+    sure(page_color(app.desk.shown(), "two") == .Some(color_of(RED)) && page_color(app.desk.mirror, "two") == .Some(color_of(GOLD)), "page_color(app.desk.shown(), 'two') == .Some(color_of(RED)) && page_color(app.desk.mirror, 'two') == .Some(color_of(GOLD))")?
     let red = eye.canvas()?
-    assert count_of(red, RED) > 5000 && count_of(red, GOLD) == 0
+    sure(count_of(red, RED) > 5000 && count_of(red, GOLD) == 0, "count_of(red, RED) > 5000 && count_of(red, GOLD) == 0")?
     app.do_ask(.Layers, .Preview { label: "first", change: .Snapshot(version) })
     eye.frames(mut app, orders, news, jobs, answers)
-    assert app.desk.preview.label == "first" && page_color(app.desk.shown(), "two") == .Some(color_of(BLUE))
-    assert count_of(eye.canvas()?, BLUE) > 5000
+    sure(app.desk.preview.label == "first" && page_color(app.desk.shown(), "two") == .Some(color_of(BLUE)), "app.desk.preview.label == 'first' && page_color(app.desk.shown(), 'two') == .Some(color_of(BLUE))")?
+    sure(count_of(eye.canvas()?, BLUE) > 5000, "count_of(eye.canvas()?, BLUE) > 5000")?
     app.do_ask(.Layers, .EndPreview)
-    assert !app.desk.is_previewing()
+    sure(!app.desk.is_previewing(), "!app.desk.is_previewing()")?
     eye.frames(mut app, orders, news, jobs, answers)
-    assert eye.canvas()? == before
+    sure(eye.canvas()? == before, "eye.canvas()? == before")?
 
     // The page on the canvas is gone, or another one comes before it: the selection outlives both.
     app.do_ask(.Layers, ask_for("Remove", change_of(.RemovePage { composition_id: "comp-deck", page_id: "two" })?))
     eye.frames(mut app, orders, news, jobs, answers)
-    assert count_of(eye.canvas()?, GREEN) > 5000
+    sure(count_of(eye.canvas()?, GREEN) > 5000, "count_of(eye.canvas()?, GREEN) > 5000")?
     app.do_ask(.Layers, ask_for("Add", change_of(.AddPage { composition_id: "comp-deck", page: page_of("zero", RED), index: .Some(0) })?))
     eye.frames(mut app, orders, news, jobs, answers)
-    assert page_color(app.desk.shown(), "zero") is .Some(_) && count_of(eye.canvas()?, GOLD) > 5000
+    sure(page_color(app.desk.shown(), "zero") is .Some(_) && count_of(eye.canvas()?, GOLD) > 5000, "page_color(app.desk.shown(), 'zero') is .Some(_) && count_of(eye.canvas()?, GOLD) > 5000")?
     app.do_ask(.Layers, .EndPreview)
     eye.frames(mut app, orders, news, jobs, answers)
-    assert app.desk.page_id == .Some("two") && app.desk.composition_id == .Some("comp-deck") && app.desk.deliverable_id() == .Some("deliv-deck")
-    assert eye.canvas()? == before
+    sure(app.desk.page_id == .Some("two") && app.desk.composition_id == .Some("comp-deck") && app.desk.deliverable_id() == .Some("deliv-deck"), "app.desk.page_id == .Some('two') && app.desk.composition_id == .Some('comp-deck') && app.desk.deliverable_id() == .Some('deliv-deck')")?
+    sure(eye.canvas()? == before, "eye.canvas()? == before")?
 
     // A change that would be refused shows nothing.
     app.do_ask(.Layers, ask_for("Bad", paint("no-such-page", RED)?))
     eye.frames(mut app, orders, news, jobs, answers)
-    assert !app.desk.is_previewing() && !app.previews.is_waiting() && app.desk.notice is .None
+    sure(!app.desk.is_previewing() && !app.previews.is_waiting() && app.desk.notice is .None, "!app.desk.is_previewing() && !app.previews.is_waiting() && app.desk.notice is .None")?
 
     // An answer that comes after the end is dropped. Nobody asked for this color yet, so it takes a while.
     app.desk.headless = false
     app.do_ask(.Layers, ask_for("Late", paint("two", WHITE)?))
-    let _ = app.pump_previews(jobs, answers, mut eye.sh)
+    let answer = answer_to_wish(mut app, mut eye, jobs, answers)?
     app.do_ask(.Layers, .EndPreview)
-    let late = answers.recv_timeout(20_000_000_000)
-    let .Ok(answer) = move late else { assert false; return }
-    assert answer.made is .Ok(_)
-    assert !app.take_preview(move answer, mut eye.sh) && !app.desk.is_previewing()
+    sure(answer.made is .Ok(_), "answer.made is .Ok(_)")?
+    sure(!app.take_preview(move answer, mut eye.sh) && !app.desk.is_previewing(), "!app.take_preview(move answer, mut eye.sh) && !app.desk.is_previewing()")?
     // Down a list: only the last one is shown, whatever the others answer.
     for c in [RED, BLUE, GREEN] {
         app.do_ask(.Layers, ask_for("${c[0]}", paint("two", c)?))
@@ -227,72 +310,77 @@ fn try_pages(mut app: Shell, mut eye: Eye, dir: str, paths: zonda.client.DaemonP
     }
     app.desk.headless = true
     eye.frames(mut app, orders, news, jobs, answers)
-    assert app.desk.preview.label == "${GREEN[0]}" && count_of(eye.canvas()?, GREEN) > 5000
+    sure(app.desk.preview.label == "${GREEN[0]}" && count_of(eye.canvas()?, GREEN) > 5000, "app.desk.preview.label == '(GREEN[0])' && count_of(eye.canvas()?, GREEN) > 5000")?
     app.do_ask(.Layers, .EndPreview)
 
     // After all that nobody can tell that there were any.
-    assert files_of(dir)? == files
-    assert daemon.call("/v1/projects/snapshot", .Some("$here}"))? == state
-    assert zonda.snapshots.list_snapshots(dir)?.len() == 1
-    let .Some(same) = app.desk.mirror else { assert false; return }
-    assert same.revision == revision && same.project_json == json && same.can_undo && same.can_redo
+    sure(files_of(dir)? == files, "files_of(dir)? == files")?
+    sure(told(daemon, "/v1/projects/snapshot", .Some("$here}"))? == state, "daemon.call('/v1/projects/snapshot', .Some('here)'))? == state")?
+    sure(versions_of(dir)?.len() == 1, "versions_of(dir)?.len() == 1")?
+    let .Some(same) = app.desk.mirror else { fail Unmet { what: "app.desk.mirror is .Some" } }
+    sure(same.revision == revision && same.project_json == json && same.can_undo && same.can_redo, "same.revision == revision && same.project_json == json && same.can_undo && same.can_redo")?
 
-    // Pressing on the canvas works on the project: the box is chosen and moved, and nothing turns red.
+    // Pressing on the canvas ends it, for what lies there is the preview's. The drag moves nothing.
     app.do_ask(.Layers, ask_for("Red", paint("two", RED)?))
     eye.frames(mut app, orders, news, jobs, answers)
-    assert app.desk.is_previewing()
-    let .Some(slot) = probe.Tree.of_scene(eye.scene).find("canvas-gpu-viewport") else { assert false; return }
-    let (x, y) = ((slot.rect[0] + slot.rect[2] * 0.5).to_f32(), (slot.rect[1] + slot.rect[3] * 0.5).to_f32())
+    sure(app.desk.is_previewing(), "app.desk.is_previewing()")?
+    let (x, y) = eye.point("canvas-gpu-viewport", 0.5, 0.5)?
     eye.scene.input(mut app, ui.Input.Move { x, y })
     eye.scene.input(mut app, ui.Input.Down { x, y })
-    assert !app.desk.is_previewing()
+    sure(!app.desk.is_previewing() && !app.panels.canvas.manipulation.is_dragging(), "!app.desk.is_previewing() && !app.panels.canvas.manipulation.is_dragging()")?
+    eye.scene.input(mut app, ui.Input.Move { x: x + 40.0, y })
+    eye.scene.input(mut app, ui.Input.Up { x: x + 40.0, y })
+    eye.frames(mut app, orders, news, jobs, answers)
+    sure(app.desk.mirror is .Some(still) && still.revision == revision, "app.desk.mirror is .Some(still) && still.revision == revision")?
+    // The next press chooses the box and moves it.
+    eye.scene.input(mut app, ui.Input.Down { x, y })
     // None comes while something is dragged.
     app.do_ask(.Layers, ask_for("Red", paint("two", RED)?))
     eye.scene.input(mut app, ui.Input.Move { x: x + 20.0, y })
     eye.scene.input(mut app, ui.Input.Move { x: x + 40.0, y })
-    assert !app.previews.is_waiting()
+    sure(!app.previews.is_waiting(), "!app.previews.is_waiting()")?
     eye.scene.input(mut app, ui.Input.Up { x: x + 40.0, y })
     eye.frames(mut app, orders, news, jobs, answers)
-    let .Some(moved) = app.desk.mirror else { assert false; return }
-    assert moved.revision == revision + 1 && page_color(app.desk.mirror, "two") == .Some(color_of(GOLD))
+    let .Some(moved) = app.desk.mirror else { fail Unmet { what: "app.desk.mirror is .Some" } }
+    sure(moved.revision == revision + 1 && page_color(app.desk.mirror, "two") == .Some(color_of(GOLD)), "moved.revision == revision + 1 && page_color(app.desk.mirror, 'two') == .Some(color_of(GOLD))")?
 
     // An edit ends a preview at once, and what is kept looks like what was shown.
     app.do_ask(.Layers, ask_for("Red", paint("two", RED)?))
     eye.frames(mut app, orders, news, jobs, answers)
     let shown = eye.canvas()?
     app.do_ask(.Layers, .Edit { tag: "c", transaction: paint("two", RED)? })
-    assert !app.desk.is_previewing()
+    sure(!app.desk.is_previewing(), "!app.desk.is_previewing()")?
     eye.frames(mut app, orders, news, jobs, answers)
-    assert page_color(app.desk.mirror, "two") == .Some(color_of(RED))
+    sure(page_color(app.desk.mirror, "two") == .Some(color_of(RED)), "page_color(app.desk.mirror, 'two') == .Some(color_of(RED))")?
     // The box may be chosen now and wear its handles, which a preview hides.
     app.panels.canvas.manipulation.clear_selection()
     app.do_ask(.Layers, .SelectLayer(.None))
     eye.frames(mut app, orders, news, jobs, answers)
-    assert largest_step(eye.canvas()?, shown) <= 1
+    sure(largest_step(eye.canvas()?, shown) <= 1, "largest_step(eye.canvas()?, shown) <= 1")?
 
     // So do another selection, and a daemon that is gone.
     app.do_ask(.Layers, ask_for("Blue", paint("three", BLUE)?))
     eye.frames(mut app, orders, news, jobs, answers)
-    assert app.desk.is_previewing()
+    sure(app.desk.is_previewing(), "app.desk.is_previewing()")?
     app.do_ask(.Layers, .SelectComposition { id: .Some("comp-deck"), page_id: .Some("three") })
     eye.frames(mut app, orders, news, jobs, answers)
-    assert !app.desk.is_previewing()
+    sure(!app.desk.is_previewing(), "!app.desk.is_previewing()")?
     app.do_ask(.Layers, ask_for("Blue", paint("three", BLUE)?))
     eye.frames(mut app, orders, news, jobs, answers)
-    assert app.desk.is_previewing()
+    sure(app.desk.is_previewing(), "app.desk.is_previewing()")?
     app.take_in(.Disconnected { reason: "gone" })
     app.settle()
-    assert !app.desk.is_previewing()
+    sure(!app.desk.is_previewing(), "!app.desk.is_previewing()")?
 }
 
 /// A composition that runs in time: the playhead stays, and playing ends the preview.
 fn try_reel(mut app: Shell, mut eye: Eye, dir: str, orders: std.sync.Channel<Request>, news: std.sync.Channel<News>, jobs: std.sync.Channel<PreviewJob>, answers: std.sync.Channel<PreviewAnswer>)
     needs { ui.WindowHost, ui.LinuxDesktop, std.sys.Clock, std.sys.Fs, std.sys.Stdio, player.Media, ui.LinuxGpu, render.Wgpu, render.Memory, render.WgpuCallbacks, text.TextFfi, std.Unsafe }
-    fails { std.sys.IoError, zonda.picture.PictureError, zonda.proto.ProtoError, zonda.time.TimeError } {
+    fails { Unmet } {
     eye.frames(mut app, orders, news, jobs, answers)
     app.do_ask(.Layers, .SelectDeliverable(.Some("deliv-reel")))
     eye.frames(mut app, orders, news, jobs, answers)
-    let half = zonda.time.Ticks.from_seconds(1)?.value / 2
+    let half = SECOND / 2
     app.do_ask(.Timeline, .Seek { ticks: half, settled: true })
     eye.frames(mut app, orders, news, jobs, answers)
     let before = eye.canvas()?
@@ -302,33 +390,33 @@ fn try_reel(mut app: Shell, mut eye: Eye, dir: str, orders: std.sync.Channel<Req
     let named = change_of(.UpdateClip { composition_id: "comp-reel", track_id: "track-v1", clip_id: "clip-1", name: .Some("Other") })?
     app.do_ask(.Layers, ask_for("Name", named))
     eye.frames(mut app, orders, news, jobs, answers)
-    assert app.desk.is_previewing() && app.panels.player.position().value == half
+    sure(app.desk.is_previewing() && app.panels.player.position().value == half, "app.desk.is_previewing() && app.panels.player.position().value == half")?
     // The film is drawn at the window's size and a preview at its own, so the three
     // edges between the colors, magnified almost four times, are softer in one of them. A picture that is
     // off by the height of the line below it differs in 130.
     let edges = parts_apart(eye.canvas()?, before)
     std.sys.Stdio.eprintln("film and preview differ in $edges of 1000 pixels")
-    assert edges <= 80
+    sure(edges <= 80, "edges <= 80")?
 
     let small = change_of(.UpdateClip { composition_id: "comp-reel", track_id: "track-v1", clip_id: "clip-1", transform: .Some(zonda.doc.Transform2D { x: 64.0f32, y: 48.0f32, scale_x: 0.5f32, scale_y: 0.5f32, rotation_deg: 0.0f32 }) })?
     app.do_ask(.Layers, ask_for("Small", small))
     eye.frames(mut app, orders, news, jobs, answers)
     let shown = eye.canvas()?
-    assert app.desk.preview.label == "Small" && largest_step(shown, before) > 50
-    assert app.panels.player.position().value == half && files_of(dir)? == files
+    sure(app.desk.preview.label == "Small" && largest_step(shown, before) > 50, "app.desk.preview.label == 'Small' && largest_step(shown, before) > 50")?
+    sure(app.panels.player.position().value == half && files_of(dir)? == files, "app.panels.player.position().value == half && files_of(dir)? == files")?
 
     let cmds = ui.Cmds.new<Msg>()
     app.on(Msg.Panel(.Player(.Toggle)), mut cmds)
-    assert !app.desk.is_previewing()
+    sure(!app.desk.is_previewing(), "!app.desk.is_previewing()")?
     app.do_ask(.Layers, ask_for("Small", small))
-    assert !app.previews.is_waiting()
+    sure(!app.previews.is_waiting(), "!app.previews.is_waiting()")?
     app.on(Msg.Panel(.Player(.Toggle)), mut cmds)
     app.do_ask(.Timeline, .Seek { ticks: half, settled: true })
     app.do_ask(.Layers, .Edit { tag: "small", transaction: small })
     eye.frames(mut app, orders, news, jobs, answers)
     let kept = parts_apart(eye.canvas()?, shown)
     std.sys.Stdio.eprintln("preview and edit differ in $kept of 1000 pixels")
-    assert kept <= 80
+    sure(kept <= 80, "kept <= 80")?
 }
 
 test "a preview shows what the edit or the version leaves, and leaves the project as it is" {
@@ -338,14 +426,7 @@ test "a preview shows what the edit or the version leaves, and leaves the projec
         player.Media, ui.LinuxGpu, render.Wgpu, render.Memory, render.WgpuCallbacks, std.Unsafe, text.HarfBuzz, text.Memory, text.Pens, text.BundledFiles
         frames.FramesFfi
     } {
-        let .Some(lab) = Lab.open("preview")? else { return }
-        defer lab.close()
-        let dir = lab.at("ZondaProjects/Shown")
-        save_reel_and_deck(dir)?
-        let paths = lab.paths()
-        assert beside_previews(dir, paths) { mut app, mut eye, orders, news, jobs, answers =>
-            try { try_pages(mut app, mut eye, dir, paths, orders, news, jobs, answers)?; 0u8 } catch { zonda.client.ClientError.HttpStatus { status, message } => { std.sys.Stdio.eprintln("the daemon: $status $message"); 1u8 }, std.sys.IoError { kind, .. } => { std.sys.Stdio.eprintln("a file: ${kind.message()}"); 1u8 }, zonda.client.ClientError.Timeout { .. } => { std.sys.Stdio.eprintln("the daemon took too long"); 1u8 }, _ => { std.sys.Stdio.eprintln("something else failed"); 1u8 } }
-        } == 0
+        assert run_story(.Pages) == 0
     }
 }
 
@@ -356,14 +437,7 @@ test "a preview of a reel keeps the playhead, and playing ends it" {
         player.Media, ui.LinuxGpu, render.Wgpu, render.Memory, render.WgpuCallbacks, std.Unsafe, text.HarfBuzz, text.Memory, text.Pens, text.BundledFiles
         frames.FramesFfi
     } {
-        let .Some(lab) = Lab.open("preview")? else { return }
-        defer lab.close()
-        let dir = lab.at("ZondaProjects/Shown")
-        save_reel_and_deck(dir)?
-        let paths = lab.paths()
-        assert beside_previews(dir, paths) { mut app, mut eye, orders, news, jobs, answers =>
-            try { try_reel(mut app, mut eye, dir, orders, news, jobs, answers)?; 0u8 } catch { _ => { std.sys.Stdio.eprintln("a file, the daemon or a picture failed"); 1u8 } }
-        } == 0
+        assert run_story(.Reel) == 0
     }
 }
 
