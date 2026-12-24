@@ -10,6 +10,9 @@ pub enum Order {
     Redo
     NewProject { name: str, untitled: str }
     OpenProject { path: str }
+    /// Hangs up on the call about an agent that this request made, which ends a sign-in. Nobody is
+    /// told how either of the two ended.
+    Cancel { id: u64 }
 }
 
 pub struct Request {
@@ -62,6 +65,16 @@ priv const AGENT_CALLERS: u64 = 6
 /// A call about an agent, which may take minutes. `side` is what the worker knew when it came.
 priv struct AgentCall { id: u64, route: str, body: str, side: Worker }
 
+/// The calls about agents that nobody wants any more, until whoever makes them has seen it.
+priv struct Dropped {
+    all: bool = false
+    ids: Vec<u64> = []
+}
+
+priv fn is_dropped(dropped: std.sync.Mutex<Dropped>, id: u64) -> bool { dropped.with { mut d => d.all || d.ids.contains(id) } }
+
+priv fn Dropped.forget(mut d: Dropped, id: u64) { d.ids = [one for one in d.ids if one != id] }
+
 struct Worker {
     paths: zonda.client.DaemonPaths
     url: Option<str>
@@ -86,36 +99,44 @@ fn work(
 ) needs { std.sys.Env, std.sys.Fs, std.os.Libc, std.sys.Process, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.Stdio, std.tasks.Tasks } {
     let agent_calls = std.sync.Channel.new<AgentCall>(0)
     defer { std.sync.Channel.release(move agent_calls) }
-    let closing = std.sync.Atomic.new(false)
+    let dropped = std.sync.Mutex.new<Dropped>(Dropped {})
+    defer { let _ = std.sync.Mutex.into_inner(move dropped) }
     scope {
         let callers = Vec.new_linear<std.tasks.Task<(), std.tasks.NoError>>()
-        for _ in 0..AGENT_CALLERS { callers.push_linear(fork { call_agents(agent_calls, news, closing) }) }
-        serve_orders(orders, news, agent_calls, paths, launch, move dev_active)
+        for _ in 0..AGENT_CALLERS { callers.push_linear(fork { call_agents(agent_calls, news, dropped) }) }
+        serve_orders(orders, news, agent_calls, dropped, paths, launch, move dev_active)
         // Nobody waits for these any more, and a sign-in may go on for minutes.
-        closing.store(true, .SeqCst)
+        dropped.with { mut d => d.all = true }
         std.sync.Channel.close(agent_calls)
         for one in move callers { std.tasks.Task.join_ok(move one) }
     }
 }
 
 /// Does the calls about agents, so that no other request waits for them.
-priv fn call_agents(calls: std.sync.Channel<AgentCall>, news: std.sync.Channel<News>, closing: std.sync.Atomic<bool>)
+priv fn call_agents(calls: std.sync.Channel<AgentCall>, news: std.sync.Channel<News>, dropped: std.sync.Mutex<Dropped>)
     needs { std.sys.Fs, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Stdio } {
     loop {
         let got = try calls.recv()
         let .Ok(call) = move got else { return }
-        let started = std.sys.Clock.now()
-        let outcome = try {
-            let reply = call.side.the_client()?.call_agent(call.route, call.body, || !closing.load(.SeqCst))?
-            call.side.log_daemon("POST", call.route, true, started, "")
-            Outcome.Ok(move reply)
-        } catch {
-            err => {
-                call.side.log_daemon("POST", call.route, false, started, err.message())
-                Outcome.Err { key: "", reason: err.message() }
-            }
+        // It may have been cancelled while it waited for its turn.
+        if !is_dropped(dropped, call.id) {
+            tell(news, News.Done { id: call.id, outcome: call.side.ask_agent(call.route, call.body, || !is_dropped(dropped, call.id)) })
         }
-        tell(news, News.Done { id: call.id, outcome: move outcome })
+        dropped.with { mut d => d.forget(call.id) }
+    }
+}
+
+priv fn Worker.ask_agent(w: Worker, route: str, body: str, wanted: || -> bool) -> Outcome needs { std.sys.Fs, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Stdio } {
+    let started = std.sys.Clock.now()
+    try {
+        let reply = w.the_client()?.call_agent(route, body, wanted)?
+        w.log_daemon("POST", route, true, started, "")
+        Outcome.Ok(move reply)
+    } catch {
+        err => {
+            w.log_daemon("POST", route, false, started, err.message())
+            Outcome.Err { key: "", reason: err.message() }
+        }
     }
 }
 
@@ -123,6 +144,7 @@ priv fn serve_orders(
     orders: std.sync.Channel<Request>,
     news: std.sync.Channel<News>,
     agent_calls: std.sync.Channel<AgentCall>,
+    dropped: std.sync.Mutex<Dropped>,
     paths: zonda.client.DaemonPaths,
     launch: LaunchConfig,
     move dev_active: Option<std.sync.Shared<std.sync.Atomic<u8>>>,
@@ -161,7 +183,10 @@ priv fn serve_orders(
             if got is .Err(.Closed) { break }
             if move got is .Ok(request) { next = .Some(move request) }
         }
-        if move next is .Some(request) { w.serve(move request, mut ws, news, agent_calls) }
+        if move next is .Some(request) {
+            if request.order is .Cancel { id } { dropped.with { mut d => d.ids.push(id) } }
+            else { w.serve(move request, mut ws, news, agent_calls) }
+        }
         else if ws is .Some(_) { w.listen(mut ws, news) }
         else if w.client is .Some(_) { w.listen_again(mut ws, news, "no event stream") }
     }
@@ -372,7 +397,7 @@ priv fn Worker.beside(w: Worker) -> Worker {
 priv fn order_method(order: Order) -> str {
     match order {
         .Call { body, .. } => if body is .None { "GET" } else { "POST" }
-        .Edit { .. } | .Undo | .Redo | .NewProject { .. } | .OpenProject { .. } => "POST"
+        .Edit { .. } | .Undo | .Redo | .NewProject { .. } | .OpenProject { .. } | .Cancel { .. } => "POST"
     }
 }
 
@@ -384,6 +409,7 @@ priv fn order_route(order: Order) -> str {
         .Redo => "/v1/projects/redo"
         .NewProject { .. } => "/v1/projects/new"
         .OpenProject { .. } => "/v1/projects/open"
+        .Cancel { .. } => ""
     }
 }
 
@@ -404,7 +430,7 @@ priv fn Worker.log_daemon(w: Worker, method: str, route: str, ok: bool, started_
 
 priv fn banner_key(order: Order) -> str {
     match order {
-        .Call { .. } => ""
+        .Call { .. } | .Cancel { .. } => ""
         .Edit { .. } => "tx-dispatch-failed"
         .Undo => "palette-undo-failed"
         .Redo => "palette-redo-failed"
@@ -426,6 +452,8 @@ priv fn Worker.carry_out(mut w: Worker, r: Request, mut ws: Option<zonda.client.
             let body = "{\"name\":${json_text(called)},\"config_dir\":${json_text(w.paths.config_dir)},\"projects_dir\":${json_text(w.paths.projects_dir)}}"
             w.switch("/v1/projects/new", body, mut ws, news)?
         }
+        // `serve_orders` did it.
+        .Cancel { .. } => ""
     }
 }
 
