@@ -1,0 +1,274 @@
+/// Signing in to an agent: what it offers, whether its user is signed in, and which of its offers
+/// Zonda can use. No credential passes through here. The agent, or its own login command, asks
+/// for one and keeps it.
+///
+/// What the four agents do is in `docs/agents-connection.md`.
+namespace zonda.acp
+
+/// How long an agent may take to say whether its user is signed in. Claude Code's first answer
+/// takes ten seconds without a network.
+pub const AUTH_STATUS_TIMEOUT_NS: u64 = 20_000_000_000
+
+/// How long a person has to finish signing in. Gemini CLI itself gives up after as long.
+pub const SIGN_IN_TIMEOUT_NS: u64 = 300_000_000_000
+
+pub const MAX_AUTH_METHODS: u64 = 16
+pub const MAX_AUTH_METHOD_ID_BYTES: u64 = 128
+pub const MAX_AUTH_NAME_CHARS: u64 = 120
+pub const MAX_AUTH_DESCRIPTION_CHARS: u64 = 400
+pub const MAX_AUTH_ARGS: u64 = 32
+pub const MAX_AUTH_ARG_BYTES: u64 = 1024
+
+/// What a way to sign in asks of the person.
+@derive(Copy, Eq, Show, std.Json)
+@std.Json(rename_all: "snake_case")
+pub enum AuthMethodKind {
+    /// The agent opens the browser by itself and notices when they are done there.
+    Browser
+    /// They have to run the agent's login command in a terminal.
+    Terminal
+    /// They need a key from the agent's maker.
+    ApiKey
+}
+
+/// One way to sign in that an agent offers.
+@derive(Eq)
+pub struct AuthMethod {
+    pub id: str
+    pub name: str
+    pub description: str = ""
+    pub kind: AuthMethodKind = .Browser
+    /// Set when it is the agent's own program that does this, when run with these additions. Of
+    /// the `.Browser` kind when that program is known to need nothing from its terminal. Otherwise
+    /// the agent does it once asked with [`AcpSession.sign_in_within`].
+    pub terminal: Option<AuthTerminal> = .None
+}
+
+/// What a terminal login adds to the command that starts the agent.
+@derive(Eq)
+pub struct AuthTerminal {
+    pub args: Vec<str> = []
+    pub env: Map<str, str> = Map.new()
+}
+
+/// What an agent says about its user. Who the user is, which it may say too, is dropped unread.
+@derive(Copy, Eq, Show)
+pub enum AuthState {
+    Authenticated
+    Unauthenticated
+    NotRequired
+    Unknown
+}
+
+fn AuthState.parse(params: std.json.Value) -> AuthState {
+    let .Some(v) = params.get_view("state") else { return .Unknown }
+    match v.as_str() ?? "" {
+        "authenticated" => .Authenticated,
+        "unauthenticated" => .Unauthenticated,
+        "not_required" => .NotRequired,
+        _ => .Unknown,
+    }
+}
+
+/// Whether the agent answers `auth/status`. It must not be asked otherwise.
+fn offers_auth_status(init_result: std.json.Value) -> bool {
+    let .Some(caps) = init_result.get_view("agentCapabilities") else { return false }
+    let .Some(auth) = caps.get_view("auth") else { return false }
+    let .Some(status) = auth.get_view("status") else { return false }
+    status.is_object()
+}
+
+/// Reads `authMethods` of an `initialize` answer. A method that is malformed, of a kind Zonda does
+/// not know, or that asks for something unsafe is left out.
+pub fn parse_auth_methods(init_result: std.json.Value) -> Vec<AuthMethod> {
+    let out: Vec<AuthMethod> = []
+    let .Some(list) = init_result.get_view("authMethods") else { return out }
+    let .List { items } = list else { return out }
+    for i in 0..items.len() {
+        if out.len() >= MAX_AUTH_METHODS { break }
+        let .Some(method) = parse_auth_method(items[i]) else { continue }
+        if out.any(|m| m.id == method.id) { continue }
+        out.push(move method)
+    }
+    out
+}
+
+priv fn parse_auth_method(v: std.json.Value) -> Option<AuthMethod> {
+    let id = text_field(v, "id")
+    if !is_plain_text(id) || id.len() > MAX_AUTH_METHOD_ID_BYTES { return .None }
+    let name = short_text(text_field(v, "name"), MAX_AUTH_NAME_CHARS)
+    let kind = if v.get_view("type") is .Some(t) { t.as_str() ?? "?" } else { "agent" }
+    let terminal: Option<AuthTerminal> = match kind {
+        "agent" => .None,
+        "terminal" => match parse_auth_terminal(v) { .Some(t) => .Some(move t), .None => return .None },
+        _ => return .None,
+    }
+    .Some(AuthMethod {
+        name: if name.is_empty() { id.clone() } else { name },
+        description: short_text(text_field(v, "description"), MAX_AUTH_DESCRIPTION_CHARS),
+        kind: if terminal.is_some() { .Terminal } else if id == "api-key" || id == "gemini-api-key" { .ApiKey } else { .Browser },
+        id,
+        terminal: move terminal,
+    })
+}
+
+priv fn parse_auth_terminal(v: std.json.Value) -> Option<AuthTerminal> {
+    let args: Vec<str> = []
+    if v.get_view("args") is .Some(raw) {
+        let .List { items } = raw else { return .None }
+        if items.len() > MAX_AUTH_ARGS { return .None }
+        for i in 0..items.len() {
+            let arg = items[i].as_str() ?? return .None
+            if !is_plain_text(arg) || arg.len() > MAX_AUTH_ARG_BYTES { return .None }
+            args.push(arg)
+        }
+    }
+    let env: Map<str, str> = Map.new()
+    if v.get_view("env") is .Some(raw) {
+        let .Object { keys, values } = raw else { return .None }
+        if keys.len() > MAX_AUTH_ARGS || keys.len() != values.len() { return .None }
+        for i in 0..keys.len() {
+            let value = values[i].as_str() ?? return .None
+            if !is_safe_auth_env(keys[i]) || !(value.is_empty() || is_plain_text(value)) || value.len() > MAX_AUTH_ARG_BYTES { return .None }
+            env.insert(keys[i].clone(), value)
+        }
+    }
+    .Some(AuthTerminal { args: move args, env: move env })
+}
+
+priv fn text_field(v: std.json.Value, key: str) -> str {
+    if v.get_view(key) is .Some(t) { t.as_str() ?? "" } else { "" }
+}
+
+/// Whether `s` is not empty and has no character that a terminal would act on.
+priv fn is_plain_text(s: str) -> bool {
+    for ch in s.chars() { if is_rust_control(ch) { return false } }
+    !s.is_empty()
+}
+
+priv fn short_text(raw: str, max: u64) -> str {
+    let clean = strip_terminal_noise(raw)
+    let out = ""
+    let n: u64 = 0
+    for ch in clean.chars() {
+        if n >= max { out.push("…"); break }
+        std.text.push_scalar(mut out, ch)
+        n += 1
+    }
+    out
+}
+
+/// Whether an agent may set the variable `name` for its login command. What decides which code
+/// runs, or whom it trusts and talks to, is not the agent's to change.
+pub fn is_safe_auth_env(name: str) -> bool {
+    if name.is_empty() || name.len() > MAX_AUTH_METHOD_ID_BYTES { return false }
+    let upper = ""
+    for i in 0..name.len() {
+        let b = name.byte(i)
+        let digit = b >= '0' && b <= '9'
+        if !((b >= 'a' && b <= 'z') || (b >= 'A' && b <= 'Z') || b == '_' || (digit && i > 0)) { return false }
+        std.text.push_scalar(mut upper, (if b >= 'a' && b <= 'z' { b - 32 } else { b }).to_u32())
+    }
+    for prefix in ["LD_", "DYLD_", "NODE_", "NPM_", "PYTHON", "PERL", "RUBY", "JAVA_", "BASH_", "GIT_", "SSL_", "OPENSSL_", "CURL_", "XDG_"] {
+        if upper.starts_with(prefix) { return false }
+    }
+    for exact in ["PATH", "HOME", "SHELL", "ENV", "IFS", "SHELLOPTS", "PS4", "PROMPT_COMMAND", "BROWSER", "EDITOR", "VISUAL", "PAGER", "TMPDIR", "REQUESTS_CA_BUNDLE"] {
+        if upper == exact { return false }
+    }
+    !upper.ends_with("_PROXY")
+}
+
+/// The offers of `methods` that Zonda shows for a `kind` agent. Those that need an address or a
+/// cloud account set up elsewhere are left out.
+pub fn auth_methods_for(kind: AgentProfileKind, methods: Vec<AuthMethod>) -> Vec<AuthMethod> {
+    let out: Vec<AuthMethod> = []
+    for m in methods {
+        if m.id == "vertex-ai" || m.id.starts_with("gateway") { continue }
+        let shown = m.clone()
+        // Claude Code's login command opens the browser and hears back from it without a terminal.
+        if kind is .ClaudeCode && (m.id == "claude-ai-login" || m.id == "console-login") && m.terminal is .Some(_) { shown.kind = .Browser }
+        out.push(move shown)
+    }
+    out
+}
+
+/// What an agent offers that asked for its user before it answered `initialize`.
+pub fn auth_methods_before_start(kind: AgentProfileKind) -> Vec<AuthMethod> {
+    match kind {
+        .GeminiCli => [AuthMethod { id: "oauth-personal", name: "Log in with Google", description: "Log in with your Google account" }],
+        _ => [],
+    }
+}
+
+/// `p` for a start that must not open a browser by itself. Gemini CLI does that whenever it was
+/// signed in with Google once and is not any more. Others hide ways to sign in when told so.
+pub fn AgentProfile.without_browser(p: AgentProfile) -> AgentProfile {
+    let quiet = p.clone()
+    if p.kind is .GeminiCli { quiet.env.insert("NO_BROWSER", "true") }
+    quiet
+}
+
+/// Whether `line`, which is not JSON, is Gemini CLI asking for a sign-in code. It does so on the
+/// output meant for messages, in place of an answer, when it may not open a browser.
+fn is_sign_in_prompt(kind: AgentProfileKind, line: [u8]) -> bool {
+    if !(kind is .GeminiCli) { return false }
+    let text = std.text.from_utf8_lossy(line)
+    text.contains("Please visit the following URL to authorize the application")
+}
+
+/// An agent's own login command, which Zonda started. What it prints is dropped unread, as it may
+/// hold a sign-in address. Linear like [`AcpSession`], so that it always ends.
+pub linear struct LoginCommand { priv child: std.sys.IoChild }
+
+/// Runs `profile`'s program for `terminal`, by argument list.
+pub fn LoginCommand.start(
+    profile: AgentProfile,
+    terminal: AuthTerminal,
+    cwd: str,
+) -> LoginCommand needs { std.sys.Process, std.sys.Env } fails { AcpError } {
+    profile.validate()?
+    let cmd = std.sys.command(profile.program)
+    cmd.args = profile.args.clone()
+    for a in terminal.args { cmd.args.push(a.clone()) }
+    cmd.cwd = cwd.clone()
+    let env = profile.env.clone()
+    for k in sorted_string_keys(terminal.env) { env.insert(k.clone(), terminal.env.lookup(k) ?? "") }
+    if env.len() > 0 { cmd.env = .Some(build_merged_env(env)) }
+    let child = try std.sys.spawn_io(cmd, std.sys.SpawnOptions {
+        stdin: .Pipe,
+        stdout: .Capture,
+        stderr: .Capture,
+        own_group: true,
+        reset_sigpipe: true,
+        detached: false,
+    })
+    match move child {
+        .Ok(c) => LoginCommand { child: move c },
+        .Err(e) => fail io_error_to_acp(profile.program, e),
+    }
+}
+
+/// Whether the command ended well, or `.None` when it still runs after `timeout_ns`.
+pub fn LoginCommand.done_within(mut l: LoginCommand, timeout_ns: u64) -> Option<bool> needs { std.sys.Process, std.sys.Clock } {
+    let deadline = sat_add_u64(std.sys.Clock.now(), timeout_ns)
+    let dropped = std.bytes.Bytes.new()
+    loop {
+        match (try l.child.try_wait()) {
+            .Ok(.Some(exit)) => return .Some(exit is .Code { code: 0 }),
+            .Ok(.None) => (),
+            .Err(_) => return .Some(false),
+        }
+        if std.sys.Clock.now() >= deadline { return .None }
+        // A full pipe would stop it.
+        let _ = try l.child.read_stdout_within(mut dropped, 0)
+        let _ = try l.child.read_stderr_within(mut dropped, 0)
+        dropped.clear()
+        std.sys.Clock.sleep(std.time.millis(20))
+    }
+}
+
+/// Ends the command, with everything it started.
+pub fn LoginCommand.close(move l: LoginCommand) needs { std.sys.Process } {
+    let LoginCommand { child } = move l
+    child.abort()
+}
