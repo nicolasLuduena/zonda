@@ -3,8 +3,12 @@
 /// `POST /v1/projects/render-frame` route of `server.rs`.
 namespace zondad
 
-/// Pictures up to this size travel inline in an MCP `image` content block (`MAX_INLINE_MCP_PNG_BYTES`).
-const MAX_INLINE_MCP_PNG_BYTES: u64 = 2 * 1024 * 1024
+/// Pictures up to this size travel inline in an MCP `image` content block; larger ones as a preview
+/// of at most this size.
+const MAX_INLINE_MCP_IMAGE_BYTES: u64 = 512 * 1024
+/// PNGs up to this size are in the answer of the HTTP route, whose client reads larger ones from
+/// the cache.
+const MAX_INLINE_HTTP_PNG_BYTES: u64 = 2 * 1024 * 1024
 /// Part of a snapshot QA picture's cache key (`QA_BUNDLED_FACES`).
 const QA_BUNDLED_FACES: str = "liberation-sans-serif-mono"
 
@@ -33,7 +37,7 @@ struct RenderedFrame {
     height: u32
     png_bytes: Vec<u8>
     sha256: str
-    png_base64: Option<str>
+    image: render.RgbaImageBuffer
     diagnostics: Vec<str>
 }
 
@@ -334,14 +338,14 @@ fn qa_png_filename(
     "qa-${slug}-${tag}-${guides_tag}-${pid}-${std.enc.hex_str(random)}.png"
 }
 
-/// The PNG bytes at `candidate` when the file is a regular, non-symlink PNG of exactly the expected
-/// size (`load_validated_cached_png`).
+/// The PNG bytes at `candidate` and their pixels, when the file is a regular, non-symlink PNG of
+/// exactly the expected size (`load_validated_cached_png`).
 fn validated_cached_png(
     qa_dir: str,
     file_name: str,
     expected_width: u32,
     expected_height: u32,
-) -> Option<(str, Vec<u8>)> needs { std.sys.Fs } {
+) -> Option<(str, Vec<u8>, render.RgbaImageBuffer)> needs { std.sys.Fs } {
     let candidate = std.path.join(qa_dir, file_name)
     let verified = (try { zonda.doc.verify_existing_child_within_root(qa_dir, file_name)? }).ok() ?? return .None
     let .Some(canonical) = verified else { return .None }
@@ -349,7 +353,7 @@ fn validated_cached_png(
     let .Some(bytes) = cached_png(candidate, expected_width, expected_height) else { return .None }
     let .Some(decoded) = (try { render.decode_png_bytes(bytes.view_of())? }).ok() else { return .None }
     if decoded.width != expected_width || decoded.height != expected_height { return .None }
-    .Some((canonical, bytes))
+    .Some((canonical, bytes, decoded))
 }
 
 /// Reads the stored fonts of `project` in `folder`.
@@ -418,13 +422,9 @@ fn render_one(
     }
     if deterministic_name is .Some(file_name) {
         if validated_cached_png(cache_qa_dir, file_name, expected_width, expected_height) is .Some(hit) {
-            let (output_path, png) = hit
+            let (output_path, png, image) = hit
             let report = layout_diagnostics(project, composition_id, target, fonts, cache)?
-            let png_bytes = png.len()
             let sha256 = zonda.doc.sha256_bytes(png.view_of())
-            let png_base64: Option<str> = if png_bytes <= MAX_INLINE_MCP_PNG_BYTES {
-                .Some(zonda.acp.base64_encode(png.view_of()))
-            } else { .None }
             return RenderedFrame {
                 composition_id,
                 relative_path: ".zonda/cache/qa/${file_name}",
@@ -433,7 +433,7 @@ fn render_one(
                 height: expected_height,
                 png_bytes: png,
                 sha256,
-                png_base64,
+                image,
                 diagnostics: diagnostics_json(report),
             }
         }
@@ -515,9 +515,6 @@ fn render_one(
         fail EditError.Chat(.PathTraversal { path: canonical_written })
     }
     let sha256 = zonda.doc.sha256_bytes(png.view_of())
-    let png_base64: Option<str> = if png.len() <= MAX_INLINE_MCP_PNG_BYTES {
-        .Some(zonda.acp.base64_encode(png.view_of()))
-    } else { .None }
     RenderedFrame {
         composition_id,
         relative_path: ".zonda/cache/qa/${file_name}",
@@ -526,15 +523,30 @@ fn render_one(
         height: expected_height,
         png_bytes: png,
         sha256,
-        png_base64,
+        image,
         diagnostics: diagnostics_json(report),
     }
 }
 
-/// Answer of `render_frame`: the picture's metadata JSON and its optional inline base64 payload.
+/// Answer of `render_frame`: the picture's metadata JSON and what of it is inline.
 struct FrameToolAnswer {
     structured: str,
-    image: Option<str> = .None
+    image: Option<InlinePicture> = .None
+}
+
+/// What an agent sees of `rendered`, and the part of the metadata that tells about it when it is a
+/// preview. `None` when no preview can be made.
+fn inline_picture(rendered: RenderedFrame) -> (Option<InlinePicture>, str) {
+    if rendered.png_bytes.len() <= MAX_INLINE_MCP_IMAGE_BYTES {
+        return (.Some(InlinePicture { mime: "image/png", data: zonda.acp.base64_encode(rendered.png_bytes) }), "")
+    }
+    let made = try {
+        let whole = zonda.picture.RgbaImageBuffer.new(rendered.width, rendered.height, rendered.image.pixels.clone())?
+        zonda.picture.encode_preview(move whole, MAX_INLINE_MCP_IMAGE_BYTES)?
+    }
+    let .Ok(preview) = made else { return (.None, "") }
+    let about = "\"inline_preview\":{\"bytes\":${preview.bytes.len()},\"height\":${preview.height},\"mime_type\":${quoted(preview.mime_type)},\"width\":${preview.width}},"
+    (.Some(InlinePicture { mime: preview.mime_type.clone(), data: zonda.acp.base64_encode(preview.bytes) }), about)
 }
 
 fn rendered_structured_json(
@@ -542,9 +554,11 @@ fn rendered_structured_json(
     deliverable_id: str,
     ask: RenderFrameAsk,
     rendered: RenderedFrame,
+    has_picture: bool,
+    preview: str,
 ) -> str {
     let diagnostics = std.text.join(rendered.diagnostics, ",")
-    "{\"composition_id\":${quoted(rendered.composition_id)},\"deliverable_id\":${quoted(deliverable_id)},\"diagnostics\":[${diagnostics}],\"height\":${rendered.height},\"inline_image_omitted\":${bool_text(rendered.png_base64 is .None)},\"mime_type\":\"image/png\",\"output_path\":${quoted(rendered.output_path)},\"png_bytes\":${rendered.png_bytes.len()},\"project_dir\":${quoted(folder)},\"relative_path\":${quoted(rendered.relative_path)},\"sha256\":${quoted(rendered.sha256)},\"show_safe_zones\":${bool_text(ask.show_safe_zones)},\"target\":${ask.target.encode_json()},\"width\":${rendered.width}}"
+    "{\"composition_id\":${quoted(rendered.composition_id)},\"deliverable_id\":${quoted(deliverable_id)},\"diagnostics\":[${diagnostics}],\"height\":${rendered.height},\"inline_image_omitted\":${bool_text(!has_picture)},${preview}\"mime_type\":\"image/png\",\"output_path\":${quoted(rendered.output_path)},\"png_bytes\":${rendered.png_bytes.len()},\"project_dir\":${quoted(folder)},\"relative_path\":${quoted(rendered.relative_path)},\"sha256\":${quoted(rendered.sha256)},\"show_safe_zones\":${bool_text(ask.show_safe_zones)},\"target\":${ask.target.encode_json()},\"width\":${rendered.width}}"
 }
 
 /// `mcp_tool_render_frame_ok`'s structured content and image content block as text.
@@ -561,9 +575,9 @@ pub fn render_frame_tool_answer(
         snapshot_id: ask.snapshot_id.clone(),
         project_dir: ask.project_dir.clone(),
     })?
-    let image = rendered.png_base64.clone()
+    let (image, preview) = inline_picture(rendered)
     FrameToolAnswer {
-        structured: rendered_structured_json(folder, resolved, ask, rendered),
+        structured: rendered_structured_json(folder, resolved, ask, rendered, image is .Some(_), preview),
         image,
     }
 }
@@ -595,7 +609,7 @@ pub fn render_frame_http_answer(
         mime_type: "image/png",
         png_bytes: rendered.png_bytes.len(),
         sha256: rendered.sha256,
-        png_base64: rendered.png_base64,
+        png_base64: if rendered.png_bytes.len() <= MAX_INLINE_HTTP_PNG_BYTES { .Some(zonda.acp.base64_encode(rendered.png_bytes)) } else { .None },
         diagnostics: rendered.diagnostics,
     }
 }
