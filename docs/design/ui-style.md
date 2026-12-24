@@ -1,124 +1,80 @@
 # Zonda UI style
 
-How `zonda-ui` looks, and why. The brief behind it: reduce pointless text, no rounded corners,
-no transparent button backgrounds, no boxes that only group, and every colour and line must mean
-something.
+How Zonda's window looks, and why. The design itself is `docs/design/workbench-spec.md`; this is what to follow when building a panel. The values live in `apps/kit/theme.blood`, and `apps/kit_gallery` shows every piece in both looks.
 
-Finished examples to copy from:
-
-- `crates/zonda-ui/src/theme.rs`: every colour, each with one meaning.
-- `crates/zonda-ui/src/deliverables_view.rs`: a sidebar panel (input, buttons, list rows, plain-text kind label, empty state).
-- `crates/zonda-ui/src/chat_view.rs`: segmented choices, quiet buttons, a banner, a composer.
-- `crates/zonda-ui/src/shell.rs`, `view_resource_sections` and `view_slide_strip`: section rows and list rows.
-
-To see a change without opening the app, use `scripts/ui-snap.sh` (see the header of that file).
+The idea: a quiet workbench. The picture is the only loud thing on screen, panes float around it on a plain stage, and words say what things do.
 
 ## Colour
 
-Colours come only from `DirectionCTheme` tokens. The accents are the
-[Japan palette](https://colorschemes.net/palettes/japan-color-palette); the neutrals are a warm ink.
+Take colours only from `desk.theme`. Every token is opaque, has one job, and exists in the dark and the light look. `kit_tests.blood` checks that each pair that carries words has a contrast of at least 4.5 to 1.
 
-| Token | Hex | Meaning |
-|---|---|---|
-| `accent_amber` | `#E7A43B` | The one primary action in a region, and "this is selected" |
-| `status_ok` | `#8CB8C5` | Done, healthy, success; the Static kind |
-| `accent_rose` | `#D0839A` | The Timed kind |
-| `accent_blush` | `#DDB1B1` | Words written by a person (prompts, captions, named snapshots) |
-| `status_error` | `#E72222` | Errors and destructive actions, nothing else |
-| `bg_canvas` | `#131112` | The page behind content and the preview |
-| `bg_surface` | `#1B1819` | Bars, the sidebar, drawers and dialogs |
-| `bg_surface_raised` | `#262223` | Secondary buttons and the selected row |
-| `bg_surface_hover` | `#322D2E` | Hover on anything pressable that is not amber |
-| `bg_input` | `#0F0D0E` | Text inputs and wells for preformatted text |
-| `border_subtle`, `border_strong` | `#2E292A`, `#4A4344` | Hairlines between regions; outline of a swatch or thumbnail |
-| `text_primary`, `text_secondary`, `text_muted` | `#F3ECEA`, `#B5AAAA`, `#81777A` | Content; supporting text; labels and disabled |
+| Token | Its job |
+|---|---|
+| `bg_canvas` | The stage: what the panes float on |
+| `bg_surface` | A pane, a menu, a dialog |
+| `bg_surface_raised` | A button, the chosen tab |
+| `bg_surface_hover` | Whatever the pointer is over |
+| `bg_input` | What you type into |
+| `accent`, `accent_ink` | The one main action, and letters on it; where the keyboard is |
+| `accent_soft` | Behind the chosen row |
+| `text_primary`, `text_secondary`, `text_muted` | Content; what matters less; hints and headings |
+| `status_ok`, `status_warn`, `status_error` | Done; needs a look; failed or can't be undone. Each has a `_soft` for behind a message |
+| `accent_rose`, `accent_blush` | Sound and captions on the timeline, nowhere else |
 
-Each accent has a `_soft` variant, an opaque tint used only as a banner fill.
+- One accent-filled button in a region at most. In the top bar it is Export.
+- Never write a colour in a panel. The exception is what the document holds: page colours, swatches, safe zones.
+- Don't check only the dark look.
 
-- Every token is opaque. No `.alpha(…)` and no hard-coded `Color::srgb(…)`, except a modal
-  backdrop scrim and colours that mirror document data (page backgrounds, safe-zone guides,
-  brand swatches).
-- At most one amber-filled button is visible in a region. If two things want amber, one of them
-  is not the primary action.
+## Shape and room
 
-## Shape
+- Panes and whatever floats: `RADIUS_PANE` (16). What is pressed, typed into or chosen: `RADIUS_CONTROL` (10). Marks inside a control: `RADIUS_SMALL` (6). The command bar, Export and tabs are pills.
+- Panes have no border and stand 10 apart. The gap is the splitter; it shows only under the pointer or the keyboard.
+- Only what floats over the panes has a shadow (`kit.float_style`). A menu has no scrim; a dialog has one.
+- No box that only groups. Use room: 4 between related controls, 8 inside a group, 12 to 16 between groups.
+- Controls are 28 to 32 high, small ones inside a row 24.
 
-- Corners are square. There is no `.radius(…)` in the crate.
-- No box that only groups. A fill is allowed on inputs, buttons, the selected row, banners,
-  thumbnails and media wells, and the panel of a drawer or dialog. Group with spacing instead.
-- Borders are `border_sides` hairlines in `border_subtle` that separate two regions (a header
-  from its body, a drawer from the page), plus the tab edge below. No full outline, except
-  around a colour swatch or thumbnail.
-- A filled child paints over its parent's border. When a row of filled children sits on a
-  hairline, each child draws its own share of it (see the chat tabs).
+## Letters
+
+Instrument Sans comes with the app (`kit.sans`, or `kit.font_ui`, `font_body`, `font_small`, `font_name`). Text is 13, small text 12, and nothing is below 11. `kit.numbers` for numbers that change in place; `kit.mono_tabular` only for code.
+
+Side panes are narrow and Spanish is longer than English. Use `line` for what may be cut and `unbroken` for what may not, and measure instead of guessing.
 
 ## Controls
 
-Buttons never have a border and never a tinted `_soft` fill.
+| Use | For |
+|---|---|
+| `kit.button_primary` | The one main action of a region |
+| `kit.button_secondary` | Other actions that need to be seen |
+| `kit.button_quiet` | Actions beside a heading or in a row |
+| `kit.button_danger` | What can't be undone |
+| `kit.tab_bar` | Tabs of a pane |
+| `kit.list_row` | Anything chosen from a list |
+| `kit.popover`, `kit.menu` | What opens beside a control |
+| `kit.drawer`, `kit.dialog` | What needs the whole attention |
 
-| Kind | Fill | Hover | Text |
-|---|---|---|---|
-| Primary | `accent_amber` | `accent_amber_hover` | `accent_amber_ink`, weight 600 |
-| Secondary | `bg_surface_raised` | `bg_surface_hover` | `text_primary` (`status_error` if destructive) |
-| Quiet | the parent's background | `bg_surface_hover` | `text_secondary` |
-| Disabled | the parent's background | none | `text_muted` |
-| Segment or toggle, selected | `bg_surface_raised` | `bg_surface_hover` | `accent_amber` |
-| Segment or toggle, unselected | the parent's background | `bg_surface_hover` | `text_secondary` |
-
-- Inputs are a `bg_input` well with no border on `bg_surface`, and a `bg_surface` well on `bg_canvas`.
-- List rows: the selected row is `bg_surface_raised`, and that fill is the whole selection
-  mark. No coloured stripe down the left of a row, a card or a banner.
-- Tabs: the selected tab has a 2px `accent_amber` bottom edge.
-- Badges, pills and chips that only label something are plain text in the meaning colour. No
-  fill, no border, no leading dot.
-- Banners: a `_soft` fill in the status colour (`status_error_soft`, `status_ok_soft`, or
-  `accent_amber_soft` for a warning). Banner text is `text_primary`.
-- A question from the agent ("Allow Claude Code to do this?") is an `accent_amber_soft` banner
-  on the chat composer, the one banner that holds buttons. Its answers keep the agent's order.
-  The first `Allow` is the primary button, unless the agent lists a refusal first: that is how
-  an agent marks a risky request, and then no answer is highlighted.
-- A meter or progress bar is a neutral track with a fill in the meaning colour.
-
-## Type and spacing
-
-- Sans 12 to 12.5 for content, 11 to 11.5 for supporting text. Small headings are sans 11,
-  weight 600, `text_muted`, sentence case, no letter-spacing.
-- Mono (`DirectionCTheme::mono_tabular`) only for numbers, timecodes, paths and ids, at 10.5 to
-  11. The exceptions are preformatted tool payloads and the safe-zone caption, which are smaller
-  because they must fit a fixed box.
-- 4 between tightly related controls, 8 inside a group, 12 to 14 between groups. Controls are 24
-  to 28 high.
+- Words, not icons. An arrow for "opens" or "folds", play and close may be icons, each with a label and a tooltip.
+- Every control has a label (`probe.note .Label`), can be reached and used with the keyboard, and shows that it has the focus.
+- Something chosen is marked by its fill, not by a stripe or an outline.
+- Something that can't be used now stays in place, faded.
 
 ## Words
 
-- Remove a subtitle or hint that restates its heading, and a heading that restates the panel it
-  sits in. If the removed text named a region, keep it as that region's `.label(…)` for
-  assistive technology.
-- A healthy state says nothing. Status earns visible text only when the user can act on it.
-  The exception is the chat agent: one word beside the choice says whether it can be reached
-  (`Connecting…`, `Ready`, `Not installed`, `Installing…`, `Not responding`), because picking
-  an agent starts a program that may not be there. A missing agent offers `Install`; nothing is
-  downloaded until that is pressed.
-- Empty states are one plain sentence saying what is missing and what to do.
-- Tooltips say what the control does in the user's terms. No `zondad`, `ACP`, `transaction` or
-  refresh rates.
-- Use the terms in `GLOSSARY.md` (Deliverable, Composition, Smart Media, Copy Doc, Snapshot).
-- All copy lives in `crates/zonda-ui/locales/{en,es}/shell.ftl`. `scripts/ftl-set.py` updates a
-  key in both at once.
-- Nothing is drawn over the preview picture. Captions for it (video status, the safe-zone legend)
-  sit in the margin above or the line below.
+Every visible text comes from Fluent, in `pkg/i18n/locales/en/shell.ftl` and `es/shell.ftl`; then run `python3 pkg/i18n/gen_bundled.py`.
 
-## What the acceptance tests pin
+The screen speaks plainly. The code, the widget names and `GLOSSARY.md` keep their own terms.
 
-Restyle freely, but these are read by frozen tests:
+| On screen | In the code |
+|---|---|
+| Output | Deliverable |
+| Carousel, Poster, Reel | Static, Timed |
+| Versions | History, Time Travel, snapshots |
+| Edit | Inspector |
+| Caption | Copy Doc |
+| Media | Smart Media |
+| AI, or its own name (Claude) | agent |
 
-- Element `.key(…)` strings, including keys built with `format!`. An element that must stay but
-  should not draw can be zero-size.
-- Visible text that comes from a Fluent lookup with arguments (counts, names, timecodes) and
-  status words.
-- The exact video status strings (`PAUSED`, `YUV420P · Frame 0000`, `120Hz · 60 fps`).
-- Toggling safe-zone guides must not resize or move the preview.
-- Snapshot goldens in `tests/snapshots/`. Most regenerate with `ZONDA_UPDATE_GOLDENS=1`; five
-  tests have no update switch (`acceptance_headless_shell`, `acceptance_workspace_layout`,
-  `acceptance_headless_command_palette`, `acceptance_canvas_layer_manipulation`,
-  `acceptance_canvas_viewport_and_slide_strip`).
+- A healthy state says nothing. Say something when the person can act on it.
+- An empty place says in one sentence what is missing and what to do.
+- No text that repeats the heading above it.
+- A tooltip says what the control does, and its shortcut. Keys are written as words: Ctrl+K, Enter, Esc.
+- Nothing lies over the picture while someone decides about it: menus open beside it, and the canvas moves out of the command bar's way.
