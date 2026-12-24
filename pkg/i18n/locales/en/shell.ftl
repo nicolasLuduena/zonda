@@ -986,6 +986,11 @@ inpaint-mask-err-empty-mask = Draw at least one box or brush mask region before 
 inpaint-mask-err-prompt-too-long = Prompt exceeds the maximum allowed byte length.
 inpaint-mask-err-invalid-request = Mask edit request failed validation bounds.
 
+# Signing in to an agent (redesign A1)
+chat-agent-status-signed-out = Signed out
+chat-agent-status-signed-out-help = { $agent } is installed, but nobody is signed in to it.
+chat-turn-signed-out = The agent is signed out. Sign in to it, then send this again.
+
 # Workbench window: top bar, side panes and command bar (redesign F1)
 left-tab-project = Project
 left-tab-media = Media

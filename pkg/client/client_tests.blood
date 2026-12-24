@@ -300,6 +300,16 @@ test "real filesystem discovery rejects bad perms, wrong owner, symlinks, unknow
     }
 }
 
+test "ws event parser reads a chat's new title" {
+    let named: WsEvent = parse_ws_event("{\"type\":\"chat_title_updated\",\"project_dir\":\"/p\",\"thread_id\":\"t1\",\"title\":\"Reel\",\"title_source\":\"agent\"}")?
+    assert named == WsEvent.ChatTitleUpdated { project_dir: "/p", thread_id: "t1", title: .Some("Reel"), title_source: .Some("agent") }
+    let untitled: WsEvent = parse_ws_event("{\"type\":\"chat_title_updated\",\"project_dir\":\"/p\",\"thread_id\":\"t1\",\"title\":null,\"title_source\":null}")?
+    assert untitled == WsEvent.ChatTitleUpdated { project_dir: "/p", thread_id: "t1", title: .None, title_source: .None }
+    for bad in ["\"title\":1", "\"other\":\"x\"", "\"thread_id\":null"] {
+        assert (try parse_ws_event("{\"type\":\"chat_title_updated\",\"project_dir\":\"/p\",${bad}}")) is .Err(_)
+    }
+}
+
 test "ws event parser handles all 11 variants and enforces deny_unknown_fields" {
     let e1: WsEvent = parse_ws_event("{\"type\":\"hello\",\"protocol_version\":1,\"subscribed_project\":\"/p\"}")?
     assert e1 == WsEvent.Hello { protocol_version: 1u32, subscribed_project: .Some("/p") }
@@ -582,6 +592,53 @@ test "oversized response, chunked decoding, and error token redaction work clean
         }
         assert r3 == .Ok("{\"ok\":true}")
     }
+}
+
+test "a call about an agent outlives the usual limits and ends once it is not wanted" {
+    provide { std.sys.Host, std.tasks.PoolTasks } {
+        let l1: std.os.Fd = std.sys.Net.listen(
+            std.sys.SocketAddr.V4 { ip: std.sys.Ipv4Addr.LOCALHOST, port: 0u16 },
+            std.sys.ListenOptions {},
+        )?
+        defer close_net_quiet(move l1)
+        let p1: u16 = std.sys.Net.local_port(l1)?
+        let c: DaemonClient = DaemonClient.from_endpoint("127.0.0.1:$p1", TEST_TOKEN_A)?
+            .with_timeouts(ClientTimeouts { connect_ms: 500u64, headers_ms: 50u64, read_ms: 500u64, total_ms: 50u64 })
+
+        // The answer comes in two parts, long after a usual call has given up.
+        let late: Result<str, ClientError> = scope {
+            let srv = fork { accept_and_answer_late(l1, "HTTP/1.1 200 OK\r\nContent-", "Length: 2\r\n\r\n{}", 250u64) }
+            let r: Result<str, ClientError> = try c.call_agent("/v1/chats/agent-sign-in", "{}", || true)
+            let _ = std.tasks.Task.join_ok(move srv)
+            r
+        }
+        assert late == .Ok("{}")
+
+        let until: u64 = std.sys.Clock.now() + 200_000_000u64
+        let dropped: Result<str, ClientError> = scope {
+            let srv = fork { accept_and_stall_forever(l1, 600u64) }
+            let r: Result<str, ClientError> = try c.call_agent("/v1/chats/agent-sign-in", "{}", || std.sys.Clock.now() < until)
+            let took_ms: u64 = (std.sys.Clock.now() - until) / 1_000_000u64
+            assert took_ms < 350u64
+            let _ = std.tasks.Task.join_ok(move srv)
+            r
+        }
+        assert dropped is .Err(ClientError.Dropped)
+    }
+    assert agent_call_limit_ms("/v1/chats/agent-status") is .Some(_)
+    assert agent_call_limit_ms("/v1/chats/agent-install") is .Some(_)
+    assert agent_call_limit_ms("/v1/chats/start") is .None
+}
+
+priv fn accept_and_answer_late(listener: std.os.Fd, first: str, rest: str, pause_ms: u64) needs { std.sys.Net, std.sys.Clock } {
+    let accepted = try std.sys.Net.accept(listener)
+    let .Ok(conn) = move accepted else { return }
+    let pause = std.time.Duration { ns: (pause_ms * 1_000_000u64).cast_signed() }
+    std.sys.Clock.sleep(pause)
+    let _ = try std.sys.Net.send(conn, first)
+    std.sys.Clock.sleep(pause)
+    let _ = try std.sys.Net.send(conn, rest)
+    let _ = try std.sys.Net.close(move conn)
 }
 
 priv fn accept_and_drip_forever(listener: std.os.Fd, total_chunks: u64, interval_ms: u64) needs { std.sys.Net, std.sys.Clock } {
@@ -1086,5 +1143,17 @@ test "L6: strict RFC 9112 HTTP framing and deny_unknown_fields on snapshots, tx,
         assert (try parse_transcript_doc_response(
             "{\"project_dir\":\"/p\",\"transcript_id\":\"tr-1\",\"transcript\":null,\"extra\":1}",
         )) is .Err(ClientError.MalformedJson { .. })
+    }
+}
+
+test "a project preview is read strictly" {
+    let got = parse_project_preview("{\"project_dir\":\"/p\",\"revision\":3,\"project\":{\"title\":\"Demo\"},\"copy_docs\":{\"docs/a.md\":\"hi\"}}")?
+    assert got.project_dir == "/p" && got.revision == 3 && got.project_json == "{\"title\":\"Demo\"}" && got.copy_docs.lookup("docs/a.md") == .Some("hi")
+    for bad in [
+        "{\"project_dir\":\"/p\",\"revision\":3,\"project\":{},\"rogue\":1}", "{\"project_dir\":\"/p\",\"revision\":3,\"project\":[]}"
+        "{\"project_dir\":\"/p\",\"revision\":\"3\",\"project\":{}}", "{\"project_dir\":\"/p\",\"revision\":3}", "{\"project_dir\":\"/p\",\"project\":{}}"
+        "{\"revision\":3,\"project\":{}}", "{\"project_dir\":\"/p\",\"revision\":3,\"project\":{},\"copy_docs\":{\"a\":1}}", "[]", ""
+    ] {
+        assert (try parse_project_preview(bad)).is_err()
     }
 }

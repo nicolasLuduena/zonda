@@ -68,16 +68,38 @@ pub linear struct AcpSession {
     priv initial_context_fingerprint: Option<str>
     priv last_prompt_context_fingerprint: Option<str>
     priv session_config: SessionConfigState
+    /// The last title the agent sent that nobody has taken yet.
+    priv sent_title: Option<str>
     priv active_turn: Option<ActiveTurn>
     priv pending_permissions: Map<str, PendingPermission>
     priv next_permission: u64
     priv queued_items: Vec<QueuedTurnEntry>
     priv queue_head: u64
     priv stdout_buf: std.bytes.Bytes
+    /// What the agent has yet to take: answers to its requests, or the rest of a message.
+    priv outbox: std.bytes.Bytes
+    /// How much of the outbox it has taken.
+    priv outbox_at: u64
+    /// Why an answer could not be given, which ended the session.
+    priv reply_failure: Option<AcpError>
+    /// Whether it wanted a sign-in code in place of an answer, see [`is_sign_in_prompt`].
+    priv wants_code: bool
     priv stderr_tail: std.bytes.Bytes
     priv stderr_eof: bool
     priv child_pid: u32
     priv child: Option<std.sys.IoChild>
+    /// The program and the folder it was started with.
+    priv program: str
+    priv cwd: str
+    /// Whether `initialize` was answered.
+    priv started: bool
+    /// The request a `*_within` call still waits for, and its id. Empty when there is none.
+    priv asked: str
+    priv asked_id: u64
+    priv auth_methods: Vec<AuthMethod>
+    priv reports_auth: bool
+    priv auth_state: AuthState
+    priv auth_asked: bool
 }
 
 /// Spawns the configured ACP agent directly via OS argv (no shell interpolation), performs the
@@ -122,6 +144,27 @@ priv fn AcpSession.spawn_with_context_options(
     for server in mcp_servers {
         validate_mcp_server_config(server)?
     }
+    let session = AcpSession.launch(profile, cwd)?
+    let made = try {
+        if !session.start_within(HANDSHAKE_TIMEOUT_NS)? { fail AcpError.no_answer("initialize") }
+        if require_session && !session.open_within(mcp_servers, initial_context, HANDSHAKE_TIMEOUT_NS)? {
+            fail AcpError.no_answer("session/new")
+        }
+    }
+    if move made is .Err(err) {
+        session.close()
+        fail err
+    }
+    session
+}
+
+/// Starts the agent and says nothing to it yet. [`AcpSession.start_within`] and
+/// [`AcpSession.open_within`] do, for callers that must be able to give up on the way.
+pub fn AcpSession.launch(
+    profile: AgentProfile,
+    cwd: str,
+) -> AcpSession needs { std.sys.Process, std.sys.Fs, std.sys.Clock, std.sys.Env } fails { AcpError } {
+    profile.validate()?
     validate_no_traversal(cwd)?
 
     let cwd_res = try std.sys.Fs.resolve(cwd)
@@ -177,12 +220,7 @@ priv fn AcpSession.spawn_with_context_options(
     }
     let child_pid = spawned.pid()
 
-    let initial_fp: Option<str> = match initial_context {
-        .Some(ctx) => .Some(ctx.fingerprint.clone()),
-        .None => .None,
-    }
-
-    let session = AcpSession {
+    AcpSession {
         profile_kind: profile.kind,
         initialize: InitializeResult {
             protocol_version: ACP_PROTOCOL_VERSION,
@@ -196,31 +234,74 @@ priv fn AcpSession.spawn_with_context_options(
         next_id: 1,
         closed: false,
         shutdown_started: false,
-        initial_context_fingerprint: initial_fp,
+        initial_context_fingerprint: .None,
         last_prompt_context_fingerprint: .None,
         session_config: SessionConfigState { options: [] },
+        sent_title: .None,
         active_turn: .None,
         pending_permissions: Map.new(),
         next_permission: 0,
         queued_items: [],
         queue_head: 0,
         stdout_buf: std.bytes.Bytes.new(),
+        outbox: std.bytes.Bytes.new(),
+        outbox_at: 0,
+        reply_failure: .None,
+        wants_code: false,
         stderr_tail: std.bytes.Bytes.new(),
         stderr_eof: false,
         child_pid,
         child: .Some(move spawned),
+        program: profile.program.clone(),
+        cwd: canonical_cwd,
+        started: false,
+        asked: "",
+        asked_id: 0,
+        auth_methods: [],
+        reports_auth: false,
+        auth_state: .Unknown,
+        auth_asked: false,
     }
+}
 
-    // 1. ACP `initialize` handshake.
-    let init_params = "{\"protocolVersion\":$ACP_PROTOCOL_VERSION,\"clientInfo\":{\"name\":\"zonda\",\"version\":${std.json.encode(ACP_CLIENT_VERSION)}},\"clientCapabilities\":{}}"
-    let init_attempt = try session.send_rpc("initialize", init_params)
+pub fn AcpError.no_answer(method: str) -> AcpError {
+    AcpError.Protocol { reason: "timed out waiting for ACP `$method` response" }
+}
+
+/// Sends `method` unless that was done and the answer is still out, and waits for the answer for
+/// at most `timeout_ns`. `.None` means that it has not come; calling again goes on waiting.
+priv fn AcpSession.ask_within(
+    mut s: AcpSession,
+    method: str,
+    params_json: str,
+    timeout_ns: u64,
+) -> Option<std.json.Value> needs { std.sys.Process, std.sys.Clock } fails { AcpError } {
+    let deadline = sat_add_u64(std.sys.Clock.now(), timeout_ns)
+    if s.asked != method {
+        s.asked_id = s.begin_rpc(method, params_json, sat_add_u64(std.sys.Clock.now(), HANDSHAKE_TIMEOUT_NS))?
+        s.asked = method.clone()
+    }
+    let got = try s.await_rpc(s.asked_id, deadline)
+    if !(got is .Ok(.None)) { s.asked = "" }
+    match move got {
+        .Ok(answer) => move answer,
+        .Err(err) => fail err,
+    }
+}
+
+/// Does the ACP `initialize` handshake. Answers whether it is done after `timeout_ns`; when it is
+/// not, calling again goes on waiting.
+pub fn AcpSession.start_within(
+    mut session: AcpSession,
+    timeout_ns: u64,
+) -> bool needs { std.sys.Process, std.sys.Clock } fails { AcpError } {
+    if session.started { return true }
+    let init_params = "{\"protocolVersion\":$ACP_PROTOCOL_VERSION,\"clientInfo\":{\"name\":\"zonda\",\"version\":${std.json.encode(ACP_CLIENT_VERSION)}},\"clientCapabilities\":{\"auth\":{\"terminal\":true}}}"
+    let init_attempt = try session.ask_within("initialize", init_params, timeout_ns)
     let init_result = match move init_attempt {
-        .Ok(val) => val,
-        .Err(err) => {
-            let explained = session.explain_startup_failure(move err, profile.program)
-            session.close()
-            fail explained
-        },
+        .Ok(.Some(val)) => val,
+        .Ok(.None) => return false,
+        .Err(err) => fail session.explain_startup_failure(move err),
     }
 
     let protocol_version: u32 = match init_result.get_view("protocolVersion") {
@@ -264,15 +345,25 @@ priv fn AcpSession.spawn_with_context_options(
         prompt_capabilities,
     }
 
-    if !require_session {
-        return session
-    }
+    session.auth_methods = parse_auth_methods(init_result)
+    session.reports_auth = offers_auth_status(init_result)
+    session.started = true
+    true
+}
 
-    // 2. ACP `session/new` handshake, omitting HTTP MCP servers unless the agent advertised
-    //    `agentCapabilities.mcpCapabilities.http: true`.
+/// Does the ACP `session/new` handshake, omitting HTTP MCP servers unless the agent advertised
+/// `agentCapabilities.mcpCapabilities.http: true`. Answers like [`AcpSession.start_within`]. An
+/// agent that needs its user to sign in fails with [`AcpError.AuthRequired`].
+pub fn AcpSession.open_within(
+    mut session: AcpSession,
+    mcp_servers: Vec<McpServerConfig>,
+    initial_context: Option<ClientSessionContext>,
+    timeout_ns: u64,
+) -> bool needs { std.sys.Process, std.sys.Clock } fails { AcpError } {
+    if !session.session_id.is_empty() { return true }
     let new_params_buf = std.bytes.Bytes.new()
     new_params_buf.push_str("{\"cwd\":")
-    new_params_buf.push_str(std.json.encode(canonical_cwd))
+    new_params_buf.push_str(std.json.encode(session.cwd))
     new_params_buf.push_str(",\"mcpServers\":[")
     let first_srv = true
     for srv in mcp_servers {
@@ -294,26 +385,20 @@ priv fn AcpSession.spawn_with_context_options(
                 new_params_buf.push_str(ctx.meta_json)
                 new_params_buf.push_byte('}')
             },
-            .Err(bad) => {
-                session.close()
-                fail AcpError.MalformedJson {
-                    class: classify_json_error(ctx.meta_json, bad),
-                    reason: bad.format(),
-                }
+            .Err(bad) => fail AcpError.MalformedJson {
+                class: classify_json_error(ctx.meta_json, bad),
+                reason: bad.format(),
             },
         }
     }
     new_params_buf.push_byte('}')
     let new_params = new_params_buf.into_str_lossy()
 
-    let new_attempt = try session.send_rpc("session/new", new_params)
+    let new_attempt = try session.ask_within("session/new", new_params, timeout_ns)
     let new_result = match move new_attempt {
-        .Ok(val) => val,
-        .Err(err) => {
-            let explained = session.explain_startup_failure(move err, profile.program)
-            session.close()
-            fail explained
-        },
+        .Ok(.Some(val)) => val,
+        .Ok(.None) => return false,
+        .Err(err) => fail session.explain_startup_failure(move err),
     }
 
     let sid: Option<str> = match new_result.get_view("sessionId") {
@@ -324,15 +409,81 @@ priv fn AcpSession.spawn_with_context_options(
         .None => .None,
     }
     let .Some(session_id) = sid else {
-        session.close()
         fail AcpError.Protocol {
             reason: "ACP session/new response missing non-empty sessionId",
         }
     }
     session.session_id = session_id
     session.session_config = SessionConfigState.parse_from_session_new(new_result)
-    session
+    if initial_context is .Some(ctx) { session.initial_context_fingerprint = .Some(ctx.fingerprint.clone()) }
+    true
 }
+
+/// Asks the agent whether its user is signed in, which costs nothing. `.None` means that it has
+/// not said so after `timeout_ns`; calling again goes on waiting. An agent that cannot be asked is
+/// `.Unknown` at once, and only [`AcpSession.open_within`] tells.
+pub fn AcpSession.auth_state_within(
+    mut s: AcpSession,
+    timeout_ns: u64,
+) -> Option<AuthState> needs { std.sys.Process, std.sys.Clock } fails { AcpError } {
+    if !s.reports_auth { return .Some(.Unknown) }
+    let deadline = sat_add_u64(std.sys.Clock.now(), timeout_ns)
+    if !s.auth_asked {
+        let answer = try s.ask_within("auth/status", "{}", timeout_ns)
+        match move answer {
+            .Ok(.None) => return if s.auth_state is .Unknown { .None } else { .Some(s.auth_state) },
+            .Ok(.Some(v)) => {
+                s.auth_asked = true
+                let said = AuthState.parse(v)
+                if !(said is .Unknown) { s.auth_state = said }
+            },
+            .Err(.AuthRequired { .. }) => { s.auth_asked = true; s.auth_state = .Unauthenticated },
+            // It said that it can be asked, and cannot.
+            .Err(.RpcError { .. }) => { s.auth_asked = true; s.reports_auth = false; return .Some(.Unknown) },
+            .Err(err) => fail err,
+        }
+    }
+    // An agent that has yet to find out says so, and tells when it knows.
+    while s.auth_state is .Unknown {
+        match s.read_bounded_line_until(.Some(deadline))? {
+            .TimedOut => { s.fail_if_ended()?; return .None },
+            .Eof => { s.closed = true; fail AcpError.SessionClosed },
+            .Line(line) => {
+                if !line.is_empty() {
+                    let value = s.parse_incoming_frame(line)?
+                    let _ = s.handle_incoming_json(value, .None)
+                    s.fail_if_ended()?
+                }
+                if s.auth_state is .Unknown && std.sys.Clock.now() >= deadline { return .None }
+            },
+        }
+    }
+    .Some(s.auth_state)
+}
+
+/// Has the agent sign its user in with one of its own methods, not a terminal one. Answers whether
+/// it says that it did after `timeout_ns`; calling again goes on waiting. Some agents say so
+/// without having done anything, so ask for the state afterwards. Closing the session ends it.
+pub fn AcpSession.sign_in_within(
+    mut s: AcpSession,
+    method_id: str,
+    timeout_ns: u64,
+) -> bool needs { std.sys.Process, std.sys.Clock } fails { AcpError } {
+    let done = s.ask_within("authenticate", "{\"methodId\":${std.json.encode(method_id)}}", timeout_ns)?
+    if done is .None { return false }
+    s.auth_state = .Unknown
+    s.auth_asked = false
+    true
+}
+
+/// Whether `initialize` was answered.
+pub fn AcpSession.has_started(s: AcpSession) -> bool { s.started }
+
+/// Whether the agent failed with [`AcpError.AuthRequired`] because it wants a code in its terminal.
+pub fn AcpSession.wants_code(s: AcpSession) -> bool { s.wants_code }
+
+/// The ways to sign in that the agent offered.
+pub fn AcpSession.auth_methods(s: AcpSession) -> Vec<AuthMethod> { s.auth_methods.clone() }
 
 pub fn AcpSession.session_id(s: AcpSession) -> str { s.session_id.clone() }
 pub fn AcpSession.initialize_result(s: AcpSession) -> InitializeResult { s.initialize.clone() }
@@ -588,6 +739,7 @@ pub fn AcpSession.next_event_within(
                     },
                 }
                 let _ = declined
+                if std.sys.Clock.now() >= deadline { return .TimedOut }
             },
             .Done => return .Done,
             .TimedOut => return .TimedOut,
@@ -695,6 +847,17 @@ pub fn AcpSession.respond_permission(
         },
         .Err(err) => fail err,
     }
+}
+
+/// Takes the last title the agent sent for the session since the last call, in a turn or not.
+/// `Some("")` takes back what it sent before.
+pub fn AcpSession.take_sent_title(mut s: AcpSession) -> Option<str> { std.mem.replace(mut s.sent_title, .None) }
+
+/// Reads what the agent has sent while no turn runs, without waiting for more. An agent that has
+/// gone leaves the session closed.
+pub fn AcpSession.read_idle(mut s: AcpSession) needs { std.sys.Process, std.sys.Clock } {
+    if s.closed || s.active_turn.is_some() { return () }
+    s.ensure_alive_idle() ?? ()
 }
 
 /// Sends an ACP `session/cancel` notification for the active session and declines any pending
@@ -843,6 +1006,7 @@ priv fn AcpSession.next_item_until(
     mut s: AcpSession,
     deadline_opt: Option<u64>,
 ) -> TurnPoll needs { std.sys.Process, std.sys.Clock } fails { AcpError } {
+    let has_read = false
     loop {
         if s.pop_queued() is .Some(entry) {
             match move entry {
@@ -857,12 +1021,19 @@ priv fn AcpSession.next_item_until(
         if s.closed {
             s.active_turn = .None
             s.pending_permissions.clear()
-            fail AcpError.SessionClosed
+            fail s.reply_failure.clone() ?? AcpError.SessionClosed
         }
+        // Lines that are there already are read without waiting, and there may be no end of them.
+        if has_read && deadline_opt is .Some(dl) && std.sys.Clock.now() >= dl { return .TimedOut }
 
         let line_read = try s.read_bounded_line_until(deadline_opt)
+        has_read = true
         match move line_read {
-            .Ok(.TimedOut) => return .TimedOut,
+            .Ok(.TimedOut) => {
+                // It may have ended meanwhile, which is told above.
+                if s.closed { continue }
+                return .TimedOut
+            },
             .Ok(.Eof) => {
                 s.closed = true
                 s.active_turn = .None
@@ -892,6 +1063,21 @@ priv fn AcpSession.send_rpc(
     method: str,
     params_json: str,
 ) -> std.json.Value needs { std.sys.Process, std.sys.Clock } fails { AcpError } {
+    let deadline = sat_add_u64(std.sys.Clock.now(), HANDSHAKE_TIMEOUT_NS)
+    let request_id = s.begin_rpc(method, params_json, deadline)?
+    match s.await_rpc(request_id, deadline)? {
+        .Some(val) => val,
+        .None => fail AcpError.no_answer(method),
+    }
+}
+
+/// Sends a request and answers its id.
+priv fn AcpSession.begin_rpc(
+    mut s: AcpSession,
+    method: str,
+    params_json: str,
+    deadline: u64,
+) -> u64 needs { std.sys.Process, std.sys.Clock } fails { AcpError } {
     let request_id = s.next_id
     s.next_id = sat_add_u64(s.next_id, 1)
 
@@ -903,7 +1089,6 @@ priv fn AcpSession.send_rpc(
         }
     }
 
-    let deadline = sat_add_u64(std.sys.Clock.now(), HANDSHAKE_TIMEOUT_NS)
     let write_res = try s.write_raw_line_within(msg, deadline)
     if write_res is .Err(err) {
         if err is .Protocol { reason } && reason == "timed out writing ACP frame" {
@@ -911,27 +1096,38 @@ priv fn AcpSession.send_rpc(
         }
         fail err
     }
+    request_id
+}
 
+/// Waits until `deadline` for the answer to request `request_id`. `.None` when it has not come.
+priv fn AcpSession.await_rpc(
+    mut s: AcpSession,
+    request_id: u64,
+    deadline: u64,
+) -> Option<std.json.Value> needs { std.sys.Process, std.sys.Clock } fails { AcpError } {
     loop {
         let line_read = try s.read_bounded_line_until(.Some(deadline))
         match move line_read {
-            .Ok(.TimedOut) => fail AcpError.Protocol {
-                reason: "timed out waiting for ACP `$method` response",
-            },
+            .Ok(.TimedOut) => { s.fail_if_ended()?; return .None },
             .Ok(.Eof) => {
                 s.closed = true
                 s.fail_active_turn(.SessionClosed)
                 fail AcpError.SessionClosed
             },
             .Ok(.Line(line)) => {
-                if line.is_empty() { continue }
-                let value = s.parse_incoming_frame(line)?
-                if s.handle_incoming_json(value, .Some(request_id)) is .Some(rpc_res) {
-                    return match move rpc_res {
-                        .Ok(val) => val,
-                        .Err(err) => fail err,
+                if !line.is_empty() {
+                    let value = s.parse_incoming_frame(line)?
+                    if s.handle_incoming_json(value, .Some(request_id)) is .Some(rpc_res) {
+                        return match move rpc_res {
+                            .Ok(val) => .Some(val),
+                            .Err(err) => fail err,
+                        }
                     }
+                    s.fail_if_ended()?
                 }
+                // Lines that are there already are read without waiting, and there may be no end of
+                // them.
+                if std.sys.Clock.now() >= deadline { return .None }
             },
             .Err(err) => {
                 s.closed = true
@@ -948,6 +1144,15 @@ priv fn AcpSession.send_rpc(
                 }
             },
         }
+    }
+}
+
+/// Fails when an answer that could not be given has ended the session.
+priv fn AcpSession.fail_if_ended(mut s: AcpSession) fails { AcpError } {
+    if s.reply_failure is .Some(err) {
+        let why = err.clone()
+        s.fail_active_turn(why.clone())
+        fail why
     }
 }
 
@@ -991,9 +1196,11 @@ priv fn AcpSession.parse_incoming_frame(
     match move parsed {
         .Ok(v) => v,
         .Err(bad) => {
-            let err = AcpError.MalformedJson {
-                class: classify_json_error(text, bad),
-                reason: bad.format(),
+            let err = if is_sign_in_prompt(s.profile_kind, bytes) {
+                s.wants_code = true
+                AcpError.AuthRequired { reason: "the agent asks for a sign-in code in its own terminal" }
+            } else {
+                AcpError.MalformedJson { class: classify_json_error(text, bad), reason: bad.format() }
             }
             s.closed = true
             s.fail_active_turn(err.clone())
@@ -1015,6 +1222,7 @@ priv fn AcpSession.handle_incoming_json(
         if method == "session/update" {
             if value.get_view("params") is .Some(params) {
                 if params.get_view("update") is .Some(update) {
+                    if parse_session_title(update) is .Some(title) { s.sent_title = .Some(title) }
                     if parse_session_update(update) is .Some(event) {
                         match event {
                             .ConfigOptionsUpdated { config } => {
@@ -1045,22 +1253,20 @@ priv fn AcpSession.handle_incoming_json(
             return .None
         }
 
+        if method == "auth/status_update" {
+            if value.get_view("params") is .Some(params) { s.auth_state = AuthState.parse(params) }
+            return .None
+        }
+
         // Any other client-bound JSON-RPC request (with an `id`): respond with -32601 Method
         // Not Found so the agent never deadlocks waiting for a reply.
         if value.get_view("id") is .Some(req_id) {
             let id_json = req_id.encode()
-            let err_msg = std.json.encode("unsupported client method `$method`")
+            // A method of any length would make an answer too long to wait for the agent.
+            let named = if method.len <= MAX_NAMED_METHOD_BYTES { " `$method`" } else { "" }
+            let err_msg = std.json.encode("unsupported client method$named")
             let reply = "{\"jsonrpc\":\"2.0\",\"id\":$id_json,\"error\":{\"code\":-32601,\"message\":$err_msg}}"
-            let replied = try {
-                s.write_raw_line_within(reply, sat_add_u64(std.sys.Clock.now(), HANDSHAKE_TIMEOUT_NS))?
-                true
-            } catch {
-                err => {
-                    if is_broken_pipe_acp(err) { s.closed = true }
-                    false
-                },
-            }
-            let _ = replied
+            let _ = try s.send_reply(reply)
         }
         return .None
     }
@@ -1137,16 +1343,7 @@ priv fn AcpSession.handle_permission_request(
         }
     }
 
-    let declined = try {
-        s.write_permission_result(rpc_id_json, .Cancelled)?
-        true
-    } catch {
-        err => {
-            if is_broken_pipe_acp(err) { s.closed = true }
-            false
-        },
-    }
-    let _ = declined
+    let _ = try s.write_permission_result(rpc_id_json, .Cancelled)
 }
 
 priv fn AcpSession.answer_permission_internal(
@@ -1177,7 +1374,7 @@ priv fn AcpSession.write_permission_result(
 ) needs { std.sys.Process, std.sys.Clock } fails { AcpError } {
     let result_json = decision.to_rpc_result()
     let reply = "{\"jsonrpc\":\"2.0\",\"id\":$rpc_id_json,\"result\":$result_json}"
-    s.write_raw_line_within(reply, sat_add_u64(std.sys.Clock.now(), HANDSHAKE_TIMEOUT_NS))?
+    s.send_reply(reply)?
 }
 
 priv fn AcpSession.decline_pending_permissions(mut s: AcpSession) needs { std.sys.Process, std.sys.Clock } {
@@ -1187,16 +1384,7 @@ priv fn AcpSession.decline_pending_permissions(mut s: AcpSession) needs { std.sy
     }
     for k in keys {
         if s.pending_permissions.remove(k) is .Some(waiting) {
-            let declined = try {
-                s.write_permission_result(waiting.rpc_id_json, .Cancelled)?
-                true
-            } catch {
-                err => {
-                    if is_broken_pipe_acp(err) { s.closed = true }
-                    false
-                },
-            }
-            let _ = declined
+            let _ = try s.write_permission_result(waiting.rpc_id_json, .Cancelled)
         }
     }
 }
@@ -1207,10 +1395,8 @@ priv fn AcpSession.ensure_alive_idle(mut s: AcpSession) needs { std.sys.Process,
     if s.closed {
         fail AcpError.SessionClosed
     }
-    if s.child_has_exited() {
-        s.closed = true
-        fail AcpError.SessionClosed
-    }
+    // Looked at first, so that all an agent wrote before it went is there to be read below.
+    let has_exited = s.child_has_exited()
     // Bounded non-blocking drain of pending stdout lines (or EOF) that arrived while idle:
     // capped by both line count and wall-clock deadline so a flooding agent cannot hang
     // `start_prompt`, `cancel`, or `set_config_option`.
@@ -1230,12 +1416,17 @@ priv fn AcpSession.ensure_alive_idle(mut s: AcpSession) needs { std.sys.Process,
                 if line.is_empty() { continue }
                 let value = s.parse_incoming_frame(line)?
                 let _ = s.handle_incoming_json(value, .None)
+                s.fail_if_ended()?
             },
             .Err(err) => {
                 s.closed = true
                 fail err
             },
         }
+    }
+    if has_exited {
+        s.closed = true
+        fail AcpError.SessionClosed
     }
 }
 
@@ -1266,7 +1457,6 @@ priv fn AcpSession.child_has_exited(mut s: AcpSession) -> bool needs { std.sys.P
 priv fn AcpSession.explain_startup_failure(
     mut s: AcpSession,
     move err: AcpError,
-    program: str,
 ) -> AcpError needs { std.sys.Process, std.sys.Clock } {
     if !(err is .SessionClosed || is_broken_pipe_acp(err)) {
         return err
@@ -1310,7 +1500,7 @@ priv fn AcpSession.explain_startup_failure(
     let detail = summarize_stderr_tail(s.stderr_tail.view_of())
     let final_detail = if detail.is_empty() { "it wrote no error output" } else { detail }
     AcpError.AgentExited {
-        program: program.clone(),
+        program: s.program.clone(),
         detail: final_detail,
     }
 }
@@ -1341,24 +1531,36 @@ priv fn AcpSession.drain_stderr_nonblocking(mut s: AcpSession) needs { std.sys.P
     }
 }
 
-/// Writes one message. When the agent does not take all of it in time the session is closed: the
-/// part that is in the pipe would run together with the next message.
-priv fn AcpSession.write_raw_line_within(
-    mut s: AcpSession,
-    line: str,
-    deadline_ns: u64,
-) needs { std.sys.Process, std.sys.Clock } fails { AcpError } {
-    let payload = std.bytes.Bytes.with_capacity(line.len() + 1)
-    payload.push_str(line)
-    payload.push_byte('\n')
-    let raw = payload.view_of()
-    let sent: u64 = 0
-    while sent < raw.len {
+/// Answers a request of the agent without waiting for it to take the answer: what it leaves is
+/// given to it while its output is read. An answer that cannot be given ends the session.
+priv fn AcpSession.send_reply(mut s: AcpSession, line: str) needs { std.sys.Process } fails { AcpError } {
+    if s.reply_failure is .Some(err) { fail err.clone() }
+    s.outbox.consume(s.outbox_at)
+    s.outbox_at = 0
+    s.outbox.push_str(line)
+    s.outbox.push_byte('\n')
+    s.flush_outbox()?
+    if s.outbox.len() - s.outbox_at > MAX_WAITING_REPLY_BYTES {
+        fail s.end_for(AcpError.Protocol { reason: "the agent asks for more and more without reading the answers" })
+    }
+}
+
+priv fn AcpSession.end_for(mut s: AcpSession, move err: AcpError) -> AcpError {
+    s.closed = true
+    s.outbox.clear()
+    s.outbox_at = 0
+    s.reply_failure = .Some(err.clone())
+    err
+}
+
+/// Gives the agent as much of the outbox as it takes now. Failing to ends the session.
+priv fn AcpSession.flush_outbox(mut s: AcpSession) needs { std.sys.Process } fails { AcpError } {
+    while s.outbox_at < s.outbox.len() {
         let child_opt = std.mem.replace(mut s.child, .None)
         let write_res: Result<u64, std.sys.IoError> = match move child_opt {
             .Some(c) => {
                 let r: Result<u64, std.sys.IoError> = try {
-                    .Ok(c.write_some(raw[sent..])?)
+                    .Ok(c.write_some(s.outbox.view_of()[s.outbox_at..])?)
                 } catch {
                     e => .Err(e),
                 }
@@ -1368,26 +1570,33 @@ priv fn AcpSession.write_raw_line_within(
             .None => fail AcpError.SessionClosed,
         }
         match write_res {
-            .Ok(n) => {
-                if n == 0 {
-                    fail AcpError.Io {
-                        path: "<acp-stdin>",
-                        kind: "BrokenPipe",
-                        reason: "broken pipe",
-                    }
-                }
-                sent += n
-            },
-            .Err(io_err) if io_err.kind == .WouldBlock => {
-                if std.sys.Clock.now() >= deadline_ns {
-                    s.closed = true
-                    fail AcpError.Protocol { reason: "timed out writing ACP frame" }
-                }
-                s.drain_stderr_nonblocking()
-                std.sys.Clock.sleep(std.time.millis(1))
-            },
-            .Err(io_err) => fail io_error_to_acp("<acp-stdin>", io_err),
+            .Ok(0) => fail s.end_for(AcpError.Io { path: "<acp-stdin>", kind: "BrokenPipe", reason: "broken pipe" }),
+            .Ok(n) => s.outbox_at += n,
+            .Err(io_err) if io_err.kind == .WouldBlock => return,
+            .Err(io_err) => fail s.end_for(io_error_to_acp("<acp-stdin>", io_err)),
         }
+    }
+    s.outbox.clear()
+    s.outbox_at = 0
+}
+
+/// Writes one message, after what is in the outbox. When the agent does not take all of it in time
+/// the session is closed: the part that is in the pipe would run together with the next message.
+priv fn AcpSession.write_raw_line_within(
+    mut s: AcpSession,
+    line: str,
+    deadline_ns: u64,
+) needs { std.sys.Process, std.sys.Clock } fails { AcpError } {
+    s.outbox.push_str(line)
+    s.outbox.push_byte('\n')
+    loop {
+        s.flush_outbox()?
+        if s.outbox.is_empty() { return }
+        if std.sys.Clock.now() >= deadline_ns {
+            fail s.end_for(AcpError.Protocol { reason: "timed out writing ACP frame" })
+        }
+        s.drain_stderr_nonblocking()
+        std.sys.Clock.sleep(std.time.millis(1))
     }
 }
 
@@ -1398,6 +1607,8 @@ priv fn AcpSession.read_bounded_line_until(
     let max_bytes = s.limits.max_message_bytes
     let nonblock_reads: u64 = 0
     loop {
+        // Why it failed is kept, and what the agent said before is still read.
+        let _ = try s.flush_outbox()
         let buf_view = s.stdout_buf.view_of()
         if std.bytes.find_byte_opt(buf_view, '\n') is .Some(nl_pos) {
             if nl_pos > max_bytes {
@@ -1467,6 +1678,8 @@ priv fn AcpSession.read_bounded_line_until(
             },
             .Ok(_) => continue,
             .Err(io_err) if io_err.kind == .TimedOut => {
+                // Nothing more is there, and nothing can be answered: no use in waiting.
+                if s.reply_failure is .Some(_) && deadline_opt is .Some(_) { return .TimedOut }
                 match deadline_opt {
                     .Some(0u64) => return .TimedOut,
                     .Some(dl) => if std.sys.Clock.now() >= dl { return .TimedOut },
@@ -1533,7 +1746,7 @@ priv fn encode_prompt_request_line(
     out.into_str_lossy()
 }
 
-priv fn build_merged_env(overrides: Map<str, str>) -> Vec<str> needs { std.sys.Env } {
+fn build_merged_env(overrides: Map<str, str>) -> Vec<str> needs { std.sys.Env } {
     let entries: Vec<str> = []
     for raw in std.sys.Env.vars_bytes() {
         let k_res = try std.text.from_utf8_slice(raw.key.view_of())

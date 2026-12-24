@@ -545,3 +545,132 @@ test "history.db is never created or modified by open, commit, undo, redo, or fa
         assert std.sys.Fs.read(db_path)? == sentinel
     }
 }
+
+/// Every file and folder under `dir`, with its bytes.
+priv fn folder_bytes(dir: str) -> str needs { std.sys.Fs } fails { std.sys.IoError } {
+    let names: Vec<str> = []
+    for e in std.sys.Fs.list(dir)? { names.push(e.name.clone()) }
+    std.Vec.sort(mut names)
+    let out = ""
+    for name in names {
+        let path = "$dir/$name"
+        out.push(if std.sys.Fs.stat(path)?.kind is .Dir { "$path\n${folder_bytes(path)?}" } else { "$path ${zonda.doc.sha256_bytes(std.sys.Fs.read(path)?)}\n" })
+    }
+    out
+}
+
+test "a preview shows exactly what the commit makes and leaves memory and disk alone" {
+    provide { std.sys.Host } {
+        let td = std.test.TempDir.new_in("/tmp", "zonda_store")?
+        defer std.test.TempDir.close_quiet(move td)
+        let dir = seed_store_project_dir(td.path(), "preview")?
+        let store = ProjectStore.open(dir)?
+        let _ = store.commit(zonda.proto.Transaction.single("Split", split_cmd("clip-1", 705_600_000, "clip-2", .None))?, "2026-12-15T10:05:00Z")?
+        let _ = store.commit(zonda.proto.Transaction.single("Title", zonda.proto.Command.SetProjectTitle { title: "Undone" })?, "2026-12-15T10:06:00Z")?
+        let _ = store.undo()?
+
+        let files = folder_bytes(dir)?
+        let project = store.project().to_json_pretty()?
+        let tx = zonda.proto.Transaction.new("Two", [
+            split_cmd("clip-1", 352_800_000, "clip-1b", .None),
+            zonda.proto.Command.SetProjectTitle { title: "Previewed" },
+        ])?
+        let (seen, docs) = store.preview(tx, "2026-12-15T10:10:00Z")?
+        assert folder_bytes(dir)? == files
+        assert store.project().to_json_pretty()? == project
+        assert store.revision() == 3 && store.undo_len() == 1 && store.redo_len() == 1
+
+        let _ = store.commit(tx, "2026-12-15T10:10:00Z")?
+        assert store.project().to_json_pretty()? == seen.to_json_pretty()?
+        assert store.copy_docs() == docs
+    }
+}
+
+test "a preview is refused with the error of the commit" {
+    provide { std.sys.Host } {
+        let td = std.test.TempDir.new_in("/tmp", "zonda_store")?
+        defer std.test.TempDir.close_quiet(move td)
+        let dir = seed_store_project_dir(td.path(), "preview-refused")?
+        // A project this small still opens, but no history fits next to it.
+        let size = std.sys.Fs.read("$dir/zonda.json")?.len()
+        let store = ProjectStore.open(dir)?
+        let tight = ProjectStore.open_with_limits(dir, zonda.doc.ParseLimits { max_bytes: size + 8, max_depth: 64 })?
+        let files = folder_bytes(dir)?
+        let missing = zonda.proto.Transaction.new("Missing", [
+            split_cmd("clip-1", 352_800_000, "clip-1b", .None), split_cmd("clip-none", 352_800_000, "clip-x", .None),
+        ])?
+        let long = zonda.proto.Transaction.single("Long", zonda.proto.Command.SetProjectTitle { title: "x".repeat(200) })?
+        for blank in [false, true] {
+            let at = if blank { " " } else { "2026-12-15T10:10:00Z" }
+            let shown = try store.preview(missing, at)
+            let made = try store.commit(missing, at)
+            let .Err(a) = shown else { assert false; return }
+            let .Err(b) = made else { assert false; return }
+            assert a == b
+        }
+        let shown = try tight.preview(long, "2026-12-15T10:10:00Z")
+        let made = try tight.commit(long, "2026-12-15T10:10:00Z")
+        let .Err(a) = shown else { assert false; return }
+        let .Err(b) = made else { assert false; return }
+        assert a is .Doc(.FileTooLarge { .. })
+        assert a == b
+        assert folder_bytes(dir)? == files
+        assert store.revision() == 0 && tight.revision() == 0
+    }
+}
+
+/// A project whose undo history holds `titles` long titles, one over the other.
+priv fn store_with_history(root: str, name: str, titles: u64, limits: zonda.doc.ParseLimits) -> ProjectStore needs { std.sys.Fs } fails { std.sys.IoError, zonda.doc.DocError, zonda.time.TimeError, zonda.proto.ProtoError, EngineError } {
+    let store = ProjectStore.open_with_limits(seed_store_project_dir(root, name)?, limits)?
+    for i in 0..titles {
+        let title = "${(100 + i)}${"x".repeat(190)}"
+        let _ = store.commit(zonda.proto.Transaction.single("Title", zonda.proto.Command.SetProjectTitle { title })?, "2026-12-15T10:05:00Z")?
+    }
+    store
+}
+
+test "a preview meets the limit on the history exactly where the commit does" {
+    provide { std.sys.Host } {
+        let td = std.test.TempDir.new_in("/tmp", "zonda_store")?
+        defer std.test.TempDir.close_quiet(move td)
+        let at = "2026-12-15T10:10:00Z"
+        let small = zonda.proto.Transaction.single("Small", zonda.proto.Command.SetProjectTitle { title: "Small" })?
+        // Many small changes in one: the project stays small, and the one entry of the history grows.
+        let many: Vec<zonda.proto.Command> = [zonda.proto.Command.SetProjectTitle { title: "${i}${"y".repeat(150)}" } for i in 0u64..60]
+        let large = zonda.proto.Transaction.new("Large", many)?
+        let size = std.sys.Fs.read("${seed_store_project_dir(td.path(), "size")?}/zonda.json")?.len()
+        let store = store_with_history(td.path(), "full", 40, zonda.doc.ParseLimits { max_bytes: size + 4000, max_depth: 64 })?
+        // Older entries had to go already, so the next commit has to drop some too.
+        assert store.undo_len() < 40 && store.undo_len() > 1
+        let shown = try store.preview(large, at)
+        let made = try store.commit(large, at)
+        let .Err(a) = shown else { assert false; return }
+        let .Err(b) = made else { assert false; return }
+        assert a is .Doc(.FileTooLarge { .. }) && a == b
+        let (seen, _) = store.preview(small, at)?
+        let _ = store.commit(small, at)?
+        assert store.project().to_json_pretty()? == seen.to_json_pretty()?
+    }
+}
+
+test "what a preview costs doesn't grow with the undo history" {
+    provide { std.sys.Host } {
+        let td = std.test.TempDir.new_in("/tmp", "zonda_store")?
+        defer std.test.TempDir.close_quiet(move td)
+        let limits = zonda.doc.ParseLimits { max_bytes: 64 * 1024 * 1024, max_depth: 64 }
+        let small = zonda.proto.Transaction.single("Small", zonda.proto.Command.SetProjectTitle { title: "Small" })?
+        let best: Vec<u64> = []
+        for titles in [1u64, 200] {
+            let store = store_with_history(td.path(), "cost-$titles", titles, limits)?
+            let least: u64 = std.u64.MAX
+            for _ in 0u64..15 {
+                let from = std.sys.Clock.now()
+                let _ = store.preview(small, "2026-12-15T10:10:00Z")?
+                least = std.num.min(least, std.sys.Clock.now() - from)
+            }
+            best.push(least)
+        }
+        std.sys.Stdio.eprintln("preview after 1 edit ${best[0] / 1000} us, after 200 edits ${best[1] / 1000} us")
+        assert best[1] < best[0] * 3
+    }
+}

@@ -7,7 +7,7 @@
 namespace zonda_ui
 
 /// Folders for one test, with the daemon to use.
-priv struct Lab { root: str, zondad: str }
+struct Lab { root: str, zondad: str }
 
 priv fn daemon_bin() -> Option<str> needs { std.sys.Env, std.sys.Fs } {
     if std.sys.Env.var("ZONDA_DAEMON_BIN") is .Some(bin) && bin != "" { return .Some(bin.clone()) }
@@ -17,7 +17,7 @@ priv fn daemon_bin() -> Option<str> needs { std.sys.Env, std.sys.Fs } {
     .None
 }
 
-priv fn Lab.open(name: str) -> Option<Lab> needs { std.sys.Env, std.sys.Fs, std.sys.Stdio, std.sys.Clock } fails { std.sys.IoError } {
+fn Lab.open(name: str) -> Option<Lab> needs { std.sys.Env, std.sys.Fs, std.sys.Stdio, std.sys.Clock } fails { std.sys.IoError } {
     let .Some(zondad) = daemon_bin() else {
         std.sys.Stdio.eprintln("skipped, no zondad: set ZONDA_DAEMON_BIN")
         return .None
@@ -27,9 +27,9 @@ priv fn Lab.open(name: str) -> Option<Lab> needs { std.sys.Env, std.sys.Fs, std.
     .Some(Lab { root, zondad })
 }
 
-priv fn Lab.at(l: Lab, name: str) -> str { std.path.join(l.root, name) }
+fn Lab.at(l: Lab, name: str) -> str { std.path.join(l.root, name) }
 
-priv fn Lab.paths(l: Lab) -> zonda.client.DaemonPaths {
+fn Lab.paths(l: Lab) -> zonda.client.DaemonPaths {
     zonda.client.DaemonPaths { runtime_dir: l.at("runtime"), config_dir: l.at("config"), projects_dir: l.at("ZondaProjects"), daemon_bin_override: .Some(l.zondad.clone()) }
 }
 
@@ -52,7 +52,7 @@ priv fn Lab.tree(l: Lab, name: str) -> probe.Tree needs { std.sys.Fs } fails { s
 }
 
 /// Stops the daemon that wrote this lab's `daemon.json`, by asking it, and removes the folders.
-priv fn Lab.close(l: Lab) needs { std.sys.Fs, std.os.Libc, std.sys.Net, std.sys.Poll, std.sys.Clock } {
+fn Lab.close(l: Lab) needs { std.sys.Fs, std.os.Libc, std.sys.Net, std.sys.Poll, std.sys.Clock } {
     let info = try zonda.client.DiscoveryInfo.read_from_dir(l.at("runtime"))
     if info is .Ok(at) {
         let client = try zonda.client.DaemonClient.from_endpoint("127.0.0.1:${at.port}", at.token)
@@ -187,7 +187,7 @@ test "without a window, `--size` is the size that the panes and the command bar 
     provide {
         ui.WindowHost, ui.LinuxDesktop, std.os.Libc, std.tasks.PoolTasks, std.sys.Env.Snapshot, std.sys.FsSys, std.sys.SystemFs, std.sys.SystemStdio
         std.sys.SystemProcess, std.sys.Clock.Live, std.sys.Net.Live, std.sys.Poll.Live, std.sys.Random.Live
-        player.Media, ui.LinuxGpu, render.Wgpu, render.Memory, render.WgpuCallbacks, std.Unsafe, text.HarfBuzz, text.Memory, text.Pens, text.BundledFiles, kit.FontFiles
+        player.Media, ui.LinuxGpu, render.Wgpu, render.Memory, render.WgpuCallbacks, std.Unsafe, text.HarfBuzz, text.Memory, text.Pens, text.BundledFiles, kit.FontFiles, frames.FramesFfi
     } {
         let .Some(lab) = Lab.open("size")? else { return }
         defer lab.close()
@@ -198,6 +198,77 @@ test "without a window, `--size` is the size that the panes and the command bar 
             let t = lab.tree(size)?
             // The row takes the width from the layout, the button beside the project from the window.
             assert t.warnings == [] && t.find("palette-item-0") is .Some(row) && row.label == .Some(says.clone()) && t.find("btn-toggle-left") is .Some(b) && b.label == .Some(says.clone())
+        }
+    }
+}
+
+/// A signed-out Codex that waits for somebody to sign in, for as long as `D` is there.
+priv const WAITING_AGENT: str = r###"
+say() { printf '{"jsonrpc":"2.0","id":%s,%s}\n' "$id" "$1"; }
+while IFS= read -r line; do
+  id=${line#*\"id\":}; id=${id%%[,\}]*}
+  case "$line" in
+    *'"initialize"'*) say '"result":{"protocolVersion":1,"agentCapabilities":{"auth":{"status":{}}},"authMethods":[{"id":"chat-gpt","name":"ChatGPT"}]}' ;;
+    *'"auth/status"'*) say '"result":{"state":"unauthenticated"}' ;;
+    *'"authenticate"'*) echo $$ > "$D/pid"; while [ -d "$D" ]; do sleep 0.02; done; exit 1 ;;
+  esac
+done
+"###
+
+priv fn save_program(path: str, text: str) needs { std.sys.Fs } fails { std.sys.IoError } {
+    let fd = std.sys.Fs.open(path, .Truncate)?
+    defer std.sys.Fs.close_quiet(move fd)
+    std.sys.Fs.write_all(fd, std.bytes.of_str(text))?
+    std.sys.set_file_mode(fd, 0o755u32)?
+}
+
+/// The outcome of request `id`, within ten seconds.
+priv fn wait_done(news: std.sync.Channel<News>, id: u64) -> Option<Outcome> needs { std.sys.Clock } {
+    let until = std.sys.Clock.now() + 10_000_000_000u64
+    while std.sys.Clock.now() < until {
+        let got = news.recv_timeout(100_000_000)
+        if move got is .Ok(.Done { id: found, outcome }) && found == id { return .Some(move outcome) }
+    }
+    .None
+}
+
+test "nothing waits for a person who is signing in to an agent, and closing ends it" {
+    provide {
+        std.os.Libc, std.tasks.PoolTasks, std.sys.Env.Snapshot, std.sys.SystemFs, std.sys.SystemStdio
+        std.sys.SystemProcess, std.sys.Clock.Live, std.sys.Net.Live, std.sys.Poll.Live, std.sys.Random.Live
+    } {
+        let .Some(lab) = Lab.open("sign-in")? else { return }
+        defer lab.close()
+        let bin = lab.at("config/agents/codex/99.0.0/node_modules/.bin")
+        std.sys.Fs.create_dir_mode(lab.at("config"), 0o700)?
+        std.sys.Fs.make_dir_all(bin)?
+        save_program("$bin/codex-acp", "#!/bin/sh\nD='${lab.root}'\n$WAITING_AGENT")?
+
+        let orders = std.sync.Channel.new<Request>(0)
+        defer { std.sync.Channel.release(move orders) }
+        let news = std.sync.Channel.new<News>(0)
+        defer { std.sync.Channel.release(move news) }
+        let paths = lab.paths()
+        scope {
+            let side = fork { work(orders, news, paths, LaunchConfig {}) }
+            let _ = orders.send(Request { id: 1, order: .Call { route: "/v1/chats/agent-sign-in", body: .Some("{\"profile\":\"codex\"}") } })
+            let until = std.sys.Clock.now() + 10_000_000_000u64
+            while !(std.sys.Fs.exists(lab.at("pid")) ?? false) && std.sys.Clock.now() < until { std.sys.Clock.sleep(std.time.millis(20)) }
+            let _ = orders.send(Request { id: 2, order: .Call { route: "/v1/health", body: .None } })
+            assert wait_done(news, 2) is .Some(.Ok(_))
+            let _ = orders.send(Request { id: 3, order: .Call { route: "/v1/chats/agent-status", body: .Some("{\"profile\":\"codex\"}") } })
+            assert wait_done(news, 3) is .Some(.Ok(body)) && body.contains("\"signed_out\"")
+            let pid = std.num.parse_u64((std.sys.Fs.read_text(lab.at("pid")) ?? "").trim()) ?? 0
+            assert pid != 0
+            assert (try std.sys.Process.kill(pid, 0)) is .Ok(_)
+
+            let closed = std.sys.Clock.now()
+            std.sync.Channel.close(orders)
+            std.tasks.Task.join_ok(move side)
+            assert std.sys.Clock.now() - closed < 2_000_000_000
+            let gone = std.sys.Clock.now() + 5_000_000_000u64
+            while (try std.sys.Process.kill(pid, 0)) is .Ok(_) && std.sys.Clock.now() < gone { std.sys.Clock.sleep(std.time.millis(20)) }
+            assert !((try std.sys.Process.kill(pid, 0)) is .Ok(_))
         }
     }
 }

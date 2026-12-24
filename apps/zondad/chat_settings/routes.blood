@@ -1,5 +1,5 @@
 /// Route table and HTTP handler for the stateless Blood-owned chat settings endpoints
-/// (`/v1/chats/agent-status` and `/v1/chats/agent-install`).
+/// (`/v1/chats/agent-status`, `/v1/chats/agent-install` and `/v1/chats/agent-sign-in`).
 ///
 /// The routes that work with a chat's running agent are answered in `chats/`.
 namespace zondad
@@ -7,7 +7,7 @@ namespace zondad
 pub fn chat_settings() -> Group {
     Group {
         name: "chat_settings",
-        paths: ["/v1/chats/agent-status", "/v1/chats/agent-install"],
+        paths: ["/v1/chats/agent-status", "/v1/chats/agent-install", "/v1/chats/agent-sign-in"],
     }
 }
 
@@ -17,6 +17,11 @@ pub fn chat_session_settings() -> Group {
         name: "chat_session_settings",
         paths: ["/v1/chats/config", "/v1/chats/permission"],
     }
+}
+
+/// [[validate_chat_project_dir]] where a project may be left out, which is `""` and stays so.
+priv fn validate_agent_project_dir(raw_project_dir: str) -> Result<str, Reply> needs { std.sys.Fs } {
+    if raw_project_dir == "" { .Ok("") } else { validate_chat_project_dir(raw_project_dir) }
 }
 
 /// Validates and canonicalizes `project_dir` the same way Rust's `AppState::get_or_open_session`
@@ -48,7 +53,7 @@ priv fn acp_error_reply(err: zonda.acp.AcpError) -> Reply {
         .FileTooLarge { .. } | .MessageTooLarge { .. } => 413,
         .ThreadNotFound { .. } | .HostNotFound { .. } | .UnknownPermissionRequest { .. } | .ExternalMcpNotFound { .. } => 404,
         .Io { kind, .. } if kind == "NotFound" => 404,
-        .TurnInProgress => 409,
+        .TurnInProgress | .AuthRequired { .. } => 409,
         .Protocol { .. } | .RpcError { .. } | .SessionClosed | .AgentExited { .. } | .MockBinaryNotFound | .RandomFailure { .. } | .Io { .. } => 500,
         _ => 400,
     }
@@ -63,6 +68,7 @@ priv fn settings_config_from_facts(facts: Facts) -> ChatSettingsConfig {
     if facts.agents_dir is .Some(dir) {
         cfg = cfg.with_agents_dir(dir)
     }
+    cfg.guard = facts.guard.clone()
     cfg
 }
 
@@ -71,6 +77,17 @@ pub fn answer_chat_settings(
     request: Request,
     facts: Facts,
     install_lock: std.sync.Channel<()>,
+) -> Reply needs { std.sys.Clock, std.sys.Env, std.sys.Fs, std.sys.Process } {
+    answer_chat_settings_while(request, facts, install_lock, || -> bool { true })
+}
+
+/// [[answer_chat_settings]] that ends a check or a sign-in once its answer is not `wanted` any
+/// more, with what was started for it.
+fn answer_chat_settings_while(
+    request: Request,
+    facts: Facts,
+    install_lock: std.sync.Channel<()>,
+    wanted: || -> bool,
 ) -> Reply needs { std.sys.Clock, std.sys.Env, std.sys.Fs, std.sys.Process } {
     if !(request.method is .Post) {
         return Reply.error(405, "method not allowed")
@@ -83,11 +100,11 @@ pub fn answer_chat_settings(
                 .Ok(r) => r,
                 .Err(e) => return Reply.error(400, e.message),
             }
-            let canonical = match validate_chat_project_dir(req.project_dir) {
+            let canonical = match validate_agent_project_dir(req.project_dir) {
                 .Ok(dir) => dir,
                 .Err(reply) => return reply,
             }
-            let resp = chat_agent_status(cfg, canonical, req)
+            let resp = chat_agent_status_while(cfg, canonical, req, wanted)
             Reply { status: 200, body: resp.encode_json() }
         },
         "/v1/chats/agent-install" => {
@@ -96,16 +113,32 @@ pub fn answer_chat_settings(
                 .Ok(r) => r,
                 .Err(e) => return Reply.error(400, e.message),
             }
-            let canonical = match validate_chat_project_dir(req.project_dir) {
+            let canonical = match validate_agent_project_dir(req.project_dir) {
                 .Ok(dir) => dir,
                 .Err(reply) => return reply,
             }
-            // Serialize installs one at a time so concurrent requests never race for staging folders.
+            // As many installs at once as there are tokens. Those of one agent wait for each other.
             let got_lock = try install_lock.recv()
             let acquired = got_lock.is_ok()
             defer { if acquired { let _ = install_lock.send(()) } }
             let resp = chat_install_agent(cfg, canonical, req)
             Reply { status: 200, body: resp.encode_json() }
+        },
+        "/v1/chats/agent-sign-in" => {
+            let parsed = try ChatAgentSignInRequest.decode_bytes(request.body.view_of())
+            let req = match parsed {
+                .Ok(r) => r,
+                .Err(e) => return Reply.error(400, e.message),
+            }
+            let canonical = match validate_agent_project_dir(req.project_dir) {
+                .Ok(dir) => dir,
+                .Err(reply) => return reply,
+            }
+            match (try chat_agent_sign_in(cfg, canonical, req, wanted)) {
+                .Ok(resp) => Reply { status: 200, body: resp.encode_json() },
+                .Err(.UnknownMethod) => Reply.error(400, "the agent has no such way to sign in"),
+                .Err(.NotWanted) => sign_in_ended(),
+            }
         },
         _ => Reply.error(404, "not found"),
     }

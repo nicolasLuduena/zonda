@@ -1,7 +1,8 @@
 namespace zonda.client
 
-/// WebSocket event streamed from `zondad` (`/v1/ws`), matching all 11 variants of
-/// `WsServerMessage` / `WsEvent` in `crates/zondad/src/protocol.rs` and `crates/zonda-ui/src/daemon.rs`.
+/// WebSocket event streamed from `zondad` (`/v1/ws`), with the 11 variants of
+/// `WsServerMessage` / `WsEvent` in `crates/zondad/src/protocol.rs` and `crates/zonda-ui/src/daemon.rs`,
+/// and `ChatTitleUpdated`.
 @derive(Eq, Show)
 pub enum WsEvent {
     Hello {
@@ -59,6 +60,14 @@ pub enum WsEvent {
         snapshot_link_json: str
         diff_summary_json: str
     }
+    /// A chat is called something else now. `title_source` is `prompt`, `agent` or `user`. Both are
+    /// `None` when the chat has no title.
+    ChatTitleUpdated {
+        project_dir: str
+        thread_id: str
+        title: Option<str>
+        title_source: Option<str>
+    }
 }
 
 /// Strictly parses a `zondad` WebSocket text frame into a [`WsEvent`].
@@ -115,6 +124,9 @@ pub fn parse_ws_event(text: str, max_bytes: u64 = MAX_RESPONSE_BYTES) -> WsEvent
     }
     if ev_type == "turn_receipt_updated" {
         return parse_ws_turn_receipt(cur)?
+    }
+    if ev_type == "chat_title_updated" {
+        return parse_ws_chat_title(cur)?
     }
     fail ClientError.MalformedJson { detail: "unknown WS event type" }
 }
@@ -507,6 +519,38 @@ priv fn parse_ws_turn_receipt(cur: std.json.Cursor) -> WsEvent fails { ClientErr
         snapshot_link_json: sl,
         diff_summary_json: ds,
     }
+}
+
+priv fn parse_ws_chat_title(cur: std.json.Cursor) -> WsEvent fails { ClientError } {
+    let project_dir: Option<str> = .None
+    let thread_id: Option<str> = .None
+    let title: Option<str> = .None
+    let title_source: Option<str> = .None
+    let iter: std.json.Cursor = cur
+    loop {
+        let next_f: Option<std.json.Field> = try { iter.next_field()? } catch {
+            std.json.Bad { .. } => fail ClientError.MalformedJson { detail: "malformed chat_title_updated" },
+        }
+        let .Some(f) = next_f else { break }
+        if f.key_eq("type") { continue }
+        let value: Option<str> = try { if f.value.kind()? is .Null { Option<str>.None } else { Option<str>.Some(f.value.as_str()?) } } catch {
+            std.json.Bad { .. } => fail ClientError.MalformedJson { detail: "chat_title_updated has a field that is no string" },
+        }
+        if f.key_eq("project_dir") {
+            project_dir = value
+        } else if f.key_eq("thread_id") {
+            thread_id = value
+        } else if f.key_eq("title") {
+            title = value
+        } else if f.key_eq("title_source") {
+            title_source = value
+        } else {
+            fail ClientError.MalformedJson { detail: "unknown field in chat_title_updated" }
+        }
+    }
+    let .Some(pd) = project_dir else { fail ClientError.MalformedJson { detail: "chat_title_updated missing project_dir" } }
+    let .Some(tid) = thread_id else { fail ClientError.MalformedJson { detail: "chat_title_updated missing thread_id" } }
+    WsEvent.ChatTitleUpdated { project_dir: pd, thread_id: tid, title, title_source }
 }
 
 /// Returns `true` when `ev` is a `Diff` touching smart media or replacing the document, matching

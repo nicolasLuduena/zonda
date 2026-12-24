@@ -9,7 +9,7 @@ pub const MIN_WINDOW_H: f32 = 560.0
 
 /// Without a window every action waits for its answer, so that a script finds the result on screen.
 /// (Rust gives up after 3 s, too soon for a daemon on a busy disk.)
-priv const HEADLESS_ACTION_NS: u64 = 30_000_000_000
+const HEADLESS_ACTION_NS: u64 = 30_000_000_000
 /// The same for the connection at the start.
 priv const HEADLESS_START_NS: u64 = 5_000_000_000
 
@@ -68,11 +68,12 @@ pub struct Shell {
     priv tab_chosen: bool = false
     /// The look that the window itself was told of.
     priv dressed: Option<kit.Look> = .None
-    priv out: Out
+    out: Out
     errands: Vec<Errand> = []
     priv awaited: Vec<Awaited> = []
     priv next_id: u64 = 1
     priv dialog: Option<(PanelId, str)> = .None
+    previews: Previews = Previews {}
     /// Dev Mode: trace buffer, F12 bookmarks, frame telemetry, and HUD state.
     dev: zonda_ui.dev.State = zonda_ui.dev.State.new()
 }
@@ -124,7 +125,10 @@ impl ui.App<Msg> for Shell {
                 let dev_on = s.dev.enabled
                 let is_player = dev_on && m is .Player(_)
                 let is_timeline = dev_on && m is .Timeline(_)
-                s.panels.on(m, s.desk, mut s.out, mut cmds)
+                // The panel must not measure on its own project what was pressed in that of a preview.
+                let only_ends = s.is_press_on_preview(m)
+                if only_ends || message_ends_preview(m) { s.end_preview() }
+                if !only_ends { s.panels.on(m, s.desk, mut s.out, mut cmds) }
                 if is_player { s.record_player_state() }
                 else if is_timeline { s.record_player_spans() }
             }
@@ -143,7 +147,9 @@ impl ui.App<Msg> for Shell {
             zonda_ui.panels.palette.on_open(mut s.panels.palette, s.desk, mut s.out, mut cmds)
             s.settle()
         } else if was_palette && !is_palette {
-            zonda_ui.panels.palette.on_close(mut s.panels.palette, mut cmds)
+            s.out.speak_for(.Palette)
+            zonda_ui.panels.palette.on_close(mut s.panels.palette, mut s.out, mut cmds)
+            s.settle()
         }
     }
 }
@@ -328,6 +334,7 @@ fn Shell.uncover(mut s: Shell, one: OverCanvas) { if s.desk.over_canvas == .Some
 /// Leaves this for the next `pump`. What changes the project ends a comparison at once.
 priv fn Shell.push_errand(mut s: Shell, from: PanelId, move ask: Ask) {
     if zonda_ui.panels.compare.ends_compare(ask) { s.uncover(.Compare) }
+    if ends_preview(ask) { s.end_preview() }
     s.errands.push(Errand { from, ask: move ask })
 }
 
@@ -395,6 +402,7 @@ fn Shell.settle(mut s: Shell) {
     s.desk.selected_timeline_clip = s.panels.timeline.selected_clip.clone()
     s.desk.playhead = s.panels.player.position()
     s.panels.timeline.video_gen_trigger_enabled = s.can_make_videos()
+    s.keep_preview()
 }
 
 /// As `ShellState::has_configured_video_gen_trigger`: a plugin of the user's own, a key for the built-in
@@ -415,7 +423,10 @@ fn Shell.do_ask(mut s: Shell, from: PanelId, move ask: Ask) {
             s.cover(.Some(.Compare))
             s.tell(.Some(.Compare), .CompareTurn { thread_id: thread_id.clone(), turn_id: turn_id.clone(), link: link.clone() })
         }
+        .Preview { label, change } => s.start_preview(from, label, change)
+        .EndPreview => s.end_preview()
         .Seek { ticks, settled } => {
+            s.end_preview()
             s.out.speak_for(.Player)
             zonda_ui.panels.player.seek(mut s.panels.player, ticks, settled, s.desk, mut s.out)
             s.desk.playhead = s.panels.player.position()
@@ -477,7 +488,7 @@ fn Shell.do_ask(mut s: Shell, from: PanelId, move ask: Ask) {
 }
 
 /// Tells the panels, and does what they ask in return.
-priv fn Shell.tell(mut s: Shell, to: Option<PanelId>, event: Event) {
+fn Shell.tell(mut s: Shell, to: Option<PanelId>, event: Event) {
     s.panels.hear(to, event, s.desk, mut s.out)
 }
 
@@ -563,6 +574,9 @@ priv fn Shell.pump_end(mut s: Shell, mut sh: ui.Window, changed: bool) -> bool n
     let chat_img_changed = s.panels.chat.pump_previews(mut sh, s.desk)
     let editor_changed = s.panels.copy_docs.look_after_editor(s.desk, sh)
     let journal_changed = s.panels.copy_docs.flush_journal_if_dirty(s.desk, false)
+    let now = std.sys.Clock.now()
+    let _ = s.rest_previews(now, mut sh)
+    s.retry_preview(now)
     dialog_changed || editor_changed || img_changed || fonts_changed || compare_img_changed || chat_img_changed || journal_changed || dev_changed || changed
 }
 
@@ -585,7 +599,7 @@ fn Shell.dress(mut s: Shell, mut sh: ui.Window) needs { ui.WindowHost, kit.FontF
 }
 
 /// Whether it is worth looking again soon.
-pub fn Shell.is_busy(s: Shell) -> bool { !s.awaited.is_empty() || s.dialog is .Some(_) || s.desk.status is .Connecting || s.panels.timeline.has_pending_strip_cache() }
+pub fn Shell.is_busy(s: Shell) -> bool { !s.awaited.is_empty() || s.dialog is .Some(_) || s.desk.status is .Connecting || s.previews.will_retry() || s.panels.timeline.has_pending_strip_cache() }
 
 priv fn Shell.take_waiting(mut s: Shell, news: std.sync.Channel<News>) -> bool {
     let any = false
@@ -758,6 +772,7 @@ priv fn Shell.adopt(mut s: Shell, move picture: Picture) {
     let Picture { recent, mirror, ws_live, commands_json, enabled_commands } = move picture
     s.desk.recent = move recent
     s.desk.mirror = move mirror
+    s.project_loaded()
     s.desk.ws_live = ws_live
     s.desk.commands_json = move commands_json
     s.desk.enabled_commands = move enabled_commands
@@ -951,6 +966,8 @@ priv fn ask_variant(ask: Ask) -> str {
         .Show(_) => "Show"
         .CoverCanvas(_) => "CoverCanvas"
         .UncoverCanvas(_) => "UncoverCanvas"
+        .Preview { .. } => "Preview"
+        .EndPreview => "EndPreview"
         .CompareTurn { .. } => "CompareTurn"
         .Seek { .. } => "Seek"
         .PlayheadAt { .. } => "PlayheadAt"

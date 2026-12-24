@@ -986,6 +986,11 @@ inpaint-mask-err-empty-mask = Dibuja al menos una región de caja o pincel antes
 inpaint-mask-err-prompt-too-long = La instrucción supera la longitud máxima permitida.
 inpaint-mask-err-invalid-request = La solicitud de máscara no cumple los límites de validación.
 
+# Signing in to an agent (redesign A1)
+chat-agent-status-signed-out = Sin sesión
+chat-agent-status-signed-out-help = { $agent } está instalado, pero no hay ninguna sesión iniciada.
+chat-turn-signed-out = El agente no tiene una sesión iniciada. Inicia sesión y vuelve a enviar esto.
+
 # Workbench window: top bar, side panes and command bar (redesign F1)
 left-tab-project = Proyecto
 left-tab-media = Medios

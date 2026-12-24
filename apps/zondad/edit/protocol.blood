@@ -27,13 +27,17 @@ fn read_edit_body(body: [u8], required: Vec<str>, optional: Vec<str>, limit: u64
     let found = try { read_fields(text, required, optional)? } catch { e => fail bad_json(e) }
     let transaction: Option<zonda.proto.Transaction> = .None
     if found.texts.remove(TRANSACTION) is .Some(raw) {
-        // The size and depth of the whole body are within the limits, so these are too.
-        transaction = .Some(try { zonda.proto.Transaction.from_json_bytes_with_limits(std.bytes.of_str(raw), tx_limits(limit))? } catch {
-            zonda.proto.ProtoError.MalformedJson { detail, .. } => fail EditError.Refused { status: 400, message: "malformed JSON payload: ${detail}" },
-            e => fail EditError.Proto(e),
-        })
+        transaction = .Some(read_transaction(raw, limit)?)
     }
     EditBody { texts: found.texts, transaction }
+}
+
+/// A transaction from a body whose size and depth are within the limits, so those of `raw` are too.
+fn read_transaction(raw: str, limit: u64) -> zonda.proto.Transaction fails { EditError } {
+    try { zonda.proto.Transaction.from_json_bytes_with_limits(std.bytes.of_str(raw), tx_limits(limit))? } catch {
+        zonda.proto.ProtoError.MalformedJson { detail, .. } => fail EditError.Refused { status: 400, message: "malformed JSON payload: ${detail}" },
+        e => fail EditError.Proto(e),
+    }
 }
 
 /// The limits on a transaction inside a body of at most `limit` bytes.
@@ -134,17 +138,19 @@ fn info_reply(folder: str, project: zonda.doc.Project, revision: u64, missing: V
     Reply { status: 200, body: "{\"project_dir\":${quoted(folder)},\"title\":${quoted(project.title)},\"revision\":${revision},\"project\":${project_text(project)?}${missing_text(missing)}}" }
 }
 
+/// The `,"copy_docs":{..}` of an answer, or nothing when there are none.
+fn copy_docs_text(held: Map<str, str>) -> str {
+    if held.len() == 0 { return "" }
+    let w = std.json.Writer.new()
+    w.begin_object()
+    for name in zonda.doc.sorted_keys(held) { w.field_str(name, held.get_cloned(name) ?? "") }
+    w.end_object()
+    ",\"copy_docs\":${w.finish()}"
+}
+
 /// `ProjectSnapshot`.
 fn state_reply(folder: str, s: Session, missing: Vec<zonda.doc.MissingMedia>) -> Reply fails { EditError } {
-    let docs = ""
-    let held = s.store.copy_docs()
-    if held.len() > 0 {
-        let w = std.json.Writer.new()
-        w.begin_object()
-        for name in zonda.doc.sorted_keys(held) { w.field_str(name, held.get_cloned(name) ?? "") }
-        w.end_object()
-        docs = ",\"copy_docs\":${w.finish()}"
-    }
+    let docs = copy_docs_text(s.store.copy_docs())
     Reply { status: 200, body: "{\"project_dir\":${quoted(folder)},\"revision\":${s.store.revision()},\"can_undo\":${s.store.can_undo()},\"can_redo\":${s.store.can_redo()},\"project\":${project_text(s.store.project())?}${docs}${missing_text(missing)}}" }
 }
 

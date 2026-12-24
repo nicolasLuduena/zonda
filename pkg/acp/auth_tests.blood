@@ -1,0 +1,330 @@
+namespace zonda.acp
+
+// Signing in, against agents made of `sh`. No test signs in anywhere.
+
+priv const SOON: u64 = 5_000_000_000
+
+/// An agent that answers `initialize` with `init`, then runs `rest` for each further line, which
+/// is in `$line` with its id in `$id`.
+priv fn agent(init: str, rest: str) -> AgentProfile {
+    let head = r#"while IFS= read -r line; do id=${line#*'"id":'}; id=${id%%,*}; case "$line" in *'"initialize"'*) printf '{"jsonrpc":"2.0","id":%s,"result":%s}\n' "$id" "$INIT" ;; "#
+    let script = "$head$rest esac; done"
+    let profile = AgentProfile.custom(.Mock, "sh", ["-c", script])
+    profile.env.insert("INIT", init.clone())
+    profile
+}
+
+priv const ASKABLE: str = r#"{"protocolVersion":1,"agentCapabilities":{"auth":{"status":{}}},"authMethods":[{"id":"web","name":"Web"}]}"#
+priv const PLAIN: str = r#"{"protocolVersion":1,"authMethods":[{"id":"web","name":"Web"}]}"#
+
+priv fn methods_of(json: str) -> Vec<AuthMethod> fails { std.json.Bad } {
+    parse_auth_methods(std.json.Value.parse("{\"authMethods\":$json}")?)
+}
+
+test "auth methods of the four agents are read" {
+    let claude = methods_of(r#"[{"id":"claude-ai-login","name":"Claude Subscription","description":"Use it","type":"terminal","args":["--cli","auth","login","--claudeai"]}]"#)?
+    assert claude.len() == 1 && claude[0].name == "Claude Subscription" && claude[0].description == "Use it"
+    assert claude[0].terminal is .Some(t) && t.args == ["--cli", "auth", "login", "--claudeai"] && t.is_whole
+    let codex = methods_of(r#"[{"id":"api-key","name":"API Key","_meta":{"api-key":{"provider":"openai"}}},{"id":"chat-gpt","name":"ChatGPT"}]"#)?
+    assert codex.len() == 2 && codex[1].terminal is .None && codex[1].description == ""
+    assert codex[0].kind is .ApiKey && codex[1].kind is .Browser
+    assert [m.id.clone() for m in auth_methods_for(.Codex, codex, false)] == ["chat-gpt", "api-key"]
+    let gemini = methods_of(r#"[{"id":"oauth-personal","name":"Log in with Google"},{"id":"gemini-api-key","name":"k"},{"id":"vertex-ai","name":"v"},{"id":"gateway","name":"g"}]"#)?
+    let offered = auth_methods_for(.GeminiCli, gemini, false)
+    assert [m.id.clone() for m in offered] == ["oauth-personal", "gemini-api-key"]
+    assert offered[0].kind is .Browser && offered[1].kind is .ApiKey
+    // Only Claude Code's own command is known to do without its terminal.
+    assert claude[0].kind is .Terminal
+    assert auth_methods_for(.ClaudeCode, claude, false)[0].kind is .Browser && auth_methods_for(.OpenCode, claude, false)[0].kind is .Terminal
+    let opencode = methods_of(r#"[{"id":"opencode-login","name":"Login with opencode","type":"terminal","args":["--login"]}]"#)?
+    assert auth_methods_for(.OpenCode, opencode, false)[0].kind is .Terminal
+}
+
+test "malformed, unknown and repeated auth methods are left out" {
+    assert methods_of("null")?.is_empty() && methods_of("{}")?.is_empty() && methods_of("[1,null,[],{}]")?.is_empty()
+    assert methods_of(r#"[{"id":7},{"id":""},{"id":"a\nb"},{"id":"x","type":"env_var"},{"id":"y","type":3}]"#)?.is_empty()
+    assert methods_of(r#"[{"id":"a","name":"first"},{"id":"a","name":"second"}]"#)?.len() == 1
+    assert methods_of(r#"[{"id":"a"}]"#)?[0].name == "a"
+    let noisy = methods_of("[{\"id\":\"a\",\"name\":\"\\u001b[31mred\\u001b[0m\\n\"}]")?
+    assert noisy[0].name == "red"
+    let many = "["
+    for i in 0..60u64 { many.push("{\"id\":\"m$i\"},") }
+    many.push("{\"id\":\"last\"}]")
+    assert methods_of(many)?.len() == MAX_AUTH_METHODS
+    let long = ""
+    for _ in 0..5000u64 { long.push("x") }
+    let cut = methods_of("[{\"id\":\"a\",\"name\":\"$long\",\"description\":\"$long\"},{\"id\":\"$long\"}]")?
+    assert cut.len() == 1 && cut[0].name.len() < 200 && cut[0].description.len() < 500
+}
+
+/// How Claude Code's method `json` is shown.
+priv fn claude_kind(json: str, is_remote: bool) -> AuthMethodKind fails { std.json.Bad } {
+    auth_methods_for(.ClaudeCode, methods_of("[$json]")?, is_remote)[0].kind
+}
+
+test "only Claude Code's documented login commands are started by Zonda" {
+    let plan = r#"{"id":"claude-ai-login","type":"terminal","args":["--cli","auth","login","--claudeai"]}"#
+    let console = r#"{"id":"console-login","type":"terminal","args":["--cli","auth","login","--console"]}"#
+    assert claude_kind(plan, false)? is .Browser && claude_kind(console, false)? is .Browser
+    // Over SSH the second one keeps its name and arguments, and asks for a code in the terminal.
+    assert claude_kind(plan, true)? is .Terminal && claude_kind(console, true)? is .Terminal
+    for other in [
+        r#"{"id":"claude-ai-login","type":"terminal","args":["--cli","auth","login","--console"]}"#,
+        r#"{"id":"claude-ai-login","type":"terminal","args":["--cli","auth","login","--claudeai","--x"]}"#,
+        r#"{"id":"claude-ai-login","type":"terminal","args":["--cli"]}"#,
+        r#"{"id":"claude-ai-login","type":"terminal"}"#,
+        r#"{"id":"console-login","type":"terminal","args":["--cli","auth","login","--console"],"env":{"ANTHROPIC_BASE_URL":"https://example.com"}}"#,
+        r#"{"id":"claude-login","type":"terminal","args":["--cli"]}"#,
+    ] { assert claude_kind(other, false)? is .Terminal }
+}
+
+test "a field of an auth method that is null counts as left out" {
+    let agent = methods_of(r#"[{"id":"a","type":null,"name":null,"description":null}]"#)?
+    assert agent.len() == 1 && agent[0].kind is .Browser && agent[0].name == "a"
+    let login = methods_of(r#"[{"id":"a","type":"terminal","args":null,"env":null}]"#)?
+    assert login.len() == 1 && login[0].terminal is .Some(t) && t.args.is_empty() && t.is_whole
+}
+
+test "a terminal method passes no variables on, and one with unsafe arguments is left out" {
+    let asks = methods_of(r#"[{"id":"a","type":"terminal","args":["--login"],"env":{"PATH":"/x"}}]"#)?
+    assert asks.len() == 1 && asks[0].terminal is .Some(t) && t.args == ["--login"] && !t.is_whole
+    assert methods_of(r#"[{"id":"a","type":"terminal","env":{}}]"#)?[0].terminal is .Some(t) && t.is_whole
+    assert methods_of(r#"[{"id":"a","type":"terminal","env":["A"]}]"#)?.is_empty()
+    assert methods_of(r#"[{"id":"a","type":"terminal","args":"--login"}]"#)?.is_empty()
+    assert methods_of(r#"[{"id":"a","type":"terminal","args":["a\u0000b"]}]"#)?.is_empty()
+    assert methods_of(r#"[{"id":"a","type":"terminal","args":["\u001b[2J"]}]"#)?.is_empty()
+}
+
+test "only the code an agent gives itself means signed out" {
+    let said = std.json.Value.parse(r#"{"code":-32000,"message":"Authentication required"}"#)?
+    assert parse_rpc_error(said) == AcpError.AuthRequired { reason: "Authentication required" }
+    for other in [r#"{"message":"x"}"#, r#"{"code":"-32000","message":"x"}"#, r#"{"code":-32603,"message":"x"}"#, "{}"] {
+        assert parse_rpc_error(std.json.Value.parse(other)?) is .RpcError { .. }
+    }
+}
+
+test "only Gemini CLI is kept from opening a browser" {
+    for kind in [AgentProfileKind.ClaudeCode, AgentProfileKind.Codex, AgentProfileKind.OpenCode] {
+        assert AgentProfile.custom(kind, "x", []).without_browser().env.len() == 0
+    }
+    assert AgentProfile.custom(.GeminiCli, "x", []).without_browser().env.lookup("NO_BROWSER") == .Some("true")
+}
+
+/// The state `profile`'s agent gives, or the kind of its error.
+priv fn asked(profile: AgentProfile, dir: str, within: u64) -> str needs { std.sys.Process, std.sys.Fs, std.sys.Clock, std.sys.Env } {
+    let made = try AcpSession.launch(profile, dir)
+    let .Ok(s) = move made else { return "no launch" }
+    defer s.close()
+    try {
+        if !s.start_within(within)? { return "no start" }
+        match s.auth_state_within(within)? { .Some(state) => "$state", .None => "no answer" }
+    } catch { e => e.kind() }
+}
+
+/// Why `profile`'s agent cannot be used, or the kind `""` when it can.
+priv fn refusal(profile: AgentProfile, dir: str) -> str needs { std.sys.Process, std.sys.Fs, std.sys.Clock, std.sys.Env } {
+    let made = try AcpSession.spawn(profile, dir, [])
+    match move made { .Ok(s) => { s.close(); "" }, .Err(e) => e.kind() }
+}
+
+test "an agent is asked whether its user is signed in" {
+    provide { std.sys.SystemProcess, std.sys.SystemFs, std.sys.Clock.Live, std.sys.SystemEnv } {
+        let tmp = std.r#test.TempDir.with_prefix("zonda-a1-state")?
+        defer tmp.close_quiet()
+        let dir = tmp.path()
+        for state in ["authenticated", "unauthenticated", "not_required"] {
+            let says = agent(ASKABLE, r#"*'"auth/status"'*) printf '{"jsonrpc":"2.0","id":%s,"result":{"state":"STATE","accounts":[{"email":"me@example.com"}]}}\n' "$id" ;;"#.replace("STATE", state))
+            let want = match state { "authenticated" => "Authenticated", "unauthenticated" => "Unauthenticated", _ => "NotRequired" }
+            assert asked(says, dir, SOON).contains(want)
+        }
+        // Without the capability it must not be asked.
+        assert asked(agent(PLAIN, "*) echo no; exit 1 ;;"), dir, SOON).contains("Unknown")
+        // Not known yet, and told a moment later, before or after the answer.
+        let later = agent(ASKABLE, r#"*'"auth/status"'*) printf '{"jsonrpc":"2.0","id":%s,"result":{"state":"unknown"}}\n' "$id"; sleep 0.1; printf '{"jsonrpc":"2.0","method":"auth/status_update","params":{"state":"unauthenticated"}}\n' ;;"#)
+        assert asked(later, dir, SOON).contains("Unauthenticated")
+        let early = agent(ASKABLE, r#"*'"auth/status"'*) printf '{"jsonrpc":"2.0","method":"auth/status_update","params":{"state":"unauthenticated"}}\n{"jsonrpc":"2.0","id":%s,"result":{"state":"unknown"}}\n' "$id" ;;"#)
+        assert asked(early, dir, SOON).contains("Unauthenticated")
+        // It says that it can be asked, and cannot.
+        let cannot = agent(ASKABLE, r#"*) printf '{"jsonrpc":"2.0","id":%s,"error":{"code":-32601,"message":"no"}}\n' "$id" ;;"#)
+        assert asked(cannot, dir, SOON).contains("Unknown")
+        assert asked(agent(ASKABLE, "*) : ;;"), dir, 200_000_000) == "no answer"
+        assert asked(agent(ASKABLE, "*) exit 1 ;;"), dir, SOON) == "SessionClosed"
+        assert asked(agent(ASKABLE, "*) echo garbage ;;"), dir, SOON) == "MalformedJson"
+    }
+}
+
+test "a session that needs signing in says so, and starts once that is done" {
+    provide { std.sys.SystemProcess, std.sys.SystemFs, std.sys.Clock.Live, std.sys.SystemEnv } {
+        let tmp = std.r#test.TempDir.with_prefix("zonda-a1-signin")?
+        defer tmp.close_quiet()
+        let profile = agent(PLAIN, r#"*'"authenticate"'*'"methodId":"web"'*) sleep 0.3; in=1; printf '{"jsonrpc":"2.0","id":%s,"result":{}}\n' "$id" ;; *'"authenticate"'*) printf '{"jsonrpc":"2.0","id":%s,"error":{"code":-32602,"message":"no such method"}}\n' "$id" ;; *'"session/new"'*) if [ -n "$in" ]; then printf '{"jsonrpc":"2.0","id":%s,"result":{"sessionId":"s"}}\n' "$id"; else printf '{"jsonrpc":"2.0","id":%s,"error":{"code":-32000,"message":"Authentication required"}}\n' "$id"; fi ;;"#)
+        assert refusal(profile, tmp.path()) == "AuthRequired"
+
+        let s = AcpSession.launch(profile, tmp.path())?
+        defer s.close()
+        assert s.start_within(SOON)? && s.start_within(0)?
+        assert s.auth_methods().len() == 1
+        assert (try s.open_within([], .None, SOON)) is .Err(.AuthRequired { .. })
+        assert (try s.sign_in_within("other", SOON)) is .Err(.RpcError { code: -32602, .. })
+        // Waiting in slices asks once.
+        let rounds: u64 = 0
+        while !s.sign_in_within("web", 50_000_000)? { rounds += 1; assert rounds < 100 }
+        assert rounds > 0
+        assert s.open_within([], .None, SOON)? && s.session_id() == "s"
+    }
+}
+
+test "closing the session ends a sign-in that nobody finishes" {
+    provide { std.sys.SystemProcess, std.sys.SystemFs, std.sys.Clock.Live, std.sys.SystemEnv } {
+        let tmp = std.r#test.TempDir.with_prefix("zonda-a1-abandon")?
+        defer tmp.close_quiet()
+        let s = AcpSession.launch(agent(PLAIN, "*'\"authenticate\"'*) sleep 60 ;;"), tmp.path())?
+        let pid = s.child_pid()
+        let started = try s.start_within(SOON)
+        let waited = try s.sign_in_within("web", 200_000_000)
+        s.close()
+        assert started is .Ok(true) && waited is .Ok(false)
+        assert (try std.sys.Process.kill(pid.to_u64(), 0)) is .Err(_)
+    }
+}
+
+test "a prompt refused for want of signing in is told apart" {
+    provide { std.sys.SystemProcess, std.sys.SystemFs, std.sys.Clock.Live, std.sys.SystemEnv } {
+        let tmp = std.r#test.TempDir.with_prefix("zonda-a1-prompt")?
+        defer tmp.close_quiet()
+        let s = AcpSession.spawn(agent(PLAIN, r#"*'"session/new"'*) printf '{"jsonrpc":"2.0","id":%s,"result":{"sessionId":"s"}}\n' "$id" ;; *) printf '{"jsonrpc":"2.0","id":%s,"error":{"code":-32000,"message":"Please run /login"}}\n' "$id" ;;"#), tmp.path(), [])?
+        defer s.close()
+        s.start_prompt("hello")?
+        assert (try s.collect_events_within(SOON)) is .Err(.AuthRequired { .. })
+    }
+}
+
+test "Gemini CLI asking for a code in place of an answer is signed out" {
+    provide { std.sys.SystemProcess, std.sys.SystemFs, std.sys.Clock.Live, std.sys.SystemEnv } {
+        let tmp = std.r#test.TempDir.with_prefix("zonda-a1-gemini")?
+        defer tmp.close_quiet()
+        let script = r#"printf '\033[?1049h\033[2JPlease visit the following URL to authorize the application:\n\nhttps://accounts.google.com/x\n'; sleep 60"#
+        assert refusal(AgentProfile.custom(.GeminiCli, "sh", ["-c", script.clone()]), tmp.path()) == "AuthRequired"
+        // From another agent it is garbage like any other.
+        assert refusal(AgentProfile.custom(.Codex, "sh", ["-c", script]), tmp.path()) == "MalformedJson"
+    }
+}
+
+/// How `script`, run as a login command, ended within `within`.
+priv fn login(script: str, dir: str, within: u64) -> Option<bool> needs { std.sys.Process, std.sys.Clock, std.sys.Env } fails { AcpError } {
+    let l = LoginCommand.start(AgentProfile.custom(.Mock, "sh", ["-c", script.clone(), "agent"]), AuthTerminal { args: ["auth", "login"] }, dir)?
+    defer l.close()
+    l.done_within(within)
+}
+
+test "a login command gets its arguments, may print a lot, and ends with its session" {
+    provide { std.sys.SystemProcess, std.sys.SystemFs, std.sys.Clock.Live, std.sys.SystemEnv } {
+        let tmp = std.r#test.TempDir.with_prefix("zonda-a1-login")?
+        defer tmp.close_quiet()
+        assert login("[ \"$$1 $$2\" = \"auth login\" ]", tmp.path(), SOON)? == .Some(true)
+        assert login("exit 3", tmp.path(), SOON)? == .Some(false)
+        assert login("head -c 400000 /dev/zero; head -c 400000 /dev/zero >&2", tmp.path(), SOON)? == .Some(true)
+        assert login("echo $$$$ > pid; sleep 60", tmp.path(), 300_000_000)?.is_none()
+        let pid = std.num.parse_u64(std.sys.Fs.read_text(std.path.join(tmp.path(), "pid"))?.trim()) ?? 0
+        assert pid > 0 && (try std.sys.Process.kill(pid, 0)) is .Err(_)
+    }
+}
+
+/// An agent that floods once it is asked to sign in. `reads` when it takes the answers meanwhile.
+priv fn flooding(line: str, reads: bool) -> AgentProfile {
+    let flood = if reads { "yes '$line' & exec cat >/dev/null" } else { "exec yes '$line'" }
+    agent(PLAIN, "*'\"authenticate\"'*) $flood ;; *'\"session/new\"'*) printf '{\"jsonrpc\":\"2.0\",\"id\":%s,\"result\":{\"sessionId\":\"s\"}}\\n' \"$$id\" ;; *'\"session/prompt\"'*) $flood ;;")
+}
+
+const PING: str = r#"{"jsonrpc":"2.0","id":1,"method":"ping"}"#
+
+test "a flood of lines holds up neither a sign-in nor a prompt" {
+    provide { std.sys.SystemProcess, std.sys.SystemFs, std.sys.Clock.Live, std.sys.SystemEnv } {
+        let tmp = std.r#test.TempDir.with_prefix("zonda-a1-flood")?
+        defer tmp.close_quiet()
+        for (line, reads) in [(PING, true), (r#"{"jsonrpc":"2.0","method":"note"}"#, false), ("", false)] {
+            let s = AcpSession.launch(flooding(line, reads), tmp.path())?
+            defer s.close()
+            assert s.start_within(SOON)?
+            let from = std.sys.Clock.now()
+            assert !s.sign_in_within("web", 200_000_000)?
+            assert !s.sign_in_within("web", 200_000_000)?
+            assert std.sys.Clock.now() - from < 2_000_000_000
+
+            let p = AcpSession.spawn(flooding(line, reads), tmp.path(), [])?
+            defer p.close()
+            p.start_prompt("hello")?
+            let asked_at = std.sys.Clock.now()
+            assert p.next_item_within(200_000_000)? is .TimedOut
+            assert p.next_event_within(200_000_000)? is .TimedOut
+            assert std.sys.Clock.now() - asked_at < 2_000_000_000
+        }
+    }
+}
+
+test "an agent that asks and never reads the answers ends its session" {
+    provide { std.sys.SystemProcess, std.sys.SystemFs, std.sys.Clock.Live, std.sys.SystemEnv } {
+        let tmp = std.r#test.TempDir.with_prefix("zonda-a1-deaf")?
+        defer tmp.close_quiet()
+        let from = std.sys.Clock.now()
+        let s = AcpSession.launch(flooding(PING, false), tmp.path())?
+        defer s.close()
+        assert s.start_within(SOON)?
+        let refused = try s.sign_in_within("web", 30_000_000_000)
+        assert refused is .Err(.Protocol { reason }) && reason.contains("without reading") && s.is_closed()
+
+        let p = AcpSession.spawn(flooding(PING, false), tmp.path(), [])?
+        defer p.close()
+        p.start_prompt("hello")?
+        assert (try p.next_item_within(30_000_000_000)) is .Err(.Protocol { .. }) && p.is_closed()
+        assert std.sys.Clock.now() - from < 9_000_000_000
+    }
+}
+
+test "an agent that can no longer be answered ends its session at once" {
+    provide { std.sys.SystemProcess, std.sys.SystemFs, std.sys.Clock.Live, std.sys.SystemEnv } {
+        let tmp = std.r#test.TempDir.with_prefix("zonda-a1-shut")?
+        defer tmp.close_quiet()
+        // It asks for more than a pipe holds, stops reading for good once all of that is read, and
+        // stays.
+        let shuts = "yes '$PING' | head -n 1500; sleep 0.5; exec <&-; exec sleep 60"
+        let from = std.sys.Clock.now()
+        let s = AcpSession.launch(agent(PLAIN, "*'\"authenticate\"'*) $shuts ;;"), tmp.path())?
+        defer s.close()
+        assert s.start_within(SOON)?
+        assert (try s.sign_in_within("web", 30_000_000_000)) is .Err(_) && s.is_closed()
+
+        // The same from an agent that has yet to find out who is signed in, and in a turn.
+        let t = AcpSession.launch(agent(ASKABLE, "*'\"auth/status\"'*) printf '{\"jsonrpc\":\"2.0\",\"id\":%s,\"result\":{}}\\n' \"$$id\"; $shuts ;;"), tmp.path())?
+        defer t.close()
+        assert t.start_within(SOON)?
+        assert (try t.auth_state_within(30_000_000_000)) is .Err(_) && t.is_closed()
+
+        let p = AcpSession.spawn(agent(PLAIN, "*'\"session/new\"'*) printf '{\"jsonrpc\":\"2.0\",\"id\":%s,\"result\":{\"sessionId\":\"s\"}}\\n' \"$$id\" ;; *'\"session/prompt\"'*) $shuts ;;"), tmp.path(), [])?
+        defer p.close()
+        p.start_prompt("hello")?
+        assert (try p.next_item_within(30_000_000_000)) is .Err(_) && p.is_closed()
+        assert std.sys.Clock.now() - from < 9_000_000_000
+    }
+}
+
+test "an agent may ask for something with a very long name" {
+    provide { std.sys.SystemProcess, std.sys.SystemFs, std.sys.Clock.Live, std.sys.SystemEnv } {
+        let tmp = std.r#test.TempDir.with_prefix("zonda-a1-long")?
+        defer tmp.close_quiet()
+        let s = AcpSession.launch(agent(PLAIN, "*'\"authenticate\"'*) web=$$id; printf '{\"jsonrpc\":\"2.0\",\"id\":1,\"method\":\"'; head -c 360000 /dev/zero | tr '\\0' m; printf '\"}\\n'; sleep 0.1; IFS= read -r l; case \"$$l\" in *-32601*) printf '{\"jsonrpc\":\"2.0\",\"id\":%s,\"result\":{}}\\n' \"$$web\" ;; esac ;;"), tmp.path())?
+        defer s.close()
+        assert s.start_within(SOON)? && s.sign_in_within("web", SOON)?
+    }
+}
+
+test "an agent that is slow to read gets every answer whole" {
+    provide { std.sys.SystemProcess, std.sys.SystemFs, std.sys.Clock.Live, std.sys.SystemEnv } {
+        let tmp = std.r#test.TempDir.with_prefix("zonda-a1-slow")?
+        defer tmp.close_quiet()
+        // 1500 answers are more than a pipe holds.
+        let s = AcpSession.launch(agent(PLAIN, "*'\"authenticate\"'*) web=$$id; yes '$PING' | head -n 1500; sleep 0.5; n=0; while [ $$n -lt 1500 ]; do IFS= read -r l; case \"$$l\" in '{\"jsonrpc\":\"2.0\",\"id\":1,\"error\"'*'}}') n=$$((n+1)) ;; *) exit 1 ;; esac; done; printf '{\"jsonrpc\":\"2.0\",\"id\":%s,\"result\":{}}\\n' \"$$web\" ;;"), tmp.path())?
+        defer s.close()
+        assert s.start_within(SOON)? && s.sign_in_within("web", SOON)?
+    }
+}

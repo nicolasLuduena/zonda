@@ -9,8 +9,10 @@ namespace zondad
 const CLOSE_GRACE_MS: u64 = 2_000
 /// How long the agent's stream is waited for before the orders are looked at.
 const STREAM_LOOK_NS: u64 = 20_000_000
-/// How long a keeper sleeps when nobody rings.
+/// How long a keeper sleeps when nobody rings and its agent has gone.
 const NAP_NS: u64 = 60_000_000_000
+/// How often a keeper looks whether an agent without a turn has sent a title.
+const IDLE_LOOK_NS: u64 = 500_000_000
 
 /// Keeps the agent of room `key`, beginning with `first`, until the room is closed or its agent
 /// is no use any more.
@@ -26,19 +28,20 @@ fn ChatDesk.keep(d: ChatDesk, key: RoomKey, move first: Order) needs { std.sys.C
             .Permission { who, request } => d.answer_permission(who, key, request, false),
             .Stop => { slot.close(); slot = SessionSlot.empty() }
         }
-        let has_agent = slot.session is .Some(_)
-        order = match d.await_order(key.id, has_agent) { .Some(next) => next, .None => break }
+        order = match d.await_order(key, mut slot) { .Some(next) => next, .None => break }
     }
     slot.close()
     d.chats.with { mut c => c.keeper_gone(key.id) }
 }
 
 /// The next order, or `None` when the keeper is to leave.
-fn ChatDesk.await_order(d: ChatDesk, id: u64, has_agent: bool) -> Option<Order> {
+fn ChatDesk.await_order(d: ChatDesk, key: RoomKey, mut slot: SessionSlot) -> Option<Order> needs { std.sys.Clock, std.sys.Fs, std.sys.Process, std.sys.Stdio } {
+    let has_agent = slot.session is .Some(_)
     loop {
+        let nap = if d.look_at_idle(key, mut slot) { IDLE_LOOK_NS } else { NAP_NS }
         let bell = std.sync.Shared.new(std.sync.WaitFlag.new())
-        let next = d.chats.with { mut c => c.next_order(id, has_agent, bell) }
-        if next is .Idle { std.sync.Shared.with(bell, |f| { let _ = f.wait_timeout(NAP_NS) }) }
+        let next = d.chats.with { mut c => c.next_order(key.id, has_agent, bell) }
+        if next is .Idle { std.sync.Shared.with(bell, |f| { let _ = f.wait_timeout(nap) }) }
         std.sync.Shared.release(move bell)
         match move next {
             .Do { order } => return .Some(move order),
@@ -74,7 +77,7 @@ fn ChatDesk.start_agent(
     if !seated { fail zonda.acp.AcpError.SessionClosed }
     let started = try {
         let tools = zonda.acp.build_zonda_mcp_server_config("http://127.0.0.1:${d.port}${MCP_PATH}", token)?
-        zonda.acp.AcpSession.spawn_with_context(guarded(profile, d.guard), key.project, [tools], context)?
+        zonda.acp.AcpSession.spawn_with_context(guarded(profile.without_browser(), d.guard), key.project, [tools], context)?
     }
     let session = match move started {
         .Ok(s) => s,
@@ -122,8 +125,11 @@ linear struct Begun { slot: SessionSlot, outcome: Result<Vec<zonda.acp.ChatAttac
 
 fn ChatDesk.run_turn(d: ChatDesk, key: RoomKey, move slot: SessionSlot, move start: TurnStart) -> SessionSlot needs { std.sys.Clock, std.sys.Env, std.sys.Fs, std.sys.Process, std.sys.Random, std.sys.Stdio } {
     let Begun { slot: left, outcome } = d.begin_prompt(key, move slot, start)
+    // A turn that waits for its user to sign in is kept, with what they wrote.
+    let refused: Option<zonda.acp.AcpError> = if outcome is .Err(e) && e is .AuthRequired { .. } { .Some(e.clone()) } else { .None }
     let records = match move outcome {
         .Ok(records) => saved_attachments(records),
+        .Err(.AuthRequired { .. }) => refused_attachments(start),
         .Err(e) => { d.give_up(key, start, e); return move left }
     }
     let wanted = d.chats.with { mut c => c.begin(key.id, records) }
@@ -135,12 +141,19 @@ fn ChatDesk.run_turn(d: ChatDesk, key: RoomKey, move slot: SessionSlot, move sta
     }
     d.answer(who, PROMPT_PATH, Reply { status: 200, body: "{\"project_dir\":${quoted(key.project)},\"thread_id\":${quoted(key.thread)},\"turn_id\":${quoted(start.turn_id)},\"turn_index\":${start.turn_index}}" })
 
-    let SessionSlot { session } = move left
-    let .Some(agent) = move session else { return SessionSlot.empty() }
-    let end = d.follow(key, start.turn_id, mut agent, start.file_bytes, !records.is_empty())
+    let kept = move left
+    let end = if refused is .Some(e) {
+        TurnEnd.broken(e, zonda.secrets.now_rfc3339())
+    } else {
+        let SessionSlot { session } = move kept
+        let .Some(agent) = move session else { return SessionSlot.empty() }
+        let end = d.follow(key, start.turn_id, mut agent, start.file_bytes, !records.is_empty())
+        let _ = d.take_agent_title(key, mut agent)
+        kept = SessionSlot { session: .Some(move agent) }
+        end
+    }
     let receipt = d.receipt(key, start.turn_id)
     let (last, told) = d.save_end(key, end, receipt)
-    let kept = SessionSlot { session: .Some(move agent) }
     if last.is_failure() {
         // Before the event, so that who hears it does not talk to the broken agent.
         kept.close()
@@ -185,6 +198,14 @@ fn ChatDesk.begin_prompt(d: ChatDesk, key: RoomKey, move slot: SessionSlot, star
     }
 }
 
+/// What was attached to a prompt that no agent took.
+fn refused_attachments(start: TurnStart) -> Vec<zonda.chats.ChatAttachmentRecord> needs { std.sys.Fs } {
+    match (try build_prompt_blocks_with_caps(zonda.acp.PromptCapabilities {}, start.profile.limits.max_outbound_prompt_bytes, start.prompt, start.attachments)) {
+        .Ok((_, records)) => saved_attachments(records),
+        .Err(_) => [],
+    }
+}
+
 /// Takes back a turn that did not start, and answers the client that wanted it.
 fn ChatDesk.give_up(d: ChatDesk, key: RoomKey, start: TurnStart, error: zonda.acp.AcpError) needs { std.sys.Clock, std.sys.Fs, std.sys.Stdio } {
     d.hold_file(key.project, key.thread)
@@ -197,7 +218,16 @@ fn ChatDesk.give_up(d: ChatDesk, key: RoomKey, start: TurnStart, error: zonda.ac
 }
 
 fn ChatDesk.put_back(d: ChatDesk, key: RoomKey, before: zonda.chats.ChatThread) needs { std.sys.Fs, std.sys.Stdio } {
-    let saved = try { let _ = zonda.chats.ChatStore.new(key.project)?.save_thread(clean_thread(before, d.secrets()))? }
+    let saved = try {
+        let store = zonda.chats.ChatStore.new(key.project)?
+        let back = before.clone()
+        // The chat may have been renamed since.
+        let newer = try store.load_thread(key.thread)
+        if newer is .Ok(now) { back.keep_names_of(now) }
+        let clean = clean_thread(back, d.secrets())
+        let _ = store.save_thread(clean)?
+        if newer is .Ok(now) && now.title != clean.title { d.show_title(key.project, clean.summary()) }
+    }
     if saved is .Err(e) { std.sys.Stdio.eprintln("zondad error: failed to restore thread `${key.thread}`: ${e.message()}") }
 }
 
@@ -210,6 +240,7 @@ fn ChatDesk.follow(d: ChatDesk, key: RoomKey, turn_id: str, mut agent: zonda.acp
     let has_unsaved = has_attachments
     let save_failed = false
     let stop_at: Option<u64> = .None
+    let next_title: u64 = 0
     loop {
         loop {
             let waiting = d.chats.with { mut c => c.waiting_order(key.id) }
@@ -242,11 +273,13 @@ fn ChatDesk.follow(d: ChatDesk, key: RoomKey, turn_id: str, mut agent: zonda.acp
             }
             next_save = std.sys.Clock.now() + pause
         }
+        // Each title is a save too, so not more often than those.
+        if now >= next_title && d.take_agent_title(key, mut agent) { next_title = std.sys.Clock.now() + pause }
         let item = match (try agent.next_item_within(STREAM_LOOK_NS)) {
             .Ok(.TimedOut) => continue,
             .Ok(.Done) => return TurnEnd.failed(AGENT_GONE, zonda.secrets.now_rfc3339()),
             .Ok(.Item(item)) => item,
-            .Err(e) => return TurnEnd.failed(e.message(), zonda.secrets.now_rfc3339()),
+            .Err(e) => return TurnEnd.broken(e, zonda.secrets.now_rfc3339()),
         }
         match item {
             .Permission(request) => if d.ask(key, turn_id, mut agent, request) is .Some(error) { return TurnEnd.failed(error, zonda.secrets.now_rfc3339()) },

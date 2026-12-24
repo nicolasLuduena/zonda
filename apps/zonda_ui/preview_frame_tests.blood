@@ -1,0 +1,117 @@
+/// Previews together with the frame: a press on an empty track, and the command bar over the canvas.
+namespace zonda_ui
+
+/// A press and its release at one place.
+fn Eye.click(mut e: Eye, mut app: Shell, x: f32, y: f32) needs { ui.WindowHost, ui.LinuxDesktop } {
+    e.scene.input(mut app, ui.Input.Move { x, y })
+    e.scene.input(mut app, ui.Input.Down { x, y })
+    e.scene.input(mut app, ui.Input.Up { x, y })
+}
+
+/// A press on an empty track while a preview shows, or just after it, ends the preview and lets go of nothing.
+fn try_rest(mut app: Shell, mut eye: Eye, orders: std.sync.Channel<Request>, news: std.sync.Channel<News>, jobs: std.sync.Channel<PreviewJob>, answers: std.sync.Channel<PreviewAnswer>)
+    needs {
+        ui.WindowHost, ui.LinuxDesktop, std.sys.Clock, std.sys.Fs, std.sys.Stdio, player.Media, ui.LinuxGpu
+        render.Wgpu, render.Memory, render.WgpuCallbacks, text.TextFfi, std.Unsafe
+    } fails { Unmet } {
+    app.do_ask(.Layers, .SelectDeliverable(.Some("deliv-reel")))
+    eye.frames(mut app, orders, news, jobs, answers)
+    // The clip has the first fifth of the reel, and in the preview its second half.
+    app.do_ask(.Layers, .Edit { tag: "short", transaction: clip_at(0, SECOND / 5)? })
+    eye.frames(mut app, orders, news, jobs, answers)
+    let (cx, cy) = eye.point("timeline-clip-clip-1", 0.5, 0.5)?
+    eye.click(mut app, cx, cy)
+    eye.frames(mut app, orders, news, jobs, answers)
+    sure(app.panels.timeline.selected_clip is .Some(_), "the clip is picked")?
+    let shifted = clip_at(SECOND / 2, SECOND / 2)?
+    for late in [false, true] {
+        app.do_ask(.Layers, ask_for("Shifted", shifted))
+        eye.frames(mut app, orders, news, jobs, answers)
+        sure(app.desk.is_previewing(), "the preview is there")?
+        // Nothing is here, neither in the reel nor in the preview.
+        let (x, y) = eye.point("timeline-lane-video-rail", 0.35, 0.5)?
+        if late { app.do_ask(.Layers, .EndPreview) }
+        eye.click(mut app, x, y)
+        sure(!app.desk.is_previewing() && !app.previews.is_waiting(), "the press ends the preview")?
+        sure(app.panels.timeline.selected_clip is .Some(_) && app.desk.selected_timeline_clip is .Some(_), "the press lets go of nothing")?
+        eye.frames(mut app, orders, news, jobs, answers)
+    }
+    let (x, y) = eye.point("timeline-lane-video-rail", 0.35, 0.5)?
+    eye.click(mut app, x, y)
+    sure(app.panels.timeline.selected_clip is .None && app.desk.selected_timeline_clip is .None, "the next press lets go")?
+
+    // While the playhead is dragged no preview begins.
+    let (rx, ry) = eye.point("video-playhead-track", 0.5, 0.5)?
+    eye.scene.input(mut app, ui.Input.Down { x: rx, y: ry })
+    sure(app.panels.timeline.is_dragging(), "the playhead is dragged")?
+    app.do_ask(.Layers, ask_for("Shifted", shifted))
+    sure(!app.previews.is_waiting(), "no preview begins during a drag")?
+    eye.scene.input(mut app, ui.Input.Up { x: rx, y: ry })
+    app.do_ask(.Layers, ask_for("Shifted", shifted))
+    sure(app.previews.is_waiting(), "one begins after it")?
+}
+
+/// A row of the command bar shows its preview below the bar for as long as it is the chosen one.
+fn try_bar(mut app: Shell, mut eye: Eye, orders: std.sync.Channel<Request>, news: std.sync.Channel<News>, jobs: std.sync.Channel<PreviewJob>, answers: std.sync.Channel<PreviewAnswer>)
+    needs {
+        ui.WindowHost, ui.LinuxDesktop, std.sys.Clock, std.sys.Fs, std.sys.Stdio, player.Media, ui.LinuxGpu
+        render.Wgpu, render.Memory, render.WgpuCallbacks, text.TextFfi, std.Unsafe
+    } fails { Unmet } {
+    app.do_ask(.Layers, .SelectDeliverable(.Some("deliv-deck")))
+    app.do_ask(.Layers, .SelectComposition { id: .Some("comp-deck"), page_id: .Some("two") })
+    eye.frames(mut app, orders, news, jobs, answers)
+    let .Some(m) = app.desk.mirror else { fail Unmet { what: "a project is open" } }
+    let (revision, json) = (m.revision, m.project_json.clone())
+    let cmds = ui.Cmds.new<Msg>()
+    app.on(from_palette(.SetExtraItems { source: "test", items: [
+        zonda_ui.panels.palette.PaletteItem { id: "gild", title: "Zzgild one", category: "Test", action: .Undo, point: .Some(ask_for("Gild", paint("two", GOLD)?)) }
+        zonda_ui.panels.palette.PaletteItem { id: "plain", title: "Zzgild two", category: "Test", action: .Undo }
+    ] }), mut cmds)
+    app.on(Msg.Toggle(.Palette), mut cmds)
+    eye.frames(mut app, orders, news, jobs, answers)
+    let blue = eye.canvas()?
+    sure(eye.slot()[1] >= MENU_BOTTOM.to_f64(), "the canvas is below the bar")?
+    sure(count_of(blue, BLUE) > 5000 && !app.desk.is_previewing(), "the page as it is shows below the bar")?
+
+    app.on(from_palette(.QueryChanged("zzgild")), mut cmds)
+    eye.frames(mut app, orders, news, jobs, answers)
+    sure(app.desk.preview.label == "Gild" && app.desk.is_previewing(), "the chosen row shows its preview")?
+    let gold = eye.canvas()?
+    sure(eye.slot()[1] >= MENU_BOTTOM.to_f64() && count_of(gold, GOLD) > 5000 && count_of(gold, BLUE) == 0, "the picture below the bar is the preview")?
+    sure(count_of(gold, GOLD) == count_of(blue, BLUE), "it stands where the page stood")?
+
+    app.on(from_palette(.MoveDown), mut cmds)
+    eye.frames(mut app, orders, news, jobs, answers)
+    sure(!app.desk.is_previewing() && eye.canvas()? == blue, "a row without one ends it")?
+    app.on(from_palette(.MoveUp), mut cmds)
+    eye.frames(mut app, orders, news, jobs, answers)
+    sure(app.desk.is_previewing(), "back on the row it shows again")?
+    // Closed while the row is still the chosen one.
+    app.on(Msg.Toggle(.Palette), mut cmds)
+    eye.frames(mut app, orders, news, jobs, answers)
+    sure(app.desk.overlay is .None && !app.desk.is_previewing() && !app.previews.is_waiting(), "it ends with the bar")?
+    let .Some(now) = app.desk.mirror else { fail Unmet { what: "a project is open" } }
+    sure(now.revision == revision && now.project_json == json, "the project is as it was")?
+}
+
+test "a press on an empty track ends a preview and keeps what is picked" {
+    provide {
+        ui.WindowHost, ui.LinuxDesktop, std.os.Libc, std.tasks.PoolTasks, std.sys.Env.Snapshot, std.sys.FsSys, std.sys.SystemFs, std.sys.SystemStdio
+        std.sys.SystemProcess, std.sys.Clock.Live, std.sys.Net.Live, std.sys.Poll.Live, std.sys.Random.Live
+        player.Media, ui.LinuxGpu, render.Wgpu, render.Memory, render.WgpuCallbacks, std.Unsafe, text.HarfBuzz, text.Memory, text.Pens, text.BundledFiles
+        frames.FramesFfi
+    } {
+        assert run_story(.Rest) == 0
+    }
+}
+
+test "the canvas below the command bar shows the preview of the chosen row" {
+    provide {
+        ui.WindowHost, ui.LinuxDesktop, std.os.Libc, std.tasks.PoolTasks, std.sys.Env.Snapshot, std.sys.FsSys, std.sys.SystemFs, std.sys.SystemStdio
+        std.sys.SystemProcess, std.sys.Clock.Live, std.sys.Net.Live, std.sys.Poll.Live, std.sys.Random.Live
+        player.Media, ui.LinuxGpu, render.Wgpu, render.Memory, render.WgpuCallbacks, std.Unsafe, text.HarfBuzz, text.Memory, text.Pens, text.BundledFiles
+        frames.FramesFfi
+    } {
+        assert run_story(.Bar) == 0
+    }
+}
