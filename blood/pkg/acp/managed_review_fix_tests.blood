@@ -1,0 +1,156 @@
+// Review regression tests for #224 managed adapter auto-update hardening.
+namespace zonda.acp
+
+priv fn rf_write_exec(path: str, body: str) needs { std.sys.Fs } fails { std.sys.IoError } {
+    if std.path.parent_view(path) is .Some(parent_v) {
+        std.sys.Fs.make_dir_all("$parent_v")?
+    }
+    std.sys.Fs.write(path, std.bytes.of_str(body))?
+    let fd = std.sys.Fs.open(path, .ReadWrite)?
+    defer std.sys.Fs.close_quiet(move fd)
+    std.sys.set_file_mode(fd, 493u32)?
+}
+
+priv fn rf_ln_s(target: str, link: str) needs { std.sys.Process, std.test.Asserts } fails { std.sys.IoError } {
+    let cmd = std.sys.command("ln")
+    cmd.args = ["-s", target.clone(), link.clone()]
+    let out = std.sys.Process.run_status(cmd)?
+    assert out.status is .Code { code: 0 }
+}
+
+priv fn rf_seed_managed_release(
+    agents_dir: str,
+    kind: AgentProfileKind,
+    version: str,
+    bin: str,
+) needs { std.sys.Fs } fails { std.sys.IoError } {
+    let kind_dir = std.path.join(agents_dir, kind.as_str())
+    let bin_path = std.path.join(std.path.join(std.path.join(kind_dir, version), "node_modules"), ".bin/${bin}")
+    rf_write_exec(bin_path, "#!/bin/sh\nexit 0\n")?
+    let metadata = "{\"installed_version\":${std.json.encode(version)},\"available_version\":${std.json.encode(version)}}"
+    std.sys.Fs.write(std.path.join(kind_dir, "metadata.json"), std.bytes.of_str(metadata))?
+}
+
+test "registry resolve timeout is capped to a short dedicated bound" {
+    assert AGENT_RESOLVE_TIMEOUT_NS == 15_000_000_000
+    assert effective_resolve_timeout_ns(AGENT_INSTALL_TIMEOUT_NS) == AGENT_RESOLVE_TIMEOUT_NS
+    assert effective_resolve_timeout_ns(AGENT_INSTALL_TIMEOUT_NS + 1) == AGENT_RESOLVE_TIMEOUT_NS
+    assert effective_resolve_timeout_ns(300_000_000) == 300_000_000
+    assert effective_resolve_timeout_ns(0) == 0
+}
+
+test "PATH version probe runs only in Auto when both managed and PATH candidates exist" {
+    provide { std.sys.SystemFs, std.sys.SystemEnv, std.sys.SystemProcess } {
+        let tmp = std.r#test.TempDir.with_prefix("probe_gate")?
+        let root = tmp.path().clone()
+        defer std.r#test.TempDir.close_quiet(move tmp)
+        let agents = std.path.join(root, "agents")
+        let path_dir = std.path.join(root, "path-bin")
+        let marker = std.path.join(root, "probed")
+        std.sys.Fs.make_dir_all(path_dir)?
+        let path_bin = std.path.join(path_dir, "codex-acp")
+        rf_write_exec(
+            path_bin,
+            "#!/bin/sh\ntouch '@MARKER@'\nprintf '2.0.0\\n'\nexit 0\n".replace("@MARKER@", marker),
+        )?
+
+        // Auto with no managed install never probes the PATH binary.
+        let env_a = std.sys.EnvMap.from([("PATH", path_dir.clone())])?
+        provide { std.sys.Env.Fixed(move env_a) } {
+            let prof = AgentProfile.for_kind_with_preference(.Codex, .None, .Auto)?
+            assert prof.locate_program() == .Some(path_bin.clone())
+        }
+        assert !(std.sys.Fs.exists(marker)?)
+
+        rf_seed_managed_release(agents, .Codex, "1.0.0", "codex-acp")?
+        let managed_bin = std.path.join(std.path.join(std.path.join(std.path.join(agents, "codex"), "1.0.0"), "node_modules"), ".bin/codex-acp")
+
+        // Explicit preferences never probe.
+        let env_b = std.sys.EnvMap.from([("PATH", path_dir.clone())])?
+        provide { std.sys.Env.Fixed(move env_b) } {
+            let prof = AgentProfile.for_kind_with_preference(.Codex, .Some(agents.clone()), .PreferManaged)?
+            assert prof.locate_program() == .Some(managed_bin.clone())
+        }
+        assert !(std.sys.Fs.exists(marker)?)
+
+        let env_c = std.sys.EnvMap.from([("PATH", path_dir.clone())])?
+        provide { std.sys.Env.Fixed(move env_c) } {
+            let prof = AgentProfile.for_kind_with_preference(.Codex, .Some(agents.clone()), .PreferSystem)?
+            assert prof.locate_program() == .Some(path_bin.clone())
+        }
+        assert !(std.sys.Fs.exists(marker)?)
+
+        // Auto with both installed probes and lets the newer PATH release win.
+        let env_d = std.sys.EnvMap.from([("PATH", path_dir)])?
+        provide { std.sys.Env.Fixed(move env_d) } {
+            let prof = AgentProfile.for_kind_with_preference(.Codex, .Some(agents), .Auto)?
+            assert prof.locate_program() == .Some(path_bin)
+        }
+        assert std.sys.Fs.exists(marker)?
+    }
+}
+
+test "agent binary preference env parses system managed and falls back to auto" {
+    assert AgentBinaryPreference.parse("system") == .PreferSystem
+    assert AgentBinaryPreference.parse(" SYSTEM ") == .PreferSystem
+    assert AgentBinaryPreference.parse("managed") == .PreferManaged
+    assert AgentBinaryPreference.parse("Managed") == .PreferManaged
+    assert AgentBinaryPreference.parse("auto") == .Auto
+    assert AgentBinaryPreference.parse("") == .Auto
+    assert AgentBinaryPreference.parse("nonsense") == .Auto
+
+    let env_system = std.sys.EnvMap.from([(AGENT_BINARY_PREFERENCE_ENV, "system")])?
+    let pref_system = provide { std.sys.Env.Fixed(move env_system) } {
+        agent_binary_preference_from_env()
+    }
+    assert pref_system == .PreferSystem
+
+    let env_managed = std.sys.EnvMap.from([(AGENT_BINARY_PREFERENCE_ENV, "managed")])?
+    let pref_managed = provide { std.sys.Env.Fixed(move env_managed) } {
+        agent_binary_preference_from_env()
+    }
+    assert pref_managed == .PreferManaged
+
+    let env_other = std.sys.EnvMap.from([("OTHER", "1")])?
+    let pref_other = provide { std.sys.Env.Fixed(move env_other) } {
+        agent_binary_preference_from_env()
+    }
+    assert pref_other == .Auto
+}
+
+test "symlinked version folders are never accepted as managed installs" {
+    provide { std.sys.SystemFs, std.sys.SystemEnv, std.sys.SystemProcess } {
+        let tmp = std.r#test.TempDir.with_prefix("symlink_version")?
+        let root = tmp.path().clone()
+        defer std.r#test.TempDir.close_quiet(move tmp)
+        let agents = std.path.join(root, "agents")
+        let outside = std.path.join(root, "outside")
+        let kind_dir = std.path.join(agents, "codex")
+        std.sys.Fs.make_dir_all(kind_dir)?
+        let outside_bin = std.path.join(std.path.join(std.path.join(outside, "node_modules"), ".bin"), "codex-acp")
+        rf_write_exec(outside_bin, "#!/bin/sh\nexit 0\n")?
+        let link = std.path.join(kind_dir, "2.0.0")
+        rf_ln_s(outside, link)?
+
+        // Fallback directory scan skips the symlinked version folder.
+        assert managed_agent_installed_version(agents, .Codex) is .None
+        assert managed_agent_program(agents, .Codex) is .None
+
+        // Metadata cannot launder a symlinked version folder either.
+        let metadata = "{\"installed_version\":\"2.0.0\",\"available_version\":\"2.0.0\"}"
+        std.sys.Fs.write(std.path.join(kind_dir, "metadata.json"), std.bytes.of_str(metadata))?
+        assert managed_agent_installed_version(agents, .Codex) is .None
+        assert managed_agent_program(agents, .Codex) is .None
+    }
+}
+
+test "pre-release versions sort below their corresponding stable release" {
+    assert compare_versions("1.10.0-beta.1", "1.10.0") < 0
+    assert compare_versions("1.10.0", "1.10.0-beta.1") > 0
+    assert compare_versions("1.10.0-beta.1", "1.10.0-alpha.9") > 0
+    assert compare_versions("1.10.0-beta.2", "1.10.0-beta.10") < 0
+    assert compare_versions("1.10.0-beta.1", "1.10.0-beta.1") == 0
+    assert compare_versions("1.10.0+build.7", "1.10.0") == 0
+    assert compare_versions("1.10.0-beta.1+build", "1.10.0-beta.1") == 0
+    assert compare_versions("1.9.9", "1.10.0-beta.1") < 0
+}

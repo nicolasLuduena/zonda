@@ -3,6 +3,21 @@ namespace zonda.acp
 /// How long npm may take before the install is abandoned (600 seconds, in nanoseconds).
 pub const AGENT_INSTALL_TIMEOUT_NS: u64 = 600_000_000_000
 
+/// Short dedicated timeout for the registry `npm view` lookup so offline registries never stall
+/// user installs or background checks for the full install timeout.
+pub const AGENT_RESOLVE_TIMEOUT_NS: u64 = 15_000_000_000
+
+/// Bounds the registry lookup timeout by both the caller's timeout and the short resolve timeout.
+pub fn effective_resolve_timeout_ns(requested_ns: u64) -> u64 {
+    if requested_ns == 0 {
+        0u64
+    } else if requested_ns < AGENT_RESOLVE_TIMEOUT_NS {
+        requested_ns
+    } else {
+        AGENT_RESOLVE_TIMEOUT_NS
+    }
+}
+
 /// How much of npm's output is kept to explain a failure.
 priv const NPM_OUTPUT_TAIL_BYTES: u64 = 4096
 
@@ -333,13 +348,72 @@ pub fn is_safe_managed_version(v: str) -> bool {
     }
 }
 
+priv fn compare_text(a: str, b: str) -> i64 {
+    let n = if a.len() < b.len() { a.len() } else { b.len() }
+    for i in 0..n {
+        let ab = a.byte(i)
+        let bb = b.byte(i)
+        if ab < bb { return -1i64 }
+        if ab > bb { return 1i64 }
+    }
+    if a.len() < b.len() { return -1i64 }
+    if a.len() > b.len() { return 1i64 }
+    0i64
+}
+
+priv fn parse_prerelease(v: str) -> Option<str> {
+    let end = v.len()
+    for i in 0..v.len() {
+        if v.byte(i) == 43u8 {
+            end = i
+            break
+        }
+    }
+    let no_build = "${v[..end]}"
+    for i in 0..no_build.len() {
+        if no_build.byte(i) == 45u8 {
+            return .Some("${no_build[i + 1..]}")
+        }
+    }
+    .None
+}
+
+priv fn compare_prerelease(a: str, b: str) -> i64 {
+    let ap = parse_prerelease(a)
+    let bp = parse_prerelease(b)
+    match (ap, bp) {
+        (.None, .None) => 0i64,
+        (.None, .Some(_)) => 1i64,
+        (.Some(_), .None) => -1i64,
+        (.Some(pa), .Some(pb)) => {
+            let ai = pa.split(".")
+            let bi = pb.split(".")
+            let n = if ai.len() < bi.len() { ai.len() } else { bi.len() }
+            for i in 0..n {
+                let an = parse_u64_opt(ai[i])
+                let bn = parse_u64_opt(bi[i])
+                let cmp = match (an, bn) {
+                    (.Some(x), .Some(y)) => if x < y { -1i64 } else if x > y { 1i64 } else { 0i64 },
+                    (.Some(_), .None) => -1i64,
+                    (.None, .Some(_)) => 1i64,
+                    (.None, .None) => compare_text(ai[i], bi[i]),
+                }
+                if cmp != 0 { return cmp }
+            }
+            if ai.len() < bi.len() { return -1i64 }
+            if ai.len() > bi.len() { return 1i64 }
+            0i64
+        },
+    }
+}
+
 priv fn compare_versions(a: str, b: str) -> i64 {
     let at = match parse_version_core(a) { .Some(t) => t, .None => (0u64, 0u64, 0u64) }
     let bt = match parse_version_core(b) { .Some(t) => t, .None => (0u64, 0u64, 0u64) }
     if at.0 != bt.0 { return if at.0 < bt.0 { -1i64 } else { 1i64 } }
     if at.1 != bt.1 { return if at.1 < bt.1 { -1i64 } else { 1i64 } }
     if at.2 != bt.2 { return if at.2 < bt.2 { -1i64 } else { 1i64 } }
-    0i64
+    compare_prerelease(a, b)
 }
 
 /// Extracts a semver token from a version command's output (`1.2.3`, `v1.2.3`, `tool 1.2.3`).
@@ -466,14 +540,34 @@ priv fn update_available_version_best_effort(agents_dir: str, kind: AgentProfile
     }
 }
 
+priv fn is_real_release_dir(agents_dir: str, kind: AgentProfileKind, version: str) -> bool needs { std.sys.Fs } {
+    let release_dir = std.path.join(managed_kind_dir(agents_dir, kind), version)
+    let stat_res = try std.sys.Fs.stat(release_dir)
+    match stat_res {
+        .Ok(stat) => stat.kind is .Dir,
+        .Err(_) => false,
+    }
+}
+
 priv fn resolve_managed_bin_for_version(
     agents_dir: str,
     kind: AgentProfileKind,
     package: ManagedAgentPackage,
     version: str,
 ) -> Option<str> needs { std.sys.Fs } {
+    if !is_real_release_dir(agents_dir, kind, version) { return .None }
     let install_root = std.path.join(managed_kind_dir(agents_dir, kind), version)
     resolve_bin_path(install_root, kind, package)
+}
+
+/// Removes older releases and abandoned staging folders, keeping the currently installed
+/// release. Callers must ensure no turn still depends on an older release.
+pub fn cleanup_stale_managed_releases(agents_dir: str, kind: AgentProfileKind) needs { std.sys.Fs } {
+    let .Some(_) = managed_agent_package(kind) else { return () }
+    let .Some(version) = managed_agent_installed_version(agents_dir, kind) else { return () }
+    let kind_dir = managed_kind_dir(agents_dir, kind)
+    let final_dir = std.path.join(kind_dir, version)
+    cleanup_other_releases(kind_dir, final_dir)
 }
 
 /// The installed managed version for `kind`, from its metadata file (falling back to scanning
@@ -482,7 +576,8 @@ pub fn managed_agent_installed_version(agents_dir: str, kind: AgentProfileKind) 
     let .Some(package) = managed_agent_package(kind) else { return .None }
     let meta = read_managed_metadata(agents_dir, kind)
     if meta.installed_version is .Some(v) {
-        if resolve_managed_bin_for_version(agents_dir, kind, package, v) is .Some(_) {
+        if is_real_release_dir(agents_dir, kind, v)
+            && resolve_managed_bin_for_version(agents_dir, kind, package, v) is .Some(_) {
             return .Some(v)
         }
     }
@@ -497,6 +592,7 @@ pub fn managed_agent_installed_version(agents_dir: str, kind: AgentProfileKind) 
         if entry.name.starts_with(".") { continue }
         let version = entry.name.clone()
         if !is_safe_managed_version(version) { continue }
+        if !is_real_release_dir(agents_dir, kind, version) { continue }
         if resolve_managed_bin_for_version(agents_dir, kind, package, version) is .None { continue }
         match best {
             .Some(current) => if compare_versions(version, current) > 0 { best = .Some(version) },
@@ -640,13 +736,6 @@ priv fn cleanup_other_releases(kind_dir: str, final_dir: str) needs { std.sys.Fs
         },
         .Err(_) => (),
     }
-}
-
-/// Moves a finished staging folder to `final_dir`, then drops every other entry of `kind_dir`
-/// (older releases and abandoned staging folders) on a best-effort basis.
-priv fn promote_staging(staging: str, final_dir: str, kind_dir: str) -> () needs { std.sys.Fs } fails { AgentInstallError } {
-    rename_staging_to(staging, final_dir)?
-    cleanup_other_releases(kind_dir, final_dir)
 }
 
 /// Formats a Rust `ExitStatus` the way `std::process::ExitStatus`'s `Display` does.
@@ -971,7 +1060,7 @@ pub fn install_managed_agent(
         .Ok(found) => found,
         .Err(err) => fail err,
     }
-    let latest_res = resolve_latest_version(npm, base_package, timeout_ns)
+    let latest_res = resolve_latest_version(npm, base_package, effective_resolve_timeout_ns(timeout_ns))
     let version = match move latest_res {
         .Ok(version) => version,
         .Err(err) => fail err,
@@ -1042,7 +1131,7 @@ pub fn upgrade_managed_agent(
         .Ok(found) => found,
         .Err(err) => return .Skipped { reason: err.message() },
     }
-    let latest_res = resolve_latest_version(npm, base_package, timeout_ns)
+    let latest_res = resolve_latest_version(npm, base_package, effective_resolve_timeout_ns(timeout_ns))
     let latest = match move latest_res {
         .Ok(version) => version,
         .Err(err) => return .Skipped { reason: err.message() },
@@ -1110,7 +1199,8 @@ pub fn upgrade_managed_agent(
             }
         },
     }
-    cleanup_other_releases(kind_dir, final_dir)
+    // Keep the previous release until an idle update check can clean it up: an active turn may
+    // still be running from the old release while this upgrade promotes the new one.
     .Upgraded {
         previous_version: current_version,
         version: latest,
