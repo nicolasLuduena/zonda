@@ -12,12 +12,14 @@ Always: outputs and layers left, canvas centre, conversation right. That is toda
 
 - **Look:** `.work` tokens in `style.css`, light and dark. Rounded floating panels with gaps on a tinted stage, pill command bar, blue for selection and the main action. Icons only where they are standard (play, close, chevron), each with a label and tooltip; words elsewhere.
 - **Top bar:** project name (switcher), Undo, Redo; the command bar in the centre; Versions, Export.
-- **Command bar:** the palette, always visible, no scrim. `Ctrl+K`, `Ctrl+Shift+P` and `/` focus it. Results open below it, grouped, and end with "ask your agent" for the typed text. With a layer or clip selected it shows its name as a token and lists its commands first. Scopes such as Versions, Projects and Messages are the same menu, filtered. At its right end: the agent in use and its state.
-- **Left:** tabs Project and Media. Project: Outputs (thumbnail, name, kind), then Layers. Media: everything imported, as pictures; pointing at one shows it on the page, pressing or dragging adds it; import, relink and copy into project live here. Collapsible with `Ctrl+B`, and by itself when the window is narrow (#236).
-- **Right:** tabs Chat, Edit, Caption, and Transcript for video only. Selecting a layer or clip shows Edit; letting go returns to the tab before. With nothing selected, Edit holds the output's sizes (the platform presets). There is no Brand section: brand kits are dropped (#214).
-- **Skills:** a button in the message box opens them above it. Pressing a skill puts it in the message; each has a switch, for this project or for all. The command bar lists them too.
+- **Command bar:** the palette, always visible, no scrim. `Ctrl+K`, `Ctrl+Shift+P` and `/` focus it. Results open below it, grouped, and end with "ask your agent" for the typed text. With a layer or clip selected it shows its name as a token and lists its commands first. Scopes such as Versions, Projects and Messages are the same menu, filtered.
+- **Left:** tabs Project, Media and Brand. Project: Outputs (thumbnail, name, kind), then Layers. Media: everything imported, as pictures; pointing at one shows it on the page, pressing or dragging adds it; import, relink and copy into project live here. Collapsible with `Ctrl+B`, and by itself when the window is narrow (#236).
+- **Right:** tabs Chat, Edit, Caption, and Transcript for video only. Selecting a layer or clip shows Edit; letting go returns to the tab before. With nothing selected, Edit holds the output's sizes (the platform presets). In Edit, colors and fonts come from the brand kit in use.
+- **Brand:** the kits as rows of swatches, then the colors, fonts, logo and voice of the one in use. Pointing at a kit shows the whole project in it, pressing applies it as one undoable step. With a layer selected, a color or font is used on it; Edit changes it everywhere it is used. The logo is added like media. New copies the kit in use, or starts a request to the AI. Colors, fonts, logo and voice are ordinary project variables, so they work now; the list of kits and New come with #214.
+- **Message box:** at its bottom, the AI in use (press to switch or connect another), Skills, Send.
+- **Skills:** a button in the message box opens them above it. Pressing a skill puts it in the message, where it takes the button's place until removed; each has a switch, for this project or for all. The command bar lists them too.
 - **Below the canvas:** pages, or transport and timeline.
-- **Words:** Output for Deliverable, Carousel/Poster/Reel for Static/Timed, Versions for History, Edit for Inspector, Caption for Copy Doc, Media for Smart Media. Only the shown text changes; code, keys and `GLOSSARY.md` terms stay.
+- **Words:** Output for Deliverable, Carousel/Poster/Reel for Static/Timed, Versions for History, Edit for Inspector, Caption for Copy Doc, Media for Smart Media, "AI" or its own name for the agent. Only the shown text changes; code, keys and `GLOSSARY.md` terms stay.
 
 ## Pointing previews, pressing keeps
 
@@ -28,9 +30,21 @@ Contract (built in P1):
 - Daemon: `POST /v1/projects/preview` with `project_dir`, `revision`, and one of `transaction` or `snapshot_id`. It answers with the resulting project JSON. It never writes, never changes the revision or undo history, and sends no event.
 - UI: `Ask.Preview { label, change }` and `Ask.EndPreview`. The shell keeps `desk.preview: Option<Preview { label, mirror }>`; pictures read `desk.shown()` (preview, else mirror). Everything that edits reads `desk.mirror`. A late answer for a preview that has ended is dropped. A real edit, project change or disconnect ends the preview.
 
-## Agents
+## Connecting an AI
 
-One button takes an agent from any state to ready: Connect installs it and goes on to sign-in. No terminal unless the agent leaves no other way. Zonda picks an agent that is ready by itself. A request sent before one is ready is kept and sent when it is.
+The person picks which AI they use. Everything after that follows by itself, in one place; the only thing left to them is signing in.
+
+- **Names people know:** Claude (runs Claude Code), ChatGPT (Codex), Gemini (Gemini CLI), OpenCode. Under each, the account it uses. No "not installed", no agent list with states, no status dot in the top bar, no popover.
+- **One block, `Connect`,** full size on first run, compact in the chat between the conversation and the message box. It is never a dialog and never blocks the editor.
+- **Picking:** "Which AI do you use?", four large buttons, those found on this computer first and marked so.
+- **Connecting:** the same block becomes three lines: get it ready, sign in, connected. A line that isn't needed isn't shown. Each starts the next, and the browser opens by itself. "Open the page again" and Cancel are the only buttons. If the agent wants a code or an API key instead of a browser, its field appears in the sign-in line.
+- **Done:** the block goes away. First run continues to "What are you making?"; in the chat, waiting messages are sent in order and the message box gets the focus.
+- **It fails:** one plain sentence on the line that failed, "Try again" and "Choose another". The raw output sits behind "Details".
+- **Already signed in on this computer:** skip all of it. First run opens on "What are you making?" with "Using Claude" and Change.
+- **Asking first is fine:** the request appears in the conversation as sent, says it waits, can be removed, and runs once connected. Typed text is never lost.
+- **Signed out later:** the block says "Claude signed out" with Sign in and "Use another AI". The conversation stays.
+- **Switching:** the button in the message box. The AI in use keeps working until the new one is connected.
+- Skip is always there; everything except asking works without an AI.
 
 Contract (built in A1):
 
