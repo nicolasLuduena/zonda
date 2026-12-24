@@ -32,8 +32,6 @@ switcher-open-failed = No se pudo abrir el proyecto: { $reason }
 switcher-create-failed = No se pudo crear el proyecto: { $reason }
 
 # Escenario de espacio de trabajo (shell U1)
-stage-empty-title = Empieza un proyecto
-stage-empty-subtitle = Ponle nombre a un proyecto nuevo o abre una carpeta existente.
 stage-project-path-label = RUTA DEL ESPACIO
 stage-mirror-heading = ESPEJO DE SOLO LECTURA
 stage-deliverables-count = { $count ->
@@ -351,32 +349,8 @@ deliverables-err-unchanged-name = El entregable { $id } ya tiene ese nombre.
 deliverables-err-protocol = No se pudo construir una transacción de protocolo válida: { $reason }
 
 # Panel de Chat ACP del Estudio (U5a)
-chat-agent-claude-code = Claude Code
-chat-agent-gemini-cli = Gemini CLI
-chat-agent-codex = Codex
-chat-agent-opencode = OpenCode
 chat-agent-mock = Agente simulado
 chat-agent-label = Agente
-chat-agent-status-checking = Conectando…
-chat-agent-status-ready = Listo
-chat-agent-status-not-installed = No instalado
-chat-agent-status-failed = Sin respuesta
-chat-agent-status-not-installed-help = Zonda no encontró { $program }, necesario para usar { $agent }.
-chat-agent-status-failed-help = { $agent } no se inició. { $reason }
-chat-agent-status-timeout = La comprobación tardó demasiado.
-chat-agent-recheck = Comprobar de nuevo
-chat-agent-recheck-tooltip = Intentar conectar con este agente otra vez
-chat-agent-status-installable-help = Zonda necesita { $package } para hablar con { $agent }. Instalar lo descarga desde npm en la carpeta propia de Zonda.
-chat-agent-status-installing = Instalando…
-chat-agent-status-installing-help = Descargando desde npm. Puede tardar unos minutos.
-chat-agent-status-npm-missing = Requiere Node.js
-chat-agent-status-npm-missing-help = Zonda instala { $agent } con npm, que viene con Node.js. Instala Node.js y vuelve a intentarlo.
-chat-agent-status-install-failed = Instalación fallida
-chat-agent-status-install-failed-help = No se pudo instalar { $agent }. { $reason }
-chat-agent-install-timeout = La instalación tardó demasiado.
-chat-agent-install = Instalar
-chat-agent-install-tooltip = Descargar este agente en la carpeta de Zonda
-chat-active-agent-badge = Agente: { $agent }
 chat-skills-label = Habilidades
 chat-threads-heading = HILOS
 chat-new-thread = + Nuevo hilo
@@ -987,9 +961,7 @@ inpaint-mask-err-prompt-too-long = La instrucción supera la longitud máxima pe
 inpaint-mask-err-invalid-request = La solicitud de máscara no cumple los límites de validación.
 
 # Signing in to an agent (redesign A1)
-chat-agent-status-signed-out = Sin sesión
-chat-agent-status-signed-out-help = { $agent } está instalado, pero no hay ninguna sesión iniciada.
-chat-turn-signed-out = El agente no tiene una sesión iniciada. Inicia sesión y vuelve a enviar esto.
+chat-turn-signed-out = Sin respuesta: nadie había iniciado sesión.
 
 # Workbench window: top bar, side panes and command bar (redesign F1)
 left-tab-project = Proyecto
@@ -1053,7 +1025,7 @@ ai-connected = Conectada
 ai-on-this-computer = En este equipo
 ai-menu-heading = Quién responde
 ai-menu-tooltip = Elige qué IA responde
-ai-menu-none = Conectar una IA
+ai-menu-none = Conectar IA
 connect-pick-title = ¿Qué IA usas?
 connect-pick-title-waiting = ¿Qué IA debe hacerlo?
 connect-pick-about = Zonda funciona con la cuenta que ya tienes.

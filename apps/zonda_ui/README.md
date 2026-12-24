@@ -74,6 +74,12 @@ Good to know:
 - `View.text` breaks words over lines where there is little room. Use `line` (ends in "…") or `unbroken` for labels, and `pane_widths` for the room there is.
 - A new package dependency goes into `package.blood`, the one file that two panel tickets may both have to change.
 
+### Which AI answers
+
+One AI answers for the whole window. `panels/connect` finds, connects and changes it, and everybody reads it in `desk.ai`. The panels tell each other about it with `out.ask(.Ai(wish))` and `.Ai(wish)` in `hear`; `Wish` says who sends what. What a person asks for while nobody can answer waits in `panels/chat/waiting.blood`, by project, and goes out as soon as somebody can. A call about an agent can take minutes: call it off with `out.ask(.CancelCall { tag })`, which also ends it at the daemon.
+
+A program that runs without a window looks for agents only with `--check-agents`. To see these states, use fake agents only, as `walk_tests.blood` does (`Lab.open_alone`): the real ones belong to somebody's account.
+
 ### Where each panel is
 
 | Folder | Where |
@@ -84,6 +90,7 @@ Good to know:
 | `presets` | right, Edit, while nothing is picked |
 | `inspector` | right, Edit |
 | `chat` | right, Chat: `view`, `view_composer` at the foot, `view_banner` below the tabs; `waits_for_answer` marks the tab |
+| `connect` | `view_block`, between the conversation and the message box; `view_menu`, behind the AI's button (`btn-composer-ai`); `view_start`, the whole window while no project is open |
 | `skills` | over the message box (`skills-popover`), from the button `btn-composer-skills` |
 | `copy_docs` | right, Caption; `view_drafts` when no project is open |
 | `transcript` | right, Transcript, only for what runs in time |

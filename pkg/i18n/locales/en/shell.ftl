@@ -32,8 +32,6 @@ switcher-open-failed = Could not open project: { $reason }
 switcher-create-failed = Could not create project: { $reason }
 
 # Workspace stage (U1 shell readiness)
-stage-empty-title = Start a project
-stage-empty-subtitle = Name a new project, or open an existing folder.
 stage-project-path-label = WORKSPACE PATH
 stage-mirror-heading = READ-ONLY MIRROR
 stage-deliverables-count = { $count ->
@@ -351,32 +349,8 @@ deliverables-err-unchanged-name = Deliverable { $id } already has that name.
 deliverables-err-protocol = Could not construct valid protocol transaction: { $reason }
 
 # Studio ACP Chat Pane (U5a)
-chat-agent-claude-code = Claude Code
-chat-agent-gemini-cli = Gemini CLI
-chat-agent-codex = Codex
-chat-agent-opencode = OpenCode
 chat-agent-mock = Mock Agent
 chat-agent-label = Agent
-chat-agent-status-checking = Connecting…
-chat-agent-status-ready = Ready
-chat-agent-status-not-installed = Not installed
-chat-agent-status-failed = Not responding
-chat-agent-status-not-installed-help = Zonda could not find { $program }, which it needs to run { $agent }.
-chat-agent-status-failed-help = { $agent } did not start. { $reason }
-chat-agent-status-timeout = The check took too long.
-chat-agent-recheck = Check again
-chat-agent-recheck-tooltip = Try to reach this agent again
-chat-agent-status-installable-help = Zonda needs { $package } to talk to { $agent }. Install downloads it from npm into Zonda's own folder.
-chat-agent-status-installing = Installing…
-chat-agent-status-installing-help = Downloading from npm. This can take a few minutes.
-chat-agent-status-npm-missing = Needs Node.js
-chat-agent-status-npm-missing-help = Zonda installs { $agent } with npm, which comes with Node.js. Install Node.js, then try again.
-chat-agent-status-install-failed = Install failed
-chat-agent-status-install-failed-help = { $agent } could not be installed. { $reason }
-chat-agent-install-timeout = The install took too long.
-chat-agent-install = Install
-chat-agent-install-tooltip = Download this agent into Zonda's folder
-chat-active-agent-badge = Agent: { $agent }
 chat-skills-label = Skills
 chat-threads-heading = THREADS
 chat-new-thread = + New Thread
@@ -987,9 +961,7 @@ inpaint-mask-err-prompt-too-long = Prompt exceeds the maximum allowed byte lengt
 inpaint-mask-err-invalid-request = Mask edit request failed validation bounds.
 
 # Signing in to an agent (redesign A1)
-chat-agent-status-signed-out = Signed out
-chat-agent-status-signed-out-help = { $agent } is installed, but nobody is signed in to it.
-chat-turn-signed-out = The agent is signed out. Sign in to it, then send this again.
+chat-turn-signed-out = Not answered: nobody was signed in.
 
 # Workbench window: top bar, side panes and command bar (redesign F1)
 left-tab-project = Project
