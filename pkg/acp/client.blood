@@ -62,6 +62,8 @@ pub linear struct AcpSession {
     priv initialize: InitializeResult
     priv session_id: str
     priv was_reopened: bool
+    /// When answers to the agent's own requests must have gone out, whatever time they usually get.
+    priv reply_by: u64
     priv limits: AcpLimits
     priv next_id: u64
     priv closed: bool
@@ -211,6 +213,7 @@ priv fn AcpSession.spawn_with_context_options(
         },
         session_id: "",
         was_reopened: false,
+        reply_by: u64.MAX,
         limits: profile.limits,
         next_id: 1,
         closed: false,
@@ -380,6 +383,8 @@ priv fn AcpSession.reopen(mut s: AcpSession, saved: str, new_params: str) needs 
         fail AcpError.MessageTooLarge { actual: msg.len(), max: s.limits.max_outbound_rpc_bytes }
     }
     let deadline = sat_add_u64(std.sys.Clock.now(), REOPEN_TIMEOUT_NS)
+    s.reply_by = deadline
+    defer { s.reply_by = u64.MAX }
     s.write_raw_line_within(msg, deadline)?
 
     let messages: u64 = 0
@@ -403,10 +408,28 @@ priv fn AcpSession.reopen(mut s: AcpSession, saved: str, new_params: str) needs 
         s.session_id = saved.clone()
         s.was_reopened = true
         // An agent may also have told its settings during the replay, and leave them out here.
-        let config = SessionConfigState.parse_from_session_new(result)
-        if !config.options.is_empty() { s.session_config = config }
+        s.take_config(result)
         return
     }
+}
+
+/// Takes in the settings an answer of the agent has. `configOptions` are all there are; `models`
+/// and `modes` leave the others as they were.
+priv fn AcpSession.take_config(mut s: AcpSession, result: std.json.Value) {
+    if result.get_view("configOptions") is .Some(cfg_opts) {
+        s.session_config = SessionConfigState {
+            options: SessionConfigState.parse_config_options_array(cfg_opts),
+        }
+    } else if result.get_view("models").is_some() || result.get_view("modes").is_some() {
+        let parsed = SessionConfigState.parse_from_session_new(result)
+        merge_config_state(mut s.session_config, move parsed)
+    }
+}
+
+/// Until when an answer to a request of the agent may take to go out.
+priv fn AcpSession.reply_deadline(s: AcpSession) -> u64 needs { std.sys.Clock } {
+    let usual = sat_add_u64(std.sys.Clock.now(), HANDSHAKE_TIMEOUT_NS)
+    if s.reply_by < usual { s.reply_by } else { usual }
 }
 
 pub fn AcpSession.session_id(s: AcpSession) -> str { s.session_id.clone() }
@@ -481,14 +504,7 @@ pub fn AcpSession.set_config_option(
         }
     }
 
-    if result.get_view("configOptions") is .Some(cfg_opts) {
-        s.session_config = SessionConfigState {
-            options: SessionConfigState.parse_config_options_array(cfg_opts),
-        }
-    } else if result.get_view("models").is_some() || result.get_view("modes").is_some() {
-        let parsed = SessionConfigState.parse_from_session_new(result)
-        merge_config_state(mut s.session_config, move parsed)
-    }
+    s.take_config(result)
     apply_selected_value(mut s.session_config, config_id, value)
     s.session_config.clone()
 }
@@ -1138,7 +1154,7 @@ priv fn AcpSession.handle_incoming_json(
             let err_msg = std.json.encode("unsupported client method `$method`")
             let reply = "{\"jsonrpc\":\"2.0\",\"id\":$id_json,\"error\":{\"code\":-32601,\"message\":$err_msg}}"
             let replied = try {
-                s.write_raw_line_within(reply, sat_add_u64(std.sys.Clock.now(), HANDSHAKE_TIMEOUT_NS))?
+                s.write_raw_line_within(reply, s.reply_deadline())?
                 true
             } catch {
                 err => {
@@ -1263,7 +1279,7 @@ priv fn AcpSession.write_permission_result(
 ) needs { std.sys.Process, std.sys.Clock } fails { AcpError } {
     let result_json = decision.to_rpc_result()
     let reply = "{\"jsonrpc\":\"2.0\",\"id\":$rpc_id_json,\"result\":$result_json}"
-    s.write_raw_line_within(reply, sat_add_u64(std.sys.Clock.now(), HANDSHAKE_TIMEOUT_NS))?
+    s.write_raw_line_within(reply, s.reply_deadline())?
 }
 
 priv fn AcpSession.decline_pending_permissions(mut s: AcpSession) needs { std.sys.Process, std.sys.Clock } {

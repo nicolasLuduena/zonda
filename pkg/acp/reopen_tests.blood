@@ -100,6 +100,41 @@ test "a stream that never pauses is cut off when the time is up" {
     }
 }
 
+test "an agent that asks for something and does not read the answer gets no more time" {
+    provide { std.sys.SystemProcess, std.sys.SystemFs, std.sys.Clock.Live, std.sys.SystemEnv } {
+        let tmp = std.r#test.TempDir.with_prefix("zonda-replay")?
+        defer tmp.close_quiet()
+        for method in ["fs/read_text_file", "session/request_permission"] {
+            // The answer has the id in it, which is more than a pipe holds.
+            std.sys.write_text(tmp.join("asks")?, "{\"jsonrpc\":\"2.0\",\"id\":\"${"x".repeat(150 * 1024)}\",\"method\":\"${method}\",\"params\":{}}\n")?
+            provide { HurriedClock } {
+                let began = std.sys.Clock.now()
+                // Asks after 8 of the 10 seconds.
+                let session = AcpSession.spawn_reopening(replaying(tmp.path(), "sleep 1.6; cat asks; exec sleep 30"), tmp.path(), [], .None, "old")?
+                defer session.close()
+                assert !session.was_reopened() && session.session_id() == "new"
+                assert std.sys.Clock.now() - began < REOPEN_TIMEOUT_NS + 5_000_000_000
+            }
+        }
+    }
+}
+
+test "settings that the answer leaves out stay as the replay had them" {
+    provide { std.sys.SystemProcess, std.sys.SystemFs, std.sys.Clock.Live, std.sys.SystemEnv } {
+        let tmp = std.r#test.TempDir.with_prefix("zonda-replay")?
+        defer tmp.close_quiet()
+        let model = "{\"id\":\"model\",\"name\":\"Model\",\"category\":\"model\",\"type\":\"select\",\"currentValue\":\"b\",\"options\":[{\"value\":\"a\",\"name\":\"A\"},{\"value\":\"b\",\"name\":\"B\"}]}"
+        let told = "{\"jsonrpc\":\"2.0\",\"method\":\"session/update\",\"params\":{\"sessionId\":\"old\",\"update\":{\"sessionUpdate\":\"config_option_update\",\"configOptions\":[${model}]}}}"
+        let modes = "{\"currentModeId\":\"plan\",\"availableModes\":[{\"id\":\"ask\",\"name\":\"Ask\"},{\"id\":\"plan\",\"name\":\"Plan\"}]}"
+        std.sys.write_text(tmp.join("lines")?, "${told}\n{\"jsonrpc\":\"2.0\",\"id\":2,\"result\":{\"modes\":${modes}}}\n")?
+        let session = AcpSession.spawn_reopening(replaying(tmp.path(), "cat lines"), tmp.path(), [], .None, "old")?
+        defer session.close()
+        assert session.was_reopened()
+        assert session.session_config().model_option() is .Some(option) && option.current_value == "b"
+        assert session.session_config().mode_option() is .Some(option) && option.current_value == "plan"
+    }
+}
+
 test "only a plain name is given to an agent as a saved session" {
     for id in ["mock-session-1", "ses_2f1b", "3f1c0a52-7c1e-4a57-9a59-5b8f0f0d5b1e", "a.b:c"] { assert is_safe_session_id(id) }
     for id in ["", "-p", "--resume", "../other", "a/b", "a\\b", "a..b", ".hidden", "a b", "a\nb", "a\u{0}", "sesión", "x".repeat(129)] { assert !is_safe_session_id(id) }
