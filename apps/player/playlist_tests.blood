@@ -1,0 +1,44 @@
+/// A playlist, or a named pipe, that took the place of an imported file (#203).
+namespace player
+
+test "a playlist or a named pipe plays no picture and no sound, and no file that it names is opened" {
+    provide { Media, media_open.Watch, std.sys.FsSys, std.sys.SystemFs, std.sys.SystemEnv, std.sys.Clock.Live } {
+        let td = std.r#test.TempDir.with_prefix("player_playlist")?
+        defer std.r#test.TempDir.close_quiet(move td)
+        let lists = media_open.playlists(std.sys.Fs.resolve(td.path())?, zonda.doc.canonicalize_existing(fixture("p5_av_sample.mp4")?)?)?
+        defer { Media.mix_close(); Media.decode_close(); Media.sound_close() }
+        let part = Vec.filled(4096, 0.0f32)
+        // Who opens a pipe to read waits for a writer, and there is none.
+        let pipe = td.join("pipe.mp4")?
+        assert media_open.Watch.mkfifo(std.bytes.of_str(pipe).view_of()) == 0
+        let paths = lists.paths.clone()
+        paths.push(pipe)
+        for path in paths {
+            let watch = lists.watch()
+
+            // The picture: 2 says that the file has none, or doesn't open.
+            Media.film_lane_start(0, path, 0, ms(500).value)
+            Media.lane_wait(0, PATIENCE_NS)
+            let at: i64 = 0
+            assert Media.lane_next(0, mut at) == 2
+
+            // The sound of a timeline of half a second.
+            let length = ms(500).value / SAMPLE
+            Media.mix_plan(ms(500).value)
+            Media.mix_add(path, 0, length, 0, length, 1, 1, 1.0f32)
+            Media.mix_cue(1, 0)
+            while Media.sound_ready(1) == 0 { std.sys.Clock.sleep(std.time.millis(1)) }
+            let heard: i64 = 0
+            while heard < length {
+                let n = Media.sound_take(mut part.items.slice_mut(0, 4096))
+                if n == 0 { std.sys.Clock.sleep(std.time.nanos(200_000)); continue }
+                for i in 0..n * 2 { assert part[i] == 0.0f32 }
+                heard += n.to_i64()
+            }
+            // What is left in the ring would leave the next file no room.
+            Media.mix_close()
+            Media.sound_close()
+            assert !media_open.opened(watch)
+        }
+    }
+}

@@ -78,6 +78,7 @@ C and shaders:
 | A C struct parameter `x: S` is passed as `const S*` | `move x: S` passes by value |
 | Blood can't embed a file | `tools/embed-wgsl` / `tools/embed-text` writes a string + test catching stale copies |
 | Off-screen mode hides window-only bugs | Take a private-screen screenshot too |
+| `avformat_open_input` follows a playlist renamed to `.mp4` to other files | `media_open` from `apps/media_open/media_open.h`; a test refuses the other |
 
 Packages:
 

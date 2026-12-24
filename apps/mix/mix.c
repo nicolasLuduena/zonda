@@ -24,6 +24,8 @@
 #include <libavutil/samplefmt.h>
 #include <libswresample/swresample.h>
 
+#include "../media_open/media_open.h"
+
 enum MixStatus {
     MIX_OK = 0,
     MIX_ERR_OPEN_FAILED = 1,
@@ -304,16 +306,8 @@ int32_t mix_probe_audio(
     }
 
     AVFormatContext *ictx = NULL;
-    int av_rc = avformat_open_input(&ictx, path, NULL, NULL);
-    if (av_rc < 0 || !ictx) {
-        format_av_err(av_rc, (char *)err_buf, err_cap);
-        free(path);
-        return MIX_ERR_OPEN_FAILED;
-    }
-    av_rc = avformat_find_stream_info(ictx, NULL);
+    int av_rc = media_open(&ictx, path, (char *)err_buf, err_cap);
     if (av_rc < 0) {
-        format_av_err(av_rc, (char *)err_buf, err_cap);
-        avformat_close_input(&ictx);
         free(path);
         return MIX_ERR_OPEN_FAILED;
     }
@@ -1100,15 +1094,8 @@ static int open_audio_input_and_decoder(
     size_t err_cap
 ) {
     AVFormatContext *ictx = NULL;
-    int av_rc = avformat_open_input(&ictx, path, NULL, NULL);
-    if (av_rc < 0 || !ictx) {
-        format_av_err(av_rc, err_buf, err_cap);
-        return MIX_ERR_OPEN_FAILED;
-    }
-    av_rc = avformat_find_stream_info(ictx, NULL);
+    int av_rc = media_open(&ictx, path, err_buf, err_cap);
     if (av_rc < 0) {
-        format_av_err(av_rc, err_buf, err_cap);
-        avformat_close_input(&ictx);
         return MIX_ERR_OPEN_FAILED;
     }
     int aidx = av_find_best_stream(ictx, AVMEDIA_TYPE_AUDIO, -1, -1, NULL, 0);

@@ -32,6 +32,8 @@
 #include <libavutil/samplefmt.h>
 #include <libswresample/swresample.h>
 
+#include "../media_open/media_open.h"
+
 // Status codes returned to Blood.
 enum M2Status {
     M2_OK = 0,
@@ -1066,7 +1068,7 @@ int32_t m2_list_dir_bounded(
     return M2_OK;
 }
 
-// Test / diagnostic POSIX helpers: lstat info, mkfifo, symlink, chmod, set_len.
+// Test / diagnostic POSIX helpers: lstat info, symlink, chmod, set_len.
 // out_info[0]=dev, [1]=ino, [2]=nlink, [3]=size, [4]=mtime_sec, [5]=mtime_nsec, [6]=is_symlink, [7]=is_file
 int32_t m2_lstat_info(
     const uint8_t *path_ptr, size_t path_len,
@@ -1090,14 +1092,6 @@ int32_t m2_lstat_info(
     out_info[6] = S_ISLNK(st.st_mode) ? 1 : 0;
     out_info[7] = S_ISREG(st.st_mode) ? 1 : 0;
     return 0;
-}
-
-int32_t m2_mkfifo(const uint8_t *path_ptr, size_t path_len) {
-    char *path = dup_slice(path_ptr, path_len);
-    if (!path) return -1;
-    int rc = mkfifo(path, 0600);
-    free(path);
-    return rc;
 }
 
 int32_t m2_symlink(
@@ -1213,16 +1207,8 @@ int32_t m2_probe_video(
     }
 
     AVFormatContext *ictx = NULL;
-    int av_rc = avformat_open_input(&ictx, path, NULL, NULL);
-    if (av_rc < 0 || !ictx) {
-        format_av_err(av_rc, (char *)err_buf, err_cap);
-        free(path);
-        return M2_ERR_OPEN_FAILED;
-    }
-    av_rc = avformat_find_stream_info(ictx, NULL);
+    int av_rc = media_open(&ictx, path, (char *)err_buf, err_cap);
     if (av_rc < 0) {
-        format_av_err(av_rc, (char *)err_buf, err_cap);
-        avformat_close_input(&ictx);
         free(path);
         return M2_ERR_OPEN_FAILED;
     }
@@ -1425,16 +1411,8 @@ int32_t m2_probe_audio(
     }
 
     AVFormatContext *ictx = NULL;
-    int av_rc = avformat_open_input(&ictx, path, NULL, NULL);
-    if (av_rc < 0 || !ictx) {
-        format_av_err(av_rc, (char *)err_buf, err_cap);
-        free(path);
-        return M2_ERR_OPEN_FAILED;
-    }
-    av_rc = avformat_find_stream_info(ictx, NULL);
+    int av_rc = media_open(&ictx, path, (char *)err_buf, err_cap);
     if (av_rc < 0) {
-        format_av_err(av_rc, (char *)err_buf, err_cap);
-        avformat_close_input(&ictx);
         free(path);
         return M2_ERR_OPEN_FAILED;
     }
@@ -1845,18 +1823,8 @@ int32_t m2_extract_audio_wav(
     }
 
     AVFormatContext *ictx = NULL;
-    int av_rc = avformat_open_input(&ictx, src_path, NULL, NULL);
-    if (av_rc < 0 || !ictx) {
-        format_av_err(av_rc, (char *)err_buf, err_cap);
-        free(parent_dir);
-        free(src_path);
-        free(dst_path);
-        return M2_ERR_OPEN_FAILED;
-    }
-    av_rc = avformat_find_stream_info(ictx, NULL);
+    int av_rc = media_open(&ictx, src_path, (char *)err_buf, err_cap);
     if (av_rc < 0) {
-        format_av_err(av_rc, (char *)err_buf, err_cap);
-        avformat_close_input(&ictx);
         free(parent_dir);
         free(src_path);
         free(dst_path);
