@@ -1,0 +1,91 @@
+name: CI
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+
+permissions:
+  contents: read
+
+# A new push to a pull request stops the run for the push before it.
+concurrency:
+  group: ci-${{ github.ref }}
+  cancel-in-progress: ${{ github.event_name == 'pull_request' }}
+
+jobs:
+  pure:
+    name: Pure packages
+    runs-on: ubuntu-26.04
+    timeout-minutes: 45
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - uses: ./.github/actions/setup
+      - name: Check
+        working-directory: pkg
+        run: ../tools/blood check
+      - name: Lint
+        working-directory: pkg
+        run: |
+          mapfile -t OURS < <(git ls-files '*/package.blood' | cut -d/ -f1 | grep -vx vendor | sort -u)
+          ../tools/blood lint "${OURS[@]}"
+      - name: Build the mock agent that the tests start
+        run: tools/blood build mock_acp.main -o out/zonda-mock-acp
+      - name: Test
+        working-directory: pkg
+        run: ../tools/blood test --slowest 10
+
+  apps:
+    name: Apps (${{ matrix.name }})
+    runs-on: ubuntu-26.04
+    timeout-minutes: 60
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - name: media
+            packages: apps/render apps/text apps/media_import apps/mix apps/export apps/frames apps/player
+          - name: daemon and CLI
+            packages: apps/zondad apps/zonda_cli apps/mock_acp
+          - name: UI
+            packages: apps/zonda_ui
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - uses: ./.github/actions/setup
+      - name: Build the daemon and the mock agent that the tests start
+        run: |
+          tools/blood build zondad.main -o out/zondad
+          tools/blood build mock_acp.main -o out/zonda-mock-acp
+      - name: Test
+        env:
+          PACKAGES: ${{ matrix.packages }}
+        run: |
+          export ZONDA_DAEMON_BIN=$PWD/out/zondad ZONDA_MOCK_ACP_BIN=$PWD/out/zonda-mock-acp
+          read -ra TARGETS <<< "$PACKAGES"
+          tools/blood test --slowest 10 --show-output "${TARGETS[@]}"
+
+  programs:
+    name: Programs, soak check and tools
+    runs-on: ubuntu-26.04
+    timeout-minutes: 45
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - uses: ./.github/actions/setup
+      - name: Test the tools
+        run: |
+          ls -ld "/run/user/$(id -u)" || true
+          tools/test-tools
+      - name: Build zondad
+        run: tools/blood build zondad.main -o out/zondad
+      - name: Build zonda_cli
+        run: tools/blood build zonda_cli.main -o out/zonda_cli
+      - name: Build zonda_ui
+        run: tools/blood build zonda_ui.main -o out/zonda_ui
+      - name: Soak check
+        run: harness/soak/run check out/zondad
