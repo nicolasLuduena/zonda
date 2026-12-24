@@ -135,10 +135,11 @@ test "an agent that never answers holds the picker up for twelve seconds and no 
             b.rest()
             assert b.has("connect-big") == is_over
         }
-        // One that answers after that is not taken from under the person's hands.
+        // An answer that was on its way by then is not taken from under the person's hands.
         b.answer(STATUS, "claude-code", "ready")
         assert b.has("connect-big") && !b.s.app.desk.ai.is_ready
         b.press("connect-ai-claude-code")?
+        b.answer(STATUS, "claude-code", "ready")
         assert b.s.app.desk.ai.is_ready
     }
 }
@@ -162,17 +163,20 @@ test "from an AI that is not here to a connected one, each step starts the next"
     assert b.s.get("chat-composer-input")?.focused
 }
 
-test "the AIs that are on this computer come first, and are marked" {
-    let b = Bench.open(true)?
-    b.answer(STATUS, "opencode", "ready")
-    b.answer(STATUS, "gemini-cli", "not_installed")
-    b.answer(STATUS, "codex", "signed_out")
-    b.answer(STATUS, "claude-code", "not_installed")
-    let tops: Vec<f64> = []
-    for ai in ["codex", "opencode", "claude-code", "gemini-cli"] { tops.push(b.s.get("connect-ai-$ai")?.rect[1]) }
-    assert tops[0] < tops[1] && tops[1] < tops[2] && tops[2] < tops[3]
-    for (ai, marked) in [("codex", true), ("opencode", true), ("claude-code", false), ("gemini-cli", false)] {
-        assert (b.s.get("connect-ai-$ai")?.description ?? "").contains("On this computer") == marked
+test "the AIs that are on this computer come first, and are marked, whichever answers last" {
+    for last in ["claude-code", "codex", "gemini-cli", "opencode"] {
+        let b = Bench.open(true)?
+        let tell = [("opencode", "ready"), ("gemini-cli", "not_installed"), ("codex", "signed_out"), ("claude-code", "not_installed")]
+        for (ai, state) in tell { if ai != last { b.answer(STATUS, ai, state) } }
+        assert !b.has("connect-block") && b.s.app.desk.ai.is_looking
+        for (ai, state) in tell { if ai == last { b.answer(STATUS, ai, state) } }
+        assert !b.s.app.desk.ai.is_ready
+        let tops: Vec<f64> = []
+        for ai in ["codex", "opencode", "claude-code", "gemini-cli"] { tops.push(b.s.get("connect-ai-$ai")?.rect[1]) }
+        assert tops[0] < tops[1] && tops[1] < tops[2] && tops[2] < tops[3]
+        for (ai, marked) in [("codex", true), ("opencode", true), ("claude-code", false), ("gemini-cli", false)] {
+            assert (b.s.get("connect-ai-$ai")?.description ?? "").contains("On this computer") == marked
+        }
     }
 }
 
@@ -185,13 +189,85 @@ test "OpenCode needs nobody to sign in" {
     assert b.s.app.desk.ai == AiNow { who: .OpenCode, is_ready: true }
 }
 
-test "an AI that is found late is marked where it stands, so that nothing moves under the pointer" {
-    let b = Bench.open(true)?
-    for ai in ["claude-code", "codex", "gemini-cli"] { b.answer(STATUS, ai, "not_installed") }
-    let before = b.s.get("connect-ai-opencode")?.rect[1]
-    b.answer(STATUS, "opencode", "ready")
-    let late = b.s.get("connect-ai-opencode")?
-    assert late.rect[1] == before && (late.description ?? "").contains("On this computer")
+/// The window's clock, seen by the connect panel.
+priv fn Bench.at(mut b: Bench, now_ns: u64) needs { std.sys.Fs } {
+    b.s.app.out.speak_for(.Connect)
+    let _ = b.s.app.panels.connect.tend(now_ns, b.s.app.desk, mut b.s.app.out)
+    b.rest()
+}
+
+test "looks that hang are ended after twelve seconds, also when an AI is in use by then" {
+    provide { std.sys.SystemFs } {
+        for claude in ["ready", "not_installed"] {
+            let b = Bench.open(true)?
+            b.answer(STATUS, "claude-code", claude)
+            b.answer(STATUS, "gemini-cli", "not_installed")
+            b.at(1_000_000_000)
+            b.at(12_900_000_000)
+            for ai in ["codex", "opencode"] { assert b.cancelled("$TAG_LOOK:$ai") == 0 }
+            b.at(13_100_000_000)
+            b.at(30_000_000_000)
+            for ai in ["codex", "opencode"] { assert b.cancelled("$TAG_LOOK:$ai") == 1 }
+            for ai in ["claude-code", "gemini-cli"] { assert b.cancelled("$TAG_LOOK:$ai") == 0 }
+            assert b.s.app.desk.ai.is_ready == (claude == "ready")
+            // It can still be connected, and is looked at anew then.
+            b.s.app.errands.clear()
+            if claude == "ready" { b.press("btn-composer-ai")?; b.press("ai-menu-codex")? } else { b.press("connect-ai-codex")? }
+            assert b.mark("ready") == "now"
+            b.answer(STATUS, "codex", "ready")
+            assert b.s.app.desk.ai == AiNow { who: .Codex, is_ready: true }
+        }
+    }
+}
+
+test "Cancel ends the look that an AI is waited for" {
+    provide { std.sys.SystemFs } {
+        let b = Bench.open(true)?
+        b.answer(STATUS, "claude-code", "ready")
+        b.press("btn-composer-ai")?
+        b.press("ai-menu-codex")?
+        assert b.mark("ready") == "now"
+        // Somebody waits for this one, so the twelve seconds don't end it.
+        b.at(1_000_000_000)
+        b.at(14_000_000_000)
+        assert b.cancelled("$TAG_LOOK:codex") == 0 && b.cancelled("$TAG_LOOK:gemini-cli") == 1
+        b.press("connect-cancel")?
+        assert b.cancelled("$TAG_LOOK:codex") == 1 && !b.has("connect-block")
+        b.s.app.errands.clear()
+        b.press("btn-composer-ai")?
+        b.press("ai-menu-codex")?
+        b.answer(STATUS, "codex", "ready")
+        assert b.s.app.desk.ai == AiNow { who: .Codex, is_ready: true }
+    }
+}
+
+priv const TERM: str = "[{\"id\":\"login\",\"name\":\"Log in\",\"kind\":\"terminal\",\"terminal\":{\"program\":\"/x/claude\",\"args\":[\"login\"]}},{\"id\":\"key\",\"name\":\"API key\",\"kind\":\"api_key\"}]"
+
+test "refused in the middle of a chat, signing in goes the way there is" {
+    for is_known in [true, false] {
+        let b = Bench.open(true)?
+        b.answer(STATUS, "claude-code", "ready", if is_known { "\"auth_methods\":$TERM" } else { "" })
+        // What the chat says of a refused request.
+        b.s.app.do_ask(.Chat, .Ai(.Seen(zonda_ui.panels.chat.AgentStatusReport { profile: .ClaudeCode, status: .SignedOut })))
+        b.rest()
+        b.press("connect-sign-in")?
+        if is_known { assert b.take_call(SIGN_IN, "claude-code") is .None }
+        else { b.answer(SIGN_IN, "claude-code", "signed_out", "\"auth_methods\":$TERM") }
+        assert b.mark("sign-in") == "now" && b.label("connect-command") == "/x/claude login" && b.has("connect-other-ways")
+        b.s.pass(5.0)
+        b.answer(STATUS, "claude-code", "ready")
+        assert b.s.app.desk.ai == AiNow { who: .ClaudeCode, is_ready: true }
+    }
+}
+
+test "without a project the command bar is in the middle, however small the window" {
+    for locale in ["en", "es"] {
+        for (w, h) in [(860.0f32, 560.0f32), (1280.0f32, 800.0f32), (1920.0f32, 1080.0f32)] {
+            let b = Bench.open(false, zonda_ui.LaunchConfig { locale: .Some(locale.clone()) }, w, h)?
+            let bar = b.s.get("command-bar")?.rect
+            assert (bar[0] + bar[2] / 2.0 - w.to_f64() / 2.0).abs() <= 1.0 && b.s.tree().warnings == []
+        }
+    }
 }
 
 test "Cancel works at every step, and what is answered after it counts for nothing" {
@@ -283,7 +359,7 @@ test "every failure is one plain sentence on its line, with the raw words behind
         ("not_installed", INSTALL, "npm_missing", "", "ready", "This needs Node.js. Install it from nodejs.org, then try again."),
         ("failed", STATUS, "failed", "\"detail\":\"exited with 139\"", "ready", "ChatGPT stopped before it answered."),
         ("signed_out", SIGN_IN, "signed_out", "\"detail\":\"access_denied\"", "sign-in", "The sign-in didn’t go through."),
-        ("signed_out", SIGN_IN, "signed_out", "\"detail\":\"nobody finished signing in\"", "sign-in", "Nobody finished signing in, so Zonda stopped waiting."),
+        ("signed_out", SIGN_IN, "signed_out", "\"detail\":\"whatever it said\",\"timed_out\":true", "sign-in", "Nobody finished signing in, so Zonda stopped waiting."),
         ("signed_out", SIGN_IN, "failed", "\"detail\":\"exited with 139\"", "sign-in", "The sign-in didn’t go through."),
     ] {
         let b = Bench.open(true)?
@@ -296,7 +372,7 @@ test "every failure is one plain sentence on its line, with the raw words behind
         for raw in ["ENOTFOUND", "EINTEGRITY", "139", "access_denied"] { assert !b.words().contains(raw) }
         if more != "" {
             b.press("connect-details")?
-            assert b.has("connect-details-text") && b.words().contains(more.replace("\"detail\":", "").replace("\"", ""))
+            assert b.has("connect-details-text") && b.words().contains(more.replace(",\"timed_out\":true", "").replace("\"detail\":", "").replace("\"", ""))
         }
         assert b.s.tree().warnings == []
         // The step that failed is done once more.
@@ -440,6 +516,23 @@ test "every state fits, in both languages and in a small window" {
 test "what an agent prints is cleaned, and a command that could do more is not shown" {
     assert clean("a\u{1b}[31mb\u{202e}c\nd\u{85}") == "a[31mbc\nd"
     assert clean("ééé", 4) == "éé"
+    // Nothing that can't be seen, or that puts the letters in another order.
+    for hidden in ["\u{ad}", "\u{34f}", "\u{61c}", "\u{200b}", "\u{200e}", "\u{200f}", "\u{2028}", "\u{2029}", "\u{202e}", "\u{2060}", "\u{2064}", "\u{2066}", "\u{feff}", "\u{e0000}", "\u{e0041}", "\u{e007f}", "\u{85}"] {
+        assert clean("a${hidden}b") == "ab"
+        assert command_line(zonda_ui.panels.chat.AgentTerminalCommand { program: "/x/a${hidden}b", args: ["login"] }) is .None
+        assert command_line(zonda_ui.panels.chat.AgentTerminalCommand { program: "/x", args: ["a${hidden}b"] }) is .None
+    }
+    // Letters stand in the folder of a person's name, and nowhere else. No look-alikes of a space or a slash.
+    assert command_line(zonda_ui.panels.chat.AgentTerminalCommand { program: "/home/Nicolás Łuk/x", args: ["login"] }) == .Some("'/home/Nicolás Łuk/x' login")
+    assert command_line(zonda_ui.panels.chat.AgentTerminalCommand { program: "/home/山田/x" }) == .Some("'/home/山田/x'")
+    for odd in ["\u{a0}", "\u{3000}", "\u{2044}", "\u{d7}", "\u{301}", "\u{3164}", "\u{115f}", "\u{1f600}", "\u{ff0f}", "\u{5d0}"] {
+        assert command_line(zonda_ui.panels.chat.AgentTerminalCommand { program: "/x/a${odd}b" }) is .None
+    }
+    assert command_line(zonda_ui.panels.chat.AgentTerminalCommand { program: "/x", args: ["é"] }) is .None
+    // It would do something else there than what is shown.
+    let env: Map<str, str> = Map.new()
+    env.insert("K", "v")
+    assert command_line(zonda_ui.panels.chat.AgentTerminalCommand { program: "/x", env }) is .None
     assert command_line(zonda_ui.panels.chat.AgentTerminalCommand { program: "/x/it's", args: ["$$(date)", "a b"] }) == .Some("'/x/it'\\''s' '$$(date)' 'a b'")
     assert command_line(zonda_ui.panels.chat.AgentTerminalCommand { program: "/x", args: ["a\ndate"] }) is .None
     assert command_line(zonda_ui.panels.chat.AgentTerminalCommand { program: "/x", args: ["a\u{1b}b"] }) is .None

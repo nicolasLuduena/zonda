@@ -117,7 +117,8 @@ test "drafts and waiting requests outlive the window, for their owner only" {
         next.s.app.desk.config_dir = .Some(dir.clone())
         assert next.s.app.panels.chat.keep_waiting(1, next.s.app.desk)
         let text = next.s.app.panels.chat.composer_input.clone()
-        assert text.contains("Make a poster") && text.contains("and more")
+        // As they were made: the request came first.
+        assert text == "Make a poster and more"
 
         // A file that somebody spoiled does nothing.
         std.sys.write_text("$dir/chat_drafts.json", "{\"version\":1,\"drafts\":[{\"project_dir\":\"/p\",\"text\":\"x\",\"run\":\"y\"}]}")?
@@ -126,4 +127,57 @@ test "drafts and waiting requests outlive the window, for their owner only" {
         let _ = odd.s.app.panels.chat.keep_waiting(1, odd.s.app.desk)
         assert odd.s.app.panels.chat.composer_input == ""
     }
+}
+
+/// A window with this config folder, which has read what is kept there.
+priv fn with_folder(has_project: bool, dir: str) -> zonda_ui.panels.connect.Bench needs { std.sys.Fs } fails { zonda.i18n.Error, zonda.doc.DocError } {
+    let b = if has_project { at_chat()? } else { zonda_ui.panels.connect.Bench.open(false)? }
+    b.s.app.desk.config_dir = .Some(dir.clone())
+    b.found("ready", "not_installed", "not_installed", "not_installed")
+    let _ = b.s.app.panels.chat.keep_waiting(1, b.s.app.desk)
+    b
+}
+
+priv fn kept(dir: str, project: str) -> str needs { std.sys.Fs } { std.text.join([one.text.clone() for one in read_kept(dir) if one.project_dir == project], " | ") }
+
+test "what was asked for without a project outlives the window, and no other window wipes it" {
+    provide { std.sys.SystemFs, std.sys.Env.Snapshot, std.sys.Clock.Live } {
+        let dir = std.path.join(std.sys.Env.var("TMPDIR") ?? "/tmp", "zonda-free-drafts-${std.sys.Clock.now()}")
+        std.sys.Fs.make_dir_all(dir)?
+        defer { let _ = try std.sys.Fs.remove_tree(dir) }
+        // Both were there before anything was kept.
+        let other = with_folder(true, dir)?
+        let second = with_folder(false, dir)?
+        let first = with_folder(false, dir)?
+        let out = zonda_ui.Out.new()
+        first.s.app.panels.chat.hold("Make a poster", [], first.s.app.desk, mut out)
+        first.s.app.panels.chat.close_waiting(first.s.app.desk)
+        assert kept(dir, "") == "Make a poster"
+        // One with a project of its own, which wrote nothing without one.
+        type_in(mut other, "half a")?
+        other.s.app.panels.chat.close_waiting(other.s.app.desk)
+        assert kept(dir, "") == "Make a poster" && kept(dir, zonda_ui.panels.connect.DIR) == "half a"
+        // One whose project can't be made. Neither takes the other's place, however often it is written.
+        second.s.app.panels.chat.hold("And a reel", [], second.s.app.desk, mut out)
+        second.s.app.panels.chat.close_waiting(second.s.app.desk)
+        tell_chat(mut second, TAG_NEW_PROJECT, .Err("no room"))
+        second.s.app.panels.chat.hold("In blue", [], second.s.app.desk, mut out)
+        second.s.app.panels.chat.close_waiting(second.s.app.desk)
+        for words in ["Make a poster", "And a reel", "In blue"] { assert kept(dir, "").split(words).len() == 2 }
+
+        // The next window with a project gets all of it, once, and then it is that project's.
+        let next = with_folder(true, dir)?
+        for words in ["Make a poster", "And a reel", "In blue", "half a"] { assert next.s.app.panels.chat.composer_input.split(words).len() == 2 }
+        next.s.app.panels.chat.close_waiting(next.s.app.desk)
+        assert kept(dir, "") == "" && kept(dir, zonda_ui.panels.connect.DIR) == next.s.app.panels.chat.composer_input
+        // Sent or deleted there, it is gone for good.
+        next.s.app.panels.chat.composer_input = ""
+        next.s.app.panels.chat.close_waiting(next.s.app.desk)
+        assert read_kept(dir).is_empty()
+    }
+}
+
+priv fn type_in(mut b: zonda_ui.panels.connect.Bench, text: str) fails { probe.Refused } {
+    b.s.play("[{\"key\": \"chat-composer-input\"}, {\"t\": 0.1, \"type\": \"type\", \"text\": \"$text\", \"every\": 0.01}]")?
+    b.rest()
 }

@@ -43,6 +43,8 @@ pub struct Waiting {
     is_listing: bool = false
     /// The projects whose drafts this window knows better than the file.
     priv mine: Set<str> = Set.new()
+    /// What the file has of this window for "". Other windows have drafts of their own there.
+    priv free: Vec<str> = []
     priv is_loaded: bool = false
     priv is_touched: bool = false
     priv kept: Vec<KeptDraft> = []
@@ -156,7 +158,6 @@ fn State.find_draft(mut s: State, desk: zonda_ui.Desk) {
     let .Some(dir) = desk.project_dir() else { return }
     s.waiting.here = .Some(dir.clone())
     s.waiting.mine.insert(dir.clone())
-    s.waiting.mine.insert("")
     for from in [dir, ""] {
         if s.waiting.drafts.remove(from) is .Some(draft) {
             write_draft(mut s, joined(draft.text, draft.doubt))
@@ -251,13 +252,21 @@ pub fn view_waiting(mut v: ui.View<Msg>, s: State, desk: zonda_ui.Desk) {
     }
 }
 
-/// Everything typed that isn't with the AI, by project.
+/// Everything typed that isn't with the AI, by project, in the order in which it was typed.
 priv fn State.unsent(s: State) -> Vec<KeptDraft> {
-    let all: Map<str, str> = Map.new()
     let here = s.waiting.here.clone() ?? ""
-    all.insert(here, joined(if s.submit_pending { s.asked ?? s.pending_prompt ?? "" } else { "" }, s.composer_input))
-    for dir in s.waiting.drafts.keys() { if s.waiting.drafts.get_view(dir) is .Some(draft) { all.insert(dir.clone(), joined(joined(all.lookup(dir) ?? "", draft.text), draft.doubt)) } }
-    for r in s.waiting.requests { let dir = r.project_dir ?? ""; all.insert(dir.clone(), joined(all.lookup(dir) ?? "", r.text)) }
+    let all: Vec<KeptDraft> = []
+    if s.submit_pending { all.push(KeptDraft { project_dir: here.clone(), text: "${s.asked ?? s.pending_prompt ?? ""}" }) }
+    for r in s.waiting.requests { all.push(KeptDraft { project_dir: "${r.project_dir ?? ""}", text: r.text.clone() }) }
+    for dir in s.waiting.drafts.keys() { if s.waiting.drafts.get_view(dir) is .Some(draft) { all.push(KeptDraft { project_dir: dir.clone(), text: joined(draft.text, draft.doubt) }) } }
+    all.push(KeptDraft { project_dir: here, text: s.composer_input.clone() })
+    by_project(all)
+}
+
+/// One draft for each project, sorted.
+priv fn by_project(parts: Vec<KeptDraft>) -> Vec<KeptDraft> {
+    let all: Map<str, str> = Map.new()
+    for one in parts { all.insert(one.project_dir.clone(), joined(all.lookup(one.project_dir) ?? "", one.text)) }
     let dirs = all.keys()
     dirs.sort()
     let kept: Vec<KeptDraft> = []
@@ -280,7 +289,12 @@ pub fn State.keep_waiting(mut s: State, now_ns: u64, desk: zonda_ui.Desk) -> boo
     let is_new = !s.waiting.is_loaded
     if is_new {
         s.waiting.is_loaded = true
-        for one in read_kept(dir) { s.waiting.lay_down(one.project_dir, one.text, "", []); s.waiting.kept.push(one.clone()) }
+        let all = read_kept(dir)
+        for one in all {
+            s.waiting.lay_down(one.project_dir, one.text, "", [])
+            if one.project_dir == "" { s.waiting.free.push(one.text.clone()) }
+        }
+        s.waiting.kept = by_project(all)
         if s.waiting.here is .Some(_) { s.find_draft(desk) }
     }
     if s.waiting.is_touched {
@@ -296,13 +310,25 @@ pub fn State.close_waiting(mut s: State, desk: zonda_ui.Desk) needs { std.sys.Fs
     if desk.config_dir is .Some(dir) && s.waiting.is_loaded && s.unsent() != s.waiting.kept { s.write_kept(dir) }
 }
 
-/// Another window may have written since, so only the drafts of this window's projects are replaced.
+/// Another window may have written since, so only the drafts of this window's projects are replaced, and of
+/// those without a project only what this window read or wrote itself.
 priv fn State.write_kept(mut s: State, config_dir: str) needs { std.sys.Fs } {
     s.waiting.keep_at_ns = 0
     let all = s.unsent()
+    let free = ""
+    for one in all { if one.project_dir == "" { free = one.text.clone() } }
+    let was = ""
+    for text in s.waiting.free { was = joined(was, text) }
+    let old: Vec<str> = []
+    let new: Vec<str> = [text.clone() for text in s.waiting.free]
+    if free != was { old = move new; new = if free == "" { [] } else { [free.clone()] } }
     let merged: Vec<KeptDraft> = []
-    for one in read_kept(config_dir) { if !s.waiting.mine.contains(one.project_dir) { merged.push(one.clone()) } }
+    for one in read_kept(config_dir) {
+        if one.project_dir == "" && old.contains(one.text) { old = [text.clone() for text in old if text != one.text]; continue }
+        if !s.waiting.mine.contains(one.project_dir) { merged.push(one.clone()) }
+    }
+    if free != was && free != "" && merged.len() < MOST_KEPT { merged.push(KeptDraft { project_dir: "", text: free.clone() }) }
     for one in all { if s.waiting.mine.contains(one.project_dir) && merged.len() < MOST_KEPT { merged.push(one.clone()) } }
     if merged.is_empty() && s.waiting.kept.is_empty() { s.waiting.kept = move all; return }
-    if zonda_ui.save_private(config_dir, KEEP_FILE, std.json.encode(KeptDrafts { version: KEEP_VERSION, drafts: merged })) { s.waiting.kept = move all }
+    if zonda_ui.save_private(config_dir, KEEP_FILE, std.json.encode(KeptDrafts { version: KEEP_VERSION, drafts: merged })) { s.waiting.kept = move all; s.waiting.free = move new }
 }

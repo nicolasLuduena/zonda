@@ -20,6 +20,8 @@ pub struct State {
     /// The one that was used last, today or before.
     last: Option<zonda.chats.AgentProfileKind> = .None
     priv is_looking: bool = false
+    /// The AIs whose answer to the look at all of them is still out.
+    priv looks: Vec<zonda.chats.AgentProfileKind> = []
     /// When looking ends at the latest; 0 before a clock was seen.
     priv look_ends_ns: u64 = 0
     run: Option<Run> = .None
@@ -77,8 +79,10 @@ fn State.methods_of(s: State, ai: zonda.chats.AgentProfileKind) -> Vec<zonda_ui.
     if s.known.get_view(zonda_ui.panels.chat.profile_as_str(ai)) is .Some(k) { k.methods.clone() } else { [] }
 }
 
+/// An answer that names no way to sign in says nothing about them, so those that are known stay.
 fn State.learn(mut s: State, ai: zonda.chats.AgentProfileKind, status: zonda_ui.panels.chat.ChatAgentStatus, methods: Vec<zonda_ui.panels.chat.AgentAuthMethod>) {
-    s.known.insert(zonda_ui.panels.chat.profile_as_str(ai), Known { status: status.clone(), methods: methods.clone() })
+    let ways = if methods.is_empty() { s.methods_of(ai) } else { methods.clone() }
+    s.known.insert(zonda_ui.panels.chat.profile_as_str(ai), Known { status: status.clone(), methods: move ways })
 }
 
 /// It is on this computer already, whether or not somebody is signed in.
@@ -98,14 +102,26 @@ pub fn State.shows_block(s: State, desk: zonda_ui.Desk) -> bool {
     s.in_use is .None && !s.is_looking && !s.is_skipped && (desk.is_connected() || s.signed_out is .Some(_))
 }
 
+priv fn look_tag(ai: zonda.chats.AgentProfileKind) -> str { "$TAG_LOOK:${zonda_ui.panels.chat.profile_as_str(ai)}" }
+
 /// Looks at all four at once. They take seconds, and none has to wait for another.
 priv fn State.look(mut s: State, mut out: zonda_ui.Out) {
     s.is_looking = true
     s.look_ends_ns = 0
+    s.looks = []
     for ai in AIS {
-        s.learn(ai, .Checking, s.methods_of(ai))
-        out.call("$TAG_LOOK:${zonda_ui.panels.chat.profile_as_str(ai)}", "/v1/chats/agent-status", .Some(status_body(ai)))
+        s.learn(ai, .Checking, [])
+        s.looks.push(ai)
+        out.call(look_tag(ai), "/v1/chats/agent-status", .Some(status_body(ai)))
     }
+}
+
+/// Ends the look at this AI while its answer is out. Nothing is known of it then, and connecting it looks anew.
+fn State.end_look(mut s: State, ai: zonda.chats.AgentProfileKind, mut out: zonda_ui.Out) {
+    if !s.looks.contains(ai) { return }
+    s.looks = [one for one in s.looks if one != ai]
+    if s.status_of(ai) is .Some(.Checking) { let _ = s.known.remove(zonda_ui.panels.chat.profile_as_str(ai)) }
+    out.ask(.CancelCall { tag: look_tag(ai) })
 }
 
 /// Settles which AI is used without a question: the last one, then Claude, ChatGPT and Gemini, the first
@@ -123,6 +139,8 @@ priv fn State.conclude(mut s: State, is_late: bool, mut out: zonda_ui.Out) {
             _ => {}
         }
     }
+    // It isn't taken, but the list doesn't change any more once it is up.
+    if !is_late && s.status_of(.OpenCode) is .Some(.Checking) { return }
     s.is_looking = false
     s.come_up()
 }
@@ -165,7 +183,7 @@ pub fn on(mut s: State, msg: Msg, desk: zonda_ui.Desk, mut out: zonda_ui.Out, mu
         .Choose => s.pick()
         .Back => s.is_picking = false
         .Skip => { s.is_picking = false; s.is_skipped = true }
-        .Cancel => s.end_run(mut out)
+        .Cancel => { s.end_run(mut out); s.conclude(false, mut out) }
         .OpenAgain => { let id: Option<str> = if s.run is .Some(r) && r.method is .Some(m) { .Some(m.id.clone()) } else { .None }; s.sign_in(id, mut out) }
         .TryAgain => s.try_again(mut out)
         .ChooseAnother => { s.end_run(mut out); s.pick() }
@@ -206,6 +224,7 @@ pub fn hear(mut s: State, event: zonda_ui.Event, desk: zonda_ui.Desk, mut out: z
         .Disconnected => {
             // Nothing that was asked for is answered any more.
             s.serial += 1
+            s.looks = []
             for ai in AIS { if s.status_of(ai) is .Some(.Checking) { let _ = s.known.remove(zonda_ui.panels.chat.profile_as_str(ai)) } }
             s.is_looking = false
             s.making = .None
@@ -260,18 +279,20 @@ priv fn read(ai: zonda.chats.AgentProfileKind, result: Result<str, str>) -> zond
 
 priv fn State.take_look(mut s: State, name: str, result: Result<str, str>, mut out: zonda_ui.Out) {
     let .Some(ai) = zonda_ui.panels.chat.profile_from_cli_arg(name) else { return }
+    if !s.looks.contains(ai) { return }
+    s.looks = [one for one in s.looks if one != ai]
     // An answer that comes late must not undo what was found out since.
     if !(s.status_of(ai) is .Some(.Checking)) { return }
     let report = read(ai, result)
     s.learn(ai, report.status, report.auth_methods)
-    if s.run is .Some(run) && run.ai == ai && run.waits_for_look { s.advance(report.detail, mut out) }
+    if s.run is .Some(run) && run.ai == ai && run.waits_for_look { s.advance(report, mut out) }
     s.conclude(false, mut out)
 }
 
 priv fn State.take_answer(mut s: State, ai: zonda.chats.AgentProfileKind, result: Result<str, str>, mut out: zonda_ui.Out) {
     let report = read(ai, result)
     s.learn(ai, report.status, report.auth_methods)
-    s.advance(report.detail, mut out)
+    s.advance(report, mut out)
 }
 
 /// Looks at the clock, reads the last AI from its file once, and keeps it there. Says whether what is on
@@ -287,9 +308,14 @@ pub fn State.tend(mut s: State, now_ns: u64, desk: zonda_ui.Desk, mut out: zonda
         s.is_dirty = false
         if s.last is .Some(ai) { save_last(dir, ai) }
     }
-    if !s.is_looking { return false }
+    if s.looks.is_empty() && !s.is_looking { return false }
     if s.look_ends_ns == 0 { s.look_ends_ns = now_ns + LOOK_NS; return false }
     if now_ns < s.look_ends_ns { return false }
+    let was_looking = s.is_looking
     s.conclude(true, mut out)
-    true
+    // Somebody waits for the one that is being connected. The daemon ends that look, or Cancel does.
+    let awaited: Option<zonda.chats.AgentProfileKind> = if s.run is .Some(run) && run.waits_for_look { .Some(run.ai) } else { .None }
+    let hanging = [ai for ai in s.looks if awaited != .Some(ai)]
+    for ai in hanging { s.end_look(ai, mut out) }
+    was_looking || !hanging.is_empty()
 }

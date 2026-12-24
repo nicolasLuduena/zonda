@@ -65,15 +65,23 @@ priv const AGENT_CALLERS: u64 = 6
 /// A call about an agent, which may take minutes. `side` is what the worker knew when it came.
 priv struct AgentCall { id: u64, route: str, body: str, side: Worker }
 
-/// The calls about agents that nobody wants any more, until whoever makes them has seen it.
-priv struct Dropped {
+/// The calls about agents that are waiting or being made, and those of them that nobody wants any more.
+struct Dropped {
     all: bool = false
+    live: Vec<u64> = []
     ids: Vec<u64> = []
 }
 
 priv fn is_dropped(dropped: std.sync.Mutex<Dropped>, id: u64) -> bool { dropped.with { mut d => d.all || d.ids.contains(id) } }
 
-priv fn Dropped.forget(mut d: Dropped, id: u64) { d.ids = [one for one in d.ids if one != id] }
+/// Nobody wants this call any more. One that is over already is left alone.
+fn Dropped.call_off(mut d: Dropped, id: u64) { if d.live.contains(id) && !d.ids.contains(id) { d.ids.push(id) } }
+
+/// The call is over.
+fn Dropped.forget(mut d: Dropped, id: u64) {
+    d.live = [one for one in d.live if one != id]
+    d.ids = [one for one in d.ids if one != id]
+}
 
 struct Worker {
     paths: zonda.client.DaemonPaths
@@ -184,8 +192,8 @@ priv fn serve_orders(
             if move got is .Ok(request) { next = .Some(move request) }
         }
         if move next is .Some(request) {
-            if request.order is .Cancel { id } { dropped.with { mut d => d.ids.push(id) } }
-            else { w.serve(move request, mut ws, news, agent_calls) }
+            if request.order is .Cancel { id } { dropped.with { mut d => d.call_off(id) } }
+            else { w.serve(move request, mut ws, news, agent_calls, dropped) }
         }
         else if ws is .Some(_) { w.listen(mut ws, news) }
         else if w.client is .Some(_) { w.listen_again(mut ws, news, "no event stream") }
@@ -347,7 +355,7 @@ priv fn Worker.refresh(mut w: Worker) needs { std.sys.Net, std.sys.Poll, std.sys
 }
 
 /// Does one request and says how it ended, after the news that it caused.
-priv fn Worker.serve(mut w: Worker, move r: Request, mut ws: Option<zonda.client.WsStream>, news: std.sync.Channel<News>, agent_calls: std.sync.Channel<AgentCall>)
+priv fn Worker.serve(mut w: Worker, move r: Request, mut ws: Option<zonda.client.WsStream>, news: std.sync.Channel<News>, agent_calls: std.sync.Channel<AgentCall>, dropped: std.sync.Mutex<Dropped>)
     needs { std.sys.Env, std.sys.Fs, std.os.Libc, std.sys.Process, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.Stdio } {
     if w.client is .None {
         let again = try w.connect()
@@ -363,6 +371,7 @@ priv fn Worker.serve(mut w: Worker, move r: Request, mut ws: Option<zonda.client
         return
     }
     if r.order is .Call { route, body: .Some(body) } && zonda.client.agent_call_limit_ms(route) is .Some(_) {
+        dropped.with { mut d => d.live.push(r.id) }
         let _ = agent_calls.send(AgentCall { id: r.id, route: route.clone(), body: body.clone(), side: w.beside() })
         return
     }
