@@ -20,8 +20,10 @@ pub struct PreviewLook {
 }
 
 /// Everything that a preview depends on. `at` is the playhead, for a composition that runs in time.
+/// `loaded` counts how often the daemon gave the project: a file that changed on the disk may come with the
+/// same revision.
 @derive(Eq, Show)
-struct PreviewAsk { project_dir: str, revision: u64, change: zonda.client.PreviewChange, look: PreviewLook, at: zonda.time.Ticks }
+struct PreviewAsk { project_dir: str, revision: u64, loaded: u64, change: zonda.client.PreviewChange, look: PreviewLook, at: zonda.time.Ticks }
 
 struct PreviewJob { number: u64, ask: PreviewAsk }
 
@@ -33,10 +35,18 @@ struct PreviewMade {
     picture: Option<zonda.picture.RgbaImageBuffer>
 }
 
-struct PreviewAnswer { number: u64, made: Result<PreviewMade, str> }
+/// Why there is none. `Outdated`: the project moved on, which is nobody's fault and nothing to report.
+@derive(Eq, Show)
+enum NoPreview { Outdated, Refused(str) }
+
+struct PreviewAnswer { number: u64, made: Result<PreviewMade, NoPreview> }
+
+/// What became of an answer: too late, shown, dropped for the project moved on, or to be told to the
+/// panel that asked and to no other.
+enum Taken { Late, Shown, Outdated, Refused { to: PanelId, event: Event } }
 
 /// Who wants which preview now.
-priv struct Wished { from: PanelId, label: str, ask: PreviewAsk, over: Option<OverCanvas> }
+priv struct Wished { from: PanelId, label: str, ask: PreviewAsk, over: Option<OverCanvas>, shown: bool = false }
 
 /// The window's side.
 struct Previews {
@@ -46,7 +56,17 @@ struct Previews {
     /// The thread has not heard of the wish yet.
     priv unsent: bool = false
     priv waiting: bool = false
+    /// How often the project was loaded, for `PreviewAsk.loaded`.
+    priv loads: u64 = 0
+    /// Since when the picture of the last preview is not needed.
+    priv idle_since: Option<u64> = .None
 }
+
+/// So long after the last preview its picture stays on the GPU, for the next one to use its texture.
+const PICTURE_REST_NS: u64 = 1_000_000_000
+/// How many answers one pump takes in at most, so that a panel which answers every refusal with a new
+/// wish can't hold the window.
+priv const MOST_ANSWERS: u64 = 8
 
 /// Whether a picture is on its way.
 fn Previews.is_waiting(p: Previews) -> bool { p.waiting }
@@ -54,6 +74,17 @@ fn Previews.is_waiting(p: Previews) -> bool { p.waiting }
 /// The project that the canvas shows: that of the preview, else the open one. Only pictures come from
 /// here. What edits, or measures for an edit, reads `mirror`.
 pub fn Desk.shown(d: Desk) -> view Option<Mirror> { if d.is_previewing() { d.preview.mirror } else { d.mirror } }
+
+/// The composition on the canvas, in the project that it shows.
+pub fn Desk.shown_composition_id(d: Desk) -> Option<str> {
+    let own = d.active_composition_id()
+    if d.preview.mirror is .Some(m) { zonda_ui.panels.canvas.composition_in(m.project, d.layout.selection.selected_deliverable_id, own) } else { own }
+}
+
+/// Whether that one runs in time.
+pub fn Desk.shows_film(d: Desk) -> bool {
+    d.shown_composition_id() is .Some(id) && d.shown() is .Some(m) && is_film(m, id)
+}
 
 pub fn Desk.is_previewing(d: Desk) -> bool { d.preview.mirror is .Some(_) }
 
@@ -68,28 +99,58 @@ priv fn Shell.look(s: Shell) -> PreviewLook {
 fn Shell.start_preview(mut s: Shell, from: PanelId, label: str, change: zonda.client.PreviewChange) {
     let .Some(m) = s.desk.mirror else { return }
     if !s.desk.is_connected() || s.panels.player.playing || s.panels.canvas.manipulation.is_dragging() || s.desk.over_canvas == .Some(.Mask) { return }
-    let ask = PreviewAsk { project_dir: m.project_dir.clone(), revision: m.revision, change: change.clone(), look: s.look(), at: s.panels.player.position() }
+    let ask = PreviewAsk { project_dir: m.project_dir.clone(), revision: m.revision, loaded: s.previews.loads, change: change.clone(), look: s.look(), at: s.panels.player.position() }
     let same = if s.previews.wished is .Some(w) { w.ask == ask && w.label == label } else { false }
     if same { return }
+    s.wish_preview(Wished { from, label: label.clone(), ask: move ask, over: s.desk.over_canvas })
+}
+
+priv fn Shell.wish_preview(mut s: Shell, move wished: Wished) {
     s.previews.number += 1
-    s.previews.wished = .Some(Wished { from, label: label.clone(), ask: move ask, over: s.desk.over_canvas })
+    s.previews.wished = .Some(move wished)
     s.previews.unsent = true
     s.previews.waiting = true
 }
 
 /// Does `Ask.EndPreview`: the project is back on the canvas with the next frame.
 fn Shell.end_preview(mut s: Shell) {
-    s.previews = Previews { number: s.previews.number + 1 }
+    s.previews = Previews { number: s.previews.number + 1, loads: s.previews.loads, idle_since: s.previews.idle_since }
     s.desk.preview = Preview {}
 }
 
-/// Ends the preview when what it was made for is no longer so: another project, revision or selection, no
-/// daemon, or a film that plays.
+/// The project came from the daemon, whether it changed or not.
+fn Shell.project_loaded(mut s: Shell) { s.previews.loads += 1 }
+
+/// Ends the preview when what it was made for is no longer so: another project or selection, no daemon, or
+/// a film that plays. Another state of the same project ends what is on the screen too, but a wish that was
+/// not granted yet is made anew for it. So is one for another moment of the film.
 fn Shell.keep_preview(mut s: Shell) {
     let .Some(w) = s.previews.wished else { return }
+    let .Some(m) = s.desk.mirror else { s.end_preview(); return }
     let holds = s.desk.is_connected() && !s.panels.player.playing && s.desk.over_canvas == w.over
-        && s.desk.mirror is .Some(m) && m.project_dir == w.ask.project_dir && m.revision == w.ask.revision && s.look() == w.ask.look
-    if !holds { s.end_preview() }
+        && m.project_dir == w.ask.project_dir && s.look() == w.ask.look
+    let same_state = m.revision == w.ask.revision && s.previews.loads == w.ask.loaded
+    if !holds || !same_state && w.shown { s.end_preview(); return }
+    let at = s.panels.player.position()
+    if same_state && at == w.ask.at { return }
+    let anew = Wished {
+        from: w.from, label: w.label.clone(), over: w.over
+        ask: PreviewAsk { revision: m.revision, loaded: s.previews.loads, at, project_dir: w.ask.project_dir.clone(), change: w.ask.change.clone(), look: w.ask.look.clone() }
+    }
+    // What is still on the screen, of this wish or the one before it, was made for the old state.
+    if !same_state { s.desk.preview = Preview {} }
+    s.wish_preview(move anew)
+}
+
+/// Gives the picture's texture back some time after the last preview, not between two in a row. Says
+/// whether it did.
+fn Shell.rest_previews(mut s: Shell, now_ns: u64, mut sh: ui.Window) -> bool needs { ui.WindowHost } {
+    if s.desk.is_previewing() || s.previews.waiting || s.panels.canvas.preview_image.is_none() { s.previews.idle_since = .None; return false }
+    let .Some(since) = s.previews.idle_since else { s.previews.idle_since = .Some(now_ns); return false }
+    if now_ns < since + PICTURE_REST_NS { return false }
+    s.previews.idle_since = .None
+    s.panels.canvas.release_preview(mut sh)
+    true
 }
 
 /// Whether doing this changes the project, so that a preview has to go first.
@@ -101,15 +162,26 @@ fn ends_preview(ask: Ask) -> bool {
     }
 }
 
+/// The same for a message to a panel: what works on the project, or on its film, finds the project itself.
+fn message_ends_preview(m: PanelMsg) -> bool {
+    match m {
+        .Canvas(c) => zonda_ui.panels.canvas.ends_preview(c)
+        .Timeline(t) => !(t is .Nothing)
+        .Player(_) => true
+        _ => false
+    }
+}
+
 /// Between two frames: sends the newest wish and takes in what is ready. Without a window it waits for the
 /// answer, as for every action. Says whether the window has to be drawn anew.
 fn Shell.pump_previews(mut s: Shell, jobs: std.sync.Channel<PreviewJob>, answers: std.sync.Channel<PreviewAnswer>, mut sh: ui.Window) -> bool needs { ui.WindowHost } {
-    if s.previews.unsent && s.previews.wished is .Some(w) {
-        let _ = jobs.send(PreviewJob { number: s.previews.number, ask: w.ask.clone() })
-        s.previews.unsent = false
-    }
     let changed = false
-    loop {
+    for _ in 0..MOST_ANSWERS {
+        // Again after each answer: a panel may wish for something else when it hears of a refusal.
+        if s.previews.unsent && s.previews.wished is .Some(w) {
+            let _ = jobs.send(PreviewJob { number: s.previews.number, ask: w.ask.clone() })
+            s.previews.unsent = false
+        }
         let got: Option<PreviewAnswer> = .None
         if s.desk.headless && s.previews.waiting {
             if answers.recv_timeout(HEADLESS_ACTION_NS) is .Ok(one) { got = .Some(move one) }
@@ -117,39 +189,85 @@ fn Shell.pump_previews(mut s: Shell, jobs: std.sync.Channel<PreviewJob>, answers
         let .Some(answer) = move got else { return changed }
         changed = s.take_preview(move answer, mut sh) || changed
     }
+    changed
 }
 
+/// Takes in one answer, and tells the panel that asked when it is a refusal. False: it came too late.
 fn Shell.take_preview(mut s: Shell, move answer: PreviewAnswer, mut sh: ui.Window) -> bool needs { ui.WindowHost } {
-    if answer.number != s.previews.number { return false }
-    let .Some(w) = s.previews.wished else { return false }
-    let .Some(m) = s.desk.mirror else { return false }
+    match s.fit_preview(move answer, mut sh) {
+        .Late => return false
+        .Shown | .Outdated => {}
+        .Refused { to, event } => { s.tell(.Some(to), event); s.settle() }
+    }
+    true
+}
+
+fn Shell.fit_preview(mut s: Shell, move answer: PreviewAnswer, mut sh: ui.Window) -> Taken needs { ui.WindowHost } {
+    if answer.number != s.previews.number { return .Late }
+    let .Some(w) = s.previews.wished else { return .Late }
+    let .Some(m) = s.desk.mirror else { return .Late }
     let (from, label) = (w.from, w.label.clone())
     s.previews.waiting = false
     match move answer.made {
         .Ok(made) => {
             let PreviewMade { project, project_json, copy_docs, picture } = move made
+            // Transcripts are only read to edit, so from the open project.
             let mirror = Mirror {
                 project_dir: m.project_dir.clone(), revision: m.revision, can_undo: m.can_undo, can_redo: m.can_redo
-                project: move project, project_json: move project_json, copy_docs: move copy_docs, transcript_docs: m.transcript_docs.clone()
+                project: move project, project_json: move project_json, copy_docs: move copy_docs, transcript_docs: .None
                 missing_media: m.missing_media, missing_media_json: m.missing_media_json.clone()
             }
             s.panels.canvas.take_preview_picture(move picture, mut sh)
             s.desk.preview = Preview { label, mirror: .Some(move mirror) }
+            if s.previews.wished is .Some(now) { s.previews.wished = .Some(Wished { shown: true, ..now.clone() }) }
+            .Shown
         }
-        .Err(reason) => {
-            s.end_preview()
-            s.tell(.Some(from), .PreviewRefused { label, reason })
-            s.settle()
-        }
+        // The wish stays. `keep_preview` makes it anew when the project of now is there.
+        .Err(.Outdated) => { s.desk.preview = Preview {}; .Outdated }
+        .Err(.Refused(reason)) => { s.end_preview(); .Refused { to: from, event: .PreviewRefused { label, reason } } }
     }
-    true
 }
 
 // ---- The thread that makes them
 
-/// How many previews are kept to be shown again at once, and how many bytes their pictures may have.
+/// How many previews are kept to be shown again at once, and how many bytes they may have.
 priv const KEPT: u64 = 16
 priv const KEPT_BYTES: u64 = 96 * 1024 * 1024
+
+/// About how much memory it takes: the picture, the texts, and for the project read from its JSON twice as
+/// much as that, for nothing tells its real size.
+priv fn PreviewMade.bytes(m: PreviewMade) -> u64 {
+    let n = m.project_json.len() * 3
+    for path in m.copy_docs.keys_view() { if m.copy_docs.get_view(path) is .Some(text) { n += path.len() + text.len() } }
+    if m.picture is .Some(p) { n += p.pixels.len() }
+    n
+}
+
+/// The last ones made, oldest first, all of the same state of one project.
+struct KeptPreviews { priv all: Vec<(PreviewAsk, PreviewMade)> = [], priv bytes: u64 = 0, priv most: u64 = KEPT_BYTES }
+
+fn KeptPreviews.len(k: KeptPreviews) -> u64 { k.all.len() }
+
+/// The same preview as before, if it is still there. Forgets those of another project or state.
+fn KeptPreviews.again(mut k: KeptPreviews, ask: PreviewAsk) -> Option<PreviewMade> {
+    if !k.all.is_empty() {
+        let was = k.all[0].0
+        if was.project_dir != ask.project_dir || was.revision != ask.revision || was.loaded != ask.loaded { k.all.clear(); k.bytes = 0 }
+    }
+    for (made_for, made) in k.all { if made_for == ask { return .Some(made.clone()) } }
+    .None
+}
+
+fn KeptPreviews.keep(mut k: KeptPreviews, ask: PreviewAsk, made: PreviewMade) {
+    let size = made.bytes()
+    if size > k.most { return }
+    while k.all.len() >= KEPT || k.bytes + size > k.most {
+        let .Some((_, oldest)) = k.all.try_remove(0) else { break }
+        k.bytes -= oldest.bytes()
+    }
+    k.bytes += size
+    k.all.push((ask.clone(), made.clone()))
+}
 
 priv struct PreviewFault { why: str }
 
@@ -163,8 +281,7 @@ priv struct Previewer {
     project_dir: str = ""
     /// What each clip's texture holds: the file and the time in it.
     films: Map<str, (str, i64)> = Map.new()
-    /// The last ones made, oldest first, all of the same project and revision.
-    kept: Vec<(PreviewAsk, PreviewMade)> = []
+    kept: KeptPreviews = KeptPreviews {}
 }
 
 /// Runs until `jobs` is closed.
@@ -175,13 +292,14 @@ fn work_previews(jobs: std.sync.Channel<PreviewJob>, answers: std.sync.Channel<P
     loop {
         let job = if std.mem.take(mut next) is .Some(j) { j } else { jobs.recv() ?? break }
         while jobs.try_recv() is .Ok(newer) { job = move newer }
-        let made: Result<PreviewMade, str> = if w.again(job.ask) is .Some(kept) { .Ok(move kept) } else {
+        let made: Result<PreviewMade, NoPreview> = if w.kept.again(job.ask) is .Some(kept) { .Ok(move kept) } else {
             let fetched = try w.fetch(job.ask)
             // Somebody may point at something else by now.
             if jobs.try_recv() is .Ok(newer) { next = .Some(move newer); continue }
             match move fetched {
                 .Ok(p) => w.finish(job.ask, move p)
-                .Err(e) => .Err(e.message())
+                // Each conflict says that the daemon has another state of the project than the window.
+                .Err(e) => .Err(if e is .HttpStatus { status, .. } && status == 409 { NoPreview.Outdated } else { NoPreview.Refused(e.message()) })
             }
         }
         if answers.send(PreviewAnswer { number: job.number, made: move made }) is .Err(_) { break }
@@ -196,23 +314,6 @@ priv fn Previewer.leave_gpu(mut w: Previewer) needs { render.Wgpu, render.Memory
     if std.mem.take(mut w.gpu) is .Some(gpu) { gpu.close() }
 }
 
-/// The same preview as before, if it is still kept. Forgets those of another project or revision.
-priv fn Previewer.again(mut w: Previewer, ask: PreviewAsk) -> Option<PreviewMade> {
-    if !w.kept.is_empty() && (w.kept[0].0.project_dir != ask.project_dir || w.kept[0].0.revision != ask.revision) { w.kept.clear() }
-    for (made_for, made) in w.kept { if made_for == ask { return .Some(made.clone()) } }
-    .None
-}
-
-priv fn Previewer.keep(mut w: Previewer, ask: PreviewAsk, made: PreviewMade) {
-    w.kept.push((ask.clone(), made.clone()))
-    let bytes: u64 = 0
-    for (_, one) in w.kept { if one.picture is .Some(p) { bytes += p.pixels.len() } }
-    while w.kept.len() > KEPT || bytes > KEPT_BYTES && w.kept.len() > 1 {
-        let .Some((_, oldest)) = w.kept.try_remove(0) else { break }
-        if oldest.picture is .Some(p) { bytes -= p.pixels.len() }
-    }
-}
-
 /// The daemon that wrote its address down last. It is read each time, for a new one may have started.
 priv fn Previewer.fetch(w: Previewer, ask: PreviewAsk) -> zonda.client.ProjectPreview
     needs { std.sys.Fs, std.sys.Net, std.sys.Poll, std.sys.Clock, std.os.Libc } fails { zonda.client.ClientError } {
@@ -221,13 +322,13 @@ priv fn Previewer.fetch(w: Previewer, ask: PreviewAsk) -> zonda.client.ProjectPr
     zonda.client.fetch_project_preview(client, ask.project_dir, ask.revision, ask.change)?
 }
 
-priv fn Previewer.finish(mut w: Previewer, ask: PreviewAsk, move p: zonda.client.ProjectPreview) -> Result<PreviewMade, str>
+priv fn Previewer.finish(mut w: Previewer, ask: PreviewAsk, move p: zonda.client.ProjectPreview) -> Result<PreviewMade, NoPreview>
     needs { std.sys.Fs, std.sys.Stdio, render.Wgpu, render.Memory, render.WgpuCallbacks, text.TextFfi, frames.FramesFfi, std.Unsafe } {
     let zonda.client.ProjectPreview { project_json, copy_docs, .. } = move p
-    let project = try { zonda.doc.Project.from_json_str(project_json)? } catch { e => return .Err(e.message()) }
-    let picture = try { w.picture(project, ask)? } catch { fault => return .Err(fault.why) }
+    let project = try { zonda.doc.Project.from_json_str(project_json)? } catch { e => return .Err(.Refused(e.message())) }
+    let picture = try { w.picture(project, ask)? } catch { fault => return .Err(.Refused(fault.why)) }
     let made = PreviewMade { project: move project, project_json, copy_docs, picture: move picture }
-    w.keep(ask, made)
+    w.kept.keep(ask, made)
     .Ok(move made)
 }
 
@@ -257,10 +358,10 @@ priv fn Previewer.draw(mut w: Previewer, mut gpu: render.OffscreenGpu, project: 
     let _ = w.renderer.load_project_fonts(ask.project_dir, project)
     match composition.body {
         .Static { pages } => {
-            let scenes = try { zonda.doc.eval_deliverable_pages(project, deliverable)? } catch { e => fail PreviewFault { why: e.message() } }
+            // The canvas leaves out effects that are not built in, and says so below the picture.
             let at = zonda_ui.panels.canvas.page_index_near(pages.view_of(), ask.look.page_id, ask.look.page_index)
-            if at >= scenes.len() { fail PreviewFault { why: "page $at was not evaluated" } }
-            try { gpu.render_scene_rgba(mut w.renderer, ask.project_dir, render.EvaluatedScene.from_doc(scenes[at]))? } catch { e => fail PreviewFault { why: e.message() } }
+            let scene = try { zonda.doc.eval_deliverable_page_with_policy(project, deliverable, at, .Built_in)? } catch { e => fail PreviewFault { why: e.message() } }
+            try { gpu.render_scene_rgba(mut w.renderer, ask.project_dir, render.EvaluatedScene.from_doc(scene))? } catch { e => fail PreviewFault { why: e.message() } }
         }
         .Timed { timeline } => {
             // As the film does it. In a shorter one the playhead would stand at its end.
