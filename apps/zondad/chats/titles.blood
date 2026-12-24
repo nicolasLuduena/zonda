@@ -26,8 +26,8 @@ fn ChatDesk.retitle(d: ChatDesk, project: str, thread: str, change: TitleChange)
     let clean = clean_thread(saved, secrets)
     let before = clean.summary()
     match change {
-        .Person { name } => clean.name_by_user(scrub_title(name, secrets)),
-        .Agent { title } => clean.name_by_agent(scrub_title(title, secrets)),
+        .Person { name } => clean.name_by_user(clean_title(name, zonda.chats.MAX_CHAT_TITLE_CHARS, secrets)),
+        .Agent { title } => clean.name_by_agent(clean_title(title, zonda.chats.MAX_CHAT_TITLE_CHARS, secrets)),
     }
     if clean != saved { let _ = store.save_thread(clean)? }
     let entry = clean.summary()
@@ -35,30 +35,79 @@ fn ChatDesk.retitle(d: ChatDesk, project: str, thread: str, change: TitleChange)
     entry
 }
 
-/// Takes `secrets` out of a chat's titles, and out of its first request before the first words are cut
-/// from it.
-fn clean_titles(mut chat: zonda.chats.ChatThread, secrets: Vec<str>) {
-    if !secrets.is_empty() {
-        let request = chat.unnoted_request()
-        let shown_max = if chat.title_source is .Some(.Prompt) { zonda.chats.FIRST_WORDS_CHARS } else { zonda.chats.MAX_CHAT_TITLE_CHARS }
-        chat.title = clean_saved_title(chat.title, shown_max, secrets)
-        chat.agent_title = clean_saved_title(chat.agent_title, zonda.chats.MAX_CHAT_TITLE_CHARS, secrets)
-        chat.prompt_title = clean_saved_title(chat.prompt_title, zonda.chats.FIRST_WORDS_CHARS, secrets)
-        if request is .Some(text) { chat.prompt_title = .Some(scrub_title(text, secrets)) }
+/// How much of a text [[clean_title]] reads at first. Each time that is not enough it reads as much again.
+const TITLE_TEXT_BYTES: u64 = 4096
+
+/// `text` as a title of at most `max` characters. Whole secrets are taken out first and only then is
+/// it cut, so there is never a part of one at the end. It reads no more of a long text than it needs.
+fn clean_title(text: str, max: u64, secrets: Vec<str>) -> str {
+    if secrets.is_empty() { return zonda.chats.title_line(text, max) }
+    let scrubber = zonda.redact.StreamScrubber.new(secrets)
+    let in_line = secrets_in_a_line(secrets)
+    let clean = ""
+    let read: u64 = 0
+    loop {
+        let end = text.floor_char_boundary(std.num.min<u64>(text.len(), std.num.max<u64>(TITLE_TEXT_BYTES, read * 2)))
+        // Holds back what may be the beginning of a secret.
+        clean.push(scrubber.push("${text[read..end]}"))
+        read = end
+        let is_all = read == text.len()
+        if is_all { clean.push(scrubber.finish()) }
+        // Some secrets are only there once line breaks and other gaps have become spaces.
+        let line_scrubber = zonda.redact.StreamScrubber.new(in_line)
+        let line = line_scrubber.push(zonda.chats.title_line(clean, clean.len() + 1))
+        if is_all { line.push(line_scrubber.finish()) }
+        // With two more characters it is known where to cut.
+        if is_all || has_chars(line, max + 2) { return zonda.chats.title_line(line, max) }
+    }
+}
+
+/// `secrets`, and those with gaps in them also as a title has them. One that is so short that way
+/// that secrets of that length are not looked for stays out.
+fn secrets_in_a_line(secrets: Vec<str>) -> Vec<str> {
+    let all = secrets.clone()
+    for secret in secrets {
+        let line = zonda.chats.title_line(secret, secret.len() + 1)
+        if line != secret && secret.trim() == secret && line.len() >= zonda.redact.MIN_SCRUBBED_SECRET_BYTES { all.push(line) }
+    }
+    all
+}
+
+fn has_chars(text: str, count: u64) -> bool {
+    let n: u64 = 0
+    for _ in text.chars() { n += 1; if n == count { return true } }
+    false
+}
+
+/// Takes `secrets` out of a chat's titles, and makes its first words anew from the first request of
+/// `from`, which is the same chat with its turns. Words that were cut before a secret was known are
+/// then right again.
+///
+/// This cannot be done for a name, for the agent's title, or for the first words when the request is
+/// gone. If one of those was cut in the middle of a secret before the secret was known, what is left
+/// of the secret stays: nothing tells it from an ordinary word.
+fn clean_titles(mut chat: zonda.chats.ChatThread, from: zonda.chats.ChatThread, secrets: Vec<str>) {
+    chat.title = clean_saved_title(chat.title, secrets)
+    chat.agent_title = clean_saved_title(chat.agent_title, secrets)
+    chat.prompt_title = match from.first_request() {
+        .Some(i) => .Some(clean_title(from.turns[i].prompt, zonda.chats.FIRST_WORDS_CHARS, secrets)),
+        .None => clean_saved_title(chat.prompt_title, secrets),
     }
     chat.settle_title()
 }
 
-fn clean_saved_title(title: Option<str>, max: u64, secrets: Vec<str>) -> Option<str> {
+fn clean_saved_title(title: Option<str>, secrets: Vec<str>) -> Option<str> {
     let .Some(text) = title else { return .None }
-    .Some(scrub_cut_title(text, max, secrets))
+    .Some(clean_title(text, zonda.chats.MAX_CHAT_TITLE_CHARS, secrets))
 }
 
 /// A chat's entry in the list, without `secrets`.
 fn clean_entry(chat: zonda.chats.ChatThread, secrets: Vec<str>) -> zonda.chats.ChatThreadSummary {
-    let clean = chat.clone()
-    clean_titles(mut clean, secrets)
-    clean.summary()
+    let light = chat.without_turns()
+    clean_titles(mut light, chat, secrets)
+    let entry = light.summary()
+    entry.turn_count = chat.turns.len()
+    entry
 }
 
 /// Tells everyone what a chat is called now.

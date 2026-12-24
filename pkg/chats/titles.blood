@@ -40,6 +40,21 @@ priv fn is_space(c: u32) -> bool {
     }
 }
 
+/// Characters that draw nothing by themselves, though they are neither a space nor refused in a name:
+/// joiners, variation selectors, tags and fillers.
+priv fn is_invisible(c: u32) -> bool {
+    match c {
+        0xad | 0x34f | 0x115f | 0x1160 | 0x17b4 | 0x17b5 | 0x200c | 0x200d | 0x2800 | 0x3164 | 0xffa0 => true,
+        _ => (c >= 0x180b && c <= 0x180f) || (c >= 0x2060 && c <= 0x206f) || (c >= 0xfe00 && c <= 0xfe0f) || (c >= 0x1d173 && c <= 0x1d17a) || (c >= 0xe0000 && c <= 0xe0fff),
+    }
+}
+
+/// Whether there is anything to see in `text`.
+priv fn is_visible(text: str) -> bool {
+    for c in text.chars() { if !is_space(c) && !is_invisible(c) { return true } }
+    false
+}
+
 /// `text` as one line of at most `max` characters, cut between two words when it is longer. Only a
 /// first word that is too long by itself is cut in the middle.
 pub fn title_line(text: str, max: u64 = MAX_CHAT_TITLE_CHARS) -> str {
@@ -66,29 +81,34 @@ pub fn title_line(text: str, max: u64 = MAX_CHAT_TITLE_CHARS) -> str {
 /// How many bytes `c` takes in a text.
 priv fn char_len(c: u32) -> u64 { if c < 0x80 { 1 } else if c < 0x800 { 2 } else if c < 0x10000 { 3 } else { 4 } }
 
-/// Why `title` cannot be the name of a chat, or `None` when it can. One with nothing to see in it
-/// can: it takes the name away.
+/// Why `title` cannot be the name of a chat, or `None` when it can. An empty one and one of spaces
+/// can: they take the name away.
 pub fn title_problem(title: str) -> Option<str> {
-    if title_line(title, 1).is_empty() { return .None }
     let count: u64 = 0
     for c in title.trim().chars() {
         if is_unprintable(c) { return .Some("title cannot contain line breaks or control characters") }
         count += 1
-        if count > MAX_CHAT_TITLE_CHARS { return .Some("title exceeds maximum allowed length (${MAX_CHAT_TITLE_CHARS} characters)") }
     }
+    if title_line(title, 1).is_empty() { return .None }
+    if !is_visible(title) { return .Some("title has nothing visible in it") }
+    if count > MAX_CHAT_TITLE_CHARS { return .Some("title exceeds maximum allowed length (${MAX_CHAT_TITLE_CHARS} characters)") }
     .None
 }
 
 priv fn some_line(text: Option<str>, max: u64) -> Option<str> {
     let line = title_line(text ?? "", max)
-    if line.is_empty() { .None } else { .Some(line) }
+    if is_visible(line) { .Some(line) } else { .None }
 }
 
-/// The request to take the first words from, unless that was done. Whoever knows secrets takes them
-/// out of it before it is cut, and notes the result as `prompt_title`.
-pub fn ChatThread.unnoted_request(t: ChatThread) -> Option<str> {
-    if some_line(t.prompt_title, 1) is .Some(_) { return .None }
-    for turn in t.turns { if !title_line(turn.prompt, 1).is_empty() { return .Some(turn.prompt.clone()) } }
+/// The turn with the request that the first words come from, while the chat has it. Whoever knows
+/// secrets makes the words from it anew, without them, and notes them as `prompt_title`.
+pub fn ChatThread.first_request(t: ChatThread) -> Option<u64> {
+    let is_noted = is_visible(t.prompt_title ?? "")
+    for i in 0..t.turns.len() {
+        if is_visible(t.turns[i].prompt) { return .Some(i) }
+        // The words are from this turn, whose text was given up to fit the file, and not from a later one.
+        if is_noted && t.turns[i].attachments.is_empty() { return .None }
+    }
     .None
 }
 
@@ -104,11 +124,14 @@ priv fn ChatThread.agent_line(t: ChatThread) -> Option<str> {
     some_line(t.title_from(.Agent), MAX_CHAT_TITLE_CHARS)
 }
 
+/// What is noted counts before the request, because only that is sure to be without secrets.
 priv fn ChatThread.first_words(t: ChatThread) -> Option<str> {
     let line = some_line(t.prompt_title, FIRST_WORDS_CHARS)
     if line is .Some(_) { return line }
-    let words = some_line(t.unnoted_request(), FIRST_WORDS_CHARS)
-    if words is .Some(_) { return words }
+    if t.first_request() is .Some(i) {
+        let words = some_line(.Some(t.turns[i].prompt.clone()), FIRST_WORDS_CHARS)
+        if words is .Some(_) { return words }
+    }
     some_line(t.title_from(.Prompt), FIRST_WORDS_CHARS)
 }
 

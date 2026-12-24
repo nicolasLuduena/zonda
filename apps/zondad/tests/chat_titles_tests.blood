@@ -190,11 +190,6 @@ fn play_old_title(mut t: Talk) needs { std.sys.Fs } fails { Failure, std.sys.IoE
 
 test "no title has a secret in it" {
     provide { Machine, std.tasks.PoolTasks } { with_chats(.Secret_title)? }
-    // A title that was cut in the middle of what turned out to be a secret.
-    let cut = "{\"project_dir\":\"/p\",\"threads\":[{\"id\":\"t\",\"title\":\"Use ${KEY[..12]}\",\"title_source\":\"prompt\"}]}"
-    let clean = std.text.from_utf8_lossy(scrub_chat_http_body(LIST_PATH, std.bytes.of_str(cut), [KEY]))
-    assert clean.contains("\"title\":\"Use ${zonda.redact.REDACTED_VALUE}\",\"title_source\":\"prompt\"")
-    assert scrub_title("Make a sk", [KEY]) == "Make a sk"
 }
 
 fn play_secret_title(mut t: Talk) needs { std.sys.Fs } fails { Failure, std.sys.IoError, std.Malformed } {
@@ -229,7 +224,7 @@ fn play_refused_title(mut t: Talk) needs { std.sys.Fs } fails { Failure, std.sys
     let saved = t.saved("chat")?
     let long = ""
     for _ in 0..zonda.chats.MAX_CHAT_TITLE_CHARS { long.push("ñ") }
-    for (title, why) in [("two\nlines", "line breaks"), ("a\u{0000}b", "control"), ("a\u{202e}b", "control"), ("${long}ñ", "maximum allowed length")] {
+    for (title, why) in [("two\nlines", "line breaks"), ("a\u{0000}b", "control"), ("a\u{202e}b", "control"), ("\u{0000}", "control"), ("\u{200d}", "nothing visible"), ("${long}ñ", "maximum allowed length")] {
         t.rename("chat", title)?.is(400, why)?
         t.ask(START_PATH, ",\"profile\":\"mock\",\"thread_id\":\"other\",\"title\":${quoted(title)}")?.is(400, why)?
     }
@@ -287,40 +282,113 @@ fn Talk.leaves(t: Talk, id: str, fields: str, prompt: str) needs { std.sys.Fs } 
     std.sys.write_text(t.file(id), "{\"schema_version\":1,\"id\":\"${id}\",\"project_dir\":${quoted(t.project)},\"profile\":\"mock\",${fields}\"created_at\":\"2026-12-16T00:00:00Z\",\"updated_at\":\"2026-12-16T00:00:05Z\",\"turns\":[{\"turn_id\":\"turn-1\",\"turn_index\":1,\"prompt\":${quoted(prompt)},\"assistant_text\":\"Hi\",\"status\":\"completed\",\"started_at\":\"2026-12-16T00:00:01Z\"}]}")?
 }
 
+test "secrets are taken out of a title whole, and then it is cut" {
+    let hidden = zonda.redact.REDACTED_VALUE
+    let words = "Please write a caption about a very nice and quite"
+    assert clean_title("${words} blue horse battery", 60, ["blue horse battery"]) == "${words}"
+    assert clean_title("${words} blue horse battery", 61, ["blue horse battery"]) == "${words} ${hidden}"
+    for secret in ["blue\thorse battery", "blue  horse battery", "blue\nhorse"] {
+        assert clean_title("Use ${secret} now", 60, [secret.clone()]) == "Use ${hidden} now"
+        // As a title that was made before the secret was known has it.
+        assert clean_title("Use ${zonda.chats.title_line(secret)} now", 60, [secret.clone()]) == "Use ${hidden} now"
+        // Taking one out moves where the other is cut.
+        assert clean_title("sk-1 sk-1 sk-1 Please write a caption ${secret}", 60, ["sk-1", secret.clone()]) == "${hidden} ${hidden} ${hidden} Please write a caption"
+    }
+    // Two lines have the secret only when they are one.
+    assert clean_title("Use blue\nhorse battery", 60, ["blue horse battery"]) == "Use ${hidden}"
+    assert clean_title("Sing\nblue horse", 60, ["blue horse battery"]) == "Sing blue horse"
+    assert clean_title(" \n", 60, ["blue horse battery"]) == ""
+    // Wherever a secret is in a long text, also where it is read in two parts.
+    for start in [0u64, 4080, 4090, 4096, 8185, 20000] {
+        let gap = ""
+        for _ in 0..start { gap.push(" ") }
+        assert clean_title("${gap}ñ blue horse battery ñ", 60, ["blue horse battery"]) == "ñ ${hidden} ñ"
+    }
+}
+
 test "a request is without secrets before a title is cut from it, in the list as in the chat" {
     provide { Machine, std.tasks.PoolTasks } { with_chats(.Listed_secret)? }
 }
 
 fn play_listed_secret(mut t: Talk) needs { std.sys.Fs } fails { Failure, std.sys.IoError, std.Malformed } {
-    write_secret_store(t.config, "{\"openai\":\"sk-live-9876543210\",\"figma\":\"qzx81vw\",\"other\":\"blue horse battery\"}")?
-    // Each is cut at 60 characters, in the middle of a secret.
-    let long = "https://example.com/v1/images/generate?x=1&api_token=sk-live-9876543210"
+    write_secret_store(t.config, "{\"a\":\"sk-live-9876543210\",\"b\":\"qzx81vw\",\"c\":\"blue horse battery\",\"d\":\"tabs\\tand gaps\",\"e\":\"two  spaces here\",\"f\":\"zz99\"}")?
+    // Each is cut at 60 characters in the middle of a secret, when it is not taken out first.
     let pad = ""
     for _ in 0..54u64 { pad.push("a") }
-    t.leaves("raw-long", "\"title\":null,", long)?
-    t.leaves("raw-short", "\"title\":null,", "${pad}qzx81vw")?
-    // Titles that were saved before the secrets were known.
-    t.leaves("cut-short", "\"title\":\"${pad}qzx81v\",\"title_source\":\"prompt\",\"prompt_title\":\"${pad}qzx81v\",", "gone")?
-    let words = "Please write a caption about a very nice and quite blue"
-    t.leaves("cut-words", "\"title\":\"${words}\",\"title_source\":\"prompt\",\"prompt_title\":\"${words}\",", "gone")?
-    // These end as the start of a secret does, and are nothing of the kind.
-    t.leaves("whole", "\"title\":\"Paint it blue\",\"title_source\":\"prompt\",\"prompt_title\":\"Paint it blue\",", "Paint it blue")?
+    let words = "Please write a caption about a very nice and quite"
+    let requests = [
+        "https://example.com/v1/images/generate?x=1&api_token=sk-live-9876543210",
+        "${pad}qzx81vw",
+        "${words} blue horse battery",
+        "${words} tabs\tand gaps",
+        "${words} two  spaces here",
+        // What is taken out before moves the cut.
+        "zz99 zz99 Please write a caption about it sk-live-9876543210",
+    ]
+    let parts: Vec<str> = ["sk-l", "qzx8", "quite blue", "quite tabs", "quite two", "zz99"]
+    for i in 0..requests.len() {
+        t.leaves("raw-${i}", "\"title\":null,", requests[i])?
+        // One that was cut before the secrets were known.
+        let cut = zonda.chats.title_line(requests[i], zonda.chats.FIRST_WORDS_CHARS)
+        t.leaves("cut-${i}", "\"title\":${quoted(cut)},\"title_source\":\"prompt\",\"prompt_title\":${quoted(cut)},", requests[i])?
+    }
+    // Only when the request is gone does the title that was saved count.
+    t.leaves("gone", "\"title\":\"Paint it with qzx81vw\",\"title_source\":\"prompt\",\"prompt_title\":\"Paint it with qzx81vw\",", "")?
     let list = t.ask(LIST_PATH, "")?.body
-    lacks(list, ["sk-l", "qzx8", "quite blue"])?
-    has(list, ["Paint it blue", "https://example.com/v1/images/generate?x=1&api_token="])?
-    for id in ["raw-long", "raw-short", "cut-short", "cut-words"] {
-        lacks(t.read(id)?.split("\"turns\"")[0], ["sk-l", "qzx8", "quite blue"])?
-        // A name, and going back, must not bring it out either.
-        t.rename(id, "Mine")?.is(200, "Mine")?
-        let back = t.rename(id, "")?.body
-        lacks(back, ["sk-l", "qzx8", "quite blue"])?
-        lacks(t.saved(id)?, ["sk-l", "qzx8", "quite blue"])?
+    lacks(list, parts)?
+    has(list, ["\"title\":\"Paint it with ${zonda.redact.REDACTED_VALUE}\"", "\"title\":\"${words}\"", "\"turn_count\":1"])?
+    for i in 0..requests.len() {
+        for id in ["raw-${i}", "cut-${i}"] {
+            lacks(t.read(id)?.split("\"turns\"")[0], parts)?
+            // A name, and going back, must not bring it out either.
+            t.rename(id, "Mine")?.is(200, "Mine")?
+            lacks(t.rename(id, "")?.body, parts)?
+            lacks(t.saved(id)?, parts)?
+        }
     }
     // A name is clean before it is cut, and stays one line of the length allowed.
     let agent = write_gated_agent("${t.project}/agent", [[says("Hello")]])?
     let name = ""
     for _ in 0..113u64 { name.push("b") }
     t.ask(START_PATH, ",\"profile\":\"mock\",\"program\":${quoted(agent)},\"thread_id\":\"new\",\"title\":\"${name}qzx81vw\"")?.is(200, "\"title\":\"${name}[REDACT\"")?
+}
+
+test "titles that only begin or end like a secret stay as they are, letter for letter" {
+    provide { Machine, std.tasks.PoolTasks } { with_chats(.Ordinary_names)? }
+}
+
+fn play_ordinary_names(mut t: Talk) needs { std.sys.Fs } fails { Failure, std.sys.IoError, std.Malformed } {
+    write_secret_store(t.config, "{\"a\":\"password_12345\",\"b\":\"production_api_key_9999\",\"c\":\"blue horse battery\"}")?
+    // One long word, which is cut right after the first letter of a secret.
+    let long = ""
+    for _ in 0..59u64 { long.push("x") }
+    long.push("p")
+    let names = ["Reset my password", "Deploy to production", "Please make the sky look blue", long.clone()]
+    let folder = "${t.project}/agent"
+    let sent: Vec<Vec<str>> = [[says("Hello")]]
+    for name in names { sent.push([titles(quoted(name))]) }
+    let agent = write_gated_agent(folder, sent)?
+    t.start("chat", agent)?
+    t.prompt("chat", "Go")?.is(200, "turn-1")?
+    t.is_called("Go", "prompt")?
+    for i in 0..names.len() {
+        open_gate(folder, i + 1)?
+        t.is_called(names[i], "agent")?
+    }
+    open_gate(folder, names.len() + 1)?
+    let _ = t.event("\"turn_completed\"")?
+    for i in 0..names.len() {
+        t.rename("chat", names[i])?.is(200, "\"title\":${quoted(names[i])},\"title_source\":\"user\"")?
+        t.is_called(names[i], "user")?
+        let request = if names[i] == long { "${long}qqqq" } else { names[i].clone() }
+        t.leaves("asked-${i}", "\"title\":null,", request)?
+        t.rename("asked-${i}", "Mine")?.is(200, "Mine")?
+        let _ = t.event(TITLED)?
+        t.rename("asked-${i}", "")?.is(200, "\"title\":${quoted(names[i])},\"title_source\":\"prompt\"")?
+        let _ = t.event(TITLED)?
+        has(t.saved("asked-${i}")?, ["\"title\": ${quoted(names[i])}"])?
+        has(t.ask(LIST_PATH, "")?.body, ["\"id\":\"asked-${i}\",\"profile\":\"mock\",\"title\":${quoted(names[i])}"])?
+    }
 }
 
 test "a common word that is a secret leaves the answer to a new chat whole" {
