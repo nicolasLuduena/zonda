@@ -20,7 +20,7 @@ pub enum ChatTitleSource {
 /// The longest title a person or an agent may give a chat.
 pub const MAX_CHAT_TITLE_CHARS: u64 = 120
 /// The longest title made of a request's first words.
-const FIRST_WORDS_CHARS: u64 = 60
+pub const FIRST_WORDS_CHARS: u64 = 60
 
 /// Characters that break a line or do nothing visible but change what is around them.
 priv fn is_unprintable(c: u32) -> bool {
@@ -29,10 +29,16 @@ priv fn is_unprintable(c: u32) -> bool {
 
 /// Marks that turn the direction of text, with which a title could pass for another.
 priv fn is_direction_mark(c: u32) -> bool {
-    (c >= 0x202a && c <= 0x202e) || (c >= 0x2066 && c <= 0x2069)
+    c == 0x061c || c == 0x200e || c == 0x200f || (c >= 0x202a && c <= 0x202e) || (c >= 0x2066 && c <= 0x2069)
 }
 
-priv fn is_space(c: u32) -> bool { is_unprintable(c) || c == 0x20 || c == 0xa0 || c == 0x200b || c == 0x3000 || c == 0xfeff }
+/// U+200D is not one of these: it joins the parts of an emoji.
+priv fn is_space(c: u32) -> bool {
+    match c {
+        0x20 | 0xa0 | 0x1680 | 0x202f | 0x205f | 0x3000 | 0xfeff => true,
+        _ => is_unprintable(c) || (c >= 0x2000 && c <= 0x200b),
+    }
+}
 
 /// `text` as one line of at most `max` characters, cut between two words when it is longer. Only a
 /// first word that is too long by itself is cut in the middle.
@@ -60,9 +66,10 @@ pub fn title_line(text: str, max: u64 = MAX_CHAT_TITLE_CHARS) -> str {
 /// How many bytes `c` takes in a text.
 priv fn char_len(c: u32) -> u64 { if c < 0x80 { 1 } else if c < 0x800 { 2 } else if c < 0x10000 { 3 } else { 4 } }
 
-/// Why `title` cannot be the name of a chat, or `None` when it can. An empty one can: it takes the
-/// name away.
+/// Why `title` cannot be the name of a chat, or `None` when it can. One with nothing to see in it
+/// can: it takes the name away.
 pub fn title_problem(title: str) -> Option<str> {
+    if title_line(title, 1).is_empty() { return .None }
     let count: u64 = 0
     for c in title.trim().chars() {
         if is_unprintable(c) { return .Some("title cannot contain line breaks or control characters") }
@@ -72,39 +79,70 @@ pub fn title_problem(title: str) -> Option<str> {
     .None
 }
 
-priv fn some_line(text: str, max: u64) -> Option<str> {
-    let line = title_line(text, max)
+priv fn some_line(text: Option<str>, max: u64) -> Option<str> {
+    let line = title_line(text ?? "", max)
     if line.is_empty() { .None } else { .Some(line) }
 }
 
-priv fn ChatThread.first_words(t: ChatThread) -> Option<str> {
-    for turn in t.turns { if some_line(turn.prompt, FIRST_WORDS_CHARS) is .Some(words) { return .Some(words) } }
+/// The request to take the first words from, unless that was done. Whoever knows secrets takes them
+/// out of it before it is cut, and notes the result as `prompt_title`.
+pub fn ChatThread.unnoted_request(t: ChatThread) -> Option<str> {
+    if some_line(t.prompt_title, 1) is .Some(_) { return .None }
+    for turn in t.turns { if !title_line(turn.prompt, 1).is_empty() { return .Some(turn.prompt.clone()) } }
     .None
 }
 
+/// `title`, if the file says that it comes from `source`.
+priv fn ChatThread.title_from(t: ChatThread, source: ChatTitleSource) -> Option<str> {
+    if t.title_source == .Some(source) { t.title.clone() } else { .None }
+}
+
+/// The agent's title. A file may have it as the title that is shown and nowhere else.
+priv fn ChatThread.agent_line(t: ChatThread) -> Option<str> {
+    let line = some_line(t.agent_title, MAX_CHAT_TITLE_CHARS)
+    if line is .Some(_) { return line }
+    some_line(t.title_from(.Agent), MAX_CHAT_TITLE_CHARS)
+}
+
+priv fn ChatThread.first_words(t: ChatThread) -> Option<str> {
+    let line = some_line(t.prompt_title, FIRST_WORDS_CHARS)
+    if line is .Some(_) { return line }
+    let words = some_line(t.unnoted_request(), FIRST_WORDS_CHARS)
+    if words is .Some(_) { return words }
+    some_line(t.title_from(.Prompt), FIRST_WORDS_CHARS)
+}
+
 /// The title to show and its source. A title without a source is from before sources were kept,
-/// when only a person could give one.
+/// when only a person could give one. The file may hold anything, so each title is made one line of
+/// the length allowed, and one with nothing to see in it does not count.
 pub fn ChatThread.shown_title(t: ChatThread) -> (Option<str>, Option<ChatTitleSource>) {
-    let is_typed = match t.title_source { .None | .Some(.User) => true, _ => false }
-    if is_typed && t.title is .Some(title) && !title_line(title).is_empty() { return (.Some(title.clone()), .Some(.User)) }
-    if t.agent_title is .Some(title) { return (.Some(title.clone()), .Some(.Agent)) }
-    let words = t.prompt_title.clone()
-    if words is .None { words = t.first_words() }
+    if t.title_source is .None | .Some(.User) {
+        let typed = some_line(t.title, MAX_CHAT_TITLE_CHARS)
+        if typed is .Some(_) { return (typed, .Some(.User)) }
+    }
+    let sent = t.agent_line()
+    if sent is .Some(_) { return (sent, .Some(.Agent)) }
+    let words = t.first_words()
     if words is .None { return (.None, .None) }
     (words, .Some(.Prompt))
 }
 
-/// Notes the first words of the first request, unless that was done, and what is shown now.
+/// Notes every title in its place, the first words of the first request too, and what is shown now.
 pub fn ChatThread.settle_title(mut t: ChatThread) {
-    if t.prompt_title is .None { t.prompt_title = t.first_words() }
+    let words = t.first_words()
+    let sent = t.agent_line()
     let (title, source) = t.shown_title()
+    t.prompt_title = words
+    t.agent_title = sent
     t.title = title
     t.title_source = source
 }
 
 /// Gives the chat the name a person typed. An empty one brings the automatic title back.
 pub fn ChatThread.name_by_user(mut t: ChatThread, name: str) {
-    t.title = some_line(name, MAX_CHAT_TITLE_CHARS)
+    // An automatic title may be in the place that the name takes.
+    t.settle_title()
+    t.title = some_line(.Some(name.clone()), MAX_CHAT_TITLE_CHARS)
     // Without a title, what the source says does not count.
     t.title_source = .Some(.User)
     t.settle_title()
@@ -114,7 +152,8 @@ pub fn ChatThread.name_by_user(mut t: ChatThread, name: str) {
 pub fn ChatThread.name_by_agent(mut t: ChatThread, title: str) {
     // A title without a source is a person's, and must be known as that first.
     t.settle_title()
-    t.agent_title = some_line(title, MAX_CHAT_TITLE_CHARS)
+    if t.title_source is .Some(.Agent) { t.title = .None }
+    t.agent_title = some_line(.Some(title.clone()), MAX_CHAT_TITLE_CHARS)
     t.settle_title()
 }
 
@@ -122,7 +161,7 @@ pub fn ChatThread.name_by_agent(mut t: ChatThread, title: str) {
 /// not the first words of a request that this one does not have.
 pub fn ChatThread.keep_names_of(mut t: ChatThread, newer: ChatThread) {
     let (title, source) = newer.shown_title()
-    t.agent_title = newer.agent_title.clone()
+    t.agent_title = newer.agent_line()
     t.title = if source is .Some(.User) { title } else { .None }
     t.title_source = .Some(.User)
     t.settle_title()
