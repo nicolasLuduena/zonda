@@ -1,0 +1,295 @@
+/// What is known of each AI, the one in use, and the block that connects one. The block is in the chat,
+/// between the conversation and the message box, or large on the screen that a person starts on.
+namespace zonda_ui.panels.connect
+
+/// Longer than looking at all the AIs takes without a network. What isn't known by then counts as not there.
+priv const LOOK_NS: u64 = 12_000_000_000
+/// The block came up by itself this short a time ago, so a press was meant for what stood there before.
+priv const TOO_SOON_NS: u64 = 500_000_000
+
+priv struct Known {
+    status: zonda_ui.panels.chat.ChatAgentStatus
+    methods: Vec<zonda_ui.panels.chat.AgentAuthMethod> = []
+}
+
+pub struct State {
+    /// By the name of the profile.
+    priv known: Map<str, Known> = Map.new()
+    /// The AI that answers.
+    in_use: Option<zonda.chats.AgentProfileKind> = .None
+    /// The one that was used last, today or before.
+    last: Option<zonda.chats.AgentProfileKind> = .None
+    priv is_looking: bool = false
+    /// When looking ends at the latest; 0 before a clock was seen.
+    priv look_ends_ns: u64 = 0
+    run: Option<Run> = .None
+    /// The person asked to pick one.
+    is_picking: bool = false
+    /// The person wants to go on without one.
+    is_skipped: bool = false
+    /// The AI in use whose user has to sign in again.
+    signed_out: Option<zonda.chats.AgentProfileKind> = .None
+    /// The order of the AIs to pick from. It stays while they are on screen.
+    order: Vec<zonda.chats.AgentProfileKind> = []
+    priv serial: u64 = 0
+    priv is_ticking: bool = false
+    priv now_ns: u64 = 0
+    priv came_up_ns: u64 = 0
+    /// What was picked on the screen that a person starts on, until its project is there.
+    making: Option<Making> = .None
+    /// The file with the last AI was read, and it says something else by now.
+    priv is_loaded: bool = false
+    priv is_dirty: bool = false
+}
+
+pub fn State.new() -> State { State {} }
+
+pub enum Msg {
+    Connect(zonda.chats.AgentProfileKind)
+    /// The same from the menu behind the AI's button.
+    ConnectFromMenu(zonda.chats.AgentProfileKind)
+    /// Shows the AIs to pick from.
+    Choose
+    Back
+    Skip
+    Cancel
+    OpenAgain
+    TryAgain
+    ChooseAnother
+    ShowWays
+    SignInWith(str)
+    ShowDetails
+    CopyCommand
+    Text(kit.TextAct)
+    Tick
+    Make(Making)
+    OpenFolder
+    Continue(str)
+    /// The list of all the projects, in the command bar.
+    AllProjects
+}
+
+fn State.status_of(s: State, ai: zonda.chats.AgentProfileKind) -> Option<zonda_ui.panels.chat.ChatAgentStatus> {
+    if s.known.get_view(zonda_ui.panels.chat.profile_as_str(ai)) is .Some(k) { .Some(k.status.clone()) } else { .None }
+}
+
+fn State.methods_of(s: State, ai: zonda.chats.AgentProfileKind) -> Vec<zonda_ui.panels.chat.AgentAuthMethod> {
+    if s.known.get_view(zonda_ui.panels.chat.profile_as_str(ai)) is .Some(k) { k.methods.clone() } else { [] }
+}
+
+fn State.learn(mut s: State, ai: zonda.chats.AgentProfileKind, status: zonda_ui.panels.chat.ChatAgentStatus, methods: Vec<zonda_ui.panels.chat.AgentAuthMethod>) {
+    s.known.insert(zonda_ui.panels.chat.profile_as_str(ai), Known { status: status.clone(), methods: methods.clone() })
+}
+
+/// It is on this computer already, whether or not somebody is signed in.
+fn State.is_found(s: State, ai: zonda.chats.AgentProfileKind) -> bool { s.status_of(ai) is .Some(.Ready | .SignedOut | .Failed { .. }) }
+
+/// What the rest of the window is told. `chosen` answers where Zonda doesn't look for AIs by itself.
+pub fn State.now(s: State, desk: zonda_ui.Desk, chosen: zonda.chats.AgentProfileKind) -> AiNow {
+    if !looks_for_ais(desk) { return AiNow { who: chosen, is_ready: true } }
+    if s.in_use is .Some(ai) { return AiNow { who: ai, is_ready: true } }
+    AiNow { who: s.signed_out ?? s.last ?? chosen, is_looking: s.is_looking }
+}
+
+/// Whether the block has something to say.
+pub fn State.shows_block(s: State, desk: zonda_ui.Desk) -> bool {
+    if !looks_for_ais(desk) { return s.is_picking }
+    if s.run is .Some(_) || s.is_picking { return true }
+    s.in_use is .None && !s.is_looking && !s.is_skipped && (desk.is_connected() || s.signed_out is .Some(_))
+}
+
+/// Looks at all four at once. They take seconds, and none has to wait for another.
+priv fn State.look(mut s: State, mut out: zonda_ui.Out) {
+    s.is_looking = true
+    s.look_ends_ns = 0
+    for ai in AIS {
+        s.learn(ai, .Checking, s.methods_of(ai))
+        out.call("$TAG_LOOK:${zonda_ui.panels.chat.profile_as_str(ai)}", "/v1/chats/agent-status", .Some(status_body(ai)))
+    }
+}
+
+/// Settles which AI is used without a question: the last one, then Claude, ChatGPT and Gemini, the first
+/// that somebody is signed in to. One that is still being looked at is waited for, unless `is_late`.
+priv fn State.conclude(mut s: State, is_late: bool, mut out: zonda_ui.Out) {
+    if !s.is_looking { return }
+    let wanted: Vec<zonda.chats.AgentProfileKind> = []
+    if s.last is .Some(ai) { wanted.push(ai) }
+    // OpenCode works without an account, so finding it doesn't say that anybody wants it.
+    for ai in AIS { if ai != .OpenCode && !wanted.contains(ai) { wanted.push(ai) } }
+    for ai in wanted {
+        match s.status_of(ai) {
+            .Some(.Ready) => { if s.run is .None && !s.is_picking { s.take_into_use(ai, mut out) } else { s.is_looking = false }; return }
+            .Some(.Checking) if !is_late => return
+            _ => {}
+        }
+    }
+    s.is_looking = false
+    s.come_up()
+}
+
+/// The block shows now without anybody having asked for it.
+priv fn State.come_up(mut s: State) {
+    s.came_up_ns = s.now_ns
+    s.set_order()
+}
+
+/// Those that are on this computer first.
+priv fn State.set_order(mut s: State) {
+    s.order = []
+    for found in [true, false] { for ai in AIS { if s.is_found(ai) == found { s.order.push(ai) } } }
+}
+
+fn State.take_into_use(mut s: State, ai: zonda.chats.AgentProfileKind, mut out: zonda_ui.Out) {
+    s.in_use = .Some(ai)
+    if s.last != .Some(ai) { s.last = .Some(ai); s.is_dirty = true }
+    s.is_looking = false
+    s.is_picking = false
+    s.is_skipped = false
+    s.signed_out = .None
+    out.ask(.Ai(.Use(ai)))
+}
+
+priv fn State.pick(mut s: State) {
+    if !s.is_picking { s.set_order() }
+    s.is_picking = true
+    s.is_skipped = false
+}
+
+pub fn on(mut s: State, msg: Msg, desk: zonda_ui.Desk, mut out: zonda_ui.Out, mut cmds: ui.Cmds<zonda_ui.Msg>) {
+    match msg {
+        // For tests, and with the agent for tests, choosing one is all there is to it.
+        .Connect(ai) if !looks_for_ais(desk) => { s.is_picking = false; out.ask(.Ai(.Use(ai))) }
+        .ConnectFromMenu(ai) if !looks_for_ais(desk) => { out.ask(.Ai(.CloseMenu)); out.ask(.Ai(.Use(ai))) }
+        .Connect(ai) => if desk.headless || s.is_picking || s.now_ns >= s.came_up_ns + TOO_SOON_NS { s.connect(ai, mut out) }
+        .ConnectFromMenu(ai) => { out.ask(.Ai(.CloseMenu)); out.ask(.ShowTab(.Chat)); s.connect(ai, mut out) }
+        .Choose => s.pick()
+        .Back => s.is_picking = false
+        .Skip => { s.is_picking = false; s.is_skipped = true }
+        .Cancel => s.end_run(mut out)
+        .OpenAgain => { let id: Option<str> = if s.run is .Some(r) && r.method is .Some(m) { .Some(m.id.clone()) } else { .None }; s.sign_in(id, mut out) }
+        .TryAgain => s.try_again(mut out)
+        .ChooseAnother => { s.end_run(mut out); s.pick() }
+        .ShowWays => if s.run.clone() is .Some(run) { run.shows_ways = !run.shows_ways; s.run = .Some(move run) }
+        .SignInWith(id) => s.sign_in(.Some(id.clone()), mut out)
+        .ShowDetails => if s.run.clone() is .Some(run) { run.shows_details = !run.shows_details; s.run = .Some(move run) }
+        .CopyCommand => if s.run.clone() is .Some(run) && command_of(run) is .Some(text) {
+            out.ask(.WriteClipboard { tag: zonda_ui.TAG_COPY_TEXT, text })
+            run.was_copied = true
+            s.run = .Some(move run)
+        }
+        .Text(act) => out.answer_text(act)
+        .Tick => s.tick(desk, mut out, mut cmds)
+        .Make(kind) => s.make(kind, desk, mut out)
+        .OpenFolder => {
+            if desk.launch.open_folder_path is .Some(path) { out.ask(.OpenProject { path: path.clone() }) }
+            else { out.ask(.PickFolder { tag: TAG_FOLDER, title: desk.say("start-open-folder") }) }
+        }
+        .Continue(path) => out.ask(.OpenProject { path: path.clone() })
+        .AllProjects => out.ask(.OpenBar(.Projects))
+    }
+    s.keep_time(mut cmds)
+}
+
+/// Does the step that failed once more.
+priv fn State.try_again(mut s: State, mut out: zonda_ui.Out) {
+    let .Some(run) = s.run.clone() else { return }
+    if run.step is .SignIn {
+        let id: Option<str> = if run.method is .Some(m) { .Some(m.id.clone()) } else { .None }
+        s.sign_in(id, mut out)
+    } else { s.connect(run.ai, mut out) }
+}
+
+pub fn hear(mut s: State, event: zonda_ui.Event, desk: zonda_ui.Desk, mut out: zonda_ui.Out) {
+    match event {
+        // With an AI in use the chat checks that one in its project.
+        .Connected => if looks_for_ais(desk) && s.in_use is .None && s.run is .None { s.look(mut out) }
+        .Disconnected => {
+            // Nothing that was asked for is answered any more.
+            s.serial += 1
+            for ai in AIS { if s.status_of(ai) is .Some(.Checking) { let _ = s.known.remove(zonda_ui.panels.chat.profile_as_str(ai)) } }
+            s.is_looking = false
+            s.making = .None
+            if s.run.clone() is .Some(run) && !run.is_over() { run.fail_with("connect-problem-lost", ""); s.run = .Some(move run) }
+        }
+        .Ai(wish) => s.hear_wish(wish, mut out)
+        .Answer { tag, result } => {
+            if tag.starts_with("$TAG_LOOK:") { s.take_look("${tag[TAG_LOOK.len() + 1..]}", result, mut out) }
+            else if s.waits_for(tag) is .Some(ai) { s.take_answer(ai, result, mut out) }
+            else { s.hear_start(tag, result, desk, mut out) }
+        }
+        .Picked { tag, paths } => if tag == TAG_FOLDER && !paths.is_empty() { out.ask(.OpenProject { path: paths[0].clone() }) }
+        _ => {}
+    }
+}
+
+/// The AI that this answer is about, while it still counts.
+priv fn State.waits_for(s: State, tag: str) -> Option<zonda.chats.AgentProfileKind> { if s.run is .Some(run) && run.call is .Some(call) && call == tag { .Some(run.ai) } else { .None } }
+
+priv fn State.hear_wish(mut s: State, wish: Wish, mut out: zonda_ui.Out) {
+    match wish {
+        .Pick => if s.in_use is .None && !s.is_looking && s.run is .None { s.is_skipped = false; if s.order.is_empty() { s.set_order() } }
+        .Seen(report) => {
+            let ai = report.profile
+            s.learn(ai, report.status, report.auth_methods)
+            if s.in_use != .Some(ai) || report.status is .Ready | .Checking | .Installing { return }
+            s.in_use = .None
+            s.is_skipped = false
+            if report.status is .SignedOut { s.signed_out = .Some(ai); return }
+            if s.run is .Some(_) { return }
+            // It worked a moment ago, so it isn't picked again: it is said what is wrong with it.
+            let run = Run { ai, step: .Prepare, was_prepared: true }
+            let details = match report.status { .Failed { reason } | .InstallFailed { reason } => reason.clone(), _ => "" }
+            run.fail_with("connect-problem-start", details)
+            s.run = .Some(move run)
+        }
+        .Use(_) | .CloseMenu => {}
+    }
+}
+
+/// What the daemon said of an AI, or why it said nothing.
+priv fn read(ai: zonda.chats.AgentProfileKind, result: Result<str, str>) -> zonda_ui.panels.chat.AgentStatusReport {
+    let reason = match result {
+        .Ok(body) => match zonda_ui.panels.chat.decode_agent_status_response(body) {
+            .Ok(report) => if report.profile == ai { return report } else { "an answer about another agent" }
+            .Err(why) => why
+        }
+        .Err(why) => why.clone()
+    }
+    zonda_ui.panels.chat.AgentStatusReport { profile: ai, status: .Failed { reason: reason.clone() }, detail: reason }
+}
+
+priv fn State.take_look(mut s: State, name: str, result: Result<str, str>, mut out: zonda_ui.Out) {
+    let .Some(ai) = zonda_ui.panels.chat.profile_from_cli_arg(name) else { return }
+    // An answer that comes late must not undo what was found out since.
+    if !(s.status_of(ai) is .Some(.Checking)) { return }
+    let report = read(ai, result)
+    s.learn(ai, report.status, report.auth_methods)
+    if s.run is .Some(run) && run.ai == ai && run.waits_for_look { s.advance(report.detail, mut out) }
+    s.conclude(false, mut out)
+}
+
+priv fn State.take_answer(mut s: State, ai: zonda.chats.AgentProfileKind, result: Result<str, str>, mut out: zonda_ui.Out) {
+    let report = read(ai, result)
+    s.learn(ai, report.status, report.auth_methods)
+    s.advance(report.detail, mut out)
+}
+
+/// Looks at the clock, reads the last AI from its file once, and keeps it there. Says whether what is on
+/// screen changed.
+pub fn State.tend(mut s: State, now_ns: u64, desk: zonda_ui.Desk, mut out: zonda_ui.Out) -> bool needs { std.sys.Fs } {
+    s.now_ns = now_ns
+    if !s.is_loaded && desk.config_dir is .Some(dir) {
+        s.is_loaded = true
+        if desk.launch.chat_profile is .Some(name) { s.last = zonda_ui.panels.chat.profile_from_cli_arg(name) }
+        else if s.last is .None { s.last = read_last(dir) }
+    }
+    if s.is_dirty && desk.config_dir is .Some(dir) {
+        s.is_dirty = false
+        if s.last is .Some(ai) { save_last(dir, ai) }
+    }
+    if !s.is_looking { return false }
+    if s.look_ends_ns == 0 { s.look_ends_ns = now_ns + LOOK_NS; return false }
+    if now_ns < s.look_ends_ns { return false }
+    s.conclude(true, mut out)
+    true
+}

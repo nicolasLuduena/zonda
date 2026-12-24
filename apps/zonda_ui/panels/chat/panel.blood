@@ -78,6 +78,8 @@ pub struct State {
     pub undo_in_flight: bool = false
     pub launch_applied: bool = false
     pub bootstrapped_for: Option<str> = .None
+    /// Requests that wait for an AI, and drafts of other projects.
+    waiting: Waiting = Waiting {}
 }
 
 pub enum Msg {
@@ -153,9 +155,14 @@ pub enum Msg {
     ChooseEffort(str)
     ChooseMode(str)
     ChooseFallbackPolicy(zonda.acp.FallbackPermissionPolicy)
+    /// Opens or closes the menu that says which AI answers.
+    ToggleAi
+    ToggleAiAt(ui.Rect)
+    /// Forgets the request with this number, which still waits.
+    DropWaiting(u64)
 }
 
-priv fn chat_body_width<M>(mut v: ui.View<M>, desk: zonda_ui.Desk) -> f32 {
+fn chat_body_width<M>(mut v: ui.View<M>, desk: zonda_ui.Desk) -> f32 {
     let pane_w = zonda_ui.pane_widths(mut v, desk).right
     std.num.max<f32>(160.0, pane_w - 32.0)
 }
@@ -584,7 +591,7 @@ pub fn request_chat_agent_check(
     request_chat_agent_check_for(mut s, s.pane.selected_profile(), desk, mut out, force)
 }
 
-priv fn request_chat_agent_check_for(
+fn request_chat_agent_check_for(
     mut s: State,
     profile: zonda.chats.AgentProfileKind,
     desk: zonda_ui.Desk,
@@ -633,7 +640,9 @@ priv fn bootstrap_chat(mut s: State, desk: zonda_ui.Desk, mut out: zonda_ui.Out)
     s.bootstrapped_for = .Some(dir)
     request_active_skills(desk, mut out)
     request_list(desk, mut out)
-    request_chat_agent_check(mut s, desk, mut out, false)
+    s.waiting.is_listing = true
+    // Until it is known which AI answers there is nothing to check.
+    if desk.ai.is_ready { request_chat_agent_check(mut s, desk, mut out, false) }
 }
 
 /// Sends a chat config/fallback-policy update to `zondad`, ensuring the thread exists first.
@@ -703,6 +712,7 @@ priv fn choose_category_option(
 /// Sends `text` as a message of its own; the draft and its attachments stay. What can't be sent now is
 /// added to the draft, so that it isn't lost.
 priv fn ask_for(mut s: State, text: str, desk: zonda_ui.Desk, mut out: zonda_ui.Out) {
+    if !zonda.doc.is_blank(text) && must_wait(s, desk) { s.hold(text, [], desk, mut out); return }
     if pane_is_turn_running(s.pane) || s.submit_pending || s.asked is .Some(_) || desk.mirror is .None || zonda.doc.is_blank(text) {
         write_draft(mut s, text)
         return
@@ -728,11 +738,12 @@ priv fn give_back(mut s: State) {
     s.pane.restore_pending_attachments(move attachments)
 }
 
-priv fn write_draft(mut s: State, text: str) {
+fn write_draft(mut s: State, text: str) {
+    if zonda.doc.is_blank(text) { return }
     s.composer_input = if zonda.doc.is_blank(s.composer_input) { text.clone() } else { "${s.composer_input} $text" }
 }
 
-priv fn submit_composer(mut s: State, desk: zonda_ui.Desk, mut out: zonda_ui.Out) {
+fn submit_composer(mut s: State, desk: zonda_ui.Desk, mut out: zonda_ui.Out) {
     if pane_is_turn_running(s.pane) || s.submit_pending { return }
     let .Some(dir) = desk.project_dir() else { return }
     if !s.pane.can_submit_prompt(s.composer_input) { return }
@@ -872,7 +883,7 @@ priv fn toggle_overlay_at(mut s: State, kind: OpenComposerOverlay, anchor: Optio
     }
 }
 
-pub fn on(mut s: State, msg: Msg, desk: zonda_ui.Desk, mut out: zonda_ui.Out, mut _cmds: ui.Cmds<zonda_ui.Msg>) {
+fn on_msg(mut s: State, msg: Msg, desk: zonda_ui.Desk, mut out: zonda_ui.Out) {
     match msg {
         .Nothing => {}
         .Typing(yes) => out.ask(.Typing(yes))
@@ -1001,7 +1012,7 @@ pub fn on(mut s: State, msg: Msg, desk: zonda_ui.Desk, mut out: zonda_ui.Out, mu
             }
         }
         .ComposerInput(txt) => s.composer_input = txt.clone()
-        .SubmitComposer => submit_composer(mut s, desk, mut out)
+        .SubmitComposer => if must_wait(s, desk) { s.hold_composer(desk, mut out) } else { submit_composer(mut s, desk, mut out) }
         .ToggleModelPicker => toggle_overlay_at(mut s, .ModelPicker, .None)
         .ToggleModelPickerAt(rect) => toggle_overlay_at(mut s, .ModelPicker, .Some(rect))
         .ToggleEffortPicker => toggle_overlay_at(mut s, .EffortPicker, .None)
@@ -1012,6 +1023,9 @@ pub fn on(mut s: State, msg: Msg, desk: zonda_ui.Desk, mut out: zonda_ui.Out, mu
         .ToggleAttachPopoverAt(rect) => toggle_overlay_at(mut s, .AttachPopover, .Some(rect))
         .AskFor(text) => ask_for(mut s, text, desk, mut out)
         .WriteDraft(text) => write_draft(mut s, text)
+        .ToggleAi => toggle_overlay_at(mut s, .Ai, .None)
+        .ToggleAiAt(rect) => toggle_overlay_at(mut s, .Ai, .Some(rect))
+        .DropWaiting(id) => s.waiting.drop(id)
         .ToggleSkills => toggle_overlay_at(mut s, .Skills, .None)
         .ToggleSkillsAt(rect) => toggle_overlay_at(mut s, .Skills, .Some(rect))
         .CloseComposerOverlays => s.composer_ui.close_all()
@@ -1050,10 +1064,11 @@ pub fn on(mut s: State, msg: Msg, desk: zonda_ui.Desk, mut out: zonda_ui.Out, mu
     }
 }
 
-pub fn hear(mut s: State, event: zonda_ui.Event, desk: zonda_ui.Desk, mut out: zonda_ui.Out) {
+fn hear_event(mut s: State, event: zonda_ui.Event, desk: zonda_ui.Desk, mut out: zonda_ui.Out) {
     match event {
         .ProjectChanged => {
             let was_applied = s.launch_applied
+            s.leave_draft()
             s.pane.reset_for_project()
             s.preview_cache.clear_all()
             s.preview_dims = Map.new()
@@ -1079,6 +1094,7 @@ pub fn hear(mut s: State, event: zonda_ui.Event, desk: zonda_ui.Desk, mut out: z
                 s.composer_input = ""
                 s.pane.set_preferred_thread_id(.None)
             }
+            s.find_draft(desk)
             bootstrap_chat(mut s, desk, mut out)
         }
         .Connected => {
@@ -1253,7 +1269,8 @@ priv fn handle_answer(
                         return
                     }
                     if profile != .Mock {
-                        s.pane.set_agent_status(profile, report.status)
+                        s.pane.set_agent_status(profile, report.status.clone())
+                        out.ask(.Ai(.Seen(report.clone())))
                     }
                     s.pane.apply_agent_status_config(profile, report.session_config, report.prompt_capabilities)
                 }
@@ -1411,6 +1428,7 @@ priv fn handle_answer(
                         let prompt = std.mem.replace(mut s.pending_prompt, .None) ?? (if pending_submit is .Some(p) { p.prompt.clone() } else { "" })
                         s.submit_pending = false
                         s.asked = .None
+                        s.waiting.is_sent(ack.project_dir, ack.thread_id, ack.turn_id, prompt, pending_attachments)
                         if desk.is_open(ack.project_dir) {
                             s.pane.begin_optimistic_turn(
                                 ack.thread_id.clone(),
@@ -1470,13 +1488,16 @@ priv fn handle_answer(
                 s.pane.set_listing(move listing)
                 if wanted is .Some(tid) {
                     request_thread(desk, mut out, tid)
+                    return
                 }
             }
         }
+        s.waiting.is_listing = false
         // On error, keep the existing list on screen (never wipe on transient refresh failure).
         return
     }
     if tag == TAG_GET || tag == TAG_START {
+        s.waiting.is_listing = false
         match result {
             .Ok(body) => {
                 let decoded = try decode_chat_thread_response(body)
