@@ -614,6 +614,75 @@ test "a cut that can't save its history puts the transcript file back" {
     }
 }
 
+priv fn tc_set_mode(path: str, mode: u32) needs { std.sys.Fs } fails { std.sys.IoError } {
+    let fd = std.sys.Fs.open(path, .Read)?
+    defer std.sys.Fs.close_quiet(move fd)
+    std.sys.set_file_mode(fd, mode)?
+}
+
+// Going back to a snapshot whose transcripts are gone writes their files again.
+test "a commit that fails after writing new transcript files removes them" {
+    provide { std.sys.Host } {
+        // What can't be written: a later transcript, `zonda.json`, or the history.
+        for step in ["transcript", "project", "history"] {
+            let td = std.test.TempDir.new_in("/tmp", "zonda_182")?
+            defer std.test.TempDir.close_quiet(move td)
+            let doc = tc_doc("tr-1", "en", [("a", 0, 200), ("b", 200, 400)])
+            let f = tc_folder(td.path(), doc, 400, 0)?
+            let store = ProjectStore.open(f.dir)?
+            let empty = zonda.doc.Project.new("Empty", "2026-12-15T12:00:00Z")?
+            let _ = store.commit(tc_tx(.RestoreDocument { document: move empty, copy_docs: Map.new() })?, "2026-12-15T12:01:00Z")?
+            std.sys.Fs.remove(f.transcript)?
+            // Somebody else's file in the same folder stays.
+            let other = "${f.dir}/assets/transcripts/other.json"
+            std.sys.Fs.write(other, std.bytes.of_str("mine"))?
+
+            let restored = f.project.clone()
+            let transcripts: Map<str, Option<zonda.doc.TranscriptDocument>> = Map.new()
+            transcripts.insert("tr-1", .Some(doc.clone()))
+            if step == "transcript" {
+                // Every temporary name that writing the second file would try is taken.
+                let (pid, _seed) = std.sys.Fs.temp_seed("tr-2.json")
+                for seq in 0..64u64 {
+                    std.sys.Fs.write("${f.dir}/assets/transcripts/.tr-2.json.tmp.$pid.$seq", std.bytes.of_str("taken"))?
+                }
+                let second = tc_doc("tr-2", "en", [("a", 0, 200)])
+                restored.transcripts.insert("tr-2", tc_asset(second)?)
+                transcripts.insert("tr-2", .Some(second.clone()))
+            }
+            let tx = zonda.proto.Transaction.new("Go back", [
+                .RestoreDocument { document: move restored, copy_docs: Map.new() },
+                .RestoreTranscriptDocs { transcripts: move transcripts },
+            ])?
+            let json = std.sys.Fs.read(f.json)?
+            let locked: str = if step == "history" { "${f.dir}/.zonda" } else { f.dir.clone() }
+            if step != "transcript" { tc_set_mode(locked, 0o555)? }
+            let failed = try store.commit(tx, "2026-12-15T12:02:00Z")
+            if step != "transcript" { tc_set_mode(locked, 0o755)? }
+
+            assert failed is .Err(.Doc(.Io { .. }))
+            assert std.sys.Fs.read(f.json)? == json
+            assert store.revision() == 1
+            let names: Vec<str> = []
+            for entry in std.sys.Fs.list("${f.dir}/assets/transcripts")? {
+                if !entry.name.starts_with(".") { names.push(entry.name.clone()) }
+            }
+            names.sort()
+            let left: str = "$step:"
+            for name in names { left = "$left $name" }
+            assert left == "$step: other.json"
+            assert std.sys.Fs.read(other)? == std.bytes.of_str("mine")
+
+            // Nothing is in the way of the same change later on.
+            if step != "transcript" {
+                let _ = store.commit(tx, "2026-12-15T12:03:00Z")?
+                assert store.transcript_doc("tr-1") == .Some(doc.clone())
+                assert std.sys.Fs.exists(f.transcript)?
+            }
+        }
+    }
+}
+
 test "replacing the whole project unloads transcripts whose bytes no longer match" {
     let doc = tc_doc("tr-1", "en", [("a", 0, 200), ("um", 200, 400)])
     let project = tc_project(doc, 400, 0)?
