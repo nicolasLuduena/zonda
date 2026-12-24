@@ -1,0 +1,85 @@
+/// How wide the letters of the window's fonts are, for text that is laid out before it is drawn.
+///
+/// `ui` measures single strings for `draw`, but it remembers only about a thousand of them and
+/// guesses beyond that. A long chat needs more, so the window's owner learns the letters once
+/// (`FontWidths.learn`) and hands them to whatever lays text out.
+namespace kit
+
+/// The size that letters are measured at. Other sizes are proportional.
+priv const GAUGE_PT: f32 = 12.5
+priv const GAUGE: str = "Ma. WAve, \"To\" 0123"
+/// The faces of running text. The two monospaced ones have one width and no kerning.
+priv const LEARNED_FACES: [u8; 5] = [ui.FACE_REGULAR, ui.FACE_MEDIUM, ui.FACE_SEMIBOLD, ui.FACE_MONO, ui.FACE_TABULAR_MONO]
+priv const FIRST_LETTER: u8 = 32u8
+priv const LAST_LETTER: u8 = 126u8
+
+priv struct FaceWidths {
+    face: u8
+    /// The width of `GAUGE` when the letters were measured: it changes with the font or the scale.
+    gauge: f32
+    letters: GlyphWidths
+}
+
+pub struct FontWidths {
+    priv faces: Vec<FaceWidths>
+    /// Changes when the widths do, for whoever keeps something that was laid out with them.
+    pub revision: u64
+}
+
+/// Knows no letter yet: each is then measured by `ui`.
+pub fn FontWidths.new() -> FontWidths { FontWidths { faces: [], revision: 0u64 } }
+
+/// Measures the ASCII letters and their kerning again if the fonts or the scale of the window are
+/// not those that are known. `measure(text, size_pt, face)` gives 0 while there is no window.
+/// Says whether widths changed.
+pub fn FontWidths.learn(mut f: FontWidths, measure: |str, f32, u8| -> f32) -> bool {
+    let changed = false
+    for i in 0u64..LEARNED_FACES.len {
+        let face = LEARNED_FACES[i]
+        let gauge = measure(GAUGE, GAUGE_PT, face)
+        if !(gauge > 0.0) || i < f.faces.len() && f.faces[i].gauge == gauge { continue }
+        // The bundled fonts have no medium weight, so two faces are often the same font.
+        let same: Option<GlyphWidths> = .None
+        for j in 0u64..std.num.min(i, f.faces.len()) {
+            if f.faces[j].gauge == gauge { same = .Some(f.faces[j].letters.clone()); break }
+        }
+        let letters = match move same { .Some(known) => known, .None => letters_of(is_mono(face)) { part => measure(part, GAUGE_PT, face) } }
+        let now = FaceWidths { face, gauge, letters: move letters }
+        if i < f.faces.len() { f.faces[i] = move now } else { f.faces.push(move now) }
+        changed = true
+    }
+    if changed { f.revision += 1u64 }
+    changed
+}
+
+priv fn is_mono(face: u8) -> bool { face == ui.FACE_MONO || face == ui.FACE_TABULAR_MONO }
+
+priv fn letters_of(is_mono: bool, measure: |str| -> f32) -> GlyphWidths {
+    let out = GlyphWidths.new()
+    for b in FIRST_LETTER..=LAST_LETTER {
+        out.keep_letter(b, measure(std.text.from_utf8_lossy([b])))
+    }
+    if is_mono { return out }
+    for a in FIRST_LETTER..=LAST_LETTER {
+        for b in FIRST_LETTER..=LAST_LETTER { out.keep_pair(a, b, measure(std.text.from_utf8_lossy([a, b]))) }
+    }
+    out
+}
+
+/// How much `text[at..end]`, one character, adds to a line in `font` after the character that
+/// starts at `from`; `from` is `at` when nothing in that font is before it.
+fn FontWidths.advance(f: FontWidths, text: str, from: u64, at: u64, end: u64, font: ui.Font, measure: |str, ui.Font| -> f32) -> f32 {
+    // Monospaced letters and ideographs have no kerning, and ideographs too many pairs to measure.
+    let unkerned = is_mono(font.face) || is_ideograph(std.text.scalar_at(text, from)) || is_ideograph(std.text.scalar_at(text, at))
+    let first = if unkerned { at } else { from }
+    let whole = f.width(text, first, end, font, measure)
+    if first == at { whole } else { whole - f.width(text, first, at, font, measure) }
+}
+
+priv fn FontWidths.width(f: FontWidths, text: str, at: u64, end: u64, font: ui.Font, measure: |str, ui.Font| -> f32) -> f32 {
+    for one in f.faces {
+        if one.face != font.face { continue }
+        if one.letters.known(text, at, end) is .Some(w) { return w * font.size_pt / GAUGE_PT }
+    }
+    measure("${text[at..end]}", font)
+}

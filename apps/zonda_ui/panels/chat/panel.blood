@@ -79,6 +79,8 @@ pub struct State {
 
 pub enum Msg {
     Nothing
+    /// Somebody selects or copies some of the chat's text.
+    Text(kit.TextAct)
     SelectProfile(zonda.chats.AgentProfileKind)
     SelectThread(str)
     NewThread
@@ -109,6 +111,8 @@ pub enum Msg {
     ToggleCompareTurn { thread_id: str, turn_id: str }
     UndoTurn { thread_id: str, turn_id: str }
     ScrollTurns { dy: f32, view_h: f32 }
+    /// The output of an open step moves to `y` in its box.
+    ScrollStep { tool_call_id: str, y: f32 }
     BeginOptimisticTurn {
         thread_id: str
         turn_id: str
@@ -169,6 +173,12 @@ priv fn chat_body_memo_rev(s: State, desk: zonda_ui.Desk, avail_w: f32, view_h: 
     h = (h ^ cmp_active) * 0x1000_0000_01B3u64
     let mode_tag: u64 = match desk.layout.mode() { .ChatFirst => 1u64, .EditorFirst => 2u64 }
     h = (h ^ mode_tag) * 0x1000_0000_01B3u64
+    h = (h ^ desk.text.fonts.revision) * 0x1000_0000_01B3u64
+    if desk.text.selection is .Some(sel) && sel.owner.starts_with(TEXT_OWNER) {
+        h = mix_str_hash(h, sel.owner)
+        h = (h ^ sel.span().from) * 0x1000_0000_01B3u64
+        h = (h ^ sel.span().to) * 0x1000_0000_01B3u64
+    }
     let w_bucket = std.f32.round(avail_w * 4.0).to_u64()
     h = (h ^ w_bucket) * 0x1000_0000_01B3u64
     let h_bucket = std.f32.round(std.num.max<f32>(0.0, view_h) * 4.0).to_u64()
@@ -186,19 +196,33 @@ pub fn view(mut v: ui.View<Msg>, s: State, desk: zonda_ui.Desk) {
         view_context_bar(mut v, s, desk)
         view_thread_bar(mut v, s, desk, avail_w)
         if !pane_unreadable_chats(s.pane).is_empty() {
-            kit.banner(
-                mut v,
-                "chat-unreadable-notice",
-                .Warning,
-                unreadable_chats_notice(desk, s.pane),
-                desk.theme,
-            )
+            chat_banner(mut v, "chat-unreadable-notice", .Warning, unreadable_chats_notice(desk, s.pane), avail_w, desk)
         }
         if pane_chat_error(s.pane) is .Some(err) {
-            kit.banner(mut v, "chat-error-banner", .Error, err, desk.theme)
+            chat_banner(mut v, "chat-error-banner", .Error, err, avail_w, desk)
         }
         view_messages(mut v, s, desk, avail_w)
     }
+}
+
+/// What the owners of the chat's texts start with, so that a selection elsewhere doesn't draw it anew.
+const TEXT_OWNER: str = "chat/"
+
+fn text_msg(move act: kit.TextAct) -> Msg { .Text(move act) }
+
+/// Where a text of the chat stands. `key` names it, among the texts of `thread_id` if there is one.
+fn text_spot(thread_id: str, key: str, width: f32) -> kit.TextSpot { kit.TextSpot { owner: "$TEXT_OWNER$thread_id/$key", width } }
+
+/// `text_spot` in a turn of the open thread.
+fn turn_spot(mut v: ui.View<Msg>, s: State, key: str, width: f32) -> kit.TextSpot {
+    let .Some(thread) = s.pane.active_thread_val else { return text_spot("", key, width) }
+    let spot = text_spot(thread.id, key, width)
+    if is_long_thread(thread) { spot.list_h = .Some(long_thread_h(mut v)) }
+    spot
+}
+
+priv fn chat_banner(mut v: ui.View<Msg>, key: str, tone: kit.BannerTone, message: str, width: f32, desk: zonda_ui.Desk) {
+    kit.selectable_banner(mut v, key, tone, message, text_spot("", key, width), desk.text, desk.theme, text_msg)
 }
 
 pub fn view_composer(mut v: ui.View<Msg>, s: State, desk: zonda_ui.Desk) {
@@ -450,6 +474,23 @@ priv fn mark_pending_previews(mut s: State, desk: zonda_ui.Desk) {
         if !s.preview_cache.is_tracked(job.key) {
             s.preview_cache.mark_in_flight(job.key.clone())
             s.preview_jobs.push(move job)
+        }
+    }
+}
+
+/// Scrolls the messages of a long thread, which are drawn a windowful at a time.
+priv fn scroll_turns(mut s: State, dy: f32, view_h: f32) {
+    if std.f32.is_finite(view_h) && view_h > 1.0 {
+        s.turn_viewport_h = view_h
+    }
+    if std.f32.is_finite(dy) {
+        let max_y = max_virtual_turn_scroll(s.pane, s.turn_viewport_h)
+        let next = std.num.clamp<f32>(s.turn_scroll_y + dy, 0.0, max_y)
+        s.turn_scroll_y = next
+        if dy < 0.0 {
+            s.scrolled_by_hand = true
+        } else if dy > 0.0 && next >= max_y - 1.0 {
+            s.scrolled_by_hand = false
         }
     }
 }
@@ -819,7 +860,10 @@ pub fn on(mut s: State, msg: Msg, desk: zonda_ui.Desk, mut out: zonda_ui.Out, mu
             }
         }
         .RefreshList => request_list(desk, mut out)
+        .Text(.Scroll { dy, list_h }) => scroll_turns(mut s, dy, list_h)
+        .Text(act) => out.answer_text(act)
         .ToggleStep(tool_call_id) => {
+            out.end_press(desk)
             let _ = s.pane.toggle_step_expanded(tool_call_id)
             // Once nothing new can arrive, the row just clicked matters more than the end of the turn.
             if !pane_is_turn_running(s.pane) {
@@ -892,21 +936,8 @@ pub fn on(mut s: State, msg: Msg, desk: zonda_ui.Desk, mut out: zonda_ui.Out, mu
             }
         }
         .UndoTurn { thread_id, turn_id } => trigger_undo_turn(mut s, thread_id, turn_id, desk, mut out)
-        .ScrollTurns { dy, view_h } => {
-            if std.f32.is_finite(view_h) && view_h > 1.0 {
-                s.turn_viewport_h = view_h
-            }
-            if std.f32.is_finite(dy) {
-                let max_y = max_virtual_turn_scroll(s.pane, s.turn_viewport_h)
-                let next = std.num.clamp<f32>(s.turn_scroll_y + dy, 0.0, max_y)
-                s.turn_scroll_y = next
-                if dy < 0.0 {
-                    s.scrolled_by_hand = true
-                } else if dy > 0.0 && next >= max_y - 1.0 {
-                    s.scrolled_by_hand = false
-                }
-            }
-        }
+        .ScrollTurns { dy, view_h } => scroll_turns(mut s, dy, view_h)
+        .ScrollStep { tool_call_id, y } => s.pane.scroll_step(tool_call_id, y)
         .BeginOptimisticTurn { thread_id, turn_id, turn_index, prompt, started_at, attachments } => {
             s.pane.begin_optimistic_turn(thread_id, turn_id, turn_index, prompt, started_at)
             s.turn_just_sent = true
