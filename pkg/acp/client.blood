@@ -61,6 +61,7 @@ pub linear struct AcpSession {
     priv profile_kind: AgentProfileKind
     priv initialize: InitializeResult
     priv session_id: str
+    priv was_reopened: bool
     priv limits: AcpLimits
     priv next_id: u64
     priv closed: bool
@@ -98,7 +99,7 @@ pub fn AcpSession.initialize_only(
     profile: AgentProfile,
     cwd: str,
 ) -> AcpSession needs { std.sys.Process, std.sys.Fs, std.sys.Clock, std.sys.Env } fails { AcpError } {
-    AcpSession.spawn_with_context_options(profile, cwd, [], .None, false)?
+    AcpSession.spawn_with_context_options(profile, cwd, [], .None, false, .None)?
 }
 
 /// Spawns the configured ACP agent directly via OS argv (no shell interpolation), performs the
@@ -110,7 +111,19 @@ pub fn AcpSession.spawn_with_context(
     mcp_servers: Vec<McpServerConfig>,
     initial_context: Option<ClientSessionContext>,
 ) -> AcpSession needs { std.sys.Process, std.sys.Fs, std.sys.Clock, std.sys.Env } fails { AcpError } {
-    AcpSession.spawn_with_context_options(profile, cwd, mcp_servers, initial_context, true)?
+    AcpSession.spawn_with_context_options(profile, cwd, mcp_servers, initial_context, true, .None)?
+}
+
+/// As [`AcpSession.spawn_with_context`], but goes on with the agent's own session `saved` when the
+/// agent can: see [`AcpSession.was_reopened`]. Whatever goes wrong with that leads to a new session.
+pub fn AcpSession.spawn_reopening(
+    profile: AgentProfile,
+    cwd: str,
+    mcp_servers: Vec<McpServerConfig>,
+    initial_context: Option<ClientSessionContext>,
+    saved: str,
+) -> AcpSession needs { std.sys.Process, std.sys.Fs, std.sys.Clock, std.sys.Env } fails { AcpError } {
+    AcpSession.spawn_with_context_options(profile, cwd, mcp_servers, initial_context, true, .Some(saved.clone()))?
 }
 
 priv fn AcpSession.spawn_with_context_options(
@@ -119,6 +132,7 @@ priv fn AcpSession.spawn_with_context_options(
     mcp_servers: Vec<McpServerConfig>,
     initial_context: Option<ClientSessionContext>,
     require_session: bool,
+    saved_session: Option<str>,
 ) -> AcpSession needs { std.sys.Process, std.sys.Fs, std.sys.Clock, std.sys.Env } fails { AcpError } {
     profile.validate()?
     for server in mcp_servers {
@@ -192,8 +206,11 @@ priv fn AcpSession.spawn_with_context_options(
             agent_version: .None,
             supports_mcp_http: false,
             prompt_capabilities: PromptCapabilities {},
+            resumes_sessions: false,
+            loads_sessions: false,
         },
         session_id: "",
+        was_reopened: false,
         limits: profile.limits,
         next_id: 1,
         closed: false,
@@ -265,6 +282,8 @@ priv fn AcpSession.spawn_with_context_options(
         agent_version,
         supports_mcp_http,
         prompt_capabilities,
+        resumes_sessions: offers_resume(init_result),
+        loads_sessions: offers_load(init_result),
     }
 
     if !require_session {
@@ -309,6 +328,18 @@ priv fn AcpSession.spawn_with_context_options(
     new_params_buf.push_byte('}')
     let new_params = new_params_buf.into_str_lossy()
 
+    if saved_session is .Some(saved) && session.offers_reopening() && is_safe_session_id(saved) {
+        match (try session.reopen(saved, new_params)) {
+            .Ok(_) => return session,
+            // The agent answered, so it can still be asked for a new session.
+            .Err(.RpcError { .. }) if !session.closed => (),
+            .Err(_) => {
+                session.close()
+                return AcpSession.spawn_with_context_options(profile, cwd, mcp_servers, initial_context, require_session, .None)?
+            },
+        }
+    }
+
     let new_attempt = try session.send_rpc("session/new", new_params)
     let new_result = match move new_attempt {
         .Ok(val) => val,
@@ -337,7 +368,54 @@ priv fn AcpSession.spawn_with_context_options(
     session
 }
 
+/// Has the agent go on with its session `saved`, with the params of `session/new`. What it replays
+/// is read and dropped: with no turn running, only settings are taken in. After a failure other
+/// than an answer of the agent, the process is no use any more.
+priv fn AcpSession.reopen(mut s: AcpSession, saved: str, new_params: str) needs { std.sys.Process, std.sys.Clock } fails { AcpError } {
+    let method = if s.initialize.resumes_sessions { "session/resume" } else { "session/load" }
+    let request_id = s.next_id
+    s.next_id = sat_add_u64(s.next_id, 1)
+    let msg = "{\"jsonrpc\":\"2.0\",\"id\":$request_id,\"method\":\"$method\",\"params\":{\"sessionId\":${std.json.encode(saved)},${new_params[1..]}}"
+    if msg.len() > s.limits.max_outbound_rpc_bytes {
+        fail AcpError.MessageTooLarge { actual: msg.len(), max: s.limits.max_outbound_rpc_bytes }
+    }
+    let deadline = sat_add_u64(std.sys.Clock.now(), REOPEN_TIMEOUT_NS)
+    s.write_raw_line_within(msg, deadline)?
+
+    let messages: u64 = 0
+    let bytes: u64 = 0
+    loop {
+        // Lines that are there already are read without waiting, and there may be no end of them.
+        if std.sys.Clock.now() >= deadline { fail AcpError.Protocol { reason: "timed out waiting for ACP `$method` response" } }
+        let .Line(line) = s.read_bounded_line_until(.Some(deadline))? else { fail AcpError.SessionClosed }
+        messages += 1
+        bytes += line.len()
+        if messages > MAX_REPLAY_MESSAGES || bytes > MAX_REPLAY_BYTES {
+            fail AcpError.Protocol { reason: "ACP `$method` replays too much" }
+        }
+        if line.is_empty() { continue }
+        let value = s.parse_incoming_frame(line)?
+        let answer = s.handle_incoming_json(value, .Some(request_id))
+        // An answer to a request of the agent may not have gone out.
+        if s.closed { fail AcpError.SessionClosed }
+        let .Some(outcome) = move answer else { continue }
+        let result = match move outcome { .Ok(v) => v, .Err(e) => fail e }
+        s.session_id = saved.clone()
+        s.was_reopened = true
+        // An agent may also have told its settings during the replay, and leave them out here.
+        let config = SessionConfigState.parse_from_session_new(result)
+        if !config.options.is_empty() { s.session_config = config }
+        return
+    }
+}
+
 pub fn AcpSession.session_id(s: AcpSession) -> str { s.session_id.clone() }
+/// Whether this is the session that [`AcpSession.spawn_reopening`] was asked for.
+pub fn AcpSession.was_reopened(s: AcpSession) -> bool { s.was_reopened }
+/// Whether a later process of this agent can go on with this session.
+pub fn AcpSession.can_reopen(s: AcpSession) -> bool {
+    s.offers_reopening() && is_safe_session_id(s.session_id)
+}
 pub fn AcpSession.initialize_result(s: AcpSession) -> InitializeResult { s.initialize.clone() }
 pub fn AcpSession.profile_kind(s: AcpSession) -> AgentProfileKind { s.profile_kind }
 pub fn AcpSession.limits(s: AcpSession) -> AcpLimits { s.limits }

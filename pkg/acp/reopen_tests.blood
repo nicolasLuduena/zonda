@@ -1,0 +1,112 @@
+/// Reopening sessions, with the mock agent of `apps/mock_acp` (see [[built_mock_acp]]) and with shell
+/// scripts for what no honest agent does.
+namespace zonda.acp
+
+priv fn reopen_mock(args: str, folder: str, saved: str) -> AcpSession needs { std.sys.Process, std.sys.Fs, std.sys.Clock, std.sys.Env } fails { AcpError } {
+    AcpSession.spawn_reopening(mock_profile(args.split(" "), AcpLimits.default())?, folder, [], .None, saved)?
+}
+
+/// What the agent says it is and has, after a prompt that asks for it.
+priv fn echo_of(mut session: AcpSession) -> (str, u64) needs { std.sys.Process, std.sys.Clock } fails { AcpError } {
+    session.start_prompt("[acp-echo-context]")?
+    let (events, _) = session.collect_events_within(STEP_TIMEOUT_NS)?
+    let text = ""
+    for event in events { if event is .MessageChunk { text: more } { text.push(more) } }
+    (text, events.len())
+}
+
+test "an agent goes on with the saved session" {
+    provide { std.sys.SystemProcess, std.sys.SystemFs, std.sys.Clock.Live, std.sys.SystemEnv } {
+        for args in ["--resume --load", "--resume", "--load --replay 3"] {
+            let session = reopen_mock(args, "/tmp", "mock-session-77")?
+            defer session.close()
+            assert session.was_reopened() && session.session_id() == "mock-session-77" && session.can_reopen()
+            assert echo_of(mut session)?.0.contains("\"session_id\":\"mock-session-77\"")
+        }
+    }
+}
+
+test "what an agent replays is in no turn and takes no room, but its settings count" {
+    provide { std.sys.SystemProcess, std.sys.SystemFs, std.sys.Clock.Live, std.sys.SystemEnv } {
+        // More messages than the queue holds.
+        let session = reopen_mock("--load --replay 500 --config-mode full", "/tmp", "mock-session-77")?
+        defer session.close()
+        assert session.was_reopened()
+        assert session.queued_items.is_empty() && session.queued_bytes == 0
+        assert session.session_config().model_option() is .Some(model) && model.current_value == "opus-4"
+        let (text, events) = echo_of(mut session)?
+        // The echo and the end of the turn.
+        assert events == 2 && !text.contains("old answer")
+    }
+}
+
+test "an agent that cannot reopen the session gets a new one" {
+    provide { std.sys.SystemProcess, std.sys.SystemFs, std.sys.Clock.Live, std.sys.SystemEnv } {
+        for args in ["--no-mcp-http", "--resume --reopening refuses", "--load --replay 3 --reopening refuses", "--resume --reopening ends",
+            "--load --replay 3 --reopening ends", "--load --replay 3 --reopening oversized"] {
+            let session = reopen_mock(args, "/tmp", "mock-session-77")?
+            defer session.close()
+            assert !session.was_reopened() && session.session_id() == "mock-session-1"
+            let (text, events) = echo_of(mut session)?
+            assert events == 2 && text.contains("\"session_id\":\"mock-session-1\"")
+        }
+    }
+}
+
+test "an agent that hangs while it reopens is replaced" {
+    provide { std.sys.SystemProcess, std.sys.SystemFs, std.sys.Clock.Live, std.sys.SystemEnv } { provide { HurriedClock } {
+        let session = reopen_mock("--load --reopening hangs", "/tmp", "mock-session-77")?
+        defer session.close()
+        assert !session.was_reopened() && session.session_id() == "mock-session-1"
+    } }
+}
+
+/// An agent that answers `session/load` with what the shell command `replay` prints, and notes
+/// every start in the file `starts` of `folder`.
+priv fn replaying(folder: str, replay: str) -> AgentProfile {
+    let script = "cd '${folder}'; echo x >> starts; while read -r line; do case \"$$line\" in *initialize*) echo '{\"jsonrpc\":\"2.0\",\"id\":1,\"result\":{\"protocolVersion\":1,\"agentCapabilities\":{\"loadSession\":true}}}' ;; *session/new*) echo '{\"jsonrpc\":\"2.0\",\"id\":2,\"result\":{\"sessionId\":\"new\"}}' ;; *session/load*) ${replay} ;; esac; done"
+    let profile = AgentProfile.custom(.Mock, "sh", ["-c", script])
+    profile.limits.max_message_bytes = 16 * 1024 * 1024
+    profile.limits.shutdown_grace_ms = 100
+    profile
+}
+
+test "a replay without end is cut off by its messages and by its bytes" {
+    provide { std.sys.SystemProcess, std.sys.SystemFs, std.sys.Clock.Live, std.sys.SystemEnv } {
+        let tmp = std.r#test.TempDir.with_prefix("zonda-replay")?
+        defer tmp.close_quiet()
+        std.sys.write_text(tmp.join("large")?, output_line("[{\"type\":\"image\",\"data\":\"${"A".repeat(12 * 1024 * 1024)}\"}]"))?
+        for replay in ["yes '{}'", "while :; do cat large; done"] {
+            let began = std.sys.Clock.now()
+            let session = AcpSession.spawn_reopening(replaying(tmp.path(), replay), tmp.path(), [], .None, "old")?
+            defer session.close()
+            assert !session.was_reopened() && session.session_id() == "new"
+            // Not only because the time was up.
+            assert std.sys.Clock.now() - began < REOPEN_TIMEOUT_NS
+        }
+        assert std.sys.Fs.read_text(tmp.join("starts")?)? == "x\nx\nx\nx\n"
+    }
+}
+
+test "a stream that never pauses is cut off when the time is up" {
+    provide { std.sys.SystemProcess, std.sys.SystemFs, std.sys.Clock.Live, std.sys.SystemEnv } {
+        let tmp = std.r#test.TempDir.with_prefix("zonda-replay")?
+        defer tmp.close_quiet()
+        provide { HurriedClock } {
+            let session = AcpSession.spawn_reopening(replaying(tmp.path(), "while :; do echo '{}'; sleep 0.01; done"), tmp.path(), [], .None, "old")?
+            defer session.close()
+            assert !session.was_reopened() && session.session_id() == "new"
+        }
+    }
+}
+
+test "only a plain name is given to an agent as a saved session" {
+    for id in ["mock-session-1", "ses_2f1b", "3f1c0a52-7c1e-4a57-9a59-5b8f0f0d5b1e", "a.b:c"] { assert is_safe_session_id(id) }
+    for id in ["", "-p", "--resume", "../other", "a/b", "a\\b", "a..b", ".hidden", "a b", "a\nb", "a\u{0}", "sesión", "x".repeat(129)] { assert !is_safe_session_id(id) }
+    provide { std.sys.SystemProcess, std.sys.SystemFs, std.sys.Clock.Live, std.sys.SystemEnv } {
+        // The mock agent would take this name.
+        let session = reopen_mock("--resume", "/tmp", "mock-session-/../../x")?
+        defer session.close()
+        assert !session.was_reopened() && session.session_id() == "mock-session-1"
+    }
+}
