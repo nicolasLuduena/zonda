@@ -12,7 +12,7 @@ const S = {
   ais: null, agent: null, sim: 'ready', link: null, queue: [], skip: false, choose: false, other: false, aim: false, text: '', kits: clone(KITS), newkit: false, toast: null, ren: null, nam: null, guide: false, edit: null,
 };
 // Named by the account people have. Each runs on an ACP agent Zonda installs: Claude Code, Codex, Gemini CLI, OpenCode.
-const AIS = [['claude', 'Claude', 'Your Claude account'], ['codex', 'ChatGPT', 'Your ChatGPT account'], ['gemini', 'Gemini', 'Your Google account'], ['opencode', 'OpenCode', 'Any other AI provider']];
+const AIS = [['claude', 'Claude', 'Your Claude account'], ['codex', 'ChatGPT', 'Your ChatGPT account'], ['gemini', 'Gemini', 'Your Google account'], ['opencode', 'OpenCode', 'Free models, no account needed']];
 const SIMS = { ready: ['claude', { claude: 'ready', codex: 'out', gemini: 'absent', opencode: 'absent' }], none: [null, { claude: 'absent', codex: 'absent', gemini: 'absent', opencode: 'absent' }], out: ['claude', { claude: 'out', codex: 'absent', gemini: 'absent', opencode: 'absent' }] };
 [S.agent, S.ais] = clone(SIMS.ready);
 const aiName = id => AIS.find(a => a[0] === id)?.[1], ready = () => S.ais[S.agent] === 'ready', who = () => ready() ? aiName(S.agent) : 'your AI';
@@ -61,9 +61,10 @@ function link(id) {
   set({ aim: false, other: false });
   if (S.ais[id] === 'ready') { set({ agent: id, choose: false }); return $('#reply')?.focus(); }
   const run = { id, get: S.ais[id] === 'absent', at: S.ais[id] === 'absent' ? 'get' : 'sign' }, then = (ms, fn) => setTimeout(() => S.link === run && (fn(), draw()), ms);
-  const sign = () => { run.at = 'sign'; S.ais[id] = 'out'; then(2600, () => { run.at = 'done'; S.ais[id] = 'ready'; S.agent = id; then(1000, () => { set({ link: null, choose: false }); $('#reply')?.focus(); S.queue.splice(0).forEach((q, i) => setTimeout(work, i * 1500, ...q)); }); }); };
+  const done = () => { run.at = 'done'; S.ais[id] = 'ready'; S.agent = id; then(1000, () => { set({ link: null, choose: false }); $('#reply')?.focus(); S.queue.splice(0).forEach((q, i) => setTimeout(work, i * 1500, ...q)); }); };
+  const sign = () => { run.at = 'sign'; S.ais[id] = 'out'; then(2600, done); };
   set({ link: run });
-  if (run.get) then(2000, () => { if (id === 'opencode' && !S.tried) { S.tried = true; run.at = 'fail'; } else sign(); }); else sign();
+  if (run.get) then(2000, () => { if (id === 'opencode' && !S.tried) { S.tried = true; run.at = 'fail'; } else id === 'opencode' ? done() : sign(); }); else sign();
 }
 const simulate = sim => { const [agent, ais] = clone(SIMS[sim]); set({ sim, agent, ais, link: null, queue: [], skip: false, choose: false, other: false, aim: false, tried: false }); };
 function Connect({ big }) {
@@ -73,12 +74,12 @@ function Connect({ big }) {
     <div class="ais">${[...AIS].sort((a, b) => (S.ais[a[0]] === 'absent') - (S.ais[b[0]] === 'absent')).map(([id, n, d]) => html`<button key=${id} class=${cx('ai', S.agent === id && ready() && 'on')} onClick=${() => link(id)}><b>${n}</b><span class="dim cut">${d}</span><span class="end">${S.ais[id] === 'ready' ? (S.agent === id ? 'In use' : 'Connected') : S.ais[id] === 'out' ? 'On this computer' : ''}</span></button>`)}</div>
     ${big && html`<button class="btn" onClick=${() => set({ skip: true, choose: false })}>${ready() ? 'Back' : 'Skip for now'}</button>`}${!big && S.other && html`<button class="btn" onClick=${() => set({ other: false })}>Back</button>`}</section>`;
   const n = aiName(L.id), ix = ['get', 'sign', 'done'].indexOf(L.at === 'fail' ? 'get' : L.at);
-  const steps = [L.get ? ['Get ' + n + ' ready', L.at === 'fail' ? 'The download stopped before it finished.' : 'Only needed once'] : [], ['Sign in', 'A page opened in your browser. Finish there and this carries on by itself.'], [n + ' is connected', '']];
+  const steps = [L.get ? ['Get ' + n + ' ready', L.at === 'fail' ? 'The download stopped before it finished.' : 'Only needed once'] : [], L.id === 'opencode' ? [] : ['Sign in', 'A page opened in your browser. Finish there and this carries on by itself.'], [n + ' is connected', '']];
   return html`<section class=${cx('join', big && 'big')} aria-live="polite"><${H}>${L.at === 'done' ? 'All set' : L.at === 'fail' ? `${n} didn’t finish installing` : `Connecting ${n}`}</${H}>
     <ol class="steps">${steps.map(([t, d], i) => { const st = i < ix || L.at === 'done' ? 'ok' : i > ix ? 'next' : L.at === 'fail' ? 'bad' : 'now'; return t && html`<li class=${st}><i /><div><b>${t}</b>${(st === 'now' || st === 'bad') && d && html`<span class="dim">${d}</span>`}</div></li>`; })}</ol>
     ${L.at !== 'done' && html`<div class="acts2">${L.at === 'fail' ? html`<button class="btn main" onClick=${() => link(L.id)}>Try again</button><button class="btn" onClick=${() => set({ link: null, other: S.agent !== null })}>Choose another</button>` : html`${L.at === 'sign' && html`<button class="btn fill" onClick=${stub('Your browser')}>Open the page again</button>`}<button class="btn" onClick=${() => set({ link: null })}>Cancel</button>`}</div>`}</section>`;
 }
-const AiMenu = () => html`<div class="skills" role="dialog" aria-label="AI"><h4>Who answers</h4>${AIS.map(([id, n, d]) => html`<div class=${cx('sk', S.agent === id && ready() && 'on')}><button onClick=${() => link(id)}><b>${n}</b><span class="dim">${S.agent === id && ready() ? 'In use' : S.ais[id] === 'ready' ? 'Connected' : 'Connect ' + d.replace('Your', 'your').replace('Any', 'any')}</span></button></div>`)}</div>`;
+const AiMenu = () => html`<div class="skills" role="dialog" aria-label="AI"><h4>Who answers</h4>${AIS.map(([id, n, d]) => html`<div class=${cx('sk', S.agent === id && ready() && 'on')}><button onClick=${() => link(id)}><b>${n}</b><span class="dim">${S.agent === id && ready() ? 'In use' : S.ais[id] === 'ready' ? 'Connected' : 'Connect ' + (id === 'opencode' ? 'it, no account needed' : d.replace('Your', 'your'))}</span></button></div>`)}</div>`;
 
 /* ---- brand kits: colors, fonts, logo and voice that everything in the project follows ---- */
 const kit = (v = V()) => v.doc[0].kit;

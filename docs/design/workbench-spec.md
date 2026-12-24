@@ -38,10 +38,12 @@ The person picks which AI they use. Everything after that follows by itself, in 
 - **Names people know:** Claude (runs Claude Code), ChatGPT (Codex), Gemini (Gemini CLI), OpenCode. Under each, the account it uses. No "not installed", no agent list with states, no status dot in the top bar, no popover.
 - **One block, `Connect`,** full size on first run, compact in the chat between the conversation and the message box. It is never a dialog and never blocks the editor.
 - **Picking:** "Which AI do you use?", four large buttons, those found on this computer first and marked so.
-- **Connecting:** the same block becomes three lines: get it ready, sign in, connected. A line that isn't needed isn't shown. Each starts the next, and the browser opens by itself. "Open the page again" and Cancel are the only buttons. If the agent wants a code or an API key instead of a browser, its field appears in the sign-in line.
+- **Connecting:** the same block becomes three lines: get it ready, sign in, connected. A line that isn't needed isn't shown. Each starts the next, and the browser opens by itself. "Open the page again" and Cancel are the only buttons.
 - **Done:** the block goes away. First run continues to "What are you making?"; in the chat, waiting messages are sent in order and the message box gets the focus.
+- **No browser sign-in:** no agent takes a pasted code or key through Zonda, so there is never a field for one. For `terminal`, the sign-in line shows the command with Copy, says where to run it, and carries on by itself once a check says it worked. For `api_key`, it says to set the key up in the agent. A browser method always goes first; the others sit behind "Another way to sign in".
+- **OpenCode** works without an account, on free models, so it has no sign-in line. It is always `ready`, so being found is no sign that the person wants it: it never skips the picker unless it was the last AI used.
 - **It fails:** one plain sentence on the line that failed, "Try again" and "Choose another". The raw output sits behind "Details".
-- **Already signed in on this computer:** skip all of it. First run opens on "What are you making?" with "Using Claude" and Change.
+- **Already signed in on this computer:** skip all of it, starting with the last AI used, then Claude, ChatGPT, Gemini. Checking all four takes 1 to 3.5 seconds, 10 without a network: show "What are you making?" at once, never a flash of the picker, and hold a request made meanwhile. First run opens on "What are you making?" with "Using Claude" and Change.
 - **Asking first is fine:** the request appears in the conversation as sent, says it waits, can be removed, and runs once connected. Typed text is never lost.
 - **Signed out later:** the block says "Claude signed out" with Sign in and "Use another AI". The conversation stays.
 - **Switching:** the button in the message box. The AI in use keeps working until the new one is connected.
@@ -49,8 +51,8 @@ The person picks which AI they use. Everything after that follows by itself, in 
 
 Contract (built in A1):
 
-- `ChatAgentState` gains `signed_out`. `ChatAgentStatusResponse` gains `auth_methods: [{ id, name, description }]`.
-- `POST /v1/chats/agent-sign-in` with `profile`, optional `method_id`, optional `project_dir`, answers `ChatAgentStatusResponse`.
+- `ChatAgentState` gains `signed_out`. `ChatAgentStatusResponse` gains `auth_methods: [{ id, name, description, kind, terminal? }]`, where `kind` is `browser`, `terminal` or `api_key`. Details per agent: `docs/agents-connection.md`.
+- `POST /v1/chats/agent-sign-in` with `profile`, optional `method_id`, optional `project_dir`, answers `ChatAgentStatusResponse` once sign-in is over, at most five minutes later. Asking again replaces the running one (409 for the old), hanging up cancels it.
 - `project_dir` becomes optional for agent status and install too: first run has no project.
 
 ## Rules for every task
