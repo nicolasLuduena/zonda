@@ -179,6 +179,10 @@ Starter globs (test-author commits extend this list as acceptance tests and fixt
 - `crates/zonda-ui/tests/acceptance_project_scoped_edits.rs`
 - `blood/pkg/data/acceptance_no_auto_export_tests.blood`
 - `blood/pkg/acp/acceptance_no_auto_export_tests.blood`
+- `blood/pkg/acp/managed_tests.blood`
+- `blood/pkg/acp/acceptance_managed_auto_update_tests.blood`
+- `blood/apps/zondad/tests/chat_settings_tests.blood`
+- `blood/apps/zondad/tests/acceptance_managed_auto_update_tests.blood`
 
 ## Threat model and adversarial checks
 
