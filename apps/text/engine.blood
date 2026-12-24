@@ -112,9 +112,17 @@ pub fn TextEngine.work_left(e: TextEngine) -> u64 { e.left }
 /// Takes the work of a text that was already drawn for an earlier frame, so that a frame costs the
 /// same whatever was drawn before it.
 pub fn TextEngine.spend_again(mut e: TextEngine, work: u64) fails { TextError } {
-    if work > e.left { fail outlines_too_complex() }
+    if work > e.left { fail frame_too_complex() }
     e.left -= work
 }
+
+/// What to say of a text that `error` refused when it had `work` units and ran out of them. The font
+/// is not to blame when other texts of the frame took the rest.
+fn blame(error: TextError, work: u64, budget: WorkBudget) -> TextError {
+    if budget.left.is_none() && work < MAX_LAYER_WORK { frame_too_complex() } else { error }
+}
+
+fn frame_too_complex() -> TextError { too_much("the texts of this frame take too much work together") }
 
 /// The work units a layer may use now.
 fn TextEngine.layer_work(e: TextEngine) -> u64 { std.num.min(e.left, MAX_LAYER_WORK) }
@@ -279,7 +287,7 @@ pub fn TextEngine.finish_layout(mut e: TextEngine, text: str, p: Paragraph, lang
     let budget = WorkBudget.new(work)
     let laid_out = try lay_out(mut e.fonts, text, p, mut budget)
     e.left -= work - (budget.left ?? 0)
-    let l = laid_out?
+    let l = match move laid_out { .Ok(l) => move l, .Err(error) => fail blame(error, work, budget) }
     if !is_finite(l.content) || !is_finite(l.height) || !is_finite(l.w) { fail invalid("Parley produced non-finite ${p.kind} layout dimensions") }
     let metrics = TextLayoutMetrics { width: l.content, height: l.height, line_count: l.lines.len(), glyph_count: l.glyph_count, language: language.clone() }
     Shaped { layout: l, metrics }
@@ -353,9 +361,12 @@ pub fn TextEngine.rasterize_text_layer(mut e: TextEngine, layer: EvaluatedTextLa
 /// drawn only once. A glyph that draws nothing has the mask `NOTHING`.
 struct GlyphRasters { font: u64, size: f32, coords: Vec<i32>, known: Map<u32, u64> }
 
-const NOTHING: u64 = 0xffffffffffffffff
+/// What an error calls the glyphs of a font.
+const OUTLINES: str = "glyph outlines"
 
-fn outlines_too_complex() -> TextError { too_much("glyph outlines are too complex to rasterize") }
+const NOTHING: u64 = 0xffffffffffffffff
+/// The mask of a glyph that is paid for and not drawn yet.
+const UNDRAWN: u64 = 0xfffffffffffffffe
 
 /// The nearest whole pixel. The limits stand in for what doesn't fit.
 pub fn to_pixel(v: f32) -> i64 {
@@ -368,57 +379,88 @@ pub fn TextEngine.place_glyphs(mut e: TextEngine, l: Layout, max_dim: u32, kind:
     let budget = WorkBudget.new(work)
     let placed = try e.fonts.place_glyphs(l, max_dim, kind, mut budget)
     e.left -= work - (budget.left ?? 0)
-    placed?
+    match move placed { .Ok(p) => move p, .Err(error) => fail blame(error, work, budget) }
 }
 
-fn Fonts.place_glyphs(f: Fonts, l: Layout, max_dim: u32, kind: str, mut budget: WorkBudget) -> Placed needs { TextFfi } fails { TextError } {
+fn Fonts.place_glyphs(mut f: Fonts, l: Layout, max_dim: u32, kind: str, mut budget: WorkBudget) -> Placed needs { TextFfi } fails { TextError } {
     let out = Placed {}
-    let total_bytes: u64 = 0
+    let most = budget.left ?? 0
+    let runs: Vec<PlacedRun> = []
+    for line in l.lines { for run in l.place(line) { runs.push(run.clone()) } }
+
+    // Reading the outlines comes first. It takes the same work at every size, so a refusal holds for
+    // all frames of a caption whose words grow.
     let rasters: Vec<GlyphRasters> = []
+    let groups: Vec<u64> = []
+    let key: Vec<u32> = [READING]
+    for run in runs {
+        let size = l.runs[run.run].size
+        let instance = l.runs[run.run].font
+        let font = f.instances[instance].font
+        let known = rasters.find_index { r => r.font == font && r.size == size && r.coords == f.instances[instance].coords }
+        let group = known ?? rasters.len()
+        if known.is_none() { rasters.push(GlyphRasters { font, size, coords: f.instances[instance].coords.clone(), known: Map.new<u32, u64>() }) }
+        groups.push(group)
+        key.push(instance.to_u32())
+        key.push(group.to_u32())
+        key.push(run.glyphs.len().to_u32())
+        for g in run.glyphs { key.push(g.id) }
+    }
+    if f.refused(key, most) is .Some(font) { fail f.refuse(move key, most, font, OUTLINES, mut budget) }
+    let i: u64 = 0
+    for run in runs {
+        let instance = l.runs[run.run].font
+        let font = f.instances[instance].font
+        let data = f.list[font].data.view_of()
+        let read = OutlineCosts.new(data, f.instances[instance].coords.view_of(), mut budget)
+        let .Some(costs) = read else { fail f.refuse(move key, most, font, OUTLINES, mut budget) }
+        for g in run.glyphs {
+            if g.id > 65535 { fail invalid("glyph id ${g.id} exceeds 16-bit OpenType range") }
+            if rasters[groups[i]].known.contains(g.id) { continue }
+            if !costs.charge(data, g.id, mut budget) { fail f.refuse(move key, most, font, OUTLINES, mut budget) }
+            rasters[groups[i]].known.insert(g.id, if costs.kind == .None { NOTHING } else { UNDRAWN })
+        }
+        i += 1
+    }
+
+    key[0] = DRAWING
+    key.push(max_dim)
+    for r in rasters { key.push(r.size.to_bits()) }
+    if f.refused(key, most) is .Some(font) { fail f.refuse(move key, most, font, OUTLINES, mut budget) }
+    let total_bytes: u64 = 0
     let length: f32 = 0.0
-    for line in l.lines {
-        for run in l.place(line) {
-            let size = l.runs[run.run].size
-            let instance = l.runs[run.run].font
-            let font = f.instances[instance].font
-            let data = f.list[font].data.view_of()
-            // Made first, because HarfBuzz reads the outlines as soon as it draws.
-            let .Some(costs) = OutlineCosts.new(data, f.instances[instance].coords.view_of(), mut budget) else { fail outlines_too_complex() }
-            let known = rasters.find_index { r => r.font == font && r.size == size && r.coords == f.instances[instance].coords }
-            let group = known ?? rasters.len()
-            if known.is_none() { rasters.push(GlyphRasters { font, size, coords: f.instances[instance].coords.clone(), known: Map.new<u32, u64>() }) }
-            for g in run.glyphs {
-                if g.id > 65535 { fail invalid("glyph id ${g.id} exceeds 16-bit OpenType range") }
-                let mask = rasters[group].known.lookup(g.id)
-                if mask.is_none() {
-                    if !costs.charge(data, g.id, mut budget) { fail outlines_too_complex() }
-                    let drawn = NOTHING
-                    if costs.kind != .None {
-                        let steps = outline(f.instances[instance].handle, f.pen, g.id, size / f.list[font].upem)
-                        let .Some(steps) = steps else { fail outlines_too_complex() }
-                        if !steps.is_empty() {
-                            length += outline_length(steps.view_of(), max_dim)?
-                            // Written so that a NaN length is refused too.
-                            if !(length <= MAX_TEXT_OUTLINE_LENGTH) { fail outlines_too_complex() }
-                            let .Some(picture) = rasterize(steps.view_of(), mut budget) else { fail outlines_too_complex() }
-                            if picture.w > 0 && picture.h > 0 {
-                                drawn = out.masks.len()
-                                out.masks.push(move picture)
-                            }
-                        }
+    i = 0
+    for run in runs {
+        let size = l.runs[run.run].size
+        let instance = l.runs[run.run].font
+        let font = f.instances[instance].font
+        let group = groups[i]
+        i += 1
+        for g in run.glyphs {
+            let mask = rasters[group].known.lookup(g.id) ?? NOTHING
+            if mask == UNDRAWN {
+                mask = NOTHING
+                let steps = outline(f.instances[instance].handle, f.pen, g.id, size / f.list[font].upem)
+                let .Some(steps) = steps else { fail f.refuse(move key, most, font, OUTLINES, mut budget) }
+                if !steps.is_empty() {
+                    length += outline_length(steps.view_of(), max_dim)?
+                    // Written so that a NaN length is refused too.
+                    if !(length <= MAX_TEXT_OUTLINE_LENGTH) { fail f.refuse(move key, most, font, OUTLINES, mut budget) }
+                    let .Some(picture) = rasterize(steps.view_of(), mut budget) else { fail f.refuse(move key, most, font, OUTLINES, mut budget) }
+                    if picture.w > 0 && picture.h > 0 {
+                        mask = out.masks.len()
+                        out.masks.push(move picture)
                     }
-                    rasters[group].known.insert(g.id, drawn)
-                    mask = .Some(drawn)
                 }
-                let i = mask ?? NOTHING
-                let .Some(m) = out.masks.get_view(i) else { continue }
-                total_bytes += m.alpha.len()
-                if total_bytes > MAX_TEXT_RASTER_BYTES { fail too_much("${kind} glyph rasterization memory exceeds limit") }
-                // Every picture is within `max_dim` pixels.
-                let left = to_pixel(g.x) + m.left.to_i64()
-                let top = to_pixel(g.y) - m.top.to_i64()
-                out.glyphs.push(PlacedGlyph { left, top, right: left + m.w.to_i64(), bottom: top + m.h.to_i64(), mask: i, brush: run.brush })
+                rasters[group].known.insert(g.id, mask)
             }
+            let .Some(m) = out.masks.get_view(mask) else { continue }
+            total_bytes += m.alpha.len()
+            if total_bytes > MAX_TEXT_RASTER_BYTES { fail too_much("${kind} glyph rasterization memory exceeds limit") }
+            // Every picture is within `max_dim` pixels.
+            let left = to_pixel(g.x) + m.left.to_i64()
+            let top = to_pixel(g.y) - m.top.to_i64()
+            out.glyphs.push(PlacedGlyph { left, top, right: left + m.w.to_i64(), bottom: top + m.h.to_i64(), mask, brush: run.brush })
         }
     }
     out

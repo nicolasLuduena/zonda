@@ -10,8 +10,9 @@ pub const MAX_TEXT_LINES: u64 = 2048
 /// Maximum glyphs that shaping may give a text layer. More than are drawn, because line breaks have
 /// glyphs too.
 const MAX_SHAPED_GLYPHS: u64 = 32768
-/// For every branch that HarfBuzz takes to apply a font's rules, in the units of `outline_cost.blood`.
-const SHAPING_COST: u64 = 2
+/// For every step that HarfBuzz takes through the font's rules and the text, in the units of
+/// `outline_cost.blood`.
+const SHAPING_COST: u64 = 3
 
 /// How a stretch of text is drawn. `brush` changes nothing here: it comes back with the glyphs, so
 /// that captions can tell their words apart.
@@ -116,7 +117,7 @@ fn lay_out(mut fonts: Fonts, text: str, p: Paragraph, mut budget: WorkBudget) ->
         l.styles.push(Styled { look, box: line_box(fonts.metrics(order[0], look.size)) })
         orders.push(move order)
     }
-    l.shape(fonts, orders, p, mut budget)?
+    l.shape(mut fonts, orders, p, mut budget)?
     l.break_lines(p.width)
     if text == "" { l.lines[0].to = 0 }
     l.align(p.align, p.width)
@@ -178,7 +179,7 @@ fn LineBox.hold(mut b: LineBox, other: LineBox) { b = LineBox { over: std.f32.ma
 /// The first three scripts belong to whatever is around them.
 fn is_real(script: u32) -> bool { script > 2 }
 
-fn Layout.shape(mut l: Layout, fonts: Fonts, orders: Vec<Vec<u64>>, p: Paragraph, mut budget: WorkBudget) needs { TextFfi } fails { TextError } {
+fn Layout.shape(mut l: Layout, mut fonts: Fonts, orders: Vec<Vec<u64>>, p: Paragraph, mut budget: WorkBudget) needs { TextFfi } fails { TextError } {
     let n = l.chars.len()
     let codes: Vec<u32> = Vec.with_capacity<u32>(n)
     for c in l.chars { codes.push(c.code) }
@@ -209,13 +210,13 @@ fn Layout.shape(mut l: Layout, fonts: Fonts, orders: Vec<Vec<u64>>, p: Paragraph
             while next < end && !l.chars[next].starts_grapheme { next += 1 }
             let best = fonts.choose(orders[l.chars[i].style.to_u64()].view_of(), l.chars[i..next])
             if best != font && i > from {
-                l.shape_run(fonts, codes.view_of(), Run { font, size, level, from, to: i, box: LineBox { over: 0.0, under: 0.0 } }, current, tongue, p.kind, mut budget)?
+                l.shape_run(mut fonts, codes.view_of(), Run { font, size, level, from, to: i, box: LineBox { over: 0.0, under: 0.0 } }, current, tongue, p.kind, mut budget)?
                 from = i
             }
             font = best
             i = next
         }
-        l.shape_run(fonts, codes.view_of(), Run { font, size, level, from, to: end, box: LineBox { over: 0.0, under: 0.0 } }, current, tongue, p.kind, mut budget)?
+        l.shape_run(mut fonts, codes.view_of(), Run { font, size, level, from, to: end, box: LineBox { over: 0.0, under: 0.0 } }, current, tongue, p.kind, mut budget)?
     }
 }
 
@@ -281,8 +282,28 @@ fn Fonts.form(f: Fonts, font: u64, codes: [u32]) -> Coverage needs { TextFfi } {
 fn hangs(code: u32) -> bool { code == 0x20 || code == 0x3000 || code == 9 || is_newline(code) }
 fn is_newline(code: u32) -> bool { code == 10 || code == 13 || code == 0x2028 || code == 0x2029 }
 
+/// How many characters on each side of a run HarfBuzz looks at.
+const MAX_CONTEXT: u64 = 5
+
+/// Everything that the work of shaping depends on. The size isn't part of it.
+fn shaping_key(codes: [u32], run: Run, script: u32, language: u64) -> Vec<u32> {
+    let from = run.from - std.num.min(run.from, MAX_CONTEXT)
+    let to = std.num.min(run.to + MAX_CONTEXT, codes.len())
+    let key: Vec<u32> = [
+        SHAPING, run.font.to_u32(), script, (language >> 32).to_u32(), (language & 0xffffffff).to_u32()
+        (run.level & 1).to_u32(), (run.from - from).to_u32(), (run.to - from).to_u32()
+    ]
+    for code in codes[from..to] { key.push(code) }
+    key
+}
+
 /// Shapes characters `run.from..run.to` with one font.
-fn Layout.shape_run(mut l: Layout, fonts: Fonts, codes: [u32], run: Run, script: u32, language: u64, kind: str, mut budget: WorkBudget) needs { TextFfi } fails { TextError } {
+fn Layout.shape_run(mut l: Layout, mut fonts: Fonts, codes: [u32], run: Run, script: u32, language: u64, kind: str, mut budget: WorkBudget) needs { TextFfi } fails { TextError } {
+    let most = budget.left ?? 0
+    if !fonts.refusals.is_empty() {
+        let key = shaping_key(codes, run, script, language)
+        if fonts.refused(key, most) is .Some(font) { fail fonts.refuse(move key, most, font, "layout rules", mut budget) }
+    }
     let b = fonts.buffer
     let rtl = run.level & 1 == 1
     HarfBuzz.clear(b)
@@ -292,9 +313,11 @@ fn Layout.shape_run(mut l: Layout, fonts: Fonts, codes: [u32], run: Run, script:
     HarfBuzz.set_script(b, script)
     if language != 0 { HarfBuzz.set_language(b, language) }
     let font = if fonts.instances[run.font].shape_bare { fonts.instances[run.font].bare } else { fonts.instances[run.font].handle }
-    let work = HarfBuzz.shape(font, b, ((budget.left ?? 0) / SHAPING_COST).to_i64())
+    let work = HarfBuzz.shape(font, b, (most / SHAPING_COST).to_i64())
     // HarfBuzz stops too, and gives what it has, when rules change the text too often or make it too long.
-    if work < 0 || HarfBuzz.has_all(b) == 0 || !budget.spend(work.to_u64() * SHAPING_COST) { fail too_much("font layout rules are too complex to shape text with") }
+    if work < 0 || HarfBuzz.has_all(b) == 0 || !budget.spend(work.to_u64() * SHAPING_COST) {
+        fail fonts.refuse(shaping_key(codes, run, script, language), most, fonts.instances[run.font].font, "layout rules", mut budget)
+    }
     let len: [u32; 1] = [0u32]
     let infos = HarfBuzz.infos(b, mut len)
     let positions = HarfBuzz.positions(b, mut len)

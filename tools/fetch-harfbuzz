@@ -4,38 +4,20 @@
 #
 # HarfBuzz is pinned because another version wraps some texts elsewhere (docs/adr/0008). It is built
 # from the released source with the pinned toolchain's clang, once in $ZONDA_BLOOD_CACHE (default
-# ~/.cache/zonda) for all worktrees. Its public functions are renamed from `hb_...` to
-# `zonda_hb_...`, so a program can also hold the system's HarfBuzz, which `ui` links.
+# ~/.cache/zonda) for all worktrees. fetch-harfbuzz.patch limits the work a font can cause. The public
+# functions are renamed from `hb_...` to `zonda_hb_...`, so a program can also hold the system's
+# HarfBuzz, which `ui` links.
 set -euo pipefail
-# Change the part after the dash whenever the way it is built changes.
-BUILD=13.0.0-2
+# Change the part after the dash whenever the patch or the way it is built changes.
+BUILD=13.0.0-3
 VERSION=${BUILD%-*}
 TAR_SHA=1626ebc763d28f4bcca1531fef42e92ca995d45f8ad90ad2ae0b5d1a567fe67a
 FLAGS=(-O2 -fPIC -ffp-contract=off -fvisibility=hidden -fno-exceptions -fno-rtti -fno-threadsafe-statics
     -DHAVE_PTHREAD=1 -DHB_NO_GETENV -DHB_NO_OPEN -w
     # At most 65,536 glyphs for up to 16,384 characters, not 256 for each character.
-    -DHB_BUFFER_MAX_LEN_FACTOR=4
-    # The work of shaping must not depend on what was shaped before.
-    -DHB_NO_OT_LAYOUT_LOOKUP_CACHE)
-# What applies a font's rules calls apps/text/shape_limit.c at every branch, which counts the work. The
-# `NOT_COUNTED` functions are left out because they do less the second time.
-COUNTED='src:*
-fun:*apply*
-fun:*match_glyph*
-fun:*match_class*
-fun:*match_coverage*
-fun:*12get_coverage*
-fun:*9get_class*
-fun:*dispatch_recurse_func*
-fun:*reverse_cursive_minor_offset*
-fun:*_get_delta*
-fun:*would_substitute*
-fun:*hb_ot_layout_kern*
-fun:*get_points*
-fun:*decompile_deltas*'
-NOT_COUNTED='fun:_ZNK11hb_ot_map_t5apply*
-fun:*_set_glyph_class_props*'
+    -DHB_BUFFER_MAX_LEN_FACTOR=4)
 
+PATCH=$(cd "$(dirname "$0")" && pwd)/fetch-harfbuzz.patch
 OUT=$(cd "$(dirname "$0")/.." && pwd)/apps/text/lib
 LIB=$OUT/libzonda_harfbuzz.a
 STAMP=$OUT/.harfbuzz.stamp
@@ -50,18 +32,16 @@ T=$(mktemp -d "$OUT/.fetch.XXXXXX"); trap 'rm -rf "$T"' EXIT
 
 build() {
     local c
-    for c in curl tar xz sha256sum ar; do command -v "$c" >/dev/null || die "missing $c"; done
+    for c in curl tar xz sha256sum ar patch; do command -v "$c" >/dev/null || die "missing $c"; done
     echo "fetch-harfbuzz: building HarfBuzz $VERSION (once, about half a minute)" >&2
     curl -fsSL --retry 3 -o "$T/h.tar.xz" "https://github.com/harfbuzz/harfbuzz/releases/download/$VERSION/harfbuzz-$VERSION.tar.xz"
     echo "$TAR_SHA  $T/h.tar.xz" | sha256sum --check --status || die "wrong checksum for the download"
     mkdir "$T/hb"
     tar -xJf "$T/h.tar.xz" -C "$T/hb" --strip-components=1 --no-same-owner
+    patch -p1 --fuzz=0 --batch --silent -d "$T/hb" < "$PATCH" || die "the patch does not fit HarfBuzz $VERSION"
     grep -ohE '\bhb_[a-z0-9_]+ \(' "$T"/hb/src/hb*.h | sort -u \
         | sed -E 's/^(hb_[a-z0-9_]+) \($/#define \1 zonda_\1/' > "$T/names.h"
-    echo "$COUNTED" > "$T/counted.txt"
-    echo "$NOT_COUNTED" > "$T/not_counted.txt"
-    "$CLANG" -std=c++17 "${FLAGS[@]}" -fsanitize-coverage=edge,trace-pc-guard \
-        -fsanitize-coverage-allowlist="$T/counted.txt" -fsanitize-coverage-ignorelist="$T/not_counted.txt" \
+    "$CLANG" -std=c++17 "${FLAGS[@]}" \
         -include "$T/names.h" -I"$T/hb/src" -c "$T/hb/src/harfbuzz.cc" -o "$T/harfbuzz.o"
     ar rcsD "$T/libzonda_harfbuzz.a" "$T/harfbuzz.o"
 }
