@@ -1,0 +1,493 @@
+/// Connecting an AI without a daemon: the calls it would get are taken from the window, and answered as
+/// it answers them.
+namespace zonda_ui.panels.connect
+
+const DIR: str = "/projects/Launch"
+priv const PROJECT: str = """
+    {"schema_version":1,"title":"Launch","created_at":"2026-12-19T00:00:00Z","updated_at":"2026-12-19T00:00:00Z",
+     "compositions":{"c":{"id":"c","name":"Poster","body":{"kind":"static","pages":[{"id":"page-1","name":"Cover","width":320,"height":240,"background":{"r":0.1,"g":0.1,"b":0.1,"a":1.0},"layers":[]}]}}},
+     "deliverables":{"d":{"id":"d","name":"Poster","composition_id":"c","format":"png","width":320,"height":240}}}
+    """
+priv const STATUS: str = "/v1/chats/agent-status"
+priv const INSTALL: str = "/v1/chats/agent-install"
+priv const SIGN_IN: str = "/v1/chats/agent-sign-in"
+priv const WEB: str = "[{\"id\":\"web\",\"name\":\"ChatGPT\",\"kind\":\"browser\"},{\"id\":\"key\",\"name\":\"API key\",\"kind\":\"api_key\"}]"
+
+struct Bench { s: probe.Stage<zonda_ui.Shell, zonda_ui.Msg> }
+
+fn a_picture(has_project: bool) -> zonda_ui.Picture fails { zonda.doc.DocError } {
+    let mirror: Option<zonda_ui.Mirror> = .None
+    if has_project { mirror = .Some(zonda_ui.Mirror { project_dir: DIR, revision: 1u64, project: zonda.doc.Project.from_json_str(PROJECT)?, project_json: PROJECT }) }
+    zonda_ui.Picture { recent: [zonda_ui.Recent { path: DIR, title: "Launch" }], mirror: move mirror, ws_live: true, commands_json: "", enabled_commands: [] }
+}
+
+/// A window that has just reached the daemon, and looks for the AIs.
+fn Bench.open(has_project: bool, launch: zonda_ui.LaunchConfig = zonda_ui.LaunchConfig {}, w: f32 = 1440.0, h: f32 = 900.0) -> Bench fails { zonda.i18n.Error, zonda.doc.DocError } {
+    let b = Bench { s: probe.Stage.open(zonda_ui.Shell.new(zonda_ui.LaunchConfig { check_agents: true, ..launch.clone() }, true)?, w, h) }
+    b.s.app.take_in(.Connected { pid: 1u32, port: 2u16, picture: a_picture(has_project)? })
+    b.rest()
+    b
+}
+
+fn Bench.rest(mut b: Bench) { b.s.app.settle(); b.s.scene.invalidate(); b.s.pass(0.05) }
+
+/// The tag of the call on this route about this AI that is out, and takes it off the list.
+fn Bench.take_call(mut b: Bench, route: str, ai: str) -> Option<str> {
+    for i in 0..b.s.app.errands.len() {
+        if b.s.app.errands[i].from == .Connect && b.s.app.errands[i].ask is .Call { tag, route: r, body: .Some(body), .. } && r == route && body.contains("\"$ai\"") {
+            let found = tag.clone()
+            let _ = b.s.app.errands.try_remove(i)
+            return .Some(found)
+        }
+    }
+    .None
+}
+
+/// Answers the call under `tag`.
+fn Bench.say(mut b: Bench, tag: str, result: Result<str, str>) { b.s.app.tell(.Some(.Connect), .Answer { tag: tag.clone(), result: result.clone() }); b.rest() }
+
+/// Answers what is out on this route. Fails where nothing is.
+fn Bench.answer(mut b: Bench, route: str, ai: str, state: str, more: str = "") {
+    let tag = b.take_call(route, ai)
+    assert tag is .Some(_)
+    b.say(tag ?? "", .Ok(reply(ai, state, more)))
+}
+
+fn reply(ai: str, state: str, more: str = "") -> str { "{\"profile\":\"$ai\",\"state\":\"$state\",\"program\":\"/x\"${if more == "" { "" } else { ",$more" }}}" }
+
+/// What the look at all four found.
+fn Bench.found(mut b: Bench, claude: str, codex: str, gemini: str, opencode: str) {
+    for (ai, state) in [("claude-code", claude.clone()), ("codex", codex.clone()), ("gemini-cli", gemini.clone()), ("opencode", opencode.clone())] {
+        b.answer(STATUS, ai, state, if state == "signed_out" { "\"auth_methods\":$WEB" } else { "" })
+    }
+}
+
+fn Bench.press(mut b: Bench, key: str) fails { probe.Refused } { b.s.play("[{\"key\": \"$key\"}]")?; b.rest() }
+fn Bench.has(mut b: Bench, key: str) -> bool { b.s.tree().find(key) is .Some(_) }
+fn Bench.label(mut b: Bench, key: str) -> str { if b.s.tree().find(key) is .Some(e) { e.label ?? e.text ?? "" } else { "" } }
+fn Bench.mark(mut b: Bench, key: str) -> str { if b.s.tree().find("connect-step-$key") is .Some(e) { e.description ?? "" } else { "" } }
+fn Bench.words(mut b: Bench) -> str {
+    let all: Vec<str> = []
+    for e in b.s.tree().elements { all.push("${e.text ?? ""}\n${e.label ?? ""}\n${e.help ?? ""}") }
+    std.text.join(all, "\n")
+}
+
+/// How often a call that is out was called off.
+fn Bench.cancelled(b: Bench, tag: str) -> u64 {
+    let n: u64 = 0
+    for e in b.s.app.errands { if e.ask is .CancelCall { tag: t } && t == tag { n += 1 } }
+    n
+}
+
+test "a first start asks what to make, and uses the AI that is signed in without a question" {
+    let b = Bench.open(false)?
+    // While the four are looked at there is no picker, and nothing says that there is no AI.
+    assert b.has("start-title") && !b.has("connect-big") && !b.has("connect-title") && !b.has("start-using") && !b.has("start-change")
+    assert b.s.app.desk.ai.is_looking
+    b.answer(STATUS, "codex", "ready")
+    // Claude is still being looked at, and comes first.
+    assert !b.s.app.desk.ai.is_ready && !b.has("connect-big")
+    b.answer(STATUS, "claude-code", "ready")
+    assert b.s.app.desk.ai == AiNow { who: .ClaudeCode, is_ready: true }
+    assert b.label("start-using").starts_with("Using Claude.") && b.has("start-title")
+    // Answers that come later change nothing.
+    b.answer(STATUS, "gemini-cli", "ready")
+    assert b.s.app.desk.ai.who == .ClaudeCode && b.s.tree().warnings == []
+
+    // Change shows the picker, and back.
+    b.press("start-change")?
+    assert b.has("connect-big") && b.has("connect-ai-codex") && b.has("connect-back")
+    b.press("connect-back")?
+    assert b.has("start-title") && b.s.app.desk.ai.who == .ClaudeCode
+    b.press("start-change")?
+    b.press("connect-ai-codex")?
+    assert b.s.app.desk.ai == AiNow { who: .Codex, is_ready: true } && b.label("start-using").starts_with("Using ChatGPT.")
+}
+
+test "which AI is used without a question, and which never is" {
+    for (last, claude, codex, gemini, opencode, wanted) in [
+        ("", "signed_out", "ready", "ready", "ready", "codex"),
+        ("", "not_installed", "signed_out", "ready", "ready", "gemini-cli"),
+        ("gemini-cli", "ready", "ready", "ready", "ready", "gemini-cli"),
+        ("codex", "ready", "signed_out", "not_installed", "ready", "claude-code"),
+        ("opencode", "ready", "ready", "ready", "ready", "opencode"),
+        // OpenCode works without an account, so that it is there doesn't mean that anybody wants it.
+        ("", "signed_out", "not_installed", "failed", "ready", ""),
+        ("", "npm_missing", "failed", "not_installed", "install_failed", ""),
+    ] {
+        let b = Bench.open(false)?
+        b.s.app.panels.connect.last = zonda_ui.panels.chat.profile_from_cli_arg(last)
+        b.found(claude, codex, gemini, opencode)
+        assert b.s.app.desk.ai.is_ready == (wanted != "")
+        assert b.has("connect-big") == (wanted == "") && b.has("start-title") == (wanted != "")
+        if wanted != "" { assert zonda_ui.panels.chat.profile_as_str(b.s.app.desk.ai.who) == wanted }
+        assert b.s.tree().warnings == []
+    }
+}
+
+test "an agent that never answers holds the picker up for twelve seconds and no longer" {
+    provide { std.sys.SystemFs } {
+        let b = Bench.open(false)?
+        let start: u64 = 1_000_000_000
+        for (after, is_over) in [(0u64, false), (11_900_000_000u64, false), (12_100_000_000u64, true)] {
+            b.s.app.out.speak_for(.Connect)
+            let _ = b.s.app.panels.connect.tend(start + after, b.s.app.desk, mut b.s.app.out)
+            b.rest()
+            assert b.has("connect-big") == is_over
+        }
+        // One that answers after that is not taken from under the person's hands.
+        b.answer(STATUS, "claude-code", "ready")
+        assert b.has("connect-big") && !b.s.app.desk.ai.is_ready
+        b.press("connect-ai-claude-code")?
+        assert b.s.app.desk.ai.is_ready
+    }
+}
+
+test "from an AI that is not here to a connected one, each step starts the next" {
+    let b = Bench.open(true)?
+    b.found("not_installed", "not_installed", "not_installed", "not_installed")
+    assert b.has("connect-block") && b.has("chat-composer-input") && b.has("slot-canvas-viewport")
+    b.press("connect-ai-codex")?
+    assert b.label("connect-title") == "Connecting ChatGPT"
+    assert b.mark("ready") == "now" && b.mark("sign-in") == "next" && b.mark("connected") == "next"
+    b.answer(INSTALL, "codex", "signed_out", "\"auth_methods\":$WEB")
+    assert b.mark("ready") == "done" && b.mark("sign-in") == "now" && b.mark("connected") == "next"
+    assert b.has("connect-open-again") && b.has("connect-cancel")
+    b.answer(SIGN_IN, "codex", "ready")
+    assert b.mark("ready") == "done" && b.mark("sign-in") == "done" && b.mark("connected") == "done"
+    assert b.label("connect-title") == "All set" && b.s.app.desk.ai == AiNow { who: .Codex, is_ready: true }
+    b.s.pass(1.6)
+    assert !b.has("connect-block") && b.s.tree().warnings == []
+    // The next thing to do is to say what to make.
+    assert b.s.get("chat-composer-input")?.focused
+}
+
+test "the AIs that are on this computer come first, and are marked" {
+    let b = Bench.open(true)?
+    b.answer(STATUS, "opencode", "ready")
+    b.answer(STATUS, "gemini-cli", "not_installed")
+    b.answer(STATUS, "codex", "signed_out")
+    b.answer(STATUS, "claude-code", "not_installed")
+    let tops: Vec<f64> = []
+    for ai in ["codex", "opencode", "claude-code", "gemini-cli"] { tops.push(b.s.get("connect-ai-$ai")?.rect[1]) }
+    assert tops[0] < tops[1] && tops[1] < tops[2] && tops[2] < tops[3]
+    for (ai, marked) in [("codex", true), ("opencode", true), ("claude-code", false), ("gemini-cli", false)] {
+        assert (b.s.get("connect-ai-$ai")?.description ?? "").contains("On this computer") == marked
+    }
+}
+
+test "OpenCode needs nobody to sign in" {
+    let b = Bench.open(true)?
+    b.found("signed_out", "not_installed", "not_installed", "not_installed")
+    b.press("connect-ai-opencode")?
+    assert b.mark("ready") == "now" && b.mark("sign-in") == "" && b.mark("connected") == "next"
+    b.answer(INSTALL, "opencode", "ready")
+    assert b.s.app.desk.ai == AiNow { who: .OpenCode, is_ready: true }
+}
+
+test "an AI that is found late is marked where it stands, so that nothing moves under the pointer" {
+    let b = Bench.open(true)?
+    for ai in ["claude-code", "codex", "gemini-cli"] { b.answer(STATUS, ai, "not_installed") }
+    let before = b.s.get("connect-ai-opencode")?.rect[1]
+    b.answer(STATUS, "opencode", "ready")
+    let late = b.s.get("connect-ai-opencode")?
+    assert late.rect[1] == before && (late.description ?? "").contains("On this computer")
+}
+
+test "Cancel works at every step, and what is answered after it counts for nothing" {
+    for (state, route) in [("not_installed", INSTALL), ("failed", STATUS), ("signed_out", SIGN_IN)] {
+        let b = Bench.open(true)?
+        b.found("not_installed", state, "not_installed", "not_installed")
+        b.press("connect-ai-codex")?
+        let tag = b.take_call(route, "codex") ?? ""
+        assert tag != "" && b.has("connect-cancel")
+        b.press("connect-cancel")?
+        assert b.cancelled(tag) == 1 && b.has("connect-ai-codex")
+        b.say(tag, .Ok(reply("codex", "ready")))
+        assert !b.s.app.desk.ai.is_ready && b.has("connect-ai-codex")
+        // And it can be started anew.
+        b.press("connect-ai-codex")?
+        assert b.take_call(route, "codex") is .Some(again) && again != tag
+    }
+}
+
+test "the page can be opened again at any moment, and only the last one counts" {
+    let b = Bench.open(true)?
+    b.found("not_installed", "signed_out", "not_installed", "not_installed")
+    b.press("connect-ai-codex")?
+    let first = b.take_call(SIGN_IN, "codex") ?? ""
+    b.press("connect-open-again")?
+    assert b.cancelled(first) == 1
+    let second = b.take_call(SIGN_IN, "codex") ?? ""
+    assert second != "" && second != first
+    // The daemon refuses the first one because of the second.
+    b.say(first, .Err("409: another sign-in took its place"))
+    assert b.mark("sign-in") == "now"
+    b.say(second, .Ok(reply("codex", "ready")))
+    assert b.mark("connected") == "done"
+}
+
+/// Nothing to type a key or a code in: the only fields are the message box and the command bar.
+fn Bench.fields_in_block(mut b: Bench) -> u64 {
+    let t = b.s.tree()
+    let .Some(block) = t.find("connect-block") else { return 0 }
+    let n: u64 = 0
+    for e in t.elements { if e.path.starts_with("${block.path}/") && e.role == "textbox" { n += 1 } }
+    n
+}
+
+test "a terminal sign-in shows its command to copy, runs nothing, and goes on by itself" {
+    let b = Bench.open(true)?
+    let term = "\"auth_methods\":[{\"id\":\"login\",\"name\":\"Log in\",\"kind\":\"terminal\",\"terminal\":{\"program\":\"/opt/my agents/claude\",\"args\":[\"--cli\"]}}]"
+    for ai in ["codex", "gemini-cli", "opencode"] { b.answer(STATUS, ai, "not_installed") }
+    b.answer(STATUS, "claude-code", "signed_out", term)
+    b.press("connect-ai-claude-code")?
+    assert b.take_call(SIGN_IN, "claude-code") is .None
+    assert b.label("connect-command") == "'/opt/my agents/claude' --cli" && b.fields_in_block() == 0
+    b.press("connect-copy")?
+    let copied: Option<str> = .None
+    for e in b.s.app.errands { if e.ask is .WriteClipboard { text, .. } { copied = .Some(text.clone()) } }
+    assert copied == .Some("'/opt/my agents/claude' --cli") && b.label("connect-copy") == "Copied"
+    // It looks every few seconds, and one look at a time.
+    b.s.pass(5.0)
+    let tag = b.take_call(STATUS, "claude-code") ?? ""
+    assert tag != ""
+    b.s.pass(5.0)
+    assert b.take_call(STATUS, "claude-code") is .None
+    b.say(tag, .Ok(reply("claude-code", "signed_out", term)))
+    assert b.mark("sign-in") == "now" && b.has("connect-command")
+    b.s.pass(5.0)
+    b.answer(STATUS, "claude-code", "ready")
+    assert b.s.app.desk.ai == AiNow { who: .ClaudeCode, is_ready: true }
+}
+
+test "an API key is set up elsewhere, and another way can be picked" {
+    let b = Bench.open(true)?
+    b.found("not_installed", "signed_out", "not_installed", "not_installed")
+    b.press("connect-ai-codex")?
+    let web = b.take_call(SIGN_IN, "codex") ?? ""
+    b.press("connect-other-ways")?
+    assert b.has("connect-ways") && b.label("connect-way-1") == "API key"
+    b.press("connect-way-1")?
+    assert b.cancelled(web) == 1 && b.take_call(SIGN_IN, "codex") is .None
+    assert b.words().contains("Zonda never asks for it") && b.fields_in_block() == 0 && !b.has("connect-command")
+    b.s.pass(5.0)
+    b.answer(STATUS, "codex", "ready")
+    assert b.s.app.desk.ai.is_ready
+}
+
+test "every failure is one plain sentence on its line, with the raw words behind Details" {
+    for (found, route, state, more, step, says) in [
+        ("not_installed", INSTALL, "install_failed", "\"detail\":\"npm error code ENOTFOUND getaddrinfo registry.npmjs.org\"", "ready", "This computer isn’t connected to the internet."),
+        ("not_installed", INSTALL, "install_failed", "\"detail\":\"npm error code EINTEGRITY\"", "ready", "The download stopped before it finished."),
+        ("not_installed", INSTALL, "npm_missing", "", "ready", "This needs Node.js. Install it from nodejs.org, then try again."),
+        ("failed", STATUS, "failed", "\"detail\":\"exited with 139\"", "ready", "ChatGPT stopped before it answered."),
+        ("signed_out", SIGN_IN, "signed_out", "\"detail\":\"access_denied\"", "sign-in", "The sign-in didn’t go through."),
+        ("signed_out", SIGN_IN, "signed_out", "\"detail\":\"nobody finished signing in\"", "sign-in", "Nobody finished signing in, so Zonda stopped waiting."),
+        ("signed_out", SIGN_IN, "failed", "\"detail\":\"exited with 139\"", "sign-in", "The sign-in didn’t go through."),
+    ] {
+        let b = Bench.open(true)?
+        b.found("not_installed", found, "not_installed", "not_installed")
+        b.press("connect-ai-codex")?
+        b.answer(route, "codex", state, more)
+        assert b.mark(step) == "failed" && b.label("connect-step-$step") == says
+        assert b.has("connect-try-again") && b.has("connect-choose-another") && !b.has("connect-details-text")
+        assert b.has("chat-composer-input")
+        for raw in ["ENOTFOUND", "EINTEGRITY", "139", "access_denied"] { assert !b.words().contains(raw) }
+        if more != "" {
+            b.press("connect-details")?
+            assert b.has("connect-details-text") && b.words().contains(more.replace("\"detail\":", "").replace("\"", ""))
+        }
+        assert b.s.tree().warnings == []
+        // The step that failed is done once more.
+        b.press("connect-try-again")?
+        assert b.mark(step) == "now" && b.take_call(route, "codex") is .Some(_)
+        b.press("connect-cancel")?
+        assert b.has("connect-ai-codex")
+    }
+}
+
+test "Choose another goes to the picker, and the daemon going away leaves something to try again" {
+    let b = Bench.open(true)?
+    b.found("not_installed", "signed_out", "not_installed", "not_installed")
+    b.press("connect-ai-codex")?
+    b.answer(SIGN_IN, "codex", "signed_out", "\"detail\":\"access_denied\"")
+    b.press("connect-choose-another")?
+    assert b.has("connect-ai-gemini-cli") && !b.has("connect-step-sign-in")
+    b.press("connect-ai-codex")?
+    b.s.app.take_in(.Disconnected { reason: "gone" })
+    b.rest()
+    assert b.label("connect-step-sign-in") == "Zonda was interrupted. Nothing is lost." && b.has("connect-try-again")
+    b.s.app.take_in(.Connected { pid: 1u32, port: 2u16, picture: a_picture(true)? })
+    b.rest()
+    b.s.app.errands.clear()
+    b.press("connect-try-again")?
+    assert b.mark("sign-in") == "now" && b.take_call(SIGN_IN, "codex") is .Some(_)
+}
+
+test "leaving the project in the middle doesn't stop the sign-in" {
+    let b = Bench.open(true)?
+    b.found("not_installed", "signed_out", "not_installed", "not_installed")
+    b.press("connect-ai-codex")?
+    let tag = b.take_call(SIGN_IN, "codex") ?? ""
+    b.s.app.take_in(.Opened(a_picture(false)?))
+    b.rest()
+    assert b.has("connect-big") && b.mark("sign-in") == "now" && b.cancelled(tag) == 0
+    b.say(tag, .Ok(reply("codex", "ready")))
+    b.s.pass(1.6)
+    assert b.has("start-title") && b.label("start-using").starts_with("Using ChatGPT.")
+}
+
+test "signed out later: the conversation stays, with Sign in and another AI" {
+    let b = Bench.open(true)?
+    b.found("ready", "ready", "not_installed", "not_installed")
+    assert !b.has("connect-block")
+    b.s.app.tell(.Some(.Chat), .Answer { tag: "${zonda_ui.panels.chat.TAG_AGENT_CHECK}:claude-code", result: .Ok(reply("claude-code", "signed_out", "\"auth_methods\":$WEB")) })
+    b.rest()
+    assert b.label("connect-title") == "Claude signed out" && b.has("slot-chat-content") && b.has("chat-composer-input")
+    b.press("connect-use-another")?
+    assert b.has("connect-ai-codex") && b.has("connect-back")
+    b.press("connect-back")?
+    b.press("connect-sign-in")?
+    b.answer(SIGN_IN, "claude-code", "ready")
+    assert b.s.app.desk.ai == AiNow { who: .ClaudeCode, is_ready: true }
+}
+
+test "the AI in use works on until the new one is connected" {
+    let b = Bench.open(true)?
+    b.found("ready", "signed_out", "not_installed", "not_installed")
+    b.press("btn-composer-ai")?
+    assert b.s.get("ai-menu-claude-code")?.description == .Some("In use") && b.s.get("ai-menu-codex")?.description == .Some("Connect your ChatGPT account")
+    b.press("ai-menu-codex")?
+    assert !b.has("ai-menu") && b.has("connect-block")
+    assert b.s.app.desk.ai == AiNow { who: .ClaudeCode, is_ready: true } && b.s.app.panels.chat.pane.selected_profile() == .ClaudeCode
+    b.press("connect-cancel")?
+    assert !b.has("connect-block") && b.s.app.desk.ai.who == .ClaudeCode
+    b.press("btn-composer-ai")?
+    b.press("ai-menu-codex")?
+    b.s.app.errands.clear()
+    b.press("connect-open-again")?
+    b.answer(SIGN_IN, "codex", "ready")
+    assert b.s.app.desk.ai == AiNow { who: .Codex, is_ready: true } && b.s.app.panels.chat.pane.selected_profile() == .Codex
+}
+
+test "a press meant for what stood there before connects nothing" {
+    let b = Bench.open(true)?
+    b.s.app.desk.headless = false
+    b.s.app.panels.connect.now_ns = 10_000_000_000
+    b.found("not_installed", "not_installed", "not_installed", "not_installed")
+    b.press("connect-ai-codex")?
+    assert b.take_call(INSTALL, "codex") is .None && b.has("connect-ai-codex")
+    b.s.app.panels.connect.now_ns = 10_600_000_000
+    b.press("connect-ai-codex")?
+    assert b.take_call(INSTALL, "codex") is .Some(_)
+}
+
+test "what to make becomes a project with its first output" {
+    for (key, w, h, pages) in [("start-carousel", 1080u32, 1350u32, 3u64), ("start-poster", 1080u32, 1080u32, 1u64), ("start-reel", 1080u32, 1920u32, 0u64), ("start-wide", 1920u32, 1080u32, 0u64)] {
+        let b = Bench.open(false)?
+        b.found("ready", "not_installed", "not_installed", "not_installed")
+        b.press(key)?
+        b.press(key)?
+        let made: u64 = 0
+        for e in b.s.app.errands { if e.ask is .NewProject { .. } { made += 1 } }
+        assert made == 1
+        b.s.app.errands.clear()
+        b.s.app.take_in(.Opened(a_picture(true)?))
+        b.say("new-project", .Ok(""))
+        let found: Option<str> = .None
+        for e in b.s.app.errands { if e.ask is .Edit { transaction, .. } { found = .Some(transaction.clone()) } }
+        let .Some(edit) = found else { assert false; return }
+        assert edit.contains("\"width\": $w") && edit.contains("\"height\": $h")
+        assert edit.split("\"width\": $w,").len() - 1 == std.num.max(pages, 1) + 1 || pages == 0
+        assert pages == 0 || edit.contains("Page $pages") && !edit.contains("Page ${pages + 1}")
+    }
+}
+
+test "every state fits, in both languages and in a small window" {
+    for (locale, w, h) in [("en", 1440.0f32, 900.0f32), ("es", 860.0f32, 560.0f32), ("en", 860.0f32, 560.0f32), ("es", 1440.0f32, 900.0f32)] {
+        for has_project in [true, false] {
+            let b = Bench.open(has_project, zonda_ui.LaunchConfig { locale: .Some(locale.clone()) }, w, h)?
+            assert b.s.tree().warnings == []
+            b.found("not_installed", "signed_out", "not_installed", "not_installed")
+            assert b.s.tree().warnings == []
+            for ai in ["claude-code", "codex", "gemini-cli", "opencode"] { assert b.s.get("connect-ai-$ai")?.label is .Some(_) }
+            b.press("connect-ai-codex")?
+            assert b.s.tree().warnings == []
+            b.press("connect-other-ways")?
+            assert b.s.tree().warnings == []
+            b.answer(SIGN_IN, "codex", "signed_out", "\"detail\":\"access_denied\"")
+            b.press("connect-details")?
+            assert b.s.tree().warnings == []
+            b.press("connect-choose-another")?
+            b.press("connect-ai-claude-code")?
+            b.answer(INSTALL, "claude-code", "npm_missing")
+            assert b.s.tree().warnings == []
+            // What a person types in is never pushed out of the window.
+            if has_project { let box = b.s.get("chat-composer-input")?.rect; assert box[1] + box[3] <= h.to_f64() }
+            // No word that only a programmer knows.
+            let t = b.s.tree()
+            let .Some(block) = t.find(if has_project { "connect-block" } else { "connect-big" }) else { assert false; return }
+            for e in t.elements {
+                if !e.path.starts_with(block.path) { continue }
+                let low = std.text.ascii_lower_str("${e.text ?? ""} ${e.label ?? ""} ${e.help ?? ""}")
+                for word in ["npm", "codex", "adapter", "acp", "auth_", "agent", "stderr"] { assert !low.contains(word) }
+            }
+        }
+    }
+}
+
+test "what an agent prints is cleaned, and a command that could do more is not shown" {
+    assert clean("a\u{1b}[31mb\u{202e}c\nd\u{85}") == "a[31mbc\nd"
+    assert clean("ééé", 4) == "éé"
+    assert command_line(zonda_ui.panels.chat.AgentTerminalCommand { program: "/x/it's", args: ["$$(date)", "a b"] }) == .Some("'/x/it'\\''s' '$$(date)' 'a b'")
+    assert command_line(zonda_ui.panels.chat.AgentTerminalCommand { program: "/x", args: ["a\ndate"] }) is .None
+    assert command_line(zonda_ui.panels.chat.AgentTerminalCommand { program: "/x", args: ["a\u{1b}b"] }) is .None
+    assert command_line(zonda_ui.panels.chat.AgentTerminalCommand { program: "" }) is .None
+    for text in ["npm error ENOTFOUND", "connect ENETUNREACH 1.1.1.1", "getaddrinfo EAI_AGAIN x"] { assert is_offline(text) }
+    assert !is_offline("access denied")
+}
+
+test "the AI that was used last is remembered, and a spoiled file is no harm" {
+    provide { std.sys.SystemFs, std.sys.Env.Snapshot, std.sys.Clock.Live } {
+        let dir = std.path.join(std.sys.Env.var("TMPDIR") ?? "/tmp", "zonda-last-ai-${std.sys.Clock.now()}")
+        std.sys.Fs.make_dir_all(dir)?
+        defer { let _ = try std.sys.Fs.remove_tree(dir) }
+        assert read_last(dir) is .None
+        for ai in AIS { save_last(dir, ai); assert read_last(dir) == .Some(ai) }
+        assert std.sys.Fs.stat("$dir/last_ai")?.mode & 0o777 == 0o600
+        for bad in ["", "mock", "../x", "claude-code claude-code"] {
+            std.sys.write_text("$dir/last_ai", bad)?
+            assert read_last(dir) is .None
+        }
+    }
+}
+
+test "an AI is connected with the keyboard alone, and the control that has the focus shows it" {
+    let b = Bench.open(false)?
+    b.found("not_installed", "signed_out", "not_installed", "not_installed")
+    let reached = false
+    for _ in 0u64..12 {
+        b.s.play("[{\"type\": \"key\", \"name\": \"Tab\"}]")?
+        if b.s.get("connect-ai-codex")?.focused { reached = true; break }
+    }
+    assert reached && b.s.get("connect-ai-codex")?.focus_visible
+    b.s.play("[{\"type\": \"key\", \"name\": \"Enter\"}]")?
+    b.rest()
+    assert b.mark("sign-in") == "now"
+    for key in ["connect-open-again", "connect-cancel", "connect-other-ways"] { assert b.s.get(key)?.focusable }
+}
+
+test "the start screen and the block are drawn well within a frame" {
+    provide { std.sys.Clock.Live } {
+        for (has_project, state) in [(false, "ready"), (false, "signed_out"), (true, "signed_out")] {
+            let b = Bench.open(has_project)?
+            b.found(state, state, "not_installed", "not_installed")
+            if state != "ready" { b.press("connect-ai-codex")? }
+            let sh = ui.FakeShell {}
+            let from = std.sys.Clock.now()
+            for _ in 0u64..60 { b.s.scene.invalidate(); let _ = b.s.scene.step(b.s.app, mut sh, ui.OutlineText {}) }
+            assert (std.sys.Clock.now() - from) / 60 < 8_330_000
+        }
+    }
+}

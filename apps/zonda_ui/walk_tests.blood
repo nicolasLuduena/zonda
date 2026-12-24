@@ -1,0 +1,224 @@
+/// From the first start to the first answered request: the whole app on a daemon of its own. The agent
+/// and `npm` are shell scripts in the test's folder; nobody is signed in anywhere, and nothing is fetched.
+namespace zonda_ui
+
+/// ChatGPT's agent. `D` is a folder that it shares with the test: `in` is there while somebody is
+/// signed in, `asked` has the process behind each sign-in page, and `heard` has all that it was told. With `expire`
+/// the next request finds nobody signed in any more.
+priv const AGENT: str = r###"
+say() { printf '{"jsonrpc":"2.0","id":%s,%s}\n' "$id" "$1"; }
+[ "$1" = --version ] && { echo 99.1.0; exit 0; }
+while IFS= read -r line; do
+  id=${line#*\"id\":}; id=${id%%[,\}]*}
+  printf '%s\n' "$line" >> "$D/heard"
+  case "$line" in
+    *'"initialize"'*) say '"result":{"protocolVersion":1,"agentCapabilities":{"auth":{"status":{}}},"authMethods":[{"id":"chat-gpt","name":"ChatGPT"}]}' ;;
+    *'"auth/status"'*) if [ -e "$D/in" ]; then say '"result":{"state":"authenticated"}'; else say '"result":{"state":"unauthenticated"}'; fi ;;
+    *'"authenticate"'*) echo $$ >> "$D/asked"
+      # A person needs a moment, and one who never finishes leaves `never` behind.
+      n=0; while [ -d "$D" ] && { [ -e "$D/never" ] || [ $n -lt 25 ]; }; do sleep 0.05; n=$((n+1)); done
+      touch "$D/in"; say '"result":{}' ;;
+    *'"session/new"'*) say '"result":{"sessionId":"s"}' ;;
+    *'"session/prompt"'*)
+      if [ -e "$D/expire" ]; then mv "$D/expire" "$D/expired"; mv "$D/in" "$D/out"; fi
+      if [ ! -e "$D/in" ]; then say '"error":{"code":-32000,"message":"Authentication required"}'; continue; fi
+      printf '{"jsonrpc":"2.0","method":"session/update","params":{"sessionId":"s","update":{"sessionUpdate":"agent_message_chunk","content":{"type":"text","text":"Here is your poster."}}}}\n'; say '"result":{"stopReason":"end_turn"}' ;;
+  esac
+done
+"###
+
+priv const NPM: str = r###"
+[ "$1" = --version ] && { echo 11.0.0; exit 0; }
+[ "$1" = view ] && { echo '"99.1.0"'; exit 0; }
+case "$2" in *codex-acp*) ;; *) echo "npm error code E404" >&2; exit 1 ;; esac
+mkdir -p node_modules/.bin && cp "$D/agent" node_modules/.bin/codex-acp && chmod +x node_modules/.bin/codex-acp
+"###
+
+/// A lab whose daemon sees nothing of this machine's agents: its programs are those in `bin` and the
+/// system's, its home is empty, and it uses only agents that Zonda installed.
+fn Lab.open_alone(name: str) -> Option<Lab> needs { std.sys.Env, std.sys.Fs, std.sys.Stdio, std.sys.Clock } fails { std.sys.IoError } {
+    let .Some(lab) = Lab.open(name)? else { return .None }
+    for dir in ["bin", "home", "d"] { std.sys.Fs.make_dir_all(lab.at(dir))? }
+    save_program(lab.at("bin/zondad"), "#!/bin/sh\nexec env -u SSH_CONNECTION -u SSH_CLIENT -u SSH_TTY -u NO_BROWSER PATH='${lab.root}/bin:/usr/bin' HOME='${lab.root}/home' ZONDA_AGENT_BINARY_PREFERENCE=managed '${lab.zondad}' \"$$@\"\n")?
+    save_program(lab.at("bin/npm"), "#!/bin/sh\nD='${lab.root}/d'\n$NPM")?
+    save_program(lab.at("d/agent"), "#!/bin/sh\nD='${lab.root}/d'\n$AGENT")?
+    .Some(Lab { root: lab.root.clone(), zondad: lab.at("bin/zondad") })
+}
+
+priv fn lines(path: str) -> u64 needs { std.sys.Fs } { (std.sys.Fs.read_text(path) ?? "").split("\n").len() - 1 }
+
+test "the first walk: from the first start over connecting an AI to the first answered request" {
+    provide {
+        ui.WindowHost, ui.LinuxDesktop, std.os.Libc, std.tasks.PoolTasks, std.sys.Env.Snapshot, std.sys.SystemFs, std.sys.SystemStdio
+        std.sys.SystemProcess, std.sys.Clock.Live, std.sys.Net.Live, std.sys.Poll.Live, std.sys.Random.Live
+    } {
+        let .Some(lab) = Lab.open_alone("walk")? else { return }
+        defer lab.close()
+        let launch = LaunchConfig { locale: .Some("en"), check_agents: true }
+        // No AI is here: it is picked, got ready, the page is opened twice, and somebody signs in. Then a
+        // poster is picked, and something is asked for. The window's clock stands still during `wait_s`.
+        let script = """
+            [{"t": 0.1, "type": "tap", "key": "connect-ai-codex", "wait_s": 7, "hold": 0.02},
+             {"t": 0.3, "type": "tap", "key": "connect-open-again", "wait_s": 7, "hold": 0.02},
+             {"t": 0.5, "type": "move", "key": "connect-done", "wait_s": 9},
+             {"t": 2.0, "type": "tap", "key": "start-poster", "wait_s": 1, "hold": 0.02},
+             {"t": 2.2, "type": "tap", "key": "chat-composer-input", "wait_s": 7, "hold": 0.02},
+             {"t": 2.3, "type": "type", "text": "Make a poster for the launch", "every": 0.005},
+             {"t": 2.9, "type": "key", "name": "Enter"},
+             {"t": 3.1, "type": "move", "key": "chat-turn-status-completed-0", "wait_s": 7}]
+            """
+        assert lab.run("walk", script, ["--realtime", "--at", "3.5"], launch)? == 0
+        let t = lab.tree("walk")?
+        assert t.warnings == []
+        assert texts(t).contains("Make a poster for the launch") && texts(t).contains("Here is your poster.")
+        assert t.find("connect-block") is .None && t.find("btn-composer-ai") is .Some(who) && (who.label ?? "").contains("ChatGPT")
+        // A page that was asked for again ended the one before, and none is left.
+        for pid in std.sys.Fs.read_text(lab.at("d/asked"))?.trim().split("\n") { assert !((try std.sys.Process.kill(std.num.parse_u64(pid)?, 0)) is .Ok(_)) }
+        // It was asked once, with what was typed.
+        let heard = std.sys.Fs.read_text(lab.at("d/heard"))?
+        assert heard.split("\"session/prompt\"").len() == 2 && heard.contains("Make a poster for the launch")
+        // The project has its poster.
+        let project = zonda.doc.Project.from_json_str(std.sys.Fs.read_text(lab.at("ZondaProjects/Poster/zonda.json"))?)?
+        assert project.deliverables.len() == 1
+        for id in project.deliverables.keys() { assert project.deliverables.get_view(id) is .Some(d) && d.width == 1080 && d.height == 1080 }
+
+        // The next start is where this one ended, and the same AI answers without a question.
+        let next = """
+            [{"t": 0.1, "type": "tap", "key": "chat-composer-input", "wait_s": 7, "hold": 0.02},
+             {"t": 0.2, "type": "type", "text": "Bigger title", "every": 0.005},
+             {"t": 0.6, "type": "key", "name": "Enter"},
+             {"t": 0.8, "type": "move", "key": "chat-turn-status-completed-1", "wait_s": 7}]
+            """
+        assert lab.run("next", next, ["--realtime", "--at", "1.0"], launch)? == 0
+        let again = lab.tree("next")?
+        assert again.warnings == [] && again.find("connect-block") is .None && texts(again).contains("Bigger title")
+        assert again.find("btn-composer-ai") is .Some(who) && (who.label ?? "").contains("ChatGPT")
+        assert std.sys.Fs.read_text(lab.at("config/last_ai"))? == "codex\n"
+    }
+}
+
+test "asking first and connecting after: the request waits on a real daemon, and is answered" {
+    provide {
+        ui.WindowHost, ui.LinuxDesktop, std.os.Libc, std.tasks.PoolTasks, std.sys.Env.Snapshot, std.sys.SystemFs, std.sys.SystemStdio
+        std.sys.SystemProcess, std.sys.Clock.Live, std.sys.Net.Live, std.sys.Poll.Live, std.sys.Random.Live
+    } {
+        let .Some(lab) = Lab.open_alone("ask")? else { return }
+        defer lab.close()
+        let dir = lab.at("ZondaProjects/Launch")
+        save_project(dir, "Launch")?
+        let launch = LaunchConfig { locale: .Some("en"), check_agents: true, project: .Some(dir) }
+        let script = """
+            [{"t": 0.1, "type": "tap", "key": "chat-composer-input", "wait_s": 7, "hold": 0.02},
+             {"t": 0.2, "type": "type", "text": "Shorter headline", "every": 0.005},
+             {"t": 0.6, "type": "key", "name": "Enter"},
+             {"t": 0.8, "type": "tap", "key": "connect-ai-codex", "wait_s": 7, "hold": 0.02},
+             {"t": 1.0, "type": "move", "key": "chat-turn-status-completed-0", "wait_s": 7}]
+            """
+        assert lab.run("ask", script, ["--realtime", "--tree-at", "0.75", "--at", "1.3"], launch)? == 0
+        let before = lab.tree("ask.0")?
+        assert before.warnings == [] && before.find("chat-waiting-1-text") is .Some(_)
+        let after = lab.tree("ask")?
+        assert after.warnings == [] && after.find("chat-waiting-1-text") is .None && texts(after).contains("Here is your poster.")
+        assert std.sys.Fs.read_text(lab.at("d/heard"))?.split("\"session/prompt\"").len() == 2
+    }
+}
+
+test "signed out in the middle: the request waits, and is answered after signing in again" {
+    provide {
+        ui.WindowHost, ui.LinuxDesktop, std.os.Libc, std.tasks.PoolTasks, std.sys.Env.Snapshot, std.sys.SystemFs, std.sys.SystemStdio
+        std.sys.SystemProcess, std.sys.Clock.Live, std.sys.Net.Live, std.sys.Poll.Live, std.sys.Random.Live
+    } {
+        let .Some(lab) = Lab.open_alone("again")? else { return }
+        defer lab.close()
+        let bin = lab.at("config/agents/codex/99.0.0/node_modules/.bin")
+        std.sys.Fs.create_dir_mode(lab.at("config"), 0o700)?
+        std.sys.Fs.make_dir_all(bin)?
+        save_program("$bin/codex-acp", std.sys.Fs.read_text(lab.at("d/agent"))?)?
+        for name in ["d/in", "d/expire"] { std.sys.write_text(lab.at(name), "")? }
+        let dir = lab.at("ZondaProjects/Launch")
+        save_project(dir, "Launch")?
+        let launch = LaunchConfig { locale: .Some("es"), check_agents: true, project: .Some(dir) }
+        let script = """
+            [{"t": 0.1, "type": "tap", "key": "chat-composer-input", "wait_s": 7, "hold": 0.02},
+             {"t": 0.2, "type": "type", "text": "Shorter headline", "every": 0.005},
+             {"t": 0.6, "type": "key", "name": "Enter"},
+             {"t": 0.8, "type": "tap", "key": "connect-sign-in", "wait_s": 9, "hold": 0.02},
+             {"t": 1.0, "type": "move", "key": "chat-turn-status-completed-1", "wait_s": 9}]
+            """
+        assert lab.run("again", script, ["--realtime", "--tree-at", "0.78", "--at", "1.2"], launch)? == 0
+        let t = lab.tree("again")?
+        assert t.warnings == [] && texts(t).contains("Here is your poster.") && t.find("chat-waiting-1") is .None
+        // What the daemon calls it is not shown; the turn that wasn't answered says why.
+        assert t.find("chat-error-banner") is .None && !texts(t).contains("agent is signed out") && texts(t).contains("nadie había iniciado sesión")
+        assert std.sys.Fs.read_text(lab.at("d/heard"))?.split("\"session/prompt\"").len() == 3
+    }
+}
+
+test "closing the window in the middle of signing in ends the page, and the draft is there next time" {
+    provide {
+        ui.WindowHost, ui.LinuxDesktop, std.os.Libc, std.tasks.PoolTasks, std.sys.Env.Snapshot, std.sys.SystemFs, std.sys.SystemStdio
+        std.sys.SystemProcess, std.sys.Clock.Live, std.sys.Net.Live, std.sys.Poll.Live, std.sys.Random.Live
+    } {
+        let .Some(lab) = Lab.open_alone("close")? else { return }
+        defer lab.close()
+        std.sys.write_text(lab.at("d/never"), "")?
+        let dir = lab.at("ZondaProjects/Launch")
+        save_project(dir, "Launch")?
+        let launch = LaunchConfig { locale: .Some("en"), check_agents: true, project: .Some(dir) }
+        let script = """
+            [{"t": 0.1, "type": "tap", "key": "connect-ai-codex", "wait_s": 7, "hold": 0.02},
+             {"t": 0.3, "type": "move", "key": "connect-open-again", "wait_s": 7},
+             {"t": 0.4, "type": "tap", "key": "chat-composer-input", "hold": 0.02},
+             {"t": 0.5, "type": "type", "text": "half a thought", "every": 0.005}]
+            """
+        assert lab.run("close", script, ["--realtime", "--at", "2.0"], launch)? == 0
+        assert lab.tree("close")?.find("connect-step-sign-in") is .Some(e) && e.description == .Some("now")
+        let pid = std.num.parse_u64((std.sys.Fs.read_text(lab.at("d/asked")) ?? "").trim()) ?? 0
+        assert pid != 0
+        let gone = std.sys.Clock.now() + 5_000_000_000u64
+        while (try std.sys.Process.kill(pid, 0)) is .Ok(_) && std.sys.Clock.now() < gone { std.sys.Clock.sleep(std.time.millis(20)) }
+        assert !((try std.sys.Process.kill(pid, 0)) is .Ok(_))
+        assert std.sys.Fs.read_text(lab.at("config/chat_drafts.json"))?.contains("half a thought")
+
+        assert lab.run("back", "", ["--at", "0.3"], launch)? == 0
+        assert lab.tree("back")?.find("chat-composer-input") is .Some(box) && box.text == .Some("half a thought")
+    }
+}
+
+test "calling off a call about an agent ends it at the daemon, and nobody hears of it any more" {
+    provide {
+        std.os.Libc, std.tasks.PoolTasks, std.sys.Env.Snapshot, std.sys.SystemFs, std.sys.SystemStdio
+        std.sys.SystemProcess, std.sys.Clock.Live, std.sys.Net.Live, std.sys.Poll.Live, std.sys.Random.Live
+    } {
+        let .Some(lab) = Lab.open_alone("cancel")? else { return }
+        defer lab.close()
+        std.sys.write_text(lab.at("d/never"), "")?
+        let bin = lab.at("config/agents/codex/99.0.0/node_modules/.bin")
+        std.sys.Fs.create_dir_mode(lab.at("config"), 0o700)?
+        std.sys.Fs.make_dir_all(bin)?
+        save_program("$bin/codex-acp", std.sys.Fs.read_text(lab.at("d/agent"))?)?
+        let orders = std.sync.Channel.new<Request>(0)
+        defer { std.sync.Channel.release(move orders) }
+        let news = std.sync.Channel.new<News>(0)
+        defer { std.sync.Channel.release(move news) }
+        let paths = lab.paths()
+        scope {
+            let side = fork { work(orders, news, paths, LaunchConfig {}) }
+            let _ = orders.send(Request { id: 1, order: .Call { route: "/v1/chats/agent-sign-in", body: .Some("{\"profile\":\"codex\"}") } })
+            let until = std.sys.Clock.now() + 10_000_000_000u64
+            while lines(lab.at("d/asked")) == 0 && std.sys.Clock.now() < until { std.sys.Clock.sleep(std.time.millis(20)) }
+            let pid = std.num.parse_u64((std.sys.Fs.read_text(lab.at("d/asked")) ?? "").trim()) ?? 0
+            assert pid != 0
+            let _ = orders.send(Request { id: 2, order: .Cancel { id: 1 } })
+            let gone = std.sys.Clock.now() + 5_000_000_000u64
+            while (try std.sys.Process.kill(pid, 0)) is .Ok(_) && std.sys.Clock.now() < gone { std.sys.Clock.sleep(std.time.millis(20)) }
+            assert !((try std.sys.Process.kill(pid, 0)) is .Ok(_))
+            // The rest goes on.
+            let _ = orders.send(Request { id: 3, order: .Call { route: "/v1/health", body: .None } })
+            assert wait_done(news, 3) is .Some(.Ok(_))
+            while news.try_recv() is .Ok(one) { assert !(one is .Done { id: 1, .. }) }
+            std.sync.Channel.close(orders)
+            std.tasks.Task.join_ok(move side)
+        }
+    }
+}

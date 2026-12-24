@@ -14,6 +14,10 @@ test "an answer about a signed-out agent says how to sign in" {
     assert command.program == "/x" && command.args == ["--login"] && command.env.lookup("K") == .Some("v")
     assert report.auth_methods[1].kind == .ApiKey && report.auth_methods[1].terminal is .None
     assert decode_agent_status_response("{\"profile\":\"codex\",\"state\":\"signed_out\",\"program\":\"/x\",\"auth_methods\":[{\"id\":\"a\"}]}") is .Err(_)
+    // Nothing that isn't known is passed over.
+    for odd in ["{\"id\":\"a\",\"name\":\"A\",\"kind\":\"browser\",\"url\":\"http://x\"}", "{\"id\":\"a\",\"name\":\"A\",\"kind\":\"terminal\",\"terminal\":{\"program\":\"/x\",\"shell\":true}}"] {
+        assert decode_agent_status_response("{\"profile\":\"codex\",\"state\":\"signed_out\",\"program\":\"/x\",\"auth_methods\":[$odd]}") is .Err(_)
+    }
 }
 
 test "a sign-in request leaves out what it was not given" {
@@ -23,21 +27,25 @@ test "a sign-in request leaves out what it was not given" {
 
 test "a signed-out agent and a turn it refused are shown in the person's language" {
     provide { std.sys.Env.Snapshot, std.sys.SystemFs, std.sys.SystemStdio, std.sys.Clock.Live } {
-        for (locale, state, help, refused) in [
-            ("en", "Signed out", "is installed, but nobody is signed in to it.", "The agent is signed out. Sign in to it, then send this again."),
-            ("es", "Sin sesión", "está instalado, pero no hay ninguna sesión iniciada.", "El agente no tiene una sesión iniciada. Inicia sesión y vuelve a enviar esto."),
+        for (locale, title, refused) in [
+            ("en", "Claude signed out", "Not answered: nobody was signed in."),
+            ("es", "Se cerró la sesión de Claude", "Sin respuesta: nadie había iniciado sesión."),
         ] {
-            let s = composer_stage(zonda_ui.LaunchConfig { locale: .Some(locale.clone()) })?
-            s.app.panels.chat.pane.set_agent_status(.ClaudeCode, .SignedOut)
+            let s = composer_stage(zonda_ui.LaunchConfig { locale: .Some(locale.clone()), check_agents: true })?
+            let ready = "{\"profile\":\"claude-code\",\"state\":\"ready\",\"program\":\"/x\"}"
+            s.app.tell(.Some(.Connect), .Answer { tag: "ai-look:claude-code", result: .Ok(ready.clone()) })
+            s.app.settle()
+            assert s.app.desk.ai.is_ready
+            s.app.tell(.Some(.Chat), .Answer { tag: agent_check_tag_for(.ClaudeCode), result: .Ok(ready.replace("ready", "signed_out")) })
+            s.app.settle()
+            assert !s.app.desk.ai.is_ready
             s.scene.invalidate()
             s.pass(0.1)
             let t = s.tree()
             assert t.warnings == []
-            assert t.find("chat-agent-status-signed-out") is .Some(_)
-            assert t.find("chat-agent-problem-text") is .Some(e) && (e.text ?? "").contains(help)
-            assert collect_texts(t).contains(state)
-            assert t.find("chat-agent-install-btn") is .None
-            assert t.find("chat-agent-recheck-btn") is .Some(_)
+            assert t.find("connect-block") is .Some(_)
+            assert collect_texts(t).contains(title)
+            assert t.find("connect-sign-in") is .Some(_) && t.find("connect-use-another") is .Some(_)
 
             let chat = make_stage(locale)?
             let turn = make_turn("turn-1", 1u64, "Make a poster", "", .Failed)
