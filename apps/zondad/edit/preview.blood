@@ -1,0 +1,50 @@
+/// `POST /v1/projects/preview`: what a project would be after a transaction, or as an older version.
+/// It takes every step of the real edit on a copy and stops before the first write, so the answer is
+/// the project that the edit would leave, or the error it would end in. The files, the revision, the
+/// undo history and the versions stay as they are, and nobody who follows the project hears of it.
+namespace zondad
+
+const PREVIEW_PATH: str = "/v1/projects/preview"
+
+/// `revision` is the one the client has on its screen: the answer for another one would be for a
+/// project that it doesn't show.
+struct PreviewAsk { project_dir: str, revision: u64, change: PreviewOf }
+
+enum PreviewOf { Edit { tx: zonda.proto.Transaction }, Version { id: str } }
+
+fn read_preview_ask(body: [u8], limit: u64) -> PreviewAsk fails { EditError } {
+    let text = bounded_text(body, limit)?
+    let (project_dir, revision, raw_tx, raw_id) = try {
+        let found = raw_fields(text, ["project_dir", "revision", TRANSACTION, "snapshot_id"], ["project_dir", "revision"])?
+        let number = found.get_cloned("revision") ?? ""
+        let r = zonda.doc.JsonReader.new(number)
+        let revision = try { r.read_u64()? } catch { _ => fail malformed_body("invalid type: ${serde_kind(number)}, expected u64") }
+        (serde_text(found.get_cloned("project_dir") ?? "")?, revision, given(found, TRANSACTION), given(found, "snapshot_id"))
+    } catch { e => fail bad_json(e) }
+    let change = match (raw_tx, raw_id) {
+        (.Some(raw), .None) => PreviewOf.Edit { tx: read_transaction(raw, limit)? },
+        (.None, .Some(raw)) => PreviewOf.Version { id: try { serde_text(raw)? } catch { e => fail bad_json(e) } },
+        _ => fail bad_json(malformed_body("expected exactly one of `transaction` and `snapshot_id`")),
+    }
+    PreviewAsk { project_dir, revision, change }
+}
+
+/// The JSON of an optional field, for which `null` is the same as nothing.
+fn given(fields: Map<str, str>, name: str) -> Option<str> {
+    let raw = fields.get_cloned(name) ?? return .None
+    if raw == "null" { .None } else { .Some(raw) }
+}
+
+/// `{project_dir, revision, project, copy_docs}`, with the revision that the project still has.
+fn preview_reply(folder: str, s: Session, ask: PreviewAsk) -> Reply needs { std.sys.Clock, std.sys.Fs } fails { EditError } {
+    let revision = s.store.revision()
+    if ask.revision != revision {
+        fail EditError.Refused { status: 409, message: "the project is at revision ${revision}, not ${ask.revision}" }
+    }
+    let (tx, at) = match ask.change {
+        .Edit { tx } => (tx.clone(), zonda.secrets.now_rfc3339()),
+        .Version { id } => s.restoring(id)?,
+    }
+    let (project, docs) = try { s.store.preview(tx, at)? } catch { e => fail EditError.Engine(move e) }
+    Reply { status: 200, body: "{\"project_dir\":${quoted(folder)},\"revision\":${revision},\"project\":${project_text(project)?}${copy_docs_text(docs)}}" }
+}

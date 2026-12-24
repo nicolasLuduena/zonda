@@ -45,10 +45,10 @@ fn asked(plan: probe.Plan) -> Option<(LaunchConfig, zonda.client.DaemonPaths)> n
 fn run_playing(plan: probe.Plan, launch: LaunchConfig, paths: zonda.client.DaemonPaths) -> u8
     needs {
         ui.WindowHost, ui.LinuxDesktop, std.sys.Env, std.sys.Fs, std.sys.Stdio, std.sys.Clock, std.os.Libc, std.sys.Process, std.sys.Net, std.sys.Poll, std.sys.Random, std.tasks.Tasks
-        player.Media, ui.LinuxGpu, render.Wgpu, render.Memory, render.WgpuCallbacks, text.TextFfi, std.Unsafe
+        player.Media, ui.LinuxGpu, render.Wgpu, render.Memory, render.WgpuCallbacks, text.TextFfi, std.Unsafe, frames.FramesFfi
     } {
     beside_daemon(plan.headless, launch, paths) { mut app, orders, news, dev_active =>
-        show(plan, mut app) { mut app, mut sh =>
+        show_with_previews(plan, mut app, paths, launch.daemon_url) { mut app, mut sh =>
             let changed = if app.desk.headless { app.pump(orders, news, mut sh) } else { app.pump_host(orders, news, mut sh) }
             zonda_ui.dev.set_active(dev_active, app.dev.enabled)
             changed
@@ -69,7 +69,7 @@ fn run_with_strips(plan: probe.Plan, launch: LaunchConfig, paths: zonda.client.D
         defer { std.sync.Channel.release(move strip_results) }
         scope {
             let strips = fork { zonda_ui.panels.timeline.cache_worker_work(strip_jobs, strip_results) }
-            let status = show(plan, mut app) { mut app, mut sh =>
+            let status = show_with_previews(plan, mut app, paths, launch.daemon_url) { mut app, mut sh =>
                 let changed = if app.desk.headless { app.pump_with_timeline_cache(orders, news, strip_jobs, strip_results, mut sh) } else { app.pump_host_with_timeline_cache(orders, news, strip_jobs, strip_results, mut sh) }
                 zonda_ui.dev.set_active(dev_active, app.dev.enabled)
                 changed
@@ -125,6 +125,29 @@ fn beside_daemon(headless: bool, launch: LaunchConfig, paths: zonda.client.Daemo
     }
 }
 
+/// [[show]] with a thread next to it that makes the previews.
+@inline
+priv fn show_with_previews(plan: probe.Plan, mut app: Shell, paths: zonda.client.DaemonPaths, url: Option<str>, pump: |mut Shell, mut ui.Window| -> bool) -> u8
+    needs {
+        ui.WindowHost, ui.LinuxDesktop, std.sys.Fs, std.sys.Stdio, std.sys.Clock, std.os.Libc, std.sys.Net, std.sys.Poll, std.tasks.Tasks
+        player.Media, ui.LinuxGpu, render.Wgpu, render.Memory, render.WgpuCallbacks, text.TextFfi, std.Unsafe, frames.FramesFfi
+    } {
+    let jobs = std.sync.Channel.new<PreviewJob>(0)
+    defer { std.sync.Channel.release(move jobs) }
+    let answers = std.sync.Channel.new<PreviewAnswer>(0)
+    defer { std.sync.Channel.release(move answers) }
+    scope {
+        let maker = fork { work_previews(jobs, answers, paths, url) }
+        let status = show(plan, mut app) { mut app, mut sh =>
+            let changed = pump(mut app, mut sh)
+            app.pump_previews(jobs, answers, mut sh) || changed
+        }
+        std.sync.Channel.close(jobs)
+        std.tasks.Task.join_ok(move maker)
+        status
+    }
+}
+
 /// Shows the app until it is closed, or does what `plan` says without a window. `pump` is what happens
 /// between two frames.
 priv fn show(plan: probe.Plan, mut app: Shell, pump: |mut Shell, mut ui.Window| -> bool) -> u8
@@ -154,7 +177,7 @@ priv fn show(plan: probe.Plan, mut app: Shell, pump: |mut Shell, mut ui.Window| 
     let shown = false
     loop {
         // While something plays, `present` waits for the display, unless it could not show anything.
-        let wait = if w.wants_frame_now() || app.panels.player.is_playing() && shown { 0 } else if app.panels.player.is_playing() || app.panels.player.is_loading() { LOADING_MS } else if app.is_busy() { BUSY_MS } else { REST_MS }
+        let wait = if w.wants_frame_now() || app.panels.player.is_playing() && shown { 0 } else if app.panels.player.is_playing() || app.panels.player.is_loading() || app.previews.is_waiting() { LOADING_MS } else if app.is_busy() { BUSY_MS } else { REST_MS }
         let into: [ui.engine.HostEvent] = std.buf.slice_mut<ui.engine.HostEvent>(mut events, 0, 64)
         if !sh.poll_inputs(wait, mut into, mut w, mut app, ui.OutlineText {}) { break }
         if pump(mut app, mut sh) { w.invalidate() }

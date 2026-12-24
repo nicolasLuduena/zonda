@@ -20,30 +20,31 @@ pub fn view(
     mask: zonda_ui.panels.mask.State,
     desk: zonda_ui.Desk,
 ) {
-    let .Some(m) = desk.mirror else { return }
+    let .Some(m) = desk.shown() else { return }
     let proj = m.project
     let selected_deliv = desk.layout.selection.selected_deliverable_id.clone()
+    let previews = desk.is_previewing()
 
-    if resolve_active_static_composition(proj, selected_deliv, desk.composition_id) is .Some(resolved) {
+    if resolve_active_static_composition(proj, selected_deliv, shown_composition(desk)) is .Some(resolved) {
         if resolved.pages.is_empty() { return }
-        let page_idx = active_page_index_in(resolved.pages.view_of(), desk.page_id)
+        let page_idx = shown_page_index(s, desk, resolved.pages.view_of())
         let page = resolved.pages[page_idx].clone()
         let skipped = skipped_effect_names_for_active(proj, resolved.id, .Some(page.id.clone()))
         let preset: Option<ResolvedSafeZonePreset> = match s.active_safe_zone_preset() {
-            .Some(p) if p.width == page.width && p.height == page.height => .Some(p),
+            .Some(p) if !previews && p.width == page.width && p.height == page.height => .Some(p),
             _ => resolve_composition_safe_zones(proj, resolved.id, page.width, page.height),
         }
         view_static_viewport(mut v, s, compare, player, mask, desk, m.project_dir, resolved, page_idx, page, preset, skipped)
         return
     }
 
-    if desk.active_composition_id() is .Some(comp_id) {
+    if desk.shown_composition_id() is .Some(comp_id) {
         if proj.compositions.get_view(comp_id) is .Some(comp) {
             match comp.body {
                 .Timed { timeline } => {
                     let skipped = skipped_effect_names_for_active(proj, comp.id, .None)
                     let preset: Option<ResolvedSafeZonePreset> = match s.active_safe_zone_preset() {
-                        .Some(p) if p.width == timeline.width && p.height == timeline.height => .Some(p),
+                        .Some(p) if !previews && p.width == timeline.width && p.height == timeline.height => .Some(p),
                         _ => resolve_composition_safe_zones(proj, comp.id, timeline.width, timeline.height),
                     }
                     view_timed_viewport(mut v, s, compare, player, desk, comp.name, timeline.width, timeline.height, timeline.background, preset, skipped)
@@ -54,23 +55,34 @@ pub fn view(
     }
 }
 
+/// The composition picked by hand. A preview shows the one that is on the canvas, whatever else it adds.
+priv fn shown_composition(desk: zonda_ui.Desk) -> Option<str> {
+    if desk.is_previewing() { desk.active_composition_id() } else { desk.composition_id.clone() }
+}
+
+priv fn shown_page_index(s: State, desk: zonda_ui.Desk, pages: [zonda.doc.Page]) -> u64 {
+    if !desk.is_previewing() { return active_page_index_in(pages, desk.page_id) }
+    let open: Option<str> = if s.active_static is .Some(a) { .Some(a.page_id.clone()) } else { desk.page_id.clone() }
+    page_index_near(pages, open, s.active_static_page_index())
+}
+
 /// Below the canvas, for a static composition: the slide strip (104pt high in Rust).
 pub fn view_strip(mut v: ui.View<Msg>, s: State, desk: zonda_ui.Desk) {
-    let .Some(m) = desk.mirror else { return }
+    let .Some(m) = desk.shown() else { return }
     let .Some(resolved) = resolve_active_static_composition(
         m.project,
         desk.layout.selection.selected_deliverable_id,
-        desk.composition_id,
+        shown_composition(desk),
     ) else { return }
     if resolved.pages.is_empty() { return }
-    let active_idx = active_page_index_in(resolved.pages.view_of(), desk.page_id)
+    let active_idx = shown_page_index(s, desk, resolved.pages.view_of())
     let active_page_id = resolved.pages[active_idx].id.clone()
     view_slide_strip(mut v, s, desk, resolved.pages.view_of(), active_idx, active_page_id)
 }
 
 priv fn active_deliverable_name(desk: zonda_ui.Desk) -> Option<str> {
-    let .Some(id) = desk.deliverable_id() else { return .None }
-    let .Some(m) = desk.mirror else { return .None }
+    let .Some(m) = desk.shown() else { return .None }
+    let .Some(id) = zonda_ui.deliverable_in(m, desk) else { return .None }
     if m.project.deliverables.get_view(id) is .Some(d) { .Some(d.name.clone()) } else { .None }
 }
 
@@ -143,7 +155,7 @@ priv fn view_static_viewport(
             v.row("canvas-viewport-bar-left", ui.Box { w: .Fill, h: .Hug, gap: 10.0, align: .Center }) { mut v =>
                 probe.name(mut v, "canvas-viewport-bar-left")
                 let (badge_room, comp_room) = if show_comp_name { zonda_ui.rooms_beside_badge(mut v, desk, left_room, 10.0) } else { (left_room, 0.0f32) }
-                zonda_ui.deliverable_badge(mut v, desk, "canvas-active-deliverable-badge", badge_room)
+                zonda_ui.deliverable_badge(mut v, desk, "canvas-active-deliverable-badge", badge_room, true)
                 if comp_room > 0.0 {
                     let font = kit.sans(11.5, ui.FACE_REGULAR)
                     let shown = zonda_ui.cut(mut v, resolved.name, font, comp_room)
@@ -197,6 +209,7 @@ priv fn view_static_viewport(
         let compare_h = zonda_ui.panels.compare.bar_height(mut v, compare, desk, pane_w)
 
         // --- Preview stage (`slot-canvas-viewport-surface` -> `canvas-gpu-viewport`) ---
+        let previews = desk.is_previewing()
         let active_deliv: Option<str> = if desk.mirror is .Some(mm) {
             resolve_render_deliverable_id(
                 mm.project,
@@ -206,7 +219,7 @@ priv fn view_static_viewport(
         } else {
             .None
         }
-        let matching_rendered_page = s.rendered_key is .Some(rk)
+        let matching_rendered_page = !previews && s.rendered_key is .Some(rk)
             && rk.project_dir == project_dir
             && active_deliv == .Some(rk.deliverable_id.clone())
             && rk.composition_id == resolved.id
@@ -215,27 +228,21 @@ priv fn view_static_viewport(
             && desk.mirror is .Some(mm)
             && s.rendered_key is .Some(rk)
             && rk.revision == mm.revision
-        let draw_uploaded_image = !s.uploaded_image.is_none() && matching_rendered_page
-        let baked_safe_zones = draw_uploaded_image
+        let art = if previews { s.preview_image } else if matching_rendered_page { s.uploaded_image } else { ui.ImageId.none() }
+        let baked_safe_zones = !previews && !art.is_none()
             && s.rendered_key is .Some(rk)
             && rk.show_safe_zones
 
         // Measure visible Text layers once to drive both safe-margin frames, selection bounds, and the overflow strip.
         let sel_id = s.effective_selected_layer_id(desk)
-        let override_pair: Option<(str, zonda.doc.Transform2D)> = match sel_id {
-            .Some(id) => match s.effective_selected_layer_transform(id) {
-                .Some(tr) => .Some((id.clone(), tr)),
-                .None => .None,
-            }
-            .None => .None,
-        }
+        let override_pair: Option<(str, zonda.doc.Transform2D)> = if !previews && sel_id is .Some(id) && s.effective_selected_layer_transform(id) is .Some(tr) { .Some((id.clone(), tr)) } else { .None }
         let daemon_ovs: Option<[LayerTextOverflow]> = if matching_rendered_revision {
             .Some(s.rendered_text_overflows.view_of())
         } else {
             .None
         }
         let text_measurements: Map<str, EvaluatedTextMeasurement> = if desk.over_canvas != .Some(.Compare)
-            && desk.mirror is .Some(mm) {
+            && desk.shown() is .Some(mm) {
             measure_page_text_layers_in_view(
                 mut v,
                 mm.project,
@@ -247,26 +254,18 @@ priv fn view_static_viewport(
         } else {
             Map.new()
         }
-        let overflow_badges: Vec<(str, str)> = []
-        if desk.over_canvas != .Some(.Compare) {
-            for layer in page.layers {
-                if text_measurements.get_view(layer.id) is .Some(tm)
-                    && tm.overflow is .Some(ov) {
-                    let badge_args = zonda.i18n.Args.new()
-                    badge_args.number("dx", std.f32.ceil(ov.overflow_x_px).to_i64())
-                    badge_args.number("dy", std.f32.ceil(ov.overflow_y_px).to_i64())
-                    let badge_text = desk.say_with("canvas-text-overflow-badge", badge_args)
-                    overflow_badges.push((text_overflow_badge_key(layer.id), badge_text))
-                }
-            }
-        }
-
-        let skipped_h = if skipped_effects.is_empty() { 0.0 } else { SKIPPED_EFFECTS_BAR_H }
-        let overflow_h = if overflow_badges.is_empty() { 0.0 } else { TEXT_OVERFLOW_STRIP_H }
+        let overflow_badges = overflow_badges_of(page, text_measurements, desk)
+        // A strip that the page itself has keeps its room during a preview without one, so that the canvas
+        // doesn't jump on the way down a list.
+        let (own_skipped, own_overflow) = if previews { own_strips(mut v, s, desk) } else { (false, false) }
+        let skipped_room = !skipped_effects.is_empty() || own_skipped
+        let overflow_room = !overflow_badges.is_empty() || own_overflow
+        let skipped_h = if skipped_room { SKIPPED_EFFECTS_BAR_H } else { 0.0 }
+        let overflow_h = if overflow_room { TEXT_OVERFLOW_STRIP_H } else { 0.0 }
         let slot_w = std.num.max(pane_w - STAGE_PAD * 2.0, 1.0)
         let slot_h = std.num.max(v.height() - zonda_ui.TOP_BAR_H - VIEWPORT_BAR_H - compare_h - SLIDE_STRIP_H - skipped_h - overflow_h - STAGE_PAD * 2.0, 116.0)
         let vp_opt = viewport_transform(s, slot_w, slot_h, page.width, page.height)
-        let text_overlays: Vec<TextSafeMarginOverlay> = if desk.over_canvas != .Some(.Compare)
+        let text_overlays: Vec<TextSafeMarginOverlay> = if !previews && desk.over_canvas != .Some(.Compare)
             && vp_opt is .Some(vp) {
             compute_text_safe_margin_overlays_from_measurements(
                 page,
@@ -278,7 +277,7 @@ priv fn view_static_viewport(
         } else {
             []
         }
-        let selected_overlay: Option<zonda.canvas_math.SelectedLayerOverlay> = if desk.over_canvas is .None
+        let selected_overlay: Option<zonda.canvas_math.SelectedLayerOverlay> = if !previews && desk.over_canvas is .None
             && sel_id is .Some(id)
             && vp_opt is .Some(vp)
             && desk.mirror is .Some(mm) {
@@ -326,7 +325,7 @@ priv fn view_static_viewport(
             .Some(static_help),
             "canvas-safe-zone-overlay",
             preset,
-            draw_uploaded_image,
+            art,
             baked_safe_zones,
             text_overlays.view_of(),
             selected_overlay,
@@ -336,12 +335,39 @@ priv fn view_static_viewport(
 
         if !overflow_badges.is_empty() {
             view_text_overflow_strip(mut v, overflow_badges.view_of(), desk, pane_w)
-        }
+        } else if overflow_room { v.spacer("overflow-room", .Fill, .Fixed { pt: TEXT_OVERFLOW_STRIP_H }) }
 
         if !skipped_effects.is_empty() {
             view_skipped_effects_strip(mut v, skipped_effects.view_of(), desk, pane_w)
+        } else if skipped_room { v.spacer("skipped-room", .Fill, .Fixed { pt: SKIPPED_EFFECTS_BAR_H }) }
+    }
+}
+
+/// What the strip below the canvas says about texts that don't fit.
+priv fn overflow_badges_of(page: zonda.doc.Page, measured: Map<str, EvaluatedTextMeasurement>, desk: zonda_ui.Desk) -> Vec<(str, str)> {
+    let badges: Vec<(str, str)> = []
+    for layer in page.layers {
+        if measured.get_view(layer.id) is .Some(tm)
+            && tm.overflow is .Some(ov) {
+            let badge_args = zonda.i18n.Args.new()
+            badge_args.number("dx", std.f32.ceil(ov.overflow_x_px).to_i64())
+            badge_args.number("dy", std.f32.ceil(ov.overflow_y_px).to_i64())
+            badges.push((text_overflow_badge_key(layer.id), desk.say_with("canvas-text-overflow-badge", badge_args)))
         }
     }
+    badges
+}
+
+/// Whether the open page itself has the strip about effects, and the one about texts.
+priv fn own_strips(mut v: ui.View<Msg>, s: State, desk: zonda_ui.Desk) -> (bool, bool) {
+    let .Some(m) = desk.mirror else { return (false, false) }
+    let .Some(active) = s.active_static else { return (false, false) }
+    let .Some(page) = resolve_active_static_page(desk.mirror, s.active_static, desk.layout.selection.selected_deliverable_id) else { return (false, false) }
+    if desk.over_canvas == .Some(.Compare) { return (!s.skipped_effects.is_empty(), false) }
+    let current = s.rendered_key is .Some(rk) && rk.project_dir == m.project_dir && rk.revision == m.revision && rk.composition_id == active.composition_id && rk.page_id == page.id
+    let known: Option<[LayerTextOverflow]> = if current { .Some(s.rendered_text_overflows.view_of()) } else { .None }
+    let measured = measure_page_text_layers_in_view(mut v, m.project, .Some(active.composition_id.clone()), page, .None, known)
+    (!s.skipped_effects.is_empty(), !overflow_badges_of(page, measured, desk).is_empty())
 }
 
 priv fn view_timed_viewport(
@@ -378,7 +404,7 @@ priv fn view_timed_viewport(
             v.row("video-viewport-bar-left", ui.Box { w: .Fill, h: .Hug, gap: 10.0, align: .Center }) { mut v =>
                 probe.name(mut v, "video-viewport-bar-left")
                 let (badge_room, comp_room) = if show_comp_name { zonda_ui.rooms_beside_badge(mut v, desk, left_room, 10.0) } else { (left_room, 0.0f32) }
-                zonda_ui.deliverable_badge(mut v, desk, "canvas-active-deliverable-badge", badge_room)
+                zonda_ui.deliverable_badge(mut v, desk, "canvas-active-deliverable-badge", badge_room, true)
                 if comp_room > 0.0 {
                     let font = kit.sans(11.5, ui.FACE_REGULAR)
                     let shown = zonda_ui.cut(mut v, comp_name, font, comp_room)
@@ -402,9 +428,16 @@ priv fn view_timed_viewport(
         v.scope("compare-bar", Msg.Compare) { mut v => zonda_ui.panels.compare.view_bar(mut v, compare, desk, pane_w) }
         let compare_h = zonda_ui.panels.compare.bar_height(mut v, compare, desk, pane_w)
 
-        let skipped_h = if skipped_effects.is_empty() { 0.0 } else { SKIPPED_EFFECTS_BAR_H }
+        // As for a page: the film's own strip keeps its room.
+        let skipped_room = !skipped_effects.is_empty() || desk.is_previewing() && s.active_static is .None && !s.skipped_effects.is_empty()
+        let skipped_h = if skipped_room { SKIPPED_EFFECTS_BAR_H } else { 0.0 }
         let slot_w = std.num.max(pane_w - STAGE_PAD * 2.0, 1.0)
         let slot_h = std.num.max(v.height() - zonda_ui.TOP_BAR_H - VIEWPORT_BAR_H - compare_h - 248.0 - skipped_h - STAGE_PAD * 2.0, 100.0)
+        // A preview stands exactly where the film stood, above the line that belongs to it.
+        if desk.is_previewing() {
+            slot_h = std.num.max(slot_h - zonda_ui.panels.player.HUD_H, 100.0)
+            if player.place is .Some(film) && player.strip == skipped_room { slot_w = film.w; slot_h = film.h }
+        }
         let vp_opt = viewport_transform(s, slot_w, slot_h, canvas_w, canvas_h)
         let aria_label = desk.say("viewport-video-aria-label")
 
@@ -425,7 +458,7 @@ priv fn view_timed_viewport(
             .None,
             "video-hud-safe-zone-row",
             preset,
-            false,
+            if desk.is_previewing() { s.preview_image } else { ui.ImageId.none() },
             false,
             empty_text_ovs.view_of(),
             .None,
@@ -435,7 +468,7 @@ priv fn view_timed_viewport(
 
         if !skipped_effects.is_empty() {
             view_skipped_effects_strip(mut v, skipped_effects.view_of(), desk, pane_w)
-        }
+        } else if skipped_room { v.spacer("skipped-room", .Fill, .Fixed { pt: SKIPPED_EFFECTS_BAR_H }) }
     }
 }
 
@@ -537,7 +570,7 @@ priv fn view_viewport_surface(
     help_text: Option<str>,
     safe_zone_overlay_key: str,
     preset: Option<ResolvedSafeZonePreset>,
-    draw_uploaded_image: bool,
+    art: ui.ImageId,
     baked_safe_zones: bool,
     text_overlays: [TextSafeMarginOverlay],
     selected_overlay: Option<zonda.canvas_math.SelectedLayerOverlay>,
@@ -584,7 +617,7 @@ priv fn view_viewport_surface(
                         canvas_h,
                         background,
                         preset,
-                        draw_uploaded_image,
+                        art,
                         baked_safe_zones,
                     )
                 }
@@ -628,7 +661,7 @@ priv fn view_fitted_canvas_artwork(
     canvas_h: u32,
     background: zonda.doc.ColorRgba,
     preset: Option<ResolvedSafeZonePreset>,
-    draw_uploaded_image: bool,
+    art: ui.ImageId,
     baked_safe_zones: bool,
 ) {
     let tw = std.num.max(slot_w.round().to_u32(), 1u32)
@@ -697,8 +730,8 @@ priv fn view_fitted_canvas_artwork(
                 h: .Fixed { pt: fh }
                 style: v.style(ui.Style { bg: .Some(bg_color) })
             }) { mut v =>
-                if draw_uploaded_image {
-                    v.image("art-img", ui.Size { w: fw, h: fh }, s.uploaded_image)
+                if !art.is_none() {
+                    v.image("art-img", ui.Size { w: fw, h: fh }, art)
                 }
                 if s.safe_zones_enabled && !baked_safe_zones {
                     // Draw crisp action-safe and title-safe rectangles using the validated
@@ -908,6 +941,15 @@ priv fn two_digit_index(idx_1based: u64) -> str {
     if idx_1based < 10 { "0$idx_1based" } else { "$idx_1based" }
 }
 
+/// Whether the open page can go to the left and to the right. The buttons move it in the open project,
+/// also while a preview shows other pages.
+priv fn own_moves(desk: zonda_ui.Desk) -> (bool, bool) {
+    let .Some(m) = desk.mirror else { return (false, false) }
+    let .Some(own) = resolve_active_static_composition(m.project, desk.layout.selection.selected_deliverable_id, desk.composition_id) else { return (false, false) }
+    let at = active_page_index_in(own.pages.view_of(), desk.page_id)
+    (at > 0, at + 1 < own.pages.len())
+}
+
 priv fn view_slide_strip(
     mut v: ui.View<Msg>,
     s: State,
@@ -922,8 +964,7 @@ priv fn view_slide_strip(
     count_args.number("count", pages.len.cast_signed())
     let count_label = desk.say_with("slide-strip-page-count", count_args)
 
-    let can_move_left = active_idx > 0
-    let can_move_right = active_idx + 1 < pages.len
+    let (can_move_left, can_move_right) = own_moves(desk)
     let pane_w = canvas_pane_width(mut v, desk)
 
     v.stack("slot-slide-strip", ui.Box {
