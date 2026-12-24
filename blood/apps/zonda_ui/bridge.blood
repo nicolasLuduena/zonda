@@ -64,12 +64,20 @@ struct Worker {
     recent: Vec<Recent> = []
     /// The number that the next project without a name tries.
     untitled: u64 = 1
+    trace_enabled: bool = false
+    trace_path: str = ""
+    trace_start_ns: u64 = 0u64
 }
 
 /// Runs until `orders` is closed.
 fn work(orders: std.sync.Channel<Request>, news: std.sync.Channel<News>, paths: zonda.client.DaemonPaths, launch: LaunchConfig)
     needs { std.sys.Env, std.sys.Fs, std.os.Libc, std.sys.Process, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.Stdio } {
-    let w = Worker { paths: paths.clone(), url: launch.daemon_url.clone() }
+    let trace_path: str = if launch.trace_path is .Some(p) { p.clone() } else { "" }
+    let w = Worker {
+        paths: paths.clone(), url: launch.daemon_url.clone()
+        trace_enabled: launch.dev_mode, trace_path: trace_path,
+        trace_start_ns: launch.trace_start_ns
+    }
     let ws: Option<zonda.client.WsStream> = .None
     try {
         w.connect()?
@@ -258,13 +266,55 @@ priv fn Worker.serve(mut w: Worker, move r: Request, mut ws: Option<zonda.client
         tell(news, News.Done { id: r.id, outcome: .Refused { project_dir: dir.clone() } })
         return
     }
-    let outcome = try { Outcome.Ok(w.carry_out(r, mut ws, news)?) } catch {
+    let method = order_method(r.order)
+    let route = order_route(r.order)
+    let key = banner_key(r.order)
+    let started = std.sys.Clock.now()
+    let outcome = try {
+        let reply = w.carry_out(r, mut ws, news)?
+        w.log_daemon(method, route, true, started, "")
+        Outcome.Ok(move reply)
+    } catch {
         err => {
             w.check_alive(mut ws, news, err)
-            Outcome.Err { key: banner_key(r.order), reason: err.message() }
+            w.log_daemon(method, route, false, started, err.message())
+            Outcome.Err { key, reason: err.message() }
         }
     }
     tell(news, News.Done { id: r.id, outcome: move outcome })
+}
+
+priv fn order_method(order: Order) -> str {
+    match order {
+        .Call { body, .. } => if body is .None { "GET" } else { "POST" }
+        .Edit { .. } | .Undo | .Redo | .NewProject { .. } | .OpenProject { .. } => "POST"
+    }
+}
+
+priv fn order_route(order: Order) -> str {
+    match order {
+        .Call { route, .. } => route.clone()
+        .Edit { .. } => "/v1/projects/tx"
+        .Undo => "/v1/projects/undo"
+        .Redo => "/v1/projects/redo"
+        .NewProject { .. } => "/v1/projects/new"
+        .OpenProject { .. } => "/v1/projects/open"
+    }
+}
+
+priv fn Worker.log_daemon(w: Worker, method: str, route: str, ok: bool, started_ns: u64, error: str)
+    needs { std.sys.Clock, std.sys.Fs, std.sys.Stdio } {
+    if !w.trace_enabled || w.trace_path == "" { return }
+    let now = std.sys.Clock.now()
+    let latency = if now > started_ns { (now - started_ns) / 1_000_000u64 } else { 0u64 }
+    let fields: Vec<str> = [
+        zonda_ui.dev.field_str("method", method)
+        zonda_ui.dev.field_str("path", route)
+        zonda_ui.dev.field_str("status", if ok { "ok" } else { "error" })
+        zonda_ui.dev.field_u64("latency_ms", latency)
+    ]
+    if !ok && error != "" { fields.push(zonda_ui.dev.field_str("error", error)) }
+    zonda_ui.dev.append_remote(w.trace_path, "daemon", fields.view_of(), w.trace_start_ns, [])
 }
 
 priv fn banner_key(order: Order) -> str {
@@ -348,12 +398,13 @@ priv fn Worker.lose(mut w: Worker, mut ws: Option<zonda.client.WsStream>, news: 
 
 /// Takes in one event of the daemon, if one comes soon.
 priv fn Worker.listen(mut w: Worker, mut ws: Option<zonda.client.WsStream>, news: std.sync.Channel<News>)
-    needs { std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.Stdio } {
+    needs { std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.Stdio, std.sys.Fs } {
     let heard = try { next_event(mut ws)? } catch {
         zonda.client.ClientError.Timeout { .. } => return
-        err => { w.listen_again(mut ws, news, err.message()); return }
+        err => { w.log_ws_error(err.message()); w.listen_again(mut ws, news, err.message()); return }
     }
-    let .Some(event) = move heard else { w.listen_again(mut ws, news, "the event stream was closed"); return }
+    let .Some(event) = move heard else { w.log_ws_error("event stream closed"); w.listen_again(mut ws, news, "the event stream was closed"); return }
+    w.log_ws_event(event)
     try {
         match event {
             .SwitchProjectRequested { project_dir } => { let _ = w.switch("/v1/projects/open", open_body(project_dir, w.paths), mut ws, news)?; return }
@@ -389,6 +440,40 @@ priv fn next_event(mut ws: Option<zonda.client.WsStream>) -> Option<zonda.client
 
 /// The event stream is gone. When the daemon still answers, a new one starts, with a fresh copy of
 /// the project, because changes may have been missed.
+priv fn ws_event_name(event: zonda.client.WsEvent) -> str {
+    match event {
+        .Hello { .. } => "hello"
+        .Diff { .. } => "diff"
+        .ResyncRequired { .. } => "resync_required"
+        .AgentEvent { .. } => "agent_event"
+        .PermissionRequest { .. } => "permission_request"
+        .ChatSessionConfigUpdated { .. } => "chat_session_config_updated"
+        .ExportJobEvent { .. } => "export_job_event"
+        .MediaJobEvent { .. } => "media_job_event"
+        .SwitchProjectRequested { .. } => "switch_project_requested"
+        .ProjectsListUpdated => "projects_list_updated"
+        .TurnReceiptUpdated { .. } => "turn_receipt_updated"
+    }
+}
+
+priv fn Worker.log_ws_event(w: Worker, event: zonda.client.WsEvent) needs { std.sys.Clock, std.sys.Fs, std.sys.Stdio } {
+    if !w.trace_enabled || w.trace_path == "" { return }
+    let fields: Vec<str> = [
+        zonda_ui.dev.field_str("action", "ws_event")
+        zonda_ui.dev.field_str("event", ws_event_name(event))
+    ]
+    zonda_ui.dev.append_remote(w.trace_path, "daemon", fields.view_of(), w.trace_start_ns, [])
+}
+
+priv fn Worker.log_ws_error(w: Worker, message: str) needs { std.sys.Clock, std.sys.Fs, std.sys.Stdio } {
+    if !w.trace_enabled || w.trace_path == "" { return }
+    let fields: Vec<str> = [
+        zonda_ui.dev.field_str("action", "ws_error")
+        zonda_ui.dev.field_str("error", message)
+    ]
+    zonda_ui.dev.append_remote(w.trace_path, "daemon", fields.view_of(), w.trace_start_ns, [])
+}
+
 priv fn Worker.listen_again(mut w: Worker, mut ws: Option<zonda.client.WsStream>, news: std.sync.Channel<News>, reason: str)
     needs { std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.Stdio } {
     swap_stream(mut ws, .None)
