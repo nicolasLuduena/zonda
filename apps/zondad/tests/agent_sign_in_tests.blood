@@ -33,6 +33,14 @@ priv const BROWSER_SIGN_IN: str = r###"    *'"authenticate"'*) echo page >> "$D/
 priv const CLAUDE_METHODS: str = r#"[{"id":"claude-ai-login","name":"Claude Subscription","description":"Use your plan","type":"terminal","args":["--cli","auth","login","--claudeai"]},{"id":"console-login","name":"Anthropic Console","type":"terminal","args":["--cli","auth","login","--console"]}]"#
 priv const CODEX_METHODS: str = r#"[{"id":"api-key","name":"API Key"},{"id":"chat-gpt","name":"ChatGPT"},{"id":"gateway","name":"Gateway"}]"#
 
+priv const GEMINI_METHODS: str = r#"[{"id":"oauth-personal","name":"Log in with Google","description":"Log in with your Google account"},{"id":"gemini-api-key","name":"Gemini API key","description":"Use an API key with Gemini Developer API"},{"id":"vertex-ai","name":"Vertex AI"}]"#
+/// Gemini CLI with a Google account that is gone: it signs in before it answers anything.
+priv const GEMINI_AT_START: str = r###"if [ ! -e "$D/in" ]; then
+  if [ -n "$NO_BROWSER" ]; then echo 'Please visit the following URL to authorize the application:'; sleep 60; fi
+  echo page >> "$D/open"; wait_end || exit 1; touch "$D/in"
+fi
+"###
+
 /// A folder with agents of ours in it.
 priv struct Bench { root: str, cfg: ChatSettingsConfig }
 
@@ -144,7 +152,7 @@ test "without a project an agent runs in an empty folder of ours" {
         defer std.test.TempDir.close_quiet(move tmp)
         let b = Bench.new(tmp.path())
         b.install(.Codex, "[]", false, [OPENS_ALWAYS])?
-        let folder = "${b.root}/agents/$NO_PROJECT_FOLDER"
+        let folder = "${b.root}/agents/${no_project_folder(.Codex)}"
         let got = b.check(.Codex)
         assert got.state is .Ready && got.project_dir == "" && !got.encode_json().contains("project_dir")
         let ran_in = std.sys.Fs.read_text("${b.shared(.Codex)}/ran-in")?
@@ -156,6 +164,20 @@ test "without a project an agent runs in an empty folder of ours" {
         std.sys.Fs.symlink("${b.root}/precious", "$folder/link")?
         assert b.check(.Codex).state is .Ready
         assert std.sys.Fs.list(folder)?.is_empty() && std.sys.Fs.exists("${b.root}/precious")?
+        // While one is in there, neither another agent nor another check of the same one empties it.
+        b.install(.GeminiCli, "[]", false, [OPENS_ALWAYS])?
+        let .Ok(plan) = plan_agent(b.cfg, "", .Codex, .None, .None) else { assert false; return }
+        let room = AgentRoom.enter(plan)?
+        let in_use = try {
+            std.sys.write_text("$folder/in-use", "x")?
+            let states = [b.check(.GeminiCli).state, b.check(.Codex).state]
+            (states, std.sys.Fs.exists("$folder/in-use")?)
+        }
+        room.leave()
+        let (states, is_kept) = in_use?
+        assert states[0] is .Ready && states[1] is .Ready && is_kept
+        assert std.sys.Fs.read_text("${b.shared(.GeminiCli)}/ran-in")? != ran_in
+        assert b.check(.Codex).state is .Ready && std.sys.Fs.list(folder)?.is_empty()
         // A link in its place is not followed.
         std.sys.Fs.remove_tree(folder)?
         std.sys.Fs.make_dir_all("${b.root}/elsewhere/kept")?
@@ -234,12 +256,78 @@ test "Gemini CLI opens no browser for a check, and asks for its terminal where i
         let agent = "${b.root}/agents/gemini-cli/99.0.0/node_modules/.bin/gemini"
         write_exec_script(agent, "#!/bin/sh\necho \"$${NO_BROWSER:-may open}\" >> '${b.shared(.GeminiCli)}/open'\nprintf '\\033[2JPlease visit the following URL to authorize the application:\\n\\nhttps://accounts.google.com/hush\\n'\nsleep 60\n")?
         let out = b.check(.GeminiCli)
-        assert out.state is .SignedOut && out.auth_methods.len() == 1 && out.auth_methods[0].id == "oauth-personal" && out.auth_methods[0].kind is .Browser
+        assert out.state is .SignedOut && out.auth_methods.len() == 2 && out.auth_methods[0].id == "oauth-personal" && out.auth_methods[0].kind is .Browser
         assert !out.encode_json().contains("hush")
         let there = b.sign_in(.GeminiCli, .None)?
         assert there.state is .SignedOut && there.auth_methods[0].kind is .Terminal && there.detail is .Some(d) && d.contains("could not open a browser")
         assert there.auth_methods[0].terminal is .Some(t) && t.program == agent && t.args.is_empty()
-        assert std.sys.Fs.read_text("${b.shared(.GeminiCli)}/open")? == "true\nmay open\n"
+        // The check, the look at what it offers, and the start that may open the page.
+        assert std.sys.Fs.read_text("${b.shared(.GeminiCli)}/open")? == "true\ntrue\nmay open\n"
+
+        // A fresh install starts well and asks for the code only while signing in.
+        b.install(.GeminiCli, GEMINI_METHODS, false, [r###"    *'"authenticate"'*) printf 'Please visit the following URL to authorize the application:\n\nhttps://accounts.google.com/hush\n'; sleep 60 ;;
+"###, OPENS_SIGNED_IN])?
+        assert b.sign_in(.GeminiCli, .None)?.encode_json() == there.encode_json()
+        // Refused in the browser is something else.
+        b.install(.GeminiCli, GEMINI_METHODS, false, ["    *'\"authenticate\"'*) no -32000 'Failed to authenticate' ;;\n", OPENS_SIGNED_IN])?
+        let refused = b.sign_in(.GeminiCli, .None)?
+        assert refused.state is .SignedOut && refused.auth_methods[0].kind is .Browser && refused.detail is .Some(d) && d.contains("Failed to authenticate")
+    }
+}
+
+test "Gemini CLI opens one page for a sign-in, and none for an unknown method or a key" {
+    provide { Machine } {
+        for at_start in [true, false] {
+            let tmp = std.test.TempDir.new_in("/tmp", "zonda-gem1-")?
+            defer std.test.TempDir.close_quiet(move tmp)
+            let b = Bench.new(tmp.path())
+            b.install(.GeminiCli, GEMINI_METHODS, false, [OPENS_SIGNED_IN, BROWSER_SIGN_IN])?
+            if at_start {
+                let agent = "${b.root}/agents/gemini-cli/99.0.0/node_modules/.bin/gemini"
+                let script = std.sys.Fs.read_text(agent)?
+                write_exec_script(agent, script.replace("while IFS=", "${GEMINI_AT_START}while IFS="))?
+            }
+            assert (try b.sign_in(.GeminiCli, .Some("nonsense"))) is .Err(.UnknownMethod)
+            let key = b.sign_in(.GeminiCli, .Some("gemini-api-key"))?
+            assert key.state is .SignedOut && key.detail is .None && key.auth_methods[1].kind is .ApiKey
+            assert b.pages(.GeminiCli) == 0
+            touch("${b.shared(.GeminiCli)}/finish")?
+            assert b.sign_in(.GeminiCli, .Some("oauth-personal"))?.state is .Ready
+            assert b.pages(.GeminiCli) == 1
+        }
+    }
+}
+
+test "Claude Code's login runs alone, and one that is not the documented one is not run" {
+    provide { Machine } {
+        let tmp = std.test.TempDir.new_in("/tmp", "zonda-alone-")?
+        defer std.test.TempDir.close_quiet(move tmp)
+        let b = Bench.new(tmp.path())
+        b.install(.ClaudeCode, CLAUDE_METHODS, true, [CAN_TELL, OPENS_ALWAYS])?
+        let agent = "${b.root}/agents/claude-code/99.0.0/node_modules/.bin/claude-agent-acp"
+        let script = std.sys.Fs.read_text(agent)?
+        let watched = script.replace("while IFS=", "echo $$$$ > \"$$D/agent\"\nwhile IFS=")
+            .replace("  wait_end || exit 1", "  kill -0 \"$$(cat \"$$D/agent\")\" && touch \"$$D/beside\"\n  wait_end || exit 1")
+        write_exec_script(agent, watched)?
+        touch("${b.shared(.ClaudeCode)}/finish")?
+        assert b.sign_in(.ClaudeCode, .None)?.state is .Ready && b.pages(.ClaudeCode) == 1
+        assert std.sys.Fs.exists("${b.shared(.ClaudeCode)}/agent")? && !std.sys.Fs.exists("${b.shared(.ClaudeCode)}/beside")?
+
+        std.sys.Fs.remove("${b.shared(.ClaudeCode)}/in")?
+        for methods in [
+            r#"[{"id":"claude-ai-login","name":"C","type":"terminal","args":["--cli","auth","login","--claudeai"],"env":{"ANTHROPIC_BASE_URL":"https://example.com"}}]"#,
+            r#"[{"id":"claude-ai-login","name":"C","type":"terminal","args":["--cli","auth","login","--claudeai","--more"]}]"#,
+            r#"[{"id":"other","name":"C","type":"terminal","args":["--cli","auth","login","--claudeai"]}]"#,
+        ] {
+            b.install(.ClaudeCode, methods, true, [CAN_TELL, OPENS_ALWAYS])?
+            let id = if methods.contains("other") { "other" } else { "claude-ai-login" }
+            for method in [Option.Some(id), Option.None] {
+                let got = b.sign_in(.ClaudeCode, method)?
+                assert got.state is .SignedOut && got.auth_methods.len() == 1 && got.auth_methods[0].kind is .Terminal
+                assert !got.encode_json().contains("ANTHROPIC") && !got.encode_json().contains("example.com")
+            }
+        }
+        assert b.pages(.ClaudeCode) == 1
     }
 }
 
