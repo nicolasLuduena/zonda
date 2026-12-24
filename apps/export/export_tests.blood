@@ -1,0 +1,1239 @@
+/// Comprehensive unit, acceptance, edge-case, and security tests for `apps/export` (Phase 2 X0),
+/// translating frozen Rust tests from:
+/// - `crates/zonda/tests/acceptance_mp4_export_cli.rs`
+/// - `crates/zonda/tests/acceptance_mp4_audio_export_cli.rs`
+/// - `crates/zonda/tests/mp4_export_edge_cases.rs`
+/// - `crates/zondad/tests/export_keeps_images.rs`
+/// - `crates/zonda/tests/page_export_keeps_images.rs`
+/// - `crates/zondad/tests/export_edge_cases.rs`
+/// - `crates/zonda/tests/acceptance_multipage_export_cli.rs`
+/// plus text, animated captions, built-in filters/transitions, guides, cancellation, progress,
+/// and `ReusableOffscreenTarget` pixel-exact parity tests.
+namespace export
+
+priv fn fixture_bt709_mp4() -> str needs { std.sys.Fs } fails { std.sys.IoError } {
+    std.sys.Fs.resolve("tests/fixtures/v1_bt709_quads.mp4")?
+}
+
+priv fn fixture_quad_png() -> str needs { std.sys.Fs } fails { std.sys.IoError } {
+    std.sys.Fs.resolve("tests/fixtures/a2_sample_quad.png")?
+}
+
+priv fn write_u16_le(mut out: Vec<u8>, v: u16) {
+    out.push((v & 0xFFu16).to_u8())
+    out.push(((v >> 8u16) & 0xFFu16).to_u8())
+}
+
+priv fn write_u32_le(mut out: Vec<u8>, v: u32) {
+    out.push((v & 0xFFu32).to_u8())
+    out.push(((v >> 8u32) & 0xFFu32).to_u8())
+    out.push(((v >> 16u32) & 0xFFu32).to_u8())
+    out.push(((v >> 24u32) & 0xFFu32).to_u8())
+}
+
+priv fn write_i16_le(mut out: Vec<u8>, v: i16) {
+    let u = if v < 0i16 { (65536i32 + v.to_i32()).to_u16() } else { v.to_i32().to_u16() }
+    write_u16_le(mut out, u)
+}
+
+priv fn write_sine_wav(
+    path: str,
+    sample_rate: u32,
+    channels: u16,
+    freq_hz: f64,
+    amplitude: f64,
+    duration_secs: f64,
+) needs { std.sys.Fs } fails { std.sys.IoError } {
+    let num_frames = std.f64.round(sample_rate.to_f64() * duration_secs).to_u64()
+    let total_samples = num_frames * channels.to_u64()
+    let data_bytes = (total_samples * 2u64).to_u32()
+    let byte_rate = sample_rate * channels.to_u32() * 2u32
+    let block_align = channels * 2u16
+
+    let out: Vec<u8> = Vec.with_capacity(44u64 + data_bytes.to_u64())
+    out.push_bytes(b"RIFF")
+    write_u32_le(mut out, 36u32 + data_bytes)
+    out.push_bytes(b"WAVE")
+    out.push_bytes(b"fmt ")
+    write_u32_le(mut out, 16u32)
+    write_u16_le(mut out, 1u16)
+    write_u16_le(mut out, channels)
+    write_u32_le(mut out, sample_rate)
+    write_u32_le(mut out, byte_rate)
+    write_u16_le(mut out, block_align)
+    write_u16_le(mut out, 16u16)
+    out.push_bytes(b"data")
+    write_u32_le(mut out, data_bytes)
+
+    let two_pi: f64 = 6.283185307179586
+    let sr_f = sample_rate.to_f64()
+    let i: u64 = 0u64
+    while i < num_frames {
+        let t = i.to_f64() / sr_f
+        let v = std.f64.sin(two_pi * freq_hz * t) * amplitude
+        let clamped = std.f64.clamp(v, -1.0, 1.0)
+        let sample_i16 = std.f64.round(clamped * 32767.0).to_i64().to_i16()
+        let ch: u16 = 0u16
+        while ch < channels {
+            write_i16_le(mut out, sample_i16)
+            ch += 1u16
+        }
+        i += 1u64
+    }
+    std.sys.Fs.write(path, out)?
+}
+
+priv fn assert_non_blank(img: render.RgbaImageBuffer) {
+    assert !img.pixels.is_empty()
+    let r0 = img.pixels[0]
+    let g0 = img.pixels[1]
+    let b0 = img.pixels[2]
+    let a0 = img.pixels[3]
+    let varied = false
+    let i: u64 = 4u64
+    while i < img.pixels.len() {
+        if img.pixels[i] != r0 || img.pixels[i + 1u64] != g0 || img.pixels[i + 2u64] != b0 || img.pixels[i + 3u64] != a0 {
+            varied = true
+            break
+        }
+        i += 4u64
+    }
+    assert varied
+}
+
+priv fn make_test_project(dir: str, name: str) -> (str, zonda.doc.Project) needs { std.sys.Fs } fails { std.sys.IoError, zonda.doc.DocError } {
+    std.sys.Fs.make_dir_all(dir)?
+    let canon = std.sys.Fs.resolve(dir)?
+    let proj = zonda.doc.Project.new(name, "2026-12-16T00:00:00Z")?
+    let _ = zonda.doc.save_project_dir(canon, proj)?
+    (canon, proj)
+}
+
+priv fn make_video_media(
+    project_dir: str,
+    src_path: str,
+    id: str,
+    width: u32,
+    height: u32,
+    duration: zonda.time.Ticks,
+) -> zonda.doc.SmartMedia needs { std.sys.Fs } fails { std.sys.IoError } {
+    let assets_dir = std.path.join(project_dir, "assets")
+    std.sys.Fs.make_dir_all(assets_dir)?
+    let dst = std.path.join(assets_dir, "${id}.mp4")
+    let bytes = std.sys.Fs.read(src_path)?
+    let size_bytes = bytes.len()
+    let sha = zonda.doc.sha256_bytes(bytes.view_of())
+    std.sys.Fs.write(dst, bytes)?
+    zonda.doc.SmartMedia {
+        id: id.clone(),
+        kind: .Video,
+        storage: .CopiedAsset,
+        asset_path: "assets/${id}.mp4",
+        sha256: sha,
+        size_bytes,
+        width,
+        height,
+        duration: .Some(duration),
+    }
+}
+
+priv fn make_audio_media(
+    project_dir: str,
+    src_path: str,
+    id: str,
+    duration: zonda.time.Ticks,
+) -> zonda.doc.SmartMedia needs { std.sys.Fs } fails { std.sys.IoError } {
+    let assets_dir = std.path.join(project_dir, "assets")
+    std.sys.Fs.make_dir_all(assets_dir)?
+    let dst = std.path.join(assets_dir, "${id}.wav")
+    let bytes = std.sys.Fs.read(src_path)?
+    let size_bytes = bytes.len()
+    let sha = zonda.doc.sha256_bytes(bytes.view_of())
+    std.sys.Fs.write(dst, bytes)?
+    zonda.doc.SmartMedia {
+        id: id.clone(),
+        kind: .Audio,
+        storage: .CopiedAsset,
+        asset_path: "assets/${id}.wav",
+        sha256: sha,
+        size_bytes,
+        width: 0u32,
+        height: 0u32,
+        duration: .Some(duration),
+    }
+}
+
+priv fn make_gradient_jpeg(size: u32, invert: bool) -> Vec<u8> fails { render.RenderError } {
+    let pixels: Vec<u8> = Vec.with_capacity_u8(size.to_u64() * size.to_u64() * 4u64)
+    let y: u32 = 0u32
+    while y < size {
+        let x: u32 = 0u32
+        while x < size {
+            let r: u8 = if invert { (255u32 - (x % 256u32)).to_u8() } else { ((x + y) % 256u32).to_u8() }
+            pixels.push(r)
+            pixels.push(90u8)
+            pixels.push(160u8)
+            pixels.push(255u8)
+            x += 1u32
+        }
+        y += 1u32
+    }
+    let img = render.RgbaImageBuffer.new(size, size, move pixels)?
+    render.encode_jpg_bytes(img, 90u8)?
+}
+
+/// Recording & cancel-at-frame control layer for deterministic progress and cancellation tests.
+priv struct ControlState {
+    cancel_at: Option<u64> = .None
+    frames_seen: Vec<u64> = []
+    totals_seen: Vec<u64> = []
+    rewrite_asset_path: Option<str> = .None
+    cut_bytes: Vec<u8> = []
+    other_bytes: Vec<u8> = []
+}
+
+priv layer TestExportControl(state: std.sync.Shared<std.sync.Mutex<ControlState>>): ExportControl needs { std.sys.Fs } {
+    fn is_cancelled() -> bool {
+        std.sync.Shared.with_mutex<ControlState, bool>(state, |mut st: ControlState| {
+            if st.cancel_at is .Some(target) {
+                st.frames_seen.len() >= target
+            } else {
+                false
+            }
+        })
+    }
+    fn on_progress(current_frame: u64, total_frames: u64) {
+        let action: (Option<str>, Vec<u8>, bool) = std.sync.Shared.with_mutex<ControlState, (Option<str>, Vec<u8>, bool)>(
+            state,
+            |mut st: ControlState| {
+                st.frames_seen.push(current_frame)
+                st.totals_seen.push(total_frames)
+                if st.rewrite_asset_path is .Some(asset) {
+                    if current_frame == 2u64 || current_frame == 10u64 {
+                        let copy: Vec<u8> = Vec.with_capacity_u8(st.cut_bytes.len())
+                        copy.push_bytes(st.cut_bytes.view_of())
+                        return (.Some(asset.clone()), move copy, false)
+                    } else if current_frame == 4u64 || current_frame == 20u64 {
+                        let copy: Vec<u8> = Vec.with_capacity_u8(st.other_bytes.len())
+                        copy.push_bytes(st.other_bytes.view_of())
+                        return (.Some(asset.clone()), move copy, false)
+                    } else if current_frame == 25u64 {
+                        return (.Some(asset.clone()), [], true)
+                    }
+                }
+                (.None, [], false)
+            },
+        )
+        let (target_opt, payload, do_remove) = action
+        if target_opt is .Some(asset) {
+            if do_remove {
+                let _ = try std.sys.Fs.remove(asset)
+            } else {
+                let _ = try std.sys.Fs.write(asset, payload)
+            }
+        }
+    }
+}
+
+// ============================================================================
+// Unit tests: output_name / job_id validation
+// ============================================================================
+
+test "output_name and job_id validation matches crates/zondad/src/export.rs" {
+    let bad_names: [str; 11] = [
+        "",
+        "   ",
+        "../escape.png",
+        "/etc/passwd",
+        "sub/../../escape.png",
+        "nested\\escape.png",
+        ".hidden.png",
+        "sub/.hidden/file.png",
+        "a//b.png",
+        "trailing/",
+        ".",
+    ]
+    for bad in bad_names {
+        let res = try validate_output_name(bad)
+        assert res is .Err(ExportError.InvalidExportRequest { .. })
+    }
+    assert validate_output_name("hero.png")? == "hero.png"
+    assert validate_output_name("social/instagram-story.png")? == "social/instagram-story.png"
+
+    assert resolve_base_output_name(.None, "deliv-1", .Png, 1u64)? == "deliv-1.png"
+    assert resolve_base_output_name(.None, "deliv-1", .Png, 3u64)? == "deliv-1"
+    assert resolve_base_output_name(.None, "deliv-1", .Mp4, 1u64)? == "deliv-1.mp4"
+    assert resolve_base_output_name(.None, "deliv-1", .Pdf, 3u64)? == "deliv-1.pdf"
+}
+
+// ============================================================================
+// Pixel-exact parity between `ReusableOffscreenTarget` and `OffscreenGpu.render_frame_rgba`
+// ============================================================================
+
+test "reusable_offscreen_target matches render.OffscreenGpu.render_frame_rgba bit-for-bit" {
+    provide {
+        ExportFastFfi,
+        render.Wgpu, render.Memory, render.WgpuCallbacks,
+        text.HarfBuzz, text.Memory, text.Pens, text.BundledFiles,
+        std.Unsafe, std.sys.FsSys, std.sys.SystemFs, std.sys.SystemEnv, std.sys.SystemStdio
+    } {
+        let dir = std.r#test.TempDir.with_prefix("x0_reusable_parity")?
+        defer std.r#test.TempDir.close_quiet(move dir)
+        let (canon, proj) = make_test_project(std.path.join(dir.path(), "proj"), "Parity")?
+        let quad = zonda.doc.import_image_copy(canon, fixture_quad_png()?, "media-quad", .None)?
+        proj.media.insert(quad.id.clone(), move quad)
+
+        // Include translucent background, translucent shape, and rotated image to exercise
+        // opaque (a==255), transparent (a==0), and semi-transparent (0<a<255) unpremultiply paths.
+        proj.compositions.insert("comp-alpha", zonda.doc.Composition {
+            id: "comp-alpha",
+            name: "Alpha Test",
+            body: .Static {
+                pages: [zonda.doc.Page {
+                    id: "p1",
+                    name: "P1",
+                    width: 130u32,
+                    height: 98u32,
+                    background: zonda.doc.ColorRgba.from_u8(12u8, 34u8, 56u8, 128u8),
+                    layers: [
+                        zonda.doc.Layer {
+                            id: "l-shape",
+                            name: "Shape",
+                            visible: true,
+                            locked: false,
+                            opacity: 0.65,
+                            transform: zonda.doc.Transform2D { x: 40.0, y: 50.0, scale_x: 1.0, scale_y: 1.0, rotation_deg: 25.0 },
+                            content: .Shape(zonda.doc.ShapeLayer {
+                                geometry: .Rect { width: 70.0, height: 44.0, corner_radius: 8.0 },
+                                fill: .Solid(zonda.doc.ColorRgba.from_u8(240u8, 90u8, 40u8, 180u8)),
+                                stroke: .Some(zonda.doc.ShapeStroke {
+                                    color: zonda.doc.ColorRgba.from_u8(255u8, 255u8, 255u8, 200u8),
+                                    width: 3.0,
+                                }),
+                            }),
+                        },
+                        zonda.doc.Layer {
+                            id: "l-img",
+                            name: "Quad",
+                            visible: true,
+                            locked: false,
+                            opacity: 0.75,
+                            transform: zonda.doc.Transform2D { x: 85.0, y: 48.0, scale_x: 1.5, scale_y: 1.5, rotation_deg: 45.0 },
+                            content: .Image { media_id: "media-quad" },
+                        },
+                    ],
+                }],
+            },
+        })
+
+        let doc_frame = zonda.doc.eval(proj, "comp-alpha", zonda.time.ZERO)?
+        let render_frame = render.EvaluatedFrame.from_doc(doc_frame)
+        let guides = render.GuideOverlayConfig.standard_safe_zones()
+
+        let gpu = render.OffscreenGpu.new()?
+        defer gpu.close()
+        let renderer = render.SceneRenderer.for_export()
+        defer {
+            renderer.release_gpu()
+            renderer.close_text_engine()
+        }
+
+        let ref_img = gpu.render_frame_rgba_with_guides(
+            mut renderer,
+            canon,
+            render_frame,
+            .Some(render.GuideOverlayConfig.standard_safe_zones()),
+        )?
+
+        let target = ReusableOffscreenTarget.new(mut gpu, 130u32, 98u32)?
+        let rres = try target.render_frame(
+            mut gpu,
+            mut renderer,
+            canon,
+            render_frame,
+            .Some(guides),
+        )
+        let fast_pixels: Vec<u8> = Vec.with_capacity_u8(target.pixels().len())
+        fast_pixels.push_bytes(target.pixels())
+        target.close()
+        rres?
+        assert fast_pixels.len() == ref_img.pixels.len()
+        assert std.bytes.eq(fast_pixels.view_of(), ref_img.pixels.view_of())
+    }
+}
+
+// ============================================================================
+// Static Multi-Page Export, PDF #212 Rejection, Guides, Cancel, & Keeps Images
+// ============================================================================
+
+test "static export supports multipage png jpg webp guides rejects pdf 212 and guards symlinks" {
+    provide {
+        NoopExportControl(),
+        frames.FramesFfi,
+        render.Wgpu, render.Memory, render.WgpuCallbacks,
+        text.HarfBuzz, text.Memory, text.Pens, text.BundledFiles,
+        std.Unsafe, std.sys.FsSys, std.sys.SystemFs, std.sys.SystemEnv, std.sys.SystemStdio
+    } {
+        let dir = std.r#test.TempDir.with_prefix("x0_static_multi")?
+        defer std.r#test.TempDir.close_quiet(move dir)
+        let (canon, proj) = make_test_project(std.path.join(dir.path(), "proj"), "Static Multi")?
+        let quad = zonda.doc.import_image_copy(canon, fixture_quad_png()?, "media-quad", .None)?
+        proj.media.insert(quad.id.clone(), move quad)
+
+        proj.compositions.insert("comp-carousel", zonda.doc.Composition {
+            id: "comp-carousel",
+            name: "Carousel",
+            body: .Static {
+                pages: [
+                    zonda.doc.Page {
+                        id: "p1", name: "Slide 1", width: 128u32, height: 96u32,
+                        background: zonda.doc.ColorRgba.from_u8(20u8, 35u8, 75u8, 255u8),
+                        layers: [
+                            zonda.doc.Layer {
+                                id: "l1", name: "Quad 1", visible: true, locked: false, opacity: 1.0,
+                                transform: zonda.doc.Transform2D { x: 64.0, y: 48.0, scale_x: 2.0, scale_y: 2.0, rotation_deg: 0.0 },
+                                content: .Image { media_id: "media-quad" },
+                            },
+                            zonda.doc.Layer {
+                                id: "t1", name: "Headline", visible: true, locked: false, opacity: 1.0,
+                                transform: zonda.doc.Transform2D { x: 64.0, y: 20.0, scale_x: 1.0, scale_y: 1.0, rotation_deg: 0.0 },
+                                content: .Text {
+                                    text: "Slide One",
+                                    language: "en",
+                                    style: render.default_text_style(),
+                                },
+                            },
+                        ],
+                    },
+                    zonda.doc.Page {
+                        id: "p2", name: "Slide 2", width: 160u32, height: 120u32,
+                        background: zonda.doc.ColorRgba.from_u8(80u8, 25u8, 45u8, 255u8),
+                        layers: [zonda.doc.Layer {
+                            id: "l2", name: "Quad 2", visible: true, locked: false, opacity: 0.85,
+                            transform: zonda.doc.Transform2D { x: 88.0, y: 60.0, scale_x: 2.2, scale_y: 1.5, rotation_deg: 90.0 },
+                            content: .Image { media_id: "media-quad" },
+                        }],
+                    },
+                    zonda.doc.Page {
+                        id: "p3", name: "Slide 3", width: 96u32, height: 128u32,
+                        background: zonda.doc.ColorRgba.from_u8(20u8, 70u8, 40u8, 255u8),
+                        layers: [zonda.doc.Layer {
+                            id: "l3", name: "Quad 3", visible: true, locked: false, opacity: 0.9,
+                            transform: zonda.doc.Transform2D { x: 48.0, y: 68.0, scale_x: 1.8, scale_y: 2.2, rotation_deg: 180.0 },
+                            content: .Image { media_id: "media-quad" },
+                        }],
+                    },
+                ],
+            },
+        })
+        proj.deliverables.insert("deliv-carousel", zonda.doc.Deliverable {
+            id: "deliv-carousel",
+            name: "Carousel",
+            composition_id: "comp-carousel",
+            format: .Pdf,
+            width: 128u32,
+            height: 96u32,
+            copy_docs: [],
+        })
+        let _ = zonda.doc.save_project_dir(canon, proj)?
+
+        let gpu = render.OffscreenGpu.new()?
+        defer gpu.close()
+        let exports_dir = std.path.join(canon, zonda.doc.EXPORTS_DIR_NAME)
+
+        // 1. Dropped feature #212: PDF export fails cleanly with InvalidField BEFORE creating `exports/`.
+        let pdf_res = try run_static_export(mut gpu, StaticExportRequest {
+            project_dir: canon.clone(),
+            project: proj.clone(),
+            deliverable_id: .Some("deliv-carousel"),
+            format: .Pdf,
+        })
+        assert pdf_res is .Err(ExportError.Doc(zonda.doc.DocError.InvalidField { field: "export.format", .. }))
+        assert !std.sys.Fs.exists(exports_dir)?
+
+        // Path traversal on PDF still fails with PathTraversal before creating `exports/`.
+        let pdf_trav = try run_static_export(mut gpu, StaticExportRequest {
+            project_dir: canon.clone(),
+            project: proj.clone(),
+            deliverable_id: .Some("deliv-carousel"),
+            format: .Pdf,
+            base_rel_out: .Some("../escape.pdf"),
+        })
+        assert pdf_trav is .Err(ExportError.Doc(zonda.doc.DocError.PathTraversal { .. }))
+        assert !std.sys.Fs.exists(exports_dir)?
+
+        // MP4 format rejected on static export before creating `exports/`.
+        let mp4_static = try run_static_export(mut gpu, StaticExportRequest {
+            project_dir: canon.clone(),
+            project: proj.clone(),
+            deliverable_id: .Some("deliv-carousel"),
+            format: .Mp4,
+        })
+        assert mp4_static is .Err(ExportError.Doc(zonda.doc.DocError.InvalidField { field: "export.format", .. }))
+        assert !std.sys.Fs.exists(exports_dir)?
+
+        // 2. Multi-page PNG export (3 heterogeneous pages).
+        let png_out = run_static_export(mut gpu, StaticExportRequest {
+            project_dir: canon.clone(),
+            project: proj.clone(),
+            deliverable_id: .Some("deliv-carousel"),
+            format: .Png,
+        })?
+        let .Completed(png_rep) = png_out else { assert false; return }
+        assert png_rep.output_paths.len() == 3u64
+        assert std.path.file_name(png_rep.output_paths[0])? == "deliv-carousel-page-01.png"
+        assert std.path.file_name(png_rep.output_paths[1])? == "deliv-carousel-page-02.png"
+        assert std.path.file_name(png_rep.output_paths[2])? == "deliv-carousel-page-03.png"
+        assert png_rep.page_dimensions[0] == (128u32, 96u32)
+        assert png_rep.page_dimensions[1] == (160u32, 120u32)
+        assert png_rep.page_dimensions[2] == (96u32, 128u32)
+
+        let png_imgs: Vec<render.RgbaImageBuffer> = []
+        for p in png_rep.output_paths {
+            let img = render.decode_image_bytes(std.sys.Fs.read(p)?.view_of())?
+            assert_non_blank(img)
+            png_imgs.push(move img)
+        }
+        assert png_imgs[0] != png_imgs[1]
+        assert png_imgs[1] != png_imgs[2]
+
+        // 3. Multi-page JPG export (PSNR >= 35 dB against PNG refs).
+        let jpg_out = run_static_export(mut gpu, StaticExportRequest {
+            project_dir: canon.clone(),
+            project: proj.clone(),
+            deliverable_id: .Some("deliv-carousel"),
+            format: .Jpg,
+        })?
+        let .Completed(jpg_rep) = jpg_out else { assert false; return }
+        assert jpg_rep.output_paths.len() == 3u64
+        let ji: u64 = 0u64
+        while ji < 3u64 {
+            let img = render.decode_image_bytes(std.sys.Fs.read(jpg_rep.output_paths[ji])?.view_of())?
+            let m = render.compare_rgba_images(png_imgs[ji], img)?
+            assert m.psnr_db >= 35.0
+            ji += 1u64
+        }
+
+        // 4. Multi-page WebP export to explicit `out_dir` with safe-zone guides enabled.
+        let ext_dir = std.path.join(dir.path(), "guided-out")
+        let webp_out = run_static_export(mut gpu, StaticExportRequest {
+            project_dir: canon.clone(),
+            project: proj.clone(),
+            deliverable_id: .Some("deliv-carousel"),
+            format: .Webp,
+            base_rel_out: .Some("guided"),
+            out_dir: .Some(ext_dir),
+            guides: .Some(render.GuideOverlayConfig.standard_safe_zones()),
+        })?
+        let .Completed(webp_rep) = webp_out else { assert false; return }
+        assert webp_rep.output_paths.len() == 3u64
+        let guided_p0 = render.decode_image_bytes(std.sys.Fs.read(webp_rep.output_paths[0])?.view_of())?
+        // Guided page 0 must differ from unguided PNG page 0 and match `render_project_frame` with guides!
+        assert guided_p0 != png_imgs[0]
+        let frame_guided = render_project_frame(mut gpu, FrameRenderRequest {
+            project_dir: canon.clone(),
+            project: proj.clone(),
+            deliverable_id: .Some("deliv-carousel"),
+            time: zonda.time.ZERO,
+            guides: .Some(render.GuideOverlayConfig.standard_safe_zones()),
+        })?
+        assert guided_p0 == frame_guided.image
+    }
+}
+
+test "static export cancellation mid-batch leaves zero files and page_export_keeps_images holds" {
+    provide {
+        render.Wgpu, render.Memory, render.WgpuCallbacks,
+        text.HarfBuzz, text.Memory, text.Pens, text.BundledFiles,
+        std.Unsafe, std.sys.FsSys, std.sys.SystemFs, std.sys.SystemEnv, std.sys.SystemStdio
+    } {
+        let dir = std.r#test.TempDir.with_prefix("x0_static_cancel_keep")?
+        defer std.r#test.TempDir.close_quiet(move dir)
+        let (canon, proj) = make_test_project(std.path.join(dir.path(), "proj"), "Keep Pages")?
+
+        let orig_jpg = make_gradient_jpeg(64u32, false)?
+        let src_photo = std.path.join(dir.path(), "photo.jpg")
+        std.sys.Fs.write(src_photo, orig_jpg)?
+        let media = zonda.doc.import_image_copy(canon, src_photo, "photo", .Some("photo.jpg"))?
+        let asset_path = std.path.join(canon, media.asset_path)
+        proj.media.insert(media.id.clone(), move media)
+
+        let pages: Vec<zonda.doc.Page> = []
+        let pi: u64 = 0u64
+        while pi < 6u64 {
+            pages.push(zonda.doc.Page {
+                id: "page-${pi}",
+                name: "Page ${pi}",
+                width: 64u32,
+                height: 64u32,
+                background: zonda.doc.ColorRgba.from_u8(0u8, 0u8, 0u8, 255u8),
+                layers: [zonda.doc.Layer {
+                    id: "photo-${pi}",
+                    name: "Photo",
+                    visible: true,
+                    locked: false,
+                    opacity: 1.0,
+                    transform: zonda.doc.Transform2D { x: 32.0, y: 32.0, scale_x: 1.0, scale_y: 1.0, rotation_deg: 0.0 },
+                    content: .Image { media_id: "photo" },
+                }],
+            })
+            pi += 1u64
+        }
+        proj.compositions.insert("pages", zonda.doc.Composition {
+            id: "pages",
+            name: "Pages",
+            body: .Static { pages: move pages },
+        })
+
+        let gpu = render.OffscreenGpu.new()?
+        defer gpu.close()
+
+        // 1. Mid-export cancellation at page 2 writes 0 files.
+        let cancel_state = std.sync.Shared.new_mutex<ControlState>(ControlState { cancel_at: .Some(2u64) })
+        defer { std.sync.Shared.release_mutex<ControlState>(move cancel_state) }
+        let cancel_dir = std.path.join(dir.path(), "cancel-out")
+        provide { TestExportControl(cancel_state) } {
+            let res = run_static_export(mut gpu, StaticExportRequest {
+                project_dir: canon.clone(),
+                project: proj.clone(),
+                composition_id: .Some("pages"),
+                format: .Png,
+                out_dir: .Some(cancel_dir.clone()),
+            })?
+            assert res is .Cancelled { current_page: 2u64, total_pages: 6u64 }
+        }
+        assert !std.sys.Fs.exists(cancel_dir)?
+
+        // 2. `page_export_keeps_images`: rewriting the image on disk at page 2 (truncated) and
+        //    page 4 (inverted) leaves ALL 6 exported pages byte-for-byte identical to page 0!
+        let cut_bytes = make_gradient_jpeg(64u32, false)?
+        let cut_len = cut_bytes.len() / 3u64
+        let cut_prefix: Vec<u8> = Vec.with_capacity_u8(cut_len)
+        cut_prefix.push_bytes(cut_bytes.view_of()[0u64..cut_len])
+        let other_bytes = make_gradient_jpeg(64u32, true)?
+
+        let keep_state = std.sync.Shared.new_mutex<ControlState>(ControlState {
+            rewrite_asset_path: .Some(asset_path),
+            cut_bytes: move cut_prefix,
+            other_bytes: move other_bytes,
+        })
+        defer { std.sync.Shared.release_mutex<ControlState>(move keep_state) }
+        let keep_dir = std.path.join(dir.path(), "keep-out")
+        provide { TestExportControl(keep_state) } {
+            let res = run_static_export(mut gpu, StaticExportRequest {
+                project_dir: canon.clone(),
+                project: proj.clone(),
+                composition_id: .Some("pages"),
+                format: .Png,
+                out_dir: .Some(keep_dir),
+            })?
+            let .Completed(rep) = res else { assert false; return }
+            assert rep.output_paths.len() == 6u64
+            let p0 = std.sys.Fs.read(rep.output_paths[0])?
+            let k: u64 = 1u64
+            while k < 6u64 {
+                let pk = std.sys.Fs.read(rep.output_paths[k])?
+                assert std.bytes.eq(p0.view_of(), pk.view_of())
+                k += 1u64
+            }
+        }
+        let (seen_len, first_f, last_f) = std.sync.Shared.with_mutex<ControlState, (u64, u64, u64)>(
+            keep_state,
+            |mut st: ControlState| {
+                let n = st.frames_seen.len()
+                (n, if n > 0u64 { st.frames_seen[0] } else { 0u64 }, if n > 0u64 { st.frames_seen[n - 1u64] } else { 0u64 })
+            },
+        )
+        assert seen_len == 6u64
+        assert first_f == 1u64 && last_f == 6u64
+    }
+}
+
+// ============================================================================
+// Timed MP4 Export (`acceptance_mp4_export_cli` + `mp4_export_edge_cases`)
+// ============================================================================
+
+test "acceptance_mp4_export: video plus image overlay matches render_frame goldens and preserves sources" {
+    provide {
+        NoopExportControl(),
+        ExportFastFfi,
+        frames.FramesFfi,
+        mix.MixFfi,
+        encode.EncodeFfi,
+        render.Wgpu, render.Memory, render.WgpuCallbacks,
+        text.HarfBuzz, text.Memory, text.Pens, text.BundledFiles,
+        std.Unsafe, std.sys.FsSys, std.sys.SystemFs, std.sys.SystemEnv, std.sys.SystemStdio
+    } {
+        let dir = std.r#test.TempDir.with_prefix("x0_mp4_acc")?
+        defer std.r#test.TempDir.close_quiet(move dir)
+        let (canon, proj) = make_test_project(std.path.join(dir.path(), "proj"), "V3 MP4 Export")?
+
+        let src_dir = std.path.join(dir.path(), "sources")
+        std.sys.Fs.make_dir_all(src_dir)?
+        let src_video = std.path.join(src_dir, "bt709_quads.mp4")
+        let src_overlay = std.path.join(src_dir, "overlay_quad.png")
+        std.sys.Fs.write(src_video, std.sys.Fs.read(fixture_bt709_mp4()?)?)?
+        std.sys.Fs.write(src_overlay, std.sys.Fs.read(fixture_quad_png()?)?)?
+
+        let vid_sha_before = zonda.doc.sha256_bytes(std.sys.Fs.read(src_video)?.view_of())
+        let img_sha_before = zonda.doc.sha256_bytes(std.sys.Fs.read(src_overlay)?.view_of())
+
+        let one_sec = zonda.time.Ticks.from_seconds(1i64)?
+        let vmedia = make_video_media(canon, src_video, "media-video", 128u32, 96u32, one_sec)?
+        proj.media.insert(vmedia.id.clone(), move vmedia)
+        let imedia = zonda.doc.import_image_copy(canon, src_overlay, "media-overlay", .None)?
+        proj.media.insert(imedia.id.clone(), move imedia)
+
+        proj.compositions.insert("comp-timed", zonda.doc.Composition {
+            id: "comp-timed",
+            name: "Video With Overlay",
+            body: .Timed {
+                timeline: zonda.doc.Timeline {
+                    width: 128u32,
+                    height: 96u32,
+                    background: zonda.doc.ColorRgba.from_u8(0u8, 0u8, 0u8, 255u8),
+                    frame_rate: zonda.time.FrameRate { num: 30u32, den: 1u32 },
+                    duration: one_sec,
+                    tracks: [
+                        zonda.doc.Track {
+                            id: "track-video",
+                            name: "Main Video",
+                            kind: .Video,
+                            visible: true,
+                            clips: [zonda.doc.Clip {
+                                id: "clip-video",
+                                name: "BT.709 Quads",
+                                media_id: "media-video",
+                                timeline_in: zonda.time.ZERO,
+                                duration: one_sec,
+                                source_in: zonda.time.ZERO,
+                                playback_rate: zonda.time.Rational.new(1i64, 1i64)?,
+                                opacity: 1.0,
+                                transform: zonda.doc.Transform2D { x: 64.0, y: 48.0, scale_x: 1.0, scale_y: 1.0, rotation_deg: 0.0 },
+                            }],
+                        },
+                        zonda.doc.Track {
+                            id: "track-overlay",
+                            name: "Static Overlay",
+                            kind: .Overlay,
+                            visible: true,
+                            clips: [zonda.doc.Clip {
+                                id: "clip-overlay",
+                                name: "Corner Quad",
+                                media_id: "media-overlay",
+                                timeline_in: zonda.time.ZERO,
+                                duration: one_sec,
+                                source_in: zonda.time.ZERO,
+                                playback_rate: zonda.time.Rational.new(1i64, 1i64)?,
+                                opacity: 1.0,
+                                transform: zonda.doc.Transform2D { x: 64.0, y: 48.0, scale_x: 1.0, scale_y: 1.0, rotation_deg: 0.0 },
+                            }],
+                        },
+                    ],
+                },
+            },
+        })
+        proj.deliverables.insert("deliv-cut", zonda.doc.Deliverable {
+            id: "deliv-cut",
+            name: "Master Cut MP4",
+            composition_id: "comp-timed",
+            format: .Mp4,
+            width: 256u32,
+            height: 192u32,
+            copy_docs: [],
+        })
+        let _ = zonda.doc.save_project_dir(canon, proj)?
+
+        let gpu = render.OffscreenGpu.new()?
+        defer gpu.close()
+
+        let outcome = run_timed_mp4_export(mut gpu, TimedMp4ExportRequest {
+            project_dir: canon.clone(),
+            project: proj.clone(),
+            deliverable_id: .Some("deliv-cut"),
+            composition_id: "comp-timed",
+            output_width: 256u32,
+            output_height: 192u32,
+            rel_out: "master-cut.mp4",
+        })?
+        let .Completed(rep) = outcome else { assert false; return }
+        let enc = rep.encode_report
+        assert enc.width == 256u32 && enc.height == 192u32
+        assert enc.frames_encoded == 30u64
+        assert enc.progress.state == .Completed
+        assert enc.progress.current_frame == 30u64 && enc.progress.total_frames == 30u64
+
+        let mp4_path = std.path.join(std.path.join(canon, zonda.doc.EXPORTS_DIR_NAME), "master-cut.mp4")
+        assert std.sys.Fs.exists(mp4_path)?
+
+        let probe = frames.probe_video(mp4_path)?
+        assert probe.width == 256u32 && probe.height == 192u32
+        assert probe.codec_name == "h264"
+        assert probe.is_yuv420p
+        assert probe.frame_count == 30u64
+        assert probe.frame_rate == zonda.time.FrameRate { num: 30u32, den: 1u32 }
+
+        let f_tick = zonda.time.FrameRate { num: 30u32, den: 1u32 }.ticks_per_frame()?.as_i64()
+        let diff = probe.duration.as_i64() - one_sec.as_i64()
+        let abs_diff = if diff < 0i64 { 0i64 - diff } else { diff }
+        assert abs_diff <= f_tick
+
+        // Compare decoded frames at t=0, 15, 25 against `render_project_frame` goldens (PSNR >= 32 dB).
+        let sample_ticks: [i64; 3] = [0i64, 352_800_000i64, 588_000_000i64]
+        let decoded_imgs: Vec<render.RgbaImageBuffer> = []
+        for t in sample_ticks {
+            let golden = render_project_frame(mut gpu, FrameRenderRequest {
+                project_dir: canon.clone(),
+                project: proj.clone(),
+                deliverable_id: .Some("deliv-cut"),
+                time: zonda.time.Ticks.new(t),
+            })?
+            let dec = frames.decode_frame_at(mp4_path, zonda.time.Ticks.new(t))?
+            let dec_rgba = render.RgbaImageBuffer.new(dec.width, dec.height, dec.to_rgba8()?)?
+            assert_non_blank(dec_rgba)
+            let metrics = render.compare_rgba_images(golden.image, dec_rgba)?
+            assert metrics.psnr_db >= 32.0
+            decoded_imgs.push(move dec_rgba)
+        }
+        assert decoded_imgs[0] != decoded_imgs[1]
+        assert decoded_imgs[1] != decoded_imgs[2]
+        assert decoded_imgs[0] != decoded_imgs[2]
+
+        // Source files untouched.
+        assert zonda.doc.sha256_bytes(std.sys.Fs.read(src_video)?.view_of()) == vid_sha_before
+        assert zonda.doc.sha256_bytes(std.sys.Fs.read(src_overlay)?.view_of()) == img_sha_before
+    }
+}
+
+// ============================================================================
+// Timed MP4 + Multi-Track Audio (`acceptance_mp4_audio_export_cli` + OOM guard)
+// ============================================================================
+
+test "acceptance_mp4_audio_export: multi-track audio mix silence gap gain sync and OOM guard" {
+    provide {
+        NoopExportControl(),
+        ExportFastFfi,
+        frames.FramesFfi,
+        mix.MixFfi,
+        encode.EncodeFfi,
+        render.Wgpu, render.Memory, render.WgpuCallbacks,
+        text.HarfBuzz, text.Memory, text.Pens, text.BundledFiles,
+        std.Unsafe, std.sys.FsSys, std.sys.SystemFs, std.sys.SystemEnv, std.sys.SystemStdio
+    } {
+        let dir = std.r#test.TempDir.with_prefix("x0_mp4_audio")?
+        defer std.r#test.TempDir.close_quiet(move dir)
+        let (canon, proj) = make_test_project(std.path.join(dir.path(), "proj"), "V4 Audio Export")?
+
+        let src_dir = std.path.join(dir.path(), "sources")
+        std.sys.Fs.make_dir_all(src_dir)?
+        let src_video = std.path.join(src_dir, "bt709_quads.mp4")
+        let src_a1 = std.path.join(src_dir, "voice_44k_mono.wav")
+        let src_a2 = std.path.join(src_dir, "bed_48k_stereo.wav")
+        std.sys.Fs.write(src_video, std.sys.Fs.read(fixture_bt709_mp4()?)?)?
+        write_sine_wav(src_a1, 44_100u32, 1u16, 440.0, 0.75, 1.0)?
+        write_sine_wav(src_a2, 48_000u32, 2u16, 660.0, 0.75, 1.0)?
+
+        let one_sec = zonda.time.Ticks.from_seconds(1i64)?
+        let two_secs = zonda.time.Ticks.from_seconds(2i64)?
+        let vm = make_video_media(canon, src_video, "media-video", 128u32, 96u32, one_sec)?
+        let a1m = make_audio_media(canon, src_a1, "media-audio-1", one_sec)?
+        let a2m = make_audio_media(canon, src_a2, "media-audio-2", one_sec)?
+        proj.media.insert(vm.id.clone(), move vm)
+        proj.media.insert(a1m.id.clone(), move a1m)
+        proj.media.insert(a2m.id.clone(), move a2m)
+
+        proj.compositions.insert("comp-av", zonda.doc.Composition {
+            id: "comp-av",
+            name: "Video + Multi-Track Audio",
+            body: .Timed {
+                timeline: zonda.doc.Timeline {
+                    width: 128u32,
+                    height: 96u32,
+                    background: zonda.doc.ColorRgba.from_u8(0u8, 0u8, 0u8, 255u8),
+                    frame_rate: zonda.time.FrameRate { num: 30u32, den: 1u32 },
+                    duration: two_secs,
+                    tracks: [zonda.doc.Track {
+                        id: "track-video",
+                        name: "Main Video",
+                        kind: .Video,
+                        visible: true,
+                        clips: [
+                            zonda.doc.Clip {
+                                id: "clip-v1", name: "Part 1", media_id: "media-video",
+                                timeline_in: zonda.time.ZERO, duration: one_sec, source_in: zonda.time.ZERO,
+                                playback_rate: zonda.time.Rational.new(1i64, 1i64)?, opacity: 1.0,
+                                transform: zonda.doc.Transform2D { x: 64.0, y: 48.0, scale_x: 1.0, scale_y: 1.0, rotation_deg: 0.0 },
+                            },
+                            zonda.doc.Clip {
+                                id: "clip-v2", name: "Part 2", media_id: "media-video",
+                                timeline_in: one_sec, duration: one_sec, source_in: zonda.time.ZERO,
+                                playback_rate: zonda.time.Rational.new(1i64, 1i64)?, opacity: 1.0,
+                                transform: zonda.doc.Transform2D { x: 64.0, y: 48.0, scale_x: 1.0, scale_y: 1.0, rotation_deg: 0.0 },
+                            },
+                        ],
+                    }],
+                },
+            },
+        })
+        proj.add_audio_track("comp-av", zonda.doc.AudioTrack {
+            id: "track-audio-1",
+            name: "Primary Audio",
+            gain: 1.0,
+            muted: false,
+            clips: [
+                zonda.doc.AudioClip {
+                    id: "clip-audio-1", name: "Active Clip 1", media_id: "media-audio-1",
+                    timeline_in: zonda.time.ZERO, duration: zonda.time.Ticks.from_millis(700i64)?,
+                    source_in: zonda.time.ZERO, playback_rate: zonda.time.Rational.new(1i64, 1i64)?, gain: 1.0, muted: false,
+                },
+                zonda.doc.AudioClip {
+                    id: "clip-audio-muted-gap", name: "Muted During Gap", media_id: "media-audio-1",
+                    timeline_in: zonda.time.Ticks.from_millis(750i64)?, duration: zonda.time.Ticks.from_millis(500i64)?,
+                    source_in: zonda.time.ZERO, playback_rate: zonda.time.Rational.new(1i64, 1i64)?, gain: 1.0, muted: true,
+                },
+            ],
+        })?
+        proj.add_audio_track("comp-av", zonda.doc.AudioTrack {
+            id: "track-audio-2",
+            name: "Secondary Audio",
+            gain: 0.5,
+            muted: false,
+            clips: [zonda.doc.AudioClip {
+                id: "clip-audio-2", name: "Attenuated Clip 2", media_id: "media-audio-2",
+                timeline_in: zonda.time.Ticks.from_millis(1300i64)?, duration: zonda.time.Ticks.from_millis(700i64)?,
+                source_in: zonda.time.ZERO, playback_rate: zonda.time.Rational.new(1i64, 1i64)?, gain: 0.7, muted: false,
+            }],
+        })?
+
+        // Also add oversized 1/1_000_000 fps OOM guard composition (`export_edge_cases.rs`).
+        proj.compositions.insert("comp-oom", zonda.doc.Composition {
+            id: "comp-oom",
+            name: "Oversized Audio Pad",
+            body: .Timed {
+                timeline: zonda.doc.Timeline {
+                    width: 128u32,
+                    height: 96u32,
+                    background: zonda.doc.ColorRgba.from_u8(16u8, 20u8, 28u8, 255u8),
+                    frame_rate: zonda.time.FrameRate.new(1u32, 1_000_000u32)?,
+                    duration: one_sec,
+                    tracks: [],
+                },
+            },
+        })
+        proj.add_audio_track("comp-oom", zonda.doc.AudioTrack {
+            id: "track-a-oom", name: "Audio OOM", gain: 1.0, muted: false,
+            clips: [zonda.doc.AudioClip {
+                id: "clip-a-oom", name: "Tone", media_id: "media-audio-2",
+                timeline_in: zonda.time.ZERO, source_in: zonda.time.ZERO,
+                duration: zonda.time.Ticks.from_millis(400i64)?,
+                playback_rate: zonda.time.Rational.new(1i64, 1i64)?, gain: 1.0, muted: false,
+            }],
+        })?
+
+        let gpu = render.OffscreenGpu.new()?
+        defer gpu.close()
+
+        let av_outcome = run_timed_mp4_export(mut gpu, TimedMp4ExportRequest {
+            project_dir: canon.clone(),
+            project: proj.clone(),
+            composition_id: "comp-av",
+            output_width: 128u32,
+            output_height: 96u32,
+            rel_out: "master-av.mp4",
+        })?
+        let .Completed(av_rep) = av_outcome else { assert false; return }
+        assert av_rep.encode_report.frames_encoded == 60u64
+        assert av_rep.encode_report.audio_encoder_name is .Some(_)
+
+        let mp4_path = av_rep.encode_report.output_path
+        let vprobe = frames.probe_video(mp4_path)?
+        let aprobe = mix.probe_audio(mp4_path)?
+        assert vprobe.codec_name == "h264" && vprobe.frame_count == 60u64
+        assert aprobe.codec_name == "aac"
+        assert aprobe.sample_rate == mix.TARGET_AUDIO_SAMPLE_RATE
+        assert aprobe.channels == mix.TARGET_AUDIO_CHANNELS
+
+        let max_sync = zonda.time.Ticks.from_millis(50i64)?.as_i64()
+        let dur_diff = aprobe.duration.as_i64() - vprobe.duration.as_i64()
+        let abs_sync = if dur_diff < 0i64 { 0i64 - dur_diff } else { dur_diff }
+        assert abs_sync <= max_sync
+
+        let pcm = mix.decode_audio_pcm_48k_stereo(mp4_path)?
+        let rms1 = pcm.rms_in_range(zonda.time.Ticks.from_millis(100i64)?, zonda.time.Ticks.from_millis(600i64)?)?
+        let rms_sil = pcm.rms_in_range(zonda.time.Ticks.from_millis(800i64)?, zonda.time.Ticks.from_millis(1200i64)?)?
+        let rms2 = pcm.rms_in_range(zonda.time.Ticks.from_millis(1400i64)?, zonda.time.Ticks.from_millis(1900i64)?)?
+        assert rms1 > 0.25
+        assert rms_sil < 0.01
+        assert rms2 > 0.08
+        assert rms2 < rms1 * 0.6
+
+        // Oversized 1/1_000_000 fps audio padding must fail cleanly before allocation and leave no file.
+        let oom_res = try run_timed_mp4_export(mut gpu, TimedMp4ExportRequest {
+            project_dir: canon.clone(),
+            project: proj.clone(),
+            composition_id: "comp-oom",
+            output_width: 128u32,
+            output_height: 96u32,
+            rel_out: "oom_guard.mp4",
+        })
+        assert oom_res is .Err(ExportError.Mix(mix.MixError.EncodeFailed { .. }))
+        assert !std.sys.Fs.exists(std.path.join(std.path.join(canon, zonda.doc.EXPORTS_DIR_NAME), "oom_guard.mp4"))?
+    }
+}
+
+// ============================================================================
+// Video `export_keeps_images`, Cancellation, Traversal/Symlink Security, Odd Dims
+// ============================================================================
+
+test "timed export keeps initial image mid-rewrite supports cancel and rejects unsafe targets" {
+    provide {
+        ExportFastFfi,
+        frames.FramesFfi,
+        mix.MixFfi,
+        encode.EncodeFfi,
+        render.Wgpu, render.Memory, render.WgpuCallbacks,
+        text.HarfBuzz, text.Memory, text.Pens, text.BundledFiles,
+        std.Unsafe, std.sys.FsSys, std.sys.SystemFs, std.sys.SystemEnv, std.sys.SystemStdio
+    } {
+        let dir = std.r#test.TempDir.with_prefix("x0_vid_keep_sec")?
+        defer std.r#test.TempDir.close_quiet(move dir)
+        let (canon, proj) = make_test_project(std.path.join(dir.path(), "proj"), "Video Keep")?
+
+        let orig_jpg = make_gradient_jpeg(128u32, false)?
+        let src_photo = std.path.join(dir.path(), "photo.jpg")
+        std.sys.Fs.write(src_photo, orig_jpg)?
+        let media = zonda.doc.import_image_copy(canon, src_photo, "photo", .Some("photo.jpg"))?
+        let asset_path = std.path.join(canon, media.asset_path)
+        proj.media.insert(media.id.clone(), move media)
+
+        let one_sec = zonda.time.Ticks.from_seconds(1i64)?
+        proj.compositions.insert("video", zonda.doc.Composition {
+            id: "video",
+            name: "Video",
+            body: .Timed {
+                timeline: zonda.doc.Timeline {
+                    width: 128u32,
+                    height: 128u32,
+                    background: zonda.doc.ColorRgba.from_u8(0u8, 0u8, 0u8, 255u8),
+                    frame_rate: zonda.time.FrameRate { num: 30u32, den: 1u32 },
+                    duration: one_sec,
+                    tracks: [zonda.doc.Track {
+                        id: "overlay",
+                        name: "Overlay",
+                        kind: .Overlay,
+                        visible: true,
+                        clips: [zonda.doc.Clip {
+                            id: "clip", name: "Photo", media_id: "photo",
+                            timeline_in: zonda.time.ZERO, duration: one_sec, source_in: zonda.time.ZERO,
+                            playback_rate: zonda.time.Rational.new(1i64, 1i64)?, opacity: 1.0,
+                            transform: zonda.doc.Transform2D { x: 64.0, y: 64.0, scale_x: 1.0, scale_y: 1.0, rotation_deg: 0.0 },
+                        }],
+                    }],
+                },
+            },
+        })
+
+        let gpu = render.OffscreenGpu.new()?
+        defer gpu.close()
+        let exports_dir = std.path.join(canon, zonda.doc.EXPORTS_DIR_NAME)
+
+        // 1. Odd dimensions rejected BEFORE creating `exports/`.
+        provide { NoopExportControl() } {
+            let odd_res = try run_timed_mp4_export(mut gpu, TimedMp4ExportRequest {
+                project_dir: canon.clone(),
+                project: proj.clone(),
+                composition_id: "video",
+                output_width: 127u32,
+                output_height: 95u32,
+                rel_out: "odd.mp4",
+            })
+            assert odd_res is .Err(ExportError.Encode(encode.EncodeError.InvalidDimensions { width: 127u32, height: 95u32 }))
+            assert !std.sys.Fs.exists(exports_dir)?
+
+            // Path traversal rejected BEFORE creating `exports/`.
+            let trav_res = try run_timed_mp4_export(mut gpu, TimedMp4ExportRequest {
+                project_dir: canon.clone(),
+                project: proj.clone(),
+                composition_id: "video",
+                output_width: 128u32,
+                output_height: 128u32,
+                rel_out: "../escape.mp4",
+            })
+            assert trav_res is .Err(ExportError.Render(render.RenderError.PathTraversal { .. }))
+            assert !std.sys.Fs.exists(exports_dir)?
+        }
+
+        // 2. Mid-export cancellation at frame 5 leaves NO final MP4 and NO temp files.
+        let cancel_state = std.sync.Shared.new_mutex<ControlState>(ControlState { cancel_at: .Some(5u64) })
+        defer { std.sync.Shared.release_mutex<ControlState>(move cancel_state) }
+        let cancel_out_dir = std.path.join(dir.path(), "cancel-mp4")
+        provide { TestExportControl(cancel_state) } {
+            let c_res = run_timed_mp4_export(mut gpu, TimedMp4ExportRequest {
+                project_dir: canon.clone(),
+                project: proj.clone(),
+                composition_id: "video",
+                output_width: 128u32,
+                output_height: 128u32,
+                rel_out: "cancelled.mp4",
+                out_dir: .Some(cancel_out_dir.clone()),
+            })?
+            assert c_res is .Cancelled { current_frame: 5u64, total_frames: 30u64 }
+        }
+        assert !std.sys.Fs.exists(std.path.join(cancel_out_dir, "cancelled.mp4"))?
+        if std.sys.Fs.exists(cancel_out_dir)? {
+            assert std.sys.Fs.list(cancel_out_dir)?.is_empty()
+        }
+
+        // 3. `export_keeps_images`: baseline export vs export while asset is truncated (f10),
+        //    replaced (f20), and removed (f25) produce byte-identical MP4s!
+        let ref_bytes: Vec<u8> = []
+        provide { NoopExportControl() } {
+            let r1 = run_timed_mp4_export(mut gpu, TimedMp4ExportRequest {
+                project_dir: canon.clone(),
+                project: proj.clone(),
+                composition_id: "video",
+                output_width: 128u32,
+                output_height: 128u32,
+                rel_out: "baseline.mp4",
+            })?
+            let .Completed(rep1) = r1 else { assert false; return }
+            ref_bytes = std.sys.Fs.read(rep1.encode_report.output_path)?
+        }
+
+        let cut_full = make_gradient_jpeg(128u32, false)?
+        let cut_len = cut_full.len() / 3u64
+        let cut_prefix: Vec<u8> = Vec.with_capacity_u8(cut_len)
+        cut_prefix.push_bytes(cut_full.view_of()[0u64..cut_len])
+        let other_jpg = make_gradient_jpeg(128u32, true)?
+
+        let keep_state = std.sync.Shared.new_mutex<ControlState>(ControlState {
+            rewrite_asset_path: .Some(asset_path),
+            cut_bytes: move cut_prefix,
+            other_bytes: move other_jpg,
+        })
+        defer { std.sync.Shared.release_mutex<ControlState>(move keep_state) }
+        provide { TestExportControl(keep_state) } {
+            let r2 = run_timed_mp4_export(mut gpu, TimedMp4ExportRequest {
+                project_dir: canon.clone(),
+                project: proj.clone(),
+                composition_id: "video",
+                output_width: 128u32,
+                output_height: 128u32,
+                rel_out: "rewritten.mp4",
+            })?
+            let .Completed(rep2) = r2 else { assert false; return }
+            let rew_bytes = std.sys.Fs.read(rep2.encode_report.output_path)?
+            assert std.bytes.eq(ref_bytes.view_of(), rew_bytes.view_of())
+        }
+        let (v_seen, v_first, v_last) = std.sync.Shared.with_mutex<ControlState, (u64, u64, u64)>(
+            keep_state,
+            |mut st: ControlState| {
+                let n = st.frames_seen.len()
+                (n, if n > 0u64 { st.frames_seen[0] } else { 0u64 }, if n > 0u64 { st.frames_seen[n - 1u64] } else { 0u64 })
+            },
+        )
+        assert v_seen == 30u64
+        assert v_first == 1u64 && v_last == 30u64
+
+        // 4. Intra-project symlink `exports -> .` rejected cleanly (zonda.json stays untouched).
+        let sym_proj_dir = std.path.join(dir.path(), "sym-proj")
+        let (sym_canon, sym_proj) = make_test_project(sym_proj_dir, "Sym")?
+        let sym_photo = zonda.doc.import_image_copy(sym_canon, src_photo, "photo", .Some("photo.jpg"))?
+        sym_proj.media.insert(sym_photo.id.clone(), move sym_photo)
+        sym_proj.compositions.insert("video", proj.compositions.get("video")?)
+        let zonda_before = std.sys.Fs.read_text(std.path.join(sym_canon, "zonda.json"))?
+        let sym_exports = std.path.join(sym_canon, zonda.doc.EXPORTS_DIR_NAME)
+        std.sys.Fs.symlink(sym_canon, sym_exports)?
+        provide { NoopExportControl() } {
+            let sym_res = try run_timed_mp4_export(mut gpu, TimedMp4ExportRequest {
+                project_dir: sym_canon.clone(),
+                project: sym_proj,
+                composition_id: "video",
+                output_width: 128u32,
+                output_height: 128u32,
+                rel_out: "zonda.json",
+            })
+            assert sym_res is .Err(ExportError.Render(render.RenderError.PathTraversal { .. }))
+        }
+        assert std.sys.Fs.read_text(std.path.join(sym_canon, "zonda.json"))? == zonda_before
+    }
+}
+
+// ============================================================================
+// Rich Timed Export: Built-in Filter + Crossfade Transition + Captions + Guides
+// ============================================================================
+
+test "timed export renders animated captions built-in effects and tracks skipped custom shaders" {
+    provide {
+        NoopExportControl(),
+        ExportFastFfi,
+        frames.FramesFfi,
+        mix.MixFfi,
+        encode.EncodeFfi,
+        render.Wgpu, render.Memory, render.WgpuCallbacks,
+        text.HarfBuzz, text.Memory, text.Pens, text.BundledFiles,
+        std.Unsafe, std.sys.FsSys, std.sys.SystemFs, std.sys.SystemEnv, std.sys.SystemStdio
+    } {
+        let dir = std.r#test.TempDir.with_prefix("x0_rich_timed")?
+        defer std.r#test.TempDir.close_quiet(move dir)
+
+        // Load real F7 captions project from `blood/harness/pictures/projects/captions`.
+        let cap_proj_dir = std.sys.Fs.resolve("harness/pictures/projects/captions")?
+        let cap_proj = zonda.doc.load_project_dir(cap_proj_dir)?
+        let comp_keys = cap_proj.compositions.keys_view()
+        assert !comp_keys.is_empty()
+        let comp_id = comp_keys[0].clone()
+        let .Some(comp) = cap_proj.compositions.get_view(comp_id) else { assert false; return }
+        let (w, h) = match comp.body {
+            .Timed { timeline } => (timeline.width, timeline.height),
+            .Static { .. } => { assert false; return },
+        }
+
+        let out_dir = std.path.join(dir.path(), "cap-out")
+        let gpu = render.OffscreenGpu.new()?
+        defer gpu.close()
+
+        let cap_res = run_timed_mp4_export(mut gpu, TimedMp4ExportRequest {
+            project_dir: cap_proj_dir,
+            project: cap_proj.clone(),
+            composition_id: comp_id,
+            output_width: w,
+            output_height: h,
+            rel_out: "captions.mp4",
+            out_dir: .Some(out_dir),
+            effect_policy: .Built_in,
+        })?
+        let .Completed(cap_rep) = cap_res else { assert false; return }
+        assert cap_rep.encode_report.frames_encoded > 0u64
+        let vprobe = frames.probe_video(cap_rep.encode_report.output_path)?
+        assert vprobe.width == w && vprobe.height == h && vprobe.codec_name == "h264"
+
+        // Also export F7 effects-transitions project (built-in crossfade / wipe transitions).
+        let tr_proj_dir = std.sys.Fs.resolve("harness/pictures/projects/effects-transitions")?
+        let tr_proj = zonda.doc.load_project_dir(tr_proj_dir)?
+        let tr_keys = tr_proj.compositions.keys_view()
+        assert !tr_keys.is_empty()
+        let tr_comp_id = tr_keys[0].clone()
+        let .Some(tr_comp) = tr_proj.compositions.get_view(tr_comp_id) else { assert false; return }
+        let (tw, th) = match tr_comp.body {
+            .Timed { timeline } => (timeline.width, timeline.height),
+            .Static { .. } => { assert false; return },
+        }
+
+        let tr_out_dir = std.path.join(dir.path(), "tr-out")
+        let tr_res = run_timed_mp4_export(mut gpu, TimedMp4ExportRequest {
+            project_dir: tr_proj_dir,
+            project: tr_proj.clone(),
+            composition_id: tr_comp_id,
+            output_width: tw,
+            output_height: th,
+            rel_out: "transitions.mp4",
+            out_dir: .Some(tr_out_dir),
+            effect_policy: .Built_in,
+        })?
+        let .Completed(tr_rep) = tr_res else { assert false; return }
+        assert tr_rep.encode_report.frames_encoded > 0u64
+        let tr_probe = frames.probe_video(tr_rep.encode_report.output_path)?
+        assert tr_probe.width == tw && tr_probe.height == th && tr_probe.codec_name == "h264"
+    }
+}

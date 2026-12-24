@@ -1,0 +1,650 @@
+/// Unit and integration tests for the Command Palette (U16), translating `crates/zonda-ui/src/palette.rs`
+/// unit tests and `crates/zonda-ui/tests/acceptance_command_palette.rs`.
+namespace zonda_ui.panels.palette
+
+priv fn build_palette_items(
+    catalog: zonda.i18n.Catalog,
+    registry: Option<CommandRegistryResponse>,
+    recent_projects: [zonda_ui.Recent],
+    active_project_dir: Option<str>,
+) -> Vec<PaletteItem> {
+    build_palette_items_for_workspace(catalog, registry, recent_projects, active_project_dir, [], false, [])
+}
+
+priv fn build_palette_items_with_snapshots(
+    catalog: zonda.i18n.Catalog,
+    registry: Option<CommandRegistryResponse>,
+    recent_projects: [zonda_ui.Recent],
+    active_project_dir: Option<str>,
+    snapshots: [TimeTravelSnapshot],
+) -> Vec<PaletteItem> {
+    build_palette_items_for_workspace(catalog, registry, recent_projects, active_project_dir, snapshots, false, [])
+}
+
+priv fn sample_daemon_registry() -> CommandRegistryResponse {
+    CommandRegistryResponse {
+        schema_version: 1u32
+        active_project: .Some("/tmp/projects/alpha")
+        commands: [
+            CommandDescriptor {
+                id: "project.create", title_key: "cmd-project-create-title", category_key: "cmd-category-project"
+                keywords: ["new", "create"], shortcut: .None, enabled: true, requires_project: false, args: []
+            }
+            CommandDescriptor {
+                id: "project.switch", title_key: "cmd-project-switch-title", category_key: "cmd-category-project"
+                keywords: ["switch", "open"], shortcut: .None, enabled: true, requires_project: false, args: []
+            }
+            CommandDescriptor {
+                id: "edit.undo", title_key: "cmd-edit-undo-title", category_key: "cmd-category-edit"
+                keywords: ["undo", "revert"], shortcut: .Some("Mod+Z"), enabled: true, requires_project: true, args: []
+            }
+            CommandDescriptor {
+                id: "edit.redo", title_key: "cmd-edit-redo-title", category_key: "cmd-category-edit"
+                keywords: ["redo", "reapply"], shortcut: .Some("Mod+Shift+Z"), enabled: false, requires_project: true, args: []
+            }
+        ]
+        projects: [
+            SearchableProject { path: "/tmp/projects/alpha", title: "Alpha Campaign", last_opened: "2026-12-15T00:00:00Z", is_active: true }
+            SearchableProject { path: "/tmp/projects/beta", title: "Beta Launch", last_opened: "2026-12-14T00:00:00Z", is_active: false }
+        ]
+    }
+}
+
+priv fn bundled_three_locale_catalog(fr_ftl: str) -> zonda.i18n.Catalog fails { zonda.i18n.Error } {
+    let sources: Vec<zonda.i18n.Source> = [
+        zonda.i18n.Source { locale: "en", file: zonda.i18n.EN_FILE.clone(), text: zonda.i18n.EN_FTL.clone() }
+        zonda.i18n.Source { locale: "es", file: zonda.i18n.ES_FILE.clone(), text: zonda.i18n.ES_FTL.clone() }
+        zonda.i18n.Source { locale: "fr", file: "fr/shell.ftl", text: fr_ftl.clone() }
+    ]
+    zonda.i18n.from_sources(move sources)?
+}
+
+test "fuzzy scorer handles unicode prefixes and subsequences" {
+    let .Some(exact) = fuzzy_match_score("deshacer", "Deshacer") else { assert false; return }
+    let .Some(prefix) = fuzzy_match_score("desh", "Deshacer") else { assert false; return }
+    let .Some(subseq) = fuzzy_match_score("dhcr", "Deshacer") else { assert false; return }
+    assert exact > prefix
+    assert prefix > subseq
+    assert fuzzy_match_score("espa", "Cambiar idioma: Español (es)") is .Some(_)
+    assert fuzzy_match_score("xyz", "Deshacer") is .None
+    // Boundary character after feasible match must not strand remaining query chars.
+    assert fuzzy_match_score("zb", "Xzb Zx") is .Some(_)
+}
+
+test "locale without display name uses tag instead of english fallback" {
+    let catalog = bundled_three_locale_catalog("app-brand-name = Zonda\n")?
+    let items = build_palette_items(catalog, .None, [], .None)
+    let found: Option<PaletteItem> = .None
+    for item in items {
+        if item.id == "locale.switch:fr" { found = .Some(item.clone()); break }
+    }
+    let .Some(fr_item) = found else { assert false; return }
+    assert !fr_item.title.contains("English")
+    assert fr_item.title.contains("FR")
+}
+
+test "set_items preserves selected item by id across refresh" {
+    let catalog = zonda.i18n.bundled()?
+    let initial_items = build_palette_items(catalog, .None, [], .None)
+    let state = PaletteState.new()
+    state.open(move initial_items)
+
+    // Pick `locale.switch:en` explicitly (enabled offline; External MCP is omitted per #210).
+    let en_idx: Option<u64> = .None
+    let filtered = state.filtered()
+    for i in 0..filtered.len() {
+        if filtered[i].item.id == "locale.switch:en" { en_idx = .Some(i); break }
+    }
+    let .Some(idx) = en_idx else { assert false; return }
+    for _ in 0..idx { state.move_down() }
+    assert state.selected_item() is .Some(it) && it.id == "locale.switch:en"
+
+    // When daemon commands arrive enabling `project.create`, `locale.switch:en` shifts index,
+    // yet selection must still track `locale.switch:en` by ID.
+    let refreshed = build_palette_items(catalog, .None, [], .None)
+    for i in 0..refreshed.len() {
+        if refreshed[i].id == "project.create" { refreshed[i].enabled = true }
+    }
+    state.set_items(move refreshed)
+    assert state.selected_item() is .Some(it) && it.id == "locale.switch:en"
+
+    // If the selected item disappears, selection resets explicitly to index 0.
+    let without_en: Vec<PaletteItem> = []
+    for item in move build_palette_items(catalog, .None, [], .None) {
+        if item.id != "locale.switch:en" { without_en.push(move item) }
+    }
+    state.set_items(move without_en)
+    assert state.selected_index() == 0
+}
+
+test "multi token query matches across title and keywords" {
+    let catalog = zonda.i18n.bundled()?
+    let items = build_palette_items(catalog, .None, [], .None)
+    let results = filter_palette_items(items.view_of(), "locale es")
+    assert !results.is_empty() && results[0].item.action == .SwitchLocale { tag: "es" }
+}
+
+test "confirm_index ignores out of bounds and disabled" {
+    let catalog = zonda.i18n.bundled()?
+    let items = build_palette_items(catalog, .None, [], .None)
+    let state = PaletteState.new()
+    state.open(move items)
+    assert state.confirm_index(999) is .None
+    assert state.is_open()
+}
+
+test "offline palette disables snapshot restore items even with active project" {
+    let catalog = zonda.i18n.bundled()?
+    let snaps: Vec<TimeTravelSnapshot> = [
+        TimeTravelSnapshot { snapshot_id: "snap-1", label: "Saved Cut", kind: .Named, created_at: "2026-12-15T12:00:00Z", revision: 1 }
+    ]
+    let items = build_palette_items_with_snapshots(catalog, .None, [], .Some("/tmp/project"), snaps.view_of())
+    let found: Option<PaletteItem> = .None
+    for item in items {
+        if item.action is .RestoreTimeTravelSnapshot { .. } { found = .Some(item.clone()); break }
+    }
+    let .Some(restore_item) = found else { assert false; return }
+    assert !restore_item.enabled
+}
+
+test "offline palette matches spanish snapshot keywords and caps snapshot expansion" {
+    let catalog = zonda.i18n.bundled()?
+    let _ = catalog.set_locale("es")?
+    let snaps: Vec<TimeTravelSnapshot> = []
+    for i in 0u64..200 {
+        snaps.push(TimeTravelSnapshot {
+            snapshot_id: "snap-$i", label: "Punto $i", kind: .Named, created_at: "2026-12-15T12:00:00Z", revision: i
+        })
+    }
+    let items = build_palette_items_with_snapshots(catalog, .None, [], .None, snaps.view_of())
+    let restore_count: u64 = 0
+    for item in items {
+        if item.action is .RestoreTimeTravelSnapshot { .. } { restore_count += 1 }
+    }
+    assert restore_count == MAX_PALETTE_SNAPSHOT_ITEMS
+
+    let by_instantanea = filter_palette_items(items.view_of(), "instantanea")
+    assert by_instantanea.any(|m| m.item.id == "snapshot.open" && m.item.action == .OpenTimeTravel)
+    assert by_instantanea.any(|m| m.item.id == "snapshot.create" && m.item.action == .CreateTimeTravelSnapshot)
+
+    let by_historial = filter_palette_items(items.view_of(), "historial")
+    assert by_historial.any(|m| m.item.id == "snapshot.open")
+}
+
+test "command_palette: merges daemon and local bcp47 actions with fluent i18n" {
+    let catalog = zonda.i18n.bundled()?
+    let reg = sample_daemon_registry()
+
+    // English catalog
+    let en_items = build_palette_items(catalog, .Some(reg.clone()), [], .Some("/tmp/projects/alpha"))
+    assert en_items.any(|i| i.action == .Undo && i.enabled)
+    assert en_items.any(|i| i.action == .Redo && !i.enabled)
+    assert en_items.any(|i| i.action is .CreateProject { .. })
+    assert en_items.any(|i| i.action is .SwitchProject { title: "Beta Launch", .. })
+    assert en_items.any(|i| i.action == .SwitchLocale { tag: "en" })
+    assert en_items.any(|i| i.action == .SwitchLocale { tag: "es" })
+
+    // Verify all palette titles/categories resolved through Fluent (no raw unresolved keys).
+    for item in en_items {
+        assert !item.title.starts_with("cmd-")
+        assert !item.category.starts_with("cmd-")
+    }
+
+    // Spanish catalog must localize Undo/Redo/Create/Locale/Palette chrome.
+    let _ = catalog.set_locale("es")?
+    let es_items = build_palette_items(catalog, .Some(reg.clone()), [], .Some("/tmp/projects/alpha"))
+    let en_undo_title = ""
+    for item in en_items { if item.action == .Undo { en_undo_title = item.title.clone(); break } }
+    let es_undo_title = ""
+    for item in es_items { if item.action == .Undo { es_undo_title = item.title.clone(); break } }
+    assert en_undo_title != "" && es_undo_title != "" && en_undo_title != es_undo_title
+
+    for key in ["palette-search-placeholder", "palette-no-results", "palette-footer-hints", "palette-hint-esc", "palette-disabled-badge"] {
+        let val = catalog.format_key(key, zonda.i18n.Args.new())
+        assert val != key
+    }
+
+    // Generic BCP-47: adding a 3rd locale dynamically creates a 3rd SwitchLocale action.
+    let third = bundled_three_locale_catalog("locale-display-name = Français\n")?
+    let multi_items = build_palette_items(third, .Some(reg), [], .None)
+    assert multi_items.any(|i| i.action == .SwitchLocale { tag: "fr" })
+}
+
+test "command_palette: fuzzy filtering is deterministic and keyboard navigation works" {
+    let catalog = zonda.i18n.bundled()?
+    let reg = sample_daemon_registry()
+    reg.commands.push(CommandDescriptor {
+        id: "view.zoom_fit", title_key: "Zoom to Fit", category_key: "View"
+        keywords: ["zoom"], shortcut: .None, enabled: true, requires_project: false, args: []
+    })
+
+    let items = build_palette_items(catalog, .Some(reg.clone()), [], .None)
+
+    // Fuzzy subsequence scoring ranks exact/prefix higher than loose subsequence.
+    let .Some(exact) = fuzzy_match_score("undo", "Undo") else { assert false; return }
+    let .Some(loose) = fuzzy_match_score("undo", "Under Construction Doc") else { assert false; return }
+    assert exact > loose
+    assert fuzzy_match_score("zzz", "Undo") is .None
+
+    // Deterministic ordering across repeated runs.
+    let run1 = filter_palette_items(items.view_of(), "un")
+    let run2 = filter_palette_items(items.view_of(), "un")
+    assert run1 == run2
+    assert !run1.is_empty() && run1[0].item.action == .Undo
+
+    // Subsequence matching across words ("bela" -> "Beta Launch").
+    let beta_matches = filter_palette_items(items.view_of(), "bela")
+    assert beta_matches.any(|m| m.item.action is .SwitchProject { title: "Beta Launch", .. })
+
+    // Future-slice daemon command is preserved.
+    let zoom_matches = filter_palette_items(items.view_of(), "zoom")
+    assert zoom_matches.any(|m| m.item.action == .DaemonCommand { id: "view.zoom_fit" })
+
+    // Keyboard state machine: open, Up/Down wrap, query reset, disabled no-op, Escape close, Enter confirm.
+    let state = PaletteState.new()
+    assert !state.is_open()
+
+    state.open(move items)
+    assert state.is_open()
+    assert state.selected_index() == 0
+    let total = state.filtered().len()
+    assert total >= 5
+
+    state.move_down()
+    assert state.selected_index() == 1
+    state.move_up()
+    assert state.selected_index() == 0
+    state.move_up()
+    assert state.selected_index() == total - 1
+    state.move_down()
+    assert state.selected_index() == 0
+
+    // Disabled item (Redo) does not execute or close palette on confirm.
+    state.set_query("redo")
+    assert state.selected_index() == 0
+    assert state.selected_item() is .Some(it) && it.action == .Redo && !it.enabled
+    assert state.confirm_selected() is .None
+    assert state.is_open()
+
+    // Non-matching query empties results safely without panicking on Up/Down/Confirm.
+    state.set_query("qwertyuiop_nonexistent")
+    assert state.filtered().is_empty()
+    state.move_down()
+    state.move_up()
+    assert state.confirm_selected() is .None
+
+    // Escape closes without executing.
+    state.close()
+    assert !state.is_open()
+    assert state.query() == ""
+
+    // Reopen, filter to Undo (enabled), confirm executes and closes.
+    state.open(build_palette_items(catalog, .Some(reg), [], .None))
+    state.set_query("undo")
+    let executed = state.confirm_selected()
+    assert executed == .Some(.Undo)
+    assert !state.is_open()
+}
+
+test "dropped brand kit and external mcp palette entries are omitted" {
+    let catalog = zonda.i18n.bundled()?
+    let reg = sample_daemon_registry()
+    reg.commands.push(CommandDescriptor {
+        id: "brand_kit.apply.studio-dark", title_key: "cmd-brand-kit-apply-item", category_key: "cmd-category-brand"
+        keywords: ["brand", "kit"], enabled: true, requires_project: true
+        args: [CommandArgSpec { name: "brand_kit_id", label_key: "arg-brand-kit", kind: .String, required: true, default_value: .Some("studio-dark") }]
+    })
+    reg.commands.push(CommandDescriptor {
+        id: "settings.external_mcp", title_key: "cmd-settings-external-mcp-title", category_key: "cmd-category-settings"
+        keywords: ["mcp"], enabled: true, requires_project: false, args: []
+    })
+    let online = build_palette_items(catalog, .Some(reg), [], .Some("/tmp/projects/alpha"))
+    assert !online.any(|i| i.id.starts_with("brand_kit.apply"))
+    assert !online.any(|i| i.id == "settings.external_mcp")
+
+    let offline = build_palette_items(catalog, .None, [], .None)
+    assert !offline.any(|i| i.id.starts_with("brand_kit.apply"))
+    assert !offline.any(|i| i.id == "settings.external_mcp")
+}
+
+test "extension hook lets sibling panels contribute and remove palette entries" {
+    let desk = zonda_ui.Desk.new(zonda_ui.LaunchConfig {}, true)?
+    let st = State {}
+    let out = zonda_ui.Out.new()
+    let cmds = ui.Cmds.new<zonda_ui.Msg>()
+    on(mut st, .SetExtraItems {
+        source: "demo-panel"
+        items: [
+            PaletteItem {
+                id: "ext.demo.action", title: "Demo Panel Action", category: "Demo"
+                keywords: ["demo", "custom"], enabled: true
+                action: .PanelShowTab { tab: .Inspector }
+            }
+            PaletteItem {
+                id: "extra.panel.ping", title: "Ping Extra Panel", category: "Extra"
+                keywords: ["ping"], enabled: true
+                action: .PanelCall { tag: "ping", route: "/v1/health", body: .None, project_scoped: false, edits: false }
+            }
+        ]
+    }, desk, mut out, mut cmds)
+    on(mut st, .SetImageGenTools(true), desk, mut out, mut cmds)
+
+    let items = build_items(st, desk)
+    assert items.any(|i| i.id == "ext.demo.action" && i.title == "Demo Panel Action")
+    assert items.any(|i| i.id == "extra.panel.ping")
+    assert items.any(|i| i.id == PALETTE_CMD_GENERATE_IMAGE_ID && i.subtitle == .Some(desk.say("image-gen-palette-subtitle-ready")))
+
+    on(mut st, .ClearExtraItems { source: "demo-panel" }, desk, mut out, mut cmds)
+    let after = build_items(st, desk)
+    assert !after.any(|i| i.id == "ext.demo.action")
+    assert !after.any(|i| i.id == "extra.panel.ping")
+}
+
+test "commands_route_for rejects traversal segments client-side" {
+    assert (try commands_route_for(.Some("../escape"), .Some("/tmp/cfg"))) is .Err(_)
+    assert (try commands_route_for(.Some("/tmp/proj"), .Some("/tmp/cfg/../etc"))) is .Err(_)
+    assert (try commands_route_for(.Some("/tmp/proj"), .Some("/tmp/cfg"))) is .Ok(_)
+}
+
+test "shortcut keycaps split Ctrl+Shift chords cleanly" {
+    assert format_shortcut_display("Mod+Shift+Z") == "Ctrl+Shift+Z"
+    assert shortcut_keycaps("Ctrl+Shift+Z") == ["Ctrl", "Shift", "Z"]
+    assert shortcut_keycaps("⌘⇧Z") == ["⌘", "⇧", "Z"]
+}
+
+test "fuzzy_match_score trims Unicode whitespace consistently with split_whitespace" {
+    // Non-ASCII whitespace (NBSP U+00A0, IDEOGRAPHIC SPACE U+3000, EM SPACE U+2003, NEL U+0085)
+    assert fuzzy_match_score("\u{00A0}\u{3000}\u{2003}\u{0085}", "Deshacer") == .Some(0i64)
+    assert fuzzy_match_score("\u{3000}deshacer\u{00A0}", "Deshacer") == fuzzy_match_score("deshacer", "Deshacer")
+    assert fuzzy_match_score("\u{00A0}un\u{2003}", "Undo") == fuzzy_match_score("un", "Undo")
+}
+
+test "strict JSON decoding rejects missing required fields, unknown fields, and invalid enum discriminants" {
+    // Valid CommandRegistryResponse with all three CommandArgKind discriminants.
+    let valid_reg = """
+        {
+            "schema_version": 1,
+            "active_project": "/projects/a",
+            "commands": [
+                {
+                    "id": "project.create",
+                    "title_key": "cmd-project-create-title",
+                    "category_key": "cmd-category-project",
+                    "enabled": true,
+                    "requires_project": false,
+                    "args": [
+                        {"name": "name", "label_key": "arg-name", "kind": "string", "required": true},
+                        {"name": "path", "label_key": "arg-path", "kind": "path", "required": true, "default_value": "/p"},
+                        {"name": "locale", "label_key": "arg-locale", "kind": "bcp47_locale", "required": false}
+                    ]
+                }
+            ],
+            "projects": [
+                {"path": "/projects/a", "title": "A", "last_opened": "2026-12-15T00:00:00Z", "is_active": true}
+            ]
+        }
+        """
+    let .Some(parsed_reg) = parse_command_registry(valid_reg) else { assert false; return }
+    assert parsed_reg.schema_version == 1u32
+    assert parsed_reg.active_project == .Some("/projects/a")
+    assert parsed_reg.commands.len() == 1
+    assert parsed_reg.commands[0].args.len() == 3
+    assert parsed_reg.commands[0].args[0].kind == .String
+    assert parsed_reg.commands[0].args[1].kind == .Path
+    assert parsed_reg.commands[0].args[2].kind == .Bcp47Locale
+
+    // CommandRegistryResponse: reject empty object, missing required fields, and unknown fields.
+    assert parse_command_registry("{}") is .None
+    assert parse_command_registry("{\"active_project\":null,\"commands\":[],\"projects\":[]}") is .None
+    assert parse_command_registry("{\"schema_version\":1,\"active_project\":null,\"projects\":[]}") is .None
+    assert parse_command_registry("{\"schema_version\":1,\"active_project\":null,\"commands\":[]}") is .None
+    assert parse_command_registry("{\"schema_version\":1,\"active_project\":null,\"commands\":[],\"projects\":[],\"extra\":1}") is .None
+
+    // CommandDescriptor: reject missing required fields (enabled / requires_project) and unknown fields.
+    assert parse_command_registry("{\"schema_version\":1,\"active_project\":null,\"commands\":[{\"id\":\"a\",\"title_key\":\"t\",\"category_key\":\"c\",\"requires_project\":false}],\"projects\":[]}") is .None
+    assert parse_command_registry("{\"schema_version\":1,\"active_project\":null,\"commands\":[{\"id\":\"a\",\"title_key\":\"t\",\"category_key\":\"c\",\"enabled\":true}],\"projects\":[]}") is .None
+    assert parse_command_registry("{\"schema_version\":1,\"active_project\":null,\"commands\":[{\"id\":\"a\",\"title_key\":\"t\",\"category_key\":\"c\",\"enabled\":true,\"requires_project\":false,\"bogus\":true}],\"projects\":[]}") is .None
+
+    // CommandArgSpec: reject missing required fields, unknown fields, and invalid kind.
+    assert parse_command_registry("{\"schema_version\":1,\"active_project\":null,\"commands\":[{\"id\":\"a\",\"title_key\":\"t\",\"category_key\":\"c\",\"enabled\":true,\"requires_project\":false,\"args\":[{}]}],\"projects\":[]}") is .None
+    assert parse_command_registry("{\"schema_version\":1,\"active_project\":null,\"commands\":[{\"id\":\"a\",\"title_key\":\"t\",\"category_key\":\"c\",\"enabled\":true,\"requires_project\":false,\"args\":[{\"name\":\"x\",\"label_key\":\"l\",\"kind\":\"string\",\"required\":true,\"extra\":1}]}],\"projects\":[]}") is .None
+    assert parse_command_registry("{\"schema_version\":1,\"active_project\":null,\"commands\":[{\"id\":\"a\",\"title_key\":\"t\",\"category_key\":\"c\",\"enabled\":true,\"requires_project\":false,\"args\":[{\"name\":\"x\",\"label_key\":\"l\",\"kind\":\"number\",\"required\":true}]}],\"projects\":[]}") is .None
+    assert parse_command_registry("{\"schema_version\":1,\"active_project\":null,\"commands\":[{\"id\":\"a\",\"title_key\":\"t\",\"category_key\":\"c\",\"enabled\":true,\"requires_project\":false,\"args\":[{\"name\":\"x\",\"label_key\":\"l\",\"kind\":\"\",\"required\":true}]}],\"projects\":[]}") is .None
+
+    // SearchableProject: reject missing required fields (last_opened / is_active) and unknown fields.
+    assert parse_command_registry("{\"schema_version\":1,\"active_project\":null,\"commands\":[],\"projects\":[{\"path\":\"/a\",\"title\":\"A\",\"is_active\":true}]}") is .None
+    assert parse_command_registry("{\"schema_version\":1,\"active_project\":null,\"commands\":[],\"projects\":[{\"path\":\"/a\",\"title\":\"A\",\"last_opened\":\"2026-12-15T00:00:00Z\"}]}") is .None
+    assert parse_command_registry("{\"schema_version\":1,\"active_project\":null,\"commands\":[],\"projects\":[{\"path\":\"/a\",\"title\":\"A\",\"last_opened\":\"2026-12-15T00:00:00Z\",\"is_active\":true,\"extra\":true}]}") is .None
+
+    // Valid SnapshotListResponse with both "named" and "auto" kinds and all required zondad fields.
+    let valid_snaps = """
+        {
+            "project_dir": "/projects/a",
+            "snapshots": [
+                {
+                    "snapshot_id": "snap-1",
+                    "label": "Manual Save",
+                    "kind": "named",
+                    "created_at": "2026-12-15T12:00:00Z",
+                    "revision": 3,
+                    "uncompressed_bytes": 4096,
+                    "compressed_bytes": 1024,
+                    "payload_sha256": "deadbeef"
+                },
+                {
+                    "snapshot_id": "snap-2",
+                    "label": "Auto Turn",
+                    "kind": "auto",
+                    "created_at": "2026-12-15T12:05:00Z",
+                    "revision": 4,
+                    "uncompressed_bytes": 4200,
+                    "compressed_bytes": 1100,
+                    "payload_sha256": "cafebabe"
+                }
+            ]
+        }
+        """
+    let .Some(snap_resp) = parse_snapshot_list(valid_snaps) else { assert false; return }
+    assert snap_resp.project_dir == "/projects/a"
+    assert snap_resp.snapshots.len() == 2
+    assert snap_resp.snapshots[0].kind == .Named
+    assert snap_resp.snapshots[0].uncompressed_bytes == 4096
+    assert snap_resp.snapshots[0].compressed_bytes == 1024
+    assert snap_resp.snapshots[0].payload_sha256 == "deadbeef"
+    assert snap_resp.snapshots[1].kind == .Auto
+
+    // RawSnapshotList: reject empty object, missing required fields, and unknown fields.
+    assert parse_snapshot_list("{}") is .None
+    assert parse_snapshot_list("{\"snapshots\":[]}") is .None
+    assert parse_snapshot_list("{\"project_dir\":\"/p\"}") is .None
+    assert parse_snapshot_list("{\"project_dir\":\"/p\",\"snapshots\":[],\"extra\":1}") is .None
+
+    // RawSnapshot: reject missing required fields (including uncompressed_bytes / compressed_bytes / payload_sha256).
+    assert parse_snapshot_list("{\"project_dir\":\"/p\",\"snapshots\":[{}]}") is .None
+    assert parse_snapshot_list("{\"project_dir\":\"/p\",\"snapshots\":[{\"snapshot_id\":\"s1\",\"label\":\"L\",\"kind\":\"named\",\"created_at\":\"t\",\"revision\":1}]}") is .None
+    // RawSnapshot: reject unknown fields.
+    assert parse_snapshot_list("{\"project_dir\":\"/p\",\"snapshots\":[{\"snapshot_id\":\"s1\",\"label\":\"L\",\"kind\":\"named\",\"created_at\":\"t\",\"revision\":1,\"uncompressed_bytes\":1,\"compressed_bytes\":1,\"payload_sha256\":\"aa\",\"extra\":1}]}") is .None
+    // RawSnapshot: reject invalid kind instead of coercing to Named.
+    assert parse_snapshot_list("{\"project_dir\":\"/p\",\"snapshots\":[{\"snapshot_id\":\"s1\",\"label\":\"L\",\"kind\":\"unknown\",\"created_at\":\"t\",\"revision\":1,\"uncompressed_bytes\":1,\"compressed_bytes\":1,\"payload_sha256\":\"aa\"}]}") is .None
+    assert parse_snapshot_list("{\"project_dir\":\"/p\",\"snapshots\":[{\"snapshot_id\":\"s1\",\"label\":\"L\",\"kind\":\"auto_agent\",\"created_at\":\"t\",\"revision\":1,\"uncompressed_bytes\":1,\"compressed_bytes\":1,\"payload_sha256\":\"aa\"}]}") is .None
+    assert parse_snapshot_list("{\"project_dir\":\"/p\",\"snapshots\":[{\"snapshot_id\":\"s1\",\"label\":\"L\",\"kind\":\"\",\"created_at\":\"t\",\"revision\":1,\"uncompressed_bytes\":1,\"compressed_bytes\":1,\"payload_sha256\":\"aa\"}]}") is .None
+}
+
+priv const MINI_PROJECT_JSON: str = """
+    {"schema_version":1,"title":"Project","created_at":"2026-12-15T00:00:00Z","updated_at":"2026-12-15T00:00:00Z",
+     "compositions":{
+       "comp-1":{"id":"comp-1","name":"Poster","body":{"kind":"static","pages":[{"id":"page-1","name":"Page 1","width":1080,"height":1350,"background":{"r":0.0,"g":0.0,"b":0.0,"a":1.0},"layers":[]}]}}},
+     "deliverables":{
+       "d-1":{"id":"d-1","name":"Poster","composition_id":"comp-1","format":"png","width":1080,"height":1350}}}
+    """
+
+priv fn make_mirror(dir: str) -> zonda_ui.Mirror fails { zonda.doc.DocError } {
+    zonda_ui.Mirror {
+        project_dir: dir.clone(), revision: 1, can_undo: true
+        project: zonda.doc.Project.from_json_str(MINI_PROJECT_JSON)?, project_json: MINI_PROJECT_JSON
+    }
+}
+
+priv fn registry_json_for(active_project: Option<str>, undo_enabled: bool) -> str {
+    let active_json = if active_project is .Some(dir) { zonda_ui.json_text(dir) } else { "null" }
+    let undo_flag = if undo_enabled { "true" } else { "false" }
+    "{\"schema_version\":1,\"active_project\":$active_json,\"commands\":[{\"id\":\"edit.undo\",\"title_key\":\"cmd-edit-undo-title\",\"category_key\":\"cmd-category-edit\",\"keywords\":[\"undo\"],\"shortcut\":\"Mod+Z\",\"enabled\":$undo_flag,\"requires_project\":true,\"args\":[]}],\"projects\":[]}"
+}
+
+test "stale palette-commands and palette-snapshots replies for another project are ignored" {
+    let desk = zonda_ui.Desk.new(zonda_ui.LaunchConfig {}, true)?
+    desk.status = .Connected { pid: 1u32, port: 2u16 }
+    desk.mirror = .Some(make_mirror("/projects/B")?)
+
+    let st = State {}
+    let out = zonda_ui.Out.new()
+    let cmds = ui.Cmds.new<zonda_ui.Msg>()
+    on_open(mut st, desk, mut out, mut cmds)
+
+    // Stale reply for Project A arrives while Project B is open -> must be ignored.
+    let stale_a = registry_json_for(.Some("/projects/A"), true)
+    hear(mut st, .Answer { tag: "palette-commands", result: .Ok(stale_a) }, desk, mut out)
+    assert st.fetched_commands_json == ""
+
+    // Stale no-project reply arrives while Project B is open -> must be ignored.
+    let stale_none = registry_json_for(.None, false)
+    hear(mut st, .Answer { tag: "palette-commands", result: .Ok(stale_none.clone()) }, desk, mut out)
+    assert st.fetched_commands_json == ""
+
+    // Matching reply for Project B -> adopted!
+    let fresh_b = registry_json_for(.Some("/projects/B"), true)
+    hear(mut st, .Answer { tag: "palette-commands", result: .Ok(fresh_b.clone()) }, desk, mut out)
+    assert st.fetched_commands_json == fresh_b
+
+    // Stale snapshot list for Project A arrives while Project B is open -> ignored.
+    let stale_snaps = "{\"project_dir\":\"/projects/A\",\"snapshots\":[{\"snapshot_id\":\"snap-a\",\"label\":\"A\",\"kind\":\"named\",\"created_at\":\"2026-12-15T12:00:00Z\",\"revision\":1,\"uncompressed_bytes\":10,\"compressed_bytes\":5,\"payload_sha256\":\"aa\"}]}"
+    hear(mut st, .Answer { tag: "palette-snapshots", result: .Ok(stale_snaps) }, desk, mut out)
+    assert st.snapshots.is_empty()
+
+    // Matching snapshot list for Project B -> adopted!
+    let fresh_snaps = "{\"project_dir\":\"/projects/B\",\"snapshots\":[{\"snapshot_id\":\"snap-b\",\"label\":\"B\",\"kind\":\"auto\",\"created_at\":\"2026-12-15T12:00:00Z\",\"revision\":2,\"uncompressed_bytes\":20,\"compressed_bytes\":10,\"payload_sha256\":\"bb\"}]}"
+    hear(mut st, .Answer { tag: "palette-snapshots", result: .Ok(fresh_snaps) }, desk, mut out)
+    assert st.snapshots.len() == 1 && st.snapshots[0].snapshot_id == "snap-b" && st.snapshots[0].kind == .Auto
+
+    // Closing the project clears state; a subsequent stale reply for Project B is ignored.
+    desk.mirror = .None
+    hear(mut st, .ProjectChanged, desk, mut out)
+    assert st.fetched_commands_json == "" && st.snapshots.is_empty()
+    hear(mut st, .Answer { tag: "palette-commands", result: .Ok(fresh_b) }, desk, mut out)
+    assert st.fetched_commands_json == ""
+
+    // Matching no-project reply when no project is open -> adopted!
+    hear(mut st, .Answer { tag: "palette-commands", result: .Ok(stale_none.clone()) }, desk, mut out)
+    assert st.fetched_commands_json == stale_none
+}
+
+test "project-scoped palette-commands, reload-plugins, and mirror refresh on restore/preset apply" {
+    let sh = zonda_ui.Shell.new(zonda_ui.LaunchConfig { locale: .Some("en") }, true)?
+    sh.desk.status = .Connected { pid: 1u32, port: 2u16 }
+    sh.desk.mirror = .Some(make_mirror("/projects/A")?)
+    let stage: probe.Stage<zonda_ui.Shell, zonda_ui.Msg> = probe.Stage.open(move sh, zonda_ui.WINDOW_W, zonda_ui.WINDOW_H)
+
+    // Opening palette with a project open dispatches palette-commands with project_dir = Some("/projects/A").
+    stage.app.errands.clear()
+    stage.play("[{\"t\": 0.05, \"type\": \"key\", \"name\": \"p\", \"cmd\": true, \"shift\": true}]")?
+    assert stage.app.errands.any(|e| e.ask is .Call { tag: "palette-commands", project_dir: .Some("/projects/A"), .. })
+    assert stage.app.errands.any(|e| e.ask is .Call { tag: "palette-snapshots", project_dir: .Some("/projects/A"), .. })
+
+    // ReloadPlugins with a project open dispatches palette-reload-plugins with project_dir = Some("/projects/A").
+    let reg_with_reload = "{\"schema_version\":1,\"active_project\":\"/projects/A\",\"commands\":[{\"id\":\"plugins.reload\",\"title_key\":\"cmd-plugins-reload-title\",\"category_key\":\"cmd-category-plugins\",\"keywords\":[\"reload\"],\"enabled\":true,\"requires_project\":false,\"args\":[]}],\"projects\":[]}"
+    stage.app.desk.commands_json = reg_with_reload.clone()
+    stage.app.desk.overlay = .None
+    stage.app.errands.clear()
+    stage.play("[{\"t\": 0.05, \"type\": \"key\", \"name\": \"p\", \"cmd\": true, \"shift\": true}, {\"t\": 0.10, \"type\": \"type\", \"text\": \"reload\", \"every\": 0.015}, {\"t\": 0.25, \"type\": \"key\", \"name\": \"Enter\"}]")?
+    assert stage.app.errands.any(|e| e.ask is .Call { tag: "palette-reload-plugins", project_dir: .Some("/projects/A"), .. })
+
+    // Without an open project, opening palette uses unscoped out.call (project_dir = None).
+    stage.app.desk.mirror = .None
+    stage.app.desk.overlay = .None
+    stage.app.errands.clear()
+    stage.play("[{\"t\": 0.05, \"type\": \"key\", \"name\": \"p\", \"cmd\": true, \"shift\": true}]")?
+    assert stage.app.errands.any(|e| e.ask is .Call { tag: "palette-commands", project_dir: .None, .. })
+
+    // RestoreTimeTravelSnapshot and ApplyPlatformPreset .Ok(_) trigger OpenProject refresh only for matching active project.
+    stage.app.desk.mirror = .Some(make_mirror("/projects/A")?)
+    let tx_a = "{\"project_dir\":\"/projects/A\",\"base_revision\":1,\"revision\":2,\"diff\":{\"base_revision\":1,\"revision\":2,\"ops\":[]}}"
+    let tx_b = "{\"project_dir\":\"/projects/B\",\"base_revision\":1,\"revision\":2,\"diff\":{\"base_revision\":1,\"revision\":2,\"ops\":[]}}"
+
+    let out = zonda_ui.Out.new()
+    stage.app.panels.palette.fetched_commands_json = reg_with_reload.clone()
+    hear(mut stage.app.panels.palette, .Answer { tag: "palette-restore-snapshot", result: .Ok(tx_b.clone()) }, stage.app.desk, mut out)
+    let stale_asks = out.take()
+    assert stale_asks.is_empty()
+    assert stage.app.panels.palette.fetched_commands_json == reg_with_reload
+
+    hear(mut stage.app.panels.palette, .Answer { tag: "palette-restore-snapshot", result: .Ok(tx_a.clone()) }, stage.app.desk, mut out)
+    let restore_asks = out.take()
+    assert restore_asks.any(|pair| pair.1 is .OpenProject { path: "/projects/A" })
+    assert stage.app.panels.palette.fetched_commands_json == ""
+
+    stage.app.panels.palette.fetched_commands_json = reg_with_reload.clone()
+    hear(mut stage.app.panels.palette, .Answer { tag: "palette-apply-preset", result: .Ok(tx_b) }, stage.app.desk, mut out)
+    assert out.take().is_empty()
+
+    hear(mut stage.app.panels.palette, .Answer { tag: "palette-apply-preset", result: .Ok(tx_a) }, stage.app.desk, mut out)
+    let preset_asks = out.take()
+    assert preset_asks.any(|pair| pair.1 is .OpenProject { path: "/projects/A" })
+    assert stage.app.panels.palette.fetched_commands_json == ""
+}
+
+priv fn find_zondad_bin() -> Option<str> needs { std.sys.Env, std.sys.Fs } {
+    if std.sys.Env.var("ZONDA_DAEMON_BIN") is .Some(bin) && bin != "" { return .Some(bin.clone()) }
+    for near in ["out/zondad", "../out/zondad"] {
+        if std.sys.Fs.exists(near) ?? false {
+            let whole = try std.sys.Fs.resolve(near)
+            if whole is .Ok(path) { return .Some(path.clone()) }
+        }
+    }
+    .None
+}
+
+test "command_palette: daemon connection fetches command registry and rejects traversal" {
+    provide {
+        std.os.Libc, std.sys.Env.Snapshot, std.sys.SystemFs, std.sys.SystemStdio
+        std.sys.SystemProcess, std.sys.Clock.Live, std.sys.Net.Live, std.sys.Poll.Live
+    } {
+        // Adversarial: traversal rejected client-side before sending (always checked).
+        assert (try commands_route_for(.Some("../escape"), .Some("/tmp/cfg"))) is .Err(_)
+
+        let .Some(zondad) = find_zondad_bin() else {
+            std.sys.Stdio.eprintln("skipped, no zondad: set ZONDA_DAEMON_BIN")
+            return
+        }
+        let root = std.path.join(std.sys.Env.var("TMPDIR") ?? "/tmp", "zonda-palette-cmd-${std.sys.Clock.now()}")
+        std.sys.Fs.make_dir_all(root)?
+        let rt_dir = std.path.join(root, "rt")
+        let cfg_dir = std.path.join(root, "cfg")
+        let proj_root = std.path.join(root, "projects")
+        let paths = zonda.client.DaemonPaths {
+            runtime_dir: rt_dir.clone(), config_dir: cfg_dir.clone(), projects_dir: proj_root.clone()
+            daemon_bin_override: .Some(zondad)
+        }
+        let client = zonda.client.DaemonClient.connect_or_spawn(paths)?
+        defer {
+            let _ = try client.shutdown()
+            let _ = try std.sys.Fs.remove_tree(root)
+        }
+
+        let new_body = "{\"name\":\"Palette Demo\",\"config_dir\":${zonda_ui.json_text(cfg_dir)},\"projects_dir\":${zonda_ui.json_text(proj_root)}}"
+        let created_json = client.call("/v1/projects/new", .Some(new_body))?
+        let cur = std.json.Cursor.new(created_json)
+        let proj_dir = cur.field("project_dir")?.as_str()?
+
+        let route = commands_route_for(.Some(proj_dir.clone()), .Some(cfg_dir.clone()))?
+        let reg_json = client.call(route)?
+        let .Some(reg) = parse_command_registry(reg_json) else { assert false; return }
+        assert reg.schema_version == 1u32
+        assert reg.commands.any(|c| c.id == "edit.undo")
+        assert reg.commands.any(|c| c.id == "edit.redo")
+        assert reg.projects.any(|p| p.title == "Palette Demo" && p.is_active)
+
+        // Undo on empty history returns structured HTTP error (not panic).
+        let undo_res = try client.call("/v1/projects/undo", .Some("{\"project_dir\":${zonda_ui.json_text(proj_dir)}}"))
+        assert undo_res is .Err(_)
+    }
+}

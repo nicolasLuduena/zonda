@@ -19,7 +19,7 @@ import re
 import sys
 from pathlib import Path
 
-LOCALES = Path(__file__).resolve().parent.parent / "crates" / "zonda-ui" / "locales"
+LOCALES = Path(__file__).resolve().parent.parent / "pkg" / "i18n" / "locales"
 
 
 def main() -> int:

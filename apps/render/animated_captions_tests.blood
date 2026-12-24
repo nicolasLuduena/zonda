@@ -1,0 +1,665 @@
+/// Translated acceptance tests from `crates/zonda-render/tests/acceptance_animated_captions_and_goldens.rs`
+/// and caption unit tests from `crates/zonda-render/src/text.rs` for Phase 2 R5.
+namespace render
+
+priv fn cap_ms(millis: i64) -> zonda.time.Ticks fails { zonda.time.TimeError } {
+    zonda.time.Ticks.from_millis(millis)?
+}
+
+priv fn count_diff_pixels(a: RgbaImageBuffer, b: RgbaImageBuffer) -> u64 {
+    assert a.width == b.width && a.height == b.height
+    let diff: u64 = 0u64
+    let i: u64 = 0u64
+    while i + 4u64 <= a.pixels.len() {
+        if a.pixels[i] != b.pixels[i]
+            || a.pixels[i + 1u64] != b.pixels[i + 1u64]
+            || a.pixels[i + 2u64] != b.pixels[i + 2u64]
+            || a.pixels[i + 3u64] != b.pixels[i + 3u64]
+        {
+            diff += 1u64
+        }
+        i += 4u64
+    }
+    diff
+}
+
+priv fn export_frame_png_test(
+    mut gpu: OffscreenGpu,
+    mut renderer: SceneRenderer,
+    project_dir: str,
+    frame: EvaluatedFrame,
+    output_path: str,
+) -> RgbaImageBuffer needs { Wgpu, Memory, WgpuCallbacks, text.TextFfi, std.Unsafe, std.sys.Fs, std.sys.Stdio } fails { RenderError } {
+    let validated = resolve_export_target_path(project_dir, output_path)?
+    let parent = try { std.path.parent(validated)? } catch { _ => fail RenderError.PathTraversal { path: output_path.clone() } }
+    let rendered = gpu.render_frame_rgba(mut renderer, project_dir, frame)?
+    let png_bytes = encode_png_bytes(rendered)?
+    ensure_export_parent_dirs(project_dir, parent)?
+    try { std.sys.Fs.write_atomic(validated, png_bytes.view_of())? } catch { e => fail RenderError.Io { path: validated, message: e.kind.message() } }
+    rendered
+}
+
+priv fn caption_style_for_mode(mode: zonda.doc.CaptionAnimationMode) -> zonda.doc.CaptionStyle {
+    match mode {
+        .Karaoke => zonda.doc.CaptionStyle {
+            mode,
+            font_family: "Liberation Sans",
+            font_size: .Some(26.0f32),
+            font_weight: 700u16,
+            active_font_weight: 700u16,
+            alignment: .Center,
+            max_width: .Some(360.0f32),
+            max_words_per_line: 4u8,
+            max_gap_ticks: .None,
+            base_color: zonda.doc.ColorRgba.from_u8(248u8, 250u8, 252u8, 255u8),
+            active_color: zonda.doc.ColorRgba.from_u8(250u8, 204u8, 21u8, 255u8),
+            spoken_color: zonda.doc.ColorRgba.from_u8(253u8, 224u8, 71u8, 255u8),
+            scale_curve: zonda.doc.CaptionScaleCurve {
+                base_scale: 1.0f32,
+                peak_scale: 1.06f32,
+                settle_scale: 1.03f32,
+                peak_at: 0.30f32,
+                easing: .EaseOutCubic,
+            },
+            background_pill: .Some(zonda.doc.CaptionPillStyle {
+                scope: .Phrase,
+                color: zonda.doc.ColorRgba.from_u8(15u8, 23u8, 42u8, 220u8),
+                padding_x: 12.0f32,
+                padding_y: 6.0f32,
+                corner_radius: 10.0f32,
+            }),
+            outline: .Some(zonda.doc.CaptionOutlineStyle {
+                color: zonda.doc.ColorRgba.from_u8(10u8, 14u8, 26u8, 255u8),
+                width_px: 2.0f32,
+            }),
+            shadow: .Some(zonda.doc.CaptionShadowStyle {
+                color: zonda.doc.ColorRgba.from_u8(0u8, 0u8, 0u8, 180u8),
+                offset_x: 0.0f32,
+                offset_y: 2.0f32,
+                blur_px: 2.0f32,
+            }),
+        },
+        .WordHighlight => zonda.doc.CaptionStyle {
+            mode,
+            font_family: "Liberation Sans",
+            font_size: .Some(26.0f32),
+            font_weight: 700u16,
+            active_font_weight: 700u16,
+            alignment: .Center,
+            max_width: .Some(360.0f32),
+            max_words_per_line: 4u8,
+            max_gap_ticks: .None,
+            base_color: zonda.doc.ColorRgba.from_u8(241u8, 245u8, 249u8, 255u8),
+            active_color: zonda.doc.ColorRgba.from_u8(255u8, 255u8, 255u8, 255u8),
+            spoken_color: zonda.doc.ColorRgba.from_u8(241u8, 245u8, 249u8, 255u8),
+            scale_curve: zonda.doc.CaptionScaleCurve {
+                base_scale: 1.0f32,
+                peak_scale: 1.08f32,
+                settle_scale: 1.05f32,
+                peak_at: 0.25f32,
+                easing: .EaseOutCubic,
+            },
+            background_pill: .Some(zonda.doc.CaptionPillStyle {
+                scope: .ActiveWord,
+                color: zonda.doc.ColorRgba.from_u8(230u8, 45u8, 58u8, 235u8),
+                padding_x: 8.0f32,
+                padding_y: 4.0f32,
+                corner_radius: 8.0f32,
+            }),
+            outline: .Some(zonda.doc.CaptionOutlineStyle {
+                color: zonda.doc.ColorRgba.from_u8(10u8, 14u8, 26u8, 255u8),
+                width_px: 2.0f32,
+            }),
+            shadow: .Some(zonda.doc.CaptionShadowStyle {
+                color: zonda.doc.ColorRgba.from_u8(0u8, 0u8, 0u8, 180u8),
+                offset_x: 0.0f32,
+                offset_y: 2.0f32,
+                blur_px: 2.0f32,
+            }),
+        },
+        .Pop => zonda.doc.CaptionStyle {
+            mode,
+            font_family: "Liberation Sans",
+            font_size: .Some(26.0f32),
+            font_weight: 700u16,
+            active_font_weight: 700u16,
+            alignment: .Center,
+            max_width: .Some(360.0f32),
+            max_words_per_line: 4u8,
+            max_gap_ticks: .None,
+            base_color: zonda.doc.ColorRgba.from_u8(255u8, 255u8, 255u8, 255u8),
+            active_color: zonda.doc.ColorRgba.from_u8(56u8, 189u8, 248u8, 255u8),
+            spoken_color: zonda.doc.ColorRgba.from_u8(203u8, 213u8, 225u8, 255u8),
+            scale_curve: zonda.doc.CaptionScaleCurve {
+                base_scale: 1.0f32,
+                peak_scale: 1.32f32,
+                settle_scale: 1.14f32,
+                peak_at: 0.28f32,
+                easing: .SpringPop,
+            },
+            background_pill: .Some(zonda.doc.CaptionPillStyle {
+                scope: .ActiveWord,
+                color: zonda.doc.ColorRgba.from_u8(30u8, 27u8, 75u8, 224u8),
+                padding_x: 10.0f32,
+                padding_y: 5.0f32,
+                corner_radius: 10.0f32,
+            }),
+            outline: .Some(zonda.doc.CaptionOutlineStyle {
+                color: zonda.doc.ColorRgba.from_u8(9u8, 13u8, 22u8, 255u8),
+                width_px: 3.0f32,
+            }),
+            shadow: .Some(zonda.doc.CaptionShadowStyle {
+                color: zonda.doc.ColorRgba.from_u8(0u8, 0u8, 0u8, 204u8),
+                offset_x: 0.0f32,
+                offset_y: 3.0f32,
+                blur_px: 3.0f32,
+            }),
+        },
+    }
+}
+
+priv struct WordSpec { word: str, start_ms: i64, end_ms: i64 }
+
+priv fn build_caption_project(
+    project_dir: str,
+    language: str,
+    bg: [u8; 4],
+    words: [WordSpec],
+    style: zonda.doc.CaptionStyle,
+) -> zonda.doc.Project needs { std.sys.Fs } fails { zonda.doc.DocError, zonda.time.TimeError } {
+    let _ = try std.sys.Fs.make_dir_all(project_dir)
+    let project = zonda.doc.Project.new("Animated Caption Golden", "2026-12-15T14:00:00Z")?
+
+    let tx_words: Vec<zonda.doc.TranscriptWord> = []
+    let i: u32 = 0u32
+    for ws in words {
+        tx_words.push(zonda.doc.TranscriptWord {
+            index: i,
+            text: ws.word.clone(),
+            start: cap_ms(ws.start_ms)?,
+            end: cap_ms(ws.end_ms)?,
+            confidence_bps: .Some(9900u16),
+        })
+        i += 1u32
+    }
+    let tx_doc = zonda.doc.TranscriptDocument {
+        schema_version: 1u32,
+        id: "tx-cap",
+        source_media_id: .None,
+        language: language.clone(),
+        words: move tx_words,
+    }
+    let asset = zonda.doc.save_transcript_asset(project_dir, tx_doc, .None)?
+    let asset_id = asset.id.clone()
+    project.transcripts.insert(asset_id.clone(), move asset)
+
+    let clips: Vec<zonda.doc.Clip> = []
+    let rate_one = zonda.time.Rational.new(1, 1)?
+    for w in tx_doc.words {
+        let dur = zonda.time.Ticks.new(w.end.as_i64() - w.start.as_i64())
+        clips.push(zonda.doc.Clip {
+            id: "cap-${w.index}",
+            name: w.text.clone(),
+            media_id: asset_id.clone(),
+            timeline_in: w.start,
+            duration: dur,
+            source_in: w.start,
+            playback_rate: rate_one,
+            opacity: 1.0f32,
+            transform: zonda.doc.Transform2D { x: 200.0f32, y: 80.0f32, scale_x: 1.0f32, scale_y: 1.0f32, rotation_deg: 0.0f32 },
+        })
+    }
+
+    let fps_30 = zonda.time.FrameRate.new(30, 1)?
+    project.compositions.insert("comp-cap", zonda.doc.Composition {
+        id: "comp-cap",
+        name: "Animated Captions",
+        body: .Timed {
+            timeline: zonda.doc.Timeline {
+                width: 400u32,
+                height: 160u32,
+                background: zonda.doc.ColorRgba.from_u8(bg[0], bg[1], bg[2], bg[3]),
+                frame_rate: fps_30,
+                duration: cap_ms(3000)?,
+                tracks: [zonda.doc.Track {
+                    id: "track-captions",
+                    name: "Captions",
+                    kind: .Caption,
+                    visible: true,
+                    clips: move clips,
+                }],
+            },
+        },
+    })
+
+    let comp_tracks: Map<str, zonda.doc.CaptionTrackStyle> = Map.new()
+    comp_tracks.insert("track-captions", zonda.doc.CaptionTrackStyle {
+        track_style: .Some(zonda.doc.AppliedCaptionStyleRef {
+            preset_id: .None,
+            plugin_id: .None,
+            style: style.clone(),
+        }),
+        clip_styles: Map.new(),
+    })
+    let tracks: Map<str, Map<str, zonda.doc.CaptionTrackStyle>> = Map.new()
+    tracks.insert("comp-cap", move comp_tracks)
+    zonda.doc.write_caption_styles_ext(mut project, zonda.doc.AppliedCaptionStylesExt {
+        schema_version: zonda.doc.CAPTION_STYLE_EXT_SCHEMA_VERSION,
+        tracks: move tracks,
+    })?
+
+    let _ = zonda.doc.save_project_dir(project_dir, project)?
+    project
+}
+
+priv fn verify_caption_golden(rendered: RgbaImageBuffer, bg: [u8; 4], golden_name: str) needs { std.sys.Fs } fails { RenderError, std.sys.IoError } {
+    let path = "tests/snapshots/${golden_name}"
+    let golden_bytes = std.sys.Fs.read(path)?
+    let golden = decode_image_bytes_bounded(golden_bytes.view_of())?
+    assert rendered.width == golden.width && rendered.height == golden.height
+    let ab_opt = non_bg_bbox(rendered, bg)
+    let gb_opt = non_bg_bbox(golden, bg)
+    assert ab_opt.is_some() && gb_opt.is_some()
+    if ab_opt is .Some(ab) && gb_opt is .Some(gb) {
+        assert abs_i64(ab[0] - gb[0]) <= 3i64
+        assert abs_i64(ab[1] - gb[1]) <= 3i64
+        assert abs_i64(ab[2] - gb[2]) <= 3i64
+        assert abs_i64(ab[3] - gb[3]) <= 3i64
+    }
+    assert mean_abs_channel_delta(rendered, golden) < 12.0
+}
+
+test "acceptance_animated_captions: en_and_es_animated_captions_render_distinct_word_frames_and_match_goldens" {
+    provide { Wgpu, Memory, WgpuCallbacks, text.HarfBuzz, text.Memory, text.Pens, text.BundledFiles, std.Unsafe, std.sys.FsSys, std.sys.SystemFs, std.sys.SystemEnv, std.sys.SystemStdio } {
+        let td = std.r#test.TempDir.with_prefix("r5_captions")?
+        defer std.r#test.TempDir.close_quiet(move td)
+        let gpu = OffscreenGpu.new()?
+        let renderer = SceneRenderer.new()
+
+        // 1. English (`en`) word-highlight at two distinct word timestamps (word 0 vs word 2).
+        let en_bg: [u8; 4] = [18u8, 24u8, 38u8, 255u8]
+        let en_dir = std.path.join(td.path(), "cap-en-highlight")
+        let en_words: [WordSpec; 4] = [
+            WordSpec { word: "Zonda", start_ms: 0, end_ms: 500 },
+            WordSpec { word: "makes", start_ms: 500, end_ms: 1000 },
+            WordSpec { word: "captions", start_ms: 1000, end_ms: 1500 },
+            WordSpec { word: "shine!", start_ms: 1500, end_ms: 2000 },
+        ]
+        let en_project = build_caption_project(en_dir, "en", en_bg, en_words, caption_style_for_mode(.WordHighlight))?
+
+        let en_f1 = EvaluatedFrame.from_doc(zonda.doc.eval(en_project, "comp-cap", cap_ms(150)?)?)
+        let en_f2 = EvaluatedFrame.from_doc(zonda.doc.eval(en_project, "comp-cap", cap_ms(1200)?)?)
+
+        let .Caption(en_cap1) = en_f1.layers[0] else { assert false; return }
+        let en_metrics = renderer.shape_caption_layer(en_cap1)?
+        assert en_metrics.language == "en"
+        assert en_metrics.glyph_count >= 18u64
+        assert en_cap1.active_word_index == .Some(0u64)
+
+        let en_out1 = std.path.join(std.path.join(en_dir, "exports"), "en-t1.png")
+        let en_img1 = export_frame_png_test(mut gpu, mut renderer, en_dir, en_f1, en_out1)?
+        let en_dec1 = decode_image_bytes_bounded(std.sys.Fs.read(en_out1)?.view_of())?
+        assert en_dec1 == en_img1
+        assert count_non_bg_pixels(en_img1, en_bg) > 300u64
+
+        // Exact same-process, same-format pixel equality on repeat render.
+        let en_out1_rep = std.path.join(std.path.join(en_dir, "exports"), "en-t1-repeat.png")
+        let en_img1_rep = export_frame_png_test(mut gpu, mut renderer, en_dir, en_f1, en_out1_rep)?
+        assert en_img1.pixels == en_img1_rep.pixels
+
+        let en_out2 = std.path.join(std.path.join(en_dir, "exports"), "en-t2.png")
+        let en_img2 = export_frame_png_test(mut gpu, mut renderer, en_dir, en_f2, en_out2)?
+        assert count_non_bg_pixels(en_img2, en_bg) > 300u64
+        assert count_diff_pixels(en_img1, en_img2) > 400u64
+
+        verify_caption_golden(en_img1, en_bg, "p7_caption_en_t1_golden.png")?
+        verify_caption_golden(en_img2, en_bg, "p7_caption_en_t2_golden.png")?
+
+        // 2. Spanish (`es` including `áéíóúñ¿¡`) pop animation at two distinct word timestamps.
+        let es_bg: [u8; 4] = [26u8, 18u8, 36u8, 255u8]
+        let es_dir = std.path.join(td.path(), "cap-es-pop")
+        let es_words: [WordSpec; 4] = [
+            WordSpec { word: "¡Diseño", start_ms: 0, end_ms: 500 },
+            WordSpec { word: "rápido", start_ms: 500, end_ms: 1000 },
+            WordSpec { word: "áéíóúñ¿¡", start_ms: 1000, end_ms: 1500 },
+            WordSpec { word: "español!", start_ms: 1500, end_ms: 2000 },
+        ]
+        let es_project = build_caption_project(es_dir, "es", es_bg, es_words, caption_style_for_mode(.Pop))?
+        let es_f1 = EvaluatedFrame.from_doc(zonda.doc.eval(es_project, "comp-cap", cap_ms(140)?)?)
+        let es_f2 = EvaluatedFrame.from_doc(zonda.doc.eval(es_project, "comp-cap", cap_ms(1140)?)?)
+
+        let .Caption(es_cap2) = es_f2.layers[0] else { assert false; return }
+        let es_metrics = renderer.shape_caption_layer(es_cap2)?
+        assert es_metrics.language == "es"
+        assert es_metrics.glyph_count >= 20u64
+        assert es_cap2.active_word_index == .Some(2u64)
+
+        let es_out1 = std.path.join(std.path.join(es_dir, "exports"), "es-t1.png")
+        let es_img1 = export_frame_png_test(mut gpu, mut renderer, es_dir, es_f1, es_out1)?
+        let es_out2 = std.path.join(std.path.join(es_dir, "exports"), "es-t2.png")
+        let es_img2 = export_frame_png_test(mut gpu, mut renderer, es_dir, es_f2, es_out2)?
+
+        let es_out2_rep = std.path.join(std.path.join(es_dir, "exports"), "es-t2-repeat.png")
+        let es_img2_rep = export_frame_png_test(mut gpu, mut renderer, es_dir, es_f2, es_out2_rep)?
+        assert es_img2.pixels == es_img2_rep.pixels
+        assert count_diff_pixels(es_img1, es_img2) > 400u64
+
+        // Prove Spanish diacritics & inverted punctuation rasterize distinct pixels from ASCII.
+        let ascii_dir = std.path.join(td.path(), "cap-es-ascii")
+        let ascii_words: [WordSpec; 4] = [
+            WordSpec { word: "!Diseno", start_ms: 0, end_ms: 500 },
+            WordSpec { word: "rapido", start_ms: 500, end_ms: 1000 },
+            WordSpec { word: "aeioun?!", start_ms: 1000, end_ms: 1500 },
+            WordSpec { word: "espanol!", start_ms: 1500, end_ms: 2000 },
+        ]
+        let ascii_project = build_caption_project(ascii_dir, "es", es_bg, ascii_words, caption_style_for_mode(.Pop))?
+        let ascii_f2 = EvaluatedFrame.from_doc(zonda.doc.eval(ascii_project, "comp-cap", cap_ms(1140)?)?)
+        let ascii_img2 = gpu.render_frame_rgba(mut renderer, ascii_dir, ascii_f2)?
+        assert es_img2.pixels != ascii_img2.pixels
+
+        verify_caption_golden(es_img1, es_bg, "p7_caption_es_t1_golden.png")?
+        verify_caption_golden(es_img2, es_bg, "p7_caption_es_t2_golden.png")?
+
+        // 3. Karaoke progressive sweep: 20% vs 80% of same active word AND different active word.
+        let kar_dir = std.path.join(td.path(), "cap-karaoke")
+        let kar_words: [WordSpec; 4] = [
+            WordSpec { word: "Sing", start_ms: 0, end_ms: 600 },
+            WordSpec { word: "every", start_ms: 600, end_ms: 1200 },
+            WordSpec { word: "word", start_ms: 1200, end_ms: 1800 },
+            WordSpec { word: "live!", start_ms: 1800, end_ms: 2400 },
+        ]
+        let kar_project = build_caption_project(kar_dir, "en", en_bg, kar_words, caption_style_for_mode(.Karaoke))?
+        let kar_early = EvaluatedFrame.from_doc(zonda.doc.eval(kar_project, "comp-cap", cap_ms(720)?)?)
+        let kar_late = EvaluatedFrame.from_doc(zonda.doc.eval(kar_project, "comp-cap", cap_ms(1080)?)?)
+        let kar_w2 = EvaluatedFrame.from_doc(zonda.doc.eval(kar_project, "comp-cap", cap_ms(1500)?)?)
+
+        let img_kar_early = gpu.render_frame_rgba(mut renderer, kar_dir, kar_early)?
+        let img_kar_late = gpu.render_frame_rgba(mut renderer, kar_dir, kar_late)?
+        let img_kar_w2 = gpu.render_frame_rgba(mut renderer, kar_dir, kar_w2)?
+        assert count_diff_pixels(img_kar_early, img_kar_late) > 50u64
+        assert count_diff_pixels(img_kar_early, img_kar_w2) > 100u64
+
+        // 4. Cross-format parity (`Rgba16Float` isolated non-zero origin vs `Bgra8Unorm`).
+        let f16_isolated = gpu.render_frame_offscreen(
+            mut renderer, es_dir, es_f2,
+            ViewportDrawParams {
+                rect: [24.0f32, 12.0f32, 400.0f32, 160.0f32],
+                origin: [24.0f32, 12.0f32],
+                size: [400u32, 160u32],
+                scissor: [0u32, 0u32, 400u32, 160u32],
+                format: FORMAT_RGBA16_FLOAT,
+                srgb_blend: true,
+                opacity: 1.0f32,
+            },
+        )?
+        let parity = compare_rgba_images(es_img2, f16_isolated)?
+        assert parity.max_channel_delta <= 2u8 || parity.psnr_db >= 45.0
+
+        renderer.close_text_engine()
+        renderer.release_gpu()
+        gpu.close()
+    }
+}
+
+test "acceptance_animated_captions: adversarial_renderer_rejects_malformed_caption_layers" {
+    provide { Wgpu, Memory, WgpuCallbacks, text.HarfBuzz, text.Memory, text.Pens, text.BundledFiles, std.Unsafe, std.sys.FsSys, std.sys.SystemFs, std.sys.SystemEnv, std.sys.SystemStdio } {
+        let gpu = OffscreenGpu.new()?
+        let renderer = SceneRenderer.new()
+        let _ = renderer.ensure_device(gpu.device_key(), gpu.device())
+        let td = std.r#test.TempDir.with_prefix("r5_adv_cap")?
+        defer std.r#test.TempDir.close_quiet(move td)
+
+        let spanish = "¡Diseño"
+        let bad_utf8_cap = EvaluatedCaptionLayer {
+            track_id: "track-bad",
+            active_clip_id: .Some("cap-0"),
+            active_word_index: .Some(0u64),
+            full_text: spanish.clone(),
+            language: "es",
+            mode: .Pop,
+            font_family: "Liberation Sans",
+            font_size: 24.0f32,
+            alignment: .Center,
+            max_width: .Some(280.0f32),
+            base_color: zonda.doc.ColorRgba.from_u8(255u8, 255u8, 255u8, 255u8),
+            active_color: zonda.doc.ColorRgba.from_u8(250u8, 204u8, 21u8, 255u8),
+            spoken_color: zonda.doc.ColorRgba.from_u8(255u8, 255u8, 255u8, 255u8),
+            background_pill: .None,
+            outline: .None,
+            shadow: .None,
+            words: [zonda.doc.EvaluatedCaptionWord {
+                clip_id: "cap-0",
+                word_index: 0u64,
+                text: spanish,
+                byte_start: 1u64, // inside 2-byte '¡'
+                byte_end: 3u64,
+                state: .Active,
+                timeline_in: zonda.time.ZERO,
+                duration: cap_ms(400)?,
+                elapsed_ticks: cap_ms(100)?,
+                progress_bps: 2500u16,
+                progress: 0.25f32,
+                scale: 1.2f32,
+                color: zonda.doc.ColorRgba.from_u8(250u8, 204u8, 21u8, 255u8),
+                font_weight: 700u16,
+            }],
+            transform: Transform2D { x: 160.0f32, y: 60.0f32, scale_x: 1.0f32, scale_y: 1.0f32, rotation_deg: 0.0f32 },
+            opacity: 1.0f32,
+        }
+        let bad_utf8_frame = EvaluatedFrame {
+            time: cap_ms(100)?.as_i64(),
+            composition_id: "adv-cap",
+            page_id: .None,
+            canvas_width: 320u32,
+            canvas_height: 120u32,
+            output_width: 320u32,
+            output_height: 120u32,
+            background: ColorRgba.from_u8(0u8, 0u8, 0u8, 255u8),
+            layers: [EvaluatedLayer.Caption(clone_caption_layer(bad_utf8_cap))],
+        }
+        let r1 = try renderer.prepare_frame_images_from_project(gpu.queue(), td.path(), bad_utf8_frame)
+        assert r1 is .Err(RenderError.InvalidTextLayer { .. })
+
+        // 2. Non-finite (NaN) scale fails cleanly.
+        let bad_scale_cap = clone_caption_layer(bad_utf8_cap)
+        bad_scale_cap.words[0].byte_start = 0u64
+        bad_scale_cap.words[0].byte_end = bad_scale_cap.full_text.len()
+        bad_scale_cap.words[0].scale = 0.0f32 / 0.0f32
+        let bad_scale_frame = EvaluatedFrame {
+            time: cap_ms(100)?.as_i64(),
+            composition_id: "adv-cap",
+            page_id: .None,
+            canvas_width: 320u32,
+            canvas_height: 120u32,
+            output_width: 320u32,
+            output_height: 120u32,
+            background: ColorRgba.from_u8(0u8, 0u8, 0u8, 255u8),
+            layers: [EvaluatedLayer.Caption(move bad_scale_cap)],
+        }
+        let r2 = try renderer.prepare_frame_images_from_project(gpu.queue(), td.path(), bad_scale_frame)
+        assert r2 is .Err(RenderError.InvalidTextLayer { .. })
+
+        renderer.close_text_engine()
+        renderer.release_gpu()
+        gpu.close()
+    }
+}
+
+test "caption unit: a_caption_too_large_to_draw_can_still_be_measured_with_its_pill" {
+    provide { text.HarfBuzz, text.Memory, text.Pens, text.BundledFiles, std.Unsafe } {
+        let caption = zonda.doc.EvaluatedCaptionLayer {
+            track_id: "track-cap",
+            active_clip_id: .None,
+            active_word_index: .None,
+            full_text: "W".repeat(190u64),
+            language: "en",
+            mode: .Pop,
+            font_family: "Liberation Sans",
+            font_size: 1024.0f32,
+            alignment: .Center,
+            max_width: .None,
+            base_color: zonda.doc.ColorRgba.from_u8(255u8, 255u8, 255u8, 255u8),
+            active_color: zonda.doc.ColorRgba.from_u8(255u8, 220u8, 0u8, 255u8),
+            spoken_color: zonda.doc.ColorRgba.from_u8(255u8, 240u8, 120u8, 255u8),
+            background_pill: .Some(zonda.doc.CaptionPillStyle {
+                color: zonda.doc.ColorRgba.from_u8(0u8, 0u8, 0u8, 255u8),
+                corner_radius: 0.0f32,
+                padding_x: 40.0f32,
+                padding_y: 20.0f32,
+                scope: .Phrase,
+            }),
+            outline: .None,
+            shadow: .None,
+            words: [],
+            transform: zonda.doc.Transform2D.identity(),
+            opacity: 1.0f32,
+        }
+        let engine = text.TextEngine.new()
+        let drawn = try rasterize_caption_layer_with_engine(mut engine, caption, text.MAX_TEXT_TEXTURE_DIMENSION)
+        assert drawn.is_err()
+
+        let measured = measure_caption_with_engine(mut engine, caption)?
+        let w = std.f32.ceil(measured.size[0])
+        let h = std.f32.ceil(measured.size[1])
+        assert w > text.MAX_TEXT_TEXTURE_DIMENSION.to_f32()
+        assert measured.visual_bounds == [-40.0f32, -20.0f32, w + 40.0f32, h + 20.0f32]
+        engine.close()
+    }
+}
+
+priv fn make_scale_test_caption(active_scale: f32, active_weight: u16) -> zonda.doc.EvaluatedCaptionLayer {
+    zonda.doc.EvaluatedCaptionLayer {
+        track_id: "track-cap",
+        active_clip_id: .Some("clip-cap"),
+        active_word_index: .Some(1u64),
+        full_text: "Go BIGWORD",
+        language: "en",
+        mode: .Pop,
+        font_family: "Liberation Sans",
+        font_size: 32.0f32,
+        alignment: .Center,
+        max_width: .Some(180.0f32),
+        base_color: zonda.doc.ColorRgba.from_u8(255u8, 255u8, 255u8, 255u8),
+        active_color: zonda.doc.ColorRgba.from_u8(255u8, 220u8, 0u8, 255u8),
+        spoken_color: zonda.doc.ColorRgba.from_u8(255u8, 240u8, 120u8, 255u8),
+        background_pill: .None,
+        outline: .None,
+        shadow: .None,
+        words: [
+            zonda.doc.EvaluatedCaptionWord {
+                clip_id: "w-0",
+                word_index: 0u64,
+                text: "Go",
+                byte_start: 0u64,
+                byte_end: 2u64,
+                state: .Spoken,
+                timeline_in: zonda.time.ZERO,
+                duration: zonda.time.Ticks.new(100),
+                elapsed_ticks: zonda.time.Ticks.new(100),
+                progress_bps: 10000u16,
+                progress: 1.0f32,
+                scale: 1.0f32,
+                color: zonda.doc.ColorRgba.from_u8(255u8, 240u8, 120u8, 255u8),
+                font_weight: 400u16,
+            },
+            zonda.doc.EvaluatedCaptionWord {
+                clip_id: "w-1",
+                word_index: 1u64,
+                text: "BIGWORD",
+                byte_start: 3u64,
+                byte_end: 10u64,
+                state: .Active,
+                timeline_in: zonda.time.Ticks.new(100),
+                duration: zonda.time.Ticks.new(100),
+                elapsed_ticks: zonda.time.Ticks.new(50),
+                progress_bps: 5000u16,
+                progress: 0.5f32,
+                scale: active_scale,
+                color: zonda.doc.ColorRgba.from_u8(255u8, 220u8, 0u8, 255u8),
+                font_weight: active_weight,
+            },
+        ],
+        transform: zonda.doc.Transform2D { x: 540.0f32, y: 960.0f32, scale_x: 1.0f32, scale_y: 1.0f32, rotation_deg: 0.0f32 },
+        opacity: 1.0f32,
+    }
+}
+
+test "caption unit: measure_caption_respects_per_word_scale_and_weight_with_raster_parity" {
+    provide { text.HarfBuzz, text.Memory, text.Pens, text.BundledFiles, std.Unsafe } {
+        let base = make_scale_test_caption(1.0f32, 400u16)
+        let popped = make_scale_test_caption(2.0f32, 900u16)
+        let fc = text.FontCache.new()
+        let base_bounds = measure_caption(base, text.ProjectFonts.none(), fc)?.size
+        let popped_bounds = measure_caption(popped, text.ProjectFonts.none(), fc)?.size
+        assert popped_bounds[0] > base_bounds[0] && popped_bounds[1] > base_bounds[1]
+
+        let engine = text.TextEngine.new()
+        let .Some(rast) = rasterize_caption_layer_with_engine(mut engine, popped, 2048u32)? else { assert false; return }
+        assert popped_bounds[0] == rast.layout_width
+        assert popped_bounds[1] == rast.layout_height
+        engine.close()
+    }
+}
+
+test "caption unit: explicit_line_break_amplification_rejected_before_shaping" {
+    provide { text.HarfBuzz, text.Memory, text.Pens, text.BundledFiles, std.Unsafe } {
+        let payloads: Vec<str> = [
+            "a\n".repeat(32768u64),
+            "a\r".repeat(3000u64),
+            "a\u{2028}".repeat(3000u64),
+            "a\u{2029}".repeat(3000u64),
+            "a\r\n".repeat(text.MAX_TEXT_LINES),
+        ]
+        let fc = text.FontCache.new()
+        for payload in payloads {
+            let cap = zonda.doc.EvaluatedCaptionLayer {
+                track_id: "track-cap",
+                active_clip_id: .Some("clip-cap"),
+                active_word_index: .None,
+                full_text: payload.clone(),
+                language: "en",
+                mode: .Pop,
+                font_family: "Liberation Sans",
+                font_size: 32.0f32,
+                alignment: .Center,
+                max_width: .Some(400.0f32),
+                base_color: zonda.doc.ColorRgba.from_u8(255u8, 255u8, 255u8, 255u8),
+                active_color: zonda.doc.ColorRgba.from_u8(255u8, 220u8, 0u8, 255u8),
+                spoken_color: zonda.doc.ColorRgba.from_u8(255u8, 240u8, 120u8, 255u8),
+                background_pill: .None,
+                outline: .None,
+                shadow: .None,
+                words: [],
+                transform: zonda.doc.Transform2D.identity(),
+                opacity: 1.0f32,
+            }
+            assert (try validate_caption_layer(cap)) is .Err(RenderError.TextLayoutExceededLimits { .. })
+            assert (try measure_caption(cap, text.ProjectFonts.none(), fc)) is .Err(RenderError.TextLayoutExceededLimits { .. })
+        }
+
+        // Exact MAX_TEXT_LINES via CRLF must pass validation.
+        let at_limit = "${"a\r\n".repeat(text.MAX_TEXT_LINES - 1u64)}a"
+        let ok_cap = zonda.doc.EvaluatedCaptionLayer {
+            track_id: "track-cap",
+            active_clip_id: .None,
+            active_word_index: .None,
+            full_text: at_limit,
+            language: "en",
+            mode: .Pop,
+            font_family: "Liberation Sans",
+            font_size: 32.0f32,
+            alignment: .Center,
+            max_width: .Some(400.0f32),
+            base_color: zonda.doc.ColorRgba.from_u8(255u8, 255u8, 255u8, 255u8),
+            active_color: zonda.doc.ColorRgba.from_u8(255u8, 220u8, 0u8, 255u8),
+            spoken_color: zonda.doc.ColorRgba.from_u8(255u8, 240u8, 120u8, 255u8),
+            background_pill: .None,
+            outline: .None,
+            shadow: .None,
+            words: [],
+            transform: zonda.doc.Transform2D.identity(),
+            opacity: 1.0f32,
+        }
+        assert (try validate_caption_layer(ok_cap)).is_ok()
+    }
+}

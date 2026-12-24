@@ -1,0 +1,730 @@
+#!/bin/bash
+# Tests tools/vendor-blood and tools/heavy against data-loss, race, and stale-cache cases.
+# Needs no network. Pass alternate paths as $1 (vendor-blood) and optional $2 (heavy) to test another copy.
+set -euo pipefail
+
+TOOL=$(readlink -f "${1:-$(dirname "$0")/vendor-blood}")
+if [ -n "${2:-}" ]; then
+    HEAVY=$(readlink -f "$2")
+elif [ -x "$(dirname "$TOOL")/heavy" ]; then
+    HEAVY=$(readlink -f "$(dirname "$TOOL")/heavy")
+else
+    HEAVY=$(readlink -f "$(dirname "$0")/heavy")
+fi
+
+TMP=$(mktemp -d "${TMPDIR:-/tmp}/zonda-test-tools.XXXXXX")
+PIDS=()
+cleanup() {
+    local p
+    for p in "${PIDS[@]:-}"; do
+        [ -n "$p" ] && kill "$p" 2>/dev/null || true
+    done
+    rm -rf "$TMP"
+}
+trap cleanup EXIT
+
+PASS=0
+FAIL=0
+pass() { echo "PASS: $1"; PASS=$((PASS + 1)); }
+fail() { echo "FAIL: $1${2:+ ($2)}"; FAIL=$((FAIL + 1)); }
+
+git_commit() {
+    git -C "$1" add -A
+    git -C "$1" -c rerere.enabled=false -c user.name=test -c user.email=test@localhost commit -qm "$2"
+}
+
+wait_file() {
+    local f=$1 i
+    for i in $(seq 1 100); do
+        [ -s "$f" ] && return 0
+        sleep 0.02
+    done
+    return 1
+}
+
+# Build a tiny local upstream repo matching the layout vendor-blood archives.
+UP=$TMP/upstream
+git init -qb main "$UP"
+mkdir -p "$UP"/pkg/abi/export_tests "$UP"/pkg/verify \
+    "$UP"/pkg/ui/{linux,android,desktop,examples,inbox,terminal,web}
+printf 'MIT\n' > "$UP/LICENSE"
+printf 'Notices\n' > "$UP/THIRD-PARTY-NOTICES.md"
+printf 'Unicode\n' > "$UP/UNICODE-LICENSE.txt"
+printf 'Package { name: "abi" }\n' > "$UP/pkg/abi/package.blood"
+printf 'const V = 1\n' > "$UP/pkg/abi/abi.blood"
+printf 'ignored\n' > "$UP/pkg/abi/export_tests/x"
+printf 'Package { name: "verify" }\n' > "$UP/pkg/verify/package.blood"
+printf 'Package { name: "ui" }\n' > "$UP/pkg/ui/package.blood"
+printf 'line1\norig\n' > "$UP/pkg/ui/linux/host.c"
+printf 'l1\nl2\nl3\nl4\nl5\nl6\nl7\nl8\nl9\nl10\n' > "$UP/pkg/ui/linux/multi.c"
+printf 'l1\nl2\nl3\nl4\nl5\nl6\nl7\nl8\nl9\nl10\nl11\nl12\n' > "$UP/pkg/ui/linux/hunks.c"
+printf 'echo hi\n' > "$UP/pkg/verify/tool.sh"
+printf 'up\0stream' > "$UP/pkg/verify/blob.bin"
+printf 'gone\n' > "$UP/pkg/verify/gone.blood"
+printf 'ignored\n' > "$UP/pkg/ui/android_vk_tests.blood"
+for d in android desktop examples inbox terminal web; do printf 'x\n' > "$UP/pkg/ui/$d/x"; done
+git_commit "$UP" "upstream C1"
+C1=$(git -C "$UP" rev-parse HEAD)
+
+# C2 conflicts with our patch to pkg/ui/linux/host.c by adding a line right after ours (on branch conflict),
+# also modifies pkg/abi/abi.blood, adds pkg/abi/added.blood, and adds a 24 KB file for ulimit -f tests.
+git -C "$UP" checkout -qb conflict
+printf 'line1\norig\nupstream_new_version\n' > "$UP/pkg/ui/linux/host.c"
+printf 'const V = 2\n' > "$UP/pkg/abi/abi.blood"
+printf 'added_in_c2\n' > "$UP/pkg/abi/added.blood"
+dd if=/dev/zero bs=1024 count=24 2>/dev/null | tr '\0' 'A' > "$UP/pkg/abi/big.blood"
+git_commit "$UP" "upstream C2 (conflicts with ours)"
+C2=$(git -C "$UP" rev-parse HEAD)
+
+# C3 changes only pkg/abi/abi.blood (clean merge with ours, on branch clean).
+git -C "$UP" checkout -qb clean "$C1"
+printf 'const V = 3\n' > "$UP/pkg/abi/abi.blood"
+git_commit "$UP" "upstream C3 (clean)"
+C3=$(git -C "$UP" rev-parse HEAD)
+
+# C5: upstream adopts our exact change in host.c AND our hunk in multi.c plus another edit in multi.c.
+git -C "$UP" checkout -qb adopted "$C1"
+printf 'line1\nour_linux_patch\n' > "$UP/pkg/ui/linux/host.c"
+printf 'our_l1\nl2\nl3\nl4\nl5\nl6\nl7\nl8\nl9\nupstream_l10\n' > "$UP/pkg/ui/linux/multi.c"
+git_commit "$UP" "upstream C5 (adopted our changes)"
+C5=$(git -C "$UP" rev-parse HEAD)
+
+# C6 conflicts with our first hunk in hunks.c and also changes a line in the middle of the file.
+git -C "$UP" checkout -qb hunks "$C1"
+printf 'l1\nl2\nup_a\nl3\nl4\nl5\nup_6\nl7\nl8\nl9\nl10\nl11\nl12\n' > "$UP/pkg/ui/linux/hunks.c"
+git_commit "$UP" "upstream C6 (two hunks, one conflicting)"
+C6=$(git -C "$UP" rev-parse HEAD)
+
+# Leave main at C1 for now; case 3 advances it later.
+git -C "$UP" checkout -q main
+
+# Helper: create a fresh mock Zonda repo pinned at C1 with our patch ("ours"): one line each in
+# host.c and multi.c, two hunks in hunks.c, a mode change, a changed binary and a deleted file.
+make_repo() {
+    local r=$1
+    mkdir -p "$r/tools" "$r/vendor/blood"
+    git init -qb main "$r"
+    cp "$TOOL" "$r/tools/vendor-blood"
+    chmod +x "$r/tools/vendor-blood"
+    printf '.blood/\n/vendor/blood/pkg/ui/linux/third_party/lib/\n' > "$r/.gitignore"
+    git -C "$UP" archive "$C1" LICENSE THIRD-PARTY-NOTICES.md UNICODE-LICENSE.txt pkg/abi pkg/verify pkg/ui \
+        | tar -x -C "$r/vendor/blood"
+    rm -rf "$r/vendor/blood/pkg/abi/export_tests" \
+        "$r/vendor/blood/pkg/ui"/{android,desktop,examples,inbox,terminal,web} \
+        "$r/vendor/blood/pkg/ui/android_vk_tests.blood"
+    printf '%s\n' '/// The vendored packages alone, for running their own tests from this folder.' \
+        'Workspace { members: ["pkg/**"] }' > "$r/vendor/blood/workspace.blood"
+    printf 'line1\nour_linux_patch\n' > "$r/vendor/blood/pkg/ui/linux/host.c"
+    printf 'our_l1\nl2\nl3\nl4\nl5\nl6\nl7\nl8\nl9\nl10\n' > "$r/vendor/blood/pkg/ui/linux/multi.c"
+    printf 'l1\nours_a\nl3\nl4\nl5\nl6\nl7\nl8\nl9\nl10\n++ ours_b\nl12\n' > "$r/vendor/blood/pkg/ui/linux/hunks.c"
+    chmod +x "$r/vendor/blood/pkg/verify/tool.sh"
+    printf 'ou\0rs' > "$r/vendor/blood/pkg/verify/blob.bin"
+    rm "$r/vendor/blood/pkg/verify/gone.blood"
+    printf '%s\n' "$C1" > "$r/vendor/blood.commit"
+    git_commit "$r" "initial vendored C1 with our patch"
+}
+
+seed_ignored() {
+    local r=$1
+    mkdir -p "$r/vendor/blood/.blood" "$r/vendor/blood/pkg/ui/linux/third_party/lib"
+    printf 'build_cache\n' > "$r/vendor/blood/.blood/state"
+    printf 'wgpu_archive\n' > "$r/vendor/blood/pkg/ui/linux/third_party/lib/libwgpu_native.a"
+}
+
+check_ignored_intact() {
+    local r=$1
+    [ -f "$r/vendor/blood/.blood/state" ] \
+        && [ "$(cat "$r/vendor/blood/.blood/state")" = "build_cache" ] \
+        && [ -f "$r/vendor/blood/pkg/ui/linux/third_party/lib/libwgpu_native.a" ] \
+        && [ "$(cat "$r/vendor/blood/pkg/ui/linux/third_party/lib/libwgpu_native.a")" = "wgpu_archive" ]
+}
+
+check_new_c2_tree() {
+    local r=$1
+    [ "$(cat "$r/vendor/blood.commit")" = "$C2" ] \
+        && grep -qx 'our_linux_patch' "$r/vendor/blood/pkg/ui/linux/host.c" \
+        && grep -qx 'upstream_new_version' "$r/vendor/blood/pkg/ui/linux/host.c" \
+        && grep -qx 'const V = 2' "$r/vendor/blood/pkg/abi/abi.blood" \
+        && [ -f "$r/vendor/blood/pkg/abi/added.blood" ] \
+        && [ "$(wc -c < "$r/vendor/blood/pkg/abi/big.blood")" -eq 24576 ] \
+        && check_ignored_intact "$r" \
+        && [ ! -d "$r/vendor/.blood-old" ] \
+        && ! compgen -G "$r/vendor/.blood-stage.*" >/dev/null
+}
+
+check_old_c1_tree() {
+    local r=$1
+    [ "$(cat "$r/vendor/blood.commit")" = "$C1" ] \
+        && grep -qx 'our_linux_patch' "$r/vendor/blood/pkg/ui/linux/host.c" \
+        && ! grep -qx 'upstream_new_version' "$r/vendor/blood/pkg/ui/linux/host.c" \
+        && grep -qx 'const V = 1' "$r/vendor/blood/pkg/abi/abi.blood" \
+        && [ ! -e "$r/vendor/blood/pkg/abi/added.blood" ] \
+        && [ ! -e "$r/vendor/blood/pkg/abi/big.blood" ] \
+        && check_ignored_intact "$r" \
+        && [ -z "$(git -C "$r" status --porcelain)" ]
+}
+
+run_vb() {
+    local repo=$1 scratch=$2; shift 2
+    ZONDA_BLOOD_UPSTREAM=$UP ZONDA_BLOOD_SCRATCH=$scratch "$repo/tools/vendor-blood" "$@"
+}
+
+find_merge_dir() {
+    local scratch=$1 out=$2
+    local m
+    m=$(printf '%s\n' "$out" | sed -n 's/.*conflicts in \([^,]*\),.*/\1/p' | head -n1)
+    if [ -n "$m" ] && [ -d "$m/.git" ]; then
+        echo "$m"
+    elif [ -d "$scratch/merge/.git" ]; then
+        echo "$scratch/merge"
+    fi
+}
+
+prepare_resolved_c2() {
+    local r=$1 s=$2 out m
+    make_repo "$r"
+    seed_ignored "$r"
+    out=$(run_vb "$r" "$s" update "$C2" 2>&1) || true
+    m=$(find_merge_dir "$s" "$out")
+    [ -n "$m" ] || return 1
+    printf 'line1\nour_linux_patch\nupstream_new_version\n' > "$m/pkg/ui/linux/host.c"
+    git -C "$m" add pkg/ui/linux/host.c
+    git -C "$m" -c rerere.enabled=false -c user.name=test -c user.email=test@localhost commit -qm "resolved"
+}
+
+# --- Case 1a: conflicted update -> diff leaves pending merge & resolution in place -> finish works ---
+R=$TMP/r1a; S=$TMP/s1a; make_repo "$R"
+out=$(run_vb "$R" "$S" update "$C2" 2>&1) && rc=0 || rc=$?
+M=$(find_merge_dir "$S" "$out")
+if [ "$rc" -eq 0 ] || [ -z "$M" ]; then
+    fail "1a: conflicted update should fail and leave merge dir" "rc=$rc M=$M"
+else
+    # Write a manual resolution (uncommitted) and verify diff leaves it and MERGE_HEAD intact.
+    printf 'line1\nour_linux_patch\nupstream_new_version\n' > "$M/pkg/ui/linux/host.c"
+    diff_out=$(run_vb "$R" "$S" diff 2>&1) || true
+    if run_vb "$R" "$S" finish >/dev/null 2>&1; then
+        fail "1a: finish before committing resolution must refuse"
+    elif ! grep -qx 'our_linux_patch' "$R/vendor/blood/pkg/ui/linux/host.c" || [ "$(cat "$R/vendor/blood.commit")" != "$C1" ]; then
+        fail "1a: vendor/blood was modified after refused finish"
+    elif ! printf '%s\n' "$diff_out" | grep -q '+our_linux_patch'; then
+        fail "1a: diff did not show our patch"
+    elif ! git -C "$M" rev-parse -q --verify MERGE_HEAD >/dev/null 2>&1 \
+        || ! grep -qx 'upstream_new_version' "$M/pkg/ui/linux/host.c" \
+        || ! grep -qx 'our_linux_patch' "$M/pkg/ui/linux/host.c"; then
+        fail "1a: diff clobbered pending merge or uncommitted resolution in $M"
+    else
+        # Commit resolution, run diff again, and verify finish still installs it cleanly.
+        git -C "$M" add pkg/ui/linux/host.c
+        git -C "$M" -c rerere.enabled=false -c user.name=test -c user.email=test@localhost commit -qm "resolved"
+        run_vb "$R" "$S" diff >/dev/null 2>&1 || true
+        if run_vb "$R" "$S" finish >/dev/null 2>&1 \
+            && [ "$(cat "$R/vendor/blood.commit")" = "$C2" ] \
+            && grep -qx 'our_linux_patch' "$R/vendor/blood/pkg/ui/linux/host.c" \
+            && grep -qx 'upstream_new_version' "$R/vendor/blood/pkg/ui/linux/host.c"; then
+            pass "1a: conflicted update -> diff preserves pending merge & resolution -> finish installs it"
+        else
+            fail "1a: diff clobbered committed resolution or finish failed"
+        fi
+    fi
+fi
+
+# --- Case 1b: conflicted update -> git merge --abort -> finish must refuse ---
+R=$TMP/r1b; S=$TMP/s1b; make_repo "$R"
+out=$(run_vb "$R" "$S" update "$C2" 2>&1) || true
+M=$(find_merge_dir "$S" "$out")
+if [ -z "$M" ]; then
+    fail "1b: could not locate merge folder"
+else
+    git -C "$M" merge --abort
+    if run_vb "$R" "$S" finish >/dev/null 2>&1; then
+        fail "1b: finish after git merge --abort must refuse" "installed without our patch: $(tr '\n' '/' < "$R/vendor/blood/pkg/ui/linux/host.c")"
+    else
+        pass "1b: finish after git merge --abort refuses"
+    fi
+fi
+
+# --- Case 1c: reset --hard ours (drops upstream commit) -> finish must refuse ---
+R=$TMP/r1c; S=$TMP/s1c; make_repo "$R"
+out=$(run_vb "$R" "$S" update "$C2" 2>&1) || true
+M=$(find_merge_dir "$S" "$out")
+if [ -z "$M" ]; then
+    fail "1c: could not locate merge folder"
+else
+    git -C "$M" reset -q --hard ours
+    if run_vb "$R" "$S" finish >/dev/null 2>&1; then
+        fail "1c: finish after reset --hard ours (missing upstream) must refuse" "installed without upstream commit: $(tr '\n' '/' < "$R/vendor/blood/pkg/ui/linux/host.c")"
+    else
+        pass "1c: finish without new upstream commit refuses"
+    fi
+fi
+
+# --- Case 1d: pending update refuses second update; abort clears it; proper resolve + finish works ---
+R=$TMP/r1d; S=$TMP/s1d; make_repo "$R"
+out=$(run_vb "$R" "$S" update "$C2" 2>&1) || true
+if run_vb "$R" "$S" update "$C3" >/dev/null 2>&1; then
+    fail "1d: update must refuse while another update is pending"
+else
+    if ! run_vb "$R" "$S" abort >/dev/null 2>&1; then
+        fail "1d: vendor-blood abort failed"
+    else
+        out=$(run_vb "$R" "$S" update "$C2" 2>&1) || true
+        M=$(find_merge_dir "$S" "$out")
+        printf 'line1\nour_linux_patch\nupstream_new_version\n' > "$M/pkg/ui/linux/host.c"
+        git -C "$M" add pkg/ui/linux/host.c
+        git -C "$M" -c rerere.enabled=false -c user.name=test -c user.email=test@localhost commit -qm "resolved"
+        if run_vb "$R" "$S" finish >/dev/null 2>&1 \
+            && [ "$(cat "$R/vendor/blood.commit")" = "$C2" ] \
+            && grep -qx 'our_linux_patch' "$R/vendor/blood/pkg/ui/linux/host.c" \
+            && grep -qx 'upstream_new_version' "$R/vendor/blood/pkg/ui/linux/host.c"; then
+            pass "1d: pending update blocks second update, abort clears it, resolved finish works"
+        else
+            fail "1d: resolved finish failed"
+        fi
+    fi
+fi
+
+# --- Case 1e: two worktrees sharing ZONDA_BLOOD_SCRATCH use separate merge folders ---
+R1=$TMP/r1e_a; R2=$TMP/r1e_b; S=$TMP/s1e; make_repo "$R1"; make_repo "$R2"
+out1=$(run_vb "$R1" "$S" update "$C2" 2>&1) || true
+M1=$(find_merge_dir "$S" "$out1")
+run_vb "$R2" "$S" update "$C3" >/dev/null 2>&1 || true
+if [ -z "$M1" ] || [ ! -d "$M1/.git" ]; then
+    fail "1e: worktree 1 merge folder missing after worktree 2 update"
+elif ! git -C "$M1" rev-parse -q --verify MERGE_HEAD >/dev/null 2>&1; then
+    fail "1e: worktree 2 clobbered worktree 1's conflicted merge folder ($M1)"
+else
+    pass "1e: separate worktrees keep isolated merge folders"
+fi
+
+# --- Case 2a: untracked file in vendor/blood is refused, named, and preserved ---
+R=$TMP/r2a; S=$TMP/s2a; make_repo "$R"
+printf 'keep me\n' > "$R/vendor/blood/pkg/ui/linux/untracked_note.c"
+out=$(run_vb "$R" "$S" update "$C3" 2>&1) && rc=0 || rc=$?
+if [ "$rc" -eq 0 ]; then
+    fail "2a: update with untracked file must refuse" "exited 0; file exists=$(test -f "$R/vendor/blood/pkg/ui/linux/untracked_note.c" && echo yes || echo no)"
+elif [ ! -f "$R/vendor/blood/pkg/ui/linux/untracked_note.c" ]; then
+    fail "2a: untracked file was deleted"
+elif ! printf '%s\n' "$out" | grep -q 'untracked_note.c'; then
+    fail "2a: error output did not name untracked_note.c" "$out"
+else
+    pass "2a: update refuses with untracked file, names it, and preserves it"
+fi
+
+# --- Case 2b: uncommitted edit to tracked file in vendor/blood is refused, named, and preserved ---
+R=$TMP/r2b; S=$TMP/s2b; make_repo "$R"
+printf 'line1\nours\nuncommitted\n' > "$R/vendor/blood/pkg/ui/linux/host.c"
+out=$(run_vb "$R" "$S" update "$C3" 2>&1) && rc=0 || rc=$?
+if [ "$rc" -eq 0 ]; then
+    fail "2b: update with uncommitted tracked edit must refuse" "exited 0"
+elif ! grep -qx 'uncommitted' "$R/vendor/blood/pkg/ui/linux/host.c"; then
+    fail "2b: uncommitted edit was overwritten"
+elif ! printf '%s\n' "$out" | grep -q 'host.c'; then
+    fail "2b: error output did not name host.c" "$out"
+else
+    pass "2b: update refuses with uncommitted tracked edit, names it, and preserves it"
+fi
+
+# --- Case 2c: gitignored files (.blood, libwgpu_native.a) do NOT block update and are preserved ---
+R=$TMP/r2c; S=$TMP/s2c; make_repo "$R"
+seed_ignored "$R"
+if run_vb "$R" "$S" update "$C3" >/dev/null 2>&1 \
+    && check_ignored_intact "$R" \
+    && [ "$(cat "$R/vendor/blood.commit")" = "$C3" ]; then
+    pass "2c: gitignored build/wgpu files do not block update and are preserved"
+else
+    fail "2c: update failed or deleted gitignored files"
+fi
+
+# --- Case 3: update BRANCH must not use a stale cached commit ---
+R=$TMP/r3; S=$TMP/s3; make_repo "$R"
+run_vb "$R" "$S" diff >/dev/null 2>&1
+git -C "$UP" checkout -q main
+printf 'const V = 4\n' > "$UP/pkg/abi/abi.blood"
+git_commit "$UP" "upstream C4 on main"
+C4=$(git -C "$UP" rev-parse HEAD)
+
+out=$(run_vb "$R" "$S" update main 2>&1) && rc=0 || rc=$?
+got=$(cat "$R/vendor/blood.commit")
+if [ "$rc" -eq 0 ] && [ "$got" = "$C4" ] && grep -qx 'const V = 4' "$R/vendor/blood/pkg/abi/abi.blood"; then
+    pass "3: update main fetched fresh commit $C4 instead of stale $C1"
+elif [ "$rc" -eq 0 ] && [ "$got" = "$C1" ]; then
+    fail "3: update main used stale cached commit $C1 instead of $C4"
+else
+    fail "3: update main failed unexpectedly (rc=$rc, commit=$got)" "$out"
+fi
+
+# --- Case 4: finish compares our patch before and after the merge, line by line ---
+GOOD=$(printf '%s\n' l1 ours_a up_a l3 l4 l5 up_6 l7 l8 l9 l10 '++ ours_b' l12)
+
+# Checks an update that stopped at $2 (scratch) with output $3: it must have printed exactly the entries in
+# $4 (one per line, as `path lost|extra entry`, sorted), left repo $1 alone, and install with the flag at commit $5.
+# Prints what is wrong, or nothing.
+check_refused() {
+    local r=$1 s=$2 out=$3 want=$4 commit=$5 got
+    [ "$(cat "$r/vendor/blood.commit")" = "$C1" ] || { echo "installed without a word"; return; }
+    [ -z "$(git -C "$r" status --porcelain)" ] || { echo "changed vendor/blood"; return; }
+    got=$(printf '%s\n' "$out" | awk '
+        /^  pkg\// { path = $1; next }
+        /^    (lost|extra): / { kind = $1; sub(/:$/, "", kind); print path, kind, substr($0, 12) }' | LC_ALL=C sort)
+    [ "$got" = "$want" ] || { echo "refused, but printed: ${got:-no lines} / $out"; return; }
+    run_vb "$r" "$s" finish --allow-changed-patch >/dev/null 2>&1 \
+        && [ "$(cat "$r/vendor/blood.commit")" = "$commit" ] || echo "the flag did not install it"
+}
+
+# Resolves the conflict with C6 so that hunks.c holds $2, runs `$3 MERGE_DIR` for further
+# changes, commits and finishes. The rest of the arguments are the entries finish must print; none means
+# it must install without a word about the patch.
+merge_case() {
+    local name=$1 hunks=$2 more=$3 r=$TMP/r4 s=$TMP/s4 out rc m why
+    shift 3
+    rm -rf "$r" "$s"; make_repo "$r"
+    out=$(run_vb "$r" "$s" update "$C6" 2>&1) || true
+    m=$(find_merge_dir "$s" "$out")
+    [ -n "$m" ] || { fail "$name" "no conflict: $out"; return 0; }
+    printf '%s\n' "$hunks" > "$m/pkg/ui/linux/hunks.c"
+    "$more" "$m"
+    git_commit "$m" "resolved"
+    out=$(run_vb "$r" "$s" finish 2>&1) && rc=0 || rc=$?
+    if [ $# -gt 0 ]; then
+        why=$(check_refused "$r" "$s" "$out" "$(printf '%s\n' "$@" | LC_ALL=C sort)" "$C6")
+    elif [ "$rc" -ne 0 ] || [ "$(cat "$r/vendor/blood.commit")" != "$C6" ] || printf '%s\n' "$out" | grep -q 'lost\|extra'; then
+        why="did not install silently: $out"
+    fi
+    if [ -z "${why:-}" ]; then pass "$name"; else fail "$name" "$why"; fi
+}
+H=pkg/ui/linux/hunks.c
+V=pkg/verify
+nothing() { :; }
+lose_mode() { chmod -x "$1/$V/tool.sh"; }
+lose_binary() { git -C "$1" show "new:$V/blob.bin" > "$1/$V/blob.bin"; }
+lose_deletion() { git -C "$1" show "new:$V/gone.blood" > "$1/$V/gone.blood"; }
+blob() { git -C "$UP" hash-object --stdin; }
+UP_BLOB=$(printf 'up\0stream' | blob)
+OUR_BLOB=$(printf 'ou\0rs' | blob)
+
+merge_case "4a: a complete resolution needs no flag" "$GOOD" nothing
+merge_case "4b: one of our two hunks lost" "${GOOD/++ ours_b/l11}" nothing \
+    "$H lost +++ ours_b" "$H lost -l11"
+merge_case "4c: one of upstream's hunks undone" "${GOOD/up_6/l6}" nothing \
+    "$H extra +l6" "$H extra -up_6"
+merge_case "4d: our line lost, an unrelated one added" "${GOOD/++ ours_b/unrelated}" nothing \
+    "$H lost +++ ours_b" "$H extra +unrelated"
+merge_case "4e: an unrelated extra edit" "$GOOD"$'\nl13' nothing "$H extra +l13"
+merge_case "4f: our mode change lost" "$GOOD" lose_mode \
+    "$V/tool.sh lost old mode 100644" "$V/tool.sh lost new mode 100755"
+merge_case "4g: our binary change lost" "$GOOD" lose_binary \
+    "$V/blob.bin lost binary $UP_BLOB..$OUR_BLOB"
+merge_case "4h: our deletion lost" "$GOOD" lose_deletion \
+    "$V/gone.blood lost deleted file mode 100644" "$V/gone.blood lost -gone"
+
+R=$TMP/r4i; S=$TMP/s4i; make_repo "$R"
+out=$(run_vb "$R" "$S" update "$C5" 2>&1) || true
+why=$(check_refused "$R" "$S" "$out" "$(printf '%s\n' \
+    'pkg/ui/linux/host.c lost +our_linux_patch' 'pkg/ui/linux/host.c lost -orig' \
+    'pkg/ui/linux/multi.c lost +our_l1' 'pkg/ui/linux/multi.c lost -l1')" "$C5")
+if [ -z "$why" ]; then
+    pass "4i: a change upstream adopted is listed, and the flag installs it"
+else
+    fail "4i: a change upstream adopted" "$why"
+fi
+
+R=$TMP/r4j; S=$TMP/s4j; make_repo "$R"
+before=$(run_vb "$R" "$S" diff)
+out=$(run_vb "$R" "$S" update "$C3" 2>&1) && rc=0 || rc=$?
+if [ "$rc" -eq 0 ] && [ "$(cat "$R/vendor/blood.commit")" = "$C3" ] \
+    && ! printf '%s\n' "$out" | grep -q 'lost\|extra' && [ "$(run_vb "$R" "$S" diff)" = "$before" ]; then
+    pass "4j: an update without conflicts keeps the patch and says nothing about it"
+else
+    fail "4j: an update without conflicts" "rc=$rc $out"
+fi
+
+# --- Case 5a (Fix 2): SIGTERM during rsync stops rsync immediately; rerun finish -> new, abort -> old ---
+WRAP_RSYNC=$TMP/wrap_rsync
+mkdir -p "$WRAP_RSYNC"
+REAL_RSYNC=$(command -v rsync)
+cat > "$WRAP_RSYNC/rsync" <<EOF
+#!/bin/bash
+echo "\$\$" > "\$TEST_RSYNC_PID_FILE"
+dest="\${@: -1}"
+mkdir -p "\$dest/pkg/abi"
+printf 'partial_write\n' > "\$dest/pkg/abi/abi.blood"
+echo ready > "\$TEST_RSYNC_READY_FILE"
+# Stay alive briefly so the test can SIGTERM vendor-blood while rsync is running.
+for _ in \$(seq 1 80); do
+    sleep 0.05
+    echo still_alive > "\$TEST_RSYNC_STILL_FILE"
+done
+exec "$REAL_RSYNC" "\$@"
+EOF
+chmod +x "$WRAP_RSYNC/rsync"
+
+R_FIN=$TMP/r5a_fin; S_FIN=$TMP/s5a_fin; prepare_resolved_c2 "$R_FIN" "$S_FIN"
+R_ABT=$TMP/r5a_abt; S_ABT=$TMP/s5a_abt; prepare_resolved_c2 "$R_ABT" "$S_ABT"
+run_kill_rsync_test() {
+    local r=$1 s=$2 tag=$3
+    local ready=$TMP/r5a_ready_$tag pidf=$TMP/r5a_rpid_$tag still=$TMP/r5a_still_$tag
+    rm -f "$ready" "$pidf" "$still"
+    TEST_RSYNC_READY_FILE=$ready TEST_RSYNC_PID_FILE=$pidf TEST_RSYNC_STILL_FILE=$still \
+        PATH="$WRAP_RSYNC:$PATH" ZONDA_BLOOD_UPSTREAM=$UP ZONDA_BLOOD_SCRATCH=$s \
+        "$r/tools/vendor-blood" finish >/dev/null 2>&1 &
+    local vpid=$!
+    PIDS+=("$vpid")
+    wait_file "$ready" || { kill -KILL "$vpid" 2>/dev/null || true; return 1; }
+    local rpid
+    rpid=$(cat "$pidf")
+    PIDS+=("$rpid")
+    kill -TERM "$vpid" 2>/dev/null || true
+    wait "$vpid" 2>/dev/null || true
+    sleep 0.1
+    local rsync_stopped=1
+    if kill -0 "$rpid" 2>/dev/null; then
+        rsync_stopped=0
+        kill -KILL "$rpid" 2>/dev/null || true
+        wait "$rpid" 2>/dev/null || true
+    fi
+    [ "$rsync_stopped" = 1 ]
+}
+if run_kill_rsync_test "$R_FIN" "$S_FIN" fin && run_kill_rsync_test "$R_ABT" "$S_ABT" abt; then
+    if run_vb "$R_FIN" "$S_FIN" finish >/dev/null 2>&1 && check_new_c2_tree "$R_FIN" \
+        && run_vb "$R_ABT" "$S_ABT" abort >/dev/null 2>&1 && check_old_c1_tree "$R_ABT"; then
+        pass "5a: SIGTERM during rsync stops rsync, finish recovers to new tree, abort recovers to old tree"
+    else
+        fail "5a: recovery after SIGTERM during rsync failed"
+    fi
+else
+    fail "5a: killing vendor-blood left rsync running"
+fi
+
+# --- Case 5b (Fix 2): SIGKILL right after mv V -> OLD (V missing); finish -> new, abort -> old ---
+WRAP_MV=$TMP/wrap_mv
+mkdir -p "$WRAP_MV"
+REAL_MV=$(command -v mv)
+cat > "$WRAP_MV/mv" <<EOF
+#!/bin/bash
+"$REAL_MV" "\$@"
+if [[ "\$1" == */vendor/blood && "\$2" == */.blood-old ]]; then
+    kill -KILL "\$PPID"
+    exit 137
+fi
+EOF
+chmod +x "$WRAP_MV/mv"
+
+R_FIN=$TMP/r5b_fin; S_FIN=$TMP/s5b_fin; prepare_resolved_c2 "$R_FIN" "$S_FIN"
+R_ABT=$TMP/r5b_abt; S_ABT=$TMP/s5b_abt; prepare_resolved_c2 "$R_ABT" "$S_ABT"
+PATH="$WRAP_MV:$PATH" run_vb "$R_FIN" "$S_FIN" finish >/dev/null 2>&1 || true
+PATH="$WRAP_MV:$PATH" run_vb "$R_ABT" "$S_ABT" finish >/dev/null 2>&1 || true
+if [ ! -e "$R_FIN/vendor/blood" ] && [ -d "$R_FIN/vendor/.blood-old" ] \
+    && [ ! -e "$R_ABT/vendor/blood" ] && [ -d "$R_ABT/vendor/.blood-old" ] \
+    && run_vb "$R_FIN" "$S_FIN" finish >/dev/null 2>&1 && check_new_c2_tree "$R_FIN" \
+    && run_vb "$R_ABT" "$S_ABT" abort >/dev/null 2>&1 && check_old_c1_tree "$R_ABT"; then
+    pass "5b: SIGKILL while vendor/blood is moved to .blood-old recovers via finish and abort"
+else
+    fail "5b: mid-swap SIGKILL (missing vendor/blood) did not happen or recovery failed"
+fi
+
+# --- Case 5c (Fix 2): SIGKILL after tree replaced, before blood.commit written; finish -> new, abort -> old ---
+WRAP_CP=$TMP/wrap_cp
+mkdir -p "$WRAP_CP"
+REAL_CP=$(command -v cp)
+cat > "$WRAP_CP/cp" <<EOF
+#!/bin/bash
+if [[ "\$1" == */target ]]; then
+    kill -KILL "\$PPID"
+    exit 137
+fi
+exec "$REAL_CP" "\$@"
+EOF
+chmod +x "$WRAP_CP/cp"
+
+R_FIN=$TMP/r5c_fin; S_FIN=$TMP/s5c_fin; prepare_resolved_c2 "$R_FIN" "$S_FIN"
+R_ABT=$TMP/r5c_abt; S_ABT=$TMP/s5c_abt; prepare_resolved_c2 "$R_ABT" "$S_ABT"
+PATH="$WRAP_CP:$PATH" run_vb "$R_FIN" "$S_FIN" finish >/dev/null 2>&1 || true
+PATH="$WRAP_CP:$PATH" run_vb "$R_ABT" "$S_ABT" finish >/dev/null 2>&1 || true
+if [ "$(cat "$R_FIN/vendor/blood.commit")" = "$C1" ] \
+    && run_vb "$R_FIN" "$S_FIN" finish >/dev/null 2>&1 && check_new_c2_tree "$R_FIN" \
+    && run_vb "$R_ABT" "$S_ABT" abort >/dev/null 2>&1 && check_old_c1_tree "$R_ABT"; then
+    pass "5c: SIGKILL before blood.commit update recovers via finish and abort"
+else
+    fail "5c: recovery after SIGKILL before blood.commit failed"
+fi
+
+# --- Case 5d (Fix 2): SIGKILL after blood.commit updated & .blood-old gone, before $W removed ---
+WRAP_RM=$TMP/wrap_rm
+mkdir -p "$WRAP_RM"
+REAL_RM=$(command -v rm)
+cat > "$WRAP_RM/rm" <<EOF
+#!/bin/bash
+if [[ "\$*" == *"/work-"* ]]; then
+    kill -KILL "\$PPID"
+    exit 137
+fi
+exec "$REAL_RM" "\$@"
+EOF
+chmod +x "$WRAP_RM/rm"
+
+R_FIN=$TMP/r5d_fin; S_FIN=$TMP/s5d_fin; prepare_resolved_c2 "$R_FIN" "$S_FIN"
+R_ABT=$TMP/r5d_abt; S_ABT=$TMP/s5d_abt; prepare_resolved_c2 "$R_ABT" "$S_ABT"
+PATH="$WRAP_RM:$PATH" run_vb "$R_FIN" "$S_FIN" finish >/dev/null 2>&1 || true
+PATH="$WRAP_RM:$PATH" run_vb "$R_ABT" "$S_ABT" finish >/dev/null 2>&1 || true
+if [ "$(cat "$R_FIN/vendor/blood.commit")" = "$C2" ] \
+    && run_vb "$R_FIN" "$S_FIN" finish >/dev/null 2>&1 && check_new_c2_tree "$R_FIN" \
+    && run_vb "$R_ABT" "$S_ABT" abort >/dev/null 2>&1 && check_old_c1_tree "$R_ABT"; then
+    pass "5d: SIGKILL after blood.commit update & .blood-old cleanup recovers via finish and abort"
+else
+    fail "5d: recovery after late SIGKILL failed"
+fi
+
+# --- Case 5e (Fix 2): failed write under ulimit -f leaves vendor/blood intact; finish -> new, abort -> old ---
+R_FIN=$TMP/r5e_fin; S_FIN=$TMP/s5e_fin; prepare_resolved_c2 "$R_FIN" "$S_FIN"
+R_ABT=$TMP/r5e_abt; S_ABT=$TMP/s5e_abt; prepare_resolved_c2 "$R_ABT" "$S_ABT"
+( ulimit -f 8; run_vb "$R_FIN" "$S_FIN" finish >/dev/null 2>&1 ) && rc_f=0 || rc_f=$?
+( ulimit -f 8; run_vb "$R_ABT" "$S_ABT" finish >/dev/null 2>&1 ) && rc_a=0 || rc_a=$?
+if [ "$rc_f" -ne 0 ] && [ "$rc_a" -ne 0 ] \
+    && check_old_c1_tree "$R_FIN" && check_old_c1_tree "$R_ABT" \
+    && run_vb "$R_FIN" "$S_FIN" finish >/dev/null 2>&1 && check_new_c2_tree "$R_FIN" \
+    && run_vb "$R_ABT" "$S_ABT" abort >/dev/null 2>&1 && check_old_c1_tree "$R_ABT"; then
+    pass "5e: ulimit -f write failure leaves vendor/blood untouched; finish -> new, abort -> old"
+else
+    fail "5e: ulimit -f write failure corrupted tree or blocked recovery (rc_f=$rc_f rc_a=$rc_a)"
+fi
+
+# --- Case 5f: diff during an interrupted install says so, and git ignores what the install left behind ---
+R=$TMP/r5f; S=$TMP/s5f; prepare_resolved_c2 "$R" "$S"
+R2=$TMP/r5f_cp; S2=$TMP/s5f_cp; prepare_resolved_c2 "$R2" "$S2"
+PATH="$WRAP_MV:$PATH" run_vb "$R" "$S" finish >/dev/null 2>&1 || true
+PATH="$WRAP_CP:$PATH" run_vb "$R2" "$S2" finish >/dev/null 2>&1 || true
+out=$(run_vb "$R" "$S" diff 2>&1) && rc=0 || rc=$?
+out2=$(run_vb "$R2" "$S2" diff 2>&1) && rc2=0 || rc2=$?
+if [ "$rc" -ne 0 ] && [ "$rc2" -ne 0 ] && [ "$out" = "$out2" ] && [ "$(printf '%s\n' "$out" | wc -l)" -eq 1 ] \
+    && [[ $out == *interrupted*"vendor-blood finish"*"vendor-blood abort"* ]]; then
+    pass "5f: diff during an interrupted install names finish and abort"
+else
+    fail "5f: diff during an interrupted install" "vendor/blood missing: rc=$rc '${out:0:200}' | tree replaced: rc=$rc2 '${out2:0:200}'"
+fi
+
+R=$TMP/r5g; make_repo "$R"
+cp "$(dirname "$TOOL")/../.gitignore" "$R/.gitignore"
+git_commit "$R" "the real .gitignore"
+mkdir "$R/vendor"/{.blood-stage.abc123,.blood-old,.blood-trash}
+touch "$R/vendor"/{.blood-stage.abc123,.blood-old,.blood-trash}/f "$R/vendor/blood.commit.tmp.42"
+out=$(git -C "$R" status --porcelain --untracked-files=all)
+if [ -z "$out" ]; then
+    pass "5g: git ignores the folders and file an interrupted install leaves"
+else
+    fail "5g: git sees what an interrupted install leaves" "$out"
+fi
+
+# --- Case 6 (Fix 3): heavy releases lock when background child outlives command AND when heavy is killed ---
+BG_PID_FILE=$TMP/heavy_bg.pid
+"$HEAVY" bash -c 'sleep 5 & echo $! > "$1"; exit 0' _ "$BG_PID_FILE"
+BG_PID=$(cat "$BG_PID_FILE")
+PIDS+=("$BG_PID")
+bg_ok=0
+if kill -0 "$BG_PID" 2>/dev/null && timeout 1 "$HEAVY" true 2>/dev/null; then
+    bg_ok=1
+fi
+kill "$BG_PID" 2>/dev/null || true
+wait "$BG_PID" 2>/dev/null || true
+
+KILL_CHILD_FILE=$TMP/heavy_kill_child.pid
+"$HEAVY" bash -c 'echo $$ > "$1"; sleep 5' _ "$KILL_CHILD_FILE" &
+H_PID=$!
+PIDS+=("$H_PID")
+wait_file "$KILL_CHILD_FILE" || true
+HC_PID=$(cat "$KILL_CHILD_FILE" 2>/dev/null || true)
+[ -n "$HC_PID" ] && PIDS+=("$HC_PID")
+kill -TERM "$H_PID" 2>/dev/null || true
+wait "$H_PID" 2>/dev/null || true
+kill_ok=0
+if timeout 1 "$HEAVY" true 2>/dev/null; then
+    kill_ok=1
+fi
+[ -n "$HC_PID" ] && { kill "$HC_PID" 2>/dev/null || true; wait "$HC_PID" 2>/dev/null || true; }
+
+if [ "$bg_ok" = 1 ] && [ "$kill_ok" = 1 ]; then
+    pass "6: heavy releases lock despite lingering background child and when killed"
+else
+    fail "6: heavy lock held by background child or after kill (bg_ok=$bg_ok kill_ok=$kill_ok)"
+fi
+
+# --- Case 7 (Fix 4): heavy uses /run/user/<uid>/zonda-heavy.lock and ignores XDG_RUNTIME_DIR ---
+UID_NUM=$(id -u)
+RUN_DIR="/run/user/$UID_NUM"
+if [ -d "$RUN_DIR" ] && [ ! -L "$RUN_DIR" ] && [ -O "$RUN_DIR" ] && [ -w "$RUN_DIR" ]; then
+    FAKE_XDG=$TMP/fake_xdg
+    mkdir -p "$FAKE_XDG"
+    H7_CHILD_FILE=$TMP/h7_child.pid
+    XDG_RUNTIME_DIR=$FAKE_XDG "$HEAVY" bash -c 'echo $$ > "$1"; sleep 5' _ "$H7_CHILD_FILE" &
+    H7_PID=$!
+    PIDS+=("$H7_PID")
+    wait_file "$H7_CHILD_FILE" || true
+    H7_CPID=$(cat "$H7_CHILD_FILE" 2>/dev/null || true)
+    [ -n "$H7_CPID" ] && PIDS+=("$H7_CPID")
+    run_locked=0; tmp_free=0; xdg_empty=0
+    flock -n "$RUN_DIR/zonda-heavy.lock" true 2>/dev/null || run_locked=1
+    flock -n "/tmp/zonda-heavy-$UID_NUM.lock" true 2>/dev/null && tmp_free=1
+    [ -z "$(ls -A "$FAKE_XDG")" ] && xdg_empty=1
+    kill -TERM "$H7_PID" 2>/dev/null || true
+    [ -n "$H7_CPID" ] && kill -TERM "$H7_CPID" 2>/dev/null || true
+    wait "$H7_PID" 2>/dev/null || true
+    [ -n "$H7_CPID" ] && wait "$H7_CPID" 2>/dev/null || true
+    if [ "$run_locked" = 1 ] && [ "$tmp_free" = 1 ] && [ "$xdg_empty" = 1 ]; then
+        pass "7: heavy locks $RUN_DIR/zonda-heavy.lock and ignores XDG_RUNTIME_DIR"
+    else
+        fail "7: heavy used wrong lock path (run_locked=$run_locked tmp_free=$tmp_free xdg_empty=$xdg_empty)"
+    fi
+else
+    pass "7: skipped (/run/user/$UID_NUM unavailable on this host)"
+fi
+
+# --- Case 8a (Fix 5): concurrent mutating vendor-blood commands in one worktree are refused ---
+WRAP_HOLD=$TMP/wrap_hold
+mkdir -p "$WRAP_HOLD"
+cat > "$WRAP_HOLD/rsync" <<EOF
+#!/bin/bash
+echo ready > "\$TEST_HOLD_READY"
+while [ ! -f "\$TEST_HOLD_GO" ]; do sleep 0.02; done
+exec "$REAL_RSYNC" "\$@"
+EOF
+chmod +x "$WRAP_HOLD/rsync"
+
+R=$TMP/r8a; S=$TMP/s8a; make_repo "$R"
+HOLD_READY=$TMP/h8a_ready; HOLD_GO=$TMP/h8a_go
+TEST_HOLD_READY=$HOLD_READY TEST_HOLD_GO=$HOLD_GO PATH="$WRAP_HOLD:$PATH" \
+    ZONDA_BLOOD_UPSTREAM=$UP ZONDA_BLOOD_SCRATCH=$S \
+    "$R/tools/vendor-blood" update "$C3" >/dev/null 2>&1 &
+VB1=$!
+PIDS+=("$VB1")
+if ! wait_file "$HOLD_READY"; then
+    fail "8a: first update did not reach rsync"
+else
+    out_u=$(run_vb "$R" "$S" update "$C3" 2>&1) && rc_u=0 || rc_u=$?
+    out_f=$(run_vb "$R" "$S" finish 2>&1) && rc_f=0 || rc_f=$?
+    out_a=$(run_vb "$R" "$S" abort 2>&1) && rc_a=0 || rc_a=$?
+    : > "$HOLD_GO"
+    wait "$VB1" && rc1=0 || rc1=$?
+    if [ "$rc_u" -ne 0 ] && [ "$rc_f" -ne 0 ] && [ "$rc_a" -ne 0 ] && [ "$rc1" -eq 0 ] \
+        && printf '%s\n' "$out_u" | grep -qi 'already running' \
+        && printf '%s\n' "$out_f" | grep -qi 'already running' \
+        && printf '%s\n' "$out_a" | grep -qi 'already running' \
+        && [ "$(cat "$R/vendor/blood.commit")" = "$C3" ]; then
+        pass "8a: concurrent update/finish/abort in same worktree refused clearly while first completes"
+    else
+        fail "8a: concurrent mutating commands not serialized (rc1=$rc1 rc_u=$rc_u rc_f=$rc_f rc_a=$rc_a)" "u=$out_u | f=$out_f | a=$out_a"
+    fi
+fi
+
+# --- Case 8b (Fix 5): interrupted first clone (empty or unborn bare repo) is not accepted as complete ---
+R1=$TMP/r8b_empty; S1=$TMP/s8b_empty; make_repo "$R1"
+mkdir -p "$S1/upstream"
+R2=$TMP/r8b_bare; S2=$TMP/s8b_bare; make_repo "$R2"
+git init -q --bare "$S2/upstream"
+if run_vb "$R1" "$S1" update "$C3" >/dev/null 2>&1 && [ "$(cat "$R1/vendor/blood.commit")" = "$C3" ] \
+    && run_vb "$R2" "$S2" update "$C3" >/dev/null 2>&1 && [ "$(cat "$R2/vendor/blood.commit")" = "$C3" ]; then
+    pass "8b: interrupted first clone (empty dir and unborn bare repo) is recloned cleanly"
+else
+    fail "8b: interrupted first clone broke vendor-blood"
+fi
+
+echo "Summary: $PASS passed, $FAIL failed"
+[ "$FAIL" -eq 0 ]

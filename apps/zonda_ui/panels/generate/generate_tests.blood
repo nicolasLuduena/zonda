@@ -1,0 +1,852 @@
+/// Translated acceptance and headless UI tests for Phase 2 Ticket U22:
+/// - `acceptance_image_gen_ui` + `image_gen.rs` unit tests
+/// - `acceptance_video_gen_ui` + `video_gen.rs` unit tests
+/// - `image_gen_drawer_headless`
+/// - `acceptance_audio_synth_ui` + `matte_segment` shell helpers + strict wire JSON validation
+namespace zonda_ui.panels.generate
+
+priv const SAMPLE_PROJECT_JSON: str = """
+    {"schema_version":1,"title":"Generate Test Studio","created_at":"2026-12-20T00:00:00Z","updated_at":"2026-12-20T00:00:00Z",
+     "compositions":{
+       "comp-hero":{"id":"comp-hero","name":"Hero Static","body":{"kind":"static","pages":[
+         {"id":"page-1","name":"Slide 1","width":640,"height":480,"background":{"r":0.075,"g":0.067,"b":0.071,"a":1.0},"layers":[]},
+         {"id":"page-2","name":"Slide 2","width":640,"height":480,"background":{"r":0.075,"g":0.067,"b":0.071,"a":1.0},"layers":[]}]}},
+       "comp-timed":{"id":"comp-timed","name":"Timed Cut","body":{"kind":"timed","timeline":{"width":1080,"height":1920,"background":{"r":0.047,"g":0.063,"b":0.094,"a":1.0},"frame_rate":{"num":30,"den":1},"duration":7056000000,"tracks":[]}}}},
+     "deliverables":{
+       "deliv-hero":{"id":"deliv-hero","name":"Hero Poster","composition_id":"comp-hero","format":"png","width":640,"height":480,"copy_docs":[{"id":"copy-caption","title":"Caption","path":"docs/caption.md"}]},
+       "deliv-timed":{"id":"deliv-timed","name":"Reel Cut","composition_id":"comp-timed","format":"mp4","width":1080,"height":1920,"copy_docs":[{"id":"copy-script","title":"Voiceover Script","path":"docs/script.md","language":"es-419"}]}}}
+    """
+
+priv const SAMPLE_DIR: str = "/projects/GenerateTestStudio"
+priv const OTHER_DIR: str = "/projects/OtherStudio"
+
+priv fn has_bidi_isolate(text: str) -> bool {
+    for c in text.chars() {
+        if c == 0x2068u32 || c == 0x2069u32 { return true }
+    }
+    false
+}
+
+priv fn open_stage_with_project(locale: str = "en", enabled_commands: Vec<str> = ["edit.undo"]) -> probe.Stage<zonda_ui.Shell, zonda_ui.Msg> fails { zonda.i18n.Error, zonda.doc.DocError } {
+    let launch = zonda_ui.LaunchConfig { locale: .Some(locale.clone()) }
+    let s: probe.Stage<zonda_ui.Shell, zonda_ui.Msg> = probe.Stage.open(zonda_ui.Shell.new(launch, true)?, zonda_ui.WINDOW_W, zonda_ui.WINDOW_H)
+    let m = zonda_ui.Mirror {
+        project_dir: SAMPLE_DIR
+        revision: 1u64
+        can_undo: true
+        project: zonda.doc.Project.from_json_str(SAMPLE_PROJECT_JSON)?
+        project_json: SAMPLE_PROJECT_JSON
+    }
+    let pic = zonda_ui.Picture {
+        recent: [zonda_ui.Recent { path: SAMPLE_DIR, title: "Generate Test Studio" }]
+        mirror: .Some(move m)
+        ws_live: true
+        commands_json: ""
+        enabled_commands: enabled_commands.clone()
+    }
+    s.app.take_in(.Connected { pid: 1u32, port: 2u16, picture: move pic })
+    s.app.errands.clear()
+    s.scene.invalidate()
+    s.pass(0.1)
+    s
+}
+
+priv fn sample_video_job(job_id: str, state: zonda_ui.panels.providers.MediaJobState, project_dir: str = SAMPLE_DIR) -> zonda_ui.panels.providers.MediaJobRecord {
+    zonda_ui.panels.providers.MediaJobRecord {
+        job_id: job_id.clone()
+        project_dir: project_dir.clone()
+        tool_id: "mock.ui.video-fast"
+        tool_kind: "video_gen"
+        backend_kind: "subprocess"
+        state: state.clone()
+        created_at: "2026-12-21T00:00:00Z"
+        updated_at: "2026-12-21T00:00:01Z"
+    }
+}
+
+// =========================================================================
+// 1. Translated `acceptance_image_gen_ui` + `image_gen.rs` unit tests
+// =========================================================================
+
+test "fluent_i18n_localizes_all_image_gen_copy_in_en_and_es" {
+    let en_cat = zonda.i18n.bundled()?
+    let es_cat = zonda.i18n.bundled()?
+    es_cat.set_locale("es")?
+
+    let required_keys: Vec<str> = [
+        "image-gen-open-button"
+        "image-gen-drawer-title"
+        "image-gen-drawer-close"
+        "image-gen-tool-label"
+        "image-gen-prompt-label"
+        "image-gen-prompt-placeholder"
+        "image-gen-negative-prompt-label"
+        "image-gen-aspect-ratio-label"
+        "image-gen-place-on-page-label"
+        "image-gen-submit-button"
+        "image-gen-setup-hint-title"
+        "image-gen-setup-hint-body"
+        "image-gen-open-providers-button"
+        "image-gen-started-notice"
+        "image-gen-err-empty-prompt"
+        "image-gen-err-prompt-too-long"
+        "image-gen-err-negative-prompt-too-long"
+        "image-gen-err-invalid-request"
+        "image-gen-err-no-tool"
+        "image-gen-palette-subtitle-ready"
+        "image-gen-palette-subtitle-setup"
+    ]
+
+    for key in required_keys {
+        let en = en_cat.format_key(key, zonda.i18n.Args.new())
+        let es = es_cat.format_key(key, zonda.i18n.Args.new())
+        assert !en.trim().is_empty() && en != key
+        assert !es.trim().is_empty() && es != key
+        assert !has_bidi_isolate(en) && !has_bidi_isolate(es)
+        assert en != es
+    }
+}
+
+test "image_gen_drawer_state_validation_tool_filtering_and_project_switch" {
+    assert IMAGE_GEN_ASPECT_RATIOS[0u64] == "1:1"
+    assert IMAGE_GEN_ASPECT_RATIOS[1u64] == "4:5"
+    assert IMAGE_GEN_ASPECT_RATIOS[2u64] == "9:16"
+    assert IMAGE_GEN_ASPECT_RATIOS[3u64] == "16:9"
+    assert PALETTE_CMD_GENERATE_IMAGE_ID == "media.generate_image"
+
+    let drawer = ImageGenDrawerState.new()
+    assert !drawer.is_open()
+    assert drawer.tools().is_empty()
+    assert !drawer.has_configured_tools()
+    assert drawer.selected_tool_id() is .None
+    assert drawer.prompt_input().is_empty()
+    assert drawer.negative_prompt_input().is_empty()
+    assert drawer.aspect_ratio() == "1:1"
+    assert drawer.place_on_active_page()
+
+    drawer.open()
+    assert drawer.is_open()
+    drawer.close()
+    assert !drawer.is_open()
+    assert drawer.toggle()
+    assert drawer.is_open()
+
+    // Without configured tools -> image-gen-err-no-tool.
+    drawer.set_prompt_input("editorial poster")
+    assert drawer.build_request(.None) == .Err("image-gen-err-no-tool")
+
+    // set_tools filters strictly to kind == "image_gen" and auto-selects first tool.
+    drawer.set_tools([
+        MediaToolSummary { id: "zonda.tool.whisper", name: "Whisper", kind: "transcribe", backend_kind: "subprocess" }
+        MediaToolSummary { id: "user.image.byok", name: "Cloud ImageGen", kind: "image_gen", backend_kind: "http_async" }
+        MediaToolSummary { id: "user.image.local", name: "Local ImageGen", kind: "image_gen", backend_kind: "subprocess" }
+    ])
+    assert drawer.has_configured_tools()
+    assert drawer.tools().len() == 2u64
+    assert drawer.selected_tool_id() == .Some("user.image.byok")
+
+    drawer.select_tool("user.image.local")
+    assert drawer.selected_tool_id() == .Some("user.image.local")
+    // Unknown tool selection is ignored.
+    drawer.select_tool("tool.unknown")
+    assert drawer.selected_tool_id() == .Some("user.image.local")
+
+    // Empty & oversized prompt & negative prompt errors.
+    drawer.set_prompt_input("   ")
+    assert drawer.build_request(.None) == .Err("image-gen-err-empty-prompt")
+    drawer.set_prompt_input("a".repeat(MAX_IMAGE_GEN_PROMPT_BYTES + 1u64))
+    assert drawer.build_request(.None) == .Err("image-gen-err-prompt-too-long")
+
+    drawer.set_prompt_input("clean studio lighting")
+    drawer.set_negative_prompt_input("x".repeat(MAX_IMAGE_GEN_NEGATIVE_PROMPT_BYTES + 1u64))
+    assert drawer.build_request(.None) == .Err("image-gen-err-negative-prompt-too-long")
+
+    // NUL byte, malformed aspect ratio, and invalid placement -> image-gen-err-invalid-request.
+    drawer.set_negative_prompt_input("")
+    drawer.set_prompt_input("clean\0prompt")
+    assert drawer.build_request(.None) == .Err("image-gen-err-invalid-request")
+    drawer.set_prompt_input("clean prompt")
+    drawer.set_negative_prompt_input("bad\0neg")
+    assert drawer.build_request(.None) == .Err("image-gen-err-invalid-request")
+    drawer.set_negative_prompt_input("")
+    drawer.set_aspect_ratio("wide")
+    assert drawer.build_request(.None) == .Err("image-gen-err-invalid-request")
+    drawer.set_aspect_ratio("16:9")
+    assert drawer.build_request(.Some(ImageGenPlacement { deliverable_id: "../escape", page_index: 0u64, layer_name: .None })) == .Err("image-gen-err-invalid-request")
+
+    // Valid placed and unplaced requests.
+    drawer.set_prompt_input("warm architectural poster")
+    drawer.set_negative_prompt_input("watermark")
+    drawer.set_aspect_ratio("4:5")
+    drawer.set_place_on_active_page(true)
+    let placement = ImageGenPlacement { deliverable_id: "deliv-hero", page_index: 0u64, layer_name: .Some("Generated Image") }
+    let .Ok(placed) = drawer.build_request(.Some(placement.clone())) else { assert false; return }
+    placed.validate()?
+    assert placed.tool_id == .Some("user.image.local")
+    assert placed.prompt == "warm architectural poster"
+    assert placed.negative_prompt == .Some("watermark")
+    assert placed.aspect_ratio == .Some("4:5")
+    assert placed.placement == .Some(placement.clone())
+
+    drawer.set_place_on_active_page(false)
+    let .Ok(unplaced) = drawer.build_request(.Some(placement)) else { assert false; return }
+    assert unplaced.placement is .None
+
+    // Refreshing tools with selected tool removed falls back to remaining first tool.
+    drawer.set_tools([
+        MediaToolSummary { id: "user.image.byok", name: "Cloud ImageGen", kind: "image_gen", backend_kind: "http_async" }
+    ])
+    assert drawer.selected_tool_id() == .Some("user.image.byok")
+
+    // clear_for_project_switch wipes tools, drafts, and banners.
+    drawer.set_status_message(.Some("Started"))
+    drawer.set_error_message(.Some("Failed"))
+    drawer.clear_for_project_switch()
+    assert !drawer.has_configured_tools()
+    assert drawer.selected_tool_id() is .None
+    assert drawer.prompt_input().is_empty()
+    assert drawer.negative_prompt_input().is_empty()
+    assert drawer.status_message() is .None
+    assert drawer.error_message() is .None
+}
+
+test "active_image_gen_placement_resolves_static_page_and_skips_timed" {
+    let s = open_stage_with_project()?
+    // Default selected deliverable is first key ("deliv-hero", static, page 0).
+    let p0 = active_image_gen_placement(s.app.desk)
+    assert p0 == .Some(ImageGenPlacement { deliverable_id: "deliv-hero", page_index: 0u64, layer_name: .None })
+
+    // Selecting page-2 resolves page_index = 1.
+    s.app.desk.page_id = .Some("page-2")
+    let p1 = active_image_gen_placement(s.app.desk)
+    assert p1 == .Some(ImageGenPlacement { deliverable_id: "deliv-hero", page_index: 1u64, layer_name: .None })
+
+    // Selecting timed deliverable returns None for static image placement.
+    s.app.desk.layout.selection.selected_deliverable_id = .Some("deliv-timed")
+    assert active_image_gen_placement(s.app.desk) is .None
+}
+
+// =========================================================================
+// 2. Translated `acceptance_video_gen_ui` + `video_gen.rs` unit tests
+// =========================================================================
+
+test "fluent_i18n_localizes_all_video_gen_keys_in_en_and_es" {
+    let en_cat = zonda.i18n.bundled()?
+    let es_cat = zonda.i18n.bundled()?
+    es_cat.set_locale("es")?
+
+    let required_keys: Vec<str> = [
+        "cmd-media-generate-video-title"
+        "cmd-category-media"
+        "video-gen-trigger-button"
+        "video-gen-drawer-title"
+        "video-gen-drawer-close"
+        "video-gen-prompt-label"
+        "video-gen-prompt-placeholder"
+        "video-gen-aspect-ratio-label"
+        "video-gen-duration-label"
+        "video-gen-seed-label"
+        "video-gen-place-on-timeline-label"
+        "video-gen-submit-button"
+        "video-gen-jobs-heading"
+        "video-gen-jobs-empty"
+        "video-gen-err-empty-prompt"
+        "video-gen-err-prompt-too-long"
+        "video-gen-err-invalid-aspect-ratio"
+        "video-gen-err-invalid-duration"
+        "video-gen-err-invalid-seed"
+        "video-gen-err-negative-start-ticks"
+        "video-gen-err-no-timed-deliverable"
+        "video-gen-err-invalid-field"
+    ]
+
+    for key in required_keys {
+        let en = en_cat.format_key(key, zonda.i18n.Args.new())
+        let es = es_cat.format_key(key, zonda.i18n.Args.new())
+        assert !en.trim().is_empty() && en != key
+        assert !es.trim().is_empty() && es != key
+        assert !has_bidi_isolate(en) && !has_bidi_isolate(es)
+        assert en != es
+    }
+
+    let args = zonda.i18n.Args.new()
+    args.text("jobId", "mjob-video-42")
+    let en_started = en_cat.format_key("video-gen-started-notice", args)
+    let es_started = es_cat.format_key("video-gen-started-notice", args)
+    assert en_started.contains("mjob-video-42") && es_started.contains("mjob-video-42")
+    assert !has_bidi_isolate(en_started) && !has_bidi_isolate(es_started)
+    assert en_started != es_started
+}
+
+test "video_gen_drawer_state_manages_form_validation_and_request_building" {
+    assert PALETTE_CMD_GENERATE_VIDEO_ID == "media.generate_video"
+    let drawer = VideoGenDrawerState.new()
+    assert !drawer.is_open()
+    assert drawer.prompt().is_empty()
+    assert drawer.timeline_start_ticks() == 0i64
+    assert drawer.status_message() is .None
+    assert drawer.error_message() is .None
+
+    drawer.open()
+    assert drawer.is_open()
+    drawer.close()
+    assert !drawer.is_open()
+    assert drawer.toggle()
+    assert !drawer.toggle()
+    drawer.open()
+
+    // Validation errors return exact Fluent .ftl keys.
+    drawer.set_prompt("   ")
+    assert drawer.build_request() == .Err("video-gen-err-empty-prompt")
+    drawer.set_prompt("a".repeat(MAX_VIDEO_GEN_PROMPT_BYTES + 1u64))
+    assert drawer.build_request() == .Err("video-gen-err-prompt-too-long")
+
+    drawer.set_prompt("slow dolly over sunlit botanical studio")
+    drawer.set_aspect_ratio("invalid-ratio")
+    assert drawer.build_request() == .Err("video-gen-err-invalid-aspect-ratio")
+    drawer.set_aspect_ratio("0:16")
+    assert drawer.build_request() == .Err("video-gen-err-invalid-aspect-ratio")
+    drawer.set_aspect_ratio("16:9")
+
+    let bad_durs: Vec<str> = ["0", "-3", "${MAX_VIDEO_GEN_DURATION_SECS + 1i32}", "five"]
+    for bad in bad_durs {
+        drawer.set_duration_secs_input(bad)
+        assert drawer.build_request() == .Err("video-gen-err-invalid-duration")
+    }
+    drawer.set_duration_secs_input("$MIN_VIDEO_GEN_DURATION_SECS")
+
+    let bad_seeds: Vec<str> = ["-1", "not-a-number", "999999999999999999999999999"]
+    for bad in bad_seeds {
+        drawer.set_seed_input(bad)
+        assert drawer.build_request() == .Err("video-gen-err-invalid-seed")
+    }
+    drawer.set_seed_input("42")
+
+    // Placement without timed deliverable -> video-gen-err-no-timed-deliverable.
+    drawer.set_place_on_timeline(true)
+    assert drawer.build_request() == .Err("video-gen-err-no-timed-deliverable")
+
+    // Negative start ticks -> video-gen-err-negative-start-ticks.
+    drawer.set_deliverable_id(.Some("deliv-video"))
+    drawer.set_track_id(.Some("track-v1"))
+    drawer.set_timeline_start_ticks(-10i64)
+    assert drawer.build_request() == .Err("video-gen-err-negative-start-ticks")
+
+    // Invalid track identifier -> video-gen-err-invalid-field.
+    drawer.set_timeline_start_ticks(0i64)
+    drawer.set_track_id(.Some("invalid/track"))
+    assert drawer.build_request() == .Err("video-gen-err-invalid-field")
+
+    // Valid placed VideoGenRequest.
+    let start_ticks = 2i64 * TICKS_PER_SECOND
+    drawer.set_tool_id(.Some("zonda.tool.video-gen-byok"))
+    drawer.set_reference_image_asset_id(.Some("ref-start"))
+    drawer.set_end_frame_asset_id(.Some("ref-end"))
+    drawer.set_aspect_ratio("9:16")
+    drawer.set_duration_secs_input("5")
+    drawer.set_seed_input("12345")
+    drawer.set_place_on_timeline(true)
+    drawer.set_deliverable_id(.Some("deliv-video"))
+    drawer.set_track_id(.Some("track-v1"))
+    drawer.set_timeline_start_ticks(start_ticks)
+
+    let .Ok(placed) = drawer.build_request() else { assert false; return }
+    placed.validate()?
+    assert placed == VideoGenRequest {
+        tool_id: .Some("zonda.tool.video-gen-byok")
+        prompt: "slow dolly over sunlit botanical studio"
+        reference_image_asset_id: .Some("ref-start")
+        end_frame_asset_id: .Some("ref-end")
+        aspect_ratio: .Some("9:16")
+        duration_secs: .Some(5i32)
+        seed: .Some(12345u64)
+        deliverable_id: .Some("deliv-video")
+        track_id: .Some("track-v1")
+        timeline_start_ticks: .Some(start_ticks)
+    }
+
+    // 4096-byte trimmed prompt with trailing whitespace succeeds.
+    drawer.set_prompt("${"a".repeat(MAX_VIDEO_GEN_PROMPT_BYTES)}   \n")
+    let .Ok(max_req) = drawer.build_request() else { assert false; return }
+    assert max_req.prompt.len() == MAX_VIDEO_GEN_PROMPT_BYTES
+
+    // Unplaced request omits timeline placement and optional blanks.
+    drawer.set_place_on_timeline(false)
+    drawer.set_seed_input("")
+    drawer.set_duration_secs_input("")
+    drawer.set_aspect_ratio("")
+    let .Ok(unplaced) = drawer.build_request() else { assert false; return }
+    assert unplaced.deliverable_id is .None && unplaced.track_id is .None && unplaced.timeline_start_ticks is .None
+    assert unplaced.seed is .None && unplaced.duration_secs is .None && unplaced.aspect_ratio is .None
+
+    drawer.clear_for_project_switch()
+    assert !drawer.place_on_timeline()
+    assert drawer.deliverable_id() is .None
+}
+
+// =========================================================================
+// 3. Translated `image_gen_drawer_headless` + Video Gen drawer UI & OverlayChanged
+// =========================================================================
+
+test "headless_image_gen_drawer_unconfigured_cta_and_multi_tool_zero_warnings" {
+    let s = open_stage_with_project("en")?
+
+    // 1. Ctrl+Shift+G opens Image Gen drawer with setup hint and zero warnings.
+    s.play("[{\"t\": 0.05, \"type\": \"key\", \"name\": \"g\", \"ctrl\": true, \"shift\": true}]")?
+    assert s.app.desk.overlay == .Some(.ImageGen)
+    assert s.app.panels.generate.image_gen.is_open()
+    let tree_unconf = s.tree()
+    assert tree_unconf.warnings == []
+    for key in ["image-gen-drawer-overlay", "image-gen-drawer-backdrop", "image-gen-drawer", "image-gen-drawer-header", "image-gen-drawer-title", "image-gen-drawer-close-btn", "image-gen-drawer-body", "image-gen-setup-hint", "image-gen-setup-hint-title", "image-gen-setup-hint-body", "btn-image-gen-open-providers"] {
+        assert tree_unconf.find(key) is .Some(_)
+    }
+
+    // 2. Tapping btn-image-gen-open-providers transitions cleanly to providers-drawer via OverlayChanged.
+    s.play("[{\"t\": 0.05, \"type\": \"tap\", \"key\": \"btn-image-gen-open-providers\", \"hold\": 0.02}]")?
+    assert s.app.desk.overlay == .Some(.Providers)
+    assert !s.app.panels.generate.image_gen.is_open()
+    let tree_prov = s.tree()
+    assert tree_prov.warnings == []
+    assert tree_prov.find("providers-drawer") is .Some(_)
+
+    // 3. Re-open Image Gen drawer with two long-named tools: zero overflow warnings!
+    s.play("[{\"t\": 0.05, \"type\": \"key\", \"name\": \"g\", \"ctrl\": true, \"shift\": true}]")?
+    assert s.app.desk.overlay == .Some(.ImageGen)
+    s.app.panels.generate.image_gen.set_tools([
+        MediaToolSummary { id: "user.image.byok-long", name: "BYOK HTTPS Image Generator (Starter Template)", kind: "image_gen", backend_kind: "http_async" }
+        MediaToolSummary { id: "user.image.local-long", name: "Local CLI Open-Weight Image Generator (Template)", kind: "image_gen", backend_kind: "subprocess" }
+    ])
+    s.scene.invalidate()
+    s.pass(0.1)
+    let tree_conf = s.tree()
+    assert tree_conf.warnings == []
+    for key in ["image-gen-drawer", "image-gen-tools-row", "image-gen-tool-user.image.byok-long", "image-gen-tool-user.image.local-long", "image-gen-prompt-box", "image-gen-prompt-input", "image-gen-negative-box", "image-gen-negative-input", "image-gen-aspect-ratios-row", "image-gen-ratio-1:1", "image-gen-ratio-4:5", "image-gen-ratio-9:16", "image-gen-ratio-16:9", "image-gen-place-toggle", "btn-image-gen-submit"] {
+        assert tree_conf.find(key) is .Some(_)
+    }
+
+    // Select second tool, pick 16:9, type prompt, submit -> emits POST /v1/media-jobs/image-gen with edits: true.
+    s.app.errands.clear()
+    s.play("""
+        [
+          {"t": 0.05, "type": "tap", "key": "image-gen-tool-user.image.local-long", "hold": 0.02},
+          {"t": 0.12, "type": "tap", "key": "image-gen-ratio-16:9", "hold": 0.02},
+          {"t": 0.20, "type": "tap", "key": "image-gen-prompt-input", "hold": 0.02},
+          {"t": 0.28, "type": "type", "text": "studio poster", "every": 0.005},
+          {"t": 0.45, "type": "tap", "key": "btn-image-gen-submit", "hold": 0.02}
+        ]
+        """)?
+    assert s.app.panels.generate.image_gen.selected_tool_id() == .Some("user.image.local-long")
+    assert s.app.panels.generate.image_gen.aspect_ratio() == "16:9"
+    assert s.app.errands.len() == 1u64
+    let is_image_gen_call = match s.app.errands[0u64].ask {
+        .Call { route, project_dir, edits, body, .. } =>
+            route == "/v1/media-jobs/image-gen" && project_dir == .Some(SAMPLE_DIR) && edits && body is .Some(b) && b.contains("studio poster") && b.contains("16:9") && b.contains("deliv-hero")
+        _ => false
+    }
+    assert is_image_gen_call
+
+    // Escape closes drawer cleanly and OverlayChanged synchronizes internal state.
+    s.play("[{\"t\": 0.05, \"type\": \"key\", \"name\": \"Escape\"}]")?
+    assert s.app.desk.overlay is .None
+    assert !s.app.panels.generate.image_gen.is_open()
+}
+
+test "headless_video_gen_drawer_form_jobs_and_overlay_sync_in_en_and_es" {
+    for locale in ["en", "es"] {
+        let s = open_stage_with_project(locale)?
+        // Select timed deliverable so place_on_timeline defaults to true on open.
+        s.app.desk.layout.selection.selected_deliverable_id = .Some("deliv-timed")
+
+        // Ctrl+Shift+V opens Video Gen drawer.
+        s.play("[{\"t\": 0.05, \"type\": \"key\", \"name\": \"v\", \"ctrl\": true, \"shift\": true}]")?
+        assert s.app.desk.overlay == .Some(.VideoGen)
+        assert s.app.panels.generate.video_gen.is_open()
+        assert s.app.panels.generate.video_gen.place_on_timeline()
+        assert s.app.panels.generate.video_gen.deliverable_id() == .Some("deliv-timed")
+
+        // Insert a live running video_gen job and verify card renders with zero warnings.
+        s.app.panels.generate.jobs.upsert_job(sample_video_job("job-v1", .Running { progress: 0.45 }))
+        s.scene.invalidate()
+        s.pass(0.1)
+        let tree = s.tree()
+        assert tree.warnings == []
+        for key in ["video-gen-drawer-backdrop", "video-gen-drawer", "video-gen-drawer-header", "video-gen-drawer-title", "btn-video-gen-drawer-close", "video-gen-drawer-scroll", "video-gen-drawer-body", "video-gen-form", "video-gen-prompt-input", "video-gen-aspect-input", "video-gen-duration-input", "video-gen-seed-input", "video-gen-ref-image-input", "video-gen-end-frame-input", "btn-video-gen-place-toggle", "video-gen-track-input", "video-gen-timeline-start-ticks", "btn-video-gen-submit", "video-gen-jobs-section", "video-gen-jobs-list", "video-gen-job-row-job-v1", "btn-video-gen-job-cancel-job-v1", "video-gen-job-bar-job-v1"] {
+            assert tree.find(key) is .Some(_)
+        }
+
+        // Submitting empty prompt shows localized error callout without sending an errand.
+        s.app.errands.clear()
+        s.play("[{\"t\": 0.05, \"type\": \"tap\", \"key\": \"btn-video-gen-submit\", \"hold\": 0.02}]")?
+        assert s.app.errands.is_empty()
+        assert s.tree().find("video-gen-error-callout") is .Some(_)
+
+        // Closing via scrim/Escape and re-opening clears stale error banner via Event.OverlayChanged.
+        s.play("[{\"t\": 0.05, \"type\": \"key\", \"name\": \"Escape\"}]")?
+        assert s.app.desk.overlay is .None && !s.app.panels.generate.video_gen.is_open()
+        s.play("[{\"t\": 0.05, \"type\": \"key\", \"name\": \"v\", \"ctrl\": true, \"shift\": true}]")?
+        assert s.app.panels.generate.video_gen.error_message() is .None
+        assert s.tree().find("video-gen-error-callout") is .None
+    }
+}
+
+// =========================================================================
+// 4. Translated `acceptance_audio_synth_ui` + `matte_segment` + strict JSON
+// =========================================================================
+
+test "fluent_i18n_localizes_all_audio_synth_and_matte_segment_keys_in_en_and_es" {
+    assert PALETTE_CMD_GENERATE_VOICEOVER_ID == "audio_synth.generate"
+    assert COPY_DOC_GENERATE_VOICEOVER_BTN_KEY == "copy-doc-generate-voiceover-btn"
+    assert PALETTE_CMD_REMOVE_BACKGROUND_ID == "media.remove_background"
+
+    let en_cat = zonda.i18n.bundled()?
+    let es_cat = zonda.i18n.bundled()?
+    es_cat.set_locale("es")?
+
+    assert en_cat.format_key("copy-doc-generate-voiceover-btn", zonda.i18n.Args.new()) == "Generate Voiceover"
+    assert es_cat.format_key("copy-doc-generate-voiceover-btn", zonda.i18n.Args.new()) == "Generar locución"
+
+    let keys: Vec<str> = [
+        "cmd-audio-synth-generate-title"
+        "copy-doc-generate-voiceover-btn"
+        "copy-doc-generate-voiceover-tooltip"
+        "matte-segment-setup-hint"
+        "matte-segment-running-hint"
+        "matte-segment-select-image-hint"
+    ]
+    for key in keys {
+        let en = en_cat.format_key(key, zonda.i18n.Args.new())
+        let es = es_cat.format_key(key, zonda.i18n.Args.new())
+        assert !en.trim().is_empty() && en != key
+        assert !es.trim().is_empty() && es != key
+        assert !has_bidi_isolate(en) && !has_bidi_isolate(es)
+        assert en != es
+    }
+
+    let done_args = zonda.i18n.Args.new()
+    done_args.text("path", "assets/vo.wav")
+    let en_done = en_cat.format_key("audio-synth-completed-notice", done_args)
+    let es_done = es_cat.format_key("audio-synth-completed-notice", done_args)
+    assert en_done.contains("assets/vo.wav") && es_done.contains("assets/vo.wav") && en_done != es_done
+
+    let err_args = zonda.i18n.Args.new()
+    err_args.text("reason", "no tool")
+    let en_err = en_cat.format_key("audio-synth-failed-notice", err_args)
+    let es_err = es_cat.format_key("audio-synth-failed-notice", err_args)
+    assert en_err.contains("no tool") && es_err.contains("no tool") && en_err != es_err
+}
+
+test "copy_doc_audio_synth_catalog_discovery_and_request_builder_enforce_all_invariants" {
+    let no_tts = "{\"plugins\":[],\"media_tools\":[{\"tool\":{\"id\":\"zonda.tool.whisper\",\"name\":\"Whisper\",\"kind\":\"transcribe\"}}]}"
+    assert discover_audio_synth_tool_ids(no_tts)?.is_empty()
+
+    let with_tts = """
+        {"plugins":[],"media_tools":[
+          {"tool":{"id":"zonda.tool.whisper","name":"Whisper","kind":"transcribe"}},
+          {"tool":{"id":"user.tts.piper","name":"Piper","kind":"audio_synth"}},
+          {"tool":{"id":"../evil-tts","name":"Evil","kind":"audio_synth"}}
+        ]}
+        """
+    assert discover_audio_synth_tool_ids(with_tts)? == ["user.tts.piper"]
+
+    let project = zonda.doc.Project.from_json_str(SAMPLE_PROJECT_JSON)?
+
+    // No active doc -> Err.
+    assert build_copy_doc_audio_synth_request(project, .None, .None, false, "", "en", .None, .None, .None) is .Err(_)
+
+    // Clean saved Copy Doc on TIMED Deliverable uses copy_doc_path, CopyDoc.language ("es-419"), and timed placement.
+    let .Ok(timed_req) = build_copy_doc_audio_synth_request(
+        project, .Some("deliv-timed"), .Some("copy-script"), false, "", "en", .Some("user.tts.piper"), .Some("narrator-es"), .Some(1.1)
+    ) else { assert false; return }
+    timed_req.validate()?
+    assert timed_req.text is .None
+    assert timed_req.copy_doc_path == .Some("docs/script.md")
+    assert timed_req.language == "es-419"
+    assert timed_req.tool_id == .Some("user.tts.piper")
+    assert timed_req.voice_id == .Some("narrator-es")
+    assert timed_req.deliverable_id == .Some("deliv-timed")
+    assert timed_req.timeline_start_ticks == .Some(0i64)
+
+    // Dirty unsaved draft switches cleanly to inline text.
+    let .Ok(dirty_req) = build_copy_doc_audio_synth_request(
+        project, .Some("deliv-timed"), .Some("copy-script"), true, "Unsaved revised voiceover draft.", "en", .None, .None, .None
+    ) else { assert false; return }
+    dirty_req.validate()?
+    assert dirty_req.text == .Some("Unsaved revised voiceover draft.")
+    assert dirty_req.copy_doc_path is .None
+    assert dirty_req.deliverable_id == .Some("deliv-timed")
+
+    // Static Deliverable uses fallback generic BCP-47 ("fr-CA") and omits placement.
+    let .Ok(static_req) = build_copy_doc_audio_synth_request(
+        project, .Some("deliv-hero"), .Some("copy-caption"), false, "", "fr-CA", .None, .None, .None
+    ) else { assert false; return }
+    static_req.validate()?
+    assert static_req.copy_doc_path == .Some("docs/caption.md")
+    assert static_req.language == "fr-CA"
+    assert static_req.deliverable_id is .None && static_req.track_id is .None && static_req.timeline_start_ticks is .None
+
+    // Invalid fallback BCP-47, out-of-range speed, NaN speed, traversal voice_id, template voice_id rejected.
+    assert build_copy_doc_audio_synth_request(project, .Some("deliv-hero"), .Some("copy-caption"), false, "", "bad_lang!", .None, .None, .None) is .Err(_)
+    assert build_copy_doc_audio_synth_request(project, .Some("deliv-hero"), .Some("copy-caption"), false, "", "en", .None, .None, .Some(0.1)) is .Err(_)
+    assert build_copy_doc_audio_synth_request(project, .Some("deliv-hero"), .Some("copy-caption"), false, "", "en", .None, .None, .Some(0.0 / 0.0)) is .Err(_)
+    assert build_copy_doc_audio_synth_request(project, .Some("deliv-hero"), .Some("copy-caption"), false, "", "en", .None, .Some("../bad"), .None) is .Err(_)
+    assert build_copy_doc_audio_synth_request(project, .Some("deliv-hero"), .Some("copy-caption"), false, "", "en", .None, .Some("$${secret:key}"), .None) is .Err(_)
+}
+
+test "audio_synth_scoped_in_flight_guard_drops_stale_cross_project_replies" {
+    let synth = AudioSynthState.new()
+    let .Some(req1) = synth.begin(SAMPLE_DIR) else { assert false; return }
+    assert synth.is_in_flight()
+    // Second trigger while in-flight is ignored.
+    assert synth.begin(SAMPLE_DIR) is .None
+
+    // Stale cross-project failure does NOT clear Project A's guard.
+    assert synth.finish(.Some(SAMPLE_DIR), OTHER_DIR, .Some(req1), .Err("stale err")) == .StaleDropped
+    assert synth.is_in_flight()
+
+    // Mismatched request_id does NOT clear active guard.
+    assert synth.finish(.Some(SAMPLE_DIR), SAMPLE_DIR, .Some(req1 + 99u64), .Err("wrong id")) == .StaleDropped
+    assert synth.is_in_flight()
+
+    // Matching failure clears guard and emits scoped Failed outcome.
+    let failed = synth.finish(.Some(SAMPLE_DIR), SAMPLE_DIR, .Some(req1), .Err("provider failed"))
+    assert failed == .Failed { project_dir: SAMPLE_DIR, request_id: .Some(req1), reason: "provider failed" }
+    assert !synth.is_in_flight()
+
+    // Matching completion clears guard and emits Completed outcome.
+    let .Some(req2) = synth.begin(SAMPLE_DIR) else { assert false; return }
+    let ok_resp = AudioSynthResponse {
+        project_dir: SAMPLE_DIR
+        result: AudioSynthResult { job_id: "job-vo-1", tool_id: "ui.mock.tts", asset_id: "asset-vo-1", relative_path: "assets/vo.wav", duration_ticks: 282_240_000i64 }
+        base_revision: 1u64
+        revision: 2u64
+        diff_json: "{}"
+    }
+    let done = synth.finish(.Some(SAMPLE_DIR), SAMPLE_DIR, .Some(req2), .Ok(ok_resp))
+    assert done is .Completed { revision: 2u64, .. }
+    assert !synth.is_in_flight()
+}
+
+test "matte_segment_helpers_and_in_flight_guard_match_rust_shell" {
+    let s_off = open_stage_with_project("en", ["edit.undo"])?
+    assert !has_matte_segment_tool(s_off.app.desk)
+
+    let s = open_stage_with_project("en", ["edit.undo", PALETTE_CMD_REMOVE_BACKGROUND_ID])?
+    assert has_matte_segment_tool(s.app.desk)
+    assert !s.app.panels.generate.has_active_matte_segment_job()
+
+    let req = MatteSegmentRequest {
+        asset_id: .Some("asset-1")
+        composition_id: .Some("comp-hero")
+        page_id: .Some("page-1")
+        layer_id: .Some("layer-1")
+        apply_mode: .ReplaceLayerAsset
+    }
+    let out = zonda_ui.Out.new()
+    let cmds: ui.Cmds<zonda_ui.Msg> = ui.Cmds.new()
+    on(mut s.app.panels.generate, .StartMatteSegment(req.clone()), s.app.desk, mut out, mut cmds)
+    assert s.app.panels.generate.has_active_matte_segment_job()
+
+    // Duplicate start while in-flight is rejected with localized matte-segment-running-hint.
+    on(mut s.app.panels.generate, .StartMatteSegment(req), s.app.desk, mut out, mut cmds)
+    assert s.app.panels.generate.matte_start_in_flight
+
+    // Receiving a matte_segment MediaJobEvent hands off from in-flight to tracked job state.
+    let job_json = "{\"job_id\":\"job-matte-1\",\"project_dir\":\"$SAMPLE_DIR\",\"tool_id\":\"user.rembg\",\"tool_kind\":\"matte_segment\",\"backend_kind\":\"subprocess\",\"state\":{\"state\":\"running\",\"progress\":0.5},\"created_at\":\"2026-12-20T00:00:00Z\",\"updated_at\":\"2026-12-20T00:00:01Z\"}"
+    hear(mut s.app.panels.generate, .Live { event: .MediaJobEvent { project_dir: SAMPLE_DIR, job_json, sequence: 1u64 } }, s.app.desk, mut out)
+    assert !s.app.panels.generate.matte_start_in_flight
+    assert s.app.panels.generate.has_active_matte_segment_job()
+}
+
+test "strict_json_decoders_and_stale_project_guards_reject_unknown_and_foreign_fields" {
+    // Traversal rejected client-side before sending any daemon request.
+    assert (try plugins_route(.Some("../escape"), .None)) is .Err(_)
+    assert (try plugins_route(.None, .Some("../escape"))) is .Err(_)
+    assert (try image_gen_start_body("../escape", ImageGenRequest { prompt: "hi" }, .None)) is .Err(_)
+    assert (try video_gen_start_body("../escape", VideoGenRequest { prompt: "hi" }, .None)) is .Err(_)
+    assert (try video_gen_start_body(SAMPLE_DIR, VideoGenRequest { prompt: "hi" }, .Some("../escape"))) is .Err(_)
+    assert (try audio_synth_body("../escape", AudioSynthRequest { text: .Some("hi"), language: "en" }, .None)) is .Err(_)
+    assert (try matte_segment_start_body("../escape", MatteSegmentRequest { asset_id: .Some("a1") }, .None)) is .Err(_)
+
+    // Valid MediaJobEnvelope decodes; unknown or missing fields fail strictly.
+    let valid_env = "{\"project_dir\":\"$SAMPLE_DIR\",\"job\":{\"job_id\":\"j1\",\"project_dir\":\"$SAMPLE_DIR\",\"tool_id\":\"t1\",\"tool_kind\":\"image_gen\",\"backend_kind\":\"subprocess\",\"state\":{\"state\":\"queued\"},\"created_at\":\"2026-12-20T00:00:00Z\",\"updated_at\":\"2026-12-20T00:00:00Z\"}}"
+    let (pd, rec) = decode_media_job_envelope(valid_env)?
+    assert pd == SAMPLE_DIR && rec.job_id == "j1"
+    let extra_env = "{\"project_dir\":\"$SAMPLE_DIR\",\"extra\":1,\"job\":{\"job_id\":\"j1\",\"project_dir\":\"$SAMPLE_DIR\",\"tool_id\":\"t1\",\"tool_kind\":\"image_gen\",\"backend_kind\":\"subprocess\",\"state\":{\"state\":\"queued\"},\"created_at\":\"2026-12-20T00:00:00Z\",\"updated_at\":\"2026-12-20T00:00:00Z\"}}"
+    assert (try decode_media_job_envelope(extra_env)) is .Err(_)
+    assert (try decode_media_job_envelope("{\"project_dir\":\"$SAMPLE_DIR\"}")) is .Err(_)
+
+    // Valid AudioSynthResponse decodes; unknown or missing fields fail strictly.
+    let valid_vo = "{\"project_dir\":\"$SAMPLE_DIR\",\"result\":{\"job_id\":\"j1\",\"tool_id\":\"tts\",\"asset_id\":\"a1\",\"relative_path\":\"assets/vo.wav\",\"duration_ticks\":282240000},\"base_revision\":1,\"revision\":2,\"diff\":{}}"
+    let vo = decode_audio_synth_response(valid_vo)?
+    assert vo.revision == 2u64 && vo.result.relative_path == "assets/vo.wav"
+    let extra_vo = "{\"project_dir\":\"$SAMPLE_DIR\",\"bogus\":true,\"result\":{\"job_id\":\"j1\",\"tool_id\":\"tts\",\"asset_id\":\"a1\",\"relative_path\":\"assets/vo.wav\",\"duration_ticks\":282240000},\"base_revision\":1,\"revision\":2,\"diff\":{}}"
+    assert (try decode_audio_synth_response(extra_vo)) is .Err(_)
+    assert (try decode_audio_synth_response("{\"project_dir\":\"$SAMPLE_DIR\",\"base_revision\":1,\"revision\":2,\"diff\":{}}")) is .Err(_)
+
+    // Stale ListMediaTools FIFO guard drops Project A reply after switching to Project B.
+    let s = open_stage_with_project("en")?
+    let out = zonda_ui.Out.new()
+    s.app.panels.generate.media_tools_pending_projects.clear()
+    s.app.panels.generate.media_tools_pending_projects.push(.Some(OTHER_DIR))
+    s.app.panels.generate.media_tools_pending_projects.push(.Some(SAMPLE_DIR))
+    let stale_payload = "{\"media_tools\":[{\"tool\":{\"id\":\"stale.tool\",\"name\":\"Stale\",\"kind\":\"image_gen\"}}]}"
+    hear(mut s.app.panels.generate, .Answer { tag: TAG_LIST_TOOLS, result: .Ok(stale_payload) }, s.app.desk, mut out)
+    assert !s.app.panels.generate.image_gen.has_configured_tools()
+
+    let fresh_payload = "{\"media_tools\":[{\"tool\":{\"id\":\"fresh.tool\",\"name\":\"Fresh\",\"kind\":\"image_gen\"}}]}"
+    hear(mut s.app.panels.generate, .Answer { tag: TAG_LIST_TOOLS, result: .Ok(fresh_payload.clone()) }, s.app.desk, mut out)
+    assert s.app.panels.generate.image_gen.selected_tool_id() == .Some("fresh.tool")
+
+    // Error for stale Project A pops FIFO without dropping Project B's subsequent reply.
+    s.app.panels.generate.image_gen.clear_for_project_switch()
+    s.app.panels.generate.media_tools_pending_projects.clear()
+    s.app.panels.generate.media_tools_pending_projects.push(.Some(OTHER_DIR))
+    s.app.panels.generate.media_tools_pending_projects.push(.Some(SAMPLE_DIR))
+    hear(mut s.app.panels.generate, .Answer { tag: TAG_LIST_TOOLS, result: .Err("boom") }, s.app.desk, mut out)
+    assert s.app.panels.generate.image_gen.error_message() is .None
+    hear(mut s.app.panels.generate, .Answer { tag: TAG_LIST_TOOLS, result: .Ok(fresh_payload.clone()) }, s.app.desk, mut out)
+    assert s.app.panels.generate.image_gen.selected_tool_id() == .Some("fresh.tool")
+
+    // Stale ImageGenStarted for another project neither records job nor shows banner.
+    let foreign_env = "{\"project_dir\":\"$OTHER_DIR\",\"job\":{\"job_id\":\"j-foreign\",\"project_dir\":\"$OTHER_DIR\",\"tool_id\":\"fresh.tool\",\"tool_kind\":\"image_gen\",\"backend_kind\":\"subprocess\",\"state\":{\"state\":\"queued\"},\"created_at\":\"2026-12-20T00:00:00Z\",\"updated_at\":\"2026-12-20T00:00:00Z\"}}"
+    hear(mut s.app.panels.generate, .Answer { tag: TAG_START_IMAGE_GEN, result: .Ok(foreign_env) }, s.app.desk, mut out)
+    assert s.app.panels.generate.jobs.jobs().is_empty()
+    assert s.app.panels.generate.image_gen.status_message() is .None
+}
+
+// =========================================================================
+// 5. Live `zondad` + `zonda-mock-media-tool` end-to-end roundtrip tests
+// =========================================================================
+
+priv fn find_bin(env_name: str, bin_name: str) -> Option<str> needs { std.sys.Env, std.sys.Fs } {
+    if env_name != "" && std.sys.Env.var(env_name) is .Some(bin) && bin != "" {
+        if std.sys.Fs.exists(bin) ?? false { return .Some(bin.clone()) }
+    }
+    let rels: Vec<str> = [
+        "out/$bin_name"
+        "../out/$bin_name"
+    ]
+    for near in rels {
+        if std.sys.Fs.exists(near) ?? false {
+            let full = try std.sys.Fs.resolve(near)
+            if full is .Ok(path) { return .Some(path.clone()) }
+        }
+    }
+    .None
+}
+
+priv fn find_fixture_quad_png() -> Option<str> needs { std.sys.Fs } {
+    for rel in ["tests/fixtures/a2_sample_quad.png", "../tests/fixtures/a2_sample_quad.png"] {
+        if std.sys.Fs.exists(rel) ?? false {
+            let full = try std.sys.Fs.resolve(rel)
+            if full is .Ok(path) { return .Some(path.clone()) }
+        }
+    }
+    .None
+}
+
+test "live_daemon_roundtrip_image_gen_video_gen_and_audio_synth" {
+    provide {
+        ui.WindowHost, ui.LinuxDesktop, std.os.Libc, std.tasks.PoolTasks, std.sys.Env.Snapshot, std.sys.SystemFs, std.sys.SystemStdio
+        std.sys.SystemProcess, std.sys.Clock.Live, std.sys.Net.Live, std.sys.Poll.Live, std.sys.Random.Live
+    } {
+        // Client-side path traversal validation runs unconditionally.
+        assert (try plugins_route(.Some("../escape"), .None)) is .Err(_)
+        assert (try image_gen_start_body("../escape", ImageGenRequest { prompt: "x" }, .None)) is .Err(_)
+        assert (try video_gen_start_body("../escape", VideoGenRequest { prompt: "x" }, .None)) is .Err(_)
+        assert (try audio_synth_body("../escape", AudioSynthRequest { text: .Some("x"), language: "en" }, .None)) is .Err(_)
+
+        let .Some(zondad) = find_bin("ZONDA_DAEMON_BIN", "zondad") else {
+            std.sys.Stdio.eprintln("skipped live generate daemon test, no zondad: set ZONDA_DAEMON_BIN")
+            return
+        }
+        let .Some(mock_bin) = find_bin("ZONDA_MOCK_MEDIA_TOOL_BIN", "zonda-mock-media-tool") else {
+            std.sys.Stdio.eprintln("skipped live generate daemon test, no zonda-mock-media-tool")
+            return
+        }
+        let .Some(quad_png) = find_fixture_quad_png() else {
+            std.sys.Stdio.eprintln("skipped live generate daemon test, no fixture a2_sample_quad.png")
+            return
+        }
+
+        let root = std.path.join(std.sys.Env.var("TMPDIR") ?? "/tmp", "zonda-u22-generate-${std.sys.Clock.now()}")
+        let runtime_dir = std.path.join(root, "rt")
+        let config_dir = std.path.join(root, "cfg")
+        let projects_dir = std.path.join(root, "projects")
+        let proj_dir = std.path.join(projects_dir, "ui-generate-proj")
+        std.sys.Fs.make_dir_all(config_dir)?
+        std.sys.Fs.make_dir_all(std.path.join(proj_dir, "docs"))?
+        std.sys.Fs.make_dir_all(std.path.join(proj_dir, "plugins/mock-img"))?
+        std.sys.Fs.make_dir_all(std.path.join(proj_dir, "plugins/mock-vid"))?
+        std.sys.Fs.make_dir_all(std.path.join(proj_dir, "plugins/mock-tts"))?
+
+        std.sys.write_text(std.path.join(proj_dir, "zonda.json"), SAMPLE_PROJECT_JSON)?
+        std.sys.write_text(std.path.join(proj_dir, "docs/script.md"), "# Voiceover\n\nWelcome to Zonda Studio.\n")?
+        std.sys.write_text(std.path.join(proj_dir, "docs/caption.md"), "Static post caption.\n")?
+
+        let img_manifest = "{\"schema_version\":1,\"id\":\"mock.ui.image\",\"name\":\"Mock UI ImageGen\",\"version\":\"0.1.0\",\"kind\":\"image_gen\",\"output_format\":\"binary_artifact\",\"backend\":{\"type\":\"subprocess\",\"binary\":${zonda_ui.json_text(mock_bin)},\"args_template\":[\"--prompt\",\"{prompt}\",\"--negative-prompt\",\"{negative_prompt}\",\"--aspect-ratio\",\"{aspect_ratio}\",\"--fixture\",${zonda_ui.json_text(quad_png)},\"--out\",\"{output_path}\"],\"env\":{},\"timeout_ms\":15000,\"max_output_bytes\":1048576,\"output_extension\":\"png\"}}"
+        let vid_manifest = "{\"schema_version\":1,\"id\":\"mock.ui.video-fast\",\"name\":\"Mock UI VideoGen\",\"version\":\"0.1.0\",\"kind\":\"video_gen\",\"output_format\":\"binary_artifact\",\"backend\":{\"type\":\"subprocess\",\"binary\":${zonda_ui.json_text(mock_bin)},\"args_template\":[\"--generate-mp4-video-only\",\"--prompt\",\"{prompt}\",\"--out\",\"{output_path}\",\"--progress\",\"--sleep-ms\",\"40\"],\"env\":{},\"timeout_ms\":30000,\"max_output_bytes\":2097152,\"output_extension\":\"mp4\"}}"
+        let tts_manifest = "{\"schema_version\":1,\"id\":\"ui.mock.tts\",\"name\":\"UI Mock TTS\",\"version\":\"1.0.0\",\"kind\":\"audio_synth\",\"output_format\":\"binary_artifact\",\"backend\":{\"type\":\"subprocess\",\"binary\":${zonda_ui.json_text(mock_bin)},\"args_template\":[\"--text-file\",\"{text_file_path}\",\"--language\",\"{language}\",\"--generate-wav-ms\",\"400\",\"--out\",\"{output_path}\"],\"env\":{},\"timeout_ms\":10000,\"max_output_bytes\":2097152,\"output_extension\":\"wav\"}}"
+
+        std.sys.write_text(std.path.join(proj_dir, "plugins/mock-img/tool.json"), img_manifest)?
+        std.sys.write_text(std.path.join(proj_dir, "plugins/mock-vid/tool.json"), vid_manifest)?
+        std.sys.write_text(std.path.join(proj_dir, "plugins/mock-tts/tool.json"), tts_manifest)?
+
+        let paths = zonda.client.DaemonPaths {
+            runtime_dir: runtime_dir.clone()
+            config_dir: config_dir.clone()
+            projects_dir: projects_dir.clone()
+            daemon_bin_override: .Some(zondad.clone())
+        }
+        let client = zonda.client.DaemonClient.connect_or_spawn(paths)?
+        defer {
+            let _ = try client.shutdown()
+            let _ = try std.sys.Fs.remove_tree(root)
+        }
+
+        // 1. List Media Tools discovers all three plugin kinds.
+        let plugins_raw = client.call(plugins_route(.Some(proj_dir.clone()), .Some(config_dir.clone()))?)?
+        let tools = parse_media_tools_from_plugins_json(plugins_raw)?
+        let has_img = for t in tools { if t.id == "mock.ui.image" && t.kind == "image_gen" { break true } } else { false }
+        let has_vid = for t in tools { if t.id == "mock.ui.video-fast" && t.kind == "video_gen" { break true } } else { false }
+        let has_tts = for t in tools { if t.id == "ui.mock.tts" && t.kind == "audio_synth" { break true } } else { false }
+        assert has_img && has_vid && has_tts
+
+        // 2. Start image_gen job and decode strict MediaJobEnvelope.
+        let img_req = ImageGenRequest {
+            tool_id: .Some("mock.ui.image")
+            prompt: "studio hero via Blood U22"
+            aspect_ratio: .Some("1:1")
+            placement: .Some(ImageGenPlacement { deliverable_id: "deliv-hero", page_index: 0u64, layer_name: .Some("Blood Generated Hero") })
+        }
+        let img_raw = client.call("/v1/media-jobs/image-gen", .Some(image_gen_start_body(proj_dir, img_req, .Some(config_dir.clone()))?))?
+        let (_, img_job) = decode_media_job_envelope(img_raw)?
+        assert img_job.tool_id == "mock.ui.image" && img_job.tool_kind == "image_gen"
+
+        // 3. Start video_gen job and decode strict MediaJobEnvelope.
+        let vid_req = VideoGenRequest {
+            tool_id: .Some("mock.ui.video-fast")
+            prompt: "studio product turntable"
+            aspect_ratio: .Some("16:9")
+            duration_secs: .Some(2i32)
+            seed: .Some(7u64)
+        }
+        let vid_raw = client.call("/v1/media-jobs/video-gen", .Some(video_gen_start_body(proj_dir, vid_req, .Some(config_dir.clone()))?))?
+        let (_, vid_job) = decode_media_job_envelope(vid_raw)?
+        assert vid_job.tool_id == "mock.ui.video-fast" && vid_job.tool_kind == "video_gen"
+
+        // 4. Synchronous audio_synth roundtrip and strict AudioSynthResponse decode.
+        let vo_req = AudioSynthRequest {
+            copy_doc_path: .Some("docs/script.md")
+            language: "es-419"
+            tool_id: .Some("ui.mock.tts")
+            deliverable_id: .Some("deliv-timed")
+            track_id: .Some("track-ui-blood")
+            timeline_start_ticks: .Some(0i64)
+        }
+        let vo_raw = client.call("/v1/media-tools/audio-synth", .Some(audio_synth_body(proj_dir, vo_req, .Some(config_dir.clone()))?))?
+        let vo_resp = decode_audio_synth_response(vo_raw)?
+        assert vo_resp.result.duration_ticks == 282_240_000i64
+        assert vo_resp.result.track_id == .Some("track-ui-blood")
+    }
+}

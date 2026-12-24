@@ -1,0 +1,88 @@
+/// Embedded WGSL sources for runtime effect vertex shading (`effect_vs.wgsl`) and
+/// premultiplied-to-straight alpha conversion (`straight_alpha.wgsl`), kept byte-identical to
+/// frozen `crates/zonda-render/src/`.
+namespace render
+
+const EFFECT_VS_WGSL: str = r##"struct LayerUniforms {
+    corners: array<vec4<f32>, 4>,
+    tint: vec4<f32>,
+    flags: vec4<f32>,
+}
+
+@group(2) @binding(0)
+var<uniform> u: LayerUniforms;
+
+struct VsOut {
+    @builtin(position) pos: vec4<f32>,
+    @location(0) uv: vec2<f32>,
+}
+
+@vertex
+fn vs_main(@builtin(vertex_index) vid: u32) -> VsOut {
+    var corner: vec4<f32>;
+    switch vid {
+        case 0u: { corner = u.corners[0]; }
+        case 1u: { corner = u.corners[1]; }
+        case 2u: { corner = u.corners[2]; }
+        case 3u: { corner = u.corners[2]; }
+        case 4u: { corner = u.corners[1]; }
+        default: { corner = u.corners[3]; }
+    }
+
+    var out: VsOut;
+    out.pos = vec4<f32>(corner.xy, 0.0, 1.0);
+    out.uv = corner.zw;
+    return out;
+}
+"##
+
+const STRAIGHT_ALPHA_WGSL: str = r##"// Converts a premultiplied sRGB texture into the straight sRGB color that runtime filter and
+// transition shaders sample.
+
+@group(0) @binding(0)
+var premultiplied_tex: texture_2d<f32>;
+
+@vertex
+fn vs_main(@builtin(vertex_index) vid: u32) -> @builtin(position) vec4<f32> {
+    // One triangle that covers the whole target.
+    let x = f32((vid << 1u) & 2u);
+    let y = f32(vid & 2u);
+    return vec4<f32>(x * 2.0 - 1.0, 1.0 - y * 2.0, 0.0, 1.0);
+}
+
+fn load(at: vec2<i32>) -> vec4<f32> {
+    let last = vec2<i32>(textureDimensions(premultiplied_tex)) - vec2<i32>(1, 1);
+    let texel = textureLoad(premultiplied_tex, clamp(at, vec2<i32>(0, 0), last), 0);
+    // A shader may return more than 1. Unlike an 8-bit target, a float target does not cut that off.
+    return clamp(texel, vec4<f32>(0.0), vec4<f32>(1.0));
+}
+
+// Less alpha than this is stored as 0 in the 8-bit target.
+const MIN_ALPHA: f32 = 0.5 / 255.0;
+
+@fragment
+fn fs_main(@builtin(position) pos: vec4<f32>) -> @location(0) vec4<f32> {
+    let at = vec2<i32>(pos.xy);
+    let texel = load(at);
+    if texel.a >= MIN_ALPHA {
+        return vec4<f32>(texel.rgb / texel.a, texel.a);
+    }
+
+    // A transparent pixel has no color of its own to keep. Give it the color of the pixels around it, so linear
+    // sampling across an edge does not mix in black.
+    var sum = vec4<f32>(0.0);
+    for (var y = -1; y <= 1; y++) {
+        for (var x = -1; x <= 1; x++) {
+            sum += load(at + vec2<i32>(x, y));
+        }
+    }
+    return vec4<f32>(sum.rgb / max(sum.a, 1e-6), 0.0);
+}
+"##
+
+test "effect_vs.wgsl and straight_alpha.wgsl match disk" {
+    provide { std.sys.FsSys, std.sys.SystemFs } {
+        assert std.sys.Fs.read_text("apps/render/effect_vs.wgsl")? == EFFECT_VS_WGSL
+        assert std.sys.Fs.read_text("apps/render/straight_alpha.wgsl")? == STRAIGHT_ALPHA_WGSL
+    }
+}
