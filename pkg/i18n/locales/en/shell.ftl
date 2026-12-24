@@ -284,36 +284,36 @@ export-open-button = Export
 export-open-tooltip = Export (Mod+E)
 export-drawer-title = Export
 export-drawer-close = Close
-export-deliverables-heading = Deliverables
-export-select-all = Select All
-export-no-deliverables = Add a deliverable to this project before exporting.
-export-no-project = Open or create a project to configure and run exports.
-export-profile-heading = Format
+export-deliverables-heading = What do you want to save?
+export-select-all = Pick all
+export-no-deliverables = There is nothing to export yet. Make a page or a video first.
+export-no-project = Open or make a project first.
+export-profile-heading = File type
 export-profile-mp4-label = MP4
-export-profile-mp4-desc = Timed video · H.264 + AAC 48kHz
+export-profile-mp4-desc = Plays everywhere. H.264 picture, AAC sound at 48 kHz.
 export-profile-png-label = PNG
-export-profile-png-desc = Lossless RGBA raster
+export-profile-png-desc = Exact colours and sharp text. Can be see-through. Larger files.
 export-profile-jpg-label = JPG
-export-profile-jpg-desc = Compressed high-quality photo
+export-profile-jpg-desc = Small files for photos, accepted everywhere.
 export-profile-webp-label = WebP
-export-profile-webp-desc = Compact web raster
+export-profile-webp-desc = Smallest files, for websites.
 export-profile-pdf-label = PDF
 export-profile-pdf-desc = Multi-page vector/print PDF
-export-start-button = Start Export
-export-start-selected-button = Export { $count } Deliverables
-export-jobs-heading = Jobs
-export-jobs-empty = No export jobs run yet.
-export-state-queued = Queued
-export-state-running = Exporting
-export-state-completed = Completed
-export-state-failed = Failed
+export-start-button = Pick something to export
+export-start-selected-button = Export { $count } things
+export-jobs-heading = Your files
+export-jobs-empty = What you export shows here.
+export-state-queued = Waiting
+export-state-running = Working
+export-state-completed = Done
+export-state-failed = Didn’t work
 export-state-cancelled = Cancelled
-export-job-progress-frames = { $current } / { $total } frames · { $percent }%
+export-job-progress-frames = { $percent }% · frame { $current } of { $total }
 export-cancel-button = Cancel
-export-reveal-button = Reveal
-export-reveal-ready = Output ready at { $path }
-export-reveal-failed = Could not reveal output: { $reason }
-export-action-failed = Export failed: { $reason }
+export-reveal-button = Show in folder
+export-reveal-ready = Your file is { $path } in the project’s folder
+export-reveal-failed = The folder could not be opened: { $reason }
+export-action-failed = The export did not work: { $reason }
 
 # Interactive Canvas Layer Selection, Move & Scale (U4b)
 canvas-selection-bounds-label = Selected layer bounds
@@ -1109,3 +1109,18 @@ r5-mask-clear-tip = Take all marks away
 r5-mask-erase-tip = Take what is marked out of the picture (Enter)
 r5-mask-fill-tip = Put what you wrote in its place (Enter)
 r5-mask-cancel-tip = Leave the picture as it is (Esc)
+r5-export-video = Video, { $long }
+r5-export-pictures = { $count ->
+    [one] 1 picture
+   *[other] { $count } pictures
+}
+r5-export-for-reels = for Reels, Stories and TikTok
+r5-export-for-stories = for Stories
+r5-export-for-youtube = for YouTube and screens
+r5-export-for-screens = for screens
+r5-export-for-posts = for Instagram posts
+r5-export-start-video = Export the video
+r5-export-start-pictures = { $count ->
+    [one] Export the picture
+   *[other] Export { $count } pictures
+}

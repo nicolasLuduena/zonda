@@ -284,36 +284,36 @@ export-open-button = Exportar
 export-open-tooltip = Exportar (Mod+E)
 export-drawer-title = Exportar
 export-drawer-close = Cerrar
-export-deliverables-heading = Entregables
-export-select-all = Seleccionar todo
-export-no-deliverables = Añade un entregable a este proyecto antes de exportar.
-export-no-project = Abre o crea un proyecto para configurar y ejecutar exportaciones.
-export-profile-heading = Formato
+export-deliverables-heading = ¿Qué quieres guardar?
+export-select-all = Elegir todo
+export-no-deliverables = Aún no hay nada que exportar. Haz primero una página o un vídeo.
+export-no-project = Abre o crea primero un proyecto.
+export-profile-heading = Tipo de archivo
 export-profile-mp4-label = MP4
-export-profile-mp4-desc = Vídeo temporal · H.264 + AAC 48kHz
+export-profile-mp4-desc = Se ve en todas partes. Imagen H.264, sonido AAC a 48 kHz.
 export-profile-png-label = PNG
-export-profile-png-desc = Ráster RGBA sin pérdida
+export-profile-png-desc = Colores exactos y texto nítido. Admite transparencia. Archivos más grandes.
 export-profile-jpg-label = JPG
-export-profile-jpg-desc = Imagen comprimida de alta calidad
+export-profile-jpg-desc = Archivos pequeños para fotos, aceptados en todas partes.
 export-profile-webp-label = WebP
-export-profile-webp-desc = Ráster web compacto
+export-profile-webp-desc = Los archivos más pequeños, para sitios web.
 export-profile-pdf-label = PDF
 export-profile-pdf-desc = PDF multipágina para impresión
-export-start-button = Iniciar exportación
-export-start-selected-button = Exportar { $count } entregables
-export-jobs-heading = Trabajos
-export-jobs-empty = Aún no se han ejecutado trabajos de exportación.
-export-state-queued = En cola
-export-state-running = Exportando
-export-state-completed = Completado
-export-state-failed = Error
+export-start-button = Elige algo que exportar
+export-start-selected-button = Exportar { $count } cosas
+export-jobs-heading = Tus archivos
+export-jobs-empty = Lo que exportes aparece aquí.
+export-state-queued = Esperando
+export-state-running = En marcha
+export-state-completed = Listo
+export-state-failed = No funcionó
 export-state-cancelled = Cancelado
-export-job-progress-frames = { $current } / { $total } fotogramas · { $percent }%
+export-job-progress-frames = { $percent }% · fotograma { $current } de { $total }
 export-cancel-button = Cancelar
-export-reveal-button = Mostrar
-export-reveal-ready = Archivo listo en { $path }
-export-reveal-failed = No se pudo mostrar la salida: { $reason }
-export-action-failed = Error de exportación: { $reason }
+export-reveal-button = Mostrar en la carpeta
+export-reveal-ready = Tu archivo es { $path } en la carpeta del proyecto
+export-reveal-failed = No se pudo abrir la carpeta: { $reason }
+export-action-failed = La exportación no funcionó: { $reason }
 
 # Selección, arrastre y escala interactiva de capas en el lienzo (U4b)
 canvas-selection-bounds-label = Límites de la capa seleccionada
@@ -1109,3 +1109,18 @@ r5-mask-clear-tip = Quitar todas las marcas
 r5-mask-erase-tip = Quitar de la imagen lo que está marcado (Intro)
 r5-mask-fill-tip = Poner en su lugar lo que has escrito (Intro)
 r5-mask-cancel-tip = Dejar la imagen como está (Esc)
+r5-export-video = Vídeo, { $long }
+r5-export-pictures = { $count ->
+    [one] 1 imagen
+   *[other] { $count } imágenes
+}
+r5-export-for-reels = para Reels, Stories y TikTok
+r5-export-for-stories = para Stories
+r5-export-for-youtube = para YouTube y pantallas
+r5-export-for-screens = para pantallas
+r5-export-for-posts = para publicaciones de Instagram
+r5-export-start-video = Exportar el vídeo
+r5-export-start-pictures = { $count ->
+    [one] Exportar la imagen
+   *[other] Exportar { $count } imágenes
+}
