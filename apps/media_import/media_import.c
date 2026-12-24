@@ -32,6 +32,8 @@
 #include <libavutil/samplefmt.h>
 #include <libswresample/swresample.h>
 
+#include "../media_open/media_open.h"
+
 // Status codes returned to Blood.
 enum M2Status {
     M2_OK = 0,
@@ -1213,16 +1215,8 @@ int32_t m2_probe_video(
     }
 
     AVFormatContext *ictx = NULL;
-    int av_rc = avformat_open_input(&ictx, path, NULL, NULL);
-    if (av_rc < 0 || !ictx) {
-        format_av_err(av_rc, (char *)err_buf, err_cap);
-        free(path);
-        return M2_ERR_OPEN_FAILED;
-    }
-    av_rc = avformat_find_stream_info(ictx, NULL);
+    int av_rc = media_open(&ictx, path, (char *)err_buf, err_cap);
     if (av_rc < 0) {
-        format_av_err(av_rc, (char *)err_buf, err_cap);
-        avformat_close_input(&ictx);
         free(path);
         return M2_ERR_OPEN_FAILED;
     }
@@ -1425,16 +1419,8 @@ int32_t m2_probe_audio(
     }
 
     AVFormatContext *ictx = NULL;
-    int av_rc = avformat_open_input(&ictx, path, NULL, NULL);
-    if (av_rc < 0 || !ictx) {
-        format_av_err(av_rc, (char *)err_buf, err_cap);
-        free(path);
-        return M2_ERR_OPEN_FAILED;
-    }
-    av_rc = avformat_find_stream_info(ictx, NULL);
+    int av_rc = media_open(&ictx, path, (char *)err_buf, err_cap);
     if (av_rc < 0) {
-        format_av_err(av_rc, (char *)err_buf, err_cap);
-        avformat_close_input(&ictx);
         free(path);
         return M2_ERR_OPEN_FAILED;
     }
@@ -1845,18 +1831,8 @@ int32_t m2_extract_audio_wav(
     }
 
     AVFormatContext *ictx = NULL;
-    int av_rc = avformat_open_input(&ictx, src_path, NULL, NULL);
-    if (av_rc < 0 || !ictx) {
-        format_av_err(av_rc, (char *)err_buf, err_cap);
-        free(parent_dir);
-        free(src_path);
-        free(dst_path);
-        return M2_ERR_OPEN_FAILED;
-    }
-    av_rc = avformat_find_stream_info(ictx, NULL);
+    int av_rc = media_open(&ictx, src_path, (char *)err_buf, err_cap);
     if (av_rc < 0) {
-        format_av_err(av_rc, (char *)err_buf, err_cap);
-        avformat_close_input(&ictx);
         free(parent_dir);
         free(src_path);
         free(dst_path);

@@ -1,0 +1,68 @@
+/// A playlist that took the place of an imported file (#203).
+namespace export
+
+/// One second of the video `media`, and of the sound `sound` if there is one.
+priv fn one_second(media: zonda.doc.SmartMedia, sound: Option<zonda.doc.SmartMedia>) -> zonda.doc.Project fails { zonda.doc.DocError, zonda.time.TimeError } {
+    let p = zonda.doc.Project.new("Playlist", "2026-12-16T00:00:00Z")?
+    let (one_sec, rate) = (zonda.time.Ticks.from_seconds(1i64)?, zonda.time.Rational.new(1i64, 1i64)?)
+    p.media.insert(media.id.clone(), media.clone())
+    p.compositions.insert("c", zonda.doc.Composition {
+        id: "c", name: "c"
+        body: .Timed { timeline: zonda.doc.Timeline {
+            width: 64u32, height: 64u32, background: zonda.doc.ColorRgba.from_u8(0u8, 0u8, 0u8, 255u8)
+            frame_rate: zonda.time.FrameRate { num: 30u32, den: 1u32 }, duration: one_sec
+            tracks: [zonda.doc.Track { id: "v", name: "v", kind: .Video, visible: sound is .None, clips: [zonda.doc.Clip {
+                id: "v1", name: "v1", media_id: media.id.clone(), timeline_in: zonda.time.ZERO, duration: one_sec
+                source_in: zonda.time.ZERO, playback_rate: rate, opacity: 1.0f32, transform: zonda.doc.Transform2D.identity()
+            }] }]
+        } }
+    })
+    if sound is .Some(s) {
+        p.media.insert(s.id.clone(), s.clone())
+        p.add_audio_track("c", zonda.doc.AudioTrack { id: "a", name: "a", gain: 1.0f32, muted: false, clips: [zonda.doc.AudioClip {
+            id: "a1", name: "a1", media_id: s.id.clone(), timeline_in: zonda.time.ZERO, duration: one_sec
+            source_in: zonda.time.ZERO, playback_rate: rate, gain: 1.0f32, muted: false
+        }] })?
+    }
+    p
+}
+
+test "a playlist is not exported, as picture or as sound, and no file that it names is opened" {
+    provide {
+        NoopExportControl(), ExportFastFfi, frames.FramesFfi, mix.MixFfi, encode.EncodeFfi, media_open.Watch
+        render.Wgpu, render.Memory, render.WgpuCallbacks, text.HarfBuzz, text.Memory, text.Pens, text.BundledFiles
+        std.Unsafe, std.sys.FsSys, std.sys.SystemFs, std.sys.SystemEnv, std.sys.SystemStdio
+    } {
+        let td = std.r#test.TempDir.with_prefix("export_playlist")?
+        defer std.r#test.TempDir.close_quiet(move td)
+        let (dir, _) = make_test_project(std.path.join(td.path(), "proj"), "Playlist")?
+        let one_sec = zonda.time.Ticks.from_seconds(1i64)?
+        let film = std.sys.Fs.resolve("tests/fixtures/p5_av_sample.mp4")?
+        let video = make_video_media(dir, film, "video", 64u32, 64u32, one_sec)?
+        let sound = make_audio_media(dir, film, "sound", one_sec)?
+        let as_picture = one_second(video, .None)?
+        let as_sound = one_second(video, .Some(sound))?
+        let gpu = render.OffscreenGpu.new()?
+        defer gpu.close()
+
+        // After the import, the playlists take the place of the media.
+        let assets = std.path.join(dir, "assets")
+        let lists = media_open.playlists(assets, film)?
+        for path in lists.paths {
+            std.sys.Fs.write(std.path.join(assets, "video.mp4"), std.sys.Fs.read(path)?)?
+            std.sys.Fs.write(std.path.join(assets, "sound.wav"), std.sys.Fs.read(path)?)?
+            let watch = lists.watch()
+            let picture = try run_timed_mp4_export(mut gpu, TimedMp4ExportRequest {
+                project_dir: dir.clone(), project: as_picture.clone(), deliverable_id: .None, composition_id: "c"
+                output_width: 64u32, output_height: 64u32, rel_out: "picture.mp4"
+            })
+            let heard = try run_timed_mp4_export(mut gpu, TimedMp4ExportRequest {
+                project_dir: dir.clone(), project: as_sound.clone(), deliverable_id: .None, composition_id: "c"
+                output_width: 64u32, output_height: 64u32, rel_out: "sound.mp4"
+            })
+            assert !media_open.opened(watch)
+            assert picture is .Err(.Frame(.OpenFailed { .. }))
+            assert heard is .Err(.Mix(.OpenFailed { .. }))
+        }
+    }
+}

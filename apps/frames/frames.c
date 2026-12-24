@@ -37,6 +37,8 @@
 #include <libavutil/rational.h>
 #include <libswscale/swscale.h>
 
+#include "../media_open/media_open.h"
+
 __extension__ typedef __int128 i128;
 __extension__ typedef unsigned __int128 u128;
 
@@ -712,17 +714,8 @@ static int video_source_open(
     out->stream_index = -1;
     ensure_ffmpeg_initialized();
 
-    int r = avformat_open_input(&out->ictx, path, NULL, NULL);
-    if (r < 0) {
-        set_av_err(err_buf, err_cap, r);
-        return FRAMES_ERR_OPEN_FAILED;
-    }
-    r = avformat_find_stream_info(out->ictx, NULL);
-    if (r < 0) {
-        set_av_err(err_buf, err_cap, r);
-        video_source_close(out);
-        return FRAMES_ERR_OPEN_FAILED;
-    }
+    int r = media_open(&out->ictx, path, (char *)err_buf, err_cap);
+    if (r < 0) return FRAMES_ERR_OPEN_FAILED;
 
     int vidx = best_video_stream(out->ictx);
     if (vidx < 0) {
@@ -2641,8 +2634,7 @@ int32_t frames_test_make_shifted_mkv(
     AVPacket *pkt = NULL;
     int ret = -1;
 
-    if (avformat_open_input(&ictx, src_path, NULL, NULL) < 0) goto cleanup;
-    if (avformat_find_stream_info(ictx, NULL) < 0) goto cleanup;
+    if (media_open(&ictx, src_path, NULL, 0) < 0) goto cleanup;
     int in_idx = best_video_stream(ictx);
     if (in_idx < 0) goto cleanup;
 
@@ -2687,8 +2679,7 @@ int32_t frames_test_make_shifted_mkv(
     avformat_close_input(&ictx);
 
     // Reopen and verify non-zero stream start_time.
-    if (avformat_open_input(&ictx, dst_path, NULL, NULL) < 0) goto cleanup;
-    if (avformat_find_stream_info(ictx, NULL) < 0) goto cleanup;
+    if (media_open(&ictx, dst_path, NULL, 0) < 0) goto cleanup;
     int vidx = best_video_stream(ictx);
     if (vidx < 0) goto cleanup;
     if (extract_start_time_ticks(ictx, ictx->streams[vidx], out_start_ticks) != FRAMES_OK) goto cleanup;
@@ -2874,8 +2865,7 @@ int32_t frames_test_corrupt_tail_from_sec(
     int ret = -1;
     uint32_t patched = 0;
 
-    if (avformat_open_input(&ictx, src_path, NULL, NULL) < 0) goto cleanup;
-    if (avformat_find_stream_info(ictx, NULL) < 0) goto cleanup;
+    if (media_open(&ictx, src_path, NULL, 0) < 0) goto cleanup;
     pkt = av_packet_alloc();
     if (!pkt) goto cleanup;
 
