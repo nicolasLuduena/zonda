@@ -956,6 +956,48 @@ fn place_field_hit<Msg>(mut w: ui.Scene<Msg>, id: ui.Id, x: f32, keep: Option<ui
     sync_field_eph(mut w, id, ui.FieldSelection { anchor: off.to_u64(), caret: off.to_u64() }) || canceled
 }
 
+/// Follows `place_field_hit`: a second click selects the word there, and a third everything.
+@budget(max_heap_allocs: 0)
+fn press_field<Msg>(mut w: ui.Scene<Msg>, id: ui.Id, clicks: u32) -> bool {
+    w.eph.field_press = .None
+    let .Some(f) = current_field(w, id) else { return false }
+    let .Some(hit) = w.eph.caret else { return false }
+    if !(f.kind is .SingleLine) || f.read_only || hit.field != id { return false }
+    // What was pressed is an older text than the field has now.
+    if !(w.pointer_field_route(id) is .Some(route) && route.text_rev == f.text_rev) { return false }
+    let at = hit.at.to_u64()
+    let (from, to) = match clicks { 0u32 | 1u32 => (at, at), 2u32 => field_word_at(w, id, at), _ => (0u64, f.value_len.to_u64()) }
+    w.eph.field_press = .Some(ui.engine.FieldPress { field: id, text_rev: f.text_rev, from, to, by_word: clicks == 2u32 })
+    if from == to { return false }
+    sync_field_eph(mut w, id, ui.FieldSelection { anchor: from, caret: to })
+}
+
+/// Selects from what the last press selected to `x`, while the button is held.
+@budget(max_heap_allocs: 0)
+fn drag_field<Msg>(mut w: ui.Scene<Msg>, x: f32) -> bool {
+    let .Some(press) = w.eph.field_press else { return false }
+    if w.eph.press != press.field || w.eph.focus != press.field || !std.f32.is_finite(x) { return false }
+    let id = press.field
+    if !(current_field(w, id) is .Some(f) && f.text_rev == press.text_rev) { w.eph.field_press = .None; return false }
+    let before = prior_field_sel(w, id)
+    let _ = place_field_hit(mut w, id, x, before)
+    let .Some(hit) = w.eph.caret else { return false }
+    if hit.field != id { return false }
+    let at = hit.at.to_u64()
+    let (lo, hi) = if press.by_word { field_word_at(w, id, at) } else { (at, at) }
+    let next = if lo < press.from { ui.FieldSelection { anchor: press.to, caret: lo } }
+        else { ui.FieldSelection { anchor: press.from, caret: std.num.max(press.to, hi) } }
+    let _ = sync_field_eph(mut w, id, next)
+    !(before is .Some(b) && b.anchor == next.anchor && b.caret == next.caret)
+}
+
+@budget(max_heap_allocs: 0)
+priv fn field_word_at<Msg>(w: ui.Scene<Msg>, id: ui.Id, at: u64) -> (u64, u64) {
+    let .Some(span) = current_span(w, id) else { return (at, at) }
+    let bytes: [u8] = if w.staged { w.draft.decl.bytes.view_of() } else { w.slab.v.decl.bytes.view_of() }
+    ui.edit_run(bytes, span.0.to_u64(), field_span_avail(bytes, span.0, span.1).to_u64(), at)
+}
+
 @budget(max_heap_allocs: 0)
 fn active_sel_bounds(eph: ui.engine.Ephemera, field: ui.Id, avail: u32) -> Option<(u32, u32)> {
     let .Some(sel) = eph.selection else { return .None }
