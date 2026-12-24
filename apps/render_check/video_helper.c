@@ -21,6 +21,8 @@
 #include <libavutil/rational.h>
 #include <libswscale/swscale.h>
 
+#include "../media_open/media_open.h"
+
 static const int64_t TICKS_PER_SECOND = 705600000LL;
 
 static char *dup_path(const uint8_t *ptr, size_t len) {
@@ -86,16 +88,9 @@ int32_t rcheck_decode_yuv420p_at(
     if (!path) return -1;
 
     AVFormatContext *ictx = NULL;
-    if (avformat_open_input(&ictx, path, NULL, NULL) < 0) {
-        free(path);
-        return -2;
-    }
+    int opened = media_open(&ictx, path, NULL, 0);
     free(path);
-
-    if (avformat_find_stream_info(ictx, NULL) < 0) {
-        avformat_close_input(&ictx);
-        return -3;
-    }
+    if (opened < 0) return -2;
 
     int vidx = av_find_best_stream(ictx, AVMEDIA_TYPE_VIDEO, -1, -1, NULL, 0);
     if (vidx < 0) {
