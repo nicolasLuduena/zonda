@@ -1,0 +1,292 @@
+/// Selecting and copying text that can't be edited.
+///
+/// The whole window has one `TextSelection`, kept by the app and handed to every text that is
+/// drawn. A text answers the pointer with a `TextAct` for the app to carry out: to select
+/// something, to forget a selection, or to copy. The pointer also gives a text the keyboard's
+/// focus. So Ctrl+C reaches the text that was clicked last and never one that is typed in, and a
+/// selection ends when the focus goes elsewhere.
+namespace kit
+
+/// What the pointer selects at a time: a click of the button for each step.
+@derive(Copy, Eq, Show)
+pub enum SelectUnit { Letter, Word, Line }
+
+/// The bytes `from..to` of a text.
+@derive(Copy, Eq, Show)
+pub struct TextSpan { pub from: u64, pub to: u64 }
+
+/// What is selected in one text.
+@derive(Eq, Show)
+pub struct TextSelection {
+    /// Which text: each on screen has another name.
+    pub owner: str
+    /// The letter's edge, word or line that was pressed first, and the one that the pointer reached.
+    pub anchor: TextSpan
+    pub reach: TextSpan
+    pub unit: SelectUnit
+    /// Where the button went down.
+    pub press: (f32, f32)
+    /// The button is still held.
+    pub is_held: bool
+    /// The button was pressed once and the pointer hasn't left that place, so nothing is selected yet.
+    pub is_click: bool = false
+}
+
+pub fn TextSelection.span(s: TextSelection) -> TextSpan {
+    TextSpan { from: std.num.min(s.anchor.from, s.reach.from), to: std.num.max(s.anchor.to, s.reach.to) }
+}
+
+pub fn TextSelection.is_empty(s: TextSelection) -> bool { s.is_click || s.span().from >= s.span().to }
+
+/// What a text asks the app to do.
+@derive(Eq, Show)
+pub enum TextAct {
+    /// This is the window's selection now.
+    Select(TextSelection)
+    /// Forget the selection if it is this text's.
+    Forget { owner: str }
+    /// Put this on the clipboard.
+    Copy(str)
+    /// The wheel turned over a text in a list that the app scrolls itself, `list_h` high.
+    Scroll { dy: f32, list_h: f32 }
+}
+
+/// Carries out what is about the selection.
+pub fn TextAct.change(act: TextAct, mut selection: Option<TextSelection>) {
+    match act {
+        .Select(now) => selection = .Some(now.clone())
+        .Forget { owner } => if selection is .Some(s) && s.owner == owner { selection = .None }
+        .Copy(_) | .Scroll { .. } => {}
+    }
+}
+
+/// What texts need from the app besides their own words.
+pub struct TextTools {
+    pub fonts: FontWidths
+    pub selection: Option<TextSelection>
+}
+
+pub fn TextTools.new() -> TextTools { TextTools { fonts: FontWidths.new(), selection: .None } }
+
+/// The part of the text of `owner` that is selected, if there is one.
+pub fn TextTools.selected_in(t: TextTools, owner: str) -> Option<TextSpan> {
+    match t.selection {
+        .Some(s) if s.owner == owner && !s.is_empty() => .Some(s.span())
+        _ => .None
+    }
+}
+
+/// Where a selectable text stands.
+pub struct TextSpot {
+    /// Its name in the app's selection.
+    pub owner: str
+    /// The width that is there for it.
+    pub width: f32
+    /// The height of the list around it, if the app scrolls that itself with an `on_input`. The
+    /// wheel only reaches the innermost one of those, so the text has to pass it on.
+    pub list_h: Option<f32> = .None
+}
+
+/// The role of a text that can be selected, in the tree of `probe`.
+priv const TEXT_ROLE: str = "text"
+
+/// How far the pointer may move while a click is still a click.
+priv const STILL: f32 = 3.0
+
+priv fn is_word_char(c: u32) -> bool { c == 95u32 || is_wordy(c) }
+
+/// Letters and digits, and the apostrophes inside a word: "it's", "l’été". Characters are the
+/// layout's, so an accent or the rest of an emoji stays with what it belongs to.
+priv fn PlacedText.word_around(p: PlacedText, at: u64) -> TextSpan {
+    let text = p.styled.text
+    if at >= text.len() { return TextSpan { from: at, to: at } }
+    let kind = word_kind(text, at)
+    let (from, to) = p.layout.run_around(at) { other => word_kind(text, other) == kind }
+    TextSpan { from, to }
+}
+
+/// The kind of the character that starts at `at`: characters of one kind are selected together.
+priv fn word_kind(text: str, at: u64) -> u8 {
+    let c = std.text.scalar_at(text, at)
+    if c == 10u32 || c == 13u32 { return 0u8 }
+    if is_space(c) { return 1u8 }
+    if is_word_char(c) { return 2u8 }
+    let is_apostrophe = c == 39u32 || c == 0x2019u32
+    let end = next_cluster(text, at)
+    if !is_apostrophe || at == 0u64 || end >= text.len() { return 3u8 }
+    let before = std.text.scalar_at(text, text.floor_char_boundary(at - 1u64))
+    if (is_word_char(before) || is_mark(before)) && is_word_char(std.text.scalar_at(text, end)) { 2u8 } else { 3u8 }
+}
+
+/// Accents that combine with the letter before them.
+priv fn is_mark(c: u32) -> bool { c >= 0x0300u32 && c <= 0x036Fu32 }
+
+/// The line that `at` is in, without its break.
+priv fn line_around(text: str, at: u64) -> TextSpan {
+    let from = at
+    while from > 0u64 && text.byte(from - 1u64) != 10u8 { from -= 1u64 }
+    let to = at
+    while to < text.len() && text.byte(to) != 10u8 { to += 1u64 }
+    if to > from && to < text.len() && text.byte(to - 1u64) == 13u8 { to -= 1u64 }
+    TextSpan { from, to }
+}
+
+/// What a `unit` at this point of the page is.
+priv fn TextPage.unit_at(p: TextPage, x: f32, y: f32, unit: SelectUnit) -> TextSpan {
+    let .Some((n, row)) = p.nearest_line(x, y) else { return TextSpan { from: 0u64, to: 0u64 } }
+    let one = p.texts[n]
+    let start = one.at ?? 0u64
+    if unit is .Letter {
+        if y >= p.top() && y < p.height && one.is_right_to_left(row) {
+            let (from, to) = one.layout.row_bytes(row)
+            return TextSpan { from: start + from, to: start + to }
+        }
+        let at = if y < p.top() { 0u64 } else if y >= p.height { p.text.len() }
+            else if x - one.x >= one.width { start + one.layout.row_end(row) }
+            else { start + one.layout.nearest(row, x - one.x).at }
+        return TextSpan { from: at, to: at }
+    }
+    let at = one.layout.letter_at(row, x - one.x)
+    if one.styled.text.is_empty() { return TextSpan { from: start, to: start } }
+    let own = if unit is .Word { one.whole_rows(one.word_around(at)) } else { line_around(one.styled.text, at) }
+    TextSpan { from: start + own.from, to: start + own.to }
+}
+
+/// `part` with all of each row that has right-to-left letters, so that the highlight can't cover
+/// other words than the ones that are copied.
+priv fn PlacedText.whole_rows(p: PlacedText, part: TextSpan) -> TextSpan {
+    let out = part
+    for row in 0u64..p.layout.row_count() {
+        let (from, to) = p.layout.row_bytes(row)
+        if from >= part.to || to <= part.from || !p.is_right_to_left(row) { continue }
+        out = TextSpan { from: std.num.min(out.from, from), to: std.num.max(out.to, to) }
+    }
+    out
+}
+
+/// The words in this part of the page, as they are copied.
+pub fn TextPage.words_in(p: TextPage, part: TextSpan) -> str {
+    let from = p.text.floor_char_boundary(std.num.min(part.from, p.text.len()))
+    let to = p.text.floor_char_boundary(std.num.min(part.to, p.text.len()))
+    if from < to { "${p.text[from..to]}" } else { "" }
+}
+
+/// Adds a text that stays on one line, of which `at` shows the start: what is cut off at its right
+/// edge is still copied when the selection reaches that. For rows that draw their words themselves.
+pub fn TextPage.add_line(mut p: TextPage, text: str, font: ui.Font, at: ui.Rect, between: str, tools: TextTools, measure: |str, ui.Font| -> f32) {
+    p.height = at.y
+    let styled = plain_text(text, font.size_pt, font.face, ui.Color.clear())
+    let _ = p.put(move styled, at.x, std.f32.MAX, tools.fonts, measure)
+    let last = p.texts.len() - 1u64
+    p.texts[last].width = at.w
+    p.texts[last].line_h = at.h
+    p.height = at.bottom()
+    p.include(between)
+}
+
+/// Marks the node that was declared last as text to select, for the pointer's shape.
+pub fn mark_text<Msg>(mut v: ui.View<Msg>) { probe.note(mut v, .Role, TEXT_ROLE) }
+
+/// Answers what the pointer and the keyboard do to a page of text: call this from `View.on_input`
+/// of the node that the text is in. `x` and `y` are the event's place on the page.
+pub fn on_text_input<Msg>(ev: ui.InputEvent, x: f32, y: f32, page: TextPage, spot: TextSpot, tools: TextTools, on_text: fn(move TextAct) -> Msg) -> ui.Reply<Msg> {
+    let own: Option<TextSelection> = match tools.selection { .Some(s) if s.owner == spot.owner => .Some(s.clone()), _ => .None }
+    match ev.kind {
+        .Down { button, clicks } => {
+            if button != .Left { return .Pass }
+            let unit: SelectUnit = match clicks { 0u32 | 1u32 => .Letter, 2u32 => .Word, _ => .Line }
+            let here = page.unit_at(x, y, unit)
+            let (anchor, is_click) = match own { .Some(s) if ev.mods.shift => (s.anchor, false), _ => (here, unit is .Letter) }
+            .Send(on_text(.Select(TextSelection { owner: spot.owner.clone(), anchor, reach: here, unit, press: (x, y), is_held: true, is_click })))
+        }
+        .Move => {
+            let .Some(s) = own else { return .Pass }
+            if !s.is_held { return .Pass }
+            let reach = page.unit_at(x, y, s.unit)
+            // A hand that isn't still doesn't mean to select a letter.
+            let is_still = std.f32.abs(x - s.press.0) < STILL && std.f32.abs(y - s.press.1) < STILL
+            if s.is_click && is_still || !s.is_click && reach == s.reach { return .Take }
+            .Send(on_text(.Select(TextSelection { reach, is_click: false, ..s })))
+        }
+        .Up { .. } | .Cancel => {
+            let .Some(s) = own else { return .Pass }
+            if !s.is_held { return .Pass }
+            .Send(on_text(.Select(TextSelection { is_held: false, ..s })))
+        }
+        .Key { key: .Char { ch }, .. } => {
+            let is_copy = (ch == 99u32 || ch == 67u32) && (ev.mods.cmd || ev.mods.ctrl) && !ev.mods.opt && !ev.mods.shift
+            let .Some(s) = own else { return .Pass }
+            if !is_copy || s.is_empty() { return .Pass }
+            .Send(on_text(.Copy(page.words_in(s.span()))))
+        }
+        .Blur => if own is .Some(_) { .Send(on_text(.Forget { owner: spot.owner.clone() })) } else { .Pass }
+        .Wheel { dy, .. } => if spot.list_h is .Some(list_h) { .Send(on_text(.Scroll { dy, list_h })) } else { .Pass }
+        _ => .Pass
+    }
+}
+
+/// `on_text_input` for a row that can also be clicked. The page's words are selected, and a press
+/// on them that selects nothing is the row's `click`. The app must forget the selection then,
+/// for it still counts as held.
+pub fn on_row_input<Msg>(ev: ui.InputEvent, x: f32, y: f32, page: TextPage, spot: TextSpot, tools: TextTools, on_text: fn(move TextAct) -> Msg, move click: Msg) -> ui.Reply<Msg> {
+    if ev.kind is .Down { .. } && !page.is_on_words(x, y) { return .Pass }
+    if ev.kind is .Up { .. } && tools.selection is .Some(s) && s.owner == spot.owner && s.is_held && s.is_empty() { return .Send(move click) }
+    on_text_input(ev, x, y, page, spot, tools, on_text)
+}
+
+/// Whether the pointer is over text that can be selected, where it should look like an I.
+pub fn is_over_text<Msg>(w: ui.Scene<Msg>) -> bool { probe.is_over_role(w, TEXT_ROLE) }
+
+/// Whether this draw is there to ask the node `key`, declared in the open one, what an event does.
+/// Before each event `ui` draws the app once only to find that out, and shows nothing of it. A
+/// text needs its page only then, and to show what is selected.
+pub fn is_asked<Msg>(v: ui.View<Msg>, key: str) -> bool { v.input_request is .Some(asked) && asked.key == v.scope_id().child(key).bits }
+
+/// How far the wheel turned, if this draw is there to ask the node `key` about that.
+pub fn wheel_asked<Msg>(v: ui.View<Msg>, key: str) -> Option<f32> {
+    if is_asked(v, key) && v.input_request is .Some(asked) && asked.event.kind is .Wheel { dy, .. } { .Some(dy) } else { .None }
+}
+
+/// Stands in for the text `key` in a draw that asks somebody else, and says whether this is one.
+priv fn is_passed_over<Msg>(mut v: ui.View<Msg>, key: str) -> bool {
+    if !v.is_probe { return false }
+    v.col(key, ui.Box {}) { mut _v => }
+    !is_asked(v, key)
+}
+
+/// The page of a text that stays on one line, at this place in its row.
+pub fn line_page<Msg>(mut v: ui.View<Msg>, text: str, font: ui.Font, at: ui.Rect, tools: TextTools) -> TextPage {
+    let page = TextPage {}
+    page.add_line(text, font, at, "", tools) { part, font => v.measure_text(part, font) }
+    page
+}
+
+/// How high `selectable_text` gets.
+pub fn text_height<Msg>(mut v: ui.View<Msg>, text: str, font: ui.Font, width: f32, tools: TextTools) -> f32 {
+    let page = TextPage {}
+    page.put(plain_text(text, font.size_pt, font.face, ui.Color.clear()), 0.0, width, tools.fonts) { part, font => v.measure_text(part, font) }
+}
+
+/// Text of one look that can be selected, wrapped to its spot. Names itself after `key`.
+pub fn selectable_text<Msg>(mut v: ui.View<Msg>, key: str, text: str, font: ui.Font, color: ui.Color, spot: TextSpot, tools: TextTools, t: Theme, on_text: fn(move TextAct) -> Msg) {
+    if is_passed_over(mut v, key) { return }
+    let page = TextPage {}
+    page.height += page.put(plain_text(text, font.size_pt, font.face, color), 0.0, spot.width, tools.fonts) { part, font => v.measure_text(part, font) }
+    page.include("")
+    show_selectable_page(mut v, key, page, spot, tools, t, on_text)
+}
+
+/// `markdown_in` whose text can be selected across its paragraphs.
+pub fn selectable_markdown<Msg>(mut v: ui.View<Msg>, key: str, source: str, spot: TextSpot, tools: TextTools, t: Theme, on_text: fn(move TextAct) -> Msg) {
+    if is_passed_over(mut v, key) { return }
+    let page = markdown_page(source, spot.width, tools.fonts, t) { part, font => v.measure_text(part, font) }
+    show_selectable_page(mut v, key, page, spot, tools, t, on_text)
+}
+
+priv fn show_selectable_page<Msg>(mut v: ui.View<Msg>, key: str, page: TextPage, spot: TextSpot, tools: TextTools, t: Theme, on_text: fn(move TextAct) -> Msg) {
+    if !v.is_probe {
+        draw_page(mut v, key, page, tools.selected_in(spot.owner), t)
+        mark_text(mut v)
+    }
+    v.on_input { move ev => on_text_input(ev, ev.x, ev.y, page, spot, tools, on_text) }
+}
