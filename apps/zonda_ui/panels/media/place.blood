@@ -3,7 +3,7 @@
 namespace zonda_ui.panels.media
 
 /// Where a file goes. Without a place of its own a picture goes in the middle, and in a reel all goes to the playhead.
-@derive(Eq, Show)
+@derive(Copy, Eq, Show)
 pub struct Spot { at: Option<(f32, f32)> = .None, time: Option<zonda.time.Ticks> = .None }
 
 /// What the project itself doesn't say about a file.
@@ -62,37 +62,51 @@ pub fn plain_name(media: zonda.doc.SmartMedia) -> str {
     name
 }
 
+/// Why adding it now would do nothing, without working out what it would do.
+pub fn reason_against(desk: zonda_ui.Desk, media: zonda.doc.SmartMedia, known: Known) -> Option<CantPlace> {
+    if known.missing { return .Some(.Missing) }
+    let .Some(m) = desk.mirror else { return .Some(.NoOutput) }
+    let .Some(comp_id) = desk.active_composition_id() else { return .Some(.NoOutput) }
+    let .Some(comp) = m.project.compositions.get_view(comp_id) else { return .Some(.NoOutput) }
+    match comp.body {
+        .Static { pages } => {
+            if pages.is_empty() { return .Some(.NoOutput) }
+            match media.kind {
+                .Image => if known.unreadable { .Some(.Unreadable) } else { .None }
+                .Video | .Audio => .Some(.NeedsReel)
+                .Font => if (try font_on_picked_text(m.project, desk, comp_id, pages[open_page(desk, pages.view_of())], known)) is .Err(c) { .Some(c) } else { .None }
+            }
+        }
+        .Timed { .. } => {
+            if media.kind == .Font { return .Some(.NeedsText) }
+            if known.unreadable || media.kind != .Image && !(media.duration is .Some(d) && d > zonda.time.ZERO) { return .Some(.Unreadable) }
+            if media.kind == .Video && known.sound is .None { return .Some(.Reading) }
+            .None
+        }
+    }
+}
+
+priv fn open_page(desk: zonda_ui.Desk, pages: [zonda.doc.Page]) -> u64 { pages.find_index(|p| desk.page_id == .Some(p.id.clone())) ?? 0 }
+
 /// One undoable step that adds `media` to the output that is open, or gives the picked text this font.
 pub fn placing(desk: zonda_ui.Desk, media: zonda.doc.SmartMedia, known: Known, spot: Spot) -> zonda.proto.Transaction fails { CantPlace } {
-    if known.missing { fail .Missing }
+    if reason_against(desk, media, known) is .Some(why) { fail why }
     let commands = additions(desk, media, known, spot)?
     try { zonda.proto.Transaction.new(desk.say_about("media-tx-add", "name", plain_name(media)), move commands)? } catch { err => fail CantPlace.Refused { reason: err.message() } }
 }
 
+/// For what `reason_against` has nothing against.
 priv fn additions(desk: zonda_ui.Desk, media: zonda.doc.SmartMedia, known: Known, spot: Spot) -> Vec<zonda.proto.Command> fails { CantPlace } {
     let .Some(m) = desk.mirror else { fail .NoOutput }
     let .Some(comp_id) = desk.active_composition_id() else { fail .NoOutput }
     let .Some(comp) = m.project.compositions.get_view(comp_id) else { fail .NoOutput }
     match comp.body {
         .Static { pages } => {
-            if pages.is_empty() { fail .NoOutput }
-            let page = pages[pages.find_index(|p| desk.page_id == .Some(p.id.clone())) ?? 0]
-            match media.kind {
-                .Image => {
-                    if known.unreadable { fail .Unreadable }
-                    [.AddLayer { composition_id: comp_id, page_id: page.id.clone(), layer: picture_layer(page, media, spot) }]
-                }
-                .Video | .Audio => fail .NeedsReel
-                .Font => font_on_picked_text(m.project, desk, comp_id, page, known)?
-            }
+            let page = pages[open_page(desk, pages.view_of())]
+            if media.kind == .Font { return font_on_picked_text(m.project, desk, comp_id, page, known)? }
+            [.AddLayer { composition_id: comp_id, page_id: page.id.clone(), layer: picture_layer(page, media, spot) }]
         }
-        .Timed { timeline } => match media.kind {
-            .Font => fail .NeedsText
-            _ => {
-                if known.unreadable { fail .Unreadable }
-                in_reel(m.project, desk, comp_id, timeline, media, known, spot)?
-            }
-        }
+        .Timed { timeline } => in_reel(m.project, desk, comp_id, timeline, media, known, spot)?
     }
 }
 
@@ -148,8 +162,6 @@ priv fn in_reel(project: zonda.doc.Project, desk: zonda_ui.Desk, comp_id: str, t
         let .Some(length) = media.duration else { fail .Unreadable }
         length
     }
-    if whole <= zonda.time.ZERO { fail .Unreadable }
-    if media.kind == .Video && known.sound is .None { fail .Reading }
     // A video makes the reel longer when it has to. Other files end with it, unless there is nothing left.
     let left = timeline.duration.value - start.value
     let duration = if media.kind != .Video && left >= LEAST_TICKS && left < whole.value { zonda.time.Ticks.new(left) } else { whole }
