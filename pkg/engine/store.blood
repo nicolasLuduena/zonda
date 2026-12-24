@@ -89,6 +89,29 @@ pub fn ProjectStore.commit(
     tx: zonda.proto.Transaction,
     timestamp: str,
 ) -> zonda.proto.DocumentDiff needs { std.sys.Fs } fails { EngineError } {
+    let (staged, diff) = store.stage(tx, timestamp)?
+    store.persist_and_swap(move staged, 1, [])?
+    diff
+}
+
+/// What `commit` would leave: the project and its Copy Docs. It takes the same steps on a copy and
+/// fails with the same error, but stops before the first write, so neither the store nor the disk changes.
+pub fn ProjectStore.preview(
+    store: ProjectStore,
+    tx: zonda.proto.Transaction,
+    timestamp: str,
+) -> (zonda.doc.Project, Map<str, str>) needs { std.sys.Fs } fails { EngineError } {
+    let (staged, _) = store.stage(tx, timestamp)?
+    let _ = store.plan_writes(mut staged, 1, [])?
+    (staged.project(), staged.copy_docs())
+}
+
+/// `tx` applied to a copy of the project in memory.
+priv fn ProjectStore.stage(
+    store: ProjectStore,
+    tx: zonda.proto.Transaction,
+    timestamp: str,
+) -> (CommandBus, zonda.proto.DocumentDiff) needs { std.sys.Fs } fails { EngineError } {
     let staged = store.bus.clone()
     preload_transcripts_for_tx(store.project_dir, mut staged, tx, store.limits)?
     let diff = staged.commit(tx, timestamp)?
@@ -96,8 +119,7 @@ pub fn ProjectStore.commit(
     if next_copy_docs != store.bus.copy_docs() {
         preflight_copy_doc_targets(store.project_dir, store.bus.copy_docs(), next_copy_docs)?
     }
-    store.persist_and_swap(move staged, 1, [])?
-    diff
+    (staged, diff)
 }
 
 /// Atomically undoes the latest committed Transaction and persists `zonda.json` and history.
@@ -125,12 +147,22 @@ pub fn ProjectStore.redo(
     diff
 }
 
-priv fn ProjectStore.persist_and_swap(
-    mut store: ProjectStore,
-    move staged: CommandBus,
+/// The files that a staged change writes and removes.
+priv struct WritePlan {
+    history_json: str
+    copy_docs_to_write: Vec<str>
+    copy_docs_to_remove: Vec<str>
+    transcript_writes: Vec<TranscriptWrite>
+}
+
+/// Every check of a staged change, and what is to be written for it. Nothing is written here. The oldest
+/// undo entries leave `staged` when the history would grow too large.
+priv fn ProjectStore.plan_writes(
+    store: ProjectStore,
+    mut staged: CommandBus,
     min_undo_entries: u64,
     transcript_restores: Vec<RemovedTranscriptRestore>,
-) needs { std.sys.Fs } fails { EngineError } {
+) -> WritePlan needs { std.sys.Fs } fails { EngineError } {
     // Validate and serialize both payloads completely in memory before touching disk,
     // enforcing the same ParseLimits that open_with_limits enforces on reload.
     let project_json = try { staged.project().to_json_pretty()? } catch { e => fail .Doc(e) }
@@ -218,6 +250,19 @@ priv fn ProjectStore.persist_and_swap(
         transcript_restores,
         store.limits,
     )?
+    WritePlan { history_json, copy_docs_to_write: to_write, copy_docs_to_remove: to_remove, transcript_writes }
+}
+
+priv fn ProjectStore.persist_and_swap(
+    mut store: ProjectStore,
+    move staged: CommandBus,
+    min_undo_entries: u64,
+    transcript_restores: Vec<RemovedTranscriptRestore>,
+) needs { std.sys.Fs } fails { EngineError } {
+    let plan = store.plan_writes(mut staged, min_undo_entries, transcript_restores)?
+    let WritePlan { history_json, copy_docs_to_write: to_write, copy_docs_to_remove: to_remove, transcript_writes } = move plan
+    let prev_copy_docs = store.bus.copy_docs()
+    let next_copy_docs = staged.copy_docs()
 
     // Changed and new Copy Docs go first, then transcripts. From here on every failure puts back what was written.
     let written: Vec<str> = []

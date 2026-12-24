@@ -545,3 +545,76 @@ test "history.db is never created or modified by open, commit, undo, redo, or fa
         assert std.sys.Fs.read(db_path)? == sentinel
     }
 }
+
+/// Every file and folder under `dir`, with its bytes.
+priv fn folder_bytes(dir: str) -> str needs { std.sys.Fs } fails { std.sys.IoError } {
+    let names: Vec<str> = []
+    for e in std.sys.Fs.list(dir)? { names.push(e.name.clone()) }
+    std.Vec.sort(mut names)
+    let out = ""
+    for name in names {
+        let path = "$dir/$name"
+        out.push(if std.sys.Fs.stat(path)?.kind is .Dir { "$path\n${folder_bytes(path)?}" } else { "$path ${zonda.doc.sha256_bytes(std.sys.Fs.read(path)?)}\n" })
+    }
+    out
+}
+
+test "a preview shows exactly what the commit makes and leaves memory and disk alone" {
+    provide { std.sys.Host } {
+        let td = std.test.TempDir.new_in("/tmp", "zonda_store")?
+        defer std.test.TempDir.close_quiet(move td)
+        let dir = seed_store_project_dir(td.path(), "preview")?
+        let store = ProjectStore.open(dir)?
+        let _ = store.commit(zonda.proto.Transaction.single("Split", split_cmd("clip-1", 705_600_000, "clip-2", .None))?, "2026-12-15T10:05:00Z")?
+        let _ = store.commit(zonda.proto.Transaction.single("Title", zonda.proto.Command.SetProjectTitle { title: "Undone" })?, "2026-12-15T10:06:00Z")?
+        let _ = store.undo()?
+
+        let files = folder_bytes(dir)?
+        let project = store.project().to_json_pretty()?
+        let tx = zonda.proto.Transaction.new("Two", [
+            split_cmd("clip-1", 352_800_000, "clip-1b", .None),
+            zonda.proto.Command.SetProjectTitle { title: "Previewed" },
+        ])?
+        let (seen, docs) = store.preview(tx, "2026-12-15T10:10:00Z")?
+        assert folder_bytes(dir)? == files
+        assert store.project().to_json_pretty()? == project
+        assert store.revision() == 3 && store.undo_len() == 1 && store.redo_len() == 1
+
+        let _ = store.commit(tx, "2026-12-15T10:10:00Z")?
+        assert store.project().to_json_pretty()? == seen.to_json_pretty()?
+        assert store.copy_docs() == docs
+    }
+}
+
+test "a preview is refused with the error of the commit" {
+    provide { std.sys.Host } {
+        let td = std.test.TempDir.new_in("/tmp", "zonda_store")?
+        defer std.test.TempDir.close_quiet(move td)
+        let dir = seed_store_project_dir(td.path(), "preview-refused")?
+        // A project this small still opens, but no history fits next to it.
+        let size = std.sys.Fs.read("$dir/zonda.json")?.len()
+        let store = ProjectStore.open(dir)?
+        let tight = ProjectStore.open_with_limits(dir, zonda.doc.ParseLimits { max_bytes: size + 8, max_depth: 64 })?
+        let files = folder_bytes(dir)?
+        let missing = zonda.proto.Transaction.new("Missing", [
+            split_cmd("clip-1", 352_800_000, "clip-1b", .None), split_cmd("clip-none", 352_800_000, "clip-x", .None),
+        ])?
+        let long = zonda.proto.Transaction.single("Long", zonda.proto.Command.SetProjectTitle { title: "x".repeat(200) })?
+        for blank in [false, true] {
+            let at = if blank { " " } else { "2026-12-15T10:10:00Z" }
+            let shown = try store.preview(missing, at)
+            let made = try store.commit(missing, at)
+            let .Err(a) = shown else { assert false; return }
+            let .Err(b) = made else { assert false; return }
+            assert a == b
+        }
+        let shown = try tight.preview(long, "2026-12-15T10:10:00Z")
+        let made = try tight.commit(long, "2026-12-15T10:10:00Z")
+        let .Err(a) = shown else { assert false; return }
+        let .Err(b) = made else { assert false; return }
+        assert a is .Doc(.FileTooLarge { .. })
+        assert a == b
+        assert folder_bytes(dir)? == files
+        assert store.revision() == 0 && tight.revision() == 0
+    }
+}
