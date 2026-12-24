@@ -22,6 +22,9 @@
 // A cue and its place, which change together: published under a sequence lock by one thread.
 typedef struct { _Atomic uint64_t seq, cue, at; } Mark;
 
+// How loud the person wants it, in thousandths of full. Kept apart from `S`: it outlives the stream.
+static _Atomic uint32_t loudness = 1000;
+
 static struct {
     struct pw_thread_loop *loop;
     struct pw_stream *stream;
@@ -44,6 +47,7 @@ static struct {
 
     // The callback's own.
     uint32_t gain;     // 0..FADE
+    float level;       // follows `loudness`, by one step of the fade per sample, so that no change clicks
     uint64_t cue, base; // the cue that `read` is in, and its first sample
     uint64_t asked;    // the cue that it was last told to play
     bool begun;        // some of `cue` was heard
@@ -129,11 +133,14 @@ static uint64_t left(uint64_t r) {
 static uint32_t copy(float *out, uint32_t n, bool up) {
     uint64_t r = atomic_load_explicit(&S.read, memory_order_relaxed), have = left(r);
     uint32_t i = 0;
+    float loud = (float)atomic_load_explicit(&loudness, memory_order_relaxed) / 1000.0f;
     for (; i < n && i < have && (up || S.gain); i++) {
         if (!up) S.gain--;
         else if (S.gain < FADE) S.gain++;
         const float *s = &S.ring[((r + i) & (RING - 1)) * 2];
-        float g = S.mute ? 0.0f : (float)S.gain / FADE;
+        if (S.level < loud) S.level = S.level + 1.0f / FADE < loud ? S.level + 1.0f / FADE : loud;
+        else if (S.level > loud) S.level = S.level - 1.0f / FADE > loud ? S.level - 1.0f / FADE : loud;
+        float g = S.mute ? 0.0f : (float)S.gain / FADE * S.level;
         out[i * 2] = s[0] * g;
         out[i * 2 + 1] = s[1] * g;
     }
@@ -213,6 +220,7 @@ void player_sound_close(void) {
 uint64_t player_sound_open(uint64_t mute) {
     pw_init(NULL, NULL);
     S.mute = mute != 0;
+    S.level = (float)atomic_load_explicit(&loudness, memory_order_relaxed) / 1000.0f;
     S.loop = pw_thread_loop_new("zonda-sound", NULL);
     if (!S.loop) return 0;
     pw_thread_loop_lock(S.loop);
@@ -232,6 +240,11 @@ uint64_t player_sound_open(uint64_t mute) {
     pw_thread_loop_unlock(S.loop);
     if (!ok) { fprintf(stderr, "player: no sound output, playing silent\n"); player_sound_close(); }
     return ok;
+}
+
+// How loud to play from now on, in thousandths of full: 0 is silent. The clock goes on all the same.
+void player_sound_volume(uint64_t thousandths) {
+    atomic_store_explicit(&loudness, thousandths > 1000 ? 1000 : (uint32_t)thousandths, memory_order_relaxed);
 }
 
 // Plays `cue`, its first sample at `ns`.

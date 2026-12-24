@@ -94,6 +94,10 @@ pub struct Film {
     sound: bool
     deaf: bool = false
     playing: bool = false
+    /// At its end it goes on from the start. Otherwise it stops there, on its last frame.
+    loops: bool = true
+    /// It stopped there: `at` is within the last frame, and the place is the end.
+    rests: bool = false
     cue: u64 = 0
     /// The place of the cue, on the clock that keeps counting. The time never reads less.
     floor: i64 = 0
@@ -176,6 +180,7 @@ pub fn Film.edit(mut f: Film, project: zonda.doc.Project) needs { Media, std.sys
     let moved = duration != f.duration || clips != f.clips
     let heard = duration != f.duration || sounds != f.sounds
     let at = f.position()
+    let rested = f.rests
     f.duration = duration
     f.lacks = lacks
     f.clips = clips
@@ -185,7 +190,10 @@ pub fn Film.edit(mut f: Film, project: zonda.doc.Project) needs { Media, std.sys
         for lane in mut f.lanes { lane = FilmLane {} }
         for i in 0..f.lanes.len() { Media.film_lane_start(i, "", 0, 0) }
     }
-    if moved { f.wish = .None; f.goto(at) } else if heard { f.cue_at(f.at) }
+    if moved && rested && at.value >= duration && f.wish is .None {
+        f.go((f.at / duration + 1) * duration - 1)
+        f.rests = true
+    } else if moved { f.wish = .None; f.goto(at) } else if heard { f.cue_at(f.at) }
     f.forget_failed()
 }
 
@@ -279,6 +287,7 @@ pub fn Film.play(mut f: Film) needs { Media } {
     if !f.playing { f.grid.rested() }
     if f.fault is .Some(_) { f.again = true }
     if f.ended { f.go(f.at) } // the end is the start of the next round
+    if f.rests { f.go((f.at / f.duration + 1) * f.duration) }
     f.playing = true
 }
 
@@ -288,6 +297,9 @@ pub fn Film.pause(mut f: Film) needs { Media } {
     f.playing = false
     f.cue_at(f.at)
 }
+
+/// Whether it goes round and round, from now on.
+pub fn Film.set_looping(mut f: Film, loops: bool) { f.loops = loops }
 
 pub fn Film.is_playing(f: Film) -> bool { f.playing }
 
@@ -310,6 +322,7 @@ fn Film.goto(mut f: Film, to: zonda.time.Ticks) needs { Media } {
 fn Film.go(mut f: Film, t: i64) needs { Media } {
     f.settled = false
     f.ended = false
+    f.rests = false
     f.went_ns = 0
     for i in 0..f.lanes.len() {
         let l = f.lanes[i]
@@ -332,7 +345,7 @@ fn Film.cue_at(mut f: Film, t: i64) needs { Media } {
 /// The place on the timeline that is on the screen, or will be after a seek.
 pub fn Film.position(f: Film) -> zonda.time.Ticks {
     if f.wish is .Some(to) { return zonda.time.Ticks.new(std.num.clamp(to.value, 0, f.duration)) }
-    zonda.time.Ticks.new(if f.ended { f.duration } else { f.at % f.duration })
+    zonda.time.Ticks.new(if f.ended || f.rests { f.duration } else { f.at % f.duration })
 }
 
 pub fn Film.duration(f: Film) -> zonda.time.Ticks { zonda.time.Ticks.new(f.duration) }
@@ -371,6 +384,14 @@ pub fn Film.pump(mut f: Film, project: zonda.doc.Project, view: FilmView, mut sh
     }
     // Aim at the middle of the refresh: at an edge, a picture could land on either side of it.
     let t = std.num.max(f.clock(if f.exact { shown } else { shown + refresh / 2 }), f.at)
+    if f.playing && !f.loops && f.started_ns is .Some(_) && t / f.duration > f.floor / f.duration {
+        // Past the end, nothing is on any more. What is seen last is the last moment before it.
+        t = (f.floor / f.duration + 1) * f.duration - 1
+        f.playing = false
+        f.cue_at(t)
+        f.rests = true
+        f.settled = false // until its last picture is there
+    }
     f.fill_lanes(t)
     let on = zonda.time.Ticks.new(if f.ended && f.started_ns is .None { f.duration } else { t % f.duration })
     let why: Option<str> = .None
