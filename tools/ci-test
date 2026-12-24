@@ -1,8 +1,9 @@
 #!/bin/bash
-# Runs the tests of the packages it is given as CI does: all of them but those in LEFT_OUT.
-#   tools/ci-test apps/zonda_ui
-# Build zondad and zonda-mock-acp into out/ first. Without them many tests print "skipped" and pass, so
-# a "skipped" in the output is a failure here.
+# Runs the tests of the packages it is given as CI does: all of them but those in LEFT_OUT. It fails when
+# there is anything that it was asked to run and didn't.
+#   tools/ci-test apps/zonda_ui apps/text
+# Build zondad and zonda-mock-acp into out/ first for apps/zonda_ui. Without them some tests fail, and others
+# print "skipped" and pass, so a "skipped" in the output is a failure here.
 set -euo pipefail
 cd "$(dirname "$0")/.."
 
@@ -36,7 +37,9 @@ ALONE=(
 die() { echo "ci-test: $*" >&2; exit 1; }
 [ $# -gt 0 ] || { echo "usage: ci-test PACKAGE..." >&2; exit 2; }
 export ZONDA_DAEMON_BIN=$PWD/out/zondad ZONDA_MOCK_ACP_BIN=$PWD/out/zonda-mock-acp
-for bin in "$ZONDA_DAEMON_BIN" "$ZONDA_MOCK_ACP_BIN"; do [ -x "$bin" ] || die "build $bin first"; done
+for bin in "$ZONDA_DAEMON_BIN" "$ZONDA_MOCK_ACP_BIN"; do
+    [ -x "$bin" ] || echo "ci-test: $bin is not built, so the tests that start it will fail" >&2
+done
 
 # GitHub's runner leaves files of its own open in every program that it starts, and a test checks that
 # the daemon's programs get none.
@@ -45,35 +48,41 @@ for fd in "/proc/$$/fd"/*; do
     [ "$fd" -le 2 ] || [ "$fd" = 255 ] || exec {fd}>&-
 done
 
-all=$(tools/blood test --list --json "$@" | jq -r '.choices[].name')
-[ -n "$all" ] || die "no tests in $*"
-# Those of the names after the first argument that are tests of these packages. One that should be but
-# isn't has been renamed or removed.
-ours() {
-    local name package
-    for name in "${@:2}"; do
-        for package in $1; do
-            [[ $name == "${package##*/}".* ]] || continue
-            grep -qxF -- "$name" <<< "$all" || die "there is no test called: $name"
-            printf '%s\n' "$name"
-        done
-    done
-}
-left_out=$(ours "$*" "${LEFT_OUT[@]}")
-alone=$(ours "$*" "${ALONE[@]}")
-together=$(grep -vxF -f <(printf '%s\n' "${LEFT_OUT[@]}" "${ALONE[@]}") <<< "$all")
+# The names of all tests of the packages.
+all=
+for package in "$@"; do
+    [ -f "$package/package.blood" ] || die "not the folder of a package: $package"
+    list=$(tools/blood test --list --json "$package" | jq -r '.choices[].name') \
+        || { tools/blood test --list "$package" >&2 || true; die "Blood finds no tests in $package"; }
+    all+=$list$'\n'
+done
+all=$(LC_ALL=C sort -u <<< "${all%$'\n'}")
+
+# A name in the lists above that is no longer a test must not go unnoticed.
+for name in "${LEFT_OUT[@]}" "${ALONE[@]}"; do
+    package=${name%%.*}
+    [ -f "apps/$package/package.blood" ] || die "there is no package $package, for the test: $name"
+    [[ $'\n'$all != *$'\n'"$package".* ]] || grep -qxF -- "$name" <<< "$all" || die "there is no test called: $name"
+done
+# grep fails when it prints nothing.
+left_out=$(grep -xF -f <(printf '%s\n' "${LEFT_OUT[@]}") <<< "$all") || true
+alone=$(grep -xF -f <(printf '%s\n' "${ALONE[@]}") <<< "$all") || true
+together=$(grep -vxF -f <(printf '%s\n' "${LEFT_OUT[@]}" "${ALONE[@]}") <<< "$all") || true
+[ -n "$together$alone" ] || die "all tests of $* are left out"
 
 log=$(mktemp); trap 'rm -f "$log"' EXIT
 failed=0
-# Runs the tests named, one per line, at the same time.
+# Runs the tests named, one per line, at the same time. Blood may not answer from an earlier run.
 run() {
-    local name picks=()
+    local name n picks=()
     while IFS= read -r name; do picks+=(-k "$name"); done <<< "$1"
-    tools/blood test --exact --slowest 10 --show-output "${picks[@]}" 2>&1 | tee "$log" || failed=1
-    grep -q " picked=$((${#picks[@]} / 2)) " "$log" || { echo "ci-test: not every test ran" >&2; failed=1; }
+    n=$((${#picks[@]} / 2))
+    BLOOD_NO_VERDICT_CACHE=1 tools/blood test --exact --slowest 10 --show-output "${picks[@]}" 2>&1 | tee "$log" || failed=1
+    grep -qx "ok listed=0 picked=$n executed=$n passed=$n failed=0 skipped=0 refused=0" "$log" \
+        || { echo "ci-test: not all of these $n tests ran and passed" >&2; failed=1; }
     if grep '^skipped' "$log"; then echo "ci-test: the tests above did nothing" >&2; failed=1; fi
 }
-run "$together"
+[ -z "$together" ] || run "$together"
 while IFS= read -r name; do [ -z "$name" ] || run "$name"; done <<< "$alone"
 [ -z "$left_out" ] || printf 'Left out, for the reasons in tools/ci-test:\n%s\n' "$left_out"
 exit $failed
