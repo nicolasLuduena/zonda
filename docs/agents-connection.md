@@ -61,7 +61,7 @@ All `POST`, all answer `ChatAgentStatusResponse`. `project_dir` may be left out 
 Signing in:
 
 - The answer comes when it is over, with the state found by a fresh check. Without `method_id`, the agent's first `browser` method is used. If the chosen or only method is not `browser`, nothing is started and the answer is `signed_out`.
-- It ends after five minutes, or when the agent leaves more than 256 KiB of Zonda's answers unread. If it did not work, the answer is `signed_out` and `detail` says why.
+- It ends after five minutes, or when the agent leaves more than 256 KiB of Zonda's answers unread. If it did not work, the answer is `signed_out` and `detail` says why. `timed_out` is there, and `true`, when the five minutes were over.
 - Asking again for the same agent replaces the running sign-in, whose request gets 409. Hanging up ends the sign-in and its processes. Other agents, checks and installs go on.
 - An unknown `method_id` gets 400.
 - It always signs in anew, even when somebody is signed in already.
