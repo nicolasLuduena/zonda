@@ -377,6 +377,10 @@ fn ChatDesk.prepare_turn(
 
 fn ChatDesk.cancel(d: ChatDesk, who: u64, body: [u8]) -> Option<Reply> needs { std.sys.Clock, std.sys.Fs, std.sys.Stdio } fails { EditError } {
     let (project, thread) = named_chat(body)?
+    if d.cancel_start(project, thread) {
+        d.answer_cancel(who, RoomKey { id: 0, project, thread }, true)
+        return .None
+    }
     let sent = d.chats.with { mut c => c.post_to_turn(project, thread, .Cancel { who }) }
     if sent { return .None }
     // A chat that does not exist is an error, and one whose turn died with a daemon is mended.
@@ -446,15 +450,31 @@ fn ChatDesk.begin_close(d: ChatDesk, project: str, thread: str) -> Closing needs
     d.hold_file(project, thread)
     defer { d.let_go(project, thread) }
     let closing = d.chats.with { mut c => c.start_closing(project, thread) }
-    if closing is .Starting { room, asker } {
-        let key = RoomKey { id: room, project: project.clone(), thread: thread.clone() }
-        let live = d.chats.with { mut c => c.raw_turn(room) }
-        if live is .Some((turn, _)) {
-            let (_, told) = d.save_held_end(key, TurnEnd.stopped(.Cancelled, zonda.secrets.now_rfc3339()), .None)
-            d.report(.ChatTurn { project: project.clone(), change: -1 })
-            d.show_all(key, turn.turn_id, told)
-        }
-        d.refuse(asker, PROMPT_PATH, .SessionClosed)
-    }
+    d.end_start(project, thread, closing, false)
     closing
+}
+
+/// Ends what an agent that was starting was wanted for, and answers the client that wanted it. A
+/// prompt that the person cancelled counts as sent. For someone who holds the chat's file.
+fn ChatDesk.end_start(d: ChatDesk, project: str, thread: str, stopped: Closing, is_cancelled: bool) needs { std.sys.Clock, std.sys.Fs, std.sys.Stdio } {
+    let .Starting { room, asker, setter } = stopped else { return }
+    let key = RoomKey { id: room, project: project.clone(), thread: thread.clone() }
+    let live = d.chats.with { mut c => c.raw_turn(room) }
+    if live is .Some((turn, _)) {
+        if is_cancelled { d.answer_prompt(asker, key, turn.turn_id, turn.turn_index) }
+        let (_, told) = d.save_held_end(key, TurnEnd.stopped(.Cancelled, zonda.secrets.now_rfc3339()), .None)
+        d.report(.ChatTurn { project: project.clone(), change: -1 })
+        d.show_all(key, turn.turn_id, told)
+    }
+    if !is_cancelled { d.refuse(asker, PROMPT_PATH, .SessionClosed) }
+    d.refuse(setter, CONFIG_PATH, .SessionClosed)
+}
+
+/// Cancels a turn whose agent is only starting. That agent finds nobody.
+fn ChatDesk.cancel_start(d: ChatDesk, project: str, thread: str) -> bool needs { std.sys.Clock, std.sys.Fs, std.sys.Stdio } {
+    d.hold_file(project, thread)
+    defer { d.let_go(project, thread) }
+    let stopped = d.chats.with { mut c => c.start_cancelling(project, thread) }
+    d.end_start(project, thread, stopped, true)
+    stopped is .Starting { .. }
 }

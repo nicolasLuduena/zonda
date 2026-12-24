@@ -174,7 +174,7 @@ fn ChatDesk.run_turn(d: ChatDesk, key: RoomKey, move slot: SessionSlot, move sta
         left.close()
         return SessionSlot.empty()
     }
-    d.answer(who, PROMPT_PATH, Reply { status: 200, body: "{\"project_dir\":${quoted(key.project)},\"thread_id\":${quoted(key.thread)},\"turn_id\":${quoted(start.turn_id)},\"turn_index\":${start.turn_index}}" })
+    d.answer_prompt(who, key, start.turn_id, start.turn_index)
 
     let SessionSlot { session, record } = move left
     let .Some(agent) = move session else { return SessionSlot.empty() }
@@ -195,12 +195,16 @@ fn ChatDesk.run_turn(d: ChatDesk, key: RoomKey, move slot: SessionSlot, move sta
     kept
 }
 
+fn ChatDesk.answer_prompt(d: ChatDesk, who: u64, key: RoomKey, turn_id: str, turn_index: u64) {
+    d.answer(who, PROMPT_PATH, Reply { status: 200, body: "{\"project_dir\":${quoted(key.project)},\"thread_id\":${quoted(key.thread)},\"turn_id\":${quoted(turn_id)},\"turn_index\":${turn_index}}" })
+}
+
 /// Gives the prompt to the room's agent, starting one if need be. One that turns out to be gone is
 /// replaced once. A session that lacks the chat's earlier turns gets a recap of them first.
 fn ChatDesk.begin_prompt(d: ChatDesk, key: RoomKey, move slot: SessionSlot, start: TurnStart) -> Begun needs { std.sys.Clock, std.sys.Env, std.sys.Fs, std.sys.Process, std.sys.Random, std.sys.Stdio } {
     let afresh = start.afresh
     let is_retry = false
-    let had_agent = slot.session is .Some(_)
+    let had_agent = !afresh && slot.session is .Some(_)
     loop {
         // An agent that went away as soon as it was started may do so again in the same session.
         let last: Option<zonda.chats.AgentSession> = .None
@@ -224,7 +228,7 @@ fn ChatDesk.begin_prompt(d: ChatDesk, key: RoomKey, move slot: SessionSlot, star
                 match (try session.start_prompt_blocks_with_context(blocks, .Some(start.context.clone()))) {
                     .Ok(_) => (),
                     // The message goes first. The next one brings the recap.
-                    .Err(.MessageTooLarge { .. }) => { let _: Option<zonda.acp.PromptContentBlock> = try blocks.remove(0); recap = .None }
+                    .Err(.MessageTooLarge { .. }) => { blocks = [blocks[i].clone() for i in 1..blocks.len()]; recap = .None }
                     .Err(e) => fail e,
                 }
             }
@@ -468,11 +472,19 @@ fn ChatDesk.sync_preferences(d: ChatDesk, key: RoomKey, config: zonda.acp.Sessio
 fn ChatDesk.configure(d: ChatDesk, key: RoomKey, move slot: SessionSlot, change: ConfigChange) -> SessionSlot needs { std.sys.Clock, std.sys.Env, std.sys.Fs, std.sys.Process, std.sys.Random, std.sys.Stdio } {
     let afresh = change.afresh
     let is_retry = false
-    let probes = slot.session is .Some(_)
+    let probes = !afresh && slot.session is .Some(_)
     loop {
         let last: Option<zonda.chats.AgentSession> = .None
         if probes || !is_retry { last = slot.last(change.chat.session) }
+        d.chats.with { mut c => c.await_agent(key.id, change.who) }
         let got = try d.agent(key, move slot, change.profile, afresh, .None, change.preferences, OldChat { session: last, has_turns: change.chat.has_turns })
+        let who = d.chats.with { mut c => c.await_agent(key.id, NO_CLIENT) }
+        if who == NO_CLIENT {
+            // The chat was closed meanwhile, and the client has its answer.
+            if move got is .Ok(late) { late.close() }
+            let _ = d.leave(key.id)
+            return SessionSlot.empty()
+        }
         let ready = match move got {
             .Ok(s) => s,
             .Err(e) => { d.refuse_config(key, change.who, e); return SessionSlot.empty() }

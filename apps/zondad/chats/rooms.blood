@@ -60,6 +60,8 @@ struct Room {
     entered: bool = false,
     /// The client whose prompt is being started, or 0. Whoever takes it out must answer it.
     asker: u64 = NO_CLIENT,
+    /// The same for a client whose changed setting needs an agent, while that starts.
+    setter: u64 = NO_CLIENT,
     keeper: bool = false,
     /// The keeper takes no more orders and is on its way out.
     leaving: bool = false,
@@ -178,6 +180,13 @@ fn Chats.leave(mut c: Chats, id: u64) -> u64 {
     asker
 }
 
+/// Notes that an agent starts for a setting of client `who`, or with [[NO_CLIENT]] that it no longer
+/// does. Answers the client that was noted, or 0.
+fn Chats.await_agent(mut c: Chats, id: u64, who: u64) -> u64 {
+    let .Some(i) = c.at(id) else { return NO_CLIENT }
+    std.mem.replace(mut c.rooms[i].setter, who)
+}
+
 /// Whether the room is still what its chat's requests find.
 fn Chats.is_open(c: Chats, id: u64) -> bool {
     let .Some(i) = c.at(id) else { return false }
@@ -264,21 +273,34 @@ fn Chats.has_agent(c: Chats, project: str, thread: str) -> bool {
 enum Closing {
     /// The chat has no room.
     Nothing,
-    /// Its agent is starting for a prompt of `asker`. The room is detached.
-    Starting { room: u64, asker: u64 },
+    /// Its agent is starting for a prompt of `asker`, or a setting of `setter`. The room is detached.
+    Starting { room: u64, asker: u64, setter: u64 },
     /// It is closed once this room is empty.
     Under_way { room: u64 },
+}
+
+/// Lets an agent that is starting in the room at `i` find nobody.
+fn Chats.stop_start(mut c: Chats, i: u64, with_profile: bool) -> Closing {
+    let (room, asker, setter) = (c.rooms[i].id, c.rooms[i].asker, c.rooms[i].setter)
+    if asker == NO_CLIENT && setter == NO_CLIENT { return .Nothing }
+    c.rooms[i].asker = NO_CLIENT
+    c.rooms[i].setter = NO_CLIENT
+    c.detach(i, with_profile)
+    .Starting { room, asker, setter }
+}
+
+/// The same for the prompt of a chat whose turn is saved and has no agent yet.
+fn Chats.start_cancelling(mut c: Chats, project: str, thread: str) -> Closing {
+    let .Some(i) = c.find(project, thread) else { return .Nothing }
+    if c.rooms[i].asker == NO_CLIENT || c.rooms[i].live is .None { return .Nothing }
+    c.stop_start(i, true)
 }
 
 fn Chats.start_closing(mut c: Chats, project: str, thread: str) -> Closing {
     let .Some(i) = c.find(project, thread) else { return .Nothing }
     let id = c.rooms[i].id
-    if c.rooms[i].asker != NO_CLIENT {
-        let asker = c.rooms[i].asker
-        c.rooms[i].asker = NO_CLIENT
-        c.detach(i, false)
-        return .Starting { room: id, asker }
-    }
+    let starting = c.stop_start(i, false)
+    if starting is .Starting { .. } { return starting }
     if !c.rooms[i].closing {
         c.rooms[i].closing = true
         c.revoke(id)

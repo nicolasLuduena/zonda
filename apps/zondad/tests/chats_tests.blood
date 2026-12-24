@@ -136,7 +136,7 @@ fn Talk.let_go(t: Talk, thread: str) {
 }
 
 /// What a test does with a [[Talk]]. A closure cannot run beside a task.
-enum Scene { Streamed, Secret, Changed_secret, Permissions, Abandoned, Torn, Closed, Left, Unsaved, Token, Changed_skill, Late_secret, Half_prompt, Stuck, Pictures, Oversized, Reopened, Replayed, Unopened { how: str }, Forgetful, Switched, Foreign, Quitter }
+enum Scene { Streamed, Secret, Changed_secret, Permissions, Abandoned, Torn, Closed, Left, Unsaved, Token, Changed_skill, Late_secret, Half_prompt, Stuck, Pictures, Oversized, Reopened, Replayed, Unopened { how: str }, Forgetful, Switched, Foreign, Quitter, Tight, Stillborn, Failed_last, Hung_setting, Called_off }
 
 fn Scene.play(s: Scene, mut t: Talk) needs { std.sys.Clock, std.sys.Fs } fails { Failure, std.Malformed, std.sys.IoError } {
     match s {
@@ -163,6 +163,11 @@ fn Scene.play(s: Scene, mut t: Talk) needs { std.sys.Clock, std.sys.Fs } fails {
         .Switched => play_switched(mut t)?,
         .Foreign => play_foreign(mut t)?,
         .Quitter => play_quitter(mut t)?,
+        .Tight => play_tight(mut t)?,
+        .Stillborn => play_stillborn(mut t)?,
+        .Failed_last => play_failed_last(mut t)?,
+        .Hung_setting => play_hung_setting(mut t)?,
+        .Called_off => play_called_off(mut t)?,
     }
 }
 
@@ -211,7 +216,8 @@ fn with_chats(scene: Scene) needs { std.sys.Clock, std.sys.Env, std.sys.Fs, std.
 /// before `parts[1]`, and so on, with a last gate before the end of the turn. It ignores requests
 /// to stop, and keeps the lines it gets in the file `heard`. The file `can` has what it says it is
 /// capable of, `replay` what it sends before it goes on with a session `s-1`, `s-2`, and so on, and
-/// `reopening` what goes wrong with that. With a file `quits` it ends after its next turn.
+/// `reopening` what goes wrong with that. With a file `quits` it ends after its next turn, and with
+/// `stillborn` before its first. With `large` it takes its first prompt into the file `taken`.
 fn write_gated_agent(folder: str, parts: Vec<Vec<str>>) -> str needs { std.sys.Fs } fails { std.sys.IoError } {
     std.sys.Fs.make_dir_all(folder)?
     for i in 0..parts.len() {
@@ -239,7 +245,14 @@ while IFS= read -r line; do
       if [ -f "$dir/tools" ]; then can='"mcpCapabilities":{"http":true}'; else can=$(cat "$dir/can" 2>/dev/null); fi
       printf '{"jsonrpc":"2.0","id":%s,"result":{"protocolVersion":1,"agentCapabilities":{%s}}}\n' "$id" "$can" ;;
     *'"method":"session/new"'*)
+      if [ -f "$dir/stillborn" ]; then rm "$dir/stillborn"; exec 0<&-; dies=1; fi
       printf '{"jsonrpc":"2.0","id":%s,"result":{"sessionId":"s-%s"%s}}\n' "$id" "$(grep -c '"method":"session/new"' "$dir/heard")" "$(cat "$dir/config" 2>/dev/null)"
+      if [ "$dies" ]; then exit 0; fi
+      if [ -f "$dir/large" ]; then
+        # The shell reads byte by byte, which takes too long here.
+        rm "$dir/large"; head -n 1 > "$dir/taken"
+        printf '{"jsonrpc":"2.0",%s,"result":{"stopReason":"end_turn"}}\n' "$(grep -o '"id":[0-9]*' "$dir/taken" | head -n 1)"
+      fi
       if [ -f "$dir/stuck" ]; then rm "$dir/stuck"; wait_for "$dir/never"; fi ;;
     *'"method":"session/resume"'*|*'"method":"session/load"'*)
       cat "$dir/replay" 2>/dev/null
@@ -1069,4 +1082,137 @@ fn play_quitter(mut t: Talk) needs { std.sys.Clock, std.sys.Fs } fails { Failure
     while is_running(folder) && std.sys.Clock.now() < limit { std.sys.Clock.sleep(std.time.millis(20)) }
     has(t.turn(agent, "Two")?, ["turn_completed"])?
     sure_of(folder, [1, 1, 0, 0])?
+}
+
+test "a message that fits only without the recap goes alone, and the next one brings the recap" {
+    provide { Machine, std.tasks.PoolTasks } { with_chats(.Tight)? }
+}
+
+fn play_tight(mut t: Talk) needs { std.sys.Fs } fails { Failure, std.sys.IoError, std.Malformed } {
+    let folder = "${t.project}/agent"
+    let agent = write_quick_agent(folder, "\"promptCapabilities\":{\"image\":true}", [says("old answer ".repeat(1500))])?
+    t.start("chat", agent)?
+    has(t.turn(agent, "One")?, ["turn_completed"])?
+    t.close()?
+    // 4 KiB less than the limit in base64, and the recap takes 8.
+    let third = std.bytes.of_str("0".repeat((zonda.acp.DEFAULT_MAX_OUTBOUND_PROMPT_BYTES - 4096) / 4 * 3 / 3))
+    let files: Vec<str> = []
+    for i in 0u64..3 {
+        std.sys.Fs.write("${folder}/${i}.png", third)?
+        files.push("{\"kind\":\"local_file\",\"path\":${quoted("${folder}/${i}.png")}}")
+    }
+    std.sys.write_text("${folder}/large", "")?
+    let sent = t.ask(PROMPT_PATH, ",\"thread_id\":\"chat\",\"prompt\":\"Two\",\"program\":${quoted(agent)},\"attachments\":[${std.text.join(files, ",")}]")?
+    sent.is(200, "turn-2")?
+    has(t.event("\"event\":\"turn_")?, ["turn_completed"])?
+    let taken = std.sys.Fs.read_text("${folder}/taken")?
+    sure(taken.contains("\"Two\"") && !taken.contains("chat_recap"), "the message comes without a recap")?
+    lacks(t.read("chat")?, ["continues_with"])?
+    has(t.turn(agent, "Three")?, ["turn_completed"])?
+    has(t.turn(agent, "Four")?, ["turn_completed"])?
+    sure_of(folder, [2, 0, 0, 1])?
+    has(t.read("chat")?, ["\"continues_with\":\"mock\""])?
+}
+
+test "an agent that ends as soon as it is started is not asked for that session again" {
+    provide { Machine, std.tasks.PoolTasks } { with_chats(.Stillborn)? }
+}
+
+fn play_stillborn(mut t: Talk) needs { std.sys.Fs } fails { Failure, std.sys.IoError, std.Malformed } {
+    let (one, two) = ("${t.project}/one", "${t.project}/two")
+    let agent = write_quick_agent(one, RESUMES, [says("Hello")])?
+    let other = write_quick_agent(two, RESUMES, [says("Hola")])?
+    std.sys.write_text("${two}/stillborn", "")?
+    t.start("chat", agent)?
+    has(t.turn(agent, "One")?, ["turn_completed"])?
+    // The first agent is still there when the other one is chosen.
+    t.ask(PROMPT_PATH, ",\"thread_id\":\"chat\",\"prompt\":\"Two\",\"profile\":\"codex\",\"program\":${quoted(other)}")?.is(200, "turn-2")?
+    has(t.event("\"event\":\"turn_")?, ["turn_completed"])?
+    sure_of(two, [2, 0, 0, 1])?
+}
+
+test "a recap is sent when the latest turn failed too, and says that it did" {
+    provide { Machine, std.tasks.PoolTasks } { with_chats(.Failed_last)? }
+}
+
+fn play_failed_last(mut t: Talk) needs { std.sys.Fs } fails { Failure, std.sys.IoError, std.Malformed } {
+    let folder = "${t.project}/agent"
+    let agent = write_quick_agent(folder, "", [says("so far "), says("x".repeat(16 * 1024 * 1024))])?
+    t.start("chat", agent)?
+    has(t.turn(agent, "One")?, ["turn_failed"])?
+    lacks(t.read("chat")?, ["continues_with"])?
+    let _ = write_gated_agent(folder, [[says("Fine")]])?
+    has(t.turn(agent, "Two")?, ["turn_completed"])?
+    has(t.turn(agent, "Three")?, ["turn_completed"])?
+    sure_of(folder, [2, 0, 0, 1])?
+    has(std.sys.Fs.read_text("${folder}/heard")?, ["## Turn 1 (failed)", "so far"])?
+}
+
+/// Waits until the agent in `folder` was asked `times` times to load a session.
+fn until_loading(folder: str, times: u64) needs { std.sys.Clock, std.sys.Fs } fails { Failure, std.sys.IoError, std.Malformed } {
+    let limit = std.sys.Clock.now() + PATIENCE_NS
+    while asked_of(folder)?[2] < times {
+        if std.sys.Clock.now() >= limit { fail Failure { message: "the agent is not asked for its session" } }
+        std.sys.Clock.sleep(std.time.millis(10))
+    }
+}
+
+/// Less than an agent gets to reopen a session.
+const AT_ONCE_NS: u64 = 4_000_000_000
+
+test "neither a chat nor the daemon waits for a hanging agent that a changed setting started" {
+    provide { Machine, std.tasks.PoolTasks } { with_chats(.Hung_setting)? }
+}
+
+fn play_hung_setting(mut t: Talk) needs { std.sys.Clock, std.sys.Fs } fails { Failure, std.sys.IoError, std.Malformed } {
+    let folder = "${t.project}/agent"
+    let agent = write_quick_agent(folder, LOADS, [says("Hello")])?
+    t.start("chat", agent)?
+    has(t.turn(agent, "One")?, ["turn_completed"])?
+    t.close()?
+    std.sys.write_text("${folder}/reopening", "hangs")?
+    let change = ",\"thread_id\":\"chat\",\"fallback_permission_policy\":\"ask\",\"program\":${quoted(agent)}"
+    let first = t.send(CONFIG_PATH, change)
+    until_loading(folder, 1)?
+    let began = std.sys.Clock.now()
+    t.close()?
+    sure(std.sys.Clock.now() - began < AT_ONCE_NS, "the chat closes at once")?
+    sure(t.answer(first)?.status != 200, "the setting was not changed")?
+    sure(std.sys.Clock.now() - began < AT_ONCE_NS, "and who wanted that hears so at once")?
+    has(t.saved("chat")?, ["\"session_id\": \"s-1\""])?
+
+    let second = t.send(CONFIG_PATH, change)
+    until_loading(folder, 2)?
+    began = std.sys.Clock.now()
+    let _ = t.jobs.send(.Stop)
+    while !t.ended { t.listen()? }
+    sure(std.sys.Clock.now() - began < AT_ONCE_NS, "the daemon stops at once")?
+    sure([a.who for a in t.answers if a.who == second].len() == 1, "the second change has one answer")?
+}
+
+test "a prompt can be cancelled while its agent starts" {
+    provide { Machine, std.tasks.PoolTasks } { with_chats(.Called_off)? }
+}
+
+fn play_called_off(mut t: Talk) needs { std.sys.Clock, std.sys.Fs } fails { Failure, std.sys.IoError, std.Malformed } {
+    let folder = "${t.project}/agent"
+    let agent = write_quick_agent(folder, LOADS, [says("Hello")])?
+    t.start("chat", agent)?
+    has(t.turn(agent, "One")?, ["turn_completed"])?
+    t.close()?
+    std.sys.write_text("${folder}/reopening", "hangs")?
+    let who = t.send(PROMPT_PATH, ",\"thread_id\":\"chat\",\"prompt\":\"Two\",\"program\":${quoted(agent)}")
+    until_loading(folder, 1)?
+    let began = std.sys.Clock.now()
+    t.ask(CANCEL_PATH, ",\"thread_id\":\"chat\"")?.is(200, "\"cancelled\":true")?
+    t.answer(who)?.is(200, "turn-2")?
+    has(t.event("\"event\":\"turn_")?, ["turn_completed", "cancelled"])?
+    sure(std.sys.Clock.now() - began < AT_ONCE_NS, "the prompt is over at once")?
+    has(t.read("chat")?, ["\"status\":\"cancelled\""])?
+    // The chat takes the next one, in the same session.
+    std.sys.write_text("${folder}/reopening", "")?
+    has(t.turn(agent, "Three")?, ["turn_completed"])?
+    sure_of(folder, [1, 0, 2, 0])?
+    let prompts = [l.clone() for l in std.sys.Fs.read_text("${folder}/heard")?.split("\n") if l.contains("session/prompt")]
+    sure(prompts.len() == 2 && prompts[1].contains("Three"), "no agent hears of the cancelled one")?
 }
