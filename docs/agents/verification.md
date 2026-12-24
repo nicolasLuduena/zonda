@@ -183,6 +183,10 @@ Starter globs (test-author commits extend this list as acceptance tests and fixt
 - `blood/pkg/acp/acceptance_managed_auto_update_tests.blood`
 - `blood/apps/zondad/tests/chat_settings_tests.blood`
 - `blood/apps/zondad/tests/acceptance_managed_auto_update_tests.blood`
+- `blood/apps/player/film_scrub_play_tests.blood`
+- `blood/apps/zonda_ui/panels/player/scrub_play_tests.blood`
+- `blood/apps/zonda_ui/panels/timeline/scrub_play_tests.blood`
+- `blood/apps/zonda_ui/flows/scrub_play.desk`
 
 ## Threat model and adversarial checks
 

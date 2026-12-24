@@ -1,0 +1,98 @@
+/// Frozen acceptance and adversarial tests for issue #226 in `apps/player`:
+/// `Film.seek` (25% / 50% / 100%, settled and unsettled rapid drags) followed by `Film.play`
+/// under real-clock live refresh (`exact: false`) as well as exact mode.
+namespace player
+
+test "issue 226: Film real-clock playback starts and advances after 25%, 50%, and 100% seeks" {
+    provide {
+        Media, ui.WindowHost, ui.LinuxGpu, render.Wgpu, render.Memory, render.WgpuCallbacks, text.HarfBuzz, text.Memory, text.Pens, text.BundledFiles
+        std.Unsafe, std.sys.FsSys, std.sys.SystemFs, std.sys.SystemEnv, std.sys.Clock.Live, std.sys.SystemStdio
+    } {
+        let td = std.r#test.TempDir.with_prefix("film_issue226")?
+        defer std.r#test.TempDir.close_quiet(move td)
+        let dir = td.path().clone()
+        let p = show(dir)?
+        let sh = window()
+        defer sh.close()
+        let view = FilmView.whole(320, 180)
+        // Real-clock mode (exact: false), matching a real desktop window.
+        let f = Film.open(p, dir, "show", SLOT, .Off, false)?
+        defer f.close(mut sh)
+
+        // Settle initial frame at 0.
+        pump_live(mut f, p, view, mut sh, 80, ms(0))
+        assert f.is_settled() && f.position() == ms(0)
+
+        // 1. Seek to 25% (500ms of 2000ms), settle, then play -> advances past 750ms.
+        f.seek(ms(500))
+        for _ in 0u64..80 {
+            std.sys.Clock.sleep(std.time.nanos(HZ120))
+            let now = ui.WindowHost.now_ns()
+            let _ = f.pump(p, view, mut sh, now + 2 * HZ120, HZ120)
+            if f.is_settled() { break }
+        }
+        assert f.is_settled() && f.position() == ms(500)
+        let drawn_25 = f.stats().drawn
+        f.play()
+        pump_live(mut f, p, view, mut sh, 240, ms(750))
+        assert f.is_playing()
+        assert f.position() > ms(750)
+        assert f.stats().drawn > drawn_25
+        f.pause()
+
+        // 2. Rapid multi-seek drag ending at 50% (1000ms) -> play immediately without waiting to settle.
+        f.seek(ms(600))
+        let _ = f.pump(p, view, mut sh, ui.WindowHost.now_ns() + 2 * HZ120, HZ120)
+        f.seek(ms(800))
+        f.seek(ms(1000))
+        let drawn_50 = f.stats().drawn
+        f.play()
+        pump_live(mut f, p, view, mut sh, 240, ms(1250))
+        assert f.is_playing()
+        assert f.position() > ms(1250)
+        assert f.stats().drawn > drawn_50
+        f.pause()
+
+        // 3. Seek to 100% (2000ms = duration), settle, then play -> rewinds to 0 and advances past 250ms.
+        f.seek(ms(2000))
+        for _ in 0u64..80 {
+            std.sys.Clock.sleep(std.time.nanos(HZ120))
+            let now = ui.WindowHost.now_ns()
+            let _ = f.pump(p, view, mut sh, now + 2 * HZ120, HZ120)
+            if f.is_settled() { break }
+        }
+        assert f.is_settled() && f.position() == ms(2000)
+        let drawn_end = f.stats().drawn
+        f.play()
+        let rewound = false
+        for _ in 0u64..240 {
+            std.sys.Clock.sleep(std.time.nanos(HZ120))
+            let now = ui.WindowHost.now_ns()
+            let _ = f.pump(p, view, mut sh, now + 2 * HZ120, HZ120)
+            let pos = f.position()
+            if pos >= ms(250) && pos < ms(1500) { rewound = true; break }
+        }
+        assert rewound
+        assert f.is_playing()
+        assert f.stats().drawn > drawn_end
+        f.pause()
+
+        // 4. Adversarial: rapid unsettled drag ending at 100% (pending `wish == Some(2000ms)`) -> play immediately.
+        f.seek(ms(1400))
+        let _ = f.pump(p, view, mut sh, ui.WindowHost.now_ns() + 2 * HZ120, HZ120)
+        f.seek(ms(2000))
+        let drawn_unsettled_end = f.stats().drawn
+        f.play()
+        let rewound_unsettled = false
+        for _ in 0u64..240 {
+            std.sys.Clock.sleep(std.time.nanos(HZ120))
+            let now = ui.WindowHost.now_ns()
+            let _ = f.pump(p, view, mut sh, now + 2 * HZ120, HZ120)
+            let pos = f.position()
+            if pos >= ms(250) && pos < ms(1200) { rewound_unsettled = true; break }
+        }
+        assert rewound_unsettled
+        assert f.is_playing()
+        assert f.stats().drawn > drawn_unsettled_end
+    }
+}

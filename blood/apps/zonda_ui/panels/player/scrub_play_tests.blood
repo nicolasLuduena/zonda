@@ -1,0 +1,362 @@
+/// Frozen acceptance and adversarial tests for issue #226 in `zonda_ui.panels.player`:
+/// end-of-timeline Play rewind (`>= duration`), real-Film live-window pointer drag scrub
+/// to 25% / 50% / 100% followed by Play (button & Space), preview frame update on scrub,
+/// live window resize track bounds accuracy, and live ruler timecode during zero-rebuild playback.
+namespace zonda_ui.panels.player
+
+priv const REWIND_REELS: str = """
+    {"schema_version":1,"title":"Reels","created_at":"2026-12-15T00:00:00Z","updated_at":"2026-12-15T00:00:00Z",
+     "compositions":{
+       "long":{"id":"long","name":"Long","body":{"kind":"timed","timeline":{"width":1920,"height":1080,"background":{"r":0.0,"g":0.0,"b":0.0,"a":1.0},"frame_rate":{"num":60,"den":1},"duration":2822400000,"tracks":[]}}}},
+     "deliverables":{
+       "a-long":{"id":"a-long","name":"Long","composition_id":"long","format":"mp4","width":1920,"height":1080}}}
+    """
+
+priv fn scrub_seen(dir: str, json: str, revision: u64) -> zonda_ui.Picture fails { zonda.doc.DocError } {
+    let mirror = zonda_ui.Mirror { project_dir: dir.clone(), revision, can_undo: false, project: zonda.doc.Project.from_json_str(json)?, project_json: json.clone() }
+    zonda_ui.Picture { recent: [], mirror: .Some(move mirror), ws_live: true, commands_json: "", enabled_commands: [] }
+}
+
+priv fn scrub_player_stage() -> probe.Stage<zonda_ui.Shell, zonda_ui.Msg> fails { zonda.i18n.Error, zonda.doc.DocError } {
+    let s = probe.Stage.open(zonda_ui.Shell.new(zonda_ui.LaunchConfig { layout: .Some(.EditorFirst) }, true)?, zonda_ui.WINDOW_W, zonda_ui.WINDOW_H)
+    s.app.take_in(.Connected { pid: 1u32, port: 2u16, picture: scrub_seen("/projects/Reels", REWIND_REELS, 1)? })
+    s.app.errands.clear()
+    s.scene.invalidate()
+    s.pass(0.1)
+    s
+}
+
+priv fn scrub_stats(app: zonda_ui.Shell) -> player.FilmStats {
+    if app.panels.player.film is .Some(f) { f.stats() } else { player.FilmStats {} }
+}
+
+@derive(Copy)
+priv struct ScrubRefreshed { done: bool = false, builds: u64 = 0, paints: u64 = 0 }
+
+@inline
+priv fn scrub_refresh(
+    mut app: zonda_ui.Shell,
+    mut w: ui.Scene<zonda_ui.Msg>,
+    mut sh: ui.Window,
+    least: u64,
+    most: u64,
+    enough: |zonda_ui.Shell, ui.engine.FrameKind| -> bool,
+) -> ScrubRefreshed
+    needs { ui.WindowHost, player.Media, ui.LinuxGpu, render.Wgpu, render.Memory, render.WgpuCallbacks, text.TextFfi, std.Unsafe, std.sys.Fs, std.sys.Stdio, std.sys.Clock } {
+    let r = ScrubRefreshed {}
+    let due = ui.WindowHost.now_ns()
+    for i in 0..most {
+        due += REFRESH_NS
+        std.sys.Clock.sleep(std.time.nanos(due - std.num.min(due, ui.WindowHost.now_ns())))
+        let now = ui.WindowHost.now_ns()
+        w.input(mut app, ui.Input.Tick { now_ns: now })
+        let kind = app.refresh_window(mut w, mut sh, now)
+        match kind {
+            .Idle => {}
+            .Paint => r.paints += 1
+            _ => r.builds += 1
+        }
+        if i + 1 >= least && enough(app, kind) { r.done = true; break }
+    }
+    r
+}
+
+/// Reads all visible text inside `timeline-ruler-row` from the live declared scene buffer.
+/// Locates the row via a direct child (`ruler-tc-wrap` or `video-playhead-track`) because
+/// `timeline-ruler-row` is a top-level node inside `v.scope("timeline", ...)` whose `ui.Id`
+/// carries the synthetic scope segment.
+priv fn live_ruler_texts(w: ui.Scene<zonda_ui.Msg>) -> str {
+    let d = w.slab.v.decl
+    let anchor: Option<u64> = if find(d, "ruler-tc-wrap") is .Some(n) { .Some(n) } else { find(d, "video-playhead-track") }
+    let .Some(child) = anchor else { return "" }
+    let row = if d.parent[child] != ui.NO_NODE { d.parent[child].to_u64() } else { child }
+    let end = std.num.min(d.end[row].to_u64(), d.len())
+    let parts: Vec<str> = []
+    for i in row..end {
+        if d.text_len[i] > 0u32 && d.kind[i] is .Text | .Button {
+            let from = d.text_at[i].to_u64()
+            parts.push(std.text.from_utf8_lossy(d.bytes.view_of()[from..from + d.text_len[i].to_u64()]))
+        }
+    }
+    std.text.join(parts, " ")
+}
+
+/// Drags `video-playhead-track` in a live `ui.Scene` from `from_frac` to `to_frac`.
+priv fn live_drag_ruler(
+    mut app: zonda_ui.Shell,
+    mut w: ui.Scene<zonda_ui.Msg>,
+    mut sh: ui.Window,
+    from_frac: f32,
+    to_frac: f32,
+    steps: u64 = 6u64,
+) needs { ui.WindowHost, player.Media, ui.LinuxGpu, render.Wgpu, render.Memory, render.WgpuCallbacks, text.TextFfi, std.Unsafe, std.sys.Fs, std.sys.Stdio } {
+    let .Some(node) = find(w.slab.v.decl, "video-playhead-track") else { assert false; return }
+    let r = w.slab.shown.presented[node]
+    assert r.w > 100.0 && r.h > 4.0
+    let y = r.y + r.h * 0.5
+    let x0 = r.x + r.w * from_frac
+    let x1 = r.x + r.w * to_frac
+    w.input(mut app, ui.Input.Move { x: x0, y })
+    w.input(mut app, ui.Input.Down { x: x0, y })
+    let _ = app.refresh_window(mut w, mut sh, ui.WindowHost.now_ns())
+    for step in 1u64..=steps {
+        let frac = step.to_f32() / steps.to_f32()
+        let x = x0 + (x1 - x0) * frac
+        w.input(mut app, ui.Input.Move { x, y })
+        let _ = app.refresh_window(mut w, mut sh, ui.WindowHost.now_ns())
+    }
+    w.input(mut app, ui.Input.Up { x: x1, y })
+    let _ = app.refresh_window(mut w, mut sh, ui.WindowHost.now_ns())
+}
+
+/// Clicks `btn-transport-play-pause` in a live `ui.Scene`.
+priv fn live_click_play(
+    mut app: zonda_ui.Shell,
+    mut w: ui.Scene<zonda_ui.Msg>,
+    mut sh: ui.Window,
+) needs { ui.WindowHost, player.Media, ui.LinuxGpu, render.Wgpu, render.Memory, render.WgpuCallbacks, text.TextFfi, std.Unsafe, std.sys.Fs, std.sys.Stdio } {
+    let .Some(node) = find(w.slab.v.decl, "btn-transport-play-pause") else { assert false; return }
+    let r = w.slab.shown.presented[node]
+    assert r.w > 10.0 && r.h > 10.0
+    let x = r.x + r.w * 0.5
+    let y = r.y + r.h * 0.5
+    w.input(mut app, ui.Input.Move { x, y })
+    w.input(mut app, ui.Input.Down { x, y })
+    w.input(mut app, ui.Input.Up { x, y })
+    let _ = app.refresh_window(mut w, mut sh, ui.WindowHost.now_ns())
+}
+
+/// Whether the amber playhead line (0xE7, 0xA4, 0x3B) is visible at `(x, y)` in a 1x screenshot.
+priv fn has_amber_at(shot: zonda.picture.RgbaImageBuffer, x: f32, y: f32) -> bool {
+    let py = std.num.clamp(y.to_i64(), 0i64, shot.height.to_i64() - 1i64).to_u64()
+    let px = std.num.clamp(x.to_i64(), 0i64, shot.width.to_i64() - 2i64).to_u64()
+    let first = (py * shot.width.to_u64() + px) * 4u64
+    for at in [first, first + 4u64] {
+        if shot.pixels[at] == 0xE7u8 && shot.pixels[at + 1u64] == 0xA4u8 && shot.pixels[at + 2u64] == 0x3Bu8 {
+            return true
+        }
+    }
+    false
+}
+
+test "issue 226: Play at or past duration rewinds to 0, while Play before duration keeps timestamp" {
+    let s = scrub_player_stage()?
+    let dur = ms(4000)
+
+    // Exactly at duration -> Toggle (Play button) rewinds to 0 and starts playing.
+    s.app.panels.player.at = dur
+    s.app.panels.player.playing = false
+    s.app.desk.playhead = dur
+    s.play("[{\"key\": \"btn-transport-play-pause\"}]")?
+    assert s.app.panels.player.playing
+    assert s.app.panels.player.at == zonda.time.ZERO
+    assert s.app.panels.player.wish == .Some(zonda.time.ZERO)
+    assert s.app.desk.playhead == zonda.time.ZERO
+
+    // Pause mid-clip -> Toggle does NOT rewind when pausing.
+    s.app.panels.player.at = ms(1500)
+    s.play("[{\"key\": \"btn-transport-play-pause\"}]")?
+    assert !s.app.panels.player.playing && s.app.panels.player.at == ms(1500)
+
+    // Strictly past duration (adversarial) -> Space rewinds to 0 and plays.
+    s.app.panels.player.at = ms(5000)
+    s.app.panels.player.playing = false
+    s.play("[{\"type\": \"type\", \"text\": \" \"}]")?
+    assert s.app.panels.player.playing
+    assert s.app.panels.player.at == zonda.time.ZERO
+    assert s.app.panels.player.wish == .Some(zonda.time.ZERO)
+    assert s.app.desk.playhead == zonda.time.ZERO
+
+    // Just before end (duration - 1ms) -> Play must NOT rewind to 0.
+    s.app.panels.player.playing = false
+    s.app.panels.player.at = ms(3999)
+    s.app.panels.player.wish = .None
+    s.play("[{\"type\": \"type\", \"text\": \" \"}]")?
+    assert s.app.panels.player.playing
+    assert s.app.panels.player.at == ms(3999)
+}
+
+test "issue 226: real-film live window drag scrub to 25% and 50% then Play via button and Space advances frames" {
+    provide {
+        ui.WindowHost, player.Media, ui.LinuxGpu, render.Wgpu, render.Memory, render.WgpuCallbacks, std.Unsafe, text.HarfBuzz, text.Memory, text.Pens, text.BundledFiles
+        std.sys.FsSys, std.sys.SystemFs, std.sys.SystemEnv, std.sys.SystemStdio, std.sys.Clock.Live
+    } {
+        let td = std.r#test.TempDir.with_prefix("issue226_live_mid")?
+        defer std.r#test.TempDir.close_quiet(move td)
+        let dir = td.path().clone()
+        save_reel(dir)?
+
+        let app = zonda_ui.Shell.new(zonda_ui.LaunchConfig { layout: .Some(.EditorFirst) }, false)?
+        app.panels.player.sound = .Off
+        app.take_in(.Connected { pid: 1u32, port: 2u16, picture: scrub_seen(dir, std.sys.Fs.read_text(std.path.join(dir, "zonda.json"))?, 1)? })
+        app.errands.clear()
+
+        let sh = ui.Window.open(zonda_ui.WINDOW_W, zonda_ui.WINDOW_H, "issue226-mid", ui.tokens.Theme.Dark, ui.SurfaceMode.Headless { scale: .Scale1x })
+        defer {
+            app.panels.player.close(mut sh)
+            sh.close()
+        }
+        let w = ui.Scene.open<zonda_ui.Msg>(512, zonda_ui.WINDOW_W, zonda_ui.WINDOW_H)
+
+        let first = scrub_refresh(mut app, mut w, mut sh, 1, 600) { app, kind => kind is .Idle && scrub_stats(app).drawn == 1 }
+        assert first.done
+        assert sh.screenshot("$dir/at_0.png")
+        let shot_0 = zonda.picture.decode_png_bytes(std.sys.Fs.read("$dir/at_0.png")?)?
+
+        // 1. Drag scrub to 25% (~250ms) -> settle -> verify amber needle moves accurately -> click Play button -> advances ticks & draws frames.
+        live_drag_ruler(mut app, mut w, mut sh, 0.05, 0.25)
+        let settled_25 = scrub_refresh(mut app, mut w, mut sh, 1, 240) { app, _ => !app.panels.player.is_loading() }
+        assert settled_25.done
+        assert !app.panels.player.playing
+        let at_25 = app.panels.player.at
+        assert (at_25.value - ms(250).value).abs() <= ms(30).value
+
+        assert sh.screenshot("$dir/at_25.png")
+        let shot_25 = zonda.picture.decode_png_bytes(std.sys.Fs.read("$dir/at_25.png")?)?
+        let .Some(track_node) = find(w.slab.v.decl, "video-playhead-track") else { assert false; return }
+        let tr = w.slab.shown.presented[track_node]
+        let needle_x_25 = tr.x + normalized_progress(at_25, ms(1000)) * (tr.w - zonda_ui.panels.timeline.PLAYHEAD_NEEDLE_W)
+        assert has_amber_at(shot_25, needle_x_25, tr.y + tr.h * 0.5)
+
+        let drawn_before_25 = scrub_stats(app).drawn
+        live_click_play(mut app, mut w, mut sh)
+        assert app.panels.player.playing
+        let played_25 = scrub_refresh(mut app, mut w, mut sh, 1, 240) { app, _ => app.panels.player.at > zonda.time.Ticks.new(at_25.value + ms(220).value) }
+        assert played_25.done
+        assert app.panels.player.playing
+        assert scrub_stats(app).drawn > drawn_before_25
+
+        // 2. Drag scrub to 50% (~500ms) while playing -> verify preview frame changes -> press Space -> advances ticks & draws frames.
+        live_drag_ruler(mut app, mut w, mut sh, 0.25, 0.50)
+        let settled_50 = scrub_refresh(mut app, mut w, mut sh, 1, 240) { app, _ => !app.panels.player.is_loading() }
+        assert settled_50.done
+        assert !app.panels.player.playing
+        let at_50 = app.panels.player.at
+        assert (at_50.value - ms(500).value).abs() <= ms(30).value
+        assert sh.screenshot("$dir/at_50.png")
+        let shot_50 = zonda.picture.decode_png_bytes(std.sys.Fs.read("$dir/at_50.png")?)?
+        assert shot_50.pixels != shot_0.pixels
+
+        let drawn_before_50 = scrub_stats(app).drawn
+        w.input(mut app, ui.Input.Key { key: .Space, mods: ui.Mods {} })
+        let _ = app.refresh_window(mut w, mut sh, ui.WindowHost.now_ns())
+        assert app.panels.player.playing
+        let played_50 = scrub_refresh(mut app, mut w, mut sh, 1, 240) { app, _ => app.panels.player.at > zonda.time.Ticks.new(at_50.value + ms(220).value) }
+        assert played_50.done
+        assert scrub_stats(app).drawn > drawn_before_50
+
+        // 3. Adversarial: rapid drag scrub to 50% followed IMMEDIATELY by Space without waiting to settle.
+        live_drag_ruler(mut app, mut w, mut sh, 0.15, 0.50, 3u64)
+        let at_imm = app.panels.player.at
+        assert !app.panels.player.playing
+        let drawn_before_imm = scrub_stats(app).drawn
+        w.input(mut app, ui.Input.Key { key: .Space, mods: ui.Mods {} })
+        let _ = app.refresh_window(mut w, mut sh, ui.WindowHost.now_ns())
+        assert app.panels.player.playing
+        let played_imm = scrub_refresh(mut app, mut w, mut sh, 1, 240) { app, _ => app.panels.player.at > zonda.time.Ticks.new(at_imm.value + ms(200).value) }
+        assert played_imm.done
+        assert scrub_stats(app).drawn > drawn_before_imm
+    }
+}
+
+test "issue 226: real-film live window drag scrub to 100% then Play via button and Space rewinds to 0 and plays" {
+    provide {
+        ui.WindowHost, player.Media, ui.LinuxGpu, render.Wgpu, render.Memory, render.WgpuCallbacks, std.Unsafe, text.HarfBuzz, text.Memory, text.Pens, text.BundledFiles
+        std.sys.FsSys, std.sys.SystemFs, std.sys.SystemEnv, std.sys.SystemStdio, std.sys.Clock.Live
+    } {
+        let td = std.r#test.TempDir.with_prefix("issue226_live_end")?
+        defer std.r#test.TempDir.close_quiet(move td)
+        let dir = td.path().clone()
+        save_reel(dir)?
+
+        let app = zonda_ui.Shell.new(zonda_ui.LaunchConfig { layout: .Some(.EditorFirst) }, false)?
+        app.panels.player.sound = .Off
+        app.take_in(.Connected { pid: 1u32, port: 2u16, picture: scrub_seen(dir, std.sys.Fs.read_text(std.path.join(dir, "zonda.json"))?, 1)? })
+        app.errands.clear()
+
+        let sh = ui.Window.open(zonda_ui.WINDOW_W, zonda_ui.WINDOW_H, "issue226-end", ui.tokens.Theme.Dark, ui.SurfaceMode.Headless { scale: .Scale1x })
+        defer {
+            app.panels.player.close(mut sh)
+            sh.close()
+        }
+        let w = ui.Scene.open<zonda_ui.Msg>(512, zonda_ui.WINDOW_W, zonda_ui.WINDOW_H)
+
+        let first = scrub_refresh(mut app, mut w, mut sh, 1, 600) { app, kind => kind is .Idle && scrub_stats(app).drawn == 1 }
+        assert first.done
+
+        // Drag scrub to 100% (far-right end) -> Play button rewinds to 0 and advances frames.
+        live_drag_ruler(mut app, mut w, mut sh, 0.50, 1.15)
+        let settled_end = scrub_refresh(mut app, mut w, mut sh, 1, 240) { app, _ => !app.panels.player.is_loading() }
+        assert settled_end.done
+        assert !app.panels.player.playing
+        assert app.panels.player.at == ms(1000)
+
+        let drawn_before_btn = scrub_stats(app).drawn
+        live_click_play(mut app, mut w, mut sh)
+        assert app.panels.player.playing
+        assert app.panels.player.at < ms(200)
+        let played_btn = scrub_refresh(mut app, mut w, mut sh, 1, 240) { app, _ => app.panels.player.at >= ms(250) && app.panels.player.at < ms(950) }
+        assert played_btn.done
+        assert scrub_stats(app).drawn > drawn_before_btn
+
+        // Drag scrub to 100% again -> Space rewinds to 0 and advances frames.
+        live_drag_ruler(mut app, mut w, mut sh, 0.40, 1.15)
+        let settled_end2 = scrub_refresh(mut app, mut w, mut sh, 1, 240) { app, _ => !app.panels.player.is_loading() }
+        assert settled_end2.done
+        assert app.panels.player.at == ms(1000)
+
+        let drawn_before_space = scrub_stats(app).drawn
+        w.input(mut app, ui.Input.Key { key: .Space, mods: ui.Mods {} })
+        let _ = app.refresh_window(mut w, mut sh, ui.WindowHost.now_ns())
+        assert app.panels.player.playing
+        assert app.panels.player.at < ms(200)
+        let played_space = scrub_refresh(mut app, mut w, mut sh, 1, 240) { app, _ => app.panels.player.at >= ms(250) && app.panels.player.at < ms(950) }
+        assert played_space.done
+        assert scrub_stats(app).drawn > drawn_before_space
+    }
+}
+
+test "issue 226: real-film live window ruler timecode updates on scrub and during zero-rebuild playback" {
+    provide {
+        ui.WindowHost, player.Media, ui.LinuxGpu, render.Wgpu, render.Memory, render.WgpuCallbacks, std.Unsafe, text.HarfBuzz, text.Memory, text.Pens, text.BundledFiles
+        std.sys.FsSys, std.sys.SystemFs, std.sys.SystemEnv, std.sys.SystemStdio, std.sys.Clock.Live
+    } {
+        let td = std.r#test.TempDir.with_prefix("issue226_live_tc")?
+        defer std.r#test.TempDir.close_quiet(move td)
+        let dir = td.path().clone()
+        save_reel(dir)?
+
+        let app = zonda_ui.Shell.new(zonda_ui.LaunchConfig { layout: .Some(.EditorFirst) }, false)?
+        app.panels.player.sound = .Off
+        app.take_in(.Connected { pid: 1u32, port: 2u16, picture: scrub_seen(dir, std.sys.Fs.read_text(std.path.join(dir, "zonda.json"))?, 1)? })
+        app.errands.clear()
+
+        let sh = ui.Window.open(zonda_ui.WINDOW_W, zonda_ui.WINDOW_H, "issue226-tc", ui.tokens.Theme.Dark, ui.SurfaceMode.Headless { scale: .Scale1x })
+        defer {
+            app.panels.player.close(mut sh)
+            sh.close()
+        }
+        let w = ui.Scene.open<zonda_ui.Msg>(512, zonda_ui.WINDOW_W, zonda_ui.WINDOW_H)
+
+        let first = scrub_refresh(mut app, mut w, mut sh, 1, 600) { app, kind => kind is .Idle && scrub_stats(app).drawn == 1 }
+        assert first.done
+        assert live_ruler_texts(w).contains("00:00:00.000")
+
+        // Scrub to 25%: ruler timecode updates to the scrubbed timestamp.
+        live_drag_ruler(mut app, mut w, mut sh, 0.05, 0.25)
+        let settled = scrub_refresh(mut app, mut w, mut sh, 1, 240) { app, _ => !app.panels.player.is_loading() }
+        assert settled.done
+        let at_25 = app.panels.player.at
+        let tc_25 = format_timecode(at_25)
+        assert tc_25 != "00:00:00.000"
+        assert live_ruler_texts(w).contains(tc_25)
+
+        // Start playback from 25%: ruler timecode advances live during playback (not frozen at 00:00:00.000 or at_25).
+        live_click_play(mut app, mut w, mut sh)
+        let played = scrub_refresh(mut app, mut w, mut sh, 1, 240) { app, _ => app.panels.player.at > zonda.time.Ticks.new(at_25.value + ms(250).value) }
+        assert played.done
+        let live_tc = live_ruler_texts(w)
+        assert live_tc.contains(format_timecode(app.panels.player.at))
+        assert !live_tc.contains("00:00:00.000")
+    }
+}
