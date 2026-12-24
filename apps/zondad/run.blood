@@ -1,8 +1,7 @@
 namespace zondad
 
-/// Dedicated worker count for slow `/v1/chats/agent-status` probes so they never occupy
-/// the shared 8-worker general HTTP pool.
-const AGENT_STATUS_WORKERS: u64 = 3
+/// How many agents may be installed at once.
+const INSTALL_WORKERS: u64 = 4
 
 /// How long chats and jobs may take to save and end once the daemon stops.
 const STOP_MS: u64 = 10_000
@@ -23,6 +22,11 @@ fn run(mut f: Front, signals: std.sys.SignalWatcher, folder: str, me: Discovery,
     defer { std.sync.Channel.release(move agent_status_jobs) }
     let agent_install_jobs = std.sync.Channel.new<Job>(0)
     defer { std.sync.Channel.release(move agent_install_jobs) }
+    let agent_update_jobs = std.sync.Channel.new<Job>(0)
+    defer { std.sync.Channel.release(move agent_update_jobs) }
+    let agent_sign_in_jobs = std.sync.Channel.new<Job>(0)
+    defer { std.sync.Channel.release(move agent_sign_in_jobs) }
+    let agent_cells = std.Vec.zeroed_atomic_u64(AGENT_CELLS)
     let secret_jobs = std.sync.Channel.new<SecretRefreshJob>(0)
     defer { std.sync.Channel.release(move secret_jobs) }
     let done = std.sync.Channel.new<Done>(0)
@@ -36,9 +40,9 @@ fn run(mut f: Front, signals: std.sys.SignalWatcher, folder: str, me: Discovery,
     let mask_turns = std.sync.Channel.new<()>(MAX_MASK_DECODES)
     defer { std.sync.Channel.release(move mask_turns) }
     for _ in 0..MAX_MASK_DECODES { let _ = mask_turns.send(()) }
-    let install_lock = std.sync.Channel.new<()>(1)
+    let install_lock = std.sync.Channel.new<()>(INSTALL_WORKERS)
     defer { std.sync.Channel.release(move install_lock) }
-    let _ = install_lock.send(())
+    for _ in 0..INSTALL_WORKERS { let _ = install_lock.send(()) }
     let secrets_lock = std.sync.Shared.new_mutex<u8>(0u8)
     defer { std.sync.Shared.release_mutex<u8>(move secrets_lock) }
     let edit_jobs = std.sync.Channel.new<EditJob>(0)
@@ -64,11 +68,12 @@ fn run(mut f: Front, signals: std.sys.SignalWatcher, folder: str, me: Discovery,
     let chats = std.sync.Mutex.new(Chats.new())
     defer { Chats.release(std.sync.Mutex.into_inner(move chats)) }
     let guard = std.sys.Process.self_path() ?? ""
+    f.guard = guard.clone()
     scope {
         let workers = Vec.new_linear<std.tasks.Task<(), std.tasks.NoError>>()
-        // One `fork` for three kinds of worker: Blood 0.0.19 does not build a scope with more than
+        // One `fork` for all these kinds of worker: Blood 0.0.19 does not build a scope with more than
         // eight of them in its text.
-        for n in 0..WORKERS + AGENT_STATUS_WORKERS + 1 {
+        for n in 0..WORKERS + INSTALL_WORKERS + 1 + AGENT_STATUS_WORKERS + SIGN_IN_WORKERS {
             workers.push_linear(fork {
                 let lk = secrets_lock.share()
                 defer { std.sync.Shared.release_mutex<u8>(move lk) }
@@ -76,10 +81,14 @@ fn run(mut f: Front, signals: std.sys.SignalWatcher, folder: str, me: Discovery,
                 defer { std.sync.Shared.release_mutex<PluginCache>(move pc) }
                 if n < WORKERS {
                     work(jobs, done, install_lock, lk, mask_turns, pc, waker)
-                } else if n < WORKERS + AGENT_STATUS_WORKERS {
-                    work(agent_status_jobs, done, install_lock, lk, mask_turns, pc, waker)
-                } else {
+                } else if n < WORKERS + INSTALL_WORKERS {
                     work(agent_install_jobs, done, install_lock, lk, mask_turns, pc, waker)
+                } else if n == WORKERS + INSTALL_WORKERS {
+                    work(agent_update_jobs, done, install_lock, lk, mask_turns, pc, waker)
+                } else if n <= WORKERS + INSTALL_WORKERS + AGENT_STATUS_WORKERS {
+                    work_agents(agent_status_jobs, done, install_lock, agent_cells, waker)
+                } else {
+                    work_agents(agent_sign_in_jobs, done, install_lock, agent_cells, waker)
                 }
             })
         }
@@ -102,7 +111,7 @@ fn run(mut f: Front, signals: std.sys.SignalWatcher, folder: str, me: Discovery,
             workers.push_linear(fork { work_media_jobs(media_queue, done, commit_lock, cancels, own.clone(), waker) })
         }
         workers.push_linear(fork { work_exports(export_jobs, done, waker, export_cancel) })
-        f.turn(signals, folder, me, jobs, agent_status_jobs, agent_install_jobs, secret_jobs, edit_jobs, transcript_jobs, transcript_stop, tool_jobs, media_queue, cancels, export_jobs, export_cancel, chat_jobs, done)
+        f.turn(signals, folder, me, jobs, agent_status_jobs, agent_install_jobs, agent_update_jobs, agent_sign_in_jobs, agent_cells, secret_jobs, edit_jobs, transcript_jobs, transcript_stop, tool_jobs, media_queue, cancels, export_jobs, export_cancel, chat_jobs, done)
         // A worker may be asking us for something, and nobody answers any more.
         f.hang_up_all()
         // An agent that is only starting cannot be told to stop. The system ends it with us.
@@ -119,6 +128,8 @@ fn run(mut f: Front, signals: std.sys.SignalWatcher, folder: str, me: Discovery,
         std.sync.Channel.close(jobs)
         std.sync.Channel.close(agent_status_jobs)
         std.sync.Channel.close(agent_install_jobs)
+        std.sync.Channel.close(agent_update_jobs)
+        std.sync.Channel.close(agent_sign_in_jobs)
         std.sync.Channel.close(secret_jobs)
         std.sync.Channel.close(media_queue)
         for w in move workers { std.tasks.Task.join_ok(move w) }
@@ -140,6 +151,7 @@ fn work(
         let result: Done = match move job {
             // A folder that is not there yet goes by the name it was given.
             .Resolve { who, path } => Done.Resolved { who, path: if std.sys.Fs.exists(path) ?? false { std.sys.Fs.resolve(path) ?? path } else { path } },
+            .Sign_in { .. } => continue,
             .Forget_plugins { project } => { forget_project_plugins(plugin_cache, project); continue },
             .Check_agent_updates { agents_dir } => {
                 let kinds: Vec<zonda.acp.AgentProfileKind> = [.ClaudeCode, .GeminiCli, .Codex, .OpenCode]
@@ -203,6 +215,9 @@ fn Front.turn(
     jobs: std.sync.Channel<Job>,
     agent_status_jobs: std.sync.Channel<Job>,
     agent_install_jobs: std.sync.Channel<Job>,
+    agent_update_jobs: std.sync.Channel<Job>,
+    agent_sign_in_jobs: std.sync.Channel<Job>,
+    agent_cells: Vec<std.sync.Atomic<u64>>,
     secret_jobs: std.sync.Channel<SecretRefreshJob>,
     edit_jobs: std.sync.Channel<EditJob>,
     transcript_jobs: std.sync.Channel<TranscriptJob>,
@@ -244,6 +259,11 @@ fn Front.turn(
         for job in move given_status { let _ = agent_status_jobs.send(move job) }
         let given_install = std.mem.take(mut f.agent_install_jobs)
         for job in move given_install { let _ = agent_install_jobs.send(move job) }
+        let given_updates = std.mem.take(mut f.agent_update_jobs)
+        for job in move given_updates { let _ = agent_update_jobs.send(move job) }
+        mark_agent_cells(agent_cells, std.mem.take(mut f.sign_ins.marks))
+        let given_sign_ins = std.mem.take(mut f.agent_sign_in_jobs)
+        for job in move given_sign_ins { let _ = agent_sign_in_jobs.send(move job) }
         let given_secrets = std.mem.take(mut f.secret_jobs)
         for job in move given_secrets { let _ = secret_jobs.send(move job) }
         let given_media = std.mem.take(mut f.media.queue)
@@ -269,6 +289,8 @@ fn Front.turn(
         if last_call is .None {
             last_call = .Some(f.now.ms + STOP_MS)
             f.say_goodbye()
+            f.sign_ins.stop()
+            mark_agent_cells(agent_cells, std.mem.take(mut f.sign_ins.marks))
             f.stop_media_jobs()
             cancel_media_jobs(cancels, std.mem.take(mut f.media.stops))
             let _ = chat_jobs.send(.Stop)

@@ -137,7 +137,7 @@ fn Talk.let_go(t: Talk, thread: str) {
 
 /// What a test does with a [[Talk]]. A closure cannot run beside a task.
 @derive(Copy)
-enum Scene { Streamed, Secret, Changed_secret, Permissions, Abandoned, Torn, Closed, Left, Unsaved, Token, Changed_skill, Late_secret, Half_prompt, Stuck, Titles, Renamed_running, Idle_title, Not_begun, Old_title, Secret_title, Refused_title, Before_restart, After_restart, Listed_secret, Ordinary_names, Start_answer, Rename_race, Odd_titles, Last_words }
+enum Scene { Streamed, Secret, Changed_secret, Permissions, Abandoned, Torn, Closed, Left, Unsaved, Token, Changed_skill, Late_secret, Half_prompt, Stuck, Titles, Renamed_running, Idle_title, Not_begun, Old_title, Secret_title, Refused_title, Before_restart, After_restart, Listed_secret, Ordinary_names, Start_answer, Rename_race, Odd_titles, Last_words, Signed_out }
 
 fn Scene.play(s: Scene, mut t: Talk) needs { std.sys.Clock, std.sys.Fs } fails { Failure, std.Malformed, std.sys.IoError } {
     match s {
@@ -170,6 +170,7 @@ fn Scene.play(s: Scene, mut t: Talk) needs { std.sys.Clock, std.sys.Fs } fails {
         .Rename_race => play_rename_race(mut t)?,
         .Odd_titles => play_odd_titles(mut t)?,
         .Last_words => play_last_words(mut t)?,
+        .Signed_out => play_signed_out(mut t)?,
     }
 }
 
@@ -600,6 +601,48 @@ fn play_stuck(mut t: Talk) needs { std.sys.Fs } fails { Failure, std.sys.IoError
     sure(heard.split("\"method\":\"initialize\"").len() == 3, "a second agent was started")?
     has(heard, ["Again"])?
     lacks(heard, ["0123456789"])?
+}
+
+test "a prompt that needs its user to sign in ends as a turn that says so, and the next one after that works" {
+    provide { Machine, std.tasks.PoolTasks } { with_chats(.Signed_out)? }
+}
+
+/// The agent works while the file `in` is there.
+fn play_signed_out(mut t: Talk) needs { std.sys.Fs } fails { Failure, std.sys.IoError, std.Malformed } {
+    let folder = "${t.project}-out"
+    std.sys.Fs.make_dir_all(folder)?
+    let script = "#!/bin/sh\nD='$folder'\n"
+    script.push(r###"answer() { printf '{"jsonrpc":"2.0","id":%s,%s}\n' "$id" "$1"; }
+OUT='"error":{"code":-32000,"message":"Authentication required"}'
+while IFS= read -r line; do
+  id=${line#*\"id\":}; id=${id%%[,\}]*}
+  case "$line" in
+    *'"method":"initialize"'*) answer '"result":{"protocolVersion":1}' ;;
+    *'"method":"session/new"'*) if [ -e "$D/in" ]; then answer '"result":{"sessionId":"s"}'; else answer "$OUT"; fi ;;
+    *'"method":"session/prompt"'*) if [ -e "$D/in" ]; then answer '"result":{"stopReason":"end_turn"}'; else answer "$OUT"; fi ;;
+  esac
+done
+"###)
+    write_exec_script("$folder/agent.sh", script)?
+    let said = "\"event\":\"turn_failed\",\"error\":${quoted(SIGNED_OUT)}"
+    t.start("out", "$folder/agent.sh")?
+    // Before the agent is any use.
+    t.prompt("out", "Make a poster")?.is(200, "\"turn_id\":\"turn-1\"")?
+    let _ = t.event(said)?
+    has(t.saved("out")?, ["Make a poster", SIGNED_OUT, "\"failed\""])?
+    has(t.read("out")?, ["Make a poster", SIGNED_OUT])?
+    // Signed in.
+    std.sys.write_text("$folder/in", "")?
+    t.prompt("out", "Now make it")?.is(200, "\"turn_id\":\"turn-2\"")?
+    let _ = t.event("\"event\":\"turn_completed\"")?
+    // Signed out behind the back of an agent that runs.
+    std.sys.Fs.remove("$folder/in")?
+    t.prompt("out", "And a reel")?.is(200, "\"turn_id\":\"turn-3\"")?
+    let _ = t.event(said)?
+    has(t.saved("out")?, ["Make a poster", "Now make it", "And a reel"])?
+    std.sys.write_text("$folder/in", "")?
+    t.prompt("out", "Go on")?.is(200, "\"turn_id\":\"turn-4\"")?
+    let _ = t.event("\"event\":\"turn_completed\"")?
 }
 
 test "a turn that cannot be saved is shown as failed with its text, and saved when that works again" {

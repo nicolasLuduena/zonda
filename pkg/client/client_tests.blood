@@ -594,6 +594,53 @@ test "oversized response, chunked decoding, and error token redaction work clean
     }
 }
 
+test "a call about an agent outlives the usual limits and ends once it is not wanted" {
+    provide { std.sys.Host, std.tasks.PoolTasks } {
+        let l1: std.os.Fd = std.sys.Net.listen(
+            std.sys.SocketAddr.V4 { ip: std.sys.Ipv4Addr.LOCALHOST, port: 0u16 },
+            std.sys.ListenOptions {},
+        )?
+        defer close_net_quiet(move l1)
+        let p1: u16 = std.sys.Net.local_port(l1)?
+        let c: DaemonClient = DaemonClient.from_endpoint("127.0.0.1:$p1", TEST_TOKEN_A)?
+            .with_timeouts(ClientTimeouts { connect_ms: 500u64, headers_ms: 50u64, read_ms: 500u64, total_ms: 50u64 })
+
+        // The answer comes in two parts, long after a usual call has given up.
+        let late: Result<str, ClientError> = scope {
+            let srv = fork { accept_and_answer_late(l1, "HTTP/1.1 200 OK\r\nContent-", "Length: 2\r\n\r\n{}", 250u64) }
+            let r: Result<str, ClientError> = try c.call_agent("/v1/chats/agent-sign-in", "{}", || true)
+            let _ = std.tasks.Task.join_ok(move srv)
+            r
+        }
+        assert late == .Ok("{}")
+
+        let until: u64 = std.sys.Clock.now() + 200_000_000u64
+        let dropped: Result<str, ClientError> = scope {
+            let srv = fork { accept_and_stall_forever(l1, 600u64) }
+            let r: Result<str, ClientError> = try c.call_agent("/v1/chats/agent-sign-in", "{}", || std.sys.Clock.now() < until)
+            let took_ms: u64 = (std.sys.Clock.now() - until) / 1_000_000u64
+            assert took_ms < 350u64
+            let _ = std.tasks.Task.join_ok(move srv)
+            r
+        }
+        assert dropped is .Err(ClientError.Dropped)
+    }
+    assert agent_call_limit_ms("/v1/chats/agent-status") is .Some(_)
+    assert agent_call_limit_ms("/v1/chats/agent-install") is .Some(_)
+    assert agent_call_limit_ms("/v1/chats/start") is .None
+}
+
+priv fn accept_and_answer_late(listener: std.os.Fd, first: str, rest: str, pause_ms: u64) needs { std.sys.Net, std.sys.Clock } {
+    let accepted = try std.sys.Net.accept(listener)
+    let .Ok(conn) = move accepted else { return }
+    let pause = std.time.Duration { ns: (pause_ms * 1_000_000u64).cast_signed() }
+    std.sys.Clock.sleep(pause)
+    let _ = try std.sys.Net.send(conn, first)
+    std.sys.Clock.sleep(pause)
+    let _ = try std.sys.Net.send(conn, rest)
+    let _ = try std.sys.Net.close(move conn)
+}
+
 priv fn accept_and_drip_forever(listener: std.os.Fd, total_chunks: u64, interval_ms: u64) needs { std.sys.Net, std.sys.Clock } {
     let conn_opt: Option<std.os.Fd> = try { .Some(std.sys.Net.accept(listener)?) } catch {
         std.sys.IoError { .. } => .None,

@@ -985,6 +985,36 @@ priv fn cleanup_staging_quiet(staging: str) needs { std.sys.Fs } {
     let _cleanup = try remove_dir_if_present(staging)
 }
 
+/// Waits until no other install of `kind` runs, in this process or another. The system gives the
+/// lock back when its owner is gone.
+priv fn take_install_lock(
+    agents_dir: str,
+    kind: AgentProfileKind,
+    timeout_ns: u64,
+) -> std.os.Fd needs { std.sys.Clock, std.sys.Fs } fails { AgentInstallError } {
+    let path = std.path.join(agents_dir, ".install-lock-${kind.as_str()}")
+    let opened = try {
+        std.sys.Fs.make_dir_all(agents_dir)?
+        std.sys.Fs.open_mode_os(std.path.OsPath.from_str(path), .ReadWriteCreateNoFollow, 0o600)?
+    }
+    let fd = match move opened { .Ok(fd) => move fd, .Err(e) => fail managed_io_error(path, e) }
+    let deadline = sat_add_u64(std.sys.Clock.now(), timeout_ns)
+    loop {
+        match (try std.sys.Fs.lock(fd, .ExclusiveNonBlocking)) {
+            .Ok(_) => return fd,
+            .Err(e) => {
+                if e.kind is .WouldBlock && std.sys.Clock.now() < deadline {
+                    std.sys.Clock.sleep(std.time.millis(100))
+                    continue
+                }
+                std.sys.Fs.close(move fd) ?? ()
+                if e.kind is .WouldBlock { fail AgentInstallError.TimedOut { seconds: timeout_ns / 1_000_000_000 } }
+                fail managed_io_error(path, e)
+            }
+        }
+    }
+}
+
 /// Installs `package` into a sibling staging folder, verifies its executable is contained, and
 /// runs a fast ACP `initialize` smoke handshake against the staged binary. Any failure removes
 /// the staging folder and leaves existing releases untouched.
@@ -1024,9 +1054,11 @@ priv fn stage_agent_release(
         env: Map.new(),
         limits: AcpLimits.default(),
     }
-    let smoke = try AcpSession.initialize_only(profile, staging)
+    let smoke = try AcpSession.initialize_only(profile.without_browser(), staging)
     match move smoke {
         .Ok(session) => session.close(),
+        // It runs. Signing in comes after installing.
+        .Err(.AuthRequired { .. }) => (),
         .Err(err) => {
             cleanup_staging_quiet(staging)
             return .Err(AgentInstallError.SmokeFailed {
@@ -1054,6 +1086,12 @@ pub fn install_managed_agent(
     }
     if timeout_ns == 0 {
         fail AgentInstallError.TimedOut { seconds: 0 }
+    }
+    // Installs of other agents may run meanwhile. One of this agent finds it installed after us.
+    let lock = take_install_lock(agents_dir, kind, timeout_ns)?
+    defer { std.sys.Fs.close(move lock) ?? () }
+    if managed_agent_program(agents_dir, kind) is .Some(existing) {
+        return existing
     }
     let npm_res = resolve_npm_program(npm_program)
     let npm = match move npm_res {

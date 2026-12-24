@@ -1,0 +1,390 @@
+/// Looks at an agent and signs its user in, without a prompt and without ever holding a
+/// credential: the agent, or its own login command, asks for one and keeps it. How each agent does
+/// that is in `docs/agents-connection.md`.
+namespace zondad
+
+/// How long an agent is listened to before we look whether the answer is still wanted.
+const AGENT_LOOK_NS: u64 = 100_000_000
+
+/// The folder below the agents folder in which `kind`'s agent is looked at while no project is open.
+fn no_project_folder(kind: zonda.acp.AgentProfileKind) -> str { ".no-project-${kind.as_str()}" }
+
+/// How an agent is started for a check or a sign-in, and what is already known about it.
+struct AgentPlan {
+    /// As it is shown, not through the guard.
+    profile: zonda.acp.AgentProfile,
+    /// The project it runs in, or `""` for none.
+    project: str,
+    agents_dir: Option<str>,
+    guard: str,
+    secrets: Vec<str>,
+    package: Option<str> = .None,
+    installed_version: Option<str> = .None,
+    available_version: Option<str> = .None,
+}
+
+fn AgentPlan.answer(p: AgentPlan, state: ChatAgentState) -> ChatAgentStatusResponse {
+    ChatAgentStatusResponse {
+        project_dir: p.project.clone(), profile: p.profile.kind, state, program: p.profile.program.clone(),
+        installed_version: p.installed_version.clone(), available_version: p.available_version.clone(),
+    }
+}
+
+fn AgentPlan.not_installed(p: AgentPlan) -> ChatAgentStatusResponse {
+    let answer = p.answer(.NotInstalled)
+    answer.package = p.package.clone()
+    answer
+}
+
+/// The answer for an agent that needs its user, with the ways to sign in it offers.
+fn AgentPlan.signed_out(p: AgentPlan, offered: Vec<zonda.acp.AuthMethod>, detail: Option<str>) -> ChatAgentStatusResponse {
+    let answer = p.answer(.SignedOut)
+    answer.auth_methods = p.shown_methods(offered)
+    if detail is .Some(text) { answer.detail = .Some(zonda.redact.scrub_string(text, p.secrets)) }
+    answer
+}
+
+fn AgentPlan.shown_methods(p: AgentPlan, offered: Vec<zonda.acp.AuthMethod>) -> Vec<ChatAuthMethod> {
+    let program = p.profile.program.clone()
+    let shown: Vec<ChatAuthMethod> = []
+    for m in offered {
+        let command: Option<ChatTerminalCommand> = .None
+        if m.terminal is .Some(t) {
+            let args = p.profile.args.clone()
+            for a in t.args { args.push(a.clone()) }
+            command = .Some(ChatTerminalCommand { program: program.clone(), args })
+        }
+        shown.push(ChatAuthMethod {
+            id: m.id.clone(),
+            name: zonda.redact.scrub_string(m.name, p.secrets),
+            description: zonda.redact.scrub_string(m.description, p.secrets),
+            kind: m.kind,
+            terminal: command,
+        })
+    }
+    shown
+}
+
+fn AgentPlan.failed(p: AgentPlan, error: zonda.acp.AcpError) -> ChatAgentStatusResponse {
+    let answer = p.answer(.Failed)
+    answer.detail = .Some(scrub_acp_error_secrets(unguarded(error, p.profile, p.guard), p.secrets).message())
+    answer
+}
+
+fn AgentPlan.launch(p: AgentPlan, cwd: str, may_open_browser: bool) -> zonda.acp.AcpSession needs { std.sys.Clock, std.sys.Env, std.sys.Fs, std.sys.Process } fails { zonda.acp.AcpError } {
+    let profile = if may_open_browser { p.profile.clone() } else { p.profile.without_browser() }
+    zonda.acp.AcpSession.launch(guarded(profile, p.guard), cwd)?
+}
+
+/// Finds out how to start `kind`, or answers right away what is wrong with it.
+fn plan_agent(
+    cfg: ChatSettingsConfig,
+    project: str,
+    kind: zonda.acp.AgentProfileKind,
+    program: Option<str>,
+    args: Option<Vec<str>>,
+) -> Result<AgentPlan, ChatAgentStatusResponse> needs { std.sys.Env, std.sys.Fs, std.sys.Process } {
+    let plan = AgentPlan {
+        profile: zonda.acp.AgentProfile.custom(kind, if kind is .Mock { "zonda-mock-acp" } else { kind.as_str() }, []),
+        project: project.clone(), agents_dir: cfg.agents_dir.clone(), guard: cfg.guard.clone(),
+        secrets: resolve_user_secrets_for_session(cfg.config_dir),
+    }
+    if cfg.agents_dir is .Some(dir) {
+        plan.installed_version = zonda.acp.managed_agent_installed_version(dir, kind)
+        plan.available_version = zonda.acp.managed_agent_available_version(dir, kind)
+        if program is .None && zonda.acp.managed_agent_package(kind) is .Some(pkg) { plan.package = .Some(pkg.spec()) }
+    }
+    match (try resolve_agent_profile(kind, program, args, cfg.agents_dir)) {
+        .Ok(found) => plan.profile = found.clone(),
+        .Err(.MockBinaryNotFound) => return .Err(plan.answer(.NotInstalled)),
+        .Err(e) => return .Err(plan.failed(e)),
+    }
+    if plan.profile.locate_program().is_none() { return .Err(plan.not_installed()) }
+    .Ok(plan)
+}
+
+/// Where an agent runs for one check or sign-in: in its project, or in a folder of ours. The folder
+/// is always the same one for an agent, because agents remember every folder they ran in. It is
+/// emptied first, unless another check or sign-in of that agent is in there. Linear, so that it is
+/// always left again.
+linear struct AgentRoom { cwd: str, priv lock: Option<std.os.Fd> }
+
+fn AgentRoom.enter(p: AgentPlan) -> AgentRoom needs { std.sys.Fs } fails { Failure } {
+    if p.project != "" { return AgentRoom { cwd: p.project.clone(), lock: .None } }
+    let .Some(agents) = p.agents_dir else { fail Failure { message: "this Zonda has no folder to run agents in" } }
+    let cwd = std.path.join(agents, no_project_folder(p.profile.kind))
+    let lock_path = "$cwd.lock"
+    let opened = try {
+        std.sys.Fs.make_dir_all(agents)?
+        std.sys.Fs.open_mode_os(std.path.OsPath.from_str(lock_path), .ReadWriteCreateNoFollow, 0o600)?
+    }
+    let lock = match move opened { .Ok(fd) => move fd, .Err(std.sys.IoError { kind, .. }) => fail io_failure(lock_path, kind) }
+    let ready = try {
+        if (try std.sys.Fs.lock(lock, .ExclusiveNonBlocking)) is .Ok(_) { empty_folder(cwd)? }
+        // Waits at most for somebody else to empty it.
+        std.sys.Fs.lock(lock, .Shared)?
+    }
+    if move ready is .Err(std.sys.IoError { kind, .. }) {
+        std.sys.Fs.close_quiet(move lock)
+        fail io_failure(cwd, kind)
+    }
+    AgentRoom { cwd, lock: .Some(move lock) }
+}
+
+fn AgentRoom.leave(move r: AgentRoom) needs { std.sys.Fs } {
+    let AgentRoom { lock, .. } = move r
+    if move lock is .Some(fd) { std.sys.Fs.close_quiet(move fd) }
+}
+
+/// Makes the folder `path`, or empties it.
+priv fn empty_folder(path: str) needs { std.sys.Fs } fails { std.sys.IoError } {
+    if !std.sys.Fs.exists(path)? { std.sys.Fs.create_dir_mode(path, 0o700)? }
+    // Not a link to somewhere else.
+    if !(std.sys.Fs.stat(path)?.kind is .Dir) { fail std.sys.io(.NotDir, path) }
+    for left in std.sys.Fs.list(path)? { std.sys.Fs.remove_tree(std.path.join(path, left.name)) ?? () }
+}
+
+/// One thing to wait for an agent with.
+enum AgentStep {
+    Start { limit_ns: u64 }
+    AskState
+    Open
+    SignIn { method: str }
+}
+
+/// Does one step with the agent, unless it takes too long or is not wanted any more, which fails
+/// as `SessionClosed`. That an agent does not say who is signed in is no failure.
+fn agent_step(mut s: zonda.acp.AcpSession, step: AgentStep, wanted: || -> bool) needs { std.sys.Clock, std.sys.Process } fails { zonda.acp.AcpError } {
+    let (method, limit_ns) = match step {
+        .Start { limit_ns } => ("initialize", limit_ns),
+        .AskState => ("auth/status", zonda.acp.AUTH_STATUS_TIMEOUT_NS),
+        .Open => ("session/new", zonda.acp.HANDSHAKE_TIMEOUT_NS),
+        .SignIn { .. } => ("authenticate", zonda.acp.SIGN_IN_TIMEOUT_NS),
+    }
+    let deadline = std.sys.Clock.now() + limit_ns
+    loop {
+        let is_done = match step {
+            .Start { .. } => s.start_within(AGENT_LOOK_NS)?,
+            .AskState => s.auth_state_within(AGENT_LOOK_NS)?.is_some(),
+            .Open => s.open_within([], .None, AGENT_LOOK_NS)?,
+            .SignIn { method: id } => s.sign_in_within(id, AGENT_LOOK_NS)?,
+        }
+        if is_done { return }
+        if !wanted() { fail zonda.acp.AcpError.SessionClosed }
+        if std.sys.Clock.now() >= deadline {
+            if step is .AskState { return }
+            fail zonda.acp.AcpError.no_answer(method)
+        }
+    }
+}
+
+/// Brings a started agent as far as a prompt would need it. Fails with `AuthRequired` when its user
+/// has to sign in.
+fn look_at_agent(mut s: zonda.acp.AcpSession, has_project: bool, wanted: || -> bool) needs { std.sys.Clock, std.sys.Process } fails { zonda.acp.AcpError } {
+    agent_step(mut s, .Start { limit_ns: zonda.acp.HANDSHAKE_TIMEOUT_NS }, wanted)?
+    // Claude Code opens a session for anybody and refuses the first prompt.
+    agent_step(mut s, .AskState, wanted)?
+    match s.auth_state_within(0)? ?? .Unknown {
+        .Unauthenticated => fail zonda.acp.AcpError.AuthRequired { reason: "nobody is signed in" },
+        // That is all there is to know without a project, and the agent keeps no trace of it.
+        .Authenticated | .NotRequired if !has_project => return,
+        _ => (),
+    }
+    agent_step(mut s, .Open, wanted)?
+}
+
+/// The ways to sign in that the agent offers, also when it asked for a code instead of saying so.
+fn offers_of(s: zonda.acp.AcpSession) -> Vec<zonda.acp.AuthMethod> needs { std.sys.Env } {
+    let kind = s.profile_kind()
+    if !s.has_started() { return zonda.acp.auth_methods_before_start(kind) }
+    zonda.acp.auth_methods_for(kind, s.auth_methods(), zonda.acp.is_remote_login())
+}
+
+/// Starts the agent and answers in which state it is.
+fn check_agent(p: AgentPlan, wanted: || -> bool) -> ChatAgentStatusResponse needs { std.sys.Clock, std.sys.Env, std.sys.Fs, std.sys.Process } {
+    let room = match (try AgentRoom.enter(p)) {
+        .Ok(r) => move r,
+        .Err(Failure { message }) => return p.failed(.HostRejected { reason: message }),
+    }
+    defer room.leave()
+    let kind = p.profile.kind
+    let launched = try p.launch(room.cwd, false)
+    let s = match move launched {
+        .Ok(s) => s,
+        .Err(e) => return if e is .Io { kind: "NotFound", .. } { p.not_installed() } else { p.failed(e) },
+    }
+    defer s.close()
+    let looked = try look_at_agent(mut s, p.project != "", wanted)
+    let init = s.initialize_result()
+    let offered = offers_of(s)
+    let answer = match looked {
+        .Ok(_) => p.answer(.Ready),
+        .Err(.AuthRequired { .. }) => p.signed_out(offered, .None),
+        .Err(e) => return p.failed(e),
+    }
+    answer.auth_methods = p.shown_methods(offered)
+    if init.agent_name is .Some(n) { answer.agent_name = .Some(zonda.redact.scrub_string(n, p.secrets)) }
+    if init.agent_version is .Some(v) { answer.agent_version = .Some(zonda.redact.scrub_string(v, p.secrets)) }
+    if looked is .Ok(_) {
+        if s.session_id() != "" {
+            let config = s.session_config()
+            scrub_session_config_secrets(mut config, p.secrets)
+            answer.session_config = .Some(config)
+        }
+        answer.prompt_capabilities = .Some(init.prompt_capabilities)
+    }
+    answer
+}
+
+/// Why a sign-in has no state to answer with.
+@derive(Copy, Eq, Show)
+enum SignInRefusal { UnknownMethod, NotWanted }
+
+/// Has the agent sign its user in, and answers its state afterwards. The browser is opened by the
+/// agent. Takes as long as the person does, or until it is not `wanted` any more; the agent and
+/// what it started are gone by then.
+fn chat_agent_sign_in(cfg: ChatSettingsConfig, project: str, req: ChatAgentSignInRequest, wanted: || -> bool) -> ChatAgentStatusResponse
+    needs { std.sys.Clock, std.sys.Env, std.sys.Fs, std.sys.Process } fails { SignInRefusal } {
+    let p = match plan_agent(cfg, project, req.profile, .None, .None) { .Ok(p) => p, .Err(answer) => return answer }
+    let (offered, problem) = p.sign_in(req.method_id, wanted)?
+    if !wanted() { fail SignInRefusal.NotWanted }
+    match problem {
+        .Some(.Broken { error }) => p.failed(error),
+        .Some(.NoBrowser) => p.needs_terminal(),
+        .Some(.StillOut { why }) => p.signed_out(offered, why),
+        .None => {
+            // Some agents say that they signed in without having done anything.
+            let answer = check_agent(p, wanted)
+            if !wanted() { fail SignInRefusal.NotWanted }
+            if answer.state is .SignedOut { answer.detail = .Some("the agent finished signing in and is still signed out") }
+            answer
+        }
+    }
+}
+
+enum SignInProblem {
+    Broken { error: zonda.acp.AcpError }
+    StillOut { why: Option<str> }
+    /// The agent wanted to open the browser and could not.
+    NoBrowser
+}
+
+/// What a look at the agent's offers came to.
+enum SignInChoice {
+    /// The agent signs its user in by itself as soon as it may open the browser.
+    AtStart
+    ByAgent { id: str }
+    ByLogin { terminal: zonda.acp.AuthTerminal }
+    /// There is nothing to start.
+    Over { problem: SignInProblem }
+}
+
+/// Answers what the agent offers, and what went wrong.
+fn AgentPlan.sign_in(p: AgentPlan, method_id: Option<str>, wanted: || -> bool) -> (Vec<zonda.acp.AuthMethod>, Option<SignInProblem>)
+    needs { std.sys.Clock, std.sys.Env, std.sys.Fs, std.sys.Process } fails { SignInRefusal } {
+    let room = match (try AgentRoom.enter(p)) {
+        .Ok(r) => move r,
+        .Err(Failure { message }) => return ([], .Some(.Broken { error: .HostRejected { reason: message } })),
+    }
+    defer room.leave()
+    // Gemini CLI may open the browser before it says what it offers, so it is asked for that first.
+    let is_gemini = p.profile.kind is .GeminiCli
+    let (offered, choice) = {
+        let launched = try p.launch(room.cwd, !is_gemini)
+        let s = match move launched { .Ok(s) => s, .Err(e) => return ([], .Some(.Broken { error: e })) }
+        defer s.close()
+        let (offered, choice) = choose_sign_in(mut s, method_id, wanted)?
+        if choice is .ByAgent { id } && !is_gemini {
+            let ended = try agent_step(mut s, .SignIn { method: id.clone() }, wanted)
+            return (offered, p.sign_in_problem(ended, s.wants_code()))
+        }
+        (offered, choice)
+    }
+    // The process that was asked is gone by now, so nothing waits beside a login.
+    if !wanted() { fail SignInRefusal.NotWanted }
+    match choice {
+        .Over { problem } => (offered, .Some(problem)),
+        .ByLogin { terminal } => {
+            let ended = try p.run_login(terminal, room.cwd, wanted)
+            (offered, p.sign_in_problem(ended, false))
+        }
+        .AtStart => (offered, p.sign_in_anew(room.cwd, .None, wanted)),
+        .ByAgent { id } => (offered, p.sign_in_anew(room.cwd, .Some(id), wanted)),
+    }
+}
+
+/// Asks a started agent for its offers and picks the wanted one, without signing in.
+fn choose_sign_in(mut s: zonda.acp.AcpSession, method_id: Option<str>, wanted: || -> bool) -> (Vec<zonda.acp.AuthMethod>, SignInChoice)
+    needs { std.sys.Clock, std.sys.Env, std.sys.Process } fails { SignInRefusal } {
+    let started = try agent_step(mut s, .Start { limit_ns: zonda.acp.HANDSHAKE_TIMEOUT_NS }, wanted)
+    if started is .Err(e) && !s.wants_code() { return ([], .Over { problem: .Broken { error: e.clone() } }) }
+    let offered = offers_of(s)
+    let chosen: Option<zonda.acp.AuthMethod> = .None
+    for m in offered {
+        let fits = match method_id { .Some(id) => m.id == id, .None => m.kind is .Browser }
+        if fits { chosen = .Some(m.clone()); break }
+    }
+    let .Some(method) = chosen else {
+        if method_id is .Some(_) { fail SignInRefusal.UnknownMethod }
+        return (offered, .Over { problem: .StillOut { why: .None } })
+    }
+    // The answer says what the person has to do instead.
+    if !(method.kind is .Browser) { return (offered, .Over { problem: .StillOut { why: .None } }) }
+    if s.wants_code() { return (offered, .AtStart) }
+    match method.terminal {
+        .Some(terminal) => (offered, .ByLogin { terminal }),
+        .None => (offered, .ByAgent { id: method.id }),
+    }
+}
+
+/// Signs in with an agent started for it, which may open the browser. Without a `method` it does so
+/// before it answers anything, and asking it again would open the page twice.
+fn AgentPlan.sign_in_anew(p: AgentPlan, cwd: str, method: Option<str>, wanted: || -> bool) -> Option<SignInProblem>
+    needs { std.sys.Clock, std.sys.Env, std.sys.Fs, std.sys.Process } {
+    let launched = try p.launch(cwd, true)
+    let s = match move launched { .Ok(s) => s, .Err(e) => return .Some(.Broken { error: e }) }
+    defer s.close()
+    let ended = try {
+        agent_step(mut s, .Start { limit_ns: if method is .None { zonda.acp.SIGN_IN_TIMEOUT_NS } else { zonda.acp.HANDSHAKE_TIMEOUT_NS } }, wanted)?
+        if method is .Some(id) { agent_step(mut s, .SignIn { method: id.clone() }, wanted)? }
+    }
+    p.sign_in_problem(ended, s.wants_code())
+}
+
+/// What is wrong after a sign-in that `ended` so.
+fn AgentPlan.sign_in_problem(p: AgentPlan, ended: Result<(), zonda.acp.AcpError>, wants_code: bool) -> Option<SignInProblem> {
+    match ended {
+        .Ok(_) => .None,
+        .Err(_) if wants_code => .Some(.NoBrowser),
+        .Err(e) => .Some(.StillOut { why: .Some(unguarded(e, p.profile, p.guard).message()) }),
+    }
+}
+
+/// The answer where the agent cannot open a browser. Gemini CLI then shows an address and asks for
+/// a code, which only its own terminal takes, when it is started without arguments.
+fn AgentPlan.needs_terminal(p: AgentPlan) -> ChatAgentStatusResponse {
+    let methods = zonda.acp.auth_methods_before_start(p.profile.kind)
+    let answer = p.signed_out(methods, .Some("the agent could not open a browser on this computer"))
+    for i in 0..answer.auth_methods.len() {
+        if !(answer.auth_methods[i].kind is .Browser) { continue }
+        answer.auth_methods[i].kind = .Terminal
+        answer.auth_methods[i].terminal = .Some(ChatTerminalCommand { program: p.profile.program.clone() })
+    }
+    answer
+}
+
+/// Runs the agent's own login command until it ends.
+fn AgentPlan.run_login(p: AgentPlan, terminal: zonda.acp.AuthTerminal, cwd: str, wanted: || -> bool) needs { std.sys.Clock, std.sys.Env, std.sys.Fs, std.sys.Process } fails { zonda.acp.AcpError } {
+    let login = zonda.acp.LoginCommand.start(guarded(p.profile, p.guard), terminal, cwd)?
+    defer login.close()
+    let deadline = std.sys.Clock.now() + zonda.acp.SIGN_IN_TIMEOUT_NS
+    loop {
+        match login.done_within(AGENT_LOOK_NS) {
+            .Some(true) => return,
+            .Some(false) => fail zonda.acp.AcpError.Protocol { reason: "the agent's login command failed" },
+            .None => (),
+        }
+        if !wanted() { fail zonda.acp.AcpError.SessionClosed }
+        if std.sys.Clock.now() >= deadline { fail zonda.acp.AcpError.Protocol { reason: "nobody finished signing in" } }
+    }
+}

@@ -9,6 +9,8 @@ pub struct ChatSettingsConfig {
     pub config_dir: Option<str> = .None
     pub agents_dir: Option<str> = .None
     pub npm_program: Option<str> = .None
+    /// This program's file, for agents to be started through (`chats/guard.blood`), or `""`.
+    pub guard: str = ""
 }
 
 /// Minimum interval between background managed-agent update checks per kind.
@@ -86,12 +88,12 @@ pub fn check_managed_agent_update_if_due(
 /// Sets the user-scoped config directory used to read `<config_dir>/secrets.json` for scrubbing.
 /// Ported from `crates/zondad/src/chat.rs:ChatManager::with_config_dir`.
 pub fn ChatSettingsConfig.with_config_dir(c: ChatSettingsConfig, dir: str) -> ChatSettingsConfig {
-    ChatSettingsConfig { config_dir: .Some(dir.clone()), agents_dir: c.agents_dir.clone(), npm_program: c.npm_program.clone() }
+    ChatSettingsConfig { config_dir: .Some(dir.clone()), agents_dir: c.agents_dir.clone(), npm_program: c.npm_program.clone(), guard: c.guard.clone() }
 }
 
 /// Sets the folder Zonda installs agents into and launches its own installs from.
 pub fn ChatSettingsConfig.with_agents_dir(c: ChatSettingsConfig, dir: str) -> ChatSettingsConfig {
-    ChatSettingsConfig { config_dir: c.config_dir.clone(), agents_dir: .Some(dir.clone()), npm_program: c.npm_program.clone() }
+    ChatSettingsConfig { config_dir: c.config_dir.clone(), agents_dir: .Some(dir.clone()), npm_program: c.npm_program.clone(), guard: c.guard.clone() }
 }
 
 /// Resolves an `AgentProfile` from optional program/args overrides and `agents_dir`.
@@ -117,144 +119,27 @@ pub fn resolve_agent_profile(
     profile
 }
 
-priv fn base_status(
-    project_dir: str,
-    kind: zonda.acp.AgentProfileKind,
-    state: ChatAgentState,
-    program: str,
-    detail: Option<str>,
-    installed_version: Option<str>,
-    available_version: Option<str>,
-) -> ChatAgentStatusResponse {
-    ChatAgentStatusResponse {
-        project_dir: project_dir.clone(),
-        profile: kind,
-        state,
-        program: program.clone(),
-        installed_version: installed_version.clone(),
-        available_version: available_version.clone(),
-        detail: detail.clone(),
-    }
-}
-
-/// Reports whether `req.profile` can be reached from `canonical_project` by launching it and
-/// completing `initialize` + `session/new`, then closing it cleanly. Never fails: every problem
-/// is reported as a `ChatAgentState`.
-/// Ported from `crates/zondad/src/chat.rs:ChatManager::agent_status` (lines 370-446).
+/// Reports whether `req.profile` can be reached from `canonical_project`, or without a project when
+/// that is `""`, by launching it and going as far as a prompt would need, then closing it cleanly.
+/// Sends no prompt. Never fails: every problem is reported as a `ChatAgentState`.
 pub fn chat_agent_status(
     cfg: ChatSettingsConfig,
     canonical_project: str,
     req: ChatAgentStatusRequest,
 ) -> ChatAgentStatusResponse needs { std.sys.Clock, std.sys.Env, std.sys.Fs, std.sys.Process } {
-    let kind = req.profile
-    let installable: Option<str> = match (req.program, cfg.agents_dir) {
-        (.None, .Some(_)) => match zonda.acp.managed_agent_package(kind) {
-            .Some(pkg) => .Some(pkg.spec()),
-            .None => .None,
-        },
-        _ => .None,
-    }
-    let installed_version: Option<str> = match cfg.agents_dir {
-        .Some(dir) => zonda.acp.managed_agent_installed_version(dir, kind),
-        .None => .None,
-    }
-    let available_version: Option<str> = match cfg.agents_dir {
-        .Some(dir) => zonda.acp.managed_agent_available_version(dir, kind),
-        .None => .None,
-    }
+    chat_agent_status_while(cfg, canonical_project, req, || -> bool { true })
+}
 
-    let secrets = resolve_user_secrets_for_session(cfg.config_dir)
-
-    let profile_res = try resolve_agent_profile(kind, req.program, req.args, cfg.agents_dir)
-    let profile = match profile_res {
-        .Ok(p) => p,
-        .Err(zonda.acp.AcpError.MockBinaryNotFound) => {
-            return base_status(
-                canonical_project,
-                kind,
-                .NotInstalled,
-                "zonda-mock-acp",
-                .None,
-                installed_version,
-                available_version,
-            )
-        },
-        .Err(err) => {
-            let clean_err = scrub_acp_error_secrets(err, secrets)
-            return base_status(
-                canonical_project,
-                kind,
-                .Failed,
-                kind.as_str(),
-                .Some(clean_err.message()),
-                installed_version,
-                available_version,
-            )
-        },
-    }
-
-    let program = profile.program.clone()
-    if profile.locate_program().is_none() {
-        return ChatAgentStatusResponse {
-            project_dir: canonical_project.clone(),
-            profile: kind,
-            state: .NotInstalled,
-            program,
-            package: installable,
-            installed_version,
-            available_version,
-        }
-    }
-
-    try {
-        let session = zonda.acp.AcpSession.spawn(profile, canonical_project, [])?
-        defer session.close()
-        let init = session.initialize_result()
-        let session_config = session.session_config()
-        let prompt_capabilities = init.prompt_capabilities
-        scrub_session_config_secrets(mut session_config, secrets)
-        let agent_name: Option<str> = match init.agent_name {
-            .Some(n) => .Some(zonda.redact.scrub_string(n, secrets)),
-            .None => .None,
-        }
-        let agent_version: Option<str> = match init.agent_version {
-            .Some(v) => .Some(zonda.redact.scrub_string(v, secrets)),
-            .None => .None,
-        }
-        ChatAgentStatusResponse {
-            project_dir: canonical_project.clone(),
-            profile: kind,
-            state: .Ready,
-            program: program.clone(),
-            installed_version: installed_version.clone(),
-            available_version: available_version.clone(),
-            agent_name,
-            agent_version,
-            session_config: .Some(session_config),
-            prompt_capabilities: .Some(prompt_capabilities),
-        }
-    } catch {
-        zonda.acp.AcpError.Io { kind: io_kind, .. } if io_kind == "NotFound" => ChatAgentStatusResponse {
-            project_dir: canonical_project.clone(),
-            profile: kind,
-            state: .NotInstalled,
-            program: program.clone(),
-            package: installable,
-            installed_version: installed_version.clone(),
-            available_version: available_version.clone(),
-        },
-        err => {
-            let clean_err = scrub_acp_error_secrets(err, secrets)
-            base_status(
-                canonical_project,
-                kind,
-                .Failed,
-                program,
-                .Some(clean_err.message()),
-                installed_version,
-                available_version,
-            )
-        },
+/// [[chat_agent_status]] that gives up once the answer is not `wanted` any more.
+fn chat_agent_status_while(
+    cfg: ChatSettingsConfig,
+    canonical_project: str,
+    req: ChatAgentStatusRequest,
+    wanted: || -> bool,
+) -> ChatAgentStatusResponse needs { std.sys.Clock, std.sys.Env, std.sys.Fs, std.sys.Process } {
+    match plan_agent(cfg, canonical_project, req.profile, req.program, req.args) {
+        .Ok(plan) => check_agent(plan, wanted),
+        .Err(answer) => answer,
     }
 }
 
