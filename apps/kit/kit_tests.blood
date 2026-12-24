@@ -2,19 +2,14 @@
 /// the pointer and the keyboard.
 namespace kit.tests
 
-/// The WCAG contrast of two opaque colours, which `ui.Color` holds in linear light.
-priv fn contrast(a: ui.Color, b: ui.Color) -> f32 {
-    let la = 0.2126 * a.r + 0.7152 * a.g + 0.0722 * a.b
-    let lb = 0.2126 * b.r + 0.7152 * b.g + 0.0722 * b.b
-    (std.num.max<f32>(la, lb) + 0.05) / (std.num.min<f32>(la, lb) + 0.05)
-}
+priv fn contrast(a: ui.Color, b: ui.Color) -> f32 { kit.contrast(a, b) }
 
 test "every letter colour can be read on every ground it stands on, in both looks" {
     for look in [kit.Look.Dark, kit.Look.Light] {
         let t = kit.theme_of(look)
         assert t.look == look
         let grounds = [t.bg_canvas, t.bg_surface, t.bg_surface_raised, t.bg_surface_hover, t.bg_input]
-        for ink in [t.text_primary, t.text_secondary, t.text_muted, t.accent, t.status_ok, t.status_warn, t.status_error] {
+        for ink in [t.text_primary, t.text_secondary, t.text_muted, t.accent, t.status_ok, t.status_warn, t.status_error, t.accent_rose, t.accent_blush] {
             for ground in grounds { assert contrast(ink, ground) >= 4.5 }
         }
         assert contrast(t.text_primary, t.accent_soft) >= 4.5 && contrast(t.text_muted, t.accent_soft) >= 4.5
@@ -22,6 +17,80 @@ test "every letter colour can be read on every ground it stands on, in both look
         assert contrast(t.status_ok, t.status_ok_soft) >= 4.5 && contrast(t.status_warn, t.status_warn_soft) >= 4.5 && contrast(t.status_error, t.status_error_soft) >= 4.5
         assert contrast(t.accent_rose, t.accent_rose_soft) >= 4.5 && contrast(t.accent_blush, t.accent_blush_soft) >= 4.5
         assert contrast(t.tip_ink, t.tip_bg) >= 4.5
+    }
+}
+
+test "words keep their contrast under the pointer, on every kind of control and in both looks" {
+    for look in [kit.Look.Dark, kit.Look.Light] {
+        let t = kit.theme_of(look)
+        // What lies under the pointer, and the words that stand on it then.
+        for (under, inks) in [
+            (t.accent_hover, [t.accent_ink, t.bg_surface])
+            (t.accent_soft, [t.text_primary, t.text_muted])
+            (t.status_error_soft, [t.status_error, t.text_primary])
+            (t.bg_surface_hover, [t.text_primary, t.text_secondary])
+        ] {
+            for ink in inks { assert contrast(ink, under) >= 4.5 }
+        }
+    }
+}
+
+test "what can't be used now can still be read, and is clearly weaker than what can" {
+    for look in [kit.Look.Dark, kit.Look.Light] {
+        let t = kit.theme_of(look)
+        for ground in [t.bg_canvas, t.bg_surface, t.bg_surface_raised, t.bg_input] {
+            let faint = contrast(t.text_disabled, ground)
+            assert faint >= 3.0 && faint <= contrast(t.text_muted, ground) * 0.75 && faint <= contrast(t.text_primary, ground) * 0.45
+        }
+    }
+}
+
+/// Every control of the kit that is switched off, in the state that a gallery would show.
+priv struct Off { look: kit.Look }
+
+impl ui.App<TestMsg> for Off {
+    fn draw(s: Self, mut v: ui.View<TestMsg>) {
+        let t = kit.theme_of(s.look)
+        v.col("root", ui.Box { w: .Fill, h: .Fill, gap: 8.0, style: v.style(ui.Style { bg: .Some(t.bg_surface) }) }) { mut v =>
+            for kind in [kit.ButtonKind.Primary, .Secondary, .Quiet, .Danger, .Selected] { kit.button(mut v, "btn-${kind}", "Off", kit.ButtonSpec { kind, disabled: true }, t, TestMsg.Click("no")) }
+            kit.chip(mut v, "chip", "Off", kit.ChipSpec { tone: .Rose, disabled: true }, t, TestMsg.Click("no"))
+            kit.text_field(mut v, "field", "Off", "", kit.TextFieldSpec { disabled: true }, t, |move x| TestMsg.Field(move x))
+            kit.text_area(mut v, "area", "Off", "", kit.TextAreaSpec { height: 56.0, disabled: true }, t, |move x| TestMsg.Area(move x))
+            kit.list_row(mut v, "row", "Off", kit.ListRowSpec { disabled: true, subtitle: "Off", trailing: "Off" }, t, TestMsg.PickRow(0u64))
+            let tabs: [kit.TabItem; 2] = [kit.TabItem { key: "tab-0", label: "Off", disabled: true, count: "Off" }, kit.TabItem { key: "tab-1", label: "Off", disabled: true }]
+            kit.tab_bar(mut v, "tabs", tabs, 1u64, 0.0, t, |i| TestMsg.Tab(i))
+        }
+    }
+
+    fn on(mut _s: Self, _msg: TestMsg, mut _cmds: ui.Cmds<TestMsg>) {}
+}
+
+test "every control that is switched off keeps words of 3 to 1, in both looks" {
+    for look in [kit.Look.Dark, kit.Look.Light] {
+        let t = kit.theme_of(look)
+        let s: probe.Stage<Off, TestMsg> = probe.Stage.open(Off { look }, 600.0, 700.0)
+        let d = s.scene.slab.v.decl
+        let read: u64 = 0
+        let shown = s.tree()
+        for i in 0..d.len() {
+            if d.text_len[i] == 0u32 || !(d.kind[i] is .Text) { continue }
+            let ground = t.bg_surface
+            let strength: f32 = 1.0
+            let at = i
+            let found = false
+            loop {
+                let st = d.style_of(at)
+                strength = strength * st.opacity
+                if !found && st.bg is .Some(c) && c.a > 0.0 { ground = c; found = true }
+                if d.parent[at] == ui.NO_NODE { break }
+                at = d.parent[at].to_u64()
+            }
+            let ink = d.style_of(i).color ?? t.text_primary
+            let mix = ui.Color { r: ink.r * strength + ground.r * (1.0 - strength), g: ink.g * strength + ground.g * (1.0 - strength), b: ink.b * strength + ground.b * (1.0 - strength), a: 1.0 }
+            assert shown.elements[i].disabled && contrast(mix, ground) >= 3.0
+            read += 1
+        }
+        assert read >= 13
     }
 }
 
