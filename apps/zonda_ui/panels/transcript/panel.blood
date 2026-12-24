@@ -19,6 +19,8 @@ pub struct State {
     /// The find field has the keyboard.
     pub find_typing: bool = false
     pub last_comp_id: Option<str> = .None
+    /// The pointer is on the button that cuts, and a preview of that was asked for.
+    pub pointing: bool = false
 }
 
 pub enum Msg {
@@ -28,6 +30,8 @@ pub enum Msg {
     SetCutMode(zonda.proto.TranscriptCutMode)
     ClearSelection
     DispatchCut
+    /// The pointer came to the button that cuts, or left it.
+    PointAtCut(bool)
     DispatchUndo
     OpenFind
     FindQueryChanged(str)
@@ -191,6 +195,14 @@ pub fn on(
             s.panel.set_notice(.None)
         }
         .DispatchCut => dispatch_cut(mut s, desk, mut out)
+        .PointAtCut(yes) => {
+            if s.pointing == yes { return }
+            s.pointing = yes
+            if !yes { out.ask(.EndPreview); return }
+            // One that can't be done has nothing to show; why, the press says.
+            let made = try cut_transaction(s, desk)
+            if made is .Ok(change) && !s.panel.is_cut_pending() { out.ask(.Preview { label: PREVIEW_LABEL, change: .Transaction(change.clone()) }) }
+        }
         .DispatchUndo => dispatch_undo(mut s, desk, mut out)
         .OpenFind => {
             if !desk.has_blocking_modal() {
@@ -245,57 +257,50 @@ priv fn step_find(mut s: State, desk: zonda_ui.Desk, forward: bool) {
     s.find_active_match = .Some(next)
 }
 
-priv fn dispatch_cut(mut s: State, desk: zonda_ui.Desk, mut out: zonda_ui.Out) {
-    if s.panel.is_cut_pending() { return }
-    if !desk.is_connected() { return }
-    let .Some(m) = desk.mirror else { return }
-    let .Some(view) = active_view(s, desk) else { return }
-    let .Some(selection) = view.selection else {
-        let msg = localize_transcript_action_error(desk.i18n, .NoWordSpanSelected)
-        s.panel.set_error(.Some(msg))
-        return
-    }
-
+/// The change that a cut of the picked words is, for the daemon.
+priv fn cut_transaction(s: State, desk: zonda_ui.Desk) -> str fails { TranscriptActionError } {
+    let .Some(m) = desk.mirror else { fail .NoWordSpanSelected }
+    let .Some(view) = active_view(s, desk) else { fail .NoWordSpanSelected }
+    let .Some(selection) = view.selection else { fail .NoWordSpanSelected }
     let label_args = zonda.i18n.Args.new()
     label_args.text("transcript", view.transcript_id)
     label_args.number("start", selection.start_index().to_i64())
     label_args.number("end", selection.end_index().to_i64())
-    let tx_label = desk.say_with("transcript-cut-tx-label", label_args)
-
-    let docs = known_transcript_docs(m)
-    let built = try build_transcript_cut_transaction(
+    label_args.number("count", selection.word_count().to_i64())
+    let tx = build_transcript_cut_transaction(
         m.project,
-        docs,
+        known_transcript_docs(m),
         view.composition_id,
         view.transcript_id,
         view.cut_mode,
         selection,
         view.timeline_offset,
-        tx_label,
-    )
-    match move built {
-        .Ok(tx) => {
-            let encoded = try tx.to_json_pretty()
-            match move encoded {
-                .Ok(tx_json) => {
-                    let request_id = s.next_cut_request_id
-                    s.next_cut_request_id = if request_id == 18_446_744_073_709_551_615u64 {
-                        request_id
-                    } else {
-                        request_id + 1u64
-                    }
-                    s.panel.set_cut_pending(true)
-                    s.panel.set_error(.None)
-                    s.panel.set_notice(.None)
-                    s.pending_cut = .Some((request_id, m.project_dir.clone()))
-                    out.ask(.Edit { tag: cut_tag(request_id), transaction: move tx_json })
-                }
-                .Err(err) => {
-                    let msg = localize_transcript_action_error(desk.i18n, .Protocol { reason: "$err" })
-                    s.panel.set_notice(.None)
-                    s.panel.set_error(.Some(msg))
-                }
-            }
+        desk.say_with("transcript-cut-tx-label", label_args),
+    )?
+    let encoded = try tx.to_json_pretty()
+    match move encoded {
+        .Ok(json) => json
+        .Err(e) => fail .Protocol { reason: "$e" }
+    }
+}
+
+priv const PREVIEW_LABEL: str = "transcript-cut"
+
+priv fn dispatch_cut(mut s: State, desk: zonda_ui.Desk, mut out: zonda_ui.Out) {
+    if s.panel.is_cut_pending() || !desk.is_connected() { return }
+    let .Some(m) = desk.mirror else { return }
+    if active_view(s, desk) is .None { return }
+    s.pointing = false
+    let made = try cut_transaction(s, desk)
+    match move made {
+        .Ok(tx_json) => {
+            let request_id = s.next_cut_request_id
+            s.next_cut_request_id = request_id.saturating_add(1)
+            s.panel.set_cut_pending(true)
+            s.panel.set_error(.None)
+            s.panel.set_notice(.None)
+            s.pending_cut = .Some((request_id, m.project_dir.clone()))
+            out.ask(.Edit { tag: cut_tag(request_id), transaction: move tx_json })
         }
         .Err(err) => {
             let msg = localize_transcript_action_error(desk.i18n, err)

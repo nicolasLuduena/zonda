@@ -633,46 +633,49 @@ transcript-word-count = { $count ->
     [one] { $count } word
    *[other] { $count } words
 }
-transcript-lang-badge = Lang: { $lang }
-transcript-playhead-label = Playhead
+transcript-lang-badge = In { $lang }
+transcript-playhead-label = Now
 transcript-selector-label = Transcripts
-transcript-empty-static-title = No timeline here
-transcript-empty-static-body = Transcripts belong to timed Deliverables. Switch to one to see its words.
-transcript-empty-none-title = No transcript loaded
-transcript-empty-none-body = Transcribe this composition to see its words here.
-transcript-selection-hint = Click a word to seek. Use Span to mark a range, then Cut.
+transcript-empty-static-title = Stills have no words to cut
+transcript-empty-static-body = Open a video to see what is said in it.
+transcript-empty-none-title = No words yet
+transcript-empty-none-body = Ask the AI to transcribe this video. Then you can cut it by its words.
+transcript-selection-hint = Press a word to go there. To cut several, press the first, then Up to…, then the last.
 transcript-selection-summary = { $count ->
-    [one] Selected #{ $start } ({ $count } word · { $from }–{ $to })
-   *[other] Selected #{ $start }–#{ $end } ({ $count } words · { $from }–{ $to })
+    [one] Cuts 1 word, { $time } of the film: “{ $words }”
+   *[other] Cuts { $count } words, { $time } of the film: “{ $words }”
 }
-transcript-extend-span-btn = Span
-transcript-extend-span-armed = Pick end…
-transcript-extend-span-tooltip = Then click another word to select everything between.
-transcript-mode-delete = Delete
-transcript-mode-keep = Keep
-transcript-btn-cut = Cut
+transcript-extend-span-btn = Up to…
+transcript-extend-span-armed = Press the last word
+transcript-extend-span-tooltip = Then press another word to pick everything up to it.
+transcript-mode-delete = Cut them
+transcript-mode-keep = Keep only them
+transcript-btn-cut = Cut these words
 transcript-btn-cut-pending = Cutting…
-transcript-btn-cut-tooltip = Cut the selected words from the timeline. Can be undone.
-transcript-btn-clear = Clear
+transcript-btn-cut-tooltip = Point here to see what is left. You can undo it.
+transcript-btn-clear = Pick nothing
 transcript-btn-undo = Undo
 transcript-btn-undo-tooltip = Undo the last change
-transcript-word-seek-tooltip = Jump to { $time }
+transcript-word-seek-tooltip = Go to { $time }
 transcript-truncated-notice = Showing first { $shown } of { $total } words
-transcript-cut-tx-label = Transcript cut ({ $transcript }: #{ $start }–#{ $end })
-transcript-cut-applied-notice = Cut applied. Undo reverses it.
-transcript-cut-failed = Transcript cut failed: { $reason }
-transcript-err-comp-not-found = Composition { $id } was not found in the project.
-transcript-err-comp-not-timed = Composition { $id } is static and has no timeline.
-transcript-err-not-found = Transcript { $id } was not found in the project.
-transcript-err-doc-not-loaded = Transcript document { $id } is not loaded yet.
-transcript-err-no-selection = Select at least one word before cutting.
-transcript-err-word-out-of-range = Word #{ $index } is out of range ({ $count } words available).
-transcript-err-cannot-delete-all = Cannot delete all { $count } words; at least one word must remain.
-transcript-err-no-removable-ranges = Kept word span already covers the entire timeline; nothing to cut.
-transcript-err-exceeds-duration = Transcript span exceeds the composition timeline duration.
-transcript-err-shared-across-compositions = Transcript { $transcript } is also used by composition { $other }.
-transcript-err-protocol = Could not construct valid transcript cut transaction: { $reason }
-transcript-err-stale-project = Active project changed before transcript cut could be dispatched.
+transcript-cut-tx-label = Cut { $count ->
+    [one] 1 word
+   *[other] { $count } words
+}
+transcript-cut-applied-notice = Cut. Undo brings the words back.
+transcript-cut-failed = The words could not be cut: { $reason }
+transcript-err-comp-not-found = { $id } is not in this project any more.
+transcript-err-comp-not-timed = { $id } is a still, so there is nothing to cut.
+transcript-err-not-found = The transcript { $id } is not in this project any more.
+transcript-err-doc-not-loaded = The words of { $id } are still loading.
+transcript-err-no-selection = Pick at least one word first.
+transcript-err-word-out-of-range = Word { $index } does not exist: there are { $count }.
+transcript-err-cannot-delete-all = You can’t cut all { $count } words. Leave at least one.
+transcript-err-no-removable-ranges = These words fill the whole film, so there is nothing to cut.
+transcript-err-exceeds-duration = The words go on after the film ends.
+transcript-err-shared-across-compositions = The transcript { $transcript } is also used in { $other }, which a cut would break.
+transcript-err-protocol = The cut could not be made: { $reason }
+transcript-err-stale-project = Another project was opened before the cut was made.
 
 # Top bar history entry and dismissible error banner
 history-open-button = Versions
@@ -967,24 +970,24 @@ video-gen-err-invalid-field = One or more optional identifiers are invalid.
 video-gen-started-notice = Video generation job { $jobId } started.
 
 # AI Image Inpaint & Magic Erase (inpaint_edit) Mask Overlay Mode
-inpaint-mask-overlay-title = Mask Overlay Mode
+inpaint-mask-overlay-title = Mark what should change
 inpaint-mask-tool-rect = Box
 inpaint-mask-tool-brush = Brush
-inpaint-mask-clear = Clear
-inpaint-mask-erase = Erase
-inpaint-mask-fill = Fill
+inpaint-mask-clear = Start over
+inpaint-mask-erase = Remove it
+inpaint-mask-fill = Replace it
 inpaint-mask-cancel = Cancel
-inpaint-mask-prompt-placeholder = Optional fill prompt (leave empty for Magic Erase)
-inpaint-mask-hint = Drag over the image to mask a region. Press Escape to cancel without editing.
+inpaint-mask-prompt-placeholder = What should be there instead?
+inpaint-mask-hint = Drag over what should go. Then remove it, or say what comes in its place.
 palette-cmd-inpaint-mask-overlay = Magic Erase / Generative Fill Mask Overlay
-inpaint-mask-err-no-selected-layer = Select an unlocked Image Layer before opening Mask Overlay Mode.
-inpaint-mask-err-layer-not-found = Target Image Layer was not found on the active page.
-inpaint-mask-err-not-image-layer = Mask Overlay Mode only supports Image Layers.
-inpaint-mask-err-layer-locked = Unlock this Image Layer before running Magic Erase or Generative Fill.
-inpaint-mask-err-layer-hidden = Make this Image Layer visible before running Magic Erase or Generative Fill.
-inpaint-mask-err-empty-mask = Draw at least one box or brush mask region before submitting.
-inpaint-mask-err-prompt-too-long = Prompt exceeds the maximum allowed byte length.
-inpaint-mask-err-invalid-request = Mask edit request failed validation bounds.
+inpaint-mask-err-no-selected-layer = Pick a picture that isn’t locked first.
+inpaint-mask-err-layer-not-found = That picture is not on this page any more.
+inpaint-mask-err-not-image-layer = This works on pictures only.
+inpaint-mask-err-layer-locked = The picture is locked. Unlock it first.
+inpaint-mask-err-layer-hidden = The picture is hidden. Show it first.
+inpaint-mask-err-empty-mask = Mark something on the picture first.
+inpaint-mask-err-prompt-too-long = That text is too long.
+inpaint-mask-err-invalid-request = This can’t be done as marked. Start over and mark it again.
 
 # Signing in to an agent (redesign A1)
 chat-agent-status-signed-out = Signed out
@@ -1095,3 +1098,14 @@ r5-crowd-clips = { $count ->
    *[other] { $count } clips
 }
 r5-crowd-tip = Press to come closer
+r5-transcript-will-keep = Keeps “{ $words }” and cuts the other { $time } of the film
+r5-transcript-cut-rest = Cut the rest
+r5-find-tip = Find a word (Ctrl+F)
+r5-find-none = Not found
+r5-find-count = { $current } of { $total }
+r5-mask-rect-tip = Drag a box over it
+r5-mask-brush-tip = Paint over it
+r5-mask-clear-tip = Take all marks away
+r5-mask-erase-tip = Take what is marked out of the picture (Enter)
+r5-mask-fill-tip = Put what you wrote in its place (Enter)
+r5-mask-cancel-tip = Leave the picture as it is (Esc)

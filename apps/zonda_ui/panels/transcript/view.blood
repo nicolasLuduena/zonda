@@ -6,6 +6,9 @@ namespace zonda_ui.panels.transcript
 priv const WORD_ROW_H: f32 = 26.0
 priv const WORD_ROW_PAD: f32 = 8.0
 priv const WORD_GAP: f32 = 8.0
+/// Room for a time with hours.
+priv const PLAYHEAD_W: f32 = 72.0
+priv const FIND_W: f32 = 24.0
 
 /// Renders the clickable Whisper Transcript tab inside `slot-chat-content`.
 pub fn view(mut v: ui.View<Msg>, s: State, desk: zonda_ui.Desk) {
@@ -107,7 +110,7 @@ priv fn view_header_card(
     let count_args = zonda.i18n.Args.new()
     count_args.number("count", tr_view.total_word_count.to_i64())
     let count_label = desk.say_with("transcript-word-count", count_args)
-    let dur_label = format_transcript_timestamp(tr_view.timeline_duration)
+    let dur_label = zonda_ui.panels.player.format_clock(tr_view.timeline_duration, tr_view.timeline_duration)
     let summary_text = "$count_label · $dur_label"
     let marker = format_transcript_tree_marker(
         tr_view.transcript_id,
@@ -117,7 +120,7 @@ priv fn view_header_card(
         tr_view.cut_mode,
     )
     let playhead_label = desk.say("transcript-playhead-label")
-    let playhead_tc = format_timecode(desk.playhead)
+    let playhead_tc = zonda_ui.panels.player.format_clock(desk.playhead, tr_view.timeline_duration)
 
     let lang_font = kit.sans(12.0, ui.FACE_REGULAR)
     let lbl_font = kit.sans(12.0, ui.FACE_REGULAR)
@@ -134,7 +137,7 @@ priv fn view_header_card(
             probe.name(mut v, "transcript-state-summary")
             probe.note(mut v, .Description, marker)
             // What the two facts to its right and the gaps leave.
-            let right = std.f32.ceil(v.measure_text(lang_badge, lang_font)) + std.f32.ceil(v.measure_text(playhead_label, lbl_font)) + 4.0 + 84.0 + 24.0
+            let right = std.f32.ceil(v.measure_text(lang_badge, lang_font)) + std.f32.ceil(v.measure_text(playhead_label, lbl_font)) + 4.0 + PLAYHEAD_W + 24.0 + FIND_W + 12.0
             let room = std.num.max(zonda_ui.panels.inspector.inspector_inner_width(mut v, desk) - right, 40.0)
             zonda_ui.line(mut v, "text", summary_text, sum_font, t.text_secondary, room)
         }
@@ -152,9 +155,10 @@ priv fn view_header_card(
                 font: kit.numbers(11.0)
                 color: .Some(t.text_primary)
             })
-            v.text_box("transcript-live-playhead", playhead_tc, .Fixed { pt: 84.0 }, .Hug, tc_st)
+            v.text_box("transcript-live-playhead", playhead_tc, .Fixed { pt: PLAYHEAD_W }, .Hug, tc_st)
             probe.name(mut v, "transcript-live-playhead")
         }
+        zonda_ui.panels.player.icon_button(mut v, zonda_ui.panels.player.IconButton { key: "transcript-btn-find", icon: .Find, size: FIND_W, label: desk.say("transcript-find-label"), help: desk.say("r5-find-tip") }, t, if s.find_open { Msg.CloseFind } else { Msg.OpenFind })
     }
 }
 
@@ -214,13 +218,16 @@ priv fn view_find_bar(
 
             if !s.find_query.is_empty() {
                 let (status_str, no_matches) = if total == 0u64 {
-                    ("No matches", true)
+                    (desk.say("r5-find-none"), true)
                 } else {
                     let current = match active_match {
                         .Some(i) => if i + 1u64 <= total { i + 1u64 } else { total }
                         .None => 0u64
                     }
-                    ("$current of $total", false)
+                    let args = zonda.i18n.Args.new()
+                    args.number("current", current.cast_signed())
+                    args.number("total", total.cast_signed())
+                    (desk.say_with("r5-find-count", args), false)
                 }
                 v.row("status", ui.Box { w: .Hug, h: .Hug, align: .Center, style: v.style(ui.Style { pad: ui.Insets.xy(4.0, 0.0) }) }) { mut v =>
                     probe.name(mut v, "status")
@@ -409,6 +416,33 @@ priv fn transcript_btn(
     }
 }
 
+/// What a cut would do to the picked words: what goes, and how much of the film.
+fn cut_words(tr_view: ActiveTranscriptView, sel: WordSpanSelection, desk: zonda_ui.Desk) -> str {
+    let some: Vec<str> = []
+    for w in tr_view.words {
+        if !sel.contains(w.index) { continue }
+        if some.len() == MOST_WORDS_TOLD { some.push("…"); break }
+        some.push(w.text.clone())
+    }
+    let picked: i64 = if tr_view.selected_timeline_range is .Some((from, to)) { to.value - from.value } else { 0 }
+    let gone = if tr_view.cut_mode == .KeepSpans { tr_view.timeline_duration.value - picked } else { picked }
+    let args = zonda.i18n.Args.new()
+    args.number("count", sel.word_count().to_i64())
+    args.text("words", std.text.join(some, " "))
+    args.text("time", length_words(gone))
+    desk.say_with(if tr_view.cut_mode == .KeepSpans { "r5-transcript-will-keep" } else { "transcript-selection-summary" }, args)
+}
+
+priv const MOST_WORDS_TOLD: u64 = 8
+
+/// `3.2 s`, or `1:05` from a minute on.
+priv fn length_words(ticks: i64) -> str {
+    let tenths = (std.num.max(ticks, 0) + zonda.time.TICKS_PER_SECOND / 20) / (zonda.time.TICKS_PER_SECOND / 10)
+    if tenths < 600 { return "${tenths / 10}.${tenths % 10} s" }
+    let secs = tenths / 10
+    "${secs / 60}:${if secs % 60 < 10 { "0" } else { "" }}${secs % 60}"
+}
+
 priv fn view_action_toolbar(
     mut v: ui.View<Msg>,
     s: State,
@@ -416,18 +450,7 @@ priv fn view_action_toolbar(
     desk: zonda_ui.Desk,
     t: kit.Theme,
 ) {
-    let summary_text = match (tr_view.selection, tr_view.selected_timeline_range) {
-        (.Some(sel), .Some((from_tick, to_tick))) => {
-            let args = zonda.i18n.Args.new()
-            args.number("start", sel.start_index().to_i64())
-            args.number("end", sel.end_index().to_i64())
-            args.number("count", sel.word_count().to_i64())
-            args.text("from", format_transcript_timestamp(from_tick))
-            args.text("to", format_transcript_timestamp(to_tick))
-            desk.say_with("transcript-selection-summary", args)
-        }
-        _ => desk.say("transcript-selection-hint")
-    }
+    let summary_text = if tr_view.selection is .Some(sel) { cut_words(tr_view, sel, desk) } else { desk.say("transcript-selection-hint") }
 
     let delete_active = tr_view.cut_mode == .DeleteSpans
     let keep_active = tr_view.cut_mode == .KeepSpans
@@ -449,7 +472,7 @@ priv fn view_action_toolbar(
     let cut_label = if cut_pending {
         desk.say("transcript-btn-cut-pending")
     } else {
-        desk.say("transcript-btn-cut")
+        desk.say(if delete_active { "transcript-btn-cut" } else { "r5-transcript-cut-rest" })
     }
     let cut_tooltip = desk.say("transcript-btn-cut-tooltip")
     let clear_label = desk.say("transcript-btn-clear")
@@ -465,6 +488,34 @@ priv fn view_action_toolbar(
         })
         v.text_box("transcript-selection-summary", summary_text, .Fill, .Hug, sum_st)
         probe.name(mut v, "transcript-selection-summary")
+
+        // First which words, then what to do with them.
+        v.row("transcript-pick-row", ui.Box { w: .Fill, h: .Hug, gap: 4.0, align: .Center }) { mut v =>
+            transcript_btn(
+                mut v,
+                "transcript-btn-extend-span",
+                extend_label,
+                if extend_armed { .Secondary } else { .Quiet },
+                if extend_armed { .Some(t.accent) } else if has_selection { .Some(t.text_secondary) } else { .Some(t.text_muted) },
+                !has_selection,
+                extend_armed,
+                extend_tooltip,
+                t,
+                .ToggleSpanExtend,
+            )
+            transcript_btn(
+                mut v,
+                "transcript-btn-clear-selection",
+                clear_label,
+                .Quiet,
+                .None,
+                !has_selection,
+                false,
+                "",
+                t,
+                .ClearSelection,
+            )
+        }
 
         v.row("transcript-mode-row", ui.Box { w: .Fill, h: .Hug, gap: 8.0, align: .Center }) { mut v =>
             probe.name(mut v, "transcript-mode-row")
@@ -497,19 +548,6 @@ priv fn view_action_toolbar(
                     .SetCutMode(.KeepSpans),
                 )
             }
-
-            transcript_btn(
-                mut v,
-                "transcript-btn-extend-span",
-                extend_label,
-                if extend_armed { .Secondary } else { .Quiet },
-                if extend_armed { .Some(t.accent) } else if has_selection { .Some(t.text_secondary) } else { .Some(t.text_muted) },
-                !has_selection,
-                extend_armed,
-                extend_tooltip,
-                t,
-                .ToggleSpanExtend,
-            )
         }
 
         v.row("transcript-actions-row", ui.Box { w: .Fill, h: .Hug, gap: 4.0, align: .Center }) { mut v =>
@@ -527,18 +565,10 @@ priv fn view_action_toolbar(
                 t,
                 .DispatchCut,
             )
-            transcript_btn(
-                mut v,
-                "transcript-btn-clear-selection",
-                clear_label,
-                .Quiet,
-                .None,
-                !has_selection,
-                false,
-                "",
-                t,
-                .ClearSelection,
-            )
+            // Pointing at it shows on the canvas and the timeline what it leaves.
+            if can_cut {
+                v.on_input { move ev => match ev.kind { .Move if !s.pointing => .Send(Msg.PointAtCut(true)), .Leave if s.pointing => .Send(Msg.PointAtCut(false)), _ => .Pass } }
+            }
             transcript_btn(
                 mut v,
                 "transcript-btn-undo",
@@ -560,16 +590,13 @@ priv fn word_font(words: Vec<TranscriptWordRow>, row: u64, found: Option<u64>) -
     kit.sans(13.0, if words[row].is_selected || found == .Some(row) { ui.FACE_SEMIBOLD } else { ui.FACE_MEDIUM })
 }
 
-priv fn index_font() -> ui.Font { kit.numbers(11.0) }
-
 /// All words as one text to select, though each has a row to press.
 priv fn words_page(mut v: ui.View<Msg>, tr_view: ActiveTranscriptView, found: Option<u64>, ts_col_width: f32, list_w: f32, desk: zonda_ui.Desk) -> kit.TextPage {
     let word_x = WORD_ROW_PAD + ts_col_width + WORD_GAP
     let page = kit.TextPage.new()
     for i in 0u64..tr_view.words.len() {
         let word = tr_view.words[i]
-        let idx_w = std.f32.ceil(v.measure_text("#${word.index}", index_font()))
-        let at = ui.Rect.new(word_x, i.to_f32() * WORD_ROW_H, std.num.max<f32>(list_w - word_x - WORD_GAP - idx_w - WORD_ROW_PAD, 1.0), WORD_ROW_H)
+        let at = ui.Rect.new(word_x, i.to_f32() * WORD_ROW_H, std.num.max<f32>(list_w - word_x - WORD_ROW_PAD, 1.0), WORD_ROW_H)
         page.add_line(word.text, word_font(tr_view.words, i, found), at, " ", desk.text) { part, font => v.measure_text(part, font) }
     }
     page
@@ -604,7 +631,6 @@ priv fn view_word_list(
             let seek_tick = word.timeline_start
             let ts_label = format_transcript_timestamp(word.timeline_start)
             let tooltip = desk.say_about("transcript-word-seek-tooltip", "time", ts_label)
-            let idx_label = "#$idx"
             let is_selected = word.is_selected
             let word_text = word.text.clone()
 
@@ -643,12 +669,6 @@ priv fn view_word_list(
                     })
                     v.text_box("word", word_text, .Fill, .Hug, word_st)
                     kit.mark_text(mut v)
-
-                    let idx_st = v.style(ui.Style {
-                        font: index_font()
-                        color: .Some(t.text_muted)
-                    })
-                    zonda_ui.unbroken(mut v, "idx", idx_label, index_font(), idx_st)
                 }
             }
             if kit.is_asked(v, row_key) { page = words_page(mut v, tr_view, found, ts_col_width, list_w, desk) }

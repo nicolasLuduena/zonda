@@ -633,46 +633,49 @@ transcript-word-count = { $count ->
     [one] { $count } palabra
    *[other] { $count } palabras
 }
-transcript-lang-badge = Idioma: { $lang }
-transcript-playhead-label = Cabezal
+transcript-lang-badge = En { $lang }
+transcript-playhead-label = Ahora
 transcript-selector-label = Transcripciones
-transcript-empty-static-title = Aquí no hay línea de tiempo
-transcript-empty-static-body = Las transcripciones pertenecen a entregables temporales. Cambia a uno para ver sus palabras.
-transcript-empty-none-title = Sin transcripción cargada
-transcript-empty-none-body = Transcribe esta composición para ver aquí sus palabras.
-transcript-selection-hint = Haz clic en una palabra para buscar. Usa Rango para marcar varias y luego Cortar.
+transcript-empty-static-title = Las imágenes fijas no tienen palabras
+transcript-empty-static-body = Abre un vídeo para ver lo que se dice en él.
+transcript-empty-none-title = Aún no hay palabras
+transcript-empty-none-body = Pide a la IA que transcriba este vídeo. Después podrás cortarlo por sus palabras.
+transcript-selection-hint = Pulsa una palabra para ir allí. Para cortar varias, pulsa la primera, luego Hasta… y luego la última.
 transcript-selection-summary = { $count ->
-    [one] Selección #{ $start } ({ $count } palabra · { $from }–{ $to })
-   *[other] Selección #{ $start }–#{ $end } ({ $count } palabras · { $from }–{ $to })
+    [one] Corta 1 palabra, { $time } del vídeo: «{ $words }»
+   *[other] Corta { $count } palabras, { $time } del vídeo: «{ $words }»
 }
-transcript-extend-span-btn = Rango
-transcript-extend-span-armed = Fin…
-transcript-extend-span-tooltip = Luego haz clic en otra palabra para seleccionar todo lo que hay entre ambas.
-transcript-mode-delete = Eliminar
-transcript-mode-keep = Conservar
-transcript-btn-cut = Cortar
+transcript-extend-span-btn = Hasta…
+transcript-extend-span-armed = Pulsa la última
+transcript-extend-span-tooltip = Después pulsa otra palabra para elegir todo hasta ella.
+transcript-mode-delete = Cortarlas
+transcript-mode-keep = Dejar solo esas
+transcript-btn-cut = Cortar estas palabras
 transcript-btn-cut-pending = Cortando…
-transcript-btn-cut-tooltip = Corta las palabras seleccionadas de la línea de tiempo. Se puede deshacer.
-transcript-btn-clear = Limpiar
+transcript-btn-cut-tooltip = Apunta aquí para ver lo que queda. Se puede deshacer.
+transcript-btn-clear = No elegir nada
 transcript-btn-undo = Deshacer
 transcript-btn-undo-tooltip = Deshacer el último cambio
 transcript-word-seek-tooltip = Ir a { $time }
 transcript-truncated-notice = Mostrando las primeras { $shown } de { $total } palabras
-transcript-cut-tx-label = Corte de transcripción ({ $transcript }: #{ $start }–#{ $end })
-transcript-cut-applied-notice = Corte aplicado. Deshacer lo revierte.
-transcript-cut-failed = Falló el corte de transcripción: { $reason }
-transcript-err-comp-not-found = No se encontró la composición { $id } en el proyecto.
-transcript-err-comp-not-timed = La composición { $id } es estática y no tiene línea de tiempo.
-transcript-err-not-found = No se encontró la transcripción { $id } en el proyecto.
-transcript-err-doc-not-loaded = El documento de transcripción { $id } aún no está cargado.
-transcript-err-no-selection = Selecciona al menos una palabra antes de cortar.
-transcript-err-word-out-of-range = La palabra #{ $index } está fuera de rango ({ $count } palabras disponibles).
-transcript-err-cannot-delete-all = No se pueden eliminar las { $count } palabras; debe quedar al menos una.
-transcript-err-no-removable-ranges = El rango conservado ya cubre toda la línea de tiempo; no hay nada que cortar.
-transcript-err-exceeds-duration = El rango de transcripción supera la duración de la línea de tiempo.
-transcript-err-shared-across-compositions = La transcripción { $transcript } también se usa en la composición { $other }.
-transcript-err-protocol = No se pudo construir una transacción de corte válida: { $reason }
-transcript-err-stale-project = El proyecto activo cambió antes de poder enviar el corte de transcripción.
+transcript-cut-tx-label = Cortar { $count ->
+    [one] 1 palabra
+   *[other] { $count } palabras
+}
+transcript-cut-applied-notice = Cortado. Deshacer recupera las palabras.
+transcript-cut-failed = No se pudieron cortar las palabras: { $reason }
+transcript-err-comp-not-found = { $id } ya no está en este proyecto.
+transcript-err-comp-not-timed = { $id } es una imagen fija, así que no hay nada que cortar.
+transcript-err-not-found = La transcripción { $id } ya no está en este proyecto.
+transcript-err-doc-not-loaded = Las palabras de { $id } aún se están cargando.
+transcript-err-no-selection = Elige primero al menos una palabra.
+transcript-err-word-out-of-range = La palabra { $index } no existe: hay { $count }.
+transcript-err-cannot-delete-all = No puedes cortar las { $count } palabras. Deja al menos una.
+transcript-err-no-removable-ranges = Estas palabras ocupan todo el vídeo, así que no hay nada que cortar.
+transcript-err-exceeds-duration = Las palabras siguen después de que acabe el vídeo.
+transcript-err-shared-across-compositions = La transcripción { $transcript } también se usa en { $other }, y un corte la estropearía.
+transcript-err-protocol = No se pudo hacer el corte: { $reason }
+transcript-err-stale-project = Se abrió otro proyecto antes de hacer el corte.
 
 # Top bar history entry and dismissible error banner
 history-open-button = Versiones
@@ -967,24 +970,24 @@ video-gen-err-invalid-field = Uno o más identificadores opcionales no son váli
 video-gen-started-notice = Trabajo de generación de video { $jobId } iniciado.
 
 # Borrado Mágico y Relleno Generativo (inpaint_edit) Modo de máscara
-inpaint-mask-overlay-title = Modo de máscara
+inpaint-mask-overlay-title = Marca lo que debe cambiar
 inpaint-mask-tool-rect = Caja
 inpaint-mask-tool-brush = Pincel
-inpaint-mask-clear = Limpiar
-inpaint-mask-erase = Borrar
-inpaint-mask-fill = Rellenar
+inpaint-mask-clear = Empezar de nuevo
+inpaint-mask-erase = Quitarlo
+inpaint-mask-fill = Sustituirlo
 inpaint-mask-cancel = Cancelar
-inpaint-mask-prompt-placeholder = Instrucción opcional (vacío para Borrado Mágico)
-inpaint-mask-hint = Arrastra sobre la imagen para marcar la región. Pulsa Escape para cancelar sin editar.
+inpaint-mask-prompt-placeholder = ¿Qué debe haber en su lugar?
+inpaint-mask-hint = Arrastra sobre lo que sobra. Luego quítalo o di qué va en su lugar.
 palette-cmd-inpaint-mask-overlay = Máscara de Borrado Mágico / Relleno Generativo
-inpaint-mask-err-no-selected-layer = Selecciona una capa de imagen desbloqueada antes de abrir el modo de máscara.
-inpaint-mask-err-layer-not-found = No se encontró la capa de imagen en la página activa.
-inpaint-mask-err-not-image-layer = El modo de máscara solo admite capas de imagen.
-inpaint-mask-err-layer-locked = Desbloquea esta capa de imagen antes de ejecutar Borrado Mágico o Relleno Generativo.
-inpaint-mask-err-layer-hidden = Haz visible esta capa de imagen antes de ejecutar Borrado Mágico o Relleno Generativo.
-inpaint-mask-err-empty-mask = Dibuja al menos una región de caja o pincel antes de enviar.
-inpaint-mask-err-prompt-too-long = La instrucción supera la longitud máxima permitida.
-inpaint-mask-err-invalid-request = La solicitud de máscara no cumple los límites de validación.
+inpaint-mask-err-no-selected-layer = Elige primero una imagen que no esté bloqueada.
+inpaint-mask-err-layer-not-found = Esa imagen ya no está en esta página.
+inpaint-mask-err-not-image-layer = Esto solo funciona con imágenes.
+inpaint-mask-err-layer-locked = La imagen está bloqueada. Desbloquéala primero.
+inpaint-mask-err-layer-hidden = La imagen está oculta. Muéstrala primero.
+inpaint-mask-err-empty-mask = Marca primero algo en la imagen.
+inpaint-mask-err-prompt-too-long = Ese texto es demasiado largo.
+inpaint-mask-err-invalid-request = No se puede hacer tal como está marcado. Empieza de nuevo y márcalo otra vez.
 
 # Signing in to an agent (redesign A1)
 chat-agent-status-signed-out = Sin sesión
@@ -1095,3 +1098,14 @@ r5-crowd-clips = { $count ->
    *[other] { $count } clips
 }
 r5-crowd-tip = Pulsa para acercarte
+r5-transcript-will-keep = Deja «{ $words }» y corta los otros { $time } del vídeo
+r5-transcript-cut-rest = Cortar el resto
+r5-find-tip = Buscar una palabra (Ctrl+F)
+r5-find-none = No está
+r5-find-count = { $current } de { $total }
+r5-mask-rect-tip = Arrastra un recuadro encima
+r5-mask-brush-tip = Pinta encima
+r5-mask-clear-tip = Quitar todas las marcas
+r5-mask-erase-tip = Quitar de la imagen lo que está marcado (Intro)
+r5-mask-fill-tip = Poner en su lugar lo que has escrito (Intro)
+r5-mask-cancel-tip = Dejar la imagen como está (Esc)
