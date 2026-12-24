@@ -8,12 +8,12 @@ const TALL: f32 = 1900.0
 
 /// The reel with captions, and the deck with letters, a box and a picture on its first page, in a project
 /// that has colors, a font and a voice of its own.
-fn save_branded(dir: str) needs { std.sys.Fs } fails { std.sys.IoError, std.Malformed, zonda.doc.DocError, zonda.time.TimeError, std.NotFound } {
+fn save_branded(dir: str) needs { std.sys.Fs } fails { std.sys.IoError, std.Malformed, zonda.doc.DocError, zonda.time.TimeError, std.NotFound, zonda.picture.PictureError } {
     save_reel_and_deck(dir)?
     let p = zonda.doc.Project.from_json_str(std.sys.Fs.read_text("$dir/zonda.json")?)?
     let pixels: Vec<u8> = []
     for _ in 0u64..64 { for c in [230u8, 180, 20, 255] { pixels.push(c) } }
-    let png = try { zonda.picture.encode_png_bytes(zonda.picture.RgbaImageBuffer.new(8, 8, move pixels)?)? } catch { _ => [] }
+    let png = zonda.picture.encode_png_bytes(zonda.picture.RgbaImageBuffer.new(8, 8, move pixels)?)?
     std.sys.Fs.make_dir_all("$dir/assets")?
     std.sys.Fs.write("$dir/assets/mark.png", png)?
     p.media.insert("mark", zonda.doc.SmartMedia { id: "mark", kind: .Image, storage: .CopiedAsset, asset_path: "assets/mark.png", sha256: zonda.doc.sha256_bytes(png.view_of()), size_bytes: png.len(), width: 8, height: 8 })
@@ -144,6 +144,7 @@ fn try_brand(mut app: Shell, mut eye: Eye, orders: std.sync.Channel<Request>, ne
     let cmds = ui.Cmds.new<Msg>()
     // A color of the brand, everywhere it is used.
     asks(mut app, .Layers, .SelectLayer(.None))
+    asks(mut app, .Layers, .ShowTab(.Inspector))
     app.on(Msg.Panel(.Brand(.Open(.Some("color.primary")))), mut cmds)
     eye.frames(mut app, orders, news, jobs, answers)
     for key in ["brand-set-cobalt", "brand-color-remove-color.primary", "platform-preset-item-1-1"] { agrees(key, mut app, mut eye, orders, news, jobs, answers)? }
@@ -158,6 +159,94 @@ fn try_brand(mut app: Shell, mut eye: Eye, orders: std.sync.Channel<Request>, ne
     eye.frames(mut app, orders, news, jobs, answers)
     agrees("brand-logo-use", mut app, mut eye, orders, news, jobs, answers)?
 }
+
+/// A project without a brand takes the colors and fonts it is made with. Pointing at that shows nothing, for
+/// it changes no picture.
+fn try_take(mut app: Shell, mut eye: Eye, orders: std.sync.Channel<Request>, news: std.sync.Channel<News>, jobs: std.sync.Channel<PreviewJob>, answers: std.sync.Channel<PreviewAnswer>)
+    needs {
+        ui.WindowHost, ui.LinuxDesktop, std.sys.Clock, std.sys.Fs, std.sys.Stdio, player.Media, ui.LinuxGpu
+        render.Wgpu, render.Memory, render.WgpuCallbacks, text.TextFfi, std.Unsafe
+    } fails { Unmet } {
+    eye.frames(mut app, orders, news, jobs, answers)
+    on_deck(mut app)
+    let gone: Vec<zonda.proto.Command> = []
+    for id in ["color.primary", "color.accent", "font.heading", "voice.notes"] { gone.push(.DeleteVariable { variable_id: zonda.doc.VariableId.from_unchecked(id) }) }
+    asks(mut app, .Layers, .Edit { tag: "bare", transaction: change_all(move gone)? })
+    eye.frames(mut app, orders, news, jobs, answers)
+    let plain = eye.canvas()?
+    let (before, revision) = (held(app.desk.mirror)?, revision_of(app))
+    let (x, y) = eye.point("brand-take", 0.5, 0.5)?
+    for turn in 0u64..2 {
+        for input in [ui.Input.Move { x, y }, ui.Input.Down { x, y }, ui.Input.Up { x, y }] { eye.scene.input(mut app, input) }
+        eye.frames(mut app, orders, news, jobs, answers)
+        sure(revision_of(app) == revision + 1 + turn * 2, "taking it is one change")?
+        if turn == 0 {
+            asks(mut app, .Layers, .Undo)
+            eye.frames(mut app, orders, news, jobs, answers)
+            sure(held(app.desk.mirror)? == before, "one undo takes it back")?
+        }
+    }
+    let .Some(m) = app.desk.mirror else { fail Unmet { what: "a project is open" } }
+    sure(!zonda_ui.panels.brand.colors_of(m.project).is_empty() && !zonda_ui.panels.brand.fonts_of(m.project).is_empty(), "the brand has the design's colors and fonts")?
+    sure(!m.project.variable_bindings.is_empty() && eye.canvas()? == plain, "what used them follows them, and looks the same")?
+    // From now on one change of the color reaches all that is made with it.
+    let first = zonda_ui.panels.brand.colors_of(m.project)[0].id.clone()
+    app.on(from_brand(.Press(.SetColor { id: first, color: color_of(GREEN) })), mut ui.Cmds.new<Msg>())
+    eye.frames(mut app, orders, news, jobs, answers)
+    sure(eye.canvas()? != plain, "and a change of it shows")?
+}
+
+/// Words are shown while they are written and kept when the box is left, whatever takes the person away.
+fn try_write(mut app: Shell, mut eye: Eye, orders: std.sync.Channel<Request>, news: std.sync.Channel<News>, jobs: std.sync.Channel<PreviewJob>, answers: std.sync.Channel<PreviewAnswer>)
+    needs {
+        ui.WindowHost, ui.LinuxDesktop, std.sys.Clock, std.sys.Fs, std.sys.Stdio, player.Media, ui.LinuxGpu
+        render.Wgpu, render.Memory, render.WgpuCallbacks, text.TextFfi, std.Unsafe
+    } fails { Unmet } {
+    eye.frames(mut app, orders, news, jobs, answers)
+    on_deck(mut app)
+    asks(mut app, .Layers, .SelectLayer(.Some("words")))
+    eye.frames(mut app, orders, news, jobs, answers)
+    let (before, revision) = (held(app.desk.mirror)?, revision_of(app))
+    let cmds = ui.Cmds.new<Msg>()
+
+    // Escape gives them up.
+    app.on(from_inspector(.Write { act: .Focus(true), seen: 90.0 }), mut cmds)
+    app.on(from_inspector(.Write { act: .SelectAll, seen: 90.0 }), mut cmds)
+    app.on(from_inspector(.Write { act: .Insert("Nope"), seen: 90.0 }), mut cmds)
+    eye.frames(mut app, orders, news, jobs, answers)
+    sure(app.desk.is_previewing() && words_of(app.desk.shown()) == "Nope" && revision_of(app) == revision, "words show while they are written")?
+    app.on(Msg.Escape, mut cmds)
+    eye.frames(mut app, orders, news, jobs, answers)
+    sure(!app.desk.is_previewing() && held(app.desk.mirror)? == before && revision_of(app) == revision, "Escape gives them up")?
+
+    // Another choice pressed straight from the box keeps both, each as a change of its own.
+    app.on(from_inspector(.Write { act: .Focus(true), seen: 90.0 }), mut cmds)
+    app.on(from_inspector(.Write { act: .SelectAll, seen: 90.0 }), mut cmds)
+    app.on(from_inspector(.Write { act: .Insert("Hello"), seen: 90.0 }), mut cmds)
+    eye.frames(mut app, orders, news, jobs, answers)
+    let (x, y) = eye.point("edit-weight-bold", 0.5, 0.5)?
+    for input in [ui.Input.Move { x, y }, ui.Input.Down { x, y }, ui.Input.Up { x, y }] { eye.scene.input(mut app, input) }
+    for _ in 0u64..3 { eye.frames(mut app, orders, news, jobs, answers) }
+    sure(words_of(app.desk.mirror) == "Hello" && weight_of(app.desk.mirror) == 700, "the words and the weight are both kept, not `${words_of(app.desk.mirror)}` in ${weight_of(app.desk.mirror)}")?
+    sure(revision_of(app) == revision + 2, "as two changes")?
+
+    // The voice is kept when the tab is left.
+    app.on(from_brand(.Write { act: .Focus(true), seen: 90.0 }), mut cmds)
+    app.on(from_brand(.Write { act: .SelectAll, seen: 90.0 }), mut cmds)
+    app.on(from_brand(.Write { act: .Insert("Warm and plain."), seen: 90.0 }), mut cmds)
+    app.on(Msg.LeftTab(.Project), mut cmds)
+    for _ in 0u64..2 { eye.frames(mut app, orders, news, jobs, answers) }
+    let .Some(m) = app.desk.mirror else { fail Unmet { what: "a project is open" } }
+    sure(zonda_ui.panels.brand.voice_of(m.project) == "Warm and plain.", "the voice is kept when Brand is left")?
+}
+
+priv fn style_of(one: Option<Mirror>) -> Option<(str, u16)> {
+    let .Some(m) = one else { return .None }
+    let at = zonda_ui.panels.inspector.LayerRef { composition_id: "comp-deck", page_id: "one", layer_id: "words" }
+    if zonda_ui.panels.inspector.find_static_layer(m.project, at) is .Some(layer) && layer.content is .Text { text, style, .. } { .Some((text.clone(), style.font_weight)) } else { .None }
+}
+priv fn words_of(one: Option<Mirror>) -> str { if style_of(one) is .Some((words, _)) { words } else { "" } }
+priv fn weight_of(one: Option<Mirror>) -> u16 { if style_of(one) is .Some((_, weight)) { weight } else { 0 } }
 
 /// A slider, and a version.
 fn try_pull(mut app: Shell, mut eye: Eye, orders: std.sync.Channel<Request>, news: std.sync.Channel<News>, jobs: std.sync.Channel<PreviewJob>, answers: std.sync.Channel<PreviewAnswer>)
@@ -364,6 +453,28 @@ test "a pull along a slider and a version do what they show" {
         frames.FramesFfi
     } {
         assert run_story(.Pull) == 0
+    }
+}
+
+test "words that were written are kept, whatever takes the person away" {
+    provide {
+        ui.WindowHost, ui.LinuxDesktop, std.os.Libc, std.tasks.PoolTasks, std.sys.Env.Snapshot, std.sys.FsSys, std.sys.SystemFs, std.sys.SystemStdio
+        std.sys.SystemProcess, std.sys.Clock.Live, std.sys.Net.Live, std.sys.Poll.Live, std.sys.Random.Live
+        player.Media, ui.LinuxGpu, render.Wgpu, render.Memory, render.WgpuCallbacks, std.Unsafe, text.HarfBuzz, text.Memory, text.Pens, text.BundledFiles
+        frames.FramesFfi
+    } {
+        assert run_story(.Write) == 0
+    }
+}
+
+test "a brand taken from the design is one change, and the design follows it" {
+    provide {
+        ui.WindowHost, ui.LinuxDesktop, std.os.Libc, std.tasks.PoolTasks, std.sys.Env.Snapshot, std.sys.FsSys, std.sys.SystemFs, std.sys.SystemStdio
+        std.sys.SystemProcess, std.sys.Clock.Live, std.sys.Net.Live, std.sys.Poll.Live, std.sys.Random.Live
+        player.Media, ui.LinuxGpu, render.Wgpu, render.Memory, render.WgpuCallbacks, std.Unsafe, text.HarfBuzz, text.Memory, text.Pens, text.BundledFiles
+        frames.FramesFfi
+    } {
+        assert run_story(.Take) == 0
     }
 }
 
