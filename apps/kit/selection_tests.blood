@@ -199,3 +199,124 @@ test "the message of a banner is selected, and its button still works" {
     s.play("[{\"key\": \"press\"}]")?
     assert s.app.presses == 1u64 && selected(s) == "nothing"
 }
+
+/// The highlights of what is selected.
+priv fn marks(s: probe.Stage<Reader, ReaderMsg>) -> Vec<ui.PaintRect> {
+    let amber = theme().accent_amber
+    [p.mark for p in s.scene.slab.v.decl.paints if p.mark.fill.r == amber.r && p.mark.fill.g == amber.g]
+}
+
+test "the highlight covers the letters that are selected, line by line" {
+    // The first paragraph wraps after "eta ".
+    let s = open_reader(reader("alpha beta gamma delta epsilon zeta eta theta\n\nend"))
+    assert marks(s).is_empty()
+    drag(mut s, (6u64, 0u64), (2u64, 3u64))?
+    let want: [(f32, f32, f32); 4] = [(6.0 * LETTER_W, 0.0, 34.0 * LETTER_W), (0.0, LINE_H, 5.0 * LETTER_W + 4.0), (0.0, 2.0 * LINE_H, 4.0), (0.0, 3.0 * LINE_H, 2.0 * LETTER_W)]
+    let shown = marks(s)
+    assert shown.len() == 4u64
+    for i in 0u64..4u64 {
+        let (x, y, w) = want[i]
+        assert std.f32.abs(shown[i].at.x - x) < 0.01 && shown[i].at.y == y && std.f32.abs(shown[i].at.w - w) < 0.01 && shown[i].at.h == LINE_H
+    }
+}
+
+test "the pointer is over text on its words, and not beside the page or on a button" {
+    let s = open_reader(Reader { look: .Banner, ..reader("Export failed: disk full") })
+    let at = s.get("press")?.rect
+    let places: [(f64, f64, bool); 3] = [(30.0, 16.0, true), (at[0] + 5.0, at[1] + 5.0, false), (500.0, 450.0, false)]
+    for (x, y, is_text) in places {
+        s.play("[{\"type\": \"move\", \"x\": $x, \"y\": $y}]")?
+        assert is_over_text(s.scene) == is_text
+    }
+}
+
+test "nothing is selected on the empty line at the end of a text" {
+    for source in ["hello\n", "hello\r\n", "\n", ""] {
+        let s = open_reader(reader(source))
+        let row = if source == "" { 0u64 } else { 1u64 }
+        for times in 1u64..4u64 {
+            click(mut s, 0.5, row, times)?
+            s.play(COPY)?
+            assert s.app.copied.is_empty() && s.app.tools.selected_in("one") is .None
+        }
+    }
+    let s = open_reader(reader("hello\n"))
+    drag(mut s, (3u64, 1u64), (3u64, 0u64))?
+    s.play(COPY)?
+    assert s.app.copied == ["lo\n"]
+}
+
+test "two clicks take a letter of several characters whole" {
+    // A digit in a key, an accent on its own, and a family.
+    let cases: [(str, f32, str); 4] = [("1\u{FE0F}\u{20E3}", 0.5, "1\u{FE0F}\u{20E3}"), ("a cafe\u{301}s b", 4.0, "cafe\u{301}s"), ("a 👩‍🚀 b", 2.5, "👩‍🚀"), ("no l’été", 4.5, "l’été")]
+    for (source, column, word) in cases {
+        let s = open_reader(reader(source))
+        click(mut s, column, 0u64, 2u64)?
+        s.play(COPY)?
+        assert s.app.copied == [word.clone()]
+        let shown = marks(s)
+        assert shown.len() == 1u64 && shown[0u64].at.w > 0.0
+    }
+}
+
+test "a line with right-to-left letters is selected whole" {
+    // Two lines, of which only the second has such letters, and the wrapped rest of that.
+    let source = "one two\nשלום עולם\nthree"
+    let s = open_reader(reader(source))
+    click(mut s, 1.0, 1u64, 2u64)?
+    s.play(COPY)?
+    assert s.app.copied == ["שלום עולם"]
+    // A drag inside of it, in both directions.
+    for (from, to) in [(1u64, 3u64), (7u64, 5u64)] {
+        drag(mut s, (from, 1u64), (to, 1u64))?
+        s.play(COPY)?
+        assert s.app.copied[s.app.copied.len() - 1u64] == "שלום עולם"
+    }
+    // Into it and out of it, from both sides.
+    drag(mut s, (4u64, 0u64), (2u64, 1u64))?
+    s.play(COPY)?
+    assert s.app.copied[s.app.copied.len() - 1u64] == "two\nשלום עולם"
+    drag(mut s, (2u64, 1u64), (4u64, 0u64))?
+    s.play(COPY)?
+    assert s.app.copied[s.app.copied.len() - 1u64] == "two\nשלום עולם"
+    drag(mut s, (2u64, 1u64), (3u64, 2u64))?
+    s.play(COPY)?
+    assert s.app.copied[s.app.copied.len() - 1u64] == "שלום עולם\nthr"
+    // A click is still only a click.
+    let n = s.app.copied.len()
+    click(mut s, 2.0, 1u64, 1u64)?
+    s.play(COPY)?
+    assert s.app.copied.len() == n && s.app.tools.selected_in("one") is .None
+}
+
+test "two clicks in a table select a word of the cell under the pointer" {
+    let source = "| a supercalifrag | word1 word2 word3 word4 |\n| - | - |\n| 1 | 2 |"
+    let s = open_reader(Reader { look: .Markdown, width: 240.0, ..reader(source) })
+    let checked: u64 = 0u64
+    for e in s.tree().elements {
+        let .Some(text) = e.text else { continue }
+        if !(text.trim() is "supercalifrag" | "a") { continue }
+        for x in [e.rect[0] + 2.0, e.rect[0] + e.rect[2] - 4.0] {
+            let y = e.rect[1] + e.rect[3] / 2.0
+            s.play("[{\"type\": \"tap\", \"x\": $x, \"y\": $y, \"hold\": 0.02}, {\"t\": 0.1, \"type\": \"tap\", \"x\": $x, \"y\": $y, \"hold\": 0.02}]")?
+            s.play(COPY)?
+            s.pass(1.0)
+            assert s.app.copied[s.app.copied.len() - 1u64] == text.trim()
+            checked += 1u64
+        }
+    }
+    assert checked == 4u64
+}
+
+test "text is still selected where a list or a table has no room left for it" {
+    for source in ["- a\n  - b\n    - c\n      - deep", "| deep | b | c | d | e | f |\n| - | - | - | - | - | - |\n| 1 | 2 | 3 | 4 | 5 | 6 |"] {
+        let s = open_reader(Reader { look: .Markdown, width: 40.0, ..reader(source) })
+        let letter: Option<[f64; 4]> = .None
+        for e in s.tree().elements { if e.text is .Some(text) && text.trim() == "d" && letter is .None { letter = .Some(e.rect) } }
+        let .Some(at) = letter else { assert false; return }
+        let (x, y) = (at[0] + 0.5, at[1] + 5.0)
+        s.play("[{\"type\": \"tap\", \"x\": $x, \"y\": $y, \"hold\": 0.02}, {\"t\": 0.1, \"type\": \"tap\", \"x\": $x, \"y\": $y, \"hold\": 0.02}]")?
+        s.play(COPY)?
+        assert s.app.copied == ["deep"] && !marks(s).is_empty()
+    }
+}
