@@ -285,6 +285,35 @@ test "text_edge_cases: scene_exceeding_max_text_layers_per_scene_fails_with_stru
     }
 }
 
+test "text_edge_cases: texts drawn before still count towards the work of a frame" {
+    provide { Wgpu, Memory, WgpuCallbacks, text.HarfBuzz, text.Memory, text.Pens, text.BundledFiles, std.Unsafe } {
+        let gpu = OffscreenGpu.new()?
+        let renderer = SceneRenderer.new()
+        let _ = renderer.ensure_device(gpu.device_key(), gpu.device())
+        let scene = make_edge_text_scene("First", "en", .Left, 0.0f32, 1.0f32)
+        renderer.prepare_text_layers(gpu.queue(), scene)?
+        let .Text(layer) = scene.layers[0] else { assert false; return }
+        let key = TextCacheKey.from_layer(layer)
+        assert (renderer.text_slot.cache.work.lookup(key) ?? 0) > 0
+        // As if the font had made it use up almost all.
+        renderer.text_slot.cache.work.insert(key, text.MAX_FRAME_WORK - 1)
+        let second = make_edge_text_scene("Second", "en", .Left, 0.0f32, 1.0f32).layers[0].clone()
+        scene.layers.push(second)
+
+        // Whether both can be drawn must not depend on the first being there already.
+        let both = try renderer.prepare_text_layers(gpu.queue(), scene)
+        assert both is .Err(.TextLayoutExceededLimits { .. })
+        // The next frame may do as much work again.
+        renderer.prepare_text_layers(gpu.queue(), make_edge_text_scene("First", "en", .Left, 0.0f32, 1.0f32))?
+        renderer.prepare_text_layers(gpu.queue(), make_edge_text_scene("Second", "en", .Left, 0.0f32, 1.0f32))?
+        assert renderer.cached_text_count() == 2
+
+        renderer.close_text_engine()
+        renderer.release_gpu()
+        gpu.close()
+    }
+}
+
 test "text_edge_cases: set_project_fonts_invalidates_text_cache_and_changes_rendered_pixels" {
     provide { Wgpu, Memory, WgpuCallbacks, text.HarfBuzz, text.Memory, text.Pens, text.BundledFiles, std.Unsafe, std.sys.FsSys, std.sys.SystemFs, std.sys.SystemEnv, std.sys.SystemStdio } {
         let project_dir = "harness/pictures/projects/project-font"
@@ -397,7 +426,7 @@ test "text_edge_cases: draw_label_on_canvas_renders_prepared_text_cleanly" {
         }
         let r_dim = try upload_rasterized_text_entry(
             mut renderer.text_slot.cache, mut renderer.gpu, gpu.queue(),
-            dummy_key.clone(), .Some(move bad_dim), empty_prot,
+            dummy_key.clone(), .Some(move bad_dim), 0u64, empty_prot,
         )
         assert r_dim is .Err(RenderError.InvalidDimensions { width: 0u32, height: 4u32 })
 
@@ -407,7 +436,7 @@ test "text_edge_cases: draw_label_on_canvas_renders_prepared_text_cleanly" {
         }
         let r_len = try upload_rasterized_text_entry(
             mut renderer.text_slot.cache, mut renderer.gpu, gpu.queue(),
-            move dummy_key, .Some(move bad_len), empty_prot,
+            move dummy_key, .Some(move bad_len), 0u64, empty_prot,
         )
         assert r_len is .Err(RenderError.InvalidBufferLength { expected: 64u64, actual: 3u64 })
 

@@ -13,9 +13,11 @@ pub const MAX_TEXT_RASTER_BYTES: u64 = 67108864
 /// The rasterizer's time grows with the pixels an outline crosses. Text cannot use this much legibly:
 /// it would fill the largest texture with edges one pixel apart.
 const MAX_TEXT_OUTLINE_LENGTH: f32 = 16777216.0
-/// Maximum work a font may cause while the outlines of a single text layer are read, in units of
-/// about a nanosecond of an optimized build.
-const MAX_OUTLINE_WORK: u64 = 1000000000
+/// Maximum work a font may cause while a single text layer is shaped, and again while its glyphs are
+/// drawn, in units of about a nanosecond of an optimized build.
+const MAX_LAYER_WORK: u64 = 1000000000
+/// Maximum work of all text layers of one frame together.
+pub const MAX_FRAME_WORK: u64 = 4000000000
 /// Maximum distance in pixels between a glyph's origin and any edge of its outline.
 const MAX_GLYPH_OFFSET: f32 = 65536.0
 /// Transparent margin around rasterized text quads, against edge artifacts of bilinear filtering.
@@ -70,7 +72,12 @@ pub struct Shaped { pub layout: Layout, pub metrics: TextLayoutMetrics }
 
 /// Lays out and draws text with the bundled fonts and those of one Project. It holds handles that
 /// `close` gives back.
-pub struct TextEngine { fonts: Fonts, project_fonts: ProjectFonts }
+pub struct TextEngine {
+    fonts: Fonts
+    project_fonts: ProjectFonts
+    /// Work units left for the frame that is being drawn or measured.
+    left: u64 = MAX_FRAME_WORK
+}
 
 /// Only the bundled fonts.
 pub fn TextEngine.new() -> TextEngine needs { TextFfi } { TextEngine { fonts: Fonts.new(), project_fonts: ProjectFonts.none() } }
@@ -96,6 +103,22 @@ pub fn TextEngine.use_fonts(mut e: TextEngine, project_fonts: ProjectFonts, cach
     e = TextEngine.with_project_fonts(project_fonts, cache)
 }
 
+/// Starts another frame, or a text that belongs to none.
+pub fn TextEngine.start_frame(mut e: TextEngine) { e.left = MAX_FRAME_WORK }
+
+/// Work units left in this frame.
+pub fn TextEngine.work_left(e: TextEngine) -> u64 { e.left }
+
+/// Takes the work of a text that was already drawn for an earlier frame, so that a frame costs the
+/// same whatever was drawn before it.
+pub fn TextEngine.spend_again(mut e: TextEngine, work: u64) fails { TextError } {
+    if work > e.left { fail outlines_too_complex() }
+    e.left -= work
+}
+
+/// The work units a layer may use now.
+fn TextEngine.layer_work(e: TextEngine) -> u64 { std.num.min(e.left, MAX_LAYER_WORK) }
+
 /// The Project fonts currently loaded into this engine.
 pub fn TextEngine.project_fonts(e: TextEngine) -> ProjectFonts { e.project_fonts.clone() }
 
@@ -107,8 +130,7 @@ pub fn TextEngine.close(mut e: TextEngine) needs { TextFfi } {
 /// The families to shape `text` with: the requested one, then the bundled sans face.
 ///
 /// A Project font can expand every character into hundreds of glyphs, and the glyph limit only
-/// applies once shaping is done, so text for one is limited up front. That does not limit the work or
-/// memory a crafted font can make shaping use, however short the text is.
+/// applies once shaping is done, so text for one is limited up front.
 pub fn TextEngine.families(e: TextEngine, text: str, font_family: str) -> Vec<u64> fails { TextError } {
     let out: Vec<u64> = []
     if e.fonts.find(e.fonts.resolve_family(font_family)) is .Some(family) { out.push(family) }
@@ -253,7 +275,11 @@ fn TextEngine.shape(mut e: TextEngine, text: str, style: zonda.doc.TextStyle, to
 
 /// Lays `p` out and measures it.
 pub fn TextEngine.finish_layout(mut e: TextEngine, text: str, p: Paragraph, language: str) -> Shaped needs { TextFfi } fails { TextError } {
-    let l = lay_out(mut e.fonts, text, p)?
+    let work = e.layer_work()
+    let budget = WorkBudget.new(work)
+    let laid_out = try lay_out(mut e.fonts, text, p, mut budget)
+    e.left -= work - (budget.left ?? 0)
+    let l = laid_out?
     if !is_finite(l.content) || !is_finite(l.height) || !is_finite(l.w) { fail invalid("Parley produced non-finite ${p.kind} layout dimensions") }
     let metrics = TextLayoutMetrics { width: l.content, height: l.height, line_count: l.lines.len(), glyph_count: l.glyph_count, language: language.clone() }
     Shaped { layout: l, metrics }
@@ -337,23 +363,30 @@ pub fn to_pixel(v: f32) -> i64 {
 }
 
 /// Rasterizes every glyph of `l` that draws something. `kind` is what an error calls the layer.
-pub fn TextEngine.place_glyphs(e: TextEngine, l: Layout, max_dim: u32, kind: str) -> Placed needs { TextFfi } fails { TextError } {
+pub fn TextEngine.place_glyphs(mut e: TextEngine, l: Layout, max_dim: u32, kind: str) -> Placed needs { TextFfi } fails { TextError } {
+    let work = e.layer_work()
+    let budget = WorkBudget.new(work)
+    let placed = try e.fonts.place_glyphs(l, max_dim, kind, mut budget)
+    e.left -= work - (budget.left ?? 0)
+    placed?
+}
+
+fn Fonts.place_glyphs(f: Fonts, l: Layout, max_dim: u32, kind: str, mut budget: WorkBudget) -> Placed needs { TextFfi } fails { TextError } {
     let out = Placed {}
     let total_bytes: u64 = 0
     let rasters: Vec<GlyphRasters> = []
     let length: f32 = 0.0
-    let budget = OutlineBudget.new(MAX_OUTLINE_WORK)
     for line in l.lines {
         for run in l.place(line) {
             let size = l.runs[run.run].size
             let instance = l.runs[run.run].font
-            let font = e.fonts.instances[instance].font
-            let data = e.fonts.list[font].data.view_of()
+            let font = f.instances[instance].font
+            let data = f.list[font].data.view_of()
             // Made first, because HarfBuzz reads the outlines as soon as it draws.
-            let .Some(costs) = OutlineCosts.new(data, e.fonts.instances[instance].coords.view_of(), mut budget) else { fail outlines_too_complex() }
-            let known = rasters.find_index { r => r.font == font && r.size == size && r.coords == e.fonts.instances[instance].coords }
+            let .Some(costs) = OutlineCosts.new(data, f.instances[instance].coords.view_of(), mut budget) else { fail outlines_too_complex() }
+            let known = rasters.find_index { r => r.font == font && r.size == size && r.coords == f.instances[instance].coords }
             let group = known ?? rasters.len()
-            if known.is_none() { rasters.push(GlyphRasters { font, size, coords: e.fonts.instances[instance].coords.clone(), known: Map.new<u32, u64>() }) }
+            if known.is_none() { rasters.push(GlyphRasters { font, size, coords: f.instances[instance].coords.clone(), known: Map.new<u32, u64>() }) }
             for g in run.glyphs {
                 if g.id > 65535 { fail invalid("glyph id ${g.id} exceeds 16-bit OpenType range") }
                 let mask = rasters[group].known.lookup(g.id)
@@ -361,13 +394,13 @@ pub fn TextEngine.place_glyphs(e: TextEngine, l: Layout, max_dim: u32, kind: str
                     if !costs.charge(data, g.id, mut budget) { fail outlines_too_complex() }
                     let drawn = NOTHING
                     if costs.kind != .None {
-                        let steps = outline(e.fonts.instances[instance].handle, e.fonts.pen, g.id, size / e.fonts.list[font].upem)
+                        let steps = outline(f.instances[instance].handle, f.pen, g.id, size / f.list[font].upem)
                         let .Some(steps) = steps else { fail outlines_too_complex() }
                         if !steps.is_empty() {
                             length += outline_length(steps.view_of(), max_dim)?
                             // Written so that a NaN length is refused too.
                             if !(length <= MAX_TEXT_OUTLINE_LENGTH) { fail outlines_too_complex() }
-                            let picture = rasterize(steps.view_of())
+                            let .Some(picture) = rasterize(steps.view_of(), mut budget) else { fail outlines_too_complex() }
                             if picture.w > 0 && picture.h > 0 {
                                 drawn = out.masks.len()
                                 out.masks.push(move picture)

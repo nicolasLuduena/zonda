@@ -30,9 +30,20 @@ letters are accepted, with new reference pictures.
 - **The rasterizer is a port of `zeno`**, which draws the same bytes for the same outline.
 - **No hinting.** Rust moves the outlines of the bundled fonts, and only those, onto whole pixels.
   We draw them as designed, so no font ever runs a program of its own.
-- **Hostile fonts are refused by the same budget as in Rust.** `outline_cost.blood` charges what
-  Rust's reader would do for each glyph, although HarfBuzz mostly does less, so the same fonts and texts
-  are refused. Every other limit has the same value and message.
+- **Hostile fonts are refused by counted work**, never by time, so a machine draws the same texts
+  however busy it is.
+  - *Outlines:* `outline_cost.blood` charges what Rust's reader would do for each glyph, although
+    HarfBuzz mostly does less, and more than Rust for changes that are packed one by one.
+    `raster.blood` charges for every cell that a line passes, which Rust doesn't.
+  - *Shaping:* HarfBuzz limits how long a text gets and how often rules change it, but not how many rules
+    it tries, nor how deep it calls itself. So `tools/fetch-harfbuzz` has clang call `shape_limit.c`
+    at every branch of the functions that apply a font's rules. That counts what HarfBuzz really does
+    without a change to its source, and leaves it when the budget or the stack runs out. What
+    HarfBuzz remembers from one text to the next is off, forgotten or not counted, because a text would
+    cost less the second time.
+  - *Budgets:* 1,000 million units for the shaping of a layer and as many for its outlines, and 4,000
+    million for all layers of a frame, those already in a cache included. A unit is about a nanosecond.
+  Every other limit has the same value and message as in Rust.
 - **The bundled fonts are part of the program** (`#embed` in `bundled_fonts.c`), read from
   `crates/zonda-render/fonts`.
 - **No global state.** Rust keeps font bytes and a measuring engine in statics. Here whoever draws or
@@ -83,8 +94,10 @@ toolchain.
 - The licences of HarfBuzz, `parley`, `zeno`, ICU4X's data and the Liberation fonts belong in the
   third-party notices.
 - `bundled_fonts.c` has to point elsewhere when `crates/` goes away.
-- As in Rust, nothing limits the work of shaping a hostile font, only the number of characters and
-  glyphs.
+- A new version of HarfBuzz may name its functions differently. `COUNTED` in `tools/fetch-harfbuzz` has
+  to follow; the tests in `hostile_fonts_tests.blood` fail when it doesn't.
+- Another clang may count some branches differently, so two builds can disagree about a font right at
+  the limit. The heaviest of 692 real fonts gets to a quarter of it with a layer full of text.
 - HarfBuzz has limits of its own: a glyph of over 200,000 points or `CFF` operations draws nothing or only in
   part, where Rust draws it as long as the budget allows. An outline of more than 4,194,304 pieces is
   refused. No font made for reading comes near.

@@ -6,7 +6,8 @@
 /// work that is known to get out of hand, not a model of everything the reader does.
 ///
 /// Rust charges for what its `skrifa` does. HarfBuzz reads the outlines here, and mostly does less
-/// for the same font, but a layer is refused for the same fonts and texts.
+/// for the same font. `raster.blood` and `layout.blood` charge the same kind of budget for drawing the
+/// outlines and for shaping, which Rust does not.
 namespace text
 
 // The charges are in units of about a nanosecond of Rust's reader.
@@ -25,6 +26,8 @@ const VARIED_PART_COST: u64 = 2
 const AXIS_COST: u64 = 6
 /// For every point that a variation lists by number, to read it once for each coordinate.
 const LISTED_POINT_COST: u64 = 10
+/// For every run that the changes of an applied variation are packed in. A run can hold just one.
+const DELTA_RUN_COST: u64 = 10
 /// For every byte of a charstring or a DICT.
 const PROGRAM_BYTE_COST: u64 = 10
 /// For a two-byte charstring operator, on top of its bytes: the slowest is `roll` with a full stack.
@@ -40,14 +43,14 @@ const KEPT_REGIONS: u64 = 16
 const MAX_COMPONENT_DEPTH: u32 = 64
 const MAX_COMPONENTS: u64 = 2048
 
-/// Work units left for the outlines of one text layer. Once a cost does not fit, nothing does.
+/// Work units left for a text layer. Once a cost does not fit, nothing does.
 @derive(Copy)
-struct OutlineBudget { left: Option<u64> }
+struct WorkBudget { left: Option<u64> }
 
-fn OutlineBudget.new(units: u64) -> OutlineBudget { OutlineBudget { left: .Some(units) } }
+fn WorkBudget.new(units: u64) -> WorkBudget { WorkBudget { left: .Some(units) } }
 
 /// Takes `units` from the budget. False when they are not there.
-fn OutlineBudget.spend(mut b: OutlineBudget, units: u64) -> bool {
+fn WorkBudget.spend(mut b: WorkBudget, units: u64) -> bool {
     let left = b.left ?? 0
     b.left = if b.left.is_some() && units <= left { .Some(left - units) } else { .None }
     b.left.is_some()
@@ -59,7 +62,7 @@ fn times(a: u64, b: u64) -> u64 { if b != 0 && a > std.u64.MAX / b { std.u64.MAX
 @derive(Eq, Copy)
 enum OutlineKind { Glyf, Cff, None }
 
-/// Charges the glyphs of one font at one variation to an `OutlineBudget`. It holds no bytes, so each
+/// Charges the glyphs of one font at one variation to a `WorkBudget`. It holds no bytes, so each
 /// call takes the font's.
 struct OutlineCosts {
     /// Which outlines are drawn. A font without any draws nothing, and costs nothing.
@@ -79,7 +82,7 @@ const NOWHERE: Range = Range { start: 0, end: 0 }
 
 /// Reads the outline tables of a font at `coords`, its place on each axis in 2.14 fixed point.
 /// `.None` when the budget runs out or the outlines can't be charged.
-fn OutlineCosts.new(data: [u8], coords: [i32], mut budget: OutlineBudget) -> Option<OutlineCosts> {
+fn OutlineCosts.new(data: [u8], coords: [i32], mut budget: WorkBudget) -> Option<OutlineCosts> {
     let c = OutlineCosts { kind: .None, coords: [] }
     if coords.any({ x => x != 0 }) { c.coords = coords.to_vec() }
     if !budget.spend(GLYPH_COST) { return .None }
@@ -111,7 +114,7 @@ fn OutlineCosts.new(data: [u8], coords: [i32], mut budget: OutlineBudget) -> Opt
 }
 
 /// Charges `budget` for drawing one glyph. False when it can't be afforded.
-fn OutlineCosts.charge(mut c: OutlineCosts, data: [u8], glyph: u32, mut budget: OutlineBudget) -> bool {
+fn OutlineCosts.charge(mut c: OutlineCosts, data: [u8], glyph: u32, mut budget: WorkBudget) -> bool {
     match c.kind {
         .Glyf => {
             c.components = 0
@@ -152,7 +155,7 @@ fn OutlineCosts.find(c: OutlineCosts, data: [u8], glyph: u32) -> Option<Range> {
 ///
 /// The reader gives up at the same depth and count of components with an outline, but reads every
 /// component without one on the way.
-fn OutlineCosts.charge_glyf(mut c: OutlineCosts, data: [u8], glyph: u32, depth: u32, mut budget: OutlineBudget) -> Option<u64> {
+fn OutlineCosts.charge_glyf(mut c: OutlineCosts, data: [u8], glyph: u32, depth: u32, mut budget: WorkBudget) -> Option<u64> {
     if !budget.spend(GLYPH_COST) { return .None }
     let .Some(at) = c.find(data, glyph) else { return .Some(0) }
     if at.start == at.end { return if c.charge_variations(data, glyph, 0, false, mut budget) { .Some(0) } else { .None } }
@@ -190,7 +193,7 @@ fn OutlineCosts.charge_glyf(mut c: OutlineCosts, data: [u8], glyph: u32, depth: 
 
 /// Charges the variations of a glyph's `parts`: its points and contours, or its components when it is
 /// not simple.
-fn OutlineCosts.charge_variations(c: OutlineCosts, data: [u8], glyph: u32, parts: u64, simple: bool, mut budget: OutlineBudget) -> bool {
+fn OutlineCosts.charge_variations(c: OutlineCosts, data: [u8], glyph: u32, parts: u64, simple: bool, mut budget: WorkBudget) -> bool {
     let .Some(at) = c.gvar else { return true }
     let gvar = data[at.start..at.end]
     let axes = u16_at(gvar, 4).to_u64()
@@ -239,6 +242,7 @@ fn OutlineCosts.charge_variations(c: OutlineCosts, data: [u8], glyph: u32, parts
         let own = index & 0x2000 != 0
         let points = if own { read_points(part) } else { shared }
         if !budget.spend(points.count * LISTED_POINT_COST) { return false }
+        if !budget.spend(count_runs(if own { from(part, points.size) } else { part }) * DELTA_RUN_COST) { return false }
         if points.count == 0 && (own || shares) {
             // Without parts, the reader still reads every delta to find the phantom points.
             if parts == 0 && !budget.spend(times(count_deltas(if own { from(part, points.size) } else { part }), LISTED_POINT_COST)) { return false }
@@ -337,6 +341,19 @@ fn last_point(d: [u8], count: u64) -> u64 {
         }
     }
     point
+}
+
+/// How many runs the packed deltas in `d` have.
+fn count_runs(d: [u8]) -> u64 {
+    let runs: u64 = 0
+    let at: u64 = 0
+    while at < d.len() {
+        let run = (d[at] & 0x3f).to_u64() + 1
+        let kind = d[at] >> 6
+        at += 1 + run * if kind == 0 { 1 } else if kind == 1 { 2 } else if kind == 2 { 0 } else { 4 }
+        runs += 1
+    }
+    runs
 }
 
 /// How many points the packed deltas in `d` have both coordinates for.

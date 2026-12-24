@@ -35,8 +35,16 @@ fn Box.hold(mut b: Box, p: Point) {
     b.y1 = std.f32.max(b.y1, p.y)
 }
 
-/// The caller has checked that the outline has points and fits a texture.
-fn rasterize(steps: [Step]) -> Mask {
+/// For every pixel that an outline crosses, and for every cell passed on the way to it.
+const CROSSED_COST: u64 = 8
+const PASSED_COST: u64 = 2
+/// For every cell passed when there are too many to stay in the processor's cache.
+const FAR_CELL_COST: u64 = 32
+const NEAR_CELLS: u64 = 32768
+
+/// The caller has checked that the outline has points and fits a texture. `.None` when the budget runs
+/// out, as it does for lines that cross each other so often that rows get long lists of cells.
+fn rasterize(steps: [Step], mut budget: WorkBudget) -> Option<Mask> {
     let b = bounds(steps)
     let x0 = std.f32.floor(b.x0)
     let y0 = std.f32.floor(b.y0)
@@ -44,6 +52,8 @@ fn rasterize(steps: [Step]) -> Mask {
     let h = (std.f32.ceil(b.y1) - y0).to_u32()
     let r = Raster { w: w.to_i32(), h: h.to_i32(), dx: -x0, dy: -y0, heads: Vec.filled(h.to_u64(), -1i32) }
     for step in steps {
+        if !budget.spend(r.work) { return .None }
+        r.work = 0
         match step {
             .Move(p) => {
                 r.close()
@@ -60,7 +70,8 @@ fn rasterize(steps: [Step]) -> Mask {
     }
     r.close()
     r.keep()
-    Mask { left: x0.to_i32(), top: y0.to_i32() + h.to_i32(), w, h, alpha: r.sweep() }
+    if !budget.spend(r.work) { return .None }
+    .Some(Mask { left: x0.to_i32(), top: y0.to_i32() + h.to_i32(), w, h, alpha: r.sweep() })
 }
 
 /// 24.8 fixed point, y up.
@@ -80,6 +91,8 @@ struct Raster {
     x: i32 = 0, y: i32 = 0
     cover: i32 = 0, area: i32 = 0
     outside: bool = true
+    /// Work units since the budget last paid.
+    work: u64 = 0
 }
 
 fn Raster.fixed(r: Raster, p: Point) -> Fixed { Fixed { x: ((p.x + r.dx) * 256.0).to_i32(), y: ((p.y + r.dy) * 256.0).to_i32() } }
@@ -92,8 +105,11 @@ fn Raster.keep(mut r: Raster) {
     if r.outside || (r.area == 0 && r.cover == 0) { return }
     let row = r.y.to_u64()
     let last: i32 = -1
+    r.work += CROSSED_COST
+    let passed = if r.cells.len() > NEAR_CELLS { FAR_CELL_COST } else { PASSED_COST }
     let i = r.heads[row]
     while i != -1 {
+        r.work += passed
         let c = r.cells[i.to_u64()]
         if c.x > r.x { break }
         if c.x == r.x {
@@ -289,7 +305,8 @@ fn fill(mut out: Vec<u8>, line: u64, from: i32, to: i32, value: u8) {
 test "a square covers the pixels it covers" {
     // Counterclockwise, for which zeno rounds a half down.
     let square: Vec<Step> = [Step.Move(Point { x: 0.5, y: 0.0 }), .Line(Point { x: 2.0, y: 0.0 }), .Line(Point { x: 2.0, y: 2.0 }), .Line(Point { x: 0.5, y: 2.0 }), .Close]
-    let m = rasterize(square.view_of())
+    let budget = WorkBudget.new(1000)
+    let .Some(m) = rasterize(square.view_of(), mut budget) else { assert false; return }
     assert m.w == 2 && m.h == 2 && m.left == 0 && m.top == 2
     assert m.alpha == [127u8, 255, 127, 255]
 }

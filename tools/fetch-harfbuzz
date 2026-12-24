@@ -8,11 +8,33 @@
 # `zonda_hb_...`, so a program can also hold the system's HarfBuzz, which `ui` links.
 set -euo pipefail
 # Change the part after the dash whenever the way it is built changes.
-BUILD=13.0.0-1
+BUILD=13.0.0-2
 VERSION=${BUILD%-*}
 TAR_SHA=1626ebc763d28f4bcca1531fef42e92ca995d45f8ad90ad2ae0b5d1a567fe67a
 FLAGS=(-O2 -fPIC -ffp-contract=off -fvisibility=hidden -fno-exceptions -fno-rtti -fno-threadsafe-statics
-    -DHAVE_PTHREAD=1 -DHB_NO_GETENV -DHB_NO_OPEN -w)
+    -DHAVE_PTHREAD=1 -DHB_NO_GETENV -DHB_NO_OPEN -w
+    # At most 65,536 glyphs for up to 16,384 characters, not 256 for each character.
+    -DHB_BUFFER_MAX_LEN_FACTOR=4
+    # The work of shaping must not depend on what was shaped before.
+    -DHB_NO_OT_LAYOUT_LOOKUP_CACHE)
+# What applies a font's rules calls apps/text/shape_limit.c at every branch, which counts the work. The
+# `NOT_COUNTED` functions are left out because they do less the second time.
+COUNTED='src:*
+fun:*apply*
+fun:*match_glyph*
+fun:*match_class*
+fun:*match_coverage*
+fun:*12get_coverage*
+fun:*9get_class*
+fun:*dispatch_recurse_func*
+fun:*reverse_cursive_minor_offset*
+fun:*_get_delta*
+fun:*would_substitute*
+fun:*hb_ot_layout_kern*
+fun:*get_points*
+fun:*decompile_deltas*'
+NOT_COUNTED='fun:_ZNK11hb_ot_map_t5apply*
+fun:*_set_glyph_class_props*'
 
 OUT=$(cd "$(dirname "$0")/.." && pwd)/apps/text/lib
 LIB=$OUT/libzonda_harfbuzz.a
@@ -36,7 +58,11 @@ build() {
     tar -xJf "$T/h.tar.xz" -C "$T/hb" --strip-components=1 --no-same-owner
     grep -ohE '\bhb_[a-z0-9_]+ \(' "$T"/hb/src/hb*.h | sort -u \
         | sed -E 's/^(hb_[a-z0-9_]+) \($/#define \1 zonda_\1/' > "$T/names.h"
-    "$CLANG" -std=c++17 "${FLAGS[@]}" -include "$T/names.h" -I"$T/hb/src" -c "$T/hb/src/harfbuzz.cc" -o "$T/harfbuzz.o"
+    echo "$COUNTED" > "$T/counted.txt"
+    echo "$NOT_COUNTED" > "$T/not_counted.txt"
+    "$CLANG" -std=c++17 "${FLAGS[@]}" -fsanitize-coverage=edge,trace-pc-guard \
+        -fsanitize-coverage-allowlist="$T/counted.txt" -fsanitize-coverage-ignorelist="$T/not_counted.txt" \
+        -include "$T/names.h" -I"$T/hb/src" -c "$T/hb/src/harfbuzz.cc" -o "$T/harfbuzz.o"
     ar rcsD "$T/libzonda_harfbuzz.a" "$T/harfbuzz.o"
 }
 

@@ -199,6 +199,7 @@ pub fn CachedTextTexture.drop(t: CachedTextTexture) needs { Wgpu } {
 
 @derive(Copy)
 pub enum CachedTextEntry {
+    /// Nothing to draw.
     Empty,
     Texture(CachedTextTexture),
 }
@@ -220,11 +221,13 @@ pub fn CachedTextEntry.drop(e: CachedTextEntry) needs { Wgpu } {
 /// GPU cache of rasterized text and caption textures with strict entry/byte limits.
 pub struct TextGpuCache {
     pub entries: Map<TextCacheKey, CachedTextEntry>
+    /// The work units that each entry took to make.
+    pub work: Map<TextCacheKey, u64>
     pub bytes: u64 = 0u64
 }
 
 pub fn TextGpuCache.new() -> TextGpuCache {
-    TextGpuCache { entries: Map.new(), bytes: 0u64 }
+    TextGpuCache { entries: Map.new(), work: Map.new(), bytes: 0u64 }
 }
 
 pub fn TextGpuCache.len(c: TextGpuCache) -> u64 { c.entries.len() }
@@ -238,6 +241,7 @@ pub fn TextGpuCache.clear(mut c: TextGpuCache) needs { Wgpu } {
     for k in c.entries.keys_view() { keys.push(k.clone()) }
     for k in keys {
         if c.entries.remove(k) is .Some(entry) { entry.drop() }
+        let _ = c.work.remove(k)
     }
     c.bytes = 0u64
 }
@@ -256,6 +260,7 @@ pub fn evict_unprotected_text_cache(
     }
     for k in to_remove {
         if c.entries.remove(k) is .Some(entry) { entry.drop() }
+        let _ = c.work.remove(k)
     }
     let total: u64 = 0u64
     for v in c.entries.values_view() {
@@ -362,12 +367,14 @@ pub fn collect_text_keys(layers: Vec<EvaluatedLayer>) -> Set<TextCacheKey> fails
 
 /// Uploads a CPU-rasterized text or caption texture to the GPU under OOM + validation error scopes
 /// and inserts it into `cache`, evicting unprotected entries when cache limits would be exceeded.
+/// `work` is what the text took to make.
 priv fn upload_rasterized_text_entry(
     mut cache: TextGpuCache,
     mut gpu: GpuState,
     queue: u64,
     move key: TextCacheKey,
     move rasterized: Option<text.RasterizedText>,
+    work: u64,
     protected_keys: Set<TextCacheKey>,
 ) needs { Wgpu, Memory, WgpuCallbacks, std.Unsafe } fails { RenderError } {
     match move rasterized {
@@ -380,6 +387,7 @@ priv fn upload_rasterized_text_entry(
                 old.drop()
                 if cache.bytes >= old_bytes { cache.bytes -= old_bytes } else { cache.bytes = 0u64 }
             }
+            cache.work.insert(key.clone(), work)
             cache.entries.insert(move key, .Empty)
         },
         .Some(rt) => {
@@ -454,6 +462,7 @@ priv fn upload_rasterized_text_entry(
                 old.drop()
                 if cache.bytes >= old_bytes { cache.bytes -= old_bytes } else { cache.bytes = 0u64 }
             }
+            cache.work.insert(key.clone(), work)
             cache.entries.insert(move key, .Texture(CachedTextTexture {
                 width: rt.width,
                 height: rt.height,
