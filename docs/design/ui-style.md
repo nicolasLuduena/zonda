@@ -56,6 +56,7 @@ Side panes are narrow and Spanish is longer than English. Use `line` for what ma
 - Every control has a label (`probe.note .Label`), can be reached and used with the keyboard, and shows that it has the focus.
 - Something chosen is marked by its fill, not by a stripe or an outline.
 - Something that can't be used now stays in place, faded.
+- The pointer changes colours through `Style.hover_*` (and `inherit_hover` for the words inside). Don't call `v.is_hovered`, `v.hovered` or `v.hover_within`: one call anywhere makes the whole window draw anew each time something else is under the pointer, which breaks the frame limit while scrolling.
 
 ## Words
 
