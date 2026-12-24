@@ -32,6 +32,8 @@ Merging any PR with `.changesets/*.md` into `main` automatically runs the **Prep
 python3 scripts/release-changeset.py prepare
 ```
 
-This bumps `VERSION` in `pkg/proto/version.blood`, which the programs report, updates `CHANGELOG.md`, and consumes the applied `.changesets/*.md` files. Merging the release PR into `main` runs `.github/workflows/release-bundle.yml`, which builds and tests the Linux archive and AppImage and then publishes them, with the changelog notes, as GitHub Release `vX.Y.Z`. The tag is made with the release, so a failed build leaves neither.
+This bumps `VERSION` in `pkg/proto/version.blood`, which the programs report, updates `CHANGELOG.md`, and consumes the applied `.changesets/*.md` files. Merging the release PR into `main` runs `.github/workflows/release-bundle.yml`, which builds and tests the Linux archive and AppImage and then publishes them, with the changelog notes, as GitHub Release `vX.Y.Z`. The tag is made with the release, so a failed build leaves neither. To try again, run **Prepare Release** by hand: without changesets it publishes a version that has notes and no release yet.
+
+The workflow doesn't touch `chore/release` while it has commits of someone else.
 
 Nothing is published until an ADR settles FFmpeg's licence: see [`docs/blood/adr/0009`](../docs/blood/adr/0009-linux-bundles.md).

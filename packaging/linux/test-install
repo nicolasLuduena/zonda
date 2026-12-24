@@ -11,7 +11,7 @@ die() { echo "test-install: $*" >&2; exit 1; }
 if [ $# -gt 0 ]; then
     archive=$(realpath "$1")
 else
-    mkdir -p "$T/stage/bin" "$T/stage/share/zonda-ui" "$T/stage/share/icons/hicolor/256x256/apps"
+    mkdir -p "$T/stage/bin" "$T/stage/lib" "$T/stage/share/doc/zonda-ui" "$T/stage/share/zonda-ui" "$T/stage/share/icons/hicolor/256x256/apps"
     for name in zonda zondad zonda-ui; do
         printf '#!/bin/sh\necho "zonda 1.2.3"\n' > "$T/stage/bin/$name"
         chmod 755 "$T/stage/bin/$name"
@@ -20,8 +20,9 @@ else
     printf '#!/bin/sh\nexit 1\n' > "$T/stage/bin/zonda-ui"
     cp "$here/install.sh" "$T/stage/share/zonda-ui/install-linux.sh"
     cp "$here/../icons/hicolor/256x256/apps/zonda-ui.png" "$T/stage/share/icons/hicolor/256x256/apps/"
+    echo library > "$T/stage/lib/libavcodec.so.99"
     archive=$T/zonda-1.2.3-linux-x64.tar.zst
-    tar --zstd -cf "$archive" -C "$T/stage" bin share
+    tar --zstd -cf "$archive" -C "$T/stage" bin lib share
 fi
 
 # Nothing of the user's: not their HOME, nor their running daemon.
@@ -61,4 +62,72 @@ echo mine > "$HOME/other copy/notes.txt"
 "$here/install.sh" --prefix "$HOME/other copy" --uninstall
 [ "$(ls "$HOME/other copy")" = notes.txt ] || die "removed a file that is not Zonda's, or left one that is"
 [ -x "$prefix/bin/zonda-ui" ] && [ -L "$HOME/.local/bin/zonda" ] && [ -f "$desktop" ] || die "removed the other copy"
+
+# --- What it must refuse, or leave alone. Each case is one that once cost files. ---
+FAILED=0
+check() { if eval "$2"; then echo "ok: $1"; else echo "FAIL: $1"; FAILED=1; fi; }
+quiet() { "$here/install.sh" "$@" > /dev/null 2>&1; }
+
+# Reserved folders, however they are written. Each looks installed, and has files of the user's.
+for folder in bin lib share; do mkdir -p "$HOME/$folder"; echo mine > "$HOME/$folder/mine"; done
+echo '{"installed_icons": []}' > "$HOME/install.json"
+ln -s "$HOME" "$T/same-home"
+for prefix_ in "$HOME//" "$HOME/." "$HOME/./" "/$HOME" "$T/same-home" "$T/same-home/.local/share/x"; do
+    check "refuses --prefix ${prefix_/$T/T}" '! quiet --uninstall --prefix "$prefix_" && [ -f "$HOME/bin/mine" ]'
+done
+for prefix_ in / // /. /usr// /usr/local// /usr/./local; do
+    check "refuses --prefix $prefix_" '[[ $("$here/install.sh" --uninstall --prefix "$prefix_" 2>&1) == *refusing* ]]'
+done
+rm -f "$HOME/install.json"
+
+# A folder that looks installed: only what the installer put there goes.
+mine=$HOME/mine
+quiet --archive "$archive" --prefix "$mine" --no-xdg
+echo mine > "$mine/lib/mine"
+mkdir "$HOME/elsewhere"; echo mine > "$HOME/elsewhere/zonda"
+rm -r "$mine/bin"; ln -s "$HOME/elsewhere" "$mine/bin"
+quiet --uninstall --prefix "$mine"
+check "keeps a file of the user's in lib/" '[ -f "$mine/lib/mine" ]'
+check "deletes nothing through a link" '[ -f "$HOME/elsewhere/zonda" ]'
+check "removes its own files" '[ ! -e "$mine/share" ] && [ ! -e "$mine/install.json" ]'
+
+# So for an installation over another, and for one of v0.3.0, which has no list of its files.
+quiet --archive "$archive" --prefix "$HOME/old" --no-xdg
+rm -r "$HOME/old/share/zonda-ui"; echo mine > "$HOME/old/bin/mine"
+quiet --archive "$archive" --prefix "$HOME/old" --no-xdg
+check "keeps a file of the user's when it installs over it" \
+    '[ "$(cd "$HOME" && find .old.* -type f)" = "$(cd "$HOME" && echo .old.rollback-*/bin/mine)" ]'
+rm -r "$HOME/old/share/zonda-ui"
+quiet --uninstall --prefix "$HOME/old"
+check "uninstalls without a list" '[ ! -e "$HOME/old" ]'
+
+quiet --archive "$archive" --prefix "$HOME/real" --no-xdg
+ln -s "$HOME/real" "$HOME/link"
+check "refuses to uninstall through a link" '! quiet --uninstall --prefix "$HOME/link" && [ -x "$HOME/real/bin/zonda" ]'
+quiet --archive "$archive" --prefix "$HOME/real2" --no-xdg
+mv "$HOME/real2/install.json" "$HOME/receipt"; ln -s "$HOME/receipt" "$HOME/real2/install.json"
+check "refuses a receipt that is a link" '! quiet --uninstall --prefix "$HOME/real2" && [ -x "$HOME/real2/bin/zonda" ]'
+
+# The receipt may name an icon of the user's anywhere but in its list of icons.
+icon=$XDG_DATA_HOME/icons/hicolor/16x16/apps/zonda-ui.png
+quiet --archive "$archive" --prefix "$HOME/third" --channel "$icon"
+quiet --uninstall --prefix "$HOME/third"
+check "keeps an icon that is not in the list" '[ -f "$icon" ]'
+
+# An archive with links in it.
+bad() {
+    rm -rf "$T/bad"; mkdir "$T/bad"; tar --zstd -xf "$archive" -C "$T/bad"
+    ln -sf "$2" "$T/bad/$1"
+    tar --zstd -cf "$T/bad.tar.zst" -C "$T/bad" .
+}
+echo secret > "$HOME/secret"
+bad install.json "$HOME/secret"
+check "refuses an archive with a link for the receipt" \
+    '! quiet --archive "$T/bad.tar.zst" --prefix "$HOME/bad" --no-xdg && [ "$(cat "$HOME/secret")" = secret ]'
+bad share/icons/hicolor/256x256/apps/zonda-ui.png "$HOME/secret"
+rm -f "$XDG_DATA_HOME/icons/hicolor/256x256/apps/zonda-ui.png"
+check "refuses an archive with a link for an icon" \
+    '! quiet --archive "$T/bad.tar.zst" --prefix "$HOME/bad" && ! grep -rqs secret "$XDG_DATA_HOME/icons"'
+
+[ "$FAILED" = 0 ] || die "failed"
 echo "test-install: passed"

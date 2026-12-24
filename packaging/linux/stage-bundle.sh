@@ -1,6 +1,6 @@
 #!/usr/bin/env bash
 # Stage a Linux x64 Zonda bundle from release builds of the three programs, for the `.tar.zst` archive
-# (`--archive`) and for `packaging/linux/build-appimage.sh`. docs/blood/adr/0009 has the reasons.
+# (`--archive`) and for `packaging/linux/build-appimage.sh`.
 #
 # Layout produced inside <stage-dir>:
 #   bin/zonda-ui, bin/zondad, bin/zonda   (DT_RPATH=$ORIGIN/../lib)
@@ -47,7 +47,9 @@ while [[ $# -gt 0 ]]; do
 done
 
 die() { echo "error: $*" >&2; exit 1; }
-for tool in patchelf readelf ldd zstd; do
+TOOLS=(patchelf readelf ldd)
+[[ -z "${ARCHIVE}" ]] || TOOLS+=(tar zstd)
+for tool in "${TOOLS[@]}"; do
   command -v "${tool}" >/dev/null || die "${tool} not found"
 done
 unset LD_LIBRARY_PATH
@@ -56,14 +58,12 @@ rm -rf "${STAGE_DIR}"
 mkdir -p "${STAGE_DIR}/bin" "${STAGE_DIR}/lib" "${STAGE_DIR}/share/applications" \
   "${STAGE_DIR}/share/doc/zonda-ui" "${STAGE_DIR}/share/zonda-ui"
 
-# 1. The programs, under the names that they have when installed. They find libraries in ../lib before the
-# system's. It is DT_RPATH and not DT_RUNPATH, because only that holds for what the libraries need too.
+# 1. The programs, under the names that they have when installed.
 PROGRAMS=(zonda-ui zondad zonda)
 declare -A BUILT=([zonda-ui]=zonda_ui [zondad]=zondad [zonda]=zonda_cli)
 for bin in "${PROGRAMS[@]}"; do
   [[ -x "${BIN_DIR}/${BUILT[${bin}]}" ]] || die "expected executable ${BIN_DIR}/${BUILT[${bin}]}"
   install -m 0755 "${BIN_DIR}/${BUILT[${bin}]}" "${STAGE_DIR}/bin/${bin}"
-  patchelf --force-rpath --set-rpath '$ORIGIN/../lib' "${STAGE_DIR}/bin/${bin}"
 done
 
 # 2. FFmpeg, and what only it needs. The other libraries that the programs link are part of every desktop
@@ -92,6 +92,12 @@ for name in "${!PATHS[@]}"; do
   install -m 0644 "$(realpath "${PATHS[${name}]}")" "${STAGE_DIR}/lib/${name}"
 done
 [[ -n "$(find "${STAGE_DIR}/lib" -name 'libavcodec.so.*')" ]] || die "the programs do not link FFmpeg's shared libraries"
+
+# Only now, because the build's own paths may be how the libraries above were found: the programs find
+# libraries in ../lib before the system's. It is DT_RPATH and not DT_RUNPATH, because only that holds for what
+# the libraries need too, unless they have a path of their own, which would be one of the build machine.
+patchelf --remove-rpath "${STAGE_DIR}"/lib/*
+patchelf --force-rpath --set-rpath '$ORIGIN/../lib' "${STAGE_DIR}"/bin/*
 
 # 3. The desktop entry, icons, installer and FFmpeg license.
 install -m 0644 "${SCRIPT_DIR}/com.zonda.studio.desktop" "${STAGE_DIR}/share/applications/com.zonda.studio.desktop"

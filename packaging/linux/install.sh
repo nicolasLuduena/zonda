@@ -65,20 +65,30 @@ if [[ "$(uname -m)" != "x86_64" ]]; then
 fi
 
 # Canonicalize prefix safely (reject root, $HOME, XDG base directories, and traversal).
-case "${PREFIX}" in
-  /*) ;;
-  *) PREFIX="${PWD}/${PREFIX}" ;;
-esac
+if [[ -z "${PREFIX}" ]]; then
+  echo "error: --prefix must not be empty" >&2
+  exit 1
+fi
 case "/${PREFIX}/" in
   *"/../"*)
     echo "error: install prefix must not contain '..' traversal segments: '${PREFIX}'" >&2
     exit 1
     ;;
 esac
-PREFIX="${PREFIX%/}"
+PREFIX="$(realpath -ms -- "${PREFIX}")"
+if [[ -L "${PREFIX}" || ( -e "${PREFIX}" && ! -d "${PREFIX}" ) ]]; then
+  echo "error: refusing ${PREFIX}: it exists and is not a regular directory" >&2
+  exit 1
+fi
+if [[ -L "${PREFIX}/install.json" ]]; then
+  echo "error: refusing ${PREFIX}: its install.json is a symlink" >&2
+  exit 1
+fi
 
-for exact_forbidden in "/" "/usr" "/usr/local" "${HOME%/}"; do
-  if [[ "${PREFIX}" == "${exact_forbidden}" ]]; then
+# The checks compare where the folders really are, so that no symlink on the way hides one.
+REAL_PREFIX="$(realpath -m -- "${PREFIX}")"
+for exact_forbidden in "/" "/usr" "/usr/local" "${HOME}"; do
+  if [[ "${REAL_PREFIX}" == "$(realpath -m -- "${exact_forbidden}")" ]]; then
     echo "error: refusing unsafe or reserved install prefix '${PREFIX}'" >&2
     exit 1
   fi
@@ -93,9 +103,9 @@ for xdg_forbidden in \
   "${HOME}/.config" \
   "${HOME}/.local/state" \
   "${HOME}/.cache"; do
-  forb_clean="${xdg_forbidden%/}"
-  [[ -n "${forb_clean}" ]] || continue
-  if [[ "${PREFIX}" == "${forb_clean}" || "${PREFIX}" == "${forb_clean}/"* ]]; then
+  [[ -n "${xdg_forbidden}" ]] || continue
+  forb_clean="$(realpath -m -- "${xdg_forbidden}")"
+  if [[ "${REAL_PREFIX}" == "${forb_clean}" || "${REAL_PREFIX}" == "${forb_clean}/"* ]]; then
     echo "error: refusing XDG-reserved install prefix '${PREFIX}'" >&2
     exit 1
   fi
@@ -115,6 +125,34 @@ remove_managed_symlink() {
     fi
   fi
 }
+
+# Whether the receipt of the installation in PREFIX says that it wrote this icon.
+wrote_icon() {
+  local esc="${1//\\/\\\\}"
+  esc="${esc//\"/\\\"}"
+  [[ -f "$1" && ! -L "$1" && -f "${PREFIX}/install.json" ]] \
+    && grep -Fq "\"${esc}\"" <(sed -n '/^ *"installed_icons":/,/]/p' "${PREFIX}/install.json")
+}
+
+# Removes the files that an installation in this folder brought, and the folders that this leaves empty.
+# v0.3.0 kept no list of them, but always had the same ones.
+FILE_LIST="share/${PKG_NAME}/files"
+remove_installed_files() (
+  cd -P -- "$1"
+  shopt -s nullglob
+  if [[ -f "${FILE_LIST}" ]]; then
+    mapfile -t files < "${FILE_LIST}"
+  else
+    files=(bin/{"${PKG_NAME}",zondad,"${CLI_NAME}"} lib/lib*.so.* "share/applications/${WM_CLASS}.desktop"
+      share/icons/hicolor/*/apps/"${PKG_NAME}.png" "share/doc/${PKG_NAME}/LICENSE-FFMPEG.txt")
+  fi
+  for file in "${files[@]}" "${FILE_LIST}"; do
+    folder="$(dirname -- "${file}")"
+    # Not in a folder that is a symlink, nor outside this one.
+    [[ -d "${folder}" && "$(realpath -- "${folder}")" == "${PWD}/${folder}" ]] || continue
+    rm -f -- "${file}" && rmdir -p --ignore-fail-on-non-empty -- "${folder}" || true
+  done
+)
 
 refresh_xdg() {
   if command -v update-desktop-database >/dev/null 2>&1; then
@@ -145,9 +183,7 @@ if [[ "${UNINSTALL}" -eq 1 ]]; then
     rm -f "${DESKTOP_FILE}"
   fi
   for icon in "${XDG_DATA_DIR}"/icons/hicolor/*/apps/"${PKG_NAME}.png"; do
-    esc_icon="${icon//\\/\\\\}"
-    esc_icon="${esc_icon//\"/\\\"}"
-    if [[ ! -L "${icon}" ]] && grep -Fq "\"${esc_icon}\"" "${RECEIPT}"; then
+    if wrote_icon "${icon}"; then
       rm -f "${icon}"
     fi
   done
@@ -156,7 +192,7 @@ if [[ "${UNINSTALL}" -eq 1 ]]; then
   remove_managed_symlink "${LOCAL_BIN}/${CLI_NAME}" "${PREFIX}/bin/${CLI_NAME}"
 
   # The receipt goes last, so that what was interrupted can be run again.
-  rm -rf "${PREFIX}/bin" "${PREFIX}/lib" "${PREFIX}/share"
+  remove_installed_files "${PREFIX}"
   rm -f "${RECEIPT}"
   if rmdir "${PREFIX}" 2>/dev/null; then
     echo "Uninstalled ${APP_NAME} from ${PREFIX}"
@@ -168,10 +204,6 @@ fi
 
 # Refuse overwriting non-empty directory that lacks a Zonda install.json or contains user data.
 if [[ -e "${PREFIX}" ]]; then
-  if [[ -L "${PREFIX}" || ! -d "${PREFIX}" ]]; then
-    echo "error: ${PREFIX} exists and is not a regular directory" >&2
-    exit 1
-  fi
   for sentinel in storage zonda.sqlite zonda.db; do
     if [[ -e "${PREFIX}/${sentinel}" ]]; then
       echo "error: refusing to overwrite ${PREFIX} (contains user data '${sentinel}')" >&2
@@ -260,6 +292,11 @@ else
   zstd -dc "${ARCHIVE_PATH}" | tar -xf - -C "${STAGE_DIR}"
 fi
 
+# Our bundles hold only files and folders. A symlink could make the steps below read or write elsewhere.
+if [[ -n "$(find "${STAGE_DIR}" ! -type f ! -type d)" ]]; then
+  echo "error: the archive holds something other than files and folders, such as a symlink" >&2
+  exit 1
+fi
 if [[ ! -x "${STAGE_DIR}/bin/${PKG_NAME}" ]]; then
   echo "error: extracted archive is missing bin/${PKG_NAME}" >&2
   exit 1
@@ -335,11 +372,9 @@ EOF
     dst_icon="${dst_dir}/${PKG_NAME}.png"
     esc_icon="${dst_icon//\\/\\\\}"
     esc_icon="${esc_icon//\"/\\\"}"
-    if [[ -e "${dst_icon}" || -L "${dst_icon}" ]]; then
-      if [[ -L "${dst_icon}" ]] || [[ ! -f "${PREFIX}/install.json" ]] || ! grep -Fq "\"${esc_icon}\"" "${PREFIX}/install.json" 2>/dev/null; then
-        echo "Note: preserving existing unmanaged icon ${dst_icon}"
-        continue
-      fi
+    if [[ -e "${dst_icon}" || -L "${dst_icon}" ]] && ! wrote_icon "${dst_icon}"; then
+      echo "Note: preserving existing unmanaged icon ${dst_icon}"
+      continue
     fi
     mkdir -p "${dst_dir}"
     install -m 0644 "${src_icon}" "${dst_icon}"
@@ -352,6 +387,12 @@ EOF
 
   refresh_xdg
 fi
+
+# What `--uninstall` and the next installation remove. It names no empty folders, so there may be none.
+find "${STAGE_DIR}" -mindepth 1 -type d -empty -delete
+mkdir -p "${STAGE_DIR}/share/${PKG_NAME}"
+(cd "${STAGE_DIR}" && find bin lib share -type f 2>/dev/null || true) > "${WORK_DIR}/files"
+install -m 0644 "${WORK_DIR}/files" "${STAGE_DIR}/${FILE_LIST}"
 
 # Write rune-update's InstallReceipt (`schema: 1`), which `--uninstall` reads too.
 NOW_SECS="$(date +%s)"
@@ -376,7 +417,11 @@ if [[ -d "${PREFIX}" ]]; then
     echo "error: failed to move staged installation into ${PREFIX}" >&2
     exit 1
   fi
-  rm -rf "${BACKUP_DIR}"
+  remove_installed_files "${BACKUP_DIR}"
+  rm -f "${BACKUP_DIR}/install.json"
+  if ! rmdir "${BACKUP_DIR}" 2>/dev/null; then
+    echo "Note: ${PREFIX} had files that are not ${APP_NAME}'s, which are now in ${BACKUP_DIR}"
+  fi
 else
   mv "${STAGE_DIR}" "${PREFIX}"
 fi

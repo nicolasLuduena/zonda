@@ -1,7 +1,7 @@
 name: Prepare Release
 
 # With changesets on `main`, keeps the release pull request up to date. When that was merged, which uses up
-# the changesets, publishes the release.
+# the changesets, publishes the release. Run it by hand to try again when that failed.
 on:
   push:
     branches: [main]
@@ -32,17 +32,20 @@ jobs:
         env:
           GH_TOKEN: ${{ github.token }}
           GH_REPO: ${{ github.repository }}
+          INPUT_VERSION: ${{ inputs.version }}
         run: |
           set -euo pipefail
           VERSION=$(python3 scripts/release-changeset.py version)
+          PENDING=$(python3 scripts/release-changeset.py pending)
           NEXT=nothing
-          if [ -n "$(find .changesets -name '*.md' ! -name README.md)" ]; then
+          if [ "$PENDING" != 0 ]; then
             NEXT=prepare
-          elif [ "$GITHUB_EVENT_NAME" = workflow_dispatch ]; then
-            echo "::error::There are no changesets in .changesets/."
+          elif [ -n "$INPUT_VERSION" ]; then
+            echo "::error::There are no changesets in .changesets/ to make v$INPUT_VERSION from."
             exit 1
-          elif python3 scripts/release-changeset.py notes "$VERSION" > /dev/null && ! gh release view "v$VERSION" > /dev/null; then
-            NEXT=publish
+          elif python3 scripts/release-changeset.py notes "$VERSION" > /dev/null; then
+            RELEASED=$(scripts/release-published "$VERSION")
+            if [ "$RELEASED" = no ]; then NEXT=publish; fi
           fi
           echo "Version $VERSION, next: $NEXT"
           echo "next=$NEXT" >> "$GITHUB_OUTPUT"
@@ -63,27 +66,40 @@ jobs:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
           token: ${{ secrets.RELEASE_PR_TOKEN || github.token }}
+          fetch-depth: 0
       - env:
           GH_TOKEN: ${{ secrets.RELEASE_PR_TOKEN || github.token }}
           INPUT_VERSION: ${{ inputs.version }}
         run: |
           set -euo pipefail
           BRANCH=chore/release
+          BOT="github-actions[bot]"
+          BOT_EMAIL="41898282+github-actions[bot]@users.noreply.github.com"
           if [ "$(git ls-remote origin refs/heads/main | cut -f1)" != "$GITHUB_SHA" ]; then
             echo "main has moved on, and the run for its new commit does this."
             exit 0
+          fi
+          # Someone's own commits there would be lost.
+          OLD=$(git rev-parse -q --verify "refs/remotes/origin/$BRANCH" || true)
+          if [ -n "$OLD" ] && git log --format='%ae %ce' "HEAD..$OLD" | grep -vxF "$BOT_EMAIL $BOT_EMAIL" > /dev/null; then
+            echo "::error::$BRANCH has commits that this workflow didn't make, so it leaves the branch alone. Merge the pull request as it is, or move them elsewhere and delete the branch."
+            exit 1
           fi
           ARGS=(prepare)
           if [ -n "$INPUT_VERSION" ]; then ARGS+=(--version "$INPUT_VERSION"); fi
           python3 scripts/release-changeset.py "${ARGS[@]}"
           VERSION=$(python3 scripts/release-changeset.py version)
 
-          git config user.name "github-actions[bot]"
-          git config user.email "41898282+github-actions[bot]@users.noreply.github.com"
-          git checkout -q -B "$BRANCH"
-          git add -A pkg/proto/version.blood CHANGELOG.md .changesets
+          git config user.name "$BOT"
+          git config user.email "$BOT_EMAIL"
+          FILES=(pkg/proto/version.blood CHANGELOG.md .changesets)
+          git add -A "${FILES[@]}"
           git commit -q -m "chore(release): prepare v$VERSION"
-          git push --force origin "$BRANCH"
+          if [ -n "$OLD" ] && git diff --quiet "$OLD" HEAD -- "${FILES[@]}"; then
+            echo "$BRANCH already has this."
+          else
+            git push --force-with-lease="$BRANCH:$OLD" origin "HEAD:refs/heads/$BRANCH"
+          fi
 
           {
             echo "## Release v$VERSION"
@@ -109,6 +125,10 @@ jobs:
     if: needs.plan.outputs.next == 'publish'
     permissions:
       contents: write
+    # One at a time, and never stopped halfway.
+    concurrency:
+      group: release-publish
+      cancel-in-progress: false
     uses: ./.github/workflows/release-bundle.yml
     with:
       publish: true

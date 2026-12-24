@@ -3,8 +3,7 @@
 #   - official pinned AppImage/type2-runtime (ELF64 + static FUSE3/extract-and-run)
 #   - standard mksquashfs (zstd compression)
 #
-# The resulting AppImage satisfies rune-update's ELF64 + SquashFS `hsqs` header
-# validator and supports in-place auto-updates (`linux-x64-appimage`).
+# The AppImage does not update itself.
 set -euo pipefail
 
 STAGE_DIR=""
