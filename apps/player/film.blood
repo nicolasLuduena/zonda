@@ -129,6 +129,8 @@ pub struct Film {
     stats: FilmStats = FilmStats {}
     /// Why the last frame could not be drawn as it is.
     fault: Option<str> = .None
+    /// What was wrong with that frame before it was drawn.
+    known: Option<str> = .None
 }
 
 /// Opens the composition and holds its first frame until `play`. The texture appears in `slot`.
@@ -335,7 +337,8 @@ pub fn Film.position(f: Film) -> zonda.time.Ticks {
 
 pub fn Film.duration(f: Film) -> zonda.time.Ticks { zonda.time.Ticks.new(f.duration) }
 pub fn Film.stats(f: Film) -> FilmStats { f.stats }
-/// Why the frame at `position` can't be drawn. The texture shows the empty canvas then. Time goes on
+/// Why the frame at `position` can't be drawn, and then the texture shows the empty canvas, or which of its
+/// videos can't be read, and then the texture shows the rest. Time goes on
 /// all the same, and the next frame, an edit, a seek or `play` tries again.
 pub fn Film.fault(f: Film) -> Option<str> { f.fault.clone() }
 /// Whether the frame at `position` is drawn, with everything on it.
@@ -372,6 +375,7 @@ pub fn Film.pump(mut f: Film, project: zonda.doc.Project, view: FilmView, mut sh
     let why: Option<str> = .None
     let seen = try { zonda.doc.eval_with_policy(project, f.composition, on, .Built_in)?.frame } catch { e => { why = .Some(e.message()); empty_frame(project, f.composition) } }
     let frame = f.take_pictures(move seen, t)
+    if why is .None { why = frame.unread.clone() }
     f.at = t
     if f.started_ns is .Some(_) {
         f.ended = false
@@ -385,7 +389,7 @@ pub fn Film.pump(mut f: Film, project: zonda.doc.Project, view: FilmView, mut sh
     if !frame.ready && (!f.settled || frame.missing) { return false }
     f.settled = true
     let same = if f.shown is .Some(old) { old == frame.seen } else { false }
-    if same && frame.uploaded == 0 && same_view && same_gpu && !f.edited { return false }
+    if same && f.known == why && frame.uploaded == 0 && same_view && same_gpu && !f.edited { return false }
     f.base = frame.base
     f.shown_ns = shown
     let from = ui.WindowHost.now_ns()
@@ -421,6 +425,8 @@ struct FilmFrame {
     ready: bool
     /// Some clip has no picture yet at all.
     missing: bool
+    /// The file of a clip that is on, when it gives no picture.
+    unread: Option<str> = .None
     /// The lowest video: its clip and the picture's time. And how long that has been on already, in ticks of
     /// the timeline.
     base: Option<(u64, i64)> = .None
@@ -489,8 +495,11 @@ fn Film.find_picture(mut f: Film, mut v: zonda.doc.EvaluatedVideoLayer, t: i64, 
     }
     if state == 0 { r.ready = false }
     let .Some(at) = f.lanes[i].at else {
-        if state == 0 { r.missing = true }
-        return false // no picture yet, or the file has none or doesn't open
+        if state == 0 { r.missing = true; return false }
+        // The file has no picture, or doesn't open. One that isn't there is among the missing media.
+        let path = if f.lanes[i].pass is .Some(p) { f.clips[p.clip].path.clone() } else { "" }
+        if !path.is_empty() { r.unread = .Some("${std.path.file_name(path) ?? path}: not a video that Zonda can open") }
+        return false
     }
     if !f.lanes[i].uploaded && f.upload(i) {
         f.lanes[i].uploaded = true
@@ -626,11 +635,12 @@ fn Film.leave_gpu(mut f: Film) needs { render.Wgpu, render.Memory } {
 }
 
 /// Draws the frame into the slot's texture, or the empty canvas when it can't be drawn: then `fault` says
-/// why. It says `why` when the frame was not even known. False: the texture is as it was.
+/// why. It says `why` when that is known before. False: the texture is as it was.
 fn Film.draw(mut f: Film, project: zonda.doc.Project, move seen: zonda.doc.EvaluatedFrame, move why: Option<str>, view: FilmView, mut sh: ui.Window) -> bool
     needs { ui.WindowHost, ui.LinuxGpu, render.Wgpu, render.Memory, render.WgpuCallbacks, text.TextFfi, std.Unsafe, std.sys.Fs, std.sys.Stdio } {
     if f.gpu is .None || view.width == 0 || view.height == 0 { return false }
     if f.edited { let _ = f.renderer.load_project_fonts(f.project_dir, project) }
+    f.known = why.clone()
     f.fault = move why
     let drew = f.paint(render.EvaluatedFrame.from_doc(seen), view, mut sh)
     if !drew && f.gpu is .Some(_) && !seen.layers.is_empty() {
