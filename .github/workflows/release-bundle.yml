@@ -1,0 +1,120 @@
+name: Release Bundles
+
+# Builds the Linux archive and AppImage and tests them. Only release-changeset.yml asks to publish them too.
+on:
+  workflow_call:
+    inputs:
+      publish:
+        description: Make the GitHub release, and its tag, from the commit that is built
+        type: boolean
+        default: false
+  workflow_dispatch:
+
+permissions: {}
+
+env:
+  # The file name of the ADR in docs/adr/ that says under which licence we give out FFmpeg. There must be
+  # one before anyone can get our builds, and anyone can download the artifacts of a workflow of a public
+  # repository. While this is empty, the bundles are built and tested but don't leave the runner.
+  FFMPEG_LICENCE_ADR: ""
+
+jobs:
+  bundle:
+    name: Linux archive and AppImage (x64)
+    runs-on: ubuntu-26.04
+    timeout-minutes: 60
+    permissions:
+      contents: read
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - name: Look for the decision on FFmpeg's licence
+        id: licence
+        env:
+          PUBLISH: ${{ inputs.publish }}
+        run: |
+          set -euo pipefail
+          if [ -n "$FFMPEG_LICENCE_ADR" ] && [ -f "docs/adr/$FFMPEG_LICENCE_ADR" ]; then
+            echo "decided=true" >> "$GITHUB_OUTPUT"
+          elif [ "$PUBLISH" = true ]; then
+            echo "::error::Nothing can be published before an ADR settles FFmpeg's licence, as docs/adr/0004 asks. Then set FFMPEG_LICENCE_ADR in this workflow."
+            exit 1
+          else
+            echo "::notice::The bundles are not uploaded, because no ADR settles FFmpeg's licence yet (docs/adr/0004)."
+          fi
+      - uses: ./.github/actions/setup
+      - name: Install the packaging tools
+        env:
+          URL: https://github.com/AppImage/type2-runtime/releases/download/20251108/runtime-x86_64
+          SHA: 2fca8b443c92510f1483a883f60061ad09b46b978b2631c807cd873a47ec260d
+        run: |
+          set -euo pipefail
+          sudo apt-get install -y -qq --no-install-recommends patchelf squashfs-tools zstd
+          curl -fsSL --retry 3 -o "$RUNNER_TEMP/runtime" "$URL"
+          echo "$SHA  $RUNNER_TEMP/runtime" | sha256sum --check
+      - name: Build zondad
+        run: tools/blood build --release zondad.main -o out/zondad
+      - name: Build zonda_cli
+        run: tools/blood build --release zonda_cli.main -o out/zonda_cli
+      - name: Build zonda_ui
+        run: tools/blood build --release zonda_ui.main -o out/zonda_ui
+      # --max-glibc is the glibc of the oldest system that we promise to run on.
+      - name: Make the archive and the AppImage
+        run: |
+          set -euo pipefail
+          VERSION=$(python3 scripts/release-changeset.py version)
+          packaging/linux/stage-bundle.sh --stage-dir out/bundle/stage --expected-version "$VERSION" --max-glibc 2.43 \
+            --archive "out/bundle/release/zonda-$VERSION-linux-x64.tar.zst"
+          packaging/linux/build-appimage.sh --stage-dir out/bundle/stage --runtime "$RUNNER_TEMP/runtime" \
+            --out "out/bundle/release/Zonda-$VERSION-x86_64.AppImage"
+          cp packaging/linux/install.sh out/bundle/release/install-linux.sh
+          cd out/bundle/release
+          sha256sum -- * > "$RUNNER_TEMP/sums"
+          mv "$RUNNER_TEMP/sums" SHA256SUMS.txt
+          cat SHA256SUMS.txt
+      - name: Install and uninstall it
+        run: packaging/linux/test-install out/bundle/release/zonda-*-linux-x64.tar.zst
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        if: steps.licence.outputs.decided == 'true'
+        with:
+          name: zonda-linux-x64
+          path: out/bundle/release/
+          if-no-files-found: error
+
+  publish:
+    name: Publish the GitHub release
+    needs: bundle
+    if: inputs.publish
+    runs-on: ubuntu-26.04
+    timeout-minutes: 15
+    permissions:
+      contents: write
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        with:
+          name: zonda-linux-x64
+          path: release
+      # `latest.json` goes here (#211): make it from the files in release/, sign it with
+      # ZONDA_UPDATE_SIGNING_KEY and put it in release/ too. v0.3.0 installs what that file offers, so a release
+      # must not hold it before #211 knows how v0.3.0 takes a Blood bundle.
+      - name: Publish
+        env:
+          GH_TOKEN: ${{ github.token }}
+          GH_REPO: ${{ github.repository }}
+        run: |
+          set -euo pipefail
+          (cd release && sha256sum --check SHA256SUMS.txt)
+          VERSION=$(python3 scripts/release-changeset.py version)
+          RELEASED=$(scripts/release-published "$VERSION")
+          if [ "$RELEASED" = yes ]; then
+            echo "::notice::v$VERSION was published while this was being built."
+            exit 0
+          fi
+          python3 scripts/release-changeset.py notes "$VERSION" > "$RUNNER_TEMP/notes.md"
+          ARGS=(--target "$GITHUB_SHA" --title "Zonda v$VERSION" --notes-file "$RUNNER_TEMP/notes.md")
+          if [[ $VERSION == *-* ]]; then ARGS+=(--prerelease); fi
+          gh release create "v$VERSION" "${ARGS[@]}" release/*
