@@ -1,5 +1,6 @@
 #define _GNU_SOURCE
 #include "source.h"
+#include "../media_open/media_open.h"
 
 #include <limits.h>
 #include <pthread.h>
@@ -46,8 +47,8 @@ static bool find_start(Source *s, enum AVMediaType type) {
 bool source_open(Source *s, const char *path, enum AVMediaType type, int threads) {
     *s = (Source){ .packet = av_packet_alloc(), .gone = s->gone, .who = s->who, .job = s->job };
     pthread_once(&quiet_log_once, quiet_av_log); // like Rust; what matters is printed below
-    int r = avformat_open_input(&s->fmt, path, NULL, NULL);
-    if (r >= 0) r = avformat_find_stream_info(s->fmt, NULL);
+    char why[AV_ERROR_MAX_STRING_SIZE] = "";
+    int r = media_open(&s->fmt, path, why, sizeof(why));
     if (r >= 0 && (s->stream = pick_stream(s->fmt, type)) >= 0) {
         const AVStream *st = s->fmt->streams[s->stream];
         const AVCodec *codec = avcodec_find_decoder(st->codecpar->codec_id);
@@ -61,7 +62,7 @@ bool source_open(Source *s, const char *path, enum AVMediaType type, int threads
         if (r >= 0 && s->packet && find_start(s, type)) return true;
         if (r >= 0) r = AVERROR(ERANGE);
     }
-    if (r < 0) fprintf(stderr, "player: %s: %s\n", path, av_err2str(r));
+    if (r < 0) fprintf(stderr, "player: %s: %s\n", path, why[0] ? why : av_err2str(r));
     source_close(s);
     return false;
 }
