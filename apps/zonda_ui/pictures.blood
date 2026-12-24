@@ -20,6 +20,8 @@ pub enum FileLook {
     /// It can't be read.
     Nothing
     Still(zonda.picture.RgbaImageBuffer)
+    /// A moment of a video, and whether it has sound.
+    Film { picture: zonda.picture.RgbaImageBuffer, sound: bool }
     /// How loud it is from start to end, each from 0 to 1.
     Loudness(Vec<f32>)
 }
@@ -34,13 +36,30 @@ enum PictureAnswer {
 pub struct Shots { priv outputs: Map<str, ui.ImageId> = Map.new(), priv files: Map<str, Shot> = Map.new() }
 
 /// The picture of one file. `asked` counts up, so the one that was needed longest ago is known.
-priv struct Shot { stamp: str, asked: u64, look: ShotLook = ShotLook.Waiting }
+priv struct Shot { stamp: str, asked: u64, look: ShotLook = ShotLook.Waiting, sound: Option<bool> = .None, size: ui.Size }
 
 pub enum ShotLook { Waiting, Nothing, Still(ui.ImageId), Loudness(Vec<f32>) }
 
 pub fn Shots.of_output(s: Shots, id: str) -> Option<ui.ImageId> { s.outputs.lookup(id) }
 
 pub fn Shots.of_file(s: Shots, id: str) -> Option<view ShotLook> { if s.files.get_view(id) is .Some(one) { .Some(one.look) } else { .None } }
+
+/// Whether a video has sound, once somebody has looked.
+pub fn Shots.has_sound(s: Shots, id: str) -> Option<bool> { if s.files.get_view(id) is .Some(one) { one.sound } else { .None } }
+
+/// How large the picture of a file is in a place of `FILE_W` by `FILE_H`: what has holes is smaller.
+pub fn Shots.size_of(s: Shots, id: str) -> Option<ui.Size> { if s.files.get_view(id) is .Some(one) { .Some(one.size) } else { .None } }
+
+/// What is known of file `id` now.
+fn Shots.learn(mut s: Shots, id: str, stamp: str, asked: u64, move look: ShotLook, sound: Option<bool>, size: ui.Size = WHOLE) { s.files.insert(id.clone(), Shot { stamp: stamp.clone(), asked, look: move look, sound, size }) }
+
+/// Whether the picture of file `id` is that of `stamp`, or on its way. It was needed at `asked`.
+priv fn Shots.still_has(mut s: Shots, id: str, stamp: str, asked: u64) -> bool {
+    let .Some(one) = s.files.remove(id) else { return false }
+    let same = one.stamp == stamp
+    s.files.insert(id.clone(), Shot { asked, ..move one })
+    same
+}
 
 /// The window's side: what it has asked for.
 struct Pictures {
@@ -57,6 +76,7 @@ priv const DENSITY: f32 = 2.0
 /// The place of a file's picture.
 pub const FILE_W: f32 = 100.0
 pub const FILE_H: f32 = 78.0
+priv const WHOLE: ui.Size = ui.Size { w: 100.0, h: 78.0 }
 /// How many bars show a sound.
 pub const LOUDNESS_BARS: u64 = 28
 /// So many pictures of files are kept. Those out of sight for longest go first.
@@ -125,13 +145,10 @@ priv fn Shell.ask_pictures(mut s: Shell, jobs: std.sync.Channel<PictureJob>) {
                 let wish = one.clone()
                 s.pictures.asked += 1
                 let (asked, id) = (s.pictures.asked, wish.media.id.clone())
-                if s.desk.shots.files.get_view(id) is .Some(one) && one.stamp == wish.stamp {
-                    s.desk.shots.files.insert(id, Shot { stamp: one.stamp.clone(), asked, look: one.look.clone() })
-                    continue
-                }
+                if s.desk.shots.still_has(id, wish.stamp, asked) { continue }
                 // The old picture stays until the new one is there.
-                let look = if s.desk.shots.files.get_view(id) is .Some(old) { old.look.clone() } else { ShotLook.Waiting }
-                s.desk.shots.files.insert(id, Shot { stamp: wish.stamp.clone(), asked, look })
+                let (look, size) = if s.desk.shots.files.get_view(id) is .Some(old) { (old.look.clone(), old.size) } else { (ShotLook.Waiting, WHOLE) }
+                s.desk.shots.learn(id, wish.stamp, asked, look, .None, size)
                 if jobs.send(PictureJob.File { project_dir: m.project_dir.clone(), wish: move wish }) is .Ok(_) { s.pictures.unanswered += 1 }
             }
         }
@@ -154,17 +171,21 @@ priv fn Shell.take_picture(mut s: Shell, move answer: PictureAnswer, mut sh: ui.
             let .Some(one) = s.desk.shots.files.get_view(id) else { return false }
             if one.stamp != stamp { return false }
             let (asked, old) = (one.asked, if one.look is .Still(image) { image } else { ui.ImageId.none() })
+            let sound: Option<bool> = if look is .Film { sound, .. } { .Some(sound) } else { .None }
+            let size = match look { .Still(p) => size_in_list(p), .Film { picture, .. } => size_in_list(picture), _ => WHOLE }
             let now: ShotLook = match move look {
                 .Nothing => { sh.release_image(old); .Nothing }
                 .Loudness(bars) => { sh.release_image(old); .Loudness(move bars) }
-                .Still(p) => .Still(sh.replace_image(old, p.pixels, p.width.to_u64(), p.height.to_u64()))
+                .Still(p) | .Film { picture: p, .. } => .Still(sh.replace_image(old, p.pixels, p.width.to_u64(), p.height.to_u64()))
             }
-            s.desk.shots.files.insert(id, Shot { stamp, asked, look: move now })
+            s.desk.shots.learn(id, stamp, asked, move now, sound, size)
             s.drop_oldest_file(mut sh)
             true
         }
     }
 }
+
+priv fn size_in_list(p: zonda.picture.RgbaImageBuffer) -> ui.Size { ui.Size { w: p.width.to_f32() / DENSITY, h: p.height.to_f32() / DENSITY } }
 
 priv fn Shell.drop_oldest_file(mut s: Shell, mut sh: ui.Window) needs { ui.WindowHost } {
     while s.desk.shots.files.len() > MOST_FILES {
@@ -309,7 +330,8 @@ priv fn look_of_file(mut w: Previewer, project_dir: str, wish: FileWish) -> File
             let strip = try zonda_ui.panels.timeline.load_or_generate_video_filmstrip_for_media(project_dir, wish.media, zonda.time.ZERO, length, 1u32, tw, th)
             let .Ok(one) = move strip else { return .Nothing }
             let zonda_ui.panels.timeline.CachedFilmstrip { width, height, rgba, .. } = move one
-            .Still(for_tile(zonda.picture.RgbaImageBuffer { width, height, pixels: move rgba }))
+            let heard = try mix.probe_audio(zonda.doc.resolve_smart_media_path(project_dir, wish.media) ?? "")
+            .Film { picture: for_tile(zonda.picture.RgbaImageBuffer { width, height, pixels: move rgba }), sound: heard is .Ok(_) }
         }
         .Audio => {
             let length = wish.media.duration ?? zonda.time.ZERO

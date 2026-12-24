@@ -1061,3 +1061,39 @@ layers-caption-words = { $count ->
     [one] { $count } palabra
    *[other] { $count } palabras
 }
+media-heading = En este proyecto
+media-import-short = Importar
+media-working = Un momento…
+media-more = Más formas de obtener archivos
+media-generate-picture = Generar una imagen…
+media-generate-video = Generar un video…
+media-set-up-video = Configurar la generación de video…
+media-type-path = Escribir la ruta de un archivo…
+media-type-folder = Escribir la carpeta de los que faltan…
+media-empty = Las imágenes, los videos, los sonidos y las fuentes que importes aparecen aquí, listos para usarlos en tus salidas. Tus archivos quedan como están.
+media-empty-import = Importar archivos…
+media-cant-find-why = Se movieron, se renombraron o se borraron. Elige la carpeta donde están ahora.
+media-find-button = Buscarlos…
+media-find-folder-title = Carpeta con los archivos que faltan
+media-find-one-title = ¿Dónde está ahora este archivo?
+media-find-one = Presiona para indicar dónde está
+media-stays-at = se queda en { $path }
+media-in-project = guardado en el proyecto
+media-tx-add = Añadir { $name }
+media-add-failed = No se pudo añadir: { $reason }
+media-cant-no-output = Crea primero una salida
+media-cant-reading = Leyéndolo…
+media-cant-unreadable = No se puede leer
+media-cant-needs-reel = Va en un reel
+media-cant-needs-text = Elige un texto
+media-cant-text-locked = Texto bloqueado
+media-cant-font-bound = La marca la define
+media-cant-refused = No cabe aquí
+media-cant-find = { $count ->
+    [one] No se encuentra 1 archivo
+   *[other] No se encuentran { $count } archivos
+}
+media-import-many-notice = { $count ->
+    [one] Se importó 1 archivo
+   *[other] Se importaron { $count } archivos
+}

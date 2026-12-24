@@ -1061,3 +1061,39 @@ layers-caption-words = { $count ->
     [one] { $count } word
    *[other] { $count } words
 }
+media-heading = In this project
+media-import-short = Import
+media-working = Working…
+media-more = More ways to get media
+media-generate-picture = Generate a picture…
+media-generate-video = Generate a video…
+media-set-up-video = Set up video generation…
+media-type-path = Type the path of a file…
+media-type-folder = Type the folder of missing files…
+media-empty = Pictures, videos, sounds and fonts that you import show up here, ready to go into your outputs. Your own files stay as they are.
+media-empty-import = Import files…
+media-cant-find-why = They were moved, renamed or deleted. Choose the folder they are in now.
+media-find-button = Find them…
+media-find-folder-title = Folder with the missing files
+media-find-one-title = Where is this file now?
+media-find-one = Press to show where it is now
+media-stays-at = stays at { $path }
+media-in-project = kept in the project
+media-tx-add = Add { $name }
+media-add-failed = This could not be added: { $reason }
+media-cant-no-output = Make an output first
+media-cant-reading = Reading it…
+media-cant-unreadable = Can't be read
+media-cant-needs-reel = Goes in a reel
+media-cant-needs-text = Pick a text first
+media-cant-text-locked = The text is locked
+media-cant-font-bound = Brand sets the font
+media-cant-refused = Doesn't fit here
+media-cant-find = { $count ->
+    [one] 1 file can't be found
+   *[other] { $count } files can't be found
+}
+media-import-many-notice = { $count ->
+    [one] Imported 1 file
+   *[other] Imported { $count } files
+}
