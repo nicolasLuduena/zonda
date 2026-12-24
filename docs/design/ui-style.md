@@ -6,7 +6,7 @@ The idea: a quiet workbench. The picture is the only loud thing on screen, panes
 
 ## Colour
 
-Take colours only from `desk.theme`. Every token is opaque, has one job, and exists in the dark and the light look. `kit_tests.blood` checks that each pair that carries words has a contrast of at least 4.5 to 1.
+Take colours only from `desk.theme`. Every token is opaque, has one job, and exists in the dark and the light look. `kit_tests.blood` checks that each pair that carries words has a contrast of at least 4.5 to 1, and `zonda_ui`'s `contrast_tests.blood` measures every word in the window, at rest and under the pointer. Show new states there.
 
 | Token | Its job |
 |---|---|
@@ -18,6 +18,7 @@ Take colours only from `desk.theme`. Every token is opaque, has one job, and exi
 | `accent`, `accent_ink` | The one main action, and letters on it; where the keyboard is |
 | `accent_soft` | Behind the chosen row |
 | `text_primary`, `text_secondary`, `text_muted` | Content; what matters less; hints and headings |
+| `text_disabled` | Words on what can't be used now: 3 to 1 or more |
 | `status_ok`, `status_warn`, `status_error` | Done; needs a look; failed or can't be undone. Each has a `_soft` for behind a message |
 | `accent_rose`, `accent_blush` | Sound and captions on the timeline, nowhere else |
 
@@ -55,7 +56,9 @@ Side panes are narrow and Spanish is longer than English. Use `line` for what ma
 - Words, not icons. An arrow for "opens" or "folds", play and close may be icons, each with a label and a tooltip.
 - Every control has a label (`probe.note .Label`), can be reached and used with the keyboard, and shows that it has the focus.
 - Something chosen is marked by its fill, not by a stripe or an outline.
-- Something that can't be used now stays in place, faded.
+- Something that can't be used now stays in place, with its words in `text_disabled` and `v.describe(ui.DISABLED, "")`. Don't fade it with `opacity`: its words get too faint.
+- The colour under the pointer has to suit the words on it. `status_*` and `accent` are for words and fills, not for a hover behind other words.
+- Only a person picks a layer or a clip. Nothing is picked when something opens, and Edit then shows what belongs to the whole output.
 - The pointer changes colours through `Style.hover_*` (and `inherit_hover` for the words inside). Don't call `v.is_hovered`, `v.hovered` or `v.hover_within`: one call anywhere makes the whole window draw anew each time something else is under the pointer, which breaks the frame limit while scrolling.
 
 ## Words
