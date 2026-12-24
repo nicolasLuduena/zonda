@@ -218,7 +218,7 @@ priv fn rollback_transcript_writes(
         i -= 1
         let _ = match written[i].prior_bytes {
             .Some(prior) => restore_transcript_file_quiet(project_dir, written[i].file_name, prior),
-            .None => project_restored && remove_transcript_file_quiet(project_dir, written[i].file_name),
+            .None => project_restored && remove_written_transcript_quiet(project_dir, written[i]),
         }
     }
 }
@@ -229,11 +229,26 @@ priv fn existing_transcripts_dir(dir: str) -> Option<str> needs { std.sys.Fs } f
     zonda.doc.verify_existing_child_within_root(assets, zonda.doc.TRANSCRIPTS_DIR_NAME)?
 }
 
-priv fn remove_transcript_file_quiet(dir: str, file_name: str) -> bool needs { std.sys.Fs } {
-    let folder = existing_transcripts_dir(dir) ?? return false
-    let .Some(transcripts) = folder else { return false }
-    let res = try std.sys.Fs.remove(std.path.join(transcripts, file_name))
+/// Removes the file only while it holds exactly what `write` put there. Anything else, even half of
+/// it, could be somebody else's and stays. Writing goes through a temporary file, so half a file of
+/// our own needs a name too long for that and a failed write; the next write of it replaces it.
+priv fn remove_written_transcript_quiet(dir: str, write: TranscriptWrite) -> bool needs { std.sys.Fs } {
+    let ours = unchanged_transcript_file(dir, write) ?? return false
+    let .Some(path) = ours else { return false }
+    let res = try std.sys.Fs.remove(path)
     res.is_ok()
+}
+
+/// Where the file is, if it is still a file of its own with the bytes that `write` put there.
+priv fn unchanged_transcript_file(dir: str, write: TranscriptWrite) -> Option<str> needs { std.sys.Fs } fails { zonda.doc.DocError } {
+    let .Some(transcripts) = existing_transcripts_dir(dir)? else { return .None }
+    let path = std.path.join(transcripts, write.file_name)
+    let stat = try std.sys.Fs.stat(path)
+    let json = write.doc.to_json_pretty()?
+    // The size comes first: a file that grew isn't read.
+    if !(stat is .Ok(st) && st.kind is .File && st.len == json.len()) { return .None }
+    let found = zonda.doc.read_bounded_file(path, zonda.doc.ParseLimits { max_bytes: json.len() })?
+    if found.view_of() == std.bytes.of_str(json) { .Some(path) } else { .None }
 }
 
 priv fn restore_transcript_file_quiet(dir: str, file_name: str, bytes: Vec<u8>) -> bool needs { std.sys.Fs } {
