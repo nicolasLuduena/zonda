@@ -47,19 +47,28 @@ priv fn daemon_bin() -> Option<str> needs { std.sys.Env, std.sys.Fs } {
     .None
 }
 
-/// The picture inside the canvas viewport at scale 2: 128 by 96, fitted.
-priv fn film(shot: zonda.picture.RgbaImageBuffer, t: probe.Tree) -> Vec<u8> {
+/// Where the film of 128 by 96 is in the canvas viewport of a picture at scale 2: left, top, width.
+priv fn film_box(t: probe.Tree) -> [f64; 3] {
     let slot = rect(t, "canvas-gpu-viewport")
     let (w, h) = (slot[2] * 2.0, slot[3] * 2.0)
     let scale = std.num.min(w / 128.0, h / 96.0)
-    let (fw, fh) = ((128.0 * scale).to_u64(), (96.0 * scale).to_u64())
-    let left = (slot[0] * 2.0 + (w - fw.to_f64()) * 0.5).to_u64()
-    let top = (slot[1] * 2.0 + (h - fh.to_f64()) * 0.5).to_u64()
+    [slot[0] * 2.0 + (w - 128.0 * scale) * 0.5, slot[1] * 2.0 + (h - 96.0 * scale) * 0.5, 128.0 * scale]
+}
+
+/// Where it is in Rust's pictures, whose window had other panes around a smaller canvas.
+priv const GOLDEN_BOX: [f64; 3] = [629.0, 184.0, 922.0]
+
+/// The colour in the middle of each of the film's own pixels, so that films drawn at two sizes compare.
+/// Where two of its bars meet, the size changes how they blend, so the two columns at each seam are out.
+priv fn film(shot: zonda.picture.RgbaImageBuffer, on: [f64; 3]) -> Vec<u8> {
+    let scale = on[2] / 128.0
     let out: Vec<u8> = []
-    // Two pixels in from the edge, where a fit rounded another way makes no difference.
-    for y in top + 2..top + fh - 2 {
-        for x in left + 2..left + fw - 2 {
-            let at = (y * shot.width.to_u64() + x) * 4
+    for y in 0u64..96 {
+        for x in 0u64..128 {
+            if x > 1 && x < 126 && (x % 32 < 2 || x % 32 > 29) { continue }
+            let px = (on[0] + (x.to_f64() + 0.5) * scale).to_u64()
+            let py = (on[1] + (y.to_f64() + 0.5) * scale).to_u64()
+            let at = (py * shot.width.to_u64() + px) * 4
             for c in 0u64..3 { out.push(shot.pixels[at + c]) }
         }
     }
@@ -77,7 +86,7 @@ test "playback at 120 Hz in the whole app: paused, played and paused again, auto
     provide {
         ui.WindowHost, ui.LinuxDesktop, std.os.Libc, std.tasks.PoolTasks, std.sys.Env.Snapshot, std.sys.FsSys, std.sys.SystemFs, std.sys.SystemStdio
         std.sys.SystemProcess, std.sys.Clock.Live, std.sys.Net.Live, std.sys.Poll.Live, std.sys.Random.Live
-        player.Media, ui.LinuxGpu, render.Wgpu, render.Memory, render.WgpuCallbacks, std.Unsafe, text.HarfBuzz, text.Memory, text.Pens, text.BundledFiles
+        player.Media, ui.LinuxGpu, render.Wgpu, render.Memory, render.WgpuCallbacks, std.Unsafe, text.HarfBuzz, text.Memory, text.Pens, text.BundledFiles, kit.FontFiles
         frames.FramesFfi
     } {
         // What Rust draws, from its accepted pictures.
@@ -116,7 +125,7 @@ test "playback at 120 Hz in the whole app: paused, played and paused again, auto
         assert text(en, "video-hud-frame-badge") == "YUV420P · Frame 0000"
         assert text(en, "video-hud-telemetry") == "120Hz · 30 fps"
         assert text(en, "video-transport-duration") == "00:00:01.000"
-        let paused = film(zonda.picture.decode_png_bytes(std.sys.Fs.read("$root/en.png")?)?, en)
+        let paused = film(zonda.picture.decode_png_bytes(std.sys.Fs.read("$root/en.png")?)?, film_box(en))
 
         // Play at 0.05 s, pause at 0.75 s.
         std.sys.write_text("$root/script.json", "[{\"t\": 0.05, \"type\": \"tap\", \"key\": \"btn-transport-play-pause\", \"hold\": 0.02}, {\"t\": 0.75, \"type\": \"tap\", \"key\": \"btn-transport-play-pause\", \"hold\": 0.02}]")?
@@ -143,7 +152,7 @@ test "playback at 120 Hz in the whole app: paused, played and paused again, auto
         assert zonda_ui.run_playing(probe.Plan.parse(["--snap", "$root/playing.png", "--tree", "$root/playing.json", "--fps", "120", "--at", "0.55", "--scale", "2"])?, playing_launch, paths) == 0
         let on = tree("$root/playing.json")?
         assert text(on, "video-hud-status") == "PLAYING"
-        let moved = film(zonda.picture.decode_png_bytes(std.sys.Fs.read("$root/playing.png")?)?, on)
+        let moved = film(zonda.picture.decode_png_bytes(std.sys.Fs.read("$root/playing.png")?)?, film_box(on))
         assert largest_difference(paused, moved) > 40
 
         let es_launch = launch.clone()
@@ -155,10 +164,10 @@ test "playback at 120 Hz in the whole app: paused, played and paused again, auto
         assert text(es, "video-hud-frame-badge") == "YUV420P · Fotograma 0000"
         let said = ""
         for e in es.elements { said = "$said\n${e.text ?? ""}\n${e.label ?? ""}\n${e.help ?? ""}" }
-        for words in ["Visor de vídeo y transporte", "TRANSPORTE Y CABEZAL", "Reproducir", "Inicio"] { assert said.contains(words) }
+        for words in ["Lienzo y línea de tiempo", "TRANSPORTE Y CABEZAL", "Reproducir", "Inicio"] { assert said.contains(words) }
 
-        // The same pictures in the same place as Rust, as far apart as it allows between machines.
-        assert largest_difference(film(goldens[0], en), paused) <= 2
-        assert largest_difference(film(goldens[1], on), moved) <= 2
+        // The same pictures as Rust, as far apart as it allows between machines.
+        assert largest_difference(film(goldens[0], GOLDEN_BOX), paused) <= 2
+        assert largest_difference(film(goldens[1], GOLDEN_BOX), moved) <= 2
     }
 }

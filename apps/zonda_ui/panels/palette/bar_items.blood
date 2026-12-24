@@ -1,0 +1,181 @@
+/// The rows that the command bar adds to the commands: what can be done to what is picked, the ways into
+/// each scope, the projects and the messages, and the row that asks the AI.
+namespace zonda_ui.panels.palette
+
+/// How many of the messages of a chat are listed, the newest first.
+priv const MESSAGES: u64 = 40
+
+/// The layer or the clip that is picked in what the canvas shows, by the name it has in the lists.
+pub fn pick_name(desk: zonda_ui.Desk) -> Option<str> {
+    if picked_clip(desk) is .Some(clip) {
+        let .Some(m) = desk.mirror else { return .None }
+        let .Some(comp_id) = desk.active_composition_id() else { return .None }
+        return .Some(clip_name(m.project, comp_id, clip) ?? desk.say("palette-picked-clip"))
+    }
+    if picked_layer(desk) is .Some(one) { .Some(one.name.clone()) } else { .None }
+}
+
+priv fn clip_name(project: zonda.doc.Project, comp_id: str, clip: zonda_ui.panels.timeline.SelectedTimelineClip) -> Option<str> {
+    let .Some(timeline) = zonda_ui.panels.timeline.get_timed_timeline(project, comp_id) else { return .None }
+    for track in timeline.tracks {
+        if track.id == clip.track_id { for one in track.clips { if one.id == clip.clip_id { return .Some(one.name.clone()) } } }
+    }
+    for track in project.audio_tracks_for(comp_id) {
+        if track.id == clip.track_id { for one in track.clips { if one.id == clip.clip_id { return .Some(one.name.clone()) } } }
+    }
+    .None
+}
+
+priv fn picked_clip(desk: zonda_ui.Desk) -> Option<zonda_ui.panels.timeline.SelectedTimelineClip> {
+    let .Some(id) = desk.active_composition_id() else { return .None }
+    if desk.is_timed(id) { desk.selected_timeline_clip.clone() } else { .None }
+}
+
+/// The picked layer as the lists show it, and which way it can go.
+struct PickedLayer { target: zonda_ui.panels.layers.LayerTarget, name: str, visible: bool, locked: bool, can_rise: bool, can_sink: bool }
+
+/// The picked layer. Copied pages have layers with the same
+/// id, so the page that shows goes first.
+fn picked_layer(desk: zonda_ui.Desk) -> Option<PickedLayer> {
+    let .Some(m) = desk.mirror else { return .None }
+    let .Some(comp_id) = desk.active_composition_id() else { return .None }
+    let .Some(layer_id) = desk.layout.selection.selected_layer_id else { return .None }
+    let .Some(comp) = m.project.compositions.get_view(comp_id) else { return .None }
+    let .Static { pages } = comp.body else { return .None }
+    let shown = zonda_ui.panels.canvas.active_page_index_in(pages.view_of(), desk.page_id)
+    for turn in 0..pages.len() {
+        let page = pages[(shown + turn) % pages.len()]
+        for i in 0..page.layers.len() {
+            let layer = page.layers[i]
+            if layer.id == layer_id {
+                let target = zonda_ui.panels.layers.LayerTarget { composition_id: comp_id.clone(), page_id: page.id.clone(), layer_id: layer_id.clone() }
+                let (can_rise, can_sink) = zonda_ui.panels.layers.layer_moves(page, i)
+                return .Some(PickedLayer { target, name: layer.name.clone(), visible: layer.visible, locked: layer.locked, can_rise, can_sink })
+            }
+        }
+    }
+    .None
+}
+
+/// Builds the rows that go before the daemon's commands. `picked` is the name of what is picked. What can't
+/// be done to it now is left out.
+priv fn leading_items(desk: zonda_ui.Desk, picked: Option<str>) -> Vec<PaletteItem> {
+    let items: Vec<PaletteItem> = []
+    if picked is .Some(name) {
+        if picked_clip(desk) is .Some(clip) {
+            let can = zonda_ui.panels.timeline.clip_edits(desk, .Some(clip.clone()))
+            for (works, id, key, action) in [
+                (can.can_split, "clip.split", "timeline-action-split", PaletteAction.SplitClip)
+                (can.can_trim_in, "clip.trim_in", "timeline-action-trim-in", PaletteAction.TrimClip { start: true })
+                (can.can_trim_out, "clip.trim_out", "timeline-action-trim-out", PaletteAction.TrimClip { start: false })
+                (can.can_move_left, "clip.move_left", "palette-clip-earlier", PaletteAction.MoveClip { by: -1i64 })
+                (can.can_move_right, "clip.move_right", "palette-clip-later", PaletteAction.MoveClip { by: 1i64 })
+                (can.can_ripple_delete, "clip.ripple_delete", "palette-clip-remove", PaletteAction.RippleDeleteClip)
+            ] { if works { items.push(on_pick(id, desk.say(key), name, action)) } }
+        } else if picked_layer(desk) is .Some(one) {
+            items.push(on_pick("layer.visibility", desk.say(if one.visible { "palette-layer-hide" } else { "palette-layer-show" }), name, .ToggleLayerVisibility))
+            items.push(on_pick("layer.lock", desk.say(if one.locked { "palette-layer-unlock" } else { "palette-layer-lock" }), name, .ToggleLayerLock))
+            if one.can_rise { items.push(on_pick("layer.forward", desk.say("palette-layer-forward"), name, .MoveLayer { direction: .Up })) }
+            if one.can_sink { items.push(on_pick("layer.backward", desk.say("palette-layer-backward"), name, .MoveLayer { direction: .Down })) }
+        }
+    }
+    let go = desk.say("palette-group-go-to")
+    if desk.mirror is .Some(_) { items.push(way_in(desk, go, .Versions, "palette-go-versions", ["history", "snapshot", "undo", "historial", "versiones"])) }
+    items.push(way_in(desk, go, .Projects, "palette-go-projects", ["switch", "open", "folder", "recent", "carpeta", "abrir", "recientes"]))
+    if desk.mirror is .Some(_) { items.push(way_in(desk, go, .Messages, "palette-go-messages", ["chat", "history", "conversation", "conversación", "historial"])) }
+    items
+}
+
+priv fn on_pick(id: str, title: str, name: str, action: PaletteAction) -> PaletteItem {
+    PaletteItem { id: id.clone(), title: title.clone(), category: name.clone(), action: action.clone(), on_pick: true }
+}
+
+priv fn way_in(desk: zonda_ui.Desk, go: str, scope: Scope, key: str, words: [str]) -> PaletteItem {
+    let shortcut: Option<str> = .None
+    PaletteItem { id: "go.${scope}", title: desk.say(scope.label_key()), category: go.clone(), subtitle: .Some(desk.say(key)), shortcut, keywords: [w.clone() for w in words], action: .OpenScope { scope } }
+}
+
+/// The places of the window, and how it looks.
+priv fn place_items(desk: zonda_ui.Desk) -> Vec<PaletteItem> {
+    let view = desk.say("cmd-category-view")
+    let items: Vec<PaletteItem> = []
+    for (id, key, section) in [
+        ("go.media", "left-tab-media", zonda.layout.ResourceSection.Media)
+        ("go.sizes", "brand-presets-platform-presets-heading", zonda.layout.ResourceSection.BrandPresets)
+        ("go.skills", "skills-panel-heading", zonda.layout.ResourceSection.Skills)
+    ] {
+        items.push(PaletteItem { id: id.clone(), title: desk.say(key), category: view.clone(), action: .PanelShowSection { section }, keywords: ["show", "panel", "mostrar"] })
+    }
+    let open = desk.layout.is_left_open()
+    items.push(PaletteItem { id: "view.left_pane", title: desk.say(if open { "left-pane-hide" } else { "left-pane-show" }), category: view.clone(), shortcut: .Some("Ctrl+B"), keywords: ["sidebar", "pane", "panel", "barra"], action: .ToggleLeftPane { open: !open } })
+    let look = desk.theme.look.other()
+    items.push(PaletteItem { id: "view.look", title: desk.say(if look is .Light { "cmd-look-light" } else { "cmd-look-dark" }), category: view.clone(), keywords: ["theme", "look", "dark", "light", "tema", "aspecto", "claro", "oscuro"], action: .SwitchLook { look } })
+    items.push(PaletteItem { id: "go.new_project", title: desk.say("switcher-new-project"), category: desk.say("cmd-category-project"), keywords: ["create", "start", "crear", "empezar"], action: .OpenScope { scope: .Projects } })
+    items.push(PaletteItem { id: "go.open_folder", title: desk.say("switcher-open-folder"), category: desk.say("cmd-category-project"), keywords: ["project", "browse", "proyecto"], action: .PickProjectFolder, enabled: desk.is_connected() })
+    items.push(PaletteItem { id: "export.open", title: desk.say("export-open-button"), category: desk.say("cmd-category-project"), shortcut: .Some("Ctrl+E"), keywords: ["save", "render", "guardar"], enabled: desk.mirror is .Some(_), action: .PanelShowOverlay { overlay: .Export } })
+    items
+}
+
+/// A path was typed, and not a name.
+priv fn is_path(text: str) -> bool { text.starts_with("/") || text.starts_with("~") }
+
+/// The rows that say what was typed, below what matches it.
+priv fn trailing_items(desk: zonda_ui.Desk, typed: str) -> Vec<PaletteItem> {
+    let text = "${typed.trim()}"
+    let items: Vec<PaletteItem> = []
+    let group = desk.say("palette-group-start")
+    let path = if is_path(text) { text.clone() } else if text == "" { desk.launch.open_folder_path.clone() ?? "" } else { "" }
+    let name = if text == "" { desk.launch.new_project_name.clone() ?? "" } else { text.clone() }
+    if !is_path(text) {
+        let title = if name == "" { desk.say("switcher-new-project") } else { desk.say_about("palette-new-project-named", "name", name) }
+        let subtitle: Option<str> = if name == "" { .Some(desk.say("palette-new-project-hint")) } else { .None }
+        items.push(PaletteItem { id: "projects.new", title, category: group.clone(), subtitle, action: .CreateProject { suggested_name: .Some(name) }, scope: .Some(.Projects), pinned: true, tag: "btn-new-project", enabled: desk.is_connected() })
+    }
+    let folder = desk.say("switcher-open-folder")
+    items.push(if path == "" {
+        PaletteItem { id: "projects.folder", title: folder, category: group, subtitle: .Some(desk.say("palette-open-folder-hint")), action: .PickProjectFolder, scope: .Some(.Projects), pinned: true, tag: "btn-open-folder", enabled: desk.is_connected() }
+    } else {
+        PaletteItem { id: "projects.folder", title: folder, category: group, subtitle: .Some(zonda_ui.panels.projects.shown_path(path, desk.headless)), action: .SwitchProject { path, title: "" }, scope: .Some(.Projects), pinned: true, tag: "btn-open-folder", enabled: desk.is_connected() }
+    })
+    items.push(PaletteItem { id: "versions.save", title: desk.say("cmd-snapshot-create-title"), category: desk.say("palette-scope-versions"), action: .CreateTimeTravelSnapshot, scope: .Some(.Versions), pinned: true, enabled: desk.is_connected() })
+    items.push(PaletteItem { id: "versions.all", title: desk.say("cmd-snapshot-open-title"), category: desk.say("palette-scope-versions"), shortcut: .Some("Ctrl+Shift+H"), action: .OpenTimeTravel, scope: .Some(.Versions), pinned: true })
+    if text != "" && desk.mirror is .Some(_) {
+        items.push(PaletteItem { id: "ask", title: "“$text”", category: desk.say("palette-group-ask"), action: .AskAgent { text }, pinned: true })
+    }
+    items
+}
+
+/// What was asked in the open chat, the newest first, and the other chats.
+pub fn message_items(chat: zonda_ui.panels.chat.State, desk: zonda_ui.Desk) -> Vec<PaletteItem> {
+    let items: Vec<PaletteItem> = []
+    let open_id: str = ""
+    if chat.pane.active_thread() is .Some(thread) {
+        open_id = thread.id.clone()
+        let group = desk.say("palette-group-asked")
+        let left = thread.turns.len()
+        while left > 0 && items.len() < MESSAGES {
+            left -= 1
+            let turn = thread.turns[left]
+            if zonda.doc.is_blank(turn.prompt) { continue }
+            items.push(PaletteItem { id: "message:${turn.turn_id}", title: one_line(turn.prompt), category: group.clone(), subtitle: .Some(desk.say("palette-write-again")), action: .WriteAgain { text: turn.prompt.clone() }, scope: .Some(.Messages) })
+        }
+    }
+    let group = desk.say("palette-group-chats")
+    for t in zonda_ui.panels.chat.pane_threads(chat.pane) {
+        if t.id == open_id { continue }
+        items.push(PaletteItem { id: "thread:${t.id}", title: one_line(t.title.clone() ?? desk.say("chat-thread-untitled")), category: group.clone(), action: .OpenThread { thread_id: t.id.clone() }, scope: .Some(.Messages) })
+    }
+    items
+}
+
+priv fn one_line(text: str) -> str { std.text.join(split_whitespace(text), " ") }
+
+/// The most recent project's rows have the names that scripts know from the old menu.
+priv fn name_recent(mut items: Vec<PaletteItem>, desk: zonda_ui.Desk) {
+    for i in 0..items.len() {
+        if items[i].action is .SwitchProject { path, .. } && !items[i].pinned {
+            for r in 0..desk.recent.len() { if desk.recent[r].path == path { items[i].tag = "recent-project-$r" } }
+            items[i].subtitle = .Some(zonda_ui.panels.projects.shown_path(path, desk.headless))
+        }
+    }
+}

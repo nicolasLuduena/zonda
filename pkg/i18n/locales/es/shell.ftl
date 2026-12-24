@@ -33,7 +33,7 @@ switcher-create-failed = No se pudo crear el proyecto: { $reason }
 
 # Escenario de espacio de trabajo (shell U1)
 stage-empty-title = Empieza un proyecto
-stage-empty-subtitle = Ponle nombre a un proyecto nuevo en la barra lateral o abre una carpeta existente.
+stage-empty-subtitle = Ponle nombre a un proyecto nuevo o abre una carpeta existente.
 stage-project-path-label = RUTA DEL ESPACIO
 stage-mirror-heading = ESPEJO DE SOLO LECTURA
 stage-deliverables-count = { $count ->
@@ -54,26 +54,26 @@ layout-mode-chat-first-tooltip = Chat al centro, vista previa a la derecha
 layout-mode-editor-first = Editor primero
 layout-mode-editor-first-tooltip = Vista previa y línea de tiempo al centro, chat a la derecha
 
-splitter-left-center-label = Redimensionar panel de Recursos y panel central
+splitter-left-center-label = Redimensionar el panel izquierdo
 splitter-left-center-tooltip = Arrastra para redimensionar. Doble clic para restablecer.
-splitter-center-right-label = Redimensionar panel central y panel derecho
+splitter-center-right-label = Redimensionar el panel derecho
 splitter-center-right-tooltip = Arrastra para redimensionar. Doble clic para restablecer.
 
 # Ranuras de paneles redimensionables (contenedores U2a para U3–U5)
-pane-resources-title = RECURSOS
+pane-resources-title = Proyecto, medios y marca
 pane-resources-subtitle = Entregables, capas, medios, preajustes y habilidades del proyecto
 pane-chat-copy-title = Chat y textos
 pane-chat-copy-subtitle = Turnos del asistente ACP, documentos de texto y flujo creativo
-pane-chat-inspector-title = Chat e inspector
+pane-chat-inspector-title = Chat y edición
 pane-chat-inspector-subtitle = Hilo compacto del asistente e inspector de propiedades
 pane-canvas-compact-title = Lienzo y vista previa
 pane-canvas-compact-subtitle = Visor en vivo con línea compacta y diapositivas
-pane-canvas-studio-title = Lienzo y línea de tiempo
+pane-canvas-studio-title = Lienzo
 pane-canvas-studio-subtitle = Visor principal de 120Hz y línea de tiempo multipista
 pane-canvas-mode-compact = Compacto
 pane-canvas-mode-expanded = Estudio
 pane-viewport-ready-title = Nada que previsualizar
-pane-viewport-ready-subtitle = Crea o selecciona un entregable para verlo aquí.
+pane-viewport-ready-subtitle = Crea o selecciona una salida para verla aquí.
 pane-timeline-compact-heading = LÍNEA COMPACTA / DIAPOSITIVAS
 pane-timeline-multitrack-heading = LÍNEA DE TIEMPO MULTIPISTA
 timeline-track-video = Vídeo
@@ -90,9 +90,9 @@ resource-slot-ready-hint = Ranura del espacio lista para los recursos del proyec
 
 # Pestañas de Chat e Inspector (U5a–U5e)
 chat-tab-chat = Chat
-chat-tab-copy = Textos
+chat-tab-copy = Texto
 chat-tab-transcript = Transcripción
-chat-tab-inspector = Inspector
+chat-tab-inspector = Editar
 chat-slot-ready-hint = Selecciona un proyecto o envía una orden ACP para aplicar transacciones no destructivas.
 chat-composer-placeholder = Pide a Zonda editar, ajustar o subtitular…
 
@@ -100,10 +100,10 @@ chat-composer-placeholder = Pide a Zonda editar, ajustar o subtitular…
 locale-display-name = Español
 
 # Paleta de comandos (U2b)
-palette-dialog-label = Paleta de comandos
-palette-search-placeholder = Escribe un comando o busca proyectos…
-palette-no-results = No se encontraron comandos
-palette-footer-hints = ↑↓ Navegar · ↵ Ejecutar · Esc Cerrar
+palette-dialog-label = Barra de comandos
+palette-search-placeholder = Busca o pide un cambio
+palette-no-results = No se encontró nada
+palette-footer-hints = ↑↓ Elegir · Enter Ejecutar · Esc Cerrar
 palette-hint-esc = ESC
 palette-disabled-badge = No disponible
 palette-active-project-badge = Activo
@@ -117,7 +117,7 @@ cmd-category-project = Proyecto
 cmd-category-edit = Edición
 cmd-category-locale = Idioma
 cmd-project-create-title = Nuevo proyecto
-cmd-project-switch-title = Cambiar proyecto
+cmd-project-switch-title = Cambiar de proyecto
 cmd-project-switch-item = Cambiar proyecto: { $title }
 cmd-edit-undo-title = Deshacer
 cmd-edit-redo-title = Rehacer
@@ -130,7 +130,7 @@ palette-commands-failed = No se pudieron cargar los comandos: { $reason }
 palette-command-unsupported = El comando «{ $id }» no es compatible con esta versión de Zonda.
 
 # Visor GPU de lienzo estático y tira de diapositivas multipágina (U4a)
-pane-canvas-static-title = Lienzo y diapositivas
+pane-canvas-static-title = Lienzo y páginas
 pane-canvas-static-subtitle = Visor GPU estático de 120Hz y tira multipágina
 viewport-static-badge = Estática · t = 0
 viewport-gpu-aria-label = Vista previa de la composición
@@ -155,7 +155,7 @@ tx-dispatch-failed = No se pudo aplicar la edición: { $reason }
 edit-refused-other-project = No se aplicó: «{ $project }» ya no era el proyecto abierto. Ningún proyecto cambió. Abre «{ $project }» e inténtalo de nuevo.
 
 # Reproducción de vídeo a 120Hz, transporte y telemetría HUD (U4c)
-pane-canvas-video-title = Visor de vídeo y transporte
+pane-canvas-video-title = Lienzo y línea de tiempo
 pane-canvas-video-subtitle = Reproducción YUV420P a 120Hz y telemetría sin reconstrucción
 viewport-video-aria-label = Vista previa del vídeo
 viewport-video-fps-badge = { $fps } cps · YUV420P
@@ -229,14 +229,14 @@ platform-preset-apply-failed = No se pudo aplicar el preajuste de plataforma: { 
 plugins-fetch-failed = No se pudieron cargar los complementos: { $reason }
 
 # Panel de instantáneas de viaje en el tiempo y paleta de comandos (U5d)
-cmd-category-history = Historial
-cmd-snapshot-open-title = Viaje en el tiempo: Abrir instantáneas
-cmd-snapshot-create-title = Viaje en el tiempo: Crear instantánea
+cmd-category-history = Versiones
+cmd-snapshot-open-title = Todas las versiones
+cmd-snapshot-create-title = Guardar una versión
 cmd-snapshot-restore-title = Viaje en el tiempo: Restaurar instantánea
 cmd-snapshot-restore-item = Restaurar instantánea: { $label }
 cmd-arg-snapshot-label = Nombre del punto de control
 cmd-arg-snapshot-id = ID de instantánea
-time-travel-trigger-tooltip = Instantáneas, deshacer y rehacer ({ $shortcut })
+time-travel-trigger-tooltip = Versiones guardadas ({ $shortcut } para todas)
 time-travel-drawer-title = Instantáneas
 time-travel-drawer-subtitle = Puntos nombrados y turnos IA automáticos en .zonda/history.db
 time-travel-close-label = Cerrar
@@ -675,7 +675,7 @@ transcript-err-protocol = No se pudo construir una transacción de corte válida
 transcript-err-stale-project = El proyecto activo cambió antes de poder enviar el corte de transcripción.
 
 # Top bar history entry and dismissible error banner
-history-open-button = Historial
+history-open-button = Versiones
 error-banner-dismiss = Descartar
 
 # Issue #111 controles del compositor de chat, adjuntos, medios/copia de documentos y búsqueda en transcripción
@@ -990,3 +990,47 @@ inpaint-mask-err-invalid-request = La solicitud de máscara no cumple los límit
 chat-agent-status-signed-out = Sin sesión
 chat-agent-status-signed-out-help = { $agent } está instalado, pero no hay ninguna sesión iniciada.
 chat-turn-signed-out = El agente no tiene una sesión iniciada. Inicia sesión y vuelve a enviar esto.
+
+# Workbench window: top bar, side panes and command bar (redesign F1)
+left-tab-project = Proyecto
+left-tab-media = Medios
+left-tab-brand = Marca
+left-heading-outputs = Salidas
+left-brand-empty = Aquí estarán los kits de marca.
+left-pane-hide = Ocultar el panel izquierdo
+left-pane-show = Mostrar el panel izquierdo
+switcher-open-tooltip = Cambiar de proyecto, empezar uno o abrir una carpeta
+stage-empty-button = Crear o abrir proyecto
+skills-open-tooltip = Lo que la IA sabe hacer
+palette-scope-versions = Versiones
+palette-scope-projects = Proyectos
+palette-scope-messages = Mensajes
+palette-placeholder-projects = Busca un proyecto o ponle nombre a uno nuevo
+palette-placeholder-filter = Filtrar
+palette-token-scope-tooltip = Buscar en todo
+palette-token-pick-tooltip = Los comandos actúan primero sobre esto. Pulsa para soltarlo.
+palette-group-go-to = Ir a
+palette-group-go-back = Volver a una versión
+palette-group-start = Empezar o abrir
+palette-group-ask = Pedir a tu IA
+palette-group-asked = Lo que ya pediste
+palette-group-chats = Otros chats
+palette-go-versions = Volver a como estaba
+palette-go-projects = Cambiar, empezar o abrir uno
+palette-go-messages = Lo que pediste
+palette-new-project-named = Nuevo proyecto «{ $name }»
+palette-new-project-hint = Escribe antes su nombre, o ponlo después
+palette-open-folder-hint = Elígela o escribe aquí su ruta
+palette-write-again = Escribirlo otra vez
+palette-picked-clip = Clip
+palette-layer-hide = Ocultar
+palette-layer-show = Mostrar
+palette-layer-lock = Bloquear
+palette-layer-unlock = Desbloquear
+palette-layer-forward = Traer adelante
+palette-layer-backward = Enviar atrás
+palette-clip-earlier = Mover antes
+palette-clip-later = Mover después
+palette-clip-remove = Quitar y cerrar el hueco
+cmd-look-light = Cambiar al aspecto claro
+cmd-look-dark = Cambiar al aspecto oscuro

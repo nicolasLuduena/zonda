@@ -2,30 +2,57 @@
 /// lies over them. Every panel's view is called from here, in its place.
 namespace zonda_ui
 
-pub const TOP_BAR_H: f32 = 44.0
-/// The transport and the timeline below a composition that runs in time.
+/// The top bar, with the room between it and the panes.
+pub const TOP_BAR_H: f32 = 60.0
+/// The command bar in it.
+pub const BAR_H: f32 = 44.0
+/// The command bar with its menu open, from the window's top, and the room below it.
+pub const MENU_BOTTOM: f32 = 350.0
+/// The pane with the transport and the timeline, below what runs in time.
 pub const TRANSPORT_H: f32 = 248.0
-priv const TAB_H: f32 = 36.0
-/// A chat pane at least this wide has room for the deliverable's name beside the tabs.
-priv const BADGE_BESIDE_TABS_W: f32 = 440.0
+/// While the menu is open, a canvas lower than this gets the room of the pane below it as well.
+priv const LEAST_STAGE_H: f32 = 200.0
+priv const BAR_MAX_W: f32 = 620.0
+priv const BAR_MIN_W: f32 = 200.0
+priv const NAME_MAX_W: f32 = 240.0
+priv const SKILLS_MAX_W: f32 = 380.0
 priv const BADGE_MAX_W: f32 = 260.0
 priv const BADGE_GAP: f32 = 6.0
 /// A composition's name in less than this says nothing.
 priv const LEAST_NAME_W: f32 = 24.0
 
+/// Where the canvas is in the window's height, and whether what lies below it shows.
+@derive(Copy, Eq, Show)
+pub struct StagePlace { top: f32, h: f32, below: bool }
+
+/// The canvas between the top bar and a pane `below_h` high, in a window `window_h` high. An open command
+/// menu never covers the picture: the canvas starts below it.
+pub fn stage_place(desk: Desk, window_h: f32, below_h: f32) -> StagePlace {
+    let menu = desk.overlay == .Some(.Palette)
+    let top = if menu { MENU_BOTTOM } else { TOP_BAR_H }
+    let all = std.num.max(window_h - top - zonda.layout.EDGE_WIDTH, 0.0)
+    let h = all - zonda.layout.SPLITTER_WIDTH - below_h
+    if menu && h < LEAST_STAGE_H { StagePlace { top, h: all, below: false } } else { StagePlace { top, h: std.num.max(h, 0.0), below: true } }
+}
+
 /// The chat has a menu open, which takes the keys.
-priv fn chat_popover(s: Shell) -> bool {
-    s.desk.mirror is .Some(_)
-        && s.desk.layout.selection.active_chat_tab == .Chat
+fn chat_popover(s: Shell) -> bool {
+    s.desk.layout.selection.active_chat_tab == .Chat
         && s.desk.overlay is .None
+        && (s.desk.mirror is .Some(_) || s.panels.chat.skills_open())
         && zonda_ui.panels.chat.has_open_popover(s.panels.chat)
 }
 
 fn view(s: Shell, mut v: ui.View<Msg>) {
     let widths = pane_widths(mut v, s.desk)
+    let place = top_place(mut v, s)
     shortcuts(mut v)
+    shortcut(mut v, 'b', false, .LeftPane { open: !widths.left_open, window_w: v.width() })
     let chat_popover = chat_popover(s)
-    if !chat_popover && (s.desk.overlay is .Some(_) || s.desk.over_canvas is .Some(_) || s.dragging is .Some(_)) { v.key(.Escape, ui.Mods {}, .Escape) }
+    // A slash that is typed belongs to the text.
+    if !chat_popover && !s.desk.typing && s.desk.overlay is .None { v.key(.Char { ch: '/' }, ui.Mods {}, .Show(.Palette)) }
+    // The one place that binds Escape, here and in `shortcuts_above`. `Shell.escape` says what it does.
+    v.key(.Escape, ui.Mods {}, .Escape)
     if s.desk.over_canvas == .Some(.Compare) && s.desk.overlay is .None && !chat_popover && !s.desk.typing {
         v.scope("compare", from_compare) { mut v => zonda_ui.panels.compare.shortcuts(mut v) }
     }
@@ -34,20 +61,22 @@ fn view(s: Shell, mut v: ui.View<Msg>) {
         let back = v.style(ui.Style { bg: .Some(s.desk.theme.bg_canvas) })
         v.col("page", ui.Box { w: .Fill, h: .Fill, style: back }) { mut v =>
             probe.name(mut v, "zonda-shell-root")
-            top_bar(mut v, s)
-            v.row("workspace-body", ui.Box { w: .Fill, h: .Fill }) { mut v =>
+            top_bar(mut v, s, place)
+            let room = v.style(ui.Style { pad: ui.Insets { left: widths.edge, right: widths.edge, bottom: widths.edge } })
+            v.row("workspace-body", ui.Box { w: .Fill, h: .Fill, style: room }) { mut v =>
                 probe.name(mut v, "workspace-body")
-                let order = s.desk.layout.pane_order()
-                pane(mut v, s, order[0], widths.left)
-                splitter(mut v, s, .LeftCenter, widths.splitter)
-                pane(mut v, s, order[1], widths.center)
+                if widths.left_open {
+                    left_pane(mut v, s, widths.left)
+                    splitter(mut v, s, .LeftCenter, widths.splitter)
+                }
+                canvas_pane(mut v, s, widths.center)
                 splitter(mut v, s, .CenterRight, widths.splitter)
-                pane(mut v, s, order[2], widths.right)
+                right_pane(mut v, s, widths.right)
             }
         }
         if s.dev.enabled && s.dev.hud_visible {
             v.col("dev-hud-layer", ui.Box { w: .Fill, h: .Fill, align: .End, justify: .Start, style: v.style(ui.Style {
-                pad: ui.Insets { top: 88.0, right: 12.0, bottom: 0.0, left: 0.0 }
+                pad: ui.Insets { top: TOP_BAR_H + 44.0, right: 22.0, bottom: 0.0, left: 0.0 }
             }) }) { mut v =>
                 probe.name(mut v, "dev-hud-layer")
                 zonda_ui.dev.view_hud(mut v, s.dev, s.desk)
@@ -55,8 +84,10 @@ fn view(s: Shell, mut v: ui.View<Msg>) {
         }
         if chat_popover {
             v.scope("chat_overlay", from_chat) { mut v => zonda_ui.panels.chat.view_overlay(mut v, s.panels.chat, s.desk) }
+            if s.panels.chat.skills_open() { skills_popover(mut v, s) }
+            shortcuts_above(mut v)
         }
-        overlay(mut v, s)
+        overlay(mut v, s, place)
         view_tip(mut v, s.tip, s.desk.theme)
     }
 }
@@ -73,6 +104,7 @@ priv fn shortcut(mut v: ui.View<Msg>, lower: u8, shift: bool, move msg: Msg) {
 
 priv fn overlay_shortcuts(mut v: ui.View<Msg>) {
     shortcut(mut v, 'p', true, .Toggle(.Palette))
+    shortcut(mut v, 'k', false, .Toggle(.Palette))
     shortcut(mut v, 'e', false, .Toggle(.Export))
     shortcut(mut v, 'k', true, .Toggle(.Providers))
     shortcut(mut v, 'g', true, .Toggle(.ImageGen))
@@ -88,176 +120,223 @@ priv fn shortcuts(mut v: ui.View<Msg>) {
     v.key(.F { n: 12u8 }, ui.Mods {}, .DevMarkBug)
 }
 
-/// The drawers and the palette. Each panel draws its own and closes it on Escape, as `kit.drawer` does.
-priv fn overlay(mut v: ui.View<Msg>, s: Shell) {
+/// The drawers and the palette. Each panel draws its own.
+priv fn overlay(mut v: ui.View<Msg>, s: Shell, place: TopPlace) {
     let .Some(one) = s.desk.overlay else { return }
     match one {
-        .Palette => v.scope("palette", from_palette) { mut v => zonda_ui.panels.palette.view(mut v, s.panels.palette, s.desk) }
+        .Palette => v.scope("palette", from_palette) { mut v => zonda_ui.panels.palette.view(mut v, s.panels.palette, s.desk, place.bar_x, place.bar_w) }
         .Export => v.scope("export", from_export) { mut v => zonda_ui.panels.export.view(mut v, s.panels.export, s.desk) }
         .TimeTravel => v.scope("time_travel", from_time_travel) { mut v => zonda_ui.panels.time_travel.view(mut v, s.panels.time_travel, s.desk) }
         .Providers => v.scope("providers", from_providers) { mut v => zonda_ui.panels.providers.view(mut v, s.panels.providers, s.desk) }
         .ImageGen | .VideoGen => v.scope("generate", from_generate) { mut v => zonda_ui.panels.generate.view(mut v, s.panels.generate, s.desk) }
     }
-    // Nothing below a drawer gets a key any more, so drawer-toggle shortcuts live above it without stealing Ctrl+Z from drawer inputs.
-    v.stack("shortcuts", ui.Box { w: .Fixed { pt: 0.0 }, h: .Fixed { pt: 0.0 }, style: v.style(ui.Style { overlay: true }) }) { mut v => overlay_shortcuts(mut v) }
+    shortcuts_above(mut v)
+}
+
+/// Nothing below a drawer or a menu gets a key any more, so Escape and the shortcuts that open drawers are
+/// above it too, without stealing Ctrl+Z from its fields.
+priv fn shortcuts_above(mut v: ui.View<Msg>) {
+    v.stack("shortcuts", ui.Box { w: .Fixed { pt: 0.0 }, h: .Fixed { pt: 0.0 }, style: v.style(ui.Style { overlay: true }) }) { mut v =>
+        overlay_shortcuts(mut v)
+        v.key(.Escape, ui.Mods {}, .Escape)
+    }
 }
 
 priv fn tint(mut v: ui.View<Msg>, font: ui.Font, color: ui.Color) -> ui.StyleId { v.style(ui.Style { font, color: .Some(color) }) }
 
-/// A row with a line along its lower edge, `h` high in all.
-@inline
-priv fn lined_row(mut v: ui.View<Msg>, key: str, h: f32, bg: ui.Color, side: f32, t: kit.Theme, body: |mut ui.View<Msg>| -> ()) {
-    let back = v.style(ui.Style { bg: .Some(bg) })
-    v.stack(key, ui.Box { w: .Fill, h: .Fixed { pt: h }, style: back }) { mut v =>
-        probe.name(mut v, key)
-        v.col("edge", ui.Box { w: .Fill, h: .Fill, justify: .End }) { mut v => hairline(mut v, "line", t) }
-        v.row("in", ui.Box { w: .Fill, h: .Fill, align: .Center, justify: .SpaceBetween, style: v.style(ui.Style { pad: ui.Insets.xy(side, 0.0) }) }) { mut v => body(mut v) }
-    }
-}
-
 // The top bar.
 
-priv fn top_bar(mut v: ui.View<Msg>, s: Shell) {
-    let t = s.desk.theme
-    lined_row(mut v, "top-chrome-bar", TOP_BAR_H, t.bg_surface, 12.0, t) { mut v =>
-        v.row("top-bar-left", ui.Box { w: .Hug, h: .Hug, gap: 10.0, align: .Center }) { mut v =>
-            probe.name(mut v, "top-bar-left")
-            let brand = tint(mut v, kit.sans(14.0, ui.FACE_BOLD), t.text_primary)
-            v.text("brand", s.desk.say("app-brand-name"), brand)
-            switcher_trigger(mut v, s)
-            if s.desk.mirror is .Some(m) { history_button(mut v, s, m.revision) }
+/// Where the command bar is in this window, and how much of the project's name shows. The bar is in the
+/// middle of the window while both sides leave it room, and the name gives way before the bar does.
+@derive(Copy, Eq, Show)
+priv struct TopPlace { name_w: f32, bar_x: f32, bar_w: f32 }
+
+priv fn top_place(mut v: ui.View<Msg>, s: Shell) -> TopPlace {
+    let edge = zonda.layout.EDGE_WIDTH
+    let w = v.width()
+    // What stands left of the bar besides the name, and what stands right of it, each with the gap to the bar.
+    let left = edge + 28.0 + 2.0 + 32.0 + 6.0 + top_button_w(mut v, s.desk.say("cmd-edit-undo-title")) + 2.0 + top_button_w(mut v, s.desk.say("cmd-edit-redo-title")) + 14.0
+    let right = edge + top_right_w(mut v, s) + 14.0
+    let wants = std.f32.ceil(v.measure_text(project_name(s), name_font()))
+    let name_w = std.num.max(std.num.min(std.num.min(wants, NAME_MAX_W), w - left - right - 260.0), 48.0)
+    let room = w - left - name_w - right
+    let bar_w = std.num.max(std.num.min(room, BAR_MAX_W), BAR_MIN_W)
+    let middle = (w - bar_w) / 2.0
+    let bar_x = std.num.max(std.num.min(middle, w - right - bar_w), left + name_w)
+    TopPlace { name_w, bar_x: std.f32.round(bar_x), bar_w: std.f32.round(bar_w) }
+}
+
+priv fn name_font() -> ui.Font { kit.font_name() }
+priv fn top_font() -> ui.Font { kit.font_ui() }
+priv fn top_button_w(mut v: ui.View<Msg>, label: str) -> f32 { std.f32.ceil(v.measure_text(label, top_font())) + 20.0 }
+
+priv fn project_name(s: Shell) -> str { if s.desk.mirror is .Some(m) { m.project.title.clone() } else { s.desk.say("switcher-no-project") } }
+
+/// The words that say something is wrong with the daemon, or that changes are still on their way.
+priv fn status_words(s: Shell) -> str {
+    match s.desk.status {
+        .Connecting => s.desk.say("status-connecting")
+        .Disconnected { .. } => s.desk.say("status-disconnected")
+        .Connected { .. } => if s.desk.mirror is .Some(_) && !s.desk.ws_live { s.desk.say("stage-ws-syncing") } else { "" }
+    }
+}
+
+priv fn top_right_w(mut v: ui.View<Msg>, s: Shell) -> f32 {
+    let w = top_button_w(mut v, s.desk.say("history-open-button")) + 8.0 + std.f32.ceil(v.measure_text(s.desk.say("export-open-button"), kit.font_ui_medium())) + 40.0
+    let words = status_words(s)
+    if words != "" { w += std.f32.ceil(v.measure_text(words, kit.font_small_medium())) + 8.0 }
+    let jobs = zonda_ui.panels.providers.chip_width(mut v, s.panels.providers, s.desk)
+    if jobs > 0.0 { w += jobs + 8.0 }
+    w
+}
+
+priv fn top_bar(mut v: ui.View<Msg>, s: Shell, place: TopPlace) {
+    // In a small window the open menu is wider than the bar. What it would cover in part goes meanwhile.
+    let covered = s.desk.overlay == .Some(.Palette) && place.bar_w < zonda_ui.panels.palette.LEAST_W
+    v.stack("top-chrome-bar", ui.Box { w: .Fill, h: .Fixed { pt: TOP_BAR_H } }) { mut v =>
+        probe.name(mut v, "top-chrome-bar")
+        let sides = v.style(ui.Style { pad: ui.Insets.xy(zonda.layout.EDGE_WIDTH, 0.0) })
+        v.row("in", ui.Box { w: .Fill, h: .Fill, align: .Center, justify: .SpaceBetween, style: sides }) { mut v =>
+            v.row("top-bar-left", ui.Box { w: .Hug, h: .Hug, align: .Center, gap: 2.0 }) { mut v =>
+                probe.name(mut v, "top-bar-left")
+                left_toggle(mut v, s)
+                project_button(mut v, s, place.name_w)
+                v.spacer("sp", .Fixed { pt: 2.0 }, .Fixed { pt: 1.0 })
+                if covered { return }
+                history_step(mut v, s, "btn-undo", "cmd-edit-undo-title", "Ctrl+Z", "edit.undo", .Undo)
+                history_step(mut v, s, "btn-redo", "cmd-edit-redo-title", "Ctrl+Shift+Z", "edit.redo", .Redo)
+            }
+            v.row("top-bar-right", ui.Box { w: .Hug, h: .Hug, gap: 8.0, align: .Center }) { mut v =>
+                probe.name(mut v, "top-bar-right")
+                v.scope("jobs", from_providers) { mut v => zonda_ui.panels.providers.view_chip(mut v, s.panels.providers, s.desk) }
+                status_chip(mut v, s)
+                if s.desk.mirror is .Some(m) && !covered { versions_button(mut v, s, m.revision) }
+                export_button(mut v, s)
+            }
         }
-        v.row("top-bar-right", ui.Box { w: .Hug, h: .Hug, gap: 12.0, align: .Center }) { mut v =>
-            probe.name(mut v, "top-bar-right")
-            v.scope("jobs", from_providers) { mut v => zonda_ui.panels.providers.view_chip(mut v, s.panels.providers, s.desk) }
-            status_chip(mut v, s)
-            mode_toggle(mut v, s)
-            language_switch(mut v, s)
-            export_button(mut v, s)
+        v.row("bar-row", ui.Box { w: .Fill, h: .Fill, align: .Center, style: v.style(ui.Style { pad: ui.Insets { left: place.bar_x } }) }) { mut v => closed_bar(mut v, s, place.bar_w) }
+    }
+}
+
+/// The command bar while its menu is closed: it looks like the field that it becomes.
+priv fn closed_bar(mut v: ui.View<Msg>, s: Shell, w: f32) {
+    let t = s.desk.theme
+    let label = s.desk.say("palette-search-placeholder")
+    let look = pressable(t.bg_surface, t.bg_surface, t, ui.Insets.xy(14.0, 0.0))
+    look.corners = .Capsule
+    v.row("command-bar", ui.Box { w: .Fixed { pt: w }, h: .Fixed { pt: BAR_H }, align: .Center, justify: .SpaceBetween, gap: 10.0, style: v.style(look) }) { mut v =>
+        v.on_click(.Toggle(.Palette))
+        probe.name(mut v, "command-bar")
+        probe.note(mut v, .Role, "button")
+        probe.note(mut v, .Label, label)
+        let keys = kit.font_small()
+        let keys_w = std.f32.ceil(v.measure_text("Ctrl+K", keys))
+        line(mut v, "words", label, kit.sans(kit.TYPE_BAR_PT, ui.FACE_REGULAR), t.text_muted, w - 28.0 - 10.0 - keys_w - 4.0)
+        let ink = tint(mut v, keys, t.text_muted)
+        unbroken(mut v, "keys", "Ctrl+K", keys, ink)
+    }
+}
+
+/// An arrow head as wide as it is high, for what opens to a side or below.
+@derive(Copy, Eq)
+priv enum Way { Left, Right, Down }
+
+priv fn chevron(mut v: ui.View<Msg>, way: Way, color: ui.Color) {
+    v.col("chevron", ui.Box { w: .Fixed { pt: 12.0 }, h: .Fixed { pt: 12.0 }, align: .Center, justify: .Center }) { mut v =>
+        v.decorative()
+        let bar = v.style(ui.Style { bg: .Some(color) })
+        if way is .Down {
+            for i in 0u64..4 { v.rect("bar-$i", ui.Box { w: .Fixed { pt: 7.0 - 2.0 * i.to_f32() }, h: .Fixed { pt: 1.0 }, style: bar }) }
+        } else {
+            v.row("across", ui.Box { w: .Hug, h: .Hug, align: .Center }) { mut v =>
+                for i in 0u64..4 {
+                    let at = if way is .Left { i } else { 3 - i }
+                    v.rect("bar-$i", ui.Box { w: .Fixed { pt: 1.0 }, h: .Fixed { pt: 1.0 + 2.0 * at.to_f32() }, style: bar })
+                }
+            }
         }
     }
 }
 
-priv fn switcher_trigger(mut v: ui.View<Msg>, s: Shell) {
+/// Collapses the left pane, or brings it back.
+priv fn left_toggle(mut v: ui.View<Msg>, s: Shell) {
     let t = s.desk.theme
-    let title = if s.desk.mirror is .Some(m) { m.project.title.clone() } else { s.desk.say("switcher-no-project") }
-    v.row("projects-switcher-trigger", ui.Box { w: .Hug, h: .Fixed { pt: 26.0 }, gap: 6.0, align: .Center, style: v.style(pressable(if s.desk.switcher_open { t.bg_surface_raised } else { t.bg_surface }, t.bg_surface_hover, t, ui.Insets.xy(9.0, 0.0))) }) { mut v =>
-        v.on_click(.ToggleSwitcher)
+    let open = pane_widths(mut v, s.desk).left_open
+    let label = s.desk.say(if open { "left-pane-hide" } else { "left-pane-show" })
+    v.row("btn-toggle-left", ui.Box { w: .Fixed { pt: 28.0 }, h: .Fixed { pt: 28.0 }, align: .Center, justify: .Center, style: v.style(pressable(ui.Color.clear(), t.bg_surface_hover, t, ui.Insets.all(0.0))) }) { mut v =>
+        v.on_click(.LeftPane { open: !open, window_w: v.width() })
+        probe.name(mut v, "btn-toggle-left")
+        probe.note(mut v, .Role, "button")
+        probe.note(mut v, .Label, label)
+        probe.note(mut v, .Help, "$label (Ctrl+B)")
+        chevron(mut v, if open { .Left } else { .Right }, t.text_secondary)
+    }
+}
+
+/// The open project's name. It opens the list of projects.
+priv fn project_button(mut v: ui.View<Msg>, s: Shell, name_w: f32) {
+    let t = s.desk.theme
+    let title = project_name(s)
+    v.row("projects-switcher-trigger", ui.Box { w: .Hug, h: .Fixed { pt: 28.0 }, gap: 4.0, align: .Center, style: v.style(pressable(ui.Color.clear(), t.bg_surface_hover, t, ui.Insets.xy(8.0, 0.0))) }) { mut v =>
+        v.on_click(.Bar(.Projects))
         probe.name(mut v, "projects-switcher-trigger")
         probe.note(mut v, .Role, "button")
         probe.note(mut v, .Label, title)
-        v.describe(selected(s.desk.switcher_open), "")
-        line(mut v, "title", title, kit.sans(12.5, ui.FACE_MEDIUM), t.text_primary, 220.0)
-        triangle(mut v, s.desk.switcher_open, t.text_muted)
+        probe.note(mut v, .Help, s.desk.say("switcher-open-tooltip"))
+        line(mut v, "title", title, name_font(), t.text_primary, name_w)
+        chevron(mut v, .Down, t.text_muted)
     }
 }
 
-/// 12 points square, pointing down, or up while the menu is open.
-priv fn triangle(mut v: ui.View<Msg>, up: bool, color: ui.Color) {
-    v.col("triangle", ui.Box { w: .Fixed { pt: 12.0 }, h: .Fixed { pt: 12.0 }, align: .Center, justify: .Center }) { mut v =>
-        v.decorative()
-        let bar = v.style(ui.Style { bg: .Some(color) })
-        for i in 0u64..4 {
-            let wide = if up { i } else { 3 - i }
-            v.rect("bar-$i", ui.Box { w: .Fixed { pt: 1.0 + 2.0 * wide.to_f32() }, h: .Fixed { pt: 1.0 }, style: bar })
-        }
-    }
+/// Undo or Redo. Off while there is nothing to go back or forward to.
+priv fn history_step(mut v: ui.View<Msg>, s: Shell, key: str, words: str, keys: str, command: str, move msg: Msg) {
+    let label = s.desk.say(words)
+    kit.button(mut v, key, label, kit.ButtonSpec { kind: .Quiet, disabled: !s.desk.is_command_enabled(command), aria_label: label.clone(), tooltip: "$label ($keys)" }, s.desk.theme, move msg)
 }
 
-/// The revision beside "History" counts every change, so it also shows that an edit was recorded.
-priv fn history_button(mut v: ui.View<Msg>, s: Shell, revision: u64) {
-    let t = s.desk.theme
-    v.row("active-revision-badge", ui.Box { w: .Hug, h: .Fixed { pt: 26.0 }, gap: 6.0, align: .Center, style: v.style(pressable(t.bg_surface, t.bg_surface_hover, t, ui.Insets.xy(9.0, 0.0))) }) { mut v =>
-        v.on_click(.Show(.TimeTravel))
-        probe.name(mut v, "active-revision-badge")
-        probe.note(mut v, .Role, "button")
-        probe.note(mut v, .Label, s.desk.say("history-open-button"))
-        probe.note(mut v, .Help, s.desk.say_about("time-travel-trigger-tooltip", "shortcut", "Ctrl+Shift+H"))
-        let font = kit.sans(12.0, ui.FACE_MEDIUM)
-        let words = tint(mut v, font, t.text_secondary)
-        unbroken(mut v, "label", s.desk.say("history-open-button"), font, words)
-        let rev = zonda.i18n.Args.new()
-        rev.number("rev", revision.cast_signed())
-        let count = tint(mut v, kit.mono_tabular(10.5), t.text_muted)
-        v.text("revision", s.desk.say_with("shell-revision-badge", rev), count)
-    }
+/// The saved versions. The revision counts every change, for tools that watch whether one was recorded.
+priv fn versions_button(mut v: ui.View<Msg>, s: Shell, revision: u64) {
+    let label = s.desk.say("history-open-button")
+    let rev = zonda.i18n.Args.new()
+    rev.number("rev", revision.cast_signed())
+    kit.button(mut v, "active-revision-badge", label, kit.ButtonSpec { kind: .Quiet, aria_label: label.clone(), tooltip: s.desk.say_about("time-travel-trigger-tooltip", "shortcut", "Ctrl+Shift+H") }, s.desk.theme, Msg.Bar(.Versions))
+    probe.note(mut v, .Description, s.desk.say_with("shell-revision-badge", rev))
 }
 
 /// A daemon that works shows nothing, for there is nothing to do about it; the name and the words
-/// stay for tools. One that is starting or gone is worth a word.
+/// stay for tools. One that is starting or gone is worth a word, and so are changes on their way.
 priv fn status_chip(mut v: ui.View<Msg>, s: Shell) {
     let t = s.desk.theme
-    let (key, look) = match s.desk.status {
-        .Connected { .. } => ("status-connected", ui.StyleId.none())
-        .Connecting => ("status-connecting", tint(mut v, kit.sans(11.5, ui.FACE_MEDIUM), t.text_secondary))
-        .Disconnected { .. } => ("status-disconnected", tint(mut v, kit.sans(11.5, ui.FACE_SEMIBOLD), t.status_error))
-    }
     let working = s.desk.is_connected()
+    let key = match s.desk.status { .Connected { .. } => "status-connected", .Connecting => "status-connecting", .Disconnected { .. } => "status-disconnected" }
+    let look = tint(mut v, kit.font_small_medium(), if s.desk.status is .Disconnected { .. } { t.status_error } else { t.text_secondary })
     let size: ui.Sizing = if working { .Fixed { pt: 0.0 } } else { .Hug }
     v.col("daemon-status-chip", ui.Box { w: size, h: size }) { mut v =>
         probe.name(mut v, "daemon-status-chip")
         probe.note(mut v, .Label, s.desk.say(key))
-        if !working { v.text("words", s.desk.say(key), look) }
+        if !working { unbroken(mut v, "words", s.desk.say(key), kit.font_small_medium(), look) }
+    }
+    if working && status_words(s) != "" {
+        unbroken(mut v, "syncing", status_words(s), kit.font_small_medium(), look)
+        probe.name(mut v, "active-ws-badge")
     }
 }
 
-priv fn selected(yes: bool) -> u8 { if yes { ui.SELECTABLE | ui.SELECTED } else { ui.SELECTABLE } }
-
-/// One of a few that exclude each other: the chosen one is raised, with amber letters.
-priv fn segment(mut v: ui.View<Msg>, key: str, label: str, chosen: bool, font: ui.Font, t: kit.Theme, move msg: Msg) {
-    let look = pressable(if chosen { t.bg_surface_raised } else { t.bg_surface }, t.bg_surface_hover, t, ui.Insets.xy(9.0, 0.0))
-    flat_button(mut v, key, label, ui.Box { w: .Hug, h: .Fixed { pt: 26.0 } }, look, font, if chosen { t.accent_amber } else { t.text_secondary }, move msg, selected(chosen))
-}
-
-priv fn mode_toggle(mut v: ui.View<Msg>, s: Shell) {
-    v.row("workspace-mode-toggle", ui.Box { w: .Hug, h: .Hug, align: .Center }) { mut v =>
-        probe.name(mut v, "workspace-mode-toggle")
-        probe.note(mut v, .Label, s.desk.say("layout-mode-switcher-label"))
-        mode_button(mut v, s, "mode-btn-chat-first", .ChatFirst)
-        mode_button(mut v, s, "mode-btn-editor-first", .EditorFirst)
-    }
-}
-
-priv fn mode_button(mut v: ui.View<Msg>, s: Shell, key: str, mode: zonda.layout.WorkspaceMode) {
-    let chosen = s.desk.layout.mode() == mode
-    segment(mut v, key, s.desk.say(mode.label_key()), chosen, kit.sans(12.0, if chosen { ui.FACE_SEMIBOLD } else { ui.FACE_MEDIUM }), s.desk.theme, .SetMode(mode))
-    probe.note(mut v, .Help, s.desk.say(mode.tooltip_key()))
-}
-
-priv fn language_switch(mut v: ui.View<Msg>, s: Shell) {
-    v.row("locale-switcher", ui.Box { w: .Hug, h: .Hug, align: .Center }) { mut v =>
-        probe.name(mut v, "locale-switcher")
-        probe.note(mut v, .Label, s.desk.say("locale-selector-label"))
-        let now = s.desk.i18n.resolved_locale()
-        for tag in s.desk.i18n.available_locales() {
-            segment(mut v, "locale-btn-$tag", std.text.ascii_upper_str(tag), tag == now, kit.mono_tabular(11.0), s.desk.theme, .SetLocale(tag.clone()))
-        }
-    }
-}
-
-/// Amber marks the next thing worth doing; with nothing to export yet, that isn't Export.
+/// The accent marks the next thing worth doing; with nothing to export yet, that isn't Export.
 priv fn export_button(mut v: ui.View<Msg>, s: Shell) {
     let ready = s.desk.mirror is .Some(m) && !m.project.deliverables.is_empty()
     let help = s.desk.say("export-open-tooltip").replace("Mod+E", "Ctrl+E")
     let label = s.desk.say("export-open-button")
-    kit.button(mut v, "btn-open-export-drawer", label, kit.ButtonSpec { kind: if ready { .Primary } else { .Secondary }, aria_label: label.clone(), tooltip: help.clone() }, s.desk.theme, .Toggle(.Export))
+    kit.button(mut v, "btn-open-export-drawer", label, kit.ButtonSpec { kind: if ready { .Primary } else { .Secondary }, size: .Lg, aria_label: label.clone(), tooltip: help.clone() }, s.desk.theme, .Toggle(.Export))
     probe.note(mut v, .Description, help)
 }
 
 // The panes.
 
-priv fn pane(mut v: ui.View<Msg>, s: Shell, slot: zonda.layout.PaneSlot, w: f32) {
-    match slot {
-        .Resources => resources_pane(mut v, s, w)
-        .Chat => chat_pane(mut v, s, w)
-        .Canvas => canvas_pane(mut v, s, w)
-    }
-}
-
-/// A pane's column. Its label says what it holds, for there is no title to see.
+/// A pane's column, floating on the stage. Its label says what it holds, for there is no title to see.
 @inline
-priv fn pane_column(mut v: ui.View<Msg>, slot: zonda.layout.PaneSlot, label: str, w: f32, bg: ui.Color, body: |mut ui.View<Msg>| -> ()) {
-    let back = v.style(ui.Style { bg: .Some(bg), clip_children: true })
+priv fn pane_column(mut v: ui.View<Msg>, slot: zonda.layout.PaneSlot, label: str, w: f32, look: ui.Style, body: |mut ui.View<Msg>| -> ()) {
+    let back = v.style(look)
     v.col(slot.element_key(), ui.Box { w: .Fixed { pt: w }, h: .Fill, style: back }) { mut v =>
         probe.name(mut v, slot.element_key())
         probe.note(mut v, .Label, label)
@@ -284,95 +363,104 @@ fn cursor(s: Shell, w: ui.Scene<Msg>) -> ui.PointerCursor {
     if on_splitter || s.dragging is .Some(_) || zonda_ui.panels.compare.holds_divider(s.panels.compare, w) { .ResizeEW } else { .Default }
 }
 
-priv fn resources_pane(mut v: ui.View<Msg>, s: Shell, w: f32) {
+priv fn missing_media(s: Shell) -> u64 { if s.desk.mirror is .Some(m) { m.missing_media } else { 0u64 } }
+
+priv fn left_pane(mut v: ui.View<Msg>, s: Shell, w: f32) {
     let t = s.desk.theme
-    pane_column(mut v, .Resources, s.desk.say(zonda.layout.PaneSlot.Resources.title_key(s.desk.layout.mode())), w, t.bg_surface) { mut v =>
+    let tab = s.desk.layout.selection.left_tab
+    pane_column(mut v, .Resources, s.desk.say(zonda.layout.PaneSlot.Resources.title_key()), w, kit.pane_style(t)) { mut v =>
+        let items: Vec<kit.TabItem> = []
+        let active: u64 = 0
+        for one in zonda.layout.ALL_LEFT_TABS {
+            if one == tab { active = items.len() }
+            let count = if one == .Media && missing_media(s) > 0 { "!${missing_media(s)}" } else { "" }
+            items.push(kit.TabItem { key: one.element_key(), label: s.desk.say(one.label_key()), tooltip: if count == "" { "" } else { missing_words(s) }, count })
+        }
+        kit.tab_bar(mut v, "left-pane-tabs", items.view_of(), active, w, t, |i| Msg.LeftTab(zonda.layout.ALL_LEFT_TABS[i]))
         v.scroll("pane-resources-scroll", ui.Box { w: .Fill, h: .Fill }) { mut v =>
             probe.name(mut v, "pane-resources-scroll")
-            if s.desk.switcher_open {
-                v.scope("projects", from_projects) { mut v => zonda_ui.panels.projects.view(mut v, s.panels.projects, s.desk) }
-            }
-            v.col("slot-resources-sections", ui.Box { w: .Fill, h: .Hug }) { mut v =>
+            v.col("slot-resources-sections", ui.Box { w: .Fill, h: .Hug, gap: 14.0, style: v.style(ui.Style { pad: ui.Insets { left: 12.0, right: 12.0, top: 2.0, bottom: 14.0 } }) }) { mut v =>
                 probe.name(mut v, "slot-resources-sections")
-                for section in zonda.layout.ALL_RESOURCE_SECTIONS { section_row(mut v, s, section, w) }
+                match tab {
+                    .Project => {
+                        if s.desk.mirror is .Some(m) {
+                            heading(mut v, "heading-outputs", s.desk.say("left-heading-outputs"), m.project.deliverables.len(), t)
+                            left_body(mut v, "resource-slot-deliverables-body") { mut v => v.scope("deliverables", from_projects) { mut v => zonda_ui.panels.projects.view_deliverables(mut v, s.panels.projects, s.desk) } }
+                        }
+                        heading(mut v, "heading-layers", s.desk.say("resource-section-layers"), 0, t)
+                        left_body(mut v, "resource-slot-layers-body") { mut v => v.scope("layers", from_layers) { mut v => zonda_ui.panels.layers.view(mut v, s.panels.layers, s.desk) } }
+                    }
+                    .Media => left_body(mut v, "resource-slot-media-body") { mut v => v.scope("media", from_media) { mut v => zonda_ui.panels.media.view(mut v, s.panels.media, s.desk) } }
+                    .Brand => quiet_words(mut v, "slot-brand", s.desk.say("left-brand-empty"), t)
+                }
             }
         }
     }
 }
 
-priv fn section_row(mut v: ui.View<Msg>, s: Shell, section: zonda.layout.ResourceSection, w: f32) {
-    let t = s.desk.theme
-    let key = section.element_key()
-    let chosen = s.desk.layout.selection.active_resource_section == section
-    let label = s.desk.say(section.label_key())
-    v.row(key, ui.Box { w: .Fill, h: .Fixed { pt: 30.0 }, gap: 6.0, align: .Center, justify: .SpaceBetween, style: v.style(pressable(if chosen { t.bg_surface_raised } else { t.bg_surface }, t.bg_surface_hover, t, ui.Insets.xy(12.0, 0.0))) }) { mut v =>
-        v.on_click(.Section(section))
+priv fn missing_words(s: Shell) -> str {
+    let args = zonda.i18n.Args.new()
+    args.number("count", missing_media(s).cast_signed())
+    s.desk.say_with("media-missing-pill-badge", args)
+}
+
+@inline
+priv fn left_body(mut v: ui.View<Msg>, key: str, body: |mut ui.View<Msg>| -> ()) {
+    v.col(key, ui.Box { w: .Fill, h: .Hug }) { mut v =>
         probe.name(mut v, key)
-        probe.note(mut v, .Role, "button")
-        probe.note(mut v, .Label, label)
-        v.describe(selected(chosen), "")
-        line(mut v, "label", label, kit.sans(12.5, if chosen { ui.FACE_SEMIBOLD } else { ui.FACE_MEDIUM }), if chosen { t.text_primary } else { t.text_secondary }, w - 60.0)
-        if s.desk.mirror is .Some(m) {
-            if section == .Deliverables && !m.project.deliverables.is_empty() {
-                let count = tint(mut v, kit.mono_tabular(10.5), t.text_muted)
-                v.text("count", "${m.project.deliverables.len()}", count)
-            }
-            if section == .Media && m.missing_media > 0 {
-                let args = zonda.i18n.Args.new()
-                args.number("count", m.missing_media.cast_signed())
-                let pill = tint(mut v, kit.mono_tabular(10.0), t.status_error)
-                v.text("missing", s.desk.say_with("media-missing-pill-badge", args), pill)
-                probe.name(mut v, "resource-slot-media-missing-pill")
-            }
-        }
+        body(mut v)
     }
-    if !chosen || section is .Deliverables | .Media && s.desk.mirror is .None { return }
-    v.col("$key-body", ui.Box { w: .Fill, h: .Hug, style: v.style(ui.Style { pad: ui.Insets { left: 12.0, right: 12.0, top: 8.0, bottom: 12.0 } }) }) { mut v =>
-        probe.name(mut v, "$key-body")
-        match section {
-            .Deliverables => v.scope("deliverables", from_projects) { mut v => zonda_ui.panels.projects.view_deliverables(mut v, s.panels.projects, s.desk) }
-            .Layers => v.scope("layers", from_layers) { mut v => zonda_ui.panels.layers.view(mut v, s.panels.layers, s.desk) }
-            .Media => v.scope("media", from_media) { mut v => zonda_ui.panels.media.view(mut v, s.panels.media, s.desk) }
-            .BrandPresets => v.scope("presets", from_presets) { mut v => zonda_ui.panels.presets.view(mut v, s.panels.presets, s.desk) }
-            .Skills => v.scope("skills", from_skills) { mut v => zonda_ui.panels.skills.view(mut v, s.panels.skills, s.desk) }
+}
+
+/// What the part of the pane below holds, and how many when that is known.
+priv fn heading(mut v: ui.View<Msg>, key: str, label: str, count: u64, t: kit.Theme) {
+    v.row(key, ui.Box { w: .Fill, h: .Fixed { pt: 20.0 }, align: .Center, justify: .SpaceBetween }) { mut v =>
+        probe.name(mut v, key)
+        let words = tint(mut v, kit.font_ui_medium(), t.text_primary)
+        v.text("label", label, words)
+        if count > 0 {
+            let small = tint(mut v, kit.font_small(), t.text_muted)
+            v.text("count", "$count", small)
         }
     }
 }
 
-priv fn chat_pane(mut v: ui.View<Msg>, s: Shell, w: f32) {
+/// One quiet line where there is nothing yet.
+priv fn quiet_words(mut v: ui.View<Msg>, key: str, words: str, t: kit.Theme) {
+    let look = tint(mut v, kit.font_small(), t.text_muted)
+    v.text_box(key, words, .Fill, .Hug, look)
+    probe.name(mut v, key)
+}
+
+/// The tabs of the right pane: Transcript only for what runs in time.
+priv fn right_tabs(s: Shell) -> Vec<zonda.layout.ChatPaneTab> {
+    let timed = s.desk.active_composition_id() is .Some(id) && s.desk.is_timed(id)
+    let tabs: Vec<zonda.layout.ChatPaneTab> = []
+    for one in zonda.layout.ALL_CHAT_PANE_TABS { if one != .Transcript || timed { tabs.push(one) } }
+    tabs
+}
+
+priv fn right_pane(mut v: ui.View<Msg>, s: Shell, w: f32) {
     let t = s.desk.theme
     let open = s.desk.mirror is .Some(_)
     let tab = s.desk.layout.selection.active_chat_tab
-    pane_column(mut v, .Chat, s.desk.say(zonda.layout.PaneSlot.Chat.title_key(s.desk.layout.mode())), w, t.bg_canvas) { mut v =>
-        lined_row(mut v, "pane-chat-header", TAB_H, t.bg_canvas, 0.0, t) { mut v =>
-            // The tabs keep their width; the deliverable's name beside them gives way.
-            let tabs: f32 = 0.0
-            for one in zonda.layout.ALL_CHAT_PANE_TABS { tabs += tab_width(mut v, s, one) }
-            v.row("chat-pane-tabs", ui.Box { w: .Hug, h: .Fill, min_w: tabs, align: .Center }) { mut v =>
-                probe.name(mut v, "chat-pane-tabs")
-                for one in zonda.layout.ALL_CHAT_PANE_TABS { tab_button(mut v, s, one) }
-            }
-            v.row("pane-chat-header-top", ui.Box { w: .Hug, h: .Hug, gap: 10.0, align: .Center, style: v.style(ui.Style { pad: ui.Insets.xy(12.0, 0.0) }) }) { mut v =>
-                probe.name(mut v, "pane-chat-header-top")
-                let room = w - tabs - 24.0
-                if open && !s.desk.ws_live {
-                    let font = kit.sans(11.0, ui.FACE_MEDIUM)
-                    let words = s.desk.say("stage-ws-syncing")
-                    let look = tint(mut v, font, t.text_muted)
-                    unbroken(mut v, "syncing", words, font, look)
-                    probe.name(mut v, "active-ws-badge")
-                    room -= std.f32.ceil(v.measure_text(words, font)) + 10.0
-                }
-                if w >= BADGE_BESIDE_TABS_W { deliverable_badge(mut v, s.desk, "chat-active-deliverable-badge", room) }
-            }
+    pane_column(mut v, .Chat, s.desk.say(zonda.layout.PaneSlot.Chat.title_key()), w, kit.pane_style(t)) { mut v =>
+        let tabs = right_tabs(s)
+        let items: Vec<kit.TabItem> = []
+        // None is chosen while the transcript of something still shows.
+        let active = tabs.len()
+        for one in tabs {
+            if one == tab { active = items.len() }
+            // An agent waits for an answer in a tab that isn't open.
+            let calls = one == .Chat && tab != .Chat && zonda_ui.panels.chat.waits_for_answer(s.panels.chat)
+            items.push(kit.TabItem { key: one.element_key(), label: s.desk.say(one.label_key()), count: if calls { "!" } else { "" } })
         }
-        if w < BADGE_BESIDE_TABS_W && s.desk.deliverable_id() is .Some(_) {
-            lined_row(mut v, "pane-chat-header-deliverable", 28.0, t.bg_canvas, 12.0, t) { mut v => deliverable_badge(mut v, s.desk, "chat-active-deliverable-badge", w - 24.0) }
-        }
+        kit.tab_bar(mut v, "chat-pane-tabs", items.view_of(), active, w, t, |i| Msg.Tab(tabs[i]))
         if open { v.scope("banner", from_chat) { mut v => zonda_ui.panels.chat.view_banner(mut v, s.panels.chat, s.desk) } }
-        v.scroll("slot-chat-content", ui.Box { w: .Fill, h: .Fill, gap: 14.0, style: v.style(ui.Style { pad: ui.Insets.xy(16.0, 14.0) }) }) { mut v =>
+        v.scroll("slot-chat-content", ui.Box { w: .Fill, h: .Fill, gap: 14.0, style: v.style(ui.Style { pad: ui.Insets { left: 16.0, right: 16.0, top: 4.0, bottom: 14.0 } }) }) { mut v =>
             probe.name(mut v, "slot-chat-content")
             if s.desk.notice is .Some(n) { notice(mut v, s, n.text) }
+            if tab == .Inspector && !is_picked(s) { v.scope("presets", from_presets) { mut v => zonda_ui.panels.presets.view(mut v, s.panels.presets, s.desk) } }
             if !open {
                 // Without a project this is the only place left to reach text that was not saved.
                 v.scope("drafts", from_copy_docs) { mut v => zonda_ui.panels.copy_docs.view_drafts(mut v, s.panels.copy_docs, s.desk) }
@@ -390,45 +478,29 @@ priv fn chat_pane(mut v: ui.View<Msg>, s: Shell, w: f32) {
     }
 }
 
-priv fn tab_font(s: Shell, tab: zonda.layout.ChatPaneTab) -> ui.Font {
-    kit.sans(12.0, if s.desk.layout.selection.active_chat_tab == tab || calls(s, tab) { ui.FACE_SEMIBOLD } else { ui.FACE_MEDIUM })
+priv fn is_picked(s: Shell) -> bool { s.picked() is .Some(_) }
+
+/// How wide the skills are over the message box.
+pub fn skills_popover_width<Msg>(mut v: ui.View<Msg>, desk: Desk) -> f32 { std.num.min(pane_widths(mut v, desk).right - 16.0, SKILLS_MAX_W) }
+
+priv fn skills_popover(mut v: ui.View<Msg>, s: Shell) {
+    let w = skills_popover_width(mut v, s.desk)
+    let right = pane_widths(mut v, s.desk).right
+    // Opened by a command there is no button to hang from: then it stands over the message box.
+    let anchor = ui.Rect.new(v.width() - zonda.layout.EDGE_WIDTH - right, v.height() - 80.0, right, 28.0)
+    // Across the pane, just above the button.
+    if s.panels.chat.skills_anchor() is .Some(on) { anchor = ui.Rect.new(v.width() - zonda.layout.EDGE_WIDTH - right, on.y, right, on.h) }
+    let spec = kit.PopoverSpec { width: w, max_height: 440.0, side: .Top, align: .Center, anchor: .Some(anchor), est_height: 420.0 }
+    let close = from_chat(.CloseComposerOverlays)
+    kit.popover(mut v, "skills-popover", true, spec, s.desk.theme, move close, |mut v| skills(mut v, s))
 }
 
-priv fn tab_width(mut v: ui.View<Msg>, s: Shell, tab: zonda.layout.ChatPaneTab) -> f32 {
-    std.f32.ceil(v.measure_text(s.desk.say(tab.label_key()), tab_font(s, tab))) + 24.0
+priv fn skills(mut v: ui.View<Msg>, s: Shell) {
+    v.scope("skills", from_skills) { mut v => zonda_ui.panels.skills.view(mut v, s.panels.skills, s.desk) }
 }
 
-/// An agent waits for an answer in a tab that isn't open.
-priv fn calls(s: Shell, tab: zonda.layout.ChatPaneTab) -> bool {
-    tab == .Chat && s.desk.layout.selection.active_chat_tab != .Chat && zonda_ui.panels.chat.waits_for_answer(s.panels.chat)
-}
-
-/// Each tab draws its own part of the line below, for its fill covers the header's.
-priv fn tab_button(mut v: ui.View<Msg>, s: Shell, tab: zonda.layout.ChatPaneTab) {
-    let t = s.desk.theme
-    let chosen = s.desk.layout.selection.active_chat_tab == tab
-    let label = s.desk.say(tab.label_key())
-    let font = tab_font(s, tab)
-    let least = tab_width(mut v, s, tab)
-    v.stack(tab.element_key(), ui.Box { w: .Hug, h: .Fixed { pt: TAB_H }, min_w: least, style: v.style(pressable(t.bg_canvas, t.bg_surface_raised, t, ui.Insets.all(0.0))) }) { mut v =>
-        v.on_click(.Tab(tab))
-        probe.name(mut v, tab.element_key())
-        probe.note(mut v, .Role, "button")
-        probe.note(mut v, .Label, label)
-        v.describe(selected(chosen), "")
-        v.col("edge", ui.Box { w: .Fill, h: .Fill, justify: .End }) { mut v =>
-            let edge = v.style(ui.Style { bg: .Some(if chosen { t.accent_amber } else { t.border_subtle }) })
-            v.rect("line", ui.Box { w: .Fill, h: .Fixed { pt: if chosen { 2.0 } else { 1.0 } }, style: edge })
-        }
-        v.row("in", ui.Box { w: .Hug, h: .Fill, align: .Center, style: v.style(ui.Style { pad: ui.Insets.xy(12.0, 0.0) }) }) { mut v =>
-            let words = tint(mut v, font, if chosen { t.text_primary } else if calls(s, tab) { t.accent_amber } else { t.text_secondary })
-            unbroken(mut v, "label", label, font, words)
-        }
-    }
-}
-
-priv fn badge_name_font() -> ui.Font { kit.sans(12.0, ui.FACE_SEMIBOLD) }
-priv fn badge_kind_font() -> ui.Font { kit.sans(11.0, ui.FACE_MEDIUM) }
+priv fn badge_name_font() -> ui.Font { kit.sans(13.0, ui.FACE_SEMIBOLD) }
+priv fn badge_kind_font() -> ui.Font { kit.sans(12.0, ui.FACE_MEDIUM) }
 
 /// Divides `room` between the deliverable's badge and the composition's name beside it, `gap` apart.
 /// The name only says more, so it gets what the badge leaves: 0 when that is too little to read.
@@ -469,7 +541,7 @@ priv fn badge_of<Msg>(mut v: ui.View<Msg>, m: Mirror, desk: Desk, key: str, room
         let kind_w = std.f32.ceil(v.measure_text(kind, badge_kind_font()))
         let name_room = std.num.max(all - kind_w, std.num.min(std.f32.ceil(v.measure_text(one.name, badge_name_font())), all / 2.0))
         line(mut v, "name", one.name, badge_name_font(), t.text_primary, name_room)
-        line(mut v, "kind", kind, badge_kind_font(), if timed { t.accent_rose } else { t.status_ok }, std.num.max(all - name_room, 0.0))
+        line(mut v, "kind", kind, badge_kind_font(), t.text_muted, std.num.max(all - name_room, 0.0))
     }
 }
 
@@ -478,10 +550,10 @@ priv fn notice(mut v: ui.View<Msg>, s: Shell, text: str) {
     let back = v.style(ui.Style { bg: .Some(t.status_error_soft), pad: ui.Insets { left: 12.0 } })
     v.row("shell-error-banner", ui.Box { w: .Fill, h: .Hug, gap: 8.0, align: .Center, style: back }) { mut v =>
         probe.name(mut v, "shell-error-banner")
-        let words = v.style(ui.Style { font: kit.sans(12.0, ui.FACE_MEDIUM), color: .Some(t.text_primary), pad: ui.Insets.xy(0.0, 8.0) })
+        let words = v.style(ui.Style { font: kit.sans(13.0, ui.FACE_MEDIUM), color: .Some(t.text_primary), pad: ui.Insets.xy(0.0, 8.0) })
         v.text_box("text", text, .Fill, .Hug, words)
-        let look = pressable(t.status_error_soft, t.status_error, t, ui.Insets.xy(10.0, 0.0))
-        flat_button(mut v, "shell-error-banner-dismiss", s.desk.say("error-banner-dismiss"), ui.Box { w: .Hug, h: .Fixed { pt: 28.0 } }, look, kit.sans(11.5, ui.FACE_MEDIUM), t.text_secondary, Msg.DismissNotice)
+        let look = pressable(t.status_error_soft, t.bg_surface_hover, t, ui.Insets.xy(10.0, 0.0))
+        flat_button(mut v, "shell-error-banner-dismiss", s.desk.say("error-banner-dismiss"), ui.Box { w: .Hug, h: .Fixed { pt: 28.0 } }, look, kit.sans(12.0, ui.FACE_MEDIUM), t.text_secondary, Msg.DismissNotice)
     }
 }
 
@@ -491,19 +563,22 @@ priv fn nothing_open(mut v: ui.View<Msg>, s: Shell) {
         probe.name(mut v, "stage-empty-card")
         let title = tint(mut v, kit.sans(15.0, ui.FACE_SEMIBOLD), t.text_primary)
         v.text_box("title", s.desk.say("stage-empty-title"), .Fill, .Hug, title)
-        let more = tint(mut v, kit.sans(12.5, ui.FACE_REGULAR), t.text_secondary)
+        let more = tint(mut v, kit.sans(13.0, ui.FACE_REGULAR), t.text_secondary)
         v.text_box("subtitle", s.desk.say("stage-empty-subtitle"), .Fill, .Hug, more)
+        v.spacer("sp", .Fixed { pt: 1.0 }, .Fixed { pt: 6.0 })
+        kit.button(mut v, "btn-start-project", s.desk.say("stage-empty-button"), kit.ButtonSpec { kind: .Primary, size: .Lg }, t, Msg.Bar(.Projects))
     }
 }
 
-/// The composition that is open, or two lines that say there is none. During a preview all of the pane
-/// shows the project of the preview.
+/// The composition that is open, on the stage, and its pages or its timeline in a pane below. Without
+/// one, two lines that say so. During a preview all of it shows the project of the preview.
 priv fn canvas_pane(mut v: ui.View<Msg>, s: Shell, w: f32) {
-    let t = s.desk.theme
     let shown = s.desk.shown_composition_id()
     let timed = s.desk.shows_film()
-    let title = if shown is .None { zonda.layout.PaneSlot.Canvas.title_key(s.desk.layout.mode()) } else if timed { "pane-canvas-video-title" } else { "pane-canvas-static-title" }
-    pane_column(mut v, .Canvas, s.desk.say(title), w, t.bg_canvas) { mut v =>
+    let title = if shown is .None { zonda.layout.PaneSlot.Canvas.title_key() } else if timed { "pane-canvas-video-title" } else { "pane-canvas-static-title" }
+    let place = stage_place(s.desk, v.height(), if timed { TRANSPORT_H } else { zonda_ui.panels.canvas.SLIDE_STRIP_H })
+    pane_column(mut v, .Canvas, s.desk.say(title), w, ui.Style { clip_children: true }) { mut v =>
+        if place.top > TOP_BAR_H { v.spacer("below-menu", .Fill, .Fixed { pt: place.top - TOP_BAR_H }) }
         if shown is .None { nothing_to_draw(mut v, s); return }
         v.stack("stage", ui.Box { w: .Fill, h: .Fill }) { mut v =>
             v.col("slot-canvas-viewport", ui.Box { w: .Fill, h: .Fill, min_h: 160.0 }) { mut v =>
@@ -512,6 +587,8 @@ priv fn canvas_pane(mut v: ui.View<Msg>, s: Shell, w: f32) {
                 if timed { v.scope("hud", from_player) { mut v => zonda_ui.panels.player.view_hud(mut v, s.panels.player, s.desk, !chat_popover(s)) } }
             }
         }
+        if !place.below { return }
+        v.spacer("gap", .Fill, .Fixed { pt: zonda.layout.SPLITTER_WIDTH })
         if timed { transport(mut v, s) } else { v.scope("strip", from_canvas) { mut v => zonda_ui.panels.canvas.view_strip(mut v, s.panels.canvas, s.desk) } }
     }
 }
@@ -519,14 +596,13 @@ priv fn canvas_pane(mut v: ui.View<Msg>, s: Shell, w: f32) {
 /// What the player and the timeline share below the canvas.
 priv fn transport(mut v: ui.View<Msg>, s: Shell) {
     let t = s.desk.theme
-    v.stack("slot-video-transport", ui.Box { w: .Fill, h: .Fixed { pt: TRANSPORT_H }, style: v.style(ui.Style { bg: .Some(t.bg_surface) }) }) { mut v =>
+    v.stack("slot-video-transport", ui.Box { w: .Fill, h: .Fixed { pt: TRANSPORT_H }, style: v.style(kit.pane_style(t)) }) { mut v =>
         probe.name(mut v, "slot-video-transport")
         probe.note(mut v, .Label, s.desk.say("video-transport-heading"))
         v.col("in", ui.Box { w: .Fill, h: .Fill, gap: 6.0, style: v.style(ui.Style { pad: ui.Insets.xy(14.0, 8.0) }) }) { mut v =>
             v.scope("player", from_player) { mut v => zonda_ui.panels.player.view(mut v, s.panels.player, s.desk) }
             v.scope("timeline", from_timeline) { mut v => zonda_ui.panels.timeline.view(mut v, s.panels.timeline, s.desk) }
         }
-        hairline(mut v, "line", t)
     }
 }
 
@@ -537,7 +613,7 @@ priv fn nothing_to_draw(mut v: ui.View<Msg>, s: Shell) {
         let title = tint(mut v, kit.sans(13.0, ui.FACE_SEMIBOLD), t.text_secondary)
         v.text("title", s.desk.say("pane-viewport-ready-title"), title)
         v.col("more", ui.Box { w: .Hug, h: .Hug, max_w: 280.0 }) { mut v =>
-            let more = tint(mut v, kit.sans(12.0, ui.FACE_REGULAR), t.text_muted)
+            let more = tint(mut v, kit.sans(13.0, ui.FACE_REGULAR), t.text_muted)
             v.text("subtitle", s.desk.say("pane-viewport-ready-subtitle"), more)
         }
     }

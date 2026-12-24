@@ -12,6 +12,38 @@ pub struct State {
     has_image_gen_tools: bool = false
     /// Extra palette items contributed by sibling panels, keyed by source id.
     extra_sources: Vec<(str, Vec<PaletteItem>)> = []
+    /// The scope that the bar is about to open in.
+    next_scope: Option<Scope> = .None
+    /// How far a trackpad went since the last whole row.
+    wheel: f32 = 0.0
+    /// The row that was last told to be pointed at.
+    pointed: str = ""
+    /// The name of what is picked, from when the rows were made.
+    picked: Option<str> = .None
+}
+
+/// The scope that shows, while the menu is open.
+pub fn State.scope(s: State) -> Option<Scope> { if s.palette.is_open() { s.palette.scope() } else { .None } }
+
+/// Shows only this kind of thing: now if the menu is open, else as soon as it opens.
+fn State.enter(mut s: State, scope: Scope, desk: zonda_ui.Desk) {
+    if s.palette.is_open() { s.picked = pick_name(desk); s.palette.open(build_items(s, desk), .Some(scope), trailing_items(desk, "")) } else { s.next_scope = .Some(scope) }
+}
+
+/// Makes the rows again from what is so now. What was typed and the chosen row stay.
+fn State.refresh(mut s: State, desk: zonda_ui.Desk) {
+    if s.palette.is_open() { s.picked = pick_name(desk); s.palette.set_items(build_items(s, desk), trailing_items(desk, s.palette.query())) }
+}
+
+/// Asks for what pointing at the chosen row does, once each time another row is chosen. This is the one
+/// place where that happens: what it began ends here too.
+fn State.tell_pointed(mut s: State, mut out: zonda_ui.Out) {
+    let now = s.palette.selected_item()
+    let id = if now is .Some(it) && it.enabled && it.point is .Some(_) { it.id.clone() } else { "" }
+    if id == s.pointed { return }
+    let had = s.pointed != ""
+    s.pointed = id
+    if now is .Some(it) && it.enabled && it.point is .Some(ask) { out.ask(ask.clone()) } else if had { out.ask(.EndPreview) }
 }
 
 /// Panel messages, including clean extension hooks (`SetExtraItems`, `ClearExtraItems`,
@@ -21,8 +53,16 @@ pub enum Msg {
     QueryChanged(str)
     MoveUp
     MoveDown
+    /// The wheel goes through the rows: one for a notch, or one for its height on a trackpad.
+    Wheel { dy: f32, precise: bool }
     ConfirmSelected
     ClickItem(u64)
+    /// The pointer is over this row, or the keyboard on it.
+    Point(u64)
+    /// Takes the token before the text away: out of the scope, or nothing picked any more.
+    LeaveToken
+    /// Clears what was typed, and with nothing typed closes the bar.
+    Escape
     Close
     Nothing
     /// Extension hook: replace extra palette entries contributed under `source`.
@@ -60,7 +100,8 @@ pub fn State.set_has_image_gen_tools(mut s: State, has_tools: bool) {
 }
 
 /// Builds the full localized Command Palette item list from `desk`, fetched registry/snapshots,
-/// and all registered sibling-panel extra items.
+/// and all registered sibling-panel extra items: every row but those that say what was typed
+/// (`trailing_items`).
 pub fn build_items(s: State, desk: zonda_ui.Desk) -> Vec<PaletteItem> {
     let raw_commands = if s.fetched_commands_json != "" {
         s.fetched_commands_json.clone()
@@ -74,7 +115,8 @@ pub fn build_items(s: State, desk: zonda_ui.Desk) -> Vec<PaletteItem> {
         for item in group { extras.push(item.clone()) }
     }
 
-    build_palette_items_for_workspace(
+    let items = leading_items(desk, s.picked)
+    let commands = build_palette_items_for_workspace(
         desk.i18n,
         registry,
         desk.recent.view_of(),
@@ -83,7 +125,23 @@ pub fn build_items(s: State, desk: zonda_ui.Desk) -> Vec<PaletteItem> {
         s.has_image_gen_tools,
         extras.view_of(),
     )
+    name_recent(mut commands, desk)
+    let nothing_shown = desk.mirror is .None || desk.active_composition_id() is .None
+    for it in move commands {
+        // `go.new_project` makes one too, and lets the person name it.
+        if it.id == "project.create" { continue }
+        if it.id == PALETTE_CMD_TOGGLE_SAFE_ZONES_ID && nothing_shown { continue }
+        // These two work on the picked layer, so they stand with the others that do.
+        if it.id == PALETTE_CMD_REMOVE_BACKGROUND_ID || it.id == PALETTE_CMD_INPAINT_MASK_OVERLAY_ID {
+            if s.picked is .Some(name) && !is_clip_picked(desk) { it.category = name.clone(); it.on_pick = true }
+        }
+        items.push(move it)
+    }
+    for it in place_items(desk) { items.push(it.clone()) }
+    items
 }
+
+priv fn is_clip_picked(desk: zonda_ui.Desk) -> bool { picked_clip(desk) is .Some(_) }
 
 /// Builds the validated `/v1/commands` query route with optional `project` and `config_dir` parameters.
 /// Refuses path-traversal segments (`..`) before constructing the request URL.
@@ -119,7 +177,11 @@ priv fn request_commands(desk: zonda_ui.Desk, mut out: zonda_ui.Out) {
 /// Called by `Shell` when the Command Palette overlay opens: resets query/selection, focuses the
 /// search input, and triggers non-blocking `/v1/commands` (and snapshots) refresh from `zondad`.
 pub fn on_open(mut s: State, desk: zonda_ui.Desk, mut out: zonda_ui.Out, mut cmds: ui.Cmds<zonda_ui.Msg>) {
-    s.palette.open(build_items(s, desk))
+    let scope = std.mem.replace(mut s.next_scope, .None)
+    s.picked = pick_name(desk)
+    s.palette.open(build_items(s, desk), scope, trailing_items(desk, ""))
+    s.pointed = ""
+    s.tell_pointed(mut out)
     cmds.focus(input_id())
     if desk.is_connected() {
         request_commands(desk, mut out)
@@ -131,19 +193,28 @@ pub fn on_open(mut s: State, desk: zonda_ui.Desk, mut out: zonda_ui.Out, mut cmd
 }
 
 /// Called by `Shell` when the Command Palette overlay closes.
-pub fn on_close(mut s: State, mut cmds: ui.Cmds<zonda_ui.Msg>) {
+pub fn on_close(mut s: State, mut out: zonda_ui.Out, mut cmds: ui.Cmds<zonda_ui.Msg>) {
     s.palette.close()
+    s.tell_pointed(mut out)
+    s.next_scope = .None
     cmds.focus(ui.Id.none())
 }
 
 pub fn on(mut s: State, msg: Msg, desk: zonda_ui.Desk, mut out: zonda_ui.Out, mut cmds: ui.Cmds<zonda_ui.Msg>) {
     match msg {
         .QueryChanged(text) => {
-            if !s.palette.is_open() { s.palette.open(build_items(s, desk)) }
-            s.palette.set_query(text)
+            // The rows were made when the bar opened; only what says the typed text is new.
+            if !s.palette.is_open() { s.picked = pick_name(desk); s.palette.open(build_items(s, desk)) }
+            s.palette.set_query_typed(text, trailing_items(desk, text))
         }
-        .MoveUp => s.palette.move_up()
-        .MoveDown => s.palette.move_down()
+        // The keys go back to the field, in case Tab had taken them to a row.
+        .MoveUp => { s.palette.move_up(); cmds.focus(input_id()) }
+        .MoveDown => { s.palette.move_down(); cmds.focus(input_id()) }
+        .Wheel { dy, precise } => {
+            s.wheel += if precise { dy } else if dy > 0.0 { ROW_H } else if dy < 0.0 { -ROW_H } else { 0.0 }
+            while s.wheel >= ROW_H { s.wheel -= ROW_H; s.palette.step(true) }
+            while s.wheel <= -ROW_H { s.wheel += ROW_H; s.palette.step(false) }
+        }
         .ConfirmSelected => {
             if s.palette.confirm_selected() is .Some(action) {
                 out.ask(.Close)
@@ -156,6 +227,18 @@ pub fn on(mut s: State, msg: Msg, desk: zonda_ui.Desk, mut out: zonda_ui.Out, mu
                 execute_action(move action, desk, mut out, mut cmds)
             }
         }
+        .Point(idx) => s.palette.point(idx)
+        .LeaveToken => {
+            if s.palette.scope() is .Some(_) { s.palette.leave_scope() }
+            else if s.picked is .Some(_) { out.ask(.LetGo) }
+            cmds.focus(input_id())
+        }
+        .Escape => {
+            if s.palette.query() == "" { s.palette.close(); out.ask(.Close) } else {
+                s.palette.set_query_typed("", trailing_items(desk, ""))
+                cmds.focus(input_id())
+            }
+        }
         .Close => {
             s.palette.close()
             out.ask(.Close)
@@ -163,25 +246,29 @@ pub fn on(mut s: State, msg: Msg, desk: zonda_ui.Desk, mut out: zonda_ui.Out, mu
         .Nothing => {}
         .SetExtraItems { source, items } => {
             s.set_extra_items(source, items.clone())
-            if s.palette.is_open() { s.palette.set_items(build_items(s, desk)) }
+            s.refresh(desk)
         }
         .ClearExtraItems { source } => {
             s.clear_extra_items(source)
-            if s.palette.is_open() { s.palette.set_items(build_items(s, desk)) }
+            s.refresh(desk)
         }
         .SetImageGenTools(has_tools) => {
             s.set_has_image_gen_tools(has_tools)
-            if s.palette.is_open() { s.palette.set_items(build_items(s, desk)) }
+            s.refresh(desk)
         }
     }
+    s.tell_pointed(mut out)
 }
 
 pub fn hear(mut s: State, event: zonda_ui.Event, desk: zonda_ui.Desk, mut out: zonda_ui.Out) {
     match event {
+        .Picked { tag: "folder", paths } => if !paths.is_empty() { out.ask(.OpenProject { path: paths[0].clone() }) }
+        // The dialog could not be shown. A project that didn't open is the frame's to report.
+        .Answer { tag: "folder", result: .Err(reason) } => out.ask(.Say(desk.say_about("switcher-open-failed", "reason", reason)))
         .Answer { tag: "palette-commands", result: .Ok(body) } => {
             if parse_command_registry(body) is .Some(reg) && reg.active_project == desk.project_dir() {
                 s.fetched_commands_json = body.clone()
-                if s.palette.is_open() { s.palette.set_items(build_items(s, desk)) }
+                s.refresh(desk)
             }
         }
         .Answer { tag: "palette-commands", result: .Err(reason) } => {
@@ -190,7 +277,7 @@ pub fn hear(mut s: State, event: zonda_ui.Event, desk: zonda_ui.Desk, mut out: z
         .Answer { tag: "palette-snapshots", result: .Ok(body) } => {
             if parse_snapshot_list(body) is .Some(resp) && desk.is_open(resp.project_dir) {
                 s.snapshots = move resp.snapshots
-                if s.palette.is_open() { s.palette.set_items(build_items(s, desk)) }
+                s.refresh(desk)
             }
         }
         .Answer { tag: "palette-reload-plugins", result: .Ok(_) } => {
@@ -222,14 +309,14 @@ pub fn hear(mut s: State, event: zonda_ui.Event, desk: zonda_ui.Desk, mut out: z
         .ProjectChanged | .Disconnected => {
             s.fetched_commands_json = ""
             s.snapshots.clear()
-            if s.palette.is_open() { s.palette.set_items(build_items(s, desk)) }
+            s.refresh(desk)
         }
         .Synced { .. } | .Connected | .EventsMissed => {
             s.fetched_commands_json = ""
-            if s.palette.is_open() { s.palette.set_items(build_items(s, desk)) }
+            s.refresh(desk)
         }
         .LocaleChanged => {
-            if s.palette.is_open() { s.palette.set_items(build_items(s, desk)) }
+            s.refresh(desk)
         }
         _ => {}
     }
@@ -275,7 +362,7 @@ priv fn execute_action(move action: PaletteAction, desk: zonda_ui.Desk, mut out:
                 out.call("palette-reload-plugins", "/v1/plugins/reload", .Some(body))
             }
         }
-        .ToggleSafeZones => {}
+        .ToggleSafeZones => cmds.send(zonda_ui.from_canvas(.ToggleSafeZones))
         .InsertShape { preset } => cmds.send(zonda_ui.from_layers(.InsertShape(preset)))
         .OpenProviders => out.ask(.Show(.Providers))
         .OpenImageGen => out.ask(.Show(.ImageGen))
@@ -298,5 +385,19 @@ priv fn execute_action(move action: PaletteAction, desk: zonda_ui.Desk, mut out:
         .PanelShowSection { section } => out.ask(.ShowSection(section))
         .ToggleDevMode => out.ask(.ToggleDevMode)
         .MarkBugInTrace => out.ask(.MarkBugInTrace)
+        .OpenScope { scope } => out.ask(.OpenBar(scope))
+        .PickProjectFolder => out.ask(.PickFolder { tag: "folder", title: desk.say("switcher-open-folder") })
+        .AskAgent { text } => { out.ask(.ShowTab(.Chat)); cmds.send(zonda_ui.from_chat(.AskFor(text))) }
+        .WriteAgain { text } => { out.ask(.ShowTab(.Chat)); cmds.send(zonda_ui.from_chat(.WriteDraft(text))) }
+        .OpenThread { thread_id } => { out.ask(.ShowTab(.Chat)); cmds.send(zonda_ui.from_chat(.SelectThread(thread_id))) }
+        .SwitchLook { look } => out.ask(.SetLook(look))
+        .ToggleLeftPane { open } => cmds.send(zonda_ui.Msg.LeftPane { open, window_w: desk.layout.viewport_width() })
+        .ToggleLayerVisibility => if picked_layer(desk) is .Some(one) { cmds.send(zonda_ui.from_layers(.ToggleVisibility(one.target))) }
+        .ToggleLayerLock => if picked_layer(desk) is .Some(one) { cmds.send(zonda_ui.from_layers(.ToggleLock(one.target))) }
+        .MoveLayer { direction } => if picked_layer(desk) is .Some(one) { cmds.send(zonda_ui.from_layers(.Reorder { target: one.target, direction })) }
+        .SplitClip => cmds.send(zonda_ui.from_timeline(.Split))
+        .TrimClip { start } => cmds.send(zonda_ui.from_timeline(if start { .TrimIn } else { .TrimOut }))
+        .MoveClip { by } => cmds.send(zonda_ui.from_timeline(.Move(by)))
+        .RippleDeleteClip => cmds.send(zonda_ui.from_timeline(.RippleDelete))
     }
 }

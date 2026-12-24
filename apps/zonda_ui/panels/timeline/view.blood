@@ -25,11 +25,7 @@ pub fn timeline_lane_accent(t: kit.Theme, kind: TimelineLaneKind) -> (ui.Color, 
 }
 
 priv fn canvas_pane_width(mut v: ui.View<Msg>, desk: zonda_ui.Desk) -> f32 {
-    let widths = zonda_ui.pane_widths(mut v, desk)
-    let order = desk.layout.pane_order()
-    if order[0] == .Canvas { widths.left }
-    else if order[1] == .Canvas { widths.center }
-    else { widths.right }
+    zonda_ui.pane_widths(mut v, desk).center
 }
 
 /// Renders the timeline edit actions bar, playhead scrub ruler, and multi-track lanes.
@@ -40,10 +36,6 @@ pub fn view(mut v: ui.View<Msg>, s: State, desk: zonda_ui.Desk) {
     let .Some(comp_id) = desk.shown_composition_id() else { return }
     let .Some(snapshot) = build_timeline_snapshot(m.project, comp_id) else { return }
 
-    if s.clip_drag is .Some(_) {
-        v.key(.Escape, ui.Mods {}, Msg.CancelClipDrag)
-    }
-
     let t = desk.theme
     let pane_w = canvas_pane_width(mut v, desk)
     let rail_w = std.num.max(pane_w - DOCK_PAD_X - TIMELINE_LABEL_W - TIMELINE_LANE_GAP, 120.0)
@@ -51,12 +43,7 @@ pub fn view(mut v: ui.View<Msg>, s: State, desk: zonda_ui.Desk) {
     let line = playhead_boxes(ticks_to_normalized(playhead, snapshot.duration), ui.Size { w: rail_w, h: RULER_H }, ui.Size { w: rail_w, h: TIMELINE_LANE_H }, t)
     let active_sel = resolve_selected_clip(m.project, comp_id, s.selected_clip)
     // What can be pressed works on the open project.
-    let (has_selection, avail) = if desk.mirror is .Some(own) && desk.active_composition_id() is .Some(own_id) {
-        let own_sel = resolve_selected_clip(own.project, own_id, s.selected_clip)
-        (own_sel.is_some(), compute_edit_availability(own.project, own_id, own_sel, desk.playhead))
-    } else { (false, TimelineEditAvailability {}) }
-
-    view_edit_actions_row(mut v, s, desk, pane_w, has_selection, avail, t)
+    view_edit_actions_row(mut v, s, desk, pane_w, clip_edits(desk, s.selected_clip), t)
     view_ruler_row(mut v, desk, playhead, line, t)
     view_tracks_container(mut v, s, desk, snapshot, active_sel, rail_w, line, t)
 }
@@ -66,7 +53,6 @@ priv fn view_edit_actions_row(
     s: State,
     desk: zonda_ui.Desk,
     pane_w: f32,
-    has_selection: bool,
     avail: TimelineEditAvailability,
     t: kit.Theme,
 ) {
@@ -81,7 +67,7 @@ priv fn view_edit_actions_row(
             "btn-timeline-split",
             desk.say("timeline-action-split"),
             desk.say("timeline-action-split-tooltip"),
-            avail.can_split || has_selection,
+            avail.can_split,
             false,
             approx_btn_w,
             t,
@@ -164,27 +150,25 @@ priv fn edit_action_btn(
     key: str,
     label: str,
     tip: str,
-    highlighted: bool,
+    enabled: bool,
     danger: bool,
     approx_w: f32,
     t: kit.Theme,
     move msg: Msg,
 ) {
-    let fill_col = if highlighted { t.bg_surface_raised } else { t.bg_surface }
-    let text_col = if danger && highlighted {
-        t.status_error
-    } else if highlighted {
-        t.text_primary
-    } else {
-        t.text_muted
-    }
-    let look = zonda_ui.pressable(fill_col, t.bg_surface_hover, t, ui.Insets.xy(2.0, 0.0))
-    let font = kit.sans(10.0, ui.FACE_SEMIBOLD)
+    let text_col = if !enabled { t.text_disabled } else if danger { t.status_error } else { t.text_primary }
+    let look = if enabled { zonda_ui.pressable(t.bg_surface_raised, t.bg_surface_hover, t, ui.Insets.xy(2.0, 0.0)) } else { ui.Style { bg: .Some(t.bg_surface), radius: kit.RADIUS_CONTROL, pad: ui.Insets.xy(2.0, 0.0) } }
+    let font = kit.sans(11.0, ui.FACE_SEMIBOLD)
     // The Spanish names of the two Trim buttons differ only in their last word, so they need every point.
     let room = std.num.max(approx_w - 4.0, 12.0)
     let shown = zonda_ui.cut(mut v, label, font, room)
     v.row(key, ui.Box { w: .Fill, h: .Fixed { pt: EDIT_BAR_H }, min_w: 0.0, align: .Center, justify: .Center, style: v.style(look) }) { mut v =>
-        v.on_click(move msg)
+        if enabled {
+            v.on_click(move msg)
+        } else {
+            let _ = move msg
+            v.describe(ui.DISABLED, "")
+        }
         probe.name(mut v, key)
         probe.note(mut v, .Role, "button")
         probe.note(mut v, .Label, label)
@@ -207,7 +191,7 @@ priv fn view_ruler_row(
 
     v.row("timeline-ruler-row", ui.Box { w: .Fill, h: .Fixed { pt: RULER_H }, gap: TIMELINE_LANE_GAP, align: .Center }) { mut v =>
         probe.name(mut v, "timeline-ruler-row")
-        let tc_font = kit.mono_tabular(9.0)
+        let tc_font = kit.numbers(11.0)
         let tc_st = v.style(ui.Style { font: tc_font, color: .Some(t.text_muted) })
         v.row("ruler-tc-wrap", ui.Box { w: .Fixed { pt: TIMELINE_LABEL_W }, h: .Fixed { pt: RULER_H }, align: .Center, style: v.style(ui.Style { clip_children: true }) }) { mut v =>
             zonda_ui.unbroken(mut v, "tc", playhead_tc, tc_font, tc_st)
@@ -234,9 +218,9 @@ priv fn view_ruler_row(
 pub fn playhead_boxes(progress: f32, ruler: ui.Size, lane: ui.Size, t: kit.Theme) -> [ui.LiveBox; 3] {
     let part = std.f32.clamp(progress, 0.0, 1.0)
     [
-        ui.LiveBox { fill: t.accent_amber_soft, rect: .Some(ui.Rect.new(0.0, 0.0, part * ruler.w, ruler.h)) }
-        ui.LiveBox { fill: t.accent_amber, rect: .Some(ui.Rect.new(part * std.num.max(ruler.w - PLAYHEAD_NEEDLE_W, 0.0), 0.0, std.num.min(PLAYHEAD_NEEDLE_W, ruler.w), ruler.h)) }
-        ui.LiveBox { fill: t.accent_amber, rect: .Some(ui.Rect.new(part * std.num.max(lane.w - PLAYHEAD_NEEDLE_W, 0.0), 0.0, std.num.min(LANE_PLAYHEAD_W, lane.w), lane.h)) }
+        ui.LiveBox { fill: t.accent_soft, rect: .Some(ui.Rect.new(0.0, 0.0, part * ruler.w, ruler.h)) }
+        ui.LiveBox { fill: t.accent, rect: .Some(ui.Rect.new(part * std.num.max(ruler.w - PLAYHEAD_NEEDLE_W, 0.0), 0.0, std.num.min(PLAYHEAD_NEEDLE_W, ruler.w), ruler.h)) }
+        ui.LiveBox { fill: t.accent, rect: .Some(ui.Rect.new(part * std.num.max(lane.w - PLAYHEAD_NEEDLE_W, 0.0), 0.0, std.num.min(LANE_PLAYHEAD_W, lane.w), lane.h)) }
     ]
 }
 
@@ -247,7 +231,7 @@ priv fn playhead_box(mut v: ui.View<Msg>, desk: zonda_ui.Desk, key: str, which: 
     let r = one.rect ?? ui.Rect.zero()
     let live = !desk.headless
     v.row("$key-pos", ui.Box { w: .Fill, h: .Fill, style: v.style(ui.Style { pad: ui.Insets { left: if live { 0.0 } else { r.x } } }) }) { mut v =>
-        let look = v.style(ui.Style { bg: .Some(if live { ui.Color { a: 0.004, ..one.fill } } else { one.fill }), corners: .Sharp })
+        let look = v.style(ui.Style { bg: .Some(if live { ui.Color { a: 0.004, ..one.fill } } else { one.fill }), radius: kit.RADIUS_CONTROL })
         v.row(key, ui.Box { w: if live { .Fill } else { .Fixed { pt: r.w } }, h: .Fill, style: look }) { mut v =>
             if live { let _ = v.live_box(which) }
             probe.name(mut v, key)
@@ -331,7 +315,7 @@ priv fn view_lane_row(
 
         v.row(header_key, ui.Box { w: .Fixed { pt: TIMELINE_LABEL_W }, h: .Fixed { pt: TIMELINE_LANE_H }, align: .Center, style: v.style(ui.Style { clip_children: true }) }) { mut v =>
             probe.name(mut v, header_key)
-            let hdr_font = kit.sans(10.0, ui.FACE_SEMIBOLD)
+            let hdr_font = kit.sans(11.0, ui.FACE_SEMIBOLD)
             let hdr_col = if lane.clips.is_empty() { t.text_muted } else { t.text_secondary }
             zonda_ui.line(mut v, "title", lane_title, hdr_font, hdr_col, TIMELINE_LABEL_W)
         }
@@ -343,6 +327,9 @@ priv fn view_lane_row(
             style: v.style(ui.Style { bg: .Some(t.bg_input), clip_children: true })
         }) { mut v =>
             probe.name(mut v, rail_key)
+            // A press beside the clips lets go. `on_input` here would rebuild the window at every turn of
+            // the wheel.
+            v.on_drag(|ev| if ev.kind is .Start { .Some(Msg.LetGo) } else { .None })
 
             if lane.clips.is_empty() {
                 v.row(empty_key, ui.Box {
@@ -352,7 +339,7 @@ priv fn view_lane_row(
                     style: v.style(ui.Style { pad: ui.Insets.xy(8.0, 0.0) })
                 }) { mut v =>
                     probe.name(mut v, empty_key)
-                    let hint_font = kit.sans(9.5, ui.FACE_REGULAR)
+                    let hint_font = kit.sans(11.0, ui.FACE_REGULAR)
                     zonda_ui.line(mut v, "hint", empty_lane_hint, hint_font, t.text_muted, std.num.max(rail_w - 16.0, 16.0))
                 }
             } else {
@@ -416,10 +403,10 @@ priv fn view_clip_block(
         hover_bg: .Some(clip_tint)
         pressed_bg: .Some(clip_tint)
         border_w: if is_selected { 1.5 } else { 1.0 }
-        border: .Some(if is_selected { t.accent_amber } else { accent_color })
-        hover_border: .Some(if is_selected { t.accent_amber } else { accent_color })
-        pressed_border: .Some(t.accent_amber)
-        corners: .Sharp
+        border: .Some(if is_selected { t.accent } else { accent_color })
+        hover_border: .Some(if is_selected { t.accent } else { accent_color })
+        pressed_border: .Some(t.accent)
+        radius: kit.RADIUS_CONTROL
         clip_children: true
     })
 
@@ -505,7 +492,7 @@ priv fn view_clip_block(
                         style: v.style(ui.Style { bg: .Some(t.bg_canvas), pad: ui.Insets.xy(4.0, 1.0) })
                     }) { mut v =>
                         probe.name(mut v, scrim_key)
-                        let lbl_font = kit.sans(9.5, ui.FACE_SEMIBOLD)
+                        let lbl_font = kit.sans(11.0, ui.FACE_SEMIBOLD)
                         let lbl_w = std.num.max(clip_w - 18.0, 10.0)
                         let shown = zonda_ui.cut(mut v, clip.name, lbl_font, lbl_w)
                         let lbl_st = v.style(ui.Style { font: lbl_font, color: .Some(t.text_primary) })

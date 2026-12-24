@@ -1,20 +1,48 @@
 # `zonda_ui`: Zonda's window
 
-A port of `crates/zonda-ui`. So far it holds the frame (top bar, three panes, splitters, shortcuts, language, the connection to `zondad`) and a folder for each panel. Panels still to come show a `stub-…` that names their ticket.
+The frame (top bar with the command bar, three panes, shortcuts, language, the connection to `zondad`) and a folder for each panel. How it looks and which words it uses: [`docs/design/ui-style.md`](../../docs/design/ui-style.md).
 
 | File | Holds |
 |---|---|
 | `shell.blood` | The window's state and what each message does |
 | `frame.blood` | What is drawn, and where each panel's view goes |
-| `slots.blood` | All panels wired in, `stub` |
+| `slots.blood` | All panels wired in |
 | `desk.blood` | What panels share: `Desk`, `Ask`, `Event`, `Out` |
 | `bridge.blood` | The thread that talks to `zondad` |
 | `widgets.blood` | Small pieces that `apps/kit` lacks |
 | `launch.blood`, `main.blood` | Command line, window, headless run |
 
+## The window
+
+```
+name ▾  Undo  Redo   [ command bar                ]   Versions  Export     60 high
+┌ Project Media Brand ┐                          ┌ Chat Edit Caption … ┐
+│ outputs, layers     │   canvas, on the stage   │ the chosen tab      │
+│                     │ ┌ pages, or player and ┐ │                     │
+└─────────────────────┘ └ timeline ────────────┘ └─────────────────────┘
+```
+
+`pkg/layout` holds the widths, the tabs and whether the left pane is open; `frame.blood` only draws them.
+
+- **Widths.** Ask `pane_widths(v, desk)` for the room there is. Never assume a width: the sides start at 236 and 316 and can be dragged. A closed left pane is 0 wide.
+- **Left pane.** `Ctrl+B` closes and opens it. It starts closed in a window narrower than 980, until somebody opens it.
+- **Right pane.** Picking a layer or a clip shows Edit. Letting it go returns to the tab from before, unless a tab was chosen by hand meanwhile (`Shell.follow_pick`). A panel only changes the selection; the tab follows.
+- **Bringing a panel up.** Ask `.ShowSection(..)` or `.ShowTab(..)`, and let the shell find the place and open the left pane.
+- **Canvas height.** `stage_place` says where the canvas starts and how high it is. It moves down while the command bar's menu is open, so the menu never covers the picture. Whatever is placed over the canvas from outside (the film) takes its place from there too.
+- **`slot-brand`** is an empty place, waiting for brand kits (#214).
+
+## The command bar
+
+`panels/palette` is the bar while it is open. The frame draws the closed one. `Ctrl+K`, `Ctrl+Shift+P` or `/` outside of a text field opens it; `.OpenBar(.Projects)` opens it with one scope only.
+
+- The daemon's commands come from `/v1/commands`. The window's own rows are in `items.blood` and `bar_items.blood`: what acts on the picked layer or clip, the ways into a scope, the places, and "ask your AI".
+- To add rows from a panel, call `set_extra_items("your-name", items)` on the palette's state. A `PaletteItem` has a title, a `category` (its group), an action and, if it belongs to one scope, a `scope`. `pinned: true` keeps it below the matches whatever is typed.
+- **`point: Option<Ask>`** is what pointing at the row asks for, by pointer or by arrow key. Leave it `.None` unless the row can show its result without changing the project.
+- An action that isn't a daemon command needs a case in `PaletteAction` and in `panel.blood`.
+
 ## Panels
 
-To fill one in, change only its folder, `panels/NAME/`. The frame already draws it, hands it its messages and tells it what happens. `panels/projects/panel.blood` is the example.
+A panel lives in its folder, `panels/NAME/`. The frame draws it, hands it its messages and tells it what happens. `panels/projects/panel.blood` is a small one to copy from.
 
 ```blood
 pub struct State { name: str = "" }          // every field needs a default
@@ -26,92 +54,66 @@ pub fn hear(mut s: State, event: zonda_ui.Event, desk: zonda_ui.Desk, mut out: z
 ```
 
 - **State** holds only what no one else needs. The project (`desk.mirror`), the selection (`desk.layout.selection`), language, theme and connection are in the `Desk`, which panels can read but not change.
-- **`view`** draws. Texts come from `desk.say("key")`. Name each widget with `probe.name` and the key it has in Rust (ADR 0006).
+- **`view`** draws. Texts come from `desk.say("key")`. Name each widget with `probe.name` (ADR 0006): tests and scripts find it by that name, so keep it when the look changes.
 - **`on`** gets the panel's own messages. To change anything outside the panel, it asks: `out.ask(.SelectLayer(..))`, `out.ask(.Edit { tag, transaction })`, `out.call_project(desk, tag, route, body)`.
 - **`hear`** gets the answers under the same `tag` (`.Answer`, `.Refused`, `.Picked`), and what concerns everyone (`.ProjectChanged`, `.Synced`, `.Live`, …). Drop what belongs to the old project on `.ProjectChanged`, and what you wait for on `.Disconnected`.
 
 Good to know:
 
-- The stubs' `State` and `Msg` are `@derive(Copy)`. Remove that once they hold a `str` or a `Vec`.
 - Never block. Requests run on another thread. For something later, use `cmds.after(ns, zonda_ui.from_layers(.Tick))`.
 - A panel's shortcuts are `v.key(..)` in its view, so they work only while it is drawn. A drawer blocks the keys of what lies below it. The frame's own shortcuts are in `shortcuts` in `frame.blood`.
-- Drawers use `kit.drawer`, which closes on Escape. Its close message must `out.ask(.Close)`.
+- Escape is bound once, in `frame.blood`, and `Shell.escape` says in which order it ends, closes, leaves or lets go. Don't bind it in a panel: a drawer or a field with something to clear first gets its own close message from there.
+- Drawers use `kit.drawer`. Its close message must `out.ask(.Close)`.
+- `ui` gives the wheel only to the topmost `on_input` under the pointer. A row in a list that listens to the wheel has to send it on itself.
 - After a text field of your own, call `keep_undo_keys`, or Ctrl+Z also undoes the project. `quiet_field` does it for you.
-- Also call `tell_typing` after every text field outside of the drawers and the palette: a plain Space plays a reel, and a plain B is a shortcut while the canvas compares a chat turn. `quiet_field` does this too. A field that goes away while it has the keyboard says nothing, so its panel must then ask `.Typing(false)` itself.
+- Also call `tell_typing` after every text field outside of the drawers and the palette: a plain Space plays a reel, `/` opens the command bar, and a plain B is a shortcut while the canvas compares a chat turn. `quiet_field` does this too. A field that goes away while it has the keyboard says nothing, so its panel must then ask `.Typing(false)` itself.
 - Whatever changes the project ends that comparison by itself. For a change that isn't sent yet, such as typing in a copy doc, ask `.UncoverCanvas(.Compare)`. The player tells it the time with `.PlayheadAt`.
 - There is one playhead, the player's, and `desk.playhead` is a copy of it. To move it, ask `.Seek`. While a reel plays, the window is not built anew: the player's `follow` changes the clock, the frame number and the playhead's lines in the frame that was built last. What else has to move with the playhead belongs there.
-- `v.on_click` and `v.describe` apply to the last widget declared, so call them first thing inside a container.
+- `v.on_click` and `v.describe` apply to the last widget declared, so call them first thing inside a container. `v.on_input` is different: it applies to the last box that was closed, and first thing inside a container it does nothing. Don't put it on what scrolls, for it makes the window draw anew at every turn of the wheel; `v.on_drag` with `.Start` tells of a press without that.
 - `View.text` breaks words over lines where there is little room. Use `line` (ends in "…") or `unbroken` for labels, and `pane_widths` for the room there is.
 - A new package dependency goes into `package.blood`, the one file that two panel tickets may both have to change.
 
-### Slots
+### Where each panel is
 
-| Folder | Ticket | Stub | Where |
-|---|---|---|---|
-| `projects` | U1 | `stub-projects-deliverables` | `projects-switcher-panel` (done); `resource-slot-deliverables-body` |
-| `layers` | U2 | `stub-layers` | `resource-slot-layers-body` |
-| `media` | U15 | `stub-media` | `resource-slot-media-body` |
-| `presets` | U19 | `stub-presets` | `resource-slot-brand-presets-body` |
-| `skills` | U20 | `stub-skills` | `resource-slot-skills-body` |
-| `canvas` | U3, U4, U14 | `stub-canvas`, `stub-slide-strip` | `slot-canvas-viewport`; below it for a still composition |
-| `player` | U8 | `stub-player`, `stub-video-hud` | `slot-video-transport`: the transport; `slot-canvas-viewport`: the film, below the comparison, and the line below it. Only for a timed composition |
-| `timeline` | U6, U7 | `stub-timeline` | `slot-video-transport`, below the player: the edit buttons, the ruler and the lanes |
-| `mask` | U23 | `stub-mask` | over the canvas pane (Ctrl+Shift+M) |
-| `compare` | U18 | done | `view_bar` below the canvas's own bar and `view_overlay` over its picture, both drawn by `panels/canvas/view.blood` |
-| `chat` | U9, U9b, U10 | `stub-chat`, `stub-chat-composer` | `slot-chat-acp-body`, `slot-chat-composer`; `view_banner` below the tabs; `waits_for_answer` marks the tab |
-| `inspector` | U5 | `stub-inspector` | `slot-chat-content`, tab Inspector |
-| `copy_docs` | U11 | `stub-copy-docs` | `slot-chat-content`, tab Copy Doc; `view_drafts` when no project is open |
-| `transcript` | U12 | `stub-transcript` | `slot-chat-content`, tab Transcript |
-| `export` | U13 | `stub-export-drawer` | over the window (Ctrl+E) |
-| `palette` | U16 | `stub-command-palette` | over the window (Ctrl+Shift+P) |
-| `time_travel` | U17 | `stub-time-travel-drawer` | over the window (Ctrl+Shift+H) |
-| `providers` | U21 | `stub-providers-drawer` | over the window (Ctrl+Shift+K); `view_chip` in the top bar |
-| `generate` | U22 | `stub-generate-drawer` | over the window (Ctrl+Shift+G, Ctrl+Shift+V) |
+| Folder | Where |
+|---|---|
+| `projects` | left, Project: the outputs (`resource-slot-deliverables-body`) |
+| `layers` | left, Project, below the outputs (`resource-slot-layers-body`) |
+| `media` | left, Media (`resource-slot-media-body`); the tab counts missing files |
+| `presets` | right, Edit, while nothing is picked |
+| `inspector` | right, Edit |
+| `chat` | right, Chat: `view`, `view_composer` at the foot, `view_banner` below the tabs; `waits_for_answer` marks the tab |
+| `skills` | over the message box (`skills-popover`), from the button `btn-composer-skills` |
+| `copy_docs` | right, Caption; `view_drafts` when no project is open |
+| `transcript` | right, Transcript, only for what runs in time |
+| `canvas` | the middle (`slot-canvas-viewport`), and `view_strip` below it for a still composition |
+| `player` | `slot-video-transport`, below the canvas; `view_hud` over the canvas; the film below the comparison. Only for a timed composition |
+| `timeline` | `slot-video-transport`, below the player |
+| `mask` | over the canvas pane (Ctrl+Shift+M) |
+| `compare` | `view_bar` and `view_overlay`, both drawn by `panels/canvas/view.blood` |
+| `palette` | the command bar's menu, over the window (Ctrl+K) |
+| `export` | over the window (Ctrl+E) |
+| `time_travel` | over the window (Ctrl+Shift+H) |
+| `providers` | over the window (Ctrl+Shift+K); `view_chip` in the top bar |
+| `generate` | over the window (Ctrl+Shift+G, Ctrl+Shift+V) |
 
 ## Checking
 
-From `blood/`:
+From the repository root:
 
 ```sh
-tools/blood check zonda_ui && tools/blood lint zonda_ui
-ZONDA_DAEMON_BIN=/path/to/zondad tools/blood test apps/zonda_ui
+tools/blood check apps/zonda_ui
+ZONDA_DAEMON_BIN=$PWD/out/zondad tools/blood test apps/zonda_ui
 ```
 
-Without `zondad`, the tests in `live_tests.blood` print "skipped" and pass. With Blood's own `zondad`, give them the mock agent that does without brand kits (#214): `ZONDA_MOCK_ACP_BIN=$PWD/tools/x2/mock_tools/mock_acp_left_out.py X2_FROZEN_MOCK_ACP=$bin/zonda-mock-acp`.
+Without `zondad`, the live tests print "skipped" and pass. In a `probe.Stage`, `zonda_ui.TO_SPANISH` switches the language from the command bar.
 
-Against the Rust window, for both languages and layouts:
+To see the window without a screen, in both looks and at both sizes, with folders of your own so that nothing touches the real ones:
 
 ```sh
-tools/compare-ui apps/zonda_ui/flows/frame.json --app zonda_ui.main --place 13 --size 17 \
-  --accept apps/zonda_ui/flows/frame.accepted.json \
-  -- --locale es --layout editor-first --project "$PWD/apps/zonda_ui/flows/project"
+tools/blood build zonda_ui.main -o out/zonda_ui
+out/zonda_ui --size 1440x900 --snap out/a.png --tree out/a.json --at 1.2 -- \
+  --runtime-dir "$dir/run" --config-dir "$dir/config" --projects-dir "$dir/projects" --project "$dir/projects/NAME" --look light --locale es
 ```
 
-`compare.json` needs a project with a chat turn in it. Make one with the mock agent, in a copy, and give both windows that copy:
-
-```sh
-bin=${CARGO_TARGET_DIR:-$HOME/.cache/zonda/harness/target}/debug; dir=$(mktemp -d)
-export ZONDA_DAEMON_BIN=$bin/zondad ZONDA_MOCK_ACP_BIN=$bin/zonda-mock-acp
-cp -r apps/zonda_ui/flows/compare-project "$dir/project"
-$bin/zonda-ui --script apps/zonda_ui/flows/compare-seed.json --snap "$dir/seed.png" -- \
-  --runtime-dir "$dir/run" --config-dir "$dir/config" --projects-dir "$dir/projects" --project "$dir/project" \
-  --chat-profile mock --chat-thread thread-diff --chat-prompt "[mcp-edit] Update slide title and launch copy"
-tools/compare-ui apps/zonda_ui/flows/compare.json --app zonda_ui.main --place 13 --size 17 \
-  --accept apps/zonda_ui/flows/compare.accepted.json \
-  -- --project "$dir/project" --chat-profile mock --chat-thread thread-diff
-```
-
-For Spanish add `--locale es` and use `compare.es.accepted.json`. The lists are for the end of the flow; in between, with `--tree-at`, only the focus and the pointer differ (`viewport-compare-divider`, `viewport-compare-toggle-btn`, `btn-viewport-safe-zones`). Stop the daemon of `$dir/run` afterwards.
-
-Some flows need a project of their own. `layers.json` needs `flows/safe-zones-project` (a still poster, layers `layer-headline-ok` and `layer-headline-overflow`), and `layers-timed.json` needs `flows/timeline-project` (a reel). Run each for English and for Spanish (`--locale es` and the `.es.accepted.json` list), with `--place 13 --size 17`:
-
-```sh
-tools/compare-ui apps/zonda_ui/flows/layers.json --app zonda_ui.main --place 13 --size 17 \
-  --accept apps/zonda_ui/flows/layers.accepted.json \
-  -- --project "$PWD/apps/zonda_ui/flows/safe-zones-project"
-```
-
-`no-project.json` runs without `--project` and has its own accepted list. `switch.json` takes the list of `frame.json`, plus `--tree-at 1.3,1.7,2.1,2.5,2.9`.
-
-- The tolerances (13 points of place, 17 of size) are for the font: Rust carries Inter, `ui` uses the system's.
-- An accepted list names each widget that Rust has and we don't yet, with its ticket. **When a panel is done, delete its entries**, so that `compare-ui` checks it.
+`warnings` in the tree must be empty: each one is text that is cut or a box that sticks out. Look at 1440x900 and 860x560. Stop the daemon of `$dir/run` afterwards, by the `pid` in its `daemon.json`.

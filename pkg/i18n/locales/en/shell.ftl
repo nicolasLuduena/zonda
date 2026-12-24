@@ -33,7 +33,7 @@ switcher-create-failed = Could not create project: { $reason }
 
 # Workspace stage (U1 shell readiness)
 stage-empty-title = Start a project
-stage-empty-subtitle = Name a new project in the sidebar, or open an existing folder.
+stage-empty-subtitle = Name a new project, or open an existing folder.
 stage-project-path-label = WORKSPACE PATH
 stage-mirror-heading = READ-ONLY MIRROR
 stage-deliverables-count = { $count ->
@@ -54,26 +54,26 @@ layout-mode-chat-first-tooltip = Chat in the center, preview on the right
 layout-mode-editor-first = Editor-First
 layout-mode-editor-first-tooltip = Preview and timeline in the center, chat on the right
 
-splitter-left-center-label = Resize Resources and Center pane
+splitter-left-center-label = Resize the left pane
 splitter-left-center-tooltip = Drag to resize. Double-click to reset.
-splitter-center-right-label = Resize Center and Right pane
+splitter-center-right-label = Resize the right pane
 splitter-center-right-tooltip = Drag to resize. Double-click to reset.
 
 # Resizable workspace pane slots (U2a containers for U3–U5)
-pane-resources-title = RESOURCES
+pane-resources-title = Project, media and brand
 pane-resources-subtitle = Project deliverables, layers, media, presets, and skills
 pane-chat-copy-title = Chat & Copy
 pane-chat-copy-subtitle = ACP assistant turns, copy docs, and creative workflow
-pane-chat-inspector-title = Chat & Inspector
+pane-chat-inspector-title = Chat and edit
 pane-chat-inspector-subtitle = Compact assistant thread and property inspector
 pane-canvas-compact-title = Canvas & Preview
 pane-canvas-compact-subtitle = Live composition viewport with compact timeline & slide strip
-pane-canvas-studio-title = Canvas & Multi-Track Timeline
+pane-canvas-studio-title = Canvas
 pane-canvas-studio-subtitle = Primary 120Hz viewport and multi-track timeline stage
 pane-canvas-mode-compact = Compact
 pane-canvas-mode-expanded = Studio
 pane-viewport-ready-title = Nothing to preview
-pane-viewport-ready-subtitle = Create or select a deliverable to see it here.
+pane-viewport-ready-subtitle = Create or select an output to see it here.
 pane-timeline-compact-heading = COMPACT TIMELINE / SLIDE STRIP
 pane-timeline-multitrack-heading = MULTI-TRACK TIMELINE
 timeline-track-video = Video
@@ -90,9 +90,9 @@ resource-slot-ready-hint = Workspace slot ready for project resources.
 
 # Chat & Inspector sub-tabs (U5a–U5e)
 chat-tab-chat = Chat
-chat-tab-copy = Copy Doc
+chat-tab-copy = Caption
 chat-tab-transcript = Transcript
-chat-tab-inspector = Inspector
+chat-tab-inspector = Edit
 chat-slot-ready-hint = Select a project or send an ACP prompt to drive non-destructive transactions.
 chat-composer-placeholder = Ask Zonda to edit, arrange, or caption…
 
@@ -100,10 +100,10 @@ chat-composer-placeholder = Ask Zonda to edit, arrange, or caption…
 locale-display-name = English
 
 # Command Palette (U2b)
-palette-dialog-label = Command Palette
-palette-search-placeholder = Type a command or search projects…
-palette-no-results = No matching commands
-palette-footer-hints = ↑↓ Navigate · ↵ Run · Esc Close
+palette-dialog-label = Command bar
+palette-search-placeholder = Search, or ask for a change
+palette-no-results = Nothing found
+palette-footer-hints = ↑↓ Choose · Enter Run · Esc Close
 palette-hint-esc = ESC
 palette-disabled-badge = Unavailable
 palette-active-project-badge = Active
@@ -117,7 +117,7 @@ cmd-category-project = Project
 cmd-category-edit = Edit
 cmd-category-locale = Locale
 cmd-project-create-title = New Project
-cmd-project-switch-title = Switch Project
+cmd-project-switch-title = Switch project
 cmd-project-switch-item = Switch Project: { $title }
 cmd-edit-undo-title = Undo
 cmd-edit-redo-title = Redo
@@ -130,7 +130,7 @@ palette-commands-failed = Could not load commands: { $reason }
 palette-command-unsupported = Command "{ $id }" is not supported by this version of Zonda.
 
 # Static GPU Canvas Viewport & Multi-Page Slide Strip (U4a)
-pane-canvas-static-title = Canvas & Slide Strip
+pane-canvas-static-title = Canvas and pages
 pane-canvas-static-subtitle = Static 120Hz GPU viewport and multi-page slide strip
 viewport-static-badge = Static · t = 0
 viewport-gpu-aria-label = Composition preview
@@ -155,7 +155,7 @@ tx-dispatch-failed = Could not apply edit: { $reason }
 edit-refused-other-project = Not applied: “{ $project }” was no longer the open project. Neither project was changed. Open “{ $project }” and try again.
 
 # 120Hz In-Process Video Playback, Transport & HUD Telemetry (U4c)
-pane-canvas-video-title = Video Viewport & Transport
+pane-canvas-video-title = Canvas and timeline
 pane-canvas-video-subtitle = 120Hz in-process YUV420P playback and zero-rebuild telemetry
 viewport-video-aria-label = Video preview
 viewport-video-fps-badge = { $fps } fps · YUV420P
@@ -229,14 +229,14 @@ platform-preset-apply-failed = Could not apply Platform Preset: { $reason }
 plugins-fetch-failed = Could not load plugins: { $reason }
 
 # Time Travel Snapshot Drawer & Command Palette integration (U5d)
-cmd-category-history = History
-cmd-snapshot-open-title = Time Travel: Open Snapshots
-cmd-snapshot-create-title = Time Travel: Create Snapshot
+cmd-category-history = Versions
+cmd-snapshot-open-title = All versions
+cmd-snapshot-create-title = Save a version
 cmd-snapshot-restore-title = Time Travel: Restore Snapshot
 cmd-snapshot-restore-item = Restore Snapshot: { $label }
 cmd-arg-snapshot-label = Checkpoint label
 cmd-arg-snapshot-id = Snapshot ID
-time-travel-trigger-tooltip = Snapshots, undo and redo ({ $shortcut })
+time-travel-trigger-tooltip = Saved versions ({ $shortcut } for all)
 time-travel-drawer-title = Snapshots
 time-travel-drawer-subtitle = Named checkpoints & auto AI-turn .zonda/history.db snapshots
 time-travel-close-label = Close
@@ -675,7 +675,7 @@ transcript-err-protocol = Could not construct valid transcript cut transaction: 
 transcript-err-stale-project = Active project changed before transcript cut could be dispatched.
 
 # Top bar history entry and dismissible error banner
-history-open-button = History
+history-open-button = Versions
 error-banner-dismiss = Dismiss
 
 # Issue #111 chat composer, attachments, media/copy-doc controls, and transcript find
@@ -990,3 +990,47 @@ inpaint-mask-err-invalid-request = Mask edit request failed validation bounds.
 chat-agent-status-signed-out = Signed out
 chat-agent-status-signed-out-help = { $agent } is installed, but nobody is signed in to it.
 chat-turn-signed-out = The agent is signed out. Sign in to it, then send this again.
+
+# Workbench window: top bar, side panes and command bar (redesign F1)
+left-tab-project = Project
+left-tab-media = Media
+left-tab-brand = Brand
+left-heading-outputs = Outputs
+left-brand-empty = Brand kits will be here.
+left-pane-hide = Hide the left pane
+left-pane-show = Show the left pane
+switcher-open-tooltip = Switch project, start one, or open a folder
+stage-empty-button = New or open project
+skills-open-tooltip = What the AI knows how to do
+palette-scope-versions = Versions
+palette-scope-projects = Projects
+palette-scope-messages = Messages
+palette-placeholder-projects = Find a project, or name a new one
+palette-placeholder-filter = Filter
+palette-token-scope-tooltip = Search everything
+palette-token-pick-tooltip = Commands act on this first. Press to let it go.
+palette-group-go-to = Go to
+palette-group-go-back = Go back to a version
+palette-group-start = Start or open
+palette-group-ask = Ask your AI
+palette-group-asked = You asked before
+palette-group-chats = Other chats
+palette-go-versions = Go back to how it was
+palette-go-projects = Switch, start or open one
+palette-go-messages = What you asked for
+palette-new-project-named = New project “{ $name }”
+palette-new-project-hint = Type its name first, or name it later
+palette-open-folder-hint = Choose it, or type its path here
+palette-write-again = Write it again
+palette-picked-clip = Clip
+palette-layer-hide = Hide
+palette-layer-show = Show
+palette-layer-lock = Lock
+palette-layer-unlock = Unlock
+palette-layer-forward = Bring forward
+palette-layer-backward = Send backward
+palette-clip-earlier = Move earlier
+palette-clip-later = Move later
+palette-clip-remove = Remove and close the gap
+cmd-look-light = Switch to the light look
+cmd-look-dark = Switch to the dark look
