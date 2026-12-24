@@ -2903,14 +2903,6 @@ cleanup:
     return ret;
 }
 
-int32_t frames_test_mkfifo(const uint8_t *path_ptr, size_t path_len) {
-    char *p = dup_path_bytes(path_ptr, path_len);
-    if (!p) return -1;
-    int r = mkfifo(p, 0600);
-    free(p);
-    return r == 0 ? 0 : -1;
-}
-
 int32_t frames_test_symlink(
     const uint8_t *target_ptr, size_t target_len, const uint8_t *link_ptr, size_t link_len
 ) {

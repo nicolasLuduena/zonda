@@ -1068,7 +1068,7 @@ int32_t m2_list_dir_bounded(
     return M2_OK;
 }
 
-// Test / diagnostic POSIX helpers: lstat info, mkfifo, symlink, chmod, set_len.
+// Test / diagnostic POSIX helpers: lstat info, symlink, chmod, set_len.
 // out_info[0]=dev, [1]=ino, [2]=nlink, [3]=size, [4]=mtime_sec, [5]=mtime_nsec, [6]=is_symlink, [7]=is_file
 int32_t m2_lstat_info(
     const uint8_t *path_ptr, size_t path_len,
@@ -1092,14 +1092,6 @@ int32_t m2_lstat_info(
     out_info[6] = S_ISLNK(st.st_mode) ? 1 : 0;
     out_info[7] = S_ISREG(st.st_mode) ? 1 : 0;
     return 0;
-}
-
-int32_t m2_mkfifo(const uint8_t *path_ptr, size_t path_len) {
-    char *path = dup_slice(path_ptr, path_len);
-    if (!path) return -1;
-    int rc = mkfifo(path, 0600);
-    free(path);
-    return rc;
 }
 
 int32_t m2_symlink(

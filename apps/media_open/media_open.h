@@ -3,34 +3,60 @@
 // to it, and the files that a playlist names are opened and shown.
 #pragma once
 #include <libavformat/avformat.h>
+#include <libavutil/avstring.h>
 #include <libavutil/dict.h>
 #include <libavutil/error.h>
 #include <stdio.h>
+#include <sys/stat.h>
 
-// The formats that Zonda opens, by FFmpeg's names. Each keeps all its media in the one file. Before
-// adding one, make sure that its demuxer opens no other file: concat, hls, dash, imf, image2, vobsub,
-// mlv and sdp do. mov can, but only with its option enable_drefs, which is off.
+// The formats that Zonda opens, by FFmpeg's names: all that hold video, sound or a picture and keep it
+// in the one file. mov can name other files, but opens them only with its option enable_drefs, which is
+// off. srt and ass are here for the subtitles inside an AVI: FFmpeg opens those with this same list, and
+// when they are not on it, it loses the memory of every packet. media_open refuses a file of its own.
+//
+// Before adding a format, make sure in FFmpeg's source that its demuxer opens no other file. The formats
+// left out are in media_import/media_open_tests.blood, with the reason.
 #define MEDIA_OPEN_FORMATS \
-    "mov,matroska,avi,asf,flv,mpeg,mpegts,mxf," \
-    "ogg,wav,w64,aiff,caf,mp3,aac,flac,ac3,eac3,amr,ape,wv"
+    "mov,matroska,avi,asf,flv,mpeg,mpegts,mxf,ogg,wav,w64,aiff,caf,mp3,aac,flac,ac3,eac3,amr,ape," \
+    "wv," \
+    "3dostr,4xm,aa,aax,ac4,ace,acm,act,adf,adp,ads,adx,aea,afc,aix,alaw,alias_pix,alp,amrnb,amrwb," \
+    "anm,apac,apc,apm,apng,aptx,aptx_hd,apv,argo_asf,argo_brp,argo_cvg,asf_o,ast,au,av1,avr,avs," \
+    "avs2,avs3,bethsoftvid,bfi,bfstm,bin,bink,binka,bit,bmv,boa,bonk,brender_pix,brstm,c93," \
+    "cavsvideo,cdg,cdxl,cine,codec2,daud,dcstr,derf,dfa,dfpwm,dhav,dirac,dnxhd,dsf,dsicin,dss,dts," \
+    "dtshd,dv,dxa,ea,ea_cdata,epaf,evc,film_cpk,filmstrip,fits,flic,frm,fsb,fwse,g722,g723_1,g728," \
+    "g729,gdv,genh,gif,gsm,gxf,h261,h263,h264,hca,hcom,hevc,hnm,hxvs,iamf,ico,idcin,idf,iff,ifv," \
+    "ilbc,ingenient,ipmovie,ipu,ircam,iss,iv8,ivf,ivr,jpegxl_anim,jv,kux,kvag,laf,lc3,libopenmpt," \
+    "live_flv,lmlm4,loas,luodat,lvf,lxf,m4v,mca,mgsts,mjpeg,mjpeg_2000,mlp,mm,mmf,mods,moflex,mpc," \
+    "mpc8,mpegvideo,mpjpeg,msf,msnwctcp,msp,mtaf,mtv,mulaw,musx,mv,mvi,mxg,nc,nistsphere,nsp,nsv," \
+    "nut,nuv,obu,oma,osq,paf,pdv,pmp,pp_bnk,psxstr,pva,pvf,qcp,qoa,r3d,redspark,rka,rl2,rm,roq," \
+    "rpl,rsd,rso,s16le,s337m,s8,sbc,sbg,scd,sdns,sdr2,sds,sdx,ser,sga,shn,siff,simbiosis_imx,sln," \
+    "smjpeg,smk,smush,sol,sox,spdif,svag,svs,swf,tak,thp,tiertexseq,tmv,truehd,tta,tty,txd,ty," \
+    "u16le,u8,usm,vag,vc1,vc1test,vividas,vivo,vmd,voc,vpk,vqf,vvc,wady,wavarc,wc3movie,webp_anim," \
+    "wsaud,wsd,wsvqa,wtv,wve,xa,xbin,xmd,xmv,xvag,xwma,yop,yuv4mpegpipe," \
+    "bmp_pipe,cri_pipe,dds_pipe,dpx_pipe,exr_pipe,gem_pipe,gif_pipe,hdr_pipe,j2k_pipe,jpeg_pipe," \
+    "jpegls_pipe,jpegxl_pipe,jpegxs_pipe,pam_pipe,pbm_pipe,pcx_pipe,pfm_pipe,pgm_pipe,pgmyuv_pipe," \
+    "pgx_pipe,phm_pipe,photocd_pipe,pictor_pipe,png_pipe,ppm_pipe,psd_pipe,qdraw_pipe,qoi_pipe," \
+    "sgi_pipe,sunrast_pipe,svg_pipe,tiff_pipe,vbn_pipe,webp_pipe,xbm_pipe,xpm_pipe,xwd_pipe," \
+    "srt,ass"
 
 // Opens the file at `path` and reads what streams it has. A file of another format is refused before
-// anything that it names is opened. Negative: `*out` is NULL, and `err` says why, unless `err_cap` is 0.
+// anything that it names is opened, and a named pipe before it can block. Negative: `*out` is NULL, and
+// `err` says why, unless `err_cap` is 0.
 static inline int media_open(AVFormatContext **out, const char *path, char *err, size_t err_cap) {
     *out = NULL;
+    struct stat st;
+    bool other = stat(path, &st) == 0 && !S_ISREG(st.st_mode); // FFmpeg reports a file that isn't there
     AVDictionary *options = NULL;
-    int r = av_dict_set(&options, "format_whitelist", MEDIA_OPEN_FORMATS, 0);
+    int r = other ? AVERROR(EINVAL) : av_dict_set(&options, "format_whitelist", MEDIA_OPEN_FORMATS, 0);
     if (r >= 0) r = av_dict_set(&options, "protocol_whitelist", "file", 0);
     if (r >= 0) r = avformat_open_input(out, path, NULL, &options);
     av_dict_free(&options);
-    if (r == AVERROR(EINVAL)) { // what FFmpeg returns for a format that is not on the list
-        snprintf(err, err_cap, "not a video or audio format that Zonda can open");
-        return r;
-    }
+    if (r >= 0 && av_match_name((*out)->iformat->name, "srt,ass")) r = AVERROR(EINVAL);
     if (r >= 0) r = avformat_find_stream_info(*out, NULL);
-    if (r < 0) {
-        if (err_cap > 0) av_strerror(r, err, err_cap);
-        avformat_close_input(out);
-    }
+    if (r >= 0) return r;
+    avformat_close_input(out);
+    // EINVAL is what FFmpeg returns for a format that is not on the list.
+    if (r == AVERROR(EINVAL) || r == AVERROR_INVALIDDATA) snprintf(err, err_cap, "not a video or audio file that Zonda can open");
+    else if (err_cap > 0) av_strerror(r, err, err_cap);
     return r;
 }

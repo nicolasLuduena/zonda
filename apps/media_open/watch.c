@@ -2,26 +2,23 @@
 #define _GNU_SOURCE
 #include "media_open.h"
 
+#include <malloc.h>
 #include <stdint.h>
 #include <stdlib.h>
 #include <string.h>
 #include <sys/inotify.h>
-#include <sys/stat.h>
 #include <unistd.h>
 
-// Watches the file or named pipe at `path`. Negative: it can't.
-int32_t media_open_watch(const uint8_t *path, size_t len) {
+// Adds the file or named pipe at `path` to the watch `fd`, or starts one when that is -1. Negative: it can't.
+int32_t media_open_watch(int32_t fd, const uint8_t *path, size_t len) {
     char *p = strndup((const char *)path, len);
-    int fd = p ? inotify_init1(IN_NONBLOCK | IN_CLOEXEC) : -1;
-    if (fd >= 0 && inotify_add_watch(fd, p, IN_OPEN) < 0) {
-        close(fd);
-        fd = -1;
-    }
+    if (fd < 0) fd = inotify_init1(IN_NONBLOCK | IN_CLOEXEC);
+    int r = p && fd >= 0 ? inotify_add_watch(fd, p, IN_OPEN) : -1;
     free(p);
-    return fd;
+    return r < 0 ? -1 : fd;
 }
 
-// 1 if the file was opened since the watch began, else 0. Ends the watch.
+// 1 if one of the files was opened since the watch began, else 0. Ends the watch.
 int32_t media_open_seen(int32_t fd) {
     char events[4096];
     ssize_t n = read(fd, events, sizeof(events));
@@ -36,21 +33,30 @@ int32_t media_open_mkfifo(const uint8_t *path, size_t len) {
     return r;
 }
 
-// Opens `path` as every package does. 0, or negative with the reason in `err`.
-int32_t media_open_try(const uint8_t *path, size_t len, char *err, size_t cap) {
+// Opens `path` as every package does. 0 with the format's name in `text`, or negative with the reason.
+int32_t media_open_try(const uint8_t *path, size_t len, char *text, size_t cap) {
     char *p = strndup((const char *)path, len);
     if (!p) return -1;
     AVFormatContext *ctx = NULL;
-    int r = media_open(&ctx, p, err, cap);
+    int r = media_open(&ctx, p, text, cap);
+    if (r >= 0) snprintf(text, cap, "%s", ctx->iformat->name);
     avformat_close_input(&ctx);
     free(p);
-    return r;
+    return r < 0 ? r : 0;
 }
 
-// How many names on the list are not the name of a format that FFmpeg reads.
-int32_t media_open_unknown_formats(void) {
-    char list[] = MEDIA_OPEN_FORMATS;
-    int32_t n = 0;
-    for (char *rest = list, *name; (name = strsep(&rest, ","));) n += !av_find_input_format(name);
-    return n;
+// The name of the `i`th format that FFmpeg reads. 1: media_open opens it, 0: it doesn't, -1: no such `i`.
+int32_t media_open_format(int32_t i, char *name, size_t cap) {
+    void *at = NULL;
+    const AVInputFormat *f;
+    while ((f = av_demuxer_iterate(&at)) && i-- > 0) {}
+    if (!f) return -1;
+    snprintf(name, cap, "%s", f->name);
+    return av_match_list(f->name, MEDIA_OPEN_FORMATS, ',') > 0;
+}
+
+// How many bytes this program has from malloc.
+int64_t media_open_held(void) {
+    struct mallinfo2 m = mallinfo2();
+    return (int64_t)(m.uordblks + m.hblkhd);
 }
