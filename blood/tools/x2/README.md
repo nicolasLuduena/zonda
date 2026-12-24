@@ -15,9 +15,9 @@ End-to-end verification suite for **Phase 2 Ticket X2: The whole app, judged**.
 | `tours/specs.json` | Tour matrix metadata, tree checkpoints, and on-disk assertions |
 | `fixtures/make_fixtures.py` | Ephemeral per-run temp project & media generator (never mutates tracked files) |
 | `mock_tools/mock_media_tool.py` | Pure-stdlib local subprocess mock provider (`image_gen` & `inpaint_edit`) |
-| `mock_tools/mock_acp_left_out.py` | Wraps the frozen mock agent for a daemon without brand kits: answers its `apply_brand_kit` call itself, passes everything else on |
+| `mock_tools/mock_acp_left_out.py` | Wraps the frozen mock agent for a daemon without brand kits: names the four left-out tools in the list the agent insists on, passes everything else on |
 | `run-tours` | Runs tours across `en`/`es` and `1280x800`/`960x640`; produces `report.md`, `report.html`, and `summary.json` |
-| `run-soak` | Continuous seeded random-use soak in isolated `tools/desk`; checks crashes, RSS, `/proc/<pid>/fd`, and project integrity |
+| `run-soak` | Continuous seeded random-use soak in isolated `tools/desk`; checks crashes, RSS, `/proc/<pid>/fd`, project integrity, that frozen Rust can open every project left behind and walk its history, and that the rich project was open for 80 % of the time and edited |
 | `run-gate` | Wrapper around `blood/tools/measure/gate` producing `gate.json` and `gate-summary.md` for `phase2-report.md` |
 
 ## Usage
@@ -52,6 +52,9 @@ The number of tree differences (`--place`, `--size-tol`) and of changed pixels i
 not fail a case: read `tree-diff.txt` and look at the two pictures.
 
 With `--blood-daemon` the Blood side gets `mock_acp_left_out.py` as its mock agent, because the
-frozen one insists on a brand kit tool that is left out (#214).
+frozen one refuses to work when one of Rust's 44 tools is missing, and four are left out (#213, #214).
+
+The memory slope counts from second 15. Playing the film fills buffers and caches for the first
+minutes, so runs of less than about 20 minutes can fail on the slope alone.
 
 `blood/tools/count-lines --all` counts both whole code bases for the report.
