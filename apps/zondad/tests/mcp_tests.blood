@@ -576,7 +576,7 @@ test "project directories are checked without following links" {
         let td = std.test.TempDir.with_prefix("zondad_mcp_projcheck_")?
         defer std.test.TempDir.close_quiet(move td)
         let root = std.sys.Fs.resolve(td.path())?
-        let folder = init_project_in(root, "real", NOW)?
+        let folder = init_project_in(root, "real", NOW)?.folder
         assert validate_existing_project_dir_no_symlinks(folder)? == folder
         assert validate_existing_project_dir_no_symlinks("${folder}/./")? == folder
 
@@ -695,7 +695,7 @@ test "project tools list, create, open and switch over MCP" {
         assert second_at < beta_at
 
         // open_project accepts an existing Project outside the default root, registers it, and broadcasts.
-        let external = init_project_in(std.path.join(td.path(), "external"), "External Studio", NOW)?
+        let external = init_project_in(std.path.join(td.path(), "external"), "External Studio", NOW)?.folder
         let d_open = desk_for(external)?
         let (opened, open_change) = d_open.called_with("open_project", "{\"project_dir\":${quoted(external)}}", .Owner, facts, lock)?
         assert opened.contains("\"title\":\"External Studio\"") && opened.contains("\"revision\":0")
@@ -724,7 +724,7 @@ test "project tools list, create, open and switch over MCP" {
         assert traversal.contains("refused: ") && traversal.contains("path traversal")
         let (wrong_title, _) = desk.called_with("delete_project", "{\"project_dir\":${quoted(created_dir)},\"confirm_title\":\"Wrong\"}", .Owner, facts, lock)?
         assert wrong_title.contains("confirm_title does not exactly match the registered Project title")
-        let unregistered = init_project_in(std.path.join(td.path(), "solo"), "Solo", NOW)?
+        let unregistered = init_project_in(std.path.join(td.path(), "solo"), "Solo", NOW)?.folder
         let (not_registered, _) = desk.called_with("delete_project", "{\"project_dir\":${quoted(unregistered)},\"confirm_title\":\"Solo\"}", .Owner, facts, lock)?
         assert not_registered.contains("is not registered in ProjectRegistry")
         let (self_delete, _) = desk.called_with("delete_project", "{\"project_dir\":${quoted(created_dir)},\"confirm_title\":\"Campaign Beta\"}", .Agent { project: created_dir.clone(), room: 0 }, facts, lock)?
@@ -822,7 +822,7 @@ fn delete_project_scenarios(cfg: str, projects: str, root: str) -> bool needs {
     let (created, _) = maker.create_project_result(create_facts, lock, "Delete Me")?
     let .Some(created_raw) = find_value(created, "project_dir") else { fail Failure { message: "no project_dir" } }
     let created_dir = json_unquote(created_raw)
-    let other_dir = init_project_in(std.path.join(root, "other"), "Other", NOW)?
+    let other_dir = init_project_in(std.path.join(root, "other"), "Other", NOW)?.folder
 
     run_delete_checks(cfg, projects, created_dir, other_dir, lock)?
 }
@@ -849,4 +849,204 @@ test "an id becomes part of a file name" {
     assert qa_slug("é😀x") == "__x"
     assert qa_slug("") == "deliverable"
     assert qa_slug("x".repeat(60)).len() == 48
+}
+
+fn set_folder_mode(path: str, mode: u32) needs { std.sys.Fs } fails { std.sys.IoError } {
+    let fd = std.sys.Fs.open(path, .Read)?
+    defer std.sys.Fs.close_quiet(move fd)
+    std.sys.set_file_mode(fd, mode)?
+}
+
+/// The names in `folder`, in order.
+fn names_in(folder: str) -> str needs { std.sys.Fs } fails { std.sys.IoError } {
+    let names: Vec<str> = []
+    for entry in std.sys.Fs.list(folder)? { names.push(entry.name.clone()) }
+    names.sort()
+    std.text.join(names, " ")
+}
+
+fn new_project_body(folder: str, config: str) -> str {
+    "{\"name\":\"New\",\"dir\":${quoted(folder)},\"config_dir\":${quoted(config)}}"
+}
+
+test "a project that can't be listed isn't made" {
+    provide {
+        Machine, std.tasks.PoolTasks, media_import.MediaImportFfi,
+        render.Wgpu, render.Memory, render.WgpuCallbacks,
+        text.HarfBuzz, text.Memory, text.Pens, text.BundledFiles,
+        frames.FramesFfi, std.Unsafe
+    } {
+        let td = std.test.TempDir.with_prefix("zondad_mcp_unlisted_")?
+        defer std.test.TempDir.close_quiet(move td)
+        let root = std.sys.Fs.resolve(td.path())?
+        let cfg = std.path.join(root, "cfg")
+        let projects = std.path.join(root, "projects")
+        let facts = project_facts(cfg, projects)
+        let lock = std.sync.Shared.new_mutex<u8>(0u8)
+        defer std.sync.Shared.release_mutex<u8>(move lock)
+        let maker = Desk { project: "", session: .None }
+        let _ = maker.create_project_result(facts, lock, "First")?
+
+        // Somebody's folder, with files and an ignore list of their own.
+        let theirs = std.path.join(root, "theirs")
+        std.sys.Fs.make_dir_all(std.path.join(theirs, ".zonda"))?
+        std.sys.write_text(std.path.join(theirs, ".zonda/keep"), "keep")?
+        std.sys.write_text(std.path.join(theirs, ".gitignore"), "build/")?
+        std.sys.write_text(std.path.join(theirs, "notes.txt"), "notes")?
+        let bare = std.path.join(root, "bare")
+        std.sys.Fs.make_dir_all(bare)?
+
+        set_folder_mode(cfg, 0o555u32)?
+        let by_agent = try maker.create_project_result(facts, lock, "Second")
+        let in_new = try maker.told("/v1/projects/new", new_project_body(std.path.join(root, "fresh"), cfg))
+        let in_theirs = try maker.told("/v1/projects/new", new_project_body(theirs, cfg))
+        let in_bare = try maker.told("/v1/projects/new", new_project_body(bare, cfg))
+        set_folder_mode(cfg, 0o755u32)?
+
+        assert by_agent is .Err(.Registry(_))
+        assert in_new is .Err(.Registry(_)) && in_theirs is .Err(.Registry(_)) && in_bare is .Err(.Registry(_))
+        assert names_in(projects)? == "First"
+        assert names_in(root)? == "bare cfg projects theirs"
+        assert names_in(bare)? == ""
+        assert names_in(theirs)? == ".gitignore .zonda notes.txt"
+        assert names_in(std.path.join(theirs, ".zonda"))? == "keep"
+        assert std.sys.Fs.read_text(std.path.join(theirs, ".gitignore"))? == "build/"
+        assert loaded_registry(cfg)?.projects.len() == 1
+        // The project open before is still the one that is open.
+        assert maker.project == std.path.join(projects, "First")
+
+        // Nothing is in the way of trying again.
+        let _ = maker.create_project_result(facts, lock, "Second")?
+        let (again, _) = maker.told("/v1/projects/new", new_project_body(theirs, cfg))?
+        assert again.status == 200 && loaded_registry(cfg)?.projects.len() == 3
+    }
+}
+
+test "a new project is refused before a folder outside, or a project already there, is looked into" {
+    provide {
+        Machine, std.tasks.PoolTasks, media_import.MediaImportFfi,
+        render.Wgpu, render.Memory, render.WgpuCallbacks,
+        text.HarfBuzz, text.Memory, text.Pens, text.BundledFiles,
+        frames.FramesFfi, std.Unsafe
+    } {
+        let td = std.test.TempDir.with_prefix("zondad_mcp_outside_")?
+        defer std.test.TempDir.close_quiet(move td)
+        let root = std.sys.Fs.resolve(td.path())?
+        let cfg = std.path.join(root, "cfg")
+        let projects = std.path.join(root, "projects")
+        let facts = project_facts(cfg, projects)
+        let lock = std.sync.Shared.new_mutex<u8>(0u8)
+        defer std.sync.Shared.release_mutex<u8>(move lock)
+        let maker = Desk { project: "", session: .None }
+        let _ = maker.create_project_result(facts, lock, "Made")?
+
+        // Looking into either folder shows: its `.gitignore` can't be read.
+        let outside = std.path.join(root, "outside")
+        std.sys.Fs.make_dir_all(std.path.join(outside, ".gitignore"))?
+        std.sys.Fs.symlink(outside, std.path.join(projects, "link"))?
+        let made = std.path.join(projects, "Made")
+        std.sys.Fs.remove(std.path.join(made, ".gitignore"))?
+        std.sys.Fs.create_dir(std.path.join(made, ".gitignore"))?
+
+        for (name, why) in [("../outside", "invalid project name"), ("link", "path traversal"), ("Made", "project already exists at ")] {
+            let body = "{\"name\":${quoted(name)},\"projects_dir\":${quoted(projects)},\"config_dir\":${quoted(cfg)}}"
+            let by_app = try maker.told("/v1/projects/new", body)
+            assert by_app is .Err(e) && e.to_reply().body.contains(why)
+            let by_agent = try maker.create_project_result(facts, lock, name)
+            assert by_agent is .Err(e) && e.to_reply().body.contains(why)
+        }
+        for (dir, why) in [("${projects}/../outside", "path traversal"), (made.clone(), "project already exists at ")] {
+            let refused = try maker.told("/v1/projects/new", new_project_body(dir, cfg))
+            assert refused is .Err(e) && e.to_reply().body.contains(why)
+        }
+        assert names_in(outside)? == ".gitignore"
+        assert names_in(made)? == ".gitignore .zonda zonda.json"
+    }
+}
+
+test "a project that can't be made leaves the folder as it was" {
+    provide { Machine } {
+        let td = std.test.TempDir.with_prefix("zondad_mcp_unmade_")?
+        defer std.test.TempDir.close_quiet(move td)
+        let root = std.sys.Fs.resolve(td.path())?
+
+        // An ignore list that isn't text.
+        let odd = std.path.join(root, "odd")
+        std.sys.Fs.create_dir(odd)?
+        let odd_list: Vec<u8> = [0xffu8, 0xfeu8]
+        std.sys.Fs.write(std.path.join(odd, ".gitignore"), odd_list)?
+        let from_odd = try init_project(odd, "New", NOW)
+        assert from_odd is .Err(.Doc(.InvalidUtf8 { .. }))
+        assert names_in(odd)? == ".gitignore"
+        assert std.sys.Fs.read(std.path.join(odd, ".gitignore"))? == odd_list
+
+        // Something else is called `.zonda`.
+        let taken = std.path.join(root, "taken")
+        std.sys.Fs.create_dir(taken)?
+        std.sys.write_text(std.path.join(taken, ".zonda"), "mine")?
+        let from_taken = try init_project(taken, "New", NOW)
+        assert from_taken is .Err(.Doc(.NotADirectory { .. }))
+        assert names_in(taken)? == ".zonda"
+
+        // `zonda.json` can't be written: every temporary name for it is taken.
+        let (pid, _seed) = std.sys.Fs.temp_seed("zonda.json")
+        for ignored in [Option<str>.None, .Some("build/")] {
+            let full = std.path.join(root, if ignored is .None { "full" } else { "listed" })
+            std.sys.Fs.create_dir(full)?
+            if ignored is .Some(text) { std.sys.write_text(std.path.join(full, ".gitignore"), text)? }
+            for seq in 0..64u64 { std.sys.write_text(std.path.join(full, ".zonda.json.tmp.${pid}.${seq}"), "taken")? }
+            let before = names_in(full)?
+            let from_full = try init_project(full, "New", NOW)
+            assert from_full is .Err(.Doc(.Io { .. }))
+            assert names_in(full)? == before
+            if ignored is .Some(text) { assert std.sys.Fs.read_text(std.path.join(full, ".gitignore"))? == text }
+        }
+
+        // Somebody puts a file in the new `.zonda` before the project can be listed.
+        let cfg = std.path.join(root, "cfg")
+        std.sys.Fs.create_dir(cfg)?
+        let lock = std.sync.Shared.new_mutex<u8>(0u8)
+        defer std.sync.Shared.release_mutex<u8>(move lock)
+        let made = init_project(std.path.join(root, "shared"), "New", NOW)?
+        std.sys.write_text(std.path.join(made.folder, ".zonda/theirs"), "mine")?
+        set_folder_mode(cfg, 0o555u32)?
+        let unlisted = try open_new_project(made, cfg, lock)
+        set_folder_mode(cfg, 0o755u32)?
+        assert unlisted is .Err(.Registry(_))
+        assert names_in(made.folder)? == ".zonda"
+        assert std.sys.Fs.read_text(std.path.join(made.folder, ".zonda/theirs"))? == "mine"
+    }
+}
+
+test "a project that can't be deleted stays where it is and listed" {
+    provide { Machine } {
+        let td = std.test.TempDir.with_prefix("zondad_mcp_undeleted_")?
+        defer std.test.TempDir.close_quiet(move td)
+        let root = std.sys.Fs.resolve(td.path())?
+        let cfg = std.path.join(root, "cfg")
+        let projects = std.path.join(root, "projects")
+        let facts = project_facts(cfg, projects)
+        let lock = std.sync.Shared.new_mutex<u8>(0u8)
+        defer std.sync.Shared.release_mutex<u8>(move lock)
+        let maker = Desk { project: "", session: .None }
+        let _ = maker.create_project_result(facts, lock, "Keep Me")?
+        let folder = std.path.join(projects, "Keep Me")
+        let trash = ensure_checked_trash_dir(cfg)?
+        let list = std.sys.Fs.read_text(std.path.join(cfg, "projects.json"))?
+
+        // First the list can't be saved, then the folder can't be moved.
+        for locked in [cfg.clone(), projects.clone()] {
+            set_folder_mode(locked, 0o555u32)?
+            let failed = try trash_registered_project(cfg, folder, "Keep Me", lock)
+            set_folder_mode(locked, 0o755u32)?
+            assert failed is .Err(_)
+            assert names_in(projects)? == "Keep Me"
+            assert loaded_title(folder)? == "Keep Me"
+            assert names_in(trash)? == ""
+            assert std.sys.Fs.read_text(std.path.join(cfg, "projects.json"))? == list
+        }
+
+        let (_, trashed_to) = trash_registered_project(cfg, folder, "Keep Me", lock)?
+        assert loaded_title(trashed_to)? == "Keep Me" && loaded_registry(cfg)?.projects.is_empty()
+    }
 }

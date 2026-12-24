@@ -36,6 +36,11 @@ pub const MAX_CONFIG_DESC_BYTES: u64 = 320
 /// Default maximum JSON container (`{` / `[`) nesting depth allowed for ACP messages.
 pub const DEFAULT_MAX_ACP_JSON_DEPTH: u64 = 64
 
+/// Maximum number of JSON values and object keys in one ACP message: as many as fit into 1 MiB.
+/// Read into memory, small values take far more room than their text. Only a message with large
+/// texts, such as images, can therefore make use of a larger `AcpLimits.max_message_bytes`.
+pub const MAX_ACP_JSON_VALUES: u64 = DEFAULT_MAX_ACP_MESSAGE_BYTES / 2
+
 /// Default maximum byte size allowed when loading a persisted `.zonda/chats/<id>.json` file (4 MiB).
 pub const DEFAULT_MAX_CHAT_FILE_BYTES: u64 = 4 * 1024 * 1024
 
@@ -54,7 +59,10 @@ pub const DEFAULT_SHUTDOWN_GRACE_MS: u64 = 2_000
 /// Resource limits enforced on ACP stdio transport messages and child shutdown.
 @derive(Copy, Eq, Show)
 pub struct AcpLimits {
+    /// What the agent may send in one message.
     pub max_message_bytes: u64 = DEFAULT_MAX_ACP_MESSAGE_BYTES
+    /// What the agent is sent in one request that is not a prompt.
+    pub max_outbound_rpc_bytes: u64 = DEFAULT_MAX_ACP_MESSAGE_BYTES
     pub max_outbound_prompt_bytes: u64 = DEFAULT_MAX_OUTBOUND_PROMPT_BYTES
     pub max_json_depth: u64 = DEFAULT_MAX_ACP_JSON_DEPTH
     pub shutdown_grace_ms: u64 = DEFAULT_SHUTDOWN_GRACE_MS
@@ -76,9 +84,17 @@ pub fn ChatParseLimits.default() -> ChatParseLimits { ChatParseLimits {} }
 /// before deserializing, ignoring braces inside string literals.
 /// Ported from `crates/zonda-acp/src/bounds.rs`.
 pub fn validate_json_depth(bytes: [u8], max_depth: u64) fails { AcpError } {
+    validate_json_shape(bytes, max_depth, std.u64.MAX)?
+}
+
+/// As [[validate_json_depth]], and also refuses more than `max_values` values and object keys.
+pub fn validate_json_shape(bytes: [u8], max_depth: u64, max_values: u64) fails { AcpError } {
     let in_string = false
     let escaped = false
     let depth: u64 = 0
+    let values: u64 = 1
+    // Right behind a `{` or `[`, where a first member may follow.
+    let is_open = false
 
     for i in 0..bytes.len {
         let byte = bytes[i]
@@ -93,9 +109,17 @@ pub fn validate_json_depth(bytes: [u8], max_depth: u64) fails { AcpError } {
             continue
         }
 
+        if byte == ' ' || byte == '\n' || byte == '\r' || byte == '\t' { continue }
+        if byte == ',' || byte == ':' || (is_open && byte != '}' && byte != ']') {
+            values += 1
+            if values > max_values {
+                fail AcpError.Protocol { reason: "ACP message holds more than $max_values JSON values" }
+            }
+        }
+        is_open = byte == '{' || byte == '['
         if byte == '"' {
             in_string = true
-        } else if byte == '{' || byte == '[' {
+        } else if is_open {
             if depth < std.u64.MAX { depth += 1 }
             if depth > max_depth {
                 fail AcpError.NestingTooDeep { max_depth }

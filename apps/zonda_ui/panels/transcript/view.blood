@@ -3,6 +3,10 @@
 /// Ported from `crates/zonda-ui/src/transcript_view.rs`.
 namespace zonda_ui.panels.transcript
 
+priv const WORD_ROW_H: f32 = 26.0
+priv const WORD_ROW_PAD: f32 = 8.0
+priv const WORD_GAP: f32 = 8.0
+
 /// Renders the clickable Whisper Transcript tab inside `slot-chat-content`.
 pub fn view(mut v: ui.View<Msg>, s: State, desk: zonda_ui.Desk) {
     let t = desk.theme
@@ -42,27 +46,18 @@ pub fn view(mut v: ui.View<Msg>, s: State, desk: zonda_ui.Desk) {
         view_action_toolbar(mut v, s, tr_view, desk, t)
 
         if s.panel.error() is .Some(err) {
-            kit.banner(mut v, "transcript-error-banner", .Error, err, t)
+            zonda_ui.banner(mut v, "transcript-error-banner", .Error, err, zonda_ui.panels.inspector.inspector_inner_width(mut v, desk), desk, text_msg)
         } else if s.panel.notice() is .Some(notice) {
-            kit.banner(mut v, "transcript-notice-banner", .Success, notice, t)
+            zonda_ui.banner(mut v, "transcript-notice-banner", .Success, notice, zonda_ui.panels.inspector.inspector_inner_width(mut v, desk), desk, text_msg)
         }
 
-        let trimmed_q = s.find_query.trim()
-        let find_q = if s.find_open && !trimmed_q.is_empty() {
-            std.text.lower("${trimmed_q}")
-        } else {
-            ""
+        // The row of the word that the find bar is at.
+        let found: Option<u64> = .None
+        if s.find_open && s.find_active_match is .Some(at) {
+            let matches = transcript_find_match_indices(tr_view, s.find_query)
+            if at < matches.len() { found = .Some(matches[at]) }
         }
-        let active_find_match: Option<u64> = if find_q.is_empty() {
-            .None
-        } else {
-            let total = transcript_find_match_indices(tr_view, s.find_query).len()
-            match s.find_active_match {
-                .Some(idx) if idx < total => .Some(idx)
-                _ => .None
-            }
-        }
-        view_word_list(mut v, tr_view, desk, t, find_q, active_find_match)
+        view_word_list(mut v, tr_view, desk, t, found)
 
         if tr_view.truncated_word_count > 0u64 {
             let args = zonda.i18n.Args.new()
@@ -564,13 +559,32 @@ priv fn view_action_toolbar(
     }
 }
 
+/// The font of the word in this row, for drawing it and for finding its letters. `found` is the row that the find bar is at.
+priv fn word_font(words: Vec<TranscriptWordRow>, row: u64, found: Option<u64>) -> ui.Font {
+    kit.sans(12.0, if words[row].is_selected || found == .Some(row) { ui.FACE_SEMIBOLD } else { ui.FACE_MEDIUM })
+}
+
+priv fn index_font() -> ui.Font { kit.mono_tabular(10.5) }
+
+/// All words as one text to select, though each has a row to press.
+priv fn words_page(mut v: ui.View<Msg>, tr_view: ActiveTranscriptView, found: Option<u64>, ts_col_width: f32, list_w: f32, desk: zonda_ui.Desk) -> kit.TextPage {
+    let word_x = WORD_ROW_PAD + ts_col_width + WORD_GAP
+    let page = kit.TextPage.new()
+    for i in 0u64..tr_view.words.len() {
+        let word = tr_view.words[i]
+        let idx_w = std.f32.ceil(v.measure_text("#${word.index}", index_font()))
+        let at = ui.Rect.new(word_x, i.to_f32() * WORD_ROW_H, std.num.max<f32>(list_w - word_x - WORD_GAP - idx_w - WORD_ROW_PAD, 1.0), WORD_ROW_H)
+        page.add_line(word.text, word_font(tr_view.words, i, found), at, " ", desk.text) { part, font => v.measure_text(part, font) }
+    }
+    page
+}
+
 priv fn view_word_list(
     mut v: ui.View<Msg>,
     tr_view: ActiveTranscriptView,
     desk: zonda_ui.Desk,
     t: kit.Theme,
-    find_query: str,
-    active_find_match: Option<u64>,
+    found: Option<u64>,
 ) {
     let one_hour_res = try zonda.time.Ticks.from_seconds(3_600i64)
     let one_hour = match one_hour_res {
@@ -579,11 +593,17 @@ priv fn view_word_list(
     }
     let ts_col_width: f32 = if tr_view.timeline_duration >= one_hour { 84.0 } else { 64.0 }
 
+    let list_w = zonda_ui.panels.inspector.inspector_inner_width(mut v, desk)
+    let spot = kit.TextSpot { owner: "transcript/${tr_view.transcript_id}", width: list_w }
+    let part: Option<kit.TextSpan> = if v.is_probe { .None } else { desk.text.selected_in(spot.owner) }
+    let page = if part is .Some(_) { words_page(mut v, tr_view, found, ts_col_width, list_w, desk) } else { kit.TextPage.new() }
+
     v.col("transcript-word-list", ui.Box { w: .Fill, h: .Hug }) { mut v =>
         probe.name(mut v, "transcript-word-list")
 
-        let match_cursor: u64 = 0u64
-        for word in tr_view.words {
+        for row_ix in 0u64..tr_view.words.len() {
+            let word = tr_view.words[row_ix]
+            let row_y = row_ix.to_f32() * WORD_ROW_H
             let idx = word.index
             let seek_tick = word.timeline_start
             let ts_label = format_transcript_timestamp(word.timeline_start)
@@ -592,20 +612,12 @@ priv fn view_word_list(
             let is_selected = word.is_selected
             let word_text = word.text.clone()
 
-            let is_active_match = if !find_query.is_empty()
-                && std.text.lower(word_text).contains(find_query)
-            {
-                let ordinal = match_cursor
-                match_cursor += 1u64
-                active_find_match == .Some(ordinal)
-            } else {
-                false
-            }
+            let is_active_match = found == .Some(row_ix)
 
             let row_key = transcript_word_key(idx)
             let row_title = "$ts_label $word_text"
             let row_bg = if is_active_match || is_selected { t.bg_surface_raised } else { t.bg_canvas }
-            v.row(row_key, ui.Box { w: .Fill, h: .Fixed { pt: 26.0 }, align: .Center, style: v.style(zonda_ui.pressable(row_bg, t.bg_surface_hover, t, ui.Insets.xy(8.0, 3.0))) }) { mut v =>
+            v.row(row_key, ui.Box { w: .Fill, h: .Fixed { pt: WORD_ROW_H }, align: .Center, style: v.style(zonda_ui.pressable(row_bg, t.bg_surface_hover, t, ui.Insets.xy(WORD_ROW_PAD, 3.0))) }) { mut v =>
                 v.on_click(.ClickWord { index: idx, seek_tick })
                 let flags = if is_selected { ui.SELECTABLE | ui.SELECTED } else { ui.SELECTABLE }
                 v.describe(flags, "")
@@ -613,19 +625,15 @@ priv fn view_word_list(
                 probe.note(mut v, .Role, "listitem")
                 probe.note(mut v, .Label, row_title)
                 probe.note(mut v, .Help, tooltip)
+                if part is .Some(span) { page.paint_line(mut v, row_ix, span, 0.0, -row_y, t) }
 
-                v.row("content", ui.Box { w: .Fill, h: .Hug, gap: 8.0, align: .Center }) { mut v =>
+                v.row("content", ui.Box { w: .Fill, h: .Hug, gap: WORD_GAP, align: .Center }) { mut v =>
                     let ts_st = v.style(ui.Style {
                         font: kit.mono_tabular(10.5)
                         color: .Some(t.text_muted)
                     })
                     v.text_box("ts", ts_label, .Fixed { pt: ts_col_width }, .Hug, ts_st)
 
-                    let word_face = if is_selected || is_active_match {
-                        ui.FACE_SEMIBOLD
-                    } else {
-                        ui.FACE_MEDIUM
-                    }
                     let word_color = if is_active_match {
                         t.accent_amber
                     } else if is_selected {
@@ -634,19 +642,21 @@ priv fn view_word_list(
                         t.text_secondary
                     }
                     let word_st = v.style(ui.Style {
-                        font: kit.sans(12.0, word_face)
+                        font: word_font(tr_view.words, row_ix, found)
                         color: .Some(word_color)
                     })
                     v.text_box("word", word_text, .Fill, .Hug, word_st)
+                    kit.mark_text(mut v)
 
-                    let idx_font = kit.mono_tabular(10.5)
                     let idx_st = v.style(ui.Style {
-                        font: idx_font
+                        font: index_font()
                         color: .Some(t.text_muted)
                     })
-                    zonda_ui.unbroken(mut v, "idx", idx_label, idx_font, idx_st)
+                    zonda_ui.unbroken(mut v, "idx", idx_label, index_font(), idx_st)
                 }
             }
+            if kit.is_asked(v, row_key) { page = words_page(mut v, tr_view, found, ts_col_width, list_w, desk) }
+            v.on_input { move ev => kit.on_row_input(ev, ev.x, ev.y + row_y, page, spot, desk.text, text_msg, .ClickWord { index: idx, seek_tick }) }
         }
     }
 }

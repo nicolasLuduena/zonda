@@ -73,6 +73,8 @@ pub linear struct AcpSession {
     priv next_permission: u64
     priv queued_items: Vec<QueuedTurnEntry>
     priv queue_head: u64
+    /// [[queued_event_bytes]] of what is queued.
+    priv queued_bytes: u64
     priv stdout_buf: std.bytes.Bytes
     priv stderr_tail: std.bytes.Bytes
     priv stderr_eof: bool
@@ -204,6 +206,7 @@ priv fn AcpSession.spawn_with_context_options(
         next_permission: 0,
         queued_items: [],
         queue_head: 0,
+        queued_bytes: 0,
         stdout_buf: std.bytes.Bytes.new(),
         stderr_tail: std.bytes.Bytes.new(),
         stderr_eof: false,
@@ -525,6 +528,7 @@ priv fn AcpSession.start_prompt_blocks_with_limit(
     // Clear any stale end-of-turn marker from a previous turn before activating the new one.
     s.queued_items.clear()
     s.queue_head = 0
+    s.queued_bytes = 0
     s.active_turn = .Some(ActiveTurn { request_id })
 
     let write_attempt = try s.write_raw_line_within(msg_line, std.sys.Clock.now() + HANDSHAKE_TIMEOUT_NS)
@@ -808,9 +812,12 @@ priv fn AcpSession.push_queued_streaming(mut s: AcpSession, move entry: QueuedTu
     if s.queue_head > 0 && s.queued_items.len() >= MAX_QUEUED_ITEMS {
         s.compact_queue()
     }
-    if s.queued_len() >= MAX_QUEUED_ITEMS {
+    // Once there is no room nothing more gets in until something is taken out, so that what is kept
+    // has no gaps.
+    if s.queued_len() >= MAX_QUEUED_ITEMS || s.queued_bytes >= MAX_QUEUED_BYTES {
         return ()
     }
+    if entry is .Item(.Event(event)) { s.queued_bytes += queued_event_bytes(event) }
     s.queued_items.push(move entry)
 }
 
@@ -832,6 +839,7 @@ priv fn AcpSession.pop_queued(mut s: AcpSession) -> Option<QueuedTurnEntry> {
     let idx = s.queue_head
     s.queue_head += 1
     let item = std.Vec.replace(mut s.queued_items, idx, .EndOfTurn) ?? .EndOfTurn
+    if item is .Item(.Event(event)) { s.queued_bytes -= queued_event_bytes(event) }
     if s.queue_head >= s.queued_items.len() {
         s.queued_items.clear()
         s.queue_head = 0
@@ -896,10 +904,10 @@ priv fn AcpSession.send_rpc(
     s.next_id = sat_add_u64(s.next_id, 1)
 
     let msg = "{\"jsonrpc\":\"2.0\",\"id\":$request_id,\"method\":${std.json.encode(method)},\"params\":$params_json}"
-    if msg.len() > s.limits.max_message_bytes {
+    if msg.len() > s.limits.max_outbound_rpc_bytes {
         fail AcpError.MessageTooLarge {
             actual: msg.len(),
-            max: s.limits.max_message_bytes,
+            max: s.limits.max_outbound_rpc_bytes,
         }
     }
 
@@ -965,8 +973,8 @@ priv fn AcpSession.parse_incoming_frame(
     line: Vec<u8>,
 ) -> std.json.Value fails { AcpError } {
     let bytes = line.view_of()
-    let depth_res = try validate_json_depth(bytes, s.limits.max_json_depth)
-    if depth_res is .Err(err) {
+    let shape_res = try validate_json_shape(bytes, s.limits.max_json_depth, MAX_ACP_JSON_VALUES)
+    if shape_res is .Err(err) {
         s.closed = true
         s.fail_active_turn(err.clone())
         fail err
@@ -1397,9 +1405,12 @@ priv fn AcpSession.read_bounded_line_until(
 ) -> LineRead needs { std.sys.Process, std.sys.Clock } fails { AcpError } {
     let max_bytes = s.limits.max_message_bytes
     let nonblock_reads: u64 = 0
+    // The start of the buffer that has no newline, so that a large message is searched once.
+    let searched: u64 = 0
     loop {
         let buf_view = s.stdout_buf.view_of()
-        if std.bytes.find_byte_opt(buf_view, '\n') is .Some(nl_pos) {
+        if std.bytes.find_byte_opt(buf_view[searched..], '\n') is .Some(found) {
+            let nl_pos = searched + found
             if nl_pos > max_bytes {
                 s.stdout_buf.consume(nl_pos + 1)
                 fail AcpError.MessageTooLarge { actual: nl_pos, max: max_bytes }
@@ -1410,6 +1421,7 @@ priv fn AcpSession.read_bounded_line_until(
             s.stdout_buf.consume(nl_pos + 1)
             return .Line(move out)
         }
+        searched = buf_view.len
         if buf_view.len > max_bytes {
             let actual = buf_view.len
             s.stdout_buf.clear()

@@ -3,7 +3,7 @@
 /// so they can't disagree about where a line breaks.
 ///
 /// Characters are placed left to right. Right-to-left text is drawn correctly, but its caret and
-/// its selection are approximate.
+/// its selection in fields are approximate. Text to read selects whole rows of it (#274).
 namespace kit
 
 /// Height of one row, which is what Rust's `TextArea` gives 12.5 pt text.
@@ -37,7 +37,7 @@ priv fn ascii_cell(text: str, at: u64, end: u64) -> Option<(bool, u64)> {
     .None
 }
 
-priv fn GlyphWidths.known(w: GlyphWidths, text: str, at: u64, end: u64) -> Option<f32> {
+fn GlyphWidths.known(w: GlyphWidths, text: str, at: u64, end: u64) -> Option<f32> {
     if ascii_cell(text, at, end) is .Some((is_pair, cell)) {
         let wide = if is_pair { w.pair[cell] } else { w.single[cell] }
         return if wide < 0.0 { .None } else { .Some(wide) }
@@ -80,6 +80,14 @@ priv fn GlyphWidths.keep(mut w: GlyphWidths, text: str, at: u64, end: u64, wide:
     }
 }
 
+/// Remembers the width of an ASCII letter.
+@inline
+fn GlyphWidths.keep_letter(mut w: GlyphWidths, letter: u8, wide: f32) { w.single[letter.to_u64()] = wide }
+
+/// Remembers the width of two ASCII letters next to each other.
+@inline
+fn GlyphWidths.keep_pair(mut w: GlyphWidths, a: u8, b: u8, wide: f32) { w.pair[a.to_u64() * ASCII + b.to_u64()] = wide }
+
 /// The end of the character (grapheme cluster) that starts at `at`.
 priv fn next_cluster(text: str, at: u64) -> u64 {
     let n = text.len()
@@ -114,6 +122,20 @@ pub struct TextLayout {
 
 /// Wraps `text` to `width`. `measure` gives the width of what `widths` doesn't know.
 pub fn lay_out_text(text: str, width: f32, widths: GlyphWidths, measure: |str| -> f32) -> TextLayout {
+    lay_out(text, width, |_| false) { from, at, end =>
+        let whole = match widths.known(text, from, end) { .Some(w) => w, .None => measure("${text[from..end]}") }
+        let alone = if from == at { 0.0 } else {
+            match widths.known(text, from, at) { .Some(w) => w, .None => measure("${text[from..at]}") }
+        }
+        whole - alone
+    }
+}
+
+/// Wraps `text` to `width`. `advance(from, at, end)` says how much the character `at..end` adds to
+/// its line, after the character that starts at `from` (`at` itself at the start of a line).
+/// It is asked once for each character, in order. No row starts at an offset that `glued` holds
+/// for, unless a row is too narrow for what is glued.
+fn lay_out(text: str, width: f32, glued: |u64| -> bool, advance: |u64, u64, u64| -> f32) -> TextLayout {
     let out = TextLayout { at: Vec.with_capacity(text.len() + 1u64), x: Vec.with_capacity(text.len() + 1u64), rows: [] }
     let line_first: u64 = 0u64
     let x: f32 = 0.0
@@ -123,28 +145,24 @@ pub fn lay_out_text(text: str, width: f32, widths: GlyphWidths, measure: |str| -
         out.x.push(x)
         let end = next_cluster(text, at)
         if starts_newline(text, at) {
-            out.wrap(text, line_first, width)
+            out.wrap(text, line_first, width, glued)
             line_first = out.at.len()
             x = 0.0
         } else {
             let ix = out.at.len() - 1u64
             let from = if ix > line_first { out.at[ix - 1u64] } else { at }
-            let whole = match widths.known(text, from, end) { .Some(w) => w, .None => measure("${text[from..end]}") }
-            let alone = if from == at { 0.0 } else {
-                match widths.known(text, from, at) { .Some(w) => w, .None => measure("${text[from..at]}") }
-            }
-            x += std.num.max<f32>(whole - alone, 0.0)
+            x += std.num.max<f32>(advance(from, at, end), 0.0)
         }
         at = end
     }
     out.at.push(text.len())
     out.x.push(x)
-    out.wrap(text, line_first, width)
+    out.wrap(text, line_first, width, glued)
     out
 }
 
 /// Adds the rows of the line whose characters are `first..`, up to the last one that is there.
-priv fn TextLayout.wrap(mut l: TextLayout, text: str, first: u64, width: f32) {
+priv fn TextLayout.wrap(mut l: TextLayout, text: str, first: u64, width: f32, glued: |u64| -> bool) {
     let last = l.at.len() - 1u64
     let from = first
     let fit = from
@@ -161,20 +179,20 @@ priv fn TextLayout.wrap(mut l: TextLayout, text: str, first: u64, width: f32) {
             continue
         }
         ix += 1u64
-        if ix < last && breaks_between(std.text.scalar_at(text, l.at[ix - 1u64]), std.text.scalar_at(text, l.at[ix])) { fit = ix }
+        if ix < last && breaks_between(std.text.scalar_at(text, l.at[ix - 1u64]), std.text.scalar_at(text, l.at[ix])) && !glued(l.at[ix]) { fit = ix }
     }
     l.rows.push(TextRow { first: from, last, soft: false })
 }
 
-priv fn is_space(c: u32) -> bool { c == 32u32 || c == 9u32 }
+fn is_space(c: u32) -> bool { c == 32u32 || c == 9u32 }
 
 /// Scripts whose lines may break between any two characters.
-priv fn is_ideograph(c: u32) -> bool {
+fn is_ideograph(c: u32) -> bool {
     c >= 0x2E80u32 && c <= 0x2FFFu32 || c >= 0x3040u32 && c <= 0x9FFFu32 || c >= 0xAC00u32 && c <= 0xD7A3u32
         || c >= 0xF900u32 && c <= 0xFAFFu32 || c >= 0x1F000u32 && c <= 0x1FAFFu32 || c >= 0x20000u32 && c <= 0x3FFFFu32
 }
 
-priv fn is_wordy(c: u32) -> bool {
+fn is_wordy(c: u32) -> bool {
     match std.text.Char.check(c) { .Some(ch) => std.text.is_alphanumeric(ch), .None => false }
 }
 
@@ -242,6 +260,9 @@ pub fn TextLayout.row_of(l: TextLayout, pos: TextPos) -> u64 {
     if pos.upstream && lo > 0u64 && l.rows[lo].first == ix && l.rows[lo - 1u64].soft { lo - 1u64 } else { lo }
 }
 
+/// How far the character that starts at `at` is from the left edge of `row`, which holds it.
+fn TextLayout.x_in(l: TextLayout, row: u64, at: u64) -> f32 { l.x[l.index_of(at)] - l.x[l.rows[row].first] }
+
 /// Where the caret stands: its distance from the left edge, and its row.
 pub fn TextLayout.caret(l: TextLayout, pos: TextPos) -> (f32, u64) {
     let row = l.row_of(pos)
@@ -264,6 +285,27 @@ pub fn TextLayout.nearest(l: TextLayout, row: u64, x: f32) -> TextPos {
     let ix = if lo > r.first && want - l.x[lo - 1u64] < l.x[lo] - want { lo - 1u64 } else { lo }
     TextPos { at: l.at[ix], upstream: r.soft && ix == r.last }
 }
+
+/// Where the letter under `x` starts in `row`: its first or last letter for a point beside it.
+fn TextLayout.letter_at(l: TextLayout, row: u64, x: f32) -> u64 {
+    let r = l.rows[row]
+    let ix = r.first
+    while ix + 1u64 < r.last && l.x[ix + 1u64] - l.x[r.first] <= x { ix += 1u64 }
+    l.at[ix]
+}
+
+/// The characters around the one that starts at `at` for which `belongs(at)` holds as well, as
+/// their first and last byte. Nothing at the end of the text.
+fn TextLayout.run_around(l: TextLayout, at: u64, belongs: |u64| -> bool) -> (u64, u64) {
+    let last = l.at.len() - 1u64
+    let from = l.index_of(at)
+    let to = from
+    while to < last && belongs(l.at[to]) { to += 1u64 }
+    while from > 0u64 && to > from && belongs(l.at[from - 1u64]) { from -= 1u64 }
+    (l.at[from], l.at[to])
+}
+
+fn TextLayout.row_end(l: TextLayout, row: u64) -> u64 { l.at[l.rows[row].last] }
 
 /// The place nearest to a point of the text: beyond its first and last row, one in that row.
 pub fn TextLayout.hit(l: TextLayout, x: f32, y: f32) -> TextPos {

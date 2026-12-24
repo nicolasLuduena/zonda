@@ -1,0 +1,165 @@
+/// The pictures that `render_frame` puts into its answers, for real renders.
+namespace zondad
+
+/// A project with the page `page` (Deliverable `d`) that is all noise, which no encoder makes small.
+/// The upper half of a `see_through` one is empty.
+fn noisy_project(root: str, width: u32, height: u32, see_through: bool) -> str needs { std.sys.Fs } fails { EditError, render.RenderError, std.sys.IoError } {
+    let folder = init_project_in(root, "noise-${width}", NOW)?.folder
+    let total = width.to_u64() * height.to_u64()
+    let pixels: Vec<u8> = Vec.with_capacity(total * 4)
+    let state: u32 = 1
+    for i in 0..total {
+        // xorshift32
+        state = state ^ (state << 13)
+        state = state ^ (state >> 17)
+        state = state ^ (state << 5)
+        let is_empty = see_through && i < total / 2
+        pixels.push(if is_empty { 0u8 } else { (state & 255).to_u8() })
+        pixels.push(if is_empty { 0u8 } else { ((state >> 8) & 255).to_u8() })
+        pixels.push(if is_empty { 0u8 } else { ((state >> 16) & 255).to_u8() })
+        pixels.push(if is_empty { 0u8 } else { 255u8 })
+    }
+    let png = render.encode_png_rgba8_bytes(render.RgbaImageBuffer.new(width, height, move pixels)?)?
+    std.sys.Fs.make_dir_all("${folder}/assets")?
+    let media = "{\"id\":\"m\",\"kind\":\"image\",\"storage\":\"copied_asset\",\"asset_path\":\"assets/m.png\",\"sha256\":\"${zonda.doc.sha256_bytes(png)}\",\"size_bytes\":${png.len()},\"width\":${width},\"height\":${height}}"
+    std.sys.Fs.write("${folder}/assets/m.png", png)?
+    let middle = "{\"x\":${width / 2}.0,\"y\":${height / 2}.0,\"scale_x\":1.0,\"scale_y\":1.0,\"rotation_deg\":0.0}"
+    let layer = "{\"id\":\"l\",\"name\":\"L\",\"visible\":true,\"opacity\":1.0,\"transform\":${middle},\"content\":{\"kind\":\"image\",\"media_id\":\"m\"}}"
+    let page = "{\"id\":\"p\",\"name\":\"P\",\"width\":${width},\"height\":${height},\"background\":{\"r\":0.0,\"g\":0.0,\"b\":0.0,\"a\":${if see_through { "0.0" } else { "1.0" }}},\"layers\":[${layer}]}"
+    let text = "{\"schema_version\":1,\"title\":\"Noise\",\"created_at\":\"${NOW}\",\"updated_at\":\"${NOW}\",\"media\":{\"m\":${media}},\"compositions\":{\"c\":{\"id\":\"c\",\"name\":\"C\",\"body\":{\"kind\":\"static\",\"pages\":[${page}]}}},\"deliverables\":{\"d\":{\"id\":\"d\",\"name\":\"D\",\"composition_id\":\"c\",\"format\":\"png\",\"width\":${width},\"height\":${height}}},\"ext\":{}}"
+    let project = try { zonda.doc.Project.from_json_bytes(std.bytes.of_str(text))? } catch { e => fail EditError.Doc(e) }
+    let _ = try { zonda.doc.save_project_dir(folder, project)? } catch { e => fail EditError.Doc(e) }
+    folder
+}
+
+/// What an agent gets from `render_frame`.
+struct Seen { mime: str, bytes: Vec<u8>, picture: render.RgbaImageBuffer, structured: std.json.Value, file: Vec<u8> }
+
+fn Seen.text(s: Seen, name: str) -> str {
+    match s.structured.get_view(name) { .Some(v) => zonda.acp.encode_json_value_canonical(v), .None => "" }
+}
+
+/// The type of the preview the structured result tells about.
+fn Seen.preview_mime(s: Seen) -> str {
+    let .Some(preview) = s.structured.get_view("inline_preview") else { return "" }
+    match preview.get_view("mime_type") { .Some(v) => v.as_str() ?? "", .None => "" }
+}
+
+/// The member `name` of the preview the structured result tells about, or 0.
+fn Seen.preview(s: Seen, name: str) -> u64 {
+    let .Some(preview) = s.structured.get_view("inline_preview") else { return 0 }
+    match preview.get_view(name) { .Some(v) => v.as_u64() ?? 0, .None => 0 }
+}
+
+fn Desk.seen(mut d: Desk, more: str) -> Seen needs {
+    std.sys.Clock, std.sys.Fs, std.sys.Process, std.sys.Random, std.sys.Stdio,
+    media_import.MediaImportFfi, render.Wgpu, render.Memory, render.WgpuCallbacks, text.TextFfi, frames.FramesFfi, std.Unsafe
+} fails { Failure, zonda.acp.AcpError, render.RenderError, std.sys.IoError } {
+    let lock = std.sync.Shared.new_mutex<u8>(0u8)
+    defer { std.sync.Shared.release_mutex<u8>(move lock) }
+    let cache = std.sync.Shared.new_mutex<PluginCache>(PluginCache.new(false))
+    defer { std.sync.Shared.release_mutex<PluginCache>(move cache) }
+    let chats = std.sync.Mutex.new(Chats.new())
+    defer { Chats.release(std.sync.Mutex.into_inner(move chats)) }
+    let args = "{\"deliverable_id\":\"d\",\"page_index\":0${more}}"
+    let sorted = sort_call(std.bytes.of_str(call_text("render_frame", args)), .Agent { project: d.project.clone(), room: 0 }, no_settings())
+    let .Queued { call, .. } = sorted else { fail Failure { message: "render_frame is not queued" } }
+    let (reply, _) = d.use_tool(call, Facts { pid: 1, stopping: false }, lock, cache, chats)
+    let answer = zonda.acp.parse_json_strict(reply.body)?
+    let .Some(result) = answer.get_view("result") else { fail Failure { message: "no result" } }
+    let .Some(structured) = result.get_view("structuredContent") else { fail Failure { message: "refused: ${reply.body}" } }
+    let .Some(content) = result.get_view("content") else { fail Failure { message: "no content" } }
+    let .Some(block) = content.at_view(0) else { fail Failure { message: "no block" } }
+    let .Some(data) = block.get_view("data") else { fail Failure { message: "no inline picture: ${zonda.acp.encode_json_value_canonical(structured)}" } }
+    let .Some(mime) = block.get_view("mimeType") else { fail Failure { message: "no MIME type" } }
+    let bytes = std.enc.base64_decode_vec(std.bytes.of_str(data.as_str() ?? ""), .Standard) ?? fail Failure { message: "not Base64" }
+    let path = match structured.get_view("output_path") { .Some(v) => v.as_str() ?? "", .None => "" }
+    Seen { mime: mime.as_str() ?? "", picture: render.decode_image_bytes(bytes)?, bytes, structured: structured.to_owned(), file: std.sys.Fs.read(path)? }
+}
+
+/// What is told about the file is about the file: full size, and its own checksum.
+fn Seen.tells_of_file(s: Seen, width: u32, height: u32) -> bool {
+    let whole = render.decode_png_bytes(s.file) ?? return false
+    whole.width == width && whole.height == height
+        && s.text("width") == "${width}" && s.text("height") == "${height}"
+        && s.text("png_bytes") == "${s.file.len()}" && s.text("mime_type") == "\"image/png\""
+        && s.text("sha256") == "\"${zonda.doc.sha256_bytes(s.file)}\"" && s.text("inline_image_omitted") == "false"
+}
+
+const INLINE_LIMIT: u64 = 524_288
+
+test "a frame that is not large is inline as it is in the cache" {
+    provide {
+        Machine, media_import.MediaImportFfi, render.Wgpu, render.Memory, render.WgpuCallbacks,
+        text.HarfBuzz, text.Memory, text.Pens, text.BundledFiles, frames.FramesFfi, std.Unsafe
+    } {
+        let td = std.test.TempDir.with_prefix("zondad_preview_")?
+        defer std.test.TempDir.close_quiet(move td)
+        let d = desk_for(noisy_project(td.path(), 64, 48, false)?)?
+        let seen = d.seen("")?
+        assert seen.mime == "image/png" && seen.bytes == seen.file && seen.tells_of_file(64, 48)
+        assert seen.structured.get_view("inline_preview") is .None
+    }
+}
+
+/// Its PNG is over 2 MiB, up to which pictures used to be inline.
+test "a large opaque frame is inline as a small JPEG, also from the snapshot's cache" {
+    provide {
+        Machine, media_import.MediaImportFfi, render.Wgpu, render.Memory, render.WgpuCallbacks,
+        text.HarfBuzz, text.Memory, text.Pens, text.BundledFiles, frames.FramesFfi, std.Unsafe
+    } {
+        let td = std.test.TempDir.with_prefix("zondad_preview_")?
+        defer std.test.TempDir.close_quiet(move td)
+        let folder = noisy_project(td.path(), 1080, 1920, false)?
+        let d = desk_for(folder)?
+        let (created, _) = d.called("create_snapshot", "{\"label\":\"Noise\"}")?
+        assert created.contains("\"snap-000001\"")
+        for more in ["", ",\"snapshot_id\":\"snap-000001\"", ",\"snapshot_id\":\"snap-000001\""] {
+            let seen = d.seen(more)?
+            assert seen.file.len() > 2 * 1024 * 1024 && seen.tells_of_file(1080, 1920)
+            assert seen.mime == "image/jpeg" && seen.preview_mime() == "image/jpeg" && seen.bytes.len() <= INLINE_LIMIT
+            let width = seen.picture.width.to_i64()
+            let height = seen.picture.height.to_i64()
+            assert width >= 270 && (width * 1920 - height * 1080).abs() <= 1920
+            assert seen.preview("width") == width.to_u64() && seen.preview("height") == height.to_u64()
+            assert seen.preview("bytes") == seen.bytes.len()
+        }
+        // The canvas shows the frame itself: its PNG, or none for it to read the file.
+        let (reply, _) = d.told("/v1/projects/render-frame", "{\"project_dir\":${quoted(folder)},\"deliverable_id\":\"d\",\"target\":{\"kind\":\"page\",\"page_index\":0}}")?
+        assert reply.status == 200 && reply.body.contains("\"mime_type\":\"image/png\"") && !reply.body.contains("png_base64")
+    }
+}
+
+test "a frame a bit too large to be inline is a preview for the agent and whole for the canvas" {
+    provide {
+        Machine, media_import.MediaImportFfi, render.Wgpu, render.Memory, render.WgpuCallbacks,
+        text.HarfBuzz, text.Memory, text.Pens, text.BundledFiles, frames.FramesFfi, std.Unsafe
+    } {
+        let td = std.test.TempDir.with_prefix("zondad_preview_")?
+        defer std.test.TempDir.close_quiet(move td)
+        let folder = noisy_project(td.path(), 480, 640, false)?
+        let d = desk_for(folder)?
+        let seen = d.seen("")?
+        assert seen.file.len() > INLINE_LIMIT && seen.file.len() < 2 * 1024 * 1024 && seen.tells_of_file(480, 640)
+        assert seen.mime == "image/jpeg" && seen.bytes.len() <= INLINE_LIMIT
+        let (reply, _) = d.told("/v1/projects/render-frame", "{\"project_dir\":${quoted(folder)},\"deliverable_id\":\"d\",\"target\":{\"kind\":\"page\",\"page_index\":0}}")?
+        assert reply.body.contains("\"mime_type\":\"image/png\"") && reply.body.contains(zonda.acp.base64_encode(seen.file))
+    }
+}
+
+test "a large transparent frame keeps its transparency in the preview" {
+    provide {
+        Machine, media_import.MediaImportFfi, render.Wgpu, render.Memory, render.WgpuCallbacks,
+        text.HarfBuzz, text.Memory, text.Pens, text.BundledFiles, frames.FramesFfi, std.Unsafe
+    } {
+        let td = std.test.TempDir.with_prefix("zondad_preview_")?
+        defer std.test.TempDir.close_quiet(move td)
+        let d = desk_for(noisy_project(td.path(), 900, 600, true)?)?
+        let seen = d.seen("")?
+        assert seen.file.len() > INLINE_LIMIT && seen.tells_of_file(900, 600)
+        assert seen.mime == "image/png" && seen.preview_mime() == "image/png" && seen.bytes.len() <= INLINE_LIMIT
+        let picture = seen.picture
+        assert (picture.width.to_i64() * 600 - picture.height.to_i64() * 900).abs() <= 900
+        assert picture.pixels[3] == 0 && picture.pixels[picture.pixels.len() - 1] == 255
+    }
+}
