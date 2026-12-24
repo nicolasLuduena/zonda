@@ -1,0 +1,88 @@
+/// What pointing at a row shows on the canvas. Pressing the row does the same change: both come from the
+/// builder that the row's own panel uses, with the same words.
+namespace zonda_ui.panels.palette
+
+/// None for a row that changes nothing on the canvas, or whose result nobody can know before.
+fn point_of(action: PaletteAction, sizes: [zonda_ui.panels.presets.PlatformPresetItem], desk: zonda_ui.Desk) -> Option<zonda_ui.Ask> {
+    match action {
+        .Make(choice) => .Some(choice.point())
+        .RestoreTimeTravelSnapshot { snapshot_id, label } => .Some(.Preview { label: label.clone(), change: .Snapshot(snapshot_id.clone()) })
+        .ApplyPlatformPreset { preset_id } => asked(size_of(preset_id, sizes, desk))
+        .InsertShape { preset } => asked(quick_shape_choice(preset, desk))
+        .ToggleLayerVisibility => if picked_layer(desk) is .Some(one) { asked(visibility_choice(one.target, desk)) } else { .None }
+        .MoveLayer { direction } => if picked_layer(desk) is .Some(one) { asked(reorder_choice(one.target, direction, desk)) } else { .None }
+        .SplitClip | .TrimClip { .. } | .MoveClip { .. } | .RippleDeleteClip => asked(clip_choice(action, desk))
+        _ => .None
+    }
+}
+
+priv fn asked(choice: Option<zonda_ui.Choice>) -> Option<zonda_ui.Ask> { if choice is .Some(c) { .Some(c.point()) } else { .None } }
+
+fn size_of(preset_id: str, sizes: [zonda_ui.panels.presets.PlatformPresetItem], desk: zonda_ui.Desk) -> Option<zonda_ui.Choice> {
+    let .Some(comp_id) = desk.active_composition_id() else { return .None }
+    for one in sizes { if one.id == preset_id { return zonda_ui.panels.presets.size_choice(one, comp_id, desk) } }
+    .None
+}
+
+/// The change that the timeline makes for this row (`trigger_timeline_*` in its panel).
+fn clip_choice(action: PaletteAction, desk: zonda_ui.Desk) -> Option<zonda_ui.Choice> {
+    let .Some(m) = desk.mirror else { return .None }
+    let .Some(comp_id) = desk.active_composition_id() else { return .None }
+    let .Some(clip) = zonda_ui.panels.timeline.resolve_selected_clip(m.project, comp_id, desk.selected_timeline_clip) else { return .None }
+    if clip.is_audio { return .None }
+    let (track, id) = (clip.track_id.clone(), clip.clip_id.clone())
+    match action {
+        .SplitClip => {
+            let label = desk.say("timeline-tx-split")
+            let .Some((_, tx)) = zonda_ui.panels.timeline.build_split_clip_transaction(m.project, comp_id, track, id, desk.playhead, label) else { return .None }
+            zonda_ui.Choice.of("palette", desk.say("timeline-action-split"), .Some(tx))
+        }
+        .TrimClip { start: true } => {
+            let .Some(to) = zonda_ui.panels.timeline.resolve_trim_in_target(m.project, comp_id, track, id, desk.playhead) else { return .None }
+            zonda_ui.Choice.of("palette", desk.say("timeline-action-trim-in"), zonda_ui.panels.timeline.build_trim_clip_in_transaction(m.project, comp_id, track, id, to, desk.say("timeline-tx-trim-in")))
+        }
+        .TrimClip { .. } => {
+            let .Some(to) = zonda_ui.panels.timeline.resolve_trim_out_target(m.project, comp_id, track, id, desk.playhead) else { return .None }
+            zonda_ui.Choice.of("palette", desk.say("timeline-action-trim-out"), zonda_ui.panels.timeline.build_trim_clip_out_transaction(m.project, comp_id, track, id, to, desk.say("timeline-tx-trim-out")))
+        }
+        .MoveClip { by } => {
+            let .Some(to) = zonda_ui.panels.timeline.resolve_nudge_move_target(m.project, comp_id, track, id, by) else { return .None }
+            zonda_ui.Choice.of("palette", desk.say(if by < 0 { "palette-clip-earlier" } else { "palette-clip-later" }), zonda_ui.panels.timeline.build_move_clip_transaction(m.project, comp_id, track, id, .None, to, desk.say("timeline-tx-move")))
+        }
+        .RippleDeleteClip => {
+            let at = zonda_ui.panels.timeline.TimelineClipRef { composition_id: comp_id.clone(), track_id: track, clip_id: id }
+            zonda_ui.Choice.of("palette", desk.say("palette-clip-remove"), zonda_ui.panels.timeline.build_ripple_delete_clip_transaction(m.project, at, desk.say("timeline-tx-ripple-delete")))
+        }
+        _ => .None
+    }
+}
+
+/// The changes that the list of layers makes (`trigger_*` in its panel).
+priv fn visibility_choice(target: zonda_ui.panels.layers.LayerTarget, desk: zonda_ui.Desk) -> Option<zonda_ui.Choice> {
+    let .Some(m) = desk.mirror else { return .None }
+    let label = desk.say("layers-tx-toggle-visibility")
+    let built = try zonda_ui.panels.layers.build_toggle_layer_visibility_transaction(m.project, target, label)
+    match move built { .Ok(tx) => zonda_ui.Choice.of("palette", label, .Some(tx)), .Err(_) => .None }
+}
+
+priv fn reorder_choice(target: zonda_ui.panels.layers.LayerTarget, direction: zonda_ui.panels.layers.LayerReorderDirection, desk: zonda_ui.Desk) -> Option<zonda_ui.Choice> {
+    let .Some(m) = desk.mirror else { return .None }
+    let label = desk.say("layers-tx-reorder")
+    let built = try zonda_ui.panels.layers.build_reorder_layer_transaction(m.project, target, direction, label)
+    match move built { .Ok(tx) => zonda_ui.Choice.of("palette", label, .Some(tx)), .Err(_) => .None }
+}
+
+priv fn quick_shape_choice(preset: zonda_ui.panels.layers.QuickShapePreset, desk: zonda_ui.Desk) -> Option<zonda_ui.Choice> {
+    let .Some(m) = desk.mirror else { return .None }
+    let .Some(comp_id) = desk.active_composition_id() else { return .None }
+    let .Some(comp) = m.project.compositions.get_view(comp_id) else { return .None }
+    let (name, label) = (desk.say(preset.title_key()), desk.say("layers-tx-insert-shape"))
+    let built = match comp.body {
+        .Static { pages } if !pages.is_empty() => {
+            let page = pages[zonda_ui.panels.canvas.active_page_index_in(pages.view_of(), desk.page_id)].id.clone()
+            try zonda_ui.panels.layers.build_insert_shape_layer_transaction(m.project, comp_id, page, preset, name, label)
+        }
+        _ => try zonda_ui.panels.layers.build_insert_timed_shape_transaction(m.project, comp_id, preset, desk.playhead, name, label)
+    }
+    match move built { .Ok(tx) => zonda_ui.Choice.of("palette", label, .Some(tx)), .Err(_) => .None }
+}

@@ -232,40 +232,40 @@ plugins-fetch-failed = Could not load plugins: { $reason }
 cmd-category-history = Versions
 cmd-snapshot-open-title = All versions
 cmd-snapshot-create-title = Save a version
-cmd-snapshot-restore-title = Time Travel: Restore Snapshot
-cmd-snapshot-restore-item = Restore Snapshot: { $label }
-cmd-arg-snapshot-label = Checkpoint label
-cmd-arg-snapshot-id = Snapshot ID
+cmd-snapshot-restore-title = Go back to a version
+cmd-snapshot-restore-item = Go back to: { $label }
+cmd-arg-snapshot-label = Name of the version
+cmd-arg-snapshot-id = ID of the version
 time-travel-trigger-tooltip = Saved versions ({ $shortcut } for all)
-time-travel-drawer-title = Snapshots
-time-travel-drawer-subtitle = Named checkpoints & auto AI-turn .zonda/history.db snapshots
+time-travel-drawer-title = Versions
+time-travel-drawer-subtitle = Saved by you, and before and after each change by your AI
 time-travel-close-label = Close
-time-travel-label-placeholder = Checkpoint name…
-time-travel-create-btn = Save checkpoint
-time-travel-default-label = Checkpoint Rev { $rev }
+time-travel-label-placeholder = Name this version…
+time-travel-create-btn = Save
+time-travel-default-label = Version { $rev }
 time-travel-filter-all = All ({ $count })
-time-travel-filter-named = Named ({ $count })
-time-travel-filter-auto = Auto AI ({ $count })
-time-travel-kind-named = Named
-time-travel-kind-auto = Auto AI
-time-travel-restore-btn = Restore
-time-travel-restore-tooltip = Restore the project to this snapshot
-time-travel-empty = No snapshots yet. Save a checkpoint, or run an agent turn.
-time-travel-created-notice = Saved checkpoint: { $label }
-time-travel-restored-notice = Restored snapshot: { $label }
-time-travel-fetch-failed = Could not load snapshots: { $reason }
-time-travel-create-failed = Could not create checkpoint: { $reason }
-time-travel-restore-failed = Could not restore snapshot: { $reason }
-time-travel-invalid-label = Invalid checkpoint name: { $reason }
-time-travel-err-label-control = Checkpoint name cannot contain control characters.
-time-travel-err-label-empty = Checkpoint name cannot be empty.
-time-travel-err-label-too-long = Checkpoint name exceeds 256 bytes.
+time-travel-filter-named = Yours ({ $count })
+time-travel-filter-auto = Your AI ({ $count })
+time-travel-kind-named = You
+time-travel-kind-auto = Your AI
+time-travel-restore-btn = Go back
+time-travel-restore-tooltip = Go back to this version. You can undo it.
+time-travel-empty = No versions yet. Save one, or ask your AI for a change.
+time-travel-created-notice = Saved: { $label }
+time-travel-restored-notice = You are back at: { $label }
+time-travel-fetch-failed = Could not load the versions: { $reason }
+time-travel-create-failed = Could not save this version: { $reason }
+time-travel-restore-failed = Could not go back: { $reason }
+time-travel-invalid-label = This name does not work: { $reason }
+time-travel-err-label-control = It has characters that cannot be shown.
+time-travel-err-label-empty = It is empty.
+time-travel-err-label-too-long = It is too long.
 time-travel-err-no-active-project = No active project selected.
-time-travel-err-agent-running = Wait for the active agent turn to finish or cancel it before restoring a snapshot.
-time-travel-err-unsaved-copy-doc = Save or revert your unsaved Copy Doc edits before restoring a snapshot.
-time-travel-err-id-bounds = Snapshot ID must be non-empty and within length bounds.
-time-travel-err-id-traversal = Snapshot ID cannot contain path traversal segments.
-time-travel-err-id-charset = Snapshot ID contains invalid characters.
+time-travel-err-agent-running = Your AI is working. Wait for it to finish, or stop it first.
+time-travel-err-unsaved-copy-doc = The text posted with this has changes that are not saved. Save or revert them first.
+time-travel-err-id-bounds = This version has no valid ID.
+time-travel-err-id-traversal = This version has an ID that points outside the project.
+time-travel-err-id-charset = This version has an ID with characters that are not allowed.
 time-travel-show-more = Show more ({ $count } remaining)
 copy-doc-empty-hint = No Copy Docs attached to this project yet.
 
@@ -794,8 +794,8 @@ viewport-compare-split = Split
 viewport-compare-toggle-btn = Before / After
 viewport-compare-toggle-tooltip = Cycle Split, Before, and After comparison views (B)
 viewport-compare-exit-btn = Exit compare
-viewport-compare-loading = Rendering comparison snapshot…
-viewport-compare-error = Could not render comparison snapshot: { $reason }
+viewport-compare-loading = Drawing both versions…
+viewport-compare-error = Could not compare: { $reason }
 
 # Dynamic scaling text safe-margin & overflow warning overlays (B2 / #143)
 canvas-text-safe-margin-label = Text safe margin
@@ -1060,6 +1060,39 @@ edit-more = Position and more
 edit-more-open = Open
 edit-more-closed = Folded
 edit-font-of-brand = Brand
+edit-larger = Larger
+edit-smaller = Smaller
+edit-use-color = Use the color { $name }
+edit-use-font = Use the font { $name }
+edit-to-left = Align left
+edit-to-center = Align center
+edit-to-right = Align right
+edit-center-on-page = Center on page
+edit-effect-add = Add effect: { $name }
+edit-effect-remove = Remove effect: { $name }
+edit-captions-use = Captions: { $name }
+versions-before-ask = Before “{ $ask }”
+versions-after-ask = “{ $ask }”
+versions-before-ai = Before a change by your AI
+versions-after-ai = A change by your AI
+versions-kept = Saved automatically
+versions-by-zonda = Zonda
+versions-just-now = Just now
+versions-minutes-ago = { $count ->
+    [one] 1 minute ago
+   *[other] { $count } minutes ago
+}
+versions-hours-ago = { $count ->
+    [one] 1 hour ago
+   *[other] { $count } hours ago
+}
+versions-days-ago = { $count ->
+    [one] yesterday
+   *[other] { $count } days ago
+}
+versions-go-back-to = Go back to { $name }
+versions-compare = Compare
+versions-compare-tooltip = See it side by side with how it is now
 brand-colors = Colors
 brand-fonts = Fonts
 brand-logo = Logo

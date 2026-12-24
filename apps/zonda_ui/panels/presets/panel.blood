@@ -1,13 +1,11 @@
 /// Platform Presets sidebar panel (U19).
 ///
-/// Ported from the Platform Presets half of `crates/zonda-ui/src/brand_presets.rs` and
-/// `trigger_apply_platform_preset` / `trigger_reload_plugins` in `crates/zonda-ui/src/shell.rs`.
-/// Brand Kits UI is intentionally omitted per #214 while preserving all `zonda.json` data.
+/// Edit shows it while nothing is picked.
 namespace zonda_ui.panels.presets
 
 priv const ROW_PX: f32 = 8.0
-priv const PRESET_ROW_H: f32 = 38.0
-priv const RATIO_COL_W: f32 = 40.0
+priv const PRESET_ROW_H: f32 = 44.0
+priv const SHAPE_W: f32 = 28.0
 
 enum InFlight {
     Fetch { project_dir: Option<str>, request_gen: u64 }
@@ -33,15 +31,33 @@ pub fn State.is_reload_in_flight(s: State) -> bool {
     s.reload_gen is .Some(_)
 }
 
+/// The size with this id.
+pub fn State.find(s: State, preset_id: str) -> Option<PlatformPresetItem> {
+    let .Some(catalog) = s.catalog else { return .None }
+    for one in catalog.platform_presets { if one.id == preset_id { return .Some(one.clone()) } }
+    .None
+}
+
 pub enum Msg {
     ApplyPreset { composition_id: str, preset_id: str }
+    /// The pointer or the keyboard is on a size, or left it.
+    Point { composition_id: str, preset_id: str }
+    Leave
     Reload
     Nothing
 }
 
 pub fn on(mut s: State, msg: Msg, desk: zonda_ui.Desk, mut out: zonda_ui.Out, mut _cmds: ui.Cmds<zonda_ui.Msg>) {
     match msg {
-        .ApplyPreset { composition_id, preset_id } => trigger_apply_platform_preset(mut s, composition_id, preset_id, desk, mut out)
+        .Point { composition_id, preset_id } => out.point(if s.find(preset_id) is .Some(one) { size_choice(one, composition_id, desk) } else { .None })
+        .Leave => out.ask(.EndPreview)
+        .ApplyPreset { composition_id, preset_id } => {
+            let known = s.find(preset_id)
+            if known is .Some(one) && desk.is_connected() && size_choice(one, composition_id, desk) is .Some(choice) { s.error_message = .None; out.ask(choice.keep()) }
+            else if known is .Some(one) && desk.mirror is .Some(m) && one.whole is .Some(_) && is_size_of(m.project, one, composition_id) { out.ask(.EndPreview) }
+            // The daemon says what is wrong with it.
+            else { trigger_apply_platform_preset(mut s, composition_id, preset_id, desk, mut out) }
+        }
         .Reload => trigger_reload_plugins(mut s, desk, mut out)
         .Nothing => {}
     }
@@ -200,6 +216,14 @@ priv fn say_fetch_failed(mut s: State, reason: str, desk: zonda_ui.Desk, mut out
 }
 
 priv fn on_answer(mut s: State, tag: str, result: Result<str, str>, desk: zonda_ui.Desk, mut out: zonda_ui.Out) {
+    if tag == "presets-size" {
+        if result is .Err(reason) {
+            let msg = desk.say_about("platform-preset-apply-failed", "reason", reason)
+            s.error_message = .Some(msg.clone())
+            out.ask(.Say(msg))
+        }
+        return
+    }
     let .Some(kind) = s.in_flight.remove(tag) else { return }
     match kind {
         .Fetch { project_dir, request_gen } => {
@@ -285,213 +309,88 @@ priv fn on_refused(mut s: State, tag: str) {
     }
 }
 
-/// Renders the Left Sidebar Platform Presets panel with Direction C styling.
-/// Brand Kits UI is intentionally omitted per #214.
+/// The sizes that an output can have. Pointing at one shows the output in it.
 pub fn view(mut v: ui.View<Msg>, s: State, desk: zonda_ui.Desk) {
     let t = desk.theme
-    let has_project = desk.mirror is .Some(_)
-    let active_comp_id: Option<str> = if desk.mirror is .Some(m) {
-        resolve_active_composition_id(
-            m.project,
-            desk.layout.selection.selected_deliverable_id,
-            desk.composition_id,
-        )
-    } else {
-        .None
-    }
-    let active_preset: Option<str> = if desk.mirror is .Some(m) && active_comp_id is .Some(comp_id) {
-        active_platform_preset_id(m.project, comp_id)
-    } else {
-        .None
-    }
-    let can_apply_preset = has_project && active_comp_id is .Some(_)
-
-    let heading_label = desk.say("brand-presets-platform-presets-heading")
-    let active_badge_label = desk.say("brand-presets-active-badge")
-    let reload_label = desk.say("brand-presets-reload")
-    let reload_tooltip = desk.say("brand-presets-reload-tooltip")
-
-    let panel_room = std.num.max(zonda_ui.pane_widths(mut v, desk).right - 32.0, 80.0)
-
-    v.col("brand-presets-panel-scroll-area", ui.Box { w: .Fill, h: .Hug, max_h: 360.0 }) { mut v =>
-        probe.name(mut v, "brand-presets-panel-scroll-area")
-        v.scroll("brand-presets-panel", ui.Box { w: .Fill, h: .Hug, max_h: 360.0, gap: 14.0 }) { mut v =>
-            probe.name(mut v, "brand-presets-panel")
-
-            v.col("platform-presets-section", ui.Box { w: .Fill, h: .Hug, gap: 4.0 }) { mut v =>
-                probe.name(mut v, "platform-presets-section")
-
-                header_row(mut v, heading_label, reload_label, reload_tooltip, panel_room, t)
-
-                if !has_project {
-                    let hint_look = v.style(ui.Style {
-                        font: kit.sans(12.0, ui.FACE_REGULAR)
-                        color: .Some(t.text_muted)
-                        pad: ui.Insets.xy(ROW_PX, 0.0)
-                    })
-                    v.text_box("brand-presets-no-project-hint", desk.say("brand-presets-no-project"), .Fill, .Hug, hint_look)
-                    probe.name(mut v, "brand-presets-no-project-hint")
+    let active_comp_id: Option<str> = if desk.mirror is .Some(m) { resolve_active_composition_id(m.project, desk.layout.selection.selected_deliverable_id, desk.composition_id) } else { .None }
+    let room = std.num.max(zonda_ui.pane_widths(mut v, desk).right - 32.0, 80.0)
+    v.col("brand-presets-panel", ui.Box { w: .Fill, h: .Hug }) { mut v =>
+        probe.name(mut v, "brand-presets-panel")
+        v.col("platform-presets-section", ui.Box { w: .Fill, h: .Hug, gap: 2.0 }) { mut v =>
+            probe.name(mut v, "platform-presets-section")
+            header_row(mut v, room, desk)
+            if desk.mirror is .None { hint(mut v, "brand-presets-no-project-hint", desk.say("brand-presets-no-project"), t) }
+            else if active_comp_id is .None { hint(mut v, "platform-presets-no-comp-hint", desk.say("brand-presets-no-composition"), t) }
+            let any = false
+            if s.catalog is .Some(catalog) {
+                let seen_keys: Set<str> = Set.new()
+                for preset in catalog.platform_presets {
+                    any = true
+                    preset_row(mut v, preset, allocate_unique_key_segment(mut seen_keys, preset.id), active_comp_id, room, desk)
                 }
-
-                if has_project && active_comp_id is .None {
-                    let no_comp_look = v.style(ui.Style {
-                        font: kit.sans(12.0, ui.FACE_REGULAR)
-                        color: .Some(t.text_muted)
-                        pad: ui.Insets.xy(ROW_PX, 0.0)
-                    })
-                    v.text_box("platform-presets-no-comp-hint", desk.say("brand-presets-no-composition"), .Fill, .Hug, no_comp_look)
-                    probe.name(mut v, "platform-presets-no-comp-hint")
-                }
-
-                let presets: Vec<PlatformPresetItem> = if s.catalog is .Some(cat) {
-                    cat.platform_presets.clone()
-                } else {
-                    []
-                }
-
-                if presets.is_empty() {
-                    v.col("platform-presets-empty", ui.Box { w: .Fill, h: .Hug, style: v.style(ui.Style { pad: ui.Insets.xy(ROW_PX, 0.0) }) }) { mut v =>
-                        probe.name(mut v, "platform-presets-empty")
-                        let empty_look = v.style(ui.Style { font: kit.sans(12.0, ui.FACE_REGULAR), color: .Some(t.text_muted) })
-                        v.text_box("text", desk.say("brand-presets-empty-presets"), .Fill, .Hug, empty_look)
-                    }
-                } else {
-                    let seen_keys: Set<str> = Set.new()
-                    for preset in presets {
-                        let seg = allocate_unique_key_segment(mut seen_keys, preset.id)
-                        let is_active = active_preset == .Some(preset.id.clone())
-                        preset_row(
-                            mut v,
-                            preset,
-                            seg,
-                            is_active,
-                            can_apply_preset,
-                            active_comp_id,
-                            active_badge_label,
-                            panel_room,
-                            desk,
-                        )
-                    }
+            }
+            if !any {
+                v.col("platform-presets-empty", ui.Box { w: .Fill, h: .Hug }) { mut v =>
+                    probe.name(mut v, "platform-presets-empty")
+                    hint(mut v, "text", desk.say("brand-presets-empty-presets"), t)
                 }
             }
         }
     }
 }
 
-priv fn header_row(
-    mut v: ui.View<Msg>,
-    heading_label: str,
-    reload_label: str,
-    reload_tooltip: str,
-    panel_room: f32,
-    t: kit.Theme,
-) {
-    let reload_font = kit.sans(12.0, ui.FACE_MEDIUM)
-    let reload_w = std.f32.ceil(v.measure_text(reload_label, reload_font)) + ROW_PX * 2.0
-    let heading_room = std.num.max(panel_room - reload_w - ROW_PX - 6.0, 40.0)
+priv fn hint(mut v: ui.View<Msg>, key: str, words: str, t: kit.Theme) {
+    v.text_box(key, words, .Fill, .Hug, v.style(ui.Style { font: kit.font_small(), color: .Some(t.text_muted) }))
+    probe.name(mut v, key)
+}
 
-    v.row("header", ui.Box { w: .Fill, h: .Hug, gap: 6.0, align: .Center, justify: .SpaceBetween, style: v.style(ui.Style { pad: ui.Insets { left: ROW_PX } }) }) { mut v =>
-        let heading_font = kit.sans(12.0, ui.FACE_SEMIBOLD)
-        let shown_heading = zonda_ui.cut(mut v, heading_label, heading_font, heading_room)
-        let heading_look = v.style(ui.Style { font: heading_font, color: .Some(t.text_muted) })
-        v.text_box("platform-presets-header", shown_heading, .Fill, .Hug, heading_look)
+priv fn header_row(mut v: ui.View<Msg>, room: f32, desk: zonda_ui.Desk) {
+    let t = desk.theme
+    let (heading, reload, tip) = (desk.say("brand-presets-platform-presets-heading"), desk.say("brand-presets-reload"), desk.say("brand-presets-reload-tooltip"))
+    let font = kit.sans(12.0, ui.FACE_MEDIUM)
+    let reload_w = std.f32.ceil(v.measure_text(reload, font)) + ROW_PX * 2.0
+    v.row("header", ui.Box { w: .Fill, h: .Fixed { pt: 28.0 }, gap: 6.0, align: .Center, justify: .SpaceBetween }) { mut v =>
+        zonda_ui.line(mut v, "platform-presets-header", heading, kit.font_ui_medium(), t.text_primary, std.num.max(room - reload_w - 6.0, 40.0f32))
         probe.name(mut v, "platform-presets-header")
-        if shown_heading != heading_label { probe.note(mut v, .Label, heading_label) }
-
-        let btn_look = zonda_ui.pressable(ui.Color.clear(), t.bg_surface_hover, t, ui.Insets.xy(ROW_PX, 0.0))
-        zonda_ui.flat_button(
-            mut v,
-            "btn-reload-plugins",
-            reload_label,
-            ui.Box { w: .Hug, h: .Fixed { pt: 24.0 } },
-            btn_look,
-            reload_font,
-            t.text_secondary,
-            Msg.Reload,
-        )
-        probe.note(mut v, .Help, reload_tooltip)
-        probe.note(mut v, .Description, reload_tooltip)
+        let look = zonda_ui.pressable(ui.Color.clear(), t.bg_surface_hover, t, ui.Insets.xy(ROW_PX, 0.0))
+        zonda_ui.flat_button(mut v, "btn-reload-plugins", reload, ui.Box { w: .Hug, h: .Fixed { pt: 28.0 } }, look, font, t.text_secondary, Msg.Reload)
+        probe.note(mut v, .Help, tip)
+        probe.note(mut v, .Description, tip)
     }
 }
 
-priv fn preset_row(
-    mut v: ui.View<Msg>,
-    preset: PlatformPresetItem,
-    seg: str,
-    is_active: bool,
-    can_apply_preset: bool,
-    active_comp_id: Option<str>,
-    active_badge_label: str,
-    panel_room: f32,
-    desk: zonda_ui.Desk,
-) {
+priv fn preset_row(mut v: ui.View<Msg>, preset: PlatformPresetItem, seg: str, active_comp_id: Option<str>, room: f32, desk: zonda_ui.Desk) {
     let t = desk.theme
-
-    let dim_args = zonda.i18n.Args.new()
-    dim_args.number("width", preset.width.to_u64().cast_signed())
-    dim_args.number("height", preset.height.to_u64().cast_signed())
-    let dims_text = desk.say_with("brand-presets-dimensions-label", dim_args)
-
-    let tip_args = zonda.i18n.Args.new()
-    tip_args.text("name", preset.name)
-    tip_args.number("width", preset.width.to_u64().cast_signed())
-    tip_args.number("height", preset.height.to_u64().cast_signed())
-    let tip = desk.say_with("platform-preset-apply-tooltip", tip_args)
-
-    let badge_font = kit.sans(12.0, ui.FACE_MEDIUM)
-    let badge_w = if is_active { std.f32.ceil(v.measure_text(active_badge_label, badge_font)) + 8.0 } else { 0.0 }
-    let info_room = std.num.max(panel_room - ROW_PX * 2.0 - RATIO_COL_W - 8.0 - badge_w, 40.0)
-
-    let row_fill = if is_active { t.bg_surface_raised } else { t.bg_surface }
-    let row_look = if can_apply_preset {
-        zonda_ui.pressable(row_fill, t.bg_surface_hover, t, ui.Insets.xy(ROW_PX, 0.0))
-    } else {
-        ui.Style { bg: .Some(row_fill), radius: kit.RADIUS_CONTROL, pad: ui.Insets.xy(ROW_PX, 0.0) }
-    }
-
-    let item_key = platform_preset_element_key(seg)
-    let flags: u8 = (if is_active { ui.SELECTABLE | ui.SELECTED } else { ui.SELECTABLE }) | (if can_apply_preset { 0u8 } else { ui.DISABLED })
-
-    v.row(item_key, ui.Box { w: .Fill, h: .Fixed { pt: PRESET_ROW_H }, gap: 6.0, align: .Center, justify: .SpaceBetween, style: v.style(row_look) }) { mut v =>
-        if can_apply_preset && active_comp_id is .Some(comp_id) {
-            v.on_click(.ApplyPreset { composition_id: comp_id.clone(), preset_id: preset.id.clone() })
-        }
-        probe.name(mut v, item_key)
+    let is_active = desk.mirror is .Some(m) && active_comp_id is .Some(id) && is_size_of(m.project, preset, id)
+    let args = zonda.i18n.Args.new()
+    args.text("name", preset.name)
+    args.number("width", preset.width.to_u64().cast_signed())
+    args.number("height", preset.height.to_u64().cast_signed())
+    let size = desk.say_with("brand-presets-dimensions-label", args)
+    let works = desk.mirror is .Some(_) && active_comp_id is .Some(_)
+    let back = if is_active { t.accent_soft } else { ui.Color.clear() }
+    let look = zonda_ui.pressable(back, if works && !is_active { t.bg_surface_hover } else { back }, t, ui.Insets.xy(ROW_PX, 0.0))
+    let key = platform_preset_element_key(seg)
+    v.row(key, ui.Box { w: .Fill, h: .Fixed { pt: PRESET_ROW_H }, gap: 10.0, align: .Center, style: v.style(look) }) { mut v =>
+        if works && active_comp_id is .Some(id) { v.on_click(.ApplyPreset { composition_id: id.clone(), preset_id: preset.id.clone() }) }
+        probe.name(mut v, key)
         probe.note(mut v, .Role, "listitem")
         probe.note(mut v, .Label, preset.name)
-        probe.note(mut v, .Help, tip)
-        v.describe(flags, "")
-
-        v.row("platform-preset-left-$seg", ui.Box { w: .Fill, h: .Hug, gap: 8.0, align: .Center }) { mut v =>
-            probe.name(mut v, "platform-preset-left-$seg")
-
-            v.col("platform-preset-ratio-$seg", ui.Box { w: .Fixed { pt: RATIO_COL_W }, h: .Hug }) { mut v =>
-                probe.name(mut v, "platform-preset-ratio-$seg")
-                let ratio_color = if can_apply_preset { t.text_secondary } else { t.text_disabled }
-                zonda_ui.line(mut v, "text", preset.aspect_ratio, kit.numbers(12.0), ratio_color, RATIO_COL_W)
-            }
-
-            v.col("platform-preset-info-$seg", ui.Box { w: .Fill, h: .Hug, gap: 1.0 }) { mut v =>
-                probe.name(mut v, "platform-preset-info-$seg")
-                let name_color = if !can_apply_preset {
-                    t.text_disabled
-                } else if is_active {
-                    t.text_primary
-                } else {
-                    t.text_secondary
-                }
-                let name_font = kit.sans(13.0, if is_active { ui.FACE_SEMIBOLD } else { ui.FACE_MEDIUM })
-                zonda_ui.line(mut v, "name", preset.name, name_font, name_color, info_room)
-                zonda_ui.line(mut v, "dims", dims_text, kit.numbers(11.0), if can_apply_preset { t.text_muted } else { t.text_disabled }, info_room)
-            }
+        probe.note(mut v, .Help, desk.say_with("platform-preset-apply-tooltip", args))
+        v.describe((if is_active { ui.SELECTABLE | ui.SELECTED } else { ui.SELECTABLE }) | (if works { 0u8 } else { ui.DISABLED }), "")
+        let ink = if works { t.text_primary } else { t.text_disabled }
+        // The output's shape, small.
+        let by = 24.0f32 / std.num.max(std.num.max(preset.width.to_f32(), preset.height.to_f32()), 1.0f32)
+        v.row("shape-box", ui.Box { w: .Fixed { pt: SHAPE_W }, h: .Fixed { pt: SHAPE_W }, align: .Center, justify: .Center }) { mut v =>
+            let frame = v.style(ui.Style { border_w: 1.5, border: .Some(if is_active { t.accent } else { t.border_strong }), radius: 3.0 })
+            v.rect("shape", ui.Box { w: .Fixed { pt: std.num.max(std.f32.round(preset.width.to_f32() * by), 4.0f32) }, h: .Fixed { pt: std.num.max(std.f32.round(preset.height.to_f32() * by), 4.0f32) }, style: frame })
+            v.decorative()
         }
-
-        if is_active {
-            v.row("platform-preset-active-badge-$seg", ui.Box { w: .Hug, h: .Hug, align: .Center }) { mut v =>
-                probe.name(mut v, "platform-preset-active-badge-$seg")
-                let badge_look = v.style(ui.Style { font: badge_font, color: .Some(t.accent) })
-                zonda_ui.unbroken(mut v, "text", active_badge_label, badge_font, badge_look)
-            }
+        let words = std.num.max(room - ROW_PX * 2.0 - SHAPE_W - 10.0, 40.0f32)
+        v.col("words", ui.Box { w: .Fill, h: .Hug, gap: 1.0 }) { mut v =>
+            zonda_ui.line(mut v, "name", preset.name, kit.sans(13.0, if is_active { ui.FACE_SEMIBOLD } else { ui.FACE_MEDIUM }), ink, words)
+            zonda_ui.line(mut v, "dims", size, kit.numbers(11.0), if works { t.text_muted } else { t.text_disabled }, words)
         }
     }
+    if works && active_comp_id is .Some(id) { zonda_ui.while_pointed(mut v, .Point { composition_id: id.clone(), preset_id: preset.id.clone() }, .Leave) }
 }

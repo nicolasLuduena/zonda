@@ -232,40 +232,40 @@ plugins-fetch-failed = No se pudieron cargar los complementos: { $reason }
 cmd-category-history = Versiones
 cmd-snapshot-open-title = Todas las versiones
 cmd-snapshot-create-title = Guardar una versión
-cmd-snapshot-restore-title = Viaje en el tiempo: Restaurar instantánea
-cmd-snapshot-restore-item = Restaurar instantánea: { $label }
-cmd-arg-snapshot-label = Nombre del punto de control
-cmd-arg-snapshot-id = ID de instantánea
+cmd-snapshot-restore-title = Volver a una versión
+cmd-snapshot-restore-item = Volver a: { $label }
+cmd-arg-snapshot-label = Nombre de la versión
+cmd-arg-snapshot-id = ID de la versión
 time-travel-trigger-tooltip = Versiones guardadas ({ $shortcut } para todas)
-time-travel-drawer-title = Instantáneas
-time-travel-drawer-subtitle = Puntos nombrados y turnos IA automáticos en .zonda/history.db
+time-travel-drawer-title = Versiones
+time-travel-drawer-subtitle = Guardadas por ti, y antes y después de cada cambio de tu IA
 time-travel-close-label = Cerrar
-time-travel-label-placeholder = Nombre del punto de control…
-time-travel-create-btn = Guardar punto
-time-travel-default-label = Punto de control Rev { $rev }
+time-travel-label-placeholder = Nombre de esta versión…
+time-travel-create-btn = Guardar
+time-travel-default-label = Versión { $rev }
 time-travel-filter-all = Todas ({ $count })
-time-travel-filter-named = Nombradas ({ $count })
-time-travel-filter-auto = Auto IA ({ $count })
-time-travel-kind-named = Nombrada
-time-travel-kind-auto = Auto IA
-time-travel-restore-btn = Restaurar
-time-travel-restore-tooltip = Restaurar el proyecto a esta instantánea
-time-travel-empty = Aún no hay instantáneas. Guarda un punto de control o ejecuta un turno del agente.
-time-travel-created-notice = Punto de control guardado: { $label }
-time-travel-restored-notice = Instantánea restaurada: { $label }
-time-travel-fetch-failed = No se pudieron cargar las instantáneas: { $reason }
-time-travel-create-failed = No se pudo crear el punto de control: { $reason }
-time-travel-restore-failed = No se pudo restaurar la instantánea: { $reason }
-time-travel-invalid-label = Nombre de punto de control no válido: { $reason }
-time-travel-err-label-control = El nombre del punto de control no puede contener caracteres de control.
-time-travel-err-label-empty = El nombre del punto de control no puede estar vacío.
-time-travel-err-label-too-long = El nombre del punto de control supera los 256 bytes.
+time-travel-filter-named = Tuyas ({ $count })
+time-travel-filter-auto = Tu IA ({ $count })
+time-travel-kind-named = Tú
+time-travel-kind-auto = Tu IA
+time-travel-restore-btn = Volver
+time-travel-restore-tooltip = Volver a esta versión. Puedes deshacerlo.
+time-travel-empty = Aún no hay versiones. Guarda una, o pídele un cambio a tu IA.
+time-travel-created-notice = Guardada: { $label }
+time-travel-restored-notice = Volviste a: { $label }
+time-travel-fetch-failed = No se pudieron cargar las versiones: { $reason }
+time-travel-create-failed = No se pudo guardar esta versión: { $reason }
+time-travel-restore-failed = No se pudo volver: { $reason }
+time-travel-invalid-label = Este nombre no sirve: { $reason }
+time-travel-err-label-control = Tiene caracteres que no se pueden mostrar.
+time-travel-err-label-empty = Está vacío.
+time-travel-err-label-too-long = Es demasiado largo.
 time-travel-err-no-active-project = No hay ningún proyecto activo seleccionado.
-time-travel-err-agent-running = Espera a que termine o cancela el turno activo del agente antes de restaurar una instantánea.
-time-travel-err-unsaved-copy-doc = Guarda o revierte tus cambios sin guardar en el documento de copy antes de restaurar una instantánea.
-time-travel-err-id-bounds = El ID de la instantánea debe estar completo y dentro del límite de longitud.
-time-travel-err-id-traversal = El ID de la instantánea no puede contener rutas relativas.
-time-travel-err-id-charset = El ID de la instantánea contiene caracteres no válidos.
+time-travel-err-agent-running = Tu IA está trabajando. Espera a que termine, o detenla primero.
+time-travel-err-unsaved-copy-doc = El texto que acompaña la publicación tiene cambios sin guardar. Guárdalos o descártalos primero.
+time-travel-err-id-bounds = Esta versión no tiene un ID válido.
+time-travel-err-id-traversal = Esta versión tiene un ID que apunta fuera del proyecto.
+time-travel-err-id-charset = Esta versión tiene un ID con caracteres no permitidos.
 time-travel-show-more = Mostrar más ({ $count } restantes)
 copy-doc-empty-hint = Aún no hay documentos de texto adjuntos en este proyecto.
 
@@ -794,8 +794,8 @@ viewport-compare-split = Dividido
 viewport-compare-toggle-btn = Antes / Después
 viewport-compare-toggle-tooltip = Alternar entre las vistas Dividido, Antes y Después (B)
 viewport-compare-exit-btn = Salir
-viewport-compare-loading = Renderizando instantánea de comparación…
-viewport-compare-error = No se pudo renderizar la instantánea de comparación: { $reason }
+viewport-compare-loading = Dibujando las dos versiones…
+viewport-compare-error = No se pudo comparar: { $reason }
 
 # Marcos de margen seguro de texto y avisos de desbordamiento (B2 / #143)
 canvas-text-safe-margin-label = Margen seguro de texto
@@ -1060,6 +1060,39 @@ edit-more = Posición y más
 edit-more-open = Abierto
 edit-more-closed = Plegado
 edit-font-of-brand = Marca
+edit-larger = Más grande
+edit-smaller = Más pequeño
+edit-use-color = Usar el color { $name }
+edit-use-font = Usar la letra { $name }
+edit-to-left = Alinear a la izquierda
+edit-to-center = Alinear al centro
+edit-to-right = Alinear a la derecha
+edit-center-on-page = Centrar en la página
+edit-effect-add = Poner efecto: { $name }
+edit-effect-remove = Quitar efecto: { $name }
+edit-captions-use = Subtítulos: { $name }
+versions-before-ask = Antes de “{ $ask }”
+versions-after-ask = “{ $ask }”
+versions-before-ai = Antes de un cambio de tu IA
+versions-after-ai = Un cambio de tu IA
+versions-kept = Guardada automáticamente
+versions-by-zonda = Zonda
+versions-just-now = Ahora mismo
+versions-minutes-ago = { $count ->
+    [one] hace 1 minuto
+   *[other] hace { $count } minutos
+}
+versions-hours-ago = { $count ->
+    [one] hace 1 hora
+   *[other] hace { $count } horas
+}
+versions-days-ago = { $count ->
+    [one] ayer
+   *[other] hace { $count } días
+}
+versions-go-back-to = Volver a { $name }
+versions-compare = Comparar
+versions-compare-tooltip = Verla lado a lado con cómo está ahora
 brand-colors = Colores
 brand-fonts = Tipografías
 brand-logo = Logo
