@@ -1,0 +1,192 @@
+namespace zonda.data
+
+priv fn no_auto_export_ascii_lower(s: str) -> str {
+    let out = std.bytes.Bytes.with_capacity(s.len())
+    for i in 0..s.len() {
+        let b = s.byte(i)
+        if b >= 65u8 && b <= 90u8 {
+            out.push_byte(b + 32u8)
+        } else {
+            out.push_byte(b)
+        }
+    }
+    out.to_str() ?? ""
+}
+
+priv fn check_no_eager_export_body(skill_id: str, locale: str, body: str) needs { std.test.Asserts } {
+    let lower = no_auto_export_ascii_lower(body)
+    // Every starter skill must instruct visual/layout verification via render_frame or inspect_layout_diagnostics.
+    let has_verify = lower.contains("render_frame") || lower.contains("inspect_layout_diagnostics")
+    assert has_verify
+
+    // Must not contain workflow steps that instruct automatic export.
+    let forbidden = [
+        "verify and export",
+        "verificar y exportar",
+        "then call `export_start`",
+        "then use `export_start`",
+        "y luego usa `export_start`",
+        "y usa `export_start`",
+        "and `export_start` to render",
+        "y `export_start` para renderizar",
+        "only after the checks pass",
+        "usa `export_start` solo cuando las comprobaciones",
+        "before calling `export_start`",
+        "antes de ejecutar `export_start`",
+    ]
+    for phrase in forbidden {
+        assert !lower.contains(phrase)
+    }
+
+    // If any line still mentions `export_start`, it must be an explicit opt-in / prohibition warning.
+    for line in body.lines() {
+        let line_lower = no_auto_export_ascii_lower(line)
+        if !line_lower.contains("export_start") {
+            continue
+        }
+        if locale == "es" {
+            let has_guard = line_lower.contains("nunca")
+                || line_lower.contains("no llames")
+                || line_lower.contains("no uses")
+                || line_lower.contains("no ejecutes")
+                || line_lower.contains("solo si")
+                || line_lower.contains("solo cuando")
+            let has_opt_in = line_lower.contains("explícit")
+                || line_lower.contains("explicit")
+                || line_lower.contains("pida")
+                || line_lower.contains("solicite")
+            assert has_guard && has_opt_in
+        } else {
+            let has_guard = line_lower.contains("never")
+                || line_lower.contains("do not")
+                || line_lower.contains("don't")
+                || line_lower.contains("only if")
+                || line_lower.contains("only when")
+            let has_opt_in = line_lower.contains("explicit")
+                || line_lower.contains("asks")
+                || line_lower.contains("requests")
+            assert has_guard && has_opt_in
+        }
+    }
+    let _ = skill_id
+}
+
+test "export_start tool descriptor warns opt-in only and recommends render_frame" {
+    provide { std.sys.SystemFs } {
+        let disk_path = if std.sys.Fs.exists("data/tool_descriptors.json")? {
+            "data/tool_descriptors.json"
+        } else {
+            "pkg/data/tool_descriptors.json"
+        }
+        assert std.sys.Fs.read_text(disk_path)? == tool_descriptors()
+    }
+
+    let tools = std.json.Value.parse(tool_descriptors())?
+    assert tools.len() == 40
+
+    let found_desc: Option<str> = .None
+    for i in 0..tools.len() {
+        let .Some(tool) = tools.at_view(i) else { continue }
+        let .Some(name_val) = tool.get_view("name") else { continue }
+        if name_val.as_str() == .Some("export_start") {
+            if tool.get_view("description") is .Some(desc_val) {
+                found_desc = desc_val.as_str()
+            }
+        }
+    }
+
+    let .Some(desc) = found_desc else {
+        assert false
+        return ()
+    }
+    let lower = no_auto_export_ascii_lower(desc)
+    assert lower.contains("render_frame")
+    let has_restriction = lower.contains("only") || lower.contains("never") || lower.contains("do not")
+    let has_explicit = lower.contains("explicit")
+    let has_user_ask = lower.contains("user")
+        || lower.contains("creator")
+        || lower.contains("asks")
+        || lower.contains("requests")
+    assert has_restriction && has_explicit && has_user_ask
+}
+
+test "starter skills en and es verify with render_frame and never instruct auto-export" {
+    provide { std.sys.SystemFs } {
+        let disk_path = if std.sys.Fs.exists("data/builtin_starter_skills.json")? {
+            "data/builtin_starter_skills.json"
+        } else {
+            "pkg/data/builtin_starter_skills.json"
+        }
+        assert std.sys.Fs.read_text(disk_path)? == (builtin("starter_skills") ?? "")
+    }
+
+    let raw = builtin("starter_skills") ?? ""
+    let skills = std.json.Value.parse(raw)?
+    assert skills.len() == 5
+
+    let checked_ids: Vec<str> = []
+    for i in 0..skills.len() {
+        let .Some(skill) = skills.at_view(i) else { continue }
+        let .Some(id_val) = skill.get_view("id") else {
+            assert false
+            continue
+        }
+        let .Some(id) = id_val.as_str() else {
+            assert false
+            continue
+        }
+        checked_ids.push(id.clone())
+
+        let .Some(top_body_val) = skill.get_view("body") else {
+            assert false
+            continue
+        }
+        let .Some(top_body) = top_body_val.as_str() else {
+            assert false
+            continue
+        }
+        check_no_eager_export_body(id, "en", top_body)
+
+        let .Some(localized) = skill.get_view("localized") else {
+            assert false
+            continue
+        }
+        let .Some(en_obj) = localized.get_view("en") else {
+            assert false
+            continue
+        }
+        let .Some(en_body_val) = en_obj.get_view("body") else {
+            assert false
+            continue
+        }
+        let .Some(en_body) = en_body_val.as_str() else {
+            assert false
+            continue
+        }
+        check_no_eager_export_body(id, "en", en_body)
+
+        let .Some(es_obj) = localized.get_view("es") else {
+            assert false
+            continue
+        }
+        let .Some(es_body_val) = es_obj.get_view("body") else {
+            assert false
+            continue
+        }
+        let .Some(es_body) = es_body_val.as_str() else {
+            assert false
+            continue
+        }
+        check_no_eager_export_body(id, "es", es_body)
+    }
+
+    for expected_id in [
+        "hook-writer",
+        "repurposer",
+        "ad-variant-matrix",
+        "visual-brand-qa",
+        "design-cheat-sheet",
+    ] {
+        assert checked_ids.contains(expected_id)
+    }
+}
