@@ -1,6 +1,6 @@
 # Library: ready-made content and templates
 
-Status: draft, waiting for the maintainer's approval.
+Status: approved. Tracked in #253.
 
 **Goal:** someone opens Zonda, picks a template or searches a word, and has something worth posting. No account, no keys, no setup, no licence reading.
 
@@ -91,15 +91,19 @@ Checked in the code on `redesign/workbench`. Templates wait for the first three.
 
 ## Tasks
 
-Each is usable by itself. Order matters only where noted.
+Sub-issues of #253. Dependencies are recorded on GitHub.
 
-1. **Find and add:** hosted index with photos, search in Media, one-press add, licence record, "About this item".
-2. **Sounds, clips and stickers:** the other kinds, with previews, and the offline set. After 1.
-3. **Text, photos and movement in videos:** #231, #251 and #252.
-4. **Beats and guide track:** import a song, tap beats, snap to them, leave it out of the export, and show the "Add this song" card.
-5. **Templates:** places, "Add your clips", applying as one step. After 1, 3 and 4.
-6. **Publishing command and `zonda-library`:** the smallest form comes with 1; approval and template checks come with 5.
-7. **Library for the AI:** search, add and apply as agent tools. After 5.
+1. #255 Find and add photos.
+2. #256 The command that checks and publishes the content.
+3. #257 Sounds, clips and stickers, then #258 the offline set.
+4. #259 Guide track, then #260 beats and #261 the "Add this song" card.
+5. #262 Templates with places for media. Needs #251, #255, #256, #260 and #261.
+6. #263 Text and movement in templates. Needs #231 and #252.
+7. #264 Turn an output into a template, which the weekly templates depend on.
+8. #265 Templates on the first screen, and swapping one clip.
+9. #266 The Library for the AI.
+
+For the maintainer: #254 hosting, and #267 the launch content.
 
 Later, each needing its own decision: "more from the web" (needs our own search service, a change to ADR-0005, and Openverse's agreement on limits), finding beats automatically, and packs from other people.
 
