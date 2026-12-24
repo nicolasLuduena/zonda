@@ -1,0 +1,349 @@
+{
+const { html, render, useState, useRef, useLayoutEffect } = htmPreact;
+const $ = s => document.querySelector(s), clone = x => structuredClone(x), cx = (...a) => a.filter(Boolean).join(' ');
+const ago = ['Reel rough cut with captions', 'Showcase ready'];
+
+
+const early = clone(DOC); early[0].pages[0].layers[2].text = 'Make it once. Ship it everywhere.'; early[0].pages[0].layers[4].color = WHITE; early[1].pages[0].layers[2].text = 'Zonda';
+const S = {
+  start: false, v: { doc: clone(DOC), d: 0, p: 0, sel: null, safe: false }, pv: null, pvl: null,
+  hist: [{ label: ago[0], when: 'Yesterday', doc: early }, { label: ago[1], when: 'Today', doc: clone(DOC) }], at: 1,
+  open: false, q: '', ix: 0, scope: null, hover: null, t: 2.2, ht: null, play: false, tab: 'Chat', back: 'Chat', was: null, th: 0, list: false, focus: null, threads: [], exp: false, pick: { 0: 1, 1: 1, 2: 1 },
+  agents: null, agent: null, sim: 'found', menu: false, queue: null, toast: null, ren: null, guide: false, edit: null,
+};
+// The states are the ones zondad reports today (pkg ChatAgentState), plus 'signin', which it lacks.
+const AGENTS = [['claude', 'Claude Code'], ['codex', 'Codex'], ['gemini', 'Gemini CLI'], ['opencode', 'OpenCode']];
+const found0 = { claude: 'ready', codex: 'signin', gemini: 'missing', opencode: 'missing' }, none0 = { claude: 'missing', codex: 'missing', gemini: 'missing', opencode: 'missing' };
+S.agents = { ...found0 }; S.agent = 'claude';
+const WORDS = { ready: 'Ready', signin: 'Signed out', signing: 'Waiting for your browser', missing: 'Not installed', installing: 'Installing, keep working', failed: 'Did not start' };
+const DOES = { signin: 'Sign in', missing: 'Connect', failed: 'Try again' };
+const agentName = id => AGENTS.find(a => a[0] === id)?.[1], agentReady = () => S.agents[S.agent] === 'ready';
+const set = o => { Object.assign(S, o); draw(); };
+// Conversations are what .zonda/chats holds today: threads, their messages, and each turn's steps.
+const mid = clone(early); mid[0].pages[0].layers[2].text = 'One Project. Every format.'; const mid2 = clone(mid); mid2[0].pages[0].layers[4].color = ORANGE;
+S.threads = [
+  { name: 'Launch week', when: 'Today', msgs: [
+    { day: 'Yesterday', at: '16:42', q: 'The cover headline is too long, can you tighten it?', a: 'I changed “Make it once. Ship it everywhere.” to “One Project. Every format.” It now fits on two lines.', steps: ['Read Launch Carousel', 'Changed Headline', 'Checked it fits the page'], before: early, after: mid },
+    { day: 'Today', at: '09:12', q: 'Make the swipe cue stand out more', a: 'The swipe cue is now in your brand orange. Nothing else on the cover changed.', steps: ['Read brand colors', 'Changed Swipe cue'], before: mid, after: mid2 },
+    { day: 'Today', at: '09:20', q: 'Poster title should be the full project name', a: 'The title now says “Zonda Showcase” and stays on one line.', steps: ['Read Launch Poster', 'Changed Headline'], before: mid2, after: clone(DOC), d: 1 }] },
+  { name: 'Reel cut and captions', when: 'Yesterday', msgs: [
+    { day: 'Yesterday', at: '11:05', q: 'Cut the footage into three shots of the same length', a: 'The reel has three shots of 3 seconds each: Hook, Formats and Payoff.', steps: ['Watched reel-footage.mp4', 'Made 3 cuts'] },
+    { day: 'Yesterday', at: '11:09', q: 'Add captions from the voiceover', a: 'I added 18 words, timed to the voice. The word being spoken is orange.', steps: ['Listened to the voiceover', 'Added 18 caption words'] }] },
+  { name: 'Caption ideas', when: '12 December', msgs: [
+    { day: '12 December', at: '18:30', q: 'Write a caption for the carousel, no buzzwords', a: 'I wrote it into Caption for Launch Carousel. It ends by asking people to save the post.', steps: ['Read 3 pages', 'Wrote the caption'] }] },
+];
+const thread = () => S.threads[S.th];
+const V = () => S.pv || S.v, out = v => v.doc[v.d], page = v => out(v).pages[v.p], lay = v => page(v).layers.find(l => l.id === v.sel), clip = v => out(v).clips?.find(c => c.id === v.sel);
+const length = o => o.clips ? o.clips.reduce((n, c) => n + c.dur, 0) : 0;
+const go = (v, d, p = 0) => { v.d = d; v.p = p; v.sel = null; };
+
+// Everything that changes something goes through these two: point to try it, press to keep it.
+function preview(label, fn) { const n = clone(S.v); fn(n); set({ pv: n, pvl: label }); }
+function commit(label, fn) {
+  const n = clone(S.v); fn(n);
+  if (n.d >= n.doc.length) go(n, 0);
+  if (JSON.stringify(n.doc) !== JSON.stringify(S.v.doc)) { S.hist = [...S.hist.slice(0, S.at + 1), { label, when: 'Just now', doc: clone(n.doc) }]; S.at = S.hist.length - 1; }
+  set({ v: n, pv: null, pvl: null, t: Math.min(S.t, Math.max(length(out(n)) - .01, 0) || S.t) });
+}
+const clear = () => S.pv && set({ pv: null, pvl: null });
+const tryIt = (label, fn) => ({ onMouseEnter: () => preview(label, fn), onMouseLeave: clear, onClick: () => commit(label, fn) });
+function step(n) { const i = S.at + n; if (!S.hist[i]) return; const v = clone(S.v); v.doc = clone(S.hist[i].doc); if (v.d >= v.doc.length) go(v, 0); if (v.p >= out(v).pages.length) v.p = 0; set({ at: i, v, pv: null }); say(n < 0 ? 'Undid: ' + S.hist[i + 1].label : 'Redid: ' + S.hist[i].label); }
+let toastT; function say(toast) { clearTimeout(toastT); toastT = setTimeout(() => set({ toast: null }), 2600); set({ toast }); }
+const stub = what => () => say(what + ' is not part of this prototype');
+
+/* ---- agents: one button takes an agent from wherever it is to ready ---- */
+function connect(id) {
+  const to = (st, ms, next) => setTimeout(() => { if (S.agent !== id && next !== 'any') return; S.agents = { ...S.agents, [id]: st }; draw(); next?.call?.(); }, ms), st = S.agents[id];
+  S.agent = id;
+  if (st === 'missing') { set({ agents: { ...S.agents, [id]: 'installing' } }); id === 'opencode' ? to('failed', 1600) : to('signin', 1900); }
+  else if (st === 'failed') { set({ agents: { ...S.agents, [id]: 'installing' } }); to('ready', 1400, ready); }
+  else if (st === 'signin') { set({ agents: { ...S.agents, [id]: 'signing' } }); to('ready', 1700, ready); }
+  else { draw(); if (st === 'ready') ready(); }
+}
+function ready() { const q = S.queue; if (q) { set({ queue: null, menu: false }); setTimeout(() => ask(q.q, q.a), 350); } else say(agentName(S.agent) + ' is ready'); }
+const simulate = sim => set({ sim, agents: { ...(sim === 'found' ? found0 : none0) }, agent: sim === 'found' ? 'claude' : null, queue: null, menu: false });
+const AgentList = () => html`<div class="agents">${AGENTS.map(([id, n]) => { const st = S.agents[id], on = S.agent === id && st === 'ready', busy = st === 'installing' || st === 'signing'; return html`<div class=${cx('agent', on && 'on', st)} key=${id}><b>${n}</b><span class="dim cut" aria-live="polite">${on ? 'In use' : WORDS[st]}</span>${busy ? html`<i class="work-on" />` : !on && html`<button class=${cx('btn', st === 'ready' ? 'fill' : 'main')} onClick=${() => connect(id)}>${st === 'ready' ? 'Use' : DOES[st]}</button>`}</div>`; })}</div>`;
+const AgentBtn = () => { const st = S.agents[S.agent]; return html`<button class=${cx('who', !agentReady() && 'need')} data-tip=${agentReady() ? 'Does what you ask for. Click to change' : 'Zonda does what you ask through an agent'} onClick=${() => { const m = !S.menu; shut(); set({ menu: m, exp: false }); }}><i class=${st || 'none'} />${S.agent ? agentName(S.agent) : 'Connect an agent'}</button>`; };
+const AgentPop = () => html`<div class="pop who-pop" role="dialog" aria-label="Agent"><h4>${S.queue ? `“${S.queue.q}” sends by itself once an agent is ready` : 'Who does the work'}</h4><${AgentList} /></div>`;
+
+/* ---- commands ---- */
+const newLayer = (v, l) => { l.id += '-' + page(v).layers.length; page(v).layers.push(l); v.sel = l.id; };
+const SHAPES = { Rectangle: {}, Ellipse: { round: 1 }, Line: { flat: 1 } };
+const shape = n => ({ id: n.toLowerCase(), name: n, type: 'shape', x: .5, y: .5, w: n === 'Line' ? 600 : 320, h: n === 'Line' ? 8 : 320, color: ORANGE, opacity: 1, ...SHAPES[n] });
+const blank = (kind, w, h) => v => { const o = { id: kind + v.doc.length, name: 'New ' + kind.toLowerCase(), kind, w, h, copy: '', pages: [{ id: 'p1', name: 'Page 1', layers: [pic('Background', 'pattern-grid.jpg'), txt('Headline', .5, 'Double-click to write', 92, 700, 900)] }] };
+  if (kind === 'Reel') { o.pages[0].layers = []; o.clips = clone(DOC[2].clips); o.words = []; } v.doc.push(o); go(v, v.doc.length - 1); };
+const ASKS = [
+  { t: 'Write a shorter headline', keys: 'copy text rewrite', a: 'Shortened the headline so it holds on one glance.', do: v => { if (out(v).clips) go(v, 0); const l = page(v).layers.find(l => /head/i.test(l.name)) || page(v).layers.find(l => l.type === 'text'); if (l) { l.text = v.d === 1 ? 'Made with Zonda' : 'One file. Every feed.'; } } },
+  { t: 'Make a square version of the carousel', keys: 'resize copy 1:1', a: 'Added a square copy. The 4:5 carousel is unchanged.', do: v => { const o = clone(v.doc[0]); o.id += '-sq' + v.doc.length; o.name = 'Launch Carousel, square'; o.h = 1080; for (const p of o.pages) for (const l of p.layers) { if (l.size) l.size *= .82; if (l.w) l.w *= .9; } v.doc.splice(1, 0, o); go(v, 1); } },
+  { t: 'Add a call to action to the poster', keys: 'cta button', a: 'Moved the footer up and added a call to action below it.', do: v => { const d = v.doc.findIndex(o => o.kind === 'Poster'); go(v, d); const f = page(v).layers.find(l => l.name === 'Footer'); if (f) f.y = .82; newLayer(v, txt('Call to action', .915, 'Download it today', 44, 700, 700)); } },
+];
+function ask(q, a) {
+  if (!agentReady()) return set({ queue: { q, a }, open: false, q: '', scope: null, pv: null, menu: true });
+  const m = { day: 'Today', at: new Date().toTimeString().slice(0, 5), q, a: agentName(S.agent) + ' is working on it', busy: true }, t = thread();
+  if (!t.msgs.length) t.name = q; t.when = 'Today'; t.msgs.push(m); shut(); set({ tab: 'Chat', list: false, focus: m });
+  setTimeout(() => { m.busy = false; if (a) { m.before = clone(S.v.doc); m.a = a.a; m.steps = ['Read ' + out(S.v).name, 'Made the change']; commit(q, a.do); m.after = clone(S.v.doc); m.d = S.v.d; } else m.a = 'This prototype only plays the suggested requests. In Zonda, ' + agentName(S.agent) + ' would answer here.'; set({ focus: m }); }, 1300);
+}
+function reveal(ti, m) { shut(); set({ th: ti, tab: 'Chat', list: false, focus: m }); }
+function newChat() { shut(); if (thread().msgs.length) { S.threads.unshift({ name: 'New conversation', when: 'Today', msgs: [] }); S.th = 0; } set({ tab: 'Chat', list: false, focus: null }); setTimeout(() => $('#reply')?.focus()); }
+const openBar = (scope = null) => { set({ open: true, scope, q: '', ix: 0, exp: false, menu: false, pv: null }); $('#cmd')?.focus(); };
+const shut = () => { set({ open: false, q: '', scope: null, pv: null, pvl: null }); $('#cmd')?.blur(); };
+
+function layerCmds(v) {
+  const l = lay(v), c = clip(v), L = (t, s, fn, more) => ({ g: (l || c).name, t, s, do: fn, ...more });
+  if (c) return [
+    L('Split here', 'at the playhead', splitAt, { k: 'S', chip: 1 }),
+    L('Remove shot', 'and close the gap', v => { const o = out(v); if (o.clips.length > 1) o.clips = o.clips.filter(x => x.id !== v.sel); v.sel = null; }, { k: 'Del', chip: 1, bad: 1 }),
+    L('Play first', 'move to the start', v => { const o = out(v), c = clip(v); o.clips = [c, ...o.clips.filter(x => x !== c)]; }, { chip: 1 })];
+  if (!l) return [];
+  const r = [];
+  if (l.type === 'text') r.push(L('Larger', 'text size', v => lay(v).size *= 1.2, { chip: 1, keys: 'bigger increase' }), L('Smaller', 'text size', v => lay(v).size /= 1.2, { chip: 1, keys: 'decrease' }),
+    L('Bold or regular', 'text weight', v => { const l = lay(v); l.weight = l.weight > 500 ? 400 : 700; }, { chip: 1 }));
+  if (l.type !== 'img') for (const [n, c] of [['Orange', ORANGE], ['Red', RED], ['White', WHITE]]) r.push(L(n, 'brand color', v => lay(v).color = c, { chip: 1, dot: c, keys: 'color colour' }));
+  if (l.type === 'text') for (const a of ['left', 'center', 'right']) r.push(L('Align ' + a, 'text', v => lay(v).align = a));
+  r.push(L('Center on page', '', v => { lay(v).x = .5; }, { chip: 1 }), L('Duplicate', 'layer', v => { const c = clone(lay(v)); c.y = Math.min(c.y + .08, .95); newLayer(v, c); }, { k: 'Ctrl D', chip: 1 }),
+    L('Hide', 'layer', v => { lay(v).hidden = true; v.sel = null; }, { chip: 1 }), L('Delete', 'layer', v => { const p = page(v); p.layers = p.layers.filter(x => x.id !== v.sel); v.sel = null; }, { k: 'Del', chip: 1, bad: 1 }));
+  return r;
+}
+function splitAt(v) { const o = out(v); let s = 0; for (let i = 0; i < o.clips.length; i++) { const c = o.clips[i], at = S.t - s; if (at > .1 && at < c.dur - .1) { o.clips.splice(i, 1, { ...c, dur: at }, { ...c, id: c.id + 'b' + o.clips.length, src: c.src + at, dur: c.dur - at }); return; } s += c.dur; } }
+function commands() {
+  const v = S.v, o = out(v), r = [];
+  const back = S.hist.map((h, i) => ({ g: 'Versions', t: h.label, s: h.when + (i === S.at ? ', you are here' : ''), do: v => { v.doc = clone(h.doc); if (v.d >= v.doc.length) go(v, 0); if (v.p >= out(v).pages.length) v.p = 0; }, name: 'Go back to ' + h.label })).reverse();
+  const project = [{ g: 'Projects', t: 'Zonda Showcase', s: 'open now', run: shut }, { g: 'Projects', t: 'New project', s: 'choose what to make first', run: () => { shut(); set({ start: true }); } }, { g: 'Projects', t: 'Open a folder', s: 'any folder on this computer', run: stub('The folder picker') }];
+  const make = [['Carousel', 'pages people swipe', 1080, 1350], ['Poster', 'one still image', 1080, 1080], ['Reel', 'vertical video', 1080, 1920]].map(([k, s, w, h]) => ({ g: 'Make', t: 'New ' + k.toLowerCase(), s, keys: 'create add deliverable static timed video image', do: blank(k, w, h), then: () => set({ start: false, open: false }) }));
+  const outs = v.doc.map((x, d) => ({ g: 'Go to', t: x.name, s: x.kind + (d === v.d ? ', open now' : ''), keys: 'open show', do: v => go(v, d), then: () => set({ open: false }) }));
+  const pages = o.pages.map((x, p) => ({ g: 'Pages', t: x.name, s: 'page ' + (p + 1), do: v => go(v, v.d, p) }));
+  if (S.start) return [...make, { ...project[0], s: 'opened today', t: 'Zonda Showcase', g: 'Recent', run: () => { shut(); set({ start: false }); } }, project[2]];
+  if (S.scope === 'Versions') return back;
+  if (S.scope === 'Projects') return project;
+  if (S.scope === 'Outputs') return [...outs, ...make];
+  if (S.scope === 'Make') return make;
+  if (S.scope === 'Pages') return pages;
+  const asks = ASKS.map(a => ({ g: 'Ask Zonda', t: a.t, s: '', keys: a.keys + ' ask ai agent', run: () => ask(a.t, a), chip: !clip(v) }));
+  r.push(...layerCmds(v));
+  if (o.clips && !clip(v)) r.push({ g: o.name, t: 'Split here', s: 'at the playhead', k: 'S', do: splitAt, chip: 1 }, { g: o.name, t: S.play ? 'Pause' : 'Play', s: '', k: 'Space', run: () => { shut(); toggle(); }, chip: 1 });
+  for (const [n, ra, w, h] of SIZES) if (w !== o.w || h !== o.h) r.push({ g: o.name, t: `${n} ${ra}`, s: `resize to ${w} × ${h}`, keys: 'resize format preset platform instagram tiktok youtube story', do: v => { out(v).w = w; out(v).h = h; }, chip: !clip(v) });
+  if (!o.clips) r.push({ g: o.name, t: 'Add text', s: '', k: 'T', do: v => newLayer(v, txt('Text', .5, 'New text', 72, 700, 700)), chip: !clip(v) }, ...Object.keys(SHAPES).map(n => ({ g: o.name, t: 'Add ' + n.toLowerCase(), s: '', keys: 'shape insert circle box', do: v => newLayer(v, shape(n)) })),
+    { g: o.name, t: 'Add page', s: '', do: addPage });
+  r.push({ g: o.name, t: S.v.safe ? 'Hide safe area' : 'Show safe area', s: 'where app buttons cover the picture', keys: 'zones guides', do: v => { v.safe = !v.safe; } });
+  r.splice(v.sel ? layerCmds(v).length : 0, 0, ...asks);
+  const past = S.threads.flatMap((t, ti) => [...t.msgs].reverse().map(m => ({ g: 'You asked before', t: m.q, s: m.day + ', ' + t.name, keys: 'past messages chat history ' + m.a, run: () => reveal(ti, m) })));
+  if (S.scope === 'Messages') return past;
+  r.push(...outs, ...pages.slice(o.pages.length > 1 ? 0 : 1), ...make,
+    ...[['Generate an image', 'Ctrl Shift G'], ['Generate a video', 'Ctrl Shift V'], ['Generate a voiceover', ''], ['Remove a background', ''], ['Erase part of a picture', 'Ctrl Shift M']].map(([t, k]) => ({ g: 'Make', t, s: '', k, keys: 'ai media', run: stub(t) })),
+    { g: 'Project', t: 'Export', s: 'save files to share', k: 'Ctrl E', run: () => { shut(); set({ exp: true }); } }, { g: 'Project', t: 'See earlier versions', s: 'history', k: 'Ctrl Shift H', run: () => openBar('Versions') },
+    { g: 'Project', t: 'Find a past message', s: 'everything you asked your agent', keys: 'chat history conversation', run: () => openBar('Messages') }, { g: 'Project', t: 'New conversation', s: 'with your agent', keys: 'chat thread', run: newChat },
+    { g: 'Project', t: 'Undo', s: S.at ? S.hist[S.at].label : '', k: 'Ctrl Z', run: () => { shut(); step(-1); } }, { g: 'Project', t: 'Redo', s: '', k: 'Ctrl Shift Z', run: () => { shut(); step(1); } },
+    ...project.slice(1), { g: 'Settings', t: 'Connect an AI provider', s: 'keys and accounts', k: 'Ctrl Shift K', run: stub('Provider setup') }, { g: 'Settings', t: 'Cambiar a español', s: 'language', keys: 'language spanish locale idioma', run: stub('Spanish') });
+  if (S.q) r.push(...past);
+  return r;
+}
+const addPage = v => { const o = out(v), n = o.pages.length + 1; o.pages.push({ id: 'p' + n + Date.now(), name: 'Page ' + n, layers: [pic('Background', 'pattern-grid.jpg'), txt('Headline', .5, 'Double-click to write', 92, 700, 900)] }); v.p = n - 1; v.sel = null; };
+function found() {
+  const words = S.q.toLowerCase().split(/\s+/).filter(Boolean), all = commands();
+  if (!words.length) return all;
+  const hit = all.map((c, i) => { const t = c.t.toLowerCase(), hay = `${t} ${c.s || ''} ${c.g} ${c.keys || ''}`.toLowerCase(); return words.every(w => hay.includes(w)) && { c, n: (t.startsWith(words[0]) ? 0 : words.every(w => t.includes(w)) ? 100 : 200) + i / 100 }; }).filter(Boolean).sort((a, b) => a.n - b.n).map(x => x.c);
+  if (S.start) hit.push({ g: 'Make it for me', t: `“${S.q}”`, s: agentReady() ? 'with ' + agentName(S.agent) : 'connects an agent first', run: () => { set({ start: false }); ask(S.q); } }); else if (!S.scope) hit.push({ g: 'Ask Zonda', t: `“${S.q}”`, s: agentReady() ? 'ask ' + agentName(S.agent) : 'ask, once an agent is connected', run: () => ask(S.q, ASKS.find(a => a.t.toLowerCase() === S.q.toLowerCase())) });
+  return hit;
+}
+function point(i, list = found()) { const c = list[i]; if (!c) return; S.ix = i; const f = c.do; f && !S.start ? preview(c.name || c.t, f) : set({ pv: null, pvl: null }); }
+function run(c) { if (!c) return; if (c.do) { commit(c.name || c.t, c.do); shut(); c.then?.(); } else c.run(); }
+
+function Bar() {
+  const list = S.open ? found() : [], v = S.v, one = lay(v) || clip(v), ref = useRef();
+  useLayoutEffect(() => { ref.current?.querySelector('.hi')?.scrollIntoView({ block: 'nearest' }); });
+  const key = e => {
+    if (e.key === 'ArrowDown' || e.key === 'ArrowUp') { e.preventDefault(); if (!S.open) return set({ open: true }); point(S.pv || S.ix ? (S.ix + (e.key === 'ArrowDown' ? 1 : -1) + list.length) % list.length : e.key === 'ArrowDown' ? (S.touched ? 1 : 0) : list.length - 1, list); S.touched = true; }
+    else if (e.key === 'Enter') run(list[S.ix]);
+    else if (e.key === 'Escape') { e.stopPropagation(); S.q ? set({ q: '', ix: 0, pv: null }) : shut(); }
+    else if (e.key === 'Backspace' && !S.q) S.scope ? set({ scope: null, ix: 0 }) : one && set({ v: { ...v, sel: null } });
+  };
+  let g;
+  return html`<div class=${cx('bar', S.open && 'is')} role="search"><div class="box">
+    <div class="field" onMouseDown=${e => { if (e.target.id !== 'cmd' && e.target.tagName !== 'BUTTON') { e.preventDefault(); $('#cmd').focus(); } }}>
+      ${S.scope ? html`<button class="tok cut" onClick=${() => openBar()} data-tip="Search everything">${S.scope}</button>` : one && !S.start && html`<button class="tok cut" data-tip="Commands act on this. Click to let go" onClick=${() => set({ v: { ...v, sel: null } })}>${one.name}</button>`}
+      <input id="cmd" autocomplete="off" spellcheck="false" aria-label="Search, run a command, or ask for a change" placeholder=${S.start ? 'Describe what you want to make' : S.scope ? 'Filter' : one ? 'Change it, or ask' : 'Search, or ask for a change'} value=${S.q}
+        onFocus=${() => S.open || set({ open: true, ix: 0, touched: false, exp: false, menu: false })} onInput=${e => { S.touched = false; set({ q: e.target.value, ix: 0, open: true, pv: null, pvl: null }); }} onKeyDown=${key} />
+      <kbd>${S.open ? 'Esc' : 'Ctrl K'}</kbd><${AgentBtn} /></div>
+    ${S.open && html`<div class="menu" ref=${ref} role="listbox" onMouseLeave=${clear} onMouseDown=${e => e.preventDefault()}>
+      ${list.length ? list.map((c, i) => html`${c.g !== g && (g = c.g, html`<h4>${c.g}</h4>`)}<button class=${cx('row', i === S.ix && 'hi')} role="option" aria-selected=${i === S.ix} tabindex="-1" onMouseMove=${() => (i !== S.ix || !S.pv && c.do) && point(i, list)} onClick=${() => run(c)}><span class="cut">${c.t}</span><span class="s cut">${c.s}</span>${c.k && html`<kbd>${c.k}</kbd>`}</button>`) : html`<div class="row dim">Nothing matches. Try a shorter word.</div>`}</div>
+      <div class="foot"><span class="cut">${S.pv ? 'This is how it would look. Enter keeps it.' : list[S.ix]?.g === 'Ask Zonda' ? 'Your agent does it. You can undo it.' : S.start ? 'Enter to start' : 'Point at a command to see it first'}</span><span>↑ ↓ to move</span></div>`}
+  </div></div>`;
+}
+
+/* ---- pictures ---- */
+const U = n => `calc(${n}*100cqmin/1080)`;
+const frame = s => `img/reel-${String(Math.min(18, Math.floor(s * 2) + 1)).padStart(2, '0')}.jpg`;
+function Layer({ l, live, sel }) {
+  const st = { left: l.x * 100 + '%', top: l.y * 100 + '%', width: U(l.w), opacity: l.opacity, zIndex: 1 };
+  if (l.type === 'text') Object.assign(st, { fontSize: U(l.size), fontWeight: l.weight, color: l.color, textAlign: l.align });
+  if (l.type === 'shape') Object.assign(st, { height: U(l.h), background: l.color, borderRadius: l.round ? '50%' : 0 });
+  const editing = live && S.edit === l.id;
+  const on = live && { onMouseEnter: () => S.hover !== l.id && set({ hover: l.id }), onMouseLeave: () => set({ hover: null }), onPointerDown: e => !editing && drag(e, l),
+    onDblClick: e => { if (l.type !== 'text') return; set({ edit: l.id }); const n = e.currentTarget; n.focus(); getSelection().selectAllChildren(n); } };
+  return html`<div class=${cx('l', sel && 'sel', live && S.hover === l.id && 'hov')} style=${st} ...${on || {}} contenteditable=${editing ? 'plaintext-only' : undefined} onBlur=${editing ? e => { const s = e.currentTarget.innerText.trim(); set({ edit: null }); if (s && s !== l.text) commit('Edit ' + l.name.toLowerCase(), v => { const x = page(v).layers.find(x => x.id === l.id); if (x) x.text = s; }); } : undefined} onKeyDown=${editing ? e => { e.stopPropagation(); if (e.key === 'Escape') e.currentTarget.blur(); } : undefined}>${l.type === 'text' ? l.text : l.type === 'img' ? html`<img src=${'img/' + l.src} alt="" draggable="false" />` : ''}</div>`;
+}
+function drag(e, l) {
+  if (e.button) return; e.stopPropagation(); if (S.open) shut();
+  set({ v: { ...S.v, sel: l.id } });
+  const r = e.currentTarget.closest('.page').getBoundingClientRect(), x0 = e.clientX, y0 = e.clientY; let fn;
+  const move = e => { if (!fn && Math.hypot(e.clientX - x0, e.clientY - y0) < 4) return; let x = l.x + (e.clientX - x0) / r.width, y = l.y + (e.clientY - y0) / r.height; const mid = Math.abs(x - .5) < .015; if (mid) x = .5; S.guide = mid; fn = v => { const n = lay(v); if (n) { n.x = x; n.y = y; } }; preview(null, fn); };
+  const up = () => { removeEventListener('pointermove', move); removeEventListener('pointerup', up); S.guide = false; if (fn) commit('Move ' + l.name.toLowerCase(), fn); };
+  addEventListener('pointermove', move); addEventListener('pointerup', up);
+}
+function Page({ o, p = 0, t, live, style, children }) {
+  const pg = o.pages[p], v = V(); let body;
+  if (o.clips) {
+    let s = 0, src = 0; for (const c of o.clips) { if (t < s + c.dur) { src = c.src + t - s; break; } s += c.dur; src = c.src + c.dur - .01; }
+    const w = o.words.find(w => t >= w[1] && t < w[1] + .4), near = o.words.filter(w => w[1] <= t && w[1] > t - 1.6).slice(-3);
+    body = html`<img class="bgi" src=${frame(src)} alt="" />${t >= 6 && html`<${Layer} l=${mark(.33, 320)} />`}${near.length > 0 && html`<div class="l" style=${{ left: '50%', top: '80%', width: U(900), fontSize: U(84), fontWeight: 700, textAlign: 'center', color: WHITE }}>${near.map(n => html`<span style=${{ color: n === w ? ORANGE : WHITE }}>${n[0]} </span>`)}</div>`}`;
+  } else body = pg.layers.filter(l => !l.hidden).map(l => l.type === 'bg' ? html`<img class="bgi" key=${l.id} src=${'img/' + l.src} alt="" draggable="false" />` : html`<${Layer} key=${l.id} l=${l} live=${live} sel=${live && v.sel === l.id} />`);
+  return html`<div class=${cx('page', live && 'live')} style=${{ aspectRatio: `${o.w}/${o.h}`, ...style }} onPointerDown=${live ? () => { S.open && shut(); S.v.sel && set({ v: { ...S.v, sel: null } }); } : undefined}>${body}${live && S.guide && html`<div class="guide" />`}${live && v.safe && html`<div class="safe" />`}${children}</div>`;
+}
+const box = (o, m) => { const k = m / Math.max(o.w, o.h); return { width: o.w * k + 'px', height: o.h * k + 'px' }; };
+// Moving across a thumbnail goes through its pages, or through the film.
+function Thumb({ o, m }) {
+  const [x, setX] = useState(null), n = o.clips ? 6 : o.pages.length, i = x === null ? 0 : Math.min(n - 1, Math.floor(x * n));
+  return html`<div class="thumb" style=${box(o, m)} onMouseMove=${e => { const r = e.currentTarget.getBoundingClientRect(); setX(Math.max(0, (e.clientX - r.left) / r.width)); }} onMouseLeave=${() => setX(null)}>
+    <${Page} o=${o} p=${o.clips ? 0 : i} t=${x === null ? 7 : x * length(o)} style=${{ width: '100%' }} />${n > 1 && html`<div class="ticks">${Array.from({ length: n }, (_, j) => html`<i class=${j === i && 'on'} />`)}</div>`}</div>`;
+}
+const now = () => S.ht ?? S.t;
+// The open menu never covers the picture: the picture moves down and fits what is left.
+const INSET = 316, inset = H => S.open && H - INSET > 170 ? INSET : 0;
+function Stage() {
+  const v = V(), o = out(v), ref = useRef(), [r, setR] = useState([600, 500]);
+  useLayoutEffect(() => { const ro = new ResizeObserver(([e]) => setR([e.contentRect.width, e.contentRect.height])); ro.observe(ref.current); return () => ro.disconnect(); }, []);
+  const top = inset(r[1]), k = Math.max(.02, Math.min((r[0] - 40) / o.w, (r[1] - top - 32) / o.h));
+  return html`<div class="stage"><div class="fit" ref=${ref} onPointerDown=${e => e.target === e.currentTarget && set({ v: { ...S.v, sel: null } })}><${Page} o=${o} p=${v.p} t=${now()} live=${!o.clips} style=${{ width: o.w * k + 'px', height: o.h * k + 'px', translate: `0 ${top / 2}px` }} /></div><${Note} /></div>`;
+}
+const Note = () => { const v = V(), o = out(v), h = S.hover && page(v).layers.find(l => l.id === S.hover); return html`<div class="note num">${S.pv && S.pvl ? html`<b class="cut">Preview: ${S.pvl}</b>` : h ? html`<span>${h.name}. ${h.type === 'text' ? 'Double-click to write, drag to move' : 'Drag to move'}</span>` : html`<span>${o.w} × ${o.h}</span>`}</div>`; };
+
+/* ---- panels ---- */
+function Outputs() {
+  const v = V();
+  return html`<div class="head">Outputs<button class="btn" data-tip="New carousel, poster or reel" onClick=${() => openBar('Make')}>New</button></div>
+  ${v.doc.map((o, d) => html`<div class=${cx('out', d === v.d && 'on')} key=${o.id} role="button" tabindex="0" onKeyDown=${e => e.key === 'Enter' && e.target === e.currentTarget && commit('', v => go(v, d))} onClick=${() => S.ren === d || commit('', v => go(v, d))}><div class="th"><${Thumb} o=${o} m=${58} /></div>
+    <div style="flex:1">${S.ren === d ? html`<input aria-label="Name" value=${o.name} ref=${n => n && document.activeElement !== n && n.select()} onBlur=${e => { const s = e.target.value.trim(); S.ren = null; s ? commit('Rename to ' + s, v => { v.doc[d].name = s; }) : draw(); }} onKeyDown=${e => { e.stopPropagation(); if (e.key === 'Enter' || e.key === 'Escape') e.target.blur(); }} />` : html`<div class="cut">${o.name}</div>`}
+    <div class="dim cut">${o.clips ? `Reel, ${length(o).toFixed(0)} seconds` : o.pages.length > 1 ? `${o.kind}, ${o.pages.length} pages` : o.kind}</div></div>
+    ${S.ren !== d && html`<button class="btn more" onClick=${e => { e.stopPropagation(); set({ ren: d }); }}>Rename</button>`}</div>`)}`;
+}
+function Layers() {
+  const v = V(), o = out(v); if (o.clips) return null;
+  return html`<div class="head" style="margin-top:14px">Layers<button class="btn" data-tip="Add text to this page" data-key="T" ...${tryIt('Add text', v => newLayer(v, txt('Text', .5, 'New text', 72, 700, 700)))}>Add text</button></div>
+  ${[...page(v).layers].reverse().map(l => html`<div key=${l.id} class=${cx('lay', S.hover === l.id && 'hov', v.sel === l.id && 'on', l.hidden && 'off')} onMouseEnter=${() => set({ hover: l.id })} onMouseLeave=${() => set({ hover: null })}><button class="cut" disabled=${l.locked} onClick=${() => set({ v: { ...S.v, sel: l.id } })}>${l.name}</button>${l.type !== 'bg' && html`<button class="btn" onClick=${() => commit((l.hidden ? 'Show ' : 'Hide ') + l.name.toLowerCase(), v => { const x = page(v).layers.find(x => x.id === l.id); x.hidden = !x.hidden; })}>${l.hidden ? 'Show' : 'Hide'}</button>`}</div>`)}`;
+}
+function Edit() {
+  const v = V(), l = lay(v), c = clip(v), o = out(v), was = lay(S.v);
+  if (c) return html`<div class="sec"><b>${c.name}</b><span class="dim num">${c.dur.toFixed(1)} seconds</span>${layerCmds(S.v).map(c => html`<button class=${cx('btn fill', c.bad && 'bad')} data-key=${c.k} data-tip=${c.s} ...${tryIt(c.t, c.do)}>${c.t}</button>`)}</div>`;
+  if (!l || !was) return html`<h4>Size</h4>${SIZES.map(([n, ra, w, h]) => html`<button class=${cx('size', out(S.v).w === w && out(S.v).h === h && 'on')} ...${tryIt(`${n} ${ra}`, v => { out(v).w = w; out(v).h = h; })}><i style=${{ '--w': w / Math.max(w, h), '--h': h / Math.max(w, h) }} /><span style="flex:1">${n}</span><span class="dim num">${ra}</span></button>`)}
+    ${!o.clips && html`<h4>Add</h4><div class="sec" style="padding-top:4px"><div class="seg">${Object.keys(SHAPES).map(n => html`<button class="btn fill" ...${tryIt('Add ' + n.toLowerCase(), v => newLayer(v, shape(n)))}>${n}</button>`)}</div></div>`}
+    <h4>Guides</h4><div class="sec" style="padding-top:4px"><button class=${cx('btn fill')} data-tip="Where app buttons and captions cover the picture" ...${tryIt('Safe area', v => { v.safe = !v.safe; })}>${S.v.safe ? 'Hide' : 'Show'} safe area</button></div>`;
+  const sl = (name, k, min, max, st) => html`<label>${name}<input type="range" id=${'f-' + k} min=${min} max=${max} step=${st} value=${l[k]} onInput=${e => preview(null, v => lay(v)[k] = +e.target.value)} onChange=${e => commit(name + ' of ' + l.name.toLowerCase(), v => lay(v)[k] = +e.target.value)} /></label>`;
+  return html`<div class="sec"><b>${l.name}</b>
+    ${l.type === 'text' && html`<label>Words<textarea id="f-text" rows="3" value=${l.text} onInput=${e => preview(null, v => lay(v).text = e.target.value)} onChange=${e => commit('Edit ' + l.name.toLowerCase(), v => lay(v).text = e.target.value)} /></label>${sl('Size', 'size', 20, 220, 1)}
+      <div class="seg">${['left', 'center', 'right'].map(a => html`<button class=${cx('btn', was.align === a ? 'on' : 'fill')} ...${tryIt('Align ' + a, v => lay(v).align = a)}>${a[0].toUpperCase() + a.slice(1)}</button>`)}</div>`}
+    ${l.type !== 'text' && sl('Width', 'w', 40, 1080, 1)}
+    ${l.type !== 'img' && html`<label>Brand colors</label><div class="sw">${[['Orange', ORANGE], ['Red', RED], ['White', WHITE], ['Black', '#101418']].map(([n, c]) => html`<button aria-label=${n} data-tip=${n} class=${was.color === c && 'on'} style=${{ background: c }} ...${tryIt(n + ' ' + l.name.toLowerCase(), v => lay(v).color = c)} />`)}</div>`}
+    ${sl('Opacity', 'opacity', 0, 1, .01)}
+    <div class="seg">${layerCmds(S.v).filter(c => ['Duplicate', 'Delete'].includes(c.t)).map(c => html`<button class=${cx('btn fill', c.bad && 'bad')} data-key=${c.k} data-tip=${c.t + ' this layer'} ...${tryIt(c.t, c.do)}>${c.t}</button>`)}</div></div>`;
+}
+const show = (m, k) => v => { v.doc = clone(m[k]); go(v, Math.min(m.d || 0, v.doc.length - 1)); };
+function Msg({ m, last }) {
+  const [open, setOpen] = useState(false), ol = useRef(), undone = m.before && JSON.stringify(S.v.doc) === JSON.stringify(m.before);
+  useLayoutEffect(() => { open && ol.current?.scrollIntoView({ block: 'nearest' }); }, [open]);
+  return html`<article class=${cx('msg', S.focus === m && 'here')}><p class="you">${m.q}</p><p aria-live="polite">${m.a}${m.busy && html`<i class="work-on" />`}</p>
+    ${m.steps && html`<div class="acts"><button class="btn" aria-expanded=${open} onClick=${() => setOpen(!open)}>${m.steps.length} steps</button>${m.before && html`<button class="btn" data-tip="Point to compare. Nothing changes" onMouseEnter=${() => preview('Before this', show(m, 'before'))} onMouseLeave=${clear}>Before</button><button class="btn" data-tip="Point to compare. Nothing changes" onMouseEnter=${() => preview('After this', show(m, 'after'))} onMouseLeave=${clear}>After</button>
+      <button class="btn" disabled=${undone} data-tip=${last ? 'Take back what the agent did here' : 'Also takes back everything after it. You can undo this'} onClick=${() => { commit((last ? 'Undo: ' : 'Go back to before: ') + m.q, show(m, 'before')); say('Done. Undo brings it back'); }}>${undone ? 'Undone' : last ? 'Undo' : 'Go back'}</button>`}</div>`}
+    ${open && html`<ol ref=${ol}>${m.steps.map(s => html`<li>${s}</li>`)}</ol>`}<time class="num">${m.at}</time></article>`;
+}
+function Chat() {
+  const t = thread(), log = useRef(), [text, setText] = useState(''); let day;
+  useLayoutEffect(() => { const el = log.current; if (!el) return; const f = el.querySelector('.here'); f && f !== el.querySelector('.msg:last-of-type') ? f.scrollIntoView({ block: 'center' }) : el.scrollTop = el.scrollHeight; }, [S.th, S.focus, t.msgs.length, S.list, S.focus?.busy]);
+  const send = () => { const q = text.trim(); if (!q || t.msgs.at(-1)?.busy) return; setText(''); ask(q, ASKS.find(a => a.t.toLowerCase() === q.toLowerCase())); };
+  return html`<div class="chat"><div class="thr"><button class="btn cut" aria-expanded=${S.list} data-tip="Past conversations" onClick=${() => set({ list: !S.list })}>${t.name}<i class=${cx('chev', S.list && 'up')} /></button><button class="btn" data-tip="Start a new conversation" onClick=${newChat}>New</button></div>
+  ${S.list ? html`<div class="log">${S.threads.map((x, i) => html`<button class=${cx('conv', i === S.th && 'on')} onClick=${() => set({ th: i, list: false, focus: null })}><b class="cut">${x.name}</b><span class="dim">${x.when}</span><span class="dim cut">${x.msgs.at(-1)?.q || 'Nothing sent yet'}</span></button>`)}<button class="conv" onClick=${() => openBar('Messages')}><b>Find a message</b><span class="dim" /><span class="dim">Search everything you asked</span></button></div>`
+  : html`<div class="log" ref=${log} role="log">${t.msgs.map((m, i) => html`${m.day !== day && (day = m.day, html`<h5>${m.day}</h5>`)}<${Msg} key=${m.day + m.at + m.q} m=${m} last=${i === t.msgs.length - 1} />`)}${!t.msgs.length && html`<p class="dim none">Say what you want changed. Your agent does it, and you can undo it.</p>`}</div>`}
+  <div class="say">${!S.list && !text && html`<div class="tries">${ASKS.map(a => html`<button class="btn" onClick=${() => ask(a.t, a)}>${a.t}</button>`)}</div>`}<textarea id="reply" rows="2" aria-label=${'Message ' + (S.agent ? agentName(S.agent) : 'your agent')} placeholder=${agentReady() ? 'Message ' + agentName(S.agent) : 'Message your agent'} value=${text} onInput=${e => setText(e.target.value)} onKeyDown=${e => { e.stopPropagation(); if (e.key === 'Enter' && !e.shiftKey) { e.preventDefault(); send(); } }} /><button class="btn main" disabled=${!text.trim()} onClick=${send}>Send</button></div></div>`;
+}
+const Side = () => html`<div class="tabs" role="tablist">${['Chat', 'Edit', 'Caption'].map(t => html`<button role="tab" aria-selected=${S.tab === t} class=${cx('btn', S.tab === t && 'on')} onClick=${() => set({ tab: t })}>${t}</button>`)}</div>
+  ${S.tab === 'Edit' ? html`<${Edit} />` : S.tab === 'Chat' ? html`<${Chat} />` : html`<div class="sec"><label>Posted with ${out(V()).name}<textarea id="f-copy" rows="12" value=${out(V()).copy} onChange=${e => commit('Edit caption', v => { out(v).copy = e.target.value; })} /></label></div>`}`;
+function Strip() {
+  const v = V(), o = out(S.v); if (o.clips) return html`<${Timeline} />`;
+  return html`<div class="strip">${o.pages.map((p, i) => html`<button key=${p.id} class=${i === S.v.p && 'on'} ...${tryIt(p.name, v => go(v, v.d, i))}><${Page} o=${out(v).id === o.id ? out(v) : o} p=${i} style=${box(o, 72)} /><span>${p.name}</span></button>`)}<button class="add" data-tip="Add a page" aria-label="Add a page" onClick=${() => commit('Add page', addPage)}>+</button></div>`;
+}
+const wave = (n, a) => Array.from({ length: n }, (_, i) => html`<i style=${{ height: 12 + 70 * Math.abs(Math.sin(i * a) * Math.sin(i * .13 + a)) + '%' }} />`);
+const W1 = wave(150, 1.7), W2 = wave(150, .6), clock = s => `0:${s.toFixed(1).padStart(4, '0')}`;
+function Timeline() {
+  const v = V(), o = out(v).clips ? out(v) : out(S.v), D = length(o), pc = x => x / D * 100 + '%'; let s = 0;
+  const at = e => { const r = e.currentTarget.getBoundingClientRect(); return Math.max(0, Math.min(D - .01, (e.clientX - r.left) / r.width * D)); };
+  return html`<div class="tl"><header><button class="btn fill" style="width:64px" data-tip=${S.play ? 'Pause' : 'Play'} data-key="Space" onClick=${toggle}>${S.play ? 'Pause' : 'Play'}</button><span class="num">${clock(S.t)} <span class="dim">/ ${clock(D)}</span></span>
+    <button class="btn" data-tip="Cut the shot in two at the playhead" data-key="S" ...${tryIt('Split here', splitAt)}>Split</button>${clip(S.v) && layerCmds(S.v).slice(1).map(c => html`<button class=${cx('btn', c.bad && 'bad')} data-key=${c.k} data-tip=${c.s} ...${tryIt(c.t, c.do)}>${c.t}</button>`)}</header>
+    <div class="lanes"><div class="names"><span /><span>Video</span><span>Graphics</span><span>Voice</span><span>Music</span><span>Captions</span></div>
+    <div class="tracks" onMouseMove=${e => S.play || set({ ht: at(e) })} onMouseLeave=${() => set({ ht: null })} onClick=${e => set({ t: at(e) })}>
+      <div class="rul num">${Array.from({ length: Math.ceil(D) }, (_, i) => html`<span style=${{ left: pc(i) }}>${i}s</span>`)}</div>
+      <div>${o.clips.map(c => { const x = s; s += c.dur; return html`<button key=${c.id} class=${cx('clip vid', v.sel === c.id && 'on')} style=${{ left: pc(x), width: pc(c.dur) }} onClick=${() => set({ v: { ...S.v, sel: c.id } })}>${Array.from({ length: Math.ceil(c.dur * 5) }, (_, i) => html`<img src=${frame(c.src + Math.min(i / 5, c.dur - .1))} alt="" />`)}<b>${c.name}</b></button>`; })}</div>
+      <div><div class="clip" style=${{ left: pc(.5), width: pc(2.5), lineHeight: '26px' }}>Caption backdrop</div>${D > 6 && html`<div class="clip" style=${{ left: pc(6), width: pc(D - 6), lineHeight: '26px' }}>End card</div>`}</div>
+      <div class="wave">${W1}</div><div class="wave">${W2}</div>
+      <div>${o.words.filter(w => w[1] < D).map(w => html`<span class=${cx('word', now() >= w[1] && now() < w[1] + .4 && 'on')} style=${{ left: pc(w[1]), width: pc(.38) }}>${w[0]}</span>`)}</div>
+      <div class="ph" style=${{ left: pc(S.t) }} />${S.ht !== null && !S.play && html`<div class="gh num" style=${{ left: pc(S.ht) }}><span>${clock(S.ht)}</span></div>`}
+    </div></div></div>`;
+}
+let last; function tick(n) { if (!S.play) return; const D = length(out(S.v)); if (!D) return set({ play: false }); S.t = (S.t + Math.min(.1, (n - last) / 1000)) % D; last = n; draw(); requestAnimationFrame(tick); }
+function toggle() { if (!out(S.v).clips) return; set({ play: !S.play, ht: null }); last = performance.now(); requestAnimationFrame(tick); }
+/* ---- the window ---- */
+const Bench = () => html`<main class="bench"><aside class="pane a"><${Outputs} /><${Layers} /></aside><div class="mid"><${Stage} /><${Strip} /></div><aside class="pane z"><${Side} /></aside></main>`;
+
+const Start = () => html`<main class="start"><h1>What are you making?</h1><div class="kinds">${[['Carousel', 'Pages people swipe', 0, 1080, 1350], ['Poster', 'One still image', 1, 1080, 1080], ['Reel', 'Vertical video', 2, 1080, 1920], ['Wide video', 'For YouTube and web', 2, 1920, 1080]].map(([n, s, d, w, h]) => {
+    const o = { ...DOC[d], w, h }, b = box({ w, h }, h > 1400 ? 250 : w > 1400 ? 250 : h * .13 + 30); return html`<button class="kind" onClick=${() => { commit('', v => go(v, d)); set({ start: false, open: false }); say('Opened the sample project. A new one would start empty.'); }}><div class="st" style=${b}>${(d ? [0] : [2, 1, 0]).map(p => html`<${Page} o=${o} p=${p} t=${7} />`)}</div><span><b>${n}</b><span class="dim">${s}</span></span></button>`; })}</div>
+  <section class="helper">${agentReady() ? html`<p><b>${agentName(S.agent)} is ready.</b> <span class="dim">Zonda found it on this computer, so you can also type what you want in the bar above.</span></p><button class="btn fill" onClick=${() => set({ menu: !S.menu })}>Change</button>` : html`<div><p><b>Want it made for you?</b> <span class="dim">Connect an agent you already use, or start by hand and do this later.</span></p><${AgentList} /></div>`}</section>
+  <div class="or"><button class="btn fill" onClick=${stub('The folder picker')}>Open a folder</button><button class="btn fill" onClick=${() => set({ start: false })}>Continue Zonda Showcase</button><span class="dim">or drop photos and video here</span></div></main>`;
+
+const ExportBox = () => html`<div class="pop" role="dialog" aria-label="Export"><h4 style="margin:0;padding:12px 12px 6px">Export</h4>${S.v.doc.map((o, d) => html`<label><input type="checkbox" checked=${!!S.pick[d]} onChange=${() => { S.pick[d] = !S.pick[d]; draw(); }} /><span class="cut">${o.name}</span><span class="dim">${o.clips ? 'MP4' : o.pages.length > 1 ? o.pages.length + ' PNG' : 'PNG'}</span></label>`)}
+  ${(n => html`<button class="btn main" disabled=${!n} onClick=${() => { set({ exp: false }); say('No files were written. This is a prototype.'); }}>Export ${n} ${n === 1 ? 'file' : 'files'}</button>`)(S.v.doc.reduce((n, o, d) => n + (S.pick[d] ? o.pages.length : 0), 0))}</div>`;
+function Top() {
+  return html`<header class="top"><div><button class="btn proj" data-tip=${S.start ? '' : 'Switch project'} onClick=${() => S.start || openBar('Projects')}>${S.start ? 'Zonda' : 'Zonda Showcase'}</button>
+    ${!S.start && html`<button class="btn hide" disabled=${S.at === 0} data-tip=${'Undo: ' + S.hist[S.at].label} data-key="Ctrl Z" onClick=${() => step(-1)}>Undo</button><button class="btn hide" disabled=${!S.hist[S.at + 1]} data-tip=${'Redo: ' + (S.hist[S.at + 1]?.label || '')} data-key="Ctrl Shift Z" onClick=${() => step(1)}>Redo</button>`}</div>
+    <${Bar} />
+    <div class="r">${!S.start && html`<button class="btn hide" data-tip="Point at a version to see it" data-key="Ctrl Shift H" onClick=${() => openBar('Versions')}>Versions</button><button class="btn main" data-tip="Save files to share" data-key="Ctrl E" onClick=${() => set({ exp: !S.exp, open: false, menu: false })}>Export</button>`}</div>${S.exp && html`<${ExportBox} />`}${S.menu && html`<${AgentPop} />`}</header>`;
+}
+const theme = () => document.documentElement.dataset.theme || (matchMedia('(prefers-color-scheme:dark)').matches ? 'dark' : 'light');
+const App = () => html`<div class="app work"><${Top} />${S.start ? html`<${Start} />` : html`<${Bench} />`}
+  <nav class="proto" aria-label="Prototype controls"><button class=${S.start && 'on'} onClick=${() => set({ start: true, open: false, exp: false, menu: false, pv: null })}>First run</button><button class=${!S.start && 'on'} onClick=${() => set({ start: false, open: false })}>Open project</button><i />${[['found', 'Agent installed'], ['none', 'No agent yet']].map(([k, t]) => html`<button class=${S.sim === k && 'on'} onClick=${() => simulate(k)}>${t}</button>`)}<i />${['light', 'dark'].map(m => html`<button class=${theme() === m && 'on'} onClick=${() => { document.documentElement.dataset.theme = m; draw(); }}>${m[0].toUpperCase() + m.slice(1)}</button>`)}</nav>
+  ${S.toast && html`<div class="toast" role="status">${S.toast}</div>`}</div>`;
+function draw() {
+  if (S.v.sel !== S.was) { if (S.v.sel) { if (!S.was) S.back = S.tab; S.tab = 'Edit'; } else if (S.tab === 'Edit') S.tab = S.back; S.was = S.v.sel; }
+  document.documentElement.dataset.look = theme(); render(html`<${App} />`, $('#app')); }
+
+
+/* ---- keys, outside clicks, tips ---- */
+addEventListener('pointerdown', e => { if (S.open && !e.target.closest('.bar')) shut(); if ((S.exp || S.menu) && !e.target.closest('.pop,.top')) set({ exp: false, menu: false }); });
+addEventListener('keydown', e => {
+  const k = e.key.toLowerCase(), mod = e.ctrlKey || e.metaKey, typing = e.target.closest?.('input,textarea,[contenteditable]');
+  const on = fn => { e.preventDefault(); fn(); };
+  if (mod && (k === 'k' && !e.shiftKey || k === 'p' && e.shiftKey)) return on(() => openBar());
+  if (mod && k === 'e') return on(() => set({ exp: !S.exp }));
+  if (mod && e.shiftKey && k === 'h') return on(() => openBar('Versions'));
+  if (typing || S.start) { if (k === '/' && !typing) on(() => openBar()); return; }
+  if (mod && k === 'z') return on(() => step(e.shiftKey ? 1 : -1));
+  const byKey = K => layerCmds(S.v).find(c => c.k === K);
+  if (mod && k === 'd' && byKey('Ctrl D')) return on(() => commit('Duplicate', byKey('Ctrl D').do));
+  if (mod || e.altKey) return;
+  if (k === '/') on(() => openBar());
+  else if (k === ' ' && out(S.v).clips && e.target.tagName !== 'BUTTON') on(toggle);
+  else if (k === 's' && out(S.v).clips) commit('Split here', splitAt);
+  else if (k === 't' && !out(S.v).clips) commit('Add text', v => newLayer(v, txt('Text', .5, 'New text', 72, 700, 700)));
+  else if ((k === 'delete' || k === 'backspace') && byKey('Del')) commit('Delete', byKey('Del').do);
+  else if (k === 'escape') { if (S.exp || S.menu) set({ exp: false, menu: false }); else if (S.v.sel) set({ v: { ...S.v, sel: null } });  }
+  else if (k.startsWith('arrow') && lay(S.v)?.x !== undefined) on(() => commit('Nudge', v => { const l = lay(v); if (k === 'arrowleft') l.x -= .005; if (k === 'arrowright') l.x += .005; if (k === 'arrowup') l.y -= .005; if (k === 'arrowdown') l.y += .005; }));
+});
+let tipT, tipN, tipEl, warm = 0;
+const hide = () => { clearTimeout(tipT); if (tipN) { tipN.remove(); tipN = null; warm = Date.now(); } };
+addEventListener('mouseover', e => {
+  const el = e.target.closest?.('[data-tip],[data-key]'); if (el === tipEl) return; hide(); tipEl = el;
+  if (!el?.dataset.tip) return;
+  tipT = setTimeout(() => { if (!el.isConnected) return; tipN = document.createElement('div'); tipN.className = 'tip'; tipN.textContent = el.dataset.tip; if (el.dataset.key) { const b = document.createElement('kbd'); b.textContent = el.dataset.key; tipN.append(b); } document.body.append(tipN);
+    const r = el.getBoundingClientRect(), t = tipN.getBoundingClientRect(), below = r.bottom + 6 + t.height < innerHeight - 40; tipN.style.left = Math.max(6, Math.min(innerWidth - t.width - 6, r.left + r.width / 2 - t.width / 2)) + 'px'; tipN.style.top = (below ? r.bottom + 6 : r.top - t.height - 6) + 'px'; }, Date.now() - warm < 400 ? 0 : 450);
+});
+addEventListener('pointerdown', hide, true); addEventListener('keydown', hide, true);
+draw();
+window.PROTO = { S, set, commit, openBar, point }; // for poking at it from the console
+}
