@@ -1,0 +1,51 @@
+#!/bin/bash
+# Runs the tests of the packages it is given as CI does: all of them but those in LEFT_OUT.
+#   tools/ci-test apps/zonda_ui
+# Build zondad and zonda-mock-acp into out/ first; without them many tests say "skipped" and pass, so
+# a "skipped" in the output is a failure here.
+set -euo pipefail
+cd "$(dirname "$0")/.."
+
+# Every test that CI leaves out, by its full name, with the reason above it. A name that no longer
+# exists is an error.
+LEFT_OUT=(
+    # They start `zonda-mock-media-tool`, which has not been written in Blood yet. Without it they pass
+    # without testing anything, here and on every other machine.
+    'zonda_ui.panels.generate.live_daemon_roundtrip_image_gen_video_gen_and_audio_synth'
+    'zonda_ui.panels.mask.headless_live_daemon_inpaint_mask_overlay_draw_cancel_and_erase_e2e'
+    'zonda_ui.panels.mask.daemon_connection_and_bridge_matte_segment_end_to_end'
+)
+
+[ $# -gt 0 ] || { echo "usage: ci-test PACKAGE..." >&2; exit 2; }
+export ZONDA_DAEMON_BIN=$PWD/out/zondad ZONDA_MOCK_ACP_BIN=$PWD/out/zonda-mock-acp
+for bin in "$ZONDA_DAEMON_BIN" "$ZONDA_MOCK_ACP_BIN"; do
+    [ -x "$bin" ] || { echo "ci-test: build $bin first" >&2; exit 1; }
+done
+
+# GitHub's runner leaves files of its own open in every program that it starts, and a test checks that
+# the daemon's programs get none.
+for fd in "/proc/$$/fd"/*; do
+    fd=${fd##*/}
+    [ "$fd" -le 2 ] || [ "$fd" = 255 ] || exec {fd}>&-
+done
+
+list=$(tools/blood test --list --json "$@" | jq -r '.choices[].name')
+[ -n "$list" ] || { echo "ci-test: no tests in $*" >&2; exit 1; }
+picks=(); left=()
+while IFS= read -r name; do
+    keep=1
+    for out in "${LEFT_OUT[@]}"; do [ "$name" != "$out" ] || keep=0; done
+    if [ "$keep" = 1 ]; then picks+=(-k "$name"); else left+=("$name"); fi
+done <<< "$list"
+for out in "${LEFT_OUT[@]}"; do
+    for package in "$@"; do
+        [[ $out != "${package##*/}".* ]] || grep -qxF -- "$out" <<< "$list" \
+            || { echo "ci-test: LEFT_OUT names a test that does not exist: $out" >&2; exit 1; }
+    done
+done
+[ ${#left[@]} = 0 ] || printf 'left out: %s\n' "${left[@]}"
+
+log=$(mktemp); trap 'rm -f "$log"' EXIT
+tools/blood test --exact --slowest 10 --show-output "${picks[@]}" 2>&1 | tee "$log"
+grep -q " picked=$((${#picks[@]} / 2)) " "$log" || { echo "ci-test: not every test ran" >&2; exit 1; }
+! grep '^skipped' "$log" || { echo "ci-test: the tests above did nothing" >&2; exit 1; }

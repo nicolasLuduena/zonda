@@ -1,7 +1,7 @@
 name: Set up Blood
 description: >-
-  Installs what `tools/blood` needs on an Ubuntu runner, with the pinned FFmpeg and a Vulkan driver
-  that draws on the CPU, and keeps the downloaded toolchain between runs.
+  Installs what `tools/blood` needs on an Ubuntu 26.04 runner, with FFmpeg 9 and a Vulkan driver that
+  draws on the CPU, and keeps what took long to fetch or build between runs.
 
 runs:
   using: composite
@@ -14,35 +14,56 @@ runs:
           ~/.cache/zonda/wgpu-native-*.a
           ~/.cache/zonda/harfbuzz-*.a
           ~/.cache/zonda/harfbuzz-*.a.sha256
-          ~/.cache/zonda/ffmpeg-*.tar.xz
-        key: toolchain-${{ runner.os }}-${{ hashFiles('tools/fetch-*', '.github/actions/setup/action.yml') }}
+          ~/.cache/zonda/ffmpeg-*.tar
+        key: toolchain-ubuntu-26.04-${{ hashFiles('tools/fetch-*', '.github/actions/setup/action.yml') }}
 
+    # The last two lines are for FFmpeg.
     - name: Install system packages
       shell: bash
       run: |
         set -euo pipefail
-        sudo apt-get update -qq
-        sudo apt-get install -y -qq --no-install-recommends clang lld pkg-config unzip rsync \
-          libwayland-dev libxcb1-dev libxcb-randr0-dev libxkbcommon-dev libfreetype-dev libharfbuzz-dev \
-          libfontconfig-dev libsystemd-dev libdbus-1-dev libcurl4-openssl-dev libpipewire-0.3-dev \
-          libvulkan1 mesa-vulkan-drivers
+        PACKAGES=(
+          clang lld pkg-config unzip rsync btrfs-progs fonts-liberation libvulkan1 mesa-vulkan-drivers
+          libwayland-dev libxcb1-dev libxcb-randr0-dev libxkbcommon-dev libfreetype-dev libharfbuzz-dev
+          libfontconfig-dev libsystemd-dev libdbus-1-dev libcurl4-openssl-dev libpipewire-0.3-dev
+          nasm zlib1g-dev libxml2-dev librsvg2-dev libx264-dev libx265-dev libvpx-dev libaom-dev libtheora-dev
+          libvorbis-dev libopus-dev libmp3lame-dev libgsm1-dev libopencore-amrnb-dev libwebp-dev libjxl-dev
+        )
+        # The runners' own mirror sometimes trickles for minutes, which apt's timeouts don't notice.
+        fetch() {
+          sudo timeout "$1" bash -c 'apt-get update -qq && apt-get install -y -qq --no-install-recommends --download-only "${@}"' _ "${PACKAGES[@]}"
+        }
+        fetch 90 || { sudo sed -i '/azure/d' /etc/apt/apt-mirrors.txt; fetch 300; }
+        sudo apt-get install -y -qq --no-install-recommends "${PACKAGES[@]}"
 
-    # Ubuntu 26.04 has FFmpeg 8.0, and our C code is written against 9. This is an end-of-month build,
-    # which its publisher keeps; the checksum pins it. It goes into /usr because `tools/blood` looks for
-    # programs only there, and the linker for libraries.
-    - name: Install FFmpeg 9.1
+    # Our C code is written against FFmpeg 9, and Ubuntu 26.04 has 8.0. 9.0.2 is the version whose formats
+    # the list in media_open.h was made from. The checksum is that of the release signed by FFmpeg's key.
+    # It goes into /usr, because `tools/blood` finds programs only there, and the linker libraries.
+    - name: Install FFmpeg
       shell: bash
       env:
-        TAG: autobuild-2026-11-30-12-45
-        NAME: ffmpeg-n9.1-7-gb19b76de55-linux64-gpl-shared-9.1.tar.xz
-        SHA: 85073619134aceab23f39b27e60fc7fed27a59e15b40ad12555b172bf4b595a5
+        VERSION: 9.0.2
+        SHA: 8c3850283eb25fa026482078a04051e0be17347b09ef81a0849bec15a96e002e
       run: |
         set -euo pipefail
-        mkdir -p ~/.cache/zonda
-        FILE=~/.cache/zonda/$NAME
-        [ -f "$FILE" ] || curl -fsSL --retry 3 -o "$FILE" "https://github.com/FFmpeg-Builds/FFmpeg-Builds/releases/download/$TAG/$NAME"
-        echo "$SHA  $FILE" | sha256sum --check
-        DIR=${NAME%.tar.xz}
-        sudo tar -xf "$FILE" -C /usr --strip-components=1 --no-same-owner "$DIR/bin" "$DIR/include" "$DIR/lib"
+        BUILT=~/.cache/zonda/ffmpeg-$VERSION.tar
+        if [ ! -f "$BUILT" ]; then
+          mkdir -p ~/.cache/zonda "$RUNNER_TEMP/ffmpeg"
+          cd "$RUNNER_TEMP/ffmpeg"
+          curl -fsSL --retry 3 -o src.tar.xz "https://ffmpeg.org/releases/ffmpeg-$VERSION.tar.xz"
+          echo "$SHA  src.tar.xz" | sha256sum --check
+          tar -xf src.tar.xz --strip-components=1
+          # These libraries write the formats that the tests of apps/media_import make, and read SVG and DASH.
+          ./configure --prefix=/usr --libdir=/usr/lib/x86_64-linux-gnu --enable-shared --disable-static \
+            --disable-doc --disable-debug --disable-ffplay --disable-autodetect --enable-gpl --enable-version3 \
+            --enable-zlib --enable-libxml2 --enable-librsvg --enable-libx264 --enable-libx265 --enable-libvpx \
+            --enable-libaom --enable-libtheora --enable-libvorbis --enable-libopus --enable-libmp3lame \
+            --enable-libgsm --enable-libopencore-amrnb --enable-libwebp --enable-libjxl \
+            || { tail -n 30 ffbuild/config.log; exit 1; }
+          make -s -j"$(nproc)"
+          make -s install DESTDIR="$PWD/built"
+          tar -cf "$BUILT" -C built usr
+        fi
+        sudo tar -xf "$BUILT" -C / --no-same-owner --keep-directory-symlink
         sudo ldconfig
-        ffmpeg -version | head -n 1
+        ffmpeg -hide_banner -version
