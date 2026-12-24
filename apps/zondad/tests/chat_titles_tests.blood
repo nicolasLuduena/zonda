@@ -1,0 +1,475 @@
+/// What chats are called, with the chats and agents of `chats_tests.blood`.
+namespace zondad
+
+const TITLED: str = "\"chat_title_updated\""
+
+fn titles(title: str) -> str { "{\"sessionUpdate\":\"session_info_update\",\"title\":${title}}" }
+
+/// `update` as the line an agent sends it in.
+fn sent_line(update: str) -> str { "{\"jsonrpc\":\"2.0\",\"method\":\"session/update\",\"params\":{\"sessionId\":\"s\",\"update\":${update}}}\n" }
+
+fn Talk.rename(mut t: Talk, thread: str, title: str) -> Heard fails { Failure } {
+    t.ask(zonda.chats.CHAT_RENAME_PATH, ",\"thread_id\":${quoted(thread)},\"title\":${quoted(title)}")?
+}
+
+/// Waits for the next change of a title, which must be to this one, and finds it in the list, the
+/// chat and its file too.
+fn Talk.is_called(mut t: Talk, title: str, source: str) needs { std.sys.Fs } fails { Failure, std.sys.IoError, std.Malformed } {
+    let shown = "\"title\":${quoted(title)},\"title_source\":\"${source}\""
+    has(t.event(TITLED)?, ["\"project_dir\":${quoted(t.project)},\"thread_id\":\"chat\",${shown}}"])?
+    t.stays_called(title, source)?
+}
+
+fn Talk.stays_called(mut t: Talk, title: str, source: str) needs { std.sys.Fs } fails { Failure, std.sys.IoError, std.Malformed } {
+    let shown = "\"title\":${quoted(title)},\"title_source\":\"${source}\""
+    has(t.ask(LIST_PATH, "")?.body, [shown.clone()])?
+    has(t.read("chat")?, [shown])?
+    has(t.saved("chat")?, ["\"title\": ${quoted(title)}", "\"title_source\": \"${source}\""])?
+}
+
+/// Waits until the chat's file has `what` in it.
+fn Talk.saves(t: Talk, what: str) needs { std.sys.Clock, std.sys.Fs } fails { Failure, std.sys.IoError, std.Malformed } {
+    let limit = std.sys.Clock.now() + PATIENCE_NS
+    while !t.saved("chat")?.contains(what) && std.sys.Clock.now() < limit { std.sys.Clock.sleep(std.time.millis(20)) }
+    has(t.saved("chat")?, [what.clone()])?
+}
+
+/// How many times a title changed so far.
+fn Talk.title_changes(t: Talk) -> u64 {
+    let n: u64 = 0
+    for e in t.events { if e.contains(TITLED) { n += 1 } }
+    n
+}
+
+test "a chat is called by its first request, then by its agent, and by a person above all" {
+    provide { Machine, std.tasks.PoolTasks } { with_chats(.Titles)? }
+}
+
+fn play_titles(mut t: Talk) needs { std.sys.Clock, std.sys.Fs } fails { Failure, std.sys.IoError, std.Malformed } {
+    let folder = "${t.project}/agent"
+    let agent = write_gated_agent(folder, [[says("Hello")], [titles("\"Launch\\n carousel\"")], [titles("\"Second thoughts\""), says("!")], [titles("null")]])?
+    let document = std.sys.Fs.read("${t.project}/zonda.json")?
+    t.start("chat", agent)?
+    let fresh = t.ask(LIST_PATH, "")?.body
+    has(fresh, ["\"title\":null"])?
+    lacks(fresh, ["title_source"])?
+    t.prompt("chat", "  Make a carousel\n\nfor the launch of our new product, with five pages and a cover")?.is(200, "turn-1")?
+    t.is_called("Make a carousel for the launch of our new product, with five", "prompt")?
+    open_gate(folder, 1)?
+    t.is_called("Launch carousel", "agent")?
+
+    let named = t.rename("chat", "  My   launch ")?
+    named.is(200, "\"thread\":{\"id\":\"chat\",\"profile\":\"mock\",\"title\":\"My launch\",\"title_source\":\"user\",\"turn_count\":1,")?
+    let decoded = zonda.chats.decode_chat_rename_response(named.body) ?? fail Failure { message: "the answer does not decode" }
+    sure(decoded.thread.title_source == .Some(.User) && decoded.project_dir == t.project, "the answer decodes")?
+    t.is_called("My launch", "user")?
+    // The agent's next title waits behind the name.
+    open_gate(folder, 2)?
+    t.saves("\"agent_title\": \"Second thoughts\"")?
+    t.stays_called("My launch", "user")?
+    // The same name again changes nothing.
+    let changes = t.title_changes()
+    t.rename("chat", "My launch")?.is(200, "My launch")?
+    sure(t.title_changes() == changes, "nobody is told of a title that stays")?
+    t.rename("chat", " ")?.is(200, "\"title\":\"Second thoughts\",\"title_source\":\"agent\"")?
+    t.is_called("Second thoughts", "agent")?
+    // The agent takes its title back.
+    open_gate(folder, 3)?
+    t.is_called("Make a carousel for the launch of our new product, with five", "prompt")?
+    open_gate(folder, 4)?
+    let _ = t.event("\"turn_completed\"")?
+    // A second request does not replace the first words, also once the agent's titles are gone.
+    let before = t.title_changes()
+    t.prompt("chat", "Something else")?.is(200, "turn-2")?
+    let _ = t.event("\"turn_completed\"")?
+    sure(std.sys.Fs.read("${t.project}/zonda.json")? == document, "the project is as it was")?
+    sure(t.title_changes() > before, "the agent sends its titles again")?
+    t.stays_called("Make a carousel for the launch of our new product, with five", "prompt")?
+    lacks(t.saved("chat")?, ["\"prompt_title\": \"Something else"])?
+}
+
+test "a name given while a turn runs stays, and so does all of the turn" {
+    provide { Machine, std.tasks.PoolTasks } { with_chats(.Renamed_running)? }
+}
+
+fn play_renamed_running(mut t: Talk) needs { std.sys.Clock, std.sys.Fs } fails { Failure, std.sys.IoError, std.Malformed } {
+    let folder = "${t.project}/agent"
+    let parts: Vec<Vec<str>> = []
+    for i in 0..12u64 { parts.push([says("[${i}]")]) }
+    parts[0].push(step("tool_call", "in_progress", ""))
+    parts[11].push(step("tool_call_update", "completed", ",\"rawOutput\":{\"ok\":true}"))
+    let agent = write_gated_agent(folder, parts)?
+    t.start("chat", agent)?
+    t.prompt("chat", "Go")?.is(200, "turn-1")?
+    // Names and text at the same time, across several of the saves a running turn makes.
+    for i in 1..12u64 {
+        open_gate(folder, i)?
+        t.rename("chat", "Name ${i}")?.is(200, "\"Name ${i}\"")?
+        let _ = t.event("[${i}]")?
+        has(t.saved("chat")?, ["\"Name ${i}\""])?
+        std.sys.Clock.sleep(std.time.millis(100))
+    }
+    open_gate(folder, 12)?
+    let _ = t.event("\"turn_completed\"")?
+    let whole = "[0][1][2][3][4][5][6][7][8][9][10][11]"
+    has(t.read("chat")?, ["\"title\":\"Name 11\"", "\"assistant_text\":\"${whole}\"", "\"ok\":true", "\"status\":\"completed\""])?
+    has(t.saved("chat")?, ["\"title\": \"Name 11\"", whole, "Step one"])?
+}
+
+test "a title that the agent sends before or after its turn counts too" {
+    provide { Machine, std.tasks.PoolTasks } { with_chats(.Idle_title)? }
+}
+
+fn play_idle_title(mut t: Talk) needs { std.sys.Fs } fails { Failure, std.sys.IoError, std.Malformed } {
+    let folder = "${t.project}/agent"
+    let agent = write_gated_agent(folder, [[says("Hello")]])?
+    std.sys.write_text("${folder}/early", sent_line(titles("\"Early\"")))?
+    std.sys.write_text("${folder}/later", sent_line(titles("\"Late\"")))?
+    t.start("chat", agent)?
+    t.prompt("chat", "Go")?.is(200, "turn-1")?
+    // The agent's title may already be in the file by now, so only the events tell of the first.
+    has(t.event(TITLED)?, ["\"title\":\"Go\",\"title_source\":\"prompt\""])?
+    has(t.event(TITLED)?, ["\"title\":\"Early\",\"title_source\":\"agent\""])?
+    t.stays_called("Early", "agent")?
+    open_gate(folder, 1)?
+    let _ = t.event("\"turn_completed\"")?
+    let at = t.saved("chat")?.split("\"updated_at\": ")[1].split(",")[0].clone()
+    std.sys.write_text("${folder}/now", "")?
+    t.is_called("Late", "agent")?
+    has(t.saved("chat")?, ["\"updated_at\": ${at}"])?
+    // The agent still takes a prompt.
+    let first = std.sys.Fs.read_text("${folder}/pid")?
+    t.prompt("chat", "More")?.is(200, "turn-2")?
+    let _ = t.event("\"turn_completed\"")?
+    sure(std.sys.Fs.read_text("${folder}/pid")? == first, "one agent has both turns")?
+}
+
+test "a request that does not begin leaves no title, but a name given meanwhile stays" {
+    provide { Machine, std.tasks.PoolTasks } { with_chats(.Not_begun)? }
+}
+
+fn play_not_begun(mut t: Talk) needs { std.sys.Fs } fails { Failure, std.sys.IoError, std.Malformed } {
+    let folder = "${t.project}/agent"
+    std.sys.Fs.make_dir_all(folder)?
+    write_exec_script("${folder}/agent.sh", "#!/bin/sh\nn=0\nwhile [ ! -f '${folder}/end' ] && [ $$n -lt 1200 ]; do sleep 0.05; n=$$((n + 1)); done\nexit 3\n")?
+    t.start("chat", "${folder}/agent.sh")?
+    for name in ["", "Kept"] {
+        std.sys.Fs.remove("${folder}/end") ?? ()
+        let who = t.send(PROMPT_PATH, ",\"thread_id\":\"chat\",\"prompt\":\"Go\"")
+        t.is_called("Go", "prompt")?
+        if name != "" { t.rename("chat", name)?.is(200, name)?; t.is_called(name, "user")? }
+        std.sys.write_text("${folder}/end", "")?
+        sure(t.answer(who)?.status != 200, "the prompt is refused")?
+        let chat = t.read("chat")?
+        lacks(chat, ["\"Go\"", "prompt_title"])?
+        if name == "" { has(t.event(TITLED)?, ["\"title\":null,\"title_source\":null"])? } else { t.stays_called(name, "user")? }
+    }
+}
+
+test "a chat from before titles is called by its first request, and an old title stays" {
+    provide { Machine, std.tasks.PoolTasks } { with_chats(.Old_title)? }
+}
+
+fn play_old_title(mut t: Talk) needs { std.sys.Fs } fails { Failure, std.sys.IoError, std.Malformed } {
+    std.sys.Fs.make_dir_all("${t.project}/.zonda/chats")?
+    let turn = "{\"turn_id\":\"turn-1\",\"turn_index\":1,\"prompt\":\"Old request\",\"assistant_text\":\"Hi\",\"status\":\"completed\",\"started_at\":\"2026-12-16T00:00:01Z\"}"
+    for (id, title) in [("chat", "null"), ("named", "\"Old name\"")] {
+        std.sys.write_text(t.file(id), "{\"schema_version\":1,\"id\":\"${id}\",\"project_dir\":${quoted(t.project)},\"profile\":\"mock\",\"title\":${title},\"created_at\":\"2026-12-16T00:00:00Z\",\"updated_at\":\"2026-12-16T00:00:05Z\",\"turns\":[${turn}]}")?
+    }
+    let old = t.saved("chat")?
+    has(t.ask(LIST_PATH, "")?.body, ["\"title\":\"Old request\",\"title_source\":\"prompt\"", "\"title\":\"Old name\",\"title_source\":\"user\""])?
+    has(t.read("chat")?, ["\"title\":\"Old request\",\"title_source\":\"prompt\""])?
+    sure(t.saved("chat")? == old, "reading changes no file")?
+    t.rename("chat", "New name")?.is(200, "New name")?
+    t.is_called("New name", "user")?
+    t.rename("chat", "")?.is(200, "Old request")?
+    t.is_called("Old request", "prompt")?
+    has(t.saved("chat")?, ["\"updated_at\": \"2026-12-16T00:00:05Z\"", "\"Hi\""])?
+    t.rename("named", "")?.is(200, "\"title\":\"Old request\",\"title_source\":\"prompt\"")?
+}
+
+test "no title has a secret in it" {
+    provide { Machine, std.tasks.PoolTasks } { with_chats(.Secret_title)? }
+}
+
+fn play_secret_title(mut t: Talk) needs { std.sys.Fs } fails { Failure, std.sys.IoError, std.Malformed } {
+    // One of them is too common a word to be taken out of anything but texts.
+    write_secret_store(t.config, "{\"openai\":\"${KEY}\",\"figma\":\"user\"}")?
+    let hidden = zonda.redact.REDACTED_VALUE
+    let folder = "${t.project}/agent"
+    let agent = write_gated_agent(folder, [[says("Hello")], [titles("\"About ${KEY}\"")]])?
+    t.start("chat", agent)?
+    // The key would be cut in two if it were not taken out first.
+    t.prompt("chat", "Please make me a short reel with this key: ${KEY}")?.is(200, "turn-1")?
+    t.is_called("Please make me a short reel with this key: ${hidden}", "prompt")?
+    open_gate(folder, 1)?
+    t.is_called("About ${hidden}", "agent")?
+    t.rename("chat", "With ${KEY}")?.is(200, "\"title\":\"With ${hidden}\",\"title_source\":\"user\"")?
+    t.is_called("With ${hidden}", "user")?
+    open_gate(folder, 2)?
+    let _ = t.event("\"turn_completed\"")?
+    for e in t.events { lacks(e, [KEY[..12].clone()])? }
+    for a in t.answers { lacks(a.body, [KEY[..12].clone()])? }
+    lacks(t.saved("chat")?, [KEY[..12].clone()])?
+}
+
+test "a name that cannot be one is refused, and changes nothing" {
+    provide { Machine, std.tasks.PoolTasks } { with_chats(.Refused_title)? }
+}
+
+fn play_refused_title(mut t: Talk) needs { std.sys.Fs } fails { Failure, std.sys.IoError, std.Malformed } {
+    let path = zonda.chats.CHAT_RENAME_PATH
+    let agent = write_gated_agent("${t.project}/agent", [[says("Hello")]])?
+    t.ask(START_PATH, ",\"profile\":\"mock\",\"program\":${quoted(agent)},\"thread_id\":\"chat\",\"title\":\"Mine\"")?.is(200, "\"title\":\"Mine\",\"title_source\":\"user\"")?
+    let saved = t.saved("chat")?
+    let long = ""
+    for _ in 0..zonda.chats.MAX_CHAT_TITLE_CHARS { long.push("ñ") }
+    for (title, why) in [("two\nlines", "line breaks"), ("a\u{0000}b", "control"), ("a\u{202e}b", "control"), ("\u{0000}", "control"), ("\u{200d}", "nothing visible"), ("${long}ñ", "maximum allowed length")] {
+        t.rename("chat", title)?.is(400, why)?
+        t.ask(START_PATH, ",\"profile\":\"mock\",\"thread_id\":\"other\",\"title\":${quoted(title)}")?.is(400, why)?
+    }
+    t.ask(path, ",\"thread_id\":\"chat\"")?.is(400, "missing field `title`")?
+    t.ask(path, ",\"thread_id\":\"chat\",\"title\":null")?.is(400, "expected string")?
+    t.ask(path, ",\"thread_id\":\"chat\",\"title\":\"x\",\"more\":1")?.is(400, "unknown field")?
+    t.rename("nobody", "x")?.is(404, "nobody")?
+    t.rename("../chat", "x")?.is(400, "thread ID")?
+    let home = t.project.clone()
+    // Another project does not have this chat.
+    t.project = "${home}-2"
+    let made: Option<()> = try make_test_project(t.project, "Other")
+    let elsewhere = t.rename("chat", "x")?
+    t.project = "${home}/none/../../project"
+    let up = t.rename("chat", "x")?
+    t.project = home
+    sure(made is .Some(_), "a second project")?
+    elsewhere.is(404, "chat")?
+    up.is(400, "error")?
+    sure(t.saved("chat")? == saved, "the file is as it was")?
+    sure(t.title_changes() == 0, "nobody is told")?
+    t.rename("chat", long)?.is(200, long)?
+    t.rename("chat", "")?.is(200, "\"title\":null,\"turn_count\":0")?
+}
+
+test "names and titles outlive the daemon" {
+    provide { Machine, std.tasks.PoolTasks } {
+        let folder = std.test.TempDir.new_in("/tmp", "zonda-chats-")?
+        defer std.test.TempDir.close_quiet(move folder)
+        let project = "${std.sys.Fs.resolve(folder.path())?}/project"
+        make_test_project(project, "Chats")?
+        play_in(project, "${folder.path()}/config", .Before_restart)?
+        play_in(project, "${folder.path()}/config", .After_restart)?
+    }
+}
+
+fn play_before_restart(mut t: Talk) needs { std.sys.Fs } fails { Failure, std.sys.IoError, std.Malformed } {
+    let folder = "${t.project}/agent"
+    let agent = write_gated_agent(folder, [[titles("\"From the agent\""), says("Hello")]])?
+    t.start("chat", agent)?
+    t.prompt("chat", "Go")?.is(200, "turn-1")?
+    let _ = t.event("\"From the agent\"")?
+    t.rename("chat", "Mine")?.is(200, "Mine")?
+}
+
+fn play_after_restart(mut t: Talk) needs { std.sys.Fs } fails { Failure, std.sys.IoError, std.Malformed } {
+    t.stays_called("Mine", "user")?
+    t.rename("chat", "")?.is(200, "From the agent")?
+    t.is_called("From the agent", "agent")?
+}
+
+/// Writes a chat as an older or another Zonda may have left it, with one request.
+fn Talk.leaves(t: Talk, id: str, fields: str, prompt: str) needs { std.sys.Fs } fails { std.sys.IoError } {
+    std.sys.Fs.make_dir_all("${t.project}/.zonda/chats")?
+    std.sys.write_text(t.file(id), "{\"schema_version\":1,\"id\":\"${id}\",\"project_dir\":${quoted(t.project)},\"profile\":\"mock\",${fields}\"created_at\":\"2026-12-16T00:00:00Z\",\"updated_at\":\"2026-12-16T00:00:05Z\",\"turns\":[{\"turn_id\":\"turn-1\",\"turn_index\":1,\"prompt\":${quoted(prompt)},\"assistant_text\":\"Hi\",\"status\":\"completed\",\"started_at\":\"2026-12-16T00:00:01Z\"}]}")?
+}
+
+test "secrets are taken out of a title whole, and then it is cut" {
+    let hidden = zonda.redact.REDACTED_VALUE
+    let words = "Please write a caption about a very nice and quite"
+    assert clean_title("${words} blue horse battery", 60, ["blue horse battery"]) == "${words}"
+    assert clean_title("${words} blue horse battery", 61, ["blue horse battery"]) == "${words} ${hidden}"
+    for secret in ["blue\thorse battery", "blue  horse battery", "blue\nhorse"] {
+        assert clean_title("Use ${secret} now", 60, [secret.clone()]) == "Use ${hidden} now"
+        // As a title that was made before the secret was known has it.
+        assert clean_title("Use ${zonda.chats.title_line(secret)} now", 60, [secret.clone()]) == "Use ${hidden} now"
+        // Taking one out moves where the other is cut.
+        assert clean_title("sk-1 sk-1 sk-1 Please write a caption ${secret}", 60, ["sk-1", secret.clone()]) == "${hidden} ${hidden} ${hidden} Please write a caption"
+    }
+    // Two lines have the secret only when they are one.
+    assert clean_title("Use blue\nhorse battery", 60, ["blue horse battery"]) == "Use ${hidden}"
+    assert clean_title("Sing\nblue horse", 60, ["blue horse battery"]) == "Sing blue horse"
+    assert clean_title(" \n", 60, ["blue horse battery"]) == ""
+    // Wherever a secret is in a long text, also where it is read in two parts.
+    for start in [0u64, 4080, 4090, 4096, 8185, 20000] {
+        let gap = ""
+        for _ in 0..start { gap.push(" ") }
+        assert clean_title("${gap}ñ blue horse battery ñ", 60, ["blue horse battery"]) == "ñ ${hidden} ñ"
+    }
+}
+
+test "a request is without secrets before a title is cut from it, in the list as in the chat" {
+    provide { Machine, std.tasks.PoolTasks } { with_chats(.Listed_secret)? }
+}
+
+fn play_listed_secret(mut t: Talk) needs { std.sys.Fs } fails { Failure, std.sys.IoError, std.Malformed } {
+    write_secret_store(t.config, "{\"a\":\"sk-live-9876543210\",\"b\":\"qzx81vw\",\"c\":\"blue horse battery\",\"d\":\"tabs\\tand gaps\",\"e\":\"two  spaces here\",\"f\":\"zz99\"}")?
+    // Each is cut at 60 characters in the middle of a secret, when it is not taken out first.
+    let pad = ""
+    for _ in 0..54u64 { pad.push("a") }
+    let words = "Please write a caption about a very nice and quite"
+    let requests = [
+        "https://example.com/v1/images/generate?x=1&api_token=sk-live-9876543210",
+        "${pad}qzx81vw",
+        "${words} blue horse battery",
+        "${words} tabs\tand gaps",
+        "${words} two  spaces here",
+        // What is taken out before moves the cut.
+        "zz99 zz99 Please write a caption about it sk-live-9876543210",
+    ]
+    let parts: Vec<str> = ["sk-l", "qzx8", "quite blue", "quite tabs", "quite two", "zz99"]
+    for i in 0..requests.len() {
+        t.leaves("raw-${i}", "\"title\":null,", requests[i])?
+        // One that was cut before the secrets were known.
+        let cut = zonda.chats.title_line(requests[i], zonda.chats.FIRST_WORDS_CHARS)
+        t.leaves("cut-${i}", "\"title\":${quoted(cut)},\"title_source\":\"prompt\",\"prompt_title\":${quoted(cut)},", requests[i])?
+    }
+    // Only when the request is gone does the title that was saved count.
+    t.leaves("gone", "\"title\":\"Paint it with qzx81vw\",\"title_source\":\"prompt\",\"prompt_title\":\"Paint it with qzx81vw\",", "")?
+    let list = t.ask(LIST_PATH, "")?.body
+    lacks(list, parts)?
+    has(list, ["\"title\":\"Paint it with ${zonda.redact.REDACTED_VALUE}\"", "\"title\":\"${words}\"", "\"turn_count\":1"])?
+    for i in 0..requests.len() {
+        for id in ["raw-${i}", "cut-${i}"] {
+            lacks(t.read(id)?.split("\"turns\"")[0], parts)?
+            // A name, and going back, must not bring it out either.
+            t.rename(id, "Mine")?.is(200, "Mine")?
+            lacks(t.rename(id, "")?.body, parts)?
+            lacks(t.saved(id)?, parts)?
+        }
+    }
+    // A name is clean before it is cut, and stays one line of the length allowed.
+    let agent = write_gated_agent("${t.project}/agent", [[says("Hello")]])?
+    let name = ""
+    for _ in 0..113u64 { name.push("b") }
+    t.ask(START_PATH, ",\"profile\":\"mock\",\"program\":${quoted(agent)},\"thread_id\":\"new\",\"title\":\"${name}qzx81vw\"")?.is(200, "\"title\":\"${name}[REDACT\"")?
+}
+
+test "titles that only begin or end like a secret stay as they are, letter for letter" {
+    provide { Machine, std.tasks.PoolTasks } { with_chats(.Ordinary_names)? }
+}
+
+fn play_ordinary_names(mut t: Talk) needs { std.sys.Fs } fails { Failure, std.sys.IoError, std.Malformed } {
+    write_secret_store(t.config, "{\"a\":\"password_12345\",\"b\":\"production_api_key_9999\",\"c\":\"blue horse battery\"}")?
+    // One long word, which is cut right after the first letter of a secret.
+    let long = ""
+    for _ in 0..59u64 { long.push("x") }
+    long.push("p")
+    let names = ["Reset my password", "Deploy to production", "Please make the sky look blue", long.clone()]
+    let folder = "${t.project}/agent"
+    let sent: Vec<Vec<str>> = [[says("Hello")]]
+    for name in names { sent.push([titles(quoted(name))]) }
+    let agent = write_gated_agent(folder, sent)?
+    t.start("chat", agent)?
+    t.prompt("chat", "Go")?.is(200, "turn-1")?
+    t.is_called("Go", "prompt")?
+    for i in 0..names.len() {
+        open_gate(folder, i + 1)?
+        t.is_called(names[i], "agent")?
+    }
+    open_gate(folder, names.len() + 1)?
+    let _ = t.event("\"turn_completed\"")?
+    for i in 0..names.len() {
+        t.rename("chat", names[i])?.is(200, "\"title\":${quoted(names[i])},\"title_source\":\"user\"")?
+        t.is_called(names[i], "user")?
+        let request = if names[i] == long { "${long}qqqq" } else { names[i].clone() }
+        t.leaves("asked-${i}", "\"title\":null,", request)?
+        t.rename("asked-${i}", "Mine")?.is(200, "Mine")?
+        let _ = t.event(TITLED)?
+        t.rename("asked-${i}", "")?.is(200, "\"title\":${quoted(names[i])},\"title_source\":\"prompt\"")?
+        let _ = t.event(TITLED)?
+        has(t.saved("asked-${i}")?, ["\"title\": ${quoted(names[i])}"])?
+        has(t.ask(LIST_PATH, "")?.body, ["\"id\":\"asked-${i}\",\"profile\":\"mock\",\"title\":${quoted(names[i])}"])?
+    }
+}
+
+test "a common word that is a secret leaves the answer to a new chat whole" {
+    provide { Machine, std.tasks.PoolTasks } { with_chats(.Start_answer)? }
+}
+
+fn play_start_answer(mut t: Talk) needs { std.sys.Fs } fails { Failure, std.sys.IoError, std.Malformed } {
+    write_secret_store(t.config, "{\"a\":\"user\",\"b\":\"agent\",\"c\":\"prompt\"}")?
+    let agent = write_gated_agent("${t.project}/program", [[says("Hello")]])?
+    let got = t.ask(START_PATH, ",\"profile\":\"mock\",\"program\":${quoted(agent)},\"thread_id\":\"chat\",\"title\":\"For the user\"")?
+    got.is(200, "\"title\":\"For the ${zonda.redact.REDACTED_VALUE}\",\"title_source\":\"user\"")?
+}
+
+test "names and an agent's title that come together all leave the chat whole" {
+    provide { Machine, std.tasks.PoolTasks } { with_chats(.Rename_race)? }
+}
+
+fn play_rename_race(mut t: Talk) needs { std.sys.Clock, std.sys.Fs } fails { Failure, std.sys.IoError, std.Malformed } {
+    let folder = "${t.project}/agent"
+    let parts: Vec<Vec<str>> = [[says("[0]")]]
+    for i in 1..9u64 { parts.push([titles("\"Agent ${i}\""), says("[${i}]")]) }
+    let agent = write_gated_agent(folder, parts)?
+    t.start("chat", agent)?
+    t.prompt("chat", "Go")?.is(200, "turn-1")?
+    for i in 1..9u64 {
+        // Two names and the agent's title, none of which waits for another.
+        let one = t.send(zonda.chats.CHAT_RENAME_PATH, ",\"thread_id\":\"chat\",\"title\":\"One ${i}\"")
+        open_gate(folder, i)?
+        let two = t.send(zonda.chats.CHAT_RENAME_PATH, ",\"thread_id\":\"chat\",\"title\":\"Two ${i}\"")
+        t.answer(one)?.is(200, "\"One ${i}\"")?
+        t.answer(two)?.is(200, "\"Two ${i}\"")?
+        t.saves("\"agent_title\": \"Agent ${i}\"")?
+        // The last event is about the name that is in the file.
+        let last = ""
+        for e in t.events { if e.contains(TITLED) { last = e.clone() } }
+        let kept = if last.contains("\"One ${i}\"") { "One ${i}" } else { "Two ${i}" }
+        has(last, ["\"title\":\"${kept}\",\"title_source\":\"user\""])?
+        t.stays_called(kept, "user")?
+    }
+    open_gate(folder, 9)?
+    let _ = t.event("\"turn_completed\"")?
+    t.rename("chat", "")?.is(200, "\"title\":\"Agent 8\",\"title_source\":\"agent\"")?
+    has(t.read("chat")?, ["\"assistant_text\":\"[0][1][2][3][4][5][6][7][8]\"", "\"completed\""])?
+}
+
+test "titles in a file that no Zonda would write now are shown as if it had" {
+    provide { Machine, std.tasks.PoolTasks } { with_chats(.Odd_titles)? }
+}
+
+fn play_odd_titles(mut t: Talk) needs { std.sys.Fs } fails { Failure, std.sys.IoError, std.Malformed } {
+    t.leaves("lines", "\"title\":\"Old\\n\\u202ename\",", "Go")?
+    t.leaves("blank", "\"title\":\" \",\"title_source\":\"user\",\"agent_title\":\"\\n\",\"prompt_title\":\"\",", "First words")?
+    t.leaves("sent", "\"title\":\"Only here\",\"title_source\":\"agent\",", "Go")?
+    t.leaves("strange", "\"title\":\"x\",\"title_source\":\"robot\",", "Go")?
+    let strange = t.saved("strange")?
+    let list = t.ask(LIST_PATH, "")?.body
+    for shown in ["\"title\":\"Old name\",\"title_source\":\"user\"", "\"title\":\"First words\",\"title_source\":\"prompt\"", "\"title\":\"Only here\",\"title_source\":\"agent\""] { has(list, [shown.clone()])? }
+    has(t.read("lines")?, ["\"title\":\"Old name\""])?
+    // The agent's title outlives a name, though it was in one place only.
+    t.rename("sent", "Mine")?.is(200, "Mine")?
+    t.rename("sent", "")?.is(200, "\"title\":\"Only here\",\"title_source\":\"agent\"")?
+    // A source that this version does not know is like any other value it does not know.
+    has(list, ["\"unreadable\":[{\"id\":\"strange\""])?
+    sure(t.rename("strange", "y")?.status != 200, "a chat that cannot be read is not renamed")?
+    sure(t.saved("strange")? == strange, "the file is as it was")?
+}
+
+test "a title that an idle agent sends right before it goes counts" {
+    provide { Machine, std.tasks.PoolTasks } { with_chats(.Last_words)? }
+}
+
+fn play_last_words(mut t: Talk) needs { std.sys.Fs } fails { Failure, std.sys.IoError, std.Malformed } {
+    let folder = "${t.project}/agent"
+    let agent = write_gated_agent(folder, [[says("Hello")]])?
+    std.sys.write_text("${folder}/later", sent_line(titles("\"Goodbye\"")))?
+    std.sys.write_text("${folder}/leave", "")?
+    open_gate(folder, 1)?
+    t.start("chat", agent)?
+    t.prompt("chat", "Go")?.is(200, "turn-1")?
+    t.is_called("Go", "prompt")?
+    let _ = t.event("\"turn_completed\"")?
+    std.sys.write_text("${folder}/now", "")?
+    t.is_called("Goodbye", "agent")?
+}

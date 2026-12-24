@@ -23,12 +23,13 @@ fn ChatDesk.attend(d: ChatDesk, who: u64, request: Request, facts: Facts) needs 
         let body = request.body.view_of()
         let answered: Option<Reply> = match request.path {
             path if path == START_PATH => .Some(d.start_chat(body, settings)?),
-            path if path == LIST_PATH => .Some(list_chats(body)?),
+            path if path == LIST_PATH => .Some(d.list_chats(body)?),
             path if path == GET_PATH => .Some(d.get_chat(body)?),
             path if path == PROMPT_PATH => d.prompt(who, body, settings)?,
             path if path == CANCEL_PATH => d.cancel(who, body)?,
             path if path == CLOSE_PATH => .Some(d.close(body)?),
             path if path == TURN_DIFF_PATH => .Some(turn_diff(body)?),
+            path if path == zonda.chats.CHAT_RENAME_PATH => .Some(d.rename(body)?),
             path if path == CONFIG_PATH => d.change_config(who, body, settings)?,
             path if path == PERMISSION_PATH => d.give_permission(who, body)?,
             _ => .Some(Reply.error(404, "not found")),
@@ -152,6 +153,11 @@ fn ChatDesk.start_chat(d: ChatDesk, body: [u8], settings: ChatSettingsConfig) ->
     let choice = agent_choice_of(asked)?
     let .Some(kind) = choice.kind else { fail malformed("expected string for `profile`") }
     let title = some_text_of(asked, "title")?
+    if title is .Some(name) {
+        check_title(name)?
+        let line = clean_title(name, zonda.chats.MAX_CHAT_TITLE_CHARS, d.secrets())
+        title = if line.is_empty() { .None } else { .Some(line) }
+    }
     let wanted = some_text_of(asked, "thread_id")?
     let (project, _) = open_chat_project(text_of(asked, "project_dir")?)?
     try {
@@ -171,10 +177,27 @@ fn ChatDesk.start_chat(d: ChatDesk, body: [u8], settings: ChatSettingsConfig) ->
     } catch { e => fail EditError.Chat(e) }
 }
 
-fn list_chats(body: [u8]) -> Reply needs { std.sys.Fs } fails { EditError } {
+fn check_title(name: str) fails { EditError } {
+    if zonda.chats.title_problem(name) is .Some(problem) { fail EditError.Refused { status: 400, message: "invalid chat title: ${problem}" } }
+}
+
+/// Gives a chat the name a person typed, or its automatic title when that is empty. The chat's turn
+/// goes on meanwhile.
+fn ChatDesk.rename(d: ChatDesk, body: [u8]) -> Reply needs { std.sys.Clock, std.sys.Fs } fails { EditError } {
+    let asked = read_chat_body(body, ["project_dir", "thread_id", "title"], [])?
+    let thread = text_of(asked, "thread_id")?
+    let name = text_of(asked, "title")?
+    check_title(name)?
+    let (project, _) = open_chat_project(text_of(asked, "project_dir")?)?
+    let entry = try { d.retitle(project, thread, .Person { name })? } catch { e => fail EditError.Chat(e) }
+    Reply { status: 200, body: std.json.encode(zonda.chats.ChatRenameResponse { project_dir: project, thread: entry }) }
+}
+
+fn ChatDesk.list_chats(d: ChatDesk, body: [u8]) -> Reply needs { std.sys.Fs } fails { EditError } {
     let asked = read_chat_body(body, ["project_dir"], [])?
     let (project, _) = open_chat_project(text_of(asked, "project_dir")?)?
-    let found = try { zonda.chats.ChatStore.new(project)?.scan_threads()? } catch { e => fail EditError.Chat(e) }
+    let secrets = d.secrets()
+    let found = try { zonda.chats.ChatStore.new(project)?.scan_threads_with(|chat: zonda.chats.ChatThread| -> zonda.chats.ChatThreadSummary { clean_entry(chat, secrets) })? } catch { e => fail EditError.Chat(e) }
     let unreadable = if found.unreadable.is_empty() { "" } else { ",\"unreadable\":${std.json.encode(found.unreadable)}" }
     Reply { status: 200, body: "{\"project_dir\":${quoted(project)},\"threads\":${std.json.encode(found.threads)}${unreadable},\"more_unreadable\":${found.more_unreadable}}" }
 }
@@ -350,13 +373,14 @@ fn ChatDesk.prepare_turn(
     let clean = clean_thread(chat, secrets)
     let _ = store.save_thread(clean)?
     let bytes = std.json.encode_pretty(clean).len() + 1
-    let live = LiveTurn.new(turn, less(less(zonda.acp.DEFAULT_MAX_CHAT_FILE_BYTES, bytes), TURN_END_BYTES), secrets)
+    let live = LiveTurn.new(turn, less(less(zonda.acp.DEFAULT_MAX_CHAT_FILE_BYTES, bytes), TURN_END_BYTES + TITLES_BYTES), secrets)
     let is_live = d.chats.with { mut c => c.set_live(key.id, live, agent.profile) }
     if !is_live {
         d.put_back(key, before)
         fail zonda.acp.AcpError.SessionClosed
     }
     d.report(.ChatTurn { project: key.project.clone(), change: 1 })
+    if clean.title != before.title { d.show_title(key.project, clean.summary()) }
     TurnStart {
         turn_id: turn.turn_id, turn_index: index, prompt: text.clone(), attachments: attachments.clone(), context: context.clone(),
         profile: agent.profile, afresh: agent.afresh, preferences: read_preferences(before.preferences), before, profile_before: known, file_bytes: bytes,
