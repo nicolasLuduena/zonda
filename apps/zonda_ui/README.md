@@ -69,10 +69,14 @@ Good to know:
 - After a text field of your own, call `keep_undo_keys`, or Ctrl+Z also undoes the project. `quiet_field` does it for you.
 - Also call `tell_typing` after every text field outside of the drawers and the palette: a plain Space plays a reel, `/` opens the command bar, and a plain B is a shortcut while the canvas compares a chat turn. `quiet_field` does this too. A field that goes away while it has the keyboard says nothing, so its panel must then ask `.Typing(false)` itself.
 - Whatever changes the project ends that comparison by itself. For a change that isn't sent yet, such as typing in a copy doc, ask `.UncoverCanvas(.Compare)`. The player tells it the time with `.PlayheadAt`.
-- There is one playhead, the player's, and `desk.playhead` is a copy of it. To move it, ask `.Seek`. While a reel plays, the window is not built anew: the player's `follow` changes the clock, the frame number and the playhead's lines in the frame that was built last. What else has to move with the playhead belongs there.
-- `v.on_click` and `v.describe` apply to the last widget declared, so call them first thing inside a container. `v.on_input` is different: it applies to the last box that was closed, and first thing inside a container it does nothing. Don't put it on what scrolls, for it makes the window draw anew at every turn of the wheel; `v.on_drag` with `.Start` tells of a press without that.
+- There is one playhead, the player's, and `desk.playhead` is a copy of it. To move it, ask `.Seek`. While a reel plays, the window is not built anew: the player's `follow` changes the clock, the slider and the playhead's lines in the frame that was built last. What else has to move with the playhead belongs there.
+- `v.on_click` and `v.describe` apply to the last widget declared, so call them first thing inside a container. `v.on_input` is different: it applies to the last box that was closed, and first thing inside a container it does nothing. Don't put it on what scrolls, for it makes the window draw anew at every turn of the wheel; `v.on_drag` with `.Start` tells of a press without that. The timeline's lanes need it, to zoom under the pointer: for them `is_wheel_elsewhere` in `frame.blood` leaves the other panes out of that extra drawing.
 - `View.text` breaks words over lines where there is little room. Use `line` (ends in "…") or `unbroken` for labels, and `pane_widths` for the room there is.
 - A new package dependency goes into `package.blood`, the one file that two panel tickets may both have to change.
+
+### What the window remembers
+
+Light or dark and the panes' widths are in `<config dir>/window.json` (`window_settings.blood`). The shell writes it after a change, never while a splitter is held; `--look` wins and isn't written. A missing or broken file gives the default. The drafts of copy docs have their own journal.
 
 ### Where each panel is
 
@@ -88,8 +92,8 @@ Good to know:
 | `copy_docs` | right, Caption; `view_drafts` when no project is open |
 | `transcript` | right, Transcript, only for what runs in time |
 | `canvas` | the middle (`slot-canvas-viewport`), and `view_strip` below it for a still composition |
-| `player` | `slot-video-transport`, below the canvas; `view_hud` over the canvas; the film below the comparison. Only for a timed composition |
-| `timeline` | `slot-video-transport`, below the player |
+| `player` | `slot-video-transport`, below the canvas; `view_hud` over the canvas, in Developer Mode only; the film below the comparison. Only for a timed composition |
+| `timeline` | `slot-video-transport`, below the player. What a clip allows comes from `clip_edits`, for its own buttons and for the command bar; which part of the film shows is `scale.blood` |
 | `mask` | over the canvas pane (Ctrl+Shift+M) |
 | `compare` | `view_bar` and `view_overlay`, both drawn by `panels/canvas/view.blood` |
 | `palette` | the command bar's menu, over the window (Ctrl+K) |
