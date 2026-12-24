@@ -12,6 +12,7 @@ import hashlib
 import json
 import os
 import pathlib
+import shutil
 import signal
 import struct
 import subprocess
@@ -29,6 +30,7 @@ DESK_BIN = TOOLS_DIR / "desk"
 GATE_BIN = TOOLS_DIR / "measure" / "gate"
 COUNT_LINES_BIN = TOOLS_DIR / "count-lines"
 MOCK_MEDIA_TOOL = X2_DIR / "mock_tools" / "mock_media_tool.py"
+MOCK_ACP_LEFT_OUT = X2_DIR / "mock_tools" / "mock_acp_left_out.py"
 
 TICKS_PER_SECOND = 705_600_000
 
@@ -373,8 +375,11 @@ def extract_tree_keys(tree_path: pathlib.Path) -> set[str]:
     return keys
 
 
-def validate_project_dir(project_dir: pathlib.Path) -> dict[str, Any]:
-    """Check `zonda.json` and `.zonda/` integrity (zero corrupt JSON or stray temp files)."""
+def validate_project_dir(project_dir: pathlib.Path, may_be_empty: bool = False) -> dict[str, Any]:
+    """Check `zonda.json` and `.zonda/` integrity (zero corrupt JSON or stray temp files).
+
+    A project without compositions has no `compositions` key, in Rust too: `may_be_empty` allows that.
+    """
     errors: list[str] = []
     zonda_json = project_dir / "zonda.json"
     if not zonda_json.is_file():
@@ -387,7 +392,7 @@ def validate_project_dir(project_dir: pathlib.Path) -> dict[str, Any]:
 
     if not isinstance(doc, dict) or doc.get("schema_version") != 1:
         errors.append("zonda.json schema_version != 1")
-    if not isinstance(doc.get("compositions"), dict):
+    if not isinstance(doc.get("compositions", {} if may_be_empty else None), dict):
         errors.append("zonda.json missing compositions map")
 
     # Check referenced copied assets exist and are non-empty.
@@ -446,3 +451,55 @@ def validate_project_dir(project_dir: pathlib.Path) -> dict[str, Any]:
         "deliverable_count": len(doc.get("deliverables") or {}),
         "transcript_count": len(doc.get("transcripts") or {}),
     }
+
+
+def rust_round_trips(rust_bins: dict[str, pathlib.Path], projects_dir: pathlib.Path, scratch: pathlib.Path) -> dict[str, str]:
+    """Frozen Rust opens a copy of every project, takes its history all the way back and forward again.
+
+    Returns what is wrong with each project, "" when nothing is. `updated_at` may change.
+    """
+    shutil.rmtree(scratch, ignore_errors=True)
+    shutil.copytree(projects_dir, scratch / "projects")
+    runtime_dir = scratch / "runtime"
+    env = {**os.environ, "ZONDA_DAEMON_BIN": str(rust_bins["zondad"])}
+    for name in ("runtime", "config"):
+        (scratch / name).mkdir(mode=0o700)
+        env[f"ZONDA_{name.upper()}_DIR"] = str(scratch / name)
+
+    def zonda(*args: str) -> bool:
+        return subprocess.run([str(rust_bins["zonda"]), *args], env=env, capture_output=True, timeout=60).returncode == 0
+
+    def steps(what: str, project: pathlib.Path) -> int:
+        count = 0
+        while zonda(what, "--project", str(project)):
+            count += 1
+        return count
+
+    def content(project: pathlib.Path) -> Any:
+        doc = json.loads((project / "zonda.json").read_text(encoding="utf-8"))
+        doc.pop("updated_at", None)
+        return doc
+
+    found: dict[str, str] = {}
+    try:
+        for project in sorted((scratch / "projects").iterdir()):
+            raw = (project / "zonda.json").read_bytes()
+            found[project.name] = ""
+            if not zonda("project", "open", str(project)):
+                found[project.name] = "Rust refuses to open it"
+            elif (project / "zonda.json").read_bytes() != raw:
+                found[project.name] = "Rust writes it differently"
+            else:
+                left = content(project)
+                ahead = steps("redo", project)
+                newest = content(project)
+                back = steps("undo", project)
+                forward = steps("redo", project)
+                same = back == forward and content(project) == newest
+                for _ in range(ahead):
+                    zonda("undo", "--project", str(project))
+                if not same or content(project) != left:
+                    found[project.name] = f"history: {back} back, {forward} forward, another project after it"
+    finally:
+        stop_daemon_in_runtime(runtime_dir, timeout_s=5.0)
+    return found

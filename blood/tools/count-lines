@@ -5,8 +5,11 @@ Compares Blood packages against the corresponding frozen Rust items listed in
 Phase 1 decision D5, crate by crate, and reports `apps/player` C and Blood
 separately (since Rust has no live playback engine counterpart).
 
+With `--all` it counts the whole of both versions by the same rules: every crate under `crates/`, and
+every package and app of ours, tests and programs that only check the port apart.
+
 Usage:
-    blood/tools/count-lines [--json] [--files]
+    blood/tools/count-lines [--all] [--json] [--files]
 """
 from __future__ import annotations
 
@@ -429,6 +432,82 @@ PLAYER_C_FILES = [
 ]
 
 
+# Programs that no user gets: the harness, checks, demos, and Phase 1's window, which `zonda_ui` replaced.
+CHECK_ONLY = {
+    "pkg/compare", "pkg/subject", "apps/dialog_check", "apps/encode_check", "apps/gpu_route", "apps/hello",
+    "apps/input_check", "apps/kit_gallery", "apps/player_check", "apps/probe_demo",
+    "apps/render_check", "apps/timeline",
+}
+
+
+def raw_code_lines(path: pathlib.Path, lang: str) -> int:
+    code, _ = strip_comments(path.read_text(encoding="utf-8"), lang)
+    return sum(1 for line in code.split("\n") if line.strip())
+
+
+def gather_all() -> dict:
+    """Both versions whole. `code` runs in the app; `tests` is everything else that is ours."""
+    rust = []
+    for crate in sorted((REPO / "crates").iterdir()):
+        row = {"name": crate.name, "code": 0, "tests": 0}
+        for path in sorted(crate.rglob("*.rs")):
+            whole = raw_code_lines(path, "rust")
+            live = 0
+            if path.is_relative_to(crate / "src") or path.name == "build.rs":
+                live = len(rust_code_lines(str(path.relative_to(REPO))))
+            row["code"] += live
+            row["tests"] += whole - live
+        rust.append(row)
+
+    blood = []
+    for folder in ("pkg", "apps"):
+        for manifest in sorted((REPO / "blood" / folder).glob("*/package.blood")):
+            root = manifest.parent
+            name = f"{folder}/{root.name}"
+            row = {"name": name, "code": 0, "c": 0, "tests": 0, "check_only": name in CHECK_ONLY}
+            for path in sorted(root.rglob("*")):
+                inside = path.relative_to(root)
+                if path.suffix == ".blood":
+                    whole = raw_code_lines(path, "blood")
+                    is_test = path.stem.endswith("_tests") or "tests" in inside.parts[:-1]
+                    live = 0 if is_test else count_blood_file(str(path.relative_to(REPO)))
+                    row["code"] += live
+                    row["tests"] += whole - live
+                elif path.suffix in (".c", ".h"):
+                    lines = raw_code_lines(path, "c")
+                    row["tests" if path.stem.endswith("_test") else "c"] += lines
+            blood.append(row)
+
+    app = [r for r in blood if not r["check_only"]]
+    checks = [r for r in blood if r["check_only"]]
+    total = {
+        "rust": sum(r["code"] for r in rust),
+        "rust_tests": sum(r["tests"] for r in rust),
+        "blood": sum(r["code"] for r in app),
+        "c": sum(r["c"] for r in app),
+        "blood_tests": sum(r["tests"] for r in app),
+        "check_programs": sum(r["code"] + r["c"] + r["tests"] for r in checks),
+    }
+    total["ratio"] = round((total["blood"] + total["c"]) / total["rust"], 2)
+    return {"rust": rust, "blood": blood, "total": total}
+
+
+def print_all(data: dict) -> None:
+    print("Whole code size (non-blank, non-comment lines; Rust proofs count as tests)\n")
+    print(f"{'Rust crate':<24} {'code':>8} {'tests':>8}")
+    for r in data["rust"]:
+        print(f"{r['name']:<24} {r['code']:>8} {r['tests']:>8}")
+    for title, check_only in (("Blood package or app", False), ("Only checks the port", True)):
+        print(f"\n{title:<24} {'Blood':>8} {'C':>8} {'tests':>8}")
+        for r in data["blood"]:
+            if r["check_only"] == check_only:
+                print(f"{r['name']:<24} {r['code']:>8} {r['c']:>8} {r['tests']:>8}")
+    t = data["total"]
+    print(f"\nRust:  {t['rust']} code, {t['rust_tests']} tests")
+    print(f"Blood: {t['blood']} Blood + {t['c']} C, {t['blood_tests']} tests, {t['check_programs']} in programs that only check")
+    print(f"(Blood + C) / Rust = {t['ratio']:.2f}x")
+
+
 def gather() -> dict:
     crates_out = []
     tot_blood = 0
@@ -484,7 +563,13 @@ def main() -> int:
     cli = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
     cli.add_argument("--json", action="store_true", help="Emit JSON summary")
     cli.add_argument("--files", action="store_true", help="Print per-file counts")
+    cli.add_argument("--all", action="store_true", help="Count the whole of both versions, not only Phase 1's scope")
     args = cli.parse_args()
+
+    if args.all:
+        data = gather_all()
+        print(json.dumps(data, indent=2)) if args.json else print_all(data)
+        return 0
 
     data = gather()
     if args.json:

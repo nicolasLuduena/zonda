@@ -24,6 +24,7 @@ out/probe_demo --script harness/ui/scripts/demo.json --snap demo.png --tree demo
 | `--tree-at T1,T2` | trees at these times too, as `FILE.0.json`, `FILE.1.json` |
 | `--out DIR` | every frame, as `frame_0000.png` and on, up to the mark `end` or one second after the script |
 | `--fps N` (60), `--scale 1\|2` (2) | frames per second, pixels per point |
+| `--realtime` | takes each frame when the real clock gets there, for what a daemon has to do in between |
 | `--settle` | up to three more layouts before saving |
 | `--size WxH` | the window in points; not in Rust |
 | `--keep-going` | a step whose element is missing becomes a warning in the tree; not in Rust |
