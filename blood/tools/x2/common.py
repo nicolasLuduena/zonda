@@ -29,6 +29,7 @@ DESK_BIN = TOOLS_DIR / "desk"
 GATE_BIN = TOOLS_DIR / "measure" / "gate"
 COUNT_LINES_BIN = TOOLS_DIR / "count-lines"
 MOCK_MEDIA_TOOL = X2_DIR / "mock_tools" / "mock_media_tool.py"
+MOCK_ACP_LEFT_OUT = X2_DIR / "mock_tools" / "mock_acp_left_out.py"
 
 TICKS_PER_SECOND = 705_600_000
 

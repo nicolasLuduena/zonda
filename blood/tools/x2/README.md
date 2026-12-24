@@ -15,6 +15,7 @@ End-to-end verification suite for **Phase 2 Ticket X2: The whole app, judged**.
 | `tours/specs.json` | Tour matrix metadata, tree checkpoints, and on-disk assertions |
 | `fixtures/make_fixtures.py` | Ephemeral per-run temp project & media generator (never mutates tracked files) |
 | `mock_tools/mock_media_tool.py` | Pure-stdlib local subprocess mock provider (`image_gen` & `inpaint_edit`) |
+| `mock_tools/mock_acp_left_out.py` | Wraps the frozen mock agent for a daemon without brand kits: answers its `apply_brand_kit` call itself, passes everything else on |
 | `run-tours` | Runs tours across `en`/`es` and `1280x800`/`960x640`; produces `report.md`, `report.html`, and `summary.json` |
 | `run-soak` | Continuous seeded random-use soak in isolated `tools/desk`; checks crashes, RSS, `/proc/<pid>/fd`, and project integrity |
 | `run-gate` | Wrapper around `blood/tools/measure/gate` producing `gate.json` and `gate-summary.md` for `phase2-report.md` |
@@ -35,11 +36,22 @@ blood/tools/x2/run-soak --rust-only --no-build --duration 60 --seed 2026
 
 ```sh
 # 1. Full 6 tours x EN/ES x 1280x800 & 960x640, Rust vs Blood side-by-side:
-blood/tools/x2/run-tours --blood-daemon /path/to/blood-zondad
+blood/tools/x2/run-tours --blood-ui /path/to/zonda_ui --blood-daemon /path/to/blood-zondad
 
 # 2. Full 1-hour random-use soak on Blood (in parallel with tours):
-blood/tools/x2/run-soak --duration 3600 --seed 2026 --blood-daemon /path/to/blood-zondad
+blood/tools/x2/run-soak --duration 3600 --seed 2026 \
+  --blood-ui /path/to/zonda_ui --blood-daemon /path/to/blood-zondad
 
 # 3. Full Phase 1 gate measurements (frame diff, 120Hz speed, A/V sync, line count, harness):
 blood/tools/x2/run-gate
 ```
+
+A case passes when both apps finish the script, the elements the tour needs are there at each
+checkpoint, the project on disk is what the tour should leave, and the two trees could be compared.
+The number of tree differences (`--place`, `--size-tol`) and of changed pixels is reported and does
+not fail a case: read `tree-diff.txt` and look at the two pictures.
+
+With `--blood-daemon` the Blood side gets `mock_acp_left_out.py` as its mock agent, because the
+frozen one insists on a brand kit tool that is left out (#214).
+
+`blood/tools/count-lines --all` counts both whole code bases for the report.

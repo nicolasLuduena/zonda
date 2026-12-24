@@ -77,7 +77,7 @@ tools/blood check zonda_ui && tools/blood lint zonda_ui
 ZONDA_DAEMON_BIN=/path/to/zondad tools/blood test apps/zonda_ui
 ```
 
-Without `zondad`, the tests in `live_tests.blood` print "skipped" and pass.
+Without `zondad`, the tests in `live_tests.blood` print "skipped" and pass. With Blood's own `zondad`, give them the mock agent that does without brand kits (#214): `ZONDA_MOCK_ACP_BIN=$PWD/tools/x2/mock_tools/mock_acp_left_out.py X2_FROZEN_MOCK_ACP=$bin/zonda-mock-acp`.
 
 Against the Rust window, for both languages and layouts:
 

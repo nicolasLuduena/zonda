@@ -9,6 +9,7 @@ tracked files or committing binary media to git.
 from __future__ import annotations
 
 import json
+import os
 import pathlib
 import shutil
 import subprocess
@@ -36,7 +37,8 @@ def ensure_sample_mp4(cache_dir: pathlib.Path | None = None) -> pathlib.Path:
     mp4 = base / "x2-sample-4s.mp4"
     if mp4.is_file() and mp4.stat().st_size > 10_000:
         return mp4
-    tmp = base / "x2-sample-4s.tmp.mp4"
+    # The soak and the tours may both get here at once.
+    tmp = base / f"x2-sample-4s.{os.getpid()}.tmp.mp4"
     run_cmd(
         [
             "ffmpeg",
