@@ -1,15 +1,8 @@
-/// Inspector panel (Phase 2 U5 + U5b: layer, text, image, shape, clip).
+/// Edit: what is picked, and every choice for it. Pointing at one shows it, pressing keeps it.
 namespace zonda_ui.panels.inspector
 
-priv const TAG_TOGGLE_VIS: str = "inspector-toggle-visibility"
-priv const TAG_TOGGLE_LOCK: str = "inspector-toggle-lock"
-priv const TAG_TRANSFORM: str = "inspector-transform-layer"
-priv const TAG_OPACITY: str = "inspector-layer-opacity"
-priv const TAG_FONT_SIZE: str = "inspector-text-font-size"
-priv const TAG_CLIP_OPACITY: str = "inspector-clip-opacity"
-priv const TAG_SHAPE_FILL: str = "inspector-shape-fill"
-priv const TAG_SHAPE_STROKE: str = "inspector-shape-stroke"
-priv const TAG_SHAPE_CORNER_RADIUS: str = "inspector-shape-corner-radius"
+priv const TAG_EDIT: str = "inspector-edit"
+priv const TAG_WORDS: str = "inspector-words"
 priv const TAG_MATTE_SEGMENT: str = "inspector-matte-segment"
 priv const TAG_LIST_JOBS: str = "inspector-list-media-jobs"
 
@@ -24,7 +17,25 @@ pub struct State {
     pub jobs_list_in_flight: bool = false
     /// Optional live canvas drag preview `(layer_id, transform)` (seam for U4 canvas manipulation).
     pub preview_transform: Option<(str, zonda.doc.Transform2D)> = .None
+    /// The number that is being pulled, or was let go and is on its way into the project.
+    pub pulled: Option<Pulled> = .None
+    /// The words of the picked text, for the box that they are written in.
+    pub pen: zonda_ui.panels.copy_docs.Writing = zonda_ui.panels.copy_docs.Writing.new()
+    pub pen_on: Option<LayerRef> = .None
+    pub words: Words = .Kept
+    /// What was pressed while words were on their way into the project. It is made from what comes back, or
+    /// it would put the old words back.
+    waiting: Vec<(Picked, Change)> = []
+    /// Whether what is seldom needed shows.
+    pub more: bool = false
 }
+
+@derive(Eq, Show)
+pub struct Pulled { pub on: Picked, pub dial: Dial, pub value: f32, pub done: bool = false }
+
+/// How the words in the box are to those in the project: the same, not kept yet, or sent.
+@derive(Copy, Eq, Show)
+pub enum Words { Kept, Written, Sent }
 
 impl std.Show for State {
     fn show(s: State, mut out: str) {
@@ -34,23 +45,18 @@ impl std.Show for State {
 
 /// Messages dispatched by Inspector controls.
 pub enum Msg {
-    ToggleVisibility { composition_id: str, page_id: str, layer_id: str }
-    ToggleLock { composition_id: str, page_id: str, layer_id: str }
-    SetTransform { composition_id: str, page_id: str, layer_id: str, transform: zonda.doc.Transform2D }
-    SetOpacity { composition_id: str, page_id: str, layer_id: str, opacity: f32 }
-    SetFontSize {
-        composition_id: str
-        page_id: str
-        layer_id: str
-        text: str
-        language: str
-        style: zonda.doc.TextStyle
-        next_size: f32
-    }
-    SetClipOpacity { composition_id: str, track_id: str, clip_id: str, opacity: f32 }
-    SetShapeFill { composition_id: str, page_id: str, layer_id: str, fill: zonda.doc.ShapeFill }
-    SetShapeStroke { composition_id: str, page_id: str, layer_id: str, stroke: zonda.proto.ShapeStrokeUpdate }
-    SetShapeCornerRadius { composition_id: str, page_id: str, layer_id: str, corner_radius: f32 }
+    /// The pointer or the keyboard is on a choice, or left it.
+    Point { on: Picked, change: Change }
+    Leave
+    /// It was pressed.
+    Keep { on: Picked, change: Change }
+    Pull { on: Picked, dial: Dial, turn: zonda_ui.Turn }
+    Write { act: zonda_ui.panels.copy_docs.EditorAct, seen: f32 }
+    /// Escape: the words stay as they were.
+    DropWords
+    /// Escape: the number stays as it was.
+    DropPull
+    More(bool)
     RemoveBackground { composition_id: str, page_id: str, layer_id: str }
     RemoveBackgroundSelected
     Nothing
@@ -69,7 +75,16 @@ pub fn State.clear_for_project_switch(mut s: State) {
     s.matte_start_in_flight = false
     s.jobs_list_in_flight = false
     s.preview_transform = .None
+    s.pulled = .None
+    s.pen_on = .None
+    s.words = .Kept
+    s.waiting.clear()
 }
+
+/// Whether a slider is being pulled.
+pub fn State.is_pulling(s: State) -> bool { s.pulled is .Some(p) && !p.done }
+
+pub fn State.is_writing(s: State) -> bool { s.pen.focused }
 
 priv fn has_pending_matte_for_open_project(s: State, desk: zonda_ui.Desk) -> bool {
     for dir in s.pending_matte_dirs {
@@ -80,32 +95,21 @@ priv fn has_pending_matte_for_open_project(s: State, desk: zonda_ui.Desk) -> boo
 
 pub fn on(mut s: State, msg: Msg, desk: zonda_ui.Desk, mut out: zonda_ui.Out, mut _cmds: ui.Cmds<zonda_ui.Msg>) {
     match msg {
-        .ToggleVisibility { composition_id, page_id, layer_id } =>
-            trigger_toggle_visibility(composition_id, page_id, layer_id, desk, mut out)
-        .ToggleLock { composition_id, page_id, layer_id } =>
-            trigger_toggle_lock(composition_id, page_id, layer_id, desk, mut out)
-        .SetTransform { composition_id, page_id, layer_id, transform } =>
-            trigger_layer_transform(composition_id, page_id, layer_id, transform, desk, mut out)
-        .SetOpacity { composition_id, page_id, layer_id, opacity } =>
-            trigger_layer_opacity(composition_id, page_id, layer_id, opacity, desk, mut out)
-        .SetFontSize { composition_id, page_id, layer_id, text, language, style, next_size } =>
-            trigger_text_font_size(
-                LayerRef { composition_id: composition_id.clone(), page_id: page_id.clone(), layer_id: layer_id.clone() },
-                text,
-                language,
-                style,
-                next_size,
-                desk,
-                mut out,
-            )
-        .SetClipOpacity { composition_id, track_id, clip_id, opacity } =>
-            trigger_clip_opacity(composition_id, track_id, clip_id, opacity, desk, mut out)
-        .SetShapeFill { composition_id, page_id, layer_id, fill } =>
-            trigger_shape_fill(composition_id, page_id, layer_id, fill, desk, mut out)
-        .SetShapeStroke { composition_id, page_id, layer_id, stroke } =>
-            trigger_shape_stroke(composition_id, page_id, layer_id, stroke, desk, mut out)
-        .SetShapeCornerRadius { composition_id, page_id, layer_id, corner_radius } =>
-            trigger_shape_corner_radius(composition_id, page_id, layer_id, corner_radius, desk, mut out)
+        .Point { on, change } => if !s.is_pulling() && s.words != .Written { out.point(make(change, on, desk)) }
+        .Leave => if !s.is_pulling() && s.words != .Written { out.ask(.EndPreview) }
+        .Keep { on, change } => keep(mut s, on, change, desk, mut out)
+        .Pull { on, dial, turn } => pull(mut s, on, dial, turn, desk, mut out)
+        .Write { act, seen } => {
+            let came = s.pen.act(act, seen, TAG_WORDS, mut out)
+            write(mut s, came, desk, mut out)
+        }
+        .DropWords => {
+            if s.words is .Written { s.words = .Kept; out.ask(.EndPreview) }
+            s.pen.focused = false
+            mind_words(mut s, desk, mut out)
+        }
+        .DropPull => { s.pulled = .None; out.ask(.EndPreview) }
+        .More(yes) => s.more = yes
         .RemoveBackground { composition_id, page_id, layer_id } =>
             trigger_remove_background(mut s, composition_id, page_id, layer_id, desk, mut out)
         .RemoveBackgroundSelected =>
@@ -124,7 +128,10 @@ pub fn hear(mut s: State, event: zonda_ui.Event, desk: zonda_ui.Desk, mut out: z
         }
         .SelectionChanged => {
             s.preview_transform = .None
-                }
+            if s.is_pulling() { s.pulled = .None; out.ask(.EndPreview) }
+        }
+        .Synced { .. } => arrived(mut s, desk, mut out)
+        .Clipboard { tag, text } => if tag == TAG_WORDS { let came = s.pen.paste(text); write(mut s, came, desk, mut out) }
         .Connected => {
             if !s.jobs_list_in_flight && desk.mirror is .Some(_) && desk.commands_json != "" {
                 request_media_jobs(mut s, desk, mut out)
@@ -162,7 +169,7 @@ pub fn hear(mut s: State, event: zonda_ui.Event, desk: zonda_ui.Desk, mut out: z
                 }
             } else if tag == TAG_LIST_JOBS {
                 s.jobs_list_in_flight = false
-            }
+            } else if tag == TAG_EDIT { arrived(mut s, desk, mut out) }
         }
         _ => {}
     }
@@ -177,186 +184,85 @@ priv fn request_media_jobs(mut s: State, desk: zonda_ui.Desk, mut out: zonda_ui.
     }
 }
 
-priv fn dispatch_tx(tag: str, tx: Option<zonda.proto.Transaction>, mut out: zonda_ui.Out) {
-    let .Some(t) = tx else { return }
-    let .Some(wire) = tx_to_wire_json(t) else { return }
-    out.ask(.Edit { tag: tag.clone(), transaction: move wire })
+/// Does it, now or as soon as the words that were written are in the project.
+priv fn keep(mut s: State, on: Picked, change: Change, desk: zonda_ui.Desk, mut out: zonda_ui.Out) {
+    if s.words is .Written { keep_words(mut s, desk, mut out) }
+    if s.words is .Sent && !(change is .Words(_)) { s.waiting.push((on.clone(), change.clone())); return }
+    if make(change, on, desk) is .Some(choice) { out.ask(choice.keep()) } else { out.ask(.EndPreview) }
 }
 
-priv fn trigger_toggle_visibility(
-    composition_id: str,
-    page_id: str,
-    layer_id: str,
-    desk: zonda_ui.Desk,
-    mut out: zonda_ui.Out,
-) {
-    let .Some(m) = desk.mirror else { return }
-    let tx_label = desk.say("layers-tx-toggle-visibility")
-    let target = LayerRef { composition_id: composition_id.clone(), page_id: page_id.clone(), layer_id: layer_id.clone() }
-    dispatch_tx(
-        TAG_TOGGLE_VIS,
-        build_toggle_layer_visibility_tx(m.project, target, tx_label),
-        mut out,
-    )
-}
-
-priv fn trigger_toggle_lock(
-    composition_id: str,
-    page_id: str,
-    layer_id: str,
-    desk: zonda_ui.Desk,
-    mut out: zonda_ui.Out,
-) {
-    let .Some(m) = desk.mirror else { return }
-    let tx_label = desk.say("layers-tx-toggle-lock")
-    let target = LayerRef { composition_id: composition_id.clone(), page_id: page_id.clone(), layer_id: layer_id.clone() }
-    dispatch_tx(
-        TAG_TOGGLE_LOCK,
-        build_toggle_layer_lock_tx(m.project, target, tx_label),
-        mut out,
-    )
-}
-
-priv fn trigger_layer_transform(
-    composition_id: str,
-    page_id: str,
-    layer_id: str,
-    transform: zonda.doc.Transform2D,
-    desk: zonda_ui.Desk,
-    mut out: zonda_ui.Out,
-) {
-    let .Some(m) = desk.mirror else { return }
-    let target = LayerRef { composition_id: composition_id.clone(), page_id: page_id.clone(), layer_id: layer_id.clone() }
-    if find_static_layer(m.project, target) is .Some(layer) && layer.locked {
-        return
+priv fn pull(mut s: State, on: Picked, dial: Dial, turn: zonda_ui.Turn, desk: zonda_ui.Desk, mut out: zonda_ui.Out) {
+    match turn {
+        .From(value) | .To(value) => {
+            // Once Escape let go of it, the rest of that pull is nobody's.
+            if turn is .To(_) && !s.is_pulling() { return }
+            s.pulled = .Some(Pulled { on: on.clone(), dial, value })
+            out.point(match dial_change(dial, value, on, desk) { .Some(change) => make(change, on, desk), .None => .None })
+        }
+        .Done(value) | .Step(value) => {
+            if turn is .Done(_) && !s.is_pulling() { return }
+            let change = dial_change(dial, value, on, desk)
+            s.pulled = .None
+            if change is .Some(c) && make(c, on, desk) is .Some(_) {
+                keep(mut s, on, c, desk, mut out)
+                s.pulled = .Some(Pulled { on: on.clone(), dial, value, done: true })
+            } else { out.ask(.EndPreview) }
+        }
+        .Drop => { s.pulled = .None; out.ask(.EndPreview) }
     }
-    let tx_label = desk.say("inspector-tx-transform-layer")
-    dispatch_tx(
-        TAG_TRANSFORM,
-        build_inspector_transform_tx(target, transform, tx_label),
-        mut out,
-    )
 }
 
-priv fn trigger_layer_opacity(
-    composition_id: str,
-    page_id: str,
-    layer_id: str,
-    opacity: f32,
-    desk: zonda_ui.Desk,
-    mut out: zonda_ui.Out,
-) {
-    let .Some(m) = desk.mirror else { return }
-    let target = LayerRef { composition_id: composition_id.clone(), page_id: page_id.clone(), layer_id: layer_id.clone() }
-    if find_static_layer(m.project, target) is .Some(layer) && layer.locked {
-        return
+priv fn write(mut s: State, came: zonda_ui.panels.copy_docs.Wrote, desk: zonda_ui.Desk, mut out: zonda_ui.Out) {
+    match came {
+        .Nothing => {}
+        .Changed => {
+            let .Some(at) = s.pen_on else { return }
+            s.words = .Written
+            out.point(make(.Words(s.pen.text()), .Layer(at.clone()), desk))
+        }
+        .Finished => keep_words(mut s, desk, mut out)
     }
-    let tx_label = desk.say("inspector-tx-layer-opacity")
-    dispatch_tx(
-        TAG_OPACITY,
-        build_inspector_layer_opacity_tx(target, opacity, tx_label),
-        mut out,
-    )
 }
 
-priv fn trigger_text_font_size(
-    target: LayerRef,
-    text: str,
-    language: str,
-    style: zonda.doc.TextStyle,
-    next_size: f32,
-    desk: zonda_ui.Desk,
-    mut out: zonda_ui.Out,
-) {
-    let .Some(m) = desk.mirror else { return }
-    if find_static_layer(m.project, target) is .Some(layer) && layer.locked {
-        return
+/// Puts the words that were written into the project, if they are other ones.
+priv fn keep_words(mut s: State, desk: zonda_ui.Desk, mut out: zonda_ui.Out) {
+    if !(s.words is .Written) { return }
+    s.words = .Kept
+    let .Some(at) = s.pen_on else { return }
+    if make(.Words(s.pen.text()), .Layer(at.clone()), desk) is .Some(choice) {
+        s.words = .Sent
+        out.ask(choice.keep())
+    } else { out.ask(.EndPreview) }
+}
+
+/// An edit is in the project, or was refused: what waited for it goes on.
+priv fn arrived(mut s: State, desk: zonda_ui.Desk, mut out: zonda_ui.Out) {
+    if s.pulled is .Some(p) && p.done { s.pulled = .None }
+    if s.words is .Sent { s.words = .Kept }
+    for (on, change) in move std.mem.replace(mut s.waiting, []) { if make(change, on, desk) is .Some(choice) { out.ask(choice.keep()) } }
+    mind_words(mut s, desk, mut out)
+}
+
+/// Keeps the box's words those of the picked text, and what was written in it when another layer is picked or
+/// Edit is left. The shell calls it after everything that happens.
+pub fn mind_words(mut s: State, desk: zonda_ui.Desk, mut out: zonda_ui.Out) {
+    let now: Option<(LayerRef, str)> = .None
+    if desk.layout.selection.active_chat_tab == .Inspector && desk.mirror is .Some(m) && resolve_selected_static_layer(desk) is .Some(sel) && sel.layer.content is .Text { text, .. } {
+        let at = LayerRef { composition_id: sel.composition_id, page_id: sel.page.id.clone(), layer_id: sel.layer.id.clone() }
+        let words = shown_words(m.project, at, text)
+        now = .Some((move at, move words))
     }
-    let tx_label = desk.say("inspector-tx-text-font-size")
-    dispatch_tx(
-        TAG_FONT_SIZE,
-        build_inspector_text_font_size_tx(target, text, language, style, next_size, tx_label),
-        mut out,
-    )
-}
-
-priv fn trigger_clip_opacity(
-    composition_id: str,
-    track_id: str,
-    clip_id: str,
-    opacity: f32,
-    desk: zonda_ui.Desk,
-    mut out: zonda_ui.Out,
-) {
-    let tx_label = desk.say("inspector-tx-clip-opacity")
-    dispatch_tx(
-        TAG_CLIP_OPACITY,
-        build_inspector_clip_opacity_tx(composition_id, track_id, clip_id, opacity, tx_label),
-        mut out,
-    )
-}
-
-priv fn trigger_shape_fill(
-    composition_id: str,
-    page_id: str,
-    layer_id: str,
-    fill: zonda.doc.ShapeFill,
-    desk: zonda_ui.Desk,
-    mut out: zonda_ui.Out,
-) {
-    let .Some(m) = desk.mirror else { return }
-    let target = LayerRef { composition_id: composition_id.clone(), page_id: page_id.clone(), layer_id: layer_id.clone() }
-    if find_static_layer(m.project, target) is .Some(layer) && layer.locked {
-        return
+    let same = now is .Some((at, _)) && s.pen_on == .Some(at.clone())
+    if !same {
+        keep_words(mut s, desk, mut out)
+        s.pen_on = .None
+        s.pen.focused = false
     }
-    let tx_label = desk.say("inspector-tx-shape-fill")
-    dispatch_tx(
-        TAG_SHAPE_FILL,
-        build_inspector_shape_fill_tx(composition_id, page_id, layer_id, fill, tx_label),
-        mut out,
-    )
-}
-
-priv fn trigger_shape_stroke(
-    composition_id: str,
-    page_id: str,
-    layer_id: str,
-    stroke: zonda.proto.ShapeStrokeUpdate,
-    desk: zonda_ui.Desk,
-    mut out: zonda_ui.Out,
-) {
-    let .Some(m) = desk.mirror else { return }
-    let target = LayerRef { composition_id: composition_id.clone(), page_id: page_id.clone(), layer_id: layer_id.clone() }
-    if find_static_layer(m.project, target) is .Some(layer) && layer.locked {
-        return
+    if now is .Some((at, words)) {
+        if !same { s.words = .Kept }
+        if s.words is .Kept { s.pen.set_text(words) }
+        s.pen_on = .Some(at)
     }
-    let tx_label = desk.say("inspector-tx-shape-stroke")
-    dispatch_tx(
-        TAG_SHAPE_STROKE,
-        build_inspector_shape_stroke_tx(composition_id, page_id, layer_id, stroke, tx_label),
-        mut out,
-    )
-}
-
-priv fn trigger_shape_corner_radius(
-    composition_id: str,
-    page_id: str,
-    layer_id: str,
-    corner_radius: f32,
-    desk: zonda_ui.Desk,
-    mut out: zonda_ui.Out,
-) {
-    let .Some(m) = desk.mirror else { return }
-    let target = LayerRef { composition_id: composition_id.clone(), page_id: page_id.clone(), layer_id: layer_id.clone() }
-    if find_static_layer(m.project, target) is .Some(layer) && layer.locked {
-        return
-    }
-    let tx_label = desk.say("inspector-tx-shape-corner-radius")
-    dispatch_tx(
-        TAG_SHAPE_CORNER_RADIUS,
-        build_inspector_shape_corner_radius_tx(composition_id, page_id, layer_id, corner_radius, tx_label),
-        mut out,
-    )
 }
 
 priv fn trigger_remove_background_selected(
@@ -475,6 +381,7 @@ priv fn handle_answer(
         }
         return
     }
+    if tag == TAG_EDIT { arrived(mut s, desk, mut out); return }
     if tag == TAG_MATTE_SEGMENT {
         if s.pending_matte_dirs.try_remove(0) is .Some(req_dir) {
             if !desk.is_open(req_dir) {

@@ -1,0 +1,350 @@
+/// The brand of a project: its colors, fonts, logo and voice. They are ordinary variables of the project
+/// (`color.*`, `font.*`, `asset.logo`, `voice.notes`), and layers follow them by name.
+namespace zonda_ui.panels.brand
+
+pub const LOGO: str = "asset.logo"
+pub const VOICE: str = "voice.notes"
+
+pub struct BrandColor { pub id: str, pub color: zonda.doc.ColorRgba }
+pub struct BrandFont { pub id: str, pub family: str }
+
+/// Every color of the project, whoever defined it, those of the brand's own names first.
+pub fn colors_of(project: zonda.doc.Project) -> Vec<BrandColor> {
+    let all: Vec<BrandColor> = []
+    for id in in_order(project, "color.", ["primary", "accent", "secondary", "text", "surface", "background"]) {
+        if project.variables.get_view(id) is .Some(v) && v.value is .Color(color) { all.push(BrandColor { id: id.clone(), color }) }
+    }
+    all
+}
+
+pub fn fonts_of(project: zonda.doc.Project) -> Vec<BrandFont> {
+    let all: Vec<BrandFont> = []
+    for id in in_order(project, "font.", ["heading", "text", "body"]) {
+        if project.variables.get_view(id) is .Some(v) && v.value is .Font(family) { all.push(BrandFont { id: id.clone(), family: family.clone() }) }
+    }
+    all
+}
+
+/// The ids of all variables: `prefix` with each of `first`, then the others by name.
+priv fn in_order(project: zonda.doc.Project, prefix: str, first: [str]) -> Vec<str> {
+    let ids: Vec<str> = []
+    for name in first { if project.variables.contains("$prefix$name") { ids.push("$prefix$name") } }
+    for id in zonda.doc.sorted_keys(project.variables) { if !ids.contains(id) { ids.push(id.clone()) } }
+    ids
+}
+
+/// The picture that the logo is, while it is still in the project.
+pub fn logo_of(project: zonda.doc.Project) -> Option<zonda.doc.SmartMedia> {
+    let .Some(id) = text_of(project, LOGO) else { return .None }
+    let .Some(media) = project.media.get_view(id) else { return .None }
+    if !(media.kind is .Image) { return .None }
+    .Some(media.to_owned())
+}
+
+pub fn voice_of(project: zonda.doc.Project) -> str { text_of(project, VOICE) ?? "" }
+
+priv fn text_of(project: zonda.doc.Project, id: str) -> Option<str> {
+    let .Some(v) = project.variables.get_view(id) else { return .None }
+    let .String(text) = v.value else { return .None }
+    .Some(text.clone())
+}
+
+pub fn key_of(id: str) -> str { zonda_ui.panels.layers.sanitize_segment(id) }
+
+/// One change of the brand, or one use of it.
+@derive(Eq, Show)
+pub enum Make {
+    /// The picked layer takes it and follows it from then on.
+    UseColor(str)
+    UseFont(str)
+    /// Everywhere that it is used.
+    SetColor { id: str, color: zonda.doc.ColorRgba }
+    SetFont { id: str, family: str }
+    AddColor
+    Remove(str)
+    /// The logo goes on the open page.
+    AddLogo
+    SetLogo(str)
+    SetVoice(str)
+    TakeFromDesign
+}
+
+/// As a transaction on the open project, the same for pointing as for pressing.
+pub fn make(what: Make, desk: zonda_ui.Desk) -> Option<zonda_ui.Choice> {
+    let .Some(m) = desk.mirror else { return .None }
+    let project = m.project
+    match what {
+        .UseColor(id) => use_it(.BrandColor(id.clone()), desk)
+        .UseFont(id) => use_it(.BrandFont(id.clone()), desk)
+        .SetColor { id, color } => {
+            if project.variables.get_view(id) is .Some(v) && v.value == .Color(color) { return .None }
+            set(project, id, .Color(color), "${zonda_ui.panels.inspector.variable_name(id, desk)} ${zonda_ui.panels.inspector.format_hex_rgba(color)}", "", desk)
+        }
+        .SetFont { id, family } => {
+            if project.variables.get_view(id) is .Some(v) && v.value == .Font(family.clone()) { return .None }
+            set(project, id, .Font(family.clone()), family, "", desk)
+        }
+        .AddColor => add_color(project, desk)
+        .Remove(id) => {
+            let .Ok(variable_id) = (try zonda.doc.VariableId.new(id)) else { return .None }
+            let label = desk.say_about("brand-remove-named", "name", zonda_ui.panels.inspector.variable_name(id, desk))
+            zonda_ui.Choice.of_all("brand-edit", label, label, [.DeleteVariable { variable_id }])
+        }
+        .AddLogo => {
+            let .Some(media) = logo_of(project) else { return .None }
+            let .Some((composition_id, _, _, page)) = zonda_ui.panels.inspector.resolve_active_static_page_info(desk) else { return .None }
+            let label = desk.say("brand-logo-add")
+            zonda_ui.Choice.of_all("brand-edit", label, label, [.AddLayer { composition_id, page_id: page.id.clone(), layer: logo_layer(page, media, desk.say("brand-logo")) }])
+        }
+        .SetLogo(media_id) => {
+            if text_of(project, LOGO) == .Some(media_id.clone()) { return .None }
+            set(project, LOGO, .String(media_id.clone()), desk.say("brand-logo"), desk.say("brand-logo"), desk)
+        }
+        .SetVoice(words) => {
+            if words == voice_of(project) { return .None }
+            if words.trim() == "" { return make(.Remove(VOICE), desk) }
+            set(project, VOICE, .String(words.clone()), desk.say("brand-voice"), desk.say("brand-voice"), desk)
+        }
+        .TakeFromDesign => take_from_design(project, desk)
+    }
+}
+
+priv fn use_it(change: zonda_ui.panels.inspector.Change, desk: zonda_ui.Desk) -> Option<zonda_ui.Choice> {
+    let .Some(on) = zonda_ui.panels.inspector.picked(desk) else { return .None }
+    zonda_ui.panels.inspector.make(change, on, desk)
+}
+
+/// Whether what is picked can take a color, and a font.
+pub fn takes(desk: zonda_ui.Desk) -> (bool, bool) {
+    let .Some(sel) = zonda_ui.panels.inspector.resolve_selected_static_layer(desk) else { return (false, false) }
+    if sel.layer.locked { return (false, false) }
+    match sel.layer.content { .Text { .. } => (true, true), .Shape(_) => (true, false), .Image { .. } => (false, false) }
+}
+
+/// Whether the picked layer follows this variable.
+pub fn is_followed(id: str, desk: zonda_ui.Desk) -> bool {
+    let .Some(m) = desk.mirror else { return false }
+    let .Some(.Layer(at)) = zonda_ui.panels.inspector.picked(desk) else { return false }
+    for b in m.project.variable_bindings { if b.layer_id == at.layer_id && b.page_id == at.page_id && b.composition_id == at.composition_id && b.variable_id.as_str() == id { return true } }
+    false
+}
+
+/// Gives a variable its value, and makes it when there is none, called `name`.
+priv fn set(project: zonda.doc.Project, id: str, value: zonda.doc.VariableValue, label: str, name: str, desk: zonda_ui.Desk) -> Option<zonda_ui.Choice> {
+    let .Ok(variable_id) = (try zonda.doc.VariableId.new(id)) else { return .None }
+    let command: zonda.proto.Command = if project.variables.contains(id) { .SetVariable { variable_id, value: value.clone() } }
+        else { .DefineVariable { variable: zonda.doc.Variable { id: variable_id, name: if name == "" { .None } else { .Some(name.clone()) }, value: value.clone() } } }
+    zonda_ui.Choice.of_all("brand-edit", label, desk.say("brand-tx-change"), [move command])
+}
+
+/// A new color, the one of the picked layer when it has one.
+priv fn add_color(project: zonda.doc.Project, desk: zonda_ui.Desk) -> Option<zonda_ui.Choice> {
+    let color = zonda_ui.panels.inspector.shape_swatch_palette()[0].1
+    if zonda_ui.panels.inspector.resolve_selected_static_layer(desk) is .Some(sel) {
+        match sel.layer.content {
+            .Text { style, .. } => color = style.color
+            .Shape(shape) => if shape.fill is .Solid(c) { color = c }
+            _ => {}
+        }
+    }
+    let (id, name) = free_color(project, desk)
+    set(project, id, .Color(color), name, name, desk)
+}
+
+/// An id and a name for one more color: the well-known ones first.
+priv fn free_color(project: zonda.doc.Project, desk: zonda_ui.Desk) -> (str, str) {
+    for (id, key) in [("color.primary", "brand-color-primary"), ("color.accent", "brand-color-accent"), ("color.secondary", "brand-color-secondary")] {
+        if !project.variables.contains(id) { return (id.clone(), desk.say(key)) }
+    }
+    let n: u64 = 4
+    while project.variables.contains("color.extra-$n") { n += 1 }
+    ("color.extra-$n", desk.say_about("brand-color-numbered", "number", "$n"))
+}
+
+const LOGO_PART: f32 = 0.25
+
+/// The logo in the middle of the page, a quarter of it wide.
+priv fn logo_layer(page: zonda.doc.Page, media: zonda.doc.SmartMedia, name: str) -> zonda.doc.Layer {
+    let ids: Set<str> = Set.new()
+    for layer in page.layers { let _ = ids.insert(layer.id.clone()) }
+    let id = "layer-logo"
+    let n: u64 = 2
+    while ids.contains(id) { id = "layer-logo-$n"; n += 1 }
+    let most = std.num.min(page.width.to_f32(), page.height.to_f32()) * LOGO_PART
+    let scale = most / std.num.max(std.num.max(media.width.to_f32(), media.height.to_f32()), 1.0f32)
+    zonda.doc.Layer {
+        id, name: name.clone(), visible: true, opacity: 1.0
+        transform: zonda.doc.Transform2D { x: page.width.to_f32() / 2.0, y: page.height.to_f32() / 2.0, scale_x: scale, scale_y: scale, rotation_deg: 0.0 }
+        content: .Image { media_id: media.id.clone() }
+    }
+}
+
+// ---- What the design already has
+
+/// Where a color or a font is used without following anything.
+@derive(Eq)
+priv enum Site {
+    Layer { composition_id: str, page_id: str, layer_id: str, property: zonda.doc.LayerProperty }
+    Timed { composition_id: str, shape_id: str, stroke: bool }
+}
+
+priv struct Used<T> { what: T, sites: Vec<Site>, in_text: u64 = 0, biggest: f32 = 0.0 }
+
+const MOST_COLORS: u64 = 6
+const MOST_FONTS: u64 = 3
+
+priv fn note<T: std.Eq + std.Clone>(mut all: Vec<Used<T>>, what: T, move site: Site, in_text: bool, size: f32) {
+    let at: u64 = 0
+    while at < all.len() && all[at].what != what { at += 1 }
+    if at == all.len() { all.push(Used { what: what.clone(), sites: [] }) }
+    all[at].sites.push(move site)
+    if in_text { all[at].in_text += 1 }
+    if size > all[at].biggest { all[at].biggest = size }
+}
+
+/// The most used first. Those used as often stay as they came.
+priv fn by_use<T>(mut all: Vec<Used<T>>) {
+    for i in 1u64..std.num.max(all.len(), 1u64) {
+        let j = i
+        while j > 0 && all[j].sites.len() > all[j - 1].sites.len() { all.swap(j, j - 1); j -= 1 }
+    }
+}
+
+/// Whether there is something to take.
+pub fn has_design(project: zonda.doc.Project) -> bool {
+    let (colors, fonts) = in_design(project)
+    !colors.is_empty() || !fonts.is_empty()
+}
+
+priv fn is_free(project: zonda.doc.Project, at: zonda_ui.panels.inspector.LayerRef, property: zonda.doc.LayerProperty) -> bool { project.layer_binding(at.composition_id, at.page_id, at.layer_id, property) is .None }
+
+priv fn site(at: zonda_ui.panels.inspector.LayerRef, property: zonda.doc.LayerProperty) -> Site {
+    .Layer { composition_id: at.composition_id.clone(), page_id: at.page_id.clone(), layer_id: at.layer_id.clone(), property }
+}
+
+priv fn in_design(project: zonda.doc.Project) -> (Vec<Used<zonda.doc.ColorRgba>>, Vec<Used<str>>) {
+    let colors: Vec<Used<zonda.doc.ColorRgba>> = []
+    let fonts: Vec<Used<str>> = []
+    for composition_id in zonda.doc.sorted_keys(project.compositions) {
+        let .Some(comp) = project.compositions.get_view(composition_id) else { continue }
+        match comp.body {
+            .Static { pages } => for page in pages {
+                for layer in page.layers {
+                    // A locked layer refuses every change.
+                    if layer.locked { continue }
+                    let at = zonda_ui.panels.inspector.LayerRef { composition_id: composition_id.clone(), page_id: page.id.clone(), layer_id: layer.id.clone() }
+                    match layer.content {
+                        .Text { style, .. } => {
+                            if is_free(project, at, .TextColor) { note(mut colors, style.color, site(at, .TextColor), true, 0.0) }
+                            if is_free(project, at, .TextFontFamily) { note(mut fonts, style.font_family, site(at, .TextFontFamily), true, style.font_size * layer.transform.scale_y) }
+                        }
+                        .Shape(shape) => {
+                            if shape.fill is .Solid(c) && c.a > 0.0 && is_free(project, at, .ShapeFillColor) { note(mut colors, c, site(at, .ShapeFillColor), false, 0.0) }
+                            if shape.stroke is .Some(st) && st.color.a > 0.0 && is_free(project, at, .ShapeStrokeColor) { note(mut colors, st.color, site(at, .ShapeStrokeColor), false, 0.0) }
+                        }
+                        .Image { .. } => {}
+                    }
+                }
+            }
+            .Timed { .. } => for one in project.timed_shapes_for(composition_id) {
+                if one.locked { continue }
+                if one.shape.fill is .Solid(c) && c.a > 0.0 && one.fill_variable is .None { note(mut colors, c, .Timed { composition_id: composition_id.clone(), shape_id: one.id.clone(), stroke: false }, false, 0.0) }
+                if one.shape.stroke is .Some(st) && st.color.a > 0.0 && one.stroke_variable is .None { note(mut colors, st.color, .Timed { composition_id: composition_id.clone(), shape_id: one.id.clone(), stroke: true }, false, 0.0) }
+            }
+        }
+    }
+    by_use(mut colors)
+    by_use(mut fonts)
+    while colors.len() > MOST_COLORS { let _ = try colors.pop() }
+    while fonts.len() > MOST_FONTS { let _ = try fonts.pop() }
+    (move colors, move fonts)
+}
+
+/// Defines the design's own colors and fonts as the brand's, and has what uses them follow. Nothing looks
+/// different after it.
+priv fn take_from_design(project: zonda.doc.Project, desk: zonda_ui.Desk) -> Option<zonda_ui.Choice> {
+    let (colors, fonts) = in_design(project)
+    let commands: Vec<zonda.proto.Command> = []
+    // What most words are written in is the color for text.
+    let text_at: Option<u64> = .None
+    for i in 0u64..colors.len() { if colors[i].in_text > 0 && (text_at is .None || text_at is .Some(best) && colors[i].in_text > colors[best].in_text) { text_at = .Some(i) } }
+    let roles: Vec<(str, str)> = [("color.primary", "brand-color-primary"), ("color.accent", "brand-color-accent"), ("color.secondary", "brand-color-secondary")]
+    let n: u64 = 4
+    for i in 0u64..colors.len() {
+        let (id, name) = if text_at == .Some(i) { ("color.text", desk.say("brand-color-text")) }
+            else if roles.try_remove(0) is .Some((id, key)) { (id, desk.say(key)) }
+            else { n += 1; ("color.extra-${n - 1}", desk.say_about("brand-color-numbered", "number", "${n - 1}")) }
+        define(mut commands, project, id, name, .Color(colors[i].what), colors[i].sites.view_of())
+    }
+    // The font with the biggest letters is for headings, if it isn't the only one.
+    let heading: u64 = 0
+    for i in 0u64..fonts.len() { if fonts[i].biggest > fonts[heading].biggest { heading = i } }
+    let has_text = false
+    for i in 0u64..fonts.len() {
+        let (id, name) = if i == heading && fonts.len() > 1 { ("font.heading", desk.say("brand-font-heading")) }
+            else if !has_text { has_text = true; ("font.text", desk.say("brand-font-text")) }
+            else { ("font.extra-$i", desk.say_about("brand-font-numbered", "number", "${i + 1}")) }
+        define(mut commands, project, id, name, .Font(fonts[i].what.clone()), fonts[i].sites.view_of())
+    }
+    if commands.is_empty() { return .None }
+    let label = desk.say("brand-take")
+    zonda_ui.Choice.of_all("brand-edit", label, label, move commands)
+}
+
+priv fn define(mut commands: Vec<zonda.proto.Command>, project: zonda.doc.Project, id: str, name: str, value: zonda.doc.VariableValue, sites: [Site]) {
+    if project.variables.contains(id) { return }
+    let .Ok(variable_id) = (try zonda.doc.VariableId.new(id)) else { return }
+    commands.push(.DefineVariable { variable: zonda.doc.Variable { id: variable_id.clone(), name: .Some(name.clone()), value: value.clone() } })
+    for site in sites {
+        match site {
+            .Layer { composition_id, page_id, layer_id, property } => commands.push(.BindLayerVariable { composition_id: composition_id.clone(), page_id: page_id.clone(), layer_id: layer_id.clone(), property, variable_id: .Some(variable_id.clone()) })
+            .Timed { composition_id, shape_id, stroke } => {
+                let to = zonda.proto.VariableBindingUpdate.Set { variable_id: variable_id.clone() }
+                commands.push(if stroke { zonda.proto.Command.UpdateTimedShape { composition_id: composition_id.clone(), shape_id: shape_id.clone(), stroke_variable: .Some(move to) } }
+                    else { .UpdateTimedShape { composition_id: composition_id.clone(), shape_id: shape_id.clone(), fill_variable: .Some(move to) } })
+            }
+        }
+    }
+}
+
+// ---- Mixing a color
+
+/// Hue in degrees, saturation and brightness from 0 to 1: what the three sliders of a color pull.
+@derive(Copy, Eq, Show)
+pub struct Hsv { pub h: f32, pub s: f32, pub v: f32 }
+
+pub fn Hsv.of(c: zonda.doc.ColorRgba) -> Hsv {
+    let hi = std.num.max(c.r, std.num.max(c.g, c.b))
+    let lo = std.num.min(c.r, std.num.min(c.g, c.b))
+    let d = hi - lo
+    let h = if d <= 0.0 { 0.0f32 } else if hi == c.r { 60.0f32 * (c.g - c.b) / d } else if hi == c.g { 60.0f32 * (c.b - c.r) / d + 120.0 } else { 60.0f32 * (c.r - c.g) / d + 240.0 }
+    Hsv { h: if h < 0.0 { h + 360.0 } else { h }, s: if hi <= 0.0 { 0.0f32 } else { d / hi }, v: hi }
+}
+
+/// The color, in steps that a hex number can say.
+pub fn Hsv.color(x: Hsv) -> zonda.doc.ColorRgba {
+    zonda.doc.ColorRgba.from_u8(x.part(5.0), x.part(3.0), x.part(1.0), 255u8)
+}
+
+/// Red is at 5, green at 3 and blue at 1.
+priv fn Hsv.part(x: Hsv, n: f32) -> u8 {
+    let k = n + x.h / 60.0
+    let k6 = k - std.f32.floor(k / 6.0) * 6.0
+    let f = x.v - x.v * x.s * std.f32.clamp(std.num.min(k6, 4.0 - k6), 0.0f32, 1.0f32)
+    std.f32.round(std.f32.clamp(f, 0.0f32, 1.0f32) * 255.0).to_u8()
+}
+
+/// Six or three hex digits, with or without `#`.
+pub fn parse_hex(text: str) -> Option<zonda.doc.ColorRgba> {
+    let bare = text.trim()
+    let from: u64 = if bare.starts_with("#") { 1 } else { 0 }
+    let n = bare.len() - from
+    if n != 6 && n != 3 { return .None }
+    let digits: Vec<u8> = []
+    for i in from..bare.len() {
+        let b = bare.byte(i)
+        digits.push(if b >= '0' && b <= '9' { b - '0' } else if b >= 'a' && b <= 'f' { b - 'a' + 10u8 } else if b >= 'A' && b <= 'F' { b - 'A' + 10u8 } else { return .None })
+    }
+    if n == 3 { return .Some(zonda.doc.ColorRgba.from_u8(digits[0] * 17u8, digits[1] * 17u8, digits[2] * 17u8, 255u8)) }
+    .Some(zonda.doc.ColorRgba.from_u8(digits[0] * 16u8 + digits[1], digits[2] * 16u8 + digits[3], digits[4] * 16u8 + digits[5], 255u8))
+}

@@ -1,392 +1,97 @@
-/// Shape layer Inspector group (`view_shape_inspector_group`, Phase 2 U5b).
-///
-/// Ported from `view_shape_inspector_group` in `crates/zonda-ui/src/inspector_view.rs`.
+/// What a picked shape offers: fill, stroke and corners.
 namespace zonda_ui.panels.inspector
 
-/// Renders `inspector-shape-group`: geometry readout, fill mode & swatches & gradient angle
-/// (closed shapes), stroke toggle & swatches & width stepper, bound variable indicators,
-/// and Rect corner-radius stepper.
-pub fn view_shape_inspector_group(
-    mut v: ui.View<Msg>,
-    desk: zonda_ui.Desk,
-    proj: zonda.doc.Project,
-    comp_id: str,
-    page: zonda.doc.Page,
-    layer: zonda.doc.Layer,
-    shape: zonda.doc.ShapeLayer,
-    editable: bool,
-    room: f32,
-) {
+pub fn view_shape_inspector_group(mut v: ui.View<Msg>, s: State, desk: zonda_ui.Desk, proj: zonda.doc.Project, at: LayerRef, shape: zonda.doc.ShapeLayer, editable: bool, room: f32) {
     let t = desk.theme
-
-    let (geom_name, geom_dims) = match shape.geometry {
-        .Rect { width, height, .. } => (
-            desk.say("inspector-shape-geom-rect"),
-            "${format_rounded_i64(width)} × ${format_rounded_i64(height)} px",
-        )
-        .Ellipse { width, height } => (
-            desk.say("inspector-shape-geom-ellipse"),
-            "${format_rounded_i64(width)} × ${format_rounded_i64(height)} px",
-        )
-        .Line { x2, y2 } => {
-            let len = std.f32.hypot(x2, y2)
-            (
-                desk.say("inspector-shape-geom-line"),
-                "${format_rounded_i64(len)} px",
-            )
+    let on = Picked.Layer(at.clone())
+    let is_line = shape.geometry is .Line { .. }
+    v.col("inspector-shape-group", ui.Box { w: .Fill, h: .Hug, gap: 14.0 }) { mut v =>
+        probe.name(mut v, "inspector-shape-group")
+        if !is_line { fill(mut v, s, desk, proj, at, shape, on, editable, room) }
+        stroke(mut v, s, desk, proj, at, shape, on, is_line, editable, room)
+        if shape.geometry is .Rect { width, height, corner_radius } {
+            let most = std.num.max(std.num.min(width, height) * 0.5f32, 0.0f32)
+            let r = s.shown_value(.Radius, on, corner_radius)
+            number_row(mut v, NumberSpec {
+                key: "inspector-shape-corner-radius", label: desk.say("inspector-shape-corner-radius-label"), shown: "${format_rounded_i64(r)} px", dial: .Radius, value: r, low: 0.0, high: most, step: 1.0
+                less: .Radius(std.num.max(corner_radius - STEP_CORNER_RADIUS_PX, 0.0f32)), more: .Radius(std.num.min(corner_radius + STEP_CORNER_RADIUS_PX, most))
+            }, on, editable, room, t)
         }
     }
+}
 
-    let is_line = shape.geometry is .Line { .. }
-    let palette = shape_swatch_palette()
+/// What kind of shape it is, and how big.
+fn geometry_row(mut v: ui.View<Msg>, desk: zonda_ui.Desk, shape: zonda.doc.ShapeLayer, room: f32) {
+    let (name, size) = match shape.geometry {
+        .Rect { width, height, .. } => ("inspector-shape-geom-rect", "${format_rounded_i64(width)} × ${format_rounded_i64(height)} px")
+        .Ellipse { width, height } => ("inspector-shape-geom-ellipse", "${format_rounded_i64(width)} × ${format_rounded_i64(height)} px")
+        .Line { x2, y2 } => ("inspector-shape-geom-line", "${format_rounded_i64(std.f32.hypot(x2, y2))} px")
+    }
+    kv_row(mut v, "inspector-shape-geometry", desk.say("inspector-shape-geometry-label"), "${desk.say(name)} · $size", true, room, desk.theme)
+    probe.name(mut v, "inspector-shape-geometry")
+}
 
-    v.col("inspector-shape-group", ui.Box { w: .Fill, h: .Hug }) { mut v =>
-        probe.name(mut v, "inspector-shape-group")
-        zonda_ui.hairline(mut v, "top-line", t)
-        v.decorative()
-
-        v.col("body", ui.Box { w: .Fill, h: .Hug, gap: 6.0, style: v.style(ui.Style { pad: ui.Insets { top: 8.0 } }) }) { mut v =>
-            section_heading(mut v, "heading", desk.say("inspector-shape-heading"), t)
-            kv_row(
-                mut v,
-                "geometry",
-                desk.say("inspector-shape-geometry-label"),
-                "$geom_name · $geom_dims",
-                true,
-                room,
-                t,
-            )
-
-            // Fill readout + mode button + curated color swatches & gradient angle stepper (closed shapes).
-            if !is_line {
-                let fill_mode_label: str = ""
-                let fill_hex: Option<str> = .None
-                let fill_swatch_a: Option<ui.Color> = .None
-                let fill_swatch_b: Option<ui.Color> = .None
-                match shape.fill {
-                    .None => {
-                        fill_mode_label = desk.say("inspector-shape-fill-none")
-                    }
-                    .Solid(c) => {
-                        fill_mode_label = desk.say("inspector-shape-fill-solid")
-                        fill_hex = .Some(format_hex_rgba(c))
-                        fill_swatch_a = .Some(kit.doc_color_to_ui(c.r, c.g, c.b, c.a))
-                    }
-                    .LinearGradient { stops, .. } => {
-                        fill_mode_label = desk.say("inspector-shape-fill-gradient")
-                        if !stops.is_empty() {
-                            let c0 = stops[0].color
-                            let cn = stops[stops.len() - 1].color
-                            fill_swatch_a = .Some(kit.doc_color_to_ui(c0.r, c0.g, c0.b, c0.a))
-                            fill_swatch_b = .Some(kit.doc_color_to_ui(cn.r, cn.g, cn.b, cn.a))
-                        }
-                    }
-                }
-
-                let next_fill = next_shape_fill_cycle(shape.fill)
-                let lbl_font = kit.sans(12.0, ui.FACE_REGULAR)
-                let hex_font = kit.numbers(11.0)
-
-                v.row("inspector-shape-fill-row", ui.Box { w: .Fill, h: .Hug, align: .Center, justify: .SpaceBetween, gap: 8.0 }) { mut v =>
-                    probe.name(mut v, "inspector-shape-fill-row")
-                    let lbl_st = v.style(ui.Style { font: lbl_font, color: .Some(t.text_secondary) })
-                    zonda_ui.unbroken(mut v, "label", desk.say("inspector-shape-fill-label"), lbl_font, lbl_st)
-
-                    v.row("value", ui.Box { w: .Hug, h: .Hug, align: .Center, gap: 6.0 }) { mut v =>
-                        if fill_swatch_a is .Some(ca) {
-                            let sw_st = v.style(ui.Style {
-                                bg: .Some(ca)
-                                border_w: 1.0
-                                border: .Some(t.border_strong)
-                                radius: kit.RADIUS_CONTROL
-                            })
-                            v.rect("swatch-a", ui.Box { w: .Fixed { pt: 12.0 }, h: .Fixed { pt: 12.0 }, style: sw_st })
-                            v.decorative()
-                        }
-                        if fill_swatch_b is .Some(cb) {
-                            let sw_st = v.style(ui.Style {
-                                bg: .Some(cb)
-                                border_w: 1.0
-                                border: .Some(t.border_strong)
-                                radius: kit.RADIUS_CONTROL
-                            })
-                            v.rect("swatch-b", ui.Box { w: .Fixed { pt: 12.0 }, h: .Fixed { pt: 12.0 }, style: sw_st })
-                            v.decorative()
-                        }
-                        if fill_hex is .Some(hex) {
-                            let hex_st = v.style(ui.Style { font: hex_font, color: .Some(t.text_primary) })
-                            zonda_ui.unbroken(mut v, "hex", hex, hex_font, hex_st)
-                        }
-                        inspector_small_btn(
-                            mut v,
-                            "inspector-shape-fill-cycle",
-                            fill_mode_label,
-                            editable,
-                            t,
-                            Msg.SetShapeFill {
-                                composition_id: comp_id.clone(),
-                                page_id: page.id.clone(),
-                                layer_id: layer.id.clone(),
-                                fill: next_fill.clone(),
-                            },
-                        )
-                    }
-                }
-
-                let fill_bound = resolve_shape_bound_variable(
-                    proj,
-                    comp_id,
-                    page.id,
-                    layer.id,
-                    .ShapeFillColor,
-                )
-                if fill_bound is .Some((var_id, resolved_col)) {
-                    bound_variable_row(
-                        mut v,
-                        "inspector-shape-fill-var-row",
-                        desk.say("inspector-shape-var-bound-label"),
-                        var_id,
-                        resolved_col,
-                        room,
-                        t,
-                    )
-                }
-
-                // Quick studio fill color swatches (updates Solid color or Gradient start stop).
-                // Disabled while a ShapeFillColor Variable binding overrides the fill color so
-                // clicking a swatch cannot emit a visually no-op undo entry.
-                let fill_swatches_enabled = editable && fill_bound is .None
-                let current_fill = shape.fill.clone()
-                color_swatch_row(
-                    mut v,
-                    "inspector-shape-fill-swatches",
-                    "inspector-shape-fill-swatch",
-                    palette,
-                    fill_swatches_enabled,
-                    t,
-                    { swatch_color =>
-                        let target_fill: zonda.doc.ShapeFill = match current_fill {
-                            .LinearGradient { angle_deg, stops } => {
-                                let next_stops = stops.clone()
-                                if !next_stops.is_empty() {
-                                    next_stops[0].color = swatch_color
-                                }
-                                .LinearGradient { angle_deg, stops: move next_stops }
-                            }
-                            .None | .Solid(_) => .Solid(swatch_color)
-                        }
-                        Msg.SetShapeFill {
-                            composition_id: comp_id.clone(),
-                            page_id: page.id.clone(),
-                            layer_id: layer.id.clone(),
-                            fill: move target_fill,
-                        }
-                    },
-                )
-
-                if shape.fill is .LinearGradient { angle_deg, stops } {
-                    let dec_angle = rem_euclid_360(angle_deg - 45.0f32)
-                    let inc_angle = rem_euclid_360(angle_deg + 45.0f32)
-                    stepper_row(
-                        mut v,
-                        "inspector-shape-gradient-angle",
-                        desk.say("inspector-shape-gradient-angle-label"),
-                        "${format_rounded_i64(angle_deg)}°",
-                        editable,
-                        t,
-                        Msg.SetShapeFill {
-                            composition_id: comp_id.clone(),
-                            page_id: page.id.clone(),
-                            layer_id: layer.id.clone(),
-                            fill: .LinearGradient {
-                                angle_deg: dec_angle,
-                                stops: stops.clone(),
-                            },
-                        },
-                        Msg.SetShapeFill {
-                            composition_id: comp_id.clone(),
-                            page_id: page.id.clone(),
-                            layer_id: layer.id.clone(),
-                            fill: .LinearGradient {
-                                angle_deg: inc_angle,
-                                stops: stops.clone(),
-                            },
-                        },
-                    )
-                }
-            }
-
-            // Stroke readout + toggle + color swatches + width stepper.
-            let stroke_btn_label: str = ""
-            let next_stroke_toggle: zonda.proto.ShapeStrokeUpdate = .Clear
-            let stroke_swatch: Option<(ui.Color, str)> = .None
-            match shape.stroke {
-                .Some(st) => {
-                    stroke_btn_label = desk.say("inspector-shape-stroke-clear")
-                    next_stroke_toggle = .Clear
-                    stroke_swatch = .Some((
-                        kit.doc_color_to_ui(st.color.r, st.color.g, st.color.b, st.color.a),
-                        format_hex_rgba(st.color),
-                    ))
-                }
-                .None => {
-                    stroke_btn_label = desk.say("inspector-shape-stroke-add")
-                    next_stroke_toggle = .Set {
-                        stroke: zonda.doc.ShapeStroke {
-                            color: zonda.doc.ColorRgba.from_u8(255u8, 255u8, 255u8, 255u8),
-                            width: 2.0f32,
-                        },
-                    }
-                }
-            }
-
-            let stroke_lbl_font = kit.sans(12.0, ui.FACE_REGULAR)
-            let stroke_hex_font = kit.numbers(11.0)
-            let stroke_none_font = kit.sans(12.0, ui.FACE_REGULAR)
-
-            v.row("inspector-shape-stroke-row", ui.Box { w: .Fill, h: .Hug, align: .Center, justify: .SpaceBetween, gap: 8.0 }) { mut v =>
-                probe.name(mut v, "inspector-shape-stroke-row")
-                let lbl_st = v.style(ui.Style { font: stroke_lbl_font, color: .Some(t.text_secondary) })
-                zonda_ui.unbroken(mut v, "label", desk.say("inspector-shape-stroke-label"), stroke_lbl_font, lbl_st)
-
-                v.row("value", ui.Box { w: .Hug, h: .Hug, align: .Center, gap: 6.0 }) { mut v =>
-                    if stroke_swatch is .Some((sw_col, hex)) {
-                        let sw_st = v.style(ui.Style {
-                            bg: .Some(sw_col)
-                            border_w: 1.0
-                            border: .Some(t.border_strong)
-                            radius: kit.RADIUS_CONTROL
-                        })
-                        v.rect("swatch", ui.Box { w: .Fixed { pt: 12.0 }, h: .Fixed { pt: 12.0 }, style: sw_st })
-                        v.decorative()
-                        let hex_st = v.style(ui.Style { font: stroke_hex_font, color: .Some(t.text_primary) })
-                        zonda_ui.unbroken(mut v, "hex", hex, stroke_hex_font, hex_st)
-                    } else {
-                        let none_st = v.style(ui.Style { font: stroke_none_font, color: .Some(t.text_muted) })
-                        zonda_ui.unbroken(mut v, "none", desk.say("inspector-shape-stroke-none"), stroke_none_font, none_st)
-                    }
-                    if !is_line || shape.stroke is .None {
-                        inspector_small_btn(
-                            mut v,
-                            "inspector-shape-stroke-toggle",
-                            stroke_btn_label,
-                            editable,
-                            t,
-                            Msg.SetShapeStroke {
-                                composition_id: comp_id.clone(),
-                                page_id: page.id.clone(),
-                                layer_id: layer.id.clone(),
-                                stroke: next_stroke_toggle,
-                            },
-                        )
-                    }
-                }
-            }
-
-            let stroke_bound = resolve_shape_bound_variable(
-                proj,
-                comp_id,
-                page.id,
-                layer.id,
-                .ShapeStrokeColor,
-            )
-            if stroke_bound is .Some((var_id, resolved_col)) {
-                bound_variable_row(
-                    mut v,
-                    "inspector-shape-stroke-var-row",
-                    desk.say("inspector-shape-var-bound-label"),
-                    var_id,
-                    resolved_col,
-                    room,
-                    t,
-                )
-            }
-
-            if shape.stroke is .Some(st) {
-                let stroke_swatches_enabled = editable && stroke_bound is .None
-                let stroke_width = st.width
-                color_swatch_row(
-                    mut v,
-                    "inspector-shape-stroke-swatches",
-                    "inspector-shape-stroke-swatch",
-                    palette,
-                    stroke_swatches_enabled,
-                    t,
-                    { swatch_color =>
-                        Msg.SetShapeStroke {
-                            composition_id: comp_id.clone(),
-                            page_id: page.id.clone(),
-                            layer_id: layer.id.clone(),
-                            stroke: .Set {
-                                stroke: zonda.doc.ShapeStroke {
-                                    color: swatch_color,
-                                    width: stroke_width,
-                                },
-                            },
-                        }
-                    },
-                )
-
-                let dec_stroke = zonda.proto.ShapeStrokeUpdate.Set {
-                    stroke: zonda.doc.ShapeStroke {
-                        color: st.color,
-                        width: decrement_stroke_width_px(st.width),
-                    },
-                }
-                let inc_stroke = zonda.proto.ShapeStrokeUpdate.Set {
-                    stroke: zonda.doc.ShapeStroke {
-                        color: st.color,
-                        width: std.num.min(st.width + STEP_STROKE_WIDTH_PX, zonda.doc.MAX_SHAPE_STROKE_WIDTH),
-                    },
-                }
-                stepper_row(
-                    mut v,
-                    "inspector-shape-stroke-width",
-                    desk.say("inspector-shape-stroke-width-label"),
-                    format_stroke_width_px(st.width),
-                    editable,
-                    t,
-                    Msg.SetShapeStroke {
-                        composition_id: comp_id.clone(),
-                        page_id: page.id.clone(),
-                        layer_id: layer.id.clone(),
-                        stroke: dec_stroke,
-                    },
-                    Msg.SetShapeStroke {
-                        composition_id: comp_id.clone(),
-                        page_id: page.id.clone(),
-                        layer_id: layer.id.clone(),
-                        stroke: inc_stroke,
-                    },
-                )
-            }
-
-            // Corner radius stepper for Rect shapes.
-            if shape.geometry is .Rect { width, height, corner_radius } {
-                let max_radius = std.num.max(std.num.min(width, height) * 0.5f32, 0.0f32)
-                let dec_r = std.num.max(corner_radius - STEP_CORNER_RADIUS_PX, 0.0f32)
-                let inc_r = std.num.min(corner_radius + STEP_CORNER_RADIUS_PX, max_radius)
-                stepper_row(
-                    mut v,
-                    "inspector-shape-corner-radius",
-                    desk.say("inspector-shape-corner-radius-label"),
-                    "${format_rounded_i64(corner_radius)} px",
-                    editable,
-                    t,
-                    Msg.SetShapeCornerRadius {
-                        composition_id: comp_id.clone(),
-                        page_id: page.id.clone(),
-                        layer_id: layer.id.clone(),
-                        corner_radius: dec_r,
-                    },
-                    Msg.SetShapeCornerRadius {
-                        composition_id: comp_id.clone(),
-                        page_id: page.id.clone(),
-                        layer_id: layer.id.clone(),
-                        corner_radius: inc_r,
-                    },
-                )
-            }
+/// The heading of the fill or the stroke, with a button at its end.
+priv fn part_heading(mut v: ui.View<Msg>, key: str, label: str, button: Option<(str, str)>, change: Change, on: Picked, editable: bool, t: kit.Theme) {
+    v.row(key, ui.Box { w: .Fill, h: .Hug, align: .Center, justify: .SpaceBetween, gap: 8.0 }) { mut v =>
+        probe.name(mut v, key)
+        section_heading(mut v, "heading", label, t)
+        if button is .Some((button_key, says)) {
+            inspector_small_btn(mut v, button_key, says, editable, t, Msg.Keep { on: on.clone(), change: change.clone() })
+            if editable { zonda_ui.while_pointed(mut v, Msg.Point { on: on.clone(), change: change.clone() }, .Leave) }
         }
+    }
+}
+
+/// The color, and by whose name when the brand gives it.
+priv fn color_now(own: zonda.doc.ColorRgba, follows: Option<(str, Option<zonda.doc.ColorRgba>)>) -> (zonda.doc.ColorRgba, Option<str>) {
+    if follows is .Some((id, .Some(color))) { return (color, .Some(id.clone())) }
+    (own, .None)
+}
+
+priv fn fill(mut v: ui.View<Msg>, s: State, desk: zonda_ui.Desk, proj: zonda.doc.Project, at: LayerRef, shape: zonda.doc.ShapeLayer, on: Picked, editable: bool, room: f32) {
+    let t = desk.theme
+    let (kind, own) = match shape.fill {
+        .None => ("inspector-shape-fill-none", zonda.doc.ColorRgba.from_u8(0u8, 0u8, 0u8, 0u8))
+        .Solid(c) => ("inspector-shape-fill-solid", c)
+        .LinearGradient { stops, .. } => ("inspector-shape-fill-gradient", if stops.is_empty() { zonda.doc.ColorRgba.from_u8(0u8, 0u8, 0u8, 0u8) } else { stops[0].color })
+    }
+    v.col("fill", ui.Box { w: .Fill, h: .Hug, gap: 6.0 }) { mut v =>
+        let label = desk.say("inspector-shape-fill-label")
+        part_heading(mut v, "inspector-shape-fill-row", label, .Some(("inspector-shape-fill-cycle", desk.say(kind))), .Fill(next_shape_fill_cycle(shape.fill)), on, editable, t)
+        let bound = resolve_shape_bound_variable(proj, at.composition_id, at.page_id, at.layer_id, .ShapeFillColor)
+        let (now, follows) = color_now(own, bound)
+        if bound is .Some((id, color)) { bound_variable_row(mut v, "inspector-shape-fill-var-row", desk.say("inspector-shape-var-bound-label"), variable_name(id, desk), color, room, t) }
+        colors(mut v, desk, proj, "inspector-shape-fill-swatch", "", now, follows, .Fill, on, editable, room)
+        if shape.fill is .LinearGradient { angle_deg, stops } {
+            let angle = s.shown_value(.Angle, on, angle_deg)
+            number_row(mut v, NumberSpec {
+                key: "inspector-shape-gradient-angle", label: desk.say("inspector-shape-gradient-angle-label"), shown: "${format_rounded_i64(angle)}°", dial: .Angle, value: angle, low: 0.0, high: 359.0, step: 1.0
+                less: .Fill(.LinearGradient { angle_deg: rem_euclid_360(angle_deg - 45.0f32), stops: stops.clone() }), more: .Fill(.LinearGradient { angle_deg: rem_euclid_360(angle_deg + 45.0f32), stops: stops.clone() })
+            }, on, editable, room, t)
+        }
+    }
+}
+
+priv fn stroke(mut v: ui.View<Msg>, s: State, desk: zonda_ui.Desk, proj: zonda.doc.Project, at: LayerRef, shape: zonda.doc.ShapeLayer, on: Picked, is_line: bool, editable: bool, room: f32) {
+    let t = desk.theme
+    v.col("stroke", ui.Box { w: .Fill, h: .Hug, gap: 6.0 }) { mut v =>
+        let label = desk.say("inspector-shape-stroke-label")
+        let white = zonda.doc.ShapeStroke { color: zonda.doc.ColorRgba.from_u8(255u8, 255u8, 255u8, 255u8), width: 2.0f32 }
+        let change: Change = if shape.stroke is .Some(_) { .Stroke(.Clear) } else { .Stroke(.Set { stroke: white }) }
+        // A line without its stroke would be nothing at all.
+        let button: Option<(str, str)> = if is_line && shape.stroke is .Some(_) { .None } else { .Some(("inspector-shape-stroke-toggle", desk.say(if shape.stroke is .Some(_) { "inspector-shape-stroke-clear" } else { "inspector-shape-stroke-add" }))) }
+        part_heading(mut v, "inspector-shape-stroke-row", label, button, change, on, editable, t)
+        let bound = resolve_shape_bound_variable(proj, at.composition_id, at.page_id, at.layer_id, .ShapeStrokeColor)
+        if bound is .Some((id, color)) { bound_variable_row(mut v, "inspector-shape-stroke-var-row", desk.say("inspector-shape-var-bound-label"), variable_name(id, desk), color, room, t) }
+        let .Some(st) = shape.stroke else { return }
+        let (now, follows) = color_now(st.color, bound)
+        colors(mut v, desk, proj, "inspector-shape-stroke-swatch", "", now, follows, if is_line { .Line } else { .Stroke }, on, editable, room)
+        let width = s.shown_value(.StrokeWidth, on, st.width)
+        number_row(mut v, NumberSpec {
+            key: "inspector-shape-stroke-width", label: desk.say("inspector-shape-stroke-width-label"), shown: format_stroke_width_px(width), dial: .StrokeWidth, value: width, low: 0.5, high: std.num.max(40.0f32, st.width), step: 0.5
+            less: .Stroke(.Set { stroke: zonda.doc.ShapeStroke { color: st.color, width: decrement_stroke_width_px(st.width) } })
+            more: .Stroke(.Set { stroke: zonda.doc.ShapeStroke { color: st.color, width: std.num.min(st.width + STEP_STROKE_WIDTH_PX, zonda.doc.MAX_SHAPE_STROKE_WIDTH) } })
+        }, on, editable, room, t)
     }
 }

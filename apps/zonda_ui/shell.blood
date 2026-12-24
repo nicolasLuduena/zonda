@@ -50,7 +50,7 @@ pub enum Msg {
 priv struct Awaited { id: u64, from: PanelId, tag: str, edits: bool, is_copy_doc_save: bool = false }
 
 /// The panels with text fields in the left pane, and in the right one.
-priv const LEFT_FIELDS: [PanelId; 3] = [.Projects, .Layers, .Media]
+priv const LEFT_FIELDS: [PanelId; 4] = [.Projects, .Layers, .Media, .Brand]
 priv const RIGHT_FIELDS: [PanelId; 3] = [.Chat, .CopyDocs, .Transcript]
 
 /// An ask that needs the world outside, waiting for the next `pump`.
@@ -307,6 +307,9 @@ priv fn Shell.escape(mut s: Shell, mut cmds: ui.Cmds<Msg>) {
     if s.desk.typing {
         // Leaving a new name unsaid means keeping the old one.
         if s.panels.projects.rename_typing { s.say_to(.Projects(.CancelRename), mut cmds) }
+        // The same for words that are not kept yet.
+        if s.panels.inspector.is_writing() { s.say_to(.Inspector(.DropWords), mut cmds) }
+        if s.panels.brand.is_writing() { s.say_to(.Brand(.Drop), mut cmds) }
         s.desk.typing = false
         cmds.focus(ui.Id.none())
         return
@@ -326,6 +329,8 @@ priv fn Shell.end_drag(mut s: Shell, mut cmds: ui.Cmds<Msg>) -> bool {
     if s.desk.text.selection is .Some(sel) && sel.is_held { s.desk.text.selection = .None; return true }
     if s.panels.timeline.is_dragging() { s.say_to(.Timeline(.CancelDrag), mut cmds); return true }
     if s.panels.canvas.manipulation.is_dragging() { s.say_to(.Canvas(.CancelDrag), mut cmds); return true }
+    if s.panels.inspector.is_pulling() { s.say_to(.Inspector(.DropPull), mut cmds); return true }
+    if s.panels.brand.is_pulling() { s.say_to(.Brand(.Drop), mut cmds); return true }
     if s.panels.compare.drag_from is .Some(_) { s.panels.compare.drag_from = .None; return true }
     s.panels.mask.cancel_drag()
 }
@@ -427,6 +432,7 @@ fn Shell.on_splitter(mut s: Shell, handle: zonda.layout.SplitterHandle, event: k
 /// done too, a few rounds at most, so that two of them can't keep each other busy for ever.
 fn Shell.settle(mut s: Shell) {
     for _ in 0u64..8 {
+        s.mind_writing()
         let asks = s.out.take()
         if asks.is_empty() { break }
         for (from, ask) in move asks { s.do_ask(from, move ask) }
@@ -436,6 +442,14 @@ fn Shell.settle(mut s: Shell) {
     s.desk.playhead = s.panels.player.position()
     s.panels.timeline.video_gen_trigger_enabled = s.can_make_videos()
     s.keep_preview()
+}
+
+/// What was written in a box is kept when its layer or its tab is left, whoever left it.
+priv fn Shell.mind_writing(mut s: Shell) {
+    s.out.speak_for(.Inspector)
+    zonda_ui.panels.inspector.mind_words(mut s.panels.inspector, s.desk, mut s.out)
+    s.out.speak_for(.Brand)
+    zonda_ui.panels.brand.mind(mut s.panels.brand, s.desk, mut s.out)
 }
 
 /// As `ShellState::has_configured_video_gen_trigger`: a plugin of the user's own, a key for the built-in
@@ -607,12 +621,15 @@ priv fn Shell.pump_end(mut s: Shell, mut sh: ui.Window, changed: bool) -> bool n
     let compare_img_changed = s.panels.compare.sync_images(mut sh, s.desk)
     let chat_img_changed = s.panels.chat.pump_previews(mut sh, s.desk)
     let widths_changed = s.desk.text.fonts.learn { text, pt, face => sh.measure_text(text, pt, face, "") }
+    if fonts_changed || s.desk.font_families.is_empty() { s.desk.font_families = s.panels.media.fonts.families() }
+    let words_changed = s.panels.inspector.pen.learn(sh)
+    let brand_changed = s.panels.brand.tend(s.desk, mut sh)
     let editor_changed = s.panels.copy_docs.look_after_editor(s.desk, sh)
     let journal_changed = s.panels.copy_docs.flush_journal_if_dirty(s.desk, false)
     let now = std.sys.Clock.now()
     let _ = s.rest_previews(now, mut sh)
     s.retry_preview(now)
-    dialog_changed || widths_changed || editor_changed || img_changed || fonts_changed || compare_img_changed || chat_img_changed || journal_changed || dev_changed || changed
+    dialog_changed || widths_changed || words_changed || brand_changed || editor_changed || img_changed || fonts_changed || compare_img_changed || chat_img_changed || journal_changed || dev_changed || changed
 }
 
 /// Lets the player do its part of a refresh: `now_ns` is the time of it, `size` the window's in points.
@@ -915,6 +932,7 @@ priv fn panel_id_name(id: PanelId) -> str {
         .TimeTravel => "time_travel"
         .Providers => "providers"
         .Generate => "generate"
+        .Brand => "brand"
     }
 }
 
@@ -939,6 +957,7 @@ priv fn panel_msg_panel(p: PanelMsg) -> str {
         .TimeTravel(_) => "time_travel"
         .Providers(_) => "providers"
         .Generate(_) => "generate"
+        .Brand(_) => "brand"
     }
 }
 
