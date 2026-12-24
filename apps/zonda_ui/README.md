@@ -67,7 +67,7 @@ Good to know:
 - Also call `tell_typing` after every text field outside of the drawers and the palette: a plain Space plays a reel, `/` opens the command bar, and a plain B is a shortcut while the canvas compares a chat turn. `quiet_field` does this too. A field that goes away while it has the keyboard says nothing, so its panel must then ask `.Typing(false)` itself.
 - Whatever changes the project ends that comparison by itself. For a change that isn't sent yet, such as typing in a copy doc, ask `.UncoverCanvas(.Compare)`. The player tells it the time with `.PlayheadAt`.
 - There is one playhead, the player's, and `desk.playhead` is a copy of it. To move it, ask `.Seek`. While a reel plays, the window is not built anew: the player's `follow` changes the clock, the frame number and the playhead's lines in the frame that was built last. What else has to move with the playhead belongs there.
-- `v.on_click` and `v.describe` apply to the last widget declared, so call them first thing inside a container.
+- `v.on_click` and `v.describe` apply to the last widget declared, so call them first thing inside a container. `v.on_input` is different: it applies to the last box that was closed, and first thing inside a container it does nothing. Don't put it on what scrolls, for it makes the window draw anew at every turn of the wheel; `v.on_drag` with `.Start` tells of a press without that.
 - `View.text` breaks words over lines where there is little room. Use `line` (ends in "…") or `unbroken` for labels, and `pane_widths` for the room there is.
 - A new package dependency goes into `package.blood`, the one file that two panel tickets may both have to change.
 
