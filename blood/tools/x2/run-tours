@@ -30,6 +30,7 @@ HERE = pathlib.Path(__file__).resolve().parent
 sys.path.insert(0, str(HERE))
 
 from common import (
+    MOCK_ACP_LEFT_OUT,
     compare_pngs,
     ensure_blood_probe_bin,
     ensure_blood_ui_bin,
@@ -310,6 +311,7 @@ def run_one_side(
     scale: int,
     timeout_s: int,
     keep_going: bool,
+    own_daemon: bool = False,
 ) -> dict[str, Any]:
     """Execute one tour for one implementation side (rust or blood)."""
     t0 = time.monotonic()
@@ -338,7 +340,7 @@ def run_one_side(
         cmd.extend(["--at", str(tour["at"])])
     if tour.get("tree_at"):
         cmd.extend(["--tree-at", ",".join(tour["tree_at"])])
-    if side == "rust" and tour.get("realtime"):
+    if tour.get("realtime"):
         cmd.append("--realtime")
     if side == "blood" and keep_going:
         cmd.append("--keep-going")
@@ -351,7 +353,9 @@ def run_one_side(
     env["ZONDA_DAEMON_BIN"] = str(daemon_bin)
     env["ZONDA_DISABLE_AUTOUPDATE"] = "1"
     if mock_acp_bin is not None:
-        env["ZONDA_MOCK_ACP_BIN"] = str(mock_acp_bin)
+        # Blood's own daemon leaves four agent tools out, which the frozen agent insists on.
+        env["ZONDA_MOCK_ACP_BIN"] = str(MOCK_ACP_LEFT_OUT if own_daemon else mock_acp_bin)
+        env["X2_FROZEN_MOCK_ACP"] = str(mock_acp_bin)
         env["PATH"] = f"{mock_acp_bin.parent}:{env.get('PATH', '/usr/bin')}"
 
     rc = -1
@@ -444,6 +448,8 @@ def compare_sides(
 
     tree_diff_summary = ""
     tree_match = None
+    tree_compared = False
+    tree_kinds: dict[str, int] = {}
     rust_tree = pathlib.Path(rust_res["tree"])
     blood_tree = pathlib.Path(blood_res["tree"])
     if probe_bin and rust_tree.is_file() and blood_tree.is_file():
@@ -458,21 +464,31 @@ def compare_sides(
                 str(place_tol),
                 "--size",
                 str(size_tol),
+                "--opacity",
+                "0.02",
             ],
             check=False,
             capture_output=True,
             text=True,
             timeout=60,
         )
-        tree_match = proc.returncode == 0
         lines = (proc.stdout + "\n" + proc.stderr).strip().splitlines()
+        # 0: nothing differs, 1: something does, anything else: the trees were not compared at all.
+        tree_compared = proc.returncode in (0, 1)
+        tree_match = proc.returncode == 0 if tree_compared else None
+        for line in proc.stdout.splitlines():
+            kind = line.strip().split(":", 1)[0]
+            if line.startswith("  ") and kind.isalpha():
+                tree_kinds[kind] = tree_kinds.get(kind, 0) + 1
         tree_diff_summary = "\n".join(lines[:30])
         (pair_dir / "tree-diff.txt").write_text(proc.stdout + proc.stderr, encoding="utf-8")
 
     return {
         "side_by_side": str(sbs_path) if sbs_ok else None,
         "pixel_diff": px_diff,
+        "tree_compared": tree_compared,
         "tree_match": tree_match,
+        "tree_diff_kinds": tree_kinds,
         "tree_diff_preview": tree_diff_summary,
     }
 
@@ -489,8 +505,8 @@ def write_reports(out_root: pathlib.Path, summary: dict[str, Any]) -> tuple[path
         "",
         "## Matrix Results",
         "",
-        "| Tour | Locale | Size | Rust | Blood | Pixel Diff | Notes |",
-        "|---|---|---|---|---|---:|---|",
+        "| Tour | Locale | Size | Rust | Blood | Pixel Diff | Tree Differences | Notes |",
+        "|---|---|---|---|---|---:|---:|---|",
     ]
 
     for case in summary["cases"]:
@@ -501,6 +517,8 @@ def write_reports(out_root: pathlib.Path, summary: dict[str, Any]) -> tuple[path
         b_str = "—" if b is None else ("PASS" if b["passed"] else f"FAIL (rc={b['returncode']})")
         px = cmp_info.get("pixel_diff") or {}
         px_str = f"{px['diff_fraction']*100:.2f}%" if "diff_fraction" in px else "—"
+        kinds = cmp_info.get("tree_diff_kinds") or {}
+        tree_str = str(sum(kinds.values())) if cmp_info.get("tree_compared") else ("not compared" if cmp_info else "—")
         notes: list[str] = []
         for side_name, side_res in (("rust", r), ("blood", b)):
             if not side_res:
@@ -515,7 +533,7 @@ def write_reports(out_root: pathlib.Path, summary: dict[str, Any]) -> tuple[path
                 notes.append(f"{side_name}:png ({side_res.get('png', {}).get('reason', 'invalid')})")
         note_text = "; ".join(notes) if notes else "all checks passed"
         md_lines.append(
-            f"| `{case['tour_id']}` {case['tour_name']} | `{case['locale']}` | `{case['size']}` | {r_str} | {b_str} | {px_str} | {note_text} |"
+            f"| `{case['tour_id']}` {case['tour_name']} | `{case['locale']}` | `{case['size']}` | {r_str} | {b_str} | {px_str} | {tree_str} | {note_text} |"
         )
 
     md_lines.extend(["", "## Final Human Verification Checklist (10 Checks)", ""])
@@ -744,6 +762,7 @@ def main() -> int:
                         scale=args.scale,
                         timeout_s=args.timeout,
                         keep_going=args.keep_going,
+                        own_daemon=args.blood_daemon is not None,
                     )
                     status = "PASS" if b_res["passed"] else "FAIL"
                     print(f"  blood: {status} ({b_res['elapsed_s']}s)", flush=True)
@@ -759,6 +778,9 @@ def main() -> int:
                     )
 
                 case_passed = (r_res is None or r_res["passed"]) and (b_res is None or b_res["passed"])
+                if cmp_res is not None and not cmp_res["tree_compared"]:
+                    print(f"    trees NOT COMPARED: {cmp_res['tree_diff_preview']}", flush=True)
+                    case_passed = False
                 cases.append(
                     {
                         "tour_id": tour["id"],
