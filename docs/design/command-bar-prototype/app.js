@@ -84,7 +84,7 @@ function ask(q, a) {
   setTimeout(() => { m.busy = false; if (a) { m.before = clone(S.v.doc); m.a = a.a; m.steps = ['Read ' + out(S.v).name, 'Made the change']; commit(q, a.do); m.after = clone(S.v.doc); m.d = S.v.d; } else m.a = 'This prototype only plays the suggested requests. In Zonda, ' + agentName(S.agent) + ' would answer here.'; set({ focus: m }); }, 1300);
 }
 function reveal(ti, m) { shut(); set({ th: ti, tab: 'Chat', list: false, focus: m }); }
-function newChat() { shut(); if (thread().msgs.length) { S.threads.unshift({ name: 'New conversation', when: 'Today', msgs: [] }); S.th = 0; } set({ tab: 'Chat', list: false, focus: null }); setTimeout(() => $('#reply')?.focus()); }
+function newChat() { shut(); if (thread().msgs.length) { S.threads.unshift({ name: 'New conversation', when: 'Today', msgs: [] }); S.th = 0; } set({ tab: 'Chat', list: false, focus: null }); $('#reply')?.focus(); }
 const openBar = (scope = null) => { set({ open: true, scope, q: '', ix: 0, exp: false, menu: false, pv: null }); $('#cmd')?.focus(); };
 const shut = () => { set({ open: false, q: '', scope: null, pv: null, pvl: null }); $('#cmd')?.blur(); };
 
@@ -233,7 +233,7 @@ const Media = () => html`<div class="head">In this project<button class="btn" da
 const Left = () => html`<div class="tabs" role="tablist">${['Project', 'Media'].map(t => html`<button role="tab" aria-selected=${S.side === t} class=${cx('btn', S.side === t && 'on')} onClick=${() => set({ side: t })}>${t}</button>`)}</div>${S.side === 'Project' ? html`<${Outputs} /><${Layers} />` : html`<${Media} />`}`;
 // Skills. What the agent knows how to do; they live where you talk to it.
 const SKILLS = [['Hook Writer', 'Opening lines that stop the scroll', 1], ['Ad Variant Matrix', 'Several versions of one ad to test', 1], ['Visual Brand QA', 'Checks colors, type and spacing', 1], ['Repurposer', 'Turns a video into a reel, carousel and post', 1], ['Design Cheat Sheet', 'Layout rules the agent follows', 0]].map(([n, d, on]) => ({ n, d, on: !!on }));
-const useSkill = k => { k.on = true; shut(); set({ skill: k.n, skills: false, tab: 'Chat', list: false }); setTimeout(() => $('#reply')?.focus()); };
+const useSkill = k => { k.on = true; shut(); set({ skill: k.n, skills: false, tab: 'Chat', list: false }); $('#reply')?.focus(); };
 const Skills = () => html`<div class="skills" role="dialog" aria-label="Skills"><h4>What your agent knows how to do</h4>${SKILLS.map(k => html`<div class=${cx('sk', !k.on && 'off')}><button onClick=${() => useSkill(k)}><b>${k.n}</b><span class="dim">${k.d}</span></button><button class="switch" role="switch" aria-checked=${k.on} aria-label=${k.n} data-tip=${k.on ? 'The agent may use this by itself' : 'Only when you pick it'} onClick=${() => { k.on = !k.on; draw(); }} /></div>`)}<footer><span class="dim">Switches for</span>${['This project', 'All projects'].map(x => html`<button class=${cx('btn', S.scope2 === x && 'on')} onClick=${() => set({ scope2: x })}>${x}</button>`)}</footer></div>`;
 function Outputs() {
   const v = V();
