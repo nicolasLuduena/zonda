@@ -162,8 +162,8 @@ static bool signed_from_u128(unsigned __int128 mag, bool neg, int64_t *out) {
 
 // Exact match for `zonda_time::Ticks::from_time_base(pts, num, den)` (half rounds away from zero).
 static int ticks_from_time_base(int64_t pts, int64_t num, int64_t den, int64_t *out_ticks) {
-    if (den == 0) return MIX_ERR_TIME_ZERO_DENOM;
-    bool neg = ((pts < 0) != (num < 0)) != (den < 0);
+    if (num <= 0 || den <= 0) return MIX_ERR_TIME_ZERO_DENOM;
+    bool neg = pts < 0;
     unsigned __int128 divisor = (unsigned __int128)u64_abs_i64(den);
     unsigned __int128 units = (unsigned __int128)u64_abs_i64(pts) * (unsigned __int128)u64_abs_i64(num);
     unsigned __int128 whole = units / divisor;
