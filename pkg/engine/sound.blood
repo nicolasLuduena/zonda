@@ -80,94 +80,14 @@ pub fn e4_composition_has_clip_id(
     false
 }
 
-/// Validates audio clip source bounds using exact 128-bit rational arithmetic,
-/// matching `crates/zonda-engine/src/timeline.rs:839-904`.
-pub fn e4_validate_audio_clip_source_bounds(
-    clip_id: str,
-    media: Map<str, zonda.doc.SmartMedia>,
-    media_id: str,
-    duration: zonda.time.Ticks,
-    source_in: zonda.time.Ticks,
-    playback_rate: zonda.time.Rational,
-) fails { EngineError } {
-    if duration <= zonda.time.ZERO || source_in < zonda.time.ZERO {
-        fail .SourceBoundsOutOfRange {
-            clip_id: clip_id.clone(),
-            reason: "source_in must be >= 0 and duration must be > 0",
-        }
-    }
-    if !playback_rate.is_positive() {
-        fail .InvalidTimelineEdit {
-            reason: "clip playback_rate must be strictly positive",
-        }
-    }
-    let scaled_dur = try {
-        duration.checked_mul_rational(playback_rate)?
-    } catch {
-        te => fail .Doc(.Time(te)),
-    }
-    if scaled_dur <= zonda.time.ZERO {
-        fail .SourceBoundsOutOfRange {
-            clip_id: clip_id.clone(),
-            reason: "source span must be strictly positive",
-        }
-    }
-    let _ = try {
-        source_in.checked_add(scaled_dur)?
-    } catch {
-        te => fail .Doc(.Time(te)),
-    }
-
-    let .Some(asset) = media.get_view(media_id) else {
-        fail .Doc(.MissingReference {
-            kind: "smart_media",
-            id: media_id.clone(),
-        })
-    }
-    match asset.kind {
-        .Audio | .Video => {},
-        .Image | .Font => fail .InvalidTimelineEdit {
-            reason: "audio track clip must reference audio or video SmartMedia",
-        },
-    }
-    if asset.duration is .Some(media_duration) {
-        let den = playback_rate.den().to_u64()
-        let num = playback_rate.num().to_u64()
-        let s = std.u64.mul_wide(source_in.as_i64().to_u64(), den)
-        let d = std.u64.mul_wide(duration.as_i64().to_u64(), num)
-        let lo = s.lo.wrapping_add(d.lo)
-        let carry: u64 = if lo < s.lo { 1 } else { 0 }
-        let hi = try {
-            s.hi.checked_add(d.hi)?.checked_add(carry)?
-        } catch {
-            std.Overflow { .. } => fail .Doc(.Time(.Overflow)),
-        }
-        if hi >= 0x8000_0000_0000_0000u64 {
-            fail .Doc(.Time(.Overflow))
-        }
-        if media_duration < zonda.time.ZERO {
-            fail .SourceBoundsOutOfRange {
-                clip_id: clip_id.clone(),
-                reason: "source_out exceeds media_duration",
-            }
-        }
-        let rhs = std.u64.mul_wide(media_duration.as_i64().to_u64(), den)
-        if hi > rhs.hi || (hi == rhs.hi && lo > rhs.lo) {
-            fail .SourceBoundsOutOfRange {
-                clip_id: clip_id.clone(),
-                reason: "source_out exceeds media_duration",
-            }
-        }
-    }
-}
-
+// The bounds checks after these `Kept` ones name the clip in their error.
 pub fn e4_validate_audio_clip_dynamic(
     project: zonda.doc.Project,
     clip: zonda.doc.AudioClip,
     timeline_duration: zonda.time.Ticks,
 ) fails { EngineError } {
-    try { let _ = clip.validate(project.media, timeline_duration)? } catch { e => fail .Doc(e) }
-    e4_validate_audio_clip_source_bounds(
+    try { let _ = clip.validate(project.media, timeline_duration, .Kept)? } catch { e => fail .Doc(e) }
+    validate_audio_clip_source_bounds(
         clip.id,
         project.media,
         clip.media_id,
@@ -182,9 +102,9 @@ pub fn e4_validate_audio_track_dynamic(
     track: zonda.doc.AudioTrack,
     timeline_duration: zonda.time.Ticks,
 ) fails { EngineError } {
-    try { track.validate(project.media, timeline_duration)? } catch { e => fail .Doc(e) }
+    try { track.validate(project.media, timeline_duration, .Kept)? } catch { e => fail .Doc(e) }
     for clip in track.clips {
-        e4_validate_audio_clip_source_bounds(
+        validate_audio_clip_source_bounds(
             clip.id,
             project.media,
             clip.media_id,
@@ -345,7 +265,7 @@ pub fn apply_sound_command(
             if muted is .Some(m) {
                 new_track.muted = m
             }
-            try { new_track.validate(project.media, tl_duration)? } catch { e => fail .Doc(e) }
+            try { new_track.validate(project.media, tl_duration, .Kept)? } catch { e => fail .Doc(e) }
             tracks[track_index] = new_track.clone()
             project.audio_tracks.insert(composition_id.clone(), move tracks)
             (

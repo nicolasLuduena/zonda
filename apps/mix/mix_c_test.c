@@ -95,6 +95,11 @@ static int test_time_math(void) {
     CHECK(ticks_from_time_base(1000LL, 1LL, 1000LL, &ticks) == MIX_OK);
     CHECK(ticks == MIX_TICKS_PER_SECOND);
     CHECK(ticks_from_time_base(1LL, 1LL, 0LL, &ticks) == MIX_ERR_TIME_ZERO_DENOM);
+    CHECK(ticks_from_time_base(1LL, 0LL, 1LL, &ticks) == MIX_ERR_TIME_ZERO_DENOM);
+    CHECK(ticks_from_time_base(1LL, -1LL, 1LL, &ticks) == MIX_ERR_TIME_ZERO_DENOM);
+    CHECK(ticks_from_time_base(1LL, 1LL, -1LL, &ticks) == MIX_ERR_TIME_ZERO_DENOM);
+    CHECK(ticks_from_time_base(-1LL, 1LL, 2LL, &ticks) == MIX_OK);
+    CHECK(ticks == -MIX_TICKS_PER_SECOND / 2);
     CHECK(ticks_from_time_base(INT64_MAX, 1LL, 1LL, &ticks) == MIX_ERR_TIME_OVERFLOW);
     CHECK(ticks_to_time_base(MIX_TICKS_PER_SECOND, 1LL, 1000000LL, &ts) == MIX_OK);
     CHECK(ts == 1000000LL);
