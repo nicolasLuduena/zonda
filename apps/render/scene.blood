@@ -721,19 +721,33 @@ fn GpuState.upload_image_with_source(
         fail RenderError.InvalidBufferLength { expected, actual: rgba8_srgb.len() }
     }
 
-    let texture = Wgpu.texture(g.device, TextureDesc {
+    let texture = g.image_texture(width, height)
+    write_image_rows(queue, texture, width, 0u32, height, rgba8_srgb)
+    g.keep_image(media_id, move source, texture)
+}
+
+fn GpuState.image_texture(g: GpuState, width: u32, height: u32) -> u64 needs { Wgpu } {
+    Wgpu.texture(g.device, TextureDesc {
         usage: TEX_BINDING | TEX_COPY_DST,
         size: Extent3d { w: width, h: height },
         format: FORMAT_RGBA8_UNORM,
     })
+}
+
+/// Writes `rows` rows from row `y` on. `pixels` holds just those.
+priv fn write_image_rows(queue: u64, texture: u64, width: u32, y: u32, rows: u32, pixels: [u8]) needs { Wgpu } {
     Wgpu.write_texture(
         queue,
-        TextureCopy { texture },
-        rgba8_srgb,
-        rgba8_srgb.len(),
-        BufferDataLayout { offset: 0u64, bytes_per_row: width * 4u32, rows_per_image: height },
-        Extent3d { w: width, h: height },
+        TextureCopy { texture, y },
+        pixels,
+        pixels.len(),
+        BufferDataLayout { offset: 0u64, bytes_per_row: width * 4u32, rows_per_image: rows },
+        Extent3d { w: width, h: rows },
     )
+}
+
+/// From now on the picture of `media_id` is `texture`.
+fn GpuState.keep_image(mut g: GpuState, media_id: str, move source: Option<ImageSource>, texture: u64) needs { Wgpu, std.Unsafe } {
     let view = Wgpu.view(texture, 0u64)
     let entries: [BindGroupEntry; 2] = [
         BindGroupEntry { binding: 0u32, view },
@@ -746,6 +760,60 @@ fn GpuState.upload_image_with_source(
 
     if g.textures.remove(media_id) is .Some(old) { old.drop() }
     g.textures.insert(media_id.clone(), CachedTexture { source: move source, texture, view, bind_group })
+}
+
+/// An image file, read and decoded. That takes longer than a refresh, but no GPU: another thread can do it.
+pub struct LoadedImage {
+    media_id: str
+    /// Its place in the project.
+    file: str
+    source: ImageSource
+    pixels: RgbaImageBuffer
+}
+
+pub fn load_image(project_dir: str, media_id: str, asset_path: str) -> LoadedImage needs { std.sys.Fs } fails { RenderError } {
+    let file = resolve_project_asset_path(project_dir, asset_path)?
+    let path = std.path.join(project_dir, asset_path)
+    // Read before the pixels, so that a file replaced meanwhile is read again when it is drawn.
+    let stamp = FileStamp.read(path)
+    let bytes = read_image_file_bounded(file)?
+    let pixels = decode_image_bytes_bounded(bytes.view_of())?
+    LoadedImage { media_id: media_id.clone(), file: asset_path.clone(), source: ImageSource { path, stamp, reported: .None }, pixels }
+}
+
+/// A loaded image on its way to the GPU, some rows at a time.
+pub struct ImageUpload {
+    image: LoadedImage
+    texture: u64 = 0u64
+    row: u32 = 0u32
+}
+
+pub fn ImageUpload.drop(up: ImageUpload) needs { Wgpu } { if up.texture != 0u64 { Wgpu.drop_texture(up.texture) } }
+
+/// Whether the picture of that file is on the GPU, so that drawing it takes no time.
+pub fn SceneRenderer.has_image(r: SceneRenderer, project_dir: str, media_id: str, asset_path: str) -> bool {
+    r.has_gpu && r.gpu.textures.get_view(media_id) is .Some(t) && t.source is .Some(s) && s.path == std.path.join(project_dir, asset_path)
+}
+
+/// Uploads up to `most` bytes more, at least a row. True: that was all, and `has_image` says so.
+pub fn SceneRenderer.upload_image_part(mut r: SceneRenderer, queue: u64, mut up: ImageUpload, most: u64) -> bool needs { Wgpu, WgpuCallbacks, std.Unsafe } fails { RenderError } {
+    if !r.has_gpu { fail RenderError.DeviceNotInitialized }
+    let (w, h) = (up.image.pixels.width, up.image.pixels.height)
+    if up.texture == 0u64 {
+        r.gpu.check_alive(queue)?
+        let max_d = r.gpu.max_dim()
+        if w == 0u32 || h == 0u32 || w > max_d || h > max_d { fail RenderError.InvalidDimensions { width: w, height: h } }
+        up.texture = r.gpu.image_texture(w, h)
+    }
+    let stride = w.to_u64() * 4u64
+    let rows = std.num.min(std.num.max(most / stride, 1u64), (h - up.row).to_u64()).to_u32()
+    let from = up.row.to_u64() * stride
+    write_image_rows(queue, up.texture, w, up.row, rows, up.image.pixels.pixels[from..from + rows.to_u64() * stride])
+    up.row += rows
+    if up.row < h { return false }
+    r.gpu.keep_image(up.image.media_id, .Some(up.image.source.clone()), up.texture)
+    up.texture = 0u64
+    true
 }
 
 /// Uploads (or updates in-place) planar `R8Unorm` Y/U/V textures keyed by `media_id`.
