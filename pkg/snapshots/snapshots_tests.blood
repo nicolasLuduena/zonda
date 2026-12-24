@@ -1234,6 +1234,102 @@ test "m1_concurrent_first_snapshot_creation_succeeds_30_of_30" {
     }
 }
 
+/// The arguments this test program was started with, so that it can start itself again as a worker.
+priv fn own_args() -> Vec<str> needs { std.sys.Fs } fails { std.sys.IoError } {
+    let args = std.text.from_utf8_lossy(std.sys.Fs.read("/proc/self/cmdline")?).split("\0")
+    // The last argument ends in a NUL too, so the last piece is empty.
+    args.slice(1, args.len() - 1)
+}
+
+/// Stops process `pid`, once it has begun to wait for a lock, for longer than the 2 seconds it may wait.
+priv fn pause_at_lock(pid: u64, started: str) needs { std.sys.Clock, std.sys.Fs, std.sys.Process } fails { std.os.Errno, std.sys.IoError } {
+    for _ in 0..1000u64 {
+        if std.sys.Fs.exists(started)? { break }
+        std.sys.Clock.sleep(std.time.millis(10))
+    }
+    std.sys.Clock.sleep(std.time.millis(200))
+    std.sys.Process.kill(pid, SIGSTOP)?
+    std.sys.Clock.sleep(std.time.millis(2_100))
+    std.sys.Process.kill(pid, SIGCONT)?
+    std.sys.Clock.sleep(std.time.millis(200))
+}
+
+const SIGCONT: i32 = 18
+const SIGSTOP: i32 = 19
+
+// A process that gets no time to run has not waited for the lock. It used to give up as soon as it ran
+// again, with "database is locked", because its time to wait was counted from when it began.
+test "a_writer_and_a_reader_paused_while_they_wait_for_the_lock_still_get_it" {
+    provide { std.sys.Host } {
+        let limits = ParseLimits.default()
+        let none: Map<str, str> = Map.new()
+        let proj = make_basic_project_json("Paused", "2026-12-15T10:00:00Z", "Poster", 1)
+        if std.sys.Env.var_non_empty("ZONDA_SNAP_PAUSED_DIR") is .Some(dir) {
+            std.sys.Fs.write("${dir}/started", [])?
+            if std.sys.Env.var_non_empty("ZONDA_SNAP_PAUSED_READS") is .Some(_) {
+                assert list_snapshots_with_timeout(dir, 2_000)?.len() == 1
+            } else {
+                let opts = SnapshotOptions { limits, max_snapshots: 10, busy_timeout_ms: 2_000 }
+                let _ = create_snapshot_with_options(dir, proj, none, none, 1, "Worker", .Named, "2026-12-15T10:01:00Z", opts)?
+            }
+            return
+        }
+
+        let tmp = std.r#test.TempDir.with_prefix("zonda-snap-paused-")?
+        defer close_tmp(move tmp)
+        // An exclusive lock stops a program as it opens the file, a shared one a writer when it begins to write.
+        for (case, reads, begin) in [("writer", false, "BEGIN IMMEDIATE"), ("reader", true, "BEGIN IMMEDIATE"), ("late", false, "BEGIN; SELECT COUNT(*) FROM snapshots")] {
+            let dir = make_test_project_dir(tmp, case)?
+            let _ = create_snapshot(dir, proj, none, none, 0, "First", .Named, "2026-12-15T10:00:00Z", limits)?
+            let cmd = std.sys.command(std.sys.Fs.resolve("/proc/self/exe")?)
+            cmd.args = own_args()?
+            cmd.env = .Some(if reads { ["ZONDA_SNAP_PAUSED_DIR=${dir}", "ZONDA_SNAP_PAUSED_READS=1"] } else { ["ZONDA_SNAP_PAUSED_DIR=${dir}"] })
+            cmd.timeout_ns = 20_000_000_000
+            let ended = {
+                let holder = bsqlite.Database.open_writer("${dir}/.zonda/history.db", "")?
+                defer bsqlite.Database.close(move holder)
+                let _ = holder.exec(begin)?
+                let worker = std.sys.spawn_io(cmd, std.sys.SpawnOptions { stdin: .Null, stdout: .Null, stderr: .Null, own_group: false, reset_sigpipe: true })?
+                let paused: Option<()> = try pause_at_lock(worker.pid().to_u64(), "${dir}/started")
+                let freed = try holder.exec("ROLLBACK")
+                let ended = try worker.wait()
+                assert paused is .Some(_) && freed is .Ok(_)
+                ended?
+            }
+            assert ended is .Code { code: 0 }
+            // Written once: not lost, and not repeated by a second try.
+            assert list_snapshots(dir)?.len() == if reads { 1 } else { 2 }
+        }
+    }
+}
+
+// A lock that nobody gives up still ends in an error, after about the time asked for.
+test "a_lock_that_is_never_given_up_ends_in_locked_and_writes_nothing" {
+    provide { std.sys.Host } {
+        let limits = ParseLimits.default()
+        let none: Map<str, str> = Map.new()
+        let proj = make_basic_project_json("Held", "2026-12-15T10:00:00Z", "Poster", 1)
+        let tmp = std.r#test.TempDir.with_prefix("zonda-snap-held-")?
+        defer close_tmp(move tmp)
+        let dir = make_test_project_dir(tmp, "held")?
+        let _ = create_snapshot(dir, proj, none, none, 0, "First", .Named, "2026-12-15T10:00:00Z", limits)?
+        for begin in ["BEGIN IMMEDIATE", "BEGIN; SELECT COUNT(*) FROM snapshots"] {
+            let (res, took_ms) = {
+                let holder = bsqlite.Database.open_writer("${dir}/.zonda/history.db", "")?
+                defer bsqlite.Database.close(move holder)
+                let _ = holder.exec(begin)?
+                let began = std.perf.now_ns()
+                let opts = SnapshotOptions { limits, max_snapshots: 10, busy_timeout_ms: 300 }
+                let res = try create_snapshot_with_options(dir, proj, none, none, 1, "Blocked", .Named, "2026-12-15T10:01:00Z", opts)
+                (move res, (std.perf.now_ns() - began) / 1_000_000)
+            }
+            assert res is .Err(.SnapshotDb { code: SQLITE_BUSY, .. })
+            assert took_ms >= 250 && took_ms < 10_000
+            assert list_snapshots(dir)?.len() == 1
+        }
+    }
+}
+
 priv fn push_be32(mut out: Vec<u8>, v: u32) {
     out.push(((v >> 24) & 0xFFu32).to_u8())
     out.push(((v >> 16) & 0xFFu32).to_u8())

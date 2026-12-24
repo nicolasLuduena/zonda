@@ -114,26 +114,20 @@ priv fn pad6(n: i64) -> str {
     out
 }
 
-/// Computes a monotonic nanosecond deadline for `busy_timeout_ms` (0 when disabled).
-priv fn busy_deadline_ns(busy_timeout_ms: i64) -> u64 {
-    if busy_timeout_ms <= 0 { return 0 }
-    let now = std.perf.now_ns()
-    let add = busy_timeout_ms.to_u64() * 1_000_000u64
-    if add > std.u64.MAX - now { std.u64.MAX } else { now + add }
-}
+/// How much longer an operation may wait for the lock on `history.db`. Only naps count, as in SQLite's own
+/// busy handler, not the time the operation needs for its work or in which the machine did not run it.
+/// `bsqlite` counts by the clock, and does not wait at all while it opens the file: under load that is over
+/// after two or three tries. So what is tried again as a whole gets no busy timeout of its own.
+priv struct LockWait { left_ms: i64, backoff_ms: i64 = 2 }
 
-/// Sleeps with capped exponential backoff if `now < deadline` and returns `true` to retry,
-/// or `false` once the busy deadline has expired.
-priv fn sleep_before_busy_retry(deadline: u64, mut backoff_ms: i64) -> bool needs { std.sys.Clock } {
-    if deadline == 0 { return false }
-    let now = std.perf.now_ns()
-    if now >= deadline { return false }
-    let rem_ms = ((deadline - now) / 1_000_000u64).to_i64()
-    let nap_ms = if rem_ms < backoff_ms { rem_ms } else { backoff_ms }
-    if nap_ms > 0 {
-        std.time.sleep(std.time.millis(nap_ms))
-    }
-    if backoff_ms < 50 { backoff_ms = backoff_ms * 2 }
+/// Sleeps with capped exponential backoff and returns `true` to retry after `SQLITE_BUSY`, or `false` once
+/// the time to wait is used up.
+priv fn LockWait.again(mut w: LockWait) -> bool needs { std.sys.Clock } {
+    if w.left_ms <= 0 { return false }
+    let nap_ms = if w.left_ms < w.backoff_ms { w.left_ms } else { w.backoff_ms }
+    std.time.sleep(std.time.millis(nap_ms))
+    w.left_ms -= nap_ms
+    if w.backoff_ms < 50 { w.backoff_ms = w.backoff_ms * 2 }
     true
 }
 
@@ -432,21 +426,21 @@ priv fn try_open_readonly_once(
         e => fail map_db_error(e)
     }
     errdefer bsqlite.Database.close(move db)
+    validate_existing_schema(mut db)?
+    // What the caller reads next is not tried again.
     if busy_timeout_ms > 0 {
         bsqlite.Database.set_busy_timeout(mut db, std.time.millis(busy_timeout_ms))
     }
-    validate_existing_schema(mut db)?
     move db
 }
 
 /// Opens a read-only `bsqlite.Database` if `.zonda/history.db` exists, retrying the entire
-/// open + schema-validation sequence on `SQLITE_BUSY` until `busy_timeout_ms`.
+/// open + schema-validation sequence on `SQLITE_BUSY` for up to `busy_timeout_ms`.
 priv fn open_readonly_if_exists(
     canonical_project_dir: str,
     busy_timeout_ms: i64,
 ) -> Option<bsqlite.Database> needs { std.sys.Fs, std.sys.Clock } fails { SnapshotError } {
-    let deadline = busy_deadline_ns(busy_timeout_ms)
-    let backoff_ms: i64 = 2
+    let wait = LockWait { left_ms: busy_timeout_ms }
     loop {
         let .Some(db_path) = verified_db_path(canonical_project_dir, true)? else {
             return .None
@@ -455,7 +449,7 @@ priv fn open_readonly_if_exists(
         match move res {
             .Ok(db) => return .Some(move db),
             .Err(e) => {
-                if is_busy_error(e) && sleep_before_busy_retry(deadline, mut backoff_ms) {
+                if is_busy_error(e) && wait.again() {
                     continue
                 }
                 fail refine_notadb(db_path, move e)
@@ -466,10 +460,7 @@ priv fn open_readonly_if_exists(
 
 /// Attempts one `open_or_init` pass (open writer, set pragmas, `BEGIN IMMEDIATE`, create/upgrade
 /// schema, `COMMIT`) without retry. On any failure, closes the handle cleanly before returning.
-priv fn try_open_or_init_once(
-    db_path: str,
-    busy_timeout_ms: i64,
-) -> bsqlite.Database needs { std.sys.Fs } fails { SnapshotError } {
+priv fn try_open_or_init_once(db_path: str) -> bsqlite.Database needs { std.sys.Fs } fails { SnapshotError } {
     let db = try {
         bsqlite.Database.open_writer(db_path, "")?
     } catch {
@@ -478,9 +469,6 @@ priv fn try_open_or_init_once(
     errdefer {
         rollback_if_open(mut db)
         bsqlite.Database.close(move db)
-    }
-    if busy_timeout_ms > 0 {
-        bsqlite.Database.set_busy_timeout(mut db, std.time.millis(busy_timeout_ms))
     }
 
     // Exact pragmas mandated by snapshots.rs and bsqlite safety report.
@@ -528,25 +516,24 @@ priv fn try_open_or_init_once(
 
 /// Opens or initializes `<canonical_project_dir>/.zonda/history.db`, retrying the ENTIRE
 /// `open_or_init` sequence (including `bsqlite`'s O_EXCL genesis publication in `COMMIT`) on
-/// `SQLITE_BUSY` until `busy_timeout_ms` expires (M1), and triggering rollback-journal recovery
+/// `SQLITE_BUSY` for up to `busy_timeout_ms` (M1), and triggering rollback-journal recovery
 /// if a non-busy write/commit error leaves a journal behind (M2).
 priv fn open_or_init(
     canonical_project_dir: str,
     busy_timeout_ms: i64,
 ) -> (str, bsqlite.Database) needs { std.sys.Fs, std.sys.Clock } fails { SnapshotError } {
-    let deadline = busy_deadline_ns(busy_timeout_ms)
-    let backoff_ms: i64 = 2
+    let wait = LockWait { left_ms: busy_timeout_ms }
     loop {
         let .Some(db_path) = verified_db_path(canonical_project_dir, false)? else {
             fail SnapshotError.CorruptSnapshot {
                 reason: "unable to resolve history.db target path",
             }
         }
-        let res = try try_open_or_init_once(db_path, busy_timeout_ms)
+        let res = try try_open_or_init_once(db_path)
         match move res {
             .Ok(db) => return (db_path, move db),
             .Err(e) => {
-                if is_busy_error(e) && sleep_before_busy_retry(deadline, mut backoff_ms) {
+                if is_busy_error(e) && wait.again() {
                     continue
                 }
                 if !is_busy_error(e) {
@@ -953,8 +940,7 @@ pub fn create_snapshot_with_options(
 
     // Retry the full open_or_init + insert transaction on SQLITE_BUSY up to busy_timeout_ms (M1),
     // and trigger rollback-journal recovery after closing on any non-busy write failure (M2).
-    let deadline = busy_deadline_ns(options.busy_timeout_ms)
-    let backoff_ms: i64 = 2
+    let wait = LockWait { left_ms: options.busy_timeout_ms }
     let snapshot_id: str = ""
     loop {
         let (db_path, db) = open_or_init(canonical_project_dir, options.busy_timeout_ms)?
@@ -979,7 +965,7 @@ pub fn create_snapshot_with_options(
                 break
             },
             .Err(e) => {
-                if is_busy_error(e) && sleep_before_busy_retry(deadline, mut backoff_ms) {
+                if is_busy_error(e) && wait.again() {
                     continue
                 }
                 if !is_busy_error(e) {
@@ -1009,8 +995,7 @@ pub fn enforce_retention_cap(
     max_snapshots: u64,
     busy_timeout_ms: i64,
 ) needs { std.sys.Fs, std.sys.Clock } fails { SnapshotError } {
-    let deadline = busy_deadline_ns(busy_timeout_ms)
-    let backoff_ms: i64 = 2
+    let wait = LockWait { left_ms: busy_timeout_ms }
     loop {
         let (db_path, db) = open_or_init(canonical_project_dir, busy_timeout_ms)?
         let res = try {
@@ -1023,7 +1008,7 @@ pub fn enforce_retention_cap(
         match res {
             .Ok(_) => return,
             .Err(e) => {
-                if is_busy_error(e) && sleep_before_busy_retry(deadline, mut backoff_ms) {
+                if is_busy_error(e) && wait.again() {
                     continue
                 }
                 if !is_busy_error(e) {
