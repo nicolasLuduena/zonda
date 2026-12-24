@@ -152,7 +152,7 @@ slide-strip-card-tooltip = Select page { $index }: { $name } ({ $width } × { $h
 slide-strip-tx-add-page = Add page
 slide-strip-tx-reorder-page = Reorder page
 tx-dispatch-failed = Could not apply edit: { $reason }
-edit-refused-other-project = Not applied: “{ $project }” was no longer the open project. Neither project was changed. Open “{ $project }” and try again.
+edit-refused-other-project = Not applied: “{ $project }” was no longer the open project. Open “{ $project }” and try again.
 
 # 120Hz In-Process Video Playback, Transport & HUD Telemetry (U4c)
 pane-canvas-video-title = Video Viewport & Transport

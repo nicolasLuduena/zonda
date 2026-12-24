@@ -63,6 +63,8 @@ pub struct State {
     /// Messages that could not be sent, and why, until their chats are open again.
     pub unsent: Vec<(PendingChatPrompt, str)> = []
     pub messages_so_far: u64 = 0
+    /// The chats that this window made or was told to open. Another window's can have the id of a new one.
+    pub own_chats: Vec<str> = []
     pub pending_config: Option<PendingChatConfig> = .None
     pub mock_config_check_pending: bool = false
     /// Active `(thread_id, turn_id)` currently open in Before/After Compare mode (U10/U18).
@@ -443,7 +445,7 @@ priv fn thread_id_entropy(s: State, desk: zonda_ui.Desk) -> (u64, u64) {
         .Connected { pid, port } => (pid.to_u64(), port.to_u64()),
         _ => (0u64, 0u64),
     }
-    let entropy: u64 = 0xCBF2_9CE4_8422_2325u64
+    let entropy: u64 = mix_str_hash(0xCBF2_9CE4_8422_2325u64, desk.window_id)
     entropy = entropy ^ (daemon_port * 0x9E37_79B9_7F4A_7C15u64)
     entropy = entropy ^ (pane_revision(s.pane) * 0xBF58_476D_1CE4_E5B9u64)
     if desk.mirror is .Some(m) {
@@ -571,6 +573,7 @@ pub fn State.apply_launch(mut s: State, desk: zonda_ui.Desk) {
     }
     if desk.launch.chat_thread is .Some(tid) {
         s.pane.set_preferred_thread_id(.Some(tid.clone()))
+        s.own_chats.push(tid.clone())
     }
     if desk.launch.chat_prompt is .Some(prompt) {
         s.composer_input = prompt.clone()
@@ -788,15 +791,23 @@ priv fn show_sent(mut s: State, desk: zonda_ui.Desk, thread_id: str, turn_id: st
     let _ = s.pane.fill_optimistic_turn_attachments(turn_id, move records)
 }
 
+priv fn is_taken(reason: str) -> bool { reason.contains("409") || reason.contains("already exists") }
+
+/// Has the next new chat get another id, because `id` is another window's chat.
+priv fn State.give_up_id(mut s: State, id: Option<str>) {
+    if s.pane.active_thread() is .None && s.pane.preferred_thread_id() == id { s.pane.set_preferred_thread_id(.None) }
+}
+
 /// Puts a message that was not sent back into the composer. In another chat's composer it has no
-/// business, so then it waits for its own chat, if there is one.
+/// business, so then it waits for its own chat, or for the next new one if its own was not made.
 priv fn restore_failed_submit(mut s: State, desk: zonda_ui.Desk, mut out: zonda_ui.Out, move pending: PendingChatPrompt, reason: str) {
-    if !pending.tag.starts_with(TAG_PROMPT_START) && pending.thread_id != s.shown_chat() {
+    if pending.thread_id != s.shown_chat() {
         s.unsent.push((move pending, reason.clone()))
         return
     }
     request_chat_agent_check(mut s, desk, mut out, true)
-    s.pane.fail_running_turns(.Some(reason.clone()), true)
+    // While another message of this chat is on its way, the early turn is that one's.
+    if !s.is_sending() { s.pane.fail_running_turns(.Some(reason.clone()), true) }
     request_refresh(mut s, desk, mut out)
     if s.composer_input.is_empty() {
         s.composer_input = pending.prompt.clone()
@@ -1284,11 +1295,12 @@ priv fn handle_answer(
             .Ok(body) => {
                 let decoded = try decode_chat_thread_response(body)
                 if move decoded is .Ok(snap) {
+                    s.own_chats.push(snap.thread.id.clone())
                     s.pane.list_thread(snap.thread)
                 }
                 true
             }
-            .Err(reason) => reason.contains("409") || reason.contains("already exists"),
+            .Err(reason) => is_taken(reason) && s.own_chats.contains(pending.thread_id),
         }
         if ok_to_proceed {
             if pending.profile != s.pane.selected_profile() {
@@ -1304,6 +1316,7 @@ priv fn handle_answer(
             )
             out.call_project_edit(desk, config_tag_for(pending.profile), "/v1/chats/config", .Some(move body))
         } else if result is .Err(reason) {
+            if is_taken(reason) { s.give_up_id(.Some(pending.thread_id)) }
             s.pane.set_chat_error(.Some(desk.say_about("chat-action-failed", "reason", reason)))
         }
         return
@@ -1345,6 +1358,7 @@ priv fn handle_answer(
                 match move decoded {
                     .Ok(snap) => {
                         let tid = snap.thread.id.clone()
+                        s.own_chats.push(tid.clone())
                         s.pane.list_thread(snap.thread)
                         if pending.thread_id == s.shown_chat() { s.pane.apply_thread_snapshot(move snap.thread, snap.live_sequence, snap.continues_with) }
                         .Some(tid)
@@ -1353,9 +1367,10 @@ priv fn handle_answer(
                 }
             }
             .Err(reason) => {
-                if (reason.contains("409") || reason.contains("already exists")) && pending.thread_id is .Some(tid) {
+                if is_taken(reason) && pending.thread_id is .Some(tid) && s.own_chats.contains(tid) {
                     .Some(tid.clone())
                 } else {
+                    if is_taken(reason) { s.give_up_id(pending.thread_id); pending.thread_id = .None }
                     restore_failed_submit(mut s, desk, mut out, move pending, reason)
                     return
                 }
@@ -1440,14 +1455,17 @@ priv fn handle_answer(
                             .None => .None,
                         }
                         let switched = prev_tid != .Some(snap.thread.id.clone())
+                        if tag == TAG_START { s.own_chats.push(snap.thread.id.clone()) }
                         s.pane.list_thread(snap.thread)
                         s.pane.apply_thread_snapshot(move snap.thread, snap.live_sequence, snap.continues_with)
                         if switched {
                             s.turn_scroll_y = 0.0
                             s.scrolled_by_hand = false
                             for i in 0..s.unsent.len() {
-                                if s.unsent[i].0.thread_id != s.shown_chat() { continue }
+                                let had_no_chat = tag == TAG_START && s.unsent[i].0.tag.starts_with(TAG_PROMPT_START)
+                                if !had_no_chat && s.unsent[i].0.thread_id != s.shown_chat() { continue }
                                 let (failed, reason) = s.unsent.try_remove(i) ?? break
+                                failed.thread_id = s.shown_chat()
                                 restore_failed_submit(mut s, desk, mut out, move failed, reason)
                                 break
                             }

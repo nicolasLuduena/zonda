@@ -604,6 +604,61 @@ test "a message does not stay on its way when the daemon is gone, and the next o
     assert s.app.panels.chat.composer_input == "" && can_cancel(mut s)
 }
 
+test "a late failure of one message leaves the next one of its chat running" {
+    let (s, tag) = sending_stage()?
+    let out = zonda_ui.Out.new()
+    hear(mut s.app.panels.chat, .Disconnected, s.app.desk, mut out)
+    hear(mut s.app.panels.chat, .Connected, s.app.desk, mut out)
+    s.app.panels.chat.composer_input = "Second"
+    let _ = send(mut s)?
+    let _ = answered(mut s, tag, .Err("the daemon is gone"))
+    assert s.app.panels.chat.composer_input == "First"
+    assert s.app.panels.chat.pane.active_thread() is .Some(t) && t.turns[t.turns.len() - 1].prompt == "Second" && t.turns[t.turns.len() - 1].status == .Running
+}
+
+test "a message whose chat could not be made waits for the next new chat" {
+    let s = composer_stage(zonda_ui.LaunchConfig { chat_prompt: .Some("First") })?
+    let start = send(mut s)?
+    show_chat(mut s, "two")
+    s.app.panels.chat.composer_input = "Second"
+    let _ = send(mut s)?
+    let _ = answered(mut s, start, .Err("disk full"))
+    assert s.app.panels.chat.composer_input == "" && s.app.panels.chat.pane.chat_error_val is .None
+    assert pane_is_turn_running(s.app.panels.chat.pane)
+
+    let _ = answered(mut s, TAG_START, .Ok(chat_body(s.app.desk.project_dir() ?? "", unit_empty_thread("new"), .None)))
+    assert s.app.panels.chat.composer_input == "First" && s.app.panels.chat.pane.chat_error_val is .Some(_)
+    assert !can_cancel(mut s)
+}
+
+test "nothing is sent to a chat of another window that has the id of a new one" {
+    let taken = "zondad returned HTTP 409: chat thread already exists"
+    let s = composer_stage(zonda_ui.LaunchConfig { chat_prompt: .Some("First") })?
+    let out = zonda_ui.Out.new()
+    let cmds = ui.Cmds.new<zonda_ui.Msg>()
+    on(mut s.app.panels.chat, .NewThread, s.app.desk, mut out, mut cmds)
+    let id = s.app.panels.chat.pane.preferred_thread_id()
+    let start = send(mut s)?
+    assert !answered(mut s, start, .Err(taken.clone())).contains("/v1/chats/prompt")
+    assert s.app.panels.chat.composer_input == "First" && !can_cancel(mut s)
+    // The next try is for another chat.
+    let again = send(mut s)?
+    assert s.app.panels.chat.pane.preferred_thread_id() != id
+    assert answered(mut s, again, .Ok(chat_body(s.app.desk.project_dir() ?? "", unit_empty_thread("free"), .None))) == ["/v1/chats/prompt"]
+
+    on(mut s.app.panels.chat, .NewThread, s.app.desk, mut out, mut cmds)
+    send_chat_config_update(mut s.app.panels.chat, s.app.desk, mut out, .None, .None, .Some(.Ask))
+    assert answered(mut s, TAG_CONFIG_START, .Err(taken.clone())) == []
+
+    // This window's own start is no surprise.
+    on(mut s.app.panels.chat, .NewThread, s.app.desk, mut out, mut cmds)
+    let mine = s.app.panels.chat.pane.preferred_thread_id() ?? ""
+    s.app.panels.chat.composer_input = "Third"
+    let start = send(mut s)?
+    let _ = answered(mut s, TAG_START, .Ok(chat_body(s.app.desk.project_dir() ?? "", unit_empty_thread(mine), .None)))
+    assert answered(mut s, start, .Err(taken.clone())) == ["/v1/chats/prompt"]
+}
+
 test "failed_prompt_restores_text_only_when_composer_empty_and_restores_attachments" {
     let s = composer_stage(zonda_ui.LaunchConfig { chat_prompt: .Some("Draft prompt") })?
     s.app.panels.chat.pane.stage_local_files(["/tmp/ref.png"])
