@@ -22,6 +22,11 @@ pub struct State {
     pub clip_drag: Option<ClipDragPreview> = .None
     /// The playhead is being pulled along the ruler.
     pub scrubbing: bool = false
+    /// The part of the film that is seen: see `scale.blood`. No span: all of it.
+    pub zoom_from: i64 = 0
+    pub zoom_span: i64 = 0
+    /// Where the playhead was when the seen part was last made to fit it.
+    pub playhead_seen: Option<zonda.time.Ticks> = .None
     /// Something can generate a video. The shell says so, as `ShellState::has_configured_video_gen_trigger()`.
     pub video_gen_trigger_enabled: bool = false
     pub last_error: Option<str> = .None
@@ -297,7 +302,17 @@ pub enum Msg {
     Move(i64)
     RippleDelete
     OpenVideoGen
-    ClipDrag { track_id: str, clip_id: str, is_audio: bool, event: ui.DragEvent, rail_w: f32 }
+    ClipDrag { track_id: str, clip_id: str, is_audio: bool, event: ui.DragEvent, rail_w: f32, ends: [bool; 2] }
+    /// Closer above 1, further away below it, around `place` on the rail, else around the playhead.
+    Zoom { factor: f64, place: Option<f64> }
+    /// All of the film.
+    Fit
+    /// Moves along by so much of what is seen.
+    MovePart(f64)
+    /// Shows what lies around this part of the whole film.
+    ShowAround(f32)
+    /// Comes close to this stretch.
+    ShowRange { from: i64, to: i64 }
     /// Ends the drag of a clip without an edit, or that of the playhead where it is.
     CancelDrag
     /// Nothing is picked any more.
@@ -347,6 +362,15 @@ pub fn clip_edits(desk: zonda_ui.Desk, selected: Option<SelectedTimelineClip>) -
     compute_edit_availability(m.project, id, resolve_selected_clip(m.project, id, selected), desk.playhead)
 }
 
+/// How long the film is that the timeline shows.
+priv fn shown_duration(desk: zonda_ui.Desk) -> Option<zonda.time.Ticks> { if zonda_ui.panels.player.shown_film(desk) is .Some(f) { .Some(f.duration) } else { .None } }
+
+/// Shows the playhead where it is now: see `State.keep_in_view`.
+pub fn State.follow_playhead(mut s: State, desk: zonda_ui.Desk) -> bool {
+    let .Some(open) = zonda_ui.panels.player.timed_composition(desk) else { return false }
+    s.keep_in_view(desk.playhead, open.duration)
+}
+
 pub fn on(mut s: State, msg: Msg, desk: zonda_ui.Desk, mut out: zonda_ui.Out, mut _cmds: ui.Cmds<zonda_ui.Msg>) {
     match msg {
         .SelectClip { track_id, clip_id, is_audio } => if is_open_clip(desk, track_id, clip_id, is_audio) {
@@ -362,7 +386,7 @@ pub fn on(mut s: State, msg: Msg, desk: zonda_ui.Desk, mut out: zonda_ui.Out, mu
             if !s.scrubbing { return }
             if kind is .End | .Cancel { s.scrubbing = false }
             if !(kind is .Cancel) && desk.mirror is .Some(m) && desk.active_composition_id() is .Some(comp_id) && get_timed_timeline(m.project, comp_id) is .Some(timeline) {
-                out.ask(.Seek { ticks: normalized_to_ticks(fraction, timeline.duration).as_i64(), settled: kind is .End })
+                out.ask(.Seek { ticks: s.part(timeline.duration).moment(fraction).value, settled: kind is .End })
             }
         }
         .Split => trigger_timeline_split(mut s, desk, mut out)
@@ -371,14 +395,29 @@ pub fn on(mut s: State, msg: Msg, desk: zonda_ui.Desk, mut out: zonda_ui.Out, mu
         .Move(direction) => trigger_timeline_move(mut s, direction, desk, mut out)
         .RippleDelete => trigger_timeline_ripple_delete(mut s, desk, mut out)
         .OpenVideoGen => out.ask(.Show(.VideoGen))
-        .ClipDrag { track_id, clip_id, is_audio, event, rail_w } => {
-            handle_clip_drag(mut s, track_id, clip_id, is_audio, event, rail_w, desk, mut out)
+        .ClipDrag { track_id, clip_id, is_audio, event, rail_w, ends } => {
+            handle_clip_drag(mut s, track_id, clip_id, is_audio, event, rail_w, ends, desk, mut out)
         }
         .CancelDrag => {
             s.clip_drag = .None
             if s.scrubbing { s.scrubbing = false; out.ask(.Seek { ticks: desk.playhead.as_i64(), settled: true }) }
         }
         .LetGo => out.ask(.LetGo)
+        .Zoom { factor, place } => if shown_duration(desk) is .Some(all) {
+            let p = s.part(all)
+            let head = p.place(desk.playhead.value)
+            s.zoom_by(factor, place ?? (if head >= 0.0 && head <= 1.0 { head } else { 0.5 }), all)
+        }
+        .Fit => { s.zoom_from = 0; s.zoom_span = 0 }
+        .MovePart(by) => if shown_duration(desk) is .Some(all) { s.move_part(by, all) }
+        .ShowAround(place) => if shown_duration(desk) is .Some(all) {
+            let p = s.part(all)
+            s.show_part(normalized_to_ticks(place, all).value - p.span / 2, p.span, all)
+        }
+        .ShowRange { from, to } => if shown_duration(desk) is .Some(all) {
+            let room = std.num.max((to - from) / 10, 1)
+            s.show_part(from - room, to - from + 2 * room, all)
+        }
         .Nothing => {}
     }
 }
@@ -386,6 +425,8 @@ pub fn on(mut s: State, msg: Msg, desk: zonda_ui.Desk, mut out: zonda_ui.Out, mu
 pub fn hear(mut s: State, event: zonda_ui.Event, desk: zonda_ui.Desk, mut _out: zonda_ui.Out) {
     match event {
         .ProjectChanged => {
+            s.zoom_from = 0
+            s.zoom_span = 0
             s.selected_clip = .None
             s.pending_select_clip = .None
             s.clip_drag = .None
@@ -396,6 +437,8 @@ pub fn hear(mut s: State, event: zonda_ui.Event, desk: zonda_ui.Desk, mut _out: 
         .SelectionChanged => {
             let next_comp = desk.active_composition_id()
             if s.active_composition_id != next_comp {
+                s.zoom_from = 0
+                s.zoom_span = 0
                 s.selected_clip = .None
                 s.pending_select_clip = .None
                 s.clip_drag = .None
@@ -569,6 +612,7 @@ priv fn handle_clip_drag(
     is_audio: bool,
     event: ui.DragEvent,
     rail_w: f32,
+    ends: [bool; 2],
     desk: zonda_ui.Desk,
     mut out: zonda_ui.Out,
 ) {
@@ -586,6 +630,8 @@ priv fn handle_clip_drag(
             }
             let local_x = event.start_x - event.rect.x
             let kind = classify_clip_drag_kind(local_x, event.rect.w)
+            // An end that is out of sight can't be pulled.
+            if kind is .TrimIn && !ends[0] || kind is .TrimOut && !ends[1] { kind = .Move }
             s.clip_drag = start_clip_drag(m.project, comp_id, track_id, clip_id, kind, rail_w)
         }
         .Move => {

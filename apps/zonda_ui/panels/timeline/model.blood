@@ -12,7 +12,7 @@ namespace zonda_ui.panels.timeline
 pub const DEFAULT_EDIT_STEP_FRAMES: i64 = 3i64
 
 /// Pointer proximity (in logical points) to a clip's left/right edge to engage trim-in/trim-out.
-pub const CLIP_EDGE_GRIP_PT: f32 = 6.0
+pub const CLIP_EDGE_GRIP_PT: f32 = 8.0
 /// Minimum clip width (in logical points) before edge-trim handles become active.
 pub const CLIP_MIN_EDGE_WIDTH_PT: f32 = 20.0
 /// Pointer drag movement threshold (in logical points) before a press becomes a move/trim drag.
@@ -151,6 +151,8 @@ pub struct ClipDragPreview {
     pub preview_duration: zonda.time.Ticks
     pub rail_w: f32
     pub moved: bool = false
+    /// What holds the moving end: the playhead, or an end of another clip.
+    pub caught: Option<i64> = .None
 }
 
 /// Resolves the `Timeline` for `composition_id` if it is a timed Composition.
@@ -1040,6 +1042,40 @@ priv fn clip_neighbor_bounds(
     (prev_end, next_start)
 }
 
+/// Where every other clip of the composition starts and ends, whatever its lane.
+priv fn other_edges(project: zonda.doc.Project, timeline: zonda.doc.Timeline, composition_id: str, clip_id: str) -> Vec<i64> {
+    let out: Vec<i64> = []
+    for track in timeline.tracks {
+        for c in track.clips { if c.id != clip_id { out.push(c.timeline_in.value); out.push(c.timeline_in.value.saturating_add(c.duration.value)) } }
+    }
+    for track in project.audio_tracks_for(composition_id) {
+        for c in track.clips { if c.id != clip_id { out.push(c.timeline_in.value); out.push(c.timeline_in.value.saturating_add(c.duration.value)) } }
+    }
+    out
+}
+
+/// Moves `at`, a place within `[min_t, max_t]` near `raw`, to where one of `edges` or the playhead is close
+/// by: for the end that moves itself, and for the clip's other end, `also` ticks further on, if it has one.
+/// Returns the place, and what caught it.
+priv fn catch_edges(at: i64, raw: i64, min_t: i64, max_t: i64, also: Option<i64>, playhead: i64, edges: Vec<i64>, snap_ticks: i64) -> (i64, Option<i64>) {
+    let best = at
+    let caught: Option<i64> = .None
+    let least = snap_ticks + 1
+    for i in 0..edges.len() + 1 {
+        let edge = if i == 0 { playhead } else { edges[i - 1] }
+        for end in [0i64, 1] {
+            if end == 1 && also is .None { continue }
+            let to = edge - (if end == 1 { also ?? 0 } else { 0 })
+            let far = (to - raw).abs()
+            if to < min_t || to > max_t || far >= least { continue }
+            least = far
+            best = to
+            caught = .Some(edge)
+        }
+    }
+    (best, caught)
+}
+
 /// Snaps `raw` ticks to the nearest frame boundary, playhead, or clamp boundary within `snap_ticks`.
 priv fn snap_drag_ticks(
     raw: i64,
@@ -1095,7 +1131,9 @@ pub fn update_clip_drag(
     let orig_end = orig_start.saturating_add(orig_dur)
     let (prev_end, next_start) = clip_neighbor_bounds(track, drag.clip_id, orig_start, orig_end, dur)
 
+    let edges = other_edges(project, timeline, composition_id, drag.clip_id)
     drag.moved = true
+    drag.caught = .None
     match drag.kind {
         .Move => {
             let max_start = std.num.max(prev_end, next_start - orig_dur)
@@ -1108,9 +1146,11 @@ pub fn update_clip_drag(
                 frame_ticks,
                 snap_ticks,
             )
-            let cand = zonda.time.Ticks.new(snapped)
+            let (at, caught) = catch_edges(snapped, orig_start.saturating_add(delta_ticks), prev_end, max_start, .Some(orig_dur), playhead.as_i64(), edges, snap_ticks)
+            let cand = zonda.time.Ticks.new(at)
             if cand.as_i64() == orig_start
                 || build_move_clip_transaction(project, composition_id, drag.track_id, drag.clip_id, .None, cand, "preview") is .Some(_) {
+                drag.caught = caught
                 drag.preview_timeline_in = cand
                 drag.preview_duration = drag.orig_duration
             }
@@ -1126,13 +1166,15 @@ pub fn update_clip_drag(
                 frame_ticks,
                 snap_ticks,
             )
-            let cand_in = zonda.time.Ticks.new(snapped)
+            let (at, caught) = catch_edges(snapped, orig_start.saturating_add(delta_ticks), prev_end, max_in, .None, playhead.as_i64(), edges, snap_ticks)
+            let cand_in = zonda.time.Ticks.new(at)
             if cand_in.as_i64() == orig_start {
                 drag.preview_timeline_in = drag.orig_timeline_in
                 drag.preview_duration = drag.orig_duration
             } else if build_trim_clip_in_transaction(project, composition_id, drag.track_id, drag.clip_id, cand_in, "preview") is .Some(_) {
+                drag.caught = caught
                 drag.preview_timeline_in = cand_in
-                drag.preview_duration = zonda.time.Ticks.new(orig_end - snapped)
+                drag.preview_duration = zonda.time.Ticks.new(orig_end - at)
             }
         }
         .TrimOut => {
@@ -1146,11 +1188,13 @@ pub fn update_clip_drag(
                 frame_ticks,
                 snap_ticks,
             )
-            let cand_dur = zonda.time.Ticks.new(snapped_end - orig_start)
+            let (at, caught) = catch_edges(snapped_end, orig_end.saturating_add(delta_ticks), min_end, next_start, .None, playhead.as_i64(), edges, snap_ticks)
+            let cand_dur = zonda.time.Ticks.new(at - orig_start)
             if cand_dur.as_i64() == orig_dur {
                 drag.preview_timeline_in = drag.orig_timeline_in
                 drag.preview_duration = drag.orig_duration
             } else if build_trim_clip_out_transaction(project, composition_id, drag.track_id, drag.clip_id, cand_dur, "preview") is .Some(_) {
+                drag.caught = caught
                 drag.preview_timeline_in = drag.orig_timeline_in
                 drag.preview_duration = cand_dur
             }

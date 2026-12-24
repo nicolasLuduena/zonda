@@ -1034,3 +1034,64 @@ palette-clip-later = Move later
 palette-clip-remove = Remove and close the gap
 cmd-look-light = Switch to the light look
 cmd-look-dark = Switch to the dark look
+
+# R5: the player, the timeline, the transcript, the mask and export
+r5-player-play = Play
+r5-player-play-tip = Play (Space)
+r5-player-pause = Pause
+r5-player-pause-tip = Pause (Space)
+r5-player-start = Go to the start
+r5-player-start-tip = Go to the start (Home)
+r5-player-back = One frame back
+r5-player-back-tip = One frame back (←)
+r5-player-forward = One frame forward
+r5-player-forward-tip = One frame forward (→)
+r5-player-loop = Repeat
+r5-player-loop-tip = Start again at the end (L)
+r5-player-mute = Sound off
+r5-player-mute-tip = Turn the sound off (M)
+r5-player-unmute = Sound on
+r5-player-unmute-tip = Turn the sound on (M)
+r5-player-volume = Volume
+r5-player-volume-tip = Volume: { $percent }%
+r5-player-now = Where you are
+r5-player-whole = Whole length
+r5-pane = Player and timeline
+r5-timeline-hint = Press a clip to split, trim or move it
+r5-timeline-empty = Clips that you add show here
+r5-timeline-ruler = Place in the film
+r5-timeline-ruler-tip = Press or drag to go there. Turn the wheel to zoom.
+r5-zoom-out = Zoom out
+r5-zoom-out-tip = See more of the film (-)
+r5-zoom-fit = Fit
+r5-zoom-fit-tip = See the whole film (0)
+r5-zoom-in = Zoom in
+r5-zoom-in-tip = See it closer (+)
+r5-overview = What part you see
+r5-overview-tip = Drag to see another part (Page Up, Page Down)
+r5-clip-split = Split
+r5-clip-split-tip = Make two clips here, at the playhead (S)
+r5-clip-trim-start = Trim start
+r5-clip-trim-start-tip = Take off what comes before the playhead, or a little when it is elsewhere ([)
+r5-clip-trim-end = Trim end
+r5-clip-trim-end-tip = Take off what comes after the playhead, or a little when it is elsewhere (])
+r5-clip-earlier = Earlier
+r5-clip-earlier-tip = Move it a little earlier (,)
+r5-clip-later = Later
+r5-clip-later-tip = Move it a little later (.)
+r5-clip-remove = Remove
+r5-clip-remove-tip = Remove it and close the gap (Delete)
+r5-clip-sound-note = Sound can’t be cut here yet
+r5-clip-tip = { $name }. Starts at { $start }, { $duration } long. Drag it to move it, or its ends to trim it.
+r5-drag-start = Starts at { $at }, { $long } long
+r5-drag-end = Ends at { $at }, { $long } long
+r5-drag-move = Starts at { $at }
+r5-crowd-captions = { $count ->
+    [one] 1 caption
+   *[other] { $count } captions
+}
+r5-crowd-clips = { $count ->
+    [one] 1 clip
+   *[other] { $count } clips
+}
+r5-crowd-tip = Press to come closer

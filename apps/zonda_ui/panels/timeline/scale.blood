@@ -1,0 +1,117 @@
+/// Which part of the film the timeline shows, how that is zoomed and moved, and the marks on the ruler.
+namespace zonda_ui.panels.timeline
+
+/// The part that is seen: `span` ticks from `from` on. Always within the film.
+@derive(Copy, Eq, Show)
+pub struct Part { from: i64, span: i64 }
+
+/// So little of the film can fill the timeline: twelve frames of 30 a second.
+priv const LEAST_SPAN: i64 = 282_240_000
+/// One press of + or -, or one turn of a wheel.
+pub const ZOOM_STEP: f64 = 1.5
+
+/// The whole film, or what `s` was zoomed to, as far as a film this long has it.
+pub fn State.part(s: State, duration: zonda.time.Ticks) -> Part {
+    let whole = std.num.max(duration.value, 1)
+    if s.zoom_span <= 0 || s.zoom_span >= whole { return Part { from: 0, span: whole } }
+    Part { from: std.num.clamp(s.zoom_from, 0, whole - s.zoom_span), span: s.zoom_span }
+}
+
+pub fn Part.is_whole(p: Part, duration: zonda.time.Ticks) -> bool { p.span >= duration.value }
+
+/// Where `at` lies in this part, from 0 to 1. Before it and behind it that is less, and more.
+pub fn Part.place(p: Part, at: i64) -> f64 { (at.to_f64() - p.from.to_f64()) / p.span.to_f64() }
+
+/// The moment at that place, which counts within the part only.
+pub fn Part.moment(p: Part, place: f32) -> zonda.time.Ticks {
+    zonda.time.Ticks.new(p.from + normalized_to_ticks(place, zonda.time.Ticks.new(p.span)).value)
+}
+
+/// How wide the whole film would be where this part is `rail_w` wide.
+pub fn Part.whole_w(p: Part, duration: zonda.time.Ticks, rail_w: f32) -> f32 { (rail_w.to_f64() * (duration.value.to_f64() / p.span.to_f64())).to_f32() }
+
+/// Shows this part from now on.
+pub fn State.show_part(mut s: State, from: i64, span: i64, duration: zonda.time.Ticks) {
+    let whole = std.num.max(duration.value, 1)
+    let wide = std.num.clamp(span, std.num.min(LEAST_SPAN, whole), whole)
+    if wide >= whole { s.zoom_from = 0; s.zoom_span = 0; return }
+    s.zoom_span = wide
+    s.zoom_from = std.num.clamp(from, 0, whole - wide)
+}
+
+/// Zooms in, or out below 1, and leaves the moment at `place` where it is.
+pub fn State.zoom_by(mut s: State, factor: f64, place: f64, duration: zonda.time.Ticks) {
+    if !std.f64.is_finite(factor) || factor <= 0.0 || !std.f64.is_finite(place) { return }
+    let p = s.part(duration)
+    let still = std.f64.clamp(place, 0.0, 1.0)
+    let span = std.f64.clamp(p.span.to_f64() / factor, 1.0, std.num.max(duration.value, 1).to_f64())
+    let wide = std.num.max(span.round().to_i64(), std.num.min(LEAST_SPAN, std.num.max(duration.value, 1)))
+    let from = p.from.to_f64() + still * (p.span.to_f64() - wide.to_f64())
+    s.show_part(from.round().to_i64(), wide, duration)
+}
+
+/// Moves along by so much of what is seen.
+pub fn State.move_part(mut s: State, by: f64, duration: zonda.time.Ticks) {
+    if !std.f64.is_finite(by) { return }
+    let p = s.part(duration)
+    if p.is_whole(duration) { return }
+    s.show_part(p.from + (std.f64.clamp(by, -1.0e6, 1.0e6) * p.span.to_f64()).round().to_i64(), p.span, duration)
+}
+
+/// Turns the page when the playhead went to a place that is not seen. Where a person moved to while it
+/// stands still is left alone. Says whether it did.
+pub fn State.keep_in_view(mut s: State, at: zonda.time.Ticks, duration: zonda.time.Ticks) -> bool {
+    if s.playhead_seen == .Some(at) { return false }
+    s.playhead_seen = .Some(at)
+    let p = s.part(duration)
+    if p.is_whole(duration) || s.is_dragging() || at.value >= p.from && at.value <= p.from + p.span { return false }
+    // A little of what came before stays in sight.
+    s.show_part(at.value - p.span / 20, p.span, duration)
+    true
+}
+
+// ---- The ruler
+
+/// A mark on the ruler. Those with a label stand a whole step apart.
+@derive(Eq, Show)
+pub struct Mark { place: f32, label: str }
+
+/// Steps in milliseconds, and in how many parts the marks without a label divide each.
+priv const STEPS: [(i64, i64); 17] = [
+    (100i64, 2i64), (200, 2), (500, 5), (1_000, 5), (2_000, 4), (5_000, 5), (10_000, 5), (15_000, 3), (30_000, 3), (60_000, 4)
+    (120_000, 4), (300_000, 5), (600_000, 5), (900_000, 3), (1_800_000, 3), (3_600_000, 4), (7_200_000, 4)
+]
+priv const TICKS_PER_MS: i64 = 705_600
+/// The least distance between two labels.
+priv const LABEL_GAP: f64 = 72.0
+/// Whatever the film, no more marks than this.
+priv const MOST_MARKS: i64 = 400
+
+/// The marks for a ruler `rail_w` wide.
+pub fn ruler_marks(p: Part, duration: zonda.time.Ticks, rail_w: f32) -> Vec<Mark> {
+    let out: Vec<Mark> = []
+    if !(rail_w > 0.0) { return out }
+    let per_pt = p.span.to_f64() / rail_w.to_f64()
+    let (step, parts) = STEPS[STEPS.len() - 1]
+    for one in STEPS { if (one.0 * TICKS_PER_MS).to_f64() / per_pt >= LABEL_GAP { step = one.0; parts = one.1; break } }
+    // A film of days has its own steps.
+    while (step * TICKS_PER_MS).to_f64() / per_pt < LABEL_GAP && step < 1_000_000_000 { step *= 2 }
+    let small = step * TICKS_PER_MS / parts
+    let end = std.num.min(p.from + p.span, duration.value)
+    for i in 0..MOST_MARKS {
+        let n = (p.from + small - 1) / small + i
+        let at = n * small
+        if at > end { break }
+        out.push(Mark { place: p.place(at).to_f32(), label: if n % parts == 0 { mark_label(n / parts * step, step) } else { "" } })
+    }
+    out
+}
+
+/// `0:05`, `1:02:30`, or `0:00.5` where the steps are parts of a second.
+priv fn mark_label(ms: i64, step: i64) -> str {
+    let s = ms / 1000
+    let rest = if step < 1000 { ".${ms % 1000 / 100}" } else { "" }
+    if s >= 3600 { "${s / 3600}:${two(s / 60 % 60)}:${two(s % 60)}$rest" } else { "${s / 60}:${two(s % 60)}$rest" }
+}
+
+priv fn two(n: i64) -> str { if n < 10 { "0$n" } else { "$n" } }

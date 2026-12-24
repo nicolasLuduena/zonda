@@ -1034,3 +1034,64 @@ palette-clip-later = Mover después
 palette-clip-remove = Quitar y cerrar el hueco
 cmd-look-light = Cambiar al aspecto claro
 cmd-look-dark = Cambiar al aspecto oscuro
+
+# R5: el reproductor, la línea de tiempo, la transcripción, la máscara y la exportación
+r5-player-play = Reproducir
+r5-player-play-tip = Reproducir (Espacio)
+r5-player-pause = Pausar
+r5-player-pause-tip = Pausar (Espacio)
+r5-player-start = Ir al inicio
+r5-player-start-tip = Ir al inicio (Inicio)
+r5-player-back = Un fotograma atrás
+r5-player-back-tip = Un fotograma atrás (←)
+r5-player-forward = Un fotograma adelante
+r5-player-forward-tip = Un fotograma adelante (→)
+r5-player-loop = Repetir
+r5-player-loop-tip = Volver a empezar al final (L)
+r5-player-mute = Quitar el sonido
+r5-player-mute-tip = Quitar el sonido (M)
+r5-player-unmute = Activar el sonido
+r5-player-unmute-tip = Activar el sonido (M)
+r5-player-volume = Volumen
+r5-player-volume-tip = Volumen: { $percent } %
+r5-player-now = Dónde estás
+r5-player-whole = Duración total
+r5-pane = Reproductor y línea de tiempo
+r5-timeline-hint = Pulsa un clip para dividirlo, recortarlo o moverlo
+r5-timeline-empty = Los clips que añadas aparecen aquí
+r5-timeline-ruler = Lugar en el vídeo
+r5-timeline-ruler-tip = Pulsa o arrastra para ir ahí. Gira la rueda para ampliar.
+r5-zoom-out = Alejar
+r5-zoom-out-tip = Ver más del vídeo (-)
+r5-zoom-fit = Todo
+r5-zoom-fit-tip = Ver el vídeo entero (0)
+r5-zoom-in = Acercar
+r5-zoom-in-tip = Verlo de más cerca (+)
+r5-overview = Qué parte ves
+r5-overview-tip = Arrastra para ver otra parte (Re Pág, Av Pág)
+r5-clip-split = Dividir
+r5-clip-split-tip = Hacer dos clips aquí, en el cabezal (S)
+r5-clip-trim-start = Recortar inicio
+r5-clip-trim-start-tip = Quitar lo que hay antes del cabezal, o un poco si está en otro lugar ([)
+r5-clip-trim-end = Recortar final
+r5-clip-trim-end-tip = Quitar lo que hay después del cabezal, o un poco si está en otro lugar (])
+r5-clip-earlier = Antes
+r5-clip-earlier-tip = Moverlo un poco antes (,)
+r5-clip-later = Después
+r5-clip-later-tip = Moverlo un poco después (.)
+r5-clip-remove = Quitar
+r5-clip-remove-tip = Quitarlo y cerrar el hueco (Supr)
+r5-clip-sound-note = Aquí aún no se puede cortar el sonido
+r5-clip-tip = { $name }. Empieza en { $start }, dura { $duration }. Arrástralo para moverlo, o sus extremos para recortarlo.
+r5-drag-start = Empieza en { $at }, dura { $long }
+r5-drag-end = Termina en { $at }, dura { $long }
+r5-drag-move = Empieza en { $at }
+r5-crowd-captions = { $count ->
+    [one] 1 subtítulo
+   *[other] { $count } subtítulos
+}
+r5-crowd-clips = { $count ->
+    [one] 1 clip
+   *[other] { $count } clips
+}
+r5-crowd-tip = Pulsa para acercarte
