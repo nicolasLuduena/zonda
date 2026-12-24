@@ -326,22 +326,8 @@ canvas-tx-scale-layer = Escalar capa
 canvas-selection-readout = Capa { $name } · X { $x } · Y { $y } · Escala { $scaleX }% × { $scaleY }%
 
 # Gestión de entregables en la barra lateral izquierda (U3a)
-deliverables-create-name-placeholder = Nombre del nuevo entregable…
-deliverables-create-static = + Estática
-deliverables-create-static-tooltip = Nuevo entregable estático: una imagen o un conjunto de páginas
-deliverables-create-timed = + Temporal
-deliverables-create-timed-tooltip = Nuevo entregable temporal: un vídeo con línea de tiempo
 deliverables-rename-button = Renombrar
-deliverables-rename-tooltip = Renombrar entregable { $name }
 deliverables-rename-placeholder = Nuevo nombre…
-deliverables-rename-confirm = Guardar
-deliverables-rename-cancel = Cancelar
-deliverables-empty-hint = Aún no hay entregables. Crea un entregable estático o temporal arriba.
-deliverables-default-page-name = Página 1
-deliverables-default-static-name = Entregable estático { $index }
-deliverables-default-timed-name = Entregable temporal { $index }
-deliverables-tx-create-static = Crear entregable estático
-deliverables-tx-create-timed = Crear entregable temporal
 deliverables-tx-rename = Renombrar entregable
 deliverables-active-indicator = { $name } · { $kind }
 deliverables-active-none = Sin entregable activo
@@ -1034,3 +1020,40 @@ palette-clip-later = Mover después
 palette-clip-remove = Quitar y cerrar el hueco
 cmd-look-light = Cambiar al aspecto claro
 cmd-look-dark = Cambiar al aspecto oscuro
+
+# R3: the left pane, Project and Media.
+outputs-new = Nueva
+outputs-new-tooltip = Crear algo nuevo
+outputs-empty = ¿Qué quieres hacer? Aparecerá aquí.
+outputs-new-carousel = Carrusel
+outputs-new-poster = Póster
+outputs-new-reel = Reel vertical
+outputs-new-wide = Vídeo horizontal
+outputs-about-carousel = Páginas para deslizar
+outputs-about-poster = Una sola imagen
+outputs-about-reel = Vídeo vertical
+outputs-about-wide = Para YouTube y la web
+outputs-tx-new-carousel = Nuevo carrusel
+outputs-tx-new-poster = Nuevo póster
+outputs-tx-new-reel = Nuevo reel
+outputs-tx-new-wide = Nuevo vídeo horizontal
+outputs-page-word = Página
+outputs-kind-carousel = Carrusel
+outputs-kind-poster = Póster
+outputs-kind-reel = Reel
+outputs-long-carousel = { $count ->
+    [one] Carrusel, 1 página
+   *[other] Carrusel, { $count } páginas
+}
+outputs-long-reel = { $count ->
+    [one] Reel, 1 segundo
+   *[other] Reel, { $count } segundos
+}
+outputs-more = Qué hacer con { $name }
+outputs-more-tooltip = Renombrar, duplicar o eliminar
+outputs-rename-help = Intro guarda el nombre nuevo; Escape deja el anterior
+outputs-duplicate = Duplicar
+outputs-delete = Eliminar
+outputs-copy-name = { $name } (copia)
+outputs-tx-duplicate = Duplicar { $name }
+outputs-tx-delete = Eliminar { $name }

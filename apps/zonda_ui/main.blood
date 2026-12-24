@@ -46,7 +46,7 @@ fn asked(plan: probe.Plan) -> Option<(LaunchConfig, zonda.client.DaemonPaths)> n
 fn run_playing(plan: probe.Plan, launch: LaunchConfig, paths: zonda.client.DaemonPaths) -> u8
     needs {
         ui.WindowHost, ui.LinuxDesktop, std.sys.Env, std.sys.Fs, std.sys.Stdio, std.sys.Clock, std.os.Libc, std.sys.Process, std.sys.Net, std.sys.Poll, std.sys.Random, std.tasks.Tasks
-        player.Media, ui.LinuxGpu, render.Wgpu, render.Memory, render.WgpuCallbacks, text.TextFfi, std.Unsafe, kit.FontFiles, frames.FramesFfi
+        player.Media, ui.LinuxGpu, render.Wgpu, render.Memory, render.WgpuCallbacks, text.TextFfi, std.Unsafe, kit.FontFiles, frames.FramesFfi, mix.MixFfi
     } {
     beside_daemon(plan.headless, launch, paths) { mut app, orders, news, dev_active =>
         show_with_previews(plan, mut app, paths, launch.daemon_url) { mut app, mut sh =>
@@ -126,24 +126,34 @@ fn beside_daemon(headless: bool, launch: LaunchConfig, paths: zonda.client.Daemo
     }
 }
 
-/// [[show]] with a thread next to it that makes the previews.
+/// [[show]] with two threads next to it: one makes the previews, the other the small pictures.
 @inline
 priv fn show_with_previews(plan: probe.Plan, mut app: Shell, paths: zonda.client.DaemonPaths, url: Option<str>, pump: |mut Shell, mut ui.Window| -> bool) -> u8
     needs {
         ui.WindowHost, ui.LinuxDesktop, std.sys.Fs, std.sys.Stdio, std.sys.Clock, std.os.Libc, std.sys.Net, std.sys.Poll, std.tasks.Tasks
-        player.Media, ui.LinuxGpu, render.Wgpu, render.Memory, render.WgpuCallbacks, text.TextFfi, std.Unsafe, kit.FontFiles, frames.FramesFfi
+        player.Media, ui.LinuxGpu, render.Wgpu, render.Memory, render.WgpuCallbacks, text.TextFfi, std.Unsafe, kit.FontFiles, frames.FramesFfi, mix.MixFfi
     } {
     let jobs = std.sync.Channel.new<PreviewJob>(0)
     defer { std.sync.Channel.release(move jobs) }
     let answers = std.sync.Channel.new<PreviewAnswer>(0)
     defer { std.sync.Channel.release(move answers) }
+    let picture_jobs = std.sync.Channel.new<PictureJob>(0)
+    defer { std.sync.Channel.release(move picture_jobs) }
+    let picture_answers = std.sync.Channel.new<PictureAnswer>(0)
+    defer { std.sync.Channel.release(move picture_answers) }
     scope {
         let maker = fork { work_previews(jobs, answers, paths, url) }
+        let painter = fork { work_pictures(picture_jobs, picture_answers, paths) }
         let status = show(plan, mut app) { mut app, mut sh =>
             let changed = pump(mut app, mut sh)
-            app.pump_previews(jobs, answers, mut sh) || changed
+            changed = app.pump_previews(jobs, answers, mut sh) || changed
+            app.pump_pictures(picture_jobs, picture_answers, mut sh) || changed
         }
         std.sync.Channel.close(jobs)
+        // Nothing that still waits is made any more.
+        while picture_jobs.try_recv() is .Ok(_) {}
+        std.sync.Channel.close(picture_jobs)
+        std.tasks.Task.join_ok(move painter)
         std.tasks.Task.join_ok(move maker)
         status
     }
@@ -173,6 +183,7 @@ priv fn show(plan: probe.Plan, mut app: Shell, pump: |mut Shell, mut ui.Window| 
         app.panels.compare.release_images(mut sh)
         app.panels.chat.release_previews(mut sh)
         app.panels.timeline.release_strip_images(mut sh)
+        app.release_pictures(mut sh)
         sh.close()
     }
     let w = ui.Scene.open<Msg>(512, WINDOW_W, WINDOW_H)

@@ -1,0 +1,437 @@
+/// The small pictures in the left pane: what each output looks like, and what each file of the project
+/// holds. A thread of its own makes them on a GPU device of its own; views read the finished ones from
+/// `desk.shots`. An output's picture is made anew when something in it changed, that of a file when the
+/// file is another one.
+namespace zonda_ui
+
+/// What the thread is asked for. Every job is answered by any number of pictures and then one `.Done`.
+enum PictureJob {
+    /// The pictures of all outputs of this state of the project. A newer one makes the older pointless.
+    Outputs { project_dir: str, project_json: str }
+    File { project_dir: str, wish: FileWish }
+}
+
+/// A file whose picture is needed. `family` is a font's name for itself. `stamp` changes with what is in it.
+@derive(Eq, Show)
+pub struct FileWish { media: zonda.doc.SmartMedia, family: str, stamp: str }
+
+/// What a file looks like in the list.
+pub enum FileLook {
+    /// It can't be read.
+    Nothing
+    Still(zonda.picture.RgbaImageBuffer)
+    /// How loud it is from start to end, each from 0 to 1.
+    Loudness(Vec<f32>)
+}
+
+enum PictureAnswer {
+    Output { project_dir: str, id: str, picture: zonda.picture.RgbaImageBuffer }
+    File { project_dir: str, id: str, stamp: str, look: FileLook }
+    Done
+}
+
+/// The finished pictures, for the views.
+pub struct Shots { priv outputs: Map<str, ui.ImageId> = Map.new(), priv files: Map<str, Shot> = Map.new() }
+
+/// The picture of one file. `asked` counts up, so the one that was needed longest ago is known.
+priv struct Shot { stamp: str, asked: u64, look: ShotLook = ShotLook.Waiting }
+
+pub enum ShotLook { Waiting, Nothing, Still(ui.ImageId), Loudness(Vec<f32>) }
+
+pub fn Shots.of_output(s: Shots, id: str) -> Option<ui.ImageId> { s.outputs.lookup(id) }
+
+pub fn Shots.of_file(s: Shots, id: str) -> Option<view ShotLook> { if s.files.get_view(id) is .Some(one) { .Some(one.look) } else { .None } }
+
+/// The window's side: what it has asked for.
+struct Pictures {
+    /// The state of the project whose outputs were asked for: its folder, its revision, and how often it was loaded.
+    priv outputs_of: Option<(str, u64, u64)> = .None
+    /// The project whose pictures `desk.shots` has.
+    priv project_dir: str = ""
+    priv unanswered: u64 = 0
+    priv asked: u64 = 0
+}
+
+/// A picture is twice as large as its place, for screens with small dots.
+priv const DENSITY: f32 = 2.0
+/// The place of a file's picture.
+pub const FILE_W: f32 = 100.0
+pub const FILE_H: f32 = 78.0
+/// How many bars show a sound.
+pub const LOUDNESS_BARS: u64 = 28
+/// So many pictures of files are kept. Those out of sight for longest go first.
+priv const MOST_FILES: u64 = 240
+/// How many pictures one pump hands to the window's GPU at most.
+priv const MOST_UPLOADS: u64 = 6
+/// After so long without work the thread gives its GPU device back.
+priv const PICTURES_REST_NS: u64 = 10_000_000_000
+
+/// The size of `w` by `h` made to fit into `max_w` by `max_h`.
+pub fn fit_in(w: f32, h: f32, max_w: f32, max_h: f32) -> (f32, f32) {
+    if w <= 0.0 || h <= 0.0 { return (max_w, max_h) }
+    let k = std.num.min(max_w / w, max_h / h)
+    (std.num.max(std.f32.round(w * k), 1.0), std.num.max(std.f32.round(h * k), 1.0))
+}
+
+fn Pictures.is_waiting(p: Pictures) -> bool { p.unanswered > 0 }
+
+/// Between two frames: asks for what is in sight and not there yet, and takes in what is ready. Without a
+/// window it waits for all of it. Says whether the window has to be drawn anew.
+fn Shell.pump_pictures(mut s: Shell, jobs: std.sync.Channel<PictureJob>, answers: std.sync.Channel<PictureAnswer>, mut sh: ui.Window) -> bool needs { ui.WindowHost } {
+    let changed = s.forget_other_project(mut sh)
+    s.ask_pictures(jobs)
+    let taken: u64 = 0
+    while s.pictures.unanswered > 0 && (s.desk.headless || taken < MOST_UPLOADS) {
+        let got: Option<PictureAnswer> = .None
+        if s.desk.headless {
+            if answers.recv_timeout(HEADLESS_ACTION_NS) is .Ok(one) { got = .Some(move one) }
+        } else if answers.try_recv() is .Ok(one) { got = .Some(move one) }
+        let .Some(answer) = move got else { break }
+        if !(answer is .Done) { taken += 1 }
+        changed = s.take_picture(move answer, mut sh) || changed
+    }
+    changed
+}
+
+priv fn Shell.forget_other_project(mut s: Shell, mut sh: ui.Window) -> bool needs { ui.WindowHost } {
+    let dir = s.desk.project_dir() ?? ""
+    if dir == s.pictures.project_dir { return false }
+    s.release_pictures(mut sh)
+    s.pictures.project_dir = dir
+    s.pictures.outputs_of = .None
+    true
+}
+
+/// Gives all textures back.
+fn Shell.release_pictures(mut s: Shell, mut sh: ui.Window) needs { ui.WindowHost } {
+    let old = std.mem.replace(mut s.desk.shots, Shots {})
+    for id in old.outputs.keys_view() { if old.outputs.lookup(id) is .Some(image) { sh.release_image(image) } }
+    for id in old.files.keys_view() { if old.files.get_view(id) is .Some(one) && one.look is .Still(image) { sh.release_image(image) } }
+}
+
+/// Nothing is asked for that isn't in sight.
+priv fn Shell.ask_pictures(mut s: Shell, jobs: std.sync.Channel<PictureJob>) {
+    let .Some(m) = s.desk.mirror else { return }
+    if !s.desk.layout.is_left_open() { return }
+    match s.desk.layout.selection.left_tab {
+        .Project => {
+            let now = (m.project_dir.clone(), m.revision, s.previews.loads())
+            if s.pictures.outputs_of == .Some(now.clone()) || m.project.deliverables.is_empty() { return }
+            if jobs.send(PictureJob.Outputs { project_dir: m.project_dir.clone(), project_json: m.project_json.clone() }) is .Ok(_) { s.pictures.unanswered += 1 }
+            s.pictures.outputs_of = .Some(move now)
+        }
+        .Media => {
+            for one in s.panels.media.in_sight(s.desk) {
+                let wish = one.clone()
+                s.pictures.asked += 1
+                let (asked, id) = (s.pictures.asked, wish.media.id.clone())
+                if s.desk.shots.files.get_view(id) is .Some(one) && one.stamp == wish.stamp {
+                    s.desk.shots.files.insert(id, Shot { stamp: one.stamp.clone(), asked, look: one.look.clone() })
+                    continue
+                }
+                // The old picture stays until the new one is there.
+                let look = if s.desk.shots.files.get_view(id) is .Some(old) { old.look.clone() } else { ShotLook.Waiting }
+                s.desk.shots.files.insert(id, Shot { stamp: wish.stamp.clone(), asked, look })
+                if jobs.send(PictureJob.File { project_dir: m.project_dir.clone(), wish: move wish }) is .Ok(_) { s.pictures.unanswered += 1 }
+            }
+        }
+        .Brand => {}
+    }
+}
+
+priv fn Shell.take_picture(mut s: Shell, move answer: PictureAnswer, mut sh: ui.Window) -> bool needs { ui.WindowHost } {
+    match move answer {
+        .Done => { s.pictures.unanswered = s.pictures.unanswered.saturating_sub(1); false }
+        .Output { project_dir, id, picture } => {
+            let there = s.desk.mirror is .Some(m) && m.project.deliverables.contains(id)
+            if project_dir != s.pictures.project_dir || !there { return false }
+            let old = s.desk.shots.outputs.lookup(id) ?? ui.ImageId.none()
+            s.desk.shots.outputs.insert(id, sh.replace_image(old, picture.pixels, picture.width.to_u64(), picture.height.to_u64()))
+            true
+        }
+        .File { project_dir, id, stamp, look } => {
+            if project_dir != s.pictures.project_dir { return false }
+            let .Some(one) = s.desk.shots.files.get_view(id) else { return false }
+            if one.stamp != stamp { return false }
+            let (asked, old) = (one.asked, if one.look is .Still(image) { image } else { ui.ImageId.none() })
+            let now: ShotLook = match move look {
+                .Nothing => { sh.release_image(old); .Nothing }
+                .Loudness(bars) => { sh.release_image(old); .Loudness(move bars) }
+                .Still(p) => .Still(sh.replace_image(old, p.pixels, p.width.to_u64(), p.height.to_u64()))
+            }
+            s.desk.shots.files.insert(id, Shot { stamp, asked, look: move now })
+            s.drop_oldest_file(mut sh)
+            true
+        }
+    }
+}
+
+priv fn Shell.drop_oldest_file(mut s: Shell, mut sh: ui.Window) needs { ui.WindowHost } {
+    while s.desk.shots.files.len() > MOST_FILES {
+        let oldest: Option<(str, u64)> = .None
+        for id in s.desk.shots.files.keys_view() {
+            let .Some(one) = s.desk.shots.files.get_view(id) else { continue }
+            if oldest is .Some(o) && o.1 <= one.asked { continue }
+            oldest = .Some((id.clone(), one.asked))
+        }
+        let .Some((id, _)) = move oldest else { return }
+        if s.desk.shots.files.remove(id) is .Some(one) && one.look is .Still(image) { sh.release_image(image) }
+    }
+}
+
+// ---- The thread that makes them
+
+/// Runs until `jobs` is closed.
+fn work_pictures(jobs: std.sync.Channel<PictureJob>, answers: std.sync.Channel<PictureAnswer>, paths: zonda.client.DaemonPaths)
+    needs { std.sys.Fs, std.sys.Stdio, render.Wgpu, render.Memory, render.WgpuCallbacks, text.TextFfi, frames.FramesFfi, mix.MixFfi, std.Unsafe } {
+    let w = Previewer { paths: paths.clone(), url: .None, renderer: render.SceneRenderer.new() }
+    let made = MadeOutputs {}
+    let queue: Vec<PictureJob> = []
+    let open = true
+    while open {
+        if queue.is_empty() {
+            let got = jobs.recv_timeout(PICTURES_REST_NS)
+            if got is .Err(.Closed) { break }
+            if move got is .Ok(job) { queue.push(move job) } else {
+                w.leave_gpu()
+                let .Ok(job) = try jobs.recv() else { break }
+                queue.push(move job)
+            }
+        }
+        open = take_jobs(jobs, mut queue, answers)
+        // The outputs first, then the file that came into sight last.
+        let outputs = queue.find_index(|j| j is .Outputs { .. })
+        let .Some(job) = queue.try_remove(outputs ?? queue.len() - 1) else { continue }
+        match job {
+            .Outputs { project_dir, project_json } => {
+                if made.project_dir != project_dir { made = MadeOutputs { project_dir: project_dir.clone() } }
+                let parsed = try zonda.doc.Project.from_json_str(project_json)
+                if move parsed is .Ok(project) {
+                    made.forget_gone(project)
+                    for id in zonda.doc.sorted_keys(project.deliverables) {
+                        // A newer state of the project makes the rest of this one pointless.
+                        open = take_jobs(jobs, mut queue, answers)
+                        if !open || queue.any(|j| j is .Outputs { .. }) { break }
+                        let .Some(picture) = made.renew(mut w, project, id) else { continue }
+                        let _ = answers.send(PictureAnswer.Output { project_dir: project_dir.clone(), id: id.clone(), picture: move picture })
+                    }
+                }
+            }
+            .File { project_dir, wish } => {
+                let _ = answers.send(PictureAnswer.File { project_dir: project_dir.clone(), id: wish.media.id.clone(), stamp: wish.stamp.clone(), look: look_of_file(mut w, project_dir, wish) })
+            }
+        }
+        if answers.send(PictureAnswer.Done) is .Err(_) { break }
+    }
+    w.leave_gpu()
+    w.renderer.close_text_engine()
+}
+
+/// Takes in all jobs that wait. Of those for the outputs only the last one stays. False: there will be no more.
+priv fn take_jobs(jobs: std.sync.Channel<PictureJob>, mut queue: Vec<PictureJob>, answers: std.sync.Channel<PictureAnswer>) -> bool {
+    loop {
+        let got = jobs.try_recv()
+        if got is .Err(.Closed) { return false }
+        let .Ok(job) = move got else { return true }
+        if job is .Outputs { .. } && queue.find_index(|j| j is .Outputs { .. }) is .Some(at) {
+            let _ = queue.try_remove(at)
+            let _ = answers.send(PictureAnswer.Done)
+        }
+        queue.push(move job)
+    }
+}
+
+/// What the last pictures of the outputs were made of.
+priv struct MadeOutputs { project_dir: str = "", of: Map<str, str> = Map.new() }
+
+priv fn MadeOutputs.forget_gone(mut m: MadeOutputs, project: zonda.doc.Project) {
+    for id in m.of.keys() { if !project.deliverables.contains(id) { let _ = m.of.remove(id) } }
+}
+
+/// The picture of output `id`, unless it would be the same as before. One that fails is tried again with the
+/// next change.
+priv fn MadeOutputs.renew(mut m: MadeOutputs, mut w: Previewer, project: zonda.doc.Project, id: str) -> Option<zonda.picture.RgbaImageBuffer>
+    needs { std.sys.Fs, std.sys.Stdio, render.Wgpu, render.Memory, render.WgpuCallbacks, text.TextFfi, frames.FramesFfi, std.Unsafe } {
+    let .Some(one) = project.deliverables.get_view(id) else { return .None }
+    let .Some(composition) = project.compositions.get_view(one.composition_id) else { return .None }
+    let at = if composition.body is .Timed { timeline } { zonda.time.Ticks.new(timeline.duration.value / 4) } else { zonda.time.ZERO }
+    let .Some(print) = finger_print(project, id, composition, at) else { return .None }
+    if m.of.get_view(id) is .Some(was) && was == print { return .None }
+    let picture = small_picture(mut w, m.project_dir, project, id, at)?
+    let (width, height) = fit_in(picture.width.to_f32(), picture.height.to_f32(), zonda_ui.panels.projects.PICTURE_W, zonda_ui.panels.projects.PICTURE_H)
+    let small = shrink(picture, [0.0, 0.0, picture.width.to_f32(), picture.height.to_f32()], (width * DENSITY).to_u32(), (height * DENSITY).to_u32())
+    m.of.insert(id.clone(), print)
+    .Some(move small)
+}
+
+/// The first page of output `id`, or the film at `at`, as large as it is.
+priv fn small_picture(mut w: Previewer, project_dir: str, project: zonda.doc.Project, id: str, at: zonda.time.Ticks) -> Option<zonda.picture.RgbaImageBuffer>
+    needs { std.sys.Fs, std.sys.Stdio, render.Wgpu, render.Memory, render.WgpuCallbacks, text.TextFfi, frames.FramesFfi, std.Unsafe } {
+    let look = PreviewLook { deliverable: .Some(id.clone()), composition: .None, page_id: .None, page_index: 0 }
+    let ask = PreviewAsk { project_dir: project_dir.clone(), revision: 0, loaded: 0, change: .Transaction(""), look, at }
+    let drawn = try w.picture(project, ask)
+    if move drawn is .Ok(picture) { move picture } else { .None }
+}
+
+/// Changes whenever the picture would: what is drawn, and which files that needs.
+priv fn finger_print(project: zonda.doc.Project, id: str, composition: zonda.doc.Composition, at: zonda.time.Ticks) -> Option<str> {
+    let drawn = if composition.body is .Static { .. } {
+        let scene = try zonda.doc.eval_deliverable_page_with_policy(project, id, 0, .Built_in)
+        let .Ok(one) = move scene else { return .None }
+        "$one"
+    } else {
+        let frame = try zonda.doc.eval_with_policy(project, composition.id, at, .Built_in)
+        let .Ok(one) = move frame else { return .None }
+        "${one.frame}"
+    }
+    let b = std.bytes.Bytes.with_capacity(drawn.len() + 256)
+    b.push_str(drawn)
+    for key in project.media.keys_view() {
+        let .Some(media) = project.media.get_view(key) else { continue }
+        if media.kind == .Font || drawn.contains(media.asset_path) { b.push_str("$key ${media.sha256} ${media.asset_path}\n") }
+    }
+    .Some(zonda.doc.sha256_bytes(b.view_of()))
+}
+
+priv fn look_of_file(mut w: Previewer, project_dir: str, wish: FileWish) -> FileLook
+    needs { std.sys.Fs, std.sys.Stdio, render.Wgpu, render.Memory, render.WgpuCallbacks, text.TextFfi, frames.FramesFfi, mix.MixFfi, std.Unsafe } {
+    match wish.media.kind {
+        .Image => {
+            let .Some(full) = decoded(project_dir, wish.media) else { return .Nothing }
+            .Still(for_tile(full))
+        }
+        .Video => {
+            let length = wish.media.duration ?? zonda.time.ZERO
+            // As high as the tile, and as wide as it is.
+            let (vw, vh) = (std.num.max(wish.media.width.to_f32(), 1.0), std.num.max(wish.media.height.to_f32(), 1.0))
+            let k = std.num.max(FILE_W * DENSITY / vw, FILE_H * DENSITY / vh)
+            let (tw, th) = (std.num.min((vw * k).to_u32(), 1024u32), std.num.min((vh * k).to_u32(), 1024u32))
+            let strip = try zonda_ui.panels.timeline.load_or_generate_video_filmstrip_for_media(project_dir, wish.media, zonda.time.ZERO, length, 1u32, tw, th)
+            let .Ok(one) = move strip else { return .Nothing }
+            let zonda_ui.panels.timeline.CachedFilmstrip { width, height, rgba, .. } = move one
+            .Still(for_tile(zonda.picture.RgbaImageBuffer { width, height, pixels: move rgba }))
+        }
+        .Audio => {
+            let length = wish.media.duration ?? zonda.time.ZERO
+            let wave = try zonda_ui.panels.timeline.load_or_generate_waveform_peaks_for_media(project_dir, wish.media, zonda.time.ZERO, length, LOUDNESS_BARS)
+            if move wave is .Ok(one) { .Loudness(one.peaks.clone()) } else { .Nothing }
+        }
+        .Font => if font_sample(mut w, project_dir, wish) is .Some(sample) { .Still(for_tile(sample)) } else { .Nothing }
+    }
+}
+
+priv fn decoded(project_dir: str, media: zonda.doc.SmartMedia) -> Option<zonda.picture.RgbaImageBuffer> needs { std.sys.Fs } {
+    let read = try {
+        let path = zonda.doc.resolve_smart_media_path(project_dir, media)?
+        zonda.doc.read_bounded_file(path, zonda.doc.ParseLimits { max_bytes: zonda.picture.MAX_COPY_IMPORT_BYTES, max_depth: 1 })?
+    }
+    let .Ok(bytes) = move read else { return .None }
+    let picture = try zonda.picture.decode_image_bytes(bytes)
+    if move picture is .Ok(one) { .Some(move one) } else { .None }
+}
+
+/// "Ag" in the font itself, dark on white, drawn as a page of a project that has nothing else.
+priv fn font_sample(mut w: Previewer, project_dir: str, wish: FileWish) -> Option<zonda.picture.RgbaImageBuffer>
+    needs { std.sys.Fs, std.sys.Stdio, render.Wgpu, render.Memory, render.WgpuCallbacks, text.TextFfi, frames.FramesFfi, std.Unsafe } {
+    if wish.family == "" { return .None }
+    let (width, height) = ((FILE_W * DENSITY).to_u32(), (FILE_H * DENSITY).to_u32())
+    let built = try {
+        let p = zonda.doc.Project.new("Sample", "2026-01-01T00:00:00Z")?
+        p.media.insert(wish.media.id.clone(), wish.media.clone())
+        let style = zonda.doc.TextStyle { font_family: wish.family.clone(), font_size: height.to_f32() * 0.5, font_weight: 400u16, color: zonda.doc.ColorRgba.from_u8(24u8, 24u8, 27u8, 255u8), alignment: .Center }
+        let middle = zonda.doc.Transform2D { x: width.to_f32() / 2.0, y: height.to_f32() / 2.0, ..zonda.doc.Transform2D.identity() }
+        let word = zonda.doc.Layer { id: "word", name: "Word", visible: true, opacity: 1.0f32, transform: middle, content: .Text { text: "Ag", language: "en", style } }
+        let page = zonda.doc.Page { id: "page", name: "Page", width, height, background: zonda.doc.ColorRgba.from_u8(255u8, 255u8, 255u8, 255u8), layers: [move word] }
+        p.compositions.insert("c", zonda.doc.Composition { id: "c", name: "C", body: .Static { pages: [move page] } })
+        p.deliverables.insert("d", zonda.doc.Deliverable { id: "d", name: "D", composition_id: "c", format: .Png, width, height, copy_docs: [] })
+        p
+    }
+    let .Ok(project) = move built else { return .None }
+    small_picture(mut w, project_dir, project, "d", zonda.time.ZERO)
+}
+
+/// `p` as it stands in the list: it fills the place, and what sticks out is cut on both sides. What has holes,
+/// such as a logo, is shown whole, with some room around it.
+fn for_tile(p: zonda.picture.RgbaImageBuffer) -> zonda.picture.RgbaImageBuffer {
+    let (w, h) = (p.width.to_f32(), p.height.to_f32())
+    if has_holes(p) {
+        let (fw, fh) = fit_in(w, h, FILE_W - 20.0, FILE_H - 20.0)
+        return shrink(p, [0.0, 0.0, w, h], (fw * DENSITY).to_u32(), (fh * DENSITY).to_u32())
+    }
+    let k = std.num.min(w / FILE_W, h / FILE_H)
+    let (cw, ch) = (FILE_W * k, FILE_H * k)
+    shrink(p, [(w - cw) / 2.0, (h - ch) / 2.0, cw, ch], (FILE_W * DENSITY).to_u32(), (FILE_H * DENSITY).to_u32())
+}
+
+/// Whether some of it lets through what is behind it. A few points tell, for most pictures have none.
+priv fn has_holes(p: zonda.picture.RgbaImageBuffer) -> bool {
+    let n = p.width.to_u64() * p.height.to_u64()
+    let step = std.num.max(n / 4001, 1)
+    let i: u64 = 0
+    while i < n { if p.pixels[i * 4 + 3] < 250u8 { return true }; i += step }
+    false
+}
+
+/// The part `from` (x, y, width and height) of `p`, `w` by `h` pixels large. Each new pixel is the mean of those
+/// that it stands for, weighed by how much of each can be seen.
+fn shrink(p: zonda.picture.RgbaImageBuffer, from: [f32; 4], w: u32, h: u32) -> zonda.picture.RgbaImageBuffer {
+    let (w, h) = (std.num.max(w, 1u32), std.num.max(h, 1u32))
+    let (pw, ph) = (p.width.to_u64(), p.height.to_u64())
+    let out: Vec<u8> = Vec.with_capacity(w.to_u64() * h.to_u64() * 4)
+    let pixels = p.pixels.view_of()
+    let (kx, ky) = (from[2] / w.to_f32(), from[3] / h.to_f32())
+    for y in 0u32..h {
+        let (y0, y1) = span(from[1], ky, y, ph)
+        for x in 0u32..w {
+            let (x0, x1) = span(from[0], kx, x, pw)
+            let (r, g, b, a, n) = (0u64, 0u64, 0u64, 0u64, 0u64)
+            for sy in y0..y1 {
+                let at = (sy * pw + x0) * 4
+                for _ in x0..x1 {
+                    let alpha = pixels[at + 3].to_u64()
+                    r += pixels[at].to_u64() * alpha
+                    g += pixels[at + 1].to_u64() * alpha
+                    b += pixels[at + 2].to_u64() * alpha
+                    a += alpha
+                    n += 1
+                    at += 4
+                }
+            }
+            let seen = std.num.max(a, 1)
+            out.push((r / seen).to_u8())
+            out.push((g / seen).to_u8())
+            out.push((b / seen).to_u8())
+            out.push((a / std.num.max(n, 1)).to_u8())
+        }
+    }
+    zonda.picture.RgbaImageBuffer { width: w, height: h, pixels: move out }
+}
+
+/// Which of `count` old rows or columns the new one `i` stands for: at least one.
+priv fn span(start: f32, k: f32, i: u32, count: u64) -> (u64, u64) {
+    let a = std.num.min(std.num.max(start + k * i.to_f32(), 0.0).to_u64(), count - 1)
+    let b = std.num.min(std.num.max(start + k * (i.to_f32() + 1.0), 0.0).to_u64(), count)
+    (a, std.num.max(b, a + 1))
+}
+
+test "a shrunk picture has the mean of what it stands for, and holes don't darken it" {
+    let p = zonda.picture.RgbaImageBuffer { width: 4u32, height: 2u32, pixels: [
+        200u8, 0u8, 0u8, 255u8, 100u8, 0u8, 0u8, 255u8, 0u8, 80u8, 0u8, 255u8, 9u8, 9u8, 9u8, 0u8
+        200u8, 0u8, 0u8, 255u8, 100u8, 0u8, 0u8, 255u8, 0u8, 80u8, 0u8, 255u8, 9u8, 9u8, 9u8, 0u8
+    ] }
+    let small = shrink(p, [0.0, 0.0, 4.0, 2.0], 2u32, 1u32)
+    assert small.pixels == [150u8, 0u8, 0u8, 255u8, 0u8, 80u8, 0u8, 127u8]
+    // More pixels than there were is no trouble.
+    assert shrink(p, [0.0, 0.0, 4.0, 2.0], 9u32, 5u32).pixels.len() == 180
+    assert fit_in(1080.0, 1350.0, 52.0, 58.0) == (46.0, 58.0) && fit_in(1920.0, 1080.0, 52.0, 58.0) == (52.0, 29.0)
+}
+
+test "a picture fills its place in the list, but a logo is shown whole" {
+    let photo = zonda.picture.RgbaImageBuffer { width: 400u32, height: 100u32, pixels: Vec.from_fn(400 * 100 * 4, |_| 255u8) }
+    let tile = for_tile(photo)
+    assert tile.width == 200u32 && tile.height == 156u32
+    let logo = photo.clone()
+    logo.pixels[3] = 0u8
+    let whole = for_tile(logo)
+    assert whole.width == 160u32 && whole.height == 40u32
+}

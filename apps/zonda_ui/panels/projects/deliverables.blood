@@ -2,16 +2,10 @@
 /// Ported from `crates/zonda-ui/src/deliverables.rs` (kept view-free per ADR-0001).
 namespace zonda_ui.panels.projects
 
-/// Default canvas width (in pixels) for a newly created static Deliverable & Composition.
-pub const DEFAULT_STATIC_WIDTH: u32 = 1080
-/// Default canvas height (in pixels) for a newly created static Deliverable & Composition.
-pub const DEFAULT_STATIC_HEIGHT: u32 = 1080
-/// Default canvas width (in pixels) for a newly created timed Deliverable & Composition.
-pub const DEFAULT_TIMED_WIDTH: u32 = 1920
-/// Default canvas height (in pixels) for a newly created timed Deliverable & Composition.
-pub const DEFAULT_TIMED_HEIGHT: u32 = 1080
-/// Default duration (in whole seconds, converted to exact `zonda.time` ticks) for a newly created timed Composition.
-pub const DEFAULT_TIMED_DURATION_SECS: i64 = 10
+/// How long a new reel or video is, in whole seconds.
+pub const NEW_FILM_SECS: i64 = 10
+/// How many pages a new carousel has. One page alone would be a poster.
+pub const NEW_CAROUSEL_PAGES: u64 = 3
 
 priv const MAX_SEQUENTIAL_ID_ATTEMPTS: u32 = 100_000
 
@@ -22,7 +16,7 @@ pub enum DeliverableCompositionKind {
     Timed
 }
 
-/// Returns the Fluent `.ftl` key for this kind's localized badge (`Static` / `Timed`).
+/// The key of this kind's word where nothing is known of its pages.
 pub fn DeliverableCompositionKind.badge_key(k: DeliverableCompositionKind) -> str {
     match k {
         .Static => "deliverable-kind-static"
@@ -38,37 +32,85 @@ pub fn DeliverableCompositionKind.default_export_format(k: DeliverableCompositio
     }
 }
 
-/// Returns default `(width, height)` canvas dimensions for newly created Deliverables of this kind.
-pub fn DeliverableCompositionKind.default_dimensions(k: DeliverableCompositionKind) -> (u32, u32) {
-    match k {
-        .Static => (DEFAULT_STATIC_WIDTH, DEFAULT_STATIC_HEIGHT)
-        .Timed => (DEFAULT_TIMED_WIDTH, DEFAULT_TIMED_HEIGHT)
-    }
+/// What a person can start with New.
+@derive(Copy, Eq, Show)
+pub enum NewOutput { Carousel, Poster, Reel, WideVideo }
+
+/// In the order in which they are offered.
+pub const NEW_OUTPUTS: [NewOutput; 4] = [.Carousel, .Poster, .Reel, .WideVideo]
+
+/// How its message keys and widget names end.
+pub fn NewOutput.name(n: NewOutput) -> str {
+    match n { .Carousel => "carousel", .Poster => "poster", .Reel => "reel", .WideVideo => "wide" }
 }
 
-/// Returns the Fluent `.ftl` key for the default display name template (`$index`).
-pub fn DeliverableCompositionKind.default_name_key(k: DeliverableCompositionKind) -> str {
-    match k {
-        .Static => "deliverables-default-static-name"
-        .Timed => "deliverables-default-timed-name"
-    }
+pub fn NewOutput.kind(n: NewOutput) -> DeliverableCompositionKind {
+    match n { .Carousel | .Poster => .Static, .Reel | .WideVideo => .Timed }
 }
 
-/// Returns the Fluent `.ftl` key for the Transaction label when creating a Deliverable of this kind.
-pub fn DeliverableCompositionKind.create_tx_label_key(k: DeliverableCompositionKind) -> str {
-    match k {
-        .Static => "deliverables-tx-create-static"
-        .Timed => "deliverables-tx-create-timed"
-    }
+/// Width and height in pixels: what the feeds show largest.
+pub fn NewOutput.dimensions(n: NewOutput) -> (u32, u32) {
+    match n { .Carousel => (1080u32, 1350u32), .Poster => (1080u32, 1080u32), .Reel => (1080u32, 1920u32), .WideVideo => (1920u32, 1080u32) }
 }
 
-/// Read-only view model for a single Project `Deliverable` rendered in the Left Sidebar.
+pub fn NewOutput.pages(n: NewOutput) -> u64 { if n == .Carousel { NEW_CAROUSEL_PAGES } else { 1 } }
+
+/// One output, as the list shows it.
 @derive(Eq, Show)
 pub struct DeliverableListItem {
     pub id: str
     pub name: str
     pub kind: DeliverableCompositionKind
     pub is_active: bool
+    /// Of something still. 0 when its composition is missing.
+    pub pages: u64 = 0
+    /// Of something that runs in time.
+    pub duration: zonda.time.Ticks = zonda.time.ZERO
+    /// The shape of its picture, and its colour until the picture is there.
+    pub width: u32 = 0u32
+    pub height: u32 = 0u32
+    pub background: zonda.doc.ColorRgba = zonda.doc.ColorRgba.from_u8(0u8, 0u8, 0u8, 255u8)
+}
+
+/// One output of `project`, with what its composition says about it.
+priv fn item_of(project: zonda.doc.Project, id: str, one: zonda.doc.Deliverable, is_active: bool) -> DeliverableListItem {
+    let item = DeliverableListItem { id: id.clone(), name: one.name.clone(), kind: .Static, is_active, width: one.width, height: one.height }
+    let .Some(c) = project.compositions.get_view(one.composition_id) else { return item }
+    match c.body {
+        .Static { pages } => {
+            item.pages = pages.len()
+            if !pages.is_empty() { item.width = pages[0].width; item.height = pages[0].height; item.background = pages[0].background }
+        }
+        .Timed { timeline } => {
+            item.kind = .Timed
+            item.duration = timeline.duration
+            item.width = timeline.width
+            item.height = timeline.height
+            item.background = timeline.background
+        }
+    }
+    item
+}
+
+/// Its kind in plain words: "Carousel, 3 pages", "Poster" or "Reel, 9 seconds". `long` with the number.
+pub fn DeliverableListItem.words(d: DeliverableListItem, i18n: zonda.i18n.Catalog, long: bool = true) -> str {
+    let args = zonda.i18n.Args.new()
+    if d.kind == .Timed {
+        if !long { return i18n.format_key("outputs-kind-reel", args) }
+        let ticks = d.duration.value
+        let second = zonda.time.TICKS_PER_SECOND
+        args.number("count", (ticks + second / 2) / second)
+        return i18n.format_key("outputs-long-reel", args)
+    }
+    if d.pages < 2 { return i18n.format_key("outputs-kind-poster", args) }
+    if !long { return i18n.format_key("outputs-kind-carousel", args) }
+    args.number("count", d.pages.cast_signed())
+    i18n.format_key("outputs-long-carousel", args)
+}
+
+/// The kind of `one` in plain words, without a number: "Carousel".
+pub fn kind_words(project: zonda.doc.Project, one: zonda.doc.Deliverable, i18n: zonda.i18n.Catalog) -> str {
+    item_of(project, one.id, one, false).words(i18n, false)
 }
 
 /// Structured validation errors returned when constructing Deliverable Transactions.
@@ -258,20 +300,6 @@ priv fn first_sorted_deliverable_key(project: zonda.doc.Project) -> Option<str> 
     if keys.is_empty() { .None } else { .Some(keys[0].clone()) }
 }
 
-priv fn deliverable_composition_kind(
-    project: zonda.doc.Project,
-    composition_id: str,
-) -> DeliverableCompositionKind {
-    if project.compositions.get_view(composition_id) is .Some(comp) {
-        match comp.body {
-            .Static { .. } => .Static
-            .Timed { .. } => .Timed
-        }
-    } else {
-        .Static
-    }
-}
-
 /// Resolves only the active `DeliverableListItem` without allocating a full list.
 priv fn resolve_active_deliverable_item(
     project: zonda.doc.Project,
@@ -283,12 +311,7 @@ priv fn resolve_active_deliverable_item(
     let .Some(deliv) = project.deliverables.get_view(resolved_id) else {
         return .None
     }
-    .Some(DeliverableListItem {
-        id: resolved_id.clone()
-        name: deliv.name.clone()
-        kind: deliverable_composition_kind(project, deliv.composition_id)
-        is_active: true
-    })
+    .Some(item_of(project, resolved_id, deliv, true))
 }
 
 /// Projects all `Deliverable`s in `project` into deterministic `DeliverableListItem`s with
@@ -303,102 +326,128 @@ pub fn list_project_deliverables(
 
     for deliv_id in keys {
         let .Some(deliv) = project.deliverables.get_view(deliv_id) else { continue }
-        let kind = deliverable_composition_kind(project, deliv.composition_id)
-        items.push(DeliverableListItem {
-            id: deliv_id.clone()
-            name: deliv.name.clone()
-            kind
-            is_active: resolved_active == .Some(deliv_id.clone())
-        })
+        items.push(item_of(project, deliv_id, deliv, resolved_active is .Some(on) && on == deliv_id))
     }
 
     items
 }
 
-/// Builds a single atomic, undoable `Transaction` creating both a fresh static or timed
-/// `Composition` and a backing `Deliverable` referencing it.
+/// One undoable `Transaction` that makes a composition of this kind and the deliverable that shows it.
 ///
-/// Works even on a brand-new Project with zero existing Compositions, generating collision-free
-/// sequential IDs (`deliv-1`/`comp-1`, `deliv-2`/`comp-2`, ...).
+/// Works on a project without any, with ids that nothing has yet (`deliv-1`/`comp-1` and so on).
+/// `page_name` has the word for a page, to which the number is added.
 pub fn build_create_deliverable_transaction(
     project: zonda.doc.Project,
-    kind: DeliverableCompositionKind,
+    what: NewOutput,
     name: str,
-    default_page_name: str,
+    page_name: str,
     tx_label: str,
 ) -> CreatedDeliverableTx fails { DeliverableActionError } {
     let clean_name = sanitize_deliverable_name(name)?
-    let page_name = sanitize_page_name(default_page_name)
-
+    let page_word = sanitize_page_name(page_name)
     let deliverable_id = next_available_id("deliv", project.deliverables)?
     let composition_id = next_available_id("comp", project.compositions)?
-
-    let (width, height) = kind.default_dimensions()
-    let composition = match kind {
-        .Static => zonda.doc.Composition {
-            id: composition_id.clone()
-            name: clean_name.clone()
-            body: .Static {
-                pages: [zonda.doc.Page {
-                    id: "page-1"
-                    name: page_name
-                    width
-                    height
-                    background: zonda.doc.ColorRgba.from_u8(20u8, 24u8, 30u8, 255u8)
-                    layers: []
-                }]
+    let (width, height) = what.dimensions()
+    let body: zonda.doc.CompositionKind = match what.kind() {
+        .Static => {
+            let pages: Vec<zonda.doc.Page> = []
+            for i in 1u64..what.pages() + 1 {
+                pages.push(zonda.doc.Page { id: "page-$i", name: "$page_word $i", width, height, background: zonda.doc.ColorRgba.from_u8(20u8, 24u8, 30u8, 255u8), layers: [] })
             }
+            .Static { pages: move pages }
         }
         .Timed => {
-            let duration = try {
-                zonda.time.Ticks.from_seconds(DEFAULT_TIMED_DURATION_SECS)?
-            } catch {
-                err => fail DeliverableActionError.Protocol { reason: err.message() }
-            }
-            zonda.doc.Composition {
-                id: composition_id.clone()
-                name: clean_name.clone()
-                body: .Timed {
-                    timeline: zonda.doc.Timeline {
-                        width
-                        height
-                        background: zonda.doc.ColorRgba.from_u8(16u8, 18u8, 22u8, 255u8)
-                        frame_rate: zonda.time.FrameRate { num: 30u32, den: 1u32 }
-                        duration
-                        tracks: []
-                    }
-                }
-            }
+            let duration = try { zonda.time.Ticks.from_seconds(NEW_FILM_SECS)? } catch { err => fail DeliverableActionError.Protocol { reason: err.message() } }
+            .Timed { timeline: zonda.doc.Timeline {
+                width, height, background: zonda.doc.ColorRgba.from_u8(16u8, 18u8, 22u8, 255u8)
+                frame_rate: zonda.time.FrameRate { num: 30u32, den: 1u32 }, duration, tracks: []
+            } }
         }
     }
-
+    let composition = zonda.doc.Composition { id: composition_id.clone(), name: clean_name.clone(), body: move body }
     let deliverable = zonda.doc.Deliverable {
-        id: deliverable_id.clone()
-        name: clean_name
-        composition_id: composition_id.clone()
-        format: kind.default_export_format()
-        width
-        height
-        copy_docs: []
+        id: deliverable_id.clone(), name: clean_name, composition_id: composition_id.clone()
+        format: what.kind().default_export_format(), width, height, copy_docs: []
     }
+    let transaction = one_step(tx_label, [.CreateComposition { composition: move composition }, .CreateDeliverable { deliverable: move deliverable }])?
+    CreatedDeliverableTx { deliverable_id, composition_id, transaction: move transaction }
+}
 
-    let transaction = try {
-        zonda.proto.Transaction.new(
-            tx_label,
-            [
-                zonda.proto.Command.CreateComposition { composition: move composition },
-                zonda.proto.Command.CreateDeliverable { deliverable: move deliverable },
-            ],
-        )?
-    } catch {
-        err => fail DeliverableActionError.Protocol { reason: err.message() }
-    }
+priv fn one_step(label: str, move commands: Vec<zonda.proto.Command>) -> zonda.proto.Transaction fails { DeliverableActionError } {
+    try { zonda.proto.Transaction.new(label, move commands)? } catch { err => fail DeliverableActionError.Protocol { reason: err.message() } }
+}
 
-    CreatedDeliverableTx {
-        deliverable_id
-        composition_id
-        transaction: move transaction
+/// A name that no output of `project` has: `base`, or `base 2` and so on.
+pub fn free_output_name(project: zonda.doc.Project, base: str) -> str {
+    let taken: Set<str> = Set.new()
+    for id in project.deliverables.keys_view() { if project.deliverables.get_view(id) is .Some(one) { let _ = taken.insert(one.name.clone()) } }
+    if !taken.contains(base) { return base.clone() }
+    let n: u64 = 2
+    while taken.contains("$base $n") { n += 1 }
+    "$base $n"
+}
+
+/// One undoable `Transaction` that makes a second output like this one, with everything in it: its
+/// composition, sound, timed shapes, bound variables and captions. `copy_docs` has the captions' text.
+pub fn build_duplicate_deliverable_transaction(
+    project: zonda.doc.Project,
+    copy_docs: Map<str, str>,
+    deliverable_id: str,
+    name: str,
+    tx_label: str,
+) -> CreatedDeliverableTx fails { DeliverableActionError } {
+    let .Some(one) = project.deliverables.get_view(deliverable_id) else { fail .DeliverableNotFound { id: deliverable_id.clone() } }
+    let .Some(from) = project.compositions.get_view(one.composition_id) else { fail .Protocol { reason: "composition `${one.composition_id}` not found" } }
+    let clean_name = sanitize_deliverable_name(name)?
+    let new_id = next_available_id("deliv", project.deliverables)?
+    let comp_id = next_available_id("comp", project.compositions)?
+    let commands: Vec<zonda.proto.Command> = [
+        .CreateComposition { composition: zonda.doc.Composition { id: comp_id.clone(), name: clean_name.clone(), body: from.body.clone() } },
+        .CreateDeliverable { deliverable: zonda.doc.Deliverable {
+            id: new_id.clone(), name: clean_name, composition_id: comp_id.clone(), format: one.format, width: one.width, height: one.height, copy_docs: []
+        } },
+    ]
+    if project.audio_tracks.get_view(from.id) is .Some(tracks) {
+        for i in 0..tracks.len() { let track = tracks[i]; commands.push(.AddAudioTrack { composition_id: comp_id.clone(), track: track.clone() }) }
     }
+    if project.timed_shapes.get_view(from.id) is .Some(shapes) {
+        for i in 0..shapes.len() { let shape = shapes[i]; commands.push(.AddTimedShape { composition_id: comp_id.clone(), shape_layer: shape.clone() }) }
+    }
+    for b in project.variable_bindings {
+        if b.composition_id != from.id { continue }
+        commands.push(.BindLayerVariable { composition_id: comp_id.clone(), page_id: b.page_id.clone(), layer_id: b.layer_id.clone(), property: b.property, variable_id: .Some(b.variable_id.clone()) })
+    }
+    let paths: Set<str> = Set.new()
+    for path in copy_docs.keys_view() { let _ = paths.insert(path.clone()) }
+    for d in one.copy_docs {
+        // Without its text the copy would lack something that nobody would be told of.
+        let .Some(text) = copy_docs.get_view(d.path) else { fail .Protocol { reason: "`${d.path}` can't be read" } }
+        let path = free_doc_path(paths, new_id, d.id)
+        let _ = paths.insert(path.clone())
+        commands.push(.CreateCopyDoc { deliverable_id: new_id.clone(), copy_doc: zonda.doc.CopyDoc { id: d.id.clone(), title: d.title.clone(), path, language: d.language.clone() }, content: text.to_owned() })
+    }
+    let transaction = one_step(tx_label, move commands)?
+    CreatedDeliverableTx { deliverable_id: new_id, composition_id: comp_id, transaction: move transaction }
+}
+
+priv fn free_doc_path(taken: Set<str>, deliverable_id: str, doc_id: str) -> str {
+    let base = "docs/$deliverable_id-$doc_id"
+    if !taken.contains("$base.md") { return "$base.md" }
+    let n: u64 = 2
+    while taken.contains("$base-$n.md") { n += 1 }
+    "$base-$n.md"
+}
+
+/// One undoable `Transaction` that takes an output away, and its composition when nothing else shows it.
+pub fn build_delete_deliverable_transaction(project: zonda.doc.Project, deliverable_id: str, tx_label: str) -> zonda.proto.Transaction fails { DeliverableActionError } {
+    let .Some(one) = project.deliverables.get_view(deliverable_id) else { fail .DeliverableNotFound { id: deliverable_id.clone() } }
+    let commands: Vec<zonda.proto.Command> = [.RemoveDeliverable { deliverable_id: deliverable_id.clone() }]
+    let shared = false
+    for id in project.deliverables.keys_view() {
+        if id != deliverable_id && project.deliverables.get_view(id) is .Some(other) && other.composition_id == one.composition_id { shared = true }
+    }
+    if !shared && project.compositions.contains(one.composition_id) { commands.push(.RemoveComposition { composition_id: one.composition_id.clone() }) }
+    one_step(tx_label, move commands)?
 }
 
 /// Builds an atomic, undoable `Transaction` renaming an existing `Deliverable`.
@@ -463,7 +512,7 @@ priv fn sanitize_deliverable_name(raw: str) -> str fails { DeliverableActionErro
 priv fn sanitize_page_name(raw: str) -> str {
     let trimmed = trim_unicode(raw)
     if trimmed == "" || zonda.doc.contains_nul(raw) {
-        "Page 1"
+        "Page"
     } else {
         trimmed
     }

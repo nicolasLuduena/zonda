@@ -326,22 +326,8 @@ canvas-tx-scale-layer = Scale layer
 canvas-selection-readout = Layer { $name } · X { $x } · Y { $y } · Scale { $scaleX }% × { $scaleY }%
 
 # Left Sidebar Deliverables management (U3a)
-deliverables-create-name-placeholder = New deliverable name…
-deliverables-create-static = + Static
-deliverables-create-static-tooltip = New static Deliverable: an image or a set of pages
-deliverables-create-timed = + Timed
-deliverables-create-timed-tooltip = New timed Deliverable: a video with a timeline
 deliverables-rename-button = Rename
-deliverables-rename-tooltip = Rename deliverable { $name }
 deliverables-rename-placeholder = New name…
-deliverables-rename-confirm = Save
-deliverables-rename-cancel = Cancel
-deliverables-empty-hint = No deliverables yet. Create a static or timed deliverable above.
-deliverables-default-page-name = Page 1
-deliverables-default-static-name = Static Deliverable { $index }
-deliverables-default-timed-name = Timed Deliverable { $index }
-deliverables-tx-create-static = Create static deliverable
-deliverables-tx-create-timed = Create timed deliverable
 deliverables-tx-rename = Rename deliverable
 deliverables-active-indicator = { $name } · { $kind }
 deliverables-active-none = No active deliverable
@@ -1034,3 +1020,40 @@ palette-clip-later = Move later
 palette-clip-remove = Remove and close the gap
 cmd-look-light = Switch to the light look
 cmd-look-dark = Switch to the dark look
+
+# R3: the left pane, Project and Media.
+outputs-new = New
+outputs-new-tooltip = Make something new
+outputs-empty = What do you want to make? It will be listed here.
+outputs-new-carousel = Carousel
+outputs-new-poster = Poster
+outputs-new-reel = Reel
+outputs-new-wide = Wide video
+outputs-about-carousel = Pages people swipe
+outputs-about-poster = One still image
+outputs-about-reel = Vertical video
+outputs-about-wide = For YouTube and web
+outputs-tx-new-carousel = New carousel
+outputs-tx-new-poster = New poster
+outputs-tx-new-reel = New reel
+outputs-tx-new-wide = New wide video
+outputs-page-word = Page
+outputs-kind-carousel = Carousel
+outputs-kind-poster = Poster
+outputs-kind-reel = Reel
+outputs-long-carousel = { $count ->
+    [one] Carousel, 1 page
+   *[other] Carousel, { $count } pages
+}
+outputs-long-reel = { $count ->
+    [one] Reel, 1 second
+   *[other] Reel, { $count } seconds
+}
+outputs-more = What to do with { $name }
+outputs-more-tooltip = Rename, duplicate or delete
+outputs-rename-help = Enter keeps the new name, Escape the old one
+outputs-duplicate = Duplicate
+outputs-delete = Delete
+outputs-copy-name = { $name } copy
+outputs-tx-duplicate = Duplicate { $name }
+outputs-tx-delete = Delete { $name }
