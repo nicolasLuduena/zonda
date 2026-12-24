@@ -177,6 +177,10 @@ Starter globs (test-author commits extend this list as acceptance tests and fixt
 - `crates/zondad/tests/acceptance_media_orientation_mcp.rs`
 - `crates/zonda-ui/tests/acceptance_filmstrip_orientation.rs`
 - `crates/zonda-ui/tests/acceptance_project_scoped_edits.rs`
+- `blood/apps/player/film_scrub_play_tests.blood`
+- `blood/apps/zonda_ui/panels/player/scrub_play_tests.blood`
+- `blood/apps/zonda_ui/panels/timeline/scrub_play_tests.blood`
+- `blood/apps/zonda_ui/flows/scrub_play.desk`
 
 ## Threat model and adversarial checks
 

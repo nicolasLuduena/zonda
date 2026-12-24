@@ -1,0 +1,264 @@
+/// Frozen acceptance and adversarial tests for issue #226:
+/// accurate ruler click/drag scrubbing, Play after scrub (button & Space),
+/// end-of-timeline Play auto-rewind, and live ruler timecode readout.
+namespace zonda_ui.panels.timeline
+
+priv const SCRUB_PLAY_PROJECT_JSON: str = """
+{
+  "schema_version": 1,
+  "title": "Scrub Play Studio",
+  "created_at": "2026-12-15T00:00:00Z",
+  "updated_at": "2026-12-15T00:00:00Z",
+  "media": {
+    "media-video": {
+      "id": "media-video",
+      "kind": "video",
+      "storage": "copied_asset",
+      "asset_path": "assets/reel.mp4",
+      "sha256": "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
+      "size_bytes": 1024,
+      "width": 128,
+      "height": 96,
+      "duration": 1411200000
+    }
+  },
+  "compositions": {
+    "comp-reel": {
+      "id": "comp-reel",
+      "name": "Launch Reel",
+      "body": {
+        "kind": "timed",
+        "timeline": {
+          "width": 128,
+          "height": 96,
+          "background": {"r": 0.0627451, "g": 0.07058824, "b": 0.08627451, "a": 1.0},
+          "frame_rate": {"num": 30, "den": 1},
+          "duration": 1411200000,
+          "tracks": [
+            {
+              "id": "track-v1",
+              "name": "Video 1",
+              "kind": "video",
+              "visible": true,
+              "clips": [
+                {
+                  "id": "clip-v1",
+                  "name": "Hero Shot",
+                  "media_id": "media-video",
+                  "timeline_in": 0,
+                  "duration": 1411200000,
+                  "source_in": 0,
+                  "playback_rate": {"num": 1, "den": 1},
+                  "opacity": 1.0,
+                  "transform": {"x": 64.0, "y": 48.0, "scale_x": 1.0, "scale_y": 1.0, "rotation_deg": 0.0}
+                }
+              ]
+            }
+          ]
+        }
+      }
+    }
+  },
+  "deliverables": {
+    "a-reel": {"id": "a-reel", "name": "Reel Master", "composition_id": "comp-reel", "format": "mp4", "width": 128, "height": 96}
+  }
+}
+"""
+
+priv fn scrub_stage(
+    mode: zonda.layout.WorkspaceMode = .EditorFirst,
+    w: f32 = zonda_ui.WINDOW_W,
+    h: f32 = zonda_ui.WINDOW_H,
+) -> probe.Stage<zonda_ui.Shell, zonda_ui.Msg> fails { zonda.i18n.Error, zonda.doc.DocError } {
+    let cfg = zonda_ui.LaunchConfig {
+        locale: .Some("en"),
+        layout: .Some(mode),
+        deliverable: .Some("a-reel"),
+    }
+    let shell = zonda_ui.Shell.new(cfg, true)?
+    let stage: probe.Stage<zonda_ui.Shell, zonda_ui.Msg> = probe.Stage.open(move shell, w, h)
+    let proj = zonda.doc.Project.from_json_str(SCRUB_PLAY_PROJECT_JSON)?
+    let dir = "/projects/ScrubPlayStudio"
+    let m = zonda_ui.Mirror {
+        project_dir: dir.clone(),
+        revision: 0u64,
+        can_undo: false,
+        can_redo: false,
+        project: move proj,
+        project_json: SCRUB_PLAY_PROJECT_JSON.clone(),
+    }
+    let pic = zonda_ui.Picture {
+        recent: [zonda_ui.Recent { path: dir.clone(), title: "Scrub Play Studio" }],
+        mirror: .Some(move m),
+        ws_live: true,
+        commands_json: "",
+        enabled_commands: [],
+    }
+    stage.app.take_in(.Connected { pid: 1u32, port: 2u16, picture: move pic })
+    stage.app.errands.clear()
+    stage.scene.invalidate()
+    stage.pass(0.1)
+    stage
+}
+
+priv fn scrub_ms(n: i64) -> zonda.time.Ticks { zonda.time.Ticks.new(n * 705_600i64) }
+
+/// Collects all visible text inside `timeline-ruler-row` regardless of internal child key naming.
+priv fn ruler_row_texts(t: probe.Tree) -> str {
+    let parts: Vec<str> = []
+    for e in t.elements {
+        if !e.exiting && e.path.contains("/timeline-ruler-row/") {
+            if e.text is .Some(txt) && txt != "" {
+                parts.push(txt.clone())
+            }
+        }
+    }
+    std.text.join(parts, " ")
+}
+
+/// Clicks `video-playhead-track` at normalized horizontal fraction `frac` of its presented rect.
+priv fn click_ruler_at(mut stage: probe.Stage<zonda_ui.Shell, zonda_ui.Msg>, frac: f64) fails { probe.Refused } {
+    let track = stage.get("video-playhead-track")?.rect
+    let x = track[0] + track[2] * frac
+    let y = track[1] + track[3] * 0.5
+    stage.play("[{\"t\": 0.02, \"type\": \"tap\", \"x\": $x, \"y\": $y, \"hold\": 0.02}]")?
+}
+
+/// Drags `video-playhead-track` from `from_frac` to `to_frac` of its presented rect.
+priv fn drag_ruler(mut stage: probe.Stage<zonda_ui.Shell, zonda_ui.Msg>, from_frac: f64, to_frac: f64) fails { probe.Refused } {
+    let track = stage.get("video-playhead-track")?.rect
+    let x0 = track[0] + track[2] * from_frac
+    let dx = track[2] * (to_frac - from_frac)
+    let y = track[1] + track[3] * 0.5
+    stage.play("[{\"t\": 0.02, \"type\": \"drag\", \"x\": $x0, \"y\": $y, \"dx\": $dx, \"dur\": 0.08}]")?
+}
+
+test "issue 226: ruler timecode readout updates live on scrub instead of staying frozen at 00:00:00.000" {
+    let stage = scrub_stage()?
+    assert stage.tree().warnings == []
+
+    let initial_tc = ruler_row_texts(stage.tree())
+    assert initial_tc.contains("00:00:00.000")
+
+    for frac in [0.25f64, 0.50, 1.00] {
+        drag_ruler(mut stage, 0.10, frac)?
+        let at = stage.app.desk.playhead
+        let expected_tc = format_timecode(at)
+        assert at == stage.app.panels.player.at
+        assert expected_tc != "00:00:00.000"
+
+        let tree = stage.tree()
+        assert tree.warnings == []
+        let ruler_tc = ruler_row_texts(tree)
+        assert ruler_tc.contains(expected_tc)
+        assert stage.get("video-hud-timecode")?.text == .Some(expected_tc)
+    }
+
+    // Scrubbing back to 0 updates the ruler timecode back to 00:00:00.000.
+    drag_ruler(mut stage, 0.50, -0.20)?
+    assert stage.app.desk.playhead == zonda.time.ZERO
+    assert ruler_row_texts(stage.tree()).contains("00:00:00.000")
+}
+
+test "issue 226: ruler click and drag map accurately to track bounds across layout modes and splitter resize" {
+    let duration = scrub_ms(2000)
+
+    for mode in [zonda.layout.WorkspaceMode.EditorFirst, zonda.layout.WorkspaceMode.ChatFirst] {
+        let stage = scrub_stage(mode)?
+        let track = stage.get("video-playhead-track")?.rect
+        assert track[2] > 100.0
+
+        // Single clicks at 25%, 50%, 75% compute exact fractions relative to the track bounds.
+        for (frac, want_ms) in [(0.25f64, 500i64), (0.50, 1000), (0.75, 1500)] {
+            click_ruler_at(mut stage, frac)?
+            let got = stage.app.desk.playhead
+            assert (got.value - scrub_ms(want_ms).value).abs() <= scrub_ms(20).value
+
+            let fill = stage.get("video-playhead-fill")?.rect
+            let needle = stage.get("video-playhead-needle")?.rect
+            let expected_fill_w = track[2] * frac
+            assert (fill[2] - expected_fill_w).abs() <= 4.0
+            let expected_needle_x = track[0] + std.num.max(track[2] - PLAYHEAD_NEEDLE_W.to_f64(), 0.0) * frac
+            assert (needle[0] - expected_needle_x).abs() <= 4.0
+        }
+
+        // Dragging past left/right edges clamps cleanly to [0, duration].
+        drag_ruler(mut stage, 0.50, 1.30)?
+        assert stage.app.desk.playhead == duration
+        drag_ruler(mut stage, 0.50, -0.30)?
+        assert stage.app.desk.playhead == zonda.time.ZERO
+    }
+
+    // Adversarial: resize splitter so the canvas pane shifts and narrows; scrub must use updated bounds.
+    let stage = scrub_stage(.EditorFirst)?
+    let track_before = stage.get("video-playhead-track")?.rect
+    stage.play("[{\"t\": 0.02, \"type\": \"drag\", \"key\": \"splitter-left-center\", \"dx\": 80, \"dur\": 0.08}]")?
+    let track_after = stage.get("video-playhead-track")?.rect
+    assert track_after[0] > track_before[0] + 40.0 && track_after[2] < track_before[2] - 40.0
+
+    drag_ruler(mut stage, 0.15, 0.50)?
+    assert (stage.app.desk.playhead.value - scrub_ms(1000).value).abs() <= scrub_ms(20).value
+    drag_ruler(mut stage, 0.50, 0.25)?
+    assert (stage.app.desk.playhead.value - scrub_ms(500).value).abs() <= scrub_ms(20).value
+}
+
+test "issue 226: drag scrub to 25% / 50% / 100% then Play via button and Space, rewinding at 100%" {
+    let stage = scrub_stage()?
+    let duration = scrub_ms(2000)
+
+    // 25% scrub -> Play button keeps scrubbed timestamp and starts playing.
+    drag_ruler(mut stage, 0.10, 0.25)?
+    let at_25 = stage.app.desk.playhead
+    assert !stage.app.panels.player.playing
+    assert (at_25.value - scrub_ms(500).value).abs() <= scrub_ms(20).value
+    stage.play("[{\"t\": 0.02, \"type\": \"tap\", \"key\": \"btn-transport-play-pause\"}]")?
+    assert stage.app.panels.player.playing
+    assert stage.app.desk.playhead == at_25
+    assert stage.get("video-hud-status")?.text == .Some("PLAYING")
+
+    // Scrubbing while already playing pauses, then Space resumes from the new 50% position.
+    drag_ruler(mut stage, 0.25, 0.50)?
+    let at_50 = stage.app.desk.playhead
+    assert !stage.app.panels.player.playing
+    assert (at_50.value - scrub_ms(1000).value).abs() <= scrub_ms(20).value
+    stage.play("[{\"t\": 0.02, \"type\": \"type\", \"text\": \" \"}]")?
+    assert stage.app.panels.player.playing
+    assert stage.app.desk.playhead == at_50
+    assert stage.get("video-hud-status")?.text == .Some("PLAYING")
+
+    // 100% scrub (pinned at end) -> Play button automatically rewinds to 0 and starts playing.
+    drag_ruler(mut stage, 0.50, 1.15)?
+    assert !stage.app.panels.player.playing
+    assert stage.app.desk.playhead == duration
+    stage.play("[{\"t\": 0.02, \"type\": \"tap\", \"key\": \"btn-transport-play-pause\"}]")?
+    assert stage.app.panels.player.playing
+    assert stage.app.panels.player.at == zonda.time.ZERO
+    assert stage.app.desk.playhead == zonda.time.ZERO
+    assert stage.get("video-hud-status")?.text == .Some("PLAYING")
+    assert ruler_row_texts(stage.tree()).contains("00:00:00.000")
+
+    // 100% scrub again -> Space automatically rewinds to 0 and starts playing.
+    drag_ruler(mut stage, 0.25, 1.15)?
+    assert !stage.app.panels.player.playing
+    assert stage.app.desk.playhead == duration
+    stage.play("[{\"t\": 0.02, \"type\": \"type\", \"text\": \" \"}]")?
+    assert stage.app.panels.player.playing
+    assert stage.app.panels.player.at == zonda.time.ZERO
+    assert stage.app.desk.playhead == zonda.time.ZERO
+    assert stage.get("video-hud-status")?.text == .Some("PLAYING")
+}
+
+test "issue 226: 1280x800 EditorFirst desk geometry aligns with scrub_play.desk hit targets" {
+    let stage = scrub_stage(.EditorFirst, 1280.0, 800.0)?
+    let track = stage.get("video-playhead-track")?.rect
+    let play_btn = stage.get("btn-transport-play-pause")?.rect
+
+    // Verify Play button hit target (304, 573) lies strictly inside btn-transport-play-pause.
+    assert 304.0 >= play_btn[0] && 304.0 <= play_btn[0] + play_btn[2]
+    assert 573.0 >= play_btn[1] && 573.0 <= play_btn[1] + play_btn[3]
+
+    // Verify ruler drag y=632 and 10%/25%/50% x coordinates lie inside video-playhead-track.
+    assert 632.0 >= track[1] && 632.0 <= track[1] + track[3]
+    assert 431.0 > track[0] && 515.0 > track[0] && 653.0 < track[0] + track[2]
+    assert 935.0 >= track[0] + track[2]
+}
