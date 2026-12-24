@@ -492,21 +492,116 @@ test "a message on its way is shown and can be cancelled, and another chat takes
     s.scene.invalidate()
     s.pass(0.1)
     s.play("[{\"key\": \"chat-send-btn\"}]")?
-    assert s.app.panels.chat.pending_prompts.len() == 2
+    assert s.app.panels.chat.sending.len() == 2
 
     // The first chat's agent does not start. That is nothing for the chat on screen.
     s.app.panels.chat.composer_input = ""
-    hear(mut s.app.panels.chat, .Answer { tag: prompt_tag_for("one"), result: .Err("agent offline") }, s.app.desk, mut out)
+    hear(mut s.app.panels.chat, .Answer { tag: s.app.panels.chat.sending[0].tag.clone(), result: .Err("agent offline") }, s.app.desk, mut out)
     assert s.app.panels.chat.composer_input == "" && s.app.panels.chat.is_sending()
     let ack = "{\"project_dir\":${zonda_ui.json_text(dir)},\"thread_id\":\"two\",\"turn_id\":\"turn-2\",\"turn_index\":2}"
-    hear(mut s.app.panels.chat, .Answer { tag: prompt_tag_for("two"), result: .Ok(ack) }, s.app.desk, mut out)
+    hear(mut s.app.panels.chat, .Answer { tag: s.app.panels.chat.sending[0].tag.clone(), result: .Ok(ack) }, s.app.desk, mut out)
     assert !s.app.panels.chat.is_sending()
     assert s.app.panels.chat.pane.active_thread() is .Some(t) && t.id == "two" && t.turns.len() == 2
 
     // Its own chat gets the message back.
     hear(mut s.app.panels.chat, .Answer { tag: TAG_GET, result: .Ok(chat_body(dir, old_chat("one"), .None)) }, s.app.desk, mut out)
-    assert s.app.panels.chat.composer_input == "First" && s.app.panels.chat.pending_prompts.is_empty()
+    assert s.app.panels.chat.composer_input == "First" && s.app.panels.chat.unsent.is_empty()
     assert has_recap_notice(mut s)
+}
+
+/// A stage with chat "one" open, whose message "First" is on its way, and the tag of that request.
+priv fn sending_stage() -> (probe.Stage<zonda_ui.Shell, zonda_ui.Msg>, str) fails { zonda.i18n.Error, zonda.doc.DocError, probe.Refused } {
+    let s = composer_stage(zonda_ui.LaunchConfig { chat_prompt: .Some("First") })?
+    show_chat(mut s, "one")
+    let tag = send(mut s)?
+    (move s, tag)
+}
+
+priv fn show_chat(mut s: probe.Stage<zonda_ui.Shell, zonda_ui.Msg>, id: str) {
+    let out = zonda_ui.Out.new()
+    hear(mut s.app.panels.chat, .Answer { tag: TAG_GET, result: .Ok(chat_body(s.app.desk.project_dir() ?? "", old_chat(id), .None)) }, s.app.desk, mut out)
+}
+
+/// Clicks Send, and answers the tag of what the daemon is asked.
+priv fn send(mut s: probe.Stage<zonda_ui.Shell, zonda_ui.Msg>) -> str fails { probe.Refused } {
+    s.app.errands.clear()
+    s.scene.invalidate()
+    s.pass(0.1)
+    s.play("[{\"key\": \"chat-send-btn\"}]")?
+    for e in s.app.errands { if e.ask is .Call { tag, route, .. } && (route == "/v1/chats/prompt" || route == "/v1/chats/start") { return tag.clone() } }
+    ""
+}
+
+/// Hands the chat panel an answer, and answers the routes it asks for then.
+priv fn answered(mut s: probe.Stage<zonda_ui.Shell, zonda_ui.Msg>, tag: str, move result: Result<str, str>) -> Vec<str> {
+    let out = zonda_ui.Out.new()
+    hear(mut s.app.panels.chat, .Answer { tag: tag.clone(), result }, s.app.desk, mut out)
+    [route.clone() for (_, ask) in out.take() if ask is .Call { route, .. }]
+}
+
+/// Whether the composer has a button to cancel. Otherwise it has the one to send.
+priv fn can_cancel(mut s: probe.Stage<zonda_ui.Shell, zonda_ui.Msg>) -> bool {
+    s.scene.invalidate()
+    s.pass(0.1)
+    s.tree().find("chat-cancel-btn") is .Some(_)
+}
+
+test "a message that fails or arrives while a new chat is made leaves that chat alone" {
+    let (s, tag) = sending_stage()?
+    let out = zonda_ui.Out.new()
+    let cmds = ui.Cmds.new<zonda_ui.Msg>()
+    on(mut s.app.panels.chat, .NewThread, s.app.desk, mut out, mut cmds)
+    let _ = answered(mut s, tag, .Err("agent offline"))
+    assert s.app.panels.chat.composer_input == "" && s.app.panels.chat.pane.chat_error_val is .None
+    // Its own chat has it back once it is open.
+    show_chat(mut s, "one")
+    assert s.app.panels.chat.composer_input == "First" && s.app.panels.chat.pane.chat_error_val is .Some(_)
+
+    let (s, tag) = sending_stage()?
+    on(mut s.app.panels.chat, .NewThread, s.app.desk, mut out, mut cmds)
+    let ack = "{\"project_dir\":${zonda_ui.json_text(s.app.desk.project_dir() ?? "")},\"thread_id\":\"one\",\"turn_id\":\"turn-2\",\"turn_index\":2}"
+    assert answered(mut s, tag, .Ok(ack)) == ["/v1/chats/list"]
+}
+
+test "while a chat is made another one can be used, and stays open" {
+    let s = composer_stage(zonda_ui.LaunchConfig { chat_prompt: .Some("First") })?
+    let start = send(mut s)?
+    assert can_cancel(mut s)
+    show_chat(mut s, "two")
+    assert !can_cancel(mut s) && has_recap_notice(mut s)
+    let asked = answered(mut s, start, .Ok(chat_body(s.app.desk.project_dir() ?? "", unit_empty_thread("new"), .None)))
+    assert asked == ["/v1/chats/prompt"]
+    assert s.app.panels.chat.pane.active_thread() is .Some(t) && t.id == "two"
+    assert !can_cancel(mut s)
+}
+
+test "a message that failed can be sent again, even when its chat cannot be read" {
+    let (s, tag) = sending_stage()?
+    let _ = answered(mut s, tag, .Err("agent offline"))
+    let _ = answered(mut s, refresh_tag_for("one"), .Err("agent offline"))
+    assert s.app.panels.chat.composer_input == "First"
+    assert !can_cancel(mut s)
+    assert send(mut s)? != ""
+}
+
+test "a message does not stay on its way when the daemon is gone, and the next one is not mistaken for it" {
+    let (s, tag) = sending_stage()?
+    let out = zonda_ui.Out.new()
+    hear(mut s.app.panels.chat, .Disconnected, s.app.desk, mut out)
+    assert !can_cancel(mut s)
+    s.app.panels.chat.composer_input = "Second"
+    let _ = send(mut s)?
+    let _ = answered(mut s, tag, .Err("the daemon is gone"))
+    assert s.app.panels.chat.composer_input == "First" && can_cancel(mut s)
+
+    // Nor is that of another project, which has a chat with the same id.
+    let (s, tag) = sending_stage()?
+    hear(mut s.app.panels.chat, .ProjectChanged, s.app.desk, mut out)
+    show_chat(mut s, "one")
+    s.app.panels.chat.composer_input = "Second"
+    let _ = send(mut s)?
+    let _ = answered(mut s, tag, .Err("agent offline"))
+    assert s.app.panels.chat.composer_input == "" && can_cancel(mut s)
 }
 
 test "failed_prompt_restores_text_only_when_composer_empty_and_restores_attachments" {
@@ -518,12 +613,12 @@ test "failed_prompt_restores_text_only_when_composer_empty_and_restores_attachme
     // Submit prompt -> composer clears, pending prompt & attachment held.
     s.play("[{\"key\": \"chat-send-btn\"}]")?
     assert s.app.panels.chat.composer_input == ""
-    assert s.app.panels.chat.pending_prompts[0].prompt == "Draft prompt"
+    assert s.app.panels.chat.sending[0].prompt == "Draft prompt"
 
     // Case 1: User already typed a new draft before failure arrives -> keep user's new text, still restore attachment.
     s.app.panels.chat.composer_input = "New draft"
     let out = zonda_ui.Out.new()
-    hear(mut s.app.panels.chat, .Answer { tag: TAG_PROMPT_START, result: .Err("daemon busy") }, s.app.desk, mut out)
+    hear(mut s.app.panels.chat, .Answer { tag: s.app.panels.chat.sending[0].tag.clone(), result: .Err("daemon busy") }, s.app.desk, mut out)
     assert s.app.panels.chat.composer_input == "New draft"
     assert pane_staged_attachments(s.app.panels.chat.pane).len == 1u64
     assert !s.app.panels.chat.is_sending()
@@ -535,7 +630,7 @@ test "failed_prompt_restores_text_only_when_composer_empty_and_restores_attachme
     s.play("[{\"key\": \"chat-send-btn\"}]")?
     assert s.app.panels.chat.composer_input == ""
     let out2 = zonda_ui.Out.new()
-    hear(mut s.app.panels.chat, .Answer { tag: TAG_PROMPT_START, result: .Err("agent offline") }, s.app.desk, mut out2)
+    hear(mut s.app.panels.chat, .Answer { tag: s.app.panels.chat.sending[0].tag.clone(), result: .Err("agent offline") }, s.app.desk, mut out2)
     assert s.app.panels.chat.composer_input == "Second attempt"
 }
 

@@ -27,16 +27,16 @@ pub struct PendingChatConfig {
 }
 
 pub struct PendingChatPrompt {
+    /// What its answer comes back under. No other message has the same.
+    pub tag: str = ""
     pub thread_id: Option<str> = .None
     pub profile: zonda.chats.AgentProfileKind
     pub prompt: str
     pub attachments: Vec<ChatAttachmentInput> = []
     pub workspace_context: WorkspaceContextPayload
     pub staged: Vec<StagedChatAttachment> = []
-    /// The chat itself is being made.
-    pub is_starting: bool = false
-    /// Why it was not sent, when another chat was open by then.
-    pub failure: Option<str> = .None
+    /// The daemon went away meanwhile. An answer still comes, as a rule that it failed.
+    pub is_lost: bool = false
 }
 
 pub struct State {
@@ -58,8 +58,11 @@ pub struct State {
     pub composer_input: str = ""
     /// Transient picker and attach popover state.
     pub composer_ui: ChatComposerUiState = ChatComposerUiState {}
-    /// Messages on their way, at most one of each chat. The daemon answers once the agent has it.
-    pub pending_prompts: Vec<PendingChatPrompt> = []
+    /// Messages on their way. The daemon answers once the agent has one.
+    pub sending: Vec<PendingChatPrompt> = []
+    /// Messages that could not be sent, and why, until their chats are open again.
+    pub unsent: Vec<(PendingChatPrompt, str)> = []
+    pub messages_so_far: u64 = 0
     pub pending_config: Option<PendingChatConfig> = .None
     pub mock_config_check_pending: bool = false
     /// Active `(thread_id, turn_id)` currently open in Before/After Compare mode (U10/U18).
@@ -382,27 +385,25 @@ priv fn refresh_tag_for(thread_id: str) -> str {
     "${TAG_REFRESH}:${thread_id}"
 }
 
-priv fn prompt_tag_for(thread_id: str) -> str {
-    "${TAG_PROMPT}:${thread_id}"
-}
-
-priv fn prompt_tag_thread_id(tag: str) -> Option<str> {
-    let prefix = "${TAG_PROMPT}:"
-    if tag.starts_with(prefix) { .Some("${tag[prefix.len()..]}") } else { .None }
+/// The chat on screen, which may still have to be made.
+priv fn State.shown_chat(s: State) -> Option<str> {
+    match s.pane.active_thread() { .Some(t) => .Some(t.id.clone()), .None => s.pane.preferred_thread_id() }
 }
 
 /// Whether a message of the chat on screen is on its way.
 fn State.is_sending(s: State) -> bool {
-    let shown: Option<str> = match s.pane.active_thread() { .Some(t) => .Some(t.id.clone()), .None => s.pane.preferred_thread_id() }
-    s.pending_prompts.any(|p| p.failure is .None && (p.is_starting || p.thread_id == shown))
+    let shown = s.shown_chat()
+    s.sending.any(|p| !p.is_lost && p.thread_id == shown)
 }
 
-/// Takes out the message that is on its way to `thread_id`, or that waits for its chat with `None`.
-priv fn State.take_pending(mut s: State, thread_id: Option<str>) -> Option<PendingChatPrompt> {
-    for i in 0..s.pending_prompts.len() {
-        let p = s.pending_prompts[i]
-        if p.failure is .None && (if thread_id is .None { p.is_starting } else { !p.is_starting && p.thread_id == thread_id }) { return s.pending_prompts.try_remove(i) }
-    }
+priv fn State.new_message_tag(mut s: State, kind: str) -> str {
+    s.messages_so_far += 1
+    "${kind}:${s.messages_so_far}"
+}
+
+/// Takes out the message that was sent with `tag`.
+priv fn State.take_sent(mut s: State, tag: str) -> Option<PendingChatPrompt> {
+    for i in 0..s.sending.len() { if s.sending[i].tag == tag { return s.sending.try_remove(i) } }
     .None
 }
 
@@ -757,9 +758,9 @@ priv fn submit_composer(mut s: State, desk: zonda_ui.Desk, mut out: zonda_ui.Out
         .Some(tid) => send_prompt(mut s, desk, mut out, dir, tid, move pending)
         .None => {
             let start_body = chat_start_request_body(dir, profile, create_thread_id, .None)
-            pending.is_starting = true
-            s.pending_prompts.push(move pending)
-            out.call_project_edit(desk, TAG_PROMPT_START, "/v1/chats/start", .Some(move start_body))
+            pending.tag = s.new_message_tag(TAG_PROMPT_START)
+            out.call_project_edit(desk, pending.tag, "/v1/chats/start", .Some(move start_body))
+            s.sending.push(move pending)
         }
     }
 }
@@ -773,9 +774,9 @@ priv fn send_prompt(mut s: State, desk: zonda_ui.Desk, mut out: zonda_ui.Out, di
         show_sent(mut s, desk, thread_id, "turn-${index}", index, pending)
     }
     pending.thread_id = .Some(thread_id.clone())
-    pending.is_starting = false
-    s.pending_prompts.push(move pending)
-    out.call_project_edit(desk, prompt_tag_for(thread_id), "/v1/chats/prompt", .Some(move body))
+    pending.tag = s.new_message_tag(TAG_PROMPT)
+    out.call_project_edit(desk, pending.tag, "/v1/chats/prompt", .Some(move body))
+    s.sending.push(move pending)
 }
 
 /// Shows a message that was sent as a running turn, in the thread on screen.
@@ -788,16 +789,14 @@ priv fn show_sent(mut s: State, desk: zonda_ui.Desk, thread_id: str, turn_id: st
 }
 
 /// Puts a message that was not sent back into the composer. In another chat's composer it has no
-/// business, so then it waits for its own chat.
+/// business, so then it waits for its own chat, if there is one.
 priv fn restore_failed_submit(mut s: State, desk: zonda_ui.Desk, mut out: zonda_ui.Out, move pending: PendingChatPrompt, reason: str) {
-    let is_shown = match s.pane.active_thread() { .Some(shown) => pending.thread_id == .Some(shown.id.clone()), .None => true }
-    if !pending.is_starting && !is_shown {
-        pending.failure = .Some(reason.clone())
-        s.pending_prompts.push(move pending)
+    if !pending.tag.starts_with(TAG_PROMPT_START) && pending.thread_id != s.shown_chat() {
+        s.unsent.push((move pending, reason.clone()))
         return
     }
     request_chat_agent_check(mut s, desk, mut out, true)
-    // It is shown as sent.
+    s.pane.fail_running_turns(.Some(reason.clone()), true)
     request_refresh(mut s, desk, mut out)
     if s.composer_input.is_empty() {
         s.composer_input = pending.prompt.clone()
@@ -807,9 +806,10 @@ priv fn restore_failed_submit(mut s: State, desk: zonda_ui.Desk, mut out: zonda_
     s.pane.set_chat_error(.Some(desk.say_about("chat-action-failed", "reason", reason)))
 }
 
-priv fn request_start_thread(desk: zonda_ui.Desk, mut out: zonda_ui.Out, profile: zonda.chats.AgentProfileKind) {
+priv fn request_start_thread(s: State, desk: zonda_ui.Desk, mut out: zonda_ui.Out) {
     let .Some(dir) = desk.project_dir() else { return }
-    let body = "{\"project_dir\":${zonda_ui.json_text(dir)},\"profile\":${zonda_ui.json_text(profile_as_str(profile))}}"
+    // A message that is sent before the answer goes to the same chat.
+    let body = chat_start_request_body(dir, s.pane.selected_profile(), s.pane.preferred_thread_id(), .None)
     out.call_project_edit(desk, TAG_START, "/v1/chats/start", .Some(move body))
 }
 
@@ -889,7 +889,7 @@ pub fn on(mut s: State, msg: Msg, desk: zonda_ui.Desk, mut out: zonda_ui.Out, mu
             let (entropy, pid_mix) = thread_id_entropy(s, desk)
             let _ = s.pane.ensure_preferred_thread_id(entropy, pid_mix)
             if desk.is_connected() && desk.project_dir().is_some() {
-                request_start_thread(desk, mut out, s.pane.selected_profile())
+                request_start_thread(s, desk, mut out)
             }
         }
         .RefreshList => request_list(desk, mut out)
@@ -1050,7 +1050,8 @@ pub fn hear(mut s: State, event: zonda_ui.Event, desk: zonda_ui.Desk, mut out: z
             s.retire_all_preview_images()
             s.refresh_pending = .None
             s.composer_ui.close_all()
-            s.pending_prompts.clear()
+            s.sending.clear()
+            s.unsent.clear()
             s.pending_config = .None
             s.mock_config_check_pending = false
             s.comparing_turn = .None
@@ -1085,6 +1086,7 @@ pub fn hear(mut s: State, event: zonda_ui.Event, desk: zonda_ui.Desk, mut out: z
             s.mock_config_check_pending = false
             s.undo_in_flight = false
             s.bootstrapped_for = .None
+            for lost in mut s.sending { lost.is_lost = true }
         }
         .LocaleChanged => {
             request_active_skills(desk, mut out)
@@ -1124,8 +1126,8 @@ pub fn hear(mut s: State, event: zonda_ui.Event, desk: zonda_ui.Desk, mut out: z
                 }
             } else if tag == TAG_CANCEL {
                 s.pane.set_cancel_requested(false)
-            } else if tag == TAG_PROMPT_START || prompt_tag_thread_id(tag) is .Some(_) {
-                let _ = s.take_pending(prompt_tag_thread_id(tag))
+            } else if tag.starts_with(TAG_PROMPT) {
+                let _ = s.take_sent(tag)
             } else if tag == TAG_CONFIG_START || config_tag_profile(tag).is_some() {
                 s.pending_config = .None
             } else if agent_check_tag_profile(tag) is .Some(profile) {
@@ -1331,8 +1333,8 @@ priv fn handle_answer(
         }
         return
     }
-    if tag == TAG_PROMPT_START {
-        let .Some(pending) = s.take_pending(.None) else { return }
+    if tag.starts_with(TAG_PROMPT_START) {
+        let .Some(pending) = s.take_sent(tag) else { return }
         let .Some(dir) = desk.project_dir() else {
             restore_failed_submit(mut s, desk, mut out, move pending, "no active project")
             return
@@ -1344,7 +1346,7 @@ priv fn handle_answer(
                     .Ok(snap) => {
                         let tid = snap.thread.id.clone()
                         s.pane.list_thread(snap.thread)
-                        s.pane.apply_thread_snapshot(move snap.thread, snap.live_sequence, snap.continues_with)
+                        if pending.thread_id == s.shown_chat() { s.pane.apply_thread_snapshot(move snap.thread, snap.live_sequence, snap.continues_with) }
                         .Some(tid)
                     }
                     .Err(_) => pending.thread_id.clone(),
@@ -1366,17 +1368,16 @@ priv fn handle_answer(
         send_prompt(mut s, desk, mut out, dir, tid, move pending)
         return
     }
-    if prompt_tag_thread_id(tag) is .Some(thread_id) {
+    if tag.starts_with(TAG_PROMPT) {
         // Without one, another project was opened meanwhile.
-        let .Some(pending) = s.take_pending(.Some(thread_id)) else { return }
+        let .Some(pending) = s.take_sent(tag) else { return }
         match result {
             .Ok(body) => {
                 let decoded = try decode_chat_prompt_ack(body)
                 match decoded {
                     .Ok(ack) => {
                         if desk.is_open(ack.project_dir) {
-                            let is_shown = match s.pane.active_thread() { .Some(shown) => shown.id == ack.thread_id, .None => true }
-                            if is_shown {
+                            if s.shown_chat() == .Some(ack.thread_id.clone()) {
                                 show_sent(mut s, desk, ack.thread_id, ack.turn_id, ack.turn_index, pending)
                                 request_thread(desk, mut out, ack.thread_id)
                             }
@@ -1444,11 +1445,9 @@ priv fn handle_answer(
                         if switched {
                             s.turn_scroll_y = 0.0
                             s.scrolled_by_hand = false
-                            let shown = s.pane.active_thread() ?? return
-                            for i in 0..s.pending_prompts.len() {
-                                if s.pending_prompts[i].thread_id != .Some(shown.id.clone()) { continue }
-                                let .Some(reason) = s.pending_prompts[i].failure.clone() else { continue }
-                                let failed = s.pending_prompts.try_remove(i) ?? break
+                            for i in 0..s.unsent.len() {
+                                if s.unsent[i].0.thread_id != s.shown_chat() { continue }
+                                let (failed, reason) = s.unsent.try_remove(i) ?? break
                                 restore_failed_submit(mut s, desk, mut out, move failed, reason)
                                 break
                             }

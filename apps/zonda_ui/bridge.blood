@@ -66,15 +66,16 @@ priv struct AgentCall { id: u64, chat: str, route: str, body: Option<str>, clien
 /// How one ended.
 priv struct AgentReply { id: u64, result: Result<str, zonda.client.ClientError> }
 
-priv linear struct AgentTask { id: u64, chat: str, route: str, started: u64, task: std.tasks.Task<(), std.tasks.NoError> }
+priv linear struct AgentTask { id: u64, project_dir: Option<str>, chat: str, route: str, started: u64, task: std.tasks.Task<(), std.tasks.NoError> }
 
-/// The chat that `order` may start an agent for. `None` for everything else.
+/// The chat that `order` may start an agent for, as its project and id. `None` for everything else.
 priv fn chat_to_start(order: Order) -> Option<str> {
     let .Call { route, body: .Some(body) } = order else { return .None }
     if route != "/v1/chats/prompt" && route != "/v1/chats/config" { return .None }
     let parsed = std.json.Value.parse(body) ?? return .None
     let id = parsed.get_view("thread_id") ?? return .None
-    id.as_str()
+    let project = parsed.get_view("project_dir") ?? return .None
+    .Some("${project.encode()} ${id.encode()}")
 }
 
 struct Worker {
@@ -129,6 +130,8 @@ fn work(
         let running = Vec.new_linear<AgentTask>()
         // Requests about a chat that has a call running. They keep their order.
         let held: Vec<Request> = []
+        // When to try for an event stream again.
+        let retry_at = std.sys.Clock.now() + IDLE_NS
         loop {
             if dev_active is .Some(flag) { w.trace_enabled = zonda_ui.dev.is_active(flag) }
             while replies.try_recv() is .Ok(reply) { w.end_call(mut running, move reply, mut ws, news) }
@@ -144,7 +147,7 @@ fn work(
                     if got is .Err(.Closed) { break }
                     if move got is .Ok(request) { next = .Some(move request) }
                 } else {
-                    let got = orders.recv_timeout(IDLE_NS)
+                    let got = orders.recv_timeout(if running.is_empty() { IDLE_NS } else { LISTEN_MS * 1_000_000 })
                     if got is .Err(.Closed) { break }
                     if move got is .Ok(request) { next = .Some(move request) }
                 }
@@ -156,7 +159,7 @@ fn work(
                 if chat is .Some(id) && w.client is .Some(client) && request.order is .Call { route, body } {
                     let started = std.sys.Clock.now()
                     let _ = calls.send(AgentCall { id: request.id, chat: id.clone(), route: route.clone(), body: body.clone(), client: client.clone(), started })
-                    running.push_linear(AgentTask { id: request.id, chat: id.clone(), route: route.clone(), started, task: fork {
+                    running.push_linear(AgentTask { id: request.id, project_dir: request.project_dir.clone(), chat: id.clone(), route: route.clone(), started, task: fork {
                         if (try calls.recv()) is .Ok(call) { let _ = replies.send(AgentReply { id: call.id, result: try call.client.call(call.route, call.body) }) }
                     } })
                     continue
@@ -164,7 +167,10 @@ fn work(
                 w.serve(move request, mut ws, news)
             }
             else if ws is .Some(_) { w.listen(mut ws, news) }
-            else if w.client is .Some(_) { w.listen_again(mut ws, news, "no event stream") }
+            else if w.client is .Some(_) && std.sys.Clock.now() >= retry_at {
+                w.listen_again(mut ws, news, "no event stream")
+                retry_at = std.sys.Clock.now() + IDLE_NS
+            }
         }
         // What was sent still arrives, but a hanging agent does not keep the program.
         let until = std.sys.Clock.now() + LAST_CALLS_NS
@@ -335,12 +341,21 @@ priv fn Worker.end_call(mut w: Worker, mut running: Vec<AgentTask>, move reply: 
     for i in 0..running.len() {
         if running[i].id != id { continue }
         let one = running.swap_remove(i) ?? return
-        let AgentTask { route, started, task, .. } = move one
+        let AgentTask { project_dir, route, started, task, .. } = move one
         std.tasks.Task.join_ok(move task)
+        if result is .Err(err) && project_dir is .Some(dir) {
+            if !w.has_open(dir) {
+                w.log_daemon("POST", route, false, started, err.message())
+                tell(news, News.Done { id, outcome: .Refused { project_dir: dir.clone() } })
+                return
+            }
+        }
         w.finish(id, "POST", route, "", started, move result, mut ws, news)
         return
     }
 }
+
+priv fn Worker.has_open(w: Worker, project_dir: str) -> bool { w.mirror is .Some(m) && m.project_dir == project_dir }
 
 /// Connects again if need be. Answers `false` when the request is refused, and says so.
 priv fn Worker.admits(mut w: Worker, r: Request, mut ws: Option<zonda.client.WsStream>, news: std.sync.Channel<News>) -> bool
@@ -354,7 +369,7 @@ priv fn Worker.admits(mut w: Worker, r: Request, mut ws: Option<zonda.client.WsS
             tell(news, w.connected(ws is .Some(_)))
         }
     }
-    if r.project_dir is .Some(dir) && !(w.mirror is .Some(m) && m.project_dir == dir) {
+    if r.project_dir is .Some(dir) && !w.has_open(dir) {
         tell(news, News.Done { id: r.id, outcome: .Refused { project_dir: dir.clone() } })
         return false
     }
