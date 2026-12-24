@@ -324,6 +324,7 @@ priv fn left(s: probe.Stage<Shell, Msg>) -> str {
     if p.transcript.find_open { on.push("find") }
     if s.app.desk.over_canvas is .Some(_) { on.push("cover") }
     if s.app.desk.typing { on.push("field") }
+    if s.app.desk.text.selection is .Some(sel) { on.push(if sel.is_held { "drag" } else { "text" }) }
     if s.app.picked() is .Some(_) { on.push("pick") }
     std.text.join(on, " ")
 }
@@ -517,4 +518,75 @@ test "the open bar keeps the name of what is picked, and hears when the pick cha
     assert s.get("palette-token")?.label == .Some("Badge")
     synced(mut s, "\"id\":\"clip-ov1\"", "\"id\":\"clip-new\"")?
     assert s.tree().find("palette-token") is .None && offered(s).is_empty()
+}
+
+// ---- Text to read, beside what is picked and what a preview shows
+
+/// A window on `output` with an answered question in the chat, and `key` picked.
+priv fn read_beside(output: str, key: str) -> probe.Stage<Shell, Msg> fails { zonda.i18n.Error, zonda.doc.DocError, probe.Refused } {
+    let s = zonda_ui.panels.layers.layers_window(output)?
+    press(mut s, key)?
+    press(mut s, "chat-tab-chat")?
+    let turn = zonda_ui.panels.chat.make_turn("turn-1", 1u64, "Make a poster", "It is ready.", .Completed)
+    s.app.panels.chat.pane.select_loaded_thread(zonda_ui.panels.chat.make_thread("thread-1", [move turn]))
+    redraw(mut s)
+    s
+}
+
+test "Escape forgets the selected text before it lets go of a layer or a clip" {
+    for (output, key) in [("a-deck", "layer-item-page-1-box-1"), ("b-reel", "timeline-clip-clip-v1")] {
+        let s = read_beside(output, key)?
+        let at = s.get("chat-turn-prompt-text-0")?.rect
+        s.play("[{\"type\": \"drag\", \"x\": ${at[0] + 0.5}, \"y\": ${at[1] + 8.0}, \"dx\": 31.2, \"dy\": 0, \"dur\": 0.1}]")?
+        assert left(s) == "text pick"
+        s.app.errands.clear()
+        hit(mut s, "c", true)?
+        assert s.app.errands.len() == 1 && s.app.errands[0].ask is .WriteClipboard { text, .. } && text == "Make"
+        for rest in ["pick", ""] { hit(mut s, "Escape")?; assert left(s) == rest }
+    }
+}
+
+test "Escape ends a selection that is still being made, and the pointer selects no more until it is pressed again" {
+    let s = read_beside("a-deck", "layer-item-page-1-box-1")?
+    let r = s.get("chat-turn-prompt-text-0")?.rect
+    let (x, y) = (r[0].to_f32() + 0.5, r[1].to_f32() + 8.0)
+    s.scene.input(mut s.app, .Move { x, y })
+    s.scene.input(mut s.app, .Down { x, y })
+    s.scene.input(mut s.app, .Move { x: x + 40.0, y })
+    assert left(s) == "drag pick"
+    hit(mut s, "Escape")?
+    assert left(s) == "pick"
+    s.scene.input(mut s.app, .Move { x: x + 70.0, y })
+    s.scene.input(mut s.app, .Up { x: x + 70.0, y })
+    assert left(s) == "pick"
+}
+
+test "selecting text in the chat changes neither the pick nor a preview, wherever the pointer ends" {
+    let s = read_beside("b-reel", "timeline-clip-clip-v1")?
+    let pick = s.app.picked()
+    s.app.desk.preview = Preview { label: "shown", mirror: s.app.desk.mirror.clone() }
+    s.app.previews.drawn = true
+    redraw(mut s)
+    for end in ["timeline-clip-clip-ov1", "timeline-lane-video-rail", "slot-canvas-viewport"] {
+        s.app.errands.clear()
+        let (a, b) = (s.get("chat-turn-markdown-0")?.rect, s.get(end)?.rect)
+        let (x, y) = (a[0] + 60.0, a[1] + 8.0)
+        s.play("[{\"type\": \"drag\", \"x\": $x, \"y\": $y, \"dx\": ${b[0] + b[2] / 2.0 - x}, \"dy\": ${b[1] + b[3] / 2.0 - y}, \"dur\": 0.1}]")?
+        assert s.app.desk.text.selected_in("chat/thread-1/chat-turn-markdown-0") is .Some(_)
+        assert s.app.picked() == pick && s.app.desk.is_previewing() && s.app.desk.preview.label == "shown"
+        assert s.app.errands.is_empty() && s.app.desk.playhead == zonda.time.ZERO
+        assert !s.app.panels.timeline.is_dragging() && !s.app.panels.canvas.manipulation.is_dragging()
+    }
+}
+
+test "selecting the message on the canvas moves nothing on the canvas" {
+    let s = read_beside("b-reel", "timeline-clip-clip-v1")?
+    s.app.panels.player.fault = .Some("no decoder for this film")
+    redraw(mut s)
+    let pick = s.app.picked()
+    s.app.errands.clear()
+    let at = s.get("video-fault")?.rect
+    s.play("[{\"type\": \"drag\", \"x\": ${at[0] + 12.5}, \"y\": ${at[1] + 16.0}, \"dx\": 60, \"dy\": 0, \"dur\": 0.1}]")?
+    assert s.app.desk.text.selected_in("video-fault") is .Some(_)
+    assert s.app.picked() == pick && !s.app.panels.canvas.manipulation.is_dragging() && s.app.errands.is_empty()
 }

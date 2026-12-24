@@ -1,0 +1,241 @@
+/// The agent: its session, and how it plays each prompt.
+namespace mock_acp
+
+/// How long a `[slow]` turn takes.
+const SLOW_MS: u64 = 5_000
+
+struct Session {
+    id: str = ""
+    cwd: str = ""
+    mcp_servers: std.json.Value = .Null
+    config: Config
+    /// The Zonda context of `session/new`, and the newest one since.
+    initial_context: Option<std.json.Value> = .None
+    context: Option<std.json.Value> = .None
+    context_text: Option<str> = .None
+    context_updates: u64 = 0
+}
+
+pub struct Agent {
+    priv options: Options
+    priv inbox: Inbox
+    priv sessions: u64 = 0
+    priv turns: u64 = 0
+    priv session: Session
+}
+
+pub fn Agent.new(move options: Options) -> Agent {
+    let config = Config.new(options.config)
+    Agent { options, inbox: Inbox.new(), session: Session { config } }
+}
+
+/// Answers messages until stdin closes or a turn ends the agent. Fails when stdout is gone or a
+/// line is too long.
+pub fn Agent.run(mut a: Agent) needs {
+    std.sys.Clock, std.sys.Fs, std.sys.Net, std.sys.Poll, std.sys.Stdio
+} fails { std.sys.IoError } {
+    while a.inbox.next(.None)? is .Message { value } {
+        let .Some(method) = text_at(value, ["method"]) else { continue }
+        // A notification gets no answer, and outside a turn there's nothing to cancel.
+        let .Some(id) = at(value, ["id"]) else { continue }
+        match method {
+            "initialize" => a.initialize(id)?,
+            "session/new" => a.open_session(id, value)?,
+            "session/set_config_option" => a.set_option(id, value)?,
+            "session/set_model" => a.set_legacy_model(id, value)?,
+            "session/set_mode" => a.set_legacy_mode(id, value)?,
+            "session/prompt" => if !a.play(id, value)? { return },
+            "session/cancel" => (),
+            _ => refuse(id, -32601, "unknown method `$method`")?,
+        }
+    }
+}
+
+priv fn Agent.initialize(a: Agent, id: std.json.Value) needs { std.sys.Stdio } fails { std.sys.IoError } {
+    let offers: Vec<str> = []
+    if a.options.mcp_http { offers.push("\"mcpCapabilities\":{\"http\":true}") }
+    if a.options.config == .Full { offers.push("\"promptCapabilities\":{\"image\":true,\"audio\":true,\"embeddedContext\":true}") }
+    respond(id, """
+        {"protocolVersion":${zonda.acp.ACP_PROTOCOL_VERSION},"agentInfo":{"name":${quote(a.options.label)},"version":${quote(zonda.acp.ACP_CLIENT_VERSION)}},
+        "agentCapabilities":{${std.text.join(offers, ",")}}}
+        """)?
+}
+
+priv fn Agent.open_session(mut a: Agent, id: std.json.Value, message: std.json.Value) needs { std.sys.Stdio } fails { std.sys.IoError } {
+    a.sessions += 1
+    let context = at(message, ["params", "_meta", "zondaContext"])
+    a.session = Session {
+        id: "mock-session-${a.sessions}",
+        cwd: text_at(message, ["params", "cwd"]) ?? "",
+        mcp_servers: at(message, ["params", "mcpServers"]) ?? .Null,
+        config: Config.new(a.options.config),
+        initial_context: context.clone(),
+        context,
+    }
+    respond(id, """
+        {"sessionId":${quote(a.session.id)}${a.session.config.session_fields()}}
+        """)?
+}
+
+priv fn Agent.set_option(mut a: Agent, id: std.json.Value, message: std.json.Value) needs { std.sys.Stdio } fails { std.sys.IoError } {
+    let option = text_at(message, ["params", "configId"])
+    let value = text_at(message, ["params", "value"])
+    if a.options.config == .Full && option is .Some(option) && value is .Some(value) {
+        if a.session.config.set(option, value) is .Some(reason) { return refuse(id, -32602, reason)? }
+        let options = a.session.config.options()
+        notify(a.session.id, """
+            {"sessionUpdate":"config_option_update","configOptions":$options}
+            """)?
+        return respond(id, """
+            {"configOptions":$options}
+            """)?
+    }
+    refuse(id, -32602, "session config option not supported in this config mode")?
+}
+
+priv fn Agent.set_legacy_model(mut a: Agent, id: std.json.Value, message: std.json.Value) needs { std.sys.Stdio } fails { std.sys.IoError } {
+    if a.options.config != .Legacy { return refuse(id, -32602, "session/set_model not supported in this config mode")? }
+    let model = text_at(message, ["params", "modelId"]) ?? ""
+    if model != "sonnet-4" && model != "opus-4" { return refuse(id, -32602, "unknown legacy model")? }
+    a.session.config.model = model
+    respond(id, """
+        {"models":${legacy_models(a.session.config.model)}}
+        """)?
+}
+
+priv fn Agent.set_legacy_mode(mut a: Agent, id: std.json.Value, message: std.json.Value) needs { std.sys.Stdio } fails { std.sys.IoError } {
+    if a.options.config != .Legacy { return refuse(id, -32602, "session/set_mode not supported in this config mode")? }
+    let mode = text_at(message, ["params", "modeId"]) ?? ""
+    if mode != "code" && mode != "plan" { return refuse(id, -32602, "unknown legacy mode")? }
+    a.session.config.mode = mode
+    notify(a.session.id, """
+        {"sessionUpdate":"current_mode_update","currentModeId":${quote(a.session.config.mode)}}
+        """)?
+    respond(id, """
+        {"modes":${legacy_modes(a.session.config.mode)}}
+        """)?
+}
+
+/// What a `session/prompt` brought.
+struct Prompt {
+    /// The user's text, without the blocks that carry Zonda's context.
+    text: str = ""
+    context_text: Option<str> = .None
+    /// The kinds of attachments, each once.
+    attachments: Vec<str> = []
+}
+
+fn Prompt.of(message: std.json.Value) -> Prompt {
+    let p = Prompt {}
+    let blocks = at(message, ["params", "prompt"]) ?? .Null
+    for i in 0..blocks.len() {
+        let .Some(block) = blocks.at_view(i) else { break }
+        let kind = text_at(block, ["type"]) ?? ""
+        if (kind is "image" | "audio" | "resource" | "resource_link") && !p.attachments.contains(kind) { p.attachments.push(kind) }
+        let .Some(text) = text_at(block, ["text"]) else { continue }
+        if text_at(block, ["_meta", "zondaRole"]) == .Some("session_context") {
+            p.context_text = .Some(match p.context_text { .Some(before) => "$before\n$text", .None => text })
+        } else {
+            p.text.push(text)
+        }
+    }
+    p
+}
+
+/// Plays one turn as the marker in its prompt says. False when the agent should end.
+priv fn Agent.play(mut a: Agent, id: std.json.Value, message: std.json.Value) -> bool needs {
+    std.sys.Clock, std.sys.Fs, std.sys.Net, std.sys.Poll, std.sys.Stdio
+} fails { std.sys.IoError } {
+    a.turns += 1
+    let session = text_at(message, ["params", "sessionId"]) ?? a.session.id.clone()
+    let prompt = Prompt.of(message)
+    let context = at(message, ["params", "_meta", "zondaContext"])
+    let has_context = context.is_some() || prompt.context_text.is_some()
+    if has_context { a.session.context_updates += 1 }
+    if context.is_some() { a.session.context = context }
+    if prompt.context_text.is_some() { a.session.context_text = prompt.context_text.clone() }
+
+    if prompt.text.contains("[acp-echo-context]") {
+        say(session, """
+            {"turn":${a.turns},"session_id":${quote(session)},"initial_context":${json_or_null(a.session.initial_context)},"latest_context":${json_or_null(a.session.context)},
+            "turn_context_received":$has_context,"turn_context_text":${std.json.encode(prompt.context_text)},
+            "latest_context_text":${std.json.encode(a.session.context_text)},"context_updates_received":${a.session.context_updates}}
+            """)?
+        end_turn(id)?
+    } else if prompt.text.contains("[acp-echo-config]") {
+        say(session, a.session.config.describe())?
+        end_turn(id)?
+    } else if prompt.text.contains("[config-partial-legacy-models]") {
+        if a.options.config == .Legacy { a.session.config.model = "opus-4" }
+        notify(session, """
+            {"sessionUpdate":"config_option_update","models":${legacy_models("opus-4")}}
+            """)?
+        end_turn(id)?
+    } else if prompt.text.contains("[config-malformed-update]") {
+        notify(session, """
+            {"sessionUpdate":"config_option_update","configOptions":{"not":"an array"},"models":${legacy_models("sonnet-4")}}
+            """)?
+        end_turn(id)?
+    } else if prompt.text.contains("[mcp-echo-servers]") {
+        say(session, if a.session.mcp_servers.is_array() { json(a.session.mcp_servers) } else { "[]" })?
+        end_turn(id)?
+    } else if prompt.text.contains("[mcp-script]") {
+        a.play_script(id, session)?
+    } else if Work.asked_for(prompt.text) is .Some(work) {
+        a.play_work(id, session, work)?
+    } else if prompt.text.contains("[oversize]") {
+        // This and the next two break the client's limits, so the turn has no end.
+        say(session, "x".repeat(8192))?
+    } else if prompt.text.contains("[deep-json]") {
+        notify(session, """
+            {"sessionUpdate":"tool_call","toolCallId":"tc-deep","title":"Deep","status":"in_progress","rawInput":${"[".repeat(80)}0${"]".repeat(80)}}
+            """)?
+    } else if prompt.text.contains("[malformed]") {
+        send("{not valid json!!!")?
+    } else if prompt.text.contains("[hang-ignore-cancel]") {
+        start_tool(session, "tc-${a.turns}-hang", "Unresponsive step", "exec")?
+        // Deaf to `session/cancel` and to the end of stdin, until the client kills it.
+        while true { std.sys.Clock.sleep(std.time.seconds(60)) }
+    } else if prompt.text.contains("[permission-risky]") {
+        return a.ask_permission(id, session, [REJECT, Choice { name: "Allow once", ..ALLOW }, ALLOW_ALWAYS])?
+    } else if prompt.text.contains("[permission-reject-only]") {
+        return a.ask_permission(id, session, [Choice { name: "Reject once", ..REJECT }, REJECT_ALWAYS])?
+    } else if prompt.text.contains("[permission]") {
+        return a.ask_permission(id, session, [ALLOW, ALLOW_ALWAYS, REJECT])?
+    } else {
+        return a.play_plainly(id, session, prompt)?
+    }
+    true
+}
+
+/// A turn that inspects the project and repeats the prompt. `[slow]` stretches it,
+/// `session/cancel` cuts the wait short, and `[exit-after-turn]` ends the agent afterwards.
+priv fn Agent.play_plainly(mut a: Agent, id: std.json.Value, session: str, prompt: Prompt) -> bool needs {
+    std.sys.Clock, std.sys.Poll, std.sys.Stdio
+} fails { std.sys.IoError } {
+    let call = "tc-${a.turns}-1"
+    start_tool(session, call, "Inspect project", "read", "in_progress", """
+        {"turn":${a.turns},"prompt":${quote(prompt.text)}}
+        """)?
+    if prompt.text.contains("[slow]") {
+        say(session, "Turn ${a.turns} started... ")?
+        let until = std.sys.Clock.now() + SLOW_MS * 1_000_000
+        loop {
+            match a.inbox.next(.Some(until))? {
+                .Quiet => break,
+                .Closed => return false,
+                .Message { value } => if text_at(value, ["method"]) == .Some("session/cancel") {
+                    end_tool(session, call, "cancelled", "{\"cancelled\":true}")?
+                    end_turn(id, "cancelled")?
+                    return true
+                },
+            }
+        }
+    }
+    end_tool(session, call, "completed", "{\"ok\":true,\"turn\":${a.turns}}")?
+    say(session, "Turn ${a.turns}: ")?
+    say(session, "processed '${prompt.text}'.")?
+    if !prompt.attachments.is_empty() { say(session, " Attachments: [${std.text.join(prompt.attachments, ", ")}].")? }
+    end_turn(id)?
+    !prompt.text.contains("[exit-after-turn]")
+}

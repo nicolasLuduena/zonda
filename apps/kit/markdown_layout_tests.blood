@@ -1,0 +1,115 @@
+/// Where the words of a wrapped Markdown line stand.
+namespace kit
+
+priv const FONT_ITEM: str = "- **Font:** everything is in Liberation Sans and Liberation Mono, the fonts Zonda ships with."
+
+/// `told` is the width that the text is laid out for, in a page `width` wide.
+priv struct Page { source: str, width: f32, told: f32 }
+
+impl ui.App<u64> for Page {
+    fn draw(s: Self, mut v: ui.View<u64>) {
+        v.col("page", ui.Box { w: .Fixed { pt: s.width }, h: .Fill }) { mut v =>
+            markdown_in(mut v, "md", s.source, s.told, FontWidths.new(), theme())
+        }
+    }
+    fn on(mut _s: Self, _msg: u64, mut _cmds: ui.Cmds<u64>) {}
+}
+
+/// The pieces of text on the page, in the order they are drawn.
+priv fn pieces(source: str, width: f32, told: f32) -> Vec<probe.Element> {
+    let stage = probe.Stage.open(Page { source: source.clone(), width, told }, 600.0, 500.0)
+    let tree = stage.tree()
+    if told <= width { assert tree.warnings.is_empty() }
+    let out: Vec<probe.Element> = []
+    for e in tree.elements { if e.text is .Some(_) { out.push(e.clone()) } }
+    out
+}
+
+priv fn holding(all: [probe.Element], word: str) -> probe.Element fails { probe.Refused } {
+    for e in all { if e.text is .Some(text) && text.contains(word) { return e.clone() } }
+    fail probe.Refused { why: "no text with $word" }
+}
+
+test "the words after a bold start of a list item stand on its line, and wrapped lines start below it" {
+    for width in [300.0f32, 340.0, 380.0, 420.0] {
+        let all = pieces(FONT_ITEM, width, width)
+        let marker = holding(all, "•")?
+        let bold = holding(all, "Font:")?
+        let rest = holding(all, "everything")?
+        assert rest.rect[1] == bold.rect[1] && rest.rect[3] == bold.rect[3]
+        assert marker.rect[1] == bold.rect[1] && marker.rect[3] == bold.rect[3]
+        let lines: Vec<f64> = []
+        for e in all {
+            assert e.rect[0] + e.rect[2] <= width.to_f64() + 0.5
+            if lines.is_empty() || lines[lines.len() - 1u64] != e.rect[1] {
+                lines.push(e.rect[1])
+                // The first of each line: below the marker it's the text's own left edge.
+                if lines.len() > 1u64 { assert e.rect[0] == bold.rect[0] }
+            }
+            // One line each: nothing wraps a second time.
+            assert e.rect[3] == bold.rect[3]
+        }
+        assert lines.len() >= 2u64 && lines.len() <= 4u64
+    }
+}
+
+test "a line that was wrapped for a wider page is not wrapped again" {
+    let all = pieces(FONT_ITEM, 300.0, 330.0)
+    let bold = holding(all, "Font:")?
+    let rest = holding(all, "everything")?
+    assert rest.rect[1] == bold.rect[1]
+    for e in all { assert e.rect[3] == bold.rect[3] }
+}
+
+test "code, links and deleted words stand on the line they are in, inside the page" {
+    let all = pieces("Use `zonda export` and [the guide](https://zonda.local), not the ~~old way~~ of doing it.", 260.0, 260.0)
+    let line = holding(all, "Use")?
+    let code = holding(all, "zonda export")?
+    assert code.rect[1] == line.rect[1] && code.rect[3] == line.rect[3]
+    for e in all { assert e.rect[0] + e.rect[2] <= 260.5 && e.rect[3] == line.rect[3] }
+}
+
+test "inline code moves to the next line in one piece, unless a line is too short for it" {
+    let wide = pieces("A sentence with `zonda export --page 1` in it.", 200.0, 200.0)
+    assert holding(wide, "zonda")?.text == .Some("zonda export --page 1")
+    let narrow = pieces("`zonda export --page 1`", 80.0, 80.0)
+    assert narrow.len() > 1u64
+}
+
+test "quotes, numbers and nested items keep their own left edge on every line" {
+    let long = "**Start:** and then enough words to need a second line, and also a third one after that."
+    for source in ["> $long", "1. $long", "- a\n  - $long"] {
+        let all = pieces(source, 220.0, 220.0)
+        let bold = holding(all, "Start:")?
+        let rest = holding(all, "and then")?
+        assert rest.rect[1] == bold.rect[1] && rest.rect[0] > bold.rect[0]
+        let lines: u64 = 0u64
+        for e in all {
+            if e.rect[1] > bold.rect[1] { assert e.rect[0] == bold.rect[0]; lines += 1u64 }
+        }
+        assert lines >= 2u64
+    }
+}
+
+/// The widths of a font that is twice as wide in its second face, and tight between "A" and "V".
+priv fn ink_width(text: str, pt: f32, face: u8) -> f32 {
+    let sum = text.len().to_f32() * pt * 0.5
+    if text == "AV" { sum -= 0.25 * pt }
+    if face == FACE_TEXT_SEMIBOLD { sum * 2.0 } else { sum }
+}
+
+test "learned letters give the widths of every size, and are learned again with another font" {
+    let fonts = FontWidths.new()
+    assert !fonts.learn(|_, _, _| 0.0) && fonts.revision == 0u64
+    assert fonts.learn(ink_width) && fonts.revision == 1u64
+    assert !fonts.learn(ink_width) && fonts.revision == 1u64
+    let asked: u64 = 0u64
+    let wide = fonts.advance("AV", 0u64, 1u64, 2u64, sans(20.0, ui.FACE_REGULAR)) { _, _ => asked += 1u64; 0.0 }
+    assert wide == 5.0
+    let bold = fonts.advance("ab", 1u64, 1u64, 2u64, sans(20.0, ui.FACE_SEMIBOLD)) { _, _ => asked += 1u64; 0.0 }
+    assert bold == 20.0 && asked == 0u64
+    // Letters beyond ASCII are asked for.
+    let accent = fonts.advance("ñ", 0u64, 0u64, 2u64, sans(20.0, ui.FACE_REGULAR)) { _, _ => asked += 1u64; 9.0 }
+    assert accent == 9.0 && asked == 1u64
+    assert fonts.learn(|text, pt, face| 1.5 * ink_width(text, pt, face)) && fonts.revision == 2u64
+}

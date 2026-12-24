@@ -1,16 +1,21 @@
 /// Markdown as the window shows it: headings from `TYPE_MD_*`, body letters, links in the accent
-/// colour, and code in a well of its own.
+/// colour, and code in a well of its own. `TextPage` wraps the text and says where each of its lines
+/// stands.
 namespace kit
 
-@derive(Copy, Eq)
-priv enum InlineKind {
-    Plain
-    Strong
-    Em
-    Code
-    Link
-    Del
-}
+/// What is copied between two paragraphs.
+priv const PARAGRAPH: str = "\n\n"
+priv const BLOCK_GAP: f32 = 8.0
+priv const QUOTE_BAR_W: f32 = 2.0
+priv const QUOTE_INDENT: f32 = 14.0
+priv const QUOTE_PAD: f32 = 2.0
+priv const LIST_INDENT: f32 = 14.0
+priv const MARKER_GAP: f32 = 6.0
+priv const CODE_PAD_X: f32 = 10.0
+priv const CODE_PAD_Y: f32 = 8.0
+priv const CODE_LANG_GAP: f32 = 4.0
+priv const CELL_PAD_X: f32 = 8.0
+priv const CELL_GAP: f32 = 8.0
 
 priv struct InlineSpan {
     kind: InlineKind
@@ -123,13 +128,6 @@ priv fn plain_from_spans(spans: [InlineSpan]) -> str {
         }
     }
     out
-}
-
-priv fn has_rich_spans(spans: [InlineSpan]) -> bool {
-    for sp in spans {
-        if !(sp.kind is .Plain) { return true }
-    }
-    false
 }
 
 priv fn split_pipe_cells(line: [u8], expected: u64) -> Vec<str> {
@@ -253,332 +251,103 @@ priv fn parse_markdown_blocks(source: str) -> Vec<MdBlock> {
     blocks
 }
 
-priv fn inline_font(kind: InlineKind, base_pt: f32, base_face: u8) -> ui.Font {
-    match kind {
-        InlineKind.Strong => sans(base_pt, ui.FACE_SEMIBOLD)
-        InlineKind.Em => sans(base_pt, ui.FACE_MEDIUM)
-        InlineKind.Code => mono_tabular(TYPE_MD_CODE_PT)
-        InlineKind.Plain | InlineKind.Link | InlineKind.Del => sans(base_pt, base_face)
-    }
-}
-
-/// Splits `spans` into atomic wrapping tokens (words, single spaces, hard `\n` breaks,
-/// and indivisible inline code chips).
-priv fn tokenize_spans(spans: [InlineSpan]) -> Vec<InlineSpan> {
-    let out: Vec<InlineSpan> = []
-    for sp in spans {
-        if sp.kind is .Code {
-            out.push(InlineSpan { kind: .Code, text: sp.text.clone() })
-            continue
-        }
-        let s = sp.text
-        let n = s.len()
-        let i: u64 = 0u64
-        while i < n {
-            let b = s.byte(i)
-            if b == 10u8 {
-                out.push(InlineSpan { kind: .Plain, text: "\n" })
-                i += 1u64
-            } else if b == 32u8 || b == 9u8 {
-                let start = i
-                while i < n && (s.byte(i) == 32u8 || s.byte(i) == 9u8) { i += 1u64 }
-                out.push(InlineSpan { kind: sp.kind, text: "${s[start..i]}" })
-            } else {
-                let start = i
-                while i < n && s.byte(i) != 32u8 && s.byte(i) != 9u8 && s.byte(i) != 10u8 { i += 1u64 }
-                out.push(InlineSpan { kind: sp.kind, text: "${s[start..i]}" })
-            }
-        }
-    }
+priv fn styled(spans: [InlineSpan], pt: f32, face: u8, color: ui.Color) -> StyledText {
+    let out = StyledText { pt, face, color }
+    for sp in spans { out.push(sp.kind, sp.text) }
     out
 }
 
-priv fn is_ws_token(s: str) -> bool {
-    if s.len() == 0u64 { return true }
-    for i in 0u64..s.len() {
-        let b = s.byte(i)
-        if b != 32u8 && b != 9u8 { return false }
-    }
-    true
-}
-
-priv fn is_leading_punct(b: u8) -> bool {
-    b == 44u8 || b == 46u8 || b == 59u8 || b == 58u8 || b == 33u8 || b == 63u8 || b == 41u8 || b == 93u8
-}
-
-priv fn append_to_line(mut line: Vec<InlineSpan>, kind: InlineKind, text: str) {
-    let n = line.len()
-    if n > 0u64 && !(kind is .Code) && line[n - 1u64].kind == kind {
-        line[n - 1u64].text.push(text)
-    } else {
-        line.push(InlineSpan { kind, text: text.clone() })
-    }
-}
-
-priv fn trim_trailing_ws_line(mut line: Vec<InlineSpan>) {
-    while line.len() > 0u64 {
-        let last = line.len() - 1u64
-        if line[last].kind is .Code { break }
-        if is_ws_token(line[last].text) {
-            let popped = try { let _ = line.pop()?; true } catch { std.NotFound {} => false }
-            if !popped { break }
-        } else {
-            break
-        }
-    }
-}
-
-/// Packs inline spans into visual lines that fit within `max_width` using `v.measure_text`.
-priv fn wrap_inline_lines<Msg>(
-    mut v: ui.View<Msg>,
-    spans: [InlineSpan],
-    base_pt: f32,
-    base_face: u8,
-    max_width: f32,
-) -> Vec<Vec<InlineSpan>> {
-    let tokens = tokenize_spans(spans)
-    let limit = std.num.max<f32>(120.0, max_width)
-    let lines: Vec<Vec<InlineSpan>> = []
-    let cur: Vec<InlineSpan> = []
-    let cur_w: f32 = 0.0
-
-    for tok in tokens {
-        if tok.text == "\n" {
-            trim_trailing_ws_line(mut cur)
-            lines.push(move cur)
-            cur = []
-            cur_w = 0.0
-            continue
-        }
-        let ws = !(tok.kind is .Code) && is_ws_token(tok.text)
-        if ws && cur.len() == 0u64 {
-            continue
-        }
-        let font = inline_font(tok.kind, base_pt, base_face)
-        let extra = if tok.kind is .Code { 8.0 } else { 0.0 }
-        let tw = v.measure_text(tok.text, font) + extra
-        let lead_punct = !(tok.kind is .Code) && tok.text.len() > 0u64 && is_leading_punct(tok.text.byte(0u64))
-        if !ws && !lead_punct && cur.len() > 0u64 && cur_w + tw > limit {
-            trim_trailing_ws_line(mut cur)
-            lines.push(move cur)
-            cur = []
-            cur_w = 0.0
-        }
-        if ws && cur.len() == 0u64 { continue }
-        append_to_line(mut cur, tok.kind, tok.text)
-        cur_w += tw
-    }
-    trim_trailing_ws_line(mut cur)
-    if cur.len() > 0u64 {
-        lines.push(move cur)
-    }
-    lines
-}
-
-priv fn draw_styled_span<Msg>(
-    mut v: ui.View<Msg>,
-    key: str,
-    sp: InlineSpan,
-    base_pt: f32,
-    base_color: ui.Color,
-    base_face: u8,
-    t: Theme,
-) {
-    match sp.kind {
-        InlineKind.Plain => {
-            let st = v.style(ui.Style { font: sans(base_pt, base_face), color: .Some(base_color) })
-            v.text(key, sp.text, st)
-        }
-        InlineKind.Strong => {
-            let st = v.style(ui.Style { font: sans(base_pt, ui.FACE_SEMIBOLD), color: .Some(base_color) })
-            v.text(key, sp.text, st)
-        }
-        InlineKind.Em => {
-            let st = v.style(ui.Style { font: sans(base_pt, ui.FACE_MEDIUM), color: .Some(base_color) })
-            v.text(key, sp.text, st)
-        }
-        InlineKind.Link => {
-            v.col(key, ui.Box { w: .Hug, h: .Hug, gap: 0.0 }, |mut v| {
-                let st = v.style(ui.Style { font: sans(base_pt, base_face), color: .Some(t.accent) })
-                v.text("txt", sp.text, st)
-                let ul_st = v.style(ui.Style { bg: .Some(t.border_strong) })
-                v.col("ul", ui.Box { w: .Fill, h: .Fixed { pt: 1.0 }, style: ul_st }, |mut v| {
-                    v.decorative()
-                })
-            })
-        }
-        InlineKind.Del => {
-            v.stack(key, ui.Box { w: .Hug, h: .Hug }, |mut v| {
-                let st = v.style(ui.Style { font: sans(base_pt, base_face), color: .Some(t.text_muted) })
-                v.text("txt", sp.text, st)
-                v.col("strike-wrap", ui.Box { w: .Fill, h: .Fill, justify: .Center }, |mut v| {
-                    let strike_st = v.style(ui.Style { bg: .Some(t.text_muted) })
-                    v.col("strike", ui.Box { w: .Fill, h: .Fixed { pt: 1.0 }, style: strike_st }, |mut v| {
-                        v.decorative()
-                    })
-                })
-            })
-        }
-        InlineKind.Code => {
-            let code_bg = v.style(ui.Style {
-                bg: .Some(t.bg_surface_raised)
-                radius: RADIUS_SMALL
-                pad: ui.Insets.xy(4.0, 1.0)
-            })
-            v.row(key, ui.Box { w: .Hug, h: .Hug, style: code_bg }, |mut v| {
-                let st = v.style(ui.Style { font: mono_tabular(TYPE_MD_CODE_PT), color: .Some(t.text_primary) })
-                v.text("code", sp.text, st)
-            })
-        }
-    }
-}
-
-priv fn draw_inline_runs<Msg>(
-    mut v: ui.View<Msg>,
-    key: str,
-    spans: [InlineSpan],
-    base_pt: f32,
-    base_color: ui.Color,
-    base_face: u8,
-    max_width: f32,
-    t: Theme,
-) {
-    if spans.len() == 0u64 { return }
-    if !has_rich_spans(spans) {
-        let joined = plain_from_spans(spans)
-        let st = v.style(ui.Style { font: sans(base_pt, base_face), color: .Some(base_color) })
-        v.text_box(key, joined, .Fill, .Hug, st)
-        return
-    }
-    let lines = wrap_inline_lines(mut v, spans, base_pt, base_face, max_width)
-    v.col(key, ui.Box { w: .Fill, h: .Hug, gap: 2.0 }, |mut v| {
-        for li in 0u64..lines.len() {
-            let line = lines[li]
-            v.row("l-$li", ui.Box { w: .Fill, h: .Hug, gap: 0.0, align: .Center }, |mut v| {
-                for si in 0u64..line.len() {
-                    draw_styled_span(mut v, "s-$si", line[si], base_pt, base_color, base_face, t)
-                }
-            })
-        }
-    })
-}
-
-priv fn draw_table<Msg>(mut v: ui.View<Msg>, key: str, headers: [str], rows: [Vec<str>], t: Theme) {
-    let col_count = headers.len()
-    if col_count == 0u64 { return }
-    let tracks: Vec<ui.GridTrack> = [.Fr { n: 1.0 } for _i in 0u64..col_count]
-
-    v.col(key, ui.Box { w: .Fill, h: .Hug, gap: 0.0 }, |mut v| {
-        let hdr_st = v.style(ui.Style {
-            bg: .Some(t.bg_surface_raised)
-            pad: ui.Insets.xy(8.0, 6.0)
-        })
-        v.grid("header", ui.Box { w: .Fill, h: .Hug, gap: 8.0, style: hdr_st }, tracks, |mut v| {
-            for c in 0u64..col_count {
-                let st = v.style(ui.Style { font: font_ui_medium(), color: .Some(t.text_primary) })
-                v.text_box("h-$c", headers[c], .Fill, .Hug, st)
-            }
-        })
-        let rule_st = v.style(ui.Style { bg: .Some(t.border_subtle) })
-        v.col("rule-hdr", ui.Box { w: .Fill, h: .Fixed { pt: 1.0 }, style: rule_st }, |mut v| { v.decorative() })
-
-        for r in 0u64..rows.len() {
-            let row_st = v.style(ui.Style { pad: ui.Insets.xy(8.0, 5.0) })
-            v.grid("r-$r", ui.Box { w: .Fill, h: .Hug, gap: 8.0, style: row_st }, tracks, |mut v| {
-                for c in 0u64..col_count {
-                    let cell = if c < rows[r].len() { rows[r][c] } else { "" }
-                    let st = v.style(ui.Style { font: font_ui(), color: .Some(t.text_secondary) })
-                    v.text_box("c-$c", cell, .Fill, .Hug, st)
-                }
-            })
-            let sep_st = v.style(ui.Style { bg: .Some(t.border_subtle) })
-            v.col("sep-$r", ui.Box { w: .Fill, h: .Fixed { pt: 1.0 }, style: sep_st }, |mut v| { v.decorative() })
-        }
-    })
-}
-
-/// Renders Markdown (`source`) using `md.parse_events` in GFM mode with Direction C styling,
-/// wrapping rich-inline paragraphs to fit inside `max_width` logical points.
-/// Self-names the outer container with `probe.name(mut v, key)`.
-pub fn markdown_in<Msg>(mut v: ui.View<Msg>, key: str, source: str, max_width: f32, t: Theme) {
+/// Lays Markdown out for a page `width` wide.
+fn markdown_page(source: str, width: f32, fonts: FontWidths, t: Theme, measure: |str, ui.Font| -> f32) -> TextPage {
     let blocks = parse_markdown_blocks(source)
-    let avail = if std.f32.is_finite(max_width) && max_width > 0.0 {
-        max_width
-    } else {
-        std.num.max<f32>(200.0, v.width() - 48.0)
-    }
-    v.col(key, ui.Box { w: .Fill, h: .Hug, gap: 8.0 }, |mut v| {
-        probe.name(mut v, key)
-        for i in 0u64..blocks.len() {
-            match blocks[i] {
-                MdBlock.Heading { level, spans } => {
-                    draw_inline_runs(mut v, "b-$i", spans, heading_pt(level), t.text_primary, ui.FACE_SEMIBOLD, avail, t)
+    let page = TextPage {}
+    for i in 0u64..blocks.len() {
+        if i > 0u64 { page.height += BLOCK_GAP }
+        match blocks[i] {
+            MdBlock.Heading { level, spans } => {
+                page.height += page.put(styled(spans, heading_pt(level), ui.FACE_SEMIBOLD, t.text_primary), 0.0, width, fonts, measure)
+                page.include(PARAGRAPH)
+            }
+            MdBlock.Para { spans } => {
+                page.height += page.put(styled(spans, TYPE_BODY_PT, ui.FACE_REGULAR, t.text_primary), 0.0, width, fonts, measure)
+                page.include(PARAGRAPH)
+            }
+            MdBlock.Quote { spans } => {
+                let top = page.height
+                page.height += QUOTE_PAD
+                page.height += page.put(styled(spans, TYPE_BODY_PT, ui.FACE_REGULAR, t.text_secondary), QUOTE_INDENT, width - QUOTE_INDENT, fonts, measure) + QUOTE_PAD
+                page.include(PARAGRAPH)
+                page.mark(0.0, top, QUOTE_BAR_W, page.height - top, t.border_strong)
+            }
+            MdBlock.ListItem { marker, depth, spans } => {
+                let indent = (if depth > 1u64 { depth - 1u64 } else { 0u64 }).to_f32() * LIST_INDENT
+                // The marker has the first of the item's lines to itself.
+                let one_line = page.put(plain_text(marker, TYPE_BODY_PT, ui.FACE_SEMIBOLD, t.text_secondary), indent, std.f32.MAX, fonts, measure)
+                let nested = "  ".repeat(if depth > 1u64 { depth - 1u64 } else { 0u64 })
+                let follows = i > 0u64 && blocks[i - 1u64] is .ListItem { .. }
+                page.include("${if follows { "\n" } else { PARAGRAPH }}$nested")
+                let left = indent + page.texts[page.texts.len() - 1u64].layout.row_width(0u64) + MARKER_GAP
+                let h = page.put(styled(spans, TYPE_BODY_PT, ui.FACE_REGULAR, t.text_primary), left, width - left, fonts, measure)
+                page.include("")
+                page.height += std.num.max<f32>(one_line, h)
+            }
+            MdBlock.Rule => {
+                page.mark(0.0, page.height, width, 1.0, t.border_subtle)
+                page.height += 1.0
+            }
+            MdBlock.Code { lang, body } => {
+                let top = page.height
+                let inner = width - 2.0 * CODE_PAD_X
+                page.height += CODE_PAD_Y
+                if lang != "" {
+                    page.height += page.put(plain_text(lang, TYPE_SMALL_PT, ui.FACE_REGULAR, t.text_muted), CODE_PAD_X, inner, fonts, measure) + CODE_LANG_GAP
                 }
-                MdBlock.Para { spans } => {
-                    draw_inline_runs(mut v, "b-$i", spans, TYPE_BODY_PT, t.text_primary, ui.FACE_REGULAR, avail, t)
-                }
-                MdBlock.Quote { spans } => {
-                    let q_st = v.style(ui.Style { pad: ui.Insets { left: 0.0, top: 2.0, right: 0.0, bottom: 2.0 } })
-                    let q_avail = std.num.max<f32>(120.0, avail - 14.0)
-                    v.row("b-$i", ui.Box { w: .Fill, h: .Hug, gap: 12.0, style: q_st }, |mut v| {
-                        let bar_st = v.style(ui.Style { bg: .Some(t.border_strong) })
-                        v.col("qbar", ui.Box { w: .Fixed { pt: 2.0 }, h: .Fill, style: bar_st }, |mut v| {
-                            v.decorative()
-                        })
-                        v.col("qbody", ui.Box { w: .Fill, h: .Hug }, |mut v| {
-                            draw_inline_runs(mut v, "qtext", spans, TYPE_BODY_PT, t.text_secondary, ui.FACE_REGULAR, q_avail, t)
-                        })
-                    })
-                }
-                MdBlock.ListItem { marker, depth, spans } => {
-                    let indent = (if depth > 1u64 { depth - 1u64 } else { 0u64 }).to_f32() * 14.0
-                    let li_st = v.style(ui.Style { pad: ui.Insets { left: indent, top: 0.0, right: 0.0, bottom: 0.0 } })
-                    let marker_w = v.measure_text(marker, font_ui_medium()) + 6.0
-                    let li_avail = std.num.max<f32>(120.0, avail - indent - marker_w)
-                    v.row("b-$i", ui.Box { w: .Fill, h: .Hug, gap: 6.0, style: li_st }, |mut v| {
-                        let m_st = v.style(ui.Style { font: font_ui_medium(), color: .Some(t.text_secondary) })
-                        v.text("marker", marker, m_st)
-                        v.col("item", ui.Box { w: .Fill, h: .Hug }, |mut v| {
-                            draw_inline_runs(mut v, "ptext", spans, TYPE_BODY_PT, t.text_primary, ui.FACE_REGULAR, li_avail, t)
-                        })
-                    })
-                }
-                MdBlock.Rule => {
-                    let rule_st = v.style(ui.Style { bg: .Some(t.border_subtle) })
-                    v.col("b-$i", ui.Box { w: .Fill, h: .Fixed { pt: 1.0 }, style: rule_st }, |mut v| {
-                        v.decorative()
-                    })
-                }
-                MdBlock.Code { lang, body } => {
-                    let box_st = v.style(ui.Style {
-                        bg: .Some(t.bg_input)
-                        radius: RADIUS_CONTROL
-                        pad: ui.Insets.xy(10.0, 8.0)
-                    })
-                    v.col("b-$i", ui.Box { w: .Fill, h: .Hug, gap: 4.0, style: box_st }, |mut v| {
-                        if lang != "" {
-                            let lang_st = v.style(ui.Style { font: font_small(), color: .Some(t.text_muted) })
-                            v.text("lang", lang, lang_st)
-                        }
-                        let code_st = v.style(ui.Style { font: mono_tabular(TYPE_MD_CODE_PT), color: .Some(t.text_primary) })
-                        v.text_box("code", body, .Fill, .Hug, code_st)
-                    })
-                }
-                MdBlock.Raw { text } => {
-                    let st = v.style(ui.Style { font: font_body(), color: .Some(t.text_muted) })
-                    v.text_box("b-$i", text, .Fill, .Hug, st)
-                }
-                MdBlock.Table { headers, rows } => {
-                    draw_table(mut v, "b-$i", headers, rows, t)
+                page.height += page.put(plain_text(body, TYPE_MD_CODE_PT, ui.FACE_TABULAR_MONO, t.text_primary), CODE_PAD_X, inner, fonts, measure) + CODE_PAD_Y
+                page.include(PARAGRAPH)
+                page.mark(0.0, top, width, page.height - top, t.bg_input, RADIUS_CONTROL)
+            }
+            MdBlock.Raw { text } => {
+                page.height += page.put(plain_text(text, TYPE_BODY_PT, ui.FACE_REGULAR, t.text_muted), 0.0, width, fonts, measure)
+                page.include(PARAGRAPH)
+            }
+            MdBlock.Table { headers, rows } => {
+                let top = page.height
+                page.put_cells(headers, PARAGRAPH, width, 6.0, ui.FACE_SEMIBOLD, t.text_primary, fonts, measure)
+                page.mark(0.0, top, width, page.height - top, t.bg_surface_raised)
+                page.mark(0.0, page.height, width, 1.0, t.border_subtle)
+                page.height += 1.0
+                for row in rows {
+                    page.put_cells(row, "\n", width, 5.0, ui.FACE_REGULAR, t.text_secondary, fonts, measure)
+                    page.mark(0.0, page.height, width, 1.0, t.border_subtle)
+                    page.height += 1.0
                 }
             }
         }
-    })
+    }
+    page
 }
 
-/// Renders Markdown (`source`) using `md.parse_events` in GFM mode with Direction C styling.
+/// Puts one row of a table below the page, with `pad` above and below it and `between` before it. Its columns are equally wide.
+priv fn TextPage.put_cells(mut p: TextPage, cells: [str], between: str, width: f32, pad: f32, face: u8, color: ui.Color, fonts: FontWidths, measure: |str, ui.Font| -> f32) {
+    if cells.len == 0u64 { return }
+    let n = cells.len.to_f32()
+    let cell_w = (width - 2.0 * CELL_PAD_X - (n - 1.0) * CELL_GAP) / n
+    p.height += pad
+    let tallest: f32 = 0.0
+    for c in 0u64..cells.len {
+        let left = CELL_PAD_X + c.to_f32() * (cell_w + CELL_GAP)
+        tallest = std.num.max<f32>(tallest, p.put(plain_text(cells[c], TYPE_UI_PT, face, color), left, cell_w, fonts, measure))
+        p.include(if c == 0u64 { between } else { "\t" })
+    }
+    p.height += tallest + pad
+}
+
+/// Renders Markdown (`source`) using `md.parse_events` in GFM mode with Direction C styling, in
+/// lines of at most `max_width` points: the width that is there for it, without its container's
+/// padding. `fonts` has the widths of the window's letters.
 /// Self-names the outer container with `probe.name(mut v, key)`.
-pub fn markdown<Msg>(mut v: ui.View<Msg>, key: str, source: str, t: Theme) {
-    let avail = std.num.max<f32>(200.0, v.width() - 48.0)
-    markdown_in(mut v, key, source, avail, t)
+pub fn markdown_in<Msg>(mut v: ui.View<Msg>, key: str, source: str, max_width: f32, fonts: FontWidths, t: Theme) {
+    let width = if std.f32.is_finite(max_width) && max_width > 0.0 { max_width } else { std.num.max<f32>(200.0, v.width() - 48.0) }
+    let page = markdown_page(source, width, fonts, t) { part, font => v.measure_text(part, font) }
+    draw_page(mut v, key, page, .None, t)
 }

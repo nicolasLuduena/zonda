@@ -297,3 +297,95 @@ test "a title sent while no turn runs is there after a look, once" {
         assert !session.is_closed()
     }
 }
+
+test "a larger limit for what the agent sends does not loosen the one for what it is sent" {
+    provide { std.sys.SystemProcess, std.sys.SystemFs, std.sys.Clock.Live, std.sys.SystemEnv } {
+        let script = r#"read -r _; printf '%s\n' '{"jsonrpc":"2.0","id":1,"result":{"protocolVersion":1}}'; read -r _; printf '%s\n' '{"jsonrpc":"2.0","id":2,"result":{"sessionId":"s"}}'; exec sleep 30"#
+        let profile = AgentProfile.custom(.Mock, "sh", ["-c", script])
+        profile.limits.max_message_bytes = 16 * 1024 * 1024
+        let context = ClientSessionContext { fingerprint: "f", rendered_markdown: "", meta_json: "\"${"x".repeat(1_048_576)}\"" }
+        match (try AcpSession.spawn_with_context(profile, "/tmp", [], .Some(context))) {
+            .Ok(session) => { session.close(); assert false }
+            .Err(e) => assert e is .MessageTooLarge { max: 1_048_576, .. },
+        }
+    }
+}
+
+/// A session with a turn running, of an agent that may send 16 MiB in a message. It answers the
+/// prompt, and then a changed setting, with what the shell commands `on_prompt` and `on_setting`
+/// print in `folder`.
+fn session_that_sends(folder: str, on_prompt: str, on_setting: str) -> AcpSession needs { std.sys.Process, std.sys.Fs, std.sys.Clock, std.sys.Env } fails { AcpError } {
+    let options = r#""configOptions":[{"id":"model","name":"Model","category":"model","type":"select","currentValue":"a","options":[{"value":"a","name":"A"},{"value":"b","name":"B"}]}]"#
+    let script = "cd '${folder}'; read -r _; echo '{\"jsonrpc\":\"2.0\",\"id\":1,\"result\":{\"protocolVersion\":1}}'; read -r _; echo '{\"jsonrpc\":\"2.0\",\"id\":2,\"result\":{\"sessionId\":\"s\",${options}}}'; read -r _; ${on_prompt}; read -r _; ${on_setting}; echo '{\"jsonrpc\":\"2.0\",\"id\":4,\"result\":{${options}}}'; echo '{\"jsonrpc\":\"2.0\",\"id\":3,\"result\":{\"stopReason\":\"end_turn\"}}'; exec sleep 30"
+    let profile = AgentProfile.custom(.Mock, "sh", ["-c", script])
+    profile.limits.max_message_bytes = 16 * 1024 * 1024
+    let session = AcpSession.spawn(profile, folder, [])?
+    let started = try session.start_prompt("go")
+    if started is .Err(e) { session.close(); fail e }
+    session
+}
+
+fn update_line(update: str) -> str { "{\"jsonrpc\":\"2.0\",\"method\":\"session/update\",\"params\":{\"sessionId\":\"s\",\"update\":${update}}}\n" }
+
+fn output_line(output: str) -> str { update_line("{\"sessionUpdate\":\"tool_call_update\",\"toolCallId\":\"t\",\"rawOutput\":${output}}") }
+
+test "a large message holds no more JSON values than one of 1 MiB can" {
+    provide { std.sys.SystemProcess, std.sys.SystemFs, std.sys.Clock.Live, std.sys.SystemEnv } {
+        let tmp = std.r#test.TempDir.with_prefix("zonda-values")?
+        defer tmp.close_quiet()
+        // The first is just under 1 MiB, and nearly all of it is values.
+        std.sys.write_text(tmp.join("small")?, output_line("[${"0,".repeat(524_000)}0]"))?
+        std.sys.write_text(tmp.join("large")?, output_line("[${"0,".repeat(1_048_576)}0]"))?
+        let session = session_that_sends(tmp.path(), "cat small large", ":")?
+        defer session.close()
+        assert session.next_item_within(30_000_000_000)? is .Item(.Event(.ToolCallUpdate(_)))
+        assert (try session.next_item_within(30_000_000_000)) is .Err(.Protocol { reason }) && reason.contains("524288 JSON values")
+        assert session.is_closed()
+    }
+}
+
+test "what arrives while a setting changes is kept up to a number of bytes" {
+    provide { std.sys.SystemProcess, std.sys.SystemFs, std.sys.Clock.Live, std.sys.SystemEnv } {
+        let tmp = std.r#test.TempDir.with_prefix("zonda-queue")?
+        defer tmp.close_quiet()
+        let mib: u64 = 1024 * 1024
+        std.sys.write_text(tmp.join("image")?, output_line("[{\"type\":\"image\",\"data\":\"${"A".repeat(4 * mib)}\"}]"))?
+        std.sys.write_text(tmp.join("text")?, update_line("{\"sessionUpdate\":\"agent_message_chunk\",\"content\":{\"type\":\"text\",\"text\":\"${"x".repeat(4 * mib)}\"}}"))?
+        std.sys.write_text(tmp.join("last")?, update_line(r#"{"sessionUpdate":"agent_message_chunk","content":{"type":"text","text":"last"}}"#))?
+        let session = session_that_sends(tmp.path(), ":", "cat image image image image image text text text text text text text text last")?
+        defer session.close()
+        let _ = session.set_config_option("model", "b")?
+        let (events, stop) = session.collect_events_within(30_000_000_000)?
+        // The turn goes on. Pictures take no room, as their data is not kept.
+        assert stop == .EndTurn
+        let images: u64 = 0
+        let texts: u64 = 0
+        for event in events {
+            match event {
+                .ToolCallUpdate(_) => images += 1,
+                .MessageChunk { text } => { assert text != "last"; texts += text.len() }
+                _ => (),
+            }
+        }
+        assert images == 5 && texts >= 16 * mib && texts <= 20 * mib
+        // There is room again.
+        assert session.queued_bytes == 0
+    }
+}
+
+test "a number with millions of digits takes the room of its digits in the queue" {
+    provide { std.sys.SystemProcess, std.sys.SystemFs, std.sys.Clock.Live, std.sys.SystemEnv } {
+        let tmp = std.r#test.TempDir.with_prefix("zonda-digits")?
+        defer tmp.close_quiet()
+        std.sys.write_text(tmp.join("number")?, output_line("1".repeat(4 * 1024 * 1024)))?
+        let session = session_that_sends(tmp.path(), ":", "cat number number number number number number number number")?
+        defer session.close()
+        let _ = session.set_config_option("model", "b")?
+        let (events, stop) = session.collect_events_within(30_000_000_000)?
+        assert stop == .EndTurn
+        let numbers: u64 = 0
+        for event in events { if event is .ToolCallUpdate(_) { numbers += 1 } }
+        assert numbers == 4
+        assert session.queued_bytes == 0
+    }
+}

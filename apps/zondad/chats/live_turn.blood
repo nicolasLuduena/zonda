@@ -128,17 +128,17 @@ fn LiveTurn.tell(mut l: LiveTurn, event: zonda.acp.AgentEvent) -> Vec<NumberedEv
 /// Checks that `event` fits into the chat file, and counts it.
 fn LiveTurn.charge(mut l: LiveTurn, event: zonda.acp.AgentEvent) fails { Failure } {
     match event {
-        .MessageChunk { text } | .ThoughtChunk { text } => l.spend(std.json.encode(text).len(), "output")?,
+        .MessageChunk { text } | .ThoughtChunk { text } => l.spend(text_cost(text, l.budget), "output")?,
         .ToolCall(step) => {
             let at = step_at(l.turn, step.tool_call_id)
             let next = if at < l.costs.len() { l.costs[at] } else { PayloadCost {} }
-            if step.raw_input is .Some(v) { next.input = payload_cost(v) }
+            if step.raw_input is .Some(v) { next.input = payload_cost(v, l.budget) }
             l.charge_step(at, event, next, "step payload")?
         }
         .ToolCallUpdate(update) => {
             let at = step_at(l.turn, update.tool_call_id)
             let next = if at < l.costs.len() { l.costs[at] } else { PayloadCost {} }
-            if update.raw_output is .Some(v) { next.output = payload_cost(v) }
+            if update.raw_output is .Some(v) { next.output = payload_cost(v, l.budget) }
             l.charge_step(at, event, next, "step update")?
         }
         _ => (),
@@ -159,14 +159,15 @@ fn LiveTurn.charge_step(mut l: LiveTurn, at: u64, event: zonda.acp.AgentEvent, n
     }
     match event {
         .ToolCall(step) => {
-            let bare = step.clone()
-            bare.raw_input = .None
-            add_to_turn(mut probe, .ToolCall(bare))
+            add_to_turn(mut probe, .ToolCall(zonda.acp.ToolCallStep {
+                tool_call_id: step.tool_call_id.clone(), title: step.title.clone(), kind: step.kind.clone(),
+                status: step.status, raw_input: .None,
+            }))
         }
         .ToolCallUpdate(update) => {
-            let bare = update.clone()
-            bare.raw_output = .None
-            add_to_turn(mut probe, .ToolCallUpdate(bare))
+            add_to_turn(mut probe, .ToolCallUpdate(zonda.acp.ToolCallUpdate {
+                tool_call_id: update.tool_call_id.clone(), title: update.title.clone(), status: update.status, raw_output: .None,
+            }))
         }
         _ => return,
     }
@@ -216,12 +217,49 @@ fn lines_of(text: str) -> u64 {
     lines
 }
 
-/// What a payload adds to a step that has `null` in its place.
-fn payload_cost(value: std.json.Value) -> u64 {
-    let bare = zonda.chats.ToolCallRecord { tool_call_id: "", title: "", status: .Pending }
-    let full = zonda.chats.ToolCallRecord { tool_call_id: "", title: "", status: .Pending, raw_output: .Some(value.clone()) }
-    less(pretty_cost(std.json.encode_pretty(full)), pretty_cost(std.json.encode_pretty(bare)))
+/// What a payload adds to a step that has `null` in its place. All chats wait while this counts, so
+/// it neither prints the payload nor counts on once it is above `limit`.
+fn payload_cost(value: std.json.Value, limit: u64) -> u64 {
+    let null_bytes: u64 = 4
+    less(value_cost(value, 1, limit + null_bytes), null_bytes)
 }
+
+/// The cost of a value whose line in the step is indented by `level` levels, or some number above
+/// `limit`.
+fn value_cost(value: std.json.Value, level: u64, limit: u64) -> u64 {
+    // A line break and what is before the text of the next line.
+    let last_line = 1 + STEP_INDENT + 2 * level
+    let line = last_line + 2
+    match value {
+        .Str { value: text } => text_cost(text, limit),
+        .List { items } => {
+            if items.len() == 0 { return 2 }
+            let cost = 1 + last_line + items.len() * (line + 1)
+            for i in 0..items.len() {
+                if cost > limit { break }
+                cost += value_cost(items[i], level + 1, limit - cost)
+            }
+            cost
+        }
+        .Object { keys, values } => {
+            if keys.len() == 0 { return 2 }
+            let cost = 1 + last_line + keys.len() * (line + 3)
+            for i in 0..keys.len() {
+                if cost > limit { break }
+                cost += text_cost(keys[i], limit - cost)
+                cost += value_cost(values[i], level + 1, less(limit, cost))
+            }
+            cost
+        }
+        // Saving rewrites numbers: `1e15` becomes `1000000000000000.0`.
+        .Number { .. } => zonda.acp.encode_json_value_canonical(value).len(),
+        .Bool { value: is_true } => if is_true { 4 } else { 5 },
+        .Null => 4,
+    }
+}
+
+/// The length of `text` in JSON, or some number above `limit`.
+fn text_cost(text: str, limit: u64) -> u64 { if text.len() > limit { text.len() } else { std.json.encode(text).len() } }
 
 /// The place of step `id` in `turn`, or the number of steps when it has none.
 fn step_at(turn: zonda.chats.ChatTurn, id: str) -> u64 {

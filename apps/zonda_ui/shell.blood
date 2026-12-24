@@ -19,6 +19,8 @@ pub enum Msg {
     /// Opens it, or closes it when it is open.
     Toggle(Overlay)
     Show(Overlay)
+    /// Somebody selects or copies some of the message above the chat pane.
+    Text(kit.TextAct)
     ToggleMask
     Escape
     /// Opens the command bar in this scope, or closes it when it is there already.
@@ -91,7 +93,10 @@ pub fn Shell.new(launch: LaunchConfig, headless: bool) -> Shell fails { zonda.i1
 }
 
 impl ui.App<Msg> for Shell {
-    fn draw(s: Self, mut v: ui.View<Msg>) { view(s, mut v) }
+    fn draw(s: Self, mut v: ui.View<Msg>) {
+        view(s, mut v)
+        kit.place_field_letters(mut v, s.desk.text.fonts)
+    }
 
     fn on(mut s: Self, msg: Msg, mut cmds: ui.Cmds<Msg>) {
         if s.dev.enabled { s.record_msg(msg) }
@@ -121,6 +126,7 @@ impl ui.App<Msg> for Shell {
             .Undo => s.edit_history("edit.undo", .Undo)
             .Redo => s.edit_history("edit.redo", .Redo)
             .DismissNotice => s.desk.notice = .None
+            .Text(act) => { s.out.speak_for(.Projects); s.out.answer_text(act) }
             .Panel(m) => {
                 let dev_on = s.dev.enabled
                 let is_player = dev_on && m is .Player(_)
@@ -260,7 +266,8 @@ priv fn Shell.open_bar(mut s: Shell, scope: zonda_ui.panels.palette.Scope) {
 }
 
 /// Escape does one thing, the first of these that there is to do, wherever the keyboard is: it ends a
-/// drag, closes the open menu, popover or bar, closes what lies over the canvas, leaves the text field,
+/// drag or a selection still being made, closes the open menu, popover or bar, closes what lies over the
+/// canvas, leaves the text field, forgets what is selected in a text to read,
 /// or lets go of what is picked.
 priv fn Shell.escape(mut s: Shell, mut cmds: ui.Cmds<Msg>) {
     if s.end_drag(mut cmds) { return }
@@ -285,12 +292,14 @@ priv fn Shell.escape(mut s: Shell, mut cmds: ui.Cmds<Msg>) {
         cmds.focus(ui.Id.none())
         return
     }
+    if s.desk.text.selection is .Some(_) { s.desk.text.selection = .None; return }
     if s.picked() is .Some(_) { s.let_go() }
 }
 
 /// Ends the drag that is going on, and says whether there was one.
 priv fn Shell.end_drag(mut s: Shell, mut cmds: ui.Cmds<Msg>) -> bool {
     if s.dragging is .Some(_) { s.dragging = .None; return true }
+    if s.desk.text.selection is .Some(sel) && sel.is_held { s.desk.text.selection = .None; return true }
     if s.panels.timeline.is_dragging() { s.say_to(.Timeline(.CancelDrag), mut cmds); return true }
     if s.panels.canvas.manipulation.is_dragging() { s.say_to(.Canvas(.CancelDrag), mut cmds); return true }
     if s.panels.compare.drag_from is .Some(_) { s.panels.compare.drag_from = .None; return true }
@@ -464,6 +473,7 @@ fn Shell.do_ask(mut s: Shell, from: PanelId, move ask: Ask) {
         .SelectTimelineClip { track_id, clip_id } => s.panels.timeline.select_timeline_clip_from_tree(s.desk, track_id, clip_id)
         .SetLocale(tag) => s.set_locale(tag)
         .SetLook(look) => s.desk.theme = kit.theme_of(look)
+        .SelectText(act) => act.change(mut s.desk.text.selection)
         .Say(text) => s.desk.notice = if text == "" { .None } else { .Some(Notice { text: text.clone() }) }
         .SayRefused { project_dir, keeps_draft } => s.show_refused(project_dir, keeps_draft)
         .ToggleDevMode => s.toggle_dev_mode()
@@ -572,12 +582,13 @@ priv fn Shell.pump_end(mut s: Shell, mut sh: ui.Window, changed: bool) -> bool n
     let fonts_changed = s.panels.media.sync_fonts(s.desk)
     let compare_img_changed = s.panels.compare.sync_images(mut sh, s.desk)
     let chat_img_changed = s.panels.chat.pump_previews(mut sh, s.desk)
+    let widths_changed = s.desk.text.fonts.learn { text, pt, face => sh.measure_text(text, pt, face, "") }
     let editor_changed = s.panels.copy_docs.look_after_editor(s.desk, sh)
     let journal_changed = s.panels.copy_docs.flush_journal_if_dirty(s.desk, false)
     let now = std.sys.Clock.now()
     let _ = s.rest_previews(now, mut sh)
     s.retry_preview(now)
-    dialog_changed || editor_changed || img_changed || fonts_changed || compare_img_changed || chat_img_changed || journal_changed || dev_changed || changed
+    dialog_changed || widths_changed || editor_changed || img_changed || fonts_changed || compare_img_changed || chat_img_changed || journal_changed || dev_changed || changed
 }
 
 /// Lets the player do its part of a refresh: `now_ns` is the time of it, `size` the window's in points.
@@ -933,6 +944,7 @@ priv fn shell_msg_name(msg: Msg) -> str {
         .DevMarkBug => "DevMarkBug"
         .DevCopyTrace => "DevCopyTrace"
         .DevCollapseHud => "DevCollapseHud"
+        .Text(_) => "Text"
     }
 }
 
@@ -945,7 +957,7 @@ priv fn shell_msg_input_action(msg: Msg) -> str {
             .Cancel => "drag-cancel"
             .Step { .. } => "drag-step"
         }
-        .Bar(_) | .LeftTab(_) | .ResetSplitters | .DismissNotice | .Panel(_) => "pointer"
+        .Bar(_) | .LeftTab(_) | .ResetSplitters | .DismissNotice | .Text(_) | .Panel(_) => "pointer"
         _ => "key"
     }
 }
@@ -962,6 +974,7 @@ priv fn ask_variant(ask: Ask) -> str {
         .PickFiles { .. } => "PickFiles"
         .ReadClipboard { .. } => "ReadClipboard"
         .WriteClipboard { .. } => "WriteClipboard"
+        .SelectText(_) => "SelectText"
         .RevealExportPath { .. } => "RevealExportPath"
         .Show(_) => "Show"
         .CoverCanvas(_) => "CoverCanvas"

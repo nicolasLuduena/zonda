@@ -1,0 +1,334 @@
+/// Text of several looks on one page: where each paragraph, each of its lines and each of its
+/// characters stands. The page is laid out first and drawn from that, line by line, so a line that
+/// was wrapped here is never wrapped again by whoever draws it.
+namespace kit
+
+/// Space on each side of inline code, inside its box.
+priv const CHIP_PAD: f32 = 4.0
+/// Half of the ascent less the descent, per point of size: how far below the middle of its line a
+/// text's baseline is. Instrument Sans (`fonts/`) and Liberation Mono.
+priv const SANS_BASELINE: f32 = 0.36
+priv const MONO_BASELINE: f32 = 0.2665
+priv const STRIKE_RISE: f32 = 0.27
+/// Room behind the last piece of a line, where there is some, so that rounding never cuts it.
+priv const LINE_SLACK: f32 = 2.0
+
+@derive(Copy, Eq)
+enum InlineKind {
+    Plain
+    Strong
+    Em
+    Code
+    Link
+    Del
+}
+
+/// The part of a text up to `end`, from where the part before it ends.
+@derive(Copy)
+priv struct TextRun { end: u64, kind: InlineKind }
+
+/// One paragraph of text and its looks.
+struct StyledText {
+    text: str = ""
+    priv runs: Vec<TextRun> = []
+    pt: f32
+    face: u8
+    color: ui.Color
+}
+
+fn plain_text(text: str, pt: f32, face: u8, color: ui.Color) -> StyledText {
+    let out = StyledText { pt, face, color }
+    out.push(.Plain, text)
+    out
+}
+
+fn StyledText.push(mut s: StyledText, kind: InlineKind, text: str) {
+    if text.is_empty() { return }
+    s.text.push(text)
+    let n = s.runs.len()
+    // Two chips next to each other are still two.
+    if n > 0u64 && s.runs[n - 1u64].kind == kind && kind != .Code { s.runs[n - 1u64].end = s.text.len() } else { s.runs.push(TextRun { end: s.text.len(), kind }) }
+}
+
+priv fn StyledText.font(s: StyledText, kind: InlineKind) -> ui.Font {
+    match kind {
+        .Strong => sans(s.pt, ui.FACE_SEMIBOLD)
+        .Em => sans(s.pt, ui.FACE_MEDIUM)
+        .Code => mono_tabular(TYPE_MD_CODE_PT)
+        .Plain | .Link | .Del => sans(s.pt, s.face)
+    }
+}
+
+/// The height of a line of text of this size: whole points, so that lines are evenly spaced.
+pub fn text_line_h(pt: f32) -> f32 { std.f32.round(pt * 1.32) }
+
+/// A paragraph in its place.
+struct PlacedText {
+    styled: StyledText
+    layout: TextLayout
+    x: f32
+    y: f32
+    /// How long its lines may be.
+    width: f32
+    line_h: f32
+    /// Where it starts in the page's text, if it is part of it.
+    at: Option<u64> = .None
+}
+
+fn PlacedText.height(p: PlacedText) -> f32 { p.layout.row_count().to_f32() * p.line_h }
+
+/// The row at this height of the page: the first or last one beyond them.
+priv fn PlacedText.row_at(p: PlacedText, y: f32) -> u64 {
+    let row = if y > p.y { std.f32.floor((y - p.y) / p.line_h).to_u64() } else { 0u64 }
+    std.num.min(row, p.layout.row_count() - 1u64)
+}
+
+/// Whether `row` has right-to-left letters. Where each of those is drawn isn't known here (#274).
+fn PlacedText.is_right_to_left(p: PlacedText, row: u64) -> bool {
+    let (at, end) = p.layout.row_bytes(row)
+    while at < end {
+        let c = std.text.decode_char(p.styled.text, at)
+        if c.c >= 0x0590u32 && ui.bidi_class(c.c) is ui.tokens.BIDI_R | ui.tokens.BIDI_AL { return true }
+        at += c.len
+    }
+    false
+}
+
+/// Laid-out paragraphs, top to bottom and left to right, over boxes and rules without text.
+pub struct TextPage {
+    texts: Vec<PlacedText> = []
+    marks: Vec<ui.PaintRect> = []
+    /// Where the next paragraph goes.
+    height: f32 = 0.0
+    /// What is copied when all of it is selected.
+    text: str = ""
+}
+
+pub fn TextPage.new() -> TextPage { TextPage {} }
+
+/// Wraps `styled` to `width` and puts it at `x`, below what `height` counts. Returns its height,
+/// which `height` doesn't count yet, so that more can stand beside it.
+fn TextPage.put(mut p: TextPage, move styled: StyledText, x: f32, width: f32, fonts: FontWidths, measure: |str, ui.Font| -> f32) -> f32 {
+    let room = std.num.max<f32>(width, 1.0)
+    let layout = styled.lay_out(room, fonts, measure)
+    let line_h = text_line_h(styled.pt)
+    p.texts.push(PlacedText { styled: move styled, layout: move layout, x, y: p.height, width: room, line_h })
+    p.texts[p.texts.len() - 1u64].height()
+}
+
+fn TextPage.mark(mut p: TextPage, x: f32, y: f32, w: f32, h: f32, fill: ui.Color, radius: f32 = 0.0) {
+    p.marks.push(ui.PaintRect { at: ui.Rect.new(x, y, w, h), fill, radius })
+}
+
+/// Makes the paragraph that was put last part of the page's text, after `between` and what is
+/// there already. A paragraph that isn't can't be selected.
+fn TextPage.include(mut p: TextPage, between: str) {
+    if p.texts.is_empty() { return }
+    if !p.text.is_empty() { p.text.push(between) }
+    let last = p.texts.len() - 1u64
+    p.texts[last].at = .Some(p.text.len())
+    p.text.push(p.texts[last].styled.text)
+}
+
+/// The top edge of what can be selected.
+fn TextPage.top(p: TextPage) -> f32 {
+    for one in p.texts { if one.at is .Some(_) { return one.y } }
+    0.0
+}
+
+/// The line that is nearest to a point, as its paragraph and its row in that.
+fn TextPage.nearest_line(p: TextPage, x: f32, y: f32) -> Option<(u64, u64)> {
+    let best: Option<u64> = .None
+    let (best_y, best_x): (f32, f32) = (0.0, 0.0)
+    for n in 0u64..p.texts.len() {
+        let one = p.texts[n]
+        if one.at is .None { continue }
+        let off_y = outside(y, one.y, one.y + one.height())
+        let off_x = outside(x, one.x, one.x + std.num.min<f32>(one.width, one.layout.row_width(one.row_at(y))))
+        if best is .None || off_y < best_y || off_y == best_y && off_x < best_x { best = .Some(n); best_y = off_y; best_x = off_x }
+    }
+    let .Some(n) = best else { return .None }
+    .Some((n, p.texts[n].row_at(y)))
+}
+
+/// Whether there are words at this point.
+fn TextPage.is_on_words(p: TextPage, x: f32, y: f32) -> bool {
+    let .Some((n, row)) = p.nearest_line(x, y) else { return false }
+    let one = p.texts[n]
+    let right = one.x + std.num.min<f32>(one.width, one.layout.row_width(row))
+    x >= one.x && x <= right && y >= one.y && y < one.y + one.height()
+}
+
+/// How far `at` is from the stretch between `lo` and `hi`.
+priv fn outside(at: f32, lo: f32, hi: f32) -> f32 { std.num.max<f32>(std.num.max<f32>(lo - at, at - hi), 0.0) }
+
+/// Paints what is selected on the open container, in a colour that every ink of a text can be read on, for a page whose top left corner is at `x`, `y` in it.
+pub fn TextPage.paint_selection<Msg>(p: TextPage, mut v: ui.View<Msg>, part: TextSpan, x: f32, y: f32, t: Theme) {
+    for n in 0u64..p.texts.len() { p.paint_line(mut v, n, part, x, y, t) }
+}
+
+/// `paint_selection` for the paragraph `n` alone, for a page whose lines are in containers of their own.
+pub fn TextPage.paint_line<Msg>(p: TextPage, mut v: ui.View<Msg>, n: u64, part: TextSpan, x: f32, y: f32, t: Theme) {
+    let one = p.texts[n]
+    let .Some(at) = one.at else { return }
+    if part.to < at || part.from > at + one.styled.text.len() { return }
+    let (lo, hi) = (if part.from > at { part.from - at } else { 0u64 }, part.to - at)
+    for row in 0u64..one.layout.row_count() {
+        let .Some((left, wide)) = one.layout.selected(row, lo, hi) else { continue }
+        // Spaces that hang over the end of a line aren't shown.
+        let w = std.num.min<f32>(wide, one.width - left)
+        if w > 0.0 {
+            let _ = v.paint_rect(ui.PaintRect { at: ui.Rect.new(x + one.x + left, y + one.y + row.to_f32() * one.line_h, w, one.line_h), fill: t.accent_soft })
+        }
+    }
+}
+
+priv fn StyledText.lay_out(s: StyledText, width: f32, fonts: FontWidths, measure: |str, ui.Font| -> f32) -> TextLayout {
+    let run: u64 = 0u64
+    let start: u64 = 0u64
+    lay_out(s.text, width, |at| s.is_inside_chip(at)) { from, at, end =>
+        while run + 1u64 < s.runs.len() && s.runs[run].end <= at { start = s.runs[run].end; run += 1u64 }
+        let kind = s.runs[run].kind
+        let before = if from < start { at } else { from }
+        let wide = fonts.advance(s.text, before, at, end, s.font(kind), measure)
+        if kind == .Code {
+            if at == start { wide += CHIP_PAD }
+            if end >= s.runs[run].end { wide += CHIP_PAD }
+        }
+        wide
+    }
+}
+
+/// Whether inline code goes on across `at`, so that a line shouldn't end there.
+priv fn StyledText.is_inside_chip(s: StyledText, at: u64) -> bool {
+    let start: u64 = 0u64
+    for run in s.runs {
+        if at < run.end { return run.kind == .Code && at > start }
+        start = run.end
+    }
+    false
+}
+
+/// A part of one line that has one look.
+@derive(Copy)
+priv struct Piece { x: f32, w: f32, from: u64, to: u64, kind: InlineKind, is_start: bool, is_end: bool }
+
+/// The parts of line `row`, without the spaces that hang over its end.
+priv fn PlacedText.pieces(p: PlacedText, row: u64) -> Vec<Piece> {
+    let out: Vec<Piece> = []
+    let (from, to) = p.layout.row_bytes(row)
+    let text = p.styled.text
+    let start: u64 = 0u64
+    for run in p.styled.runs {
+        let lo = std.num.max(start, from)
+        let hi = std.num.min(run.end, to)
+        if lo < hi {
+            let x = p.layout.x_in(row, lo)
+            let w = if hi == to { p.layout.row_width(row) - x } else { p.layout.x_in(row, hi) - x }
+            out.push(Piece { x, w, from: lo, to: hi, kind: run.kind, is_start: lo == start, is_end: hi == run.end })
+        }
+        start = run.end
+        if start >= to { break }
+    }
+    while out.len() > 0u64 {
+        let last = out[out.len() - 1u64]
+        if last.kind == .Code { break }
+        while last.to > last.from && (text.byte(last.to - 1u64) == 32u8 || text.byte(last.to - 1u64) == 9u8) { last.to -= 1u64 }
+        if last.to > last.from {
+            last.w = p.layout.x_in(row, last.to) - last.x
+            out[out.len() - 1u64] = last
+            break
+        }
+        out.truncate(out.len() - 1u64)
+    }
+    out
+}
+
+/// Draws the page over what is `selected` of it, in a box that names itself `key`.
+fn draw_page<Msg>(mut v: ui.View<Msg>, key: str, page: TextPage, selected: Option<TextSpan>, t: Theme) {
+    v.col(key, ui.Box { w: .Fill, h: .Fixed { pt: page.height } }) { mut v =>
+        probe.name(mut v, key)
+        // Its lines are pieces of the text, so whoever looks for the words finds them here.
+        if page.text != "" { probe.note(mut v, .Label, page.text) }
+        for mark in page.marks { let _ = v.paint_rect(mark) }
+        // The highlight lies over the boxes of code and under the lines of links and deleted text.
+        for one in page.texts { paint_looks(mut v, one, true, t) }
+        if selected is .Some(part) { page.paint_selection(mut v, part, 0.0, 0.0, t) }
+        for one in page.texts { paint_looks(mut v, one, false, t) }
+
+        let bottom: f32 = 0.0
+        let i: u64 = 0u64
+        while i < page.texts.len() {
+            // Paragraphs that stand side by side share their lines.
+            let end = i + 1u64
+            let rows = page.texts[i].layout.row_count()
+            while end < page.texts.len() && page.texts[end].y == page.texts[i].y {
+                rows = std.num.max(rows, page.texts[end].layout.row_count())
+                end += 1u64
+            }
+            let (y, line_h) = (page.texts[i].y, page.texts[i].line_h)
+            if y > bottom { v.spacer("above-$i", .Fill, .Fixed { pt: y - bottom }) }
+            for row in 0u64..rows {
+                v.row("line-$i-$row", ui.Box { w: .Fill, h: .Fixed { pt: line_h } }) { mut v =>
+                    let x: f32 = 0.0
+                    for n in i..end {
+                        if row >= page.texts[n].layout.row_count() { continue }
+                        x = draw_line(mut v, page.texts[n], n, row, x, t)
+                    }
+                }
+            }
+            bottom = y + rows.to_f32() * line_h
+            i = end
+        }
+    }
+}
+
+/// What is drawn under and through the letters: the boxes of code, or else the lines of links and of
+/// deleted text.
+priv fn paint_looks<Msg>(mut v: ui.View<Msg>, p: PlacedText, boxes: bool, t: Theme) {
+    if !p.styled.has_painted_looks() { return }
+    for row in 0u64..p.layout.row_count() {
+        let y = p.y + row.to_f32() * p.line_h
+        let baseline = y + p.line_h / 2.0 + SANS_BASELINE * p.styled.pt
+        for piece in p.pieces(row) {
+            if (piece.kind == .Code) != boxes { continue }
+            let (top, h, fill, radius): (f32, f32, ui.Color, f32) = match piece.kind {
+                .Code => (y + 0.5, p.line_h - 1.0, t.bg_surface_raised, RADIUS_SMALL)
+                .Link => (std.f32.round(baseline + 1.5), 1.0, t.border_strong, 0.0)
+                .Del => (std.f32.round(baseline - STRIKE_RISE * p.styled.pt), 1.0, t.text_muted, 0.0)
+                .Plain | .Strong | .Em => continue
+            }
+            let _ = v.paint_rect(ui.PaintRect { at: ui.Rect.new(p.x + piece.x, top, piece.w, h), fill, radius })
+        }
+    }
+}
+
+priv fn StyledText.has_painted_looks(s: StyledText) -> bool {
+    for run in s.runs { if run.kind is .Code | .Link | .Del { return true } }
+    false
+}
+
+/// Draws one line of `p`, after what already fills the row up to `x`. Returns where it ends.
+priv fn draw_line<Msg>(mut v: ui.View<Msg>, p: PlacedText, n: u64, row: u64, x: f32, t: Theme) -> f32 {
+    let at = x
+    let pieces = p.pieces(row)
+    for i in 0u64..pieces.len() {
+        let piece = pieces[i]
+        let font = p.styled.font(piece.kind)
+        let (ink, lead, drop): (ui.Color, f32, f32) = match piece.kind {
+            .Code => (t.text_primary, if piece.is_start { CHIP_PAD } else { 0.0 }, SANS_BASELINE * p.styled.pt - MONO_BASELINE * font.size_pt)
+            .Link => (t.accent, 0.0, 0.0)
+            .Del => (t.text_muted, 0.0, 0.0)
+            .Plain | .Strong | .Em => (p.styled.color, 0.0, 0.0)
+        }
+        let left = p.x + piece.x + lead
+        if left > at + 0.001 { v.spacer("gap-$n-$i", .Fixed { pt: left - at }, .Fill) }
+        let tail = if piece.kind == .Code && piece.is_end { CHIP_PAD } else { 0.0 }
+        let w = piece.w - lead - tail + (if i + 1u64 == pieces.len() { std.num.clamp<f32>(p.width - piece.x - piece.w, 0.0, LINE_SLACK) } else { 0.0 })
+        // The line is centred in its box, so twice the drop above it moves it down by one.
+        let st = v.style(ui.Style { font, color: .Some(ink), pad: ui.Insets { top: 2.0 * std.num.max<f32>(drop, 0.0), ..ui.Insets.all(0.0) } })
+        v.text_box("text-$n-$i", "${p.styled.text[piece.from..piece.to]}", .Fixed { pt: w }, .Fill, st)
+        at = std.num.max<f32>(left, at) + w
+    }
+    at
+}

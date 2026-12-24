@@ -1,6 +1,7 @@
 /// Translated tests from `crates/zonda-ui/tests/selectable_text.rs`:
 /// callout banners expose their full readable text cleanly while buttons inside them still press,
 /// and turn prompts + markdown replies render complete readable text & extract cleanly for copy.
+/// Then what the pointer selects in the chat's texts, and what Ctrl+C copies.
 namespace zonda_ui.panels.chat
 
 priv const SELECTABLE_ERR_MSG: str = "Chat request failed: zondad returned HTTP 400: unknown field"
@@ -72,4 +73,180 @@ test "turn prompt and markdown reply render readable text and extract cleanly fo
     let all_text = collect_texts(tree)
     assert all_text.contains("Prompt line")
     assert all_text.contains("Assistant") && all_text.contains("reply") && all_text.contains("body")
+}
+
+/// Headless letters are 0.6 of the text's size wide.
+priv const BODY_LETTER_W: f64 = 7.8
+priv const BODY_LINE_H: f64 = 17.0
+
+priv fn open_chat(move turns: Vec<zonda.chats.ChatTurn>) -> probe.Stage<zonda_ui.Shell, zonda_ui.Msg> fails { zonda.i18n.Error, zonda.doc.DocError } {
+    let s = make_stage("en")?
+    s.app.panels.chat.pane.select_loaded_thread(make_thread("thread-sel", move turns))
+    s.scene.invalidate()
+    s.pass(0.05)
+    s
+}
+
+/// Drags over the element of this name: from a point `at` it to one further on.
+priv fn drag_in(mut s: probe.Stage<zonda_ui.Shell, zonda_ui.Msg>, key: str, at: (f64, f64), by: (f64, f64)) fails { probe.Refused } {
+    let r = s.get(key)?.rect
+    s.play("[{\"type\": \"drag\", \"x\": ${r[0] + at.0}, \"y\": ${r[1] + at.1}, \"dx\": ${by.0}, \"dy\": ${by.1}, \"dur\": 0.1}]")?
+}
+
+priv fn double_click_in(mut s: probe.Stage<zonda_ui.Shell, zonda_ui.Msg>, key: str, at: (f64, f64)) fails { probe.Refused } {
+    let r = s.get(key)?.rect
+    let (x, y) = (r[0] + at.0, r[1] + at.1)
+    s.play("[{\"type\": \"tap\", \"x\": $x, \"y\": $y, \"hold\": 0.02}, {\"t\": 0.1, \"type\": \"tap\", \"x\": $x, \"y\": $y, \"hold\": 0.02}]")?
+    s.pass(1.0)
+}
+
+/// What Ctrl+C asks to be put on the clipboard.
+priv fn copy(mut s: probe.Stage<zonda_ui.Shell, zonda_ui.Msg>) -> Option<str> fails { probe.Refused } {
+    s.app.errands.clear()
+    s.play("[{\"type\": \"key\", \"name\": \"c\", \"ctrl\": true}]")?
+    for errand in s.app.errands {
+        if errand.ask is .WriteClipboard { tag, text } && tag == zonda_ui.TAG_COPY_TEXT { return .Some(text.clone()) }
+    }
+    .None
+}
+
+test "text of prompts, replies and errors is selected and copied, one selection at a time" {
+    let turn = make_turn("turn-sel", 1u64, "Subí el título, ¿sí?", "First **bold** line.\n\n- One `code`\n- Dos años", .Failed)
+    turn.error = .Some("zondad returned HTTP 400")
+    let s = open_chat([move turn])?
+    drag_in(mut s, "chat-turn-prompt-text-0", (0.5, 8.0), (4.0 * BODY_LETTER_W, 0.0))?
+    assert copy(mut s)? == .Some("Subí")
+    assert zonda_ui.cursor(s.app, s.scene) is .Text
+    s.play("[{\"type\": \"move\", \"x\": 2, \"y\": 2}]")?
+    assert zonda_ui.cursor(s.app, s.scene) is .Default
+
+    // Over the reply's paragraph and both items of its list.
+    let reply = s.get("chat-turn-markdown-0")?.rect
+    drag_in(mut s, "chat-turn-markdown-0", (6.0 * BODY_LETTER_W + 0.5, 8.0), (300.0, reply[3]))?
+    assert copy(mut s)? == .Some("bold line.\n\n• One code\n• Dos años")
+    assert s.app.desk.text.selection is .Some(sel) && sel.owner.contains("markdown")
+
+    double_click_in(mut s, "chat-turn-error-0", (18.0 * BODY_LETTER_W, 8.0))?
+    assert copy(mut s)? == .Some("HTTP")
+
+    // The composer takes the keyboard, and Ctrl+C with it.
+    s.play("[{\"key\": \"chat-composer-input\"}]")?
+    assert s.app.desk.text.selection is .None
+    assert copy(mut s)? is .None
+}
+
+test "the title of a step is selected without opening it, and its output is copied" {
+    let turn = make_turn("turn-step", 1u64, "Go", "Done.", .Completed)
+    turn.steps = [
+        zonda.chats.ToolCallRecord {
+            tool_call_id: "tc-1", title: "Read brief.md", kind: .Some("read"), status: .Completed
+            raw_input: .None, raw_output: .Some(std.json.Value.parse("\"línea uno\\nline two\"")?), text_offset: .Some(0u64)
+        }
+    ]
+    let s = open_chat([move turn])?
+    // The word "brief" where it is drawn.
+    let drawn: Option<[f64; 4]> = .None
+    for e in s.tree().elements { if e.text == .Some("Read brief.md") { drawn = .Some(e.rect) } }
+    let .Some(title) = drawn else { assert false; return }
+    let row = s.get("chat-step-toggle-tc-1")?.rect
+    let letter = 12.0 * 0.6
+    let at = title[0] - row[0] + 5.0 * letter
+    drag_in(mut s, "chat-step-toggle-tc-1", (at + 0.5, 12.0), (5.0 * letter, 0.0))?
+    assert copy(mut s)? == .Some("brief")
+    assert s.tree().find("chat-step-details-tc-1") is .None
+
+    // A click still opens it, on the title as well as beside it, and selects nothing.
+    s.play("[{\"type\": \"tap\", \"x\": ${title[0] + 5.0}, \"y\": ${row[1] + 12.0}}]")?
+    assert s.tree().find("chat-step-details-tc-1") is .Some(_) && s.app.desk.text.selection is .None
+    let output = s.get("chat-step-output-tc-1")?.rect
+    drag_in(mut s, "chat-step-output-tc-1", (0.5, 3.0), (300.0, output[3]))?
+    assert copy(mut s)? is .Some(text) && text.contains("línea uno") && text.contains("line two")
+    s.play("[{\"key\": \"chat-step-toggle-tc-1\"}]")?
+    assert s.tree().find("chat-step-details-tc-1") is .None
+}
+
+test "the message of an error banner is copied" {
+    let s = open_chat([make_turn("turn-1", 1u64, "Go", "Done.", .Completed)])?
+    s.app.panels.chat.pane.set_chat_error(.Some(SELECTABLE_ERR_MSG))
+    s.scene.invalidate()
+    s.pass(0.05)
+    double_click_in(mut s, "chat-error-banner", (12.0 + 10.0, 16.0))?
+    assert copy(mut s)? == .Some("Chat")
+}
+
+test "the wheel scrolls a long thread with the pointer on its text, and other keys stay the app's" {
+    let turns: Vec<zonda.chats.ChatTurn> = [make_turn("turn-$i", i + 1u64, "Prompt $i", "Reply $i", .Completed) for i in 0u64..80u64]
+    let s = open_chat(move turns)?
+    s.play("[{\"type\": \"wheel\", \"key\": \"chat-turn-prompt-text-0\", \"dy\": -90}]")?
+    assert s.app.panels.chat.turn_scroll_y == 90.0
+    // The list's own height decides where its end is.
+    let list = s.get("chat-thread-messages")?.rect
+    assert std.f64.abs(s.app.panels.chat.turn_viewport_h.to_f64() - list[3]) < 0.5
+}
+
+/// A thread whose first turn has an open step with this many lines of output.
+priv fn open_step(turn_count: u64, lines: u64) -> probe.Stage<zonda_ui.Shell, zonda_ui.Msg> fails { zonda.i18n.Error, zonda.doc.DocError, probe.Refused } {
+    let turns: Vec<zonda.chats.ChatTurn> = [make_turn("turn-$i", i + 1u64, "Prompt $i", "Reply $i", .Completed) for i in 0u64..turn_count]
+    // The brackets of a list have lines of their own.
+    let output = try std.json.Value.parse("[${std.text.join(["\"a line\"" for _i in 2u64..lines], ", ")}]")
+    turns[0u64].steps = [
+        zonda.chats.ToolCallRecord {
+            tool_call_id: "tc-1", title: "Read brief.md", kind: .Some("read"), status: .Completed
+            raw_input: .None, raw_output: output.ok(), text_offset: .Some(0u64)
+        }
+    ]
+    let s = open_chat(move turns)?
+    s.play("[{\"key\": \"chat-step-toggle-tc-1\"}]")?
+    s
+}
+
+/// Turns the wheel over a point of the open step's box, and says how far its output moved up in
+/// it, and the box itself with the thread.
+priv fn wheel_over_step(mut s: probe.Stage<zonda_ui.Shell, zonda_ui.Msg>, at: (f64, f64), down: f64) -> (f64, f64) fails { probe.Refused } {
+    let box = s.get("chat-step-details-tc-1")?.rect
+    let text = s.get("chat-step-output-tc-1")?.rect
+    s.play("[{\"type\": \"wheel\", \"x\": ${box[0] + at.0}, \"y\": ${box[1] + at.1}, \"dy\": ${-down}}]")?
+    let box_now = s.get("chat-step-details-tc-1")?.rect
+    let text_now = s.get("chat-step-output-tc-1")?.rect
+    let thread = (box[1] - box_now[1]).round()
+    ((text[1] - text_now[1]).round() - thread, thread)
+}
+
+test "the wheel over a step's output scrolls that while it can, and then the thread" {
+    // On the output, on its heading, and on the edge of the box.
+    let places: [(f64, f64); 3] = [(40.0, 50.0), (20.0, 12.0), (3.0, 2.0)]
+    for turn_count in [20u64, 80u64] {
+        for at in places {
+            let s = open_step(turn_count, 40u64)?
+            assert wheel_over_step(mut s, at, 60.0)? == (60.0, 0.0)
+            assert wheel_over_step(mut s, at, -40.0)? == (-40.0, 0.0)
+            // 40 lines of 15, a heading of 16, 4 between them and 6 at both ends, in a box of 88.
+            assert wheel_over_step(mut s, at, 1000.0)? == (524.0, 0.0)
+            assert wheel_over_step(mut s, at, 30.0)? == (0.0, 30.0)
+            assert wheel_over_step(mut s, at, -1000.0)? == (-544.0, 0.0)
+            assert wheel_over_step(mut s, at, -1000.0)? == (0.0, -30.0)
+        }
+    }
+}
+
+test "the wheel over a step's output scrolls the thread where all of it shows" {
+    // The most lines that fit, and one more.
+    let cases: [(u64, f64, (f64, f64)); 2] = [(3u64, 77.0, (0.0, 60.0)), (4u64, 88.0, (4.0, 0.0))]
+    for turn_count in [20u64, 80u64] {
+        for (lines, box_h, moved) in cases {
+            let s = open_step(turn_count, lines)?
+            assert s.get("chat-step-details-tc-1")?.rect[3] == box_h
+            assert wheel_over_step(mut s, (40.0, 50.0), 60.0)? == moved
+        }
+    }
+}
+
+test "a selection doesn't follow to another thread" {
+    let s = open_chat([make_turn("turn-1", 1u64, "The same prompt", "Done.", .Completed)])?
+    double_click_in(mut s, "chat-turn-prompt-text-0", (5.0, 8.0))?
+    assert copy(mut s)? == .Some("The")
+    s.app.panels.chat.pane.select_loaded_thread(make_thread("thread-other", [make_turn("turn-1", 1u64, "The same prompt", "Done.", .Completed)]))
+    s.scene.invalidate()
+    s.pass(0.05)
+    assert copy(mut s)? is .None
 }

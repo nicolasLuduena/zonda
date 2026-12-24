@@ -137,7 +137,7 @@ fn Talk.let_go(t: Talk, thread: str) {
 
 /// What a test does with a [[Talk]]. A closure cannot run beside a task.
 @derive(Copy)
-enum Scene { Streamed, Secret, Changed_secret, Permissions, Abandoned, Torn, Closed, Left, Unsaved, Token, Changed_skill, Late_secret, Half_prompt, Stuck, Titles, Renamed_running, Idle_title, Not_begun, Old_title, Secret_title, Refused_title, Before_restart, After_restart, Listed_secret, Ordinary_names, Start_answer, Rename_race, Odd_titles, Last_words, Signed_out }
+enum Scene { Streamed, Secret, Changed_secret, Permissions, Abandoned, Torn, Closed, Left, Unsaved, Token, Changed_skill, Late_secret, Half_prompt, Stuck, Titles, Renamed_running, Idle_title, Not_begun, Old_title, Secret_title, Refused_title, Before_restart, After_restart, Listed_secret, Ordinary_names, Start_answer, Rename_race, Odd_titles, Last_words, Signed_out, Pictures, Oversized }
 
 fn Scene.play(s: Scene, mut t: Talk) needs { std.sys.Clock, std.sys.Fs } fails { Failure, std.Malformed, std.sys.IoError } {
     match s {
@@ -171,6 +171,8 @@ fn Scene.play(s: Scene, mut t: Talk) needs { std.sys.Clock, std.sys.Fs } fails {
         .Odd_titles => play_odd_titles(mut t)?,
         .Last_words => play_last_words(mut t)?,
         .Signed_out => play_signed_out(mut t)?,
+        .Pictures => play_pictures(mut t)?,
+        .Oversized => play_oversized(mut t)?,
     }
 }
 
@@ -316,6 +318,57 @@ fn play_streamed(mut t: Talk) needs { std.sys.Clock, std.sys.Fs } fails { Failur
     t.prompt("chat", "More")?.is(200, "\"turn_id\":\"turn-2\"")?
     let _ = t.event("\"turn_completed\"")?
     sure(std.sys.Fs.read_text("${folder}/pid")? == first, "one agent has both turns")?
+}
+
+/// A 2 MiB picture as `claude-agent-acp` sends it: the same tool result in `content` and in
+/// `rawOutput` of one update, each in its own form.
+fn picture_update(id: str, data: str) -> str {
+    let shown = "{\"type\":\"content\",\"content\":{\"type\":\"image\",\"data\":\"${data}\",\"mimeType\":\"image/png\"}}"
+    let raw = "{\"type\":\"image\",\"source\":{\"type\":\"base64\",\"data\":\"${data}\",\"media_type\":\"image/png\"}},{\"type\":\"text\",\"text\":\"metadata of ${id}\"}"
+    "{\"sessionUpdate\":\"tool_call_update\",\"toolCallId\":\"${id}\",\"status\":\"completed\",\"content\":[${shown}],\"rawOutput\":[${raw}]}"
+}
+
+test "a large picture in a tool result neither ends the turn nor stays in the chat" {
+    provide { Machine, std.tasks.PoolTasks } { with_chats(.Pictures)? }
+}
+
+fn play_pictures(mut t: Talk) needs { std.sys.Fs } fails { Failure, std.sys.IoError, std.Malformed } {
+    let folder = "${t.project}/agent"
+    let data = zonda.acp.base64_encode(std.bytes.of_str("0123456789abcdef".repeat(2 * 1024 * 1024 / 16)))
+    let agent = write_gated_agent(folder, [[picture_update("one", data), picture_update("two", data), says("Looks good")]])?
+    open_gate(folder, 1)?
+    t.start("chat", agent)?
+    t.prompt("chat", "Look")?.is(200, "\"turn_id\":\"turn-1\"")?
+    let end = t.event("\"event\":\"turn_")?
+    has(end, ["turn_completed"])?
+    let sample = "${data[0..64]}"
+    let saved = t.saved("chat")?
+    for text in [saved.clone(), t.read("chat")?, std.text.join(t.events, "\n")] {
+        sure(!text.contains(sample), "no picture data is in what the chat keeps and sends")?
+        has(text, ["metadata of one", "metadata of two", "image/png", "Looks good"])?
+    }
+    sure(saved.len() < 8192, "the chat file is small")?
+    let first = std.sys.Fs.read_text("${folder}/pid")?
+    t.prompt("chat", "Again")?.is(200, "\"turn_id\":\"turn-2\"")?
+    has(t.event("\"event\":\"turn_")?, ["turn_completed"])?
+    sure(std.sys.Fs.read_text("${folder}/pid")? == first, "one agent has both turns")?
+}
+
+test "a message above the larger limit still ends the turn, and the chat goes on with a new agent" {
+    provide { Machine, std.tasks.PoolTasks } { with_chats(.Oversized)? }
+}
+
+fn play_oversized(mut t: Talk) needs { std.sys.Fs } fails { Failure, std.sys.IoError, std.Malformed } {
+    let folder = "${t.project}/agent"
+    let agent = write_gated_agent(folder, [[says("before"), says("x".repeat(16 * 1024 * 1024))]])?
+    t.start("chat", agent)?
+    t.prompt("chat", "Go")?.is(200, "turn-1")?
+    has(t.event("\"event\":\"turn_")?, ["turn_failed", "exceeds maximum allowed size", "> 16777216 bytes"])?
+    has(t.saved("chat")?, ["before", "\"failed\""])?
+    let next = write_gated_agent("${folder}-2", [[says("fine again")]])?
+    open_gate("${folder}-2", 1)?
+    t.ask(PROMPT_PATH, ",\"thread_id\":\"chat\",\"prompt\":\"Again\",\"program\":${quoted(next)}")?.is(200, "turn-2")?
+    has(t.event("\"event\":\"turn_")?, ["turn_completed"])?
 }
 
 test "no secret leaves the chat, whatever the agent does with it" {

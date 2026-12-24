@@ -10,6 +10,13 @@ pub const PREVIEW_THUMB_W: f32 = 160.0
 pub const PREVIEW_THUMB_H: f32 = 120.0
 /// The height of a step's row, matching the kit's regular disclosure header.
 pub const STEP_ROW_H: f32 = 24.0
+priv const STEP_ROW_PAD: f32 = 3.0
+priv const STEP_WELL_PAD: f32 = 8.0
+priv const STEP_WELL_PAD_Y: f32 = 6.0
+priv const STEP_WELL_GAP: f32 = 4.0
+/// How high the well gets before it scrolls.
+priv const STEP_WELL_H: f32 = 88.0
+priv const STEP_HEADING_H: f32 = 16.0
 /// Longest text shown on a one-line row, in bytes: more than the widest pane has room for.
 pub const MAX_SINGLE_LINE_BYTES: u64 = 1_024
 
@@ -190,9 +197,13 @@ pub fn view_step_card(
     let toggle_w = std.f32.ceil(v.measure_text(toggle_action, toggle_font))
     let title_room = std.num.max<f32>(32.0, avail_w - status_w - toggle_w - 22.0)
 
+    // The title is text to select in a row to press.
+    let title_spot = turn_spot(mut v, s, "chat-step-title-${safe_id}", title_room)
+    let title_at = ui.Rect.new(STEP_ROW_PAD + status_w + 8.0, 0.0, title_room, STEP_ROW_H)
+
     v.col("chat-step-card-${safe_id}", ui.Box { w: .Fill, h: .Hug }) { mut v =>
         probe.name(mut v, "chat-step-card-${safe_id}")
-        let row_look = zonda_ui.pressable(ui.Color.clear(), t.bg_surface, t, ui.Insets.xy(3.0, 0.0))
+        let row_look = zonda_ui.pressable(ui.Color.clear(), t.bg_surface, t, ui.Insets.xy(STEP_ROW_PAD, 0.0))
         // Clip stacked combining marks to the fixed row height so they never paint over adjacent rows.
         row_look.clip_children = true
         v.row(
@@ -202,6 +213,9 @@ pub fn view_step_card(
             v.on_click(Msg.ToggleStep(keys.expand_key.clone()))
             probe.name(mut v, "chat-step-toggle-${safe_id}")
             probe.note(mut v, .Role, "button")
+            if desk.text.selected_in(title_spot.owner) is .Some(part) {
+                kit.line_page(mut v, title, title_font, title_at, desk.text).paint_selection(mut v, part, 0.0, 0.0, t)
+            }
 
             v.row(
                 "chat-step-title-group-${safe_id}",
@@ -214,40 +228,93 @@ pub fn view_step_card(
                     zonda_ui.unbroken(mut v, "label", status_label, status_font, st_look)
                 }
                 zonda_ui.line(mut v, "title", title, title_font, t.text_primary, title_room)
+                kit.mark_text(mut v)
             }
 
             let tog_look = v.style(ui.Style { font: toggle_font, color: .Some(t.text_secondary) })
             zonda_ui.unbroken(mut v, "toggle", toggle_action, toggle_font, tog_look)
         }
+        let title_page = if kit.is_asked(v, "chat-step-toggle-${safe_id}") { kit.line_page(mut v, title, title_font, title_at, desk.text) } else { kit.TextPage.new() }
+        v.on_input { move ev => kit.on_row_input(ev, ev.x, ev.y, title_page, title_spot, desk.text, text_msg, Msg.ToggleStep(keys.expand_key.clone())) }
 
         if is_expanded {
             let project_dir = desk.project_dir()
             let headless = desk.headless
             let details_st = v.style(ui.Style {
                 bg: .Some(t.bg_input)
-                pad: ui.Insets.xy(8.0, 6.0)
+                pad: ui.Insets.xy(STEP_WELL_PAD, STEP_WELL_PAD_Y)
                 clip_children: true
             })
-            v.scroll("chat-step-details-${safe_id}", ui.Box { w: .Fill, h: .Hug, max_h: 88.0, gap: 4.0, style: details_st }) { mut v =>
-                probe.name(mut v, "chat-step-details-${safe_id}")
-                let hdg_st = v.style(ui.Style { font: kit.sans(12.0, ui.FACE_SEMIBOLD), color: .Some(t.text_muted) })
-                let code_st = v.style(ui.Style { font: kit.numbers(11.0), color: .Some(t.text_secondary) })
-
-                if step.raw_input is .Some(raw_in) {
-                    v.text_box("input-heading", desk.say("chat-step-input-label"), .Fill, .Hug, hdg_st)
-                    let formatted = format_step_payload_sanitized(raw_in, project_dir, headless)
-                    v.text_box("chat-step-input-${safe_id}", formatted, .Fill, .Hug, code_st)
-                    probe.name(mut v, "chat-step-input-${safe_id}")
+            let payloads: Vec<StepPayload> = []
+            if step.raw_input is .Some(raw_in) {
+                payloads.push(StepPayload { key: "chat-step-input-${safe_id}", label: "chat-step-input-label", text: format_step_payload_sanitized(raw_in, project_dir, headless) })
+            }
+            if step.raw_output is .Some(raw_out) {
+                payloads.push(StepPayload { key: "chat-step-output-${safe_id}", label: "chat-step-output-label", text: format_step_payload_sanitized(raw_out, project_dir, headless) })
+            }
+            let well_key = "chat-step-details-${safe_id}"
+            let well_box = ui.Box { w: .Fill, h: .Hug, max_h: STEP_WELL_H, gap: STEP_WELL_GAP, style: details_st }
+            let is_long = match s.pane.active_thread_val { .Some(thread) => is_long_thread(thread), .None => false }
+            if is_long {
+                // The app scrolls a long thread itself, and `ui` hands no wheel on to that from a
+                // `scroll` at its end. So the app scrolls the well there too.
+                let well = StepWell { tool_call_id: keys.expand_key.clone(), y: pane_step_scroll(s.pane, keys.expand_key), thread_h: long_thread_h(mut v) }
+                if well.y > 0.0 { well.y = std.num.min<f32>(well.y, well_overflow(mut v, payloads, avail_w, desk)) }
+                v.list(well_key, well_box, ui.ListAt { first: 0u64, end: 1u64, anchor: 0u64, top: -well.y, sticky: .None, count: 1u64 }) { mut v =>
+                    probe.name(mut v, well_key)
+                    v.col("in", ui.Box { w: .Fill, h: .Hug, gap: STEP_WELL_GAP }) { mut v => view_payloads(mut v, s, payloads, avail_w, .Some(well.clone()), desk) }
                 }
-                if step.raw_output is .Some(raw_out) {
-                    v.text_box("output-heading", desk.say("chat-step-output-label"), .Fill, .Hug, hdg_st)
-                    let formatted = format_step_payload_sanitized(raw_out, project_dir, headless)
-                    v.text_box("chat-step-output-${safe_id}", formatted, .Fill, .Hug, code_st)
-                    probe.name(mut v, "chat-step-output-${safe_id}")
+                answer_wheel(mut v, well_key, well, payloads, avail_w, desk)
+            } else {
+                v.scroll(well_key, well_box) { mut v =>
+                    probe.name(mut v, well_key)
+                    view_payloads(mut v, s, payloads, avail_w, .None, desk)
                 }
             }
         }
     }
+}
+
+/// The input or the output of a step, in the well of its card. `label` is the key of its heading.
+priv struct StepPayload { key: str, label: str, text: str }
+
+priv fn payload_font() -> ui.Font { kit.numbers(11.0) }
+
+/// The well of an open step in a long thread: how far it is scrolled, and how high the thread is.
+priv struct StepWell { tool_call_id: str, y: f32, thread_h: f32 }
+
+priv fn view_payloads(mut v: ui.View<Msg>, s: State, payloads: Vec<StepPayload>, avail_w: f32, well: Option<StepWell>, desk: zonda_ui.Desk) {
+    let t = desk.theme
+    let heading = v.style(ui.Style { font: kit.sans(12.0, ui.FACE_SEMIBOLD), color: .Some(t.text_muted) })
+    for p in payloads {
+        v.text_box("${p.key}-heading", desk.say(p.label), .Fill, .Fixed { pt: STEP_HEADING_H }, heading)
+        if well is .Some(w) && kit.wheel_asked(v, p.key) is .Some(_) {
+            // Stands in for the text, which can't tell where the well is.
+            v.col(p.key, ui.Box {}) { mut _v => }
+            answer_wheel(mut v, p.key, w, payloads, avail_w, desk)
+            continue
+        }
+        let spot = turn_spot(mut v, s, p.key, avail_w - 2.0 * STEP_WELL_PAD)
+        kit.selectable_text(mut v, p.key, p.text, payload_font(), t.text_secondary, spot, desk.text, t, text_msg)
+    }
+}
+
+/// Answers the wheel over the node `key`, declared last: it scrolls the well as far as that goes,
+/// and the thread when the well is at its end already.
+priv fn answer_wheel(mut v: ui.View<Msg>, key: str, well: StepWell, payloads: Vec<StepPayload>, avail_w: f32, desk: zonda_ui.Desk) {
+    let answer: Option<Msg> = .None
+    if kit.wheel_asked(v, key) is .Some(dy) {
+        let y = std.num.clamp<f32>(well.y + dy, 0.0, well_overflow(mut v, payloads, avail_w, desk))
+        answer = .Some(if y != well.y { Msg.ScrollStep { tool_call_id: well.tool_call_id.clone(), y } } else { Msg.ScrollTurns { dy, view_h: well.thread_h } })
+    }
+    v.on_input { move _ev => match answer { .Some(msg) => .Send(msg.clone()), .None => .Pass } }
+}
+
+/// How much of these a well can't show at once.
+priv fn well_overflow(mut v: ui.View<Msg>, payloads: Vec<StepPayload>, avail_w: f32, desk: zonda_ui.Desk) -> f32 {
+    let h = 2.0 * STEP_WELL_PAD_Y - STEP_WELL_GAP
+    for p in payloads { h += STEP_HEADING_H + 2.0 * STEP_WELL_GAP + kit.text_height(mut v, p.text, payload_font(), avail_w - 2.0 * STEP_WELL_PAD, desk.text) }
+    std.num.max<f32>(h - STEP_WELL_H, 0.0)
 }
 
 /// Computes aspect-fitted `(x, y, w, h)` rect inside `(box_w, box_h)` for a source `(src_w, src_h)`.
