@@ -272,3 +272,279 @@ test "nothing waits for a person who is signing in to an agent, and closing ends
         }
     }
 }
+
+/// An agent that answers everything at once.
+priv const QUICK_AGENT: str = r#"while read -r l; do id=${l#*\"id\":}; id=${id%%[,\}]*}; case "$l" in *initialize*) r='"protocolVersion":1' ;; *session/new*) r='"sessionId":"s"' ;; *) r='"stopReason":"end_turn"' ;; esac; echo "{\"jsonrpc\":\"2.0\",\"id\":$id,\"result\":{$r}}"; done"#
+
+/// Sends a request about chat `thread` of the project in `dir`, whose agent is the shell script `agent`.
+priv fn send_chat(orders: std.sync.Channel<Request>, id: u64, dir: str, action: str, thread: str, agent: str, more: str) {
+    let body = "{\"project_dir\":${json_text(dir)},\"thread_id\":${json_text(thread)},\"program\":\"sh\",\"args\":[\"-c\",${json_text(agent)}]$more}"
+    let _ = orders.send(Request { id, project_dir: .Some(dir.clone()), order: .Call { route: "/v1/chats/$action", body: .Some(body) } })
+}
+
+/// Waits for the end of a request, and answers its number and how it ended.
+priv fn next_done(news: std.sync.Channel<News>) -> (u64, str) {
+    loop {
+        let got = news.recv_timeout(20_000_000_000)
+        let .Ok(one) = move got else { return (0, "never") }
+        if move one is .Done { id, outcome } { return (id, match outcome { .Ok(_) => "done", .Err { .. } => "failed", .Refused { .. } => "refused" }) }
+    }
+}
+
+test "while an agent starts only its own chat waits, and the end of the window waits no longer than for other requests" {
+    provide {
+        std.os.Libc, std.tasks.PoolTasks, std.sys.Env.Snapshot, std.sys.SystemFs, std.sys.SystemStdio
+        std.sys.SystemProcess, std.sys.Clock.Live, std.sys.Net.Live, std.sys.Poll.Live, std.sys.Random.Live
+    } {
+        let .Some(lab) = Lab.open("starting")? else { return }
+        defer lab.close()
+        save_project(lab.at("ZondaProjects/Film"), "Film")?
+        let dir = std.sys.Fs.resolve(lab.at("ZondaProjects/Film"))?
+        let orders = std.sync.Channel.new<Request>(0)
+        defer { std.sync.Channel.release(move orders) }
+        let news = std.sync.Channel.new<News>(0)
+        defer { std.sync.Channel.release(move news) }
+        let launch = LaunchConfig { project: .Some(dir.clone()) }
+        let paths = lab.paths()
+        let (starts, ends, closed_in) = scope {
+            let side = fork { work(orders, news, paths, launch) }
+            send_chat(orders, 1, dir, "start", "one", QUICK_AGENT, ",\"profile\":\"mock\"")
+            send_chat(orders, 2, dir, "start", "two", QUICK_AGENT, ",\"profile\":\"mock\"")
+            let starts = [next_done(news), next_done(news)]
+            send_chat(orders, 3, dir, "prompt", "one", "sleep 3", ",\"prompt\":\"Go\"")
+            send_chat(orders, 4, dir, "config", "one", QUICK_AGENT, ",\"fallback_permission_policy\":\"ask\"")
+            send_chat(orders, 5, dir, "prompt", "two", QUICK_AGENT, ",\"prompt\":\"Go\"")
+            let _ = orders.send(Request { id: 6, project_dir: .Some(dir.clone()), order: .Undo })
+            let ends = [next_done(news), next_done(news), next_done(news), next_done(news)]
+            send_chat(orders, 7, dir, "prompt", "one", "sleep 60", ",\"prompt\":\"Go\"")
+            std.sys.Clock.sleep(std.time.millis(300))
+            let began = std.sys.Clock.now()
+            std.sync.Channel.close(orders)
+            std.tasks.Task.join_ok(move side)
+            (starts, ends, std.sys.Clock.now() - began)
+        }
+        assert starts == [(1u64, "done"), (2, "done")]
+        assert ends[0].0 + ends[1].0 == 5 + 6
+        // The agent of the first chat never answers, and the setting of that chat comes after its prompt.
+        assert ends[2] == (3u64, "failed") && ends[3] == (4u64, "done")
+        assert closed_in < 13_000_000_000
+    }
+}
+
+test "a chat of one project does not wait for the chat with the same id in another" {
+    provide {
+        std.os.Libc, std.tasks.PoolTasks, std.sys.Env.Snapshot, std.sys.SystemFs, std.sys.SystemStdio
+        std.sys.SystemProcess, std.sys.Clock.Live, std.sys.Net.Live, std.sys.Poll.Live, std.sys.Random.Live
+    } {
+        let .Some(lab) = Lab.open("namesakes")? else { return }
+        defer lab.close()
+        for name in ["Film", "Song"] { save_project(lab.at("ZondaProjects/$name"), name)? }
+        let film = std.sys.Fs.resolve(lab.at("ZondaProjects/Film"))?
+        let song = std.sys.Fs.resolve(lab.at("ZondaProjects/Song"))?
+        let orders = std.sync.Channel.new<Request>(0)
+        defer { std.sync.Channel.release(move orders) }
+        let news = std.sync.Channel.new<News>(0)
+        defer { std.sync.Channel.release(move news) }
+        let launch = LaunchConfig { project: .Some(film.clone()) }
+        let paths = lab.paths()
+        let ends = scope {
+            let side = fork { work(orders, news, paths, launch) }
+            send_chat(orders, 1, film, "start", "one", QUICK_AGENT, ",\"profile\":\"mock\"")
+            send_chat(orders, 2, film, "prompt", "one", "sleep 3", ",\"prompt\":\"Go\"")
+            let _ = orders.send(Request { id: 3, project_dir: .None, order: .OpenProject { path: song.clone() } })
+            send_chat(orders, 4, song, "start", "one", QUICK_AGENT, ",\"profile\":\"mock\"")
+            send_chat(orders, 5, song, "prompt", "one", QUICK_AGENT, ",\"prompt\":\"Go\"")
+            let ends = [next_done(news), next_done(news), next_done(news), next_done(news), next_done(news)]
+            std.sync.Channel.close(orders)
+            std.tasks.Task.join_ok(move side)
+            ends
+        }
+        // What failed in the first project is not told as if it was about the second.
+        assert ends == [(1u64, "done"), (3, "done"), (4, "done"), (5, "done"), (2, "refused")]
+    }
+}
+
+/// How long the agent of [[play_daemon]] takes.
+priv const AGENT_MS: i64 = 100
+
+/// A daemon without an event stream, until it is asked for `/stop`. Answers how often it was asked
+/// for one. Checks of agents go on until it is asked for `/release`, and `/checks` says how many do.
+priv fn play_daemon(listener: std.os.Fd) -> u64 needs { std.sys.Net, std.sys.Clock } {
+    let streams: u64 = 0
+    let checks = Vec.new_linear<std.os.Fd>()
+    defer { for one in move checks { let _ = try std.sys.Net.close(move one) } }
+    loop {
+        let conn = std.sys.Net.accept(listener) ?? return streams
+        let rx = std.bytes.Bytes.new()
+        loop {
+            let n = std.sys.Net.recv_upto(conn, mut rx, 65_536) ?? 0
+            let got = rx.to_str() ?? ""
+            if n == 0 || (got.contains("\r\n\r\n") && (!got.starts_with("POST") || got.ends_with("}"))) { break }
+        }
+        let asked = rx.to_str() ?? ""
+        if asked.starts_with("POST /v1/chats/agent-status") { checks.push_linear(move conn); continue }
+        if asked.starts_with("GET /release") {
+            while !checks.is_empty() {
+                let one = checks.pop() ?? break
+                let _ = try std.sys.Net.send(one, "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: 2\r\nConnection: close\r\n\r\n{}")
+                let _ = try std.sys.Net.close(move one)
+            }
+        }
+        let (status, body) = if asked.starts_with("GET /v1/health") { ("200 OK", "{\"status\":\"ok\",\"pid\":1,\"protocol_version\":1}") }
+            else if asked.starts_with("GET /v1/projects") { ("200 OK", "{\"projects\":[]}") }
+            else if asked.starts_with("GET /checks") { ("200 OK", "${checks.len()}") }
+            else if asked.starts_with("GET /v1/commands") { ("200 OK", "{\"commands\":[]}") }
+            else if asked.starts_with("POST /v1/chats/prompt") { std.sys.Clock.sleep(std.time.millis(AGENT_MS)); ("200 OK", "{}") }
+            else { ("404 Not Found", "{\"error\":\"not found\"}") }
+        if std.text.ascii_lower_str(asked).contains("upgrade: websocket") { streams += 1 }
+        let _ = try std.sys.Net.send(conn, "HTTP/1.1 $status\r\nContent-Type: application/json\r\nContent-Length: ${body.len()}\r\nConnection: close\r\n\r\n$body")
+        let _ = try std.sys.Net.close(move conn)
+        if asked.starts_with("GET /stop") { return streams }
+    }
+}
+
+test "the end of a call is told at once without an event stream too" {
+    provide {
+        std.os.Libc, std.tasks.PoolTasks, std.sys.Env.Snapshot, std.sys.SystemFs, std.sys.SystemStdio
+        std.sys.SystemProcess, std.sys.Clock.Live, std.sys.Net.Live, std.sys.Poll.Live, std.sys.Random.Live
+    } {
+        let folder = std.test.TempDir.with_prefix("zonda_ui_no_stream_")?
+        defer std.test.TempDir.close_quiet(move folder)
+        let runtime = "${std.sys.Fs.resolve(folder.path())?}/runtime"
+        std.sys.Fs.create_dir_mode(runtime, 0o700u32)?
+        let listener = std.sys.Net.listen(std.sys.SocketAddr.V4 { ip: std.sys.Ipv4Addr.LOCALHOST, port: 0u16 }, std.sys.ListenOptions {})?
+        defer { let _ = try std.sys.Net.close(move listener) }
+        let port = std.sys.Net.local_port(listener)?
+        let token = "ab".repeat(32)
+        let file = std.sys.Fs.open("$runtime/daemon.json", .Truncate)?
+        defer std.sys.Fs.close_quiet(move file)
+        std.sys.set_file_mode(file, 0o600u32)?
+        std.sys.Fs.write_all(file, "{\"pid\":1,\"port\":$port,\"token\":\"$token\",\"protocol_version\":1}")?
+        let paths = zonda.client.DaemonPaths { runtime_dir: runtime, config_dir: folder.path(), projects_dir: folder.path(), daemon_bin_override: .None }
+        let launch = LaunchConfig { daemon_url: .Some("http://127.0.0.1:$port") }
+        let client = zonda.client.DaemonClient.from_endpoint("127.0.0.1:$port", token)?
+        let orders = std.sync.Channel.new<Request>(0)
+        defer { std.sync.Channel.release(move orders) }
+        let news = std.sync.Channel.new<News>(0)
+        defer { std.sync.Channel.release(move news) }
+        let (longest, streams) = scope {
+            let daemon = fork { play_daemon(listener) }
+            let side = fork { work(orders, news, paths, launch) }
+            let _ = news.recv_timeout(5_000_000_000)
+            let longest: u64 = 0
+            for id in 1u64..4 {
+                let began = std.sys.Clock.now()
+                let _ = orders.send(Request { id, project_dir: .None, order: .Call { route: "/v1/chats/prompt", body: .Some("{\"project_dir\":\"/p\",\"thread_id\":\"one\"}") } })
+                let _ = next_done(news)
+                longest = std.num.max(longest, std.sys.Clock.now() - began)
+            }
+            std.sync.Channel.close(orders)
+            std.tasks.Task.join_ok(move side)
+            let _ = try client.call("/stop")
+            (longest, std.tasks.Task.join_ok(move daemon))
+        }
+        assert longest < 600_000_000
+        // While it waits for an answer it does not ask for the stream all the time.
+        assert streams <= 3
+    }
+}
+
+/// Waits until the daemon of [[play_daemon]] has `n` checks going on.
+priv fn has_checks(client: zonda.client.DaemonClient, n: u64) -> bool needs { std.sys.Net, std.sys.Poll, std.sys.Clock } {
+    let until = std.sys.Clock.now() + 5_000_000_000u64
+    while std.sys.Clock.now() < until {
+        if (try client.call("/checks")) is .Ok(found) && found == "$n" { return true }
+        std.sys.Clock.sleep(std.time.millis(20))
+    }
+    false
+}
+
+priv fn send_checks(orders: std.sync.Channel<Request>, first: u64, last: u64) {
+    for id in first..=last {
+        let _ = orders.send(Request { id, order: .Call { route: "/v1/chats/agent-status", body: .Some("{\"profile\":\"codex\"}") } })
+    }
+}
+
+test "more calls about agents than may run at once wait their turn, stop no other request and don't hold up the end" {
+    provide {
+        std.os.Libc, std.tasks.PoolTasks, std.sys.Env.Snapshot, std.sys.SystemFs, std.sys.SystemStdio
+        std.sys.SystemProcess, std.sys.Clock.Live, std.sys.Net.Live, std.sys.Poll.Live, std.sys.Random.Live
+    } {
+        let folder = std.test.TempDir.with_prefix("zonda_ui_no_stream_")?
+        defer std.test.TempDir.close_quiet(move folder)
+        let runtime = "${std.sys.Fs.resolve(folder.path())?}/runtime"
+        std.sys.Fs.create_dir_mode(runtime, 0o700u32)?
+        let listener = std.sys.Net.listen(std.sys.SocketAddr.V4 { ip: std.sys.Ipv4Addr.LOCALHOST, port: 0u16 }, std.sys.ListenOptions {})?
+        defer { let _ = try std.sys.Net.close(move listener) }
+        let port = std.sys.Net.local_port(listener)?
+        let token = "ab".repeat(32)
+        let file = std.sys.Fs.open("$runtime/daemon.json", .Truncate)?
+        defer std.sys.Fs.close_quiet(move file)
+        std.sys.set_file_mode(file, 0o600u32)?
+        std.sys.Fs.write_all(file, "{\"pid\":1,\"port\":$port,\"token\":\"$token\",\"protocol_version\":1}")?
+        let paths = zonda.client.DaemonPaths { runtime_dir: runtime, config_dir: folder.path(), projects_dir: folder.path(), daemon_bin_override: .None }
+        let launch = LaunchConfig { daemon_url: .Some("http://127.0.0.1:$port") }
+        let client = zonda.client.DaemonClient.from_endpoint("127.0.0.1:$port", token)?
+        let orders = std.sync.Channel.new<Request>(0)
+        defer { std.sync.Channel.release(move orders) }
+        let news = std.sync.Channel.new<News>(0)
+        defer { std.sync.Channel.release(move news) }
+        let (was_full, other, other_took, stayed_full, rest_came, ends, was_full_again, closed_in) = scope {
+            let daemon = fork { play_daemon(listener) }
+            let side = fork { work(orders, news, paths, launch) }
+            send_checks(orders, 1, AGENT_CALLS + 2)
+            let was_full = has_checks(client, AGENT_CALLS)
+            let began = std.sys.Clock.now()
+            let _ = orders.send(Request { id: 100, order: .Call { route: "/v1/health", body: .None } })
+            let other = next_done(news)
+            let other_took = std.sys.Clock.now() - began
+            let stayed_full = has_checks(client, AGENT_CALLS)
+            let _ = try client.call("/release")
+            let rest_came = has_checks(client, 2)
+            let _ = try client.call("/release")
+            let ends = [next_done(news).0 for _ in 0..AGENT_CALLS + 2]
+            // Closed while the house is full and two more wait.
+            send_checks(orders, 201, 200 + AGENT_CALLS + 2)
+            let was_full_again = has_checks(client, AGENT_CALLS)
+            let closed = std.sys.Clock.now()
+            std.sync.Channel.close(orders)
+            std.tasks.Task.join_ok(move side)
+            let closed_in = std.sys.Clock.now() - closed
+            let _ = try client.call("/stop")
+            let _ = std.tasks.Task.join_ok(move daemon)
+            (was_full, other, other_took, stayed_full, rest_came, ends, was_full_again, closed_in)
+        }
+        assert was_full && stayed_full && rest_came && was_full_again
+        assert other == (100u64, "done") && other_took < 2_000_000_000
+        for id in 1..=AGENT_CALLS + 2 { assert ends.contains(id) }
+        assert closed_in < 2_000_000_000
+    }
+}
+
+/// The id that a window which was just opened gives a new chat.
+priv fn first_chat_id(paths: zonda.client.DaemonPaths) -> str
+    needs { std.sys.Env, std.sys.Fs, std.sys.Stdio, std.sys.Clock, std.os.Libc, std.sys.Process, std.sys.Net, std.sys.Poll, std.sys.Random, std.tasks.Tasks } {
+    let id = ""
+    // Nobody is at this address.
+    let _ = beside_daemon(true, LaunchConfig { daemon_url: .Some("http://127.0.0.1:1") }, paths) { mut app, _, _, _ =>
+        let out = Out.new()
+        let cmds = ui.Cmds.new<Msg>()
+        zonda_ui.panels.chat.on(mut app.panels.chat, .NewThread, app.desk, mut out, mut cmds)
+        id = app.panels.chat.pane.preferred_thread_id() ?? ""
+        0u8
+    }
+    id
+}
+
+test "two windows never give their new chats the same id" {
+    provide {
+        std.os.Libc, std.tasks.PoolTasks, std.sys.Env.Snapshot, std.sys.SystemFs, std.sys.SystemStdio
+        std.sys.SystemProcess, std.sys.Clock.Live, std.sys.Net.Live, std.sys.Poll.Live, std.sys.Random.Live
+    } {
+        let folder = std.test.TempDir.with_prefix("zonda_ui_two_windows_")?
+        defer std.test.TempDir.close_quiet(move folder)
+        let paths = zonda.client.DaemonPaths { runtime_dir: "${folder.path()}/runtime", config_dir: folder.path(), projects_dir: folder.path(), daemon_bin_override: .None }
+        let first = first_chat_id(paths)
+        assert first != "" && first != first_chat_id(paths)
+    }
+}

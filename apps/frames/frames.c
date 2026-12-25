@@ -240,8 +240,8 @@ static bool ticks_checked_sub(int64_t a, int64_t b, int64_t *out) {
 
 // Exact port of `Ticks::from_time_base(pts, num, den)` (nearest tick, half away from zero).
 static int ticks_from_time_base(int64_t pts, int64_t num, int64_t den, int64_t *out) {
-    if (den == 0) return FRAMES_ERR_TIME_ZERO_DEN;
-    bool negative = ((pts < 0) != (num < 0)) != (den < 0);
+    if (num <= 0 || den <= 0) return FRAMES_ERR_TIME_ZERO_DEN;
+    bool negative = pts < 0;
     uint64_t divisor = uabs_i64(den);
     u128 units = (u128)uabs_i64(pts) * (u128)uabs_i64(num);
     u128 whole = units / (u128)divisor;

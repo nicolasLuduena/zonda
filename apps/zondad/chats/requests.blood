@@ -36,7 +36,7 @@ fn ChatDesk.attend(d: ChatDesk, who: u64, request: Request, facts: Facts) needs 
         }
         answered
     }
-    d.chats.with { mut c => c.asked(who) }
+    let _ = d.chats.with { mut c => c.asked(who) }
     match move done {
         .Ok(.Some(reply)) => d.answer(who, request.path, reply),
         .Ok(.None) => (),
@@ -143,9 +143,14 @@ fn named_chat(body: [u8]) -> (str, str) needs { std.sys.Fs } fails { EditError }
 
 // ---- Reading and starting chats ----
 
-fn chat_reply(project: str, chat: zonda.chats.ChatThread, live_sequence: Option<u64>) -> Reply {
-    let live = if live_sequence is .Some(n) { ",\"live_sequence\":${n}" } else { "" }
-    Reply { status: 200, body: "{\"project_dir\":${quoted(project)},\"thread\":${std.json.encode(chat)}${live}}" }
+/// `knows` is the agent that has or can reopen the chat's session. Every other one gets a recap
+/// with the next prompt. What the session is called concerns nobody else.
+fn chat_reply(project: str, chat: zonda.chats.ChatThread, live_sequence: Option<u64>, knows: Option<zonda.chats.AgentProfileKind>) -> Reply {
+    let shown = chat.clone()
+    shown.agent_session = .None
+    let more = if live_sequence is .Some(n) { ",\"live_sequence\":${n}" } else { "" }
+    if knows is .Some(kind) { more.push(",\"continues_with\":${std.json.encode(kind)}") }
+    Reply { status: 200, body: "{\"project_dir\":${quoted(project)},\"thread\":${std.json.encode(shown)}${more}}" }
 }
 
 fn ChatDesk.start_chat(d: ChatDesk, body: [u8], settings: ChatSettingsConfig) -> Reply needs { std.sys.Clock, std.sys.Env, std.sys.Fs, std.sys.Process, std.sys.Random } fails { EditError } {
@@ -173,7 +178,7 @@ fn ChatDesk.start_chat(d: ChatDesk, body: [u8], settings: ChatSettingsConfig) ->
         let clean = clean_thread(chat, d.secrets())
         let _ = store.save_thread(clean)?
         d.chats.with { mut c => c.choose_agent(project, thread, profile) }
-        chat_reply(project, clean, .None)
+        chat_reply(project, clean, .None, .None)
     } catch { e => fail EditError.Chat(e) }
 }
 
@@ -205,7 +210,12 @@ fn ChatDesk.list_chats(d: ChatDesk, body: [u8]) -> Reply needs { std.sys.Fs } fa
 fn ChatDesk.get_chat(d: ChatDesk, body: [u8]) -> Reply needs { std.sys.Clock, std.sys.Fs, std.sys.Stdio } fails { EditError } {
     let (project, thread) = named_chat(body)?
     let (chat, live) = try { d.read_chat(project, thread)? } catch { e => fail EditError.Chat(e) }
-    chat_reply(project, chat, live)
+    let knows: Option<zonda.chats.AgentProfileKind> = .None
+    if chat.agent_session is .Some(session) && !session.needs_recap && session.cwd == project {
+        let can_reopen = session.can_reopen && zonda.acp.is_safe_session_id(session.session_id)
+        if can_reopen || d.chats.with({ mut c => c.has_agent(project, thread) }) { knows = .Some(session.profile) }
+    }
+    chat_reply(project, chat, live, knows)
 }
 
 /// What a turn changed, which is worked out from its two snapshots when the chat does not say.
@@ -336,7 +346,7 @@ fn ChatDesk.prompt(d: ChatDesk, who: u64, body: [u8], settings: ChatSettingsConf
     }
     let key = try { d.enter(folder, thread, who)? } catch { e => fail EditError.Chat(e) }
     let prepared = try d.prepare_turn(key, text, attachments, context, choice, settings)
-    d.chats.with { mut c => c.asked(who) }
+    let _ = d.chats.with { mut c => c.asked(who) }
     match move prepared {
         .Ok(start) => { let _ = d.hand_in(key, .Prompt { start }) }
         .Err(e) => d.refuse(d.leave(key.id), PROMPT_PATH, e),
@@ -373,7 +383,9 @@ fn ChatDesk.prepare_turn(
     let clean = clean_thread(chat, secrets)
     let _ = store.save_thread(clean)?
     let bytes = std.json.encode_pretty(clean).len() + 1
-    let live = LiveTurn.new(turn, less(less(zonda.acp.DEFAULT_MAX_CHAT_FILE_BYTES, bytes), TURN_END_BYTES + TITLES_BYTES), secrets)
+    // The agent's session and names for the chat are written down while the turn runs.
+    let kept_free = TURN_END_BYTES + TITLES_BYTES + SESSION_BYTES + quoted(key.project).len()
+    let live = LiveTurn.new(turn, less(less(zonda.acp.DEFAULT_MAX_CHAT_FILE_BYTES, bytes), kept_free), secrets)
     let is_live = d.chats.with { mut c => c.set_live(key.id, live, agent.profile) }
     if !is_live {
         d.put_back(key, before)
@@ -389,6 +401,10 @@ fn ChatDesk.prepare_turn(
 
 fn ChatDesk.cancel(d: ChatDesk, who: u64, body: [u8]) -> Option<Reply> needs { std.sys.Clock, std.sys.Fs, std.sys.Stdio } fails { EditError } {
     let (project, thread) = named_chat(body)?
+    if d.cancel_start(project, thread) {
+        d.answer_cancel(who, RoomKey { id: 0, project, thread }, true)
+        return .None
+    }
     let sent = d.chats.with { mut c => c.post_to_turn(project, thread, .Cancel { who }) }
     if sent { return .None }
     // A chat that does not exist is an error, and one whose turn died with a daemon is mended.
@@ -422,8 +438,9 @@ fn ChatDesk.change_config(d: ChatDesk, who: u64, body: [u8], settings: ChatSetti
             let agent = choose_agent(choice, known, chat, settings)?
             let has_turn = d.chats.with { mut c => c.wants_turn(key.id) }
             if agent.afresh && has_turn { fail zonda.acp.AcpError.TurnInProgress }
-            ConfigChange { who, request: asked.clone(), profile: agent.profile, afresh: agent.afresh, preferences: read_preferences(chat.preferences) }
+            ConfigChange { who, request: asked.clone(), profile: agent.profile, afresh: agent.afresh, preferences: read_preferences(chat.preferences), chat: OldChat { session: chat.agent_session.clone(), has_turns: has_past(chat) } }
         }
+        if d.chats.with({ mut c => c.asked(who) }) { let _ = d.leave(key.id); fail zonda.acp.AcpError.SessionClosed }
         match move prepared {
             .Ok(change) => if !d.hand_in(key, .Config { change }) { fail zonda.acp.AcpError.SessionClosed },
             .Err(e) => { let _ = d.leave(key.id); fail e }
@@ -458,15 +475,31 @@ fn ChatDesk.begin_close(d: ChatDesk, project: str, thread: str) -> Closing needs
     d.hold_file(project, thread)
     defer { d.let_go(project, thread) }
     let closing = d.chats.with { mut c => c.start_closing(project, thread) }
-    if closing is .Starting { room, asker } {
-        let key = RoomKey { id: room, project: project.clone(), thread: thread.clone() }
-        let live = d.chats.with { mut c => c.raw_turn(room) }
-        if live is .Some((turn, _)) {
-            let (_, told) = d.save_held_end(key, TurnEnd.stopped(.Cancelled, zonda.secrets.now_rfc3339()), .None)
-            d.report(.ChatTurn { project: project.clone(), change: -1 })
-            d.show_all(key, turn.turn_id, told)
-        }
-        d.refuse(asker, PROMPT_PATH, .SessionClosed)
-    }
+    d.end_start(project, thread, closing, false)
     closing
+}
+
+/// Ends what an agent that was starting was wanted for, and answers the client that wanted it. A
+/// prompt that the person cancelled counts as sent. For someone who holds the chat's file.
+fn ChatDesk.end_start(d: ChatDesk, project: str, thread: str, stopped: Closing, is_cancelled: bool) needs { std.sys.Clock, std.sys.Fs, std.sys.Stdio } {
+    let .Starting { room, asker, setter } = stopped else { return }
+    let key = RoomKey { id: room, project: project.clone(), thread: thread.clone() }
+    let live = d.chats.with { mut c => c.raw_turn(room) }
+    if live is .Some((turn, _)) {
+        if is_cancelled { d.answer_prompt(asker, key, turn.turn_id, turn.turn_index) }
+        let (_, told) = d.save_held_end(key, TurnEnd.stopped(.Cancelled, zonda.secrets.now_rfc3339()), .None)
+        d.report(.ChatTurn { project: project.clone(), change: -1 })
+        d.show_all(key, turn.turn_id, told)
+    }
+    if !is_cancelled { d.refuse(asker, PROMPT_PATH, .SessionClosed) }
+    d.refuse(setter, CONFIG_PATH, .SessionClosed)
+}
+
+/// Cancels a turn whose agent is only starting. That agent finds nobody.
+fn ChatDesk.cancel_start(d: ChatDesk, project: str, thread: str) -> bool needs { std.sys.Clock, std.sys.Fs, std.sys.Stdio } {
+    d.hold_file(project, thread)
+    defer { d.let_go(project, thread) }
+    let stopped = d.chats.with { mut c => c.start_cancelling(project, thread) }
+    d.end_start(project, thread, stopped, true)
+    stopped is .Starting { .. }
 }
