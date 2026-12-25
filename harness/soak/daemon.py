@@ -42,9 +42,11 @@ class Daemon:
         for d in (self.runtime, self.config, self.projects):
             os.makedirs(d, mode=0o700)
         self.log = open(os.path.join(self.folder, "daemon.log"), "wb")
-        self.process = subprocess.Popen(
-            [self.program, "--runtime-dir", self.runtime, "--config-dir", self.config, "--projects-dir", self.projects],
-            stdin=subprocess.DEVNULL, stdout=self.log, stderr=self.log)
+        # Whoever starts the daemon may leave a file open in it, as GitHub's runner does.
+        with open(os.path.join(self.folder, "inherited"), "w") as inherited:
+            self.process = subprocess.Popen(
+                [self.program, "--runtime-dir", self.runtime, "--config-dir", self.config, "--projects-dir", self.projects],
+                stdin=subprocess.DEVNULL, stdout=self.log, stderr=self.log, pass_fds=(inherited.fileno(),))
         try:
             until = time.monotonic() + 30
             while True:

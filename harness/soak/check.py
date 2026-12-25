@@ -3,6 +3,7 @@
 import hashlib
 import json
 import os
+import sys
 import threading
 import time
 
@@ -201,12 +202,67 @@ def pipes(steps):
     expect(not os.path.exists(os.path.join(folder, "zonda.json")), "a refused project was made")
 
 
+# Writes down which files it was started with, and what they are.
+HOLDS = """
+import json, os, sys
+held = {}
+for fd in os.listdir("/proc/self/fd"):
+    try: held[int(fd)] = os.readlink("/proc/self/fd/" + fd)
+    except OSError: pass  # The one that listed them.
+with open(sys.argv[1] + ".new", "w") as f: json.dump(held, f)
+os.rename(sys.argv[1] + ".new", sys.argv[1])
+"""
+
+
+def programs(steps):
+    """The programs that the daemon starts get its three pipes, and no other file that it has open."""
+    daemon, client, folder = steps.daemon, steps.client, steps.folder
+    script = os.path.join(daemon.folder, "holds.py")
+    with open(script, "w") as f:
+        f.write(HOLDS)
+    plugins = os.path.join(daemon.config, "plugins")
+    os.makedirs(plugins, exist_ok=True)
+    said = {name: os.path.join(daemon.folder, f"{name}-holds") for name in ("job", "tool", "agent")}
+    tools = {
+        "job": {"kind": "image_gen", "output_format": "binary_artifact", "backend": {
+            "type": "subprocess", "binary": sys.executable, "args_template": [script, said["job"], "{output_path}"], "env": {},
+            "timeout_ms": 60000, "max_output_bytes": 65536, "output_extension": "png"}},
+        "tool": {"kind": "transcribe", "output_format": "whisper_json", "binary": sys.executable,
+                 "args_template": [script, said["tool"], "{audio_path}"], "timeout_ms": 60000, "max_output_bytes": 65536, "default_model_path": None},
+    }
+    for name, tool in tools.items():
+        with open(os.path.join(plugins, f"{name}.json"), "w") as f:
+            json.dump({"schema_version": 1, "id": f"check.{name}", "name": name, "version": "1.0.0", **tool}, f)
+    sound = os.path.join(folder, "sound.wav")
+    with open(sound, "wb") as f:
+        f.write(b"RIFF" + (36 + 3200).to_bytes(4, "little") + b"WAVEfmt " + bytes((16, 0, 0, 0, 1, 0, 1, 0, 0x80, 0x3e, 0, 0, 0, 0x7d, 0, 0, 2, 0, 16, 0))
+                + b"data" + (3200).to_bytes(4, "little") + bytes(3200))
+    chat = client.ok("/v1/chats/start", {"project_dir": folder, "profile": "mock", "program": sys.executable, "args": [script, said["agent"]]})
+    # None of them does its work, so what the daemon answers does not matter.
+    composition = next(iter(read_project(folder)["compositions"]))
+    answers = [
+        client.post_text("/v1/media-jobs/start", {"project_dir": folder, "config_dir": daemon.config, "tool_id": "check.job", "params": {"prompt": "p"}}),
+        client.post_text("/v1/plugins/tools/transcribe", {"project_dir": folder, "composition_id": composition, "language": "en", "source_path": sound, "tool_id": "check.tool"}),
+        client.post_text("/v1/chats/prompt", {"project_dir": folder, "thread_id": chat["thread"]["id"], "prompt": "p"}),
+    ]
+    until, leaked = time.monotonic() + 30, []
+    for (name, path), answer in zip(said.items(), answers):
+        while not os.path.exists(path):
+            expect(time.monotonic() < until, f"the {name} was not started: {answer}")
+            time.sleep(0.02)
+        held = json.loads(read(daemon.folder, os.path.basename(path)))
+        if sorted(held) != ["0", "1", "2"]:
+            leaked.append(f"the {name} was started with these files open: {held}")
+    expect(not leaked, "\n".join(leaked))
+
+
 def check(args, scratch):
     with Daemon(args.zondad, os.path.join(scratch, "check")) as daemon:
         steps = Steps(daemon)
         steps.run()
         by_hand_any_time(steps, 60)
         pipes(steps)
+        programs(steps)
         folder = steps.folder
         before = steps.client.ok("/v1/projects/snapshot", {"project_dir": folder})
         daemon.process.kill()
@@ -215,4 +271,4 @@ def check(args, scratch):
         state = daemon.client().ok("/v1/projects/snapshot", {"project_dir": folder})
         expect(state == before, "the project is not as it was before the daemon was killed")
     print(f"check: {steps.taken} steps gave the answers and events they should; every change by hand was announced, "
-          "a pipe held up nobody, and a killed daemon lost nothing")
+          "a pipe held up nobody, programs got no file of the daemon's, and a killed daemon lost nothing")
