@@ -1,0 +1,191 @@
+#!/bin/bash
+# Builds a Blood entry binary with cross-worktree content-addressed caching,
+# double-checked locking (lock-recheck), and atomic staged publishing.
+#
+#   tools/build-bin ENTRY -o OUT [EXTRA_BLOOD_BUILD_FLAGS...]
+#   tools/build-bin ENTRY OUT [EXTRA_BLOOD_BUILD_FLAGS...]
+#
+# When the target's scoped source paths are clean in git, the binary is keyed by
+# (platform, entry, flags, git blob tree of scoped inputs) under
+# `${ZONDA_BLOOD_CACHE:-$HOME/.cache/zonda}/bin/` (override: `ZONDA_BUILD_CACHE_DIR`).
+# Concurrent agents building the same clean target share one compile via per-key
+# flock + post-lock recheck, and install into OUT via CoW reflink/copy + atomic mv.
+# Dirty worktrees bypass the shared cache and still compile via tools/heavy + staging.
+set -euo pipefail
+
+usage() {
+    echo "usage: build-bin ENTRY -o OUT [EXTRA_BLOOD_BUILD_FLAGS...]" >&2
+    exit 2
+}
+
+[ $# -ge 2 ] || usage
+ENTRY=$1
+shift
+
+OUT=
+EXTRA_ARGS=()
+if [ "${1:-}" = "-o" ]; then
+    [ $# -ge 2 ] || usage
+    OUT=$2
+    shift 2
+    EXTRA_ARGS=("$@")
+elif [[ "${1:-}" == -o=* ]]; then
+    OUT=${1#-o=}
+    shift
+    EXTRA_ARGS=("$@")
+else
+    OUT=$1
+    shift
+    if [ "${1:-}" = "--" ]; then
+        shift
+    fi
+    EXTRA_ARGS=("$@")
+fi
+[ -n "$ENTRY" ] && [ -n "$OUT" ] || usage
+
+ROOT=$(cd "$(dirname "$0")/.." && pwd)
+BLOOD=${ZONDA_BUILD_BLOOD:-$ROOT/tools/blood}
+HEAVY=${ZONDA_BUILD_HEAVY:-$ROOT/tools/heavy}
+CACHE_DIR=${ZONDA_BUILD_CACHE_DIR:-${ZONDA_BLOOD_CACHE:-$HOME/.cache/zonda}/bin}
+
+install_bin() {
+    local src=$1 dst=$2
+    local dst_dir tmp_out
+    dst_dir=$(dirname "$dst")
+    mkdir -p "$dst_dir"
+    tmp_out=$(mktemp "$dst_dir/.build-bin.XXXXXX")
+    if ! cp --reflink=auto "$src" "$tmp_out" 2>/dev/null; then
+        cp "$src" "$tmp_out"
+    fi
+    chmod 0755 "$tmp_out"
+    mv -f "$tmp_out" "$dst"
+}
+
+# Build into a private staging dir inside OUT's parent and atomically rename.
+build_direct() {
+    local dst_dir stage
+    dst_dir=$(dirname "$OUT")
+    mkdir -p "$dst_dir"
+    stage=$(mktemp -d "$dst_dir/.build-bin-stage.XXXXXX")
+    trap 'rm -rf "$stage"' EXIT
+    (cd "$ROOT" && "$HEAVY" "$BLOOD" build "$ENTRY" -o "$stage/out" ${EXTRA_ARGS[@]+"${EXTRA_ARGS[@]}"})
+    chmod 0755 "$stage/out"
+    mv -f "$stage/out" "$OUT"
+    rm -rf "$stage"
+    trap - EXIT
+}
+
+# Determine conservative input scope for known entries so unrelated dirty apps
+# (e.g. apps/zonda_ui edits when building mock_acp.main or zondad.main) still hit cache.
+# Validate against apps/<pkg>/package.blood so new app deps fall back to full scope.
+FULL_SCOPE=(workspace.blood tools/blood tools/fetch-toolchain tools/fetch-wgpu tools/fetch-harfbuzz pkg apps vendor/blood)
+
+scope_covers_pkg_deps() {
+    local manifest=$1
+    shift
+    local allowed=" $* " dep
+    [ -f "$ROOT/$manifest" ] || return 1
+    while IFS= read -r dep; do
+        [ -n "$dep" ] || continue
+        [ -d "$ROOT/apps/$dep" ] || continue
+        case "$allowed" in
+            *" apps/$dep "*) ;;
+            *) return 1 ;;
+        esac
+    done < <(sed -n 's/.*name:[[:space:]]*"\([^"]*\)".*/\1/p' "$ROOT/$manifest")
+    return 0
+}
+
+SCOPE=("${FULL_SCOPE[@]}")
+case "$ENTRY" in
+    mock_acp.main)
+        cand=(workspace.blood tools/blood tools/fetch-toolchain pkg apps/mock_acp)
+        if scope_covers_pkg_deps apps/mock_acp/package.blood "${cand[@]}"; then
+            SCOPE=("${cand[@]}")
+        fi
+        ;;
+    zondad.main)
+        cand=(workspace.blood tools/blood tools/fetch-toolchain tools/fetch-wgpu tools/fetch-harfbuzz
+              vendor/blood/pkg/ui/linux/third_party pkg apps/zondad apps/media_import apps/media_open
+              apps/export apps/render apps/text apps/frames apps/mix apps/encode)
+        if scope_covers_pkg_deps apps/zondad/package.blood "${cand[@]}"; then
+            SCOPE=("${cand[@]}")
+        fi
+        ;;
+    zonda_cli.main)
+        cand=(workspace.blood tools/blood tools/fetch-toolchain tools/fetch-wgpu tools/fetch-harfbuzz
+              vendor/blood/pkg/ui/linux/third_party pkg apps/zonda_cli apps/media_open apps/export
+              apps/render apps/text apps/frames apps/mix apps/encode)
+        if scope_covers_pkg_deps apps/zonda_cli/package.blood "${cand[@]}"; then
+            SCOPE=("${cand[@]}")
+        fi
+        ;;
+esac
+
+# Filter scope to paths that actually exist in HEAD (keeps minimal test repos clean).
+EXISTING_SCOPE=()
+if git -C "$ROOT" rev-parse --verify HEAD >/dev/null 2>&1; then
+    for p in "${SCOPE[@]}"; do
+        if [ -e "$ROOT/$p" ]; then
+            EXISTING_SCOPE+=("$p")
+        fi
+    done
+fi
+
+if [ "${#EXISTING_SCOPE[@]}" -eq 0 ]; then
+    build_direct
+    exit 0
+fi
+
+# Only share clean scoped trees; dirty worktrees build directly without touching the cache.
+if [ -n "$(git -C "$ROOT" status --porcelain -- "${EXISTING_SCOPE[@]}")" ]; then
+    build_direct
+    exit 0
+fi
+
+PRE_HEAD=$(git -C "$ROOT" rev-parse HEAD)
+SAFE_ENTRY=${ENTRY//[^A-Za-z0-9_.-]/_}
+KEY_HASH=$(
+    {
+        printf 'cache-v1\n'
+        uname -sm
+        printf 'entry=%s\n' "$ENTRY"
+        for a in ${EXTRA_ARGS[@]+"${EXTRA_ARGS[@]}"}; do
+            printf 'arg=%s\n' "$a"
+        done
+        git -C "$ROOT" ls-tree -r "$PRE_HEAD" -- "${EXISTING_SCOPE[@]}"
+    } | sha256sum | awk '{print substr($1, 1, 24)}'
+)
+
+mkdir -p "$CACHE_DIR"
+CACHED="$CACHE_DIR/${SAFE_ENTRY}-${KEY_HASH}"
+LOCK="$CACHE_DIR/.${SAFE_ENTRY}-${KEY_HASH}.lock"
+
+# Fast path (unlocked): binary already built for this exact input tree.
+if [ -x "$CACHED" ]; then
+    install_bin "$CACHED" "$OUT"
+    exit 0
+fi
+
+# Double-checked locking: serialize identical cache misses, recheck after lock,
+# stage into a private dir, verify no mid-build source change, and atomically publish.
+(
+    exec 9>"$LOCK"
+    flock 9
+    if [ -x "$CACHED" ]; then
+        install_bin "$CACHED" "$OUT"
+        exit 0
+    fi
+    stage=$(mktemp -d "$CACHE_DIR/.stage.XXXXXX")
+    trap 'rm -rf "$stage"' EXIT
+    (cd "$ROOT" && "$HEAVY" "$BLOOD" build "$ENTRY" -o "$stage/out" ${EXTRA_ARGS[@]+"${EXTRA_ARGS[@]}"}) 9>&-
+    POST_HEAD=$(git -C "$ROOT" rev-parse HEAD)
+    if [ "$POST_HEAD" != "$PRE_HEAD" ] \
+        || [ -n "$(git -C "$ROOT" status --porcelain -- "${EXISTING_SCOPE[@]}")" ]; then
+        echo "build-bin: scoped inputs changed while building $ENTRY; refusing to cache" >&2
+        exit 1
+    fi
+    chmod 0555 "$stage/out"
+    mv -f "$stage/out" "$CACHED"
+    install_bin "$CACHED" "$OUT"
+)

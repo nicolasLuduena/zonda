@@ -14,6 +14,7 @@ else
     HEAVY=$(readlink -f "$(dirname "$0")/heavy")
 fi
 CI_TEST=$(readlink -f "${3:-$(dirname "$0")/ci-test}")
+BUILD_BIN=$(readlink -f "${4:-$(dirname "$0")/build-bin}")
 
 TMP=$(mktemp -d "${TMPDIR:-/tmp}/zonda-test-tools.XXXXXX")
 PIDS=()
@@ -894,6 +895,110 @@ sed -i 's/slow one/renamed/' "$C/apps/mixed/tests"
 ci_refuses "9k: ci-test refuses a name in its lists that is no longer a test" "mixed.slow one" apps/mixed
 rm "$C/apps/mixed/package.blood"
 ci_refuses "9l: ci-test refuses a name in its lists whose package is gone, whatever it runs" "mixed.left out" apps/plain
+
+# --- Case 10: tools/build-bin cross-worktree cache, lock-recheck, dirty bypass, and race guard ---
+B10=$TMP/b10_repo
+B10_CACHE=$TMP/b10_cache
+B10_LOCKS=$TMP/b10_locks
+B10_COUNT=$TMP/b10_count
+mkdir -p "$B10"/{tools,pkg/acp,apps/mock_acp,apps/zonda_ui} "$B10_CACHE" "$B10_LOCKS"
+git init -qb main "$B10"
+cp "$BUILD_BIN" "$B10/tools/build-bin"
+cp "$HEAVY" "$B10/tools/heavy"
+chmod +x "$B10/tools/build-bin" "$B10/tools/heavy"
+cat > "$B10/tools/blood" <<'EOF'
+#!/bin/bash
+set -euo pipefail
+# Fake `blood build ENTRY -o OUT [flags...]`
+shift # build
+entry=$1; shift
+out=
+extra=()
+while [ $# -gt 0 ]; do
+    case $1 in
+        -o) out=$2; shift 2 ;;
+        *) extra+=("$1"); shift ;;
+    esac
+done
+[ -n "${FAKE_BUILD_SLEEP:-}" ] && sleep "$FAKE_BUILD_SLEEP"
+if [ -n "${FAKE_TOUCH_FILE:-}" ]; then
+    printf '// edited mid-build\n' >> "$FAKE_TOUCH_FILE"
+fi
+echo "$entry ${extra[*]:-}" >> "$FAKE_COUNT_FILE"
+printf '#!/bin/sh\necho "built %s %s"\n' "$entry" "${extra[*]:-}" > "$out"
+chmod +x "$out"
+EOF
+chmod +x "$B10/tools/blood"
+printf 'Workspace { members: ["pkg/*", "apps/*"] }\n' > "$B10/workspace.blood"
+printf 'VERSION=0.0.19\n' > "$B10/tools/fetch-toolchain"
+printf 'Package { name: "zonda.acp" }\n' > "$B10/pkg/acp/package.blood"
+printf 'Package { name: "mock_acp" deps: [ Dep { name: "zonda.acp" } ] }\n' > "$B10/apps/mock_acp/package.blood"
+printf 'const V = 1\n' > "$B10/apps/mock_acp/main.blood"
+printf 'Package { name: "zonda_ui" }\n' > "$B10/apps/zonda_ui/package.blood"
+printf 'const UI = 1\n' > "$B10/apps/zonda_ui/main.blood"
+git_commit "$B10" "initial b10 repo"
+
+b10_run() {
+    FAKE_COUNT_FILE="$B10_COUNT" ZONDA_BUILD_CACHE_DIR="$B10_CACHE" \
+        ZONDA_HEAVY_LOCK_DIR="$B10_LOCKS" "$B10/tools/build-bin" "$@"
+}
+
+# 10a: Two concurrent clean builds of the same entry compile only once (lock-recheck).
+: > "$B10_COUNT"
+FAKE_BUILD_SLEEP=0.35 b10_run mock_acp.main -o "$TMP/b10_out1" &
+P10A_1=$!
+FAKE_BUILD_SLEEP=0.35 b10_run mock_acp.main -o "$TMP/b10_out2" &
+P10A_2=$!
+rc10a=0
+wait "$P10A_1" || rc10a=1
+wait "$P10A_2" || rc10a=1
+cnt10a=$(wc -l < "$B10_COUNT")
+if [ "$rc10a" = 0 ] && [ "$cnt10a" -eq 1 ] && [ -x "$TMP/b10_out1" ] && [ -x "$TMP/b10_out2" ] \
+    && [ "$("$TMP/b10_out1")" = "built mock_acp.main " ] && [ "$("$TMP/b10_out2")" = "built mock_acp.main " ]; then
+    pass "10a: build-bin lock-recheck compiles concurrent identical targets once"
+else
+    fail "10a: build-bin lock-recheck failed" "rc=$rc10a count=$cnt10a"
+fi
+
+# 10b: Unrelated UI edit still hits cache for mock_acp.main; different flag (--dev) misses cleanly.
+printf '// ui edit\n' >> "$B10/apps/zonda_ui/main.blood"
+b10_run mock_acp.main -o "$TMP/b10_out3"
+cnt10b_hit=$(wc -l < "$B10_COUNT")
+b10_run mock_acp.main -o "$TMP/b10_out4" --dev
+cnt10b_flag=$(wc -l < "$B10_COUNT")
+if [ "$cnt10b_hit" -eq 1 ] && [ "$cnt10b_flag" -eq 2 ] \
+    && [ "$("$TMP/b10_out4")" = "built mock_acp.main --dev" ]; then
+    pass "10b: build-bin hits cache despite unrelated UI edit and keys by build flags"
+else
+    fail "10b: build-bin scoping or flag key failed" "hit=$cnt10b_hit flag=$cnt10b_flag"
+fi
+
+# 10c: Dirty scoped input bypasses shared cache without poisoning it; clean revert hits cache again.
+printf '// scoped edit\n' >> "$B10/apps/mock_acp/main.blood"
+b10_run mock_acp.main -o "$TMP/b10_out5"
+cnt10c_dirty=$(wc -l < "$B10_COUNT")
+git -C "$B10" checkout -- apps/mock_acp/main.blood apps/zonda_ui/main.blood
+b10_run mock_acp.main -o "$TMP/b10_out6"
+cnt10c_clean=$(wc -l < "$B10_COUNT")
+if [ "$cnt10c_dirty" -eq 3 ] && [ "$cnt10c_clean" -eq 3 ]; then
+    pass "10c: build-bin bypasses shared cache when scoped inputs are dirty and preserves clean cache"
+else
+    fail "10c: build-bin dirty handling failed" "dirty=$cnt10c_dirty clean=$cnt10c_clean"
+fi
+
+# 10d: Mid-build source edit fails and refuses to publish into shared cache.
+B10_CACHE_RACE=$TMP/b10_cache_race
+mkdir -p "$B10_CACHE_RACE"
+out10d=$(FAKE_TOUCH_FILE="$B10/apps/mock_acp/main.blood" FAKE_COUNT_FILE="$B10_COUNT" \
+    ZONDA_BUILD_CACHE_DIR="$B10_CACHE_RACE" ZONDA_HEAVY_LOCK_DIR="$B10_LOCKS" \
+    "$B10/tools/build-bin" mock_acp.main -o "$TMP/b10_out_race" 2>&1) && rc10d=0 || rc10d=$?
+git -C "$B10" checkout -- apps/mock_acp/main.blood
+if [ "$rc10d" -ne 0 ] && [[ "$out10d" == *"changed while building"* ]] \
+    && ! compgen -G "$B10_CACHE_RACE/mock_acp.main-*" >/dev/null; then
+    pass "10d: build-bin refuses to cache when scoped inputs change mid-build"
+else
+    fail "10d: build-bin mid-build race guard failed" "rc=$rc10d out='$out10d'"
+fi
 
 echo "Summary: $PASS passed, $FAIL failed"
 [ "$FAIL" -eq 0 ]
