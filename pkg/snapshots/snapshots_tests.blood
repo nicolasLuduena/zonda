@@ -1536,3 +1536,48 @@ test "m2_recovery_never_unlinks_readonly_zero_byte_db_or_journal" {
         assert std.sys.Fs.read(journal2)? == inert
     }
 }
+
+priv fn keep_by(dir: str, proj: str, label: str, kind: SnapshotKind, by: Option<SnapshotBy>) -> SnapshotMetadata needs { std.sys.Fs, std.sys.Clock } fails { SnapshotError } {
+    let none: Map<str, str> = Map.new()
+    create_snapshot_with_options(dir, proj, none, none, 0, label, kind, "2026-12-15T10:01:00Z", SnapshotOptions { by })?
+}
+
+test "a snapshot says who made it, and one from before that was written down is guessed" {
+    provide { std.sys.Host } {
+        let tmp = std.r#test.TempDir.with_prefix("zonda-snap-by-")?
+        defer close_tmp(move tmp)
+        let dir = make_test_project_dir(tmp, "by")?
+        let proj = make_basic_project_json("By", "2026-12-15T10:00:00Z", "Poster", 1)
+        // Said, against what the label looks like.
+        let said = keep_by(dir, proj, "Auto checkpoint (rev 0)", .Auto, .Some(.Ai))?
+        assert said.by == .Ai && said.to_json().ends_with(",\"by\":\"ai\"}")
+        let _ = keep_by(dir, proj, "Mine", .Named, .Some(.Person))?
+        assert get_snapshot(dir, said.snapshot_id)?.by == .Ai
+        assert load_snapshot(dir, said.snapshot_id, ParseLimits.default())?.metadata.by == .Ai
+
+        // As an older Zonda left it: without the table, and with rows that this one never wrote there.
+        let db = bsqlite.Database.open_writer("$dir/.zonda/history.db", "")?
+        let dropped = try db.exec("DROP TABLE snapshot_authors")
+        bsqlite.Database.close(move db)
+        assert dropped is .Ok(_)
+        let old = list_snapshots(dir)?
+        assert old.len() == 2 && old[0].by == .Person && old[1].by == .Zonda
+        let turn = keep_by(dir, proj, "AI turn chat-1 (turn-1): pre-turn", .Auto, .None)?
+        assert turn.by == .Ai && keep_by(dir, proj, "MCP snapshot (rev 4)", .Named, .None)?.by == .Ai
+        assert [one.by for one in list_snapshots(dir)?] == [SnapshotBy.Ai, .Ai, .Person, .Zonda]
+
+        // It goes with its snapshot.
+        enforce_retention_cap(dir, 1, SQLITE_BUSY_TIMEOUT_MS)?
+        let left = bsqlite.Database.open_writer("$dir/.zonda/history.db", "")?
+        defer bsqlite.Database.close(move left)
+        assert left.query("SELECT snapshot_id FROM snapshot_authors")?.len() == 1
+    }
+}
+
+test "the label of what is kept before going back is plain, and fits" {
+    assert before_restore_label("Launch") == "Before going back to Launch"
+    assert before_restore_label(before_restore_label("Launch")) == "Before going back to an earlier version"
+    let long = before_restore_label("ñ".repeat(128))
+    assert long.len() <= MAX_SNAPSHOT_LABEL_BYTES && long.ends_with("ñ…")
+    validate_snapshot_label(long)?
+}
