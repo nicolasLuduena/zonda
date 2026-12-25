@@ -1,0 +1,65 @@
+/// Photos on a video track in an MP4: the pictures that `render-frame` makes, and the sound of the videos alone.
+namespace export
+
+test "photos on a video track are exported as render-frame draws them, among videos and alone" {
+    provide {
+        NoopExportControl(), ExportFastFfi, frames.FramesFfi, mix.MixFfi, encode.EncodeFfi
+        render.Wgpu, render.Memory, render.WgpuCallbacks, text.HarfBuzz, text.Memory, text.Pens, text.BundledFiles
+        std.Unsafe, std.sys.FsSys, std.sys.SystemFs, std.sys.SystemEnv, std.sys.SystemStdio
+    } {
+        let dir = std.r#test.TempDir.with_prefix("x0_photos")?
+        defer std.r#test.TempDir.close_quiet(move dir)
+        let (canon, proj) = make_test_project(std.path.join(dir.path(), "proj"), "Photos")?
+        let half = zonda.time.Ticks.from_millis(500)?
+        let video = make_video_media(canon, std.sys.Fs.resolve("tests/fixtures/p5_av_sample.mp4")?, "video", 64, 64, zonda.time.Ticks.from_seconds(1)?)?
+        proj.media.insert("video", video)
+        for (id, file) in [("photo", fixture_quad_png()?), ("other", std.sys.Fs.resolve("tests/fixtures/image_quad.jpg")?)] {
+            proj.media.insert(id.clone(), zonda.doc.import_image_copy(canon, file, id, .None)?)
+        }
+        for (id, order) in [("mixed", ["video", "photo", "video"]), ("photos", ["photo", "other", "photo"])] {
+            let clips: Vec<zonda.doc.Clip> = []
+            for i in 0u64..3 {
+                clips.push(zonda.doc.Clip {
+                    id: "clip-$i", name: "clip", media_id: order[i].clone(), timeline_in: zonda.time.Ticks.new(half.value * i.to_i64()), duration: half
+                    source_in: zonda.time.ZERO, playback_rate: zonda.time.Rational.new(1, 1)?, opacity: 1.0f32
+                    transform: zonda.doc.Transform2D { x: 64.0f32, y: 48.0f32, scale_x: 1.5f32, scale_y: 1.5f32, rotation_deg: 0.0f32 }
+                })
+            }
+            proj.compositions.insert(id.clone(), zonda.doc.Composition { id: id.clone(), name: id.clone(), body: .Timed { timeline: zonda.doc.Timeline {
+                width: 128, height: 96, background: zonda.doc.ColorRgba.from_u8(20, 40, 60, 255), frame_rate: zonda.time.FrameRate.new(30, 1)?
+                duration: zonda.time.Ticks.new(half.value * 3)
+                tracks: [zonda.doc.Track { id: "track", name: "Main", kind: .Video, visible: true, clips }]
+            } } })
+        }
+        let _ = zonda.doc.save_project_dir(canon, proj)?
+        let gpu = render.OffscreenGpu.new()?
+        defer gpu.close()
+
+        for id in ["mixed", "photos"] {
+            let request = TimedMp4ExportRequest { project_dir: canon.clone(), project: proj.clone(), composition_id: id.clone(), output_width: 128, output_height: 96, rel_out: "$id.mp4" }
+            let .Completed(done) = run_timed_mp4_export(mut gpu, request)? else { assert false; return }
+            let file = done.encode_report.output_path
+            assert done.encode_report.frames_encoded == 45
+            // The last and first frames at both cuts, and one in the middle of each clip.
+            for n in [0i64, 7, 14, 15, 22, 29, 30, 37, 44] {
+                let at = zonda.time.Ticks.new(n * 23_520_000)
+                let want = render_project_frame(mut gpu, FrameRenderRequest { project_dir: canon.clone(), project: proj.clone(), composition_id: .Some(id.clone()), time: at })?
+                let got = frames.decode_frame_at(file, at)?
+                let same = render.compare_rgba_images(want.image, render.RgbaImageBuffer.new(got.width, got.height, got.to_rgba8()?)?)?
+                if same.psnr_db < 32.0 { std.sys.Stdio.eprintln("$id, frame $n: ${same.psnr_db} dB"); assert false }
+            }
+            if id == "photos" { assert done.encode_report.audio_encoder_name is .None; continue }
+            // The videos are heard, up to the photo and after it.
+            let pcm = mix.decode_audio_pcm_48k_stereo(file)?
+            let loud: [f64; 3] = [0.0; 3]
+            for i in 0u64..3 { loud[i] = pcm.rms_in_range(zonda.time.Ticks.from_millis(i.to_i64() * 500 + 100)?, zonda.time.Ticks.from_millis(i.to_i64() * 500 + 400)?)? }
+            assert loud[0] > 0.02 && loud[1] < 0.001 && loud[2] > 0.02
+        }
+
+        // Without its file there is no video, and no half of one.
+        std.sys.Fs.remove(std.path.join(canon, (proj.media.lookup("photo") ?? { assert false; return }).asset_path))?
+        let request = TimedMp4ExportRequest { project_dir: canon.clone(), project: proj.clone(), composition_id: "mixed", output_width: 128, output_height: 96, rel_out: "gone.mp4" }
+        assert (try run_timed_mp4_export(mut gpu, request)) is .Err(ExportError.Render(_))
+        assert !std.sys.Fs.exists(std.path.join(canon, "exports/gone.mp4"))?
+    }
+}
