@@ -222,3 +222,58 @@ test "captions too small to read are one block that says how many, and a press c
     s.pass(0.1)
     assert s.get("timeline-clip-short-9")?.selected && s.get("timeline-crowd-short-0")?.label == .Some("9 captions") && s.get("timeline-crowd-short-10")?.label == .Some("10 captions")
 }
+
+/// One clip from `from` to `to`, which shows its medium of `media` from `source` on, at `num / den` times
+/// the speed, in a film of `film`. All of them ticks.
+priv fn one_clip(from: i64, to: i64, source: i64, media: i64, num: i64, den: i64, film: i64) -> zonda.doc.Project fails { zonda.doc.DocError } {
+    zonda.doc.Project.from_json_str("""
+        {"schema_version":1,"title":"One","created_at":"2026-12-15T00:00:00Z","updated_at":"2026-12-15T00:00:00Z",
+         "media":{"m":{"id":"m","kind":"video","storage":"copied_asset","asset_path":"assets/m.mp4","sha256":"aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa","size_bytes":1024,"width":128,"height":96,"duration":$media}},
+         "compositions":{"c":{"id":"c","name":"Film","body":{"kind":"timed","timeline":{"width":1920,"height":1080,"background":{"r":0.0,"g":0.0,"b":0.0,"a":1.0},"frame_rate":{"num":30,"den":1},"duration":$film,"tracks":[
+           {"id":"v","name":"Video","kind":"video","visible":true,"clips":[{"id":"one","name":"One","media_id":"m","timeline_in":$from,"duration":${to - from},"source_in":$source,"playback_rate":{"num":$num,"den":$den},"opacity":1.0,"transform":{"x":960.0,"y":540.0,"scale_x":1.0,"scale_y":1.0,"rotation_deg":0.0}}]}]}}}}}
+        """)?
+}
+
+/// Pulls an end of it by `by` ticks in one go.
+priv fn pulled(project: zonda.doc.Project, kind: ClipDragKind, by: i64, film: i64) -> ClipDragPreview fails { std.NotFound } {
+    let .Some(d) = start_clip_drag(project, "c", "v", "one", kind, 1000.0) else { fail std.NotFound {} }
+    update_clip_drag(mut d, project, "c", zonda.time.ZERO, (by.to_f64() / film.to_f64() * 1000.0).to_f32())
+    d
+}
+
+test "an end that is pulled fast stops exactly where its medium has nothing more" {
+    let film = 10 * SEC
+    // From 2 to 5 s, a second into a medium of 5 s.
+    let p = one_clip(2 * SEC, 5 * SEC, SEC, 5 * SEC, 1, 1, film)?
+    let start = pulled(p, .TrimIn, -18 * SEC / 10, film)?
+    assert start.preview_timeline_in == secs(1) && start.preview_duration == secs(4) && start.caught == .Some(SEC)
+    let end = pulled(p, .TrimOut, 4 * SEC, film)?
+    assert end.preview_timeline_in == secs(2) && end.preview_duration == secs(4) && end.caught == .Some(6 * SEC)
+    // Twice as fast, a second of the medium is half of one of the film.
+    let quick = one_clip(2 * SEC, 3 * SEC, SEC, 5 * SEC, 2, 1, film)?
+    assert pulled(quick, .TrimIn, -2 * SEC, film)?.preview_timeline_in.value == 3 * SEC / 2
+    assert pulled(quick, .TrimOut, 5 * SEC, film)?.preview_duration == secs(2)
+}
+
+test "wherever an end is let go, at any speed, the project takes it" {
+    let film = 40 * SEC
+    for (num, den) in [(1i64, 1i64), (2, 1), (1, 3), (3, 2), (7, 5), (30000, 1001), (1001, 1000), (999983, 1000003)] {
+        // The medium ends with the clip, or a little later, and starts a part of a second before it.
+        for (source, more) in [(0i64, 0i64), (SEC / 7, 0), (SEC / 7, 1), (SEC + 13, SEC / 11)] {
+            let long = 2 * SEC + 1
+            let shown = zonda.time.Ticks.new(long).checked_mul_rational(zonda.time.Rational.new(num, den)?)?.value + 1
+            let p = one_clip(20 * SEC, 20 * SEC + long, source, source + shown + more, num, den, film)?
+            for kind in [ClipDragKind.TrimIn, .TrimOut] {
+                for by in [-19 * SEC, -SEC, 0 - SEC / 9, SEC / 9, SEC, 19 * SEC] {
+                    let d = pulled(p, kind, by, film)?
+                    let labels = TimelineDragLabels { move_label: "m", trim_in_label: "i", trim_out_label: "o" }
+                    let same = d.preview_timeline_in == d.orig_timeline_in && d.preview_duration == d.orig_duration
+                    assert same || build_clip_drag_commit_transaction(d, p, "c", labels) is .Some(_)
+                    // Pulled outwards as far as can be, less than a step is left of what there is.
+                    if kind is .TrimIn && by == -19 * SEC && same { assert source * den / num < den }
+                    if kind is .TrimIn && by == -19 * SEC && !same { assert d.caught is .Some(_) && (20 * SEC - d.preview_timeline_in.value + den) * num / den >= std.num.min(source, 20 * SEC * num / den) }
+                }
+            }
+        }
+    }
+}

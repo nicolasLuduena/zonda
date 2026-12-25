@@ -151,7 +151,7 @@ pub struct ClipDragPreview {
     pub preview_duration: zonda.time.Ticks
     pub rail_w: f32
     pub moved: bool = false
-    /// What holds the moving end: the playhead, or an end of another clip.
+    /// What holds the moving end: the playhead, an end of another clip, or that there is no more to show.
     pub caught: Option<i64> = .None
 }
 
@@ -1076,6 +1076,25 @@ priv fn catch_edges(at: i64, raw: i64, min_t: i64, max_t: i64, also: Option<i64>
     (best, caught)
 }
 
+/// How much of the film `source` ticks of a medium last at this speed, rounded down.
+priv fn film_ticks(source: i64, rate: zonda.time.Rational) -> i64 {
+    if source <= 0 || !rate.is_positive() { return 0 }
+    let whole: Option<(u64, u64)> = try std.u64.div_rem_wide(std.u64.mul_wide(source.unsigned_abs(), rate.den().unsigned_abs()), rate.num().unsigned_abs())
+    let .Some((ticks, _)) = whole else { return std.i64.MAX }
+    if ticks > std.i64.MAX.unsigned_abs() { std.i64.MAX } else { ticks.cast_signed() }
+}
+
+/// The earliest start of the clip and its latest end that its medium has something for. An end that has
+/// nothing more can only go inwards.
+priv fn source_limits(project: zonda.doc.Project, kind: zonda.doc.TrackKind, clip: zonda.doc.Clip) -> (i64, i64) {
+    let start = clip.timeline_in.value
+    let first = start.saturating_sub(film_ticks(clip.source_in.value, clip.playback_rate))
+    if kind != .Video { return (first, std.i64.MAX) }
+    let there = if project.media.get_view(clip.media_id) is .Some(media) && media.duration is .Some(long) { long.value } else { 0 }
+    let longest = film_ticks(there.saturating_sub(clip.source_in.value), clip.playback_rate)
+    (first, start.saturating_add(std.num.max(longest, clip.duration.value)))
+}
+
 /// Snaps `raw` ticks to the nearest frame boundary, playhead, or clamp boundary within `snap_ticks`.
 priv fn snap_drag_ticks(
     raw: i64,
@@ -1087,6 +1106,8 @@ priv fn snap_drag_ticks(
     snap_ticks: i64,
 ) -> i64 {
     let clamped = std.num.clamp(raw, min_t, max_t)
+    // Pulled past a limit, it is at the limit, and not at the frame next to it.
+    if raw <= min_t || raw >= max_t { return clamped }
     let best = if frame_ticks > 0i64 {
         std.num.clamp((clamped + frame_ticks / 2i64) / frame_ticks * frame_ticks, min_t, max_t)
     } else {
@@ -1157,18 +1178,26 @@ pub fn update_clip_drag(
         }
         .TrimIn => {
             let max_in = std.num.max(orig_start, orig_end - frame_ticks)
+            let min_in = std.num.max(prev_end, source_limits(project, track.kind, clip).0)
             let snapped = snap_drag_ticks(
                 orig_start.saturating_add(delta_ticks),
-                prev_end,
+                min_in,
                 max_in,
                 orig_start,
                 playhead.as_i64(),
                 frame_ticks,
                 snap_ticks,
             )
-            let (at, caught) = catch_edges(snapped, orig_start.saturating_add(delta_ticks), prev_end, max_in, .None, playhead.as_i64(), edges, snap_ticks)
+            let (at, caught) = catch_edges(snapped, orig_start.saturating_add(delta_ticks), min_in, max_in, .None, playhead.as_i64(), edges, snap_ticks)
+            // Between two whole steps of the speed the source would end a part of a tick too late.
+            let step = clip.playback_rate.den()
+            if at < orig_start && build_trim_clip_in_transaction(project, composition_id, drag.track_id, drag.clip_id, zonda.time.Ticks.new(at), "preview") is .None {
+                at = orig_start - (orig_start - at) / step * step
+            }
+            if delta_ticks < 0 && at - min_in < step { caught = .Some(at) }
             let cand_in = zonda.time.Ticks.new(at)
             if cand_in.as_i64() == orig_start {
+                drag.caught = caught
                 drag.preview_timeline_in = drag.orig_timeline_in
                 drag.preview_duration = drag.orig_duration
             } else if build_trim_clip_in_transaction(project, composition_id, drag.track_id, drag.clip_id, cand_in, "preview") is .Some(_) {
@@ -1179,18 +1208,21 @@ pub fn update_clip_drag(
         }
         .TrimOut => {
             let min_end = std.num.min(orig_end, orig_start + frame_ticks)
+            let max_end = std.num.min(next_start, source_limits(project, track.kind, clip).1)
             let snapped_end = snap_drag_ticks(
                 orig_end.saturating_add(delta_ticks),
                 min_end,
-                next_start,
+                max_end,
                 orig_end,
                 playhead.as_i64(),
                 frame_ticks,
                 snap_ticks,
             )
-            let (at, caught) = catch_edges(snapped_end, orig_end.saturating_add(delta_ticks), min_end, next_start, .None, playhead.as_i64(), edges, snap_ticks)
+            let (at, caught) = catch_edges(snapped_end, orig_end.saturating_add(delta_ticks), min_end, max_end, .None, playhead.as_i64(), edges, snap_ticks)
+            if delta_ticks > 0 && at == max_end { caught = .Some(at) }
             let cand_dur = zonda.time.Ticks.new(at - orig_start)
             if cand_dur.as_i64() == orig_dur {
+                drag.caught = caught
                 drag.preview_timeline_in = drag.orig_timeline_in
                 drag.preview_duration = drag.orig_duration
             } else if build_trim_clip_out_transaction(project, composition_id, drag.track_id, drag.clip_id, cand_dur, "preview") is .Some(_) {
@@ -1200,7 +1232,6 @@ pub fn update_clip_drag(
             }
         }
     }
-    let _ = clip
 }
 
 /// Converts a completed `ClipDragPreview` into the exact canonical Rust `Transaction`,
