@@ -110,8 +110,8 @@ toolchain.
   third-party notices.
 - `bundled_fonts.c` has to point elsewhere when `crates/` goes away.
 - An update of HarfBuzz has to carry the patch along. `tools/fetch-harfbuzz` stops when it no longer fits
-  exactly. Drop the hunks that the new version has itself, look for new loops over the font's data, and
-  change `BUILD`. Then run `hostile_fonts_tests.blood`, and compare the shaping of real fonts in many
+  exactly. Drop the hunks that the new version has itself, and look for new loops over the font's
+  data. Then run `hostile_fonts_tests.blood`, and compare the shaping of real fonts in many
   scripts with and without the patch.
 - Checking a font's tables and preparing its lookups is not counted, and happens once for each engine. It
   grows with the size of the file: about 0.2 s for a crafted one of 25 MB.

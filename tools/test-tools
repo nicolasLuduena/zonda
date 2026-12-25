@@ -1,6 +1,7 @@
 #!/bin/bash
 # Tests tools/vendor-blood and tools/heavy against data-loss, race, and stale-cache cases, and that
-# tools/ci-test never passes without having run what it was asked to.
+# tools/ci-test never passes without having run what it was asked to. Also that tools/blood notices a
+# changed fetch-harfbuzz.patch.
 # Needs no network. Pass alternate paths as $1 (vendor-blood) and optional $2 (heavy) and $3 (ci-test) to
 # test another copy.
 set -euo pipefail
@@ -812,6 +813,33 @@ sed -i 's/slow one/renamed/' "$C/apps/mixed/tests"
 ci_refuses "9k: ci-test refuses a name in its lists that is no longer a test" "mixed.slow one" apps/mixed
 rm "$C/apps/mixed/package.blood"
 ci_refuses "9l: ci-test refuses a name in its lists whose package is gone, whatever it runs" "mixed.left out" apps/plain
+
+# --- Case 10: another fetch-harfbuzz.patch means another HarfBuzz ---
+H=$TMP/r10; HC=$TMP/c10
+mkdir -p "$H/tools" "$H/bin" "$HC"/blood-0.0.19/{bin,release}
+cp "$(dirname "$0")"/{blood,fetch-harfbuzz} "$H/tools/"
+# Nothing is downloaded or built here: the cache has a library for the first patch only.
+for f in tools/fetch-wgpu tools/fetch-toolchain bin/pkg-config; do printf '#!/bin/bash\n' > "$H/$f"; done
+printf '#!/bin/bash\necho no download >&2; exit 1\n' > "$H/bin/curl"
+for f in release/blood bin/clang bin/lld bin/ld.lld; do printf '#!/bin/bash\necho ran\n' > "$HC/blood-0.0.19/$f"; done
+chmod +x "$H"/tools/* "$H"/bin/* "$HC"/blood-0.0.19/*/*
+hb_blood() { (cd "$H" && PATH=$H/bin:$PATH ZONDA_BLOOD_CACHE=$HC tools/blood) 2>&1; }
+HB_BUILD=$(sed -n 's/^BUILD=//p' "$H/tools/fetch-harfbuzz")
+echo one > "$H/tools/fetch-harfbuzz.patch"
+HB_LIB=$HC/harfbuzz-$HB_BUILD-$(sha256sum < "$H/tools/fetch-harfbuzz.patch" | cut -c1-12).a
+echo library one > "$HB_LIB"
+sha256sum < "$HB_LIB" | cut -d' ' -f1 > "$HB_LIB.sha256"
+first=$(hb_blood) || true
+echo two > "$H/tools/fetch-harfbuzz.patch"
+second=$(hb_blood) || true
+echo one > "$H/tools/fetch-harfbuzz.patch"
+rm "$HB_LIB"
+third=$(hb_blood) || true
+if [ "$first" = ran ] && [[ $second == *"no download"* && $second != *ran* ]] && [ "$third" = ran ]; then
+    pass "10: tools/blood gets another HarfBuzz for another patch, and only then"
+else
+    fail "10: tools/blood and a changed patch" "first: $first / second: $second / third: $third"
+fi
 
 echo "Summary: $PASS passed, $FAIL failed"
 [ "$FAIL" -eq 0 ]
