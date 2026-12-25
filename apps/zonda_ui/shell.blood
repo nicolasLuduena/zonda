@@ -137,7 +137,7 @@ impl ui.App<Msg> for Shell {
                 let is_timeline = dev_on && m is .Timeline(_)
                 // The panel must not measure on its own project what was pressed in that of a preview.
                 let only_ends = s.is_press_on_preview(m)
-                if only_ends || message_ends_preview(m) { s.end_preview() }
+                if only_ends || message_ends_preview(m) { s.end_preview(); s.drop_kept() }
                 if !only_ends { s.panels.on(m, s.desk, mut s.out, mut cmds) }
                 if is_player { s.record_player_state() }
                 else if is_timeline { s.record_player_spans() }
@@ -423,7 +423,7 @@ fn Shell.uncover(mut s: Shell, one: OverCanvas) { if s.desk.over_canvas == .Some
 /// Leaves this for the next `pump`. What changes the project ends a comparison at once.
 priv fn Shell.push_errand(mut s: Shell, from: PanelId, move ask: Ask) {
     if zonda_ui.panels.compare.ends_compare(ask) { s.uncover(.Compare) }
-    if ends_preview(ask) { s.end_preview() }
+    if ends_preview(ask) { s.end_preview_for(from, ask) }
     s.errands.push(Errand { from, ask: move ask })
 }
 
@@ -492,6 +492,7 @@ fn Shell.settle(mut s: Shell) {
     s.desk.playhead = s.panels.player.position()
     s.panels.timeline.video_gen_trigger_enabled = s.can_make_videos()
     s.keep_preview()
+    s.tend_kept()
 }
 
 /// As `ShellState::has_configured_video_gen_trigger`: a plugin of the user's own, a key for the built-in
@@ -516,6 +517,7 @@ fn Shell.do_ask(mut s: Shell, from: PanelId, move ask: Ask) {
         .EndPreview => s.end_preview()
         .Seek { ticks, settled } => {
             s.end_preview()
+            s.drop_kept()
             s.out.speak_for(.Player)
             zonda_ui.panels.player.seek(mut s.panels.player, ticks, settled, s.desk, mut s.out)
             s.desk.playhead = s.panels.player.position()
@@ -666,9 +668,10 @@ priv fn Shell.pump_end(mut s: Shell, mut sh: ui.Window, changed: bool) -> bool n
     let editor_changed = s.panels.copy_docs.look_after_editor(s.desk, sh)
     let journal_changed = s.panels.copy_docs.flush_journal_if_dirty(s.desk, false)
     let now = std.sys.Clock.now()
-    let _ = s.rest_previews(now, mut sh)
+    s.tend_kept()
+    let rested = s.rest_previews(now, mut sh)
     s.retry_preview(now)
-    dialog_changed || widths_changed || editor_changed || img_changed || fonts_changed || compare_img_changed || chat_img_changed || journal_changed || dev_changed || changed
+    dialog_changed || widths_changed || editor_changed || img_changed || fonts_changed || compare_img_changed || chat_img_changed || journal_changed || dev_changed || rested || changed
 }
 
 /// Lets the player do its part of a refresh: `now_ns` is the time of it, `size` the window's in points.
@@ -677,6 +680,7 @@ pub fn Shell.tend_player(mut s: Shell, mut sh: ui.Window, size: ui.Size, now_ns:
     needs { player.Media, ui.WindowHost, ui.LinuxGpu, render.Wgpu, render.Memory, render.WgpuCallbacks, text.TextFfi, std.Unsafe, std.sys.Fs, std.sys.Stdio } {
     let tended = zonda_ui.panels.player.tend(mut s.panels.player, s.desk, s.panels.canvas, s.panels.compare, mut sh, size, now_ns)
     s.desk.playhead = s.panels.player.position()
+    s.tend_kept()
     tended
 }
 
@@ -901,6 +905,7 @@ priv fn Shell.done(mut s: Shell, id: u64, move outcome: Outcome) {
     let at: u64 = 0
     while at < s.awaited.len() && s.awaited[at].id != id { at += 1 }
     let .Some(asked) = s.awaited.try_remove(at) else { return }
+    if asked.edits { s.kept_answered(asked.from, asked.tag, outcome is .Ok(_)) }
     match move outcome {
         .Ok(reply) => s.tell(.Some(asked.from), .Answer { tag: asked.tag, result: .Ok(reply) })
         .Err { key, reason } => {

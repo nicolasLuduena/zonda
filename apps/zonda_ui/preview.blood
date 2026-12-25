@@ -10,6 +10,11 @@ namespace zonda_ui
 /// It is no `Option` itself, because Blood lends no `Mirror` out of the payload of one.
 pub struct Preview { label: str = "", mirror: Option<Mirror> = .None }
 
+/// The picture of a preview whose change is being made for real. It stays on the canvas until the project's
+/// own new picture is there, and is no preview any more: nothing says so, and a press works as ever.
+/// `revision` is that of the project before the change, `from` and `tag` name who asked for it.
+struct KeptPicture { project_dir: str, revision: u64, look: PreviewLook, over: Option<OverCanvas>, from: PanelId, tag: str }
+
 /// What the canvas was looking at: a preview shows the same place, as far as it still exists.
 @derive(Eq, Show)
 pub struct PreviewLook {
@@ -67,6 +72,8 @@ struct Previews {
     priv drawn: bool = false
     /// The drag that goes on began in such a frame, so none of it counts.
     priv pressed: bool = false
+    /// The canvas shows something else than when the window was told to draw last. See `take_stale`.
+    priv stale: bool = false
 }
 
 /// So long after the last preview its picture stays on the GPU, for the next one to use its texture.
@@ -102,6 +109,20 @@ pub fn Desk.shows_film(d: Desk) -> bool {
 
 pub fn Desk.is_previewing(d: Desk) -> bool { d.preview.mirror is .Some(_) }
 
+/// Whether the picture on the canvas is the one that was made for a preview.
+pub fn Desk.shows_preview_picture(d: Desk) -> bool { d.is_previewing() || d.kept_picture is .Some(_) }
+
+/// Every change of what the canvas shows instead of the project goes through here, so that the window
+/// hears of it wherever it came from.
+priv fn Shell.set_preview(mut s: Shell, move now: Preview) {
+    if s.desk.is_previewing() || now.mirror is .Some(_) { s.previews.stale = true }
+    s.desk.preview = move now
+}
+
+/// Whether the window has to be drawn anew for a preview or a kept picture that came or went. Ask right
+/// before drawing, after all that can change them.
+fn Shell.take_stale(mut s: Shell) -> bool { std.mem.replace(mut s.previews.stale, false) }
+
 priv fn Shell.look(s: Shell) -> PreviewLook {
     let (page_id, page_index) = if s.panels.canvas.active_static is .Some(a) { (Option<str>.Some(a.page_id.clone()), a.page_index) } else { (Option<str>.None, 0u64) }
     PreviewLook { deliverable: s.desk.layout.selection.selected_deliverable_id.clone(), composition: s.desk.active_composition_id(), page_id, page_index }
@@ -128,8 +149,43 @@ priv fn Shell.wish_preview(mut s: Shell, move wished: Wished) {
 
 /// Does `Ask.EndPreview`: the project is back on the canvas with the next frame.
 fn Shell.end_preview(mut s: Shell) {
-    s.previews = Previews { number: s.previews.number + 1, loads: s.previews.loads, idle_since: s.previews.idle_since, drawn: s.previews.drawn, pressed: s.previews.pressed }
-    s.desk.preview = Preview {}
+    s.previews = Previews { number: s.previews.number + 1, loads: s.previews.loads, idle_since: s.previews.idle_since, drawn: s.previews.drawn, pressed: s.previews.pressed, stale: s.previews.stale }
+    s.set_preview(Preview {})
+}
+
+/// Ends the preview because `ask` changes the project. Is that the change which it shows, its picture stays
+/// until the real one is there.
+fn Shell.end_preview_for(mut s: Shell, from: PanelId, ask: Ask) {
+    let kept: Option<KeptPicture> = .None
+    if ask is .Edit { tag, transaction } && s.desk.is_previewing() && s.previews.wished is .Some(w)
+        && w.shown && w.ask.change == .Transaction(transaction.clone()) {
+        kept = .Some(KeptPicture { project_dir: w.ask.project_dir.clone(), revision: w.ask.revision, look: w.ask.look.clone(), over: w.over, from, tag: tag.clone() })
+    }
+    s.end_preview()
+    s.drop_kept()
+    s.desk.kept_picture = move kept
+}
+
+fn Shell.drop_kept(mut s: Shell) {
+    if std.mem.replace(mut s.desk.kept_picture, .None) is .Some(_) { s.previews.stale = true }
+}
+
+/// Lets the kept picture go once the project's own is there, or won't come, or when the canvas looks at
+/// something else.
+fn Shell.tend_kept(mut s: Shell) {
+    let .Some(k) = s.desk.kept_picture else { return }
+    let .Some(m) = s.desk.mirror else { s.drop_kept(); return }
+    let holds = s.desk.is_connected() && !s.panels.player.playing && s.desk.over_canvas == k.over && m.project_dir == k.project_dir && s.look() == k.look
+    if !holds { s.drop_kept(); return }
+    if m.revision == k.revision { return }
+    let there = if s.desk.shows_film() { s.panels.player.has_drawn(m.revision) } else { s.panels.canvas.has_drawn(s.desk) }
+    if there { s.drop_kept() }
+}
+
+/// The change that a picture is kept for was answered. The project came before that, if it changed at all.
+fn Shell.kept_answered(mut s: Shell, from: PanelId, tag: str, done: bool) {
+    if s.desk.kept_picture is .Some(k) && k.from == from && k.tag == tag
+        && (!done || s.desk.mirror is .Some(m) && m.revision == k.revision) { s.drop_kept() }
 }
 
 /// The project came from the daemon, whether it changed or not.
@@ -152,7 +208,7 @@ fn Shell.keep_preview(mut s: Shell) {
         ask: PreviewAsk { revision: m.revision, loaded: s.previews.loads, at, project_dir: w.ask.project_dir.clone(), change: w.ask.change.clone(), look: w.ask.look.clone() }
     }
     // What is still on the screen, of this wish or the one before it, was made for the old state.
-    if !same_state { s.desk.preview = Preview {} }
+    if !same_state { s.set_preview(Preview {}) }
     s.wish_preview(move anew)
 }
 
@@ -173,7 +229,7 @@ fn Shell.retry_preview(mut s: Shell, now_ns: u64) {
 /// Gives the picture's texture back some time after the last preview, not between two in a row. Says
 /// whether it did.
 fn Shell.rest_previews(mut s: Shell, now_ns: u64, mut sh: ui.Window) -> bool needs { ui.WindowHost } {
-    if s.desk.is_previewing() || s.previews.waiting || s.panels.canvas.preview_image.is_none() { s.previews.idle_since = .None; return false }
+    if s.desk.shows_preview_picture() || s.previews.waiting || s.panels.canvas.preview_image.is_none() { s.previews.idle_since = .None; return false }
     let .Some(since) = s.previews.idle_since else { s.previews.idle_since = .Some(now_ns); return false }
     if now_ns < since + PICTURE_REST_NS { return false }
     s.previews.idle_since = .None
@@ -276,14 +332,15 @@ fn Shell.fit_preview(mut s: Shell, move answer: PreviewAnswer, mut sh: ui.Window
                 missing_media: m.missing_media, missing_media_json: m.missing_media_json.clone()
             }
             s.panels.canvas.take_preview_picture(move picture, mut sh)
-            s.desk.preview = Preview { label, mirror: .Some(move mirror) }
+            s.drop_kept()
+            s.set_preview(Preview { label, mirror: .Some(move mirror) })
             if s.previews.wished is .Some(now) { s.previews.wished = .Some(Wished { shown: true, ..now.clone() }) }
             .Shown
         }
         // The wish stays. `keep_preview` makes it anew when the project of now is there, and `retry_preview`
         // asks again if none comes.
         .Err(.Outdated) => {
-            s.desk.preview = Preview {}
+            s.set_preview(Preview {})
             if s.previews.wished is .Some(now) { s.previews.wished = .Some(Wished { missed: true, retry_at: .None, ..now.clone() }) }
             .Outdated
         }
