@@ -746,27 +746,32 @@ test "H1: Shell.pump_host reveal validates real files, rejects missing/symlink/d
         stage.app.on(zonda_ui.from_export(.RevealPath(missing_file.clone())), mut cmds)
         assert stage.app.pump_host(orders, news, mut sh)
         assert stage.app.panels.export.reveal_outcome() is .Some(r2) && r2.is_failed()
+            && r2.message() == "The folder could not be opened: the file isn’t there any more."
+        let elsewhere = "The folder could not be opened: the file isn’t in the project’s own folder."
 
         // 3. Non-regular directory under `<project>/exports/` -> Failed.
         stage.app.on(zonda_ui.from_export(.RevealPath(sub_dir.clone())), mut cmds)
         assert stage.app.pump_host(orders, news, mut sh)
         assert stage.app.panels.export.reveal_outcome() is .Some(r3)
             && r3.is_failed()
-            && r3.message().contains("regular file")
+            && r3.message() == elsewhere
+        assert validate_reveal_export_path(proj_dir, sub_dir) is .Err(why_r3) && why_r3.contains("regular file")
 
         // 4. Symlink target under `<project>/exports/` -> Failed.
         stage.app.on(zonda_ui.from_export(.RevealPath(sym_target.clone())), mut cmds)
         assert stage.app.pump_host(orders, news, mut sh)
         assert stage.app.panels.export.reveal_outcome() is .Some(r4)
             && r4.is_failed()
-            && r4.message().contains("symlink")
+            && r4.message() == elsewhere
+        assert validate_reveal_export_path(proj_dir, sym_target) is .Err(why_r4) && why_r4.contains("symlink")
 
         // 5. Intermediate symlink directory inside `exports/` -> Failed.
         stage.app.on(zonda_ui.from_export(.RevealPath(via_sym_dir.clone())), mut cmds)
         assert stage.app.pump_host(orders, news, mut sh)
         assert stage.app.panels.export.reveal_outcome() is .Some(r5)
             && r5.is_failed()
-            && r5.message().contains("symlink")
+            && r5.message() == elsewhere
+        assert validate_reveal_export_path(proj_dir, via_sym_dir) is .Err(why_r5) && why_r5.contains("symlink")
 
         // 6. Symlinked `<project>/exports -> .` directory -> Failed.
         let sym_proj_raw = std.path.join(td.path(), "proj-sym-exports")
@@ -781,7 +786,8 @@ test "H1: Shell.pump_host reveal validates real files, rejects missing/symlink/d
         assert stage.app.pump_host(orders, news, mut sh)
         assert stage.app.panels.export.reveal_outcome() is .Some(r6)
             && r6.is_failed()
-            && r6.message().contains("symlink")
+            && r6.message() == elsewhere
+        assert validate_reveal_export_path(sym_proj, std.path.join(std.path.join(sym_proj, zonda.doc.EXPORTS_DIR_NAME), "zonda.json")) is .Err(why_r6) && why_r6.contains("symlink")
 
         // 7. Closing and reopening Export drawer via OverlayChanged clears stale reveal_status and refreshes list.
         stage.app.on(zonda_ui.Msg.Escape, mut cmds)
@@ -961,4 +967,97 @@ test "a size says what it is for, where that is known" {
     assert used_for(2480, 3508, false) is .None && used_for(0, 0, true) is .None
     // As large as a number gets, without an overflow.
     assert used_for(4_294_967_295, 4_294_967_295, true) == .Some("r5-export-for-posts") && used_for(4_294_967_295, 1, true) is .None
+}
+
+priv fn told(id: str, deliverable: str, format: str, state: str, more: str, files: Vec<str>) -> str {
+    let paths = std.text.join([zonda_ui.json_text("$PROJ_DIR/exports/$f") for f in files], ",")
+    """
+    {"job_id":"$id","project_dir":"$PROJ_DIR","deliverable_id":"$deliverable","deliverable_name":"Hero","composition_id":"comp-hero","format":"$format",
+     "progress":{"current_frame":0,"total_frames":1,"state":"$state"$more},"output_paths":[$paths],"created_at":"2026-12-16T00:00:00Z","updated_at":"2026-12-16T00:00:01Z"}
+    """
+}
+
+priv fn hear_job(mut stage: probe.Stage<zonda_ui.Shell, zonda_ui.Msg>, move job_json: str) {
+    stage.app.take_in(.Live(.ExportJobEvent { project_dir: PROJ_DIR, sequence: 1, job_json: move job_json }))
+    stage.scene.invalidate()
+    stage.pass(0.1)
+}
+
+test "the same thing is never made twice at once, and a file that is there is said to stay" {
+    let stage = open_stage(zonda_ui.LaunchConfig { locale: .Some("en"), deliverable: .Some("deliv-hero") }, .Some(make_mirror(PROJ_DIR, MIXED_PROJECT_JSON)?), PROJ_DIR, "Export Studio")?
+    stage.play("[{\"key\": \"btn-open-export-drawer\"}]")?
+    stage.app.errands.clear()
+    assert stage.tree().find("export-beside") is .None
+    // Two quick presses are one export.
+    stage.play("[{\"key\": \"btn-start-export\"}, {\"t\": 0.3, \"key\": \"btn-start-export\"}]")?
+    assert stage.app.errands.len() == 1 && stage.get("btn-start-export")?.label == .Some("It is being made, see below")
+    // It stays one while it is made.
+    let tag = if stage.app.errands[0].ask is .Call { tag, .. } { tag.clone() } else { "" }
+    let out = zonda_ui.Out.new()
+    hear(mut stage.app.panels.export, .Answer { tag, result: .Ok("{\"project_dir\":\"$PROJ_DIR\",\"job\":${told("one", "deliv-hero", "png", "queued", "", [])}}") }, stage.app.desk, mut out)
+    assert stage.app.panels.export.starting.is_empty() && stage.app.panels.export.jobs.len() == 1
+    stage.scene.invalidate()
+    stage.pass(0.1)
+    stage.play("[{\"key\": \"btn-start-export\"}]")?
+    assert stage.app.errands.len() == 1
+    // Another kind of file is something else.
+    assert stage.app.panels.export.left_to_start([("deliv-hero", ExportProfile.Png), ("deliv-hero", ExportProfile.Jpg), ("deliv-reel", ExportProfile.Mp4H264Aac)]).len() == 2
+
+    hear_job(mut stage, told("one", "deliv-hero", "png", "completed", "", ["deliv-hero.png"]))
+    assert stage.get("btn-start-export")?.label == .Some("Export the picture") && stage.get("export-beside")?.text == .Some("This makes a new file. The ones you have stay as they are.")
+    // One that did not work can be tried again at once.
+    stage.play("[{\"key\": \"btn-start-export\"}]")?
+    assert stage.app.errands.len() == 2
+    hear(mut stage.app.panels.export, .Answer { tag: "$TAG_START deliv-hero", result: .Err("too many active export jobs (limit 8)") }, stage.app.desk, mut out)
+    assert stage.app.panels.export.starting.is_empty()
+    assert stage.tree().warnings == []
+}
+
+test "a file is listed once, under the export that wrote it last" {
+    let stage = open_stage(zonda_ui.LaunchConfig { locale: .Some("en"), deliverable: .Some("deliv-hero") }, .Some(make_mirror(PROJ_DIR, MIXED_PROJECT_JSON)?), PROJ_DIR, "Export Studio")?
+    stage.play("[{\"key\": \"btn-open-export-drawer\"}]")?
+    for id in ["a", "b", "c"] { hear_job(mut stage, told(id, "deliv-hero", "png", "completed", "", ["deliv-hero.png"])) }
+    let t = stage.tree()
+    assert t.find("export-job-card-0") is .Some(_) && t.find("export-job-card-1") is .None && t.find("export-job-card-2") is .None
+    // A new file is a line of its own, and of two pages only the one that is still from there.
+    hear_job(mut stage, told("d", "deliv-hero", "png", "completed", "", ["deliv-hero-2.png"]))
+    hear_job(mut stage, told("e", "deliv-hero", "png", "completed", "", ["p-1.png", "p-2.png"]))
+    hear_job(mut stage, told("f", "deliv-hero", "png", "completed", "", ["p-1.png"]))
+    let now = stage.tree()
+    let files = ["${e.text ?? ""}" for e in now.elements if (e.text ?? "").starts_with("exports/")]
+    assert files == ["exports/p-1.png", "exports/p-2.png", "exports/deliv-hero-2.png", "exports/deliv-hero.png"]
+    // One that did not work takes nothing from the list.
+    hear_job(mut stage, told("g", "deliv-hero", "png", "failed", ",\"error\":\"x\"", []))
+    assert stage.tree().find("export-job-card-1") is .Some(_)
+}
+
+test "what went wrong is said in the person's language, and the program's own words can be copied" {
+    let raw = "I/O error at /projects/ExportStudio/exports/deliv-hero.png (errno 28): No space left on device"
+    for (locale, says) in [("en", "There is no room left on the disk. Make some and try again."), ("es", "No queda espacio en el disco. Libera un poco y prueba otra vez.")] {
+        let stage = open_stage(zonda_ui.LaunchConfig { locale: .Some(locale.clone()), deliverable: .Some("deliv-hero") }, .Some(make_mirror(PROJ_DIR, MIXED_PROJECT_JSON)?), PROJ_DIR, "Export Studio")?
+        stage.play("[{\"key\": \"btn-open-export-drawer\"}]")?
+        hear_job(mut stage, told("bad", "deliv-hero", "png", "failed", ",\"error\":${zonda_ui.json_text(raw)}", []))
+        let words = collect_tree_texts(stage.tree())
+        assert words.any(|w| w.contains(says)) && !words.any(|w| w.contains("errno") || w.contains("/projects/"))
+        stage.app.errands.clear()
+        stage.play("[{\"key\": \"btn-copy-export-error-0\"}]")?
+        assert stage.app.errands.len() == 1 && stage.app.errands[0].ask is .WriteClipboard { text, .. } && text == raw
+        assert stage.tree().warnings == []
+
+        // Everything the programs below say has a sentence, and none is said as it is.
+        for (said, key) in [
+            ("failed to open media file /p/a.mp4: No such file or directory", "r5-export-why-missing"),
+            ("missing media reference `m`", "r5-export-why-missing"),
+            ("failed to open media file /p/a.mp4: Invalid data found", "r5-export-why-unreadable"),
+            ("too many active export jobs (limit 8)", "r5-export-why-busy"),
+            ("I/O error at /p (errno 13): Permission denied", "r5-export-why-closed"),
+            ("GPU device is lost: gone", "r5-export-why-graphics"),
+            ("audio mix exceeds frame limit", "r5-export-why-other"),
+        ] {
+            assert why_not_exported(said, stage.app.desk) == stage.app.desk.say(key)
+        }
+        assert why_not_shown("failed to launch xdg-open: No such file or directory", stage.app.desk) == stage.app.desk.say("r5-export-why-folder")
+        assert why_not_shown("export output file unavailable: No such file or directory", stage.app.desk) == stage.app.desk.say("r5-export-why-gone")
+        assert why_not_shown("symlink export target rejected", stage.app.desk) == stage.app.desk.say("r5-export-why-elsewhere")
+    }
 }

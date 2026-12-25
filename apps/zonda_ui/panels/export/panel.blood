@@ -8,7 +8,7 @@ priv const HEADER_H: f32 = 40.0
 priv const CONTENT_W: f32 = DRAWER_WIDTH - 32.0
 
 priv const TAG_LIST: str = "export-list"
-priv const TAG_START: str = "export-start"
+const TAG_START: str = "export-start"
 priv const TAG_CANCEL: str = "export-cancel"
 
 pub enum Msg {
@@ -22,9 +22,17 @@ pub enum Msg {
     StartExport
     CancelJob(str)
     RevealPath(str)
+    /// Copies what a program said about an export that did not work, for whoever is asked for help.
+    CopyDetails(str)
     /// Somebody selects or copies some of a banner.
     Text(kit.TextAct)
     Nothing
+}
+
+/// The line above everything when something that was asked for did not work.
+priv fn State.tell_trouble(mut s: State, reason: str, desk: zonda_ui.Desk, mut out: zonda_ui.Out) {
+    s.trouble = .Some(reason.clone())
+    out.ask(.Say(desk.say_about("export-action-failed", "reason", why_not_exported(reason, desk))))
 }
 
 priv fn text_msg(move act: kit.TextAct) -> Msg { .Text(move act) }
@@ -67,24 +75,27 @@ pub fn on(mut s: State, msg: Msg, desk: zonda_ui.Desk, mut out: zonda_ui.Out, mu
             if !desk.is_connected() { return }
             let .Some(m) = desk.mirror else { return }
             s.ensure_initialized(m.project, desk.layout.selection.selected_deliverable_id)
-            let planned = s.planned_exports(m.project)
+            let planned = s.left_to_start(s.planned_exports(m.project))
             if planned.is_empty() { return }
             out.ask(.Say(""))
+            s.trouble = .None
             if (try zonda.doc.validate_no_traversal_str(m.project_dir)) is .Err(e) {
-                out.ask(.Say(desk.say_about("export-action-failed", "reason", "$e")))
+                s.tell_trouble("$e", desk, mut out)
                 return
             }
             for (deliv_id, prof) in planned {
                 let body = encode_start_export_body(m.project_dir, deliv_id, .Some(prof.format()))
-                out.call_project_edit(desk, TAG_START, "/v1/exports/start", .Some(body))
+                out.call_project_edit(desk, "$TAG_START $deliv_id", "/v1/exports/start", .Some(body))
+                s.starting.push((deliv_id.clone(), prof))
             }
         }
         .CancelJob(job_id) => {
             if !desk.is_connected() { return }
             let .Some(m) = desk.mirror else { return }
             out.ask(.Say(""))
+            s.trouble = .None
             if (try zonda.doc.validate_no_traversal_str(m.project_dir)) is .Err(e) {
-                out.ask(.Say(desk.say_about("export-action-failed", "reason", "$e")))
+                s.tell_trouble("$e", desk, mut out)
                 return
             }
             let body = encode_cancel_export_body(m.project_dir, job_id)
@@ -94,6 +105,7 @@ pub fn on(mut s: State, msg: Msg, desk: zonda_ui.Desk, mut out: zonda_ui.Out, mu
             let .Some(m) = desk.mirror else { return }
             out.ask(.RevealExportPath { project_dir: m.project_dir.clone(), raw_path: raw_path.clone() })
         }
+        .CopyDetails(text) => out.ask(.WriteClipboard { tag: zonda_ui.TAG_COPY_TEXT, text: text.clone() })
         .Nothing => {}
     }
 }
@@ -158,15 +170,17 @@ pub fn hear(mut s: State, event: zonda_ui.Event, desk: zonda_ui.Desk, mut out: z
             if !desk.is_open(project_dir) { return }
             match result {
                 .Ok(shown) => s.set_reveal_outcome(.Some(.Ready(desk.say_about("export-reveal-ready", "path", shown))))
-                .Err(reason) => s.set_reveal_outcome(.Some(.Failed(desk.say_about("export-reveal-failed", "reason", reason))))
+                .Err(reason) => s.set_reveal_outcome(.Some(.Failed(desk.say_about("export-reveal-failed", "reason", why_not_shown(reason, desk)))))
             }
         }
         .Refused { tag, .. } => {
             if tag == TAG_LIST {
                 s.listed_project_dir = .None
             }
+            s.has_answered(tag)
         }
         .Answer { tag, result } => {
+            s.has_answered(tag)
             if tag == TAG_LIST {
                 match result {
                     .Ok(body) => {
@@ -184,7 +198,7 @@ pub fn hear(mut s: State, event: zonda_ui.Event, desk: zonda_ui.Desk, mut out: z
                             .Err(reason) => {
                                 s.listed_project_dir = .None
                                 if desk.overlay == .Some(.Export) {
-                                    out.ask(.Say(desk.say_about("export-action-failed", "reason", reason)))
+                                    s.tell_trouble(reason, desk, mut out)
                                 }
                             }
                         }
@@ -192,11 +206,11 @@ pub fn hear(mut s: State, event: zonda_ui.Event, desk: zonda_ui.Desk, mut out: z
                     .Err(reason) => {
                         s.listed_project_dir = .None
                         if desk.overlay == .Some(.Export) {
-                            out.ask(.Say(desk.say_about("export-action-failed", "reason", reason)))
+                            s.tell_trouble(reason, desk, mut out)
                         }
                     }
                 }
-            } else if tag == TAG_START {
+            } else if tag.starts_with(TAG_START) {
                 match result {
                     .Ok(body) => {
                         match decode_export_job_envelope(body) {
@@ -205,10 +219,10 @@ pub fn hear(mut s: State, event: zonda_ui.Event, desk: zonda_ui.Desk, mut out: z
                                     s.upsert_job(move job)
                                 }
                             }
-                            .Err(reason) => out.ask(.Say(desk.say_about("export-action-failed", "reason", reason))),
+                            .Err(reason) => s.tell_trouble(reason, desk, mut out),
                         }
                     }
-                    .Err(reason) => out.ask(.Say(desk.say_about("export-action-failed", "reason", reason))),
+                    .Err(reason) => s.tell_trouble(reason, desk, mut out),
                 }
             } else if tag == TAG_CANCEL {
                 match result {
@@ -219,10 +233,10 @@ pub fn hear(mut s: State, event: zonda_ui.Event, desk: zonda_ui.Desk, mut out: z
                                     s.upsert_job(move job)
                                 }
                             }
-                            .Err(reason) => out.ask(.Say(desk.say_about("export-action-failed", "reason", reason))),
+                            .Err(reason) => s.tell_trouble(reason, desk, mut out),
                         }
                     }
-                    .Err(reason) => out.ask(.Say(desk.say_about("export-action-failed", "reason", reason))),
+                    .Err(reason) => s.tell_trouble(reason, desk, mut out),
                 }
             }
         }
@@ -323,6 +337,7 @@ priv fn view_scroll_body(mut v: ui.View<Msg>, s: State, desk: zonda_ui.Desk) {
         probe.name(mut v, "export-drawer-scroll")
         if desk.notice is .Some(n) {
             zonda_ui.banner(mut v, "export-drawer-error-banner", .Error, n.text, CONTENT_W, desk, text_msg)
+            if s.trouble is .Some(raw) { quiet_button(mut v, "btn-copy-export-trouble", desk.say("r5-export-copy-why"), desk.theme, Msg.CopyDetails(raw.clone())) }
         }
         view_deliverables_section(mut v, s, desk)
         view_profile_section(mut v, s, desk)
@@ -506,7 +521,9 @@ priv fn view_format_line(mut v: ui.View<Msg>, heading: str, kind: str, open: boo
 /// What the button does with what is picked.
 priv fn start_words(s: State, desk: zonda_ui.Desk) -> str {
     let .Some(m) = desk.mirror else { return desk.say("export-start-button") }
-    let planned = s.effective_planned_exports(m.project, desk.layout.selection.selected_deliverable_id)
+    let all = s.effective_planned_exports(m.project, desk.layout.selection.selected_deliverable_id)
+    let planned = s.left_to_start(all)
+    if planned.is_empty() && !all.is_empty() { return desk.say("r5-export-under-way") }
     let args = zonda.i18n.Args.new()
     if planned.len() > 1 {
         args.number("count", planned.len().cast_signed())
@@ -524,7 +541,7 @@ priv fn start_words(s: State, desk: zonda_ui.Desk) -> str {
 priv fn view_start_export_bar(mut v: ui.View<Msg>, s: State, desk: zonda_ui.Desk) {
     let t = desk.theme
     let selected_count: u64 = if desk.mirror is .Some(m) {
-        s.effective_planned_exports(m.project, desk.layout.selection.selected_deliverable_id).len()
+        s.left_to_start(s.effective_planned_exports(m.project, desk.layout.selection.selected_deliverable_id)).len()
     } else {
         0u64
     }
@@ -552,6 +569,12 @@ priv fn view_start_export_bar(mut v: ui.View<Msg>, s: State, desk: zonda_ui.Desk
             let words = v.style(ui.Style { font, color: .Some(t.text_disabled) })
             zonda_ui.unbroken(mut v, "label", label, font, words)
         }
+    }
+    // Nobody has to be afraid for the file from before.
+    if can_start && desk.mirror is .Some(m) && s.has_files_of(s.effective_planned_exports(m.project, desk.layout.selection.selected_deliverable_id)) {
+        let font = kit.sans(12.0, ui.FACE_REGULAR)
+        v.text_box("export-beside", desk.say("r5-export-beside"), .Fill, .Hug, v.style(ui.Style { font, color: .Some(t.text_muted) }))
+        probe.name(mut v, "export-beside")
     }
 }
 
@@ -582,6 +605,8 @@ priv fn view_jobs_section(mut v: ui.View<Msg>, s: State, desk: zonda_ui.Desk) {
             probe.name(mut v, "export-jobs-list")
             for idx in 0..s.jobs.len() {
                 let job = s.jobs[idx]
+                // What a later export wrote over is listed there.
+                if s.is_written_over(idx) { continue }
                 let state_label = desk.say(export_job_state_key(job.progress.state))
                 let pct = progress_percent(job.progress)
                 let prog_args = zonda.i18n.Args.new()
@@ -645,6 +670,7 @@ priv fn view_jobs_section(mut v: ui.View<Msg>, s: State, desk: zonda_ui.Desk) {
                         if project_dir_opt is .Some(pdir) {
                             for path_idx in 0..job.output_paths.len() {
                                 let raw_output = job.output_paths[path_idx]
+                                if s.has_later(idx, raw_output) { continue }
                                 let .Some(shown_path) = display_export_path(pdir, raw_output) else { continue }
                                 let path_key = if path_idx == 0 {
                                     "export-job-output-path-$idx"
@@ -676,7 +702,8 @@ priv fn view_jobs_section(mut v: ui.View<Msg>, s: State, desk: zonda_ui.Desk) {
 
                     // Error callout when Failed.
                     if job.progress.state == .Failed && job.progress.error is .Some(err_msg) {
-                        zonda_ui.banner(mut v, "export-job-error-$idx", .Error, err_msg, CONTENT_W, desk, text_msg)
+                        zonda_ui.banner(mut v, "export-job-error-$idx", .Error, why_not_exported(err_msg, desk), CONTENT_W, desk, text_msg)
+                        quiet_button(mut v, "btn-copy-export-error-$idx", desk.say("r5-export-copy-why"), t, Msg.CopyDetails(err_msg.clone()))
                     }
                 }
             }
