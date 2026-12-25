@@ -314,6 +314,43 @@ test "text_edge_cases: texts drawn before still count towards the work of a fram
     }
 }
 
+test "text_edge_cases: a refused text says which layer and which font took too much work" {
+    provide { Wgpu, Memory, WgpuCallbacks, text.HarfBuzz, text.Memory, text.Pens, text.BundledFiles, std.Unsafe, std.sys.FsSys, std.sys.SystemFs, std.sys.SystemEnv, std.sys.SystemStdio } {
+        let td = std.r#test.TempDir.with_prefix("r5_refused")?
+        defer std.r#test.TempDir.close_quiet(move td)
+        let font = std.sys.Fs.read("tests/fixtures/fonts/zonda-fixture-slow.ttf")?
+        std.sys.Fs.write("${td.path()}/f.ttf", font)?
+        let project = zonda.doc.load_project_dir("harness/pictures/projects/project-font")?
+        project.media.clear()
+        project.media.insert("f", zonda.doc.SmartMedia {
+            id: "f", kind: .Font, storage: .CopiedAsset, asset_path: "f.ttf", sha256: zonda.doc.sha256_bytes(font)
+            size_bytes: font.len(), width: 0u32, height: 0u32
+        })
+        let gpu = OffscreenGpu.new()?
+        let renderer = SceneRenderer.new()
+        let _ = renderer.ensure_device(gpu.device_key(), gpu.device())
+        assert renderer.load_project_fonts(td.path(), project)
+
+        // Word joiners, which every rule of the font skips one by one.
+        let slow: str = "!"
+        for _ in 0..16000 { slow.push_scalar(0x2060) }
+        let scene = make_edge_text_scene(slow, "en", .Left, 0.0f32, 1.0f32)
+        let .Text(layer) = scene.layers[0] else { assert false; return }
+        layer.style.font_family = "Zonda Fixture Slow"
+        let caption = EvaluatedCaptionLayer { track_id: "c1", full_text: slow, font_family: "Zonda Fixture Slow" }
+        let why = "the layout rules of the font \"Zonda Fixture Slow\" are too complex"
+        for case in [(EvaluatedLayer.Text(layer), "text layer `t1`"), (EvaluatedLayer.Caption(caption), "caption track `c1`")] {
+            scene.layers = [case.0.clone()]
+            let refused = try renderer.prepare_text_layers(gpu.queue(), scene)
+            assert refused == .Err(RenderError.TextLayoutExceededLimits { reason: "${case.1}: ${why}" })
+        }
+
+        renderer.close_text_engine()
+        renderer.release_gpu()
+        gpu.close()
+    }
+}
+
 test "text_edge_cases: set_project_fonts_invalidates_text_cache_and_changes_rendered_pixels" {
     provide { Wgpu, Memory, WgpuCallbacks, text.HarfBuzz, text.Memory, text.Pens, text.BundledFiles, std.Unsafe, std.sys.FsSys, std.sys.SystemFs, std.sys.SystemEnv, std.sys.SystemStdio } {
         let project_dir = "harness/pictures/projects/project-font"
