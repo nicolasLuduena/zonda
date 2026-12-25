@@ -88,6 +88,26 @@ pub fn work_exports(
     }
 }
 
+/// The plan with a name that no file has yet, if it is to stay `beside` what is there.
+fn with_free_name(
+    project_dir: str,
+    move plan: ExportPlan,
+    format: zonda.doc.ExportFormat,
+    total_frames: u64,
+    beside: bool,
+) -> ExportPlan needs { std.sys.Fs } fails { zonda.doc.DocError } {
+    if !beside { return plan }
+    match move plan {
+        // A picture is a frame of its export.
+        .Static { base_rel_out } => ExportPlan.Static { base_rel_out: free_export_name(project_dir, base_rel_out, format, total_frames)? },
+        .TimedMp4 { rel_out, output_width, output_height } => ExportPlan.TimedMp4 {
+            rel_out: free_export_name(project_dir, rel_out, format, 1u64)?,
+            output_width,
+            output_height,
+        },
+    }
+}
+
 fn run_export_job(
     move job: ExportRun,
     done: std.sync.Channel<Done>,
@@ -114,7 +134,8 @@ fn run_export_job(
         format,
         total_frames,
         project,
-        plan,
+        plan: planned,
+        beside,
     } = move job
 
     if export_cancel_requested(cancel) {
@@ -130,6 +151,21 @@ fn run_export_job(
 
     let _ = done.send(Done.ExportRunning { project_dir: project_dir.clone(), job_id: job_id.clone() })
     waker.wake()
+
+    let named = try with_free_name(project_dir, move planned, format, total_frames, beside)
+    let plan = match move named {
+        .Ok(p) => p,
+        .Err(err) => {
+            send_export_finished(
+                done,
+                waker,
+                project_dir,
+                job_id,
+                ExportWorkerOutcome.Failed { current_frame: 0u64, error: err.message() },
+            )
+            return
+        },
+    }
 
     let gpu_res = try render.OffscreenGpu.new()
     let gpu = match gpu_res {
