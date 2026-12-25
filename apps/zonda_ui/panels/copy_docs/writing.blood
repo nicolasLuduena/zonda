@@ -2,10 +2,22 @@
 /// the voice of the brand. The same editor as for a Copy Doc, without its drafts and files.
 namespace zonda_ui.panels.copy_docs
 
-/// The text, and whether the box has the keyboard.
+/// How the words in the box are to those in the project: the same, not kept yet, or on their way.
+@derive(Copy, Eq, Show)
+pub enum Words { Kept, Written, Sent }
+
+/// The text, whether the box has the keyboard, and what became of what was written. Nobody's words are lost:
+/// if the project got others in the meantime, the box remembers them, and what could not be saved stays.
 pub struct Writing {
     pub buf: MultiLineEdit = MultiLineEdit.new("")
     pub focused: bool = false
+    pub words: Words = .Kept
+    /// The project's words as the box last saw them.
+    base: str = ""
+    /// What somebody else, or Undo, put into the project while this was being written.
+    pub theirs: Option<str> = .None
+    /// The words could not be saved. They are still in the box.
+    pub failed: bool = false
     priv widths: kit.GlyphWidths = kit.GlyphWidths.new()
 }
 
@@ -22,11 +34,70 @@ pub fn Writing.text(w: Writing) -> str { w.buf.text() }
 
 pub fn Writing.set_text(mut w: Writing, text: str) { if w.buf.text() != text { w.buf.set_text(text) } }
 
+/// The project says `now`. What is being written stays.
+pub fn Writing.meet(mut w: Writing, now: str) {
+    if w.words is .Kept { w.set_text(now); w.base = now.clone(); return }
+    if now == w.base { return }
+    w.base = now.clone()
+    if now == w.text() { w.settle() } else { w.theirs = .Some(now.clone()) }
+}
+
+/// The words are the project's, or are to be: nothing is left to keep.
+priv fn Writing.settle(mut w: Writing) { w.words = .Kept; w.failed = false }
+
+/// Another text comes into the box, with all that was about the old one gone.
+pub fn Writing.start(mut w: Writing, now: str) {
+    w.words = .Kept
+    w.failed = false
+    w.theirs = .None
+    w.focused = false
+    w.meet(now)
+}
+
+/// Somebody wrote, or put back what they had written.
+pub fn Writing.wrote(mut w: Writing) {
+    // What was said about the words before these is old.
+    if w.words is .Kept { w.theirs = .None }
+    w.words = .Written
+    w.failed = false
+}
+
+/// The words to save, if there are any. `answered` has to come after it.
+pub fn Writing.send(mut w: Writing) -> Option<str> {
+    if !(w.words is .Written) { return .None }
+    let mine = w.text()
+    if mine == w.base { w.settle(); return .None }
+    w.words = .Sent
+    .Some(move mine)
+}
+
+/// They are in the project now, or could not be saved.
+pub fn Writing.answered(mut w: Writing, ok: bool) {
+    if !(w.words is .Sent) { return }
+    if ok { w.settle() } else { w.words = .Written; w.failed = true }
+}
+
+/// Escape: the project's words come back.
+pub fn Writing.drop_words(mut w: Writing) {
+    w.settle()
+    w.theirs = .None
+    let now = w.base.clone()
+    w.set_text(now)
+}
+
+/// The other words, instead of one's own. Written when they have to be saved again.
+pub fn Writing.take_theirs(mut w: Writing) {
+    let .Some(other) = std.mem.replace(mut w.theirs, .None) else { return }
+    w.set_text(other)
+    w.failed = false
+    w.words = if other == w.base { .Kept } else { .Written }
+}
+
 /// `tag` is for the clipboard. What is read from there comes back under it, for `paste`.
 pub fn Writing.act(mut w: Writing, act: EditorAct, seen: f32, tag: str, mut out: zonda_ui.Out) -> Wrote {
     w.buf.scroll = seen
     match act {
-        .Focus(on) => { w.focused = on; out.ask(.Typing(on)); if on { .Nothing } else { .Finished } }
+        .Focus(on) => { w.focused = on; w.buf.composing = ""; out.ask(.Typing(on)); if on { .Nothing } else { .Finished } }
         .Finish => .Finished
         .Paste => { out.ask(.ReadClipboard { tag: tag.clone() }); .Nothing }
         _ => if w.buf.act(act, tag, mut out) { .Changed } else { .Nothing }
@@ -44,11 +115,27 @@ pub fn Writing.learn(mut w: Writing, sh: ui.Window) -> bool needs { ui.WindowHos
 pub fn writing_box<M>(mut v: ui.View<M>, w: Writing, s: WritingSpec, t: kit.Theme, on: |EditorAct, f32| -> M) {
     let .Some(doc) = w.buf.shared else { return }
     let .Some(pane) = w.buf.pane else { return }
-    let face = kit.EditorFace { placeholder: s.hint.clone(), caret: w.focused && s.enabled, upstream: w.buf.upstream, scroll: w.buf.scroll, follow_caret: w.buf.follow_caret }
+    let face = kit.EditorFace { placeholder: s.hint.clone(), caret: w.focused && s.enabled, upstream: w.buf.upstream, scroll: w.buf.scroll, follow_caret: w.buf.follow_caret, composing: w.buf.composing.clone(), composing_caret: w.buf.composing_caret }
     kit.editor_doc(
         mut v, s.key, s.label, w.buf.text(), doc, pane, s.width, w.widths, face
         kit.TextAreaSpec { height: s.height, disabled: !s.enabled }
         t
         |ev, seen| if read_input(ev, seen, w.buf) is .Some(act) { ui.Reply<M>.Send(on(act, seen.scroll)) } else { .Pass }
     )
+}
+
+/// A line under the box when somebody else changed the same words, or when they could not be saved, each with
+/// a button for what can be done about it. `key` is the box's.
+pub fn writing_note<M>(mut v: ui.View<M>, w: Writing, key: str, desk: zonda_ui.Desk, move take: M, move again: M) {
+    let t = desk.theme
+    let (says, button, name) = if w.failed && w.words is .Written { ("words-not-saved", "words-try-again", "$key-again") }
+        else if w.theirs is .Some(_) { (if w.words is .Written { "words-changed-meanwhile" } else { "words-kept-over-other" }, "words-take-other", "$key-take-other") }
+        else { return }
+    let back = v.style(ui.Style { bg: .Some(if w.failed { t.status_error_soft } else { t.accent_soft }), radius: kit.RADIUS_CONTROL, pad: ui.Insets.xy(8.0, 6.0) })
+    v.col("$key-note", ui.Box { w: .Fill, h: .Hug, gap: 4.0, style: back }) { mut v =>
+        probe.name(mut v, "$key-note")
+        v.text_box("says", desk.say(says), .Fill, .Hug, v.style(ui.Style { font: kit.font_small(), color: .Some(t.text_primary) }))
+        let look = zonda_ui.pressable(t.bg_surface_raised, t.bg_surface_hover, t, ui.Insets.xy(8.0, 0.0))
+        zonda_ui.flat_button(mut v, name, desk.say(button), ui.Box { w: .Hug, h: .Fixed { pt: 28.0 } }, look, kit.sans(12.0, ui.FACE_MEDIUM), t.text_primary, if w.failed { move again } else { move take })
+    }
 }

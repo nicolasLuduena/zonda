@@ -236,7 +236,7 @@ time-travel-drawer-title = Versiones
 time-travel-close-label = Cerrar
 time-travel-label-placeholder = Nombre de esta versión…
 time-travel-create-btn = Guardar
-time-travel-default-label = Versión { $rev }
+time-travel-default-label = Versión del { $when }
 time-travel-filter-all = Todas ({ $count })
 time-travel-filter-named = Tuyas ({ $count })
 time-travel-filter-auto = Tu IA ({ $count })
@@ -1064,25 +1064,45 @@ edit-center-on-page = Centrar en la página
 edit-effect-add = Poner efecto: { $name }
 edit-effect-remove = Quitar efecto: { $name }
 edit-captions-use = Subtítulos: { $name }
+# What becomes of words that somebody else changed, or that could not be saved.
+words-changed-meanwhile = Este texto cambió mientras escribías. Se guardará el tuyo.
+words-kept-over-other = Este texto cambió mientras escribías. Se guardó el tuyo.
+words-kept-over-other-left = El texto cambió mientras escribías. Se guardó el tuyo. Deshacer trae de vuelta el otro.
+words-take-other = Usar el otro texto
+words-not-saved = No se pudo guardar este texto. Sigue aquí.
+words-try-again = Intentar de nuevo
+words-not-saved-left = No se pudo guardar tu texto. Vuelve cuando selecciones otra vez su capa.
+words-voice-not-saved-left = No se pudo guardar la voz de tu marca. Sigue en Marca.
 versions-before-ask = Antes de “{ $ask }”
 versions-after-ask = “{ $ask }”
 versions-before-ai = Antes de un cambio de tu IA
 versions-after-ai = Un cambio de tu IA
 versions-kept = Guardada automáticamente
 versions-by-zonda = Zonda
-versions-just-now = Ahora mismo
-versions-minutes-ago = { $count ->
-    [one] hace 1 minuto
-   *[other] hace { $count } minutos
+versions-before-going-back = Antes de volver a { $name }
+versions-before-going-back-earlier = Antes de volver a una versión anterior
+# When something happened. The versions and the chat both say it like this.
+time-just-now = Ahora mismo
+time-minutes-ago = { $count ->
+    [one] Hace 1 minuto
+   *[other] Hace { $count } minutos
 }
-versions-hours-ago = { $count ->
-    [one] hace 1 hora
-   *[other] hace { $count } horas
-}
-versions-days-ago = { $count ->
-    [one] ayer
-   *[other] hace { $count } días
-}
+time-today = Hoy, { $time }
+time-yesterday = Ayer, { $time }
+time-date = { $day } de { $month }, { $time }
+time-date-year = { $day } de { $month } de { $year }, { $time }
+time-month-1 = enero
+time-month-2 = febrero
+time-month-3 = marzo
+time-month-4 = abril
+time-month-5 = mayo
+time-month-6 = junio
+time-month-7 = julio
+time-month-8 = agosto
+time-month-9 = septiembre
+time-month-10 = octubre
+time-month-11 = noviembre
+time-month-12 = diciembre
 versions-go-back-to = Volver a { $name }
 versions-compare = Comparar
 versions-compare-tooltip = Verla lado a lado con cómo está ahora
@@ -1124,3 +1144,6 @@ brand-voice-hint = Cómo habla tu marca. Tu IA lee esto.
 brand-voice-placeholder = Cercana y breve.
 brand-tx-use = Usar un color o tipografía de la marca
 brand-tx-change = Cambiar la marca
+brand-hex-wrong = Eso no es un color. Escribe seis cifras, como #2F6FED.
+brand-hex-not-saved = No se pudo guardar este color. Pulsa Intro para intentarlo de nuevo.
+brand-hex-kept-over = Este color cambió mientras escribías. Se guardó el tuyo. Deshacer trae de vuelta el otro.

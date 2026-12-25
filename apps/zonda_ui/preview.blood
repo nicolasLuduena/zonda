@@ -75,8 +75,6 @@ struct Previews {
     /// The thread has not heard of the wish yet.
     priv unsent: bool = false
     priv waiting: bool = false
-    /// How often the project was loaded, for `PreviewAsk.loaded`.
-    priv loads: u64 = 0
     /// Since when the picture of the last preview is not needed.
     priv idle_since: Option<u64> = .None
     /// The frame on the screen shows a preview, or did when the pointer went down.
@@ -103,6 +101,9 @@ const MOST_RETRIES: u64 = 3
 /// How many answers one pump takes in at most, so that a panel which answers every refusal with a new
 /// wish can't hold the window.
 priv const MOST_ANSWERS: u64 = 8
+
+/// How many wishes and ends there were.
+fn Previews.asked(p: Previews) -> u64 { p.number }
 
 /// Whether a picture is on its way.
 fn Previews.is_waiting(p: Previews) -> bool { p.waiting }
@@ -134,7 +135,7 @@ priv fn Shell.place(s: Shell) -> PreviewPlace {
     PreviewPlace { overlay: s.desk.overlay, over: s.desk.over_canvas, left: if l.is_left_open() { .Some(l.selection.left_tab) } else { .None }, right: l.selection.active_chat_tab, picked: s.picked() }
 }
 
-priv fn Shell.pointed_for(s: Shell) -> PointedFor { PointedFor { place: s.place(), look: s.look(), loaded: s.previews.loads, at: s.panels.player.position() } }
+priv fn Shell.pointed_for(s: Shell) -> PointedFor { PointedFor { place: s.place(), look: s.look(), loaded: s.desk.loaded, at: s.panels.player.position() } }
 
 /// Does `Ask.Pointed`: a control heard that somebody points at it. It needs to hear it only once: see
 /// `Shell.note_scene`.
@@ -163,8 +164,16 @@ fn Shell.note_scene(mut s: Shell, over: ui.Id, focused: ui.Id) -> bool {
     s.previews.focused = focused
     if !s.desk.typing { s.typing_at = ui.Id.none() }
     else if s.typing_at.is_none() { s.typing_at = focused }
-    else if s.typing_at != focused { s.desk.typing = false; s.typing_at = ui.Id.none(); changed = true }
+    else if s.typing_at != focused { s.desk.typing = false; s.typing_at = ui.Id.none(); s.finish_writing(); changed = true }
     changed
+}
+
+/// What `w` shows of the long lists, for those build only that. Called with `Shell.note_scene`.
+fn Shell.note_lists(mut s: Shell, w: ui.Scene<Msg>) -> bool {
+    if s.desk.overlay != .Some(.TimeTravel) { return false }
+    let id = zonda_ui.panels.time_travel.list_id()
+    let .Some(place) = w.rect_of(id) else { return false }
+    s.panels.time_travel.see(.Some((w.scroll_of(id), place.h)))
 }
 
 /// Does `Ask.Preview`. The last preview stays on the screen until this one is there, so that going down
@@ -173,7 +182,7 @@ fn Shell.note_scene(mut s: Shell, over: ui.Id, focused: ui.Id) -> bool {
 fn Shell.start_preview(mut s: Shell, from: PanelId, label: str, change: zonda.client.PreviewChange) {
     let .Some(m) = s.desk.mirror else { return }
     if !s.desk.is_connected() || s.panels.player.playing || s.panels.canvas.manipulation.is_dragging() || s.panels.timeline.is_dragging() || s.desk.over_canvas == .Some(.Mask) { return }
-    let ask = PreviewAsk { project_dir: m.project_dir.clone(), revision: m.revision, loaded: s.previews.loads, change: change.clone(), look: s.look(), at: s.panels.player.position() }
+    let ask = PreviewAsk { project_dir: m.project_dir.clone(), revision: m.revision, loaded: s.desk.loaded, change: change.clone(), look: s.look(), at: s.panels.player.position() }
     let same = if s.previews.wished is .Some(w) { w.ask == ask && w.label == label && !w.missed } else { false }
     if same { s.previews.by_pointing = false; return }
     s.wish_preview(Wished { from, label: label.clone(), ask: move ask, place: s.place() })
@@ -203,12 +212,12 @@ fn Shell.leave_preview(mut s: Shell) {
 /// The project is back on the canvas with the next frame.
 fn Shell.end_preview(mut s: Shell) {
     let p = s.previews
-    s.previews = Previews { number: p.number + 1, loads: p.loads, idle_since: p.idle_since, drawn: p.drawn, pressed: p.pressed, heard: p.heard, heard_for: p.heard_for.clone(), focused: p.focused }
+    s.previews = Previews { number: p.number + 1, idle_since: p.idle_since, drawn: p.drawn, pressed: p.pressed, heard: p.heard, heard_for: p.heard_for.clone(), focused: p.focused }
     s.desk.preview = Preview {}
 }
 
 /// The project came from the daemon, whether it changed or not.
-fn Shell.project_loaded(mut s: Shell) { s.previews.loads += 1 }
+fn Shell.project_loaded(mut s: Shell) { s.desk.loaded += 1 }
 
 /// Ends the preview when what it was made for is no longer so: another project or selection, no daemon, a
 /// film that plays, or another place in the window (`PreviewPlace`). Another state of the same project ends what is on the screen too, but a wish that was
@@ -220,13 +229,13 @@ fn Shell.keep_preview(mut s: Shell) {
     let .Some(m) = s.desk.mirror else { s.end_preview(); return }
     let holds = s.desk.is_connected() && !s.panels.player.playing && s.place() == w.place
         && m.project_dir == w.ask.project_dir && s.look() == w.ask.look
-    let same_state = m.revision == w.ask.revision && s.previews.loads == w.ask.loaded
+    let same_state = m.revision == w.ask.revision && s.desk.loaded == w.ask.loaded
     if !holds || !same_state && w.shown { s.end_preview(); return }
     let at = s.panels.player.position()
     if same_state && at == w.ask.at { return }
     let anew = Wished {
         from: w.from, label: w.label.clone(), place: w.place.clone()
-        ask: PreviewAsk { revision: m.revision, loaded: s.previews.loads, at, project_dir: w.ask.project_dir.clone(), change: w.ask.change.clone(), look: w.ask.look.clone() }
+        ask: PreviewAsk { revision: m.revision, loaded: s.desk.loaded, at, project_dir: w.ask.project_dir.clone(), change: w.ask.change.clone(), look: w.ask.look.clone() }
     }
     // What is still on the screen, of this wish or the one before it, was made for the old state.
     if !same_state { s.desk.preview = Preview {} }

@@ -236,7 +236,7 @@ time-travel-drawer-title = Versions
 time-travel-close-label = Close
 time-travel-label-placeholder = Name this version…
 time-travel-create-btn = Save
-time-travel-default-label = Version { $rev }
+time-travel-default-label = Version of { $when }
 time-travel-filter-all = All ({ $count })
 time-travel-filter-named = Yours ({ $count })
 time-travel-filter-auto = Your AI ({ $count })
@@ -1064,25 +1064,45 @@ edit-center-on-page = Center on page
 edit-effect-add = Add effect: { $name }
 edit-effect-remove = Remove effect: { $name }
 edit-captions-use = Captions: { $name }
+# What becomes of words that somebody else changed, or that could not be saved.
+words-changed-meanwhile = This text was changed while you were writing. Yours will be kept.
+words-kept-over-other = This text was changed while you were writing. Yours was kept.
+words-kept-over-other-left = The text was changed while you were writing. Yours was kept. Undo brings the other one back.
+words-take-other = Use the other text
+words-not-saved = This text could not be saved. It is still here.
+words-try-again = Try again
+words-not-saved-left = Your text could not be saved. It comes back when you select its layer again.
+words-voice-not-saved-left = Your brand’s voice could not be saved. It is still in Brand.
 versions-before-ask = Before “{ $ask }”
 versions-after-ask = “{ $ask }”
 versions-before-ai = Before a change by your AI
 versions-after-ai = A change by your AI
 versions-kept = Saved automatically
 versions-by-zonda = Zonda
-versions-just-now = Just now
-versions-minutes-ago = { $count ->
+versions-before-going-back = Before going back to { $name }
+versions-before-going-back-earlier = Before going back to an earlier version
+# When something happened. The versions and the chat both say it like this.
+time-just-now = Just now
+time-minutes-ago = { $count ->
     [one] 1 minute ago
    *[other] { $count } minutes ago
 }
-versions-hours-ago = { $count ->
-    [one] 1 hour ago
-   *[other] { $count } hours ago
-}
-versions-days-ago = { $count ->
-    [one] yesterday
-   *[other] { $count } days ago
-}
+time-today = Today, { $time }
+time-yesterday = Yesterday, { $time }
+time-date = { $month } { $day }, { $time }
+time-date-year = { $month } { $day }, { $year }, { $time }
+time-month-1 = January
+time-month-2 = February
+time-month-3 = March
+time-month-4 = April
+time-month-5 = May
+time-month-6 = June
+time-month-7 = July
+time-month-8 = August
+time-month-9 = September
+time-month-10 = October
+time-month-11 = November
+time-month-12 = December
 versions-go-back-to = Go back to { $name }
 versions-compare = Compare
 versions-compare-tooltip = See it side by side with how it is now
@@ -1124,3 +1144,6 @@ brand-voice-hint = How your brand talks. Your AI reads this.
 brand-voice-placeholder = Friendly and short.
 brand-tx-use = Use a brand color or font
 brand-tx-change = Change the brand
+brand-hex-wrong = That is not a color. Type six digits, such as #2F6FED.
+brand-hex-not-saved = This color could not be saved. Press Enter to try again.
+brand-hex-kept-over = This color was changed while you were typing. Yours was kept. Undo brings the other one back.

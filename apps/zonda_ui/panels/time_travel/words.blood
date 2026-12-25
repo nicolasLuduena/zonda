@@ -5,44 +5,53 @@ namespace zonda_ui.panels.time_travel
 @derive(Eq, Show)
 pub struct VersionWords { pub title: str, pub by: str, pub when: str }
 
+/// What a turn is called in the daemon's list of what was asked, for `version_words`.
+pub fn turn_name(thread_id: str, turn_id: str) -> str { "$thread_id/$turn_id" }
+
 /// The turn that this version was kept for, by the label that the daemon gives it: `AI turn THREAD (TURN):
-/// pre-turn` or `post-turn`. True with it: from before the turn.
+/// pre-turn` or `post-turn`. The first is a `turn_name`. True with it: from before the turn.
 pub fn turn_of(label: str) -> Option<(str, bool)> {
     let is_before = label.ends_with("): pre-turn")
+    let start = "AI turn ".len()
     if !label.starts_with("AI turn ") || !(is_before || label.ends_with("): post-turn")) { return .None }
     let end = label.len() - if is_before { "): pre-turn".len() } else { "): post-turn".len() }
     let at = end
-    while at > 0 && label.byte(at - 1) != '(' { at -= 1 }
-    if at == 0 || at == end { .None } else { .Some(("${label[at..end]}", is_before)) }
+    while at > start && label.byte(at - 1) != '(' { at -= 1 }
+    if at == end || at < start + 3 { return .None }
+    .Some((turn_name("${label[start..at - 2]}", "${label[at..end]}"), is_before))
 }
 
-/// `asked` is what was asked for in each turn that is known, by the turn's id.
-pub fn version_words(label: str, is_named: bool, created_at: str, asked: Map<str, str>, desk: zonda_ui.Desk) -> VersionWords {
-    let when = when_words(created_at, desk)
-    let by = desk.say(if is_named { "time-travel-kind-named" } else { "time-travel-kind-auto" })
-    if is_named { return VersionWords { title: label.clone(), by, when } }
+/// How the daemon names what it kept before going back to a version, up to the name of that one.
+priv const BEFORE_GOING_BACK: str = "Before going back to "
+priv const KEPT_BY_ITSELF: str = "Auto checkpoint (rev "
+
+/// `asked` is what was asked for in each turn that is known, by its `turn_name`.
+pub fn version_words(label: str, by: SnapshotBy, created_at: str, asked: Map<str, str>, desk: zonda_ui.Desk) -> VersionWords {
+    VersionWords { title: title_of(label, by, asked, desk), by: desk.say(by.key()), when: when_words(created_at, desk) }
+}
+
+priv fn title_of(label: str, by: SnapshotBy, asked: Map<str, str>, desk: zonda_ui.Desk) -> str {
+    // A person's own words stay, whatever they look like.
+    if by == .Person { return label.clone() }
     if turn_of(label) is .Some((turn, is_before)) {
-        let title = if asked.get_view(turn) is .Some(prompt) {
-            if is_before { desk.say_about("versions-before-ask", "ask", one_line(prompt)) } else { desk.say_about("versions-after-ask", "ask", one_line(prompt)) }
-        } else { desk.say(if is_before { "versions-before-ai" } else { "versions-after-ai" }) }
-        return VersionWords { title, by, when }
+        if asked.get_view(turn) is .Some(ask) { return desk.say_about(if is_before { "versions-before-ask" } else { "versions-after-ask" }, "ask", one_line(ask)) }
+        return desk.say(if is_before { "versions-before-ai" } else { "versions-after-ai" })
     }
-    if label.starts_with("Auto checkpoint (rev ") { return VersionWords { title: desk.say("versions-kept"), by: desk.say("versions-by-zonda"), when } }
-    VersionWords { title: label.clone(), by, when }
-}
-
-/// What was asked for in the turns of the open chat, for `version_words`.
-pub fn asked_in(chat: zonda_ui.panels.chat.State) -> Map<str, str> {
-    let asked: Map<str, str> = Map.new()
-    if chat.pane.active_thread() is .Some(thread) {
-        for turn in thread.turns { if !zonda.doc.is_blank(turn.prompt) { asked.insert(turn.turn_id.clone(), turn.prompt.clone()) } }
+    if label.starts_with(KEPT_BY_ITSELF) { return desk.say("versions-kept") }
+    if by == .Zonda && label.starts_with(BEFORE_GOING_BACK) {
+        let to = "${label[BEFORE_GOING_BACK.len()..]}"
+        // What nobody gave a name isn't worth one inside of another.
+        let named = if turn_of(to) is .Some((turn, _)) { asked.contains(turn) } else { to != "an earlier version" && !to.starts_with(KEPT_BY_ITSELF) }
+        if !named { return desk.say("versions-before-going-back-earlier") }
+        return desk.say_about("versions-before-going-back", "name", title_of(to, if turn_of(to) is .Some(_) { .Ai } else { .Person }, asked, desk))
     }
-    asked
+    label.clone()
 }
 
 const LONGEST_ASK: u64 = 80
 
-priv fn one_line(text: str) -> str {
+/// The beginning of what somebody wrote, on one line.
+pub fn one_line(text: str) -> str {
     let line = std.text.Builder.new()
     let n: u64 = 0
     let gap = false
@@ -56,44 +65,8 @@ priv fn one_line(text: str) -> str {
     line.finish()
 }
 
-/// How long ago, in words, and the date for what is older than a week. Without a window the clock stands
-/// still, so pictures of the window stay the same.
+/// When a version was made. Without a window the clock stands still, so pictures of the window stay the same.
 pub fn when_words(created_at: str, desk: zonda_ui.Desk) -> str {
     if desk.headless { return display_snapshot_timestamp(created_at, true) }
-    let .Some(at) = seconds_of(created_at) else { return format_snapshot_timestamp(created_at) }
-    let ago = std.num.max(desk.now_s - at, 0i64)
-    let (key, n) = if ago < 60 { return desk.say("versions-just-now") }
-        else if ago < 3600 { ("versions-minutes-ago", ago / 60) }
-        else if ago < 86_400 { ("versions-hours-ago", ago / 3600) }
-        else { ("versions-days-ago", ago / 86_400) }
-    if ago >= 7 * 86_400 { return "${created_at.trim()[..10]}" }
-    let args = zonda.i18n.Args.new()
-    args.number("count", n)
-    desk.say_with(key, args)
-}
-
-/// Seconds since 1970 of `2026-12-15T14:30:45Z` or `…-03:00`.
-pub fn seconds_of(rfc3339: str) -> Option<i64> {
-    let shown = format_snapshot_timestamp(rfc3339)
-    // `format_snapshot_timestamp` gives `2026-12-15 14:30:45 UTC`, or what it got when that is no time.
-    if shown.len() < 23 || !is_ascii_date("${shown[..10]}") || shown.byte(10) != ' ' || !is_ascii_hms("${shown[11..19]}") { return .None }
-    let (y, m, d) = (number_in(shown, 0, 4), number_in(shown, 5, 7), number_in(shown, 8, 10))
-    if m < 1 || m > 12 || d < 1 || d > 31 { return .None }
-    let offset: i64 = 0
-    if !shown.ends_with(" UTC") {
-        if shown.len() != 26 || !is_ascii_tz_offset("${shown[20..26]}") { return .None }
-        offset = number_in(shown, 21, 23) * 3600 + number_in(shown, 24, 26) * 60
-        if shown.byte(20) == '-' { offset = -offset }
-    }
-    // The year begins in March here, so the leap day is its last.
-    let year = if m <= 2 { y - 1 } else { y }
-    let month = (m + 9) % 12
-    let days = year * 365 + year / 4 - year / 100 + year / 400 + (month * 153 + 2) / 5 + d - 1 - 719_468
-    .Some(days * 86_400 + number_in(shown, 11, 13) * 3600 + number_in(shown, 14, 16) * 60 + number_in(shown, 17, 19) - offset)
-}
-
-priv fn number_in(text: str, from: u64, to: u64) -> i64 {
-    let n: i64 = 0
-    for i in from..to { n = n * 10 + (text.byte(i) - '0').to_i64() }
-    n
+    if zonda_ui.seconds_of(created_at) is .Some(at) { zonda_ui.when_words(at, desk) } else { created_at.clone() }
 }

@@ -2,7 +2,9 @@
 namespace zonda_ui.panels.inspector
 
 priv const TAG_EDIT: str = "inspector-edit"
+/// For the clipboard.
 priv const TAG_WORDS: str = "inspector-words"
+priv const TAG_KEEP_WORDS: str = "inspector-keep-words"
 priv const TAG_MATTE_SEGMENT: str = "inspector-matte-segment"
 priv const TAG_LIST_JOBS: str = "inspector-list-media-jobs"
 
@@ -22,7 +24,14 @@ pub struct State {
     /// The words of the picked text, for the box that they are written in.
     pub pen: zonda_ui.panels.copy_docs.Writing = zonda_ui.panels.copy_docs.Writing.new()
     pub pen_on: Option<LayerRef> = .None
-    pub words: Words = .Kept
+    /// The project of that text.
+    pen_dir: str = ""
+    /// For what the box was filled last: see `mind_words`.
+    pen_for: Option<PenFor> = .None
+    /// Words on their way into the project, the oldest first. One stays here until the daemon answered.
+    sent: Vec<Sent> = []
+    /// Words that could not be saved after their layer was left. They come back into the box with it.
+    kept_back: Vec<Sent> = []
     /// What was pressed while words were on their way into the project. It is made from what comes back, or
     /// it would put the old words back.
     waiting: Vec<(Picked, Change)> = []
@@ -33,9 +42,12 @@ pub struct State {
 @derive(Eq, Show)
 pub struct Pulled { pub on: Picked, pub dial: Dial, pub value: f32, pub done: bool = false }
 
-/// How the words in the box are to those in the project: the same, not kept yet, or sent.
-@derive(Copy, Eq, Show)
-pub enum Words { Kept, Written, Sent }
+/// Words for one layer of one project. `over_other`: they replaced what somebody else wrote meanwhile.
+@derive(Eq, Show)
+struct Sent { dir: str, at: LayerRef, text: str, over_other: bool = false }
+
+@derive(Eq, Show)
+struct PenFor { dir: str, revision: u64, loaded: u64, at: LayerRef }
 
 impl std.Show for State {
     fn show(s: State, mut out: str) {
@@ -54,6 +66,10 @@ pub enum Msg {
     Write { act: zonda_ui.panels.copy_docs.EditorAct, seen: f32 }
     /// Escape: the words stay as they were.
     DropWords
+    /// The words that somebody else wrote meanwhile, instead of one's own.
+    TakeOther
+    /// Save the words again.
+    TryAgain
     /// Escape: the number stays as it was.
     DropPull
     More(bool)
@@ -71,14 +87,19 @@ pub fn State.has_active_matte_segment_job(s: State) -> bool {
 /// Note: `pending_matte_dirs` is preserved across project switches so late cross-project
 /// `TAG_MATTE_SEGMENT` replies are matched and dropped in FIFO order.
 pub fn State.clear_for_project_switch(mut s: State) {
-    s.jobs.clear_for_project_switch()
-    s.matte_start_in_flight = false
-    s.jobs_list_in_flight = false
+    s.clear_jobs()
     s.preview_transform = .None
     s.pulled = .None
     s.pen_on = .None
-    s.words = .Kept
+    s.pen_for = .None
+    s.pen.start("")
     s.waiting.clear()
+}
+
+priv fn State.clear_jobs(mut s: State) {
+    s.jobs.clear_for_project_switch()
+    s.matte_start_in_flight = false
+    s.jobs_list_in_flight = false
 }
 
 /// Whether a slider is being pulled.
@@ -95,8 +116,8 @@ priv fn has_pending_matte_for_open_project(s: State, desk: zonda_ui.Desk) -> boo
 
 pub fn on(mut s: State, msg: Msg, desk: zonda_ui.Desk, mut out: zonda_ui.Out, mut _cmds: ui.Cmds<zonda_ui.Msg>) {
     match msg {
-        .Point { on, change } => if !s.is_pulling() && s.words != .Written { out.point(make(change, on, desk)) } else { out.ask(.Pointed) }
-        .Leave => if !s.is_pulling() && s.words != .Written { out.ask(.EndPreview) }
+        .Point { on, change } => if !s.is_pulling() && !(s.pen.words is .Written) { out.point(make(change, on, desk)) } else { out.ask(.Pointed) }
+        .Leave => if !s.is_pulling() && !(s.pen.words is .Written) { out.ask(.EndPreview) }
         .Keep { on, change } => keep(mut s, on, change, desk, mut out)
         .Pull { on, dial, turn } => pull(mut s, on, dial, turn, desk, mut out)
         .Write { act, seen } => {
@@ -104,10 +125,12 @@ pub fn on(mut s: State, msg: Msg, desk: zonda_ui.Desk, mut out: zonda_ui.Out, mu
             write(mut s, came, desk, mut out)
         }
         .DropWords => {
-            if s.words is .Written { s.words = .Kept; out.ask(.EndPreview) }
+            if s.pen.words is .Written { s.pen.drop_words(); out.ask(.EndPreview) }
             s.pen.focused = false
             mind_words(mut s, desk, mut out)
         }
+        .TakeOther => { s.pen.take_theirs(); out.ask(.EndPreview); keep_words(mut s, desk, mut out) }
+        .TryAgain => { out.ask(.Say("")); keep_words(mut s, desk, mut out) }
         .DropPull => { s.pulled = .None; out.ask(.EndPreview) }
         .More(yes) => s.more = yes
         .RemoveBackground { composition_id, page_id, layer_id } =>
@@ -121,6 +144,7 @@ pub fn on(mut s: State, msg: Msg, desk: zonda_ui.Desk, mut out: zonda_ui.Out, mu
 pub fn hear(mut s: State, event: zonda_ui.Event, desk: zonda_ui.Desk, mut out: zonda_ui.Out) {
     match event {
         .ProjectChanged => {
+            keep_back(mut s, desk, mut out)
             s.clear_for_project_switch()
             if desk.is_connected() && desk.mirror is .Some(_) && desk.commands_json != "" {
                 request_media_jobs(mut s, desk, mut out)
@@ -138,7 +162,8 @@ pub fn hear(mut s: State, event: zonda_ui.Event, desk: zonda_ui.Desk, mut out: z
             }
         }
         .Disconnected => {
-            s.clear_for_project_switch()
+            // The project stays on the screen, and so does what is being written.
+            s.clear_jobs()
             s.pending_matte_dirs.clear()
         }
         .EventsMissed => {
@@ -170,6 +195,7 @@ pub fn hear(mut s: State, event: zonda_ui.Event, desk: zonda_ui.Desk, mut out: z
             } else if tag == TAG_LIST_JOBS {
                 s.jobs_list_in_flight = false
             } else if tag == TAG_EDIT { arrived(mut s, desk, mut out) }
+            else if tag == TAG_KEEP_WORDS { words_answered(mut s, false, desk, mut out) }
         }
         _ => {}
     }
@@ -186,8 +212,8 @@ priv fn request_media_jobs(mut s: State, desk: zonda_ui.Desk, mut out: zonda_ui.
 
 /// Does it, now or as soon as the words that were written are in the project.
 priv fn keep(mut s: State, on: Picked, change: Change, desk: zonda_ui.Desk, mut out: zonda_ui.Out) {
-    if s.words is .Written { keep_words(mut s, desk, mut out) }
-    if s.words is .Sent && !(change is .Words(_)) { s.waiting.push((on.clone(), change.clone())); return }
+    if s.pen.words is .Written { keep_words(mut s, desk, mut out) }
+    if s.pen.words is .Sent && !(change is .Words(_)) { s.waiting.push((on.clone(), change.clone())); return }
     if make(change, on, desk) is .Some(choice) { out.ask(choice.keep()) } else { out.ask(.EndPreview) }
 }
 
@@ -217,7 +243,7 @@ priv fn write(mut s: State, came: zonda_ui.panels.copy_docs.Wrote, desk: zonda_u
         .Nothing => {}
         .Changed => {
             let .Some(at) = s.pen_on else { return }
-            s.words = .Written
+            s.pen.wrote()
             out.show(make(.Words(s.pen.text()), .Layer(at.clone()), desk))
         }
         .Finished => keep_words(mut s, desk, mut out)
@@ -226,42 +252,84 @@ priv fn write(mut s: State, came: zonda_ui.panels.copy_docs.Wrote, desk: zonda_u
 
 /// Puts the words that were written into the project, if they are other ones.
 priv fn keep_words(mut s: State, desk: zonda_ui.Desk, mut out: zonda_ui.Out) {
-    if !(s.words is .Written) { return }
-    s.words = .Kept
     let .Some(at) = s.pen_on else { return }
-    if make(.Words(s.pen.text()), .Layer(at.clone()), desk) is .Some(choice) {
-        s.words = .Sent
-        out.ask(choice.keep())
-    } else { out.ask(.EndPreview) }
+    if !(s.pen.words is .Written) { return }
+    let over_other = s.pen.theirs is .Some(_)
+    let .Some(text) = s.pen.send() else { out.ask(.EndPreview); return }
+    if desk.is_open(s.pen_dir) && make(.Words(text.clone()), .Layer(at.clone()), desk) is .Some(choice) {
+        s.sent.push(Sent { dir: s.pen_dir.clone(), at: at.clone(), text, over_other })
+        out.ask(.Edit { tag: TAG_KEEP_WORDS.clone(), transaction: choice.transaction.clone() })
+    } else {
+        // The layer is gone or locked: nothing can take the words, so they stay where they can be copied.
+        s.pen.answered(false)
+        out.ask(.EndPreview)
+    }
+}
+
+/// Before the project is left, or the window closes: what was written goes into it first.
+pub fn State.finish_writing(mut s: State, desk: zonda_ui.Desk, mut out: zonda_ui.Out) { s.pen.focused = false; keep_words(mut s, desk, mut out) }
+
+/// The daemon answered about the oldest words that were sent.
+priv fn words_answered(mut s: State, ok: bool, desk: zonda_ui.Desk, mut out: zonda_ui.Out) {
+    let .Some(one) = s.sent.try_remove(0) else { return }
+    let is_here = s.pen_on == .Some(one.at.clone()) && s.pen_dir == one.dir
+    if is_here { s.pen.answered(ok) }
+    if !is_here && !ok { hold_back(mut s, move one, desk, mut out) }
+    else if !is_here && one.over_other { out.ask(.Say(desk.say("words-kept-over-other-left"))) }
+    arrived(mut s, desk, mut out)
+}
+
+/// The project is another one, and what was written for the last one is not in it.
+priv fn keep_back(mut s: State, desk: zonda_ui.Desk, mut out: zonda_ui.Out) {
+    if !(s.pen.words is .Written) || desk.is_open(s.pen_dir) { return }
+    let .Some(at) = s.pen_on else { return }
+    hold_back(mut s, Sent { dir: s.pen_dir.clone(), at: at.clone(), text: s.pen.text() }, desk, mut out)
+}
+
+priv fn hold_back(mut s: State, move one: Sent, desk: zonda_ui.Desk, mut out: zonda_ui.Out) {
+    s.kept_back.retain(|k| !(k.dir == one.dir && k.at == one.at))
+    s.kept_back.push(move one)
+    out.ask(.Say(desk.say("words-not-saved-left")))
 }
 
 /// An edit is in the project, or was refused: what waited for it goes on.
 priv fn arrived(mut s: State, desk: zonda_ui.Desk, mut out: zonda_ui.Out) {
     if s.pulled is .Some(p) && p.done { s.pulled = .None }
-    if s.words is .Sent { s.words = .Kept }
     for (on, change) in move std.mem.replace(mut s.waiting, []) { if make(change, on, desk) is .Some(choice) { out.ask(choice.keep()) } }
     mind_words(mut s, desk, mut out)
 }
 
 /// Keeps the box's words those of the picked text, and what was written in it when another layer is picked or
-/// Edit is left. The shell calls it after everything that happens.
+/// Edit is left. The shell calls it after everything that happens, so it looks at the text only when that can
+/// be another one.
 pub fn mind_words(mut s: State, desk: zonda_ui.Desk, mut out: zonda_ui.Out) {
-    let now: Option<(LayerRef, str)> = .None
-    if desk.layout.selection.active_chat_tab == .Inspector && desk.mirror is .Some(m) && resolve_selected_static_layer(desk) is .Some(sel) && sel.layer.content is .Text { text, .. } {
+    let now: Option<PenFor> = .None
+    if desk.layout.selection.active_chat_tab == .Inspector && desk.mirror is .Some(m) && resolve_selected_static_layer(desk) is .Some(sel) && sel.layer.content is .Text { .. } {
         let at = LayerRef { composition_id: sel.composition_id, page_id: sel.page.id.clone(), layer_id: sel.layer.id.clone() }
-        let words = shown_words(m.project, at, text)
-        now = .Some((move at, move words))
+        now = .Some(PenFor { dir: m.project_dir.clone(), revision: m.revision, loaded: desk.loaded, at: move at })
     }
-    let same = now is .Some((at, _)) && s.pen_on == .Some(at.clone())
+    if now == s.pen_for { return }
+    let same = now is .Some(n) && s.pen_on == .Some(n.at.clone()) && s.pen_dir == n.dir
     if !same {
         keep_words(mut s, desk, mut out)
+        // Nothing could take them, for their layer is gone.
+        if s.pen.words is .Written && s.pen_on is .Some(old) { hold_back(mut s, Sent { dir: s.pen_dir.clone(), at: old.clone(), text: s.pen.text() }, desk, mut out) }
         s.pen_on = .None
-        s.pen.focused = false
     }
-    if now is .Some((at, words)) {
-        if !same { s.words = .Kept }
-        if s.words is .Kept { s.pen.set_text(words) }
-        s.pen_on = .Some(at)
+    s.pen_for = now.clone()
+    let .Some(n) = now else { s.pen.start(""); return }
+    let .Some(m) = desk.mirror else { return }
+    let .Some(layer) = find_static_layer(m.project, n.at) else { return }
+    let .Text { text, .. } = layer.content else { return }
+    let words = shown_words(m.project, n.at, text)
+    if same { s.pen.meet(words); return }
+    s.pen.start(words)
+    s.pen_on = .Some(n.at.clone())
+    s.pen_dir = n.dir.clone()
+    for i in 0..s.kept_back.len() {
+        if s.kept_back[i].dir != n.dir || s.kept_back[i].at != n.at { continue }
+        if s.kept_back.try_remove(i) is .Some(mine) { s.pen.set_text(mine.text); s.pen.words = .Written; s.pen.failed = true }
+        break
     }
 }
 
@@ -382,6 +450,7 @@ priv fn handle_answer(
         return
     }
     if tag == TAG_EDIT { arrived(mut s, desk, mut out); return }
+    if tag == TAG_KEEP_WORDS { words_answered(mut s, result is .Ok(_), desk, mut out); return }
     if tag == TAG_MATTE_SEGMENT {
         if s.pending_matte_dirs.try_remove(0) is .Some(req_dir) {
             if !desk.is_open(req_dir) {

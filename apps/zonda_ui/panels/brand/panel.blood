@@ -5,7 +5,10 @@
 namespace zonda_ui.panels.brand
 
 priv const TAG_EDIT: str = "brand-edit"
+/// For the clipboard.
 priv const TAG_VOICE: str = "brand-voice"
+priv const TAG_KEEP_VOICE: str = "brand-keep-voice"
+priv const TAG_HEX: str = "brand-hex"
 
 pub struct State {
     /// The color, the font or the logo whose choices are unfolded.
@@ -15,19 +18,30 @@ pub struct State {
     pub pulling: bool = false
     /// What is being typed as the open color's number.
     pub hex: Option<str> = .None
+    /// It is no color, though the person was done with it, or could not be saved.
+    pub hex_wrong: bool = false
+    pub hex_failed: bool = false
+    /// The numbers on their way into the project, by their color, the oldest first.
+    hex_sent: Vec<(str, str, bool)> = []
+    /// The color when the person began to type.
+    hex_was: Option<zonda.doc.ColorRgba> = .None
     pub pen: zonda_ui.panels.copy_docs.Writing = zonda_ui.panels.copy_docs.Writing.new()
-    /// The voice in the box is not in the project yet.
-    pub unsaved: bool = false
-    /// It is on its way there.
-    sent: bool = false
-    /// The project that the box is about.
-    pen_dir: Option<str> = .None
+    /// The project that the box is about, and its state when the box was filled last.
+    pen_dir: str = ""
+    pen_for: Option<(str, u64, u64)> = .None
+    /// Voices on their way into a project, the oldest first, and those that could not be saved after Brand was
+    /// left. They come back into the box with their project.
+    sent: Vec<SentVoice> = []
+    kept_back: Vec<SentVoice> = []
     /// The logo's file and its picture, and whether that could be read.
     logo_key: str = ""
     logo_image: ui.ImageId = ui.ImageId.none()
     logo_w: f32 = 0.0
     logo_h: f32 = 0.0
 }
+
+@derive(Eq, Show)
+struct SentVoice { dir: str, text: str, over_other: bool = false }
 
 @derive(Copy, Eq, Show)
 pub enum Part { Hue, Strength, Light }
@@ -44,6 +58,10 @@ pub enum Msg {
     Write { act: zonda_ui.panels.copy_docs.EditorAct, seen: f32 }
     /// Escape: what is being typed or pulled stays as it was.
     Drop
+    /// The voice that somebody else wrote meanwhile, instead of one's own.
+    TakeOther
+    /// Save the voice again.
+    TryAgain
     Import
     Nothing
 }
@@ -57,37 +75,41 @@ pub fn on(mut s: State, msg: Msg, desk: zonda_ui.Desk, mut out: zonda_ui.Out, mu
         .Point(what) => if !s.pulling && s.hex is .None { out.point(make(what, desk)) } else { out.ask(.Pointed) }
         .Leave => if !s.pulling && s.hex is .None { out.ask(.EndPreview) }
         .Press(what) => press(mut s, what, desk, mut out)
-        .Open(id) => { s.open = id.clone(); s.hex = .None; s.mix = .None; s.meet(desk); out.ask(.EndPreview) }
+        .Open(id) => { keep_hex(mut s, desk, mut out); s.open = id.clone(); s.hex = .None; s.hex_wrong = false; s.hex_failed = false; s.mix = .None; s.meet(desk); out.ask(.EndPreview) }
         .Pull { id, part, turn } => pull(mut s, id, part, turn, desk, mut out)
         .Hex { id, text } => {
+            if s.hex is .None { s.hex_was = color_now(id, desk) }
             s.hex = .Some(text.clone())
+            s.hex_wrong = false
+            s.hex_failed = false
             out.show(if parse_hex(text) is .Some(color) { make(.SetColor { id: id.clone(), color }, desk) } else { .None })
         }
         .HexDone(id) => {
             out.ask(.Typing(false))
-            let .Some(text) = s.hex else { return }
-            let typed = text.clone()
-            s.hex = .None
-            if parse_hex(typed) is .Some(color) && make(.SetColor { id: id.clone(), color }, desk) is .Some(choice) { s.mix = .Some(Hsv.of(color)); out.ask(choice.keep()) } else { out.ask(.EndPreview) }
+            if s.open == .Some(id.clone()) { keep_hex(mut s, desk, mut out) }
         }
         .Typing(yes) => out.ask(.Typing(yes))
         .Write { act, seen } => {
             match s.pen.act(act, seen, TAG_VOICE, mut out) {
                 .Nothing => {}
-                .Changed => s.unsaved = true
+                .Changed => s.pen.wrote()
                 .Finished => keep_voice(mut s, desk, mut out)
             }
         }
         .Drop => {
             s.pulling = false
             s.hex = .None
+            s.hex_wrong = false
+            s.hex_failed = false
             s.mix = .None
-            s.unsaved = false
+            if s.pen.words is .Written { s.pen.drop_words() }
             s.pen.focused = false
             s.meet(desk)
             mind(mut s, desk, mut out)
             out.ask(.EndPreview)
         }
+        .TakeOther => { s.pen.take_theirs(); keep_voice(mut s, desk, mut out) }
+        .TryAgain => { out.ask(.Say("")); keep_voice(mut s, desk, mut out) }
         .Import => out.ask(.ShowSection(.Media))
         .Nothing => {}
     }
@@ -148,33 +170,105 @@ pub fn hear(mut s: State, event: zonda_ui.Event, desk: zonda_ui.Desk, mut out: z
             s.open = .None
             s.mix = .None
             s.hex = .None
+            s.hex_wrong = false
+            s.hex_failed = false
             s.pulling = false
-            s.unsaved = false
-            s.sent = false
-            s.pen_dir = .None
         }
-        .Synced { .. } => { s.sent = false; s.meet(desk) }
-        .Answer { tag, .. } | .Refused { tag, .. } => if tag == TAG_EDIT { s.sent = false; s.meet(desk) }
-        .Clipboard { tag, text } => if tag == TAG_VOICE && s.pen.paste(text) is .Changed { s.unsaved = true }
+        .Synced { .. } => s.meet(desk)
+        .Answer { tag, result } => answered(mut s, tag, result is .Ok(_), desk, mut out)
+        .Refused { tag, .. } => answered(mut s, tag, false, desk, mut out)
+        .Clipboard { tag, text } => if tag == TAG_VOICE && s.pen.paste(text) is .Changed { s.pen.wrote() }
         _ => {}
     }
     mind(mut s, desk, mut out)
 }
 
-priv fn keep_voice(mut s: State, desk: zonda_ui.Desk, mut out: zonda_ui.Out) {
-    if !s.unsaved { return }
-    s.unsaved = false
-    if s.pen_dir != desk.project_dir() { return }
-    if make(.SetVoice(s.pen.text()), desk) is .Some(choice) { s.sent = true; out.ask(choice.keep()) }
+priv fn answered(mut s: State, tag: str, ok: bool, desk: zonda_ui.Desk, mut out: zonda_ui.Out) {
+    if tag == TAG_KEEP_VOICE {
+        let .Some(one) = s.sent.try_remove(0) else { return }
+        let is_here = is_here(desk) && s.pen_dir == one.dir
+        if s.pen_dir == one.dir { s.pen.answered(ok) }
+        if is_here { return }
+        if !ok && s.pen_dir != one.dir { hold_back(mut s, move one, desk, mut out) }
+        else if !ok { out.ask(.Say(desk.say("words-voice-not-saved-left"))) }
+        else if one.over_other { out.ask(.Say(desk.say("words-kept-over-other-left"))) }
+        return
+    }
+    if tag == TAG_HEX && s.hex_sent.try_remove(0) is .Some((id, text, over_other)) {
+        if ok && over_other { out.ask(.Say(desk.say("brand-hex-kept-over"))) }
+        // The number stays, for the person to try again.
+        if !ok && s.open == .Some(id) && s.hex is .None { s.hex = .Some(text); s.hex_failed = true }
+    }
+    if tag == TAG_HEX || tag == TAG_EDIT { s.meet(desk) }
 }
 
-/// Keeps the box's words those of the project, and what was written in it when the tab is left. The shell
-/// calls it after everything that happens.
+/// Keeps the number that was typed for the open color, when it is one.
+priv fn keep_hex(mut s: State, desk: zonda_ui.Desk, mut out: zonda_ui.Out) {
+    let .Some(typed) = s.hex.clone() else { return }
+    let .Some(id) = s.open.clone() else { s.hex = .None; return }
+    let .Some(color) = parse_hex(typed) else { s.hex_wrong = true; out.ask(.EndPreview); return }
+    s.hex = .None
+    s.hex_wrong = false
+    s.hex_failed = false
+    let .Some(choice) = make(.SetColor { id: id.clone(), color }, desk) else { out.ask(.EndPreview); return }
+    s.mix = .Some(Hsv.of(color))
+    let now = color_now(id, desk)
+    s.hex_sent.push((id, typed, now is .Some(_) && now != s.hex_was))
+    out.ask(.Edit { tag: TAG_HEX.clone(), transaction: choice.transaction.clone() })
+}
+
+priv fn color_now(id: str, desk: zonda_ui.Desk) -> Option<zonda.doc.ColorRgba> {
+    if desk.mirror is .Some(m) && m.project.variables.get_view(id) is .Some(v) && v.value is .Color(c) { .Some(c) } else { .None }
+}
+
+priv fn keep_voice(mut s: State, desk: zonda_ui.Desk, mut out: zonda_ui.Out) {
+    if !(s.pen.words is .Written) { return }
+    let over_other = s.pen.theirs is .Some(_)
+    let .Some(text) = s.pen.send() else { return }
+    if !desk.is_open(s.pen_dir) { s.pen.answered(false); return }
+    // Nothing but spaces where there is nothing: that is what the project has.
+    let .Some(choice) = make(.SetVoice(text.clone()), desk) else { s.pen.answered(true); s.pen_for = .None; return }
+    s.sent.push(SentVoice { dir: s.pen_dir.clone(), text, over_other })
+    out.ask(.Edit { tag: TAG_KEEP_VOICE.clone(), transaction: choice.transaction.clone() })
+}
+
+priv fn hold_back(mut s: State, move one: SentVoice, desk: zonda_ui.Desk, mut out: zonda_ui.Out) {
+    s.kept_back.retain(|k| k.dir != one.dir)
+    s.kept_back.push(move one)
+    out.ask(.Say(desk.say("words-voice-not-saved-left")))
+}
+
+/// Before the project is left, or the window closes: what was typed goes into it first.
+pub fn State.finish_writing(mut s: State, desk: zonda_ui.Desk, mut out: zonda_ui.Out) {
+    s.pen.focused = false
+    keep_hex(mut s, desk, mut out)
+    keep_voice(mut s, desk, mut out)
+}
+
+/// Whether Brand is on the screen.
+priv fn is_here(desk: zonda_ui.Desk) -> bool { desk.layout.is_left_open() && desk.layout.selection.left_tab == .Brand }
+
+/// Keeps the box's words those of the project, and what was typed when Brand is left, in whatever way. The
+/// shell calls it after everything that happens.
 pub fn mind(mut s: State, desk: zonda_ui.Desk, mut out: zonda_ui.Out) {
     let .Some(m) = desk.mirror else { return }
-    if desk.layout.selection.left_tab != .Brand { keep_voice(mut s, desk, mut out); s.pen.focused = false; return }
-    s.pen_dir = .Some(m.project_dir.clone())
-    if !s.unsaved && !s.sent { s.pen.set_text(voice_of(m.project)) }
+    if !is_here(desk) && (s.pen.focused || s.hex is .Some(_) || s.pen.words is .Written && !s.pen.failed) {
+        s.finish_writing(desk, mut out)
+        s.hex = .None
+        s.hex_wrong = false
+    }
+    let now: Option<(str, u64, u64)> = .Some((m.project_dir.clone(), m.revision, desk.loaded))
+    if now == s.pen_for { return }
+    s.pen_for = now
+    if s.pen_dir == m.project_dir { s.pen.meet(voice_of(m.project)); return }
+    if s.pen.words is .Written { hold_back(mut s, SentVoice { dir: s.pen_dir.clone(), text: s.pen.text() }, desk, mut out) }
+    s.pen_dir = m.project_dir.clone()
+    s.pen.start(voice_of(m.project))
+    for i in 0..s.kept_back.len() {
+        if s.kept_back[i].dir != m.project_dir { continue }
+        if s.kept_back.try_remove(i) is .Some(mine) { s.pen.set_text(mine.text); s.pen.words = .Written; s.pen.failed = true }
+        break
+    }
 }
 
 const LOGO_SIDE: u64 = 256

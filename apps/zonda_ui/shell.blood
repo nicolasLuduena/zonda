@@ -51,7 +51,7 @@ priv struct Awaited { id: u64, from: PanelId, tag: str, edits: bool, is_copy_doc
 
 /// The panels with text fields in the left pane, and in the right one.
 priv const LEFT_FIELDS: [PanelId; 4] = [.Projects, .Layers, .Media, .Brand]
-priv const RIGHT_FIELDS: [PanelId; 3] = [.Chat, .CopyDocs, .Transcript]
+priv const RIGHT_FIELDS: [PanelId; 4] = [.Chat, .CopyDocs, .Transcript, .Inspector]
 
 /// An ask that needs the world outside, waiting for the next `pump`.
 priv struct Errand { from: PanelId, ask: Ask }
@@ -149,10 +149,8 @@ impl ui.App<Msg> for Shell {
         s.follow_pick(pick)
         s.tell_bar_of_pick(pick)
         let is_palette = s.desk.overlay == .Some(.Palette)
-        if s.desk.overlay == .Some(.TimeTravel) { s.panels.time_travel.asked = zonda_ui.panels.time_travel.asked_in(s.panels.chat) }
         if !was_palette && is_palette {
             s.panels.palette.set_extra_items("messages", zonda_ui.panels.palette.message_items(s.panels.chat, s.desk))
-            s.panels.palette.asked = zonda_ui.panels.time_travel.asked_in(s.panels.chat)
             if s.panels.presets.catalog is .Some(known) { s.panels.palette.sizes = known.platform_presets.clone() }
             s.out.speak_for(.Palette)
             zonda_ui.panels.palette.on_open(mut s.panels.palette, s.desk, mut s.out, mut cmds)
@@ -448,7 +446,20 @@ fn Shell.settle(mut s: Shell) {
     s.desk.selected_timeline_clip = s.panels.timeline.selected_clip.clone()
     s.desk.playhead = s.panels.player.position()
     s.panels.timeline.video_gen_trigger_enabled = s.can_make_videos()
+    s.tell_bar_of_versions()
     s.keep_preview()
+}
+
+/// What the versions came from, and whether the AI is at work, for whoever says or offers it.
+priv fn Shell.tell_bar_of_versions(mut s: Shell) {
+    let works = s.panels.chat.is_turn_running() || s.panels.time_travel.is_ai_working()
+    let anew = std.mem.replace(mut s.panels.time_travel.asked_anew, false)
+    if works == s.desk.ai_works && !anew { return }
+    s.desk.ai_works = works
+    if anew { s.panels.palette.asked = s.panels.time_travel.asked.clone() }
+    if s.desk.overlay != .Some(.Palette) { return }
+    s.out.speak_for(.Palette)
+    s.panels.palette.refresh(s.desk, mut s.out)
 }
 
 /// What was written in a box is kept when its layer or its tab is left, whoever left it.
@@ -457,6 +468,25 @@ priv fn Shell.mind_writing(mut s: Shell) {
     zonda_ui.panels.inspector.mind_words(mut s.panels.inspector, s.desk, mut s.out)
     s.out.speak_for(.Brand)
     zonda_ui.panels.brand.mind(mut s.panels.brand, s.desk, mut s.out)
+}
+
+/// The box lost the keyboard, or is about to go: what was written is kept now.
+fn Shell.finish_writing(mut s: Shell) {
+    s.out.speak_for(.Inspector)
+    s.panels.inspector.finish_writing(s.desk, mut s.out)
+    s.out.speak_for(.Brand)
+    s.panels.brand.finish_writing(s.desk, mut s.out)
+}
+
+/// The window closes: what was written still goes to the daemon.
+fn Shell.send_last_words(mut s: Shell, orders: std.sync.Channel<Request>) {
+    s.finish_writing()
+    s.settle()
+    let open = s.desk.project_dir()
+    if open is .None { return }
+    for errand in move std.mem.replace(mut s.errands, []) {
+        if errand.ask is .Edit { tag, transaction } { s.order(orders, errand.from, tag, open, true, .Edit { transaction: transaction.clone() }) }
+    }
 }
 
 /// As `ShellState::has_configured_video_gen_trigger`: a plugin of the user's own, a key for the built-in
@@ -473,9 +503,9 @@ fn Shell.do_ask(mut s: Shell, from: PanelId, move ask: Ask) {
         .Show(one) => s.show(one)
         .CoverCanvas(one) => if one == .Mask { s.enter_inpaint_mask_overlay() } else { s.cover(.Some(one)) }
         .UncoverCanvas(one) => s.uncover(one)
-        .CompareTurn { thread_id, turn_id, link } => {
+        .CompareTurn { thread_id, turn_id, link, says } => {
             s.cover(.Some(.Compare))
-            s.tell(.Some(.Compare), .CompareTurn { thread_id: thread_id.clone(), turn_id: turn_id.clone(), link: link.clone() })
+            s.tell(.Some(.Compare), .CompareTurn { thread_id: thread_id.clone(), turn_id: turn_id.clone(), link: link.clone(), says: says.clone() })
         }
         .Preview { label, change } => s.start_preview(from, label, change)
         .EndPreview => s.leave_preview()
@@ -537,6 +567,11 @@ fn Shell.do_ask(mut s: Shell, from: PanelId, move ask: Ask) {
                         }
                     }
                 }
+            }
+            // What was written goes into the project that it was written for.
+            if ask is .OpenProject { .. } | .NewProject { .. } {
+                s.finish_writing()
+                for (whose, one) in move s.out.take() { s.do_ask(whose, move one) }
             }
             s.push_errand(from, move ask)
         }
@@ -614,7 +649,10 @@ priv fn Shell.pump_begin(mut s: Shell, news: std.sync.Channel<News>) -> bool nee
     let now = std.sys.Clock.now()
     if s.dev.enabled { s.dev.observe_clock(now) }
     s.panels.copy_docs.tick_clock(now)
-    if !s.desk.headless { s.desk.now_s = std.sys.Clock.wall().ns / 1_000_000_000 }
+    if !s.desk.headless {
+        s.desk.now_s = std.sys.Clock.wall().ns / 1_000_000_000
+        if s.desk.zone.steps.is_empty() { s.desk.zone = Zone.here(s.desk.now_s) }
+    }
     let changed = s.panels.copy_docs.load_journal_if_needed(s.desk)
     // Every notice that is there now has been on screen.
     if s.desk.notice is .Some(n) && !n.seen { s.desk.notice = .Some(Notice { text: n.text.clone(), refused_for: n.refused_for.clone(), keeps_draft: n.keeps_draft, seen: true }) }
@@ -888,6 +926,7 @@ priv fn Shell.done(mut s: Shell, id: u64, move outcome: Outcome) {
 /// The reasons that the daemon gives, and the message for each. Others are shown as they come.
 priv fn in_words(d: Desk, reason: str) -> str {
     let bare = reason.trim()
+    if bare.contains("prompt turn is already in progress") { return d.say("time-travel-err-agent-running") }
     for prefix in ["mirror diff application error:", "mirror diff apply failed:"] {
         if bare.starts_with(prefix) { bare = bare[prefix.len()..].trim(); break }
     }
