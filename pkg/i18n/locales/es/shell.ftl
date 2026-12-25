@@ -313,7 +313,7 @@ export-cancel-button = Cancelar
 export-reveal-button = Mostrar en la carpeta
 export-reveal-ready = Tu archivo es { $path } en la carpeta del proyecto
 export-reveal-failed = No se pudo abrir la carpeta: { $reason }
-export-action-failed = La exportación no funcionó: { $reason }
+export-action-failed = La exportación no funcionó. { $reason }
 
 # Selección, arrastre y escala interactiva de capas en el lienzo (U4b)
 canvas-selection-bounds-label = Límites de la capa seleccionada
@@ -640,22 +640,13 @@ transcript-empty-static-title = Las imágenes fijas no tienen palabras
 transcript-empty-static-body = Abre un vídeo para ver lo que se dice en él.
 transcript-empty-none-title = Aún no hay palabras
 transcript-empty-none-body = Pide a la IA que transcriba este vídeo. Después podrás cortarlo por sus palabras.
-transcript-selection-hint = Pulsa una palabra para ir allí. Para cortar varias, pulsa la primera, luego Hasta… y luego la última.
+transcript-selection-hint = Pulsa una palabra para ir ahí y elegirla
 transcript-selection-summary = { $count ->
-    [one] Corta 1 palabra, { $time } del vídeo: «{ $words }»
-   *[other] Corta { $count } palabras, { $time } del vídeo: «{ $words }»
+    [one] 1 palabra, { $time }: «{ $words }»
+   *[other] { $count } palabras, { $time }: «{ $words }»
 }
-transcript-extend-span-btn = Hasta…
-transcript-extend-span-armed = Pulsa la última
-transcript-extend-span-tooltip = Después pulsa otra palabra para elegir todo hasta ella.
-transcript-mode-delete = Cortarlas
-transcript-mode-keep = Dejar solo esas
 transcript-btn-cut = Cortar estas palabras
 transcript-btn-cut-pending = Cortando…
-transcript-btn-cut-tooltip = Apunta aquí para ver lo que queda. Se puede deshacer.
-transcript-btn-clear = No elegir nada
-transcript-btn-undo = Deshacer
-transcript-btn-undo-tooltip = Deshacer el último cambio
 transcript-word-seek-tooltip = Ir a { $time }
 transcript-truncated-notice = Mostrando las primeras { $shown } de { $total } palabras
 transcript-cut-tx-label = Cortar { $count ->
@@ -1057,7 +1048,9 @@ r5-player-unmute = Activar el sonido
 r5-player-unmute-tip = Activar el sonido (M)
 r5-player-volume = Volumen
 r5-player-volume-tip = Volumen: { $percent } %
+r5-player-volume-wheel = Volumen: { $percent } %. Gira la rueda para cambiarlo
 r5-player-now = Dónde estás
+r5-player-now-of = Dónde estás. El vídeo entero dura { $whole }
 r5-player-whole = Duración total
 r5-pane = Reproductor y línea de tiempo
 r5-timeline-hint = Pulsa un clip para dividirlo, recortarlo o moverlo
@@ -1088,6 +1081,7 @@ r5-clip-sound-note = Aquí aún no se puede cortar el sonido
 r5-clip-tip = { $name }. Empieza en { $start }, dura { $duration }. Arrástralo para moverlo, o sus extremos para recortarlo.
 r5-drag-start = Empieza en { $at }, dura { $long }
 r5-drag-end = Termina en { $at }, dura { $long }
+r5-drag-end-short = Termina en { $at }
 r5-drag-move = Empieza en { $at }
 r5-crowd-captions = { $count ->
     [one] 1 subtítulo
@@ -1098,8 +1092,11 @@ r5-crowd-clips = { $count ->
    *[other] { $count } clips
 }
 r5-crowd-tip = Pulsa para acercarte
-r5-transcript-will-keep = Deja «{ $words }» y corta los otros { $time } del vídeo
-r5-transcript-cut-rest = Cortar el resto
+r5-transcript-pick-hint = Mayús+clic elige hasta ahí. Esc las suelta
+r5-transcript-keep = Dejar solo estas
+r5-transcript-cut-tip = Quita { $time } del vídeo. Puedes deshacerlo.
+r5-transcript-keep-tip = Quita los otros { $time } del vídeo. Puedes deshacerlo.
+r5-seconds = { $whole },{ $tenth } s
 r5-find-tip = Buscar una palabra (Ctrl+F)
 r5-find-none = No está
 r5-find-count = { $current } de { $total }
@@ -1124,3 +1121,16 @@ r5-export-start-pictures = { $count ->
     [one] Exportar la imagen
    *[other] Exportar { $count } imágenes
 }
+r5-export-under-way = Ya se está haciendo, mira abajo
+r5-export-beside = Se crea un archivo nuevo. Los que ya tienes se quedan como están.
+r5-export-copy-why = Copiar los detalles
+r5-export-why-busy = Ya se están exportando muchas cosas. Espera a que termine alguna.
+r5-export-why-full = No queda espacio en el disco. Libera un poco y prueba otra vez.
+r5-export-why-closed = No se puede guardar en la carpeta del proyecto. Mira que no esté bloqueada.
+r5-export-why-missing = Falta un archivo que se usa aquí. Devuélvelo a su sitio o elige otro.
+r5-export-why-unreadable = No se puede leer una imagen, un vídeo o un sonido que se usa aquí. Elige otro.
+r5-export-why-graphics = La tarjeta gráfica no ha podido. Cierra otros programas y prueba otra vez.
+r5-export-why-other = Prueba otra vez. Si sigue pasando, copia los detalles y pide ayuda.
+r5-export-why-gone = el archivo ya no está ahí.
+r5-export-why-folder = no se ha encontrado un programa que muestre carpetas.
+r5-export-why-elsewhere = el archivo no está en la carpeta del proyecto.

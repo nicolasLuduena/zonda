@@ -117,7 +117,6 @@ priv fn view_header_card(
         tr_view.total_word_count,
         tr_view.selection,
         s.panel.last_seek_tick(),
-        tr_view.cut_mode,
     )
     let playhead_label = desk.say("transcript-playhead-label")
     let playhead_tc = zonda_ui.panels.player.format_clock(desk.playhead, tr_view.timeline_duration)
@@ -338,248 +337,91 @@ priv fn view_transcript_selector(
     }
 }
 
-/// Direction C button matching `transcript_view.rs`'s Regular-sized buttons (24pt high, 12pt px,
-/// flat & borderless even when disabled, preserving `.Role`, `.Label`, `.Help`, and pressed state).
-priv fn transcript_btn(
-    mut v: ui.View<Msg>,
-    key: str,
-    label: str,
-    kind: kit.ButtonKind,
-    fg_override: Option<ui.Color>,
-    disabled: bool,
-    pressed: bool,
-    tooltip: str,
-    t: kit.Theme,
-    move msg: Msg,
-) {
-    let font_face = match kind {
-        .Quiet => ui.FACE_REGULAR
-        _ => ui.FACE_SEMIBOLD
-    }
-    let font = kit.sans(13.0, font_face)
-    let pad = ui.Insets.xy(12.0, 2.0)
-    let least = std.f32.ceil(v.measure_text(label, font)) + pad.left + pad.right
+/// How many of the picked words are told, and how many letters at most: the list shows them all.
+priv const MOST_WORDS_TOLD: u64 = 8
 
-    if disabled {
-        let _ = move msg
-        let dis_bg = match kind {
-            .Quiet => ui.Color.clear()
-            _ => t.bg_surface_raised
-        }
-        let st = v.style(ui.Style { bg: .Some(dis_bg), radius: kit.RADIUS_CONTROL, pad })
-        v.row(key, ui.Box { w: .Hug, h: .Fixed { pt: 24.0 }, min_w: least, align: .Center, justify: .Center, style: st }) { mut v =>
-            probe.name(mut v, key)
-            probe.note(mut v, .Role, "button")
-            probe.note(mut v, .Label, label)
-            if tooltip != "" {
-                probe.note(mut v, .Help, tooltip)
-                probe.note(mut v, .Description, tooltip)
-            }
-            v.describe(ui.DISABLED, "")
-            let words = v.style(ui.Style { font, color: .Some(t.text_disabled) })
-            zonda_ui.unbroken(mut v, "label", label, font, words)
-        }
-        return
-    }
-
-    let (bg, hover, default_fg) = match kind {
-        .Primary => (t.accent, t.accent_hover, t.accent_ink)
-        .Secondary => (t.bg_surface_raised, t.bg_surface_hover, t.text_primary)
-        .Quiet => (ui.Color.clear(), t.bg_surface_hover, t.text_secondary)
-        .Danger => (t.bg_surface_raised, t.bg_surface_hover, t.status_error)
-        .Selected => (t.bg_surface_raised, t.bg_surface_hover, t.accent)
-    }
-    let fg = match fg_override {
-        .Some(c) => c
-        .None => default_fg
-    }
-    let look = zonda_ui.pressable(bg, hover, t, pad)
-    if kind is .Primary { look.pressed_border = .Some(t.text_primary) }
-    let _ = pressed
-    zonda_ui.flat_button(
-        mut v,
-        key,
-        label,
-        ui.Box { w: .Hug, h: .Fixed { pt: 24.0 } },
-        look,
-        font,
-        fg,
-        move msg,
-        0u8,
-    )
-    if tooltip != "" {
-        probe.note(mut v, .Help, tooltip)
-        probe.note(mut v, .Description, tooltip)
-    }
+/// `3.2 s`, or `1:05` from a minute on.
+priv fn length_words(ticks: i64, desk: zonda_ui.Desk) -> str {
+    let tenths = (std.num.max(ticks, 0) + zonda.time.TICKS_PER_SECOND / 20) / (zonda.time.TICKS_PER_SECOND / 10)
+    if tenths >= 600 { return zonda_ui.panels.player.format_length(zonda.time.Ticks.new(ticks)) }
+    let args = zonda.i18n.Args.new()
+    args.number("whole", tenths / 10)
+    args.number("tenth", tenths % 10)
+    desk.say_with("r5-seconds", args)
 }
 
-/// What a cut would do to the picked words: what goes, and how much of the film.
-fn cut_words(tr_view: ActiveTranscriptView, sel: WordSpanSelection, desk: zonda_ui.Desk) -> str {
+/// Which words are picked, how many, and how much of the film they take.
+fn picked_words(tr_view: ActiveTranscriptView, sel: WordSpanSelection, desk: zonda_ui.Desk) -> str {
     let some: Vec<str> = []
     for w in tr_view.words {
         if !sel.contains(w.index) { continue }
         if some.len() == MOST_WORDS_TOLD { some.push("…"); break }
         some.push(w.text.clone())
     }
-    let picked: i64 = if tr_view.selected_timeline_range is .Some((from, to)) { to.value - from.value } else { 0 }
-    let gone = if tr_view.cut_mode == .KeepSpans { tr_view.timeline_duration.value - picked } else { picked }
     let args = zonda.i18n.Args.new()
     args.number("count", sel.word_count().to_i64())
     args.text("words", std.text.join(some, " "))
-    args.text("time", length_words(gone))
-    desk.say_with(if tr_view.cut_mode == .KeepSpans { "r5-transcript-will-keep" } else { "transcript-selection-summary" }, args)
+    args.text("time", length_words(picked_ticks(tr_view), desk))
+    desk.say_with("transcript-selection-summary", args)
 }
 
-priv const MOST_WORDS_TOLD: u64 = 8
+priv fn picked_ticks(tr_view: ActiveTranscriptView) -> i64 { if tr_view.selected_timeline_range is .Some((from, to)) { to.value - from.value } else { 0 } }
 
-/// `3.2 s`, or `1:05` from a minute on.
-priv fn length_words(ticks: i64) -> str {
-    let tenths = (std.num.max(ticks, 0) + zonda.time.TICKS_PER_SECOND / 20) / (zonda.time.TICKS_PER_SECOND / 10)
-    if tenths < 600 { return "${tenths / 10}.${tenths % 10} s" }
-    let secs = tenths / 10
-    "${secs / 60}:${if secs % 60 < 10 { "0" } else { "" }}${secs % 60}"
-}
-
-priv fn view_action_toolbar(
-    mut v: ui.View<Msg>,
-    s: State,
-    tr_view: ActiveTranscriptView,
-    desk: zonda_ui.Desk,
-    t: kit.Theme,
-) {
-    let summary_text = if tr_view.selection is .Some(sel) { cut_words(tr_view, sel, desk) } else { desk.say("transcript-selection-hint") }
-
-    let delete_active = tr_view.cut_mode == .DeleteSpans
-    let keep_active = tr_view.cut_mode == .KeepSpans
-    let extend_armed = s.panel.span_extend_armed()
-    let has_selection = tr_view.selection is .Some(_)
-    let cut_pending = s.panel.is_cut_pending()
+/// What is picked, and the two things to do with it. It is as high without a pick as with one, so that
+/// picking a word doesn't move the next one from under the pointer.
+priv fn view_action_toolbar(mut v: ui.View<Msg>, s: State, tr_view: ActiveTranscriptView, desk: zonda_ui.Desk, t: kit.Theme) {
+    let room = zonda_ui.panels.inspector.inspector_inner_width(mut v, desk)
     let is_connected = desk.is_connected() && desk.mirror is .Some(_)
-    let can_cut = tr_view.can_dispatch_cut && is_connected
-
-    let delete_label = desk.say("transcript-mode-delete")
-    let keep_label = desk.say("transcript-mode-keep")
-    let extend_label = if extend_armed {
-        desk.say("transcript-extend-span-armed")
-    } else {
-        desk.say("transcript-extend-span-btn")
-    }
-    let extend_tooltip = desk.say("transcript-extend-span-tooltip")
-
-    let cut_label = if cut_pending {
-        desk.say("transcript-btn-cut-pending")
-    } else {
-        desk.say(if delete_active { "transcript-btn-cut" } else { "r5-transcript-cut-rest" })
-    }
-    let cut_tooltip = desk.say("transcript-btn-cut-tooltip")
-    let clear_label = desk.say("transcript-btn-clear")
-    let undo_label = desk.say("transcript-btn-undo")
-    let undo_tooltip = desk.say("transcript-btn-undo-tooltip")
-
+    let picked = picked_ticks(tr_view)
     v.col("transcript-toolbar", ui.Box { w: .Fill, h: .Hug, gap: 8.0 }) { mut v =>
         probe.name(mut v, "transcript-toolbar")
-
-        let sum_st = v.style(ui.Style {
-            font: kit.sans(12.0, ui.FACE_REGULAR)
-            color: .Some(if has_selection { t.text_primary } else { t.text_muted })
-        })
-        v.text_box("transcript-selection-summary", summary_text, .Fill, .Hug, sum_st)
-        probe.name(mut v, "transcript-selection-summary")
-
-        // First which words, then what to do with them.
-        v.row("transcript-pick-row", ui.Box { w: .Fill, h: .Hug, gap: 4.0, align: .Center }) { mut v =>
-            transcript_btn(
-                mut v,
-                "transcript-btn-extend-span",
-                extend_label,
-                if extend_armed { .Secondary } else { .Quiet },
-                if extend_armed { .Some(t.accent) } else if has_selection { .Some(t.text_secondary) } else { .Some(t.text_muted) },
-                !has_selection,
-                extend_armed,
-                extend_tooltip,
-                t,
-                .ToggleSpanExtend,
-            )
-            transcript_btn(
-                mut v,
-                "transcript-btn-clear-selection",
-                clear_label,
-                .Quiet,
-                .None,
-                !has_selection,
-                false,
-                "",
-                t,
-                .ClearSelection,
-            )
+        v.col("told", ui.Box { w: .Fill, h: .Hug, gap: 2.0 }) { mut v =>
+            let font = kit.sans(12.0, ui.FACE_REGULAR)
+            let (words, ink) = if tr_view.selection is .Some(sel) { (picked_words(tr_view, sel, desk), t.text_primary) } else { (desk.say("transcript-selection-hint"), t.text_muted) }
+            zonda_ui.line(mut v, "transcript-selection-summary", words, font, ink, room)
+            probe.name(mut v, "transcript-selection-summary")
+            zonda_ui.line(mut v, "transcript-pick-hint", desk.say("r5-transcript-pick-hint"), font, t.text_muted, room)
+            probe.name(mut v, "transcript-pick-hint")
         }
-
-        v.row("transcript-mode-row", ui.Box { w: .Fill, h: .Hug, gap: 8.0, align: .Center }) { mut v =>
-            probe.name(mut v, "transcript-mode-row")
-
-            v.row("transcript-mode-segment", ui.Box { w: .Hug, h: .Hug, gap: 4.0, align: .Center }) { mut v =>
-                probe.name(mut v, "transcript-mode-segment")
-
-                transcript_btn(
-                    mut v,
-                    "transcript-mode-delete",
-                    delete_label,
-                    if delete_active { .Secondary } else { .Quiet },
-                    if delete_active { .Some(t.accent) } else { .None },
-                    false,
-                    delete_active,
-                    "",
-                    t,
-                    .SetCutMode(.DeleteSpans),
-                )
-                transcript_btn(
-                    mut v,
-                    "transcript-mode-keep",
-                    keep_label,
-                    if keep_active { .Secondary } else { .Quiet },
-                    if keep_active { .Some(t.accent) } else { .None },
-                    false,
-                    keep_active,
-                    "",
-                    t,
-                    .SetCutMode(.KeepSpans),
-                )
-            }
-        }
-
-        v.row("transcript-actions-row", ui.Box { w: .Fill, h: .Hug, gap: 4.0, align: .Center }) { mut v =>
+        let cut = desk.say(if s.panel.is_cut_pending() { "transcript-btn-cut-pending" } else { "transcript-btn-cut" })
+        let keep = desk.say("r5-transcript-keep")
+        let font = kit.sans(13.0, ui.FACE_SEMIBOLD)
+        let need = v.measure_text(cut, font) + v.measure_text(keep, font) + 4.0 * ACTION_PAD_X + 8.0
+        // One below the other where the words need it.
+        let tall = need > room
+        v.row("transcript-actions-row", ui.Box { w: .Fill, h: .Hug, gap: 8.0 }) { mut v =>
             probe.name(mut v, "transcript-actions-row")
-
-            transcript_btn(
-                mut v,
-                "transcript-btn-cut",
-                cut_label,
-                if can_cut { .Primary } else { .Quiet },
-                .None,
-                !can_cut,
-                false,
-                cut_tooltip,
-                t,
-                .DispatchCut,
-            )
-            // Pointing at it shows on the canvas and the timeline what it leaves.
-            if can_cut {
-                v.on_input { move ev => match ev.kind { .Move if !s.pointing => .Send(Msg.PointAtCut(true)), .Leave if s.pointing => .Send(Msg.PointAtCut(false)), _ => .Pass } }
+            v.col("actions", ui.Box { w: .Fill, h: .Hug, gap: 6.0 }) { mut v =>
+                cut_button(mut v, "transcript-btn-cut", cut, .DeleteSpans, tr_view.can_cut && is_connected, desk.say_about("r5-transcript-cut-tip", "time", length_words(picked, desk)), s, t)
+                if tall { cut_button(mut v, "transcript-btn-keep", keep, .KeepSpans, tr_view.can_keep && is_connected, keep_tip(tr_view, picked, desk), s, t) }
             }
-            transcript_btn(
-                mut v,
-                "transcript-btn-undo",
-                undo_label,
-                .Quiet,
-                .None,
-                !is_connected,
-                false,
-                undo_tooltip,
-                t,
-                .DispatchUndo,
-            )
+            if !tall { cut_button(mut v, "transcript-btn-keep", keep, .KeepSpans, tr_view.can_keep && is_connected, keep_tip(tr_view, picked, desk), s, t) }
         }
     }
+}
+
+priv fn keep_tip(tr_view: ActiveTranscriptView, picked: i64, desk: zonda_ui.Desk) -> str { desk.say_about("r5-transcript-keep-tip", "time", length_words(tr_view.timeline_duration.value - picked, desk)) }
+
+priv const ACTION_PAD_X: f32 = 12.0
+
+/// One of the two cuts. Pointing at it shows on the canvas and the timeline what it leaves.
+priv fn cut_button(mut v: ui.View<Msg>, key: str, label: str, mode: zonda.proto.TranscriptCutMode, enabled: bool, tip: str, s: State, t: kit.Theme) {
+    let font = kit.sans(13.0, ui.FACE_SEMIBOLD)
+    let is_main = mode == .DeleteSpans
+    let (bg, hover, ink) = if !enabled { (t.bg_surface_raised, t.bg_surface_raised, t.text_disabled) } else if is_main { (t.accent, t.accent_hover, t.accent_ink) } else { (t.bg_surface_raised, t.bg_surface_hover, t.text_primary) }
+    let look = zonda_ui.pressable(bg, hover, t, ui.Insets.xy(ACTION_PAD_X - 2.0, 0.0))
+    if is_main { look.pressed_border = .Some(t.text_primary) }
+    v.row(key, ui.Box { w: .Fill, h: .Fixed { pt: 28.0 }, align: .Center, justify: .Center, style: v.style(look) }) { mut v =>
+        if enabled { v.on_click(Msg.Cut(mode)) } else { v.describe(ui.DISABLED, "") }
+        probe.name(mut v, key)
+        probe.note(mut v, .Role, "button")
+        probe.note(mut v, .Label, label)
+        if enabled { probe.note(mut v, .Help, tip) }
+        zonda_ui.unbroken(mut v, "label", label, font, v.style(ui.Style { font, color: .Some(ink) }))
+    }
+    if !enabled { return }
+    let here = s.pointing == .Some(mode)
+    v.on_input { move ev => match ev.kind { .Move if !here => .Send(Msg.PointAt(mode)), .Leave if here => .Send(Msg.PointAway), _ => .Pass } }
 }
 
 /// The font of the word in this row, for drawing it and for finding its letters. `found` is the row that the find bar is at.
@@ -638,6 +480,7 @@ priv fn view_word_list(
             let row_bg = if is_active_match || is_selected { t.bg_surface_raised } else { t.bg_surface }
             v.row(row_key, ui.Box { w: .Fill, h: .Fixed { pt: WORD_ROW_H }, align: .Center, style: v.style(zonda_ui.pressable(row_bg, t.bg_surface_hover, t, ui.Insets.xy(WORD_ROW_PAD, 3.0))) }) { mut v =>
                 v.on_click(.ClickWord { index: idx, seek_tick })
+                for key in [ui.KeyIn.Enter, .Space] { v.on_key(key, ui.Mods { shift: true }, .ClickWord { index: idx, seek_tick, extend: true }) }
                 let flags = if is_selected { ui.SELECTABLE | ui.SELECTED } else { ui.SELECTABLE }
                 v.describe(flags, "")
                 probe.name(mut v, row_key)
@@ -669,7 +512,8 @@ priv fn view_word_list(
                 }
             }
             if kit.is_asked(v, row_key) { page = words_page(mut v, tr_view, found, ts_col_width, list_w, desk) }
-            v.on_input { move ev => kit.on_row_input(ev, ev.x, ev.y + row_y, page, spot, desk.text, text_msg, .ClickWord { index: idx, seek_tick }) }
+            // With Shift a press picks everything up to here, wherever on the row it is.
+            v.on_input { move ev => if ev.mods.shift && ev.kind is .Down { button: .Left, .. } { .Send(Msg.ClickWord { index: idx, seek_tick, extend: true }) } else { kit.on_row_input(ev, ev.x, ev.y + row_y, page, spot, desk.text, text_msg, .ClickWord { index: idx, seek_tick }) } }
         }
     }
 }

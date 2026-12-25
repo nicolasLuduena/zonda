@@ -15,24 +15,23 @@ pub struct State {
     pub find_active_match: Option<u64> = .None
     pub next_cut_request_id: u64 = 1u64
     pub pending_cut: Option<(u64, str)> = .None
-    pub undo_pending: bool = false
     /// The find field has the keyboard.
     pub find_typing: bool = false
     pub last_comp_id: Option<str> = .None
-    /// The pointer is on the button that cuts, and a preview of that was asked for.
-    pub pointing: bool = false
+    /// The pointer is on the button that does this, and a preview of it was asked for.
+    pub pointing: Option<zonda.proto.TranscriptCutMode> = .None
 }
 
 pub enum Msg {
     SelectTranscript(str)
-    ClickWord { index: u32, seek_tick: zonda.time.Ticks }
-    ToggleSpanExtend
-    SetCutMode(zonda.proto.TranscriptCutMode)
+    /// `extend`: up to this word, from the one that was picked first.
+    ClickWord { index: u32, seek_tick: zonda.time.Ticks, extend: bool = false }
     ClearSelection
-    DispatchCut
-    /// The pointer came to the button that cuts, or left it.
-    PointAtCut(bool)
-    DispatchUndo
+    /// Cuts the picked words, or everything but them.
+    Cut(zonda.proto.TranscriptCutMode)
+    /// The pointer came to the button that does this, or left it.
+    PointAt(zonda.proto.TranscriptCutMode)
+    PointAway
     OpenFind
     FindQueryChanged(str)
     StepFind(bool)
@@ -169,41 +168,37 @@ pub fn on(
 ) {
     match msg {
         .SelectTranscript(transcript_id) => {
+            s.stop_pointing(mut out)
             s.panel.select_transcript(transcript_id)
         }
         .Text(act) => out.answer_text(act)
-        .ClickWord { index, seek_tick } => {
+        .ClickWord { index, seek_tick, extend } => {
+            s.stop_pointing(mut out)
             out.end_press(desk)
             let target_tick = if active_view(s, desk) is .Some(v) {
                 word_seek_target_tick(v, index) ?? seek_tick
             } else {
                 seek_tick
             }
-            let _ = s.panel.click_word(index, target_tick, false)
+            let _ = s.panel.click_word(index, target_tick, extend)
             s.panel.set_notice(.None)
             out.ask(.Seek { ticks: target_tick.as_i64(), settled: true })
         }
-        .ToggleSpanExtend => {
-            let _ = s.panel.toggle_span_extend()
-        }
-        .SetCutMode(mode) => {
-            s.panel.set_cut_mode(mode)
-        }
         .ClearSelection => {
+            s.stop_pointing(mut out)
             s.panel.clear_selection()
             s.panel.set_error(.None)
             s.panel.set_notice(.None)
         }
-        .DispatchCut => dispatch_cut(mut s, desk, mut out)
-        .PointAtCut(yes) => {
-            if s.pointing == yes { return }
-            s.pointing = yes
-            if !yes { out.ask(.EndPreview); return }
+        .Cut(mode) => dispatch_cut(mut s, mode, desk, mut out)
+        .PointAt(mode) => {
+            if s.pointing == .Some(mode) { return }
+            s.pointing = .Some(mode)
             // One that can't be done has nothing to show; why, the press says.
-            let made = try cut_transaction(s, desk)
+            let made = try cut_transaction(s, mode, desk)
             if made is .Ok(change) && !s.panel.is_cut_pending() { out.ask(.Preview { label: PREVIEW_LABEL, change: .Transaction(change.clone()) }) }
         }
-        .DispatchUndo => dispatch_undo(mut s, desk, mut out)
+        .PointAway => s.stop_pointing(mut out)
         .OpenFind => {
             if !desk.has_blocking_modal() {
                 s.find_open = true
@@ -229,6 +224,13 @@ pub fn on(
         .Typing(yes) => { s.find_typing = yes; out.ask(.Typing(yes)) }
         .Nothing => {}
     }
+}
+
+/// The pointer is on neither button any more, or the button under it goes away, which nobody hears of.
+fn State.stop_pointing(mut s: State, mut out: zonda_ui.Out) {
+    if s.pointing is .None { return }
+    s.pointing = .None
+    out.ask(.EndPreview)
 }
 
 /// The find field goes away. It can't say any more that it lost the keyboard.
@@ -257,8 +259,8 @@ priv fn step_find(mut s: State, desk: zonda_ui.Desk, forward: bool) {
     s.find_active_match = .Some(next)
 }
 
-/// The change that a cut of the picked words is, for the daemon.
-priv fn cut_transaction(s: State, desk: zonda_ui.Desk) -> str fails { TranscriptActionError } {
+/// The change that this cut is, for the daemon.
+priv fn cut_transaction(s: State, mode: zonda.proto.TranscriptCutMode, desk: zonda_ui.Desk) -> str fails { TranscriptActionError } {
     let .Some(m) = desk.mirror else { fail .NoWordSpanSelected }
     let .Some(view) = active_view(s, desk) else { fail .NoWordSpanSelected }
     let .Some(selection) = view.selection else { fail .NoWordSpanSelected }
@@ -272,7 +274,7 @@ priv fn cut_transaction(s: State, desk: zonda_ui.Desk) -> str fails { Transcript
         known_transcript_docs(m),
         view.composition_id,
         view.transcript_id,
-        view.cut_mode,
+        mode,
         selection,
         view.timeline_offset,
         desk.say_with("transcript-cut-tx-label", label_args),
@@ -286,12 +288,13 @@ priv fn cut_transaction(s: State, desk: zonda_ui.Desk) -> str fails { Transcript
 
 priv const PREVIEW_LABEL: str = "transcript-cut"
 
-priv fn dispatch_cut(mut s: State, desk: zonda_ui.Desk, mut out: zonda_ui.Out) {
+priv fn dispatch_cut(mut s: State, mode: zonda.proto.TranscriptCutMode, desk: zonda_ui.Desk, mut out: zonda_ui.Out) {
     if s.panel.is_cut_pending() || !desk.is_connected() { return }
     let .Some(m) = desk.mirror else { return }
     if active_view(s, desk) is .None { return }
-    s.pointing = false
-    let made = try cut_transaction(s, desk)
+    // The change ends the preview, and the button is no longer there to be pointed at.
+    s.pointing = .None
+    let made = try cut_transaction(s, mode, desk)
     match move made {
         .Ok(tx_json) => {
             let request_id = s.next_cut_request_id
@@ -310,15 +313,10 @@ priv fn dispatch_cut(mut s: State, desk: zonda_ui.Desk, mut out: zonda_ui.Out) {
     }
 }
 
-priv fn dispatch_undo(mut s: State, desk: zonda_ui.Desk, mut out: zonda_ui.Out) {
-    if !desk.is_connected() || desk.mirror is .None { return }
-    s.panel.set_error(.None)
-    s.panel.set_notice(.None)
-    s.undo_pending = true
-    out.ask(.Undo)
-}
-
 pub fn hear(mut s: State, event: zonda_ui.Event, desk: zonda_ui.Desk, mut out: zonda_ui.Out) {
+    // What these change can take the button from under the pointer, or what it would do. Whoever still
+    // points at it gets a new preview with the next move.
+    if event is .ProjectChanged | .Synced { .. } | .Disconnected | .Connected | .EventsMissed | .Answer { .. } | .Refused { .. } | .OverlayChanged { .. } | .SelectionChanged { s.stop_pointing(mut out) }
     match event {
         .ProjectChanged => {
             s.panel.reset()
@@ -327,7 +325,6 @@ pub fn hear(mut s: State, event: zonda_ui.Event, desk: zonda_ui.Desk, mut out: z
             s.find_query = ""
             s.find_active_match = .None
             s.pending_cut = .None
-            s.undo_pending = false
             s.last_comp_id = .None
             reconcile(mut s, desk)
         }
@@ -338,24 +335,20 @@ pub fn hear(mut s: State, event: zonda_ui.Event, desk: zonda_ui.Desk, mut out: z
             s.find_active_match = .None
             s.panel.reset()
             s.pending_cut = .None
-            s.undo_pending = false
             s.last_comp_id = .None
         }
         .Connected => {
             s.panel.set_cut_pending(false)
             s.pending_cut = .None
-            s.undo_pending = false
             reconcile(mut s, desk)
         }
         .Synced { .. } => {
-            s.undo_pending = false
             reconcile(mut s, desk)
         }
         .SelectionChanged => {
             reconcile(mut s, desk)
         }
         .EventsMissed => {
-            s.undo_pending = false
             s.panel.set_error(.None)
             s.panel.set_notice(.None)
             reconcile(mut s, desk)
@@ -386,9 +379,6 @@ pub fn hear(mut s: State, event: zonda_ui.Event, desk: zonda_ui.Desk, mut out: z
             if s.pending_cut.clone() is .Some((pending_id, _)) && tag == cut_tag(pending_id) {
                 s.pending_cut = .None
                 s.panel.set_cut_pending(false)
-            }
-            if tag == "undo" {
-                s.undo_pending = false
             }
         }
         _ => {}

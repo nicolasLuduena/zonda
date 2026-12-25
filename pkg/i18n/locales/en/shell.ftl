@@ -313,7 +313,7 @@ export-cancel-button = Cancel
 export-reveal-button = Show in folder
 export-reveal-ready = Your file is { $path } in the project’s folder
 export-reveal-failed = The folder could not be opened: { $reason }
-export-action-failed = The export did not work: { $reason }
+export-action-failed = The export did not work. { $reason }
 
 # Interactive Canvas Layer Selection, Move & Scale (U4b)
 canvas-selection-bounds-label = Selected layer bounds
@@ -640,22 +640,13 @@ transcript-empty-static-title = Stills have no words to cut
 transcript-empty-static-body = Open a video to see what is said in it.
 transcript-empty-none-title = No words yet
 transcript-empty-none-body = Ask the AI to transcribe this video. Then you can cut it by its words.
-transcript-selection-hint = Press a word to go there. To cut several, press the first, then Up to…, then the last.
+transcript-selection-hint = Press a word to go there and pick it
 transcript-selection-summary = { $count ->
-    [one] Cuts 1 word, { $time } of the film: “{ $words }”
-   *[other] Cuts { $count } words, { $time } of the film: “{ $words }”
+    [one] 1 word, { $time }: “{ $words }”
+   *[other] { $count } words, { $time }: “{ $words }”
 }
-transcript-extend-span-btn = Up to…
-transcript-extend-span-armed = Press the last word
-transcript-extend-span-tooltip = Then press another word to pick everything up to it.
-transcript-mode-delete = Cut them
-transcript-mode-keep = Keep only them
 transcript-btn-cut = Cut these words
 transcript-btn-cut-pending = Cutting…
-transcript-btn-cut-tooltip = Point here to see what is left. You can undo it.
-transcript-btn-clear = Pick nothing
-transcript-btn-undo = Undo
-transcript-btn-undo-tooltip = Undo the last change
 transcript-word-seek-tooltip = Go to { $time }
 transcript-truncated-notice = Showing first { $shown } of { $total } words
 transcript-cut-tx-label = Cut { $count ->
@@ -1057,7 +1048,9 @@ r5-player-unmute = Sound on
 r5-player-unmute-tip = Turn the sound on (M)
 r5-player-volume = Volume
 r5-player-volume-tip = Volume: { $percent }%
+r5-player-volume-wheel = Volume: { $percent }%. Turn the wheel to change it
 r5-player-now = Where you are
+r5-player-now-of = Where you are. The whole film is { $whole } long
 r5-player-whole = Whole length
 r5-pane = Player and timeline
 r5-timeline-hint = Press a clip to split, trim or move it
@@ -1088,6 +1081,7 @@ r5-clip-sound-note = Sound can’t be cut here yet
 r5-clip-tip = { $name }. Starts at { $start }, { $duration } long. Drag it to move it, or its ends to trim it.
 r5-drag-start = Starts at { $at }, { $long } long
 r5-drag-end = Ends at { $at }, { $long } long
+r5-drag-end-short = Ends at { $at }
 r5-drag-move = Starts at { $at }
 r5-crowd-captions = { $count ->
     [one] 1 caption
@@ -1098,8 +1092,11 @@ r5-crowd-clips = { $count ->
    *[other] { $count } clips
 }
 r5-crowd-tip = Press to come closer
-r5-transcript-will-keep = Keeps “{ $words }” and cuts the other { $time } of the film
-r5-transcript-cut-rest = Cut the rest
+r5-transcript-pick-hint = Shift+click picks up to there. Esc lets go
+r5-transcript-keep = Keep only these
+r5-transcript-cut-tip = Takes { $time } out of the film. You can undo it.
+r5-transcript-keep-tip = Takes the other { $time } out of the film. You can undo it.
+r5-seconds = { $whole }.{ $tenth } s
 r5-find-tip = Find a word (Ctrl+F)
 r5-find-none = Not found
 r5-find-count = { $current } of { $total }
@@ -1124,3 +1121,16 @@ r5-export-start-pictures = { $count ->
     [one] Export the picture
    *[other] Export { $count } pictures
 }
+r5-export-under-way = It is being made, see below
+r5-export-beside = This makes a new file. The ones you have stay as they are.
+r5-export-copy-why = Copy the details
+r5-export-why-busy = A lot is being exported already. Wait until some of it is done.
+r5-export-why-full = There is no room left on the disk. Make some and try again.
+r5-export-why-closed = Files can’t be saved in the project’s folder. Check that it isn’t locked.
+r5-export-why-missing = A file that is used here can’t be found. Put it back or choose another one.
+r5-export-why-unreadable = A picture, video or sound that is used here can’t be read. Choose another one.
+r5-export-why-graphics = The graphics card couldn’t do it. Close other programs and try again.
+r5-export-why-other = Try again. If it keeps happening, copy the details and ask for help.
+r5-export-why-gone = the file isn’t there any more.
+r5-export-why-folder = no program that shows folders was found.
+r5-export-why-elsewhere = the file isn’t in the project’s own folder.
