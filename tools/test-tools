@@ -680,6 +680,88 @@ else
     pass "7: skipped (/run/user/$UID_NUM unavailable on this host)"
 fi
 
+# --- Case 7b: heavy bounds blood build/test concurrency to ZONDA_HEAVY_BLOOD_SLOTS and caps BLOOD_JOBS ---
+H7B_DIR=$TMP/h7b_locks
+H7B_BIN=$TMP/h7b_bin
+H7B_LOG=$TMP/h7b_events.log
+mkdir -p "$H7B_DIR" "$H7B_BIN"
+cat > "$H7B_BIN/blood" <<'EOF'
+#!/bin/bash
+set -euo pipefail
+sub=$1; log=$2; id=$3; hold=$4
+printf 'START %s %s %s\n' "$sub" "$id" "${BLOOD_JOBS:-unset}" >> "$log"
+sleep "$hold"
+printf 'END %s %s\n' "$sub" "$id" >> "$log"
+EOF
+chmod +x "$H7B_BIN/blood"
+
+H7B_PIDS=()
+for idx in 1 2 3 4; do
+    if [ "$idx" -le 2 ]; then sub=build; else sub=test; fi
+    env -u BLOOD_JOBS ZONDA_HEAVY_LOCK_DIR="$H7B_DIR" ZONDA_HEAVY_BLOOD_SLOTS=2 \
+        "$HEAVY" "$H7B_BIN/blood" "$sub" "$H7B_LOG" "$idx" 0.35 &
+    H7B_PIDS+=("$!")
+done
+h7b_rc=0
+for p in "${H7B_PIDS[@]}"; do wait "$p" || h7b_rc=1; done
+
+h7b_stats=$(awk '
+    $1 == "START" { cur++; if (cur > max) max = cur; starts++; jobs[$4]++ }
+    $1 == "END"   { cur--; ends++ }
+    END {
+        j = ""; for (k in jobs) j = j (j ? "," : "") k;
+        printf "%d %d %d %s\n", starts, ends, max, j
+    }
+' "$H7B_LOG")
+read -r h7b_starts h7b_ends h7b_max h7b_jobs <<< "$h7b_stats"
+h7b_explicit=$(BLOOD_JOBS=3 ZONDA_HEAVY_LOCK_DIR="$H7B_DIR" ZONDA_HEAVY_BLOOD_SLOTS=2 \
+    "$HEAVY" "$H7B_BIN/blood" build "$TMP/h7b_exp.log" exp 0 && awk '{print $4}' "$TMP/h7b_exp.log")
+if [ "$h7b_rc" = 0 ] && [ "$h7b_starts" = 4 ] && [ "$h7b_ends" = 4 ] && [ "$h7b_max" -le 2 ] \
+    && [ "$h7b_max" -ge 1 ] && [ "$h7b_jobs" != "unset" ] && [ "$h7b_explicit" = "3" ]; then
+    pass "7b: heavy bounds blood build/test to ZONDA_HEAVY_BLOOD_SLOTS=2 and sets default BLOOD_JOBS ($h7b_jobs)"
+else
+    fail "7b: heavy blood semaphore or BLOOD_JOBS failed" "rc=$h7b_rc stats='$h7b_stats' explicit='$h7b_explicit'"
+fi
+
+# --- Case 7c: blood check/lint does not stall behind full blood build slots and caps BLOOD_JOBS ---
+H7C_DIR=$TMP/h7c_locks
+mkdir -p "$H7C_DIR"
+env -u BLOOD_JOBS ZONDA_HEAVY_LOCK_DIR="$H7C_DIR" ZONDA_HEAVY_BLOOD_SLOTS=1 \
+    "$HEAVY" "$H7B_BIN/blood" build "$TMP/h7c_build.log" b1 3 &
+H7C_BPID=$!
+PIDS+=("$H7C_BPID")
+wait_file "$TMP/h7c_build.log" || true
+if timeout 1 env -u BLOOD_JOBS ZONDA_HEAVY_LOCK_DIR="$H7C_DIR" ZONDA_HEAVY_BLOOD_SLOTS=1 \
+    "$HEAVY" "$H7B_BIN/blood" check "$TMP/h7c_check.log" c1 0; then
+    h7c_cjobs=$(awk '$1=="START"{print $4}' "$TMP/h7c_check.log")
+    if [ -n "$h7c_cjobs" ] && [ "$h7c_cjobs" != "unset" ]; then
+        pass "7c: blood check runs in its own pool without stalling behind blood build (BLOOD_JOBS=$h7c_cjobs)"
+    else
+        fail "7c: blood check did not cap BLOOD_JOBS" "jobs='$h7c_cjobs'"
+    fi
+else
+    fail "7c: blood check stalled behind busy blood build slot"
+fi
+kill -TERM "$H7C_BPID" 2>/dev/null || true
+wait "$H7C_BPID" 2>/dev/null || true
+
+# --- Case 7d: heavy rejects invalid slot counts cleanly and allows nested ZONDA_HEAVY_HELD=1 ---
+out_bad=$(ZONDA_HEAVY_BLOOD_SLOTS=0 "$HEAVY" true 2>&1) && rc_bad=0 || rc_bad=$?
+out_bad2=$(ZONDA_HEAVY_CHECK_SLOTS=abc "$HEAVY" true 2>&1) && rc_bad2=0 || rc_bad2=$?
+H7D_DIR=$TMP/h7d_locks
+mkdir -p "$H7D_DIR"
+nested_ok=0
+if ZONDA_HEAVY_LOCK_DIR="$H7D_DIR" ZONDA_HEAVY_BLOOD_SLOTS=1 \
+    "$HEAVY" bash -c 'ZONDA_HEAVY_LOCK_DIR="$1" ZONDA_HEAVY_BLOOD_SLOTS=1 "$2" "$3" build "$4" n1 0' \
+    _ "$H7D_DIR" "$HEAVY" "$H7B_BIN/blood" "$TMP/h7d_nested.log"; then
+    nested_ok=1
+fi
+if [ "$rc_bad" -eq 2 ] && [ "$rc_bad2" -eq 2 ] && [ "$nested_ok" = 1 ]; then
+    pass "7d: heavy rejects invalid slot values and passes nested ZONDA_HEAVY_HELD=1 without deadlock"
+else
+    fail "7d: invalid slot or nested heavy failed" "rc_bad=$rc_bad rc_bad2=$rc_bad2 nested_ok=$nested_ok out='$out_bad' '$out_bad2'"
+fi
+
 # --- Case 8a (Fix 5): concurrent mutating vendor-blood commands in one worktree are refused ---
 WRAP_HOLD=$TMP/wrap_hold
 mkdir -p "$WRAP_HOLD"
