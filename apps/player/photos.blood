@@ -12,11 +12,16 @@ const PHOTO_BYTES: u64 = 4_194_304
 @derive(Eq)
 struct FilmPhoto { clip: str, media: str, file: str, start: i64, end: i64 }
 
-/// A photo that will be needed.
-pub struct PhotoJob { project_dir: str, media: str, file: str }
+/// What the worker does for a film.
+pub enum PhotoJob {
+    /// Reads a photo that will be needed.
+    Read { project_dir: str, media: str, file: str }
+    /// Lets go of one that is on the GPU. Freeing 48 MB of pixels takes half a refresh.
+    Free(render.LoadedImage)
+}
 
-/// The same one read, or `.None` when its file can't be.
-pub struct Photo { job: PhotoJob, image: Option<render.LoadedImage> }
+/// A photo that was read, or `.None` when its file can't be.
+pub struct Photo { media: str, file: str, image: Option<render.LoadedImage> }
 
 /// What a film has asked for and not drawn yet.
 struct PhotoDesk {
@@ -38,9 +43,14 @@ fn PhotoDesk.waiting(d: PhotoDesk) -> u64 { d.asked.len() + d.read.len() }
 pub fn read_photos(jobs: std.sync.Channel<PhotoJob>, photos: std.sync.Channel<Photo>) needs { std.sys.Fs } {
     loop {
         let job = try { jobs.recv()? } catch { std.sync.ChannelClosed { .. } => return }
-        let image: Option<render.LoadedImage> = try render.load_image(job.project_dir, job.media, job.file)
-        if photos.try_send(Photo { job, image }) is .Err(_) { return }
+        if PhotoJob.work(move job) is .Some(photo) && photos.try_send(photo) is .Err(_) { return }
     }
+}
+
+fn PhotoJob.work(move job: PhotoJob) -> Option<Photo> needs { std.sys.Fs } {
+    let .Read { project_dir, media, file } = job else { return .None }
+    let image: Option<render.LoadedImage> = try render.load_image(project_dir, media, file)
+    .Some(Photo { media, file, image })
 }
 
 /// Hands over to the worker what the film needs next, and takes what it has read. Call it before every
@@ -48,7 +58,7 @@ pub fn read_photos(jobs: std.sync.Channel<PhotoJob>, photos: std.sync.Channel<Ph
 pub fn Film.trade_photos(mut f: Film, jobs: std.sync.Channel<PhotoJob>, photos: std.sync.Channel<Photo>) {
     f.photos.helped = !f.exact
     while photos.try_recv() is .Ok(photo) {
-        let key = PhotoDesk.key(photo.job.media, photo.job.file)
+        let key = PhotoDesk.key(photo.media, photo.file)
         // Another film's, that was closed since.
         if !f.photos.asked.remove(key) { continue }
         match move photo.image {
@@ -78,7 +88,10 @@ fn Film.fill_photos(mut f: Film, t: i64) needs { render.Wgpu, render.WgpuCallbac
         }
         if !(done is .Ok(false)) {
             let gone: Option<render.ImageUpload> = try f.photos.read.remove(0)
-            if gone is .Some(up) { up.drop() }
+            if gone is .Some(up) {
+                up.drop()
+                f.photos.jobs.push(.Free(move up.image))
+            }
         }
     }
     // By start, those that are on first. Of the next round too.
@@ -97,7 +110,7 @@ fn Film.fill_photos(mut f: Film, t: i64) needs { render.Wgpu, render.WgpuCallbac
         let key = PhotoDesk.key(p.media, p.file)
         if f.photos.asked.contains(key) || f.photos.refused.contains(key) || f.renderer.has_image(f.project_dir, p.media, p.file) { continue }
         if f.photos.read.any(|up| up.image.media_id == p.media && up.image.file == p.file) { continue }
-        f.photos.jobs.push(PhotoJob { project_dir: f.project_dir.clone(), media: p.media.clone(), file: p.file.clone() })
+        f.photos.jobs.push(.Read { project_dir: f.project_dir.clone(), media: p.media.clone(), file: p.file.clone() })
         let _ = f.photos.asked.insert(key)
     }
 }

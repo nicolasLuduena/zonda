@@ -2,12 +2,12 @@
 namespace player
 
 /// Three seconds: a video, a photo, a video and a photo without gaps on one track, and on the second a photo
-/// and a video that take over from the first by a crossfade and two wipes: photo to photo, photo to video and video to photo.
-fn photo_show(dir: str) -> zonda.doc.Project needs { std.sys.Fs } fails { zonda.doc.DocError, zonda.time.TimeError, std.sys.IoError } {
+/// and a video that take over from the first: photo to photo, photo to video and video to photo.
+fn photo_show(dir: str, shaders: [str; 3]) -> zonda.doc.Project needs { std.sys.Fs } fails { zonda.doc.DocError, zonda.time.TimeError, std.sys.IoError } {
     let p = zonda.doc.Project.new("Photos", "2026-12-24T10:00:00Z")?
     add_media(mut p, dir, "quads", "v1_bt709_quads.mp4", .Video, 128, 96)?
     add_media(mut p, dir, "av", "p5_av_sample.mp4", .Video, 64, 64)?
-    add_media(mut p, dir, "photo", "a2_sample_quad.png", .Image, 64, 64)?
+    add_media(mut p, dir, "photo", "a2_sample_quad.png", .Image, 32, 32)?
     add_media(mut p, dir, "badge", "image_quad.jpg", .Image, 16, 6)?
     let first = clip("p1", "photo", 500, 700, 0, 1, 1)?
     first.transform = zonda.doc.Transform2D { x: 160.0f32, y: 90.0f32, scale_x: 2.5f32, scale_y: 2.5f32, rotation_deg: 0.0f32 }
@@ -29,7 +29,7 @@ fn photo_show(dir: str) -> zonda.doc.Project needs { std.sys.Fs } fails { zonda.
         })
     }
     let joins: Vec<zonda.doc.ClipTransitionBinding> = []
-    for (id, from_track, from, to_track, to, shader) in [("one", "a", "p1", "b", "p2", "crossfade"), ("two", "b", "p2", "a", "q2", "wipe-horizontal"), ("three", "b", "v1", "a", "p3", "wipe-horizontal")] {
+    for (id, from_track, from, to_track, to, shader) in [("one", "a", "p1", "b", "p2", shaders[0].clone()), ("two", "b", "p2", "a", "q2", shaders[1].clone()), ("three", "b", "v1", "a", "p3", shaders[2].clone())] {
         joins.push(zonda.doc.ClipTransitionBinding {
             id: id.clone(), from_track_id: from_track.clone(), from_clip_id: from.clone(), to_track_id: to_track.clone(), to_clip_id: to.clone(), shader_id: shader.clone(), enabled: true, params: Map.new()
         })
@@ -45,9 +45,7 @@ fn help(mut f: Film, jobs: std.sync.Channel<PhotoJob>, photos: std.sync.Channel<
     f.trade_photos(jobs, photos)
     let n: u64 = 0
     while n < most && jobs.try_recv() is .Ok(job) {
-        let image: Option<render.LoadedImage> = try render.load_image(job.project_dir, job.media, job.file)
-        let _ = photos.try_send(Photo { job, image })
-        n += 1
+        if PhotoJob.work(move job) is .Some(photo) { let _ = photos.try_send(photo); n += 1 }
     }
     f.trade_photos(jobs, photos)
     n
@@ -58,51 +56,54 @@ test "a photo on a video track and its transitions look as in render-frame, at e
         Media, ui.WindowHost, ui.LinuxGpu, render.Wgpu, render.Memory, render.WgpuCallbacks, text.HarfBuzz, text.Memory, text.Pens, text.BundledFiles
         frames.FramesFfi, std.Unsafe, std.sys.FsSys, std.sys.SystemFs, std.sys.SystemEnv, std.sys.SystemStdio, std.sys.Clock.Live
     } {
-        let td = std.r#test.TempDir.with_prefix("film_photos")?
-        defer std.r#test.TempDir.close_quiet(move td)
-        let dir = td.path().clone()
-        let p = photo_show(dir)?
-        let sh = window()
-        let reference = Reference.open(dir, p)?
-        let view = FilmView.whole(320, 180)
-        let f = Film.open(p, dir, "show", SLOT, .Off, true)?
-        assert f.clips.len() == 3 && f.stills.len() == 3 && f.sounds.len() == 3
-        assert f.pump(p, view, mut sh, START, HZ120)
-        f.play()
-        for i in 0u64..400 {
-            f.pump(p, view, mut sh, START + i * HZ120, HZ120)
-            assert f.fault() is .None
-            let want = reference.at(dir, p, "show", f.position(), view)?
-            let delta = render.compare_rgba_images(on_screen(mut f, sh)?, want)?.max_channel_delta
-            if delta > 0 { std.sys.Stdio.eprintln("at ${f.position()}: $delta"); assert false }
-        }
-        f.close(mut sh)
-
-        // As in a window, with a worker: gone to the first and last tick of every clip and transition.
-        let jobs = std.sync.Channel.new<PhotoJob>(0)
-        defer { std.sync.Channel.release(move jobs) }
-        let photos = std.sync.Channel.new<Photo>(0)
-        defer { std.sync.Channel.release(move photos) }
-        let w = Film.open(p, dir, "show", SLOT, .Off, false)?
-        for edge in [0i64, 500, 1000, 1200, 1400, 1700, 1900, 2300, 2500, 3000] {
-            for off in [-1i64, 0] {
-                let at = zonda.time.Ticks.new(std.num.max(ms(edge).value + off, 0))
-                w.seek(at)
-                for _ in 0..600 {
-                    help(mut w, jobs, photos, 1)
-                    std.sys.Clock.sleep(std.time.millis(1))
-                    w.pump(p, view, mut sh, ui.WindowHost.now_ns(), HZ120)
-                    if w.is_settled() { break }
-                }
-                assert w.is_settled() && w.position() == at && w.fault() is .None
-                let want = reference.at(dir, p, "show", at, view)?
-                let delta = render.compare_rgba_images(on_screen(mut w, sh)?, want)?.max_channel_delta
-                if delta > 0 { std.sys.Stdio.eprintln("gone to $at: $delta"); assert false }
+        // Each of the three pairs by a crossfade and by a wipe.
+        for shaders in [["crossfade", "wipe-horizontal", "wipe-horizontal"], ["wipe-horizontal", "crossfade", "crossfade"]] {
+            let td = std.r#test.TempDir.with_prefix("film_photos")?
+            defer std.r#test.TempDir.close_quiet(move td)
+            let dir = td.path().clone()
+            let p = photo_show(dir, shaders)?
+            let sh = window()
+            let reference = Reference.open(dir, p)?
+            let view = FilmView.whole(320, 180)
+            let f = Film.open(p, dir, "show", SLOT, .Off, true)?
+            assert f.clips.len() == 3 && f.stills.len() == 3 && f.sounds.len() == 3
+            assert f.pump(p, view, mut sh, START, HZ120)
+            f.play()
+            for i in 0u64..400 {
+                f.pump(p, view, mut sh, START + i * HZ120, HZ120)
+                assert f.fault() is .None
+                let want = reference.at(dir, p, "show", f.position(), view)?
+                let delta = render.compare_rgba_images(on_screen(mut f, sh)?, want)?.max_channel_delta
+                if delta > 0 { std.sys.Stdio.eprintln("at ${f.position()}: $delta"); assert false }
             }
+            f.close(mut sh)
+
+            // As in a window, with a worker: gone to the first and last tick of every clip and transition.
+            let jobs = std.sync.Channel.new<PhotoJob>(0)
+            defer { std.sync.Channel.release(move jobs) }
+            let photos = std.sync.Channel.new<Photo>(0)
+            defer { std.sync.Channel.release(move photos) }
+            let w = Film.open(p, dir, "show", SLOT, .Off, false)?
+            for edge in [0i64, 500, 1000, 1200, 1400, 1700, 1900, 2300, 2500, 3000] {
+                for off in [-1i64, 0] {
+                    let at = zonda.time.Ticks.new(std.num.max(ms(edge).value + off, 0))
+                    w.seek(at)
+                    for _ in 0..600 {
+                        help(mut w, jobs, photos, 1)
+                        std.sys.Clock.sleep(std.time.millis(1))
+                        w.pump(p, view, mut sh, ui.WindowHost.now_ns(), HZ120)
+                        if w.is_settled() { break }
+                    }
+                    assert w.is_settled() && w.position() == at && w.fault() is .None
+                    let want = reference.at(dir, p, "show", at, view)?
+                    let delta = render.compare_rgba_images(on_screen(mut w, sh)?, want)?.max_channel_delta
+                    if delta > 0 { std.sys.Stdio.eprintln("gone to $at: $delta"); assert false }
+                }
+            }
+            w.close(mut sh)
+            reference.close()
+            sh.close()
         }
-        w.close(mut sh)
-        reference.close()
-        sh.close()
     }
 }
 
