@@ -61,7 +61,7 @@ pub fn hear(mut s: State, event: zonda_ui.Event, desk: zonda_ui.Desk, mut out: z
 Good to know:
 
 - Never block. Requests run on another thread. For something later, use `cmds.after(ns, zonda_ui.from_layers(.Tick))`.
-- A panel's shortcuts are `v.key(..)` in its view, so they work only while it is drawn. A drawer blocks the keys of what lies below it. The frame's own shortcuts are in `shortcuts` in `frame.blood`.
+- A panel's shortcuts are `v.key(..)` in its view, so they work only while it is drawn. Space presses a button that Tab went to, and is a shortcut after a press with the pointer. A drawer blocks the keys of what lies below it. The frame's own shortcuts are in `shortcuts` in `frame.blood`.
 - Escape is bound once, in `frame.blood`, and `Shell.escape` says in which order it ends, closes, leaves or lets go. Don't bind it in a panel: a drawer or a field with something to clear first gets its own close message from there.
 - Text that someone may want to copy, such as an answer or an error, uses `kit.selectable_text` or `kit.selectable_markdown`; an error uses `zonda_ui.banner`. Give the panel a `Text(kit.TextAct)` message and pass it on with `out.answer_text`. There is one selection in the window, in `desk.text`, and Escape forgets it before it lets go of a clip or layer.
 - Drawers use `kit.drawer`. Its close message must `out.ask(.Close)`.
@@ -76,7 +76,7 @@ Good to know:
 
 ### What the window remembers
 
-Light or dark and the panes' widths are in `<config dir>/window.json` (`window_settings.blood`). The shell writes it after a change, never while a splitter is held; `--look` wins and isn't written. A missing or broken file gives the default. The drafts of copy docs have their own journal.
+Light or dark, the panes' widths and the volume are in `<config dir>/window.json` (`window_settings.blood`). The shell writes it after a change, never while a splitter or the volume is held; a window always starts with its sound on; `--look` wins and isn't written. A missing or broken file gives the default. The drafts of copy docs have their own journal.
 
 ### Where each panel is
 
@@ -90,14 +90,14 @@ Light or dark and the panes' widths are in `<config dir>/window.json` (`window_s
 | `chat` | right, Chat: `view`, `view_composer` at the foot, `view_banner` below the tabs; `waits_for_answer` marks the tab |
 | `skills` | over the message box (`skills-popover`), from the button `btn-composer-skills` |
 | `copy_docs` | right, Caption; `view_drafts` when no project is open |
-| `transcript` | right, Transcript, only for what runs in time |
+| `transcript` | right, Transcript, only for what runs in time. Picked words are cut or kept with two buttons; Shift+click or Shift+Enter picks up to a word, Escape picks none |
 | `canvas` | the middle (`slot-canvas-viewport`), and `view_strip` below it for a still composition |
-| `player` | `slot-video-transport`, below the canvas; `view_hud` over the canvas, in Developer Mode only; the film below the comparison. Only for a timed composition |
-| `timeline` | `slot-video-transport`, below the player. What a clip allows comes from `clip_edits`, for its own buttons and for the command bar; which part of the film shows is `scale.blood` |
+| `player` | `slot-video-transport`, below the canvas; `view_hud` over the canvas, in Developer Mode only; the film below the comparison. Only for a timed composition. `room_for` in `view.blood` says what gives way when the middle is narrow |
+| `timeline` | `slot-video-transport`, below the player. What a clip allows comes from `clip_edits`, for its own buttons and for the command bar; the buttons are signs where the words don't fit; which part of the film shows is `scale.blood` |
 | `mask` | over the canvas pane (Ctrl+Shift+M) |
 | `compare` | `view_bar` and `view_overlay`, both drawn by `panels/canvas/view.blood` |
 | `palette` | the command bar's menu, over the window (Ctrl+K) |
-| `export` | over the window (Ctrl+E) |
+| `export` | over the window (Ctrl+E). Every export is a new file: the daemon picks the name. What a program says went wrong gets a sentence of its own in `words.blood` |
 | `time_travel` | over the window (Ctrl+Shift+H) |
 | `providers` | over the window (Ctrl+Shift+K); `view_chip` in the top bar |
 | `generate` | over the window (Ctrl+Shift+G, Ctrl+Shift+V) |
