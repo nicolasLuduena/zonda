@@ -316,9 +316,31 @@ test "a CFF2 table is not read as an older one as well" {
         let font = t.font()
         let budget = WorkBudget.new(MAX_LAYER_WORK)
         let .Some(costs) = OutlineCosts.new(font.view_of(), [], mut budget) else { assert false; return }
-        assert costs.kind == .Cff && costs.cff.cff2 && costs.cff.seac_cost == 2 * 256
+        assert costs.kind == .Cff && costs.cff.cff2 && costs.cff.seac_cost == 0
         // Each `!` is a run of its own, because the font has no such letter in between.
         assert !(render_quickly(font.view_of(), lines_of("!\u{e9}", 4000, 100), 8.0)? is .Refused { .. })
+    }
+}
+
+test "a CFF2 glyph never combines two characters" {
+    provide { HarfBuzz, Memory, Pens, BundledFiles, std.Unsafe, std.sys.Host } {
+        // Two numbers are left at the end, which an older table takes for an accent and a letter. To find
+        // them it reads its Top DICT and character set again, for every glyph.
+        for code in [[0xccu8, 0xcd], [0xccu8, 0xcd, 14], [0xccu8, 0xcd, 12, 6]] {
+            let t = fixture_tables("zonda-fixture-slab.otf")?
+            t.drop_table("CFF ")
+            t.set("CFF2", cff2_table([], [], copies(code, 96), .None))
+            map_glyphs(mut t, 94)
+            let font = t.font()
+            let budget = WorkBudget.new(MAX_LAYER_WORK)
+            let .Some(costs) = OutlineCosts.new(font.view_of(), [], mut budget) else { assert false; return }
+            assert costs.kind == .Cff && costs.cff.cff2
+            let left = budget.left ?? 0
+            assert costs.charge(font.view_of(), 2, mut budget)
+            let spent = left - (budget.left ?? 0)
+            assert spent < 1000
+            assert !(render_quickly(font.view_of(), ascii_lines(), 8.0)? is .Refused { .. })
+        }
     }
 }
 
@@ -901,6 +923,76 @@ test "refusals do not keep the memory of a font" {
         }
         // Keeping them would take 300 MB more.
         assert memory_used()? < before + (100 << 20)
+    }
+}
+
+test "refusals of composite glyphs do not take more memory each time" {
+    provide { HarfBuzz, Memory, Pens, BundledFiles, std.Unsafe, std.sys.Host } {
+        // Without `HVAR`, the advance of each letter needs its 10,000 components.
+        let t = glyf_tables(copies(composite_glyph(0, 10000), 94))?
+        t.set("fvar", weight_axis())
+        t.set("gvar", last_glyph_variations(94, [AT_900], [1u8, 0, 0], [0x80u8, 0x80]))
+        let font = t.font()
+        let e = hostile_engine(font.view_of())?
+        defer e.close()
+        let family = zonda.doc.font_family_name(font)?
+        // Another text each time, because a refused one is not shaped again.
+        let text = lines_of("!\"#$%&'()*+,-./0123456789:;<=>?@ABCDEFGHIJKLMNOPQRSTUVWXYZ", 1, 1)
+        let before: u64 = 0
+        for round in 0u64..200 {
+            text.push("!")
+            e.start_frame()
+            // Enough for a few letters.
+            e.spend_again(MAX_FRAME_WORK - 100000)?
+            let refused = try e.rasterize_text_layer(text_layer(text, plain_style(family, 8.0, 400)), 4096)
+            assert refused is .Err(_) && e.work_left() == 0
+            if round == 4 { before = memory_used()? }
+            // It was 11 MB more each time.
+            assert round < 5 || memory_used()? < before + (10 << 20)
+        }
+    }
+}
+
+test "a refused drawing is not read again" {
+    provide { HarfBuzz, Memory, Pens, BundledFiles, std.Unsafe, std.sys.Host } {
+        let font = many_contours()?
+        let e = hostile_engine(font.view_of())?
+        defer e.close()
+        let family = zonda.doc.font_family_name(font)?
+        let layer = text_layer(ascii_lines(), plain_style(family, 20.0, 400))
+        let read = try e.rasterize_text_layer(layer, 4096)
+        assert read is .Err(_) && e.fonts.refusals.len() == 1 && e.fonts.refusals[0].key[0] == READING
+        // The same text, as if it could be read and not be drawn at this size. The name shows which refusal
+        // the next answer comes from.
+        e.fonts.refusals[0].key[0] = DRAWING
+        e.fonts.refusals[0].key.push(4096)
+        e.fonts.refusals[0].key.push(20.0f32.to_bits())
+        e.fonts.refusals[0].font = 0
+        e.start_frame()
+        let drawn = try e.rasterize_text_layer(layer, 4096)
+        assert drawn is .Err(.TextLayoutExceededLimits { reason }) && reason == "the glyph outlines of the font \"Liberation Sans\" are too complex"
+        assert e.fonts.refusals.len() == 1
+    }
+}
+
+test "a new refusal only replaces the oldest one" {
+    provide { HarfBuzz, Memory, Pens, BundledFiles, std.Unsafe, std.sys.Host } {
+        let e = TextEngine.new()
+        defer e.close()
+        let refuse = [(1u32, 20u64), (1, 30), (1, 10)]
+        for (key, most) in refuse {
+            let budget = WorkBudget.new(most)
+            let _ = e.fonts.refuse([key], most, 0, RULES, mut budget)
+            assert budget.left.is_none()
+        }
+        assert e.fonts.refusals.len() == 1 && e.fonts.refusals[0].most == 30
+        for key in 2u32..66 {
+            let budget = WorkBudget.new(20)
+            let _ = e.fonts.refuse([key], 20, 0, RULES, mut budget)
+        }
+        assert e.fonts.refusals.len() == MAX_REFUSALS
+        assert e.fonts.refused([1u32], 20).is_none()
+        for key in 2u32..66 { assert e.fonts.refused([key], 20) == .Some(0) }
     }
 }
 
