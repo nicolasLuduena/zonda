@@ -1,206 +1,70 @@
-// Non-destructive Smart Media Import, ported from `TopCommand::Import` in
-// `crates/zonda/src/main.rs`.
+// Non-destructive Smart Media Import through the daemon, which writes the Project for everybody.
 namespace zonda_cli
 
+/// How long the daemon may take to copy and check one file.
+priv const IMPORT_TIMEOUT_MS: u64 = 3_600_000u64
+
 pub fn run_import(
+    global: GlobalOpts,
     source: str,
     project: str,
     id: Option<str>,
     name: Option<str>,
     ai_generated: bool,
-) -> () needs {
-    std.sys.Fs,
-    std.sys.Stdio,
-    std.sys.Clock,
-    media_import.MediaImportFfi,
-    text.TextFfi,
-} fails { CliError } {
-    run_import_inner(source, project, id, name, ai_generated)?
-}
+) -> () needs { std.sys.Env, std.sys.Fs, std.sys.Stdio, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Process, std.os.Libc } fails { CliError } {
+    let abs_project: str = absolutize_validated(project)?
+    let abs_source: str = absolutize_validated(source)?
+    let session = open_session(global, .None)?
+    let fields: Vec<(str, str)> = [
+        ("project_dir", json_str(abs_project)),
+        ("source_path", json_str(abs_source)),
+    ]
+    if id is .Some(v) { fields.push(("media_id", json_str(v))) }
+    if name is .Some(v) { fields.push(("asset_file_name", json_str(v))) }
+    fields.push(("is_ai_generated", json_bool(ai_generated)))
+    let resp: str = ask_to_import(session.client, make_object(fields))?
 
-priv fn run_import_inner(
-    source: str,
-    project: str,
-    id: Option<str>,
-    name: Option<str>,
-    ai_generated: bool,
-) -> () needs { std.sys.Fs, std.sys.Stdio, std.sys.Clock, media_import.MediaImportFfi, text.TextFfi } fails { CliError } {
-    let doc_loaded: zonda.doc.Project = try { zonda.doc.load_project_dir(project)? } catch {
-        e => fail CliError.Doc(e),
+    let media: str = json_raw_field(resp, "media")?
+    let media_id: str = json_str_field(media, "id")?
+    let asset_path: str = json_str_field(media, "asset_path")?
+    if (json_raw_field_opt(resp, "font_family") ?? "null") == "null" {
+        say("Imported media `$media_id` -> $asset_path (${json_u64_field(media, "width")?}x${json_u64_field(media, "height")?})")
+        return ()
     }
-    let canonical_dir: str = try { zonda.doc.canonicalize_existing(project)? } catch {
-        e => fail CliError.Doc(e),
+    say("Imported media `$media_id` -> $asset_path (font family `${json_str_field(resp, "font_family")?}`)")
+    let replaces: Vec<str> = json_array_raw_field_opt(resp, "font_replaces")
+    if !replaces.is_empty() {
+        let replaced: Vec<str> = []
+        for raw in replaces { replaced.push(json_text(raw)?) }
+        std.sys.Stdio.eprintln(
+            "warning: this import changes the font of text that used `${std.text.join(replaced, "`, `")}`, at some weights or all",
+        )
     }
-    let doc: zonda.doc.Project = doc_loaded
-    let media_id: str = match id {
-        .Some(explicit) => explicit,
-        .None => derive_media_id(source, doc.media),
-    }
-    if doc.media.contains(media_id.clone()) {
-        fail CliError.DuplicateMediaId { id: media_id.clone() }
-    }
-
-    let options: media_import.ImportOptions = media_import.ImportOptions {
-        asset_file_name: name.clone(),
-        is_ai_generated: ai_generated,
-    }
-    let media: zonda.doc.SmartMedia = try {
-        media_import.smart_media_import(
-            canonical_dir,
-            source,
-            media_id,
-            options,
-        )?
-    } catch {
-        e => fail CliError.Media(e),
-    }
-    let asset_path: str = media.asset_path.clone()
-    doc.media.insert(media.id.clone(), media.clone())
-
-    let font_opt: Option<zonda.doc.ImportedFont> = {
-        let engine = text.TextEngine.new()
-        let cache = text.FontCache.new()
-        let found = engine.imported_font(mut cache, canonical_dir, doc, media)
-        engine.close()
-        found
-    }
-    let details: str = match font_opt {
-        .Some(font) => "font family `${font.family_name}`",
-        .None => "${media.width}x${media.height}",
-    }
-    doc.updated_at = now_rfc3339()
-    let _ = try { zonda.doc.save_project_dir(canonical_dir, doc)? } catch {
-        e => fail CliError.Doc(e),
-    }
-
-    say("Imported media `$media_id` -> $asset_path ($details)")
-    match font_opt {
-        .Some(font) => {
-            if !font.replaces.is_empty() {
-                let replaced: str = std.text.join(font.replaces, "`, `")
-                std.sys.Stdio.eprintln(
-                    "warning: this import changes the font of text that used `$replaced`, at some weights or all",
-                )
-            }
-            match font.usage {
-                .Shadowed => std.sys.Stdio.eprintln(
-                    "warning: text uses another font of this family first, so it may never use this one",
-                ),
-                .NotLoaded => std.sys.Stdio.eprintln(
-                    "warning: text cannot use this font, because the fonts of the Project are too many or too large together",
-                ),
-                .Used => (),
-            }
-        },
-        .None => (),
-    }
-    ()
-}
-
-/// Sanitized default Smart Media id derived from the source path stem, matching Rust's
-/// `derive_media_id` in `crates/zonda/src/main.rs`.
-priv fn derive_media_id(
-    source: str,
-    existing: Map<str, zonda.doc.SmartMedia>,
-) -> str {
-    let raw_stem: str = match path_file_stem(source) {
-        .Some(stem) => stem,
-        .None => "asset",
-    }
-    let bytes = std.bytes.Bytes.with_capacity(raw_stem.len())
-    for cp in raw_stem.chars() {
-        let b: u8 = if cp >= 65u32 && cp <= 90u32 {
-            (cp + 32u32).to_u8()
-        } else if (cp >= 97u32 && cp <= 122u32)
-            || (cp >= 48u32 && cp <= 57u32)
-            || cp == 45u32
-            || cp == 95u32
-        {
-            cp.to_u8()
-        } else {
-            45u8
-        }
-        bytes.push_byte(b)
-    }
-    let sanitized: str = bytes.to_str() ?? ""
-    let trimmed: str = trim_ascii_dashes(sanitized)
-    let base: str = if trimmed.is_empty() {
-        "media-asset"
-    } else {
-        "media-$trimmed"
-    }
-
-    if !existing.contains(base.clone()) {
-        return base
-    }
-    let suffix: u64 = 2u64
-    loop {
-        let candidate: str = "$base-$suffix"
-        if !existing.contains(candidate.clone()) {
-            return candidate
-        }
-        suffix += 1u64
+    match json_str_field(resp, "font_usage")? {
+        "shadowed" => std.sys.Stdio.eprintln(
+            "warning: text uses another font of this family first, so it may never use this one",
+        ),
+        "not_loaded" => std.sys.Stdio.eprintln(
+            "warning: text cannot use this font, because the fonts of the Project are too many or too large together",
+        ),
+        _ => (),
     }
 }
 
-priv fn trim_ascii_dashes(s: str) -> str {
-    let bytes = std.bytes.of_str(s)
-    let n: u64 = s.len()
-    let start: u64 = 0u64
-    while start < n && bytes[start] == 45u8 {
-        start += 1u64
-    }
-    let end: u64 = n
-    while end > start && bytes[end - 1u64] == 45u8 {
-        end -= 1u64
-    }
-    if start >= end {
-        return ""
-    }
-    "${s[start..end]}"
-}
-
-/// Rust `Path::file_stem` over Unix path text (trailing separators ignored, dotfiles keep stem).
-priv fn path_file_stem(path: str) -> Option<str> {
-    let name: str = match path_file_name(path) {
-        .Some(n) => n,
-        .None => return .None,
-    }
-    let n: u64 = name.len()
-    if n == 0 {
-        return .None
-    }
-    let dot: Option<u64> = .None
-    let i: u64 = 1u64
-    while i < n {
-        if name.byte(i) == 46u8 {
-            dot = .Some(i)
-        }
-        i += 1u64
-    }
-    match dot {
-        .Some(at) => .Some("${name[..at]}"),
-        .None => .Some(name.clone()),
+/// If the daemon goes away before it answers, nobody here knows whether the Project has the media.
+priv fn ask_to_import(client: zonda.client.DaemonClient, move body: str) -> str needs { std.sys.Net, std.sys.Poll, std.sys.Clock } fails { CliError } {
+    let patient = client.with_timeouts(zonda.client.ClientTimeouts {
+        headers_ms: IMPORT_TIMEOUT_MS,
+        read_ms: IMPORT_TIMEOUT_MS,
+        total_ms: IMPORT_TIMEOUT_MS,
+    })
+    try { patient.call("/v1/projects/media/import", .Some(body))? } catch {
+        zonda.client.ClientError.Transport { reason } => fail import_unknown(reason),
+        zonda.client.ClientError.Timeout { phase } => fail import_unknown("no answer in time ($phase)"),
+        e => fail CliError.Client(e),
     }
 }
 
-/// Rust `Path::file_name` over Unix path text (trailing separators ignored).
-priv fn path_file_name(path: str) -> Option<str> {
-    let n: u64 = path.len()
-    let end: u64 = n
-    while end > 0u64 && path.byte(end - 1u64) == 47u8 {
-        end -= 1u64
-    }
-    if end == 0u64 {
-        return .None
-    }
-    let start: u64 = end
-    while start > 0u64 && path.byte(start - 1u64) != 47u8 {
-        start -= 1u64
-    }
-    let seg: str = "${path[start..end]}"
-    if seg == "." || seg == ".." {
-        return .None
-    }
-    .Some(seg)
+priv fn import_unknown(why: str) -> CliError {
+    CliError.Message { text: "zondad stopped answering during the import: $why. The media may be in the Project already, so look there before importing it again" }
 }

@@ -87,14 +87,14 @@ fn Desk.create_project_result(mut d: Desk, facts: Facts, lock: view std.sync.Sha
     let .Some(root) = facts.projects_dir else { fail EditError.Registry(.MissingHomeDir) }
     let now = zonda.secrets.now_rfc3339()
     let made = init_project_in(root, name, now)?
-    let s = Session.open(made)?
+    let s = open_new_project(made, config, lock)?
+    let folder = made.folder.clone()
     let title = s.store.project().title
     let revision = s.store.revision()
-    list_opened(lock, config, made, title)?
-    let text = "{\"project_dir\":${quoted(made)},\"revision\":${revision},\"title\":${quoted(title)}}"
-    d.project = made.clone()
+    let text = "{\"project_dir\":${quoted(folder)},\"revision\":${revision},\"title\":${quoted(title)}}"
+    d.project = folder.clone()
     d.session = .Some(move s)
-    (text, Change.project_events(made, [PROJECTS_LIST_UPDATED]))
+    (text, Change.project_events(folder, [PROJECTS_LIST_UPDATED]))
 }
 
 @derive(Eq, Show, Copy)
@@ -175,6 +175,8 @@ fn Desk.delete_project_result(
 
 /// Moves a checked, idle, registered Project into `<config>/trash/...` and updates the registry,
 /// all while holding the registry lock so no other Blood request loses a registry change.
+/// The registry goes first: stopping halfway leaves a Project that is there and not listed, never
+/// one that is listed and gone.
 fn trash_registered_project(
     config: str,
     canonical_target: str,
@@ -197,10 +199,15 @@ fn trash_registered_project(
                     fail invalid_lifecycle("project directory overlaps daemon trash directory")
                 }
                 let dest = allocate_trash_destination(trash, entry.title)?
-                try { std.sys.Fs.rename(canonical_target, dest)? } catch { err => fail io_edit_error(canonical_target, err.kind) }
-                let kept = registry
+                let kept = registry.clone()
                 let _ = registry_remove_project(mut kept, canonical_target)
                 save_project_registry(kept, config)?
+                try { std.sys.Fs.rename(canonical_target, dest)? } catch {
+                    err => {
+                        save_project_registry(registry, config)?
+                        fail io_edit_error(canonical_target, err.kind)
+                    },
+                }
                 let trashed_to = zonda.doc.canonicalize_existing(dest) ?? dest.clone()
                 (entry.title, trashed_to)
             }

@@ -1,8 +1,8 @@
 #!/usr/bin/env bash
-# Per-user Linux installer for Zonda's unpacked rune-update bundle (`zonda-<ver>-linux-x64.tar.zst`).
+# Per-user Linux installer for Zonda's bundle (`zonda-<ver>-linux-x64.tar.zst`).
 #
 # Installs into `$HOME/.local/lib/zonda-ui` (configurable via `--prefix`), writes a
-# `rune-update`-compatible `install.json` receipt so in-app auto-updates work automatically,
+# `rune-update`-compatible `install.json` receipt of what it installed, which `--uninstall` goes by,
 # links `zonda-ui` and `zonda` into `$HOME/.local/bin`, and registers the desktop entry + icons.
 #
 # Examples:
@@ -34,7 +34,7 @@ Usage: install-linux.sh [options]
   --version <ver>     Install a specific release version (e.g. 0.3.0; default: latest)
   --archive <path>    Install from a local zonda-<ver>-linux-x64.tar.zst archive
   --prefix <dir>      Install directory (default: ~/.local/lib/zonda-ui)
-  --channel <ch>      Override install.json channel (default: inferred from binary --version)
+  --channel <ch>      Override install.json channel (default: inferred from the version)
   --no-xdg            Skip ~/.local/share desktop entry and icon registration
   --uninstall         Uninstall Zonda from --prefix and remove managed symlinks/XDG entries
   -h, --help          Show this help text
@@ -65,20 +65,33 @@ if [[ "$(uname -m)" != "x86_64" ]]; then
 fi
 
 # Canonicalize prefix safely (reject root, $HOME, XDG base directories, and traversal).
-case "${PREFIX}" in
-  /*) ;;
-  *) PREFIX="${PWD}/${PREFIX}" ;;
-esac
+if [[ -z "${PREFIX}" ]]; then
+  echo "error: --prefix must not be empty" >&2
+  exit 1
+fi
 case "/${PREFIX}/" in
   *"/../"*)
     echo "error: install prefix must not contain '..' traversal segments: '${PREFIX}'" >&2
     exit 1
     ;;
 esac
-PREFIX="${PREFIX%/}"
+PREFIX="$(realpath -ms -- "${PREFIX}")"
+if [[ -L "${PREFIX}" || ( -e "${PREFIX}" && ! -d "${PREFIX}" ) ]]; then
+  echo "error: refusing ${PREFIX}: it exists and is not a regular directory" >&2
+  exit 1
+fi
+# The receipt and the list of installed files, which say what to remove.
+for record in install.json share "share/${PKG_NAME}" "share/${PKG_NAME}/files"; do
+  if [[ -L "${PREFIX}/${record}" ]]; then
+    echo "error: refusing ${PREFIX}: its ${record} is a symlink" >&2
+    exit 1
+  fi
+done
 
-for exact_forbidden in "/" "/usr" "/usr/local" "${HOME%/}"; do
-  if [[ "${PREFIX}" == "${exact_forbidden}" ]]; then
+# The checks compare where the folders really are, so that no symlink on the way hides one.
+REAL_PREFIX="$(realpath -m -- "${PREFIX}")"
+for exact_forbidden in "/" "/usr" "/usr/local" "${HOME}"; do
+  if [[ "${REAL_PREFIX}" == "$(realpath -m -- "${exact_forbidden}")" ]]; then
     echo "error: refusing unsafe or reserved install prefix '${PREFIX}'" >&2
     exit 1
   fi
@@ -93,9 +106,9 @@ for xdg_forbidden in \
   "${HOME}/.config" \
   "${HOME}/.local/state" \
   "${HOME}/.cache"; do
-  forb_clean="${xdg_forbidden%/}"
-  [[ -n "${forb_clean}" ]] || continue
-  if [[ "${PREFIX}" == "${forb_clean}" || "${PREFIX}" == "${forb_clean}/"* ]]; then
+  [[ -n "${xdg_forbidden}" ]] || continue
+  forb_clean="$(realpath -m -- "${xdg_forbidden}")"
+  if [[ "${REAL_PREFIX}" == "${forb_clean}" || "${REAL_PREFIX}" == "${forb_clean}/"* ]]; then
     echo "error: refusing XDG-reserved install prefix '${PREFIX}'" >&2
     exit 1
   fi
@@ -116,27 +129,85 @@ remove_managed_symlink() {
   fi
 }
 
+# Whether the receipt of the installation in PREFIX says that it wrote this icon.
+wrote_icon() {
+  local esc="${1//\\/\\\\}"
+  esc="${esc//\"/\\\"}"
+  [[ -f "$1" && ! -L "$1" && -f "${PREFIX}/install.json" ]] \
+    && grep -aFq "\"${esc}\"" \
+      <(LC_ALL=C grep -azoE '"installed_icons": *\[([[:space:],]|"([^"\]|\\.)*")*\]' "${PREFIX}/install.json")
+}
+
+# Removes the files that an installation in this folder brought, and the folders that this leaves empty.
+# v0.3.0 kept no list of them, but always had the same ones.
+FILE_LIST="share/${PKG_NAME}/files"
+remove_installed_files() (
+  cd -P -- "$1"
+  shopt -s nullglob
+  if [[ -f "${FILE_LIST}" ]]; then
+    mapfile -t files < "${FILE_LIST}"
+  else
+    files=(bin/{"${PKG_NAME}",zondad,"${CLI_NAME}"} lib/lib*.so.* "share/applications/${WM_CLASS}.desktop"
+      share/icons/hicolor/*/apps/"${PKG_NAME}.png" "share/doc/${PKG_NAME}/LICENSE-FFMPEG.txt")
+  fi
+  for file in "${files[@]}" "${FILE_LIST}"; do
+    folder="$(dirname -- "${file}")"
+    # Not in a folder that is a symlink, nor outside this one.
+    [[ -d "${folder}" && "$(realpath -- "${folder}")" == "${PWD}/${folder}" ]] || continue
+    rm -f -- "${file}" && rmdir -p --ignore-fail-on-non-empty -- "${folder}" || true
+  done
+)
+
+refresh_xdg() {
+  if command -v update-desktop-database >/dev/null 2>&1; then
+    update-desktop-database -q "${XDG_DATA_DIR}/applications" 2>/dev/null || true
+  fi
+  if command -v gtk-update-icon-cache >/dev/null 2>&1; then
+    gtk-update-icon-cache -q -t -f "${XDG_DATA_DIR}/icons/hicolor" 2>/dev/null || true
+  elif command -v gtk4-update-icon-cache >/dev/null 2>&1; then
+    gtk4-update-icon-cache -q -t -f "${XDG_DATA_DIR}/icons/hicolor" 2>/dev/null || true
+  fi
+}
+
 if [[ "${UNINSTALL}" -eq 1 ]]; then
+  RECEIPT="${PREFIX}/install.json"
+  if [[ ! -f "${RECEIPT}" ]]; then
+    echo "error: ${RECEIPT} not found; nothing to uninstall" >&2
+    exit 1
+  fi
   # Stop daemon cleanly before uninstalling.
   if [[ -x "${PREFIX}/bin/${CLI_NAME}" ]]; then
     "${PREFIX}/bin/${CLI_NAME}" daemon stop >/dev/null 2>&1 || true
   fi
-  if [[ -x "${PREFIX}/bin/${PKG_NAME}" ]]; then
-    "${PREFIX}/bin/${PKG_NAME}" --uninstall-linux --prefix "${PREFIX}"
-  else
-    echo "error: ${PREFIX}/bin/${PKG_NAME} not found; nothing to uninstall" >&2
-    exit 1
+
+  # Only the desktop entry and icons that this installation wrote.
+  DESKTOP_FILE="${XDG_DATA_DIR}/applications/${WM_CLASS}.desktop"
+  if [[ ! -L "${DESKTOP_FILE}" ]] && grep -Fxq "X-Rune-Managed=true" "${DESKTOP_FILE}" 2>/dev/null \
+    && grep -Fxq "X-Rune-Prefix=${PREFIX//\\/\\\\}" "${DESKTOP_FILE}"; then
+    rm -f "${DESKTOP_FILE}"
   fi
+  for icon in "${XDG_DATA_DIR}"/icons/hicolor/*/apps/"${PKG_NAME}.png"; do
+    if wrote_icon "${icon}"; then
+      rm -f "${icon}"
+    fi
+  done
+  refresh_xdg
+  remove_managed_symlink "${LOCAL_BIN}/${PKG_NAME}" "${PREFIX}/bin/${PKG_NAME}"
   remove_managed_symlink "${LOCAL_BIN}/${CLI_NAME}" "${PREFIX}/bin/${CLI_NAME}"
+
+  # The receipt goes last, so that what was interrupted can be run again.
+  remove_installed_files "${PREFIX}"
+  rm -f "${RECEIPT}"
+  if rmdir "${PREFIX}" 2>/dev/null; then
+    echo "Uninstalled ${APP_NAME} from ${PREFIX}"
+  else
+    echo "Uninstalled ${APP_NAME}, but kept ${PREFIX}: it has files that are not ${APP_NAME}'s"
+  fi
   exit 0
 fi
 
 # Refuse overwriting non-empty directory that lacks a Zonda install.json or contains user data.
 if [[ -e "${PREFIX}" ]]; then
-  if [[ -L "${PREFIX}" || ! -d "${PREFIX}" ]]; then
-    echo "error: ${PREFIX} exists and is not a regular directory" >&2
-    exit 1
-  fi
   for sentinel in storage zonda.sqlite zonda.db; do
     if [[ -e "${PREFIX}/${sentinel}" ]]; then
       echo "error: refusing to overwrite ${PREFIX} (contains user data '${sentinel}')" >&2
@@ -169,11 +240,12 @@ if [[ -z "${ARCHIVE_PATH}" ]]; then
     exit 1
   fi
   if [[ -z "${VERSION}" ]]; then
-    LATEST_URL="https://github.com/${REPO}/releases/latest/download/latest.json"
-    echo "Fetching latest Zonda release metadata..."
-    LATEST_JSON="${WORK_DIR}/latest.json"
-    curl --proto '=https' --tlsv1.2 -fsSL --retry 3 --retry-delay 2 "${LATEST_URL}" -o "${LATEST_JSON}"
-    VERSION="$(sed -n 's/.*"version"[[:space:]]*:[[:space:]]*"\([^"]*\)".*/\1/p' "${LATEST_JSON}" | head -n 1)"
+    # The checksums name the archive, and with it the version.
+    LATEST_URL="https://github.com/${REPO}/releases/latest/download/SHA256SUMS.txt"
+    echo "Looking for the latest Zonda release..."
+    LATEST_SUMS="${WORK_DIR}/latest.txt"
+    curl --proto '=https' --tlsv1.2 -fsSL --retry 3 --retry-delay 2 "${LATEST_URL}" -o "${LATEST_SUMS}"
+    VERSION="$(sed -n 's/^[0-9a-f]*  zonda-\([0-9A-Za-z.-]*\)-linux-x64\.tar\.zst$/\1/p' "${LATEST_SUMS}" | head -n 1)"
     if [[ -z "${VERSION}" ]]; then
       echo "error: could not parse version from ${LATEST_URL}" >&2
       exit 1
@@ -224,17 +296,25 @@ else
   zstd -dc "${ARCHIVE_PATH}" | tar -xf - -C "${STAGE_DIR}"
 fi
 
+# Our bundles hold only files and folders. A symlink could make the steps below read or write elsewhere.
+if [[ -n "$(find "${STAGE_DIR}" ! -type f ! -type d)" ]]; then
+  echo "error: the archive holds something other than files and folders, such as a symlink" >&2
+  exit 1
+fi
 if [[ ! -x "${STAGE_DIR}/bin/${PKG_NAME}" ]]; then
   echo "error: extracted archive is missing bin/${PKG_NAME}" >&2
   exit 1
 fi
 
-# Verify staged binary and infer channel from its canonical rune-update banner (`zonda <ver> (<ch>)`).
-banner="$("${STAGE_DIR}/bin/${PKG_NAME}" --version)"
+# Verify that the staged programs start here, and infer the channel from their version (`zonda <ver>`).
+banner="$("${STAGE_DIR}/bin/${CLI_NAME}" --version)"
 echo "Verified staged binary: ${banner}"
 if [[ -z "${CHANNEL}" ]]; then
-  CHANNEL="$(printf '%s\n' "${banner}" | sed -n 's/.*(\([^)]*\))$/\1/p')"
-  CHANNEL="${CHANNEL:-stable}"
+  case "${banner}" in
+    *-beta*) CHANNEL="beta" ;;
+    *-*) CHANNEL="dev" ;;
+    *) CHANNEL="stable" ;;
+  esac
 fi
 
 # Stop any running daemon before swapping an existing installation.
@@ -296,11 +376,9 @@ EOF
     dst_icon="${dst_dir}/${PKG_NAME}.png"
     esc_icon="${dst_icon//\\/\\\\}"
     esc_icon="${esc_icon//\"/\\\"}"
-    if [[ -e "${dst_icon}" || -L "${dst_icon}" ]]; then
-      if [[ -L "${dst_icon}" ]] || [[ ! -f "${PREFIX}/install.json" ]] || ! grep -Fq "\"${esc_icon}\"" "${PREFIX}/install.json" 2>/dev/null; then
-        echo "Note: preserving existing unmanaged icon ${dst_icon}"
-        continue
-      fi
+    if [[ -e "${dst_icon}" || -L "${dst_icon}" ]] && ! wrote_icon "${dst_icon}"; then
+      echo "Note: preserving existing unmanaged icon ${dst_icon}"
+      continue
     fi
     mkdir -p "${dst_dir}"
     install -m 0644 "${src_icon}" "${dst_icon}"
@@ -311,17 +389,16 @@ EOF
     INSTALLED_ICONS_JSON="[$(IFS=,; echo "${icons_json_entries[*]}")]"
   fi
 
-  if command -v update-desktop-database >/dev/null 2>&1; then
-    update-desktop-database -q "${APPS_DIR}" 2>/dev/null || true
-  fi
-  if command -v gtk-update-icon-cache >/dev/null 2>&1; then
-    gtk-update-icon-cache -q -t -f "${XDG_DATA_DIR}/icons/hicolor" 2>/dev/null || true
-  elif command -v gtk4-update-icon-cache >/dev/null 2>&1; then
-    gtk4-update-icon-cache -q -t -f "${XDG_DATA_DIR}/icons/hicolor" 2>/dev/null || true
-  fi
+  refresh_xdg
 fi
 
-# Write rune-update InstallReceipt (`schema: 1`) so in-app self-updates activate automatically.
+# What `--uninstall` and the next installation remove. It names no empty folders, so there may be none.
+find "${STAGE_DIR}" -mindepth 1 -type d -empty -delete
+mkdir -p "${STAGE_DIR}/share/${PKG_NAME}"
+(cd "${STAGE_DIR}" && find bin lib share -type f 2>/dev/null || true) > "${WORK_DIR}/files"
+install -m 0644 "${WORK_DIR}/files" "${STAGE_DIR}/${FILE_LIST}"
+
+# Write rune-update's InstallReceipt (`schema: 1`), which `--uninstall` reads too.
 NOW_SECS="$(date +%s)"
 cat > "${STAGE_DIR}/install.json" <<EOF
 {
@@ -344,7 +421,11 @@ if [[ -d "${PREFIX}" ]]; then
     echo "error: failed to move staged installation into ${PREFIX}" >&2
     exit 1
   fi
-  rm -rf "${BACKUP_DIR}"
+  remove_installed_files "${BACKUP_DIR}"
+  rm -f "${BACKUP_DIR}/install.json"
+  if ! rmdir "${BACKUP_DIR}" 2>/dev/null; then
+    echo "Note: ${PREFIX} had files that are not ${APP_NAME}'s, which are now in ${BACKUP_DIR}"
+  fi
 else
   mv "${STAGE_DIR}" "${PREFIX}"
 fi
@@ -381,4 +462,8 @@ fi
 if [[ ":${PATH}:" != *":${LOCAL_BIN}:"* ]]; then
   echo "  Note: add '${LOCAL_BIN}' to your PATH to run '${PKG_NAME}' and '${CLI_NAME}' from any shell."
 fi
-echo "  To uninstall: ${PREFIX}/bin/${PKG_NAME} --uninstall-linux"
+uninstall=("${PREFIX}/share/${PKG_NAME}/install-linux.sh" --uninstall)
+if [[ "${PREFIX}" != "${DEFAULT_PREFIX}" ]]; then
+  uninstall+=(--prefix "${PREFIX}")
+fi
+echo "  To uninstall:$(printf ' %q' "${uninstall[@]}")"

@@ -51,6 +51,7 @@ Run GUI, input, sound, sync and portal tests in an isolated headless Sway desk (
 - Drawing with the GPU, or showing a texture in a window: `docs/blood/adr/0003-gpu-route.md`, `apps/gpu_route`
 - Naming widgets for UI scripts and `probe`: `docs/blood/adr/0006-widget-naming-and-probe.md`
 - Canvas text shaping and bundled fonts: `docs/blood/adr/0008-canvas-text-engine.md`
+- Packaging or releasing: `docs/blood/adr/0009-linux-bundles.md`, `.changesets/README.md`
 
 ## Traps
 

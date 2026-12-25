@@ -1,4 +1,4 @@
-/// Route ownership, Copy Doc safe bounded reading, tool discovery, request planning, and event
+/// Route ownership, Copy Doc safe bounded reading, tool choice, request planning, and event
 /// loop integration for `POST /v1/media-tools/audio-synth`, ported from `handle_audio_synth` in
 /// `crates/zondad/src/server.rs` and `run_audio_synth_for_state` in `crates/zondad/src/media_job.rs`.
 namespace zondad
@@ -14,42 +14,17 @@ pub fn voice() -> Group {
     }
 }
 
-/// Discovers all valid `MediaToolManifest`s in precedence order (built-in -> `config_dir/plugins`
-/// -> `project_dir/plugins`, where later overrides earlier by `tool.id`).
-pub fn discover_media_tools(
-    config_dir: str,
-    project_dir: str,
-    policy: zonda.tools.HttpEndpointPolicy,
-) -> Map<str, zonda.tools.MediaToolManifest> needs { std.sys.Fs } {
-    let by_id: Map<str, zonda.tools.MediaToolManifest> = Map.new()
-    let whisper = zonda.tools.builtin_whisper_media_tool_manifest()
-    by_id.insert(whisper.id.clone(), whisper)
-    if (try zonda.tools.builtin_video_gen_starter_manifest()) is .Ok(starter) {
-        by_id.insert(starter.id.clone(), starter)
-    }
-    let limits = zonda.tools.PluginParseLimits.default()
-    for parent in [config_dir.clone(), project_dir.clone()] {
-        for path in tool_manifest_paths(parent, parent == project_dir) {
-            let bytes = read_bounded_regular_file(path, zonda.tools.DEFAULT_MAX_PLUGIN_MANIFEST_BYTES) ?? continue
-            let tool = zonda.tools.MediaToolManifest.from_json_bytes_with_policy(bytes, limits, policy) ?? continue
-            by_id.insert(tool.id.clone(), tool)
-        }
-    }
-    by_id
-}
-
 /// Resolves the target `AudioSynth` Media Tool: explicit `tool_id` (checking kind == `AudioSynth`),
-/// or deterministic lexicographically first `AudioSynth` tool when `tool_id` is `None`.
+/// or the [[closest_tool]] when `tool_id` is `None`.
 pub fn resolve_audio_synth_tool(
     tool_id: Option<str>,
     config_dir: str,
     project_dir: str,
     policy: zonda.tools.HttpEndpointPolicy,
 ) -> zonda.tools.MediaToolManifest needs { std.sys.Fs } fails { VoiceError } {
-    let all = discover_media_tools(config_dir, project_dir, policy)
     match tool_id {
         .Some(tid) => {
-            let .Some(found) = all.lookup(tid) else {
+            let .Some(found) = find_media_tool(tid, config_dir, project_dir, policy) else {
                 fail .Plugin { message: "media tool `${tid}` not found", status: 404 }
             }
             if !(found.kind is .AudioSynth) {
@@ -60,24 +35,12 @@ pub fn resolve_audio_synth_tool(
             found
         }
         .None => {
-            let ids: Vec<str> = []
-            for key in all.keys_view() {
-                if all.lookup(key) is .Some(t) && t.kind is .AudioSynth {
-                    ids.push(key.clone())
-                }
-            }
-            ids.sort_by { a, b => std.text.cmp(a, b) }
-            if ids.is_empty() {
+            let .Some(found) = closest_tool(installed_media_tools(config_dir, project_dir, policy), .AudioSynth) else {
                 fail .InvalidMediaToolRequest {
                     reason: "no `audio_synth` Media Tool plugin is configured",
                 }
             }
-            let .Some(first) = all.lookup(ids[0]) else {
-                fail .InvalidMediaToolRequest {
-                    reason: "no `audio_synth` Media Tool plugin is configured",
-                }
-            }
-            first
+            found
         }
     }
 }
