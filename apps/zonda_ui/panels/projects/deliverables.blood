@@ -92,15 +92,17 @@ priv fn item_of(project: zonda.doc.Project, id: str, one: zonda.doc.Deliverable,
     item
 }
 
-/// Its kind in plain words: "Carousel, 3 pages", "Poster" or "Reel, 9 seconds". `long` with the number.
+/// Its kind in plain words: "Carousel, 3 pages", "Poster", "Reel, 9 seconds" or, for a wide one, "Video, 9 seconds".
+/// `long` with the number.
 pub fn DeliverableListItem.words(d: DeliverableListItem, i18n: zonda.i18n.Catalog, long: bool = true) -> str {
     let args = zonda.i18n.Args.new()
     if d.kind == .Timed {
-        if !long { return i18n.format_key("outputs-kind-reel", args) }
+        let wide = d.width > d.height
+        if !long { return i18n.format_key(if wide { "outputs-kind-video" } else { "outputs-kind-reel" }, args) }
         let ticks = d.duration.value
         let second = zonda.time.TICKS_PER_SECOND
         args.number("count", (ticks + second / 2) / second)
-        return i18n.format_key("outputs-long-reel", args)
+        return i18n.format_key(if wide { "outputs-long-video" } else { "outputs-long-reel" }, args)
     }
     if d.pages < 2 { return i18n.format_key("outputs-kind-poster", args) }
     if !long { return i18n.format_key("outputs-kind-carousel", args) }
@@ -388,7 +390,8 @@ pub fn free_output_name(project: zonda.doc.Project, base: str) -> str {
 }
 
 /// One undoable `Transaction` that makes a second output like this one, with everything in it: its
-/// composition, sound, timed shapes, bound variables and captions. `copy_docs` has the captions' text.
+/// composition, sound, timed shapes, bound variables, captions with their look, shader effects and the platform
+/// that it was made for. `copy_docs` has the captions' text.
 pub fn build_duplicate_deliverable_transaction(
     project: zonda.doc.Project,
     copy_docs: Map<str, str>,
@@ -426,8 +429,43 @@ pub fn build_duplicate_deliverable_transaction(
         let _ = paths.insert(path.clone())
         commands.push(.CreateCopyDoc { deliverable_id: new_id.clone(), copy_doc: zonda.doc.CopyDoc { id: d.id.clone(), title: d.title.clone(), path, language: d.language.clone() }, content: text.to_owned() })
     }
+    // Last, for the effects are on layers and clips that have to be there.
+    for (key, value) in copied_ext(project, from, comp_id)? { commands.push(.SetProjectExt { r#namespace: key.clone(), value: .Some(value.clone()) }) }
     let transaction = one_step(tx_label, move commands)?
     CreatedDeliverableTx { deliverable_id: new_id, composition_id: comp_id, transaction: move transaction }
+}
+
+/// What the project's extensions say about composition `from`, said about `comp_id` too: those that change, whole.
+priv fn copied_ext(project: zonda.doc.Project, from: zonda.doc.Composition, comp_id: str) -> Vec<(str, str)> fails { DeliverableActionError } {
+    let changed: Vec<(str, str)> = []
+    let done = try {
+        let effects = zonda.doc.read_shader_effects_ext(project)?
+        if effects is .Some(all) {
+            let more = all.clone()
+            if all.layer_filters.get_cloned(from.id) is .Some(one) { more.layer_filters.insert(comp_id.clone(), one) }
+            if all.clip_filters.get_cloned(from.id) is .Some(one) { more.clip_filters.insert(comp_id.clone(), one) }
+            if all.transitions.get_cloned(from.id) is .Some(one) { more.transitions.insert(comp_id.clone(), one) }
+            if more != all {
+                // They are checked against what they are on.
+                let with_copy = project.clone()
+                with_copy.compositions.insert(comp_id.clone(), zonda.doc.Composition { id: comp_id.clone(), ..from.clone() })
+                zonda.doc.write_shader_effects_ext(mut with_copy, more)?
+                if with_copy.ext.lookup(zonda.doc.SHADER_EFFECTS_EXT_NAMESPACE) is .Some(json) { changed.push((zonda.doc.SHADER_EFFECTS_EXT_NAMESPACE.clone(), json)) }
+            }
+        }
+        let styles = zonda.doc.read_caption_styles_ext(project)?
+        if styles is .Some(all) && all.tracks.get_cloned(from.id) is .Some(one) {
+            let more = all.clone()
+            more.tracks.insert(comp_id.clone(), one)
+            let with_copy = zonda.doc.Project.new("Copy", "2026-01-01T00:00:00Z")?
+            zonda.doc.write_caption_styles_ext(mut with_copy, more)?
+            if with_copy.ext.lookup(zonda.doc.CAPTION_STYLE_EXT_NAMESPACE) is .Some(json) { changed.push((zonda.doc.CAPTION_STYLE_EXT_NAMESPACE.clone(), json)) }
+        }
+    }
+    if done is .Err(why) { fail .Protocol { reason: why.message() } }
+    let platform = zonda_ui.panels.canvas.PLATFORM_PRESET_EXT_NAMESPACE
+    if project.ext.lookup("$platform.${from.id}") is .Some(json) { changed.push(("$platform.$comp_id", json)) }
+    changed
 }
 
 priv fn free_doc_path(taken: Set<str>, deliverable_id: str, doc_id: str) -> str {

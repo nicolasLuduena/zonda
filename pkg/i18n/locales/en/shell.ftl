@@ -1042,6 +1042,7 @@ outputs-page-word = Page
 outputs-kind-carousel = Carousel
 outputs-kind-poster = Poster
 outputs-kind-reel = Reel
+outputs-kind-video = Video
 outputs-long-carousel = { $count ->
     [one] Carousel, 1 page
    *[other] Carousel, { $count } pages
@@ -1049,6 +1050,10 @@ outputs-long-carousel = { $count ->
 outputs-long-reel = { $count ->
     [one] Reel, 1 second
    *[other] Reel, { $count } seconds
+}
+outputs-long-video = { $count ->
+    [one] Video, 1 second
+   *[other] Video, { $count } seconds
 }
 outputs-more = What to do with { $name }
 outputs-more-tooltip = Rename, duplicate or delete

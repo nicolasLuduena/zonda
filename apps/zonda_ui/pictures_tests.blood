@@ -1,0 +1,46 @@
+/// The small pictures of outputs and files, as the thread makes them that the window has for it.
+namespace zonda_ui
+
+fn image_of(path: str, size: u64) -> FileWish {
+    FileWish { media: zonda.doc.SmartMedia { id: "m", kind: .Image, storage: .CopiedAsset, asset_path: path.clone(), sha256: "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa", size_bytes: size, width: 64, height: 64 }, family: "", stamp: "" }
+}
+
+test "only what can't be read counts as that, not what there is no picture of" {
+    provide {
+        std.sys.FsSys, std.sys.SystemFs, std.sys.SystemStdio, std.sys.Env.Snapshot
+        render.Wgpu, render.Memory, render.WgpuCallbacks, std.Unsafe, text.HarfBuzz, text.Memory, text.Pens, text.BundledFiles, frames.FramesFfi, mix.MixFfi
+    } {
+        let tmp = std.r#test.TempDir.with_prefix("zonda_pictures")?
+        defer std.r#test.TempDir.close_quiet(move tmp)
+        std.sys.Fs.make_dir_all(std.path.join(tmp.path(), "assets"))?
+        let dir = zonda.doc.canonicalize_existing(tmp.path())?
+        let w = Previewer { paths: zonda.client.DaemonPaths { runtime_dir: dir.clone(), config_dir: dir.clone(), projects_dir: dir.clone() }, url: .None, renderer: render.SceneRenderer.new() }
+        let jobs = std.sync.Channel.new<PictureJob>(0)
+        defer { std.sync.Channel.release(move jobs) }
+
+        std.sys.write_text("$dir/assets/broken.png", "no picture at all")?
+        assert look_of_file(mut w, dir, image_of("assets/broken.png", 17), jobs) is .Unreadable
+        // More than is decoded for a small picture.
+        let large = std.bytes.Bytes.with_capacity(26 * 1024 * 1024)
+        for _ in 0u64..26 * 1024 * 1024 { large.push(7u8) }
+        std.sys.Fs.write("$dir/assets/large.png", large.view_of())?
+        assert look_of_file(mut w, dir, image_of("assets/large.png", 26 * 1024 * 1024), jobs) is .Nothing { .. }
+
+        // A video and a sound with nothing in them.
+        for kind in [zonda.doc.MediaKind.Video, .Audio] {
+            let wish = image_of("assets/broken.png", 17)
+            wish.media.kind = kind
+            wish.media.duration = .Some(zonda.time.Ticks.from_seconds(2)?)
+            assert look_of_file(mut w, dir, wish, jobs) is .Unreadable
+        }
+
+        // A sound that can be heard, but whose length is unknown: no waveform, and no reason against it.
+        zonda_ui.panels.timeline.save_sound("$dir/assets/short.wav", 2, 0, 1)?
+        let wish = image_of("assets/short.wav", 16044)
+        wish.media.kind = .Audio
+        assert look_of_file(mut w, dir, wish, jobs) is .Nothing { .. }
+        wish.media.duration = .Some(zonda.time.Ticks.from_seconds(2)?)
+        assert look_of_file(mut w, dir, wish, jobs) is .Loudness(bars) && bars[0] > 0.6f32 && bars[LOUDNESS_BARS - 1] < 0.05f32
+        w.renderer.close_text_engine()
+    }
+}

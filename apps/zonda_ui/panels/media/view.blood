@@ -53,16 +53,17 @@ fn path_field_id(what: PathFor) -> ui.Id {
 
 priv fn path_key(what: PathFor) -> str { if what == .Import { "media-import-path-input" } else { "media-relink-path-input" } }
 
-/// The tile of file `i` of all as a node of the window.
-priv fn tile_id(g: Grid, i: u64, key: str) -> ui.Id { list_id().child("row-${i / g.across}").child(key) }
-
 priv fn grid_of(desk: zonda_ui.Desk) -> Grid { Grid.of(list_room(desk.layout.resolved_widths().left)) }
 
 fn Listed.of(desk: zonda_ui.Desk) -> Listed {
     let .Some(m) = desk.mirror else { return Listed {} }
     let missing: Vec<zonda.doc.MissingMedia> = if m.missing_media > 0 { parse_missing_media_json(m.missing_media_json) } else { [] }
     let files = list_project_smart_media(m.project, missing.view_of())
-    Listed { keys: allocate_media_row_keys(files.view_of()), files }
+    let media: Vec<zonda.doc.SmartMedia> = []
+    for one in files { if m.project.media.get_view(one.id) is .Some(all) { media.push(all.to_owned()) } }
+    // Each file of the list is one of the project's, so these are as many.
+    if media.len() != files.len() { return Listed {} }
+    Listed { keys: allocate_media_row_keys(files.view_of()), files, media }
 }
 
 /// Which file's tile is the control `at`.
@@ -70,20 +71,30 @@ fn State.file_at(s: State, desk: zonda_ui.Desk, at: ui.Id) -> Option<str> {
     if at.is_none() { return .None }
     let g = grid_of(desk)
     let (first, end) = g.shown(desk, s.listed.files.len())
-    for i in first..end { if tile_id(g, i, s.listed.keys[i].item) == at { return .Some(s.listed.files[i].id.clone()) } }
+    let list = list_id()
+    let row = list
+    for i in first..end {
+        if i == first || i % g.across == 0 { row = list.child("row-${i / g.across}") }
+        if row.child(s.listed.keys[i].item) == at { return .Some(s.listed.files[i].id.clone()) }
+    }
     .None
+}
+
+/// Which files are in sight now.
+pub fn State.sight(s: State, desk: zonda_ui.Desk) -> Sight {
+    let (first, end) = grid_of(desk).shown(desk, s.listed.files.len())
+    Sight { list: s.list_state, first, end }
 }
 
 /// The files whose pictures are in sight.
 pub fn State.in_sight(s: State, desk: zonda_ui.Desk) -> Vec<zonda_ui.FileWish> {
-    let .Some(m) = desk.mirror else { return [] }
     let (first, end) = grid_of(desk).shown(desk, s.listed.files.len())
     let out: Vec<zonda_ui.FileWish> = []
     for i in first..end {
-        let .Some(media) = m.project.media.lookup(s.listed.files[i].id) else { continue }
+        let media = s.listed.media[i]
         if s.listed.files[i].missing_reason is .Some(_) { continue }
         let known = s.known(desk, media, false)
-        out.push(zonda_ui.FileWish { stamp: "${media.sha256} ${media.asset_path} ${known.family}", family: known.family, media })
+        out.push(zonda_ui.FileWish { stamp: "${media.sha256} ${media.asset_path} ${known.family}", family: known.family, media: media.clone() })
     }
     out
 }
@@ -112,7 +123,7 @@ pub fn view(mut v: ui.View<Msg>, s: State, desk: zonda_ui.Desk) {
             while i < end {
                 let row = i / g.across
                 v.row("row-$row", ui.Box { w: .Fill, h: .Fixed { pt: g.row_h() }, gap: GAP }) { mut v =>
-                    for at in i..std.num.min(i + g.across, end) { tile(mut v, s, desk, m.project, s.listed.files[at], s.listed.keys[at], g) }
+                    for at in i..std.num.min(i + g.across, end) { tile(mut v, s, desk, s.listed.files[at], s.listed.media[at], s.listed.keys[at], g) }
                 }
                 i += g.across
             }
@@ -164,20 +175,22 @@ priv fn nothing_yet(mut v: ui.View<Msg>, s: State, desk: zonda_ui.Desk) {
     }
 }
 
-priv fn tile(mut v: ui.View<Msg>, s: State, desk: zonda_ui.Desk, project: zonda.doc.Project, item: SmartMediaListItem, keys: MediaRowKeys, g: Grid) {
+priv fn tile(mut v: ui.View<Msg>, s: State, desk: zonda_ui.Desk, item: SmartMediaListItem, media: zonda.doc.SmartMedia, keys: MediaRowKeys, g: Grid) {
     let t = desk.theme
-    let .Some(media) = project.media.get_view(item.id) else { return }
     let missing = item.missing_reason is .Some(_)
-    let known = s.known(desk, media.to_owned(), missing)
-    let cant: Option<CantPlace> = if s.refused is .Some((of, revision, reason)) && of == item.id && desk.mirror is .Some(m) && m.revision == revision { .Some(.Refused { reason: reason.clone() }) } else { reason_against(desk, media.to_owned(), known) }
+    let known = s.known(desk, media, missing)
+    let cant: Option<CantPlace> = if s.refused is .Some((of, revision, reason)) && of == item.id && desk.mirror is .Some(m) && m.revision == revision { .Some(.Refused { reason: reason.clone() }) } else { reason_against(desk, media, known) }
     // A missing file can still be looked for.
     let works = cant is .None || missing
     // A font is known by its own name, not by its file's.
-    let name = if known.family != "" { known.family.clone() } else { plain_name(media.to_owned()) }
-    let badge: Option<(str, str)> = if media.kind == .Font && !missing { font_problem(s, media.to_owned()) } else { .None }
-    let kind = kind_words(desk, media.to_owned())
+    let name = if known.family != "" { known.family.clone() } else { plain_name(media) }
+    let badge: Option<(str, str)> = if media.kind == .Font && !missing { font_problem(s, media) } else { .None }
+    let kind = kind_words(desk, media)
     let why: Option<str> = match cant { .None => .None, .Some(.Refused { .. }) => .Some(desk.say("media-cant-refused")), .Some(c) => if c.key() is .Some(k) { .Some(desk.say(k)) } else { .None } }
-    let help = if item.missing_reason is .Some(reason) { "${desk.say(missing_media_reason_key(reason))}. ${desk.say("media-find-one")}" } else { about(desk, s, item, media.to_owned()) }
+    // The daemon's own reason is too long for the tile.
+    let whole: Option<str> = if cant is .Some(.Refused { reason }) && why is .Some(w) && reason != "" { .Some("$w: $reason") } else { why.clone() }
+    let facts = if item.missing_reason is .Some(reason) { "${desk.say(missing_media_reason_key(reason))}: ${display_media_path(item.asset_path, item.storage, desk.headless)}. ${desk.say("media-find-one")}" } else { about(desk, s, item, media) }
+    let help = if cant is .Some(.Refused { .. }) && whole is .Some(w) { "$w. $facts" } else { facts }
     let dragged = s.drag is .Some(d) && d.id == item.id
     let look = zonda_ui.pressable(if dragged { t.bg_surface_hover } else { ui.Color.clear() }, if works { t.bg_surface_hover } else { ui.Color.clear() }, t, ui.Insets.all(PAD))
     look.radius = 12.0
@@ -189,7 +202,7 @@ priv fn tile(mut v: ui.View<Msg>, s: State, desk: zonda_ui.Desk, project: zonda.
         probe.name(mut v, keys.item)
         probe.note(mut v, .Role, "listitem")
         probe.note(mut v, .Label, item.display_name)
-        probe.note(mut v, .Description, if why is .Some(w) { "$kind, $w" } else { kind.clone() })
+        probe.note(mut v, .Description, if whole is .Some(w) { "$kind, $w" } else { kind.clone() })
         probe.note(mut v, .Help, help)
         if !works { v.describe(ui.DISABLED, "") }
         picture(mut v, desk, item, works, g.picture_w, g.picture_h)

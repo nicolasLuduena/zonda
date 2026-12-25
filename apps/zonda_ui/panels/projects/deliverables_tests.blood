@@ -477,7 +477,7 @@ test "fluent_deliverables_sidebar_keys_localized_in_en_es_and_bcp47_fallback" {
         "outputs-new", "outputs-new-tooltip", "outputs-empty", "outputs-new-carousel", "outputs-new-poster", "outputs-new-reel", "outputs-new-wide"
         "outputs-about-carousel", "outputs-about-poster", "outputs-about-reel", "outputs-about-wide"
         "outputs-tx-new-carousel", "outputs-tx-new-poster", "outputs-tx-new-reel", "outputs-tx-new-wide"
-        "outputs-page-word", "outputs-kind-carousel", "outputs-kind-poster", "outputs-more-tooltip", "outputs-rename-help", "outputs-duplicate", "outputs-delete"
+        "outputs-page-word", "outputs-kind-carousel", "outputs-kind-poster", "outputs-kind-video", "outputs-more-tooltip", "outputs-rename-help", "outputs-duplicate", "outputs-delete"
         "deliverables-tx-rename",
         "deliverables-active-none",
     ]
@@ -501,8 +501,9 @@ test "fluent_deliverables_sidebar_keys_localized_in_en_es_and_bcp47_fallback" {
         count_args.number("count", n)
         counted.push(catalog.format_key("outputs-long-carousel", count_args))
         counted.push(catalog.format_key("outputs-long-reel", count_args))
+        counted.push(catalog.format_key("outputs-long-video", count_args))
     }
-    assert counted == ["Carousel, 1 page", "Reel, 1 second", "Carousel, 3 pages", "Reel, 3 seconds"]
+    assert counted == ["Carousel, 1 page", "Reel, 1 second", "Video, 1 second", "Carousel, 3 pages", "Reel, 3 seconds", "Video, 3 seconds"]
 
     let active_args = zonda.i18n.Args.new()
     active_args.text("name", "Carousel Deck")
@@ -615,7 +616,7 @@ test "an output is renamed in place, and only a name that can be one is sent" {
     let s = make_stage_with_project(make_two_comp_project()?, "/projects/Studio", "en")?
     assert s.tree().warnings == [] && s.tree().find("deliverables-empty-state") is .None
     assert s.get("deliverable-item-deliv-a")?.selected && !s.get("deliverable-item-deliv-b")?.selected
-    assert s.get("deliverable-kind-badge-deliv-a")?.text == .Some("Carousel, 2 pages") && s.get("deliverable-kind-badge-deliv-b")?.text == .Some("Reel, 10 seconds")
+    assert s.get("deliverable-kind-badge-deliv-a")?.text == .Some("Carousel, 2 pages") && s.get("deliverable-kind-badge-deliv-b")?.text == .Some("Video, 10 seconds")
 
     // Selecting another output forgets what was picked in the last one.
     s.app.desk.composition_id = .Some("comp-1")
@@ -738,4 +739,81 @@ test "opening a project selects its first deliverable, and a composition without
     let mirror = zonda_ui.Mirror { project_dir: "/projects/Other", revision: 0, project: move other, project_json: move other_json }
     s.app.take_in(.Opened(zonda_ui.Picture { recent: [], mirror: .Some(move mirror), ws_live: true, commands_json: "", enabled_commands: [] }))
     assert s.app.desk.layout.selection.selected_deliverable_id == .Some("deliv-b")
+}
+
+test "going away from a new name keeps it, and Escape gives it up wherever the keyboard is" {
+    let s = make_stage_with_project(make_two_comp_project()?, "/projects/Studio", "en")?
+    let field = zonda_ui.open_name_field(mut s, "deliv-a")?
+    s.play("[{\"key\": \"$field\"}, {\"t\": 0.05, \"type\": \"type\", \"text\": \" new\", \"every\": 0.012}]")?
+    let typed = s.app.panels.projects.rename_input
+    assert typed != "Alpha" && typed.contains("new")
+    // A press beside the page takes the keyboard away.
+    let canvas = s.get("canvas-gpu-viewport")?.rect
+    let (x, y) = ((canvas[0] + 5.0).to_f32(), (canvas[1] + 5.0).to_f32())
+    s.scene.input(mut s.app, .Move { x, y })
+    s.scene.input(mut s.app, .Down { x, y })
+    s.scene.input(mut s.app, .Up { x, y })
+    s.pass(0.1)
+    assert s.app.panels.projects.deliverables.renaming_id() is .None
+    let all = edits(s)
+    assert all.len() == 1 && all[0].commands == [zonda.proto.Command.RenameDeliverable { deliverable_id: "deliv-a", name: "${typed.trim()}" }]
+    s.app.errands.clear()
+
+    // An empty name, or the one that it has, changes nothing.
+    for name in ["  ", "Alpha"] {
+        let _ = zonda_ui.open_name_field(mut s, "deliv-a")?
+        s.app.panels.projects.rename_input = name.clone()
+        s.scene.input(mut s.app, .Down { x, y })
+        s.scene.input(mut s.app, .Up { x, y })
+        s.pass(0.1)
+        assert s.app.panels.projects.deliverables.renaming_id() is .None && edits(s) == []
+    }
+
+    // The field is still there, but nothing has the keyboard.
+    let _ = zonda_ui.open_name_field(mut s, "deliv-a")?
+    s.app.panels.projects.rename_input = "Third"
+    s.app.panels.projects.rename_typing = false
+    s.app.desk.typing = false
+    let cmds = ui.Cmds.new<zonda_ui.Msg>()
+    s.app.on(zonda_ui.Msg.Escape, mut cmds)
+    assert s.app.panels.projects.deliverables.renaming_id() is .None && edits(s) == []
+}
+
+test "a duplicate takes along its effects, the look of its captions and the platform that it is for" {
+    let p = make_two_comp_project()?
+    let box = zonda.doc.Layer {
+        id: "box", name: "Box", visible: true, opacity: 1.0f32, transform: zonda.doc.Transform2D.identity()
+        content: .Shape(zonda.doc.ShapeLayer { geometry: .Rect { width: 80.0f32, height: 60.0f32, corner_radius: 0.0f32 }, fill: .Solid(zonda.doc.ColorRgba.from_u8(1u8, 2u8, 3u8, 255u8)) })
+    }
+    if p.compositions.lookup("comp-1") is .Some(c) && c.body is .Static { pages } {
+        let all = pages.clone()
+        all[0].layers.push(move box)
+        p.compositions.insert("comp-1", zonda.doc.Composition { body: .Static { pages: move all }, ..c.clone() })
+    }
+    let ext = zonda.doc.AppliedShaderEffectsExt.default()
+    ext.shaders.insert("own", zonda.doc.ShaderAsset { id: "own", name: "Own", kind: .Filter, source: .Inline { wgsl: "fn fs_filter() {}" }, sha256: .None, params: [] })
+    let layers: Map<str, Vec<zonda.doc.ShaderFilterBinding>> = Map.new()
+    layers.insert("box", [zonda.doc.ShaderFilterBinding { id: "f", shader_id: "own", enabled: true, params: Map.new() }])
+    let pages: Map<str, Map<str, Vec<zonda.doc.ShaderFilterBinding>>> = Map.new()
+    pages.insert("page-1", move layers)
+    ext.layer_filters.insert("comp-1", move pages)
+    zonda.doc.write_shader_effects_ext(mut p, ext)?
+    p.ext.insert("zonda.platform_preset.comp-1", "{\"name\":\"Square\"}")
+
+    let none: Map<str, str> = Map.new()
+    let made = build_duplicate_deliverable_transaction(p, none, "deliv-a", "Alpha copy", "Duplicate")?
+    // What the project has once the step is done.
+    let q = p.clone()
+    let sets: u64 = 0
+    for c in made.transaction.commands {
+        if c is .CreateComposition { composition } { q.compositions.insert(composition.id.clone(), composition.clone()) }
+        if c is .SetProjectExt { r#namespace: key, value: .Some(json) } { q.ext.insert(key.clone(), json.clone()); sets += 1 }
+    }
+    assert sets == 2 && made.composition_id == "comp-3"
+    let .Some(effects) = zonda.doc.read_shader_effects_ext(q)? else { assert false; return }
+    assert effects.layer_filters.get_cloned("comp-3") is .Some(copy) && effects.layer_filters.get_cloned("comp-1") == .Some(copy)
+    assert q.ext.lookup("zonda.platform_preset.comp-3") == .Some("{\"name\":\"Square\"}")
+    // An output with nothing of its own there changes none of it.
+    let plain = build_duplicate_deliverable_transaction(p, none, "deliv-b", "Beta copy", "Duplicate")?
+    assert !plain.transaction.commands.any(|c| c is .SetProjectExt { .. })
 }

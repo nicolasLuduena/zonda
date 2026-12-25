@@ -1,0 +1,46 @@
+/// The small pictures of a project that is closed and opened again.
+namespace zonda_ui
+
+/// The deck is open, or nothing is.
+priv fn news_of(project: Option<zonda.doc.Project>, revision: u64) -> Picture fails { zonda.doc.DocError } {
+    let mirror: Option<Mirror> = .None
+    if project is .Some(p) { mirror = .Some(Mirror { project_dir: "/projects/Again", revision, project: p.clone(), project_json: p.to_json_pretty()? }) }
+    Picture { recent: [], mirror: move mirror, ws_live: true, commands_json: "", enabled_commands: [] }
+}
+
+test "a project that is closed and opened again has its small pictures, and those of outputs that are gone go" {
+    let p = zonda.doc.Project.new("Again", "2026-12-15T00:00:00Z")?
+    p.compositions.insert("comp-deck", zonda.doc.Composition { id: "comp-deck", name: "Deck", body: .Static { pages: [page_of("one", RED)] } })
+    for id in ["a", "b"] { p.deliverables.insert(id.clone(), zonda.doc.Deliverable { id: id.clone(), name: id.clone(), composition_id: "comp-deck", format: .Png, width: 320, height: 240 }) }
+    let less = p.clone()
+    let _ = less.deliverables.remove("b")
+    let app = Shell.new(LaunchConfig { locale: .Some("en"), layout: .Some(.EditorFirst) }, true)?
+    let paths = zonda.client.DaemonPaths { runtime_dir: "/nowhere", config_dir: "/nowhere", projects_dir: "/nowhere" }
+    provide {
+        ui.WindowHost, std.tasks.PoolTasks, std.sys.FsSys, std.sys.SystemFs, std.sys.SystemStdio, std.sys.Env.Snapshot
+        render.Wgpu, render.Memory, render.WgpuCallbacks, std.Unsafe, text.HarfBuzz, text.Memory, text.Pens, text.BundledFiles, frames.FramesFfi, mix.MixFfi
+    } {
+        let sh = ui.Window.open(WINDOW_W, WINDOW_H, "pictures", .Dark, .Headless { scale: .Scale1x })
+        let jobs = std.sync.Channel.new<PictureJob>(0)
+        let answers = std.sync.Channel.new<PictureAnswer>(0)
+        app.take_in(.Connected { pid: 1u32, port: 2u16, picture: news_of(.Some(p), 1)? })
+        let seen: Vec<(bool, bool)> = []
+        scope {
+            let painter = fork { work_pictures(jobs, answers, paths) }
+            for step in 0u64..4 {
+                if step == 1 { app.desk.mirror = .None }
+                if step == 2 { if news_of(.Some(p), 1) is .Ok(one) { app.take_in(.Opened(move one)) } }
+                if step == 3 { if news_of(.Some(less), 2) is .Ok(one) { app.take_in(.Synced { ours: false, history: false, picture: move one }) } }
+                let _ = app.pump_pictures(jobs, answers, mut sh)
+                seen.push((app.desk.shots.of_output("a") is .Some(_), app.desk.shots.of_output("b") is .Some(_)))
+            }
+            std.sync.Channel.close(jobs)
+            std.tasks.Task.join_ok(move painter)
+        }
+        app.release_pictures(mut sh)
+        sh.close()
+        std.sync.Channel.release(move jobs)
+        std.sync.Channel.release(move answers)
+        assert seen == [(true, true), (false, false), (true, true), (true, false)]
+    }
+}

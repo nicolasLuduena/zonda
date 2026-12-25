@@ -919,13 +919,13 @@ audio-synth-completed-notice = Locución generada en { $path }.
 audio-synth-failed-notice = Error al generar la locución: { $reason }
 copy-doc-err-invalid-voiceover-request = Los parámetros de locución no son válidos para este documento.
 
-# Generación de video con IA (video_gen)
-cmd-media-generate-video-title = Generar video
-video-gen-trigger-button = Generar video
-video-gen-drawer-title = Generar video
+# Generación de vídeo con IA (video_gen)
+cmd-media-generate-video-title = Generar vídeo
+video-gen-trigger-button = Generar vídeo
+video-gen-drawer-title = Generar vídeo
 video-gen-drawer-close = Cerrar
 video-gen-prompt-label = Descripción
-video-gen-prompt-placeholder = Describe el clip de video que quieres generar…
+video-gen-prompt-placeholder = Describe el clip de vídeo que quieres generar…
 video-gen-aspect-ratio-label = Relación de aspecto
 video-gen-aspect-ratio-placeholder = 16:9
 video-gen-duration-label = Duración (s)
@@ -940,18 +940,18 @@ video-gen-track-id-label = ID de pista destino (opcional)
 video-gen-track-id-placeholder = pista-v1
 video-gen-timeline-start-label = Posición inicial (ticks): { $ticks }
 video-gen-place-on-timeline-label = Colocar en la línea de tiempo
-video-gen-submit-button = Generar video
-video-gen-jobs-heading = Trabajos de generación de video
-video-gen-jobs-empty = Todavía no hay trabajos de generación de video en este proyecto.
-video-gen-err-empty-prompt = Escribe una descripción antes de generar un video.
+video-gen-submit-button = Generar vídeo
+video-gen-jobs-heading = Trabajos de generación de vídeo
+video-gen-jobs-empty = Todavía no hay trabajos de generación de vídeo en este proyecto.
+video-gen-err-empty-prompt = Escribe una descripción antes de generar un vídeo.
 video-gen-err-prompt-too-long = La descripción supera el límite máximo de 4096 bytes.
 video-gen-err-invalid-aspect-ratio = La relación de aspecto debe usar formato W:H positivo (por ejemplo 16:9).
 video-gen-err-invalid-duration = La duración debe ser un número entero de segundos entre 1 y 60.
 video-gen-err-invalid-seed = La semilla debe ser un número entero no negativo.
 video-gen-err-negative-start-ticks = La posición inicial en la línea de tiempo no puede ser negativa.
-video-gen-err-no-timed-deliverable = Selecciona o crea un entregable de video antes de colocar un clip en la línea de tiempo.
+video-gen-err-no-timed-deliverable = Selecciona o crea un entregable de vídeo antes de colocar un clip en la línea de tiempo.
 video-gen-err-invalid-field = Uno o más identificadores opcionales no son válidos.
-video-gen-started-notice = Trabajo de generación de video { $jobId } iniciado.
+video-gen-started-notice = Trabajo de generación de vídeo { $jobId } iniciado.
 
 # Borrado Mágico y Relleno Generativo (inpaint_edit) Modo de máscara
 inpaint-mask-overlay-title = Modo de máscara
@@ -1042,6 +1042,7 @@ outputs-page-word = Página
 outputs-kind-carousel = Carrusel
 outputs-kind-poster = Póster
 outputs-kind-reel = Reel
+outputs-kind-video = Vídeo
 outputs-long-carousel = { $count ->
     [one] Carrusel, 1 página
    *[other] Carrusel, { $count } páginas
@@ -1049,6 +1050,10 @@ outputs-long-carousel = { $count ->
 outputs-long-reel = { $count ->
     [one] Reel, 1 segundo
    *[other] Reel, { $count } segundos
+}
+outputs-long-video = { $count ->
+    [one] Vídeo, 1 segundo
+   *[other] Vídeo, { $count } segundos
 }
 outputs-more = Qué hacer con { $name }
 outputs-more-tooltip = Renombrar, duplicar o eliminar
@@ -1067,11 +1072,11 @@ media-import-short = Importar
 media-working = Un momento…
 media-more = Más formas de obtener archivos
 media-generate-picture = Generar una imagen…
-media-generate-video = Generar un video…
-media-set-up-video = Configurar la generación de video…
+media-generate-video = Generar un vídeo…
+media-set-up-video = Configurar la generación de vídeo…
 media-type-path = Escribir la ruta de un archivo…
 media-type-folder = Escribir la carpeta de los que faltan…
-media-empty = Las imágenes, los videos, los sonidos y las fuentes que importes aparecen aquí, listos para usarlos en tus salidas. Tus archivos quedan como están.
+media-empty = Las imágenes, los vídeos, los sonidos y las fuentes que importes aparecen aquí, listos para usarlos en tus salidas. Tus archivos quedan como están.
 media-empty-import = Importar archivos…
 media-cant-find-why = Se movieron, se renombraron o se borraron. Elige la carpeta donde están ahora.
 media-find-button = Buscarlos…

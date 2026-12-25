@@ -150,37 +150,75 @@ pub fn pointed(s: State, desk: zonda_ui.Desk) -> Option<Pointed> {
 /// Remembers the layers or clips whose row, or a button in it, the pointer is on and the keyboard is at. Says
 /// whether that is news.
 pub fn State.follow(mut s: State, desk: zonda_ui.Desk, over: ui.Id, keyboard: ui.Id) -> bool {
-    let pointed: Option<(str, str)> = if over.is_none() { .None } else { reached_at(desk, over) }
-    let reached: Option<(str, str)> = if keyboard.is_none() { .None } else { reached_at(desk, keyboard) }
+    let pointed: Option<(str, str)> = if over.is_none() { .None } else { reached_at(s, desk, over) }
+    let reached: Option<(str, str)> = if keyboard.is_none() { .None } else { reached_at(s, desk, keyboard) }
     let news = pointed != s.pointed || reached != s.reached
     s.pointed = pointed
     s.reached = reached
     news
 }
 
-priv fn reached_at(desk: zonda_ui.Desk, at: ui.Id) -> Option<(str, str)> {
+/// Which rows of a page or track are there: of a closed one none, of a long list those near the visible part.
+@derive(Copy)
+priv struct RowsShown { open: bool, first: u64 = 0, end: u64 = 0 }
+
+/// The same for each page or track, in their order. The view draws these, and whoever asks what a control
+/// belongs to looks at no others.
+priv fn rows_shown(s: State, desk: zonda_ui.Desk, body: zonda.doc.CompositionKind) -> Vec<RowsShown> {
+    let sizes: Vec<(bool, u64)> = []
+    let headed = true
+    match body {
+        .Static { pages } => {
+            // The only page needs no heading.
+            headed = pages.len() > 1
+            for p in pages { sizes.push((!headed || !s.panel.is_collapsed(p.id), p.layers.len())) }
+        }
+        .Timed { timeline } => for track in timeline.tracks { sizes.push((s.panel.is_collapsed(track.id) == (track.kind == .Caption), track.clips.len())) }
+    }
+    let all = sizes.len()
+    for (_, count) in sizes { all += count }
+    let shown: Vec<RowsShown> = []
+    let top: f32 = 0.0
+    for (open, count) in sizes {
+        if !shown.is_empty() { top += GROUP_GAP }
+        if headed { top += ROW_H }
+        if !open { shown.push(RowsShown { open }); continue }
+        let (first, end) = zonda_ui.rows_in_sight(desk, top, count, ROW_H, all)
+        shown.push(RowsShown { open, first, end })
+        top += std.num.max(count, 1).to_f32() * ROW_H
+    }
+    shown
+}
+
+priv fn reached_at(s: State, desk: zonda_ui.Desk, at: ui.Id) -> Option<(str, str)> {
     let .Some(m) = desk.mirror else { return .None }
     let .Some(comp_id) = desk.active_composition_id() else { return .None }
     let .Some(comp) = m.project.compositions.get_view(comp_id) else { return .None }
     let list = list_id()
+    let shown = rows_shown(s, desk, comp.body)
+    // Two layers can have the same key, and then the view gives the second another one. So the keys are given
+    // out here in the view's order.
+    let keys = KeyDisambiguator.new()
     match comp.body {
-        .Static { pages } => {
-            for p in pages {
-                let group = layer_page_group_key(p.id)
-                let rows = list.child(group).child("$group-children")
-                for l in p.layers {
-                    let key = layer_item_key(p.id, l.id)
-                    let row = rows.child(key)
-                    let acts = row.child("$key-controls")
-                    if at == row || at == acts.child(layer_move_up_key(p.id, l.id)) || at == acts.child(layer_move_down_key(p.id, l.id)) || at == acts.child(layer_lock_key(p.id, l.id)) || at == acts.child(layer_visibility_key(p.id, l.id)) { return .Some((p.id.clone(), l.id.clone())) }
-                }
+        .Static { pages } => for i in 0..pages.len() {
+            let p = pages[i]
+            let group = claim_page_keys(mut keys, p.id)
+            let rows = list.child(group.group).child(group.children)
+            for rank in shown[i].first..shown[i].end {
+                let id = p.layers[p.layers.len() - 1 - rank].id
+                let k = claim_layer_keys(mut keys, p.id, id)
+                let row = rows.child(k.item)
+                let acts = row.child(k.controls)
+                if at == row || at == acts.child(k.move_up) || at == acts.child(k.move_down) || at == acts.child(k.lock) || at == acts.child(k.visibility) { return .Some((p.id.clone(), id.clone())) }
             }
         }
-        .Timed { timeline } => {
-            for track in timeline.tracks {
-                let group = layer_track_group_key(track.id)
-                let rows = list.child(group).child("$group-clips")
-                for c in track.clips { if at == rows.child(layer_clip_item_key(track.id, c.id)) { return .Some((track.id.clone(), c.id.clone())) } }
+        .Timed { timeline } => for i in 0..timeline.tracks.len() {
+            let track = timeline.tracks[i]
+            let group = claim_track_keys(mut keys, track.id)
+            let rows = list.child(group.group).child(group.clips)
+            for n in shown[i].first..shown[i].end {
+                let id = track.clips[n].id
+                if at == rows.child(keys.claim(layer_clip_item_key(track.id, id))) { return .Some((track.id.clone(), id.clone())) }
             }
         }
     }
@@ -192,8 +230,9 @@ pub fn view(mut v: ui.View<Msg>, s: State, desk: zonda_ui.Desk, on_canvas: Optio
     let t = desk.theme
     let room = std.num.max<f32>(zonda_ui.pane_widths(mut v, desk).left - 12.0, 80.0)
 
+    let selected: Option<str> = .None
     let tree: Option<ActiveCompositionLayerTree> = if desk.mirror is .Some(m) {
-        let selected: Option<str> = if desk.layout.selection.selected_layer_id is .Some(id) { .Some(id.clone()) } else { timeline_clip_id(m.project, desk) }
+        selected = if desk.layout.selection.selected_layer_id is .Some(id) { .Some(id.clone()) } else { timeline_clip_id(m.project, desk) }
         build_active_composition_layer_tree(
             m.project,
             desk.layout.selection.selected_deliverable_id,
@@ -201,6 +240,7 @@ pub fn view(mut v: ui.View<Msg>, s: State, desk: zonda_ui.Desk, on_canvas: Optio
             desk.page_id,
             selected,
             s.panel,
+            false,
         )
     } else {
         .None
@@ -216,28 +256,24 @@ pub fn view(mut v: ui.View<Msg>, s: State, desk: zonda_ui.Desk, on_canvas: Optio
         v.col("layers-tree-list", ui.Box { w: .Fill, h: .Hug }) { mut v =>
             probe.name(mut v, "layers-tree-list")
             probe.note(mut v, .Role, "list")
-            // Of a long list only what is near the visible part is there.
-            let top: f32 = 0.0
+            let .Some(m) = desk.mirror else { return }
+            let .Some(comp) = m.project.compositions.get_view(tree.composition_id) else { return }
+            let shown = rows_shown(s, desk, comp.body)
             match tree.hierarchy {
                 .Static { pages } => {
                     if pages.is_empty() { view_empty_line(mut v, "layers-empty-state", desk.say("layers-empty-page"), ROW_PAD, t) }
-                    let rows = tree.total_layer_count + pages.len()
+                    let .Static { pages: all } = comp.body else { return }
                     for i in 0..pages.len() {
-                        if i > 0 { v.spacer("gap-$i", .Fill, .Fixed { pt: GROUP_GAP }); top += GROUP_GAP }
-                        // The only page needs no heading.
-                        if pages.len() > 1 { top += ROW_H }
-                        view_page(mut v, s, desk, pages[i], pages.len() > 1, mut keys, room, top, rows, on_canvas)
-                        if !pages[i].is_collapsed || pages.len() == 1 { top += std.num.max(pages[i].layers.len(), 1).to_f32() * ROW_H }
+                        if i > 0 { v.spacer("gap-$i", .Fill, .Fixed { pt: GROUP_GAP }) }
+                        view_page(mut v, s, desk, pages[i], all[i], if pages[i].is_active_page { selected } else { .None }, pages.len() > 1, mut keys, room, shown[i], on_canvas)
                     }
                 }
                 .Timed { tracks } => {
                     if tracks.is_empty() { view_empty_line(mut v, "layers-empty-state", desk.say("layers-empty-timed"), ROW_PAD, t) }
-                    let rows = tree.total_layer_count + tracks.len()
+                    let .Timed { timeline } = comp.body else { return }
                     for i in 0..tracks.len() {
-                        if i > 0 { v.spacer("gap-$i", .Fill, .Fixed { pt: GROUP_GAP }); top += GROUP_GAP }
-                        top += ROW_H
-                        view_track(mut v, desk, tracks[i], mut keys, room, top, rows)
-                        if !tracks[i].is_collapsed { top += std.num.max(tracks[i].clips.len(), 1).to_f32() * ROW_H }
+                        if i > 0 { v.spacer("gap-$i", .Fill, .Fixed { pt: GROUP_GAP }) }
+                        view_track(mut v, desk, tracks[i], timeline.tracks[i], selected, mut keys, room, shown[i])
                     }
                 }
             }
@@ -260,7 +296,7 @@ priv fn view_empty_line(mut v: ui.View<Msg>, key: str, message: str, indent: f32
     }
 }
 
-priv fn view_page(mut v: ui.View<Msg>, s: State, desk: zonda_ui.Desk, page: LayerPageGroup, headed: bool, mut keys: KeyDisambiguator, room: f32, top: f32, rows: u64, on_canvas: Option<str>) {
+priv fn view_page(mut v: ui.View<Msg>, s: State, desk: zonda_ui.Desk, page: LayerPageGroup, holds: zonda.doc.Page, selected: Option<str>, headed: bool, mut keys: KeyDisambiguator, room: f32, shown: RowsShown, on_canvas: Option<str>) {
     let t = desk.theme
     let rk = claim_page_keys(mut keys, page.page_id)
     v.col(rk.group, ui.Box { w: .Fill, h: .Hug }) { mut v =>
@@ -283,19 +319,20 @@ priv fn view_page(mut v: ui.View<Msg>, s: State, desk: zonda_ui.Desk, page: Laye
                 }
             }
         }
-        if page.is_collapsed && headed { return }
+        if !shown.open { return }
+        let count = holds.layers.len()
         v.col(rk.children, ui.Box { w: .Fill, h: .Hug }) { mut v =>
             probe.name(mut v, rk.children)
-            if page.layers.is_empty() { view_empty_line(mut v, rk.empty, desk.say("layers-empty-page"), if headed { NAME_X } else { ROW_PAD }, t) }
-            let moved: Option<Drag> = if s.drag is .Some(d) && d.target.page_id == page.page_id && d.count == page.layers.len() { .Some(d.clone()) } else { .None }
-            let (first, end) = zonda_ui.rows_in_sight(desk, top, page.layers.len(), ROW_H, rows)
+            if count == 0 { view_empty_line(mut v, rk.empty, desk.say("layers-empty-page"), if headed { NAME_X } else { ROW_PAD }, t) }
+            let moved: Option<Drag> = if s.drag is .Some(d) && d.target.page_id == page.page_id && d.count == count { .Some(d.clone()) } else { .None }
+            let (first, end) = (shown.first, shown.end)
             if first > 0 { v.spacer("above", .Fill, .Fixed { pt: first.to_f32() * ROW_H }) }
             for rank in first..end {
                 // While a row is dragged the list shows the order that letting go would make.
-                let entry = page.layers[if moved is .Some(d) { d.shown_at(rank) } else { rank }]
-                view_layer(mut v, s, desk, entry, page, mut keys, room, moved is .Some(d) && d.to == rank, page.is_active_page && on_canvas == .Some(entry.layer_id.clone()))
+                let entry = layer_entry(page.composition_id, holds, if moved is .Some(d) { d.shown_at(rank) } else { rank }, selected)
+                view_layer(mut v, s, desk, entry, count, mut keys, room, moved is .Some(d) && d.to == rank, page.is_active_page && on_canvas == .Some(entry.layer_id.clone()))
             }
-            if end < page.layers.len() { v.spacer("below", .Fill, .Fixed { pt: (page.layers.len() - end).to_f32() * ROW_H }) }
+            if end < count { v.spacer("below", .Fill, .Fixed { pt: (count - end).to_f32() * ROW_H }) }
         }
     }
 }
@@ -314,7 +351,7 @@ priv fn view_heading_words(mut v: ui.View<Msg>, name: str, beside: str, ink: ui.
     if beside != "" { zonda_ui.unbroken(mut v, "beside", beside, small, v.style(ui.Style { font: small, color: .Some(t.text_muted) })) }
 }
 
-priv fn view_layer(mut v: ui.View<Msg>, s: State, desk: zonda_ui.Desk, entry: LayerTreeEntry, page: LayerPageGroup, mut keys: KeyDisambiguator, room: f32, dragged: bool, on_canvas: bool) {
+priv fn view_layer(mut v: ui.View<Msg>, s: State, desk: zonda_ui.Desk, entry: LayerTreeEntry, count: u64, mut keys: KeyDisambiguator, room: f32, dragged: bool, on_canvas: bool) {
     let t = desk.theme
     let rk = claim_layer_keys(mut keys, entry.page_id, entry.layer_id)
     let target = LayerTarget { composition_id: entry.composition_id.clone(), page_id: entry.page_id.clone(), layer_id: entry.layer_id.clone() }
@@ -323,7 +360,7 @@ priv fn view_layer(mut v: ui.View<Msg>, s: State, desk: zonda_ui.Desk, entry: La
     let look = zonda_ui.pressable(rest, if entry.is_selected { t.accent_soft } else if dragged { t.bg_surface_raised } else { t.bg_surface_hover }, t, ui.Insets.all(0.0))
     v.stack(rk.item, ui.Box { w: .Fill, h: .Fixed { pt: ROW_H }, style: v.style(look) }) { mut v =>
         v.on_click(Msg.SelectLayer { page_id: entry.page_id.clone(), layer_id: entry.layer_id.clone() })
-        v.on_drag(|ev| .Some(Msg.DragLayer { target: target.clone(), rank: entry.stacking_rank, count: page.layers.len(), locked: entry.locked, ev }))
+        v.on_drag(|ev| .Some(Msg.DragLayer { target: target.clone(), rank: entry.stacking_rank, count, locked: entry.locked, ev }))
         v.on_key(.Up, ui.Mods { opt: true }, Msg.Reorder { target: target.clone(), direction: .Up })
         v.on_key(.Down, ui.Mods { opt: true }, Msg.Reorder { target: target.clone(), direction: .Down })
         probe.name(mut v, rk.item)
@@ -355,12 +392,12 @@ priv fn view_layer(mut v: ui.View<Msg>, s: State, desk: zonda_ui.Desk, entry: La
 }
 
 /// A track is one row that opens. That of the captions starts closed, for it holds a clip for each word.
-priv fn view_track(mut v: ui.View<Msg>, desk: zonda_ui.Desk, track: TimedTrackGroup, mut keys: KeyDisambiguator, room: f32, top: f32, rows: u64) {
+priv fn view_track(mut v: ui.View<Msg>, desk: zonda_ui.Desk, track: TimedTrackGroup, holds: zonda.doc.Track, selected: Option<str>, mut keys: KeyDisambiguator, room: f32, shown: RowsShown) {
     let t = desk.theme
     let rk = claim_track_keys(mut keys, track.track_id)
     let captions = track.kind == .Caption
-    let holds_picked = track.is_collapsed && track.clips.any(|c| c.is_selected)
-    let beside = if captions { count_words(desk, "layers-caption-words", track.clips.len()) } else {
+    let holds_picked = track.is_collapsed && selected is .Some(id) && holds.clips.any(|c| c.id == id)
+    let beside = if captions { count_words(desk, "layers-caption-words", holds.clips.len()) } else {
         desk.say(match track.kind { .Video => "timeline-track-video", .Overlay => "timeline-track-overlay", .Caption => "timeline-track-captions" })
     }
     v.col(rk.group, ui.Box { w: .Fill, h: .Hug }) { mut v =>
@@ -382,14 +419,15 @@ priv fn view_track(mut v: ui.View<Msg>, desk: zonda_ui.Desk, track: TimedTrackGr
                 }
             }
         }
-        if track.is_collapsed { return }
+        if !shown.open { return }
+        let count = holds.clips.len()
         v.col(rk.clips, ui.Box { w: .Fill, h: .Hug }) { mut v =>
             probe.name(mut v, rk.clips)
-            if track.clips.is_empty() { view_empty_line(mut v, rk.empty, desk.say("timeline-lane-empty"), NAME_X, t) }
-            let (first, end) = zonda_ui.rows_in_sight(desk, top, track.clips.len(), ROW_H, rows)
+            if count == 0 { view_empty_line(mut v, rk.empty, desk.say("timeline-lane-empty"), NAME_X, t) }
+            let (first, end) = (shown.first, shown.end)
             if first > 0 { v.spacer("above", .Fill, .Fixed { pt: first.to_f32() * ROW_H }) }
-            for i in first..end { view_clip(mut v, desk, track, track.clips[i], keys.claim(layer_clip_item_key(track.track_id, track.clips[i].clip_id)), room) }
-            if end < track.clips.len() { v.spacer("below", .Fill, .Fixed { pt: (track.clips.len() - end).to_f32() * ROW_H }) }
+            for i in first..end { view_clip(mut v, desk, track, clip_node(holds, i, selected), keys.claim(layer_clip_item_key(track.track_id, holds.clips[i].id)), room) }
+            if end < count { v.spacer("below", .Fill, .Fixed { pt: (count - end).to_f32() * ROW_H }) }
         }
     }
 }

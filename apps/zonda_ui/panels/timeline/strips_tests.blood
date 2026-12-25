@@ -1141,3 +1141,53 @@ test "strips: stop_strip_jobs drains pending backlog so worker exits without dec
         assert completed < 10u64
     }
 }
+
+/// The lowest byte first, as a WAV file has it.
+priv fn put_number(mut b: std.bytes.Bytes, v: u64, size: u64) { for i in 0..size { b.push((v >> (8 * i) & 255).to_u8()) } }
+
+/// A sound of `secs` seconds, 8000 samples a second: silent but for a loud part from `from` to `to`.
+fn save_sound(path: str, secs: u64, from: u64, to: u64) needs { std.sys.Fs } fails { std.sys.IoError } {
+    let n = secs * 8000
+    let b = std.bytes.Bytes.with_capacity(n + 44)
+    b.push_str("RIFF"); put_number(mut b, n + 36, 4)
+    b.push_str("WAVEfmt "); for (v, size) in [(16u64, 4u64), (1, 2), (1, 2), (8000, 4), (8000, 4), (1, 2), (8, 2)] { put_number(mut b, v, size) }
+    b.push_str("data"); put_number(mut b, n, 4)
+    for i in 0..n { b.push(if i >= from * 8000 && i < to * 8000 { if i / 10 % 2 == 0 { 28u8 } else { 228u8 } } else { 128u8 }) }
+    std.sys.Fs.write(path, b.view_of())?
+}
+
+test "strips: a sound of more than ten minutes has a waveform" {
+    provide { mix.MixFfi, std.sys.SystemFs, std.sys.Env.Snapshot } {
+        let tmp = std.r#test.TempDir.with_prefix("zonda_long_sound")?
+        defer std.r#test.TempDir.close_quiet(move tmp)
+        std.sys.Fs.make_dir_all(std.path.join(tmp.path(), "assets"))?
+        let dir = zonda.doc.canonicalize_existing(tmp.path())?
+        // Loud in the last of eleven minutes.
+        save_sound("$dir/assets/long.wav", 660, 600, 660)?
+        let bytes = std.sys.Fs.read("$dir/assets/long.wav")?
+        let length = zonda.time.Ticks.from_seconds(660)?
+        let project = zonda.doc.Project.new("Long", "2026-12-16T00:00:00Z")?
+        project.media.insert("m", zonda.doc.SmartMedia { id: "m", kind: .Audio, storage: .CopiedAsset, asset_path: "assets/long.wav", sha256: zonda.doc.sha256_bytes(bytes.view_of()), size_bytes: bytes.len(), width: 0, height: 0, duration: .Some(length) })
+        let wave = load_or_generate_waveform_peaks(dir, project, "m", zonda.time.ZERO, length, 22)?
+        assert wave.peaks.len() == 22
+        for i in 0u64..19 { assert wave.peaks[i] < 0.05f32 }
+        assert wave.peaks[20] > 0.6f32 && wave.peaks[21] > 0.6f32
+    }
+}
+
+test "strips: a sound that is read in parts looks the same as one that is read at once" {
+    provide { mix.MixFfi, std.sys.SystemFs, std.sys.Env.Snapshot } {
+        let tmp = std.r#test.TempDir.with_prefix("zonda_sound_parts")?
+        defer std.r#test.TempDir.close_quiet(move tmp)
+        let path = std.path.join(tmp.path(), "short.wav")
+        save_sound(path, 9, 2, 5)?
+        let length = zonda.time.Ticks.from_seconds(9)?
+        for bins in [7u64, 28, 48] {
+            let whole = peaks_of_source(path, zonda.time.ZERO, length, bins, WAVEFORM_PART_FRAMES) { false }?
+            let parts = peaks_of_source(path, zonda.time.ZERO, length, bins, 70_001) { false }?
+            for i in 0..bins { assert std.f32.abs(whole[i] - parts[i]) <= 0.02f32 }
+        }
+        // Nobody waits for it any more.
+        assert (try peaks_of_source(path, zonda.time.ZERO, length, 28, 70_001) { true }) is .Err(_)
+    }
+}

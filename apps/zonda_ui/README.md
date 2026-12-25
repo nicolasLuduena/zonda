@@ -10,7 +10,7 @@ The frame (top bar with the command bar, three panes, shortcuts, language, the c
 | `desk.blood` | What panels share: `Desk`, `Ask`, `Event`, `Out` |
 | `bridge.blood` | The thread that talks to `zondad` |
 | `widgets.blood`, `signs.blood` | Small pieces that `apps/kit` lacks, and the small signs with their buttons |
-| `pictures.blood` | The thread that makes the small pictures of outputs and files, kept until what they show changes |
+| `pictures.blood` | The thread that makes the small pictures of outputs and files, kept until what they show changes or the window gives them back. A file without a picture (`Nothing`) can be used like any other; only one whose content can't be read (`Unreadable`) can't |
 | `launch.blood`, `main.blood` | Command line, window, headless run |
 
 ## The window
@@ -65,8 +65,9 @@ Good to know:
 - A panel's shortcuts are `v.key(..)` in its view, so they work only while it is drawn. A drawer blocks the keys of what lies below it. The frame's own shortcuts are in `shortcuts` in `frame.blood`.
 - Escape is bound once, in `frame.blood`, and `Shell.escape` says in which order it ends, closes, leaves or lets go. Don't bind it in a panel: a drawer or a field with something to clear first gets its own close message from there.
 - **Following the pointer.** What pointing or focus reveals isn't heard with `v.on_input`, which draws the window anew at every move. `Shell.follow` looks once before each frame at what is under the pointer and what has the keyboard, and tells the panels only when that is another thing. A place it has to know goes into `Shell.watched`. In a `probe.Stage` a test calls `zonda_ui.look` for it.
+- **Previews and the frame.** `desk.preview` is changed only by `Shell.set_preview`, which makes the window draw anew. When an edit keeps exactly what a preview showed, `desk.kept_picture` holds that picture on the canvas until the real one is drawn or the edit is refused. It is no preview: ask `desk.is_previewing()` for that, and `desk.shows_preview_picture()` for whose picture it is.
 - A long list draws only the rows near the visible part: `rows_in_sight`, with `desk.seen`.
-- What has `v.on_drag` hears no click of the pointer. Take an `.End` without a move as the press, and keep `on_click` for the keyboard.
+- What has `v.on_drag` hears no click of the pointer. Take an `.End` without a move as the press, and keep `on_click` for the keyboard. When the project, a drawer or a lost connection ends a drag, remember that the button is still down: the rest of that press does nothing.
 - Text that someone may want to copy, such as an answer or an error, uses `kit.selectable_text` or `kit.selectable_markdown`; an error uses `zonda_ui.banner`. Give the panel a `Text(kit.TextAct)` message and pass it on with `out.answer_text`. There is one selection in the window, in `desk.text`, and Escape forgets it before it lets go of a clip or layer.
 - Drawers use `kit.drawer`. Its close message must `out.ask(.Close)`.
 - `ui` gives the wheel only to the topmost `on_input` under the pointer. A row in a list that listens to the wheel has to send it on itself.
