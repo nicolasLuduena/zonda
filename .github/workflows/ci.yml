@@ -1,0 +1,128 @@
+name: CI
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+
+permissions:
+  contents: read
+
+# A new push to a pull request stops the run for the push before it.
+concurrency:
+  group: ci-${{ github.ref }}
+  cancel-in-progress: ${{ github.event_name == 'pull_request' }}
+
+jobs:
+  pure:
+    name: Pure packages
+    runs-on: ubuntu-26.04
+    timeout-minutes: 45
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - uses: ./.github/actions/setup
+      - name: Check
+        working-directory: pkg
+        run: ../tools/blood check
+      # Only our packages: the vendored ones have advice of their own.
+      - name: Lint
+        working-directory: pkg
+        run: |
+          mapfile -t OURS < <(git ls-files '*/package.blood' | cut -d/ -f1 | grep -vx vendor | sort -u)
+          ../tools/blood lint "${OURS[@]}"
+      - name: Build the daemon and the mock agent that the tests start
+        run: |
+          tools/blood build zondad.main -o out/zondad
+          tools/blood build mock_acp.main -o out/zonda-mock-acp
+      - name: Test
+        working-directory: pkg
+        run: |
+          export ZONDA_DAEMON_BIN=$GITHUB_WORKSPACE/out/zondad ZONDA_MOCK_ACP_BIN=$GITHUB_WORKSPACE/out/zonda-mock-acp
+          ../tools/blood test --slowest 10
+
+  apps:
+    name: Apps (${{ matrix.name }})
+    runs-on: ubuntu-26.04
+    timeout-minutes: 60
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - name: media
+            packages: apps/render apps/text apps/media_import apps/mix apps/export apps/frames apps/player
+          - name: daemon and CLI
+            packages: apps/zondad apps/zonda_cli apps/mock_acp
+          - name: UI
+            packages: apps/zonda_ui
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - uses: ./.github/actions/setup
+      # The UI's tests start both, and the soak check the daemon.
+      - name: Build zondad
+        if: matrix.name != 'media'
+        run: tools/blood build zondad.main -o out/zondad
+      - name: Build the mock agent
+        if: matrix.name == 'UI'
+        run: tools/blood build mock_acp.main -o out/zonda-mock-acp
+      # The tests of apps/media_import copy files in out/. On Btrfs they are cloned, as for many users; the
+      # runner's disk can't do that.
+      - name: Put out/ on Btrfs
+        if: matrix.name == 'media'
+        run: |
+          truncate -s 4G "$RUNNER_TEMP/btrfs"
+          mkfs.btrfs -q "$RUNNER_TEMP/btrfs"
+          mkdir out
+          sudo mount -o loop "$RUNNER_TEMP/btrfs" out
+          sudo chown "$USER" out
+      - name: Test
+        env:
+          PACKAGES: ${{ matrix.packages }}
+        run: |
+          read -ra TARGETS <<< "$PACKAGES"
+          tools/ci-test "${TARGETS[@]}"
+      - name: Soak check
+        if: matrix.name == 'daemon and CLI'
+        run: harness/soak/run check out/zondad
+
+  workflows:
+    name: Security of the workflows
+    runs-on: ubuntu-26.04
+    timeout-minutes: 5
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - name: Run zizmor
+        env:
+          URL: https://github.com/zizmorcore/zizmor/releases/download/v1.33.1/zizmor-x86_64-unknown-linux-gnu.tar.gz
+          SHA: 3e6a301c7a820a2501915f5a9de8c0486da82bdec7965f068477538a98743d43
+        run: |
+          set -euo pipefail
+          curl -fsSL --retry 3 -o "$RUNNER_TEMP/zizmor.tar.gz" "$URL"
+          echo "$SHA  $RUNNER_TEMP/zizmor.tar.gz" | sha256sum --check
+          tar -xzf "$RUNNER_TEMP/zizmor.tar.gz" -C "$RUNNER_TEMP"
+          "$RUNNER_TEMP/zizmor" --offline --config .github/zizmor.yml .github/
+
+  programs:
+    name: CLI, app and tools
+    runs-on: ubuntu-26.04
+    timeout-minutes: 45
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - uses: ./.github/actions/setup
+      - name: Test the tools
+        run: tools/test-tools
+      - name: Test the release scripts
+        run: |
+          python3 scripts/test_release_changeset.py
+          packaging/linux/test-install
+      - name: Build zonda_cli
+        run: tools/blood build zonda_cli.main -o out/zonda_cli
+      - name: Build zonda_ui
+        run: tools/blood build zonda_ui.main -o out/zonda_ui
