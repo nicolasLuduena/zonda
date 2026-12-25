@@ -23,15 +23,20 @@ Read by the Adversarial subagent in `code-review`.
 
 Run heavy builds and large test runs via `tools/heavy` to serialize memory-intensive compiler invocations.
 
+Before `pure-pkg-tests` and `app-tests`, run `tools/blood build zondad.main -o out/zondad && tools/blood build mock_acp.main -o out/zonda-mock-acp`, and set `ZONDA_DAEMON_BIN` and `ZONDA_MOCK_ACP_BIN` to their absolute paths. Without them, live tests pass without running. `tools/ci-test <packages..>` sets both.
+
+Suites with tier `ci` run on GitHub for every pull request. The tests CI leaves out are listed in `tools/ci-test`; run those locally.
+
 | Suite | Command | Tier |
 | --- | --- | --- |
-| `pure-pkg-tests` | `(cd pkg && ../tools/blood test)` | `local` |
-| `pure-pkg-check-lint` | `(cd pkg && ../tools/blood check && ../tools/blood lint <pkg..>)` | `local` |
-| `app-tests` | `tools/heavy tools/blood test apps/render apps/text apps/media_import apps/mix apps/export apps/frames apps/player apps/zondad apps/zonda_cli apps/zonda_ui` | `local` |
-| `build-binaries` | `tools/heavy tools/blood build zondad.main -o out/zondad && tools/heavy tools/blood build zonda_ui.main -o out/zonda_ui && tools/heavy tools/blood build zonda_cli.main -o out/zonda_cli` | `local` |
-| `daemon-soak` | `harness/soak/run check out/zondad` | `local` |
+| `pure-pkg-tests` | `(cd pkg && ../tools/blood test)` | `local`, `ci` |
+| `pure-pkg-check-lint` | `(cd pkg && ../tools/blood check && ../tools/blood lint <pkg..>)` | `local`, `ci` |
+| `app-tests` | `tools/heavy tools/blood test apps/render apps/text apps/media_import apps/mix apps/export apps/frames apps/player apps/zondad apps/zonda_cli apps/zonda_ui apps/mock_acp` | `local`, `ci` |
+| `build-binaries` | `tools/heavy tools/blood build zondad.main -o out/zondad && tools/heavy tools/blood build zonda_ui.main -o out/zonda_ui && tools/heavy tools/blood build zonda_cli.main -o out/zonda_cli` | `local`, `ci` |
+| `daemon-soak` | `harness/soak/run check out/zondad` | `local`, `ci` |
 | `ui-desk-smoke` | Headless Sway `tools/desk run <FLOW.desk> --app out/zonda_ui --project <DIR> --out <OUT>` | `local` |
-| `tool-self-tests` | `tools/test-tools` | `local` |
+| `tool-self-tests` | `tools/test-tools` | `local`, `ci` |
+| `release-scripts` | `python3 scripts/test_release_changeset.py && packaging/linux/test-install` | `local`, `ci` |
 
 ### Frame-budget & render parity tolerances
 
