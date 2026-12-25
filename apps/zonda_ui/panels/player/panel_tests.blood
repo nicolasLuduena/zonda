@@ -486,6 +486,47 @@ test "while it plays the window is never built, and looks as if it had been" {
     }
 }
 
+/// An edit while the film stands still, as a cut or an undo is: nothing else moves the playhead then.
+test "an edit shows the picture that is under the playhead now, without a touch" {
+    provide {
+        ui.WindowHost, player.Media, ui.LinuxGpu, render.Wgpu, render.Memory, render.WgpuCallbacks, std.Unsafe, text.HarfBuzz, text.Memory, text.Pens, text.BundledFiles
+        std.sys.FsSys, std.sys.SystemFs, std.sys.SystemEnv, std.sys.SystemStdio, std.sys.Clock.Live
+    } {
+        let td = std.r#test.TempDir.with_prefix("player_edit")?
+        defer std.r#test.TempDir.close_quiet(move td)
+        let dir = td.path().clone()
+        save_reel(dir)?
+        // Without the length of the medium, the clip may start anywhere in it.
+        let project = zonda.doc.Project.from_json_str(std.sys.Fs.read_text(std.path.join(dir, "zonda.json"))?)?
+        let clip = project.media.get("media-clip")?.clone()
+        clip.duration = .None
+        project.media.insert("media-clip", move clip)
+        let json = project.to_json_pretty()?
+        let app = zonda_ui.Shell.new(zonda_ui.LaunchConfig { layout: .Some(.EditorFirst) }, false)?
+        app.panels.player.sound = .Off
+        app.take_in(.Connected { pid: 1u32, port: 2u16, picture: seen(dir, json, 1)? })
+        app.errands.clear()
+        let sh = ui.Window.open(zonda_ui.WINDOW_W, zonda_ui.WINDOW_H, "player", ui.tokens.Theme.Dark, ui.SurfaceMode.Headless { scale: .Scale1x })
+        defer {
+            app.panels.player.close(mut sh)
+            sh.close()
+        }
+        let w = ui.Scene.open<zonda_ui.Msg>(512, zonda_ui.WINDOW_W, zonda_ui.WINDOW_H)
+        assert refresh(mut app, mut w, mut sh, 1, 600) { app, kind => kind is .Idle && stats(app).drawn == 1 }.done
+        let before = stats(app)
+        // The clip starts half a second later in its file.
+        let edited = json.replace("\"source_in\": 0", "\"source_in\": 352800000")
+        assert edited != json
+        app.take_in(.Synced { ours: true, picture: seen(dir, edited, 2)? })
+        assert refresh(mut app, mut w, mut sh, 1, 300) { app, kind => kind is .Idle && stats(app).drawn > before.drawn }.done
+        assert stats(app).uploads > before.uploads
+        // And its undo.
+        let between = stats(app)
+        app.take_in(.Synced { ours: true, history: true, picture: seen(dir, json, 3)? })
+        assert refresh(mut app, mut w, mut sh, 1, 300) { app, kind => kind is .Idle && stats(app).uploads > between.uploads }.done
+    }
+}
+
 /// Whether an amber line starts at `x`, or one pixel on, for the window rounds it to a whole one.
 priv fn has_line(shot: zonda.picture.RgbaImageBuffer, x: f32, y: f32) -> bool {
     let first = (y.to_u64() * shot.width.to_u64() + x.to_u64()) * 4
