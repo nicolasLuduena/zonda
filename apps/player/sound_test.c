@@ -78,6 +78,22 @@ static int turns_down_without_a_step(void) {
     return 0;
 }
 
+// The volume moved while nothing played: what is heard first already has it.
+static int starts_as_loud_as_asked(void) {
+    two_cues(4 * FADE);
+    S.gain = 0;
+    S.level = 1.0f; // as it was when the film was paused
+    player_sound_volume(0);
+    CHECK(copy(out, 2 * FADE, true) == 2 * FADE);
+    for (uint32_t i = 0; i < 4 * FADE; i++) CHECK(out[i] == 0.0f);
+    two_cues(4 * FADE);
+    S.gain = 0;
+    S.level = 0.0f;
+    player_sound_volume(1000);
+    CHECK(copy(out, FADE, true) == FADE && out[0] > 0.0f && out[FADE] > 0.5f && out[2 * FADE - 1] == 1.0f);
+    return 0;
+}
+
 static int counts_long_times(void) {
     uint64_t year = 365uLL * 86400;
     CHECK(ns_samples(year * 1000000000uLL) == year * SOUND_RATE);
@@ -109,5 +125,5 @@ static int marks_are_whole(void) {
 
 int main(void) {
     return fades_out_before_the_next_cue() | plays_and_skips_no_further_than_its_cue() | never_reads_back() |
-        turns_down_without_a_step() | counts_long_times() | marks_are_whole();
+        turns_down_without_a_step() | starts_as_loud_as_asked() | counts_long_times() | marks_are_whole();
 }

@@ -134,6 +134,7 @@ static uint32_t copy(float *out, uint32_t n, bool up) {
     uint64_t r = atomic_load_explicit(&S.read, memory_order_relaxed), have = left(r);
     uint32_t i = 0;
     float loud = (float)atomic_load_explicit(&loudness, memory_order_relaxed) / 1000.0f;
+    if (up && S.gain == 0) S.level = loud; // what starts from silence starts as loud as it is asked to be
     for (; i < n && i < have && (up || S.gain); i++) {
         if (!up) S.gain--;
         else if (S.gain < FADE) S.gain++;
