@@ -1303,6 +1303,50 @@ test "a_writer_and_a_reader_paused_while_they_wait_for_the_lock_still_get_it" {
     }
 }
 
+// A commit waits for the disk five times while it holds the lock, and the first snapshot makes two commits
+// in a row. On a busy disk that has taken more than the 5 seconds that others used to wait.
+test "a_snapshot_waits_for_another_one_that_a_slow_disk_holds_up_for_7_seconds" {
+    provide { std.sys.Host } {
+        let none: Map<str, str> = Map.new()
+        let proj = make_basic_project_json("Slow", "2026-12-15T10:00:00Z", "Poster", 1)
+        if std.sys.Env.var_non_empty("ZONDA_SNAP_SLOW_DIR") is .Some(dir) {
+            if std.sys.Env.var_non_empty("ZONDA_SNAP_SLOW_READS") is .Some(_) {
+                assert list_snapshots(dir)?.len() >= 1
+            } else {
+                let _ = create_snapshot(dir, proj, none, none, 1, "Worker", .Named, "2026-12-15T10:01:00Z", ParseLimits.default())?
+            }
+            return
+        }
+        let tmp = std.r#test.TempDir.with_prefix("zonda-snap-slow-")?
+        defer close_tmp(move tmp)
+        let dir = make_test_project_dir(tmp, "slow")?
+        let _ = create_snapshot(dir, proj, none, none, 0, "First", .Named, "2026-12-15T10:00:00Z", ParseLimits.default())?
+        let writes = std.sys.command(std.sys.Fs.resolve("/proc/self/exe")?)
+        writes.args = own_args()?
+        writes.env = .Some(["ZONDA_SNAP_SLOW_DIR=${dir}"])
+        writes.timeout_ns = 60_000_000_000
+        let reads = writes.clone()
+        reads.env = .Some(["ZONDA_SNAP_SLOW_DIR=${dir}", "ZONDA_SNAP_SLOW_READS=1"])
+        let quiet = std.sys.SpawnOptions { stdin: .Null, stdout: .Null, stderr: .Null, own_group: false, reset_sigpipe: true }
+        let (wrote, read) = {
+            let holder = bsqlite.Database.open_writer("${dir}/.zonda/history.db", "")?
+            defer bsqlite.Database.close(move holder)
+            let _ = holder.exec("BEGIN IMMEDIATE")?
+            let writer = std.sys.spawn_io(writes, quiet)?
+            let reader = try std.sys.spawn_io(reads, quiet)
+            std.sys.Clock.sleep(std.time.millis(7_000))
+            let freed = try holder.exec("ROLLBACK")
+            let wrote = try writer.wait()
+            let read = reader?.wait()?
+            assert freed is .Ok(_)
+            (wrote?, read)
+        }
+        assert wrote is .Code { code: 0 }
+        assert read is .Code { code: 0 }
+        assert list_snapshots(dir)?.len() == 2
+    }
+}
+
 // A lock that nobody gives up still ends in an error, after about the time asked for.
 test "a_lock_that_is_never_given_up_ends_in_locked_and_writes_nothing" {
     provide { std.sys.Host } {
