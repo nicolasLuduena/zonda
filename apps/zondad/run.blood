@@ -8,7 +8,7 @@ const STOP_MS: u64 = 10_000
 
 /// Runs the daemon until it is asked to stop. `own` is how our workers reach us.
 fn run(mut f: Front, signals: std.sys.SignalWatcher, folder: str, me: Discovery, own: OwnDoor) needs {
-    std.sys.Clock, std.sys.Env, std.sys.Fs, std.sys.Net, std.sys.Poll, std.sys.Process, std.sys.Random, std.sys.Signals, std.sys.Stdio, std.tasks.Tasks,
+    std.os.Libc, std.sys.Clock, std.sys.Env, std.sys.Fs, std.sys.Net, std.sys.Poll, std.sys.Process, std.sys.Random, std.sys.Signals, std.sys.Stdio, std.tasks.Tasks,
     media_import.MediaImportFfi, zonda.https_client.HttpsFfi,
     export.ExportFastFfi, frames.FramesFfi, mix.MixFfi, encode.EncodeFfi, render.Wgpu, render.Memory, render.WgpuCallbacks,
     text.HarfBuzz, text.Memory, text.Pens, text.BundledFiles, std.Unsafe
@@ -29,6 +29,11 @@ fn run(mut f: Front, signals: std.sys.SignalWatcher, folder: str, me: Discovery,
     let agent_cells = std.Vec.zeroed_atomic_u64(AGENT_CELLS)
     let secret_jobs = std.sync.Channel.new<SecretRefreshJob>(0)
     defer { std.sync.Channel.release(move secret_jobs) }
+    let live_media = std.sync.Channel.new<LiveOrder>(0)
+    defer { std.sync.Channel.release(move live_media) }
+    let live_plugins = std.sync.Channel.new<LiveOrder>(0)
+    defer { std.sync.Channel.release(move live_plugins) }
+    let config_dir = f.default_config_dir.clone() ?? ""
     let done = std.sync.Channel.new<Done>(0)
     defer { std.sync.Channel.release(move done) }
     let media_queue = std.sync.Channel.new<MediaJobSpec>(0)
@@ -90,7 +95,17 @@ fn run(mut f: Front, signals: std.sys.SignalWatcher, folder: str, me: Discovery,
                 }
             })
         }
-        workers.push_linear(fork { work_secrets(secret_jobs, done, waker) })
+        for n in 0..3u64 {
+            workers.push_linear(fork {
+                let pc = plugin_cache.share()
+                defer { std.sync.Shared.release_mutex<PluginCache>(move pc) }
+                match n {
+                    0 => work_secrets(secret_jobs, done, waker),
+                    1 => follow_media(live_media, done, waker),
+                    _ => follow_plugins(live_plugins, done, waker, pc, config_dir),
+                }
+            })
+        }
         for _ in 0..EDIT_WORKERS {
             workers.push_linear(fork {
                 let lk = registry_lock.share()
@@ -109,7 +124,7 @@ fn run(mut f: Front, signals: std.sys.SignalWatcher, folder: str, me: Discovery,
             workers.push_linear(fork { work_media_jobs(media_queue, done, commit_lock, cancels, own.clone(), waker) })
         }
         workers.push_linear(fork { work_exports(export_jobs, done, waker, export_cancel) })
-        f.turn(signals, folder, me, jobs, agent_status_jobs, agent_install_jobs, agent_update_jobs, agent_sign_in_jobs, agent_cells, secret_jobs, edit_jobs, transcript_jobs, transcript_stop, tool_jobs, media_queue, cancels, export_jobs, export_cancel, chat_jobs, done)
+        f.turn(signals, folder, me, jobs, agent_status_jobs, agent_install_jobs, agent_update_jobs, agent_sign_in_jobs, agent_cells, secret_jobs, edit_jobs, transcript_jobs, transcript_stop, tool_jobs, media_queue, cancels, export_jobs, export_cancel, chat_jobs, live_media, live_plugins, done)
         // A worker may be asking us for something, and nobody answers any more.
         f.hang_up_all()
         // An agent that is only starting cannot be told to stop. The system ends it with us.
@@ -117,6 +132,8 @@ fn run(mut f: Front, signals: std.sys.SignalWatcher, folder: str, me: Discovery,
             remove_discovery(folder, me)
             std.sys.Process.exit(0)
         }
+        std.sync.Channel.close(live_media)
+        std.sync.Channel.close(live_plugins)
         std.sync.Channel.close(chat_jobs)
         std.sync.Channel.close(tool_jobs)
         std.sync.Channel.close(edit_jobs)
@@ -226,6 +243,8 @@ fn Front.turn(
     export_jobs: std.sync.Channel<ExportRun>,
     export_cancel: std.sync.Shared<std.sync.Atomic<u8>>,
     chat_jobs: std.sync.Channel<ChatJob>,
+    live_media: std.sync.Channel<LiveOrder>,
+    live_plugins: std.sync.Channel<LiveOrder>,
     done: std.sync.Channel<Done>,
 ) needs { std.sys.Clock, std.sys.Fs, std.sys.Net, std.sys.Poll, std.sys.Signals } {
     let events: Vec<std.sys.PollEvent> = []
@@ -245,6 +264,7 @@ fn Front.turn(
         }
         for e in events { f.react(e, signals) }
         f.give_edits(edit_jobs)
+        f.give_live(live_media, live_plugins)
         let given_transcripts = std.mem.take(mut f.transcript_jobs)
         for job in move given_transcripts { let _ = transcript_jobs.send(move job) }
         let given_tools = std.mem.take(mut f.tool_jobs)
