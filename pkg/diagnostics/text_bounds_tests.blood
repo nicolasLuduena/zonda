@@ -1,0 +1,156 @@
+// Text layers are judged by the glyphs that are seen, and only `text_overflow` by the layout box.
+namespace zonda.diagnostics
+
+/// Text 100 by 20 pixels in a box 900 by 40, on a canvas of 1000 by 1000. `title_safe` is 100..900.
+priv const TB_BOX: [f32; 2] = [900.0f32, 40.0f32]
+priv const TB_LEFT: [f32; 4] = [0.0f32, 10.0f32, 100.0f32, 30.0f32]
+priv const TB_CENTER: [f32; 4] = [400.0f32, 10.0f32, 500.0f32, 30.0f32]
+priv const TB_RIGHT: [f32; 4] = [800.0f32, 10.0f32, 900.0f32, 30.0f32]
+
+priv fn tb_at(x: f32, y: f32) -> zonda.doc.Transform2D {
+    zonda.doc.Transform2D { x, y, ..zonda.doc.Transform2D.identity() }
+}
+
+priv fn tb_layer(id: str, transform: zonda.doc.Transform2D) -> zonda.doc.EvaluatedTextLayer {
+    let layer = t_sample_text(id, id, 0.0f32, 0.0f32, .Some(TB_BOX[0]))
+    layer.transform = transform
+    layer
+}
+
+/// Each layer's text is its id, and `bounds` has what each paints in `size`.
+priv fn tb_report(
+    layers: Vec<zonda.doc.EvaluatedTextLayer>,
+    size: [f32; 2],
+    bounds: Vec<[f32; 4]>,
+) -> LayoutDiagnosticReport fails { zonda.proto.ProtoError } {
+    let all: Vec<zonda.doc.EvaluatedLayer> = []
+    for layer in layers { all.push(.Text(layer.clone())) }
+    let config = LayoutDiagnosticsConfig {
+        safe_zones: .Some(SafeZoneBounds.standard_90_80()),
+        ..LayoutDiagnosticsConfig.default()
+    }
+    let next: u64 = 0
+    evaluate_scene_layout_diagnostics_with_captions(
+        t_sample_scene(1000, 1000, move all),
+        config,
+        { _t, _l, _s =>
+            let measured = zonda.doc.TextMeasurement.from(size)
+            measured.visual_bounds = bounds[next]
+            next += 1
+            measured
+        },
+        { _c => zonda.doc.TextMeasurement.from([1.0f32, 1.0f32]) },
+    )?
+}
+
+/// `[left, right, top, bottom, title_safe]` in pixels, zero where nothing is reported.
+priv fn tb_seen(transform: zonda.doc.Transform2D, bounds: [f32; 4]) -> [f32; 5] fails { zonda.proto.ProtoError } {
+    let out: [f32; 5] = [0.0f32, 0.0f32, 0.0f32, 0.0f32, 0.0f32]
+    for d in tb_report([tb_layer("a", transform)], TB_BOX, [bounds])?.diagnostics {
+        match d {
+            .OutOfBounds { edge, overshoot_px, .. } => {
+                let at: u64 = match edge { .Left => 0, .Right => 1, .Top => 2, .Bottom => 3 }
+                out[at] = overshoot_px
+            },
+            .SafeZoneViolation { zone_kind: .TitleSafe, overlap_px, .. } => { out[4] = overlap_px },
+            _ => {},
+        }
+    }
+    out
+}
+
+priv fn tb_close(actual: [f32; 5], expected: [f32; 5]) -> bool {
+    for i in 0..5u64 {
+        if std.f32.abs(actual[i] - expected[i]) > 0.01f32 { return false }
+    }
+    true
+}
+
+test "a wide box in the margin is fine when its glyphs are inside title safe" {
+    let none: [f32; 5] = [0.0f32, 0.0f32, 0.0f32, 0.0f32, 0.0f32]
+    // The boxes cover 150..1050, 50..950 and -50..850.
+    assert tb_seen(tb_at(600.0f32, 500.0f32), TB_LEFT)? == none
+    assert tb_seen(tb_at(500.0f32, 500.0f32), TB_CENTER)? == none
+    assert tb_seen(tb_at(400.0f32, 500.0f32), TB_RIGHT)? == none
+}
+
+test "glyphs over an edge are reported by as much as they cross it" {
+    // Glyphs at 70..170, 880..980 and 850..950.
+    assert tb_close(tb_seen(tb_at(520.0f32, 500.0f32), TB_LEFT)?, [0.0f32, 0.0f32, 0.0f32, 0.0f32, 30.0f32])
+    assert tb_close(tb_seen(tb_at(930.0f32, 500.0f32), TB_CENTER)?, [0.0f32, 0.0f32, 0.0f32, 0.0f32, 80.0f32])
+    assert tb_close(tb_seen(tb_at(500.0f32, 500.0f32), TB_RIGHT)?, [0.0f32, 0.0f32, 0.0f32, 0.0f32, 50.0f32])
+    // Glyphs at -20..80 and 940..1040, and above and below the canvas.
+    assert tb_close(tb_seen(tb_at(430.0f32, 500.0f32), TB_LEFT)?, [20.0f32, 0.0f32, 0.0f32, 0.0f32, 120.0f32])
+    assert tb_close(tb_seen(tb_at(590.0f32, 500.0f32), TB_RIGHT)?, [0.0f32, 40.0f32, 0.0f32, 0.0f32, 140.0f32])
+    assert tb_close(tb_seen(tb_at(500.0f32, 5.0f32), TB_CENTER)?, [0.0f32, 0.0f32, 5.0f32, 0.0f32, 105.0f32])
+    assert tb_close(tb_seen(tb_at(500.0f32, 995.0f32), TB_CENTER)?, [0.0f32, 0.0f32, 0.0f32, 5.0f32, 105.0f32])
+}
+
+test "glyphs that stick out of their box count" {
+    let wide: [f32; 4] = [-30.0f32, 10.0f32, 100.0f32, 30.0f32]
+    assert tb_close(tb_seen(tb_at(450.0f32, 500.0f32), wide)?, [30.0f32, 0.0f32, 0.0f32, 0.0f32, 130.0f32])
+}
+
+test "transforms turn, scale and mirror glyphs around the middle of the box" {
+    let still = tb_at(500.0f32, 500.0f32)
+    // Left-aligned glyphs are 450 to 350 left of the middle. Half the size puts them at 275..325.
+    let half = zonda.doc.Transform2D { scale_x: 0.5f32, scale_y: 0.5f32, ..still }
+    assert tb_close(tb_seen(half, TB_LEFT)?, [0.0f32, 0.0f32, 0.0f32, 0.0f32, 0.0f32])
+    // Twice the size, at -400..-200.
+    let double = zonda.doc.Transform2D { scale_x: 2.0f32, scale_y: 2.0f32, ..still }
+    assert tb_close(tb_seen(double, TB_LEFT)?, [400.0f32, 0.0f32, 0.0f32, 0.0f32, 500.0f32])
+    // Mirrored, they are 350 to 450 right of the middle, at 950..1050.
+    let mirrored = zonda.doc.Transform2D { scale_x: -1.0f32, x: 600.0f32, ..still }
+    assert tb_close(tb_seen(mirrored, TB_LEFT)?, [0.0f32, 50.0f32, 0.0f32, 0.0f32, 150.0f32])
+    // A quarter turn puts them above the middle, at y = -10..90.
+    let quarter = zonda.doc.Transform2D { rotation_deg: 90.0f32, y: 440.0f32, ..still }
+    assert tb_close(tb_seen(quarter, TB_LEFT)?, [0.0f32, 0.0f32, 10.0f32, 0.0f32, 110.0f32])
+    // Half a turn puts them on the right, at 950..1050.
+    let turned = zonda.doc.Transform2D { rotation_deg: 180.0f32, x: 600.0f32, ..still }
+    assert tb_close(tb_seen(turned, TB_LEFT)?, [0.0f32, 50.0f32, 0.0f32, 0.0f32, 150.0f32])
+    // At 45 degrees their far corner, 450 left and 10 down of the middle, is (450 + 10) / sqrt(2) left of it.
+    let slanted = zonda.doc.Transform2D { rotation_deg: 45.0f32, x: 300.0f32, ..still }
+    assert tb_close(tb_seen(slanted, TB_LEFT)?, [25.269f32, 0.0f32, 0.0f32, 0.0f32, 125.269f32])
+}
+
+priv fn tb_collision(first: [f32; 4], second: [f32; 4]) -> Option<(f32, f32)> fails { zonda.proto.ProtoError } {
+    let still = tb_at(500.0f32, 500.0f32)
+    for d in tb_report([tb_layer("a", still), tb_layer("b", still)], TB_BOX, [first, second])?.diagnostics {
+        if d is .TextShapeCollision { overlap_area_px, overlap_ratio, .. } { return .Some((overlap_area_px, overlap_ratio)) }
+    }
+    .None
+}
+
+test "texts collide where their glyphs do" {
+    assert tb_collision(TB_LEFT, TB_RIGHT)?.is_none()
+    assert tb_collision(TB_LEFT, TB_CENTER)?.is_none()
+    let near: [f32; 4] = [440.0f32, 10.0f32, 540.0f32, 30.0f32]
+    let hit = tb_collision(TB_CENTER, near)?
+    assert hit is .Some((area, ratio)) && std.f32.abs(area - 1200.0f32) < 0.01f32 && std.f32.abs(ratio - 0.6f32) < 1e-4f32
+}
+
+test "overflow is still about the layout box" {
+    // The box is 60 wider than `max_width`, and its glyphs are far from every edge.
+    let layer = tb_layer("a", tb_at(500.0f32, 500.0f32))
+    layer.style.max_width = .Some(200.0f32)
+    let report = tb_report([layer], [260.0f32, 40.0f32], [[0.0f32, 10.0f32, 260.0f32, 30.0f32]])?
+    assert report.diagnostics.len() == 1
+    assert report.diagnostics[0] is .TextOverflow { overflow_x_px, overflow_y_px, .. } && overflow_x_px == 60.0f32 && overflow_y_px == 0.0f32
+}
+
+test "text that paints nothing is nowhere" {
+    let nothing: [f32; 4] = [0.0f32, 0.0f32, 0.0f32, 0.0f32]
+    assert tb_seen(tb_at(-300.0f32, -300.0f32), nothing)? == [0.0f32, 0.0f32, 0.0f32, 0.0f32, 0.0f32]
+    assert tb_collision(nothing, TB_LEFT)?.is_none()
+    // Blank text is not even measured.
+    let blank = tb_layer(" \n\t", tb_at(-300.0f32, -300.0f32))
+    blank.layer_id = "blank"
+    assert tb_report([blank], TB_BOX, [])?.diagnostics.is_empty()
+}
+
+test "bounds that are not finite are refused" {
+    for bad in [std.f32.NAN, std.f32.INFINITY] {
+        let result = try tb_seen(tb_at(500.0f32, 500.0f32), [0.0f32, 0.0f32, bad, 10.0f32])
+        assert result is .Err(.InvalidField { field: "text.measured_size", .. })
+    }
+}
