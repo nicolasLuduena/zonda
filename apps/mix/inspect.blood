@@ -1,0 +1,343 @@
+/// Measures what a stretch of a timed Composition sounds like, for `inspect_audio_mix`: the mix as an
+/// Export has it, and each track by itself. Nothing is written.
+namespace mix
+
+/// The longest stretch that is measured at once, which bounds memory and time.
+pub const MAX_INSPECTED_SECONDS: i64 = 300
+/// At most this many times or stretches are in each list of a report.
+pub const MAX_REPORTED_TIMES: u64 = 64
+/// The mix clips where it reaches this level, in dBFS, before the limiter.
+pub const CLIP_DBFS: f64 = -0.1
+/// 10 ms count as silent when nothing in them is louder than this, in dBFS.
+pub const SILENCE_DBFS: f64 = -60.0
+/// Silence that is shorter than this is a pause within a sound.
+pub const MIN_SILENCE_MS: u64 = 500
+
+/// The mix is looked at in steps of 10 ms.
+const STEP_FRAMES: u64 = 480
+const STEP_MS: u64 = 10
+/// Loudness is measured in blocks of 400 ms, one every 100 ms.
+const HOP_FRAMES: u64 = 4800
+const HOPS_PER_BLOCK: u64 = 4
+const ABSOLUTE_GATE_LUFS: f64 = -70.0
+const RELATIVE_GATE_LU: f64 = -10.0
+
+/// A stretch of the timeline in milliseconds. `end_ms` is not in it.
+@derive(Copy, Eq, Show)
+pub struct Span { pub start_ms: u64, pub end_ms: u64 }
+
+/// One track before the limiter, with the gains of the track and its clips.
+@derive(Show)
+pub struct TrackLevels {
+    pub track_id: str
+    pub name: str
+    /// Whether it is a video track, whose clips can have sound of their own.
+    pub is_video: bool
+    /// Whether the whole track is muted, or hidden when it is a video track.
+    pub muted: bool
+    /// Over the steps in which the track sounds. `None` when it never does.
+    pub rms_dbfs: Option<f64>
+    pub peak_dbfs: Option<f64>
+    /// The first ones of `active_count`.
+    pub active: Vec<Span>
+    pub active_count: u64
+}
+
+@derive(Show)
+pub struct AudioMixReport {
+    pub frames: u64
+    /// `None` when all of it is below the gate, or it is shorter than a block of 400 ms.
+    pub integrated_lufs: Option<f64>
+    pub true_peak_dbfs: Option<f64>
+    /// The largest sample, from 0 to 1.
+    pub peak: f64
+    pub peak_dbfs: Option<f64>
+    /// The largest sample before the limiter, which can be over 0.
+    pub unlimited_peak_dbfs: Option<f64>
+    /// The frames in which a channel clips.
+    pub clipped_frames: u64
+    /// When each run of steps that clip starts: the first ones of `clipped_runs`.
+    pub clipped_at_ms: Vec<u64>
+    pub clipped_runs: u64
+    /// The first ones of `silence_count`.
+    pub silence: Vec<Span>
+    pub silence_count: u64
+    pub tracks: Vec<TrackLevels>
+}
+
+/// Mixes the timeline of `composition_id` from `start` up to `end` and measures it.
+pub fn inspect_mix(
+    project_dir: str,
+    project: zonda.doc.Project,
+    composition_id: str,
+    start: zonda.time.Ticks,
+    end: zonda.time.Ticks,
+) -> AudioMixReport needs { MixFfi, std.sys.Fs } fails { MixError } {
+    validate_path(project_dir)?
+    let plan = try { zonda.doc.eval_audio_plan(project, composition_id)? } catch { e => fail MixError.Doc(e) }
+    if start.as_i64() < 0 || end.as_i64() <= start.as_i64() || end.as_i64() > plan.duration.as_i64() {
+        fail MixError.Time(zonda.time.TimeError.InvalidRange { start, end })
+    }
+    if end.as_i64() - start.as_i64() > MAX_INSPECTED_SECONDS * zonda.time.TICKS_PER_SECOND {
+        fail MixError.EncodeFailed { message: "audio range is longer than $MAX_INSPECTED_SECONDS seconds" }
+    }
+    let first = ticks_to_sample_floor(start, TARGET_AUDIO_SAMPLE_RATE)?
+    let last = ticks_to_sample_ceil(end, TARGET_AUDIO_SAMPLE_RATE)?
+    let frames = last - first
+
+    // Tracks that sound, one after the other, so that only one of them is in memory next to the mix.
+    let sum: Vec<f64> = []
+    let statuses: Map<str, SourceAudioProbeStatus> = Map.new()
+    let tracks = tracks_of(project, composition_id)
+    for track in mut tracks {
+        let own: Vec<f64> = []
+        for span in plan.spans {
+            if span.track_id != track.track_id || span.optional_video_audio != track.is_video { continue }
+            // Clips outside are left out even when their files are gone.
+            if span.timeline_in.as_i64() >= end.as_i64() || span.timeline_in.as_i64() + span.duration.as_i64() <= start.as_i64() { continue }
+            add_span(project_dir, project, span, first, last, mut own, mut statuses)?
+        }
+        if own.is_empty() { continue }
+        track.measure(own, first)
+        if sum.is_empty() { sum = move own } else { for i in 0..sum.len() { sum[i] = sum[i] + own[i] } }
+    }
+    measure_mix(sum, frames, first, move tracks)
+}
+
+/// The tracks of a timed Composition that can have sound, not measured yet.
+priv fn tracks_of(project: zonda.doc.Project, composition_id: str) -> Vec<TrackLevels> {
+    let out: Vec<TrackLevels> = []
+    if project.compositions.get_view(composition_id) is .Some(composition) {
+        if composition.body is .Timed { timeline } {
+            for track in timeline.tracks {
+                if track.kind is .Video { out.push(unheard(track.id, track.name, true, !track.visible)) }
+            }
+        }
+    }
+    for track in project.audio_tracks_for(composition_id) { out.push(unheard(track.id, track.name, false, track.muted)) }
+    out
+}
+
+priv fn unheard(id: str, name: str, is_video: bool, muted: bool) -> TrackLevels {
+    TrackLevels { track_id: id.clone(), name: name.clone(), is_video, muted, rms_dbfs: .None, peak_dbfs: .None, active: [], active_count: 0 }
+}
+
+priv fn TrackLevels.measure(mut t: TrackLevels, samples: [f64], first_frame: u64) {
+    let peaks = step_peaks(samples)
+    let sounds = sounding_steps(peaks)
+    let square_sum: f64 = 0.0
+    let count: u64 = 0
+    let silent = from_dbfs(SILENCE_DBFS)
+    let peak: f64 = 0.0
+    for step in 0..peaks.len() {
+        peak = std.num.max(peak, peaks[step])
+        if peaks[step] <= silent { continue }
+        let from = step * STEP_FRAMES * 2
+        let to = std.num.min(from + STEP_FRAMES * 2, samples.len())
+        for i in from..to { square_sum += samples[i] * samples[i] }
+        count += to - from
+    }
+    if count > 0 { t.rms_dbfs = dbfs(std.f64.sqrt(square_sum / count.to_f64())) }
+    t.peak_dbfs = dbfs(peak)
+    t.active_count = sounds.len()
+    t.active = shown_spans(sounds, first_frame, samples.len() / 2)
+}
+
+/// Measures the sum of all tracks, which is empty when nothing sounds, and what the limiter makes of it.
+priv fn measure_mix(sum: [f64], frames: u64, first_frame: u64, move tracks: Vec<TrackLevels>) -> AudioMixReport {
+    let steps = (frames + STEP_FRAMES - 1) / STEP_FRAMES
+    if sum.is_empty() {
+        let all: Vec<(u64, u64)> = [(0u64, steps)]
+        return AudioMixReport {
+            frames, integrated_lufs: .None, true_peak_dbfs: .None, peak: 0.0, peak_dbfs: .None, unlimited_peak_dbfs: .None,
+            clipped_frames: 0, clipped_at_ms: [], clipped_runs: 0, silence: shown_spans(all, first_frame, frames), silence_count: 1, tracks: move tracks,
+        }
+    }
+    let peaks = step_peaks(sum)
+    let clips = from_dbfs(CLIP_DBFS)
+    let clipped_frames: u64 = 0
+    for f in 0..frames { if std.f64.abs(sum[f * 2]) >= clips || std.f64.abs(sum[f * 2 + 1]) >= clips { clipped_frames += 1 } }
+    let clipped_at: Vec<u64> = []
+    let clipped_runs: u64 = 0
+    let unlimited: f64 = 0.0
+    for step in 0..peaks.len() {
+        unlimited = std.num.max(unlimited, peaks[step])
+        if peaks[step] < clips || (step > 0 && peaks[step - 1] >= clips) { continue }
+        clipped_runs += 1
+        if clipped_at.len() < MAX_REPORTED_TIMES { clipped_at.push(step_ms(step, first_frame)) }
+    }
+    let quiet = silent_steps(sounding_steps(peaks), steps)
+
+    let heard: Vec<f32> = Vec.with_capacity(sum.len())
+    let peak = 0.0f32
+    for i in 0..sum.len() {
+        let sample = soft_clip_sample(sum[i])
+        peak = std.num.max(peak, std.f32.abs(sample))
+        heard.push(sample)
+    }
+    AudioMixReport {
+        frames,
+        integrated_lufs: integrated_loudness(heard),
+        true_peak_dbfs: dbfs(std.num.max(true_peak(heard), peak.to_f64())),
+        peak: peak.to_f64(),
+        peak_dbfs: dbfs(peak.to_f64()),
+        unlimited_peak_dbfs: dbfs(unlimited),
+        clipped_frames,
+        clipped_at_ms: move clipped_at,
+        clipped_runs,
+        silence: shown_spans(quiet, first_frame, frames),
+        silence_count: quiet.len(),
+        tracks: move tracks,
+    }
+}
+
+// ---- Steps of 10 ms ----
+
+/// The largest sample of each step. The last step can be shorter.
+priv fn step_peaks(samples: [f64]) -> Vec<f64> {
+    let out: Vec<f64> = []
+    let at: u64 = 0
+    while at < samples.len() {
+        let to = std.num.min(at + STEP_FRAMES * 2, samples.len())
+        let peak: f64 = 0.0
+        for i in at..to { peak = std.num.max(peak, std.f64.abs(samples[i])) }
+        out.push(peak)
+        at = to
+    }
+    out
+}
+
+/// The runs of steps with sound, from the first up to the last, with pauses shorter than
+/// [[MIN_SILENCE_MS]] in them.
+priv fn sounding_steps(peaks: [f64]) -> Vec<(u64, u64)> {
+    let silent = from_dbfs(SILENCE_DBFS)
+    let out: Vec<(u64, u64)> = []
+    for step in 0..peaks.len() {
+        if peaks[step] <= silent { continue }
+        if !out.is_empty() {
+            let (from, to) = out[out.len() - 1]
+            if (step - to) * STEP_MS < MIN_SILENCE_MS { out[out.len() - 1] = (from, step + 1); continue }
+        }
+        out.push((step, step + 1))
+    }
+    out
+}
+
+/// What is between and around `sounds`, except for what is too short. All of it when nothing sounds.
+priv fn silent_steps(sounds: Vec<(u64, u64)>, steps: u64) -> Vec<(u64, u64)> {
+    if sounds.is_empty() { return [(0u64, steps)] }
+    let out: Vec<(u64, u64)> = []
+    let from: u64 = 0
+    for (start, end) in sounds {
+        if (start - from) * STEP_MS >= MIN_SILENCE_MS { out.push((from, start)) }
+        from = end
+    }
+    if (steps - from) * STEP_MS >= MIN_SILENCE_MS { out.push((from, steps)) }
+    out
+}
+
+/// The first runs of steps as times on the timeline, of which `frames` were measured.
+priv fn shown_spans(runs: Vec<(u64, u64)>, first_frame: u64, frames: u64) -> Vec<Span> {
+    let out: Vec<Span> = []
+    for (from, to) in runs {
+        if out.len() >= MAX_REPORTED_TIMES { break }
+        // The last step can end early.
+        let end_frame = first_frame + std.num.min(to * STEP_FRAMES, frames)
+        out.push(Span { start_ms: step_ms(from, first_frame), end_ms: (end_frame + 24) / 48 })
+    }
+    out
+}
+
+/// When a step starts, to the nearest millisecond.
+priv fn step_ms(step: u64, first_frame: u64) -> u64 { (first_frame + step * STEP_FRAMES + 24) / 48 }
+
+// ---- Levels ----
+
+priv fn dbfs(amplitude: f64) -> Option<f64> { if amplitude > 0.0 { .Some(20.0 * std.f64.log10(amplitude)) } else { .None } }
+
+priv fn from_dbfs(level: f64) -> f64 { std.f64.pow(10.0, level / 20.0) }
+
+/// A filter of the second order. `x1` to `y2` are the last two samples that went in and came out.
+priv struct Biquad {
+    b0: f64, b1: f64, b2: f64, a1: f64, a2: f64
+    x1: f64 = 0.0, x2: f64 = 0.0, y1: f64 = 0.0, y2: f64 = 0.0
+}
+
+priv fn Biquad.next(mut q: Biquad, x: f64) -> f64 {
+    let y = q.b0 * x + q.b1 * q.x1 + q.b2 * q.x2 - q.a1 * q.y1 - q.a2 * q.y2
+    q.x2 = q.x1
+    q.x1 = x
+    q.y2 = q.y1
+    q.y1 = y
+    y
+}
+
+/// Integrated loudness of 48 kHz stereo in LUFS (ITU-R BS.1770-4), or `None` when no block of 400 ms is
+/// over the absolute gate.
+priv fn integrated_loudness(samples: [f32]) -> Option<f64> {
+    // The energy of each 100 ms, both channels added.
+    let hops: Vec<f64> = []
+    for _ in 0..samples.len() / 2 / HOP_FRAMES { hops.push(0.0) }
+    for channel in 0..2u64 {
+        // The K-weighting at 48 kHz, from tables 1 and 2 of the recommendation.
+        let shelf = Biquad { b0: 1.53512485958697, b1: -2.69169618940638, b2: 1.19839281085285, a1: -1.69065929318241, a2: 0.73248077421585 }
+        let high_pass = Biquad { b0: 1.0, b1: -2.0, b2: 1.0, a1: -1.99004745483398, a2: 0.99007225036621 }
+        for hop in 0..hops.len() {
+            let energy: f64 = 0.0
+            for frame in hop * HOP_FRAMES..(hop + 1) * HOP_FRAMES {
+                let y = high_pass.next(shelf.next(samples[frame * 2 + channel].to_f64()))
+                energy += y * y
+            }
+            hops[hop] = hops[hop] + energy
+        }
+    }
+    let blocks: Vec<f64> = []
+    for last in HOPS_PER_BLOCK - 1..hops.len() {
+        let energy: f64 = 0.0
+        for back in 0..HOPS_PER_BLOCK { energy += hops[last - back] }
+        blocks.push(energy / (HOPS_PER_BLOCK * HOP_FRAMES).to_f64())
+    }
+    let loud = mean_above(blocks, ABSOLUTE_GATE_LUFS) ?? return .None
+    let gated = mean_above(blocks, std.num.max(loudness(loud) + RELATIVE_GATE_LU, ABSOLUTE_GATE_LUFS)) ?? return .None
+    .Some(loudness(gated))
+}
+
+priv fn loudness(mean_square: f64) -> f64 { -0.691 + 10.0 * std.f64.log10(mean_square) }
+
+/// The mean of the blocks that are louder than `gate`.
+priv fn mean_above(blocks: Vec<f64>, gate: f64) -> Option<f64> {
+    let sum: f64 = 0.0
+    let count: u64 = 0
+    for block in blocks { if block > 0.0 && loudness(block) > gate { sum += block; count += 1 } }
+    if count == 0 { .None } else { .Some(sum / count.to_f64()) }
+}
+
+const TAPS: u64 = 12
+/// Two of the four phases of the 4x interpolation filter of BS.1770-4, annex 2. The other two are these
+/// backwards.
+const PHASES: [[f64; 12]; 2] = [
+    [0.0017089843750, 0.0109863281250, -0.0196533203125, 0.0332031250000, -0.0594482421875, 0.1373291015625, 0.9721679687500, -0.1022949218750, 0.0476074218750, -0.0266113281250, 0.0148925781250, -0.0083007812500],
+    [-0.0291748046875, 0.0292968750000, -0.0517578125000, 0.0891113281250, -0.1665039062500, 0.4650878906250, 0.7797851562500, -0.2003173828125, 0.1015625000000, -0.0582275390625, 0.0330810546875, -0.0189208984375],
+]
+
+/// The largest amplitude between the samples of 48 kHz stereo, at four times the rate.
+priv fn true_peak(samples: [f32]) -> f64 {
+    let peak: f64 = 0.0
+    let frames = samples.len() / 2
+    for channel in 0..2u64 {
+        // The samples a point lies among, once for each direction of the filter, and silence around all.
+        for end in 0..frames + TAPS - 1 {
+            let sums: [f64; 4] = [0.0, 0.0, 0.0, 0.0]
+            for tap in 0..TAPS {
+                if tap > end || end - tap >= frames { continue }
+                let x = samples[(end - tap) * 2 + channel].to_f64()
+                sums[0] = sums[0] + x * PHASES[0][tap]
+                sums[1] = sums[1] + x * PHASES[1][tap]
+                sums[2] = sums[2] + x * PHASES[1][TAPS - 1 - tap]
+                sums[3] = sums[3] + x * PHASES[0][TAPS - 1 - tap]
+            }
+            for i in 0..4u64 { peak = std.num.max(peak, std.f64.abs(sums[i])) }
+        }
+    }
+    peak
+}
