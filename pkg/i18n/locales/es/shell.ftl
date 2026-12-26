@@ -689,7 +689,7 @@ updater-installed-label = Reiniciar para v{ $version }
 updater-error-button = Error al actualizar
 updater-error-tooltip = { $reason } — Haz clic para reintentar
 updater-export-in-progress = Espera a que terminen las exportaciones activas antes de reiniciar para actualizar.
-updater-unsaved-copy-doc = Guarda o descarta los cambios sin guardar de tu documento de copy antes de reiniciar para actualizar.
+updater-unsaved-copy-doc = Guarda o descarta lo que cambiaste en el texto y reinicia para actualizar.
 
 # W0-6 Inspector contextual y W0-7 Zoom / Paneo del lienzo
 inspector-layer-locked-hint = Desbloquea esta capa para cambiarla.
@@ -749,11 +749,11 @@ turn-receipt-summary-variables = { $count ->
    *[other] { $count } variables
 }
 turn-receipt-summary-copy-docs = { $count ->
-    [one] 1 documento de texto
-   *[other] { $count } documentos de texto
+    [one] 1 texto
+   *[other] { $count } textos
 }
 turn-receipt-summary-generic = Proyecto actualizado
-turn-receipt-undo-success = Turno deshecho y restaurada la Rev. { $rev }
+turn-receipt-undo-success = Como estaba antes de este pedido
 turn-receipt-undo-failed = No se pudo volver atrás: { $reason }
 turn-receipt-err-no-snapshot = No se guardó ninguna versión de antes de este pedido.
 viewport-compare-before = Antes

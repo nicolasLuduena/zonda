@@ -689,7 +689,7 @@ updater-installed-label = Restart for v{ $version }
 updater-error-button = Update failed
 updater-error-tooltip = { $reason } — Click to retry
 updater-export-in-progress = Wait for active exports to finish before restarting for an update.
-updater-unsaved-copy-doc = Save or discard your unsaved Copy Doc edits before restarting for an update.
+updater-unsaved-copy-doc = Save or discard what you changed in the caption, then restart to update.
 
 # W0-6 Selection-driven Inspector & W0-7 Canvas Zoom / Pan
 inspector-layer-locked-hint = Unlock this layer to change it.
@@ -749,11 +749,11 @@ turn-receipt-summary-variables = { $count ->
    *[other] { $count } variables
 }
 turn-receipt-summary-copy-docs = { $count ->
-    [one] 1 copy doc
-   *[other] { $count } copy docs
+    [one] 1 caption
+   *[other] { $count } captions
 }
 turn-receipt-summary-generic = Project updated
-turn-receipt-undo-success = Undid turn and restored Rev { $rev }
+turn-receipt-undo-success = Back to how it was before this request
 turn-receipt-undo-failed = Could not go back: { $reason }
 turn-receipt-err-no-snapshot = No version was kept from before this request.
 viewport-compare-before = Before
