@@ -300,6 +300,7 @@ export-state-completed = Done
 export-state-failed = Didn’t work
 export-state-cancelled = Cancelled
 export-job-progress-frames = { $percent }% · frame { $current } of { $total }
+export-job-progress-images = { $percent }% · image { $current } of { $total }
 export-cancel-button = Cancel
 export-reveal-button = Show in folder
 export-reveal-ready = Your file is { $path } in the project’s folder
