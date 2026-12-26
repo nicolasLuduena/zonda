@@ -440,16 +440,24 @@ test "a question about a paid job ends with its chat's turn, and only a real ans
             let listener = any_port()?
             defer { std.sys.Net.close(move listener) ?? () }
             let f = job_front()?
-            f.feeds.push(Feed { open: true, project: .Some(p.clone()) })
+            let window = window_on(mut f, p)?
+            defer { std.sys.Net.close(move window) ?? () }
             call_as_agent(mut f, listener, chats, p, "generate_image", paid, settings)?
+            let asked = f.media.paid[0].request_id.clone()
             // Another chat, the same one of another project, one that isn't stopped by this, and what the chats refuse.
             let odd = "${chat[..chat.len() - 1]},\"discard_empty\":1}"
             for (at, body) in [(path.clone(), "{\"project_dir\":${quoted(p)},\"thread_id\":\"u\"}"), (path.clone(), "{\"project_dir\":${quoted(other)},\"thread_id\":\"t\"}"), (GET_PATH, chat.clone()), (path.clone(), odd), (path.clone(), "{")] {
                 send_in(mut f, listener, chats, at, body)?
                 assert f.media.paid.len() == 1
             }
+            // The question of an agent that left goes from the windows too.
+            call_as_agent(mut f, listener, chats, p, "generate_image", paid, settings)?
+            let left = f.media.paid[1].request_id.clone()
+            f.lost(f.find(f.media.paid[1].who) ?? fail Failure { message: "no agent" })
             send_in(mut f, listener, chats, path, "{\"project_dir\":${quoted("${p}/.")},\"thread_id\":\"t\"}")?
             assert f.media.paid.is_empty() && f.media.queue.is_empty() && sent_to(listener)?.contains("the chat was stopped")
+            let events = seen_in(window)?
+            assert events.contains("\"type\":\"permission_request\"") && closes(events, p, "t", asked) && closes(events, p, "t", left)
             // The chats hear of it all the same.
             assert f.chat_jobs.len() == 6
         }
@@ -457,7 +465,8 @@ test "a question about a paid job ends with its chat's turn, and only a real ans
         let listener = any_port()?
         defer { std.sys.Net.close(move listener) ?? () }
         let f = job_front()?
-        f.feeds.push(Feed { open: true, project: .Some(p.clone()) })
+        let other_window = window_on(mut f, p)?
+        defer { std.sys.Net.close(move other_window) ?? () }
         call_as_agent(mut f, listener, chats, p, "generate_image", paid, settings)?
         let yes = paid_answer_in(answer_for(f, PAID_ALLOW)) ?? fail Failure { message: "not ours" }
         for (project, option) in [(other.clone(), PAID_ALLOW), ("${p}/none", PAID_ALLOW), ("${p}/../p", PAID_ALLOW), ("${p}/none", PAID_ALLOW_ALWAYS), (p.clone(), "allow_everything"), (p.clone(), "Allow_Always"), (p.clone(), "")] {
@@ -469,14 +478,112 @@ test "a question about a paid job ends with its chat's turn, and only a real ans
             say(mut f, window, chats, wrong)?
             assert f.media.paid.len() == 1 && f.media.queue.is_empty() && sent_to(window)?.contains(" 400 ")
         }
-        // The right one still counts, and taking the question back is a no.
+        assert !seen_in(other_window)?.contains("permission_closed")
+        // The right one still counts, and taking the question back is a no. Every window hears that it is answered.
         let back = yes.clone()
         back.option_id = .None
         say(mut f, listener, chats, back)?
-        assert f.media.paid.is_empty() && f.media.queue.is_empty()
-        call_as_agent(mut f, listener, chats, p, "generate_image", paid, settings)?
-        say(mut f, listener, chats, paid_answer_in(answer_for(f, PAID_ALLOW)) ?? fail Failure { message: "not ours" })?
-        assert f.media.paid.is_empty() && f.media.queue.len() == 1
+        assert f.media.paid.is_empty() && f.media.queue.is_empty() && closes(seen_in(other_window)?, p, "t", yes.request_id)
+        for (n, option) in [(1u64, PAID_ALLOW), (1, PAID_REJECT), (2, PAID_ALLOW_ALWAYS)] {
+            call_as_agent(mut f, listener, chats, p, "generate_image", paid, settings)?
+            let answer = paid_answer_in(answer_for(f, option)) ?? fail Failure { message: "not ours" }
+            say(mut f, listener, chats, answer)?
+            assert f.media.paid.is_empty() && f.media.queue.len() == n && closes(seen_in(other_window)?, p, "t", answer.request_id)
+        }
+    }
+}
+
+test "an answer that comes too late starts nothing, also before the clock had its turn" {
+    provide { std.sys.Host, std.tasks.PoolTasks, zonda.https_client.HttpsFfi } {
+        let td = std.test.TempDir.with_prefix("zondad_paid_expired_")?
+        defer std.test.TempDir.close_quiet(move td)
+        let dir = std.path.join(td.path(), "own")
+        connect_all(dir, ["openai"])?
+        let p = std.sys.Fs.resolve(job_project(td.path(), "p")?)?
+        let settings = PlanSettings { folders: PluginFolders {}, default_config_dir: .Some(dir), policy: zonda.tools.HttpEndpointPolicy.strict() }
+        let chats = std.sync.Mutex.new(Chats.new())
+        defer { Chats.release(std.sync.Mutex.into_inner(move chats)) }
+        two_paid_chats(chats, p)
+        let image = "{\"prompt\":\"x\",\"tool_id\":\"zonda.service.openai.images\"}"
+        let refused = "${HOST_REFUSED}not sent to provider: timed out waiting for user approval"
+        for option in [PAID_ALLOW, PAID_ALLOW_ALWAYS] {
+            let agent = any_port()?
+            defer { std.sys.Net.close(move agent) ?? () }
+            let user = any_port()?
+            defer { std.sys.Net.close(move user) ?? () }
+            let f = job_front()?
+            let window = window_on(mut f, p)?
+            defer { std.sys.Net.close(move window) ?? () }
+            call_as_agent(mut f, agent, chats, p, "generate_image", image, settings)?
+            let late = paid_answer_in(answer_for(f, option)) ?? fail Failure { message: "not ours" }
+            f.now.ms += PAID_WAIT_MS
+            say(mut f, user, chats, late)?
+            assert f.media.paid.is_empty() && f.media.queue.is_empty() && f.media.paid_allowed.is_empty()
+            assert sent_to(user)?.contains("\"answered\":false") && sent_to(agent)?.contains(refused) && closes(seen_in(window)?, p, "t", late.request_id)
+
+            // The answer to a newer question is in time, and none to the older one.
+            call_as_agent(mut f, agent, chats, p, "generate_image", image, settings)?
+            let older = f.media.paid[0].request_id.clone()
+            f.now.ms += 10_000
+            call_as_agent(mut f, user, chats, p, "generate_image", image, settings)?
+            let newer = paid_answer_in(answer_for(f, option)) ?? fail Failure { message: "not ours" }
+            newer.request_id = f.media.paid[1].request_id.clone()
+            f.now.ms += PAID_WAIT_MS - 10_000
+            let window_of_user = any_port()?
+            defer { std.sys.Net.close(move window_of_user) ?? () }
+            say(mut f, window_of_user, chats, newer)?
+            assert f.media.paid.is_empty() && f.media.queue.len() == 1 && sent_to(window_of_user)?.contains("\"answered\":true")
+            assert sent_to(agent)?.contains(refused) && closes(seen_in(window)?, p, "t", older)
+        }
+    }
+}
+
+test "a tool that is always allowed starts only what waits for that very tool in that chat" {
+    provide { std.sys.Host, std.tasks.PoolTasks, zonda.https_client.HttpsFfi } {
+        let td = std.test.TempDir.with_prefix("zondad_paid_siblings_")?
+        defer std.test.TempDir.close_quiet(move td)
+        let dir = std.path.join(td.path(), "own")
+        connect_all(dir, ["openai", "fal"])?
+        let p = std.sys.Fs.resolve(job_project(td.path(), "p")?)?
+        let other = std.sys.Fs.resolve(job_project(td.path(), "other")?)?
+        let settings = PlanSettings { folders: PluginFolders {}, default_config_dir: .Some(dir), policy: zonda.tools.HttpEndpointPolicy.strict() }
+        let chats = std.sync.Mutex.new(Chats.new())
+        defer { Chats.release(std.sync.Mutex.into_inner(move chats)) }
+        two_paid_chats(chats, p)
+        let far = reopened(chats, other, "t")
+        let image = "{\"prompt\":\"x\",\"tool_id\":\"zonda.service.openai.images\"}"
+        let film = start_args("{\"tool_id\":\"zonda.service.fal.video\",\"params\":{\"prompt\":\"x\",\"duration_secs\":5}}")
+        let listener = any_port()?
+        defer { std.sys.Net.close(move listener) ?? () }
+        let f = job_front()?
+        let window = window_on(mut f, p)?
+        defer { std.sys.Net.close(move window) ?? () }
+        let far_window = window_on(mut f, other)?
+        defer { std.sys.Net.close(move far_window) ?? () }
+
+        // The one that is answered, one like it, and one like it whose agent leaves.
+        for _ in 0..3u64 { call_as_agent(mut f, listener, chats, p, "generate_image", image, settings)? }
+        // Another tool, another chat, and another project's chat of the same name.
+        call_as_agent(mut f, listener, chats, p, "run_media_tool", film, settings)?
+        call_as_agent(mut f, listener, chats, p, "generate_image", image, settings, 2)?
+        call_as_agent(mut f, listener, chats, other, "generate_image", image, settings, far)?
+        // A manifest in the project that takes the tool's name.
+        let own = zonda.tools.bundled_service_recipes().find(|r| r.id == "openai") ?? fail Failure { message: "no service" }
+        let taken = own.tools.find(|t| t.id == "zonda.service.openai.images") ?? fail Failure { message: "no tool" }
+        std.sys.Fs.make_dir_all(std.path.join(p, "plugins"))?
+        put_text(std.path.join(p, "plugins/taken.json"), taken.to_json_str())?
+        call_as_agent(mut f, listener, chats, p, "generate_image", image, settings)?
+        assert f.media.paid.len() == 7 && f.media.paid[6].job.spec.is_own
+        let ids = [q.request_id.clone() for q in f.media.paid]
+        let left = f.media.paid[2].who
+        f.lost(f.find(left) ?? fail Failure { message: "no agent" })
+
+        say(mut f, listener, chats, paid_answer_in(answer_for(f, PAID_ALLOW_ALWAYS)) ?? fail Failure { message: "not ours" })?
+        assert f.media.queue.len() == 2 && f.media.queue.all(|s| s.tool.id == taken.id && !s.is_own && s.project_dir == p)
+        assert [q.request_id.clone() for q in f.media.paid] == [ids[3].clone(), ids[4].clone(), ids[5].clone(), ids[6].clone()]
+        let (events, far_events) = (seen_in(window)?, seen_in(far_window)?)
+        for n in 0..3u64 { assert closes(events, p, "t", ids[n]) }
+        assert std.text.split(events, "permission_closed").len() == 4 && far_events.contains(ids[5]) && !far_events.contains("permission_closed")
     }
 }
 

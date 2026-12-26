@@ -139,6 +139,8 @@ fn paid_answer_in(request: Request) -> Option<ChatPermissionAnswerRequest> {
 /// Client `i` answers for the user. Only the first answer counts. One that is no answer to the question leaves it open.
 fn Front.answer_paid(mut f: Front, i: u64, asked: ChatPermissionAnswerRequest, chats: std.sync.Mutex<Chats>) needs { std.sys.Clock, std.sys.Fs, std.sys.Net, std.sys.Poll } {
     if asked.option_id is .Some(option) && option != PAID_ALLOW && option != PAID_ALLOW_ALWAYS && option != PAID_REJECT { f.answer(i, Reply.error(400, "there is no such option")); return }
+    // The clock's turn may come only after this request: what is too late by now starts nothing, also not as one of the others.
+    f.end_paid()
     let found = f.media.paid.find_index(|q| q.request_id == asked.request_id && q.job.thread == asked.thread_id)
     if found is .Some(at) && project_at(asked.project_dir) != .Some(f.media.paid[at].job.project.clone()) { f.answer(i, Reply.error(400, "the question is about another project")); return }
     let question: Option<PaidQuestion> = if found is .Some(at) { f.media.paid.try_remove(at) } else { .None }
@@ -147,6 +149,8 @@ fn Front.answer_paid(mut f: Front, i: u64, asked: ChatPermissionAnswerRequest, c
     let is_open = question is .Some(q) && f.may_pay(q.job, chats)
     f.answer(i, Reply { status: 200, body: ChatPermissionAnswerResponse { project_dir: asked.project_dir.clone(), thread_id: asked.thread_id.clone(), request_id: asked.request_id.clone(), answered: agent is .Some(_) && is_open }.encode_json() })
     let .Some(q) = move question else { return }
+    // Other windows show it too.
+    f.take_back(q)
     let .Some(n) = agent else { return }
     if !is_open { f.answer(n, chat_closed(q.job.id)); f.settle(n); return }
     let always = asked.option_id == .Some(PAID_ALLOW_ALWAYS)
@@ -193,6 +197,7 @@ fn Front.stop_paid(mut f: Front, request: Request, chats: std.sync.Mutex<Chats>)
     let waiting = std.mem.take(mut f.media.paid)
     for q in move waiting {
         if q.job.project != project || q.job.thread != thread { f.media.paid.push(q); continue }
+        f.take_back(q)
         let .Some(i) = f.find(q.who) else { continue }
         f.answer(i, tool_refusal(q.job.id, "${HOST_REFUSED}the chat was stopped before the user allowed this paid cloud job"))
         f.settle(i)
