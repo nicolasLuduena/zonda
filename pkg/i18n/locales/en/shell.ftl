@@ -1156,6 +1156,7 @@ brand-uses = { $count ->
     [one] Used in 1 place. Without it that keeps its look, and no longer changes with the brand.
    *[other] Used in { $count } places. Without it they keep their look, and no longer change with the brand.
 }
+brand-uses-many = Used in { $count } places. That is too many to take it out at once: give some of them another one first.
 brand-logo-gone = The logo’s picture can’t be found. Find the file again in Media, or press Replace for another one.
 brand-logo-find = Find it in Media
 # The sizes that Zonda brings itself. Those of plugins keep their own names.
