@@ -1,0 +1,97 @@
+/// The player and the timeline where the middle of the window is narrow: what gives way, and that nothing
+/// lies over something else or is cut off.
+namespace zonda_ui.panels.timeline
+
+priv const HOUR_FILM: str = """
+    {"schema_version":1,"title":"Long","created_at":"2026-12-15T00:00:00Z","updated_at":"2026-12-15T00:00:00Z",
+     "media":{"m":{"id":"m","kind":"video","storage":"copied_asset","asset_path":"assets/m.mp4","sha256":"aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa","size_bytes":1024,"width":128,"height":96,"duration":2540160000000}},
+     "compositions":{"c":{"id":"c","name":"Film","body":{"kind":"timed","timeline":{"width":1920,"height":1080,"background":{"r":0.0,"g":0.0,"b":0.0,"a":1.0},"frame_rate":{"num":30,"den":1},"duration":2540160000000,"tracks":[
+       {"id":"v","name":"Video","kind":"video","visible":true,"clips":[
+         {"id":"one","name":"One","media_id":"m","timeline_in":0,"duration":1270080000000,"source_in":0,"playback_rate":{"num":1,"den":1},"opacity":1.0,"transform":{"x":960.0,"y":540.0,"scale_x":1.0,"scale_y":1.0,"rotation_deg":0.0}},
+         {"id":"two","name":"Two","media_id":"m","timeline_in":1270080000000,"duration":1270080000000,"source_in":1270080000000,"playback_rate":{"num":1,"den":1},"opacity":1.0,"transform":{"x":960.0,"y":540.0,"scale_x":1.0,"scale_y":1.0,"rotation_deg":0.0}}]}]}}}},
+     "deliverables":{"d":{"id":"d","name":"Film","composition_id":"c","format":"mp4","width":1920,"height":1080}}}
+    """
+
+priv fn narrow(locale: str, window_w: f32, window_h: f32) -> probe.Stage<zonda_ui.Shell, zonda_ui.Msg> fails { zonda.i18n.Error, zonda.doc.DocError } {
+    let made = make_stage_with_json(HOUR_FILM, "/projects/Long", locale, .Some("d"))?
+    let s: probe.Stage<zonda_ui.Shell, zonda_ui.Msg> = probe.Stage.open(move made.app, window_w, window_h)
+    // A window this narrow starts with its left pane closed. Somebody opens it.
+    s.app.desk.layout.set_viewport_width(window_w)
+    s.app.desk.layout.set_left_open(true)
+    s.scene.invalidate()
+    s.pass(0.1)
+    s
+}
+
+/// Puts the pieces of the transport in a row and says which two lie over each other. The
+/// letters of a stage are wider than the real ones: a long time takes 80 points here and 67 in the window,
+/// so that what touches here has 8 points between it there.
+priv fn too_close(t: probe.Tree) -> str {
+    let end: f64 = -1000.0
+    let before = ""
+    for key in ["video-hud-timecode", "video-transport-duration", "btn-transport-reset", "btn-transport-step-back", "btn-transport-play-pause", "btn-transport-step-forward", "btn-transport-loop", "btn-transport-mute", "video-volume"] {
+        let .Some(e) = t.find(key) else { continue }
+        if e.rect[0] < end { return "$before to $end, $key from ${e.rect[0]}" }
+        end = e.rect[0] + e.rect[2]
+        before = key.clone()
+    }
+    ""
+}
+
+test "at the least width of the middle everything of the player can be read and reached" {
+    for locale in ["en", "es"] {
+        let s = narrow(locale, 860.0, 560.0)?
+        s.app.panels.player.at = secs(1800)
+        s.play("[{\"key\": \"timeline-clip-one\"}]")?
+        let t = s.tree()
+        assert t.warnings == []
+        assert too_close(t) == ""
+        // The time stays, and its tip says the length that had no room.
+        assert (s.get("video-hud-timecode")?.text ?? "").len() == 11
+        assert t.find("video-transport-duration") is .None && (s.get("video-hud-timecode")?.help ?? "").contains("01:00:00.00")
+        // The clip's actions are signs, with their words for whoever points at them or can't see them.
+        for (key, words) in [("btn-timeline-split", "r5-clip-split"), ("btn-timeline-trim-in", "r5-clip-trim-start"), ("btn-timeline-trim-out", "r5-clip-trim-end"), ("btn-timeline-move-left", "r5-clip-earlier"), ("btn-timeline-move-right", "r5-clip-later"), ("btn-timeline-ripple-delete", "r5-clip-remove")] {
+            let e = s.get(key)?
+            assert e.label == .Some(s.app.desk.say(words)) && (e.help ?? "") != "" && e.rect[2] >= 24.0
+        }
+        // The volume is on the mute button: the wheel and the arrows change it.
+        assert t.find("video-volume") is .None && (s.get("btn-transport-mute")?.help ?? "").contains("100")
+        s.play("[{\"type\": \"wheel\", \"key\": \"btn-transport-mute\", \"dy\": -30}]")?
+        assert s.app.panels.player.volume < 1.0f32
+        // And back up again, no further than all of it.
+        for _i in 0..12 { s.play("[{\"type\": \"wheel\", \"key\": \"btn-transport-mute\", \"dy\": 30}]")? }
+        assert s.app.panels.player.volume == 1.0f32
+        // What a drag says fits too, and so does the line that there is without a clip.
+        let at = s.get("timeline-clip-one")?.rect
+        s.play("[{\"type\": \"down\", \"x\": ${at[0] + at[2] - 3.0}, \"y\": ${at[1] + 8.0}}, {\"t\": 0.1, \"type\": \"move\", \"x\": ${at[0] + at[2] - 30.0}, \"y\": ${at[1] + 8.0}}]")?
+        assert s.tree().find("timeline-drag-label") is .Some(_) && s.tree().warnings == []
+        s.play("[{\"type\": \"key\", \"name\": \"Escape\"}]")?
+        s.app.panels.timeline.selected_clip = .None
+        s.scene.invalidate()
+        s.pass(0.1)
+        assert s.tree().warnings == [] && s.tree().find("timeline-hint") is .Some(_)
+    }
+}
+
+test "as the middle gets narrower the volume goes first, then the length, and nothing ever overlaps" {
+    for locale in ["en", "es"] {
+        let (volume, whole, words) = (true, true, true)
+        // From the widest middle down to the least.
+        for window_w in [1700.0f32, 1440.0, 1300.0, 1200.0, 1130.0, 1100.0, 1070.0, 1050.0, 1030.0, 1010.0, 990.0, 970.0, 950.0, 930.0, 910.0, 890.0, 870.0, 860.0] {
+            let s = narrow(locale, window_w, 700.0)?
+            s.play("[{\"key\": \"timeline-clip-one\"}]")?
+            let t = s.tree()
+            assert t.warnings == [] && too_close(t) == ""
+            let has_volume = t.find("video-volume") is .Some(_)
+            let has_whole = t.find("video-transport-duration") is .Some(_)
+            let has_words = s.get("btn-timeline-split")?.rect[2] > 40.0
+            // What went does not come back, and the length outlasts the volume.
+            assert (volume || !has_volume) && (whole || !has_whole) && (words || !has_words) && (has_whole || !has_volume)
+            volume = has_volume
+            whole = has_whole
+            words = has_words
+            if window_w >= 1440.0 { assert has_volume && has_whole && has_words }
+        }
+        assert !volume && !whole && !words
+    }
+}

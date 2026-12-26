@@ -24,7 +24,7 @@ priv const DECK_AND_REEL: str = """
     """
 
 /// The window with the Layers section open and this deliverable selected.
-priv fn layers_window(deliverable: str) -> probe.Stage<zonda_ui.Shell, zonda_ui.Msg> fails { zonda.i18n.Error, zonda.doc.DocError, probe.Refused } {
+fn layers_window(deliverable: str) -> probe.Stage<zonda_ui.Shell, zonda_ui.Msg> fails { zonda.i18n.Error, zonda.doc.DocError } {
     let shell = zonda_ui.Shell.new(zonda_ui.LaunchConfig { deliverable: .Some(deliverable.clone()), layout: .Some(.EditorFirst) }, true)?
     let s: probe.Stage<zonda_ui.Shell, zonda_ui.Msg> = probe.Stage.open(move shell, zonda_ui.WINDOW_W, zonda_ui.WINDOW_H)
     let dir = "/projects/LayersStudio"
@@ -41,7 +41,6 @@ priv fn layers_window(deliverable: str) -> probe.Stage<zonda_ui.Shell, zonda_ui.
     })
     s.scene.invalidate()
     s.pass(0.1)
-    s.play("[{\"key\": \"projects-switcher-trigger\"}, {\"t\": 0.2, \"key\": \"resource-slot-layers\"}]")?
     s
 }
 
@@ -93,8 +92,8 @@ test "a page that changes without the Layers panel still drops the selected laye
 
 test "a clip is selected in the Layers panel and the timeline at once, and is no layer" {
     let s = layers_window("b-reel")?
-    // Before any click it is the timeline's first clip.
-    assert chosen_clips(mut s) == ["layer-clip-item-track-v1-clip-v1", "timeline-clip-clip-v1"]
+    // Before any click it is none: only a person picks a clip.
+    assert chosen_clips(mut s) == []
     tap(mut s, "layer-clip-item-track-ov1-clip-ov1")?
     assert chosen_clips(mut s) == ["layer-clip-item-track-ov1-clip-ov1", "timeline-clip-clip-ov1"]
     assert s.app.panels.timeline.selected_clip is .Some(c) && c.track_id == "track-ov1" && c.clip_id == "clip-ov1" && !c.is_audio
@@ -105,7 +104,7 @@ test "a clip is selected in the Layers panel and the timeline at once, and is no
     assert s.app.desk.layout.selection.selected_layer_id is .None
 }
 
-test "a selected layer is forgotten when a reel opens, so that the reel's clip is marked" {
+test "a selected layer is forgotten when a reel opens, and no clip is marked in its place" {
     let s = layers_window("a-deck")?
     tap(mut s, "layer-item-page-1-box-1")?
     assert s.app.desk.layout.selection.selected_layer_id == .Some("box-1")
@@ -114,25 +113,231 @@ test "a selected layer is forgotten when a reel opens, so that the reel's clip i
     s.scene.invalidate()
     s.pass(0.1)
     assert s.app.desk.layout.selection.selected_layer_id is .None
-    assert chosen_clips(mut s) == ["layer-clip-item-track-v1-clip-v1", "timeline-clip-clip-v1"]
+    assert chosen_clips(mut s) == []
 }
 
-test "track and clip names start in the same column, right after the toggle" {
+test "track and clip names start in the same column, right after the signs" {
     let s = layers_window("b-reel")?
     let t = s.tree()
     assert t.warnings == []
-    let toggle = rect_of(t, "btn-layer-track-toggle-track-v1")
-    let column = toggle[0] + toggle[2] + 6.0
     let panel = rect_of(t, "layers-sidebar-panel")
-    assert std.f64.abs(column - panel[0] - 28.0) < 0.6
+    let column = panel[0] + 30.0
     for name in ["Video 1", "Overlay 1", "Hero Shot", "Brand Bug"] {
         assert text_x(t, name) is .Some(x) && std.f64.abs(x - column) < 0.6
     }
-    // The kind of the track stays at the right edge.
-    let header = rect_of(t, "layer-track-group-track-v1-header")
+    // The whole heading opens and closes its track, and the kind of the track stays at the right edge.
+    let header = rect_of(t, "btn-layer-track-toggle-track-v1")
+    assert header[2] > panel[2] - 1.0
     let kind = s.app.desk.say("timeline-track-video")
     let kind_x = text_x(t, kind)
     assert kind_x is .Some(x) && x > header[0] + header[2] * 0.6
+    tap(mut s, "btn-layer-track-toggle-track-v1")?
+    assert s.tree().find("layer-clip-item-track-v1-clip-v1") is .None && s.tree().find("layer-clip-item-track-ov1-clip-ov1") is .Some(_)
+}
+
+/// The deck, whose first page has `n` boxes, from `box-1` at the back to `box-n` at the front.
+priv fn deck_of(n: u64) -> probe.Stage<zonda_ui.Shell, zonda_ui.Msg> fails { zonda.i18n.Error, zonda.doc.DocError } {
+    let s = layers_window("a-deck")?
+    let project = zonda.doc.Project.from_json_str(DECK_AND_REEL)?
+    if project.compositions.lookup("comp-deck") is .Some(c) && c.body is .Static { pages } {
+        let all = pages.clone()
+        for i in 2u64..=n { all[0].layers.push(zonda.doc.Layer { id: "box-$i", name: "Box $i", ..all[0].layers[0].clone() }) }
+        project.compositions.insert("comp-deck", zonda.doc.Composition { body: .Static { pages: move all }, ..c.clone() })
+    }
+    show(mut s, move project, 2)
+    s
+}
+
+priv fn show(mut s: probe.Stage<zonda_ui.Shell, zonda_ui.Msg>, move project: zonda.doc.Project, revision: u64) {
+    // The words of a caption have no transcript here, which only a file must have.
+    let written = try project.to_json_pretty()
+    let json = if move written is .Ok(text) { text } else { "" }
+    s.app.take_in(.Synced { ours: false, history: false, picture: zonda_ui.Picture {
+        recent: [], mirror: .Some(zonda_ui.Mirror { project_dir: "/projects/LayersStudio", revision, project: move project, project_json: move json }), ws_live: true, commands_json: "", enabled_commands: []
+    } })
+    s.scene.invalidate()
+    s.pass(0.1)
+}
+
+/// Every edit that waits to be sent, as its commands.
+priv fn sent(s: probe.Stage<zonda_ui.Shell, zonda_ui.Msg>) -> Vec<zonda.proto.Command> fails { zonda.proto.ProtoError } {
+    let all: Vec<zonda.proto.Command> = []
+    for e in s.app.errands { if e.ask is .Edit { transaction, .. } { for c in zonda.proto.Transaction.from_json_str(transaction)?.commands { all.push(c.clone()) } } }
+    all
+}
+
+/// The first page's rows from top to bottom.
+priv fn order(mut s: probe.Stage<zonda_ui.Shell, zonda_ui.Msg>, n: u64) -> Vec<u64> {
+    let t = s.tree()
+    let at: Vec<(f64, u64)> = []
+    for i in 1u64..=n { at.push((rect_of(t, "layer-item-page-1-box-$i")[1], i)) }
+    at.sort()
+    let ids: Vec<u64> = []
+    for (_, i) in at { ids.push(i) }
+    ids
+}
+
+test "dragging a row changes the order, which stays where it was dropped until the project says so" {
+    let s = deck_of(4)?
+    assert order(mut s, 4) == [4, 3, 2, 1]
+    let r = s.get("layer-item-page-1-box-4")?.rect
+    let (x, y) = ((r[0] + 60.0).to_f32(), (r[1] + 15.0).to_f32())
+    s.scene.input(mut s.app, .Move { x, y })
+    s.scene.input(mut s.app, .Down { x, y })
+    s.pass(0.05)
+    s.scene.input(mut s.app, .Move { x, y: y + 20.0 })
+    s.scene.input(mut s.app, .Move { x, y: y + 2.0 * ROW_H + 3.0 })
+    s.pass(0.05)
+    assert order(mut s, 4) == [3, 2, 4, 1] && sent(s)? == []
+    s.scene.input(mut s.app, .Up { x, y: y + 2.0 * ROW_H + 3.0 })
+    s.pass(0.05)
+    assert order(mut s, 4) == [3, 2, 4, 1]
+    let after = sent(s)?
+    assert after == [zonda.proto.Command.ReorderLayer { composition_id: "comp-deck", page_id: "page-1", layer_id: "box-4", to_index: 1 }]
+    // It was no click.
+    assert s.app.desk.layout.selection.selected_layer_id is .None
+    // What the project has is what counts.
+    s.app.panels.layers.drag = .None
+    s.scene.invalidate()
+    s.pass(0.05)
+    assert order(mut s, 4) == [4, 3, 2, 1]
+}
+
+test "a locked layer isn't dragged, and a press that shakes is a press" {
+    let s = deck_of(3)?
+    let r = s.get("layer-item-page-1-box-2")?.rect
+    let (x, y) = ((r[0] + 60.0).to_f32(), (r[1] + 15.0).to_f32())
+    s.scene.input(mut s.app, .Move { x, y })
+    s.scene.input(mut s.app, .Down { x, y })
+    s.scene.input(mut s.app, .Move { x: x + 1.0, y: y + 2.0 })
+    assert s.app.panels.layers.drag is .None
+    s.scene.input(mut s.app, .Up { x: x + 1.0, y: y + 2.0 })
+    s.pass(0.05)
+    assert sent(s)? == []
+
+    let project = s.app.desk.mirror
+    let .Some(m) = project else { assert false; return }
+    let locked = m.project.clone()
+    if locked.compositions.lookup("comp-deck") is .Some(c) && c.body is .Static { pages } {
+        let all = pages.clone()
+        all[0].layers[1].locked = true
+        locked.compositions.insert("comp-deck", zonda.doc.Composition { body: .Static { pages: move all }, ..c.clone() })
+    }
+    show(mut s, move locked, 3)
+    s.scene.input(mut s.app, .Down { x, y })
+    s.scene.input(mut s.app, .Move { x, y: y + 40.0 })
+    s.scene.input(mut s.app, .Up { x, y: y + 40.0 })
+    s.pass(0.05)
+    assert sent(s)? == [] && order(mut s, 3) == [3, 2, 1]
+    // Its order buttons can't be pressed either, and say so.
+    assert s.get("btn-layer-move-up-page-1-box-2")?.disabled && s.get("btn-layer-move-down-page-1-box-2")?.disabled
+    assert !s.get("btn-layer-lock-page-1-box-2")?.disabled
+}
+
+test "the keyboard reaches all that pointing does: order, hide and lock" {
+    let s = deck_of(3)?
+    tap(mut s, "layer-item-page-1-box-2")?
+    s.scene.input(mut s.app, .Move { x: 700.0, y: 450.0 })
+    zonda_ui.look(mut s)
+    assert s.app.panels.layers.reached == .Some(("page-1", "box-2"))
+    s.play("[{\"type\": \"key\", \"name\": \"Up\", \"alt\": true}]")?
+    s.play("[{\"type\": \"key\", \"name\": \"Down\", \"alt\": true}]")?
+    let moves: Vec<u64> = []
+    for c in sent(s)? { if c is .ReorderLayer { layer_id: "box-2", to_index, .. } { moves.push(to_index) } }
+    assert moves == [2, 0]
+    s.app.errands.clear()
+    // From the row, Tab goes along its buttons: forward, back, lock, hide.
+    for _ in 0u64..3 { s.play("[{\"type\": \"key\", \"name\": \"Tab\"}]")? }
+    zonda_ui.look(mut s)
+    assert s.get("btn-layer-lock-page-1-box-2")?.focused && s.app.panels.layers.reached == .Some(("page-1", "box-2"))
+    s.play("[{\"type\": \"key\", \"name\": \"Enter\"}]")?
+    s.play("[{\"type\": \"key\", \"name\": \"Tab\"}]")?
+    s.scene.input(mut s.app, .Key { key: .Space })
+    let after = sent(s)?
+    assert after.len() == 2 && after[0] is .SetLayerLock { layer_id: "box-2", locked: true, .. } && after[1] is .SetLayerVisibility { layer_id: "box-2", visible: false, .. }
+}
+
+test "pointing at a row outlines the layer on the canvas, and pointing at the canvas marks the row" {
+    let s = layers_window("a-deck")?
+    assert s.tree().find("canvas-pointed-bounds") is .None
+    let r = s.get("layer-item-page-1-box-1")?.rect
+    s.scene.input(mut s.app, .Move { x: (r[0] + 60.0).to_f32(), y: (r[1] + 15.0).to_f32() })
+    zonda_ui.look(mut s)
+    let line = s.get("canvas-pointed-bounds")?.rect
+    let canvas = s.get("canvas-gpu-viewport")?.rect
+    // 80 by 60 in the middle of a page of 320 by 240.
+    assert std.f64.abs(line[2] / line[3] - 80.0 / 60.0) < 0.01
+    assert std.f64.abs(line[0] + line[2] / 2.0 - canvas[0] - canvas[2] / 2.0) < 1.0 && std.f64.abs(line[1] + line[3] / 2.0 - canvas[1] - canvas[3] / 2.0) < 1.0
+    assert s.app.desk.layout.selection.selected_layer_id is .None && sent(s)? == []
+    // On its buttons too, and not on a layer of a page that isn't shown.
+    let eye = s.get("btn-layer-visibility-page-1-box-1")?.rect
+    s.scene.input(mut s.app, .Move { x: (eye[0] + 11.0).to_f32(), y: (eye[1] + 11.0).to_f32() })
+    zonda_ui.look(mut s)
+    assert s.tree().find("canvas-pointed-bounds") is .Some(_)
+    let other = s.get("layer-item-page-2-box-2")?.rect
+    s.scene.input(mut s.app, .Move { x: (other[0] + 60.0).to_f32(), y: (other[1] + 15.0).to_f32() })
+    zonda_ui.look(mut s)
+    assert s.tree().find("canvas-pointed-bounds") is .None
+
+    s.scene.input(mut s.app, .Move { x: (canvas[0] + canvas[2] / 2.0).to_f32(), y: (canvas[1] + canvas[3] / 2.0).to_f32() })
+    zonda_ui.look(mut s)
+    assert s.app.panels.canvas.pointed_layer == .Some("box-1")
+    s.scene.input(mut s.app, .Move { x: (canvas[0] + canvas[2] / 2.0).to_f32(), y: (canvas[1] + 6.0).to_f32() })
+    zonda_ui.look(mut s)
+    assert s.app.panels.canvas.pointed_layer is .None
+    // It still is what a click picks.
+    s.play("[{\"key\": \"canvas-gpu-viewport\"}]")?
+    assert s.app.desk.layout.selection.selected_layer_id == .Some("box-1")
+}
+
+test "the captions of a reel are one row that opens" {
+    let s = layers_window("b-reel")?
+    let project = zonda.doc.Project.from_json_str(DECK_AND_REEL)?
+    if project.compositions.lookup("comp-reel") is .Some(c) && c.body is .Timed { timeline } {
+        let words: Vec<zonda.doc.Clip> = []
+        for i in 0u64..340 { words.push(zonda.doc.Clip { id: "w$i", name: "word $i", timeline_in: zonda.time.Ticks.new(i.cast_signed() * 2000000), duration: zonda.time.Ticks.new(1000000), ..timeline.tracks[1].clips[0].clone() }) }
+        let with = timeline.clone()
+        with.tracks.push(zonda.doc.Track { id: "track-cap", name: "Captions", kind: .Caption, clips: move words, ..timeline.tracks[1].clone() })
+        project.compositions.insert("comp-reel", zonda.doc.Composition { body: .Timed { timeline: move with }, ..c.clone() })
+    }
+    show(mut s, move project, 2)
+    let t = s.tree()
+    assert t.find("btn-layer-track-toggle-track-cap") is .Some(_) && t.find("layer-clip-item-track-cap-w0") is .None
+    assert text_x(t, "340 words") is .Some(_)
+    // Somebody can see that the clip they picked is in there.
+    tap(mut s, "btn-layer-track-toggle-track-cap")?
+    let open = s.tree()
+    assert open.find("layer-clip-item-track-cap-w0") is .Some(_) && open.find("layer-clip-item-track-cap-w339") is .None
+    tap(mut s, "btn-layer-track-toggle-track-cap")?
+    assert s.tree().find("layer-clip-item-track-cap-w0") is .None
+}
+
+test "of a thousand layers only those near the visible part are there, each in its place" {
+    let s = deck_of(1000)?
+    let first = rect_of(s.tree(), "layer-item-page-1-box-1000")
+    assert s.tree().find("layer-item-page-1-box-500") is .None
+    let panel = rect_of(s.tree(), "layers-tree-list")
+    s.app.desk.seen = .Some((15000.0, 700.0))
+    s.scene.invalidate()
+    s.pass(0.05)
+    let t = s.tree()
+    assert t.find("layer-item-page-1-box-1000") is .None && t.find("layer-item-page-1-box-1") is .None
+    assert std.f64.abs(rect_of(t, "layer-item-page-1-box-500")[1] - first[1] - 500.0 * 30.0) < 0.1
+    assert rect_of(t, "layers-tree-list") == panel
+    // The window finds the part by itself.
+    s.app.desk.seen = .None
+    assert !s.app.follow(probe.Under.of(s.scene, zonda_ui.watched())) && s.app.desk.seen is .Some((from, high)) && from < 0.0 && high > 300.0
+}
+
+test "scrolling draws nothing anew in a list whose rows are all there" {
+    for (n, long) in [(100u64, false), (1000, true)] {
+        let s = deck_of(n)?
+        let _ = s.app.follow(probe.Under.of(s.scene, zonda_ui.watched()))
+        // As if the list had stood further down at the last frame.
+        s.app.desk.seen = .Some((900.0, 700.0))
+        assert s.app.follow(probe.Under.of(s.scene, zonda_ui.watched())) == long
+        assert !s.app.follow(probe.Under.of(s.scene, zonda_ui.watched()))
+    }
 }
 
 test "the Command Palette inserts a shape on the open page, or at the playhead of a reel" {
@@ -176,4 +381,104 @@ priv fn inserted(mut s: probe.Stage<zonda_ui.Shell, zonda_ui.Msg>) -> Vec<zonda.
         }
     }
     all
+}
+
+test "the command bar names what is picked, puts its commands first, and lets it go" {
+    let s = layers_window("a-deck")?
+    tap(mut s, "layer-item-page-1-box-1")?
+    let open = "[{\"type\": \"key\", \"name\": \"k\", \"ctrl\": true}]"
+    s.play(open)?
+    assert s.tree().warnings == []
+    assert s.get("palette-token")?.label is .Some(l) && l.contains("Cover Box")
+    // Every command for the picked layer stands before all the others.
+    let own = 0u64
+    let others = 0u64
+    let can_hide = false
+    for it in s.app.panels.palette.palette.filtered() {
+        if it.item.on_pick { assert others == 0; own += 1 } else { others += 1 }
+        if it.item.action is .ToggleLayerVisibility { assert it.item.on_pick; can_hide = true }
+    }
+    assert own > 1 && others > 0 && can_hide
+    // What is typed counts more than what is picked.
+    s.play("[{\"type\": \"type\", \"text\": \"espa\", \"every\": 0.01}]")?
+    assert s.app.panels.palette.palette.filtered()[0].item.action is .SwitchLocale { .. }
+    // Escape clears what was typed first, and closes the bar the next time.
+    s.play("[{\"type\": \"key\", \"name\": \"Escape\"}]")?
+    assert s.app.desk.overlay == .Some(.Palette) && s.app.panels.palette.palette.query() == ""
+    s.play("[{\"type\": \"key\", \"name\": \"Escape\"}]")?
+    assert s.app.desk.overlay is .None
+    s.play(open)?
+    tap(mut s, "palette-token")?
+    assert s.app.desk.layout.selection.selected_layer_id is .None && s.tree().find("palette-token") is .None
+}
+
+test "the look changes from the command bar, and nothing is cut in either" {
+    let s = layers_window("a-deck")?
+    assert s.app.desk.theme.look == .Dark
+    s.play("[{\"type\": \"key\", \"name\": \"k\", \"ctrl\": true}, {\"t\": 0.05, \"type\": \"type\", \"text\": \"light look\", \"every\": 0.01}, {\"t\": 0.3, \"type\": \"key\", \"name\": \"Enter\"}]")?
+    assert s.app.desk.theme.look == .Light && s.tree().warnings == []
+}
+
+test "a project that changes during a drag ends it for good" {
+    let s = deck_of(4)?
+    let r = s.get("layer-item-page-1-box-4")?.rect
+    let (x, y) = ((r[0] + 60.0).to_f32(), (r[1] + 15.0).to_f32())
+    s.scene.input(mut s.app, .Move { x, y })
+    s.scene.input(mut s.app, .Down { x, y })
+    s.scene.input(mut s.app, .Move { x, y: y + 2.0 * ROW_H })
+    s.pass(0.05)
+    assert s.app.panels.layers.drag is .Some(_)
+    let .Some(m) = s.app.desk.mirror else { assert false; return }
+    show(mut s, m.project.clone(), 3)
+    assert s.app.panels.layers.drag is .None && order(mut s, 4) == [4, 3, 2, 1]
+    // The button is still down.
+    s.scene.input(mut s.app, .Move { x, y: y + 3.0 * ROW_H })
+    s.pass(0.05)
+    assert s.app.panels.layers.drag is .None && order(mut s, 4) == [4, 3, 2, 1]
+    s.scene.input(mut s.app, .Up { x, y: y + 3.0 * ROW_H })
+    s.pass(0.05)
+    assert sent(s)? == [] && s.app.desk.layout.selection.selected_layer_id is .None
+    // The next press is a new one.
+    s.scene.input(mut s.app, .Down { x, y })
+    s.scene.input(mut s.app, .Move { x, y: y + ROW_H })
+    s.scene.input(mut s.app, .Up { x, y: y + ROW_H })
+    s.pass(0.05)
+    assert sent(s)?.len() == 1
+}
+
+test "a layer that is let go outside the list stays where it was" {
+    let s = deck_of(4)?
+    let r = s.get("layer-item-page-1-box-4")?.rect
+    let (x, y) = ((r[0] + 60.0).to_f32(), (r[1] + 15.0).to_f32())
+    for (tx, ty) in [(800.0f32, y + 2.0 * ROW_H), (x, y + 9.0 * ROW_H)] {
+        s.scene.input(mut s.app, .Move { x, y })
+        s.scene.input(mut s.app, .Down { x, y })
+        s.scene.input(mut s.app, .Move { x, y: y + 2.0 * ROW_H })
+        s.pass(0.05)
+        assert order(mut s, 4) == [3, 2, 4, 1]
+        s.scene.input(mut s.app, .Move { x: tx, y: ty })
+        s.pass(0.05)
+        assert order(mut s, 4) == [4, 3, 2, 1]
+        s.scene.input(mut s.app, .Up { x: tx, y: ty })
+        s.pass(0.05)
+        assert sent(s)? == [] && s.app.panels.layers.drag is .None && s.app.desk.layout.selection.selected_layer_id is .None
+    }
+}
+
+test "of two layers whose names in the window are alike, the one under the pointer is meant" {
+    let s = layers_window("a-deck")?
+    let project = zonda.doc.Project.from_json_str(DECK_AND_REEL)?
+    if project.compositions.lookup("comp-deck") is .Some(c) && c.body is .Static { pages } {
+        let all = pages.clone()
+        for id in ["Twin", "twin"] { all[0].layers.push(zonda.doc.Layer { id: id.clone(), name: id.clone(), ..all[0].layers[0].clone() }) }
+        project.compositions.insert("comp-deck", zonda.doc.Composition { body: .Static { pages: move all }, ..c.clone() })
+    }
+    show(mut s, move project, 2)
+    // The frontmost comes first, and the other one gets a name of its own.
+    for (key, id) in [("layer-item-page-1-twin", "twin"), ("layer-item-page-1-twin-dup-2", "Twin")] {
+        let r = s.get(key)?.rect
+        s.scene.input(mut s.app, .Move { x: (r[0] + 60.0).to_f32(), y: (r[1] + 15.0).to_f32() })
+        zonda_ui.look(mut s)
+        assert s.app.panels.layers.pointed == .Some(("page-1", id.clone()))
+    }
 }

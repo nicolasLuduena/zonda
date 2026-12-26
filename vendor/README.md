@@ -16,10 +16,19 @@ Our changes are what `../tools/vendor-blood diff` prints, and nothing else marks
 file reveal via `sd-bus` in `libsystemd`), `pkg/ui/package.blood` (linking `dialog_linux.c`,
 `optional=systemd`, and `linux/third_party/lib`), four lines of `pkg/ui/linux_shell_tests.blood`,
 and two new files: `pkg/ui/window/linux_gpu.blood` and `pkg/ui/window/linux_dialog.blood`.
-Outside the host there are two: `pkg/ui/routing/routes.blood` keeps decorative parts out of the Tab
+Outside the host there are three: `pkg/ui/routing/routes.blood` keeps decorative parts out of the Tab
 order, and `pkg/ui/slab/field.blood`, `routing/ephemera.blood` and `step.blood` let the pointer select
 in single-line fields (`press_field`, `drag_field`), which upstream only places the caret in. The test
-of the latter is in `apps/kit/kit_tests.blood`.
+of that is in `apps/kit/kit_tests.blood`. And in `step.blood` and `routing/ephemera.blood` Space presses the
+control that Tab or a screen reader went to (`tabbed`, `tabbed_press`) before a shortcut of the window with `View.key` gets
+it, as Space is for playing. Upstream asks the shortcuts first, and a view can't know what has the focus.
+The test is in `apps/zonda_ui/panels/player/panel_tests.blood`.
+Emojis: `pkg/ui/linux/emoji_linux.h` (new) finds them in a text and gets their pictures from the system's
+colour font. `text_linux.c` draws them, `ui_text_measure` in `wgpu_linux.c` measures them the same way, and
+`glyph_fs` in `shaders.wgsl.inc` colours them. Upstream has none on Linux: its only other font is DejaVu Sans
+or Noto Sans, and its glyph atlas has one channel. A picture lies in that same atlas as four planes side by
+side, so it takes no more memory. Symbols such as ✓ and ⚠, which Noto Sans lacks, come as letters from the
+first installed font that has them: Noto's two symbol fonts, then the others. The test is `apps/gpu_route/emoji_test.c`.
 `pkg/ui/linux/third_party` also gained:
 
 - `webgpu/webgpu.h` (BSD-3-Clause, © WebGPU-Native developers) and `webgpu/wgpu.h`

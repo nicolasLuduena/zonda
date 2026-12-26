@@ -1,0 +1,206 @@
+/// A clip that is picked, pulled and resized on the picture of a film that stands still. On a real daemon, as in
+/// `preview_tests.blood`.
+namespace zonda_ui
+
+const PINK: [u8; 3] = [230u8, 20u8, 230u8]
+
+/// The reel with its video smaller than the picture, and on it a pink tile for the first half.
+fn save_reel_to_pull(dir: str) needs { std.sys.Fs } fails { std.sys.IoError, std.Malformed, zonda.doc.DocError, zonda.time.TimeError } {
+    save_reel_and_deck(dir)?
+    let pixels: Vec<u8> = []
+    for _i in 0u64..24 * 24 { for c in PINK { pixels.push(c) }; pixels.push(255) }
+    let png = try { zonda.picture.encode_png_bytes(zonda.picture.RgbaImageBuffer { width: 24, height: 24, pixels })? } catch { _ => fail std.Malformed { at: 0 } }
+    std.sys.Fs.write("$dir/assets/pink.png", png)?
+    let p = zonda.doc.Project.from_json_str(std.sys.Fs.read_text("$dir/zonda.json")?)?
+    p.media.insert("pink", zonda.doc.SmartMedia { id: "pink", kind: .Image, storage: .CopiedAsset, asset_path: "assets/pink.png", sha256: zonda.doc.sha256_bytes(png.view_of()), size_bytes: png.len(), width: 24, height: 24 })
+    let .Some(reel) = p.compositions.lookup("comp-reel") else { return }
+    let .Timed { timeline } = reel.body else { return }
+    timeline.tracks[0].clips[0].transform.scale_x = 0.75
+    timeline.tracks[0].clips[0].transform.scale_y = 0.75
+    let video = timeline.tracks[0].clips[0].clone()
+    let pink = zonda.doc.Clip { id: "clip-pink", name: "Pink", media_id: "pink", duration: zonda.time.Ticks.new(video.duration.value / 2), transform: put_at(40.0, 40.0), ..video }
+    timeline.tracks.push(zonda.doc.Track { id: "track-over", name: "Over", kind: .Overlay, visible: true, clips: [move pink] })
+    p.compositions.insert("comp-reel", zonda.doc.Composition { id: "comp-reel", name: "Teaser Reel", body: .Timed { timeline } })
+    std.sys.write_text("$dir/zonda.json", p.to_json_pretty()?)?
+}
+
+/// Where the pink tile is on the canvas, in pixels: left, top, right and bottom.
+fn Eye.pink(e: Eye) -> [i64; 4] needs { ui.WindowHost, std.sys.Fs } fails { Unmet } {
+    let pixels = e.canvas()?
+    let wide = e.slot()[2].to_u64()
+    let found = [100_000i64, 100_000, -1, -1]
+    for i in 0..pixels.len() / 3 {
+        if pixels[i * 3] < 200 || pixels[i * 3 + 1] > 50 || pixels[i * 3 + 2] < 200 { continue }
+        let (x, y) = ((i % wide).to_i64(), (i / wide).to_i64())
+        found = [std.num.min(found[0], x), std.num.min(found[1], y), std.num.max(found[2], x), std.num.max(found[3], y)]
+    }
+    found
+}
+
+fn Eye.down(mut e: Eye, mut app: Shell, x: f32, y: f32) {
+    e.scene.input(mut app, ui.Input.Move { x, y })
+    e.scene.input(mut app, ui.Input.Down { x, y })
+}
+
+fn picked_clip(app: Shell) -> str { if app.desk.selected_timeline_clip is .Some(c) { c.clip_id.clone() } else { "" } }
+
+/// Hears the news until the project has this revision. Every refresh must look like `pulled`.
+fn Eye.settle_film(mut e: Eye, mut app: Shell, pulled: Vec<u8>, revision: u64, orders: std.sync.Channel<Request>, news: std.sync.Channel<News>)
+    needs { ui.WindowHost, ui.LinuxDesktop, std.sys.Clock, std.sys.Fs, std.sys.Stdio, player.Media, ui.LinuxGpu, render.Wgpu, render.Memory, render.WgpuCallbacks, text.TextFfi, std.Unsafe } fails { Unmet } {
+    app.desk.headless = false
+    let until = std.sys.Clock.now() + 20_000_000_000
+    let after: u64 = 0
+    while after < 6 {
+        if app.pump(orders, news, mut e.sh) { e.scene.invalidate() }
+        e.refresh(mut app)
+        sure(parts_apart(e.canvas()?, pulled) == 0, "nothing blinks on the way to the project")?
+        if revision_of(app) == revision && app.panels.canvas.pulled_clip() is .None { after += 1 }
+        sure(std.sys.Clock.now() < until, "the project has the change")?
+        std.sys.Clock.sleep(std.time.millis(2))
+    }
+    app.desk.headless = true
+}
+
+fn try_pull_clip(mut app: Shell, mut eye: Eye, orders: std.sync.Channel<Request>, news: std.sync.Channel<News>, jobs: std.sync.Channel<PreviewJob>, answers: std.sync.Channel<PreviewAnswer>)
+    needs {
+        ui.WindowHost, ui.LinuxDesktop, std.sys.Clock, std.sys.Fs, std.sys.Stdio, player.Media, ui.LinuxGpu
+        render.Wgpu, render.Memory, render.WgpuCallbacks, text.TextFfi, std.Unsafe
+    } fails { Unmet } {
+    // Its numbers stay then when it is let go, so that whole pictures can be compared.
+    app.desk.dev_mode = true
+    app.do_ask(.Layers, .SelectDeliverable(.Some("deliv-reel")))
+    app.do_ask(.Layers, .SelectComposition { id: .Some("comp-reel"), page_id: .None })
+    eye.frames(mut app, orders, news, jobs, answers)
+    eye.frames(mut app, orders, news, jobs, answers)
+    let (seen, slot) = (eye.pink()?, eye.slot())
+    sure(seen[2] - seen[0] > 40, "the tile is on the film")?
+    sure(picked_clip(app) == "" && !eye.has("canvas-handle-top-left"), "nothing is picked to begin with")?
+    let x = (slot[0] + (seen[0] + seen[2]).to_f64() * 0.5).to_f32()
+    let y = (slot[1] + (seen[1] + seen[3]).to_f64() * 0.5).to_f32()
+
+    // The first press picks what lies on top, and plays nothing.
+    eye.down(mut app, x, y)
+    eye.scene.input(mut app, ui.Input.Up { x: x + 1.0, y })
+    eye.frames(mut app, orders, news, jobs, answers)
+    sure(picked_clip(app) == "clip-pink" && !app.panels.player.playing, "a press picks the clip on top")?
+    for key in ["canvas-selection-bounds", "canvas-handle-top-left", "canvas-handle-bottom-right"] { sure(eye.has(key), "$key is on the film")? }
+    // In Developer Mode a line of numbers takes some of the film's room.
+    let (left, top) = eye.point("canvas-selection-bounds", 0.0, 0.0)?
+    let (right, bottom) = eye.point("canvas-selection-bounds", 1.0, 1.0)?
+    let frame = [left.to_f64() - slot[0], top.to_f64() - slot[1], right.to_f64() - slot[0] - 1.0, bottom.to_f64() - slot[1] - 1.0]
+    for i in 0..4 { sure(std.f64.abs(frame[i] - seen[i].to_f64()) < 2.0, "the frame is around the tile, side $i: ${frame[i]}, not ${seen[i]}")? }
+    sure(revision_of(app) == 0, "a press alone changes nothing")?
+
+    // The next one plays, and one more stops. Meanwhile there is nothing to pull at.
+    eye.down(mut app, x, y)
+    eye.scene.input(mut app, ui.Input.Up { x, y })
+    eye.refresh(mut app)
+    eye.refresh(mut app)
+    sure(app.panels.player.playing && !eye.has("canvas-handle-top-left"), "a press on what is picked plays")?
+    eye.down(mut app, x, y)
+    eye.scene.input(mut app, ui.Input.Up { x, y })
+    eye.refresh(mut app)
+    eye.refresh(mut app)
+    sure(!app.panels.player.playing && picked_clip(app) == "clip-pink" && eye.has("canvas-handle-top-left"), "a press on a film that plays stops it")?
+    // Beside the video there is only the ground of the film.
+    let (bx, by) = ((slot[0] + slot[2] * 0.5).to_f32(), (slot[1] + 8.0).to_f32())
+    for plays in [true, false] {
+        eye.down(mut app, bx, by)
+        eye.scene.input(mut app, ui.Input.Up { x: bx, y: by })
+        eye.refresh(mut app)
+        sure(app.panels.player.playing == plays && picked_clip(app) == "clip-pink", "a press on the ground plays and stops")?
+    }
+    app.do_ask(.Timeline, .Seek { ticks: 0, settled: true })
+    eye.frames(mut app, orders, news, jobs, answers)
+
+    // Pulled: in the very refresh after each move it is there, and nothing is asked of the daemon.
+    let first = eye.pink()?
+    eye.down(mut app, x, y)
+    eye.refresh(mut app)
+    app.errands.clear()
+    let slowest: u64 = 0
+    for step in 1i64..7 {
+        eye.scene.input(mut app, ui.Input.Move { x: x + (step * 10).to_f32(), y: y + (step * 6).to_f32() })
+        let begun = std.sys.Clock.now()
+        eye.refresh(mut app)
+        if step > 1 { slowest = std.num.max(slowest, std.sys.Clock.now() - begun) }
+        sure(near_to(first, eye.pink()?, [step * 10, step * 6, step * 10, step * 6]), "the tile is under the pointer after move $step")?
+        sure(app.errands.is_empty() && !app.panels.player.playing, "a move asks nothing")?
+        let _ = app.follow(probe.Under.of(eye.scene, watched()))
+        sure(app.panels.canvas.pointed_layer is .Some(key) && zonda_ui.panels.canvas.clip_of_key(key) is .Some((_, id)) && id == "clip-pink", "the list marks what is pulled")?
+    }
+    std.sys.Stdio.eprintln("pulling a clip: the slowest refresh took ${slowest / 1000} us")
+    let pulled = eye.canvas()?
+    eye.scene.input(mut app, ui.Input.Up { x: x + 60.0, y: y + 36.0 })
+    eye.refresh(mut app)
+    sure(parts_apart(eye.canvas()?, pulled) == 0, "nothing blinks when it is let go")?
+    eye.settle_film(mut app, pulled, 1, orders, news)?
+    sure(!app.panels.player.playing, "letting go plays nothing")?
+    app.do_ask(.Timeline, .Undo)
+    eye.frames(mut app, orders, news, jobs, answers)
+    sure(near_to(first, eye.pink()?, [0, 0, 0, 0]), "one undo brings it back")?
+    let revision = revision_of(app)
+
+    // Escape puts it back at once, and leaves nothing to undo. The rest of the press does nothing.
+    eye.down(mut app, x, y)
+    eye.scene.input(mut app, ui.Input.Move { x: x + 50.0, y })
+    eye.refresh(mut app)
+    sure(near_to(first, eye.pink()?, [50, 0, 50, 0]), "it moves again")?
+    eye.scene.input(mut app, ui.Input.Key { key: .Escape })
+    eye.refresh(mut app)
+    sure(near_to(first, eye.pink()?, [0, 0, 0, 0]), "Escape puts it back")?
+    eye.scene.input(mut app, ui.Input.Move { x: x + 60.0, y })
+    eye.scene.input(mut app, ui.Input.Up { x, y })
+    eye.frames(mut app, orders, news, jobs, answers)
+    sure(near_to(first, eye.pink()?, [0, 0, 0, 0]) && revision_of(app) == revision && !app.panels.player.playing, "and changes nothing")?
+
+    // A corner: also one step.
+    let (hx, hy) = eye.point("canvas-handle-bottom-right", 0.5, 0.5)?
+    eye.down(mut app, hx, hy)
+    eye.scene.input(mut app, ui.Input.Move { x: hx + 40.0, y: hy + 40.0 })
+    eye.refresh(mut app)
+    let larger = eye.pink()?
+    sure(larger[2] - larger[0] > first[2] - first[0] + 25 && larger[3] - larger[1] > first[3] - first[1] + 25, "it grows under the pointer")?
+    eye.scene.input(mut app, ui.Input.Up { x: hx + 40.0, y: hy + 40.0 })
+    // The corner's own color fades for a moment.
+    for _i in 0u64..40 { eye.refresh(mut app) }
+    let grown = eye.canvas()?
+    eye.settle_film(mut app, grown, revision + 1, orders, news)?
+    app.do_ask(.Timeline, .Undo)
+    eye.frames(mut app, orders, news, jobs, answers)
+    sure(near_to(first, eye.pink()?, [0, 0, 0, 0]), "one undo makes it as small as before")?
+
+    // One that isn't picked yet can be pulled at once.
+    app.do_ask(.Timeline, .LetGo)
+    eye.frames(mut app, orders, news, jobs, answers)
+    sure(picked_clip(app) == "" && !eye.has("canvas-handle-top-left"), "nothing is picked")?
+    let before = revision_of(app)
+    eye.down(mut app, x, y)
+    eye.scene.input(mut app, ui.Input.Move { x: x + 30.0, y })
+    eye.refresh(mut app)
+    sure(picked_clip(app) == "clip-pink" && near_to(first, eye.pink()?, [30, 0, 30, 0]), "it is picked and pulled")?
+    // Space plays, and what doesn't stand still can't be pulled.
+    eye.scene.input(mut app, ui.Input.Key { key: .Space })
+    eye.refresh(mut app)
+    sure(app.panels.player.playing && app.panels.canvas.pulled_clip() is .None, "Space plays, and gives up the pull")?
+    eye.scene.input(mut app, ui.Input.Up { x: x + 30.0, y })
+    eye.refresh(mut app)
+    sure(app.panels.player.playing, "letting go doesn't stop it")?
+
+    // It is still picked where it isn't on, but there is nothing to pull.
+    app.do_ask(.Timeline, .Seek { ticks: 705_600_000 * 7 / 10, settled: true })
+    eye.frames(mut app, orders, news, jobs, answers)
+    sure(picked_clip(app) == "clip-pink" && !eye.has("canvas-handle-top-left") && eye.pink()?[2] < 0, "a clip that isn't on has no corners")?
+    sure(revision_of(app) == before, "and nothing was changed")?
+}
+
+test "a clip is picked and pulled on a film that stands still, is let go without a blink, and is one step to undo" {
+    provide {
+        ui.WindowHost, ui.LinuxDesktop, std.os.Libc, std.tasks.PoolTasks, std.sys.Env.Snapshot, std.sys.FsSys, std.sys.SystemFs, std.sys.SystemStdio
+        std.sys.SystemProcess, std.sys.Clock.Live, std.sys.Net.Live, std.sys.Poll.Live, std.sys.Random.Live
+        player.Media, ui.LinuxGpu, render.Wgpu, render.Memory, render.WgpuCallbacks, std.Unsafe, text.HarfBuzz, text.Memory, text.Pens, text.BundledFiles
+        frames.FramesFfi
+    } {
+        assert run_story(.PullClip) == 0
+    }
+}

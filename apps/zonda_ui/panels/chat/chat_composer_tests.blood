@@ -178,17 +178,6 @@ test "fluent_chat_composer_keys_localized_in_en_and_es_without_jargon" {
     assert catalog.set_locale("ja-JP")? == "en"
 }
 
-test "direction_c_kit_enforces_square_opaque_japan_palette_for_composer" {
-    let t = kit.theme()
-    assert kit.RADIUS_SQUARE == 0.0
-    assert t.bg_canvas == ui.Color.from_rgb(0x131112u32, 1.0)
-    assert t.bg_surface == ui.Color.from_rgb(0x1B1819u32, 1.0)
-    assert t.accent_amber == ui.Color.from_rgb(0xE7A43Bu32, 1.0)
-    assert t.text_primary == ui.Color.from_rgb(0xF3ECEAu32, 1.0)
-    assert t.status_ok == ui.Color.from_rgb(0x8CB8C5u32, 1.0)
-    assert t.status_error == ui.Color.from_rgb(0xE72222u32, 1.0)
-}
-
 test "is_elevated_autonomy_mode detects all elevated needles case-insensitively" {
     assert is_elevated_autonomy_mode("auto_approve", "Ask")
     assert is_elevated_autonomy_mode("default", "Auto Approve")
@@ -219,18 +208,23 @@ test "composer_model_effort_mode_pickers_and_dynamic_effort_hide_and_reappear" {
         "chat-composer-bar",
         "chat-composer-input",
         "chat-composer-controls",
+        "btn-composer-ai",
+        "btn-composer-skills",
         "chat-attach-btn",
-        "chat-model-picker-btn",
-        "chat-effort-picker-btn",
         "chat-mode-picker-btn",
         "chat-send-btn",
     ] {
         assert t0.find(key) is .Some(_)
     }
-    assert s.get("chat-model-picker-btn")?.label == .Some("Model: Sonnet 4")
-    assert s.get("chat-effort-picker-btn")?.label == .Some("Effort: Medium")
     assert s.get("chat-mode-picker-btn")?.label == .Some("Mode: Code")
     assert !s.get("chat-send-btn")?.disabled
+
+    // Model and effort are the AI's own: they stand in its menu.
+    assert t0.find("chat-model-picker-btn") is .None && t0.find("chat-effort-picker-btn") is .None
+    s.play("[{\"key\": \"btn-composer-ai\"}]")?
+    assert s.tree().warnings == []
+    assert s.get("chat-model-picker-btn")?.label == .Some("Model: Sonnet 4")
+    assert s.get("chat-effort-picker-btn")?.label == .Some("Effort: Medium")
 
     // Open model picker and switch to `flash-lite`; server responds without effort option.
     s.play("[{\"key\": \"chat-model-picker-btn\"}]")?
@@ -244,7 +238,7 @@ test "composer_model_effort_mode_pickers_and_dynamic_effort_hide_and_reappear" {
     // Apply daemon config response for `flash-lite` -> effort picker hides dynamically.
     s.app.panels.chat.pane.apply_session_config_update(composer_flash_lite_config())
     s.scene.invalidate()
-    s.pass(0.1)
+    s.play("[{\"key\": \"btn-composer-ai\"}]")?
     let t1 = s.tree()
     assert t1.warnings == []
     assert t1.find("chat-model-picker-btn") is .Some(_)
@@ -254,7 +248,7 @@ test "composer_model_effort_mode_pickers_and_dynamic_effort_hide_and_reappear" {
     s.play("[{\"key\": \"chat-model-picker-btn\"}, {\"t\": 0.1, \"key\": \"chat-model-option-opus-4\"}]")?
     s.app.panels.chat.pane.apply_session_config_update(composer_opus_config())
     s.scene.invalidate()
-    s.pass(0.1)
+    s.play("[{\"key\": \"btn-composer-ai\"}]")?
     assert s.tree().find("chat-effort-picker-btn") is .Some(_)
 
     // Switch effort (`max`) and mode (`plan`): waits for daemon confirmation (`TAG_CONFIG:mock`).
@@ -263,6 +257,7 @@ test "composer_model_effort_mode_pickers_and_dynamic_effort_hide_and_reappear" {
     assert s.app.errands.len() == 1
     assert s.app.errands[0].ask is .Call { route: "/v1/chats/start", edits: true, .. }
     // Before daemon confirms, effort stays `Medium` (no unrolled-back optimistic mutation).
+    s.play("[{\"key\": \"btn-composer-ai\"}]")?
     assert s.get("chat-effort-picker-btn")?.label == .Some("Effort: Medium")
     s.app.errands.clear()
 
@@ -442,6 +437,17 @@ test "the composer says when the chosen agent gets a summary, until the message 
     assert !has_recap_notice(mut s)
 }
 
+test "a chat whose messages were all refused for want of a sign-in has nothing to sum up" {
+    let s = composer_stage(zonda_ui.LaunchConfig {})?
+    let thread = unit_empty_thread("out")
+    thread.turns.push(zonda.chats.ChatTurn { turn_id: "turn-1", turn_index: 1, prompt: "Hi", assistant_text: "", status: .Failed, error: .Some(SIGNED_OUT_TURN_ERROR), started_at: "2026-12-24T10:00:00Z" })
+    s.app.panels.chat.pane.apply_thread_snapshot(thread.clone(), .None)
+    assert !has_recap_notice(mut s)
+    thread.turns[0].error = .Some("The agent went away")
+    s.app.panels.chat.pane.apply_thread_snapshot(thread.clone(), .None)
+    assert has_recap_notice(mut s)
+}
+
 priv fn old_chat(id: str) -> zonda.chats.ChatThread {
     let thread = unit_empty_thread(id)
     thread.turns.push(zonda.chats.ChatTurn { turn_id: "turn-1", turn_index: 1, prompt: "Hi", assistant_text: "Hello", status: .Completed, started_at: "2026-12-24T10:00:00Z" })
@@ -596,7 +602,7 @@ test "a message does not stay on its way when the daemon is gone, and the next o
 
     // Nor is that of another project, which has a chat with the same id.
     let (s, tag) = sending_stage()?
-    hear(mut s.app.panels.chat, .ProjectChanged, s.app.desk, mut out)
+    s.app.take_in(.Opened(zonda_ui.panels.connect.a_picture(true)?))
     show_chat(mut s, "one")
     s.app.panels.chat.composer_input = "Second"
     let _ = send(mut s)?
@@ -659,7 +665,7 @@ test "nothing is sent to a chat of another window that has the id of a new one" 
     assert answered(mut s, start, .Err(taken.clone())) == ["/v1/chats/prompt"]
 }
 
-test "failed_prompt_restores_text_only_when_composer_empty_and_restores_attachments" {
+test "failed_prompt_restores_text_after_a_newer_draft_and_restores_attachments" {
     let s = composer_stage(zonda_ui.LaunchConfig { chat_prompt: .Some("Draft prompt") })?
     s.app.panels.chat.pane.stage_local_files(["/tmp/ref.png"])
     s.scene.invalidate()
@@ -670,11 +676,11 @@ test "failed_prompt_restores_text_only_when_composer_empty_and_restores_attachme
     assert s.app.panels.chat.composer_input == ""
     assert s.app.panels.chat.sending[0].prompt == "Draft prompt"
 
-    // Case 1: User already typed a new draft before failure arrives -> keep user's new text, still restore attachment.
+    // Case 1: User already typed a new draft before failure arrives -> keep user's new text, with the failed text after it, and restore attachment.
     s.app.panels.chat.composer_input = "New draft"
     let out = zonda_ui.Out.new()
     hear(mut s.app.panels.chat, .Answer { tag: s.app.panels.chat.sending[0].tag.clone(), result: .Err("daemon busy") }, s.app.desk, mut out)
-    assert s.app.panels.chat.composer_input == "New draft"
+    assert s.app.panels.chat.composer_input == "New draft Draft prompt"
     assert pane_staged_attachments(s.app.panels.chat.pane).len == 1u64
     assert !s.app.panels.chat.is_sending()
 
@@ -689,87 +695,56 @@ test "failed_prompt_restores_text_only_when_composer_empty_and_restores_attachme
     assert s.app.panels.chat.composer_input == "Second attempt"
 }
 
-test "context_bar_agent_switcher_status_problem_actions_and_skills_strip" {
+test "the AI's button names who answers, its menu changes that, and no list of skills stands above the messages" {
     let s = composer_stage(zonda_ui.LaunchConfig {})?
-    s.app.panels.chat.pane.set_active_skills([
-        ActiveSkillBadge { id: "ad-variant-matrix", name: "Ad Variant Matrix", source: "builtin" },
-        ActiveSkillBadge { id: "design-cheat-sheet", name: "Design Cheat Sheet", source: "builtin" },
-        ActiveSkillBadge { id: "hook-writer", name: "Hook Writer", source: "builtin" },
-    ])
     s.app.panels.chat.pane.set_agent_status(.ClaudeCode, .NotInstalled {
         program: "claude-agent-acp",
         package: .Some("@zed-industries/claude-code-acp"),
     })
     s.scene.invalidate()
     s.pass(0.1)
+    assert s.get("btn-composer-ai")?.label is .Some(name) && name.contains("Claude")
 
     let t = s.tree()
     assert t.warnings == []
     for key in [
-        "chat-context-bar",
-        "chat-agent-row",
-        "chat-active-agent-badge",
-        "chat-profile-switcher",
-        "chat-profile-btn-claude-code",
-        "chat-profile-btn-gemini-cli",
-        "chat-profile-btn-codex",
-        "chat-profile-btn-opencode",
-        "chat-agent-status-wrap",
-        "chat-agent-status-not-installed",
-        "chat-agent-problem",
-        "chat-agent-problem-detail",
-        "chat-agent-problem-text",
-        "chat-agent-problem-actions",
-        "chat-agent-install-btn",
-        "chat-agent-recheck-btn",
-        "chat-active-skills-strip",
-        "chat-skills-row-0",
-        "chat-skill-badge-ad-variant-matrix",
-        "chat-skill-badge-design-cheat-sheet",
-        "chat-skills-row-1",
-        "chat-skill-badge-hook-writer",
+        "chat-thread-messages",
+        "btn-composer-skills",
     ] {
         assert t.find(key) is .Some(_)
     }
-    // Mock is omitted unless active.
-    assert t.find("chat-profile-btn-mock") is .None
-    assert s.get("chat-profile-btn-claude-code")?.selected
+    // No list of agents with their states, whatever state one is in.
+    assert t.find("chat-context-bar") is .None && t.find("chat-agent-row") is .None && t.find("ai-menu") is .None
+    assert !collect_texts(t).contains("claude-agent-acp")
+    assert s.get("btn-composer-ai")?.label is .Some(who) && who.contains("Claude")
 
-    // Clicking Install sends mutating `POST /v1/chats/agent-install` (`edits: true`).
-    s.play("[{\"key\": \"chat-agent-install-btn\"}]")?
-    assert s.app.errands.len() == 1
-    assert s.app.errands[0].ask is .Call { route: "/v1/chats/agent-install", edits: true, .. }
-    assert s.tree().find("chat-agent-status-installing") is .Some(_)
-    // While installing, action buttons hide.
-    assert s.tree().find("chat-agent-problem-actions") is .None
-    s.app.errands.clear()
+    s.play("[{\"key\": \"btn-composer-ai\"}]")?
+    let open = s.tree()
+    assert open.warnings == []
+    for key in ["ai-menu", "ai-menu-claude-code", "ai-menu-codex", "ai-menu-gemini-cli", "ai-menu-opencode"] { assert open.find(key) is .Some(_) }
+    // The agent for tests is left out.
+    assert open.find("ai-menu-mock") is .None
+    assert s.get("ai-menu-claude-code")?.selected && !s.get("ai-menu-codex")?.selected
 
-    // Failed state offers Recheck (read-only `call_project`, `edits: false`) without Install.
-    s.app.desk.launch.check_agents = true
-    s.app.panels.chat.pane.set_agent_status(.ClaudeCode, .Failed { reason: "handshake timed out" })
-    s.scene.invalidate()
-    s.pass(0.1)
-    assert s.tree().find("chat-agent-install-btn") is .None
-    assert s.tree().find("chat-agent-recheck-btn") is .Some(_)
-    s.play("[{\"key\": \"chat-agent-recheck-btn\"}]")?
-    assert s.app.errands.len() == 1
-    assert s.app.errands[0].ask is .Call { route: "/v1/chats/agent-status", edits: false, .. }
-
-    // Narrow Editor-First layout wraps cleanly with 0 overflow warnings.
-    s.play("[{\"key\": \"mode-btn-editor-first\"}]")?
-    assert s.tree().warnings == []
+    s.play("[{\"key\": \"ai-menu-codex\"}]")?
+    assert s.tree().find("ai-menu") is .None
+    assert s.app.panels.chat.pane.selected_profile() == .Codex
+    assert s.get("btn-composer-ai")?.label is .Some(who) && who.contains("ChatGPT")
 }
 
-test "agent_status_color_and_wire_codecs" {
-    let t = kit.theme()
-    assert agent_status_color(.Checking, t) == t.text_muted
-    assert agent_status_color(.Installing, t) == t.text_muted
-    assert agent_status_color(.Ready, t) == t.status_ok
-    assert agent_status_color(.NpmMissing, t) == t.status_error
-    assert agent_status_color(.Failed { reason: "x" }, t) == t.status_error
-    assert agent_status_color(.InstallFailed { reason: "x" }, t) == t.status_error
-    assert agent_status_color(.NotInstalled { program: "p", package: .None }, t) == t.status_error
+test "installing an agent is an edit, and looking at one is not" {
+    let s = composer_stage(zonda_ui.LaunchConfig { check_agents: true })?
+    let out = zonda_ui.Out.new()
+    s.app.panels.chat.pane.set_agent_status(.Codex, .NotInstalled { program: "codex-acp", package: .Some("@pkg/codex") })
+    request_chat_agent_install_for(mut s.app.panels.chat, .Codex, s.app.desk, mut out)
+    assert out.asks.len() == 1 && out.asks[0].1 is .Call { route: "/v1/chats/agent-install", edits: true, .. }
+    let look = zonda_ui.Out.new()
+    s.app.panels.chat.pane.set_agent_status(.ClaudeCode, .Failed { reason: "handshake timed out" })
+    request_chat_agent_check_for(mut s.app.panels.chat, .ClaudeCode, s.app.desk, mut look, true)
+    assert look.asks.len() == 1 && look.asks[0].1 is .Call { route: "/v1/chats/agent-status", edits: false, .. }
+}
 
+test "the names of files and the answers of the daemon" {
     assert path_extension_upper("/tmp/photo.png") == "PNG"
     assert path_extension_upper("/tmp/.gitignore") == ""
     assert path_extension_upper("/tmp/README") == ""
@@ -780,13 +755,14 @@ test "agent_status_color_and_wire_codecs" {
         """
     let r1 = decode_agent_status_response(ready_json)
     assert r1 is .Ok(rep)
-        && rep.project_dir == "/p"
+        && rep.project_dir == .Some("/p")
         && rep.profile == .Mock
         && rep.status == .Ready
         && rep.session_config.is_some()
         && rep.prompt_capabilities == .Some(zonda.acp.PromptCapabilities { image: true, audio: false, embedded_context: true })
-    // Rejects missing `project_dir`, non-string `agent_name`/`agent_version`, and unknown fields.
-    assert decode_agent_status_response("{\"profile\":\"mock\",\"state\":\"ready\",\"program\":\"mock-acp\"}") is .Err(_)
+    // A check without a project has no `project_dir`.
+    assert decode_agent_status_response("{\"profile\":\"mock\",\"state\":\"ready\",\"program\":\"mock-acp\"}") is .Ok(free) && free.project_dir is .None && free.status == .Ready
+    // Rejects non-string `project_dir`, non-string `agent_name`/`agent_version`, and unknown fields.
     assert decode_agent_status_response("{\"project_dir\":123,\"profile\":\"mock\",\"state\":\"ready\",\"program\":\"mock-acp\"}") is .Err(_)
     assert decode_agent_status_response("{\"project_dir\":\"/p\",\"profile\":\"mock\",\"state\":\"ready\",\"program\":\"mock-acp\",\"agent_name\":42}") is .Err(_)
     assert decode_agent_status_response("{\"project_dir\":\"/p\",\"profile\":\"mock\",\"state\":\"ready\",\"program\":\"mock-acp\",\"agent_version\":true}") is .Err(_)
@@ -864,16 +840,13 @@ test "U9b-H2: stale-profile TAG_CONFIG reply is ignored and errors leave state u
 
 test "U9b-M3 & U9b-M4: floating popovers do not shift transcript, dismiss on outside click, and ES skills truncate cleanly" {
     let s = composer_stage(zonda_ui.LaunchConfig { locale: .Some("es"), layout: .Some(.EditorFirst) })?
-    s.app.panels.chat.pane.set_active_skills([
-        ActiveSkillBadge { id: "s1", name: "Matriz de variantes de anuncios publicitarios muy extensa", source: "builtin" },
-        ActiveSkillBadge { id: "s2", name: "Hoja de referencia de diseño visual y tipografía", source: "builtin" },
-    ])
+    s.app.panels.chat.picked_skill = .Some(PickedSkill { id: "s1", name: "Matriz de variantes de anuncios publicitarios muy extensa" })
     s.scene.invalidate()
     s.pass(0.1)
 
     let t_es = s.tree()
     assert t_es.warnings == []
-    let badge1 = s.get("chat-skill-badge-s1")?
+    let badge1 = s.get("chat-picked-skill")?
     // Truncated with full name preserved on `.Label`.
     assert badge1.label == .Some("Matriz de variantes de anuncios publicitarios muy extensa")
 
@@ -916,7 +889,7 @@ test "U9b-M5 & U9b-M6: bootstrap runs without commands_json and stale-project ag
         enabled_commands: [],
     }
     shell.take_in(.Connected { pid: 1u32, port: 2u16, picture: move pic })
-    // Even with `commands_json == ""`, bootstrap queued active skills, list, and agent status!
+    // Even with `commands_json == ""`, bootstrap queued active skills and the list, and a look at each AI.
     let saw_skills = false
     let saw_list = false
     let saw_status = false
@@ -924,7 +897,7 @@ test "U9b-M5 & U9b-M6: bootstrap runs without commands_json and stale-project ag
         if e.ask is .Call { tag, .. } {
             if tag == TAG_SKILLS { saw_skills = true }
             if tag == TAG_LIST { saw_list = true }
-            if agent_check_tag_profile(tag).is_some() { saw_status = true }
+            if tag.starts_with("${zonda_ui.panels.connect.TAG_LOOK}:") { saw_status = true }
         }
     }
     assert saw_skills && saw_list && saw_status

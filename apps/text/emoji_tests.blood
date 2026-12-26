@@ -1,0 +1,251 @@
+/// Emojis in canvas text: which font draws what, that they stay whole, their colours, and what is kept.
+namespace text
+
+const FAMILY: str = "\u{1f468}\u{200d}\u{1f469}\u{200d}\u{1f467}\u{200d}\u{1f466}"
+const FLAG: str = "\u{1f1e6}\u{1f1f7}"
+const THUMB: str = "\u{1f44d}\u{1f3fd}"
+const KEYCAP_ONE: str = "1\u{fe0f}\u{20e3}"
+const ENGLAND: str = "\u{1f3f4}\u{e0067}\u{e0062}\u{e0065}\u{e006e}\u{e0067}\u{e007f}"
+
+fn emoji_layer(text: str, size: f32) -> EvaluatedTextLayer {
+    let layer = sample_text_layer(text, "en", .None)
+    layer.style.font_size = size
+    layer
+}
+
+fn placed(mut e: TextEngine, layer: EvaluatedTextLayer) -> Placed needs { TextFfi } fails { TextError } {
+    let l = e.shape(layer.text, layer.style, validate_text_layer(layer)?)?.layout
+    e.place_glyphs(l, 4096, "text")?
+}
+
+fn rasterized(mut e: TextEngine, layer: EvaluatedTextLayer) -> RasterizedText needs { TextFfi } fails { TextError } {
+    let .Some(p) = e.rasterize_text_layer(layer, 4096)? else { fail invalid("nothing drawn") }
+    p
+}
+
+/// The emojis of a text and the letters beside them.
+fn counts(mut e: TextEngine, text: str) -> [u64; 2] needs { TextFfi } fails { TextError } {
+    let p = placed(mut e, emoji_layer(text, 40.0))?
+    let out: [u64; 2] = [0u64, 0]
+    for g in p.glyphs { if p.masks[g.mask].is_picture() { out[0] += 1 } else { out[1] += 1 } }
+    out
+}
+
+test "an emoji of any length is one picture" {
+    provide { HarfBuzz, Memory, Pens, BundledFiles, std.Unsafe } {
+        let e = TextEngine.new()
+        for one in ["\u{1f600}", FAMILY, FLAG, THUMB, KEYCAP_ONE, ENGLAND, "\u{2764}\u{fe0f}", "\u{a9}\u{fe0f}"] {
+            assert counts(mut e, one)? == [1u64, 0]
+            assert counts(mut e, "a${one}b")? == [1u64, 2]
+            // Between letters that run the other way.
+            assert counts(mut e, "\u{5d0}${one}\u{5d1}")? == [1u64, 2]
+        }
+        assert counts(mut e, "${FLAG}${FLAG}${FAMILY}${FAMILY}")? == [4u64, 0]
+        // The plain sign, where the text's font has it. Liberation has no smiling face to fall back on.
+        assert counts(mut e, "\u{a9}\u{fe0e}")? == [0u64, 1]
+        assert counts(mut e, "\u{a9}1#*")? == [0u64, 4]
+        assert counts(mut e, "\u{1f600}\u{fe0e}")? == [1u64, 0]
+        e.close()
+    }
+}
+
+test "the emoji font is opened for an emoji and not before" {
+    provide { HarfBuzz, Memory, Pens, BundledFiles, std.Unsafe } {
+        let e = TextEngine.new()
+        let _ = e.rasterize_text_layer(emoji_layer("Letters \u{2192} \u{a9} 1 \u{6f22}", 40.0), 4096)?
+        let bare = e.fonts.emoji.is_none()
+        let plain = rasterized(mut e, emoji_layer("Letters", 40.0))?
+        let _ = e.rasterize_text_layer(emoji_layer(FLAG, 40.0), 4096)?
+        // The box of U+6F22 is a letter's; U+2192 is in Liberation.
+        assert bare && e.fonts.emoji.is_some()
+        let again = rasterized(mut e, emoji_layer("Letters", 40.0))?
+        assert plain.rgba8 == again.rgba8 && !plain.is_color
+        e.close()
+        e.close()
+    }
+}
+
+test "an emoji is never split by a line, and a line is as tall as without it" {
+    provide { HarfBuzz, Memory, Pens, BundledFiles, std.Unsafe } {
+        let e = TextEngine.new()
+        for one in [FAMILY, FLAG, THUMB, KEYCAP_ONE, ENGLAND] {
+            let layer = emoji_layer("${one}${one}${one}", 40.0)
+            layer.style.max_width = .Some(1.0)
+            let shaped = e.shape(layer.text, layer.style, validate_text_layer(layer)?)?
+            for line in shaped.layout.lines { assert (line.end - line.start) % one.len() == 0 }
+            // A keycap is a number to the rules for lines, which don't end one within a number.
+            assert shaped.layout.lines.len() == 3 || one == KEYCAP_ONE
+        }
+        assert sizes(mut e, emoji_layer("Tall \u{1f600}", 40.0))?[1] == sizes(mut e, emoji_layer("Tall", 40.0))?[1]
+        // Nor by a caption word that starts within it.
+        let budget = WorkBudget.new(MAX_LAYER_WORK)
+        let l = lay_out(mut e.fonts, FAMILY, Paragraph {
+            families: [SANS], look: Look { size: 40.0, weight: 400.0 }
+            spans: [Span { from: 7, to: FAMILY.len(), look: Look { size: 60.0, weight: 700.0, brush: 1 } }]
+        }, mut budget)?
+        assert l.glyph_count == 1
+        e.close()
+    }
+}
+
+test "the colour of a text is not that of its emojis, but how opaque it is" {
+    provide { HarfBuzz, Memory, Pens, BundledFiles, std.Unsafe } {
+        let e = TextEngine.new()
+        let white = emoji_layer("\u{1f534}", 100.0)
+        let blue = white.clone()
+        blue.style.color = zonda.doc.ColorRgba.from_u8(0, 0, 255, 255)
+        let faint = white.clone()
+        faint.style.color = zonda.doc.ColorRgba.from_u8(255, 255, 255, 51)
+        let one = rasterized(mut e, white)?
+        let two = rasterized(mut e, blue)?
+        let three = rasterized(mut e, faint)?
+        assert one.is_color
+        // The middle of a red circle.
+        let at = ((one.height / 2 * one.width + one.width / 2) * 4).to_u64()
+        assert one.rgba8[at] > 180 && one.rgba8[at + 1] < 90 && one.rgba8[at + 3] == 255
+        for i in 0u64..4 { assert two.rgba8[at + i] == one.rgba8[at + i] }
+        assert three.rgba8[at + 3] == 51 && three.rgba8[at] == one.rgba8[at]
+        // Letters beside it have the text's colour.
+        blue.text = "\u{1f534}I"
+        let four = rasterized(mut e, blue)?
+        let solid = false
+        let i: u64 = 0
+        while i < four.rgba8.len() { solid = solid || (four.rgba8[i + 3] == 255 && four.rgba8[i] == 0 && four.rgba8[i + 1] == 0 && four.rgba8[i + 2] == 255); i += 4 }
+        assert solid
+        e.close()
+    }
+}
+
+test "no font is reported as replaced for an emoji" {
+    provide { HarfBuzz, Memory, Pens, BundledFiles, std.Unsafe } {
+        let e = TextEngine.new()
+        let layer = emoji_layer("Hi \u{1f600}", 40.0)
+        assert e.measure_text(layer.text, layer.language, layer.style)?.font_fallback.is_none()
+        e.close()
+    }
+}
+
+test "a painted emoji is kept, within a limit" {
+    provide { HarfBuzz, Memory, Pens, BundledFiles, std.Unsafe } {
+        let e = TextEngine.new()
+        let layer = emoji_layer("\u{1f600}\u{1f600}\u{1f534}", 60.0)
+        let first = rasterized(mut e, layer)?
+        assert e.pictures.painted == 2
+        let second = rasterized(mut e, layer)?
+        assert e.pictures.painted == 2
+        assert first.rgba8 == second.rgba8
+        e.pictures.limit = 60000
+        for size in [50.0f32, 51.0, 52.0, 53.0, 54.0, 55.0, 56.0, 57.0] {
+            let _ = e.rasterize_text_layer(emoji_layer("\u{1f600}", size), 4096)?
+            assert e.pictures.bytes <= 60000 && e.pictures.kept.len() == e.pictures.used.len() && e.pictures.kept.len() > 0
+        }
+        // The last one is still there.
+        let before = e.pictures.painted
+        let _ = e.rasterize_text_layer(emoji_layer("\u{1f600}", 57.0), 4096)?
+        assert e.pictures.painted == before
+        // One larger than the limit is drawn all the same.
+        assert e.rasterize_text_layer(emoji_layer("\u{1f600}", 400.0), 4096)?.is_some()
+        e.close()
+    }
+}
+
+test "an emoji costs the same whether it is painted or kept" {
+    provide { HarfBuzz, Memory, Pens, BundledFiles, std.Unsafe } {
+        let e = TextEngine.new()
+        defer e.close()
+        let layer = emoji_layer("a\u{1f600}b${FAMILY}\u{1f600}", 60.0)
+        let _ = e.rasterize_text_layer(layer, 4096)?
+        let first = MAX_FRAME_WORK - e.work_left()
+        let painted = e.pictures.painted
+        e.start_frame()
+        let _ = e.rasterize_text_layer(layer, 4096)?
+        assert e.pictures.painted == painted && MAX_FRAME_WORK - e.work_left() == first
+        // Every pixel is paid for.
+        e.start_frame()
+        let _ = e.rasterize_text_layer(emoji_layer(layer.text, 600.0), 4096)?
+        assert MAX_FRAME_WORK - e.work_left() > first * 10
+        // A picture that is no longer kept costs that too.
+        e.pictures.clear()
+        e.pictures.limit = 0
+        for _ in 0u64..2 {
+            e.start_frame()
+            let _ = e.rasterize_text_layer(layer, 4096)?
+            assert MAX_FRAME_WORK - e.work_left() == first
+        }
+    }
+}
+
+test "emojis are refused when the work runs out, at any point" {
+    provide { HarfBuzz, Memory, Pens, BundledFiles, std.Unsafe } {
+        let e = TextEngine.new()
+        defer e.close()
+        let layer = emoji_layer("a\u{1f600}${FAMILY}", 200.0)
+        let _ = e.rasterize_text_layer(layer, 4096)?
+        let all = MAX_FRAME_WORK - e.work_left()
+        e.start_frame()
+        let _ = e.shape_text_layer(layer)?
+        let shaping = MAX_FRAME_WORK - e.work_left()
+        // Kept pictures or not, the same amounts are enough.
+        for keep in [true, false] {
+            for part in 0u64..40 {
+                let work = if part < 20 { shaping * part / 20 } else { all * (part - 20) / 20 }
+                if !keep { e.pictures.clear() }
+                e.start_frame()
+                e.spend_again(MAX_FRAME_WORK - work)?
+                let refused = try e.rasterize_text_layer(layer, 4096)
+                assert refused is .Err(.TextLayoutExceededLimits { reason }) && reason == "the texts of this frame take too much work together"
+                assert e.work_left() == 0
+            }
+            if !keep { e.pictures.clear() }
+            e.start_frame()
+            e.spend_again(MAX_FRAME_WORK - all)?
+            assert e.rasterize_text_layer(layer, 4096)?.is_some() && e.work_left() == 0
+        }
+        // Both ways of running out were seen, and the emoji font has a name for them.
+        let seen: [bool; 2] = [false, false]
+        for r in e.fonts.refusals {
+            if e.fonts.emoji == .Some(r.font) {
+                if r.key[0] == SHAPING { seen[0] = true }
+                if r.key[0] == DRAWING { seen[1] = true }
+                assert e.fonts.name(r.font) == "Noto Color Emoji"
+            }
+        }
+        assert seen == [true, true]
+    }
+}
+
+test "a refused drawing of emojis is not tried again" {
+    provide { HarfBuzz, Memory, Pens, BundledFiles, std.Unsafe } {
+        let e = TextEngine.new()
+        defer e.close()
+        let l = e.shape(FAMILY, emoji_layer(FAMILY, 200.0).style, resolve_language("en"))?.layout
+        for _ in 0u64..2 {
+            let budget = WorkBudget.new(100000)
+            let refused = try e.fonts.place_glyphs(l, 4096, "text", mut e.pictures, mut budget)
+            assert refused is .Err(.TextLayoutExceededLimits { reason }) && reason == "the glyph outlines of the font \"Noto Color Emoji\" are too complex"
+            assert budget.left.is_none() && e.fonts.refusals.len() == 1 && e.pictures.painted == 0
+        }
+        // More work is enough, and then the picture is kept.
+        let budget = WorkBudget.new(MAX_LAYER_WORK)
+        assert e.fonts.place_glyphs(l, 4096, "text", mut e.pictures, mut budget)?.glyphs.len() == 1 && e.pictures.painted == 1
+    }
+}
+
+test "every picture of the emoji font can be painted" {
+    provide { HarfBuzz, Memory, Pens, BundledFiles, std.Unsafe } {
+        let f = Fonts.new()
+        let handle = f.instances[f.emoji_instance()].handle
+        let drawn: u64 = 0
+        let odd: Vec<u32> = []
+        // The font has 41,863 glyphs.
+        for glyph in 0u32..42000 {
+            let budget = WorkBudget.new(MAX_LAYER_WORK)
+            let .Some(p) = paint(handle, f.pen, f.painter, glyph, 12.0 / 1024.0, 4096, mut budget)? else { assert false; return }
+            if p.mask.is_some() { drawn += 1 }
+            if !p.whole { odd.push(glyph) }
+        }
+        f.close()
+        assert odd == []
+        assert drawn > 3900
+    }
+}

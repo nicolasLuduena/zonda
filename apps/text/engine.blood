@@ -51,9 +51,9 @@ pub struct RasterizedText {
     offset_x: f32
     offset_y: f32
     /// Straight RGBA8 pixels. For plain text RGB is uniformly 255, so that linear filtering never puts
-    /// a dark fringe around glyphs; the shader applies the color.
+    /// a dark fringe around glyphs; the shader applies the color. A text with emojis has its colors.
     rgba8: Vec<u8>
-    /// True when the pixels already carry their colors, as captions do.
+    /// True when the pixels already carry their colors, as captions and texts with emojis do.
     is_color: bool
 }
 
@@ -75,19 +75,20 @@ pub struct Shaped { pub layout: Layout, pub metrics: TextLayoutMetrics }
 pub struct TextEngine {
     fonts: Fonts
     project_fonts: ProjectFonts
+    pictures: Pictures
     /// Work units left for the frame that is being drawn or measured.
     left: u64 = MAX_FRAME_WORK
 }
 
 /// Only the bundled fonts.
-pub fn TextEngine.new() -> TextEngine needs { TextFfi } { TextEngine { fonts: Fonts.new(), project_fonts: ProjectFonts.none() } }
+pub fn TextEngine.new() -> TextEngine needs { TextFfi } { TextEngine { fonts: Fonts.new(), project_fonts: ProjectFonts.none(), pictures: Pictures.new() } }
 
 /// The bundled fonts and `project_fonts`, whose bytes `cache` has.
 ///
 /// Bundled fonts come first, so a Project font that reuses a bundled family name adds styles to that
 /// family and never replaces the bundled ones.
 pub fn TextEngine.with_project_fonts(project_fonts: ProjectFonts, cache: FontCache) -> TextEngine needs { TextFfi } {
-    let e = TextEngine { fonts: Fonts.new(), project_fonts: project_fonts.clone() }
+    let e = TextEngine { fonts: Fonts.new(), project_fonts: project_fonts.clone(), pictures: Pictures.new() }
     for font in project_fonts.fonts {
         let at = cache.files.find_index { file => file.sha256 == font.sha256 }
         // Registered under the name shown at import, whatever other names the file carries.
@@ -132,6 +133,7 @@ pub fn TextEngine.project_fonts(e: TextEngine) -> ProjectFonts { e.project_fonts
 
 pub fn TextEngine.close(mut e: TextEngine) needs { TextFfi } {
     e.fonts.close()
+    e.pictures.clear()
     e.project_fonts = ProjectFonts.none()
 }
 
@@ -234,12 +236,13 @@ pub fn TextEngine.imported_font(mut e: TextEngine, mut cache: FontCache, project
     .Some(font)
 }
 
-/// The first visible run of `l` drawn in a family other than `requested`.
+/// The first visible run of `l` drawn in a family other than `requested`. Emojis have a font of their own.
 pub fn TextEngine.find_font_fallback(e: TextEngine, l: Layout, text: str, requested: str) -> Option<zonda.doc.FontFallback> {
     let wanted = e.fonts.find(e.fonts.resolve_family(requested))
     for line in l.lines {
         for placed in l.place(line) {
             let run = l.runs[placed.run]
+            if e.fonts.is_emoji(run.font) { continue }
             // Spaces and line breaks draw nothing, so their font does not matter.
             let bytes = l.text_range(run)
             if zonda.doc.is_blank(text[bytes.start..bytes.end]) { continue }
@@ -333,8 +336,10 @@ pub fn TextEngine.rasterize_text_layer(mut e: TextEngine, layer: EvaluatedTextLa
     let i: u64 = 3
     while i < bytes { rgba8[i] = 0; i += 4 }
     let row = width.to_u64() * 4
+    let is_color = false
     for g in placed.glyphs {
         let .Some(mask) = placed.masks.get_view(g.mask) else { continue }
+        if mask.is_picture() { is_color = true; continue }
         let wide = mask.w.to_u64()
         let at = (g.top - y0).to_u64() * row + (g.left - x0).to_u64() * 4 + 3
         let y: u64 = 0
@@ -349,12 +354,25 @@ pub fn TextEngine.rasterize_text_layer(mut e: TextEngine, layer: EvaluatedTextLa
             y += 1
         }
     }
+    if is_color { color_letters(mut rgba8, width.to_u64(), height.to_u64(), placed, [-x0, -y0], color_to_u8(layer.style.color)) }
     .Some(RasterizedText {
         width: width.to_u32(), height: height.to_u32()
         layout_width: l.w, layout_height: l.h
         offset_x: (-x0).to_f32(), offset_y: (-y0).to_f32()
-        rgba8, is_color: false
+        rgba8, is_color
     })
+}
+
+/// Finishes a text with emojis. The shader can only colour all of a texture, so here the letters get their
+/// colour `c`, and then the emojis are drawn.
+fn color_letters(mut rgba8: Vec<u8>, w: u64, h: u64, placed: Placed, corner: [i64; 2], c: [u8; 4]) {
+    let i: u64 = 0
+    while i < rgba8.len() {
+        for k in 0u64..3 { rgba8[i + k] = c[k] }
+        rgba8[i + 3] = share(rgba8[i + 3], c[3])
+        i += 4
+    }
+    draw_pictures(mut rgba8, w, h, placed, corner[0], corner[1], { _ => c[3] })
 }
 
 /// The glyphs of one font at one size and variation that a layer has drawn, so that a repeated one is
@@ -377,12 +395,12 @@ pub fn to_pixel(v: f32) -> i64 {
 pub fn TextEngine.place_glyphs(mut e: TextEngine, l: Layout, max_dim: u32, kind: str) -> Placed needs { TextFfi } fails { TextError } {
     let work = e.layer_work()
     let budget = WorkBudget.new(work)
-    let placed = try e.fonts.place_glyphs(l, max_dim, kind, mut budget)
+    let placed = try e.fonts.place_glyphs(l, max_dim, kind, mut e.pictures, mut budget)
     e.left -= work - (budget.left ?? 0)
     match move placed { .Ok(p) => move p, .Err(error) => fail blame(error, work, budget) }
 }
 
-fn Fonts.place_glyphs(mut f: Fonts, l: Layout, max_dim: u32, kind: str, mut budget: WorkBudget) -> Placed needs { TextFfi } fails { TextError } {
+fn Fonts.place_glyphs(mut f: Fonts, l: Layout, max_dim: u32, kind: str, mut pictures: Pictures, mut budget: WorkBudget) -> Placed needs { TextFfi } fails { TextError } {
     let out = Placed {}
     let most = budget.left ?? 0
     let runs: Vec<PlacedRun> = []
@@ -417,6 +435,12 @@ fn Fonts.place_glyphs(mut f: Fonts, l: Layout, max_dim: u32, kind: str, mut budg
     for run in runs {
         let instance = l.runs[run.run].font
         let font = f.instances[instance].font
+        if f.is_emoji(instance) {
+            // Its outlines are ours. What they cost is paid when they are painted.
+            for g in run.glyphs { if !rasters[groups[i]].known.contains(g.id) { rasters[groups[i]].known.insert(g.id, UNDRAWN) } }
+            i += 1
+            continue
+        }
         let data = f.list[font].data.view_of()
         let read = OutlineCosts.new(data, f.instances[instance].coords.view_of(), mut budget)
         let .Some(costs) = read else { fail f.refuse(move key, most, font, OUTLINES, mut budget) }
@@ -438,9 +462,21 @@ fn Fonts.place_glyphs(mut f: Fonts, l: Layout, max_dim: u32, kind: str, mut budg
         let font = f.instances[instance].font
         let group = groups[i]
         i += 1
+        let emoji = f.is_emoji(instance)
         for g in run.glyphs {
             let mask = rasters[group].known.lookup(g.id) ?? NOTHING
-            if mask == UNDRAWN {
+            if mask == UNDRAWN && emoji {
+                mask = NOTHING
+                let painted = f.picture(mut pictures, instance, g.id, size, max_dim, mut budget)?
+                if budget.left.is_none() { fail f.refuse(move drawing, most, font, OUTLINES, mut budget) }
+                if painted is .Some(picture) {
+                    // Painted or copied once for a layer, and those pixels count in full.
+                    total_bytes += picture.color.len()
+                    mask = out.masks.len()
+                    out.masks.push(move picture)
+                }
+                rasters[group].known.insert(g.id, mask)
+            } else if mask == UNDRAWN {
                 mask = NOTHING
                 let steps = outline(f.instances[instance].handle, f.pen, g.id, size / f.list[font].upem)
                 let .Some(steps) = steps else { fail f.refuse(move drawing, most, font, OUTLINES, mut budget) }

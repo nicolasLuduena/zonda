@@ -16,7 +16,7 @@ priv const STEP_WELL_PAD_Y: f32 = 6.0
 priv const STEP_WELL_GAP: f32 = 4.0
 /// How high the well gets before it scrolls.
 priv const STEP_WELL_H: f32 = 88.0
-priv const STEP_HEADING_H: f32 = 15.0
+priv const STEP_HEADING_H: f32 = 16.0
 /// Longest text shown on a one-line row, in bytes: more than the widest pane has room for.
 pub const MAX_SINGLE_LINE_BYTES: u64 = 1_024
 
@@ -111,7 +111,8 @@ priv fn decode_preview_batch(jobs: [ChatPreviewJob]) -> (Vec<ChatPreviewResult>,
     (results, stats)
 }
 
-/// Consecutive tool-call steps under their count, each followed by its `render_frame` previews.
+/// Consecutive tool-call steps as one row: what is running, or how many there were, and what failed. It opens to the
+/// steps themselves, each followed by its `render_frame` previews.
 pub fn view_step_block(
     mut v: ui.View<Msg>,
     s: State,
@@ -123,22 +124,16 @@ pub fn view_step_block(
     start: u64,
     end: u64,
     step_keys: [StepRenderKeys],
+    nth: u64,
     avail_w: f32,
 ) {
-    let t = desk.theme
-    let count = end - start
-    let count_args = zonda.i18n.Args.new()
-    count_args.number("count", count.cast_signed())
-    let step_count_label = desk.say_with("chat-step-count", count_args)
+    let open_key = step_block_key(turn.turn_id, nth)
+    let is_open = pane_is_step_expanded(s.pane, open_key)
 
     v.col(key, ui.Box { w: .Fill, h: .Hug }) { mut v =>
         probe.name(mut v, key)
-        let hdr_st = v.style(ui.Style {
-            font: kit.sans(11.0, ui.FACE_SEMIBOLD)
-            color: .Some(t.text_muted)
-            pad: ui.Insets { left: 8.0, right: 8.0, top: 0.0, bottom: 2.0 }
-        })
-        v.text_box("count", step_count_label, .Fill, .Hug, hdr_st)
+        view_step_summary(mut v, desk, turn_idx, turn, items, start, end, key, open_key, is_open, avail_w)
+        if !is_open { return }
 
         let follows_preview = false
         for item_i in start..end {
@@ -171,6 +166,40 @@ pub fn view_step_block(
     }
 }
 
+/// The row for a block of steps.
+priv fn view_step_summary(mut v: ui.View<Msg>, desk: zonda_ui.Desk, turn_idx: u64, turn: zonda.chats.ChatTurn, items: [ChatTurnItem], start: u64, end: u64, key: str, open_key: str, is_open: bool, avail_w: f32) {
+    let t = desk.theme
+    let running: Option<str> = .None
+    let failed: i64 = 0
+    for i in start..end {
+        let .Step(at) = items[i] else { continue }
+        if at >= turn.steps.len() { continue }
+        match turn.steps[at].status {
+            .InProgress | .Pending => running = .Some(single_line(turn.steps[at].title))
+            .Failed => failed += 1
+            _ => {}
+        }
+    }
+    let count = count_words(desk, "chat-step-count", (end - start).cast_signed())
+    let words = if turn.status == .Running && running is .Some(title) { title.clone() } else { count.clone() }
+    let failures = if failed > 0 { count_words(desk, "chat-steps-failed", failed) } else { "" }
+    let font = kit.font_small()
+    let failures_w = if failures == "" { 0.0 } else { std.f32.ceil(v.measure_text(failures, font)) + 8.0 }
+    let row_key = "$key-toggle"
+    let look = zonda_ui.pressable(ui.Color.clear(), t.bg_surface_hover, t, ui.Insets.xy(4.0, 0.0))
+    v.row(row_key, ui.Box { w: .Hug, h: .Fixed { pt: STEP_ROW_H }, align: .Center, gap: 6.0, style: v.style(look) }) { mut v =>
+        v.on_click(Msg.ToggleStep(open_key.clone()))
+        probe.name(mut v, row_key)
+        probe.note(mut v, .Role, "button")
+        probe.note(mut v, .Label, if failures == "" { words.clone() } else { "$words, $failures" })
+        probe.note(mut v, .Help, desk.say(if is_open { "chat-steps-hide" } else { "chat-steps-show" }))
+        v.describe(if is_open { ui.EXPANDED } else { 0u8 }, "")
+        zonda_ui.chevron(mut v, if is_open { .Down } else { .Right }, t.text_muted)
+        zonda_ui.line(mut v, "words", words, font, t.text_secondary, std.num.max<f32>(avail_w - failures_w - 32.0, 40.0))
+        if failures != "" { zonda_ui.unbroken(mut v, "failed", failures, font, v.style(ui.Style { font, color: .Some(t.status_error) })) }
+    }
+}
+
 /// One tool-call step as a disclosure card: status word, title, expand control. Expanding it
 /// shows the step's input and output in a well, since that is preformatted text.
 pub fn view_step_card(
@@ -189,9 +218,9 @@ pub fn view_step_card(
     let status_fg = step_status_color(step.status, t)
     let title = single_line(step.title)
 
-    let status_font = kit.sans(11.0, ui.FACE_MEDIUM)
-    let title_font = kit.sans(11.5, ui.FACE_REGULAR)
-    let toggle_font = kit.sans(11.0, ui.FACE_MEDIUM)
+    let status_font = kit.sans(12.0, ui.FACE_MEDIUM)
+    let title_font = kit.sans(12.0, ui.FACE_REGULAR)
+    let toggle_font = kit.sans(12.0, ui.FACE_MEDIUM)
 
     let status_w = std.f32.ceil(v.measure_text(status_label, status_font))
     let toggle_w = std.f32.ceil(v.measure_text(toggle_action, toggle_font))
@@ -278,14 +307,14 @@ pub fn view_step_card(
 /// The input or the output of a step, in the well of its card. `label` is the key of its heading.
 priv struct StepPayload { key: str, label: str, text: str }
 
-priv fn payload_font() -> ui.Font { kit.mono_tabular(9.5) }
+priv fn payload_font() -> ui.Font { kit.numbers(11.0) }
 
 /// The well of an open step in a long thread: how far it is scrolled, and how high the thread is.
 priv struct StepWell { tool_call_id: str, y: f32, thread_h: f32 }
 
 priv fn view_payloads(mut v: ui.View<Msg>, s: State, payloads: Vec<StepPayload>, avail_w: f32, well: Option<StepWell>, desk: zonda_ui.Desk) {
     let t = desk.theme
-    let heading = v.style(ui.Style { font: kit.sans(11.0, ui.FACE_SEMIBOLD), color: .Some(t.text_muted) })
+    let heading = v.style(ui.Style { font: kit.sans(12.0, ui.FACE_SEMIBOLD), color: .Some(t.text_muted) })
     for p in payloads {
         v.text_box("${p.key}-heading", desk.say(p.label), .Fill, .Fixed { pt: STEP_HEADING_H }, heading)
         if well is .Some(w) && kit.wheel_asked(v, p.key) is .Some(_) {
@@ -385,7 +414,7 @@ pub fn view_preview_card(
                 bg: .Some(t.bg_input)
                 border_w: 1.0
                 border: .Some(t.border_strong)
-                corners: .Sharp
+                radius: kit.RADIUS_CONTROL
                 clip_children: true
             })
             let (pw, ph): (u32, u32) = match maybe_key {
@@ -409,16 +438,16 @@ pub fn view_preview_card(
             }
         } else if is_failed {
             let err_key = "chat-preview-error-${safe_step_id}-${preview_idx}"
-            let err_st = v.style(ui.Style { bg: .Some(t.status_error_soft), corners: .Sharp, clip_children: true })
-            let font = kit.sans(11.5, ui.FACE_MEDIUM)
+            let err_st = v.style(ui.Style { bg: .Some(t.status_error_soft), radius: kit.RADIUS_CONTROL, clip_children: true })
+            let font = kit.sans(12.0, ui.FACE_MEDIUM)
             v.row(err_key, ui.Box { w: .Fixed { pt: PREVIEW_THUMB_W }, h: .Fixed { pt: PREVIEW_THUMB_H }, align: .Center, justify: .Center, style: err_st }) { mut v =>
                 probe.name(mut v, err_key)
                 zonda_ui.line(mut v, "text", desk.say("chat-preview-unavailable"), font, t.text_primary, PREVIEW_THUMB_W - 12.0)
             }
         } else {
             let load_key = "chat-preview-loading-${safe_step_id}-${preview_idx}"
-            let load_st = v.style(ui.Style { bg: .Some(t.bg_input), corners: .Sharp, clip_children: true })
-            let font = kit.sans(11.5, ui.FACE_REGULAR)
+            let load_st = v.style(ui.Style { bg: .Some(t.bg_input), radius: kit.RADIUS_CONTROL, clip_children: true })
+            let font = kit.sans(12.0, ui.FACE_REGULAR)
             v.row(load_key, ui.Box { w: .Fixed { pt: PREVIEW_THUMB_W }, h: .Fixed { pt: PREVIEW_THUMB_H }, align: .Center, justify: .Center, style: load_st }) { mut v =>
                 probe.name(mut v, load_key)
                 zonda_ui.line(mut v, "text", desk.say("chat-preview-loading"), font, t.text_muted, PREVIEW_THUMB_W - 12.0)
@@ -428,16 +457,16 @@ pub fn view_preview_card(
         let meta_key = "chat-preview-meta-${safe_step_id}-${preview_idx}"
         v.col(meta_key, ui.Box { w: .Fill, h: .Hug, gap: 2.0, style: v.style(ui.Style { clip_children: true }) }) { mut v =>
             probe.name(mut v, meta_key)
-            zonda_ui.line(mut v, "heading", heading, kit.sans(11.0, ui.FACE_SEMIBOLD), t.text_muted, meta_room)
+            zonda_ui.line(mut v, "heading", heading, kit.sans(12.0, ui.FACE_SEMIBOLD), t.text_muted, meta_room)
             if preview.deliverable_id is .Some(deliv_id) {
-                zonda_ui.line(mut v, "deliv", single_line(deliv_id), kit.mono_tabular(11.0), t.text_secondary, meta_room)
+                zonda_ui.line(mut v, "deliv", single_line(deliv_id), kit.numbers(12.0), t.text_secondary, meta_room)
             }
             if preview.width is .Some(pw) && preview.height is .Some(ph) {
                 let args = zonda.i18n.Args.new()
                 args.number("width", pw.to_i64())
                 args.number("height", ph.to_i64())
                 let dims = desk.say_with("chat-preview-dimensions", args)
-                zonda_ui.line(mut v, "dims", dims, kit.mono_tabular(10.5), t.text_muted, meta_room)
+                zonda_ui.line(mut v, "dims", dims, kit.numbers(11.0), t.text_muted, meta_room)
             }
         }
     }

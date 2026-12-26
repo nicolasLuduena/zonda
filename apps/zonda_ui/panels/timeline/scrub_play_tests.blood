@@ -103,19 +103,6 @@ priv fn scrub_stage(
 
 priv fn scrub_ms(n: i64) -> zonda.time.Ticks { zonda.time.Ticks.new(n * 705_600i64) }
 
-/// Collects all visible text inside `timeline-ruler-row` regardless of internal child key naming.
-priv fn ruler_row_texts(t: probe.Tree) -> str {
-    let parts: Vec<str> = []
-    for e in t.elements {
-        if !e.exiting && e.path.contains("/timeline-ruler-row/") {
-            if e.text is .Some(txt) && txt != "" {
-                parts.push(txt.clone())
-            }
-        }
-    }
-    std.text.join(parts, " ")
-}
-
 /// Clicks `video-playhead-track` at normalized horizontal fraction `frac` of its presented rect.
 priv fn click_ruler_at(mut stage: probe.Stage<zonda_ui.Shell, zonda_ui.Msg>, frac: f64) fails { probe.Refused } {
     let track = stage.get("video-playhead-track")?.rect
@@ -133,31 +120,31 @@ priv fn drag_ruler(mut stage: probe.Stage<zonda_ui.Shell, zonda_ui.Msg>, from_fr
     stage.play("[{\"t\": 0.02, \"type\": \"drag\", \"x\": $x0, \"y\": $y, \"dx\": $dx, \"dur\": 0.08}]")?
 }
 
-test "issue 226: ruler timecode readout updates live on scrub instead of staying frozen at 00:00:00.000" {
+/// The time beside the play button, which is the one readout there is.
+priv fn time_shown(mut stage: probe.Stage<zonda_ui.Shell, zonda_ui.Msg>) -> str fails { probe.Refused } { stage.get("video-hud-timecode")?.text ?? "" }
+
+/// Whether the play button offers to pause.
+priv fn offers_pause(mut stage: probe.Stage<zonda_ui.Shell, zonda_ui.Msg>) -> bool fails { probe.Refused } { stage.get("btn-transport-play-pause")?.label == .Some("Pause") }
+
+test "issue 226: the time updates live on scrub instead of staying frozen at 00:00" {
     let stage = scrub_stage()?
     assert stage.tree().warnings == []
-
-    let initial_tc = ruler_row_texts(stage.tree())
-    assert initial_tc.contains("00:00:00.000")
+    assert time_shown(mut stage)? == "00:00.00"
 
     for frac in [0.25f64, 0.50, 1.00] {
         drag_ruler(mut stage, 0.10, frac)?
         let at = stage.app.desk.playhead
-        let expected_tc = format_timecode(at)
         assert at == stage.app.panels.player.at
-        assert expected_tc != "00:00:00.000"
-
-        let tree = stage.tree()
-        assert tree.warnings == []
-        let ruler_tc = ruler_row_texts(tree)
-        assert ruler_tc.contains(expected_tc)
-        assert stage.get("video-hud-timecode")?.text == .Some(expected_tc)
+        let expected = zonda_ui.panels.player.format_clock(at, scrub_ms(2000))
+        assert expected != "00:00.00"
+        assert stage.tree().warnings == []
+        assert time_shown(mut stage)? == expected
     }
 
-    // Scrubbing back to 0 updates the ruler timecode back to 00:00:00.000.
+    // Scrubbing back to 0 updates it back to the start.
     drag_ruler(mut stage, 0.50, -0.20)?
     assert stage.app.desk.playhead == zonda.time.ZERO
-    assert ruler_row_texts(stage.tree()).contains("00:00:00.000")
+    assert time_shown(mut stage)? == "00:00.00"
 }
 
 test "issue 226: ruler click and drag map accurately to track bounds across layout modes and splitter resize" {
@@ -214,7 +201,7 @@ test "issue 226: drag scrub to 25% / 50% / 100% then Play via button and Space, 
     stage.play("[{\"t\": 0.02, \"type\": \"tap\", \"key\": \"btn-transport-play-pause\"}]")?
     assert stage.app.panels.player.playing
     assert stage.app.desk.playhead == at_25
-    assert stage.get("video-hud-status")?.text == .Some("PLAYING")
+    assert offers_pause(mut stage)?
 
     // Scrubbing while already playing pauses, then Space resumes from the new 50% position.
     drag_ruler(mut stage, 0.25, 0.50)?
@@ -224,7 +211,7 @@ test "issue 226: drag scrub to 25% / 50% / 100% then Play via button and Space, 
     stage.play("[{\"t\": 0.02, \"type\": \"type\", \"text\": \" \"}]")?
     assert stage.app.panels.player.playing
     assert stage.app.desk.playhead == at_50
-    assert stage.get("video-hud-status")?.text == .Some("PLAYING")
+    assert offers_pause(mut stage)?
 
     // 100% scrub (pinned at end) -> Play button automatically rewinds to 0 and starts playing.
     drag_ruler(mut stage, 0.50, 1.15)?
@@ -234,8 +221,8 @@ test "issue 226: drag scrub to 25% / 50% / 100% then Play via button and Space, 
     assert stage.app.panels.player.playing
     assert stage.app.panels.player.at == zonda.time.ZERO
     assert stage.app.desk.playhead == zonda.time.ZERO
-    assert stage.get("video-hud-status")?.text == .Some("PLAYING")
-    assert ruler_row_texts(stage.tree()).contains("00:00:00.000")
+    assert offers_pause(mut stage)?
+    assert time_shown(mut stage)? == "00:00.00"
 
     // 100% scrub again -> Space automatically rewinds to 0 and starts playing.
     drag_ruler(mut stage, 0.25, 1.15)?
@@ -245,7 +232,7 @@ test "issue 226: drag scrub to 25% / 50% / 100% then Play via button and Space, 
     assert stage.app.panels.player.playing
     assert stage.app.panels.player.at == zonda.time.ZERO
     assert stage.app.desk.playhead == zonda.time.ZERO
-    assert stage.get("video-hud-status")?.text == .Some("PLAYING")
+    assert offers_pause(mut stage)?
 }
 
 test "issue 226: 1280x800 EditorFirst desk geometry aligns with scrub_play.desk hit targets" {
@@ -253,12 +240,12 @@ test "issue 226: 1280x800 EditorFirst desk geometry aligns with scrub_play.desk 
     let track = stage.get("video-playhead-track")?.rect
     let play_btn = stage.get("btn-transport-play-pause")?.rect
 
-    // Verify Play button hit target (304, 573) lies strictly inside btn-transport-play-pause.
-    assert 304.0 >= play_btn[0] && 304.0 <= play_btn[0] + play_btn[2]
-    assert 573.0 >= play_btn[1] && 573.0 <= play_btn[1] + play_btn[3]
+    // Verify Play button hit target (600, 540) lies strictly inside btn-transport-play-pause.
+    assert 600.0 >= play_btn[0] && 600.0 <= play_btn[0] + play_btn[2]
+    assert 540.0 >= play_btn[1] && 540.0 <= play_btn[1] + play_btn[3]
 
-    // Verify ruler drag y=632 and 10%/25%/50% x coordinates lie inside video-playhead-track.
-    assert 632.0 >= track[1] && 632.0 <= track[1] + track[3]
-    assert 431.0 > track[0] && 515.0 > track[0] && 653.0 < track[0] + track[2]
+    // Verify ruler drag y=607 and 10%/25%/50% x coordinates lie inside video-playhead-track.
+    assert 607.0 >= track[1] && 607.0 <= track[1] + track[3]
+    assert 422.0 > track[0] && 507.0 > track[0] && 648.0 < track[0] + track[2]
     assert 935.0 >= track[0] + track[2]
 }

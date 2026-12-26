@@ -1,0 +1,218 @@
+/// Every word in the window can be read on what is behind it, in both looks, at rest and under the
+/// pointer: 4.5 to 1, and 3 to 1 on what can't be used now.
+namespace zonda_ui
+
+struct Words { read: u64 = 0, faint: Vec<str> = [] }
+
+
+priv fn over(top: ui.Color, alpha: f32, back: ui.Color) -> ui.Color {
+    let a = std.f32.clamp(top.a * alpha, 0.0, 1.0)
+    ui.Color { r: top.r * a + back.r * (1.0 - a), g: top.g * a + back.g * (1.0 - a), b: top.b * a + back.b * (1.0 - a), a: 1.0 }
+}
+
+/// What is behind node `i`. Under the pointer, `held` shows its other colour.
+priv fn ground(d: ui.engine.Decl, i: u64, held: Option<u64>, last: ui.Color) -> ui.Color {
+    let sheets: Vec<ui.Color> = []
+    let at = i
+    loop {
+        let st = d.style_of(at)
+        let fill = if held == .Some(at) && st.hover_bg is .Some(_) { st.hover_bg } else { st.bg }
+        if fill is .Some(c) && c.a > 0.0 { sheets.push(c); if c.a >= 0.999 { break } }
+        if d.parent[at] == ui.NO_NODE { break }
+        at = d.parent[at].to_u64()
+    }
+    let out = last
+    for k in 0..sheets.len() { out = over(sheets[sheets.len() - 1 - k], 1.0, out) }
+    out
+}
+
+/// The control that a press on node `i` goes to.
+priv fn control_of(d: ui.engine.Decl, i: u64) -> Option<u64> {
+    let at = i
+    loop {
+        if d.msg[at] is .Some(_) { return .Some(at) }
+        if d.parent[at] == ui.NO_NODE { return .None }
+        at = d.parent[at].to_u64()
+    }
+}
+
+priv fn read_window(mut s: probe.Stage<Shell, Msg>, where_: str, mut w: Words) {
+    let t = s.app.desk.theme
+    let d = s.scene.slab.v.decl
+    let tree = s.tree()
+    for i in 0..d.len() {
+        if d.text_len[i] == 0u32 || !(d.kind[i] is .Text | .Button) || !(tree.elements[i].opacity > 0.0) { continue }
+        let words = tree.elements[i].text ?? ""
+        if zonda.doc.is_blank(words) { continue }
+        let st = d.style_of(i)
+        let .Some(ink) = st.color else { continue }
+        if ink.a == 0.0 { continue }
+        let off = tree.elements[i].disabled
+        let least: f32 = if off { 3.0 } else { 4.5 }
+        let control: Option<u64> = if off { .None } else { control_of(d, i) }
+        for held in [Option<u64>.None, control] {
+            let back = ground(d, i, held, t.bg_canvas)
+            let own = if held is .Some(_) && (st.inherit_hover || held == .Some(i)) { st.hover_color ?? ink } else { ink }
+            let ratio = kit.contrast(over(own, tree.elements[i].opacity.to_f32(), back), back)
+            w.read += 1
+            if ratio < least - 0.005 { w.faint.push("$where_ ${t.look} ${if held is .Some(_) { "hover" } else if off { "off" } else { "rest" }}: \"$words\" $ratio in ${tree.elements[i].path}") }
+        }
+    }
+}
+
+fn read_both(mut s: probe.Stage<Shell, Msg>, where_: str, mut w: Words) {
+    for look in [kit.Look.Dark, kit.Look.Light] {
+        s.app.desk.theme = kit.theme_of(look)
+        redraw(mut s)
+        read_window(mut s, where_, mut w)
+    }
+}
+
+test "every word can be read, at rest, under the pointer and switched off, in both looks" {
+    let w = Words {}
+    let empty = window()?
+    read_both(mut empty, "no project", mut w)
+
+    let s = window_with_project()?
+    s.app.desk.notice = .Some(Notice { text: "It can't be saved: the disk is full." })
+    for output in ["a-poster", "b-reel"] {
+        s.app.desk.layout.selection.selected_deliverable_id = .Some(output.clone())
+        for tab in [zonda.layout.ChatPaneTab.Chat, .Inspector, .CopyDoc, .Transcript] {
+            s.app.desk.layout.selection.active_chat_tab = tab
+            read_both(mut s, "$output $tab", mut w)
+        }
+    }
+    s.app.desk.layout.selection.active_chat_tab = .Chat
+    for tab in [zonda.layout.LeftTab.Media, .Brand] {
+        s.app.desk.layout.selection.left_tab = tab
+        read_both(mut s, "left $tab", mut w)
+    }
+    s.app.show_section(.Skills)
+    read_both(mut s, "skills", mut w)
+    s.app.on(Msg.Escape, mut ui.Cmds.new<Msg>())
+    for one in [Overlay.Palette, .Export, .TimeTravel, .Providers, .ImageGen, .VideoGen] {
+        s.app.show(one)
+        read_both(mut s, "$one", mut w)
+        s.app.on(Msg.Escape, mut ui.Cmds.new<Msg>())
+    }
+    provide { std.sys.SystemStdio } { for line in w.faint { std.sys.Stdio.eprintln(line) } }
+    assert w.read > 1000 && w.faint.is_empty()
+}
+
+test "with a layer or a clip picked, and with the menus of the chat open, every word can be read" {
+    let w = Words {}
+    for (output, key) in [("a-deck", "layer-item-page-1-box-1"), ("b-reel", "timeline-clip-clip-ov1")] {
+        let s = zonda_ui.panels.layers.layers_window(output)?
+        s.play("[{\"key\": \"$key\"}]")?
+        read_both(mut s, "$output picked", mut w)
+        s.app.show(.Palette)
+        read_both(mut s, "$output bar", mut w)
+        s.app.on(Msg.Escape, mut ui.Cmds.new<Msg>())
+        s.app.desk.layout.selection.active_chat_tab = .Chat
+        for menu in [zonda_ui.panels.chat.OpenComposerOverlay.ModelPicker, .EffortPicker, .ModePicker, .AttachPopover, .Skills] {
+            s.app.panels.chat.composer_ui.open_overlay = menu
+            read_both(mut s, "$output $menu", mut w)
+        }
+        s.app.panels.chat.composer_ui.close_all()
+        s.app.do_ask(.Canvas, .CoverCanvas(.Mask))
+        read_both(mut s, "$output mask", mut w)
+    }
+    provide { std.sys.SystemStdio } { for line in w.faint { std.sys.Stdio.eprintln(line) } }
+    assert w.read > 1000 && w.faint.is_empty()
+}
+
+test "in a window without the daemon every word can be read too" {
+    let w = Words {}
+    let s = window_with_project()?
+    s.app.desk.status = .Disconnected { reason: "gone" }
+    for one in [Option<Overlay>.None, .Some(.Palette), .Some(.Export), .Some(.TimeTravel)] {
+        if one is .Some(o) { s.app.show(o) }
+        read_both(mut s, "no daemon ${one}", mut w)
+        s.app.on(Msg.Escape, mut ui.Cmds.new<Msg>())
+    }
+    provide { std.sys.SystemStdio } { for line in w.faint { std.sys.Stdio.eprintln(line) } }
+    assert w.read > 200 && w.faint.is_empty()
+}
+
+test "a chat with turns and every banner can be read, in both looks" {
+    let w = Words {}
+    let message = "The daemon said no: disk full"
+    let s = window_with_project()?
+    s.app.desk.notice = .Some(Notice { text: message.clone() })
+    let turn = zonda_ui.panels.chat.make_turn("turn-1", 1u64, "Make a poster", "# Done\n\nIt has `code`, ~~old~~ **new** and [a link](https://zonda.local).\n\n> quoted\n\n- item\n\n```sh\nls\n```\n\n| a | b |\n|---|---|\n| 1 | 2 |", .Failed)
+    turn.error = .Some(message.clone())
+    s.app.panels.chat.pane.select_loaded_thread(zonda_ui.panels.chat.make_thread("thread-1", [move turn]))
+    s.app.panels.chat.pane.set_chat_error(.Some(message.clone()))
+    s.app.panels.generate.image_gen.set_error_message(.Some(message.clone()))
+    s.app.panels.generate.video_gen.set_error_message(.Some(message.clone()))
+    s.app.panels.providers.drawer.set_error_message(.Some(message.clone()))
+    s.app.panels.time_travel.set_error(.Some(message.clone()))
+    s.app.panels.media.model.set_error(.Some(message.clone()))
+    s.app.panels.skills.model.set_error_message(.Some(message.clone()))
+    s.app.panels.player.fault = .Some(message.clone())
+    read_both(mut s, "chat", mut w)
+    for section in [zonda.layout.ResourceSection.Media, .Skills] {
+        s.app.show_section(section)
+        read_both(mut s, "$section", mut w)
+        s.app.on(Msg.Escape, mut ui.Cmds.new<Msg>())
+    }
+    for one in [Overlay.Export, .TimeTravel, .Providers, .ImageGen, .VideoGen] {
+        s.app.show(one)
+        read_both(mut s, "$one", mut w)
+        s.app.on(Msg.Escape, mut ui.Cmds.new<Msg>())
+    }
+    provide { std.sys.SystemStdio } { for line in w.faint { std.sys.Stdio.eprintln(line) } }
+    assert w.read > 500 && w.faint.is_empty()
+}
+
+test "the start screen and every state of connecting an AI can be read" {
+    let w = Words {}
+    let web = "\"auth_methods\":[{\"id\":\"web\",\"name\":\"ChatGPT\",\"kind\":\"browser\"},{\"id\":\"term\",\"name\":\"Terminal\",\"kind\":\"terminal\",\"terminal\":{\"program\":\"/x/codex\",\"args\":[\"login\"]}}]"
+    for has_project in [false, true] {
+        let where_ = if has_project { "chat" } else { "start" }
+        let big = if has_project { "connect-block" } else { "connect-big" }
+        let ready = zonda_ui.panels.connect.Bench.open(has_project)?
+        ready.found("ready", "signed_out", "not_installed", "ready")
+        if has_project { ready.press("btn-composer-ai")?; assert ready.has("ai-menu") } else { assert ready.has("start-title") }
+        read_both(mut ready.s, "$where_ ready", mut w)
+
+        for (width, height) in [(1440.0f32, 900.0f32), (860.0f32, 560.0f32)] {
+            let b = zonda_ui.panels.connect.Bench.open(has_project, LaunchConfig {}, width, height)?
+            for (ai, state) in [("claude-code", "not_installed"), ("gemini-cli", "failed"), ("opencode", "ready")] { b.answer("/v1/chats/agent-status", ai, state) }
+            b.answer("/v1/chats/agent-status", "codex", "signed_out", web)
+            assert b.has(big)
+            // In the small window the block scrolls below a request, and a press reaches only what is seen.
+            if has_project && height > 600.0 {
+                let out = Out.new()
+                b.s.app.panels.chat.hold("Make a poster", .None, [], b.s.app.desk, mut out)
+                b.rest()
+                assert b.has("chat-waiting-1")
+            }
+            read_both(mut b.s, "$where_ picker", mut w)
+            b.press("connect-ai-codex")?
+            b.press("connect-other-ways")?
+            assert b.has("connect-ways")
+            read_both(mut b.s, "$where_ browser", mut w)
+            b.answer("/v1/chats/agent-sign-in", "codex", "signed_out", "\"detail\":\"access_denied\"")
+            b.press("connect-details")?
+            assert b.has("connect-details-text")
+            read_both(mut b.s, "$where_ refused", mut w)
+            b.press("connect-try-again")?
+            b.press("connect-other-ways")?
+            b.press("connect-way-1")?
+            assert b.has("connect-command")
+            read_both(mut b.s, "$where_ terminal", mut w)
+            b.s.pass(5.0)
+            b.answer("/v1/chats/agent-status", "codex", "ready")
+            assert b.has("connect-done")
+            read_both(mut b.s, "$where_ done", mut w)
+            b.s.pass(1.6)
+            b.s.app.do_ask(.Chat, .Ai(.Seen(zonda_ui.panels.chat.AgentStatusReport { profile: .Codex, status: .SignedOut })))
+            b.rest()
+            assert b.has("connect-sign-in")
+            read_both(mut b.s, "$where_ signed out", mut w)
+        }
+    }
+    provide { std.sys.SystemStdio } { for line in w.faint { std.sys.Stdio.eprintln(line) } }
+    assert w.read > 1000 && w.faint.is_empty()
+}

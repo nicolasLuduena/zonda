@@ -1941,6 +1941,7 @@ UI_LINUX_DEP_LIB("freetype");
 #include FT_FREETYPE_H
 #include <hb.h>
 #include <hb-ft.h>
+#include "emoji_linux.h"
 
 #define MEASURE_PATH_CAP  1024u
 #define MEASURE_FONT_CAP  64u
@@ -1978,6 +1979,7 @@ typedef struct {
     hb_buffer_t      *buf;
     MeasureFaceFile   sys_faces[UI_FACE_USER];
     MeasureFaceFile   fallback;
+    UiEmoji           emoji;
     MeasureRegFace    reg_faces[MEASURE_REG_CAP];
     MeasureSizedFont  fonts[MEASURE_FONT_CAP];
     uint64_t          clock;
@@ -2139,6 +2141,16 @@ static MeasureSizedFont *ui_measure_get_sized_locked(const MeasureFaceFile *ff, 
     return slot;
 }
 
+static MeasureSizedFont *ui_measure_symbol_locked(uint32_t cp, uint32_t px_q4) {
+    int face = ui_symbol_face(cp);
+    if (face < 0) return NULL;
+    UiSymbolFile file = ui_symbol_file(face);
+    MeasureFaceFile ff = { .face_ix = file.index, .set = true };
+    snprintf(ff.path, sizeof(ff.path), "%s", file.path);
+    ff.path_hash = ui_measure_fnv1a((const uint8_t *)ff.path, strlen(ff.path));
+    return ui_measure_get_sized_locked(&ff, px_q4);
+}
+
 #if UI_LINUX_HAS_WGPU
 static void ui_measure_clear_widths_for_locked(const UiText *t) {
     for (uint32_t i = 0; i < MEASURE_WIDTH_CAP; i++) {
@@ -2292,13 +2304,45 @@ float ui_text_measure(
     const hb_glyph_info_t *info = hb_buffer_get_glyph_infos(g_measure.buf, &count);
     const hb_glyph_position_t *pos = hb_buffer_get_glyph_positions(g_measure.buf, &count);
     double w_px = 0.0;
+    // The same way as shape() in text_linux.c.
+    bool any_emoji = ui_emoji_any(text, (uint32_t)text_len);
+    uint32_t from = 0u, to = 0u, lost_in = UINT32_MAX, resume = 0u;
     for (unsigned int i = 0; i < count; i++) {
-        if (info[i].codepoint == 0u && fb && fb->used) {
-            FT_UInt fg = FT_Get_Char_Index(fb->ft, ui_utf8_scalar_at(text, (uint32_t)text_len, info[i].cluster));
-            if (fg != 0u && FT_Load_Glyph(fb->ft, fg, FT_LOAD_DEFAULT | FT_LOAD_TARGET_LIGHT) == 0) {
-                w_px += (double)fb->ft->glyph->advance.x / 64.0;
+        uint32_t at = info[i].cluster, span = 0u;
+        if (at >= from && at < to) continue;
+        const UiEmojiSeq *seq = any_emoji && ui_emoji_starts(text, (uint32_t)text_len, at) ? ui_emoji_at(&g_measure.emoji, g_measure.ft, text, (uint32_t)text_len, at, false, &span) : NULL;
+        uint32_t lost = at;
+        if (info[i].codepoint == 0u && !seq) {
+            bool again = lost_in == at;
+            lost = ui_missing_at(f->ft, info, count, i, text, (uint32_t)text_len, again ? resume : at);
+            if (lost == UINT32_MAX && again) continue;
+            if (lost == UINT32_MAX) lost = at;
+            lost_in = at;
+            if (lost != at && any_emoji) seq = ui_emoji_at(&g_measure.emoji, g_measure.ft, text, (uint32_t)text_len, lost, false, &span);
+            resume = lost + (seq ? span : 1u);
+        }
+        if (info[i].codepoint == 0u && !seq) {
+            uint32_t cp = ui_utf8_scalar_at(text, (uint32_t)text_len, lost);
+            MeasureSizedFont *other = fb && fb->used ? fb : NULL;
+            FT_UInt fg = other ? FT_Get_Char_Index(other->ft, cp) : 0u;
+            if (fg == 0u && ui_emoji_may_be(cp)) {
+                other = ui_measure_symbol_locked(cp, px_q4);
+                fg = other ? FT_Get_Char_Index(other->ft, cp) : 0u;
+                if (fg == 0u) seq = ui_emoji_at(&g_measure.emoji, g_measure.ft, text, (uint32_t)text_len, lost, true, &span);
+                if (seq) resume = lost + span;
+            }
+            if (fg != 0u && FT_Load_Glyph(other->ft, fg, FT_LOAD_DEFAULT | FT_LOAD_TARGET_LIGHT) == 0) {
+                w_px += (double)other->ft->glyph->advance.x / 64.0;
                 continue;
             }
+        }
+        if (seq) {
+            if (lost == at) {
+                from = at;
+                to = at + span;
+            }
+            for (uint32_t k = 0; k < seq->count; k++) w_px += (double)(seq->glyphs[k].adv * (float)px_q4 * 0.25f);
+            continue;
         }
         w_px += (double)pos[i].x_advance / 64.0;
     }

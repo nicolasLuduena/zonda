@@ -298,33 +298,49 @@ fn long_thread_h(mut v: ui.View<Msg>) -> f32 { std.num.max<f32>(240.0, v.height(
 
 fn is_long_thread(thread: zonda.chats.ChatThread) -> bool { thread.turns.len() > VIRTUALIZE_TURN_THRESHOLD }
 
+/// What opens the steps that stand together as the `n`th of this turn, in `ChatPaneState.expanded_steps`.
+fn step_block_key(turn_id: str, n: u64) -> str { "steps:$turn_id:$n" }
+
+/// How high the name of a day is.
+priv const DAY_H: f32 = 18.0
+
+/// Whether the date that the daemon wrote is another one than before. Near enough for a guess, and cheap for all turns.
+priv fn changes_date(turns: [zonda.chats.ChatTurn], i: u64) -> bool {
+    let at = turns[i].started_at
+    if at.len() < 10 { return false }
+    if i == 0 { return true }
+    let before = turns[i - 1].started_at
+    before.len() >= 10 && before[..10] != at[..10]
+}
+
 priv fn estimate_turn_height(
-    turn: zonda.chats.ChatTurn,
+    turns: [zonda.chats.ChatTurn],
+    at: u64,
     pane: ChatPaneState,
     has_expanded: bool,
     turn_step_keys: [StepRenderKeys],
 ) -> f32 {
-    let h: f32 = 84.0
-    let prompt_lines = 1u64 + turn.prompt.len() / 52u64
+    let turn = turns[at]
+    let h: f32 = if changes_date(turns, at) { 52.0 + DAY_H + 8.0 } else { 52.0 }
+    let prompt_lines = 1u64 + turn.prompt.len() / 46u64
     h += prompt_lines.to_f32() * 18.0
     let reply_lines = if turn.assistant_text.is_empty() { 0u64 } else { 1u64 + turn.assistant_text.len() / 52u64 }
     h += reply_lines.to_f32() * 18.0
-    if has_expanded {
-        for si in 0u64..turn.steps.len() {
-            h += STEP_ROW_H + 4.0
-            let ex_key = if si < turn_step_keys.len {
-                turn_step_keys[si].expand_key
-            } else {
-                turn.steps[si].tool_call_id
-            }
-            if pane_is_step_expanded(pane, ex_key) {
-                h += 92.0
-            }
+    // Steps with no text between them are one row until it is opened.
+    let block: u64 = 0u64
+    let is_open = false
+    for si in 0u64..turn.steps.len() {
+        if si == 0u64 || turn.steps[si].text_offset != turn.steps[si - 1u64].text_offset {
+            h += STEP_ROW_H + 8.0
+            is_open = has_expanded && pane_is_step_expanded(pane, step_block_key(turn.turn_id, block))
+            block += 1u64
         }
-    } else {
-        h += turn.steps.len().to_f32() * (STEP_ROW_H + 4.0)
+        if !is_open { continue }
+        h += STEP_ROW_H
+        let ex_key = if si < turn_step_keys.len { turn_step_keys[si].expand_key } else { turn.steps[si].tool_call_id }
+        if pane_is_step_expanded(pane, ex_key) { h += 92.0 }
     }
-    if should_show_turn_receipt(turn) { h += 56.0 }
+    if should_show_turn_receipt(turn) { h += 50.0 }
     h + 14.0
 }
 
@@ -334,7 +350,7 @@ priv fn total_estimated_turns_height(turns: [zonda.chats.ChatTurn], pane: ChatPa
     let total: f32 = 0.0
     for i in 0u64..turns.len {
         let tk: [StepRenderKeys] = if i < all_keys.len { all_keys[i].view_of() } else { [] }
-        total += estimate_turn_height(turns[i], pane, has_expanded, tk)
+        total += estimate_turn_height(turns, i, pane, has_expanded, tk)
     }
     total
 }
@@ -362,7 +378,7 @@ priv fn scroll_y_for_followed_turn(s: State) -> f32 {
     let y_end: f32 = 0.0
     for i in 0u64..=target_idx {
         let tk: [StepRenderKeys] = if i < all_keys.len { all_keys[i].view_of() } else { [] }
-        y_end += estimate_turn_height(thread.turns[i], s.pane, has_expanded, tk)
+        y_end += estimate_turn_height(thread.turns.view_of(), i, s.pane, has_expanded, tk)
     }
     let desired = std.num.max<f32>(0.0, y_end - s.turn_viewport_h)
     clamp_virtual_turn_scroll(s.pane, desired, s.turn_viewport_h)
@@ -393,7 +409,7 @@ priv fn compute_virtual_turn_window(
 
     for i in 0u64..n {
         let tk: [StepRenderKeys] = if i < all_keys.len { all_keys[i].view_of() } else { [] }
-        let h = estimate_turn_height(turns[i], pane, has_expanded, tk)
+        let h = estimate_turn_height(turns, i, pane, has_expanded, tk)
         let next_y = y + h
         if !first_found && next_y > min_vis {
             first = i
@@ -414,7 +430,7 @@ priv fn compute_virtual_turn_window(
     if !anchor_found {
         anchor = n - 1u64
         let last_tk: [StepRenderKeys] = if n - 1u64 < all_keys.len { all_keys[n - 1u64].view_of() } else { [] }
-        anchor_top = std.num.max<f32>(0.0, y - estimate_turn_height(turns[n - 1u64], pane, has_expanded, last_tk))
+        anchor_top = std.num.max<f32>(0.0, y - estimate_turn_height(turns, n - 1u64, pane, has_expanded, last_tk))
     }
     if end <= first { end = std.num.min<u64>(first + 1u64, n) }
     if anchor < first { anchor = first }
@@ -429,14 +445,14 @@ pub fn view_messages(mut v: ui.View<Msg>, s: State, desk: zonda_ui.Desk, avail_w
     let .Some(thread) = s.pane.active_thread_val else {
         v.col("chat-thread-messages", ui.Box { w: .Fill, h: .Hug, gap: 14.0 }) { mut v =>
             probe.name(mut v, "chat-thread-messages")
-            view_empty_thread_card(mut v, desk)
+            if s.being_sent() is .Some(message) { view_sending(mut v, message, desk, avail_w) } else { view_empty_thread_card(mut v, desk) }
         }
         return
     }
     if thread.turns.is_empty() {
         v.col("chat-thread-messages", ui.Box { w: .Fill, h: .Hug, gap: 14.0 }) { mut v =>
             probe.name(mut v, "chat-thread-messages")
-            view_empty_thread_card(mut v, desk)
+            if s.being_sent() is .Some(message) { view_sending(mut v, message, desk, avail_w) } else { view_empty_thread_card(mut v, desk) }
         }
         return
     }
@@ -485,48 +501,104 @@ pub fn view_messages(mut v: ui.View<Msg>, s: State, desk: zonda_ui.Desk, avail_w
     }
 }
 
+/// The box around something the person asked, at the right and no wider than its words.
+@inline
+priv fn asked_box(mut v: ui.View<Msg>, key: str, text: str, avail_w: f32, desk: zonda_ui.Desk, body: |mut ui.View<Msg>, f32| -> ()) {
+    let t = desk.theme
+    let most = std.f32.floor(avail_w * 0.88) - 24.0
+    let longest: f32 = 48.0
+    for line in text.split("\n") {
+        // A long line fills the box whatever its exact width.
+        longest = std.num.max<f32>(longest, if line.len().to_f32() * 3.0 > most { most } else { std.f32.ceil(v.measure_text(line, kit.font_body())) + 2.0 })
+    }
+    let words_w = std.num.min<f32>(longest, most)
+    let look = v.style(ui.Style { bg: .Some(t.bg_surface_raised), radius: 14.0, clip_children: true, pad: ui.Insets.xy(12.0, 8.0) })
+    v.col(key, ui.Box { w: .Fixed { pt: words_w + 24.0 }, h: .Hug, gap: 2.0, style: look }) { mut v =>
+        probe.name(mut v, key)
+        body(mut v, words_w)
+    }
+}
+
+/// What was just sent, while its chat is still being made.
+priv fn view_sending(mut v: ui.View<Msg>, message: PendingChatPrompt, desk: zonda_ui.Desk, avail_w: f32) {
+    let t = desk.theme
+    let small = v.style(ui.Style { font: kit.font_small(), color: .Some(t.text_muted) })
+    v.col("chat-sending", ui.Box { w: .Fill, h: .Hug, align: .End, gap: 4.0 }) { mut v =>
+        probe.name(mut v, "chat-sending")
+        let files = std.text.join([staged_attachment_display_name(a) for a in message.staged], " · ")
+        let words = if message.prompt == "" { files.clone() } else { message.prompt.clone() }
+        asked_box(mut v, "chat-sending-prompt", words, avail_w, desk) { mut v, w =>
+            let look = v.style(ui.Style { font: kit.font_body(), color: .Some(t.text_secondary) })
+            v.text_box("words", words, .Fixed { pt: w }, .Hug, look)
+            if message.prompt != "" && files != "" {
+                v.text_box("files", single_line(files), .Fixed { pt: w }, .Hug, small)
+            }
+        }
+        zonda_ui.unbroken(mut v, "chat-sending-label", desk.say("chat-sending"), kit.font_small(), small)
+        probe.name(mut v, "chat-sending-label")
+    }
+}
+
 pub fn view_empty_thread_card(mut v: ui.View<Msg>, desk: zonda_ui.Desk) {
     let t = desk.theme
     let hint = desk.say("chat-empty-thread")
-    let st = v.style(ui.Style { font: kit.sans(12.5, ui.FACE_REGULAR), color: .Some(t.text_muted) })
+    let st = v.style(ui.Style { font: kit.sans(13.0, ui.FACE_REGULAR), color: .Some(t.text_muted) })
     v.text_box("chat-thread-empty", hint, .Fill, .Hug, st)
     probe.name(mut v, "chat-thread-empty")
 }
 
-priv fn view_reply_header(
-    mut v: ui.View<Msg>,
-    turn_idx: u64,
-    assistant_label: str,
-    status_key_str: str,
-    status_label: str,
-    status_fg: ui.Color,
-    t: kit.Theme,
-) {
-    v.row("chat-turn-reply-header-${turn_idx}", ui.Box { w: .Fill, h: .Hug, align: .Center, gap: 8.0 }) { mut v =>
-        probe.name(mut v, "chat-turn-reply-header-${turn_idx}")
-        let asst_font = kit.sans(11.0, ui.FACE_SEMIBOLD)
-        let asst_st = v.style(ui.Style { font: asst_font, color: .Some(t.text_muted) })
-        zonda_ui.unbroken(mut v, "speaker", assistant_label, asst_font, asst_st)
-
-        let st_key = "chat-turn-status-${status_key_str}-${turn_idx}"
-        v.row(st_key, ui.Box { w: .Hug, h: .Hug, align: .Center }) { mut v =>
-            probe.name(mut v, st_key)
-            let status_font = kit.sans(11.0, ui.FACE_MEDIUM)
-            let st_look = v.style(ui.Style { font: status_font, color: .Some(status_fg) })
-            zonda_ui.unbroken(mut v, "label", status_label, status_font, st_look)
-        }
+/// How an answer stands, over its first words. One that simply ended says nothing: its words do.
+priv fn view_reply_status(mut v: ui.View<Msg>, turn_idx: u64, turn: zonda.chats.ChatTurn, desk: zonda_ui.Desk) {
+    let t = desk.theme
+    let (status_ftl, color): (str, ui.Color) = match (turn.status, turn.stop_reason) {
+        (.Completed, .Some(.MaxTokens)) => ("chat-turn-status-max-tokens", t.text_secondary),
+        (.Completed, .Some(.Refusal)) => ("chat-turn-status-refusal", t.text_secondary),
+        _ => (turn_status_label_key(turn.status), turn_status_color(turn.status, t)),
     }
+    let key = "chat-turn-status-${turn_status_as_key_str(turn.status)}-${turn_idx}"
+    v.row(key, ui.Box { w: .Fill, h: .Hug, align: .Center }) { mut v =>
+        probe.name(mut v, key)
+        let font = kit.sans(12.0, ui.FACE_MEDIUM)
+        zonda_ui.unbroken(mut v, "label", desk.say(status_ftl), font, v.style(ui.Style { font, color: .Some(color) }))
+    }
+}
+
+/// Whether there is more to say about the answer than its words do.
+priv fn has_status(turn: zonda.chats.ChatTurn) -> bool {
+    let is_plain_end = turn.status == .Completed && !(turn.stop_reason is .Some(.MaxTokens) | .Some(.Refusal))
+    !is_plain_end || zonda.doc.is_blank(turn.assistant_text) && turn.steps.is_empty()
+}
+
+/// That nobody was signed in to the AI of this turn, and what to do about it now. Which AI it was isn't
+/// written down in the chat, so for one from before this window only what is certain is said.
+priv fn refusal(s: State, turn_idx: u64, desk: zonda_ui.Desk) -> str {
+    let by: Option<zonda.chats.AgentProfileKind> = .None
+    if s.pane.active_thread_val is .Some(thread) && turn_idx < thread.turns.len() { by = s.refused_by.lookup(refusal_key(thread.id, thread.turns[turn_idx].turn_id)) }
+    let .Some(ai) = by else { return desk.say("chat-turn-signed-out") }
+    let key = if desk.ai.who != ai { "chat-turn-signed-out-other" } else if desk.ai.is_ready { "chat-turn-signed-out-before" } else { "chat-turn-signed-out-now" }
+    desk.say_about(key, "ai", zonda_ui.panels.connect.ai_name(desk, ai))
+}
+
+/// What the AI said about its failure, without the name and the number that its protocol puts before it.
+priv fn reason_of(raw: str) -> str {
+    if !raw.starts_with("ACP JSON-RPC error (") { return raw.clone() }
+    let .Ok(at) = try raw.find("): ") else { return raw.clone() }
+    if at + 3 >= raw.len { raw.clone() } else { "${raw[at + 3..]}" }
 }
 
 priv fn view_turn_error(mut v: ui.View<Msg>, s: State, turn_idx: u64, raw_err: str, desk: zonda_ui.Desk, avail_w: f32) {
     let t = desk.theme
     let message = if raw_err == INTERRUPTED_TURN_ERROR {
         desk.say("chat-turn-interrupted")
+    } else if raw_err == SIGNED_OUT_TURN_ERROR {
+        refusal(s, turn_idx, desk)
+    } else if zonda.client.is_connection_trouble(raw_err) {
+        desk.say("chat-turn-interrupted")
     } else {
-        raw_err.clone()
+        reason_of(raw_err)
     }
     let key = "chat-turn-error-${turn_idx}"
-    kit.selectable_text(mut v, key, message, kit.font_body(), t.status_error, turn_spot(mut v, s, key, avail_w), desk.text, t, text_msg)
+    kit.selectable_text(mut v, key, message, kit.font_body(), t.text_secondary, turn_spot(mut v, s, key, avail_w), desk.text, t, text_msg)
 }
 
 /// One conversation turn, read top to bottom: the person's prompt, then the agent's text and
@@ -542,35 +614,28 @@ pub fn view_turn(
     avail_w: f32,
 ) {
     let t = desk.theme
-    let you_label = desk.say("chat-turn-you-label")
-    let assistant_label = desk.say("chat-turn-assistant-label")
-    let (status_ftl, status_fg): (str, ui.Color) = match (turn.status, turn.stop_reason) {
-        (.Completed, .Some(.MaxTokens)) => ("chat-turn-status-max-tokens", t.text_secondary),
-        (.Completed, .Some(.Refusal)) => ("chat-turn-status-refusal", t.text_secondary),
-        _ => (turn_status_label_key(turn.status), turn_status_color(turn.status, t)),
-    }
-    let status_label = desk.say(status_ftl)
-    let status_key_str = turn_status_as_key_str(turn.status)
-
     v.col("chat-turn-${turn_idx}", ui.Box { w: .Fill, h: .Hug, gap: 8.0 }) { mut v =>
         probe.name(mut v, "chat-turn-${turn_idx}")
 
-        v.row("chat-turn-header-${turn_idx}", ui.Box { w: .Fill, h: .Hug }) { mut v =>
+        // The requests of a day stand under its name. A conversation that began today says nothing about it.
+        if s.pane.active_thread_val is .Some(open) && turn_idx < open.turns.len() && day_heading(open.turns.view_of(), turn_idx, desk) is .Some(day) {
+            v.row("chat-turn-day-${turn_idx}", ui.Box { w: .Fill, h: .Fixed { pt: DAY_H }, align: .Center, justify: .Center }) { mut v =>
+                zonda_ui.unbroken(mut v, "words", day, kit.font_small(), v.style(ui.Style { font: kit.font_small(), color: .Some(t.text_muted) }))
+                probe.name(mut v, "chat-turn-day-${turn_idx}")
+            }
+        }
+
+        v.row("chat-turn-header-${turn_idx}", ui.Box { w: .Fill, h: .Hug, align: .Center, justify: .End, gap: 8.0 }) { mut v =>
             probe.name(mut v, "chat-turn-header-${turn_idx}")
-            v.col(
-                "chat-turn-prompt-${turn_idx}",
-                ui.Box { w: .Fill, h: .Hug, gap: 2.0, style: v.style(ui.Style { clip_children: true }) },
-            ) { mut v =>
-                probe.name(mut v, "chat-turn-prompt-${turn_idx}")
-                let you_st = v.style(ui.Style { font: kit.sans(11.0, ui.FACE_SEMIBOLD), color: .Some(t.accent_blush) })
-                v.text("you", you_label, you_st)
+            asked_box(mut v, "chat-turn-prompt-${turn_idx}", if turn.prompt == "" { "        " } else { turn.prompt }, avail_w, desk) { mut v, words_w =>
+                probe.note(mut v, .Label, desk.say("chat-turn-you-label"))
                 let prompt_key = "chat-turn-prompt-text-${turn_idx}"
-                kit.selectable_text(mut v, prompt_key, turn.prompt, kit.font_body(), t.text_primary, turn_spot(mut v, s, prompt_key, avail_w), desk.text, t, text_msg)
+                kit.selectable_text(mut v, prompt_key, turn.prompt, kit.font_body(), t.text_primary, turn_spot(mut v, s, prompt_key, words_w), desk.text, t, text_msg)
                 if !turn.attachments.is_empty() {
                     let names: Vec<str> = [att.name.clone() for att in turn.attachments]
                     let joined = single_line(std.text.join(names, " · "))
                     let att_key = "chat-turn-attachments-${turn_idx}"
-                    let att_st = v.style(ui.Style { font: kit.sans(11.0, ui.FACE_REGULAR), color: .Some(t.text_muted) })
+                    let att_st = v.style(ui.Style { font: kit.sans(12.0, ui.FACE_REGULAR), color: .Some(t.text_muted) })
                     v.text_box(att_key, joined, .Fill, .Hug, att_st)
                     probe.name(mut v, att_key)
                 }
@@ -582,6 +647,7 @@ pub fn view_turn(
         let reply_emitted = false
         let items = ordered_items(turn)
         let block_idx: u64 = 0u64
+        let step_block: u64 = 0u64
         let i: u64 = 0u64
         while i < items.len() {
             let suffix = if block_idx / 2u64 == 0u64 { "" } else { "-${block_idx / 2u64}" }
@@ -592,7 +658,7 @@ pub fn view_turn(
                         reply_emitted = true
                         v.col("chat-turn-reply-${turn_idx}", ui.Box { w: .Fill, h: .Hug, gap: 2.0 }) { mut v =>
                             probe.name(mut v, "chat-turn-reply-${turn_idx}")
-                            view_reply_header(mut v, turn_idx, assistant_label, status_key_str, status_label, status_fg, t)
+                            if has_status(turn) { view_reply_status(mut v, turn_idx, turn, desk) }
                             kit.selectable_markdown(mut v, md_key, segment, turn_spot(mut v, s, md_key, avail_w), desk.text, t, text_msg)
                         }
                     } else {
@@ -606,7 +672,8 @@ pub fn view_turn(
                         i += 1u64
                     }
                     let steps_key = "chat-turn-steps-${turn_idx}${suffix}"
-                    view_step_block(mut v, s, desk, steps_key, turn_idx, turn, items.view_of(), run_start, i, step_keys, avail_w)
+                    view_step_block(mut v, s, desk, steps_key, turn_idx, turn, items.view_of(), run_start, i, step_keys, step_block, avail_w)
+                    step_block += 1u64
                 }
             }
             block_idx += 1u64
@@ -616,10 +683,10 @@ pub fn view_turn(
             .Some(e) if !zonda.doc.is_blank(e) => .Some(e.clone()),
             _ => .None,
         }
-        if !reply_emitted {
+        if !reply_emitted && has_status(turn) {
             v.col("chat-turn-reply-${turn_idx}", ui.Box { w: .Fill, h: .Hug, gap: 2.0 }) { mut v =>
                 probe.name(mut v, "chat-turn-reply-${turn_idx}")
-                view_reply_header(mut v, turn_idx, assistant_label, status_key_str, status_label, status_fg, t)
+                view_reply_status(mut v, turn_idx, turn, desk)
                 if turn_err is .Some(err) {
                     view_turn_error(mut v, s, turn_idx, err, desk, avail_w)
                 }
@@ -636,8 +703,8 @@ pub fn view_turn(
     }
 }
 
-/// Compact Turn Receipt strip under a mutating AI turn showing `Rev A → B`, a localized summary
-/// of changed items, a Compare (Before / After) toggle, and 1-click Undo turn.
+/// What a request changed, with the project before and after it: pointing shows it on the canvas, pressing goes back
+/// to it. Compare shows both side by side.
 pub fn view_turn_receipt(
     mut v: ui.View<Msg>,
     s: State,
@@ -654,42 +721,35 @@ pub fn view_turn_receipt(
         .None => false,
     }
     let receipt = build_turn_receipt_view(desk, link, turn.diff_summary, is_comparing)
+    let is_busy = s.is_turn_running() || desk.ai_works
+    let is_now = desk.mirror is .Some(m) && m.revision == link.post_revision
 
-    v.col("chat-turn-receipt-${turn_idx}", ui.Box { w: .Fill, h: .Hug }) { mut v =>
+    v.col("chat-turn-receipt-${turn_idx}", ui.Box { w: .Fill, h: .Hug, gap: 4.0 }) { mut v =>
         probe.name(mut v, "chat-turn-receipt-${turn_idx}")
-        zonda_ui.hairline(mut v, "line", t)
-        v.col("in", ui.Box { w: .Fill, h: .Hug, gap: 6.0, style: v.style(ui.Style { pad: ui.Insets { top: 8.0 } }) }) { mut v =>
-            v.row("meta", ui.Box { w: .Fill, h: .Hug, align: .Center, gap: 8.0 }) { mut v =>
-                let rev_font = kit.mono_tabular(11.0)
-                let rev_st = v.style(ui.Style { font: rev_font, color: .Some(t.text_secondary) })
-                let rev_w = std.f32.ceil(v.measure_text(receipt.revision_label, rev_font))
-                zonda_ui.unbroken(mut v, "chat-turn-receipt-rev-${turn_idx}", receipt.revision_label, rev_font, rev_st)
-                probe.name(mut v, "chat-turn-receipt-rev-${turn_idx}")
-
-                let sum_room = std.num.max<f32>(40.0, avail_w - rev_w - 8.0)
-                let sum_key = "chat-turn-receipt-summary-${turn_idx}"
-                zonda_ui.line(mut v, sum_key, receipt.summary_text, kit.sans(11.5, ui.FACE_REGULAR), t.text_secondary, sum_room)
-                probe.name(mut v, sum_key)
+        let sum_key = "chat-turn-receipt-summary-${turn_idx}"
+        zonda_ui.line(mut v, sum_key, receipt.summary_text, kit.font_small(), t.text_muted, avail_w)
+        probe.name(mut v, sum_key)
+        v.row("actions", ui.Box { w: .Fill, h: .Hug, align: .Center, gap: 6.0 }) { mut v =>
+            for side in [TurnSide.Before, TurnSide.After] {
+                let (key, label, tip) = match side { .Before => ("chat-turn-before-btn-${turn_idx}", "chat-turn-before", "chat-turn-before-tooltip"), .After => ("chat-turn-after-btn-${turn_idx}", "chat-turn-after", if is_now { "chat-turn-after-now" } else { "chat-turn-after-tooltip" }) }
+                let kind: kit.ButtonKind = if side == .After && is_now { .Selected } else { .Secondary }
+                let go = match side { .Before => Msg.UndoTurn { thread_id: thread_id.clone(), turn_id: turn.turn_id.clone() }, .After => if is_now { Msg.LeaveTurn } else { Msg.GoToAfter { thread_id: thread_id.clone(), turn_id: turn.turn_id.clone() } } }
+                kit.button(mut v, key, desk.say(label), kit.ButtonSpec { kind, size: .Sm, tooltip: desk.say(if is_busy { "time-travel-err-agent-running" } else { tip }), disabled: is_busy }, t, move go)
+                if !is_busy { zonda_ui.while_pointed(mut v, desk, Msg.PointTurn { turn_id: turn.turn_id.clone(), side }, Msg.LeaveTurn) }
             }
-            v.row("actions", ui.Box { w: .Fill, h: .Hug, align: .Center, gap: 6.0 }) { mut v =>
-                let cmp_kind: kit.ButtonKind = if is_comparing { .Selected } else { .Secondary }
-                kit.button(
-                    mut v,
-                    "chat-turn-compare-btn-${turn_idx}",
-                    receipt.compare_label,
-                    kit.ButtonSpec { kind: cmp_kind, size: .Sm, tooltip: receipt.compare_tooltip },
-                    t,
-                    Msg.ToggleCompareTurn { thread_id: thread_id.clone(), turn_id: turn.turn_id.clone() },
-                )
-                kit.button(
-                    mut v,
-                    "chat-turn-undo-btn-${turn_idx}",
-                    receipt.undo_label,
-                    kit.ButtonSpec { kind: .Quiet, size: .Sm, tooltip: receipt.undo_tooltip },
-                    t,
-                    Msg.UndoTurn { thread_id: thread_id.clone(), turn_id: turn.turn_id.clone() },
-                )
-            }
+            kit.button(
+                mut v,
+                "chat-turn-compare-btn-${turn_idx}",
+                receipt.compare_label,
+                kit.ButtonSpec { kind: if is_comparing { .Selected } else { .Quiet }, size: .Sm, tooltip: receipt.compare_tooltip },
+                t,
+                Msg.ToggleCompareTurn { thread_id: thread_id.clone(), turn_id: turn.turn_id.clone() },
+            )
+        }
+        if s.went_back is .Some(back) && back.is_done && back.turn_id == turn.turn_id {
+            let key = "chat-turn-went-back-${turn_idx}"
+            v.text_box(key, desk.say(match back.side { .Before => "chat-went-before", .After => "chat-went-after" }), .Fixed { pt: avail_w }, .Hug, v.style(ui.Style { font: kit.font_small(), color: .Some(t.text_secondary) }))
+            probe.name(mut v, key)
         }
     }
 }

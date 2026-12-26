@@ -6,7 +6,7 @@ namespace text
 struct Metrics { ascent: f32 = 0.0, descent: f32 = 0.0, leading: f32 = 0.0 }
 
 struct Font {
-    /// In `Fonts.families`.
+    /// In `Fonts.families`, or `NO_FAMILY`.
     family: u64
     bundled: bool
     /// Of the file it was loaded from. Empty for a bundled font.
@@ -27,6 +27,9 @@ struct Font {
     upem: f32
     data: Vec<u8>
 }
+
+/// Of the emoji font, which no text can ask for.
+const NO_FAMILY: u64 = 0xffffffffffffffff
 
 /// A font set to one weight.
 struct Instance {
@@ -60,6 +63,9 @@ struct Fonts {
     instances: Vec<Instance> = []
     refusals: Vec<Refusal> = []
     pen: u64, unicode: u64, buffer: u64
+    /// The emoji font in `list`, and what paints it. Opened for the first emoji.
+    emoji: Option<u64> = .None
+    painter: u64 = 0
 }
 
 /// Text that takes too much work, so that playback doesn't try it again for every frame. There is one for
@@ -96,7 +102,13 @@ fn Fonts.refuse(mut f: Fonts, move key: Vec<u32>, most: u64, font: u64, what: st
         f.refusals.push(Refusal { key: move key, most, font })
     }
     budget.left = .None
-    too_much("the ${what} of the font \"${f.families[f.list[font].family].name}\" are too complex")
+    too_much("the ${what} of the font \"${f.name(font)}\" are too complex")
+}
+
+/// What an error calls a font. The emoji font has no family.
+fn Fonts.name(f: Fonts, font: u64) -> str {
+    let family = f.list[font].family
+    if family == NO_FAMILY { "Noto Color Emoji" } else { f.families[family].name.clone() }
 }
 
 /// The bundled families, first in `Fonts.families`.
@@ -130,6 +142,8 @@ fn Fonts.close(mut f: Fonts) needs { TextFfi } {
     }
     f.list.clear()
     f.families.clear()
+    f.emoji = .None
+    if f.painter != 0 { HarfBuzz.drop_painter(f.painter); f.painter = 0 }
     if f.buffer != 0 { HarfBuzz.drop_buffer(f.buffer); f.buffer = 0 }
     if f.pen != 0 { HarfBuzz.drop_pen(f.pen); f.pen = 0 }
 }
@@ -173,6 +187,32 @@ fn Fonts.add(mut f: Fonts, name: str, sha256: str, move data: Vec<u8>) needs { T
     f.list.push(move font)
     f.families[family].fonts.push(f.list.len() - 1)
 }
+
+/// The emoji font as text uses it, in `Fonts.instances`. It isn't copied: the program holds its bytes.
+fn Fonts.emoji_instance(mut f: Fonts) -> u64 needs { TextFfi } {
+    let font = f.emoji ?? f.list.len()
+    if f.emoji.is_none() {
+        // HB_MEMORY_MODE_READONLY
+        let blob = HarfBuzz.blob_at(BundledFiles.emoji(), BundledFiles.emoji_len().to_u32(), 1, 0, 0)
+        let face = HarfBuzz.face(blob, 0)
+        HarfBuzz.drop_blob(blob)
+        f.painter = new_painter()
+        f.emoji = .Some(font)
+        f.list.push(Font {
+            family: NO_FAMILY, bundled: true, sha256: "", weight: 400.0, weight_axis: .None, widens: false, width: 100
+            slant: 0.0, varies: false, cff: false, face, empties: 0, upem: HarfBuzz.upem(face).to_f32(), data: []
+        })
+    }
+    let known = f.instances.find_index { i => i.font == font }
+    if known is .Some(i) { return i }
+    let handle = HarfBuzz.font(f.list[font].face)
+    let upem = f.list[font].upem.to_i32()
+    HarfBuzz.set_scale(handle, upem, upem)
+    // It has no line metrics here: a line is as tall with an emoji as without.
+    f.instances.push(Instance { font, weight: .None, embolden: false, handle, bare: 0, shape_bare: false, coords: [], metrics: Metrics {}, more: Metrics {} })
+    f.instances.len() - 1
+}
+fn Fonts.is_emoji(f: Fonts, instance: u64) -> bool { f.emoji == .Some(f.instances[instance].font) }
 
 /// The family with this name, in any case.
 fn Fonts.family(f: Fonts, name: str) -> Option<u64> {

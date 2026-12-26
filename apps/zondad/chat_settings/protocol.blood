@@ -9,16 +9,19 @@ namespace zondad
 @std.Json(rename_all: "snake_case")
 pub enum ChatAgentState {
     Ready
+    /// The agent works, and its user has to sign in.
+    SignedOut
     NotInstalled
     Failed
     NpmMissing
     InstallFailed
 }
 
-/// Request payload for `POST /v1/chats/agent-status`.
+/// Request payload for `POST /v1/chats/agent-status`. `project_dir` is `""` when there is no
+/// project.
 @derive(Eq, Show)
 pub struct ChatAgentStatusRequest {
-    pub project_dir: str
+    pub project_dir: str = ""
     pub profile: zonda.acp.AgentProfileKind
     pub program: Option<str> = .None
     pub args: Option<Vec<str>> = .None
@@ -27,14 +30,43 @@ pub struct ChatAgentStatusRequest {
 /// Request payload for `POST /v1/chats/agent-install`.
 @derive(Eq, Show)
 pub struct ChatAgentInstallRequest {
-    pub project_dir: str
+    pub project_dir: str = ""
     pub profile: zonda.acp.AgentProfileKind
 }
 
-/// Response returned by `POST /v1/chats/agent-status` and `POST /v1/chats/agent-install`.
+/// Request payload for `POST /v1/chats/agent-sign-in`. Without a `method_id` the agent's first
+/// method that needs only a browser is used.
 @derive(Eq, Show)
+pub struct ChatAgentSignInRequest {
+    pub project_dir: str = ""
+    pub profile: zonda.acp.AgentProfileKind
+    pub method_id: Option<str> = .None
+}
+
+/// A command that signs in to an agent. It is run as it is, not by a shell.
+@derive(Eq)
+pub struct ChatTerminalCommand {
+    pub program: str
+    pub args: Vec<str> = []
+    /// Set in addition to the environment.
+    pub env: Map<str, str> = Map.new()
+}
+
+/// One way to sign in to an agent.
+@derive(Eq)
+pub struct ChatAuthMethod {
+    pub id: str
+    pub name: str
+    pub description: str = ""
+    pub kind: zonda.acp.AuthMethodKind = .Browser
+    pub terminal: Option<ChatTerminalCommand> = .None
+}
+
+/// Response returned by `POST /v1/chats/agent-status`, `POST /v1/chats/agent-install` and
+/// `POST /v1/chats/agent-sign-in`.
+@derive(Eq)
 pub struct ChatAgentStatusResponse {
-    pub project_dir: str
+    pub project_dir: str = ""
     pub profile: zonda.acp.AgentProfileKind
     pub state: ChatAgentState
     pub program: str
@@ -44,6 +76,10 @@ pub struct ChatAgentStatusResponse {
     pub agent_name: Option<str> = .None
     pub agent_version: Option<str> = .None
     pub detail: Option<str> = .None
+    /// A sign-in ended because nobody finished it in time, not because it was refused.
+    pub timed_out: bool = false
+    /// The ways to sign in that the agent offers, best first, whenever it said so.
+    pub auth_methods: Vec<ChatAuthMethod> = []
     pub session_config: Option<zonda.acp.SessionConfigState> = .None
     pub prompt_capabilities: Option<zonda.acp.PromptCapabilities> = .None
 }
@@ -236,80 +272,59 @@ priv fn parse_opt_str_vec_value(field: str, v: std.json.Value) -> Option<Vec<str
     }
 }
 
-pub fn ChatAgentStatusRequest.decode_bytes(body: [u8]) -> ChatAgentStatusRequest fails { Failure } {
-    let obj = parse_json_object(body)?
-    let project_dir: Option<str> = .None
-    let profile: Option<zonda.acp.AgentProfileKind> = .None
-    let program: Option<str> = .None
-    let args: Option<Vec<str>> = .None
-    let seen_program = false
-    let seen_args = false
-    match obj {
-        .Object { keys, values } => {
-            let count = if keys.len() < values.len() { keys.len() } else { values.len() }
-            for i in 0..count {
-                match keys[i] {
-                    "project_dir" => {
-                        if project_dir.is_some() { fail Failure { message: "duplicate field `project_dir`" } }
-                        let .Some(s) = values[i].as_str() else {
-                            fail Failure { message: "expected string for `project_dir`" }
-                        }
-                        project_dir = .Some(s)
-                    },
-                    "profile" => {
-                        if profile.is_some() { fail Failure { message: "duplicate field `profile`" } }
-                        profile = .Some(parse_profile_kind_value(values[i])?)
-                    },
-                    "program" => {
-                        if seen_program { fail Failure { message: "duplicate field `program`" } }
-                        seen_program = true
-                        program = parse_opt_str_value("program", values[i])?
-                    },
-                    "args" => {
-                        if seen_args { fail Failure { message: "duplicate field `args`" } }
-                        seen_args = true
-                        args = parse_opt_str_vec_value("args", values[i])?
-                    },
-                    other => fail Failure { message: "unknown field `$other`" },
-                }
-            }
-        },
-        _ => fail Failure { message: "expected JSON object" },
+/// `project_dir` of a request about an agent, which may leave it out or `null`: `""`.
+priv fn parse_agent_project(v: std.json.Value) -> str fails { Failure } {
+    if v.is_null() { return "" }
+    let .Some(dir) = v.as_str() else { fail Failure { message: "expected string for `project_dir`" } }
+    // Nobody who means a project may be taken for having none.
+    if dir == "" { fail Failure { message: "`project_dir` is empty" } }
+    dir
+}
+
+/// The fields of a request about an agent, of which each route allows some.
+priv struct AgentRequestFields {
+    project_dir: str = ""
+    profile: zonda.acp.AgentProfileKind
+    program: Option<str> = .None
+    args: Option<Vec<str>> = .None
+    method_id: Option<str> = .None
+}
+
+priv fn decode_agent_request(body: [u8], allowed: Vec<str>) -> AgentRequestFields fails { Failure } {
+    let .Object { keys, values } = parse_json_object(body)? else { fail Failure { message: "expected JSON object" } }
+    let found = AgentRequestFields { profile: .Mock }
+    let seen: Vec<str> = []
+    let count = if keys.len() < values.len() { keys.len() } else { values.len() }
+    for i in 0..count {
+        let key = keys[i].clone()
+        if !allowed.contains(key) { fail Failure { message: "unknown field `$key`" } }
+        if seen.contains(key) { fail Failure { message: "duplicate field `$key`" } }
+        match key {
+            "project_dir" => found.project_dir = parse_agent_project(values[i])?,
+            "profile" => found.profile = parse_profile_kind_value(values[i])?,
+            "program" => found.program = parse_opt_str_value("program", values[i])?,
+            "args" => found.args = parse_opt_str_vec_value("args", values[i])?,
+            _ => found.method_id = parse_opt_str_value("method_id", values[i])?,
+        }
+        seen.push(key)
     }
-    let .Some(dir) = project_dir else { fail Failure { message: "missing field `project_dir`" } }
-    let .Some(prof) = profile else { fail Failure { message: "missing field `profile`" } }
-    ChatAgentStatusRequest { project_dir: dir, profile: prof, program, args }
+    if !seen.contains("profile") { fail Failure { message: "missing field `profile`" } }
+    found
+}
+
+pub fn ChatAgentStatusRequest.decode_bytes(body: [u8]) -> ChatAgentStatusRequest fails { Failure } {
+    let f = decode_agent_request(body, ["project_dir", "profile", "program", "args"])?
+    ChatAgentStatusRequest { project_dir: f.project_dir, profile: f.profile, program: f.program, args: f.args }
 }
 
 pub fn ChatAgentInstallRequest.decode_bytes(body: [u8]) -> ChatAgentInstallRequest fails { Failure } {
-    let obj = parse_json_object(body)?
-    let project_dir: Option<str> = .None
-    let profile: Option<zonda.acp.AgentProfileKind> = .None
-    match obj {
-        .Object { keys, values } => {
-            let count = if keys.len() < values.len() { keys.len() } else { values.len() }
-            for i in 0..count {
-                match keys[i] {
-                    "project_dir" => {
-                        if project_dir.is_some() { fail Failure { message: "duplicate field `project_dir`" } }
-                        let .Some(s) = values[i].as_str() else {
-                            fail Failure { message: "expected string for `project_dir`" }
-                        }
-                        project_dir = .Some(s)
-                    },
-                    "profile" => {
-                        if profile.is_some() { fail Failure { message: "duplicate field `profile`" } }
-                        profile = .Some(parse_profile_kind_value(values[i])?)
-                    },
-                    other => fail Failure { message: "unknown field `$other`" },
-                }
-            }
-        },
-        _ => fail Failure { message: "expected JSON object" },
-    }
-    let .Some(dir) = project_dir else { fail Failure { message: "missing field `project_dir`" } }
-    let .Some(prof) = profile else { fail Failure { message: "missing field `profile`" } }
-    ChatAgentInstallRequest { project_dir: dir, profile: prof }
+    let f = decode_agent_request(body, ["project_dir", "profile"])?
+    ChatAgentInstallRequest { project_dir: f.project_dir, profile: f.profile }
+}
+
+pub fn ChatAgentSignInRequest.decode_bytes(body: [u8]) -> ChatAgentSignInRequest fails { Failure } {
+    let f = decode_agent_request(body, ["project_dir", "profile", "method_id"])?
+    ChatAgentSignInRequest { project_dir: f.project_dir, profile: f.profile, method_id: f.method_id }
 }
 
 pub fn ChatSetConfigRequest.decode_bytes(body: [u8]) -> ChatSetConfigRequest fails { Failure } {
@@ -503,11 +518,27 @@ fn ChatThreadPreferences.from_json_value(v: std.json.Value) -> ChatThreadPrefere
     prefs
 }
 
+fn ChatAuthMethod.push_json(m: ChatAuthMethod, mut out: std.bytes.Bytes) {
+    out.push_str("{\"id\":${std.json.encode(m.id)},\"name\":${std.json.encode(m.name)},\"description\":${std.json.encode(m.description)},\"kind\":${std.json.encode(m.kind)}")
+    if m.terminal is .Some(t) {
+        out.push_str(",\"terminal\":{\"program\":${std.json.encode(t.program)},\"args\":${std.json.encode(t.args)},\"env\":{")
+        let first = true
+        for k in zonda.acp.sorted_string_keys(t.env) {
+            if !first { out.push_byte(',') }
+            first = false
+            out.push_str("${std.json.encode(k)}:${std.json.encode(t.env.lookup(k) ?? "")}")
+        }
+        out.push_str("}}")
+    }
+    out.push_byte('}')
+}
+
+/// Without a project there is no `project_dir`.
 pub fn ChatAgentStatusResponse.encode_json(r: ChatAgentStatusResponse) -> str {
     let out = std.bytes.Bytes.new()
-    out.push_str("{\"project_dir\":")
-    out.push_str(std.json.encode(r.project_dir))
-    out.push_str(",\"profile\":")
+    out.push_byte('{')
+    if r.project_dir != "" { out.push_str("\"project_dir\":${std.json.encode(r.project_dir)},") }
+    out.push_str("\"profile\":")
     out.push_str(r.profile.encode_json())
     out.push_str(",\"state\":")
     out.push_str(std.json.encode(r.state))
@@ -536,6 +567,15 @@ pub fn ChatAgentStatusResponse.encode_json(r: ChatAgentStatusResponse) -> str {
     if r.detail is .Some(detail) {
         out.push_str(",\"detail\":")
         out.push_str(std.json.encode(detail))
+    }
+    if r.timed_out { out.push_str(",\"timed_out\":true") }
+    if !r.auth_methods.is_empty() || r.state is .SignedOut {
+        out.push_str(",\"auth_methods\":[")
+        for i in 0..r.auth_methods.len() {
+            if i > 0 { out.push_byte(',') }
+            r.auth_methods[i].push_json(mut out)
+        }
+        out.push_byte(']')
     }
     if r.session_config is .Some(cfg) {
         out.push_str(",\"session_config\":")

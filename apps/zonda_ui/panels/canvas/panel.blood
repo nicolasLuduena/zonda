@@ -23,6 +23,10 @@ pub struct RenderRequestKey {
 
 /// Private state owned by the Canvas panel.
 pub struct State {
+    /// The layer that the pointer is at. The list of layers marks its row.
+    pub pointed_layer: Option<str> = .None
+    /// Where the pointer was over the canvas when that was looked up.
+    pointed_from: Option<(f32, f32)> = .None
     pub active_static: Option<ActiveStaticCanvas> = .None
     pub base_static_scene: Option<zonda.doc.EvaluatedScene> = .None
     pub manipulation: zonda.canvas_math.CanvasManipulationState = zonda.canvas_math.CanvasManipulationState.new()
@@ -56,6 +60,17 @@ pub struct State {
     /// Custom/unsupported effect names not drawn on the active page/composition (#209).
     pub skipped_effects: Vec<str> = []
     pub tx_in_flight: bool = false
+    /// The picture of `desk.preview`. Everything else in here is about the project itself, so that it
+    /// is all still there when the preview ends. None when nothing is drawn of what the preview shows.
+    pub preview_image: ui.ImageId = ui.ImageId.none()
+    pub sizes: TextSizes = TextSizes {}
+    /// How large the open film's picture is, when it is a film: see `film.blood`.
+    film_size: Option<(u32, u32)> = .None
+    film_press: FilmPress = FilmPress {}
+    /// A press on the film was let go that plays or pauses it. `Panels.on` tells the player.
+    wants_play: bool = false
+    /// The page while a layer is pulled: see `live.blood`.
+    pub live: LivePage = LivePage {}
 }
 
 /// Messages produced by Canvas toolbar, viewport, and Slide Strip widgets.
@@ -76,7 +91,28 @@ pub enum Msg {
     /// From the comparison that `view` draws; `zonda_ui.from_canvas` hands it to its own panel.
     Compare(zonda_ui.panels.compare.Msg)
     Mask(zonda_ui.panels.mask.Msg)
+    /// A press on the picture of a film. `Panels.on` hands it to the player.
+    Player(zonda_ui.panels.player.Msg)
     Nothing
+}
+
+/// Whether this works on the project, or on what it selects: then a preview must not lie over it.
+pub fn ends_preview(msg: Msg) -> bool {
+    match msg {
+        .SelectPage(_) | .AddPage | .ReorderPage(_) | .ViewportDrag(_) | .ScaleHandleDrag { .. } | .CancelDrag | .Mask(_) | .Player(_) => true
+        .ToggleSafeZones | .ZoomBy(_) | .PanBy(_, _) | .ResetViewport | .ScrollSlideStrip { .. } | .Compare(_) | .Text(_) | .Nothing => false
+    }
+}
+
+/// Puts the picture of a preview on the window's GPU, over that of the last one.
+pub fn State.take_preview_picture(mut s: State, move picture: Option<zonda.picture.RgbaImageBuffer>, mut sh: ui.Window) needs { ui.WindowHost } {
+    if picture is .Some(p) {
+        s.preview_image = sh.replace_image(s.preview_image, p.pixels.view_of(), p.width.to_u64(), p.height.to_u64())
+    } else { s.release_preview(mut sh) }
+}
+
+fn State.release_preview(mut s: State, mut sh: ui.Window) needs { ui.WindowHost } {
+    if !s.preview_image.is_none() { sh.release_image(std.mem.replace(mut s.preview_image, ui.ImageId.none())) }
 }
 
 /// Resets viewport zoom and pan back to fit-to-slot (`1.0`, `[0, 0]`).
@@ -224,6 +260,7 @@ pub fn State.sync_image(mut s: State, mut sh: ui.Window) -> bool needs { ui.Wind
 
 /// Releases any uploaded GPU image handle held by this panel.
 pub fn State.release_image(mut s: State, mut sh: ui.Window) needs { ui.WindowHost } {
+    s.release_preview(mut sh)
     if !s.uploaded_image.is_none() {
         sh.release_image(s.uploaded_image)
         s.uploaded_image = ui.ImageId.none()
@@ -290,8 +327,14 @@ pub fn State.refresh_from_desk(mut s: State, desk: zonda_ui.Desk, mut out: zonda
 
     s.active_static = .None
     s.base_static_scene = .None
-    s.manipulation.clear_selection()
-    s.pending_layer_preview = .None
+    if film_page(desk) is .Some((_, page)) {
+        s.film_size = .Some((page.width, page.height))
+        s.manipulation.sync_with_page(page)
+    } else {
+        s.film_size = .None
+        s.manipulation.clear_selection()
+        s.pending_layer_preview = .None
+    }
     s.refresh_active_safe_zone_preset(desk)
     if desk.active_composition_id() is .Some(comp_id) {
         if proj.compositions.get_view(comp_id) is .Some(comp) {
@@ -345,6 +388,13 @@ priv fn desired_render_key(s: State, desk: zonda_ui.Desk) -> Option<RenderReques
     })
 }
 
+/// Whether the page of the open project is on the canvas as it is now, or no picture of it will come.
+pub fn State.has_drawn(s: State, desk: zonda_ui.Desk) -> bool {
+    let .Some(now) = desired_render_key(s, desk) else { return true }
+    if s.dirty_upload || s.pending_fallback_reply is .Some(_) { return false }
+    s.rendered_key == .Some(now) || !s.render_in_flight
+}
+
 priv fn maybe_request_render_frame(mut s: State, desk: zonda_ui.Desk, mut out: zonda_ui.Out, force: bool, auto_sync: bool = false) {
     if !desk.is_connected() { return }
     // Skip automatic background render-frame fetches in daemon-less unit tests whose mock
@@ -393,7 +443,7 @@ pub fn on(mut s: State, msg: Msg, desk: zonda_ui.Desk, mut out: zonda_ui.Out, mu
             s.handle_canvas_scale_handle_drag(handle, ev, slot_w, slot_h, desk, mut out)
         }
         .CancelDrag => s.cancel_active_drag()
-        .Compare(_) | .Mask(_) | .Nothing => {}
+        .Compare(_) | .Mask(_) | .Player(_) | .Nothing => {}
     }
 }
 
@@ -588,7 +638,8 @@ pub fn hear(mut s: State, event: zonda_ui.Event, desk: zonda_ui.Desk, mut out: z
                     s.pending_select_page_id = .None
                 }
             } else if tag == TAG_TRANSFORM_LAYER {
-                s.pending_layer_preview = .None
+                // The player shows a clip where it was let go until the project says so too.
+                if s.active_static is .Some(_) || result is .Err(_) { s.pending_layer_preview = .None }
                 if result is .Err(_) {
                     s.restore_committed_canvas_scene()
                 }

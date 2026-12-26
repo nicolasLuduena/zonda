@@ -11,15 +11,6 @@ pub enum LayerNodeKind {
     Shape
 }
 
-/// Returns the Fluent `.ftl` key for this Layer kind's compact badge (`Image` / `Text` / `Shape`).
-pub fn LayerNodeKind.badge_key(k: LayerNodeKind) -> str {
-    match k {
-        .Image => "layers-kind-image"
-        .Text => "layers-kind-text"
-        .Shape => "layers-kind-shape"
-    }
-}
-
 /// Returns the Fluent `.ftl` key for this Layer kind's accessible label.
 pub fn LayerNodeKind.label_key(k: LayerNodeKind) -> str {
     match k {
@@ -54,6 +45,12 @@ pub fn QuickShapePreset.title_key(p: QuickShapePreset) -> str {
         .Ellipse => "cmd-shape-insert-ellipse-title"
         .Line => "cmd-shape-insert-line-title"
     }
+}
+
+/// Whether the layer at `index` of the page can go up, and whether it can go down.
+pub fn layer_moves(page: zonda.doc.Page, index: u64) -> (bool, bool) {
+    let free = !page.layers[index].locked
+    (free && index + 1 < page.layers.len(), free && index > 0)
 }
 
 /// Stacking-order movement direction in the visual (front-to-back) Layer tree.
@@ -97,11 +94,6 @@ pub struct LayerPageGroup {
     pub total_layer_count: u64
     /// Layers ordered front-to-back (`stacking_rank` 0..N).
     pub layers: Vec<LayerTreeEntry>
-}
-
-/// Returns visible child `LayerTreeEntry` nodes, or an empty vector when collapsed.
-pub fn LayerPageGroup.visible_layers(g: LayerPageGroup) -> Vec<LayerTreeEntry> {
-    if g.is_collapsed { [] } else { g.layers.clone() }
 }
 
 /// Read-only view model for a `zonda.doc.Clip` nested inside a timed `zonda.doc.Track`.
@@ -212,7 +204,8 @@ pub fn localize_layer_tree_action_error(
     }
 }
 
-/// Pure UI state tracking collapsed Page/Track container nodes in the Layers sidebar.
+/// Pure UI state tracking collapsed Page/Track container nodes in the Layers sidebar. For a track of captions,
+/// which starts closed, it says that it was opened.
 @derive(Eq, Show)
 pub struct LayersPanelState {
     priv collapsed_containers: Set<str> = Set.new()
@@ -323,6 +316,34 @@ pub fn resolve_active_composition_id(
     .None
 }
 
+/// The row at `stacking_rank` of `page`, counted from the front. `selected`: the layer that is picked on it.
+pub fn layer_entry(composition_id: str, page: zonda.doc.Page, stacking_rank: u64, selected: Option<str>) -> LayerTreeEntry {
+    let doc_index = page.layers.len() - 1u64 - stacking_rank
+    let layer = page.layers[doc_index]
+    let (can_move_up, can_move_down) = layer_moves(page, doc_index)
+    LayerTreeEntry {
+        composition_id: composition_id.clone()
+        page_id: page.id.clone()
+        layer_id: layer.id.clone()
+        name: layer.name.clone()
+        kind: match layer.content { .Image { .. } => .Image, .Text { .. } => .Text, .Shape(_) => .Shape }
+        visible: layer.visible
+        locked: layer.locked
+        is_selected: selected is .Some(id) && id == layer.id
+        doc_index
+        stacking_rank
+        depth: 1u64
+        can_move_up
+        can_move_down
+    }
+}
+
+/// Clip `at` of `track`. `selected`: the clip that is picked.
+pub fn clip_node(track: zonda.doc.Track, at: u64, selected: Option<str>) -> TimedClipNode {
+    let clip = track.clips[at]
+    TimedClipNode { track_id: track.id.clone(), clip_id: clip.id.clone(), name: clip.name.clone(), is_selected: selected is .Some(id) && id == clip.id, depth: 1u64 }
+}
+
 /// Projects the active `Composition`'s hierarchical Layer (or timed Track/Clip) tree in
 /// front-to-back visual stacking order.
 pub fn build_active_composition_layer_tree(
@@ -332,6 +353,8 @@ pub fn build_active_composition_layer_tree(
     selected_page_id: Option<str>,
     selected_layer_or_clip_id: Option<str>,
     panel_state: LayersPanelState,
+    // Without them `layers` and `clips` are empty, for a list that makes those in sight itself.
+    with_rows: bool = true,
 ) -> Option<ActiveCompositionLayerTree> {
     let .Some(comp_id) = resolve_active_composition_id(project, selected_deliverable_id, selected_composition_id) else {
         return .None
@@ -364,33 +387,9 @@ pub fn build_active_composition_layer_tree(
                 let layer_len = page.layers.len()
                 total_layer_count = saturating_add_u64(total_layer_count, layer_len)
 
-                let entries: Vec<LayerTreeEntry> = Vec.with_capacity(layer_len)
-                for stacking_rank in 0u64..layer_len {
-                    let doc_index = layer_len - 1u64 - stacking_rank
-                    let layer = page.layers[doc_index]
-                    let kind = match layer.content {
-                        .Image { .. } => LayerNodeKind.Image
-                        .Text { .. } => LayerNodeKind.Text
-                        .Shape(_) => LayerNodeKind.Shape
-                    }
-                    let can_move_up = !layer.locked && saturating_add_u64(doc_index, 1u64) < layer_len
-                    let can_move_down = !layer.locked && doc_index > 0u64
-
-                    entries.push(LayerTreeEntry {
-                        composition_id: comp.id.clone()
-                        page_id: page.id.clone()
-                        layer_id: layer.id.clone()
-                        name: layer.name.clone()
-                        kind
-                        visible: layer.visible
-                        locked: layer.locked
-                        is_selected: is_active_page && selected_layer_or_clip_id == .Some(layer.id.clone())
-                        doc_index
-                        stacking_rank
-                        depth: 1u64
-                        can_move_up
-                        can_move_down
-                    })
+                let entries: Vec<LayerTreeEntry> = []
+                if with_rows {
+                    for rank in 0u64..layer_len { entries.push(layer_entry(comp.id, page, rank, if is_active_page { selected_layer_or_clip_id } else { .None })) }
                 }
 
                 page_groups.push(LayerPageGroup {
@@ -416,19 +415,12 @@ pub fn build_active_composition_layer_tree(
             let track_groups: Vec<TimedTrackGroup> = Vec.with_capacity(timeline.tracks.len())
 
             for track in timeline.tracks {
-                let is_collapsed = panel_state.is_collapsed(track.id)
+                // The captions hold a clip for each word, so theirs is the one that starts closed.
+                let is_collapsed = panel_state.is_collapsed(track.id) != (track.kind == .Caption)
                 total_layer_count = saturating_add_u64(total_layer_count, track.clips.len())
 
-                let clips: Vec<TimedClipNode> = Vec.with_capacity(track.clips.len())
-                for clip in track.clips {
-                    clips.push(TimedClipNode {
-                        track_id: track.id.clone()
-                        clip_id: clip.id.clone()
-                        name: clip.name.clone()
-                        is_selected: selected_layer_or_clip_id == .Some(clip.id.clone())
-                        depth: 1u64
-                    })
-                }
+                let clips: Vec<TimedClipNode> = []
+                if with_rows { for i in 0..track.clips.len() { clips.push(clip_node(track, i, selected_layer_or_clip_id)) } }
 
                 track_groups.push(TimedTrackGroup {
                     track_id: track.id.clone()
