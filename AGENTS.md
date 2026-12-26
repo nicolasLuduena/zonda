@@ -18,12 +18,12 @@ There are three nested Blood workspaces. Blood loads the whole workspace even wh
 | Folder | Holds | Run from there |
 |---|---|---|
 | `pkg/` | Pure packages and vendored pure libs in `pkg/vendor/`. No C, no `ui` | `../tools/blood test`, `check`, `lint <pkg..>` (name our packages to skip vendored advice) |
-| `.` | Everything: `apps/` (window programs, daemon, CLI) and packages that call C | `tools/blood build APP.main -o out/APP`, `tools/blood test apps/APP` (path form avoids symbol clashes like `probe`; bare `test` runs 1,300 `ui` tests) |
+| `.` | Everything: `apps/` (window programs, daemon, CLI) and packages that call C | `tools/build-bin APP.main -o out/APP` (shared cache + lock-recheck), `tools/heavy tools/blood test apps/APP` (path form avoids symbol clashes like `probe`; bare `test` runs 1,300 `ui` tests) |
 | `vendor/blood/` | Upstream's `ui` with our Linux host patch | `../../tools/blood test pkg/ui` |
 
 `tools/blood` is the pinned `0.0.19` toolchain and fetches what it lacks (toolchain, `wgpu-native`, HarfBuzz) into `${ZONDA_BLOOD_CACHE:-$HOME/.cache/zonda}`. Read `tools/blood guide`, `guide std`, `guide ffi` before writing Blood; the language is newer than your training.
 
-The tests in `pkg/acp/acceptance_client_tests.blood` that start the mock agent (`apps/mock_acp`) fail with `MockBinaryNotFound` until you build it: `tools/blood build mock_acp.main -o out/zonda-mock-acp`, from `.`. They look in `out/`; `ZONDA_MOCK_ACP_BIN` names another one, by its absolute path. The daemon never looks in its working folder, only beside itself and on `PATH`.
+The tests in `pkg/acp/acceptance_client_tests.blood` that start the mock agent (`apps/mock_acp`) fail with `MockBinaryNotFound` until you build it: `tools/build-bin mock_acp.main -o out/zonda-mock-acp`, from `.`. They look in `out/`; `ZONDA_MOCK_ACP_BIN` names another one, by its absolute path. The daemon never looks in its working folder, only beside itself and on `PATH`.
 
 Commit new files before timing a build: uncommitted ones make checks several times slower.
 
@@ -31,7 +31,9 @@ The first build in a new checkout takes over the build store of the checkout wit
 
 ## Sharing the machine
 
-- **Heavy commands run one at a time**: whole-package test runs over about 1,000 tests and full app release builds (up to 10 GB each, whatever `BLOOD_JOBS` says). Prefix them with `tools/heavy` (from `.`; `../tools/heavy` from `pkg/`), which locks a single fixed path (`/run/user/<uid>/zonda-heavy.lock`, falling back to `/tmp/zonda-heavy-<uid>.lock`) regardless of `ZONDA_BLOOD_CACHE` or `XDG_RUNTIME_DIR`.
+- **Heavy commands run under `tools/heavy`**: prefix `blood build`, `blood test`, `blood check`, `blood lint`, and `ci-test` with `tools/heavy` (from `.`; `../tools/heavy` from `pkg/`). It bounds concurrent Blood builds/tests to `ZONDA_HEAVY_BLOOD_SLOTS` (default `2`) and checks/lints to a separate `ZONDA_HEAVY_CHECK_SLOTS` pool (default `2`), serializes `pkg/ui` (1,300+ tests) to 1 slot, runs `ci-test` and all other commands one at a time under a third lock (`ci-test` has timing tests), and caps default `BLOOD_JOBS` per Blood slot (unless you set `BLOOD_JOBS` explicitly) using fixed lock paths under `/run/user/<uid>/zonda-heavy-*.lock` (falling back to `/tmp/zonda-heavy-<uid>-*.lock`) regardless of `ZONDA_BLOOD_CACHE` or `XDG_RUNTIME_DIR`.
+- **Reuse compiled binaries across worktrees with `tools/build-bin`**: use `tools/build-bin ENTRY -o out/BIN` (e.g. `tools/build-bin zondad.main -o out/zondad`, `tools/build-bin mock_acp.main -o out/zonda-mock-acp`, `tools/build-bin zonda_ui.main -o out/zonda_ui`) instead of raw `tools/blood build`. Clean scoped inputs hit `${ZONDA_BLOOD_CACHE:-$HOME/.cache/zonda}/bin/` via double-checked locking + atomic publish, so reviewers and sibling worktrees skip duplicate compiles (and UI-only edits still hit cache for `mock_acp.main` and `zondad.main`). Dirty scoped trees bypass the shared cache safely.
+- **Skip `blood test pkg/ui` unless `vendor/blood/` changed**: it runs 1,300+ tests and peaks near 5 GB RAM.
 - Keep the workspace small. Loading all of upstream Blood peaks at 18 GB; our workspace needs under 4 GB.
 - Save the PID of every process you start and stop it by that PID. Private test servers share names with the user's real ones, and `pgrep -f` matches your own shell.
 - Windows and sound under test go to a private screen and speaker (`XDG_RUNTIME_DIR=/tmp/zv`), away from the user's session.

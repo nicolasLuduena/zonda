@@ -1,9 +1,9 @@
 #!/bin/bash
 # Tests tools/vendor-blood and tools/heavy against data-loss, race, and stale-cache cases, that
 # tools/ci-test never passes without having run what it was asked to, and that tools/warm-store takes over
-# only a build store that is whole and at rest.
-# Needs no network. Pass alternate paths as $1 (vendor-blood) and optional $2 (heavy), $3 (ci-test) and
-# $4 (warm-store) and $5 (blood) to test another copy.
+# only a build store that is whole and at rest, and that tools/build-bin shares only binaries of clean sources.
+# Needs no network. Pass alternate paths as $1 (vendor-blood) and optional $2 (heavy), $3 (ci-test),
+# $4 (warm-store), $5 (blood) and $6 (build-bin) to test another copy.
 set -euo pipefail
 
 TOOL=$(readlink -f "${1:-$(dirname "$0")/vendor-blood}")
@@ -17,6 +17,7 @@ fi
 CI_TEST=$(readlink -f "${3:-$(dirname "$0")/ci-test}")
 WARM_STORE=$(readlink -f "${4:-$(dirname "$0")/warm-store}")
 BLOOD=$(readlink -f "${5:-$(dirname "$0")/blood}")
+BUILD_BIN=$(readlink -f "${6:-$(dirname "$0")/build-bin}")
 
 TMP=$(mktemp -d "${TMPDIR:-/tmp}/zonda-test-tools.XXXXXX")
 PIDS=()
@@ -684,6 +685,192 @@ else
     pass "7: skipped (/run/user/$UID_NUM unavailable on this host)"
 fi
 
+# --- Case 7b: heavy bounds blood build/test concurrency to ZONDA_HEAVY_BLOOD_SLOTS and caps BLOOD_JOBS ---
+H7B_DIR=$TMP/h7b_locks
+H7B_BIN=$TMP/h7b_bin
+H7B_LOG=$TMP/h7b_events.log
+mkdir -p "$H7B_DIR" "$H7B_BIN"
+cat > "$H7B_BIN/blood" <<'EOF'
+#!/bin/bash
+set -euo pipefail
+sub=$1; log=$2; id=$3; hold=$4
+printf 'START %s %s %s\n' "$sub" "$id" "${BLOOD_JOBS:-unset}" >> "$log"
+sleep "$hold"
+printf 'END %s %s\n' "$sub" "$id" >> "$log"
+EOF
+# With 16 CPUs, two Blood slots get 8 jobs each and two check slots 4.
+printf '#!/bin/sh\necho 16\n' > "$H7B_BIN/nproc"
+cp "$H7B_BIN/blood" "$H7B_BIN/ci-test"
+chmod +x "$H7B_BIN"/*
+
+H7B_PIDS=()
+for idx in 1 2 3 4; do
+    if [ "$idx" -le 2 ]; then sub=build; else sub=test; fi
+    env -u BLOOD_JOBS PATH="$H7B_BIN:$PATH" ZONDA_HEAVY_LOCK_DIR="$H7B_DIR" ZONDA_HEAVY_BLOOD_SLOTS=2 \
+        "$HEAVY" "$H7B_BIN/blood" "$sub" "$H7B_LOG" "$idx" 0.35 &
+    H7B_PIDS+=("$!")
+done
+h7b_rc=0
+for p in "${H7B_PIDS[@]}"; do wait "$p" || h7b_rc=1; done
+
+h7b_stats=$(awk '
+    $1 == "START" { cur++; if (cur > max) max = cur; starts++; jobs[$4]++ }
+    $1 == "END"   { cur--; ends++ }
+    END {
+        j = ""; for (k in jobs) j = j (j ? "," : "") k;
+        printf "%d %d %d %s\n", starts, ends, max, j
+    }
+' "$H7B_LOG")
+read -r h7b_starts h7b_ends h7b_max h7b_jobs <<< "$h7b_stats"
+h7b_explicit=$(BLOOD_JOBS=3 ZONDA_HEAVY_LOCK_DIR="$H7B_DIR" ZONDA_HEAVY_BLOOD_SLOTS=2 \
+    "$HEAVY" "$H7B_BIN/blood" build "$TMP/h7b_exp.log" exp 0 && awk '{print $4}' "$TMP/h7b_exp.log")
+if [ "$h7b_rc" = 0 ] && [ "$h7b_starts" = 4 ] && [ "$h7b_ends" = 4 ] && [ "$h7b_max" -le 2 ] \
+    && [ "$h7b_max" -ge 1 ] && [ "$h7b_jobs" = 8 ] && [ "$h7b_explicit" = "3" ]; then
+    pass "7b: heavy bounds blood build/test to ZONDA_HEAVY_BLOOD_SLOTS=2 and sets default BLOOD_JOBS ($h7b_jobs)"
+else
+    fail "7b: heavy blood semaphore or BLOOD_JOBS failed" "rc=$h7b_rc stats='$h7b_stats' explicit='$h7b_explicit'"
+fi
+
+# --- Case 7c: blood check/lint does not stall behind full blood build slots and caps BLOOD_JOBS ---
+H7C_DIR=$TMP/h7c_locks
+mkdir -p "$H7C_DIR"
+h7c_heavy() {
+    env -u BLOOD_JOBS PATH="$H7B_BIN:$PATH" ZONDA_HEAVY_LOCK_DIR="$H7C_DIR" ZONDA_HEAVY_BLOOD_SLOTS=1 \
+        ZONDA_HEAVY_CHECK_SLOTS=2 timeout "$1" "$HEAVY" "$H7B_BIN/blood" "${@:2}"
+}
+h7c_heavy 20 build "$TMP/h7c_build.log" b1 3 &
+H7C_BPID=$!
+PIDS+=("$H7C_BPID")
+h7c_started=0; h7c_held=0; h7c_check=0; h7c_cjobs=; h7c_overlap=0; h7c_brc=0
+wait_file "$TMP/h7c_build.log" && grep -q '^START build b1 ' "$TMP/h7c_build.log" && h7c_started=1
+flock -n -E 75 "$H7C_DIR/zonda-heavy-blood-1.lock" true || { [ $? = 75 ] && h7c_held=1; }
+if [ "$h7c_started" = 1 ] && [ "$h7c_held" = 1 ]; then
+    h7c_heavy 2 check "$TMP/h7c_check.log" c1 0 && h7c_check=1
+    h7c_cjobs=$(awk '$1=="START"{print $4}' "$TMP/h7c_check.log" 2>/dev/null || true)
+    grep -q '^END' "$TMP/h7c_build.log" || h7c_overlap=1
+fi
+# Let the short build end by itself: stopping `heavy` would leave its child running.
+wait "$H7C_BPID" || h7c_brc=$?
+if [ "$h7c_check" = 1 ] && [ "$h7c_cjobs" = 4 ] && [ "$h7c_overlap" = 1 ] && [ "$h7c_brc" = 0 ]; then
+    pass "7c: blood check runs in its own pool without stalling behind blood build (BLOOD_JOBS=$h7c_cjobs)"
+else
+    fail "7c: blood check beside a busy blood build slot" \
+        "started=$h7c_started held=$h7c_held check=$h7c_check jobs='$h7c_cjobs' overlap=$h7c_overlap build_rc=$h7c_brc"
+fi
+
+# --- Case 7d: heavy rejects invalid slot counts cleanly and allows nested ZONDA_HEAVY_HELD=1 ---
+out_bad=$(ZONDA_HEAVY_BLOOD_SLOTS=0 "$HEAVY" true 2>&1) && rc_bad=0 || rc_bad=$?
+out_bad2=$(ZONDA_HEAVY_CHECK_SLOTS=abc "$HEAVY" true 2>&1) && rc_bad2=0 || rc_bad2=$?
+H7D_DIR=$TMP/h7d_locks
+mkdir -p "$H7D_DIR"
+nested_ok=0
+if ZONDA_HEAVY_LOCK_DIR="$H7D_DIR" ZONDA_HEAVY_BLOOD_SLOTS=1 \
+    "$HEAVY" bash -c 'ZONDA_HEAVY_LOCK_DIR="$1" ZONDA_HEAVY_BLOOD_SLOTS=1 "$2" "$3" build "$4" n1 0' \
+    _ "$H7D_DIR" "$HEAVY" "$H7B_BIN/blood" "$TMP/h7d_nested.log"; then
+    nested_ok=1
+fi
+if [ "$rc_bad" -eq 2 ] && [ "$rc_bad2" -eq 2 ] && [ "$nested_ok" = 1 ]; then
+    pass "7d: heavy rejects invalid slot values and passes nested ZONDA_HEAVY_HELD=1 without deadlock"
+else
+    fail "7d: invalid slot or nested heavy failed" "rc_bad=$rc_bad rc_bad2=$rc_bad2 nested_ok=$nested_ok out='$out_bad' '$out_bad2'"
+fi
+
+# --- Case 7e: a lock file that cannot be opened ends heavy at once, with the reason and without COMMAND ---
+H7E_DIR=$TMP/h7e_locks
+mkdir -p "$H7E_DIR"; chmod 555 "$H7E_DIR"
+if [ -w "$H7E_DIR" ]; then
+    echo "SKIP: 7e: this user can write to a read-only folder"
+else
+    h7e_bad=
+    for sub in build check ci-test; do
+        prog=blood; [ "$sub" != ci-test ] || prog=ci-test
+        h7e_out=$(ZONDA_HEAVY_LOCK_DIR="$H7E_DIR" timeout 5 "$HEAVY" "$H7B_BIN/$prog" "$sub" "$TMP/h7e.log" e1 0 2>&1) \
+            && h7e_rc=0 || h7e_rc=$?
+        if [ "$h7e_rc" != 66 ] || [[ "$h7e_out" != *"$H7E_DIR/zonda-heavy-"*"Permission denied"* ]]; then
+            h7e_bad+="$sub: rc=$h7e_rc out='$h7e_out' "
+        fi
+    done
+    if [ -z "$h7e_bad" ] && [ ! -e "$TMP/h7e.log" ]; then
+        pass "7e: heavy reports a lock file it cannot open instead of retrying"
+    else
+        fail "7e: heavy with an unwritable lock folder" "$h7e_bad"
+    fi
+fi
+
+# --- Case 7f: a pool slot is held while COMMAND runs, not by what COMMAND leaves behind, and its status is kept ---
+H7F_DIR=$TMP/h7f_locks
+mkdir -p "$H7F_DIR" "$TMP/h7f_bin"
+cat > "$TMP/h7f_bin/blood" <<'EOF'
+#!/bin/bash
+busy=0
+for l in "$ZONDA_HEAVY_LOCK_DIR"/zonda-heavy-blood-*.lock; do flock -n "$l" true || busy=$((busy + 1)); done
+sleep 30 >/dev/null 2>&1 &
+echo "$busy $!" > "$2"
+exit 7
+EOF
+chmod +x "$TMP/h7f_bin/blood"
+ZONDA_HEAVY_LOCK_DIR="$H7F_DIR" ZONDA_HEAVY_BLOOD_SLOTS=2 \
+    "$HEAVY" "$TMP/h7f_bin/blood" build "$TMP/h7f.out" && h7f_rc=0 || h7f_rc=$?
+read -r h7f_busy h7f_bg < "$TMP/h7f.out" || true
+PIDS+=("$h7f_bg")
+h7f_free=1
+kill -0 "$h7f_bg" 2>/dev/null || h7f_free=0
+for l in "$H7F_DIR"/zonda-heavy-blood-*.lock; do flock -n "$l" true || h7f_free=0; done
+kill "$h7f_bg" 2>/dev/null || true
+if [ "$h7f_rc" = 7 ] && [ "$h7f_busy" = 1 ] && [ "$h7f_free" = 1 ]; then
+    pass "7f: heavy holds one pool slot for just as long as COMMAND runs and keeps its exit status"
+else
+    fail "7f: heavy pool slot" "rc=$h7f_rc busy=$h7f_busy free=$h7f_free"
+fi
+
+# --- Case 7g: two ci-test runs never overlap, however many Blood slots there are ---
+H7G_PIDS=()
+for idx in 1 2; do
+    ZONDA_HEAVY_LOCK_DIR="$H7B_DIR" ZONDA_HEAVY_BLOOD_SLOTS=4 \
+        "$HEAVY" "$H7B_BIN/ci-test" run "$TMP/h7g.log" "$idx" 0.3 &
+    H7G_PIDS+=("$!")
+done
+h7g_rc=0
+for p in "${H7G_PIDS[@]}"; do wait "$p" || h7g_rc=1; done
+h7g_order=$(awk '{printf "%s ", $1}' "$TMP/h7g.log")
+if [ "$h7g_rc" = 0 ] && [ "$h7g_order" = "START END START END " ]; then
+    pass "7g: heavy runs ci-test one at a time"
+else
+    fail "7g: ci-test runs overlapped" "rc=$h7g_rc order='$h7g_order'"
+fi
+
+# --- Case 7h: heavy picks the lock by the Blood subcommand, not by text in other arguments ---
+h7h_bad=
+h7h_n=0
+# The command after $1 locks only files of pool $1.
+h7h() {
+    local want=$1 dir=$TMP/h7h_$((h7h_n += 1)) got; shift
+    ZONDA_HEAVY_LOCK_DIR="$dir" "$HEAVY" "$@" >/dev/null 2>&1 || true
+    got=$(cd "$dir" && printf '%s\n' * | sed -E 's/^zonda-heavy-([a-z]+).*/\1/' | sort -u | tr '\n' ' ')
+    [ "$got" = "$want " ] || h7h_bad+="[$*] took ${got}not $want; "
+}
+mkdir "$TMP/h7h_bin"
+printf '#!/bin/sh\n' > "$TMP/h7h_bin/blood"; cp "$TMP/h7h_bin/blood" "$TMP/h7h_bin/ci-test"; chmod +x "$TMP/h7h_bin"/*
+H7H=$TMP/h7h_bin/blood
+h7h blood "$H7H" test -k "blood check" apps/x
+h7h blood "$H7H" test apps/x -k "the ui is"
+h7h blood "$H7H" test apps/x -k ui
+h7h blood "$H7H" test apps/zonda_ui
+h7h blood env A=1 timeout 9 "$H7H" build x.main
+h7h check "$H7H" lint x
+h7h ui "$H7H" test pkg/ui
+h7h ui "$H7H" test -k x ui
+h7h ui bash -c "$H7H test pkg/ui"
+h7h check bash -c "cd / && $H7H check x"
+h7h blood bash -c "$H7H test x"
+h7h cargo "$TMP/h7h_bin/ci-test" -k "blood check"
+h7h cargo true "blood test"
+if [ -z "$h7h_bad" ]; then
+    pass "7h: heavy picks the lock by the Blood subcommand, not by text in other arguments"
+else
+    fail "7h: heavy took the wrong lock" "$h7h_bad"
+fi
+
 # --- Case 8a (Fix 5): concurrent mutating vendor-blood commands in one worktree are refused ---
 WRAP_HOLD=$TMP/wrap_hold
 mkdir -p "$WRAP_HOLD"
@@ -946,6 +1133,227 @@ rm "$R/during"; stock near; ln -s whose "$W/link"; rest
 warm "10r: and none with a link in it" none
 rm "$W/link"; chmod 777 "$W"; rest
 warm "10s: and none that others can write to" none
+
+# --- Case 11: tools/build-bin cross-worktree cache, lock-recheck, dirty bypass, and race guard ---
+B11=$TMP/b11_repo
+B11_CACHE=$TMP/b11_cache
+B11_LOCKS=$TMP/b11_locks
+B11_COUNT=$TMP/b11_count
+mkdir -p "$B11"/{tools,pkg/acp,apps/mock_acp,apps/zonda_ui} "$B11_CACHE" "$B11_LOCKS"
+git init -qb main "$B11"
+cp "$BUILD_BIN" "$B11/tools/build-bin"
+cp "$HEAVY" "$B11/tools/heavy"
+chmod +x "$B11/tools/build-bin" "$B11/tools/heavy"
+cat > "$B11/tools/blood" <<'EOF'
+#!/bin/bash
+set -euo pipefail
+# Fake `blood build ENTRY -o OUT [flags...]`
+shift # build
+entry=$1; shift
+out=
+extra=()
+while [ $# -gt 0 ]; do
+    case $1 in
+        -o) out=$2; shift 2 ;;
+        *) extra+=("$1"); shift ;;
+    esac
+done
+[ -n "${FAKE_BUILD_SLEEP:-}" ] && sleep "$FAKE_BUILD_SLEEP"
+if [ -n "${FAKE_TOUCH_FILE:-}" ]; then
+    printf '// edited mid-build\n' >> "$FAKE_TOUCH_FILE"
+fi
+echo "$entry ${extra[*]:-}" >> "$FAKE_COUNT_FILE"
+[ -z "${FAKE_FAIL:-}" ] || { echo half > "$out"; exit 3; }
+printf '#!/bin/sh\necho "built %s %s"\n' "$entry" "${extra[*]:-}" > "$out"
+chmod +x "$out"
+EOF
+chmod +x "$B11/tools/blood"
+printf 'Workspace { members: ["pkg/*", "apps/*"] }\n' > "$B11/workspace.blood"
+printf 'VERSION=0.0.19\n' > "$B11/tools/fetch-toolchain"
+printf 'Package { name: "zonda.acp" }\n' > "$B11/pkg/acp/package.blood"
+printf 'Package { name: "mock_acp" deps: [ Dep { name: "zonda.acp" } ] }\n' > "$B11/apps/mock_acp/package.blood"
+printf 'const V = 1\n' > "$B11/apps/mock_acp/main.blood"
+printf 'Package { name: "zonda_ui" }\n' > "$B11/apps/zonda_ui/package.blood"
+printf 'const UI = 1\n' > "$B11/apps/zonda_ui/main.blood"
+git_commit "$B11" "initial b11 repo"
+
+b11_run() {
+    FAKE_COUNT_FILE="$B11_COUNT" ZONDA_BUILD_CACHE_DIR="$B11_CACHE" \
+        ZONDA_HEAVY_LOCK_DIR="$B11_LOCKS" "$B11/tools/build-bin" "$@"
+}
+
+# 11a: Two concurrent clean builds of the same entry compile only once (lock-recheck).
+: > "$B11_COUNT"
+FAKE_BUILD_SLEEP=0.35 b11_run mock_acp.main -o "$TMP/b11_out1" &
+P11A_1=$!
+FAKE_BUILD_SLEEP=0.35 b11_run mock_acp.main -o "$TMP/b11_out2" &
+P11A_2=$!
+rc11a=0
+wait "$P11A_1" || rc11a=1
+wait "$P11A_2" || rc11a=1
+cnt11a=$(wc -l < "$B11_COUNT")
+if [ "$rc11a" = 0 ] && [ "$cnt11a" -eq 1 ] && [ -x "$TMP/b11_out1" ] && [ -x "$TMP/b11_out2" ] \
+    && [ "$("$TMP/b11_out1")" = "built mock_acp.main " ] && [ "$("$TMP/b11_out2")" = "built mock_acp.main " ]; then
+    pass "11a: build-bin lock-recheck compiles concurrent identical targets once"
+else
+    fail "11a: build-bin lock-recheck failed" "rc=$rc11a count=$cnt11a"
+fi
+
+# 11b: Unrelated UI edit still hits cache for mock_acp.main; different flag (--dev) misses cleanly.
+printf '// ui edit\n' >> "$B11/apps/zonda_ui/main.blood"
+b11_run mock_acp.main -o "$TMP/b11_out3"
+cnt11b_hit=$(wc -l < "$B11_COUNT")
+b11_run mock_acp.main -o "$TMP/b11_out4" --dev
+cnt11b_flag=$(wc -l < "$B11_COUNT")
+if [ "$cnt11b_hit" -eq 1 ] && [ "$cnt11b_flag" -eq 2 ] \
+    && [ "$("$TMP/b11_out4")" = "built mock_acp.main --dev" ]; then
+    pass "11b: build-bin hits cache despite unrelated UI edit and keys by build flags"
+else
+    fail "11b: build-bin scoping or flag key failed" "hit=$cnt11b_hit flag=$cnt11b_flag"
+fi
+
+# 11c: Dirty scoped input bypasses shared cache without poisoning it; clean revert hits cache again.
+printf '// scoped edit\n' >> "$B11/apps/mock_acp/main.blood"
+b11_run mock_acp.main -o "$TMP/b11_out5"
+cnt11c_dirty=$(wc -l < "$B11_COUNT")
+git -C "$B11" checkout -- apps/mock_acp/main.blood apps/zonda_ui/main.blood
+b11_run mock_acp.main -o "$TMP/b11_out6"
+cnt11c_clean=$(wc -l < "$B11_COUNT")
+if [ "$cnt11c_dirty" -eq 3 ] && [ "$cnt11c_clean" -eq 3 ]; then
+    pass "11c: build-bin bypasses shared cache when scoped inputs are dirty and preserves clean cache"
+else
+    fail "11c: build-bin dirty handling failed" "dirty=$cnt11c_dirty clean=$cnt11c_clean"
+fi
+
+# 11d: Mid-build source edit fails and refuses to publish into shared cache.
+B11_CACHE_RACE=$TMP/b11_cache_race
+mkdir -p "$B11_CACHE_RACE"
+out11d=$(FAKE_TOUCH_FILE="$B11/apps/mock_acp/main.blood" FAKE_COUNT_FILE="$B11_COUNT" \
+    ZONDA_BUILD_CACHE_DIR="$B11_CACHE_RACE" ZONDA_HEAVY_LOCK_DIR="$B11_LOCKS" \
+    "$B11/tools/build-bin" mock_acp.main -o "$TMP/b11_out_race" 2>&1) && rc11d=0 || rc11d=$?
+git -C "$B11" checkout -- apps/mock_acp/main.blood
+if [ "$rc11d" -ne 0 ] && [[ "$out11d" == *"changed while building"* ]] \
+    && ! compgen -G "$B11_CACHE_RACE/mock_acp.main-*" >/dev/null; then
+    pass "11d: build-bin refuses to cache when scoped inputs change mid-build"
+else
+    fail "11d: build-bin mid-build race guard failed" "rc=$rc11d out='$out11d'"
+fi
+
+# From here on `b11_new CMD...` sets rc, out and new, the number of compiles that CMD made.
+b11_new() {
+    local before; before=$(wc -l < "$B11_COUNT")
+    out=$("$@" 2>&1) && rc=0 || rc=$?
+    new=$(($(wc -l < "$B11_COUNT") - before))
+}
+b11_cached() { (cd "$B11_CACHE" && printf '%s\n' *); }
+mkdir -p "$B11"/apps/{zondad,zonda_cli,render,text,shared} "$B11"/vendor/blood/pkg/{ui/linux,abi} "$B11/pkg/time"
+echo 'Package { name: "zonda.time" }' > "$B11/pkg/time/package.blood"
+printf 'Package {\n deps: [\n  Dep {\n   name: "zonda.time"\n  }, Dep { name: "render", allow_ffi: true }, Dep { name: "zonda.acp" } ] }\n' \
+    | tee "$B11/apps/zondad/package.blood" > "$B11/apps/zonda_cli/package.blood"
+echo 'Package { name: "render" deps: [ Dep { name: "text" }, Dep { name: "ui", allow_ffi: true } ] }' > "$B11/apps/render/package.blood"
+echo 'Package { name: "text" }' > "$B11/apps/text/package.blood"
+echo '#include "../shared/shared.h"' > "$B11/apps/text/text.c"
+echo 'Package { name: "shared" }' > "$B11/apps/shared/package.blood"
+echo 'Package { name: "ui" deps: [ Dep { name: "abi" } ] }' > "$B11/vendor/blood/pkg/ui/package.blood"
+echo 'Package { name: "abi" }' > "$B11/vendor/blood/pkg/abi/package.blood"
+echo a > "$B11/vendor/blood/pkg/ui/linux/shell_linux.c"; echo a > "$B11/apps/text/text.blood"; echo a > "$B11/apps/shared/shared.h"
+git_commit "$B11" "packages with dependencies"
+
+# 11e: Committed edits of anything an entry depends on compile again; those of the UI don't.
+bad11e=
+for entry in zondad.main zonda_cli.main; do
+    b11_new b11_run "$entry" -o "$TMP/b11_e"
+    [ "$rc $new" = "0 1" ] || bad11e+="$entry first: rc=$rc new=$new $out; "
+    for edit in vendor/blood/pkg/ui/linux/shell_linux.c vendor/blood/pkg/abi/package.blood apps/text/text.blood \
+        apps/shared/shared.h pkg/time/package.blood apps/zonda_ui/main.blood; do
+        echo "// $entry" >> "$B11/$edit"; git_commit "$B11" "edit $edit"
+        want=1; [ "$edit" != apps/zonda_ui/main.blood ] || want=0
+        b11_new b11_run "$entry" -o "$TMP/b11_e"
+        [ "$rc $new" = "0 $want" ] || bad11e+="$entry after $edit: rc=$rc new=$new; "
+    done
+done
+if [ -z "$bad11e" ]; then pass "11e: build-bin compiles again for edits in vendor/blood and indirect dependencies, not in the UI"
+else fail "11e: build-bin scope" "$bad11e"; fi
+
+# 11f: A failed build passes on its status and leaves nothing, with and without the cache.
+mkdir "$TMP/b11_f"; before=$(b11_cached)
+FAKE_FAIL=1 b11_new b11_run mock_acp.main -o "$TMP/b11_f/out" --opt 1; clean11f="$rc $new"; log11f=$out
+echo x >> "$B11/apps/mock_acp/main.blood"
+FAKE_FAIL=1 b11_new b11_run mock_acp.main -o "$TMP/b11_f/out"; dirty11f="$rc $new"; log11f+=$out
+git -C "$B11" checkout -q -- apps
+if [ "$clean11f" = "3 1" ] && [ "$dirty11f" = "3 1" ] && [ -z "$log11f" ] && [ -z "$(ls -A "$TMP/b11_f")" ] \
+    && [ "$(b11_cached)" = "$before" ] && ! compgen -G "$B11_CACHE/.stage.*" >/dev/null; then
+    pass "11f: build-bin cleans up after a failed build and passes on its status"
+else fail "11f: build-bin after a failed build" "clean=$clean11f dirty=$dirty11f left=$(ls -A "$TMP/b11_f") out='$log11f'"; fi
+
+# 11g: Relative paths are those of the caller's folder.
+b11_sub() ( cd "$B11/pkg/acp" && ZONDA_BUILD_CACHE_DIR=../../rel_cache FAKE_COUNT_FILE="$B11_COUNT" \
+    ZONDA_HEAVY_LOCK_DIR="$B11_LOCKS" ../../tools/build-bin "$@" )
+echo /rel_cache/ >> "$B11/.git/info/exclude"; echo out/ >> "$B11/.git/info/exclude"
+b11_new b11_sub mock_acp.main -o out/clean; clean11g="$rc $new"; log11g=$out
+echo x >> "$B11/apps/mock_acp/main.blood"
+b11_new b11_sub mock_acp.main -o out/dirty; dirty11g="$rc $new"; log11g+=$out
+git -C "$B11" checkout -q -- apps
+if [ "$clean11g" = "0 1" ] && [ "$dirty11g" = "0 1" ] && [ -x "$B11/pkg/acp/out/clean" ] && [ -x "$B11/pkg/acp/out/dirty" ] \
+    && compgen -G "$B11/rel_cache/mock_acp.main-*" >/dev/null; then
+    pass "11g: build-bin takes relative paths from the caller's folder"
+else fail "11g: build-bin with relative paths" "clean=$clean11g dirty=$dirty11g out='$log11g'"; fi
+
+# 11h: A deleted input counts as a change, and so does a git that can't tell.
+mkdir "$TMP/b11_git"
+cat > "$TMP/b11_git/git" <<EOF
+#!/bin/bash
+[[ ! -e "$TMP/b11_nogit" || " \$* " != *" status "* ]] || exit 128
+exec "$(command -v git)" "\$@"
+EOF
+chmod +x "$TMP/b11_git/git"
+b11_new b11_run mock_acp.main -o "$TMP/b11_h"; before=$(b11_cached)
+rm "$B11/tools/fetch-toolchain"
+b11_new b11_run mock_acp.main -o "$TMP/b11_h"; deleted11h="$rc $new"
+git -C "$B11" checkout -q -- tools
+echo > "$TMP/b11_nogit"
+PATH="$TMP/b11_git:$PATH" b11_new b11_run mock_acp.main -o "$TMP/b11_h"; pre11h="$rc $new"
+rm "$TMP/b11_nogit"
+FAKE_TOUCH_FILE="$TMP/b11_nogit" PATH="$TMP/b11_git:$PATH" b11_new b11_run mock_acp.main -o "$TMP/b11_h" --opt 2
+post11h="$rc $new"
+if [ "$deleted11h" = "0 1" ] && [ "$pre11h" = "0 1" ] && [ "$post11h" = "1 1" ] && [ "$(b11_cached)" = "$before" ]; then
+    pass "11h: build-bin caches nothing with a deleted input or when git status fails"
+else fail "11h: build-bin with a deleted input or a failing git" "deleted=$deleted11h before=$pre11h after=$post11h out='$out'"; fi
+
+# 11i: After a SIGTERM it publishes and leaves nothing, and neither does a failed copy leave something.
+mkdir "$TMP/b11_i" "$TMP/b11_cp"; before=$(b11_cached)
+FAKE_BUILD_SLEEP=0.6 FAKE_COUNT_FILE="$B11_COUNT" ZONDA_BUILD_CACHE_DIR="$B11_CACHE" ZONDA_HEAVY_LOCK_DIR="$B11_LOCKS" \
+    "$B11/tools/build-bin" mock_acp.main -o "$TMP/b11_i/out" --opt 3 &
+P11I=$!; PIDS+=("$P11I")
+staged11i=0
+for _ in $(seq 1 100); do
+    if compgen -G "$B11_CACHE/.stage.*" >/dev/null; then staged11i=1; break; fi
+    sleep 0.02
+done
+kill -TERM "$P11I"; wait "$P11I" && term11i=0 || term11i=$?
+printf '#!/bin/sh\nexit 1\n' > "$TMP/b11_cp/cp"; chmod +x "$TMP/b11_cp/cp"
+PATH="$TMP/b11_cp:$PATH" b11_new b11_run mock_acp.main -o "$TMP/b11_i/out"
+if [ "$staged11i" = 1 ] && [ "$term11i" = 143 ] && [ "$rc $new" = "1 0" ] && [ -z "$(ls -A "$TMP/b11_i")" ] \
+    && [ "$(b11_cached)" = "$before" ] && ! compgen -G "$B11_CACHE/.stage.*" >/dev/null; then
+    pass "11i: build-bin leaves nothing after a SIGTERM or a failed copy"
+else fail "11i: build-bin cleanup" "staged=$staged11i term=$term11i cp='$rc $new' left='$(ls -A "$TMP/b11_i")' $(ls -A "$B11_CACHE")"; fi
+
+# 11j: Flags may stand on both sides of `-o OUT`; flags that name other files bypass the cache.
+bad11j=
+b11_new b11_run mock_acp.main --dev -o "$TMP/b11_j" --lto=off
+[ "$rc" = 0 ] && [ "$("$TMP/b11_j")" = "built mock_acp.main --dev --lto=off" ] || bad11j+="around: rc=$rc $out; "
+b11_new b11_run mock_acp.main "$TMP/b11_j2" --dev
+[ "$rc" = 0 ] && [ "$("$TMP/b11_j2")" = "built mock_acp.main --dev" ] || bad11j+="positional: rc=$rc $out; "
+b11_new b11_run mock_acp.main --emit-header "$TMP/x.h" -o "$TMP/b11_j"
+b11_new b11_run mock_acp.main --emit-header "$TMP/x.h" -o "$TMP/b11_j"
+[ "$rc $new" = "0 1" ] || bad11j+="header: rc=$rc new=$new; "
+for wrong in "-o $TMP/a -o $TMP/b" "--dev -o" "--dev $TMP/a" "-o= --dev"; do
+    # shellcheck disable=SC2086
+    b11_new b11_run mock_acp.main $wrong
+    [ "$rc $new" = "2 0" ] || bad11j+="[$wrong]: rc=$rc new=$new; "
+done
+if [ -z "$bad11j" ]; then pass "11j: build-bin takes flags on both sides of -o and refuses unclear ones"
+else fail "11j: build-bin arguments" "$bad11j"; fi
 
 echo "Summary: $PASS passed, $FAIL failed"
 [ "$FAIL" -eq 0 ]
