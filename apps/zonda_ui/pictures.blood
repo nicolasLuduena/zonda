@@ -1,7 +1,7 @@
-/// The small pictures in the left pane: what each output looks like, and what each file of the project
-/// holds. A thread of its own makes them on a GPU device of its own; views read the finished ones from
-/// `desk.shots`. An output's picture is made anew when something in it changed, that of a file when the
-/// file is another one.
+/// The small pictures: what each output looks like and what each file of the project holds, in the left pane, and
+/// the pages of the open output, in the strip below the canvas. A thread of its own makes them on a GPU device of its own; views read the finished ones from
+/// `desk.shots`. The picture of an output or a page is made anew when something in it changed, that of a
+/// file when the file is another one.
 namespace zonda_ui
 
 /// What the thread is asked for. Every job is answered by any number of pictures and then one `.Done`, but
@@ -10,6 +10,8 @@ enum PictureJob {
     /// The pictures of all outputs of this state of the project. A newer one makes the older pointless.
     /// `there` are those that the window has, for it gives them back when the project is closed.
     Outputs { project_dir: str, project_json: str, there: Set<str> }
+    /// The pictures of these pages (their places) of an output. A newer one makes the older pointless. `there` as above.
+    Pages { project_dir: str, project_json: str, sight: zonda_ui.panels.canvas.PagesInSight, there: Set<str> }
     File { project_dir: str, wish: FileWish }
     /// The picture of a file that is being dragged, `w` by `h` pixels large. A newer one makes the older pointless.
     Sharp { project_dir: str, wish: FileWish, w: u32, h: u32 }
@@ -36,6 +38,8 @@ pub enum FileLook {
 
 enum PictureAnswer {
     Output { project_dir: str, id: str, picture: zonda.picture.RgbaImageBuffer }
+    /// No picture: none could be made.
+    Page { project_dir: str, output: str, page: str, picture: Option<zonda.picture.RgbaImageBuffer> }
     File { project_dir: str, id: str, stamp: str, look: FileLook }
     Sharp { project_dir: str, id: str, stamp: str, picture: zonda.picture.RgbaImageBuffer }
     Done
@@ -44,10 +48,22 @@ enum PictureAnswer {
 /// The finished pictures, for the views.
 pub struct Shots {
     priv outputs: Map<str, ui.ImageId> = Map.new()
+    /// Those of pages, by output and page (`page_key`).
+    priv pages: Map<str, PageShot> = Map.new()
     priv files: Map<str, Shot> = Map.new()
     /// The file that was dragged last, with its stamp, and a larger picture of it.
     priv sharp: Option<(str, str, ui.ImageId)> = .None
 }
+
+/// The picture of a page. `Nothing`: none could be made.
+@derive(Copy)
+pub enum PageShot { Nothing, Still(ui.ImageId) }
+
+/// No id has a line break.
+priv fn page_key(output: str, page: str) -> str { "$output\n$page" }
+
+/// None while it is on its way.
+pub fn Shots.of_page(s: Shots, output: str, page: str) -> Option<PageShot> { s.pages.lookup(page_key(output, page)) }
 
 /// The picture of one file. `asked` counts up, so the one that was needed longest ago is known.
 priv struct Shot { stamp: str, asked: u64, look: ShotLook = ShotLook.Waiting, sound: Option<bool> = .None, size: ui.Size }
@@ -63,6 +79,13 @@ pub fn Shots.of_file(s: Shots, id: str) -> Option<view ShotLook> { if s.files.ge
 priv fn Shots.outputs_there(s: Shots) -> Set<str> {
     let all: Set<str> = Set.new()
     for id in s.outputs.keys_view() { let _ = all.insert(id.clone()) }
+    all
+}
+
+/// The pages whose pictures are there.
+priv fn Shots.pages_there(s: Shots) -> Set<str> {
+    let all: Set<str> = Set.new()
+    for key in s.pages.keys_view() { if s.pages.lookup(key) is .Some(.Still(_)) { let _ = all.insert(key.clone()) } }
     all
 }
 
@@ -97,6 +120,8 @@ struct Pictures {
     priv outputs_of: Option<(str, u64, u64)> = .None
     /// The state of the project whose outputs `desk.shots` was last cleared of the others for.
     priv cleared_for: Option<(u64, u64)> = .None
+    /// The pages that were asked for, of which revision, and how often the project was loaded then.
+    priv pages_of: Option<(zonda_ui.panels.canvas.PagesInSight, u64, u64)> = .None
     /// The part of the list of files whose pictures were asked for.
     priv sight: Option<zonda_ui.panels.media.Sight> = .None
     /// The larger picture that was asked for last: of which file, its stamp, and how wide.
@@ -117,6 +142,8 @@ priv const WHOLE: ui.Size = ui.Size { w: 100.0, h: 78.0 }
 pub const LOUDNESS_BARS: u64 = 28
 /// So many pictures of files are kept. Those out of sight for longest go first.
 priv const MOST_FILES: u64 = 240
+/// More pictures of pages than this are kept for the open output only.
+priv const MOST_PAGES: u64 = 240
 /// How many pictures one pump hands to the window's GPU at most.
 priv const MOST_UPLOADS: u64 = 6
 /// After so long without work the thread gives its GPU device back.
@@ -136,6 +163,7 @@ fn Pictures.is_waiting(p: Pictures) -> bool { p.unanswered > 0 }
 fn Shell.pump_pictures(mut s: Shell, jobs: std.sync.Channel<PictureJob>, answers: std.sync.Channel<PictureAnswer>, mut sh: ui.Window) -> bool needs { ui.WindowHost } {
     let changed = s.forget_other_project(jobs, mut sh)
     changed = s.forget_gone_outputs(mut sh) || changed
+    s.ask_pages(jobs)
     s.ask_pictures(jobs)
     s.ask_sharp(jobs)
     let taken: u64 = 0
@@ -158,13 +186,14 @@ priv fn Shell.forget_other_project(mut s: Shell, jobs: std.sync.Channel<PictureJ
     let _ = jobs.send(PictureJob.Opened { project_dir: dir.clone() })
     s.pictures.project_dir = dir
     s.pictures.outputs_of = .None
+    s.pictures.pages_of = .None
     s.pictures.cleared_for = .None
     s.pictures.sight = .None
     s.pictures.sharp_of = .None
     true
 }
 
-/// Gives back the pictures of outputs that the project no longer has.
+/// Gives back the pictures of outputs and pages that the project no longer has.
 priv fn Shell.forget_gone_outputs(mut s: Shell, mut sh: ui.Window) -> bool needs { ui.WindowHost } {
     let .Some(m) = s.desk.mirror else { return false }
     let now = (m.revision, s.desk.loaded)
@@ -173,6 +202,18 @@ priv fn Shell.forget_gone_outputs(mut s: Shell, mut sh: ui.Window) -> bool needs
     let gone: Vec<str> = []
     for id in s.desk.shots.outputs.keys_view() { if !m.project.deliverables.contains(id) { gone.push(id.clone()) } }
     for id in gone { if s.desk.shots.outputs.remove(id) is .Some(image) { sh.release_image(image) } }
+    let pages_too = s.forget_pages(mut sh, .None)
+    !gone.is_empty() || pages_too
+}
+
+/// Gives back the pictures of pages that are gone. With `only`, also those of all other outputs.
+priv fn Shell.forget_pages(mut s: Shell, mut sh: ui.Window, only: Option<str>) -> bool needs { ui.WindowHost } {
+    let gone: Vec<str> = []
+    for key in s.desk.shots.pages.keys_view() {
+        let of = key.split("\n")
+        if !s.has_page(of[0], of[1]) || only is .Some(one) && one != of[0] { gone.push(key.clone()) }
+    }
+    for key in gone { if s.desk.shots.pages.remove(key) is .Some(.Still(image)) { sh.release_image(image) } }
     !gone.is_empty()
 }
 
@@ -180,8 +221,19 @@ priv fn Shell.forget_gone_outputs(mut s: Shell, mut sh: ui.Window) -> bool needs
 fn Shell.release_pictures(mut s: Shell, mut sh: ui.Window) needs { ui.WindowHost } {
     let old = std.mem.replace(mut s.desk.shots, Shots {})
     for id in old.outputs.keys_view() { if old.outputs.lookup(id) is .Some(image) { sh.release_image(image) } }
+    for key in old.pages.keys_view() { if old.pages.lookup(key) is .Some(.Still(image)) { sh.release_image(image) } }
     if old.sharp is .Some((_, _, image)) { sh.release_image(image) }
     for id in old.files.keys_view() { if old.files.get_view(id) is .Some(one) && one.look is .Still(image) { sh.release_image(image) } }
+}
+
+/// The pages that the strip shows. What was made before is not made again (`Made.renew`).
+priv fn Shell.ask_pages(mut s: Shell, jobs: std.sync.Channel<PictureJob>) {
+    let .Some(sight) = s.panels.canvas.pages_in_sight(s.desk) else { return }
+    let .Some(m) = s.desk.mirror else { return }
+    let now = (sight, m.revision, s.desk.loaded)
+    if s.pictures.pages_of == .Some(now.clone()) { return }
+    if jobs.send(PictureJob.Pages { project_dir: m.project_dir.clone(), project_json: m.project_json.clone(), sight: now.0.clone(), there: s.desk.shots.pages_there() }) is .Ok(_) { s.pictures.unanswered += 1 }
+    s.pictures.pages_of = .Some(move now)
 }
 
 /// Nothing is asked for that isn't in sight.
@@ -236,6 +288,16 @@ priv fn Shell.take_picture(mut s: Shell, move answer: PictureAnswer, mut sh: ui.
             s.desk.shots.outputs.insert(id, sh.replace_image(old, picture.pixels, picture.width.to_u64(), picture.height.to_u64()))
             true
         }
+        .Page { project_dir, output, page, picture } => {
+            if project_dir != s.pictures.project_dir || !s.has_page(output, page) { return false }
+            let key = page_key(output, page)
+            let old = if s.desk.shots.pages.lookup(key) is .Some(.Still(image)) { image } else { ui.ImageId.none() }
+            // One that can't be made anew keeps the old picture.
+            let .Some(one) = move picture else { if old == ui.ImageId.none() { s.desk.shots.pages.insert(key, .Nothing); return true }; return false }
+            s.desk.shots.pages.insert(key, .Still(sh.replace_image(old, one.pixels, one.width.to_u64(), one.height.to_u64())))
+            if s.desk.shots.pages.len() > MOST_PAGES { let _ = s.forget_pages(mut sh, .Some(output)) }
+            true
+        }
         .Sharp { project_dir, id, stamp, picture } => {
             if project_dir != s.pictures.project_dir { return false }
             let old = if s.desk.shots.sharp is .Some((_, _, image)) { image } else { ui.ImageId.none() }
@@ -260,6 +322,14 @@ priv fn Shell.take_picture(mut s: Shell, move answer: PictureAnswer, mut sh: ui.
             true
         }
     }
+}
+
+priv fn Shell.has_page(s: Shell, output: str, page: str) -> bool {
+    let .Some(m) = s.desk.mirror else { return false }
+    let .Some(d) = m.project.deliverables.get_view(output) else { return false }
+    let .Some(comp) = m.project.compositions.get_view(d.composition_id) else { return false }
+    let .Static { pages } = comp.body else { return false }
+    pages.any(|p| p.id == page)
 }
 
 priv fn size_in_list(p: zonda.picture.RgbaImageBuffer) -> ui.Size { ui.Size { w: p.width.to_f32() / DENSITY, h: p.height.to_f32() / DENSITY } }
@@ -292,7 +362,7 @@ struct Inbox {
 fn work_pictures(jobs: std.sync.Channel<PictureJob>, answers: std.sync.Channel<PictureAnswer>, paths: zonda.client.DaemonPaths)
     needs { std.sys.Fs, std.sys.Stdio, render.Wgpu, render.Memory, render.WgpuCallbacks, text.TextFfi, frames.FramesFfi, mix.MixFfi, std.Unsafe } {
     let w = Previewer { paths: paths.clone(), url: .None, renderer: render.SceneRenderer.new() }
-    let made = MadeOutputs {}
+    let (made, made_pages) = (Made {}, Made {})
     let inbox = Inbox {}
     // The long sound that had to wait for something else, and how far it was read.
     let begun = ""
@@ -322,7 +392,7 @@ fn work_pictures(jobs: std.sync.Channel<PictureJob>, answers: std.sync.Channel<P
         } else {
             match job {
                 .Outputs { project_dir, project_json, there } => {
-                    if made.project_dir != project_dir { made = MadeOutputs { project_dir: project_dir.clone() } }
+                    if made.project_dir != project_dir { made = Made { project_dir: project_dir.clone() } }
                     let parsed = try zonda.doc.Project.from_json_str(project_json)
                     if move parsed is .Ok(project) {
                         made.keep_only(there)
@@ -330,8 +400,23 @@ fn work_pictures(jobs: std.sync.Channel<PictureJob>, answers: std.sync.Channel<P
                             // A newer state of the project makes the rest of this one pointless.
                             inbox.take(jobs, answers)
                             if !inbox.open || inbox.leaves != leaves || inbox.queue.any(|j| j is .Outputs { .. }) { break }
-                            let .Some(picture) = made.renew(mut w, project, id) else { continue }
+                            let .New(picture) = made.renew(mut w, project, id, id, 0, (zonda_ui.panels.projects.PICTURE_W, zonda_ui.panels.projects.PICTURE_H)) else { continue }
                             let _ = answers.send(PictureAnswer.Output { project_dir: project_dir.clone(), id: id.clone(), picture: move picture })
+                        }
+                    }
+                }
+                .Pages { project_dir, project_json, sight, there } => {
+                    if made_pages.project_dir != project_dir { made_pages = Made { project_dir: project_dir.clone() } }
+                    let parsed = try zonda.doc.Project.from_json_str(project_json)
+                    if move parsed is .Ok(project) {
+                        made_pages.keep_only(there)
+                        let ids = page_ids(project, sight.output)
+                        for at in sight.first..std.num.min(sight.end, ids.len()) {
+                            inbox.take(jobs, answers)
+                            if !inbox.open || inbox.leaves != leaves || inbox.queue.any(|j| j is .Pages { .. }) { break }
+                            let drawn = made_pages.renew(mut w, project, page_key(sight.output, ids[at]), sight.output, at, (zonda_ui.panels.canvas.PAGE_PICTURE_W, zonda_ui.panels.canvas.PAGE_PICTURE_H))
+                            let picture: Option<zonda.picture.RgbaImageBuffer> = match move drawn { .Same => continue, .Failed => .None, .New(one) => .Some(move one) }
+                            let _ = answers.send(PictureAnswer.Page { project_dir: project_dir.clone(), output: sight.output.clone(), page: ids[at].clone(), picture: move picture })
                         }
                     }
                 }
@@ -353,11 +438,12 @@ fn work_pictures(jobs: std.sync.Channel<PictureJob>, answers: std.sync.Channel<P
 /// Which sound this job is about, if it is about one.
 priv fn PictureJob.sound(j: PictureJob) -> Option<str> { if j is .File { project_dir, wish } && wish.media.kind == .Audio { .Some("$project_dir\n${wish.media.id}\n${wish.stamp}") } else { .None } }
 
-/// Which job of `queue` is next: what is being dragged first, then the outputs, then the file that came into sight last. Sounds wait for
+/// Which job of `queue` is next: what is being dragged first, then the pages below the canvas, the outputs, and the file that came into sight last. Sounds wait for
 /// all others, as reading a long one takes seconds. The one that was `begun` goes before the other sounds.
 fn most_urgent(queue: Vec<PictureJob>, begun: str) -> u64 {
     let last = queue.len() - 1
     if queue.find_index(|j| j is .Sharp { .. }) is .Some(dragged) { return dragged }
+    if queue.find_index(|j| j is .Pages { .. }) is .Some(pages) { return pages }
     if queue.find_index(|j| j is .Outputs { .. }) is .Some(outputs) { return outputs }
     for back in 0..queue.len() { if queue[last - back].sound() is .None { return last - back } }
     if begun != "" && queue.find_index(|j| j.sound() == .Some(begun.clone())) is .Some(at) { return at }
@@ -374,7 +460,7 @@ priv fn Inbox.take(mut i: Inbox, jobs: std.sync.Channel<PictureJob>, answers: st
     }
 }
 
-/// Of the jobs for the outputs only the last one stays, and of those for what is dragged, and none of a project that isn't open any more.
+/// Of the jobs for the outputs only the last one stays, and so for the pages and for what is dragged, and none of a project that isn't open any more.
 priv fn Inbox.put(mut i: Inbox, move job: PictureJob, answers: std.sync.Channel<PictureAnswer>) {
     if job is .Opened { project_dir } {
         i.leaves += 1
@@ -387,6 +473,10 @@ priv fn Inbox.put(mut i: Inbox, move job: PictureJob, answers: std.sync.Channel<
         let _ = i.queue.try_remove(at)
         let _ = answers.send(PictureAnswer.Done)
     }
+    if job is .Pages { .. } && i.queue.find_index(|j| j is .Pages { .. }) is .Some(at) {
+        let _ = i.queue.try_remove(at)
+        let _ = answers.send(PictureAnswer.Done)
+    }
     if job is .Sharp { .. } && i.queue.find_index(|j| j is .Sharp { .. }) is .Some(at) {
         let _ = i.queue.try_remove(at)
         let _ = answers.send(PictureAnswer.Done)
@@ -394,45 +484,55 @@ priv fn Inbox.put(mut i: Inbox, move job: PictureJob, answers: std.sync.Channel<
     i.queue.push(move job)
 }
 
-priv fn PictureJob.project_dir(j: PictureJob) -> str { match j { .Outputs { project_dir, .. } | .File { project_dir, .. } | .Sharp { project_dir, .. } | .Opened { project_dir } => project_dir.clone() } }
+priv fn PictureJob.project_dir(j: PictureJob) -> str { match j { .Outputs { project_dir, .. } | .Pages { project_dir, .. } | .File { project_dir, .. } | .Sharp { project_dir, .. } | .Opened { project_dir } => project_dir.clone() } }
 
-/// What the last pictures of the outputs were made of.
-priv struct MadeOutputs { project_dir: str = "", of: Map<str, str> = Map.new() }
+/// The pages of output `id`, in their order.
+priv fn page_ids(project: zonda.doc.Project, id: str) -> Vec<str> {
+    let .Some(one) = project.deliverables.get_view(id) else { return [] }
+    let .Some(composition) = project.compositions.get_view(one.composition_id) else { return [] }
+    if composition.body is .Static { pages } { [p.id.clone() for p in pages] } else { [] }
+}
+
+/// What the last pictures of the outputs, or of the pages, were made of.
+priv struct Made { project_dir: str = "", of: Map<str, str> = Map.new() }
+
+/// `Same`: it would be the same picture as before.
+priv enum Renewed { Same, Failed, New(zonda.picture.RgbaImageBuffer) }
 
 /// What the window doesn't have any more isn't made.
-priv fn MadeOutputs.keep_only(mut m: MadeOutputs, there: Set<str>) {
-    for id in m.of.keys() { if !there.contains(id) { let _ = m.of.remove(id) } }
+priv fn Made.keep_only(mut m: Made, there: Set<str>) {
+    for key in m.of.keys() { if !there.contains(key) { let _ = m.of.remove(key) } }
 }
 
-/// The picture of output `id`, unless it would be the same as before. One that fails is tried again with the
-/// next change.
-priv fn MadeOutputs.renew(mut m: MadeOutputs, mut w: Previewer, project: zonda.doc.Project, id: str) -> Option<zonda.picture.RgbaImageBuffer>
+/// The picture of output `id`, of a film or of the page at `page`, as large as fits into `room`. `key` is what the
+/// window calls it. One that fails is tried again with the next change.
+priv fn Made.renew(mut m: Made, mut w: Previewer, project: zonda.doc.Project, key: str, id: str, page: u64, room: (f32, f32)) -> Renewed
     needs { std.sys.Fs, std.sys.Stdio, render.Wgpu, render.Memory, render.WgpuCallbacks, text.TextFfi, frames.FramesFfi, std.Unsafe } {
-    let .Some(one) = project.deliverables.get_view(id) else { return .None }
-    let .Some(composition) = project.compositions.get_view(one.composition_id) else { return .None }
+    let .Some(one) = project.deliverables.get_view(id) else { return .Failed }
+    let .Some(composition) = project.compositions.get_view(one.composition_id) else { return .Failed }
     let at = if composition.body is .Timed { timeline } { zonda.time.Ticks.new(timeline.duration.value / 4) } else { zonda.time.ZERO }
-    let .Some(print) = finger_print(project, id, composition, at) else { return .None }
-    if m.of.get_view(id) is .Some(was) && was == print { return .None }
-    let picture = small_picture(mut w, m.project_dir, project, id, at)?
-    let (width, height) = fit_in(picture.width.to_f32(), picture.height.to_f32(), zonda_ui.panels.projects.PICTURE_W, zonda_ui.panels.projects.PICTURE_H)
+    let .Some(print) = finger_print(project, id, composition, page, at) else { return .Failed }
+    if m.of.get_view(key) is .Some(was) && was == print { return .Same }
+    let .Some(picture) = small_picture(mut w, m.project_dir, project, id, page, at) else { return .Failed }
+    let (width, height) = fit_in(picture.width.to_f32(), picture.height.to_f32(), room.0, room.1)
     let small = shrink(picture, [0.0, 0.0, picture.width.to_f32(), picture.height.to_f32()], (width * DENSITY).to_u32(), (height * DENSITY).to_u32())
-    m.of.insert(id.clone(), print)
-    .Some(move small)
+    m.of.insert(key.clone(), print)
+    .New(move small)
 }
 
-/// The first page of output `id`, or the film at `at`, as large as it is.
-priv fn small_picture(mut w: Previewer, project_dir: str, project: zonda.doc.Project, id: str, at: zonda.time.Ticks) -> Option<zonda.picture.RgbaImageBuffer>
+/// The page at `page` of output `id`, or the film at `at`, as large as it is.
+priv fn small_picture(mut w: Previewer, project_dir: str, project: zonda.doc.Project, id: str, page: u64, at: zonda.time.Ticks) -> Option<zonda.picture.RgbaImageBuffer>
     needs { std.sys.Fs, std.sys.Stdio, render.Wgpu, render.Memory, render.WgpuCallbacks, text.TextFfi, frames.FramesFfi, std.Unsafe } {
-    let look = PreviewLook { deliverable: .Some(id.clone()), composition: .None, page_id: .None, page_index: 0 }
+    let look = PreviewLook { deliverable: .Some(id.clone()), composition: .None, page_id: .None, page_index: page }
     let ask = PreviewAsk { project_dir: project_dir.clone(), revision: 0, loaded: 0, change: .Transaction(""), look, at }
     let drawn = try w.picture(project, ask)
     if move drawn is .Ok(picture) { move picture } else { .None }
 }
 
 /// Changes whenever the picture would: what is drawn, and which files that needs.
-priv fn finger_print(project: zonda.doc.Project, id: str, composition: zonda.doc.Composition, at: zonda.time.Ticks) -> Option<str> {
+priv fn finger_print(project: zonda.doc.Project, id: str, composition: zonda.doc.Composition, page: u64, at: zonda.time.Ticks) -> Option<str> {
     let drawn = if composition.body is .Static { .. } {
-        let scene = try zonda.doc.eval_deliverable_page_with_policy(project, id, 0, .Built_in)
+        let scene = try zonda.doc.eval_deliverable_page_with_policy(project, id, page, .Built_in)
         let .Ok(one) = move scene else { return .None }
         "$one"
     } else {
@@ -539,7 +639,7 @@ priv fn font_sample(mut w: Previewer, project_dir: str, wish: FileWish) -> Optio
         p
     }
     let .Ok(project) = move built else { return .None }
-    small_picture(mut w, project_dir, project, "d", zonda.time.ZERO)
+    small_picture(mut w, project_dir, project, "d", 0, zonda.time.ZERO)
 }
 
 /// No picture in the list has a longer side than this many pixels.
