@@ -1,0 +1,91 @@
+/// How much room the picked text takes, for the line that says that it doesn't fit. Long texts have
+/// thousands of words, so this is worked out when the text changes and not in each frame.
+namespace zonda_ui.panels.inspector
+
+/// What the size of the picked text depends on.
+@derive(Eq, Show)
+struct FitFor { loaded: u64, layer: Option<str>, page_id: Option<str>, composition: Option<str>, deliverable: Option<str> }
+
+struct Fit { for_: FitFor, size: Option<[f32; 2]> }
+
+fn fit_for(desk: zonda_ui.Desk) -> FitFor {
+    let l = desk.layout.selection
+    FitFor { loaded: desk.loaded, layer: l.selected_layer_id.clone(), page_id: desk.page_id.clone(), composition: desk.composition_id.clone(), deliverable: l.selected_deliverable_id.clone() }
+}
+
+/// Between two frames. Says whether to draw anew.
+pub fn State.learn_fit(mut s: State, desk: zonda_ui.Desk, sh: ui.Window) -> bool needs { ui.WindowHost } {
+    if desk.layout.selection.selected_layer_id is .None || desk.mirror is .None { return false }
+    let now = fit_for(desk)
+    if s.fit is .Some(f) && f.for_ == now { return false }
+    let size: Option<[f32; 2]> = .None
+    if desk.mirror is .Some(m) && resolve_selected_static_layer(desk) is .Some(sel) && sel.layer.content is .Text { .. }
+        && resolve_text_layer_with_bindings(m.project, .Some(sel.composition_id.clone()), sel.page.id, sel.layer) is .Some(text) {
+        // Without a window that can measure, the frame does it.
+        if !(sh.measure_text("M", 16.0, ui.FACE_REGULAR, "") > 0.0) { return false }
+        size = natural_size(text.text, text.style, |part, font| sh.measure_text(part, font.size_pt, font.face, ""))
+    }
+    s.fit = .Some(Fit { for_: now, size })
+    true
+}
+
+/// The size of a text in its letters, wrapped at its width. A word that is wider than that sticks out. Each
+/// letter is measured once.
+priv fn natural_size(text: str, style: zonda.doc.TextStyle, measure: |str, ui.Font| -> f32) -> Option<[f32; 2]> {
+    if !std.f32.is_finite(style.font_size) || style.font_size <= 0.0f32 { return .None }
+    let face = if style.font_weight >= 700u16 { ui.FACE_BOLD }
+        else if style.font_weight >= 600u16 { ui.FACE_SEMIBOLD }
+        else if style.font_weight >= 500u16 { ui.FACE_MEDIUM }
+        else { ui.FACE_REGULAR }
+    let font = ui.Font.sized(style.font_size, face)
+    let wide = measure("M", font)
+    if !std.f32.is_finite(wide) || wide <= 0.0f32 { return estimate_text_natural_size(text, style) }
+    let space_w = std.num.max(measure(" ", font), style.font_size * 0.25f32)
+    let most: f32 = match style.max_width { .Some(mw) if std.f32.is_finite(mw) && mw > 0.0f32 => mw, _ => std.f32.INFINITY }
+    let ascii: [f32; 128] = [-1.0; 128]
+    let others: Map<u32, f32> = Map.new()
+    let widest = style.font_size
+    let lines: u64 = 1
+    // The line so far, and the word at its end with the room before it.
+    let (line_w, word_w, gap_w) = (0.0f32, 0.0f32, 0.0f32)
+    for ch: u32 in text.chars() {
+        if ch == 0x0Du32 { continue }
+        if ch == 0x0Au32 {
+            widest = std.num.max(widest, line_w + gap_w + word_w)
+            line_w = 0.0; word_w = 0.0; gap_w = 0.0
+            lines += 1
+            continue
+        }
+        if ch == 0x20u32 || ch == 0x09u32 {
+            if word_w > 0.0 { line_w += gap_w + word_w; word_w = 0.0; gap_w = 0.0 }
+            if line_w > 0.0 || most == std.f32.INFINITY { gap_w = if most == std.f32.INFINITY { gap_w + space_w } else { space_w } }
+            continue
+        }
+        let w = if ch < 128u32 {
+            let i = ch.to_u64()
+            if ascii[i] < 0.0 { ascii[i] = measure(one_letter(ch), font) }
+            ascii[i]
+        } else {
+            let known = others.get(ch) ?? -1.0f32
+            if known < 0.0 { known = measure(one_letter(ch), font); others.insert(ch, known) }
+            known
+        }
+        word_w += w
+        if line_w > 0.0 && line_w + gap_w + word_w > most {
+            widest = std.num.max(widest, line_w)
+            line_w = 0.0; gap_w = 0.0
+            lines += 1
+        }
+    }
+    widest = std.num.max(widest, line_w + gap_w + word_w)
+    if lines > 1 && text.ends_with("\n") { lines -= 1 }
+    let height = lines.to_f32() * style.font_size * 1.25f32
+    if !std.f32.is_finite(widest) || !std.f32.is_finite(height) { return estimate_text_natural_size(text, style) }
+    .Some([widest, height])
+}
+
+priv fn one_letter(ch: u32) -> str {
+    let out = std.text.Builder.new()
+    let _ = out.push_scalar(ch)
+    out.finish()
+}

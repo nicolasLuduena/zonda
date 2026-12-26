@@ -1147,3 +1147,19 @@ brand-tx-change = Cambiar la marca
 brand-hex-wrong = Eso no es un color. Escribe seis cifras, como #2F6FED.
 brand-hex-not-saved = No se pudo guardar este color. Pulsa Intro para intentarlo de nuevo.
 brand-hex-kept-over = Este color cambió mientras escribías. Se guardó el tuyo. Deshacer trae de vuelta el otro.
+# Tipografías, nombres, qué hace quitar y un logo que ya no está.
+brand-name = Nombre
+brand-name-not-saved = No se pudo guardar este nombre. Pulsa Intro para intentarlo de nuevo.
+brand-rename = Cambiar un nombre de la marca
+brand-uses-none = Todavía no se usa en ningún sitio.
+brand-uses = { $count ->
+    [one] Se usa en 1 sitio. Sin él conserva su aspecto y ya no cambia con la marca.
+   *[other] Se usa en { $count } sitios. Sin él conservan su aspecto y ya no cambian con la marca.
+}
+brand-logo-gone = No se encuentra la imagen del logo. Vuelve a localizar el archivo en Medios, o pulsa Cambiar para elegir otra.
+brand-logo-find = Buscarla en Medios
+# The sizes that Zonda brings itself. Those of plugins keep their own names.
+size-name-9-16 = Video vertical (9:16)
+size-name-4-5 = Publicación vertical (4:5)
+size-name-1-1 = Publicación cuadrada (1:1)
+size-name-16-9 = Video horizontal (16:9)
