@@ -1,12 +1,12 @@
-/// Buttons: the main one, ordinary ones, quiet ones, dangerous ones, and ones that stay chosen.
-/// Each names itself (ADR-0006), lights up under the pointer, and has a ring while the keyboard is on
-/// it. The ring takes the place of `ui`'s own grey one, so no button sets `focus_for`.
+/// Buttons with words and buttons with an icon: the main one, ordinary ones, quiet ones, dangerous ones,
+/// and ones that stay chosen. Each names itself (ADR-0006) and shows its state as `states.blood` says.
+/// The outline takes the place of `ui`'s own grey one, so no button sets `focus_for`.
 namespace kit
 
 /// What a button is for. A view has at most one `Primary`.
 @derive(Copy, Eq, Hash, Show)
 pub enum ButtonKind {
-    /// The next thing to do: a pill in the accent colour.
+    /// The next thing to do, in the accent colour.
     Primary
     /// Any other thing to do.
     Secondary
@@ -28,7 +28,7 @@ pub enum ButtonSize {
     Sm
     /// 28 high.
     Md
-    /// 34 high, at the end of a form or a dialog.
+    /// 32 high, at the end of a form or a dialog.
     Lg
 }
 
@@ -42,172 +42,101 @@ pub struct ButtonSpec {
     pub size: ButtonSize = .Md
     pub disabled: bool = false
     pub fill: bool = false
+    /// It stands in a box inside a pane, like Send in the chat box: such a box has the corner of a control
+    /// itself, so the button has the small one.
+    pub in_box: bool = false
     pub tooltip: str = ""
     pub aria_label: str = ""
     pub state: VisualState = .Auto
 }
 
-priv fn button_dims(size: ButtonSize) -> (f32, f32, f32, f32) {
-    match size {
-        ButtonSize.Sm => (TYPE_SMALL_PT, 24.0, 9.0, 2.0)
-        ButtonSize.Md => (TYPE_UI_PT, 28.0, 11.0, 2.0)
-        ButtonSize.Lg => (TYPE_UI_PT, 34.0, 16.0, 4.0)
-    }
+pub fn ButtonSize.height(size: ButtonSize) -> f32 {
+    match size { .Sm => CONTROL_SM, .Md => CONTROL_MD, .Lg => CONTROL_LG }
 }
 
-/// Its colour, its colour under the pointer, its letters, and their weight.
-priv fn button_palette(t: Theme, kind: ButtonKind) -> (ui.Color, ui.Color, ui.Color, u8) {
+/// What a button keeps free on each side of its words.
+pub fn ButtonSize.pad(size: ButtonSize) -> f32 {
+    match size { .Sm => SPACE_SM, .Md => SPACE_MD, .Lg => SPACE_LG }
+}
+
+priv fn ButtonSize.icon(size: ButtonSize) -> f32 { if size is .Sm { ICON_ROW } else { ICON_BUTTON } }
+
+priv fn button_paint(t: Theme, kind: ButtonKind) -> Paint {
     match kind {
-        ButtonKind.Primary => (t.accent, t.accent_hover, t.accent_ink, ui.FACE_SEMIBOLD)
-        ButtonKind.Secondary => (t.bg_surface_raised, t.bg_surface_hover, t.text_primary, ui.FACE_MEDIUM)
-        ButtonKind.Quiet => (ui.Color.clear(), t.bg_surface_hover, t.text_secondary, ui.FACE_MEDIUM)
-        ButtonKind.Danger => (t.bg_surface_raised, t.status_error_soft, t.status_error, ui.FACE_MEDIUM)
-        ButtonKind.Selected => (t.accent_soft, t.accent_soft, t.text_primary, ui.FACE_SEMIBOLD)
+        .Primary => Paint { rest: t.accent, over: t.accent_hover, ink: t.accent_ink, ink_over: t.accent_ink, ..raised_paint(t) }
+        .Secondary => raised_paint(t)
+        .Quiet => flat_paint(t)
+        .Danger => Paint { over: t.status_error_soft, ink: t.status_error, ink_over: t.status_error, ..raised_paint(t) }
+        .Selected => chosen_paint(t)
     }
 }
 
-priv fn button_corners(kind: ButtonKind) -> ui.CornerShape {
-    if kind is .Primary { .Capsule } else { .Rounded }
+/// The letters of its words, to cut them to a width.
+pub fn button_font(kind: ButtonKind, size: ButtonSize) -> ui.Font {
+    sans_centered(if size is .Sm { TYPE_SMALL_PT } else { TYPE_UI_PT }, if kind is .Primary | .Selected { ui.FACE_SEMIBOLD } else { ui.FACE_MEDIUM })
 }
 
-/// A button that can't be used now: the same button, faint, still named and explained.
-priv fn draw_disabled_button<Msg>(
-    mut v: ui.View<Msg>,
-    key: str,
-    label: str,
-    spec: ButtonSpec,
-    t: Theme,
-    w: ui.Sizing,
-    h: f32,
-    pad: ui.Insets,
-    font: ui.Font,
-) {
-    let is_selected = spec.kind is .Selected
-    let dis_bg = if spec.kind is .Quiet { ui.Color.clear() } else { t.bg_surface_raised }
-    let st = v.style(ui.Style {
-        bg: .Some(dis_bg)
-        radius: RADIUS_CONTROL
-        corners: button_corners(spec.kind)
-        pad
-    })
-    let eff_label = if spec.aria_label != "" { spec.aria_label } else { label }
-    v.row(key, ui.Box { style: st, w, h: .Fixed { pt: h }, align: .Center, justify: .Center }, |mut v| {
-        probe.name(mut v, key)
-        probe.note(mut v, .Role, "button")
-        if eff_label != "" { probe.note(mut v, .Label, eff_label) }
-        if spec.tooltip != "" { probe.note(mut v, .Help, spec.tooltip) }
-        let flags = if is_selected { ui.DISABLED | ui.SELECTABLE | ui.SELECTED } else { ui.DISABLED }
-        v.describe(flags, "")
-        let lbl_st = v.style(ui.Style { font, color: .Some(t.text_disabled) })
-        v.text("label", label, lbl_st)
-    })
+/// How wide a button with these words is, unless it fills its column.
+pub fn button_width<Msg>(mut v: ui.View<Msg>, label: str, spec: ButtonSpec) -> f32 {
+    std.f32.ceil(v.measure_text(label, button_font(spec.kind, spec.size))) + 2.0 * spec.size.pad()
 }
 
-/// A button that can be used. `ui` shows the keyboard with the colours of a press, so `pressed_bg`
-/// keeps the fill and `pressed_border` is the ring; the main button, which has the ring's colour,
-/// draws back from it.
-priv fn draw_enabled_button<Msg>(
-    mut v: ui.View<Msg>,
-    key: str,
-    label: str,
-    spec: ButtonSpec,
-    t: Theme,
-    move msg: Msg,
-) {
-    let (rest, over, fg, face) = button_palette(t, spec.kind)
-    let (font_pt, h, pad_x, pad_y) = button_dims(spec.size)
-    let w: ui.Sizing = if spec.fill { .Fill } else { .Hug }
-    let font = sans_centered(font_pt, face)
-    let is_selected = spec.kind is .Selected
-    let is_focus = spec.state is .Focus
-    let eff_label = if spec.aria_label != "" { spec.aria_label } else { label }
-    let held = spec.state is .Hover
-    let bg = if held { over } else { rest }
+/// What a solid piece keeps free between its outline and its fill, both included: the outline has the
+/// colour of the fill, so the fill draws back from it.
+priv const SOLID_ROOM: f32 = SPACE_XS
 
+priv struct Said { label: str, help: str, chosen: Option<bool> }
+
+/// A button in the accent colour or another strong one, with `body` in its middle.
+@inline
+priv fn solid<Msg>(mut v: ui.View<Msg>, key: str, room: ui.Box, paint: Paint, look: ui.Style, state: VisualState, pad_x: f32, said: Said, move msg: Msg, body: |mut ui.View<Msg>| -> ()) {
+    // Between the two is what the button stands on: a pane, the box of a message or another box.
+    let none = ui.Color.clear()
+    let outer = v.style(ui.Style { pressed_bg: .Some(none), pad: ui.Insets.all(SOLID_ROOM), ..look })
+    if state is .Focus | .Pressed { outer = v.style(ui.Style { bg: .Some(none), hover_bg: .Some(none), pressed_bg: .Some(none), pad: ui.Insets.all(SOLID_ROOM), ..look }) }
+    let face = v.style(ui.Style {
+        bg: .Some(if state is .Hover { paint.over } else { paint.rest }), hover_bg: .Some(paint.over), pressed_bg: .Some(paint.rest), inherit_hover: true
+        radius: inner_corner(look.radius, SOLID_ROOM), corners: look.corners, pad: ui.Insets.xy(pad_x - SOLID_ROOM, 0.0)
+    })
+    v.row(key, ui.Box { style: outer, w: room.w, h: room.h, align: .Center, justify: .Center }) { mut v =>
+        v.on_click(move msg)
+        tell(mut v, key, "button", said.label, said.help, said.chosen, false)
+        v.row("face", ui.Box { style: face, w: if room.w is .Hug { .Hug } else { .Fill }, h: .Fill, align: .Center, justify: .Center }) { mut v => body(mut v) }
+    }
+}
+
+/// Draws it, and says whether it can be used.
+priv fn draw_button<Msg>(mut v: ui.View<Msg>, key: str, label: str, spec: ButtonSpec, t: Theme, move msg: Msg) -> bool {
+    let state = state_of(spec.disabled, spec.state)
+    let paint = button_paint(t, spec.kind)
+    let font = button_font(spec.kind, spec.size)
+    let look = paint.style(state, t)
+    look.font = font
+    look.pad = ui.Insets.xy(spec.size.pad(), SPACE_HAIR)
+    if spec.in_box { look.radius = RADIUS_SMALL }
+    let room = ui.Box { w: if spec.fill { .Fill } else { .Hug }, h: .Fixed { pt: spec.size.height() } }
+    let said = if spec.aria_label != "" { spec.aria_label } else { label }
+    let chosen: Option<bool> = if spec.kind is .Selected { .Some(true) } else { .None }
+    if state is .Disabled {
+        let _ = move msg
+        v.row(key, ui.Box { style: v.style(look), w: room.w, h: room.h, align: .Center, justify: .Center }) { mut v =>
+            tell(mut v, key, "button", said, spec.tooltip, chosen, true)
+            v.text("label", label, v.style(paint.words(state, font, t)))
+        }
+        return false
+    }
     if spec.kind is .Primary {
-        let ring_inset: f32 = 3.0
-        let outer_bg = if is_focus { t.bg_surface } else { bg }
-        let outer_over = if is_focus { t.bg_surface } else { over }
-        let ring = if is_focus { t.accent } else { ui.Color.clear() }
-        let outer_st = v.style(ui.Style {
-            bg: .Some(outer_bg)
-            hover_bg: .Some(outer_over)
-            pressed_bg: .Some(t.bg_surface)
-            border_w: 2.0
-            border: .Some(ring)
-            hover_border: .Some(ring)
-            pressed_border: .Some(t.accent)
-            corners: .Capsule
-            pad: ui.Insets.all(ring_inset)
-        })
-        let inner_w: ui.Sizing = if spec.fill { .Fill } else { .Hug }
-        let face_st = v.style(ui.Style {
-            bg: .Some(bg)
-            hover_bg: .Some(over)
-            pressed_bg: .Some(over)
-            inherit_hover: true
-            corners: .Capsule
-            pad: ui.Insets.xy(std.num.max<f32>(0.0, pad_x + 3.0 - ring_inset), 0.0)
-        })
-        v.row(key, ui.Box { style: outer_st, w, h: .Fixed { pt: h }, align: .Center, justify: .Center }, |mut v| {
-            v.on_click(move msg)
-            probe.name(mut v, key)
-            probe.note(mut v, .Role, "button")
-            if eff_label != "" { probe.note(mut v, .Label, eff_label) }
-            if spec.tooltip != "" { probe.note(mut v, .Help, spec.tooltip) }
-            v.row("face", ui.Box { style: face_st, w: inner_w, h: .Fill, align: .Center, justify: .Center }, |mut v| {
-                let lbl_st = v.style(ui.Style { font, color: .Some(if held { t.bg_surface } else { fg }), hover_color: .Some(t.bg_surface), pressed_color: .Some(t.bg_surface), inherit_hover: true })
-                v.text("label", label, lbl_st)
-            })
-        })
-        return
+        solid(mut v, key, room, paint, look, state, spec.size.pad(), Said { label: said.clone(), help: spec.tooltip.clone(), chosen }, move msg) { mut v => v.text("label", label, v.style(paint.words(state, font, t))) }
+        return true
     }
-
-    let ink_over = if spec.kind is .Quiet { t.text_primary } else { fg }
-    let ring = if is_focus { t.accent } else { ui.Color.clear() }
-    let st = v.style(ui.Style {
-        font
-        bg: .Some(bg)
-        hover_bg: .Some(over)
-        pressed_bg: .Some(bg)
-        color: .Some(if held { ink_over } else { fg })
-        hover_color: .Some(ink_over)
-        border_w: 2.0
-        border: .Some(ring)
-        hover_border: .Some(ring)
-        pressed_border: .Some(t.accent)
-        radius: RADIUS_CONTROL
-        pad: ui.Insets.xy(pad_x, pad_y)
-    })
-    v.button_box(key, label, w, .Fixed { pt: h }, st, move msg)
-    if is_selected {
-        v.describe(ui.SELECTABLE | ui.SELECTED, "")
-    }
-    probe.name(mut v, key)
-    if spec.aria_label != "" { probe.note(mut v, .Label, spec.aria_label) }
-    if spec.tooltip != "" { probe.note(mut v, .Help, spec.tooltip) }
+    v.button_box(key, label, room.w, room.h, v.style(look), move msg)
+    tell(mut v, key, "button", said, spec.tooltip, chosen, false)
+    true
 }
 
 /// A button that names itself via `probe.name(mut v, key)`.
-pub fn button<Msg>(
-    mut v: ui.View<Msg>,
-    key: str,
-    label: str,
-    spec: ButtonSpec,
-    t: Theme,
-    move msg: Msg,
-) {
-    let is_disabled = spec.disabled || spec.state is .Disabled
-    if is_disabled {
-        let _ = move msg
-        let (_, _, _, face) = button_palette(t, spec.kind)
-        let (font_pt, h, pad_x, pad_y) = button_dims(spec.size)
-        let w: ui.Sizing = if spec.fill { .Fill } else { .Hug }
-        let font = sans_centered(font_pt, face)
-        draw_disabled_button(mut v, key, label, spec, t, w, h, ui.Insets.xy(pad_x, pad_y), font)
-        return
-    }
-    draw_enabled_button(mut v, key, label, spec, t, move msg)
+pub fn button<Msg>(mut v: ui.View<Msg>, key: str, label: str, spec: ButtonSpec, t: Theme, move msg: Msg) {
+    let _ = draw_button(mut v, key, label, spec, t, move msg)
 }
 
 /// A button that delivers its own presented `ui.Rect` when activated by
@@ -223,17 +152,7 @@ pub fn button_anchored<Msg>(
     move fallback_msg: Msg,
     on_press: |ui.Rect| -> Msg,
 ) {
-    let is_disabled = spec.disabled || spec.state is .Disabled
-    if is_disabled {
-        let _ = move fallback_msg
-        let (_, _, _, face) = button_palette(t, spec.kind)
-        let (font_pt, h, pad_x, pad_y) = button_dims(spec.size)
-        let w: ui.Sizing = if spec.fill { .Fill } else { .Hug }
-        let font = sans_centered(font_pt, face)
-        draw_disabled_button(mut v, key, label, spec, t, w, h, ui.Insets.xy(pad_x, pad_y), font)
-        return
-    }
-    draw_enabled_button(mut v, key, label, spec, t, move fallback_msg)
+    if !draw_button(mut v, key, label, spec, t, move fallback_msg) { return }
     v.on_input(|move ev| {
         let fire = match ev.kind {
             ui.InputKind.Down { button: .Left, clicks: _ } => true
@@ -242,6 +161,50 @@ pub fn button_anchored<Msg>(
         }
         if fire { ui.Reply.Send(on_press(ev.rect)) } else { ui.Reply.Pass }
     })
+}
+
+/// Configuration for `kit.icon_button`.
+pub struct IconButtonSpec {
+    pub kind: ButtonKind = .Quiet
+    pub size: ButtonSize = .Md
+    /// For what can be switched on and off: whether it is on.
+    pub is_on: Option<bool> = .None
+    /// Play and pause, the only round button.
+    pub is_play: bool = false
+    pub disabled: bool = false
+    /// See `ButtonSpec.in_box`.
+    pub in_box: bool = false
+    pub tooltip: str = ""
+    pub state: VisualState = .Auto
+}
+
+/// A square button with an icon instead of words. `label` is for those who can't see it.
+pub fn icon_button<Msg>(mut v: ui.View<Msg>, key: str, one: Icon, label: str, spec: IconButtonSpec, t: Theme, move msg: Msg) {
+    let state = state_of(spec.disabled, spec.state)
+    // One that is on has the soft fill of a choice, whatever its kind.
+    let is_solid = spec.is_play || spec.kind is .Primary && spec.is_on != .Some(true)
+    let paint = if spec.is_play {
+        Paint { rest: t.text_primary, over: t.text_secondary, ink: t.bg_surface, ink_over: t.bg_surface, ..raised_paint(t) }
+    } else {
+        button_paint(t, if spec.is_on == .Some(true) { .Selected } else { spec.kind })
+    }
+    let look = paint.style(state, t)
+    if spec.is_play { look.corners = .Capsule }
+    if spec.in_box { look.radius = RADIUS_SMALL }
+    let side: ui.Sizing = .Fixed { pt: spec.size.height() }
+    let size = if spec.is_play && spec.size is .Lg { ICON_MAIN } else { spec.size.icon() }
+    // `ui` can't give a drawing another colour under the pointer, so it keeps the one it has.
+    let ink = if state is .Disabled { t.text_disabled } else { paint.ink }
+    let chosen: Option<bool> = if spec.kind is .Selected { .Some(true) } else { spec.is_on }
+    if is_solid && !(state is .Disabled) {
+        solid(mut v, key, ui.Box { w: side, h: side }, paint, look, state, SOLID_ROOM, Said { label: label.clone(), help: spec.tooltip.clone(), chosen }, move msg) { mut v => icon(mut v, "icon", one, size, ink) }
+        return
+    }
+    v.row(key, ui.Box { w: side, h: side, align: .Center, justify: .Center, style: v.style(look) }) { mut v =>
+        if state is .Disabled { let _ = move msg } else { v.on_click(move msg) }
+        tell(mut v, key, "button", label, spec.tooltip, chosen, state is .Disabled)
+        icon(mut v, "icon", one, size, ink)
+    }
 }
 
 /// The next thing to do.
