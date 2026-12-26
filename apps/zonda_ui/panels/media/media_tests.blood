@@ -43,14 +43,6 @@ priv fn media_stage(launch: zonda_ui.LaunchConfig) -> probe.Stage<zonda_ui.Shell
 
 // --- Unit tests from crates/zonda-ui/src/media.rs ---
 
-test "format_media_size_covers_bytes_kb_mb_and_gb" {
-    assert format_media_size(0) == "0 B"
-    assert format_media_size(1023) == "1023 B"
-    assert format_media_size(1024) == "1.0 KB"
-    assert format_media_size(1024 * 1024) == "1.0 MB"
-    assert format_media_size(2 * 1024 * 1024 * 1024) == "2.0 GB"
-}
-
 test "validate_media_input_path_rejects_traversal_nul_relative_and_empty" {
     assert validate_media_input_path("") == .Err(.EmptyPath)
     assert validate_media_input_path("/a/b\0/c") == .Err(.ContainsNul)
@@ -230,11 +222,7 @@ test "smart_media_model_badges_listing_paths_keys_input_validation_and_state_con
     assert items[2].storage_badge == .Linked
     assert items[2].missing_reason == .Some(.NotFound)
 
-    // 4. Size & deterministic headless path formatting
-    assert format_media_size(512) == "512 B"
-    assert format_media_size(1536) == "1.5 KB"
-    assert format_media_size(26 * 1024 * 1024) == "26.0 MB"
-
+    // 4. Deterministic headless path formatting
     assert display_media_path("assets/poster.png", .CopiedAsset, true) == "assets/poster.png"
     assert display_media_path("assets/clip.mp4", .ReflinkedAsset, true) == "assets/clip.mp4"
     let ext_a = "/tmp/.tmpEphemeralA/external-a/camera_a.mp4"
@@ -773,14 +761,15 @@ priv fn prepare_smart_media_project(
     }
 }
 
-/// What is said about it when it is pointed at.
-priv fn help_of(t: probe.Tree, key: str) -> str {
-    let .Some(el) = t.find(key) else { return "" }
-    el.help ?? ""
+/// How the project in `dir` keeps the file `id`.
+priv fn kept_as(dir: str, id: str) -> Option<zonda.doc.MediaStorage> needs { std.sys.Fs } {
+    let read: Option<zonda.doc.Project> = try { zonda.doc.Project.from_json_str(std.sys.Fs.read_text(std.path.join(dir, "zonda.json"))?)? }
+    let .Some(project) = move read else { return .None }
+    if project.media.get_view(id) is .Some(one) { .Some(one.storage) } else { .None }
 }
 
-/// The file is there, and not in the project.
-priv fn is_outside(t: probe.Tree, key: str) -> bool { help_of(t, key).contains("stays at") }
+/// The file is there, without a tip that would cover the ones below it.
+priv fn is_quiet(t: probe.Tree, key: str) -> bool { t.find(key) is .Some(e) && e.help is .None }
 
 priv fn rect_contains(outer: [f64; 4], inner: [f64; 4]) -> bool {
     inner[2] > 0.0
@@ -949,10 +938,7 @@ test "headless_smart_media_sidebar_missing_relink_consolidate_en_es_e2e" {
         ] {
             assert en_tree.find(expected_key) is .Some(_)
         }
-        // What is kept in the project says so when it is pointed at.
-        for key in ["media-item-media-copied", "media-item-media-reflinked"] {
-            assert help_of(en_tree, key).contains(en_cat.format_key("media-in-project", none))
-        }
+        for key in ["media-item-media-copied", "media-item-media-reflinked", "media-item-media-linked-cam"] { assert is_quiet(en_tree, key) }
 
         let res_rect = if en_tree.find("pane-slot-resources") is .Some(e) { e.rect } else { [0.0f64, 0.0, 0.0, 0.0] }
         for key in ["smart-media-sidebar-panel", "missing-media-banner", "btn-media-relink", "btn-media-more", "btn-media-import"] {
@@ -974,7 +960,7 @@ test "headless_smart_media_sidebar_missing_relink_consolidate_en_es_e2e" {
         assert es_tree.warnings == []
         let es_all = all_tree_texts(es_tree)
         for key in [
-            "media-heading", "media-in-project", "media-missing-item-badge", "media-find-one"
+            "media-heading", "media-missing-item-badge"
             "media-cant-find-why", "media-find-button", "media-import-short", "media-more"
         ] {
             assert es_all.contains(es_cat.format_key(key, none))
@@ -1011,7 +997,7 @@ test "headless_smart_media_sidebar_missing_relink_consolidate_en_es_e2e" {
         assert count_prefix(after_relink, "media-item-") == 4
         assert after_relink.find("missing-media-banner") is .None
         assert after_relink.find("media-missing-badge-media-linked-cam") is .None
-        assert is_outside(after_relink, "media-item-media-linked-cam")
+        assert kept_as(fix.project_dir, "media-linked-cam") == .Some(.PathReference)
 
         // --- Run 4: Scripted Consolidate Into Project ---
         let consolidate_script = """
@@ -1025,7 +1011,6 @@ test "headless_smart_media_sidebar_missing_relink_consolidate_en_es_e2e" {
         let after_cons = probe.Tree.parse(std.sys.Fs.read_text(lab.at("consolidated.json"))?)?
         assert after_cons.warnings == []
         assert after_cons.find("missing-media-banner") is .None
-        assert help_of(after_cons, "media-item-media-linked-cam").contains(en_cat.format_key("media-in-project", none))
 
         // Verify source files were never mutated and zonda.json persisted both import & consolidation.
         assert zonda.doc.sha256_file(fix.import_image)? == fix.import_sha
@@ -1066,7 +1051,7 @@ test "single_file_relink_fallback_relinks_missing_media_live_e2e" {
         assert after.find("media-panel-error") is .None
         assert after.find("missing-media-banner") is .None
         assert after.find("media-missing-badge-media-linked-cam") is .None
-        assert is_outside(after, "media-item-media-linked-cam")
+        assert kept_as(fix.project_dir, "media-linked-cam") == .Some(.PathReference)
 
         let persisted = zonda.doc.Project.from_json_str(std.sys.Fs.read_text(std.path.join(fix.project_dir, "zonda.json"))?)?
         assert persisted.media.get_view("media-linked-cam") is .Some(m) && m.asset_path == fix.relocated_video

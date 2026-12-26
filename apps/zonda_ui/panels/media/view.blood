@@ -1,5 +1,5 @@
-/// The Media tab: the files of the project as pictures, two or more side by side. Pointing at one shows it on
-/// the canvas, pressing it adds it there, and dragging it puts it where it is let go.
+/// The Media tab: the files of the project as pictures, two or more side by side. Pressing one adds it to the
+/// open output, and dragging it puts it where it is let go. See `dragged.blood`.
 namespace zonda_ui.panels.media
 
 /// Between two tiles, and around what is in one.
@@ -11,8 +11,8 @@ priv const LEAST_TILE: f32 = 104.0
 priv const WORDS_H: f32 = 44.0
 /// With more files than this only those near the visible part are there.
 priv const MANY_FILES: u64 = 60
-/// How large the picture is that follows the pointer.
-priv const DRAGGED_W: f32 = 84.0
+/// One more line of small words. It is taken from the picture.
+priv const LINE_H: f32 = 15.0
 
 /// How the tiles stand in a list `room` wide.
 @derive(Copy)
@@ -69,20 +69,6 @@ fn Listed.of(desk: zonda_ui.Desk) -> Listed {
     Listed { keys: allocate_media_row_keys(files.view_of()), files, media }
 }
 
-/// Which file's tile is the control `at`.
-fn State.file_at(s: State, desk: zonda_ui.Desk, at: ui.Id) -> Option<str> {
-    if at.is_none() { return .None }
-    let g = grid_of(desk)
-    let (first, end) = g.shown(desk, s.listed.files.len())
-    let list = list_id()
-    let row = list
-    for i in first..end {
-        if i == first || i % g.across == 0 { row = list.child("row-${i / g.across}") }
-        if row.child(s.listed.keys[i].item) == at { return .Some(s.listed.files[i].id.clone()) }
-    }
-    .None
-}
-
 /// Which files are in sight now.
 pub fn State.sight(s: State, desk: zonda_ui.Desk) -> Sight {
     let (first, end) = grid_of(desk).shown(desk, s.listed.files.len())
@@ -97,9 +83,14 @@ pub fn State.in_sight(s: State, desk: zonda_ui.Desk) -> Vec<zonda_ui.FileWish> {
         let media = s.listed.media[i]
         if s.listed.files[i].missing_reason is .Some(_) { continue }
         let known = s.known(desk, media, false)
-        out.push(zonda_ui.FileWish { stamp: "${media.sha256} ${media.asset_path} ${known.family}", family: known.family, media: media.clone() })
+        out.push(file_wish(media, known.family))
     }
     out
+}
+
+/// What the picture of this file is made of. `family` is a font's name for itself.
+fn file_wish(media: zonda.doc.SmartMedia, family: str) -> zonda_ui.FileWish {
+    zonda_ui.FileWish { stamp: "${media.sha256} ${media.asset_path} $family", family: family.clone(), media: media.clone() }
 }
 
 pub fn view(mut v: ui.View<Msg>, s: State, desk: zonda_ui.Desk) {
@@ -182,25 +173,21 @@ priv fn tile(mut v: ui.View<Msg>, s: State, desk: zonda_ui.Desk, item: SmartMedi
     let t = desk.theme
     let missing = item.missing_reason is .Some(_)
     let known = s.known(desk, media, missing)
-    let cant: Option<CantPlace> = if s.refused is .Some((of, revision, reason)) && of == item.id && desk.mirror is .Some(m) && m.revision == revision { .Some(.Refused { reason: reason.clone() }) } else { reason_against(desk, media, known) }
-    // A missing file can still be looked for.
-    let works = cant is .None || missing
+    let cant = s.why_not(desk, media, known)
+    // A missing file can still be looked for, and what the daemon refused may be tried again.
+    let works = cant is .None | .Some(.Missing | .Refused { .. })
     // A font is known by its own name, not by its file's.
     let name = if known.family != "" { known.family.clone() } else { plain_name(media) }
     let badge: Option<(str, str)> = if media.kind == .Font && !missing { font_problem(s, media) } else { .None }
     let kind = kind_words(desk, media)
-    let why: Option<str> = match cant { .None => .None, .Some(.Refused { .. }) => .Some(desk.say("media-cant-refused")), .Some(c) => if c.key() is .Some(k) { .Some(desk.say(k)) } else { .None } }
-    // The daemon's own reason is too long for the tile.
-    let whole: Option<str> = if cant is .Some(.Refused { reason }) && why is .Some(w) && reason != "" { .Some("$w: $reason") } else { why.clone() }
-    let facts = if item.missing_reason is .Some(reason) { "${desk.say(missing_media_reason_key(reason))}: ${display_media_path(item.asset_path, item.storage, desk.headless)}. ${desk.say("media-find-one")}" } else { about(desk, s, item, media) }
-    let help = if cant is .Some(.Refused { .. }) && whole is .Some(w) { "$w. $facts" } else { facts }
-    if !missing && desk.shots.of_file(item.id) is .Some(.Waiting) { help = "$help. ${desk.say("media-picture-coming")}" }
+    let why: Option<str> = if cant is .Some(c) { .Some(desk.say(c.key())) } else { .None }
+    let reads = described(desk, item, kind, why, cant, badge)
     let dragged = s.drag is .Some(d) && d.id == item.id
     let look = zonda_ui.pressable(if dragged { t.bg_surface_hover } else { ui.Color.clear() }, if works { t.bg_surface_hover } else { ui.Color.clear() }, t, ui.Insets.all(PAD))
     look.radius = 12.0
     v.col(keys.item, ui.Box { w: .Fixed { pt: g.tile_w }, h: .Fixed { pt: g.tile_h }, gap: 4.0, style: v.style(look) }) { mut v =>
-        // One that is still being read hears the pointer too, so that it shows once that is done: under a pointer
-        // that rests, `ui` doesn't look again who hears it. A press does nothing until then.
+        // One that is still being read hears the pointer too: under a pointer that rests, `ui` doesn't look again
+        // who hears it once that is done. A press does nothing until then.
         let hears = works || cant is .Some(.Reading)
         if hears {
             v.on_click(if missing { Msg.FindOne(item.id.clone()) } else { Msg.Add(item.id.clone()) })
@@ -208,20 +195,25 @@ priv fn tile(mut v: ui.View<Msg>, s: State, desk: zonda_ui.Desk, item: SmartMedi
         }
         probe.name(mut v, keys.item)
         probe.note(mut v, .Role, "listitem")
-        probe.note(mut v, .Label, item.display_name)
-        probe.note(mut v, .Description, if whole is .Some(w) { "$kind, $w" } else { kind.clone() })
-        probe.note(mut v, .Help, help)
+        // All of the name, for the one below may be cut off.
+        probe.note(mut v, .Label, if known.family != "" { "$name (${item.display_name})" } else { item.display_name.clone() })
+        probe.note(mut v, .Description, reads)
         if !hears { v.describe(ui.DISABLED, "") }
-        picture(mut v, desk, item, works, g.picture_w, g.picture_h)
+        let room = g.picture_w - 4.0
+        // Nothing else says a reason, so it is never cut off, and a font may have a word about itself above it.
+        let two_lines = why is .Some(w) && !missing && v.measure_text(w, kit.font_small()) > room
+        let more = if two_lines { LINE_H } else { 0.0 } + if badge is .Some(_) && why is .Some(_) { LINE_H } else { 0.0 }
+        picture(mut v, desk, item, works, g.picture_w, g.picture_h - more)
         v.col("words", ui.Box { w: .Fill, h: .Hug, gap: 1.0, style: v.style(ui.Style { pad: ui.Insets.xy(2.0, 0.0) }) }) { mut v =>
-            let room = g.picture_w - 4.0
             zonda_ui.line(mut v, keys.name, name, kit.font_ui(), if works { t.text_primary } else { t.text_secondary }, room)
             probe.name(mut v, keys.name)
+            if badge is .Some((words, _)) { zonda_ui.line(mut v, keys.font_badge, desk.say(words), kit.font_small(), t.text_secondary, room); probe.name(mut v, keys.font_badge) }
+            if badge is .Some(_) && why is .None { return }
             let (line, key, ink) = if missing { (desk.say("media-missing-item-badge"), keys.missing_badge.clone(), t.status_error) }
-                else if badge is .Some((words, _)) { (desk.say(words), keys.font_badge.clone(), t.text_secondary) }
                 else if why is .Some(w) { (w.clone(), keys.row_meta.clone(), t.text_muted) }
                 else { (kind.clone(), keys.row_meta.clone(), t.text_muted) }
-            zonda_ui.line(mut v, key, line, kit.font_small(), ink, room)
+            if two_lines { v.text_box(key, line, .Fixed { pt: room }, .Hug, v.style(ui.Style { font: kit.font_small(), color: .Some(ink) })) }
+            else { zonda_ui.line(mut v, key, line, kit.font_small(), ink, room) }
             probe.name(mut v, key)
         }
     }
@@ -243,18 +235,17 @@ fn short_time(d: zonda.time.Ticks) -> str {
     if s >= 3600 { "${s / 3600}:${two(s / 60 % 60)}:${two(s % 60)}" } else { "${s / 60}:${two(s % 60)}" }
 }
 
-/// What else there is to know: the file, how large it is, and where it is kept.
-priv fn about(desk: zonda_ui.Desk, s: State, item: SmartMediaListItem, media: zonda.doc.SmartMedia) -> str {
-    let parts: Vec<str> = [item.display_name.clone()]
-    if media.kind == .Font && s.lookup_loaded_font(media) is .Some(f) { parts[0] = "${f.family_name} (${item.display_name})" }
-    if item.width > 0 && item.height > 0 { parts.push("${item.width} × ${item.height}") }
-    parts.push(format_media_size(item.size_bytes))
-    parts.push(if item.storage == .PathReference { desk.say_about("media-stays-at", "path", display_media_path(item.asset_path, item.storage, desk.headless)) } else { desk.say("media-in-project") })
-    let facts = std.text.join(parts, ", ")
-    if media.kind == .Font && font_problem(s, media) is .Some((_, tip)) { "$facts. ${desk.say(tip)}" } else { facts }
+/// What tools that read the window say of a file besides its name. The words on the tile are shorter.
+priv fn described(desk: zonda_ui.Desk, item: SmartMediaListItem, kind: str, why: Option<str>, cant: Option<CantPlace>, badge: Option<(str, str)>) -> str {
+    let parts: Vec<str> = [if why is .Some(w) { "$kind, $w" } else { kind.clone() }]
+    if item.missing_reason is .Some(reason) { parts.push("${desk.say(missing_media_reason_key(reason))}: ${display_media_path(item.asset_path, item.storage, desk.headless)}") }
+    if cant is .Some(.Refused { reason }) && reason != "" { parts.push(reason.clone()) }
+    if badge is .Some((_, tip)) { parts.push(desk.say(tip)) }
+    if item.missing_reason is .None && desk.shots.of_file(item.id) is .Some(.Waiting) { parts.push(desk.say("media-picture-coming")) }
+    std.text.join(parts, ". ")
 }
 
-priv fn picture(mut v: ui.View<Msg>, desk: zonda_ui.Desk, item: SmartMediaListItem, works: bool, w: f32, h: f32) {
+fn picture(mut v: ui.View<Msg>, desk: zonda_ui.Desk, item: SmartMediaListItem, works: bool, w: f32, h: f32) {
     let t = desk.theme
     v.col("picture", ui.Box { w: .Fixed { pt: w }, h: .Fixed { pt: h }, align: .Center, justify: .Center, style: v.style(ui.Style { bg: .Some(t.bg_surface_raised), radius: 8.0, clip_children: true }) }) { mut v =>
         v.decorative()
@@ -279,21 +270,6 @@ priv fn picture(mut v: ui.View<Msg>, desk: zonda_ui.Desk, item: SmartMediaListIt
             zonda_ui.sign(mut v, "kind", match item.kind { .Image => .Picture, .Video => .Film, .Audio => .Sound, .Font => .Words }, if works { t.text_muted } else { t.text_disabled })
             // Three dots below: its picture is on its way.
             if shot is .Some(.Waiting) && item.missing_reason is .None { zonda_ui.sign(mut v, "coming", .Dots, t.text_muted); probe.name(mut v, "media-picture-coming-${item.id}") }
-        }
-    }
-}
-
-/// The file that is being dragged, small, at the pointer. Every press goes through it.
-pub fn view_dragged(mut v: ui.View<Msg>, s: State, desk: zonda_ui.Desk) {
-    let .Some(d) = s.drag else { return }
-    let .Some(at) = s.listed.files.find_index(|one| one.id == d.id) else { return }
-    let item = s.listed.files[at]
-    let (w, h) = (DRAGGED_W, std.f32.round(DRAGGED_W * zonda_ui.FILE_H / zonda_ui.FILE_W))
-    let (x, y) = (std.num.max(d.x + 10.0, 0.0), std.num.max(d.y + 10.0, 0.0))
-    v.col("place", ui.Box { w: .Fill, h: .Fill, style: v.style(ui.Style { overlay: true, blocks_input: false, clip_children: true, pad: ui.Insets { left: x, top: y } }) }) { mut v =>
-        v.col("card", ui.Box { w: .Fixed { pt: w }, h: .Fixed { pt: h }, style: v.style(ui.Style { blocks_input: false, opacity: if d.spot is .Some(_) { 1.0 } else { 0.6 } }) }) { mut v =>
-            probe.name(mut v, "media-dragged")
-            picture(mut v, desk, item, true, w, h)
         }
     }
 }

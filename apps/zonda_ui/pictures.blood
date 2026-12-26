@@ -11,6 +11,8 @@ enum PictureJob {
     /// `there` are those that the window has, for it gives them back when the project is closed.
     Outputs { project_dir: str, project_json: str, there: Set<str> }
     File { project_dir: str, wish: FileWish }
+    /// The picture of a file that is being dragged, `w` by `h` pixels large. A newer one makes the older pointless.
+    Sharp { project_dir: str, wish: FileWish, w: u32, h: u32 }
     /// This project is open from now on, or none when it is empty. Nothing more is made for another one.
     Opened { project_dir: str }
 }
@@ -35,11 +37,17 @@ pub enum FileLook {
 enum PictureAnswer {
     Output { project_dir: str, id: str, picture: zonda.picture.RgbaImageBuffer }
     File { project_dir: str, id: str, stamp: str, look: FileLook }
+    Sharp { project_dir: str, id: str, stamp: str, picture: zonda.picture.RgbaImageBuffer }
     Done
 }
 
 /// The finished pictures, for the views.
-pub struct Shots { priv outputs: Map<str, ui.ImageId> = Map.new(), priv files: Map<str, Shot> = Map.new() }
+pub struct Shots {
+    priv outputs: Map<str, ui.ImageId> = Map.new()
+    priv files: Map<str, Shot> = Map.new()
+    /// The file that was dragged last, with its stamp, and a larger picture of it.
+    priv sharp: Option<(str, str, ui.ImageId)> = .None
+}
 
 /// The picture of one file. `asked` counts up, so the one that was needed longest ago is known.
 priv struct Shot { stamp: str, asked: u64, look: ShotLook = ShotLook.Waiting, sound: Option<bool> = .None, size: ui.Size }
@@ -61,7 +69,15 @@ priv fn Shots.outputs_there(s: Shots) -> Set<str> {
 /// Whether a video has sound, once somebody has looked.
 pub fn Shots.has_sound(s: Shots, id: str) -> Option<bool> { if s.files.get_view(id) is .Some(one) { one.sound } else { .None } }
 
-/// How large the picture of a file is in a place of `FILE_W` by `FILE_H`: what has holes is smaller.
+/// The best picture of all of file `id` that is there.
+pub fn Shots.sharpest(s: Shots, id: str) -> Option<ui.ImageId> {
+    let .Some(one) = s.files.get_view(id) else { return .None }
+    if s.sharp is .Some((of, stamp, image)) && of == id && stamp == one.stamp { return .Some(image) }
+    if one.look is .Still(image) { .Some(image) } else { .None }
+}
+
+/// How large the picture of a file is in the list. What has no holes covers a place of `FILE_W` by `FILE_H`, and
+/// sticks out of it.
 pub fn Shots.size_of(s: Shots, id: str) -> Option<ui.Size> { if s.files.get_view(id) is .Some(one) { .Some(one.size) } else { .None } }
 
 /// What is known of file `id` now.
@@ -83,6 +99,8 @@ struct Pictures {
     priv cleared_for: Option<(u64, u64)> = .None
     /// The part of the list of files whose pictures were asked for.
     priv sight: Option<zonda_ui.panels.media.Sight> = .None
+    /// The larger picture that was asked for last: of which file, its stamp, and how wide.
+    priv sharp_of: Option<(str, str, u32)> = .None
     /// The project whose pictures `desk.shots` has.
     priv project_dir: str = ""
     priv unanswered: u64 = 0
@@ -119,6 +137,7 @@ fn Shell.pump_pictures(mut s: Shell, jobs: std.sync.Channel<PictureJob>, answers
     let changed = s.forget_other_project(jobs, mut sh)
     changed = s.forget_gone_outputs(mut sh) || changed
     s.ask_pictures(jobs)
+    s.ask_sharp(jobs)
     let taken: u64 = 0
     while s.pictures.unanswered > 0 && (s.desk.headless || taken < MOST_UPLOADS) {
         let got: Option<PictureAnswer> = .None
@@ -141,6 +160,7 @@ priv fn Shell.forget_other_project(mut s: Shell, jobs: std.sync.Channel<PictureJ
     s.pictures.outputs_of = .None
     s.pictures.cleared_for = .None
     s.pictures.sight = .None
+    s.pictures.sharp_of = .None
     true
 }
 
@@ -160,6 +180,7 @@ priv fn Shell.forget_gone_outputs(mut s: Shell, mut sh: ui.Window) -> bool needs
 fn Shell.release_pictures(mut s: Shell, mut sh: ui.Window) needs { ui.WindowHost } {
     let old = std.mem.replace(mut s.desk.shots, Shots {})
     for id in old.outputs.keys_view() { if old.outputs.lookup(id) is .Some(image) { sh.release_image(image) } }
+    if old.sharp is .Some((_, _, image)) { sh.release_image(image) }
     for id in old.files.keys_view() { if old.files.get_view(id) is .Some(one) && one.look is .Still(image) { sh.release_image(image) } }
 }
 
@@ -194,6 +215,17 @@ priv fn Shell.ask_pictures(mut s: Shell, jobs: std.sync.Channel<PictureJob>) {
     }
 }
 
+/// A file that is dragged gets a larger picture, once, unless the one in the list is large enough.
+priv fn Shell.ask_sharp(mut s: Shell, jobs: std.sync.Channel<PictureJob>) {
+    if s.panels.media.drag is .None { return }
+    let .Some((wish, w, h)) = s.panels.media.wants_sharp(s.desk, DENSITY) else { return }
+    let of = (wish.media.id.clone(), wish.stamp.clone(), w)
+    if s.pictures.sharp_of == .Some(of.clone()) { return }
+    s.pictures.sharp_of = .Some(move of)
+    if s.desk.shots.of_file(wish.media.id) is .Some(.Still(_)) && s.desk.shots.size_of(wish.media.id) is .Some(small) && small.w * DENSITY >= w.to_f32() { return }
+    if jobs.send(PictureJob.Sharp { project_dir: s.pictures.project_dir.clone(), wish: move wish, w, h }) is .Ok(_) { s.pictures.unanswered += 1 }
+}
+
 priv fn Shell.take_picture(mut s: Shell, move answer: PictureAnswer, mut sh: ui.Window) -> bool needs { ui.WindowHost } {
     match move answer {
         .Done => { s.pictures.unanswered = s.pictures.unanswered.saturating_sub(1); false }
@@ -202,6 +234,12 @@ priv fn Shell.take_picture(mut s: Shell, move answer: PictureAnswer, mut sh: ui.
             if project_dir != s.pictures.project_dir || !there { return false }
             let old = s.desk.shots.outputs.lookup(id) ?? ui.ImageId.none()
             s.desk.shots.outputs.insert(id, sh.replace_image(old, picture.pixels, picture.width.to_u64(), picture.height.to_u64()))
+            true
+        }
+        .Sharp { project_dir, id, stamp, picture } => {
+            if project_dir != s.pictures.project_dir { return false }
+            let old = if s.desk.shots.sharp is .Some((_, _, image)) { image } else { ui.ImageId.none() }
+            s.desk.shots.sharp = .Some((id, stamp, sh.replace_image(old, picture.pixels, picture.width.to_u64(), picture.height.to_u64())))
             true
         }
         .File { project_dir, id, stamp, look } => {
@@ -300,6 +338,9 @@ fn work_pictures(jobs: std.sync.Channel<PictureJob>, answers: std.sync.Channel<P
                 .File { project_dir, wish } => {
                     let _ = answers.send(PictureAnswer.File { project_dir: project_dir.clone(), id: wish.media.id.clone(), stamp: wish.stamp.clone(), look: look_of_file(mut w, project_dir, wish, jobs) })
                 }
+                .Sharp { project_dir, wish, w, h } => if sharp_picture(project_dir, wish.media, w, h) is .Some(picture) {
+                    let _ = answers.send(PictureAnswer.Sharp { project_dir: project_dir.clone(), id: wish.media.id.clone(), stamp: wish.stamp.clone(), picture: move picture })
+                }
                 .Opened { .. } => {}
             }
         }
@@ -312,10 +353,11 @@ fn work_pictures(jobs: std.sync.Channel<PictureJob>, answers: std.sync.Channel<P
 /// Which sound this job is about, if it is about one.
 priv fn PictureJob.sound(j: PictureJob) -> Option<str> { if j is .File { project_dir, wish } && wish.media.kind == .Audio { .Some("$project_dir\n${wish.media.id}\n${wish.stamp}") } else { .None } }
 
-/// Which job of `queue` is next: the outputs first, then the file that came into sight last. Sounds wait for
+/// Which job of `queue` is next: what is being dragged first, then the outputs, then the file that came into sight last. Sounds wait for
 /// all others, as reading a long one takes seconds. The one that was `begun` goes before the other sounds.
 fn most_urgent(queue: Vec<PictureJob>, begun: str) -> u64 {
     let last = queue.len() - 1
+    if queue.find_index(|j| j is .Sharp { .. }) is .Some(dragged) { return dragged }
     if queue.find_index(|j| j is .Outputs { .. }) is .Some(outputs) { return outputs }
     for back in 0..queue.len() { if queue[last - back].sound() is .None { return last - back } }
     if begun != "" && queue.find_index(|j| j.sound() == .Some(begun.clone())) is .Some(at) { return at }
@@ -332,7 +374,7 @@ priv fn Inbox.take(mut i: Inbox, jobs: std.sync.Channel<PictureJob>, answers: st
     }
 }
 
-/// Of the jobs for the outputs only the last one stays, and none of a project that isn't open any more.
+/// Of the jobs for the outputs only the last one stays, and of those for what is dragged, and none of a project that isn't open any more.
 priv fn Inbox.put(mut i: Inbox, move job: PictureJob, answers: std.sync.Channel<PictureAnswer>) {
     if job is .Opened { project_dir } {
         i.leaves += 1
@@ -345,10 +387,14 @@ priv fn Inbox.put(mut i: Inbox, move job: PictureJob, answers: std.sync.Channel<
         let _ = i.queue.try_remove(at)
         let _ = answers.send(PictureAnswer.Done)
     }
+    if job is .Sharp { .. } && i.queue.find_index(|j| j is .Sharp { .. }) is .Some(at) {
+        let _ = i.queue.try_remove(at)
+        let _ = answers.send(PictureAnswer.Done)
+    }
     i.queue.push(move job)
 }
 
-priv fn PictureJob.project_dir(j: PictureJob) -> str { match j { .Outputs { project_dir, .. } | .File { project_dir, .. } | .Opened { project_dir } => project_dir.clone() } }
+priv fn PictureJob.project_dir(j: PictureJob) -> str { match j { .Outputs { project_dir, .. } | .File { project_dir, .. } | .Sharp { project_dir, .. } | .Opened { project_dir } => project_dir.clone() } }
 
 /// What the last pictures of the outputs were made of.
 priv struct MadeOutputs { project_dir: str = "", of: Map<str, str> = Map.new() }
@@ -432,6 +478,22 @@ fn look_of_file(mut w: Previewer, project_dir: str, wish: FileWish, jobs: std.sy
     }
 }
 
+/// All of a picture, or how a video begins, for that is what a reel shows of it first.
+fn sharp_picture(project_dir: str, media: zonda.doc.SmartMedia, w: u32, h: u32) -> Option<zonda.picture.RgbaImageBuffer> needs { std.sys.Fs, frames.FramesFfi } {
+    let full = if media.kind == .Video {
+        let read = try {
+            let frame = frames.decode_frame_at(zonda.doc.resolve_smart_media_path(project_dir, media) ?? "", zonda.time.ZERO)?
+            zonda.picture.RgbaImageBuffer { width: frame.width, height: frame.height, pixels: frame.to_rgba8()? }
+        }
+        let .Ok(one) = move read else { return .None }
+        one
+    } else {
+        let .Ok(one) = decoded(project_dir, media) else { return .None }
+        one
+    }
+    if full.width <= w { .Some(move full) } else { .Some(shrink(full, [0.0, 0.0, full.width.to_f32(), full.height.to_f32()], w, h)) }
+}
+
 /// How loud a sound is from start to end. `.None`: `stop` said so before it was read, or before what was heard is
 /// kept in the project. See `load_or_generate_waveform_peaks_for_media`.
 priv fn loudness_of(project_dir: str, wish: FileWish, mut heard: zonda_ui.panels.timeline.Heard, stop: |bool| -> bool) -> Option<FileLook> needs { std.sys.Fs, mix.MixFfi } {
@@ -480,17 +542,19 @@ priv fn font_sample(mut w: Previewer, project_dir: str, wish: FileWish) -> Optio
     small_picture(mut w, project_dir, project, "d", zonda.time.ZERO)
 }
 
-/// `p` as it stands in the list: it fills the place, and what sticks out is cut on both sides. What has holes,
-/// such as a logo, is shown whole, with some room around it.
+/// No picture in the list has a longer side than this many pixels.
+priv const MOST_SIDE: f32 = 4096.0
+
+/// All of `p`, small. It covers its place in the list, which cuts off what sticks out on both sides. What has
+/// holes, such as a logo, fits into it with some room around.
 fn for_tile(p: zonda.picture.RgbaImageBuffer) -> zonda.picture.RgbaImageBuffer {
     let (w, h) = (p.width.to_f32(), p.height.to_f32())
     if has_holes(p) {
         let (fw, fh) = fit_in(w, h, FILE_W - 20.0, FILE_H - 20.0)
         return shrink(p, [0.0, 0.0, w, h], (fw * DENSITY).to_u32(), (fh * DENSITY).to_u32())
     }
-    let k = std.num.min(w / FILE_W, h / FILE_H)
-    let (cw, ch) = (FILE_W * k, FILE_H * k)
-    shrink(p, [(w - cw) / 2.0, (h - ch) / 2.0, cw, ch], (FILE_W * DENSITY).to_u32(), (FILE_H * DENSITY).to_u32())
+    let k = std.num.min(std.num.max(FILE_W / w, FILE_H / h) * DENSITY, MOST_SIDE / std.num.max(w, h))
+    shrink(p, [0.0, 0.0, w, h], std.f32.round(w * k).to_u32(), std.f32.round(h * k).to_u32())
 }
 
 /// Whether some of it lets through what is behind it. A few points tell, for most pictures have none.
@@ -559,7 +623,8 @@ test "a shrunk picture has the mean of what it stands for, and holes don't darke
 test "a picture fills its place in the list, but a logo is shown whole" {
     let photo = zonda.picture.RgbaImageBuffer { width: 400u32, height: 100u32, pixels: Vec.from_fn(400 * 100 * 4, |_| 255u8) }
     let tile = for_tile(photo)
-    assert tile.width == 200u32 && tile.height == 156u32
+    // All of it is there, for a drag shows all of it.
+    assert tile.width == 624u32 && tile.height == 156u32
     let logo = photo.clone()
     logo.pixels[3] = 0u8
     let whole = for_tile(logo)

@@ -1,5 +1,5 @@
-/// The Media tab of the left pane: the files of the project, how more of them get there, and what pointing,
-/// pressing and dragging one does. `place.blood` says what that changes.
+/// The Media tab of the left pane: the files of the project, how more of them get there, and what pressing
+/// and dragging one does. `place.blood` says what that changes.
 ///
 /// Ported from `crates/zonda-ui/src/media.rs`, `crates/zonda-ui/src/media_view.rs`, and the
 /// media handlers in `crates/zonda-ui/src/shell.rs`.
@@ -54,19 +54,14 @@ pub struct State {
     import_errors: Vec<str> = []
     /// The missing file that a dialog is open for.
     finding: Option<str> = .None
-    /// The file that is asked about, by the pointer or the keyboard, and what `follow` last looked at for it.
-    pub pointed: Option<str> = .None
-    looked: Looked = Looked {}
-    /// What pointing would do was just done, so it isn't shown again before something else was pointed at.
-    spent: Option<str> = .None
-    /// The canvas shows, or is about to show, what one of the files would do.
-    previewing: bool = false
-    /// What is pointed at is still being read, so it is shown once that is done.
-    reading: bool = false
-    /// The daemon would not have this file in this state of the project.
-    refused: Option<(str, u64, str)> = .None
+    /// The file that was added last, until the daemon has answered.
+    adding: Option<str> = .None
+    /// The daemon would not have this file in this state of the project. It may be tried again.
+    refused: Option<(str, u64, CantPlace)> = .None
     pub drag: Option<MediaDrag> = .None
     given_up: bool = false
+    /// The file that was just let go on the canvas, for `Shell.end_preview_for`, which keeps its picture there.
+    pub let_go: Option<Laid> = .None
     /// The files of the open project as they are shown, made anew only when the project changes.
     listed: Listed = Listed {}
     /// Counts what changes `listed` or what is known of a font.
@@ -79,10 +74,6 @@ pub struct Listed { files: Vec<SmartMediaListItem> = [], keys: Vec<MediaRowKeys>
 /// Which files are in sight, of which state of the list. As long as it is the same, their pictures are.
 @derive(Copy, Eq)
 pub struct Sight { list: u64, first: u64, end: u64 }
-
-/// The control under the pointer, and the one that the keyboard went to.
-@derive(Copy, Eq)
-pub struct Looked { over: ui.Id = ui.Id.none(), keyboard: ui.Id = ui.Id.none() }
 
 /// The menu beside Import. `on` is the row that the arrow keys are at.
 @derive(Copy)
@@ -147,11 +138,9 @@ pub fn State.reset_media_panel_state(mut s: State) {
     s.imported = 0
     s.import_errors.clear()
     s.finding = .None
-    s.pointed = .None
-    s.spent = .None
-    s.previewing = false
-    s.reading = false
+    s.adding = .None
     s.refused = .None
+    s.let_go = .None
     s.end_drag()
 }
 
@@ -374,7 +363,7 @@ pub fn on(mut s: State, msg: Msg, desk: zonda_ui.Desk, mut out: zonda_ui.Out, mu
         }
         .Add(id) => add(mut s, id, Spot {}, desk, mut out)
         .DragTile { id, ev } => drag_tile(mut s, id, ev, desk, mut out)
-        .CancelDrag => { s.drag = .None; s.given_up = true; s.stop_preview(mut out) }
+        .CancelDrag => { s.drag = .None; s.given_up = true }
         .OpenMenu(at) => s.menu = .Some(MediaMenu { at })
         .CloseMenu => s.menu = .None
         .StepMenu { down } => if s.menu is .Some(open) {
@@ -489,7 +478,6 @@ pub fn State.known(s: State, desk: zonda_ui.Desk, media: zonda.doc.SmartMedia, m
 pub fn State.step_for(s: State, desk: zonda_ui.Desk, id: str, spot: Spot) -> (str, str) fails { CantPlace } {
     let .Some(m) = desk.mirror else { fail .NoOutput }
     let .Some(media) = m.project.media.lookup(id) else { fail .Missing }
-    if s.refused is .Some((of, revision, reason)) && of == id && revision == m.revision { fail .Refused { reason: reason.clone() } }
     let missing = m.missing_media > 0 && parse_missing_media_json(m.missing_media_json).any(|one| one.media_id == id)
     let step = placing(desk, media, s.known(desk, media, missing), spot)?
     let json = try { step.to_json_pretty()? } catch { err => fail CantPlace.Refused { reason: err.message() } }
@@ -498,74 +486,49 @@ pub fn State.step_for(s: State, desk: zonda_ui.Desk, id: str, spot: Spot) -> (st
 
 priv fn add(mut s: State, id: str, spot: Spot, desk: zonda_ui.Desk, mut out: zonda_ui.Out) {
     let built = try s.step_for(desk, id, spot)
+    if built is .Err(.Refused { reason }) { s.refuse(id, reason, desk); return }
     let .Ok((_, json)) = move built else { return }
     dismiss_turn_compare_if_active(desk, mut out)
     s.model.set_error(.None)
     s.model.set_notice(.None)
-    s.spent = .Some(id.clone())
-    s.previewing = false
+    s.refused = .None
+    s.adding = .Some(id.clone())
+    s.let_go = laid_at(desk, id, .Some(spot))
     out.ask(.Edit { tag: TAG_ADD, transaction: json })
 }
 
-/// Shows on the canvas what adding the file at `spot` would do. What can't be added shows nothing.
-priv fn preview(mut s: State, id: str, spot: Spot, desk: zonda_ui.Desk, mut out: zonda_ui.Out) {
-    let built = try s.step_for(desk, id, spot)
-    s.reading = built is .Err(.Reading)
-    let .Ok((label, json)) = move built else { s.stop_preview(mut out); return }
-    s.previewing = true
-    out.ask(.Preview { label, change: .Transaction(json) })
+/// Says why this file was not added, on its tile until something else is tried and in full above the files.
+priv fn State.refuse(mut s: State, id: str, reason: str, desk: zonda_ui.Desk) {
+    s.model.set_error(.Some(desk.say_about("media-add-failed", "reason", reason)))
+    if desk.mirror is .Some(m) { s.refused = .Some((id.clone(), m.revision, .Refused { reason: reason.clone() })) }
 }
 
-priv fn State.stop_preview(mut s: State, mut out: zonda_ui.Out) {
-    if s.previewing { s.previewing = false; out.ask(.EndPreview) }
+/// Why this file can't be added, or was not when that was tried last.
+fn State.why_not(s: State, desk: zonda_ui.Desk, media: zonda.doc.SmartMedia, known: Known) -> Option<CantPlace> {
+    if s.refused is .Some((of, revision, why)) && of == media.id && desk.mirror is .Some(m) && m.revision == revision { return .Some(why.clone()) }
+    reason_against(desk, media, known)
 }
 
-/// Before each frame, with the control under the pointer and the one that the keyboard went to: pointing at a
-/// file, or going to it with Tab, shows it on the canvas for as long as that lasts.
-pub fn State.follow(mut s: State, desk: zonda_ui.Desk, over: ui.Id, keyboard: ui.Id, mut out: zonda_ui.Out) {
-    if s.drag is .Some(_) { return }
-    let here = desk.layout.is_left_open() && desk.layout.selection.left_tab == .Media && desk.overlay is .None && s.menu is .None
-    let at = if here { Looked { over, keyboard } } else { Looked {} }
-    if at == s.looked {
-        if s.reading && s.pointed is .Some(id) && desk.shots.has_sound(id) is .Some(_) { preview(mut s, id.clone(), Spot {}, desk, mut out) }
-        return
-    }
-    s.looked = at
-    let now: Option<str> = if !here { .None } else if s.file_at(desk, over) is .Some(id) { .Some(id) } else { s.file_at(desk, keyboard) }
-    if now == s.pointed { return }
-    s.pointed = now.clone()
-    s.reading = false
-    let .Some(id) = now else { s.spent = .None; s.stop_preview(mut out); return }
-    // Whoever added a file by pressing it sees the project until something else is asked about.
-    if s.spent == .Some(id.clone()) { return }
-    s.spent = .None
-    preview(mut s, id, Spot {}, desk, mut out)
-}
-
+/// The file follows the pointer in the window alone (`view_dragged`). The project hears of it once, when it is let go.
 priv fn drag_tile(mut s: State, id: str, ev: ui.DragEvent, desk: zonda_ui.Desk, mut out: zonda_ui.Out) {
     match ev.kind {
         .Start => { s.drag = .None; s.given_up = false }
-        .Cancel => { s.drag = .None; s.stop_preview(mut out) }
+        .Cancel => s.drag = .None
         .Move => {
             if s.given_up { return }
             if s.drag is .None {
                 if std.f32.abs(ev.x - ev.start_x) < DRAG_FROM && std.f32.abs(ev.y - ev.start_y) < DRAG_FROM { return }
                 // What can't go anywhere stays where it is.
                 if (try s.step_for(desk, id, Spot {})) is .Err(_) { return }
-                s.stop_preview(mut out)
             }
-            let was: Option<Spot> = if s.drag is .Some(d) { d.spot } else { .None }
-            let spot = spot_at(desk, ev.x, ev.y)
-            s.drag = .Some(MediaDrag { id: id.clone(), x: ev.x, y: ev.y, spot })
-            if spot == was { return }
-            if spot is .Some(there) { preview(mut s, id, there, desk, mut out) } else { s.stop_preview(mut out) }
+            s.drag = .Some(MediaDrag { id: id.clone(), x: ev.x, y: ev.y, spot: spot_at(desk, ev.x, ev.y) })
         }
         .End => {
             let ended = std.mem.take(mut s.drag)
             if s.given_up { return }
             // What can be dragged hears no click of the pointer, so a press that went nowhere is the click.
             let .Some(d) = ended else { if ev.rect.contains(ev.x, ev.y) { press(mut s, id, desk, mut out) }; return }
-            if d.spot is .Some(there) { add(mut s, id, there, desk, mut out) } else { s.stop_preview(mut out) }
+            if d.spot is .Some(there) { add(mut s, id, there, desk, mut out) }
         }
     }
 }
@@ -613,7 +576,7 @@ pub fn hear(mut s: State, event: zonda_ui.Event, desk: zonda_ui.Desk, mut out: z
         s.listed = Listed.of(desk)
         s.list_state += 1
         // It was dragged over a project that is another one now.
-        if s.drag is .Some(_) { s.end_drag(); s.stop_preview(mut out) }
+        s.end_drag()
     }
     match event {
         .ProjectChanged => {
@@ -670,13 +633,8 @@ pub fn hear(mut s: State, event: zonda_ui.Event, desk: zonda_ui.Desk, mut out: z
             let wanted = std.mem.take(mut s.finding)
             if wanted is .Some(id) && !paths.is_empty() { found_one(mut s, id, paths[0], desk, mut out) }
         }
-        .PreviewRefused { reason, .. } => {
-            if !s.previewing { return }
-            s.previewing = false
-            if s.pointed is .Some(id) && desk.mirror is .Some(m) && s.drag is .None { s.refused = .Some((id.clone(), m.revision, reason.clone())) }
-        }
         // Whatever opens over the window takes the menu's place.
-        .OverlayChanged { now: .Some(_), .. } => { s.menu = .None; s.pointed = .None; s.end_drag(); s.stop_preview(mut out) }
+        .OverlayChanged { now: .Some(_), .. } => { s.menu = .None; s.end_drag() }
         .Live { event: .MediaJobEvent { project_dir, job_json, .. } } => {
             if !desk.is_open(project_dir) { return }
             let parsed = try zonda_ui.panels.providers.decode_media_job(job_json)
@@ -715,7 +673,8 @@ priv fn on_answer(
     mut out: zonda_ui.Out,
 ) {
     if tag == TAG_ADD {
-        if result is .Err(reason) { s.model.set_error(.Some(desk.say_about("media-add-failed", "reason", reason))) }
+        let id = std.mem.take(mut s.adding)
+        if result is .Err(reason) { s.refuse(id ?? "", reason, desk) }
         return
     }
 

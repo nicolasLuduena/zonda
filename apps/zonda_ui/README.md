@@ -89,7 +89,7 @@ Light or dark, the panes' widths and the volume are in `<config dir>/window.json
 |---|---|
 | `projects` | left, Project: the outputs (`resource-slot-deliverables-body`); `view_menu` over the window for New and for each output |
 | `layers` | left, Project, below the outputs (`resource-slot-layers-body`) |
-| `media` | left, Media (`resource-slot-media-body`); `view_menu` and `view_dragged` over the window; the tab counts missing files. `place.blood` builds the one transaction that pointing, pressing and dropping a file share |
+| `media` | left, Media (`resource-slot-media-body`); `view_menu` and `view_dragged` over the window; the tab counts missing files. `place.blood` builds the one transaction that pressing and dropping a file share; `dragged.blood` draws a dragged file over the canvas, where that will put it, without asking anybody |
 | `presets` | right, Edit, while nothing is picked |
 | `inspector` | right, Edit |
 | `chat` | right, Chat: `view`, `view_composer` at the foot, `view_banner` below the tabs; `waits_for_answer` marks the tab |

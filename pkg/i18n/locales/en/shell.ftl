@@ -1076,9 +1076,6 @@ media-cant-find-why = They were moved, renamed or deleted. Choose the folder the
 media-find-button = Find them…
 media-find-folder-title = Folder with the missing files
 media-find-one-title = Where is this file now?
-media-find-one = Press to show where it is now
-media-stays-at = stays at { $path }
-media-in-project = kept in the project
 media-picture-coming = Its picture is on its way
 media-tx-add = Add { $name }
 media-add-failed = This could not be added: { $reason }
@@ -1089,7 +1086,7 @@ media-cant-needs-reel = Goes in a reel
 media-cant-needs-text = Pick a text first
 media-cant-text-locked = The text is locked
 media-cant-font-bound = Brand sets the font
-media-cant-refused = Doesn't fit here
+media-cant-refused = Couldn't be added
 media-cant-find = { $count ->
     [one] 1 file can't be found
    *[other] { $count } files can't be found

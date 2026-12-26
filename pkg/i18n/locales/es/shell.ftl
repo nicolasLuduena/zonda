@@ -1076,9 +1076,6 @@ media-cant-find-why = Se movieron, se renombraron o se borraron. Elige la carpet
 media-find-button = Buscarlos…
 media-find-folder-title = Carpeta con los archivos que faltan
 media-find-one-title = ¿Dónde está ahora este archivo?
-media-find-one = Presiona para indicar dónde está
-media-stays-at = se queda en { $path }
-media-in-project = guardado en el proyecto
 media-picture-coming = Su imagen está en camino
 media-tx-add = Añadir { $name }
 media-add-failed = No se pudo añadir: { $reason }
@@ -1089,7 +1086,7 @@ media-cant-needs-reel = Va en un reel
 media-cant-needs-text = Elige un texto
 media-cant-text-locked = Texto bloqueado
 media-cant-font-bound = La marca la define
-media-cant-refused = No cabe aquí
+media-cant-refused = No se pudo añadir
 media-cant-find = { $count ->
     [one] No se encuentra 1 archivo
    *[other] No se encuentran { $count } archivos
