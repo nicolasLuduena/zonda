@@ -645,6 +645,65 @@ test "lookups that call each other use up the shaping budget" {
     }
 }
 
+test "features with long lists of lookups use up the shaping budget" {
+    provide { HarfBuzz, Memory, Pens, BundledFiles, std.Unsafe, std.sys.Host } {
+        // HarfBuzz reads the lists for each new language and script, and keeps what it found.
+        let six = ["ccmp", "locl", "rlig", "calt", "clig", "liga"]
+        let cases = [crowded_table(six, 1, 65535, 0), crowded_table(["ccmp"], 1, 65535, 10000)]
+        for table in cases {
+            let font = font_with_rules("GSUB", table.clone(), 1 << 18)?
+            let e = hostile_engine(font.view_of())?
+            defer e.close()
+            let layer = text_layer("!", plain_style(zonda.doc.font_family_name(font)?, 8.0, 400))
+            let each: u64 = 0
+            for language in ["en", "tr", "en", "tr"] {
+                e.start_frame()
+                layer.language = language.clone()
+                let _ = e.rasterize_text_layer(layer, 4096)?
+                let work = MAX_FRAME_WORK - e.work_left()
+                // Two languages, and each of them the second time, cost the same.
+                assert work > 5000000 && (each == 0 || work == each)
+                each = work
+            }
+            // Known or new, a language is refused when there isn't enough work left for it.
+            for language in ["en", "nl", "nl"] {
+                e.start_frame()
+                e.spend_again(MAX_FRAME_WORK - each / 2)?
+                layer.language = language.clone()
+                let refused = try e.rasterize_text_layer(layer, 4096)
+                assert refused is .Err(.TextLayoutExceededLimits { .. }) && e.work_left() == 0
+            }
+            // What was stopped half way is not kept.
+            e.start_frame()
+            let _ = e.rasterize_text_layer(layer, 4096)?
+            assert MAX_FRAME_WORK - e.work_left() == each
+        }
+    }
+}
+
+test "text in many languages does not take more memory each time" {
+    provide { HarfBuzz, Memory, Pens, BundledFiles, std.Unsafe, std.sys.Host } {
+        let font = font_with_rules("GSUB", crowded_table(["ccmp"], 16000, 16000, 0), 1 << 20)?
+        let e = hostile_engine(font.view_of())?
+        defer e.close()
+        let layer = text_layer("!", plain_style(zonda.doc.font_family_name(font)?, 8.0, 400))
+        let before: u64 = 0
+        for first in 0u32..12 {
+            for second in 0u32..26 {
+                e.start_frame()
+                let language: str = ""
+                language.push_scalar('a' + first)
+                language.push_scalar('a' + second)
+                layer.language = language.clone()
+                let _ = e.rasterize_text_layer(layer, 4096)?
+            }
+            if first == 0 { before = memory_used()? }
+        }
+        // Each language has 16,000 lookups of 16 bytes. Keeping them would take 70 MB more.
+        assert memory_used()? < before + (20 << 20)
+    }
+}
+
 test "characters that turn into too many glyphs are refused" {
     provide { HarfBuzz, Memory, Pens, BundledFiles, std.Unsafe, std.sys.Host } {
         let font = font_with_rules("GSUB", layout_table("ccmp", [growing_lookup(40000, 3)], 1), 0)?

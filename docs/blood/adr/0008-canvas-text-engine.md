@@ -41,8 +41,12 @@ letters are accepted, with new reference pictures.
     `hb_shape` with a limit: it counts steps through the font's and the text's data where that work
     happens, and once the limit is reached every function returns the normal way. Because steps in the
     data are counted and not instructions, the number is the same with every compiler. What HarfBuzz
-    remembers from one text to the next is forgotten or not counted, because a text would cost less the
+    remembers from one text to the next is forgotten or paid for again, because a text would cost less the
     second time.
+  - *Shape plans:* HarfBuzz reads the features of a font and sorts their lookups once for each script,
+    language, direction and variation, and keeps that plan. Making one is counted, a kept one costs the same
+    again, and one that was stopped half way is thrown away. A font keeps at most 256 plans that took
+    2 million steps together. Any others are made, and paid for, each time.
   - *The patch also fixes two crashes* of 13.0.0: an overflow when Syriac text is stretched, and
     conditions nested without limit in `GSUB`, `GPOS` or `GDEF`.
   - *Budgets:* 1,000 million units for the shaping of a layer and as many for its outlines, and 4,000
@@ -135,8 +139,9 @@ toolchain.
   exactly. Drop the hunks that the new version has itself, and look for new loops over the font's
   data. Then run `hostile_fonts_tests.blood`, and compare the shaping of real fonts in many
   scripts with and without the patch.
-- Checking a font's tables and preparing its lookups is not counted, and happens once for each engine. It
-  grows with the size of the file: about 0.2 s for a crafted one of 25 MB.
+- Checking a font's tables and preparing each lookup that is used is not counted, and happens once for each
+  engine. It grows with the size of the file: about 0.2 s for a crafted one of 25 MB. Shape plans are
+  counted, because there is one for each language.
 - HarfBuzz has limits of its own: a glyph of over 200,000 points or `CFF` operations draws nothing or only in
   part, where Rust draws it as long as the budget allows. An outline of more than 4,194,304 pieces is
   refused. No font made for reading comes near.

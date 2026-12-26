@@ -6,6 +6,12 @@ it when HarfBuzz is updated.
 the buffer holds nothing useful. `hb_spend` counts steps through the font's and the text's data, so the
 number is the same with every compiler. Once nothing is left, every function returns the normal way.
 
+A shape plan is counted too: reading the features and lookups of a language, and sorting them. HarfBuzz
+keeps the plans of a font, so a plan remembers what it took and costs that again each time it is used. A
+font keeps 256 plans at most, and none beyond 2M steps together; more are made each time. No plan is kept
+that was stopped half way. Tags and orders that a font can choose no longer make a map or a sort slow, and
+a sort only calls itself for the smaller part.
+
 The crashes: `apply_stch` counted the glyphs to add in 32 bits, and conditions nested without limit used
 up the stack while the font was being checked.
 
@@ -165,6 +171,30 @@ diff --git a/src/hb-aat-layout-morx-table.hh b/src/hb-aat-layout-morx-table.hh
 +      if (unlikely (!hb_spend (1 + 2 * c->buffer->len))) break;
        bool reverse;
  
+diff --git a/src/hb-algs.hh b/src/hb-algs.hh
+--- a/src/hb-algs.hh
++++ b/src/hb-algs.hh
+@@ -1356,4 +1356,5 @@ static inline void sort_r_simple(void *b
+                                  Ts... ds)
+ {
++again:
+   char *b = (char *)base, *end = b + nel*w;
+ 
+@@ -1464,6 +1465,12 @@ static inline void sort_r_simple(void *b
+     printf("\n");*/
+ 
+-    sort_r_simple(b, (pl-ple)/w, w, compar, ds...);
+-    sort_r_simple(end-(pre-pr), (pre-pr)/w, w, compar, ds...);
++    /* Calls itself for the smaller part only, which saves the stack. */
++    char *less = b, *more = end-(pre-pr);
++    size_t num_less = (pl-ple)/w, num_more = (pre-pr)/w;
++    bool less_first = num_less < num_more;
++    sort_r_simple(less_first ? less : more, less_first ? num_less : num_more, w, compar, ds...);
++    base = less_first ? more : less;
++    nel = less_first ? num_more : num_less;
++    goto again;
+   }
+ }
 diff --git a/src/hb-buffer.cc b/src/hb-buffer.cc
 --- a/src/hb-buffer.cc
 +++ b/src/hb-buffer.cc
@@ -243,6 +273,12 @@ diff --git a/src/hb-ot-layout-common.hh b/src/hb-ot-layout-common.hh
 +    TRACE_SANITIZE (this);
      switch (u.format.v) {
      case 1: hb_barrier (); return_trace (u.format1.sanitize (c));
+@@ -4495,4 +4504,5 @@ struct FeatureTableSubstitution
+   {
+     unsigned int count = substitutions.len;
++    if (unlikely (!hb_spend (count))) return nullptr;
+     for (unsigned int i = 0; i < count; i++)
+     {
 diff --git a/src/hb-ot-layout-gsubgpos.hh b/src/hb-ot-layout-gsubgpos.hh
 --- a/src/hb-ot-layout-gsubgpos.hh
 +++ b/src/hb-ot-layout-gsubgpos.hh
@@ -345,26 +381,93 @@ diff --git a/src/hb-ot-layout-gsubgpos.hh b/src/hb-ot-layout-gsubgpos.hh
 diff --git a/src/hb-ot-layout.cc b/src/hb-ot-layout.cc
 --- a/src/hb-ot-layout.cc
 +++ b/src/hb-ot-layout.cc
-@@ -1552,5 +1552,5 @@ hb_ot_layout_lookup_would_substitute (hb
+@@ -665,4 +665,5 @@ hb_ot_layout_table_find_feature (hb_face
+ 
+   unsigned int num_features = g.get_feature_count ();
++  if (unlikely (!hb_spend (num_features))) num_features = 0;
+   for (unsigned int i = 0; i < num_features; i++)
+   {
+@@ -1016,4 +1017,5 @@ hb_ot_layout_language_find_feature (hb_f
+ 
+   unsigned int num_features = l.get_feature_count ();
++  if (unlikely (!hb_spend (num_features))) num_features = 0;
+   for (unsigned int i = 0; i < num_features; i++) {
+     unsigned int f_index = l.get_feature_index (i);
+@@ -1321,5 +1323,5 @@ hb_ot_layout_collect_features_map (hb_fa
+ 
+   unsigned int count = l.get_feature_indexes (0, nullptr, nullptr);
+-  feature_map->alloc (count);
++  if (unlikely (!hb_spend (4 * (int64_t) count))) return;
+ 
+   /* Loop in reverse, such that earlier entries win. That emulates
+@@ -1336,5 +1338,7 @@ hb_ot_layout_collect_features_map (hb_fa
+       break;
+     hb_tag_t feature_tag = g.get_feature_tag (feature_index);
+-    feature_map->set (feature_tag, feature_index);
++    /* Only the tags that it has. Those of a font could all fall into one place of the map. */
++    if (feature_map->has (feature_tag))
++      feature_map->set (feature_tag, feature_index);
+   }
+ }
+@@ -1552,5 +1556,5 @@ hb_ot_layout_lookup_would_substitute (hb
  {
    auto &gsub = face->table.GSUB;
 -  if (unlikely (lookup_index >= gsub->lookup_count)) return false;
 +  if (unlikely (lookup_index >= gsub->lookup_count || !hb_spend (1))) return false;
    OT::hb_would_apply_context_t c (face, glyphs, glyphs_length, (bool) zero_context);
  
-@@ -1977,5 +1977,5 @@ apply_string (OT::hb_ot_apply_context_t
+@@ -1977,5 +1981,5 @@ apply_string (OT::hb_ot_apply_context_t
    hb_buffer_t *buffer = c->buffer;
  
 -  if (unlikely (!buffer->len || !c->lookup_mask))
 +  if (unlikely (!buffer->len || !c->lookup_mask || !hb_spend (buffer->len / 4)))
      return false;
  
-@@ -2028,4 +2028,5 @@ inline void hb_ot_map_t::apply (const Pr
+@@ -2028,4 +2032,5 @@ inline void hb_ot_map_t::apply (const Pr
      {
        auto &lookup = lookups[table_index][i];
 +      if (unlikely (!hb_spend (1))) continue;
  
        unsigned int lookup_index = lookup.index;
+diff --git a/src/hb-ot-map.cc b/src/hb-ot-map.cc
+--- a/src/hb-ot-map.cc
++++ b/src/hb-ot-map.cc
+@@ -152,4 +152,5 @@ hb_ot_map_builder_t::add_lookups (hb_ot_
+ 						      offset, &len,
+ 						      lookup_indices);
++    if (unlikely (!hb_spend (4 * len))) return;
+ 
+     for (unsigned int i = 0; i < len; i++)
+@@ -242,4 +243,7 @@ hb_ot_map_builder_t::compile (hb_ot_map_
+   hb_map_t feature_indices[2];
+   for (unsigned int table_index = 0; table_index < 2; table_index++)
++  {
++    for (auto &info : feature_infos)
++      feature_indices[table_index].set (info.tag, HB_OT_LAYOUT_NO_FEATURE_INDEX);
+     hb_ot_layout_collect_features_map (face,
+ 				       table_tags[table_index],
+@@ -247,4 +251,5 @@ hb_ot_map_builder_t::compile (hb_ot_map_
+ 				       language_index[table_index],
+ 				       &feature_indices[table_index]);
++  }
+ 
+   /* Allocate bits now */
+@@ -277,5 +282,5 @@ hb_ot_map_builder_t::compile (hb_ot_map_
+ 
+       hb_codepoint_t *index;
+-      if (feature_indices[table_index].has (info->tag, &index))
++      if (feature_indices[table_index].has (info->tag, &index) && *index != HB_OT_LAYOUT_NO_FEATURE_INDEX)
+       {
+         feature_index[table_index] = *index;
+diff --git a/src/hb-ot-map.hh b/src/hb-ot-map.hh
+--- a/src/hb-ot-map.hh
++++ b/src/hb-ot-map.hh
+@@ -83,4 +83,5 @@ struct hb_ot_map_t
+       const lookup_map_t *a = (const lookup_map_t *) pa;
+       const lookup_map_t *b = (const lookup_map_t *) pb;
++      if (unlikely (!hb_spend (1))) return 0; /* A font can choose an order that takes long to sort. */
+       return a->index < b->index ? -1 : a->index > b->index ? 1 : 0;
+     }
 diff --git a/src/hb-ot-shaper-arabic.cc b/src/hb-ot-shaper-arabic.cc
 --- a/src/hb-ot-shaper-arabic.cc
 +++ b/src/hb-ot-shaper-arabic.cc
@@ -437,19 +540,51 @@ diff --git a/src/hb-shape-plan.cc b/src/hb-shape-plan.cc
 +		   shaper_list) || hb_work_left < 0)
        return hb_shape_plan_get_empty ();
  
-@@ -552,8 +552,12 @@ retry:
+@@ -548,14 +548,34 @@ retry:
+       {
+ 	DEBUG_MSG_FUNC (SHAPE_PLAN, node->shape_plan, "fulfilled from cache");
++	/* Costs what making it took, so that a text costs the same each time. */
++	if (unlikely (!hb_spend (node->shape_plan->work))) return hb_shape_plan_get_empty ();
+ 	return hb_shape_plan_reference (node->shape_plan);
+       }
    }
  
-+  /* Not limited nor counted, because the next text finds the plan in the cache. */
 +  int64_t left = hb_work_left;
-+  hb_work_left = INT64_MAX;
    hb_shape_plan_t *shape_plan = hb_shape_plan_create2 (face, props,
  						       user_features, num_user_features,
  						       coords, num_coords,
  						       shaper_list);
-+  hb_work_left = left;
++  if (unlikely (hb_work_left < 0))
++  {
++    hb_shape_plan_destroy (shape_plan); /* It is not whole. */
++    return hb_shape_plan_get_empty ();
++  }
++
++  if (unlikely (dont_cache || !hb_object_is_valid (shape_plan)))
++    return shape_plan;
++  shape_plan->work = left - hb_work_left;
  
-   if (unlikely (dont_cache))
+-  if (unlikely (dont_cache))
++  /* A font keeps its first plans, up to a number and a size. More are made each time. */
++  unsigned plans = 0;
++  int64_t work = shape_plan->work;
++  for (hb_face_t::plan_node_t *node = cached_plan_nodes; node; node = node->next)
++  {
++    plans++;
++    work += node->shape_plan->work;
++  }
++  if (unlikely (plans >= 256 || work > (1 << 21)))
+     return shape_plan;
+ 
+diff --git a/src/hb-shape-plan.hh b/src/hb-shape-plan.hh
+--- a/src/hb-shape-plan.hh
++++ b/src/hb-shape-plan.hh
+@@ -69,4 +69,5 @@ struct hb_shape_plan_t
+   hb_face_t *face_unsafe; /* We don't carry a reference to face. */
+   hb_shape_plan_key_t key;
++  int64_t work; /* What it took to make. */
+ #ifndef HB_NO_OT_SHAPE
+   hb_ot_shape_plan_t ot;
 diff --git a/src/hb-shape.cc b/src/hb-shape.cc
 --- a/src/hb-shape.cc
 +++ b/src/hb-shape.cc
