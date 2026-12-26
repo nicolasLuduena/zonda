@@ -109,13 +109,13 @@ palette-results-count = { $count ->
 # Registered commands (first-use scope)
 cmd-category-project = Project
 cmd-category-edit = Edit
-cmd-category-locale = Locale
+cmd-category-locale = Language
 cmd-project-create-title = New Project
 cmd-project-switch-title = Switch project
 cmd-project-switch-item = Switch Project: { $title }
 cmd-edit-undo-title = Undo
 cmd-edit-redo-title = Redo
-cmd-locale-switch-title = Switch Locale: { $name } ({ $tag })
+cmd-locale-switch-title = Switch language: { $name } ({ $tag })
 cmd-arg-project-name = Project name
 cmd-arg-project-path = Project path
 palette-undo-failed = Could not undo: { $reason }
@@ -170,9 +170,9 @@ video-playhead-track-label = Timeline playhead progress
 timeline-track-overlay = Overlay
 timeline-action-split = Split
 timeline-action-split-tooltip = Split selected clip at exact playhead tick
-timeline-action-trim-in = Trim In
+timeline-action-trim-in = Trim the start
 timeline-action-trim-in-tooltip = Trim selected clip start in exact timeline ticks
-timeline-action-trim-out = Trim Out
+timeline-action-trim-out = Trim the end
 timeline-action-trim-out-tooltip = Trim selected clip end in exact timeline ticks
 timeline-action-move-left = Move ←
 timeline-action-move-left-tooltip = Nudge selected clip earlier on the track
@@ -194,11 +194,11 @@ deliverable-switch-tooltip = Switch to { $name }
 
 # Brand Kits & Platform Presets (U3d)
 cmd-category-brand-kit = Brand Kit
-cmd-category-platform-preset = Preset
+cmd-category-platform-preset = Size
 cmd-brand-kit-apply-title = Apply Brand Kit
 cmd-brand-kit-apply-item = Apply Brand Kit: { $name }
-cmd-platform-preset-apply-title = Apply Platform Preset
-cmd-platform-preset-apply-item = Apply Platform Preset: { $name }
+cmd-platform-preset-apply-title = Change the size
+cmd-platform-preset-apply-item = Change the size to { $name }
 cmd-arg-brand-kit-id = Brand Kit ID
 cmd-arg-brand-kit-name = Brand Kit name
 cmd-arg-preset-id = Platform Preset ID
@@ -262,7 +262,7 @@ copy-doc-empty-hint = No caption yet. Press New to write one, or ask your AI.
 
 # Viewport Safe-Zone Overlay Guides (U4e)
 cmd-category-view = View
-cmd-view-toggle-safe-zones-title = Toggle Safe-Zone Guides
+cmd-view-toggle-safe-zones-title = Show or hide safe zones
 viewport-safe-zones-toggle = Safe Zones
 viewport-safe-zones-toggle-tooltip = Show action-safe (90%) and title-safe (80%) guides
 viewport-safe-zones-toggle-aria = Toggle safe-zone overlay guides
@@ -546,7 +546,7 @@ media-err-path-traversal = Media path cannot contain parent traversal segments.
 
 # Left Sidebar Configurable Skills Panel & Reload Plugins/Skills (U3e)
 cmd-category-plugins = Plugins
-cmd-plugins-reload-title = Reload Plugins/Skills
+cmd-plugins-reload-title = Look for new plugins and skills
 skills-panel-heading = Skills
 skills-reload-btn = Reload
 skills-reloading-btn = Reloading…
@@ -810,7 +810,7 @@ cmd-shape-insert-ellipse-title = Insert Ellipse Shape
 cmd-shape-insert-line-title = Insert Line Shape
 
 providers-open-button = Providers & Keys
-providers-drawer-title = Providers & API Keys
+providers-drawer-title = AI services and their keys
 providers-drawer-close = Close
 providers-keys-heading = Stored user keys
 providers-keys-empty = No API keys saved yet. Keys stay in your user config folder and never enter project files.
@@ -868,8 +868,8 @@ image-gen-err-prompt-too-long = Prompt exceeds the maximum supported length.
 image-gen-err-negative-prompt-too-long = Negative prompt exceeds the maximum supported length.
 image-gen-err-invalid-request = Check your prompt, aspect ratio, and target selection before generating.
 image-gen-err-no-tool = Configure an image generator before generating an image.
-image-gen-palette-subtitle-ready = Generate a raster image with a configured Media Tool
-image-gen-palette-subtitle-setup = Configure a BYOK or local image generator in Providers & Keys
+image-gen-palette-subtitle-ready = Describe a picture and AI makes it
+image-gen-palette-subtitle-setup = Choose an AI in Providers & Keys
 
 # AI Voiceover & TTS (audio_synth)
 cmd-category-media = Media
@@ -924,7 +924,7 @@ inpaint-mask-fill = Replace it
 inpaint-mask-cancel = Cancel
 inpaint-mask-prompt-placeholder = What should be there instead?
 inpaint-mask-hint = Drag over what should go. Then remove it, or say what comes in its place.
-palette-cmd-inpaint-mask-overlay = Magic Erase / Generative Fill Mask Overlay
+palette-cmd-inpaint-mask-overlay = Erase or replace part of a picture
 inpaint-mask-err-no-selected-layer = Pick a picture that isn’t locked first.
 inpaint-mask-err-layer-not-found = That picture is not on this page any more.
 inpaint-mask-err-not-image-layer = This works on pictures only.
@@ -1215,7 +1215,7 @@ ai-name-opencode = OpenCode
 ai-account-claude = Your Claude account
 ai-account-chatgpt = Your ChatGPT account
 ai-account-gemini = Your Google account
-ai-account-opencode = Free models, no account needed
+ai-account-opencode = Free, no account needed
 ai-connect-claude = Connect your Claude account
 ai-connect-chatgpt = Connect your ChatGPT account
 ai-connect-gemini = Connect your Google account
