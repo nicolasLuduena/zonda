@@ -255,9 +255,7 @@ fn work_pictures(jobs: std.sync.Channel<PictureJob>, answers: std.sync.Channel<P
             }
         }
         open = take_jobs(jobs, mut queue, answers)
-        // The outputs first, then the file that came into sight last.
-        let outputs = queue.find_index(|j| j is .Outputs { .. })
-        let .Some(job) = queue.try_remove(outputs ?? queue.len() - 1) else { continue }
+        let .Some(job) = queue.try_remove(most_urgent(queue)) else { continue }
         match job {
             .Outputs { project_dir, project_json, there } => {
                 if made.project_dir != project_dir { made = MadeOutputs { project_dir: project_dir.clone() } }
@@ -281,6 +279,15 @@ fn work_pictures(jobs: std.sync.Channel<PictureJob>, answers: std.sync.Channel<P
     }
     w.leave_gpu()
     w.renderer.close_text_engine()
+}
+
+/// Which job of `queue` is next: the outputs first, then the file that came into sight last. Sounds wait for
+/// all others, as reading a long one takes seconds.
+fn most_urgent(queue: Vec<PictureJob>) -> u64 {
+    let last = queue.len() - 1
+    if queue.find_index(|j| j is .Outputs { .. }) is .Some(outputs) { return outputs }
+    for back in 0..queue.len() { if queue[last - back] is .File { wish, .. } && wish.media.kind != .Audio { return last - back } }
+    last
 }
 
 /// Takes in all jobs that wait. Of those for the outputs only the last one stays. False: there will be no more.
@@ -389,11 +396,13 @@ fn look_of_file(mut w: Previewer, project_dir: str, wish: FileWish, jobs: std.sy
 priv enum NotDecoded { Broken, TooLarge }
 
 priv fn decoded(project_dir: str, media: zonda.doc.SmartMedia) -> Result<zonda.picture.RgbaImageBuffer, NotDecoded> needs { std.sys.Fs } {
-    let read = try {
+    let bytes = try {
         let path = zonda.doc.resolve_smart_media_path(project_dir, media)?
         zonda.doc.read_bounded_file(path, zonda.doc.ParseLimits { max_bytes: zonda.picture.MAX_COPY_IMPORT_BYTES, max_depth: 1 })?
+    } catch {
+        zonda.doc.DocError.FileTooLarge { .. } => return .Err(.TooLarge)
+        _ => return .Err(.Broken)
     }
-    let bytes = match move read { .Ok(all) => move all, .Err(.FileTooLarge { .. }) => return .Err(.TooLarge), .Err(_) => return .Err(.Broken) }
     let picture = try zonda.picture.decode_image_bytes(bytes)
     if picture is .Err(.InvalidDimensions { .. } | .Doc(_)) { return .Err(.TooLarge) }
     if move picture is .Ok(one) { .Ok(move one) } else { .Err(.Broken) }
