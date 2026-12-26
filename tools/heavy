@@ -12,6 +12,10 @@
 set -euo pipefail
 [ $# -gt 0 ] || { echo "usage: heavy COMMAND [ARG...]" >&2; exit 2; }
 
+if [ "${ZONDA_HEAVY_HELD:-}" = "1" ]; then
+    exec "$@"
+fi
+
 UID_NUM=$(id -u)
 if [ -n "${ZONDA_HEAVY_LOCK_DIR:-}" ]; then
     mkdir -p "$ZONDA_HEAVY_LOCK_DIR"
@@ -23,10 +27,6 @@ else
     else
         LOCK="/tmp/zonda-heavy-$UID_NUM.lock"
     fi
-fi
-
-if [ "${ZONDA_HEAVY_HELD:-}" = "1" ]; then
-    exec "$@"
 fi
 
 parse_slots() {
@@ -121,31 +121,65 @@ BLOOD_SLOTS=$(parse_slots ZONDA_HEAVY_BLOOD_SLOTS "${ZONDA_HEAVY_BLOOD_SLOTS:-2}
 CHECK_SLOTS=$(parse_slots ZONDA_HEAVY_CHECK_SLOTS "${ZONDA_HEAVY_CHECK_SLOTS:-2}")
 
 LOCK_BASE="${LOCK%.lock}"
-cmd_str="$*"
 export ZONDA_HEAVY_HELD=1
 
-case "$cmd_str" in
-    *"blood check"* | *"blood lint"*)
+# Sets KIND to check, build, test, ui or other. Goes by the subcommand after the `blood` program, which
+# may follow others such as `env` or `timeout`; the text of the command counts only for the script of
+# a shell, because arguments like `-k "blood check"` can hold anything.
+classify() {
+    local text=" $* " arg
+    KIND=other
+    while [ $# -gt 0 ]; do
+        arg=${1##*/}
+        shift
+        case $arg in
+            ci-test) return ;;
+            bash | sh | dash | zsh)
+                case $text in
+                    *"blood check"* | *"blood lint"*) KIND=check ;;
+                    *"blood test"*)
+                        KIND=test
+                        case $text in *"pkg/ui"* | *" ui "*) KIND=ui ;; esac
+                        ;;
+                    *"blood build"*) KIND=build ;;
+                esac
+                return
+                ;;
+            blood) break ;;
+        esac
+    done
+    case ${1:-} in
+        check | lint) KIND=check ;;
+        build) KIND=build ;;
+        test)
+            KIND=test
+            shift
+            while [ $# -gt 0 ]; do
+                case $1 in
+                    -k) shift ;; # its value is a filter
+                    ui | ui/* | ui.* | pkg/ui | pkg/ui/* | */pkg/ui | */pkg/ui/*) KIND=ui ;;
+                esac
+                [ $# -eq 0 ] || shift
+            done
+            ;;
+    esac
+}
+classify "$@"
+
+case $KIND in
+    check)
         set_default_blood_jobs $(( CHECK_SLOTS * 2 ))
         acquire_slot "${LOCK_BASE}-check" "$CHECK_SLOTS" "$@"
         ;;
-    *"blood test"*)
-        case "$cmd_str" in
-            *"pkg/ui"* | *" ui"*)
-                set_default_blood_jobs 2
-                exec flock -o "${LOCK_BASE}-ui.lock" "$@"
-                ;;
-            *)
-                set_default_blood_jobs "$BLOOD_SLOTS"
-                acquire_slot "${LOCK_BASE}-blood" "$BLOOD_SLOTS" "$@"
-                ;;
-        esac
+    ui)
+        set_default_blood_jobs 2
+        exec flock -o "${LOCK_BASE}-ui.lock" "$@"
         ;;
-    *"blood build"*)
+    build | test)
         set_default_blood_jobs "$BLOOD_SLOTS"
         acquire_slot "${LOCK_BASE}-blood" "$BLOOD_SLOTS" "$@"
         ;;
-    *)
+    other)
         exec flock -o "${LOCK_BASE}-cargo.lock" "$@"
         ;;
 esac
