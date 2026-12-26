@@ -9,6 +9,9 @@ The frame (top bar with the command bar, three panes, shortcuts, language, the c
 | `slots.blood` | All panels wired in |
 | `desk.blood` | What panels share: `Desk`, `Ask`, `Event`, `Out` |
 | `choice.blood` | A choice that shows on pointing and is kept on pressing; the slider |
+| `preview.blood` | When a preview begins and ends, and the thread that draws its picture |
+| `facts.blood` | What is worked out from the whole project, once each time it changes; which rows of a long list to build |
+| `times.blood` | When something happened, in words and in the person's own time |
 | `bridge.blood` | The thread that talks to `zondad` |
 | `widgets.blood` | Small pieces that `apps/kit` lacks |
 | `launch.blood`, `main.blood` | Command line, window, headless run |
@@ -36,10 +39,12 @@ name ▾  Undo  Redo   [ command bar                ]   Versions  Export     60 
 
 `choice.blood` holds the rule for every control that offers a choice. A `Choice` is a transaction with the words for it, and there is one function that builds it, for pointing and for pressing: `inspector.make`, `brand.make`, `presets.size_choice`, and `palette/points.blood` for the bar.
 
-- Pointing, or reaching it with Tab, sends `choice.point()` (`Ask.Preview`). Leaving sends `.EndPreview`. Pressing sends `choice.keep()`. `while_pointed(mut v, on, off)` binds the first two to the last widget.
+- `while_pointed(mut v, desk, on, off)` right after a control sends `on` when the pointer or Tab comes to it, and once more when it would do something else by now, not for each pixel. The panel answers with `out.point(choice)`, `off` with `.EndPreview`, and a press with `out.keep(choice)`. Without a pointer, as in a hex field or a slider, use `out.show(choice)`.
+- **A panel ends no preview because it goes away.** `Shell.keep_preview` does: a preview belongs to the drawer, tab, pane, selection and control it came from, and ends with any of them. Escape ends one that shows before it does anything else.
 - Build a choice from `desk.mirror`. Only what draws the picture reads `desk.shown()`.
 - `zonda_ui.slider` shows each step of a pull and keeps the last as one change. Escape gives it up.
-- `choices_tests.blood` points at each kind of choice and presses it, on a real daemon: the result must equal the preview, and one undo takes it back. Add a new kind of choice to its lists.
+- `choices_tests.blood` points at each kind of choice and presses it, on a real daemon: the result must equal the preview, and one undo takes it back. Add a new kind of choice to its lists. `places_tests.blood` holds how previews, writing and Versions end.
+- The preview's thread gets its GPU device as soon as choices are on the screen (`Shell.offers_choices`), so that the first one is as quick as the others. It also reads no logo: `panels/brand/logo.blood` has a thread for that.
 
 ## The command bar
 
@@ -66,6 +71,7 @@ pub fn hear(mut s: State, event: zonda_ui.Event, desk: zonda_ui.Desk, mut out: z
 - **State** holds only what no one else needs. The project (`desk.mirror`), the selection (`desk.layout.selection`), language, theme and connection are in the `Desk`, which panels can read but not change.
 - **`view`** draws. Texts come from `desk.say("key")`. Name each widget with `probe.name` (ADR 0006): tests and scripts find it by that name, so keep it when the look changes.
 - **`on`** gets the panel's own messages. To change anything outside the panel, it asks: `out.ask(.SelectLayer(..))`, `out.ask(.Edit { tag, transaction })`, `out.call_project(desk, tag, route, body)`.
+- **Every frame builds the view anew**, so a view never goes through the whole project, reads a file or measures a long text. Put what comes from the whole project into `ProjectFacts` (`desk.facts`), and build only the `rows_on_screen` of a list that can get long, with `Shell.note_lists` telling the panel what shows.
 - **`hear`** gets the answers under the same `tag` (`.Answer`, `.Refused`, `.Picked`), and what concerns everyone (`.ProjectChanged`, `.Synced`, `.Live`, …). Drop what belongs to the old project on `.ProjectChanged`, and what you wait for on `.Disconnected`.
 
 Good to know:
@@ -77,7 +83,9 @@ Good to know:
 - Drawers use `kit.drawer`. Its close message must `out.ask(.Close)`.
 - `ui` gives the wheel only to the topmost `on_input` under the pointer. A row in a list that listens to the wheel has to send it on itself.
 - After a text field of your own, call `keep_undo_keys`, or Ctrl+Z also undoes the project. `quiet_field` does it for you.
-- Also call `tell_typing` after every text field outside of the drawers and the palette: a plain Space plays a reel, `/` opens the command bar, and a plain B is a shortcut while the canvas compares a chat turn. `quiet_field` does this too. A field that goes away while it has the keyboard says nothing, so its panel must then ask `.Typing(false)` itself.
+- Also call `tell_typing` after every text field outside of the drawers and the palette: a plain Space plays a reel, `/` opens the command bar, and a plain B is a shortcut while the canvas compares a chat turn. `quiet_field` does this too. When the field goes away or loses the keyboard in any other way, `Shell.note_scene` sees that, and `desk.typing` ends by itself.
+- **Nobody's words are lost.** For a box with a few lines use `copy_docs.Writing`: it keeps the words when they can't be saved, and shows the other text to take when the project got one meanwhile. A panel with such a box has `finish_writing`, and `Shell.finish_writing` calls it before anything takes the box away: another tab, pane, pick or project, or closing the window.
+- Say when something happened with `when_words` or `date_words`, never with a revision number or in UTC.
 - Whatever changes the project ends that comparison by itself. For a change that isn't sent yet, such as typing in a copy doc, ask `.UncoverCanvas(.Compare)`. The player tells it the time with `.PlayheadAt`.
 - There is one playhead, the player's, and `desk.playhead` is a copy of it. To move it, ask `.Seek`. While a reel plays, the window is not built anew: the player's `follow` changes the clock, the frame number and the playhead's lines in the frame that was built last. What else has to move with the playhead belongs there.
 - `v.on_click` and `v.describe` apply to the last widget declared, so call them first thing inside a container. `v.on_input` is different: it applies to the last box that was closed, and first thing inside a container it does nothing. Don't put it on what scrolls, for it makes the window draw anew at every turn of the wheel; `v.on_drag` with `.Start` tells of a press without that.
