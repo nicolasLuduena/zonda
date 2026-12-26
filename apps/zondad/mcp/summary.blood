@@ -83,6 +83,7 @@ fn write_op_ids(op: zonda.proto.DiffOp, mut w: std.json.Writer) {
             w.begin_array()
             for id in first_of(zonda.doc.sorted_keys(updates), MAX_OPS_IN_SUMMARY) { w.str(id) }
             w.end_array()
+            write_omitted("transcript_ids", updates.len(), mut w)
         }
         .TranscriptCutApplied { composition_id, transcript_id, .. } => write_ids(mut w, composition_id, "transcript_id", transcript_id),
         .TrackAdded { composition_id, track, .. } => write_ids(mut w, composition_id, "track_id", track.id),
@@ -138,6 +139,11 @@ fn first_of(all: Vec<str>, most: u64) -> Vec<str> {
     out
 }
 
+/// Writes how many of the `count` entries of list `name` are not in it, when it is too long for all.
+fn write_omitted(name: str, count: u64, mut w: std.json.Writer) {
+    if count > MAX_OPS_IN_SUMMARY { w.field_u64("${name}_omitted", count - MAX_OPS_IN_SUMMARY) }
+}
+
 /// The shader effects of an ext value. Those that can't be read count as none.
 fn shader_effects_in(raw: Option<str>) -> zonda.doc.AppliedShaderEffectsExt {
     let .Some(text) = raw else { return zonda.doc.AppliedShaderEffectsExt.default() }
@@ -147,6 +153,20 @@ fn shader_effects_in(raw: Option<str>) -> zonda.doc.AppliedShaderEffectsExt {
 
 /// Where a filter or transition is, as the names and values that tell it, and what it is set to.
 struct PlacedBinding { place: Vec<(str, str)>, settings: str }
+
+/// Its place as one text, which no other place has.
+fn PlacedBinding.key(b: PlacedBinding) -> str {
+    let parts: Vec<str> = []
+    for (field, value) in b.place { parts.push("${field}:${quoted(value)}") }
+    std.text.join(parts, ",")
+}
+
+/// What each of `all` is set to, by its place.
+fn settings_by_place(all: Vec<PlacedBinding>) -> Map<str, str> {
+    let out: Map<str, str> = Map.new()
+    for b in all { out.insert(b.key(), b.settings.clone()) }
+    out
+}
 
 fn placed_bindings(ext: zonda.doc.AppliedShaderEffectsExt) -> Vec<PlacedBinding> {
     let out: Vec<PlacedBinding> = []
@@ -203,10 +223,12 @@ fn params_text(params: Map<str, zonda.doc.ShaderParamValue>) -> str {
 fn write_changed_bindings(old: zonda.doc.AppliedShaderEffectsExt, new: zonda.doc.AppliedShaderEffectsExt, mut w: std.json.Writer) {
     let before = placed_bindings(old)
     let after = placed_bindings(new)
+    let settings_before = settings_by_place(before)
+    let settings_after = settings_by_place(after)
     let set: Vec<Vec<(str, str)>> = []
-    for b in after { if !before.any(|o| -> bool { o.place == b.place && o.settings == b.settings }) { set.push(b.place.clone()) } }
+    for b in after { if settings_before.get_cloned(b.key()) != .Some(b.settings.clone()) { set.push(b.place.clone()) } }
     let gone: Vec<Vec<(str, str)>> = []
-    for b in before { if !after.any(|o| -> bool { o.place == b.place }) { gone.push(b.place.clone()) } }
+    for b in before { if !settings_after.contains(b.key()) { gone.push(b.place.clone()) } }
     write_places("bindings", set, mut w)
     write_places("removed_bindings", gone, mut w)
 }
@@ -225,6 +247,7 @@ fn write_places(name: str, places: Vec<Vec<(str, str)>>, mut w: std.json.Writer)
         w.end_object()
     }
     w.end_array()
+    write_omitted(name, places.len(), mut w)
 }
 
 // ---- Projects ----
@@ -251,13 +274,17 @@ const MAX_LISTED: u64 = 50
 
 /// The fields of an answer that show `project`.
 fn project_fields(project: zonda.doc.Project, view: ProjectView) -> str fails { EditError } {
-    let text = project_text(project)?
-    let .Sections { names } = view else { return "\"project\":${text}" }
-    let r = zonda.doc.JsonReader.new(text)
-    let parts = try { r.read_raw_map()? } catch { e => fail EditError.Doc(e) }
-    let shown: Vec<str> = []
-    for name in ["schema_version", "title", "created_at", "updated_at"] { shown.push("\"${name}\":${parts.get_cloned(name) ?? "null"}") }
-    for (name, empty) in PROJECT_SECTIONS { if names.contains(name) { shown.push("\"${name}\":${parts.get_cloned(name) ?? empty.clone()}") } }
+    let .Sections { names } = view else { return "\"project\":${project_text(project)?}" }
+    let shown: Vec<str> = [
+        "\"schema_version\":${project.schema_version}", "\"title\":${quoted(project.title)}",
+        "\"created_at\":${quoted(project.created_at)}", "\"updated_at\":${quoted(project.updated_at)}",
+    ]
+    // The document is only written out when a part of it is asked for.
+    if names.any(|name| -> bool { name != SUMMARY_SECTION }) {
+        let r = zonda.doc.JsonReader.new(project_text(project)?)
+        let parts = try { r.read_raw_map()? } catch { e => fail EditError.Doc(e) }
+        for (name, empty) in PROJECT_SECTIONS { if names.contains(name) { shown.push("\"${name}\":${parts.get_cloned(name) ?? empty.clone()}") } }
+    }
     let summary = if names.contains(SUMMARY_SECTION) { ",\"summary\":${project_summary(project)}" } else { "" }
     "\"sections\":${std.json.encode(names)},\"project\":{${std.text.join(shown, ",")}}${summary}"
 }

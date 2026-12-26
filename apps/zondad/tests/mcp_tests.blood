@@ -1186,6 +1186,74 @@ test "only the filters and transitions that changed are named" {
     assert summary.contains("\"removed_bindings\":[${at}:\"f2\",\"shader_id\":\"s\"}]")
 }
 
+test "a transition and a caption style are answered with a summary, and with the diff when it is asked for" {
+    provide {
+        Machine, std.tasks.PoolTasks, media_import.MediaImportFfi,
+        render.Wgpu, render.Memory, render.WgpuCallbacks,
+        text.HarfBuzz, text.Memory, text.Pens, text.BundledFiles,
+        frames.FramesFfi, std.Unsafe
+    } {
+        let td = std.test.TempDir.with_prefix("zondad_mcp_styles_")?
+        defer std.test.TempDir.close_quiet(move td)
+        let folder = timed_project(td.path(), "styles")?
+        let d = desk_for(folder)?
+        let config = std.path.join(td.path(), "config")
+        std.sys.Fs.make_dir_all(config)?
+        let lock = std.sync.Shared.new_mutex<u8>(0u8)
+        defer { std.sync.Shared.release_mutex<u8>(move lock) }
+        let facts = Facts { pid: 1, stopping: false, config_dir: config }
+        let agent = Caller.Agent { project: folder.clone(), room: 0 }
+        // A second video over the first, and a track for captions.
+        let track = "{\"type\":\"add_track\",\"composition_id\":\"c\",\"track\":{\"id\":\"ID\",\"name\":\"N\",\"kind\":\"KIND\",\"visible\":true,\"clips\":[]}}"
+        let clip = "{\"type\":\"add_clip\",\"composition_id\":\"c\",\"track_id\":\"u\",\"clip\":{\"id\":\"over\",\"name\":\"O\",\"media_id\":\"m\",\"timeline_in\":0,\"duration\":1411200000,\"source_in\":0,\"playback_rate\":{\"num\":1,\"den\":1},\"opacity\":1.0,\"transform\":{\"x\":0.0,\"y\":0.0,\"scale_x\":1.0,\"scale_y\":1.0,\"rotation_deg\":0.0}}}"
+        let (made, _) = d.called("dispatch_transaction", "{\"transaction\":{\"label\":\"Tracks\",\"commands\":[${track.replace("ID", "u").replace("KIND", "video")},${clip},${track.replace("ID", "captions").replace("KIND", "caption")}]}}")?
+        assert made.contains("\"op_count\":3")
+
+        let blend = "\"shader_id\":\"crossfade\",\"composition_id\":\"c\",\"from_track_id\":\"t\",\"from_clip_id\":\"clip-a\",\"to_track_id\":\"u\",\"to_clip_id\":\"over\",\"transition_id\":\"x\""
+        let (blended, _) = d.called_with("apply_clip_transition", "{${blend}}", agent, facts, lock)?
+        assert blended.contains("\"bindings\":[{\"composition_id\":\"c\",\"from_clip_id\":\"clip-a\",\"from_track_id\":\"t\",\"shader_id\":\"crossfade\",\"to_clip_id\":\"over\",\"to_track_id\":\"u\",\"transition_id\":\"x\"}]")
+        assert blended.starts_with("{\"base_revision\":1,") && blended.len() < 2_000 && !blended.contains("EffectUniforms")
+        let _ = d.called("undo", "{}")?
+        let (whole_blend, _) = d.called_with("apply_clip_transition", "{${blend},\"include_diff\":true}", agent, facts, lock)?
+        assert whole_blend.contains("\"diff\":{") && whole_blend.contains("EffectUniforms")
+
+        let style = "\"composition_id\":\"c\",\"track_id\":\"captions\",\"preset_id\":\"karaoke\""
+        let (styled, _) = d.called_with("apply_caption_style", "{${style}}", agent, facts, lock)?
+        assert styled.contains("\"ops_summary\":[{\"namespace\":\"${zonda.doc.CAPTION_STYLE_EXT_NAMESPACE}\",\"op\":\"project_ext_updated\"}]")
+        assert styled.starts_with("{\"base_revision\":4,") && styled.len() < 2_000 && !styled.contains("font_family")
+        let _ = d.called("undo", "{}")?
+        let (whole_style, _) = d.called_with("apply_caption_style", "{${style},\"include_diff\":true}", agent, facts, lock)?
+        assert whole_style.contains("\"diff\":{") && whole_style.contains("font_family")
+
+        for (tool, args) in [("apply_clip_transition", blend), ("apply_caption_style", style)] {
+            let (wrong, no_change) = d.called_with(tool, "{${args},\"include_diff\":1}", agent, facts, lock)?
+            assert wrong.starts_with("refused: ") && wrong.contains("argument `include_diff` must be a boolean") && no_change is .None
+        }
+    }
+}
+
+test "the lists inside a change say how many they leave out" {
+    let filters: Vec<str> = []
+    let updates: Map<str, zonda.proto.TranscriptDocDelta> = Map.new()
+    for i in 0u64..25 {
+        filters.push("{\"id\":\"f${i}\",\"shader_id\":\"s\"}")
+        updates.insert("tr-${i}", zonda.proto.TranscriptDocDelta.Replaced { old_transcript_doc: .None, new_transcript_doc: .None })
+    }
+    let ext = "{\"schema_version\":1,\"shaders\":{},\"clip_filters\":{\"c\":{\"t\":{\"a\":[${std.text.join(filters, ",")}]}}}}"
+    let name = zonda.doc.SHADER_EFFECTS_EXT_NAMESPACE.clone()
+    let diff = zonda.proto.DocumentDiff {
+        base_revision: 0, revision: 1, kind: .Commit, label: "L",
+        ops: [
+            zonda.proto.DiffOp.ProjectExtUpdated { r#namespace: name.clone(), old_value: .None, new_value: .Some(ext.clone()) },
+            zonda.proto.DiffOp.ProjectExtUpdated { r#namespace: name, old_value: .Some(ext), new_value: .None },
+            zonda.proto.DiffOp.TranscriptDocsUpdated { updates },
+        ],
+    }
+    let summary = diff_summary(diff)
+    for list in ["bindings", "removed_bindings", "transcript_ids"] { assert summary.contains("],\"${list}_omitted\":5}") }
+    assert summary.split("\"binding_id\":").len() == 41 && summary.split("\"tr-").len() == 21
+}
+
 test "a project is shown in short, in parts, or whole" {
     provide {
         Machine, std.tasks.PoolTasks, media_import.MediaImportFfi,
@@ -1214,6 +1282,14 @@ test "a project is shown in short, in parts, or whole" {
         assert parts.contains("\"deliverables\":{},\"media\":{\"m\":{") && parts.contains("\"variable_bindings\":[]") && parts.contains("\"sha256\":")
         assert !parts.contains("\"compositions\"") && !parts.contains("\"summary\"") && !parts.contains("\"variables\"")
 
+        // Each part is given once, and named once, however often it is asked for.
+        let (twice, _) = d.called("inspect_project", "{\"sections\":[${"\"media\",\"deliverables\",".repeat(5_000)}\"variable_bindings\"]}")?
+        assert twice == parts && twice.contains("\"sections\":[\"media\",\"deliverables\",\"variable_bindings\"]")
+
+        let poster = "{\"type\":\"create_composition\",\"composition\":{\"id\":\"s\",\"name\":\"S\",\"body\":{\"kind\":\"static\",\"pages\":[{\"id\":\"p\",\"name\":\"P\",\"width\":320,\"height\":180,\"background\":{\"r\":0.0,\"g\":0.0,\"b\":0.0,\"a\":1.0},\"layers\":[]}]}}}"
+        let _ = d.called("dispatch_transaction", "{\"transaction\":{\"label\":\"Poster\",\"commands\":[${poster}]}}")?
+        assert d.called("inspect_project", "{}")?.0.contains("{\"id\":\"s\",\"kind\":\"static\",\"layer_count\":0,\"name\":\"S\",\"page_count\":1}")
+
         let (whole, _) = d.called("inspect_project", "{\"full\":true}")?
         assert whole.contains("\"tracks\":[") && whole.contains("\"v-150\"") && !whole.contains("\"summary\"") && !whole.contains("\"sections\"")
         // Every part of a document can be asked for, and all the names are in the tool's description.
@@ -1228,7 +1304,8 @@ test "a project is shown in short, in parts, or whole" {
         let own = "\"project_dir\":${quoted(folder)}"
         assert rpc(call_text("inspect_project", "{${own},\"sections\":[\"media\",\"layers\"]}"), .Owner) == refusal("unknown section `layers` in argument `sections`; ${known}")
         assert rpc(call_text("inspect_project", "{${own},\"sections\":[]}"), .Owner) == refusal("argument `sections` must name at least one section; ${known}")
-        assert rpc(call_text("inspect_project", "{${own},\"sections\":\"media\"}"), .Owner) == refusal("argument `sections` must be an array of strings")
+        for wrong in ["\"media\"", "[\"media\",1]"] { assert rpc(call_text("inspect_project", "{${own},\"sections\":${wrong}}"), .Owner) == refusal("argument `sections` must be an array of strings") }
+        for flag in ["compact", "full"] { assert rpc(call_text("inspect_project", "{${own},\"${flag}\":\"yes\"}"), .Owner) == refusal("argument `${flag}` must be a boolean") }
         for both in ["\"compact\":true,\"full\":true", "\"sections\":[\"ext\"],\"full\":true", "\"sections\":[\"ext\"],\"compact\":true"] {
             assert rpc(call_text("inspect_project", "{${own},${both}}"), .Owner) == refusal("specify only one of `sections`, `compact` and `full`")
         }
