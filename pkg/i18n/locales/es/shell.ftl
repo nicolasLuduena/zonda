@@ -170,9 +170,9 @@ video-playhead-track-label = Progreso del cabezal en la línea de tiempo
 timeline-track-overlay = Superposición
 timeline-action-split = Dividir
 timeline-action-split-tooltip = Dividir el clip seleccionado en el instante exacto del cabezal
-timeline-action-trim-in = Recortar ini.
+timeline-action-trim-in = Recortar el inicio
 timeline-action-trim-in-tooltip = Recortar el inicio del clip en ticks exactos
-timeline-action-trim-out = Recortar fin
+timeline-action-trim-out = Recortar el final
 timeline-action-trim-out-tooltip = Recortar el final del clip en ticks exactos
 timeline-action-move-left = Mover ←
 timeline-action-move-left-tooltip = Desplazar el clip seleccionado hacia la izquierda
@@ -194,11 +194,11 @@ deliverable-switch-tooltip = Cambiar a { $name }
 
 # Kits de marca y preajustes de plataforma (U3d)
 cmd-category-brand-kit = Kit de marca
-cmd-category-platform-preset = Preajuste
+cmd-category-platform-preset = Tamaño
 cmd-brand-kit-apply-title = Aplicar kit de marca
 cmd-brand-kit-apply-item = Aplicar kit de marca: { $name }
-cmd-platform-preset-apply-title = Aplicar preajuste de plataforma
-cmd-platform-preset-apply-item = Aplicar preajuste: { $name }
+cmd-platform-preset-apply-title = Cambiar el tamaño
+cmd-platform-preset-apply-item = Cambiar el tamaño a { $name }
 cmd-arg-brand-kit-id = ID de kit de marca
 cmd-arg-brand-kit-name = Nombre del kit de marca
 cmd-arg-preset-id = ID de preajuste
@@ -262,7 +262,7 @@ copy-doc-empty-hint = Aún no hay texto. Pulsa Nuevo para escribir uno, o pídes
 
 # Guías de zonas seguras en el visor (U4e)
 cmd-category-view = Vista
-cmd-view-toggle-safe-zones-title = Alternar guías de zonas seguras
+cmd-view-toggle-safe-zones-title = Mostrar u ocultar zonas seguras
 viewport-safe-zones-toggle = Zonas seguras
 viewport-safe-zones-toggle-tooltip = Mostrar guías de zona segura de acción (90%) y de título (80%)
 viewport-safe-zones-toggle-aria = Alternar guías de zonas seguras
@@ -335,11 +335,11 @@ deliverables-err-protocol = No se pudo construir una transacción de protocolo v
 chat-agent-mock = Agente simulado
 chat-agent-label = Agente
 chat-skills-label = Habilidades
-chat-threads-heading = HILOS
-chat-new-thread = + Nuevo hilo
-chat-new-thread-tooltip = Iniciar un hilo nuevo
-chat-thread-untitled = Hilo sin título
-chat-empty-thread = Describe lo que quieres crear o cambiar.
+chat-threads-heading = Conversaciones anteriores
+chat-new-thread = Nueva
+chat-new-thread-tooltip = Empezar una conversación nueva
+chat-thread-untitled = Conversación nueva
+chat-empty-thread = Di qué quieres cambiar. Puedes deshacer todo lo que haga la IA.
 chat-turn-you-label = Tú
 chat-turn-assistant-label = Asistente
 chat-turn-status-running = Trabajando…
@@ -366,27 +366,27 @@ chat-preview-loading = Cargando vista previa…
 chat-preview-unavailable = Vista previa no disponible
 chat-preview-dimensions = { $width } × { $height }
 chat-send = Enviar
-chat-send-tooltip = Enviar al agente
+chat-send-tooltip = Enviar (Intro)
 chat-cancel = Cancelar
-chat-cancel-tooltip = Detener al agente
+chat-cancel-tooltip = Detener a la IA
 chat-action-failed = Error en el chat: { $reason }
-chat-turn-interrupted = Zonda se detuvo antes de que terminara este turno.
+chat-turn-interrupted = Zonda se cerró antes de que tu IA terminara esto.
 chat-unreadable-notice = { $count ->
-    [one] No se pudo cargar 1 hilo: { $names }. Su archivo no se modificó.
-   *[other] No se pudieron cargar { $count } hilos: { $names }. Sus archivos no se modificaron.
+    [one] No se pudo cargar 1 conversación: { $names }. Su archivo no se modificó.
+   *[other] No se pudieron cargar { $count } conversaciones: { $names }. Sus archivos no se modificaron.
 }
 chat-permission-question = ¿Permitir que { $agent } haga esto?
 chat-permission-unnamed-action = Usar una herramienta que no describió.
-chat-permission-allow-once = Permitir
-chat-permission-allow-once-tooltip = Deja que el agente lo haga esta vez
+chat-permission-allow-once = Permitir una vez
+chat-permission-allow-once-tooltip = Deja que la IA lo haga esta vez
 chat-permission-allow-always = Permitir siempre
-chat-permission-allow-always-tooltip = Deja que el agente haga esto y cosas similares sin volver a preguntar
+chat-permission-allow-always-tooltip = Deja que la IA haga esto y cosas similares sin volver a preguntar
 chat-permission-reject-once = Denegar
-chat-permission-reject-once-tooltip = No deja que el agente lo haga
+chat-permission-reject-once-tooltip = No deja que la IA lo haga
 chat-permission-reject-always = Denegar siempre
-chat-permission-reject-always-tooltip = No deja que el agente lo haga ni que vuelva a pedirlo
-chat-permission-other-thread = Un agente espera tu aprobación en otro hilo.
-chat-permission-review-button = Revisar solicitud
+chat-permission-reject-always-tooltip = No deja que la IA lo haga ni que vuelva a pedirlo
+chat-permission-other-thread = { $agent } espera tu respuesta en “{ $name }”.
+chat-permission-review-button = Mostrar
 
 # Árbol jerárquico de capas en la barra lateral izquierda (U3b)
 layers-kind-image = Imagen
@@ -549,21 +549,21 @@ media-err-not-absolute = La ruta del medio debe ser una ruta local absoluta.
 media-err-path-traversal = La ruta del medio no puede contener segmentos relativos de subida.
 
 # Panel de habilidades configurables en la barra lateral y recarga de complementos (U3e)
-cmd-category-plugins = Módulos
-cmd-plugins-reload-title = Recargar complementos y habilidades
+cmd-category-plugins = Complementos
+cmd-plugins-reload-title = Buscar complementos y habilidades nuevos
 skills-panel-heading = Habilidades
 skills-reload-btn = Recargar
 skills-reloading-btn = Recargando…
 skills-reload-tooltip = Recargar habilidades desde el disco
-skills-scope-global = Global
-skills-scope-project = Proyecto
+skills-scope-global = Todos los proyectos
+skills-scope-project = Este proyecto
 skills-scope-global-tooltip = Guardar estos ajustes para todos los proyectos
 skills-scope-project-tooltip = Guardar estos ajustes solo para este proyecto
 skills-source-builtin = Integrada
-skills-source-global = Global
-skills-source-project = Override de proyecto
-skills-toggle-enabled = Activa
-skills-toggle-disabled = Inactiva
+skills-source-global = Tuya
+skills-source-project = Propia de este proyecto
+skills-toggle-enabled = Activada
+skills-toggle-disabled = Desactivada
 skills-toggle-pending = Guardando…
 skills-toggle-disable-tooltip = Desactivar habilidad { $name }
 skills-toggle-enable-tooltip = Activar habilidad { $name }
@@ -630,24 +630,24 @@ history-open-button = Versiones
 error-banner-dismiss = Descartar
 
 # Issue #111 controles del compositor de chat, adjuntos, medios/copia de documentos y búsqueda en transcripción
-chat-attach-button = + Adjuntar
+chat-attach-button = Adjuntar
 chat-attach-tooltip = Adjuntar archivos o medios del proyecto
 chat-attach-browse = Examinar archivos…
-chat-attach-project-media = Medios inteligentes del proyecto
-chat-attach-project-docs = Documentos de texto del proyecto
-chat-attach-empty-project = Este proyecto aún no tiene medios inteligentes ni documentos de texto.
-chat-attach-search-placeholder = Buscar medios inteligentes y documentos de texto…
-chat-attach-chip-copy-doc = Documento de texto
+chat-attach-project-media = Imágenes, vídeos y sonidos
+chat-attach-project-docs = Textos
+chat-attach-empty-project = Este proyecto aún no tiene imágenes, vídeos, sonidos ni textos.
+chat-attach-search-placeholder = Buscar en este proyecto…
+chat-attach-chip-copy-doc = Texto
 chat-attach-remove-tooltip = Quitar adjunto
 chat-attach-drop-hint = Suelta archivos aquí para adjuntar
 chat-recap-notice = { $agent } no puede volver a abrir este chat. Tu próximo mensaje incluirá un resumen.
 chat-model-label = Modelo
-chat-model-tooltip = Elige el modelo para este hilo
+chat-model-tooltip = Elegir el modelo de esta conversación
 chat-effort-label = Esfuerzo
 chat-effort-tooltip = Elige cuánto razonamiento dedica el modelo
 chat-mode-label = Modo
-chat-mode-tooltip = Elige cómo pide permiso el agente antes de actuar
-chat-mode-fallback-ask = Preguntar primero
+chat-mode-tooltip = Elige si la IA pregunta antes de hacer algo
+chat-mode-fallback-ask = Preguntar
 chat-mode-fallback-auto-approve = Aprobar automáticamente
 media-browse-button = Examinar…
 copy-doc-preview-btn = Vista previa
@@ -673,7 +673,7 @@ updater-installed-label = Reiniciar para v{ $version }
 updater-error-button = Error al actualizar
 updater-error-tooltip = { $reason } — Haz clic para reintentar
 updater-export-in-progress = Espera a que terminen las exportaciones activas antes de reiniciar para actualizar.
-updater-unsaved-copy-doc = Guarda o descarta los cambios sin guardar de tu documento de copy antes de reiniciar para actualizar.
+updater-unsaved-copy-doc = Guarda o descarta lo que cambiaste en el texto y reinicia para actualizar.
 
 # W0-6 Inspector contextual y W0-7 Zoom / Paneo del lienzo
 inspector-layer-locked-hint = Desbloquea esta capa para cambiarla.
@@ -713,12 +713,12 @@ viewport-zoom-reset-tooltip = Restablecer el zoom y paneo del lienzo para ajusta
 turn-receipt-rev = Rev. { $from } → { $to }
 turn-receipt-compare = Comparar
 turn-receipt-compare-active = Comparando
-turn-receipt-compare-tooltip = Comparar antes y después en el visor
-turn-receipt-undo = Deshacer turno
-turn-receipt-undo-tooltip = Restaurar el proyecto a la instantánea capturada antes de este turno
+turn-receipt-compare-tooltip = Ver el antes y el después lado a lado
+turn-receipt-undo = Antes
+turn-receipt-undo-tooltip = Volver a como estaba antes de este pedido
 turn-receipt-summary-deliverables = { $count ->
-    [one] 1 entregable
-   *[other] { $count } entregables
+    [one] 1 salida
+   *[other] { $count } salidas
 }
 turn-receipt-summary-layers = { $count ->
     [one] 1 capa
@@ -733,13 +733,13 @@ turn-receipt-summary-variables = { $count ->
    *[other] { $count } variables
 }
 turn-receipt-summary-copy-docs = { $count ->
-    [one] 1 documento de texto
-   *[other] { $count } documentos de texto
+    [one] 1 texto
+   *[other] { $count } textos
 }
 turn-receipt-summary-generic = Proyecto actualizado
-turn-receipt-undo-success = Turno deshecho y restaurada la Rev. { $rev }
-turn-receipt-undo-failed = No se pudo deshacer el turno: { $reason }
-turn-receipt-err-no-snapshot = Este turno no tiene una instantánea previa para restaurar.
+turn-receipt-undo-success = Como estaba antes de este pedido
+turn-receipt-undo-failed = No se pudo volver atrás: { $reason }
+turn-receipt-err-no-snapshot = No se guardó ninguna versión de antes de este pedido.
 viewport-compare-before = Antes
 viewport-compare-after = Después
 viewport-compare-split = Dividido
@@ -813,10 +813,10 @@ cmd-shape-insert-rounded-rect-title = Insertar forma de tarjeta redondeada
 cmd-shape-insert-ellipse-title = Insertar forma de elipse
 cmd-shape-insert-line-title = Insertar forma de línea
 
-providers-open-button = Proveedores y Claves
-providers-drawer-title = Proveedores y Claves API
+providers-open-button = Servicios de IA
+providers-drawer-title = Servicios de IA
 providers-drawer-close = Cerrar
-providers-keys-heading = Claves de usuario guardadas
+providers-keys-heading = Claves guardadas
 providers-keys-empty = Aún no hay claves API guardadas. Las claves permanecen en tu configuración personal y nunca entran al proyecto.
 providers-key-name-label = Nombre de la clave
 providers-key-value-label = Valor secreto
@@ -864,16 +864,16 @@ image-gen-aspect-ratio-label = Relación de aspecto
 image-gen-place-on-page-label = Colocar en la página activa
 image-gen-submit-button = Generar imagen
 image-gen-setup-hint-title = Ningún generador de imágenes configurado
-image-gen-setup-hint-body = Agrega un manifiesto de generador de imágenes local o con tu propia clave en tu carpeta de complementos y guarda tu clave API en Proveedores y Claves.
-image-gen-open-providers-button = Abrir Proveedores y Claves
+image-gen-setup-hint-body = Agrega un generador de imágenes a tu carpeta de complementos y guarda su clave en Servicios de IA.
+image-gen-open-providers-button = Abrir Servicios de IA
 image-gen-started-notice = Generación de imagen iniciada. Sigue el progreso en Trabajos Multimedia.
 image-gen-err-empty-prompt = Escribe un prompt antes de generar una imagen.
 image-gen-err-prompt-too-long = El prompt supera la longitud máxima permitida.
 image-gen-err-negative-prompt-too-long = El prompt negativo supera la longitud máxima permitida.
 image-gen-err-invalid-request = Revisa el prompt, la relación de aspecto y el destino antes de generar.
 image-gen-err-no-tool = Configura un generador de imágenes antes de generar una imagen.
-image-gen-palette-subtitle-ready = Genera una imagen rasterizada con una herramienta configurada
-image-gen-palette-subtitle-setup = Configura un generador local o BYOK en Proveedores y Claves
+image-gen-palette-subtitle-ready = Describe una imagen y la IA la crea
+image-gen-palette-subtitle-setup = Configura una en Servicios de IA
 
 # Locución y TTS con IA (audio_synth)
 cmd-category-media = Medios
@@ -928,7 +928,7 @@ inpaint-mask-fill = Sustituirlo
 inpaint-mask-cancel = Cancelar
 inpaint-mask-prompt-placeholder = ¿Qué debe haber en su lugar?
 inpaint-mask-hint = Arrastra sobre lo que sobra. Luego quítalo o di qué va en su lugar.
-palette-cmd-inpaint-mask-overlay = Máscara de Borrado Mágico / Relleno Generativo
+palette-cmd-inpaint-mask-overlay = Borrar o cambiar parte de una imagen
 inpaint-mask-err-no-selected-layer = Elige primero una imagen que no esté bloqueada.
 inpaint-mask-err-layer-not-found = Esa imagen ya no está en esta página.
 inpaint-mask-err-not-image-layer = Esto solo funciona con imágenes.
@@ -1069,6 +1069,45 @@ media-import-many-notice = { $count ->
    *[other] Se importaron { $count } archivos
 }
 
+# Chat (redesign R1)
+chat-list-tooltip = Conversaciones anteriores
+chat-list-search = Buscar conversaciones
+chat-list-none = Ninguna conversación tiene esas palabras en su nombre.
+chat-list-empty = Todavía no hay conversaciones.
+chat-list-more = { $count ->
+    [one] 1 más. Búscala para encontrarla.
+   *[other] { $count } más. Búscalas para encontrarlas.
+}
+chat-list-requests = { $count ->
+    [one] 1 pedido
+   *[other] { $count } pedidos
+}
+chat-list-nothing-sent = Todavía sin pedidos
+chat-list-waits = Espera tu respuesta
+chat-rename = Renombrar
+chat-rename-tooltip = Renombrar esta conversación (F2)
+chat-rename-hint = Nombre automático
+chat-rename-failed = No se pudo renombrar la conversación: { $reason }
+cmd-chat-rename = Renombrar esta conversación
+time-day-today = Hoy
+time-day-yesterday = Ayer
+time-day-date = { $day } de { $month }
+time-day-date-year = { $day } de { $month } de { $year }
+chat-sending = Enviando…
+chat-steps-failed = { $count ->
+    [one] 1 falló
+   *[other] { $count } fallaron
+}
+chat-steps-show = Mostrar lo que hizo la IA
+chat-steps-hide = Ocultar lo que hizo la IA
+chat-turn-before = Antes
+chat-turn-before-tooltip = Volver a como estaba antes de este pedido
+chat-turn-after = Después
+chat-turn-after-tooltip = Volver a como quedó después de este pedido
+chat-turn-after-now = Así está ahora
+chat-skill-drop = Quitar esta habilidad del mensaje
+skills-pick-tooltip = Usarla en tu próximo mensaje
+
 # R5: el reproductor, la línea de tiempo, la transcripción, la máscara y la exportación
 r5-player-play = Reproducir
 r5-player-play-tip = Reproducir (Espacio)
@@ -1183,7 +1222,7 @@ ai-name-opencode = OpenCode
 ai-account-claude = Tu cuenta de Claude
 ai-account-chatgpt = Tu cuenta de ChatGPT
 ai-account-gemini = Tu cuenta de Google
-ai-account-opencode = Modelos gratuitos, sin cuenta
+ai-account-opencode = Gratis y sin cuenta
 ai-connect-claude = Conecta tu cuenta de Claude
 ai-connect-chatgpt = Conecta tu cuenta de ChatGPT
 ai-connect-gemini = Conecta tu cuenta de Google
@@ -1241,8 +1280,8 @@ start-carousel-about = Páginas para deslizar
 start-poster = Póster
 start-poster-about = Una imagen fija
 start-reel = Reel
-start-reel-about = Video vertical
-start-wide = Video horizontal
+start-reel-about = Vídeo vertical
+start-wide = Vídeo horizontal
 start-wide-about = Para YouTube y la web
 start-using = Usando { $name }. Escribe lo que quieres en la barra de arriba y lo hace.
 start-change = Cambiar
@@ -1384,7 +1423,14 @@ brand-uses-many = Se usa en { $count } sitios. Son demasiados para quitarlo de u
 brand-logo-gone = No se encuentra la imagen del logo. Vuelve a localizar el archivo en Medios, o pulsa Cambiar para elegir otra.
 brand-logo-find = Buscarla en Medios
 # The sizes that Zonda brings itself. Those of plugins keep their own names.
-size-name-9-16 = Video vertical (9:16)
+size-name-9-16 = Vídeo vertical (9:16)
 size-name-4-5 = Publicación vertical (4:5)
 size-name-1-1 = Publicación cuadrada (1:1)
-size-name-16-9 = Video horizontal (16:9)
+size-name-16-9 = Vídeo horizontal (16:9)
+
+# R1: la conversación, segunda ronda
+chat-permission-question-in = ¿Permitir que { $agent } haga esto en “{ $name }”?
+chat-went-before = Se deshicieron este pedido y todo lo que vino después. Con Ctrl+Z vuelve.
+chat-went-after = Se deshizo todo lo que vino después de este pedido. Con Ctrl+Z vuelve.
+skills-off = Desactivada
+skills-off-tooltip = Esta habilidad está desactivada. Actívala para usarla.

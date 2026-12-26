@@ -19,10 +19,15 @@ priv const TEST_PROJECT_DIR: str = "/projects/StudioQA"
 
 priv fn make_stage(locale: str) -> probe.Stage<zonda_ui.Shell, zonda_ui.Msg>
     fails { zonda.i18n.Error, zonda.doc.DocError }
+{ make_stage_of(locale, zonda_ui.WINDOW_W, zonda_ui.WINDOW_H)? }
+
+priv fn make_stage_of(locale: str, width: f32, height: f32) -> probe.Stage<zonda_ui.Shell, zonda_ui.Msg>
+    fails { zonda.i18n.Error, zonda.doc.DocError }
 {
     let launch = zonda_ui.LaunchConfig { locale: .Some(locale.clone()), layout: .Some(.ChatFirst) }
     let shell = zonda_ui.Shell.new(launch, true)?
-    let s: probe.Stage<zonda_ui.Shell, zonda_ui.Msg> = probe.Stage.open(move shell, zonda_ui.WINDOW_W, zonda_ui.WINDOW_H)
+    let s: probe.Stage<zonda_ui.Shell, zonda_ui.Msg> = probe.Stage.open(move shell, width, height)
+    s.app.desk.layout.set_viewport_width(width)
     let m = zonda_ui.Mirror {
         project_dir: TEST_PROJECT_DIR,
         revision: 3u64,
@@ -58,6 +63,15 @@ priv fn make_summary(id: str, title: Option<str> = .None) -> zonda.chats.ChatThr
         created_at: "2026-12-16T00:00:00Z",
         updated_at: "2026-12-16T00:00:00Z",
     }
+}
+
+/// Opens every row of steps in the open thread.
+fn open_all_steps(mut pane: ChatPaneState) {
+    let keys: Vec<str> = []
+    if pane.active_thread() is .Some(thread) {
+        for turn in thread.turns { for n in 0..turn.steps.len() { keys.push(step_block_key(turn.turn_id, n)) } }
+    }
+    for key in keys { if !pane_is_step_expanded(pane, key) { let _ = pane.toggle_step_expanded(key) } }
 }
 
 fn make_thread(id: str, move turns: Vec<zonda.chats.ChatTurn>) -> zonda.chats.ChatThread {
@@ -150,23 +164,6 @@ test "unreadable_chats_notice counts every unreadable chat and names up to three
     assert many.contains("42") && many.contains("a, b, c, …")
 }
 
-test "partition_thread_rows keeps inline row up to six and overflows into rows of three past six" {
-    let six: Vec<zonda.chats.ChatThreadSummary> = [make_summary("t-${i}") for i in 0u64..6]
-    let rows_six = partition_thread_rows(six.view_of())
-    assert rows_six.len() == 1u64
-    assert rows_six[0].len() == 6u64
-
-    let ten: Vec<zonda.chats.ChatThreadSummary> = [make_summary("t-${i}") for i in 0u64..10]
-    let rows_ten = partition_thread_rows(ten.view_of())
-    assert rows_ten.len() == 4u64
-    let flat: Vec<str> = []
-    for row in rows_ten {
-        for item in row { flat.push(item.id.clone()) }
-    }
-    assert flat.len() == 10u64
-    assert flat[0] == "t-0" && flat[6] == "t-6" && flat[9] == "t-9"
-}
-
 test "single_line collapses all unicode line breaks and bounds UTF-8 safely" {
     assert single_line(" cat <<'EOF'\r\n## What\u{2028}\thappens\u{85}EOF\n") == "cat <<'EOF' ## What happens EOF"
     assert single_line(" \n\t\r ") == ""
@@ -253,14 +250,14 @@ test "Fluent ACP chat pane keys localize cleanly in EN and ES without bidi isola
     assert cat.set_locale("ja-JP")? == "en"
 }
 
-test "view renders empty thread, thread bar, turns, collapsible steps, and preview states" {
+test "view renders empty thread, header, turns, collapsible steps, and preview states" {
     let s = make_stage("en")?
     let t0 = s.tree()
     assert t0.warnings == []
     assert t0.find("slot-chat-acp-body") is .Some(_)
     assert t0.find("chat-thread-messages") is .Some(_)
     assert t0.find("chat-thread-empty") is .Some(_)
-    assert t0.find("chat-thread-bar") is .None
+    assert t0.find("chat-header") is .Some(_)
 
     let render_out = std.json.Value.parse("""
         {"renders":[{
@@ -310,19 +307,22 @@ test "view renders empty thread, thread bar, turns, collapsible steps, and previ
     s.scene.invalidate()
     s.pass(0.05)
 
+    // The steps are one line until it is opened.
+    assert s.get("chat-turn-steps-0-toggle")?.label == .Some("1 step")
+    assert s.tree().find("chat-step-card-tc-1-render-frame") is .None
+    s.play("[{\"key\": \"chat-turn-steps-0-toggle\"}]")?
+
     let t1 = s.tree()
     assert t1.warnings == []
     for key in [
-        "chat-thread-bar", "chat-thread-chips", "chat-thread-item-thread-prior",
-        "chat-thread-item-thread-qa", "chat-new-thread-btn", "chat-thread-messages",
+        "chat-header", "chat-name-btn", "chat-rename-btn", "chat-new-thread-btn", "chat-thread-messages",
         "chat-turn-0", "chat-turn-header-0", "chat-turn-prompt-0", "chat-turn-attachments-0",
-        "chat-turn-reply-0", "chat-turn-reply-header-0", "chat-turn-status-completed-0",
-        "chat-turn-markdown-0", "chat-turn-steps-0", "chat-step-card-tc-1-render-frame",
+        "chat-turn-reply-0", "chat-turn-markdown-0", "chat-turn-steps-0", "chat-step-card-tc-1-render-frame",
         "chat-step-toggle-tc-1-render-frame", "chat-step-status-tc-1-render-frame",
         "chat-preview-card-tc-1-render-frame-0", "chat-preview-loading-tc-1-render-frame-0",
         "chat-preview-meta-tc-1-render-frame-0", "chat-turn-receipt-0",
-        "chat-turn-receipt-rev-0", "chat-turn-receipt-summary-0",
-        "chat-turn-compare-btn-0", "chat-turn-undo-btn-0",
+        "chat-turn-receipt-summary-0", "chat-turn-before-btn-0",
+        "chat-turn-after-btn-0", "chat-turn-compare-btn-0",
     ] {
         assert t1.find(key) is .Some(_)
     }
@@ -402,7 +402,7 @@ test "permission prompt renders in composer on Chat tab and in global banner acr
     assert tree_chat.find("chat-permission-option-1") is .Some(_)
     assert tree_chat.find("chat-permission-option-2") is .Some(_)
     assert tree_chat.find("chat-global-permission-banner") is .None
-    assert s.get("chat-permission-option-1")?.help == .Some("Allow edits in project")
+    assert s.get("chat-permission-option-1-more")?.text == .Some("Allow edits in project")
     assert waits_for_answer(s.app.panels.chat)
 
     // Switch to Inspector tab: global permission banner surfaces the prompt.
@@ -703,6 +703,7 @@ test "U10-H1: Shell.pump pump_previews decodes cached PNG, uploads GPU image, an
         let thread = make_thread("thread-prev", [move turn])
         thread.project_dir = root.clone()
         stage.app.panels.chat.pane.select_loaded_thread(move thread)
+        open_all_steps(mut stage.app.panels.chat.pane)
 
         // Before `Shell.pump`, preview is still in loading state with no uploaded GPU handle.
         let key = ChatPreviewKey { project_dir: root.clone(), path_key: ".zonda/cache/qa/frame0.png", sha256: .Some("sha0") }
@@ -752,6 +753,7 @@ test "U10-M2: virtualized turns keep full-thread expand keys across scroll and r
     }
     s.app.panels.chat.pane.set_threads([make_summary("th-long"), make_summary("th-other")])
     s.app.panels.chat.pane.select_loaded_thread(make_thread("th-long", move turns))
+    open_all_steps(mut s.app.panels.chat.pane)
     s.scene.invalidate()
     s.pass(0.05)
 

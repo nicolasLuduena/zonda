@@ -109,13 +109,13 @@ palette-results-count = { $count ->
 # Registered commands (first-use scope)
 cmd-category-project = Project
 cmd-category-edit = Edit
-cmd-category-locale = Locale
+cmd-category-locale = Language
 cmd-project-create-title = New Project
 cmd-project-switch-title = Switch project
 cmd-project-switch-item = Switch Project: { $title }
 cmd-edit-undo-title = Undo
 cmd-edit-redo-title = Redo
-cmd-locale-switch-title = Switch Locale: { $name } ({ $tag })
+cmd-locale-switch-title = Switch language: { $name } ({ $tag })
 cmd-arg-project-name = Project name
 cmd-arg-project-path = Project path
 palette-undo-failed = Could not undo: { $reason }
@@ -170,9 +170,9 @@ video-playhead-track-label = Timeline playhead progress
 timeline-track-overlay = Overlay
 timeline-action-split = Split
 timeline-action-split-tooltip = Split selected clip at exact playhead tick
-timeline-action-trim-in = Trim In
+timeline-action-trim-in = Trim the start
 timeline-action-trim-in-tooltip = Trim selected clip start in exact timeline ticks
-timeline-action-trim-out = Trim Out
+timeline-action-trim-out = Trim the end
 timeline-action-trim-out-tooltip = Trim selected clip end in exact timeline ticks
 timeline-action-move-left = Move ←
 timeline-action-move-left-tooltip = Nudge selected clip earlier on the track
@@ -194,11 +194,11 @@ deliverable-switch-tooltip = Switch to { $name }
 
 # Brand Kits & Platform Presets (U3d)
 cmd-category-brand-kit = Brand Kit
-cmd-category-platform-preset = Preset
+cmd-category-platform-preset = Size
 cmd-brand-kit-apply-title = Apply Brand Kit
 cmd-brand-kit-apply-item = Apply Brand Kit: { $name }
-cmd-platform-preset-apply-title = Apply Platform Preset
-cmd-platform-preset-apply-item = Apply Platform Preset: { $name }
+cmd-platform-preset-apply-title = Change the size
+cmd-platform-preset-apply-item = Change the size to { $name }
 cmd-arg-brand-kit-id = Brand Kit ID
 cmd-arg-brand-kit-name = Brand Kit name
 cmd-arg-preset-id = Platform Preset ID
@@ -262,7 +262,7 @@ copy-doc-empty-hint = No caption yet. Press New to write one, or ask your AI.
 
 # Viewport Safe-Zone Overlay Guides (U4e)
 cmd-category-view = View
-cmd-view-toggle-safe-zones-title = Toggle Safe-Zone Guides
+cmd-view-toggle-safe-zones-title = Show or hide safe zones
 viewport-safe-zones-toggle = Safe Zones
 viewport-safe-zones-toggle-tooltip = Show action-safe (90%) and title-safe (80%) guides
 viewport-safe-zones-toggle-aria = Toggle safe-zone overlay guides
@@ -335,11 +335,11 @@ deliverables-err-protocol = Could not construct valid protocol transaction: { $r
 chat-agent-mock = Mock Agent
 chat-agent-label = Agent
 chat-skills-label = Skills
-chat-threads-heading = THREADS
-chat-new-thread = + New Thread
-chat-new-thread-tooltip = Start a new thread
-chat-thread-untitled = Untitled Thread
-chat-empty-thread = Describe what you want to make or change.
+chat-threads-heading = Past conversations
+chat-new-thread = New
+chat-new-thread-tooltip = Start a new conversation
+chat-thread-untitled = New conversation
+chat-empty-thread = Say what you want changed. You can undo anything the AI does.
 chat-turn-you-label = You
 chat-turn-assistant-label = Assistant
 chat-turn-status-running = Working…
@@ -366,27 +366,27 @@ chat-preview-loading = Loading preview…
 chat-preview-unavailable = Preview unavailable
 chat-preview-dimensions = { $width } × { $height }
 chat-send = Send
-chat-send-tooltip = Send to the agent
+chat-send-tooltip = Send (Enter)
 chat-cancel = Cancel
-chat-cancel-tooltip = Stop the agent
+chat-cancel-tooltip = Stop the AI
 chat-action-failed = Chat request failed: { $reason }
-chat-turn-interrupted = Zonda stopped before this turn finished.
+chat-turn-interrupted = Zonda was closed before your AI had finished this.
 chat-unreadable-notice = { $count ->
-    [one] 1 thread could not be loaded: { $names }. Its file was left as it is.
-   *[other] { $count } threads could not be loaded: { $names }. Their files were left as they are.
+    [one] 1 conversation could not be loaded: { $names }. Its file was left as it is.
+   *[other] { $count } conversations could not be loaded: { $names }. Their files were left as they are.
 }
 chat-permission-question = Allow { $agent } to do this?
 chat-permission-unnamed-action = Use a tool it did not describe.
-chat-permission-allow-once = Allow
-chat-permission-allow-once-tooltip = Let the agent do this once
+chat-permission-allow-once = Allow once
+chat-permission-allow-once-tooltip = Let the AI do this one time
 chat-permission-allow-always = Always allow
-chat-permission-allow-always-tooltip = Let the agent do this and similar things without asking again
+chat-permission-allow-always-tooltip = Let the AI do this and similar things without asking again
 chat-permission-reject-once = Deny
-chat-permission-reject-once-tooltip = Do not let the agent do this
+chat-permission-reject-once-tooltip = Do not let the AI do this
 chat-permission-reject-always = Always deny
-chat-permission-reject-always-tooltip = Do not let the agent do this, and stop it asking again
-chat-permission-other-thread = An agent is waiting for your approval in another thread.
-chat-permission-review-button = Review request
+chat-permission-reject-always-tooltip = Do not let the AI do this, and stop it asking again
+chat-permission-other-thread = { $agent } is waiting for your answer in “{ $name }”.
+chat-permission-review-button = Show it
 
 # Left Sidebar Hierarchical Layer Tree (U3b)
 layers-kind-image = Image
@@ -550,20 +550,20 @@ media-err-path-traversal = Media path cannot contain parent traversal segments.
 
 # Left Sidebar Configurable Skills Panel & Reload Plugins/Skills (U3e)
 cmd-category-plugins = Plugins
-cmd-plugins-reload-title = Reload Plugins/Skills
+cmd-plugins-reload-title = Look for new plugins and skills
 skills-panel-heading = Skills
 skills-reload-btn = Reload
 skills-reloading-btn = Reloading…
 skills-reload-tooltip = Reload skills from disk
-skills-scope-global = Global
-skills-scope-project = Project
+skills-scope-global = All projects
+skills-scope-project = This project
 skills-scope-global-tooltip = Save these switches for all projects
 skills-scope-project-tooltip = Save these switches for this project only
 skills-source-builtin = Built-in
-skills-source-global = Global
-skills-source-project = Project override
-skills-toggle-enabled = Enabled
-skills-toggle-disabled = Disabled
+skills-source-global = Yours
+skills-source-project = This project’s own
+skills-toggle-enabled = On
+skills-toggle-disabled = Off
 skills-toggle-pending = Saving…
 skills-toggle-disable-tooltip = Disable skill { $name }
 skills-toggle-enable-tooltip = Enable skill { $name }
@@ -630,23 +630,23 @@ history-open-button = Versions
 error-banner-dismiss = Dismiss
 
 # Issue #111 chat composer, attachments, media/copy-doc controls, and transcript find
-chat-attach-button = + Attach
+chat-attach-button = Attach
 chat-attach-tooltip = Attach files or project media
 chat-attach-browse = Browse files…
-chat-attach-project-media = Project Smart Media
-chat-attach-project-docs = Project Copy Docs
-chat-attach-empty-project = This project has no Smart Media or Copy Docs yet.
-chat-attach-search-placeholder = Search Smart Media and Copy Docs…
-chat-attach-chip-copy-doc = Copy Doc
+chat-attach-project-media = Pictures, videos and sounds
+chat-attach-project-docs = Captions
+chat-attach-empty-project = This project has no pictures, videos, sounds or captions yet.
+chat-attach-search-placeholder = Search this project…
+chat-attach-chip-copy-doc = Caption
 chat-attach-remove-tooltip = Remove attachment
 chat-attach-drop-hint = Drop files here to attach
 chat-recap-notice = { $agent } can't reopen this chat. Your next message will include a summary of it.
 chat-model-label = Model
-chat-model-tooltip = Choose the model for this thread
+chat-model-tooltip = Choose the model for this conversation
 chat-effort-label = Effort
 chat-effort-tooltip = Choose how much thought the model spends
 chat-mode-label = Mode
-chat-mode-tooltip = Choose how the agent asks before acting
+chat-mode-tooltip = Choose whether the AI asks before it does something
 chat-mode-fallback-ask = Ask first
 chat-mode-fallback-auto-approve = Auto-approve
 media-browse-button = Browse…
@@ -673,7 +673,7 @@ updater-installed-label = Restart for v{ $version }
 updater-error-button = Update failed
 updater-error-tooltip = { $reason } — Click to retry
 updater-export-in-progress = Wait for active exports to finish before restarting for an update.
-updater-unsaved-copy-doc = Save or discard your unsaved Copy Doc edits before restarting for an update.
+updater-unsaved-copy-doc = Save or discard what you changed in the caption, then restart to update.
 
 # W0-6 Selection-driven Inspector & W0-7 Canvas Zoom / Pan
 inspector-layer-locked-hint = Unlock this layer to change it.
@@ -713,12 +713,12 @@ viewport-zoom-reset-tooltip = Reset canvas zoom and pan to fit (Mod+0)
 turn-receipt-rev = Rev { $from } → { $to }
 turn-receipt-compare = Compare
 turn-receipt-compare-active = Comparing
-turn-receipt-compare-tooltip = Compare before and after in the viewport
-turn-receipt-undo = Undo turn
-turn-receipt-undo-tooltip = Restore the project to the snapshot captured before this turn
+turn-receipt-compare-tooltip = See before and after side by side
+turn-receipt-undo = Before
+turn-receipt-undo-tooltip = Go back to how it was before this request
 turn-receipt-summary-deliverables = { $count ->
-    [one] 1 deliverable
-   *[other] { $count } deliverables
+    [one] 1 output
+   *[other] { $count } outputs
 }
 turn-receipt-summary-layers = { $count ->
     [one] 1 layer
@@ -733,13 +733,13 @@ turn-receipt-summary-variables = { $count ->
    *[other] { $count } variables
 }
 turn-receipt-summary-copy-docs = { $count ->
-    [one] 1 copy doc
-   *[other] { $count } copy docs
+    [one] 1 caption
+   *[other] { $count } captions
 }
 turn-receipt-summary-generic = Project updated
-turn-receipt-undo-success = Undid turn and restored Rev { $rev }
-turn-receipt-undo-failed = Could not undo turn: { $reason }
-turn-receipt-err-no-snapshot = This turn has no pre-turn snapshot to restore.
+turn-receipt-undo-success = Back to how it was before this request
+turn-receipt-undo-failed = Could not go back: { $reason }
+turn-receipt-err-no-snapshot = No version was kept from before this request.
 viewport-compare-before = Before
 viewport-compare-after = After
 viewport-compare-split = Split
@@ -813,10 +813,10 @@ cmd-shape-insert-rounded-rect-title = Insert Rounded Card Shape
 cmd-shape-insert-ellipse-title = Insert Ellipse Shape
 cmd-shape-insert-line-title = Insert Line Shape
 
-providers-open-button = Providers & Keys
-providers-drawer-title = Providers & API Keys
+providers-open-button = AI services
+providers-drawer-title = AI services
 providers-drawer-close = Close
-providers-keys-heading = Stored user keys
+providers-keys-heading = Saved keys
 providers-keys-empty = No API keys saved yet. Keys stay in your user config folder and never enter project files.
 providers-key-name-label = Key Name
 providers-key-value-label = Secret Value
@@ -864,16 +864,16 @@ image-gen-aspect-ratio-label = Aspect ratio
 image-gen-place-on-page-label = Place on active page
 image-gen-submit-button = Generate Image
 image-gen-setup-hint-title = No image generator configured
-image-gen-setup-hint-body = Add a local or bring-your-own-key image generator manifest in your plugins folder, then save your API key in Providers & Keys.
-image-gen-open-providers-button = Open Providers & Keys
+image-gen-setup-hint-body = Add an image generator to your plugins folder, then save its key in AI services.
+image-gen-open-providers-button = Open AI services
 image-gen-started-notice = Image generation started. Watch progress in Media Jobs.
 image-gen-err-empty-prompt = Enter a prompt before generating an image.
 image-gen-err-prompt-too-long = Prompt exceeds the maximum supported length.
 image-gen-err-negative-prompt-too-long = Negative prompt exceeds the maximum supported length.
 image-gen-err-invalid-request = Check your prompt, aspect ratio, and target selection before generating.
 image-gen-err-no-tool = Configure an image generator before generating an image.
-image-gen-palette-subtitle-ready = Generate a raster image with a configured Media Tool
-image-gen-palette-subtitle-setup = Configure a BYOK or local image generator in Providers & Keys
+image-gen-palette-subtitle-ready = Describe a picture and AI makes it
+image-gen-palette-subtitle-setup = Set one up in AI services
 
 # AI Voiceover & TTS (audio_synth)
 cmd-category-media = Media
@@ -928,7 +928,7 @@ inpaint-mask-fill = Replace it
 inpaint-mask-cancel = Cancel
 inpaint-mask-prompt-placeholder = What should be there instead?
 inpaint-mask-hint = Drag over what should go. Then remove it, or say what comes in its place.
-palette-cmd-inpaint-mask-overlay = Magic Erase / Generative Fill Mask Overlay
+palette-cmd-inpaint-mask-overlay = Erase or replace part of a picture
 inpaint-mask-err-no-selected-layer = Pick a picture that isn’t locked first.
 inpaint-mask-err-layer-not-found = That picture is not on this page any more.
 inpaint-mask-err-not-image-layer = This works on pictures only.
@@ -1069,6 +1069,42 @@ media-import-many-notice = { $count ->
    *[other] Imported { $count } files
 }
 
+# Chat (redesign R1)
+chat-list-tooltip = Past conversations
+chat-list-search = Search conversations
+chat-list-none = No conversation has these words in its name.
+chat-list-empty = No conversations yet.
+chat-list-more = { $count ->
+    [one] 1 more. Search to find it.
+   *[other] { $count } more. Search to find them.
+}
+chat-list-requests = { $count ->
+    [one] 1 request
+   *[other] { $count } requests
+}
+chat-list-nothing-sent = Nothing sent yet
+chat-list-waits = Waiting for your answer
+chat-rename = Rename
+chat-rename-tooltip = Rename this conversation (F2)
+chat-rename-hint = Automatic name
+chat-rename-failed = Could not rename the conversation: { $reason }
+cmd-chat-rename = Rename this conversation
+time-day-today = Today
+time-day-yesterday = Yesterday
+time-day-date = { $month } { $day }
+time-day-date-year = { $month } { $day }, { $year }
+chat-sending = Sending…
+chat-steps-failed = { $count } failed
+chat-steps-show = Show what the AI did
+chat-steps-hide = Hide what the AI did
+chat-turn-before = Before
+chat-turn-before-tooltip = Go back to how it was before this request
+chat-turn-after = After
+chat-turn-after-tooltip = Go back to how it was after this request
+chat-turn-after-now = This is how it is now
+chat-skill-drop = Take this skill out of the message
+skills-pick-tooltip = Use it in your next message
+
 # R5: the player, the timeline, the transcript, the mask and export
 r5-player-play = Play
 r5-player-play-tip = Play (Space)
@@ -1183,7 +1219,7 @@ ai-name-opencode = OpenCode
 ai-account-claude = Your Claude account
 ai-account-chatgpt = Your ChatGPT account
 ai-account-gemini = Your Google account
-ai-account-opencode = Free models, no account needed
+ai-account-opencode = Free, no account needed
 ai-connect-claude = Connect your Claude account
 ai-connect-chatgpt = Connect your ChatGPT account
 ai-connect-gemini = Connect your Google account
@@ -1388,3 +1424,10 @@ size-name-9-16 = Vertical Video (9:16)
 size-name-4-5 = Feed Portrait (4:5)
 size-name-1-1 = Square Feed (1:1)
 size-name-16-9 = Widescreen (16:9)
+
+# R1: the conversation, second round
+chat-permission-question-in = Allow { $agent } to do this in “{ $name }”?
+chat-went-before = This request and everything after it were undone. Ctrl+Z brings them back.
+chat-went-after = Everything after this request was undone. Ctrl+Z brings it back.
+skills-off = Off
+skills-off-tooltip = This skill is off. Switch it on to use it.

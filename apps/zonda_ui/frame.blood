@@ -284,16 +284,16 @@ priv fn closed_bar(mut v: ui.View<Msg>, s: Shell, w: f32) {
     }
 }
 
-/// An arrow head as wide as it is high, for what opens to a side or below.
+/// An arrow head as wide as it is high, for what opens to a side, below or above.
 @derive(Copy, Eq)
-priv enum Way { Left, Right, Down }
+pub enum Way { Left, Right, Down, Up }
 
-priv fn chevron(mut v: ui.View<Msg>, way: Way, color: ui.Color) {
+pub fn chevron<Msg>(mut v: ui.View<Msg>, way: Way, color: ui.Color) {
     v.col("chevron", ui.Box { w: .Fixed { pt: 12.0 }, h: .Fixed { pt: 12.0 }, align: .Center, justify: .Center }) { mut v =>
         v.decorative()
         let bar = v.style(ui.Style { bg: .Some(color) })
-        if way is .Down {
-            for i in 0u64..4 { v.rect("bar-$i", ui.Box { w: .Fixed { pt: 7.0 - 2.0 * i.to_f32() }, h: .Fixed { pt: 1.0 }, style: bar }) }
+        if way is .Down | .Up {
+            for i in 0u64..4 { v.rect("bar-$i", ui.Box { w: .Fixed { pt: 1.0 + 2.0 * (if way is .Down { 3 - i } else { i }).to_f32() }, h: .Fixed { pt: 1.0 }, style: bar }) }
         } else {
             v.row("across", ui.Box { w: .Hug, h: .Hug, align: .Center }) { mut v =>
                 for i in 0u64..4 {
@@ -519,6 +519,10 @@ priv fn right_tabs(s: Shell) -> Vec<zonda.layout.ChatPaneTab> {
     tabs
 }
 
+/// What scrolls in the right pane. Each tab, each conversation and the list of them keep their own place: with one for
+/// all, a short one would stand above what a long one was scrolled to, and nothing of it would show.
+priv fn right_place(s: Shell, tab: zonda.layout.ChatPaneTab) -> str { if tab == .Chat { s.panels.chat.place() } else { "content-${tab.element_key()}" } }
+
 priv fn right_pane(mut v: ui.View<Msg>, s: Shell, edge: f32, w: f32) {
     let t = s.desk.theme
     let open = s.desk.mirror is .Some(_)
@@ -537,7 +541,9 @@ priv fn right_pane(mut v: ui.View<Msg>, s: Shell, edge: f32, w: f32) {
         }
         kit.tab_bar(mut v, "chat-pane-tabs", items.view_of(), active, w, t, |i| Msg.Tab(tabs[i]))
         if open { v.scope("banner", from_chat) { mut v => zonda_ui.panels.chat.view_banner(mut v, s.panels.chat, s.desk) } }
-        v.scroll("slot-chat-content", ui.Box { w: .Fill, h: .Fill, gap: 14.0, style: v.style(ui.Style { pad: ui.Insets { left: 16.0, right: 16.0, top: 4.0, bottom: 14.0 } }) }) { mut v =>
+        if open && tab == .Chat { v.scope("header", from_chat) { mut v => zonda_ui.panels.chat.view_header(mut v, s.panels.chat, s.desk) } }
+        if open && tab == .Chat { v.scope("search", from_chat) { mut v => zonda_ui.panels.chat.view_list_search(mut v, s.panels.chat, s.desk) } }
+        v.scroll(right_place(s, tab), ui.Box { w: .Fill, h: .Fill, gap: 14.0, style: v.style(ui.Style { pad: ui.Insets { left: 16.0, right: 16.0, top: 4.0, bottom: zonda_ui.panels.chat.END_PAD } }) }) { mut v =>
             probe.name(mut v, "slot-chat-content")
             if s.desk.notice is .Some(n) { notice(mut v, s, n.text, w - 32.0) }
             if tab == .Inspector && !is_picked(s) { v.scope("presets", from_presets) { mut v => zonda_ui.panels.presets.view(mut v, s.panels.presets, s.desk) } }
@@ -549,8 +555,22 @@ priv fn right_pane(mut v: ui.View<Msg>, s: Shell, edge: f32, w: f32) {
             }
         }
         if open && tab == .Chat { connect_dock(mut v, s) }
-        if open && tab == .Chat { v.scope("composer", from_chat) { mut v => zonda_ui.panels.chat.view_composer(mut v, s.panels.chat, s.desk) } }
+        // Without a project there is no one to write to, but the skills are there to look at.
+        if tab == .Chat { v.scope("composer", from_chat) { mut v => zonda_ui.panels.chat.view_composer(mut v, s.panels.chat, s.desk) } }
     }
+}
+
+/// What scrolls the conversation or the list, and what it scrolls, while that is on the screen.
+fn Shell.conversation(s: Shell) -> Option<(ui.Id, ui.Id)> {
+    if s.desk.mirror is .None || s.desk.layout.selection.active_chat_tab != .Chat { return .None }
+    let id = zonda_ui.panels.chat.pane_id().child(s.panels.chat.place())
+    .Some((id, id.child("chat").child(if s.panels.chat.shows_list() { "chat-list" } else { "slot-chat-acp-body" })))
+}
+
+/// Scrolls the conversation to its end when the chat wants that, once a frame has shown how long it is.
+fn Shell.follow_chat(mut s: Shell, mut w: ui.Scene<Msg>) -> bool {
+    let .Some((place, body)) = s.conversation() else { return false }
+    probe.scroll_to_end(mut w, mut s, place, body, |mut s, left, y| s.panels.chat.wants_end(left, y))
 }
 
 /// What waits for an AI, and the block that connects one. They never leave the conversation without room.
@@ -593,24 +613,31 @@ priv fn skills_popover(mut v: ui.View<Msg>, s: Shell) {
     let anchor = ui.Rect.new(v.width() - zonda.layout.EDGE_WIDTH - right, v.height() - 80.0, right, 28.0)
     // Across the pane, just above the button.
     if s.panels.chat.skills_anchor() is .Some(on) { anchor = ui.Rect.new(v.width() - zonda.layout.EDGE_WIDTH - right, on.y, right, on.h) }
-    let spec = kit.PopoverSpec { width: w, max_height: 440.0, side: .Top, align: .Center, anchor: .Some(anchor), est_height: 420.0 }
+    let high = std.num.min(room_over(anchor), 440.0)
+    let spec = kit.PopoverSpec { width: w, max_height: high, side: .Top, align: .Center, anchor: .Some(anchor), est_height: std.num.min(high, 420.0), dismiss_on_escape: false }
     let close = from_chat(.CloseComposerOverlays)
-    kit.popover(mut v, "skills-popover", true, spec, s.desk.theme, move close, |mut v| skills(mut v, s))
+    kit.popover(mut v, "skills-popover", true, spec, s.desk.theme, move close, |mut v| skills(mut v, s, high - 24.0))
 }
+
+/// How high something may be that stands on `anchor` and leaves the top bar in sight.
+priv fn room_over(anchor: ui.Rect) -> f32 { std.num.max(anchor.y - 4.0 - TOP_BAR_H - 4.0, 80.0) }
 
 /// The AIs to choose from, just above their button.
 priv fn ai_popover(mut v: ui.View<Msg>, s: Shell) {
     let right = pane_widths(mut v, s.desk).right
     let anchor = s.panels.chat.ai_menu_anchor() ?? ui.Rect.new(v.width() - zonda.layout.EDGE_WIDTH - right + 16.0, v.height() - 60.0, 80.0, 28.0)
-    let spec = kit.PopoverSpec { width: 264.0, max_height: 320.0, side: .Top, align: .Start, anchor: .Some(anchor), est_height: 236.0 }
+    let spec = kit.PopoverSpec { width: 264.0, max_height: std.num.min(room_over(anchor), 420.0), side: .Top, align: .Start, anchor: .Some(anchor), est_height: std.num.min(room_over(anchor), 236.0), dismiss_on_escape: false }
     let close = from_chat(.CloseComposerOverlays)
     kit.popover(mut v, "ai-popover", true, spec, s.desk.theme, move close, |mut v| ais(mut v, s))
 }
 
-priv fn ais(mut v: ui.View<Msg>, s: Shell) { v.scope("ais", from_connect) { mut v => zonda_ui.panels.connect.view_menu(mut v, s.panels.connect, s.desk) } }
+priv fn ais(mut v: ui.View<Msg>, s: Shell) {
+    v.scope("ais", from_connect) { mut v => zonda_ui.panels.connect.view_menu(mut v, s.panels.connect, s.desk) }
+    v.scope("choices", from_chat) { mut v => zonda_ui.panels.chat.view_ai_choices(mut v, s.panels.chat, s.desk, 264.0 - 48.0) }
+}
 
-priv fn skills(mut v: ui.View<Msg>, s: Shell) {
-    v.scope("skills", from_skills) { mut v => zonda_ui.panels.skills.view(mut v, s.panels.skills, s.desk) }
+priv fn skills(mut v: ui.View<Msg>, s: Shell, high: f32) {
+    v.scope("skills", from_skills) { mut v => zonda_ui.panels.skills.view(mut v, s.panels.skills, s.desk, high) }
 }
 
 priv fn badge_name_font() -> ui.Font { kit.sans(13.0, ui.FACE_SEMIBOLD) }

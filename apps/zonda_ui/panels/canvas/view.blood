@@ -4,9 +4,6 @@
 /// in `crates/zonda-ui/src/shell.rs` and `crates/zonda-ui/src/safe_zones.rs`.
 namespace zonda_ui.panels.canvas
 
-priv const SLIDE_CARD_W: f32 = 116.0
-priv const SLIDE_CARD_H: f32 = 48.0
-priv const SLIDE_STRIP_CARDS_H: f32 = 54.0
 priv const STAGE_PAD: f32 = 12.0
 priv const PAN_STEP_PT: f32 = 40.0
 
@@ -78,7 +75,8 @@ pub fn view_strip(mut v: ui.View<Msg>, s: State, desk: zonda_ui.Desk) {
     if resolved.pages.is_empty() { return }
     let active_idx = shown_page_index(s, desk, resolved.pages.view_of())
     let active_page_id = resolved.pages[active_idx].id.clone()
-    view_slide_strip(mut v, s, desk, resolved.pages.view_of(), active_idx, active_page_id)
+    let output = resolve_render_deliverable_id(m.project, desk.layout.selection.selected_deliverable_id, resolved.id)
+    view_slide_strip(mut v, s, desk, output, resolved.pages.view_of(), active_page_id)
 }
 
 priv fn active_deliverable_name(desk: zonda_ui.Desk) -> Option<str> {
@@ -634,7 +632,9 @@ priv fn view_viewport_surface(
                         zonda_ui.panels.mask.view_in_viewport(mut v, mask_s, desk, m_comp, m_page, m_vp)
                     }
                 } else if selected_overlay is .Some(sel_ov) {
-                    view_selection_overlay(mut v, desk, sel_ov, slot_w, slot_h, film)
+                    // Its numbers say something while it is pulled. A press alone pulls nothing yet.
+                    let pulled = s.manipulation.active_drag is .Some(drag) && drag.preview_transform != drag.start_transform
+                    view_selection_overlay(mut v, desk, sel_ov, slot_w, slot_h, film, pulled || desk.dev_mode)
                 }
                 v.scope("compare", Msg.Compare) { mut v => zonda_ui.panels.compare.view_overlay(mut v, compare, desk, vp) }
             }
@@ -957,18 +957,18 @@ priv fn view_slide_strip(
     mut v: ui.View<Msg>,
     s: State,
     desk: zonda_ui.Desk,
+    output: Option<str>,
     pages: [zonda.doc.Page],
-    active_idx: u64,
     active_page_id: str,
 ) {
     let t = desk.theme
-    let heading = desk.say("slide-strip-heading")
     let count_args = zonda.i18n.Args.new()
     count_args.number("count", pages.len.cast_signed())
     let count_label = desk.say_with("slide-strip-page-count", count_args)
-
-    let (can_move_left, can_move_right) = own_moves(desk)
-    let pane_w = canvas_pane_width(mut v, desk)
+    let count_font = kit.sans(12.0, ui.FACE_MEDIUM)
+    let add_label = desk.say("slide-strip-add-page")
+    let add_font = kit.sans(12.0, ui.FACE_SEMIBOLD)
+    let side_w = std.f32.ceil(std.num.max(v.measure_text(add_label, add_font) + 18.0, v.measure_text(count_label, count_font))) + 1.0
 
     v.stack("slot-slide-strip", ui.Box {
         w: .Fill
@@ -976,34 +976,24 @@ priv fn view_slide_strip(
         style: v.style(kit.pane_style(t))
     }) { mut v =>
         probe.name(mut v, "slot-slide-strip")
-        probe.note(mut v, .Label, heading)
+        probe.note(mut v, .Label, desk.say("slide-strip-heading"))
 
-        v.col("in", ui.Box {
+        v.row("in", ui.Box {
             w: .Fill
             h: .Fill
-            gap: 6.0
-            style: v.style(ui.Style { pad: ui.Insets.xy(14.0, 8.0) })
+            gap: STRIP_GAP
+            align: .Center
+            style: v.style(ui.Style { pad: ui.Insets.xy(STRIP_PAD, 8.0) })
         }) { mut v =>
-            // --- Header row ---
-            v.row("slide-strip-header", ui.Box {
-                w: .Fill
-                h: .Fixed { pt: 26.0 }
-                align: .Center
-                justify: .SpaceBetween
-                gap: 8.0
-            }) { mut v =>
+            view_cards(mut v, s, desk, output, pages, active_page_id, canvas_pane_width(mut v, desk) - 2.0 * STRIP_PAD - STRIP_GAP - side_w)
+            // Beside the pages, so that these have all of the strip's height.
+            v.col("slide-strip-header", ui.Box { w: .Fixed { pt: side_w }, h: .Hug, gap: 7.0, align: .End }) { mut v =>
                 probe.name(mut v, "slide-strip-header")
-
-                v.row("slide-strip-header-left", ui.Box { w: .Fill, h: .Hug, align: .Center, gap: 7.0 }) { mut v =>
-                    probe.name(mut v, "slide-strip-header-left")
-                    let count_font = kit.sans(12.0, ui.FACE_MEDIUM)
-                    let count_room = std.num.max(pane_w - 220.0, 40.0)
-                    zonda_ui.line(mut v, "slide-strip-page-count", count_label, count_font, t.text_secondary, count_room)
-                    probe.name(mut v, "slide-strip-page-count")
-                }
-
+                zonda_ui.unbroken(mut v, "slide-strip-page-count", count_label, count_font, v.style(ui.Style { font: count_font, color: .Some(t.text_secondary) }))
+                probe.name(mut v, "slide-strip-page-count")
                 v.row("slide-strip-actions", ui.Box { w: .Hug, h: .Hug, align: .Center, gap: 2.0 }) { mut v =>
                     probe.name(mut v, "slide-strip-actions")
+                    let (can_move_left, can_move_right) = own_moves(desk)
                     view_reorder_btn(
                         mut v,
                         ReorderBtnSpec {
@@ -1028,87 +1018,55 @@ priv fn view_slide_strip(
                         t,
                         Msg.ReorderPage(1),
                     )
-
-                    let add_label = desk.say("slide-strip-add-page")
-                    let add_tip = desk.say("slide-strip-add-page-tooltip")
-                    let add_look = zonda_ui.pressable(t.bg_surface_raised, t.bg_surface_hover, t, ui.Insets.xy(9.0, 0.0))
-                    zonda_ui.flat_button(
-                        mut v,
-                        "btn-slide-add-page",
-                        add_label,
-                        ui.Box { w: .Hug, h: .Fixed { pt: 24.0 } },
-                        add_look,
-                        kit.sans(12.0, ui.FACE_SEMIBOLD),
-                        t.text_primary,
-                        Msg.AddPage,
-                    )
-                    probe.note(mut v, .Help, add_tip)
                 }
+                zonda_ui.flat_button(
+                    mut v,
+                    "btn-slide-add-page",
+                    add_label,
+                    ui.Box { w: .Hug, h: .Fixed { pt: 24.0 } },
+                    zonda_ui.pressable(t.bg_surface_raised, t.bg_surface_hover, t, ui.Insets.xy(9.0, 0.0)),
+                    add_font,
+                    t.text_primary,
+                    Msg.AddPage,
+                )
+                probe.note(mut v, .Help, desk.say("slide-strip-add-page-tooltip"))
             }
+        }
+    }
+}
 
-            // --- Horizontally scrollable cards row (matching Rust `scroll_x()`) ---
-            let content_w = if pages.len == 0 {
-                0.0
-            } else {
-                pages.len.to_f32() * SLIDE_CARD_W + (pages.len - 1).to_f32() * 2.0
+priv const STRIP_PAD: f32 = 10.0
+priv const STRIP_GAP: f32 = 12.0
+
+/// The pages, side by side. The wheel moves them when `room` is too narrow for all.
+priv fn view_cards(mut v: ui.View<Msg>, s: State, desk: zonda_ui.Desk, output: Option<str>, pages: [zonda.doc.Page], active_page_id: str, room: f32) {
+    let content_w = cards_w(pages)
+    let viewport_w = std.num.max(room, 1.0)
+    let max_scroll = std.num.max(content_w - viewport_w, 0.0)
+    let scroll_x = std.f32.clamp(s.slide_strip_scroll_x, 0.0, max_scroll)
+    v.stack("slide-strip-cards", ui.Box { w: .Fill, h: .Fill, style: v.style(ui.Style { clip_children: true }) }) { mut v =>
+        probe.name(mut v, "slide-strip-cards")
+        // Pushed to the end of a box that is narrower by what is scrolled away.
+        v.row("slide-strip-cards-shift", ui.Box { w: .Fixed { pt: std.num.max(content_w, viewport_w) - scroll_x }, h: .Fill, justify: .End }) { mut v =>
+            v.row("slide-strip-cards-track", ui.Box { w: .Fixed { pt: std.num.max(content_w, viewport_w) }, h: .Fill, align: .Center, gap: CARD_GAP }) { mut v =>
+                for idx in 0..pages.len { view_slide_card(mut v, desk, output, pages[idx], idx, pages[idx].id == active_page_id) }
             }
-            let viewport_w = std.num.max(pane_w - 28.0, 1.0)
-            let max_scroll = std.num.max(content_w - viewport_w, 0.0)
-            let scroll_x = std.f32.clamp(s.slide_strip_scroll_x, 0.0, max_scroll)
-
-            v.stack("slide-strip-cards", ui.Box {
-                w: .Fill
-                h: .Fixed { pt: SLIDE_STRIP_CARDS_H }
-                style: v.style(ui.Style { clip_children: true })
-            }) { mut v =>
-                probe.name(mut v, "slide-strip-cards")
-                if scroll_x <= 0.0 {
-                    v.row("slide-strip-cards-track", ui.Box {
-                        w: .Fixed { pt: std.num.max(content_w, viewport_w) }
-                        h: .Fill
-                        align: .Center
-                        gap: 2.0
-                    }) { mut v =>
-                        for idx in 0..pages.len {
-                            view_slide_card(mut v, desk, pages[idx], idx, pages[idx].id == active_page_id)
-                        }
-                    }
+        }
+    }
+    v.on_input() { move ev =>
+        match ev.kind {
+            .Wheel { dx, dy, precise } => {
+                if max_scroll <= 0.0 { return .Pass }
+                let gain: f32 = if precise { 1.0 } else { 4.0 }
+                let raw = if std.f32.abs(dx) > 0.01 { dx } else { dy }
+                let delta = raw * gain
+                if std.f32.abs(delta) < 0.01 {
+                    .Pass
                 } else {
-                    let outer_w = std.num.max(content_w - scroll_x, 0.0)
-                    v.row("slide-strip-cards-shift", ui.Box {
-                        w: .Fixed { pt: outer_w }
-                        h: .Fill
-                        justify: .End
-                    }) { mut v =>
-                        v.row("slide-strip-cards-track", ui.Box {
-                            w: .Fixed { pt: content_w }
-                            h: .Fill
-                            align: .Center
-                            gap: 2.0
-                        }) { mut v =>
-                            for idx in 0..pages.len {
-                                view_slide_card(mut v, desk, pages[idx], idx, pages[idx].id == active_page_id)
-                            }
-                        }
-                    }
+                    .Send(Msg.ScrollSlideStrip { delta, max_scroll })
                 }
             }
-            v.on_input() { move ev =>
-                match ev.kind {
-                    .Wheel { dx, dy, precise } => {
-                        if max_scroll <= 0.0 { return .Pass }
-                        let gain: f32 = if precise { 1.0 } else { 4.0 }
-                        let raw = if std.f32.abs(dx) > 0.01 { dx } else { dy }
-                        let delta = raw * gain
-                        if std.f32.abs(delta) < 0.01 {
-                            .Pass
-                        } else {
-                            .Send(Msg.ScrollSlideStrip { delta, max_scroll })
-                        }
-                    }
-                    _ => .Pass
-                }
-            }
+            _ => .Pass
         }
     }
 }
@@ -1165,14 +1123,13 @@ priv fn view_reorder_btn(
 priv fn view_slide_card(
     mut v: ui.View<Msg>,
     desk: zonda_ui.Desk,
+    output: Option<str>,
     page: zonda.doc.Page,
     idx: u64,
     is_selected: bool,
 ) {
     let t = desk.theme
     let card_key = "slide-card-${page.id}"
-    let top_key = "slide-card-top-${page.id}"
-    let swatch_key = "slide-card-swatch-${page.id}"
     let display_index = two_digit_index(idx + 1)
 
     let tip_args = zonda.i18n.Args.new()
@@ -1187,8 +1144,8 @@ priv fn view_slide_card(
     let card_look = zonda_ui.pressable(bg, t.bg_surface_hover, t, ui.Insets.all(0.0))
 
     v.row(card_key, ui.Box {
-        w: .Fixed { pt: SLIDE_CARD_W }
-        h: .Fixed { pt: SLIDE_CARD_H }
+        w: .Fixed { pt: card_w(page) }
+        h: .Fill
         style: v.style(card_look)
     }) { mut v =>
         v.on_click(Msg.SelectPage(page.id.clone()))
@@ -1198,33 +1155,16 @@ priv fn view_slide_card(
         probe.note(mut v, .Help, card_tip)
         v.describe(flags, "")
 
-        // 1pt left separator hairline (`border_sides([0, 0, 0, 1], t.border_subtle)`).
-        v.col("in", ui.Box {
-            w: .Fill
-            h: .Fill
-            gap: 5.0
-            style: v.style(ui.Style { pad: ui.Insets.xy(8.0, 6.0) })
-        }) { mut v =>
-            v.row(top_key, ui.Box { w: .Fill, h: .Hug, align: .Center, justify: .SpaceBetween, gap: 6.0 }) { mut v =>
-                probe.name(mut v, top_key)
-
-                let swatch_bg = kit.doc_color_to_ui(page.background.r, page.background.g, page.background.b, page.background.a)
-                v.rect(swatch_key, ui.Box {
-                    w: .Fixed { pt: 24.0 }
-                    h: .Fixed { pt: 15.0 }
-                    style: v.style(ui.Style { bg: .Some(swatch_bg), border_w: 1.0, border: .Some(t.border_strong), radius: 4.0 })
-                })
-                v.decorative()
-                probe.name(mut v, swatch_key)
-
+        v.col("in", ui.Box { w: .Fill, h: .Fill, gap: 4.0, align: .Center, justify: .Center, style: v.style(ui.Style { pad: ui.Insets.xy(CARD_PAD - 1.0, 4.0) }) }) { mut v =>
+            view_page_picture(mut v, desk, output, page)
+            v.row("words", ui.Box { w: .Fill, h: .Hug, align: .Center, justify: .Center, gap: 5.0 }) { mut v =>
                 let idx_font = kit.numbers(11.0)
                 let idx_st = v.style(ui.Style { font: idx_font, color: .Some(if is_selected { t.accent } else { t.text_muted }) })
                 zonda_ui.unbroken(mut v, "idx", display_index, idx_font, idx_st)
+                let name_font = kit.sans(12.0, if is_selected { ui.FACE_SEMIBOLD } else { ui.FACE_MEDIUM })
+                let name_room = card_w(page) - 2.0 * CARD_PAD - 5.0 - std.f32.ceil(v.measure_text(display_index, idx_font))
+                zonda_ui.line(mut v, "name", page.name, name_font, if is_selected { t.text_primary } else { t.text_secondary }, name_room)
             }
-
-            let name_font = kit.sans(12.0, if is_selected { ui.FACE_SEMIBOLD } else { ui.FACE_MEDIUM })
-            let name_color = if is_selected { t.text_primary } else { t.text_secondary }
-            zonda_ui.line(mut v, "name", page.name, name_font, name_color, SLIDE_CARD_W - 17.0)
         }
     }
 }
