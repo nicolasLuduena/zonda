@@ -493,7 +493,7 @@ priv fn add(mut s: State, id: str, spot: Spot, desk: zonda_ui.Desk, mut out: zon
     s.model.set_notice(.None)
     s.refused = .None
     s.adding = .Some(id.clone())
-    s.let_go = laid_at(desk, id, .Some(spot))
+    s.let_go = laid_at(desk, id, .Some(spot.clone()))
     out.ask(.Edit { tag: TAG_ADD, transaction: json })
 }
 
@@ -521,7 +521,7 @@ priv fn drag_tile(mut s: State, id: str, ev: ui.DragEvent, desk: zonda_ui.Desk, 
                 // What can't go anywhere stays where it is.
                 if (try s.step_for(desk, id, Spot {})) is .Err(_) { return }
             }
-            s.drag = .Some(MediaDrag { id: id.clone(), x: ev.x, y: ev.y, spot: spot_at(desk, ev.x, ev.y) })
+            s.drag = .Some(MediaDrag { id: id.clone(), x: ev.x, y: ev.y, spot: spot_at(desk, id, ev.x, ev.y) })
         }
         .End => {
             let ended = std.mem.take(mut s.drag)
@@ -539,8 +539,9 @@ priv fn press(mut s: State, id: str, desk: zonda_ui.Desk, mut out: zonda_ui.Out)
     add(mut s, id, Spot {}, desk, mut out)
 }
 
-/// Where letting go at this point of the window puts something: on the canvas, or at a moment of the reel.
-fn spot_at(desk: zonda_ui.Desk, x: f32, y: f32) -> Option<Spot> {
+/// Where letting go of the file `id` at this point of the window puts it: on the canvas, or at a moment of the reel. A
+/// photo over a video lane goes on that track, before or behind the clip that is there.
+fn spot_at(desk: zonda_ui.Desk, id: str, x: f32, y: f32) -> Option<Spot> {
     // While a part of a picture is being marked, the canvas is for that alone.
     if desk.over_canvas != .Some(.Mask) && desk.places.canvas is .Some(r) && r.contains(x, y) && desk.places.lies is .Some(lies) {
         let .Some(at) = lies.slot_local_to_canvas([x - r.x, y - r.y]) else { return .None }
@@ -554,9 +555,30 @@ fn spot_at(desk: zonda_ui.Desk, x: f32, y: f32) -> Option<Spot> {
         let .Timed { timeline } = comp.body else { return .None }
         let raw = part.moment(std.f32.clamp((x - ruler.x) / ruler.w, 0.0, 1.0))
         let on_frame = timeline.frame_rate.frame_to_ticks(timeline.frame_rate.ticks_to_frame_floor(raw) ?? 0) ?? raw
+        if m.project.media.get_view(id) is .Some(media) && media.kind == .Image && video_lane(desk, comp_id, x, y) is .Some((_, seen)) {
+            // A track that only a preview has can't take anything.
+            let track: Option<zonda.doc.Track> = if seen is .Track(track_id) { video_track(timeline, track_id) } else { .None }
+            let clips: Vec<zonda.doc.Clip> = if track is .Some(t) { t.clips.clone() } else { [] }
+            let on: VideoLane = if track is .Some(t) { .Track(t.id.clone()) } else { .Empty }
+            let near = (part.span.to_f64() / ruler.w.to_f64() * zonda_ui.panels.timeline.CLIP_SNAP_PT.to_f64()).to_i64()
+            return .Some(Spot { time: .Some(landing(clips, on_frame, near)), lane: .Some(on) })
+        }
         return .Some(Spot { time: .Some(on_frame) })
     }
     .None
+}
+
+/// The video lane at this point of the window, and where it is.
+fn video_lane(desk: zonda_ui.Desk, comp_id: str, x: f32, y: f32) -> Option<(ui.Rect, VideoLane)> {
+    let .Some(room) = desk.places.lanes else { return .None }
+    let .Some(first) = desk.places.first_lane else { return .None }
+    if !room.contains(x, y) { return .None }
+    // The lanes that are seen are those of what is shown, which may be a preview.
+    let .Some(m) = desk.shown() else { return .None }
+    let .Some(comp) = m.project.compositions.get_view(comp_id) else { return .None }
+    let .Timed { timeline } = comp.body else { return .None }
+    let .Some((at, track)) = zonda_ui.panels.timeline.video_lane_at(timeline, first, y) else { return .None }
+    if track is .Some(id) { .Some((at, .Track(id.clone()))) } else { .Some((at, .Empty)) }
 }
 
 /// A field that went away can't say any more that it lost the keyboard.

@@ -471,8 +471,14 @@ priv fn exact_scaled_ticks(delta: zonda.time.Ticks, rate: zonda.time.Rational) -
 @derive(Copy)
 priv enum SourceLength { Ends(zonda.time.Ticks), Endless, Unknown }
 
+/// Whether the clip shows a photo on a video track: it has no place in a source and no end to run past.
+priv fn is_track_photo(project: zonda.doc.Project, kind: zonda.doc.TrackKind, clip: zonda.doc.Clip) -> bool {
+    kind is .Video && project.media.get_view(clip.media_id) is .Some(media) && media.kind is .Image
+}
+
 /// How long what a clip shows is. A picture has no end, nor does a transcript that doesn't say.
 priv fn source_length(project: zonda.doc.Project, kind: zonda.doc.TrackKind, clip: zonda.doc.Clip) -> SourceLength {
+    if is_track_photo(project, kind, clip) { return .Endless }
     match kind {
         .Video => if project.media.get_view(clip.media_id) is .Some(media) && media.duration is .Some(long) { .Ends(long) } else { .Unknown }
         .Caption => if project.transcripts.get_view(clip.media_id) is .Some(words) { if words.duration > zonda.time.ZERO { .Ends(words.duration) } else { .Endless } } else { .Unknown }
@@ -545,7 +551,7 @@ pub fn build_split_clip_transaction(
     if source_advance.as_i64() <= 0i64 {
         return .None
     }
-    let rsi_res = try clip.source_in.checked_add(source_advance)
+    let rsi_res = try clip.source_in.checked_add(if is_track_photo(project, track.kind, clip) { zonda.time.ZERO } else { source_advance })
     let .Ok(right_source_in) = rsi_res else { return .None }
     if !source_bounds_fit(project, track.kind, clip, left_dur, clip.source_in)
         || !source_bounds_fit(project, track.kind, clip, right_dur, right_source_in) {
@@ -569,7 +575,7 @@ pub fn build_split_clip_transaction(
 
 /// Builds an atomic `Command.TrimClip` `Transaction` trimming the clip's in-point to exact
 /// `new_timeline_in` ticks while keeping the out-point anchored and advancing `source_in` by the
-/// exact rational delta.
+/// exact rational delta. A photo on a video track keeps `source_in` 0.
 pub fn build_trim_clip_in_transaction(
     project: zonda.doc.Project,
     composition_id: str,
@@ -590,7 +596,9 @@ pub fn build_trim_clip_in_transaction(
     let dur_res = try range.end.checked_sub(new_timeline_in)
     let .Ok(new_duration) = dur_res else { return .None }
 
-    let new_source_in = if new_timeline_in.as_i64() > range.start.as_i64() {
+    let new_source_in = if is_track_photo(project, track.kind, clip) {
+        zonda.time.ZERO
+    } else if new_timeline_in.as_i64() > range.start.as_i64() {
         let delta_res = try new_timeline_in.checked_sub(range.start)
         let .Ok(delta) = delta_res else { return .None }
         let .Some(src_delta) = exact_scaled_ticks(delta, clip.playback_rate) else { return .None }
@@ -1069,6 +1077,7 @@ priv fn film_ticks(source: i64, rate: zonda.time.Rational) -> i64 {
 /// The earliest start of the clip and its latest end that its medium has something for. An end that has
 /// nothing more can only go inwards.
 priv fn source_limits(project: zonda.doc.Project, kind: zonda.doc.TrackKind, clip: zonda.doc.Clip) -> (i64, i64) {
+    if is_track_photo(project, kind, clip) { return (0, std.i64.MAX) }
     let start = clip.timeline_in.value
     let first = start.saturating_sub(film_ticks(clip.source_in.value, clip.playback_rate))
     let there = match source_length(project, kind, clip) { .Endless => return (first, std.i64.MAX), .Ends(long) => long.value, .Unknown => 0i64 }

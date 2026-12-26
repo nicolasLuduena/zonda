@@ -1,0 +1,61 @@
+/// A photo between the clips of a video track: pulled longer than it was, cut, moved and taken out.
+namespace zonda_ui.panels.timeline
+
+/// The project with a photo of half a second behind the video, both on the video track, in a reel of ten seconds.
+priv fn with_photo() -> str fails { zonda.doc.DocError } {
+    let project = zonda.doc.Project.from_json_str(MULTITRACK_PROJECT_JSON)?
+    let .Some(comp) = project.compositions.lookup("comp-reel") else { return "" }
+    let .Timed { timeline } = comp.body else { return "" }
+    timeline.duration = zonda.time.Ticks.new(zonda.time.TICKS_PER_SECOND * 10)
+    timeline.tracks[0].clips.push(zonda.doc.Clip { id: "photo", name: "Beach", media_id: "media-overlay", timeline_in: tenths(30), duration: tenths(5), ..timeline.tracks[0].clips[0].clone() })
+    project.compositions.insert("comp-reel", zonda.doc.Composition { id: comp.id, name: comp.name, body: .Timed { timeline: move timeline } })
+    project.to_json_pretty()?
+}
+
+priv fn tenths(n: i64) -> zonda.time.Ticks { zonda.time.Ticks.new(n * zonda.time.TICKS_PER_SECOND / 10) }
+
+/// Pulls the picked clip by `by` of the lane, held at `hold` points from its start, or from its end when that is negative.
+priv fn pull(mut s: probe.Stage<zonda_ui.Shell, zonda_ui.Msg>, key: str, hold: f64, by: f64) -> zonda.proto.Command fails { probe.Refused, zonda.proto.ProtoError } {
+    let r = s.get(key)?.rect
+    let rail = s.get("timeline-lane-video-rail")?.rect
+    let x = if hold < 0.0 { r[0] + r[2] + hold } else { r[0] + hold }
+    s.play("[{\"type\": \"drag\", \"x\": $x, \"y\": ${r[1] + r[3] / 2.0}, \"dx\": ${rail[2] * by}, \"dy\": 0, \"dur\": 0.1}]")?
+    let all = take_edit_transactions(mut s)?
+    if all.len() != 1 || all[0].commands.len() != 1 { fail probe.Refused { why: "${all.len()} edits of $key" } }
+    all[0].commands[0].clone()
+}
+
+test "a photo on the video track is pulled longer at both ends, and a video no longer than its file" {
+    let s = make_stage_with_json(with_photo()?, "/projects/CampaignStudio", "en", .Some("a-reel"))?
+    // By two seconds each way, four times as long as it was.
+    let .TrimClip { clip_id, timeline_in, duration, source_in, .. } = pull(mut s, "timeline-clip-photo", -3.0, 0.2)? else { assert false; return }
+    assert clip_id == "photo" && timeline_in == tenths(30) && source_in == zonda.time.ZERO && duration > tenths(24) && duration < tenths(26)
+    let .TrimClip { timeline_in: early, duration: long, source_in: none, .. } = pull(mut s, "timeline-clip-photo", 3.0, -0.15)? else { assert false; return }
+    assert early > tenths(14) && early < tenths(16) && early.value + long.value == tenths(35).value && none == zonda.time.ZERO
+    // Shorter at the start, its place in the file still is none.
+    let .TrimClip { source_in: still, timeline_in: late, .. } = pull(mut s, "timeline-clip-photo", 3.0, 0.02)? else { assert false; return }
+    assert late > tenths(30) && still == zonda.time.ZERO
+    // It ends where the video begins that it is pulled into.
+    let .TrimClip { timeline_in: beside, .. } = pull(mut s, "timeline-clip-photo", 3.0, -0.29)? else { assert false; return }
+    assert beside == tenths(10)
+    // The video has two seconds.
+    let .TrimClip { clip_id: film, duration: most, .. } = pull(mut s, "timeline-clip-clip-v1", -3.0, 0.18)? else { assert false; return }
+    assert film == "clip-v1" && most == tenths(20)
+}
+
+test "a photo on the video track is cut, moved and taken out like a video" {
+    let s = make_stage_with_json(with_photo()?, "/projects/CampaignStudio", "en", .Some("a-reel"))?
+    s.app.desk.playhead = tenths(32)
+    s.app.panels.timeline.select_timeline_clip("track-v1", "photo", false)
+    assert clip_edits(s.app.desk, s.app.panels.timeline.selected_clip) == TimelineEditAvailability { can_split: true, can_trim_in: true, can_trim_out: true, can_move_left: true, can_move_right: true, can_ripple_delete: true }
+    s.scene.invalidate()
+    s.pass(0.1)
+    s.play("[{\"key\": \"btn-timeline-split\"}]")?
+    let .SplitClip { clip_id, split_at, .. } = take_edit_transactions(mut s)?[0].commands[0] else { assert false; return }
+    assert clip_id == "photo" && split_at == tenths(32)
+    let .MoveClip { clip_id: moved, new_timeline_in, .. } = pull(mut s, "timeline-clip-photo", 14.0, 0.1)? else { assert false; return }
+    assert moved == "photo" && new_timeline_in > tenths(39) && new_timeline_in < tenths(41)
+    let .Some(m) = s.app.desk.mirror else { assert false; return }
+    let .Some(out) = build_ripple_delete_clip_transaction(m.project, TimelineClipRef { composition_id: "comp-reel", track_id: "track-v1", clip_id: "photo" }, "Out") else { assert false; return }
+    assert out.commands[0] is .RippleDelete { .. }
+}
