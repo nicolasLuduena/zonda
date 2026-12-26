@@ -74,6 +74,10 @@ letters are accepted, with new reference pictures.
   - A `TextEngine` keeps up to 32 MiB of painted emojis, because captions are drawn again for each frame.
 - **No global state.** Rust keeps font bytes and a measuring engine in statics. Here whoever draws or
   measures owns a `TextEngine` and a `FontCache`.
+- **`measure_text` also finds the box around the drawn glyphs** (`visual_bounds`), where Rust gave the
+  layout box. The layout box is as wide as `max_width`, so layout diagnostics flagged short texts that
+  were well inside the safe zone. This takes the same work from the frame's budget as drawing the text.
+  When the text is too complex to draw, the bounds of its lines stand in.
 
 ## Evidence
 

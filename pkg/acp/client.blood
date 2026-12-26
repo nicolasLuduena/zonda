@@ -1,13 +1,16 @@
 namespace zonda.acp
 
 /// Pre-rendered session context payload delivered by `AcpSession` in `session/new`
-/// (`_meta.zondaContext`) and `session/prompt` (initial turn and post-Reload refreshes).
+/// (`_meta.zondaContext`) and `session/prompt` (initial turn and post-Reload refreshes). Its
+/// `workspace` goes only into `session/prompt`, whenever that changed.
 @derive(Eq)
 pub struct ClientSessionContext {
     pub fingerprint: str
     pub rendered_markdown: str
     /// Valid JSON encoding of the structured context object placed under `_meta.zondaContext`.
     pub meta_json: str
+    /// What is selected now, which `fingerprint` says nothing about. `.None` when nothing is.
+    pub workspace: Option<RenderedWorkspaceSelection> = .None
 }
 
 /// Result of polling an active ACP prompt turn with a timeout for the next [`TurnItem`].
@@ -26,9 +29,28 @@ pub enum EventPoll {
     TimedOut
 }
 
-@derive(Copy)
 priv struct ActiveTurn {
     request_id: u64
+    /// The fingerprints of the context and the selection that went with it, once it ends well.
+    context_fingerprint: Option<str>
+    workspace_fingerprint: Option<str>
+}
+
+/// What the agent has in its session of a part of Zonda's context.
+@derive(Eq)
+priv enum ToldPart {
+    Nothing
+    Known { fingerprint: str }
+    /// It went with a turn that has not ended well, which the agent may have kept or dropped.
+    Unsure
+}
+
+priv fn ToldPart.has(p: ToldPart, wanted: str) -> bool {
+    match p { .Known { fingerprint } => fingerprint == wanted, .Nothing | .Unsure => false }
+}
+
+priv fn ToldPart.fingerprint(p: ToldPart) -> Option<str> {
+    match p { .Known { fingerprint } => .Some(fingerprint.clone()), .Nothing | .Unsure => .None }
 }
 
 /// A permission request the agent is waiting on: the JSON-RPC `id` (encoded as JSON) to answer
@@ -67,7 +89,8 @@ pub linear struct AcpSession {
     priv closed: bool
     priv shutdown_started: bool
     priv initial_context_fingerprint: Option<str>
-    priv last_prompt_context_fingerprint: Option<str>
+    priv told_context: ToldPart
+    priv told_workspace: ToldPart
     priv session_config: SessionConfigState
     /// The last title the agent sent that nobody has taken yet.
     priv sent_title: Option<str>
@@ -243,7 +266,8 @@ pub fn AcpSession.launch(
         closed: false,
         shutdown_started: false,
         initial_context_fingerprint: .None,
-        last_prompt_context_fingerprint: .None,
+        told_context: .Nothing,
+        told_workspace: .Nothing,
         session_config: SessionConfigState { options: [] },
         sent_title: .None,
         active_turn: .None,
@@ -585,7 +609,9 @@ pub fn AcpSession.child_pid(s: AcpSession) -> u32 { s.child_pid }
 pub fn AcpSession.is_closed(s: AcpSession) -> bool { s.closed }
 pub fn AcpSession.session_config(s: AcpSession) -> SessionConfigState { s.session_config.clone() }
 pub fn AcpSession.initial_context_fingerprint(s: AcpSession) -> Option<str> { s.initial_context_fingerprint.clone() }
-pub fn AcpSession.last_delivered_context_fingerprint(s: AcpSession) -> Option<str> { s.last_prompt_context_fingerprint.clone() }
+/// The context that the agent has in its session, as of the last turn that ended well.
+pub fn AcpSession.last_delivered_context_fingerprint(s: AcpSession) -> Option<str> { s.told_context.fingerprint() }
+pub fn AcpSession.last_delivered_workspace_fingerprint(s: AcpSession) -> Option<str> { s.told_workspace.fingerprint() }
 
 /// Sets a session configuration option (modern `configOptions` or legacy `models`/`modes`),
 /// validating the option and value against the agent's advertised choices first, and returns
@@ -710,19 +736,11 @@ priv fn AcpSession.start_prompt_blocks_with_limit(
         }
     }
 
-    let delivered_fingerprint: Option<str> = match context {
-        .Some(ctx) => {
-            let same = match s.last_prompt_context_fingerprint {
-                .Some(last) => last == ctx.fingerprint,
-                .None => false,
-            }
-            if same { .None } else { .Some(ctx.fingerprint.clone()) }
-        },
-        .None => .None,
-    }
-
-    if delivered_fingerprint.is_some() {
-        if context is .Some(ctx) {
+    // Each part goes only when the agent has not got it yet.
+    let new_context: Option<ClientSessionContext> = .None
+    let new_workspace: Option<RenderedWorkspaceSelection> = .None
+    if context is .Some(ctx) {
+        if !s.told_context.has(ctx.fingerprint) {
             let meta_check = try std.json.Value.parse(ctx.meta_json)
             if meta_check is .Err(bad) {
                 fail AcpError.MalformedJson {
@@ -730,19 +748,27 @@ priv fn AcpSession.start_prompt_blocks_with_limit(
                     reason: bad.format(),
                 }
             }
+            new_context = .Some(ctx.clone())
         }
+        // An agent that may know of a selection must hear that it is gone.
+        let selection = ctx.workspace.clone()
+        if selection.is_none() && !(s.told_workspace is .Nothing) { selection = .Some(RenderedWorkspaceSelection.cleared()) }
+        if selection is .Some(now) && !s.told_workspace.has(now.fingerprint) { new_workspace = .Some(now.clone()) }
     }
 
     let request_id = s.next_id
     s.next_id = sat_add_u64(s.next_id, 1)
 
-    let msg_line = encode_prompt_request_line(request_id, s.session_id, blocks, context, delivered_fingerprint.is_some())
-    if msg_line.len() > outbound_limit && delivered_fingerprint.is_some() {
-        // Preserve the user prompt by omitting optional session context when the combined
-        // message exceeds wire limits; leave `delivered_fingerprint = .None` so context is
-        // retried on a subsequent turn once wire headroom allows.
-        msg_line = encode_prompt_request_line(request_id, s.session_id, blocks, .None, false)
-        delivered_fingerprint = .None
+    let msg_line = encode_prompt_request_line(request_id, s.session_id, blocks, new_context, new_workspace)
+    // The user's prompt goes first. A part left out for its size is not marked as delivered, so a
+    // later turn with room for it brings it.
+    if msg_line.len() > outbound_limit && new_context.is_some() {
+        new_context = .None
+        msg_line = encode_prompt_request_line(request_id, s.session_id, blocks, new_context, new_workspace)
+    }
+    if msg_line.len() > outbound_limit && new_workspace.is_some() {
+        new_workspace = .None
+        msg_line = encode_prompt_request_line(request_id, s.session_id, blocks, new_context, new_workspace)
     }
     if msg_line.len() > outbound_limit {
         fail AcpError.MessageTooLarge {
@@ -762,7 +788,11 @@ priv fn AcpSession.start_prompt_blocks_with_limit(
     s.queued_items.clear()
     s.queue_head = 0
     s.queued_bytes = 0
-    s.active_turn = .Some(ActiveTurn { request_id })
+    // Only a good end of the turn tells that the agent kept what goes with it.
+    let turn = ActiveTurn { request_id, context_fingerprint: .None, workspace_fingerprint: .None }
+    if new_context is .Some(ctx) { turn.context_fingerprint = .Some(ctx.fingerprint.clone()); s.told_context = .Unsure }
+    if new_workspace is .Some(selection) { turn.workspace_fingerprint = .Some(selection.fingerprint.clone()); s.told_workspace = .Unsure }
+    s.active_turn = .Some(move turn)
 
     let write_attempt = try s.write_raw_line_within(msg_line, std.sys.Clock.now() + HANDSHAKE_TIMEOUT_NS)
     if write_attempt is .Err(err) {
@@ -774,10 +804,6 @@ priv fn AcpSession.start_prompt_blocks_with_limit(
             fail AcpError.SessionClosed
         }
         fail err
-    }
-
-    if delivered_fingerprint is .Some(fp) {
-        s.last_prompt_context_fingerprint = .Some(fp)
     }
 }
 
@@ -1364,7 +1390,7 @@ priv fn AcpSession.handle_incoming_json(
     if value.get_view("id") is .Some(id_val) && id_val.as_u64() is .Some(resp_id) {
         let rpc_err = extract_rpc_error(value)
 
-        if s.active_turn is .Some(turn) && turn.request_id == resp_id {
+        if s.active_turn.clone() is .Some(turn) && turn.request_id == resp_id {
             s.pending_permissions.clear()
             s.active_turn = .None
             match move rpc_err {
@@ -1381,6 +1407,10 @@ priv fn AcpSession.handle_incoming_json(
                         .None => .None,
                     }
                     let stop_reason = parse_stop_reason(raw_stop)
+                    if stop_reason is .EndTurn | .MaxTokens {
+                        if turn.context_fingerprint is .Some(fp) { s.told_context = .Known { fingerprint: fp.clone() } }
+                        if turn.workspace_fingerprint is .Some(fp) { s.told_workspace = .Known { fingerprint: fp.clone() } }
+                    }
                     s.push_queued_control(.Item(.Event(.TurnCompleted { stop_reason })))
                     s.push_queued_control(.EndOfTurn)
                 },
@@ -1802,7 +1832,7 @@ priv fn encode_prompt_request_line(
     session_id: str,
     blocks: Vec<PromptContentBlock>,
     context: Option<ClientSessionContext>,
-    include_context: bool,
+    workspace: Option<RenderedWorkspaceSelection>,
 ) -> str {
     let out = std.bytes.Bytes.new()
     out.push_str("{\"jsonrpc\":\"2.0\",\"id\":")
@@ -1811,17 +1841,14 @@ priv fn encode_prompt_request_line(
     out.push_str(std.json.encode(session_id))
     out.push_str(",\"prompt\":[")
     let first = true
-    if include_context {
-        if context is .Some(ctx) {
-            out.push_str("{\"type\":\"text\",\"text\":")
-            out.push_str(std.json.encode(ctx.rendered_markdown))
-            out.push_str(",\"_meta\":{\"zondaRole\":")
-            out.push_str(std.json.encode(SESSION_CONTEXT_PROMPT_ROLE))
-            out.push_str(",\"fingerprint\":")
-            out.push_str(std.json.encode(ctx.fingerprint))
-            out.push_str("}}")
-            first = false
-        }
+    if context is .Some(ctx) {
+        push_role_block_json(mut out, ctx.rendered_markdown, SESSION_CONTEXT_PROMPT_ROLE, ctx.fingerprint)
+        first = false
+    }
+    if workspace is .Some(selection) {
+        if !first { out.push_byte(',') }
+        push_role_block_json(mut out, selection.rendered_markdown, WORKSPACE_SELECTION_PROMPT_ROLE, selection.fingerprint)
+        first = false
     }
     for block in blocks {
         if !first { out.push_byte(',') }
@@ -1829,15 +1856,24 @@ priv fn encode_prompt_request_line(
         block.push_acp_json(mut out)
     }
     out.push_byte(']')
-    if include_context {
-        if context is .Some(ctx) {
-            out.push_str(",\"_meta\":{\"zondaContext\":")
-            out.push_str(ctx.meta_json)
-            out.push_byte('}')
-        }
+    if context is .Some(ctx) {
+        out.push_str(",\"_meta\":{\"zondaContext\":")
+        out.push_str(ctx.meta_json)
+        out.push_byte('}')
     }
     out.push_str("}}")
     out.into_str_lossy()
+}
+
+/// A text block that says which part of Zonda's context it is.
+priv fn push_role_block_json(mut out: std.bytes.Bytes, text: str, role: str, fingerprint: str) {
+    out.push_str("{\"type\":\"text\",\"text\":")
+    out.push_str(std.json.encode(text))
+    out.push_str(",\"_meta\":{\"zondaRole\":")
+    out.push_str(std.json.encode(role))
+    out.push_str(",\"fingerprint\":")
+    out.push_str(std.json.encode(fingerprint))
+    out.push_str("}}")
 }
 
 fn build_merged_env(overrides: Map<str, str>) -> Vec<str> needs { std.sys.Env } {

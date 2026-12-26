@@ -462,16 +462,23 @@ priv fn evaluate_text_layer(
     let mh = measured.size[1]
     validate_measured_size([mw, mh])?
     push_font_fallback(txt.layer_id, move measured.font_fallback, mut state)
-    let aabb = compute_layer_aabb([mw, mh], txt.transform)?
 
+    // Overflow is about the box the text wraps in. Every other check is about what the viewer sees,
+    // which is only the glyphs: the box is as wide as `max_width` however short the text is.
+    let layout_aabb = compute_layer_aabb([mw, mh], txt.transform)?
     push_text_overflow(
         txt.layer_id,
         [mw, mh],
         txt.style.max_width,
         txt.transform,
-        aabb,
+        layout_aabb,
         mut state,
     )
+    validate_visual_bounds(measured.visual_bounds)?
+    if !has_area(measured.visual_bounds) {
+        return
+    }
+    let aabb = compute_visual_aabb(measured.size, measured.visual_bounds, txt.transform)?
     push_out_of_bounds(txt.layer_id, aabb, mut state)
     push_title_safe_zone(txt.layer_id, aabb, mut state)
     if !state.collector.is_truncated() {
@@ -533,21 +540,7 @@ priv fn evaluate_caption_layer(
         layout_aabb,
         mut state,
     )
-    let half_w = 0.5 * mw.to_f64()
-    let half_h = 0.5 * mh.to_f64()
-    let left = measured.visual_bounds[0]
-    let top = measured.visual_bounds[1]
-    let right = measured.visual_bounds[2]
-    let bottom = measured.visual_bounds[3]
-    let aabb = compute_rect_aabb(
-        [
-            left.to_f64() - half_w,
-            top.to_f64() - half_h,
-            right.to_f64() - half_w,
-            bottom.to_f64() - half_h,
-        ],
-        cap.transform,
-    )?
+    let aabb = compute_visual_aabb(measured.size, measured.visual_bounds, cap.transform)?
     push_out_of_bounds(layer_id, aabb, mut state)
     push_title_safe_zone(layer_id, aabb, mut state)
     if !state.collector.is_truncated() {
@@ -1023,6 +1016,42 @@ priv fn compute_layer_aabb(
         }
     }
     compute_rect_aabb(centered_rect(nw, nh), transform)?
+}
+
+priv fn validate_visual_bounds(bounds: [f32; 4]) fails { zonda.proto.ProtoError } {
+    for edge in bounds {
+        if !std.f32.is_finite(edge) {
+            fail .InvalidField {
+                field: "text.measured_size",
+                reason: "measured visual bounds must be finite",
+            }
+        }
+    }
+}
+
+/// Whether `[left, top, right, bottom]` holds anything to see.
+priv fn has_area(bounds: [f32; 4]) -> bool {
+    bounds[2] > bounds[0] && bounds[3] > bounds[1]
+}
+
+/// Box on the canvas around `visual_bounds`, which count from the top left corner of a layout box of
+/// `size`. The transform turns and scales around the center of the layout box, not of what is painted.
+priv fn compute_visual_aabb(
+    size: [f32; 2],
+    visual_bounds: [f32; 4],
+    transform: zonda.doc.Transform2D,
+) -> Aabb fails { zonda.proto.ProtoError } {
+    let half_w = 0.5 * size[0].to_f64()
+    let half_h = 0.5 * size[1].to_f64()
+    compute_rect_aabb(
+        [
+            visual_bounds[0].to_f64() - half_w,
+            visual_bounds[1].to_f64() - half_h,
+            visual_bounds[2].to_f64() - half_w,
+            visual_bounds[3].to_f64() - half_h,
+        ],
+        transform,
+    )?
 }
 
 priv fn centered_rect(width: f32, height: f32) -> [f64; 4] {

@@ -332,6 +332,12 @@ pub enum EvaluatedLayer {
     Transition(EvaluatedTransitionLayer),
 }
 
+/// What a matte reads: a layer, and the matte that cuts that layer out itself.
+pub struct EvaluatedMatteSource {
+    layer: EvaluatedLayer
+    matte: Option<zonda.doc.EvaluatedMatte> = .None
+}
+
 pub struct EvaluatedScene {
     time_ticks: i64 = 0
     composition_id: str
@@ -342,6 +348,10 @@ pub struct EvaluatedScene {
     output_height: u32
     background: ColorRgba
     layers: Vec<EvaluatedLayer>
+    /// The layers that a blend mode or a matte joins with what is under them.
+    compositing: Vec<zonda.doc.LayerCompositing> = []
+    /// What the mattes read.
+    matte_sources: Vec<EvaluatedMatteSource> = []
 }
 
 pub struct EvaluatedFrame {
@@ -354,6 +364,10 @@ pub struct EvaluatedFrame {
     output_height: u32
     background: ColorRgba
     layers: Vec<EvaluatedLayer>
+    /// The layers that a blend mode or a matte joins with what is under them.
+    compositing: Vec<zonda.doc.LayerCompositing> = []
+    /// What the mattes read.
+    matte_sources: Vec<EvaluatedMatteSource> = []
 }
 
 pub fn EvaluatedFrame.from_scene(scene: EvaluatedScene) -> EvaluatedFrame {
@@ -367,7 +381,15 @@ pub fn EvaluatedFrame.from_scene(scene: EvaluatedScene) -> EvaluatedFrame {
         output_height: scene.output_height
         background: scene.background
         layers: clone_layers(scene.layers)
+        compositing: scene.compositing.clone()
+        matte_sources: clone_matte_sources(scene.matte_sources)
     }
+}
+
+priv fn clone_matte_sources(sources: Vec<EvaluatedMatteSource>) -> Vec<EvaluatedMatteSource> {
+    let out: Vec<EvaluatedMatteSource> = []
+    for one in sources { out.push(EvaluatedMatteSource { layer: clone_layer(one.layer), matte: one.matte }) }
+    out
 }
 
 fn clone_fill(f: ShapeFill) -> ShapeFill {
@@ -382,7 +404,7 @@ fn clone_fill(f: ShapeFill) -> ShapeFill {
     }
 }
 
-priv fn clone_layer(l: EvaluatedLayer) -> EvaluatedLayer {
+fn clone_layer(l: EvaluatedLayer) -> EvaluatedLayer {
     match l {
         .Image(v) => .Image(EvaluatedImageLayer {
             layer_id: v.layer_id.clone(), media_id: v.media_id.clone(), asset_path: v.asset_path.clone(),
@@ -408,7 +430,7 @@ priv fn clone_layer(l: EvaluatedLayer) -> EvaluatedLayer {
     }
 }
 
-priv fn clone_layers(layers: Vec<EvaluatedLayer>) -> Vec<EvaluatedLayer> {
+fn clone_layers(layers: Vec<EvaluatedLayer>) -> Vec<EvaluatedLayer> {
     let out: Vec<EvaluatedLayer> = []
     for l in layers { out.push(clone_layer(l)) }
     out
@@ -702,6 +724,50 @@ priv fn parse_layers_cursor(mut arr: std.json.Cursor) -> Vec<EvaluatedLayer> fai
     out
 }
 
+/// The matte of a layer or a source, if it has one.
+priv fn parse_matte_cursor(c: std.json.Cursor) -> Option<zonda.doc.EvaluatedMatte> fails { RenderError } {
+    let found = try { c.opt_field("matte")? } catch { e => fail json_err("matte", e) }
+    let .Some(m) = found else { return .None }
+    let name = try { m.field("mode")?.as_str()? } catch { e => fail json_err("matte.mode", e) }
+    let mode = try { zonda.doc.parse_track_matte_mode(name)? } catch { e => fail RenderError.InvalidField { field: "matte.mode", reason: e.message() } }
+    let place = try { m.opt_field("source")? } catch { e => fail json_err("matte.source", e) }
+    let source: Option<u64> = match place {
+        .Some(at) => .Some(try { at.as_u64()? } catch { e => fail json_err("matte.source", e) }),
+        .None => .None,
+    }
+    .Some(zonda.doc.EvaluatedMatte { mode, source })
+}
+
+priv fn parse_compositing_cursor(picture: std.json.Cursor) -> Vec<zonda.doc.LayerCompositing> fails { RenderError } {
+    let out: Vec<zonda.doc.LayerCompositing> = []
+    let found = try { picture.opt_field("compositing")? } catch { e => fail json_err("compositing", e) }
+    let .Some(arr) = found else { return out }
+    let list = arr
+    loop {
+        let elem = try { list.next_elem()? } catch { e => fail json_err("compositing", e) }
+        let .Some(item) = elem else { break }
+        let layer = try { item.field("layer")?.as_u64()? } catch { e => fail json_err("compositing.layer", e) }
+        let name = try { item.field("blend_mode")?.as_str()? } catch { e => fail json_err("compositing.blend_mode", e) }
+        let blend_mode = try { zonda.doc.parse_blend_mode(name)? } catch { e => fail RenderError.InvalidField { field: "compositing.blend_mode", reason: e.message() } }
+        out.push(zonda.doc.LayerCompositing { layer, blend_mode, matte: parse_matte_cursor(item)? })
+    }
+    out
+}
+
+priv fn parse_matte_sources_cursor(picture: std.json.Cursor) -> Vec<EvaluatedMatteSource> fails { RenderError } {
+    let out: Vec<EvaluatedMatteSource> = []
+    let found = try { picture.opt_field("matte_sources")? } catch { e => fail json_err("matte_sources", e) }
+    let .Some(arr) = found else { return out }
+    let list = arr
+    loop {
+        let elem = try { list.next_elem()? } catch { e => fail json_err("matte_sources", e) }
+        let .Some(item) = elem else { break }
+        let layer = try { item.field("layer")? } catch { e => fail json_err("matte_sources.layer", e) }
+        out.push(EvaluatedMatteSource { layer: parse_layer_cursor(layer)?, matte: parse_matte_cursor(item)? })
+    }
+    out
+}
+
 /// Parses an F7 `Picture` JSON (`{"kind":"scene",...}`, `{"kind":"frame",...}`, or an answer
 /// envelope `{"id":N,"ok":{...}}`).
 pub fn parse_picture_json(text: str) -> Picture fails { RenderError } {
@@ -721,6 +787,8 @@ pub fn parse_picture_json(text: str) -> Picture fails { RenderError } {
     let bg = parse_color_cursor(bg_c)?
     let layers_c = try { cur.field("layers")? } catch { e => fail json_err("layers", e) }
     let layers = parse_layers_cursor(mut layers_c)?
+    let compositing = parse_compositing_cursor(cur)?
+    let matte_sources = parse_matte_sources_cursor(cur)?
 
     if kind == "scene" {
         let time_ticks = try { cur.field("time_ticks")?.as_i64()? } catch { e => fail json_err("time_ticks", e) }
@@ -728,7 +796,7 @@ pub fn parse_picture_json(text: str) -> Picture fails { RenderError } {
         .Scene(EvaluatedScene {
             time_ticks, composition_id: comp_id, page_id,
             canvas_width: cw, canvas_height: ch, output_width: ow, output_height: oh,
-            background: bg, layers: move layers,
+            background: bg, layers: move layers, compositing: move compositing, matte_sources: move matte_sources,
         })
     } else if kind == "frame" {
         let time = try { cur.field("time")?.as_i64()? } catch { e => fail json_err("time", e) }
@@ -736,7 +804,7 @@ pub fn parse_picture_json(text: str) -> Picture fails { RenderError } {
         .Frame(EvaluatedFrame {
             time, composition_id: comp_id, page_id,
             canvas_width: cw, canvas_height: ch, output_width: ow, output_height: oh,
-            background: bg, layers: move layers,
+            background: bg, layers: move layers, compositing: move compositing, matte_sources: move matte_sources,
         })
     } else {
         fail RenderError.InvalidField { field: "kind", reason: "expected `scene` or `frame`, got `${kind}`" }

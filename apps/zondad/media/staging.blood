@@ -1,0 +1,51 @@
+/// `move_from_cache` of `import_media`: a file that an agent made for an import waits in
+/// `<project>/.zonda/cache/`, and goes away once its copy is in `assets/`. Nothing outside that folder
+/// is ever removed.
+namespace zondad
+
+/// A file waiting in the cache, and what it was when it was checked.
+struct StagedSource { path: str, stat: std.sys.Stat }
+
+/// Checks that `source_path` is a regular file in the cache of `project`, which is canonical, and that no
+/// Smart Media in `media` needs it there. The path has to spell out the project's own, and each folder
+/// from there on is looked at, so no link is on it, not even one that leads back into the project.
+fn staged_source(project: str, source_path: str, media: Map<str, zonda.doc.SmartMedia>) -> StagedSource needs { std.sys.Fs } fails { EditError } {
+    try { zonda.doc.validate_no_traversal_str(source_path)? } catch { e => fail EditError.Doc(e) }
+    let elsewhere = "moves only a file inside `<project>/.zonda/cache/`, with no symlink on the way"
+    let path = ""
+    for part in source_path.split("/") { if part != "" && part != "." { path.push("/${part}") } }
+    if !path.starts_with("${project}/${zonda.doc.INTERNALS_DIR_NAME}/${CACHE_DIR_NAME}/") { fail not_staged(elsewhere, source_path) }
+    let at = project.clone()
+    let below = "${path[project.len() + 1..]}"
+    for part in below.split("/") {
+        at.push("/${part}")
+        let entry = try { std.sys.Fs.lstat(at)? } catch { e => fail agent_io(at, e.kind) }
+        if !(entry.kind is .Dir) && (at != path || entry.kind is .Symlink) { fail not_staged(elsewhere, source_path) }
+    }
+    for id in zonda.doc.sorted_keys(media) {
+        let .Some(record) = media.get_cloned(id) else { continue }
+        if !(record.storage is .PathReference) { continue }
+        let used = try zonda.doc.resolve_smart_media_path(project, record)
+        if used is .Ok(at) && at == path {
+            fail not_staged("cannot move a file that Smart Media `${id}` refers to; call `consolidate_media` first", source_path)
+        }
+    }
+    let stat = try { std.sys.Fs.lstat(path)? } catch { e => fail agent_io(path, e.kind) }
+    if !(stat.kind is .File) { fail not_staged("moves only a regular file", source_path) }
+    StagedSource { path, stat }
+}
+
+fn not_staged(why: str, source_path: str) -> EditError {
+    .Refused { status: 400, message: "invalid media request: `move_from_cache` ${why}: ${source_path}" }
+}
+
+/// Removes the file after its import, and answers whether it did. A file that was changed or replaced
+/// since it was checked stays, as its new content may not be in `assets/`.
+fn StagedSource.discard(s: StagedSource) -> bool needs { std.sys.Fs } {
+    // A folder on the way may have become a link.
+    let real = std.sys.Fs.resolve(s.path) ?? return false
+    let now = std.sys.Fs.lstat(s.path) ?? return false
+    if real != s.path || now != s.stat { return false }
+    let removed = try std.sys.Fs.remove(s.path)
+    removed is .Ok(_)
+}

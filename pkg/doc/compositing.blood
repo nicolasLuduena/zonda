@@ -1,0 +1,249 @@
+// How a layer or a clip joins what is under it: its blend mode, and the track matte that cuts it out.
+// The nine modes and the four mattes are those of Bloodshot (`anomalyco/bloodshot`, MIT, © 2026 Anomaly);
+// the drawing is in `apps/render/composite.wgsl`, the notice in `THIRD-PARTY-NOTICES.md`.
+namespace zonda.doc
+
+/// How many mattes may follow each other: a layer cut out by a layer that is itself cut out, and so on.
+pub const MAX_MATTE_CHAIN: u64 = 8
+
+/// How a layer's color joins the color under it.
+@derive(Copy, Eq, Show)
+pub enum BlendMode {
+    Normal
+    Multiply
+    Screen
+    Overlay
+    Add
+    Difference
+    SoftLight
+    Darken
+    Lighten
+}
+
+pub fn BlendMode.as_str(m: BlendMode) -> str {
+    match m {
+        .Normal => "normal",
+        .Multiply => "multiply",
+        .Screen => "screen",
+        .Overlay => "overlay",
+        .Add => "add",
+        .Difference => "difference",
+        .SoftLight => "soft_light",
+        .Darken => "darken",
+        .Lighten => "lighten",
+    }
+}
+
+pub fn parse_blend_mode(s: str) -> BlendMode fails { DocError } {
+    match s {
+        "normal" => .Normal,
+        "multiply" => .Multiply,
+        "screen" => .Screen,
+        "overlay" => .Overlay,
+        "add" => .Add,
+        "difference" => .Difference,
+        "soft_light" => .SoftLight,
+        "darken" => .Darken,
+        "lighten" => .Lighten,
+        _ => fail malformed(.Data, "unknown BlendMode variant `$s`"),
+    }
+}
+
+/// What of the source a track matte reads. `Luma` is the source's brightness times its alpha, so both are 0
+/// where the source draws nothing, and both inverted modes are 1 there.
+@derive(Copy, Eq, Show)
+pub enum TrackMatteMode {
+    Alpha
+    AlphaInverted
+    Luma
+    LumaInverted
+}
+
+pub fn TrackMatteMode.as_str(m: TrackMatteMode) -> str {
+    match m {
+        .Alpha => "alpha",
+        .AlphaInverted => "alpha_inverted",
+        .Luma => "luma",
+        .LumaInverted => "luma_inverted",
+    }
+}
+
+pub fn parse_track_matte_mode(s: str) -> TrackMatteMode fails { DocError } {
+    match s {
+        "alpha" => .Alpha,
+        "alpha_inverted" => .AlphaInverted,
+        "luma" => .Luma,
+        "luma_inverted" => .LumaInverted,
+        _ => fail malformed(.Data, "unknown TrackMatteMode variant `$s`"),
+    }
+}
+
+/// Cuts a layer out by the shape or the brightness of another one.
+///
+/// `source_id` names, for a `Layer`, another layer of the same page, and for a `Clip`, another track of the same
+/// timeline: the clip of that track that plays at the moment cuts. The source cuts whether it is visible or not,
+/// so hiding it leaves only the cut.
+@derive(Eq, Show)
+pub struct TrackMatte {
+    pub mode: TrackMatteMode
+    pub source_id: str
+}
+
+pub fn TrackMatte.validate(m: TrackMatte) fails { DocError } {
+    validate_identifier(m.source_id, "track_matte.source_id")?
+}
+
+pub fn decode_track_matte(mut r: JsonReader) -> TrackMatte fails { DocError } {
+    r.begin_object()?
+    let mode: Option<TrackMatteMode> = .None
+    let source_id: Option<str> = .None
+    let first = true
+    while r.next_key(first)? is .Some(key) {
+        first = false
+        match key {
+            "mode" => {
+                if mode is .Some(_) { fail malformed(.Data, "duplicate field `mode`") }
+                mode = .Some(parse_track_matte_mode(r.read_str()?)?)
+            },
+            "source_id" => {
+                if source_id is .Some(_) { fail malformed(.Data, "duplicate field `source_id`") }
+                source_id = .Some(r.read_str()?)
+            },
+            _ => fail malformed(.Data, "unknown field `$key`"),
+        }
+    }
+    let .Some(mv) = mode else { fail malformed(.Data, "missing field `mode`") }
+    let .Some(sv) = source_id else { fail malformed(.Data, "missing field `source_id`") }
+    TrackMatte { mode: mv, source_id: move sv }
+}
+
+pub fn write_track_matte(m: TrackMatte, mut w: std.json.Writer) {
+    w.begin_object()
+    w.field_str("mode", m.mode.as_str())
+    w.field_str("source_id", m.source_id)
+    w.end_object()
+}
+
+/// A `track_matte` field: an object, or null for none.
+priv fn decode_opt_track_matte(mut r: JsonReader) -> Option<TrackMatte> fails { DocError } {
+    if r.peek() == .Some('n') {
+        r.skip_any_value()?
+        return .None
+    }
+    .Some(decode_track_matte(mut r)?)
+}
+
+/// Writes the two fields only when they say something, so that a document without them stays the same bytes.
+priv fn write_compositing_fields(blend_mode: BlendMode, track_matte: Option<TrackMatte>, mut w: std.json.Writer) {
+    if blend_mode != .Normal { w.field_str("blend_mode", blend_mode.as_str()) }
+    if track_matte is .Some(m) {
+        w.key("track_matte")
+        write_track_matte(m, mut w)
+    }
+}
+
+/// Every matte of the page names another of its layers, and no chain of them closes or gets too long.
+pub fn Page.validate_mattes(p: Page) fails { DocError } {
+    let sources: Vec<(str, Vec<str>)> = []
+    let ids: Set<str> = Set.new()
+    for layer in p.layers {
+        let _ = ids.insert(layer.id.clone())
+        if layer.track_matte is .Some(m) { sources.push((layer.id.clone(), [m.source_id.clone()])) }
+    }
+    if sources.is_empty() { return }
+    validate_matte_graph(sources, ids, "layer", "layer.track_matte")?
+}
+
+/// Every matte of the timeline names another of its tracks. A track counts as cut by the sources of all its clips,
+/// also of clips that never play together, so that moving a clip in time can't close a circle.
+pub fn Timeline.validate_mattes(tl: Timeline) fails { DocError } {
+    let sources: Vec<(str, Vec<str>)> = []
+    let ids: Set<str> = Set.new()
+    for track in tl.tracks {
+        let _ = ids.insert(track.id.clone())
+        let from: Vec<str> = []
+        let named: Set<str> = Set.new()
+        for clip in track.clips {
+            if clip.track_matte is .Some(m) && named.insert(m.source_id.clone()) { from.push(m.source_id.clone()) }
+        }
+        if !from.is_empty() { sources.push((track.id.clone(), move from)) }
+    }
+    if sources.is_empty() { return }
+    validate_matte_graph(sources, ids, "track", "clip.track_matte")?
+}
+
+/// Takes away, round by round, what is cut by nothing that is left. What stays after as many rounds as a chain may
+/// have is in a circle or behind one, or in a chain that is too long. It gives up there: a round looks at every matte,
+/// so a long chain in a document from elsewhere would take the square of its length.
+priv fn validate_matte_graph(sources: Vec<(str, Vec<str>)>, ids: Set<str>, kind: str, field: str) fails { DocError } {
+    for (id, from) in sources {
+        for source in from {
+            if source == id { fail .InvalidField { field: field.clone(), reason: "a $kind cannot be its own track matte" } }
+            if !ids.contains(source) { fail .MissingReference { kind: "track_matte source $kind", id: source.clone() } }
+        }
+    }
+    let open: Set<str> = Set.new()
+    for (id, _) in sources { let _ = open.insert(id.clone()) }
+    let rounds: u64 = 0
+    loop {
+        let next: Set<str> = Set.new()
+        for (id, from) in sources {
+            if !open.contains(id) { continue }
+            for source in from {
+                if open.contains(source) {
+                    let _ = next.insert(id.clone())
+                    break
+                }
+            }
+        }
+        rounds += 1
+        if next.is_empty() { break }
+        if next.len() == open.len() {
+            fail .InvalidField { field: field.clone(), reason: "track mattes cannot form a circle" }
+        }
+        if rounds >= MAX_MATTE_CHAIN {
+            fail .InvalidField { field: field.clone(), reason: "a chain of track mattes can have at most $MAX_MATTE_CHAIN sources" }
+        }
+        open = move next
+    }
+}
+
+/// Whether a layer of the page is cut out by `source_id`.
+pub fn Page.is_matte_source(p: Page, source_id: str) -> bool {
+    for layer in p.layers {
+        if layer.track_matte is .Some(m) && m.source_id == source_id { return true }
+    }
+    false
+}
+
+/// Takes the matte off every layer of the page that `source_id` cuts out, for when that layer goes.
+pub fn Page.without_matte_source(p: Page, source_id: str) -> Page {
+    let out = p.clone()
+    for i in 0..out.layers.len() {
+        if out.layers[i].track_matte is .Some(m) && m.source_id == source_id { out.layers[i].track_matte = .None }
+    }
+    out
+}
+
+/// Whether a clip of the timeline is cut out by the track `source_id`.
+pub fn Timeline.is_matte_source(tl: Timeline, source_id: str) -> bool {
+    for track in tl.tracks {
+        for clip in track.clips {
+            if clip.track_matte is .Some(m) && m.source_id == source_id { return true }
+        }
+    }
+    false
+}
+
+/// Takes the matte off every clip of the timeline that the track `source_id` cuts out, for when that track goes.
+pub fn Timeline.without_matte_source(tl: Timeline, source_id: str) -> Timeline {
+    let out = tl.clone()
+    for i in 0..out.tracks.len() {
+        for j in 0..out.tracks[i].clips.len() {
+            if out.tracks[i].clips[j].track_matte is .Some(m) && m.source_id == source_id {
+                out.tracks[i].clips[j].track_matte = .None
+            }
+        }
+    }
+    out
+}

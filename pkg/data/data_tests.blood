@@ -164,3 +164,143 @@ test "builtin effects have all six known texts and digest lookups" {
         "transition",
     ) is .Some(_)
 }
+
+/// The schema of argument `name` of `tool`, as `tools/list` gives it.
+priv fn argument_schema(tool: str, name: str) -> std.json.Value needs { std.test.Asserts } {
+    let tools = try { std.json.Value.parse(tool_descriptors())? } catch { std.json.Bad { .. } => return .Null }
+    let .List { items } = tools else { assert false; return .Null }
+    for i in 0..items.len() {
+        let .Some(.Str { value: found }) = items.get(i).get_view("name") else { continue }
+        if found != tool { continue }
+        let .Some(input) = items.get(i).get_view("inputSchema") else { continue }
+        let .Some(properties) = input.get_view("properties") else { continue }
+        let .Some(schema) = properties.get_view(name) else { continue }
+        return schema.to_owned()
+    }
+    assert false
+    .Null
+}
+
+/// Each choice of a `oneOf`, as the constant of its `tag` and its required fields.
+priv fn choices(schema: std.json.Value, tag: str) -> Vec<str> needs { std.test.Asserts } {
+    let out: Vec<str> = []
+    let .Some(.List { items }) = schema.get_view("oneOf") else { assert false; return out }
+    for i in 0..items.len() {
+        let item = items.get(i)
+        assert item.get_view("additionalProperties") is .Some(.Bool { value: false })
+        let .Some(properties) = item.get_view("properties") else { assert false; continue }
+        let .Some(tagged) = properties.get_view(tag) else { assert false; continue }
+        let .Some(.Str { value: kind }) = tagged.get_view("const") else { assert false; continue }
+        let .Some(.List { items: required }) = item.get_view("required") else { assert false; continue }
+        let text = "${kind}:"
+        for j in 0..required.len() {
+            let .Str { value: field } = required.get(j) else { assert false; continue }
+            assert properties.get_view(field) is .Some(_)
+            text = "${text} ${field}"
+        }
+        out.push(text)
+    }
+    out
+}
+
+/// The JSON of what each choice of a `oneOf` allows as its `value`.
+priv fn value_schemas(schema: std.json.Value) -> Vec<str> needs { std.test.Asserts } {
+    let out: Vec<str> = []
+    let .Some(.List { items }) = schema.get_view("oneOf") else { assert false; return out }
+    for i in 0..items.len() {
+        let .Some(properties) = items.get(i).get_view("properties") else { assert false; continue }
+        let .Some(value) = properties.get_view("value") else { assert false; continue }
+        out.push(std.json.encode(value.to_owned()))
+    }
+    out
+}
+
+test "shader tools describe their targets and typed params" {
+    assert choices(argument_schema("apply_shader_filter", "target"), "target_kind") == [
+        "page_layer: target_kind composition_id page_id layer_id",
+        "track_clip: target_kind composition_id track_id clip_id",
+    ]
+    let channel = "{\"maximum\":1,\"minimum\":0,\"type\":\"number\"}"
+    for tool in ["apply_shader_filter", "apply_clip_transition"] {
+        let params = argument_schema(tool, "params")
+        let .Some(value) = params.get_view("additionalProperties") else { assert false; continue }
+        assert choices(value, "type") == ["float: type value", "vec2: type value", "vec3: type value", "vec4: type value", "color: type value"]
+        assert params.get_view("maxProperties") is .Some(.Number { value: most }) && most.text == "16"
+        assert value_schemas(value) == [
+            "{\"type\":\"number\"}",
+            "{\"items\":{\"type\":\"number\"},\"maxItems\":2,\"minItems\":2,\"type\":\"array\"}",
+            "{\"items\":{\"type\":\"number\"},\"maxItems\":3,\"minItems\":3,\"type\":\"array\"}",
+            "{\"items\":{\"type\":\"number\"},\"maxItems\":4,\"minItems\":4,\"type\":\"array\"}",
+            "{\"additionalProperties\":false,\"properties\":{\"a\":${channel},\"b\":${channel},\"g\":${channel},\"r\":${channel}},\"required\":[\"r\",\"g\",\"b\",\"a\"],\"type\":\"object\"}",
+        ]
+    }
+}
+
+/// The text of field `name` of `value`.
+priv fn text_of(value: std.json.Value, name: str) -> str { (value.get(name) ?? std.json.Value.Null).as_str() ?? "" }
+
+test "the command index names and describes every command in less than 10 KB" {
+    let all = command_index(.None)
+    assert all == COMMAND_INDEX_JSON && all.len() < 10_000
+    let entries = std.json.Value.parse(all)?.get("variants") ?? std.json.Value.Null
+    let schemas = std.json.Value.parse(command_schema(.None))?.get("oneOf") ?? std.json.Value.Null
+    assert entries.len() > 0 && entries.len() == schemas.len()
+    for i in 0..entries.len() {
+        let entry = entries.at(i) ?? std.json.Value.Null
+        let schema = schemas.at(i) ?? std.json.Value.Null
+        let said = text_of(entry, "description")
+        assert said != "" && !said.contains("\n") && text_of(schema, "description").starts_with(said)
+        assert text_of(entry, "title") == text_of(schema, "title")
+        assert command_schema(.None).contains("\"const\":\"${text_of(entry, "tag")}\"")
+    }
+}
+
+test "the command index is narrowed by the same filters as the schemas" {
+    for filter in ["layer", "AUDIO", "update_clip", "UpdateClip", "not_a_command"] {
+        let entries = std.json.Value.parse(command_index(.Some(filter.clone())))?.get("variants") ?? std.json.Value.Null
+        let schemas = std.json.Value.parse(command_schema(.Some(filter.clone())))?.get("oneOf") ?? std.json.Value.Null
+        assert entries.len() == schemas.len()
+        for i in 0..entries.len() {
+            assert text_of(entries.at(i) ?? std.json.Value.Null, "title") == text_of(schemas.at(i) ?? std.json.Value.Null, "title")
+        }
+    }
+}
+
+test "the tools describe how to ask for all of an answer" {
+    for (tool, name) in [
+        ("dispatch_transaction", "include_diff"), ("apply_shader_filter", "include_diff"), ("apply_clip_transition", "include_diff"),
+        ("apply_platform_preset", "include_diff"), ("apply_caption_style", "include_diff"),
+        ("describe_commands", "summary"), ("describe_commands", "full"), ("inspect_project", "compact"), ("inspect_project", "full"),
+    ] {
+        let schema = argument_schema(tool, name)
+        assert text_of(schema, "type") == "boolean" && text_of(schema, "description") != ""
+    }
+    assert text_of(argument_schema("inspect_project", "sections"), "type") == "array"
+}
+
+/// The description of `tool`, as `tools/list` gives it.
+priv fn tool_description(tool: str) -> str needs { std.test.Asserts } {
+    let tools = try { std.json.Value.parse(tool_descriptors())? } catch { std.json.Bad { .. } => .Null }
+    for i in 0..tools.len() {
+        let entry = tools.at(i) ?? std.json.Value.Null
+        if text_of(entry, "name") == tool { return text_of(entry, "description") }
+    }
+    assert false
+    ""
+}
+
+test "import_media and relink_media say where a file may be, what is copied and where to stage one" {
+    for (tool, path) in [("import_media", "source_path"), ("relink_media", "new_source_path")] {
+        let said = tool_description(tool)
+        for part in ["`${path}` must be inside the Project directory for session-scoped MCP calls", "never mutated", "`assets/`", "`.zonda/cache/`", "`move_from_cache: true`"] {
+            assert said.contains(part)
+        }
+        let about_path = text_of(argument_schema(tool, path), "description")
+        assert about_path.contains("relative to the Project directory") && about_path.contains("require it to be inside the Project directory")
+    }
+    assert tool_description("import_media").contains("copied into `assets/`")
+    assert tool_description("relink_media").contains("not copied into `assets/`")
+    let flag = argument_schema("import_media", "move_from_cache")
+    assert text_of(flag, "type") == "boolean" && flag.get_view("default") is .Some(.Bool { value: false })
+    assert text_of(flag, "description").contains("`<project>/.zonda/cache/`")
+}
