@@ -17,14 +17,17 @@ priv fn hdl_up(mut stage: probe.Stage<zonda_ui.Shell, zonda_ui.Msg>, x: f32, y: 
 priv fn hdl_place(stage: probe.Stage<zonda_ui.Shell, zonda_ui.Msg>, id: str = HERO) -> zonda.doc.Transform2D { stage.app.panels.canvas.effective_selected_layer_transform(id) ?? rot_put(std.f32.NAN) }
 
 priv const WORDS: str = "layer-words"
+/// Another text, that nobody pulls.
+priv const BESIDE: str = "layer-beside"
 
 /// The page with a text on it instead, in place of the picture.
-priv fn hdl_words(place: zonda.doc.Transform2D, max_width: Option<f32>, words: str = "some words that wrap") -> zonda.doc.Project fails { zonda.doc.DocError } {
+priv fn hdl_words(place: zonda.doc.Transform2D, max_width: Option<f32>, words: str = "some words that wrap", beside: bool = false) -> zonda.doc.Project fails { zonda.doc.DocError } {
     let project = rot_project(place)?
     let page = clm_first_page(project, "comp-canvas")?
     let style = zonda.doc.TextStyle { font_family: "Inter", font_size: 24.0, font_weight: 400, color: zonda.doc.ColorRgba.from_u8(255u8, 255u8, 255u8, 255u8), alignment: .Left, max_width }
     page.layers[0].id = WORDS
-    page.layers[0].content = .Text { text: words.clone(), language: "en", style }
+    page.layers[0].content = .Text { text: words.clone(), language: "en", style: style.clone() }
+    if beside { page.layers[1].id = BESIDE; page.layers[1].content = .Text { text: "beside", language: "en", style: zonda.doc.TextStyle { max_width: .None, ..style } } }
     project.compositions.insert("comp-canvas", zonda.doc.Composition { id: "comp-canvas", name: "Canvas Stage", body: .Static { pages: [move page] } })
     project
 }
@@ -284,6 +287,91 @@ test "arrow keys on the side of a text change its width, and those that come ear
     assert rot_answer(mut stage, true) == 1 && hdl_place(stage, WORDS).scale_x > 1.0
     // One that is refused takes those that wait with it.
     assert rot_answer(mut stage, false) == 0 && stage.app.panels.canvas.keys.waits.is_empty()
+}
+
+/// The daemon's picture of the page, with what it says about the texts that don't fit, `(layer, pixels)`.
+priv fn hdl_picture(mut stage: probe.Stage<zonda_ui.Shell, zonda_ui.Msg>, seq: u64, says: Vec<(str, u64)>) fails { zonda.picture.PictureError } {
+    let png = make_solid_rgba_png(2u32, 2u32, [20u8, 24u8, 34u8, 255u8])?
+    let said = ""
+    for (id, by) in says { said = "$said${if said == "" { "" } else { "," }}{\"kind\":\"text_overflow\",\"layer_id\":\"$id\",\"overflow_x_px\":$by.0,\"overflow_y_px\":0.0}" }
+    let reply = "{\"project_dir\":\"/projects/canvas-manipulation\",\"deliverable_id\":\"deliv-canvas\",\"composition_id\":\"comp-canvas\",\"target\":{\"kind\":\"page\",\"page_index\":0},\"show_safe_zones\":false,\"width\":2,\"height\":2,\"relative_path\":\"t.png\",\"output_path\":\"/projects/canvas-manipulation/t.png\",\"mime_type\":\"image/png\",\"png_bytes\":${png.len()},\"sha256\":\"${zonda.doc.sha256_bytes(png.view_of())}\",\"png_base64\":\"${encode_b64_for_test(png.view_of())}\",\"diagnostics\":[$said]}"
+    stage.app.panels.canvas.in_flight_seq = .Some(seq)
+    stage.app.panels.canvas.render_in_flight = true
+    hear(mut stage.app.panels.canvas, .Answer { tag: "canvas-render-frame-$seq", result: .Ok(reply) }, stage.app.desk, mut zonda_ui.Out.new())
+    rot_draw(mut stage)
+}
+
+priv fn hdl_slot(mut stage: probe.Stage<zonda_ui.Shell, zonda_ui.Msg>) -> [f64; 4] fails { probe.Refused } { stage.get("canvas-gpu-viewport")?.rect }
+
+/// What the strip says about a text, or nothing.
+priv fn hdl_badge(mut stage: probe.Stage<zonda_ui.Shell, zonda_ui.Msg>, id: str) -> str { if stage.tree().find(text_overflow_badge_key(id)) is .Some(b) { b.text ?? "" } else { "" } }
+
+/// Whether the frame around the picked text warns.
+priv fn hdl_warns(mut stage: probe.Stage<zonda_ui.Shell, zonda_ui.Msg>) -> bool fails { probe.Refused } { stage.get(text_safe_margin_frame_key(WORDS))?.label == .Some("Text overflow warning") }
+
+test "a picture of the page from before the last key says nothing about how the text fits now, and leaves the page in place" {
+    for beside in [false, true] {
+        let others: Vec<(str, u64)> = if beside { [(BESIDE, 5)] } else { [] }
+        let words = "some words that wrap"
+        let stage = hdl_text_stage(.Some(240.0))?
+        clm_sync_project(mut stage, hdl_words(rot_put(0.0), .Some(240.0), words, beside)?, 2u64)?
+        hdl_picture(mut stage, 70, others)?
+        let slot = hdl_slot(mut stage)?
+        rot_does(mut stage, .Handle { handle: .Right, act: .Nudge(-10.0) })
+        rot_does(mut stage, .Handle { handle: .Right, act: .Nudge(-10.0) })
+        clm_sync_project(mut stage, hdl_words(hdl_place(stage, WORDS), .Some(230.0), words, beside)?, 3u64)?
+        // The second is made of the first one's answer, and the picture of the first comes only then.
+        assert rot_answer(mut stage, true) == 1 && stage.app.panels.canvas.pending_layer_preview is .Some(_)
+        let says = others.clone()
+        says.push((WORDS, 3))
+        hdl_picture(mut stage, 71, says)?
+        assert stage.app.panels.canvas.rendered_key is .Some(k) && k.revision == 3 && stage.app.panels.canvas.rendered_text_overflows.len() == says.len()
+        assert hdl_badge(mut stage, WORDS) == "" && hdl_slot(mut stage)? == slot
+        // What it says about a text that nobody changed counts.
+        assert hdl_badge(mut stage, BESIDE) == (if beside { "Overflow +5×0 px" } else { "" })
+        // Once the project has the second, what the daemon says about it counts.
+        clm_sync_project(mut stage, hdl_words(hdl_place(stage, WORDS), .Some(220.0), words, beside)?, 4u64)?
+        assert rot_answer(mut stage, true) == 0
+        hdl_picture(mut stage, 72, says)?
+        assert hdl_badge(mut stage, WORDS) == "Overflow +3×0 px" && (beside || hdl_slot(mut stage)?[3] < slot[3])
+    }
+}
+
+test "the frame around a text that is dragged warns as soon as it doesn't fit, and the page stays where it is" {
+    // With the strip below the page at the press, and without.
+    for warned in [false, true] {
+        let says: Vec<(str, u64)> = if warned { [(WORDS, 3)] } else { [] }
+        let stage = hdl_text_stage(.Some(240.0))?
+        hdl_know(mut stage)?
+        hdl_picture(mut stage, 71, says)?
+        let slot = hdl_slot(mut stage)?
+        assert hdl_warns(mut stage)? == warned && (hdl_badge(mut stage, WORDS) != "") == warned
+        let (x, y) = hdl_press(mut stage, zonda.canvas_math.SELECTION_BOUNDS_KEY)?
+        for (dx, warns) in [(3.0f32, false), (120.0, true), (3.0, false), (120.0, true)] {
+            hdl_to(mut stage, x + dx, y)
+            assert stage.app.panels.canvas.manipulation.active_drag is .Some(d) && d.moved
+            assert hdl_warns(mut stage)? == warns && hdl_slot(mut stage)? == slot
+            // Without room for it the strip isn't there.
+            assert (hdl_badge(mut stage, WORDS) != "") == (warns && warned)
+        }
+        // Nor does a picture that comes meanwhile move the page.
+        hdl_picture(mut stage, 72, if warned { [] } else { [(WORDS, 3)] })?
+        assert hdl_warns(mut stage)? && hdl_slot(mut stage)? == slot
+        hdl_up(mut stage, x + 120.0, y)
+        assert stage.app.panels.canvas.pending_layer_preview is .Some(_) && hdl_warns(mut stage)? && hdl_badge(mut stage, WORDS) != ""
+    }
+}
+
+test "how far a text that is pulled reaches out is told of its box, which is as wide as it wraps at" {
+    let stage = hdl_text_stage(.Some(240.0))?
+    let (x, y) = hdl_press(mut stage, zonda.canvas_math.ScaleHandle.Right.element_key())?
+    // No line is that wide, but the daemon measures the box too.
+    hdl_to(mut stage, x + 100.0, y)
+    let .Some(width) = hdl_wraps_at(stage) else { assert false; return }
+    let place = hdl_place(stage, WORDS)
+    assert place.x + width * 0.5 > 304.0 && hdl_warns(mut stage)?
+    hdl_up(mut stage, x + 100.0, y)
+    assert hdl_badge(mut stage, WORDS) == "Overflow +${(place.x + width * 0.5 - 304.0).ceil().to_i64()}×0 px"
 }
 
 test "keys that wait for a handle never pull another item, nor anything on a film that plays" {
