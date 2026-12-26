@@ -21,14 +21,14 @@
     "mov,matroska,avi,asf,flv,mpeg,mpegts,mxf,ogg,wav,w64,aiff,caf,mp3,aac,flac,ac3,eac3,amr,ape," \
     "wv," \
     "3dostr,4xm,aa,aax,ac4,ace,acm,act,adf,adp,ads,adx,aea,afc,aix,alaw,alias_pix,alp,amrnb,amrwb," \
-    "anm,apac,apc,apm,apng,aptx,aptx_hd,apv,argo_asf,argo_brp,argo_cvg,asf_o,ast,au,av1,avr,avs," \
+    "anm,apac,apc,apm,apng,aptx,aptx_hd,apv,argo_asf,argo_brp,argo_cvg,asf_o,ast,astc,au,av1,avr,avs," \
     "avs2,avs3,bethsoftvid,bfi,bfstm,bin,bink,binka,bit,bmv,boa,bonk,brender_pix,brstm,c93," \
     "cavsvideo,cdg,cdxl,cine,codec2,daud,dcstr,derf,dfa,dfpwm,dhav,dirac,dnxhd,dsf,dsicin,dss,dts," \
     "dtshd,dv,dxa,ea,ea_cdata,epaf,evc,film_cpk,filmstrip,fits,flic,frm,fsb,fwse,g722,g723_1,g728," \
     "g729,gdv,genh,gif,gsm,gxf,h261,h263,h264,hca,hcom,hevc,hnm,hxvs,iamf,ico,idcin,idf,iff,ifv," \
-    "ilbc,ingenient,ipmovie,ipu,ircam,iss,iv8,ivf,ivr,jpegxl_anim,jv,kux,kvag,laf,lc3,libgme," \
+    "ilbc,ingenient,ipmovie,ipu,ircam,iss,iv8,ivf,ivr,jpeg_mpf,jpegxl_anim,jv,ktx,kux,kvag,laf,lc3,libgme," \
     "libopenmpt,live_flv,lmlm4,loas,luodat,lvf,lxf,m4v,mca,mgsts,mjpeg,mjpeg_2000,mlp,mm,mmf," \
-    "mods,moflex,mpc,mpc8,mpegvideo,mpjpeg,msf,msnwctcp,msp,mtaf,mtv,mulaw,musx,mv,mvi,mxg,nc,nistsphere,nsp,nsv," \
+    "mods,moflex,mpc,mpc8,mpegvideo,mpjpeg,msf,msnwctcp,msp,mtaf,mtv,mulaw,musx,mv,mvi,mvr,mxg,nc,nistsphere,nsp,nsv," \
     "nut,nuv,obu,oma,osq,paf,pdv,pmp,pp_bnk,psxstr,pva,pvf,qcp,qoa,r3d,redspark,rka,rl2,rm,roq," \
     "rpl,rsd,rso,s16le,s337m,s8,sbc,sbg,scd,sdns,sdr2,sds,sdx,ser,sga,shn,siff,simbiosis_imx,sln," \
     "smjpeg,smk,smush,sol,sox,spdif,svag,svs,swf,tak,thp,tiertexseq,tmv,truehd,tta,tty,txd,ty," \
@@ -37,7 +37,7 @@
     "bmp_pipe,cri_pipe,dds_pipe,dpx_pipe,exr_pipe,gem_pipe,gif_pipe,hdr_pipe,j2k_pipe,jpeg_pipe," \
     "jpegls_pipe,jpegxl_pipe,jpegxs_pipe,pam_pipe,pbm_pipe,pcx_pipe,pfm_pipe,pgm_pipe,pgmyuv_pipe," \
     "pgx_pipe,phm_pipe,photocd_pipe,pictor_pipe,png_pipe,ppm_pipe,psd_pipe,qdraw_pipe,qoi_pipe," \
-    "sgi_pipe,sunrast_pipe,svg_pipe,tiff_pipe,vbn_pipe,webp_pipe,xbm_pipe,xpm_pipe,xwd_pipe," \
+    "rw2_pipe,sgi_pipe,sunrast_pipe,svg_pipe,tiff_pipe,vbn_pipe,webp_pipe,xbm_pipe,xpm_pipe,xwd_pipe," \
     "srt,ass"
 
 // The format of a picture that FFmpeg would open with image2, going by its contents alone, or NULL. image2
