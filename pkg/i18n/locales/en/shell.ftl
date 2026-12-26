@@ -1724,6 +1724,7 @@ service-default-cutout-label = Use { $name } for cutouts
 settings-video-words = fal.ai, Kling, API key, generate, clip, movie, cost
 settings-cutout-words = fal.ai, rembg, remove background, matte, transparent, offline
 chat-permission-paid-high = Make this video with “{ $tool }”? That is a cloud service that may charge your account, and a video costs far more than a picture.
+chat-permission-paid-always = Let the AI use “{ $tool }” in this conversation without asking again. Other paid tools and other conversations still ask.
 
 # Plugins and skills
 settings-section-plugins = Plugins & Skills

@@ -139,7 +139,7 @@ fn run(mut f: Front, signals: std.sys.SignalWatcher, folder: str, me: Discovery,
         for _ in 0..MAX_ACTIVE_MEDIA_JOBS {
             workers.push_linear(fork { work_media_jobs(media_queue, done, commit_lock, cancels, own.clone(), waker) })
         }
-        f.turn(signals, folder, me, jobs, agent_status_jobs, agent_install_jobs, agent_update_jobs, agent_sign_in_jobs, service_jobs, service_reads, agent_cells, secret_jobs, edit_jobs, transcript_jobs, transcript_stop, tool_jobs, media_queue, cancels, export_jobs, export_cancel, chat_jobs, live_media, live_plugins, done)
+        f.turn(signals, folder, me, jobs, agent_status_jobs, agent_install_jobs, agent_update_jobs, agent_sign_in_jobs, service_jobs, service_reads, agent_cells, secret_jobs, edit_jobs, transcript_jobs, transcript_stop, tool_jobs, media_queue, cancels, export_jobs, export_cancel, chat_jobs, live_media, live_plugins, done, chats)
         // A worker may be asking us for something, and nobody answers any more.
         f.hang_up_all()
         // An agent that is only starting cannot be told to stop. The system ends it with us.
@@ -311,6 +311,7 @@ fn Front.turn(
     live_media: std.sync.Channel<LiveOrder>,
     live_plugins: std.sync.Channel<LiveOrder>,
     done: std.sync.Channel<Done>,
+    chats: std.sync.Mutex<Chats>,
 ) needs { std.sys.Clock, std.sys.Fs, std.sys.Net, std.sys.Poll, std.sys.Signals } {
     let events: Vec<std.sys.PollEvent> = []
     let next_tick: u64 = 0
@@ -325,9 +326,9 @@ fn Front.turn(
         f.read_clock()
         loop {
             let .Ok(result) = done.try_recv() else { break }
-            f.finished(move result, export_cancel)
+            f.finished(move result, export_cancel, chats)
         }
-        for e in events { f.react(e, signals) }
+        for e in events { f.react(e, signals, chats) }
         f.give_edits(edit_jobs)
         f.give_live(live_media, live_plugins)
         let given_transcripts = std.mem.take(mut f.transcript_jobs)
@@ -394,7 +395,7 @@ fn Front.turn(
 }
 
 /// Gives one event to whom it is for, if they are still there.
-fn Front.react(mut f: Front, e: std.sys.PollEvent, signals: std.sys.SignalWatcher) needs { std.sys.Fs, std.sys.Clock, std.sys.Net, std.sys.Poll, std.sys.Signals } {
+fn Front.react(mut f: Front, e: std.sys.PollEvent, signals: std.sys.SignalWatcher, chats: std.sync.Mutex<Chats>) needs { std.sys.Fs, std.sys.Clock, std.sys.Net, std.sys.Poll, std.sys.Signals } {
     let raw = e.token.raw
     let slot = raw & 0xffff_ffff
     match raw >> 56 {
@@ -404,7 +405,7 @@ fn Front.react(mut f: Front, e: std.sys.PollEvent, signals: std.sys.SignalWatche
             f.accepting = false
         },
         KIND_SIGNAL => while (std.sys.Signals.try_recv(signals) ?? .None) is .Some(_) { f.stopping = true },
-        KIND_CLIENT => if slot < f.clients.len() && token(KIND_CLIENT, f.clients[slot].serial, slot) == e.token && f.clients[slot].fd >= 0 { f.client_ready(slot, e) },
+        KIND_CLIENT => if slot < f.clients.len() && token(KIND_CLIENT, f.clients[slot].serial, slot) == e.token && f.clients[slot].fd >= 0 { f.client_ready(slot, e, chats) },
         _ => (),
     }
 }

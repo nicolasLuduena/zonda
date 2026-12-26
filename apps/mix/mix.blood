@@ -390,6 +390,18 @@ pub fn compute_span_source_window(
     source_in: zonda.time.Ticks,
     playback_rate: zonda.time.Rational,
 ) -> Option<(u64, u64)> fails { MixError } {
+    span_source_window(0u64, total_frames_u64, timeline_in, duration, source_in, playback_rate)?
+}
+
+/// The same for the timeline frames from `first_frame` up to `total_frames_u64` only.
+priv fn span_source_window(
+    first_frame: u64,
+    total_frames_u64: u64,
+    timeline_in: zonda.time.Ticks,
+    duration: zonda.time.Ticks,
+    source_in: zonda.time.Ticks,
+    playback_rate: zonda.time.Rational,
+) -> Option<(u64, u64)> fails { MixError } {
     let dst_start_u64 = ticks_to_sample_floor(timeline_in, TARGET_AUDIO_SAMPLE_RATE)?
     let clip_end_ticks = try {
         timeline_in.checked_add(duration)?
@@ -398,12 +410,23 @@ pub fn compute_span_source_window(
     }
     let raw_dst_end = ticks_to_sample_floor(clip_end_ticks, TARGET_AUDIO_SAMPLE_RATE)?
     let dst_end_u64 = if raw_dst_end < total_frames_u64 { raw_dst_end } else { total_frames_u64 }
-    if dst_end_u64 <= dst_start_u64 {
+    // Frames of the span that come before the first one asked for.
+    let skipped = first_frame.saturating_sub(dst_start_u64)
+    if dst_end_u64 <= dst_start_u64 || skipped >= dst_end_u64 - dst_start_u64 {
         return .None
     }
 
     let span_frames = dst_end_u64 - dst_start_u64
     let src_start_u64 = ticks_to_sample_floor(source_in, TARGET_AUDIO_SAMPLE_RATE)?
+    let window_start_u64 = if is_unit_rate(playback_rate) {
+        try {
+            src_start_u64.checked_add(skipped)?
+        } catch {
+            std.Overflow { .. } => fail MixError.Time(zonda.time.TimeError.Overflow),
+        }
+    } else {
+        rational_sample_position(src_start_u64, skipped, playback_rate.num().to_u64(), playback_rate.den().to_u64())?.0
+    }
     let window_end_u64 = if is_unit_rate(playback_rate) {
         try {
             src_start_u64.checked_add(span_frames)?
@@ -422,7 +445,7 @@ pub fn compute_span_source_window(
             std.Overflow { .. } => fail MixError.Time(zonda.time.TimeError.Overflow),
         }
     }
-    .Some((src_start_u64, window_end_u64))
+    .Some((window_start_u64, window_end_u64))
 }
 
 priv fn read_sanitized_stereo_frame(samples: [f32], idx: u64) -> (f64, f64) {
@@ -442,8 +465,11 @@ priv fn read_sanitized_stereo_frame(samples: [f32], idx: u64) -> (f64, f64) {
     (l, r)
 }
 
+/// Adds a clip to `acc`, whose first frame is the timeline's `first_frame` and whose last one comes
+/// before `total_frames_u64`. `pcm` starts at the source frame `window_start_u64`.
 priv fn accumulate_clip_window(
     mut acc: [f64],
+    first_frame: u64,
     total_frames_u64: u64,
     pcm: StereoPcmBuffer,
     window_start_u64: u64,
@@ -473,16 +499,19 @@ priv fn accumulate_clip_window(
     let gain = gain_f32.to_f64()
     let span_frames = dst_end_u64 - dst_start_u64
     let pcm_view = pcm.samples.view_of()
+    let skipped = first_frame.saturating_sub(dst_start_u64)
+    // Where frame `skipped` of the span goes.
+    let dst_first = dst_start_u64.saturating_add(skipped).saturating_sub(first_frame)
 
     if is_unit_rate(playback_rate) {
-        let local_start = src_start_u64.saturating_sub(window_start_u64)
-        for k in 0..span_frames {
-            let local_frame = local_start.saturating_add(k)
+        let local_start = src_start_u64.saturating_add(skipped).saturating_sub(window_start_u64)
+        for k in skipped..span_frames {
+            let local_frame = local_start.saturating_add(k - skipped)
             if local_frame >= src_frames {
                 break
             }
             let src_idx = local_frame.saturating_mul(2u64)
-            let dst_idx = dst_start_u64.saturating_add(k).saturating_mul(2u64)
+            let dst_idx = dst_first.saturating_add(k - skipped).saturating_mul(2u64)
             let (l, r) = read_sanitized_stereo_frame(pcm_view, src_idx)
             if dst_idx.saturating_add(1u64) < acc.len() {
                 acc[dst_idx] = acc[dst_idx] + l * gain
@@ -493,7 +522,7 @@ priv fn accumulate_clip_window(
         let rate_num = playback_rate.num().to_u64()
         let rate_den = playback_rate.den().to_u64()
         let rate_den_f64 = rate_den.to_f64()
-        for k in 0..span_frames {
+        for k in skipped..span_frames {
             let (abs_idx0, rem) = rational_sample_position(src_start_u64, k, rate_num, rate_den)?
             if abs_idx0 < window_start_u64 {
                 continue
@@ -513,7 +542,7 @@ priv fn accumulate_clip_window(
                 )
                 (l0 + (l1 - l0) * frac, r0 + (r1 - r0) * frac)
             }
-            let dst_idx = dst_start_u64.saturating_add(k).saturating_mul(2u64)
+            let dst_idx = dst_first.saturating_add(k - skipped).saturating_mul(2u64)
             if dst_idx.saturating_add(1u64) < acc.len() {
                 acc[dst_idx] = acc[dst_idx] + l * gain
                 acc[dst_idx + 1] = acc[dst_idx + 1] + r * gain
@@ -591,6 +620,7 @@ pub fn mix_pcm_clips(
     for clip in clips {
         accumulate_clip_window(
             mut acc.items.slice_mut(0, total_samples),
+            0u64,
             total_frames_u64,
             clip.pcm,
             0u64,
@@ -618,6 +648,138 @@ priv enum SourceAudioProbeStatus {
     HasAudio
     NoAudioStream
     OptionalDecodeFailed
+}
+
+/// Decodes the part of `span` on the timeline frames `[first_frame, total_frames_u64)` and adds it to
+/// `acc`, which holds those frames, or nothing until the first span that has sound. `source_status`
+/// remembers which files have any.
+priv fn add_span(
+    project_dir: str,
+    project: zonda.doc.Project,
+    span: zonda.doc.EvaluatedAudioSpan,
+    first_frame: u64,
+    total_frames_u64: u64,
+    mut acc: Vec<f64>,
+    mut source_status: Map<str, SourceAudioProbeStatus>,
+) needs { MixFfi, std.sys.Fs } fails { MixError } {
+    let total_samples = (total_frames_u64 - first_frame) * TARGET_AUDIO_CHANNELS.to_u64()
+    if !std.f32.is_finite(span.effective_gain) || span.effective_gain < 0.0f32 {
+        fail MixError.EncodeFailed {
+            message: "clip gain ${span.effective_gain} must be finite and non-negative",
+        }
+    }
+    let .Some(media) = project.media.get_view(span.media_id) else {
+        fail MixError.Doc(zonda.doc.DocError.MissingReference {
+            kind: "smart_media",
+            id: span.media_id.clone(),
+        })
+    }
+    let canon_res = try zonda.doc.resolve_smart_media_path(project_dir, media)
+    let canonical_source = match canon_res {
+        .Ok(p) => p,
+        .Err(e) => fail MixError.Doc(e),
+    }
+
+    let cached = source_status.get_view(canonical_source)
+    match cached {
+        .Some(.NoAudioStream) => {
+            if !span.optional_video_audio {
+                fail MixError.NoAudioStream { path: canonical_source }
+            }
+            return
+        },
+        .Some(.OptionalDecodeFailed) => {
+            if span.optional_video_audio {
+                return
+            }
+        },
+        .Some(.HasAudio) | .None => {},
+    }
+
+    let maybe_win = span_source_window(
+        first_frame,
+        total_frames_u64,
+        span.timeline_in,
+        span.duration,
+        span.source_in,
+        span.playback_rate,
+    )?
+    let .Some((window_start, window_end)) = maybe_win else {
+        if !span.optional_video_audio {
+            let already_has = match source_status.get_view(canonical_source) {
+                .Some(.HasAudio) => true,
+                _ => false,
+            }
+            if !already_has {
+                let _ = probe_audio(canonical_source)?
+                source_status.insert(canonical_source.clone(), SourceAudioProbeStatus.HasAudio)
+            }
+        }
+        return
+    }
+
+    if span.effective_gain == 0.0f32 {
+        if !span.optional_video_audio {
+            let already_has = match source_status.get_view(canonical_source) {
+                .Some(.HasAudio) => true,
+                _ => false,
+            }
+            if !already_has {
+                let _ = probe_audio(canonical_source)?
+                source_status.insert(canonical_source.clone(), SourceAudioProbeStatus.HasAudio)
+            }
+        }
+        return
+    }
+
+    let dec_res = try decode_audio_window_48k_stereo(
+        canonical_source,
+        window_start,
+        .Some(window_end),
+    )
+    match dec_res {
+        .Ok(window_pcm) => {
+            source_status.insert(canonical_source.clone(), SourceAudioProbeStatus.HasAudio)
+            if acc.is_empty() { acc = alloc_zero_f64s(total_samples) }
+            accumulate_clip_window(
+                mut acc.items.slice_mut(0, total_samples),
+                first_frame,
+                total_frames_u64,
+                window_pcm,
+                window_start,
+                span.timeline_in,
+                span.duration,
+                span.source_in,
+                span.playback_rate,
+                span.effective_gain,
+            )?
+        },
+        .Err(err) => {
+            match err {
+                .NoAudioStream { .. } => {
+                    if span.optional_video_audio {
+                        source_status.insert(
+                            canonical_source.clone(),
+                            SourceAudioProbeStatus.NoAudioStream,
+                        )
+                    } else {
+                        fail err
+                    }
+                },
+                .OpenFailed { .. } | .DecodeFailed { .. } | .UnsupportedFormat { .. } => {
+                    if span.optional_video_audio {
+                        source_status.insert(
+                            canonical_source.clone(),
+                            SourceAudioProbeStatus.OptionalDecodeFailed,
+                        )
+                    } else {
+                        fail err
+                    }
+                },
+                _ => fail err,
+            }
+        },
+    }
 }
 
 /// Decodes, resamples, and mixes every active audio span in an `EvaluatedAudioPlan` (including
@@ -665,131 +827,13 @@ pub fn mix_audio_plan(
     }
 
     let source_status: Map<str, SourceAudioProbeStatus> = Map.new()
-    let has_acc = plan.has_explicit_audio_tracks
-    let acc: Vec<f64> = if has_acc { alloc_zero_f64s(total_samples) } else { [] }
+    let acc: Vec<f64> = if plan.has_explicit_audio_tracks { alloc_zero_f64s(total_samples) } else { [] }
 
     for span in plan.spans {
-        if !std.f32.is_finite(span.effective_gain) || span.effective_gain < 0.0f32 {
-            fail MixError.EncodeFailed {
-                message: "clip gain ${span.effective_gain} must be finite and non-negative",
-            }
-        }
-        let .Some(media) = project.media.get_view(span.media_id) else {
-            fail MixError.Doc(zonda.doc.DocError.MissingReference {
-                kind: "smart_media",
-                id: span.media_id.clone(),
-            })
-        }
-        let canon_res = try zonda.doc.resolve_smart_media_path(project_dir, media)
-        let canonical_source = match canon_res {
-            .Ok(p) => p,
-            .Err(e) => fail MixError.Doc(e),
-        }
-
-        let cached = source_status.get_view(canonical_source)
-        match cached {
-            .Some(.NoAudioStream) => {
-                if !span.optional_video_audio {
-                    fail MixError.NoAudioStream { path: canonical_source }
-                }
-                continue
-            },
-            .Some(.OptionalDecodeFailed) => {
-                if span.optional_video_audio {
-                    continue
-                }
-            },
-            .Some(.HasAudio) | .None => {},
-        }
-
-        let maybe_win = compute_span_source_window(
-            total_frames_u64,
-            span.timeline_in,
-            span.duration,
-            span.source_in,
-            span.playback_rate,
-        )?
-        let .Some((window_start, window_end)) = maybe_win else {
-            if !span.optional_video_audio {
-                let already_has = match source_status.get_view(canonical_source) {
-                    .Some(.HasAudio) => true,
-                    _ => false,
-                }
-                if !already_has {
-                    let _ = probe_audio(canonical_source)?
-                    source_status.insert(canonical_source.clone(), SourceAudioProbeStatus.HasAudio)
-                }
-            }
-            continue
-        }
-
-        if span.effective_gain == 0.0f32 {
-            if !span.optional_video_audio {
-                let already_has = match source_status.get_view(canonical_source) {
-                    .Some(.HasAudio) => true,
-                    _ => false,
-                }
-                if !already_has {
-                    let _ = probe_audio(canonical_source)?
-                    source_status.insert(canonical_source.clone(), SourceAudioProbeStatus.HasAudio)
-                }
-            }
-            continue
-        }
-
-        let dec_res = try decode_audio_window_48k_stereo(
-            canonical_source,
-            window_start,
-            .Some(window_end),
-        )
-        match dec_res {
-            .Ok(window_pcm) => {
-                source_status.insert(canonical_source.clone(), SourceAudioProbeStatus.HasAudio)
-                if !has_acc {
-                    acc = alloc_zero_f64s(total_samples)
-                    has_acc = true
-                }
-                accumulate_clip_window(
-                    mut acc.items.slice_mut(0, total_samples),
-                    total_frames_u64,
-                    window_pcm,
-                    window_start,
-                    span.timeline_in,
-                    span.duration,
-                    span.source_in,
-                    span.playback_rate,
-                    span.effective_gain,
-                )?
-            },
-            .Err(err) => {
-                match err {
-                    .NoAudioStream { .. } => {
-                        if span.optional_video_audio {
-                            source_status.insert(
-                                canonical_source.clone(),
-                                SourceAudioProbeStatus.NoAudioStream,
-                            )
-                        } else {
-                            fail err
-                        }
-                    },
-                    .OpenFailed { .. } | .DecodeFailed { .. } | .UnsupportedFormat { .. } => {
-                        if span.optional_video_audio {
-                            source_status.insert(
-                                canonical_source.clone(),
-                                SourceAudioProbeStatus.OptionalDecodeFailed,
-                            )
-                        } else {
-                            fail err
-                        }
-                    },
-                    _ => fail err,
-                }
-            },
-        }
+        add_span(project_dir, project, span, 0u64, total_frames_u64, mut acc, mut source_status)?
     }
 
-    if !has_acc {
+    if acc.is_empty() {
         return .None
     }
 
