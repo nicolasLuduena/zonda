@@ -278,3 +278,49 @@ test "a filter request may name a color table" {
     assert (try read_apply_shader_filter_body("$head,\"lut\":3}")).is_err()
     assert (try read_apply_shader_filter_body("$head,\"lut_path\":\"assets/a.cube\"}")).is_err()
 }
+
+test "what is wrong with a plugin is told without a key that somebody wrote in it" {
+    provide { Machine } {
+        let td = std.test.TempDir.with_prefix("zondad_plugins_hush_")?
+        defer std.test.TempDir.close_quiet(move td)
+        let cfg = std.path.join(td.path(), "cfg")
+        for dir in ["plugins", "skills"] { std.sys.Fs.make_dir_all(std.path.join(cfg, dir))? }
+        set_mode(cfg, 0o700u32)?
+        let key = "sk-live-A1b2C3d4E5f6G7h8"
+        // One that Zonda keeps, and that looks like any word.
+        let kept = "correcthorsebattery"
+        let store = zonda.secrets.UserSecretStore.load_from_config_dir(cfg)?
+        let _ = store.set_secret("own_key", kept)?
+        let _ = store.save_atomic(cfg)?
+        let tool = tool_named("own.tool", .ImageGen).to_json_str()
+        assert tool.starts_with("{") && tool.contains("\"image_gen\"")
+        let files = [
+            ("name.json", tool.replace("{\"schema_version\"", "{\"$key\":1,\"schema_version\"")),
+            ("twice.json", tool.replace("{\"schema_version\"", "{\"$key\":1,\"$key\":1,\"schema_version\"")),
+            ("kind.json", tool.replace("\"image_gen\"", "\"$key\"")),
+            ("kept.json", tool.replace("{\"schema_version\"", "{\"$kept\":1,\"schema_version\"")),
+            ("ticks.json", tool.replace("{\"schema_version\"", "{\"a`$key`b\":1,\"schema_version\"")),
+            ("half.json", "{\"schema_version\":1,\"api_key\":\"$key"),
+            ("typo.json", tool.replace("{\"schema_version\"", "{\"colour\":1,\"schema_version\"")),
+            ("$kept.json", "nothing"),
+        ]
+        for (name, text) in files { std.sys.write_text(std.path.join(cfg, "plugins/$name"), text)? }
+        std.sys.write_text(std.path.join(cfg, "skills/one.md"), "---\nname: One\n$key\n---\nx")?
+        std.sys.write_text(std.path.join(cfg, "skills/two.md"), "---\nname: Two\n$key: x\n---\nx")?
+
+        let cache = std.sync.Shared.new_mutex<PluginCache>(PluginCache.new(false))
+        defer { std.sync.Shared.release_mutex<PluginCache>(move cache) }
+        for reload in [false, true] {
+            let registry = load_plugins_response(cache, .None, .None, reload, cfg)?
+            let all = registry.warnings()
+            for name in ["name.json", "twice.json", "kind.json", "kept.json", "ticks.json", "half.json", "typo.json", "one.md", "two.md"] { assert all.any(|one| one.path.ends_with(name)) }
+            assert all.len() == 10
+            for kind in [Option<str>.None, .Some("skills")] {
+                let told = plugins_payload_for_kind(registry, kind)?
+                assert told.contains("\"warnings\":[{") && !told.contains(key) && !told.contains("A1b2C3d4") && !told.contains(kept)
+            }
+            // What was only misspelled is still named.
+            assert all.any(|one| one.path.ends_with("typo.json") && one.message.contains("`colour`"))
+        }
+    }
+}

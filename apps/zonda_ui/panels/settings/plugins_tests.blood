@@ -1,0 +1,244 @@
+/// Plugins & Skills in the settings: what it shows of the daemon's answers, and what it asks for.
+namespace zonda_ui.panels.settings
+
+priv fn a_skill(id: str, source: str, off: bool = false) -> str { "{\"skill\":{\"id\":\"$id\",\"name\":\"The $id\",\"description\":\"Knows $id.\"},\"source\":\"$source\",\"enabled\":${!off},\"disabled_by_global\":$off}" }
+priv fn some_skills(is_off: bool = false) -> str { "{\"skills\":[${a_skill("cutting", "builtin")},${a_skill("own-one", "global", is_off)},${a_skill("theirs", "project")}],\"warnings\":[]}" }
+priv fn a_warning(name: str, code: str, message: str = "unknown field `colour`") -> str { "{\"source\":\"global\",\"path\":\"/config/zonda/plugins/$name\",\"code\":\"$code\",\"message\":\"$message\"}" }
+priv fn warned(all: Vec<str>) -> str { "{\"plugins\":[],\"warnings\":[${std.text.join(all, ",")}]}" }
+
+/// The section with everything in it, for whoever looks at how it is drawn.
+pub fn plugins_states() -> Vec<State> {
+    let skill = zonda_ui.panels.skills.SkillItem { id: "own-one", name: "Own one", description: .Some("Knows it."), source: .Global }
+    let off = zonda_ui.panels.skills.SkillItem { id: "cutting", name: "Cutting", disabled_by_global: true }
+    let warnings = [LoadWarning { path: "/config/zonda/plugins/${i}.json", code: "malformed_manifest", message: "unknown field `colour`" } for i in 0u64..22]
+    let full = Plugins { skills: [skill, off], is_known: true, warnings: .Some(warnings) }
+    let busy = full.clone()
+    busy.toggling = .Some("cutting")
+    busy.is_checking = true
+    let all = [State {}, State { plugins: Plugins { is_known: true, warnings: .Some([]) } }, State { plugins: Plugins { has_failed: true, cannot_warn: true } }, State { plugins: busy }]
+    for at in [AT_SKILLS, AT_SKILLS_FOLDER, AT_PLUGINS_FOLDER] { all.push(State { plugins: full.clone(), said: .Some(Said { at: at.clone(), is_bad: true, text: "It went like this." }) }) }
+    all
+}
+
+/// The section hears it, though its button or switch is off.
+priv fn Bench.send_all_the_same(mut b: Bench, move msg: PluginsMsg) { b.s.app.on(plugins_msg(move msg), mut ui.Cmds.new<zonda_ui.Msg>()); b.rest() }
+
+priv fn Bench.answer_skills(mut b: Bench, text: str) { b.answer("$TAG_SKILLS${b.s.app.panels.settings.plugins.now}", .Ok(text.clone())) }
+priv fn Bench.answer_warnings(mut b: Bench, text: str) { b.answer("$TAG_WARNINGS${b.s.app.panels.settings.plugins.looks}", .Ok(text.clone())) }
+
+/// The section with its skills, and with one file that has a problem.
+priv fn at_plugins(tag: str = "en", w: f32 = 1440.0, h: f32 = 900.0) -> Bench fails { zonda.i18n.Error, zonda.doc.DocError } {
+    let b = at_storage(true, tag, w, h, .Plugins)?
+    b.answer_skills(some_skills())
+    b.answer_warnings(warned([a_warning("broken.json", "malformed_manifest")]))
+    b.s.app.errands.clear()
+    b
+}
+
+const SWITCH: str = "settings-plugins-skill-own-one-switch"
+
+test "the section asks for the skills of every project, and for the warnings of the open one too" {
+    let b = at_storage(false, "en", 1440.0, 900.0, .Plugins)?
+    assert b.asked() == [("GET", "/v1/skills", ""), ("GET", "/v1/plugins", "")]
+    let b = at_storage(true, "en", 1440.0, 900.0, .Plugins)?
+    let dir = b.s.app.desk.project_dir() ?? ""
+    assert dir != "" && b.asked() == [("GET", "/v1/skills", ""), ("GET", "/v1/plugins?project=${zonda.client.percent_encode_query_value(dir)}", "")]
+    assert !b.has(SWITCH) && b.has("settings-plugins-skills-looking")
+    b.answer_skills(some_skills())
+    // Those of the project aren't for every project.
+    assert b.has(SWITCH) && b.has("settings-plugins-skill-cutting") && !b.has("settings-plugins-skill-theirs") && !b.has("settings-plugins-skills-looking")
+    b.answer_warnings(warned([]))
+    assert b.has("settings-plugins-warnings-none")
+    // The files changed.
+    b.s.app.tell(.None, .PluginsChanged)
+    b.rest()
+    assert b.asked().len() == 2
+    // In another section nothing is asked.
+    b.s.app.show(.Settings(.Look))
+    b.s.app.errands.clear()
+    b.s.app.tell(.None, .PluginsChanged)
+    b.rest()
+    assert b.asked().is_empty()
+}
+
+test "a skill is turned off for every project, one at a time, and an older list doesn't turn it on again" {
+    let b = at_plugins()?
+    assert b.s.get(SWITCH)?.checked
+    let older = "$TAG_SKILLS${b.s.app.panels.settings.plugins.now}"
+    b.press(SWITCH)?
+    let asked = b.asked()
+    assert asked.len() == 1 && asked[0].1 == "/v1/skills/toggle" && asked[0].2.contains("\"own-one\"") && asked[0].2.contains("\"enabled\":false") && asked[0].2.contains("\"scope\":\"global\"") && !asked[0].2.contains("project_dir")
+    assert b.is_off(SWITCH) && b.is_off("settings-plugins-skill-cutting-switch")
+    b.send_all_the_same(.Toggle("cutting"))
+    assert b.asked().is_empty()
+    b.answer("${TAG_SKILL}own-one", .Ok(some_skills(true)))
+    assert !b.s.get(SWITCH)?.checked && !b.is_off(SWITCH)
+    // The others hear of it.
+    assert b.s.app.errands.any(|e| e.ask is .TellPluginsChanged) || b.asked().len() == 2
+    b.answer(older, .Ok(some_skills()))
+    assert !b.s.get(SWITCH)?.checked
+
+    // It couldn't be kept.
+    b.press(SWITCH)?
+    b.answer("${TAG_SKILL}own-one", .Err("disk full"))
+    assert !b.s.get(SWITCH)?.checked && b.has("settings-plugins-skills-said") && !b.s.tree().json().contains("disk full")
+}
+
+test "both folders are shown with where they are, and why one can't be opened" {
+    let b = at_plugins()?
+    assert b.is_off("btn-settings-plugins-folder") && b.is_off("btn-settings-plugins-skills-folder")
+    assert b.label("settings-plugins-folder-path") == "~/.config/zonda/plugins" && b.label("settings-plugins-skills-folder-path") == "~/.config/zonda/skills"
+    b.s.app.desk.config_dir = .Some("/config/zonda")
+    b.rest()
+    assert b.label("settings-plugins-skills-folder-path") == "/config/zonda/skills"
+    for (button, tag, which, said) in [("btn-settings-plugins-folder", TAG_PLUGINS_FOLDER, OwnFolder.Plugins, "settings-plugins-folder-said"), ("btn-settings-plugins-skills-folder", TAG_SKILLS_FOLDER, .Skills, "settings-plugins-skills-folder-said")] {
+        b.s.app.errands.clear()
+        b.press(button)?
+        assert b.s.app.errands.len() == 1 && b.s.app.errands[0].ask == zonda_ui.Ask.OpenToolsFolder { tag: tag.clone(), which }
+        b.answer(tag, .Err(WHY_LINK))
+        assert b.has(said) && b.s.tree().json().contains(why_not(b.s.app.desk, WHY_LINK))
+    }
+}
+
+test "the folder of skills is made for its owner only, and is never a link" {
+    provide { std.sys.SystemFs, std.sys.Env.Snapshot, std.sys.Clock.Live } {
+        let root = zonda_ui.own_folder("zonda-skills")?
+        defer { let _ = try std.sys.Fs.remove_tree(root) }
+        assert tools_folder(.Some("$root/config"), .Skills) is .Ok(at) && at.ends_with("/config/skills")
+        assert mode_of("$root/config/skills")? == 0o700u16 && !std.sys.Fs.exists("$root/config/plugins")?
+        std.sys.Fs.remove("$root/config/skills")?
+        std.sys.Fs.create_dir_mode("$root/config/skills", 0o755u32)?
+        assert tools_folder(.Some("$root/config"), .Skills).is_ok() && mode_of("$root/config/skills")? == 0o700u16
+        std.sys.Fs.remove("$root/config/skills")?
+        std.sys.Fs.create_dir_mode("$root/elsewhere", 0o755u32)?
+        for to in ["$root/elsewhere", "$root/gone"] {
+            std.sys.Fs.symlink(to, "$root/config/skills")?
+            assert tools_folder(.Some("$root/config"), .Skills) == .Err(WHY_LINK)
+            std.sys.Fs.remove("$root/config/skills")?
+        }
+        assert !std.sys.Fs.exists("$root/gone")? && mode_of("$root/elsewhere")? == 0o755u16
+        std.sys.write_text("$root/config/skills", "x")?
+        assert tools_folder(.Some("$root/config"), .Skills) == .Err(WHY_FILE)
+        for none in [Option<str>.None, .Some("config"), .Some("/tmp/../etc")] { assert tools_folder(none, .Skills) == .Err(WHY_NONE) }
+    }
+}
+
+test "each problem with a file is told in the person's language, with where it is and what the daemon noted" {
+    let codes = ["manifest_too_large", "malformed_manifest", "malformed_skill", "invalid_manifest", "path_traversal", "too_many_files", "io_error", "something_new"]
+    let told: Vec<str> = []
+    for tag in ["en", "es"] {
+        let b = at_plugins(tag)?
+        b.answer_warnings(warned([a_warning("f$i.json", codes[i]) for i in 0u64..codes.len()]))
+        for i in 0u64..codes.len() {
+            let words = b.label("$WARNING_TEXT$i")
+            assert words.contains("f$i.json") && !words.contains(codes[i]) && !words.contains("settings-plugins") && !told.contains(words)
+            told.push(words)
+            assert b.label("$WARNING_TEXT$i-path") == "/config/zonda/plugins/f$i.json"
+        }
+        assert b.s.tree().json().contains("unknown field `colour`")
+        // What can't be seen is left out, and only the first are shown.
+        b.answer_warnings(warned([a_warning("a\\u202e$i.json", "io_error", "x\\u0007y") for i in 0u64..25]))
+        assert b.has("${WARNING_TEXT}19") && !b.has("${WARNING_TEXT}20") && b.label("settings-plugins-warnings-more").contains("5")
+        assert b.label("${WARNING_TEXT}0-path") == "/config/zonda/plugins/a 0.json"
+    }
+}
+
+test "the folders are read again when somebody asks for it" {
+    let b = at_plugins()?
+    b.press("btn-settings-plugins-check")?
+    let asked = b.asked()
+    assert asked.len() == 1 && asked[0].0 == "POST" && asked[0].1 == "/v1/plugins/reload" && b.is_off("btn-settings-plugins-check")
+    b.answer(TAG_CHECK, .Ok(warned([])))
+    assert b.has("settings-plugins-warnings-none") && !b.is_off("btn-settings-plugins-check")
+    b.press("btn-settings-plugins-check")?
+    b.answer(TAG_CHECK, .Err("no"))
+    assert b.has("settings-plugins-unread") && !b.has("settings-plugins-warnings-none")
+}
+
+/// Selects a word of what is told about the file.
+priv fn Bench.select_warning(mut b: Bench) fails { probe.Refused } {
+    let at = b.s.get("${WARNING_TEXT}0-path")?.rect
+    let (x, y) = (at[0] + 30.0, at[1] + at[3] * 0.5)
+    b.s.play("[{\"type\": \"tap\", \"x\": $x, \"y\": $y, \"hold\": 0.02}, {\"t\": 0.1, \"type\": \"tap\", \"x\": $x, \"y\": $y, \"hold\": 0.02}]")?
+    b.rest()
+}
+
+test "a warning can be selected and copied, until Escape, until it is out of sight or until it is another" {
+    for how in ["escape", "section", "search", "other", "project"] {
+        let b = at_plugins()?
+        b.select_warning()?
+        assert b.s.app.desk.text.selection is .Some(sel) && sel.owner == "${WARNING_TEXT}0-path" && !sel.is_empty()
+        match how {
+            "escape" => b.key("Escape")?
+            "section" => b.press("settings-section-advanced")?
+            "search" => { b.key("f", CTRL)?; b.write("theme")? }
+            "other" => b.answer_warnings(warned([a_warning("another.json", "io_error")]))
+            _ => b.s.app.tell(.None, .ProjectChanged)
+        }
+        b.rest()
+        assert b.s.app.desk.text.selection is .None && b.at() == .Some(if how == "section" { .Advanced } else { .Plugins })
+        if how == "escape" { b.key("Escape")?; assert b.at() is .None }
+    }
+    // The same warnings again leave it alone.
+    let b = at_plugins()?
+    b.select_warning()?
+    b.answer_warnings(warned([a_warning("broken.json", "malformed_manifest")]))
+    assert b.s.app.desk.text.selection is .Some(_)
+}
+
+test "without the daemon nothing can be changed, and what was on its way is let go" {
+    let b = at_plugins()?
+    b.press(SWITCH)?
+    let before = "$TAG_SKILLS${b.s.app.panels.settings.plugins.now}"
+    b.s.app.take_in(.Disconnected { reason: "gone" })
+    b.s.app.show(.Settings(.Plugins))
+    b.rest()
+    b.s.app.errands.clear()
+    assert b.is_off(SWITCH) && b.is_off("btn-settings-plugins-check") && b.has("settings-storage-offline") && b.s.app.panels.settings.plugins.toggling is .None
+    b.send_all_the_same(.Toggle("own-one"))
+    b.send_all_the_same(.CheckAgain)
+    assert b.asked().is_empty()
+    b.answer(before, .Ok("{\"skills\":[]}"))
+    assert b.has(SWITCH)
+    // It is asked again once the daemon is back.
+    b.s.app.take_in(.Connected { pid: 1u32, port: 2u16, picture: zonda_ui.panels.connect.a_picture(true)? })
+    b.s.app.show(.Settings(.Plugins))
+    b.rest()
+    let routes = [route.clone() for (_, route, _) in b.asked()]
+    assert routes.contains("/v1/skills") && routes.any(|one| one.starts_with("/v1/plugins"))
+}
+
+test "every state of the section fits in both sizes of the window and in both languages" {
+    for tag in ["en", "es"] {
+        for (w, h) in [(1440.0f32, 900.0f32), (860.0f32, 560.0f32)] {
+            for state in plugins_states() {
+                let b = at_storage(true, tag, w, h, .Plugins)?
+                b.s.app.panels.settings = state.clone()
+                b.rest()
+                let place = b.s.get("settings-content")?.rect
+                let tree = b.s.tree()
+                assert tree.warnings == []
+                for e in tree.elements {
+                    let name = e.name ?? ""
+                    if name.starts_with("settings-plugins-") || name.starts_with("btn-settings-plugins") { assert e.rect[0] >= place[0] - 0.5 && e.rect[0] + e.rect[2] <= place[0] + place[2] + 0.5 }
+                }
+            }
+        }
+    }
+}
+
+test "what was picked in the search is scrolled to once the skills above it are there" {
+    let b = Bench.open(true, "en", 860.0, 560.0)?
+    b.key(",", CTRL)?
+    b.key("f", CTRL)?
+    b.write("plugin warnings")?
+    b.key("Enter")?
+    assert b.at() == .Some(.Plugins) && !b.s.app.follow_settings(mut b.s.scene)
+    b.answer_skills("{\"skills\":[${std.text.join([a_skill("one-$i", "global") for i in 0u64..12], ",")}]}")
+    b.answer_warnings(warned([]))
+    let _ = b.s.app.follow_settings(mut b.s.scene)
+    b.rest()
+    let place = b.s.get("settings-content")?.rect
+    let at = b.s.get("settings-plugins-warnings")?.rect
+    assert at[1] >= place[1] - 0.5 && at[1] + at[3] <= place[1] + place[3] + 0.5
+}

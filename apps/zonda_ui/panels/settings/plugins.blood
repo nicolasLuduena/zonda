@@ -1,0 +1,230 @@
+/// Plugins & Skills: the skills that every project has, the two folders for one's own, and what in them Zonda could
+/// not use. Here is what the daemon said last, and what is asked of it.
+namespace zonda_ui.panels.settings
+
+/// Which request it was comes after these.
+priv const TAG_SKILLS: str = "settings-plugins-skills:"
+priv const TAG_WARNINGS: str = "settings-plugins-warnings:"
+/// The name of the skill comes after it.
+priv const TAG_SKILL: str = "settings-plugins-skill:"
+priv const TAG_CHECK: str = "settings-plugins-check"
+priv const TAG_PLUGINS_FOLDER: str = "settings-plugins-folder"
+priv const TAG_SKILLS_FOLDER: str = "settings-plugins-skills-folder"
+
+/// How the names of the texts to read begin in this section, and those of the warnings among them.
+const PLUGINS_TEXT: str = "settings-plugins-"
+const WARNING_TEXT: str = "settings-plugins-warning-"
+
+/// Where what came of something is said.
+const AT_SKILLS: str = "plugins-skills"
+const AT_PLUGINS_FOLDER: str = "plugins-folder"
+const AT_SKILLS_FOLDER: str = "plugins-skills-folder"
+
+/// More warnings than these are only counted.
+const MAX_WARNINGS: u64 = 20
+/// No warning is longer than this many characters.
+priv const MAX_WARNING_CHARS: u64 = 600
+
+/// What the daemon passed over in a folder of plugins or skills.
+@derive(Eq, Show, std.Json)
+struct LoadWarning { path: str = "", code: str = "", message: str = "" }
+
+@derive(std.Json)
+priv struct WarningList { warnings: Vec<LoadWarning> = [] }
+
+@derive(Eq, Show)
+pub struct Plugins {
+    skills: Vec<zonda_ui.panels.skills.SkillItem> = []
+    /// Whether the daemon has said which skills there are. Until then none can be changed.
+    is_known: bool = false
+    has_failed: bool = false
+    /// The skill that is being turned on or off.
+    toggling: Option<str> = .None
+    /// Goes up with every request for the skills, and as one begins to change and has changed. An answer to an older
+    /// request is about how things were before.
+    now: u64 = 0
+    warnings: Option<Vec<LoadWarning>> = .None
+    cannot_warn: bool = false
+    /// The same for the warnings.
+    looks: u64 = 0
+    is_checking: bool = false
+}
+
+/// Whether both lists were answered, or can't be had.
+fn Plugins.is_all_here(p: Plugins) -> bool { (p.is_known || p.has_failed) && (p.warnings is .Some(_) || p.cannot_warn) }
+
+pub enum PluginsMsg {
+    Toggle(str)
+    OpenFolder(OwnFolder)
+    /// Has the daemon read the folders again.
+    CheckAgain
+}
+
+/// Asks for all that the section shows, if it is open.
+fn State.load_plugins(mut s: State, desk: zonda_ui.Desk, mut out: zonda_ui.Out) {
+    if desk.overlay != .Some(.Settings(.Plugins)) || !desk.is_connected() { return }
+    // What comes of the change says which skills there are.
+    if s.plugins.toggling is .None {
+        s.plugins.now += 1
+        let route = try zonda_ui.panels.skills.build_list_skills_route(.None, desk.launch.config_dir)
+        if route is .Ok(at) { out.call("$TAG_SKILLS${s.plugins.now}", at) } else { s.plugins.has_failed = true }
+    }
+    if s.plugins.is_checking { return }
+    s.plugins.looks += 1
+    let route = try warnings_route(desk)
+    if route is .Ok(at) { call(desk, mut out, "$TAG_WARNINGS${s.plugins.looks}", at, .None) } else { s.plugins.cannot_warn = true }
+}
+
+/// With those of the open project, which may bring plugins too.
+priv fn warnings_route(desk: zonda_ui.Desk) -> str fails { zonda.client.ClientError } {
+    let params: Vec<(str, str)> = []
+    for (name, dir) in [("project", desk.project_dir()), ("config_dir", desk.launch.config_dir.clone())] {
+        let .Some(path) = dir else { continue }
+        zonda.client.validate_no_traversal(path)?
+        params.push((name.clone(), path.clone()))
+    }
+    zonda.client.build_query_route("/v1/plugins", params)?
+}
+
+priv fn call(desk: zonda_ui.Desk, mut out: zonda_ui.Out, tag: str, route: str, body: Option<str>) {
+    if desk.project_dir() is .Some(_) { out.call_project(desk, tag, route, body) } else { out.call(tag, route, body) }
+}
+
+fn State.on_plugins(mut s: State, msg: PluginsMsg, desk: zonda_ui.Desk, mut out: zonda_ui.Out) {
+    match msg {
+        .OpenFolder(which) => {
+            s.said = .None
+            out.ask(.OpenToolsFolder { tag: if which is .Skills { TAG_SKILLS_FOLDER } else { TAG_PLUGINS_FOLDER }, which })
+        }
+        .Toggle(id) => {
+            // One after the other, so that what is shown is what was answered last.
+            if !desk.is_connected() || !s.plugins.is_known || s.plugins.toggling is .Some(_) { return }
+            for one in s.plugins.skills {
+                if one.id != id { continue }
+                s.said = .None
+                // For every project, whatever the open one says.
+                let body = zonda_ui.panels.skills.build_toggle_skill_body(id, one.disabled_by_global, .Global, .None, desk.launch.config_dir)
+                if body is .Ok(text) {
+                    s.plugins.toggling = .Some(id.clone())
+                    s.plugins.now += 1
+                    out.call("$TAG_SKILL$id", "/v1/skills/toggle", .Some(text))
+                } else { s.say_at(AT_SKILLS, true, desk.say("settings-storage-unsaved")) }
+                return
+            }
+        }
+        .CheckAgain => {
+            if !desk.is_connected() || s.plugins.is_checking { return }
+            let body = try zonda_ui.panels.skills.build_reload_skills_body(desk.project_dir(), desk.launch.config_dir)
+            let .Ok(text) = body else { s.plugins.cannot_warn = true; return }
+            s.plugins.is_checking = true
+            s.plugins.looks += 1
+            call(desk, mut out, TAG_CHECK, "/v1/plugins/reload", .Some(text))
+        }
+    }
+}
+
+/// Whether the event was about this section only.
+fn State.hear_plugins(mut s: State, event: zonda_ui.Event, desk: zonda_ui.Desk, mut out: zonda_ui.Out) -> bool {
+    match event {
+        // Nothing that was asked before is answered any more, or it was about another project.
+        .Connected | .ProjectChanged => {
+            s.plugins.toggling = .None
+            s.plugins.is_checking = false
+            s.take_warnings(.None, desk, mut out)
+            s.load_plugins(desk, mut out)
+        }
+        .Disconnected => { s.plugins.toggling = .None; s.plugins.is_checking = false; s.plugins.now += 1; s.plugins.looks += 1 }
+        .EventsMissed | .PluginsChanged => s.load_plugins(desk, mut out)
+        .Refused { tag, .. } => { if tag == TAG_CHECK { s.plugins.is_checking = false } }
+        .Answer { tag, result } => return s.hear_plugins_answer(tag, result, desk, mut out)
+        _ => {}
+    }
+    false
+}
+
+priv fn State.hear_plugins_answer(mut s: State, tag: str, result: Result<str, str>, desk: zonda_ui.Desk, mut out: zonda_ui.Out) -> bool {
+    if tag == TAG_PLUGINS_FOLDER || tag == TAG_SKILLS_FOLDER {
+        if result is .Err(why) { s.say_at(if tag == TAG_SKILLS_FOLDER { AT_SKILLS_FOLDER } else { AT_PLUGINS_FOLDER }, true, desk.say_about("settings-tools-failed", "reason", why_not(desk, why))) }
+    } else if tag == TAG_CHECK {
+        // Somebody who went to another project or lost the daemon doesn't wait for it any more.
+        if !s.plugins.is_checking { return true }
+        s.plugins.is_checking = false
+        s.take_warnings(warnings_in(result), desk, mut out)
+        s.plugins.cannot_warn = s.plugins.warnings is .None
+        if s.plugins.warnings is .Some(_) { out.ask(.TellPluginsChanged) }
+    } else if tag.starts_with(TAG_WARNINGS) {
+        if tag != "$TAG_WARNINGS${s.plugins.looks}" { return true }
+        s.take_warnings(warnings_in(result), desk, mut out)
+        s.plugins.cannot_warn = s.plugins.warnings is .None
+    } else if tag.starts_with(TAG_SKILLS) {
+        if tag != "$TAG_SKILLS${s.plugins.now}" { return true }
+        let read = skills_in(result)
+        s.plugins.has_failed = read is .None
+        if move read is .Some(all) { s.take_skills(move all) }
+    } else if tag.starts_with(TAG_SKILL) {
+        if s.plugins.toggling != .Some("${tag[TAG_SKILL.len()..]}") {
+            // It was changed all the same, though nobody here waits for it.
+            if result is .Ok(_) { out.ask(.TellPluginsChanged) }
+            return true
+        }
+        s.plugins.toggling = .None
+        s.plugins.now += 1
+        if move skills_in(result) is .Some(all) { s.take_skills(move all) } else { s.say_at(AT_SKILLS, true, desk.say("settings-storage-unsaved")) }
+        // The chat and the list beside it show skills too. This section asks again with them.
+        out.ask(.TellPluginsChanged)
+    } else { return false }
+    true
+}
+
+priv fn skills_in(result: Result<str, str>) -> Option<Vec<zonda_ui.panels.skills.SkillItem>> {
+    let .Ok(body) = result else { return .None }
+    match zonda_ui.panels.skills.SkillsCatalog.from_json_str(body) { .Ok(all) => .Some(all.skills.clone()), .Err(_) => .None }
+}
+
+priv fn warnings_in(result: Result<str, str>) -> Option<Vec<LoadWarning>> {
+    let .Ok(body) = result else { return .None }
+    let read: Option<WarningList> = try std.json.decode<WarningList>(body)
+    let .Some(all) = read else { return .None }
+    .Some([LoadWarning { path: shown(one.path), code: one.code.clone(), message: shown(one.message) } for one in all.warnings])
+}
+
+/// Without what can't be seen: names of files and parts of them may be anybody's.
+priv fn shown(text: str) -> str {
+    let out = ""
+    let count: u64 = 0
+    for ch in text.chars() {
+        if count == MAX_WARNING_CHARS { out.push("…"); break }
+        count += 1
+        if zonda_ui.panels.connect.is_hidden(ch) { out.push(" ") } else { out.push_char(std.text.Char(ch)) }
+    }
+    out
+}
+
+priv fn State.take_skills(mut s: State, move all: Vec<zonda_ui.panels.skills.SkillItem>) {
+    // Those of a project are its own business.
+    s.plugins.skills = [one.clone() for one in all if !(one.source is .Project)]
+    s.plugins.is_known = true
+    s.plugins.has_failed = false
+}
+
+priv fn State.take_warnings(mut s: State, now: Option<Vec<LoadWarning>>, desk: zonda_ui.Desk, mut out: zonda_ui.Out) {
+    // A part of an old one that is selected would go on saying it.
+    if now != s.plugins.warnings && desk.text.selection is .Some(sel) && sel.owner.starts_with(WARNING_TEXT) { out.ask(.SelectText(.Forget { owner: sel.owner.clone() })) }
+    s.plugins.warnings = now.clone()
+}
+
+/// What is wrong with the file and what helps, in the person's own language.
+fn LoadWarning.said(one: LoadWarning, desk: zonda_ui.Desk) -> str {
+    let why = match one.code {
+        "manifest_too_large" | "skill_too_large" | "shader_too_large" => "large"
+        "malformed_manifest" | "nesting_too_deep" => "json"
+        "malformed_skill" => "skill"
+        "invalid_manifest" | "invalid_skill" | "invalid_shader" => "invalid"
+        "path_traversal" => "link"
+        "too_many_files" => "many"
+        "io_error" => "closed"
+        _ => "other"
+    }
+    let parts = one.path.split("/")
+    desk.say_about("settings-plugins-why-$why", "file", parts[parts.len() - 1])
+}

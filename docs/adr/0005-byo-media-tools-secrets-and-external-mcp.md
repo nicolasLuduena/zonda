@@ -25,7 +25,9 @@ Two structural risks arise if this is left unstandardized:
 `zonda-plugin`'s declarative `MediaToolManifest` extends beyond `Transcribe` to cover additional capability kinds (`image_gen`, `matte_segment`, `audio_synth`, `video_gen`, `inpaint_edit`) and supports **two** declarative execution backends—both managed by `zondad` as tracked asynchronous jobs (with progress, cancellation, and atomic Smart Media import into `assets/` plus provenance metadata under `ext["zonda.media_provenance"]`):
 
 1. **Local External-Process Backend (ADR-0003):** Invokes a validated executable directly via OS argv arrays (never via a shell) with bounded timeout and output size limits.
-2. **Declarative HTTPS / Async-Poll Backend (BYOK):** Declares an HTTPS endpoint, header/body JSON templates referencing named secrets, optional async poll endpoint with status/output JSON extractors, bounded timeouts, and bounded response/download byte limits.
+2. **Declarative HTTPS / Async-Poll Backend (BYOK):** Declares an HTTPS endpoint, header/body JSON templates referencing named secrets, optional async poll endpoint with status/output JSON extractors, bounded timeouts, and bounded response/download byte limits. A queue that gives its result at another address than its status names that in `poll.result_url_template`, under the same URL rules.
+
+A bundled service recipe with a tool that costs far more than people expect, such as video, says so with `high_cost: true`; the settings show it on the service's card.
 
 ### 2. User-Scoped Secret Store & `${env:NAME}` References (T3 Code / OpenCode Pattern)
 
