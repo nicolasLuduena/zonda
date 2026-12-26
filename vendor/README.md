@@ -14,7 +14,9 @@ Left out: ui's `android`, `desktop`, `examples`, `inbox`, `terminal` and `web` p
 Our changes are what `../tools/vendor-blood diff` prints, and nothing else marks them. They are in
 `pkg/ui/linux/` (including `dialog_linux.c` for desktop portal file dialogs, `OpenURI` links and
 file reveal via `sd-bus` in `libsystemd`), `pkg/ui/package.blood` (linking `dialog_linux.c`,
-`optional=systemd`, and `linux/third_party/lib`), four lines of `pkg/ui/linux_shell_tests.blood`,
+`optional=systemd`, and `linux/third_party/lib`), `pkg/ui/ui_icons.h` (two icons stay letters, not emojis),
+`pkg/ui/linux_shell_tests.blood` (where our host sends more than upstream's: a key let go, the tilt wheel, drags
+on any button),
 and two new files: `pkg/ui/window/linux_gpu.blood` and `pkg/ui/window/linux_dialog.blood`.
 Outside the host there are three: `pkg/ui/routing/routes.blood` keeps decorative parts out of the Tab
 order, and `pkg/ui/slab/field.blood`, `routing/ephemera.blood` and `step.blood` let the pointer select
@@ -50,7 +52,7 @@ Those don't cover what we added to the host, so run ours too, from `blood/`:
     tools/blood test input_check
     tools/blood test dialog_check
 
-Six ui tests fail, with or without our changes (`round21_field_tests` now passes with Wayland `text-input-v3` enabled):
+Six ui tests of 1,582 fail, with or without our changes:
 
 | Test file | Why |
 |---|---|
@@ -88,7 +90,7 @@ upstream renamed: our lines are `lost` under the old name and `extra` under the 
 The check ignores positions, so it can't see one of our lines put back in the wrong place in its file,
 or a lost line made up for by an identical one elsewhere in that file. The tests have to catch those.
 
-**Ignored files during an update:** `.blood/` build stores (anywhere under `vendor/blood/`) and
+**Ignored files during an update:** `.blood/` folders (build stores of Blood before 0.0.23) and
 `pkg/ui/linux/third_party/lib/` (the fetched `libwgpu_native.a` and its `.wgpu.stamp`) survive an
 update. Other gitignored files inside `vendor/blood/` (such as editor backups like `*.swp` or `*~`)
 do not block an update and are not preserved across it.
@@ -100,25 +102,23 @@ complete the install, or run `blood/tools/vendor-blood abort` to restore the pre
 and `vendor/blood.commit` while keeping `.blood/` and `pkg/ui/linux/third_party/lib/`. Until then
 `vendor-blood diff` refuses, because `vendor/blood` may be missing or half updated.
 
-## `pkg/vendor/`: Blood's HTTP, TLS, JSON-RPC, Markdown, ANSI, image and SQLite packages
+## `pkg/vendor/`: Blood's HTTP, HTML, TLS, Markdown, ANSI, image and SQLite packages
 
-`http`, `tls`, `tls.io`, `schedule`, `jsonrpc`, `md`, `ansi`, `image` and `bsqlite` (with the
-nested `http.tls` package) come from [anomalyco/blood](https://github.com/anomalyco/blood) at tag
-`v0.0.19` (commit `2d107f1`). They do not sit in `vendor/blood/` because they must be members of
-the pure workspace in `pkg/`, and Blood refuses workspace members outside its folder. The
-manifests `pkg/workspace.blood` and `workspace.blood` list them; `../tools/vendor-libs fetch`
-installs them and `../tools/vendor-libs diff` prints every difference from upstream apart from the
-omissions below (no output means they match).
+`http`, `html`, `tls`, `tls.io`, `schedule`, `md`, `ansi`, `image` and `bsqlite` come from
+[anomalyco/blood](https://github.com/anomalyco/blood) at tag `v0.0.23` (commit `f3fc22c`). They do not
+sit in `vendor/blood/` because they must be members of the pure workspace in `pkg/`, and Blood refuses
+workspace members outside its folder. The manifests `pkg/workspace.blood` and `workspace.blood` list
+them; `../tools/vendor-libs fetch` installs them and `../tools/vendor-libs diff` prints every difference
+from upstream apart from the omissions below (no output means they match).
 
-There are two Blood pins on purpose:
+Our packages use `http`, `md`, `image` and `bsqlite`. The others are there because those need them: `http`
+needs `html`, `schedule`, `tls` and `tls.io`, and `md` needs `ansi` and `html`.
 
-- `vendor/blood/` stays at `fc0695b`, the commit our Linux window host patch builds on.
-- `pkg/vendor/` uses `v0.0.19` (`2d107f1`) because these packages must compile with the released
-  0.0.19 toolchain. At `fc0695b`, `http` uses `std.url.View`, which 0.0.19's standard library does
-  not have, so it does not compile. Moving either pin does not move the other.
+**One pin:** the toolchain (`../tools/blood`, `../tools/fetch-toolchain`), `vendor/blood/` and `pkg/vendor/`
+(`TAG` and `COMMIT` in `../tools/vendor-libs`) are all at `v0.0.23`, and move together.
 
 Left out: upstream's `*_tests.blood` files; the manifest fields that need them (`test_deps`,
-`test_caps`, `batches`, `unloaded`); and the `http/h3`, `http/refusals`, `image/cabi`,
+`test_caps`, `batches`, `unloaded`); and the `http/h3`, `http/refusals`, `http/tls`, `image/cabi`,
 `bsqlite/cabi` and `bsqlite/oracle` directories. `http/h3` needs `quic`'s C TLS stack, and the
 `cabi` packages export C ABIs. The upstream licence files are kept as `pkg/vendor/LICENSE`,
 `pkg/vendor/THIRD-PARTY-NOTICES.md` and `pkg/vendor/UNICODE-LICENSE.txt`.
@@ -126,11 +126,10 @@ Left out: upstream's `*_tests.blood` files; the manifest fields that need them (
 | Package | Licence | Capabilities / other needs |
 |---|---|---|
 | `http` | MIT, © Anomaly | `.Net`, `.Fs`, `.Process`, `.Clock`, `.Random`, `.Scheduler` |
-| `http.tls` (`http/tls/`) | MIT, © Anomaly | Same as `http`; pure Blood, zero FFI |
+| `html` | MIT, © Anomaly | none (`caps: []`), pure |
 | `tls` | MIT, © Anomaly | `.Fs` in the manifest only, for `TrustStore.system()` via `std.sys.TlsRoots`; no other host call |
 | `tls.io` | MIT, © Anomaly | `.Net`, `.Fs` |
 | `schedule` | MIT, © Anomaly | `.Clock` for its effectful runners; the rest is pure math |
-| `jsonrpc` | MIT, © Anomaly | none (`caps: []`), pure |
 | `md` | MIT, © Anomaly | none (`caps: []`), pure |
 | `ansi` | MIT, © Anomaly | none (`caps: []`), pure |
 | `image` | MIT, © Anomaly; VP8/YUV parts follow image-rs 0.24.8 (MIT or Apache-2.0), per `THIRD-PARTY-NOTICES.md` | none (`caps: []`), pure |
