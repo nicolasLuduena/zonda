@@ -9,7 +9,7 @@ pub struct VoiceSynthJobSpec {
     pub source_copy_doc_path: Option<str> = .None
 }
 
-/// Outcome of committing a synthesized voiceover artifact.
+/// Outcome of bringing a synthesized voiceover artifact into its project.
 pub struct AudioSynthCommitted {
     pub asset_id: str
     pub relative_path: str
@@ -45,19 +45,38 @@ struct VoiceProvenanceBuild {
     entry: zonda.tools.MediaProvenanceEntry
 }
 
+/// Brings the audio at `artifact` into its project ([[commit_audio_synth_artifact]]), and answers what the caller is
+/// told: also when its speech is, measured in the project's own file, and its `words`.
+pub fn import_and_commit_audio_synth_artifact(
+    spec: MediaJobSpec,
+    voice: VoiceSynthJobSpec,
+    artifact: str,
+    words: Vec<zonda.tools.WordTimestamp>,
+    redactions: Vec<str>,
+    own: OwnDoor,
+    commit_lock: std.sync.Channel<()>,
+) -> AudioSynthCommitted needs { std.sys.Clock, std.sys.Fs, std.sys.Net, std.sys.Poll, std.sys.Random, media_import.MediaImportFfi, mix.MixFfi } fails { VoiceError } {
+    let (result, imported, tx_out) = commit_audio_synth_artifact(spec, voice, artifact, redactions, own, commit_lock)?
+    result.words = words.clone()
+    // The voiceover is in the project by now, so it counts even when nobody can say when its speech is.
+    result.timing = try { mix.measure_speech(zonda.doc.resolve_smart_media_path(spec.project_dir, imported)?)? }
+    let response_json = encode_audio_synth_response(spec.project_dir, result, tx_out.base_revision, tx_out.revision, tx_out.diff_raw_json)?
+    AudioSynthCommitted { asset_id: imported.id, relative_path: imported.asset_path, response_json }
+}
+
 /// Probes the synthesized audio artifact's exact duration in `zonda.time.Ticks` before touching
 /// `assets/`, re-validates placement under `commit_lock`, imports non-destructively into
 /// `<project>/assets/`, and commits `AddSmartMedia` + `zonda.media_provenance` + optional
 /// `AddAudioTrack`/`AddAudioClip` in a single atomic undoable Transaction via `/v1/projects/tx`.
 /// Rolls back any newly created file in `assets/` if validation or commit fails cleanly.
-pub fn import_and_commit_audio_synth_artifact(
+fn commit_audio_synth_artifact(
     spec: MediaJobSpec,
     voice: VoiceSynthJobSpec,
     artifact: str,
     redactions: Vec<str>,
     own: OwnDoor,
     commit_lock: std.sync.Channel<()>,
-) -> AudioSynthCommitted needs { std.sys.Clock, std.sys.Fs, std.sys.Net, std.sys.Poll, std.sys.Random, media_import.MediaImportFfi } fails { VoiceError } {
+) -> (AudioSynthResult, zonda.doc.SmartMedia, VoiceTxOutcome) needs { std.sys.Clock, std.sys.Fs, std.sys.Net, std.sys.Poll, std.sys.Random, media_import.MediaImportFfi } fails { VoiceError } {
     let ext = match file_extension(artifact) {
         .Some(raw) if zonda.tools.is_supported_audio_synth_extension(raw) => std.text.ascii_lower_str(raw),
         _ => {
@@ -160,19 +179,7 @@ pub fn import_and_commit_audio_synth_artifact(
     }
     try { result.validate()? } catch { pe => fail .Proto(pe) }
 
-    let response_json = encode_audio_synth_response(
-        spec.project_dir,
-        result,
-        tx_out.base_revision,
-        tx_out.revision,
-        tx_out.diff_raw_json,
-    )?
-
-    AudioSynthCommitted {
-        asset_id: imported.id,
-        relative_path: imported.asset_path,
-        response_json,
-    }
+    (result, imported, tx_out)
 }
 
 /// Builds the `/v1/projects/tx` JSON payload, optional placement metadata, and the provenance

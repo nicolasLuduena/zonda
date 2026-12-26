@@ -54,7 +54,9 @@ test "the bundled services are valid, and each can do what it says" {
             if t.kind != .AudioSynth { continue }
             let .Some(.HttpAsync(cfg)) = t.backend else { assert false; return }
             // Nobody has to choose a voice first.
-            assert cfg.result.response_mode == .RawBinary && cfg.submit.default_voice_id.is_some()
+            assert cfg.submit.default_voice_id.is_some()
+            // What sends more than the audio says where the words are.
+            assert (cfg.result.response_mode == .Json) == (r.id == "elevenlabs") && cfg.result.character_alignment.is_some() == (r.id == "elevenlabs")
         }
     }
 }
@@ -90,6 +92,33 @@ test "a key for ElevenLabs is tried with what it needs anyway, listing the voice
     let .Some(probe) = bundled_service_recipes()[0].verify else { assert false; return }
     assert probe.url == "https://api.elevenlabs.io/v2/voices?page_size=1"
     assert probe.method == "GET" && probe.expected_status == 200 && probe.max_response_bytes == 262144
+}
+
+test "ElevenLabs sends the audio and when each character is said in one answer" {
+    let tool = bundled_service_recipes()[0].tools[0]
+    let .Some(.HttpAsync(cfg)) = tool.backend else { assert false; return }
+    assert cfg.submit.url == "https://api.elevenlabs.io/v1/text-to-speech/{voice_id}/with-timestamps?output_format=mp3_44100_128"
+    assert cfg.result.result_base64_path == .Some("audio_base64") && cfg.max_response_bytes == MAX_HTTP_RESPONSE_BYTES
+    let .Some(alignment) = cfg.result.character_alignment else { assert false; return }
+    assert alignment.paths == ["alignment", "normalized_alignment"] && alignment.characters_field == "characters"
+    assert read_tool(tool.to_json_str())? == tool
+}
+
+fn tool_giving(fields: str) -> str { raw_tool("{$fields,\"output_extension\":\"mp3\"}", "") }
+
+test "where the words are is read strictly, and only beside a JSON answer" {
+    let good = r#""character_alignment":{"paths":["a.b"],"characters_field":"c","start_seconds_field":"s","end_seconds_field":"e"}"#
+    let base = r#""result_base64_path":"d","#
+    let tool = read_tool(tool_giving("$base$good"))?
+    assert tool.to_json_str().contains(good) && read_tool(tool.to_json_str())? == tool
+    assert !read_tool(tool_giving(r#""result_base64_path":"d","character_alignment":null"#))?.to_json_str().contains("character_alignment")
+    assert (try read_tool(tool_giving(r#""response_mode":"raw_binary",GOOD"#.replace("GOOD", good)))) is .Err(_)
+    for (from, to) in [
+        ("[\"a.b\"]", "[]"), ("[\"a.b\"]", "[\"a\",\"b\",\"c\",\"d\",\"e\"]"), ("a.b", "a..b"), ("a.b", "$$.a"), ("\"paths\":[\"a.b\"],", ""), ("\"paths\"", "\"unit\":1,\"paths\""),
+        ("_field\":\"c\"", "_field\":\"c.d\""), ("_field\":\"s\"", "_field\":\"\""), (",\"end_seconds_field\":\"e\"", ""),
+    ] {
+        assert good.contains(from) && (try read_tool(tool_giving("$base${good.replace(from, to)}"))) is .Err(_)
+    }
 }
 
 test "a recipe that is wrong is refused" {

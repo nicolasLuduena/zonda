@@ -7,8 +7,9 @@ namespace zondad
 const PAUSE_LOOK_MS: u64 = 20
 
 /// Leaves the provider's artifact at `files.artifact`. Answers `false` when the job was cancelled.
-/// The secrets that go to the provider are added to `secrets`.
-fn execute_https_job(spec: MediaJobSpec, cfg: zonda.tools.HttpAsyncBackendConfig, store: zonda.secrets.UserSecretStore, mut secrets: Vec<str>, mut files: JobFiles, stopped: || -> bool, report: |f32| -> ()) -> bool needs { std.sys.Clock, std.sys.Env, std.sys.Fs, std.sys.Process, std.sys.Random, zonda.https_client.HttpsFfi } fails { JobError } {
+/// The secrets that go to the provider are added to `secrets`, and the words of a voiceover to `words`
+/// when the provider says when it says them.
+fn execute_https_job(spec: MediaJobSpec, cfg: zonda.tools.HttpAsyncBackendConfig, store: zonda.secrets.UserSecretStore, mut secrets: Vec<str>, mut files: JobFiles, mut words: Vec<zonda.tools.WordTimestamp>, stopped: || -> bool, report: |f32| -> ()) -> bool needs { std.sys.Clock, std.sys.Env, std.sys.Fs, std.sys.Process, std.sys.Random, zonda.https_client.HttpsFfi } fails { JobError } {
     let until = std.sys.Clock.now().saturating_add(cfg.timeout_ms.saturating_mul(1_000_000))
     secrets = echoed_forms(secrets)
     let tls = trusted_roots()?
@@ -26,7 +27,20 @@ fn execute_https_job(spec: MediaJobSpec, cfg: zonda.tools.HttpAsyncBackendConfig
         last = settled
     }
     let .Some(artifact) = provider_result(spec, cfg, last, secrets, tls, max, until, stopped)? else { return false }
+    if cfg.result.character_alignment is .Some(alignment) { words = provider_words(alignment, last, secrets) }
     keep_artifact(spec, cfg, artifact, mut files, stopped)?
+}
+
+/// The words of the first good alignment in the provider's answer `last`. Without one the voiceover is as good, so
+/// this answers none instead of failing. A provider may quote a secret here as anywhere else.
+fn provider_words(alignment: zonda.tools.CharacterAlignmentSpec, last: std.json.Value, secrets: Vec<str>) -> Vec<zonda.tools.WordTimestamp> {
+    for path in alignment.paths {
+        let .Some(found) = zonda.https_client.extract_json_value(last, path) else { continue }
+        let .Some(words) = alignment.words(found) else { continue }
+        if words.is_empty() { continue }
+        return [zonda.tools.WordTimestamp { word: zonda.secrets.redact_secrets_in_text(w.word, secrets), start_ms: w.start_ms, end_ms: w.end_ms } for w in words]
+    }
+    []
 }
 
 fn keep_artifact(spec: MediaJobSpec, cfg: zonda.tools.HttpAsyncBackendConfig, artifact: Vec<u8>, mut files: JobFiles, stopped: || -> bool) -> bool needs { std.sys.Clock, std.sys.Fs, std.sys.Process, std.sys.Random } fails { JobError } {

@@ -1,0 +1,136 @@
+/// When each word of a voiceover is said, read from the character timestamps that a provider sends
+/// along with the audio. The manifest names where they are ([[CharacterAlignmentSpec]]), so nothing
+/// here knows a provider.
+namespace zonda.tools
+
+/// Most words that one voiceover gets timestamps for. Later ones have none.
+pub const MAX_WORD_TIMESTAMPS: u64 = 2_048
+
+/// Longest word in bytes. A longer run without a space, as in Japanese, goes on as the next word.
+pub const MAX_TIMED_WORD_BYTES: u64 = 256
+
+/// Most characters an alignment may have: four times the longest text there can be a voiceover of.
+const MAX_ALIGNED_CHARACTERS: u64 = 262_144
+
+/// Longest thing in bytes that a provider may call one character.
+const MAX_ALIGNED_CHARACTER_BYTES: u64 = 64
+
+/// Latest second an alignment may name.
+const MAX_ALIGNED_SECONDS: f64 = 86_400.0
+
+const MAX_ALIGNMENT_PATHS: u64 = 4
+
+/// Where the JSON answer of a provider holds an alignment: at the first of `paths` where there is a
+/// good one, as an object of three lists that are as long as each other.
+@derive(Eq)
+pub struct CharacterAlignmentSpec {
+    pub paths: Vec<str>
+    pub characters_field: str
+    pub start_seconds_field: str
+    pub end_seconds_field: str
+}
+
+/// A word and when it is said, from the start of the audio.
+@derive(Eq, Show)
+pub struct WordTimestamp {
+    pub word: str
+    pub start_ms: u64
+    pub end_ms: u64
+}
+
+pub fn CharacterAlignmentSpec.validate(spec: CharacterAlignmentSpec) fails { ToolError } {
+    if spec.paths.is_empty() || spec.paths.len() > MAX_ALIGNMENT_PATHS {
+        fail .InvalidField { field: "media_tool.backend.result.character_alignment.paths", reason: "paths must contain between 1 and 4 JSON paths" }
+    }
+    for path in spec.paths { validate_json_path(path, "media_tool.backend.result.character_alignment.paths")? }
+    for field in [spec.characters_field.clone(), spec.start_seconds_field.clone(), spec.end_seconds_field.clone()] {
+        validate_json_path(field, "media_tool.backend.result.character_alignment")?
+        if field.contains(".") {
+            fail .InvalidField { field: "media_tool.backend.result.character_alignment", reason: "a field name cannot contain '.'" }
+        }
+    }
+}
+
+/// The words of `alignment`, the value at one of `spec.paths`, or `None` when it is no good
+/// alignment: absent lists, lists that differ in length, or times that are not finite, negative or
+/// end before they start.
+pub fn CharacterAlignmentSpec.words(spec: CharacterAlignmentSpec, alignment: std.json.Value) -> Option<Vec<WordTimestamp>> {
+    let .Some(characters) = alignment.get_view(spec.characters_field) else { return .None }
+    let .Some(starts) = alignment.get_view(spec.start_seconds_field) else { return .None }
+    let .Some(ends) = alignment.get_view(spec.end_seconds_field) else { return .None }
+    if !characters.is_array() || !starts.is_array() || !ends.is_array() { return .None }
+    let count = characters.len()
+    if starts.len() != count || ends.len() != count || count > MAX_ALIGNED_CHARACTERS { return .None }
+
+    let words: Vec<WordTimestamp> = []
+    let word = WordTimestamp { word: "", start_ms: 0, end_ms: 0 }
+    for i in 0..count {
+        let .Some(said) = characters.at_view(i) else { return .None }
+        let .Some(text) = said.as_str() else { return .None }
+        let .Some(start_ms) = aligned_ms(starts, i) else { return .None }
+        let .Some(end_ms) = aligned_ms(ends, i) else { return .None }
+        if end_ms < start_ms || text.len() > MAX_ALIGNED_CHARACTER_BYTES { return .None }
+        for c in text.chars() {
+            let is_gap = zonda.doc.is_unicode_whitespace(c) || zonda.doc.is_control(c)
+            if word.word != "" && (is_gap || word.word.len() + 4 > MAX_TIMED_WORD_BYTES) {
+                words.push(word.clone())
+                if words.len() == MAX_WORD_TIMESTAMPS { return .Some(words) }
+                word.word = ""
+            }
+            if is_gap { continue }
+            if word.word == "" { word = WordTimestamp { word: "", start_ms, end_ms } }
+            word.word.push_char(c)
+            word.end_ms = std.num.max<u64>(word.end_ms, end_ms)
+        }
+    }
+    if word.word != "" { words.push(word) }
+    .Some(words)
+}
+
+/// The time at `i` of a list of seconds, to the nearest millisecond.
+fn aligned_ms(seconds: std.json.Value, i: u64) -> Option<u64> {
+    let .Some(.Number { value }) = seconds.at_view(i) else { return .None }
+    let parsed: Option<f64> = try std.num.parse_f64(value.text)
+    let .Some(at) = parsed else { return .None }
+    if !std.f64.is_finite(at) || at < 0.0 || at > MAX_ALIGNED_SECONDS { return .None }
+    .Some((at * 1000.0 + 0.5).to_u64())
+}
+
+/// Reads a `character_alignment` strictly, and checks it.
+pub fn read_character_alignment(mut r: zonda.doc.JsonReader) -> CharacterAlignmentSpec fails { zonda.doc.DocError } {
+    r.begin_object()?
+    let paths: Option<Vec<str>> = .None
+    let characters: Option<str> = .None
+    let starts: Option<str> = .None
+    let ends: Option<str> = .None
+    let seen: Set<str> = Set.new()
+    let first = true
+    while r.next_key(first)? is .Some(key) {
+        first = false
+        if !seen.insert(key.clone()) { fail zonda.doc.malformed(.Data, "duplicate field `$key`") }
+        match key {
+            "paths" => paths = .Some(read_string_vec(mut r)?),
+            "characters_field" => characters = .Some(r.read_str()?),
+            "start_seconds_field" => starts = .Some(r.read_str()?),
+            "end_seconds_field" => ends = .Some(r.read_str()?),
+            _ => fail zonda.doc.malformed(.Data, "unknown field `$key`"),
+        }
+    }
+    let .Some(paths) = paths else { fail zonda.doc.malformed(.Data, "missing field `paths`") }
+    let .Some(characters_field) = characters else { fail zonda.doc.malformed(.Data, "missing field `characters_field`") }
+    let .Some(start_seconds_field) = starts else { fail zonda.doc.malformed(.Data, "missing field `start_seconds_field`") }
+    let .Some(end_seconds_field) = ends else { fail zonda.doc.malformed(.Data, "missing field `end_seconds_field`") }
+    let spec = CharacterAlignmentSpec { paths, characters_field, start_seconds_field, end_seconds_field }
+    try { spec.validate()? } catch { e => fail zonda.doc.malformed(.Data, e.message()) }
+    spec
+}
+
+fn write_character_alignment(spec: CharacterAlignmentSpec, mut w: std.json.Writer) {
+    w.begin_object()
+    w.key("paths")
+    write_string_vec(spec.paths, mut w)
+    w.field_str("characters_field", spec.characters_field)
+    w.field_str("start_seconds_field", spec.start_seconds_field)
+    w.field_str("end_seconds_field", spec.end_seconds_field)
+    w.end_object()
+}

@@ -1,0 +1,80 @@
+/// Where a recording is silent: when its speech starts and ends, and the pauses. It looks at the
+/// samples alone, so it does the same for every voice, and it decodes a minute at a time.
+namespace mix
+
+/// Quieter than this, on both channels, is silence: -40 dBFS.
+pub const SILENCE_LEVEL: f32 = 0.01f32
+
+/// The shortest silence that is told, in milliseconds.
+pub const MIN_SILENCE_MS: u64 = 150
+
+/// Most silences that are told, from the start of the recording.
+pub const MAX_SILENCE_SPANS: u64 = 128
+
+const SPEECH_WINDOW_FRAMES: u64 = 48_000 * 60
+
+/// Two hours. A longer recording is not measured.
+const MAX_SPEECH_WINDOWS: u64 = 120
+
+@derive(Copy, Eq, Show)
+pub struct SilenceSpan {
+    pub start_ms: u64
+    pub end_ms: u64
+}
+
+/// `speech_start_ms` and `speech_end_ms` are 0 when all is silent.
+@derive(Eq, Show)
+pub struct SpeechTiming {
+    pub speech_start_ms: u64 = 0
+    pub speech_end_ms: u64 = 0
+    pub silence_spans: Vec<SilenceSpan> = []
+}
+
+/// What was heard so far. Positions count stereo frames of 48 kHz.
+struct SilenceScan {
+    at: u64 = 0,
+    /// Just after the last sample that is no silence.
+    loud_until: u64 = 0,
+    timing: SpeechTiming = SpeechTiming {},
+}
+
+/// Goes on with `samples`, pairs of left and right.
+fn SilenceScan.hear(mut scan: SilenceScan, samples: [f32]) {
+    for i in 0..samples.len() / 2 {
+        if std.f32.abs(samples[2 * i]) >= SILENCE_LEVEL || std.f32.abs(samples[2 * i + 1]) >= SILENCE_LEVEL {
+            if scan.at > scan.loud_until { scan.keep_silence() }
+            if scan.loud_until == 0 { scan.timing.speech_start_ms = scan.at / FRAMES_PER_MS }
+            scan.loud_until = scan.at + 1
+        }
+        scan.at += 1
+    }
+}
+
+const FRAMES_PER_MS: u64 = 48
+
+/// Notes the silence from the last sound until now, in the whole milliseconds that are silent.
+fn SilenceScan.keep_silence(mut scan: SilenceScan) {
+    let start_ms = (scan.loud_until + FRAMES_PER_MS - 1) / FRAMES_PER_MS
+    let end_ms = scan.at / FRAMES_PER_MS
+    if end_ms >= start_ms + MIN_SILENCE_MS && scan.timing.silence_spans.len() < MAX_SILENCE_SPANS {
+        scan.timing.silence_spans.push(SilenceSpan { start_ms, end_ms })
+    }
+}
+
+fn SilenceScan.finish(mut scan: SilenceScan) -> SpeechTiming {
+    scan.keep_silence()
+    scan.timing.speech_end_ms = (scan.loud_until + FRAMES_PER_MS - 1) / FRAMES_PER_MS
+    scan.timing.clone()
+}
+
+/// Measures the best audio stream of the file at `path`.
+pub fn measure_speech(path: str) -> SpeechTiming needs { MixFfi } fails { MixError } {
+    let scan = SilenceScan {}
+    for i in 0..MAX_SPEECH_WINDOWS {
+        let from = i * SPEECH_WINDOW_FRAMES
+        let heard = decode_audio_window_48k_stereo(path, from, .Some(from + SPEECH_WINDOW_FRAMES))?
+        scan.hear(heard.samples)
+        if heard.frame_count() < SPEECH_WINDOW_FRAMES { return scan.finish() }
+    }
+    fail MixError.DecodeFailed { message: "audio is too long to measure its speech" }
+}
