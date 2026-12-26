@@ -28,7 +28,7 @@ colour font. `text_linux.c` draws them, `ui_text_measure` in `wgpu_linux.c` meas
 `glyph_fs` in `shaders.wgsl.inc` colours them. Upstream has none on Linux: its only other font is DejaVu Sans
 or Noto Sans, and its glyph atlas has one channel. A picture lies in that same atlas as four planes side by
 side, so it takes no more memory. Symbols such as ✓ and ⚠, which Noto Sans lacks, come as letters from the
-font that Fontconfig names for them. The test is `apps/gpu_route/emoji_test.c`.
+first installed font that has them: Noto's two symbol fonts, then the others. The test is `apps/gpu_route/emoji_test.c`.
 `pkg/ui/linux/third_party` also gained:
 
 - `webgpu/webgpu.h` (BSD-3-Clause, © WebGPU-Native developers) and `webgpu/wgpu.h`

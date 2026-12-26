@@ -96,34 +96,32 @@ static inline bool ui_emoji_starts(const uint8_t *s, uint32_t len, uint32_t at) 
     return b <= '9' && at + 3u < len && s[at + 1u] >= 0xE2u;
 }
 
-// The font that has the symbols people write (check marks, stars, warning signs) as letters.
-static inline bool ui_symbol_font(char *path, size_t cap, int *index) {
-    static const uint32_t wanted[] = { 0x2713, 0x2714, 0x2717, 0x2605, 0x2606, 0x26A0, 0x2764, 0x25B6, 0x25CF, 0x2610 };
-    FcPattern *pat = FcPatternCreate();
-    FcCharSet *set = FcCharSetCreate();
-    bool ok = false;
-    if (pat && set) {
-        for (size_t i = 0; i < sizeof(wanted) / sizeof(wanted[0]); i++) FcCharSetAddChar(set, wanted[i]);
-        FcPatternAddCharSet(pat, FC_CHARSET, set);
-        FcPatternAddString(pat, FC_FAMILY, (const FcChar8 *)"sans-serif");
-        FcPatternAddBool(pat, FC_COLOR, FcFalse);
-        FcConfigSubstitute(NULL, pat, FcMatchPattern);
-        FcDefaultSubstitute(pat);
-        FcResult res = FcResultNoMatch;
-        FcPattern *m = FcFontMatch(NULL, pat, &res);
-        FcChar8 *file = NULL;
-        FcBool colour = FcFalse;
-        if (m && FcPatternGetString(m, FC_FILE, 0, &file) == FcResultMatch && file && strlen((const char *)file) < cap
-            && (FcPatternGetBool(m, FC_COLOR, 0, &colour) != FcResultMatch || !colour)) {
-            strcpy(path, (const char *)file);
-            if (FcPatternGetInteger(m, FC_INDEX, 0, index) != FcResultMatch) *index = 0;
-            ok = true;
-        }
-        if (m) FcPatternDestroy(m);
+// The installed font that has the symbol 'cp' as a letter, by a number that stays the same, or -1.
+// Drawing and measuring ask the same table (text_linux.c), so they take the same font.
+#define UI_SYMBOL_FACES 32
+typedef struct { const char *path; int index; } UiSymbolFile;
+int          ui_symbol_face(uint32_t cp);
+UiSymbolFile ui_symbol_file(int face);
+
+// Where the character is that the .notdef glyph i stands for, looked for from s[at], or UINT32_MAX.
+// HarfBuzz gives all of a grapheme one cluster, also a letter joined to an emoji (a, U+200D, U+1F600).
+static inline uint32_t ui_missing_at(FT_Face own, const hb_glyph_info_t *info, unsigned int count, unsigned int i, const uint8_t *s, uint32_t len, uint32_t at) {
+    uint32_t cluster = info[i].cluster, end = len;
+    unsigned int k = i;
+    while (k + 1u < count && info[k].cluster == cluster) k++;
+    if (info[k].cluster > cluster) end = info[k].cluster;
+    // Right to left, the next cluster is on the left.
+    for (k = i; k > 0u && info[k].cluster == cluster; k--) {}
+    if (info[k].cluster > cluster && info[k].cluster < end) end = info[k].cluster;
+    // From one byte after the last one found, which may be inside of it.
+    while (at < end && at > cluster && (s[at] & 0xC0u) == 0x80u) at++;
+    while (at < end) {
+        uint32_t cp = ui_utf8_scalar_at(s, len, at);
+        bool hidden = cp == 0x200Cu || cp == 0x200Du || (cp >= 0xFE00u && cp <= 0xFE0Fu) || (cp >= 0xE0000u && cp <= 0xE0FFFu);
+        if (!hidden && FT_Get_Char_Index(own, cp) == 0u) return at;
+        do at++; while (at < end && (s[at] & 0xC0u) == 0x80u);
     }
-    if (set) FcCharSetDestroy(set);
-    if (pat) FcPatternDestroy(pat);
-    return ok;
+    return UINT32_MAX;
 }
 
 // The font counts when it has a coloured picture of U+1F600 that FreeType can draw.
@@ -187,6 +185,8 @@ static inline bool ui_emoji_ready(UiEmoji *e, FT_Library lib) {
 // 'missing' no font has a letter for it, so a picture is better than a box.
 static inline uint32_t ui_emoji_span(UiEmoji *e, FT_Library lib, const uint8_t *s, uint32_t len, uint32_t at, bool missing) {
     #define UI_EMOJI_NEXT(cp) (ui_utf8_scalar_at(s, len, p) == (cp))
+    // Never more than UI_EMOJI_BYTES: what is over is left out, a whole character at a time.
+    #define UI_EMOJI_ROOM(n) (p + (n) - at <= UI_EMOJI_BYTES)
     #define UI_EMOJI_SIZE(cp) ((cp) < 0x80u ? 1u : (cp) < 0x800u ? 2u : (cp) < 0x10000u ? 3u : 4u)
     uint32_t cp = ui_utf8_scalar_at(s, len, at);
     uint32_t p = at + UI_EMOJI_SIZE(cp);
@@ -205,17 +205,18 @@ static inline uint32_t ui_emoji_span(UiEmoji *e, FT_Library lib, const uint8_t *
     for (bool first = true;; first = false) {
         uint32_t mark = ui_utf8_scalar_at(s, len, p);
         if (mark == 0xFE0Eu && first && !missing) return 0u;
-        if (mark == 0xFE0Fu || mark == 0xFE0Eu) { p += 3u; asked = asked || mark == 0xFE0Fu; }
-        else if (mark >= 0x1F3FBu && mark <= 0x1F3FFu) { p += 4u; asked = true; }
+        if ((mark == 0xFE0Fu || mark == 0xFE0Eu) && UI_EMOJI_ROOM(3u)) { p += 3u; asked = asked || mark == 0xFE0Fu; }
+        else if (mark >= 0x1F3FBu && mark <= 0x1F3FFu && UI_EMOJI_ROOM(4u)) { p += 4u; asked = true; }
         // The letters of a region's flag.
-        else while (mark >= 0xE0020u && mark <= 0xE007Fu) { p += 4u; mark = ui_utf8_scalar_at(s, len, p); }
+        else while (mark >= 0xE0020u && mark <= 0xE007Fu && UI_EMOJI_ROOM(4u)) { p += 4u; mark = ui_utf8_scalar_at(s, len, p); }
         if (!UI_EMOJI_NEXT(0x200Du)) break;
         uint32_t one = ui_utf8_scalar_at(s, len, p + 3u);
-        if (!ui_emoji_may_be(one) || p + 3u + UI_EMOJI_SIZE(one) - at > UI_EMOJI_BYTES) break;
+        if (!ui_emoji_may_be(one) || !UI_EMOJI_ROOM(3u + UI_EMOJI_SIZE(one))) break;
         p += 3u + UI_EMOJI_SIZE(one);
         asked = true;
     }
     #undef UI_EMOJI_NEXT
+    #undef UI_EMOJI_ROOM
     #undef UI_EMOJI_SIZE
     return asked && ui_emoji_ready(e, lib) && FT_Get_Char_Index(e->ft, cp) != 0u ? p - at : 0u;
 }
@@ -225,7 +226,6 @@ static inline uint32_t ui_emoji_span(UiEmoji *e, FT_Library lib, const uint8_t *
 static inline const UiEmojiSeq *ui_emoji_at(UiEmoji *e, FT_Library lib, const uint8_t *s, uint32_t len, uint32_t at, bool missing, uint32_t *span) {
     uint32_t n = ui_emoji_span(e, lib, s, len, at, missing);
     *span = n;
-    if (n > UI_EMOJI_BYTES) n = UI_EMOJI_BYTES;
     if (n == 0u) return NULL;
     uint32_t hash = 2166136261u;
     for (uint32_t i = 0; i < n; i++) hash = (hash ^ s[at + i]) * 16777619u;
@@ -256,6 +256,8 @@ static inline const UiEmojiSeq *ui_emoji_at(UiEmoji *e, FT_Library lib, const ui
 // pixel becomes the mean of those it covers.
 static inline UiEmojiPic ui_emoji_draw(UiEmoji *e, uint32_t gid, float px) {
     UiEmojiPic out = { 0 };
+    // Before the font draws: one that is scalable would make a bitmap of any size.
+    if (!e || !e->ft || !(px > 0.0f) || !(px <= (float)UI_EMOJI_MAX_PX)) return out;
     float k = 1.0f;
     if (FT_HAS_FIXED_SIZES(e->ft)) {
         int best = 0;
@@ -271,7 +273,8 @@ static inline UiEmojiPic ui_emoji_draw(UiEmoji *e, uint32_t gid, float px) {
     }
     if (FT_Load_Glyph(e->ft, gid, FT_LOAD_COLOR | FT_LOAD_RENDER) != 0) return out;
     const FT_Bitmap *bm = &e->ft->glyph->bitmap;
-    if (bm->pixel_mode != FT_PIXEL_MODE_BGRA || !bm->buffer || bm->width == 0u || bm->rows == 0u) return out;
+    if (bm->pixel_mode != FT_PIXEL_MODE_BGRA || !bm->buffer || bm->width == 0u || bm->rows == 0u
+        || (uint32_t)abs(bm->pitch) / 4u < bm->width) return out;
     float w = roundf((float)bm->width * k), h = roundf((float)bm->rows * k);
     if (w > (float)UI_EMOJI_MAX_PX || h > (float)UI_EMOJI_MAX_PX) return out;
     out.w = w < 1.0f ? 1u : (uint32_t)w;
