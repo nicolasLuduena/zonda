@@ -72,6 +72,8 @@ Instrument Sans comes with the app (`kit.sans`, or `kit.font_ui`, `font_body`, `
 
 Side panes are narrow and Spanish is longer than English. Use `line` for what may be cut and `unbroken` for what may not, and measure instead of guessing.
 
+A value that can only be read, like a size or a path, is a `zonda_ui.readout`: it looks like a `line`, and can be selected and copied whole. Longer text is `kit.selectable_text`.
+
 ## Controls
 
 | Use | For |

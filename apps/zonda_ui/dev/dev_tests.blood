@@ -233,3 +233,53 @@ test "runtime toggle updates shared active flag, sets 0700 trace dir, and 0600 l
         assert !s.app.dev.enabled && !is_active(flag)
     }
 }
+
+/// The value in the row `key` of the HUD: the last text in it.
+priv fn hud_value(mut s: probe.Stage<zonda_ui.Shell, zonda_ui.Msg>, key: str) -> probe.Element fails { probe.Refused } {
+    let within = "${s.get(key)?.path}/"
+    let found: Option<probe.Element> = .None
+    for e in s.tree().elements { if e.path.starts_with(within) && e.text is .Some(_) { found = .Some(e.clone()) } }
+    let .Some(value) = found else { fail probe.Refused { why: "no value in $key" } }
+    value
+}
+
+priv fn hud_copy(mut s: probe.Stage<zonda_ui.Shell, zonda_ui.Msg>) -> Option<str> fails { probe.Refused } {
+    s.app.errands.clear()
+    s.play("[{\"type\": \"key\", \"name\": \"c\", \"ctrl\": true}]")?
+    for errand in s.app.errands { if errand.ask is .WriteClipboard { tag, text } && tag == zonda_ui.TAG_COPY_TEXT { return .Some(text.clone()) } }
+    .None
+}
+
+test "every readout of the HUD is copied, stays in its place, and Tab goes past it" {
+    for (w, h) in [(1440.0f32, 900.0f32), (860.0f32, 560.0f32)] {
+        let s = probe.Stage.open(zonda_ui.Shell.new(zonda_ui.LaunchConfig { dev_mode: true }, true)?, w, h)
+        assert s.tree().warnings == []
+        let hud = s.get("dev-hud")?.rect
+        for key in ["dev-hud-cpu", "dev-hud-memory", "dev-hud-io", "dev-hud-psi", "dev-hud-render", "dev-hud-bookmarks"] {
+            let value = hud_value(mut s, key)?
+            let (x, y) = (value.rect[0] + 2.0, value.rect[1] + value.rect[3] * 0.5)
+            assert value.rect[0] > hud[0] && value.rect[0] + value.rect[2] <= hud[0] + hud[2]
+            let tap = "\"type\": \"tap\", \"x\": $x, \"y\": $y, \"hold\": 0.02"
+            s.play("[{$tap}, {\"t\": 0.1, $tap}, {\"t\": 0.2, $tap}]")?
+            assert hud_copy(mut s)? == value.text
+            assert hud_value(mut s, key)?.rect == value.rect && s.get("dev-hud")?.rect == hud
+        }
+        // Two clicks take a word of it.
+        let cpu = hud_value(mut s, "dev-hud-cpu")?.rect
+        let tap = "\"type\": \"tap\", \"x\": ${cpu[0] + 2.0}, \"y\": ${cpu[1] + cpu[3] * 0.5}, \"hold\": 0.02"
+        s.play("[{$tap}, {\"t\": 0.1, $tap}]")?
+        assert hud_copy(mut s)? == .Some("UI")
+
+        let seen: Vec<str> = []
+        for _i in 0..60 {
+            s.play("[{\"type\": \"key\", \"name\": \"Tab\"}]")?
+            for e in s.tree().elements { if e.focused { assert e.role != "text"; if e.name is .Some(name) { seen.push(name.clone()) } } }
+            if seen.contains("btn-dev-hud-collapse") { break }
+        }
+        // From the readout on to the control after it, and around the window to the one before.
+        assert seen[0] == "btn-dev-mark-bug" && seen[1] == "btn-dev-copy-trace" && seen.contains("btn-dev-hud-collapse")
+        // F12 is still the mark's, with a readout selected.
+        s.play("[{$tap}, {\"t\": 0.1, $tap}, {\"t\": 0.5, \"type\": \"key\", \"name\": \"F12\"}]")?
+        assert s.app.dev.pending_bookmark
+    }
+}
