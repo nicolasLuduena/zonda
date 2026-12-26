@@ -1,0 +1,188 @@
+/// A layer that is pulled on the page: its picture is under the pointer in the same refresh, and stays there
+/// until the daemon's own picture takes its place. On a real daemon, as in `preview_tests.blood`.
+namespace zonda_ui
+
+priv fn put_at(x: f32, y: f32) -> zonda.doc.Transform2D { zonda.doc.Transform2D { x, y, scale_x: 1.0f32, scale_y: 1.0f32, rotation_deg: 0.0f32 } }
+
+/// The deck, and on its blue page a picture and a text beside the white box. The text is inside the safe margin:
+/// outside of it the window draws a warning around it, from its own measure first and then from the daemon's.
+fn save_deck_to_pull(dir: str) needs { std.sys.Fs } fails { std.sys.IoError, std.Malformed, zonda.doc.DocError, zonda.time.TimeError } {
+    save_reel_and_deck(dir)?
+    let pixels: Vec<u8> = []
+    for y in 0u64..40 { for x in 0u64..40 { pixels.push((x * 6).to_u8()); pixels.push((y * 6).to_u8()); pixels.push(90); pixels.push(255) } }
+    let png = try { zonda.picture.encode_png_bytes(zonda.picture.RgbaImageBuffer { width: 40, height: 40, pixels })? } catch { _ => fail std.Malformed { at: 0 } }
+    std.sys.Fs.make_dir_all("$dir/assets")?
+    std.sys.Fs.write("$dir/assets/tile.png", png)?
+    let p = zonda.doc.Project.from_json_str(std.sys.Fs.read_text("$dir/zonda.json")?)?
+    p.media.insert("tile", zonda.doc.SmartMedia { id: "tile", kind: .Image, storage: .CopiedAsset, asset_path: "assets/tile.png", sha256: zonda.doc.sha256_bytes(png.view_of()), size_bytes: png.len(), width: 40, height: 40 })
+    let .Some(deck) = p.compositions.lookup("comp-deck") else { return }
+    let .Static { pages } = deck.body else { return }
+    let _ = try pages[1].layers.insert(0, zonda.doc.Layer { id: "tile", name: "Tile", visible: true, opacity: 1.0f32, transform: put_at(50.0, 60.0), content: .Image { media_id: "tile" } })
+    pages[1].layers.push(zonda.doc.Layer { id: "words", name: "Words", visible: true, opacity: 1.0f32, transform: put_at(160.0, 198.0), content: .Text { text: "Pull me", language: "en", style: zonda.doc.TextStyle { font_family: "Inter", font_size: 24.0f32, font_weight: 700, color: color_of(GOLD), alignment: .Center } } })
+    p.compositions.insert("comp-deck", zonda.doc.Composition { id: "comp-deck", name: "Deck", body: .Static { pages } })
+    std.sys.write_text("$dir/zonda.json", p.to_json_pretty()?)?
+}
+
+/// One refresh of the window and nothing else: no news is heard.
+fn Eye.refresh(mut e: Eye, mut app: Shell)
+    needs { ui.WindowHost, std.sys.Clock, std.sys.Fs, std.sys.Stdio, player.Media, ui.LinuxGpu, render.Wgpu, render.Memory, render.WgpuCallbacks, text.TextFfi, std.Unsafe } {
+    e.now += 16_000_000
+    if app.tend_player(mut e.sh, e.scene.vp(), e.now).redraw { e.scene.invalidate() }
+    e.scene.input(mut app, ui.Input.Tick { now_ns: e.now })
+    let kind = e.scene.step_host(app, mut e.sh)
+    let _ = e.sh.present(mut e.scene, kind, false)
+}
+
+/// Where the white box is on the canvas, in pixels: left, top, right and bottom.
+fn Eye.box(e: Eye) -> [i64; 4] needs { ui.WindowHost, std.sys.Fs } fails { Unmet } {
+    let pixels = e.canvas()?
+    let wide = e.slot()[2].to_u64()
+    let found = [100_000i64, 100_000, -1, -1]
+    let run: u64 = 0
+    for i in 0..pixels.len() / 3 {
+        let white = pixels[i * 3] >= 250 && pixels[i * 3 + 1] >= 250 && pixels[i * 3 + 2] >= 250
+        run = if !white { 0 } else if i % wide == 0 { 1 } else { run + 1 }
+        // What the window itself draws in white is narrow.
+        if run < 30 { continue }
+        let (x, y) = ((i % wide).to_i64(), (i / wide).to_i64())
+        found = [std.num.min(found[0], x - run.to_i64() + 1), std.num.min(found[1], y), std.num.max(found[2], x), std.num.max(found[3], y)]
+    }
+    found
+}
+
+fn near_to(a: [i64; 4], b: [i64; 4], by: [i64; 4]) -> bool {
+    for i in 0..4 { if (a[i] + by[i] - b[i]).abs() > 1 { return false } }
+    true
+}
+
+/// Hears the news as the window does, a refresh at a time, until the daemon's picture of the page is there.
+/// Every one of these refreshes must look like `pulled`.
+fn Eye.settle(mut e: Eye, mut app: Shell, pulled: Vec<u8>, revision: u64, orders: std.sync.Channel<Request>, news: std.sync.Channel<News>)
+    needs { ui.WindowHost, ui.LinuxDesktop, std.sys.Clock, std.sys.Fs, std.sys.Stdio, player.Media, ui.LinuxGpu, render.Wgpu, render.Memory, render.WgpuCallbacks, text.TextFfi, std.Unsafe } fails { Unmet } {
+    app.desk.headless = false
+    let until = std.sys.Clock.now() + 20_000_000_000
+    let seen: u64 = 0
+    loop {
+        if app.pump(orders, news, mut e.sh) { e.scene.invalidate() }
+        e.refresh(mut app)
+        let there = !app.panels.canvas.live.on && app.panels.canvas.rendered_key is .Some(k) && k.revision == revision
+        // A look costs more than a refresh, so not at each.
+        seen += 1
+        if there { sure(largest_step(e.canvas()?, pulled) <= 2, "the window drew the page as the daemon does: ${largest_step(e.canvas()?, pulled)} apart in ${parts_apart(e.canvas()?, pulled)} places")? }
+        else if seen % 8 == 1 { sure(parts_apart(e.canvas()?, pulled) == 0, "nothing blinks after ${seen} refreshes")? }
+        if there { break }
+        sure(std.sys.Clock.now() < until, "the daemon's picture comes")?
+        std.sys.Clock.sleep(std.time.millis(4))
+    }
+    app.desk.headless = true
+}
+
+fn try_pull_layer(mut app: Shell, mut eye: Eye, dir: str, orders: std.sync.Channel<Request>, news: std.sync.Channel<News>, jobs: std.sync.Channel<PreviewJob>, answers: std.sync.Channel<PreviewAnswer>)
+    needs {
+        ui.WindowHost, ui.LinuxDesktop, std.sys.Clock, std.sys.Fs, std.sys.Stdio, player.Media, ui.LinuxGpu
+        render.Wgpu, render.Memory, render.WgpuCallbacks, text.TextFfi, std.Unsafe
+    } fails { Unmet } {
+    app.do_ask(.Layers, .SelectDeliverable(.Some("deliv-deck")))
+    app.do_ask(.Layers, .SelectComposition { id: .Some("comp-deck"), page_id: .Some("two") })
+    app.do_ask(.Layers, .SelectLayer(.Some("box-two")))
+    eye.frames(mut app, orders, news, jobs, answers)
+    let (first, slot) = (eye.box()?, eye.slot())
+    sure(first[2] - first[0] > 80 && !app.panels.canvas.live.on, "the box is on the page, from the daemon")?
+    let from_x = (slot[0] + (first[0] + first[2]).to_f64() * 0.5).to_f32()
+    let from_y = (slot[1] + (first[1] + first[3]).to_f64() * 0.5).to_f32()
+
+    // Moved: in the very refresh after each move the box is there, and nothing is asked of the daemon.
+    eye.scene.input(mut app, ui.Input.Move { x: from_x, y: from_y })
+    eye.scene.input(mut app, ui.Input.Down { x: from_x, y: from_y })
+    eye.refresh(mut app)
+    app.errands.clear()
+    let slowest: u64 = 0
+    for step in 1i64..7 {
+        eye.scene.input(mut app, ui.Input.Move { x: from_x + (step * 10).to_f32(), y: from_y + (step * 6).to_f32() })
+        let begun = std.sys.Clock.now()
+        eye.refresh(mut app)
+        if step > 1 { slowest = std.num.max(slowest, std.sys.Clock.now() - begun) }
+        sure(near_to(first, eye.box()?, [step * 10, step * 6, step * 10, step * 6]), "the box is under the pointer after move $step")?
+        sure(app.errands.is_empty(), "a move asks nothing")?
+    }
+    std.sys.Stdio.eprintln("pulling a layer: the slowest refresh took ${slowest / 1000} us")
+    let pulled = eye.canvas()?
+    eye.scene.input(mut app, ui.Input.Up { x: from_x + 60.0, y: from_y + 36.0 })
+    eye.refresh(mut app)
+    sure(parts_apart(eye.canvas()?, pulled) == 0, "nothing blinks when it is let go")?
+    eye.settle(mut app, pulled, 1, orders, news)?
+    sure(revision_of(app) == 1, "one step to undo")?
+    sure(largest_step(eye.canvas()?, pulled) <= 2, "the window draws the page as the daemon does")?
+    app.do_ask(.Layers, .Undo)
+    eye.frames(mut app, orders, news, jobs, answers)
+    sure(near_to(first, eye.box()?, [0, 0, 0, 0]), "one undo brings it back")?
+    let revision = revision_of(app)
+
+    // Escape puts it back at once, and leaves nothing to undo.
+    eye.scene.input(mut app, ui.Input.Move { x: from_x, y: from_y })
+    eye.refresh(mut app)
+    // With the pointer on it, as it is during all that follows.
+    let still = eye.canvas()?
+    eye.scene.input(mut app, ui.Input.Down { x: from_x, y: from_y })
+    eye.scene.input(mut app, ui.Input.Move { x: from_x + 50.0, y: from_y })
+    eye.refresh(mut app)
+    sure(near_to(first, eye.box()?, [50, 0, 50, 0]), "it moves again")?
+    eye.scene.input(mut app, ui.Input.Key { key: .Escape })
+    eye.refresh(mut app)
+    sure(parts_apart(eye.canvas()?, still) == 0, "Escape puts it back")?
+    eye.scene.input(mut app, ui.Input.Up { x: from_x + 50.0, y: from_y })
+    eye.frames(mut app, orders, news, jobs, answers)
+    sure(revision_of(app) == revision && parts_apart(eye.canvas()?, still) == 0, "and changes nothing")?
+
+    // Resized at a corner, with the guides on, which the daemon draws into its picture.
+    let cmds = ui.Cmds.new<Msg>()
+    app.on(from_canvas(.ToggleSafeZones), mut cmds)
+    eye.frames(mut app, orders, news, jobs, answers)
+    let .Some(corner) = eye.tree().find("canvas-handle-bottom-right") else { fail Unmet { what: "the corner can be pulled" } }
+    let (hx, hy) = ((corner.rect[0] + corner.rect[2] * 0.5).to_f32(), (corner.rect[1] + corner.rect[3] * 0.5).to_f32())
+    eye.scene.input(mut app, ui.Input.Move { x: hx, y: hy })
+    eye.scene.input(mut app, ui.Input.Down { x: hx, y: hy })
+    eye.scene.input(mut app, ui.Input.Move { x: hx + 40.0, y: hy + 30.0 })
+    eye.refresh(mut app)
+    let larger = eye.box()?
+    sure(larger[2] - larger[0] > first[2] - first[0] + 30 && larger[3] - larger[1] > first[3] - first[1] + 20, "it grows under the pointer")?
+    eye.scene.input(mut app, ui.Input.Up { x: hx + 40.0, y: hy + 30.0 })
+    // The corner's own color fades for a moment.
+    for _i in 0u64..40 { eye.refresh(mut app) }
+    sure(app.panels.canvas.live.on, "the daemon wasn't heard yet")?
+    let grown = eye.canvas()?
+    eye.settle(mut app, grown, revision + 1, orders, news)?
+    sure(largest_step(eye.canvas()?, grown) <= 2, "the guides are the same too")?
+
+    // With a thread that reads the pictures, the page is drawn here only once they are there.
+    app.panels.canvas.close_live(mut eye.sh)
+    let wishes = std.sync.Channel.new<zonda_ui.panels.canvas.PictureJob>(0)
+    defer { std.sync.Channel.release(move wishes) }
+    let pictures = std.sync.Channel.new<zonda_ui.panels.canvas.PictureNews>(0)
+    defer { std.sync.Channel.release(move pictures) }
+    app.panels.canvas.pump_live(wishes, pictures)
+    app.panels.canvas.pump_live(wishes, pictures)
+    let .Ok(wish) = wishes.try_recv() else { fail Unmet { what: "the picture is asked for" } }
+    sure(wish.media_id == "tile" && wishes.try_recv() is .Err(_), "each picture is asked for once")?
+    let drawn = app.panels.canvas.live.drawn
+    eye.refresh(mut app)
+    sure(app.panels.canvas.live.drawn == drawn, "nothing is drawn without it")?
+    let _ = pictures.try_send(zonda_ui.panels.canvas.PictureNews { page: wish.page, media_id: wish.media_id, asset_path: wish.asset_path, picture: try render.read_project_image(dir, wish.media_id, wish.asset_path) })
+    app.panels.canvas.pump_live(wishes, pictures)
+    eye.refresh(mut app)
+    sure(app.panels.canvas.live.drawn == drawn + 1 && !app.panels.canvas.live.on, "with it the page is drawn once, unseen")?
+    eye.refresh(mut app)
+    sure(app.panels.canvas.live.drawn == drawn + 1, "and not again")?
+    app.panels.canvas.close_live(mut eye.sh)
+}
+
+test "a layer that is pulled stays under the pointer, is let go without a blink, and is one step to undo" {
+    provide {
+        ui.WindowHost, ui.LinuxDesktop, std.os.Libc, std.tasks.PoolTasks, std.sys.Env.Snapshot, std.sys.FsSys, std.sys.SystemFs, std.sys.SystemStdio
+        std.sys.SystemProcess, std.sys.Clock.Live, std.sys.Net.Live, std.sys.Poll.Live, std.sys.Random.Live
+        player.Media, ui.LinuxGpu, render.Wgpu, render.Memory, render.WgpuCallbacks, std.Unsafe, text.HarfBuzz, text.Memory, text.Pens, text.BundledFiles
+        frames.FramesFfi
+    } {
+        assert run_story(.PullLayer) == 0
+    }
+}

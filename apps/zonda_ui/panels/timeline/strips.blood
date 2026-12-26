@@ -21,10 +21,6 @@ pub const DEFAULT_THUMB_TILE_WIDTH: u32 = 48
 pub const DEFAULT_THUMB_TILE_HEIGHT: u32 = 27
 /// Default audio waveform peak bin count per clip.
 pub const DEFAULT_WAVEFORM_BINS: u64 = 240
-/// Default rendered RGBA8 waveform strip width in pixels.
-pub const DEFAULT_WAVEFORM_STRIP_WIDTH: u32 = 960
-/// Default rendered RGBA8 waveform strip height in pixels.
-pub const DEFAULT_WAVEFORM_STRIP_HEIGHT: u32 = 28
 /// Maximum number of decoded clip strips retained in memory (matching Rust).
 pub const MAX_IN_MEMORY_TIMELINE_PIXELS: u64 = 256
 /// Maximum texture uploads accepted in one live UI pump before deferring the rest to later frames.
@@ -98,7 +94,6 @@ pub struct CachedWaveform {
 pub enum ClipVisualKind {
     VideoFilmstrip
     OverlayImage
-    AudioWaveform
 }
 
 /// Content-addressed key for an in-memory timeline clip visual, independent of document
@@ -188,7 +183,7 @@ priv fn plan_push_clip(
     }
 }
 
-/// Collects content-addressed cache keys for every video, overlay, and audio clip in
+/// Collects content-addressed cache keys for every video and overlay clip in
 /// `composition_id`, deduplicating identical `(media, source range)` jobs.
 pub fn collect_composition_cache_plan(
     project_dir: str,
@@ -227,23 +222,6 @@ pub fn collect_composition_cache_plan(
                 ),
                 .Caption => {}
             }
-        }
-    }
-
-    for audio_track in project.audio_tracks_for(composition_id) {
-        for clip in audio_track.clips {
-            let source_dur = scaled_source_duration(clip.duration, clip.playback_rate)
-            plan_push_clip(
-                mut plan,
-                mut seen,
-                project_dir,
-                project,
-                clip.id,
-                clip.media_id,
-                .AudioWaveform,
-                clip.source_in,
-                source_dur,
-            )
         }
     }
 
@@ -352,35 +330,30 @@ pub fn TimelineCacheWorker.stop(mut w: TimelineCacheWorker) {
 pub fn cache_worker_work(
     jobs: std.sync.Channel<TimelineCacheJob>,
     results: std.sync.Channel<TimelineCacheResult>,
-) needs { std.sys.Fs, frames.FramesFfi, mix.MixFfi } {
+) needs { std.sys.Fs, frames.FramesFfi } {
     let waiting: Vec<TimelineCacheJob> = []
     loop {
         if waiting.is_empty() {
             let got = try { jobs.recv()? } catch { std.sync.ChannelClosed { .. } => return }
-            let _ = let_in(move got, mut waiting, results)
+            let_in(move got, mut waiting, results)
             continue
         }
+        while jobs.try_recv() is .Ok(more) { let_in(move more, mut waiting, results) }
         if jobs.is_closed() { return }
         let .Some(job) = waiting.try_remove(0) else { continue }
-        let left = false
-        let result = execute_cache_job(job) {
-            while jobs.try_recv() is .Ok(more) { if let_in(move more, mut waiting, results) != job.key.project_dir { left = true } }
-            left || jobs.is_closed()
-        }
+        let result = execute_cache_job(job)
         if results.try_send(move result) is .Err(_) { return }
     }
 }
 
-/// Puts `job` to those that wait, or drops of these what no open project needs. Returns the folder of the
-/// project that is open as far as `job` tells.
-priv fn let_in(move job: TimelineCacheJob, mut waiting: Vec<TimelineCacheJob>, results: std.sync.Channel<TimelineCacheResult>) -> str {
+/// Puts `job` to those that wait, or drops of these what no open project needs.
+priv fn let_in(move job: TimelineCacheJob, mut waiting: Vec<TimelineCacheJob>, results: std.sync.Channel<TimelineCacheResult>) {
     let here = job.key.project_dir.clone()
-    if !job.opened { waiting.push(move job); return here }
+    if !job.opened { waiting.push(move job); return }
     for old in move std.mem.replace(mut waiting, []) {
         if old.key.project_dir == here { waiting.push(move old); continue }
         let _ = results.try_send(TimelineCacheResult { key: old.key.clone(), width: 0u32, height: 0u32, rgba: [], from_disk_cache: false, failed: true })
     }
-    here
 }
 
 /// Drops queued decode jobs and closes the job channel so `cache_worker_work` exits promptly
@@ -390,8 +363,7 @@ pub fn stop_strip_jobs(jobs: std.sync.Channel<TimelineCacheJob>) {
     std.sync.Channel.close(jobs)
 }
 
-/// `stop` is asked now and then during what takes long.
-priv fn execute_cache_job(job: TimelineCacheJob, stop: || -> bool) -> TimelineCacheResult needs { std.sys.Fs, frames.FramesFfi, mix.MixFfi } {
+priv fn execute_cache_job(job: TimelineCacheJob) -> TimelineCacheResult needs { std.sys.Fs, frames.FramesFfi } {
     let key = job.key.clone()
     match key.kind {
         .VideoFilmstrip => {
@@ -438,44 +410,6 @@ priv fn execute_cache_job(job: TimelineCacheJob, stop: || -> bool) -> TimelineCa
                     rgba: thumb.rgba,
                     from_disk_cache: thumb.from_cache,
                     failed: false,
-                },
-                .Err(_) => TimelineCacheResult {
-                    key: key.clone(),
-                    width: 0u32,
-                    height: 0u32,
-                    rgba: [],
-                    from_disk_cache: false,
-                    failed: true,
-                },
-            }
-        },
-        .AudioWaveform => {
-            let res = try load_or_generate_waveform_peaks_for_media(
-                key.project_dir,
-                job.media,
-                key.source_in,
-                key.source_duration,
-                DEFAULT_WAVEFORM_BINS,
-                mut Heard {},
-            ) { _last => stop() }
-            match res {
-                .Ok(wf) => {
-                    let rgba = render_waveform_rgba(
-                        wf.peaks,
-                        DEFAULT_WAVEFORM_STRIP_WIDTH,
-                        DEFAULT_WAVEFORM_STRIP_HEIGHT,
-                        // Reads on the lane's tint in both looks.
-                        [199u8, 88u8, 125u8],
-                        [199u8, 88u8, 125u8],
-                    )
-                    TimelineCacheResult {
-                        key: key.clone(),
-                        width: DEFAULT_WAVEFORM_STRIP_WIDTH,
-                        height: DEFAULT_WAVEFORM_STRIP_HEIGHT,
-                        rgba,
-                        from_disk_cache: wf.from_cache,
-                        failed: false,
-                    }
                 },
                 .Err(_) => TimelineCacheResult {
                     key: key.clone(),
@@ -1276,82 +1210,6 @@ pub fn compute_waveform_peaks(interleaved_stereo: [f32], bin_count: u64) -> Vec<
         peaks[bin_idx] = std.f32.round(peak * 10_000.0f32) / 10_000.0f32
     }
     peaks
-}
-
-/// Renders a normalized waveform peak slice into a crisp RGBA8 bar strip (`width x height`)
-/// ready for GPU texture upload (1 single quad instead of N layout nodes).
-pub fn render_waveform_rgba(
-    peaks: [f32],
-    width: u32,
-    height: u32,
-    bar_rgb: [u8; 3],
-    centerline_rgb: [u8; 3],
-) -> Vec<u8> {
-    let w = width.to_u64()
-    let h = height.to_u64()
-    let total = w.saturating_mul(h).saturating_mul(4u64)
-    let pixels: Vec<u8> = Vec.filled(total, 0u8)
-    if w == 0u64 || h == 0u64 || peaks.is_empty() { return pixels }
-
-    let mid_y = h / 2u64
-    for x in 0..w {
-        let idx = mid_y.saturating_mul(w).saturating_add(x).saturating_mul(4u64)
-        if idx + 4u64 <= pixels.len() {
-            pixels[idx] = centerline_rgb[0]
-            pixels[idx + 1u64] = centerline_rgb[1]
-            pixels[idx + 2u64] = centerline_rgb[2]
-            pixels[idx + 3u64] = 72u8
-        }
-    }
-
-    let bin_count = peaks.len()
-    let max_half_h_u64 = if (h / 2u64) > 0u64 {
-        let inner = (h / 2u64) - 1u64
-        if inner > 1u64 { inner } else { 1u64 }
-    } else {
-        1u64
-    }
-    let max_half_h = max_half_h_u64.to_f32()
-    for bin_idx in 0..bin_count {
-        let peak = peaks[bin_idx]
-        let x0 = bin_idx.saturating_mul(w) / bin_count
-        let x1 = (bin_idx.saturating_add(1u64)).saturating_mul(w) / bin_count
-        let bar_w = x1.saturating_sub(x0)
-        let draw_x1 = if bar_w >= 3u64 {
-            x1.saturating_sub(1u64)
-        } else {
-            let plus = x0.saturating_add(1u64)
-            std.num.min(if x1 > plus { x1 } else { plus }, w)
-        }
-        let amp = if std.f32.is_finite(peak) {
-            std.f32.clamp(peak, 0.0f32, 1.0f32)
-        } else {
-            0.0f32
-        }
-        let rounded = std.f32.round(amp * max_half_h).to_u64()
-        let half_px = if rounded > 1u64 { rounded } else { 1u64 }
-        let y0 = mid_y.saturating_sub(half_px)
-        let y1 = mid_y.saturating_add(half_px)
-        let max_y = h.saturating_sub(1u64)
-        if y1 > max_y { y1 = max_y }
-
-        let y = y0
-        while y <= y1 {
-            let x = x0
-            while x < draw_x1 {
-                let idx = y.saturating_mul(w).saturating_add(x).saturating_mul(4u64)
-                if idx + 4u64 <= pixels.len() {
-                    pixels[idx] = bar_rgb[0]
-                    pixels[idx + 1u64] = bar_rgb[1]
-                    pixels[idx + 2u64] = bar_rgb[2]
-                    pixels[idx + 3u64] = 220u8
-                }
-                x += 1u64
-            }
-            y += 1u64
-        }
-    }
-    pixels
 }
 
 /// Populates filmstrip thumbnails and waveform peak caches under `<project>/.zonda/cache/` for

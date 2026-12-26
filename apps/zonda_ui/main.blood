@@ -57,7 +57,8 @@ fn run_playing(plan: probe.Plan, launch: LaunchConfig, paths: zonda.client.Daemo
     }
 }
 
-/// Runs the app with all it has. Another thread makes the pictures for the timeline's clips.
+/// Runs the app with all it has. Another thread makes the pictures for the timeline's clips, one reads its sounds, and one the
+/// pictures of the open page.
 fn run_with_strips(plan: probe.Plan, launch: LaunchConfig, paths: zonda.client.DaemonPaths) -> u8
     needs {
         ui.WindowHost, ui.LinuxDesktop, std.sys.Env, std.sys.Fs, std.sys.Stdio, std.sys.Clock, std.os.Libc, std.sys.Process, std.sys.Net, std.sys.Poll, std.sys.Random, std.tasks.Tasks
@@ -68,17 +69,32 @@ fn run_with_strips(plan: probe.Plan, launch: LaunchConfig, paths: zonda.client.D
         defer { std.sync.Channel.release(move strip_jobs) }
         let strip_results = std.sync.Channel.new<zonda_ui.panels.timeline.TimelineCacheResult>(0)
         defer { std.sync.Channel.release(move strip_results) }
+        let wave_jobs = std.sync.Channel.new<zonda_ui.panels.timeline.WaveJob>(0)
+        defer { std.sync.Channel.release(move wave_jobs) }
+        let wave_news = std.sync.Channel.new<zonda_ui.panels.timeline.WaveNews>(0)
+        defer { std.sync.Channel.release(move wave_news) }
+        let picture_jobs = std.sync.Channel.new<zonda_ui.panels.canvas.PictureJob>(0)
+        defer { std.sync.Channel.release(move picture_jobs) }
+        let picture_news = std.sync.Channel.new<zonda_ui.panels.canvas.PictureNews>(0)
+        defer { std.sync.Channel.release(move picture_news) }
         scope {
             let strips = fork { zonda_ui.panels.timeline.cache_worker_work(strip_jobs, strip_results) }
+            let waves = fork { zonda_ui.panels.timeline.wave_work(wave_jobs, wave_news) }
+            let pictures = fork { zonda_ui.panels.canvas.read_pictures(picture_jobs, picture_news) }
             let status = show_with_previews(plan, mut app, paths, launch.daemon_url) { mut app, mut sh =>
                 let changed = if app.desk.headless { app.pump_with_timeline_cache(orders, news, strip_jobs, strip_results, mut sh) } else { app.pump_host_with_timeline_cache(orders, news, strip_jobs, strip_results, mut sh) }
                 zonda_ui.dev.set_active(dev_active, app.dev.enabled)
-                changed
+                app.panels.canvas.pump_live(picture_jobs, picture_news)
+                app.panels.timeline.pump_waves(app.desk, wave_jobs, wave_news) || changed
             }
             // Nothing that still waits is made any more.
             app.panels.timeline.stop_strip_cache_worker()
             zonda_ui.panels.timeline.stop_strip_jobs(strip_jobs)
+            zonda_ui.panels.timeline.stop_wave_jobs(wave_jobs)
+            zonda_ui.panels.canvas.stop_picture_jobs(picture_jobs)
             std.tasks.Task.join_ok(move strips)
+            std.tasks.Task.join_ok(move waves)
+            std.tasks.Task.join_ok(move pictures)
             status
         }
     }
@@ -195,6 +211,7 @@ priv fn show(plan: probe.Plan, mut app: Shell, pump: |mut Shell, mut ui.Window| 
         app.panels.copy_docs.close_journal(app.desk)
         app.panels.chat.close_waiting(app.desk)
         app.panels.player.close(mut sh)
+        app.panels.canvas.close_live(mut sh)
         app.panels.canvas.release_image(mut sh)
         app.panels.compare.release_images(mut sh)
         app.panels.chat.release_previews(mut sh)
