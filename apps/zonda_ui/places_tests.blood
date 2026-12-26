@@ -217,6 +217,68 @@ fn try_meanwhile(mut app: Shell, mut eye: Eye, dir: str, paths: zonda.client.Dae
     sure(saved.contains("Last words"), "the words are in the project that they were written for")?
 }
 
+/// "Use the other text" pressed straight from the box, which loses the keyboard by that press and sends what
+/// was written: the other text wins, whether one's own has arrived when the button is let go or not.
+fn try_other_text(mut app: Shell, mut eye: Eye, dir: str, paths: zonda.client.DaemonPaths, orders: std.sync.Channel<Request>, news: std.sync.Channel<News>, jobs: std.sync.Channel<PreviewJob>, answers: std.sync.Channel<PreviewAnswer>)
+    needs {
+        ui.WindowHost, ui.LinuxDesktop, std.sys.Clock, std.sys.Fs, std.sys.Stdio, std.sys.Net, std.sys.Poll, std.os.Libc, player.Media, ui.LinuxGpu
+        render.Wgpu, render.Memory, render.WgpuCallbacks, text.TextFfi, std.Unsafe
+    } fails { Unmet } {
+    eye.frames(mut app, orders, news, jobs, answers)
+    on_deck(mut app)
+    asks(mut app, .Layers, .ShowTab(.Inspector))
+    asks(mut app, .Layers, .SelectLayer(.Some("words")))
+    eye.frames(mut app, orders, news, jobs, answers)
+    let cmds = ui.Cmds.new<Msg>()
+    let daemon = daemon_of(paths)?
+    let n: u64 = 0
+    for (field, button, is_voice) in [("edit-words-field", "edit-words-take-other", false), ("brand-voice-field", "brand-voice-take-other", true)] {
+        // The last one: what is written empties the box.
+        for (arrived_first, mine) in [(false, "Mine"), (true, "Mine"), (false, "")] {
+            n += 1
+            let theirs = "Theirs $n"
+            let how = "$field, mine `$mine`, arrived first: $arrived_first"
+            let (x, y) = eye.point(field, 0.5, 0.5)?
+            for input in [ui.Input.Move { x, y }, ui.Input.Down { x, y }, ui.Input.Up { x, y }] { eye.scene.input(mut app, input) }
+            eye.frames(mut app, orders, news, jobs, answers)
+            sure(app.desk.typing, "the box has the keyboard: $how")?
+            for act in [zonda_ui.panels.copy_docs.EditorAct.SelectAll, .Insert(mine.clone())] {
+                app.on(if is_voice { from_brand(.Write { act: act.clone(), seen: 0.0 }) } else { from_inspector(.Write { act: act.clone(), seen: 0.0 }) }, mut cmds)
+            }
+            eye.frames(mut app, orders, news, jobs, answers)
+            elsewhere(daemon, dir, if is_voice { change_of(.SetVariable { variable_id: zonda.doc.VariableId.from_unchecked("voice.notes"), value: .String(theirs.clone()) })? } else { says(theirs)? })?
+            for _ in 0u64..200 { eye.frames(mut app, orders, news, jobs, answers); if project_says(app, is_voice) == theirs { break } }
+            eye.frames(mut app, orders, news, jobs, answers)
+            sure(project_says(app, is_voice) == theirs && app.desk.typing && eye.has(button), "the line shows while the box has the keyboard: $how")?
+            let revision = revision_of(app)
+            let (bx, by) = eye.point(button, 0.5, 0.5)?
+            eye.scene.input(mut app, ui.Input.Move { x: bx, y: by })
+            eye.scene.input(mut app, ui.Input.Down { x: bx, y: by })
+            sure(!app.desk.typing, "the press takes the keyboard from the box: $how")?
+            if arrived_first {
+                for _ in 0u64..200 { eye.frames(mut app, orders, news, jobs, answers); if project_says(app, is_voice) == mine { break } }
+                sure(project_says(app, is_voice) == mine, "leaving the box sends what was written: $how")?
+            }
+            eye.scene.input(mut app, ui.Input.Up { x: bx, y: by })
+            for _ in 0u64..200 { eye.frames(mut app, orders, news, jobs, answers); if revision_of(app) >= revision + 2 { break } }
+            for _ in 0u64..3 { eye.frames(mut app, orders, news, jobs, answers) }
+            sure(project_says(app, is_voice) == theirs, "the other text wins, not `${project_says(app, is_voice)}`: $how")?
+            sure((if is_voice { app.panels.brand.pen.text() } else { app.panels.inspector.pen.text() }) == theirs && !eye.has(button), "the box says so too: $how")?
+            sure(revision_of(app) == revision + 2, "in two steps: $how")?
+            asks(mut app, .Layers, .Undo)
+            for _ in 0u64..2 { eye.frames(mut app, orders, news, jobs, answers) }
+            sure(project_says(app, is_voice) == mine, "one undo brings mine back: $how")?
+            asks(mut app, .Layers, .Redo)
+            for _ in 0u64..2 { eye.frames(mut app, orders, news, jobs, answers) }
+        }
+    }
+}
+
+priv fn project_says(app: Shell, is_voice: bool) -> str {
+    if !is_voice { return words_of(app.desk.mirror) }
+    if app.desk.mirror is .Some(m) { zonda_ui.panels.brand.voice_of(m.project) } else { "" }
+}
+
 /// The brand's own list: fonts and names, taking something out that is used, a logo that is gone, and more
 /// colors than the screen has room for.
 fn try_kit(mut app: Shell, mut eye: Eye, dir: str, paths: zonda.client.DaemonPaths, orders: std.sync.Channel<Request>, news: std.sync.Channel<News>, jobs: std.sync.Channel<PreviewJob>, answers: std.sync.Channel<PreviewAnswer>)
@@ -285,6 +347,21 @@ fn try_kit(mut app: Shell, mut eye: Eye, dir: str, paths: zonda.client.DaemonPat
     asks(mut app, .Layers, .Undo)
     eye.frames(mut app, orders, news, jobs, answers)
     sure(held(app.desk.mirror)? == before, "one undo brings the color back, and what follows it")?
+
+    // The same for a layer that is locked, which it still is then.
+    asks(mut app, .Layers, .Edit { tag: "lock", transaction: change_of(.SetLayerLock { composition_id: "comp-deck", page_id: "one", layer_id: "words", locked: true })? })
+    eye.frames(mut app, orders, news, jobs, answers)
+    let before = held(app.desk.mirror)?
+    app.on(from_brand(.Press(.Remove("color.primary"))), mut cmds)
+    for _ in 0u64..2 { eye.frames(mut app, orders, news, jobs, answers) }
+    let .Some(m) = app.desk.mirror else { fail Unmet { what: "a project is open" } }
+    let .Some(words) = zonda_ui.panels.inspector.find_static_layer(m.project, zonda_ui.panels.inspector.LayerRef { composition_id: "comp-deck", page_id: "one", layer_id: "words" }) else { fail Unmet { what: "the words are there" } }
+    sure(app.desk.facts.colors.len() == 1 && eye.canvas()? == red && words.locked, "without the color locked letters are still red, and locked")?
+    asks(mut app, .Layers, .Undo)
+    eye.frames(mut app, orders, news, jobs, answers)
+    sure(held(app.desk.mirror)? == before, "one undo brings the color back to a locked layer")?
+    asks(mut app, .Layers, .Undo)
+    eye.frames(mut app, orders, news, jobs, answers)
 
     // The logo's picture is gone: that is said, and nothing broken can be put on the page.
     elsewhere(daemon, dir, change_of(.DefineVariable { variable: zonda.doc.Variable { id: zonda.doc.VariableId.from_unchecked("asset.logo"), value: .String("nowhere") } })?)?
@@ -401,6 +478,17 @@ test "words written while somebody else changes them are kept, and so are theirs
         frames.FramesFfi
     } {
         assert run_story(.Meanwhile) == 0
+    }
+}
+
+test "the other text wins when its button is pressed straight from the box" {
+    provide {
+        ui.WindowHost, ui.LinuxDesktop, std.os.Libc, std.tasks.PoolTasks, std.sys.Env.Snapshot, std.sys.FsSys, std.sys.SystemFs, std.sys.SystemStdio
+        std.sys.SystemProcess, std.sys.Clock.Live, std.sys.Net.Live, std.sys.Poll.Live, std.sys.Random.Live
+        player.Media, ui.LinuxGpu, render.Wgpu, render.Memory, render.WgpuCallbacks, std.Unsafe, text.HarfBuzz, text.Memory, text.Pens, text.BundledFiles
+        frames.FramesFfi
+    } {
+        assert run_story(.OtherText) == 0
     }
 }
 

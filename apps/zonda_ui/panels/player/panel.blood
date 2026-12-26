@@ -16,6 +16,8 @@ pub struct State {
     composition: str = ""
     project_dir: str = ""
     revision: Option<u64> = .None
+    /// The project came from the daemon again. A file that changed on the disk may come with the same revision.
+    loaded: bool = false
     playing: bool = false
     /// The playhead, the only one there is: `desk.playhead` is a copy of it.
     at: zonda.time.Ticks = zonda.time.ZERO
@@ -32,6 +34,15 @@ pub struct State {
     strip: bool = false
     /// `follow` has these on the screen.
     drawn_at: Option<zonda.time.Ticks> = .None
+    /// How loud, from 0 to 1, and whether the sound is off meanwhile.
+    volume: f32 = 1.0
+    muted: bool = false
+    /// The volume is being pulled.
+    volume_held: bool = false
+    /// What the speaker was told last.
+    told: Option<f32> = .None
+    /// At the end it goes on from the start.
+    loops: bool = true
     /// For a test that plays as a window does, but must not be heard.
     sound: player.Sound = .On
     /// Why the film, or the frame at the playhead, can't be shown.
@@ -41,7 +52,19 @@ pub struct State {
 @derive(Copy)
 pub enum Msg {
     Toggle
+    /// To the start. It plays on if it did.
     Reset
+    /// To the last frame, and stays there.
+    ToEnd
+    /// So many frames on, or back. It pauses.
+    Step(i64)
+    ToggleLoop
+    ToggleMute
+    /// From 0 to 1. Any of it brings the sound back.
+    Volume(f32)
+    /// The same from the pointer, which has let go of it when `kind` says so.
+    PullVolume { to: f32, kind: ui.DragKind }
+    VolumeBy(f32)
 }
 
 pub fn on(mut s: State, msg: Msg, desk: zonda_ui.Desk, mut out: zonda_ui.Out, mut _cmds: ui.Cmds<zonda_ui.Msg>) {
@@ -61,7 +84,55 @@ pub fn on(mut s: State, msg: Msg, desk: zonda_ui.Desk, mut out: zonda_ui.Out, mu
             }
         }
         .Reset => { s.go(zonda.time.ZERO); s.say_where(true, mut out) }
+        .ToEnd => {
+            s.playing = false
+            s.go(last_frame(open))
+            s.say_where(true, mut out)
+        }
+        .Step(frames) => {
+            s.playing = false
+            s.go(step_from(s.at, frames, open))
+            s.say_where(true, mut out)
+        }
+        .ToggleLoop => s.loops = !s.loops
+        // At no volume at all there is nothing to bring back but the whole of it.
+        .ToggleMute => if s.is_silent() { s.muted = false; if s.volume <= 0.0 { s.volume = 1.0 } } else { s.muted = true }
+        .Volume(to) => s.set_volume(to)
+        .PullVolume { to, kind } => {
+            s.volume_held = !(kind is .End | .Cancel)
+            if !(kind is .Cancel) { s.set_volume(to) }
+        }
+        .VolumeBy(by) => s.set_volume(s.level() + by)
     }
+}
+
+priv fn State.set_volume(mut s: State, to: f32) {
+    if !std.f32.is_finite(to) { return }
+    s.volume = std.f32.clamp(to, 0.0, 1.0)
+    s.muted = false
+}
+
+/// Whether nothing is to be heard.
+pub fn State.is_silent(s: State) -> bool { s.muted || s.volume <= 0.0 }
+
+/// Where the last frame starts: at the very end nothing is on any more.
+priv fn last_frame(open: TimedComposition) -> zonda.time.Ticks {
+    frame_start(frame_index(zonda.time.Ticks.new(std.num.max(open.duration.value - 1, 0)), open.frame_rate), open)
+}
+
+/// `frames` on from the frame at `at`, within the film. Back from the middle of a frame is to its start.
+priv fn step_from(at: zonda.time.Ticks, frames: i64, open: TimedComposition) -> zonda.time.Ticks {
+    let last = frame_index(last_frame(open), open.frame_rate)
+    // At the end of the film the last picture is still the one that is seen.
+    let on = std.num.min(frame_index(at, open.frame_rate), last)
+    let inside = frame_start(on, open).value < at.value
+    let to = if frames < 0 && inside && at.value < open.duration.value { on + frames + 1 } else { on + frames }
+    frame_start(std.num.clamp(to, 0, last), open)
+}
+
+priv fn frame_start(index: i64, open: TimedComposition) -> zonda.time.Ticks {
+    let at = try open.frame_rate.frame_to_ticks(index)
+    if at is .Ok(t) { zonda.time.Ticks.new(std.num.clamp(t.value, 0, open.duration.value)) } else { zonda.time.ZERO }
 }
 
 /// Does `Ask.Seek`: whoever pulls the playhead or picks a moment, the player goes there and pauses.
@@ -87,7 +158,8 @@ priv fn State.go(mut s: State, to: zonda.time.Ticks) {
 
 pub fn hear(mut s: State, event: zonda_ui.Event, desk: zonda_ui.Desk, mut out: zonda_ui.Out) {
     match event {
-        .Connected | .ProjectChanged | .Synced { .. } | .SelectionChanged => {
+        .Connected | .ProjectChanged | .Synced { .. } | .EventsMissed | .SelectionChanged => {
+            if !(event is .SelectionChanged) { s.loaded = true }
             let was = s.composition.clone()
             s.meet(desk)
             if s.composition != was && s.composition != "" && desk.over_canvas == .Some(.Compare) { s.say_where(true, mut out) }
@@ -145,17 +217,20 @@ priv fn State.play(mut s: State, desk: zonda_ui.Desk, canvas: zonda_ui.panels.ca
     let .Some(open) = timed_composition(desk) else { return false }
     let .Some(m) = desk.mirror else { return false }
     let film = std.mem.replace(mut s.film, .None)
-    if s.revision != .Some(m.revision) {
+    if s.revision != .Some(m.revision) || s.loaded {
+        s.loaded = false
         s.broken = false
         s.strip = !zonda_ui.panels.canvas.skipped_effect_names_for_active(m.project, open.id, .None).is_empty()
-        if film is .Some(f) {
+        // Taken out first: a pattern would bind a copy, and the edit would be lost with it.
+        if std.mem.replace(mut film, .None) is .Some(f) {
             let taken = try f.edit(m.project)
             if move taken is .Err(e) {
                 std.sys.Stdio.eprintln("player: ${open.id}: ${e.message()}")
                 f.close(mut sh)
-                film = .None
                 s.broken = true
                 s.fault = .Some(e.message())
+            } else {
+                film = .Some(move f)
             }
         }
         s.revision = .Some(m.revision)
@@ -169,6 +244,9 @@ priv fn State.play(mut s: State, desk: zonda_ui.Desk, canvas: zonda_ui.panels.ca
     }
     let .Some(f) = move film else { s.place = .None; s.wish = .None; s.playing = false; return false }
     if f.is_playing() && !s.playing { f.pause() }
+    let loud = s.level()
+    if s.told != .Some(loud) { player.set_volume(loud); s.told = .Some(loud) }
+    f.set_looping(s.loops)
     if std.mem.replace(mut s.wish, .None) is .Some(to) { f.seek(to) }
     if s.playing && !f.is_playing() { f.play() }
     let px = sh.pixel_size()
@@ -179,6 +257,8 @@ priv fn State.play(mut s: State, desk: zonda_ui.Desk, canvas: zonda_ui.panels.ca
         drew = f.pump(m.project, view, mut sh, if desk.headless { now_ns } else { now_ns + REFRESH_NS * 2 }, REFRESH_NS)
     }
     s.at = f.position()
+    // It came to its end, and does not loop.
+    if s.playing && !f.is_playing() { s.playing = false }
     s.fault = f.fault()
     s.place = if f.texture() is .Some(_) { place } else { .None }
     s.film = .Some(move f)
@@ -202,17 +282,16 @@ pub fn State.is_loading(s: State) -> bool { s.wish is .Some(_) || s.film is .Som
 
 /// Puts the playhead where it is now into the frame that was built last. Call it after `step`, in a
 /// window only. Returns whether the frame differs from the one on the screen.
-pub fn follow(mut s: State, desk: zonda_ui.Desk, mut w: ui.Scene<zonda_ui.Msg>, mut sh: ui.Window, built: bool) -> bool {
+pub fn follow(mut s: State, desk: zonda_ui.Desk, mut w: ui.Scene<zonda_ui.Msg>, mut sh: ui.Window, built: bool, part: Option<zonda_ui.panels.timeline.Part> = .None) -> bool {
     if !built && s.drawn_at == .Some(s.at) { return false }
     let .Some(open) = shown_film(desk) else { return false }
     let at = s.shown_at(open)
-    let fits = write_over(mut w, mut sh, "video-hud-timecode", format_timecode(at))
+    let fits = write_over(mut w, mut sh, "video-hud-timecode", format_clock(at, open.duration))
     fits = write_over(mut w, mut sh, "video-hud-frame-badge", frame_badge(desk, open, at)) && fits
-    fits = write_over(mut w, mut sh, "transcript-live-playhead", zonda_ui.panels.transcript.format_timecode(s.at)) && fits
-    fits = write_over(mut w, mut sh, "tc", zonda_ui.panels.timeline.format_timecode(at)) && fits
+    fits = write_over(mut w, mut sh, "transcript-live-playhead", format_clock(at, open.duration)) && fits
     // A longer text needs its own room.
     if !fits { w.invalidate() }
-    // The ruler's fill and needle, and the line in every lane: each covers its row, all lanes alike.
+    // The ruler's fill and needle, and the line over the lanes: each covers the room that it moves in.
     let (ruler, lane) = (ui.Size { w: 0.0, h: 0.0 }, ui.Size { w: 0.0, h: 0.0 })
     for one in w.slab.v.decl.live_boxes {
         let node = one.node.to_u64()
@@ -220,7 +299,9 @@ pub fn follow(mut s: State, desk: zonda_ui.Desk, mut w: ui.Scene<zonda_ui.Msg>, 
         let at = w.slab.shown.presented[node]
         if one.slot == 2 { lane = ui.Size { w: at.w, h: at.h } } else { ruler = ui.Size { w: at.w, h: at.h } }
     }
-    let _ = sh.core.fb.apply_live(zonda_ui.panels.timeline.playhead_boxes(normalized_progress(at, open.duration), ruler, lane, desk.theme))
+    // The same in both for a film of no length, which has nothing to show.
+    let place = if part is .Some(p) { p.place(at.value).to_f32() } else { normalized_progress(at, open.duration) }
+    let _ = sh.core.fb.apply_live(zonda_ui.panels.timeline.playhead_boxes(place, ruler, lane, desk.theme))
     s.drawn_at = .Some(s.at)
     true
 }

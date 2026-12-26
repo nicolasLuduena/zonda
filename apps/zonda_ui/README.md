@@ -77,7 +77,7 @@ pub fn hear(mut s: State, event: zonda_ui.Event, desk: zonda_ui.Desk, mut out: z
 Good to know:
 
 - Never block. Requests run on another thread. For something later, use `cmds.after(ns, zonda_ui.from_layers(.Tick))`.
-- A panel's shortcuts are `v.key(..)` in its view, so they work only while it is drawn. A drawer blocks the keys of what lies below it. The frame's own shortcuts are in `shortcuts` in `frame.blood`.
+- A panel's shortcuts are `v.key(..)` in its view, so they work only while it is drawn. Space presses a button that Tab went to, and is a shortcut after a press with the pointer. A drawer blocks the keys of what lies below it. The frame's own shortcuts are in `shortcuts` in `frame.blood`.
 - Escape is bound once, in `frame.blood`, and `Shell.escape` says in which order it ends, closes, leaves or lets go. Don't bind it in a panel: a drawer or a field with something to clear first gets its own close message from there.
 - Text that someone may want to copy, such as an answer or an error, uses `kit.selectable_text` or `kit.selectable_markdown`; an error uses `zonda_ui.banner`. Give the panel a `Text(kit.TextAct)` message and pass it on with `out.answer_text`. There is one selection in the window, in `desk.text`, and Escape forgets it before it lets go of a clip or layer.
 - Drawers use `kit.drawer`. Its close message must `out.ask(.Close)`.
@@ -87,10 +87,14 @@ Good to know:
 - **Nobody's words are lost.** For a box with a few lines use `copy_docs.Writing`: it keeps the words when they can't be saved, and shows the other text to take when the project got one meanwhile. A panel with such a box has `finish_writing`, and `Shell.finish_writing` calls it before anything takes the box away: another tab, pane, pick or project, or closing the window.
 - Say when something happened with `when_words` or `date_words`, never with a revision number or in UTC.
 - Whatever changes the project ends that comparison by itself. For a change that isn't sent yet, such as typing in a copy doc, ask `.UncoverCanvas(.Compare)`. The player tells it the time with `.PlayheadAt`.
-- There is one playhead, the player's, and `desk.playhead` is a copy of it. To move it, ask `.Seek`. While a reel plays, the window is not built anew: the player's `follow` changes the clock, the frame number and the playhead's lines in the frame that was built last. What else has to move with the playhead belongs there.
-- `v.on_click` and `v.describe` apply to the last widget declared, so call them first thing inside a container. `v.on_input` is different: it applies to the last box that was closed, and first thing inside a container it does nothing. Don't put it on what scrolls, for it makes the window draw anew at every turn of the wheel; `v.on_drag` with `.Start` tells of a press without that.
+- There is one playhead, the player's, and `desk.playhead` is a copy of it. To move it, ask `.Seek`. While a reel plays, the window is not built anew: the player's `follow` changes the clock, the slider and the playhead's lines in the frame that was built last. What else has to move with the playhead belongs there.
+- `v.on_click` and `v.describe` apply to the last widget declared, so call them first thing inside a container. `v.on_input` is different: it applies to the last box that was closed, and first thing inside a container it does nothing. Don't put it on what scrolls, for it makes the window draw anew at every turn of the wheel; `v.on_drag` with `.Start` tells of a press without that. The timeline's lanes need it, to zoom under the pointer: for them `is_wheel_elsewhere` in `frame.blood` leaves the other panes out of that extra drawing.
 - `View.text` breaks words over lines where there is little room. Use `line` (ends in "…") or `unbroken` for labels, and `pane_widths` for the room there is.
 - A new package dependency goes into `package.blood`, the one file that two panel tickets may both have to change.
+
+### What the window remembers
+
+Light or dark, the panes' widths and the volume are in `<config dir>/window.json` (`window_settings.blood`). The shell writes it after a change, never while a splitter or the volume is held; a window always starts with its sound on; `--look` wins and isn't written. A missing or broken file gives the default. The drafts of copy docs have their own journal.
 
 ### Which AI answers
 
@@ -131,14 +135,14 @@ A program that runs without a window looks for agents only with `--check-agents`
 | `connect` | `view_block`, between the conversation and the message box; `view_menu`, behind the AI's button (`btn-composer-ai`); `view_start`, the whole window while no project is open |
 | `skills` | over the message box (`skills-popover`), from the button `btn-composer-skills` |
 | `copy_docs` | right, Caption; `view_drafts` when no project is open |
-| `transcript` | right, Transcript, only for what runs in time |
+| `transcript` | right, Transcript, only for what runs in time. Picked words are cut or kept with two buttons; Shift+click or Shift+Enter picks up to a word, Escape picks none |
 | `canvas` | the middle (`slot-canvas-viewport`), and `view_strip` below it for a still composition |
-| `player` | `slot-video-transport`, below the canvas; `view_hud` over the canvas; the film below the comparison. Only for a timed composition |
-| `timeline` | `slot-video-transport`, below the player |
+| `player` | `slot-video-transport`, below the canvas; `view_hud` over the canvas, in Developer Mode only; the film below the comparison. Only for a timed composition. `room_for` in `view.blood` says what gives way when the middle is narrow |
+| `timeline` | `slot-video-transport`, below the player. What a clip allows comes from `clip_edits`, for its own buttons and for the command bar; the buttons are signs where the words don't fit; which part of the film shows is `scale.blood` |
 | `mask` | over the canvas pane (Ctrl+Shift+M) |
 | `compare` | `view_bar` and `view_overlay`, both drawn by `panels/canvas/view.blood` |
 | `palette` | the command bar's menu, over the window (Ctrl+K) |
-| `export` | over the window (Ctrl+E) |
+| `export` | over the window (Ctrl+E). Every export is a new file: the daemon picks the name. What a program says went wrong gets a sentence of its own in `words.blood` |
 | `time_travel` | the versions, over the right side (Ctrl+Shift+H), leaving the canvas in view |
 | `providers` | over the window (Ctrl+Shift+K); `view_chip` in the top bar |
 | `generate` | over the window (Ctrl+Shift+G, Ctrl+Shift+V) |
