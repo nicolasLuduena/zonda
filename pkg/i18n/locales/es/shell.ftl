@@ -170,9 +170,9 @@ video-playhead-track-label = Progreso del cabezal en la línea de tiempo
 timeline-track-overlay = Superposición
 timeline-action-split = Dividir
 timeline-action-split-tooltip = Dividir el clip seleccionado en el instante exacto del cabezal
-timeline-action-trim-in = Recortar ini.
+timeline-action-trim-in = Recortar el inicio
 timeline-action-trim-in-tooltip = Recortar el inicio del clip en ticks exactos
-timeline-action-trim-out = Recortar fin
+timeline-action-trim-out = Recortar el final
 timeline-action-trim-out-tooltip = Recortar el final del clip en ticks exactos
 timeline-action-move-left = Mover ←
 timeline-action-move-left-tooltip = Desplazar el clip seleccionado hacia la izquierda
@@ -194,11 +194,11 @@ deliverable-switch-tooltip = Cambiar a { $name }
 
 # Kits de marca y preajustes de plataforma (U3d)
 cmd-category-brand-kit = Kit de marca
-cmd-category-platform-preset = Preajuste
+cmd-category-platform-preset = Tamaño
 cmd-brand-kit-apply-title = Aplicar kit de marca
 cmd-brand-kit-apply-item = Aplicar kit de marca: { $name }
-cmd-platform-preset-apply-title = Aplicar preajuste de plataforma
-cmd-platform-preset-apply-item = Aplicar preajuste: { $name }
+cmd-platform-preset-apply-title = Cambiar el tamaño
+cmd-platform-preset-apply-item = Cambiar el tamaño a { $name }
 cmd-arg-brand-kit-id = ID de kit de marca
 cmd-arg-brand-kit-name = Nombre del kit de marca
 cmd-arg-preset-id = ID de preajuste
@@ -262,7 +262,7 @@ copy-doc-empty-hint = Aún no hay texto. Pulsa Nuevo para escribir uno, o pídes
 
 # Guías de zonas seguras en el visor (U4e)
 cmd-category-view = Vista
-cmd-view-toggle-safe-zones-title = Alternar guías de zonas seguras
+cmd-view-toggle-safe-zones-title = Mostrar u ocultar zonas seguras
 viewport-safe-zones-toggle = Zonas seguras
 viewport-safe-zones-toggle-tooltip = Mostrar guías de zona segura de acción (90%) y de título (80%)
 viewport-safe-zones-toggle-aria = Alternar guías de zonas seguras
@@ -545,8 +545,8 @@ media-err-not-absolute = La ruta del medio debe ser una ruta local absoluta.
 media-err-path-traversal = La ruta del medio no puede contener segmentos relativos de subida.
 
 # Panel de habilidades configurables en la barra lateral y recarga de complementos (U3e)
-cmd-category-plugins = Módulos
-cmd-plugins-reload-title = Recargar complementos y habilidades
+cmd-category-plugins = Complementos
+cmd-plugins-reload-title = Buscar complementos y habilidades nuevos
 skills-panel-heading = Habilidades
 skills-reload-btn = Recargar
 skills-reloading-btn = Recargando…
@@ -810,7 +810,7 @@ cmd-shape-insert-ellipse-title = Insertar forma de elipse
 cmd-shape-insert-line-title = Insertar forma de línea
 
 providers-open-button = Proveedores y Claves
-providers-drawer-title = Proveedores y Claves API
+providers-drawer-title = Servicios de IA y sus claves
 providers-drawer-close = Cerrar
 providers-keys-heading = Claves de usuario guardadas
 providers-keys-empty = Aún no hay claves API guardadas. Las claves permanecen en tu configuración personal y nunca entran al proyecto.
@@ -868,8 +868,8 @@ image-gen-err-prompt-too-long = El prompt supera la longitud máxima permitida.
 image-gen-err-negative-prompt-too-long = El prompt negativo supera la longitud máxima permitida.
 image-gen-err-invalid-request = Revisa el prompt, la relación de aspecto y el destino antes de generar.
 image-gen-err-no-tool = Configura un generador de imágenes antes de generar una imagen.
-image-gen-palette-subtitle-ready = Genera una imagen rasterizada con una herramienta configurada
-image-gen-palette-subtitle-setup = Configura un generador local o BYOK en Proveedores y Claves
+image-gen-palette-subtitle-ready = Describe una imagen y la IA la crea
+image-gen-palette-subtitle-setup = Elige una IA en Proveedores y Claves
 
 # Locución y TTS con IA (audio_synth)
 cmd-category-media = Medios
@@ -924,7 +924,7 @@ inpaint-mask-fill = Sustituirlo
 inpaint-mask-cancel = Cancelar
 inpaint-mask-prompt-placeholder = ¿Qué debe haber en su lugar?
 inpaint-mask-hint = Arrastra sobre lo que sobra. Luego quítalo o di qué va en su lugar.
-palette-cmd-inpaint-mask-overlay = Máscara de Borrado Mágico / Relleno Generativo
+palette-cmd-inpaint-mask-overlay = Borrar o cambiar parte de una imagen
 inpaint-mask-err-no-selected-layer = Elige primero una imagen que no esté bloqueada.
 inpaint-mask-err-layer-not-found = Esa imagen ya no está en esta página.
 inpaint-mask-err-not-image-layer = Esto solo funciona con imágenes.
@@ -1218,7 +1218,7 @@ ai-name-opencode = OpenCode
 ai-account-claude = Tu cuenta de Claude
 ai-account-chatgpt = Tu cuenta de ChatGPT
 ai-account-gemini = Tu cuenta de Google
-ai-account-opencode = Modelos gratuitos, sin cuenta
+ai-account-opencode = Gratis y sin cuenta
 ai-connect-claude = Conecta tu cuenta de Claude
 ai-connect-chatgpt = Conecta tu cuenta de ChatGPT
 ai-connect-gemini = Conecta tu cuenta de Google
