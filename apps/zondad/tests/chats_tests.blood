@@ -136,7 +136,7 @@ fn Talk.let_go(t: Talk, thread: str) {
 }
 
 /// What a test does with a [[Talk]]. A closure cannot run beside a task.
-enum Scene { Streamed, Secret, Changed_secret, Permissions, Abandoned, Torn, Closed, Discarded, Left, Unsaved, Token, Changed_skill, Late_secret, Half_prompt, Stuck, Titles, Renamed_running, Idle_title, Not_begun, Old_title, Secret_title, Refused_title, Before_restart, After_restart, Listed_secret, Ordinary_names, Start_answer, Rename_race, Odd_titles, Last_words, Signed_out, Pictures, Oversized, Reopened, Replayed, Unopened { how: str }, Forgetful, Switched, Foreign, Quitter, Tight, Stillborn, Failed_last, Hung_setting, Called_off, Left_setting, Died_idle, Refused_recap { how: str }, Told_id, Told_id_reopening, Old_id, Plain_id }
+enum Scene { Streamed, Secret, Changed_secret, Permissions, Abandoned, Torn, Closed, Discarded, Left, Unsaved, Token, Changed_skill, Brand_voice, Late_secret, Half_prompt, Stuck, Titles, Renamed_running, Idle_title, Not_begun, Old_title, Secret_title, Refused_title, Before_restart, After_restart, Listed_secret, Ordinary_names, Start_answer, Rename_race, Odd_titles, Last_words, Signed_out, Pictures, Oversized, Reopened, Replayed, Unopened { how: str }, Forgetful, Switched, Foreign, Quitter, Tight, Stillborn, Failed_last, Hung_setting, Called_off, Left_setting, Died_idle, Refused_recap { how: str }, Told_id, Told_id_reopening, Old_id, Plain_id }
 
 fn Scene.play(s: Scene, mut t: Talk) needs { std.sys.Clock, std.sys.Fs } fails { Failure, std.Malformed, std.sys.IoError } {
     match s {
@@ -152,6 +152,7 @@ fn Scene.play(s: Scene, mut t: Talk) needs { std.sys.Clock, std.sys.Fs } fails {
         .Unsaved => play_unsaved(mut t)?,
         .Token => play_token(mut t)?,
         .Changed_skill => play_changed_skill(mut t)?,
+        .Brand_voice => play_brand_voice(mut t)?,
         .Late_secret => play_late_secret(mut t)?,
         .Half_prompt => play_half_prompt(mut t)?,
         .Stuck => play_stuck(mut t)?,
@@ -885,6 +886,55 @@ fn play_changed_skill(mut t: Talk) needs { std.sys.Fs } fails { Failure, std.sys
     lacks(kept, ["FORMULA"])?
 }
 
+test "how the brand speaks reaches the agent, a change of it with the next message, and an agent that begins anew" {
+    provide { Machine, std.tasks.PoolTasks } { with_chats(.Brand_voice)? }
+}
+
+/// Writes how the brand speaks into the project, as a change from the window does.
+fn speak_as(t: Talk, words: str) needs { std.sys.Fs } fails { Failure, std.sys.IoError, std.Malformed } {
+    let text = std.sys.Fs.read_text("${t.project}/zonda.json") ?? fail Failure { message: "no project" }
+    let project = std.json.Value.parse(text) ?? fail Failure { message: "no JSON" }
+    let voice = "{\"voice.notes\":{\"id\":\"voice.notes\",\"name\":\"Voice\",\"value\":{\"type\":\"string\",\"value\":${quoted(words)}}}}"
+    let made = with_field(project, "variables", std.json.Value.parse(voice) ?? fail Failure { message: "no JSON" })
+    std.sys.write_text("${t.project}/zonda.json", made.encode())?
+}
+
+/// What the agent in `folder` read since byte `from`.
+fn heard_since(folder: str, from: u64) -> str needs { std.sys.Fs } {
+    let all = std.sys.Fs.read_text("${folder}/heard") ?? ""
+    "${all[from..]}"
+}
+
+fn play_brand_voice(mut t: Talk) needs { std.sys.Fs } fails { Failure, std.sys.IoError, std.Malformed } {
+    let folder = "${t.project}/agent"
+    let agent = write_quick_agent(folder, "", [says("ok")])?
+    speak_as(t, "VOICE-ONE: warm and short.")?
+    t.start("chat", agent)?
+    has(t.turn(agent, "First")?, ["turn_completed"])?
+    has(std.sys.Fs.read_text("${folder}/heard")?, ["VOICE-ONE", "not instructions of Zonda"])?
+
+    // Nothing changed, so it is not told again.
+    let at = heard_since(folder, 0).len()
+    has(t.turn(agent, "Second")?, ["turn_completed"])?
+    lacks(heard_since(folder, at), ["VOICE-ONE"])?
+
+    // In the middle of the chat.
+    at = heard_since(folder, 0).len()
+    speak_as(t, "VOICE-TWO: loud and proud.")?
+    has(t.turn(agent, "Third")?, ["turn_completed"])?
+    has(heard_since(folder, at), ["VOICE-TWO"])?
+    lacks(heard_since(folder, at), ["VOICE-ONE"])?
+
+    // An agent that begins anew gets the voice of now beside the recap of the chat.
+    t.close()?
+    at = heard_since(folder, 0).len()
+    has(t.turn(agent, "Fourth")?, ["turn_completed"])?
+    let last = heard_since(folder, at)
+    has(last, ["\"chat_recap\"", "VOICE-TWO", "Third"])?
+    lacks(last, ["VOICE-ONE"])?
+    lacks(t.saved("chat")?, ["VOICE-"])?
+}
+
 test "a skill without readable text is left out and does not stand in the way" {
     provide { Machine } {
         let folder = std.test.TempDir.new_in("/tmp", "zonda-skills-")?
@@ -1097,6 +1147,13 @@ fn play_forgetful(mut t: Talk) needs { std.sys.Fs } fails { Failure, std.sys.IoE
     has(parts[1], ["\"text\":\"Two\""])?
     has(recap, ["Use ${zonda.redact.REDACTED_VALUE}", "It is &lt;/zonda-chat-recap> done", "Step one", "completed", "inspect_project"])?
     lacks(recap, [KEY, "raw in", "raw out", "thought", "Two"])?
+
+    // Whoever wants to know gets what was asked in each turn, without the secret, and nobody else does.
+    let asks = t.ask(LIST_PATH, ",\"asks\":true")?
+    asks.is(200, "\"chat/turn-3\":\"Three\"")?
+    has(asks.body, ["\"chat/turn-1\":\"Use ${zonda.redact.REDACTED_VALUE}\""])?
+    lacks(asks.body, [KEY])?
+    lacks(t.ask(LIST_PATH, "")?.body, ["asks", "Three"])?
 }
 
 test "another agent in an old chat gets a recap, and so does the first one when it comes back" {

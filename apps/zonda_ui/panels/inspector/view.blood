@@ -1,8 +1,5 @@
-/// Selection-driven Inspector pane view (Phase 2 U5: layer, text, image, active context, and
-/// preserved `active-project-card`; clean hooks reserved for U5b shapes & clips).
-///
-/// Ported from `view_inspector_pane`, `view_layer_inspector`, and `view_active_context_inspector`
-/// in `crates/zonda-ui/src/inspector_view.rs`.
+/// Edit: the picked layer with what is most used first, or what the open output is when nothing is picked.
+/// What is seldom needed is folded away under "Position and more".
 namespace zonda_ui.panels.inspector
 
 /// Renders the Inspector tab body inside `slot-chat-content`.
@@ -11,8 +8,6 @@ pub fn view(mut v: ui.View<Msg>, s: State, desk: zonda_ui.Desk) {
     view_inspector_pane(mut v, s, desk, m)
 }
 
-/// Renders the full Inspector pane: contextual Layer / Clip / Active Context section followed by
-/// the canonical `active-project-card` separated by a 1pt hairline.
 pub fn view_inspector_pane(mut v: ui.View<Msg>, s: State, desk: zonda_ui.Desk, m: zonda_ui.Mirror) {
     let t = desk.theme
     let proj = m.project
@@ -20,558 +15,361 @@ pub fn view_inspector_pane(mut v: ui.View<Msg>, s: State, desk: zonda_ui.Desk, m
 
     v.col("inspector-pane-body", ui.Box { w: .Fill, h: .Hug, gap: 14.0 }) { mut v =>
         probe.name(mut v, "inspector-pane-body")
-
-        if resolve_selected_static_layer(desk) is .Some(sel) {
-            view_layer_inspector(mut v, s, desk, proj, sel, room)
-        } else if !view_selected_clip_inspector(mut v, desk, proj, room) {
-            view_active_context_inspector(mut v, desk, proj, room)
-        }
-
+        if resolve_selected_static_layer(desk) is .Some(sel) { view_layer_inspector(mut v, s, desk, proj, sel, room); return }
+        if view_selected_clip_inspector(mut v, s, desk, proj, room) { return }
+        view_active_context_inspector(mut v, desk, proj, room)
         view_active_project_card(mut v, desk, m, room, t)
     }
 }
 
-/// Measures a text layer's natural size using `ui.View.measure_text` with word wrapping, matching
-/// unbreakable-word overflow semantics for the Inspector overflow badge.
-priv fn measure_text_in_view(mut v: ui.View<Msg>, text: str, style: zonda.doc.TextStyle) -> Option<[f32; 2]> {
-    if !std.f32.is_finite(style.font_size) || style.font_size <= 0.0f32 {
-        return .None
-    }
-    let face = if style.font_weight >= 700u16 { ui.FACE_BOLD }
-        else if style.font_weight >= 600u16 { ui.FACE_SEMIBOLD }
-        else if style.font_weight >= 500u16 { ui.FACE_MEDIUM }
-        else { ui.FACE_REGULAR }
-    let font = ui.Font.sized(style.font_size, face)
-    let probe_w = v.measure_text("M", font)
-    if !std.f32.is_finite(probe_w) || probe_w <= 0.0f32 {
-        return estimate_text_natural_size(text, style)
-    }
-    let line_height = style.font_size * 1.25f32
-    let space_w = std.num.max(v.measure_text(" ", font), style.font_size * 0.25f32)
-    let max_w_opt: Option<f32> = match style.max_width {
-        .Some(mw) if std.f32.is_finite(mw) && mw > 0.0f32 => .Some(mw)
-        _ => .None
-    }
-
-    let lines = split_lines_for_view(text)
-    let max_line_w: f32 = style.font_size
-    let total_lines: u64 = 0
-
-    for line in lines {
-        match max_w_opt {
-            .None => {
-                let lw = v.measure_text(line, font)
-                if lw > max_line_w { max_line_w = lw }
-                total_lines += 1
-            }
-            .Some(max_w) => {
-                let words = split_words_for_view(line)
-                if words.is_empty() {
-                    total_lines += 1
-                    continue
-                }
-                let cur_w: f32 = 0.0f32
-                let started = false
-                for word in words {
-                    let ww = v.measure_text(word, font)
-                    if !started {
-                        cur_w = ww
-                        started = true
-                        total_lines += 1
-                    } else if cur_w + space_w + ww <= max_w {
-                        cur_w += space_w + ww
-                    } else {
-                        if cur_w > max_line_w { max_line_w = cur_w }
-                        cur_w = ww
-                        total_lines += 1
-                    }
-                }
-                if cur_w > max_line_w { max_line_w = cur_w }
-            }
-        }
-    }
-
-    if total_lines == 0u64 { total_lines = 1u64 }
-    let height = std.num.max(total_lines.to_f32() * line_height, style.font_size)
-    if !std.f32.is_finite(max_line_w) || !std.f32.is_finite(height) || max_line_w <= 0.0f32 || height <= 0.0f32 {
-        return estimate_text_natural_size(text, style)
-    }
-    .Some([max_line_w, height])
-}
-
-priv fn split_lines_for_view(text: str) -> Vec<str> {
-    let out: Vec<str> = []
-    if text.is_empty() { return out }
-    let start: u64 = 0
-    let i: u64 = 0
-    let n = text.len()
-    while i < n {
-        if text.byte(i) == '\n' {
-            let end = if i > start && text.byte(i - 1) == '\r' { i - 1 } else { i }
-            out.push("${text[start..end]}")
-            start = i + 1
-        }
-        i += 1
-    }
-    if start < n { out.push("${text[start..n]}") }
-    out
-}
-
-priv fn split_words_for_view(line: str) -> Vec<str> {
-    let out: Vec<str> = []
-    let i: u64 = 0
-    let n = line.len()
-    while i < n {
-        while i < n && (line.byte(i) == ' ' || line.byte(i) == '\t') { i += 1 }
-        if i >= n { break }
-        let start = i
-        while i < n && line.byte(i) != ' ' && line.byte(i) != '\t' { i += 1 }
-        out.push("${line[start..i]}")
-    }
-    out
-}
-
-priv fn view_layer_inspector(
-    mut v: ui.View<Msg>,
-    s: State,
-    desk: zonda_ui.Desk,
-    proj: zonda.doc.Project,
-    sel: ResolvedSelectedLayer,
-    room: f32,
-) {
+priv fn view_layer_inspector(mut v: ui.View<Msg>, s: State, desk: zonda_ui.Desk, proj: zonda.doc.Project, sel: ResolvedSelectedLayer, room: f32) {
     let t = desk.theme
-    let comp_id = sel.composition_id
-    let page = sel.page
     let layer = sel.layer
     let editable = !layer.locked
+    let at = LayerRef { composition_id: sel.composition_id.clone(), page_id: sel.page.id.clone(), layer_id: layer.id.clone() }
+    let on = Picked.Layer(at.clone())
+    // What the hand on the canvas is doing, before it is in the project.
     let preview: Option<zonda.doc.Transform2D> = if s.preview_transform is .Some((pid, tr)) && pid == layer.id { .Some(tr) } else { .None }
     let eff = effective_layer_transform_for_inspector(preview, layer.transform)
 
-    let (kind_label, kind_color) = match layer.content {
-        .Image { .. } => (desk.say("layers-kind-image"), t.text_muted)
-        .Text { .. } => (desk.say("layers-kind-text"), t.text_muted)
-        .Shape(_) => (desk.say("layers-kind-shape"), t.text_secondary)
-    }
-
-    let vis_label = if layer.visible { desk.say("layers-visibility-hide") } else { desk.say("layers-visibility-show") }
-    let lock_label = if layer.locked { desk.say("layers-lock-unlock") } else { desk.say("layers-lock-lock") }
-
-    v.col("inspector-layer-section", ui.Box { w: .Fill, h: .Hug, gap: 10.0 }) { mut v =>
+    v.col("inspector-layer-section", ui.Box { w: .Fill, h: .Hug, gap: 14.0 }) { mut v =>
         probe.name(mut v, "inspector-layer-section")
-
-        // Header: layer name + kind on left, visibility + lock buttons on right.
-        let btn_font = kit.sans(12.0, ui.FACE_MEDIUM)
-        let actions_w = std.f32.ceil(v.measure_text(vis_label, btn_font)) + 16.0f32
-            + std.f32.ceil(v.measure_text(lock_label, btn_font)) + 16.0f32 + 12.0f32
-        let title_room = std.num.max(room - actions_w, 48.0f32)
-
-        v.row("header", ui.Box { w: .Fill, h: .Hug, align: .Center, justify: .SpaceBetween, gap: 8.0 }) { mut v =>
-            v.col("meta", ui.Box { w: .Fill, h: .Hug, gap: 2.0 }) { mut v =>
-                truncated_full_text(
-                    mut v,
-                    "inspector-layer-name",
-                    .Some("inspector-layer-name"),
-                    layer.name,
-                    kit.sans(13.0, ui.FACE_SEMIBOLD),
-                    t.text_primary,
-                    title_room,
-                )
-                let kind_font = kit.sans(12.0, ui.FACE_MEDIUM)
-                let kind_st = v.style(ui.Style { font: kind_font, color: .Some(kind_color) })
-                v.text_box("kind", kind_label, .Fill, .Hug, kind_st)
-            }
-            v.row("actions", ui.Box { w: .Hug, h: .Hug, align: .Center, gap: 4.0 }) { mut v =>
-                inspector_small_btn(
-                    mut v,
-                    "inspector-layer-vis-btn",
-                    vis_label,
-                    true,
-                    t,
-                    Msg.ToggleVisibility {
-                        composition_id: comp_id.clone(),
-                        page_id: page.id.clone(),
-                        layer_id: layer.id.clone(),
-                    },
-                )
-                inspector_small_btn(
-                    mut v,
-                    "inspector-layer-lock-btn",
-                    lock_label,
-                    true,
-                    t,
-                    Msg.ToggleLock {
-                        composition_id: comp_id.clone(),
-                        page_id: page.id.clone(),
-                        layer_id: layer.id.clone(),
-                    },
-                )
-            }
-        }
-
-        if layer.locked {
-            let hint_st = v.style(ui.Style { font: kit.sans(12.0, ui.FACE_REGULAR), color: .Some(t.text_muted) })
-            v.text_box("inspector-layer-locked-hint", desk.say("inspector-layer-locked-hint"), .Fill, .Hug, hint_st)
-            probe.name(mut v, "inspector-layer-locked-hint")
-        }
-
-        // Transform & Opacity section.
-        view_transform_group(mut v, desk, comp_id, page.id, layer, eff, editable, t)
-
-        // Content-specific details: Text / Image / Shape.
+        layer_header(mut v, desk, layer, on, room)
+        if layer.locked { hint(mut v, "inspector-layer-locked-hint", desk.say("inspector-layer-locked-hint"), t) }
         match layer.content {
-            .Text { text: body, language, style } =>
-                view_text_group(mut v, desk, proj, comp_id, page, layer, body, language, style, eff, editable, room, t)
-            .Image { media_id } =>
-                view_image_group(mut v, s, desk, proj, comp_id, page, layer, media_id, room, t)
-            .Shape(shape) =>
-                view_shape_inspector_group(mut v, desk, proj, comp_id, page, layer, shape, editable, room)
+            .Text { text: body, style, .. } => view_text_group(mut v, s, desk, proj, sel, at, body, style, eff, editable, room)
+            .Image { .. } => view_image_group(mut v, s, desk, sel, at, room)
+            .Shape(shape) => view_shape_inspector_group(mut v, s, desk, proj, at, shape, editable, room)
+        }
+        effects(mut v, desk, proj, on, editable, room)
+        opacity_row(mut v, s, desk, "inspector-opacity", shown_opacity(proj, at, layer.opacity), on, editable, room)
+        v.row("whole", ui.Box { w: .Fill, h: .Hug, gap: 2.0 }) { mut v =>
+            let half = std.f32.floor((room - 2.0) / 2.0)
+            one_choice(mut v, zonda_ui.Item { key: "edit-duplicate", label: desk.say("edit-duplicate") }, half, editable, on, .Duplicate, desk)
+            one_choice(mut v, zonda_ui.Item { key: "edit-delete", label: desk.say("edit-delete") }, half, editable, on, .Delete, desk)
+        }
+        fold(mut v, s.more, desk)
+        if s.more {
+            view_transform_group(mut v, s, desk, on, layer, eff, editable, room)
+            facts(mut v, desk, proj, layer, room)
         }
     }
 }
 
-priv fn view_transform_group(
-    mut v: ui.View<Msg>,
-    desk: zonda_ui.Desk,
-    comp_id: str,
-    page_id: str,
-    layer: zonda.doc.Layer,
-    eff: zonda.doc.Transform2D,
-    editable: bool,
-    t: kit.Theme,
-) {
-    v.col("inspector-transform-group", ui.Box { w: .Fill, h: .Hug }) { mut v =>
+priv fn layer_header(mut v: ui.View<Msg>, desk: zonda_ui.Desk, layer: zonda.doc.Layer, on: Picked, room: f32) {
+    let t = desk.theme
+    let kind = desk.say(match layer.content { .Image { .. } => "layers-kind-image", .Text { .. } => "layers-kind-text", .Shape(_) => "layers-kind-shape" })
+    let vis_label = desk.say(if layer.visible { "layers-visibility-hide" } else { "layers-visibility-show" })
+    let lock_label = desk.say(if layer.locked { "layers-lock-unlock" } else { "layers-lock-lock" })
+    let font = kit.sans(12.0, ui.FACE_MEDIUM)
+    let actions_w = std.f32.ceil(v.measure_text(vis_label, font)) + std.f32.ceil(v.measure_text(lock_label, font)) + 32.0 + 12.0
+    v.row("header", ui.Box { w: .Fill, h: .Hug, align: .Center, justify: .SpaceBetween, gap: 8.0 }) { mut v =>
+        v.col("meta", ui.Box { w: .Fill, h: .Hug, gap: 2.0 }) { mut v =>
+            truncated_full_text(mut v, "inspector-layer-name", .Some("inspector-layer-name"), layer.name, kit.font_name(), t.text_primary, std.num.max(room - actions_w, 48.0f32))
+            v.text_box("kind", kind, .Fill, .Hug, v.style(ui.Style { font: kit.font_small(), color: .Some(t.text_muted) }))
+        }
+        v.row("actions", ui.Box { w: .Hug, h: .Hug, align: .Center, gap: 4.0 }) { mut v =>
+            inspector_small_btn(mut v, "inspector-layer-vis-btn", vis_label, true, t, Msg.Keep { on: on.clone(), change: .Shown(!layer.visible) })
+            zonda_ui.while_pointed(mut v, desk, Msg.Point { on: on.clone(), change: .Shown(!layer.visible) }, .Leave)
+            inspector_small_btn(mut v, "inspector-layer-lock-btn", lock_label, true, t, Msg.Keep { on: on.clone(), change: .Locked(!layer.locked) })
+        }
+    }
+}
+
+pub fn hint(mut v: ui.View<Msg>, key: str, words: str, t: kit.Theme) {
+    v.text_box(key, words, .Fill, .Hug, v.style(ui.Style { font: kit.font_small(), color: .Some(t.text_muted) }))
+    probe.name(mut v, key)
+}
+
+/// A button for one change.
+priv fn one_choice(mut v: ui.View<Msg>, item: zonda_ui.Item, w: f32, enabled: bool, on: Picked, change: Change, desk: zonda_ui.Desk) {
+    zonda_ui.segment(mut v, item, w, enabled, desk, .Keep { on: on.clone(), change: change.clone() }, .Point { on: on.clone(), change: change.clone() }, .Leave)
+}
+
+/// What one of `changes` is asked to do by a hand.
+fn hand_on(changes: [Change], on: Picked, i: u64, hand: zonda_ui.Hand) -> Msg {
+    match hand {
+        .Point => .Point { on: on.clone(), change: changes[i].clone() }
+        .Press => .Keep { on: on.clone(), change: changes[i].clone() }
+        .Leave => .Leave
+    }
+}
+
+/// The value that shows: the one that is being pulled, or else the project's.
+pub fn State.shown_value(s: State, dial: Dial, on: Picked, value: f32) -> f32 { if s.pulled is .Some(p) && p.dial == dial && p.on == on { p.value } else { value } }
+
+pub fn opacity_row(mut v: ui.View<Msg>, s: State, desk: zonda_ui.Desk, key: str, opacity: f32, on: Picked, editable: bool, room: f32) {
+    let op = s.shown_value(.Opacity, on, if std.f32.is_finite(opacity) { std.f32.clamp(opacity, 0.0f32, 1.0f32) } else { 0.0f32 })
+    let n = NumberSpec {
+        key: key.clone(), label: desk.say("inspector-opacity-label"), shown: percent(op), dial: .Opacity, value: op, low: 0.0, high: 1.0, step: 0.01
+        less: .Opacity(std.num.max(op - STEP_OPACITY_DELTA, 0.0f32)), more: .Opacity(std.num.min(op + STEP_OPACITY_DELTA, 1.0f32))
+    }
+    number_row(mut v, n, on, editable, room, desk)
+}
+
+/// The effects that a layer or a clip can have, each on or off.
+pub fn effects(mut v: ui.View<Msg>, desk: zonda_ui.Desk, proj: zonda.doc.Project, on: Picked, editable: bool, room: f32) {
+    let now = effects_on(proj, on)
+    let items: Vec<zonda_ui.Item> = []
+    let changes: Vec<Change> = []
+    for (id, key) in EFFECTS {
+        let has = now.contains(id)
+        items.push(zonda_ui.Item { key: "edit-effect-$id", label: desk.say(key), chosen: has })
+        changes.push(.Effect { id: id.clone(), on: !has })
+    }
+    v.col("edit-effects", ui.Box { w: .Fill, h: .Hug, gap: 6.0 }) { mut v =>
+        section_heading(mut v, "heading", desk.say("edit-effects-heading"), desk.theme)
+        zonda_ui.segments(mut v, "edit-effects", items.view_of(), 2, room, editable, desk, |i, hand| hand_on(changes.view_of(), on, i, hand))
+    }
+}
+
+priv fn fold(mut v: ui.View<Msg>, open: bool, desk: zonda_ui.Desk) {
+    let t = desk.theme
+    v.row("inspector-more", ui.Box { w: .Fill, h: .Fixed { pt: 32.0 }, align: .Center, justify: .SpaceBetween, style: v.style(zonda_ui.pressable(ui.Color.clear(), t.bg_surface_hover, t, ui.Insets.xy(8.0, 0.0))) }) { mut v =>
+        v.on_click(Msg.More(!open))
+        probe.name(mut v, "inspector-more")
+        probe.note(mut v, .Role, "button")
+        let label = desk.say("edit-more")
+        probe.note(mut v, .Label, label)
+        probe.note(mut v, .Description, desk.say(if open { "edit-more-open" } else { "edit-more-closed" }))
+        let font = kit.sans(13.0, ui.FACE_MEDIUM)
+        let look = v.style(ui.Style { font, color: .Some(t.text_secondary) })
+        zonda_ui.unbroken(mut v, "label", label, font, look)
+        zonda_ui.unbroken(mut v, "sign", if open { "−" } else { "+" }, font, look)
+    }
+}
+
+/// Position, scale and rotation.
+priv fn view_transform_group(mut v: ui.View<Msg>, s: State, desk: zonda_ui.Desk, on: Picked, layer: zonda.doc.Layer, eff: zonda.doc.Transform2D, editable: bool, room: f32) {
+    let t = desk.theme
+    let page: (f32, f32) = (1080.0, 1080.0)
+    if resolve_active_static_page_info(desk) is .Some((_, _, _, p)) { page = (p.width.to_f32(), p.height.to_f32()) }
+    let x = s.shown_value(.X, on, eff.x)
+    let y = s.shown_value(.Y, on, eff.y)
+    let turn = s.shown_value(.Rotation, on, eff.rotation_deg)
+    let scale = s.shown_value(.Scale, on, eff.scale_x)
+    let by = if eff.scale_x > 0.0 { scale / eff.scale_x } else { 1.0f32 }
+    let (sx, sy) = (percent(eff.scale_x * by), percent(eff.scale_y * by))
+    v.col("inspector-transform-group", ui.Box { w: .Fill, h: .Hug, gap: 8.0 }) { mut v =>
         probe.name(mut v, "inspector-transform-group")
-        zonda_ui.hairline(mut v, "top-line", t)
-        v.decorative()
-
-        v.col("body", ui.Box { w: .Fill, h: .Hug, gap: 6.0, style: v.style(ui.Style { pad: ui.Insets { top: 8.0 } }) }) { mut v =>
-            v.row("heading-row", ui.Box { w: .Fill, h: .Hug, align: .Center, justify: .SpaceBetween }) { mut v =>
-                section_heading(mut v, "heading", desk.say("inspector-transform-heading"), t)
-                inspector_quiet_btn(
-                    mut v,
-                    "inspector-transform-reset-btn",
-                    desk.say("inspector-reset-btn"),
-                    editable,
-                    t,
-                    Msg.SetTransform {
-                        composition_id: comp_id.clone(),
-                        page_id: page_id.clone(),
-                        layer_id: layer.id.clone(),
-                        transform: zonda.doc.Transform2D.identity(),
-                    },
-                )
-            }
-
-            // Position X stepper (±10 px)
-            stepper_row(
-                mut v,
-                "inspector-pos-x",
-                desk.say("inspector-pos-x-label"),
-                "${format_rounded_i64(eff.x)} px",
-                editable,
-                t,
-                Msg.SetTransform {
-                    composition_id: comp_id.clone(),
-                    page_id: page_id.clone(),
-                    layer_id: layer.id.clone(),
-                    transform: zonda.doc.Transform2D { x: eff.x - STEP_POS_PX, ..eff },
-                },
-                Msg.SetTransform {
-                    composition_id: comp_id.clone(),
-                    page_id: page_id.clone(),
-                    layer_id: layer.id.clone(),
-                    transform: zonda.doc.Transform2D { x: eff.x + STEP_POS_PX, ..eff },
-                },
-            )
-
-            // Position Y stepper (±10 px)
-            stepper_row(
-                mut v,
-                "inspector-pos-y",
-                desk.say("inspector-pos-y-label"),
-                "${format_rounded_i64(eff.y)} px",
-                editable,
-                t,
-                Msg.SetTransform {
-                    composition_id: comp_id.clone(),
-                    page_id: page_id.clone(),
-                    layer_id: layer.id.clone(),
-                    transform: zonda.doc.Transform2D { y: eff.y - STEP_POS_PX, ..eff },
-                },
-                Msg.SetTransform {
-                    composition_id: comp_id.clone(),
-                    page_id: page_id.clone(),
-                    layer_id: layer.id.clone(),
-                    transform: zonda.doc.Transform2D { y: eff.y + STEP_POS_PX, ..eff },
-                },
-            )
-
-            // Scale stepper (uniform ±10%)
-            let sx_pct = std.f32.round(eff.scale_x * 100.0f32).to_i64()
-            let sy_pct = std.f32.round(eff.scale_y * 100.0f32).to_i64()
-            let scale_val = if sx_pct == sy_pct { "$sx_pct%" } else { "$sx_pct% × $sy_pct%" }
-            stepper_row(
-                mut v,
-                "inspector-scale",
-                desk.say("inspector-scale-label"),
-                scale_val,
-                editable,
-                t,
-                Msg.SetTransform {
-                    composition_id: comp_id.clone(),
-                    page_id: page_id.clone(),
-                    layer_id: layer.id.clone(),
-                    transform: zonda.doc.Transform2D {
-                        scale_x: std.num.max(eff.scale_x - STEP_SCALE_DELTA, MIN_SCALE),
-                        scale_y: std.num.max(eff.scale_y - STEP_SCALE_DELTA, MIN_SCALE),
-                        ..eff
-                    },
-                },
-                Msg.SetTransform {
-                    composition_id: comp_id.clone(),
-                    page_id: page_id.clone(),
-                    layer_id: layer.id.clone(),
-                    transform: zonda.doc.Transform2D {
-                        scale_x: std.num.min(eff.scale_x + STEP_SCALE_DELTA, MAX_SCALE),
-                        scale_y: std.num.min(eff.scale_y + STEP_SCALE_DELTA, MAX_SCALE),
-                        ..eff
-                    },
-                },
-            )
-
-            // Rotation stepper (±15°)
-            stepper_row(
-                mut v,
-                "inspector-rotation",
-                desk.say("inspector-rotation-label"),
-                "${format_rounded_i64(eff.rotation_deg)}°",
-                editable,
-                t,
-                Msg.SetTransform {
-                    composition_id: comp_id.clone(),
-                    page_id: page_id.clone(),
-                    layer_id: layer.id.clone(),
-                    transform: zonda.doc.Transform2D {
-                        rotation_deg: normalize_rotation_deg(eff.rotation_deg - STEP_ROT_DEG),
-                        ..eff
-                    },
-                },
-                Msg.SetTransform {
-                    composition_id: comp_id.clone(),
-                    page_id: page_id.clone(),
-                    layer_id: layer.id.clone(),
-                    transform: zonda.doc.Transform2D {
-                        rotation_deg: normalize_rotation_deg(eff.rotation_deg + STEP_ROT_DEG),
-                        ..eff
-                    },
-                },
-            )
-
-            // Opacity stepper (±10%) + visual meter
-            let op = if std.f32.is_finite(layer.opacity) { std.f32.clamp(layer.opacity, 0.0f32, 1.0f32) } else { 0.0f32 }
-            let op_dec = std.num.max(op - STEP_OPACITY_DELTA, 0.0f32)
-            let op_inc = std.num.min(op + STEP_OPACITY_DELTA, 1.0f32)
-            let op_pct = std.f32.round(op * 100.0f32).to_i64()
-            stepper_row(
-                mut v,
-                "inspector-opacity",
-                desk.say("inspector-opacity-label"),
-                "$op_pct%",
-                editable,
-                t,
-                Msg.SetOpacity {
-                    composition_id: comp_id.clone(),
-                    page_id: page_id.clone(),
-                    layer_id: layer.id.clone(),
-                    opacity: op_dec,
-                },
-                Msg.SetOpacity {
-                    composition_id: comp_id.clone(),
-                    page_id: page_id.clone(),
-                    layer_id: layer.id.clone(),
-                    opacity: op_inc,
-                },
-            )
-            opacity_meter(mut v, "inspector-layer-opacity-meter", op, t)
+        v.row("heading-row", ui.Box { w: .Fill, h: .Hug, align: .Center, justify: .SpaceBetween }) { mut v =>
+            section_heading(mut v, "heading", desk.say("inspector-transform-heading"), t)
+            let reset = Change.Place(zonda.doc.Transform2D.identity())
+            inspector_quiet_btn(mut v, "inspector-transform-reset-btn", desk.say("inspector-reset-btn"), editable, t, Msg.Keep { on: on.clone(), change: reset.clone() })
+            if editable { zonda_ui.while_pointed(mut v, desk, Msg.Point { on: on.clone(), change: reset }, .Leave) }
         }
+        number_row(mut v, NumberSpec {
+            key: "inspector-pos-x", label: desk.say("inspector-pos-x-label"), shown: "${format_rounded_i64(x)} px", dial: .X, value: x, low: std.num.min(0.0f32, eff.x), high: std.num.max(page.0, eff.x), step: 1.0
+            less: .Place(zonda.doc.Transform2D { x: eff.x - STEP_POS_PX, ..eff }), more: .Place(zonda.doc.Transform2D { x: eff.x + STEP_POS_PX, ..eff })
+        }, on, editable, room, desk)
+        number_row(mut v, NumberSpec {
+            key: "inspector-pos-y", label: desk.say("inspector-pos-y-label"), shown: "${format_rounded_i64(y)} px", dial: .Y, value: y, low: std.num.min(0.0f32, eff.y), high: std.num.max(page.1, eff.y), step: 1.0
+            less: .Place(zonda.doc.Transform2D { y: eff.y - STEP_POS_PX, ..eff }), more: .Place(zonda.doc.Transform2D { y: eff.y + STEP_POS_PX, ..eff })
+        }, on, editable, room, desk)
+        number_row(mut v, NumberSpec {
+            key: "inspector-scale", label: desk.say("inspector-scale-label"), shown: if sx == sy { sx } else { "$sx × $sy" }, dial: .Scale, value: scale, low: MIN_SCALE, high: std.num.max(3.0f32, eff.scale_x), step: 0.01
+            less: .Place(scaled(eff, eff.scale_x - STEP_SCALE_DELTA)), more: .Place(scaled(eff, eff.scale_x + STEP_SCALE_DELTA))
+        }, on, editable, room, desk)
+        number_row(mut v, NumberSpec {
+            key: "inspector-rotation", label: desk.say("inspector-rotation-label"), shown: "${format_rounded_i64(turn)}°", dial: .Rotation, value: turn, low: -180.0, high: 180.0, step: 1.0
+            less: .Place(zonda.doc.Transform2D { rotation_deg: normalize_rotation_deg(eff.rotation_deg - STEP_ROT_DEG), ..eff }), more: .Place(zonda.doc.Transform2D { rotation_deg: normalize_rotation_deg(eff.rotation_deg + STEP_ROT_DEG), ..eff })
+        }, on, editable, room, desk)
     }
 }
+
+/// What can only be read.
+priv fn facts(mut v: ui.View<Msg>, desk: zonda_ui.Desk, proj: zonda.doc.Project, layer: zonda.doc.Layer, room: f32) {
+    let t = desk.theme
+    match layer.content {
+        .Text { language, .. } => kv_row(mut v, "language", desk.say("inspector-language-label"), language, true, room, t)
+        .Image { media_id } => {
+            kv_row(mut v, "media-id", desk.say("inspector-media-id-label"), media_id, true, room, t)
+            if proj.media.get_view(media_id) is .Some(asset) && asset.width > 0u32 && asset.height > 0u32 {
+                kv_row(mut v, "dimensions", desk.say("inspector-dimensions-label"), "${asset.width} × ${asset.height} px", true, room, t)
+            }
+        }
+        .Shape(shape) => geometry_row(mut v, desk, shape, room)
+    }
+}
+
+const WORDS_H: f32 = 92.0
 
 priv fn view_text_group(
-    mut v: ui.View<Msg>,
-    desk: zonda_ui.Desk,
-    proj: zonda.doc.Project,
-    comp_id: str,
-    page: zonda.doc.Page,
-    layer: zonda.doc.Layer,
-    body: str,
-    language: str,
-    style: zonda.doc.TextStyle,
-    eff: zonda.doc.Transform2D,
-    editable: bool,
-    room: f32,
-    t: kit.Theme,
+    mut v: ui.View<Msg>, s: State, desk: zonda_ui.Desk, proj: zonda.doc.Project, sel: ResolvedSelectedLayer, at: LayerRef, body: str
+    own: zonda.doc.TextStyle, eff: zonda.doc.Transform2D, editable: bool, room: f32
 ) {
-    let fs_dec = std.num.max(style.font_size - STEP_FONT_SIZE_PT, MIN_FONT_SIZE)
-    let fs_inc = std.num.min(style.font_size + STEP_FONT_SIZE_PT, MAX_FONT_SIZE)
-    let probe_font = ui.Font.sized(std.num.max(style.font_size, 1.0f32), ui.FACE_REGULAR)
-    let has_host_metrics = std.f32.is_finite(v.measure_text("M", probe_font)) && v.measure_text("M", probe_font) > 0.0f32
-    let overflow_summary = if has_host_metrics {
-        detect_text_layer_overflow_with(
-            proj,
-            .Some(comp_id.clone()),
-            page,
-            layer,
-            eff,
-            { text, _lang, st => measure_text_in_view(mut v, text, st) },
-        )
-    } else {
-        detect_text_layer_overflow(proj, page, layer, eff)
-    }
-
-    v.col("inspector-text-group", ui.Box { w: .Fill, h: .Hug }) { mut v =>
+    let t = desk.theme
+    let on = Picked.Layer(at.clone())
+    let style = shown_text_style(proj, at, own)
+    v.col("inspector-text-group", ui.Box { w: .Fill, h: .Hug, gap: 14.0 }) { mut v =>
         probe.name(mut v, "inspector-text-group")
-        zonda_ui.hairline(mut v, "top-line", t)
-        v.decorative()
-
-        v.col("body", ui.Box { w: .Fill, h: .Hug, gap: 6.0, style: v.style(ui.Style { pad: ui.Insets { top: 8.0 } }) }) { mut v =>
-            section_heading(mut v, "heading", desk.say("inspector-text-heading"), t)
-
-            if overflow_summary is .Some(summary) {
-                let detail_args = zonda.i18n.Args.new()
-                detail_args.number("dx", std.f32.ceil(summary.overflow_x_px).to_i64())
-                detail_args.number("dy", std.f32.ceil(summary.overflow_y_px).to_i64())
-                let badge_title = desk.say("inspector-text-overflow-badge")
-                let badge_detail = desk.say_with("inspector-text-overflow-detail", detail_args)
-                let badge_st = v.style(ui.Style {
-                    bg: .Some(t.status_error_soft)
-                    radius: kit.RADIUS_CONTROL
-                    pad: ui.Insets.xy(8.0, 6.0)
-                })
-                let badge_room = std.num.max(room - 16.0f32, 32.0f32)
-                v.col(INSPECTOR_TEXT_OVERFLOW_BADGE_KEY, ui.Box { w: .Fill, h: .Hug, gap: 2.0, style: badge_st }) { mut v =>
-                    probe.name(mut v, INSPECTOR_TEXT_OVERFLOW_BADGE_KEY)
-                    truncated_full_text(mut v, "title", .None, badge_title, kit.sans(12.0, ui.FACE_SEMIBOLD), t.text_primary, badge_room)
-                    truncated_full_text(mut v, "detail", .None, badge_detail, kit.sans(12.0, ui.FACE_REGULAR), t.text_primary, badge_room)
-                }
+        v.col("words", ui.Box { w: .Fill, h: .Hug, gap: 6.0 }) { mut v =>
+            section_heading(mut v, "heading", desk.say("edit-words"), t)
+            if s.pen_on == .Some(at.clone()) {
+                let spec = zonda_ui.panels.copy_docs.WritingSpec { key: "edit-words-field", label: desk.say("edit-words"), width: room, height: WORDS_H, enabled: editable }
+                zonda_ui.panels.copy_docs.writing_box(mut v, s.pen, spec, t, |act, seen| Msg.Write { act: act.clone(), seen })
+                zonda_ui.panels.copy_docs.writing_note(mut v, s.pen, "edit-words", desk, .TakeOther, .TryAgain)
+            } else {
+                let look = v.style(ui.Style { bg: .Some(t.bg_input), radius: kit.RADIUS_CONTROL, pad: ui.Insets.xy(8.0, 8.0), font: kit.font_body(), color: .Some(t.text_primary), clip_children: true })
+                v.text_box("body", shown_words(proj, at, body), .Fill, .Fixed { pt: WORDS_H }, look)
             }
+            overflow_badge(mut v, s, desk, proj, sel, eff, room)
+        }
 
-            kv_row(mut v, "font-family", desk.say("inspector-font-family-label"), style.font_family, false, room, t)
+        let pt = s.shown_value(.Size, on, style.font_size)
+        number_row(mut v, NumberSpec {
+            key: "inspector-font-size", label: desk.say("inspector-font-size-label"), shown: "${format_rounded_i64(pt)} pt", dial: .Size, value: pt
+            low: MIN_FONT_SIZE, high: std.num.max(MAX_FONT_SIZE, style.font_size), step: 1.0
+            less: .FontSize(std.num.max(style.font_size - STEP_FONT_SIZE_PT, MIN_FONT_SIZE)), more: .FontSize(std.num.min(style.font_size + STEP_FONT_SIZE_PT, std.num.max(MAX_FONT_SIZE, style.font_size)))
+        }, on, editable, room, desk)
 
-            stepper_row(
-                mut v,
-                "inspector-font-size",
-                desk.say("inspector-font-size-label"),
-                "${format_rounded_i64(style.font_size)} pt",
-                editable,
-                t,
-                Msg.SetFontSize {
-                    composition_id: comp_id.clone(),
-                    page_id: page.id.clone(),
-                    layer_id: layer.id.clone(),
-                    text: body.clone(),
-                    language: language.clone(),
-                    style: style.clone(),
-                    next_size: fs_dec,
-                },
-                Msg.SetFontSize {
-                    composition_id: comp_id.clone(),
-                    page_id: page.id.clone(),
-                    layer_id: layer.id.clone(),
-                    text: body.clone(),
-                    language: language.clone(),
-                    style: style.clone(),
-                    next_size: fs_inc,
-                },
-            )
+        let brand = proj.layer_binding(at.composition_id, at.page_id, at.layer_id, .TextColor)
+        colors(mut v, desk, proj, "inspector-text-color", desk.say("inspector-color-label"), style.color, if brand is .Some(b) { .Some(b.as_str().clone()) } else { .None }, .Text, on, editable, room)
+        fonts(mut v, desk, style.font_family, if proj.layer_binding(at.composition_id, at.page_id, at.layer_id, .TextFontFamily) is .Some(b) { .Some(b.as_str().clone()) } else { .None }, on, editable, room)
 
-            color_value_row(mut v, "text-color", desk.say("inspector-color-label"), style.color, t)
+        let bold = own.font_weight >= BOLD
+        let cuts: [Change; 2] = [.Weight(WEIGHT_REGULAR), .Weight(WEIGHT_BOLD)]
+        let cut_items: [zonda_ui.Item; 2] = [
+            zonda_ui.Item { key: "edit-weight-regular", label: desk.say("edit-regular"), chosen: !bold }
+            zonda_ui.Item { key: "edit-weight-bold", label: desk.say("edit-bold"), chosen: bold }
+        ]
+        zonda_ui.segments(mut v, "edit-weight", cut_items, 2, room, editable, desk, |i, hand| hand_on(cuts, on, i, hand))
+        let sides: [Change; 3] = [.Align(.Left), .Align(.Center), .Align(.Right)]
+        let side_items: Vec<zonda_ui.Item> = []
+        for (key, side) in [("edit-align-side-left", zonda.doc.TextAlignment.Left), ("edit-align-side-center", .Center), ("edit-align-side-right", .Right)] {
+            side_items.push(zonda_ui.Item { key: key.clone(), label: desk.say(align_key(side)), chosen: align_key(own.alignment) == align_key(side) })
+        }
+        zonda_ui.segments(mut v, "edit-align", side_items.view_of(), 3, room, editable, desk, |i, hand| hand_on(sides, on, i, hand))
+    }
+}
 
-            kv_row(mut v, "language", desk.say("inspector-language-label"), language, true, room, t)
+/// Says so when the text does not fit its box or its page.
+priv fn overflow_badge(mut v: ui.View<Msg>, s: State, desk: zonda_ui.Desk, proj: zonda.doc.Project, sel: ResolvedSelectedLayer, eff: zonda.doc.Transform2D, room: f32) {
+    let t = desk.theme
+    let known: Option<Option<[f32; 2]>> = if s.fit is .Some(f) && f.for_ == fit_for(desk) { .Some(f.size) } else { .None }
+    let over = detect_text_layer_overflow_with(proj, .Some(sel.composition_id.clone()), sel.page, sel.layer, eff, { text, _lang, st =>
+        if known is .Some(size) { size } else { natural_size(text, st, |part, font| v.measure_text(part, font)) }
+    })
+    let .Some(summary) = over else { return }
+    let args = zonda.i18n.Args.new()
+    args.number("dx", std.f32.ceil(summary.overflow_x_px).to_i64())
+    args.number("dy", std.f32.ceil(summary.overflow_y_px).to_i64())
+    let look = v.style(ui.Style { bg: .Some(t.status_error_soft), radius: kit.RADIUS_CONTROL, pad: ui.Insets.xy(8.0, 6.0) })
+    let inner = std.num.max(room - 16.0f32, 32.0f32)
+    v.col(INSPECTOR_TEXT_OVERFLOW_BADGE_KEY, ui.Box { w: .Fill, h: .Hug, gap: 2.0, style: look }) { mut v =>
+        probe.name(mut v, INSPECTOR_TEXT_OVERFLOW_BADGE_KEY)
+        truncated_full_text(mut v, "title", .None, desk.say("inspector-text-overflow-badge"), kit.font_small_medium(), t.text_primary, inner)
+        truncated_full_text(mut v, "detail", .None, desk.say_with("inspector-text-overflow-detail", args), kit.font_small(), t.text_primary, inner)
+    }
+}
 
-            let body_box_st = v.style(ui.Style {
-                bg: .Some(t.bg_surface)
-                radius: kit.RADIUS_CONTROL
-                pad: ui.Insets.xy(8.0, 6.0)
-            })
-            v.col("text-preview", ui.Box { w: .Fill, h: .Hug, style: body_box_st }) { mut v =>
-                let body_st = v.style(ui.Style { font: kit.sans(12.0, ui.FACE_REGULAR), color: .Some(t.text_primary) })
-                v.text_box("body", body, .Fill, .Hug, body_st)
-            }
+/// What a color is for. A line has a stroke only, and that follows the brand as another shape's fill does.
+@derive(Copy, Eq)
+pub enum Paint { Text, Fill, Stroke, Line }
+
+/// The brand's colors, then Zonda's own few. `now` is the color that shows, `follows` the brand's when it is one.
+/// Text and shapes take a brand color as such, so they follow when the brand changes.
+pub fn colors(mut v: ui.View<Msg>, desk: zonda_ui.Desk, proj: zonda.doc.Project, key: str, label: str, now: zonda.doc.ColorRgba, follows: Option<str>, paint: Paint, on: Picked, editable: bool, room: f32) {
+    let t = desk.theme
+    let list: Vec<zonda_ui.Swatch> = []
+    let changes: Vec<Change> = []
+    let reads = format_hex_rgba(now)
+    if follows is .Some(id) { reads = variable_name(id, desk) }
+    if paint != .Stroke {
+        for one in desk.facts.colors {
+            list.push(zonda_ui.Swatch { key: "$key-brand-${zonda_ui.panels.brand.key_of(one.id)}", label: variable_name(one.id, desk), color: one.color, chosen: follows == .Some(one.id.clone()) })
+            changes.push(.BrandColor(one.id.clone()))
+        }
+    }
+    for (name, color) in paint_palette(paint) {
+        list.push(zonda_ui.Swatch { key: "$key-$name", label: format_hex_rgba(color), color, chosen: follows is .None && format_hex_rgba(color) == format_hex_rgba(now) })
+        changes.push(painted(paint, color, on, desk))
+    }
+    v.col("$key-group", ui.Box { w: .Fill, h: .Hug, gap: 6.0 }) { mut v =>
+        if label != "" { v.row("$key-row", ui.Box { w: .Fill, h: .Hug, align: .Center, justify: .SpaceBetween, gap: 8.0 }) { mut v =>
+            section_heading(mut v, "heading", label, t)
+            zonda_ui.line(mut v, "value", reads, kit.font_small(), t.text_muted, std.num.max(room - std.f32.ceil(v.measure_text(label, kit.sans(13.0, ui.FACE_SEMIBOLD))) - 8.0, 32.0f32))
+        } }
+        zonda_ui.swatches(mut v, "${key}es", list.view_of(), room, editable, desk, |i, hand| hand_on(changes.view_of(), on, i, hand))
+    }
+}
+
+/// Zonda's few colors; for letters also white and black.
+priv fn paint_palette(paint: Paint) -> Vec<(str, zonda.doc.ColorRgba)> {
+    let all: Vec<(str, zonda.doc.ColorRgba)> = []
+    if paint == .Text {
+        all.push(("white", zonda.doc.ColorRgba.from_u8(255u8, 255u8, 255u8, 255u8)))
+        all.push(("black", zonda.doc.ColorRgba.from_u8(17u8, 17u8, 17u8, 255u8)))
+    }
+    for (name, color) in shape_swatch_palette() { all.push((name.clone(), color)) }
+    all
+}
+
+/// This color for letters, for a fill (the start of a gradient), or for a stroke as wide as it is.
+priv fn painted(paint: Paint, color: zonda.doc.ColorRgba, on: Picked, desk: zonda_ui.Desk) -> Change {
+    if paint == .Text { return .TextColor(color) }
+    let shape: Option<zonda.doc.ShapeLayer> = .None
+    if on is .Layer(at) && desk.mirror is .Some(m) && find_static_layer(m.project, at) is .Some(layer) && layer.content is .Shape(one) { shape = .Some(one.clone()) }
+    if paint == .Stroke || paint == .Line { return .Stroke(.Set { stroke: zonda.doc.ShapeStroke { color, width: if shape is .Some(s) && s.stroke is .Some(st) { st.width } else { 2.0f32 } } }) }
+    if shape is .Some(s) && s.fill is .LinearGradient { angle_deg, stops } && !stops.is_empty() {
+        let next = stops.clone()
+        next[0].color = color
+        return .Fill(.LinearGradient { angle_deg, stops: move next })
+    }
+    .Fill(.Solid(color))
+}
+
+/// The brand's fonts, then the others that the project knows.
+priv fn fonts(mut v: ui.View<Msg>, desk: zonda_ui.Desk, now: str, follows: Option<str>, on: Picked, editable: bool, room: f32) {
+    let t = desk.theme
+    let brand_word = desk.say("edit-font-of-brand")
+    v.col("edit-fonts", ui.Box { w: .Fill, h: .Hug, gap: 2.0 }) { mut v =>
+        probe.name(mut v, "edit-fonts")
+        section_heading(mut v, "heading", desk.say("inspector-font-family-label"), t)
+        for one in desk.facts.fonts {
+            let change = Change.BrandFont(one.id.clone())
+            let item = zonda_ui.Item { key: "edit-font-brand-${zonda_ui.panels.brand.key_of(one.id)}", label: one.family.clone(), chosen: follows is .Some(id) && id == one.id }
+            zonda_ui.choice_row(mut v, item, brand_word, room, editable, desk, .Keep { on: on.clone(), change: change.clone() }, .Point { on: on.clone(), change }, .Leave)
+        }
+        // Also those of the brand's families: chosen here, the letters keep them when the brand gets another.
+        for family in desk.facts.families {
+            let is_now = follows is .None && family == now
+            let change = Change.Font(family.clone())
+            let item = zonda_ui.Item { key: "edit-font-${zonda_ui.panels.brand.key_of(family)}", label: family.clone(), chosen: is_now }
+            zonda_ui.choice_row(mut v, item, "", room, editable, desk, .Keep { on: on.clone(), change: change.clone() }, .Point { on: on.clone(), change }, .Leave)
         }
     }
 }
 
-priv fn view_image_group(
-    mut v: ui.View<Msg>,
-    s: State,
-    desk: zonda_ui.Desk,
-    proj: zonda.doc.Project,
-    comp_id: str,
-    page: zonda.doc.Page,
-    layer: zonda.doc.Layer,
-    media_id: str,
-    room: f32,
-    t: kit.Theme,
-) {
-    let media_dims: Option<str> = if proj.media.get_view(media_id) is .Some(asset)
-        && asset.width > 0u32 && asset.height > 0u32
-    {
-        .Some("${asset.width} × ${asset.height} px")
-    } else {
-        .None
-    }
+const MOST_FAMILIES: u64 = 12
 
-    let matte_state = evaluate_remove_background_action(
-        layer,
-        MatteSegmentStatus {
-            has_tool: has_matte_segment_tool(desk),
-            job_active: s.has_active_matte_segment_job(),
-        },
-    )
-
-    v.col("inspector-image-group", ui.Box { w: .Fill, h: .Hug }) { mut v =>
-        probe.name(mut v, "inspector-image-group")
-        zonda_ui.hairline(mut v, "top-line", t)
-        v.decorative()
-
-        v.col("body", ui.Box { w: .Fill, h: .Hug, gap: 6.0, style: v.style(ui.Style { pad: ui.Insets { top: 8.0 } }) }) { mut v =>
-            section_heading(mut v, "heading", desk.say("inspector-media-heading"), t)
-            kv_row(mut v, "media-id", desk.say("inspector-media-id-label"), media_id, true, room, t)
-            if media_dims is .Some(dims) {
-                kv_row(mut v, "dimensions", desk.say("inspector-dimensions-label"), dims, true, room, t)
-            }
-
-            if matte_state.visible {
-                let req_opt = build_inspector_matte_segment_request(
-                    comp_id,
-                    page.id,
-                    layer,
-                    .ReplaceLayerAsset,
-                    .None,
-                )
-                let btn_enabled = matte_state.enabled && req_opt is .Some(_)
-                inspector_small_btn(
-                    mut v,
-                    "inspector-remove-background-btn",
-                    desk.say("inspector-remove-background-button"),
-                    btn_enabled,
-                    t,
-                    Msg.RemoveBackground {
-                        composition_id: comp_id.clone(),
-                        page_id: page.id.clone(),
-                        layer_id: layer.id.clone(),
-                    },
-                )
-                if matte_state.disabled_reason != .Some(.LayerLocked)
-                    && matte_state.hint_key() is .Some(hint_key)
-                {
-                    let hint_st = v.style(ui.Style { font: kit.sans(12.0, ui.FACE_REGULAR), color: .Some(t.text_muted) })
-                    v.text_box("inspector-remove-background-hint", desk.say(hint_key), .Fill, .Hug, hint_st)
-                    probe.name(mut v, "inspector-remove-background-hint")
-                }
-            }
+/// Families that text can have here: Zonda's own, those in the project's font files, and those in use.
+pub fn font_families(proj: zonda.doc.Project, loaded: [str]) -> Vec<str> {
+    let all: Vec<str> = ["Liberation Sans"]
+    for family in loaded { if !all.contains(family) { all.push(family.clone()) } }
+    for id in zonda.doc.sorted_keys(proj.compositions) {
+        let .Some(comp) = proj.compositions.get_view(id) else { continue }
+        let .Static { pages } = comp.body else { continue }
+        for page in pages {
+            for layer in page.layers { if layer.content is .Text { style, .. } && !all.contains(style.font_family) { all.push(style.font_family.clone()) } }
         }
+    }
+    all.truncate(std.num.min(all.len(), MOST_FAMILIES))
+    all
+}
+
+priv fn view_image_group(mut v: ui.View<Msg>, s: State, desk: zonda_ui.Desk, sel: ResolvedSelectedLayer, at: LayerRef, room: f32) {
+    let t = desk.theme
+    let layer = sel.layer
+    let matte = evaluate_remove_background_action(layer, MatteSegmentStatus { has_tool: has_matte_segment_tool(desk), job_active: s.has_active_matte_segment_job() })
+    v.col("inspector-image-group", ui.Box { w: .Fill, h: .Hug, gap: 6.0 }) { mut v =>
+        probe.name(mut v, "inspector-image-group")
+        if !matte.visible { return }
+        let request = build_inspector_matte_segment_request(at.composition_id, at.page_id, layer, .ReplaceLayerAsset, .None)
+        let press = Msg.RemoveBackground { composition_id: at.composition_id.clone(), page_id: at.page_id.clone(), layer_id: at.layer_id.clone() }
+        inspector_small_btn(mut v, "inspector-remove-background-btn", desk.say("inspector-remove-background-button"), matte.enabled && request is .Some(_), t, move press)
+        if matte.disabled_reason != .Some(.LayerLocked) && matte.hint_key() is .Some(key) { hint(mut v, "inspector-remove-background-hint", desk.say(key), t) }
+        let _ = room
     }
 }
 
@@ -600,7 +398,7 @@ priv fn view_active_context_inspector(
                     "inspector-deliverable-name",
                     .Some("inspector-deliverable-name"),
                     deliv.name,
-                    kit.sans(13.0, ui.FACE_SEMIBOLD),
+                    kit.font_name(),
                     t.text_primary,
                     room,
                 )
@@ -634,8 +432,7 @@ priv fn view_active_context_inspector(
                         t,
                     )
                     color_value_row(mut v, "background", desk.say("inspector-background-label"), page.background, t)
-                    let hint_st = v.style(ui.Style { font: kit.sans(12.0, ui.FACE_REGULAR), color: .Some(t.text_muted) })
-                    v.text_box("select-layer-hint", desk.say("inspector-select-layer-hint"), .Fill, .Hug, hint_st)
+                    hint(mut v, "select-layer-hint", desk.say("inspector-select-layer-hint"), t)
                 }
             }
             .Timed { timeline } => {
@@ -683,10 +480,6 @@ priv fn view_active_project_card(
     deliv_args.number("count", proj.deliverables.len().cast_signed())
     let deliv_label = desk.say_with("stage-deliverables-count", deliv_args)
 
-    let comp_args = zonda.i18n.Args.new()
-    comp_args.number("count", proj.compositions.len().cast_signed())
-    let comp_label = desk.say_with("stage-compositions-count", comp_args)
-
     v.col("active-project-card", ui.Box { w: .Fill, h: .Hug }) { mut v =>
         probe.name(mut v, "active-project-card")
         zonda_ui.hairline(mut v, "top-line", t)
@@ -715,7 +508,7 @@ priv fn view_active_project_card(
                 mut v,
                 "active-mirror-stats",
                 .Some("active-mirror-stats"),
-                "$deliv_label · $comp_label",
+                deliv_label,
                 kit.sans(13.0, ui.FACE_REGULAR),
                 t.text_secondary,
                 room,

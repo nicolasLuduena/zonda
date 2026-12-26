@@ -1,0 +1,102 @@
+/// When something happened, as people say it: in the person's own time and language. The versions and the
+/// chat both take their words from here.
+namespace zonda_ui
+
+/// How far the clocks on the wall are from UTC: from each time on, by so many seconds. `Desk.zone` is made
+/// once. Without any it is UTC.
+@derive(Eq, Show)
+pub struct Zone { steps: Vec<(i64, i64)> = [] }
+
+const HOUR_S: i64 = 3600
+const DAY_S: i64 = 86_400
+const YEAR_S: i64 = 31_557_600
+/// No zone changes its clocks and back within this time.
+const STRIDE_S: i64 = 14 * DAY_S
+
+/// Seconds that the clocks here are ahead of UTC at this time. A system that can't say counts as UTC.
+priv fn ahead_here(at_s: i64) -> i64 needs { std.sys.Clock } {
+    let here = try std.time.local(std.time.Timestamp { ns: at_s * 1_000_000_000 })
+    let .Ok(t) = here else { return 0 }
+    let day_s = t.time.hour.to_i64() * HOUR_S + t.time.minute.to_i64() * 60 + t.time.second.to_i64()
+    std.time.days_from_civil(t.date) * DAY_S + day_s - at_s
+}
+
+/// The zone of this computer, for the last six years and the next one.
+pub fn Zone.here(now_s: i64) -> Zone needs { std.sys.Clock } {
+    let at = now_s - 6 * YEAR_S
+    let ahead = ahead_here(at)
+    let steps: Vec<(i64, i64)> = [(at, ahead)]
+    while at < now_s + YEAR_S {
+        let next = at + STRIDE_S
+        let then = ahead_here(next)
+        if then != ahead {
+            // The clocks changed between `low` and `high`.
+            let (low, high) = (at, next)
+            while high - low > 1 {
+                let mid = low + (high - low) / 2
+                if ahead_here(mid) == ahead { low = mid } else { high = mid }
+            }
+            steps.push((high, then))
+            ahead = then
+        }
+        at = next
+    }
+    Zone { steps: move steps }
+}
+
+pub fn Zone.ahead(z: Zone, at_s: i64) -> i64 {
+    let ahead: i64 = 0
+    for i in 0..z.steps.len() {
+        let (from, by) = z.steps[i]
+        if i > 0 && from > at_s { break }
+        ahead = by
+    }
+    ahead
+}
+
+/// This time on the clocks here.
+priv fn on_the_wall(at_s: i64, desk: Desk) -> std.time.DateTime { std.time.at_offset(std.time.Timestamp { ns: at_s * 1_000_000_000 }, desk.zone.ahead(at_s)) }
+
+priv fn two(n: i64) -> str { if n < 10 { "0$n" } else { "$n" } }
+
+/// Seconds since 1970 of `2026-12-15T14:30:45Z` or `…-03:00`.
+pub fn seconds_of(rfc3339: str) -> Option<i64> {
+    let t = try std.time.parse_rfc3339(rfc3339.trim())
+    if t is .Ok(at) { .Some(std.i64.div_floor(at.ns, 1_000_000_000)) } else { .None }
+}
+
+/// `at_s` seconds since 1970: just now, some minutes ago, today or yesterday at a time, or the date.
+pub fn when_words(at_s: i64, desk: Desk) -> str {
+    let ago = desk.now_s - at_s
+    if ago > -60 && ago < 60 { return desk.say("time-just-now") }
+    if ago >= 60 && ago < HOUR_S {
+        let args = zonda.i18n.Args.new()
+        args.number("count", ago / 60)
+        return desk.say_with("time-minutes-ago", args)
+    }
+    let then = on_the_wall(at_s, desk)
+    let today = std.time.days_from_civil(on_the_wall(desk.now_s, desk).date)
+    let days = today - std.time.days_from_civil(then.date)
+    if days == 0 { return desk.say_about("time-today", "time", clock_words(then)) }
+    if days == 1 { return desk.say_about("time-yesterday", "time", clock_words(then)) }
+    date_words(at_s, desk)
+}
+
+/// The date and the time, the year only when it is another one. For what stays true tomorrow.
+pub fn date_words(at_s: i64, desk: Desk) -> str {
+    let then = on_the_wall(at_s, desk)
+    let args = zonda.i18n.Args.new()
+    args.text("month", desk.say("time-month-${then.date.month.to_i64()}"))
+    args.text("day", "${then.date.day.to_i64()}")
+    args.text("time", clock_words(then))
+    args.text("year", "${then.date.year.to_i64()}")
+    desk.say_with(if then.date.year == on_the_wall(desk.now_s, desk).date.year { "time-date" } else { "time-date-year" }, args)
+}
+
+/// To the second, for whoever has to tell two of them apart: `2026-12-15 11:30:45`.
+pub fn exact_time(at_s: i64, desk: Desk) -> str {
+    let then = on_the_wall(at_s, desk)
+    "${std.time.format_date(then.date)} ${clock_words(then)}:${two(then.time.second.to_i64())}"
+}
+
+priv fn clock_words(t: std.time.DateTime) -> str { "${two(t.time.hour.to_i64())}:${two(t.time.minute.to_i64())}" }

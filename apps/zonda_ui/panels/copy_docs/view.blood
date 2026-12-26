@@ -50,8 +50,9 @@ pub fn view(mut v: ui.View<Msg>, s: State, desk: zonda_ui.Desk) {
             return
         }
 
-        // 2. Attached Copy Docs list.
-        view_copy_docs_list(mut v, s, deliverable, content_w, desk)
+        // 2. The captions to choose from. A single one is already open below.
+        let only_one = deliverable.copy_docs.len() == 1 && s.editor.active_copy_doc_id() == .Some(deliverable.copy_docs[0].id.clone())
+        if !only_one { view_copy_docs_list(mut v, s, deliverable, content_w, desk) }
 
         // External update notice banner (when an external edit arrived while local draft is dirty).
         if s.editor.has_external_update() {
@@ -234,16 +235,15 @@ priv fn view_copy_docs_list(
             let card_bg = if is_selected { t.bg_surface_raised } else { t.bg_surface }
             let card_look = zonda_ui.pressable(card_bg, t.bg_surface_hover, t, ui.Insets.xy(8.0, 5.0))
             let row_room = std.num.max(content_w - 16.0, 120.0)
-            let path_font = kit.numbers(11.0)
-            let path_w = std.num.min(std.f32.ceil(v.measure_text(doc.path, path_font)), row_room * 0.45)
             let unsaved_space = if has_unsaved { dirty_w } else { 0.0 }
-            let title_room = std.num.max(row_room - path_w - unsaved_space - 16.0, 40.0)
+            let title_room = std.num.max(row_room - unsaved_space - 8.0, 40.0)
 
             v.col("copy-doc-card-$idx", ui.Box { w: .Fill, h: .Hug, gap: 1.0, style: v.style(card_look) }) { mut v =>
                 v.on_click(Msg.SelectDoc(doc.id.clone()))
                 probe.name(mut v, "copy-doc-card-$idx")
                 probe.note(mut v, .Role, "listitem")
                 probe.note(mut v, .Label, doc.title)
+                probe.note(mut v, .Description, doc.path)
                 v.describe(if is_selected { ui.SELECTABLE | ui.SELECTED } else { ui.SELECTABLE }, "")
 
                 v.row("copy-doc-card-head-$idx", ui.Box { w: .Fill, h: .Hug, align: .Center, justify: .SpaceBetween, gap: 8.0 }) { mut v =>
@@ -262,11 +262,6 @@ priv fn view_copy_docs_list(
                             zonda_ui.unbroken(mut v, "copy-doc-unsaved-$idx", dirty_label, dirty_font, mark_st)
                             probe.name(mut v, "copy-doc-unsaved-$idx")
                         }
-                        let shown_path = zonda_ui.cut(mut v, doc.path, path_font, path_w)
-                        let path_st = v.style(ui.Style { font: path_font, color: .Some(t.text_muted) })
-                        zonda_ui.unbroken(mut v, "copy-doc-path-$idx", shown_path, path_font, path_st)
-                        probe.name(mut v, "copy-doc-path-$idx")
-                        if shown_path != doc.path { probe.note(mut v, .Label, doc.path) }
                     }
                 }
 
@@ -411,8 +406,8 @@ priv fn view_editor_group(mut v: ui.View<Msg>, s: State, content_w: f32, desk: z
     }
 }
 
-/// Height of the editor, four rows and a bit: the bit shows that there is more.
-priv const EDITOR_H: f32 = 92.0
+/// Height of the editor, eight rows and a bit: the bit shows that there is more.
+priv const EDITOR_H: f32 = 162.0
 
 priv fn view_editor_textarea(mut v: ui.View<Msg>, s: State, draft: str, has_active_doc: bool, content_w: f32, desk: zonda_ui.Desk) {
     let t = desk.theme
@@ -427,6 +422,8 @@ priv fn view_editor_textarea(mut v: ui.View<Msg>, s: State, draft: str, has_acti
                 upstream: s.buf.upstream
                 scroll: s.buf.scroll
                 follow_caret: s.buf.follow_caret
+                composing: s.buf.composing.clone()
+                composing_caret: s.buf.composing_caret
             }
             kit.editor_doc(
                 mut v, COPY_DOC_EDITOR_INPUT_KEY, desk.say("copy-doc-editor-aria-label"), draft, shared_doc, shared_pane, content_w, s.widths, face
@@ -438,13 +435,21 @@ priv fn view_editor_textarea(mut v: ui.View<Msg>, s: State, draft: str, has_acti
     }
 }
 
-/// What a key, a click or the wheel does to the text, given where the text is on screen.
 priv fn editor_input(ev: ui.InputEvent, seen: kit.EditorView, buf: MultiLineEdit) -> ui.Reply<Msg> {
+    match read_input(ev, seen, buf) {
+        .Some(.Finish) => .Send(.Save)
+        .Some(act) => .Send(.Editor { act, seen: .Some(seen.scroll) })
+        .None => .Pass
+    }
+}
+
+/// What a key, a click or the wheel does to the text, given where the text is on screen.
+pub fn read_input(ev: ui.InputEvent, seen: kit.EditorView, buf: MultiLineEdit) -> Option<EditorAct> {
     let ctrl = ev.mods.cmd || ev.mods.ctrl
     let by_word = ctrl || ev.mods.opt
     let mode: SelectMode = if ev.mods.shift { .Extend } else { .Collapse }
     let caret = kit.TextPos { at: buf.selection.caret, upstream: buf.upstream }
-    let act: Option<EditorAct> = match ev.kind {
+    match ev.kind {
         .Down { button: .Left, clicks } => .Some(.Press { at: seen.hit(ev.x, ev.y), clicks, shift: ev.mods.shift })
         .Move => if buf.is_pressed() { .Some(.Drag(seen.hit(ev.x, ev.y))) } else { .None }
         .Up { button: .Left } | .Cancel => .Some(.Release)
@@ -455,6 +460,7 @@ priv fn editor_input(ev: ui.InputEvent, seen: kit.EditorView, buf: MultiLineEdit
         }
         .Focus => .Some(.Focus(true))
         .Blur => .Some(.Focus(false))
+        .Composing { text, caret } => .Some(.Compose { text: text.clone(), caret })
         .Text { text } => if ctrl || text.is_empty() { .None } else { .Some(.Insert(text.clone())) }
         .Key { key, repeat: _ } => match key {
             .Enter => .Some(.Insert("\n"))
@@ -470,14 +476,13 @@ priv fn editor_input(ev: ui.InputEvent, seen: kit.EditorView, buf: MultiLineEdit
             .Home => .Some(.Place { at: if ctrl { kit.TextPos { at: 0u64 } } else { seen.layout.row_edge(caret, false) }, column: .None, mode })
             .End => .Some(.Place { at: if ctrl { kit.TextPos { at: buf.len() } } else { seen.layout.row_edge(caret, true) }, column: .None, mode })
             .Char { ch } => {
-                if ctrl { return shortcut(ch, ev.mods, seen.scroll) }
+                if ctrl { return shortcut(ch, ev.mods) }
                 if ch >= 32u32 && ch != 127u32 && std.text.Char.check(ch) is .Some(_) { .Some(.Insert(std.text.from_scalar(ch))) } else { .None }
             }
             _ => .None
         }
         _ => .None
     }
-    match act { .Some(one) => .Send(.Editor { act: one, seen: .Some(seen.scroll) }), .None => .Pass }
 }
 
 priv fn step(seen: kit.EditorView, caret: kit.TextPos, buf: MultiLineEdit, down: bool, rows: u64, mode: SelectMode) -> EditorAct {
@@ -486,21 +491,20 @@ priv fn step(seen: kit.EditorView, caret: kit.TextPos, buf: MultiLineEdit, down:
 }
 
 /// Ctrl or Cmd with a letter.
-priv fn shortcut(ch: u32, mods: ui.Mods, scroll: f32) -> ui.Reply<Msg> {
-    if mods.opt { return .Pass }
+priv fn shortcut(ch: u32, mods: ui.Mods) -> Option<EditorAct> {
+    if mods.opt { return .None }
     // Capitals come with Shift or with Caps Lock.
     let letter = if ch >= 65u32 && ch <= 90u32 { ch + 32u32 } else { ch }
-    let act: EditorAct = match (letter, mods.shift) {
-        (115u32, false) => return .Send(.Save)
-        (97u32, false) => .SelectAll
-        (99u32, false) => .Copy
-        (120u32, false) => .Cut
-        (118u32, false) => .Paste
-        (122u32, false) => .Undo
-        (122u32, true) | (121u32, false) => .Redo
-        _ => return .Pass
+    match (letter, mods.shift) {
+        (115u32, false) => .Some(.Finish)
+        (97u32, false) => .Some(.SelectAll)
+        (99u32, false) => .Some(.Copy)
+        (120u32, false) => .Some(.Cut)
+        (118u32, false) => .Some(.Paste)
+        (122u32, false) => .Some(.Undo)
+        (122u32, true) | (121u32, false) => .Some(.Redo)
+        _ => .None
     }
-    .Send(.Editor { act, seen: .Some(scroll) })
 }
 
 /// Lists the unsaved text that opening a Copy Doc cannot bring back, each with its own way out:

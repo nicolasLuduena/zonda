@@ -201,13 +201,30 @@ fn ChatDesk.rename(d: ChatDesk, body: [u8]) -> Reply needs { std.sys.Clock, std.
     Reply { status: 200, body: std.json.encode(zonda.chats.ChatRenameResponse { project_dir: project, thread: entry }) }
 }
 
+/// How much of what somebody asked for the list of the chats says.
+const LISTED_ASK_BYTES: u64 = 240
+
+/// The chats without their turns. With `asks` also the beginning of what was asked in each turn, by
+/// `THREAD/TURN`, and the turn that runs in each chat, for a window that says what a version of the project came from.
 fn ChatDesk.list_chats(d: ChatDesk, body: [u8]) -> Reply needs { std.sys.Fs } fails { EditError } {
-    let asked = read_chat_body(body, ["project_dir"], [])?
+    let asked = read_chat_body(body, ["project_dir"], ["asks"])?
+    let with_asks = asked.get_view("asks") is .Some(.Bool { value: true })
     let (project, _) = open_chat_project(text_of(asked, "project_dir")?)?
     let secrets = d.secrets()
-    let found = try { zonda.chats.ChatStore.new(project)?.scan_threads_with(|chat: zonda.chats.ChatThread| -> zonda.chats.ChatThreadSummary { clean_entry(chat, secrets) })? } catch { e => fail EditError.Chat(e) }
+    let asks: Vec<str> = []
+    let running: Vec<str> = []
+    let found = try { zonda.chats.ChatStore.new(project)?.scan_threads_with(|chat: zonda.chats.ChatThread| -> zonda.chats.ChatThreadSummary {
+        if with_asks {
+            for turn in chat.turns {
+                if turn.status is .Running { running.push("${quoted(chat.id)}:${quoted(turn.turn_id)}") }
+                if zonda.doc.is_blank(turn.prompt) { continue }
+                asks.push("${quoted("${chat.id}/${turn.turn_id}")}:${quoted(cut_text(zonda.redact.scrub_string(turn.prompt, secrets), LISTED_ASK_BYTES))}")
+            }
+        }
+        clean_entry(chat, secrets)
+    })? } catch { e => fail EditError.Chat(e) }
     let unreadable = if found.unreadable.is_empty() { "" } else { ",\"unreadable\":${std.json.encode(found.unreadable)}" }
-    Reply { status: 200, body: "{\"project_dir\":${quoted(project)},\"threads\":${std.json.encode(found.threads)}${unreadable},\"more_unreadable\":${found.more_unreadable}}" }
+    Reply { status: 200, body: "{\"project_dir\":${quoted(project)},\"threads\":${std.json.encode(found.threads)}${unreadable},\"more_unreadable\":${found.more_unreadable}${if with_asks { ",\"asks\":{${std.text.join(asks, ",")}},\"running\":{${std.text.join(running, ",")}}" } else { "" }}}" }
 }
 
 fn ChatDesk.get_chat(d: ChatDesk, body: [u8]) -> Reply needs { std.sys.Clock, std.sys.Fs, std.sys.Stdio } fails { EditError } {
