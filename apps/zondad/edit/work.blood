@@ -176,10 +176,17 @@ fn Desk.answer(
             (Reply { status: 200, body: "{\"project_dir\":${quoted(d.project)},\"snapshots\":[${std.text.join(texts, ",")}]}" }, .None)
         }
         "/v1/projects/snapshots/create" => {
-            let asked = read_edit_body(body, ["project_dir", "label"], [])?
+            let asked = read_edit_body(body, ["project_dir"], ["label", "kind"])?
+            let kind: zonda.snapshots.SnapshotKind = match asked.texts.get_cloned("kind") ?? "named" {
+                "named" => .Named,
+                "auto" => .Auto,
+                other => fail bad_json(malformed_body("unknown variant `${other}`, expected `named` or `auto`")),
+            }
+            if kind is .Named && !asked.texts.contains("label") { fail bad_json(malformed_body("missing field `label`")) }
             d.open(asked.text("project_dir"))?
             let .Some(s) = d.session else { fail not_open() }
-            let taken = s.snapshot(asked.text("label"), .Named, zonda.secrets.now_rfc3339())?
+            let label = asked.texts.get_cloned("label") ?? "Auto checkpoint (rev ${s.store.revision()})"
+            let taken = s.snapshot(label, kind, zonda.secrets.now_rfc3339())?
             (Reply { status: 200, body: "{\"project_dir\":${quoted(d.project)},\"snapshot\":${taken.to_json()}}" }, .None)
         }
         "/v1/projects/tx" => {
@@ -328,14 +335,15 @@ fn Desk.new_project(
     let config = try { resolve_effective_config_dir(facts.config_dir, asked.texts.get_cloned("config_dir"))? } catch { e => fail EditError.Registry(e) }
     let _ = try { ProjectRegistry.load(config)? } catch { e => fail EditError.Registry(e) }
     let now = zonda.secrets.now_rfc3339()
-    let made = if asked.texts.get_cloned("dir") is .Some(folder) { init_project(folder, name, now)? } else {
+    let made = if asked.texts.get_cloned("dir") is .Some(folder) {
+        init_project(folder, name, now)?
+    } else {
         let root = asked.texts.get_cloned("projects_dir") ?? facts.projects_dir.clone() ?? fail EditError.Registry(.MissingHomeDir)
         init_project_in(root, name, now)?
     }
-    list_opened(lock, config, made, name)?
-    let s = Session.open(made)?
-    let reply = info_reply(made, s.store.project(), s.store.revision(), [])?
-    d.project = made
+    let s = open_new_project(made, config, lock)?
+    let reply = info_reply(made.folder, s.store.project(), s.store.revision(), [])?
+    d.project = made.folder.clone()
     d.session = .Some(move s)
     reply
 }

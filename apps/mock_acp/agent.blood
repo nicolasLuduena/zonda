@@ -41,6 +41,8 @@ pub fn Agent.run(mut a: Agent) needs {
         match method {
             "initialize" => a.initialize(id)?,
             "session/new" => a.open_session(id, value)?,
+            "session/resume" if a.options.resume => if !a.reopen_session(id, value, 0)? { return },
+            "session/load" if a.options.load => if !a.reopen_session(id, value, a.options.replay)? { return },
             "session/set_config_option" => a.set_option(id, value)?,
             "session/set_model" => a.set_legacy_model(id, value)?,
             "session/set_mode" => a.set_legacy_mode(id, value)?,
@@ -54,6 +56,8 @@ pub fn Agent.run(mut a: Agent) needs {
 priv fn Agent.initialize(a: Agent, id: std.json.Value) needs { std.sys.Stdio } fails { std.sys.IoError } {
     let offers: Vec<str> = []
     if a.options.mcp_http { offers.push("\"mcpCapabilities\":{\"http\":true}") }
+    if a.options.load { offers.push("\"loadSession\":true") }
+    if a.options.resume { offers.push("\"sessionCapabilities\":{\"resume\":{}}") }
     if a.options.config == .Full { offers.push("\"promptCapabilities\":{\"image\":true,\"audio\":true,\"embeddedContext\":true}") }
     respond(id, """
         {"protocolVersion":${zonda.acp.ACP_PROTOCOL_VERSION},"agentInfo":{"name":${quote(a.options.label)},"version":${quote(zonda.acp.ACP_CLIENT_VERSION)}},
@@ -75,6 +79,47 @@ priv fn Agent.open_session(mut a: Agent, id: std.json.Value, message: std.json.V
     respond(id, """
         {"sessionId":${quote(a.session.id)}${a.session.config.session_fields()}}
         """)?
+}
+
+/// Goes on with a session of an earlier process, of which there is nothing but the name. Replays
+/// `turns` old turns first. False when the agent should end.
+priv fn Agent.reopen_session(mut a: Agent, id: std.json.Value, message: std.json.Value, turns: u64) -> bool needs { std.sys.Clock, std.sys.Stdio } fails { std.sys.IoError } {
+    let name = text_at(message, ["params", "sessionId"]) ?? ""
+    if !name.starts_with("mock-session-") { refuse(id, -32002, "no session `$name`")?; return true }
+    for i in 0..turns {
+        notify(name, """
+            {"sessionUpdate":"user_message_chunk","content":{"type":"text","text":"old question $i"}}
+            """)?
+        start_tool(name, "old-$i", "Old step $i", "read")?
+        end_tool(name, "old-$i", "completed", "{\"ok\":true}")?
+        say(name, "old answer $i")?
+    }
+    match a.options.reopening {
+        .Works => (),
+        .Refuses => { refuse(id, -32603, "the session cannot be read")?; return true }
+        .Hangs => while true { std.sys.Clock.sleep(std.time.seconds(60)) },
+        .Ends => return false,
+        .Oversized => say(name, "x".repeat(2 * zonda.acp.DEFAULT_MAX_ACP_MESSAGE_BYTES))?,
+    }
+    let context = at(message, ["params", "_meta", "zondaContext"])
+    a.session = Session {
+        id: name.clone(),
+        cwd: text_at(message, ["params", "cwd"]) ?? "",
+        mcp_servers: at(message, ["params", "mcpServers"]) ?? .Null,
+        config: Config.new(a.options.config),
+        initial_context: context.clone(),
+        context,
+    }
+    if a.options.config == .Full {
+        // Told before the answer, which leaves the settings out.
+        a.session.config.model = "opus-4"
+        notify(name, """
+            {"sessionUpdate":"config_option_update","configOptions":${a.session.config.options()}}
+            """)?
+    }
+    // ACP has no `sessionId` in this answer.
+    respond(id, "{}")?
+    true
 }
 
 priv fn Agent.set_option(mut a: Agent, id: std.json.Value, message: std.json.Value) needs { std.sys.Stdio } fails { std.sys.IoError } {
@@ -121,6 +166,7 @@ struct Prompt {
     /// The user's text, without the blocks that carry Zonda's context.
     text: str = ""
     context_text: Option<str> = .None
+    recap: Option<str> = .None
     /// The kinds of attachments, each once.
     attachments: Vec<str> = []
 }
@@ -135,6 +181,8 @@ fn Prompt.of(message: std.json.Value) -> Prompt {
         let .Some(text) = text_at(block, ["text"]) else { continue }
         if text_at(block, ["_meta", "zondaRole"]) == .Some("session_context") {
             p.context_text = .Some(match p.context_text { .Some(before) => "$before\n$text", .None => text })
+        } else if text_at(block, ["_meta", "zondaRole"]) == .Some("chat_recap") {
+            p.recap = .Some(text)
         } else {
             p.text.push(text)
         }
@@ -158,7 +206,7 @@ priv fn Agent.play(mut a: Agent, id: std.json.Value, message: std.json.Value) ->
     if prompt.text.contains("[acp-echo-context]") {
         say(session, """
             {"turn":${a.turns},"session_id":${quote(session)},"initial_context":${json_or_null(a.session.initial_context)},"latest_context":${json_or_null(a.session.context)},
-            "turn_context_received":$has_context,"turn_context_text":${std.json.encode(prompt.context_text)},
+            "recap":${std.json.encode(prompt.recap)},"turn_context_received":$has_context,"turn_context_text":${std.json.encode(prompt.context_text)},
             "latest_context_text":${std.json.encode(a.session.context_text)},"context_updates_received":${a.session.context_updates}}
             """)?
         end_turn(id)?
