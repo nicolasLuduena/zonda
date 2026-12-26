@@ -102,25 +102,27 @@ complete the install, or run `blood/tools/vendor-blood abort` to restore the pre
 and `vendor/blood.commit` while keeping `.blood/` and `pkg/ui/linux/third_party/lib/`. Until then
 `vendor-blood diff` refuses, because `vendor/blood` may be missing or half updated.
 
-## `pkg/vendor/`: Blood's HTTP, HTML, TLS, Markdown, ANSI, image and SQLite packages
+## `pkg/vendor/`: Blood's HTTP, HTML, TLS, Markdown, ANSI, image, SQLite, walk and watch packages
 
-`http`, `html`, `tls`, `tls.io`, `schedule`, `md`, `ansi`, `image` and `bsqlite` come from
+`http`, `html`, `tls`, `tls.io`, `schedule`, `md`, `ansi`, `image`, `bsqlite`, `walk` and `watch` come from
 [anomalyco/blood](https://github.com/anomalyco/blood) at tag `v0.0.23` (commit `f3fc22c`). They do not
 sit in `vendor/blood/` because they must be members of the pure workspace in `pkg/`, and Blood refuses
 workspace members outside its folder. The manifests `pkg/workspace.blood` and `workspace.blood` list
 them; `../tools/vendor-libs fetch` installs them and `../tools/vendor-libs diff` prints every difference
 from upstream apart from the omissions below (no output means they match).
 
-Our packages use `http`, `md`, `image` and `bsqlite`. The others are there because those need them: `http`
-needs `html`, `schedule`, `tls` and `tls.io`, and `md` needs `ansi` and `html`.
+Our packages use `http`, `md`, `image`, `bsqlite` and `watch`. The others are there because those need them:
+`http` needs `html`, `schedule`, `tls` and `tls.io`, `md` needs `ansi` and `html`, and `watch` needs `walk`.
+Only `apps/zondad` may use `watch` (`apps/zondad/live`): `pkg/doc` and the other pure packages never look at
+the disk by themselves.
 
 **One pin:** the toolchain (`../tools/blood`, `../tools/fetch-toolchain`), `vendor/blood/` and `pkg/vendor/`
 (`TAG` and `COMMIT` in `../tools/vendor-libs`) are all at `v0.0.23`, and move together.
 
 Left out: upstream's `*_tests.blood` files; the manifest fields that need them (`test_deps`,
 `test_caps`, `batches`, `unloaded`); and the `http/h3`, `http/refusals`, `http/tls`, `image/cabi`,
-`bsqlite/cabi` and `bsqlite/oracle` directories. `http/h3` needs `quic`'s C TLS stack, and the
-`cabi` packages export C ABIs. The upstream licence files are kept as `pkg/vendor/LICENSE`,
+`bsqlite/cabi`, `bsqlite/oracle`, `watch/cabi` and `watch/refusals` directories. `http/h3` needs `quic`'s C
+TLS stack, the `cabi` packages export C ABIs, and the `refusals` ones hold programs that must not compile. The upstream licence files are kept as `pkg/vendor/LICENSE`,
 `pkg/vendor/THIRD-PARTY-NOTICES.md` and `pkg/vendor/UNICODE-LICENSE.txt`.
 
 | Package | Licence | Capabilities / other needs |
@@ -134,3 +136,5 @@ Left out: upstream's `*_tests.blood` files; the manifest fields that need them (
 | `ansi` | MIT, © Anomaly | none (`caps: []`), pure |
 | `image` | MIT, © Anomaly; VP8/YUV parts follow image-rs 0.24.8 (MIT or Apache-2.0), per `THIRD-PARTY-NOTICES.md` | none (`caps: []`), pure |
 | `bsqlite` | MIT, © Anomaly | `.Fs`, `.Clock`, `.Stdio`; pure Blood (`compat/` holds C shim sources not built by the package) |
+| `walk` | MIT, © Anomaly | `.Env`, `.Fs`; the libc symbol `getattrlistbulk`, called on macOS only |
+| `watch` | MIT, © Anomaly | `.Clock`, `.Env`, `.Fs`; the libc symbols `symlink`, `chmod` and `renameat2` in its manifest. inotify and epoll come from `std.sys` |

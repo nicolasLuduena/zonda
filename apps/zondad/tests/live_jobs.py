@@ -556,4 +556,4 @@ def transcripts(d, root, config, process):
         check(all(status == 503 for status, _ in said), "whoever waited hears why", said)
 
 
-main()
+if __name__ == "__main__": main()

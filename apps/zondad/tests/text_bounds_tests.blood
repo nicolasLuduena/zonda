@@ -1,0 +1,42 @@
+/// `inspect_layout_diagnostics` judges real text by its drawn glyphs, through the real text engine.
+namespace zondad
+
+/// The diagnostics of one text 900 pixels wide at most, with its middle at `x`, on a page of
+/// 1000 by 1000 pixels. `title_safe` is 100..900.
+fn text_layout_report(root: str, name: str, content: str, align: str, x: u32) -> str needs { std.sys.Fs, text.TextFfi } fails { EditError, std.sys.IoError } {
+    let folder = init_project_in(root, name, NOW)?.folder
+    let style = "{\"font_family\":\"Liberation Sans\",\"font_size\":40.0,\"font_weight\":400,\"color\":{\"r\":1.0,\"g\":1.0,\"b\":1.0,\"a\":1.0},\"alignment\":\"${align}\",\"max_width\":900.0}"
+    let place = "{\"x\":${x}.0,\"y\":500.0,\"scale_x\":1.0,\"scale_y\":1.0,\"rotation_deg\":0.0}"
+    let layer = "{\"id\":\"l\",\"name\":\"L\",\"visible\":true,\"opacity\":1.0,\"transform\":${place},\"content\":{\"kind\":\"text\",\"text\":\"${content}\",\"language\":\"en\",\"style\":${style}}}"
+    let page = "{\"id\":\"p\",\"name\":\"P\",\"width\":1000,\"height\":1000,\"background\":{\"r\":0.0,\"g\":0.0,\"b\":0.0,\"a\":1.0},\"layers\":[${layer}]}"
+    // Safe zones are only checked for a composition with a preset.
+    let key = try { zonda.presets.composition_preset_ext_key("c")? } catch { e => fail EditError.Chat(.HostRejected { reason: e.message() }) }
+    let zones = "{\"action_safe\":{\"x\":0.05,\"y\":0.05,\"width\":0.9,\"height\":0.9},\"title_safe\":{\"x\":0.1,\"y\":0.1,\"width\":0.8,\"height\":0.8}}"
+    let preset = "{\"preset_id\":\"square\",\"plugin_id\":\"acme.square\",\"name\":\"Square\",\"aspect_ratio\":\"1:1\",\"width\":1000,\"height\":1000,\"platforms\":[\"Web\"],\"export_defaults\":{\"format\":\"png\",\"frame_rate\":{\"num\":30,\"den\":1}},\"safe_zones\":${zones}}"
+    let text = "{\"schema_version\":1,\"title\":\"Bounds\",\"created_at\":\"${NOW}\",\"updated_at\":\"${NOW}\",\"media\":{},\"compositions\":{\"c\":{\"id\":\"c\",\"name\":\"C\",\"body\":{\"kind\":\"static\",\"pages\":[${page}]}}},\"deliverables\":{\"d\":{\"id\":\"d\",\"name\":\"D\",\"composition_id\":\"c\",\"format\":\"png\",\"width\":1000,\"height\":1000}},\"ext\":{${quoted(key)}:${preset}}}"
+    let project = try { zonda.doc.Project.from_json_bytes(std.bytes.of_str(text))? } catch { e => fail EditError.Doc(e) }
+    let report = inspect_layout(folder, project, LayoutAsk { deliverable_id: "d", target: .Page { page_index: 0 } })?
+    std.text.join(report.diagnostics, ",")
+}
+
+test "a short text in a wide box is judged by where its letters are" {
+    provide { std.sys.Host, text.HarfBuzz, text.Memory, text.Pens, text.BundledFiles, std.Unsafe } {
+        let td = std.test.TempDir.with_prefix("zondad_bounds_")?
+        defer std.test.TempDir.close_quiet(move td)
+        // The box sticks out of `title_safe` each time, and the letters don't.
+        for (align, x) in [("left", 560u32), ("center", 500), ("right", 440)] {
+            let found = text_layout_report(td.path(), "in-${align}", "How it works", align, x)?
+            assert !found.contains("safe_zone_violation") && !found.contains("out_of_bounds")
+        }
+        // Now the letters start at 50, or end at 950.
+        for (align, x) in [("left", 500u32), ("right", 500)] {
+            let found = text_layout_report(td.path(), "over-${align}", "How it works", align, x)?
+            assert found.contains("safe_zone_violation") && !found.contains("out_of_bounds")
+        }
+        // And at -50, or end at 1050.
+        for (align, x, edge) in [("left", 400u32, "left"), ("right", 600, "right")] {
+            let found = text_layout_report(td.path(), "out-${align}", "How it works", align, x)?
+            assert found.contains("out_of_bounds") && found.contains("\"edge\":\"${edge}\"")
+        }
+    }
+}

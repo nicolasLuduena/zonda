@@ -21,8 +21,8 @@ pub fn replay_variables_op(
             }
             prune_variable_references(mut project, variable_id)
         },
-        .VariableUpdated { variable_id, old_value, new_value, old_ext, new_ext } => {
-            replay_variable_updated(mut project, variable_id, old_value, new_value, old_ext, new_ext)?
+        .VariableUpdated { variable_id, old_value, new_value, old_ext, new_ext, old_name, new_name } => {
+            replay_variable_updated(mut project, variable_id, old_value, new_value, old_ext, new_ext, old_name, new_name)?
         },
         .LayerVariableBound { composition_id, page_id, layer_id, property, old_variable_id, new_variable_id } => {
             let current = project.layer_binding(composition_id, page_id, layer_id, property)
@@ -53,21 +53,27 @@ priv fn replay_variable_updated(
     new_value: zonda.doc.VariableValue,
     old_ext: Map<str, str>,
     new_ext: Map<str, str>,
+    old_name: Option<str>,
+    new_name: Option<str>,
 ) fails { EngineError } {
     try {
         new_value.validate()?
         zonda.doc.validate_ext_map(new_ext, "variable.ext", zonda.doc.DEFAULT_MAX_JSON_DEPTH)?
+        if new_name is .Some(display_name) { zonda.doc.validate_label(display_name, "variable.name")? }
     } catch {
         e => fail .Doc(e),
     }
     let .Some(existing) = project.variables.lookup(variable_id.raw) else {
         fail .CorruptHistory { reason: "cannot replay VariableUpdated: variable not found" }
     }
-    if existing.value != old_value || !json_maps_equal(existing.ext, old_ext) {
+    // A diff with neither name leaves the name alone; see `DiffOp.VariableUpdated`.
+    let renamed = old_name.is_some() || new_name.is_some()
+    if existing.value != old_value || !json_maps_equal(existing.ext, old_ext) || (renamed && existing.name != old_name) {
         fail .CorruptHistory { reason: "variable state diverged from undo history" }
     }
     existing.value = new_value.clone()
     existing.ext = new_ext.clone()
+    if renamed { existing.name = new_name.clone() }
     project.variables.insert(variable_id.as_str(), move existing)
 }
 
@@ -204,12 +210,13 @@ pub fn replay_document_replaced(
     copy_docs = move updated
 }
 
-/// `updated_at` is left out because the bus sets it after the last operation of a Transaction.
+/// `updated_at` is left out because the bus sets it after the last operation of a Transaction. Of media only
+/// the files count, not what they hold: that may have been read anew since (`refresh_media`).
 pub fn projects_match_ignoring_updated_at(a: zonda.doc.Project, b: zonda.doc.Project) -> bool {
     a.schema_version == b.schema_version
         && a.title == b.title
         && a.created_at == b.created_at
-        && a.media == b.media
+        && same_media_files(a.media, b.media)
         && a.transcripts == b.transcripts
         && variable_maps_equal(a.variables, b.variables)
         && a.variable_bindings == b.variable_bindings

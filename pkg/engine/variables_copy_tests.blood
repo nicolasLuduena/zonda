@@ -190,6 +190,106 @@ test "define, set and bind Variable transactions are atomic and undo and redo ac
     }
 }
 
+priv fn vc_rename(id: str, value: zonda.doc.VariableValue, name: str) -> zonda.proto.Command {
+    .SetVariable { variable_id: vc_id(id), value: value.clone(), name: .Some(name.clone()) }
+}
+
+priv fn vc_name(project: zonda.doc.Project, id: str) -> Option<str> {
+    match project.variable(id) {
+        .Some(variable) => variable.name.clone(),
+        .None => .None,
+    }
+}
+
+test "SetVariable changes a name with or without its value, and undo and redo restore both across a restart" {
+    provide { std.sys.Host } {
+        let td = std.test.TempDir.new_in("/tmp", "zonda_e6")?
+        defer std.test.TempDir.close_quiet(move td)
+        let dir = vc_seed(td.path(), "rename")?
+        let store = ProjectStore.open(dir)?
+        let red = vc_color(240, 30, 30)
+        let blue = vc_color(30, 110, 250)
+        let ext: Map<str, str> = Map.new()
+        ext.insert("org.example.palette", "{\"rev\":1}")
+        let states: Vec<str> = []
+        let _ = store.commit(vc_tx([vc_define("color.unnamed", red)])?, VC_AT)?
+        for command in [
+            vc_define_ext("color.primary", red, ext),
+            vc_rename("color.primary", blue, "New brand"),
+            vc_rename("color.primary", blue, "Newer brand"),
+            vc_set("color.primary", red),
+            vc_rename("color.unnamed", red, "Named at last"),
+        ] {
+            let _ = store.commit(vc_tx([command.clone()])?, VC_AT)?
+            states.push(store.project().to_json_pretty()?)
+        }
+        assert vc_name(store.project(), "color.primary") == .Some("Newer brand")
+        assert vc_name(store.project(), "color.unnamed") == .Some("Named at last")
+        assert vc_has_ext(store.project(), "color.primary", ext)
+
+        let reopened = ProjectStore.open(dir)?
+        for at in [3u64, 2, 1, 0] {
+            let _ = reopened.undo()?
+            assert reopened.project().to_json_pretty()? == states[at]
+        }
+        assert vc_name(reopened.project(), "color.primary") == .Some("Primary")
+        assert vc_name(reopened.project(), "color.unnamed") is .None
+        for at in [1u64, 2, 3, 4] {
+            let _ = reopened.redo()?
+            assert reopened.project().to_json_pretty()? == states[at]
+        }
+    }
+}
+
+test "SetVariable records a name only when it changes, and refuses a blank one" {
+    let bus = CommandBus.new(vc_project()?)?
+    let red = vc_color(240, 30, 30)
+    let _ = bus.commit(vc_tx([vc_define_ext("color.primary", red, Map.new())])?, VC_AT)?
+    let none: Option<str> = .None
+    for (command, before, after) in [
+        (vc_set("color.primary", red), none.clone(), none.clone()),
+        (vc_rename("color.primary", red, "Primary"), none.clone(), none.clone()),
+        (vc_rename("color.primary", red, "Accent"), .Some("Primary"), .Some("Accent")),
+    ] {
+        let diff = bus.commit(vc_tx([command.clone()])?, VC_AT)?
+        match diff.ops[0] {
+            .VariableUpdated { old_name, new_name, .. } => {
+                assert old_name == before
+                assert new_name == after
+            },
+            _ => assert false,
+        }
+    }
+    let project = bus.project()
+    for name in ["", " ", "a\u{0}b"] {
+        let refused = try apply_variables_command(mut project, vc_rename("color.primary", red, name))
+        assert refused is .Err(.Doc(.InvalidField { field: "variable.name", .. }))
+    }
+    assert vc_name(project, "color.primary") == .Some("Accent")
+}
+
+test "a VariableUpdated without names keeps the name, and one with a stale name is refused" {
+    let red = vc_color(240, 30, 30)
+    let blue = vc_color(30, 110, 250)
+    let bus = CommandBus.new(vc_project()?)?
+    let _ = bus.commit(vc_tx([vc_define_ext("color.primary", red, Map.new())])?, VC_AT)?
+    let project = bus.project()
+    let copy_docs: Map<str, str> = Map.new()
+    let old_op = zonda.proto.DiffOp.VariableUpdated { variable_id: vc_id("color.primary"), old_value: red.clone(), new_value: blue.clone() }
+    replay_variables_op(mut project, mut copy_docs, old_op)?
+    assert vc_name(project, "color.primary") == .Some("Primary")
+
+    let stale = zonda.proto.DiffOp.VariableUpdated {
+        variable_id: vc_id("color.primary"),
+        old_value: blue.clone(),
+        new_value: red.clone(),
+        old_name: .Some("Other"),
+        new_name: .Some("Accent"),
+    }
+    assert (try replay_variables_op(mut project, mut copy_docs, stale)) is .Err(.CorruptHistory { .. })
+    assert vc_name(project, "color.primary") == .Some("Primary")
+}
+
 test "an undefined Variable or a type mismatch rolls back the whole transaction" {
     let bus = CommandBus.new(vc_project()?)?
     let _ = bus.commit(vc_tx([vc_define("color.base", vc_color(200, 50, 50)), vc_define("copy.base", .String("Hello"))])?, VC_AT)?

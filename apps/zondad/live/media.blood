@@ -1,0 +1,256 @@
+/// The media and fonts of the open projects. A file that holds something else than its record in the project
+/// says gets the record brought up to date, by an edit worker and without a step to undo. So everything that
+/// goes by the record (thumbnails, sizes, fonts, exports) goes by the file. The files are only read.
+namespace zondad
+
+/// The file of one record.
+struct LiveFile {
+    media: zonda.doc.SmartMedia,
+    path: str,
+    /// Its state on disk when it was looked at last, and since when it has been in that state. Of a symlink it
+    /// is the state of the symlink.
+    stamp: Option<std.sys.Stat>,
+    since: u64,
+    judged: Option<Judged>,
+    missing: Option<zonda.doc.MissingMediaReason>,
+}
+
+/// The last time that a file and its record were compared: the state of the file, the checksum that the record
+/// had, and the one that it was to get.
+struct Judged { stamp: Option<std.sys.Stat>, had: str, gets: str }
+
+struct LiveProject { dir: str, files: Vec<LiveFile> = [], told_deaf: bool = false }
+
+/// What changed in the files of a project, for the edit worker that has its turn.
+struct FilesFound {
+    /// Records of files with other content, as they should be.
+    records: Vec<zonda.doc.SmartMedia> = [],
+    /// The media whose files went away or came back.
+    moved: Vec<str> = [],
+}
+
+@derive(std.Json)
+struct MediaFilesChanged { r#type: str, project_dir: str, media_ids: Vec<str> }
+
+/// Listens until `orders` is closed.
+fn follow_media(orders: std.sync.Channel<LiveOrder>, done: std.sync.Channel<Done>, waker: std.sys.Waker)
+    needs { std.os.Libc, std.sys.Clock, std.sys.Fs, media_import.MediaImportFfi } {
+    let ears = Ears { flat: true }
+    defer { Ears.close(move ears) }
+    let projects: Vec<LiveProject> = []
+    let look_at: u64 = 0
+    loop {
+        let .Some(given) = take_orders(orders, projects.is_empty()) else { return }
+        let now = std.sys.Clock.now() / 1_000_000
+        for order in given {
+            look_at = 0
+            match order {
+                .Follow { projects: open } => {
+                    let kept: Vec<LiveProject> = []
+                    for p in projects { if open.contains(p.dir) { kept.push(p.clone()) } }
+                    for dir in open { if dir != "" && !kept.any(|p| p.dir == dir) { kept.push(LiveProject.of(dir, now)) } }
+                    projects = move kept
+                }
+                .Look { project } => for p in mut projects { if p.dir == project { p.reread(now) } }
+            }
+        }
+        let all = false
+        if now >= look_at {
+            look_at = now + LOOK_MS
+            all = ears.aim(media_folders(projects), now)
+            // Without ears the eyes have to do.
+            all = all || ears.deaf
+        }
+        if projects.is_empty() { continue }
+        let resting = projects.any(|p| p.files.any(|f| f.is_open()))
+        let heard = ears.hear(if resting { HEAR_SOON_MS } else { HEAR_MS })
+        for p in mut projects {
+            if ears.deaf && !p.told_deaf { let _ = done.send(Done.Told { project: p.dir.clone(), event: limit_event(p.dir) }); waker.wake() }
+            p.told_deaf = ears.deaf
+            let found = p.look(heard, all)
+            if found.records.is_empty() && found.moved.is_empty() { continue }
+            let _ = done.send(Done.Files { project: p.dir.clone(), found: move found })
+            waker.wake()
+        }
+    }
+}
+
+/// The orders that are waiting, or the next ones when there is nothing to do until then. `.None` when no more come.
+fn take_orders(orders: std.sync.Channel<LiveOrder>, idle: bool) -> Option<Vec<LiveOrder>> {
+    let given: Vec<LiveOrder> = []
+    if idle { given.push(orders.recv() ?? return .None) }
+    loop {
+        let got = orders.try_recv()
+        if got is .Err(why) { return if why == .Closed { .None } else { .Some(move given) } }
+        if move got is .Ok(order) { given.push(move order) }
+    }
+}
+
+/// The folders that the files lie in, except those that a symlink leads to: in the project's `assets` none
+/// may be on the way, and elsewhere the folder itself may not be one.
+fn media_folders(projects: Vec<LiveProject>) -> Vec<str> needs { std.sys.Fs } {
+    let folders: Vec<str> = []
+    for p in projects {
+        for f in p.files {
+            let folder = std.path.parent(f.path) ?? continue
+            if folders.contains(folder) { continue }
+            let there = if f.media.storage is .PathReference { Root.at(folder) is .Some(_) } else { is_plain_path(p.dir, f.media.asset_path) }
+            if there { folders.push(move folder) }
+        }
+    }
+    folders.sort()
+    folders
+}
+
+/// Whether each folder on the way from `dir` to `asset_path` is a real one.
+fn is_plain_path(dir: str, asset_path: str) -> bool needs { std.sys.Fs } {
+    if (try zonda.doc.validate_relative_asset_path(asset_path)) is .Err(_) { return false }
+    let parts = asset_path.split("/")
+    let at = dir.clone()
+    for i in 0..parts.len() - 1 {
+        at = std.path.join(at, parts[i])
+        if Root.at(at) is .None { return false }
+    }
+    true
+}
+
+fn lies_in(path: str, folder: str) -> bool { path == folder || path.starts_with("${folder}/") }
+
+/// What the files are like now is taken for what the project knows: only what changes from here on is news.
+fn LiveProject.of(dir: str, now: u64) -> LiveProject needs { std.sys.Fs } {
+    let p = LiveProject { dir: dir.clone() }
+    p.reread(now)
+    for f in mut p.files { f.judged = .Some(Judged { stamp: f.stamp, had: f.media.sha256.clone(), gets: f.media.sha256.clone() }) }
+    p
+}
+
+/// Takes the records as the project has them now.
+fn LiveProject.reread(mut p: LiveProject, now: u64) needs { std.sys.Fs } {
+    let read = try zonda.doc.load_project_dir(p.dir)
+    let .Ok(project) = move read else { return }
+    let files: Vec<LiveFile> = []
+    for id in zonda.doc.sorted_keys(project.media) {
+        let .Some(media) = project.media.get_cloned(id) else { continue }
+        let path = if media.storage is .PathReference { media.asset_path.clone() } else { std.path.join(p.dir, media.asset_path) }
+        if p.files.find_index(|f| f.media.id == id && f.path == path) is .Some(i) {
+            let known = p.files[i].clone()
+            // The record got it. One from before that, which an undo brings back, is news again.
+            if known.judged is .Some(j) && j.gets == media.sha256 { known.judged = .Some(Judged { stamp: j.stamp, had: j.gets.clone(), gets: j.gets.clone() }) }
+            known.media = move media
+            files.push(move known)
+            continue
+        }
+        let stamp = (try std.sys.Fs.stat(path)).ok()
+        let missing = why_missing(p.dir, media)
+        // Whoever added it has just read it.
+        let same = match stamp { .Some(s) => s.len == media.size_bytes, .None => true }
+        let judged: Option<Judged> = if same { .Some(Judged { stamp, had: media.sha256.clone(), gets: media.sha256.clone() }) } else { .None }
+        files.push(LiveFile { media, path, stamp, since: now, judged, missing })
+    }
+    p.files = move files
+}
+
+fn why_missing(dir: str, media: zonda.doc.SmartMedia) -> Option<zonda.doc.MissingMediaReason> needs { std.sys.Fs } {
+    match zonda.doc.inspect_single_smart_media(dir, media) { .Some(m) => .Some(m.reason), .None => .None }
+}
+
+/// Whether it changed, or its record did, and the two were not compared since.
+fn LiveFile.is_open(f: LiveFile) -> bool {
+    let .Some(j) = f.judged else { return true }
+    j.stamp != f.stamp || (f.media.sha256 != j.had && f.media.sha256 != j.gets)
+}
+
+/// Looks at the files that were heard of, or at `all`, and reads those that changed and have come to rest.
+fn LiveProject.look(mut p: LiveProject, heard: Noises, all: bool) -> FilesFound needs { std.sys.Clock, std.sys.Fs, media_import.MediaImportFfi } {
+    let found = FilesFound {}
+    for f in mut p.files {
+        if !(all || heard.unsure || f.is_open() || heard.paths.any(|path| base_name(path) == base_name(f.path))) { continue }
+        let now = std.sys.Clock.now() / 1_000_000
+        f.restat(now)
+        if !f.is_open() || now - f.since < REST_MS { continue }
+        f.judge(p.dir, mut found)
+    }
+    found
+}
+
+fn base_name(path: str) -> str {
+    let from = path.len()
+    while from > 0 && path.byte(from - 1) != '/' { from -= 1 }
+    "${path[from..path.len()]}"
+}
+
+fn LiveFile.restat(mut f: LiveFile, now: u64) needs { std.sys.Fs } {
+    let stamp = (try std.sys.Fs.stat(f.path)).ok()
+    if stamp == f.stamp { return }
+    f.stamp = stamp
+    f.since = now
+}
+
+/// Compares the file with its record. One that is changed again in the meantime has to come to rest first,
+/// and one that can't be used, such as a picture that was cut off, waits for its next change.
+fn LiveFile.judge(mut f: LiveFile, dir: str, mut found: FilesFound) needs { std.sys.Clock, std.sys.Fs, media_import.MediaImportFfi } {
+    let missing = why_missing(dir, f.media)
+    let fresh: Option<zonda.doc.SmartMedia> = if missing is .None { (try media_import.read_media_again(dir, f.media)).ok() } else { .None }
+    let read = f.stamp
+    f.restat(std.sys.Clock.now() / 1_000_000)
+    if f.stamp != read { return }
+    if missing != f.missing {
+        f.missing = missing
+        found.moved.push(f.media.id.clone())
+    }
+    let gets = f.media.sha256.clone()
+    if fresh is .Some(media) && media != f.media {
+        gets = media.sha256.clone()
+        found.records.push(media.clone())
+    }
+    f.judged = .Some(Judged { stamp: read, had: f.media.sha256.clone(), gets })
+}
+
+/// Whether a change that says `event` may have changed the media of its project.
+fn touches_media(event: str) -> bool {
+    event.contains("smart_media") || event.contains("document_replaced") || event.contains("\"resync_required\"")
+}
+
+/// Has the project brought in line with its files, in its turn.
+fn Front.files_found(mut f: Front, project: str, move found: FilesFound) {
+    f.edits.turns += 1
+    f.edits.open += 1
+    let request = Request { method: .Post, path: "", query: "", socket_key: "", body: std.bytes.Bytes.new() }
+    f.edits.add(project, EditWork { who: NO_CLIENT, turn: f.edits.turns, request, facts: f.facts(), found: .Some(move found) })
+}
+
+/// Brings the records in line with their files. Everybody hears of it at once, with the project's new
+/// revision when there is one.
+fn Desk.take_files(mut d: Desk, found: FilesFound) -> Option<Change> needs { std.sys.Clock, std.sys.Fs } fails { EditError } {
+    d.open(d.project)?
+    let .Some(s) = std.mem.take(mut d.session) else { fail not_open() }
+    let before = s.seen.clone()
+    let made = try s.store.refresh_media(found.records)
+    let kept = try s.wrote()
+    let revision = s.store.revision()
+    if kept is .Ok(_) && (made is .Ok(_) || s.seen == before) { d.session = .Some(move s) }
+    let diff = match move made { .Ok(diff) => move diff, .Err(e) => fail EditError.Engine(move e) }
+    let event = std.json.encode(MediaFilesChanged { r#type: "media_files_changed", project_dir: d.project.clone(), media_ids: found.moved.clone() })
+    if diff is .Some(d2) {
+        let (_, change) = Change.of(d.project, d2)?
+        if !found.moved.is_empty() { change.broadcast.push(move event) }
+        return .Some(change)
+    }
+    if found.moved.is_empty() { return .None }
+    .Some(Change { project: d.project.clone(), base: revision, revision, event })
+}
+
+/// Tells the two listening tasks which projects are open, and which of them may have other media now.
+fn Front.give_live(mut f: Front, media: std.sync.Channel<LiveOrder>, plugins: std.sync.Channel<LiveOrder>) {
+    let open: Vec<str> = []
+    for feed in f.feeds {
+        let dir = feed.project.clone() ?? ""
+        if feed.open && !open.contains(dir) { open.push(dir) }
+    }
+    if open != f.live_projects {
+        let _ = media.send(.Follow { projects: open.clone() })
+        let _ = plugins.send(.Follow { projects: open.clone() })
+        f.live_projects = move open
+    }
+    for project in move std.mem.take(mut f.live_looks) { let _ = media.send(.Look { project }) }
+}

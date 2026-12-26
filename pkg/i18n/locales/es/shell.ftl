@@ -221,6 +221,7 @@ platform-preset-apply-tooltip = Pasar a { $name } ({ $width } × { $height })
 brand-kit-apply-failed = No se pudo aplicar el kit de marca: { $reason }
 platform-preset-apply-failed = No se pudo cambiar el tamaño: { $reason }
 plugins-fetch-failed = No se pudieron cargar los complementos: { $reason }
+file-watch-limited = El sistema no deja que Zonda vigile más carpetas. Los medios que cambian se siguen actualizando solos. Si cambias complementos o habilidades, recárgalos a mano.
 
 # Panel de instantáneas de viaje en el tiempo y paleta de comandos (U5d)
 cmd-category-history = Versiones

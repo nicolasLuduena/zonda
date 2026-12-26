@@ -11,6 +11,7 @@
 #include <stdatomic.h>
 #include <stdlib.h>
 #include <string.h>
+#include <sys/stat.h>
 
 #include <libswscale/swscale.h>
 
@@ -311,11 +312,18 @@ static void decode_clip(Lane *l, uint64_t job, const char *path, int64_t from, i
     if (!any && !lane_gone(l, job)) source_close(s); // another try opens it anew
 }
 
+// Whether two looks at a path found the same file, with the same content.
+static bool same_file(const struct stat *a, const struct stat *b) {
+    return a->st_dev == b->st_dev && a->st_ino == b->st_ino && a->st_size == b->st_size
+        && a->st_mtim.tv_sec == b->st_mtim.tv_sec && a->st_mtim.tv_nsec == b->st_mtim.tv_nsec;
+}
+
 static void *lane_main(void *arg) {
     Lane *l = arg;
     Converter c = { 0 };
     Source kept = { 0 };        // the last file of a film's lane, open for the next job
     char kept_path[PATH_MAX] = "";
+    struct stat kept_stat = { 0 };
     int64_t kept_last = 0;
     uint64_t job = 0;
     pthread_mutex_lock(&l->mu);
@@ -333,12 +341,16 @@ static void *lane_main(void *arg) {
         l->trashed = 0;
         pthread_mutex_unlock(&l->mu);
         for (int i = 0; i < trashed; i++) drop(&trash[i]);
-        if (kept.fmt && (!film || strcmp(path, kept_path) != 0)) source_close(&kept);
+        // Somebody may have put another file in its place.
+        struct stat now = { 0 };
+        if (path[0] && stat(path, &now) != 0) now = (struct stat){ 0 };
+        if (kept.fmt && (!film || strcmp(path, kept_path) != 0 || !same_file(&now, &kept_stat))) source_close(&kept);
         c.film = film;
         if (path[0]) {
             decode_clip(l, job, path, from, until, &c, &kept, &kept_last);
             if (!film) source_close(&kept);
             memcpy(kept_path, path, sizeof(path));
+            kept_stat = now;
         }
         pthread_mutex_lock(&l->mu);
         if (atomic_load_explicit(&l->job, memory_order_relaxed) == job) l->done = true;

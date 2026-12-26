@@ -414,3 +414,54 @@ test "the worker leaves what is no longer wanted, and ends with work left" {
         assert photos.try_recv() is .Err(_)
     }
 }
+
+test "a photo or video whose file was replaced under the same name is shown as it is now" {
+    provide {
+        Media, ui.WindowHost, ui.LinuxGpu, render.Wgpu, render.Memory, render.WgpuCallbacks, text.HarfBuzz, text.Memory, text.Pens, text.BundledFiles
+        frames.FramesFfi, std.Unsafe, std.sys.FsSys, std.sys.SystemFs, std.sys.SystemEnv, std.sys.SystemStdio, std.sys.Clock.Live
+    } {
+        let td = std.r#test.TempDir.with_prefix("film_replaced")?
+        defer std.r#test.TempDir.close_quiet(move td)
+        let dir = td.path().clone()
+        let p = slides(dir, 1, 64, 500)?
+        add_media(mut p, dir, "quads", "media_quads.mp4", .Video, 64, 48)?
+        add_timed(mut p, "both", 128, 96, 1000, [
+            track("v", .Video, [clip("c", "s0", 0, 500, 0, 1, 1)?, clip("q", "quads", 500, 500, 0, 1, 1)?])
+        ])?
+        p.validate()?
+        let sh = window()
+        let view = FilmView.whole(128, 96)
+        let f = Film.open(p, dir, "both", SLOT, .Off, true)?
+        let before: Vec<render.RgbaImageBuffer> = []
+        for at in [100i64, 700] {
+            f.seek(ms(at))
+            settle_film(mut f, p, view, mut sh, 120)
+            assert f.is_settled() && f.fault() is .None
+            before.push(on_screen(mut f, sh)?)
+        }
+
+        // Another picture and another video take their places, as a program that saves does it.
+        let photo: Vec<u8> = []
+        for _ in 0u64..64 * 64 { photo.push(250u8); photo.push(20u8); photo.push(10u8); photo.push(255u8) }
+        let png = render.encode_png_bytes(render.RgbaImageBuffer.new(64, 64, move photo)?)?
+        let turned = std.sys.Fs.read(fixture("media_rot180.mp4")?)?
+        for (id, file, bytes) in [("s0", "assets/s0.png", png), ("quads", "assets/media_quads.mp4", turned)] {
+            std.sys.Fs.write(std.path.join(dir, file), bytes)?
+            let .Some(old) = p.media.get_view(id) else { assert false; return }
+            p.media.insert(id.clone(), zonda.doc.SmartMedia { sha256: zonda.doc.sha256_bytes(bytes.view_of()), size_bytes: bytes.len(), ..old.to_owned() })
+        }
+        f.edit(p)?
+        let reference = Reference.open(dir, p)?
+        for (i, at) in [(1u64, 700i64), (0, 100), (1, 700)] {
+            f.seek(ms(at))
+            settle_film(mut f, p, view, mut sh, 120)
+            assert f.is_settled() && f.fault() is .None
+            let now = on_screen(mut f, sh)?
+            assert render.compare_rgba_images(now, before[i])?.max_channel_delta > 40
+            assert render.compare_rgba_images(now, reference.at(dir, p, "both", ms(at), view)?)?.max_channel_delta <= 1
+        }
+        reference.close()
+        f.close(mut sh)
+        sh.close()
+    }
+}
