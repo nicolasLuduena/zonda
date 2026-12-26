@@ -120,6 +120,7 @@ static bool never_made(void) {
     WGPULimits limits = WGPU_LIMITS_INIT;
     Win w = open_offscreen();
     CHECK(wgpuDeviceGetLimits(w.device, &limits) == WGPUStatus_Success);
+    blood_linux_close(w.host);
     d.size.width = limits.maxTextureDimension2D + 1;
     return unusable_texture(d);
 }
