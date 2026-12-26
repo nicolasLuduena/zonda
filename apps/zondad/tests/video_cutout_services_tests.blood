@@ -218,3 +218,34 @@ test "of several services that can do it, the one that the list names does it, u
         assert tool_of_kind(.None, installed_media_tools(dir, project, strict), .MatteSegment, "", "none")?.id == "z.matte"
     }
 }
+
+test "one's own tool in the place of a service's may start a program behind a link, the service's may not" {
+    provide { std.sys.Host, std.tasks.PoolTasks, media_import.MediaImportFfi, zonda.https_client.HttpsFfi } {
+        let td = std.test.TempDir.with_prefix("zondad_own_cutout_")?
+        defer std.test.TempDir.close_quiet(move td)
+        let dir = std.path.join(td.path(), "own")
+        connect_all(dir, ["local_cutout"])?
+        let rembg = std.path.join(td.path(), "rembg")
+        let linked = std.path.join(td.path(), "linked")
+        put_text(rembg, FAKE_REMBG)?
+        set_mode(rembg, 0o700u32)?
+        std.sys.Fs.symlink(rembg, linked)?
+        let source = std.path.join(td.path(), "photo.png")
+        put_text(source, "picture")?
+        let tool = cutout_with(linked)[4].tools[0].clone()
+        let settings = PlanSettings { folders: PluginFolders {}, default_config_dir: .Some(dir.clone()), policy: zonda.tools.HttpEndpointPolicy.strict() }
+        for (name, is_own) in [("service", false), ("override", true)] {
+            if is_own { std.sys.Fs.make_dir_all(std.path.join(dir, "plugins"))?; put_text(std.path.join(dir, "plugins/mine.json"), tool.to_json_str())? }
+            let project = job_project(td.path(), name)?
+            let planned = plan_media_call(MEDIA_START_PATH, std.bytes.of_str("{\"project_dir\":\"$project\",\"tool_id\":\"${tool.id}\"}"), settings)
+            let .Start(spec) = move planned else { fail Failure { message: "not planned" } }
+            assert spec.is_own == is_own
+            // The bundled one, with the link in the place of its program.
+            spec.tool = tool.clone()
+            spec.media_path = .Some(source.clone())
+            // A job that fails tells nobody of a result.
+            let t = try_spec(spec, if is_own { "200 OK" } else { "" }, "{\"revision\":3}", || false)?
+            assert (t.outcome is .Succeeded { .. }) == is_own && (t.outcome is .Failed { .. }) != is_own
+        }
+    }
+}
