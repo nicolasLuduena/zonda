@@ -40,7 +40,7 @@ pub fn stop_picture_jobs(jobs: std.sync.Channel<PictureJob>) {
 pub struct LivePage {
     /// The texture is seen in place of the daemon's picture.
     pub on: bool = false
-    /// Frames drawn, for a check.
+    /// How often it was drawn, or tried, for a check.
     pub drawn: u64 = 0
     priv renderer: Option<render.SceneRenderer> = .None
     priv gpu: Option<ui.LentGpu> = .None
@@ -60,6 +60,9 @@ pub struct LivePage {
     priv came: Vec<PictureNews> = []
     /// It was drawn once, so that a move has nothing to make ready.
     priv warm: bool = false
+    /// The page, the state of the project and the GPU with which it couldn't be drawn, as with an effect that no
+    /// canvas draws: not tried again with the same.
+    priv refused: Option<(str, u64, Option<ui.LentGpu>)> = .None
 }
 
 /// The guides in the renderer's own words.
@@ -88,19 +91,29 @@ priv fn page_key(a: ActiveStaticCanvas) -> str { "${a.project_dir}\n${a.composit
 
 priv fn picture_key(media_id: str, asset_path: str) -> str { "$media_id\n$asset_path" }
 
-/// Asks for the pictures of the open page once the daemon's picture of it is there, and takes in those that came.
+/// The picture of a layer, with an effect or without.
+priv fn picture_of(layer: zonda.doc.EvaluatedLayer) -> Option<zonda.doc.EvaluatedImageLayer> {
+    match layer {
+        .Image(img) => .Some(img.clone()),
+        .Filtered(f) => if f.source is .Image(img) { .Some(img.clone()) } else { .None },
+        _ => .None,
+    }
+}
+
+/// Asks for the pictures of the open page once the daemon's picture of it is there or somebody pulls already,
+/// and takes in those that came.
 pub fn State.pump_live(mut s: State, jobs: std.sync.Channel<PictureJob>, news: std.sync.Channel<PictureNews>) {
     s.live.has_reader = true
     while news.try_recv() is .Ok(one) { if one.page == s.live.page { s.live.came.push(move one) } }
     let .Some(active) = s.active_static else { return }
     let page = page_key(active)
     if s.live.page == "" {
-        if !(s.rendered_key is .Some(k) && k.composition_id == active.composition_id && k.page_id == active.page_id && k.project_dir == active.project_dir) { return }
+        if s.manipulation.active_drag is .None && !(s.rendered_key is .Some(k) && k.composition_id == active.composition_id && k.page_id == active.page_id && k.project_dir == active.project_dir) { return }
         s.live.page = page.clone()
     }
     if s.live.page != page { return }
     for layer in active.scene.layers {
-        let .Image(img) = layer else { continue }
+        let .Some(img) = picture_of(layer) else { continue }
         if s.live.asked.insert(picture_key(img.media_id, img.asset_path)) {
             s.live.warm = false
             let _ = jobs.try_send(PictureJob { page: page.clone(), project_dir: active.project_dir.clone(), media_id: img.media_id.clone(), asset_path: img.asset_path.clone() })
@@ -111,7 +124,7 @@ pub fn State.pump_live(mut s: State, jobs: std.sync.Channel<PictureJob>, news: s
 /// Whether all pictures of the page can be drawn at once.
 priv fn LivePage.has_pictures(l: LivePage, scene: zonda.doc.EvaluatedScene) -> bool {
     if !l.has_reader { return true }
-    for layer in scene.layers { if layer is .Image(img) && !l.there.contains(picture_key(img.media_id, img.asset_path)) { return false } }
+    for layer in scene.layers { if picture_of(layer) is .Some(img) && !l.there.contains(picture_key(img.media_id, img.asset_path)) { return false } }
     true
 }
 
@@ -134,19 +147,23 @@ pub fn State.tend_live(mut s: State, desk: zonda_ui.Desk, mut sh: ui.Window) -> 
     let warms = !pulls && s.live.page == page && s.live.has_reader && !s.live.warm && ready && s.live.came.is_empty()
     if !pulls && !warms { s.live.on = false; return was }
     if pulls && !ready { return false }
+    let with = (page.clone(), m.revision, sh.lend_gpu())
+    if s.live.refused == .Some(with.clone()) { s.live.on = false; return was }
     let guides = s.active_guide_overlay()
     if was && s.live.scene == .Some(active.scene.clone()) && s.live.guides == guides && sh.lend_gpu() == s.live.gpu { return false }
     s.live.page = page
     s.live.warm = true
+    s.live.drawn += 1
     let drew = try s.live.draw(m, active.scene, guides, mut sh)
     if drew is .Err(e) {
         // The daemon's picture and the outline are still there, as good as before.
         std.sys.Stdio.eprintln("canvas: ${active.page_id}: ${e.message()}")
+        sh.clear_external(LIVE_SLOT)
         s.live.leave_gpu()
+        s.live.refused = .Some(with)
         s.live.on = false
         return was
     }
-    s.live.drawn += 1
     s.live.scene = .Some(active.scene.clone())
     s.live.guides = move guides
     s.live.on = pulls
@@ -179,7 +196,8 @@ priv fn LivePage.draw(mut l: LivePage, m: zonda_ui.Mirror, scene: zonda.doc.Eval
     let done = try {
         let _ = renderer.ensure_device(render.DeviceKey { id: gpu.id }, gpu.device)
         l.gpu = lent
-        if l.fonts != .Some(m.revision) { let _ = renderer.load_project_fonts(m.project_dir, m.project); l.fonts = .Some(m.revision) }
+        // At the beginning of each pull too: a font file may have changed on the disk.
+        if !l.on || l.fonts != .Some(m.revision) { let _ = renderer.load_project_fonts(m.project_dir, m.project); l.fonts = .Some(m.revision) }
         // As large as the daemon's picture, so that both look the same when they are shown smaller.
         let (w, h) = (scene.output_width, scene.output_height)
         let fits = l.target is .Some(t) && t.width == w && t.height == h

@@ -316,6 +316,10 @@ canvas-handle-bottom-right-label = Escalar esquina inferior derecha
 canvas-tx-move-layer = Mover capa
 canvas-tx-scale-layer = Escalar capa
 canvas-selection-readout = Capa { $name } · X { $x } · Y { $y } · Escala { $scaleX }% × { $scaleY }%
+canvas-clip-bounds-label = Clip seleccionado
+canvas-clip-readout = { $name } · X { $x } · Y { $y } · Escala { $scaleX }% × { $scaleY }%
+canvas-tx-move-clip = Mover clip en la imagen
+canvas-tx-scale-clip = Cambiar tamaño del clip
 
 # Gestión de entregables en la barra lateral izquierda (U3a)
 deliverables-rename-button = Renombrar

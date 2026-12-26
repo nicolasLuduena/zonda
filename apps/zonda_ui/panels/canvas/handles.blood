@@ -41,7 +41,9 @@ pub fn State.effective_selected_layer_id(s: State, desk: zonda_ui.Desk) -> Optio
 /// zoom/pan, and live render-pass site metrics.
 /// Ported from `ShellState::static_viewport_transform` in `crates/zonda-ui/src/shell.rs`.
 pub fn State.static_viewport_transform(s: State) -> Option<zonda.canvas_math.CanvasViewportTransform> {
-    let .Some(active) = s.active_static else { return .None }
+    let (width, height) = if s.active_static is .Some(active) { (active.scene.canvas_width, active.scene.canvas_height) }
+        else if s.film_size is .Some(size) { size }
+        else { return .None }
     let .Some(slot_rect) = s.viewport_rect else { return .None }
     let (pass_origin, scale) = match s.viewport_site_metrics {
         .Some(m) => (m.pass_origin, m.scale),
@@ -49,8 +51,8 @@ pub fn State.static_viewport_transform(s: State) -> Option<zonda.canvas_math.Can
     }
     zonda.canvas_math.CanvasViewportTransform.new(
         slot_rect,
-        active.scene.canvas_width,
-        active.scene.canvas_height,
+        width,
+        height,
         s.zoom,
         [s.pan_x, s.pan_y],
         pass_origin,
@@ -64,14 +66,9 @@ pub fn State.effective_selected_layer_transform(s: State, layer_id: str) -> Opti
     if s.manipulation.preview_transform_for(layer_id) is .Some(t) {
         return .Some(t)
     }
-    let .Some(active) = s.active_static else { return .None }
-    if s.pending_layer_preview is .Some(pending)
-        && pending.composition_id == active.composition_id
-        && pending.page_id == active.page_id
-        && pending.layer_id == layer_id {
-        return .Some(pending.transform)
-    }
-    .None
+    let .Some(pending) = s.pending_layer_preview else { return .None }
+    let is_here = if s.active_static is .Some(active) { pending.composition_id == active.composition_id && pending.page_id == active.page_id } else { pending.page_id == FILM_PAGE }
+    if is_here && pending.layer_id == layer_id { .Some(pending.transform) } else { .None }
 }
 
 /// Applies an in-flight preview transform to `active_static.scene` without mutating the daemon
@@ -96,6 +93,7 @@ pub fn State.restore_committed_canvas_scene(mut s: State) {
 
 /// Cancels any in-flight canvas drag (e.g. on Escape) and restores the committed scene.
 pub fn State.cancel_active_drag(mut s: State) {
+    s.film_press = FilmPress {}
     if s.manipulation.is_dragging() {
         let _ = s.manipulation.cancel_drag()
         s.restore_committed_canvas_scene()
@@ -108,7 +106,7 @@ priv fn sync_manipulation_selection_from_desk(
     page: zonda.doc.Page,
 ) {
     if s.manipulation.is_dragging() { return }
-    let desk_sel = desk.layout.selection.selected_layer_id.clone()
+    let desk_sel = s.picked_on_page(desk)
     if desk_sel != s.manipulation.selected_layer_id {
         match desk_sel {
             .Some(id) => {
@@ -143,19 +141,14 @@ pub fn State.handle_canvas_viewport_drag(
     }
     match ev.kind {
         .Start => {
+            s.film_press = FilmPress {}
             if s.pending_layer_preview is .Some(_) { return }
             let .Some(vp) = s.static_viewport_transform() else { return }
             let local_start = [ev.start_x - ev.rect.x, ev.start_y - ev.rect.y]
             let .Some(canvas_pt) = vp.slot_local_to_canvas(local_start) else { return }
 
             let .Some(m) = desk.mirror else { return }
-            let .Some(active) = s.active_static else { return }
-            let .Some(page) = resolve_active_static_page(
-                desk.mirror,
-                s.active_static,
-                desk.layout.selection.selected_deliverable_id,
-            ) else { return }
-            let comp_id = active.composition_id.clone()
+            let .Some((comp_id, page)) = s.open_page(desk) else { return }
 
             sync_manipulation_selection_from_desk(mut s, desk, page)
 
@@ -221,12 +214,25 @@ pub fn State.handle_canvas_viewport_drag(
                     )
                 }
             }
-            out.ask(.SelectLayer(s.manipulation.selected_layer_id.clone()))
+            if s.active_static is .Some(_) { out.ask(.SelectLayer(s.manipulation.selected_layer_id.clone())); return }
+            // Whoever presses something else picks it. All other presses on a film play it, unless they pull.
+            let hit = s.manipulation.selected_layer_id.clone()
+            s.film_press.plays = hit is .None || hit == s.picked_on_page(desk)
+            if !s.film_press.plays && hit is .Some(key) && clip_of_key(key) is .Some((track_id, clip_id)) { out.ask(.SelectTimelineClip { track_id, clip_id }) }
         }
         .Move => {
+            if s.active_static is .None && !s.film_press.pulled {
+                if std.f32.hypot(ev.dx, ev.dy) < PULL_FROM { return }
+                s.film_press.pulled = true
+            }
             s.apply_canvas_drag_delta([ev.dx, ev.dy])
         }
         .End => {
+            if s.active_static is .None && !s.film_press.pulled && std.f32.hypot(ev.dx, ev.dy) < PULL_FROM {
+                let _ = s.manipulation.cancel_drag()
+                s.wants_play = s.film_press.plays
+                return
+            }
             s.finish_canvas_drag([ev.dx, ev.dy], false, desk, mut out)
         }
         .Cancel => {
@@ -278,17 +284,11 @@ pub fn State.handle_canvas_scale_handle_drag_phase(
         .Start => {
             if s.pending_layer_preview is .Some(_) { return }
             let .Some(m) = desk.mirror else { return }
-            let .Some(active) = s.active_static else { return }
-            let .Some(page) = resolve_active_static_page(
-                desk.mirror,
-                s.active_static,
-                desk.layout.selection.selected_deliverable_id,
-            ) else { return }
+            let .Some((comp_id, page)) = s.open_page(desk) else { return }
 
             sync_manipulation_selection_from_desk(mut s, desk, page)
 
             let .Some(sel_id) = s.manipulation.selected_layer_id() else { return }
-            let comp_id = active.composition_id.clone()
             let layer_opt: Option<zonda.doc.Layer> = for l in page.layers {
                 if l.id == sel_id { break .Some(l.clone()) }
             } else {
@@ -358,6 +358,7 @@ pub fn State.finish_canvas_drag(
     }
     s.apply_canvas_drag_delta(delta_logical)
     let .Some(drag) = s.manipulation.active_drag() else { return }
+    if s.active_static is .None { s.finish_film_pull(drag, desk, mut out); return }
     let comp_id = drag.composition_id.clone()
     let page_id = drag.page_id.clone()
     let tx_label_key = match drag.mode {
@@ -398,6 +399,7 @@ pub fn view_selection_overlay(
     overlay: zonda.canvas_math.SelectedLayerOverlay,
     slot_w: f32,
     slot_h: f32,
+    film: bool,
     with_numbers: bool,
 ) {
     let t = desk.theme
@@ -405,7 +407,7 @@ pub fn view_selection_overlay(
     let by = overlay.oriented_rect_slot_local[1]
     let bw = std.num.max(overlay.oriented_rect_slot_local[2], 2.0)
     let bh = std.num.max(overlay.oriented_rect_slot_local[3], 2.0)
-    let bounds_label = desk.say("canvas-selection-bounds-label")
+    let bounds_label = desk.say(if film { "canvas-clip-bounds-label" } else { "canvas-selection-bounds-label" })
 
     // 1. Selection bounding frame (`canvas-selection-bounds`)
     view_positioned_overlay_box(mut v, zonda.canvas_math.SELECTION_BOUNDS_KEY, bx, by, bw, bh) { mut v =>
@@ -457,7 +459,7 @@ pub fn view_selection_overlay(
     readout_args.text("y", "${overlay.transform.y.round().to_i64()}")
     readout_args.text("scaleX", "${(overlay.transform.scale_x * 100.0).round().to_i64()}")
     readout_args.text("scaleY", "${(overlay.transform.scale_y * 100.0).round().to_i64()}")
-    let readout_text = desk.say_with("canvas-selection-readout", readout_args)
+    let readout_text = desk.say_with(if film { "canvas-clip-readout" } else { "canvas-selection-readout" }, readout_args)
     let max_readout_w = std.num.max(slot_w - 28.0, 120.0)
     let font = kit.numbers(11.0)
 
