@@ -117,7 +117,10 @@ static bool not_for_sampling(void) {
 }
 static bool never_made(void) {
     WGPUTextureDescriptor d = texture_desc(WGPUTextureFormat_BGRA8Unorm);
-    d.size.width = 8193;
+    WGPULimits limits = WGPU_LIMITS_INIT;
+    Win w = open_offscreen();
+    CHECK(wgpuDeviceGetLimits(w.device, &limits) == WGPUStatus_Success);
+    d.size.width = limits.maxTextureDimension2D + 1;
     return unusable_texture(d);
 }
 static bool other_windows_texture(void) {
