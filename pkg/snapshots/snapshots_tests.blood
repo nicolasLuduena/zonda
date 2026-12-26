@@ -1374,6 +1374,42 @@ test "a_lock_that_is_never_given_up_ends_in_locked_and_writes_nothing" {
     }
 }
 
+// `bsqlite` counts by the clock, so what is read after the file was opened must not wait in there.
+test "a_read_that_finds_the_lock_taken_after_it_opened_the_file_leaves_the_waiting_to_the_retry" {
+    provide { std.sys.Host } {
+        let limits = ParseLimits.default()
+        let none: Map<str, str> = Map.new()
+        let proj = make_basic_project_json("Late", "2026-12-15T10:00:00Z", "Poster", 1)
+        let tmp = std.r#test.TempDir.with_prefix("zonda-snap-late-read-")?
+        defer close_tmp(move tmp)
+        let dir = make_test_project_dir(tmp, "late-read")?
+        let first = create_snapshot(dir, proj, none, none, 0, "First", .Named, "2026-12-15T10:00:00Z", limits)?
+        let (late, took_ms) = {
+            let .Some(db) = open_readonly_if_exists(dir)? else { assert false; return }
+            defer bsqlite.Database.close(move db)
+            let holder = bsqlite.Database.open_writer("${dir}/.zonda/history.db", "")?
+            defer bsqlite.Database.close(move holder)
+            let _ = holder.exec("BEGIN EXCLUSIVE")?
+            let began = std.perf.now_ns()
+            let late = try read_snapshot_list(mut db)
+            (move late, (std.perf.now_ns() - began) / 1_000_000)
+        }
+        assert late is .Err(.SnapshotDb { code: SQLITE_BUSY, .. })
+        assert took_ms < 1_000
+
+        // Each way to read waits for as long as it was told, and then says so.
+        let opts = SnapshotOptions { limits, max_snapshots: 10, busy_timeout_ms: 300 }
+        let holder = bsqlite.Database.open_writer("${dir}/.zonda/history.db", "")?
+        defer bsqlite.Database.close(move holder)
+        let _ = holder.exec("BEGIN IMMEDIATE")?
+        let began = std.perf.now_ns()
+        assert (try list_snapshots_with_timeout(dir, 300)) is .Err(.SnapshotDb { code: SQLITE_BUSY, .. })
+        assert (try get_snapshot_with_timeout(dir, first.snapshot_id, 300)) is .Err(.SnapshotDb { code: SQLITE_BUSY, .. })
+        assert (try load_snapshot_with_options(dir, first.snapshot_id, opts)) is .Err(.SnapshotDb { code: SQLITE_BUSY, .. })
+        assert (std.perf.now_ns() - began) / 1_000_000 >= 900
+    }
+}
+
 priv fn push_be32(mut out: Vec<u8>, v: u32) {
     out.push(((v >> 24) & 0xFFu32).to_u8())
     out.push(((v >> 16) & 0xFFu32).to_u8())

@@ -423,47 +423,24 @@ priv fn refine_notadb(db_path: str, move e: SnapshotError) -> SnapshotError need
     move e
 }
 
-/// Attempts one read-only open + schema validation pass (without retry).
-priv fn try_open_readonly_once(
-    db_path: str,
-    busy_timeout_ms: i64,
-) -> bsqlite.Database needs { std.sys.Fs } fails { SnapshotError } {
+/// Opens a read-only `bsqlite.Database` if `.zonda/history.db` exists, and validates its schema. Neither
+/// this nor what is read from it waits for the lock: the caller starts again from here, see [[LockWait]].
+fn open_readonly_if_exists(
+    canonical_project_dir: str,
+) -> Option<bsqlite.Database> needs { std.sys.Fs } fails { SnapshotError } {
+    let .Some(db_path) = verified_db_path(canonical_project_dir, true)? else {
+        return .None
+    }
     let db = try {
         bsqlite.Database.open(db_path)?
     } catch {
-        e => fail map_db_error(e)
+        e => fail refine_notadb(db_path, map_db_error(e))
     }
     errdefer bsqlite.Database.close(move db)
-    validate_existing_schema(mut db)?
-    // What the caller reads next is not tried again.
-    if busy_timeout_ms > 0 {
-        bsqlite.Database.set_busy_timeout(mut db, std.time.millis(busy_timeout_ms))
+    try { validate_existing_schema(mut db)? } catch {
+        e => fail refine_notadb(db_path, move e)
     }
-    move db
-}
-
-/// Opens a read-only `bsqlite.Database` if `.zonda/history.db` exists, retrying the entire
-/// open + schema-validation sequence on `SQLITE_BUSY` for up to `busy_timeout_ms`.
-priv fn open_readonly_if_exists(
-    canonical_project_dir: str,
-    busy_timeout_ms: i64,
-) -> Option<bsqlite.Database> needs { std.sys.Fs, std.sys.Clock } fails { SnapshotError } {
-    let wait = LockWait { left_ms: busy_timeout_ms }
-    loop {
-        let .Some(db_path) = verified_db_path(canonical_project_dir, true)? else {
-            return .None
-        }
-        let res = try try_open_readonly_once(db_path, busy_timeout_ms)
-        match move res {
-            .Ok(db) => return .Some(move db),
-            .Err(e) => {
-                if is_busy_error(e) && wait.again() {
-                    continue
-                }
-                fail refine_notadb(db_path, move e)
-            },
-        }
-    }
+    .Some(move db)
 }
 
 /// Attempts one `open_or_init` pass (open writer, set pragmas, `BEGIN IMMEDIATE`, create/upgrade
@@ -1067,10 +1044,25 @@ pub fn list_snapshots_with_timeout(
     canonical_project_dir: str,
     busy_timeout_ms: i64,
 ) -> Vec<SnapshotMetadata> needs { std.sys.Fs, std.sys.Clock } fails { SnapshotError } {
-    let maybe_db = open_readonly_if_exists(canonical_project_dir, busy_timeout_ms)?
+    let wait = LockWait { left_ms: busy_timeout_ms }
+    loop {
+        match (try list_snapshots_once(canonical_project_dir)) {
+            .Ok(found) => return found,
+            .Err(e) => if !is_busy_error(e) || !wait.again() { fail e },
+        }
+    }
+}
+
+priv fn list_snapshots_once(
+    canonical_project_dir: str,
+) -> Vec<SnapshotMetadata> needs { std.sys.Fs } fails { SnapshotError } {
+    let maybe_db = open_readonly_if_exists(canonical_project_dir)?
     let .Some(db) = move maybe_db else { return [] }
     defer bsqlite.Database.close(move db)
+    read_snapshot_list(mut db)?
+}
 
+fn read_snapshot_list(mut db: bsqlite.Database) -> Vec<SnapshotMetadata> needs { std.sys.Fs } fails { SnapshotError } {
     let total_count = scalar_i64(mut db, "SELECT COUNT(*) FROM snapshots")?
     if total_count < 0 || total_count.to_u64() > MAX_SNAPSHOTS {
         fail SnapshotError.CorruptSnapshot {
@@ -1118,7 +1110,20 @@ pub fn get_snapshot_with_timeout(
 ) -> SnapshotMetadata needs { std.sys.Fs, std.sys.Clock } fails { SnapshotError } {
     validate_identifier(snapshot_id, "snapshot_id")?
 
-    let maybe_db = open_readonly_if_exists(canonical_project_dir, busy_timeout_ms)?
+    let wait = LockWait { left_ms: busy_timeout_ms }
+    loop {
+        match (try get_snapshot_once(canonical_project_dir, snapshot_id)) {
+            .Ok(found) => return found,
+            .Err(e) => if !is_busy_error(e) || !wait.again() { fail e },
+        }
+    }
+}
+
+priv fn get_snapshot_once(
+    canonical_project_dir: str,
+    snapshot_id: str,
+) -> SnapshotMetadata needs { std.sys.Fs } fails { SnapshotError } {
+    let maybe_db = open_readonly_if_exists(canonical_project_dir)?
     let .Some(db) = move maybe_db else {
         fail SnapshotError.SnapshotNotFound { snapshot_id: snapshot_id.clone() }
     }
@@ -1597,7 +1602,21 @@ pub fn load_snapshot_with_options(
 ) -> LoadedSnapshot needs { std.sys.Fs, std.sys.Clock } fails { SnapshotError } {
     validate_identifier(snapshot_id, "snapshot_id")?
 
-    let maybe_db = open_readonly_if_exists(canonical_project_dir, options.busy_timeout_ms)?
+    let wait = LockWait { left_ms: options.busy_timeout_ms }
+    loop {
+        match (try load_snapshot_once(canonical_project_dir, snapshot_id, options)) {
+            .Ok(loaded) => return loaded,
+            .Err(e) => if !is_busy_error(e) || !wait.again() { fail e },
+        }
+    }
+}
+
+priv fn load_snapshot_once(
+    canonical_project_dir: str,
+    snapshot_id: str,
+    options: SnapshotOptions,
+) -> LoadedSnapshot needs { std.sys.Fs } fails { SnapshotError } {
+    let maybe_db = open_readonly_if_exists(canonical_project_dir)?
     let .Some(db) = move maybe_db else {
         fail SnapshotError.SnapshotNotFound { snapshot_id: snapshot_id.clone() }
     }
