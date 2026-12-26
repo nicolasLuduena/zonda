@@ -8,7 +8,7 @@
 #   share/zonda-ui/install-linux.sh       (uninstalls an installed bundle)
 #   share/applications/com.zonda.studio.desktop
 #   share/icons/hicolor/<size>x<size>/apps/zonda-ui.png
-#   share/doc/zonda-ui/LICENSE-FFMPEG.txt (with --ffmpeg-license)
+#   share/doc/zonda-ui/                   (notices, licences of the fonts, LICENSE-FFMPEG.txt with --ffmpeg-license)
 set -euo pipefail
 
 SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
@@ -99,13 +99,14 @@ done
 patchelf --remove-rpath "${STAGE_DIR}"/lib/*
 patchelf --force-rpath --set-rpath '$ORIGIN/../lib' "${STAGE_DIR}"/bin/*
 
-# 3. The desktop entry, icons, installer and FFmpeg license.
+# 3. The desktop entry, icons, installer and licences.
 install -m 0644 "${SCRIPT_DIR}/com.zonda.studio.desktop" "${STAGE_DIR}/share/applications/com.zonda.studio.desktop"
 install -m 0755 "${SCRIPT_DIR}/install.sh" "${STAGE_DIR}/share/zonda-ui/install-linux.sh"
 for sz in 16 22 24 32 48 64 128 256 512; do
   icon="icons/hicolor/${sz}x${sz}/apps/zonda-ui.png"
   install -D -m 0644 "${REPO_ROOT}/packaging/${icon}" "${STAGE_DIR}/share/${icon}"
 done
+install -m 0644 "${REPO_ROOT}/THIRD-PARTY-NOTICES.md" "${REPO_ROOT}"/apps/text/fonts/LICENSE-*.txt "${STAGE_DIR}/share/doc/zonda-ui/"
 if [[ -n "${FFMPEG_LICENSE}" ]]; then
   install -m 0644 "${FFMPEG_LICENSE}" "${STAGE_DIR}/share/doc/zonda-ui/LICENSE-FFMPEG.txt"
 fi
