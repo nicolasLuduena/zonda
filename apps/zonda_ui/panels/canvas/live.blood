@@ -2,9 +2,40 @@
 /// takes far longer than a refresh, so from the first move on the window draws the page itself, with the
 /// renderer that the daemon has too. It goes on after the layer is let go, until the daemon's picture of the
 /// changed page is there: then the two are the same, and nothing blinks.
+///
+/// A photo takes a good part of a second to read, so another thread reads those of a page as soon as it is
+/// open, and the page is drawn once before anybody pulls at it.
 namespace zonda_ui.panels.canvas
 
 const LIVE_SLOT: ui.ExternalSlot = ui.ExternalSlot { raw: 4 }
+
+/// A picture on the page, to be read.
+pub struct PictureJob { page: str, project_dir: str, media_id: str, asset_path: str }
+
+/// Nothing where it can't be read.
+pub struct PictureNews { page: str, media_id: str, asset_path: str, picture: Option<render.ReadImage> }
+
+/// Reads pictures until `jobs` is closed.
+pub fn read_pictures(jobs: std.sync.Channel<PictureJob>, news: std.sync.Channel<PictureNews>) needs { std.sys.Fs } {
+    let waiting: Vec<PictureJob> = []
+    loop {
+        if waiting.is_empty() { waiting.push(try { jobs.recv()? } catch { std.sync.ChannelClosed { .. } => return }) }
+        while jobs.try_recv() is .Ok(next) {
+            // Of a page that was left, nothing is read any more.
+            if waiting.len() > 0 && waiting[waiting.len() - 1].page != next.page { waiting.clear() }
+            waiting.push(move next)
+        }
+        if jobs.is_closed() { return }
+        let .Ok(job) = try waiting.remove(0) else { continue }
+        let picture: Option<render.ReadImage> = try { Option.Some(render.read_project_image(job.project_dir, job.media_id, job.asset_path)?) } catch { _ => .None }
+        if news.try_send(PictureNews { page: job.page, media_id: job.media_id, asset_path: job.asset_path, picture: move picture }) is .Err(_) { return }
+    }
+}
+
+pub fn stop_picture_jobs(jobs: std.sync.Channel<PictureJob>) {
+    while jobs.try_recv() is .Ok(_) {}
+    std.sync.Channel.close(jobs)
+}
 
 pub struct LivePage {
     /// The texture is seen in place of the daemon's picture.
@@ -20,6 +51,15 @@ pub struct LivePage {
     /// What the texture shows.
     priv scene: Option<zonda.doc.EvaluatedScene> = .None
     priv guides: Option<GuideOverlayConfig> = .None
+    /// Another thread reads the pictures: without one, a draw reads what it lacks itself.
+    priv has_reader: bool = false
+    /// Those of the page that were asked for, those that are in the renderer or can't be read, and those that
+    /// came and are not in it yet.
+    priv asked: Set<str> = Set.new()
+    priv there: Set<str> = Set.new()
+    priv came: Vec<PictureNews> = []
+    /// It was drawn once, so that a move has nothing to make ready.
+    priv warm: bool = false
 }
 
 /// The guides in the renderer's own words.
@@ -44,18 +84,60 @@ priv fn State.pulls(s: State, desk: zonda_ui.Desk, page: str) -> bool {
     s.live.on && s.live.page == page && (s.dirty_upload || s.rendered_key != desired_render_key(s, desk))
 }
 
+priv fn page_key(a: ActiveStaticCanvas) -> str { "${a.project_dir}\n${a.composition_id}\n${a.page_id}" }
+
+priv fn picture_key(media_id: str, asset_path: str) -> str { "$media_id\n$asset_path" }
+
+/// Asks for the pictures of the open page once the daemon's picture of it is there, and takes in those that came.
+pub fn State.pump_live(mut s: State, jobs: std.sync.Channel<PictureJob>, news: std.sync.Channel<PictureNews>) {
+    s.live.has_reader = true
+    while news.try_recv() is .Ok(one) { if one.page == s.live.page { s.live.came.push(move one) } }
+    let .Some(active) = s.active_static else { return }
+    let page = page_key(active)
+    if s.live.page == "" {
+        if !(s.rendered_key is .Some(k) && k.composition_id == active.composition_id && k.page_id == active.page_id && k.project_dir == active.project_dir) { return }
+        s.live.page = page.clone()
+    }
+    if s.live.page != page { return }
+    for layer in active.scene.layers {
+        let .Image(img) = layer else { continue }
+        if s.live.asked.insert(picture_key(img.media_id, img.asset_path)) {
+            s.live.warm = false
+            let _ = jobs.try_send(PictureJob { page: page.clone(), project_dir: active.project_dir.clone(), media_id: img.media_id.clone(), asset_path: img.asset_path.clone() })
+        }
+    }
+}
+
+/// Whether all pictures of the page can be drawn at once.
+priv fn LivePage.has_pictures(l: LivePage, scene: zonda.doc.EvaluatedScene) -> bool {
+    if !l.has_reader { return true }
+    for layer in scene.layers { if layer is .Image(img) && !l.there.contains(picture_key(img.media_id, img.asset_path)) { return false } }
+    true
+}
+
 /// Draws the page for this refresh where that is needed. Says whether something looks different now.
 pub fn State.tend_live(mut s: State, desk: zonda_ui.Desk, mut sh: ui.Window) -> bool
     needs { ui.WindowHost, ui.LinuxGpu, render.Wgpu, render.Memory, render.WgpuCallbacks, text.TextFfi, std.Unsafe, std.sys.Fs, std.sys.Stdio } {
     let was = s.live.on
-    let (.Some(active), .Some(m)) = (s.active_static, desk.mirror) else { s.close_live(mut sh); return was }
-    let page = "${active.project_dir}\n${active.composition_id}\n${active.page_id}"
+    let .Some(active) = s.active_static else { s.close_live(mut sh); return was }
+    let .Some(m) = desk.mirror else { s.close_live(mut sh); return was }
+    let page = page_key(active)
     // The pictures of another page only take room.
-    if s.live.page != "" && s.live.page != page { s.close_live(mut sh) }
-    if !s.pulls(desk, page) { s.live.on = false; return was }
+    if s.live.page != "" && s.live.page != page { s.close_live(mut sh); return was }
+    let pulls = s.pulls(desk, page)
+    // One at a time while nobody waits for them.
+    while !s.live.came.is_empty() {
+        s.live.take_picture(sh)
+        if !pulls { break }
+    }
+    let ready = s.live.has_pictures(active.scene)
+    let warms = !pulls && s.live.page == page && s.live.has_reader && !s.live.warm && ready && s.live.came.is_empty()
+    if !pulls && !warms { s.live.on = false; return was }
+    if pulls && !ready { return false }
     let guides = s.active_guide_overlay()
-    if was && s.live.scene == .Some(active.scene) && s.live.guides == guides && sh.lend_gpu() == s.live.gpu { return false }
+    if was && s.live.scene == .Some(active.scene.clone()) && s.live.guides == guides && sh.lend_gpu() == s.live.gpu { return false }
     s.live.page = page
+    s.live.warm = true
     let drew = try s.live.draw(m, active.scene, guides, mut sh)
     if drew is .Err(e) {
         // The daemon's picture and the outline are still there, as good as before.
@@ -64,11 +146,27 @@ pub fn State.tend_live(mut s: State, desk: zonda_ui.Desk, mut sh: ui.Window) -> 
         s.live.on = false
         return was
     }
-    s.live.on = true
     s.live.drawn += 1
     s.live.scene = .Some(active.scene.clone())
     s.live.guides = move guides
-    true
+    s.live.on = pulls
+    pulls || was
+}
+
+/// Puts a picture that came into the renderer.
+priv fn LivePage.take_picture(mut l: LivePage, sh: ui.Window) needs { ui.LinuxGpu, render.Wgpu, render.Memory, render.WgpuCallbacks, std.Unsafe } {
+    let .Ok(one) = try l.came.remove(0) else { return }
+    let PictureNews { page: _, media_id, asset_path, picture } = move one
+    l.there.insert(picture_key(media_id, asset_path))
+    let .Some(read) = move picture else { return }
+    let .Some(gpu) = sh.lend_gpu() else { return }
+    if l.gpu != .Some(gpu) { l.leave_gpu() }
+    let renderer = std.mem.replace(mut l.renderer, .None) ?? render.SceneRenderer.new()
+    let _ = renderer.ensure_device(render.DeviceKey { id: gpu.id }, gpu.device)
+    l.gpu = .Some(gpu)
+    // One that isn't taken is read by the draw itself.
+    let _ = try renderer.take_image(gpu.queue, move read)
+    l.renderer = .Some(move renderer)
 }
 
 priv fn LivePage.draw(mut l: LivePage, m: zonda_ui.Mirror, scene: zonda.doc.EvaluatedScene, guides: Option<GuideOverlayConfig>, mut sh: ui.Window)
@@ -108,7 +206,7 @@ priv fn LivePage.leave_gpu(mut l: LivePage) needs { render.Wgpu, render.Memory }
 
 /// Gives back what it has on the GPU.
 pub fn State.close_live(mut s: State, mut sh: ui.Window) needs { ui.WindowHost, render.Wgpu, render.Memory, text.TextFfi } {
-    let live = std.mem.replace(mut s.live, LivePage { drawn: s.live.drawn })
+    let live = std.mem.replace(mut s.live, LivePage { drawn: s.live.drawn, has_reader: s.live.has_reader })
     if live.page == "" { return }
     sh.clear_external(LIVE_SLOT)
     live.leave_gpu()
