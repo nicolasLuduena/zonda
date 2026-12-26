@@ -1,4 +1,4 @@
-/// What programs and agents may ask of a tool that makes pictures or videos, checked in the order
+/// What programs and agents may ask of a tool that makes pictures, videos or sound effects, checked in the order
 /// and the words of `crates/zonda-proto/src/image_gen.rs` and `video_gen.rs`.
 namespace zondad
 
@@ -8,6 +8,10 @@ const MAX_IMAGE_GEN_REFERENCE_ASSETS: u64 = 8
 const MAX_IMAGE_GEN_ASPECT_RATIO_BYTES: u64 = 32
 const MAX_IMAGE_GEN_LAYER_NAME_BYTES: u64 = 256
 const MAX_IMAGE_GEN_TOOL_ID_BYTES: u64 = 128
+const MAX_SOUND_EFFECT_PROMPT_BYTES: u64 = 2 * 1024
+/// How long a sound effect may be, in seconds.
+const MIN_SOUND_EFFECT_SECS: f32 = 0.5f32
+const MAX_SOUND_EFFECT_SECS: f32 = 22.0f32
 
 /// The page a new picture goes on.
 @derive(Eq, Show)
@@ -40,6 +44,12 @@ pub struct VideoGenRequest {
     track_id: Option<str> = .None,
     timeline_start: Option<zonda.time.Ticks> = .None,
 }
+
+/// Without `duration_secs` the service chooses how long the sound is.
+@derive(Eq, Show)
+struct SoundEffectRequest { prompt: str, tool_id: Option<str> = .None, duration_secs: Option<f32> = .None }
+
+fn sound_request_fields() -> Vec<str> { ["tool_id", "prompt", "duration_secs"] }
 
 fn image_request_fields() -> Vec<str> { ["tool_id", "prompt", "negative_prompt", "width", "height", "aspect_ratio", "seed", "reference_asset_ids", "placement"] }
 
@@ -131,6 +141,27 @@ fn read_video_request(fields: Map<str, str>) -> VideoGenRequest fails { zonda.do
         track_id: text_field_if_any(fields, "track_id")?,
         timeline_start: match start { .Some(ticks) => .Some(zonda.time.Ticks.new(ticks)), .None => .None },
     }
+}
+
+/// Reads a request for a sound effect from the JSON values of its fields.
+fn read_sound_request(fields: Map<str, str>) -> SoundEffectRequest fails { zonda.doc.DocError } {
+    only_fields(fields, sound_request_fields())?
+    let secs: Option<f32> = .None
+    if !is_absent(fields, "duration_secs") {
+        let r = zonda.doc.JsonReader.new(fields.get_cloned("duration_secs") ?? "")
+        secs = .Some(r.read_f32()?)
+    }
+    SoundEffectRequest { prompt: text_field(fields, "prompt")?, tool_id: text_field_if_any(fields, "tool_id")?, duration_secs: secs }
+}
+
+/// The request in the `params` of `/start`, where the tool is named beside them.
+fn read_sound_params(params: Map<str, std.json.Value>) -> SoundEffectRequest fails { JobError } {
+    if params.contains("tool_id") { fail invalid_job("the tool is named by `tool_id` beside `params`") }
+    let fields: Map<str, str> = Map.new()
+    for key in params.keys_view() { if params.lookup(key) is .Some(value) { fields.insert(key.clone(), value.encode()) } }
+    let request = try { read_sound_request(fields)? } catch { e => fail invalid_job("invalid sound_effect params: ${json_detail(e)}") }
+    try { request.validate()? } catch { e => fail JobError { status: 400, message: e.message() } }
+    request
 }
 
 /// The body of a typed start: whose project it is, and what is asked.
@@ -256,7 +287,43 @@ pub fn VideoGenRequest.validate(r: VideoGenRequest) fails { zonda.proto.ProtoErr
     if r.timeline_start is .Some(start) && start < zonda.time.ZERO { fail bad_field("video_gen.timeline_start_ticks", "timeline_start_ticks cannot be negative") }
 }
 
+fn SoundEffectRequest.validate(r: SoundEffectRequest) fails { zonda.proto.ProtoError } {
+    if r.tool_id is .Some(id) { checked_identifier(id, "sound_effect.tool_id")? }
+    if zonda.doc.is_blank(r.prompt) { fail bad_field("sound_effect.prompt", "prompt cannot be empty or whitespace") }
+    if r.prompt.len() > MAX_SOUND_EFFECT_PROMPT_BYTES { fail bad_field("sound_effect.prompt", "prompt exceeds MAX_SOUND_EFFECT_PROMPT_BYTES (2048 bytes)") }
+    if zonda.doc.contains_nul(r.prompt) { fail bad_field("sound_effect.prompt", "prompt cannot contain NUL bytes") }
+    if r.duration_secs is .Some(secs) && (!zonda.doc.is_finite_f32(secs) || secs < MIN_SOUND_EFFECT_SECS || secs > MAX_SOUND_EFFECT_SECS) {
+        fail bad_field("sound_effect.duration_secs", "duration_secs must be finite and within 0.5..=22.0")
+    }
+}
+
 // ---- What came of it ----
+
+@derive(Eq, Show)
+struct SoundEffectResult {
+    job_id: str,
+    tool_id: str,
+    asset_id: str,
+    relative_path: str,
+    duration: zonda.time.Ticks,
+    /// As in [[ImageGenResult]].
+    revision: Option<u64> = .None,
+}
+
+fn SoundEffectResult.to_json(r: SoundEffectResult) -> str {
+    let w = std.json.Writer.new()
+    w.begin_object()
+    w.field_str("job_id", r.job_id)
+    w.field_str("tool_id", r.tool_id)
+    w.field_str("asset_id", r.asset_id)
+    w.field_str("relative_path", r.relative_path)
+    w.field_i64("duration_ticks", r.duration.as_i64())
+    let per_ms = zonda.time.TICKS_PER_SECOND / 1_000
+    w.field_i64("duration_ms", (r.duration.as_i64() + per_ms / 2) / per_ms)
+    if r.revision is .Some(n) { w.field_u64("revision", n) }
+    w.end_object()
+    w.finish()
+}
 
 @derive(Eq, Show)
 pub struct ImageGenResult {

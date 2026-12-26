@@ -22,7 +22,7 @@ Two structural risks arise if this is left unstandardized:
 
 ### 1. Generalized Media Tool Execution Modes (Extending ADR-0003)
 
-`zonda-plugin`'s declarative `MediaToolManifest` extends beyond `Transcribe` to cover additional capability kinds (`image_gen`, `matte_segment`, `audio_synth`, `video_gen`, `inpaint_edit`) and supports **two** declarative execution backends—both managed by `zondad` as tracked asynchronous jobs (with progress, cancellation, and atomic Smart Media import into `assets/` plus provenance metadata under `ext["zonda.media_provenance"]`):
+`zonda-plugin`'s declarative `MediaToolManifest` extends beyond `Transcribe` to cover additional capability kinds (`image_gen`, `matte_segment`, `audio_synth`, `sound_effect`, `video_gen`, `inpaint_edit`) and supports **two** declarative execution backends—both managed by `zondad` as tracked asynchronous jobs (with progress, cancellation, and atomic Smart Media import into `assets/` plus provenance metadata under `ext["zonda.media_provenance"]`):
 
 1. **Local External-Process Backend (ADR-0003):** Invokes a validated executable directly via OS argv arrays (never via a shell) with bounded timeout and output size limits.
 2. **Declarative HTTPS / Async-Poll Backend (BYOK):** Declares an HTTPS endpoint, header/body JSON templates referencing named secrets, optional async poll endpoint with status/output JSON extractors, bounded timeouts, and bounded response/download byte limits. A queue that gives its result at another address than its status names that in `poll.result_url_template`, under the same URL rules. A voice provider whose JSON answer also says when each character is spoken names that in `result.character_alignment`: the JSON `paths` to look at in order, and the three fields that hold the characters and their start and end in seconds. `zondad` makes at most 2,048 word timestamps of it for the job's result. An alignment that is missing or malformed gives none and never fails the job. It needs a JSON answer, so it cannot stand beside `response_mode: raw_binary`. A JSON answer is at most 32 MiB, which leaves room for audio in base64.
@@ -49,7 +49,7 @@ When `zondad` starts an ACP session (`session/new`), it forwards Zonda's own loo
 - **No shell execution:** Neither local Media Tools nor Stdio External MCP Servers are ever invoked through a shell interpreter.
 - **Bounded resources:** Every request, poll loop, JSON response, and downloaded media asset enforces explicit timeout, iteration, and byte-size ceilings before buffering or writing to disk.
 - **Non-destructive provenance:** Every generated or edited output is written as a **new** file under `<project>/assets/` via Smart Media import; existing source assets are never overwritten or mutated in place.
-- **Hermetic CI mocking:** Every capability slice (`image_gen`, `matte_segment`, `audio_synth`, `video_gen`, `inpaint_edit`) must be end-to-end testable offline in CI using deterministic mock subprocesses or loopback mock HTTP fixtures—requiring zero live cloud keys or model weights.
+- **Hermetic CI mocking:** Every capability slice (`image_gen`, `matte_segment`, `audio_synth`, `sound_effect`, `video_gen`, `inpaint_edit`) must be end-to-end testable offline in CI using deterministic mock subprocesses or loopback mock HTTP fixtures—requiring zero live cloud keys or model weights.
 
 ## Alternatives Considered
 

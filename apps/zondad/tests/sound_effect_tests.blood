@@ -1,0 +1,254 @@
+// Sound effects from request to result, with the bundled service against a provider on this computer.
+namespace zondad
+
+const SOUND_KEY: str = "fake-sound-key-6631"
+const SFX_TOOL: str = "zonda.service.elevenlabs.sfx"
+
+/// Answers as ElevenLabs' `/v1/sound-generation` does, with the MP3 its first argument names. The prompt says what is odd
+/// about the answer. Every request goes to the file its second argument names.
+const SOUND_PROVIDER: str = r#"
+import http.server, json, os, sys, threading, time
+AUDIO = open(sys.argv[1], 'rb').read()
+class H(http.server.BaseHTTPRequestHandler):
+    def log_message(self, *a): pass
+    def do_POST(self):
+        body = self.rfile.read(int(self.headers['Content-Length'])).decode()
+        key = self.headers['xi-api-key']
+        with open(sys.argv[2], 'a') as f: f.write(self.path + ' ' + key + ' ' + body + '\n')
+        prompt = json.loads(body)['text']
+        if prompt == 'refused': return self.say(401, ('no such key: ' + key).encode())
+        if prompt == 'text': return self.say(200, b'{"detail":"no sound today"}')
+        if prompt == 'empty': return self.say(200, b'')
+        if prompt == 'large': return self.say(200, AUDIO + bytes(1 << 25))
+        self.say(200, AUDIO)
+    def say(self, status, body):
+        self.send_response(status)
+        self.send_header('Content-Length', str(len(body)))
+        self.end_headers()
+        try: self.wfile.write(body)
+        except OSError: pass
+s = http.server.ThreadingHTTPServer(('127.0.0.1', 0), H)
+s.daemon_threads = True
+parent = os.getppid()
+def leave_with_parent():
+    while os.getppid() == parent: time.sleep(0.5)
+    os._exit(0)
+threading.Thread(target=leave_with_parent, daemon=True).start()
+print(s.server_port, flush=True)
+s.serve_forever()
+"#
+
+fn start_sound_provider(root: str) -> (std.sys.IoChild, VoiceProvider) needs { std.sys.Clock, std.sys.Fs, std.sys.Process } fails { std.sys.IoError, zonda.secrets.SecretError } {
+    let config = std.path.join(root, "config")
+    connect_all(config, ["elevenlabs"])?
+    let secrets = zonda.secrets.UserSecretStore.load_from_config_dir(config)?
+    let _ = secrets.set_secret("elevenlabs_api_key", SOUND_KEY)?
+    let _ = secrets.save_atomic(config)?
+    let audio = std.path.join(root, "sound.mp3")
+    let asked = std.path.join(root, "asked")
+    let maker = std.path.join(root, "maker.py")
+    let script = std.path.join(root, "sounds.py")
+    put_text(maker, TIMED_MP3)?
+    put_text(script, SOUND_PROVIDER)?
+    let make = std.sys.command(PYTHON)
+    make.args = [maker, audio.clone()]
+    assert std.sys.Process.run_status(make)?.status is .Code { code: 0 }
+    let cmd = std.sys.command(PYTHON)
+    cmd.args = [script, audio.clone(), asked.clone()]
+    let child = std.sys.spawn_io(cmd, std.sys.SpawnOptions { stdin: .Null, stdout: .Capture, stderr: .Inherit, own_group: true, reset_sigpipe: true })?
+    let said = std.bytes.Bytes.new()
+    let until = std.sys.Clock.now() + 20_000_000_000
+    while !std.bytes.ends_with(said.view_of(), b"\n") && std.sys.Clock.now() < until { let _ = try child.read_stdout_within(mut said, 50_000_000) }
+    let port = "${(said.to_str() ?? "").trim()}"
+    (move child, VoiceProvider { base: "http://127.0.0.1:${port}", asked, audio, config, root: root.clone() })
+}
+
+fn sound_settings(config: str) -> PlanSettings { PlanSettings { folders: PluginFolders {}, default_config_dir: .Some(config.clone()), policy: zonda.tools.HttpEndpointPolicy.strict() } }
+
+/// What the agent of `project` is told at once, when no job comes of its call.
+fn sound_refusal(project: str, args: str, settings: PlanSettings) -> str needs { std.sys.Fs } {
+    match sort_call(std.bytes.of_str(call_text(SOUND_TOOL, args)), .Agent { project: project.clone(), room: 0 }, settings) {
+        .Answered { reply } => reply.body.clone(),
+        _ => "",
+    }
+}
+
+test "a sound effect is asked for with the key of the voices, and comes into the project as it was sent" {
+    provide { std.sys.Host, std.tasks.PoolTasks, media_import.MediaImportFfi, mix.MixFfi, zonda.https_client.HttpsFfi } {
+        let td = std.test.TempDir.with_prefix("zondad_sound_")?
+        defer std.test.TempDir.close_quiet(move td)
+        let (child, p) = start_sound_provider(std.sys.Fs.resolve(td.path())?)?
+        defer { std.sys.IoChild.abort(move child) }
+        let length = media_import.probe_audio(p.audio)?.duration
+        assert length.as_i64() > 2 * zonda.time.TICKS_PER_SECOND
+        for (name, prompt, more, body) in [
+            ("whole", "rain", ",\"duration_secs\":3", "\"duration_seconds\":3.0,"), ("part", "a \\\"door\\\"", ",\"duration_secs\":0.7", "\"duration_seconds\":0.7,"),
+            ("auto", "wind", "", ""), ("null", "wind", ",\"duration_secs\":null", ""),
+        ] {
+            let project = seeded_voice_project(p.root, name)?
+            let settings = sound_settings(p.config)
+            let sorted = sort_call(std.bytes.of_str(call_text(SOUND_TOOL, "{\"prompt\":\"${prompt}\"${more}}")), .Agent { project: project.clone(), room: 0 }, settings)
+            let .Job { spec: planned, waits: true, .. } = sorted else { assert name == "not planned"; return }
+            assert planned.tool.id == SFX_TOOL && !planned.is_own && planned.voice is .None && is_paid(planned)
+            let spec = near_sound(planned, p)
+            let (outcome, asked) = run_with_stand_in(spec, "200 OK", "{\"revision\":2,\"diff\":{\"ops\":[]}}", || false)
+            let .Succeeded { asset_id, relative_path, made: .Sound(result) } = outcome else { assert name == "failed"; return }
+            let sent = std.sys.Fs.read_text(p.asked)?
+            let line = sent.trim().split("\n")
+            assert line[line.len() - 1] == "/v1/sound-generation?output_format=mp3_44100_128 ${SOUND_KEY} {${body}\"prompt_influence\":0.3,\"text\":\"${prompt}\"}"
+
+            assert relative_path.starts_with("assets/") && relative_path.ends_with(".mp3") && std.sys.Fs.read(std.path.join(project, relative_path))? == std.sys.Fs.read(p.audio)?
+            assert result == SoundEffectResult { job_id: "media-job-${spec.number}", tool_id: SFX_TOOL, asset_id: asset_id.clone(), relative_path: relative_path.clone(), duration: length, revision: .Some(2) }
+            // The change says how long it is and where it came from, and nothing of the key.
+            assert asked.contains("\"duration\":${length.as_i64()}") && asked.contains(zonda.tools.MEDIA_PROVENANCE_EXT_NAMESPACE) && !asked.contains(SOUND_KEY)
+            for said in [SFX_TOOL, "sound_effect", "http_async", asset_id.clone()] { assert asked.contains(said) }
+            assert asked.contains("duration_secs") == (body != "")
+        }
+    }
+}
+
+/// The job, with the provider on this computer in the place of the service.
+fn near_sound(planned: MediaJobSpec, p: VoiceProvider) -> MediaJobSpec {
+    let spec = planned.clone()
+    set_backend(mut spec.tool, |cfg: zonda.tools.HttpAsyncBackendConfig| {
+        let c = cfg.clone()
+        c.submit.url = c.submit.url.replace("https://api.elevenlabs.io", p.base)
+        c
+    })
+    spec.policy = zonda.tools.HttpEndpointPolicy.allow_loopback_for_tests()
+    spec
+}
+
+test "an answer that is no sound leaves nothing in the project, and the key is told to nobody" {
+    provide { std.sys.Host, std.tasks.PoolTasks, media_import.MediaImportFfi, mix.MixFfi, zonda.https_client.HttpsFfi } {
+        let td = std.test.TempDir.with_prefix("zondad_sound_bad_")?
+        defer std.test.TempDir.close_quiet(move td)
+        let (child, p) = start_sound_provider(std.sys.Fs.resolve(td.path())?)?
+        defer { std.sys.IoChild.abort(move child) }
+        let project = seeded_voice_project(p.root, "bad")?
+        for prompt in ["refused", "text", "empty", "large"] {
+            let planned = plan_sound(JobPlace { project_dir: project.clone() }, SoundEffectRequest { prompt: prompt.clone() }, sound_settings(p.config))?
+            let .Start(spec) = planned else { assert false; return }
+            let (outcome, _) = run_media_job_alone(near_sound(spec, p))?
+            assert outcome is .Failed { reason } && reason != "" && !reason.contains(SOUND_KEY)
+            assert count_files(std.path.join(project, "assets")) == 0
+        }
+    }
+}
+
+/// Runs a job that must not get as far as a change to its project.
+fn run_media_job_alone(spec: MediaJobSpec) -> (JobOutcome, Option<VoiceOutcome>) needs { std.sys.Clock, std.sys.Env, std.sys.Fs, std.sys.Net, std.sys.Poll, std.sys.Process, std.sys.Random, std.tasks.Tasks, media_import.MediaImportFfi, mix.MixFfi, zonda.https_client.HttpsFfi } fails { std.sys.IoError } { run_spoken(spec, false)? }
+
+test "what is wrong with a request for a sound effect is told before anything runs" {
+    provide { std.sys.Host } {
+        let td = std.test.TempDir.with_prefix("zondad_sound_plan_")?
+        defer std.test.TempDir.close_quiet(move td)
+        let config = std.path.join(td.path(), "own")
+        connect_all(config, ["elevenlabs"])?
+        let project = job_project(td.path(), "p")?
+        let settings = sound_settings(config)
+        let range = "duration_secs must be finite and within 0.5..=22.0"
+        // The same bounds hold for `start_media_job` and `/v1/media-jobs/start`.
+        for (params, why) in [
+            ("{}", "missing field `prompt`"), ("{\"prompt\":\" \\n\"}", "prompt cannot be empty"), ("{\"prompt\":\"a\\u0000\"}", "NUL"), ("{\"prompt\":7}", "invalid type"),
+            ("{\"prompt\":\"${std.text.repeat("é", 1025)}\"}", "MAX_SOUND_EFFECT_PROMPT_BYTES"),
+            ("{\"prompt\":\"x\",\"duration_secs\":0.49}", range), ("{\"prompt\":\"x\",\"duration_secs\":22.01}", range), ("{\"prompt\":\"x\",\"duration_secs\":-1}", range), ("{\"prompt\":\"x\",\"duration_secs\":0}", range),
+            ("{\"prompt\":\"x\",\"duration_secs\":1e999}", ""), ("{\"prompt\":\"x\",\"duration_secs\":\"3\"}", "invalid type"), ("{\"prompt\":\"x\",\"duration_secs\":NaN}", ""), ("{\"prompt\":\"x\",\"duration_secs\":Infinity}", ""),
+            ("{\"prompt\":\"x\",\"output_path\":\"/x\"}", "output_path"), ("{\"prompt\":\"x\",\"voice_id\":\"v\"}", "voice_id"),
+        ] {
+            let told = sound_refusal(project, params, settings)
+            assert told != "" && told.contains(why)
+            let body = "{\"project_dir\":${quoted(project)},\"tool_id\":\"${SFX_TOOL}\",\"params\":${params}}"
+            assert plan_media_call(MEDIA_START_PATH, std.bytes.of_str(body), settings) is .Refuse(reply) && reply.status == 400 && reply.body.contains(why)
+        }
+        for secs in ["0.5", "22", "22.0"] { assert sound_refusal(project, "{\"prompt\":\"x\",\"duration_secs\":${secs}}", settings) == "" }
+        for (params, more, good) in [("{\"prompt\":\"x\",\"duration_secs\":2.5}", "", true), ("{\"prompt\":\"x\",\"tool_id\":\"y\"}", "", false), ("{\"prompt\":\"x\"}", ",\"media_id\":\"m\"", false)] {
+            let body = "{\"project_dir\":${quoted(project)},\"tool_id\":\"${SFX_TOOL}\",\"params\":${params}${more}}"
+            let plan = plan_media_call(MEDIA_START_PATH, std.bytes.of_str(body), settings)
+            assert (plan is .Start(spec) && spec.purpose == .Sound && spec.params.lookup("duration_secs") == .Some(number_param("2.5"))) == good
+        }
+
+        // Neither takes the other's tool, and each finds its own.
+        assert sound_refusal(project, "{\"prompt\":\"x\",\"tool_id\":\"zonda.service.elevenlabs.voiceover\"}", settings).contains("does not implement the sound_effect capability")
+        assert sound_refusal(project, "{\"prompt\":\"x\",\"tool_id\":\"none\"}", settings).contains("media tool `none` not found")
+        assert (try resolve_audio_synth_tool(.Some(SFX_TOOL), config, project, settings.policy)) is .Err(_)
+        assert resolve_audio_synth_tool(.None, config, project, settings.policy) ?? fail Failure { message: "no voice" } is t && t.id == "zonda.service.elevenlabs.voiceover"
+        connect_all(config, ["openai"])?
+        assert sound_refusal(project, "{\"prompt\":\"x\"}", settings).contains("connect ElevenLabs")
+    }
+}
+
+test "one key connects voices and sound effects, and both go with it" {
+    provide { std.sys.Host, std.tasks.PoolTasks, zonda.https_client.HttpsFfi } {
+        let td = std.test.TempDir.with_prefix("zondad_sound_connect_")?
+        defer std.test.TempDir.close_quiet(move td)
+        let (child, p) = start_provider(td.path(), JOB_SECRET)?
+        defer { std.sys.IoChild.abort(move child) }
+        let dir = std.path.join(td.path(), "own")
+        let project = job_project(td.path(), "p")?
+        let recipes = services_at(p, "200")
+        let brought = || -> Vec<str> needs { std.sys.Fs } { [it.tool.id.clone() for it in installed_media_tools(dir, project, zonda.tools.HttpEndpointPolicy.strict()) if is_service_tool(it.tool.id)] }
+        assert brought().is_empty()
+        let on = ask_services(.Post, "/v1/services/connect", connect_body("elevenlabs", SERVICE_KEY), dir, recipes)
+        let status = status_of(on.reply, "elevenlabs")?
+        assert status.status == "connected" && status.capabilities == ["voiceover", "sfx"] && status.default_for == ["voiceover", "sfx"]
+        assert brought() == ["zonda.service.elevenlabs.voiceover", SFX_TOOL]
+        // The list that agents and the window read has it as what it is.
+        let listed = plugins_response_json(discover_plugins_registry(dir, .Some(project.clone()), false)?)
+        assert listed.contains(SFX_TOOL) && listed.contains("\"kind\":\"sound_effect\"") && listed.split("\"kind\":\"audio_synth\"").len() == 2
+        let _ = ask_services(.Post, "/v1/services/disconnect", "{\"service_id\":\"elevenlabs\",\"remove_secret\":true}", dir, recipes)
+        assert brought().is_empty()
+    }
+}
+
+test "a voice that is always allowed is no permission for sound effects, nor the other way round" {
+    provide { std.sys.Host, std.tasks.PoolTasks, zonda.https_client.HttpsFfi } {
+        let td = std.test.TempDir.with_prefix("zondad_sound_paid_")?
+        defer std.test.TempDir.close_quiet(move td)
+        let dir = std.path.join(td.path(), "own")
+        connect_all(dir, ["elevenlabs"])?
+        let p = std.sys.Fs.resolve(job_project(td.path(), "p")?)?
+        let settings = sound_settings(dir)
+        let sound = "{\"prompt\":\"x\"}"
+        let voice = "{\"text\":\"x\",\"language\":\"en\"}"
+        let plain = start_args("{\"tool_id\":\"${SFX_TOOL}\",\"params\":{\"prompt\":\"x\"}}")
+        for (first, first_args, other, other_args, other_id) in [(SOUND_TOOL, sound.clone(), VOICE_TOOL, voice.clone(), "zonda.service.elevenlabs.voiceover"), (VOICE_TOOL, voice, SOUND_TOOL, sound, SFX_TOOL)] {
+            let chats = std.sync.Mutex.new(Chats.new())
+            defer { Chats.release(std.sync.Mutex.into_inner(move chats)) }
+            two_paid_chats(chats, p)
+            let listener = any_port()?
+            defer { std.sys.Net.close(move listener) ?? () }
+            let f = job_front()?
+            f.feeds.push(Feed { open: true, project: .Some(p.clone()) })
+            call_as_agent(mut f, listener, chats, p, first, first_args, settings)?
+            assert f.media.paid.len() == 1 && f.media.queue.is_empty()
+            say(mut f, listener, chats, paid_answer_in(answer_for(f, PAID_ALLOW_ALWAYS)) ?? fail Failure { message: "not ours" })?
+            call_as_agent(mut f, listener, chats, p, first, first_args, settings)?
+            assert f.media.paid.is_empty() && f.media.queue.len() == 2
+            // However a sound effect is asked for, the answer is about the same tool.
+            call_as_agent(mut f, listener, chats, p, "run_media_tool", plain, settings)?
+            assert f.media.paid.is_empty() == (first == SOUND_TOOL)
+            f.media.paid.clear()
+            let started = f.media.queue.len()
+            call_as_agent(mut f, listener, chats, p, other, other_args, settings)?
+            assert f.media.paid.len() == 1 && f.media.paid[0].job.spec.tool.id == other_id && f.media.queue.len() == started
+        }
+    }
+}
+
+test "an agent waits for its sound, and is told how long it is" {
+    provide { std.sys.Host } {
+        let listener = any_port()?
+        defer { std.sys.Net.close(move listener) ?? () }
+        // Half a millisecond more than 1.5 seconds.
+        let result = SoundEffectResult { job_id: "media-job-1", tool_id: SFX_TOOL, asset_id: "a", relative_path: "assets/a.mp3", duration: zonda.time.Ticks.new(1_058_752_800), revision: .Some(3) }
+        let f = waiting_front(listener, "\"q\"", .Sound)?
+        f.job_ended(1, .Succeeded { asset_id: "a", relative_path: "assets/a.mp3", made: .Sound(result) })
+        let told = sent_to(listener)?
+        assert told.contains("\"duration_ticks\":1058752800,\"duration_ms\":1501,\"revision\":3") && f.media.waiting.is_empty()
+        let late = waiting_front(listener, "\"q\"", .Sound)?
+        late.now.ms = late.media.waiting[0].until_ms
+        late.end_waiting()
+        assert sent_to(listener)?.contains("sound_effect job timed out")
+    }
+}
