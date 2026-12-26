@@ -1,0 +1,361 @@
+/// What can be chosen of a connected service: whose voice speaks, which model does the work, and which service does
+/// it when there are several. And the sample of a voice, which only the daemon knows where to get: it is asked for
+/// by the name of the voice, and comes as the sound itself.
+namespace zonda_ui.panels.settings
+
+/// Before the number of the look, a colon and the name of the service.
+const TAG_OPTIONS: str = "settings-service-options:"
+/// Before the number of the request.
+priv const TAG_SAMPLE: str = "settings-service-sample:"
+/// Before the number of the change, a colon and the name of the service it was made at.
+priv const TAG_CHOICE: str = "settings-service-choice:"
+
+/// What the owner of a fault is called that belongs to the switch for paid jobs.
+priv const PAID: str = "paid"
+
+/// Something that is chosen. Without a label it is what the service uses by itself.
+@derive(Eq, Show, std.Json)
+struct Chosen { id: str, label: str }
+
+@derive(Eq, Show, std.Json)
+struct Choosable {
+    id: str
+    label: str
+    description: str = ""
+    has_preview: bool = false
+    installed: Option<bool> = .None
+    bytes: Option<u64> = .None
+}
+
+/// `kind` is `voice` or `model`.
+@derive(Eq, Show, std.Json)
+struct Choosables { kind: str, capability: str, items: Vec<Choosable>, reason: Option<str> }
+
+@derive(std.Json)
+priv struct OptionsAnswer { service_id: str, options: Vec<Choosables> }
+
+@derive(std.Json)
+priv struct SampleAnswer { service_id: str, option_id: str, audio_base64: str }
+
+/// The sample that is fetched, or heard once it `plays`.
+@derive(Eq, Show)
+struct Sample { service_id: str, option_id: str, tag: str, plays: bool = false }
+
+/// The sound that waits for the player. It says only how long it is.
+struct SampleSound { bytes: Vec<u8> }
+
+impl std.Eq for SampleSound { fn eq(a: SampleSound, b: SampleSound) -> bool { a.bytes == b.bytes } }
+impl std.Show for SampleSound { fn show(a: SampleSound, mut out: str) { out.push("${a.bytes.len()} bytes") } }
+
+fn ServicesState.choosables(s: ServicesState, id: str, kind: str) -> Option<Choosables> {
+    let .Some(all) = s.options.get_view(id) else { return .None }
+    for i in 0..all.len() { if all[i].kind == kind { return .Some(all[i].clone()) } }
+    .None
+}
+
+/// Those that work and do `what`.
+fn ServicesState.that_do(s: ServicesState, what: str) -> Vec<str> { [one.id.clone() for one in s.list if one.is_connected() && one.capabilities.contains(what)] }
+
+fn ServicesState.samples(s: ServicesState, id: str, option_id: str) -> bool { s.sample is .Some(one) && one.service_id == id && one.option_id == option_id }
+
+/// Ends the sample, also one that is still being fetched.
+fn ServicesState.hush(mut s: ServicesState, mut out: zonda_ui.Out) {
+    if s.sample is .Some(one) && !one.plays { out.ask(.CancelCall { tag: one.tag.clone() }) }
+    s.sample = .None
+    s.sound = .None
+}
+
+/// Closes what is open in the section, and is silent.
+fn ServicesState.leave(mut s: ServicesState, mut out: zonda_ui.Out) {
+    s.close()
+    s.voices_of = .None
+    s.hush(mut out)
+}
+
+priv fn service_route(path: str, config_dir: Option<str>, option_id: Option<str>) -> Option<str> { try checked_service_route(path, config_dir, option_id) }
+
+priv fn checked_service_route(path: str, config_dir: Option<str>, option_id: Option<str>) -> str fails { zonda.client.ClientError } {
+    let fields: Vec<(str, str)> = []
+    if option_id is .Some(id) { fields.push(("option_id", id.clone())) }
+    if config_dir is .Some(dir) { zonda.client.validate_no_traversal(dir)?; fields.push(("config_dir", dir.clone())) }
+    if fields.is_empty() { return "/v1/services/$path" }
+    zonda.client.build_query_route("/v1/services/$path", fields)?
+}
+
+/// The name of the last request for what there is to choose of service `id`.
+fn ServicesState.options_tag(s: ServicesState, id: str) -> str { "$TAG_OPTIONS${s.looks}:$id" }
+
+/// Asks what there is to choose, of every service that works. What was asked before is about how things were.
+fn ServicesState.ask_for_options(mut s: ServicesState, desk: zonda_ui.Desk, mut out: zonda_ui.Out) {
+    s.looks += 1
+    if desk.overlay != .Some(.Settings(.Services)) { return }
+    for one in s.list {
+        if !one.is_connected() { continue }
+        if service_route("${one.id}/options", desk.launch.config_dir, .None) is .Some(route) { out.call(s.options_tag(one.id), route) }
+    }
+}
+
+priv fn ServicesState.toggle_sample(mut s: ServicesState, id: str, option_id: str, desk: zonda_ui.Desk, mut out: zonda_ui.Out) {
+    let is_same = s.samples(id, option_id)
+    s.hush(mut out)
+    if s.fault is .Some(fault) && fault.reason == "no_sample" { s.fault = .None }
+    if is_same { return }
+    let .Some(route) = service_route("$id/preview", desk.launch.config_dir, .Some(option_id.clone())) else { return }
+    s.now += 1
+    let tag = "$TAG_SAMPLE${s.now}"
+    s.sample = .Some(Sample { service_id: id.clone(), option_id: option_id.clone(), tag: tag.clone() })
+    out.call(tag, route)
+}
+
+/// Sends a change of `at`. It shows at once, and what the daemon answers takes its place.
+priv fn ServicesState.change(mut s: ServicesState, whose: str, at: str, field: str, desk: zonda_ui.Desk, mut out: zonda_ui.Out) {
+    let more = try zonda_ui.panels.providers.config_dir_field(desk.launch.config_dir)
+    let .Ok(dir) = more else { s.fault = .Some(Fault { service_id: whose.clone(), reason: "" }); return }
+    s.now += 1
+    s.fault = .None
+    out.ask(.Patch { tag: "$TAG_CHOICE${s.now}:$whose", route: "/v1/services/$at", body: "{$field$dir}" })
+}
+
+priv fn ServicesState.edit(mut s: ServicesState, id: str, change: |mut Service| -> ()) { for one in mut s.list { if one.id == id { change(mut one) } } }
+
+fn ServicesState.choose(mut s: ServicesState, msg: ChoiceMsg, desk: zonda_ui.Desk, mut out: zonda_ui.Out) {
+    match msg {
+        .Voices(id) => s.voices_of = if s.voices_of == .Some(id.clone()) { .None } else { .Some(id.clone()) }
+        .Voice { service_id, id, label } => {
+            s.voices_of = .None
+            s.edit(service_id) { mut one => one.voice = .Some(Chosen { id: id.clone(), label: label.clone() }) }
+            s.change(service_id, "$service_id/defaults", "\"voice_id\":${zonda_ui.json_text(id)}", desk, mut out)
+        }
+        .Model { service_id, id, label } => {
+            s.edit(service_id) { mut one => one.model = .Some(Chosen { id: id.clone(), label: label.clone() }) }
+            s.change(service_id, "$service_id/defaults", "\"model_id\":${zonda_ui.json_text(id)}", desk, mut out)
+        }
+        .Default { service_id, capability, on } => {
+            // One of them does it always, so whoever takes it from this one gives it to the next.
+            let does = if on { service_id.clone() } else {
+                let others = [one.clone() for one in s.that_do(capability) if one != service_id]
+                if others.is_empty() { return }
+                others[0].clone()
+            }
+            for one in mut s.list { one.default_for = defaults_with(one.default_for, capability, one.id == does) }
+            s.change(service_id, "$does/defaults", "\"is_default_for_capability\":{${zonda_ui.json_text(capability)}:true}", desk, mut out)
+        }
+        .Sample { service_id, id } => s.toggle_sample(service_id, id, desk, mut out)
+        .AskPaid(yes) => {
+            s.asks_paid = yes
+            s.change(PAID, "settings", "\"ask_before_paid_cloud_jobs\":$yes", desk, mut out)
+        }
+    }
+}
+
+/// What a service does by default, once `capability` is given to it or taken from it.
+priv fn defaults_with(held: [str], capability: str, is_given: bool) -> Vec<str> {
+    let kept = [what.clone() for what in held if what != capability]
+    if is_given { kept.push(capability.clone()) }
+    kept
+}
+
+/// Takes in the answers to what is asked for here. False: it is about something else.
+fn ServicesState.hear_choice(mut s: ServicesState, tag: str, result: Result<str, str>, desk: zonda_ui.Desk, mut out: zonda_ui.Out) -> bool {
+    if tag.starts_with(TAG_OPTIONS) {
+        let rest = "${tag[TAG_OPTIONS.len()..]}".split(":")
+        let id = if rest.len() == 2 { rest[1].clone() } else { "" }
+        // A service may have been disconnected meanwhile, or connected with another key.
+        if tag != s.options_tag(id) || !(s.find(id) is .Some(one) && one.is_connected()) { return true }
+        let read: Option<OptionsAnswer> = if result is .Ok(body) { try std.json.decode<OptionsAnswer>(body) } else { .None }
+        if move read is .Some(all) && all.service_id == id { s.options.insert(id, move all.options) }
+        return true
+    }
+    if tag.starts_with(TAG_SAMPLE) {
+        let .Some(one) = s.sample else { return true }
+        if one.tag != tag { return true }
+        let read: Option<SampleAnswer> = if result is .Ok(body) { try std.json.decode<SampleAnswer>(body) } else { .None }
+        let bytes: Option<Vec<u8>> = if read is .Some(got) && got.service_id == one.service_id && got.option_id == one.option_id { base64_bytes(got.audio_base64) } else { .None }
+        if move bytes is .Some(sound) {
+            s.sound = .Some(SampleSound { bytes: move sound })
+            s.sample = .Some(Sample { plays: true, ..one.clone() })
+        } else { s.lose_sample() }
+        return true
+    }
+    if !tag.starts_with(TAG_CHOICE) { return false }
+    let rest = "${tag[TAG_CHOICE.len()..]}".split(":")
+    let whose = if rest.len() == 2 { rest[1].clone() } else { "" }
+    let read: Option<ServiceList> = if result is .Ok(body) { try std.json.decode<ServiceList>(body) } else { .None }
+    // An answer to an older change is about how things were before the newer one.
+    let is_last = tag == "$TAG_CHOICE${s.now}:$whose"
+    if move read is .Some(all) { if is_last { s.take(move all) }; return true }
+    s.fault = .Some(Fault { service_id: whose, reason: "not_kept" })
+    s.ask_for_list(desk, mut out)
+    true
+}
+
+priv fn ServicesState.lose_sample(mut s: ServicesState) {
+    if std.mem.replace(mut s.sample, .None) is .Some(one) { s.fault = .Some(Fault { service_id: one.service_id.clone(), reason: "no_sample" }) }
+    s.sound = .None
+}
+
+/// The largest sample that the daemon hands over.
+priv const MOST_SAMPLE_BYTES: u64 = 2_097_152
+
+/// The bytes that base64 stands for, or none when it isn't exactly that.
+fn base64_bytes(text: str) -> Option<Vec<u8>> {
+    let len = text.len()
+    if len == 0 || len % 4 != 0 || len > MOST_SAMPLE_BYTES / 3 * 4 + 4 { return .None }
+    let empty: u64 = if text.byte(len - 1) != '=' { 0 } else if text.byte(len - 2) != '=' { 1 } else { 2 }
+    let out: Vec<u8> = Vec.with_capacity(len / 4 * 3)
+    let held: u32 = 0
+    for i in 0..len {
+        let c = text.byte(i)
+        let six: u32 = if c >= 'A' && c <= 'Z' { (c - 'A').to_u32() } else if c >= 'a' && c <= 'z' { (c - 'a').to_u32() + 26 } else if c >= '0' && c <= '9' { (c - '0').to_u32() + 52 }
+            else if c == '+' { 62 } else if c == '/' { 63 } else if c == '=' && i >= len - empty { 0 } else { return .None }
+        held = held << 6 | six
+        if i % 4 != 3 { continue }
+        let count: u64 = if i + 1 == len { 3 - empty } else { 3 }
+        for k in 0..count { out.push((held >> (16 - 8 * k.to_u32()) & 255).to_u8()) }
+        held = 0
+    }
+    .Some(move out)
+}
+
+/// Lets the player begin, end and forget the sample. Says whether the settings look another way now. `heard` is
+/// false without a window: then only the time goes by.
+pub fn tend_sample(mut s: State, volume: f32, heard: bool) -> bool needs { player.Media } {
+    let all = std.mem.replace(mut s.services, ServicesState {})
+    let changed = all.tend_sample(volume, heard)
+    s.services = move all
+    changed
+}
+
+fn ServicesState.tend_sample(mut s: ServicesState, volume: f32, heard: bool) -> bool needs { player.Media } {
+    if std.mem.replace(mut s.sound, .None) is .Some(sound) {
+        if player.play_sample(sound.bytes.view_of(), volume, heard) { return true }
+        s.lose_sample()
+        return true
+    }
+    let is_wanted = s.sample is .Some(one) && one.plays
+    let now = player.sample_state()
+    if now is .Nothing { return false }
+    if !is_wanted { player.stop_sample(); return false }
+    if now is .Playing { return false }
+    player.stop_sample()
+    if now is .Failed { s.lose_sample() } else { s.sample = .None }
+    true
+}
+
+/// Whether a sample is about to begin, so that the film falls silent for it.
+pub fn State.has_sample(s: State) -> bool { s.services.sound is .Some(_) }
+
+// ---- How it looks
+
+/// How high the list of voices gets before it scrolls: half a row shows that there are more.
+priv const VOICES_H: f32 = 6.5 * kit.CONTROL_LG
+
+priv fn choice(move msg: ChoiceMsg) -> zonda_ui.Msg { send(.Service(.Choose(move msg))) }
+
+/// What can be chosen of a service that works, in its card. `w` is the room inside of that.
+fn choices_of(mut v: ui.View<zonda_ui.Msg>, s: ServicesState, one: Service, desk: zonda_ui.Desk, w: f32) {
+    if one.voice is .Some(_) || s.choosables(one.id, "voice") is .Some(_) { voice_choice(mut v, s, one, desk, w) }
+    if s.choosables(one.id, "model") is .Some(models) && !models.items.is_empty() { model_choice(mut v, models, one, desk, w) }
+    for what in one.capabilities {
+        if !is_known(what) || s.that_do(what).len() < 2 { continue }
+        let label = desk.say("service-default-$what")
+        let is_on = one.default_for.contains(what)
+        choice_line(mut v, "default-$what", label, desk) { mut v =>
+            zonda_ui.switch(mut v, "service-default-${one.id}-$what", desk.say_about("service-default-$what-label", "name", one.name), zonda_ui.SwitchSpec { checked: is_on, in_box: true, tooltip: desk.say("service-default-tooltip") }, desk.theme, choice(.Default { service_id: one.id.clone(), capability: what.clone(), on: !is_on }))
+        }
+    }
+}
+
+/// What it is, and at the end what sets it.
+@inline
+priv fn choice_line(mut v: ui.View<zonda_ui.Msg>, key: str, label: str, desk: zonda_ui.Desk, control: |mut ui.View<zonda_ui.Msg>| -> ()) {
+    v.row(key, ui.Box { w: .Fill, h: .Hug, gap: kit.SPACE_SM, align: .Center }) { mut v =>
+        small(mut v, "what", label, desk.theme.text_secondary)
+        control(mut v)
+    }
+}
+
+priv fn sample_words(s: ServicesState, id: str, option_id: str, desk: zonda_ui.Desk) -> str { desk.say(if s.samples(id, option_id) { "service-sample-stop" } else { "service-sample-play" }) }
+
+priv fn voice_choice(mut v: ui.View<zonda_ui.Msg>, s: ServicesState, one: Service, desk: zonda_ui.Desk, w: f32) {
+    let t = desk.theme
+    let all: Vec<Choosable> = if s.choosables(one.id, "voice") is .Some(got) { got.items.clone() } else { [] }
+    let now = one.voice.clone() ?? Chosen { id: "", label: "" }
+    // What the service uses by itself may be in its list, with its name.
+    for voice in all { if now.label == "" && voice.id == now.id { now.label = voice.label.clone() } }
+    let name = if now.label == "" { desk.say("service-voice-standard") } else { now.label.clone() }
+    let is_open = s.voices_of == .Some(one.id.clone())
+    choice_line(mut v, "voice", desk.say("service-voice"), desk) { mut v =>
+        if all.any(|voice| voice.has_preview) {
+            let can = all.any(|voice| voice.id == now.id && voice.has_preview)
+            let words = sample_words(s, one.id, now.id, desk)
+            kit.button(mut v, "btn-service-sample-${one.id}", words, kit.ButtonSpec { kind: .Quiet, in_box: true, sign: .Some(if s.samples(one.id, now.id) { .Stop } else { .Play }), disabled: !can, aria_label: "$words: $name", tooltip: desk.say(if can { "service-sample-tooltip" } else { "service-sample-none" }) }, t, choice(.Sample { service_id: one.id.clone(), id: now.id.clone() }))
+        }
+        let look = kit.ButtonSpec { in_box: true, sign: .Some(if is_open { .Up } else { .Down }), sign_is_last: true, disabled: all.is_empty(), aria_label: "${desk.say("service-voice")}: $name", tooltip: desk.say(if all.is_empty() { "service-voices-none" } else { "service-voice-tooltip" }) }
+        kit.button(mut v, "btn-service-voice-${one.id}", zonda_ui.cut(mut v, name, kit.button_font(.Secondary, .Md), w * 0.45), look, t, choice(.Voices(one.id.clone())))
+        probe.note(mut v, .Description, if is_open { "open" } else { "" })
+    }
+    if s.choosables(one.id, "voice") is .Some(got) && got.reason is .Some(why) {
+        small(mut v, "voices-why", why_not_connected(desk, one, why), t.text_secondary)
+        probe.name(mut v, "service-${one.id}-voices-why")
+    }
+    if !is_open || all.is_empty() { return }
+    v.scroll("service-voices-${one.id}", ui.Box { w: .Fill, h: .Hug, max_h: VOICES_H }) { mut v =>
+        probe.name(mut v, "service-voices-${one.id}")
+        probe.note(mut v, .Role, "list")
+        probe.note(mut v, .Label, desk.say("service-voice"))
+        v.col("in", ui.Box { w: .Fill, h: .Hug, gap: kit.SPACE_HAIR }) { mut v =>
+            for voice in all {
+                v.row("line-${voice.id}", ui.Box { w: .Fill, h: .Hug, gap: kit.SPACE_XS, align: .Center }) { mut v =>
+                    let room = w - if voice.has_preview { kit.CONTROL_MD + kit.SPACE_XS } else { 0.0 }
+                    v.col("choose", ui.Box { w: .Fill, h: .Hug }) { mut v =>
+                        let item = zonda_ui.Item { key: "service-voice-${one.id}-${voice.id}", label: voice.label.clone(), chosen: voice.id == now.id, tip: voice.description.clone() }
+                        zonda_ui.choice_row(mut v, item, "", room, true, desk, choice(.Voice { service_id: one.id.clone(), id: voice.id.clone(), label: voice.label.clone() }), send(.Nothing), send(.Nothing))
+                    }
+                    if voice.has_preview {
+                        let words = sample_words(s, one.id, voice.id, desk)
+                        kit.icon_button(mut v, "btn-service-sample-${one.id}-${voice.id}", if s.samples(one.id, voice.id) { .Stop } else { .Play }, "$words: ${voice.label}", kit.IconButtonSpec { in_box: true, tooltip: words.clone() }, t, choice(.Sample { service_id: one.id.clone(), id: voice.id.clone() }))
+                    }
+                }
+            }
+        }
+    }
+}
+
+/// How a model is called: the sizes of Whisper in the person's language, the others as their maker does.
+fn model_name(desk: zonda_ui.Desk, id: str, label: str) -> str { match id { "fast" | "balanced" | "accurate" => desk.say("service-size-$id"), _ => label.clone() } }
+
+priv fn pick_model(one: Service, item: Choosable) -> zonda_ui.Msg { choice(.Model { service_id: one.id.clone(), id: item.id.clone(), label: item.label.clone() }) }
+
+priv fn model_choice(mut v: ui.View<zonda_ui.Msg>, all: Choosables, one: Service, desk: zonda_ui.Desk, w: f32) {
+    let now = if one.model is .Some(model) { model.id.clone() } else { "" }
+    let is_local = all.items.any(|item| item.installed is .Some(_))
+    v.col("models", ui.Box { w: .Fill, h: .Hug, gap: kit.SPACE_XS }) { mut v =>
+        small(mut v, "what", desk.say(if is_local { "service-size" } else { "service-model" }), desk.theme.text_secondary)
+        if !is_local {
+            let items = [zonda_ui.Item { key: "service-model-${one.id}-${item.id}", label: item.label.clone(), chosen: item.id == now, tip: item.description.clone() } for item in all.items]
+            zonda_ui.segments(mut v, "service-models-${one.id}", items, items.len(), w, true, desk) { i, hand => if hand is .Press { pick_model(one, all.items[i]) } else { send(.Nothing) } }
+            return
+        }
+        v.col("service-models-${one.id}", ui.Box { w: .Fill, h: .Hug, gap: kit.SPACE_HAIR }) { mut v =>
+            probe.name(mut v, "service-models-${one.id}")
+            for item in all.items {
+                let is_here = item.installed == .Some(true)
+                let args = zonda.i18n.Args.new()
+                args.text("size", size_said(desk, item.bytes ?? 0))
+                let state = desk.say_with(if is_here { "service-size-here" } else { "service-size-missing" }, args)
+                let row = zonda_ui.Item { key: "service-model-${one.id}-${item.id}", label: model_name(desk, item.id, item.label), chosen: item.id == now, tip: if is_here { "" } else { why_not_connected(desk, one, "missing_size") } }
+                zonda_ui.choice_row(mut v, row, state, w, is_here, desk, pick_model(one, item), send(.Nothing), send(.Nothing))
+                probe.note(mut v, .Description, state)
+            }
+        }
+    }
+}
+
+/// Whether agents have to ask before a job that costs money, with the settings of the assistant.
+fn paid_setting(mut v: ui.View<zonda_ui.Msg>, s: ServicesState, desk: zonda_ui.Desk, w: f32) {
+    setting(mut v, "settings-paid", desk.say("settings-paid"), desk.say("settings-paid-about"), desk) { mut v =>
+        zonda_ui.switch(mut v, "settings-paid-switch", desk.say("settings-paid"), zonda_ui.SwitchSpec { checked: s.asks_paid, disabled: !s.is_loaded, tooltip: desk.say("settings-paid-about") }, desk.theme, choice(.AskPaid(!s.asks_paid)))
+    }
+    if s.fault is .Some(fault) && fault.service_id == PAID { zonda_ui.banner(mut v, PAID_FAULT_TEXT, .Error, desk.say("service-why-kept"), w, desk, text_msg) }
+}

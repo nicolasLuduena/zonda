@@ -1,5 +1,5 @@
-/// Which of the bundled services the user has connected, in `<config_dir>/services.json`. The keys are not
-/// there but in the secret store.
+/// Which of the bundled services the user has connected and what they chose of each, in
+/// `<config_dir>/services.json`. The keys are not there but in the secret store.
 namespace zondad
 
 const SERVICES_FILE_NAME: str = "services.json"
@@ -7,12 +7,29 @@ const MAX_SERVICES_FILE_BYTES: u64 = 64 * 1024
 const SERVICES_SCHEMA_VERSION: u32 = 1u32
 const MODELS_DIR_NAME: str = "models"
 
+/// What the user chose of one service. What is `None` is as the recipe has it.
+@derive(Eq, std.Json)
+@std.Json(deny_unknown_fields)
+struct ServiceDefaults {
+    voice_id: Option<str> = .None
+    /// What the service called that voice, for when it can't be asked.
+    voice_name: Option<str> = .None
+    model_id: Option<str> = .None
+}
+
+/// The newer fields may be missing: a file from before them means what it did.
 @derive(Eq, std.Json)
 @std.Json(deny_unknown_fields)
 struct ActiveServices {
     schema_version: u32
     /// Ids. One that this version doesn't know stays, for the version that wrote it.
     active: Vec<str>
+    /// By the service's id. It stays while the service is disconnected.
+    defaults: Map<str, ServiceDefaults> = Map.new()
+    /// Which service does a capability when nobody names one.
+    capability_defaults: Map<str, str> = Map.new()
+    /// Whether an agent's job at a paid service waits until the user allows it.
+    ask_before_paid_cloud_jobs: bool = true
 }
 
 fn load_active_services(config_dir: str) -> ActiveServices needs { std.sys.Fs } fails { zonda.secrets.SecretError } {
@@ -35,8 +52,30 @@ fn ActiveServices.set(mut s: ActiveServices, id: str, active: bool) {
     s.active = rest
 }
 
-/// A tool that a connected service brings, and who brings it.
-struct ServiceTool { tool: zonda.tools.MediaToolManifest, plugin_id: str }
+fn ActiveServices.chosen(s: ActiveServices, id: str) -> ServiceDefaults { s.defaults.get_cloned(id) ?? ServiceDefaults {} }
+
+/// Which service does `capability`: the one that the user chose, or else the first one that is connected.
+fn ActiveServices.does(s: ActiveServices, capability: str, recipes: Vec<zonda.tools.ServiceRecipe>) -> Option<str> {
+    if s.explicit(capability) is .Some(id) { return .Some(id) }
+    let able: Vec<str> = [r.id.clone() for r in recipes if r.capabilities.contains(capability) && s.active.contains(r.id)]
+    able.sort()
+    if able.is_empty() { .None } else { .Some(able[0].clone()) }
+}
+
+/// The one that the user chose, while it is connected.
+fn ActiveServices.explicit(s: ActiveServices, capability: str) -> Option<str> {
+    let .Some(id) = s.capability_defaults.get_cloned(capability) else { return .None }
+    if s.active.contains(id) { .Some(id) } else { .None }
+}
+
+/// Whether to ask before an agent's job at a paid service. A file that can't be read is no permission.
+fn asks_before_paid_jobs(config_dir: str) -> bool needs { std.sys.Fs } {
+    let read = try load_active_services(config_dir)
+    match read { .Ok(state) => state.ask_before_paid_cloud_jobs, .Err(_) => true }
+}
+
+/// A tool that a connected service brings, with what the user chose of it, and who brings it.
+struct ServiceTool { tool: zonda.tools.MediaToolManifest, plugin_id: str, is_default: bool = false }
 
 /// The tools of the connected services. They count as built-in ones, so the user's own and the project's win over them.
 fn active_service_tools(config_dir: str) -> Vec<ServiceTool> needs { std.sys.Fs } {
@@ -48,18 +87,34 @@ fn active_service_tools(config_dir: str) -> Vec<ServiceTool> needs { std.sys.Fs 
         if !state.active.contains(recipe.id) { continue }
         for given in recipe.tools {
             let tool = given.clone()
-            if recipe.local is .Some(local) { tool.default_model_path = local_model(local, config_dir) }
-            out.push(ServiceTool { tool, plugin_id: "zonda.service.${recipe.id}" })
+            let chosen = state.chosen(recipe.id)
+            if recipe.local is .Some(local) { tool.default_model_path = local_model(local, config_dir, model_stem(recipe, chosen)) }
+            if chosen.voice_id is .Some(id) && recipe.choice(.Voice) is .Some(voices) { tool = tool.with_choice(voices, id) }
+            if chosen.model_id is .Some(id) && recipe.choice(.Model) is .Some(models) { tool = tool.with_choice(models, id) }
+            let is_default = recipe.capabilities.any(|c| zonda.tools.tool_kind_of(c) == .Some(tool.kind) && state.explicit(c) == .Some(recipe.id.clone()))
+            out.push(ServiceTool { tool, plugin_id: "zonda.service.${recipe.id}", is_default })
         }
     }
     out
 }
 
-/// The first model by name in `<config_dir>/models`.
-fn local_model(local: zonda.tools.LocalServiceSpec, config_dir: str) -> Option<str> needs { std.sys.Fs } {
-    let home = std.sys.Fs.resolve(std.path.join(config_dir, MODELS_DIR_NAME)) ?? return .None
+/// The name of the model file that was chosen of a local service.
+fn model_stem(recipe: zonda.tools.ServiceRecipe, chosen: ServiceDefaults) -> Option<str> {
+    let .Some(id) = chosen.model_id else { return .None }
+    let .Some(models) = recipe.choice(.Model) else { return .None }
+    for one in models.known { if one.id == id { return one.model.clone() } }
+    .None
+}
+
+/// A model in `<config_dir>/models`, and how large it is.
+struct LocalModel { name: str, path: str, bytes: u64 }
+
+/// The models there, by name.
+fn local_models(local: zonda.tools.LocalServiceSpec, config_dir: str) -> Vec<LocalModel> needs { std.sys.Fs } {
+    let out: Vec<LocalModel> = []
+    let home = std.sys.Fs.resolve(std.path.join(config_dir, MODELS_DIR_NAME)) ?? return out
     let names: Vec<str> = []
-    for entry in std.sys.Fs.list(home) ?? return .None {
+    for entry in std.sys.Fs.list(home) ?? return out {
         if entry.name.starts_with(local.model_prefix) && entry.name.ends_with(local.model_suffix) { names.push(entry.name.clone()) }
     }
     names.sort()
@@ -67,7 +122,22 @@ fn local_model(local: zonda.tools.LocalServiceSpec, config_dir: str) -> Option<s
         // Links lead to models that other programs keep.
         let path = std.sys.Fs.resolve(std.path.join(home, name)) ?? continue
         let stat = std.sys.Fs.lstat(path) ?? continue
-        if stat.kind is .File && stat.len > 0 { return .Some(path) }
+        if stat.kind is .File && stat.len > 0 { out.push(LocalModel { name: name.clone(), path, bytes: stat.len }) }
     }
+    out
+}
+
+/// The model of the size `stem` among `models`: the plain one before a variant of it, like `small.en` or `small-q5_1`.
+fn model_of_size(local: zonda.tools.LocalServiceSpec, models: Vec<LocalModel>, stem: str) -> Option<LocalModel> {
+    let begin = "${local.model_prefix}$stem"
+    for one in models { if one.name == "$begin${local.model_suffix}" { return .Some(one.clone()) } }
+    for one in models { if one.name.starts_with("$begin.") || one.name.starts_with("$begin-") { return .Some(one.clone()) } }
     .None
+}
+
+/// The model of the size that was chosen, or else the first by name.
+fn local_model(local: zonda.tools.LocalServiceSpec, config_dir: str, stem: Option<str>) -> Option<str> needs { std.sys.Fs } {
+    let models = local_models(local, config_dir)
+    if stem is .Some(wanted) && model_of_size(local, models, wanted) is .Some(one) { return .Some(one.path) }
+    if models.is_empty() { .None } else { .Some(models[0].path.clone()) }
 }

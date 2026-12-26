@@ -40,6 +40,8 @@ enum JobQueue {
     AgentSignIn
     /// Connects and disconnects services, one after another. A service may take long to say whether it takes a key.
     Services
+    /// Asks a service what there is to choose, or fetches a sample. Neither holds up a change.
+    ServiceReads
 }
 
 fn queue_for_blood_request(group: str, path: str) -> JobQueue {
@@ -49,6 +51,7 @@ fn queue_for_blood_request(group: str, path: str) -> JobQueue {
         return .AgentStatus
     }
     // Only what changes something: the list asks nobody else, and must not wait for a service.
+    if group == "services" && service_path(path) is .Some(at) && (at.what == "options" || at.what == "preview") { return .ServiceReads }
     if group == "services" && path != "/v1/services" { return .Services }
     .General
 }
@@ -246,6 +249,7 @@ struct Front {
     agent_update_jobs: Vec<Job> = [],
     agent_sign_in_jobs: Vec<Job> = [],
     service_jobs: Vec<Job> = [],
+    service_reads: Vec<Job> = [],
     sign_ins: SignIns = SignIns {},
     /// This program's file, for agents to be started through (`chats/guard.blood`).
     guard: str = "",
@@ -385,7 +389,7 @@ fn Front.rewatch(mut f: Front, i: u64) needs { std.sys.Poll } {
     f.clients[i].watching = want
 }
 
-fn Front.client_ready(mut f: Front, i: u64, e: std.sys.PollEvent) needs { std.sys.Net, std.sys.Poll } {
+fn Front.client_ready(mut f: Front, i: u64, e: std.sys.PollEvent) needs { std.sys.Clock, std.sys.Fs, std.sys.Net, std.sys.Poll } {
     if e.readable || e.hangup || e.error { f.read_client(i) }
     if e.writable && f.clients[i].fd >= 0 { f.flush(i) }
     if f.clients[i].stage is .Listening {
@@ -395,7 +399,7 @@ fn Front.client_ready(mut f: Front, i: u64, e: std.sys.PollEvent) needs { std.sy
     f.settle(i)
 }
 
-fn Front.read_client(mut f: Front, i: u64) needs { std.sys.Net, std.sys.Poll } {
+fn Front.read_client(mut f: Front, i: u64) needs { std.sys.Clock, std.sys.Fs, std.sys.Net, std.sys.Poll } {
     let fd = f.clients[i].fd
     match f.clients[i].stage {
         .Asking | .Leaving => {
@@ -419,7 +423,7 @@ fn Front.read_client(mut f: Front, i: u64) needs { std.sys.Net, std.sys.Poll } {
 }
 
 /// Looks at what has arrived of client `i`'s request, and acts on it once it is whole.
-fn Front.advance(mut f: Front, i: u64) needs { std.sys.Net, std.sys.Poll } {
+fn Front.advance(mut f: Front, i: u64) needs { std.sys.Clock, std.sys.Fs, std.sys.Net, std.sys.Poll } {
     if f.clients[i].stage is .Asking && !f.clients[i].conn.head_checked() {
         let end = std.bytes.find(f.clients[i].conn.rx.view_of(), 0, f.clients[i].conn.rx.len(), b"\r\n\r\n") + 4
         if end <= f.clients[i].conn.rx.len() {
@@ -547,7 +551,7 @@ fn Front.facts(f: Front) -> Facts {
     }
 }
 
-fn Front.dispatch(mut f: Front, i: u64, move request: Request) needs { std.sys.Net, std.sys.Poll } {
+fn Front.dispatch(mut f: Front, i: u64, move request: Request) needs { std.sys.Clock, std.sys.Fs, std.sys.Net, std.sys.Poll } {
     // From here on the connection is bytes we queue ourselves: the answer may come much later.
     f.clients[i].conn.enter_upgraded()
     f.clients[i].conn.tx.clear()
@@ -567,6 +571,8 @@ fn Front.dispatch(mut f: Front, i: u64, move request: Request) needs { std.sys.N
             }
             // Reloading plugins or skills for a project settles the folder its later jobs use.
             if plugin_folder_in(request, f.default_config_dir) is .Some((dir, config_dir)) { f.media.folders.remember(dir, config_dir) }
+            if paid_answer_in(request) is .Some(asked) { f.answer_paid(i, asked); return }
+            f.stop_paid(request)
             if group == "chats" || group == "chat_session_settings" {
                 f.clients[i].chats = true
                 f.chat_jobs.push(.Ask { who: f.name(i), request: move request, facts: f.facts() })
@@ -589,6 +595,7 @@ fn Front.dispatch(mut f: Front, i: u64, move request: Request) needs { std.sys.N
                 .General => f.jobs.push(move job),
                 .AgentStatus => f.agent_status_jobs.push(move job),
                 .Services => f.service_jobs.push(move job),
+                .ServiceReads => f.service_reads.push(move job),
                 .AgentInstall | .AgentSignIn => f.agent_install_jobs.push(move job),
             }
         }
@@ -671,6 +678,7 @@ fn Front.finished(
 /// Ends requests and answers that take too long.
 fn Front.tick(mut f: Front) needs { std.sys.Clock, std.sys.Net, std.sys.Poll } {
     f.end_waiting()
+    f.end_paid()
     for i in 0..f.clients.len() {
         if !(f.clients[i].stage is .Asking) && !(f.clients[i].stage is .Leaving) { continue }
         http.tick(mut f.clients[i].conn, LIMITS, f.now)

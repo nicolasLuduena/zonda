@@ -3,6 +3,9 @@ namespace zondad
 /// How many agents may be installed at once.
 const INSTALL_WORKERS: u64 = 4
 
+/// How many services may be asked at once what there is to choose of them.
+const SERVICE_READERS: u64 = 2
+
 /// How long chats and jobs may take to save and end once the daemon stops.
 const STOP_MS: u64 = 10_000
 
@@ -28,6 +31,10 @@ fn run(mut f: Front, signals: std.sys.SignalWatcher, folder: str, me: Discovery,
     defer { std.sync.Channel.release(move agent_sign_in_jobs) }
     let service_jobs = std.sync.Channel.new<Job>(0)
     defer { std.sync.Channel.release(move service_jobs) }
+    let service_reads = std.sync.Channel.new<Job>(0)
+    defer { std.sync.Channel.release(move service_reads) }
+    let options = std.sync.Shared.new_mutex<OptionsCache>(OptionsCache.new())
+    defer { std.sync.Shared.release_mutex<OptionsCache>(move options) }
     let agent_cells = std.Vec.zeroed_atomic_u64(AGENT_CELLS)
     let secret_jobs = std.sync.Channel.new<SecretRefreshJob>(0)
     defer { std.sync.Channel.release(move secret_jobs) }
@@ -97,8 +104,10 @@ fn run(mut f: Front, signals: std.sys.SignalWatcher, folder: str, me: Discovery,
                 }
             })
         }
-        for n in 0..4u64 {
+        for n in 0..5u64 + SERVICE_READERS {
             workers.push_linear(fork {
+                let op = options.share()
+                defer { std.sync.Shared.release_mutex<OptionsCache>(move op) }
                 let pc = plugin_cache.share()
                 defer { std.sync.Shared.release_mutex<PluginCache>(move pc) }
                 let lk = secrets_lock.share()
@@ -106,8 +115,10 @@ fn run(mut f: Front, signals: std.sys.SignalWatcher, folder: str, me: Discovery,
                 match n {
                     0 => work_secrets(secret_jobs, done, waker),
                     1 => follow_media(live_media, done, waker),
-                    2 => work_services(service_jobs, done, lk, pc, waker),
-                    _ => follow_plugins(live_plugins, done, waker, pc, config_dir),
+                    2 => work_services(service_jobs, done, lk, pc, op, waker),
+                    3 => follow_plugins(live_plugins, done, waker, pc, config_dir),
+                    4 => work_exports(export_jobs, done, waker, export_cancel),
+                    _ => read_services(service_reads, done, op, waker),
                 }
             })
         }
@@ -128,8 +139,7 @@ fn run(mut f: Front, signals: std.sys.SignalWatcher, folder: str, me: Discovery,
         for _ in 0..MAX_ACTIVE_MEDIA_JOBS {
             workers.push_linear(fork { work_media_jobs(media_queue, done, commit_lock, cancels, own.clone(), waker) })
         }
-        workers.push_linear(fork { work_exports(export_jobs, done, waker, export_cancel) })
-        f.turn(signals, folder, me, jobs, agent_status_jobs, agent_install_jobs, agent_update_jobs, agent_sign_in_jobs, service_jobs, agent_cells, secret_jobs, edit_jobs, transcript_jobs, transcript_stop, tool_jobs, media_queue, cancels, export_jobs, export_cancel, chat_jobs, live_media, live_plugins, done)
+        f.turn(signals, folder, me, jobs, agent_status_jobs, agent_install_jobs, agent_update_jobs, agent_sign_in_jobs, service_jobs, service_reads, agent_cells, secret_jobs, edit_jobs, transcript_jobs, transcript_stop, tool_jobs, media_queue, cancels, export_jobs, export_cancel, chat_jobs, live_media, live_plugins, done)
         // A worker may be asking us for something, and nobody answers any more.
         f.hang_up_all()
         // An agent that is only starting cannot be told to stop. The system ends it with us.
@@ -151,6 +161,7 @@ fn run(mut f: Front, signals: std.sys.SignalWatcher, folder: str, me: Discovery,
         std.sync.Channel.close(agent_update_jobs)
         std.sync.Channel.close(agent_sign_in_jobs)
         std.sync.Channel.close(service_jobs)
+        std.sync.Channel.close(service_reads)
         std.sync.Channel.close(secret_jobs)
         std.sync.Channel.close(media_queue)
         for w in move workers { std.tasks.Task.join_ok(move w) }
@@ -222,13 +233,14 @@ fn work_services(
     done: std.sync.Channel<Done>,
     secrets_lock: view std.sync.Shared<std.sync.Mutex<u8>>,
     plugin_cache: view std.sync.Shared<std.sync.Mutex<PluginCache>>,
+    options: view std.sync.Shared<std.sync.Mutex<OptionsCache>>,
     waker: std.sys.Waker,
 ) needs { std.sys.Clock, std.sys.Env, std.sys.Fs, zonda.https_client.HttpsFfi } {
     loop {
         let job = jobs.recv() ?? return
         let .Answer { who, request, facts, .. } = move job else { continue }
         let cfg_dir = facts.chat_config_dir.clone()
-        let answered = answer_services(request, facts, zonda.tools.bundled_service_recipes(), endpoint_policy(), secrets_lock)
+        let answered = answer_services(request, facts, zonda.tools.bundled_service_recipes(), endpoint_policy(), secrets_lock, options)
         if answered.changed_tools {
             // Before anybody hears of it and asks.
             forget_all_plugins(plugin_cache)
@@ -238,6 +250,23 @@ fn work_services(
             match resolve_user_secrets_checked(cfg_dir) { .Loaded { secrets } => secrets, .TransientError { .. } => [] }
         }
         let _ = done.send(Done.Answered { who, reply: answered.reply, refreshes_secrets: answered.changed_secrets, eager_secrets })
+        waker.wake()
+    }
+}
+
+/// Asks services what there is to choose, and fetches samples of their voices. It changes nothing, so it runs beside
+/// everything that does.
+fn read_services(
+    jobs: std.sync.Channel<Job>,
+    done: std.sync.Channel<Done>,
+    options: view std.sync.Shared<std.sync.Mutex<OptionsCache>>,
+    waker: std.sys.Waker,
+) needs { std.sys.Clock, std.sys.Env, std.sys.Fs, zonda.https_client.HttpsFfi } {
+    loop {
+        let job = jobs.recv() ?? return
+        let .Answer { who, request, facts, .. } = move job else { continue }
+        let reply = answer_service_reads(request, facts, zonda.tools.bundled_service_recipes(), endpoint_policy(), options)
+        let _ = done.send(Done.Answered { who, reply, refreshes_secrets: false, eager_secrets: [] })
         waker.wake()
     }
 }
@@ -267,6 +296,7 @@ fn Front.turn(
     agent_update_jobs: std.sync.Channel<Job>,
     agent_sign_in_jobs: std.sync.Channel<Job>,
     service_jobs: std.sync.Channel<Job>,
+    service_reads: std.sync.Channel<Job>,
     agent_cells: Vec<std.sync.Atomic<u64>>,
     secret_jobs: std.sync.Channel<SecretRefreshJob>,
     edit_jobs: std.sync.Channel<EditJob>,
@@ -319,6 +349,8 @@ fn Front.turn(
         for job in move given_sign_ins { let _ = agent_sign_in_jobs.send(move job) }
         let given_services = std.mem.take(mut f.service_jobs)
         for job in move given_services { let _ = service_jobs.send(move job) }
+        let given_reads = std.mem.take(mut f.service_reads)
+        for job in move given_reads { let _ = service_reads.send(move job) }
         let given_secrets = std.mem.take(mut f.secret_jobs)
         for job in move given_secrets { let _ = secret_jobs.send(move job) }
         let given_media = std.mem.take(mut f.media.queue)
@@ -362,7 +394,7 @@ fn Front.turn(
 }
 
 /// Gives one event to whom it is for, if they are still there.
-fn Front.react(mut f: Front, e: std.sys.PollEvent, signals: std.sys.SignalWatcher) needs { std.sys.Net, std.sys.Poll, std.sys.Signals } {
+fn Front.react(mut f: Front, e: std.sys.PollEvent, signals: std.sys.SignalWatcher) needs { std.sys.Fs, std.sys.Clock, std.sys.Net, std.sys.Poll, std.sys.Signals } {
     let raw = e.token.raw
     let slot = raw & 0xffff_ffff
     match raw >> 56 {

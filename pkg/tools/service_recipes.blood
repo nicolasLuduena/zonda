@@ -37,6 +37,62 @@ pub struct LocalServiceSpec {
     pub model_suffix: str
 }
 
+/// The most things to choose from that are read of a service's own list.
+pub const MAX_LISTED_OPTIONS: u64 = 200
+/// The most that a service's own list may weigh.
+pub const MAX_OPTIONS_RESPONSE_BYTES: u64 = 4 * 1024 * 1024
+/// The longest a service may take to list what there is.
+pub const MAX_OPTIONS_TIMEOUT_MS: u64 = 30_000
+
+/// What can be chosen of a service: whose voice speaks, or which model does the work.
+@derive(Copy, Eq, Show, std.Json)
+@std.Json(rename_all: "snake_case")
+pub enum ServiceOptionKind { Voice, Model }
+
+/// One thing to choose that is known without asking the service.
+@derive(Eq, Show, std.Json)
+@std.Json(deny_unknown_fields)
+pub struct ServiceOption {
+    pub id: str
+    pub label: str
+    pub description: Option<str> = .None
+    /// Of a local service: the model file's name between the prefix and the suffix, without what follows a `.` or `-`.
+    pub model: Option<str> = .None
+    /// About how large that file is.
+    pub bytes: Option<u64> = .None
+}
+
+/// How the service itself is asked what there is. It is read like this and in no other way, whichever service it is.
+@derive(Eq, std.Json)
+@std.Json(deny_unknown_fields)
+pub struct ListOptionsSpec {
+    pub url: str
+    pub method: str = "GET"
+    pub headers: Map<str, str>
+    /// Where the list is in the answer. The other fields are paths in one item of it.
+    pub items_path: str
+    pub id_field: str
+    pub label_field: str
+    pub description_field: Option<str> = .None
+    /// A public address of a sample to listen to.
+    pub preview_url_field: Option<str> = .None
+    pub timeout_ms: u64
+    pub max_response_bytes: u64
+    pub max_items: u64 = MAX_LISTED_OPTIONS
+}
+
+/// A choice that a service offers for one of its capabilities.
+@derive(Eq, std.Json)
+@std.Json(deny_unknown_fields)
+pub struct ServiceOptions {
+    pub kind: ServiceOptionKind
+    pub capability: str
+    /// The field of the request that names the model. A voice has its own place, and a local model is a file.
+    pub body_field: Option<str> = .None
+    pub known: Vec<ServiceOption> = []
+    pub list_options: Option<ListOptionsSpec> = .None
+}
+
 /// One service. It has a `key` and a `verify`, or it is `local`.
 @derive(Eq)
 pub struct ServiceRecipe {
@@ -46,6 +102,7 @@ pub struct ServiceRecipe {
     pub key: Option<ServiceKeySpec> = .None
     pub verify: Option<VerifyProbeSpec> = .None
     pub local: Option<LocalServiceSpec> = .None
+    pub options: Vec<ServiceOptions> = []
     pub tools: Vec<MediaToolManifest>
 }
 
@@ -58,6 +115,7 @@ priv struct WrittenRecipe {
     key: Option<ServiceKeySpec> = .None
     verify: Option<VerifyProbeSpec> = .None
     local: Option<LocalServiceSpec> = .None
+    options: Vec<ServiceOptions> = []
     tools: Vec<std.json.Value>
 }
 
@@ -101,6 +159,95 @@ pub fn ServiceRecipe.validate(r: ServiceRecipe, policy: HttpEndpointPolicy) fail
         _ => fail bad_recipe("key", "a service has a key and a probe for it, or is local")
     }
     for tool in r.tools { tool.validate_with_policy(policy)? }
+    let kinds: Vec<ServiceOptionKind> = []
+    for one in r.options {
+        if kinds.contains(one.kind) { fail bad_recipe("options.kind", "a service offers one choice of each kind") }
+        kinds.push(one.kind)
+        one.validate(r, policy)?
+    }
+}
+
+/// The kind of tool that does what the capability says.
+pub fn tool_kind_of(capability: str) -> Option<MediaToolKind> {
+    match capability { "voiceover" => .Some(.AudioSynth), "images" => .Some(.ImageGen), "captions" => .Some(.Transcribe), _ => .None }
+}
+
+priv fn ServiceOptions.validate(o: ServiceOptions, r: ServiceRecipe, policy: HttpEndpointPolicy) fails { ToolError } {
+    if !r.capabilities.contains(o.capability) { fail bad_recipe("options.capability", "the service can't do that") }
+    if o.known.is_empty() && o.list_options is .None { fail bad_recipe("options", "there is nothing to choose") }
+    if o.known.len() > MAX_LISTED_OPTIONS { fail bad_recipe("options.known", "too many to choose from") }
+    let ids: Set<str> = Set.new()
+    for one in o.known {
+        if !is_plain_option_id(one.id) || !ids.insert(one.id.clone()) { fail bad_recipe("options.known.id", "an id must be plain, and there only once") }
+        try { zonda.doc.validate_label(one.label, "service.options.known.label")? } catch { e => fail .Doc(e) }
+        if (one.model is .Some(_)) != (r.local is .Some(_)) { fail bad_recipe("options.known.model", "a model file belongs to a local service, and to each of its choices") }
+        if one.model is .Some(stem) && !is_plain_option_id(stem) { fail bad_recipe("options.known.model", "a model is named, not where it is") }
+    }
+    let is_model = o.kind is .Model
+    let wants_field = is_model && r.local is .None
+    if (o.body_field is .Some(_)) != wants_field { fail bad_recipe("options.body_field", "it is for the model of a service behind HTTP, which needs it") }
+    if o.body_field is .Some(field) {
+        for tool in r.tools {
+            if tool_kind_of(o.capability) != .Some(tool.kind) { continue }
+            if model_of(tool, field) is .None { fail bad_recipe("options.body_field", "the request of the tool has no such text") }
+        }
+    }
+    let .Some(list) = o.list_options else { return }
+    let .Some(key) = r.key else { fail bad_recipe("options.list_options", "a local service has nobody to ask") }
+    validate_http_endpoint_url(list.url, policy)?
+    validate_http_headers(list.headers, "service.options.list_options.headers")?
+    let wanted = "$${secret:${key.secret}}"
+    let uses_key = false
+    for name in list.headers.keys_view() { if (list.headers.lookup(name) ?? "").contains(wanted) { uses_key = true } }
+    if !uses_key { fail bad_recipe("options.list_options.headers", "the request must send the key") }
+    if !(HttpMethod.from_str(list.method) is .Some(.Get)) { fail bad_recipe("options.list_options.method", "a list is only read, with GET") }
+    for path in [list.items_path.clone(), list.id_field.clone(), list.label_field.clone()] { validate_json_path(path, "service.options.list_options")? }
+    if list.description_field is .Some(path) { validate_json_path(path, "service.options.list_options")? }
+    if list.preview_url_field is .Some(path) { validate_json_path(path, "service.options.list_options")? }
+    if list.timeout_ms == 0 || list.timeout_ms > MAX_OPTIONS_TIMEOUT_MS { fail bad_recipe("options.list_options.timeout_ms", "timeout_ms must be within 1..=30000") }
+    if list.max_response_bytes == 0 || list.max_response_bytes > MAX_OPTIONS_RESPONSE_BYTES { fail bad_recipe("options.list_options.max_response_bytes", "max_response_bytes must be within 1..=4194304") }
+    if list.max_items == 0 || list.max_items > MAX_LISTED_OPTIONS { fail bad_recipe("options.list_options.max_items", "max_items must be within 1..=200") }
+}
+
+/// Whether `id` can stand in an address or a body as it is. Unlike a voice's it may have dots, but not two together.
+pub fn is_plain_option_id(id: str) -> bool { !id.starts_with(".") && !id.contains("..") && is_plain_voice_id(id.replace(".", "-")) }
+
+/// What `field` of the tool's request says, when that is a text.
+pub fn model_of(tool: MediaToolManifest, field: str) -> Option<str> {
+    let .Some(.HttpAsync(cfg)) = tool.backend else { return .None }
+    let .Object { keys, values } = cfg.submit.body_template else { return .None }
+    for i in 0..keys.len() { if keys[i] == field && values[i] is .Str { value } { return .Some(value.clone()) } }
+    .None
+}
+
+/// The choice of this kind that the service offers.
+pub fn ServiceRecipe.choice(r: ServiceRecipe, kind: ServiceOptionKind) -> Option<ServiceOptions> {
+    for one in r.options { if one.kind == kind { return .Some(one.clone()) } }
+    .None
+}
+
+/// The tool as it is when `id` is chosen for `choice`. Another service's tool, or an id that isn't plain, changes nothing.
+pub fn MediaToolManifest.with_choice(tool: MediaToolManifest, choice: ServiceOptions, id: str) -> MediaToolManifest {
+    let out = tool.clone()
+    if tool_kind_of(choice.capability) != .Some(tool.kind) { return out }
+    let .Some(.HttpAsync(cfg)) = tool.backend else { return out }
+    let changed = cfg.clone()
+    match choice.kind {
+        .Voice => {
+            if !is_plain_voice_id(id) { return out }
+            changed.submit.default_voice_id = .Some(id.clone())
+        }
+        .Model => {
+            let .Some(field) = choice.body_field else { return out }
+            let .Object { keys, values } = cfg.submit.body_template else { return out }
+            if !is_plain_option_id(id) { return out }
+            let body = std.json.object()
+            for i in 0..keys.len() { body.push(keys[i], if keys[i] == field { std.json.Value.Str { value: id.clone() } } else { values[i].clone() }) }
+            changed.submit.body_template = body.finish()
+        }
+    }
+    out.backend = .Some(.HttpAsync(changed))
+    out
 }
 
 priv fn bad_recipe(field: str, reason: str) -> ToolError { ToolError.InvalidField { field: "service.${field}", reason: reason.clone() } }
@@ -122,7 +269,7 @@ pub fn parse_service_recipes(text: str, policy: HttpEndpointPolicy) -> Vec<Servi
             tools.push(MediaToolManifest.from_json_bytes_with_policy(std.bytes.of_str(one), PluginParseLimits.default(), policy)?)
         }
         let recipe = ServiceRecipe {
-            id: w.id.clone(), name: w.name.clone(), capabilities: w.capabilities.clone(), key: w.key.clone(), verify: w.verify.clone(), local: w.local.clone(), tools,
+            id: w.id.clone(), name: w.name.clone(), capabilities: w.capabilities.clone(), key: w.key.clone(), verify: w.verify.clone(), local: w.local.clone(), options: w.options.clone(), tools,
         }
         recipe.validate(policy)?
         out.push(recipe)

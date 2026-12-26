@@ -5,6 +5,7 @@ namespace zonda_ui
 
 pub enum Order {
     Call { route: str, body: Option<str> }
+    /// Changes a part of what `route` names.
     Patch { route: str, body: str }
     Edit { transaction: str }
     Undo
@@ -66,6 +67,8 @@ priv const ALIVE_MS: u64 = 250
 /// How many calls about agents run at once: a check of each of the four, an install and a sign-in.
 /// Further ones wait for their turn.
 priv const AGENT_CALLS: u64 = 6
+/// How many things of services are looked up at once.
+priv const LOOKS: u64 = 4
 /// How long messages and settings of chats may go on once the window is closed: as long as other
 /// calls may take.
 priv const LAST_CALLS_NS: u64 = 10_000_000_000
@@ -78,12 +81,18 @@ enum Turn {
     Chat(str)
     /// A check, an install or a sign-in: until fewer than [[AGENT_CALLS]] are running.
     Agent
-    /// Connecting a service, which tries a key on the internet, or disconnecting one: the one before it.
+    /// Connecting a service, which tries a key on the internet, disconnecting one, or choosing something
+    /// of it: the one before it.
     Service
+    /// What can be chosen of a service, or a sample of a voice, which the service is asked for: until fewer
+    /// than [[LOOKS]] are running.
+    Look
 }
 
 /// Whether `order` is done beside the worker, and what it waits for then.
 fn turn_of(order: Order) -> Option<Turn> {
+    if order is .Patch { route, .. } { return if route.starts_with("/v1/services/") { .Some(.Service) } else { .None } }
+    if order is .Call { route, body: .None } && route.starts_with("/v1/services/") { return .Some(.Look) }
     let .Call { route, body: .Some(body) } = order else { return .None }
     if zonda.client.agent_call_limit_ms(route) is .Some(_) { return .Some(.Agent) }
     if route == "/v1/services/connect" || route == "/v1/services/disconnect" { return .Some(.Service) }
@@ -96,18 +105,19 @@ fn turn_of(order: Order) -> Option<Turn> {
 
 /// A call that a task of its own makes, so that the worker goes on meanwhile. It is in the list of the
 /// wanted ones until it has ended. Taking it out hangs up.
-priv struct SideCall { id: u64, route: str, body: str, client: zonda.client.DaemonClient }
+priv struct SideCall { id: u64, method: zonda.client.HttpMethod, route: str, body: Option<str>, client: zonda.client.DaemonClient }
 
 /// How one ended.
 priv struct SideReply { id: u64, result: Result<str, zonda.client.ClientError> }
 
 /// What the worker keeps of one.
-priv linear struct SideTask { id: u64, project_dir: Option<str>, turn: Turn, route: str, started: u64, task: std.tasks.Task<(), std.tasks.NoError> }
+priv linear struct SideTask { id: u64, project_dir: Option<str>, turn: Turn, method: str, route: str, started: u64, task: std.tasks.Task<(), std.tasks.NoError> }
 
 priv fn has_turn(running: Vec<SideTask>, turn: Turn) -> bool {
     match turn {
         .Chat(_) | .Service => !running.any(|t| t.turn == turn)
         .Agent => running.count(|t| t.turn is .Agent) < AGENT_CALLS
+        .Look => running.count(|t| t.turn is .Look) < LOOKS
     }
 }
 
@@ -131,8 +141,8 @@ priv fn call_beside(wanted: std.sync.Mutex<Vec<SideCall>>, id: u64, replies: std
     let mine: Option<SideCall> = wanted.with { mut calls => if place_of(calls, id) is .Some(i) { .Some(calls[i].clone()) } else { .None } }
     let .Some(call) = mine else { let _ = replies.send(SideReply { id, result: .Err(.Transport { reason: "cancelled" }) }); return }
     let result = try {
-        if zonda.client.agent_call_limit_ms(call.route) is .Some(_) { call.client.call_agent(call.route, call.body, || is_wanted(wanted, id))? }
-        else { call.client.call_while(.Post, call.route, .Some(call.body.clone()), || is_wanted(wanted, id))? }
+        if zonda.client.agent_call_limit_ms(call.route) is .Some(_) { call.client.call_agent(call.route, call.body.clone() ?? "", || is_wanted(wanted, id))? }
+        else { call.client.call_while(call.method, call.route, call.body.clone(), || is_wanted(wanted, id))? }
     }
     let _ = replies.send(SideReply { id, result: move result })
 }
@@ -247,11 +257,14 @@ fn work(
                 let beside = turn_of(request.order)
                 if beside is .Some(turn) && !has_turn(running, turn) { held.push(move request); continue }
                 if !w.admits(request, mut ws, news) { continue }
-                if beside is .Some(turn) && w.client is .Some(client) && request.order is .Call { route, body: .Some(body) } {
+                if beside is .Some(turn) && w.client is .Some(client) {
                     let id = request.id
-                    wanted.with { mut calls => calls.push(SideCall { id, route: route.clone(), body: body.clone(), client: client.clone() }) }
+                    let route = order_route(request.order)
+                    let method: zonda.client.HttpMethod = match request.order { .Patch { .. } => .Patch, .Call { body: .None, .. } => .Get, _ => .Post }
+                    let body: Option<str> = match request.order { .Patch { body, .. } => .Some(body.clone()), .Call { body, .. } => body.clone(), _ => .None }
+                    wanted.with { mut calls => calls.push(SideCall { id, method, route: route.clone(), body: body.clone(), client: client.clone() }) }
                     running.push_linear(SideTask {
-                        id, project_dir: request.project_dir.clone(), turn: turn.clone(), route: route.clone(), started: std.sys.Clock.now()
+                        id, project_dir: request.project_dir.clone(), turn: turn.clone(), method: order_method(request.order), route: route.clone(), started: std.sys.Clock.now()
                         task: fork { call_beside(wanted, id, replies) }
                     })
                     continue
@@ -267,7 +280,7 @@ fn work(
         }
         // Nobody waits for a check, an install or a sign-in any more. What was sent to a chat still
         // arrives, but a hanging agent does not keep the program.
-        for t in running { if t.turn is .Agent { hang_up(wanted, t.id) } }
+        for t in running { if t.turn is .Agent | .Look { hang_up(wanted, t.id) } }
         let until = std.sys.Clock.now() + LAST_CALLS_NS
         while (wanted.with { mut calls => !calls.is_empty() }) {
             let now = std.sys.Clock.now()
@@ -442,18 +455,18 @@ priv fn Worker.end_call(mut w: Worker, mut running: Vec<SideTask>, move reply: S
     for i in 0..running.len() {
         if running[i].id != id { continue }
         let one = running.swap_remove(i) ?? return
-        let SideTask { project_dir, turn, route, started, task, .. } = move one
+        let SideTask { project_dir, turn, method, route, started, task, .. } = move one
         std.tasks.Task.join_ok(move task)
         if result is .Ok(_) && turn is .Service { w.refresh_trace_secrets() }
         if !is_awaited { return }
         if result is .Err(err) && project_dir is .Some(dir) {
             if !w.has_open(dir) {
-                w.log_daemon("POST", route, false, started, err.message())
+                w.log_daemon(method, route, false, started, err.message())
                 tell(news, News.Done { id, outcome: .Refused { project_dir: dir.clone() } })
                 return
             }
         }
-        w.finish(id, "POST", route, "", started, move result, mut ws, news)
+        w.finish(id, method, route, "", started, move result, mut ws, news)
         return
     }
 }
