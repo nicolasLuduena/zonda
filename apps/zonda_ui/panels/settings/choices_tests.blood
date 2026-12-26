@@ -1,0 +1,250 @@
+/// Choosing voices, models and defaults of the connected services, and listening to samples.
+namespace zonda_ui.panels.settings
+
+priv fn a_connected(id: str, name: str, does: str, needs: bool, voice: str, model: str, for_: str) -> str {
+    "{\"id\":\"$id\",\"name\":\"$name\",\"capabilities\":[$does],\"status\":\"connected\",\"reason\":null,\"needs_key\":$needs,\"has_key\":$needs,\"key_url\":null,\"voice\":$voice,\"model\":$model,\"default_for\":[$for_]}"
+}
+
+/// The daemon's list with ElevenLabs, OpenAI and Whisper connected.
+fn chosen_services(voice: str = "{\"id\":\"v-1\",\"label\":\"Ann\"}", speaks: str = "elevenlabs", asks: bool = true) -> str {
+    let mine = if speaks == "elevenlabs" { "\"voiceover\"" } else { "" }
+    let theirs = if speaks == "elevenlabs" { "\"images\"" } else { "\"images\",\"voiceover\"" }
+    let all: Vec<str> = [
+        a_connected("elevenlabs", "ElevenLabs", "\"voiceover\"", true, voice, "{\"id\":\"m-1\",\"label\":\"Multilingual v2\"}", mine)
+        a_connected("openai", "OpenAI", "\"images\",\"voiceover\"", true, "{\"id\":\"marin\",\"label\":\"Marin\"}", "{\"id\":\"flare\",\"label\":\"GPT Image 2.6 Flare\"}", theirs)
+        a_connected("local_whisper", "Local Whisper", "\"captions\"", false, "null", "{\"id\":\"fast\",\"label\":\"Fast\"}", "\"captions\"")
+    ]
+    "{\"services\":[${std.text.join(all, ",")}],\"ask_before_paid_cloud_jobs\":$asks}"
+}
+
+/// What there is to choose of each.
+priv fn options_said(id: str, reason: str = "null") -> str {
+    let options = match id {
+        "elevenlabs" => "{\"kind\":\"voice\",\"capability\":\"voiceover\",\"reason\":$reason,\"items\":[{\"id\":\"v-1\",\"label\":\"Ann\",\"description\":\"Warm\",\"has_preview\":true,\"installed\":null,\"bytes\":null},{\"id\":\"v-2\",\"label\":\"A voice with quite a long name that its maker thought of on a rainy day in November\",\"description\":\"\",\"has_preview\":true,\"installed\":null,\"bytes\":null},{\"id\":\"v-3\",\"label\":\"Mute\",\"description\":\"\",\"has_preview\":false,\"installed\":null,\"bytes\":null}]},{\"kind\":\"model\",\"capability\":\"voiceover\",\"reason\":null,\"items\":[{\"id\":\"m-1\",\"label\":\"Multilingual v2\",\"description\":\"\",\"has_preview\":false,\"installed\":null,\"bytes\":null},{\"id\":\"m-2\",\"label\":\"Flash v2.5\",\"description\":\"\",\"has_preview\":false,\"installed\":null,\"bytes\":null}]}"
+        "openai" => "{\"kind\":\"voice\",\"capability\":\"voiceover\",\"reason\":null,\"items\":[{\"id\":\"marin\",\"label\":\"Marin\"},{\"id\":\"nova\",\"label\":\"Nova\"}]},{\"kind\":\"model\",\"capability\":\"images\",\"reason\":null,\"items\":[{\"id\":\"flare\",\"label\":\"GPT Image 2.6 Flare\"},{\"id\":\"sunburst\",\"label\":\"GPT Image 2.6 Sunburst\"}]}"
+        _ => "{\"kind\":\"model\",\"capability\":\"captions\",\"reason\":null,\"items\":[{\"id\":\"fast\",\"label\":\"Fast\",\"installed\":true,\"bytes\":148897792},{\"id\":\"balanced\",\"label\":\"Balanced\",\"installed\":false,\"bytes\":488636416},{\"id\":\"accurate\",\"label\":\"Accurate\",\"installed\":true,\"bytes\":1610612736}]}"
+    }
+    "{\"service_id\":\"$id\",\"options\":[$options]}"
+}
+
+fn answer_with_choices(mut app: zonda_ui.Shell, list: str, reason: str = "null") {
+    app.tell(.Some(.Settings), .Answer { tag: app.panels.settings.services.list_tag(), result: .Ok(list.clone()) })
+    for id in ["elevenlabs", "openai", "local_whisper"] { app.tell(.Some(.Settings), .Answer { tag: "$TAG_OPTIONS$id", result: .Ok(options_said(id, reason)) }) }
+}
+
+priv fn Bench.choices(tag: str = "en", w: f32 = 1440.0, h: f32 = 900.0) -> Bench fails { zonda.i18n.Error, zonda.doc.DocError } {
+    let b = Bench.open(true, tag, w, h)?
+    b.s.app.show(.Settings(.Services))
+    b.s.app.settle()
+    answer_with_choices(mut b.s.app, chosen_services())
+    b.rest()
+    b.s.app.errands.clear()
+    b
+}
+
+/// What was asked to be changed since the last look, with its tag, route and body.
+priv fn Bench.changes(mut b: Bench) -> Vec<(str, str, str)> {
+    let out: Vec<(str, str, str)> = []
+    for one in b.s.app.errands { if one.ask is .Patch { tag, route, body } { out.push((tag.clone(), route.clone(), body.clone())) } }
+    b.s.app.errands.clear()
+    out
+}
+
+/// The routes that were read, with their tags.
+priv fn Bench.reads(mut b: Bench) -> Vec<(str, str)> {
+    let out: Vec<(str, str)> = []
+    for one in b.s.app.errands { if one.ask is .Call { tag, route, body: .None, .. } { out.push((tag.clone(), route.clone())) } }
+    b.s.app.errands.clear()
+    out
+}
+
+priv fn Bench.hear(mut b: Bench, tag: str, result: Result<str, str>) { b.s.app.tell(.Some(.Settings), .Answer { tag: tag.clone(), result: result.clone() }); b.rest() }
+
+priv fn Bench.hung_up(b: Bench, on: str) -> bool { b.s.app.errands.any(|one| one.ask == zonda_ui.Ask.CancelCall { tag: on.clone() }) }
+
+test "what can be chosen is asked of the services that work, and of no other" {
+    let b = Bench.services()?
+    answer_with_services(mut b.s.app, some_services("connected", "null", true))
+    b.s.app.settle()
+    assert [route.clone() for (_, route) in b.reads()] == ["/v1/services/elevenlabs/options"]
+    // Another section of the settings needs only the list.
+    b.press("settings-section-look")?
+    b.s.app.errands.clear()
+    answer_with_services(mut b.s.app, some_services("connected", "null", true))
+    b.s.app.settle()
+    assert b.reads().is_empty()
+}
+
+test "a voice and a model are chosen, shown at once and kept by the daemon" {
+    let b = Bench.choices()?
+    assert b.label("btn-service-voice-elevenlabs") == "Default Voice: Ann" && !b.has("service-voices-elevenlabs")
+    b.press("btn-service-voice-elevenlabs")?
+    assert b.has("service-voices-elevenlabs") && b.s.get("service-voice-elevenlabs-v-1")?.selected && !b.has("service-voices-openai")
+    b.press("service-voice-elevenlabs-v-3")?
+    assert !b.has("service-voices-elevenlabs") && b.label("btn-service-voice-elevenlabs") == "Default Voice: Mute"
+    let asked = b.changes()
+    assert asked.len() == 1 && asked[0].1 == "/v1/services/elevenlabs/defaults" && asked[0].2 == "{\"voice_id\":\"v-3\"}"
+    // It has no sample.
+    assert b.s.get("btn-service-sample-elevenlabs")?.disabled && !b.has("btn-service-sample-openai")
+    b.press("service-model-elevenlabs-m-2")?
+    let next = b.changes()
+    assert next.len() == 1 && next[0].2 == "{\"model_id\":\"m-2\"}" && b.s.get("service-model-elevenlabs-m-2")?.selected
+    // The answer to the first change doesn't bring back the model of before.
+    b.hear(asked[0].0, .Ok(chosen_services()))
+    assert b.s.get("service-model-elevenlabs-m-2")?.selected
+    b.hear(next[0].0, .Err("words of the daemon"))
+    assert b.has("service-elevenlabs-fault") && !b.s.tree().json().contains("words of the daemon") && b.reads().any(|one| one.1 == "/v1/services")
+    // What the recipe has is no name for people, but the list may know it.
+    answer_with_choices(mut b.s.app, chosen_services("{\"id\":\"v-1\",\"label\":\"\"}"))
+    b.rest()
+    assert b.label("btn-service-voice-elevenlabs") == "Default Voice: Ann"
+    answer_with_choices(mut b.s.app, chosen_services("{\"id\":\"WQP7\",\"label\":\"\"}"))
+    b.rest()
+    assert b.label("btn-service-voice-elevenlabs") == "Default Voice: Standard voice" && !b.label("btn-service-voice-elevenlabs").contains("WQP7")
+}
+
+test "of the services that do the same one is the default" {
+    let b = Bench.choices()?
+    assert b.s.get("service-default-elevenlabs-voiceover")?.checked && !b.s.get("service-default-openai-voiceover")?.checked
+    assert !b.has("service-default-openai-images") && !b.has("service-default-local_whisper-captions")
+    b.press("service-default-openai-voiceover")?
+    let on = b.changes()
+    assert on.len() == 1 && on[0].1 == "/v1/services/openai/defaults" && on[0].2 == "{\"is_default_for_capability\":{\"voiceover\":true}}"
+    assert b.s.get("service-default-openai-voiceover")?.checked && !b.s.get("service-default-elevenlabs-voiceover")?.checked
+    b.hear(on[0].0, .Ok(chosen_services("null", "openai")))
+    // Whoever switches it off means the other one.
+    b.press("service-default-openai-voiceover")?
+    let off = b.changes()
+    assert off.len() == 1 && off[0].1 == "/v1/services/elevenlabs/defaults" && b.s.get("service-default-elevenlabs-voiceover")?.checked
+}
+
+test "the sizes of Whisper say what is on this computer, and only that can be chosen" {
+    for (tag, fast, missing, here, large) in [("en", "Fast", "Not installed · about 466.0 MB", "142.0 MB", "1.5 GB"), ("es", "Rápido", "Sin instalar · unos 466,0 MB", "142,0 MB", "1,5 GB")] {
+        let b = Bench.choices(tag)?
+        assert b.label("service-model-local_whisper-fast") == fast && b.s.get("service-model-local_whisper-fast")?.selected
+        assert b.s.get("service-model-local_whisper-balanced")?.disabled && b.s.tree().json().contains(missing) && b.s.tree().json().contains(here) && b.s.tree().json().contains(large)
+        b.s.play("[{\"type\": \"wheel\", \"key\": \"settings-content\", \"dy\": -900}]")?
+        b.rest()
+        b.press("service-model-local_whisper-accurate")?
+        let asked = b.changes()
+        assert asked.len() == 1 && asked[0].1 == "/v1/services/local_whisper/defaults" && asked[0].2 == "{\"model_id\":\"accurate\"}"
+    }
+}
+
+test "voices that can't be asked for are said to be old, without the machine's words" {
+    let b = Bench.choices()?
+    answer_with_choices(mut b.s.app, chosen_services(), "\"unreachable\"")
+    b.rest()
+    assert b.has("service-elevenlabs-voices-why") && !b.s.tree().json().contains("unreachable")
+}
+
+/// `ID3`, as the daemon sends it.
+priv fn sample_said(option_id: str) -> str { "{\"service_id\":\"elevenlabs\",\"option_id\":\"$option_id\",\"mime_type\":\"audio/mpeg\",\"audio_base64\":\"SUQz\"}" }
+
+test "a sample is asked for by the name of its voice, and stops with all that can end it" {
+    let b = Bench.choices()?
+    for how in ["again", "other", "section", "search", "close", "disconnect", "daemon"] {
+        for plays in [false, true] {
+            b = Bench.choices()?
+            b.press("btn-service-sample-elevenlabs")?
+            let asked = b.reads()
+            assert asked.len() == 1 && asked[0].1 == "/v1/services/elevenlabs/preview?option_id=v-1" && b.label("btn-service-sample-elevenlabs") == "Stop: Ann"
+            if plays {
+                b.hear(asked[0].0, .Ok(sample_said("v-1")))
+                assert b.s.app.panels.settings.has_sample() && b.s.app.panels.settings.services.sample is .Some(one) && one.plays
+            }
+            match how {
+                "again" => b.press("btn-service-sample-elevenlabs")?
+                "other" => {
+                    b.press("btn-service-voice-elevenlabs")?
+                    b.press("btn-service-sample-elevenlabs-v-2")?
+                    assert b.s.app.panels.settings.services.samples("elevenlabs", "v-2")
+                }
+                "section" => b.press("settings-section-look")?
+                "search" => { b.key("f", CTRL)?; b.write("theme")? }
+                "close" => b.key("Escape")?
+                "disconnect" => b.press("btn-service-disconnect-elevenlabs")?
+                _ => { b.s.app.take_in(.Disconnected { reason: "gone" }); b.rest() }
+            }
+            assert !b.s.app.panels.settings.has_sample() && !b.s.app.panels.settings.services.samples("elevenlabs", "v-1")
+            // One that was still being fetched is hung up on, and what comes of it is not heard.
+            if !plays && how != "daemon" { assert b.hung_up(asked[0].0) }
+            b.hear(asked[0].0, .Ok(sample_said("v-1")))
+            assert !b.s.app.panels.settings.has_sample()
+        }
+    }
+}
+
+/// The player reads a sample on a thread of its own, so its end is waited for, two seconds at most.
+priv fn Bench.wait_until_silent(mut b: Bench) needs { player.Media, std.sys.Clock } {
+    for _ in 0..2_000u64 {
+        let _ = tend_sample(mut b.s.app.panels.settings, 1.0, false)
+        if b.s.app.panels.settings.services.sample is .None { break }
+        std.sys.Clock.sleep(std.time.millis(1))
+    }
+}
+
+test "a sample ends by itself, and one that can't be had or is no sound says so" {
+    provide { player.Media, std.sys.Host } {
+        for said in [sample_said("v-1"), sample_said("v-2"), "{\"service_id\":\"elevenlabs\",\"option_id\":\"v-1\",\"audio_base64\":\"SU*z\"}", "words of the daemon"] {
+            let b = Bench.choices()?
+            b.press("btn-service-sample-elevenlabs")?
+            let tag = b.reads()[0].0.clone()
+            b.hear(tag, if said.starts_with("{") { .Ok(said.clone()) } else { .Err(said.clone()) })
+            // `ID3` alone has no sound in it.
+            b.wait_until_silent()
+            b.rest()
+            assert b.has("service-elevenlabs-fault") && b.label("btn-service-sample-elevenlabs") == "Preview: Ann" && !b.s.tree().json().contains("words of the daemon")
+            assert player.sample_state() is .Nothing
+        }
+    }
+}
+
+test "only what is base64 is taken for it" {
+    for (text, is_) in [("SUQz", "ID3"), ("SUQ=", "ID"), ("SQ==", "I"), ("aGk+Pz8/", "hi>???"), ("", "-"), ("SUQ", "-"), ("S===", "-"), ("SU=z", "-"), ("SU z", "-"), ("SUQ-", "-"), ("SQ==SUQz", "-")] {
+        assert (if base64_bytes(text) is .Some(b) { std.text.from_utf8_lossy(b.view_of()) } else { "-" }) == is_
+    }
+}
+
+test "agents ask before paid jobs unless it is switched off, in the settings of the assistant" {
+    for (tag, words) in [("en", "paid"), ("es", "pagos")] {
+        let b = Bench.choices(tag)?
+        b.key("f", CTRL)?
+        b.write(words)?
+        assert b.found().contains("paid")
+        b.press("settings-result-paid")?
+        assert b.at() == .Some(.Assistant) && b.s.get("settings-paid-switch")?.checked
+        b.s.app.errands.clear()
+        b.press("settings-paid-switch")?
+        let asked = b.changes()
+        assert asked.len() == 1 && asked[0].1 == "/v1/services/settings" && asked[0].2 == "{\"ask_before_paid_cloud_jobs\":false}" && !b.s.get("settings-paid-switch")?.checked
+        b.hear(asked[0].0, .Err("words of the daemon"))
+        assert b.has("settings-paid-fault") && !b.s.tree().json().contains("words of the daemon")
+        b.s.app.tell(.Some(.Settings), .Answer { tag: b.s.app.panels.settings.services.list_tag(), result: .Ok(chosen_services("null", "openai", true)) })
+        b.rest()
+        assert b.s.get("settings-paid-switch")?.checked
+    }
+    // Before the daemon has said how it is, it can't be changed.
+    let b = Bench.open(true)?
+    b.s.app.show(.Settings(.Assistant))
+    b.rest()
+    assert b.s.get("settings-paid-switch")?.disabled
+}
+
+test "voices and models fit in both sizes of the window and in both languages" {
+    for tag in ["en", "es"] {
+        for (w, h) in [(1440.0f32, 900.0f32), (860.0f32, 560.0f32)] {
+            let b = Bench.choices(tag, w, h)?
+            b.press("btn-service-voice-elevenlabs")?
+            b.press("service-voice-elevenlabs-v-2")?
+            b.press("btn-service-voice-elevenlabs")?
+            let place = b.s.get("settings-content")?.rect
+            let tree = b.s.tree()
+            assert tree.warnings == []
+            for e in tree.elements {
+                let name = e.name ?? ""
+                if name.starts_with("service-") || name.starts_with("btn-service") { assert e.rect[0] >= place[0] - 0.5 && e.rect[0] + e.rect[2] <= place[0] + place[2] + 0.5 }
+            }
+        }
+    }
+}

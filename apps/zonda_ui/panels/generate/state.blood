@@ -190,6 +190,8 @@ pub struct MediaToolSummary {
     pub name: str
     pub kind: str
     pub backend_kind: str
+    /// The one that does this kind of work when nobody says which: the daemon says so.
+    pub is_default: bool = false
 }
 
 // --- Image Generation Types & State ---
@@ -291,6 +293,8 @@ pub struct ImageGenDrawerState {
     open: bool = false
     tools: Vec<MediaToolSummary> = []
     selected_tool_id: Option<str> = .None
+    /// Whether the user picked it. If not it follows the default one.
+    is_tool_picked: bool = false
     prompt_input: str = ""
     negative_prompt_input: str = ""
     aspect_ratio: str = "1:1"
@@ -313,14 +317,14 @@ pub fn ImageGenDrawerState.toggle(mut d: ImageGenDrawerState) -> bool {
 pub fn ImageGenDrawerState.tools(d: ImageGenDrawerState) -> Vec<MediaToolSummary> { d.tools.clone() }
 
 /// Replaces the discovered Media Tools list, filtering strictly to `kind == "image_gen"`
-/// and auto-selecting the first configured tool when no valid selection exists.
+/// and auto-selecting the default one, or else the first, unless the user picked one that is still there.
 pub fn ImageGenDrawerState.set_tools(mut d: ImageGenDrawerState, move tools: Vec<MediaToolSummary>) {
     let filtered: Vec<MediaToolSummary> = []
     for t in move tools {
         if t.kind == "image_gen" { filtered.push(move t) }
     }
     d.tools = move filtered
-    let still_valid = if d.selected_tool_id is .Some(sel) {
+    let still_valid = if d.is_tool_picked && d.selected_tool_id is .Some(sel) {
         for t in d.tools {
             if t.id == sel { break true }
         } else {
@@ -330,7 +334,9 @@ pub fn ImageGenDrawerState.set_tools(mut d: ImageGenDrawerState, move tools: Vec
         false
     }
     if !still_valid {
-        d.selected_tool_id = if d.tools.is_empty() { .None } else { .Some(d.tools[0u64].id.clone()) }
+        d.is_tool_picked = false
+        let first = d.tools.find_index(|t| t.is_default) ?? 0
+        d.selected_tool_id = if d.tools.is_empty() { .None } else { .Some(d.tools[first].id.clone()) }
     }
 }
 
@@ -341,6 +347,7 @@ pub fn ImageGenDrawerState.select_tool(mut d: ImageGenDrawerState, tool_id: str)
     for t in d.tools {
         if t.id == tool_id {
             d.selected_tool_id = .Some(tool_id.clone())
+            d.is_tool_picked = true
             return
         }
     }
@@ -905,7 +912,7 @@ pub fn AudioSynthState.clear_for_project_switch(mut a: AudioSynthState) {
     a.last_error = .None
 }
 
-/// Discovers sorted, validated `audio_synth` tool IDs from a `GET /v1/plugins` JSON payload,
+/// Discovers validated `audio_synth` tool IDs from a `GET /v1/plugins` JSON payload, sorted but for the default one, which is first,
 /// rejecting traversal/control characters and capping at `MAX_CATALOG_AUDIO_SYNTH_TOOLS`.
 pub fn discover_audio_synth_tool_ids(plugins_json: str) -> Vec<str> fails { zonda.client.ClientError } {
     let tools = parse_media_tools_from_plugins_json(plugins_json)?
@@ -919,7 +926,16 @@ pub fn discover_audio_synth_tool_ids(plugins_json: str) -> Vec<str> fails { zond
         }
     }
     ids.sort()
+    for t in tools { if t.is_default && t.kind == "audio_synth" && ids.find_index(|id| id == t.id) is .Some(at) { put_first(mut ids, at); break } }
     move ids
+}
+
+/// Item `at` comes to the front, and the others keep their order.
+pub fn put_first(mut ids: Vec<str>, at: u64) {
+    let .Some(one) = ids.try_remove(at) else { return }
+    let all: Vec<str> = [one]
+    for id in ids { all.push(id.clone()) }
+    ids = all
 }
 
 /// Constructs and validates an `AudioSynthRequest` from an active Copy Doc, matching
@@ -1138,6 +1154,7 @@ priv fn read_media_tools_from_plugins(cur: std.json.Cursor) -> Vec<MediaToolSumm
 priv fn read_plugin_media_tool_entry(cur: std.json.Cursor) -> Option<MediaToolSummary> fails { std.json.Bad } {
     let iter = cur
     let result: Option<MediaToolSummary> = .None
+    let is_default = false
     while iter.next_field()? is .Some(f) {
         if f.key_eq("tool") {
             let tool = f.value
@@ -1166,11 +1183,14 @@ priv fn read_plugin_media_tool_entry(cur: std.json.Cursor) -> Option<MediaToolSu
             if id is .Some(i) && name is .Some(n) && kind is .Some(k) {
                 result = .Some(MediaToolSummary { id: move i, name: move n, kind: move k, backend_kind })
             }
+        } else if f.key_eq("is_default") {
+            is_default = f.value.as_bool()?
         } else {
             let _ = f.value.raw()?
         }
     }
-    move result
+    if result is .Some(found) { let one = found.clone(); one.is_default = is_default; return .Some(one) }
+    .None
 }
 
 /// Encodes an `ImageGenRequest` JSON object (omitting `None` / empty fields to match Rust `serde`).

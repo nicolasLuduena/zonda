@@ -24,13 +24,17 @@ struct Service {
     needs_key: bool
     has_key: bool
     key_url: Option<str>
+    voice: Option<Chosen> = .None
+    model: Option<Chosen> = .None
+    /// What it does when nobody names a service.
+    default_for: Vec<str> = []
 }
 
 @derive(std.Json)
-priv struct ServiceList { services: Vec<Service> }
+struct ServiceList { services: Vec<Service>, ask_before_paid_cloud_jobs: bool = true }
 
 @derive(std.Json)
-priv struct ConnectAnswer { connected: bool, reason: Option<str>, services: Vec<Service> }
+priv struct ConnectAnswer { connected: bool, reason: Option<str>, services: Vec<Service>, ask_before_paid_cloud_jobs: bool = true }
 
 fn Service.is_connected(s: Service) -> bool { s.status == "connected" }
 
@@ -55,6 +59,26 @@ pub struct ServicesState {
     /// Goes up with every request for the list, and as a service begins to change and has changed. An answer to an
     /// older request is about how things were before.
     now: u64 = 0
+    /// What can be chosen, by service.
+    options: Map<str, Vec<Choosables>> = Map.new()
+    /// The one whose voices are listed.
+    voices_of: Option<str> = .None
+    sample: Option<Sample> = .None
+    sound: Option<SampleSound> = .None
+    /// Whether agents have to ask before a job that costs money.
+    asks_paid: bool = true
+}
+
+/// What is chosen, by the names of the service and of the thing.
+pub enum ChoiceMsg {
+    /// Shows the voices of a service, or hides them.
+    Voices(str)
+    Voice { service_id: str, id: str, label: str }
+    Model { service_id: str, id: str, label: str }
+    Default { service_id: str, capability: str, on: bool }
+    /// Lets a voice be heard, or stops it.
+    Sample { service_id: str, id: str }
+    AskPaid(bool)
 }
 
 pub enum ServiceMsg {
@@ -66,6 +90,7 @@ pub enum ServiceMsg {
     Disconnect(str)
     OpenKeyPage
     LookAgain
+    Choose(ChoiceMsg)
 }
 
 /// How many of them work.
@@ -116,7 +141,7 @@ fn ServicesState.on(mut s: ServicesState, msg: ServiceMsg, desk: zonda_ui.Desk, 
         .Disconnect(id) => {
             if s.busy is .Some(_) { return }
             let .Some(one) = s.find(id) else { return }
-            s.close()
+            s.leave(mut out)
             let body = try service_body(id, .None, one.needs_key, desk.launch.config_dir)
             if body is .Ok(text) {
                 s.busy = .Some(id.clone())
@@ -126,6 +151,7 @@ fn ServicesState.on(mut s: ServicesState, msg: ServiceMsg, desk: zonda_ui.Desk, 
         }
         .OpenKeyPage => if s.open is .Some(id) && s.find(id) is .Some(one) && one.key_url is .Some(url) { out.ask(.OpenPage { tag: TAG_KEY_PAGE, url: url.clone() }) }
         .LookAgain => s.ask_for_list(desk, mut out)
+        .Choose(act) => s.choose(act, desk, mut out)
     }
 }
 
@@ -156,7 +182,7 @@ priv fn service_body(id: str, key: Option<zonda_ui.panels.providers.SecretInput>
 /// The name of the last request for the list.
 fn ServicesState.list_tag(s: ServicesState) -> str { "$TAG_SERVICES${s.now}" }
 
-priv fn ServicesState.ask_for_list(mut s: ServicesState, desk: zonda_ui.Desk, mut out: zonda_ui.Out) {
+fn ServicesState.ask_for_list(mut s: ServicesState, desk: zonda_ui.Desk, mut out: zonda_ui.Out) {
     if !desk.is_connected() { return }
     let route = try {
         if desk.launch.config_dir is .Some(dir) {
@@ -173,7 +199,7 @@ priv fn ServicesState.ask_for_list(mut s: ServicesState, desk: zonda_ui.Desk, mu
 fn ServicesState.hear(mut s: ServicesState, event: zonda_ui.Event, desk: zonda_ui.Desk, mut out: zonda_ui.Out) {
     match event {
         .OverlayChanged { was, now } => {
-            if now != .Some(.Settings(.Services)) { s.close() }
+            if now != .Some(.Settings(.Services)) { s.leave(mut out) }
             // Another section may have changed the keys.
             let is_here = now == .Some(.Settings(.Services)) && was != now
             if is_here || is_open_in(now) && !is_open_in(was) { s.ask_for_list(desk, mut out) }
@@ -191,18 +217,19 @@ fn ServicesState.hear(mut s: ServicesState, event: zonda_ui.Event, desk: zonda_u
 }
 
 priv fn ServicesState.hear_answer(mut s: ServicesState, tag: str, result: Result<str, str>, desk: zonda_ui.Desk, mut out: zonda_ui.Out) {
+    if s.hear_choice(tag, result, desk, mut out) { return }
     if tag.starts_with(TAG_SERVICES) {
         if tag != s.list_tag() { return }
         let read: Option<ServiceList> = if result is .Ok(body) { try std.json.decode<ServiceList>(body) } else { .None }
         s.has_failed = read is .None
-        if move read is .Some(all) { s.take(move all.services) }
+        if move read is .Some(all) { s.take(move all); s.ask_for_options(desk, mut out) }
     } else if tag == TAG_KEY_PAGE {
         if result is .Err(_) && s.open is .Some(id) { s.fault = .Some(Fault { service_id: id.clone(), reason: "no_browser" }) }
     } else if tag.starts_with(TAG_DISCONNECT) {
         let id = "${tag[TAG_DISCONNECT.len()..]}"
         if !s.end_change(id) { return }
         let read: Option<ServiceList> = if result is .Ok(body) { try std.json.decode<ServiceList>(body) } else { .None }
-        if move read is .Some(all) { s.take(move all.services); return }
+        if move read is .Some(all) { s.take(move all); return }
         s.fault = .Some(Fault { service_id: id, reason: "" })
         s.ask_for_list(desk, mut out)
     } else if tag.starts_with(TAG_CONNECT) {
@@ -213,8 +240,8 @@ priv fn ServicesState.hear_answer(mut s: ServicesState, tag: str, result: Result
         if move read is .Some(got) {
             if got.connected { if s.open == .Some(id.clone()) { s.close() } } else { reason = got.reason ?? "" }
             let is_done = got.connected
-            s.take(move got.services)
-            if is_done { return }
+            s.take(ServiceList { services: move got.services, ask_before_paid_cloud_jobs: got.ask_before_paid_cloud_jobs })
+            if is_done { s.ask_for_options(desk, mut out); return }
         } else { s.ask_for_list(desk, mut out) }
         // Whoever left meanwhile isn't told: nothing was changed. A service without a key has no setup to be open.
         let needs_key = s.find(id) is .Some(one) && one.needs_key
@@ -233,8 +260,9 @@ priv fn ServicesState.end_change(mut s: ServicesState, id: str) -> bool {
     true
 }
 
-priv fn ServicesState.take(mut s: ServicesState, move all: Vec<Service>) {
-    s.list = move all
+fn ServicesState.take(mut s: ServicesState, move all: ServiceList) {
+    s.asks_paid = all.ask_before_paid_cloud_jobs
+    s.list = move all.services
     s.is_loaded = true
     s.has_failed = false
 }
@@ -251,6 +279,9 @@ fn why_not_connected(desk: zonda_ui.Desk, one: Service, reason: str) -> str {
         "missing_binary" => "service-why-program"
         "missing_model" => "service-why-model"
         "no_browser" => "service-why-browser"
+        "no_sample" => "service-why-sample"
+        "not_kept" => "service-why-kept"
+        "missing_size" => "service-why-size"
         _ => "service-why-other"
     }
     let args = zonda.i18n.Args.new()
