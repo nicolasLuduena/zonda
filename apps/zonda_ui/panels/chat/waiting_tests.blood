@@ -1,0 +1,183 @@
+/// Requests made before anybody can answer them, and drafts.
+namespace zonda_ui.panels.chat
+
+priv const PROMPT: str = "/v1/chats/prompt"
+priv const START: str = "/v1/chats/start"
+
+/// A bench with a project whose list of chats has come, with nobody to answer yet.
+priv fn at_chat() -> zonda_ui.panels.connect.Bench fails { zonda.i18n.Error, zonda.doc.DocError } {
+    let b = zonda_ui.panels.connect.Bench.open(true)?
+    tell_chat(mut b, TAG_LIST, .Ok("{\"project_dir\":\"${zonda_ui.panels.connect.DIR}\",\"threads\":[]}"))
+    b
+}
+
+priv fn tell_chat(mut b: zonda_ui.panels.connect.Bench, tag: str, result: Result<str, str>) {
+    b.s.app.tell(.Some(.Chat), .Answer { tag: tag.clone(), result: result.clone() })
+    b.rest()
+}
+
+/// What the chat asked the daemon to do on this route, with the bodies.
+priv fn sent(b: zonda_ui.panels.connect.Bench, route: str) -> Vec<str> {
+    let all: Vec<str> = []
+    for e in b.s.app.errands { if e.from == .Chat && e.ask is .Call { route: r, body: .Some(body), .. } && r == route { all.push(body.clone()) } }
+    all
+}
+
+priv fn type_and_send(mut b: zonda_ui.panels.connect.Bench, text: str) fails { probe.Refused } {
+    b.s.play("[{\"key\": \"chat-composer-input\"}, {\"t\": 0.1, \"type\": \"type\", \"text\": \"$text\", \"every\": 0.01}, {\"t\": 1.5, \"type\": \"key\", \"name\": \"Enter\"}]")?
+    b.rest()
+}
+
+test "a request made before an AI is connected waits, can be removed, and goes out once one is" {
+    let b = at_chat()?
+    b.found("not_installed", "signed_out", "not_installed", "not_installed")
+    type_and_send(mut b, "Make a poster")?
+    type_and_send(mut b, "And a reel")?
+    assert b.s.app.panels.chat.composer_input == "" && b.label("chat-waiting-1-text") == "Make a poster" && b.label("chat-waiting-2-text") == "And a reel"
+    assert b.label("connect-title") == "Which AI should do this?" && sent(b, START).is_empty() && sent(b, PROMPT).is_empty()
+    b.press("chat-waiting-2-remove")?
+    assert b.has("chat-waiting-1") && !b.has("chat-waiting-2") && b.s.tree().warnings == []
+
+    b.press("connect-ai-codex")?
+    assert b.has("chat-waiting-1") && sent(b, START).is_empty()
+    b.answer("/v1/chats/agent-sign-in", "codex", "ready")
+    let calls = sent(b, START)
+    assert calls.len() == 1 && calls[0].contains("\"codex\"") && !b.has("chat-waiting-1")
+}
+
+test "requests that wait go out one by one, and what is being typed stays" {
+    let b = at_chat()?
+    b.found("not_installed", "signed_out", "not_installed", "not_installed")
+    type_and_send(mut b, "First")?
+    type_and_send(mut b, "Second")?
+    b.s.play("[{\"key\": \"chat-composer-input\"}, {\"t\": 0.1, \"type\": \"type\", \"text\": \"half a\", \"every\": 0.01}]")?
+    b.press("connect-ai-codex")?
+    b.answer("/v1/chats/agent-sign-in", "codex", "ready")
+    assert !b.has("chat-waiting-1") && b.has("chat-waiting-2") && b.s.app.panels.chat.composer_input == "half a"
+    assert sent(b, START).len() == 1
+}
+
+test "a request that the daemon doesn't take comes back to the message box" {
+    let b = at_chat()?
+    b.found("not_installed", "signed_out", "not_installed", "not_installed")
+    type_and_send(mut b, "Make a poster")?
+    b.press("connect-ai-codex")?
+    b.answer("/v1/chats/agent-sign-in", "codex", "ready")
+    let tag = ""
+    for e in b.s.app.errands { if e.from == .Chat && e.ask is .Call { tag: t, route, .. } && route == START { tag = t.clone() } }
+    tell_chat(mut b, tag, .Err("the disk is full"))
+    assert b.s.app.panels.chat.composer_input == "Make a poster"
+}
+
+test "asking without a project makes one, and the request waits in it" {
+    let b = zonda_ui.panels.connect.Bench.open(false)?
+    b.found("ready", "not_installed", "not_installed", "not_installed")
+    let out = zonda_ui.Out.new()
+    b.s.app.panels.chat.hold("Make a poster", [], b.s.app.desk, mut out)
+    assert out.asks.len() > 0 && out.asks[0].1 is .NewProject { .. }
+    // It can't be made: the text isn't lost.
+    tell_chat(mut b, TAG_NEW_PROJECT, .Err("no room"))
+    assert b.s.app.panels.chat.waiting.requests.is_empty()
+    b.s.app.take_in(.Opened(zonda_ui.panels.connect.a_picture(true)?))
+    b.rest()
+    assert b.s.app.panels.chat.composer_input == "Make a poster"
+}
+
+test "a draft belongs to its project" {
+    let b = at_chat()?
+    b.found("ready", "not_installed", "not_installed", "not_installed")
+    b.s.play("[{\"key\": \"chat-composer-input\"}, {\"t\": 0.1, \"type\": \"type\", \"text\": \"half a\", \"every\": 0.01}]")?
+    b.s.app.take_in(.Opened(zonda_ui.panels.connect.a_picture(false)?))
+    b.rest()
+    assert b.s.app.panels.chat.composer_input == ""
+    b.s.app.take_in(.Opened(zonda_ui.panels.connect.a_picture(true)?))
+    b.rest()
+    assert b.s.app.panels.chat.composer_input == "half a"
+}
+
+test "drafts and waiting requests outlive the window, for their owner only" {
+    provide { std.sys.SystemFs, std.sys.Env.Snapshot, std.sys.Clock.Live } {
+        let dir = std.path.join(std.sys.Env.var("TMPDIR") ?? "/tmp", "zonda-drafts-${std.sys.Clock.now()}")
+        std.sys.Fs.make_dir_all(dir)?
+        defer { let _ = try std.sys.Fs.remove_tree(dir) }
+        let b = at_chat()?
+        b.s.app.desk.config_dir = .Some(dir.clone())
+        b.found("not_installed", "signed_out", "not_installed", "not_installed")
+        let _ = b.s.app.panels.chat.keep_waiting(1, b.s.app.desk)
+        type_and_send(mut b, "Make a poster")?
+        // It isn't written at every key, but soon.
+        let _ = b.s.app.panels.chat.keep_waiting(2, b.s.app.desk)
+        assert !(std.sys.Fs.exists("$dir/chat_drafts.json") ?? false)
+        let _ = b.s.app.panels.chat.keep_waiting(3_000_000_000, b.s.app.desk)
+        assert std.sys.Fs.stat("$dir/chat_drafts.json")?.mode & 0o777 == 0o600
+        b.s.play("[{\"key\": \"chat-composer-input\"}, {\"t\": 0.1, \"type\": \"type\", \"text\": \"and more\", \"every\": 0.01}]")?
+        b.s.app.panels.chat.close_waiting(b.s.app.desk)
+
+        let next = at_chat()?
+        next.s.app.desk.config_dir = .Some(dir.clone())
+        assert next.s.app.panels.chat.keep_waiting(1, next.s.app.desk)
+        let text = next.s.app.panels.chat.composer_input.clone()
+        // As they were made: the request came first.
+        assert text == "Make a poster and more"
+
+        // A file that somebody spoiled does nothing.
+        std.sys.write_text("$dir/chat_drafts.json", "{\"version\":1,\"drafts\":[{\"project_dir\":\"/p\",\"text\":\"x\",\"run\":\"y\"}]}")?
+        let odd = at_chat()?
+        odd.s.app.desk.config_dir = .Some(dir.clone())
+        let _ = odd.s.app.panels.chat.keep_waiting(1, odd.s.app.desk)
+        assert odd.s.app.panels.chat.composer_input == ""
+    }
+}
+
+/// A window with this config folder, which has read what is kept there.
+priv fn with_folder(has_project: bool, dir: str) -> zonda_ui.panels.connect.Bench needs { std.sys.Fs } fails { zonda.i18n.Error, zonda.doc.DocError } {
+    let b = if has_project { at_chat()? } else { zonda_ui.panels.connect.Bench.open(false)? }
+    b.s.app.desk.config_dir = .Some(dir.clone())
+    b.found("ready", "not_installed", "not_installed", "not_installed")
+    let _ = b.s.app.panels.chat.keep_waiting(1, b.s.app.desk)
+    b
+}
+
+priv fn kept(dir: str, project: str) -> str needs { std.sys.Fs } { std.text.join([one.text.clone() for one in read_kept(dir) if one.project_dir == project], " | ") }
+
+test "what was asked for without a project outlives the window, and no other window wipes it" {
+    provide { std.sys.SystemFs, std.sys.Env.Snapshot, std.sys.Clock.Live } {
+        let dir = std.path.join(std.sys.Env.var("TMPDIR") ?? "/tmp", "zonda-free-drafts-${std.sys.Clock.now()}")
+        std.sys.Fs.make_dir_all(dir)?
+        defer { let _ = try std.sys.Fs.remove_tree(dir) }
+        // Both were there before anything was kept.
+        let other = with_folder(true, dir)?
+        let second = with_folder(false, dir)?
+        let first = with_folder(false, dir)?
+        let out = zonda_ui.Out.new()
+        first.s.app.panels.chat.hold("Make a poster", [], first.s.app.desk, mut out)
+        first.s.app.panels.chat.close_waiting(first.s.app.desk)
+        assert kept(dir, "") == "Make a poster"
+        // One with a project of its own, which wrote nothing without one.
+        type_in(mut other, "half a")?
+        other.s.app.panels.chat.close_waiting(other.s.app.desk)
+        assert kept(dir, "") == "Make a poster" && kept(dir, zonda_ui.panels.connect.DIR) == "half a"
+        // One whose project can't be made. Neither takes the other's place, however often it is written.
+        second.s.app.panels.chat.hold("And a reel", [], second.s.app.desk, mut out)
+        second.s.app.panels.chat.close_waiting(second.s.app.desk)
+        tell_chat(mut second, TAG_NEW_PROJECT, .Err("no room"))
+        second.s.app.panels.chat.hold("In blue", [], second.s.app.desk, mut out)
+        second.s.app.panels.chat.close_waiting(second.s.app.desk)
+        for words in ["Make a poster", "And a reel", "In blue"] { assert kept(dir, "").split(words).len() == 2 }
+
+        // The next window with a project gets all of it, once, and then it is that project's.
+        let next = with_folder(true, dir)?
+        for words in ["Make a poster", "And a reel", "In blue", "half a"] { assert next.s.app.panels.chat.composer_input.split(words).len() == 2 }
+        next.s.app.panels.chat.close_waiting(next.s.app.desk)
+        assert kept(dir, "") == "" && kept(dir, zonda_ui.panels.connect.DIR) == next.s.app.panels.chat.composer_input
+        // Sent or deleted there, it is gone for good.
+        next.s.app.panels.chat.composer_input = ""
+        next.s.app.panels.chat.close_waiting(next.s.app.desk)
+        assert read_kept(dir).is_empty()
+    }
+}
+
+priv fn type_in(mut b: zonda_ui.panels.connect.Bench, text: str) fails { probe.Refused } {
+    b.s.play("[{\"key\": \"chat-composer-input\"}, {\"t\": 0.1, \"type\": \"type\", \"text\": \"$text\", \"every\": 0.01}]")?
+    b.rest()
+}

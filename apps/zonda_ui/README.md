@@ -78,6 +78,31 @@ Good to know:
 
 Light or dark, the panes' widths and the volume are in `<config dir>/window.json` (`window_settings.blood`). The shell writes it after a change, never while a splitter or the volume is held; a window always starts with its sound on; `--look` wins and isn't written. A missing or broken file gives the default. The drafts of copy docs have their own journal.
 
+### Which AI answers
+
+One AI answers for the whole window. `panels/connect` finds, connects and changes it, and everybody reads it in `desk.ai`. The panels tell each other about it with `out.ask(.Ai(wish))` and `.Ai(wish)` in `hear`; `Wish` says who sends what. What a person asks for while nobody can answer waits in `panels/chat/waiting.blood`, by project, and goes out as soon as somebody can. A call about an agent can take minutes: call it off with `out.ask(.CancelCall { tag })`, which also ends it at the daemon.
+
+#### What becomes of a request
+
+It reaches its AI once, or its text and files go back to the project and the chat that they were for. It keeps back only later requests for its own chat. `fate_tests.blood` checks this table.
+
+| | Waits for an AI (`waiting.requests`) | Waits for its project (the same, without `project_dir`) | Its chat is being made, or it is on its way (`sending`) | The AI has it (`waiting.taken`) |
+|---|---|---|---|---|
+| An AI is connected | goes out, one at a time for each chat | waits on | goes on, to the AI it was sent to | goes on |
+| Its project is there | goes out if somebody can answer | now waits for an AI, or goes out | | |
+| Another project is opened | waits until its own is open again | waits on | goes on; if it fails it waits there: in `unsent` for its chat, or in the draft if it has none | goes on; its end is seen when its chat is opened |
+| The daemon goes away | waits, and goes out once it is back | becomes a draft of the next project | holds up nothing any more; its answer still comes, as a rule that it failed | forgotten: the turn on screen says that it failed |
+| The daemon refuses it, or it fails | | becomes a draft of the next project | back into the message box, after what stands there, once its chat is on screen | the turn says so |
+| Nobody is signed in to its AI | waits | waits | the AI that it went to is checked | that AI is told to be signed out. It waits again if that one is in use, and else goes back into the message box |
+| Cancel, or Remove | gone | not shown yet | while its chat is made: back into the message box, and the daemon forgets the empty chat (`discard_empty`). After that the daemon ends the turn; it is told again once it has the message, in case the cancel overtook it | the daemon ends the turn |
+| The window closes | is in the message box of its project next time | is in the message box of the next project | as when it waits | |
+
+Send while the daemon is away follows the same rule: without a connected AI, or behind others that wait, the request waits; with one in use it goes out, which brings the daemon back.
+
+A daemon that died is looked for again by itself, after 1 s, 2 s, 4 s and so on up to every minute (`Comeback` in `bridge.blood`). One that was stopped removed its `daemon.json`, and stays stopped until something is asked of it.
+
+A program that runs without a window looks for agents only with `--check-agents`. To see these states, use fake agents only, as `walk_tests.blood` does (`Lab.open_alone`): the real ones belong to somebody's account.
+
 ### Where each panel is
 
 | Folder | Where |
@@ -88,6 +113,7 @@ Light or dark, the panes' widths and the volume are in `<config dir>/window.json
 | `presets` | right, Edit, while nothing is picked |
 | `inspector` | right, Edit |
 | `chat` | right, Chat: `view`, `view_composer` at the foot, `view_banner` below the tabs; `waits_for_answer` marks the tab |
+| `connect` | `view_block`, between the conversation and the message box; `view_menu`, behind the AI's button (`btn-composer-ai`); `view_start`, the whole window while no project is open |
 | `skills` | over the message box (`skills-popover`), from the button `btn-composer-skills` |
 | `copy_docs` | right, Caption; `view_drafts` when no project is open |
 | `transcript` | right, Transcript, only for what runs in time. Picked words are cut or kept with two buttons; Shift+click or Shift+Enter picks up to a word, Escape picks none |

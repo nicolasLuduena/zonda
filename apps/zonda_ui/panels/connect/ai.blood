@@ -1,0 +1,110 @@
+/// Connecting an AI, and the screen that a person starts on. The AIs go by the names that people know
+/// them by; `zonda.chats.AgentProfileKind` is the program that runs each.
+namespace zonda_ui.panels.connect
+
+pub const TAG_LOOK: str = "ai-look"
+pub const TAG_RUN: str = "ai-run"
+
+/// The AIs to pick from, in the order in which they are offered.
+pub const AIS: [zonda.chats.AgentProfileKind; 4] = [.ClaudeCode, .Codex, .GeminiCli, .OpenCode]
+
+/// What the others see of all this.
+@derive(Copy, Eq, Show)
+pub struct AiNow {
+    /// The AI that answers, or that would once it is connected.
+    who: zonda.chats.AgentProfileKind = .ClaudeCode
+    is_ready: bool = false
+    /// It is still being found out which AIs can be used.
+    is_looking: bool = false
+}
+
+/// What one part of the window tells another about the AIs. `Ask.Ai` brings what the connect panel says
+/// to the chat, and what anybody else says to the connect panel.
+@derive(Eq, Show)
+pub enum Wish {
+    /// From the connect panel: this one answers from now on.
+    Use(zonda.chats.AgentProfileKind)
+    /// From the connect panel: the menu behind the AI's button did its work.
+    CloseMenu
+    /// A request waits, so somebody has to say which AI does it.
+    Pick
+    /// This is what a check inside the project, or a refused request, found out.
+    Seen(zonda_ui.panels.chat.AgentStatusReport)
+}
+
+fn text_key(prefix: str, ai: zonda.chats.AgentProfileKind) -> str {
+    "$prefix-${match ai { .ClaudeCode | .Mock => "claude", .Codex => "chatgpt", .GeminiCli => "gemini", .OpenCode => "opencode" }}"
+}
+
+/// The name that people know it by.
+pub fn ai_name(desk: zonda_ui.Desk, ai: zonda.chats.AgentProfileKind) -> str {
+    if ai == .Mock { return desk.say("chat-agent-mock") }
+    desk.say(text_key("ai-name", ai))
+}
+
+/// Whether Zonda looks for AIs by itself. Without a window it does only when told to, and the agent for
+/// tests is always there.
+pub fn looks_for_ais(desk: zonda_ui.Desk) -> bool {
+    if desk.launch.chat_profile == .Some("mock") { return false }
+    !desk.headless || desk.launch.check_agents
+}
+
+/// Can't be seen, or moves the letters around it: control characters, separators of lines, spaces without
+/// width, marks of direction, fillers, tags.
+priv fn is_hidden(c: u32) -> bool {
+    c < 32 && c != 10 || c >= 127 && c < 160 || c == 0xAD || c == 0x34F || c == 0x61C || c >= 0x200B && c <= 0x200F
+        || c >= 0x2028 && c <= 0x202E || c >= 0x2060 && c <= 0x206F || c == 0xFEFF || c >= 0xE0000 && c <= 0xE007F
+}
+
+/// A letter of a person's name as it may stand in the path of their home folder. Scripts that are read
+/// from right to left aren't here: they would change the order in which a path is seen.
+priv fn is_plain_letter(c: u32) -> bool {
+    c >= 0xC0 && c <= 0x24F && c != 0xD7 && c != 0xF7
+        || c == 0x386 || c >= 0x388 && c <= 0x3FF && c != 0x38B && c != 0x38D && c != 0x3A2 && c != 0x3F6
+        || c >= 0x400 && c <= 0x481 || c >= 0x48A && c <= 0x52F || c >= 0x1E00 && c <= 0x1EFF
+        || c >= 0x3041 && c <= 0x3096 || c >= 0x30A1 && c <= 0x30FA || c >= 0x4E00 && c <= 0x9FFF || c >= 0xAC00 && c <= 0xD7A3
+}
+
+/// What an agent printed, fit to be shown: nothing that can't be seen, and not too long.
+fn clean(text: str, most: u64 = 2000) -> str {
+    let out = ""
+    let at: u64 = 0
+    while at < text.len() && out.len() < most {
+        let one = std.text.decode_char(text, at)
+        if one.len == 0 { break }
+        if !is_hidden(one.c) { out = "$out${text[at..at + one.len]}" }
+        at += one.len
+    }
+    out
+}
+
+/// The command as it is typed in a terminal. Nothing for one that would do more there than run a program,
+/// or something else than what is seen, because the person is asked to paste it.
+fn command_line(command: zonda_ui.panels.chat.AgentTerminalCommand) -> Option<str> {
+    if command.env.len() > 0 { return .None }
+    let words: Vec<str> = [command.program.clone()]
+    for a in command.args { words.push(a.clone()) }
+    let shown: Vec<str> = []
+    for i in 0..words.len() {
+        let word = words[i].clone()
+        if word == "" || word.len() > 1000 { return .None }
+        for c in word.chars() { if !(c >= 32 && c < 127) && !(i == 0 && is_plain_letter(c)) { return .None } }
+        let is_plain = true
+        for b in std.bytes.of_str(word) {
+            let ok = b >= 'a' && b <= 'z' || b >= 'A' && b <= 'Z' || b >= '0' && b <= '9' || b == '/' || b == '.' || b == '-' || b == '_' || b == '@' || b == ':' || b == '=' || b == ','
+            if !ok { is_plain = false }
+        }
+        shown.push(if is_plain { word.clone() } else { "'${word.replace("'", "'\\''")}'" })
+    }
+    if shown.len() > 20 { return .None }
+    .Some(std.text.join(shown, " "))
+}
+
+/// Whether what went wrong is that there is no network, as npm and the agents put it.
+fn is_offline(details: str) -> bool {
+    let low = std.text.ascii_lower_str(details)
+    for sign in ["enotfound", "eai_again", "enetunreach", "ehostunreach", "getaddrinfo", "network is unreachable", "no internet", "could not resolve", "name resolution"] {
+        if low.contains(sign) { return true }
+    }
+    false
+}

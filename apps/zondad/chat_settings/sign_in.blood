@@ -6,6 +6,9 @@ namespace zondad
 /// How long an agent is listened to before we look whether the answer is still wanted.
 const AGENT_LOOK_NS: u64 = 100_000_000
 
+/// How a sign-in ends that waited for its person as long as it may.
+priv const NOBODY_CAME: str = "nobody finished signing in"
+
 /// The folder below the agents folder in which `kind`'s agent is looked at while no project is open.
 fn no_project_folder(kind: zonda.acp.AgentProfileKind) -> str { ".no-project-${kind.as_str()}" }
 
@@ -188,6 +191,8 @@ fn agent_step(mut s: zonda.acp.AcpSession, step: AgentStep, wanted: || -> bool) 
         if is_done { return }
         if std.sys.Clock.now() >= deadline {
             if step is .AskState { return }
+            // These two wait for the person in the browser, and the others only for the agent.
+            if limit_ns == zonda.acp.SIGN_IN_TIMEOUT_NS { fail zonda.acp.AcpError.Protocol { reason: NOBODY_CAME } }
             fail zonda.acp.AcpError.no_answer(method)
         }
     }
@@ -266,7 +271,11 @@ fn chat_agent_sign_in(cfg: ChatSettingsConfig, project: str, req: ChatAgentSignI
     match problem {
         .Some(.Broken { error }) => p.failed(error),
         .Some(.NoBrowser) => p.needs_terminal(),
-        .Some(.StillOut { why }) => p.signed_out(offered, why),
+        .Some(.StillOut { why, is_late }) => {
+            let answer = p.signed_out(offered, why)
+            answer.timed_out = is_late
+            answer
+        }
         .None => {
             // Some agents say that they signed in without having done anything.
             let answer = check_agent(p, wanted)
@@ -279,7 +288,7 @@ fn chat_agent_sign_in(cfg: ChatSettingsConfig, project: str, req: ChatAgentSignI
 
 enum SignInProblem {
     Broken { error: zonda.acp.AcpError }
-    StillOut { why: Option<str> }
+    StillOut { why: Option<str>, is_late: bool }
     /// The agent wanted to open the browser and could not.
     NoBrowser
 }
@@ -341,10 +350,10 @@ fn choose_sign_in(mut s: zonda.acp.AcpSession, method_id: Option<str>, wanted: |
     }
     let .Some(method) = chosen else {
         if method_id is .Some(_) { fail SignInRefusal.UnknownMethod }
-        return (offered, .Over { problem: .StillOut { why: .None } })
+        return (offered, .Over { problem: .StillOut { why: .None, is_late: false } })
     }
     // The answer says what the person has to do instead.
-    if !(method.kind is .Browser) { return (offered, .Over { problem: .StillOut { why: .None } }) }
+    if !(method.kind is .Browser) { return (offered, .Over { problem: .StillOut { why: .None, is_late: false } }) }
     if s.wants_code() { return (offered, .AtStart) }
     match method.terminal {
         .Some(terminal) => (offered, .ByLogin { terminal }),
@@ -371,7 +380,7 @@ fn AgentPlan.sign_in_problem(p: AgentPlan, ended: Result<(), zonda.acp.AcpError>
     match ended {
         .Ok(_) => .None,
         .Err(_) if wants_code => .Some(.NoBrowser),
-        .Err(e) => .Some(.StillOut { why: .Some(unguarded(e, p.profile, p.guard).message()) }),
+        .Err(e) => .Some(.StillOut { why: .Some(unguarded(e, p.profile, p.guard).message()), is_late: e is .Protocol { reason } && reason == NOBODY_CAME }),
     }
 }
 
@@ -400,6 +409,6 @@ fn AgentPlan.run_login(p: AgentPlan, terminal: zonda.acp.AuthTerminal, cwd: str,
             .None => (),
         }
         if !wanted() { fail zonda.acp.AcpError.SessionClosed }
-        if std.sys.Clock.now() >= deadline { fail zonda.acp.AcpError.Protocol { reason: "nobody finished signing in" } }
+        if std.sys.Clock.now() >= deadline { fail zonda.acp.AcpError.Protocol { reason: NOBODY_CAME } }
     }
 }
