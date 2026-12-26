@@ -7,6 +7,7 @@ const PROVIDER: str = r#"
 import base64, http.server, json, os, struct, sys, threading, time, zlib
 c = lambda t, d: struct.pack('>I', len(d)) + t + d + struct.pack('>I', zlib.crc32(t + d))
 PNG = b'\x89PNG\r\n\x1a\n' + c(b'IHDR', struct.pack('>IIBBBBB', 2, 2, 8, 2, 0, 0, 0)) + c(b'IDAT', zlib.compress((b'\0' + b'\x10\x80\xf0' * 2) * 2)) + c(b'IEND', b'')
+CUT = b'\x89PNG\r\n\x1a\n' + c(b'IHDR', struct.pack('>IIBBBBB', 2, 2, 8, 6, 0, 0, 0)) + c(b'IDAT', zlib.compress((b'\0' + b'\x10\x80\xf0\x00' * 2) * 2)) + c(b'IEND', b'')
 polls = {}
 class H(http.server.BaseHTTPRequestHandler):
     def log_message(self, *a): pass
@@ -35,6 +36,26 @@ class H(http.server.BaseHTTPRequestHandler):
         if kind.startswith('sample') and not kind.startswith('sampleb') and not kind.startswith('samplea'): return self.say(200, b'ID3' + b'\0' * 100)
         if kind == 'samplebig': return self.say(200, b'ID3' + b'x' * (2 * 1024 * 1024))
         if kind == 'sampleaway': return self.say(302, '', Location=base + '/sample')
+        # A queue like fal.ai's: the status never holds the result, and a job that failed is completed too.
+        if kind.startswith('queue/'):
+            if not auth.startswith('Key fake-'): return self.say(401, {'detail': 'no ' + auth})
+            app, _, rest = kind[6:].partition('/requests/')
+            if not rest:
+                name = json.loads(body).get('prompt', 'cut').split(' ')[0]
+                return self.say(200, {'status': 'IN_QUEUE', 'request_id': name, 'status_url': 'http://169.254.169.254/', 'response_url': 'http://169.254.169.254/'})
+            name, _, asks = rest.partition('/')
+            if asks == 'status':
+                polls[name] = n = polls.get(name, 0) + 1
+                if n < 3: return self.say(202, {'status': ['', 'IN_QUEUE', 'IN_PROGRESS'][n], 'request_id': name})
+                return self.say(200, {'status': 'COMPLETED', 'request_id': name, **({'error': 'no credit for ' + auth, 'error_type': 'x'} if name == 'refused' else {})})
+            if asks or polls.get(name, 0) < 3: return self.say(400, {'detail': 'still in progress'})
+            if name == 'gone': return self.say(422, {'detail': 'bad input from ' + auth})
+            if name == 'away': return self.say(302, '', Location=base + '/art.png')
+            if name == 'inside': return self.say(200, {'images': [{'url': 'http://169.254.169.254/latest'}]})
+            if name == 'huge': return self.say(200, {'pad': 'x' * 2000000})
+            return self.say(200, {'fal-ai/flux-pro': {'images': [{'url': base + '/art.png'}]}, 'fal-ai/kling-video': {'video': {'url': base + '/art.mp4'}}, 'fal-ai/birefnet': {'image': {'url': base + '/cut.png'}}}[app])
+        if kind == 'art.mp4': return self.say(200, open(os.path.join(os.path.dirname(sys.argv[1]), 'art.mp4'), 'rb').read())
+        if kind == 'cut.png': return self.say(200, CUT)
         if kind == 'art.png': return self.say(200, PNG)
         if kind == 'b64': return self.say(200, {'data': 'data:image/png;base64,' + base64.b64encode(PNG).decode()})
         if kind.startswith('jobs/'):

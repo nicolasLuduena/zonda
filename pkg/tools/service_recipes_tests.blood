@@ -43,11 +43,11 @@ test "raw_binary is read, written again, and refused beside what only JSON has" 
 
 test "the bundled services are valid, and each can do what it says" {
     let recipes = parse_service_recipes(zonda.data.builtin("service_recipes") ?? "", HttpEndpointPolicy.strict())?
-    assert [r.id.clone() for r in recipes] == ["elevenlabs", "openai", "local_whisper"]
+    assert [r.id.clone() for r in recipes] == ["elevenlabs", "openai", "fal", "local_whisper", "local_cutout"]
     assert bundled_service_recipes() == recipes
     for r in recipes {
         for c in r.capabilities {
-            let kind: MediaToolKind = match c { "voiceover" => .AudioSynth, "images" => .ImageGen, _ => .Transcribe }
+            let kind: MediaToolKind = match c { "voiceover" => .AudioSynth, "images" => .ImageGen, "video" => .VideoGen, "cutout" => .MatteSegment, _ => .Transcribe }
             assert r.tools.any(|t| t.kind == kind)
         }
         for t in r.tools {
@@ -57,6 +57,32 @@ test "the bundled services are valid, and each can do what it says" {
             assert cfg.result.response_mode == .RawBinary && cfg.submit.default_voice_id.is_some()
         }
     }
+}
+
+test "fal.ai is asked in its queue with one key and within bounds, and says that it costs much" {
+    let recipes = bundled_service_recipes()
+    assert [r.id.clone() for r in recipes if r.high_cost] == ["fal"]
+    let fal = recipes[2]
+    assert fal.key is .Some(key) && key.secret == "fal_api_key" && key.url == "https://fal.ai/dashboard/keys"
+    assert fal.tools.len() == 3
+    for t in fal.tools {
+        let .Some(.HttpAsync(cfg)) = t.backend else { assert false; return }
+        let .Some(poll) = cfg.poll else { assert false; return }
+        for headers in [cfg.submit.headers.clone(), poll.headers.clone()] { assert headers.lookup("Authorization") == .Some("Key $${secret:fal_api_key}") && headers.len() == 1 }
+        let result = poll.result_url_template ?? ""
+        // The status and the result belong to the app, not to the model in it.
+        assert poll.url_template == "$result/status" && result.ends_with("/requests/{job_id}") && cfg.submit.url.starts_with(result.replace("requests/{job_id}", ""))
+        assert poll.interval_ms * poll.max_attempts.to_u64() <= cfg.timeout_ms && cfg.timeout_ms <= MAX_MEDIA_TOOL_TIMEOUT_MS
+        assert read_tool(t.to_json_str())? == t
+    }
+}
+
+test "Local Cutout starts one program with a list of arguments, and needs no model" {
+    let recipe = bundled_service_recipes()[4]
+    assert recipe.local is .Some(local) && local.binary == "rembg" && local.builtin_tool is .None && !local.needs_model()
+    assert recipe.tools.len() == 1
+    let .Subprocess(cfg) = recipe.tools[0].effective_backend() else { assert false; return }
+    assert cfg.binary == "rembg" && cfg.args_template == ["i", "{input_path}", "{output_path}"] && cfg.env.is_empty()
 }
 
 test "a recipe that is wrong is refused" {
@@ -74,6 +100,15 @@ test "a recipe that is wrong is refused" {
         ("\"secret\":\"elevenlabs_api_key\"", "\"secret\":\"another_key\""),
         ("\"id\":\"openai\"", "\"id\":\"elevenlabs\""),
         ("[\"captions\"]", "[\"transcribe\"]"),
+        ("\"high_cost\":true", "\"high_cost\":1"),
+        ("\"high_cost\":true", "\"costly\":true"),
+        ("\"capabilities\":[\"cutout\"]", "\"capabilities\":[\"cutout\"],\"high_cost\":true"),
+        ("\"local\":{\"binary\":\"rembg\"}", "\"local\":{\"binary\":\"sh -c rembg\"}"),
+        ("\"local\":{\"binary\":\"rembg\"}", "\"local\":{\"binary\":\"bash\"}"),
+        ("\"local\":{\"binary\":\"rembg\"}", "\"local\":{\"binary\":\"another\"}"),
+        ("https://queue.fal.run/fal-ai/birefnet/requests/{job_id}\"", "http://queue.fal.run/fal-ai/birefnet/requests/{job_id}\""),
+        ("https://queue.fal.run/fal-ai/birefnet/requests/{job_id}\"", "https://{job_id}.fal.run/requests\""),
+        ("https://queue.fal.run/fal-ai/birefnet/requests/{job_id}\"", "https://10.0.0.1/requests/{job_id}\""),
         ("\"builtin_tool\":\"whisper\"", "\"builtin_tool\":\"none\""),
         ("https://api.elevenlabs.io/v2/voices", "http://api.elevenlabs.io/v2/voices"),
         ("https://api.elevenlabs.io/v2/voices", "https://169.254.169.254/v2/voices"),

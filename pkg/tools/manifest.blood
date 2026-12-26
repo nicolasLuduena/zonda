@@ -285,7 +285,11 @@ pub struct HttpPollSpec {
     pub progress_path: Option<str> = .None
     pub succeeded_values: Vec<str>
     pub failed_values: Vec<str>
+    /// Where the reason of a failure is. With a `result_url_template`, a text there means failure whatever the status says.
     pub error_path: Option<str> = .None
+    /// Where the result is asked for once the job is done, when the answer about its status doesn't hold it.
+    /// It gets the same headers.
+    pub result_url_template: Option<str> = .None
 }
 
 /// What the provider answers a submitted job with: a JSON text that holds or names the artifact, or the
@@ -319,6 +323,20 @@ pub struct HttpAsyncBackendConfig {
     pub timeout_ms: u64
     pub max_response_bytes: u64
     pub max_download_bytes: u64
+}
+
+/// An address about a submitted job, in which only `{job_id}` may stand open, and never in what says whose it is.
+priv fn validate_job_url_template(url: str, name: str, has_job_id: bool, policy: HttpEndpointPolicy) fails { ToolError } {
+    if split_once(url, "://") is .Some((scheme, after_scheme)) {
+        let authority = "${after_scheme[0..find_any_3(after_scheme, '/', '?', '#')]}"
+        if scheme.contains("{") || scheme.contains("}") || authority.contains("{") || authority.contains("}") {
+            fail .InvalidField { field: "media_tool.backend.poll.${name}", reason: "template placeholders such as {job_id} are forbidden in URL scheme or authority" }
+        }
+    }
+    validate_http_endpoint_url(url.replace("{job_id}", "job-placeholder"), policy)?
+    if url.contains("{job_id}") && !has_job_id {
+        fail .InvalidField { field: "media_tool.backend.submit.job_id_path", reason: "submit.job_id_path is required when poll.${name} references {job_id}" }
+    }
 }
 
 pub fn HttpAsyncBackendConfig.validate(
@@ -359,27 +377,9 @@ pub fn HttpAsyncBackendConfig.validate(
     }
 
     if cfg.poll is .Some(poll_spec) {
-        if split_once(poll_spec.url_template, "://") is .Some((scheme, after_scheme)) {
-            let authority_end = find_any_3(after_scheme, '/', '?', '#')
-            let authority = "${after_scheme[0..authority_end]}"
-            if scheme.contains("{")
-                || scheme.contains("}")
-                || authority.contains("{")
-                || authority.contains("}")
-            {
-                fail .InvalidField {
-                    field: "media_tool.backend.poll.url_template",
-                    reason: "template placeholders such as {job_id} are forbidden in URL scheme or authority",
-                }
-            }
-        }
-        let expanded_url = poll_spec.url_template.replace("{job_id}", "job-placeholder")
-        validate_http_endpoint_url(expanded_url, policy)?
-        if poll_spec.url_template.contains("{job_id}") && cfg.submit.job_id_path.is_none() {
-            fail .InvalidField {
-                field: "media_tool.backend.submit.job_id_path",
-                reason: "submit.job_id_path is required when poll.url_template references {job_id}",
-            }
+        validate_job_url_template(poll_spec.url_template, "url_template", cfg.submit.job_id_path.is_some(), policy)?
+        if poll_spec.result_url_template is .Some(result_url) {
+            validate_job_url_template(result_url, "result_url_template", cfg.submit.job_id_path.is_some(), policy)?
         }
         validate_http_headers(poll_spec.headers, "media_tool.backend.poll.headers")?
         if poll_spec.interval_ms < MIN_HTTP_POLL_INTERVAL_MS
@@ -1682,6 +1682,9 @@ priv fn write_poll_spec(p: HttpPollSpec, mut w: std.json.Writer) {
     if p.error_path is .Some(ep) {
         w.field_str("error_path", ep)
     }
+    if p.result_url_template is .Some(url) {
+        w.field_str("result_url_template", url)
+    }
     w.end_object()
 }
 
@@ -2105,6 +2108,7 @@ priv fn read_poll_spec(mut r: zonda.doc.JsonReader) -> HttpPollSpec fails { zond
     let succeeded_values: Option<Vec<str>> = .None
     let failed_values: Option<Vec<str>> = .None
     let error_path: Option<str> = .None
+    let result_url_template: Option<str> = .None
     let seen: Set<str> = Set.new()
 
     let first = true
@@ -2124,6 +2128,7 @@ priv fn read_poll_spec(mut r: zonda.doc.JsonReader) -> HttpPollSpec fails { zond
             "succeeded_values" => succeeded_values = .Some(read_string_vec(mut r)?),
             "failed_values" => failed_values = .Some(read_string_vec(mut r)?),
             "error_path" => error_path = read_opt_str(mut r)?,
+            "result_url_template" => result_url_template = read_opt_str(mut r)?,
             _ => fail zonda.doc.malformed(.Data, "unknown field `$key`"),
         }
     }
@@ -2144,6 +2149,7 @@ priv fn read_poll_spec(mut r: zonda.doc.JsonReader) -> HttpPollSpec fails { zond
         succeeded_values: sv,
         failed_values: fv,
         error_path,
+        result_url_template,
     }
 }
 

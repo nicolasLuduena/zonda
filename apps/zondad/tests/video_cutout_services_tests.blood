@@ -1,0 +1,220 @@
+// fal.ai and Local Cutout: connecting them, running their jobs, and which service does what when several can.
+namespace zondad
+
+/// The bundled services, with fal.ai's queue and probe at `p`. The rest of each request is as it is shipped.
+fn queue_at(p: Provider) -> Vec<zonda.tools.ServiceRecipe> {
+    let out: Vec<zonda.tools.ServiceRecipe> = []
+    for r in services_at(p, "200") {
+        let one = r.clone()
+        if one.id == "fal" { for i in 0..one.tools.len() { let tool = one.tools[i].clone(); set_backend(mut tool, |cfg| queue_backend_at(p, cfg)); one.tools[i] = tool } }
+        out.push(one)
+    }
+    out
+}
+
+fn queue_backend_at(p: Provider, cfg: zonda.tools.HttpAsyncBackendConfig) -> zonda.tools.HttpAsyncBackendConfig {
+    let c = cfg.clone()
+    c.submit.url = c.submit.url.replace("https://queue.fal.run", "${p.base}/queue")
+    if cfg.poll is .Some(poll) {
+        let one = poll.clone()
+        one.url_template = one.url_template.replace("https://queue.fal.run", "${p.base}/queue")
+        if poll.result_url_template is .Some(url) { one.result_url_template = .Some(url.replace("https://queue.fal.run", "${p.base}/queue")) }
+        one.interval_ms = 100
+        c.poll = .Some(one)
+    }
+    c
+}
+
+fn fal_spec(p: Provider, name: str, tool: zonda.tools.MediaToolManifest, params: Map<str, std.json.Value>) -> MediaJobSpec needs { std.sys.Fs } fails { std.sys.IoError, zonda.doc.DocError } {
+    MediaJobSpec { project_dir: job_project(p.root, name)?, config_dir: p.config.clone(), tool: tool.clone(), params: params.clone(), policy: zonda.tools.HttpEndpointPolicy.allow_loopback_for_tests() }
+}
+
+/// The body that the provider got in the request to `path`.
+fn body_sent_to(p: Provider, path: str) -> str needs { std.sys.Fs } fails { std.sys.IoError, std.Malformed, std.json.Bad, Failure } {
+    for line in std.sys.Fs.read_text(p.log)?.trim().split("\n") { if line.contains("\"ask\": \"POST /queue/${path}\"") { return std.json.Cursor.new(std.bytes.of_str(line)).str_or("body", "")? } }
+    fail Failure { message: "nobody asked ${path}" }
+}
+
+test "fal.ai is connected with one key, and then makes a picture, a video and a cutout in its queue" {
+    provide { std.sys.Host, std.tasks.PoolTasks, media_import.MediaImportFfi, zonda.https_client.HttpsFfi } {
+        let td = std.test.TempDir.with_prefix("zondad_fal_good_")?
+        defer std.test.TempDir.close_quiet(move td)
+        let (child, p) = start_provider(td.path(), JOB_SECRET)?
+        defer { std.sys.IoChild.abort(move child) }
+        std.sys.Fs.write(std.path.join(td.path(), "art.mp4"), std.sys.Fs.read("tests/fixtures/media_quads_1fps.mp4")?)?
+        let recipes = queue_at(p)
+
+        let refused = ask_services(.Post, "/v1/services/connect", connect_body("fal", OLD_KEY), p.config, services_at(p, "401"))
+        assert std.json.decode<ConnectServiceResponse>(refused.reply.body)?.reason == .Some("invalid_key") && !refused.changed_tools && !refused.changed_secrets
+        let answer = ask_services(.Post, "/v1/services/connect", connect_body("fal", SERVICE_KEY), p.config, recipes)
+        let fal = status_of(answer.reply, "fal")?
+        assert answer.changed_tools && fal.status == "connected" && fal.high_cost && fal.capabilities == ["images", "video", "cutout"] && fal.default_for == fal.capabilities
+        assert !status_of(answer.reply, "openai")?.high_cost && !answer.reply.body.contains(SERVICE_KEY)
+        assert std.sys.Fs.read_text(p.log)?.contains("Key ${SERVICE_KEY}\"")
+
+        let tools = recipes[2].tools.clone()
+        let picture = text_params([("prompt", "cat on a mat"), ("aspect_ratio", "9:16")])
+        picture.insert("seed", number_param("7"))
+        let source = std.path.join(td.path(), "source.jpg")
+        std.sys.Fs.write(source, [0xFFu8, 0xD8, 0xFF, 1])?
+        for (i, params, app, model, ending) in [
+            (0u64, picture, "fal-ai/flux-pro", "v1.1-ultra", ".png"),
+            (1, text_params([("prompt", "film of rain"), ("duration_secs", "8")]), "fal-ai/kling-video", "v3/pro/text-to-video", ".mp4"),
+            (2, Map.new(), "fal-ai/birefnet", "v2", ".png"),
+        ] {
+            let spec = fal_spec(p, "good-${i}", tools[i], params)?
+            if i == 2 { spec.media_path = .Some(source.clone()) }
+            let t = try_spec(spec, "200 OK", "{\"revision\":3}", || false)?
+            let .Succeeded { relative_path, .. } = t.outcome else { assert "${i}" == "failed"; return }
+            assert relative_path.ends_with(ending) && t.assets == 1 && t.left == 0 && !t.asked.contains(SERVICE_KEY)
+            let body = body_sent_to(p, "$app/$model")?
+            assert body == match i {
+                0 => "{\"aspect_ratio\":\"9:16\",\"num_images\":1,\"output_format\":\"png\",\"prompt\":\"cat on a mat\",\"seed\":7}",
+                1 => "{\"duration\":\"8\",\"generate_audio\":false,\"prompt\":\"film of rain\"}",
+                _ => "{\"image_url\":\"data:image/jpeg;base64,/9j/AQ==\",\"output_format\":\"png\"}",
+            }
+            let name = match i { 0 => "cat", 1 => "film", _ => "cut" }
+            let asked = std.sys.Fs.read_text(p.log)?
+            // It asked until the job was done, once for the result, and never the addresses that the answer named.
+            assert asked.split("GET /queue/$app/requests/$name/status\"").len() == 4 && asked.split("GET /queue/$app/requests/$name\"").len() == 2
+        }
+        // Whoever holds the files gets no key.
+        for line in std.sys.Fs.read_text(p.log)?.trim().split("\n") { if line.contains("GET /art") || line.contains("GET /cut") { assert !line.contains("fake-") } }
+    }
+}
+
+test "a job that fails in fal.ai's queue changes nothing, and tells why without the key" {
+    provide { std.sys.Host, std.tasks.PoolTasks, media_import.MediaImportFfi, zonda.https_client.HttpsFfi } {
+        let td = std.test.TempDir.with_prefix("zondad_fal_bad_")?
+        defer std.test.TempDir.close_quiet(move td)
+        let (child, p) = start_provider(td.path(), JOB_SECRET)?
+        defer { std.sys.IoChild.abort(move child) }
+        let recipes = queue_at(p)
+        assert ask_services(.Post, "/v1/services/connect", connect_body("fal", SERVICE_KEY), p.config, recipes).changed_tools
+        let tool = recipes[2].tools[0].clone()
+        for (name, expected) in [
+            ("refused", "transport error: no credit for Key [REDACTED]"), ("gone", "status 422"), ("away", "status 302"), ("inside", "plain http:// is forbidden"), ("huge", "exceeds maximum allowed size"), ("../x", "unsafe remote job_id"),
+        ] {
+            let t = try_spec(fal_spec(p, "bad-${name.replace("/", "")}", tool, text_params([("prompt", name)]))?, "", "", || false)?
+            let .Failed { reason } = t.outcome else { assert name == "failed"; return }
+            if !reason.contains(expected) { assert reason == expected }
+            assert !reason.contains("fake-") && t.assets == 0 && t.left == 0
+        }
+        // It ends after as many questions as the tool allows.
+        let brief = tool.clone()
+        set_backend(mut brief, |cfg: zonda.tools.HttpAsyncBackendConfig| { let c = cfg.clone(); if cfg.poll is .Some(poll) { let few = poll.clone(); few.max_attempts = 2u32; c.poll = .Some(few) }; c })
+        assert try_spec(fal_spec(p, "brief", brief, text_params([("prompt", "slow")]))?, "", "", || false)?.outcome is .Failed { reason } && reason.contains("maximum attempts (2)")
+        assert !std.sys.Fs.read_text(p.log)?.contains("GET /art.png")
+    }
+}
+
+/// Stands in for rembg: notes how it was called and leaves a cutout.
+const FAKE_REMBG: str = r#"#!/usr/bin/python3
+import os, struct, sys, zlib
+c = lambda t, d: struct.pack('>I', len(d)) + t + d + struct.pack('>I', zlib.crc32(t + d))
+open(os.path.join(os.path.dirname(os.path.abspath(__file__)), 'called'), 'a').write('|'.join(sys.argv[1:]) + '\n')
+assert sys.argv[1] == 'i' and open(sys.argv[2], 'rb').read()
+open(sys.argv[3], 'wb').write(b'\x89PNG\r\n\x1a\n' + c(b'IHDR', struct.pack('>IIBBBBB', 2, 2, 8, 6, 0, 0, 0)) + c(b'IDAT', zlib.compress((b'\0' + b'\x10\x80\xf0\x00' * 2) * 2)) + c(b'IEND', b''))
+"#
+
+/// The bundled services, where Local Cutout starts the program at `binary`.
+fn cutout_with(binary: str) -> Vec<zonda.tools.ServiceRecipe> {
+    let out: Vec<zonda.tools.ServiceRecipe> = []
+    for r in zonda.tools.bundled_service_recipes() {
+        let one = r.clone()
+        if r.id == "local_cutout" && r.local is .Some(local) {
+            let near = local.clone()
+            near.binary = binary.clone()
+            one.local = .Some(near)
+            let tool = one.tools[0].clone()
+            if tool.backend is .Some(.Subprocess(cfg)) { let own = cfg.clone(); own.binary = binary.clone(); tool.backend = .Some(.Subprocess(own)) }
+            one.tools[0] = tool
+        }
+        out.push(one)
+    }
+    out
+}
+
+test "Local Cutout needs a plain program that may be run, and gets its arguments one by one" {
+    provide { std.sys.Host, std.tasks.PoolTasks, media_import.MediaImportFfi, zonda.https_client.HttpsFfi } {
+        let td = std.test.TempDir.with_prefix("zondad_rembg_")?
+        defer std.test.TempDir.close_quiet(move td)
+        let dir = std.path.join(td.path(), "own")
+        std.sys.Fs.create_dir_mode(dir, 0o700u32)?
+        let bin = std.path.join(td.path(), "bin")
+        std.sys.Fs.make_dir_all(bin)?
+        let rembg = std.path.join(bin, "rembg")
+        let linked = std.path.join(bin, "linked")
+        let source = std.path.join(td.path(), "my $(touch x) photo.png")
+        put_text(source, "picture")?
+        put_text(rembg, FAKE_REMBG)?
+        std.sys.Fs.symlink(rembg, linked)?
+        let body = "{\"service_id\":\"local_cutout\"}"
+
+        for (binary, reason) in [(std.path.join(bin, "none"), "missing_binary"), (rembg.clone(), "missing_binary"), (linked.clone(), "linked_binary"), (bin.clone(), "missing_binary")] {
+            let recipes = cutout_with(binary)
+            let no = ask_services(.Post, "/v1/services/connect", body, dir, recipes)
+            assert std.json.decode<ConnectServiceResponse>(no.reply.body)?.reason == .Some(reason.clone()) && !no.changed_tools
+            assert status_of(no.reply, "local_cutout")?.reason == .Some(reason.clone())
+            // Nor does a job start it that was planned before.
+            let t = try_spec(cutout_job(td.path(), dir, "no-${binary.len()}-${reason}", recipes, source)?, "", "", || false)?
+            assert t.outcome is .Failed { .. } && t.assets == 0 && t.left == 0
+        }
+        set_mode(rembg, 0o700u32)?
+        assert std.json.decode<ConnectServiceResponse>(ask_services(.Post, "/v1/services/connect", body, dir, cutout_with(linked)).reply.body)?.reason == .Some("linked_binary")
+        assert try_spec(cutout_job(td.path(), dir, "linked", cutout_with(linked), source)?, "", "", || false)?.outcome is .Failed { .. }
+        assert !std.sys.Fs.exists(std.path.join(bin, "called"))?
+
+        let recipes = cutout_with(rembg)
+        let yes = ask_services(.Post, "/v1/services/connect", body, dir, recipes)
+        let now = status_of(yes.reply, "local_cutout")?
+        assert yes.changed_tools && now.status == "connected" && !now.needs_key && !now.high_cost && now.default_for == ["cutout"] && now.model is .None
+        let t = try_spec(cutout_job(td.path(), dir, "yes", recipes, source)?, "200 OK", "{\"revision\":3}", || false)?
+        assert t.outcome is .Succeeded { .. } && t.assets == 1 && t.left == 0
+        let called = std.sys.Fs.read_text(std.path.join(bin, "called"))?.trim().split("|")
+        assert called.len() == 3 && called[0] == "i" && called[1].ends_with(".png") && called[2].ends_with(".png")
+        // By its name it is looked for on the `PATH`, and only there.
+        let local = recipes[4].local ?? fail Failure { message: "no local service" }
+        local.binary = "rembg"
+        for (path, found) in [(bin.clone(), true), ("bin:/nowhere", false)] {
+            let env: std.sys.EnvMap = std.sys.EnvMap.from([("PATH", path.clone())]) ?? fail Failure { message: "no environment" }
+            provide { std.sys.Env.Fixed(env) } { assert (try_local_service(local, dir) is .None) == found }
+        }
+    }
+}
+
+fn cutout_job(root: str, config_dir: str, name: str, recipes: Vec<zonda.tools.ServiceRecipe>, source: str) -> MediaJobSpec needs { std.sys.Fs } fails { std.sys.IoError, zonda.doc.DocError } {
+    MediaJobSpec { project_dir: job_project(root, name)?, config_dir: config_dir.clone(), tool: recipes[4].tools[0].clone(), params: Map.new(), media_path: .Some(source.clone()) }
+}
+
+test "of several services that can do it, the one that the list names does it, until another is chosen" {
+    provide { std.sys.Host, std.tasks.PoolTasks, zonda.https_client.HttpsFfi } {
+        let td = std.test.TempDir.with_prefix("zondad_many_")?
+        defer std.test.TempDir.close_quiet(move td)
+        let dir = std.path.join(td.path(), "own")
+        connect_all(dir, ["fal", "local_cutout", "openai"])?
+        let project = job_project(td.path(), "project")?
+        let strict = zonda.tools.HttpEndpointPolicy.strict()
+        let recipes = zonda.tools.bundled_service_recipes()
+        let options = std.sync.Shared.new_mutex<OptionsCache>(OptionsCache.new())
+        defer { std.sync.Shared.release_mutex<OptionsCache>(move options) }
+        // Nobody chose. Zonda's own starter for videos has no provider, so it never goes first.
+        for (chosen, images, cutout) in [("", "fal", "fal"), ("openai:images", "openai", "fal"), ("local_cutout:cutout", "openai", "local_cutout"), ("fal:cutout", "openai", "fal"), ("fal:images", "fal", "fal")] {
+            if chosen != "" {
+                let parts = chosen.split(":")
+                assert patch("/v1/services/${parts[0]}/defaults", "{\"is_default_for_capability\":{\"${parts[1]}\":true}}", dir, recipes, options).changed_tools
+            }
+            let tools = installed_media_tools(dir, project, strict)
+            assert image_tool(.None, tools)?.id == "zonda.service.$images.images"
+            assert video_tool(.None, tools)?.id == "zonda.service.fal.video"
+            assert tool_of_kind(.None, tools, .MatteSegment, "", "none")?.id == "zonda.service.$cutout.cutout"
+            let listed = ask_services(.Get, "/v1/services", "", dir, recipes).reply
+            assert status_of(listed, images)?.default_for.contains("images") && status_of(listed, cutout)?.default_for.contains("cutout")
+        }
+        // The user's own tool still goes before what nobody chose.
+        ActiveServices { schema_version: SERVICES_SCHEMA_VERSION, active: ["fal", "local_cutout"] }.save(dir)?
+        std.sys.Fs.make_dir_all(std.path.join(dir, "plugins"))?
+        put_text(std.path.join(dir, "plugins/mine.json"), tool_named("z.matte", .MatteSegment).to_json_str())?
+        assert tool_of_kind(.None, installed_media_tools(dir, project, strict), .MatteSegment, "", "none")?.id == "z.matte"
+    }
+}
