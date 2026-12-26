@@ -10,7 +10,7 @@ How the window is laid out and behaves. How it looks is in [`ui-style.md`](ui-st
 
 Always: outputs and layers left, canvas centre, conversation right. That is today's `EditorFirst` pane order. The Chat-First/Editor-First and EN/ES switches leave the top bar (language stays a command; `--layout` stays accepted).
 
-- **Look:** `.work` tokens in `style.css`, light and dark. Rounded floating panels with gaps on a tinted stage, pill command bar, blue for selection and the main action. Icons only where they are standard (play, close, chevron), each with a label and tooltip; words elsewhere.
+- **Look:** `.work` tokens in `style.css`, light and dark. Rounded floating panels with gaps on a tinted stage, a command bar with the same corners, blue for selection and the main action. Icons only where they are standard (play, close, chevron), each with a label and tooltip; words elsewhere.
 - **Top bar:** project name (switcher), Undo, Redo; the command bar in the centre; Versions, Export.
 - **Command bar:** the palette, always visible, no scrim. `Ctrl+K`, `Ctrl+Shift+P` and `/` focus it from anywhere, text fields included. Results open below it, grouped, and end with "ask your agent" for the typed text. With a layer or clip selected it shows its name as a token and lists its commands first. Scopes such as Versions, Projects and Messages are the same menu, filtered.
 - **Left:** tabs Project, Media and Brand. Project: Outputs (thumbnail, name, kind), then Layers. Media: everything imported, as pictures; pressing or dragging one adds it, and a dragged one is seen on the page at once; import, relink and copy into project live here. Collapsible with `Ctrl+B`, and by itself when the window is narrow (#236).
