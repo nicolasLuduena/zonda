@@ -145,48 +145,111 @@ fn ToolArgs.string_list(a: ToolArgs, name: str) -> Option<Vec<str>> fails { Fail
     .Some(out)
 }
 
-/// A raw JSON object field, used for shader targets and parameter maps.
-fn ToolArgs.raw_object(a: ToolArgs, name: str) -> Option<str> fails { Failure } {
+/// A raw JSON object field, used for shader targets and parameter maps. `shape` says what it holds.
+fn ToolArgs.raw_object(a: ToolArgs, name: str, shape: str) -> Option<str> fails { Failure } {
     let raw = a.fields.get_cloned(name) ?? "null"
     if raw == "null" { return .None }
-    if !raw.starts_with("{") { fail Failure { message: "argument `${name}` must be a JSON object" } }
+    if !raw.starts_with("{") { fail Failure { message: "argument `${name}` must be a JSON object; ${shape}" } }
     .Some(raw)
 }
+
+const SHADER_TARGET_SHAPE: str = "valid `target_kind` values are `page_layer` (with strings `composition_id`, `page_id`, `layer_id`) and `track_clip` (with strings `composition_id`, `track_id`, `clip_id`)"
+
+const SHADER_PARAMS_SHAPE: str = "expected each param by name as one of {\"type\":\"float\",\"value\":0.5}, {\"type\":\"vec2\",\"value\":[x,y]}, {\"type\":\"vec3\",\"value\":[x,y,z]}, {\"type\":\"vec4\",\"value\":[x,y,z,w]}, {\"type\":\"color\",\"value\":{\"r\":1,\"g\":1,\"b\":1,\"a\":1}}"
 
 fn tool_shader_target(raw: str) -> zonda.presets.ShaderFilterTarget fails { Failure } {
     let r = zonda.doc.JsonReader.new(raw)
     let target = try { zonda.presets.decode_shader_filter_target(mut r)? } catch {
-        e => fail Failure { message: "invalid shader filter `target`: ${e.message()}" },
+        e => {
+            let problem = shader_target_problem(raw) ?? (e.foreign_text() ?? e.message())
+            fail Failure { message: "invalid argument `target`: ${problem}; ${SHADER_TARGET_SHAPE}" }
+        },
     }
     try { r.expect_eof()? } catch {
-        e => fail Failure { message: "invalid shader filter `target`: ${e.message()}" },
+        e => fail Failure { message: "invalid argument `target`: ${doc_detail(e)}; ${SHADER_TARGET_SHAPE}" },
     }
     target
 }
 
-fn tool_shader_params(raw: str, what: str) -> Map<str, zonda.doc.ShaderParamValue> fails { Failure } {
+/// What is wrong with a target the decoder refused, by the name of its field. `None` when only the
+/// decoder can tell.
+fn shader_target_problem(raw: str) -> Option<str> {
     let r = zonda.doc.JsonReader.new(raw)
-    try { r.begin_object()? } catch {
-        e => fail Failure { message: "invalid ${what} `params`: ${e.message()}" },
+    let read = try r.read_raw_map()
+    let .Ok(fields) = read else { return .None }
+    let kind = raw_text(fields, "target_kind")
+    let ids: Vec<str> = match kind {
+        .Some("page_layer") => ["composition_id", "page_id", "layer_id"],
+        .Some("track_clip") => ["composition_id", "track_id", "clip_id"],
+        .Some(other) => {
+            if other == "composition" || other == "deliverable" {
+                return .Some("`target_kind` `${other}` is not supported, apply the filter to a layer or clip inside it")
+            }
+            return .Some("unknown `target_kind` `${other}`")
+        }
+        .None => ["composition_id", "page_id", "layer_id", "track_id", "clip_id"],
     }
+    for key in zonda.doc.sorted_keys(fields) {
+        if key != "target_kind" && !ids.contains(key) { return .Some("unknown field `${key}`") }
+    }
+    if !fields.contains("target_kind") { return .Some("missing field `target_kind`") }
+    if kind.is_none() { return .Some("field `target_kind` must be a string") }
+    for id in ids {
+        if !fields.contains(id) { return .Some("missing field `${id}`") }
+        if raw_text(fields, id).is_none() { return .Some("field `${id}` must be a string") }
+    }
+    .None
+}
+
+fn tool_shader_params(raw: str) -> Map<str, zonda.doc.ShaderParamValue> fails { Failure } {
+    let r = zonda.doc.JsonReader.new(raw)
+    try { r.begin_object()? } catch { e => fail bad_shader_params(doc_detail(e)) }
     let out: Map<str, zonda.doc.ShaderParamValue> = Map.new()
     let first = true
     loop {
-        let next = try { r.next_key(first)? } catch {
-            e => fail Failure { message: "invalid ${what} `params`: ${e.message()}" },
-        }
+        let next = try { r.next_key(first)? } catch { e => fail bad_shader_params(doc_detail(e)) }
         let .Some(key) = next else { break }
         first = false
-        let value = try { zonda.doc.decode_shader_param_value(mut r)? } catch {
-            e => fail Failure { message: "invalid ${what} `params`: ${e.message()}" },
+        let value_raw = try { r.read_raw_value()? } catch { e => fail bad_shader_params("param `${key}`: ${doc_detail(e)}") }
+        let value_reader = zonda.doc.JsonReader.new(value_raw)
+        let value = try { zonda.doc.decode_shader_param_value(mut value_reader)? } catch {
+            e => fail bad_shader_params("param `${key}`: ${shader_param_problem(value_raw, doc_detail(e))}"),
         }
         out.insert(key, value)
     }
-    try { r.expect_eof()? } catch {
-        e => fail Failure { message: "invalid ${what} `params`: ${e.message()}" },
-    }
+    try { r.expect_eof()? } catch { e => fail bad_shader_params(doc_detail(e)) }
     out
 }
+
+fn bad_shader_params(problem: str) -> Failure { Failure { message: "invalid argument `params`: ${problem}; ${SHADER_PARAMS_SHAPE}" } }
+
+/// What is wrong with a param value the decoder refused with `detail`.
+fn shader_param_problem(raw: str, detail: str) -> str {
+    if !raw.starts_with("{") { return "must be an object with `type` and `value`, not a bare value" }
+    let r = zonda.doc.JsonReader.new(raw)
+    let read = try r.read_raw_map()
+    let .Ok(fields) = read else { return detail.clone() }
+    // The map keeps the last of two like fields, so only the decoder sees them.
+    if detail == "duplicate field `type`" || detail == "duplicate field `value`" { return detail.clone() }
+    for key in zonda.doc.sorted_keys(fields) { if key != "type" && key != "value" { return "unknown field `${key}`" } }
+    for key in ["type", "value"] { if !fields.contains(key) { return "missing field `${key}`" } }
+    let .Some(kind) = raw_text(fields, "type") else { return "field `type` must be a string" }
+    match kind {
+        "float" | "vec2" | "vec3" | "vec4" | "color" => "field `value` does not fit type `${kind}` (${detail})",
+        _ => "unknown type `${kind}`",
+    }
+}
+
+/// The text of a field of raw JSON values, or `None` when it is absent or not a string.
+fn raw_text(fields: Map<str, str>, name: str) -> Option<str> {
+    let .Some(raw) = fields.get_cloned(name) else { return .None }
+    let r = zonda.doc.JsonReader.new(raw)
+    let read = try r.read_str()
+    match read { .Ok(text) => .Some(text), .Err(_) => .None }
+}
+
+/// What a decoder found wrong, without the file its error message blames.
+fn doc_detail(e: zonda.doc.DocError) -> str { e.foreign_text() ?? e.message() }
 
 /// Reads a call of a tool that works on a project or their list. `None` when `tool` is not one.
 fn read_tool(id: str, tool: str, args: ToolArgs, caller: Caller) -> Option<ToolCall> needs { std.sys.Fs } fails { Failure } {
@@ -268,13 +331,13 @@ fn read_tool(id: str, tool: str, args: ToolArgs, caller: Caller) -> Option<ToolC
         },
         "apply_shader_filter" => {
             let shader_id = args.needed("shader_id")?
-            let .Some(raw_target) = args.raw_object("target")? else {
-                fail Failure { message: "missing required object argument `target`" }
+            let .Some(raw_target) = args.raw_object("target", SHADER_TARGET_SHAPE)? else {
+                fail Failure { message: "missing required object argument `target`; ${SHADER_TARGET_SHAPE}" }
             }
             let target = tool_shader_target(raw_target)?
             let binding_id = args.text("binding_id")?
-            let params = match args.raw_object("params")? {
-                .Some(raw) => tool_shader_params(raw, "shader")?,
+            let params = match args.raw_object("params", SHADER_PARAMS_SHAPE)? {
+                .Some(raw) => tool_shader_params(raw)?,
                 .None => Map.new<str, zonda.doc.ShaderParamValue>(),
             }
             .Apply_shader_filter { shader_id, target, binding_id, params }
@@ -287,8 +350,8 @@ fn read_tool(id: str, tool: str, args: ToolArgs, caller: Caller) -> Option<ToolC
             let to_track_id = args.needed("to_track_id")?
             let to_clip_id = args.needed("to_clip_id")?
             let transition_id = args.text("transition_id")?
-            let params = match args.raw_object("params")? {
-                .Some(raw) => tool_shader_params(raw, "clip transition")?,
+            let params = match args.raw_object("params", SHADER_PARAMS_SHAPE)? {
+                .Some(raw) => tool_shader_params(raw)?,
                 .None => Map.new<str, zonda.doc.ShaderParamValue>(),
             }
             .Apply_clip_transition {

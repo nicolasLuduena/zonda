@@ -164,3 +164,74 @@ test "builtin effects have all six known texts and digest lookups" {
         "transition",
     ) is .Some(_)
 }
+
+/// The schema of argument `name` of `tool`, as `tools/list` gives it.
+priv fn argument_schema(tool: str, name: str) -> std.json.Value needs { std.test.Asserts } {
+    let tools = try { std.json.Value.parse(tool_descriptors())? } catch { std.json.Bad { .. } => return .Null }
+    let .List { items } = tools else { assert false; return .Null }
+    for i in 0..items.len() {
+        let .Some(.Str { value: found }) = items.get(i).get_view("name") else { continue }
+        if found != tool { continue }
+        let .Some(input) = items.get(i).get_view("inputSchema") else { continue }
+        let .Some(properties) = input.get_view("properties") else { continue }
+        let .Some(schema) = properties.get_view(name) else { continue }
+        return schema.to_owned()
+    }
+    assert false
+    .Null
+}
+
+/// Each choice of a `oneOf`, as the constant of its `tag` and its required fields.
+priv fn choices(schema: std.json.Value, tag: str) -> Vec<str> needs { std.test.Asserts } {
+    let out: Vec<str> = []
+    let .Some(.List { items }) = schema.get_view("oneOf") else { assert false; return out }
+    for i in 0..items.len() {
+        let item = items.get(i)
+        assert item.get_view("additionalProperties") is .Some(.Bool { value: false })
+        let .Some(properties) = item.get_view("properties") else { assert false; continue }
+        let .Some(tagged) = properties.get_view(tag) else { assert false; continue }
+        let .Some(.Str { value: kind }) = tagged.get_view("const") else { assert false; continue }
+        let .Some(.List { items: required }) = item.get_view("required") else { assert false; continue }
+        let text = "${kind}:"
+        for j in 0..required.len() {
+            let .Str { value: field } = required.get(j) else { assert false; continue }
+            assert properties.get_view(field) is .Some(_)
+            text = "${text} ${field}"
+        }
+        out.push(text)
+    }
+    out
+}
+
+/// The JSON of what each choice of a `oneOf` allows as its `value`.
+priv fn value_schemas(schema: std.json.Value) -> Vec<str> needs { std.test.Asserts } {
+    let out: Vec<str> = []
+    let .Some(.List { items }) = schema.get_view("oneOf") else { assert false; return out }
+    for i in 0..items.len() {
+        let .Some(properties) = items.get(i).get_view("properties") else { assert false; continue }
+        let .Some(value) = properties.get_view("value") else { assert false; continue }
+        out.push(std.json.encode(value.to_owned()))
+    }
+    out
+}
+
+test "shader tools describe their targets and typed params" {
+    assert choices(argument_schema("apply_shader_filter", "target"), "target_kind") == [
+        "page_layer: target_kind composition_id page_id layer_id",
+        "track_clip: target_kind composition_id track_id clip_id",
+    ]
+    let channel = "{\"maximum\":1,\"minimum\":0,\"type\":\"number\"}"
+    for tool in ["apply_shader_filter", "apply_clip_transition"] {
+        let params = argument_schema(tool, "params")
+        let .Some(value) = params.get_view("additionalProperties") else { assert false; continue }
+        assert choices(value, "type") == ["float: type value", "vec2: type value", "vec3: type value", "vec4: type value", "color: type value"]
+        assert params.get_view("maxProperties") is .Some(.Number { value: most }) && most.text == "16"
+        assert value_schemas(value) == [
+            "{\"type\":\"number\"}",
+            "{\"items\":{\"type\":\"number\"},\"maxItems\":2,\"minItems\":2,\"type\":\"array\"}",
+            "{\"items\":{\"type\":\"number\"},\"maxItems\":3,\"minItems\":3,\"type\":\"array\"}",
+            "{\"items\":{\"type\":\"number\"},\"maxItems\":4,\"minItems\":4,\"type\":\"array\"}",
+            "{\"additionalProperties\":false,\"properties\":{\"a\":${channel},\"b\":${channel},\"g\":${channel},\"r\":${channel}},\"required\":[\"r\",\"g\",\"b\",\"a\"],\"type\":\"object\"}",
+        ]
+    }
+}
