@@ -1079,6 +1079,7 @@ media-find-one-title = Where is this file now?
 media-find-one = Press to show where it is now
 media-stays-at = stays at { $path }
 media-in-project = kept in the project
+media-picture-coming = Its picture is on its way
 media-tx-add = Add { $name }
 media-add-failed = This could not be added: { $reason }
 media-cant-no-output = Make an output first
