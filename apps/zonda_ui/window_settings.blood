@@ -1,0 +1,117 @@
+/// What the window remembers from one start to the next: light or dark, how wide the side panes are, and
+/// how loud films play.
+///
+/// It is `<config_dir>/window.json`, private to its owner, written next to its place and renamed. A
+/// file that is missing, broken, too large or not a plain file gives the default, and none of it is
+/// worth telling anyone: the next change writes a good one. It isn't forced down to the disk, which
+/// would hold up a frame; after a power loss the worst is the default again.
+namespace zonda_ui
+
+pub const WINDOW_FILE_NAME: str = "window.json"
+priv const WINDOW_FILE_VERSION: u32 = 1u32
+priv const MAX_WINDOW_FILE_BYTES: u64 = 4096u64
+/// Owner-only (`0o600`), as the other files in this folder.
+priv const WINDOW_FILE_MODE: u32 = 384u32
+
+priv fn whole_points(w: f32) -> u32 { w.round().to_u32_sat() }
+
+@derive(Copy, Eq, Show)
+pub struct WindowSettings {
+    look: kit.Look = .Dark
+    /// In whole points.
+    left_width: u32 = whole_points(zonda.layout.DEFAULT_LEFT_WIDTH)
+    right_width: u32 = whole_points(zonda.layout.DEFAULT_RIGHT_WIDTH)
+    /// In percent, never nothing: whoever opens a film again wants to hear it.
+    volume: u32 = 100
+}
+
+@derive(std.Json)
+@std.Json(deny_unknown_fields)
+priv struct WindowFile {
+    version: u32
+    look: str
+    left_width: u32
+    right_width: u32
+    /// Files from before there was a volume have none.
+    volume: u32 = 100
+}
+
+/// `now` where it differs from `before`, else what `kept` has.
+fn WindowSettings.with_changes(kept: WindowSettings, before: WindowSettings, now: WindowSettings) -> WindowSettings {
+    WindowSettings {
+        look: if now.look != before.look { now.look } else { kept.look }
+        left_width: if now.left_width != before.left_width { now.left_width } else { kept.left_width }
+        right_width: if now.right_width != before.right_width { now.right_width } else { kept.right_width }
+        volume: if now.volume != before.volume { now.volume } else { kept.volume }
+    }
+}
+
+fn decode_window_settings(raw: str) -> Option<WindowSettings> {
+    let read: Option<WindowFile> = try std.json.decode<WindowFile>(raw)
+    let .Some(f) = read else { return .None }
+    let .Some(look) = kit.Look.parse(f.look) else { return .None }
+    if f.version != WINDOW_FILE_VERSION || f.volume == 0 || f.volume > 100 { return .None }
+    .Some(WindowSettings { look, left_width: f.left_width, right_width: f.right_width, volume: f.volume })
+}
+
+/// The settings in `config_dir`, unless there are none that can be read.
+pub fn read_window_settings(config_dir: str) -> Option<WindowSettings> needs { std.sys.Fs } {
+    let path = "$config_dir/$WINDOW_FILE_NAME"
+    let read = try {
+        if !(std.sys.Fs.lstat(path)?.kind is .File) { return .None }
+        std.sys.Fs.read_regular_bounded_nofollow(path, MAX_WINDOW_FILE_BYTES)?
+    } catch { std.sys.IoError { .. } => return .None }
+    if read.len() > MAX_WINDOW_FILE_BYTES { return .None }
+    let text: Option<str> = try read.to_str()
+    let .Some(raw) = text else { return .None }
+    decode_window_settings(raw)
+}
+
+/// Writes them, and says whether that worked. Something other than a plain file is left alone.
+pub fn write_window_settings(config_dir: str, one: WindowSettings) -> bool needs { std.sys.Fs } {
+    let path = "$config_dir/$WINDOW_FILE_NAME"
+    let there = try std.sys.Fs.lstat(path)
+    if there is .Ok(st) && !(st.kind is .File) { return false }
+    let text = std.json.encode(WindowFile { version: WINDOW_FILE_VERSION, look: one.look.name(), left_width: one.left_width, right_width: one.right_width, volume: one.volume })
+    let (pid, seed) = std.sys.Fs.temp_seed(WINDOW_FILE_NAME)
+    let next = "$config_dir/.$WINDOW_FILE_NAME.tmp.$pid.$seed"
+    try {
+        std.sys.Fs.make_dir_all(config_dir)?
+        let fd = std.sys.Fs.open_mode_os(std.path.OsPath.from_str(next), .CreateNew, WINDOW_FILE_MODE)?
+        let wrote = try std.sys.Fs.write_all(fd, text)
+        std.sys.Fs.close_quiet(move fd)
+        if wrote is .Ok(_) && (try std.sys.Fs.rename(next, path)) is .Ok(_) { return true }
+        std.sys.Fs.remove(next)?
+        false
+    } catch { std.sys.IoError { .. } => false }
+}
+
+priv fn Shell.window_settings(s: Shell) -> WindowSettings {
+    let (left, right) = s.desk.layout.wished_widths()
+    let loud = whole_points(s.panels.player.volume * 100.0)
+    // Turned down to nothing is like muted: not for the next time.
+    let volume = if loud > 0 { loud } else if s.window_kept is .Some(k) { k.volume } else { 100 }
+    WindowSettings { look: s.desk.theme.look, left_width: whole_points(left), right_width: whole_points(right), volume }
+}
+
+/// Starts as the window was left. What the command line asks for wins, and is not remembered.
+pub fn Shell.remember_window(mut s: Shell, config_dir: str) needs { std.sys.Fs } {
+    if read_window_settings(config_dir) is .Some(kept) {
+        if s.desk.launch.look is .None { s.desk.theme = kit.theme_of(kept.look) }
+        s.desk.layout.wish_widths(kept.left_width.to_f32(), kept.right_width.to_f32())
+        s.panels.player.volume = kept.volume.to_f32() / 100.0
+    }
+    s.window_kept = .Some(s.window_settings())
+}
+
+/// Writes down what the person changed, once they let go of the splitter or the volume. What another window has
+/// written meanwhile stays, where this one changed nothing.
+fn Shell.keep_window(mut s: Shell) needs { std.sys.Fs } {
+    let .Some(before) = s.window_kept else { return }
+    let now = s.window_settings()
+    if now == before || s.dragging is .Some(_) || s.panels.player.volume_held { return }
+    s.window_kept = .Some(now)
+    let .Some(dir) = s.desk.config_dir else { return }
+    // A folder that can't be written to is asked again at the next change, not at every frame.
+    let _ = write_window_settings(dir, (read_window_settings(dir) ?? WindowSettings {}).with_changes(before, now))
+}

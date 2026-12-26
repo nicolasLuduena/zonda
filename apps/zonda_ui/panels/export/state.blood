@@ -40,13 +40,66 @@ pub struct State {
     pub reveal_status: Option<RevealStatus> = .None
     /// True once the user has explicitly modified focus or selection for the current project.
     pub user_interacted: bool = false
+    /// The kinds of file to choose from show.
+    pub details: bool = false
     /// Project directory for which `/v1/exports/list` has already been requested in the current session.
     pub listed_project_dir: Option<str> = .None
+    /// What the daemon was asked to export and hasn't answered about yet.
+    pub starting: Vec<(str, ExportProfile)> = []
+    /// What a program said when something that was asked for last did not work.
+    trouble: Option<str> = .None
+}
+
+/// What of `planned` isn't being made already. The same thing twice at once helps nobody.
+pub fn State.left_to_start(s: State, planned: Vec<(str, ExportProfile)>) -> Vec<(str, ExportProfile)> {
+    let left: Vec<(str, ExportProfile)> = []
+    for (id, profile) in planned {
+        let asked = s.starting.any(|one| one.0 == id && one.1 == profile)
+        let runs = s.jobs.any(|job| !job.progress.is_terminal() && job.deliverable_id == id && job.format == profile.format())
+        if !asked && !runs { left.push((id.clone(), profile)) }
+    }
+    left
+}
+
+/// The question that asks the daemon to export `id` as `profile`.
+fn start_tag(id: str, profile: ExportProfile) -> str { "$TAG_START $profile $id" }
+
+/// The daemon has answered a question. If it was one to start an export, that is a job now or did not work.
+fn State.has_answered(mut s: State, tag: str) {
+    let still: Vec<(str, ExportProfile)> = []
+    for (id, profile) in s.starting { if start_tag(id, profile) != tag { still.push((id.clone(), profile)) } }
+    s.starting = move still
+}
+
+/// Whether a file is there already of one of these.
+fn State.has_files_of(s: State, planned: Vec<(str, ExportProfile)>) -> bool {
+    for (id, profile) in planned {
+        if s.jobs.any(|job| job.progress.state == .Completed && job.deliverable_id == id && job.format == profile.format()) { return true }
+    }
+    false
+}
+
+/// Whether an export after the job at `idx` wrote the same file. The latest job comes first.
+fn State.has_later(s: State, idx: u64, path: str) -> bool {
+    for i in 0..idx {
+        if s.jobs[i].progress.state == .Completed && s.jobs[i].output_paths.contains(path) { return true }
+    }
+    false
+}
+
+/// Whether that goes for every file of it.
+fn State.is_written_over(s: State, idx: u64) -> bool {
+    let job = s.jobs[idx]
+    if job.progress.state != .Completed || job.output_paths.is_empty() { return false }
+    for path in job.output_paths { if !s.has_later(idx, path) { return false } }
+    true
 }
 
 fn State.close_drawer(mut s: State) {
     s.open = false
+    s.details = false
     s.reveal_status = .None
+    s.trouble = .None
 }
 
 pub fn State.clear_for_project_switch(mut s: State) {
@@ -54,6 +107,8 @@ pub fn State.clear_for_project_switch(mut s: State) {
     s.selected_deliverables.clear()
     s.selected_profiles.clear()
     s.jobs.clear()
+    s.starting.clear()
+    s.trouble = .None
     s.reveal_status = .None
     s.user_interacted = false
     s.listed_project_dir = .None

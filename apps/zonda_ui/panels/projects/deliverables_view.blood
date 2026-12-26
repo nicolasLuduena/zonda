@@ -1,10 +1,17 @@
-/// Interactive Left Sidebar Deliverables panel view (create static/timed form, full Project
-/// Deliverables list with localized static/timed indicators, inline rename, and active switching).
-/// Ported from `crates/zonda-ui/src/deliverables_view.rs`.
+/// The project's outputs in the left pane: a picture, the name and the kind of each. New asks what to make.
+/// What can be done with an output is in the menu of its row.
 namespace zonda_ui.panels.projects
 
-/// Stable `ui.Id` of the inline rename input for `deliverable_id`, used by `cmds.focus`.
-pub fn rename_input_id(deliverable_id: str) -> ui.Id {
+/// The room for a picture in a row, and the most that the picture takes of it.
+pub const PICTURE_W: f32 = 52.0
+pub const PICTURE_H: f32 = 58.0
+priv const ROW_PAD: f32 = 8.0
+priv const ROW_GAP: f32 = 10.0
+/// The button in a row that opens its menu.
+priv const MORE: f32 = 22.0
+
+/// The row of an output as a node of the window.
+priv fn row_id(deliverable_id: str) -> ui.Id {
     ui.key("window")
         .child("page")
         .child("workspace-body")
@@ -15,293 +22,157 @@ pub fn rename_input_id(deliverable_id: str) -> ui.Id {
         .child("deliverables")
         .child("deliverables-sidebar-panel")
         .child("deliverables-list")
-        .child("deliverable-entry-group-$deliverable_id")
-        .child("deliverable-rename-toolbar-$deliverable_id")
-        .child("deliverable-rename-field-wrap-$deliverable_id")
-        .child("deliverable-rename-input-$deliverable_id")
+        .child("deliverable-row-$deliverable_id")
 }
 
-priv struct RenameLabels {
-    button: str
-    placeholder: str
-    confirm: str
-    cancel: str
+/// Stable `ui.Id` of the field for the new name of `deliverable_id`, used by `cmds.focus`.
+pub fn rename_input_id(deliverable_id: str) -> ui.Id { row_id(deliverable_id).child("about").child("deliverable-rename-input-$deliverable_id") }
+
+/// Remembers the outputs whose row, or the button in it, the pointer is on and the keyboard is at. Says
+/// whether that is news.
+pub fn State.follow(mut s: State, desk: zonda_ui.Desk, over: ui.Id, keyboard: ui.Id) -> bool {
+    let (pointed, focused) = (output_at(desk, over), output_at(desk, keyboard))
+    let news = pointed != s.pointed || focused != s.focused
+    s.pointed = pointed
+    s.focused = focused
+    news
 }
 
-/// The body under "Deliverables" in the Left Sidebar. Drawn only while a project is open.
+priv fn output_at(desk: zonda_ui.Desk, at: ui.Id) -> Option<str> {
+    if at.is_none() { return .None }
+    let .Some(m) = desk.mirror else { return .None }
+    let ids = m.project.deliverables.keys_view()
+    for i in 0..ids.len() {
+        let row = row_id(ids[i])
+        if at == row || at == row.child("about").child("top").child("btn-deliverable-more-${ids[i]}") { return .Some(ids[i].clone()) }
+    }
+    .None
+}
+
+/// The outputs and the way to a new one. Drawn only while a project is open.
 pub fn view_deliverables(mut v: ui.View<Msg>, s: State, desk: zonda_ui.Desk) {
-    let inner_w = std.num.max(zonda_ui.pane_widths(mut v, desk).left - 24.0, 80.0)
-
-    v.col("deliverables-sidebar-panel", ui.Box { w: .Fill, h: .Hug, gap: 8.0 }) { mut v =>
+    let room = std.num.max(zonda_ui.pane_widths(mut v, desk).left - 12.0, 80.0)
+    let items: Vec<DeliverableListItem> = if desk.mirror is .Some(m) { list_project_deliverables(m.project, desk.layout.selection.selected_deliverable_id) } else { [] }
+    v.col("deliverables-sidebar-panel", ui.Box { w: .Fill, h: .Hug, gap: 2.0 }) { mut v =>
         probe.name(mut v, "deliverables-sidebar-panel")
-        view_create_form(mut v, s, desk, inner_w)
-        view_deliverables_list(mut v, s, desk, inner_w)
+        zonda_ui.section_head(mut v, "heading-outputs", desk.say("left-heading-outputs"), desk.theme) { mut v => new_button(mut v, desk) }
+        v.col("deliverables-list", ui.Box { w: .Fill, h: .Hug, gap: 2.0 }) { mut v =>
+            probe.name(mut v, "deliverables-list")
+            probe.note(mut v, .Role, "list")
+            if items.is_empty() { nothing_yet(mut v, desk) }
+            for item in items { view_output(mut v, s, item, desk, room) }
+        }
     }
 }
 
-priv fn view_create_form(mut v: ui.View<Msg>, s: State, desk: zonda_ui.Desk, inner_w: f32) {
+priv fn new_button(mut v: ui.View<Msg>, desk: zonda_ui.Desk) {
+    let spec = kit.ButtonSpec { kind: .Quiet, size: .Sm, tooltip: desk.say("outputs-new-tooltip") }
+    let nowhere = ui.Rect.new(0.0, 0.0, 0.0, 0.0)
+    kit.button_anchored(mut v, "btn-output-new", desk.say("outputs-new"), spec, desk.theme, Msg.OpenMenu { of: .None, at: nowhere }) { at => Msg.OpenMenu { of: .None, at } }
+}
+
+/// What can be made, right where it will be.
+priv fn nothing_yet(mut v: ui.View<Msg>, desk: zonda_ui.Desk) {
     let t = desk.theme
-    let create_placeholder = desk.say("deliverables-create-name-placeholder")
-    let create_static_label = desk.say("deliverables-create-static")
-    let create_static_tip = desk.say("deliverables-create-static-tooltip")
-    let create_timed_label = desk.say("deliverables-create-timed")
-    let create_timed_tip = desk.say("deliverables-create-timed-tooltip")
-
-    v.col("deliverables-create-form", ui.Box { w: .Fill, h: .Hug, gap: 4.0 }) { mut v =>
-        probe.name(mut v, "deliverables-create-form")
-
-        let box_st = v.style(ui.Style { bg: .Some(t.bg_input) })
-        v.row("deliverables-create-input-box", ui.Box { w: .Fill, h: .Fixed { pt: 28.0 }, align: .Center, style: box_st }) { mut v =>
-            probe.name(mut v, "deliverables-create-input-box")
-            let field_st = v.style(ui.Style {
-                font: kit.sans(11.5, ui.FACE_REGULAR)
-                bg: .Some(t.bg_input)
-                hover_bg: .Some(t.bg_input)
-                pressed_bg: .Some(t.bg_input)
-                border_w: 2.0
-                border: .Some(ui.Color.clear())
-                hover_border: .Some(ui.Color.clear())
-                pressed_border: .Some(t.accent_amber)
-                color: .Some(if s.create_input == "" { t.text_muted } else { t.text_primary })
-                caret_ink: .Some(t.accent_amber)
-                corners: .Sharp
-                pad: ui.Insets.xy(8.0, 4.0)
-            })
-            v.field("deliverables-create-name-input", create_placeholder, s.create_input, ui.FieldSpec { h: .Fill, style: field_st }) { move text => Msg.CreateInput(move text) }
-            probe.name(mut v, "deliverables-create-name-input")
-            probe.note(mut v, .Label, create_placeholder)
-            v.on_key(.Enter, ui.Mods {}, Msg.CreateDeliverable(.Static))
-            zonda_ui.keep_undo_keys(mut v, Msg.Nothing)
-            zonda_ui.tell_typing(mut v, Msg.Typing(true), Msg.Typing(false))
-        }
-
-        let half_room = std.num.max((inner_w - 4.0) * 0.5 - 28.0, 20.0)
-        v.row("deliverables-create-actions", ui.Box { w: .Fill, h: .Hug, align: .Center, gap: 4.0 }) { mut v =>
-            probe.name(mut v, "deliverables-create-actions")
-            create_kind_button(
-                mut v,
-                "btn-deliverable-create-static",
-                create_static_label,
-                create_static_tip,
-                t.status_ok,
-                half_room,
-                t,
-                Msg.CreateDeliverable(.Static),
-            )
-            create_kind_button(
-                mut v,
-                "btn-deliverable-create-timed",
-                create_timed_label,
-                create_timed_tip,
-                t.accent_rose,
-                half_room,
-                t,
-                Msg.CreateDeliverable(.Timed),
-            )
+    v.col("deliverables-empty-state", ui.Box { w: .Fill, h: .Hug, gap: 6.0, style: v.style(ui.Style { pad: ui.Insets { left: ROW_PAD, right: ROW_PAD, top: 2.0, bottom: 4.0 } }) }) { mut v =>
+        probe.name(mut v, "deliverables-empty-state")
+        let look = v.style(ui.Style { font: kit.font_small(), color: .Some(t.text_muted) })
+        v.text_box("hint", desk.say("outputs-empty"), .Fill, .Hug, look)
+        for what in NEW_OUTPUTS {
+            kit.button(mut v, "btn-output-first-${what.name()}", desk.say("outputs-new-${what.name()}"), kit.ButtonSpec { kind: .Secondary, fill: true, tooltip: desk.say("outputs-about-${what.name()}") }, t, Msg.CreateDeliverable(what))
         }
     }
 }
 
-priv fn create_kind_button(
-    mut v: ui.View<Msg>,
-    key: str,
-    label: str,
-    tooltip: str,
-    ink: ui.Color,
-    room: f32,
-    t: kit.Theme,
-    move msg: Msg,
-) {
-    let look = zonda_ui.pressable(t.bg_surface_raised, t.bg_surface_hover, t, ui.Insets.xy(14.0, 0.0))
-    let font = kit.sans(11.5, ui.FACE_SEMIBOLD)
-    v.row(key, ui.Box { w: .Fill, h: .Fixed { pt: 28.0 }, align: .Center, justify: .Center, style: v.style(look) }) { mut v =>
-        v.on_click(move msg)
-        probe.name(mut v, key)
-        probe.note(mut v, .Role, "button")
-        probe.note(mut v, .Label, label)
-        probe.note(mut v, .Help, tooltip)
-        probe.note(mut v, .Description, tooltip)
-        let shown = zonda_ui.cut(mut v, label, font, room)
-        let words = v.style(ui.Style { font, color: .Some(ink) })
-        zonda_ui.unbroken(mut v, "label", shown, font, words)
-    }
-}
-
-priv fn view_deliverables_list(mut v: ui.View<Msg>, s: State, desk: zonda_ui.Desk, inner_w: f32) {
+priv fn view_output(mut v: ui.View<Msg>, s: State, item: DeliverableListItem, desk: zonda_ui.Desk, room: f32) {
     let t = desk.theme
-    let items: Vec<DeliverableListItem> = if desk.mirror is .Some(m) {
-        list_project_deliverables(m.project, desk.layout.selection.selected_deliverable_id)
-    } else {
-        []
-    }
-
-    v.col("deliverables-list", ui.Box { w: .Fill, h: .Hug }) { mut v =>
-        probe.name(mut v, "deliverables-list")
-
-        if items.is_empty() {
-            let empty_hint = desk.say("deliverables-empty-hint")
-            v.col("deliverables-empty-state", ui.Box { w: .Fill, h: .Hug }) { mut v =>
-                probe.name(mut v, "deliverables-empty-state")
-                let look = v.style(ui.Style { font: kit.sans(11.5, ui.FACE_REGULAR), color: .Some(t.text_muted) })
-                v.text_box("hint", empty_hint, .Fill, .Hug, look)
-            }
-            return
-        }
-
-        let labels = RenameLabels {
-            button: desk.say("deliverables-rename-button")
-            placeholder: desk.say("deliverables-rename-placeholder")
-            confirm: desk.say("deliverables-rename-confirm")
-            cancel: desk.say("deliverables-rename-cancel")
-        }
-        let renaming_id = s.deliverables.renaming_id()
-
-        for item in items {
-            let is_renaming = renaming_id == .Some(item.id.clone())
-            view_deliverable_entry(mut v, s, item, is_renaming, labels, desk, inner_w)
-        }
-    }
-}
-
-priv fn view_deliverable_entry(
-    mut v: ui.View<Msg>,
-    s: State,
-    item: DeliverableListItem,
-    is_renaming: bool,
-    labels: RenameLabels,
-    desk: zonda_ui.Desk,
-    inner_w: f32,
-) {
-    let t = desk.theme
-    let deliv_id = item.id.clone()
-    let is_active = item.is_active
-    let is_timed = item.kind == .Timed
-    let badge_text = desk.say(item.kind.badge_key())
-    let kind_color = if is_timed { t.accent_rose } else { t.status_ok }
-
-    let switch_tip = desk.say_about("deliverable-switch-tooltip", "name", item.name)
-    let rename_tip = desk.say_about("deliverables-rename-tooltip", "name", item.name)
-
-    let rename_font = kit.sans(12.5, ui.FACE_REGULAR)
-    let rename_btn_w = std.f32.ceil(v.measure_text(labels.button, rename_font)) + 24.0
-    let badge_font = kit.sans(11.0, ui.FACE_MEDIUM)
-    let badge_w = std.f32.ceil(v.measure_text(badge_text, badge_font))
-    // Inner width available for the deliverable name inside the row (row pad 20pt + gap 6pt + badge + rename button).
-    let name_room = std.num.max(inner_w - rename_btn_w - badge_w - 26.0, 24.0)
-
-    v.col("deliverable-entry-group-$deliv_id", ui.Box { w: .Fill, h: .Hug, gap: 4.0 }) { mut v =>
-        probe.name(mut v, "deliverable-entry-group-$deliv_id")
-
-        v.row("deliverable-entry-header-$deliv_id", ui.Box { w: .Fill, h: .Hug, align: .Center }) { mut v =>
-            probe.name(mut v, "deliverable-entry-header-$deliv_id")
-
-            let row_bg = if is_active { t.bg_surface_raised } else { t.bg_surface }
-            let row_look = zonda_ui.pressable(row_bg, t.bg_surface_hover, t, ui.Insets.xy(10.0, 0.0))
-            v.row("deliverable-item-$deliv_id", ui.Box { w: .Fill, h: .Fixed { pt: 28.0 }, align: .Center, justify: .SpaceBetween, gap: 6.0, style: v.style(row_look) }) { mut v =>
-                v.on_click(Msg.SelectDeliverable(deliv_id.clone()))
-                probe.name(mut v, "deliverable-item-$deliv_id")
-                probe.note(mut v, .Role, "listitem")
-                probe.note(mut v, .Label, item.name)
-                probe.note(mut v, .Help, switch_tip)
-                v.describe(if is_active { ui.SELECTABLE | ui.SELECTED } else { ui.SELECTABLE }, "")
-
-                let name_font = kit.sans(12.0, if is_active { ui.FACE_SEMIBOLD } else { ui.FACE_MEDIUM })
-                let name_color = if is_active { t.text_primary } else { t.text_secondary }
-                let shown_name = zonda_ui.cut(mut v, item.name, name_font, name_room)
-                let name_st = v.style(ui.Style { font: name_font, color: .Some(name_color) })
-                v.text_box("deliverable-name-$deliv_id", shown_name, .Fill, .Hug, name_st)
-                probe.name(mut v, "deliverable-name-$deliv_id")
-                if shown_name != item.name { probe.note(mut v, .Label, item.name) }
-
-                v.row("deliverable-kind-badge-$deliv_id", ui.Box { w: .Hug, h: .Hug, align: .Center }) { mut v =>
-                    probe.name(mut v, "deliverable-kind-badge-$deliv_id")
-                    let badge_st = v.style(ui.Style { font: badge_font, color: .Some(kind_color) })
-                    zonda_ui.unbroken(mut v, "text", badge_text, badge_font, badge_st)
+    let id = item.id.clone()
+    let renaming = s.deliverables.renaming_id() == .Some(id.clone())
+    // What pointing shows is there for the keyboard too, and while the row's menu is open.
+    let open = s.menu is .Some(m) && m.of == .Some(id.clone())
+    let reached = s.pointed == .Some(id.clone()) || s.focused == .Some(id.clone()) || open
+    let look = zonda_ui.pressable(if item.is_active { t.accent_soft } else { ui.Color.clear() }, if item.is_active { t.accent_soft } else { t.bg_surface_hover }, t, ui.Insets.xy(ROW_PAD, 6.0))
+    let words = room - 2.0 * ROW_PAD - PICTURE_W - ROW_GAP
+    v.row("deliverable-row-$id", ui.Box { w: .Fill, h: .Hug, align: .Center, gap: ROW_GAP, style: v.style(look) }) { mut v =>
+        v.on_click(Msg.SelectDeliverable(id.clone()))
+        probe.name(mut v, "deliverable-item-$id")
+        probe.note(mut v, .Role, "listitem")
+        probe.note(mut v, .Label, item.name)
+        probe.note(mut v, .Description, item.words(desk.i18n))
+        v.describe(if item.is_active { ui.SELECTABLE | ui.SELECTED } else { ui.SELECTABLE }, "")
+        v.on_key(.F { n: 2u8 }, ui.Mods {}, Msg.BeginRename(id.clone()))
+        picture(mut v, item, desk)
+        v.col("about", ui.Box { w: .Fill, h: .Hug, gap: 1.0 }) { mut v =>
+            if renaming { name_field(mut v, s, id, desk) } else {
+                v.row("top", ui.Box { w: .Fill, h: .Hug, align: .Center, justify: .SpaceBetween }) { mut v =>
+                    zonda_ui.line(mut v, "deliverable-name-$id", item.name, kit.font_ui_medium(), t.text_primary, words - MORE)
+                    probe.name(mut v, "deliverable-name-$id")
+                    let b = zonda_ui.SignButton { key: "btn-deliverable-more-$id", sign: .Dots, label: desk.say_about("outputs-more", "name", item.name), help: desk.say("outputs-more-tooltip"), seen: reached, menu: true, size: MORE }
+                    zonda_ui.sign_button(mut v, b, t, Msg.OpenMenu { of: .Some(id.clone()), at: ui.Rect.new(0.0, 0.0, 0.0, 0.0) }, |at| Msg.OpenMenu { of: .Some(id.clone()), at })
                 }
             }
-
-            let rename_bg = if is_renaming { t.bg_surface_raised } else { ui.Color.clear() }
-            let rename_ink = if is_renaming { t.accent_amber } else { t.text_secondary }
-            let rename_look = zonda_ui.pressable(rename_bg, t.bg_surface_hover, t, ui.Insets.xy(12.0, 0.0))
-            zonda_ui.flat_button(
-                mut v,
-                "btn-deliverable-rename-$deliv_id",
-                labels.button,
-                ui.Box { w: .Hug, h: .Fixed { pt: 24.0 } },
-                rename_look,
-                rename_font,
-                rename_ink,
-                Msg.BeginRename(deliv_id.clone()),
-            )
-            probe.note(mut v, .Help, rename_tip)
-            probe.note(mut v, .Description, rename_tip)
+            zonda_ui.line(mut v, "deliverable-kind-badge-$id", item.words(desk.i18n), kit.font_small(), t.text_muted, words)
+            probe.name(mut v, "deliverable-kind-badge-$id")
         }
+    }
+    v.on_input { move e => match e.kind {
+        .Down { button: .Left, clicks: 2 } => .Send(Msg.BeginRename(id.clone()))
+        .Down { button: .Right, .. } => .Send(Msg.OpenMenu { of: .Some(id.clone()), at: ui.Rect.new(e.rect.x + e.x, e.rect.y + e.y, 1.0, 1.0) })
+        _ => .Pass
+    } }
+}
 
-        if is_renaming {
-            view_rename_toolbar(mut v, s, deliv_id, labels, t)
-        }
+/// The output itself, small. Its shape in its own colour stands there until the picture is made.
+priv fn picture(mut v: ui.View<Msg>, item: DeliverableListItem, desk: zonda_ui.Desk) {
+    let (w, h) = zonda_ui.fit_in(item.width.to_f32(), item.height.to_f32(), PICTURE_W, PICTURE_H)
+    v.col("picture", ui.Box { w: .Fixed { pt: PICTURE_W }, h: .Fixed { pt: PICTURE_H }, align: .Center, justify: .Center }) { mut v =>
+        v.decorative()
+        let b = item.background
+        let look = v.style(ui.Style { bg: .Some(kit.doc_color_to_ui(b.r, b.g, b.b, b.a)), radius: 4.0, clip_children: true })
+        if desk.shots.of_output(item.id) is .Some(shot) { v.image_styled("image", ui.Size { w, h }, shot, look) } else { v.rect("shape", ui.Box { w: .Fixed { pt: w }, h: .Fixed { pt: h }, style: look }) }
     }
 }
 
-priv fn view_rename_toolbar(
-    mut v: ui.View<Msg>,
-    s: State,
-    deliv_id: str,
-    labels: RenameLabels,
-    t: kit.Theme,
-) {
-    v.row("deliverable-rename-toolbar-$deliv_id", ui.Box { w: .Fill, h: .Hug, align: .Center, gap: 4.0 }) { mut v =>
-        probe.name(mut v, "deliverable-rename-toolbar-$deliv_id")
+/// Enter keeps the new name and Escape the old one, which the frame binds.
+priv fn name_field(mut v: ui.View<Msg>, s: State, id: str, desk: zonda_ui.Desk) {
+    let t = desk.theme
+    let look = v.style(ui.Style {
+        font: kit.font_ui(), bg: .Some(t.bg_input), hover_bg: .Some(t.bg_input), pressed_bg: .Some(t.bg_input)
+        border_w: 2.0, border: .Some(ui.Color.clear()), hover_border: .Some(ui.Color.clear()), pressed_border: .Some(t.accent)
+        color: .Some(if s.rename_input == "" { t.text_muted } else { t.text_primary }), caret_ink: .Some(t.accent)
+        radius: kit.RADIUS_SMALL, pad: ui.Insets.xy(6.0, 3.0)
+    })
+    let hint = desk.say("deliverables-rename-placeholder")
+    v.field("deliverable-rename-input-$id", hint, s.rename_input, ui.FieldSpec { h: .Fixed { pt: 26.0 }, style: look }) { move text => Msg.RenameInput(move text) }
+    probe.name(mut v, "deliverable-rename-input-$id")
+    probe.note(mut v, .Label, hint)
+    probe.note(mut v, .Help, desk.say("outputs-rename-help"))
+    v.on_key(.Enter, ui.Mods {}, Msg.ConfirmRename)
+    zonda_ui.keep_undo_keys(mut v, Msg.Nothing)
+    zonda_ui.tell_typing(mut v, Msg.RenameTyping(true), Msg.RenameTyping(false))
+}
 
-        let wrap_st = v.style(ui.Style { bg: .Some(t.bg_input) })
-        v.row("deliverable-rename-field-wrap-$deliv_id", ui.Box { w: .Fill, h: .Fixed { pt: 26.0 }, align: .Center, style: wrap_st }) { mut v =>
-            probe.name(mut v, "deliverable-rename-field-wrap-$deliv_id")
-            let input_st = v.style(ui.Style {
-                font: kit.sans(11.0, ui.FACE_REGULAR)
-                bg: .Some(t.bg_input)
-                hover_bg: .Some(t.bg_input)
-                pressed_bg: .Some(t.bg_input)
-                border_w: 2.0
-                border: .Some(ui.Color.clear())
-                hover_border: .Some(ui.Color.clear())
-                pressed_border: .Some(t.accent_amber)
-                color: .Some(if s.rename_input == "" { t.text_muted } else { t.text_primary })
-                caret_ink: .Some(t.accent_amber)
-                corners: .Sharp
-                pad: ui.Insets.xy(8.0, 4.0)
+/// The open menu, over the window. The frame draws it and binds Escape above it.
+pub fn view_menu(mut v: ui.View<Msg>, s: State, desk: zonda_ui.Desk) {
+    let .Some(open) = s.menu else { return }
+    let items: Vec<kit.MenuItem> = []
+    if open.of is .Some(id) {
+        for act in OUTPUT_ACTS {
+            items.push(match act {
+                .Rename => .Action { key: "btn-deliverable-rename-$id", label: desk.say("deliverables-rename-button"), shortcut: "F2" }
+                .Duplicate => .Action { key: "btn-deliverable-duplicate-$id", label: desk.say("outputs-duplicate") }
+                .Delete => .Action { key: "btn-deliverable-delete-$id", label: desk.say("outputs-delete"), destructive: true }
             })
-            v.field("deliverable-rename-input-$deliv_id", labels.placeholder, s.rename_input, ui.FieldSpec { h: .Fill, style: input_st }) { move text => Msg.RenameInput(move text) }
-            probe.name(mut v, "deliverable-rename-input-$deliv_id")
-            probe.note(mut v, .Label, labels.placeholder)
-            v.on_key(.Enter, ui.Mods {}, Msg.ConfirmRename)
-            v.on_key(.Escape, ui.Mods {}, Msg.CancelRename)
-            zonda_ui.keep_undo_keys(mut v, Msg.Nothing)
-            zonda_ui.tell_typing(mut v, Msg.RenameTyping(true), Msg.RenameTyping(false))
         }
-
-        let confirm_look = zonda_ui.pressable(t.accent_amber, t.accent_amber_hover, t, ui.Insets.xy(12.0, 0.0))
-        confirm_look.pressed_border = .Some(t.text_primary)
-        zonda_ui.flat_button(
-            mut v,
-            "btn-deliverable-rename-confirm-$deliv_id",
-            labels.confirm,
-            ui.Box { w: .Hug, h: .Fixed { pt: 24.0 } },
-            confirm_look,
-            kit.sans(12.5, ui.FACE_SEMIBOLD),
-            t.accent_amber_ink,
-            Msg.ConfirmRename,
-        )
-
-        let cancel_look = zonda_ui.pressable(t.bg_surface_raised, t.bg_surface_hover, t, ui.Insets.xy(12.0, 0.0))
-        zonda_ui.flat_button(
-            mut v,
-            "btn-deliverable-rename-cancel-$deliv_id",
-            labels.cancel,
-            ui.Box { w: .Hug, h: .Fixed { pt: 24.0 } },
-            cancel_look,
-            kit.sans(12.5, ui.FACE_SEMIBOLD),
-            t.text_primary,
-            Msg.CancelRename,
-        )
+    } else {
+        for what in NEW_OUTPUTS { items.push(.Action { key: "btn-output-new-${what.name()}", label: desk.say("outputs-new-${what.name()}"), shortcut: desk.say("outputs-about-${what.name()}") }) }
+    }
+    let width: f32 = if open.of is .Some(_) { 190.0 } else { 290.0 }
+    let spec = kit.PopoverSpec { width, anchor: .Some(open.at), dismiss_on_escape: false }
+    kit.menu(mut v, "output-menu", true, items, open.on, spec, desk.theme, Msg.CloseMenu, |i| Msg.PickMenu(.Some(i)))
+    v.stack("menu-keys", ui.Box { w: .Fixed { pt: 0.0 }, h: .Fixed { pt: 0.0 }, style: v.style(ui.Style { overlay: true }) }) { mut v =>
+        v.key(.Down, ui.Mods {}, Msg.StepMenu { down: true })
+        v.key(.Up, ui.Mods {}, Msg.StepMenu { down: false })
+        if open.on is .Some(_) { v.key(.Enter, ui.Mods {}, Msg.PickMenu(.None)) }
     }
 }

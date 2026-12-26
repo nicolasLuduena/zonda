@@ -1,0 +1,179 @@
+/// `POST /v1/projects/preview`: it shows what the real edit would leave, and leaves nothing itself.
+namespace zondad
+
+/// Every file and folder under `folder`, with its bytes.
+fn all_files(folder: str) -> str needs { std.sys.Fs } fails { std.sys.IoError } {
+    let names: Vec<str> = []
+    for e in std.sys.Fs.list(folder)? { names.push(e.name.clone()) }
+    std.Vec.sort(mut names)
+    let out = ""
+    for name in names {
+        let path = std.path.join(folder, name)
+        out.push(if std.sys.Fs.stat(path)?.kind is .Dir { "${path}\n${all_files(path)?}" } else { "${path} ${zonda.doc.sha256_bytes(std.sys.Fs.read(path)?)}\n" })
+    }
+    out
+}
+
+fn preview_of(folder: str, revision: u64, change: str) -> str { "{\"project_dir\":${quoted(folder)},\"revision\":${revision},${change}}" }
+
+/// The project in an answer, without the time of the edit.
+fn timeless_project(body: str) -> str fails { zonda.doc.DocError } {
+    let raw = raw_fields(body, ["project_dir", "revision", "can_undo", "can_redo", "project", "copy_docs", "missing_media"], ["project"])?.get_cloned("project") ?? ""
+    let project = zonda.doc.Project.from_json_bytes(std.bytes.of_str(raw))?
+    project.updated_at = NOW
+    project.to_json_pretty()?
+}
+
+const UNKNOWN_CLIP: str = "{\"label\":\"Split\",\"commands\":[{\"type\":\"split_clip\",\"composition_id\":\"c\",\"track_id\":\"t\",\"clip_id\":\"no-clip\",\"split_at\":705600000,\"new_clip_id\":\"clip-b\"}]}"
+
+test "a preview of an edit and of a version is what the real one leaves, and touches nothing" {
+    provide {
+        Machine, std.tasks.PoolTasks, media_import.MediaImportFfi,
+        render.Wgpu, render.Memory, render.WgpuCallbacks,
+        text.HarfBuzz, text.Memory, text.Pens, text.BundledFiles,
+        frames.FramesFfi, std.Unsafe
+    } {
+        let td = std.test.TempDir.with_prefix("zondad_preview_")?
+        defer std.test.TempDir.close_quiet(move td)
+        let folder = timed_project(td.path(), "shown")?
+        std.sys.Fs.make_dir_all(std.path.join(folder, "assets"))?
+        std.sys.write_text(std.path.join(folder, "assets/m.mp4"), "not really a film")?
+        let here = "{\"project_dir\":${quoted(folder)}"
+        let d = desk_for(folder)?
+        let _ = d.told("/v1/projects/snapshots/create", "${here},\"label\":\"before\"}")?
+        let version = zonda.snapshots.list_snapshots(folder)?[0].snapshot_id.clone()
+        let _ = d.told("/v1/projects/tx", "${here},\"transaction\":${title_change("Second")}}")?
+        let _ = d.told("/v1/projects/tx", "${here},\"transaction\":${title_change("Undone")}}")?
+        let _ = d.told("/v1/projects/undo", "${here}}")?
+
+        // There is something to undo and something to redo, so both could be lost.
+        let files = all_files(folder)?
+        let (state, _) = d.told("/v1/projects/snapshot", "${here}}")?
+        assert state.body.contains("\"revision\":3,\"can_undo\":true,\"can_redo\":true,")
+
+        let (split, no_event) = d.told(PREVIEW_PATH, preview_of(folder, 3, "\"transaction\":${SPLIT}"))?
+        assert split.status == 200 && split.body.contains("\"revision\":3,\"project\":{") && split.body.contains("\"clip-b\"")
+        let (older, none_either) = d.told(PREVIEW_PATH, preview_of(folder, 3, "\"snapshot_id\":${quoted(version)}"))?
+        assert older.status == 200 && !older.body.contains("Second")
+        assert no_event is .None && none_either is .None && d.reread is .None
+
+        assert all_files(folder)? == files
+        let (after, _) = d.told("/v1/projects/snapshot", "${here}}")?
+        assert after.body == state.body
+        assert zonda.snapshots.list_snapshots(folder)?.len() == 1
+        assert d.is_as_it_left_it()?
+
+        let _ = d.told("/v1/projects/tx", "${here},\"transaction\":${SPLIT}}")?
+        let (real, _) = d.told("/v1/projects/snapshot", "${here}}")?
+        assert timeless_project(real.body)? == timeless_project(split.body)?
+        let _ = d.told("/v1/projects/snapshots/restore", "${here},\"snapshot_id\":${quoted(version)}}")?
+        let (back, _) = d.told("/v1/projects/snapshot", "${here}}")?
+        assert timeless_project(back.body)? == timeless_project(older.body)?
+    }
+}
+
+test "a preview is refused as the real edit is, and leaves nothing either" {
+    provide {
+        Machine, std.tasks.PoolTasks, media_import.MediaImportFfi,
+        render.Wgpu, render.Memory, render.WgpuCallbacks,
+        text.HarfBuzz, text.Memory, text.Pens, text.BundledFiles,
+        frames.FramesFfi, std.Unsafe
+    } {
+        let td = std.test.TempDir.with_prefix("zondad_preview_no_")?
+        defer std.test.TempDir.close_quiet(move td)
+        let folder = timed_project(td.path(), "refused")?
+        let d = desk_for(folder)?
+        let files = all_files(folder)?
+        let here = "\"project_dir\":${quoted(folder)}"
+        for tx in [UNKNOWN_CLIP.clone(), "{\"label\":\"\",\"commands\":[]}", "{\"label\":\"x\"}", "[]", "{\"label\":\"x\",\"commands\":[{\"type\":\"no_such\"}]}"] {
+            let shown = try d.told(PREVIEW_PATH, preview_of(folder, 0, "\"transaction\":${tx}"))
+            let made = try d.told("/v1/projects/tx", "{${here},\"transaction\":${tx}}")
+            let .Err(a) = shown else { assert false; return }
+            let .Err(b) = made else { assert false; return }
+            assert a.to_reply().status == b.to_reply().status && a.to_reply().body == b.to_reply().body
+        }
+        for id in ["snap-missing", "../../zonda.json", "", "/etc/passwd"] {
+            let shown = try d.told(PREVIEW_PATH, preview_of(folder, 0, "\"snapshot_id\":${quoted(id)}"))
+            let made = try d.told("/v1/projects/snapshots/restore", "{${here},\"snapshot_id\":${quoted(id)}}")
+            let .Err(a) = shown else { assert false; return }
+            let .Err(b) = made else { assert false; return }
+            assert a.to_reply().status == b.to_reply().status && a.to_reply().body == b.to_reply().body
+        }
+        let stale = try d.told(PREVIEW_PATH, preview_of(folder, 7, "\"transaction\":${SPLIT}"))
+        assert stale is .Err(e) && e.to_reply().status == 409 && e.to_reply().body.contains("revision 0, not 7")
+        assert all_files(folder)? == files
+        assert d.is_as_it_left_it()?
+    }
+}
+
+test "a preview's body has a project, a revision and one change, within the limits of an edit" {
+    let ok = preview_of("/a", 3, "\"transaction\":${SPLIT}")
+    assert (try read_preview_ask(std.bytes.of_str(ok), MAX_BODY)) is .Ok(ask) && ask.revision == 3 && ask.project_dir == "/a" && ask.change is .Edit { .. }
+    let version = preview_of("/a", 3, "\"snapshot_id\":\"s\",\"transaction\":null")
+    assert (try read_preview_ask(std.bytes.of_str(version), MAX_BODY)) is .Ok(ask) && ask.change is .Version { id } && id == "s"
+    let bad: Vec<(str, str)> = [
+        (preview_of("/a", 3, "\"transaction\":${SPLIT},\"snapshot_id\":\"s\""), "exactly one of"),
+        (preview_of("/a", 3, "\"snapshot_id\":null"), "exactly one of"),
+        ("{\"project_dir\":\"/a\",\"revision\":3}", "exactly one of"),
+        (preview_of("/a", 3, "\"snapshot_id\":\"s\",\"snapshot_id\":\"t\""), "duplicate field `snapshot_id`"),
+        (preview_of("/a", 3, "\"snapshot_id\":\"s\",\"revision\":4"), "duplicate field `revision`"),
+        (preview_of("/a", 3, "\"snapshot_id\":\"s\",\"commit\":true"), "unknown field `commit`"),
+        (preview_of("/a", 3, "\"snapshot_id\":7"), "expected a string"),
+        ("{\"project_dir\":\"/a\",\"snapshot_id\":\"s\"}", "missing field `revision`"),
+        ("{\"revision\":3,\"snapshot_id\":\"s\"}", "missing field `project_dir`"),
+        ("{\"project_dir\":[\"/a\"],\"revision\":3,\"snapshot_id\":\"s\"}", "expected a string"),
+        ("{\"project_dir\":\"/a\",\"revision\":\"3\",\"snapshot_id\":\"s\"}", "expected u64"),
+        ("{\"project_dir\":\"/a\",\"revision\":-1,\"snapshot_id\":\"s\"}", "expected u64"),
+        ("{\"project_dir\":\"/a\",\"revision\":18446744073709551616,\"snapshot_id\":\"s\"}", "expected u64"),
+        ("{\"project_dir\":\"/a\",\"revision\":1.5,\"snapshot_id\":\"s\"}", "expected u64"),
+        ("${ok}{}", "trailing"), ("[]", ""), ("", ""), ("{", ""),
+    ]
+    for (body, why) in bad {
+        let read = try read_preview_ask(std.bytes.of_str(body), MAX_BODY)
+        assert read is .Err(e) && e.to_reply().status == 400 && e.to_reply().body.contains(why)
+    }
+    let large = preview_of("/a", 3, "\"snapshot_id\":\"${"s".repeat(MAX_BODY)}\"")
+    assert (try read_preview_ask(std.bytes.of_str(large), MAX_BODY)) is .Err(.Proto(.PayloadTooLarge { .. }))
+    let deep = preview_of("/a", 3, "\"transaction\":${"[".repeat(4000)}${"]".repeat(4000)}")
+    assert (try read_preview_ask(std.bytes.of_str(deep), MAX_BODY)) is .Err(.Doc(.NestingTooDeep { .. }))
+}
+
+test "a preview opens only the project it is for" {
+    provide {
+        Machine, std.tasks.PoolTasks, media_import.MediaImportFfi,
+        render.Wgpu, render.Memory, render.WgpuCallbacks,
+        text.HarfBuzz, text.Memory, text.Pens, text.BundledFiles,
+        frames.FramesFfi, std.Unsafe
+    } {
+        let td = std.test.TempDir.with_prefix("zondad_preview_path_")?
+        defer std.test.TempDir.close_quiet(move td)
+        let folder = timed_project(td.path(), "one")?
+        let _ = timed_project(td.path(), "two")?
+        for path in ["${folder}/../two", "../one", "${folder}/none", "", "/etc"] {
+            let d = desk_for(folder)?
+            let shown = try d.told(PREVIEW_PATH, preview_of(path, 0, "\"transaction\":${SPLIT}"))
+            let other = desk_for(folder)?
+            let made = try other.told("/v1/projects/snapshot", "{\"project_dir\":${quoted(path)}}")
+            let .Err(a) = shown else { assert false; return }
+            let .Err(b) = made else { assert false; return }
+            assert a.to_reply().status == b.to_reply().status && a.to_reply().body == b.to_reply().body
+        }
+    }
+}
+
+test "the preview path is behind the gate of its neighbours" {
+    let line = "POST ${PREVIEW_PATH} HTTP/1.1"
+    let host = "Host: 127.0.0.1:4321\r\n"
+    let auth = "Authorization: Bearer ${TOKEN}\r\n"
+    assert verdict(line, "${host}${auth}") == "owner"
+    assert verdict(line, host) == "401 missing Authorization header"
+    // An agent's token is good for `/v1/mcp` alone.
+    assert verdict(line, "${host}Authorization: Bearer ${OTHER}\r\n") == "401 invalid bearer token"
+    assert verdict(line, "${host}${auth}Origin: https://evil.example\r\n") == "403 unexpected Origin header rejected"
+    assert verdict(line, "Host: evil.example:4321\r\n${auth}") == "403 forbidden Host header"
+    assert verdict(line, auth) == "400 missing Host header"
+    let lines = routes()
+    let .Some(i) = find_route(lines, PREVIEW_PATH) else { assert false; return }
+    assert lines[i].group.name == "edits" && lines[i].owner is .Blood
+    assert find_route(lines, "${PREVIEW_PATH}/") is .None && find_route(lines, "${PREVIEW_PATH}/x") is .None
+}

@@ -14,6 +14,33 @@ pub struct State {
     pub panel: LayersPanelState = LayersPanelState.new()
     last_deliverable_id: Option<str> = .None
     last_composition_id: Option<str> = .None
+    /// The page and layer, or track and clip, whose row or button has the keyboard.
+    pub reached: Option<(str, str)> = .None
+    /// The same for the pointer.
+    pub pointed: Option<(str, str)> = .None
+    pub drag: Option<Drag> = .None
+    /// The drag was given up, and the button is still down.
+    given_up: bool = false
+}
+
+/// A row that is being dragged to another place on its page. It stays there until the project says the same.
+pub struct Drag {
+    target: LayerTarget
+    /// Where it is on the page and where it would go, counted from the front.
+    from: u64
+    to: u64
+    count: u64
+    /// How far the list was scrolled when it began.
+    scrolled: f32
+    dropped: bool = false
+}
+
+/// Which of the page's rows stands at `rank` once the dragged one is moved.
+fn Drag.shown_at(d: Drag, rank: u64) -> u64 {
+    if rank == d.to { return d.from }
+    if d.from < d.to && rank >= d.from && rank < d.to { return rank + 1 }
+    if d.from > d.to && rank > d.to && rank <= d.from { return rank - 1 }
+    rank
 }
 
 /// Messages produced by the Layers sidebar widgets.
@@ -25,6 +52,10 @@ pub enum Msg {
     ToggleVisibility(LayerTarget)
     ToggleLock(LayerTarget)
     Reorder { target: LayerTarget, direction: LayerReorderDirection }
+    /// A row is dragged. `rank` is where it is, counted from the front, of the page's `count`.
+    DragLayer { target: LayerTarget, rank: u64, count: u64, locked: bool, ev: ui.DragEvent }
+    CancelDrag
+    Nothing
     /// Sent by the Command Palette.
     InsertShape(QuickShapePreset)
 }
@@ -43,12 +74,25 @@ pub fn on(mut s: State, msg: Msg, desk: zonda_ui.Desk, mut out: zonda_ui.Out, mu
         .ToggleVisibility(target) => trigger_toggle_layer_visibility(target, desk, mut out)
         .ToggleLock(target) => trigger_toggle_layer_lock(target, desk, mut out)
         .Reorder { target, direction } => trigger_reorder_layer(target, direction, desk, mut out)
+        .DragLayer { target, rank, count, locked, ev } => {
+            // What can be dragged hears no click of the pointer, so a press that went nowhere is the click.
+            if ev.kind is .End && s.drag is .None && !s.given_up { select_layer_from_tree(target.page_id, target.layer_id, desk, mut out); return }
+            if !locked { drag_layer(mut s, target, rank, count, ev, desk, mut out) }
+        }
+        .CancelDrag => { s.drag = .None; s.given_up = true }
+        .Nothing => {}
         .InsertShape(preset) => trigger_insert_quick_shape(preset, desk, mut out)
     }
 }
 
 /// Handles broadcasts and daemon answers delivered by the shell.
 pub fn hear(mut s: State, event: zonda_ui.Event, desk: zonda_ui.Desk, mut out: zonda_ui.Out) {
+    // A dropped row is where the project has it now, or goes back.
+    match event {
+        .ProjectChanged | .SelectionChanged | .Synced { .. } | .EventsMissed | .Refused { .. } | .Disconnected | .OverlayChanged { now: .Some(_), .. } => s.end_drag()
+        .Answer { result: .Err(_), .. } => s.end_drag()
+        _ => {}
+    }
     match event {
         .ProjectChanged => {
             s.panel.reset()
@@ -76,6 +120,44 @@ pub fn hear(mut s: State, event: zonda_ui.Event, desk: zonda_ui.Desk, mut out: z
             reconcile_panel_and_selection(mut s, desk, mut out)
         }
         _ => {}
+    }
+}
+
+/// Ends the drag for good: the rest of the same press does nothing.
+priv fn State.end_drag(mut s: State) { if s.drag is .Some(_) { s.drag = .None; s.given_up = true } }
+
+/// Whether letting go there leaves the order alone: beside the list, or more than a row above or below the
+/// page's rows. `at` is the place counted from the front.
+priv fn is_beside(desk: zonda_ui.Desk, ev: ui.DragEvent, at: f32, last: i64) -> bool {
+    let in_pane = if desk.places.left is .Some(pane) { pane.contains(ev.x, ev.y) } else { true }
+    !in_pane || ev.x < ev.rect.x || ev.x > ev.rect.x + ev.rect.w || at < -1.0 || at > last.to_f32() + 1.0
+}
+
+priv fn drag_layer(mut s: State, target: LayerTarget, rank: u64, count: u64, ev: ui.DragEvent, desk: zonda_ui.Desk, mut out: zonda_ui.Out) {
+    let scroll = if desk.seen is .Some((from, _)) { from } else { 0.0 }
+    let began = if s.drag is .Some(d) { d.scrolled } else { scroll }
+    match ev.kind {
+        .Start => { s.drag = .None; s.given_up = false }
+        .Move | .End => {
+            if s.given_up { return }
+            let by = ev.y - ev.start_y + scroll - began
+            // A press that shakes is a press.
+            if s.drag is .None && std.f32.abs(by) < 4.0 { return }
+            let last = count.cast_signed() - 1
+            let at = rank.to_f32() + by / ROW_H
+            let to = if is_beside(desk, ev, at, last) { rank } else { std.num.clamp(at.round().to_i64(), 0, last).cast_unsigned() }
+            s.drag = .Some(Drag { target: target.clone(), from: rank, to, count, scrolled: began, dropped: ev.kind is .End })
+            if !(ev.kind is .End) { return }
+            if to == rank { s.drag = .None; return }
+            let .Some(m) = desk.mirror else { s.drag = .None; return }
+            // The page has its layers from back to front.
+            let built = try build_reorder_layer_to_index_transaction(m.project, target, count - 1 - to, desk.say("layers-tx-reorder"))
+            match move built {
+                .Ok(tx) => dispatch_layer_tx(TAG_REORDER, tx, desk, mut out)
+                .Err(err) => { s.drag = .None; show_layer_action_error(err, desk, mut out) }
+            }
+        }
+        .Cancel => s.drag = .None
     }
 }
 

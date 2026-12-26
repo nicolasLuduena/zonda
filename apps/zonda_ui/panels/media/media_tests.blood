@@ -43,14 +43,6 @@ priv fn media_stage(launch: zonda_ui.LaunchConfig) -> probe.Stage<zonda_ui.Shell
 
 // --- Unit tests from crates/zonda-ui/src/media.rs ---
 
-test "format_media_size_covers_bytes_kb_mb_and_gb" {
-    assert format_media_size(0) == "0 B"
-    assert format_media_size(1023) == "1023 B"
-    assert format_media_size(1024) == "1.0 KB"
-    assert format_media_size(1024 * 1024) == "1.0 MB"
-    assert format_media_size(2 * 1024 * 1024 * 1024) == "2.0 GB"
-}
-
 test "validate_media_input_path_rejects_traversal_nul_relative_and_empty" {
     assert validate_media_input_path("") == .Err(.EmptyPath)
     assert validate_media_input_path("/a/b\0/c") == .Err(.ContainsNul)
@@ -132,13 +124,10 @@ test "adversarial_layer_firewall_smart_media_module_and_ui_isolation" {
 }
 
 test "smart_media_model_badges_listing_paths_keys_input_validation_and_state_contracts" {
-    // 1. Storage mode badges & Fluent label keys
+    // 1. Storage mode badges
     assert MediaStorageBadge.from_storage(.CopiedAsset) == .Copied
-    assert MediaStorageBadge.Copied.label_key() == "media-storage-copied"
     assert MediaStorageBadge.from_storage(.ReflinkedAsset) == .Reflinked
-    assert MediaStorageBadge.Reflinked.label_key() == "media-storage-reflinked"
     assert MediaStorageBadge.from_storage(.PathReference) == .Linked
-    assert MediaStorageBadge.Linked.label_key() == "media-storage-linked"
 
     // 2. Media kind, MissingMediaReason, and FontUsage Fluent keys
     assert media_kind_label_key(.Image) == "media-kind-image"
@@ -233,11 +222,7 @@ test "smart_media_model_badges_listing_paths_keys_input_validation_and_state_con
     assert items[2].storage_badge == .Linked
     assert items[2].missing_reason == .Some(.NotFound)
 
-    // 4. Size & deterministic headless path formatting
-    assert format_media_size(512) == "512 B"
-    assert format_media_size(1536) == "1.5 KB"
-    assert format_media_size(26 * 1024 * 1024) == "26.0 MB"
-
+    // 4. Deterministic headless path formatting
     assert display_media_path("assets/poster.png", .CopiedAsset, true) == "assets/poster.png"
     assert display_media_path("assets/clip.mp4", .ReflinkedAsset, true) == "assets/clip.mp4"
     let ext_a = "/tmp/.tmpEphemeralA/external-a/camera_a.mp4"
@@ -444,7 +429,7 @@ test "stale_media_bridge_events_do_not_clobber_active_project_and_connected_rese
     assert s.app.panels.media.requests_in_flight == 0
 }
 
-test "media_in_flight_guard_blocks_duplicate_submits_restores_input_on_error_and_browse_populates" {
+test "media_in_flight_guard_blocks_duplicate_submits_restores_input_on_error_and_browse_imports" {
     let s = media_stage(zonda_ui.LaunchConfig {})?
     let proj = "/projects/zonda-test-media-inflight"
     s.app.take_in(.Connected { pid: 1u32, port: 2u16, picture: make_test_picture(.Some(make_test_mirror(proj, "Inflight Proj")?)) })
@@ -484,12 +469,16 @@ test "media_in_flight_guard_blocks_duplicate_submits_restores_input_on_error_and
     assert s.app.panels.media.import_input == "/studio/hero.png"
     assert s.app.panels.media.model.error() is .Some(err) && err.contains("file not found")
 
-    // Browse file picker populates import_input and clears error/notice.
+    // Files from the dialog come in one after the other, and what was typed stays as it is.
     let browse_out = zonda_ui.Out.new()
-    hear(mut s.app.panels.media, .Picked { tag: "media-browse-import", paths: ["/studio/picked.png"] }, s.app.desk, mut browse_out)
-    assert s.app.panels.media.import_input == "/studio/picked.png"
+    hear(mut s.app.panels.media, .Picked { tag: "media-browse-import", paths: ["/studio/picked.png", "/studio/second.png"] }, s.app.desk, mut browse_out)
+    assert s.app.panels.media.import_input == "/studio/hero.png"
     assert s.app.panels.media.model.error() is .None
     assert s.app.panels.media.model.notice() is .None
+    assert s.app.panels.media.requests_in_flight == 1 && s.app.panels.media.to_import == ["/studio/second.png"]
+    let bodies: Vec<str> = []
+    for (_, a) in take_out(mut browse_out) { if a is .Call { route, body: .Some(b), .. } && route == "/v1/projects/media/import" { bodies.push(b.clone()) } }
+    assert bodies.len() == 1 && bodies[0].contains("/studio/picked.png")
 }
 
 test "media_actions_dismiss_active_compare_overlay_and_generate_triggers_work" {
@@ -772,25 +761,15 @@ priv fn prepare_smart_media_project(
     }
 }
 
-priv fn element_visible_text(t: probe.Tree, key: str) -> str {
-    let .Some(el) = t.find(key) else { return "" }
-    if el.text is .Some(txt) && !txt.is_empty() { return txt }
-    if el.label is .Some(lbl) && !lbl.is_empty() { return lbl }
-    let outer = el.rect
-    let parts: Vec<str> = []
-    for child in t.elements {
-        let .Some(txt) = child.text else { continue }
-        if txt.is_empty() { continue }
-        let cx = child.rect[0] + child.rect[2] * 0.5
-        let cy = child.rect[1] + child.rect[3] * 0.5
-        if cx >= outer[0] - 0.5 && cx <= outer[0] + outer[2] + 0.5
-            && cy >= outer[1] - 0.5 && cy <= outer[1] + outer[3] + 0.5
-        {
-            parts.push(txt.clone())
-        }
-    }
-    std.text.join(parts, " ")
+/// How the project in `dir` keeps the file `id`.
+priv fn kept_as(dir: str, id: str) -> Option<zonda.doc.MediaStorage> needs { std.sys.Fs } {
+    let read: Option<zonda.doc.Project> = try { zonda.doc.Project.from_json_str(std.sys.Fs.read_text(std.path.join(dir, "zonda.json"))?)? }
+    let .Some(project) = move read else { return .None }
+    if project.media.get_view(id) is .Some(one) { .Some(one.storage) } else { .None }
 }
+
+/// The file is there, without a tip that would cover the ones below it.
+priv fn is_quiet(t: probe.Tree, key: str) -> bool { t.find(key) is .Some(e) && e.help is .None }
 
 priv fn rect_contains(outer: [f64; 4], inner: [f64; 4]) -> bool {
     inner[2] > 0.0
@@ -933,8 +912,7 @@ test "headless_smart_media_sidebar_missing_relink_consolidate_en_es_e2e" {
 
         let open_script = """
             [
-              {"t": 0.04, "type": "tap", "key": "projects-switcher-trigger", "hold": 0.02},
-              {"t": 0.10, "type": "tap", "key": "resource-slot-media", "hold": 0.02}
+              {"t": 0.10, "type": "tap", "key": "left-tab-media", "hold": 0.02}
             ]
             """
 
@@ -953,22 +931,17 @@ test "headless_smart_media_sidebar_missing_relink_consolidate_en_es_e2e" {
         assert en_tree.warnings == []
 
         for expected_key in [
-            "pane-slot-resources", "resource-slot-media", "smart-media-sidebar-panel", "smart-media-list"
-            "media-import-path-input", "btn-media-import", "missing-media-banner"
-            "media-relink-path-input", "btn-media-relink", "btn-media-consolidate"
-            "media-item-media-copied", "media-storage-badge-media-copied"
-            "media-item-media-reflinked", "media-storage-badge-media-reflinked"
-            "media-item-media-linked-cam", "media-storage-badge-media-linked-cam"
+            "pane-slot-resources", "resource-slot-media-body", "smart-media-sidebar-panel", "smart-media-list"
+            "btn-media-import", "btn-media-more", "missing-media-banner", "btn-media-relink"
+            "media-item-media-copied", "media-item-media-reflinked", "media-item-media-linked-cam"
             "media-missing-badge-media-linked-cam"
         ] {
             assert en_tree.find(expected_key) is .Some(_)
         }
-        assert element_visible_text(en_tree, "media-storage-badge-media-copied") == en_cat.format_key("media-storage-copied", none)
-        assert element_visible_text(en_tree, "media-storage-badge-media-reflinked") == en_cat.format_key("media-storage-reflinked", none)
-        assert element_visible_text(en_tree, "media-storage-badge-media-linked-cam") == en_cat.format_key("media-storage-linked", none)
+        for key in ["media-item-media-copied", "media-item-media-reflinked", "media-item-media-linked-cam"] { assert is_quiet(en_tree, key) }
 
         let res_rect = if en_tree.find("pane-slot-resources") is .Some(e) { e.rect } else { [0.0f64, 0.0, 0.0, 0.0] }
-        for key in ["smart-media-sidebar-panel", "missing-media-banner", "btn-media-relink", "btn-media-consolidate", "btn-media-import"] {
+        for key in ["smart-media-sidebar-panel", "missing-media-banner", "btn-media-relink", "btn-media-more", "btn-media-import"] {
             assert en_tree.find(key) is .Some(e) && rect_contains(res_rect, e.rect)
         }
 
@@ -985,13 +958,10 @@ test "headless_smart_media_sidebar_missing_relink_consolidate_en_es_e2e" {
         assert run_media_ui(lab, "missing-es", open_script, launch_es, ["--at", "0.22"])? == 0
         let es_tree = probe.Tree.parse(std.sys.Fs.read_text(lab.at("missing-es.json"))?)?
         assert es_tree.warnings == []
-        assert element_visible_text(es_tree, "media-storage-badge-media-copied") == es_cat.format_key("media-storage-copied", none)
-        assert element_visible_text(es_tree, "media-storage-badge-media-reflinked") == es_cat.format_key("media-storage-reflinked", none)
-        assert element_visible_text(es_tree, "media-storage-badge-media-linked-cam") == es_cat.format_key("media-storage-linked", none)
         let es_all = all_tree_texts(es_tree)
         for key in [
-            "media-storage-copied", "media-storage-reflinked", "media-storage-linked"
-            "media-missing-banner-title", "media-relink-button", "media-consolidate-button", "media-import-button"
+            "media-heading", "media-missing-item-badge"
+            "media-cant-find-why", "media-find-button", "media-import-short", "media-more"
         ] {
             assert es_all.contains(es_cat.format_key(key, none))
         }
@@ -999,8 +969,7 @@ test "headless_smart_media_sidebar_missing_relink_consolidate_en_es_e2e" {
         // --- Run 3: Scripted Import -> Relink ---
         let import_relink_script = """
             [
-              {"t": 0.04, "type": "tap", "key": "projects-switcher-trigger", "hold": 0.02},
-              {"t": 0.10, "type": "tap", "key": "resource-slot-media", "hold": 0.02},
+              {"t": 0.10, "type": "tap", "key": "left-tab-media", "hold": 0.02},
               {"t": 0.18, "type": "tap", "key": "btn-media-import", "hold": 0.02},
               {"t": 0.40, "type": "tap", "key": "btn-media-relink", "hold": 0.02}
             ]
@@ -1028,25 +997,20 @@ test "headless_smart_media_sidebar_missing_relink_consolidate_en_es_e2e" {
         assert count_prefix(after_relink, "media-item-") == 4
         assert after_relink.find("missing-media-banner") is .None
         assert after_relink.find("media-missing-badge-media-linked-cam") is .None
-        assert after_relink.find("btn-media-consolidate-project") is .Some(_)
-        assert element_visible_text(after_relink, "media-storage-badge-media-linked-cam") == en_cat.format_key("media-storage-linked", none)
+        assert kept_as(fix.project_dir, "media-linked-cam") == .Some(.PathReference)
 
         // --- Run 4: Scripted Consolidate Into Project ---
         let consolidate_script = """
             [
-              {"t": 0.04, "type": "tap", "key": "projects-switcher-trigger", "hold": 0.02},
-              {"t": 0.10, "type": "tap", "key": "resource-slot-media", "hold": 0.02},
-              {"t": 0.18, "type": "tap", "key": "btn-media-consolidate-project", "hold": 0.02}
+              {"t": 0.10, "type": "tap", "key": "left-tab-media", "hold": 0.02},
+              {"t": 0.18, "type": "tap", "key": "btn-media-more", "hold": 0.02},
+              {"t": 0.26, "type": "tap", "key": "btn-media-consolidate-project", "hold": 0.02}
             ]
             """
-        assert run_media_ui(lab, "consolidated", consolidate_script, launch_en, ["--at", "0.50"])? == 0
+        assert run_media_ui(lab, "consolidated", consolidate_script, launch_en, ["--at", "0.60"])? == 0
         let after_cons = probe.Tree.parse(std.sys.Fs.read_text(lab.at("consolidated.json"))?)?
         assert after_cons.warnings == []
         assert after_cons.find("missing-media-banner") is .None
-        let badge_after = element_visible_text(after_cons, "media-storage-badge-media-linked-cam")
-        let en_copied = en_cat.format_key("media-storage-copied", none)
-        let en_reflinked = en_cat.format_key("media-storage-reflinked", none)
-        assert badge_after == en_copied || badge_after == en_reflinked
 
         // Verify source files were never mutated and zonda.json persisted both import & consolidation.
         assert zonda.doc.sha256_file(fix.import_image)? == fix.import_sha
@@ -1068,8 +1032,7 @@ test "single_file_relink_fallback_relinks_missing_media_live_e2e" {
 
         let script = """
             [
-              {"t": 0.04, "type": "tap", "key": "projects-switcher-trigger", "hold": 0.02},
-              {"t": 0.10, "type": "tap", "key": "resource-slot-media", "hold": 0.02},
+              {"t": 0.10, "type": "tap", "key": "left-tab-media", "hold": 0.02},
               {"t": 0.18, "type": "tap", "key": "btn-media-relink", "hold": 0.02}
             ]
             """
@@ -1088,12 +1051,57 @@ test "single_file_relink_fallback_relinks_missing_media_live_e2e" {
         assert after.find("media-panel-error") is .None
         assert after.find("missing-media-banner") is .None
         assert after.find("media-missing-badge-media-linked-cam") is .None
-        assert after.find("btn-media-consolidate-project") is .Some(_)
-        let en_cat = zonda.i18n.bundled()?
-        let none = zonda.i18n.Args.new()
-        assert element_visible_text(after, "media-storage-badge-media-linked-cam") == en_cat.format_key("media-storage-linked", none)
+        assert kept_as(fix.project_dir, "media-linked-cam") == .Some(.PathReference)
 
         let persisted = zonda.doc.Project.from_json_str(std.sys.Fs.read_text(std.path.join(fix.project_dir, "zonda.json"))?)?
         assert persisted.media.get_view("media-linked-cam") is .Some(m) && m.asset_path == fix.relocated_video
+    }
+}
+
+test "the daemon takes every step that adds a file, to a page and to a reel" {
+    provide {
+        std.os.Libc, std.sys.Env.Snapshot, std.sys.SystemFs, std.sys.SystemStdio
+        std.sys.SystemProcess, std.sys.Clock.Live, std.sys.Net.Live, std.sys.Poll.Live, std.sys.Random.Live
+    } {
+        let .Some(lab) = MediaLab.open("placing")? else { return }
+        defer lab.close()
+        let dir = prepare_smart_media_project(lab, lab.at("ZondaProjects/Placing"), "p")?.project_dir
+        let file = std.path.join(dir, "zonda.json")
+        let project = zonda.doc.Project.from_json_str(std.sys.Fs.read_text(file)?)?
+        let timeline = zonda.doc.Timeline {
+            width: 128, height: 96, background: zonda.doc.ColorRgba.from_u8(0u8, 0u8, 0u8, 255u8), frame_rate: zonda.time.FrameRate.new(30, 1)?, duration: zonda.time.Ticks.from_seconds(2)?, tracks: []
+        }
+        project.compositions.insert("comp-reel", zonda.doc.Composition { id: "comp-reel", name: "Reel", body: .Timed { timeline: move timeline } })
+        project.deliverables.insert("deliv-reel", zonda.doc.Deliverable { id: "deliv-reel", name: "Reel", composition_id: "comp-reel", format: .Mp4, width: 128, height: 96, copy_docs: [] })
+        std.sys.write_text(file, project.to_json_pretty()?)?
+        let client = zonda.client.DaemonClient.connect_or_spawn(lab.paths())?
+        let _ = client.call("/v1/projects/media/import", .Some(build_import_media_body(dir, std.sys.Fs.resolve(fixture_path("media_cover.mp3")?)?)?))?
+
+        // Twice each, for the second one finds names and places taken. The playhead is near the end.
+        for (output, kinds, second) in [("deliv-hero", 1u64, 0i64), ("deliv-reel", 3, 0), ("deliv-reel", 3, 1)] {
+            let done: u64 = 0
+            for _ in 0u64..2 {
+                let seen = zonda.client.ReadOnlyMirror.baseline(client, dir)?
+                let now = zonda.doc.Project.from_json_str(seen.project_json)?
+                let ids: Vec<str> = now.media.keys()
+                for id in ids {
+                    let fresh = zonda.client.ReadOnlyMirror.baseline(client, dir)?
+                    let s = media_stage(zonda_ui.LaunchConfig { deliverable: .Some(output.clone()) })?
+                    s.app.take_in(.Connected { pid: 1u32, port: 2u16, picture: make_test_picture(.Some(zonda_ui.Mirror {
+                        project_dir: dir.clone(), revision: fresh.revision, project: zonda.doc.Project.from_json_str(fresh.project_json)?, project_json: fresh.project_json.clone(), missing_media_json: fresh.missing_media_json.clone()
+                    })) })
+                    s.app.desk.playhead = zonda.time.Ticks.from_seconds(second)?
+                    let .Some(media) = now.media.lookup(id) else { continue }
+                    let step = try placing(s.app.desk, media, Known { missing: id == "media-linked-cam", sound: .Some(true) }, Spot {})
+                    let .Ok(tx) = move step else { continue }
+                    let json = tx.to_json_pretty()?
+                    let answer = try client.call("/v1/projects/tx", .Some("{\"project_dir\":\"$dir\",\"transaction\":$json}"))
+                    if answer is .Err(e) { std.sys.Stdio.eprintln("$output $id: ${e.message()}") }
+                    assert zonda.client.ReadOnlyMirror.baseline(client, dir)?.revision == fresh.revision + 1
+                    done += 1
+                }
+            }
+            assert done == kinds * 2
+        }
     }
 }

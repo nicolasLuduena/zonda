@@ -1,0 +1,546 @@
+/// What becomes of a request, whatever happens to it: it reaches its AI once, or it goes back to the
+/// project and the chat that it was for, and it holds up nothing.
+namespace zonda_ui.panels.chat
+
+priv const OTHER: str = "/projects/Other"
+priv const HOME: str = zonda_ui.panels.connect.DIR
+
+priv fn opens(mut b: zonda_ui.panels.connect.Bench, dir: str, chat: str) fails { zonda.doc.DocError } {
+    b.s.app.take_in(.Opened(zonda_ui.panels.connect.a_picture(true, dir)?))
+    b.rest()
+    lists(mut b, dir, chat)
+}
+
+/// The daemon says which chats there are: none, or this one, which it then opens.
+priv fn lists(mut b: zonda_ui.panels.connect.Bench, dir: str, chat: str) {
+    let threads = if chat == "" { "" } else { "{\"id\":\"$chat\",\"profile\":\"claude-code\",\"turn_count\":1,\"created_at\":\"2026-12-24T10:00:00Z\",\"updated_at\":\"2026-12-24T10:00:00Z\"}" }
+    tell_chat(mut b, TAG_LIST, .Ok("{\"project_dir\":\"$dir\",\"threads\":[$threads]}"))
+    if chat != "" { shows_chat(mut b, dir, chat) }
+}
+
+priv fn shows_chat(mut b: zonda_ui.panels.connect.Bench, dir: str, chat: str) { tell_chat(mut b, TAG_GET, .Ok(chat_body(dir, old_chat(chat), .None))) }
+
+/// The tag and the body of the last call on this route that isn't answered. Takes it off the list.
+priv fn take_out(mut b: zonda_ui.panels.connect.Bench, route: str) -> (str, str) {
+    let at = b.s.app.errands.len()
+    while at > 0 {
+        at -= 1
+        if b.s.app.errands[at].from == .Chat && b.s.app.errands[at].ask is .Call { tag, route: r, body: .Some(body), .. } && r == route {
+            let found = (tag.clone(), body.clone())
+            let _ = b.s.app.errands.try_remove(at)
+            return found
+        }
+    }
+    ("", "")
+}
+
+priv fn lose(mut b: zonda_ui.panels.connect.Bench) { b.s.app.take_in(.Disconnected { reason: "gone" }); b.rest() }
+
+/// The daemon is back, with this project open.
+priv fn reach(mut b: zonda_ui.panels.connect.Bench, dir: str, chat: str) fails { zonda.doc.DocError } {
+    b.s.app.take_in(.Connected { pid: 3u32, port: 4u16, picture: zonda_ui.panels.connect.a_picture(true, dir)? })
+    b.rest()
+    lists(mut b, dir, chat)
+}
+
+priv fn takes(mut b: zonda_ui.panels.connect.Bench, tag: str, dir: str, chat: str, turn: u64) {
+    tell_chat(mut b, tag, .Ok("{\"project_dir\":\"$dir\",\"thread_id\":\"$chat\",\"turn_id\":\"turn-$turn\",\"turn_index\":$turn}"))
+}
+
+priv fn turn_ends(mut b: zonda_ui.panels.connect.Bench, chat: str, turn: u64, move event: zonda.acp.AgentEvent) {
+    let event_json = zonda.acp.AgentEvent.encode_json(event)
+    b.s.app.take_in(.Live(.AgentEvent { project_dir: HOME, thread_id: chat.clone(), turn_id: "turn-$turn", sequence: 1, event_json }))
+    b.rest()
+}
+
+priv fn signed_out(mut b: zonda_ui.panels.connect.Bench, chat: str, turn: u64) { turn_ends(mut b, chat, turn, .TurnFailed { error: SIGNED_OUT_TURN_ERROR }) }
+
+priv fn box_of(b: zonda_ui.panels.connect.Bench) -> str { b.s.app.panels.chat.composer_input.clone() }
+priv fn files(b: zonda_ui.panels.connect.Bench) -> u64 { b.s.app.panels.chat.pane.staged_attachments_val.len() }
+
+/// Chat "one" is open, and both Claude and ChatGPT can answer. Claude is in use.
+priv fn with_two_ais() -> zonda_ui.panels.connect.Bench fails { zonda.i18n.Error, zonda.doc.DocError } {
+    let b = zonda_ui.panels.connect.Bench.open(true)?
+    b.found("ready", "ready", "not_installed", "not_installed")
+    lists(mut b, HOME, "one")
+    b
+}
+
+/// The same with nobody to answer yet.
+priv fn with_nobody(chat: str) -> zonda_ui.panels.connect.Bench fails { zonda.i18n.Error, zonda.doc.DocError } {
+    let b = zonda_ui.panels.connect.Bench.open(true)?
+    b.found("signed_out", "signed_out", "not_installed", "not_installed")
+    lists(mut b, HOME, chat)
+    b
+}
+
+priv fn connect_chatgpt(mut b: zonda_ui.panels.connect.Bench) fails { probe.Refused } {
+    b.press("connect-ai-codex")?
+    b.answer("/v1/chats/agent-sign-in", "codex", "ready")
+}
+
+// ---- Which AI a message went to
+
+test "a turn that Claude refuses after ChatGPT was chosen says nothing about ChatGPT, and Claude is known to be signed out" {
+    let b = with_two_ais()?
+    type_and_send(mut b, "Make a poster")?
+    let (tag, body) = take_out(mut b, PROMPT)
+    assert body.contains("\"claude-code\"")
+    takes(mut b, tag, HOME, "one", 2)
+    b.press("btn-composer-ai")?
+    b.press("ai-menu-codex")?
+    assert b.s.app.desk.ai.who == .Codex && b.s.app.desk.ai.is_ready
+    signed_out(mut b, "one", 2)
+    assert b.s.app.desk.ai.who == .Codex && b.s.app.desk.ai.is_ready
+    assert !b.has("connect-block") && !b.words().contains("ChatGPT signed out")
+    // ChatGPT wasn't asked for this, so it isn't sent there by itself. The words are in the box again.
+    assert take_out(mut b, PROMPT).0 == "" && box_of(b) == "Make a poster"
+
+    // Whoever goes back to Claude signs in first.
+    b.press("btn-composer-ai")?
+    assert b.s.get("ai-menu-claude-code")?.description == .Some("Connect your Claude account")
+    b.press("ai-menu-claude-code")?
+    assert b.has("connect-block") && b.mark("sign-in") == "now" && b.s.app.desk.ai.who == .Codex
+    assert b.take_call("/v1/chats/agent-sign-in", "claude-code") is .Some(_)
+}
+
+test "a turn refused in a chat that isn't on screen is noticed, and is asked again in that chat" {
+    let b = with_two_ais()?
+    type_and_send(mut b, "Make a poster")?
+    let (tag, _) = take_out(mut b, PROMPT)
+    takes(mut b, tag, HOME, "one", 2)
+    shows_chat(mut b, HOME, "two")
+    signed_out(mut b, "one", 2)
+    assert b.label("connect-title") == "Claude signed out" && box_of(b) == ""
+    b.press("connect-use-another")?
+    b.press("connect-ai-codex")?
+    let (_, body) = take_out(mut b, PROMPT)
+    assert body.contains("\"thread_id\":\"one\"") && body.contains("Make a poster") && body.contains("\"codex\"")
+}
+
+test "a refusal from before somebody signed in again is looked into, and disconnects nobody" {
+    let b = with_two_ais()?
+    type_and_send(mut b, "Make a poster")?
+    let (tag, _) = take_out(mut b, PROMPT)
+    takes(mut b, tag, HOME, "one", 2)
+    // To ChatGPT and back.
+    for ai in ["codex", "claude-code"] { b.press("btn-composer-ai")?; b.press("ai-menu-$ai")? }
+    let _ = take_out(mut b, "/v1/chats/agent-status")
+    tell_chat(mut b, agent_check_tag_for(.ClaudeCode), .Ok(zonda_ui.panels.connect.reply("claude-code", "ready")))
+    signed_out(mut b, "one", 2)
+    assert b.s.app.desk.ai == zonda_ui.panels.connect.AiNow { who: .ClaudeCode, is_ready: true } && box_of(b) == "Make a poster"
+    let (check, body) = take_out(mut b, "/v1/chats/agent-status")
+    assert body.contains("\"claude-code\"")
+    tell_chat(mut b, check, .Ok(zonda_ui.panels.connect.reply("claude-code", "signed_out")))
+    assert b.label("connect-title") == "Claude signed out"
+}
+
+test "when a message can't be sent it is the AI it went to that is checked" {
+    let b = with_two_ais()?
+    tell_chat(mut b, agent_check_tag_for(.ClaudeCode), .Ok(zonda_ui.panels.connect.reply("claude-code", "ready")))
+    type_and_send(mut b, "Make a poster")?
+    let (tag, _) = take_out(mut b, PROMPT)
+    b.press("btn-composer-ai")?
+    b.press("ai-menu-codex")?
+    b.s.app.errands.clear()
+    tell_chat(mut b, tag, .Err("agent offline"))
+    assert take_out(mut b, "/v1/chats/agent-status").1.contains("\"claude-code\"")
+}
+
+// ---- Where it goes back to
+
+/// A request with a file from the command bar's list goes out as soon as ChatGPT is connected. `step` says
+/// how far it got: its chat is being made, or the message is on its way.
+priv fn on_its_way(step: str) -> (zonda_ui.panels.connect.Bench, str) fails { zonda.i18n.Error, zonda.doc.DocError, probe.Refused } {
+    let b = with_nobody(if step == "start" { "" } else { "one" })?
+    let out = zonda_ui.Out.new()
+    b.s.app.panels.chat.pane.stage_local_files(["/tmp/ref.png"])
+    b.s.app.panels.chat.composer_input = "Make a poster"
+    b.s.app.panels.chat.hold_composer(b.s.app.desk, mut out)
+    b.rest()
+    connect_chatgpt(mut b)?
+    let (tag, body) = take_out(mut b, if step == "start" { START } else { PROMPT })
+    assert tag != "" && body.contains("\"codex\"") && files(b) == 0
+    (move b, tag)
+}
+
+test "what can't be sent goes back to its own project, with its file, whatever happened in which order" {
+    for step in ["start", "prompt"] {
+        for order in ["leave fail back", "leave refuse back", "leave back fail", "leave back refuse", "lose fail", "lose reach fail", "lose fail reach", "lose reach leave fail back", "leave lose fail reach back", "leave lose reach back fail", "leave back leave fail back"] {
+            let (b, tag) = on_its_way(step)?
+            let chat = if step == "start" { "" } else { "one" }
+            let now = HOME
+            for event in order.split(" ") {
+                match event {
+                    "leave" => { now = OTHER; opens(mut b, OTHER, "one")? }
+                    "back" => { now = HOME; opens(mut b, HOME, chat)? }
+                    "lose" => lose(mut b)
+                    "reach" => reach(mut b, now, if now == OTHER { "one" } else { chat })?
+                    "fail" => tell_chat(mut b, tag, .Err("the daemon is gone"))
+                    _ => { b.s.app.tell(.Some(.Chat), .Refused { tag: tag.clone(), project_dir: HOME }); b.rest() }
+                }
+                if now == OTHER { assert box_of(b) == "" && files(b) == 0 && !b.has("chat-error-banner") }
+            }
+            assert "$step: $order: ${box_of(b)}, ${files(b)}" == "$step: $order: Make a poster, 1"
+            // And nothing is held up by it.
+            if !b.s.app.desk.is_connected() { reach(mut b, HOME, chat)? }
+            b.s.app.errands.clear()
+            b.s.scene.invalidate()
+            b.s.pass(0.1)
+            b.press("chat-send-btn")?
+            assert take_out(mut b, if step == "start" { START } else { PROMPT }).1.contains("codex")
+        }
+    }
+}
+
+test "a message that arrived after its project was left comes back nowhere" {
+    let (b, tag) = on_its_way("prompt")?
+    opens(mut b, OTHER, "")?
+    takes(mut b, tag, HOME, "one", 2)
+    assert box_of(b) == "" && files(b) == 0
+    opens(mut b, HOME, "one")?
+    assert box_of(b) == "" && files(b) == 0
+
+    // The same for what was sent from the message box.
+    let b = with_two_ais()?
+    type_and_send(mut b, "Make a poster")?
+    let (tag, _) = take_out(mut b, PROMPT)
+    opens(mut b, OTHER, "")?
+    takes(mut b, tag, HOME, "one", 2)
+    opens(mut b, HOME, "one")?
+    assert box_of(b) == ""
+}
+
+test "a message whose chat was made after its project was left goes back to that chat" {
+    let (b, tag) = on_its_way("start")?
+    opens(mut b, OTHER, "")?
+    tell_chat(mut b, tag, .Ok(chat_body(HOME, unit_empty_thread("new"), .None)))
+    assert box_of(b) == "" && take_out(mut b, PROMPT).0 == "" && !(b.s.app.panels.chat.pane.active_thread() is .Some(_))
+    opens(mut b, HOME, "one")?
+    assert box_of(b) == ""
+    shows_chat(mut b, HOME, "new")
+    assert box_of(b) == "Make a poster" && files(b) == 1
+}
+
+test "a message that fails doesn't take the place of what is being written, and isn't lost for it" {
+    let b = with_two_ais()?
+    type_and_send(mut b, "Make a poster")?
+    let (tag, _) = take_out(mut b, PROMPT)
+    type_in(mut b, "half a")?
+    tell_chat(mut b, tag, .Err("agent offline"))
+    assert box_of(b) == "half a Make a poster"
+}
+
+// ---- What still waits
+
+test "a request that waits goes to the chat that it was made in" {
+    let b = with_nobody("one")?
+    type_and_send(mut b, "Make a poster")?
+    shows_chat(mut b, HOME, "two")
+    assert !b.has("chat-waiting-1")
+    type_and_send(mut b, "And a reel")?
+    assert b.has("chat-waiting-2")
+    connect_chatgpt(mut b)?
+    let bodies = sent(b, PROMPT)
+    assert bodies.len() == 2 && bodies[0].contains("\"thread_id\":\"one\"") && bodies[0].contains("Make a poster")
+    assert bodies[1].contains("\"thread_id\":\"two\"") && bodies[1].contains("And a reel")
+}
+
+test "requests that wait outlive another project and a lost daemon, and go out in order" {
+    let b = with_nobody("one")?
+    for words in ["First", "Second"] { type_and_send(mut b, words)? }
+    opens(mut b, OTHER, "one")?
+    assert !b.has("chat-waiting-1") && box_of(b) == ""
+    lose(mut b)
+    reach(mut b, OTHER, "one")?
+    b.found("signed_out", "ready", "not_installed", "not_installed")
+    assert b.s.app.desk.ai.is_ready && sent(b, PROMPT).is_empty()
+    opens(mut b, HOME, "one")?
+    let (tag, body) = take_out(mut b, PROMPT)
+    assert body.contains("First") && take_out(mut b, PROMPT).0 == ""
+    // The daemon goes while the first is on its way. The second one isn't held up by that.
+    lose(mut b)
+    reach(mut b, HOME, "one")?
+    tell_chat(mut b, tag, .Err("the daemon is gone"))
+    assert box_of(b) == "First" && take_out(mut b, PROMPT).1.contains("Second")
+}
+
+test "a message can be cancelled while its chat is made: it comes back, and the next one goes out" {
+    let b = with_nobody("")?
+    for words in ["First", "Second"] { type_and_send(mut b, words)? }
+    connect_chatgpt(mut b)?
+    let (tag, body) = take_out(mut b, START)
+    assert body.contains("codex")
+    b.press("chat-cancel-btn")?
+    assert box_of(b) == "First"
+    tell_chat(mut b, tag, .Ok(chat_body(HOME, unit_empty_thread("new"), .None)))
+    let (_, next) = take_out(mut b, PROMPT)
+    assert next.contains("Second") && next.contains("\"thread_id\":\"new\"") && box_of(b) == "First"
+    assert take_out(mut b, PROMPT).0 == ""
+}
+
+test "after a cancelled turn the next request that waits goes out" {
+    let b = with_nobody("one")?
+    for words in ["First", "Second"] { type_and_send(mut b, words)? }
+    connect_chatgpt(mut b)?
+    let (tag, _) = take_out(mut b, PROMPT)
+    b.press("chat-cancel-btn")?
+    assert take_out(mut b, "/v1/chats/cancel").1.contains("\"one\"") && take_out(mut b, PROMPT).0 == ""
+    takes(mut b, tag, HOME, "one", 2)
+    turn_ends(mut b, "one", 2, .TurnCompleted { stop_reason: .Cancelled })
+    assert take_out(mut b, PROMPT).1.contains("Second") && box_of(b) == ""
+}
+
+// ---- While the daemon is away
+
+test "what is sent while the daemon is away starts no AI that nobody connected" {
+    for how in ["nobody", "signed out", "waiting"] {
+        let b = if how == "nobody" { with_nobody("one")? } else { with_two_ais()? }
+        if how == "signed out" {
+            type_and_send(mut b, "Before")?
+            let (tag, _) = take_out(mut b, PROMPT)
+            takes(mut b, tag, HOME, "one", 2)
+            signed_out(mut b, "one", 2)
+        }
+        if how == "waiting" {
+            type_and_send(mut b, "Before")?
+            let (tag, _) = take_out(mut b, PROMPT)
+            takes(mut b, tag, HOME, "one", 2)
+            let out = zonda_ui.Out.new()
+            b.s.app.panels.chat.hold("Earlier", .None, [], b.s.app.desk, mut out)
+        }
+        b.s.app.errands.clear()
+        lose(mut b)
+        type_and_send(mut b, "Make a poster")?
+        assert "$how: ${sent(b, START).len()} ${sent(b, PROMPT).len()} ${box_of(b)}" == "$how: 0 0 "
+        assert b.s.app.panels.chat.waiting.requests.any(|r| r.text == "Make a poster")
+    }
+    // With a new chat too.
+    let b = with_nobody("")?
+    lose(mut b)
+    type_and_send(mut b, "Make a poster")?
+    assert sent(b, START).is_empty() && b.has("chat-waiting-1")
+    reach(mut b, HOME, "")?
+    b.found("signed_out", "ready", "not_installed", "not_installed")
+    let (_, body) = take_out(mut b, START)
+    assert body.contains("\"codex\"")
+}
+
+test "a chat whose AI is in use sends while the daemon is away, which brings it back" {
+    let b = with_two_ais()?
+    lose(mut b)
+    type_and_send(mut b, "Make a poster")?
+    let (_, body) = take_out(mut b, PROMPT)
+    assert body.contains("Make a poster") && body.contains("\"claude-code\"") && !b.has("chat-waiting-1")
+}
+
+test "what the daemon's absence did is said in plain words" {
+    for (locale, banner) in [
+        ("en", "Zonda was interrupted. Nothing is lost: please try again."),
+        ("es", "Zonda se interrumpió. No se ha perdido nada: inténtalo de nuevo.")
+    ] {
+        let b = zonda_ui.panels.connect.Bench.open(true, zonda_ui.LaunchConfig { locale: .Some(locale.clone()) })?
+        b.found("ready", "not_installed", "not_installed", "not_installed")
+        lists(mut b, HOME, "one")
+        type_and_send(mut b, "Make a poster")?
+        let (tag, _) = take_out(mut b, PROMPT)
+        tell_chat(mut b, tag, .Err("loopback transport error: connection refused"))
+        assert pane_chat_error(b.s.app.panels.chat.pane) == .Some(banner.clone())
+        assert !b.words().contains("loopback") && box_of(b) == "Make a poster"
+        // A turn that ran when it went.
+        b.press("chat-send-btn")?
+        let (again, _) = take_out(mut b, PROMPT)
+        takes(mut b, again, HOME, "one", 2)
+        b.s.app.take_in(.Disconnected { reason: "loopback transport error: connection closed" })
+        b.rest()
+        assert !b.words().contains("loopback") && b.words().contains(b.s.app.desk.say("chat-turn-interrupted"))
+    }
+}
+
+// ---- Cancel
+
+priv const CANCEL: str = "/v1/chats/cancel"
+
+priv fn cancel_says(mut b: zonda_ui.panels.connect.Bench, was_cancelled: bool) { tell_chat(mut b, TAG_CANCEL, .Ok("{\"project_dir\":\"$HOME\",\"thread_id\":\"one\",\"cancelled\":$was_cancelled}")) }
+
+test "a cancel that overtakes its message is sent again once the message has arrived" {
+    // The answer to the first cancel may come before or after the one to the message.
+    for is_late in [false, true] {
+        let b = with_two_ais()?
+        type_and_send(mut b, "Make a poster")?
+        let (tag, _) = take_out(mut b, PROMPT)
+        b.press("chat-cancel-btn")?
+        assert take_out(mut b, CANCEL).1.contains("\"one\"")
+        if !is_late { cancel_says(mut b, false) }
+        assert sent(b, CANCEL).is_empty() && pane_cancel_requested(b.s.app.panels.chat.pane)
+        takes(mut b, tag, HOME, "one", 2)
+        assert sent(b, CANCEL).len() == 1 && take_out(mut b, CANCEL).1.contains("\"one\"")
+        if is_late { cancel_says(mut b, false) }
+        cancel_says(mut b, true)
+        assert sent(b, CANCEL).is_empty()
+    }
+}
+
+test "a cancel that found its turn is sent once" {
+    let b = with_two_ais()?
+    type_and_send(mut b, "Make a poster")?
+    let (tag, _) = take_out(mut b, PROMPT)
+    b.press("chat-cancel-btn")?
+    let _ = take_out(mut b, CANCEL)
+    cancel_says(mut b, true)
+    takes(mut b, tag, HOME, "one", 2)
+    assert sent(b, CANCEL).is_empty()
+    // The next message isn't cancelled.
+    turn_ends(mut b, "one", 2, .TurnCompleted { stop_reason: .Cancelled })
+    type_and_send(mut b, "And a reel")?
+    let (next, _) = take_out(mut b, PROMPT)
+    assert next != ""
+    takes(mut b, next, HOME, "one", 3)
+    assert sent(b, CANCEL).is_empty()
+}
+
+test "a message cancelled while its chat is made leaves no chat behind" {
+    let (b, tag) = on_its_way("start")?
+    b.press("chat-cancel-btn")?
+    assert box_of(b) == "Make a poster" && files(b) == 1
+    tell_chat(mut b, tag, .Ok(chat_body(HOME, unit_empty_thread("new"), .None)))
+    let (_, body) = take_out(mut b, "/v1/chats/close")
+    assert body.contains("\"new\"") && body.contains("\"discard_empty\":true")
+    let chat = b.s.app.panels.chat
+    assert !(chat.pane.active_thread() is .Some(_)) && pane_threads(chat.pane).is_empty() && take_out(mut b, PROMPT).0 == ""
+    // Sent again it gets a chat of its own.
+    b.press("chat-send-btn")?
+    let (_, again) = take_out(mut b, START)
+    assert again.contains("codex") && !again.contains("\"new\"")
+}
+
+test "an older message that fails doesn't take back the cancel of a newer one" {
+    let b = with_two_ais()?
+    type_and_send(mut b, "First")?
+    let (first, _) = take_out(mut b, PROMPT)
+    lose(mut b)
+    reach(mut b, HOME, "one")?
+    type_and_send(mut b, "Second")?
+    assert take_out(mut b, PROMPT).1.contains("Second")
+    b.press("chat-cancel-btn")?
+    tell_chat(mut b, first, .Err("the daemon is gone"))
+    assert box_of(b) == "First" && pane_cancel_requested(b.s.app.panels.chat.pane)
+}
+
+// ---- What it says and shows
+
+test "a refused turn names its AI and says what to press" {
+    for (locale, now, other, before) in [
+        ("en", "Not answered: you are signed out of Claude. Sign in to Claude below to go on.", "Not answered: Claude was signed out. To use Claude again, choose it under the message box.", "Not answered: Claude was signed out then."),
+        ("es", "Sin respuesta: tu sesión de Claude está cerrada. Inicia sesión en Claude aquí abajo para seguir.", "Sin respuesta: la sesión de Claude estaba cerrada. Para volver a usar Claude, elígelo debajo del cuadro de mensaje.", "Sin respuesta: la sesión de Claude estaba cerrada en ese momento.")
+    ] {
+        let b = zonda_ui.panels.connect.Bench.open(true, zonda_ui.LaunchConfig { locale: .Some(locale.clone()) })?
+        b.found("ready", "ready", "not_installed", "not_installed")
+        lists(mut b, HOME, "one")
+        type_and_send(mut b, "Make a poster")?
+        let (tag, _) = take_out(mut b, PROMPT)
+        takes(mut b, tag, HOME, "one", 2)
+        signed_out(mut b, "one", 2)
+        assert b.has("connect-sign-in") && b.words().contains(now)
+        b.press("connect-use-another")?
+        b.press("connect-ai-codex")?
+        assert b.s.app.desk.ai.who == .Codex && b.words().contains(other)
+        b.press("btn-composer-ai")?
+        b.press("ai-menu-claude-code")?
+        b.answer("/v1/chats/agent-sign-in", "claude-code", "ready")
+        assert b.words().contains(before) && b.s.tree().warnings == []
+    }
+}
+
+test "what a waiting request says is whole in a small window" {
+    for locale in ["en", "es"] {
+        let b = zonda_ui.panels.connect.Bench.open(true, zonda_ui.LaunchConfig { locale: .Some(locale.clone()) }, 860.0, 560.0)?
+        b.found("signed_out", "signed_out", "not_installed", "not_installed")
+        lists(mut b, HOME, "one")
+        type_and_send(mut b, "Make a poster")?
+        let words = b.s.app.desk.say("chat-waiting-about")
+        assert b.s.tree().elements.any(|e| e.text == .Some(words.clone()))
+        let (row, button) = (b.s.get("chat-waiting-1")?.rect, b.s.get("chat-waiting-1-remove")?.rect)
+        assert button[0] + button[2] <= row[0] + row[2] && b.s.tree().warnings == []
+    }
+}
+
+test "a draft that comes back has each file once, and no more than fit" {
+    let b = with_two_ais()?
+    b.s.app.panels.chat.pane.stage_local_files(["/tmp/0.png"])
+    let one = b.s.app.panels.chat.pane.staged_attachments_val.clone()
+    for i in 1..MAX_ATTACHMENTS { b.s.app.panels.chat.pane.stage_local_files(["/tmp/$i.png"]) }
+    let all = b.s.app.panels.chat.pane.staged_attachments_val.clone()
+    b.s.app.panels.chat.pane.staged_attachments_val = []
+    b.s.app.panels.chat.waiting.lay_down(HOME, "half a", .None, one)
+    b.s.app.panels.chat.waiting.lay_down(HOME, "", .None, all)
+    b.s.app.panels.chat.find_draft(b.s.app.desk)
+    assert files(b) == MAX_ATTACHMENTS && box_of(b) == "half a"
+}
+
+test "what the command bar asks for goes to the project that it was asked in" {
+    let b = with_two_ais()?
+    let out = zonda_ui.Out.new()
+    let cmds = ui.Cmds.new<zonda_ui.Msg>()
+    on_msg(mut b.s.app.panels.chat, .AskFor { text: "Make a poster", project_dir: .Some(OTHER) }, b.s.app.desk, mut out, mut cmds)
+    assert out.asks.is_empty() && box_of(b) == ""
+    opens(mut b, OTHER, "")?
+    assert box_of(b) == "Make a poster"
+}
+
+/// How far the last control stands below the first one, and that Cancel is there.
+priv fn rows(mut b: zonda_ui.panels.connect.Bench) -> f64 fails { probe.Refused } {
+    let _ = b.s.get("chat-cancel-btn")?
+    b.s.get("chat-mode-picker-btn")?.rect[1] - b.s.get("btn-composer-ai")?.rect[1]
+}
+
+test "the controls don't move when the turn begins: Cancel has its room as soon as it shows" {
+    let (wide, narrow) = (0u64, 0u64)
+    for w in 0u64..60 {
+        let b = zonda_ui.panels.connect.Bench.open(true)?
+        b.found("ready", "ready", "not_installed", "not_installed")
+        // A new chat: while it is made there is no turn yet.
+        lists(mut b, HOME, "")
+        let _ = b.s.app.desk.layout.resize_splitter_from_start(.CenterRight, 400.0, 0.0 - (w * 4).to_f32())
+        b.s.app.panels.chat.composer_input = "Make a poster"
+        b.rest()
+        b.press("chat-send-btn")?
+        let before = rows(mut b)?
+        let (start, _) = take_out(mut b, START)
+        tell_chat(mut b, start, .Ok(chat_body(HOME, unit_empty_thread("new"), .None)))
+        let (tag, _) = take_out(mut b, PROMPT)
+        takes(mut b, tag, HOME, "new", 1)
+        assert pane_is_turn_running(b.s.app.panels.chat.pane)
+        assert "$w ${rows(mut b)?}" == "$w $before"
+        if before == 0.0 { wide += 1 } else { narrow += 1 }
+    }
+    // Both kinds were seen, so the widths are those that matter.
+    assert wide > 0 && narrow > 0
+}
+
+test "a repeated cancel goes to the project of its message, whatever is open by then" {
+    for is_open in [true, false] {
+        let b = with_two_ais()?
+        type_and_send(mut b, "Make a poster")?
+        let (tag, _) = take_out(mut b, PROMPT)
+        b.press("chat-cancel-btn")?
+        let _ = take_out(mut b, CANCEL)
+        if is_open { opens(mut b, OTHER, "one")? } else { b.s.app.take_in(.Opened(zonda_ui.panels.connect.a_picture(false)?)); b.rest() }
+        takes(mut b, tag, HOME, "one", 2)
+        // A project named beside the body is the one that has to be open.
+        assert b.s.app.errands.any(|e| e.ask is .Call { route, body: .Some(body), project_dir: .None, .. } && route == CANCEL && body.contains("\"$HOME\""))
+    }
+}
+
+test "the end of a cancel counts for the chat of its own project only" {
+    let b = with_two_ais()?
+    type_and_send(mut b, "Make a poster")?
+    let (tag, _) = take_out(mut b, PROMPT)
+    b.press("chat-cancel-btn")?
+    opens(mut b, OTHER, "one")?
+    b.s.app.errands.clear()
+    // The chat with this id in the other project had a turn that ended.
+    tell_chat(mut b, TAG_CANCEL, .Ok("{\"project_dir\":\"$OTHER\",\"thread_id\":\"one\",\"cancelled\":true}"))
+    takes(mut b, tag, HOME, "one", 2)
+    assert sent(b, CANCEL).len() == 1
+}

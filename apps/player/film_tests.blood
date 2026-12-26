@@ -448,6 +448,108 @@ test "seeking holds the frame, ends on the timeline and forgets places passed by
     }
 }
 
+test "a film that does not loop stops on its last frame, and plays from the start after that" {
+    provide {
+        Media, ui.WindowHost, ui.LinuxGpu, render.Wgpu, render.Memory, render.WgpuCallbacks, text.HarfBuzz, text.Memory, text.Pens, text.BundledFiles
+        std.Unsafe, std.sys.FsSys, std.sys.SystemFs, std.sys.SystemEnv, std.sys.SystemStdio
+    } {
+        let td = std.r#test.TempDir.with_prefix("film_once")?
+        defer std.r#test.TempDir.close_quiet(move td)
+        let dir = td.path().clone()
+        let p = show(dir)?
+        let sh = window()
+        let f = Film.open(p, dir, "show", SLOT, .Off, true)?
+        let view = FilmView.whole(320, 180)
+        f.set_looping(false)
+        f.seek(zonda.time.Ticks.new(ms(2000).value - 1))
+        f.pump(p, view, mut sh, START, HZ120)
+        let last = on_screen(mut f, sh)?
+        f.seek(ms(1950))
+        f.pump(p, view, mut sh, START, HZ120)
+        f.play()
+        for i in 0u64..20 { f.pump(p, view, mut sh, START + i * HZ120, HZ120) }
+        assert !f.is_playing() && f.is_settled() && !f.is_busy()
+        assert f.position() == ms(2000)
+        assert on_screen(mut f, sh)?.pixels == last.pixels
+        // An edit leaves it there.
+        let q = p.clone()
+        q.add_timed_shape("show", box("dot", ms(0), ms(2000)))?
+        f.edit(q)?
+        assert f.position() == ms(2000)
+        // Playing again starts over. With the loop on it goes round.
+        f.play()
+        for i in 0u64..13 { f.pump(p, view, mut sh, START + i * HZ120, HZ120) }
+        assert f.is_playing() && f.position() == zonda.time.Ticks.new((12 * HZ120 * 7056 / 10_000).to_i64())
+        f.set_looping(true)
+        f.seek(ms(1950))
+        for i in 13u64..40 { f.pump(p, view, mut sh, START + i * HZ120, HZ120) }
+        assert f.is_playing() && f.position() < ms(1000)
+        f.close(mut sh)
+        sh.close()
+    }
+}
+
+/// A film of `length` in parts of a second, by turns from two files.
+priv fn two_parts(mut p: zonda.doc.Project, length: i64) fails { zonda.time.TimeError } {
+    let clips: Vec<zonda.doc.Clip> = []
+    for i in 0..length / 1000 { clips.push(clip("part-$i", if i % 2 == 0 { "quads" } else { "av" }, i * 1000, 1000, 0, 1, 1)?) }
+    add_timed(mut p, "parts", 128, 96, std.num.max(length, 1000), [track("v", .Video, clips)])?
+}
+
+test "at its end the film shows the last moment before it, however it came there" {
+    provide {
+        Media, ui.WindowHost, ui.LinuxGpu, render.Wgpu, render.Memory, render.WgpuCallbacks, text.HarfBuzz, text.Memory, text.Pens, text.BundledFiles
+        std.Unsafe, std.sys.FsSys, std.sys.SystemFs, std.sys.SystemEnv, std.sys.SystemStdio
+    } {
+        let td = std.r#test.TempDir.with_prefix("film_end")?
+        defer std.r#test.TempDir.close_quiet(move td)
+        let dir = td.path().clone()
+        let p = zonda.doc.Project.new("End", "2026-12-15T10:00:00Z")?
+        add_media(mut p, dir, "quads", "v1_bt709_quads.mp4", .Video, 128, 96)?
+        add_media(mut p, dir, "av", "p5_av_sample.mp4", .Video, 64, 64)?
+        let (long, short, empty) = (p.clone(), p.clone(), p.clone())
+        two_parts(mut long, 2000)?
+        two_parts(mut short, 1000)?
+        two_parts(mut empty, 0)?
+        let sh = window()
+        let f = Film.open(long, dir, "parts", SLOT, .Off, true)?
+        let view = FilmView.whole(128, 96)
+        // What is seen a moment before the end of each, and where the second part begins.
+        f.seek(ms(999)); f.pump(long, view, mut sh, START, HZ120)
+        let first = on_screen(mut f, sh)?.pixels
+        f.seek(ms(1000)); f.pump(long, view, mut sh, START, HZ120)
+        let second = on_screen(mut f, sh)?.pixels
+        f.seek(zonda.time.Ticks.new(ms(2000).value - 1)); f.pump(long, view, mut sh, START, HZ120)
+        let last = on_screen(mut f, sh)?.pixels
+        assert first != second && first != last
+
+        // Pulled to the end, or beyond it.
+        for to in [ms(2000), ms(9000)] {
+            f.seek(ms(0)); f.pump(long, view, mut sh, START, HZ120)
+            f.seek(to); f.pump(long, view, mut sh, START, HZ120)
+            assert f.position() == ms(2000) && f.is_settled() && on_screen(mut f, sh)?.pixels == last
+        }
+        // A cut makes the film shorter than where it stands, and its undo longer again.
+        f.edit(short)?; f.pump(short, view, mut sh, START, HZ120)
+        assert f.position() == ms(1000) && on_screen(mut f, sh)?.pixels == first
+        f.edit(long)?; f.pump(long, view, mut sh, START, HZ120)
+        assert f.position() == ms(1000) && on_screen(mut f, sh)?.pixels == second
+        // Nothing is left on it: the background, and nothing that was there before.
+        f.edit(empty)?; f.pump(empty, view, mut sh, START, HZ120)
+        let bare = on_screen(mut f, sh)?.pixels
+        assert f.position() == ms(1000) && f.fault() is .None
+        assert bare[0] == 20 && bare[1] == 40 && bare[2] == 60 && bare[bare.len() - 4] == 20
+        // From the end it plays from the start.
+        f.edit(long)?
+        f.seek(ms(2000)); f.pump(long, view, mut sh, START, HZ120)
+        f.play()
+        for i in 0u64..13 { f.pump(long, view, mut sh, START + i * HZ120, HZ120) }
+        assert f.is_playing() && f.position() == zonda.time.Ticks.new((12 * HZ120 * 7056 / 10_000).to_i64())
+        f.close(mut sh)
+        sh.close()
+    }
+}
+
 /// The threads that carry the program's name: the graphics driver names its own, and they come and go.
 fn own_threads() -> u64 needs { std.sys.Fs } fails { std.sys.IoError } {
     let name = std.sys.Fs.read("/proc/self/comm")?
@@ -682,4 +784,11 @@ test "a direct seek clears any stale pending wish so playback stays at the lates
         f.close(mut sh)
         sh.close()
     }
+}
+
+test "what sticks out of a composition is cut off, wherever it lies in the texture" {
+    // In the middle of a wider place, larger than its place, and beside it.
+    assert cut_to([50.0, 0.0, 100.0, 80.0], 200u32, 80u32) == [50u32, 0u32, 100u32, 80u32]
+    assert cut_to([-50.0, -10.0, 400.0, 200.0], 200u32, 80u32) == [0u32, 0u32, 200u32, 80u32]
+    assert cut_to([300.0, 0.0, 10.0, 80.0], 200u32, 80u32)[2] == 0u32
 }

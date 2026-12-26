@@ -1,0 +1,78 @@
+/// What agents call their sessions. Whoever has such a name may be able to go on with the session,
+/// so a chat keeps it to itself, like a secret, wherever the agent repeats it.
+namespace zondad
+
+/// A name that a session of one chat has or had.
+struct SessionName { project: str, thread: str, name: str }
+
+/// How many names of a chat are remembered, the newest ones.
+const MAX_SESSION_NAMES: u64 = 16
+/// Longer names than an agent can be asked for are remembered too, up to this.
+const MAX_SESSION_NAME_BYTES: u64 = 4096
+/// Shorter names are easy to guess, and are in ordinary text.
+const MIN_HIDDEN_NAME_BYTES: u64 = 8
+/// From here on a name is hidden whatever it is made of.
+const LONG_NAME_BYTES: u64 = 16
+
+/// Whether a session's name says enough to be hidden. `1`, `default`, `workspace` and `20261225` do
+/// not: anybody can guess them, and a chat without those words could not be read.
+fn is_telling_name(name: str) -> bool {
+    if name.len() < MIN_HIDDEN_NAME_BYTES || name.len() > MAX_SESSION_NAME_BYTES { return false }
+    if name.len() >= LONG_NAME_BYTES { return true }
+    let bytes: [u8] = name
+    let (has_letter, has_other) = (false, false)
+    for b in bytes {
+        if (b >= 'a' && b <= 'z') || (b >= 'A' && b <= 'Z') { has_letter = true } else { has_other = true }
+    }
+    has_letter && has_other
+}
+
+/// `secrets` and those of `names` that are to be hidden, also as they are in JSON.
+fn with_names(secrets: Vec<str>, names: Vec<str>) -> Vec<str> {
+    let telling = [n.clone() for n in names if is_telling_name(n)]
+    if telling.is_empty() { return secrets.clone() }
+    zonda.redact.merge_secret_lists(secrets, zonda.redact.expand_secrets_with_json_escaped(telling))
+}
+
+/// What a chat file says its session is called.
+fn saved_names(chat: zonda.chats.ChatThread) -> Vec<str> {
+    if chat.agent_session is .Some(session) { [session.session_id.clone()] } else { [] }
+}
+
+/// Remembers what a session of the chat is called, and keeps it out of its running turn.
+fn Chats.know_session(mut c: Chats, project: str, thread: str, name: str) {
+    if !is_telling_name(name) || c.session_names(project, thread).contains(name) { return }
+    c.names.push(SessionName { project: project.clone(), thread: thread.clone(), name: name.clone() })
+    if c.session_names(project, thread).len() > MAX_SESSION_NAMES {
+        for i in 0..c.names.len() {
+            if c.names[i].thread == thread && c.names[i].project == project { let _ = c.names.remove(i) ?? return; break }
+        }
+    }
+    for i in 0..c.rooms.len() {
+        if c.rooms[i].thread != thread || c.rooms[i].project != project { continue }
+        let .Some(live) = std.mem.replace(mut c.rooms[i].live, .None) else { continue }
+        live.redactor.add_secrets(with_names([], [name.clone()]))
+        c.rooms[i].live = .Some(move live)
+    }
+}
+
+fn Chats.session_names(c: Chats, project: str, thread: str) -> Vec<str> {
+    [n.name.clone() for n in c.names if n.thread == thread && n.project == project]
+}
+
+/// What is to be kept out of all that leaves a chat: the user's secrets and its sessions' names.
+fn ChatDesk.hidden_in(d: ChatDesk, project: str, thread: str) -> Vec<str> {
+    let (secrets, names) = d.chats.with { mut c => (c.secrets.clone(), c.session_names(project, thread)) }
+    with_names(secrets, names)
+}
+
+/// A chat for saving or showing, without the user's secrets and its sessions' names.
+fn ChatDesk.clean_chat(d: ChatDesk, project: str, chat: zonda.chats.ChatThread) -> zonda.chats.ChatThread {
+    let (secrets, names) = d.chats.with { mut c => (c.secrets.clone(), c.session_names(project, chat.id)) }
+    clean_thread(chat, secrets, names)
+}
+
+/// Refuses a request about one chat with an error its agent may have worded.
+fn ChatDesk.refuse_in(d: ChatDesk, key: RoomKey, who: u64, path: str, error: zonda.acp.AcpError) {
+    d.answer(who, path, acp_error_reply(scrub_acp_error_secrets(error, d.hidden_in(key.project, key.thread))))
+}

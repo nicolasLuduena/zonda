@@ -1,0 +1,102 @@
+/// The pictures of the pages in the strip below the canvas.
+namespace zonda_ui
+
+/// A carousel with these pages.
+priv fn carousel(pages: [zonda.doc.Page]) -> zonda.doc.Project fails { zonda.doc.DocError } {
+    let p = zonda.doc.Project.new("Pages", "2026-12-15T00:00:00Z")?
+    p.compositions.insert("comp-deck", zonda.doc.Composition { id: "comp-deck", name: "Deck", body: .Static { pages: [one.clone() for one in pages] } })
+    p.deliverables.insert("deck", zonda.doc.Deliverable { id: "deck", name: "Deck", composition_id: "comp-deck", format: .Png, width: 320, height: 240 })
+    p
+}
+
+priv fn picture_of(p: zonda.doc.Project, revision: u64) -> Picture fails { zonda.doc.DocError } {
+    Picture { recent: [], mirror: .Some(Mirror { project_dir: "/projects/Pages", revision, project: p.clone(), project_json: p.to_json_pretty()? }), ws_live: true, commands_json: "", enabled_commands: [] }
+}
+
+priv fn job_for(p: zonda.doc.Project, first: u64, end: u64, there: [str]) -> PictureJob fails { zonda.doc.DocError } {
+    let have: Set<str> = Set.new()
+    for id in there { let _ = have.insert("deck\n$id") }
+    PictureJob.Pages { project_dir: "/projects/Pages", project_json: p.to_json_pretty()?, sight: zonda_ui.panels.canvas.PagesInSight { output: "deck", first, end }, there: have }
+}
+
+test "only a page that changed gets another picture, not one that was renamed or moved" {
+    let pages = [page_of("one", RED), page_of("two", BLUE), page_of("three", GREEN)]
+    let first = job_for(carousel(pages)?, 0, 2, [])?
+    let renamed = pages[1].clone()
+    renamed.name = "Another name"
+    let moved = job_for(carousel([renamed.clone(), pages[0].clone(), pages[2].clone()])?, 0, 3, ["one", "two"])?
+    let changed = job_for(carousel([renamed, page_of("one", GOLD), pages[2].clone()])?, 0, 3, ["one", "two", "three"])?
+    // The window gave the picture of two back.
+    let again = job_for(carousel(pages)?, 1, 2, ["one", "three"])?
+    let list: Vec<PictureJob> = [move first, move moved, move changed, move again]
+    let paths = zonda.client.DaemonPaths { runtime_dir: "/nowhere", config_dir: "/nowhere", projects_dir: "/nowhere" }
+    provide {
+        std.tasks.PoolTasks, std.sys.FsSys, std.sys.SystemFs, std.sys.SystemStdio, std.sys.Env.Snapshot
+        render.Wgpu, render.Memory, render.WgpuCallbacks, std.Unsafe, text.HarfBuzz, text.Memory, text.Pens, text.BundledFiles, frames.FramesFfi, mix.MixFfi
+    } {
+        let jobs = std.sync.Channel.new<PictureJob>(0)
+        let answers = std.sync.Channel.new<PictureAnswer>(0)
+        let came: Vec<str> = []
+        scope {
+            let painter = fork { work_pictures(jobs, answers, paths) }
+            for job in move list {
+                let _ = jobs.send(move job)
+                loop {
+                    let .Ok(one) = answers.recv_timeout(60_000_000_000) else { came.push("nothing"); break }
+                    if one is .Page { page, picture: .Some(p), .. } { came.push("$page ${p.width}x${p.height} ${p.pixels[0]}") }
+                    if one is .Done { came.push("done"); break }
+                }
+            }
+            std.sync.Channel.close(jobs)
+            std.tasks.Task.join_ok(move painter)
+        }
+        std.sync.Channel.release(move jobs)
+        std.sync.Channel.release(move answers)
+        assert came == ["one 154x116 220", "two 154x116 20", "done", "three 154x116 30", "done", "one 154x116 230", "done", "two 154x116 20", "done"]
+    }
+}
+
+test "pages in sight have pictures, which stay until new ones are there and go with their page and project" {
+    let pages = [page_of("one", RED), page_of("two", BLUE), page_of("three", GREEN), page_of("four", GOLD)]
+    let whole = picture_of(carousel(pages)?, 1)?
+    let changed = picture_of(carousel([page_of("one", GOLD), pages[1].clone(), pages[2].clone(), pages[3].clone()])?, 2)?
+    let fewer = picture_of(carousel([pages[1].clone(), pages[2].clone(), pages[3].clone()])?, 3)?
+    let app = Shell.new(LaunchConfig { locale: .Some("en"), layout: .Some(.EditorFirst) }, true)?
+    let paths = zonda.client.DaemonPaths { runtime_dir: "/nowhere", config_dir: "/nowhere", projects_dir: "/nowhere" }
+    provide {
+        ui.WindowHost, std.tasks.PoolTasks, std.sys.FsSys, std.sys.SystemFs, std.sys.SystemStdio, std.sys.Env.Snapshot
+        render.Wgpu, render.Memory, render.WgpuCallbacks, std.Unsafe, text.HarfBuzz, text.Memory, text.Pens, text.BundledFiles, frames.FramesFfi, mix.MixFfi
+    } {
+        let sh = ui.Window.open(WINDOW_W, WINDOW_H, "pages", .Dark, .Headless { scale: .Scale1x })
+        let jobs = std.sync.Channel.new<PictureJob>(0)
+        let answers = std.sync.Channel.new<PictureAnswer>(0)
+        app.take_in(.Connected { pid: 1u32, port: 2u16, picture: whole })
+        let seen: Vec<str> = []
+        let kept = false
+        let idle = false
+        scope {
+            let painter = fork { work_pictures(jobs, answers, paths) }
+            for step in 0u64..6 {
+                // Two cards of 87 and the gap between them.
+                if step == 1 { app.desk.places.pages = .Some(ui.Rect.new(0.0, 0.0, 176.0, 88.0)) }
+                if step == 2 { app.panels.canvas.slide_strip_scroll_x = 178.0 }
+                if step == 3 { app.panels.canvas.slide_strip_scroll_x = 0.0; app.take_in(.Synced { ours: false, history: false, picture: changed.clone() }); kept = app.desk.shots.of_page("deck", "one") is .Some(.Still(_)) }
+                if step == 4 { app.take_in(.Synced { ours: false, history: false, picture: fewer.clone() }) }
+                if step == 5 { app.desk.mirror = .None }
+                let _ = app.pump_pictures(jobs, answers, mut sh)
+                if step == 3 { idle = !app.pump_pictures(jobs, answers, mut sh) && !app.pictures.is_waiting() }
+                let there: Vec<str> = []
+                for id in ["one", "two", "three", "four"] { if app.desk.shots.of_page("deck", id) is .Some(.Still(_)) { there.push(id.clone()) } }
+                seen.push(std.text.join(there, " "))
+            }
+            std.sync.Channel.close(jobs)
+            std.tasks.Task.join_ok(move painter)
+        }
+        app.release_pictures(mut sh)
+        sh.close()
+        std.sync.Channel.release(move jobs)
+        std.sync.Channel.release(move answers)
+        assert seen == ["", "one two", "one two three four", "one two three four", "two three four", ""]
+        assert kept && idle
+    }
+}

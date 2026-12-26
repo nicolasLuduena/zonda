@@ -489,6 +489,26 @@ fn txb_text_coverage(cov: f32, luminance: f32, pol: u32) -> f32 {
     return mix(txb_srgb_cov(a, ink_lin, ink_srgb, 0.94), txb_srgb_cov(a, ink_lin, ink_srgb, 0.06), t);
 }
 
+// How much of the glyph covers this pixel. Of a picture, how much of the colour that is 'plane'
+// widths to its right in the atlas (raster in text_linux.c).
+fn glyph_plane(in: GlyphVOut, plane: f32) -> f32 {
+    let texel = 1.0 / vec2<f32>(textureDimensions(atlas));
+    let uv = in.uv + vec2<f32>(plane * in.size.x * texel.x, 0.0);
+    let cov = textureSampleLevel(atlas, atlas_samp, uv, 0.0).r;
+    if (in.frac.x <= 0.0 && in.frac.y <= 0.0) { return cov; }
+    // The glyph is frac of a pixel right of and below this pixel grid, so each pixel takes its
+    // own texel and the ones to the left and above, weighted by frac: the bitmap moved by a
+    // fraction of a pixel. A texel outside the glyph's own bitmap counts as empty, whatever
+    // the atlas holds there.
+    let here = step(in.cell, in.size);
+    let back = step(vec2<f32>(1.0), in.cell);
+    let c00 = cov * here.x * here.y;
+    let c10 = textureSampleLevel(atlas, atlas_samp, uv - vec2<f32>(texel.x, 0.0), 0.0).r * back.x * here.y;
+    let c01 = textureSampleLevel(atlas, atlas_samp, uv - vec2<f32>(0.0, texel.y), 0.0).r * here.x * back.y;
+    let c11 = textureSampleLevel(atlas, atlas_samp, uv - texel, 0.0).r * back.x * back.y;
+    return mix(mix(c00, c10, in.frac.x), mix(c01, c11, in.frac.x), in.frac.y);
+}
+
 @fragment
 fn glyph_fs(in: GlyphVOut) -> @location(0) vec4<f32> {
     var coverage_scale = 1.0;
@@ -506,21 +526,15 @@ fn glyph_fs(in: GlyphVOut) -> @location(0) vec4<f32> {
             coverage_scale = coverage_scale * clamp(edge * (64.0 / f32(feather)), 0.0, 1.0);
         }
     }
-    var cov = textureSampleLevel(atlas, atlas_samp, in.uv, 0.0).r;
-    if (in.frac.x > 0.0 || in.frac.y > 0.0) {
-        // The glyph is frac of a pixel right of and below this pixel grid, so each pixel takes its
-        // own texel and the ones to the left and above, weighted by frac: the bitmap moved by a
-        // fraction of a pixel. A texel outside the glyph's own bitmap counts as empty, whatever
-        // the atlas holds there.
-        let texel = 1.0 / vec2<f32>(textureDimensions(atlas));
-        let here = step(in.cell, in.size);
-        let back = step(vec2<f32>(1.0), in.cell);
-        let c00 = cov * here.x * here.y;
-        let c10 = textureSampleLevel(atlas, atlas_samp, in.uv - vec2<f32>(texel.x, 0.0), 0.0).r * back.x * here.y;
-        let c01 = textureSampleLevel(atlas, atlas_samp, in.uv - vec2<f32>(0.0, texel.y), 0.0).r * here.x * back.y;
-        let c11 = textureSampleLevel(atlas, atlas_samp, in.uv - texel, 0.0).r * back.x * back.y;
-        cov = mix(mix(c00, c10, in.frac.x), mix(c01, c11, in.frac.x), in.frac.y);
+    if (pol == 3u) {
+        // An emoji, in its own colours: sRGB with the alpha multiplied in, and the target is linear.
+        let a = glyph_plane(in, 3.0);
+        if (a <= 0.002) { discard; }
+        let ink = min(vec3<f32>(glyph_plane(in, 0.0), glyph_plane(in, 1.0), glyph_plane(in, 2.0)) / a, vec3<f32>(1.0));
+        let lit = vec3<f32>(txb_srgb_decode(ink.r), txb_srgb_decode(ink.g), txb_srgb_decode(ink.b));
+        return vec4<f32>(lit * a, a) * (in.color.a * coverage_scale);
     }
+    let cov = glyph_plane(in, 0.0);
     if (cov <= 0.002) { discard; }
     // Unpremultiply the linear run colour to judge polarity, then apply polarity-aware coverage.
     let lin = in.color;
@@ -808,13 +822,25 @@ fn external_clip(m: ImageInst, pt: vec2<f32>) -> f32 {
     return clip_coverage(clips[cslot], pt, 0.5 / max(u.scale, 1.0));
 }
 
-// A texture the app rendered itself: premultiplied, and still sRGB-encoded after sampling.
+// One texel of a texture the app rendered itself, which is premultiplied and sRGB-encoded, as light.
+fn app_texel(at: vec2<i32>) -> vec4<f32> {
+    let edge = vec2<i32>(textureDimensions(image_tex)) - 1;
+    let c = textureLoad(image_tex, clamp(at, vec2<i32>(0), edge), 0);
+    let rgb = clamp(c.rgb / max(c.a, 1e-4), vec3<f32>(0.0), vec3<f32>(1.0));
+    return vec4<f32>(srgb_decode(rgb) * c.a, c.a);
+}
+
+// Smoothed as the sampler smooths an image: decoded first and mixed then. The other way round, edges and
+// letters would change when the same picture comes once as a texture and once as an image.
 @fragment
 fn app_fs(in: ImageVOut) -> @location(0) vec4<f32> {
     let m = images[in.iid];
-    let c = textureSampleLevel(image_tex, image_samp, in.uv, 0.0);
-    let rgb = clamp(c.rgb / max(c.a, 1e-4), vec3<f32>(0.0), vec3<f32>(1.0));
-    return vec4<f32>(srgb_decode(rgb) * c.a, c.a) * f16x4(m.tint) * external_clip(m, in.pt);
+    let p = in.uv * vec2<f32>(textureDimensions(image_tex)) - 0.5;
+    let at = vec2<i32>(floor(p));
+    let f = fract(p);
+    let above = mix(app_texel(at), app_texel(at + vec2<i32>(1, 0)), f.x);
+    let below = mix(app_texel(at + vec2<i32>(0, 1)), app_texel(at + vec2<i32>(1, 1)), f.x);
+    return mix(above, below, f.y) * f16x4(m.tint) * external_clip(m, in.pt);
 }
 
 // A planar YUV 4:2:0 external slot, BT.709 limited range. The result is display-referred like an

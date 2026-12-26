@@ -1,0 +1,130 @@
+namespace zonda_ui
+
+priv fn window_over(dir: str, look: Option<kit.Look> = .None) -> Shell needs { std.sys.Fs } fails { zonda.i18n.Error } {
+    let s = Shell.new(LaunchConfig { config_dir: .Some(dir.clone()), look }, true)?
+    s.remember_window(dir)
+    s
+}
+
+priv fn widths(s: Shell) -> (f32, f32) { s.desk.layout.wished_widths() }
+
+test "the window opens as it was left" {
+    provide { std.sys.SystemFs, std.sys.Env.Snapshot, std.sys.Clock.Live } {
+        let root = std.path.join(std.sys.Env.var("TMPDIR") ?? "/tmp", "zonda-window-${std.sys.Clock.now()}")
+        std.sys.Fs.make_dir_all(root)?
+        defer { let _ = try std.sys.Fs.remove_tree(root) }
+        let dir = "$root/config"
+        let s = window_over(dir)?
+        assert s.desk.theme.look is .Dark && widths(s) == (zonda.layout.DEFAULT_LEFT_WIDTH, zonda.layout.DEFAULT_RIGHT_WIDTH)
+        s.keep_window()
+        assert (try std.sys.Fs.lstat("$dir/$WINDOW_FILE_NAME")).is_err()
+
+        s.desk.theme = kit.theme_of(.Light)
+        s.keep_window()
+        s.on_splitter(.LeftCenter, .Start, 1440.0)
+        s.on_splitter(.LeftCenter, .Drag { dx: 40.0 }, 1440.0)
+        s.keep_window()
+        // Nothing is written while the splitter is held.
+        assert read_window_settings(dir) == .Some(WindowSettings { look: .Light })
+        s.on_splitter(.LeftCenter, .End { dx: 60.0 }, 1440.0)
+        s.on_splitter(.CenterRight, .Step { dx: -24.0 }, 1440.0)
+        s.keep_window()
+        assert read_window_settings(dir) == .Some(WindowSettings { look: .Light, left_width: 296, right_width: 340 })
+        assert (std.sys.Fs.lstat("$dir/$WINDOW_FILE_NAME")?.mode & 0o777u16) == 0o600u16
+
+        let again = window_over(dir)?
+        assert again.desk.theme.look is .Light && widths(again) == (296.0, 340.0)
+        // Nothing but the file is left in the folder.
+        assert std.sys.Fs.list(dir)?.len() == 1
+    }
+}
+
+test "--look wins and is not remembered, and two windows keep each other's changes" {
+    provide { std.sys.SystemFs, std.sys.Env.Snapshot, std.sys.Clock.Live } {
+        let dir = std.path.join(std.sys.Env.var("TMPDIR") ?? "/tmp", "zonda-window-${std.sys.Clock.now()}")
+        std.sys.Fs.make_dir_all(dir)?
+        defer { let _ = try std.sys.Fs.remove_tree(dir) }
+        assert write_window_settings(dir, WindowSettings { look: .Light })
+        let a = window_over(dir, .Some(.Dark))?
+        let b = window_over(dir)?
+        assert a.desk.theme.look is .Dark && b.desk.theme.look is .Light
+        a.on_splitter(.LeftCenter, .Step { dx: 24.0 }, 1440.0)
+        a.keep_window()
+        assert read_window_settings(dir) == .Some(WindowSettings { look: .Light, left_width: 260 })
+        b.on_splitter(.CenterRight, .Step { dx: -24.0 }, 1440.0)
+        b.keep_window()
+        assert read_window_settings(dir) == .Some(WindowSettings { look: .Light, left_width: 260, right_width: 340 })
+    }
+}
+
+test "a settings file that is broken, too large or no plain file gives the default" {
+    provide { std.sys.SystemFs, std.sys.Env.Snapshot, std.sys.Clock.Live } {
+        let dir = std.path.join(std.sys.Env.var("TMPDIR") ?? "/tmp", "zonda-window-${std.sys.Clock.now()}")
+        std.sys.Fs.make_dir_all(dir)?
+        defer { let _ = try std.sys.Fs.remove_tree(dir) }
+        let path = "$dir/$WINDOW_FILE_NAME"
+        let good = "{\"version\":1,\"look\":\"light\",\"left_width\":300,\"right_width\":400}"
+        std.sys.write_text(path, good)?
+        assert window_over(dir)?.desk.theme.look is .Light
+        // It is from before the volume was kept.
+        assert window_over(dir)?.panels.player.volume == 1.0f32
+        let long = good.clone()
+        for _ in 0u64..5000 { long.push(" ") }
+        for bad in [
+            "", "{", "null", "[]", "[[[[[[", long, "{\"version\":2,\"look\":\"light\",\"left_width\":300,\"right_width\":400}"
+            "{\"version\":1,\"look\":\"pink\",\"left_width\":300,\"right_width\":400}"
+            "{\"version\":1,\"look\":\"light\",\"left_width\":-3,\"right_width\":400}"
+            "{\"version\":1,\"look\":\"light\",\"left_width\":1e99,\"right_width\":400}"
+            "{\"version\":1,\"look\":\"light\",\"left_width\":300}"
+            "{\"version\":1,\"look\":\"light\",\"left_width\":300,\"right_width\":400,\"more\":1}"
+            "{\"version\":1,\"look\":\"light\",\"left_width\":300,\"right_width\":400,\"volume\":101}"
+        ] {
+            std.sys.write_text(path, bad)?
+            let s = window_over(dir)?
+            assert s.desk.theme.look is .Dark && widths(s) == (zonda.layout.DEFAULT_LEFT_WIDTH, zonda.layout.DEFAULT_RIGHT_WIDTH)
+        }
+        // A change puts a good file in a broken one's place.
+        let s = window_over(dir)?
+        s.desk.theme = kit.theme_of(.Light)
+        s.keep_window()
+        assert read_window_settings(dir) == .Some(WindowSettings { look: .Light })
+
+        // Widths no pane can have are brought back into range.
+        std.sys.write_text(path, "{\"version\":1,\"look\":\"light\",\"left_width\":0,\"right_width\":4294967295}")?
+        assert widths(window_over(dir)?) == (zonda.layout.MIN_LEFT_WIDTH, zonda.layout.MAX_RIGHT_WIDTH)
+
+        // A link is neither followed nor replaced.
+        std.sys.write_text("$dir/elsewhere", good)?
+        std.sys.Fs.remove(path)?
+        std.sys.Fs.symlink("$dir/elsewhere", path)?
+        let linked = window_over(dir)?
+        assert linked.desk.theme.look is .Dark && !write_window_settings(dir, WindowSettings {})
+        assert std.sys.Fs.read_text("$dir/elsewhere")? == good && std.sys.Fs.lstat(path)?.kind is .Symlink
+    }
+}
+
+test "the volume is remembered once it is let go, the silence isn't" {
+    provide { std.sys.SystemFs, std.sys.Env.Snapshot, std.sys.Clock.Live } {
+        let dir = std.path.join(std.sys.Env.var("TMPDIR") ?? "/tmp", "zonda-window-${std.sys.Clock.now()}")
+        std.sys.Fs.make_dir_all(dir)?
+        defer { let _ = try std.sys.Fs.remove_tree(dir) }
+        let s = window_over(dir)?
+        s.panels.player.volume = 0.45
+        s.panels.player.volume_held = true
+        s.keep_window()
+        assert read_window_settings(dir) is .None
+        s.panels.player.volume_held = false
+        s.keep_window()
+        assert read_window_settings(dir) == .Some(WindowSettings { volume: 45 })
+        // Neither muted nor turned down to nothing: the next film can be heard.
+        s.panels.player.muted = true
+        s.keep_window()
+        s.panels.player.volume = 0.0
+        s.keep_window()
+        let again = window_over(dir)?
+        assert again.panels.player.volume == 0.45f32 && !again.panels.player.is_silent()
+        // Reading it back is no change.
+        again.keep_window()
+        assert read_window_settings(dir) == .Some(WindowSettings { volume: 45 })
+    }
+}
