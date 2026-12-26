@@ -1202,6 +1202,108 @@ test "wire_budget_omits_optional_context_to_preserve_large_prompt_and_retries_ne
     }
 }
 
+// --- The selection apart from the session context (issue #302) ---
+
+/// A real context of a project with a skill and a voice, and what is selected in it.
+priv fn split_context(locale: str, voice: str, skill: str, selected: Option<ActiveWorkspaceContext>) -> ClientSessionContext fails { AcpError } {
+    let made = RenderedSessionContext.assemble_default(SessionContextInput {
+        project_title: "Launch",
+        locale: locale.clone(),
+        skills: [InjectedSkillInput { id: "hook-writer", name: "Hook Writer", source: .Builtin, locale: "en", body: skill.clone() }],
+        brand_voice: .Some(voice.clone()),
+    })?
+    let workspace: Option<RenderedWorkspaceSelection> = .None
+    if selected is .Some(now) { workspace = RenderedWorkspaceSelection.of(now)? }
+    ClientSessionContext { fingerprint: made.fingerprint.clone(), rendered_markdown: made.rendered_markdown.clone(), meta_json: made.encode_json(), workspace }
+}
+
+priv fn clip_at(clip: str, ticks: i64) -> Option<ActiveWorkspaceContext> {
+    .Some(ActiveWorkspaceContext { active_deliverable_id: .Some("reel"), selected_clip_id: .Some(clip.clone()), playhead_ticks: .Some(ticks) })
+}
+
+/// What of the context and of the selection the agent got with a turn, `""` for nothing.
+priv fn told_in_turn(mut session: AcpSession, prompt: str, context: ClientSessionContext) -> (str, str) needs { std.sys.Process, std.sys.Clock } fails { AcpError } {
+    session.start_prompt_with_context(prompt, .Some(context.clone()))?
+    let (events, _) = session.collect_events_within(STEP_TIMEOUT_NS)?
+    let raw = ""
+    for event in events { if event is .MessageChunk { text } { raw.push(text) } }
+    let echo = std.json.Value.parse(raw) ?? fail AcpError.Protocol { reason: "no echo: $raw" }
+    let told = if echo.get_view("turn_context_text") is .Some(v) { v.as_str() ?? "" } else { "" }
+    let selected = if echo.get_view("turn_workspace_text") is .Some(v) { v.as_str() ?? "" } else { "" }
+    // The structured context goes with the text of it, never alone.
+    let received = if echo.get_view("turn_context_received") is .Some(v) { v.as_bool() ?? false } else { false }
+    if received == told.is_empty() { fail AcpError.Protocol { reason: "context without its text: $raw" } }
+    (told, selected)
+}
+
+test "a moved playhead or another selection reaches the agent without the skills and the voice" {
+    provide { std.sys.SystemProcess, std.sys.SystemFs, std.sys.Clock.Live, std.sys.SystemEnv } {
+        let session = AcpSession.spawn(mock_profile([], AcpLimits.default())?, "/tmp", [])?
+        defer session.close()
+        let ask = "[acp-echo-context]"
+
+        let (first, at_first) = told_in_turn(mut session, ask, split_context("en", "VOICE-1", "SKILL-1", clip_at("clip-1", 10))?)?
+        assert first.contains("<zonda-skill ") && first.contains("<zonda-brand-voice>") && !first.contains("<zonda-workspace-selection>")
+        assert at_first.contains("Selected clip: clip-1") && at_first.contains("Playhead ticks: 10")
+        let known = session.last_delivered_context_fingerprint()
+
+        let (moved, at_moved) = told_in_turn(mut session, ask, split_context("en", "VOICE-1", "SKILL-1", clip_at("clip-1", 11))?)?
+        assert moved == "" && at_moved.contains("Playhead ticks: 11")
+        let (picked, at_picked) = told_in_turn(mut session, ask, split_context("en", "VOICE-1", "SKILL-1", clip_at("clip-2", 11))?)?
+        assert picked == "" && at_picked.contains("Selected clip: clip-2")
+        assert session.last_delivered_context_fingerprint() == known
+
+        // Nothing changed.
+        assert told_in_turn(mut session, ask, split_context("en", "VOICE-1", "SKILL-1", clip_at("clip-2", 11))?)? == ("", "")
+
+        // It hears once that nothing is selected any more.
+        let (gone, at_gone) = told_in_turn(mut session, ask, split_context("en", "VOICE-1", "SKILL-1", .None)?)?
+        assert gone == "" && at_gone.contains("Nothing is selected.") && !at_gone.contains("clip-2")
+        assert told_in_turn(mut session, ask, split_context("en", "VOICE-1", "SKILL-1", .None)?)? == ("", "")
+        let (_, at_back) = told_in_turn(mut session, ask, split_context("en", "VOICE-1", "SKILL-1", clip_at("clip-2", 11))?)?
+        assert at_back.contains("Selected clip: clip-2")
+    }
+}
+
+test "a changed language, voice or skill sends the session context again, without the selection" {
+    provide { std.sys.SystemProcess, std.sys.SystemFs, std.sys.Clock.Live, std.sys.SystemEnv } {
+        let session = AcpSession.spawn(mock_profile([], AcpLimits.default())?, "/tmp", [])?
+        defer session.close()
+        let ask = "[acp-echo-context]"
+        // An agent that was never told of a selection hears nothing of there being none.
+        let (first, none) = told_in_turn(mut session, ask, split_context("en", "VOICE-1", "SKILL-1", .None)?)?
+        assert first.contains("SKILL-1") && none == ""
+        let _ = told_in_turn(mut session, ask, split_context("en", "VOICE-1", "SKILL-1", clip_at("clip-1", 10))?)?
+
+        for (locale, voice, skill) in [("es", "VOICE-1", "SKILL-1"), ("es", "VOICE-2", "SKILL-1"), ("es", "VOICE-2", "SKILL-2")] {
+            let (told, selected) = told_in_turn(mut session, ask, split_context(locale, voice, skill, clip_at("clip-1", 10))?)?
+            assert told.contains("Locale: $locale\n") && told.contains(voice) && told.contains(skill)
+            assert selected == ""
+        }
+    }
+}
+
+test "a prompt that leaves no room for the session context still brings the selection, and one that leaves none goes alone" {
+    provide { std.sys.SystemProcess, std.sys.SystemFs, std.sys.Clock.Live, std.sys.SystemEnv } {
+        let limits = AcpLimits.default()
+        limits.max_outbound_prompt_bytes = 4096
+        let session = AcpSession.spawn(mock_profile([], limits)?, "/tmp", [])?
+        defer session.close()
+        let context = split_context("en", "VOICE-1", "SKILL-1", clip_at("clip-1", 10))?
+
+        assert told_in_turn(mut session, "[acp-echo-context] ${"p".repeat(3900)}", context)? == ("", "")
+        assert session.last_delivered_context_fingerprint() is .None && session.last_delivered_workspace_fingerprint() is .None
+
+        let (no_room, selected) = told_in_turn(mut session, "[acp-echo-context] ${"p".repeat(3300)}", context)?
+        assert no_room == "" && selected.contains("clip-1")
+        assert session.last_delivered_context_fingerprint() is .None && session.last_delivered_workspace_fingerprint() is .Some(_)
+
+        // What was left out comes as soon as there is room, and only that.
+        let (late, again) = told_in_turn(mut session, "[acp-echo-context]", context)?
+        assert late.contains("SKILL-1") && again == ""
+    }
+}
+
 // --- H1, M2, M3, L5 live regression tests ---
 
 test "idle_stdout_flood_does_not_wedge_start_prompt_and_shutdown_kills_cleanly" {

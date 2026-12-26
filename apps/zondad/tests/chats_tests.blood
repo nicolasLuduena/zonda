@@ -136,7 +136,7 @@ fn Talk.let_go(t: Talk, thread: str) {
 }
 
 /// What a test does with a [[Talk]]. A closure cannot run beside a task.
-enum Scene { Streamed, Secret, Changed_secret, Permissions, Abandoned, Torn, Closed, Discarded, Left, Unsaved, Token, Changed_skill, Brand_voice, Late_secret, Half_prompt, Stuck, Titles, Renamed_running, Idle_title, Not_begun, Old_title, Secret_title, Refused_title, Before_restart, After_restart, Listed_secret, Ordinary_names, Start_answer, Rename_race, Odd_titles, Last_words, Signed_out, Pictures, Oversized, Reopened, Replayed, Unopened { how: str }, Forgetful, Switched, Foreign, Quitter, Tight, Stillborn, Failed_last, Hung_setting, Called_off, Left_setting, Died_idle, Refused_recap { how: str }, Told_id, Told_id_reopening, Old_id, Plain_id }
+enum Scene { Streamed, Secret, Changed_secret, Permissions, Abandoned, Torn, Closed, Discarded, Left, Unsaved, Token, Changed_skill, Moved_playhead, Brand_voice, Late_secret, Half_prompt, Stuck, Titles, Renamed_running, Idle_title, Not_begun, Old_title, Secret_title, Refused_title, Before_restart, After_restart, Listed_secret, Ordinary_names, Start_answer, Rename_race, Odd_titles, Last_words, Signed_out, Pictures, Oversized, Reopened, Replayed, Unopened { how: str }, Forgetful, Switched, Foreign, Quitter, Tight, Stillborn, Failed_last, Hung_setting, Called_off, Left_setting, Died_idle, Refused_recap { how: str }, Told_id, Told_id_reopening, Old_id, Plain_id }
 
 fn Scene.play(s: Scene, mut t: Talk) needs { std.sys.Clock, std.sys.Fs } fails { Failure, std.Malformed, std.sys.IoError } {
     match s {
@@ -152,6 +152,7 @@ fn Scene.play(s: Scene, mut t: Talk) needs { std.sys.Clock, std.sys.Fs } fails {
         .Unsaved => play_unsaved(mut t)?,
         .Token => play_token(mut t)?,
         .Changed_skill => play_changed_skill(mut t)?,
+        .Moved_playhead => play_moved_playhead(mut t)?,
         .Brand_voice => play_brand_voice(mut t)?,
         .Late_secret => play_late_secret(mut t)?,
         .Half_prompt => play_half_prompt(mut t)?,
@@ -884,6 +885,53 @@ fn play_changed_skill(mut t: Talk) needs { std.sys.Fs } fails { Failure, std.sys
     let kept = t.saved("chat")?
     has(kept, ["\"prompt\": \"Third\""])?
     lacks(kept, ["FORMULA"])?
+}
+
+test "a moved playhead reaches the agent in a few bytes, without the skills and the voice" {
+    provide { Machine, std.tasks.PoolTasks } { with_chats(.Moved_playhead)? }
+}
+
+/// Has `agent` play a whole turn with `clip` selected and the playhead at `ticks`, and answers what it read.
+fn turn_at(mut t: Talk, agent: str, folder: str, clip: str, ticks: u64) -> str needs { std.sys.Fs } fails { Failure } {
+    let from = heard_since(folder, 0).len()
+    let workspace = "{\"active_deliverable_id\":\"reel\",\"selected_clip_id\":${quoted(clip)},\"playhead_ticks\":${ticks}}"
+    t.ask(PROMPT_PATH, ",\"thread_id\":\"chat\",\"prompt\":\"Go\",\"program\":${quoted(agent)},\"workspace_context\":${workspace}")?.is(200, "\"turn_id\"")?
+    has(t.event("\"event\":\"turn_")?, ["turn_completed"])?
+    heard_since(folder, from)
+}
+
+fn play_moved_playhead(mut t: Talk) needs { std.sys.Fs } fails { Failure, std.sys.IoError, std.Malformed } {
+    let folder = "${t.project}/agent"
+    let agent = write_quick_agent(folder, "", [says("ok")])?
+    let stable: Vec<str> = ["<zonda-skill ", "<zonda-brand-voice>", "zondaContext"]
+    speak_as(t, "VOICE-ONE: warm and short.")?
+    t.start("chat", agent)?
+    let first = turn_at(mut t, agent, folder, "clip-1", 10)?
+    has(first, stable)?
+    has(first, ["Selected clip: clip-1", "Playhead ticks: 10"])?
+
+    let moved = turn_at(mut t, agent, folder, "clip-1", 11)?
+    has(moved, ["<zonda-workspace-selection>", "Playhead ticks: 11"])?
+    lacks(moved, stable)?
+    sure(moved.len() < 1024, "a small message: ${moved.len()} bytes")?
+    let picked = turn_at(mut t, agent, folder, "clip-2", 11)?
+    has(picked, ["Selected clip: clip-2"])?
+    lacks(picked, stable)?
+    lacks(turn_at(mut t, agent, folder, "clip-2", 11)?, ["<zonda-"])?
+
+    // The voice changed and the selection did not.
+    speak_as(t, "VOICE-TWO: loud and proud.")?
+    let louder = turn_at(mut t, agent, folder, "clip-2", 11)?
+    has(louder, stable)?
+    has(louder, ["VOICE-TWO"])?
+    lacks(louder, ["<zonda-workspace-selection>"])?
+
+    // An agent that begins anew is told both again, beside the recap.
+    t.close()?
+    let anew = turn_at(mut t, agent, folder, "clip-2", 11)?
+    has(anew, stable)?
+    has(anew, ["\"chat_recap\"", "Selected clip: clip-2"])?
+    lacks(t.saved("chat")?, ["<zonda-", "Playhead ticks"])?
 }
 
 test "how the brand speaks reaches the agent, a change of it with the next message, and an agent that begins anew" {
