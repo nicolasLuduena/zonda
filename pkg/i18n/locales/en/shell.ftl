@@ -1134,6 +1134,18 @@ r5-player-volume-wheel = Volume: { $percent }%. Turn the wheel to change it
 r5-player-now = Where you are
 r5-player-now-of = Where you are. The whole film is { $whole } long
 r5-player-whole = Whole length
+r5-player-unseen = { $file } can't be shown: it is damaged, or not a video that Zonda can open
+r5-player-unheard = The sound of { $file } can't be played: { $reason }
+r5-player-unheard-more = { $count ->
+    [one] Nor can that of 1 more file
+   *[other] Nor can that of { $count } more files
+}
+r5-player-sound-refused = it is damaged, or not a file that Zonda can open
+r5-player-sound-damaged = the file is damaged
+r5-player-sound-silent = there is no sound in the file
+r5-player-sound-gone = the file is not there
+r5-player-sound-locked = Zonda has no permission to read the file
+r5-player-sound-unreadable = the file can't be read
 r5-pane = Player and timeline
 r5-timeline-hint = Press a clip to split, trim or move it
 r5-timeline-empty = Clips that you add show here

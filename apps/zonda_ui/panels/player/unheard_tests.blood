@@ -1,0 +1,141 @@
+/// The banner on the preview when a sound can't be read: its words, and when it comes and goes.
+namespace zonda_ui.panels.player
+
+/// Every line of the banner, or nothing when there is none.
+priv fn banner_of(mut s: probe.Stage<zonda_ui.Shell, zonda_ui.Msg>) -> str {
+    redraw(mut s)
+    if s.tree().find("video-fault") is .None { return "" }
+    trouble(s.app.panels.player, s.app.desk)
+}
+
+test "the banner names the file and the reason, in both languages, and the picture's own trouble beside it" {
+    let path = "/projects/Reels/assets/música.mp3"
+    let reasons: Vec<(player.SoundFault, str, str)> = [
+        (.Refused, "it is damaged, or not a file that Zonda can open", "está dañado o no es un archivo que Zonda pueda abrir")
+        (.Damaged, "the file is damaged", "el archivo está dañado")
+        (.Silent, "there is no sound in the file", "el archivo no tiene sonido")
+        (.Gone, "the file is not there", "el archivo no está")
+        (.Locked, "Zonda has no permission to read the file", "Zonda no tiene permiso para leer el archivo")
+        (.Unreadable, "the file can't be read", "no se puede leer el archivo")
+    ]
+    for (locale, spanish) in [("en", false), ("es", true)] {
+        let s = stage(zonda_ui.LaunchConfig { layout: .Some(.EditorFirst), locale: .Some(locale.clone()) })?
+        assert banner_of(mut s) == ""
+        for (why, en, es) in reasons {
+            s.app.panels.player.unheard = .Some(player.Unheard { path: path.clone(), why })
+            let want = if spanish { "No se puede reproducir el sonido de música.mp3: $es" } else { "The sound of música.mp3 can't be played: $en" }
+            assert banner_of(mut s) == want
+            let drawn = false
+            for e in s.tree().elements { if e.label == .Some(want.clone()) { drawn = true } }
+            assert drawn
+        }
+        // However many there are, it is one banner within the canvas, and three lines at most.
+        for (more, en, es) in [(1u64, "Nor can that of 1 more file", "Tampoco el de 1 archivo más"), (150, "Nor can that of 150 more files", "Tampoco el de 150 archivos más")] {
+            s.app.panels.player.unheard = .Some(player.Unheard { path: path.clone(), why: .Refused, more })
+            s.app.panels.player.fault = .Some(.Video { path: "/projects/Reels/assets/clip.mp4" })
+            let lines = banner_of(mut s).split("\n")
+            assert lines.len() == 3
+            assert lines[0] == (if spanish { "No se puede mostrar clip.mp4: está dañado o no es un vídeo que Zonda pueda abrir" } else { "clip.mp4 can't be shown: it is damaged, or not a video that Zonda can open" })
+            assert lines[2] == (if spanish { es } else { en })
+            let (at, slot) = (s.get("video-fault")?.rect, s.get("canvas-gpu-viewport")?.rect)
+            assert at[0] >= slot[0] && at[1] >= slot[1] && at[1] + at[3] <= slot[1] + slot[3] + 0.5
+            assert s.tree().warnings == []
+        }
+        s.app.panels.player.unheard = .None
+        s.app.panels.player.fault = .None
+        assert banner_of(mut s) == ""
+    }
+}
+
+/// The reel of `save_reel` with a sound beside it, and a second film with neither.
+priv fn sounding(dir: str) -> zonda.doc.Project needs { std.sys.Fs } fails { std.sys.IoError, std.Malformed, zonda.doc.DocError, zonda.time.TimeError } {
+    save_reel(dir)?
+    let p = zonda.doc.Project.from_json_str(std.sys.Fs.read_text(std.path.join(dir, "zonda.json"))?)?
+    p.media.insert("music", zonda.doc.SmartMedia {
+        id: "music", kind: .Audio, storage: .CopiedAsset, asset_path: "assets/music.mp3"
+        sha256: zonda.doc.sha256_bytes(std.bytes.of_str("music").view_of()), size_bytes: 5, width: 0, height: 0, duration: .None
+    })
+    p.add_audio_track("comp-reel", zonda.doc.AudioTrack { id: "m", name: "m", gain: 1.0f32, muted: false, clips: [zonda.doc.AudioClip {
+        id: "m1", name: "m1", media_id: "music", timeline_in: zonda.time.ZERO, duration: zonda.time.Ticks.from_seconds(1)?, source_in: zonda.time.ZERO
+        playback_rate: zonda.time.Rational.new(1, 1)?, gain: 1.0f32, muted: false
+    }] })?
+    p
+}
+
+/// Refreshes until `enough` or `most` times, and takes samples as a speaker does.
+@inline
+priv fn listen(mut app: zonda_ui.Shell, mut w: ui.Scene<zonda_ui.Msg>, mut sh: ui.Window, most: u64, enough: |zonda_ui.Shell, ui.engine.FrameKind| -> bool) -> bool
+    needs { ui.WindowHost, player.Media, ui.LinuxGpu, render.Wgpu, render.Memory, render.WgpuCallbacks, text.TextFfi, std.Unsafe, std.sys.Fs, std.sys.Stdio, std.sys.Clock } {
+    let part = Vec.filled(800, 0.0f32)
+    for _ in 0..most {
+        let one = refresh(mut app, mut w, mut sh, 1, 1) { app, kind => enough(app, kind) }
+        let _ = player.Media.sound_take(mut part.items.slice_mut(0, if app.panels.player.playing { 800 } else { 0 }))
+        if one.done { return true }
+    }
+    false
+}
+
+test "the banner comes while the film plays on, and goes with the clip, the fault and the project" {
+    provide {
+        ui.WindowHost, player.Media, ui.LinuxGpu, render.Wgpu, render.Memory, render.WgpuCallbacks, std.Unsafe, text.HarfBuzz, text.Memory, text.Pens, text.BundledFiles
+        std.sys.FsSys, std.sys.SystemFs, std.sys.SystemEnv, std.sys.SystemStdio, std.sys.Clock.Live
+    } {
+        let td = std.r#test.TempDir.with_prefix("player_unheard")?
+        defer std.r#test.TempDir.close_quiet(move td)
+        let dir = td.path().clone()
+        let project = sounding(dir)?
+        let whole = std.sys.Fs.read(if std.sys.Fs.exists("../tests/fixtures/media_cover.mp3")? { "../tests/fixtures/media_cover.mp3" } else { "tests/fixtures/media_cover.mp3" })?
+        let file = std.path.join(dir, "assets/music.mp3")
+        std.sys.Fs.write(file, whole)?
+        let json = project.to_json_pretty()?
+        let app = zonda_ui.Shell.new(zonda_ui.LaunchConfig { layout: .Some(.EditorFirst) }, false)?
+        app.panels.player.sound = .Unplayed
+        app.take_in(.Connected { pid: 1u32, port: 2u16, picture: seen(dir, json, 1)? })
+        app.errands.clear()
+        let sh = ui.Window.open(zonda_ui.WINDOW_W, zonda_ui.WINDOW_H, "player", ui.tokens.Theme.Dark, ui.SurfaceMode.Headless { scale: .Scale1x })
+        let w = ui.Scene.open<zonda_ui.Msg>(512, zonda_ui.WINDOW_W, zonda_ui.WINDOW_H)
+        assert listen(mut app, mut w, mut sh, 600) { app, kind => kind is .Idle && stats(app).drawn == 1 }
+        assert app.panels.player.unheard is .None && find(w.slab.v.decl, "video-fault") is .None
+
+        // It is replaced while the film stands, which nobody notices, and the film plays into it.
+        std.sys.write_text(file, "not a sound")?
+        app.panels.player.playing = true
+        w.invalidate()
+        assert listen(mut app, mut w, mut sh, 900) { app, _ => app.panels.player.unheard is .Some(_) }
+        assert find(w.slab.v.decl, "video-fault") is .Some(_)
+        let (at, drawn) = (app.panels.player.at, stats(app).drawn)
+        assert listen(mut app, mut w, mut sh, 200) { app, _ => app.panels.player.at != at && stats(app).drawn > drawn + 5 }
+        assert app.panels.player.playing && app.panels.player.fault is .None
+
+        // The clip is removed, and comes back with an undo.
+        let without = project.clone()
+        save_reel(dir)?
+        without = zonda.doc.Project.from_json_str(std.sys.Fs.read_text(std.path.join(dir, "zonda.json"))?)?
+        app.take_in(.Synced { ours: true, picture: seen(dir, without.to_json_pretty()?, 2)? })
+        assert listen(mut app, mut w, mut sh, 5) { app, _ => app.panels.player.unheard is .None }
+        assert find(w.slab.v.decl, "video-fault") is .None
+        app.take_in(.Synced { ours: true, history: true, picture: seen(dir, json, 3)? })
+        assert listen(mut app, mut w, mut sh, 600) { app, _ => app.panels.player.unheard is .Some(_) }
+
+        // The film stands, the file is whole again, and the daemon says that the project was read anew.
+        app.panels.player.playing = false
+        w.invalidate()
+        assert listen(mut app, mut w, mut sh, 200) { app, kind => kind is .Idle && !app.panels.player.is_loading() }
+        assert app.panels.player.unheard is .Some(_)
+        std.sys.Fs.write(file, whole)?
+        app.take_in(.Opened(seen(dir, json, 3)?))
+        assert listen(mut app, mut w, mut sh, 300) { app, _ => app.panels.player.unheard is .None }
+
+        // Another project: nothing of it is left, not even for a refresh.
+        std.sys.write_text(file, "not a sound")?
+        app.take_in(.Opened(seen(dir, json, 4)?))
+        app.panels.player.playing = true
+        w.invalidate()
+        assert listen(mut app, mut w, mut sh, 900) { app, _ => app.panels.player.unheard is .Some(_) }
+        app.take_in(.Opened(seen("$dir/other", REELS, 1)?))
+        assert listen(mut app, mut w, mut sh, 1) { app, _ => app.panels.player.unheard is .None && app.panels.player.fault is .None }
+        assert find(w.slab.v.decl, "video-fault") is .None
+        app.panels.player.close(mut sh)
+        sh.close()
+    }
+}

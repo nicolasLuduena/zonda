@@ -9,6 +9,7 @@
 #include <libavcodec/avcodec.h>
 #include <libavformat/avformat.h>
 #include <libswresample/swresample.h>
+#include <sys/stat.h>
 
 #define TICKS 705600000LL // per second
 #define SAMPLE_TICKS (TICKS / SOUND_RATE)
@@ -22,6 +23,10 @@ typedef struct {
     AVRational tb;
     int64_t start;      // the stream's first time stamp, in ticks
     bool drained;       // the end of the file was sent to the decoder
+    bool fed;           // the decoder got some of the stream
+    // Why there is nothing to play, or no more of it, as FFmpeg has it. AVERROR_STREAM_NOT_FOUND: the file has
+    // no such stream. 0: it just ended.
+    int error;
     // Whether what is decoded is still wanted. Asked between packets.
     bool (*gone)(const void *who, uint64_t job);
     const void *who;
@@ -29,9 +34,11 @@ typedef struct {
 } Source;
 
 // `threads`: for the decoder, 0 for as many as fit the machine. False: there is nothing to play, and
-// `*s` is empty but for `gone`, `who` and `job`.
+// `*s` is empty but for `gone`, `who`, `job` and `error`.
 bool source_open(Source *s, const char *path, enum AVMediaType type, int threads);
 void source_close(Source *s);
+// Whether two looks at a path found the same file, with the same content.
+bool same_file(const struct stat *a, const struct stat *b);
 // Goes to the last keyframe at or before `at`, in ticks from the stream's start.
 bool source_seek(Source *s, int64_t at);
 // Decodes the next frame of the stream. False: there are no more, or they are not wanted any more.

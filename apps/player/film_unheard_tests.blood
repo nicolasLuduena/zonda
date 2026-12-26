@@ -1,0 +1,358 @@
+/// A film with sounds that can't be read: it says which and why, and everything else goes on.
+namespace player
+
+/// `seconds` of a tone at 8 kHz, as a WAV file.
+fn tone(seconds: u64) -> Vec<u8> {
+    let samples = seconds * 8000
+    let out: Vec<u8> = []
+    for b in std.bytes.of_str("RIFF") { out.push(b) }
+    put(mut out, 36 + samples * 2, 4)
+    for b in std.bytes.of_str("WAVEfmt ") { out.push(b) }
+    for (n, bytes) in [(16u64, 4u64), (1, 2), (1, 2), (8000, 4), (16_000, 4), (2, 2), (16, 2)] { put(mut out, n, bytes) }
+    for b in std.bytes.of_str("data") { out.push(b) }
+    put(mut out, samples * 2, 4)
+    for i in 0..samples { put(mut out, if i / 20 % 2 == 0 { 6000 } else { 65_536 - 6000 }, 2) }
+    out
+}
+
+fn put(mut out: Vec<u8>, n: u64, bytes: u64) {
+    let left = n
+    for _ in 0..bytes { out.push((left % 256).to_u8()); left = left / 256 }
+}
+
+fn add_file(mut p: zonda.doc.Project, dir: str, id: str, file: str, bytes: Vec<u8>, kind: zonda.doc.MediaKind) needs { std.sys.Fs } fails { std.sys.IoError } {
+    std.sys.Fs.make_dir_all(std.path.join(dir, "assets"))?
+    std.sys.Fs.write(std.path.join(dir, "assets/$file"), bytes)?
+    p.media.insert(id.clone(), zonda.doc.SmartMedia {
+        id: id.clone(), kind, storage: .CopiedAsset, asset_path: "assets/$file"
+        sha256: zonda.doc.sha256_bytes(bytes.view_of()), size_bytes: bytes.len(), width: 0, height: 0, duration: .None
+    })
+}
+
+fn add_sound(mut p: zonda.doc.Project, id: str, media: str, start: i64, length: i64) fails { zonda.doc.DocError, zonda.time.TimeError } {
+    p.add_audio_track("c", zonda.doc.AudioTrack { id: id.clone(), name: id.clone(), gain: 1.0f32, muted: false, clips: [sound("$id-clip", media, start, length, 0, 1, 1, 0.5f32, false)?] })?
+}
+
+/// A picture and a tone all through it, for `length` ms.
+fn scene(dir: str, length: i64) -> zonda.doc.Project needs { std.sys.Fs } fails { zonda.doc.DocError, zonda.time.TimeError, std.sys.IoError } {
+    let p = zonda.doc.Project.new("Unheard", "2026-12-26T10:00:00Z")?
+    add_media(mut p, dir, "quads", "v1_bt709_quads.mp4", .Video, 128, 96)?
+    add_file(mut p, dir, "good", "good.wav", tone(30), .Audio)?
+    add_timed(mut p, "c", 128, 96, length, [track("v", .Video, [clip("q", "quads", 0, std.num.min(length, 500), 0, 1, 1)?])])?
+    add_sound(mut p, "g", "good", 0, length)?
+    p
+}
+
+/// Pumps at 120 Hz, taking samples as a speaker does, until `enough` or for `most` refreshes. Returns whether
+/// it was enough. `i` counts the refreshes.
+@inline
+fn run_film(mut f: Film, p: zonda.doc.Project, view: FilmView, mut sh: ui.Window, mut i: u64, most: u64, enough: |Film| -> bool) -> bool
+    needs { Media, ui.WindowHost, ui.LinuxGpu, render.Wgpu, render.Memory, render.WgpuCallbacks, text.TextFfi, std.Unsafe, std.sys.Fs, std.sys.Stdio, std.sys.Clock } {
+    let part = Vec.filled(800, 0.0f32)
+    for _ in 0..most {
+        std.sys.Clock.sleep(std.time.nanos(HZ120))
+        i += 1
+        f.pump(p, view, mut sh, START + i * HZ120, HZ120)
+        // While it stands, the speaker only drops what was mixed for an older cue.
+        let _ = Media.sound_take(mut part.items.slice_mut(0, if f.playing { 800 } else { 0 }))
+        if enough(f) { return true }
+    }
+    false
+}
+
+test "a damaged sound is named with its reason, while the picture and every other sample go on" {
+    provide {
+        Media, mix.MixFfi, ui.WindowHost, ui.LinuxGpu, render.Wgpu, render.Memory, render.WgpuCallbacks, text.HarfBuzz, text.Memory, text.Pens, text.BundledFiles
+        std.Unsafe, std.sys.FsSys, std.sys.SystemFs, std.sys.SystemEnv, std.sys.Clock.Live, std.sys.SystemStdio
+    } {
+        let td = std.r#test.TempDir.with_prefix("film_unheard")?
+        defer std.r#test.TempDir.close_quiet(move td)
+        let dir = td.path().clone()
+        let p = scene(dir, 1000)?
+        let .Some(want) = mix.mix_audio_plan(dir, p, zonda.doc.eval_audio_plan(p, "c")?)? else { assert false; return }
+        let bad = std.path.join(dir, "assets/bad.mp3")
+        add_file(mut p, dir, "bad", "bad.mp3", std.bytes.of_str("not a sound"), .Audio)?
+        add_sound(mut p, "b", "bad", 0, 800)?
+        let sh = window()
+        let view = FilmView.whole(128, 96)
+        let f = Film.open(p, dir, "c", SLOT, .Unplayed, true)?
+        let i: u64 = 0
+        // Also before it plays.
+        assert run_film(mut f, p, view, mut sh, mut i, 300) { f => f.unheard() is .Some(_) }
+        assert f.unheard() == .Some(Unheard { path: bad.clone(), why: .Refused }) && f.fault() is .None
+        assert run_film(mut f, p, view, mut sh, mut i, 300) { f => !f.is_busy() }
+
+        f.play()
+        let part = Vec.filled(4096, 0.0f32)
+        for _ in 0..2000 {
+            let _ = Media.sound_take(mut part.items.slice_mut(0, 0))
+            if Media.sound_ready(f.cue) == 1 { break }
+            std.sys.Clock.sleep(std.time.millis(1))
+        }
+        assert Media.sound_ready(f.cue) == 1
+        let (at, loud) = (0u64, 0.0f32)
+        // Over the end and into the next round.
+        while at < want.samples.len() * 2 {
+            i += 1
+            f.pump(p, view, mut sh, START + i * HZ120, HZ120)
+            let n = Media.sound_take(mut part.items.slice_mut(0, 4096))
+            for k in 0..n * 2 {
+                assert part[k] == want.samples[(at + k) % want.samples.len()]
+                loud = std.num.max(loud, part[k])
+            }
+            at += n * 2
+            if n == 0 { std.sys.Clock.sleep(std.time.millis(1)) }
+            let on = f.position() < ms(800)
+            assert f.unheard().is_some() == on && f.fault() is .None
+        }
+        assert loud > 0.05f32
+        assert run_film(mut f, p, view, mut sh, mut i, 300) { f => f.stats().uploads > 10 && f.position() > ms(300) }
+
+        // Where the clip is over there is nothing to say, playing or not, and where it is on there is.
+        f.pause()
+        for (to, says) in [(900i64, false), (100, true), (800, false), (799, true)] {
+            f.seek(ms(to))
+            assert run_film(mut f, p, view, mut sh, mut i, 300) { f => !f.is_busy() }
+            assert f.unheard().is_some() == says
+        }
+        f.close(mut sh)
+        assert f.unheard() is .None
+        sh.close()
+    }
+}
+
+test "a sound that is replaced while it plays is noticed, and so is its return" {
+    provide {
+        Media, ui.WindowHost, ui.LinuxGpu, render.Wgpu, render.Memory, render.WgpuCallbacks, text.HarfBuzz, text.Memory, text.Pens, text.BundledFiles
+        std.Unsafe, std.sys.FsSys, std.sys.SystemFs, std.sys.SystemEnv, std.sys.Clock.Live, std.sys.SystemStdio
+    } {
+        let td = std.r#test.TempDir.with_prefix("film_replaced")?
+        defer std.r#test.TempDir.close_quiet(move td)
+        let dir = td.path().clone()
+        let p = scene(dir, 30_000)?
+        let sound = tone(30)
+        add_file(mut p, dir, "music", "music.wav", sound, .Audio)?
+        add_sound(mut p, "m", "music", 0, 30_000)?
+        let file = std.path.join(dir, "assets/music.wav")
+        let sh = window()
+        let view = FilmView.whole(128, 96)
+        let f = Film.open(p, dir, "c", SLOT, .Unplayed, true)?
+        let i: u64 = 0
+        f.play()
+        assert run_film(mut f, p, view, mut sh, mut i, 300) { f => f.position() > ms(500) }
+        assert f.unheard() is .None
+        // Written over in place, and as another file that takes its name.
+        for renamed in [false, true] {
+            let before = f.position()
+            if renamed {
+                std.sys.write_text("$file.new", "not a sound")?
+                std.sys.Fs.rename("$file.new", file)?
+            } else { std.sys.write_text(file, "not a sound")? }
+            assert run_film(mut f, p, view, mut sh, mut i, 600) { f => f.unheard() is .Some(_) }
+            assert f.unheard() == .Some(Unheard { path: file.clone(), why: .Refused })
+            // The film was not held up, nor did it start over.
+            assert f.is_playing() && f.position() > before && f.fault() is .None
+            std.sys.Fs.write(file, sound)?
+            assert run_film(mut f, p, view, mut sh, mut i, 600) { f => f.unheard() is .None }
+            assert f.position() < ms(29_000)
+        }
+        // A file that is only gone is open and plays on, until it has to be opened again.
+        std.sys.Fs.remove_tree(file)?
+        assert !run_film(mut f, p, view, mut sh, mut i, 200) { f => f.unheard() is .Some(_) }
+        f.seek(ms(1000))
+        assert run_film(mut f, p, view, mut sh, mut i, 300) { f => f.unheard() is .Some(_) }
+        assert f.unheard() == .Some(Unheard { path: file.clone(), why: .Gone })
+        f.close(mut sh)
+        sh.close()
+    }
+}
+
+test "many sounds that can't be read are said once each, however often they come round" {
+    provide {
+        Media, ui.WindowHost, ui.LinuxGpu, render.Wgpu, render.Memory, render.WgpuCallbacks, text.HarfBuzz, text.Memory, text.Pens, text.BundledFiles
+        std.Unsafe, std.sys.FsSys, std.sys.SystemFs, std.sys.SystemEnv, std.sys.Clock.Live, std.sys.SystemStdio
+    } {
+        let td = std.r#test.TempDir.with_prefix("film_flood")?
+        defer std.r#test.TempDir.close_quiet(move td)
+        let dir = td.path().clone()
+        let p = scene(dir, 300)?
+        // As many tracks as there may be, with two on each.
+        for n in 0u64..61 {
+            for half in ["a", "b"] { add_file(mut p, dir, "bad$n$half", "bad$n$half.wav", std.bytes.of_str("not sound $n$half"), .Audio)? }
+            p.add_audio_track("c", zonda.doc.AudioTrack { id: "b$n", name: "b$n", gain: 1.0f32, muted: false, clips: [
+                sound("b$n-a", "bad${n}a", 0, 150, 0, 1, 1, 0.5f32, false)?
+                sound("b$n-b", "bad${n}b", 150, 150, 0, 1, 1, 0.5f32, false)?
+            ] })?
+        }
+        // The same file twice counts once.
+        add_sound(mut p, "again", "bad0a", 0, 150)?
+
+        let (duration, _, _, sounds, _) = read_film(p, dir, "c", false)?
+        let plan = Media.mix_plan(duration)
+        for s in sounds { Media.mix_add(s.path, s.start, s.end, s.src, s.src_end, s.num, s.den, s.gain) }
+        Media.mix_cue(1, 0)
+        let part = Vec.filled(4096, 0.0f32)
+        let taken: u64 = 0
+        // Nobody hears the news for ten rounds: the mixer goes on all the same.
+        while taken < 48_000 * 3 {
+            let n = Media.sound_take(mut part.items.slice_mut(0, 4096))
+            taken += n
+            if n == 0 { std.sys.Clock.sleep(std.time.millis(1)) }
+        }
+        let said = Vec.filled(sounds.len(), 0u64)
+        let (of, which, state) = (0u64, 0u64, 0u64)
+        let waiting: u64 = 0
+        while Media.mix_news(mut of, mut which, mut state) == 1 { assert of == plan; said[which] += 1; waiting += 1 }
+        assert waiting >= NEWS && waiting < NEWS * 2
+        taken = 0
+        while taken < 48_000 * 3 {
+            let n = Media.sound_take(mut part.items.slice_mut(0, 4096))
+            taken += n
+            while Media.mix_news(mut of, mut which, mut state) == 1 { said[which] += 1 }
+            if n == 0 { std.sys.Clock.sleep(std.time.millis(1)) }
+        }
+        for n in said { assert n == 1 }
+        Media.mix_close()
+        Media.sound_close()
+
+        // The film has one thing to say of them all.
+        let sh = window()
+        let view = FilmView.whole(128, 96)
+        let f = Film.open(p, dir, "c", SLOT, .Unplayed, true)?
+        let i: u64 = 0
+        f.play()
+        assert run_film(mut f, p, view, mut sh, mut i, 600) { f => f.unheard == 123 }
+        assert !run_film(mut f, p, view, mut sh, mut i, 200) { f => !(f.unheard() is .Some(u) && u.more == 60) }
+        f.close(mut sh)
+        sh.close()
+    }
+}
+
+test "what is said of a sound goes with the clip, the file or the reason" {
+    provide {
+        Media, ui.WindowHost, ui.LinuxGpu, render.Wgpu, render.Memory, render.WgpuCallbacks, text.HarfBuzz, text.Memory, text.Pens, text.BundledFiles
+        std.Unsafe, std.sys.FsSys, std.sys.SystemFs, std.sys.SystemEnv, std.sys.Clock.Live, std.sys.SystemStdio
+    } {
+        let td = std.r#test.TempDir.with_prefix("film_cured")?
+        defer std.r#test.TempDir.close_quiet(move td)
+        let dir = td.path().clone()
+        let clean = scene(dir, 1000)?
+        let p = clean.clone()
+        add_file(mut p, dir, "music", "music.wav", std.bytes.of_str("not a sound"), .Audio)?
+        let relinked = p.clone()
+        add_sound(mut p, "m", "music", 0, 1000)?
+        add_file(mut relinked, dir, "music", "other.wav", tone(2), .Audio)?
+        add_sound(mut relinked, "m", "music", 0, 1000)?
+        let file = std.path.join(dir, "assets/music.wav")
+        let sh = window()
+        let view = FilmView.whole(128, 96)
+        for plays in [false, true] {
+            std.sys.write_text(file, "not a sound")?
+            let f = Film.open(p, dir, "c", SLOT, .Unplayed, true)?
+            let i: u64 = 0
+            if plays { f.play() }
+            assert run_film(mut f, p, view, mut sh, mut i, 300) { f => f.unheard() is .Some(_) }
+            for cure in [clean.clone(), relinked.clone()] {
+                f.edit(cure)?
+                assert f.unheard() is .None
+                assert !run_film(mut f, cure, view, mut sh, mut i, 60) { f => f.unheard() is .Some(_) }
+                f.edit(p)?
+                assert run_film(mut f, p, view, mut sh, mut i, 300) { f => f.unheard() is .Some(_) }
+            }
+            // An edit of something else doesn't take it away in between.
+            let more = p.clone()
+            add_sound(mut more, "g2", "good", 0, 500)?
+            f.edit(more)?
+            assert !run_film(mut f, more, view, mut sh, mut i, 60) { f => f.unheard() is .None }
+            // The file is whole again, and the project was read anew, as after a change on the disk.
+            std.sys.Fs.write(file, tone(2))?
+            f.edit(more)?
+            assert run_film(mut f, more, view, mut sh, mut i, 300) { f => f.unheard() is .None }
+            f.close(mut sh)
+        }
+        // Paused, and nobody said a word of the file: playing finds out.
+        std.sys.write_text(file, "not a sound")?
+        let f = Film.open(p, dir, "c", SLOT, .Unplayed, true)?
+        let i: u64 = 0
+        assert run_film(mut f, p, view, mut sh, mut i, 300) { f => f.unheard() is .Some(_) }
+        std.sys.Fs.write(file, tone(2))?
+        f.play()
+        assert run_film(mut f, p, view, mut sh, mut i, 300) { f => f.unheard() is .None }
+        f.close(mut sh)
+        sh.close()
+    }
+}
+
+test "a video without sound is no fault, a sound file without any is, and a broken video is named once" {
+    provide {
+        Media, ui.WindowHost, ui.LinuxGpu, render.Wgpu, render.Memory, render.WgpuCallbacks, text.HarfBuzz, text.Memory, text.Pens, text.BundledFiles
+        std.Unsafe, std.sys.FsSys, std.sys.SystemFs, std.sys.SystemEnv, std.sys.Clock.Live, std.sys.SystemStdio
+    } {
+        let td = std.r#test.TempDir.with_prefix("film_silent")?
+        defer std.r#test.TempDir.close_quiet(move td)
+        let dir = td.path().clone()
+        let p = scene(dir, 500)?
+        let sh = window()
+        let view = FilmView.whole(128, 96)
+        let quads = std.path.join(dir, "assets/v1_bt709_quads.mp4")
+        let i: u64 = 0
+        let f = Film.open(p, dir, "c", SLOT, .Unplayed, true)?
+        assert run_film(mut f, p, view, mut sh, mut i, 300) { f => !f.is_busy() }
+        assert f.unheard() is .None && f.fault() is .None
+
+        add_file(mut p, dir, "music", "music.mp3", std.sys.Fs.read(quads)?, .Audio)?
+        add_sound(mut p, "m", "music", 0, 500)?
+        f.edit(p)?
+        assert run_film(mut f, p, view, mut sh, mut i, 300) { f => f.unheard() is .Some(_) }
+        assert f.unheard() is .Some(u) && u.why == .Silent && u.path.ends_with("music.mp3") && u.more == 0
+
+        // Both can be wrong at once: a video, which has no sound then either, and a sound of its own.
+        std.sys.write_text(quads, "not a film")?
+        f.seek(ms(100))
+        assert run_film(mut f, p, view, mut sh, mut i, 300) { f => f.fault() is .Some(_) && !f.is_busy() }
+        assert f.fault() == .Some(.Video { path: quads.clone() })
+        assert f.unheard() is .Some(u) && u.path.ends_with("music.mp3") && u.more == 0
+        f.close(mut sh)
+        sh.close()
+    }
+}
+
+test "a sound that breaks off is damaged, and one that is only shorter than its clip is not" {
+    provide {
+        Media, ui.WindowHost, ui.LinuxGpu, render.Wgpu, render.Memory, render.WgpuCallbacks, text.HarfBuzz, text.Memory, text.Pens, text.BundledFiles
+        std.Unsafe, std.sys.FsSys, std.sys.SystemFs, std.sys.SystemEnv, std.sys.Clock.Live, std.sys.SystemStdio
+    } {
+        let td = std.r#test.TempDir.with_prefix("film_broken")?
+        defer std.r#test.TempDir.close_quiet(move td)
+        let dir = td.path().clone()
+        let p = scene(dir, 3000)?
+        add_file(mut p, dir, "short", "short.wav", tone(1), .Audio)?
+        add_sound(mut p, "s", "short", 0, 3000)?
+        for (id, file) in [("mp3", "media_cover.mp3"), ("m4a", "media_cover.m4a"), ("flac", "media_cover.flac"), ("film", "p5_av_sample.mp4")] {
+            add_file(mut p, dir, id, file, std.sys.Fs.read(fixture(file)?)?, .Audio)?
+            add_sound(mut p, id, id, 0, 3000)?
+        }
+        let sh = window()
+        let view = FilmView.whole(128, 96)
+        let f = Film.open(p, dir, "c", SLOT, .Unplayed, true)?
+        let i: u64 = 0
+        f.play()
+        assert !run_film(mut f, p, view, mut sh, mut i, 200) { f => f.unheard() is .Some(_) }
+        f.pause()
+        // Nor from behind its end.
+        f.seek(ms(2500))
+        assert !run_film(mut f, p, view, mut sh, mut i, 60) { f => f.unheard() is .Some(_) }
+
+        // The second half of the frames is gone, but not what says that it is a FLAC.
+        let flac = std.sys.Fs.read(fixture("media_cover.flac")?)?
+        for at in flac.len() / 2..flac.len() { flac[at] = 0u8 }
+        add_file(mut p, dir, "torn", "torn.flac", flac, .Audio)?
+        add_sound(mut p, "t", "torn", 0, 3000)?
+        f.edit(p)?
+        f.play()
+        assert run_film(mut f, p, view, mut sh, mut i, 600) { f => f.unheard() is .Some(_) }
+        assert f.unheard() is .Some(u) && u.why == .Damaged && u.path.ends_with("torn.flac")
+        f.close(mut sh)
+        sh.close()
+    }
+}
