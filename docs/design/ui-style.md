@@ -70,6 +70,8 @@ What is filled with a strong colour (the main button, Play) draws back from the 
 
 Instrument Sans comes with the app (`kit.sans`, or `kit.font_ui`, `font_body`, `font_small`, `font_name`). Text is 13, small text 12, and nothing is below 11. `kit.numbers` for numbers that change in place; `kit.mono_tabular` only for code.
 
+Never use the system's typeface, as `ui.Font.sized` with a `ui.FACE_*` does: on Ubuntu it is DejaVu Sans, which is wider, and words get cut off (#282). `contrast_tests.blood` finds such words. A test that opens a window of its own calls `Shell.dress` first, as the app does, or it measures in the system's typeface.
+
 Side panes are narrow and Spanish is longer than English. Use `line` for what may be cut and `unbroken` for what may not, and measure instead of guessing.
 
 A value that can only be read, like a size or a path, is a `zonda_ui.readout`: it looks like a `line`, and can be selected and copied whole. Longer text is `kit.selectable_text`.
