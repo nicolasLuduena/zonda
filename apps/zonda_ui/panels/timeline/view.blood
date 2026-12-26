@@ -1,20 +1,33 @@
-/// Multi-track Timeline view inside `slot-video-transport` (below the U8 player transport bar).
-///
-/// Ported from `timeline_lane_accent` and `view_video_transport_dock` in
-/// `crates/zonda-ui/src/shell.rs`.
+/// The timeline below the player's transport, inside `slot-video-transport`: what can be done to the picked
+/// clip, the ruler with the playhead, and a lane for every track. `scale.blood` says which part is seen.
 namespace zonda_ui.panels.timeline
 
 pub const TIMELINE_LABEL_W: f32 = 88.0
 pub const TIMELINE_LANE_GAP: f32 = 8.0
-pub const TIMELINE_LANE_H: f32 = 26.0
-pub const PLAYHEAD_NEEDLE_W: f32 = 3.0
+pub const PLAYHEAD_NEEDLE_W: f32 = 9.0
 priv const LANE_PLAYHEAD_W: f32 = 2.0
-priv const RULER_H: f32 = 20.0
-priv const EDIT_BAR_H: f32 = 24.0
+priv const RULER_H: f32 = 22.0
+/// Right of its mark, and clear of the playhead when that is at the start.
+priv const RULER_LABEL_IN: f32 = 12.0
+priv const CLIP_ROW_H: f32 = 26.0
+/// As high as the pane's padding, so that it lies over no lane.
+priv const OVERVIEW_H: f32 = 8.0
+/// One of the picked clip's actions where only its sign has room.
+priv const ACTION_SIGN_W: f32 = 26.0
+priv const EMPTY_LANE_H: f32 = 20.0
 priv const DOCK_PAD_X: f32 = 28.0
+/// A clip is never drawn narrower.
+priv const LEAST_CLIP_W: f32 = 4.0
+/// Neighbours narrower than this are drawn as one block, captions already where no word fits.
+priv const CROWDED_W: f32 = 8.0
+priv const CROWDED_CAPTION_W: f32 = 40.0
 
-/// Lane border accent color and its clip tint, matching `timeline_lane_accent` in
-/// `crates/zonda-ui/src/shell.rs`. Amber is reserved for the playhead and selected clip.
+priv fn lane_h(kind: TimelineLaneKind, empty: bool) -> f32 {
+    if empty { return EMPTY_LANE_H }
+    match kind { .Video => 38.0, .Overlay => 26.0, .Audio => 28.0, .Captions => 24.0 }
+}
+
+/// The edge and the fill of a clip, by its lane.
 pub fn timeline_lane_accent(t: kit.Theme, kind: TimelineLaneKind) -> (ui.Color, ui.Color) {
     match kind {
         .Video => (t.border_strong, t.bg_surface_raised)
@@ -24,214 +37,347 @@ pub fn timeline_lane_accent(t: kit.Theme, kind: TimelineLaneKind) -> (ui.Color, 
     }
 }
 
-priv fn canvas_pane_width(mut v: ui.View<Msg>, desk: zonda_ui.Desk) -> f32 {
-    zonda_ui.pane_widths(mut v, desk).center
+/// What a draw of the timeline goes by.
+@derive(Copy)
+priv struct Look { part: Part, duration: zonda.time.Ticks, rail_w: f32 }
+
+/// Where a stretch of the film is on the rail, as far as it is seen: its left edge, its width, and whether
+/// its start and its end are in sight. Nothing when all of it is elsewhere.
+priv fn Look.stretch(l: Look, from: i64, to: i64) -> Option<(f32, f32, bool, bool)> {
+    let (a, b) = (l.part.place(from), l.part.place(to))
+    if b <= 0.0 || a >= 1.0 { return .None }
+    let w = l.rail_w.to_f64()
+    let (left, right) = (std.num.max(a, 0.0) * w, std.num.min(b, 1.0) * w)
+    let wide = std.num.max(right - left, LEAST_CLIP_W.to_f64())
+    .Some((std.num.min(left, w - wide).to_f32(), wide.to_f32(), a >= 0.0, b <= 1.0))
 }
 
-/// Renders the timeline edit actions bar, playhead scrub ruler, and multi-track lanes.
-/// Emits directly into `slot-video-transport`'s column (`gap: 6.0`, `pad: xy(14.0, 8.0)`).
-pub fn view(mut v: ui.View<Msg>, s: State, desk: zonda_ui.Desk) {
+/// Emits straight into the column of `slot-video-transport`. `keys`: nothing that is open above the panes
+/// wants the keyboard.
+pub fn view(mut v: ui.View<Msg>, s: State, desk: zonda_ui.Desk, keys: bool = true) {
     // What is seen comes from the project on the canvas, which may be that of a preview.
     let .Some(m) = desk.shown() else { return }
     let .Some(comp_id) = desk.shown_composition_id() else { return }
+    if keys && !desk.typing && !desk.has_blocking_modal() { shortcuts(mut v) }
+    // A draw that only asks somebody for what the wheel does needs no clips.
+    if v.is_probe && v.input_request is .Some(_) {
+        // They are found by where they are, so what is around them has to be there too.
+        v.row("timeline-ruler-row", ui.Box {}) { mut v =>
+            v.stack("video-playhead-track", ui.Box {}) { mut _v => }
+            zoom_with_wheel(mut v, true)
+        }
+        v.stack("timeline-lanes", ui.Box {}) { mut _v => }
+        zoom_with_wheel(mut v, false)
+        return
+    }
     let .Some(snapshot) = build_timeline_snapshot(m.project, comp_id) else { return }
 
     let t = desk.theme
-    let pane_w = canvas_pane_width(mut v, desk)
+    let pane_w = zonda_ui.pane_widths(mut v, desk).center
     let rail_w = std.num.max(pane_w - DOCK_PAD_X - TIMELINE_LABEL_W - TIMELINE_LANE_GAP, 120.0)
+    let look = Look { part: s.part(snapshot.duration), duration: snapshot.duration, rail_w }
     let playhead = if desk.playhead > snapshot.duration { snapshot.duration } else { desk.playhead }
-    let line = playhead_boxes(ticks_to_normalized(playhead, snapshot.duration), ui.Size { w: rail_w, h: RULER_H }, ui.Size { w: rail_w, h: TIMELINE_LANE_H }, t)
-    let active_sel = resolve_selected_clip(m.project, comp_id, s.selected_clip)
-    // What can be pressed works on the open project.
-    view_edit_actions_row(mut v, s, desk, pane_w, clip_edits(desk, s.selected_clip), t)
-    view_ruler_row(mut v, desk, playhead, line, t)
-    view_tracks_container(mut v, s, desk, snapshot, active_sel, rail_w, line, t)
+    let line = playhead_boxes(look.part.place(playhead.value).to_f32(), ui.Size { w: rail_w, h: RULER_H }, ui.Size { w: rail_w, h: 1000.0 }, t)
+    let picked = resolve_selected_clip(m.project, comp_id, s.selected_clip)
+    view_clip_row(mut v, s, desk, snapshot, picked, look)
+    view_ruler_row(mut v, desk, look, line)
+    // The playhead's line lies over all lanes, and doesn't scroll with them.
+    v.stack("timeline-lanes", ui.Box { w: .Fill, h: .Fill, min_h: 0.0 }) { mut v =>
+        view_tracks_container(mut v, s, desk, snapshot, picked, look)
+        v.row("over-lanes", ui.Box { w: .Fill, h: .Fill, style: v.style(ui.Style { pad: ui.Insets { left: TIMELINE_LABEL_W + TIMELINE_LANE_GAP } }) }) { mut v =>
+            v.stack("over-rail", ui.Box { w: .Fixed { pt: rail_w }, h: .Fill, style: v.style(ui.Style { clip_children: true }) }) { mut v =>
+                playhead_box(mut v, desk, "timeline-playhead", 2, line)
+                if s.clip_drag is .Some(d) && d.moved && d.caught is .Some(at) { view_caught(mut v, look, at, t) }
+            }
+            v.decorative()
+        }
+        v.decorative()
+    }
+    // Not on the container inside: `ui` lets nobody else have the input of one that scrolls.
+    zoom_with_wheel(mut v, false)
 }
 
-priv fn view_edit_actions_row(
-    mut v: ui.View<Msg>,
-    s: State,
-    desk: zonda_ui.Desk,
-    pane_w: f32,
-    avail: TimelineEditAvailability,
-    t: kit.Theme,
-) {
-    let btn_count: f32 = if s.video_gen_trigger_enabled { 7.0 } else { 6.0 }
-    let avail_w = std.num.max(pane_w - DOCK_PAD_X, 120.0)
-    let approx_btn_w = std.num.max((avail_w - (btn_count - 1.0) * 2.0) / btn_count, 24.0)
+/// At the foot of the pane, over its padding, so that the lanes have the same room however close one looks.
+pub fn view_foot(mut v: ui.View<Msg>, s: State, desk: zonda_ui.Desk) {
 
-    v.row("timeline-edit-actions", ui.Box { w: .Fill, h: .Fixed { pt: EDIT_BAR_H }, gap: 2.0, align: .Center }) { mut v =>
+    let .Some(film) = zonda_ui.panels.player.shown_film(desk) else { return }
+    let part = s.part(film.duration)
+    if part.is_whole(film.duration) { return }
+    let rail_w = std.num.max(zonda_ui.pane_widths(mut v, desk).center - DOCK_PAD_X - TIMELINE_LABEL_W - TIMELINE_LANE_GAP, 120.0)
+    v.col("foot", ui.Box { w: .Fill, h: .Fill, justify: .End, style: v.style(ui.Style { pad: ui.Insets.xy(DOCK_PAD_X * 0.5, 0.0) }) }) { mut v => view_overview(mut v, desk, Look { part, duration: film.duration, rail_w }) }
+}
+
+/// None of these needs Ctrl, so none may work while somebody types.
+priv fn shortcuts(mut v: ui.View<Msg>) {
+    for ch in [115u32, 83u32] { v.key(.Char { ch }, ui.Mods {}, .Split) }
+    v.key(.Char { ch: 91u32 }, ui.Mods {}, .TrimIn)
+    v.key(.Char { ch: 93u32 }, ui.Mods {}, .TrimOut)
+    v.key(.Char { ch: 44u32 }, ui.Mods {}, .Move(-1))
+    v.key(.Char { ch: 46u32 }, ui.Mods {}, .Move(1))
+    v.key(.Delete, ui.Mods {}, .RippleDelete)
+    v.key(.Backspace, ui.Mods {}, .RippleDelete)
+    for shift in [false, true] {
+        for ch in [43u32, 61u32] { v.key(.Char { ch }, ui.Mods { shift }, .Zoom { factor: ZOOM_STEP, place: .None }) }
+        for ch in [45u32, 95u32] { v.key(.Char { ch }, ui.Mods { shift }, .Zoom { factor: 1.0 / ZOOM_STEP, place: .None }) }
+    }
+    v.key(.Char { ch: 48u32 }, ui.Mods {}, .Fit)
+    v.key(.PageUp, ui.Mods {}, .MovePart(-0.8))
+    v.key(.PageDown, ui.Mods {}, .MovePart(0.8))
+}
+
+/// The wheel with Ctrl, which is also how a pinch arrives, zooms at the pointer. Sideways, or with Shift, it
+/// moves along the film. Otherwise it is the lanes' own, or zooms where `always`, on the ruler.
+priv fn zoom_with_wheel(mut v: ui.View<Msg>, always: bool) {
+    v.on_input { move ev =>
+        let .Wheel { dx, dy, precise } = ev.kind else { return .Pass }
+        let turn = if precise { 1.0f32 } else { 16.0f32 }
+        let lead = if always { 0.0f32 } else { TIMELINE_LABEL_W + TIMELINE_LANE_GAP }
+        let rail = ev.rect.w - lead
+        if !(rail > 1.0) { return .Pass }
+        if ev.mods.cmd || ev.mods.ctrl || always && !ev.mods.shift && std.f32.abs(dy) >= std.f32.abs(dx) {
+            if dy == 0.0 { return .Take }
+            let factor = std.f64.exp(std.f64.clamp((-dy * turn).to_f64() / 240.0, -1.0, 1.0))
+            return .Send(Msg.Zoom { factor, place: .Some(((ev.x - lead) / rail).to_f64()) })
+        }
+        let along = if std.f32.abs(dx) > std.f32.abs(dy) { dx } else if ev.mods.shift { dy } else { 0.0f32 }
+        if along == 0.0 { return .Pass }
+        .Send(Msg.MovePart((along * turn / rail).to_f64()))
+    }
+}
+
+// ---- What can be done to the picked clip
+
+/// The clip that is picked, or as it is being dragged: where it starts, how long it is.
+priv fn shown_range(s: State, clip: TimelineClipView) -> (zonda.time.Ticks, zonda.time.Ticks) {
+    match s.clip_drag {
+        .Some(drag) if drag.moved && drag.track_id == clip.track_id && drag.clip_id == clip.clip_id && !clip.is_audio => (drag.preview_timeline_in, drag.preview_duration)
+        _ => (clip.timeline_in, clip.duration)
+    }
+}
+
+priv fn is_picked(picked: Option<SelectedTimelineClip>, clip: TimelineClipView) -> bool {
+    picked is .Some(sel) && sel.track_id == clip.track_id && sel.clip_id == clip.clip_id && sel.is_audio == clip.is_audio
+}
+
+priv struct ClipAction { key: str, words: str, icon: zonda_ui.panels.player.Icon, enabled: bool, danger: bool = false }
+
+/// The room above the ruler: the actions in line with the picked clip, or what a drag does to it, or how to
+/// pick one. It is always there, so that picking a clip moves nothing.
+priv fn view_clip_row(mut v: ui.View<Msg>, s: State, desk: zonda_ui.Desk, snapshot: TimelineSnapshot, picked: Option<SelectedTimelineClip>, look: Look) {
+    let t = desk.theme
+    let lead = TIMELINE_LABEL_W + TIMELINE_LANE_GAP
+    v.stack("timeline-edit-actions", ui.Box { w: .Fill, h: .Fixed { pt: CLIP_ROW_H }, style: v.style(ui.Style { clip_children: true }) }) { mut v =>
         probe.name(mut v, "timeline-edit-actions")
-        edit_action_btn(
-            mut v,
-            "btn-timeline-split",
-            desk.say("timeline-action-split"),
-            desk.say("timeline-action-split-tooltip"),
-            avail.can_split,
-            false,
-            approx_btn_w,
-            t,
-            Msg.Split,
-        )
-        edit_action_btn(
-            mut v,
-            "btn-timeline-trim-in",
-            desk.say("timeline-action-trim-in"),
-            desk.say("timeline-action-trim-in-tooltip"),
-            avail.can_trim_in,
-            false,
-            approx_btn_w,
-            t,
-            Msg.TrimIn,
-        )
-        edit_action_btn(
-            mut v,
-            "btn-timeline-trim-out",
-            desk.say("timeline-action-trim-out"),
-            desk.say("timeline-action-trim-out-tooltip"),
-            avail.can_trim_out,
-            false,
-            approx_btn_w,
-            t,
-            Msg.TrimOut,
-        )
-        edit_action_btn(
-            mut v,
-            "btn-timeline-move-left",
-            desk.say("timeline-action-move-left"),
-            desk.say("timeline-action-move-left-tooltip"),
-            avail.can_move_left,
-            false,
-            approx_btn_w,
-            t,
-            Msg.Move(-1i64),
-        )
-        edit_action_btn(
-            mut v,
-            "btn-timeline-move-right",
-            desk.say("timeline-action-move-right"),
-            desk.say("timeline-action-move-right-tooltip"),
-            avail.can_move_right,
-            false,
-            approx_btn_w,
-            t,
-            Msg.Move(1i64),
-        )
-        edit_action_btn(
-            mut v,
-            "btn-timeline-ripple-delete",
-            desk.say("timeline-action-ripple-delete"),
-            desk.say("timeline-action-ripple-delete-tooltip"),
-            avail.can_ripple_delete,
-            true,
-            approx_btn_w,
-            t,
-            Msg.RippleDelete,
-        )
-        if s.video_gen_trigger_enabled {
-            let vg_label = desk.say("video-gen-trigger-button")
-            edit_action_btn(
-                mut v,
-                "btn-timeline-generate-video",
-                vg_label,
-                vg_label,
-                true,
-                false,
-                approx_btn_w,
-                t,
-                Msg.OpenVideoGen,
-            )
+        let clip: Option<TimelineClipView> = .None
+        for lane in snapshot.lanes { for c in lane.clips { if is_picked(picked, c) { clip = .Some(c.clone()) } } }
+        let font = kit.sans(12.0, ui.FACE_REGULAR)
+        let .Some(c) = clip else {
+            let any = false
+            for lane in snapshot.lanes { if !lane.clips.is_empty() { any = true } }
+            let button_w = if s.video_gen_trigger_enabled { std.f32.ceil(v.measure_text(desk.say("video-gen-trigger-button"), kit.sans(12.0, ui.FACE_MEDIUM))) + 26.0 } else { 0.0 }
+            let hint = desk.say(if any { "r5-timeline-hint" } else { "r5-timeline-empty" })
+            // It starts where the ruler does, or further left when it needs the room.
+            let all = lead + look.rail_w - button_w
+            let at = std.f32.clamp(all - std.f32.ceil(v.measure_text(hint, font)), 0.0, lead)
+            v.row("nothing", ui.Box { w: .Fill, h: .Fill, align: .Center, style: v.style(ui.Style { pad: ui.Insets { left: at } }) }) { mut v =>
+                zonda_ui.line(mut v, "timeline-hint", hint, font, t.text_muted, std.num.max(all - at, 40.0))
+                probe.name(mut v, "timeline-hint")
+            }
+            view_make_video(mut v, s, desk)
+            return
+        }
+        let (from, long) = shown_range(s, c)
+        let to = from.value.saturating_add(long.value)
+        if s.clip_drag is .Some(d) && d.moved { view_drag_label(mut v, desk, d, from, to, look); return }
+        view_clip_actions(mut v, desk, c, clip_edits(desk, s.selected_clip), from.value, to, look)
+    }
+}
+
+priv fn view_clip_actions(mut v: ui.View<Msg>, desk: zonda_ui.Desk, c: TimelineClipView, can: TimelineEditAvailability, from: i64, to: i64, look: Look) {
+    let t = desk.theme
+    let lead = TIMELINE_LABEL_W + TIMELINE_LANE_GAP
+    // In line with the clip's start while there is room to the right of it, else as far right as fits.
+    let x = if look.stretch(from, to) is .Some((left, _, _, _)) { left } else { 0.0 }
+    let font = kit.sans(12.0, ui.FACE_MEDIUM)
+    if c.is_audio {
+        let note = desk.say("r5-clip-sound-note")
+        let w = std.num.min(std.f32.ceil(v.measure_text(note, font)) + 1.0, lead + look.rail_w)
+        v.row("clip-actions", ui.Box { w: .Fill, h: .Fill, align: .Center, style: v.style(ui.Style { pad: ui.Insets { left: std.num.min(lead + x, lead + look.rail_w - w) } }) }) { mut v => zonda_ui.line(mut v, "note", note, font, t.text_muted, w) }
+        return
+    }
+    let actions: [ClipAction; 6] = [
+        ClipAction { key: "btn-timeline-split", words: "r5-clip-split", icon: .Split, enabled: can.can_split }
+        ClipAction { key: "btn-timeline-trim-in", words: "r5-clip-trim-start", icon: .TrimStart, enabled: can.can_trim_in }
+        ClipAction { key: "btn-timeline-trim-out", words: "r5-clip-trim-end", icon: .TrimEnd, enabled: can.can_trim_out }
+        ClipAction { key: "btn-timeline-move-left", words: "r5-clip-earlier", icon: .Earlier, enabled: can.can_move_left }
+        ClipAction { key: "btn-timeline-move-right", words: "r5-clip-later", icon: .Later, enabled: can.can_move_right }
+        ClipAction { key: "btn-timeline-ripple-delete", words: "r5-clip-remove", icon: .Remove, enabled: can.can_ripple_delete, danger: true }
+    ]
+    let all: f32 = 0.0
+    for a in actions { all += std.f32.ceil(v.measure_text(desk.say(a.words), font)) + 18.0 }
+    // Where the words have no room, all of them become signs: some of each would be harder to read.
+    let as_signs = all > lead + look.rail_w
+    if as_signs { all = actions.len().to_f32() * ACTION_SIGN_W }
+    let at = std.num.max(std.num.min(lead + x, lead + look.rail_w - all), 0.0)
+    v.row("clip-actions", ui.Box { w: .Hug, h: .Fill, align: .Center, style: v.style(ui.Style { pad: ui.Insets { left: at } }) }) { mut v =>
+        for i in 0..actions.len() {
+            let a = actions[i]
+            let msg: Msg = match i { 0 => .Split, 1 => .TrimIn, 2 => .TrimOut, 3 => .Move(-1), 4 => .Move(1), _ => .RippleDelete }
+            if as_signs {
+                zonda_ui.panels.player.icon_button(mut v, zonda_ui.panels.player.IconButton { key: a.key.clone(), icon: a.icon, label: desk.say(a.words), help: desk.say("${a.words}-tip"), size: ACTION_SIGN_W, disabled: !a.enabled, danger: a.danger }, t, move msg)
+            } else { clip_action(mut v, a, desk, font, move msg) }
         }
     }
 }
 
-priv fn edit_action_btn(
-    mut v: ui.View<Msg>,
-    key: str,
-    label: str,
-    tip: str,
-    enabled: bool,
-    danger: bool,
-    approx_w: f32,
-    t: kit.Theme,
-    move msg: Msg,
-) {
-    let text_col = if !enabled { t.text_disabled } else if danger { t.status_error } else { t.text_primary }
-    let look = if enabled { zonda_ui.pressable(t.bg_surface_raised, t.bg_surface_hover, t, ui.Insets.xy(2.0, 0.0)) } else { ui.Style { bg: .Some(t.bg_surface), radius: kit.RADIUS_CONTROL, pad: ui.Insets.xy(2.0, 0.0) } }
-    let font = kit.sans(11.0, ui.FACE_SEMIBOLD)
-    // The Spanish names of the two Trim buttons differ only in their last word, so they need every point.
-    let room = std.num.max(approx_w - 4.0, 12.0)
-    let shown = zonda_ui.cut(mut v, label, font, room)
-    v.row(key, ui.Box { w: .Fill, h: .Fixed { pt: EDIT_BAR_H }, min_w: 0.0, align: .Center, justify: .Center, style: v.style(look) }) { mut v =>
-        if enabled {
-            v.on_click(move msg)
-        } else {
-            let _ = move msg
-            v.describe(ui.DISABLED, "")
-        }
-        probe.name(mut v, key)
+priv fn clip_action(mut v: ui.View<Msg>, a: ClipAction, desk: zonda_ui.Desk, font: ui.Font, move msg: Msg) {
+    let t = desk.theme
+    let label = desk.say(a.words)
+    let clear = ui.Color.clear()
+    let look = zonda_ui.pressable(clear, if a.enabled { t.bg_surface_hover } else { clear }, t, ui.Insets.xy(7.0, 0.0))
+    v.row(a.key, ui.Box { w: .Hug, h: .Fixed { pt: 24.0 }, align: .Center, style: v.style(look) }) { mut v =>
+        if a.enabled { v.on_click(move msg) } else { let _ = move msg; v.describe(ui.DISABLED, "") }
+        probe.name(mut v, a.key)
         probe.note(mut v, .Role, "button")
         probe.note(mut v, .Label, label)
-        probe.note(mut v, .Help, tip)
-        let txt_st = v.style(ui.Style { font, color: .Some(text_col) })
-        zonda_ui.unbroken(mut v, "label", shown, font, txt_st)
+        probe.note(mut v, .Help, desk.say("${a.words}-tip"))
+        let ink = if !a.enabled { t.text_disabled } else if a.danger { t.status_error } else { t.text_primary }
+        zonda_ui.unbroken(mut v, "label", label, font, v.style(ui.Style { font, color: .Some(ink) }))
     }
 }
 
-priv fn view_ruler_row(
-    mut v: ui.View<Msg>,
-    desk: zonda_ui.Desk,
-    playhead: zonda.time.Ticks,
-    line: [ui.LiveBox; 3],
-    t: kit.Theme,
-) {
-    let track_label = desk.say("video-playhead-track-label")
-    let scrub_tip = desk.say("timeline-scrub-tooltip")
-    let playhead_tc = format_timecode(playhead)
+/// While an end is pulled: the moment it is at and how long the clip gets. While the clip moves: its start.
+priv fn view_drag_label(mut v: ui.View<Msg>, desk: zonda_ui.Desk, d: ClipDragPreview, from: zonda.time.Ticks, to: i64, look: Look) {
+    let t = desk.theme
+    let args = zonda.i18n.Args.new()
+    let edge = if d.kind is .TrimOut { zonda.time.Ticks.new(to) } else { from }
+    args.text("at", zonda_ui.panels.player.format_clock(edge, look.duration))
+    args.text("long", zonda_ui.panels.player.format_clock(zonda.time.Ticks.new(to - from.value), look.duration))
+    let words = desk.say_with(match d.kind { .Move => "r5-drag-move", .TrimIn => "r5-drag-start", .TrimOut => "r5-drag-end" }, args)
+    let font = kit.numbers(12.0)
+    let w = std.f32.ceil(v.measure_text(words, font)) + 16.0
+    if w > TIMELINE_LABEL_W + TIMELINE_LANE_GAP + look.rail_w && !(d.kind is .Move) {
+        // Where the end is matters more than how long the clip gets.
+        words = desk.say_with(if d.kind is .TrimIn { "r5-drag-move" } else { "r5-drag-end-short" }, args)
+        w = std.f32.ceil(v.measure_text(words, font)) + 16.0
+    }
+    let x = TIMELINE_LABEL_W + TIMELINE_LANE_GAP + std.f32.clamp(look.part.place(edge.value).to_f32(), 0.0, 1.0) * look.rail_w - w * 0.5
+    let most = TIMELINE_LABEL_W + TIMELINE_LANE_GAP + look.rail_w - w
+    v.row("label-place", ui.Box { w: .Hug, h: .Fill, align: .Center, style: v.style(ui.Style { pad: ui.Insets { left: std.f32.clamp(x, 0.0, std.num.max(most, 0.0)) } }) }) { mut v =>
+        v.row("timeline-drag-label", ui.Box { w: .Fixed { pt: w }, h: .Fixed { pt: 22.0 }, align: .Center, justify: .Center, style: v.style(ui.Style { bg: .Some(t.tip_bg), radius: kit.RADIUS_SMALL }) }) { mut v =>
+            probe.name(mut v, "timeline-drag-label")
+            zonda_ui.unbroken(mut v, "words", words, font, v.style(ui.Style { font, color: .Some(t.tip_ink) }))
+        }
+    }
+}
 
+priv fn view_make_video(mut v: ui.View<Msg>, s: State, desk: zonda_ui.Desk) {
+    if !s.video_gen_trigger_enabled { return }
+    v.row("make", ui.Box { w: .Fill, h: .Fill, align: .Center, justify: .End }) { mut v =>
+        kit.button(mut v, "btn-timeline-generate-video", desk.say("video-gen-trigger-button"), kit.ButtonSpec { kind: .Quiet, size: .Sm }, desk.theme, Msg.OpenVideoGen)
+    }
+}
+
+// ---- The ruler
+
+priv fn view_ruler_row(mut v: ui.View<Msg>, desk: zonda_ui.Desk, look: Look, line: [ui.LiveBox; 3]) {
+    let t = desk.theme
     v.row("timeline-ruler-row", ui.Box { w: .Fill, h: .Fixed { pt: RULER_H }, gap: TIMELINE_LANE_GAP, align: .Center }) { mut v =>
         probe.name(mut v, "timeline-ruler-row")
-        let tc_font = kit.numbers(11.0)
-        let tc_st = v.style(ui.Style { font: tc_font, color: .Some(t.text_muted) })
-        v.row("ruler-tc-wrap", ui.Box { w: .Fixed { pt: TIMELINE_LABEL_W }, h: .Fixed { pt: RULER_H }, align: .Center, style: v.style(ui.Style { clip_children: true }) }) { mut v =>
-            zonda_ui.unbroken(mut v, "tc", playhead_tc, tc_font, tc_st)
-        }
+        view_zoom(mut v, desk, look)
         v.stack("video-playhead-track", ui.Box {
-            w: .Fill
-            h: .Fixed { pt: RULER_H }
-            min_w: 0.0
-            style: v.style(ui.Style { bg: .Some(t.bg_input), clip_children: true })
+            w: .Fill, h: .Fixed { pt: RULER_H }, min_w: 0.0
+            style: v.style(ui.Style { bg: .Some(t.bg_input), radius: kit.RADIUS_SMALL, clip_children: true })
         }) { mut v =>
             v.on_drag(|ev| { .Some(Msg.Scrub { fraction: ev.ratio_x(), kind: ev.kind }) })
             probe.name(mut v, "video-playhead-track")
-            probe.note(mut v, .Label, track_label)
-            probe.note(mut v, .Help, scrub_tip)
-
+            probe.note(mut v, .Label, desk.say("r5-timeline-ruler"))
+            probe.note(mut v, .Help, desk.say("r5-timeline-ruler-tip"))
+            let font = kit.numbers(11.0)
+            let marks = ruler_marks(look.part, look.duration, look.rail_w)
+            for i in 0..marks.len() {
+                let m = marks[i]
+                let x = m.place * look.rail_w
+                let high: f32 = if m.label == "" { 4.0 } else { 7.0 }
+                let _ = v.paint_rect(ui.PaintRect { at: ui.Rect.new(std.num.min(x, look.rail_w - 1.0), RULER_H - high, 1.0, high), fill: t.border_strong, radius: 0.0 })
+                if m.label == "" { continue }
+                let w = std.f32.ceil(v.measure_text(m.label, font)) + 2.0
+                if x + RULER_LABEL_IN + w > look.rail_w { continue }
+                let _ = v.paint_text(m.label, ui.PaintText { at: ui.Rect.new(x + RULER_LABEL_IN, 3.0, w, 14.0), color: t.text_muted, font })
+            }
             playhead_box(mut v, desk, "video-playhead-fill", 0, line)
             playhead_box(mut v, desk, "video-playhead-needle", 1, line)
+        }
+        zoom_with_wheel(mut v, true)
+    }
+}
+
+/// Out, all of it, in: left of the ruler that they are about.
+priv fn view_zoom(mut v: ui.View<Msg>, desk: zonda_ui.Desk, look: Look) {
+    let whole = look.part.is_whole(look.duration)
+    v.row("timeline-zoom", ui.Box { w: .Fixed { pt: TIMELINE_LABEL_W }, h: .Fill, align: .Center, style: v.style(ui.Style { clip_children: true }) }) { mut v =>
+        probe.name(mut v, "timeline-zoom")
+        zonda_ui.panels.player.icon_button(mut v, zonda_ui.panels.player.IconButton { key: "btn-timeline-zoom-out", icon: .Minus, size: 22.0, label: desk.say("r5-zoom-out"), help: desk.say("r5-zoom-out-tip"), disabled: whole }, desk.theme, Msg.Zoom { factor: 1.0 / ZOOM_STEP, place: .None })
+        let font = kit.sans(12.0, ui.FACE_MEDIUM)
+        let t = desk.theme
+        let clear = ui.Color.clear()
+        v.row("btn-timeline-fit", ui.Box { w: .Fixed { pt: TIMELINE_LABEL_W - 44.0 }, h: .Fixed { pt: 22.0 }, align: .Center, justify: .Center, style: v.style(zonda_ui.pressable(clear, if whole { clear } else { t.bg_surface_hover }, t, ui.Insets.all(0.0))) }) { mut v =>
+            if whole { v.describe(ui.DISABLED, "") } else { v.on_click(Msg.Fit) }
+            probe.name(mut v, "btn-timeline-fit")
+            probe.note(mut v, .Role, "button")
+            probe.note(mut v, .Label, desk.say("r5-zoom-fit"))
+            probe.note(mut v, .Help, desk.say("r5-zoom-fit-tip"))
+            zonda_ui.line(mut v, "label", desk.say("r5-zoom-fit"), font, if whole { t.text_disabled } else { t.text_primary }, TIMELINE_LABEL_W - 46.0)
+        }
+        zonda_ui.panels.player.icon_button(mut v, zonda_ui.panels.player.IconButton { key: "btn-timeline-zoom-in", icon: .Plus, size: 22.0, label: desk.say("r5-zoom-in"), help: desk.say("r5-zoom-in-tip"), disabled: look.part.span <= std.num.min(LEAST_SPAN, look.duration.value) }, desk.theme, Msg.Zoom { factor: ZOOM_STEP, place: .None })
+    }
+}
+
+/// Where the seen part lies in the whole film. Pulled, it moves.
+priv fn view_overview(mut v: ui.View<Msg>, desk: zonda_ui.Desk, look: Look) {
+    let t = desk.theme
+    let whole = std.num.max(look.duration.value, 1).to_f64()
+    let w = std.num.max((look.part.span.to_f64() / whole).to_f32() * look.rail_w, 24.0)
+    let x = (look.part.from.to_f64() / std.num.max(whole - look.part.span.to_f64(), 1.0)).to_f32() * (look.rail_w - w)
+    v.row("overview-row", ui.Box { w: .Fill, h: .Fixed { pt: OVERVIEW_H }, style: v.style(ui.Style { pad: ui.Insets { left: TIMELINE_LABEL_W + TIMELINE_LANE_GAP } }) }) { mut v =>
+        v.stack("timeline-overview", ui.Box { w: .Fill, h: .Fill }) { mut v =>
+            v.on_drag(|ev| { .Some(Msg.ShowAround { place: ev.ratio_x(), kind: ev.kind }) })
+            probe.name(mut v, "timeline-overview")
+            probe.note(mut v, .Role, "scrollbar")
+            probe.note(mut v, .Label, desk.say("r5-overview"))
+            probe.note(mut v, .Help, desk.say("r5-overview-tip"))
+            let _ = v.paint_rect(ui.PaintRect { at: ui.Rect.new(0.0, 2.0, look.rail_w, 4.0), fill: t.bg_input, radius: 2.0 })
+            let _ = v.paint_rect(ui.PaintRect { at: ui.Rect.new(x, 1.0, w, 6.0), fill: t.border_strong, radius: 3.0 })
         }
     }
 }
 
-/// Where the playhead is painted: the part of the ruler that is over, the ruler's needle, and the line in
-/// every lane. `ruler` and `lane` are the room that each has.
-pub fn playhead_boxes(progress: f32, ruler: ui.Size, lane: ui.Size, t: kit.Theme) -> [ui.LiveBox; 3] {
-    let part = std.f32.clamp(progress, 0.0, 1.0)
+// ---- The playhead
+
+/// Where the playhead is painted: the part of the ruler that is over, the needle on the ruler, and the line
+/// over the lanes. `place` is where it is on the rail, from 0 to 1; elsewhere it is out of sight. `ruler` and
+/// `lane` are the room that each has.
+pub fn playhead_boxes(place: f32, ruler: ui.Size, lane: ui.Size, t: kit.Theme) -> [ui.LiveBox; 3] {
+    let part = if std.f32.is_finite(place) { std.f32.clamp(place, 0.0, 1.0) } else { 0.0f32 }
+    let seen = place >= 0.0 && place <= 1.0
+    let needle_w = if seen { std.num.min(PLAYHEAD_NEEDLE_W, ruler.w) } else { 0.0 }
+    let line_w = if seen { std.num.min(LANE_PLAYHEAD_W, lane.w) } else { 0.0 }
+    let over = std.num.min(3.0f32, ruler.h)
     [
-        ui.LiveBox { fill: t.accent_soft, rect: .Some(ui.Rect.new(0.0, 0.0, part * ruler.w, ruler.h)) }
-        ui.LiveBox { fill: t.accent, rect: .Some(ui.Rect.new(part * std.num.max(ruler.w - PLAYHEAD_NEEDLE_W, 0.0), 0.0, std.num.min(PLAYHEAD_NEEDLE_W, ruler.w), ruler.h)) }
-        ui.LiveBox { fill: t.accent, rect: .Some(ui.Rect.new(part * std.num.max(lane.w - PLAYHEAD_NEEDLE_W, 0.0), 0.0, std.num.min(LANE_PLAYHEAD_W, lane.w), lane.h)) }
+        ui.LiveBox { fill: t.accent, rect: .Some(ui.Rect.new(0.0, ruler.h - over, part * ruler.w, over)) }
+        ui.LiveBox { fill: t.accent, rect: .Some(ui.Rect.new(std.f32.clamp(part * ruler.w - needle_w * 0.5, 0.0, std.num.max(ruler.w - needle_w, 0.0)), 0.0, needle_w, ruler.h)) }
+        ui.LiveBox { fill: t.accent, rect: .Some(ui.Rect.new(std.f32.clamp(part * lane.w - line_w * 0.5, 0.0, std.num.max(lane.w - line_w, 0.0)), 0.0, line_w, lane.h)) }
     ]
 }
 
-/// One of `playhead_boxes`. In a window it covers its row, too faint to see, and the player's `follow`
+/// One of `playhead_boxes`. In a window it covers its room, too faint to see, and the player's `follow`
 /// says which part to paint: so it moves without the window being built anew.
 priv fn playhead_box(mut v: ui.View<Msg>, desk: zonda_ui.Desk, key: str, which: u32, line: [ui.LiveBox; 3]) {
     let one = line[which.to_u64()]
     let r = one.rect ?? ui.Rect.zero()
     let live = !desk.headless
-    v.row("$key-pos", ui.Box { w: .Fill, h: .Fill, style: v.style(ui.Style { pad: ui.Insets { left: if live { 0.0 } else { r.x } } }) }) { mut v =>
-        let look = v.style(ui.Style { bg: .Some(if live { ui.Color { a: 0.004, ..one.fill } } else { one.fill }), radius: kit.RADIUS_CONTROL })
+    v.row("$key-pos", ui.Box { w: .Fill, h: .Fill, style: v.style(ui.Style { pad: ui.Insets { left: if live { 0.0 } else { r.x }, top: if live { 0.0 } else { r.y } } }) }) { mut v =>
+        let look = v.style(ui.Style { bg: .Some(if live { ui.Color { a: 0.004, ..one.fill } } else { one.fill }), radius: if which == 1 { 4.0 } else { 0.0 } })
         v.row(key, ui.Box { w: if live { .Fill } else { .Fixed { pt: r.w } }, h: .Fill, style: look }) { mut v =>
             if live { let _ = v.live_box(which) }
             probe.name(mut v, key)
@@ -240,267 +386,291 @@ priv fn playhead_box(mut v: ui.View<Msg>, desk: zonda_ui.Desk, key: str, which: 
     }
 }
 
-priv fn view_tracks_container(
-    mut v: ui.View<Msg>,
-    s: State,
-    desk: zonda_ui.Desk,
-    snapshot: TimelineSnapshot,
-    active_sel: Option<SelectedTimelineClip>,
-    rail_w: f32,
-    line: [ui.LiveBox; 3],
-    t: kit.Theme,
-) {
-    let empty_lane_hint = desk.say("timeline-lane-empty")
+/// Where the dragged end was caught: by the playhead, or by an end of another clip.
+priv fn view_caught(mut v: ui.View<Msg>, look: Look, at: i64, t: kit.Theme) {
+    let place = look.part.place(at).to_f32()
+    if place < 0.0 || place > 1.0 { return }
+    let x = std.f32.clamp(place * look.rail_w - 0.5, 0.0, look.rail_w - 1.0)
+    v.row("caught-pos", ui.Box { w: .Fill, h: .Fill, style: v.style(ui.Style { pad: ui.Insets { left: x } }) }) { mut v =>
+        v.rect("timeline-caught", ui.Box { w: .Fixed { pt: 1.0 }, h: .Fill, style: v.style(ui.Style { bg: .Some(t.text_primary) }) })
+        probe.name(mut v, "timeline-caught")
+        v.decorative()
+    }
+}
 
-    let video_idx: u64 = 0u64
-    let overlay_idx: u64 = 0u64
-    let audio_idx: u64 = 0u64
-    let caption_idx: u64 = 0u64
+// ---- The lanes
 
-    v.scroll("timeline-tracks-container", ui.Box { w: .Fill, h: .Fill, min_h: 0.0, gap: 4.0 }) { mut v =>
+priv fn view_tracks_container(mut v: ui.View<Msg>, s: State, desk: zonda_ui.Desk, snapshot: TimelineSnapshot, picked: Option<SelectedTimelineClip>, look: Look) {
+    let seen: [u64; 4] = [0, 0, 0, 0]
+    v.scroll("timeline-tracks-container", ui.Box { w: .Fill, h: .Fill, min_h: 0.0, gap: 3.0 }) { mut v =>
         probe.name(mut v, "timeline-tracks-container")
-
         for lane in snapshot.lanes {
-            let occurrence: u64 = match lane.lane_kind {
-                .Video => { let o = video_idx; video_idx = video_idx.saturating_add(1u64); o }
-                .Overlay => { let o = overlay_idx; overlay_idx = overlay_idx.saturating_add(1u64); o }
-                .Audio => { let o = audio_idx; audio_idx = audio_idx.saturating_add(1u64); o }
-                .Captions => { let o = caption_idx; caption_idx = caption_idx.saturating_add(1u64); o }
-            }
+            let which: u64 = match lane.lane_kind { .Video => 0, .Overlay => 1, .Audio => 2, .Captions => 3 }
             let slug = lane.lane_kind.key_slug()
-            let lane_key = if occurrence == 0u64 {
-                "timeline-lane-$slug"
-            } else {
-                "timeline-lane-$slug-$occurrence"
-            }
-            view_lane_row(
-                mut v,
-                s,
-                desk,
-                lane,
-                lane_key,
-                snapshot.duration,
-                active_sel.clone(),
-                empty_lane_hint,
-                rail_w,
-                line,
-                t,
-            )
+            let lane_key = if seen[which] == 0u64 { "timeline-lane-$slug" } else { "timeline-lane-$slug-${seen[which]}" }
+            seen[which] += 1
+            view_lane_row(mut v, s, desk, lane, lane_key, picked, look)
         }
     }
 }
 
-priv fn view_lane_row(
-    mut v: ui.View<Msg>,
-    s: State,
-    desk: zonda_ui.Desk,
-    lane: TimelineLaneView,
-    lane_key: str,
-    timeline_duration: zonda.time.Ticks,
-    active_sel: Option<SelectedTimelineClip>,
-    empty_lane_hint: str,
-    rail_w: f32,
-    line: [ui.LiveBox; 3],
-    t: kit.Theme,
-) {
-    let (accent_color, clip_tint) = timeline_lane_accent(t, lane.lane_kind)
-    let lane_title = desk.say(lane.lane_kind.label_key())
-    let header_key = "$lane_key-header"
-    let rail_key = "$lane_key-rail"
-    let playhead_key = "$lane_key-playhead"
-    let empty_key = "$lane_key-empty"
-
-    v.row(lane_key, ui.Box { w: .Fill, h: .Fixed { pt: TIMELINE_LANE_H }, gap: TIMELINE_LANE_GAP, align: .Center }) { mut v =>
+priv fn view_lane_row(mut v: ui.View<Msg>, s: State, desk: zonda_ui.Desk, lane: TimelineLaneView, lane_key: str, picked: Option<SelectedTimelineClip>, look: Look) {
+    let t = desk.theme
+    let high = lane_h(lane.lane_kind, lane.clips.is_empty())
+    v.row(lane_key, ui.Box { w: .Fill, h: .Fixed { pt: high }, gap: TIMELINE_LANE_GAP, align: .Center }) { mut v =>
         probe.name(mut v, lane_key)
-
-        v.row(header_key, ui.Box { w: .Fixed { pt: TIMELINE_LABEL_W }, h: .Fixed { pt: TIMELINE_LANE_H }, align: .Center, style: v.style(ui.Style { clip_children: true }) }) { mut v =>
-            probe.name(mut v, header_key)
-            let hdr_font = kit.sans(11.0, ui.FACE_SEMIBOLD)
-            let hdr_col = if lane.clips.is_empty() { t.text_muted } else { t.text_secondary }
-            zonda_ui.line(mut v, "title", lane_title, hdr_font, hdr_col, TIMELINE_LABEL_W)
+        v.row("$lane_key-header", ui.Box { w: .Fixed { pt: TIMELINE_LABEL_W }, h: .Fill, align: .Center, style: v.style(ui.Style { clip_children: true }) }) { mut v =>
+            probe.name(mut v, "$lane_key-header")
+            zonda_ui.line(mut v, "title", desk.say(lane.lane_kind.label_key()), kit.sans(12.0, ui.FACE_MEDIUM), if lane.clips.is_empty() { t.text_muted } else { t.text_secondary }, TIMELINE_LABEL_W)
         }
-
-        v.stack(rail_key, ui.Box {
-            w: .Fill
-            h: .Fixed { pt: TIMELINE_LANE_H }
-            min_w: 0.0
-            style: v.style(ui.Style { bg: .Some(t.bg_input), clip_children: true })
-        }) { mut v =>
-            probe.name(mut v, rail_key)
-            // A press beside the clips lets go. `on_input` here would rebuild the window at every turn of
-            // the wheel.
+        v.stack("$lane_key-rail", ui.Box { w: .Fill, h: .Fill, min_w: 0.0, style: v.style(ui.Style { bg: .Some(t.bg_input), radius: kit.RADIUS_SMALL, clip_children: true }) }) { mut v =>
+            probe.name(mut v, "$lane_key-rail")
+            // A press beside the clips lets go.
             v.on_drag(|ev| if ev.kind is .Start { .Some(Msg.LetGo) } else { .None })
-
             if lane.clips.is_empty() {
-                v.row(empty_key, ui.Box {
-                    w: .Fill
-                    h: .Fill
-                    align: .Center
-                    style: v.style(ui.Style { pad: ui.Insets.xy(8.0, 0.0) })
-                }) { mut v =>
-                    probe.name(mut v, empty_key)
-                    let hint_font = kit.sans(11.0, ui.FACE_REGULAR)
-                    zonda_ui.line(mut v, "hint", empty_lane_hint, hint_font, t.text_muted, std.num.max(rail_w - 16.0, 16.0))
+                v.row("$lane_key-empty", ui.Box { w: .Fill, h: .Fill, align: .Center, style: v.style(ui.Style { pad: ui.Insets.xy(8.0, 0.0) }) }) { mut v =>
+                    probe.name(mut v, "$lane_key-empty")
+                    zonda_ui.line(mut v, "hint", desk.say("timeline-lane-empty"), kit.sans(11.0, ui.FACE_REGULAR), t.text_muted, std.num.max(look.rail_w - 16.0, 16.0))
                 }
-            } else {
-                for clip in lane.clips {
-                    let is_selected = match active_sel {
-                        .Some(sel) => sel.track_id == clip.track_id && sel.clip_id == clip.clip_id && sel.is_audio == clip.is_audio
-                        .None => false
-                    }
-                    view_clip_block(mut v, s, desk, clip, timeline_duration, is_selected, accent_color, clip_tint, rail_w, t)
-                }
+                return
             }
-
-            // Vertical playhead line overlaid across every track lane.
-            playhead_box(mut v, desk, playhead_key, 2, line)
+            view_clips(mut v, s, desk, lane, picked, look, high)
         }
     }
 }
 
-priv fn view_clip_block(
-    mut v: ui.View<Msg>,
-    s: State,
-    desk: zonda_ui.Desk,
-    clip: TimelineClipView,
-    timeline_duration: zonda.time.Ticks,
-    is_selected: bool,
-    accent_color: ui.Color,
-    clip_tint: ui.Color,
-    rail_w: f32,
-    t: kit.Theme,
-) {
-    // Apply live drag preview geometry if this clip is currently being dragged.
-    let (shown_in, shown_dur) = match s.clip_drag {
-        .Some(drag) if drag.moved && drag.track_id == clip.track_id && drag.clip_id == clip.clip_id && !clip.is_audio =>
-            (drag.preview_timeline_in, drag.preview_duration)
-        _ => (clip.timeline_in, clip.duration)
+/// The clips in sight. Neighbours too small to press become one block; the picked clip never does, and is on
+/// top of the others.
+priv fn view_clips(mut v: ui.View<Msg>, s: State, desk: zonda_ui.Desk, lane: TimelineLaneView, picked: Option<SelectedTimelineClip>, look: Look, high: f32) {
+    let least = if lane.lane_kind is .Captions { CROWDED_CAPTION_W } else { CROWDED_W }
+    let per_pt = look.part.span.to_f64() / look.rail_w.to_f64()
+    let wide = (least.to_f64() * per_pt).to_i64()
+    let near = (if lane.lane_kind is .Captions { 12.0 } else { 6.0 } * per_pt).to_i64()
+    let i: u64 = 0
+    let last: Option<u64> = .None
+    while i < lane.clips.len() {
+        if is_picked(picked, lane.clips[i]) { last = .Some(i); i += 1; continue }
+        // Only numbers until it is known that the clip is in sight: a long film has thousands.
+        let from = lane.clips[i].timeline_in.value
+        let end = from.saturating_add(lane.clips[i].duration.value)
+        // How far the row of small ones goes from here.
+        let next = i + 1
+        let until = end
+        if end - from < wide {
+            while next < lane.clips.len() {
+                let (start, long) = (lane.clips[next].timeline_in.value, lane.clips[next].duration.value)
+                if long >= wide || start < until || start - until > near || is_picked(picked, lane.clips[next]) { break }
+                until = start.saturating_add(long)
+                next += 1
+            }
+        }
+        if until > look.part.from && from < look.part.from + look.part.span {
+            if next - i > 1 { view_crowd(mut v, desk, lane.lane_kind, lane.clips[i], next - i, from, until, look, high) }
+            else { view_clip_block(mut v, s, desk, lane.clips[i], false, look, high) }
+        }
+        i = next
     }
-    let start_frac = ticks_to_normalized(shown_in, timeline_duration)
-    let end_ticks = zonda.time.Ticks.new(shown_in.as_i64().saturating_add(shown_dur.as_i64()))
-    let end_frac = ticks_to_normalized(end_ticks, timeline_duration)
-    let width_frac = std.f32.clamp(end_frac - start_frac, 0.0, 1.0 - start_frac)
+    if last is .Some(at) { view_clip_block(mut v, s, desk, lane.clips[at], true, look, high) }
+}
 
-    let clip_x = std.f32.clamp(start_frac * rail_w, 0.0, std.num.max(rail_w - 4.0, 0.0))
-    let clip_w = std.num.min(std.num.max(width_frac * rail_w, 8.0), std.num.max(rail_w - clip_x, 4.0))
-    let clip_h = TIMELINE_LANE_H - 4.0
+/// Several small clips as one. A press comes closer to them.
+priv fn view_crowd(mut v: ui.View<Msg>, desk: zonda_ui.Desk, kind: TimelineLaneKind, first: TimelineClipView, count: u64, from: i64, to: i64, look: Look, high: f32) {
+    let .Some((x, w, _, _)) = look.stretch(from, to) else { return }
+    let t = desk.theme
+    let (edge, tint) = timeline_lane_accent(t, kind)
+    let args = zonda.i18n.Args.new()
+    args.number("count", count.cast_signed())
+    let label = desk.say_with(if kind is .Captions { "r5-crowd-captions" } else { "r5-crowd-clips" }, args)
+    let key = "timeline-crowd-${first.clip_id}"
+    v.row("pos-$key", ui.Box { w: .Hug, h: .Hug, style: v.style(ui.Style { pad: ui.Insets { left: x, top: 2.0 } }) }) { mut v =>
+        let style = v.style(ui.Style {
+            bg: .Some(tint), hover_bg: .Some(tint), pressed_bg: .Some(tint), border_w: 1.0
+            border: .Some(edge), hover_border: .Some(t.text_secondary), pressed_border: .Some(t.accent), radius: kit.RADIUS_SMALL, clip_children: true, pad: ui.Insets.xy(5.0, 0.0)
+        })
+        v.row(key, ui.Box { w: .Fixed { pt: w }, h: .Fixed { pt: high - 4.0 }, align: .Center, style }) { mut v =>
+            v.on_click(Msg.ShowRange { from, to })
+            probe.name(mut v, key)
+            probe.note(mut v, .Role, "button")
+            probe.note(mut v, .Label, label)
+            probe.note(mut v, .Help, desk.say("r5-crowd-tip"))
+            if w >= 40.0 { zonda_ui.line(mut v, "label", label, kit.sans(11.0, ui.FACE_MEDIUM), t.text_primary, w - 12.0) }
+        }
+    }
+}
 
-    let tip_args = zonda.i18n.Args.new()
-    tip_args.text("name", clip.name)
-    tip_args.text("start", format_timecode(shown_in))
-    tip_args.text("duration", format_timecode(shown_dur))
-    let clip_tip = desk.say_with("timeline-clip-tooltip", tip_args)
+/// The picture of a clip: its image, and how large that is.
+priv fn strip_of(s: State, clip: TimelineClipView) -> Option<(ui.ImageId, ClipVisualKind, f32)> {
+    let .Some(key) = s.strip_clip_keys.get_view(clip.clip_id) else { return .None }
+    let .Some(image) = s.strip_images.lookup(key.clone()) else { return .None }
+    let .Some(pixels) = s.strip_pixels.get_view(key.clone()) else { return .None }
+    if image.is_none() || pixels.height == 0u32 { return .None }
+    .Some((image, key.kind, pixels.width.to_f32() / pixels.height.to_f32()))
+}
 
-    let clip_key = "timeline-clip-${clip.clip_id}"
-    let label_row_key = "timeline-clip-label-row-${clip.clip_id}"
-    let scrim_key = "timeline-clip-scrim-${clip.clip_id}"
+priv fn view_clip_block(mut v: ui.View<Msg>, s: State, desk: zonda_ui.Desk, clip: TimelineClipView, is_selected: bool, look: Look, high: f32) {
+    let t = desk.theme
+    let (shown_in, shown_dur) = shown_range(s, clip)
+    let end = shown_in.value.saturating_add(shown_dur.value)
+    let .Some((x, w, has_start, has_end)) = look.stretch(shown_in.value, end) else { return }
+    let clip_h = high - 4.0
+    let (edge, tint) = timeline_lane_accent(t, clip.lane_kind)
+
+    let tip = zonda.i18n.Args.new()
+    tip.text("name", clip.name)
+    tip.text("start", zonda_ui.panels.player.format_clock(shown_in, look.duration))
+    tip.text("duration", zonda_ui.panels.player.format_clock(shown_dur, look.duration))
+
+    let key = "$CLIP_KEY${clip.clip_id}"
     let track_id = clip.track_id.clone()
     let clip_id = clip.clip_id.clone()
     let is_audio = clip.is_audio
-
-    let clip_st = v.style(ui.Style {
-        bg: .Some(clip_tint)
-        hover_bg: .Some(clip_tint)
-        pressed_bg: .Some(clip_tint)
-        border_w: if is_selected { 1.5 } else { 1.0 }
-        border: .Some(if is_selected { t.accent } else { accent_color })
-        hover_border: .Some(if is_selected { t.accent } else { accent_color })
-        pressed_border: .Some(t.accent)
-        radius: kit.RADIUS_CONTROL
-        clip_children: true
+    let whole_w = look.part.whole_w(look.duration, look.rail_w)
+    let rest = if is_selected { t.accent } else { edge }
+    let style = v.style(ui.Style {
+        bg: .Some(tint), hover_bg: .Some(tint), pressed_bg: .Some(tint)
+        border_w: if is_selected { 2.0 } else { 1.0 }
+        border: .Some(rest), hover_border: .Some(if is_selected { t.accent } else { t.text_secondary }), pressed_border: .Some(t.accent)
+        radius: kit.RADIUS_SMALL, clip_children: true
     })
-
-    v.row("pos-${clip.clip_id}", ui.Box {
-        w: .Hug
-        h: .Hug
-        style: v.style(ui.Style { pad: ui.Insets { left: clip_x, top: 2.0 } })
-    }) { mut v =>
-        v.stack(clip_key, ui.Box {
-            w: .Fixed { pt: clip_w }
-            h: .Fixed { pt: clip_h }
-            style: clip_st
-        }) { mut v =>
+    v.row("pos-${clip.clip_id}", ui.Box { w: .Hug, h: .Hug, style: v.style(ui.Style { pad: ui.Insets { left: x, top: 2.0 } }) }) { mut v =>
+        v.stack(key, ui.Box { w: .Fixed { pt: w }, h: .Fixed { pt: clip_h }, style }) { mut v =>
             v.on_click(Msg.SelectClip { track_id: track_id.clone(), clip_id: clip_id.clone(), is_audio })
-            v.on_drag(|ev| {
-                .Some(Msg.ClipDrag {
-                    track_id: track_id.clone(),
-                    clip_id: clip_id.clone(),
-                    is_audio,
-                    event: ev,
-                    rail_w,
-                })
-            })
-            probe.name(mut v, clip_key)
+            v.on_drag(|ev| { .Some(Msg.ClipDrag { track_id: track_id.clone(), clip_id: clip_id.clone(), is_audio, event: ev, rail_w: whole_w, ends: [has_start, has_end] }) })
+            probe.name(mut v, key)
             probe.note(mut v, .Role, "button")
             probe.note(mut v, .Label, clip.name)
-            probe.note(mut v, .Help, clip_tip)
+            probe.note(mut v, .Help, desk.say_with("r5-clip-tip", tip))
             v.describe(if is_selected { ui.SELECTABLE | ui.SELECTED } else { ui.SELECTABLE }, "")
-
-            let media_entry: Option<(ui.ImageId, u32, u32)> = match s.strip_clip_keys.lookup(clip.clip_id.clone()) {
-                .Some(key) => match s.strip_images.lookup(key.clone()) {
-                    .Some(id) => if id.is_none() {
-                        .None
-                    } else {
-                        match s.strip_pixels.get_view(key) {
-                            .Some(pix) => .Some((id, pix.width, pix.height)),
-                            .None => .None,
-                        }
-                    },
-                    .None => .None,
-                },
-                .None => .None,
+            if strip_of(s, clip) is .Some((image, kind, aspect)) {
+                view_strip(mut v, clip, image, kind, aspect, look, shown_in.value, end, x, w, clip_h)
             }
-            if media_entry is .Some((image_id, img_w, img_h)) {
-                // Rune's `SurfaceFit.Fill` covers `clip_w x clip_h` uniformly and center-crops:
-                // scale by the larger axis ratio, centered inside the clip's `clip_children` stack.
-                let media_key = "timeline-clip-media-${clip.clip_id}"
-                let media_opacity: f32 = if clip.is_audio { 0.92f32 } else { 0.62f32 }
-                let img_wf: f32 = if img_w > 0u32 { img_w.to_f32() } else { clip_w }
-                let img_hf: f32 = if img_h > 0u32 { img_h.to_f32() } else { clip_h }
-                let cover_scale = std.num.max(clip_w / img_wf, clip_h / img_hf)
-                let draw_w = img_wf * cover_scale
-                let draw_h = img_hf * cover_scale
-                if std.f32.abs(draw_w - clip_w) < 0.5f32 && std.f32.abs(draw_h - clip_h) < 0.5f32 {
-                    v.image_styled(media_key, ui.Size { w: clip_w, h: clip_h }, image_id, v.style(ui.Style { opacity: media_opacity }))
-                    probe.name(mut v, media_key)
-                    v.decorative()
-                } else {
-                    v.row("timeline-clip-media-layer-${clip.clip_id}", ui.Box {
-                        w: .Fill
-                        h: .Fill
-                        align: .Center
-                        justify: .Center
-                    }) { mut v =>
-                        v.image_styled(media_key, ui.Size { w: draw_w, h: draw_h }, image_id, v.style(ui.Style { opacity: media_opacity }))
-                        probe.name(mut v, media_key)
-                        v.decorative()
-                    }
-                }
-            }
+            if w >= 34.0 { view_clip_name(mut v, clip, desk, w) }
+            if is_selected && !is_audio && w >= CLIP_MIN_EDGE_WIDTH_PT { view_grips(mut v, desk, has_start, has_end) }
+        }
+    }
+}
 
-            if clip_w >= 34.0 {
-                v.row(label_row_key, ui.Box {
-                    w: .Fill
-                    h: .Fill
-                    align: .Center
-                    style: v.style(ui.Style { pad: ui.Insets.xy(5.0, 0.0) })
-                }) { mut v =>
-                    probe.name(mut v, label_row_key)
-                    v.row(scrim_key, ui.Box {
-                        w: .Hug
-                        h: .Hug
-                        style: v.style(ui.Style { bg: .Some(t.bg_canvas), pad: ui.Insets.xy(4.0, 1.0) })
-                    }) { mut v =>
-                        probe.name(mut v, scrim_key)
-                        let lbl_font = kit.sans(11.0, ui.FACE_SEMIBOLD)
-                        let lbl_w = std.num.max(clip_w - 18.0, 10.0)
-                        let shown = zonda_ui.cut(mut v, clip.name, lbl_font, lbl_w)
-                        let lbl_st = v.style(ui.Style { font: lbl_font, color: .Some(t.text_primary) })
-                        v.text_box("name", shown, .Fixed { pt: lbl_w }, .Hug, lbl_st)
-                        if shown != clip.name { probe.note(mut v, .Label, clip.name) }
-                    }
-                }
+/// Pictures of a video one beside the other, each from about the moment above it; an image again and again;
+/// a sound as its wave, which is as long as the clip.
+priv fn view_strip(mut v: ui.View<Msg>, clip: TimelineClipView, image: ui.ImageId, kind: ClipVisualKind, aspect: f32, look: Look, from: i64, to: i64, x: f32, w: f32, h: f32) {
+    let key = "timeline-clip-media-${clip.clip_id}"
+    // The clip as wide as it is with the parts that are out of sight, and how much of that is left of it.
+    let all = (to - from).to_f64() / look.part.span.to_f64() * look.rail_w.to_f64()
+    let hidden = std.num.max(x.to_f64() - look.part.place(from) * look.rail_w.to_f64(), 0.0)
+    if kind is .AudioWaveform {
+        view_piece(mut v, key, image, std.num.max(all, w.to_f64()).to_f32(), h, hidden.to_f32(), w)
+        return
+    }
+    let tiles: u64 = if kind is .VideoFilmstrip { DEFAULT_FILMSTRIP_TILES.to_u64() } else { 1 }
+    let tile_w = std.num.max(h * aspect / tiles.to_f32(), 8.0)
+    let count = std.f64.ceil(all / tile_w.to_f64()).to_u64()
+    let first = (hidden / tile_w.to_f64()).to_u64()
+    let off = (hidden - first.to_f64() * tile_w.to_f64()).to_f32()
+    let shown = std.num.min(std.f32.ceil((w + off) / tile_w).to_u64(), 200)
+    let alone = end_of_run(0, first, shown, count, tiles)
+    if alone.to_f32() * tile_w - off >= w {
+        // Most clips are like this, and need no row around the one piece.
+        view_piece(mut v, key, image, h * aspect, h, picture_at(first, count, tiles).to_f32() * tile_w + off, w)
+        return
+    }
+    v.row("pictures", ui.Box { w: .Fill, h: .Fill }) { mut v =>
+        v.decorative()
+        let i: u64 = 0
+        let used: f32 = 0.0
+        while i < shown && used < w {
+            let which = picture_at(first + i, count, tiles)
+            let next = end_of_run(i, first, shown, count, tiles)
+            // The one that begins left of the edge shows what is right of it.
+            let skip = if i == 0 { off } else { 0.0f32 }
+            // The last one ends with the clip.
+            let piece_w = std.num.min((next - i).to_f32() * tile_w - skip, w - used)
+            view_piece(mut v, if i == 0 { key.clone() } else { "$key-$i" }, image, h * aspect, h, which.to_f32() * tile_w + skip, piece_w)
+            used += piece_w
+            i = next
+        }
+    }
+}
+
+/// Up to where the pictures from the `i`th in sight on are neighbours in the image too, and stay together.
+priv fn end_of_run(i: u64, first: u64, shown: u64, count: u64, tiles: u64) -> u64 {
+    let which = picture_at(first + i, count, tiles)
+    let next = i + 1
+    while next < shown && picture_at(first + next, count, tiles) == which + next - i { next += 1 }
+    next
+}
+
+/// Which of an image's `tiles` pictures the `n`th of `count` in a row shows.
+priv fn picture_at(n: u64, count: u64, tiles: u64) -> u64 { std.num.min(n * tiles / std.num.max(count, 1), tiles - 1) }
+
+/// `w` points of an image that is `image_w` wide, from `skip` on. All of it takes one node, its start two.
+priv fn view_piece(mut v: ui.View<Msg>, key: str, image: ui.ImageId, image_w: f32, h: f32, skip: f32, w: f32) {
+    if skip <= 0.0 && w >= image_w - 0.5 {
+        v.image(key, ui.Size { w: image_w, h }, image)
+        probe.name(mut v, key)
+        v.decorative()
+        return
+    }
+    v.row(key, ui.Box { w: .Fixed { pt: w }, h: .Fixed { pt: h }, style: v.style(ui.Style { clip_children: true }) }) { mut v =>
+        probe.name(mut v, key)
+        v.decorative()
+        if skip <= 0.0 { v.image("image", ui.Size { w: image_w, h }, image); return }
+        // What is wider than its row and stands at the end of it sticks out at the start.
+        v.row("rest", ui.Box { w: .Fixed { pt: std.num.max(image_w - skip, 0.0) }, h: .Fill, justify: .End, style: v.style(ui.Style { clip_children: true }) }) { mut v => v.image("image", ui.Size { w: image_w, h }, image) }
+    }
+}
+
+priv fn view_clip_name(mut v: ui.View<Msg>, clip: TimelineClipView, desk: zonda_ui.Desk, w: f32) {
+    let t = desk.theme
+    if clip.lane_kind is .Captions {
+        // Nothing is behind these words but the tint.
+        v.row("words", ui.Box { w: .Fill, h: .Fill, align: .Center, style: v.style(ui.Style { pad: ui.Insets.xy(5.0, 0.0) }) }) { mut v =>
+            zonda_ui.line(mut v, "name", clip.name, kit.sans(11.0, ui.FACE_MEDIUM), t.text_primary, std.num.max(w - 12.0, 10.0))
+        }
+        return
+    }
+    v.row("timeline-clip-label-row-${clip.clip_id}", ui.Box { w: .Fill, h: .Fill, align: if clip.lane_kind is .Video { .Start } else { .Center }, style: v.style(ui.Style { pad: ui.Insets.xy(if w >= 60.0 { 9.0 } else { 5.0 }, 3.0) }) }) { mut v =>
+        probe.name(mut v, "timeline-clip-label-row-${clip.clip_id}")
+        v.row("timeline-clip-scrim-${clip.clip_id}", ui.Box { w: .Hug, h: .Hug, style: v.style(ui.Style { bg: .Some(t.bg_surface), radius: 4.0, pad: ui.Insets.xy(4.0, 1.0) }) }) { mut v =>
+            probe.name(mut v, "timeline-clip-scrim-${clip.clip_id}")
+            zonda_ui.line(mut v, "name", clip.name, kit.sans(11.0, ui.FACE_MEDIUM), t.text_primary, std.num.max(w - 28.0, 10.0))
+        }
+    }
+}
+
+/// What the ends of the picked clip are pulled by.
+priv fn view_grips(mut v: ui.View<Msg>, desk: zonda_ui.Desk, has_start: bool, has_end: bool) {
+    let t = desk.theme
+    v.row("grips", ui.Box { w: .Fill, h: .Fill, justify: .SpaceBetween }) { mut v =>
+        for i in 0u64..2 {
+            let here = if i == 0 { has_start } else { has_end }
+            let style = v.style(ui.Style { bg: .Some(if here { t.accent } else { ui.Color.clear() }) })
+            v.row(if i == 0 { "start" } else { "end" }, ui.Box { w: .Fixed { pt: CLIP_EDGE_GRIP_PT }, h: .Fill, align: .Center, justify: .Center, style }) { mut v =>
+                if here { v.rect("mark", ui.Box { w: .Fixed { pt: 2.0 }, h: .Fixed { pt: 10.0 }, style: v.style(ui.Style { bg: .Some(t.accent_ink) }) }) }
             }
         }
     }
+}
+
+priv const CLIP_KEY: str = "timeline-clip-"
+
+/// Whether an end of a clip is being pulled, or would be by a press here.
+pub fn State.is_at_clip_end(s: State, desk: zonda_ui.Desk, w: ui.Scene<zonda_ui.Msg>) -> bool {
+    if s.clip_drag is .Some(d) { return !(d.kind is .Move) }
+    let .Some((name, at)) = probe.name_over(w) else { return false }
+    if !name.starts_with(CLIP_KEY) { return false }
+    let id = "${name[CLIP_KEY.len()..]}"
+    let .Some(m) = desk.mirror else { return false }
+    let .Some(open) = desk.active_composition_id() else { return false }
+    let .Some(c) = m.project.compositions.get_view(open) else { return false }
+    let .Timed { timeline } = c.body else { return false }
+    let part = s.part(timeline.duration)
+    let end = classify_clip_drag_kind(w.eph.pointer_x - at.x, at.w)
+    for track in timeline.tracks {
+        for clip in track.clips {
+            if clip.id != id { continue }
+            return end is .TrimIn && clip.timeline_in.value >= part.from
+                || end is .TrimOut && clip.timeline_in.value.saturating_add(clip.duration.value) <= part.from + part.span
+        }
+    }
+    false
 }

@@ -100,8 +100,9 @@ pub struct ActiveTranscriptView {
     pub words: Vec<TranscriptWordRow>
     pub selection: Option<WordSpanSelection> = .None
     pub selected_timeline_range: Option<(zonda.time.Ticks, zonda.time.Ticks)> = .None
-    pub cut_mode: zonda.proto.TranscriptCutMode = .DeleteSpans
-    pub can_dispatch_cut: bool = false
+    /// Whether the picked words can be cut, and whether everything but them can.
+    pub can_cut: bool = false
+    pub can_keep: bool = false
 }
 
 /// Summary metadata for an active timed `Composition`.
@@ -136,8 +137,6 @@ pub enum TranscriptActionError {
 pub struct TranscriptPanelState {
     pub selected_transcript_id: Option<str> = .None
     pub selection: Option<WordSpanSelection> = .None
-    pub span_extend_armed: bool = false
-    pub cut_mode: zonda.proto.TranscriptCutMode = .DeleteSpans
     pub last_seek_word_index: Option<u32> = .None
     pub last_seek_tick: Option<zonda.time.Ticks> = .None
     pub cut_pending: bool = false
@@ -149,7 +148,7 @@ impl std.Default for TranscriptPanelState {
     fn default() -> TranscriptPanelState { TranscriptPanelState.new() }
 }
 
-/// Creates an empty Transcript panel state defaulting to `TranscriptCutMode.DeleteSpans`.
+/// Creates an empty Transcript panel state.
 pub fn TranscriptPanelState.new() -> TranscriptPanelState { TranscriptPanelState {} }
 
 pub fn TranscriptPanelState.selected_transcript_id(s: TranscriptPanelState) -> Option<str> {
@@ -160,7 +159,6 @@ pub fn TranscriptPanelState.selected_transcript_id(s: TranscriptPanelState) -> O
 pub fn TranscriptPanelState.select_transcript(mut s: TranscriptPanelState, transcript_id: str) {
     s.selected_transcript_id = .Some(transcript_id.clone())
     s.selection = .None
-    s.span_extend_armed = false
     s.last_seek_word_index = .None
     s.last_seek_tick = .None
     s.panel_error = .None
@@ -168,25 +166,6 @@ pub fn TranscriptPanelState.select_transcript(mut s: TranscriptPanelState, trans
 }
 
 pub fn TranscriptPanelState.selection(s: TranscriptPanelState) -> Option<WordSpanSelection> { s.selection }
-
-pub fn TranscriptPanelState.span_extend_armed(s: TranscriptPanelState) -> bool { s.span_extend_armed }
-
-/// Toggles armed multi-word span extension. Arms only when an anchor word is selected.
-pub fn TranscriptPanelState.toggle_span_extend(mut s: TranscriptPanelState) -> bool {
-    s.set_span_extend_armed(!s.span_extend_armed)
-    s.span_extend_armed
-}
-
-pub fn TranscriptPanelState.set_span_extend_armed(mut s: TranscriptPanelState, armed: bool) {
-    s.span_extend_armed = armed && s.selection is .Some(_)
-}
-
-pub fn TranscriptPanelState.cut_mode(s: TranscriptPanelState) -> zonda.proto.TranscriptCutMode { s.cut_mode }
-
-pub fn TranscriptPanelState.set_cut_mode(mut s: TranscriptPanelState, mode: zonda.proto.TranscriptCutMode) {
-    s.cut_mode = mode
-    s.panel_error = .None
-}
 
 pub fn TranscriptPanelState.last_seek_tick(s: TranscriptPanelState) -> Option<zonda.time.Ticks> { s.last_seek_tick }
 
@@ -203,7 +182,7 @@ pub fn TranscriptPanelState.notice(s: TranscriptPanelState) -> Option<str> { s.p
 pub fn TranscriptPanelState.set_notice(mut s: TranscriptPanelState, notice: Option<str>) { s.panel_notice = notice.clone() }
 
 /// Handles a user clicking `word_index`: records the exact seek target and updates the
-/// word-span selection (extending from the prior anchor when `extend` or `span_extend_armed`).
+/// word-span selection (extending from the prior anchor when `extend`).
 pub fn TranscriptPanelState.click_word(
     mut s: TranscriptPanelState,
     word_index: u32,
@@ -214,10 +193,9 @@ pub fn TranscriptPanelState.click_word(
     s.last_seek_tick = .Some(seek_tick)
     s.panel_error = .None
 
-    if (extend || s.span_extend_armed) && s.selection is .Some(prev) {
+    if extend && s.selection is .Some(prev) {
         let next = WordSpanSelection { anchor: prev.anchor, focus: word_index }
         s.selection = .Some(next)
-        s.span_extend_armed = false
         return next
     }
     s.select_word_span(word_index, word_index)
@@ -235,7 +213,6 @@ pub fn TranscriptPanelState.select_word_span(
         WordSpanSelection.range(start_index, end_index)
     }
     s.selection = .Some(next)
-    s.span_extend_armed = false
     s.panel_error = .None
     next
 }
@@ -243,7 +220,6 @@ pub fn TranscriptPanelState.select_word_span(
 /// Clears the active word selection and disarms span extension.
 pub fn TranscriptPanelState.clear_selection(mut s: TranscriptPanelState) {
     s.selection = .None
-    s.span_extend_armed = false
 }
 
 /// Reconciles selection and active transcript ID after a mirror diff, cut, or deliverable switch.
@@ -255,7 +231,6 @@ pub fn TranscriptPanelState.reconcile_with_view(
     if s.selected_transcript_id != active_transcript_id {
         s.selected_transcript_id = active_transcript_id.clone()
         s.selection = .None
-        s.span_extend_armed = false
         s.last_seek_word_index = .None
         s.last_seek_tick = .None
         s.panel_error = .None
@@ -264,7 +239,6 @@ pub fn TranscriptPanelState.reconcile_with_view(
     }
     if word_count == 0u32 || (s.selection is .Some(sel) && sel.end_index() >= word_count) {
         s.selection = .None
-        s.span_extend_armed = false
     }
     if s.last_seek_word_index is .Some(idx) && idx >= word_count {
         s.last_seek_word_index = .None
@@ -275,8 +249,6 @@ pub fn TranscriptPanelState.reconcile_with_view(
 pub fn TranscriptPanelState.reset(mut s: TranscriptPanelState) {
     s.selected_transcript_id = .None
     s.selection = .None
-    s.span_extend_armed = false
-    s.cut_mode = .DeleteSpans
     s.last_seek_word_index = .None
     s.last_seek_tick = .None
     s.cut_pending = false
@@ -383,7 +355,6 @@ pub fn format_transcript_tree_marker(
     word_count: u32,
     selection: Option<WordSpanSelection>,
     last_seek_tick: Option<zonda.time.Ticks>,
-    cut_mode: zonda.proto.TranscriptCutMode,
 ) -> str {
     let sel_part = match selection {
         .Some(sel) => "${sel.start_index()}..=${sel.end_index()}"
@@ -393,11 +364,7 @@ pub fn format_transcript_tree_marker(
         .Some(tick) => "${tick.as_i64()}"
         .None => "none"
     }
-    let mode_part = match cut_mode {
-        .DeleteSpans => "delete"
-        .KeepSpans => "keep"
-    }
-    "transcript=$transcript_id;words=$word_count;sel=$sel_part;seek=$seek_part;mode=$mode_part"
+    "transcript=$transcript_id;words=$word_count;sel=$sel_part;seek=$seek_part"
 }
 
 /// Decodes raw transcript JSON documents from a mirror's `Map<str, str>` cache into typed
@@ -743,20 +710,12 @@ pub fn resolve_active_transcript_view(
         })
     }
 
-    let can_dispatch_cut = if !panel_state.is_cut_pending() && active_selection is .Some(sel) {
-        let built = try build_transcript_cut_transaction(
-            project,
-            transcript_docs,
-            meta.composition_id,
-            active_id,
-            panel_state.cut_mode(),
-            sel,
-            timeline_offset,
-            "Transcript cut",
-        )
-        built is .Ok(_)
-    } else {
-        false
+    let can = [false, false]
+    if !panel_state.is_cut_pending() && active_selection is .Some(sel) {
+        for (i, mode) in [(0u64, zonda.proto.TranscriptCutMode.DeleteSpans), (1, .KeepSpans)] {
+            let built = try build_transcript_cut_transaction(project, transcript_docs, meta.composition_id, active_id, mode, sel, timeline_offset, "Transcript cut")
+            can[i] = built is .Ok(_)
+        }
     }
 
     .Some(ActiveTranscriptView {
@@ -774,8 +733,8 @@ pub fn resolve_active_transcript_view(
         words,
         selection: active_selection,
         selected_timeline_range,
-        cut_mode: panel_state.cut_mode(),
-        can_dispatch_cut,
+        can_cut: can[0],
+        can_keep: can[1],
     })
 }
 

@@ -1,10 +1,14 @@
-/// What the player draws: the film on the canvas, the line below it, and the transport's buttons and clock.
+/// What the player draws: the film on the canvas, and the transport's time, buttons and volume.
 /// The ruler below those is the timeline's.
 /// From `view_video_gpu_viewport` and `view_video_transport_dock` in `crates/zonda-ui/src/shell.rs`.
 namespace zonda_ui.panels.player
 
-/// The line below the picture.
-pub const HUD_H: f32 = 22.0
+priv const HUD_H: f32 = 22.0
+/// How high the row with the time, the buttons and the volume is.
+pub const TRANSPORT_ROW_H: f32 = 36.0
+
+/// How high the line below the picture is, which only Developer Mode has.
+pub fn hud_h(desk: zonda_ui.Desk) -> f32 { if desk.dev_mode { HUD_H } else { 0.0 } }
 
 /// The film in the picture's place, which the canvas panel draws and lays its own things over. And why
 /// there is none, when it can't be shown: a banner over the whole `width` of that place. During a
@@ -47,14 +51,26 @@ priv fn cell(mut v: ui.View<Msg>, key: str, text: str, w: ui.Sizing, room: f32, 
     if shown != text { probe.note(mut v, .Label, text) }
 }
 
-/// One line at the lower edge of the canvas: playing or not, the frame, the speed. `keys`: nothing that
-/// is open above the panes wants the keyboard.
+/// The keys of the player, and in Developer Mode a line at the lower edge of the canvas: playing or not, the
+/// frame, the speed. `keys`: nothing that is open above the panes wants the keyboard.
 pub fn view_hud(mut v: ui.View<Msg>, s: State, desk: zonda_ui.Desk, keys: bool) {
     let .Some(open) = shown_film(desk) else { return }
+    // A letter or a space that is typed belongs to the text.
+    if keys && !desk.typing && !desk.has_blocking_modal() {
+        v.key(.Space, ui.Mods {}, .Toggle)
+        v.key(.Home, ui.Mods {}, .Reset)
+        v.key(.End, ui.Mods {}, .ToEnd)
+        // The comparison has its own use for these.
+        if desk.over_canvas is .None {
+            v.key(.Left, ui.Mods {}, .Step(-1))
+            v.key(.Right, ui.Mods {}, .Step(1))
+        }
+        for ch in [109u32, 77u32] { v.key(.Char { ch }, ui.Mods {}, .ToggleMute) }
+        for ch in [108u32, 76u32] { v.key(.Char { ch }, ui.Mods {}, .ToggleLoop) }
+    }
+    if !desk.dev_mode { return }
     let t = desk.theme
     let (_, pane_w) = canvas_pane(desk, v.width())
-    // A space that is typed belongs to the text.
-    if keys && !desk.typing && !desk.has_blocking_modal() { v.key(.Space, ui.Mods {}, .Toggle) }
     v.row("video-hud-overlay", ui.Box { w: .Fill, h: .Fixed { pt: HUD_H }, gap: 10.0, align: .Center, style: v.style(ui.Style { pad: ui.Insets.xy(14.0, 0.0) }) }) { mut v =>
         probe.name(mut v, "video-hud-overlay")
         let small = kit.numbers(11.0)
@@ -64,29 +80,138 @@ pub fn view_hud(mut v: ui.View<Msg>, s: State, desk: zonda_ui.Desk, keys: bool) 
     }
 }
 
-/// Transport below the canvas, for a composition that runs in time.
+/// What of the transport there is room for. The volume bar goes first, for the wheel and the arrow keys do
+/// its work on the button beside it; then the whole length, which the time's tip says; then the time gets
+/// smaller. The five buttons, the time and the mute button are always there.
+@derive(Copy, Eq, Show)
+priv struct Room { before: f32, after: f32, volume: f32, whole: bool, small: bool }
+
+/// `clock`: how wide the time and the whole length are, `now` and `now_small`: the time alone.
+priv fn room_for(all: f32, clock: f32, now: f32, now_small: f32) -> Room {
+    let sides = all - BUTTONS_W - 2.0 * SIDE_GAP
+    let volume = std.num.min(sides - clock - MUTE_W - 4.0, VOLUME_W)
+    let whole = clock + MUTE_W <= sides
+    let (first, small) = if whole { (clock, false) } else if now + MUTE_W <= sides { (now, false) } else { (now_small, true) }
+    let bar = if volume >= LEAST_VOLUME_W { volume } else { 0.0f32 }
+    // The play button is in the middle of the pane as long as both sides fit beside it.
+    let (left, right) = (first + SIDE_GAP, MUTE_W + SIDE_GAP + if bar > 0.0 { bar + 4.0 } else { 0.0 })
+    let before = std.num.max(std.num.min((all - BUTTONS_W) * 0.5, all - BUTTONS_W - right), std.num.min(left, all - BUTTONS_W - MUTE_W))
+    Room { before, after: all - BUTTONS_W - before, volume: bar, whole, small }
+}
+
+/// The transport below the canvas, for a composition that runs in time: the time, the buttons, the volume.
 pub fn view(mut v: ui.View<Msg>, s: State, desk: zonda_ui.Desk) {
     let .Some(open) = shown_film(desk) else { return }
     let t = desk.theme
-    v.row("video-transport-controls", ui.Box { w: .Fill, h: .Fixed { pt: 26.0 }, gap: 8.0, align: .Center, justify: .SpaceBetween }) { mut v =>
+    let (_, pane_w) = canvas_pane(desk, v.width())
+    let (now, whole) = (format_clock(s.shown_at(open), open.duration), format_clock(open.duration, open.duration))
+    let (large, small) = (kit.numbers(14.0), kit.numbers(12.0))
+    let now_w = std.f32.ceil(v.measure_text(now, large))
+    let clock_w = now_w + 10.0 + std.f32.ceil(v.measure_text("/", small)) + std.f32.ceil(v.measure_text(whole, small))
+    let room = room_for(pane_w - 28.0, clock_w, now_w, std.f32.ceil(v.measure_text(now, small)))
+    v.row("video-transport-controls", ui.Box { w: .Fill, h: .Fixed { pt: TRANSPORT_ROW_H }, align: .Center }) { mut v =>
         probe.name(mut v, "video-transport-controls")
-        v.row("video-transport-buttons", ui.Box { w: .Hug, h: .Hug, gap: 2.0, align: .Center }) { mut v =>
-            probe.name(mut v, "video-transport-buttons")
-            // Export is the one amber button on the screen, and the label says which way this one goes.
-            let look = zonda_ui.pressable(t.bg_surface_raised, t.bg_surface_hover, t, ui.Insets.xy(12.0, 0.0))
-            zonda_ui.flat_button(mut v, "btn-transport-play-pause", desk.say(if s.playing { "transport-pause" } else { "transport-play" }), ui.Box { w: .Hug, h: .Fixed { pt: 26.0 } }, look, kit.sans(12.0, ui.FACE_SEMIBOLD), t.text_primary, Msg.Toggle, if s.playing { ui.SELECTED } else { 0u8 })
-            probe.note(mut v, .Help, desk.say(if s.playing { "transport-pause-tooltip" } else { "transport-play-tooltip" }))
-            let slim = zonda_ui.pressable(t.bg_surface_raised, t.bg_surface_hover, t, ui.Insets.xy(9.0, 0.0))
-            zonda_ui.flat_button(mut v, "btn-transport-reset", desk.say("transport-reset"), ui.Box { w: .Hug, h: .Fixed { pt: 26.0 } }, slim, kit.sans(11.0, ui.FACE_MEDIUM), t.text_primary, Msg.Reset)
-            probe.note(mut v, .Help, desk.say("transport-reset-tooltip"))
-        }
-        v.row("video-transport-clock", ui.Box { w: .Hug, h: .Hug, gap: 5.0, align: .Center }) { mut v =>
+        v.row("video-transport-clock", ui.Box { w: .Fixed { pt: room.before }, h: .Hug, gap: 5.0, align: .Center }) { mut v =>
             probe.name(mut v, "video-transport-clock")
-            cell(mut v, "video-hud-timecode", format_timecode(s.shown_at(open)), .Fixed { pt: 88.0 }, 88.0, kit.numbers(12.0), t.text_primary)
-            let slash = v.style(ui.Style { font: kit.numbers(11.0), color: .Some(t.text_muted) })
-            v.text("of", "/", slash)
-            v.decorative()
-            cell(mut v, "video-transport-duration", format_timecode(open.duration), .Fixed { pt: 80.0 }, 80.0, kit.numbers(11.0), t.text_muted)
+            let font = if room.small { small } else { large }
+            zonda_ui.unbroken(mut v, "video-hud-timecode", now, font, v.style(ui.Style { font, color: .Some(t.text_primary) }))
+            probe.name(mut v, "video-hud-timecode")
+            probe.note(mut v, .Help, if room.whole { desk.say("r5-player-now") } else { desk.say_about("r5-player-now-of", "whole", whole) })
+            if room.whole {
+                zonda_ui.unbroken(mut v, "of", "/", small, v.style(ui.Style { font: small, color: .Some(t.text_muted) }))
+                v.decorative()
+                zonda_ui.unbroken(mut v, "video-transport-duration", whole, small, v.style(ui.Style { font: small, color: .Some(t.text_muted) }))
+                probe.name(mut v, "video-transport-duration")
+                probe.note(mut v, .Help, desk.say("r5-player-whole"))
+            }
+        }
+        v.row("video-transport-buttons", ui.Box { w: .Hug, h: .Hug, gap: 4.0, align: .Center }) { mut v =>
+            probe.name(mut v, "video-transport-buttons")
+            icon_button(mut v, named(desk, "btn-transport-reset", .Start, "r5-player-start"), t, Msg.Reset)
+            icon_button(mut v, named(desk, "btn-transport-step-back", .StepBack, "r5-player-back"), t, Msg.Step(-1))
+            icon_button(mut v, IconButton { size: 36.0, main: true, ..named(desk, "btn-transport-play-pause", if s.playing { .Pause } else { .Play }, if s.playing { "r5-player-pause" } else { "r5-player-play" }) }, t, Msg.Toggle)
+            icon_button(mut v, named(desk, "btn-transport-step-forward", .StepForward, "r5-player-forward"), t, Msg.Step(1))
+            icon_button(mut v, IconButton { is_on: .Some(s.loops), ..named(desk, "btn-transport-loop", .Loop, "r5-player-loop") }, t, Msg.ToggleLoop)
+        }
+        v.row("video-transport-sound", ui.Box { w: .Fixed { pt: room.after }, h: .Hug, gap: 4.0, align: .Center, justify: .End }) { mut v =>
+            probe.name(mut v, "video-transport-sound")
+            let words = if s.is_silent() { "r5-player-unmute" } else { "r5-player-mute" }
+            let help = desk.say("$words-tip")
+            if room.volume <= 0.0 { help = "$help. ${volume_words(s, desk, "r5-player-volume-wheel")}" }
+            icon_button(mut v, IconButton { key: "btn-transport-mute", icon: if s.is_silent() { .Muted } else { .Sound }, label: desk.say(words), help, size: MUTE_W }, t, Msg.ToggleMute)
+            v.on_key(.Down, ui.Mods {}, Msg.VolumeBy(-0.05))
+            v.on_key(.Up, ui.Mods {}, Msg.VolumeBy(0.05))
+            volume_with_wheel(mut v)
+            if room.volume > 0.0 { volume_slider(mut v, s, desk, room.volume) }
         }
     }
+}
+
+/// How loud it is, in the words of `key`.
+priv fn volume_words(s: State, desk: zonda_ui.Desk, key: str) -> str {
+    let args = zonda.i18n.Args.new()
+    args.number("percent", (s.level() * 100.0).round().to_i64())
+    desk.say_with(key, args)
+}
+
+/// The volume as it is heard.
+fn State.level(s: State) -> f32 { if s.muted { 0.0 } else { s.volume } }
+
+/// The wheel over the mute button or the volume: up is louder.
+priv fn volume_with_wheel(mut v: ui.View<Msg>) {
+    v.on_input { move ev =>
+        let .Wheel { dy, precise, .. } = ev.kind else { return .Pass }
+        if dy == 0.0 || !std.f32.is_finite(dy) { return .Take }
+        .Send(Msg.VolumeBy(std.f32.clamp(-dy * if precise { 0.002 } else { 0.05 }, -0.1, 0.1)))
+    }
+}
+
+priv fn named(desk: zonda_ui.Desk, key: str, icon: Icon, words: str) -> IconButton { IconButton { key: key.clone(), icon, label: desk.say(words), help: desk.say("$words-tip") } }
+
+/// Five buttons and the gaps between them.
+priv const BUTTONS_W: f32 = 164.0
+priv const MUTE_W: f32 = 28.0
+/// The least room beside the buttons.
+priv const SIDE_GAP: f32 = 8.0
+priv const VOLUME_W: f32 = 84.0
+/// Shorter, the volume could no longer be set to what one wants.
+priv const LEAST_VOLUME_W: f32 = 48.0
+
+/// Pull it, press anywhere on it, or use the arrow keys with the focus on it.
+priv fn volume_slider(mut v: ui.View<Msg>, s: State, desk: zonda_ui.Desk, w: f32) {
+    let t = desk.theme
+    let level = s.level()
+    let clear = ui.Color.clear()
+    let look = v.style(ui.Style {
+        bg: .Some(clear), hover_bg: .Some(clear), pressed_bg: .Some(clear), border_w: 2.0
+        border: .Some(clear), hover_border: .Some(clear), pressed_border: .Some(t.accent), radius: kit.RADIUS_SMALL
+    })
+    v.stack("video-volume", ui.Box { w: .Fixed { pt: w }, h: .Fixed { pt: 24.0 }, style: look }) { mut v =>
+        v.on_drag(|ev| { .Some(Msg.PullVolume { to: fraction_at(ev, KNOB_W), kind: ev.kind }) })
+        probe.name(mut v, "video-volume")
+        probe.note(mut v, .Role, "slider")
+        probe.note(mut v, .Label, desk.say("r5-player-volume"))
+        probe.note(mut v, .Help, volume_words(s, desk, "r5-player-volume-tip"))
+        v.on_key(.Left, ui.Mods {}, Msg.VolumeBy(-0.05))
+        v.on_key(.Down, ui.Mods {}, Msg.VolumeBy(-0.05))
+        v.on_key(.Right, ui.Mods {}, Msg.VolumeBy(0.05))
+        v.on_key(.Up, ui.Mods {}, Msg.VolumeBy(0.05))
+        v.on_key(.Home, ui.Mods {}, Msg.Volume(0.0))
+        v.on_key(.End, ui.Mods {}, Msg.Volume(1.0))
+        let knob = level * (w - KNOB_W)
+        let _ = v.paint_rect(ui.PaintRect { at: ui.Rect.new(KNOB_W * 0.5, 10.0, w - KNOB_W, 4.0), fill: t.border_strong, radius: 2.0 })
+        if level > 0.0 { let _ = v.paint_rect(ui.PaintRect { at: ui.Rect.new(KNOB_W * 0.5, 10.0, knob, 4.0), fill: t.text_secondary, radius: 2.0 }) }
+        let _ = v.paint_rect(ui.PaintRect { at: ui.Rect.new(knob, 12.0 - KNOB_W * 0.5, KNOB_W, KNOB_W), fill: t.text_primary, radius: KNOB_W * 0.5 })
+    }
+    // This also lets it take the keyboard's focus, which its arrow keys need.
+    volume_with_wheel(mut v)
+}
+
+priv const KNOB_W: f32 = 12.0
+
+/// How far along a slider the pointer is, whose knob is `knob` wide.
+priv fn fraction_at(ev: ui.DragEvent, knob: f32) -> f32 {
+    let room = ev.rect.w - knob
+    if !(room > 0.0) { return 0.0 }
+    std.f32.clamp((ev.x - ev.rect.x - knob * 0.5) / room, 0.0, 1.0)
 }

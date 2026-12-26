@@ -9,7 +9,7 @@ pub const BAR_H: f32 = 44.0
 /// The command bar with its menu open, from the window's top, and the room below it.
 pub const MENU_BOTTOM: f32 = 350.0
 /// The pane with the transport and the timeline, below what runs in time.
-pub const TRANSPORT_H: f32 = 248.0
+pub const TRANSPORT_H: f32 = 276.0
 /// While the menu is open, a canvas lower than this gets the room of the pane below it as well.
 priv const LEAST_STAGE_H: f32 = 200.0
 priv const BAR_MAX_W: f32 = 620.0
@@ -45,7 +45,9 @@ fn chat_popover(s: Shell) -> bool {
 
 fn view(s: Shell, mut v: ui.View<Msg>) {
     let widths = pane_widths(mut v, s.desk)
-    let place = top_place(mut v, s)
+    // The top bar and what hangs from it need not be drawn for a wheel that turns below them.
+    let bare = is_wheel_below(v, TOP_BAR_H) && s.desk.overlay is .None
+    let place = if bare { TopPlace { name_w: 0.0, bar_x: 0.0, bar_w: 0.0 } } else { top_place(mut v, s) }
     shortcuts(mut v)
     shortcut(mut v, 'b', false, .LeftPane { open: !widths.left_open, window_w: v.width() })
     let chat_popover = chat_popover(s)
@@ -61,19 +63,21 @@ fn view(s: Shell, mut v: ui.View<Msg>) {
         let back = v.style(ui.Style { bg: .Some(s.desk.theme.bg_canvas) })
         v.col("page", ui.Box { w: .Fill, h: .Fill, style: back }) { mut v =>
             probe.name(mut v, "zonda-shell-root")
-            top_bar(mut v, s, place)
+            if !bare { top_bar(mut v, s, place) }
             let room = v.style(ui.Style { pad: ui.Insets { left: widths.edge, right: widths.edge, bottom: widths.edge } })
             v.row("workspace-body", ui.Box { w: .Fill, h: .Fill, style: room }) { mut v =>
                 probe.name(mut v, "workspace-body")
                 if widths.left_open {
-                    left_pane(mut v, s, widths.left)
-                    splitter(mut v, s, .LeftCenter, widths.splitter)
+                    left_pane(mut v, s, widths.edge, widths.left)
+                    if !is_wheel_elsewhere(v, widths.edge + widths.left, widths.splitter) { splitter(mut v, s, .LeftCenter, widths.splitter) }
                 }
                 canvas_pane(mut v, s, widths.center)
+                if is_answered(v) { return }
                 splitter(mut v, s, .CenterRight, widths.splitter)
-                right_pane(mut v, s, widths.right)
+                right_pane(mut v, s, widths.edge, widths.right)
             }
         }
+        if is_answered(v) { return }
         if s.dev.enabled && s.dev.hud_visible {
             v.col("dev-hud-layer", ui.Box { w: .Fill, h: .Fill, align: .End, justify: .Start, style: v.style(ui.Style {
                 pad: ui.Insets { top: TOP_BAR_H + 44.0, right: 22.0, bottom: 0.0, left: 0.0 }
@@ -333,6 +337,25 @@ priv fn export_button(mut v: ui.View<Msg>, s: Shell) {
 
 // The panes.
 
+/// Before each turn of a wheel, and some other events, `ui` draws the window once only to ask one node about
+/// it. Whether this is such a draw and the node has answered: then nothing more need be drawn.
+priv fn is_answered(v: ui.View<Msg>) -> bool { v.is_probe && v.input_request is .None && v.request is .None && v.drag_request is .None }
+
+/// Whether this is one for a wheel, and that node is nowhere in the `w` points from `x` on, or has answered:
+/// then nothing there need be drawn.
+priv fn is_wheel_elsewhere(v: ui.View<Msg>, x: f32, w: f32) -> bool {
+    if is_answered(v) { return true }
+    let .Some(asked) = v.input_request else { return false }
+    if !v.is_probe || !(asked.event.kind is .Wheel { .. }) { return false }
+    let at = asked.event.rect
+    at.x >= x + w || at.x + at.w <= x
+}
+
+/// The same for everything above `y`.
+priv fn is_wheel_below(v: ui.View<Msg>, y: f32) -> bool {
+    v.is_probe && v.input_request is .Some(asked) && asked.event.kind is .Wheel { .. } && asked.event.rect.y >= y
+}
+
 /// A pane's column, floating on the stage. Its label says what it holds, for there is no title to see.
 @inline
 priv fn pane_column(mut v: ui.View<Msg>, slot: zonda.layout.PaneSlot, label: str, w: f32, look: ui.Style, body: |mut ui.View<Msg>| -> ()) {
@@ -360,16 +383,18 @@ fn cursor(s: Shell, w: ui.Scene<Msg>) -> ui.PointerCursor {
     let body = ui.key("window").child("page").child("workspace-body")
     let over = w.hovered()
     let on_splitter = over == body.child("splitter-left-center") || over == body.child("splitter-center-right")
-    if on_splitter || s.dragging is .Some(_) || zonda_ui.panels.compare.holds_divider(s.panels.compare, w) { return .ResizeEW }
+    if on_splitter || s.dragging is .Some(_) || zonda_ui.panels.compare.holds_divider(s.panels.compare, w) || s.panels.timeline.is_at_clip_end(s.desk, w) { return .ResizeEW }
     let is_selecting = s.desk.text.selection is .Some(sel) && sel.is_held
     if is_selecting || kit.is_over_text(w) { .Text } else { .Default }
 }
 
 priv fn missing_media(s: Shell) -> u64 { if s.desk.mirror is .Some(m) { m.missing_media } else { 0u64 } }
 
-priv fn left_pane(mut v: ui.View<Msg>, s: Shell, w: f32) {
+/// `edge`: how far from the window's side it is.
+priv fn left_pane(mut v: ui.View<Msg>, s: Shell, edge: f32, w: f32) {
     let t = s.desk.theme
     let tab = s.desk.layout.selection.left_tab
+    if is_wheel_elsewhere(v, edge, w) { return }
     pane_column(mut v, .Resources, s.desk.say(zonda.layout.PaneSlot.Resources.title_key()), w, kit.pane_style(t)) { mut v =>
         let items: Vec<kit.TabItem> = []
         let active: u64 = 0
@@ -442,10 +467,11 @@ priv fn right_tabs(s: Shell) -> Vec<zonda.layout.ChatPaneTab> {
     tabs
 }
 
-priv fn right_pane(mut v: ui.View<Msg>, s: Shell, w: f32) {
+priv fn right_pane(mut v: ui.View<Msg>, s: Shell, edge: f32, w: f32) {
     let t = s.desk.theme
     let open = s.desk.mirror is .Some(_)
     let tab = s.desk.layout.selection.active_chat_tab
+    if is_wheel_elsewhere(v, v.width() - edge - w, w) { return }
     pane_column(mut v, .Chat, s.desk.say(zonda.layout.PaneSlot.Chat.title_key()), w, kit.pane_style(t)) { mut v =>
         let tabs = right_tabs(s)
         let items: Vec<kit.TabItem> = []
@@ -591,6 +617,7 @@ priv fn canvas_pane(mut v: ui.View<Msg>, s: Shell, w: f32) {
         if place.top > TOP_BAR_H { v.spacer("below-menu", .Fill, .Fixed { pt: place.top - TOP_BAR_H }) }
         if shown is .None { nothing_to_draw(mut v, s); return }
         v.stack("stage", ui.Box { w: .Fill, h: .Fill }) { mut v =>
+            if is_wheel_below(v, place.top + place.h) { return }
             v.col("slot-canvas-viewport", ui.Box { w: .Fill, h: .Fill, min_h: 160.0 }) { mut v =>
                 probe.name(mut v, "slot-canvas-viewport")
                 v.col("fill", ui.Box { w: .Fill, h: .Fill }) { mut v => v.scope("canvas", from_canvas) { mut v => zonda_ui.panels.canvas.view(mut v, s.panels.canvas, s.panels.compare, s.panels.player, s.panels.mask, s.desk) } }
@@ -599,20 +626,22 @@ priv fn canvas_pane(mut v: ui.View<Msg>, s: Shell, w: f32) {
         }
         if !place.below { return }
         v.spacer("gap", .Fill, .Fixed { pt: zonda.layout.SPLITTER_WIDTH })
-        if timed { transport(mut v, s) } else { v.scope("strip", from_canvas) { mut v => zonda_ui.panels.canvas.view_strip(mut v, s.panels.canvas, s.desk) } }
+        if timed { transport(mut v, s, place.top + place.h + zonda.layout.SPLITTER_WIDTH) } else { v.scope("strip", from_canvas) { mut v => zonda_ui.panels.canvas.view_strip(mut v, s.panels.canvas, s.desk) } }
     }
 }
 
-/// What the player and the timeline share below the canvas.
-priv fn transport(mut v: ui.View<Msg>, s: Shell) {
+/// What the player and the timeline share below the canvas, from `top` on.
+priv fn transport(mut v: ui.View<Msg>, s: Shell, top: f32) {
     let t = s.desk.theme
     v.stack("slot-video-transport", ui.Box { w: .Fill, h: .Fixed { pt: TRANSPORT_H }, style: v.style(kit.pane_style(t)) }) { mut v =>
         probe.name(mut v, "slot-video-transport")
-        probe.note(mut v, .Label, s.desk.say("video-transport-heading"))
+        probe.note(mut v, .Label, s.desk.say("r5-pane"))
         v.col("in", ui.Box { w: .Fill, h: .Fill, gap: 6.0, style: v.style(ui.Style { pad: ui.Insets.xy(14.0, 8.0) }) }) { mut v =>
-            v.scope("player", from_player) { mut v => zonda_ui.panels.player.view(mut v, s.panels.player, s.desk) }
-            v.scope("timeline", from_timeline) { mut v => zonda_ui.panels.timeline.view(mut v, s.panels.timeline, s.desk) }
+            if !is_wheel_below(v, top + 8.0 + zonda_ui.panels.player.TRANSPORT_ROW_H) { v.scope("player", from_player) { mut v => zonda_ui.panels.player.view(mut v, s.panels.player, s.desk) } }
+            v.scope("timeline", from_timeline) { mut v => zonda_ui.panels.timeline.view(mut v, s.panels.timeline, s.desk, !chat_popover(s)) }
         }
+        if is_answered(v) { return }
+        v.scope("timeline-foot", from_timeline) { mut v => zonda_ui.panels.timeline.view_foot(mut v, s.panels.timeline, s.desk) }
     }
 }
 
