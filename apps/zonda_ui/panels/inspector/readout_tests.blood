@@ -1,0 +1,262 @@
+/// What the Inspector says and nobody can type in is selected with the pointer and copied with Ctrl+C.
+namespace zonda_ui.panels.inspector
+
+priv const SIZES: [(f32, f32); 2] = [(1440.0, 900.0), (860.0, 560.0)]
+priv const PANE: str = "slot-chat-content"
+
+/// The text in the Inspector that says `words`, whether or not it is cut.
+priv fn readout_of(mut s: probe.Stage<zonda_ui.Shell, zonda_ui.Msg>, words: str) -> probe.Element fails { probe.Refused } {
+    let tree = s.tree()
+    let within = "${s.get(PANE)?.path}/"
+    for e in tree.elements { if e.path.starts_with(within) && e.text is .Some(shown) && (shown == words || e.label == .Some(words.clone())) { return e.clone() } }
+    fail probe.Refused { why: "nothing in the Inspector says \"$words\"" }
+}
+
+/// Turns the wheel over the pane, whatever is under the pointer there, until all of the text shows.
+priv fn bring(mut s: probe.Stage<zonda_ui.Shell, zonda_ui.Msg>, words: str) -> probe.Element fails { probe.Refused } {
+    let pane = s.get(PANE)?.rect
+    for _i in 0..12 {
+        let at = readout_of(mut s, words)?
+        let (above, below) = (pane[1] - at.rect[1], at.rect[1] + at.rect[3] - pane[1] - pane[3])
+        if above <= 0.0 && below <= 0.0 { return at }
+        let dy = if above > 0.0 { above + 20.0 } else { -below - 20.0 }
+        s.play("[{\"type\": \"wheel\", \"x\": ${pane[0] + pane[2] * 0.5}, \"y\": ${pane[1] + pane[3] * 0.5}, \"dy\": $dy}]")?
+    }
+    fail probe.Refused { why: "\"$words\" can't be scrolled into the pane" }
+}
+
+priv fn clicks(mut s: probe.Stage<zonda_ui.Shell, zonda_ui.Msg>, x: f64, y: f64, times: u64) fails { probe.Refused } {
+    let steps: Vec<str> = []
+    for i in 0u64..times { steps.push("{\"t\": ${i.to_f64() * 0.1}, \"type\": \"tap\", \"x\": $x, \"y\": $y, \"hold\": 0.02}") }
+    s.play("[${std.text.join(steps, ", ")}]")?
+}
+
+/// What Ctrl+C puts on the clipboard.
+priv fn copied(mut s: probe.Stage<zonda_ui.Shell, zonda_ui.Msg>) -> str fails { probe.Refused } {
+    s.app.errands.clear()
+    s.play("[{\"type\": \"key\", \"name\": \"c\", \"ctrl\": true}]")?
+    for errand in s.app.errands { if errand.ask is .WriteClipboard { tag, text } && tag == zonda_ui.TAG_COPY_TEXT { return text.clone() } }
+    ""
+}
+
+/// Three clicks copy all of each text, and none of them sticks out of the pane or moves when it is selected.
+priv fn copies_each(mut s: probe.Stage<zonda_ui.Shell, zonda_ui.Msg>, texts: [str]) fails { probe.Refused } {
+    assert s.tree().warnings == []
+    let pane = s.get(PANE)?.rect
+    for words in texts {
+        let at = bring(mut s, words)?
+        assert at.rect[0] >= pane[0] && at.rect[0] + at.rect[2] <= pane[0] + pane[2]
+        clicks(mut s, at.rect[0] + 2.0, at.rect[1] + at.rect[3] * 0.5, 3u64)?
+        assert readout_of(mut s, words)?.rect == at.rect
+        let got = copied(mut s)?
+        if got != words { assert "$got instead of $words" == "" }
+    }
+    // Selecting is no edit.
+    assert s.app.errands.len() == 1
+}
+
+priv fn pick(mut s: probe.Stage<zonda_ui.Shell, zonda_ui.Msg>, layer: str) {
+    s.app.desk.layout.selection.selected_layer_id = .Some(layer.clone())
+    s.app.panels.inspector.more = true
+    s.scene.invalidate()
+    s.pass(0.1)
+}
+
+test "the sizes, the path, the color and the names of an output are copied, in a large and in a small window" {
+    for (w, h) in SIZES {
+        let s = make_stage("en", false, false, w, h)?
+        copies_each(mut s, ["Hero Poster", "Cover Slide (1/2)", "1080 × 1350 px", "#000000", "Inspector Studio", "InspectorStudio/zonda.json", "2 outputs"])?
+        s.app.desk.layout.selection.selected_deliverable_id = .Some("b-reel")
+        s.scene.invalidate()
+        s.pass(0.1)
+        copies_each(mut s, ["Summer Reel", "1080 × 1920 px", format_timecode(zonda.time.Ticks { value: 705600000 })])?
+    }
+}
+
+test "what is known of a layer is copied, also of a locked one, and the layer stays picked" {
+    for (w, h) in SIZES {
+        let s = make_stage("en", false, false, w, h)?
+        pick(mut s, "layer-img")
+        copies_each(mut s, ["Hero Photo", "img-hero", "1920 × 1080 px", "100%"])?
+        pick(mut s, "layer-text")
+        copies_each(mut s, ["Hero Title", "48 pt", "80%", "540 px", "400 px", "en"])?
+        pick(mut s, "layer-locked-text")
+        copies_each(mut s, ["Locked Caption", "15°", "es"])?
+        // The message that a text doesn't fit.
+        pick(mut s, "layer-overflow")
+        copies_each(mut s, ["Text does not fit"])?
+        let detail = s.get("inspector-text-overflow-detail")?
+        copies_each(mut s, [detail.label ?? detail.text ?? ""])?
+        // Escape lets go of the words first, and only then of the layer.
+        assert s.app.desk.text.selection is .Some(_)
+        s.play("[{\"type\": \"key\", \"name\": \"Escape\"}]")?
+        assert s.app.desk.text.selection is .None && s.app.desk.layout.selection.selected_layer_id == .Some("layer-overflow")
+        assert copied(mut s)? == ""
+    }
+}
+
+test "what a shape is, whom its color follows and when a clip runs are copied" {
+    for (w, h) in SIZES {
+        let s = make_shape_stage("en", .ChatFirst, w, h)?
+        pick(mut s, "layer-bound")
+        let follows = variable_name("brand.primary", s.app.desk)
+        assert readout_of(mut s, follows)?.path.starts_with(s.get("inspector-shape-fill-var-row")?.path)
+        copies_each(mut s, [follows.clone(), "Rectangle · 40 × 20 px", "0.5 px"])?
+
+        s.app.desk.layout.selection.selected_layer_id = .None
+        s.app.desk.layout.selection.selected_deliverable_id = .Some("b-reel")
+        s.scene.invalidate()
+        s.pass(0.1)
+        pick_clip(mut s, "track-vid", "clip-intro", false)
+        copies_each(mut s, ["Opening Hook", "Video · Main Video", "00:00:00.500", "00:00:03.000", "00:00:01.000", "1.50×"])?
+    }
+}
+
+test "a drag copies a part of a value, two clicks a word, and a press elsewhere ends the selection" {
+    let s = make_stage("en", false)?
+    let at = bring(mut s, "InspectorStudio/zonda.json")?.rect
+    let y = at[1] + at[3] * 0.5
+    // Headless letters are 0.6 of the text's size wide.
+    let letter = kit.TYPE_SMALL_PT.to_f64() * 0.6
+    s.play("[{\"type\": \"drag\", \"x\": ${at[0] + 0.5}, \"y\": $y, \"dx\": ${9.0 * letter}, \"dy\": 0, \"dur\": 0.1}]")?
+    assert copied(mut s)? == "Inspector"
+    assert zonda_ui.cursor(s.app, s.scene) is .Text
+    clicks(mut s, at[0] + 18.0 * letter, y, 2u64)?
+    assert copied(mut s)? == "zonda"
+    s.play("[{\"key\": \"chat-tab-inspector\"}]")?
+    assert s.app.desk.text.selection is .None && copied(mut s)? == ""
+}
+
+test "Tab goes from one control of the Inspector to the next, past its readouts" {
+    let s = make_stage("en", false, true)?
+    pick(mut s, "layer-text")
+    let seen: Vec<str> = []
+    for _i in 0..150 {
+        s.play("[{\"type\": \"key\", \"name\": \"Tab\"}]")?
+        for e in s.tree().elements {
+            if !e.focused { continue }
+            assert e.role != "text"
+            if e.name is .Some(name) && !seen.contains(name) { seen.push(name.clone()) }
+        }
+        if seen.contains("inspector-rotation-inc") { break }
+    }
+    for name in ["inspector-layer-vis-btn", "inspector-font-size-dec", "inspector-font-size-inc", "inspector-more", "inspector-transform-reset-btn", "inspector-rotation-inc"] { assert seen.contains(name) }
+}
+
+/// Selects all of the text that says `words`.
+priv fn choose(mut s: probe.Stage<zonda_ui.Shell, zonda_ui.Msg>, words: str) fails { probe.Refused } {
+    let at = bring(mut s, words)?.rect
+    clicks(mut s, at[0] + 2.0, at[1] + at[3] * 0.5, 3u64)?
+    assert copied(mut s)? == words
+}
+
+/// How many texts show that something in them is selected.
+priv fn highlights(s: probe.Stage<zonda_ui.Shell, zonda_ui.Msg>) -> u64 {
+    let soft = s.app.desk.theme.accent_soft
+    let n: u64 = 0
+    for p in s.scene.slab.v.decl.paints { if p.mark.fill == soft { n += 1 } }
+    n
+}
+
+test "a clip that is deleted takes the selection of its name with it, and Escape lets go of the next clip at once" {
+    let s = make_shape_stage("en")?
+    s.app.desk.layout.selection.selected_deliverable_id = .Some("b-reel")
+    s.scene.invalidate()
+    s.pass(0.1)
+    pick_clip(mut s, "track-vid", "clip-intro", false)
+    let plain = highlights(s)
+    choose(mut s, "Opening Hook")?
+    assert highlights(s) == plain + 1
+    s.app.errands.clear()
+    s.play("[{\"type\": \"key\", \"name\": \"Delete\"}]")?
+    assert s.app.errands.any(|one| one.ask is .Edit { .. })
+    // The daemon answers with the project without the clip.
+    let project = zonda.doc.Project.from_json_str(SHAPE_AND_CLIP_PROJECT_JSON)?
+    let comp = project.compositions.get("comp-reel")?
+    if comp.body is .Timed { timeline } {
+        let now = comp.clone()
+        let left = timeline.clone()
+        for i in 0..left.tracks.len() { left.tracks[i].clips.retain(|c| c.id != "clip-intro") }
+        now.body = .Timed { timeline: left }
+        project.compositions.insert("comp-reel", now)
+    }
+    let json = project.to_json_pretty()?
+    let mirror = zonda_ui.Mirror { project_dir: SHAPE_PROJECT_DIR, revision: 2, can_undo: true, project: move project, project_json: move json }
+    s.app.take_in(.Synced { ours: true, history: false, picture: zonda_ui.Picture { recent: [], mirror: .Some(move mirror), ws_live: true, commands_json: "", enabled_commands: [] } })
+    s.scene.invalidate()
+    s.pass(0.1)
+    assert s.tree().find("inspector-clip-name") is .None && s.app.desk.text.selection is .None
+    // Nothing of it shows on another clip, and one Escape is enough.
+    s.app.do_ask(.Layers, .ShowTab(.Inspector))
+    pick_clip(mut s, "track-ov", "clip-badge", false)
+    assert s.get("inspector-clip-name")?.text == .Some("Logo Bug") && highlights(s) == plain
+    assert copied(mut s)? == ""
+    s.play("[{\"type\": \"key\", \"name\": \"Escape\"}]")?
+    assert s.app.desk.selected_timeline_clip is .None
+}
+
+test "what is selected is forgotten with the layer, the output, the page, the tab, the project and the language" {
+    let ways: Vec<(str, zonda_ui.Ask)> = [
+        ("layer", .SelectLayer(.Some("layer-text"))), ("no layer", .LetGo), ("output", .SelectDeliverable(.Some("b-reel")))
+        ("page", .SelectComposition { id: .Some("comp-still"), page_id: .Some("page-2") }), ("tab", .ShowTab(.Chat)), ("language", .SetLocale("es"))
+    ]
+    for (_name, ask) in ways {
+        let s = make_stage("en", false, true)?
+        pick(mut s, "layer-img")
+        choose(mut s, "Hero Photo")?
+        s.app.do_ask(.Layers, ask.clone())
+        assert s.app.desk.text.selection is .None
+    }
+    // The same place of another layer is another text, so nothing shows there even if nobody forgot it.
+    let s = make_stage("en", false, true)?
+    pick(mut s, "layer-img")
+    let before = highlights(s)
+    choose(mut s, "Hero Photo")?
+    pick(mut s, "layer-locked-img")
+    assert highlights(s) == before
+
+    // Somebody else's change, and another project.
+    let s = make_stage("en", false, true)?
+    choose(mut s, "Hero Poster")?
+    let project = zonda.doc.Project.from_json_str(RICH_PROJECT_JSON)?
+    s.app.take_in(.Opened(zonda_ui.Picture { recent: [], mirror: .Some(zonda_ui.Mirror { project_dir: "/projects/Other", revision: 1, can_undo: false, project: move project, project_json: RICH_PROJECT_JSON }), ws_live: true, commands_json: "", enabled_commands: [] }))
+    assert s.app.desk.text.selection is .None
+}
+
+test "a locked value can be read while it is selected, in both looks" {
+    for look in [kit.Look.Dark, kit.Look.Light] {
+        let s = make_stage("en", false, true)?
+        s.app.desk.theme = kit.theme_of(look)
+        pick(mut s, "layer-locked-text")
+        choose(mut s, "15°")?
+        let tree = s.tree()
+        let d = s.scene.slab.v.decl
+        let read: u64 = 0
+        for i in 0..d.len() {
+            if tree.elements[i].text != .Some("15°") { continue }
+            let .Some(ink) = d.style_of(i).color else { continue }
+            assert kit.contrast(ink, s.app.desk.theme.accent_soft) >= 4.5
+            read += 1
+        }
+        assert read == 1
+    }
+}
+
+test "the words of a locked layer are selected and copied, and can't be changed" {
+    for (w, h) in SIZES {
+        let s = make_stage("en", false, false, w, h)?
+        // Picked by a person, so that the box for its words is filled too.
+        s.app.do_ask(.Layers, .SelectLayer(.Some("layer-locked-text")))
+        s.app.settle()
+        s.scene.invalidate()
+        s.pass(0.1)
+        let at = s.get("edit-words-field")?.rect
+        clicks(mut s, at[0] + 4.0, at[1] + 6.0, 2u64)?
+        assert copied(mut s)? == "Locked"
+        clicks(mut s, at[0] + 4.0, at[1] + 6.0, 3u64)?
+        assert copied(mut s)? == "Locked text"
+        s.app.errands.clear()
+        s.play("[{\"type\": \"type\", \"text\": \"new\", \"every\": 0.02}]")?
+        assert s.app.errands.is_empty() && s.get("edit-words-field")?.label == .Some("Locked text")
+    }
+}

@@ -18,8 +18,8 @@ priv fn seen(dir: str, json: str, revision: u64) -> zonda_ui.Picture fails { zon
     zonda_ui.Picture { recent: [], mirror: .Some(move mirror), ws_live: true, commands_json: "", enabled_commands: [] }
 }
 
-priv fn stage(launch: zonda_ui.LaunchConfig) -> probe.Stage<zonda_ui.Shell, zonda_ui.Msg> fails { zonda.i18n.Error, zonda.doc.DocError } {
-    let s = probe.Stage.open(zonda_ui.Shell.new(launch, true)?, zonda_ui.WINDOW_W, zonda_ui.WINDOW_H)
+priv fn stage(launch: zonda_ui.LaunchConfig, w: f32 = zonda_ui.WINDOW_W, h: f32 = zonda_ui.WINDOW_H) -> probe.Stage<zonda_ui.Shell, zonda_ui.Msg> fails { zonda.i18n.Error, zonda.doc.DocError } {
+    let s = probe.Stage.open(zonda_ui.Shell.new(launch, true)?, w, h)
     s.app.take_in(.Connected { pid: 1u32, port: 2u16, picture: seen("/projects/Reels", REELS, 1)? })
     s.app.errands.clear()
     s.scene.invalidate()
@@ -582,4 +582,94 @@ test "the reader of photos is known before the first film opens" {
     assert !s.has_photo_reader && s.film is .None
     s.trade_photos(jobs, photos)
     assert s.has_photo_reader && s.film is .None
+}
+
+test "Developer Mode's line below the film is copied, and copying it changes nothing" {
+    for (w, h) in [(1440.0f32, 900.0f32), (860.0f32, 560.0f32)] {
+        let s = stage(zonda_ui.LaunchConfig { layout: .Some(.EditorFirst) }, w, h)?
+        s.app.desk.dev_mode = true
+        redraw(mut s)
+        assert s.tree().warnings == []
+        for key in ["video-hud-status", "video-hud-frame-badge", "video-hud-telemetry"] {
+            let e = s.get(key)?
+            let tap = "\"type\": \"tap\", \"x\": ${e.rect[0] + 2.0}, \"y\": ${e.rect[1] + e.rect[3] * 0.5}, \"hold\": 0.02"
+            s.play("[{$tap}, {\"t\": 0.1, $tap}, {\"t\": 0.2, $tap}]")?
+            s.app.errands.clear()
+            s.play("[{\"type\": \"key\", \"name\": \"c\", \"ctrl\": true}]")?
+            assert s.app.errands.len() == 1 && s.app.errands[0].ask is .WriteClipboard { text, .. } && text == (e.label ?? e.text ?? "")
+            assert s.get(key)?.rect == e.rect
+        }
+        assert !s.app.panels.player.is_playing()
+    }
+    assert !zonda_ui.message_ends_preview(.Player(.Text(.Copy("60 fps"))))
+}
+
+test "Space while the player's status is selected: all of it is the new one, and a part is let go" {
+    for (times, then) in [(3u64, "PLAYING"), (2u64, "")] {
+        let s = stage(zonda_ui.LaunchConfig { layout: .Some(.EditorFirst) }, 1440.0, 900.0)?
+        s.app.desk.dev_mode = true
+        redraw(mut s)
+        let e = s.get("video-hud-status")?
+        assert e.text == .Some("PAUSED")
+        let steps: Vec<str> = []
+        for i in 0u64..times { steps.push("{\"t\": ${i.to_f64() * 0.1}, \"type\": \"tap\", \"x\": ${e.rect[0] + 2.0}, \"y\": ${e.rect[1] + e.rect[3] * 0.5}, \"hold\": 0.02}") }
+        s.play("[${std.text.join(steps, ", ")}]")?
+        s.play(SPACE)?
+        assert s.app.panels.player.playing && words(mut s, "video-hud-status")? == "PLAYING"
+        s.app.errands.clear()
+        s.play("[{\"type\": \"key\", \"name\": \"c\", \"ctrl\": true}]")?
+        let got = ""
+        for one in s.app.errands { if one.ask is .WriteClipboard { text, .. } { got = text.clone() } }
+        assert got == then
+    }
+}
+
+/// What the frame that was built last says at that node, with what `follow` wrote into it since.
+priv fn painted(s: probe.Stage<zonda_ui.Shell, zonda_ui.Msg>, key: str) -> str {
+    let d = s.scene.slab.v.decl
+    let .Some(node) = find(d, key) else { return "" }
+    let from = d.text_at[node].to_u64()
+    std.text.from_utf8_lossy(d.bytes.view_of()[from..from + d.text_len[node].to_u64()])
+}
+
+priv fn copied(mut s: probe.Stage<zonda_ui.Shell, zonda_ui.Msg>) -> str fails { probe.Refused } {
+    s.app.errands.clear()
+    s.play("[{\"type\": \"key\", \"name\": \"c\", \"ctrl\": true}]")?
+    for one in s.app.errands { if one.ask is .WriteClipboard { text, .. } { return text.clone() } }
+    ""
+}
+
+test "while the film plays, a part of the frame's name that is selected stands still, and all of it goes on" {
+    provide { ui.WindowHost, std.sys.SystemStdio } {
+        let s = stage(zonda_ui.LaunchConfig { layout: .Some(.EditorFirst) }, 1440.0, 900.0)?
+        let sh = ui.Window.open(1440.0, 900.0, "player", .Dark, .Headless { scale: .Scale1x })
+        s.app.desk.dev_mode = true
+        s.app.panels.player.playing = true
+        let badge = "video-hud-frame-badge"
+        // The film is at 60 frames in a second.
+        s.app.panels.player.at = ms(250)
+        redraw(mut s)
+        let _ = follow(mut s.app.panels.player, s.app.desk, mut s.scene, mut sh, true)
+        assert painted(s, badge) == "YUV420P · Frame 0015"
+        // Two clicks on the number, the last of the 20 letters.
+        let e = s.get(badge)?
+        let (x, y) = (e.rect[0] + 18.5 * 0.6 * kit.TYPE_TINY_PT.to_f64(), e.rect[1] + e.rect[3] * 0.5)
+        let tap = "\"type\": \"tap\", \"x\": $x, \"y\": $y, \"hold\": 0.02"
+        s.play("[{$tap}, {\"t\": 0.1, $tap}]")?
+        assert copied(mut s)? == "0015"
+        for at in [500i64, 700] {
+            s.app.panels.player.at = ms(at)
+            assert follow(mut s.app.panels.player, s.app.desk, mut s.scene, mut sh, false)
+            // The rest of the window goes on.
+            assert painted(s, badge) == "YUV420P · Frame 0015" && painted(s, "video-hud-timecode") == format_clock(ms(at), ms(4000))
+            assert copied(mut s)? == "0015"
+        }
+        // All of it is what it says now.
+        s.play("[{\"t\": 1.0, $tap}, {\"t\": 1.1, $tap}, {\"t\": 1.2, $tap}]")?
+        assert copied(mut s)? == "YUV420P · Frame 0042"
+        s.app.panels.player.at = ms(1000)
+        assert follow(mut s.app.panels.player, s.app.desk, mut s.scene, mut sh, false)
+        assert painted(s, badge) == "YUV420P · Frame 0060" && copied(mut s)? == "YUV420P · Frame 0060"
+        sh.close()
+    }
 }

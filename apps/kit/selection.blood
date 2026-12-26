@@ -30,6 +30,15 @@ pub struct TextSelection {
     pub is_held: bool
     /// The button was pressed once and the pointer hasn't left that place, so nothing is selected yet.
     pub is_click: bool = false
+    /// What the text said, if it is a `selectable_line`: those can change at any time.
+    pub line: Option<str> = .None
+}
+
+/// The selection in a `selectable_line` that says `now`: when all of it is selected, that is all it says now.
+priv fn TextSelection.in_line(s: TextSelection, now: str) -> TextSelection {
+    if !(s.unit is .Line) || s.line is .None { return s.clone() }
+    let all = TextSpan { from: 0u64, to: now.len() }
+    TextSelection { anchor: all, reach: all, line: .Some(now.clone()), ..s.clone() }
 }
 
 pub fn TextSelection.span(s: TextSelection) -> TextSpan {
@@ -85,6 +94,8 @@ pub struct TextSpot {
     /// The height of the list around it, if the app scrolls that itself with an `on_input`. The
     /// wheel only reaches the innermost one of those, so the text has to pass it on.
     pub list_h: Option<f32> = .None
+    /// It is a `selectable_line`.
+    is_line: bool = false
 }
 
 /// The role of a text that can be selected, in the tree of `probe`.
@@ -146,7 +157,8 @@ priv fn TextPage.unit_at(p: TextPage, x: f32, y: f32, unit: SelectUnit) -> TextS
             else { start + one.layout.nearest(row, x - one.x).at }
         return TextSpan { from: at, to: at }
     }
-    let at = one.layout.letter_at(row, x - one.x)
+    // Where the line is cut its last letter counts, not one that is hidden there.
+    let at = one.layout.letter_at(row, if x - one.x >= one.width { one.layout.row_width(row) } else { x - one.x })
     if one.styled.text.is_empty() { return TextSpan { from: start, to: start } }
     let own = if unit is .Word { one.whole_rows(one.word_around(at)) } else { line_around(one.styled.text, at) }
     TextSpan { from: start + own.from, to: start + own.to }
@@ -190,14 +202,15 @@ pub fn mark_text<Msg>(mut v: ui.View<Msg>) { probe.note(mut v, .Role, TEXT_ROLE)
 /// Answers what the pointer and the keyboard do to a page of text: call this from `View.on_input`
 /// of the node that the text is in. `x` and `y` are the event's place on the page.
 pub fn on_text_input<Msg>(ev: ui.InputEvent, x: f32, y: f32, page: TextPage, spot: TextSpot, tools: TextTools, on_text: fn(move TextAct) -> Msg) -> ui.Reply<Msg> {
-    let own: Option<TextSelection> = match tools.selection { .Some(s) if s.owner == spot.owner => .Some(s.clone()), _ => .None }
+    let own: Option<TextSelection> = match tools.selection { .Some(s) if s.owner == spot.owner => .Some(s.in_line(page.text)), _ => .None }
+    let line: Option<str> = if spot.is_line { .Some(page.text.clone()) } else { .None }
     match ev.kind {
         .Down { button, clicks } => {
             if button != .Left { return .Pass }
             let unit: SelectUnit = match clicks { 0u32 | 1u32 => .Letter, 2u32 => .Word, _ => .Line }
             let here = page.unit_at(x, y, unit)
             let (anchor, is_click) = match own { .Some(s) if ev.mods.shift => (s.anchor, false), _ => (here, unit is .Letter) }
-            .Send(on_text(.Select(TextSelection { owner: spot.owner.clone(), anchor, reach: here, unit, press: (x, y), is_held: true, is_click })))
+            .Send(on_text(.Select(TextSelection { owner: spot.owner.clone(), anchor, reach: here, unit, press: (x, y), is_held: true, is_click, line })))
         }
         .Move => {
             let .Some(s) = own else { return .Pass }
@@ -274,6 +287,65 @@ pub fn selectable_text<Msg>(mut v: ui.View<Msg>, key: str, text: str, font: ui.F
     page.height += page.put(plain_text(text, font.size_pt, font.face, color), 0.0, spot.width, tools.fonts) { part, font => v.measure_text(part, font) }
     page.include("")
     show_selectable_page(mut v, key, page, spot, tools, t, on_text)
+}
+
+/// A text on one line, as a row shows it.
+pub struct TextLine {
+    /// Without line breaks: see `one_line`.
+    pub text: str
+    /// What there is room for: `text`, or its start with "…".
+    pub shown: str
+    pub font: ui.Font
+    pub color: ui.Color
+    /// How wide it is in its row.
+    pub width: ui.Sizing
+    /// Names the words for tools.
+    pub name: Option<str> = .None
+}
+
+/// `text` with a space for each line break, for a place that has one line.
+pub fn one_line(text: str) -> str {
+    if !text.contains("\n") && !text.contains("\r") { return text.clone() }
+    text.replace("\r\n", " ").replace("\n", " ").replace("\r", " ")
+}
+
+/// What a line that says `now` has to show. While a part of it is being selected, or is, it stands still, or
+/// other letters would move into the selection. All of it can be selected while it changes.
+pub fn TextTools.line_text(t: TextTools, owner: str, now: str) -> str {
+    if t.selection is .Some(s) && s.owner == owner && !(s.unit is .Line) && (s.is_held || !s.is_empty()) && s.line is .Some(then) { return then.clone() }
+    now.clone()
+}
+
+/// One line that can be selected, as high as `View.text_box` makes it. What is cut off is copied too when
+/// the selection reaches the "…". `line.text` comes from `TextTools.line_text`.
+pub fn selectable_line<Msg>(mut v: ui.View<Msg>, key: str, line: TextLine, owner: str, tools: TextTools, t: Theme, on_text: fn(move TextAct) -> Msg) {
+    let place = "$key-line"
+    if is_passed_over(mut v, place) { return }
+    let part: Option<TextSpan> = if tools.selection is .Some(s) && s.owner == owner && !s.in_line(line.text).is_empty() { .Some(s.in_line(line.text).span()) } else { .None }
+    let line_h = text_line_h(line.font.size_pt)
+    let shown_w = std.f32.ceil(v.measure_text(line.shown, line.font))
+    let is_cut = line.shown != line.text && line.shown.ends_with("…")
+    // The letters that are there. The "…" stands for all the others.
+    let there_w = if is_cut { v.measure_text(line.shown[..line.shown.len() - "…".len()], line.font) } else { shown_w }
+    let page = if part is .Some(_) || is_asked(v, place) { line_page(mut v, line.text, line.font, ui.Rect.new(0.0, 0.0, there_w, line_h), tools) } else { TextPage.new() }
+    if !v.is_probe {
+        v.row(place, ui.Box { w: line.width, h: .Hug }) { mut v =>
+            if part is .Some(part) && page.texts[0].layout.selected(0, part.from, part.to) is .Some((from, wide)) {
+                let left = std.num.min<f32>(from, there_w)
+                let right = std.num.min<f32>(from + wide, shown_w)
+                // The words' own height isn't known here, so the highlight is centred on them.
+                let _ = v.paint_rect(ui.PaintRect { at: ui.Rect.new(left, 0.0, right - left, line_h), fill: t.accent_soft, pin_y: .Center })
+            }
+            // What can't be used now is too faint to be read on the highlight.
+            let ink = if part is .Some(_) && line.color == t.text_disabled { t.text_muted } else { line.color }
+            v.text_box(key, line.shown, line.width, .Hug, v.style(ui.Style { font: line.font, color: .Some(ink) }))
+            if line.name is .Some(name) { probe.name(mut v, name) }
+            if line.shown != line.text { probe.note(mut v, .Label, line.text) }
+            mark_text(mut v)
+        }
+    }
+    let spot = TextSpot { owner: owner.clone(), width: shown_w, is_line: true }
+    v.on_input { move ev => on_text_input(ev, ev.x, ev.y, page, spot, tools, on_text) }
 }
 
 /// `markdown_in` whose text can be selected across its paragraphs.

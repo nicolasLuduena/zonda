@@ -145,6 +145,8 @@ impl ui.App<Msg> for Shell {
                 let only_ends = s.is_press_on_preview(m)
                 if only_ends || message_ends_preview(m) { s.end_preview(); s.drop_kept() }
                 if !only_ends { s.panels.on(m, s.desk, mut s.out, mut cmds) }
+                // A part of a value that was selected would keep saying what was.
+                if m is .Player(p) && !(p is .Text(_)) { s.forget_film_part() }
                 if is_player { s.record_player_state() }
                 else if is_timeline { s.record_player_spans() }
             }
@@ -169,6 +171,7 @@ impl ui.App<Msg> for Shell {
             zonda_ui.panels.palette.on_close(mut s.panels.palette, mut s.out, mut cmds)
             s.settle()
         }
+        s.mind_selection()
     }
 }
 
@@ -202,6 +205,7 @@ priv fn Shell.show_tab(mut s: Shell, tab: zonda.layout.ChatPaneTab) {
     let was = s.desk.layout.selection.active_chat_tab
     if was == tab { return }
     s.desk.layout.selection.active_chat_tab = tab
+    s.desk.text.selection = .None
     s.forget_typing(RIGHT_FIELDS)
     // Its buttons go with it, and what they show on the canvas.
     if was == .Transcript { s.tell(.Some(.Transcript), .SelectionChanged) }
@@ -316,7 +320,7 @@ priv fn Shell.leave_transcript(mut s: Shell) {
 /// With a tag that nobody can read the language stays as it is.
 fn Shell.set_locale(mut s: Shell, tag: str) {
     let set = try s.desk.i18n.set_locale(tag)
-    if set is .Ok(_) { s.tell(.None, .LocaleChanged) }
+    if set is .Ok(_) { s.desk.text.selection = .None; s.tell(.None, .LocaleChanged) }
 }
 
 priv fn Shell.set_overlay(mut s: Shell, now: Option<Overlay>) {
@@ -680,6 +684,35 @@ fn Shell.do_ask(mut s: Shell, from: PanelId, move ask: Ask) {
             s.push_errand(from, move ask)
         }
     }
+    s.mind_selection()
+}
+
+/// How the names of the texts that only Developer Mode shows begin: its overlay's, and those below the film.
+priv const HUD_TEXTS: str = "dev-hud-"
+priv const FILM_TEXTS: str = "video-hud-"
+
+/// Forgets what is selected in the texts whose names begin like this.
+priv fn Shell.forget_text(mut s: Shell, owners: str) {
+    if s.desk.text.selection is .Some(sel) && sel.owner.starts_with(owners) { s.desk.text.selection = .None }
+}
+
+/// The film was told something: a part of a value that is selected below it would go on saying what was. All of
+/// one is always what it says now.
+priv fn Shell.forget_film_part(mut s: Shell) {
+    if s.desk.text.selection is .Some(sel) && !(sel.unit is .Line) { s.forget_text(FILM_TEXTS) }
+}
+
+/// Forgets a selection whose text isn't there any more. That text can't say so itself: `ui` tells only a node
+/// that is still there that it lost the keyboard.
+priv fn Shell.mind_selection(mut s: Shell) {
+    let .Some(sel) = s.desk.text.selection else { return }
+    let owner = sel.owner
+    let is_there = if owner.starts_with(zonda_ui.panels.inspector.TEXT_OWNER) {
+        s.desk.mirror is .Some(_) && s.desk.layout.selection.active_chat_tab == .Inspector && owner.starts_with(zonda_ui.panels.inspector.text_owner(s.desk))
+    } else if owner.starts_with(HUD_TEXTS) { s.dev.enabled && !s.dev.pending_disable && s.dev.hud_visible && !s.dev.hud_collapsed }
+    else if owner.starts_with(FILM_TEXTS) { s.desk.dev_mode && !s.dev.pending_disable && s.desk.shows_film() }
+    else { true }
+    if !is_there { s.desk.text.selection = .None }
 }
 
 /// Tells the panels, and does what they ask in return.
@@ -795,9 +828,12 @@ priv fn Shell.pump_end(mut s: Shell, mut sh: ui.Window, changed: bool) -> bool n
 /// Says what changed. Not part of `pump`, for a test without media needs none of this.
 pub fn Shell.tend_player(mut s: Shell, mut sh: ui.Window, size: ui.Size, now_ns: u64) -> zonda_ui.panels.player.Tended
     needs { player.Media, ui.WindowHost, ui.LinuxGpu, render.Wgpu, render.Memory, render.WgpuCallbacks, text.TextFfi, std.Unsafe, std.sys.Fs, std.sys.Stdio } {
+    let was_playing = s.panels.player.playing
     let ended = s.panels.canvas.tend_film(s.desk, s.panels.player.playing)
     let tended = zonda_ui.panels.player.tend(mut s.panels.player, s.desk, s.panels.canvas, s.panels.compare, mut sh, size, now_ns)
     if ended { tended.redraw = true }
+    // The film came to its end by itself.
+    if was_playing != s.panels.player.playing { s.forget_film_part(); tended.redraw = true }
     s.desk.playhead = s.panels.player.position()
     if s.panels.timeline.follow_playhead(s.desk) { tended.redraw = true }
     if s.panels.timeline.fit_window(size.w, sh.pixel_size().w.to_f32() / std.num.max(size.w, 1.0)) { tended.redraw = true }
@@ -972,6 +1008,7 @@ fn Shell.take_in(mut s: Shell, move news: News) {
             s.adopt(move picture)
             if before != s.desk.project_dir() {
                 s.desk.layout.selection.selected_layer_id = .None
+                s.desk.text.selection = .None
                 s.tab_back = .None
                 s.tell(.None, .ProjectChanged)
             }
@@ -1003,6 +1040,7 @@ fn Shell.take_in(mut s: Shell, move news: News) {
     // News can take a pick away, but only a person makes one, so nothing here brings Edit up.
     if s.tab_chosen { s.tab_back = .None } else { s.follow_loss(pick) }
     s.tell_bar_of_pick(pick)
+    s.mind_selection()
 }
 
 /// The open command bar names what is picked and offers what can be done to it.
@@ -1017,6 +1055,8 @@ priv fn Shell.adopt(mut s: Shell, move picture: Picture) {
     let Picture { recent, mirror, ws_live, commands_json, enabled_commands } = move picture
     s.desk.recent = move recent
     s.desk.mirror = move mirror
+    // Its values can be other ones now, or gone.
+    s.forget_text(zonda_ui.panels.inspector.TEXT_OWNER)
     s.project_loaded()
     s.desk.ws_live = ws_live
     s.desk.commands_json = move commands_json
@@ -1043,6 +1083,7 @@ priv fn Shell.opened(mut s: Shell, move picture: Picture) {
     s.desk.composition_id = .None
     s.desk.page_id = .None
     s.desk.over_canvas = .None
+    s.desk.text.selection = .None
     s.tab_back = .None
     s.panels.mask.cancel_overlay()
     s.tell(.None, .ProjectChanged)
@@ -1407,6 +1448,7 @@ pub fn Shell.tend_dev(mut s: Shell, mut sh: ui.Window) -> bool needs { ui.Window
         s.dev.trace.flush()
         s.dev.disable()
         s.desk.dev_mode = false
+        s.mind_selection()
         changed = true
     }
     if s.dev.enabled { s.dev.trace.flush_if_due(now, false) }
