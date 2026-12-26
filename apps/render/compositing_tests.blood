@@ -251,6 +251,20 @@ test "compositing: frames without it stay bit for bit the same, and flat colors 
     }
 }
 
+/// What the readback of a target makes of a color. One with linear values keeps `linear * alpha` in sRGB bytes, and
+/// the readback divides those bytes by alpha.
+priv fn cp_stored(c: ColorRgba, srgb: bool) -> [f32; 4] {
+    if srgb { return [c.r, c.g, c.b, c.a] }
+    let out: [f32; 4] = [c.r, c.g, c.b, c.a]
+    for i in 0..3u64 {
+        let v = out[i]
+        let linear = (if v <= 0.04045 { v / 12.92 } else { std.f32.pow((v + 0.055) / 1.055, 2.4) }) * c.a
+        let byte = if linear <= 0.0031308 { linear * 12.92 } else { 1.055 * std.f32.pow(linear, 1.0 / 2.4) - 0.055 }
+        out[i] = std.num.min(byte / c.a, 1.0)
+    }
+    out
+}
+
 test "compositing: it keeps the place, scissor, size and values of the target" {
     provide { Wgpu, Memory, WgpuCallbacks, text.HarfBuzz, text.Memory, text.Pens, text.BundledFiles, std.Unsafe, std.sys.FsSys, std.sys.SystemFs, std.sys.SystemEnv, std.sys.SystemStdio } {
         let gpu = OffscreenGpu.new()?
@@ -277,7 +291,16 @@ test "compositing: it keeps the place, scissor, size and values of the target" {
                 assert got.width == params.size[0]
                 let off: u8 = 0u8
                 for i in 0..got.pixels.len() { off = std.num.max(off, std.num.max(got.pixels[i], want.pixels[i]) - std.num.min(got.pixels[i], want.pixels[i])) }
-                if params.opacity == 1.0 && off > 1u8 {
+                if params.opacity == 0.5 {
+                    // The picture fades as one: its own colors, half there. Laid out plainly, the page would show
+                    // through the layer. Half of 8 bits leaves two levels of doubt in the straight colors.
+                    let faded: ColorRgba = ColorRgba { a: 0.5, ..screened }
+                    let page_faded: ColorRgba = ColorRgba { a: 0.5, ..page }
+                    assert cp_near(px_at(got, 8u32, 24u32), cp_stored(faded, srgb), 2.0)
+                    assert cp_near(px_at(got, 40u32, 24u32), cp_stored(page_faded, srgb), 2.0)
+                    continue
+                }
+                if off > 1u8 {
                     std.sys.Stdio.eprintln("srgb ${srgb}, size ${params.size[0]}: ${off} levels off")
                     assert false
                 }
@@ -376,6 +399,104 @@ test "compositing: a picture carries blend modes and mattes through its JSON to 
         let .Scene(read) = parse_picture_json(scene.to_picture_json())? else { assert false; return }
         assert read.compositing.len() == 1u64 && read.matte_sources.len() == 1u64
         assert gpu.render_frame_rgba(mut renderer, ".", EvaluatedFrame.from_scene(read))?.pixels == direct.pixels
+        renderer.release_gpu()
+        gpu.close()
+    }
+}
+
+test "compositing: several composited frames in one pass each keep their own picture" {
+    provide { Wgpu, Memory, WgpuCallbacks, text.HarfBuzz, text.Memory, text.Pens, text.BundledFiles, std.Unsafe, std.sys.FsSys, std.sys.SystemFs, std.sys.SystemEnv, std.sys.SystemStdio } {
+        let gpu = OffscreenGpu.new()?
+        let renderer = SceneRenderer.new()
+        let _ = renderer.ensure_device(gpu.device_key(), gpu.device())
+        // One, two and three layers, so that the finished picture is in either texture.
+        let white = cp_color(255u8, 255u8, 255u8, 1.0)
+        let inks: Vec<ColorRgba> = [cp_color(200u8, 90u8, 30u8, 1.0), cp_color(60u8, 230u8, 180u8, 1.0), cp_color(120u8, 20u8, 240u8, 1.0)]
+        let most: u64 = 0u64
+        // Frames with a different number of calls after each other: what is put by is used again, not piled up.
+        for calls in [1u64, 1u64, 2u64, 3u64, 3u64, 1u64, 2u64] {
+            renderer.begin_frame()
+            let target = renderer.create_render_target(gpu.queue(), 144u32, 48u32, FORMAT_RGBA8_UNORM)?
+            let s = Scratch.new()
+            let att = s.put_color_attachment(ColorAttachment { view: target.view })
+            let encoder = Wgpu.encoder(gpu.device(), 0u64)
+            let pass = Wgpu.begin_pass(encoder, RenderPassDesc { colors: att })
+            s.close()
+            for n in 0..calls {
+                let layers: Vec<EvaluatedLayer> = []
+                let steps: Vec<zonda.doc.LayerCompositing> = []
+                for i in 0..n + 1u64 {
+                    layers.push(cp_full("ink-$i", inks[n]))
+                    steps.push(zonda.doc.LayerCompositing { layer: i, matte: cp_cut(.Alpha, .Some(0u64)) })
+                }
+                let frame = cp_frame(cp_color(10u8, 10u8, 10u8, 1.0), move layers, move steps, [EvaluatedMatteSource { layer: cp_box("cut", white, 12.0, 24.0, 24.0, 64.0, 1.0) }])
+                let left = n.to_u32() * CP_SIZE
+                renderer.render_frame_into_pass(gpu.queue(), pass, frame, ViewportDrawParams {
+                    rect: [left.to_f32(), 0.0, 48.0, 48.0], scissor: [left, 0u32, CP_SIZE, CP_SIZE], ..ViewportDrawParams.full_target(144u32, 48u32, FORMAT_RGBA8_UNORM, true)
+                })?
+            }
+            Wgpu.end_pass(pass)
+            Wgpu.drop_pass(pass)
+            let cmds: [u64; 1] = [Wgpu.finish(encoder, 0u64)]
+            Wgpu.submit(gpu.queue(), 1u64, cmds)
+            Wgpu.drop_commands(cmds[0])
+            Wgpu.drop_encoder(encoder)
+            let img = readback_texture_rgba8(gpu.device(), gpu.queue(), renderer.probe_buffer(), target.texture, 144u32, 48u32, FORMAT_RGBA8_UNORM, true)?
+            target.close()
+            for n in 0..calls {
+                let left = n.to_u32() * CP_SIZE
+                assert cp_near(px_at(img, left + 8u32, 24u32), [inks[n].r, inks[n].g, inks[n].b, 1.0], 0.5)
+                assert px_at(img, left + 40u32, 24u32) == [10u8, 10u8, 10u8, 255u8]
+            }
+            most = std.num.max(most, calls)
+            assert renderer.composite_slot.put_by.len() == calls - 1u64
+            assert renderer.composite_slot.put_by.len() + renderer.composite_slot.spare.len() == most - 1u64
+        }
+        renderer.release_gpu()
+        assert renderer.composite_slot.put_by.is_empty() && renderer.composite_slot.spare.is_empty()
+        gpu.close()
+    }
+}
+
+test "compositing: a target larger than the GPU takes is refused before a texture is made for it" {
+    provide { Wgpu, Memory, WgpuCallbacks, text.HarfBuzz, text.Memory, text.Pens, text.BundledFiles, std.Unsafe, std.sys.FsSys, std.sys.SystemFs, std.sys.SystemEnv, std.sys.SystemStdio } {
+        let gpu = OffscreenGpu.new()?
+        let renderer = SceneRenderer.new()
+        let _ = renderer.ensure_device(gpu.device_key(), gpu.device())
+        let frame = cp_frame(cp_color(0u8, 0u8, 0u8, 1.0), [cp_full("ink", cp_color(9u8, 9u8, 9u8, 1.0))], [zonda.doc.LayerCompositing { layer: 0u64, blend_mode: .Add }], [])
+        let over = renderer.gpu.max_dim() + 1u32
+        for size in [(over, 16u32), (16u32, over)] {
+            // It never gets as far as the pass, so there is none.
+            let refused = try renderer.render_frame_into_pass(gpu.queue(), 0u64, frame, ViewportDrawParams.full_target(size.0, size.1, FORMAT_RGBA8_UNORM, true))
+            assert refused is .Err(.InvalidDimensions { width, height }) && width == size.0 && height == size.1
+            assert renderer.composite_slot.shader == 0u64 && renderer.composite_slot.pictures[0].texture == 0u64
+        }
+        renderer.release_gpu()
+        gpu.close()
+    }
+}
+
+test "compositing: an image that only cuts is noticed when its file changes" {
+    provide { Wgpu, Memory, WgpuCallbacks, text.HarfBuzz, text.Memory, text.Pens, text.BundledFiles, std.Unsafe, std.sys.FsSys, std.sys.SystemFs, std.sys.SystemEnv, std.sys.SystemStdio } {
+        let td = std.r#test.TempDir.with_prefix("compositing_refresh")?
+        defer std.r#test.TempDir.close_quiet(move td)
+        let dir = td.path().clone()
+        std.sys.Fs.make_dir_all(std.path.join(dir, "assets"))?
+        let file = std.path.join(dir, "assets/cut.png")
+        std.sys.Fs.write(file, make_solid_png_bytes(32u32, 32u32, [255u8, 255u8, 255u8, 255u8])?)?
+        let cut = EvaluatedLayer.Image(EvaluatedImageLayer {
+            layer_id: "cut", media_id: "cut", asset_path: "assets/cut.png", source_width: 32u32, source_height: 32u32,
+            transform: Transform2D { x: 24.0, y: 24.0, scale_x: 1.0, scale_y: 1.0, rotation_deg: 0.0 }, opacity: 1.0,
+        })
+        let frame = cp_frame(cp_color(0u8, 0u8, 0u8, 1.0), [cp_full("ink", cp_color(255u8, 0u8, 0u8, 1.0))], [zonda.doc.LayerCompositing { layer: 0u64, matte: cp_cut(.Luma, .Some(0u64)) }], [EvaluatedMatteSource { layer: cut }])
+        let gpu = OffscreenGpu.new()?
+        let renderer = SceneRenderer.new()
+        assert px_at(gpu.render_frame_rgba(mut renderer, dir, frame)?, 24u32, 24u32) == [255u8, 0u8, 0u8, 255u8]
+        assert !renderer.frame_image_files_changed(frame)
+        std.sys.Fs.write_atomic(file, make_solid_png_bytes(48u32, 32u32, [0u8, 0u8, 0u8, 255u8])?.view_of())?
+        assert renderer.frame_image_files_changed(frame)
+        assert px_at(gpu.render_frame_rgba(mut renderer, dir, frame)?, 24u32, 24u32) == [0u8, 0u8, 0u8, 255u8]
+        assert !renderer.frame_image_files_changed(frame)
         renderer.release_gpu()
         gpu.close()
     }

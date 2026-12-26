@@ -94,6 +94,10 @@ fn CompositeTexture.drop(t: CompositeTexture) needs { Wgpu } {
 }
 
 /// The textures and pipelines, made when first needed. The textures stay until the target has another size.
+///
+/// The pass of the caller reads a finished picture only when it is submitted, after everything else the frame draws.
+/// So a finished picture is not drawn into again before `begin_frame`: the next call in the same frame puts it by, and
+/// takes a texture that an earlier frame put by, or a new one.
 pub struct CompositeSlotState {
     shader: u64 = 0u64
     textures_bgl: u64 = 0u64
@@ -104,6 +108,12 @@ pub struct CompositeSlotState {
     size: [u32; 2] = [0u32, 0u32]
     /// The picture so far, in one of the two.
     pictures: [CompositeTexture; 2] = [CompositeTexture {}, CompositeTexture {}]
+    /// Which of the two the last call of this frame finished.
+    finished: Option<u64> = .None
+    /// The finished pictures of the calls before that.
+    put_by: Vec<CompositeTexture> = []
+    /// Free ones, from the frames before.
+    spare: Vec<CompositeTexture> = []
     /// One layer alone.
     ink: CompositeTexture = CompositeTexture {}
     /// The last matte, in one of the two.
@@ -112,8 +122,20 @@ pub struct CompositeSlotState {
 
 pub fn CompositeSlotState.new() -> CompositeSlotState { CompositeSlotState { show_pipelines: Map.new() } }
 
+/// Every finished picture is free again: what reads them was submitted.
+fn CompositeSlotState.begin_frame(mut s: CompositeSlotState) {
+    s.finished = .None
+    for t in s.put_by { s.spare.push(t) }
+    s.put_by = []
+}
+
 fn CompositeSlotState.drop_textures(mut s: CompositeSlotState) needs { Wgpu } {
     for t in [s.pictures[0], s.pictures[1], s.ink, s.mattes[0], s.mattes[1]] { t.drop() }
+    for t in s.put_by { t.drop() }
+    for t in s.spare { t.drop() }
+    s.put_by = []
+    s.spare = []
+    s.finished = .None
     s.pictures = [CompositeTexture {}, CompositeTexture {}]
     s.ink = CompositeTexture {}
     s.mattes = [CompositeTexture {}, CompositeTexture {}]
@@ -163,8 +185,14 @@ priv fn CompositeSlotState.make_ready(mut s: CompositeSlotState, mut gpu: GpuSta
         s.show_pipelines.insert(show_format, s.make_pipeline(mut gpu, "fs_show", show_format, true))
     }
     if s.size != size {
+        // What an open pass still reads lives on through its bind group.
         s.drop_textures()
         s.size = size
+    }
+    if s.finished is .Some(at) {
+        s.put_by.push(s.pictures[at])
+        s.pictures[at] = s.spare.pop() ?? CompositeTexture {}
+        s.finished = .None
     }
     for i in 0..2u64 { if s.pictures[i].view == 0u64 { s.pictures[i] = s.make_texture(gpu, PREMULTIPLIED_FORMAT) } }
 }
@@ -234,6 +262,7 @@ fn SceneRenderer.draw_composited(mut r: SceneRenderer, queue: u64, pass: u64, pl
     let shown: Vec<u64> = []
     if done is .Ok(at) && r.composite_slot.show_pipelines.lookup(params.format) is .Some(pipeline) {
         let flags: [f32; 4] = [std.f32.clamp(params.opacity, 0.0, 1.0), if params.srgb_blend { 1.0 } else { 0.0 }, 0.0, 0.0]
+        r.composite_slot.finished = .Some(at)
         r.composite_slot.fill(mut r.gpu, queue, pass, pipeline, [r.composite_slot.pictures[at].view, 0u64, 0u64], flags, mut shown)
     }
     for g in work.groups { Wgpu.drop_bind_group(g) }
