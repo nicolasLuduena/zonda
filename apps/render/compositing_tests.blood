@@ -1,0 +1,382 @@
+/// Blend modes and track mattes on the GPU, against formulas written here on their own, and the promise that a frame
+/// without them is drawn as it always was.
+namespace render
+
+const CP_SIZE: u32 = 48u32
+
+priv fn cp_color(r: u8, g: u8, b: u8, a: f32) -> ColorRgba {
+    ColorRgba { r: r.to_f32() / 255.0, g: g.to_f32() / 255.0, b: b.to_f32() / 255.0, a }
+}
+
+/// A box of one color with its middle at `x`, `y`.
+priv fn cp_box(id: str, color: ColorRgba, x: f32, y: f32, w: f32, h: f32, opacity: f32) -> EvaluatedLayer {
+    .Shape(EvaluatedShapeLayer {
+        layer_id: id.clone(),
+        shape: ShapeLayer { geometry: .Rect { width: w, height: h, corner_radius: 0.0 }, fill: .Solid(color), stroke: .None },
+        transform: Transform2D { x, y, scale_x: 1.0, scale_y: 1.0, rotation_deg: 0.0 },
+        opacity,
+    })
+}
+
+/// A box that covers the whole canvas.
+priv fn cp_full(id: str, color: ColorRgba) -> EvaluatedLayer { cp_box(id, color, 24.0, 24.0, 64.0, 64.0, 1.0) }
+
+priv fn cp_frame(background: ColorRgba, move layers: Vec<EvaluatedLayer>, move compositing: Vec<zonda.doc.LayerCompositing>, move matte_sources: Vec<EvaluatedMatteSource>) -> EvaluatedFrame {
+    EvaluatedFrame {
+        composition_id: "compositing",
+        canvas_width: CP_SIZE, canvas_height: CP_SIZE, output_width: CP_SIZE, output_height: CP_SIZE,
+        background, layers: move layers, compositing: move compositing, matte_sources: move matte_sources,
+    }
+}
+
+priv fn cp_cut(mode: zonda.doc.TrackMatteMode, source: Option<u64>) -> Option<zonda.doc.EvaluatedMatte> {
+    .Some(zonda.doc.EvaluatedMatte { mode, source })
+}
+
+priv fn cp_near(got: [u8; 4], want: [f32; 4], within: f32) -> bool needs { std.sys.Stdio } {
+    for i in 0..4u64 {
+        if std.f32.abs(got[i].to_f32() - want[i] * 255.0) > within {
+            std.sys.Stdio.eprintln("channel ${i}: got ${got[i]}, want ${want[i] * 255.0}")
+            return false
+        }
+    }
+    true
+}
+
+/// The W3C compositing formulas, on straight colors.
+priv fn cp_blend(mode: zonda.doc.BlendMode, b: f32, f: f32) -> f32 {
+    match mode {
+        .Normal => f,
+        .Multiply => b * f,
+        .Screen => 1.0 - (1.0 - b) * (1.0 - f),
+        .Overlay => if b <= 0.5 { 2.0 * b * f } else { 1.0 - 2.0 * (1.0 - b) * (1.0 - f) },
+        .Add => b + f,
+        .Difference => std.f32.abs(b - f),
+        .SoftLight => {
+            let d = if b <= 0.25 { ((16.0 * b - 12.0) * b + 4.0) * b } else { std.f32.sqrt(b) }
+            if f <= 0.5 { b - (1.0 - 2.0 * f) * b * (1.0 - b) } else { b + (2.0 * f - 1.0) * (d - b) }
+        }
+        .Darken => std.num.min(b, f),
+        .Lighten => std.num.max(b, f),
+    }
+}
+
+/// What a straight pixel must read after `f` was laid over `b`.
+priv fn cp_over(mode: zonda.doc.BlendMode, b: ColorRgba, f: ColorRgba) -> [f32; 4] {
+    let a = f.a + b.a * (1.0 - f.a)
+    let bs: [f32; 3] = [b.r, b.g, b.b]
+    let fs: [f32; 3] = [f.r, f.g, f.b]
+    let out: [f32; 4] = [0.0, 0.0, 0.0, a]
+    for i in 0..3u64 {
+        let premultiplied = f.a * (1.0 - b.a) * fs[i] + b.a * (1.0 - f.a) * bs[i] + b.a * f.a * cp_blend(mode, bs[i], fs[i])
+        out[i] = if a == 0.0 { 0.0 } else { std.num.min(premultiplied / a, 1.0) }
+    }
+    out
+}
+
+priv fn cp_modes() -> Vec<zonda.doc.BlendMode> {
+    [zonda.doc.BlendMode.Normal, .Multiply, .Screen, .Overlay, .Add, .Difference, .SoftLight, .Darken, .Lighten]
+}
+
+test "compositing: all nine blend modes match their formulas, opaque and seen through" {
+    provide { Wgpu, Memory, WgpuCallbacks, text.HarfBuzz, text.Memory, text.Pens, text.BundledFiles, std.Unsafe, std.sys.FsSys, std.sys.SystemFs, std.sys.SystemEnv, std.sys.SystemStdio } {
+        let gpu = OffscreenGpu.new()?
+        let renderer = SceneRenderer.new()
+        // Colors on both sides of every branch: dark under 0.25, between, and over 0.5.
+        let pairs: Vec<(ColorRgba, ColorRgba)> = [
+            (cp_color(40u8, 120u8, 210u8, 1.0), cp_color(200u8, 90u8, 30u8, 1.0)),
+            (cp_color(220u8, 50u8, 128u8, 1.0), cp_color(60u8, 230u8, 180u8, 0.5)),
+            (cp_color(30u8, 160u8, 250u8, 0.6), cp_color(240u8, 100u8, 20u8, 0.4)),
+            (cp_color(0u8, 255u8, 0u8, 1.0), cp_color(255u8, 255u8, 0u8, 1.0)),
+        ]
+        for mode in cp_modes() {
+            for pair in pairs {
+                let frame = cp_frame(pair.0, [cp_full("ink", pair.1)], [zonda.doc.LayerCompositing { layer: 0u64, blend_mode: mode }], [])
+                let img = gpu.render_frame_rgba(mut renderer, ".", frame)?
+                // Straight pixels of a picture that is seen through lose a level to the 8 bits of the target.
+                let within: f32 = if pair.0.a < 1.0 { 1.6 } else { 1.0 }
+                if !cp_near(px_at(img, 24u32, 24u32), cp_over(mode, pair.0, pair.1), within) {
+                    std.sys.Stdio.eprintln("blend mode ${mode.as_str()}")
+                    assert false
+                }
+            }
+        }
+        // Where the layer isn't, nothing changes; where nothing is under it, it is itself.
+        for mode in cp_modes() {
+            let small = cp_box("ink", cp_color(200u8, 90u8, 30u8, 1.0), 24.0, 24.0, 16.0, 16.0, 1.0)
+            let img = gpu.render_frame_rgba(mut renderer, ".", cp_frame(cp_color(40u8, 120u8, 210u8, 1.0), [small], [zonda.doc.LayerCompositing { layer: 0u64, blend_mode: mode }], []))?
+            assert px_at(img, 4u32, 4u32) == [40u8, 120u8, 210u8, 255u8]
+            let alone = gpu.render_frame_rgba(mut renderer, ".", cp_frame(cp_color(0u8, 0u8, 0u8, 0.0), [cp_full("ink", cp_color(200u8, 90u8, 30u8, 1.0))], [zonda.doc.LayerCompositing { layer: 0u64, blend_mode: mode }], []))?
+            assert px_at(alone, 24u32, 24u32) == [200u8, 90u8, 30u8, 255u8]
+        }
+        renderer.release_gpu()
+        gpu.close()
+    }
+}
+
+test "compositing: the four matte modes keep what the source shows, its hole or its luma" {
+    provide { Wgpu, Memory, WgpuCallbacks, text.HarfBuzz, text.Memory, text.Pens, text.BundledFiles, std.Unsafe, std.sys.FsSys, std.sys.SystemFs, std.sys.SystemEnv, std.sys.SystemStdio } {
+        let gpu = OffscreenGpu.new()?
+        let renderer = SceneRenderer.new()
+        let page = cp_color(20u8, 40u8, 60u8, 1.0)
+        let ink = cp_color(240u8, 200u8, 80u8, 1.0)
+        // The source covers the left half, seen through.
+        let half = cp_color(200u8, 100u8, 50u8, 0.8)
+        let luma = 0.8 * (0.2126 * half.r + 0.7152 * half.g + 0.0722 * half.b)
+        let cases: Vec<(zonda.doc.TrackMatteMode, f32, f32)> = [
+            (.Alpha, 0.8, 0.0), (.AlphaInverted, 0.2, 1.0), (.Luma, luma, 0.0), (.LumaInverted, 1.0 - luma, 1.0),
+        ]
+        for c in cases {
+            let source = EvaluatedMatteSource { layer: cp_box("source", half, 12.0, 24.0, 24.0, 64.0, 1.0) }
+            let frame = cp_frame(page, [cp_full("ink", ink)], [zonda.doc.LayerCompositing { layer: 0u64, matte: cp_cut(c.0, .Some(0u64)) }], [source])
+            let img = gpu.render_frame_rgba(mut renderer, ".", frame)?
+            assert cp_near(px_at(img, 8u32, 24u32), cp_over(.Normal, page, ColorRgba { a: c.1, ..ink }), 1.0)
+            assert cp_near(px_at(img, 40u32, 24u32), cp_over(.Normal, page, ColorRgba { a: c.2, ..ink }), 1.0)
+
+            // A matte and a blend mode together.
+            let both = cp_frame(page, [cp_full("ink", ink)], [zonda.doc.LayerCompositing { layer: 0u64, blend_mode: .Screen, matte: cp_cut(c.0, .Some(0u64)) }], [EvaluatedMatteSource { layer: cp_box("source", half, 12.0, 24.0, 24.0, 64.0, 1.0) }])
+            let mixed = gpu.render_frame_rgba(mut renderer, ".", both)?
+            assert cp_near(px_at(mixed, 8u32, 24u32), cp_over(.Screen, page, ColorRgba { a: c.1, ..ink }), 1.0)
+        }
+        renderer.release_gpu()
+        gpu.close()
+    }
+}
+
+test "compositing: a source that is missing, fully faded or off the canvas shows nothing or, inverted, all" {
+    provide { Wgpu, Memory, WgpuCallbacks, text.HarfBuzz, text.Memory, text.Pens, text.BundledFiles, std.Unsafe, std.sys.FsSys, std.sys.SystemFs, std.sys.SystemEnv, std.sys.SystemStdio } {
+        let gpu = OffscreenGpu.new()?
+        let renderer = SceneRenderer.new()
+        let page = cp_color(20u8, 40u8, 60u8, 1.0)
+        let ink = cp_color(240u8, 200u8, 80u8, 1.0)
+        let white = cp_color(255u8, 255u8, 255u8, 1.0)
+        let modes: Vec<(zonda.doc.TrackMatteMode, bool)> = [(.Alpha, false), (.AlphaInverted, true), (.Luma, false), (.LumaInverted, true)]
+        for m in modes {
+            let want: [u8; 4] = if m.1 { [240u8, 200u8, 80u8, 255u8] } else { [20u8, 40u8, 60u8, 255u8] }
+            let missing = cp_frame(page, [cp_full("ink", ink)], [zonda.doc.LayerCompositing { layer: 0u64, matte: cp_cut(m.0, .None) }], [])
+            assert px_at(gpu.render_frame_rgba(mut renderer, ".", missing)?, 24u32, 24u32) == want
+            for source in [cp_box("source", white, 24.0, 24.0, 64.0, 64.0, 0.0), cp_box("source", white, 900.0, 24.0, 64.0, 64.0, 1.0)] {
+                let frame = cp_frame(page, [cp_full("ink", ink)], [zonda.doc.LayerCompositing { layer: 0u64, matte: cp_cut(m.0, .Some(0u64)) }], [EvaluatedMatteSource { layer: clone_layer(source) }])
+                let img = gpu.render_frame_rgba(mut renderer, ".", frame)?
+                for at in [2u32, 24u32, 45u32] { assert px_at(img, at, at) == want }
+            }
+        }
+        renderer.release_gpu()
+        gpu.close()
+    }
+}
+
+test "compositing: a matte cuts the source of the next, and one source serves two layers" {
+    provide { Wgpu, Memory, WgpuCallbacks, text.HarfBuzz, text.Memory, text.Pens, text.BundledFiles, std.Unsafe, std.sys.FsSys, std.sys.SystemFs, std.sys.SystemEnv, std.sys.SystemStdio } {
+        let gpu = OffscreenGpu.new()?
+        let renderer = SceneRenderer.new()
+        let page = cp_color(0u8, 0u8, 0u8, 1.0)
+        let white = cp_color(255u8, 255u8, 255u8, 1.0)
+        // The left half cuts the top half, so only the top left quarter of the ink is left.
+        let sources: Vec<EvaluatedMatteSource> = [
+            EvaluatedMatteSource { layer: cp_box("left", white, 12.0, 24.0, 24.0, 64.0, 1.0) },
+            EvaluatedMatteSource { layer: cp_box("top", white, 24.0, 12.0, 64.0, 24.0, 1.0), matte: cp_cut(.Alpha, .Some(0u64)) },
+        ]
+        let layers: Vec<EvaluatedLayer> = [
+            cp_full("ink", cp_color(255u8, 0u8, 0u8, 1.0)),
+            cp_box("plain", cp_color(0u8, 0u8, 255u8, 1.0), 40.0, 40.0, 8.0, 8.0, 1.0),
+            cp_full("rest", cp_color(0u8, 255u8, 0u8, 1.0)),
+        ]
+        let frame = cp_frame(page, move layers, [
+            zonda.doc.LayerCompositing { layer: 0u64, matte: cp_cut(.Alpha, .Some(1u64)) },
+            zonda.doc.LayerCompositing { layer: 2u64, blend_mode: .Add, matte: cp_cut(.Luma, .Some(1u64)) },
+        ], move sources)
+        let img = gpu.render_frame_rgba(mut renderer, ".", frame)?
+        assert px_at(img, 8u32, 8u32) == [255u8, 255u8, 0u8, 255u8]
+        assert px_at(img, 32u32, 8u32) == [0u8, 0u8, 0u8, 255u8]
+        assert px_at(img, 8u32, 32u32) == [0u8, 0u8, 0u8, 255u8]
+        assert px_at(img, 40u32, 40u32) == [0u8, 0u8, 255u8, 255u8]
+
+        // Inverted on the way: the top without the left half.
+        let turned: Vec<EvaluatedMatteSource> = [
+            EvaluatedMatteSource { layer: cp_box("left", white, 12.0, 24.0, 24.0, 64.0, 1.0) },
+            EvaluatedMatteSource { layer: cp_box("top", white, 24.0, 12.0, 64.0, 24.0, 1.0), matte: cp_cut(.AlphaInverted, .Some(0u64)) },
+        ]
+        let other = gpu.render_frame_rgba(mut renderer, ".", cp_frame(page, [cp_full("ink", cp_color(255u8, 0u8, 0u8, 1.0))], [zonda.doc.LayerCompositing { layer: 0u64, matte: cp_cut(.Alpha, .Some(1u64)) }], move turned))?
+        assert px_at(other, 8u32, 8u32) == [0u8, 0u8, 0u8, 255u8]
+        assert px_at(other, 32u32, 8u32) == [255u8, 0u8, 0u8, 255u8]
+        renderer.release_gpu()
+        gpu.close()
+    }
+}
+
+test "compositing: frames without it stay bit for bit the same, and flat colors do through it" {
+    provide { Wgpu, Memory, WgpuCallbacks, text.HarfBuzz, text.Memory, text.Pens, text.BundledFiles, std.Unsafe, std.sys.FsSys, std.sys.SystemFs, std.sys.SystemEnv, std.sys.SystemStdio } {
+        let gpu = OffscreenGpu.new()?
+        let renderer = SceneRenderer.new()
+        let page = cp_color(20u8, 40u8, 60u8, 1.0)
+        let disc = EvaluatedLayer.Shape(EvaluatedShapeLayer {
+            layer_id: "disc",
+            shape: ShapeLayer { geometry: .Ellipse { width: 31.0, height: 25.0 }, fill: .Solid(cp_color(240u8, 90u8, 10u8, 0.7)), stroke: .None },
+            transform: Transform2D { x: 21.3, y: 25.7, scale_x: 1.0, scale_y: 1.0, rotation_deg: 17.0 },
+            opacity: 0.9,
+        })
+        let plain = cp_frame(page, [clone_layer(disc)], [], [])
+        assert !plain.needs_compositing()
+        let before = gpu.render_frame_rgba(mut renderer, ".", plain)?
+        assert renderer.composite_slot.shader == 0u64
+
+        // A blended frame in between leaves nothing behind.
+        let blended = gpu.render_frame_rgba(mut renderer, ".", cp_frame(page, [clone_layer(disc)], [zonda.doc.LayerCompositing { layer: 0u64, blend_mode: .Multiply }], []))?
+        assert blended.pixels != before.pixels
+        assert renderer.composite_slot.shader != 0u64
+        assert gpu.render_frame_rgba(mut renderer, ".", plain)?.pixels == before.pixels
+
+        // The same layer joined normally in 16 bits is at most one level off, on its soft edge.
+        let joined = gpu.render_frame_rgba(mut renderer, ".", cp_frame(page, [clone_layer(disc)], [zonda.doc.LayerCompositing { layer: 0u64 }], []))?
+        for i in 0..before.pixels.len() {
+            assert std.num.max(before.pixels[i], joined.pixels[i]) - std.num.min(before.pixels[i], joined.pixels[i]) <= 1u8
+        }
+        // Every flat, opaque color passes unchanged.
+        let v: u8 = 0u8
+        while true {
+            let flat = gpu.render_frame_rgba(mut renderer, ".", cp_frame(cp_color(v, 255u8 - v, v, 1.0), [cp_box("ink", cp_color(255u8 - v, v, 128u8, 1.0), 24.0, 24.0, 16.0, 16.0, 1.0)], [zonda.doc.LayerCompositing { layer: 0u64 }], []))?
+            assert px_at(flat, 2u32, 2u32) == [v, 255u8 - v, v, 255u8]
+            assert px_at(flat, 24u32, 24u32) == [255u8 - v, v, 128u8, 255u8]
+            if v == 255u8 { break }
+            v += 15u8
+        }
+        renderer.release_gpu()
+        assert renderer.composite_slot.shader == 0u64
+        assert renderer.composite_slot.pictures[0].view == 0u64
+        // And it all comes back.
+        assert gpu.render_frame_rgba(mut renderer, ".", cp_frame(page, [clone_layer(disc)], [zonda.doc.LayerCompositing { layer: 0u64, blend_mode: .Multiply }], []))?.pixels == blended.pixels
+        renderer.release_gpu()
+        gpu.close()
+    }
+}
+
+test "compositing: it keeps the place, scissor, size and values of the target" {
+    provide { Wgpu, Memory, WgpuCallbacks, text.HarfBuzz, text.Memory, text.Pens, text.BundledFiles, std.Unsafe, std.sys.FsSys, std.sys.SystemFs, std.sys.SystemEnv, std.sys.SystemStdio } {
+        let gpu = OffscreenGpu.new()?
+        let renderer = SceneRenderer.new()
+        let page = cp_color(40u8, 120u8, 210u8, 1.0)
+        let ink = cp_color(200u8, 90u8, 30u8, 1.0)
+        let step = zonda.doc.LayerCompositing { layer: 0u64, blend_mode: .Screen, matte: cp_cut(.Alpha, .Some(0u64)) }
+        let left = cp_box("source", cp_color(255u8, 255u8, 255u8, 1.0), 12.0, 24.0, 24.0, 64.0, 1.0)
+        let frame = cp_frame(page, [cp_full("ink", ink)], [step], [EvaluatedMatteSource { layer: clone_layer(left) }])
+        // The same frame laid out without a matte, in the finished colors, must land on the same pixels.
+        let mixed = cp_over(.Screen, page, ink)
+        let screened = ColorRgba { r: mixed[0], g: mixed[1], b: mixed[2], a: 1.0 }
+        let plain = cp_frame(page, [cp_box("ink", screened, 12.0, 24.0, 24.0, 64.0, 1.0)], [], [])
+        for srgb in [true, false] {
+            let format = if srgb { FORMAT_BGRA8_UNORM } else { FORMAT_RGBA8_UNORM_SRGB }
+            let placed: Vec<ViewportDrawParams> = [
+                ViewportDrawParams.full_target(CP_SIZE, CP_SIZE, format, srgb),
+                ViewportDrawParams { rect: [16.0, 8.0, 48.0, 48.0], scissor: [20u32, 12u32, 30u32, 30u32], ..ViewportDrawParams.full_target(80u32, 64u32, format, srgb) },
+                ViewportDrawParams { opacity: 0.5, ..ViewportDrawParams.full_target(CP_SIZE, CP_SIZE, format, srgb) },
+            ]
+            for params in placed {
+                let got = gpu.render_frame_offscreen(mut renderer, ".", frame, params)?
+                let want = gpu.render_frame_offscreen(mut renderer, ".", plain, params)?
+                assert got.width == params.size[0]
+                let off: u8 = 0u8
+                for i in 0..got.pixels.len() { off = std.num.max(off, std.num.max(got.pixels[i], want.pixels[i]) - std.num.min(got.pixels[i], want.pixels[i])) }
+                if params.opacity == 1.0 && off > 1u8 {
+                    std.sys.Stdio.eprintln("srgb ${srgb}, size ${params.size[0]}: ${off} levels off")
+                    assert false
+                }
+            }
+        }
+        renderer.release_gpu()
+        gpu.close()
+    }
+}
+
+test "compositing: text and filtered layers are cut and cut others" {
+    provide { Wgpu, Memory, WgpuCallbacks, text.HarfBuzz, text.Memory, text.Pens, text.BundledFiles, std.Unsafe, std.sys.FsSys, std.sys.SystemFs, std.sys.SystemEnv, std.sys.SystemStdio } {
+        let gpu = OffscreenGpu.new()?
+        let renderer = SceneRenderer.new()
+        let page = cp_color(0u8, 0u8, 0u8, 1.0)
+        let red = cp_color(255u8, 0u8, 0u8, 1.0)
+        let words = EvaluatedLayer.Text(EvaluatedTextLayer {
+            layer_id: "words", text: "HH", language: "en",
+            style: zonda.doc.TextStyle {
+                font_family: "sans-serif", font_size: 24.0f32, font_weight: 700u16, color: zonda.doc.ColorRgba.from_u8(255u8, 255u8, 255u8, 255u8),
+                alignment: .Center, max_width: .None,
+            },
+            transform: Transform2D { x: 24.0, y: 24.0, scale_x: 1.0, scale_y: 1.0, rotation_deg: 0.0 },
+            opacity: 1.0,
+        })
+        let grey: [[f32; 4]; 4] = [[1.0, 1.0, 1.0, 1.0], [0.0, 1.0, 1.0, 0.0], [0.0, 0.0, 0.0, 0.0], [0.0, 0.0, 0.0, 0.0]]
+        let filtered = EvaluatedLayer.Filtered(EvaluatedFilteredLayer {
+            source: .Some(EvaluatedVisualSource.Shape(EvaluatedShapeLayer {
+                layer_id: "filtered",
+                shape: ShapeLayer { geometry: .Rect { width: 24.0, height: 64.0, corner_radius: 0.0 }, fill: .Solid(cp_color(255u8, 255u8, 255u8, 1.0)), stroke: .None },
+                transform: Transform2D { x: 12.0, y: 24.0, scale_x: 1.0, scale_y: 1.0, rotation_deg: 0.0 },
+                opacity: 1.0,
+            })),
+            filters: [EvaluatedShaderPass.builtin("g", "color-grade", .ColorGrade, grey)],
+        })
+        // Red through the letters: some red, some black, nothing else.
+        let through = gpu.render_frame_rgba(mut renderer, ".", cp_frame(page, [cp_full("ink", red)], [zonda.doc.LayerCompositing { layer: 0u64, matte: cp_cut(.Alpha, .Some(0u64)) }], [EvaluatedMatteSource { layer: clone_layer(words) }]))?
+        let inked = count_non_bg_pixels(through, [0u8, 0u8, 0u8, 255u8])
+        assert inked > 20u64
+        assert inked < 48u64 * 48u64 / 2u64
+        // The filtered half cuts the ink, and is cut itself.
+        let half = gpu.render_frame_rgba(mut renderer, ".", cp_frame(page, [cp_full("ink", red)], [zonda.doc.LayerCompositing { layer: 0u64, matte: cp_cut(.Luma, .Some(0u64)) }], [EvaluatedMatteSource { layer: clone_layer(filtered) }]))?
+        assert cp_near(px_at(half, 8u32, 24u32), [1.0, 0.0, 0.0, 1.0], 2.0)
+        assert px_at(half, 40u32, 24u32) == [0u8, 0u8, 0u8, 255u8]
+        let cut = gpu.render_frame_rgba(mut renderer, ".", cp_frame(page, [clone_layer(filtered)], [zonda.doc.LayerCompositing { layer: 0u64, matte: cp_cut(.AlphaInverted, .Some(0u64)) }], [EvaluatedMatteSource { layer: cp_box("top", red, 24.0, 12.0, 64.0, 24.0, 1.0) }]))?
+        assert px_at(cut, 8u32, 8u32) == [0u8, 0u8, 0u8, 255u8]
+        assert cp_near(px_at(cut, 8u32, 36u32), [1.0, 1.0, 1.0, 1.0], 2.0)
+        renderer.close_text_engine()
+        renderer.release_gpu()
+        gpu.close()
+    }
+}
+
+priv fn cp_refused(compositing: Vec<zonda.doc.LayerCompositing>, sources: Vec<EvaluatedMatteSource>) -> bool {
+    let black = cp_color(0u8, 0u8, 0u8, 1.0)
+    (try composite_plan(cp_frame(black, [cp_full("ink", black)], compositing.clone(), clone_matte_sources(sources)))) is .Err(.InvalidField { .. })
+}
+
+test "compositing: a plan refuses what no document evaluates to" {
+    let page = cp_color(0u8, 0u8, 0u8, 1.0)
+    let around: Vec<EvaluatedMatteSource> = [EvaluatedMatteSource { layer: cp_full("a", page), matte: cp_cut(.Alpha, .Some(0u64)) }]
+    assert cp_refused([zonda.doc.LayerCompositing { layer: 1u64 }], [])
+    assert cp_refused([zonda.doc.LayerCompositing { layer: 0u64 }, zonda.doc.LayerCompositing { layer: 0u64 }], [])
+    assert cp_refused([zonda.doc.LayerCompositing { layer: 0u64, matte: cp_cut(.Alpha, .Some(0u64)) }], [])
+    assert cp_refused([zonda.doc.LayerCompositing { layer: 0u64, matte: cp_cut(.Alpha, .Some(0u64)) }], around)
+    assert !cp_refused([zonda.doc.LayerCompositing { layer: 0u64, matte: cp_cut(.Alpha, .None) }], [])
+}
+
+priv fn cp_doc_layer(id: str, r: u8, g: u8, visible: bool, blend_mode: zonda.doc.BlendMode, track_matte: Option<zonda.doc.TrackMatte>, x: f32) -> zonda.doc.Layer {
+    zonda.doc.Layer {
+        id: id.clone(), name: id.clone(), visible, locked: false, opacity: 1.0f32
+        transform: zonda.doc.Transform2D { x, y: 24.0f32, scale_x: 1.0f32, scale_y: 1.0f32, rotation_deg: 0.0f32 }
+        content: .Shape(zonda.doc.ShapeLayer { geometry: .Rect { width: if id == "cutter" { 24.0f32 } else { 64.0f32 }, height: 64.0f32, corner_radius: 0.0f32 }, fill: .Solid(zonda.doc.ColorRgba.from_u8(r, g, 10, 255)), stroke: .None })
+        blend_mode, track_matte: track_matte.clone()
+    }
+}
+
+test "compositing: a picture carries blend modes and mattes through its JSON to the same pixels" {
+    provide { Wgpu, Memory, WgpuCallbacks, text.HarfBuzz, text.Memory, text.Pens, text.BundledFiles, std.Unsafe, std.sys.FsSys, std.sys.SystemFs, std.sys.SystemEnv, std.sys.SystemStdio } {
+        let page = zonda.doc.Page {
+            id: "p", name: "P", width: CP_SIZE, height: CP_SIZE, background: zonda.doc.ColorRgba.from_u8(20, 40, 60, 255)
+            layers: [
+                cp_doc_layer("cutter", 255u8, 255u8, false, .Normal, .None, 12.0),
+                cp_doc_layer("ink", 240u8, 90u8, true, .Screen, .Some(zonda.doc.TrackMatte { mode: .Alpha, source_id: "cutter" }), 24.0),
+            ]
+        }
+        let project = zonda.doc.Project.new("Mattes", "2026-12-26T10:00:00Z")?
+        project.compositions.insert("c", zonda.doc.Composition { id: "c", name: "C", body: .Static { pages: [page] } })
+        project.validate()?
+        let scene = zonda.doc.eval_static_composition(project, "c")?
+        let gpu = OffscreenGpu.new()?
+        let renderer = SceneRenderer.new()
+        let direct = gpu.render_frame_rgba(mut renderer, ".", EvaluatedFrame.from_scene(scene_from_doc(scene)))?
+        assert cp_near(px_at(direct, 8u32, 24u32), cp_over(.Screen, cp_color(20u8, 40u8, 60u8, 1.0), cp_color(240u8, 90u8, 10u8, 1.0)), 1.0)
+        assert px_at(direct, 32u32, 24u32) == [20u8, 40u8, 60u8, 255u8]
+        let .Scene(read) = parse_picture_json(scene.to_picture_json())? else { assert false; return }
+        assert read.compositing.len() == 1u64 && read.matte_sources.len() == 1u64
+        assert gpu.render_frame_rgba(mut renderer, ".", EvaluatedFrame.from_scene(read))?.pixels == direct.pixels
+        renderer.release_gpu()
+        gpu.close()
+    }
+}

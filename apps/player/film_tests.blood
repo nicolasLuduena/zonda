@@ -163,17 +163,7 @@ fn Reference.at(mut r: Reference, dir: str, p: zonda.doc.Project, composition: s
     fails { render.RenderError } {
     let eval = try { zonda.doc.eval_with_policy(p, composition, t, .Built_in)? } catch { _ => fail render.RenderError.InvalidField { field: "time", reason: "not evaluated" } }
     let frame = eval.frame
-    for layer in frame.layers {
-        match layer {
-            .Video(v) => r.upload(dir, p, v)?,
-            .Filtered(l) => if l.source is .Video(v) { r.upload(dir, p, v)? },
-            .Transition(l) => {
-                if l.from.source is .Video(v) { r.upload(dir, p, v)? }
-                if l.to.source is .Video(v) { r.upload(dir, p, v)? }
-            },
-            _ => {},
-        }
-    }
+    for v in frame.video_layers() { r.upload(dir, p, v)? }
     let params = render.ViewportDrawParams.full_target(view.width, view.height, render.FORMAT_BGRA8_UNORM, true)
     params.rect = view.rect
     r.gpu.render_frame_offscreen_with_guides(mut r.renderer, dir, render.EvaluatedFrame.from_doc(frame), params, view.guides)?
@@ -238,6 +228,62 @@ test "every frame that is shown is the one render-frame gives" {
                 let want = reference.at(dir, p, "show", ms(at), v)?
                 assert render.compare_rgba_images(on_screen(mut f, sh)?, want)?.max_channel_delta == 0
             }
+        }
+        f.close(mut sh)
+        reference.close()
+        sh.close()
+    }
+}
+
+test "blend modes and mattes play as render-frame draws them, also from a hidden track with gaps" {
+    provide {
+        Media, ui.WindowHost, ui.LinuxGpu, render.Wgpu, render.Memory, render.WgpuCallbacks, text.HarfBuzz, text.Memory, text.Pens, text.BundledFiles
+        frames.FramesFfi, std.Unsafe, std.sys.FsSys, std.sys.SystemFs, std.sys.SystemEnv, std.sys.SystemStdio
+    } {
+        let td = std.r#test.TempDir.with_prefix("film_mattes")?
+        defer std.r#test.TempDir.close_quiet(move td)
+        let dir = td.path().clone()
+        let p = show(dir)?
+        let ink = clip("ink", "quads", 0, 1000, 0, 1, 1)?
+        ink.transform = zonda.doc.Transform2D { x: 160.0f32, y: 90.0f32, scale_x: 2.0f32, scale_y: 1.5f32, rotation_deg: 0.0f32 }
+        ink.blend_mode = .Screen
+        ink.track_matte = .Some(zonda.doc.TrackMatte { mode: .Luma, source_id: "cutter" })
+        let still = clip("still", "picture", 0, 1000, 0, 1, 1)?
+        still.transform = zonda.doc.Transform2D { x: 60.0f32, y: 60.0f32, scale_x: 1.5f32, scale_y: 1.5f32, rotation_deg: 0.0f32 }
+        still.blend_mode = .Difference
+        still.track_matte = .Some(zonda.doc.TrackMatte { mode: .AlphaInverted, source_id: "cutter" })
+        let hidden = clip("cut", "av", 200, 400, 0, 1, 1)?
+        hidden.transform = zonda.doc.Transform2D { x: 140.0f32, y: 90.0f32, scale_x: 2.0f32, scale_y: 2.0f32, rotation_deg: 20.0f32 }
+        let photo = clip("cut-photo", "picture", 700, 200, 0, 1, 1)?
+        photo.transform = zonda.doc.Transform2D { x: 160.0f32, y: 90.0f32, scale_x: 2.0f32, scale_y: 2.0f32, rotation_deg: 0.0f32 }
+        let cutter = track("cutter", .Video, [hidden, photo])
+        cutter.visible = false
+        add_timed(mut p, "cut", 320, 180, 1000, [cutter, track("ink", .Video, [ink]), track("still", .Overlay, [still])])?
+        p.validate()?
+        let sh = window()
+        let reference = Reference.open(dir, p)?
+        let view = FilmView.whole(320, 180)
+        let f = Film.open(p, dir, "cut", SLOT, .Off, true)?
+        let seen: Vec<Vec<u8>> = []
+        // In the gap, under the video, in the gap after it, under the photo, and back.
+        for at in [100i64, 300, 650, 800, 950, 300, 100] {
+            f.seek(ms(at))
+            f.pump(p, view, mut sh, START, HZ120)
+            assert f.is_settled()
+            if f.fault() is .Some(why) { std.sys.Stdio.eprintln("at $at: $why"); assert false }
+            let got = on_screen(mut f, sh)?
+            let delta = render.compare_rgba_images(got, reference.at(dir, p, "cut", ms(at), view)?)?.max_channel_delta
+            if delta > 0 { std.sys.Stdio.eprintln("at $at: $delta"); assert false }
+            seen.push(got.pixels)
+        }
+        assert seen[0] != seen[1] && seen[1] != seen[3]
+        // Played through both edges of the video in the hidden track.
+        f.seek(ms(150))
+        f.pump(p, view, mut sh, START, HZ120)
+        f.play()
+        for i in 0u64..70 {
+            f.pump(p, view, mut sh, START + i * HZ120, HZ120)
+            assert render.compare_rgba_images(on_screen(mut f, sh)?, reference.at(dir, p, "cut", f.position(), view)?)?.max_channel_delta == 0
         }
         f.close(mut sh)
         reference.close()

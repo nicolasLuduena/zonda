@@ -1,0 +1,224 @@
+/// Blend modes and track mattes: how they are written and read, what is refused, and what a picture says of them.
+namespace zonda.doc
+
+priv fn cm_ms(ms: i64) -> zonda.time.Ticks { zonda.time.Ticks.new(ms * 705_600) }
+
+priv const CM_PLACE: Transform2D = Transform2D { x: 10.0f32, y: 10.0f32, scale_x: 1.0f32, scale_y: 1.0f32, rotation_deg: 0.0f32 }
+
+priv fn cm_layer(id: str, source: str = "", mode: TrackMatteMode = .Alpha, visible: bool = true) -> Layer {
+    Layer {
+        id: id.clone(), name: id.clone(), visible, opacity: 1.0f32, transform: CM_PLACE
+        content: .Shape(ShapeLayer { geometry: .Rect { width: 4.0f32, height: 4.0f32, corner_radius: 0.0f32 }, fill: .Solid(ColorRgba.from_u8(9, 9, 9, 255)), stroke: .None })
+        track_matte: if source.is_empty() { .None } else { .Some(TrackMatte { mode, source_id: source.clone() }) }
+    }
+}
+
+priv fn cm_page(move layers: Vec<Layer>) -> Page {
+    Page { id: "p", name: "P", width: 20, height: 20, background: ColorRgba.from_u8(0, 0, 0, 255), layers }
+}
+
+priv fn cm_static(move layers: Vec<Layer>) -> Project fails { DocError } {
+    let p = Project.new("Mattes", "2026-12-26T10:00:00Z")?
+    p.compositions.insert("c", Composition { id: "c", name: "C", body: .Static { pages: [cm_page(move layers)] } })
+    p
+}
+
+priv fn cm_clip(id: str, start: i64, length: i64, source: str = "", media: str = "photo") -> Clip fails { zonda.time.TimeError } {
+    Clip {
+        id: id.clone(), name: id.clone(), media_id: media.clone(), timeline_in: cm_ms(start), duration: cm_ms(length), source_in: zonda.time.ZERO
+        playback_rate: zonda.time.Rational.new(1, 1)?, opacity: 1.0f32, transform: CM_PLACE
+        track_matte: if source.is_empty() { .None } else { .Some(TrackMatte { mode: .Luma, source_id: source.clone() }) }
+    }
+}
+
+priv fn cm_track(id: str, move clips: Vec<Clip>, visible: bool = true) -> Track { Track { id: id.clone(), name: id.clone(), kind: .Video, visible, clips } }
+
+priv fn cm_timed(move tracks: Vec<Track>) -> Project fails { DocError, zonda.time.TimeError } {
+    let p = Project.new("Mattes", "2026-12-26T10:00:00Z")?
+    for (id, kind) in [("video", MediaKind.Video), ("photo", .Image)] {
+        p.media.insert(id.clone(), SmartMedia {
+            id: id.clone(), kind, storage: .CopiedAsset, asset_path: "assets/$id", sha256: "a".repeat(64), size_bytes: 512, width: 20, height: 20
+            duration: if kind is .Video { .Some(cm_ms(9_000)) } else { .None }
+        })
+    }
+    p.compositions.insert("c", Composition { id: "c", name: "C", body: .Timed { timeline: Timeline {
+        width: 20, height: 20, background: ColorRgba.from_u8(0, 0, 0, 255), frame_rate: zonda.time.FrameRate.new(30, 1)?, duration: cm_ms(10_000), tracks
+    } } })
+    p
+}
+
+priv fn cm_layer_json(l: Layer) -> str {
+    let w = std.json.Writer.new()
+    write_layer(l, mut w)
+    w.finish()
+}
+
+priv fn cm_read_layer(text: str) -> Layer fails { DocError } {
+    let r = JsonReader.new(text)
+    let l = decode_layer(mut r)?
+    r.expect_eof()?
+    l
+}
+
+priv fn cm_read_clip(text: str) -> Clip fails { DocError } {
+    let r = JsonReader.new(text)
+    let c = decode_clip(mut r)?
+    r.expect_eof()?
+    c
+}
+
+test "a document without blend modes and mattes reads as normal, and is written as the same bytes" {
+    let plain = cm_layer_json(cm_layer("a"))
+    assert !plain.contains("blend_mode") && !plain.contains("track_matte")
+    let read = cm_read_layer(plain)?
+    assert read.blend_mode == .Normal && read.track_matte is .None
+    assert cm_layer_json(read) == plain
+    let p = cm_timed([cm_track("v", [cm_clip("one", 0, 1_000)?])])?
+    let json = p.to_json_pretty()?
+    assert !json.contains("blend_mode") && !json.contains("track_matte")
+    assert Project.from_json_str(json)?.to_json_pretty()? == json
+}
+
+test "every blend mode and matte mode goes through JSON, on layers and on clips" {
+    for mode in [BlendMode.Normal, .Multiply, .Screen, .Overlay, .Add, .Difference, .SoftLight, .Darken, .Lighten] {
+        assert parse_blend_mode(mode.as_str())? == mode
+        for matte in [TrackMatteMode.Alpha, .AlphaInverted, .Luma, .LumaInverted] {
+            assert parse_track_matte_mode(matte.as_str())? == matte
+            let l = Layer { blend_mode: mode, ..cm_layer("a", "b", matte) }
+            assert cm_read_layer(cm_layer_json(l))? == l
+        }
+    }
+    let p = cm_timed([cm_track("v", [Clip { blend_mode: .SoftLight, ..cm_clip("one", 0, 1_000, "m")? }]), cm_track("m", [])])?
+    let written = p.to_json_pretty()?
+    assert written.contains("soft_light") && written.contains("luma")
+    let again = Project.from_json_str(written)?
+    assert again.compositions.lookup("c") == p.compositions.lookup("c") && again.to_json_pretty()? == written
+    // Null is none, as for the other fields that may be missing.
+    let text = cm_layer_json(cm_layer("a"))
+    assert cm_read_layer("${text[..text.len() - 1]},\"track_matte\":null}")? == cm_layer("a")
+}
+
+test "unknown modes, unknown fields, missing fields and fields said twice are refused" {
+    let l = cm_layer_json(cm_layer("a"))
+    let open = "${l[..l.len() - 1]}"
+    let p = cm_timed([cm_track("v", [cm_clip("one", 0, 1_000)?])])?
+    let w = std.json.Writer.new()
+    let .Some(comp) = p.compositions.lookup("c") else { assert false; return }
+    let .Timed { timeline } = comp.body else { assert false; return }
+    write_clip(timeline.tracks[0].clips[0], mut w)
+    let c = w.finish()
+    let open_clip = "${c[..c.len() - 1]}"
+    for more in [
+        "\"blend_mode\":\"dodge\"",
+        "\"blend_mode\":\"Multiply\"",
+        "\"blend_mode\":3",
+        "\"blend_mode\":\"add\",\"blend_mode\":\"add\"",
+        "\"blend\":\"add\"",
+        "\"track_matte\":{\"mode\":\"alpha\"}",
+        "\"track_matte\":{\"source_id\":\"b\"}",
+        "\"track_matte\":{\"mode\":\"red\",\"source_id\":\"b\"}",
+        "\"track_matte\":{\"mode\":\"alpha\",\"source_id\":\"b\",\"feather\":2}",
+        "\"track_matte\":{\"mode\":\"alpha\",\"mode\":\"alpha\",\"source_id\":\"b\"}",
+        "\"track_matte\":\"b\"",
+        "\"track_matte\":null,\"track_matte\":null",
+    ] {
+        assert (try cm_read_layer("$open,$more}")) is .Err(_)
+        assert (try cm_read_clip("$open_clip,$more}")) is .Err(_)
+    }
+}
+
+test "a layer can't be its own matte, close a circle, or name a layer that isn't on its page" {
+    cm_static([cm_layer("a", "b"), cm_layer("b", "c"), cm_layer("c")])?.validate()?
+    // One source may cut many.
+    cm_static([cm_layer("a", "c"), cm_layer("b", "c"), cm_layer("c")])?.validate()?
+    assert (try cm_static([cm_layer("a", "a")])?.validate()) is .Err(.InvalidField { field: "layer.track_matte", .. })
+    assert (try cm_static([cm_layer("a", "b"), cm_layer("b", "a")])?.validate()) is .Err(.InvalidField { field: "layer.track_matte", .. })
+    assert (try cm_static([cm_layer("x", "a"), cm_layer("a", "b"), cm_layer("b", "c"), cm_layer("c", "a")])?.validate()) is .Err(.InvalidField { field: "layer.track_matte", .. })
+    assert (try cm_static([cm_layer("a", "gone")])?.validate()) is .Err(.MissingReference { id: "gone", .. })
+    assert (try cm_static([Layer { track_matte: .Some(TrackMatte { mode: .Alpha, source_id: "" }), ..cm_layer("a") }])?.validate()) is .Err(_)
+    // The other page's layers are not on this one.
+    let p = cm_static([cm_layer("a", "b"), cm_layer("b")])?
+    p.compositions.insert("c", Composition { id: "c", name: "C", body: .Static { pages: [cm_page([cm_layer("a", "b")]), Page { id: "q", ..cm_page([cm_layer("b")]) }] } })
+    assert (try p.validate()) is .Err(.MissingReference { id: "b", .. })
+}
+
+test "a chain of mattes may be as long as the limit and no longer" {
+    for (count, fits) in [(MAX_MATTE_CHAIN, true), (MAX_MATTE_CHAIN + 1, false), (200u64, false)] {
+        let layers: Vec<Layer> = [cm_layer("l0")]
+        for i in 0..count { layers.push(cm_layer("l${i + 1}", "l$i")) }
+        assert ((try cm_static(layers)?.validate()) is .Ok(_)) == fits
+    }
+}
+
+test "a clip can't be cut by its own track or a circle of tracks, nor by a track that isn't there" {
+    cm_timed([cm_track("v", [cm_clip("one", 0, 1_000, "m")?]), cm_track("m", [cm_clip("two", 0, 1_000)?])])?.validate()?
+    assert (try cm_timed([cm_track("v", [cm_clip("one", 0, 1_000, "v")?])])?.validate()) is .Err(.InvalidField { field: "clip.track_matte", .. })
+    assert (try cm_timed([cm_track("v", [cm_clip("one", 0, 1_000, "gone")?])])?.validate()) is .Err(.MissingReference { id: "gone", .. })
+    // A clip is not a track.
+    assert (try cm_timed([cm_track("v", [cm_clip("one", 0, 1_000, "two")?]), cm_track("m", [cm_clip("two", 0, 1_000)?])])?.validate()) is .Err(.MissingReference { id: "two", .. })
+    // Also when the clips of the circle never play together.
+    let round = cm_timed([cm_track("v", [cm_clip("one", 0, 1_000, "m")?]), cm_track("m", [cm_clip("two", 5_000, 1_000, "v")?])])?
+    assert (try round.validate()) is .Err(.InvalidField { field: "clip.track_matte", .. })
+}
+
+test "a page's picture says how its layers join, and holds a hidden source without drawing it" {
+    let p = cm_static([
+        cm_layer("plain"),
+        Layer { blend_mode: .Multiply, ..cm_layer("cut", "hole", .LumaInverted) },
+        cm_layer("hidden", "", .Alpha, false),
+        cm_layer("hole", "edge", .Alpha, false),
+        cm_layer("edge"),
+    ])?
+    let scene = eval_static_composition(p, "c")?
+    assert scene.layers.len() == 3 && scene.matte_sources.len() == 2
+    // The source of the source comes first; the visible one is drawn too, and joins plainly.
+    assert scene.matte_sources[0].layer is .Shape(EvaluatedShapeLayer { layer_id: "edge", .. }) && scene.matte_sources[0].matte is .None
+    assert scene.matte_sources[1].layer is .Shape(EvaluatedShapeLayer { layer_id: "hole", .. })
+    assert scene.matte_sources[1].matte == .Some(EvaluatedMatte { mode: .Alpha, source: .Some(0) })
+    assert scene.compositing == [LayerCompositing { layer: 1, blend_mode: .Multiply, matte: .Some(EvaluatedMatte { mode: .LumaInverted, source: .Some(1) }) }]
+    let frame = eval(p, "c", zonda.time.ZERO)?
+    assert frame.compositing == scene.compositing && frame.matte_sources == scene.matte_sources
+    let json = scene.to_picture_json()
+    assert json.contains("\"compositing\":[{\"layer\":1,\"blend_mode\":\"multiply\",\"matte\":{\"mode\":\"luma_inverted\",\"source\":1}}]")
+    let plain = eval_static_composition(cm_static([cm_layer("a"), cm_layer("b")])?, "c")?
+    assert plain.compositing.is_empty() && plain.matte_sources.is_empty()
+    assert !plain.to_picture_json().contains("compositing") && !plain.to_picture_json().contains("matte_sources")
+}
+
+test "a layer that two mattes read is there once" {
+    let scene = eval_static_composition(cm_static([cm_layer("a", "s", .Alpha), cm_layer("b", "s", .Luma), cm_layer("s", "", .Alpha, false)])?, "c")?
+    assert scene.matte_sources.len() == 1 && scene.compositing.len() == 2
+    assert scene.compositing[0].matte == .Some(EvaluatedMatte { mode: .Alpha, source: .Some(0) })
+    assert scene.compositing[1].matte == .Some(EvaluatedMatte { mode: .Luma, source: .Some(0) })
+}
+
+test "a clip is cut by what plays on the source track at the moment, and by nothing between its clips" {
+    let p = cm_timed([
+        cm_track("v", [cm_clip("one", 0, 4_000, "m")?]),
+        cm_track("m", [cm_clip("first", 0, 1_000, "", "video")?, cm_clip("second", 2_000, 1_000)?], false),
+    ])?
+    let start = eval(p, "c", cm_ms(500))?
+    assert start.layers.len() == 1 && start.matte_sources.len() == 1
+    assert start.matte_sources[0].layer is .Video(EvaluatedVideoLayer { clip_id: "first", .. })
+    // The picture of the source has to be decoded, though it isn't drawn.
+    assert start.video_layers().len() == 1 && start.video_layers()[0].source_time == cm_ms(500)
+    let gap = eval(p, "c", cm_ms(1_500))?
+    assert gap.matte_sources.is_empty() && gap.compositing[0].matte == .Some(EvaluatedMatte { mode: .Luma, source: .None })
+    let later = eval(p, "c", cm_ms(2_500))?
+    assert later.matte_sources[0].layer is .Image(EvaluatedImageLayer { layer_id: "second", .. })
+}
+
+test "a video that is drawn and also cuts is decoded once" {
+    let p = cm_timed([cm_track("v", [cm_clip("one", 0, 1_000, "m")?]), cm_track("m", [cm_clip("two", 0, 1_000, "", "video")?])])?
+    let frame = eval(p, "c", cm_ms(100))?
+    assert frame.layers.len() == 2 && frame.matte_sources.len() == 1 && frame.video_layers().len() == 1
+}
+
+test "dropping layers from a frame keeps the others joined as they were" {
+    let frame = eval(cm_static([cm_layer("a"), Layer { blend_mode: .Add, ..cm_layer("b") }, cm_layer("c"), Layer { blend_mode: .Screen, ..cm_layer("d") }])?, "c", zonda.time.ZERO)?
+    frame.keep_layers([false, true, false, true])
+    assert frame.layers.len() == 2
+    assert frame.compositing == [LayerCompositing { layer: 0, blend_mode: .Add }, LayerCompositing { layer: 1, blend_mode: .Screen }]
+    frame.keep_layers([false, true])
+    assert frame.compositing == [LayerCompositing { layer: 0, blend_mode: .Screen }]
+}

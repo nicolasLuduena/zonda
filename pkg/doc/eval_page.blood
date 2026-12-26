@@ -250,128 +250,22 @@ priv fn eval_page_inner(
     let shader_effects_ext = read_shader_effects_ext(project)?
     let evaluated_layers: Vec<EvaluatedLayer> = Vec.with_capacity(page.layers.len())
 
+    let compositing: Vec<LayerCompositing> = []
+    let matte_sources: Vec<EvaluatedMatteSource> = []
+    let source_places: Map<str, u64> = Map.new()
+
     for layer in page.layers {
         if !layer.visible { continue }
-
-        let resolved_opacity = resolve_bound_scalar(
-            project,
-            composition_id,
-            page.id,
-            layer.id,
-            .Opacity,
-        )? ?? layer.opacity
-
-        let visual_source: EvaluatedVisualSource = match layer.content {
-            .Image { media_id } => {
-                let .Some(media) = project.media.get_view(media_id) else {
-                    fail .MissingReference { kind: "smart_media", id: media_id.clone() }
-                }
-                .Image(EvaluatedImageLayer {
-                    layer_id: layer.id.clone(),
-                    media_id: media.id.clone(),
-                    asset_path: media.asset_path.clone(),
-                    source_width: media.width,
-                    source_height: media.height,
-                    transform: layer.transform,
-                    opacity: resolved_opacity,
-                })
-            },
-            .Text { text, language, style } => {
-                let resolved_text = resolve_bound_string(
-                    project,
-                    composition_id,
-                    page.id,
-                    layer.id,
-                    .TextContent,
-                )? ?? text.clone()
-
-                let resolved_style = style.clone()
-                if resolve_bound_color(
-                    project,
-                    composition_id,
-                    page.id,
-                    layer.id,
-                    .TextColor,
-                )? is .Some(bound_color) {
-                    resolved_style.color = bound_color
-                }
-                if resolve_bound_font(
-                    project,
-                    composition_id,
-                    page.id,
-                    layer.id,
-                    .TextFontFamily,
-                )? is .Some(bound_font) {
-                    resolved_style.font_family = move bound_font
-                }
-                if resolve_bound_scalar(
-                    project,
-                    composition_id,
-                    page.id,
-                    layer.id,
-                    .TextFontSize,
-                )? is .Some(bound_size) {
-                    resolved_style.font_size = bound_size
-                }
-                resolved_style.validate()?
-
-                .Text(EvaluatedTextLayer {
-                    layer_id: layer.id.clone(),
-                    text: move resolved_text,
-                    language: language.clone(),
-                    style: move resolved_style,
-                    transform: layer.transform,
-                    opacity: resolved_opacity,
-                })
-            },
-            .Shape(shape) => {
-                let resolved_shape = shape.clone()
-                if resolve_bound_color(
-                    project,
-                    composition_id,
-                    page.id,
-                    layer.id,
-                    .ShapeFillColor,
-                )? is .Some(bound_fill) {
-                    resolved_shape.fill = .Solid(bound_fill)
-                }
-                if resolve_bound_color(
-                    project,
-                    composition_id,
-                    page.id,
-                    layer.id,
-                    .ShapeStrokeColor,
-                )? is .Some(bound_stroke) {
-                    if resolved_shape.stroke is .Some(st) {
-                        resolved_shape.stroke = .Some(ShapeStroke {
-                            color: bound_stroke,
-                            width: st.width,
-                        })
-                    }
-                }
-                resolved_shape.validate()?
-
-                .Shape(EvaluatedShapeLayer {
-                    layer_id: layer.id.clone(),
-                    shape: move resolved_shape,
-                    transform: layer.transform,
-                    opacity: resolved_opacity,
-                })
-            },
+        evaluated_layers.push(eval_page_layer(project, composition_id, page, layer, shader_effects_ext, policy, mut skipped)?)
+        let matte: Option<EvaluatedMatte> = match layer.track_matte {
+            .Some(m) => .Some(eval_page_matte(
+                project, composition_id, page, m, shader_effects_ext, policy, mut skipped, mut matte_sources, mut source_places,
+            )?),
+            .None => .None,
         }
-
-        let filters = match shader_effects_ext {
-            .Some(ext) => evaluate_layer_filters_with_policy(
-                ext,
-                composition_id,
-                page.id,
-                layer.id,
-                policy,
-                mut skipped,
-            )?,
-            .None => [],
+        if layer.blend_mode != .Normal || matte is .Some(_) {
+            compositing.push(LayerCompositing { layer: evaluated_layers.len() - 1, blend_mode: layer.blend_mode, matte })
         }
-        evaluated_layers.push(wrap_visual_source_with_filters(move visual_source, move filters))
     }
 
     EvaluatedScene {
@@ -384,7 +278,173 @@ priv fn eval_page_inner(
         output_height,
         background: page.background,
         layers: move evaluated_layers,
+        compositing: move compositing,
+        matte_sources: move matte_sources,
     }
+}
+
+/// The matte of a layer of the page, with its source, and the sources of that one, in `sources`. A source that cuts
+/// more than one layer out is there once. `Page.validate_mattes` has seen to it that this ends.
+priv fn eval_page_matte(
+    project: Project,
+    composition_id: str,
+    page: Page,
+    matte: TrackMatte,
+    shader_effects_ext: Option<AppliedShaderEffectsExt>,
+    policy: EffectPolicy,
+    mut skipped: Vec<SkippedEffect>,
+    mut sources: Vec<EvaluatedMatteSource>,
+    mut places: Map<str, u64>,
+) -> EvaluatedMatte fails { DocError } {
+    if places.lookup(matte.source_id) is .Some(at) { return EvaluatedMatte { mode: matte.mode, source: .Some(at) } }
+    for layer in page.layers {
+        if layer.id != matte.source_id { continue }
+        // The effects of a source that is also drawn are told of there.
+        let unseen: Vec<SkippedEffect> = []
+        let drawn = eval_page_layer(project, composition_id, page, layer, shader_effects_ext, policy, mut unseen)?
+        if !layer.visible { for one in unseen { skipped.push(one.clone()) } }
+        let own: Option<EvaluatedMatte> = match layer.track_matte {
+            .Some(m) => .Some(eval_page_matte(
+                project, composition_id, page, m, shader_effects_ext, policy, mut skipped, mut sources, mut places,
+            )?),
+            .None => .None,
+        }
+        sources.push(EvaluatedMatteSource { layer: move drawn, matte: own })
+        places.insert(layer.id.clone(), sources.len() - 1)
+        return EvaluatedMatte { mode: matte.mode, source: .Some(sources.len() - 1) }
+    }
+    fail .MissingReference { kind: "track_matte source layer", id: matte.source_id.clone() }
+}
+
+/// One layer of a page as it is drawn, whether it is visible or not.
+priv fn eval_page_layer(
+    project: Project,
+    composition_id: str,
+    page: Page,
+    layer: Layer,
+    shader_effects_ext: Option<AppliedShaderEffectsExt>,
+    policy: EffectPolicy,
+    mut skipped: Vec<SkippedEffect>,
+) -> EvaluatedLayer fails { DocError } {
+    let resolved_opacity = resolve_bound_scalar(
+        project,
+        composition_id,
+        page.id,
+        layer.id,
+        .Opacity,
+    )? ?? layer.opacity
+
+    let visual_source: EvaluatedVisualSource = match layer.content {
+        .Image { media_id } => {
+            let .Some(media) = project.media.get_view(media_id) else {
+                fail .MissingReference { kind: "smart_media", id: media_id.clone() }
+            }
+            .Image(EvaluatedImageLayer {
+                layer_id: layer.id.clone(),
+                media_id: media.id.clone(),
+                asset_path: media.asset_path.clone(),
+                source_width: media.width,
+                source_height: media.height,
+                transform: layer.transform,
+                opacity: resolved_opacity,
+            })
+        },
+        .Text { text, language, style } => {
+            let resolved_text = resolve_bound_string(
+                project,
+                composition_id,
+                page.id,
+                layer.id,
+                .TextContent,
+            )? ?? text.clone()
+
+            let resolved_style = style.clone()
+            if resolve_bound_color(
+                project,
+                composition_id,
+                page.id,
+                layer.id,
+                .TextColor,
+            )? is .Some(bound_color) {
+                resolved_style.color = bound_color
+            }
+            if resolve_bound_font(
+                project,
+                composition_id,
+                page.id,
+                layer.id,
+                .TextFontFamily,
+            )? is .Some(bound_font) {
+                resolved_style.font_family = move bound_font
+            }
+            if resolve_bound_scalar(
+                project,
+                composition_id,
+                page.id,
+                layer.id,
+                .TextFontSize,
+            )? is .Some(bound_size) {
+                resolved_style.font_size = bound_size
+            }
+            resolved_style.validate()?
+
+            .Text(EvaluatedTextLayer {
+                layer_id: layer.id.clone(),
+                text: move resolved_text,
+                language: language.clone(),
+                style: move resolved_style,
+                transform: layer.transform,
+                opacity: resolved_opacity,
+            })
+        },
+        .Shape(shape) => {
+            let resolved_shape = shape.clone()
+            if resolve_bound_color(
+                project,
+                composition_id,
+                page.id,
+                layer.id,
+                .ShapeFillColor,
+            )? is .Some(bound_fill) {
+                resolved_shape.fill = .Solid(bound_fill)
+            }
+            if resolve_bound_color(
+                project,
+                composition_id,
+                page.id,
+                layer.id,
+                .ShapeStrokeColor,
+            )? is .Some(bound_stroke) {
+                if resolved_shape.stroke is .Some(st) {
+                    resolved_shape.stroke = .Some(ShapeStroke {
+                        color: bound_stroke,
+                        width: st.width,
+                    })
+                }
+            }
+            resolved_shape.validate()?
+
+            .Shape(EvaluatedShapeLayer {
+                layer_id: layer.id.clone(),
+                shape: move resolved_shape,
+                transform: layer.transform,
+                opacity: resolved_opacity,
+            })
+        },
+    }
+
+    let filters = match shader_effects_ext {
+        .Some(ext) => evaluate_layer_filters_with_policy(
+            ext,
+            composition_id,
+            page.id,
+            layer.id,
+            policy,
+            mut skipped,
+        )?,
+        .None => [],
+    }
+    wrap_visual_source_with_filters(move visual_source, move filters)
 }
 
 priv fn resolve_bound_value(

@@ -1,0 +1,294 @@
+/// Blend modes and track mattes. A pass can't read what it draws into, so a frame that has any of them is put together
+/// in textures of its own (16-bit float, sRGB values, the size of the target), and the finished picture then goes into
+/// the pass of the caller. A frame without them never comes here and is drawn as it always was.
+/// The shader is composite.wgsl, whose blend math is Bloodshot's (MIT, © 2026 Anomaly; see THIRD-PARTY-NOTICES.md).
+namespace render
+
+/// Two halves: alpha and luma.
+const MATTE_FORMAT: u32 = FORMAT_RG16_FLOAT
+
+/// One matte on the way to a layer. `drawn` is the place of its source in the plan's frame, none when nothing of
+/// it is there.
+@derive(Copy)
+struct MatteStep { mode: zonda.doc.TrackMatteMode, drawn: Option<u64> }
+
+/// What a layer needs besides being drawn. The mattes are in the order they are drawn in: each cuts the next, and
+/// the last cuts the layer.
+struct CompositeStep { blend_mode: zonda.doc.BlendMode, mattes: Vec<MatteStep> }
+
+/// A frame with everything it draws in one list: its own `count` layers, then the sources of the mattes, once for
+/// every time they are drawn. So whatever is made ready for each entry of `layers` fits the sources too.
+struct CompositePlan {
+    frame: EvaluatedFrame
+    count: u64
+    steps: Map<u64, CompositeStep>
+}
+
+fn EvaluatedFrame.needs_compositing(f: EvaluatedFrame) -> bool { !f.compositing.is_empty() }
+
+fn composite_plan(frame: EvaluatedFrame) -> CompositePlan fails { RenderError } {
+    let count = frame.layers.len()
+    let layers = clone_layers(frame.layers)
+    let steps: Map<u64, CompositeStep> = Map.new()
+    for c in frame.compositing {
+        if c.layer >= count || steps.contains(c.layer) {
+            fail RenderError.InvalidField { field: "compositing.layer", reason: "must name a layer of the frame, and each at most once" }
+        }
+        let mattes: Vec<MatteStep> = []
+        let next = c.matte
+        while next is .Some(m) {
+            // Also ends a circle, which no document has.
+            if mattes.len() >= zonda.doc.MAX_MATTE_CHAIN {
+                fail RenderError.InvalidField { field: "compositing.matte", reason: "the chain of mattes is too long or a circle" }
+            }
+            let .Some(at) = m.source else {
+                mattes.push(MatteStep { mode: m.mode, drawn: .None })
+                break
+            }
+            if at >= frame.matte_sources.len() {
+                fail RenderError.InvalidField { field: "compositing.matte.source", reason: "must name one of the matte sources" }
+            }
+            layers.push(clone_layer(frame.matte_sources[at].layer))
+            mattes.push(MatteStep { mode: m.mode, drawn: .Some(layers.len() - 1u64) })
+            next = frame.matte_sources[at].matte
+        }
+        mattes.reverse()
+        steps.insert(c.layer, CompositeStep { blend_mode: c.blend_mode, mattes })
+    }
+    CompositePlan {
+        frame: EvaluatedFrame {
+            time: frame.time, composition_id: frame.composition_id.clone(), page_id: frame.page_id.clone(),
+            canvas_width: frame.canvas_width, canvas_height: frame.canvas_height, output_width: frame.output_width, output_height: frame.output_height,
+            background: frame.background, layers: move layers,
+        },
+        count, steps,
+    }
+}
+
+/// Uniform slots of the full-screen passes: one for every matte and every layer that has a step, and one at the end.
+fn CompositePlan.pass_count(p: CompositePlan) -> u32 {
+    let n: u64 = 1u64
+    for i in 0..p.count { if p.steps.get_view(i) is .Some(s) { n += 1u64 + s.mattes.len() } }
+    n.to_u32()
+}
+
+fn blend_flag(m: zonda.doc.BlendMode) -> f32 {
+    match m {
+        .Normal => 0.0, .Multiply => 1.0, .Screen => 2.0, .Overlay => 3.0, .Add => 4.0,
+        .Difference => 5.0, .SoftLight => 6.0, .Darken => 7.0, .Lighten => 8.0,
+    }
+}
+
+fn matte_flag(matte: Option<MatteStep>) -> f32 {
+    let .Some(m) = matte else { return 0.0 }
+    let read: f32 = match m.mode { .Alpha => 1.0, .Luma => 2.0, .AlphaInverted => 3.0, .LumaInverted => 4.0 }
+    if m.drawn is .Some(_) { read } else { read + 4.0 }
+}
+
+@derive(Copy)
+struct CompositeTexture { texture: u64 = 0u64, view: u64 = 0u64 }
+
+fn CompositeTexture.drop(t: CompositeTexture) needs { Wgpu } {
+    if t.view != 0u64 { Wgpu.drop_view(t.view) }
+    if t.texture != 0u64 { Wgpu.drop_texture(t.texture) }
+}
+
+/// The textures and pipelines, made when first needed. The textures stay until the target has another size.
+pub struct CompositeSlotState {
+    shader: u64 = 0u64
+    textures_bgl: u64 = 0u64
+    layout: u64 = 0u64
+    mask_pipeline: u64 = 0u64
+    over_pipeline: u64 = 0u64
+    show_pipelines: Map<u32, u64>
+    size: [u32; 2] = [0u32, 0u32]
+    /// The picture so far, in one of the two.
+    pictures: [CompositeTexture; 2] = [CompositeTexture {}, CompositeTexture {}]
+    /// One layer alone.
+    ink: CompositeTexture = CompositeTexture {}
+    /// The last matte, in one of the two.
+    mattes: [CompositeTexture; 2] = [CompositeTexture {}, CompositeTexture {}]
+}
+
+pub fn CompositeSlotState.new() -> CompositeSlotState { CompositeSlotState { show_pipelines: Map.new() } }
+
+fn CompositeSlotState.drop_textures(mut s: CompositeSlotState) needs { Wgpu } {
+    for t in [s.pictures[0], s.pictures[1], s.ink, s.mattes[0], s.mattes[1]] { t.drop() }
+    s.pictures = [CompositeTexture {}, CompositeTexture {}]
+    s.ink = CompositeTexture {}
+    s.mattes = [CompositeTexture {}, CompositeTexture {}]
+    s.size = [0u32, 0u32]
+}
+
+pub fn CompositeSlotState.release(mut s: CompositeSlotState) needs { Wgpu } {
+    s.drop_textures()
+    for p in s.show_pipelines.values() { Wgpu.drop_pipeline(p) }
+    s.show_pipelines = Map.new()
+    if s.mask_pipeline != 0u64 { Wgpu.drop_pipeline(s.mask_pipeline); s.mask_pipeline = 0u64 }
+    if s.over_pipeline != 0u64 { Wgpu.drop_pipeline(s.over_pipeline); s.over_pipeline = 0u64 }
+    if s.layout != 0u64 { Wgpu.drop_pipeline_layout(s.layout); s.layout = 0u64 }
+    if s.textures_bgl != 0u64 { Wgpu.drop_bind_group_layout(s.textures_bgl); s.textures_bgl = 0u64 }
+    if s.shader != 0u64 { Wgpu.drop_shader(s.shader); s.shader = 0u64 }
+}
+
+priv fn CompositeSlotState.make_pipeline(s: CompositeSlotState, mut gpu: GpuState, entry: str, format: u32, blends: bool) -> u64 needs { Wgpu, Memory, std.Unsafe } {
+    let blend: u64 = if blends { gpu.scratch.put(BlendState {}) } else { 0u64 }
+    let target = ColorTarget { format, blend }
+    let fragment = FragmentState { module: s.shader, entry: gpu.scratch.text(entry), targets: gpu.scratch.put(target) }
+    let p = Wgpu.render_pipeline(gpu.device, RenderPipelineDesc {
+        layout: s.layout,
+        vertex: VertexState { module: s.shader, entry: gpu.scratch.text("vs_main") },
+        fragment: gpu.scratch.put(fragment),
+    })
+    gpu.scratch.reset()
+    p
+}
+
+priv fn CompositeSlotState.make_ready(mut s: CompositeSlotState, mut gpu: GpuState, size: [u32; 2], show_format: u32) needs { Wgpu, Memory, std.Unsafe } {
+    if s.shader == 0u64 {
+        s.shader = make_shader(gpu.device, COMPOSITE_WGSL, mut gpu.scratch)
+        let read = TextureLayout { sample: TEX_SAMPLE_FLOAT, dim: TEX_DIM_2D, multisampled: 0u32 }
+        let under = BindGroupLayoutEntry { binding: 0u32, visibility: STAGE_FRAGMENT, texture: read }
+        let ink = BindGroupLayoutEntry { binding: 1u32, visibility: STAGE_FRAGMENT, texture: read }
+        let matte = BindGroupLayoutEntry { binding: 2u32, visibility: STAGE_FRAGMENT, texture: read }
+        s.textures_bgl = Wgpu.bind_group_layout(gpu.device, BindGroupLayoutDesc { count: 3u64, entries: put_bgl_entries_3(mut gpu.scratch, under, ink, matte) })
+        gpu.scratch.reset()
+        let bgls: [u64; 2] = [gpu.uniform_bgl, s.textures_bgl]
+        s.layout = Wgpu.pipeline_layout(gpu.device, PipelineLayoutDesc { count: 2u64, layouts: gpu.scratch.put_slice(bgls) })
+        gpu.scratch.reset()
+        s.mask_pipeline = s.make_pipeline(mut gpu, "fs_mask", MATTE_FORMAT, false)
+        s.over_pipeline = s.make_pipeline(mut gpu, "fs_over", PREMULTIPLIED_FORMAT, false)
+    }
+    if !s.show_pipelines.contains(show_format) {
+        s.show_pipelines.insert(show_format, s.make_pipeline(mut gpu, "fs_show", show_format, true))
+    }
+    if s.size != size {
+        s.drop_textures()
+        s.size = size
+    }
+    for i in 0..2u64 { if s.pictures[i].view == 0u64 { s.pictures[i] = s.make_texture(gpu, PREMULTIPLIED_FORMAT) } }
+}
+
+priv fn CompositeSlotState.make_texture(s: CompositeSlotState, gpu: GpuState, format: u32) -> CompositeTexture needs { Wgpu } {
+    let texture = Wgpu.texture(gpu.device, TextureDesc { usage: TEX_RENDER_ATTACHMENT | TEX_BINDING, size: Extent3d { w: s.size[0], h: s.size[1] }, format })
+    CompositeTexture { texture, view: Wgpu.view(texture, 0u64) }
+}
+
+/// What the passes of a frame have open and used, so that a failure on the way can be cleaned up in one place.
+priv struct CompositeWork {
+    encoder: u64
+    pass: u64 = 0u64
+    groups: Vec<u64> = []
+}
+
+priv fn CompositeWork.open(mut w: CompositeWork, view: u64, clears: bool, sc: [u32; 4], mut scratch: Scratch) needs { Wgpu, Memory } {
+    w.close()
+    let load: u32 = if clears { 2u32 } else { 1u32 }
+    let att = scratch.put_color_attachment(ColorAttachment { view, load })
+    w.pass = Wgpu.begin_pass(w.encoder, RenderPassDesc { colors: att })
+    scratch.reset()
+    Wgpu.set_scissor(w.pass, sc[0], sc[1], sc[2], sc[3])
+}
+
+priv fn CompositeWork.close(mut w: CompositeWork) needs { Wgpu } {
+    if w.pass == 0u64 { return }
+    Wgpu.end_pass(w.pass)
+    Wgpu.drop_pass(w.pass)
+    w.pass = 0u64
+}
+
+/// Draws one of the full-screen passes of the shader into the open pass. 0 for a texture that it doesn't read.
+priv fn CompositeSlotState.fill(
+    s: CompositeSlotState, mut gpu: GpuState, queue: u64, pass: u64, pipeline: u64, views: [u64; 3], flags: [f32; 4], mut groups: Vec<u64>,
+) needs { Wgpu, std.Unsafe } {
+    let none = gpu.white_view
+    let entries: [BindGroupEntry; 3] = [
+        BindGroupEntry { binding: 0u32, view: if views[0] == 0u64 { none } else { views[0] } },
+        BindGroupEntry { binding: 1u32, view: if views[1] == 0u64 { none } else { views[1] } },
+        BindGroupEntry { binding: 2u32, view: if views[2] == 0u64 { none } else { views[2] } },
+    ]
+    let group = Wgpu.bind_group(gpu.device, BindGroupDesc { layout: s.textures_bgl, count: 3u64, entries: gpu.scratch.put_slice(entries) })
+    gpu.scratch.reset()
+    groups.push(group)
+    let offs: [u32; 1] = [gpu.write_layer_uniform(queue, full_ndc_quad(), [1.0, 1.0, 1.0, 1.0], flags)]
+    Wgpu.set_pipeline(pass, pipeline)
+    Wgpu.set_bind_group(pass, 0u32, gpu.uniform_bind_group, 1u64, offs)
+    Wgpu.set_bind_group_static(pass, 1u32, group, 0u64, 0u64)
+    Wgpu.draw(pass, 3u32, 1u32, 0u32, 0u32)
+}
+
+/// Puts the plan's frame together and draws it into `pass`, which is open on the target of `params`. The uniform
+/// slots for it, and the effects for `offscreen_params(params)`, are there already.
+fn SceneRenderer.draw_composited(mut r: SceneRenderer, queue: u64, pass: u64, plan: CompositePlan, params: ViewportDrawParams, sc: [u32; 4])
+    needs { Wgpu, Memory, WgpuCallbacks, std.Unsafe } fails { RenderError } {
+    r.composite_slot.make_ready(mut r.gpu, params.size, params.format)
+    let work = CompositeWork { encoder: Wgpu.encoder(r.gpu.device, 0u64) }
+    let done = try r.put_together(queue, plan, offscreen_params(params), sc, mut work)
+    work.close()
+    if done is .Ok(_) {
+        let cmds: [u64; 1] = [Wgpu.finish(work.encoder, 0u64)]
+        Wgpu.submit(queue, 1u64, cmds)
+        Wgpu.drop_commands(cmds[0])
+    }
+    Wgpu.drop_encoder(work.encoder)
+    let shown: Vec<u64> = []
+    if done is .Ok(at) && r.composite_slot.show_pipelines.lookup(params.format) is .Some(pipeline) {
+        let flags: [f32; 4] = [std.f32.clamp(params.opacity, 0.0, 1.0), if params.srgb_blend { 1.0 } else { 0.0 }, 0.0, 0.0]
+        r.composite_slot.fill(mut r.gpu, queue, pass, pipeline, [r.composite_slot.pictures[at].view, 0u64, 0u64], flags, mut shown)
+    }
+    for g in work.groups { Wgpu.drop_bind_group(g) }
+    for g in shown { Wgpu.drop_bind_group(g) }
+    let _ = done?
+}
+
+/// The same place on the same size, in the format of the textures here and with nothing seen through.
+fn offscreen_params(params: ViewportDrawParams) -> ViewportDrawParams {
+    ViewportDrawParams { format: PREMULTIPLIED_FORMAT, srgb_blend: true, opacity: 1.0, ..params }
+}
+
+/// Which of the two pictures is the finished one.
+priv fn SceneRenderer.put_together(mut r: SceneRenderer, queue: u64, plan: CompositePlan, params: ViewportDrawParams, sc: [u32; 4], mut work: CompositeWork) -> u64
+    needs { Wgpu, Memory, WgpuCallbacks, std.Unsafe } fails { RenderError } {
+    let at: u64 = 0u64
+    work.open(r.composite_slot.pictures[at].view, true, sc, mut r.gpu.scratch)
+    r.draw_background(queue, work.pass, plan.frame, params)
+    for i in 0..plan.count {
+        let .Some(step) = plan.steps.get_view(i) else {
+            // Whatever joins plainly goes straight onto the picture.
+            if work.pass == 0u64 { work.open(r.composite_slot.pictures[at].view, false, sc, mut r.gpu.scratch) }
+            r.draw_layer(queue, work.pass, plan.frame, i, params)?
+            continue
+        }
+        work.close()
+        if r.composite_slot.ink.view == 0u64 { r.composite_slot.ink = r.composite_slot.make_texture(r.gpu, PREMULTIPLIED_FORMAT) }
+        let ink = r.composite_slot.ink.view
+        let cut: Option<MatteStep> = .None
+        let cut_view: u64 = 0u64
+        let turn: u64 = 0u64
+        for m in step.mattes {
+            if m.drawn is .Some(source) {
+                work.open(ink, true, sc, mut r.gpu.scratch)
+                r.draw_layer(queue, work.pass, plan.frame, source, params)?
+                if r.composite_slot.mattes[turn].view == 0u64 { r.composite_slot.mattes[turn] = r.composite_slot.make_texture(r.gpu, MATTE_FORMAT) }
+                let kept = r.composite_slot.mattes[turn].view
+                work.open(kept, true, sc, mut r.gpu.scratch)
+                r.composite_slot.fill(mut r.gpu, queue, work.pass, r.composite_slot.mask_pipeline, [0u64, ink, cut_view], [1.0, 1.0, 0.0, matte_flag(cut)], mut work.groups)
+                work.close()
+                cut_view = kept
+                turn = 1u64 - turn
+            }
+            cut = .Some(MatteStep { mode: m.mode, drawn: m.drawn })
+        }
+        work.open(ink, true, sc, mut r.gpu.scratch)
+        r.draw_layer(queue, work.pass, plan.frame, i, params)?
+        let under = r.composite_slot.pictures[at].view
+        at = 1u64 - at
+        work.open(r.composite_slot.pictures[at].view, true, sc, mut r.gpu.scratch)
+        r.composite_slot.fill(
+            mut r.gpu, queue, work.pass, r.composite_slot.over_pipeline, [under, ink, cut_view],
+            [1.0, 1.0, blend_flag(step.blend_mode), matte_flag(cut)], mut work.groups,
+        )
+        work.close()
+    }
+    at
+}

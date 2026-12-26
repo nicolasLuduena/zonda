@@ -505,6 +505,7 @@ pub struct SceneRenderer {
     text_slot: TextSlotState
     effects_slot: EffectsSlotState
     guides_slot: GuidesSlotState
+    composite_slot: CompositeSlotState
     keep_first_images: bool = false
     /// When true, unimplemented R3/R5 layers (Text, Caption, Filtered, Transition) are skipped
     /// instead of failing with `MissingPreparedText`/`MissingPreparedShaderEffect`.
@@ -517,6 +518,7 @@ pub fn SceneRenderer.new() -> SceneRenderer {
         text_slot: TextSlotState.new(),
         effects_slot: EffectsSlotState.new(),
         guides_slot: GuidesSlotState.new(),
+        composite_slot: CompositeSlotState.new(),
     }
 }
 
@@ -526,6 +528,7 @@ pub fn SceneRenderer.for_export() -> SceneRenderer {
         text_slot: TextSlotState.new(),
         effects_slot: EffectsSlotState.new(),
         guides_slot: GuidesSlotState.new(),
+        composite_slot: CompositeSlotState.new(),
         keep_first_images: true,
     }
 }
@@ -574,8 +577,14 @@ pub fn SceneRenderer.prepare_frame_effects(
 ) needs { Wgpu, Memory, WgpuCallbacks, text.TextFfi, std.Unsafe, std.sys.Fs, std.sys.Stdio } fails { RenderError } {
     if !r.has_gpu { fail RenderError.DeviceNotInitialized }
     r.gpu.check_alive(queue)?
-    r.text_slot.begin_prepare_frame(frame)?
     let flags = PrepareFlags { keep_first_images: r.keep_first_images, skip_unimplemented: r.skip_unimplemented_slots }
+    if frame.needs_compositing() {
+        let plan = composite_plan(frame)?
+        r.text_slot.begin_prepare_frame(plan.frame)?
+        r.effects_slot.prepare_frame_effects(mut r.gpu, mut r.text_slot, queue, project_dir, plan.frame, flags)?
+        return
+    }
+    r.text_slot.begin_prepare_frame(frame)?
     r.effects_slot.prepare_frame_effects(mut r.gpu, mut r.text_slot, queue, project_dir, frame, flags)?
 }
 
@@ -632,7 +641,7 @@ pub fn SceneRenderer.prepare_text_layers(
 ) needs { Wgpu, Memory, WgpuCallbacks, text.TextFfi, std.Unsafe } fails { RenderError } {
     if !r.has_gpu { fail RenderError.DeviceNotInitialized }
     r.gpu.check_alive(queue)?
-    r.text_slot.prepare_layers(mut r.gpu, queue, scene.layers)?
+    r.prepare_frame_text_layers(queue, EvaluatedFrame.from_scene(scene))?
 }
 
 pub fn SceneRenderer.prepare_frame_text_layers(
@@ -642,7 +651,11 @@ pub fn SceneRenderer.prepare_frame_text_layers(
 ) needs { Wgpu, Memory, WgpuCallbacks, text.TextFfi, std.Unsafe } fails { RenderError } {
     if !r.has_gpu { fail RenderError.DeviceNotInitialized }
     r.gpu.check_alive(queue)?
-    r.text_slot.prepare_layers(mut r.gpu, queue, frame.layers)?
+    if frame.needs_compositing() {
+        r.text_slot.prepare_layers(mut r.gpu, queue, composite_plan(frame)?.frame.layers)?
+    } else {
+        r.text_slot.prepare_layers(mut r.gpu, queue, frame.layers)?
+    }
 }
 
 pub fn SceneRenderer.image_texture_handle(r: SceneRenderer, media_id: str) -> Option<u64> {
@@ -673,6 +686,7 @@ pub fn SceneRenderer.release_gpu(mut r: SceneRenderer) needs { Wgpu, Memory } {
         r.text_slot.release()
         r.effects_slot.release()
         r.guides_slot.release()
+        r.composite_slot.release()
         r.gpu.close()
         r.gpu = GpuState.empty()
         r.has_gpu = false
@@ -1114,6 +1128,19 @@ pub fn SceneRenderer.prepare_frame_images_from_project(
     project_dir: str,
     frame: EvaluatedFrame,
 ) needs { Wgpu, Memory, WgpuCallbacks, text.TextFfi, std.Unsafe, std.sys.Fs, std.sys.Stdio } fails { RenderError } {
+    if frame.needs_compositing() {
+        r.prepare_drawn_layers(queue, project_dir, composite_plan(frame)?.frame)?
+    } else {
+        r.prepare_drawn_layers(queue, project_dir, frame)?
+    }
+}
+
+priv fn SceneRenderer.prepare_drawn_layers(
+    mut r: SceneRenderer,
+    queue: u64,
+    project_dir: str,
+    frame: EvaluatedFrame,
+) needs { Wgpu, Memory, WgpuCallbacks, text.TextFfi, std.Unsafe, std.sys.Fs, std.sys.Stdio } fails { RenderError } {
     if !r.has_gpu { fail RenderError.DeviceNotInitialized }
     r.gpu.check_alive(queue)?
     r.gpu.frames += 1u64
@@ -1159,12 +1186,11 @@ fn resolve_yuv_lookup_key(g: GpuState, frame: EvaluatedFrame, vid: EvaluatedVide
     } else {
         false
     }
-    let media_count: u64 = 0u64
+    let clips: Set<str> = Set.new()
     for l in frame.layers {
-        if l is .Video(v) {
-            if v.media_id == vid.media_id { media_count += 1u64 }
-        }
+        if l is .Video(v) && v.media_id == vid.media_id { let _ = clips.insert(yuv_layer_cache_key(v.track_id, v.clip_id)) }
     }
+    let media_count = clips.len()
     if !has_composite && media_count == 1u64 && g.yuv_textures.contains(vid.media_id) {
         vid.media_id.clone()
     } else {
@@ -1244,30 +1270,70 @@ pub fn SceneRenderer.render_frame_into_pass_with_guides(
         r.gpu.white_uploaded = true
     }
 
-    // Reserve uniform buffer slots up front so buffers never reallocate mid-pass.
+    // A frame with blend modes or mattes also draws the sources of the mattes, and all of it somewhere else first.
+    let plan: Option<CompositePlan> = if frame.needs_compositing() { .Some(composite_plan(frame)?) } else { .None }
+    let guide_slots = r.guides_slot.uniform_slots_needed(active_guide_count)
+    if plan is .Some(p) {
+        r.reserve_draws(p.frame, offscreen_params(params), guide_slots + p.pass_count())?
+    } else {
+        r.reserve_draws(frame, params, guide_slots)?
+    }
+
+    Wgpu.set_scissor(pass, sc[0], sc[1], sc[2], sc[3])
+
+    if plan is .Some(p) {
+        r.draw_composited(queue, pass, p, params, sc)?
+    } else {
+        // 1. Background quad covering the viewport slot.
+        r.draw_background(queue, pass, frame, params)
+        // 2. Visible layers in painter's order (shapes, images, video + modular R3/R5 slots).
+        for i in 0..frame.layers.len() { r.draw_layer(queue, pass, frame, i, params)? }
+    }
+
+    // 3. R6 slot: optional non-exported geometric guide overlays drawn on top of all layers.
+    if active_guide_count > 0u64 {
+        if guides is .Some(cfg) {
+            let srgb_flag: f32 = if params.srgb_blend { 1.0 } else { 0.0 }
+            let slot_opacity = std.f32.clamp(params.opacity, 0.0, 1.0)
+            let rgba_pipeline = r.gpu.ensure_rgba_pipeline(params.format)
+            r.guides_slot.draw_guides(mut r.gpu, queue, pass, rgba_pipeline, frame.canvas_width, frame.canvas_height, params, slot_opacity, srgb_flag, cfg)
+        }
+    }
+}
+
+/// Reserves the uniform slots of the background, of every layer of `frame` once and of `more` draws, so that no
+/// buffer is replaced within a pass, and makes the pipelines and effects for `params.format`.
+priv fn SceneRenderer.reserve_draws(
+    mut r: SceneRenderer,
+    frame: EvaluatedFrame,
+    params: ViewportDrawParams,
+    more: u32,
+) needs { Wgpu, Memory, WgpuCallbacks, std.Unsafe } fails { RenderError } {
     let shape_draws: u32 = 0u32
     for l in frame.layers {
         if l is .Shape(_) { shape_draws += 1u32 }
     }
-    let guide_slots = r.guides_slot.uniform_slots_needed(active_guide_count)
-    let layer_draws_needed = frame.layers.len().to_u32() + 1u32 + guide_slots
+    let layer_draws_needed = frame.layers.len().to_u32() + 1u32 + more
     r.gpu.ensure_uniform_slots(r.gpu.next_uniform_slot + layer_draws_needed)?
     r.gpu.ensure_shape_uniform_slots(r.gpu.next_shape_uniform_slot + shape_draws)?
 
-    // Pre-warm RGBA, YUV, and Shape pipelines for `params.format`.
+    let _ = r.gpu.ensure_rgba_pipeline(params.format)
+    let _ = r.gpu.ensure_yuv_pipeline(params.format)
+    let _ = r.gpu.ensure_shape_pipeline(params.format)
+    r.effects_slot.prepare_pass_effects(mut r.gpu, frame, params, r.skip_unimplemented_slots)?
+}
+
+/// Draws the background of the canvas.
+fn SceneRenderer.draw_background(
+    mut r: SceneRenderer,
+    queue: u64,
+    pass: u64,
+    frame: EvaluatedFrame,
+    params: ViewportDrawParams,
+) needs { Wgpu, Memory, std.Unsafe } {
     let rgba_pipeline = r.gpu.ensure_rgba_pipeline(params.format)
-    let yuv_pipeline = r.gpu.ensure_yuv_pipeline(params.format)
-    let shape_pipeline = r.gpu.ensure_shape_pipeline(params.format)
-
-    let skip = r.skip_unimplemented_slots
-    r.effects_slot.prepare_pass_effects(mut r.gpu, frame, params, skip)?
-
-    Wgpu.set_scissor(pass, sc[0], sc[1], sc[2], sc[3])
-
     let srgb_flag: f32 = if params.srgb_blend { 1.0 } else { 0.0 }
     let slot_opacity = std.f32.clamp(params.opacity, 0.0, 1.0)
-
-    // 1. Background quad covering the viewport slot.
     let bg_corners = compute_canvas_quad_ndc(frame.canvas_width, frame.canvas_height, params)
     let bg_tint: [f32; 4] = [frame.background.r, frame.background.g, frame.background.b, frame.background.a]
     let bg_flags: [f32; 4] = [slot_opacity, srgb_flag, 0.0, 0.0]
@@ -1277,82 +1343,83 @@ pub fn SceneRenderer.render_frame_into_pass_with_guides(
     Wgpu.set_bind_group(pass, 0u32, r.gpu.uniform_bind_group, 1u64, bg_offs)
     Wgpu.set_bind_group_static(pass, 1u32, r.gpu.white_bind_group, 0u64, 0u64)
     Wgpu.draw(pass, 6u32, 1u32, 0u32, 0u32)
+}
 
-    // 2. Visible layers in painter's order (shapes, images, video + modular R3/R5 slots).
-    let layer_idx: u64 = 0u64
-    while layer_idx < frame.layers.len() {
-        let layer = frame.layers[layer_idx]
-        match layer {
-            .Image(img) => {
-                let .Some(cached_tex) = r.gpu.textures.get_view(img.media_id) else {
-                    fail RenderError.MissingUploadedTexture { media_id: img.media_id.clone() }
-                }
-                let tex_bg = cached_tex.bind_group
-                let corners = compute_quad_ndc(
-                    img.transform, img.source_width, img.source_height,
-                    frame.canvas_width, frame.canvas_height, params,
-                )
-                let tint: [f32; 4] = [1.0, 1.0, 1.0, 1.0]
-                let flags: [f32; 4] = [std.f32.clamp(img.opacity * slot_opacity, 0.0, 1.0), srgb_flag, 0.0, 0.0]
-                let off = r.gpu.write_layer_uniform(queue, corners, tint, flags)
-                let offs: [u32; 1] = [off]
-                Wgpu.set_pipeline(pass, rgba_pipeline)
-                Wgpu.set_bind_group(pass, 0u32, r.gpu.uniform_bind_group, 1u64, offs)
-                Wgpu.set_bind_group_static(pass, 1u32, tex_bg, 0u64, 0u64)
-                Wgpu.draw(pass, 6u32, 1u32, 0u32, 0u32)
-            },
-            .Video(vid) => {
-                let lookup_key = resolve_yuv_lookup_key(r.gpu, frame, vid)?
-                let .Some(cached_yuv) = r.gpu.yuv_textures.get_view(lookup_key) else {
-                    fail RenderError.MissingUploadedTexture { media_id: lookup_key }
-                }
-                let yuv_bg = cached_yuv.bind_group
-                let space_flag: f32 = match cached_yuv.color_space { .Bt709 => 0.0, .Bt601 => 1.0 }
-                let range_flag: f32 = match cached_yuv.color_range { .Limited => 0.0, .Full => 1.0 }
-                let corners = compute_quad_ndc(
-                    vid.transform, vid.source_width, vid.source_height,
-                    frame.canvas_width, frame.canvas_height, params,
-                )
-                let tint: [f32; 4] = [1.0, 1.0, 1.0, 1.0]
-                let flags: [f32; 4] = [std.f32.clamp(vid.opacity * slot_opacity, 0.0, 1.0), srgb_flag, space_flag, range_flag]
-                let off = r.gpu.write_layer_uniform(queue, corners, tint, flags)
-                let offs: [u32; 1] = [off]
-                Wgpu.set_pipeline(pass, yuv_pipeline)
-                Wgpu.set_bind_group(pass, 0u32, r.gpu.uniform_bind_group, 1u64, offs)
-                Wgpu.set_bind_group_static(pass, 1u32, yuv_bg, 0u64, 0u64)
-                Wgpu.draw(pass, 6u32, 1u32, 0u32, 0u32)
-            },
-            .Shape(sh) => {
-                let off = r.gpu.write_shape_uniform(queue, sh, frame.canvas_width, frame.canvas_height, params, slot_opacity, srgb_flag)?
-                let offs: [u32; 1] = [off]
-                Wgpu.set_pipeline(pass, shape_pipeline)
-                Wgpu.set_bind_group(pass, 0u32, r.gpu.shape_uniform_bind_group, 1u64, offs)
-                Wgpu.draw(pass, 6u32, 1u32, 0u32, 0u32)
-            },
-            // R3 slot: canvas text & animated captions
-            .Text(tx) => if r.effects_slot.has_test_label(tx.layer_id) {
-                r.effects_slot.draw_test_label(mut r.gpu, queue, pass, rgba_pipeline, tx.layer_id, tx.transform, tx.opacity, frame.canvas_width, frame.canvas_height, params, slot_opacity, srgb_flag)?
-            } else {
-                r.text_slot.draw_text(mut r.gpu, queue, pass, rgba_pipeline, tx, frame.canvas_width, frame.canvas_height, params, slot_opacity, srgb_flag, skip)?
-            },
-            .Caption(cp) => if r.effects_slot.has_test_label(cp.track_id) {
-                r.effects_slot.draw_test_label(mut r.gpu, queue, pass, rgba_pipeline, cp.track_id, cp.transform, cp.opacity, frame.canvas_width, frame.canvas_height, params, slot_opacity, srgb_flag)?
-            } else {
-                r.text_slot.draw_caption(mut r.gpu, queue, pass, rgba_pipeline, cp, frame.canvas_width, frame.canvas_height, params, slot_opacity, srgb_flag, skip)?
-            },
-            // R5 slot: built-in shader filters & clip-to-clip transitions
-            .Filtered(fl) => r.effects_slot.draw_filtered(mut r.gpu, queue, pass, layer_idx, fl, frame, params, slot_opacity, srgb_flag, skip)?,
-            .Transition(tr) => r.effects_slot.draw_transition(mut r.gpu, queue, pass, layer_idx, tr, frame, params, slot_opacity, srgb_flag, skip)?,
-            .Audio(_) => {},
-        }
-        layer_idx += 1u64
-    }
-
-    // 3. R6 slot: optional non-exported geometric guide overlays drawn on top of all layers.
-    if active_guide_count > 0u64 {
-        if guides is .Some(cfg) {
-            r.guides_slot.draw_guides(mut r.gpu, queue, pass, rgba_pipeline, frame.canvas_width, frame.canvas_height, params, slot_opacity, srgb_flag, cfg)
-        }
+/// Draws the layer at `layer_idx`, over what the pass has already.
+fn SceneRenderer.draw_layer(
+    mut r: SceneRenderer,
+    queue: u64,
+    pass: u64,
+    frame: EvaluatedFrame,
+    layer_idx: u64,
+    params: ViewportDrawParams,
+) needs { Wgpu, Memory, WgpuCallbacks, std.Unsafe } fails { RenderError } {
+    let rgba_pipeline = r.gpu.ensure_rgba_pipeline(params.format)
+    let srgb_flag: f32 = if params.srgb_blend { 1.0 } else { 0.0 }
+    let slot_opacity = std.f32.clamp(params.opacity, 0.0, 1.0)
+    let skip = r.skip_unimplemented_slots
+    match frame.layers[layer_idx] {
+        .Image(img) => {
+            let .Some(cached_tex) = r.gpu.textures.get_view(img.media_id) else {
+                fail RenderError.MissingUploadedTexture { media_id: img.media_id.clone() }
+            }
+            let tex_bg = cached_tex.bind_group
+            let corners = compute_quad_ndc(
+                img.transform, img.source_width, img.source_height,
+                frame.canvas_width, frame.canvas_height, params,
+            )
+            let tint: [f32; 4] = [1.0, 1.0, 1.0, 1.0]
+            let flags: [f32; 4] = [std.f32.clamp(img.opacity * slot_opacity, 0.0, 1.0), srgb_flag, 0.0, 0.0]
+            let off = r.gpu.write_layer_uniform(queue, corners, tint, flags)
+            let offs: [u32; 1] = [off]
+            Wgpu.set_pipeline(pass, rgba_pipeline)
+            Wgpu.set_bind_group(pass, 0u32, r.gpu.uniform_bind_group, 1u64, offs)
+            Wgpu.set_bind_group_static(pass, 1u32, tex_bg, 0u64, 0u64)
+            Wgpu.draw(pass, 6u32, 1u32, 0u32, 0u32)
+        },
+        .Video(vid) => {
+            let lookup_key = resolve_yuv_lookup_key(r.gpu, frame, vid)?
+            let .Some(cached_yuv) = r.gpu.yuv_textures.get_view(lookup_key) else {
+                fail RenderError.MissingUploadedTexture { media_id: lookup_key }
+            }
+            let yuv_bg = cached_yuv.bind_group
+            let space_flag: f32 = match cached_yuv.color_space { .Bt709 => 0.0, .Bt601 => 1.0 }
+            let range_flag: f32 = match cached_yuv.color_range { .Limited => 0.0, .Full => 1.0 }
+            let corners = compute_quad_ndc(
+                vid.transform, vid.source_width, vid.source_height,
+                frame.canvas_width, frame.canvas_height, params,
+            )
+            let tint: [f32; 4] = [1.0, 1.0, 1.0, 1.0]
+            let flags: [f32; 4] = [std.f32.clamp(vid.opacity * slot_opacity, 0.0, 1.0), srgb_flag, space_flag, range_flag]
+            let off = r.gpu.write_layer_uniform(queue, corners, tint, flags)
+            let offs: [u32; 1] = [off]
+            Wgpu.set_pipeline(pass, r.gpu.ensure_yuv_pipeline(params.format))
+            Wgpu.set_bind_group(pass, 0u32, r.gpu.uniform_bind_group, 1u64, offs)
+            Wgpu.set_bind_group_static(pass, 1u32, yuv_bg, 0u64, 0u64)
+            Wgpu.draw(pass, 6u32, 1u32, 0u32, 0u32)
+        },
+        .Shape(sh) => {
+            let off = r.gpu.write_shape_uniform(queue, sh, frame.canvas_width, frame.canvas_height, params, slot_opacity, srgb_flag)?
+            let offs: [u32; 1] = [off]
+            Wgpu.set_pipeline(pass, r.gpu.ensure_shape_pipeline(params.format))
+            Wgpu.set_bind_group(pass, 0u32, r.gpu.shape_uniform_bind_group, 1u64, offs)
+            Wgpu.draw(pass, 6u32, 1u32, 0u32, 0u32)
+        },
+        // R3 slot: canvas text & animated captions
+        .Text(tx) => if r.effects_slot.has_test_label(tx.layer_id) {
+            r.effects_slot.draw_test_label(mut r.gpu, queue, pass, rgba_pipeline, tx.layer_id, tx.transform, tx.opacity, frame.canvas_width, frame.canvas_height, params, slot_opacity, srgb_flag)?
+        } else {
+            r.text_slot.draw_text(mut r.gpu, queue, pass, rgba_pipeline, tx, frame.canvas_width, frame.canvas_height, params, slot_opacity, srgb_flag, skip)?
+        },
+        .Caption(cp) => if r.effects_slot.has_test_label(cp.track_id) {
+            r.effects_slot.draw_test_label(mut r.gpu, queue, pass, rgba_pipeline, cp.track_id, cp.transform, cp.opacity, frame.canvas_width, frame.canvas_height, params, slot_opacity, srgb_flag)?
+        } else {
+            r.text_slot.draw_caption(mut r.gpu, queue, pass, rgba_pipeline, cp, frame.canvas_width, frame.canvas_height, params, slot_opacity, srgb_flag, skip)?
+        },
+        // R5 slot: built-in shader filters & clip-to-clip transitions
+        .Filtered(fl) => r.effects_slot.draw_filtered(mut r.gpu, queue, pass, layer_idx, fl, frame, params, slot_opacity, srgb_flag, skip)?,
+        .Transition(tr) => r.effects_slot.draw_transition(mut r.gpu, queue, pass, layer_idx, tr, frame, params, slot_opacity, srgb_flag, skip)?,
+        .Audio(_) => {},
     }
 }
 

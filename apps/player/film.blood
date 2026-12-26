@@ -244,7 +244,8 @@ fn read_film(project: zonda.doc.Project, project_dir: str, composition: str, qui
     let stills: Vec<FilmPhoto> = []
     if project.compositions.get_view(composition) is .Some(c) && c.body is .Timed { timeline } {
         for track in timeline.tracks {
-            if !track.visible || !(track.kind is .Video) { continue }
+            // A hidden track is still seen through the clips that it cuts out.
+            if !(track.visible || timeline.is_matte_source(track.id)) || !(track.kind is .Video) { continue }
             for clip in track.clips {
                 // A photo has no lane: no decoder may open its file.
                 if project.media.get_view(clip.media_id) is .Some(m) && m.kind is .Image {
@@ -493,16 +494,23 @@ fn lay_source(mut s: zonda.doc.EvaluatedVisualSource, l: LaidClip) {
 
 fn lay_in(mut frame: zonda.doc.EvaluatedFrame, l: LaidClip) {
     let laid: Vec<zonda.doc.EvaluatedLayer> = []
-    for layer in move std.mem.replace(mut frame.layers, []) {
-        laid.push(match move layer {
-            .Video(v) => { if v.track_id == l.track && v.clip_id == l.clip { v.transform = l.transform }; .Video(move v) }
-            .Image(i) => { if i.layer_id == l.clip { i.transform = l.transform }; .Image(move i) }
-            .Filtered(one) => { lay_source(mut one.source, l); .Filtered(move one) }
-            .Transition(one) => { lay_source(mut one.from.source, l); lay_source(mut one.to.source, l); .Transition(move one) }
-            other => move other
-        })
-    }
+    for layer in move std.mem.replace(mut frame.layers, []) { laid.push(laid_layer(move layer, l)) }
     frame.layers = laid
+    let read: Vec<zonda.doc.EvaluatedMatteSource> = []
+    for one in move std.mem.replace(mut frame.matte_sources, []) {
+        read.push(zonda.doc.EvaluatedMatteSource { layer: laid_layer(one.layer.clone(), l), matte: one.matte })
+    }
+    frame.matte_sources = read
+}
+
+fn laid_layer(move layer: zonda.doc.EvaluatedLayer, l: LaidClip) -> zonda.doc.EvaluatedLayer {
+    match move layer {
+        .Video(v) => { if v.track_id == l.track && v.clip_id == l.clip { v.transform = l.transform }; .Video(move v) }
+        .Image(i) => { if i.layer_id == l.clip { i.transform = l.transform }; .Image(move i) }
+        .Filtered(one) => { lay_source(mut one.source, l); .Filtered(move one) }
+        .Transition(one) => { lay_source(mut one.from.source, l); lay_source(mut one.to.source, l); .Transition(move one) }
+        other => move other
+    }
 }
 
 /// The canvas of the composition with nothing on it.
@@ -525,23 +533,43 @@ fn empty_frame(project: zonda.doc.Project, composition: str) -> zonda.doc.Evalua
 fn Film.take_pictures(mut f: Film, move frame: zonda.doc.EvaluatedFrame, t: i64) -> FilmFrame needs { Media, render.Wgpu, render.Memory, render.WgpuCallbacks, std.Unsafe } {
     let r = FilmFrame { seen: frame, uploaded: 0, ready: true, missing: false, on: -1 }
     r.seen.time = zonda.time.ZERO
-    let kept: Vec<zonda.doc.EvaluatedLayer> = []
+    let kept: Vec<bool> = []
+    let layers: Vec<zonda.doc.EvaluatedLayer> = []
     for layer in move std.mem.replace(mut r.seen.layers, []) {
-        match move layer {
-            .Audio(_) => {},
-            .Video(v) => if f.find_picture(mut v, t, mut r) { kept.push(.Video(move v)) },
-            .Image(img) => if f.awaits_photo(img) { r.ready = false; r.missing = true } else { kept.push(.Image(move img)) },
-            .Filtered(l) => if f.find_source(mut l.source, t, mut r) { kept.push(.Filtered(move l)) },
-            .Transition(l) => {
-                let from = f.find_source(mut l.from.source, t, mut r)
-                if f.find_source(mut l.to.source, t, mut r) && from { kept.push(.Transition(move l)) }
-            },
-            other => kept.push(move other),
-        }
+        kept.push(f.find_layer(mut layer, t, mut r))
+        layers.push(move layer)
     }
-    r.seen.layers = kept
+    r.seen.layers = layers
+    r.seen.keep_layers(kept)
+    // A source without its picture cuts like one that draws nothing.
+    let sources: Vec<zonda.doc.EvaluatedMatteSource> = []
+    let gone: Set<u64> = Set.new()
+    for one in move std.mem.replace(mut r.seen.matte_sources, []) {
+        let layer = one.layer.clone()
+        if !f.find_layer(mut layer, t, mut r) { let _ = gone.insert(sources.len()) }
+        sources.push(zonda.doc.EvaluatedMatteSource { layer, matte: one.matte })
+    }
+    r.seen.matte_sources = sources
+    if !gone.is_empty() { r.seen.drop_matte_sources(gone) }
     r.on = std.num.max(r.on, 0)
     r
+}
+
+/// Whether there is something to draw of the layer. Sounds are heard, not drawn.
+fn Film.find_layer(mut f: Film, mut layer: zonda.doc.EvaluatedLayer, t: i64, mut r: FilmFrame) -> bool needs { Media, render.Wgpu, render.Memory, render.WgpuCallbacks, std.Unsafe } {
+    match layer.clone() {
+        .Audio(_) => false,
+        .Video(v) => { let found = f.find_picture(mut v, t, mut r); layer = .Video(move v); found },
+        .Image(img) => if f.awaits_photo(img) { r.ready = false; r.missing = true; false } else { true },
+        .Filtered(l) => { let found = f.find_source(mut l.source, t, mut r); layer = .Filtered(move l); found },
+        .Transition(l) => {
+            let from = f.find_source(mut l.from.source, t, mut r)
+            let to = f.find_source(mut l.to.source, t, mut r)
+            layer = .Transition(move l)
+            from && to
+        },
+        _ => true,
+    }
 }
 
 fn Film.find_source(mut f: Film, mut s: zonda.doc.EvaluatedVisualSource, t: i64, mut r: FilmFrame) -> bool needs { Media, render.Wgpu, render.Memory, render.WgpuCallbacks, std.Unsafe } {
@@ -722,6 +750,8 @@ fn Film.draw(mut f: Film, project: zonda.doc.Project, move seen: zonda.doc.Evalu
         let first = f.fault.clone()
         let bare = seen.clone()
         bare.layers = []
+        bare.compositing = []
+        bare.matte_sources = []
         drew = f.paint(render.EvaluatedFrame.from_doc(bare), view, mut sh)
         f.fault = first
     }

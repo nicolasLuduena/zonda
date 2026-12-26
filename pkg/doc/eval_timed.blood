@@ -143,6 +143,8 @@ priv fn eval_timed_timeline(
     let caption_styles_ext = read_caption_styles_ext(project)?
     let shader_effects_ext = read_shader_effects_ext(project)?
     let evaluated_layers: Vec<EvaluatedLayer> = []
+    let compositing: Vec<LayerCompositing> = []
+    let mattes = TimedMattes {}
 
     // Collect active clip-to-clip transitions at tick `t` (both tracks must be visible).
     let transition_emit_map: Map<EvalClipKey, ActiveClipTransition> = Map.new()
@@ -267,6 +269,12 @@ priv fn eval_timed_timeline(
                     timeline.width,
                     timeline.height,
                 )? is .Some(layer) {
+                    if caption_layer_clip(track, layer) is .Some(clip) {
+                        note_clip_compositing(
+                            project, composition_id, timeline, clip, t, evaluated_layers.len(),
+                            caption_styles_ext, shader_effects_ext, policy, mut skipped, mut mattes, mut compositing,
+                        )?
+                    }
                     evaluated_layers.push(move layer)
                 }
                 continue
@@ -282,6 +290,11 @@ priv fn eval_timed_timeline(
                 clip_id: clip.id.clone(),
             }
             if transition_skip_set.contains(clip_key) { continue }
+            // A transition is one picture: it goes by the clip of the two that is on the upper track.
+            note_clip_compositing(
+                project, composition_id, timeline, clip, t, evaluated_layers.len(),
+                caption_styles_ext, shader_effects_ext, policy, mut skipped, mut mattes, mut compositing,
+            )?
 
             if transition_emit_map.get_view(clip_key) is .Some(active_tr) {
                 if shader_effects_ext is .Some(shader_ext) {
@@ -472,7 +485,124 @@ priv fn eval_timed_timeline(
         output_height,
         background: timeline.background,
         layers: move evaluated_layers,
+        compositing: move compositing,
+        matte_sources: move mattes.sources,
     }
+}
+
+/// The matte sources of a frame so far, and the place of each source track among them. None: nothing of it plays.
+priv struct TimedMattes {
+    sources: Vec<EvaluatedMatteSource> = []
+    places: Map<str, Option<u64>> = Map.new()
+}
+
+/// Notes how the layer at `place` joins what is under it, when its clip says anything about that.
+priv fn note_clip_compositing(
+    project: Project,
+    composition_id: str,
+    timeline: Timeline,
+    clip: Clip,
+    t: zonda.time.Ticks,
+    place: u64,
+    caption_styles_ext: Option<AppliedCaptionStylesExt>,
+    shader_effects_ext: Option<AppliedShaderEffectsExt>,
+    policy: EffectPolicy,
+    mut skipped: Vec<SkippedEffect>,
+    mut mattes: TimedMattes,
+    mut compositing: Vec<LayerCompositing>,
+) fails { DocError } {
+    let matte = eval_clip_matte(project, composition_id, timeline, clip, t, caption_styles_ext, shader_effects_ext, policy, mut skipped, mut mattes)?
+    if clip.blend_mode != .Normal || matte is .Some(_) {
+        compositing.push(LayerCompositing { layer: place, blend_mode: clip.blend_mode, matte })
+    }
+}
+
+/// The matte of a clip at `t`. The source is the clip of the source track that plays at `t`, drawn as it is without
+/// any transition. `Timeline.validate_mattes` has seen to it that the sources of sources end.
+priv fn eval_clip_matte(
+    project: Project,
+    composition_id: str,
+    timeline: Timeline,
+    clip: Clip,
+    t: zonda.time.Ticks,
+    caption_styles_ext: Option<AppliedCaptionStylesExt>,
+    shader_effects_ext: Option<AppliedShaderEffectsExt>,
+    policy: EffectPolicy,
+    mut skipped: Vec<SkippedEffect>,
+    mut mattes: TimedMattes,
+) -> Option<EvaluatedMatte> fails { DocError } {
+    let .Some(matte) = clip.track_matte else { return .None }
+    if mattes.places.lookup(matte.source_id) is .Some(known) {
+        return .Some(EvaluatedMatte { mode: matte.mode, source: known })
+    }
+    let .Some(track_idx) = find_track_idx_opt(timeline.tracks, matte.source_id) else {
+        fail .MissingReference { kind: "track_matte source track", id: matte.source_id.clone() }
+    }
+    let track = timeline.tracks[track_idx]
+    // The effects of a source that is also drawn are told of there.
+    let unseen: Vec<SkippedEffect> = []
+    let found = eval_track_source(project, composition_id, timeline, track, t, caption_styles_ext, shader_effects_ext, policy, mut unseen)?
+    if !track.visible { for one in unseen { skipped.push(one.clone()) } }
+    let place: Option<u64> = match move found {
+        .Some((layer, clip_idx)) => {
+            let own = eval_clip_matte(
+                project, composition_id, timeline, track.clips[clip_idx], t,
+                caption_styles_ext, shader_effects_ext, policy, mut skipped, mut mattes,
+            )?
+            mattes.sources.push(EvaluatedMatteSource { layer: move layer, matte: own })
+            .Some(mattes.sources.len() - 1)
+        },
+        .None => .None,
+    }
+    mattes.places.insert(matte.source_id.clone(), place)
+    .Some(EvaluatedMatte { mode: matte.mode, source: place })
+}
+
+/// What a track draws at `t`, whether it is visible or not, and which of its clips says so.
+priv fn eval_track_source(
+    project: Project,
+    composition_id: str,
+    timeline: Timeline,
+    track: Track,
+    t: zonda.time.Ticks,
+    caption_styles_ext: Option<AppliedCaptionStylesExt>,
+    shader_effects_ext: Option<AppliedShaderEffectsExt>,
+    policy: EffectPolicy,
+    mut skipped: Vec<SkippedEffect>,
+) -> Option<(EvaluatedLayer, u64)> fails { DocError } {
+    if track.kind is .Caption && caption_styles_ext is .Some(cap_ext)
+        && cap_ext.track_style(composition_id, track.id) is .Some(binding)
+        && (binding.track_style.is_some() || binding.clip_styles.len() > 0)
+    {
+        let styled = eval_styled_caption_track(project, track.id, track.clips, binding, t, timeline.width, timeline.height)?
+        let .Some(layer) = move styled else { return .None }
+        let .Some(clip) = caption_layer_clip(track, layer) else { return .None }
+        let .Some(at) = find_clip_idx_opt(track.clips, clip.id) else { return .None }
+        return .Some((move layer, at))
+    }
+    for at in 0..track.clips.len() {
+        let clip = track.clips[at]
+        if !clip.timeline_range()?.contains(t) { continue }
+        let source = eval_timed_clip_visual_source(project, track.id, track.kind, clip, t, timeline.width, timeline.height)?
+        let filters = match shader_effects_ext {
+            .Some(ext) => evaluate_clip_filters_with_policy(ext, composition_id, track.id, clip.id, policy, mut skipped)?,
+            .None => [],
+        }
+        return .Some((wrap_visual_source_with_filters(move source, move filters), at))
+    }
+    .None
+}
+
+/// The clip that a styled caption goes by: the word being said, or the first of the phrase between two words. Its
+/// place and opacity come from the same one.
+priv fn caption_layer_clip(track: Track, layer: EvaluatedLayer) -> Option<Clip> {
+    let id = match layer {
+        .Caption(c) => c.active_clip_id.clone() ?? (if c.words.is_empty() { "" } else { c.words[0].clip_id.clone() }),
+        .Text(txt) => txt.layer_id.clone(),
+        _ => "",
+    }
+    let .Some(at) = find_clip_idx_opt(track.clips, id) else { return .None }
+    .Some(track.clips[at].clone())
 }
 
 priv fn eval_styled_caption_track(
