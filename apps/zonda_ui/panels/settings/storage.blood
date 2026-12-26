@@ -1,4 +1,4 @@
-/// Media & Storage: what the person decides for all projects, which the daemon keeps, and the room that Zonda takes
+/// Media & Storage, and all that the daemon keeps for every project (`Preferences`): what the person decides for all projects, which the daemon keeps, and the room that Zonda takes
 /// on the disk. Here is what the daemon said last, and what is asked of it.
 namespace zonda_ui.panels.settings
 
@@ -13,7 +13,7 @@ const STORAGE_ROUTE: str = "/v1/settings/storage"
 const CLEAR_ROUTE: str = "/v1/settings/storage/clear-cache"
 
 /// How the names of the texts to read begin in this section.
-priv const STORAGE_TEXT: str = "settings-storage-"
+const STORAGE_TEXT: str = "settings-storage-"
 const FOLDER_TEXT: str = "settings-storage-folder-path"
 
 /// Where what came of something is said.
@@ -34,6 +34,14 @@ pub struct Preferences {
     smart_media_policy: str = "copy_under_threshold"
     smart_media_copy_threshold_mb: u32 = 100
     live_reload_enabled: bool = true
+    default_photo_duration_ms: u32 = 3000
+    rotation_snap_deg: u32 = 15
+    snap_to_guides: bool = true
+    /// Where exports go instead of the project's own folder.
+    default_export_dir: Option<str> = .None
+    default_export_quality: str = "social"
+    auto_checkpoint_ai_turns: bool = true
+    max_auto_checkpoints: u32 = 20
 }
 
 @derive(Copy, Eq, Show, std.Json)
@@ -65,14 +73,13 @@ pub enum StorageMsg {
     Clear
 }
 
-pub fn is_storage_text(owner: str) -> bool { owner.starts_with(STORAGE_TEXT) }
-
-/// Asks for all that the section shows.
-fn State.load_storage(mut s: State, desk: zonda_ui.Desk, mut out: zonda_ui.Out) {
-    if !desk.is_connected() { return }
+/// Asks for all that the open section shows, if it is one that shows what the daemon says.
+fn State.load_open(mut s: State, desk: zonda_ui.Desk, mut out: zonda_ui.Out) {
+    let .Some(.Settings(at)) = desk.overlay else { return }
+    if !(at is .Storage | .Playback | .Exports) || !desk.is_connected() { return }
     s.storage.is_reading = true
     out.call(TAG_PREFERENCES, PREFERENCES_ROUTE)
-    load_use(desk, mut out)
+    if at is .Storage { load_use(desk, mut out) }
 }
 
 priv fn load_use(desk: zonda_ui.Desk, mut out: zonda_ui.Out) {
@@ -80,7 +87,7 @@ priv fn load_use(desk: zonda_ui.Desk, mut out: zonda_ui.Out) {
     else { out.call(TAG_STORAGE, STORAGE_ROUTE) }
 }
 
-priv fn State.change(mut s: State, at: str, body: str, mut out: zonda_ui.Out) {
+fn State.change(mut s: State, at: str, body: str, mut out: zonda_ui.Out) {
     // One after the other, so that what is shown is what was answered last.
     if s.storage.changing is .Some(_) || !s.storage.is_known { return }
     s.storage.is_reading = false
@@ -108,14 +115,14 @@ fn State.on_storage(mut s: State, msg: StorageMsg, desk: zonda_ui.Desk, mut out:
 
 /// Whether the event was about this section only.
 fn State.hear_storage(mut s: State, event: zonda_ui.Event, desk: zonda_ui.Desk, mut out: zonda_ui.Out) -> bool {
-    let is_open = desk.overlay == .Some(.Settings(.Storage))
     match event {
         .Picked { tag, paths } => {
             if tag == TAG_FOLDER && !paths.is_empty() { s.change(AT_FOLDER, "{\"default_projects_dir\":${zonda_ui.json_text(paths[0])}}", mut out) }
+            if tag == TAG_EXPORT_FOLDER && !paths.is_empty() { s.change(AT_EXPORT_FOLDER, "{\"default_export_dir\":${zonda_ui.json_text(paths[0])}}", mut out) }
             true
         }
         // Nothing that was asked before is answered any more, or it was about another project.
-        .Connected | .ProjectChanged => { s.storage = Storage { preferences: s.storage.preferences.clone() }; if is_open { s.load_storage(desk, mut out) }; false }
+        .Connected | .ProjectChanged => { s.storage = Storage { preferences: s.storage.preferences.clone() }; s.load_open(desk, mut out); false }
         .Disconnected => { s.storage.changing = .None; s.storage.is_clearing = false; false }
         .Refused { tag, .. } => { if tag == TAG_CLEAR { s.storage.is_clearing = false }; false }
         .Answer { tag, result } => s.hear_answer(tag, result, desk, mut out)
@@ -130,15 +137,16 @@ priv fn State.hear_answer(mut s: State, tag: str, result: Result<str, str>, desk
             s.storage.is_known = true
             if preferences_in(result) is .Some(now) { s.take_preferences(now, mut out) }
             // It goes by the defaults then, as is said here.
-            else { s.take_preferences(Preferences {}, mut out); s.say_at(AT_FOLDER, true, desk.say("settings-storage-unread")) }
+            else { s.take_preferences(Preferences {}, mut out); s.say_at(unread_at(desk), true, desk.say("settings-storage-unread")) }
         }
         what if what == TAG_CHANGE => {
             let at = std.mem.replace(mut s.storage.changing, .None) ?? AT_FOLDER
             if preferences_in(result) is .Some(now) { s.take_preferences(now, mut out) }
-            else { s.say_at(at, true, desk.say(if at == AT_FOLDER { "settings-projects-folder-failed" } else { "settings-storage-unsaved" })) }
+            else { s.say_at(at, true, desk.say(if at == AT_FOLDER { "settings-projects-folder-failed" } else if at == AT_EXPORT_FOLDER { "settings-export-folder-failed" } else { "settings-storage-unsaved" })) }
         }
         // The dialog of the system didn't open.
         what if what == TAG_FOLDER => if result is .Err(_) { s.say_at(AT_FOLDER, true, desk.say("settings-projects-folder-no-dialog")) }
+        what if what == TAG_EXPORT_FOLDER => if result is .Err(_) { s.say_at(AT_EXPORT_FOLDER, true, desk.say("settings-projects-folder-no-dialog")) }
         what if what == TAG_STORAGE => {
             let read: Option<StorageUse> = if result is .Ok(body) { try std.json.decode<StorageUse>(body) } else { .None }
             if read is .Some(used) { s.storage.used = .Some(used) } else { s.storage.used = .None; s.say_at(AT_USE, true, desk.say("settings-storage-unmeasured")) }
@@ -164,7 +172,7 @@ priv fn State.hear_answer(mut s: State, tag: str, result: Result<str, str>, desk
     true
 }
 
-priv fn preferences_in(result: Result<str, str>) -> Option<Preferences> {
+pub fn preferences_in(result: Result<str, str>) -> Option<Preferences> {
     let .Ok(body) = result else { return .None }
     let read: Option<Preferences> = try std.json.decode<Preferences>(body)
     read
@@ -179,7 +187,14 @@ pub fn chosen_projects_folder(body: str) -> Option<str> {
 priv fn State.take_preferences(mut s: State, now: Preferences, mut out: zonda_ui.Out) {
     // A part of the old path that is selected would go on saying it.
     if now.projects_dir != s.storage.preferences.projects_dir { out.ask(.SelectText(.Forget { owner: FOLDER_TEXT })) }
+    if now.default_export_dir != s.storage.preferences.default_export_dir { out.ask(.SelectText(.Forget { owner: EXPORT_FOLDER_TEXT })) }
     s.storage.preferences = now.clone()
+    out.ask(.GoBy(now.clone()))
+}
+
+/// In every section it is said beside the first setting that the preferences can't be read.
+priv fn unread_at(desk: zonda_ui.Desk) -> str {
+    match desk.overlay { .Some(.Settings(.Playback)) => AT_PHOTO, .Some(.Settings(.Exports)) => AT_EXPORT_FOLDER, _ => AT_FOLDER }
 }
 
 priv fn State.say_at(mut s: State, at: str, is_bad: bool, text: str) { s.said = .Some(Said { at: at.clone(), is_bad, text: text.clone() }) }

@@ -46,7 +46,7 @@ test "preferences are the defaults without a file, change one by one, and are th
         std.sys.Fs.make_dir_all("${root}/films")?
 
         let first = shown(facts)
-        assert first.status == 200 && first.body == "{\"default_projects_dir\":null,\"projects_dir\":${quoted("${root}/projects")},\"smart_media_policy\":\"copy_under_threshold\",\"smart_media_copy_threshold_mb\":100,\"live_reload_enabled\":true}"
+        assert first.status == 200 && first.body == "{\"default_projects_dir\":null,\"projects_dir\":${quoted("${root}/projects")},\"smart_media_policy\":\"copy_under_threshold\",\"smart_media_copy_threshold_mb\":100,\"live_reload_enabled\":true,\"default_photo_duration_ms\":3000,\"rotation_snap_deg\":15,\"snap_to_guides\":true,\"default_export_dir\":null,\"default_export_quality\":\"social\",\"auto_checkpoint_ai_turns\":true,\"max_auto_checkpoints\":20}"
         assert !std.sys.Fs.exists("${root}/config")?
 
         assert patched("{\"default_projects_dir\":${quoted("${root}/films")}}", facts).status == 200
@@ -67,6 +67,52 @@ test "preferences are the defaults without a file, change one by one, and are th
         assert again.projects_folder() == .Some("${root}/projects") && back.body.contains("always_link")
         assert asked_settings(.Post, PREFERENCES_PATH, "", "{}", facts).status == 405
         assert asked_settings(.Get, CLEAR_CACHE_PATH, "", "", facts).status == 405
+    }
+}
+
+test "photos, rotating, exports and checkpoints have preferences of their own, which old files don't know yet" {
+    provide { Machine } {
+        let td = std.test.TempDir.with_prefix("zondad_prefs_studio_")?
+        defer std.test.TempDir.close_quiet(move td)
+        let root = std.sys.Fs.resolve(td.path())?
+        let facts = settings_facts("${root}/config", "${root}/projects")
+        std.sys.Fs.make_dir_all("${root}/config")?
+        std.sys.Fs.make_dir_all("${root}/out")?
+        plant("${root}/file", 1)?
+        std.sys.Fs.symlink("${root}/out", "${root}/link")?
+        let file = "${root}/config/${PREFERENCES_FILE_NAME}"
+        // As the version before this one wrote it.
+        std.sys.Fs.write(file, std.bytes.of_str("{\"version\":1,\"default_projects_dir\":null,\"smart_media_policy\":\"always_copy\",\"smart_media_copy_threshold_mb\":100,\"live_reload_enabled\":false}"))?
+        assert load_preferences(facts.config_dir)? == (Preferences { smart_media_policy: .AlwaysCopy, live_reload_enabled: false })
+
+        for body in [
+            "{\"default_photo_duration_ms\":500}", "{\"default_photo_duration_ms\":60000}", "{\"rotation_snap_deg\":5}", "{\"rotation_snap_deg\":45}",
+            "{\"max_auto_checkpoints\":5}", "{\"max_auto_checkpoints\":100}", "{\"default_export_quality\":\"high\"}", "{\"default_export_quality\":\"small\"}",
+            "{\"snap_to_guides\":false,\"auto_checkpoint_ai_turns\":false,\"default_export_dir\":${quoted("${root}/out")}}",
+        ] { assert patched(body, facts).status == 200 }
+        let all = Preferences {
+            smart_media_policy: .AlwaysCopy, live_reload_enabled: false, default_photo_duration_ms: 60_000, rotation_snap_deg: 45, snap_to_guides: false,
+            default_export_dir: .Some("${root}/out"), default_export_quality: .Small, auto_checkpoint_ai_turns: false, max_auto_checkpoints: 100,
+        }
+        assert load_preferences(facts.config_dir)? == all
+        for body in [
+            "{\"default_photo_duration_ms\":499}", "{\"default_photo_duration_ms\":60001}", "{\"default_photo_duration_ms\":-1}", "{\"default_photo_duration_ms\":null}",
+            "{\"rotation_snap_deg\":0}", "{\"rotation_snap_deg\":10}", "{\"rotation_snap_deg\":\"15\"}", "{\"snap_to_guides\":1}",
+            "{\"max_auto_checkpoints\":4}", "{\"max_auto_checkpoints\":101}", "{\"auto_checkpoint_ai_turns\":null}",
+            "{\"default_export_quality\":\"best\"}", "{\"default_export_quality\":null}",
+            "{\"default_export_dir\":\"out\"}", "{\"default_export_dir\":\"\"}", "{\"default_export_dir\":\"${root}/../out\"}", "{\"default_export_dir\":\"${root}/out\\u0000\"}",
+            "{\"default_export_dir\":\"${root}/file\"}", "{\"default_export_dir\":\"${root}/missing\"}", "{\"default_export_dir\":\"${root}/link\"}",
+            "{\"snap_to_guides\":true,\"rotation_snap_deg\":7}",
+        ] {
+            assert patched(body, facts).status == 400
+            assert load_preferences(facts.config_dir)? == all
+        }
+        assert patched("{\"default_export_dir\":null}", facts).body.contains("\"default_export_dir\":null")
+        // What makes no sense in the file is not gone by either.
+        for field in ["\"default_photo_duration_ms\":0", "\"rotation_snap_deg\":1", "\"default_export_dir\":\"a\"", "\"default_export_quality\":\"x\"", "\"max_auto_checkpoints\":0"] {
+            std.sys.Fs.write(file, std.bytes.of_str("{\"version\":1,${field}}"))?
+            assert shown(facts).status == 409 && preferences_or_default(facts.config_dir) == Preferences {}
+        }
     }
 }
 

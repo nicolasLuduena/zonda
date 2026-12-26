@@ -101,7 +101,7 @@ Good to know:
 
 Light or dark, the panes' widths and the volume are in `<config dir>/window.json` (`window_settings.blood`). The shell writes it after a change, never while a splitter or the volume is held; a window always starts with its sound on; `--look` wins and isn't written. A missing or broken file gives the default. The drafts of copy docs have their own journal.
 
-What holds for all projects and not for the window (where new ones go, when media is copied, whether files are followed) is the daemon's: `preferences.json`, read and changed over `/v1/settings/preferences` (`panels/settings/storage.blood`).
+What holds for all projects and not for the window (where new ones go, when media is copied, whether files are followed, how long photos stay, how things rotate, where exports go, which versions are kept) is the daemon's: `preferences.json`, read and changed over `/v1/settings/preferences` (`panels/settings/storage.blood`, and `studio.blood` for the later ones). Panels read it in `desk.preferences`: it is asked for on connecting, and the settings say with `out.ask(.GoBy(now))` what the daemon answered since.
 
 ### Which AI answers
 
@@ -149,9 +149,9 @@ A program that runs without a window looks for agents only with `--check-agents`
 | `mask` | over the canvas pane (Ctrl+Shift+M) |
 | `compare` | `view_bar` and `view_overlay`, both drawn by `panels/canvas/view.blood` |
 | `palette` | the command bar's menu, over the window (Ctrl+K) |
-| `export` | over the window (Ctrl+E). Every export is a new file: the daemon picks the name. What a program says went wrong gets a sentence of its own in `words.blood` |
+| `export` | over the window (Ctrl+E). Every export is a new file: the daemon picks the name. What a program says went wrong gets a sentence of its own in `words.blood`. Folder and quality are those of `desk.preferences` unless the drawer chooses others, which holds until it closes |
 | `time_travel` | the versions, over the right side (Ctrl+Shift+H), leaving the canvas in view |
-| `settings` | over the window (Ctrl+,), with a project and without one. A section is a case of `Section` in `model.blood`; what the search finds is in `entries` there, and the list of keys in `shortcuts` |
+| `settings` | over the window (Ctrl+,), with a project and without one. A section is a case of `Section` in `model.blood`; what the search finds is in `entries` there, and the list of keys in `shortcuts`. While Canvas & Playback shows, `Shell.learn_health` looks up the graphics card and the sound's output, waiting for neither |
 | `providers` | `view_keys` and `view_jobs` in the settings, under Advanced (Ctrl+Shift+K); `view_chip` in the top bar |
 | `generate` | over the window (Ctrl+Shift+G, Ctrl+Shift+V) |
 

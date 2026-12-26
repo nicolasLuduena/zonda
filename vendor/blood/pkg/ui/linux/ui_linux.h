@@ -115,6 +115,8 @@ struct WGPUTextureImpl;
 // everything made on the last device must be made again. 0: no GPU, or it was lost. Ask before
 // every frame, because submitting to a lost device ends the program.
 uint64_t blood_linux_lend_gpu(uint64_t host, void **device, void **queue);
+// The WGPUAdapter of that device, to ask which graphics card it is. It stays the window's. 0: no GPU.
+uint64_t blood_linux_lent_adapter(uint64_t host, void **adapter);
 // Shows a WGPUTexture of that device in external slot 1..UI_MAX_EXTERNAL until it is replaced or
 // cleared (blood_ui_clear_external_texture). Any filterable 2D format that is not *Srgb, one sample
 // and one layer, usable as TextureBinding; texels premultiplied and sRGB-encoded. Render into it
@@ -335,6 +337,7 @@ void     ui_gpu_release_image(UiGpu *g, uint32_t image);
 bool     ui_gpu_upload_external_rgba(UiGpu *g, uint32_t slot, const uint8_t *px, uint64_t len, uint32_t w, uint32_t h, uint64_t row_bytes, bool bgra);
 bool     ui_gpu_upload_external_yuv420(UiGpu *g, uint32_t slot, const uint8_t *const planes[3], const uint32_t strides[3], uint32_t w, uint32_t h);
 uint64_t ui_gpu_lend(UiGpu *g, void **device, void **queue);
+void    *ui_gpu_adapter(UiGpu *g);
 bool     ui_gpu_show_texture(UiGpu *g, uint32_t slot, struct WGPUTextureImpl *texture);
 // Headless only: the last frame as an 8-bit straight-alpha sRGB PNG.
 UiText  *ui_gpu_text(UiGpu *g);
