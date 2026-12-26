@@ -37,7 +37,7 @@ No panel writes a corner, a gap, a letter size or a height as a number: it takes
 | Between panes, and to the window's edge | `SPACE_GAP` 8, from `pkg/layout` |
 | Letters | `TYPE_TINY_PT` 11, `TYPE_SMALL_PT` 12, `TYPE_UI_PT` and `TYPE_BODY_PT` 13, `TYPE_NAME_PT` and `TYPE_BAR_PT` 15, `TYPE_TITLE_PT` 18 |
 | Heights | `CONTROL_SM` 24 in rows, `CONTROL_MD` 28, `CONTROL_LG` 32 for fields, tabs, rows and the end of a form. `ROW_TWO_LINES` 48 |
-| Icons | `ICON_ARROW` 12 beside words, `ICON_ROW` 14 in a row and a button 24 high, `ICON_BUTTON` 16 in a larger button, `ICON_MAIN` 18 for Play |
+| Icons | `ICON_ARROW` 12 beside words, `ICON_ROW` 14 in a row and a button 24 high, `ICON_BUTTON` 16 in a larger button, `ICON_MAIN` 18 for a Play 32 high |
 | Lines | `OUTLINE_W` 2, `HAIRLINE_W` 1 |
 
 ## Shape and room
@@ -63,7 +63,7 @@ Every piece says its state in the same way (`apps/kit/states.blood`), in both lo
 | Chosen | `accent_soft` behind `text_primary`, also under the pointer |
 | Off | Words in `text_disabled`. A row, a tab and a quiet button have no fill, the others that of a button |
 
-What is filled with a strong colour (the main button, Play) draws back from the outline, which would not be seen on it.
+What is filled with a strong colour (the main button, Play) draws back from the outline, which would not be seen on it. What it stands on is seen between the two.
 
 ## Letters
 
