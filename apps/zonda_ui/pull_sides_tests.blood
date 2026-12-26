@@ -105,6 +105,61 @@ fn try_pull_sides(mut app: Shell, mut eye: Eye, orders: std.sync.Channel<Request
     app.panels.canvas.close_live(mut eye.sh)
 }
 
+/// The project has `revision` and the next change is made of it, in the same step: before any refresh.
+priv fn is_next_made(app: Shell, revision: u64) -> bool { revision_of(app) == revision && app.panels.canvas.keys.asked == 1 && app.panels.canvas.keys.waits.is_empty() }
+
+/// How far down the middle of the page is.
+priv fn page_middle(e: Eye) -> f32 { (e.slot()[1] + e.slot()[3] * 0.5).to_f32() }
+
+/// Arrow keys on the side of a text that come faster than the daemon answers. What waited is made of the exact size of
+/// the text too, and not of an estimate.
+fn try_pull_sides_by_key(mut app: Shell, mut eye: Eye, orders: std.sync.Channel<Request>, news: std.sync.Channel<News>, jobs: std.sync.Channel<PreviewJob>, answers: std.sync.Channel<PreviewAnswer>)
+    needs {
+        ui.WindowHost, ui.LinuxDesktop, std.sys.Clock, std.sys.Fs, std.sys.Stdio, player.Media, ui.LinuxGpu
+        render.Wgpu, render.Memory, render.WgpuCallbacks, text.TextFfi, std.Unsafe
+    } fails { Unmet } {
+    app.desk.dev_mode = true
+    app.do_ask(.Layers, .SelectDeliverable(.Some("deliv-deck")))
+    app.do_ask(.Layers, .SelectComposition { id: .Some("comp-deck"), page_id: .Some("two") })
+    eye.frames(mut app, orders, news, jobs, answers)
+    app.do_ask(.Layers, .SelectLayer(.Some("words")))
+    eye.frames(mut app, orders, news, jobs, answers)
+    let at = eye.point("canvas-handle-right", 0.5, 0.5)?
+    eye.down(mut app, at.0, at.1)
+    eye.scene.input(mut app, ui.Input.Up { x: at.0, y: at.1 })
+    eye.frames(mut app, orders, news, jobs, answers)
+    let (first, middle) = (eye.frame()?, page_middle(eye))
+    let limits = if app.panels.canvas.shaper.picked is .Some(k) && k.shaped is .Some(_) { k.limits } else { fail Unmet { what: "the text is shaped" } }
+    // Three lines instead of two, and then more than there is to take away.
+    for (more, least) in [(8u64, false), (30, true)] {
+        let revision = revision_of(app)
+        let high = eye.frame()?
+        for _ in 0u64..more + 1 { eye.scene.input(mut app, ui.Input.Key { key: .Left, mods: ui.Mods { shift: true } }); eye.refresh(mut app) }
+        sure(app.panels.canvas.keys.waits.len() == 1, "the others wait for the first")?
+        app.desk.headless = false
+        let until = std.sys.Clock.now() + 20_000_000_000
+        while !is_next_made(app, revision + 1) {
+            sure(std.sys.Clock.now() < until, "the first is answered")?
+            if app.pump(orders, news, mut eye.sh) { eye.scene.invalidate() }
+            if !is_next_made(app, revision + 1) { eye.refresh(mut app); std.sys.Clock.sleep(std.time.millis(2)) }
+        }
+        sure(app.panels.canvas.shaper.picked is .Some(k) && k.shaped is .Some(_) && k.limits == limits, "the text is still shaped")?
+        eye.rest(mut app)
+        let (pulled, during) = (eye.canvas()?, eye.frame()?)
+        eye.settle(mut app, pulled, revision + 2, orders, news)?
+        eye.frames(mut app, orders, news, jobs, answers)
+        let after = eye.frame()?
+        for i in 0u64..4 { sure((after[i] - during[i]).abs() < 0.6, "the frame stays, side $i: ${after[i]}, and was ${during[i]}")? }
+        // A strip says that the text leaves the page now, and with less room the whole page is elsewhere.
+        let down = page_middle(eye) - middle
+        sure((after[0] - first[0]).abs() < 0.6 && (after[1] - down - first[1]).abs() < 0.6 && after[3] - after[1] > high[3] - high[1] + 10.0, "the left side and the first line stay, and there are more lines")?
+        let .Some(width) = wraps_at(deck_layer(app, "words")) else { fail Unmet { what: "the text has a width" } }
+        sure((width == limits.0) == least, "it wraps at $width, and its widest word is ${limits.0}")?
+        sure(app.panels.canvas.shaper.picked is .Some(k) && k.shaped is .Some(_) && k.limits == limits && k.text.style.max_width == .Some(width), "it is shaped, and as wide as in the project")?
+    }
+    app.panels.canvas.close_live(mut eye.sh)
+}
+
 fn try_pull_clip_sides(mut app: Shell, mut eye: Eye, orders: std.sync.Channel<Request>, news: std.sync.Channel<News>, jobs: std.sync.Channel<PreviewJob>, answers: std.sync.Channel<PreviewAnswer>)
     needs {
         ui.WindowHost, ui.LinuxDesktop, std.sys.Clock, std.sys.Fs, std.sys.Stdio, player.Media, ui.LinuxGpu
@@ -160,6 +215,17 @@ test "a layer and a text are pulled at their sides and corners as the daemon dra
         frames.FramesFfi
     } {
         assert run_story(.PullSides) == 0
+    }
+}
+
+test "arrow keys on the side of a text that come before the answer wrap it as the daemon does, down to its widest word" {
+    provide {
+        ui.WindowHost, ui.LinuxDesktop, std.os.Libc, std.tasks.PoolTasks, std.sys.Env.Snapshot, std.sys.FsSys, std.sys.SystemFs, std.sys.SystemStdio
+        std.sys.SystemProcess, std.sys.Clock.Live, std.sys.Net.Live, std.sys.Poll.Live, std.sys.Random.Live
+        player.Media, ui.LinuxGpu, render.Wgpu, render.Memory, render.WgpuCallbacks, std.Unsafe, text.HarfBuzz, text.Memory, text.Pens, text.BundledFiles
+        frames.FramesFfi
+    } {
+        assert run_story(.PullSidesByKey) == 0
     }
 }
 

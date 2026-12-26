@@ -36,17 +36,23 @@ fn PickedText.size_at(p: PickedText, max_width: f32) -> Option<[f32; 2]> {
 priv fn estimated_text(of: ResolvedTextLayer) -> Option<PickedText> {
     let .Some(size) = estimated_box(of, of.style.max_width) else { return .None }
     let least = if estimated_box(of, .Some(1.0)) is .Some(narrow) { narrow[0] } else { of.style.font_size }
-    .Some(PickedText { text: of.clone(), size, limits: (least, text.MAX_TEXT_TEXTURE_DIMENSION.to_f32() * 0.5) })
+    .Some(PickedText { text: of.clone(), size, limits: (least, std.f32.max(text.most_box(of.style.font_size), least)) })
 }
 
 priv fn shaped_text(of: ResolvedTextLayer, move shaped: text.Wrapping) -> Option<PickedText> {
     let .Some(size) = shaped.size_at(of.style.max_width) else { return .None }
-    let limits = (shaped.least_width(), shaped.most_width())
+    let least = shaped.least_width()
+    let limits = (least, std.f32.max(shaped.most_width(), least))
     .Some(PickedText { text: of.clone(), size, limits, shaped: .Some(move shaped) })
 }
 
 priv fn is_same_box(a: ResolvedTextLayer, text: str, language: str, style: zonda.doc.TextStyle) -> bool {
     a.text == text && a.language == language && zonda.doc.TextStyle { color: style.color, alignment: style.alignment, ..a.style.clone() } == style
+}
+
+/// Whether the letters are the same, whatever width they wrap at.
+priv fn is_same_shaping(a: ResolvedTextLayer, text: str, language: str, style: zonda.doc.TextStyle) -> bool {
+    is_same_box(ResolvedTextLayer { style: zonda.doc.TextStyle { max_width: style.max_width, ..a.style.clone() }, ..a.clone() }, text, language, style)
 }
 
 /// A text layer with what it follows.
@@ -74,7 +80,10 @@ pub fn State.learn_text(mut s: State, desk: zonda_ui.Desk) needs { text.TextFfi,
     let .Some(r) = move of else { s.shaper.picked = .None; return }
     let engine = std.mem.replace(mut s.shaper.engine, .None) ?? text.TextEngine.new()
     let fonts = s.shaper.fonts.load(m.project_dir, m.project)
+    // The same letters in another font are other letters.
+    let same_fonts = engine.project_fonts() == fonts
     engine.use_fonts(fonts, s.shaper.fonts)
+    if same_fonts && s.wrap_anew(r) { s.shaper.engine = .Some(move engine); return }
     engine.start_frame()
     let shaped = try engine.shape_to_wrap(r.text, r.language, r.style)
     s.shaper.engine = .Some(move engine)
@@ -87,10 +96,22 @@ fn State.close_shaper(mut s: State) needs { text.TextFfi } {
     s.shaper = TextShaper {}
 }
 
-/// The box of a text that is about to be pulled.
+/// Takes the picked text at the width that it has now, when its letters are shaped already: only its lines are others.
+/// Says whether that was so.
+priv fn State.wrap_anew(mut s: State, of: ResolvedTextLayer) -> bool {
+    let .Some(held) = std.mem.replace(mut s.shaper.picked, .None) else { return false }
+    let k = move held
+    let size: Option<[f32; 2]> = if k.shaped is .Some(w) && is_same_shaping(k.text, of.text, of.language, of.style) { w.size_at(of.style.max_width) } else { .None }
+    if size is .Some(now) { k.text = of.clone(); k.size = now }
+    s.shaper.picked = .Some(move k)
+    size is .Some(_)
+}
+
+/// The box of a text that is about to be pulled. An arrow key that waited comes here before the changed project does
+/// in `learn_text`.
 fn State.know_text(mut s: State, of: ResolvedTextLayer) -> Option<[f32; 2]> {
     let is_known = if s.shaper.picked is .Some(k) { is_same_box(k.text, of.text, of.language, of.style) } else { false }
-    if !is_known { s.shaper.picked = estimated_text(of) }
+    if !is_known && !s.wrap_anew(of) { s.shaper.picked = estimated_text(of) }
     if s.shaper.picked is .Some(k) { .Some(k.size) } else { .None }
 }
 
