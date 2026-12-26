@@ -1,0 +1,230 @@
+/// What the user decides for all projects: where new ones go, when media is copied into them, and whether files
+/// that other programs change are taken up while a project is open.
+///
+/// It is `<config_dir>/preferences.json`, private to its owner, written next to its place and renamed.
+/// Without a file everything is as it is by default. A file that can't be trusted is never used, not even in part.
+namespace zondad
+
+pub const PREFERENCES_FILE_NAME: str = "preferences.json"
+const PREFERENCES_VERSION: u32 = 1
+const MAX_PREFERENCES_BYTES: u64 = 16_384
+const PREFERENCES_MODE: u32 = 0o600
+
+const DEFAULT_COPY_THRESHOLD_MB: u32 = 100
+const MAX_COPY_THRESHOLD_MB: u32 = 102_400
+const MIB: u64 = 1_048_576
+
+/// When a video or a sound is copied into the project, rather than left where it is.
+@derive(Copy, Eq, Show)
+pub enum SmartMediaPolicy { CopyUnderThreshold, AlwaysCopy, AlwaysLink }
+
+fn SmartMediaPolicy.name(p: SmartMediaPolicy) -> str {
+    match p { .CopyUnderThreshold => "copy_under_threshold", .AlwaysCopy => "always_copy", .AlwaysLink => "always_link" }
+}
+
+fn SmartMediaPolicy.parse(name: str) -> Option<SmartMediaPolicy> {
+    for one in [SmartMediaPolicy.CopyUnderThreshold, .AlwaysCopy, .AlwaysLink] { if one.name() == name { return .Some(one) } }
+    .None
+}
+
+@derive(Eq, Show)
+pub struct Preferences {
+    /// Where new projects go, unless that is left to the daemon.
+    default_projects_dir: Option<str> = .None,
+    smart_media_policy: SmartMediaPolicy = .CopyUnderThreshold,
+    /// In MiB.
+    smart_media_copy_threshold_mb: u32 = DEFAULT_COPY_THRESHOLD_MB,
+    live_reload_enabled: bool = true,
+}
+
+@derive(std.Json)
+@std.Json(deny_unknown_fields)
+struct PreferencesFile {
+    version: u32,
+    default_projects_dir: Option<str> = .None,
+    smart_media_policy: str = "copy_under_threshold",
+    smart_media_copy_threshold_mb: u32 = DEFAULT_COPY_THRESHOLD_MB,
+    live_reload_enabled: bool = true,
+}
+
+/// What a client gets: the preferences, and where new projects go with them.
+@derive(std.Json)
+struct PreferencesReply {
+    default_projects_dir: Option<str>,
+    projects_dir: Option<str>,
+    smart_media_policy: str,
+    smart_media_copy_threshold_mb: u32,
+    live_reload_enabled: bool,
+}
+
+/// The fields that a client wants changed.
+struct PreferencesChange {
+    /// `.Some(.None)` goes back to the daemon's own folder.
+    default_projects_dir: Option<Option<str>> = .None,
+    smart_media_policy: Option<SmartMediaPolicy> = .None,
+    smart_media_copy_threshold_mb: Option<u32> = .None,
+    live_reload_enabled: Option<bool> = .None,
+}
+
+/// Why the file in the folder is not used.
+enum BadPreferences {
+    /// Its content makes no sense. It may be replaced.
+    Broken(str),
+    /// It is not ours to replace: no plain file, or from a newer Zonda.
+    Foreign(str),
+}
+
+fn BadPreferences.refusal(b: BadPreferences) -> EditError {
+    let why = match b { .Broken(why) => why, .Foreign(why) => why }
+    .Refused { status: 409, message: "${PREFERENCES_FILE_NAME} ${why}" }
+}
+
+fn bad_preference(why: str) -> EditError { .Refused { status: 400, message: "invalid preferences: ${why}" } }
+
+fn is_sound_folder(path: str) -> bool { path.starts_with("/") && !zonda.doc.contains_nul(path) && !climbs(path) }
+
+fn is_sound_threshold(mb: u32) -> bool { mb >= 1 && mb <= MAX_COPY_THRESHOLD_MB }
+
+fn decode_preferences(raw: str) -> Preferences fails { BadPreferences } {
+    let read = try std.json.decode<PreferencesFile>(raw)
+    let .Ok(f) = read else { fail .Broken("is not as Zonda writes it") }
+    if f.version > PREFERENCES_VERSION { fail .Foreign("is from a newer version of Zonda") }
+    if f.version != PREFERENCES_VERSION { fail .Broken("has an unknown version") }
+    if f.default_projects_dir is .Some(dir) && !is_sound_folder(dir) { fail .Broken("names a projects folder that is not an absolute path") }
+    let .Some(policy) = SmartMediaPolicy.parse(f.smart_media_policy) else { fail .Broken("has an unknown `smart_media_policy`") }
+    if !is_sound_threshold(f.smart_media_copy_threshold_mb) { fail .Broken("has a `smart_media_copy_threshold_mb` out of range") }
+    Preferences {
+        default_projects_dir: f.default_projects_dir, smart_media_policy: policy,
+        smart_media_copy_threshold_mb: f.smart_media_copy_threshold_mb, live_reload_enabled: f.live_reload_enabled,
+    }
+}
+
+fn load_preferences(config_dir: str) -> Preferences needs { std.sys.Fs } fails { BadPreferences } {
+    if config_dir == "" { return Preferences {} }
+    let path = std.path.join(config_dir, PREFERENCES_FILE_NAME)
+    let bytes = try {
+        let there = std.sys.Fs.lstat(path)?
+        if !(there.kind is .File) { fail BadPreferences.Foreign("is not a plain file") }
+        if there.len > MAX_PREFERENCES_BYTES { fail BadPreferences.Broken("is larger than ${MAX_PREFERENCES_BYTES} bytes") }
+        std.sys.Fs.read_regular_bounded_nofollow(path, MAX_PREFERENCES_BYTES)?
+    } catch {
+        std.sys.IoError { kind: .NotFound, .. } => return Preferences {},
+        std.sys.IoError { kind, .. } => fail .Foreign("can't be read: ${kind.message()}"),
+        BadPreferences.Broken(why) => fail .Broken(why),
+        BadPreferences.Foreign(why) => fail .Foreign(why),
+    }
+    let text = std.text.from_utf8_slice(bytes) ?? fail .Broken("is not UTF-8")
+    decode_preferences(text)?
+}
+
+fn checked_preferences(config_dir: str) -> Preferences needs { std.sys.Fs } fails { EditError } {
+    try { load_preferences(config_dir)? } catch { bad => fail bad.refusal() }
+}
+
+/// The preferences to work by. A file that can't be used must not keep anybody from working.
+fn preferences_or_default(config_dir: str) -> Preferences needs { std.sys.Fs } { load_preferences(config_dir) ?? Preferences {} }
+
+/// How media is imported with these preferences.
+fn Preferences.import_policy(p: Preferences) -> media_import.CopyPolicy {
+    match p.smart_media_policy {
+        .CopyUnderThreshold => .UpTo { bytes: p.smart_media_copy_threshold_mb.to_u64() * MIB },
+        .AlwaysCopy => .Always,
+        .AlwaysLink => .Never,
+    }
+}
+
+/// Where new projects go when the request doesn't say.
+fn Facts.projects_folder(f: Facts) -> Option<str> needs { std.sys.Fs } {
+    let chosen = preferences_or_default(f.config_dir).default_projects_dir
+    if chosen is .Some(_) { chosen } else { f.projects_dir.clone() }
+}
+
+fn preferences_reply(p: Preferences, facts: Facts) -> Reply {
+    let projects_dir = if p.default_projects_dir is .Some(_) { p.default_projects_dir.clone() } else { facts.projects_dir.clone() }
+    Reply { status: 200, body: std.json.encode(PreferencesReply {
+        default_projects_dir: p.default_projects_dir.clone(), projects_dir, smart_media_policy: p.smart_media_policy.name(),
+        smart_media_copy_threshold_mb: p.smart_media_copy_threshold_mb, live_reload_enabled: p.live_reload_enabled,
+    }) }
+}
+
+fn decode_preferences_change(body: [u8]) -> PreferencesChange fails { EditError } {
+    let text = bounded_text(body, MAX_PREFERENCES_BYTES)?
+    try { read_preferences_change(text)? } catch { e => fail bad_json(e) }
+}
+
+fn read_preferences_change(text: str) -> PreferencesChange fails { zonda.doc.DocError } {
+    let change = PreferencesChange {}
+    let seen: Vec<str> = []
+    let r = zonda.doc.JsonReader.new(text)
+    r.begin_object()?
+    loop {
+        let .Some(key) = r.next_key(seen.is_empty())? else { break }
+        if seen.contains(key) { fail malformed_body("duplicate field `${key}`") }
+        match key {
+            "default_projects_dir" => {
+                if r.peek() is .Some('n') {
+                    if r.read_raw_value()? != "null" { fail malformed_body("expected a text or null") }
+                    change.default_projects_dir = .Some(.None)
+                } else { change.default_projects_dir = .Some(.Some(r.read_str()?)) }
+            }
+            "smart_media_policy" => {
+                let name = r.read_str()?
+                let .Some(policy) = SmartMediaPolicy.parse(name) else {
+                    fail malformed_body("unknown variant `${name}`, expected one of `copy_under_threshold`, `always_copy`, `always_link`")
+                }
+                change.smart_media_policy = .Some(policy)
+            }
+            "smart_media_copy_threshold_mb" => change.smart_media_copy_threshold_mb = .Some(r.read_u32()?),
+            "live_reload_enabled" => change.live_reload_enabled = .Some(r.read_bool()?),
+            _ => fail malformed_body("unknown field `${key}`, expected ${expected([], ["default_projects_dir", "smart_media_policy", "smart_media_copy_threshold_mb", "live_reload_enabled"])}"),
+        }
+        seen.push(key)
+    }
+    r.expect_eof()?
+    change
+}
+
+/// Changes what `change` names and leaves the rest. All of it is checked before any of it is written.
+fn change_preferences(config_dir: str, change: PreferencesChange) -> Preferences needs { std.sys.Fs } fails { EditError } {
+    if config_dir == "" { fail EditError.Registry(.MissingHomeDir) }
+    let p = try { load_preferences(config_dir)? } catch {
+        BadPreferences.Broken(_) => Preferences {},
+        bad => fail bad.refusal(),
+    }
+    if change.default_projects_dir is .Some(wanted) {
+        if wanted is .Some(dir) {
+            if !is_sound_folder(dir) { fail bad_preference("`default_projects_dir` must be an absolute path without `..`") }
+            let there = try std.sys.Fs.stat_follow_os(std.path.OsPath.from_str(dir))
+            if !(there is .Ok(st) && st.kind is .Dir) { fail bad_preference("`default_projects_dir` is not a folder: ${dir}") }
+        }
+        p.default_projects_dir = wanted.clone()
+    }
+    if change.smart_media_policy is .Some(policy) { p.smart_media_policy = policy }
+    if change.smart_media_copy_threshold_mb is .Some(mb) {
+        if !is_sound_threshold(mb) { fail bad_preference("`smart_media_copy_threshold_mb` must be from 1 to ${MAX_COPY_THRESHOLD_MB}") }
+        p.smart_media_copy_threshold_mb = mb
+    }
+    if change.live_reload_enabled is .Some(yes) { p.live_reload_enabled = yes }
+    try { write_preferences(config_dir, p)? } catch {
+        std.sys.IoError { kind, .. } => fail EditError.Refused { status: 500, message: "${PREFERENCES_FILE_NAME} can't be written: ${kind.message()}" },
+    }
+    p
+}
+
+fn write_preferences(config_dir: str, p: Preferences) needs { std.sys.Fs } fails { std.sys.IoError } {
+    let text = std.json.encode(PreferencesFile {
+        version: PREFERENCES_VERSION, default_projects_dir: p.default_projects_dir.clone(), smart_media_policy: p.smart_media_policy.name(),
+        smart_media_copy_threshold_mb: p.smart_media_copy_threshold_mb, live_reload_enabled: p.live_reload_enabled,
+    })
+    let (pid, seed) = std.sys.Fs.temp_seed(PREFERENCES_FILE_NAME)
+    let next = std.path.join(config_dir, ".${PREFERENCES_FILE_NAME}.tmp.${pid}.${seed}")
+    std.sys.Fs.make_dir_all(config_dir)?
+    let fd = std.sys.Fs.open_mode_os(std.path.OsPath.from_str(next), .CreateNew, PREFERENCES_MODE)?
+    let wrote = try {
+        std.sys.Fs.write_all(fd, std.bytes.of_str(text))?
+        std.sys.Fs.sync(fd, .Stable)?
+    }
+    std.sys.Fs.close_quiet(move fd)
+    let kept = try { wrote?; std.sys.Fs.rename(next, std.path.join(config_dir, PREFERENCES_FILE_NAME))? }
+    if kept is .Err(e) { std.sys.Fs.remove(next) ?? (); fail e }
+}
